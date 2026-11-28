@@ -77,15 +77,27 @@ struct DescHeap {
   D3D12_DESCRIPTOR_HEAP_DESC desc;
   SoftDesc *descs;
   UINT khandle;            /* the kernel's heap (shader-visible heaps of views and samplers) */
-  LONG synced;             /* g_desc_epoch when the kernel's copy was written */
   UINT64 gpu_base;
+  /* (a kernel-side heap: the entries written since the kernel's copy was, a bit each - dheap_sync sends those alone -, and the next such heap; under g_lock) */
+  UINT *dirty;
+  int any_dirty;
+  struct DescHeap *next_kernel_side;
 };
+static struct DescHeap *g_kernel_heaps;   /* (the kernel-side heaps, under g_lock: where a written descriptor is looked for) */
 
 static const GUID *const g_dheap_iids[] = {&IID_ID3D12Object, &IID_ID3D12DeviceChild, &IID_ID3D12Pageable, &IID_ID3D12DescriptorHeap, NULL};
 static UINT64 g_next_gpu_handle = (UINT64)1 << 44;
 
 static void dheap_destroy(DxObj *o) {
   DescHeap *h = (DescHeap *)o;
+  EnterCriticalSection(&g_lock);
+  for (DescHeap **link = &g_kernel_heaps; *link; link = &(*link)->next_kernel_side)
+    if (*link == h) {
+      *link = h->next_kernel_side;
+      break;
+    }
+  LeaveCriticalSection(&g_lock);
+  mem_free(h->dirty);
   if (h->khandle) {
     UINT request[2] = {ESC_DESTROY_DESCRIPTOR_HEAP, h->khandle};
     dev_escape(h->d.dev, request, 2, NULL, 0);
@@ -116,6 +128,12 @@ static HRESULT STDMETHODCALLTYPE dev_CreateDescriptorHeap(Dev *This, const D3D12
     const NTSTATUS st = dev_escape(This, request, 3, reply, 1);
     if (!KMT_OK(st)) { dx_Release(OBJ(h)); return hr_from(st); }
     h->khandle = reply[0];
+    h->dirty = mem_alloc(((SIZE_T)desc->NumDescriptors + 31) / 32 * 4);
+    if (!h->dirty) { dx_Release(OBJ(h)); return E_OUTOFMEMORY; }
+    EnterCriticalSection(&g_lock);
+    h->next_kernel_side = g_kernel_heaps;
+    g_kernel_heaps = h;
+    LeaveCriticalSection(&g_lock);
   }
   return query_out((IUnknown *)h, riid, out);
 }
@@ -133,10 +151,25 @@ static D3D12_GPU_DESCRIPTOR_HANDLE *STDMETHODCALLTYPE dheap_GetGPUDescriptorHand
 /* The descriptor a CPU handle names, with the heap it is in (0 / NULL when not one the caller may write). */
 static SoftDesc *desc_at(D3D12_CPU_DESCRIPTOR_HANDLE handle) { return (SoftDesc *)(UINT_PTR)handle.ptr; }
 
+/* Notes that `count` descriptors from `first` were written: in a kernel-side heap, they are sent at its next dheap_sync (and only they). */
+static void desc_mark(const SoftDesc *first, UINT count) {
+  if (!first || !count) return;
+  EnterCriticalSection(&g_lock);
+  for (DescHeap *h = g_kernel_heaps; h; h = h->next_kernel_side) {
+    const SoftDesc *begin = h->descs, *end = h->descs + h->desc.NumDescriptors;
+    if (first < begin || first >= end) continue;
+    const UINT index = (UINT)(first - begin), n = count < (UINT)(end - first) ? count : (UINT)(end - first);
+    for (UINT i = index; i < index + n; ++i) h->dirty[i / 32] |= 1u << (i % 32);
+    h->any_dirty = 1;
+    break;
+  }
+  LeaveCriticalSection(&g_lock);
+}
+
 static void desc_write(D3D12_CPU_DESCRIPTOR_HANDLE handle, const SoftDesc *d) {
   if (!handle.ptr) return;
   *desc_at(handle) = *d;
-  InterlockedIncrement(&g_desc_epoch);
+  desc_mark(desc_at(handle), 1);
 }
 
 /* ---- the views ------------------------------------------------------------------------------------------------------------------------------------------------------------------ */
@@ -732,7 +765,7 @@ static void STDMETHODCALLTYPE dev_CreateSampler(Dev *This, const D3D12_SAMPLER_D
 static void STDMETHODCALLTYPE dev_CopyDescriptorsSimple(Dev *This, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE dst, D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE type) {
   if (!dst.ptr || !src.ptr) return;
   memmove(desc_at(dst), desc_at(src), (SIZE_T)count * sizeof(SoftDesc));
-  InterlockedIncrement(&g_desc_epoch);
+  desc_mark(desc_at(dst), count);
 }
 
 static void STDMETHODCALLTYPE dev_CopyDescriptors(Dev *This, UINT dst_count, const D3D12_CPU_DESCRIPTOR_HANDLE *dst, const UINT *dst_sizes, UINT src_count,
@@ -740,15 +773,16 @@ static void STDMETHODCALLTYPE dev_CopyDescriptors(Dev *This, UINT dst_count, con
   UINT si = 0, sused = 0;
   for (UINT di = 0; di < dst_count; ++di) {
     const UINT dsize = dst_sizes ? dst_sizes[di] : 1;
-    for (UINT k = 0; k < dsize; ++k) {
+    UINT k = 0;
+    for (; k < dsize; ++k) {
       while (si < src_count && sused >= (src_sizes ? src_sizes[si] : 1)) { ++si; sused = 0; }
-      if (si >= src_count) goto done;
+      if (si >= src_count) break;
       *desc_at((D3D12_CPU_DESCRIPTOR_HANDLE){dst[di].ptr + (SIZE_T)k * DESCRIPTOR_STRIDE}) = *desc_at((D3D12_CPU_DESCRIPTOR_HANDLE){src[si].ptr + (SIZE_T)sused * DESCRIPTOR_STRIDE});
       ++sused;
     }
+    desc_mark(desc_at(dst[di]), k);      /* (the part of the range written: all of it unless the sources ran out) */
+    if (k < dsize) break;
   }
-done:
-  InterlockedIncrement(&g_desc_epoch);
 }
 
 /* ---- the kernel's copy of a shader-visible heap -------------------------------------------------------------------------------------------------------------------------- */
@@ -756,20 +790,37 @@ done:
 /* Writes the entries of the heap to the kernel. */
 static void dheap_sync(DescHeap *h) {
   if (!h->khandle) return;
-  const LONG epoch = g_desc_epoch;
-  if (h->synced == epoch) return;
-  const UINT count = h->desc.NumDescriptors;
-  for (UINT first = 0; first < count; first += 1000) {
-    const UINT n = count - first < 1000 ? count - first : 1000;
+  /* (the entries written since the last time - desc_mark -, taken and cleared at once: one written while this runs is sent next time) */
+  const UINT count = h->desc.NumDescriptors, words = (count + 31) / 32;
+  UINT *written = mem_alloc((SIZE_T)words * 4);
+  if (!written) return;
+  EnterCriticalSection(&g_lock);
+  const int any = h->any_dirty;
+  if (any) {
+    memcpy(written, h->dirty, (SIZE_T)words * 4);
+    memset(h->dirty, 0, (SIZE_T)words * 4);
+    h->any_dirty = 0;
+  }
+  LeaveCriticalSection(&g_lock);
+  if (!any) {
+    mem_free(written);
+    return;
+  }
+  UINT next = 0;      /* (where the search for the next written entry goes on) */
+  for (;;) {
+    UINT index[1000], n = 0;
+    for (; next < count && n < 1000; ++next)
+      if (written[next / 32] >> (next % 32) & 1) index[n++] = next;
+    if (!n) break;
     UINT *request = mem_alloc((SIZE_T)(3 + n * 20) * 4);      /* (an entry is 14 words, a sampler with its extras 20) */
     UINT starts[1000];
-    if (!request) return;
+    if (!request) break;
     UINT w = 0;
     request[w++] = ESC_WRITE_DESCRIPTORS;
     request[w++] = h->khandle;
     request[w++] = n;
     for (UINT i = 0; i < n; ++i) {
-      const SoftDesc *d = &h->descs[first + i];
+      const SoftDesc *d = &h->descs[index[i]];
       starts[i] = w;
       UINT kind = 0;
       switch (d->kind) {
@@ -783,14 +834,14 @@ static void dheap_sync(DescHeap *h) {
       if (kind == 5) {
         /* (a texture's unordered access view: the level, the first layer, the layer count, the kernel's format of the view (0: the image's own); no sampler) */
         const UINT words[13] = {kind, d->alloc, d->mip, d->slice, d->stride, d->sampler[0], 0, 0, 0, 0, 0, 0, 0};
-        request[w++] = first + i;
+        request[w++] = index[i];
         memcpy(request + w, words, sizeof words);
         w += 13;
         continue;
       }
       /* (a sampler with anisotropy or a border colour: the kernel's extended entry, kDescriptorSamplerExtras, with six more words) */
       const int extras = d->kind == DK_SAMPLER && (d->format > 1 || d->pad);
-      request[w++] = first + i;
+      request[w++] = index[i];
       request[w++] = kind | (extras ? DESCRIPTOR_SAMPLER_EXTRAS : 0u);
       request[w++] = d->kind == DK_SAMPLER ? 0 : d->alloc;
       if (d->kind == DK_SRV) {
@@ -833,5 +884,5 @@ static void dheap_sync(DescHeap *h) {
     }
     mem_free(request);
   }
-  h->synced = epoch;
+  mem_free(written);
 }

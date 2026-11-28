@@ -238,7 +238,6 @@ typedef struct DObj {
 #define OBJ(x) ((DxObj *)(x))
 
 static CRITICAL_SECTION g_lock;      /* the table of GPU addresses and the resources that need their CPU copy sent to the kernel */
-static LONG g_desc_epoch = 1;        /* bumped by every descriptor written: a shader-visible heap whose copy in the kernel is older is sent again */
 
 #define obj_QueryInterface dx_QueryInterface
 #define obj_AddRef dx_AddRef

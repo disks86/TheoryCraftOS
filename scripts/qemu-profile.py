@@ -56,6 +56,13 @@ def symbols(path, base):
     return result
 
 
+def is_i386(path):
+    try:
+        return "pei-i386" in subprocess.run(["objdump", "-f", path], capture_output=True, text=True, check=False).stdout
+    except OSError:
+        return False
+
+
 def lookup(table, address):
     lo, hi = 0, len(table)
     while lo < hi:
@@ -105,17 +112,28 @@ def main():
     log = open(log_file, "rb").read().decode(errors="replace")
     m = re.search(r"TCOS_IMAGE_BASE=0x([0-9a-fA-F]+)", log)
     kernel = symbols(kernel_file, int(m.group(1), 16) if m else None)
+    # (every module of every program the reports list: a 32-bit program's DLLs have the names of the 64-bit ones, at other places)
     modules = {}
-    for name, base in re.findall(r"^  module (\S+) at 0x([0-9a-fA-F]+)", log, re.M):
-        modules[name.lower()] = int(base, 16)
+    for name, base in set(re.findall(r"^  module (\S+) at 0x([0-9a-fA-F]+)", log, re.M)):
+        modules[(name.lower(), int(base, 16))] = int(base, 16)
     tables = []
-    for name, base in modules.items():
+    for (name, _), base in modules.items():
+        # (the file of the module's machine: one loaded below 4 GiB that has an i386 build is that build - the 64-bit one's symbols would be nonsense there)
+        found = []
         for folder in folders:
             for candidate in (name, name.replace(".dll", "") + ".dll"):
                 path = os.path.join(folder, candidate)
                 if os.path.exists(path):
-                    tables.append((base, name, symbols(path, base)))
+                    found.append(path)
                     break
+        want32 = base < (1 << 32)
+        chosen = None
+        for path in found:
+            if is_i386(path) == want32:
+                chosen = path
+                break
+        if chosen:
+            tables.append((base, name, symbols(chosen, base)))
     by_name = collections.Counter()
     for address, count in samples.items():
         name = lookup(kernel, address) if kernel and address >= kernel[0][0] and address < kernel[-1][0] + 0x100000 else None
@@ -129,11 +147,21 @@ def main():
                 sym = lookup(best[2], address)
                 name = best[1] + "!" + (sym or hex(address - best[0]))
             elif modules:
-                below = [(b, n) for n, b in modules.items() if b <= address]
+                below = [(b, n) for (n, _), b in modules.items() if b <= address]
                 name = (max(below)[1] + "+" + hex(address - max(below)[0])) if below else hex(address)
             else:
                 name = hex(address)
         by_name[(where or "user") + " " + name] += count
+    # QEMU_PROFILE_RAW=<file>: every sampled address with its count and module (module base, file offset by the module's own addresses) - for addr2line
+    raw = os.environ.get("QEMU_PROFILE_RAW")
+    if raw:
+        with open(raw, "w") as f:
+            for address, count in samples.most_common():
+                best = None
+                for base, module, table in tables:
+                    if address >= base and (best is None or base > best[0]):
+                        best = (base, module, table)
+                f.write(f"{address:#x} {count} {best[1] if best else '-'} {hex(address - best[0]) if best else '-'}\n")
     busy = total - idle
     print(f"{total} samples, {idle} idle ({100.0 * idle / max(total, 1):.1f}%), {busy} busy")
     for name, count in by_name.most_common(60):

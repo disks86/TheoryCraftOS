@@ -1320,17 +1320,36 @@ class Adapter::StreamRunner {
     if (!exec_) return status::kSuccess;
 
     if (indexed && vertices && pipeline_->per_vertex_slots()) {
-      // The index values: every vertex the draw can reach must be inside the vertex buffers.
-      ByteReader in(index_->backing());
-      in.skip(index_offset_ + uint64_t{first} * index_bytes_);
-      int64_t highest = -1;
+      // The index values: every vertex the draw can reach must be inside the vertex buffers. (The lowest and highest index of the run, scanned once for each
+      // contents of the buffer: Adapter::IndexRange.)
       const bool strip = topology_ == Topology::TriangleStrip || topology_ == Topology::LineStrip || topology_ == Topology::TriangleFan;
-      for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t raw = index_bytes_ == 4 ? in.le32() : in.le16();
-        if (strip && is_strip_cut(strip_cut_, index_bytes_, raw)) continue;   // (ends a strip: names no vertex)
-        const int64_t v = int64_t{raw} + vertex_offset;
-        if (!in.ok() || v < 0) return refuse(__LINE__);
-        if (v > highest) highest = v;
+      const uint64_t start = index_offset_ + uint64_t{first} * index_bytes_;
+      const uint8_t cut = strip ? static_cast<uint8_t>(static_cast<uint32_t>(strip_cut_) + 1) : 0;
+      IndexRange& known = adapter_.index_range_slot(index_->id(), start, count);
+      // (not while the GPU has newer contents: the backing is then read back later without a new version)
+      const bool cacheable = !index_->gpu_newer();
+      if (!(cacheable && known.valid && known.allocation == index_->id() && known.version == index_->version() && known.offset == start && known.count == count &&
+            known.index_bytes == index_bytes_ && known.cut == cut)) {
+        ByteReader in(index_->backing());
+        in.skip(start);
+        uint32_t low = ~0u, high = 0;
+        bool any = false;
+        for (uint32_t i = 0; i < count; ++i) {
+          const uint32_t raw = index_bytes_ == 4 ? in.le32() : in.le16();
+          if (strip && is_strip_cut(strip_cut_, index_bytes_, raw)) continue;   // (ends a strip: names no vertex)
+          if (raw < low) low = raw;
+          if (raw > high) high = raw;
+          any = true;
+        }
+        if (!in.ok()) return refuse(__LINE__);
+        known.allocation = index_->id(), known.version = index_->version(), known.offset = start, known.count = count;
+        known.index_bytes = static_cast<uint8_t>(index_bytes_), known.cut = cut;
+        known.low = low, known.high = high, known.any = any, known.valid = cacheable;
+      }
+      int64_t highest = -1;
+      if (known.any) {
+        if (int64_t{known.low} + vertex_offset < 0) return refuse(__LINE__);
+        highest = int64_t{known.high} + vertex_offset;
       }
       for (uint32_t slot = 0; slot < graphics::kMaxVertexBuffers; ++slot)
         if ((pipeline_->per_vertex_slots() >> slot & 1) && vertex_[slot] && highest >= 0 &&

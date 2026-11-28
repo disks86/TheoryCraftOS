@@ -40,17 +40,7 @@
 #define EXPORT __declspec(dllexport)
 
 /* (the compiler may call these for a structure it copies or clears) */
-void *memcpy(void *to, const void *from, size_t n) {
-  BYTE *t = (BYTE *)to;
-  const BYTE *f = (const BYTE *)from;
-  for (size_t i = 0; i < n; ++i) t[i] = f[i];
-  return to;
-}
-void *memset(void *to, int value, size_t n) {
-  volatile BYTE *t = (volatile BYTE *)to;
-  for (size_t i = 0; i < n; ++i) t[i] = (BYTE)value;
-  return to;
-}
+#include "../tcos_memory.h"
 static void zero(void *p, SIZE_T n) { memset(p, 0, n); }
 static void *alloc(SIZE_T n) { return HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, n); }
 static void release_memory(void *p) { if (p) HeapFree(GetProcessHeap(), 0, p); }

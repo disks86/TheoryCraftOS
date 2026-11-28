@@ -129,8 +129,9 @@ compositor, the windows of Wayland and X11 clients, and the Vulkan driver's Dire
   Vulkan's depth bias, for the polygon mode the pipeline draws in -, `sampled_depth`, `stencil` with D32_SFLOAT_S8_UINT), and the kernel's choice of Venus
   compares those limits too. The GPU works while the CPU records the next list. The device's format properties are asked
   for once when it opens (`VenusContext::format_properties`). Each pass, dispatch and storing draw is fenced off by a full memory barrier (what GL gives virgl
-  implicitly). Constants go into a per-submit ring bound with a dynamic offset (4096 bytes of push block plus the samplers' comparison rows at 256 are more than any push
-  constant range); a submit that fills the ring or the descriptor pool is split. Queries are segmented per kind as on virgl (one query of a kind at a time), timestamps are
+  implicitly). Constants go into a per-submit ring (32 MiB) bound with a dynamic offset (960 rows of push block, then the samplers' comparison rows, the rasterizer's row and
+  the system row: more than any push constant range); of each block only the rows the pipeline's stages declare (`declared_constant_rows`, shared with virgl) and the
+  device's rows are written. A submit that fills the ring or the descriptor pool is split. Queries are segmented per kind as on virgl (one query of a kind at a time), timestamps are
   host ticks times `timestampPeriod`; stream output is transform feedback whose counter is seeded with the binding's offset, so appends across draws and pipelines work;
   resolves are vkCmdResolveImage (through a scratch image and a blit when the formats differ), a rendering resolve from sample 0 for depth, and an internal TGSI pipeline
   for the least or greatest sample.

@@ -265,7 +265,7 @@ class Replay {
   bool dispatch(const RecordedCommand& c);
   bool bind_resources(VenusPipeline& p, VenusPipeline::Variant& v, VkPipelineBindPoint point);
   bool key_for(VenusPipeline& p, VenusVariantKey* key);
-  uint32_t constants_offset(bool* ok);
+  uint32_t constants_offset(bool* ok, uint32_t rows);
   VkBufferView buffer_view(VenusBuffer* b, uint64_t offset, uint64_t range, VkFormat format);
   bool flush_midway();
   void set_viewports();
@@ -332,6 +332,7 @@ class Replay {
   BoundTexel texels_[kMaxImageSlots];
   ConstByteView constants_;
   bool constants_dirty_ = true;
+  uint32_t constants_rows_ = 0;    // (the rows the current block has written: a pipeline that reads more needs a block of its own)
   uint32_t constants_at_ = 0;      // where the current block is in the ring
   uint32_t ring_used_ = 0;
   uint32_t flushes_ = 0;
@@ -610,9 +611,12 @@ void Replay::end_pass() {
 
 // The constant block of the next draw or dispatch, in this submit's ring (the push constants, zero up to row 256, then the bound samplers' comparisons, the pass's samples per pixel -
 // kRasterizerRegister - and the system row, kVenusSystemRow).
-uint32_t Replay::constants_offset(bool* ok) {
+// A block of the ring for the next draw or dispatch: its constants and the device's rows. Only the rows the pipeline's stages declare (`rows`, ~0u all of them) are
+// written - the constants, then zeros up to there - and the device's rows: what no stage reads is left as it was (writing the whole block, most of it unread
+// zeros, was the most of the device's own work for a draw).
+uint32_t Replay::constants_offset(bool* ok, uint32_t rows) {
   *ok = true;
-  if (!constants_dirty_) return constants_at_;
+  if (!constants_dirty_ && rows <= constants_rows_) return constants_at_;
   constexpr uint32_t kBlock = kVenusConstantRows * 16;
   const uint32_t align = d_.uniform_alignment();
   const uint32_t at = (ring_used_ + align - 1) / align * align;
@@ -622,8 +626,11 @@ uint32_t Replay::constants_offset(bool* ok) {
     return 0;
   }
   ByteView block(ring.map + at, kBlock);
-  block.fill(0);
-  if (!constants_.empty()) (void)block.first(constants_.size()).copy_from(constants_);
+  const uint64_t program_bytes = uint64_t{rows < kSamplerCompareRegister ? rows : kSamplerCompareRegister} * 16;
+  const uint64_t copied = constants_.size() < program_bytes ? constants_.size() : program_bytes;
+  if (copied) (void)block.first(copied).copy_from(constants_.first(copied));
+  if (program_bytes > copied) block.subview(copied, program_bytes - copied).fill(0);
+  constants_rows_ = rows;
   for (uint32_t u = 0; u < kMaxTextureUnits; ++u) {
     float row[4];
     sampler_compare_constant(textures_[u].image ? textures_[u].sampler.compare : CompareOp::Never, textures_[u].image && textures_[u].sampler.filter == Filter::Linear, row);
@@ -685,10 +692,11 @@ bool Replay::key_for(VenusPipeline& p, VenusVariantKey* key) {
 // The variant's descriptor set, written with what is bound, and bound at the pipeline's point.
 bool Replay::bind_resources(VenusPipeline& p, VenusPipeline::Variant& v, VkPipelineBindPoint point) {
   bool room = false;
-  uint32_t offset = constants_offset(&room);
+  const uint32_t rows = p.constant_rows();
+  uint32_t offset = constants_offset(&room, rows);
   if (!room) {
     if (!flush_midway()) return false;
-    offset = constants_offset(&room);
+    offset = constants_offset(&room, rows);
     if (!room) return false;
   }
   VkDescriptorSet set = p.next_set(v);
@@ -696,7 +704,7 @@ bool Replay::bind_resources(VenusPipeline& p, VenusPipeline::Variant& v, VkPipel
     if (!flush_midway()) return false;   // (a set this submit has not used is free again after a flush)
     set = p.next_set(v);
     if (!set) return false;
-    offset = constants_offset(&room);
+    offset = constants_offset(&room, rows);
     if (!room) return false;
   }
   note_pipeline(&p);

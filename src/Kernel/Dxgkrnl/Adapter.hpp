@@ -114,6 +114,22 @@ class Adapter {
  private:
   class StreamRunner;
   friend class StreamRunner;
+  // The lowest and highest index of a run of an index buffer (StreamRunner::draw's check that every vertex an indexed draw can reach lies in the vertex buffers),
+  // kept for the next draw of the same run of the same contents (Allocation::id and version): a scene draws the same meshes frame after frame, and scanning their
+  // indices again each time was a tenth of the kernel's work. A strip's cut value names no vertex and is not counted. `any`: some index was. Under the kernel's lock.
+  struct IndexRange {
+    uint64_t allocation = 0, version = 0, offset = 0;
+    uint32_t count = 0, low = 0, high = 0;
+    uint8_t index_bytes = 0, cut = 0;   // (cut: 0 for a list, else the strip cut + 1)
+    bool any = false, valid = false;
+  };
+  static constexpr uint32_t kIndexRanges = 1024;   // (a power of two)
+  IndexRange index_ranges_[kIndexRanges];
+  IndexRange& index_range_slot(uint64_t allocation, uint64_t offset, uint32_t count) {
+    uint64_t h = allocation * 0x9E3779B97F4A7C15ull ^ (offset + 0x632BE59BD9B4E019ull) * 0xBF58476D1CE4E5B9ull ^ count;
+    h ^= h >> 31;
+    return index_ranges_[h & (kIndexRanges - 1)];
+  }
   NtStatus queue(ContextObject& context, UniquePointer<Submission> submission);
   bool runnable(const ContextObject& context) const;
   void run_head(ContextObject& context);

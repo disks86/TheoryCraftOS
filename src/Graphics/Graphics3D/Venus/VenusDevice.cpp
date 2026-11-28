@@ -30,7 +30,7 @@
 namespace graphics {
 
 namespace {
-constexpr uint64_t kConstantRingBytes = 8u << 20;   // (a submit's constant blocks: 4368 bytes each at most, so ~1900 draws; more and the submit is split)
+constexpr uint64_t kConstantRingBytes = 32u << 20;   // (a submit's constant blocks: kVenusConstantRows rows, ~15.6 KiB, each - ~2100 draws; more and the submit is split)
 constexpr uint64_t kStagingStart = 4u << 20;
 }  // namespace
 

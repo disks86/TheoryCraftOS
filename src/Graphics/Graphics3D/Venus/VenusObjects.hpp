@@ -147,9 +147,12 @@ class VenusShaderModule final : public IShaderModule {
   const ShaderModuleDesc& desc() const { return desc_; }
   const tgsi::Program& program() const { return program_; }
   StringView text() const { return StringView(text_.view()); }
+  // The rows of the draw's constants its text declares (declared_constant_rows; ~0u: all of them).
+  uint32_t constant_rows() const { return constant_rows_; }
 
  private:
   ShaderModuleDesc desc_;
+  uint32_t constant_rows_ = ~0u;
   ByteBuffer text_;
   tgsi::Program program_;
 };
@@ -195,6 +198,15 @@ class VenusPipeline final : public IPipeline {
   uint32_t binding_count() const { return binding_count_; }
   // The stages' modules, in the order of the pipeline's stage slots (CompileOptions::stage_slot).
   uint32_t stage_modules(const VenusShaderModule** out) const;
+  // The rows of a draw's constants any of its stages declares (~0u: all): the rows a constant block of a draw with it needs written (Replay::constants_offset).
+  uint32_t constant_rows() const {
+    const VenusShaderModule* modules[tgsi::kMaxStages] = {};
+    const uint32_t n = stage_modules(modules);
+    uint32_t rows = 0;
+    for (uint32_t i = 0; i < n && i < tgsi::kMaxStages; ++i)
+      if (modules[i] && modules[i]->constant_rows() > rows) rows = modules[i]->constant_rows();
+    return rows;
+  }
 
   // A variant made for one binding shape.
   struct Variant {

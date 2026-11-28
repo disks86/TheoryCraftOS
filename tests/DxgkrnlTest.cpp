@@ -720,6 +720,51 @@ void test_unbound_vertex_buffers() {
   CHECK(e.render(bad, {rt}) == status::kInvalidParameter);
 }
 
+// Index values past the vertex buffer: the draw is refused when its stream runs (the context is lost: the next render says so), also when the same run of the
+// same buffer was drawn with good values before - the kernel keeps the lowest and highest index of a run for its contents (Adapter::IndexRange) and must see
+// them change. And a vertex offset that takes the cached lowest below 0 or the highest past the vertices.
+void test_index_range_cache() {
+  struct Step {
+    uint16_t values[3];
+    int32_t vertex_offset;
+  };
+  auto run = [](const char* what, std::initializer_list<Step> steps, bool lost) {
+    Env e;
+    Handle rt = e.alloc(kTarget, Format::A8R8G8B8, 8, 8), vb = e.buffer(kAllocVertexBuffer, 3 * 28), ib = e.buffer(kAllocIndexBuffer, 12);
+    Handle pipe = make_colored_pipeline(e);
+    CHECK(write_triangle(e, vb, 1, 1, 0));
+    NtStatus last = status::kSuccess;
+    for (const Step& step : steps) {
+      uint16_t words[6] = {step.values[0], step.values[1], step.values[2], 0, 0, 0};
+      CHECK(e.write(ib, ConstByteView(reinterpret_cast<const uint8_t*>(words), sizeof words)));
+      CommandWriter w(e.allocator);
+      w.begin_pass(0, kNoAllocation, 0, {}, 1, 0);
+      w.bind_pipeline(pipe);
+      w.bind_vertex_buffer(1);
+      w.bind_index_buffer(2, graphics::IndexType::Uint16);
+      w.draw_indexed(3, 0, step.vertex_offset);
+      w.end_pass();
+      last = e.render(w, {rt, vb, ib});
+      if (last != status::kSuccess) break;
+    }
+    // (a stream that only clears: run once the ones before it have)
+    CommandWriter after(e.allocator);
+    after.begin_pass(0, kNoAllocation, kPassClearColor, {0, 0, 0, 1}, 1, 0);
+    after.end_pass();
+    const NtStatus next = last == status::kSuccess ? e.render(after, {rt}) : last;
+    const bool was_lost = next == status::kDeviceRemoved;
+    if (was_lost != lost) printf("  index range %s: %08x\n", what, next);
+    CHECK(was_lost == lost);
+  };
+  run("good, twice", {{{0, 1, 2}, 0}, {{0, 1, 2}, 0}}, false);
+  run("good, then a value past the vertices written into the same run", {{{0, 1, 2}, 0}, {{0, 1, 2}, 0}, {{0, 1, 3}, 0}}, true);
+  run("good, a value past them, ... never the cache's", {{{0, 1, 3}, 0}}, true);
+  run("good, then good ones of another order", {{{0, 1, 2}, 0}, {{2, 1, 0}, 0}}, false);
+  run("a vertex offset that takes the lowest below 0", {{{2, 1, 0}, 0}, {{2, 1, 0}, -1}}, true);
+  run("a vertex offset that takes the highest past them", {{{2, 1, 0}, 0}, {{2, 1, 0}, 1}}, true);
+  run("a vertex offset that keeps them inside", {{{1, 1, 1}, 0}, {{1, 1, 1}, 1}}, false);
+}
+
 void test_stream_errors() {
   Env e;
   Handle rt = e.alloc(kTarget, Format::A8R8G8B8, 8, 8), vb = e.buffer(kAllocVertexBuffer, 3 * 28), ib = e.buffer(kAllocIndexBuffer, 12), tex = e.alloc(kTexture, Format::A8R8G8B8, 4, 4);
@@ -12329,6 +12374,7 @@ int main() {
   test_triangle();
   test_texture_copy_mips();
   test_stream_errors();
+  test_index_range_cache();
   test_unbound_vertex_buffers();
   test_stream_fuzz();
   test_fault();

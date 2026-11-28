@@ -45,29 +45,7 @@
 __asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
 
 /* ---- memory (the DLL is freestanding: these are the C library's for the compiler and the driver) ---------------------------------------------------------------------- */
-void *memcpy(void *d, const void *s, size_t n) {
-  uint8_t *p = d;
-  const uint8_t *q = s;
-  while (n--) *p++ = *q++;
-  return d;
-}
-void *memmove(void *d, const void *s, size_t n) {
-  uint8_t *p = d;
-  const uint8_t *q = s;
-  if (p < q) {
-    while (n--) *p++ = *q++;
-  } else {
-    p += n;
-    q += n;
-    while (n--) *--p = *--q;
-  }
-  return d;
-}
-void *memset(void *d, int c, size_t n) {
-  uint8_t *p = d;
-  while (n--) *p++ = (uint8_t)c;
-  return d;
-}
+#include "../tcos_memory.h"
 
 static void *vk_alloc(size_t bytes) { return bytes ? HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, bytes) : NULL; }
 static void vk_free(void *p) {

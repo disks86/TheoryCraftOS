@@ -20,6 +20,7 @@
 // the descriptor set layout of what the shaders use.
 #include <new>
 #include "Graphics/Graphics3D/Venus/VenusObjects.hpp"
+#include "Graphics/Graphics3D/TgsiConstantRows.hpp"
 
 namespace graphics {
 
@@ -28,6 +29,7 @@ static_assert(tgsi::CompileOptions().constant_rows == kDeviceConstantRegisters, 
 // ---- shader modules -------------------------------------------------------------------------------------------------------------------------------
 bool VenusShaderModule::create() {
   if (!desc_.tgsi) return false;
+  constant_rows_ = declared_constant_rows(desc_.tgsi);
   const StringView text(desc_.tgsi);
   if (!text_.append(ConstByteView(reinterpret_cast<const uint8_t*>(text.data()), text.size()))) return false;   // (a string's bytes)
   desc_.tgsi = nullptr;   // (the caller's text may go; ours is text_)

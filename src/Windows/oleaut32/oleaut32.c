@@ -38,14 +38,7 @@ __asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
 #define EXPORT __declspec(dllexport)
 
 /* The compiler calls these for block copies and clears; they are defined here so that the DLL needs no C library (-fno-tree-loop-distribute-patterns keeps the loops loops). */
-void *memcpy(void *dest, const void *source, size_t n) { unsigned char *d = dest; const unsigned char *s = source; while (n--) *d++ = *s++; return dest; }
-void *memmove(void *dest, const void *source, size_t n) {
-  unsigned char *d = dest; const unsigned char *s = source;
-  if (d < s) while (n--) *d++ = *s++;
-  else { d += n; s += n; while (n--) *--d = *--s; }
-  return dest;
-}
-void *memset(void *dest, int c, size_t n) { unsigned char *d = dest; while (n--) *d++ = (unsigned char)c; return dest; }
+#include "../tcos_memory.h"
 int memcmp(const void *a, const void *b, size_t n) {
   const unsigned char *x = a, *y = b;
   for (; n; n--, x++, y++) if (*x != *y) return *x - *y;

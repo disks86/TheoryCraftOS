@@ -25,17 +25,7 @@
  * What is not converted yet is listed in docs/Wow64.md. */
 
 /* (the compiler makes calls of these for a copy or a fill whose size it does not know, and this library imports nothing) */
-void* memcpy(void* destination, const void* source, __SIZE_TYPE__ bytes) {
-  U8* d = destination;
-  const U8* s = source;
-  while (bytes--) *d++ = *s++;
-  return destination;
-}
-void* memset(void* destination, int value, __SIZE_TYPE__ bytes) {
-  U8* d = destination;
-  while (bytes--) *d++ = (U8)value;
-  return destination;
-}
+#include "../tcos_memory.h"
 
 /* A service called with arguments that are 64 bits already (a value that does not fit a 32-bit argument). */
 static U wow_service64(U32 number, const U64* arguments) {
