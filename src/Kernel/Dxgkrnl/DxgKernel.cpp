@@ -510,6 +510,69 @@ NtStatus Kernel::destroy_allocation(ProcessId pid, Handle allocation) {
   return status::kSuccess;
 }
 
+NtStatus Kernel::write_buffers(ProcessId pid, ArrayView<const BufferWrite> writes) {
+  kernel::ScopedMutex g(lock_);
+  Process* p = find_process(pid);
+  if (!p) return status::kInvalidHandle;
+  for (const BufferWrite& w : writes) {
+    AllocRec* rec = p->allocations.raw(w.allocation);
+    if (!rec) return status::kInvalidHandle;
+    const Allocation& a = *rec->allocation;
+    if (rec->locked || !a.is_buffer() || a.is_heap() || a.desc().flags & kAllocReserved) return status::kInvalidParameter;
+    const uint64_t size = a.backing().size();
+    if (w.offset > size || w.bytes.size() > size - w.offset) return status::kInvalidParameter;
+  }
+  // (queued work that uses them is run first, as for a lock; one still waiting for a fence keeps them busy)
+  for (const BufferWrite& w : writes) {
+    Allocation& a = *p->allocations.raw(w.allocation)->allocation;
+    if (Adapter* adapter = adapter_of_locked(a)) {
+      if (adapter->allocation_in_use(a)) adapter->pump();
+      if (adapter->allocation_in_use(a)) return status::kGraphicsAllocationBusy;
+      adapter->complete_pending_results(a);
+    }
+  }
+  for (const BufferWrite& w : writes) {
+    Allocation& a = *p->allocations.raw(w.allocation)->allocation;
+    if (w.bytes.empty()) continue;
+    if (a.gpu_newer() && !a.manager().read_back(a)) return status::kInvalidDeviceState;   // (the rest of it is what the GPU wrote)
+    if (!a.writable_backing().subview(w.offset, w.bytes.size()).copy_from(w.bytes)) return status::kInvalidDeviceState;
+    a.manager().note_cpu_write_range(a, w.offset, w.bytes.size());
+  }
+  return status::kSuccess;
+}
+
+NtStatus Kernel::read_buffers(ProcessId pid, ArrayView<const BufferRead> reads, ByteWriter& out) {
+  kernel::ScopedMutex g(lock_);
+  Process* p = find_process(pid);
+  if (!p) return status::kInvalidHandle;
+  uint64_t total = 0;
+  for (const BufferRead& r : reads) {
+    AllocRec* rec = p->allocations.raw(r.allocation);
+    if (!rec) return status::kInvalidHandle;
+    const Allocation& a = *rec->allocation;
+    if (!a.is_buffer() || a.is_heap() || a.desc().flags & kAllocReserved) return status::kInvalidParameter;
+    const uint64_t size = a.backing().size();
+    if (r.offset > size || r.size > size - r.offset) return status::kInvalidParameter;
+    total += (r.size + 3) & ~uint64_t{3};
+  }
+  if (total > out.space()) return status::kBufferTooSmall;
+  for (const BufferRead& r : reads) {
+    Allocation& a = *p->allocations.raw(r.allocation)->allocation;
+    if (Adapter* adapter = adapter_of_locked(a)) {
+      if (adapter->allocation_in_use(a)) adapter->pump();
+      if (adapter->allocation_in_use(a)) return status::kGraphicsAllocationBusy;
+      adapter->complete_pending_results(a, r.offset, r.size);
+    }
+  }
+  for (const BufferRead& r : reads) {
+    Allocation& a = *p->allocations.raw(r.allocation)->allocation;
+    if (!a.manager().read_back_range(a, r.offset, r.size)) return status::kInvalidDeviceState;
+    out.bytes(a.backing().subview(r.offset, r.size));
+    out.zeros((4 - r.size % 4) % 4);
+  }
+  return out.ok() ? status::kSuccess : status::kBufferTooSmall;
+}
+
 NtStatus Kernel::query_stream_output(ProcessId pid, Handle allocation, uint64_t* offset) {
   kernel::ScopedMutex g(lock_);
   Process* p = find_process(pid);
@@ -1569,6 +1632,39 @@ NtStatus Kernel::escape_d3d12(ProcessId pid, Handle device, uint32_t op, ByteRea
         out.le32(static_cast<uint32_t>(offset >> 32));
       }
       return st;
+    }
+    case EscapeOp::ReadBuffers: {
+      const uint32_t count = in.le32();
+      if (!in.ok() || count == 0 || count > kMaxAllocationList || in.remaining() != uint64_t{count} * 16) return status::kInvalidParameter;
+      List<BufferRead> reads(allocator_);
+      for (uint32_t i = 0; i < count; ++i) {
+        BufferRead r;
+        r.allocation = in.le32();
+        r.offset = in.le64();
+        r.size = in.le32();
+        if (!reads.push_back(r)) return status::kNoMemory;
+      }
+      if (!in.ok()) return status::kInvalidParameter;
+      return read_buffers(pid, reads.view(), out);
+    }
+    case EscapeOp::WriteBuffers: {
+      const uint32_t count = in.le32();
+      if (!in.ok() || count == 0 || count > kMaxAllocationList || in.remaining() / 16 < count) return status::kInvalidParameter;
+      List<BufferWrite> writes(allocator_);
+      List<uint32_t> sizes(allocator_);
+      for (uint32_t i = 0; i < count; ++i) {
+        BufferWrite w;
+        w.allocation = in.le32();
+        w.offset = in.le64();
+        const uint32_t size = in.le32();
+        if (!writes.push_back(w) || !sizes.push_back(size)) return status::kNoMemory;
+      }
+      for (uint32_t i = 0; i < count; ++i) {
+        writes[i].bytes = in.take(sizes[i]);
+        in.skip((4 - sizes[i] % 4) % 4);
+      }
+      if (!in.ok() || !in.at_end()) return status::kInvalidParameter;
+      return write_buffers(pid, writes.view());
     }
     case EscapeOp::QuerySync: {
       const Handle sync = in.le32();

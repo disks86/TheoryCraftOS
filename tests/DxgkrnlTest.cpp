@@ -831,6 +831,98 @@ void test_work_signal() {
   CHECK(wrong == 0 && bad_reads.load() == 0 && signal.told.load() >= kRounds);
 }
 
+// write_buffers / read_buffers (the WriteBuffers and ReadBuffers escapes): bytes written into buffers in one call, the device's copy getting only the bytes written
+// (a vertex buffer drawn from, then its colours alone rewritten: the next draw has the new colour and the old positions), ranges read back, and every refusal
+// before anything is written.
+void test_buffer_writes() {
+  Env e;
+  Handle rt = e.alloc(kTarget, Format::A8R8G8B8, 16, 16), vb = e.buffer(kAllocVertexBuffer, 3 * 28), other = e.buffer(kAllocVertexBuffer, 64);
+  Handle pipe = make_colored_pipeline(e);
+  CHECK(write_triangle(e, vb, 1, 0, 0));
+  const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  auto draw = [&]() {
+    CommandWriter w(e.allocator);
+    w.begin_pass(0, kNoAllocation, kPassClearColor, {0, 0, 0, 1}, 1, 0);
+    w.bind_pipeline(pipe);
+    w.bind_vertex_buffer(1);
+    w.push_constants(floats(identity, 16));
+    w.set_viewport({0, 0, 16, 16, 0, 1});
+    w.set_scissor({0, 0, 16, 16});
+    w.draw(3);
+    w.end_pass();
+    return w.ok() && e.render(w, {rt, vb}) == status::kSuccess;
+  };
+  CHECK(draw() && e.pixel(rt, 8, 8) == 0xFFFF0000);      // (red: the device has the buffer now)
+  // (each vertex is x, y, z, r, g, b, a: its colour's first three floats at 12 within each 28 bytes - written alone, as three ranges in one call, and another buffer)
+  const float green[3] = {0, 1, 0};
+  const uint8_t junk[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  Kernel::BufferWrite writes[4];
+  for (uint32_t v = 0; v < 3; ++v) writes[v] = {vb, uint64_t{v} * 28 + 12, floats(green, 3)};
+  writes[3] = {other, 60, ConstByteView(junk, 4)};
+  CHECK(e.kernel.write_buffers(kPid, ArrayView<const Kernel::BufferWrite>(writes, 4)) == status::kSuccess);
+  CHECK(draw() && e.pixel(rt, 8, 8) == 0xFF00FF00 && e.pixel(rt, 0, 0) == 0xFF00FF00);      // (green, and the positions as they were: the whole target)
+  // read back: the colour of vertex 1 and the other buffer's last word, one range after another
+  const Kernel::BufferRead reads[2] = {{vb, 28 + 12, 12}, {other, 60, 4}};
+  uint8_t out_bytes[16] = {};
+  ByteWriter out{ByteView(out_bytes, 16)};
+  CHECK(e.kernel.read_buffers(kPid, ArrayView<const Kernel::BufferRead>(reads, 2), out) == status::kSuccess && out.position() == 16);
+  float got[3];
+  memcpy(got, out_bytes, 12);
+  CHECK(got[0] == 0 && got[1] == 1 && got[2] == 0 && memcmp(out_bytes + 12, junk, 4) == 0);
+  uint8_t small_bytes[8];
+  ByteWriter small{ByteView(small_bytes, 8)};
+  CHECK(e.kernel.read_buffers(kPid, ArrayView<const Kernel::BufferRead>(reads, 2), small) == status::kBufferTooSmall);
+  // refusals, with nothing written: a range past the end, a texture, an unknown handle, a locked buffer
+  const uint8_t ones[4] = {0xFF, 0xFF, 0xFF, 0xFF};
+  Kernel::BufferWrite bad[2] = {{other, 0, ConstByteView(ones, 4)}, {other, 62, ConstByteView(ones, 4)}};
+  CHECK(e.kernel.write_buffers(kPid, ArrayView<const Kernel::BufferWrite>(bad, 2)) == status::kInvalidParameter);
+  bad[1] = {rt, 0, ConstByteView(ones, 4)};
+  CHECK(e.kernel.write_buffers(kPid, ArrayView<const Kernel::BufferWrite>(bad, 2)) == status::kInvalidParameter);
+  bad[1] = {0x4444, 0, ConstByteView(ones, 4)};
+  CHECK(e.kernel.write_buffers(kPid, ArrayView<const Kernel::BufferWrite>(bad, 2)) == status::kInvalidHandle);
+  LockResult held;
+  CHECK(e.kernel.lock(kPid, vb, 0, 0, &held) == status::kSuccess);
+  bad[1] = {vb, 0, ConstByteView(ones, 4)};
+  CHECK(e.kernel.write_buffers(kPid, ArrayView<const Kernel::BufferWrite>(bad, 2)) == status::kInvalidParameter);
+  e.kernel.unlock(kPid, vb);
+  uint8_t first[4] = {};
+  ByteWriter check{ByteView(first, 4)};
+  const Kernel::BufferRead start = {other, 0, 4};
+  CHECK(e.kernel.read_buffers(kPid, ArrayView<const Kernel::BufferRead>(&start, 1), check) == status::kSuccess && first[0] == 0 && first[3] == 0);      // (untouched)
+  const Kernel::BufferRead past = {other, 62, 4};
+  ByteWriter any{ByteView(out_bytes, 16)};
+  CHECK(e.kernel.read_buffers(kPid, ArrayView<const Kernel::BufferRead>(&past, 1), any) == status::kInvalidParameter);
+  // The escapes: a good request, then each one cut short and with every bit flipped in turn - refused or done, never more than the buffers hold.
+  std::vector<uint8_t> write_request;
+  auto word = [](std::vector<uint8_t>& v, uint32_t x) { for (int k = 0; k < 4; ++k) v.push_back(static_cast<uint8_t>(x >> (8 * k))); };
+  word(write_request, static_cast<uint32_t>(EscapeOp::WriteBuffers)), word(write_request, 2);
+  word(write_request, other), word(write_request, 8), word(write_request, 0), word(write_request, 6);
+  word(write_request, other), word(write_request, 32), word(write_request, 0), word(write_request, 4);
+  for (int k = 0; k < 8; ++k) write_request.push_back(static_cast<uint8_t>(0x40 + k));   // (6 bytes, padded to 8)
+  for (int k = 0; k < 4; ++k) write_request.push_back(static_cast<uint8_t>(0x50 + k));
+  std::vector<uint8_t> read_request;
+  word(read_request, static_cast<uint32_t>(EscapeOp::ReadBuffers)), word(read_request, 2);
+  word(read_request, other), word(read_request, 8), word(read_request, 0), word(read_request, 6);
+  word(read_request, other), word(read_request, 32), word(read_request, 0), word(read_request, 4);
+  uint8_t reply[64];
+  uint32_t reply_bytes = 0;
+  CHECK(e.kernel.escape(kPid, e.dev, ConstByteView(write_request.data(), write_request.size()), ByteView(reply, 64), &reply_bytes) == status::kSuccess);
+  CHECK(e.kernel.escape(kPid, e.dev, ConstByteView(read_request.data(), read_request.size()), ByteView(reply, 64), &reply_bytes) == status::kSuccess && reply_bytes == 12 &&
+        reply[0] == 0x40 && reply[5] == 0x45 && reply[6] == 0 && reply[8] == 0x50 && reply[11] == 0x53);
+  for (const std::vector<uint8_t>* request : {&write_request, &read_request}) {
+    for (size_t cut = 4; cut < request->size(); ++cut)
+      CHECK(e.kernel.escape(kPid, e.dev, ConstByteView(request->data(), cut), ByteView(reply, 64), &reply_bytes) != status::kSuccess);
+    std::vector<uint8_t> flipped = *request;
+    for (size_t bit = 32; bit < flipped.size() * 8; ++bit) {      // (past the op word)
+      flipped[bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
+      reply_bytes = 0;
+      (void)e.kernel.escape(kPid, e.dev, ConstByteView(flipped.data(), flipped.size()), ByteView(reply, 64), &reply_bytes);
+      CHECK(reply_bytes <= 64);
+      flipped[bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
+    }
+  }
+}
+
 void test_stream_errors() {
   Env e;
   Handle rt = e.alloc(kTarget, Format::A8R8G8B8, 8, 8), vb = e.buffer(kAllocVertexBuffer, 3 * 28), ib = e.buffer(kAllocIndexBuffer, 12), tex = e.alloc(kTexture, Format::A8R8G8B8, 4, 4);
@@ -12442,6 +12534,7 @@ int main() {
   test_stream_errors();
   test_index_range_cache();
   test_work_signal();
+  test_buffer_writes();
   test_unbound_vertex_buffers();
   test_stream_fuzz();
   test_fault();

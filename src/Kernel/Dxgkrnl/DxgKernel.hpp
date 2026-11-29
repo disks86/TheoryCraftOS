@@ -107,6 +107,12 @@ enum class EscapeOp : uint32_t {
   // SetMirror (mirror, mode, channels, count, count source allocations [, count subresources: level | layer << 16]): VidMm::set_mirror - the mirror shows the sources (count 0: no
   // longer a mirror), each a subresource of it when the words follow (graphics::kFeature2MipmappedLayers), else level 0 of a 2D one
   SetMirror = 18,
+  // WriteBuffers (count, then count times: allocation, offset lo, hi, size; then each one's bytes, padded to a word): write_buffers - bytes the CPU wrote into
+  // buffers, given at once for a submission's upload buffers (d3d12.dll: what was a lock, a copy and an unlock for each)
+  WriteBuffers = 19,
+  // ReadBuffers (count, then count times: allocation, offset lo, hi, size) -> each one's bytes, padded to a word: read_buffers - a program reading back the part of
+  // a buffer it needs (d3d12.dll's Map of a readback buffer with a range: what was a lock of the whole of it)
+  ReadBuffers = 20,
 };
 
 // A render target lent to a compositor that draws on the same device (Kernel::acquire_image).
@@ -239,6 +245,23 @@ class Kernel {
   NtStatus destroy_sync(ProcessId pid, Handle sync);
   NtStatus query_sync(ProcessId pid, Handle sync, uint64_t* value);
   // How far the last stream output into a kAllocStreamOutput allocation got (the offset the next appending one starts at).
+  // Writes `bytes` into buffers at `offset`, as a lock, a copy and an unlock of each would - queued work that uses one is run first (not waited for: one that is
+  // still queued behind a fence makes it kGraphicsAllocationBusy) - in one call. The device's copies get those bytes alone at their next use
+  // (VidMm::note_cpu_write_range). Everything is checked first: an allocation that is not a buffer, is locked, is tiled, or a range past its end fails the
+  // call and nothing is written.
+  struct BufferWrite {
+    Handle allocation = 0;
+    uint64_t offset = 0;
+    ConstByteView bytes;
+  };
+  NtStatus write_buffers(ProcessId pid, ArrayView<const BufferWrite> writes);
+  // Reads bytes of buffers into `out`, one range after another (each padded to a word): queued work that uses one is run first and query results due in the range
+  // are counted, as for a lock; what the GPU wrote there comes back from the device (that range alone: VidMm::read_back_range). Checked first, as write_buffers.
+  struct BufferRead {
+    Handle allocation = 0;
+    uint64_t offset = 0, size = 0;
+  };
+  NtStatus read_buffers(ProcessId pid, ArrayView<const BufferRead> reads, ByteWriter& out);
   NtStatus query_stream_output(ProcessId pid, Handle allocation, uint64_t* offset);
   NtStatus signal_sync_cpu(ProcessId pid, ArrayView<const Handle> syncs, ArrayView<const uint64_t> values);
   // Waits until all (or any) of the objects reach their values. kTimeout when they do not within `timeout_ns` (0: just look; ~0: forever). Without a wait hook it never sleeps.

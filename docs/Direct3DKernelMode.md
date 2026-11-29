@@ -31,7 +31,10 @@ system calls are thin.
   kernel's lock - fair - let go in between), while the program records its next frame; a call that needs queued work done still runs it first itself - a lock
   of an allocation a queued submission uses, a CPU wait, an export, `context_idle`, `query_stream_output` -, and a fence's value (`query_sync`) is what the
   work run so far signalled. Heaven's Direct3D 11 went from 9.9 to 14.1 FPS (Direct3D 9 1.1 to 1.8); the program's calls now wait for the kernel's lock while the worker runs a
-  stream (its locks, ~5000 a second, are what is left to cut).
+  stream. Those locks are gone: `d3d12.dll` sends the bytes a frame wrote into its upload buffers in a few `WriteBuffers` escapes (op 19: allocation, offset,
+  bytes; every entry checked before any is written, a buffer busy on a queued submission run first or `STATUS_DEVICE_BUSY`) and reads a readback buffer's
+  mapped range with `ReadBuffers` (op 20), and a buffer's backing keeps the range the CPU changed (`note_cpu_write_range`), so only that range is uploaded.
+  `Map`/`Unmap` honour their read and written ranges (null for everything, empty for nothing). Heaven: 14.1 -> 14.3-14.6 FPS; its profile is now flat.
 
 ## Memory (VidMm)
 

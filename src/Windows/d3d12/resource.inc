@@ -60,6 +60,7 @@ struct Resource {
   int cpu_readback;            /* the GPU writes it, the CPU reads */
   LONG map_count;
   int dirty;
+  UINT64 written_lo, written_hi;   /* (dirty: the bytes of the shadow written since the kernel had it - Unmap's ranges) */
   UINT64 sum;                  /* of the shadow as the kernel has it */
   int pushed;
   int cpu_texture;             /* a texture of a custom heap the CPU sees: WriteToSubresource / ReadFromSubresource lock the kernel's image */
@@ -89,10 +90,30 @@ static Resource *g_cpu_resources;
 static const GUID *const g_resource_iids[] = {&IID_ID3D12Object, &IID_ID3D12DeviceChild, &IID_ID3D12Pageable, &IID_ID3D12Resource, &IID_ID3D12Resource1, &IID_ID3D12Resource2, NULL};
 static const GUID *const g_heap_iids[] = {&IID_ID3D12Object, &IID_ID3D12DeviceChild, &IID_ID3D12Pageable, &IID_ID3D12Heap, &IID_ID3D12Heap1, NULL};
 
+/* A hash of the shadow (has a mapped buffer changed since it was sent?): eight bytes at a time, then the rest. */
 static UINT64 fnv(const BYTE *p, UINT64 n) {
-  UINT64 h = 1469598103934665603ull;
-  for (UINT64 i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+  UINT64 h = 1469598103934665603ull, i = 0;
+  for (; i + 8 <= n; i += 8) {
+    UINT64 w;
+    memcpy(&w, p + i, 8);
+    h = (h ^ w) * 1099511628211ull;
+    h ^= h >> 29;
+  }
+  for (; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
   return h;
+}
+
+/* Notes that bytes [lo, hi) of the shadow were written (dirty: sent with the next submission, those bytes alone). */
+static void res_mark_written(Resource *r, UINT64 lo, UINT64 hi) {
+  const UINT64 n = r->desc.Width;
+  if (hi > n) hi = n;
+  if (lo >= hi) return;
+  if (!r->dirty) { r->written_lo = lo, r->written_hi = hi; }
+  else {
+    if (lo < r->written_lo) r->written_lo = lo;
+    if (hi > r->written_hi) r->written_hi = hi;
+  }
+  r->dirty = 1;
 }
 
 /* Sends the CPU's copy to the kernel when it changed. A buffer mapped now may have been written at any time, so its copy is compared by a hash with what was
@@ -111,6 +132,27 @@ static void res_push(Resource *r) {
   r->sum = watched ? sum : ~sum;      /* (unwatched: no hash taken; the next comparison, once mapped again, sends it) */
   r->pushed = 1;
   r->dirty = 0;
+  r->written_lo = r->written_hi = 0;
+}
+/* Reads bytes [lo, hi) of the kernel's copy into the CPU's (a ReadBuffers escape: that part alone, where a lock maps and copies all of it); the whole of it the old
+ * way when the escape is refused. */
+static void res_pull(Resource *r);
+static void res_pull_range(Resource *r, UINT64 lo, UINT64 hi) {
+  if (!r->shadow || !r->alloc) return;
+  if (hi > r->desc.Width) hi = r->desc.Width;
+  if (lo >= hi) return;
+  if (hi - lo > (16u << 20)) { res_pull(r); return; }
+  const UINT size = (UINT)(hi - lo);
+  const SIZE_T bytes = 24 + (((SIZE_T)size + 3) & ~(SIZE_T)3);
+  UINT *buffer = mem_alloc(bytes);
+  NTSTATUS st = (NTSTATUS)0xC0000017;
+  if (buffer) {
+    buffer[0] = ESC_READ_BUFFERS, buffer[1] = 1, buffer[2] = r->alloc, buffer[3] = (UINT)lo, buffer[4] = (UINT)(lo >> 32), buffer[5] = size;
+    st = kmt_escape(r->d.dev->adapter, r->d.dev->kdev, buffer, (UINT)bytes);
+    if (KMT_OK(st)) memcpy(r->shadow + lo, buffer, size);
+    mem_free(buffer);
+  }
+  if (!KMT_OK(st)) res_pull(r);
 }
 /* Reads the kernel's copy into the CPU's. */
 static void res_pull(Resource *r) {
@@ -120,10 +162,82 @@ static void res_pull(Resource *r) {
   memcpy(r->shadow, data, (SIZE_T)(r->desc.Width < r->bytes ? r->desc.Width : r->bytes));
   kmt_unlock(r->d.dev->kdev, r->alloc);
 }
+/* Sends every upload buffer's new bytes to the kernel before a submission: what was written since the last time (Unmap's ranges), or the whole of one still mapped
+ * whose hash changed, or one never sent. They go together in WriteBuffers escapes (one call for many buffers, and only the bytes written - a lock, a copy of the
+ * whole buffer and an unlock each were the most of a game's calls into the kernel); a buffer the escape is refused for goes the old way (res_push). */
+#define PUSH_ESCAPE_BYTES (2u << 20)
+#define PUSH_ENTRIES 256u
+typedef struct PushEntry { Resource *r; UINT64 lo, hi, sum; } PushEntry;
+static void res_push_batch(Dev *dev, PushEntry *e, UINT n) {
+  if (!n) return;
+  SIZE_T bytes = 8 + (SIZE_T)n * 16;
+  for (UINT i = 0; i < n; ++i) bytes += (SIZE_T)((e[i].hi - e[i].lo + 3) & ~(UINT64)3);
+  UINT *request = mem_alloc(bytes);
+  NTSTATUS st = (NTSTATUS)0xC0000017;
+  if (request) {
+    UINT w = 0;
+    request[w++] = ESC_WRITE_BUFFERS;
+    request[w++] = n;
+    for (UINT i = 0; i < n; ++i) {
+      request[w++] = e[i].r->alloc;
+      request[w++] = (UINT)e[i].lo;
+      request[w++] = (UINT)(e[i].lo >> 32);
+      request[w++] = (UINT)(e[i].hi - e[i].lo);
+    }
+    BYTE *data = (BYTE *)(request + w);
+    for (UINT i = 0; i < n; ++i) {
+      const SIZE_T size = (SIZE_T)(e[i].hi - e[i].lo);
+      memcpy(data, e[i].r->shadow + e[i].lo, size);
+      memset(data + size, 0, ((size + 3) & ~(SIZE_T)3) - size);
+      data += (size + 3) & ~(SIZE_T)3;
+    }
+    st = kmt_escape(dev->adapter, dev->kdev, request, (UINT)bytes);
+    mem_free(request);
+  }
+  for (UINT i = 0; i < n; ++i) {
+    Resource *r = e[i].r;
+    if (!KMT_OK(st)) { res_push(r); continue; }      /* (one at a time, as before: a lock waits where the escape would not) */
+    r->sum = r->map_count > 0 ? e[i].sum : ~e[i].sum;
+    r->pushed = 1;
+    r->dirty = 0;
+    r->written_lo = r->written_hi = 0;
+  }
+}
+
 static void res_push_all(void) {
   EnterCriticalSection(&g_lock);
-  for (Resource *r = g_cpu_resources; r; r = r->next_cpu)
-    if (r->cpu_upload && (r->map_count > 0 || r->dirty || !r->pushed)) res_push(r);
+  PushEntry entries[PUSH_ENTRIES];
+  UINT n = 0;
+  SIZE_T bytes = 0;
+  Dev *dev = NULL;
+  for (Resource *r = g_cpu_resources; r; r = r->next_cpu) {
+    if (!r->cpu_upload || !r->shadow || !r->alloc) continue;
+    const UINT64 size = r->desc.Width;
+    UINT64 lo = 0, hi = 0, sum = 0;
+    if (r->map_count > 0) {      /* (mapped: written at any time - its hash says whether it changed) */
+      sum = fnv(r->shadow, size);
+      if (!r->pushed || sum != r->sum || r->dirty) lo = 0, hi = size;
+    } else if (!r->pushed) {
+      lo = 0, hi = size;
+    } else if (r->dirty) {
+      lo = r->written_lo, hi = r->written_hi;
+    }
+    if (lo >= hi) continue;
+    /* (one device's buffers to an escape; one that does not fit what is gathered goes in the next) */
+    if (n && (r->d.dev != dev || n == PUSH_ENTRIES || bytes + (SIZE_T)(hi - lo) > PUSH_ESCAPE_BYTES)) {
+      res_push_batch(dev, entries, n);
+      n = 0, bytes = 0;
+    }
+    if (hi - lo > PUSH_ESCAPE_BYTES) {      /* (more than an escape takes: the old way) */
+      res_push(r);
+      continue;
+    }
+    dev = r->d.dev;
+    entries[n].r = r, entries[n].lo = lo, entries[n].hi = hi, entries[n].sum = sum;
+    ++n;
+    bytes += (SIZE_T)(hi - lo);
+  }
+  res_push_batch(dev, entries, n);
   LeaveCriticalSection(&g_lock);
 }
 
@@ -1193,9 +1307,12 @@ static HRESULT STDMETHODCALLTYPE res_Map(Resource *This, UINT sub, const D3D12_R
     return S_OK;
   }
   if (sub != 0 || !This->shadow) return E_INVALIDARG;
-  if (This->cpu_readback) res_pull(This);
-  InterlockedIncrement(&This->map_count);
-  This->dirty = 1;
+  /* (a readback buffer: what the program says it reads - all of it for no range, nothing for an empty one -; the rest of the shadow stays as it was) */
+  if (This->cpu_readback) {
+    if (!read) res_pull(This);
+    else if (read->Begin < read->End) res_pull_range(This, read->Begin, read->End);
+  }
+  InterlockedIncrement(&This->map_count);      /* (while it is mapped, a submission compares its hash: res_push_all) */
   if (data) *data = This->shadow;
   return S_OK;
 }
@@ -1208,7 +1325,13 @@ static void STDMETHODCALLTYPE res_Unmap(Resource *This, UINT sub, const D3D12_RA
     LeaveCriticalSection(&g_lock);
   }
   if (This->map_count > 0) InterlockedDecrement(&This->map_count);
-  if (!This->cpu_texture) This->dirty = 1;
+  if (!This->cpu_texture) {
+    /* (what the program says it wrote - all of it for no range, nothing for an empty one -: what the next submission sends) */
+    EnterCriticalSection(&g_lock);
+    if (!written) res_mark_written(This, 0, This->desc.Width);
+    else if (written->Begin < written->End) res_mark_written(This, written->Begin, written->End);
+    LeaveCriticalSection(&g_lock);
+  }
 }
 static D3D12_RESOURCE_DESC *STDMETHODCALLTYPE res_GetDesc(Resource *This, D3D12_RESOURCE_DESC *ret) { *ret = This->desc; return ret; }
 static D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE res_GetGPUVirtualAddress(Resource *This) { return This->va; }

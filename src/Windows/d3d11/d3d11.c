@@ -665,7 +665,11 @@ static void so_collect(Dev *d);
 static void flush(Dev *d) {
   if (!d->recorded) return;
   measures_resolve(d);      /* (what the kernel measured for the queries goes into memory the CPU reads after the list ran) */
-  if (d->ring_used) { void *p = NULL; if (SUCCEEDED(ID3D12Resource_Map(d->ring, 0, NULL, &p))) ID3D12Resource_Unmap(d->ring, 0, NULL); }      /* (the constants go with the list) */
+  if (d->ring_used) {      /* (the constants go with the list: the part of the ring it used, which d3d12.dll sends alone) */
+    void *p = NULL;
+    const D3D12_RANGE used = {0, d->ring_used};
+    if (SUCCEEDED(ID3D12Resource_Map(d->ring, 0, NULL, &p))) ID3D12Resource_Unmap(d->ring, 0, &used);
+  }
   ID3D12GraphicsCommandList_Close(d->list);
   ID3D12CommandList *lists[1] = {(ID3D12CommandList *)d->list};
   ID3D12CommandQueue_ExecuteCommandLists(d->queue, 1, lists);

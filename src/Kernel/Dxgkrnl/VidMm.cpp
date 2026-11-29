@@ -730,12 +730,12 @@ void VidMm::flush_heap_writers(Allocation& heap, const Allocation* except) {
 void VidMm::heap_changed(Allocation& heap, const Allocation* except) {
   for (Allocation* other : heap.placed_) {
     if (other == except) continue;
-    other->device_stale_ = other->cpu_written_ = true;
+    other->stale_all(), other->cpu_written_ = true;
     ++other->version_;
   }
   for (Allocation* other : heap.tile_users_) {
     if (other == except) continue;
-    other->device_stale_ = other->cpu_written_ = true;
+    other->stale_all(), other->cpu_written_ = true;
     ++other->version_;
   }
 }
@@ -826,7 +826,7 @@ void VidMm::scatter_tiles(Allocation& a) {
 void VidMm::settle_tiles(Allocation& a) {
   scatter_tiles(a);
   gather_tiles(a);
-  a.device_stale_ = true;
+  a.stale_all();
 }
 
 // A reserved texture's device image learns which of its tiles are mapped (graphics::ImageResidency): one byte per tile of each slice's standard levels, then one for the slice's
@@ -888,7 +888,7 @@ NtStatus VidMm::map_tiles(Allocation& reserved, uint32_t first, const SharedPoin
     b.offset = heap_offset + uint64_t{i} * kTileBytes;
   }
   for (const SharedPointer<Allocation>& o : old_heaps) forget_tile_user(*o, reserved);
-  reserved.device_stale_ = true;
+  reserved.stale_all();
   return status::kSuccess;
 }
 
@@ -939,34 +939,38 @@ bool VidMm::upload(Allocation& a) {
 
 bool VidMm::upload_contents(Allocation& a) {
   if (a.buffer_) {
+    // (only the bytes written since the device last had them: note_cpu_write_range - an upload buffer a program writes a part of at a time)
     ByteView mapped = a.buffer_->map();
-    const bool ok = mapped.copy_from(ConstByteView(a.cpu_));
-    a.buffer_->unmap();
+    const uint64_t size = a.cpu_.size() < mapped.size() ? a.cpu_.size() : mapped.size();
+    const uint64_t lo = a.stale_lo_ < size ? a.stale_lo_ : size, hi = a.stale_hi_ < size ? a.stale_hi_ : size;
+    const bool ok = lo >= hi || mapped.subview(lo, hi - lo).copy_from(ConstByteView(a.cpu_).subview(lo, hi - lo));
+    if (lo == 0 && hi == size) a.buffer_->unmap();
+    else a.buffer_->unmap_range(lo, hi - lo);
     if (!ok) return false;
-    a.device_stale_ = false;
+    a.stale_none();
     return true;
   }
   if (!a.image_) return false;
   if (a.desc_.samples != 1) {
-    a.device_stale_ = false;   // (a multisampled target has no pixels of the CPU's to upload)
+    a.stale_none();   // (a multisampled target has no pixels of the CPU's to upload)
     return true;
   }
   if (a.is_depth()) {
     // (nothing to upload: the contents of a depth buffer start undefined - but a reserved one's, its tiles gathered: every subresource's depth plane, IImage::write_depth_subresource)
     if (a.reserved_ && !move_depth_planes(a, true)) return false;
-    a.device_stale_ = false;
+    a.stale_none();
     return true;
   }
   // (every layer of every level, a 2D image of its own: IImage::write_subresource, or the _float form for the wide formats)
   const Format f = a.desc_.format;
   if (dxgk::is_compressed(f)) {
     if (!upload_compressed(a)) return false;
-    a.device_stale_ = false;
+    a.stale_none();
     return true;
   }
   if (is_packed32(f)) {
     if (!upload_packed32(a)) return false;
-    a.device_stale_ = false;
+    a.stale_none();
     return true;
   }
   const bool wide = dxgk::is_wide(f), convert = !is_plain_bgra(f);
@@ -1006,7 +1010,7 @@ bool VidMm::upload_contents(Allocation& a) {
       if (!ok && a.cpu_written_) return false;
     }
   }
-  a.device_stale_ = false;
+  a.stale_none();
   return true;
 }
 
@@ -1102,6 +1106,17 @@ bool VidMm::read_back_packed32(Allocation& a) {
   return true;
 }
 
+bool VidMm::read_back_range(Allocation& a, uint64_t offset, uint64_t size) {
+  // (a buffer the GPU wrote, of its own: that part of the device's contents into the backing - the rest stays the device's, and the allocation stays GPU-newer;
+  // anything else: as read_back)
+  if (!a.gpu_newer_ || !a.buffer_ || a.reserved_ || a.heap_) return read_back(a);
+  if (!a.buffer_->read_back()) return false;
+  ConstByteView mapped = a.buffer_->map();
+  const uint64_t limit = a.cpu_.size() < mapped.size() ? a.cpu_.size() : mapped.size();
+  if (offset > limit || size > limit - offset) return read_back(a);
+  return a.cpu_.subview(offset, size).copy_from(mapped.subview(offset, size));
+}
+
 bool VidMm::read_back(Allocation& a) {
   if (dxgk::is_compressed(a.desc_.format)) {   // (sampled only: the GPU never writes it)
     a.gpu_newer_ = false;
@@ -1188,17 +1203,34 @@ bool overlaps(const Allocation& a, const Allocation& b) {
 }  // namespace
 
 void VidMm::note_cpu_write(Allocation& a) {
-  a.device_stale_ = true;
+  a.stale_all();
   a.cpu_written_ = true;
   ++a.version_;
   if (a.reserved_) scatter_tiles(a);
   if (a.heap_)
     for (Allocation* other : a.heap_->placed_)
       if (other != &a && overlaps(a, *other)) {
-        other->device_stale_ = other->cpu_written_ = true;   // (its device object is out of date, and what it holds is now written by someone)
+        other->stale_all(), other->cpu_written_ = true;   // (its device object is out of date, and what it holds is now written by someone)
         ++other->version_;
       }
 }
+void VidMm::note_cpu_write_range(Allocation& a, uint64_t offset, uint64_t size) {
+  // (a buffer of its own: the device lacks only this part, with what it lacked already; anything else - an image, a placed or reserved allocation - as a whole)
+  const bool ranged = a.is_buffer() && !a.heap_ && !a.reserved_ && !a.is_heap();
+  const bool was_stale = a.device_stale_;
+  const uint64_t old_lo = a.stale_lo_, old_hi = a.stale_hi_;
+  note_cpu_write(a);   // (the version, overlapping placed allocations: as any write; the whole of it stale)
+  if (!ranged) return;
+  const uint64_t total = a.cpu_.size();
+  const uint64_t begin = offset < total ? offset : total, end = size < total - begin ? begin + size : total;
+  if (was_stale) {
+    a.stale_lo_ = begin < old_lo ? begin : old_lo;
+    a.stale_hi_ = end > old_hi ? end : old_hi;
+  } else {
+    a.stale_lo_ = begin, a.stale_hi_ = end;
+  }
+}
+
 void VidMm::note_gpu_write(Allocation& a) {
   a.gpu_newer_ = true;
   a.last_use_ = ++clock_;
@@ -1389,10 +1421,10 @@ bool VidMm::switch_alias(Allocation& outgoing, Allocation& incoming) {
   for (Allocation* other : outgoing.heap_->placed_)
     if (other != &outgoing && overlaps(outgoing, *other)) {
       if (other->gpu_newer_ && !read_back(*other)) return false;   // (what the GPU wrote there before: kept where it does not overlap)
-      other->device_stale_ = other->cpu_written_ = true;
+      other->stale_all(), other->cpu_written_ = true;
       ++other->version_;
     }
-  incoming.device_stale_ = incoming.cpu_written_ = true;
+  incoming.stale_all(), incoming.cpu_written_ = true;
   ++incoming.version_;
   return true;
 }
@@ -1402,7 +1434,7 @@ bool VidMm::evict(Allocation& a) {
   if (!a.resident()) return true;
   if (a.gpu_newer_) read_back(a);
   release_device_object(a);
-  a.device_stale_ = true;
+  a.stale_all();
   a.gpu_newer_ = false;
   return true;
 }
@@ -1454,7 +1486,7 @@ NtStatus VidMm::make_resident(Allocation& a) {
     release_device_object(a);
     return status::kNoMemory;
   }
-  a.device_stale_ = true;
+  a.stale_all();
   if (!upload(a)) {
     evict(a);
     return status::kInvalidDeviceState;

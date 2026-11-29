@@ -250,7 +250,7 @@ static void STDMETHODCALLTYPE list_WriteBufferImmediate(CmdList *l, UINT count, 
       l->immediate_used = 0;
     }
     memcpy(l->immediate->shadow + l->immediate_used, &params[i].Value, 4);
-    l->immediate->dirty = 1;
+    res_mark_written(l->immediate, l->immediate_used, l->immediate_used + 4);
     keep(l, (IUnknown *)dst);
     list_CopyBufferRegion(l, (ID3D12Resource *)dst, offset, (ID3D12Resource *)l->immediate, l->immediate_used, 4);
     l->immediate_used += 4;
@@ -550,7 +550,7 @@ static void uav_clear_texture(CmdList *l, const SoftDesc *d, Resource *r, const 
     Resource *fill = NULL;
     if (FAILED(resource_make(l->d.dev, &props, D3D12_HEAP_FLAG_NONE, &bd, NULL, 0, 0, &fill))) return;
     for (UINT64 at = 0; at < span; at += bytes) memcpy(fill->shadow + at, element, bytes);
-    fill->dirty = 1;
+    res_mark_written(fill, 0, span);
     const int kept_ = keep(l, (IUnknown *)fill);
     dx_Release(OBJ(fill));      /* (the list's reference keeps it until the list is reset) */
     if (!kept_) return;
@@ -596,7 +596,7 @@ static void uav_clear_list(CmdList *l, D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Re
     Resource *fill = NULL;
     if (FAILED(resource_make(l->d.dev, &props, D3D12_HEAP_FLAG_NONE, &bd, NULL, 0, 0, &fill))) return;
     for (UINT64 at = 0; at < span; at += bytes) memcpy(fill->shadow + at, element, span - at < bytes ? (SIZE_T)(span - at) : bytes);
-    fill->dirty = 1;
+    res_mark_written(fill, 0, span);
     const int kept_ = keep(l, (IUnknown *)fill);
     dx_Release(OBJ(fill));      /* (the list's reference keeps it until the list is reset) */
     if (!kept_) return;

@@ -185,6 +185,10 @@ class Allocation {
   uint64_t so_filled_ = 0;   // a stream output buffer: how far the last stream output into it got (kept while the device object is gone)
   uint64_t device_bytes_ = 0;    // what residency costs
   bool device_stale_ = true;     // the device object (if any) lacks the backing's current contents
+  // ... of a buffer, only these bytes (stale_all: everything; note_cpu_write_range narrows it when the device had the rest)
+  uint64_t stale_lo_ = 0, stale_hi_ = ~uint64_t{0};
+  void stale_all() { device_stale_ = true, stale_lo_ = 0, stale_hi_ = ~uint64_t{0}; }
+  void stale_none() { device_stale_ = false, stale_lo_ = 0, stale_hi_ = ~uint64_t{0}; }
   bool cpu_written_ = false;     // something other than the GPU wrote the backing since creation (a device that cannot take pixels may skip the upload of an allocation nobody wrote)
   uint32_t pending_results_ = 0;   // (the Adapter's pending query records that write it)
   bool gpu_newer_ = false;       // the device object holds contents the backing lacks
@@ -251,6 +255,10 @@ class VidMm {
   // heap that was written is stale afterwards. False when a read-back failed or the ranges are not inside the allocations.
   bool copy_tiles(Allocation& reserved, uint32_t first, uint32_t count, Allocation& buffer, uint64_t offset, bool to_buffer);
   void note_cpu_write(Allocation& a);
+  // The same for bytes [offset, offset + size) of it alone (a buffer of its own: the next upload sends only what was written since the last; otherwise as note_cpu_write).
+  void note_cpu_write_range(Allocation& a, uint64_t offset, uint64_t size);
+  // Bytes [offset, offset + size) of the backing made current (read_back for that part of a buffer of its own; otherwise read_back). False if the device would not give them.
+  bool read_back_range(Allocation& a, uint64_t offset, uint64_t size);
   void note_gpu_write(Allocation& a);
 
   // Mirrors: `mirror` (a texture of one sample, 2D or a 2D array, not placed or reserved) shows `sources` - 2D images of one level and sample of its size whose pixels have the

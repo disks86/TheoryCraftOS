@@ -154,7 +154,15 @@ static void measures_resolve(Dev *d) {
 static void measures_collect_batch(struct MeasureBatch *b) {
   if (!b->count) return;
   const BYTE *values = NULL;
-  if (FAILED(ID3D12Resource_Map(b->readback, 0, NULL, (void **)&values))) values = NULL;
+  /* (what the batch's measurements have: from the start to the end of the last kind's results they use - the samples, the statistics after all the samples, the
+   * streams after all the statistics -; the rest of the buffer is not read back) */
+  UINT what = 0;
+  for (UINT i = 0; i < b->count; ++i) what |= b->measures[i].what;
+  UINT64 end = MEASURE_SAMPLES_AT(b->count);
+  if (what & MEASURE_STATS) end = MEASURE_STATS_AT(b->count);
+  if (what & (MEASURE_STREAM(0) | MEASURE_STREAM(1) | MEASURE_STREAM(2) | MEASURE_STREAM(3))) end = MEASURE_STREAM_AT(b->count, 0);
+  const D3D12_RANGE read = {0, (SIZE_T)end};
+  if (FAILED(ID3D12Resource_Map(b->readback, 0, &read, (void **)&values))) values = NULL;
   for (UINT i = 0; i < b->count; ++i) {
     Measure *m = &b->measures[i];
     UINT64 samples = 0;
@@ -185,7 +193,8 @@ static void measures_collect_batch(struct MeasureBatch *b) {
     }
     m->count = 0;
   }
-  if (values) ID3D12Resource_Unmap(b->readback, 0, NULL);
+  const D3D12_RANGE none = {0, 0};      /* (nothing written) */
+  if (values) ID3D12Resource_Unmap(b->readback, 0, &none);
   b->count = 0;
 }
 

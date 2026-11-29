@@ -56,7 +56,7 @@ static int res_read(Resource *r, UINT64 offset, UINT64 n, void *dst) {
 
 static int res_write(Resource *r, UINT64 offset, const void *src, UINT64 n) {
   if (!r || offset > r->desc.Width || n > r->desc.Width - offset) return 0;
-  if (r->shadow) { memcpy(r->shadow + offset, src, (SIZE_T)n); r->dirty = 1; return 1; }
+  if (r->shadow) { memcpy(r->shadow + offset, src, (SIZE_T)n); res_mark_written(r, offset, offset + n); return 1; }
   void *data = NULL;
   if (!KMT_OK(kmt_lock(r->d.dev->kdev, r->alloc, 0, 0, &data))) return 0;
   memcpy((BYTE *)data + offset, src, (SIZE_T)n);
