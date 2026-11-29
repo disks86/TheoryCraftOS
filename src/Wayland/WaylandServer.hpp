@@ -192,6 +192,7 @@ class Server final : public desktop::IWindowsSession {
   bool draw_window_scaled(uint32_t window, graphics::IRenderer2D& device, int32_t x, int32_t y, uint32_t scale_percent, uint32_t* width, uint32_t* height) override;
   void move_window(uint32_t window, const desktop::WindowsRect& rect) override;
   void activate_window(uint32_t window) override;
+  uint64_t window_process(uint32_t window) override;
   void window_command(uint32_t window, Command command) override;
   void pointer(Pointer* out) override;
   bool cursor_picture(uint32_t cursor, uint32_t* system_id, List<uint32_t>* argb, uint32_t* width, uint32_t* height, int32_t* hot_x, int32_t* hot_y) override;

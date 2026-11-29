@@ -101,8 +101,9 @@ output. Checked against an oracle for every arithmetic instruction (swizzles, mo
 
 ## Scheduling and synchronization
 
-Each context has an in-order queue of render / signal / wait / present entries. `pump()` runs queue heads, highest priority first, contexts of one priority in turn, until
-everything is empty or waiting for a fence. Fences are 64-bit monotonic counters, semaphores count signals up to a limit; both can be signalled and waited on from the CPU
+Each context has an in-order queue of render / signal / wait / present entries. `pump()` runs queue heads until everything is empty or waiting for a fence. Which head
+goes next is the GPU scheduler's choice ([GpuScheduling.md](GpuScheduling.md)): a context is an entity of its process there, the GPU's time is shared between processes
+by class and by the time their work took, and inside a process the context with the highest priority goes first. Fences are 64-bit monotonic counters, semaphores count signals up to a limit; both can be signalled and waited on from the CPU
 or ordered with a context's work (`signal_sync_gpu` / `wait_sync_gpu`). A context that fails is lost (`DeviceState`: `PageFault`, `ErrorOutOfMemory`, `Hung`, with a reset
 count), its queue is dropped but the fence signals still happen, and destroying a context does the same, so nobody waits forever. `present()` flips a `kAllocPresent`
 allocation to the screen (`IGraphicsDevice::present`) or blits a region into one and shows that.

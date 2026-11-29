@@ -66,6 +66,13 @@ struct Thread {
   uint8_t io_class = 0xFF;
   uint16_t io_weight = 0;
   uint64_t io_group = 0;
+  // GPU scheduling (GpuScheduler/GpuThread.hpp, docs/GpuScheduling.md), written by the thread itself: the client its calls into a graphics device are made for
+  // (a process id; 0: the thread is a client of its own), the priority class of such a thread-client (0xFF: Normal), whether whoever set the client charges the
+  // work as a whole (then the device's gate does not charge it again), and the time this thread waited at device gates.
+  uint64_t gpu_client = 0;
+  uint64_t gpu_gate_wait_ns = 0;
+  uint8_t gpu_class = 0xFF;
+  bool gpu_accounted = false;
   // Device-aware placement (CPUScheduler/IoAffinity.hpp): the core it ran on last, the core whose device interrupts it follows (learnt from the
   // interrupts that wake it, or the bound device's), the idle core it was sent to when it became ready, and when that was.
   int32_t last_core = -1;

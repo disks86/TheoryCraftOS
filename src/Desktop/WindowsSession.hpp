@@ -124,6 +124,11 @@ class IWindowsSession {
   // What the user did to the desktop's frame: the program is asked (it hears of it as it would on Windows) and the result comes back as a change.
   virtual void move_window(uint32_t window, const WindowsRect& rect) = 0;
   virtual void activate_window(uint32_t window) = 0;      // 0: none of the Windows programs' windows is active (a desktop window is)
+  // The process a window belongs to (0: not known). The desktop tells the GPU scheduler which process the user is working with (docs/GpuScheduling.md).
+  virtual uint64_t window_process(uint32_t window) {
+    (void)window;
+    return 0;
+  }
   virtual void window_command(uint32_t window, Command command) = 0;
 
   // The cursor the programs show where the Windows cursor is: hidden, a shape of the system's (`system_id`: OCR_NORMAL 32512, OCR_IBEAM 32513, ...), or `cursor`, a

@@ -36,6 +36,11 @@
 #include "Graphics/Graphics3D/Mipmaps.hpp"
 #include "Graphics/Graphics3D/TexelBuffer.hpp"
 
+namespace gpusched {
+class IScheduler;
+class IHardwareQueues;
+}  // namespace gpusched
+
 namespace graphics {
 
 // --- Capacities and limits ---
@@ -1556,6 +1561,21 @@ class IGraphicsDevice {
   virtual uint32_t last_submit_failure() const { return 0; }
   // Shows `image` (created with kImagePresent) on the screen.
   virtual bool present(IImage* image) = 0;
+
+  // --- GPU scheduling (docs/GpuScheduling.md).
+  // The scheduler in front of this device, when it has one (ScheduledDevice): whoever queues work for the device on behalf of others (the Direct3D layer) shares the
+  // GPU through it. nullptr: the device is used by one owner, which schedules its own work.
+  virtual gpusched::IScheduler* scheduler() { return nullptr; }
+  // A GPU that schedules by itself (hardware-accelerated GPU scheduling: it has queues it switches between by priority and time slice) says so here. nullptr: the
+  // device runs what it is given in the order given, and the scheduler orders the work.
+  virtual gpusched::IHardwareQueues* hardware_queues() { return nullptr; }
+  // With hardware_queues(): hands the recorded commands to hardware queue `queue` (one made by IHardwareQueues::create_queue) and returns once they are on it; the
+  // GPU runs them when the queue's turn comes, and a later call that needs their results waits for them, as after a submit whose completion was deferred. Devices
+  // without hardware queues run the commands as submit() does.
+  virtual bool submit_on_queue(uint32_t queue, ICommandBuffer* commands) {
+    (void)queue;
+    return submit(commands);
+  }
 
  protected:
   constexpr IGraphicsDevice() = default;

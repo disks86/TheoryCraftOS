@@ -243,6 +243,13 @@ void Server::move_window(uint32_t window, const desktop::WindowsRect& rect) {
   wake();
 }
 
+uint64_t Server::window_process(uint32_t window) {
+  kernel::ScopedMutex lock(mutex_);
+  const Surface* s = window_surface(window);
+  const Client* c = s ? client_of(s->client) : nullptr;
+  return c ? c->pid : 0;
+}
+
 void Server::activate_window(uint32_t window) {
   {
     kernel::ScopedMutex lock(mutex_);

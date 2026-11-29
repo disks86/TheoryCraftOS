@@ -131,6 +131,10 @@ __declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDICreateContext(void *);
 #define D3DKMTCreateContext NtGdiDdDDICreateContext
 __declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDIDestroyContext(void *);
 #define D3DKMTDestroyContext NtGdiDdDDIDestroyContext
+__declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDISetContextSchedulingPriority(void *);
+#define D3DKMTSetContextSchedulingPriority NtGdiDdDDISetContextSchedulingPriority
+__declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDISetContextInProcessSchedulingPriority(void *);
+#define D3DKMTSetContextInProcessSchedulingPriority NtGdiDdDDISetContextInProcessSchedulingPriority
 __declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDICreateAllocation(void *);
 #define D3DKMTCreateAllocation NtGdiDdDDICreateAllocation
 __declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDIDestroyAllocation(void *);
@@ -200,6 +204,8 @@ NTSTATUS WINAPI D3DKMTCreateDevice(void *);
 NTSTATUS WINAPI D3DKMTDestroyDevice(void *);
 NTSTATUS WINAPI D3DKMTCreateContext(void *);
 NTSTATUS WINAPI D3DKMTDestroyContext(void *);
+NTSTATUS WINAPI D3DKMTSetContextSchedulingPriority(void *);
+NTSTATUS WINAPI D3DKMTSetContextInProcessSchedulingPriority(void *);
 NTSTATUS WINAPI D3DKMTCreateAllocation(void *);
 NTSTATUS WINAPI D3DKMTDestroyAllocation(void *);
 NTSTATUS WINAPI D3DKMTLock(void *);
@@ -353,6 +359,15 @@ static NTSTATUS kmt_create_context(UINT device, KmtContext *context) {
   context->allocation_list = (UINT *)(UINT_PTR)KGET64(block, 56);
   context->allocation_entries = KGET32(block, 64);
   return st;
+}
+
+/* A context's priority for the kernel's GPU scheduler, -7 .. 7: `in_process` among the process's own contexts (D3DKMTSetContextInProcessSchedulingPriority), else the
+ * one of D3DKMTSetContextSchedulingPriority. The scheduler orders the process's contexts by the two added up. */
+static NTSTATUS kmt_set_context_priority(UINT context, INT priority, BOOL in_process) {
+  BYTE block[8] __attribute__((aligned(8))) = {0};
+  KPUT32(block, 0, context);
+  KPUT32(block, 4, (UINT)priority);
+  return in_process ? D3DKMTSetContextInProcessSchedulingPriority(block) : D3DKMTSetContextSchedulingPriority(block);
 }
 
 static void kmt_destroy_context(UINT context) {

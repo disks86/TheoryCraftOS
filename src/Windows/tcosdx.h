@@ -42,6 +42,9 @@ typedef struct ITcosPresenterVtbl {
   HRESULT(STDMETHODCALLTYPE *CreateBackBuffers)(ITcosPresenter *This, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT usage, IUnknown **out);
   /* Waits until the work queued before is done, then copies the pixels of a back buffer as B8G8R8A8 rows (`pitch` bytes apart, top row first) into `dst` (width x height). */
   HRESULT(STDMETHODCALLTYPE *ReadBackBuffer)(ITcosPresenter *This, IUnknown *buffer, void *dst, UINT pitch);
+  /* The priority of the queue's work among the process's queues, -7 .. 7 (IDXGIDevice::SetGPUThreadPriority, IDirect3DDevice9Ex::SetGPUThreadPriority): the kernel's
+   * GPU scheduler runs the work of the process's higher queue first. E_INVALIDARG outside the range. */
+  HRESULT(STDMETHODCALLTYPE *SetGpuPriority)(ITcosPresenter *This, INT priority);
 } ITcosPresenterVtbl;
 struct ITcosPresenter { const ITcosPresenterVtbl *lpVtbl; };
 

@@ -420,6 +420,7 @@ struct Dev {
   int all_levels;              /* Direct3D 12 below keeps every level of every texture (arrays, cubes, volumes, targets and depth buffers of levels, cube arrays): 0 not asked, 1 yes, 2 no */
   UINT next_tex_kind;                      /* what tex_make makes next, for the description a share carries: 0 as its arguments say, 2 one-dimensional (dev_CreateTexture1D) */
   ID3D12CommandQueue *queue;
+  INT gpu_priority;            /* IDXGIDevice::SetGPUThreadPriority (-7 .. 7): the queue's priority in the kernel's GPU scheduler */
   ID3D12CommandAllocator *allocator;
   ID3D12GraphicsCommandList *list;
   ID3D12RootSignature *root;

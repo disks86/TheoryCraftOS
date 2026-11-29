@@ -19,10 +19,14 @@
 // One graphics adapter as the kernel sees it (WDDM's DXGADAPTER with its VidMm and VidSch): the device below it, its video memory manager, its contexts and the
 // scheduler that runs their queues.
 //
-// Scheduling: each context has an in-order queue of submissions (command streams, fence signals and waits, presents). pump() runs queue heads - the highest priority first, the
-// contexts of a priority in turn - until every queue is empty or its head waits for a fence nobody has signalled. A submission that fails (the device refuses it, memory
-// runs out) loses its context: the rest of its queue is dropped, except fence signals, which still happen so that nobody waits for them forever.
+// Scheduling: each context has an in-order queue of submissions (command streams, fence signals and waits, presents). pump() runs queue heads until every queue is
+// empty or its head waits for a fence nobody has signalled. Which head goes next is the GPU scheduler's choice (docs/GpuScheduling.md): a context is an entity of its
+// process there, the GPU's time is shared between the processes by class and weight on the time their work took, and inside a process the context of the highest
+// priority goes first. The scheduler is the device's when the device has one (graphics::ScheduledDevice: the same accounts then cover the desktop, OpenGL and
+// everything else that draws on the device), else one of the adapter's own. A submission that fails (the device refuses it, memory runs out) loses its context: the
+// rest of its queue is dropped, except fence signals, which still happen so that nobody waits for them forever.
 #pragma once
+#include "GpuScheduler/GpuScheduler.hpp"
 #include "Hardware/GraphicsProcessingUnit/IGraphicsProcessingUnit.hpp"
 #include "Kernel/Dxgkrnl/DxgObjects.hpp"
 
@@ -61,6 +65,8 @@ void set_pipeline_trace(PipelineTrace trace);
 using TextureKindTrace = void (*)(uint32_t unit, uint32_t declared, uint32_t bound, uint32_t layers);
 void set_texture_kind_trace(TextureKindTrace trace);
 void set_stream_trace(StreamTrace trace);
+// The GPU scheduler's clock as the adapters read it (nanoseconds; nullptr: the time stamp counter's, gpusched::clock_ns). For tests, which give work a made-up cost.
+void set_scheduler_clock(uint64_t (*clock_ns)());
 
 class Adapter {
  public:
@@ -90,7 +96,8 @@ class Adapter {
                          const SharedPointer<ShaderObject>& domain = SharedPointer<ShaderObject>());
 
   // --- Contexts and their queues.
-  NtStatus create_context(const SharedPointer<DeviceObject>& device, ContextPriority priority, SharedPointer<ContextObject>* out);
+  // `owner`: the process the context's work is charged to.
+  NtStatus create_context(const SharedPointer<DeviceObject>& device, ContextPriority priority, SharedPointer<ContextObject>* out, ProcessId owner = 0);
   // Drops the context from the scheduler. What it has queued is dropped (fence signals are still carried out).
   void destroy_context(const SharedPointer<ContextObject>& context);
 
@@ -102,8 +109,19 @@ class Adapter {
 
   // Runs what can run. True if anything did.
   bool pump();
-  // Runs one submission that can run (the next by priority, round robin within one). True if one did.
-  bool pump_one();
+  // Runs one submission that can run (the scheduler's pick). True if one did. `held`: work that can run was left for now - its hardware queue is full (hardware
+  // scheduling), or it is Idle work waiting for the other processes to stay quiet - try again shortly. `urgent`: somebody is waiting for the work, so Idle
+  // work is not left waiting.
+  bool pump_one(bool* held = nullptr, bool urgent = false);
+  // Runs submissions, in the scheduler's order, until none in any queue names `a` (a lock of it can go ahead) or none can run. The work of other processes that
+  // the scheduler puts first is run on the way; what comes after is left queued.
+  void pump_for(const Allocation& a);
+  // The GPU scheduler this adapter's contexts are entities of.
+  gpusched::IScheduler& scheduler() { return *scheduler_; }
+  // A context's priority among its process's contexts (-7 .. 7; D3DKMTSetContextInProcessSchedulingPriority) plus its priority as Direct3D gives it
+  // (D3DKMTSetContextSchedulingPriority): the scheduler's entity gets their sum, clamped.
+  void set_context_priority(ContextObject& context, int32_t priority);
+  int32_t context_priority(const ContextObject& context) const;
   // Is the allocation named by a submission waiting in some queue?
   bool allocation_in_use(const Allocation& a) const;
   bool context_idle(const ContextObject& context) const { return context.queue.count() == 0; }
@@ -159,7 +177,9 @@ class Adapter {
   AdapterCaps caps_;
   VidMm vidmm_;                                      // (declared before the contexts: the allocations the queues hold go first)
   List<SharedPointer<ContextObject>> contexts_;
-  uint32_t next_[3] = {0, 0, 0};                     // per priority: where the round robin goes on
+  gpusched::Scheduler<gpusched::NoLock> own_scheduler_;   // (used when the device has none: under the kernel's lock)
+  gpusched::IScheduler* scheduler_ = nullptr;
+  uint32_t hardware_queue_ = 0;                      // own scheduler in hardware mode: the queue of the context being run (StreamRunner's submits go on it)
   IPresentTap* present_tap_ = nullptr;
   List<UniquePointer<PendingResults>> pending_results_;   // (in the order their streams ran)
 };

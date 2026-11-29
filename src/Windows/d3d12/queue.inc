@@ -146,6 +146,10 @@ static HRESULT STDMETHODCALLTYPE dev_CreateCommandQueue(Dev *This, const D3D12_C
   if (!desc || (desc->Type != D3D12_COMMAND_LIST_TYPE_DIRECT && desc->Type != D3D12_COMMAND_LIST_TYPE_COMPUTE && desc->Type != D3D12_COMMAND_LIST_TYPE_COPY &&
                 desc->Type != D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE && desc->Type != D3D12_COMMAND_LIST_TYPE_VIDEO_PROCESS && desc->Type != D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE))
     return E_INVALIDARG;
+  /* The queue's priority: NORMAL and HIGH are the kernel context's priority (0 and 4 of -7 .. 7: the GPU scheduler runs the process's higher queue first).
+   * GLOBAL_REALTIME asks for work that preempts every other process's, which Windows gives only to a privileged process on hardware that can preempt; it is not
+   * given here (CheckFeatureSupport says so), and - as on Windows - the request fails rather than being served at a lower priority. */
+  if (desc->Priority != D3D12_COMMAND_QUEUE_PRIORITY_NORMAL && desc->Priority != D3D12_COMMAND_QUEUE_PRIORITY_HIGH) return E_INVALIDARG;
   Queue *q = dobj_new(sizeof *q, This, &queue_vtbl, g_queue_iids, queue_destroy);
   if (!q) return E_OUTOFMEMORY;
   InitializeCriticalSection(&q->lock);
@@ -153,6 +157,10 @@ static HRESULT STDMETHODCALLTYPE dev_CreateCommandQueue(Dev *This, const D3D12_C
   q->desc = *desc;
   const NTSTATUS st = kmt_create_context(This->kdev, &q->ctx);
   if (!KMT_OK(st) || !q->ctx.commands) { dx_Release(OBJ(q)); return KMT_OK(st) ? E_OUTOFMEMORY : hr_from(st); }
+  if (desc->Priority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH) {
+    const NTSTATUS ps = kmt_set_context_priority(q->ctx.handle, 4, FALSE);
+    if (!KMT_OK(ps)) { dx_Release(OBJ(q)); return hr_from(ps); }
+  }
   return query_out((IUnknown *)q, riid, out);
 }
 
@@ -355,4 +363,10 @@ static HRESULT STDMETHODCALLTYPE pres_ReadBackBuffer(ITcosPresenter *This, IUnkn
   return S_OK;
 }
 
-const ITcosPresenterVtbl pres_vtbl = {pres_QueryInterface, pres_AddRef, pres_Release, pres_CreateBackBuffers, pres_ReadBackBuffer};
+static HRESULT STDMETHODCALLTYPE pres_SetGpuPriority(ITcosPresenter *p, INT priority) {
+  Queue *q = queue_of_presenter(p);
+  if (priority < -7 || priority > 7) return E_INVALIDARG;
+  return hr_from(kmt_set_context_priority(q->ctx.handle, priority, TRUE));
+}
+
+const ITcosPresenterVtbl pres_vtbl = {pres_QueryInterface, pres_AddRef, pres_Release, pres_CreateBackBuffers, pres_ReadBackBuffer, pres_SetGpuPriority};

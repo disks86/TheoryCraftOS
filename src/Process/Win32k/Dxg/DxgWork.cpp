@@ -17,6 +17,7 @@
  */
 #include "Process/Win32k/Dxg/DxgInternal.hpp"
 #include "Process/Win32k/Dxg/DxgLayouts.hpp"
+#include "Process/WindowsProcess.hpp"
 #include "Process/Win32k/Win32kUser.hpp"
 #include "Process/Win32k/Win32kUserMisc.hpp"
 
@@ -100,7 +101,9 @@ uint32_t destroy_context(Session& s, Call& call, uint64_t arg) {
   return status::kSuccess;
 }
 
-// The scheduling priority a process asked for is kept with the context; the kernel's scheduler has the three levels it was created with (Normal) and does not change them.
+// A context has two priorities, both -7 .. 7 and both kept for the Get calls: the one of D3DKMTSetContextSchedulingPriority and the one inside its process of
+// D3DKMTSetContextInProcessSchedulingPriority. The GPU scheduler (docs/GpuScheduling.md) shares the GPU between processes by their class and what they used, and
+// orders one process's contexts by priority: the two added up (clamped) is what it gets.
 constexpr int32_t kMinPriority = -7, kMaxPriority = 7;
 
 uint32_t get_priority(Session& s, Call& call, uint64_t arg, bool in_process) {
@@ -122,6 +125,9 @@ uint32_t set_priority(Session& s, Call& call, uint64_t arg, bool in_process) {
   Locked g(s);
   ContextRecord* c = s.state().find_context(b.u32(0));
   if (!c) return status::kInvalidHandle;
+  const int32_t sum = priority + (in_process ? c->priority : c->in_process_priority);
+  const uint32_t st = s.kernel().set_context_priority(s.pid(), c->context, sum < kMinPriority ? kMinPriority : sum > kMaxPriority ? kMaxPriority : sum);
+  if (st != status::kSuccess) return st;
   (in_process ? c->in_process_priority : c->priority) = priority;
   return status::kSuccess;
 }
@@ -130,6 +136,38 @@ uint32_t get_context_priority(Session& s, Call& call, uint64_t arg) { return get
 uint32_t set_context_priority(Session& s, Call& call, uint64_t arg) { return set_priority(s, call, arg, false); }
 uint32_t get_in_process_priority(Session& s, Call& call, uint64_t arg) { return get_priority(s, call, arg, true); }
 uint32_t set_in_process_priority(Session& s, Call& call, uint64_t arg) { return set_priority(s, call, arg, true); }
+
+// D3DKMTSetProcessSchedulingPriorityClass(HANDLE process, D3DKMT_SCHEDULINGPRIORITYCLASS) and its Get (which writes the class through its second argument): the
+// class of all of a process's GPU work, IDLE (0) .. REALTIME (5). The handle is a process handle (the pseudo-handle of the caller included). As with the CPU's
+// realtime class here (NtSetInformationProcess), no privilege is asked for REALTIME: the scheduler's wait bound keeps every other process moving under it.
+bool target_process(Call& call, uint64_t handle, uint64_t* pid) {
+  if (static_cast<uint32_t>(handle) == 0xFFFFFFFFu) {      // (the pseudo-handle, also as a 32-bit program passes it)
+    *pid = call.pid();
+    return true;
+  }
+  bool exited = false;
+  uint32_t code = 0;
+  return windowsabi::process_handle_info(call.process(), handle, &exited, &code, pid) && !exited;
+}
+
+uint32_t set_process_class(Session& s, Call& call, uint64_t handle) {
+  const uint32_t priority_class = call.arg32(1);
+  uint64_t pid = 0;
+  if (!target_process(call, handle, &pid)) return status::kInvalidHandle;
+  if (priority_class >= gpusched::kPriorityClasses) return kStatusInvalidParameter;
+  return s.kernel().set_process_priority_class(pid, static_cast<gpusched::PriorityClass>(priority_class));
+}
+
+uint32_t get_process_class(Session& s, Call& call, uint64_t handle) {
+  const uint64_t out = call.arg(1);
+  uint64_t pid = 0;
+  if (!target_process(call, handle, &pid)) return status::kInvalidHandle;
+  if (!out) return kStatusInvalidParameter;
+  gpusched::PriorityClass priority_class = gpusched::PriorityClass::Normal;
+  const uint32_t st = s.kernel().get_process_priority_class(pid, &priority_class);
+  if (st != status::kSuccess) return st;
+  return call.write_u32(out, static_cast<uint32_t>(priority_class)) ? status::kSuccess : kStatusAccessViolation;
+}
 
 // --- Render ---------------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -295,6 +333,8 @@ void register_work() {
   add<set_context_priority>(N::NtGdiDdDDISetContextSchedulingPriority);
   add<get_in_process_priority>(N::NtGdiDdDDIGetContextInProcessSchedulingPriority);
   add<set_in_process_priority>(N::NtGdiDdDDISetContextInProcessSchedulingPriority);
+  add<set_process_class>(N::NtGdiDdDDISetProcessSchedulingPriorityClass);
+  add<get_process_class>(N::NtGdiDdDDIGetProcessSchedulingPriorityClass);
   add<render>(N::NtGdiDdDDIRender);
   add<present>(N::NtGdiDdDDIPresent);
   add<escape>(N::NtGdiDdDDIEscape);

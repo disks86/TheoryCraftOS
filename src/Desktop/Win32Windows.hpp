@@ -112,6 +112,8 @@ class Win32Windows {
   // Null: none (the frames are taken down).
   void set_session(IWindowsSession* session, gui::WindowManager* manager);
   IWindowsSession* session() const { return session_; }
+  // The process whose window is the active frame, when that frame is one of this session's windows (else 0).
+  uint64_t foreground_process() const { return foreground_process_; }
   // The desktop's pump: attaches the session (once the window manager has its size), makes the frames follow the programs and the programs follow the frames.
   // Not under the UI lock.
   void pump(gui::WindowManager& manager);
@@ -162,6 +164,7 @@ class Win32Windows {
   uint32_t sent_scale_ = 100;             // the device scale (percent) the session was last told (HiDPI)
   uint64_t sent_views_ = 0;               // the devices the desktop was drawn on then (Window::views_signature: monitors at their own scales)
   gui::Frame* last_active_ = nullptr;
+  uint64_t foreground_process_ = 0;      // the process of the session's window that is the active frame (0: the active frame is not one of this session's)
   // A drag a program asked for (a custom title bar or border: IWindowsSession::take_drag): the frame follows the pointer until the left button is let go. Under the UI lock.
   Win32Window* drag_ = nullptr;
   uint32_t drag_edge_ = 0;

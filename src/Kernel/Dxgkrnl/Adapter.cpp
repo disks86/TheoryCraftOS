@@ -16,6 +16,8 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "GpuScheduler/GpuThread.hpp"
+#include "Kernel/Delay.hpp"
 #include "Kernel/Dxgkrnl/Adapter.hpp"
 #include "Graphics/WidePixels.hpp"
 #include "Utility/ByteBuffer.hpp"
@@ -314,7 +316,7 @@ class Adapter::StreamRunner {
     for (const StreamQuery& q : queries_.view()) segments = segments || q.segment;
     const bool defer = final_flush_ && segments;
     if (defer) cb_->defer_query_results(true);
-    bool done = ended && adapter_.device_.submit(cb_);
+    bool done = ended && (adapter_.hardware_queue_ ? adapter_.device_.submit_on_queue(adapter_.hardware_queue_, cb_) : adapter_.device_.submit(cb_));
     if (!done) refused_line_ = ended ? kDeviceLineBase + adapter_.device_.last_submit_failure() : __LINE__;   // (the device's own reason, or: the command buffer refused a command)
     if (done && defer) {
       if (!keep_results()) {
@@ -3155,7 +3157,14 @@ class Adapter::StreamRunner {
 // --- The adapter ----------------------------------------------------------------------------------------------------------------------------------------------------
 
 Adapter::Adapter(allocators::IAllocator& allocator, graphics::IGraphicsDevice& device, const AdapterConfig& config, uint32_t index, Luid luid)
-    : allocator_(allocator), device_(device), display_(config.display), index_(index), luid_(luid), vidmm_(allocator, device, config.local_memory_budget, config.system_memory_limit), contexts_(allocator), pending_results_(allocator) {
+    : allocator_(allocator), device_(device), display_(config.display), index_(index), luid_(luid), vidmm_(allocator, device, config.local_memory_budget, config.system_memory_limit), contexts_(allocator), own_scheduler_(allocator), pending_results_(allocator) {
+  // The device's scheduler when it has one (everything that draws on the device shares its accounts); else the adapter's own, in hardware mode if the device
+  // schedules by itself.
+  scheduler_ = device.scheduler();
+  if (!scheduler_) {
+    own_scheduler_.configure(gpusched::Config{}, device.hardware_queues());
+    scheduler_ = &own_scheduler_;
+  }
   const graphics::DeviceInfo info = device.info();
   caps_.max_texture_dimension = vidmm_.max_image_dimension();
   // What the device takes (DeviceInfo::limits, never more than the capacity of the structures).
@@ -3344,7 +3353,11 @@ void Adapter::complete_pending_results(const Allocation& a, uint64_t offset, uin
 }
 
 Adapter::~Adapter() {
-  for (uint64_t i = 0; i < contexts_.count(); ++i) contexts_[i]->queue.clear();
+  for (uint64_t i = 0; i < contexts_.count(); ++i) {
+    contexts_[i]->queue.clear();
+    if (contexts_[i]->entity) scheduler_->remove_entity(contexts_[i]->entity, 0);   // (the scheduler may be the device's and outlive the adapter)
+    contexts_[i]->entity = 0;
+  }
   complete_pending(pending_results_.count());
 }
 
@@ -3727,11 +3740,27 @@ NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<Sha
   return status::kSuccess;
 }
 
-NtStatus Adapter::create_context(const SharedPointer<DeviceObject>& device, ContextPriority priority, SharedPointer<ContextObject>* out) {
+namespace {
+uint64_t (*g_scheduler_clock)() = nullptr;
+uint64_t scheduler_now() { return g_scheduler_clock ? g_scheduler_clock() : gpusched::clock_ns(); }
+// ContextPriority as a priority among the process's contexts.
+int32_t entity_priority_of(ContextPriority p) { return p == ContextPriority::High ? 4 : p == ContextPriority::Low ? -4 : 0; }
+}  // namespace
+
+void set_scheduler_clock(uint64_t (*clock_ns)()) { g_scheduler_clock = clock_ns; }
+
+NtStatus Adapter::create_context(const SharedPointer<DeviceObject>& device, ContextPriority priority, SharedPointer<ContextObject>* out, ProcessId owner) {
   if (static_cast<uint32_t>(priority) > 2) return status::kInvalidParameter;
   SharedPointer<ContextObject> context = SharedPointer<ContextObject>::make(allocator_, allocator_, device, priority);
   if (!context) return status::kNoMemory;
-  if (!contexts_.push_back(context)) return status::kNoMemory;
+  context->owner = owner ? owner : gpusched::kSystemClient;
+  context->entity = scheduler_->add_entity(context->owner, scheduler_now());
+  if (!context->entity) return status::kNoMemory;
+  scheduler_->set_entity_priority(context->entity, entity_priority_of(priority));
+  if (!contexts_.push_back(context)) {
+    scheduler_->remove_entity(context->entity, scheduler_now());
+    return status::kNoMemory;
+  }
   *out = context;
   return status::kSuccess;
 }
@@ -3743,12 +3772,21 @@ void Adapter::destroy_context(const SharedPointer<ContextObject>& context) {
     if (s->kind == SubmissionKind::Signal) s->sync->signal(s->value);
   context->queue.clear();
   context->queued_bytes = 0;
+  if (context->entity) scheduler_->remove_entity(context->entity, scheduler_now());
+  context->entity = 0;
+  context->ready = false;
   for (uint64_t i = 0; i < contexts_.count(); ++i)
     if (contexts_[i].get() == context.get()) {
       contexts_.remove_at(i);
       break;
     }
 }
+
+void Adapter::set_context_priority(ContextObject& context, int32_t priority) {
+  if (context.entity) scheduler_->set_entity_priority(context.entity, priority);
+}
+
+int32_t Adapter::context_priority(const ContextObject& context) const { return context.entity ? scheduler_->entity_priority(context.entity) : 0; }
 
 NtStatus Adapter::queue(ContextObject& context, UniquePointer<Submission> submission) {
   if (context.lost) return status::kDeviceRemoved;
@@ -3891,28 +3929,91 @@ void Adapter::run_head(ContextObject& context) {
 
 bool Adapter::pump() {
   bool any = false;
-  while (pump_one()) any = true;
+  for (;;) {
+    bool held = false;
+    if (pump_one(&held, true)) {
+      any = true;
+    } else if (held) {
+      // (hardware scheduling: the GPU has not finished enough of a full queue yet. Whoever asked for the queues to be run needs the work done: wait for room.)
+      kernel::sleep_us(50);
+    } else {
+      break;
+    }
+  }
   return any;
 }
 
-bool Adapter::pump_one() {
-  {
-    ContextObject* picked = nullptr;
-    const uint64_t n = contexts_.count();
-    for (int priority = 2; priority >= 0 && !picked; --priority) {
-      for (uint64_t k = 0; k < n; ++k) {
-        const uint64_t index = (next_[priority] + k) % n;
-        ContextObject* c = contexts_[index].get();
-        if (static_cast<int>(c->priority) != priority || c->queue.count() == 0 || !runnable(*c)) continue;
-        picked = c;
-        next_[priority] = static_cast<uint32_t>(index + 1);
-        break;
+void Adapter::pump_for(const Allocation& a) {
+  while (allocation_in_use(a)) {
+    bool held = false;
+    if (pump_one(&held, true)) continue;
+    if (!held) break;
+    kernel::sleep_us(50);   // (as in pump())
+  }
+}
+
+bool Adapter::pump_one(bool* held, bool urgent) {
+  if (held) *held = false;
+  // What the scheduler knows of each context: whether the head of its queue can run now (a wait's fence may have been signalled since, or not yet).
+  uint64_t now = scheduler_now();
+  bool any_ready = false, behind_gpu = false;
+  // A GPU that schedules by itself may not have finished a process's streams when they have been handed over: a fence signal means they are done, and a present
+  // shows their result, so those two wait for the process's hardware queue to run empty - and while one waits, no more of that process's streams are handed
+  // over, or the queue would never be empty. (Software mode: hardware_pending is 0 and none of this happens.)
+  constexpr uint32_t kDraining = 16;
+  ProcessId draining[kDraining];
+  uint32_t draining_count = 0;
+  for (uint64_t i = 0; i < contexts_.count(); ++i) {
+    const ContextObject& c = *contexts_[i];
+    if (c.queue.count() == 0 || (c.queue[0]->kind != SubmissionKind::Signal && c.queue[0]->kind != SubmissionKind::Present)) continue;
+    if (!runnable(c) || !scheduler_->hardware_pending(c.owner)) continue;
+    behind_gpu = true;
+    bool known = false;
+    for (uint32_t k = 0; k < draining_count; ++k) known = known || draining[k] == c.owner;
+    if (!known && draining_count < kDraining) draining[draining_count++] = c.owner;
+  }
+  for (uint64_t i = 0; i < contexts_.count(); ++i) {
+    ContextObject& c = *contexts_[i];
+    bool ready = c.queue.count() != 0 && runnable(c);
+    if (ready && behind_gpu) {
+      const SubmissionKind kind = c.queue[0]->kind;
+      if (kind == SubmissionKind::Signal || kind == SubmissionKind::Present) {
+        if (scheduler_->hardware_pending(c.owner)) ready = false;
+      } else if (kind == SubmissionKind::Render) {
+        for (uint32_t k = 0; k < draining_count; ++k)
+          if (draining[k] == c.owner) ready = false;
       }
     }
-    if (!picked) return false;
-    run_head(*picked);
-    return true;
+    any_ready = any_ready || ready;
+    if (ready == c.ready) continue;
+    c.ready = ready;
+    scheduler_->set_entity_ready(c.entity, ready, now);
   }
+  if (!any_ready) {
+    if (held) *held = behind_gpu;
+    return false;
+  }
+  const uint32_t entity = scheduler_->pick(now, urgent);
+  ContextObject* picked = nullptr;
+  for (uint64_t i = 0; i < contexts_.count() && !picked; ++i)
+    if (contexts_[i]->entity == entity && entity) picked = contexts_[i].get();
+  if (!picked) {
+    if (held) *held = true;   // (work is ready and none was picked: its hardware queues are full, or it is Idle work in its grace time)
+    return false;
+  }
+  {
+    // The piece of work is the process's: device calls made while it runs go through the device's gate as that client, and its whole time - the replay on this
+    // thread and the device's - is charged here, less what the thread stood waiting behind other clients' device calls.
+    gpusched::ActingFor acting(picked->owner);
+    if (scheduler_ == &own_scheduler_) hardware_queue_ = own_scheduler_.hardware_queue(picked->owner, now);
+    run_head(*picked);
+    hardware_queue_ = 0;
+    const uint64_t end = scheduler_now();
+    const uint64_t elapsed = end > now ? end - now : 0, waited = acting.gate_wait_ns();
+    // (a context the piece of work lost, or that was destroyed by it, keeps its entity until destroy_context: charging it is still right)
+    scheduler_->charge(entity, elapsed > waited ? elapsed - waited : 0, end);
+  }
+  return true;
 }
 
 bool Adapter::allocation_in_use(const Allocation& a) const {

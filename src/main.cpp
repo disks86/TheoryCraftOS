@@ -2499,6 +2499,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     desktop.set_print_service(&print_service);
     desktop.set_monitors(&monitors);
     desktop.set_graphics(&dxg_kernel, &system_graphics, opengl::system_gl());
+    desktop.set_gpu_foreground_hook([](void* kernel, uint64_t process) { static_cast<dxgk::Kernel*>(kernel)->set_foreground_process(process); }, &dxg_kernel);
     // The Direct3D layer's queued work - command streams, presents, fence operations - runs on a thread of its own (dxgk::Kernel::set_work_signal), so that a
     // program's thread goes on with its next frame while the last one is replayed to the device: running the streams in the program's own calls was most of a
     // game's frame. (The boot's conformance scenes above ran without it.) On the way out the signal goes first, which runs what is left on this thread.
@@ -2514,7 +2515,10 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         for (;;) {
           w->queued.wait();
           if (__atomic_load_n(&w->stop, __ATOMIC_ACQUIRE)) return;
-          while (w->k.pump_one()) {}      // (a submission at a time: the program's calls get the kernel's lock in between)
+          // (a submission at a time: the program's calls get the kernel's lock in between. `held`: work is left for now - Idle work waiting for the other
+          // processes to stay quiet, or a full queue of a GPU that schedules by itself - and nothing will signal when its time has come: look again shortly.)
+          for (bool held = false; w->k.pump_one(&held) || held;)
+            if (held) kernel::sleep_us(100);
         }
       }
       ~DxgWorker() {

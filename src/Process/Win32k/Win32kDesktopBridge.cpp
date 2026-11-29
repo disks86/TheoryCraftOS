@@ -501,6 +501,7 @@ bool DesktopBridge::was_placed(uint32_t hwnd, const gdi::Rect& r) const {
   return false;
 }
 void DesktopBridge::activate_window(uint32_t window) { user::activate_top_level(window); }
+uint64_t DesktopBridge::window_process(uint32_t window) { return user::top_level_process(window); }
 
 void DesktopBridge::window_command(uint32_t window, Command command) {
   constexpr uint32_t kSc[] = {0xF060 /* SC_CLOSE */, 0xF020 /* SC_MINIMIZE */, 0xF030 /* SC_MAXIMIZE */, 0xF120 /* SC_RESTORE */};

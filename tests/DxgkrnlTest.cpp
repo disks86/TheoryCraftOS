@@ -110,11 +110,13 @@ constexpr uint32_t kTexture = kAllocTexture, kTarget = kAllocRenderTarget;
 
 // One machine: a software device behind one adapter (a second one on request), a kernel, a process with a device and a context.
 struct Env {
-  explicit Env(uint64_t budget = 64ull << 20, bool second_adapter = false) : screen(8, 6), device(allocator, &screen), device2(allocator, &screen), kernel(allocator) {
+  // `wrap`: the adapter's device is what it makes of the software device (a device with hardware queues in front of it, say).
+  explicit Env(uint64_t budget = 64ull << 20, bool second_adapter = false, graphics::IGraphicsDevice* (*wrap)(graphics::IGraphicsDevice&) = nullptr)
+      : screen(8, 6), device(allocator, &screen), device2(allocator, &screen), kernel(allocator) {
     AdapterConfig c;
     c.local_memory_budget = budget;
     c.display = &screen;
-    kernel.add_adapter(device, c);
+    kernel.add_adapter(wrap ? *wrap(device) : device, c);
     if (second_adapter) kernel.add_adapter(device2, c);
     open(kPid, &adapter, &dev, &ctx);
   }
@@ -829,6 +831,303 @@ void test_work_signal() {
   CHECK(e.kernel.query_sync(kPid, fence, &value) == status::kSuccess && value == kRounds);
   if (wrong || bad_reads.load()) printf("  work signal: %d wrong colours, %d bad reads, %u pumps\n", wrong, bad_reads.load(), pumps.load());
   CHECK(wrong == 0 && bad_reads.load() == 0 && signal.told.load() >= kRounds);
+}
+
+// --- The GPU scheduler (docs/GpuScheduling.md) --------------------------------------------------------------------------------------------------------------------
+
+uint64_t g_fake_clock_ns = 0;
+uint64_t fake_clock_ns() { return g_fake_clock_ns += 1'000'000; }   // (every look at the clock is a millisecond later: a piece of work costs one)
+
+struct QuietSignal final : IWorkSignal {
+  void work_queued() override {}   // (nothing runs until the test pumps)
+};
+
+NtStatus clear_as(Env& e, ProcessId pid, Handle context, Handle target, graphics::Vec4 color) {
+  CommandWriter w(e.allocator);
+  w.begin_pass(0, kNoAllocation, kPassClearColor, color, 1.0f, 0);
+  w.end_pass();
+  return e.kernel.render(pid, context, w.view(), ArrayView<const Handle>(&target, 1));
+}
+
+gpusched::ClientStatistics client_of(Env& e, ProcessId pid, uint32_t* clients = nullptr, gpusched::SchedulerStatistics* totals = nullptr) {
+  gpusched::ClientStatistics all[16];
+  uint32_t n = 0;
+  CHECK(e.kernel.query_scheduler(0, totals, ArrayView<gpusched::ClientStatistics>(all, 16), &n) == status::kSuccess);
+  if (clients) *clients = n;
+  for (uint32_t i = 0; i < n && i < 16; ++i)
+    if (all[i].client == pid) return all[i];
+  return gpusched::ClientStatistics{};
+}
+
+// The contexts are the scheduler's entities: the GPU is shared between processes (not contexts, and not by how much each has queued), by class and weight; a
+// context's priority orders its process's contexts; the numbers come out of query_scheduler; a process that ends is forgotten.
+void test_gpu_scheduling() {
+  g_fake_clock_ns = 0;
+  set_scheduler_clock(&fake_clock_ns);
+  {
+    // A thread that waits for its own work runs what the scheduler puts before it, not every process's backlog: with ten streams of another process queued,
+    // the wait for a fence behind one stream returns with most of them still queued. A lock of a target is the same.
+    Env e;
+    QuietSignal quiet;
+    e.kernel.set_work_signal(&quiet);
+    constexpr ProcessId kOther = 79;
+    Handle b_adapter = 0, b_dev = 0, b_ctx = 0, fence = 0;
+    e.open(kOther, &b_adapter, &b_dev, &b_ctx);
+    Handle rt_a = e.alloc(kTarget, Format::A8R8G8B8, 8, 8), rt_b = e.alloc(kTarget, Format::A8R8G8B8, 8, 8, 1, kOther, b_dev);
+    CHECK(e.kernel.create_sync(kPid, e.dev, SyncType::Fence, 0, 0, &fence) == status::kSuccess);
+    for (int i = 0; i < 10; ++i) CHECK(clear_as(e, kOther, b_ctx, rt_b, {0, 1, 0, 1}) == status::kSuccess);
+    CHECK(clear_as(e, kPid, e.ctx, rt_a, {1, 0, 0, 1}) == status::kSuccess && e.kernel.signal_sync_gpu(kPid, e.ctx, fence, 1) == status::kSuccess);
+    const uint64_t one = 1;
+    CHECK(e.kernel.wait_sync_cpu(kPid, ArrayView<const Handle>(&fence, 1), ArrayView<const uint64_t>(&one, 1), true, 0) == status::kSuccess);
+    CHECK(client_of(e, kPid).runs == 2 && client_of(e, kOther).runs >= 1 && client_of(e, kOther).runs <= 2);
+    CHECK(clear_as(e, kPid, e.ctx, rt_a, {0, 0, 1, 1}) == status::kSuccess);
+    CHECK(e.pixel(rt_a, 1, 1) == 0xFF0000FF);
+    CHECK(client_of(e, kPid).runs == 3 && client_of(e, kOther).runs <= 4);
+    // The other process's own lock runs its backlog.
+    CHECK(e.pixel(rt_b, 1, 1, 0, kOther) == 0xFF00FF00 && client_of(e, kOther).runs == 10);
+    // A wait that cannot be satisfied runs everything that can run, then times out.
+    const uint64_t five = 5;
+    CHECK(clear_as(e, kOther, b_ctx, rt_b, {1, 1, 1, 1}) == status::kSuccess);
+    CHECK(e.kernel.wait_sync_cpu(kPid, ArrayView<const Handle>(&fence, 1), ArrayView<const uint64_t>(&five, 1), true, 0) == status::kTimeout);
+    CHECK(client_of(e, kOther).runs == 11 && !e.kernel.pump_one());
+    e.kernel.set_work_signal(nullptr);
+  }
+  {
+    Env e;
+    QuietSignal quiet;
+    e.kernel.set_work_signal(&quiet);
+    constexpr ProcessId kOther = 77;
+    Handle b_adapter = 0, b_dev = 0, b_ctx = 0;
+    e.open(kOther, &b_adapter, &b_dev, &b_ctx);
+    Handle rt_a = e.alloc(kTarget, Format::A8R8G8B8, 8, 8), rt_b = e.alloc(kTarget, Format::A8R8G8B8, 8, 8, 1, kOther, b_dev);
+    // One process with four contexts and forty streams queued, another with one context and forty.
+    Handle a_ctx[4] = {e.ctx, 0, 0, 0};
+    for (int i = 1; i < 4; ++i) CHECK(e.kernel.create_context(kPid, e.dev, ContextPriority::Normal, &a_ctx[i]) == status::kSuccess);
+    for (int i = 0; i < 40; ++i) {
+      CHECK(clear_as(e, kPid, a_ctx[i % 4], rt_a, {1, 0, 0, 1}) == status::kSuccess);
+      CHECK(clear_as(e, kOther, b_ctx, rt_b, {0, 1, 0, 1}) == status::kSuccess);
+    }
+    for (int i = 0; i < 20; ++i) CHECK(e.kernel.pump_one());
+    uint32_t clients = 0;
+    gpusched::SchedulerStatistics totals;
+    CHECK(client_of(e, kPid, &clients, &totals).runs == 10 && client_of(e, kOther).runs == 10);
+    CHECK(clients == 2 && totals.mode == gpusched::Mode::Software && totals.entities == 5 && totals.picks == 20);
+    CHECK(client_of(e, kPid).entities == 4 && client_of(e, kPid).gpu_time_ns == 10'000'000 && client_of(e, kOther).gpu_time_ns == 10'000'000);
+    // The class of a process (D3DKMTSetProcessSchedulingPriorityClass): High has four times Normal's share.
+    gpusched::PriorityClass c = gpusched::PriorityClass::Idle;
+    CHECK(e.kernel.get_process_priority_class(kOther, &c) == status::kSuccess && c == gpusched::PriorityClass::Normal);
+    CHECK(e.kernel.set_process_priority_class(kOther, gpusched::PriorityClass::High) == status::kSuccess);
+    CHECK(e.kernel.set_process_priority_class(kOther, static_cast<gpusched::PriorityClass>(6)) == status::kInvalidParameter);
+    CHECK(e.kernel.set_process_priority_class(0, gpusched::PriorityClass::High) == status::kInvalidParameter);
+    CHECK(e.kernel.get_process_priority_class(kOther, &c) == status::kSuccess && c == gpusched::PriorityClass::High);
+    for (int i = 0; i < 25; ++i) CHECK(e.kernel.pump_one());
+    CHECK(client_of(e, kOther).runs >= 29 && client_of(e, kOther).runs <= 31 && client_of(e, kPid).runs + client_of(e, kOther).runs == 45);
+    CHECK(client_of(e, kOther).priority_class == gpusched::PriorityClass::High);
+    // The foreground program is marked (its weight is the scheduler's own test's business).
+    e.kernel.set_foreground_process(kPid);
+    CHECK(client_of(e, kPid).foreground && !client_of(e, kOther).foreground);
+    e.kernel.set_foreground_process(0);
+    CHECK(!client_of(e, kPid).foreground);
+    // What is left runs when somebody needs it (a lock of the target).
+    CHECK(e.pixel(rt_a, 1, 1) == 0xFFFF0000 && e.pixel(rt_b, 1, 1, 0, kOther) == 0xFF00FF00);
+    CHECK(client_of(e, kPid).runs == 40 && client_of(e, kOther).runs == 40);
+    CHECK(!e.kernel.pump_one());
+
+    // A context's priority among its process's contexts (D3DKMTSetContext(InProcess)SchedulingPriority): the higher one's work goes first.
+    Handle gate = 0;
+    int32_t priority = 99;
+    CHECK(e.kernel.create_sync(kPid, e.dev, SyncType::Fence, 0, 0, &gate) == status::kSuccess);
+    CHECK(e.kernel.get_context_priority(kPid, a_ctx[1], &priority) == status::kSuccess && priority == 0);
+    CHECK(e.kernel.set_context_priority(kPid, a_ctx[2], 5) == status::kSuccess && e.kernel.set_context_priority(kPid, a_ctx[2], 8) == status::kInvalidParameter);
+    CHECK(e.kernel.set_context_priority(kPid, a_ctx[2], -8) == status::kInvalidParameter && e.kernel.set_context_priority(kPid, 0x7777, 1) == status::kInvalidHandle);
+    CHECK(e.kernel.set_context_priority(kOther, a_ctx[2], 1) == status::kInvalidHandle);
+    CHECK(e.kernel.get_context_priority(kPid, a_ctx[2], &priority) == status::kSuccess && priority == 5);
+    CHECK(e.kernel.get_context_priority(kPid, 0x7777, &priority) == status::kInvalidHandle);
+    CHECK(e.kernel.wait_sync_gpu(kPid, a_ctx[1], gate, 1) == status::kSuccess && clear_as(e, kPid, a_ctx[1], rt_a, {0, 0, 1, 1}) == status::kSuccess);
+    CHECK(e.kernel.wait_sync_gpu(kPid, a_ctx[2], gate, 1) == status::kSuccess && clear_as(e, kPid, a_ctx[2], rt_a, {1, 1, 0, 1}) == status::kSuccess);
+    const uint64_t one = 1;
+    CHECK(e.kernel.signal_sync_cpu(kPid, ArrayView<const Handle>(&gate, 1), ArrayView<const uint64_t>(&one, 1)) == status::kSuccess);
+    while (e.kernel.pump_one()) {}
+    CHECK(e.pixel(rt_a, 0, 0) == 0xFF0000FF);   // (the higher context's wait and clear went first: the lower one's blue came last)
+    // A context created High keeps going first (the three levels of create_context).
+    Handle high = 0;
+    CHECK(e.kernel.create_context(kPid, e.dev, ContextPriority::High, &high) == status::kSuccess);
+    CHECK(e.kernel.get_context_priority(kPid, high, &priority) == status::kSuccess && priority == 4);
+    // A process that ends is forgotten, class and all.
+    e.kernel.close_process(kOther);
+    CHECK(client_of(e, kOther, &clients).client == 0 && clients == 1);
+    CHECK(e.kernel.get_process_priority_class(kOther, &c) == status::kSuccess && c == gpusched::PriorityClass::Normal);
+    CHECK(e.kernel.query_scheduler(5, nullptr, ArrayView<gpusched::ClientStatistics>(), nullptr) == status::kInvalidParameter);
+    e.kernel.set_work_signal(nullptr);
+  }
+  set_scheduler_clock(nullptr);
+}
+
+// A device that schedules by itself: the software device with hardware queues in front. A submission handed to a queue is run at once (its results are there, as
+// the contract asks) but stays "on the GPU" until the test finishes it - or, in `automatic`, until the queue has been asked about a few times.
+struct QueueDevice final : graphics::IGraphicsDevice, gpusched::IHardwareQueues {
+  explicit QueueDevice(graphics::IGraphicsDevice& inner) : inner_(inner) {}
+  graphics::DeviceInfo info() const override { return inner_.info(); }
+  uint32_t format_caps(graphics::Format format) const override { return inner_.format_caps(format); }
+  uint32_t max_image_dimension() const override { return inner_.max_image_dimension(); }
+  graphics::IBuffer* create_buffer(uint64_t size, uint32_t usage) override { return inner_.create_buffer(size, usage); }
+  void destroy_buffer(graphics::IBuffer* buffer) override { inner_.destroy_buffer(buffer); }
+  graphics::IImage* create_image(const graphics::ImageDesc& desc) override { return inner_.create_image(desc); }
+  void destroy_image(graphics::IImage* image) override { inner_.destroy_image(image); }
+  graphics::IShaderModule* create_shader_module(const graphics::ShaderModuleDesc& desc) override { return inner_.create_shader_module(desc); }
+  void destroy_shader_module(graphics::IShaderModule* module) override { inner_.destroy_shader_module(module); }
+  graphics::IPipeline* create_graphics_pipeline(const graphics::GraphicsPipelineDesc& desc) override { return inner_.create_graphics_pipeline(desc); }
+  graphics::IPipeline* create_compute_pipeline(const graphics::IShaderModule* shader) override { return inner_.create_compute_pipeline(shader); }
+  void destroy_pipeline(graphics::IPipeline* pipeline) override { inner_.destroy_pipeline(pipeline); }
+  graphics::ICommandBuffer* create_command_buffer() override { return inner_.create_command_buffer(); }
+  void destroy_command_buffer(graphics::ICommandBuffer* commands) override { inner_.destroy_command_buffer(commands); }
+  bool submit(graphics::ICommandBuffer* commands) override {
+    ++plain_submits;
+    return inner_.submit(commands);
+  }
+  bool present(graphics::IImage* image) override { return inner_.present(image); }
+  gpusched::IHardwareQueues* hardware_queues() override { return this; }
+  bool submit_on_queue(uint32_t queue, graphics::ICommandBuffer* commands) override {
+    if (!queue || queue > kQueues || !used[queue - 1]) return false;
+    ++on_queue[queue - 1];
+    ++waiting[queue - 1];
+    return inner_.submit(commands);
+  }
+
+  static constexpr uint32_t kQueues = 4;
+  gpusched::HardwareCaps caps() const override {
+    gpusched::HardwareCaps c;
+    c.max_queues = kQueues;
+    c.priority_levels = 4;
+    c.max_queue_depth = 4;
+    c.min_timeslice_us = 1000;
+    c.max_timeslice_us = 10000;
+    c.preemption = true;
+    c.runtime_accounting = true;
+    return c;
+  }
+  uint32_t create_queue(const gpusched::HardwareQueuePolicy& policy) override {
+    for (uint32_t i = 0; i < kQueues; ++i)
+      if (!used[i]) {
+        used[i] = true;
+        policies[i] = policy;
+        waiting[i] = on_queue[i] = 0;
+        ++created;
+        return i + 1;
+      }
+    return 0;
+  }
+  void destroy_queue(uint32_t queue) override {
+    CHECK(queue && queue <= kQueues && used[queue - 1] && waiting[queue - 1] == 0);
+    if (queue && queue <= kQueues) used[queue - 1] = false;
+    ++destroyed;
+  }
+  bool set_policy(uint32_t queue, const gpusched::HardwareQueuePolicy& policy) override {
+    if (!queue || queue > kQueues || !used[queue - 1]) return false;
+    policies[queue - 1] = policy;
+    return true;
+  }
+  uint32_t pending(uint32_t queue) const override {
+    if (!queue || queue > kQueues) return 0;
+    if (automatic && waiting[queue - 1] && ++asked % 3 == 0) {   // (the GPU gets on with it while it is being waited for)
+      --waiting[queue - 1];
+      runtime[queue - 1] += 2'000'000;
+    }
+    return waiting[queue - 1];
+  }
+  uint64_t runtime_ns(uint32_t queue) const override { return queue && queue <= kQueues ? runtime[queue - 1] : 0; }
+  void finish(uint32_t queue) {
+    CHECK(queue && queue <= kQueues && waiting[queue - 1]);
+    --waiting[queue - 1];
+    runtime[queue - 1] += 2'000'000;
+  }
+
+  graphics::IGraphicsDevice& inner_;
+  bool used[kQueues] = {};
+  gpusched::HardwareQueuePolicy policies[kQueues];
+  mutable uint32_t waiting[kQueues] = {};
+  uint32_t on_queue[kQueues] = {};
+  mutable uint64_t runtime[kQueues] = {};
+  mutable uint32_t asked = 0;
+  uint32_t created = 0, destroyed = 0, plain_submits = 0;
+  bool automatic = false;
+};
+
+QueueDevice* g_queue_device = nullptr;
+graphics::IGraphicsDevice* wrap_with_queues(graphics::IGraphicsDevice& inner) {
+  g_queue_device = new QueueDevice(inner);
+  return g_queue_device;
+}
+
+// Hardware-accelerated GPU scheduling: on a device with queues of its own, each process's streams go on that process's hardware queue, a full queue holds the
+// process's next stream back (and nobody else's), a fence signal waits for the GPU to finish what was handed over before it, and whoever needs queued work done
+// waits for the queues.
+void test_gpu_hardware_scheduling() {
+  {
+    Env e(64ull << 20, false, &wrap_with_queues);
+    QueueDevice& gpu = *g_queue_device;
+    QuietSignal quiet;
+    e.kernel.set_work_signal(&quiet);
+    constexpr ProcessId kOther = 78;
+    Handle b_adapter = 0, b_dev = 0, b_ctx = 0, fence = 0;
+    e.open(kOther, &b_adapter, &b_dev, &b_ctx);
+    Handle rt_a = e.alloc(kTarget, Format::A8R8G8B8, 8, 8), rt_b = e.alloc(kTarget, Format::A8R8G8B8, 8, 8, 1, kOther, b_dev);
+    CHECK(e.kernel.create_sync(kPid, e.dev, SyncType::Fence, 0, 0, &fence) == status::kSuccess);
+    CHECK(e.kernel.set_process_priority_class(kOther, gpusched::PriorityClass::High) == status::kSuccess);
+    gpusched::SchedulerStatistics totals;
+    client_of(e, kPid, nullptr, &totals);
+    CHECK(totals.mode == gpusched::Mode::Hardware);
+    for (int i = 0; i < 3; ++i) CHECK(clear_as(e, kPid, e.ctx, rt_a, {1, 0, 0, 1}) == status::kSuccess);
+    CHECK(e.kernel.signal_sync_gpu(kPid, e.ctx, fence, 1) == status::kSuccess);
+    CHECK(clear_as(e, kOther, b_ctx, rt_b, {0, 1, 0, 1}) == status::kSuccess);
+    bool held = true;
+    CHECK(e.kernel.pump_one(&held) && !held && e.kernel.pump_one(&held) && e.kernel.pump_one(&held));
+    const uint32_t qa = client_of(e, kPid).hardware_queue, qb = client_of(e, kOther).hardware_queue;
+    CHECK(qa && qb && qa != qb && gpu.created == 2 && gpu.plain_submits == 0);
+    CHECK(gpu.policies[qb - 1].level > gpu.policies[qa - 1].level && gpu.policies[qb - 1].preempts_lower && gpu.policies[qb - 1].timeslice_us == 8000 && gpu.policies[qa - 1].timeslice_us == 4000);
+    // Two of the first process's streams are on its queue (the depth the scheduler allows), the other's one on its own; the third waits in the kernel.
+    CHECK(gpu.waiting[qa - 1] == 2 && gpu.waiting[qb - 1] == 1);
+    CHECK(!e.kernel.pump_one(&held) && held);
+    gpu.finish(qa);
+    CHECK(e.kernel.pump_one(&held) && gpu.on_queue[qa - 1] == 3);
+    // The fence signal comes after the streams: not while the GPU still has them.
+    uint64_t value = 9;
+    CHECK(!e.kernel.pump_one(&held) && held && e.kernel.query_sync(kPid, fence, &value) == status::kSuccess && value == 0);
+    gpu.finish(qa);
+    CHECK(!e.kernel.pump_one(&held) && held);
+    gpu.finish(qa);
+    CHECK(e.kernel.pump_one(&held) && e.kernel.query_sync(kPid, fence, &value) == status::kSuccess && value == 1);
+    CHECK(!e.kernel.pump_one(&held) && !held);
+    // While a fence signal waits for the GPU, the process's other context is not fed (the queue would never run empty): its stream goes after the signal.
+    Handle second = 0;
+    CHECK(e.kernel.create_context(kPid, e.dev, ContextPriority::Normal, &second) == status::kSuccess);
+    CHECK(e.kernel.set_context_priority(kPid, e.ctx, 3) == status::kSuccess);   // (so that the first context's work is the first handed over)
+    CHECK(clear_as(e, kPid, e.ctx, rt_a, {1, 0, 0, 1}) == status::kSuccess && e.kernel.signal_sync_gpu(kPid, e.ctx, fence, 2) == status::kSuccess);
+    CHECK(clear_as(e, kPid, second, rt_a, {0, 1, 1, 1}) == status::kSuccess && clear_as(e, kPid, second, rt_a, {0, 1, 1, 1}) == status::kSuccess);
+    CHECK(e.kernel.pump_one(&held) && gpu.waiting[qa - 1] == 1);            // (the first context's stream)
+    CHECK(!e.kernel.pump_one(&held) && held && gpu.waiting[qa - 1] == 1);   // (the signal waits; the second context's streams are held with it)
+    gpu.finish(qa);
+    CHECK(e.kernel.pump_one(&held) && e.kernel.query_sync(kPid, fence, &value) == status::kSuccess && value == 2);
+    CHECK(e.kernel.pump_one(&held) && e.kernel.pump_one(&held) && gpu.waiting[qa - 1] == 2 && !e.kernel.pump_one(&held) && !held);
+    gpu.finish(qa);
+    gpu.finish(qa);
+    CHECK(e.kernel.destroy_context(kPid, second) == status::kSuccess && e.kernel.set_context_priority(kPid, e.ctx, 0) == status::kSuccess);
+    // The GPU's own count of each queue's time is the process's.
+    CHECK(client_of(e, kPid).gpu_time_ns == 12'000'000 && client_of(e, kOther).gpu_time_ns == 0);
+    gpu.finish(qb);
+    CHECK(client_of(e, kOther).gpu_time_ns == 2'000'000);
+    // Whoever needs queued work done waits for the queues: ten streams and a read of the target.
+    gpu.automatic = true;
+    for (int i = 0; i < 10; ++i) CHECK(clear_as(e, kPid, e.ctx, rt_a, {0, 0, i == 9 ? 1.0f : 0.5f, 1}) == status::kSuccess);
+    CHECK(e.pixel(rt_a, 2, 2) == 0xFF0000FF && gpu.on_queue[qa - 1] == 16);
+    // A process that ends gives its queue back.
+    e.kernel.close_process(kOther);
+    CHECK(gpu.destroyed == 1 && !gpu.used[qb - 1]);
+    e.kernel.set_work_signal(nullptr);
+    while (gpu.pending(qa)) {}   // (the GPU finishes what it has before the adapter goes)
+  }
+  delete g_queue_device;
+  g_queue_device = nullptr;
 }
 
 // write_buffers / read_buffers (the WriteBuffers and ReadBuffers escapes): bytes written into buffers in one call, the device's copy getting only the bytes written
@@ -12534,6 +12833,8 @@ int main() {
   test_stream_errors();
   test_index_range_cache();
   test_work_signal();
+  test_gpu_scheduling();
+  test_gpu_hardware_scheduling();
   test_buffer_writes();
   test_unbound_vertex_buffers();
   test_stream_fuzz();

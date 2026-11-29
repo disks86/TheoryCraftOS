@@ -692,6 +692,7 @@ void user_main(void* argument) {
   Thread* me = current_thread();
   me->user_fs = start.fs_base;
   me->user_gs = start.gs_base;
+  me->gpu_client = task->program.process()->id();      // (what the thread draws is its process's GPU work: docs/GpuScheduling.md)
   task->mutex.lock();      // (the tables may be rebuilt by another thread right now)
   set_current_user_context(task->tables.root(), ut);
   task->mutex.unlock();

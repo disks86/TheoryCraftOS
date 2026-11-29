@@ -1031,7 +1031,7 @@ void test_render_and_present() {
     }
   }
 
-  // Scheduling priority (kept, not scheduled)
+  // Scheduling priority: both kinds are kept for the Get calls, and the GPU scheduler's entity has their sum
   w.zero(kA, 8);
   w.put32(kA, ctx.handle);
   CHECK(w.call(WN::NtGdiDdDDIGetContextSchedulingPriority, kA) == kOk && w.get32(kA + 4) == 0);
@@ -1045,8 +1045,32 @@ void test_render_and_present() {
   CHECK(w.call(WN::NtGdiDdDDISetContextInProcessSchedulingPriority, kA) == kOk);
   w.put32(kA + 4, 0);
   CHECK(w.call(WN::NtGdiDdDDIGetContextInProcessSchedulingPriority, kA) == kOk && w.get32(kA + 4) == 2);
+  int32_t effective = 99;
+  CHECK(m.kernel.get_context_priority(100, ctx.handle, &effective) == kOk && effective == -1);
+  w.put32(kA + 4, uint32_t(-7));
+  CHECK(w.call(WN::NtGdiDdDDISetContextInProcessSchedulingPriority, kA) == kOk);
+  CHECK(m.kernel.get_context_priority(100, ctx.handle, &effective) == kOk && effective == -7);      // (-3 and -7: clamped)
+  w.put32(kA + 4, uint32_t(-8));
+  CHECK(w.call(WN::NtGdiDdDDISetContextInProcessSchedulingPriority, kA) == kInvalidParameter);
+  w.put32(kA + 4, 0);
+  CHECK(w.call(WN::NtGdiDdDDIGetContextInProcessSchedulingPriority, kA) == kOk && int32_t(w.get32(kA + 4)) == -7);
+  w.put32(kA + 4, 0);
+  CHECK(w.call(WN::NtGdiDdDDISetContextInProcessSchedulingPriority, kA) == kOk && w.call(WN::NtGdiDdDDISetContextSchedulingPriority, kA) == kOk);
+  CHECK(m.kernel.get_context_priority(100, ctx.handle, &effective) == kOk && effective == 0);
   w.put32(kA, 0x999);
   CHECK(w.call(WN::NtGdiDdDDIGetContextSchedulingPriority, kA) == kInvalidHandle);
+  // The class of the process's GPU work (D3DKMTSet/GetProcessSchedulingPriorityClass(process handle, class)): IDLE 0 .. REALTIME 5, by the pseudo-handle of the caller.
+  gpusched::PriorityClass cls = gpusched::PriorityClass::Idle;
+  CHECK(w.call_args(WN::NtGdiDdDDIGetProcessSchedulingPriorityClass, {~uint64_t{0}, kA}) == kOk && w.get32(kA) == 2);
+  CHECK(w.call_args(WN::NtGdiDdDDISetProcessSchedulingPriorityClass, {~uint64_t{0}, 4}) == kOk);
+  CHECK(m.kernel.get_process_priority_class(100, &cls) == kOk && cls == gpusched::PriorityClass::High);
+  CHECK(w.call_args(WN::NtGdiDdDDIGetProcessSchedulingPriorityClass, {0xFFFFFFFFull, kA}) == kOk && w.get32(kA) == 4);      // (as a 32-bit program passes the pseudo-handle)
+  CHECK(w.call_args(WN::NtGdiDdDDISetProcessSchedulingPriorityClass, {~uint64_t{0}, 6}) == kInvalidParameter);
+  CHECK(w.call_args(WN::NtGdiDdDDISetProcessSchedulingPriorityClass, {0x7ff4, 2}) == kInvalidHandle);
+  CHECK(w.call_args(WN::NtGdiDdDDIGetProcessSchedulingPriorityClass, {0x7ff4, kA}) == kInvalidHandle);
+  CHECK(w.call_args(WN::NtGdiDdDDIGetProcessSchedulingPriorityClass, {~uint64_t{0}, 0}) == kInvalidParameter);
+  CHECK(w.call_args(WN::NtGdiDdDDISetProcessSchedulingPriorityClass, {~uint64_t{0}, 2}) == kOk);
+  CHECK(m.kernel.get_process_priority_class(100, &cls) == kOk && cls == gpusched::PriorityClass::Normal);
 
   // Present: a flip of a presentable image shows it; a blt copies a region into a destination.
   AllocSpec back = image_spec(dxgk::kAllocRenderTarget | dxgk::kAllocPresent, 8, 6);

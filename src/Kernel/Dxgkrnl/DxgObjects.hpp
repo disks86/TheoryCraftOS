@@ -251,7 +251,10 @@ class ContextObject {
   ContextObject(allocators::IAllocator& allocator, SharedPointer<DeviceObject> device, ContextPriority priority)
       : device(static_cast<SharedPointer<DeviceObject>&&>(device)), priority(priority), queue(allocator) {}
   SharedPointer<DeviceObject> device;
-  ContextPriority priority;
+  ContextPriority priority;   // (what it was created with; the scheduler's entity has the priority in force)
+  ProcessId owner = 0;        // the GPU scheduler's client: the process whose work this is
+  uint32_t entity = 0;        // the GPU scheduler's entity for this queue (GpuScheduler/GpuScheduler.hpp)
+  bool ready = false;         // what the scheduler was last told: the head of the queue can run
   bool lost = false;       // a submission failed: nothing more runs on this context
   uint64_t queued_bytes = 0;
   List<UniquePointer<Submission>> queue;

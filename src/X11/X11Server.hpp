@@ -135,6 +135,7 @@ class Server final : public desktop::IWindowsSession {
   uint32_t scale() { kernel::ScopedMutex lock(mutex_); return scale_; }      // (tests: the device scale the server works at)
   void move_window(uint32_t window, const desktop::WindowsRect& rect) override;
   void activate_window(uint32_t window) override;
+  uint64_t window_process(uint32_t window) override;
   void window_command(uint32_t window, Command command) override;
   void pointer(Pointer* out) override;
   bool cursor_picture(uint32_t cursor, uint32_t* system_id, List<uint32_t>* argb, uint32_t* width, uint32_t* height, int32_t* hot_x, int32_t* hot_y) override;

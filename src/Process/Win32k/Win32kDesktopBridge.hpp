@@ -52,6 +52,7 @@ class DesktopBridge final : public desktop::IWindowsSession, public user::IWindo
   bool draw_window(uint32_t window, graphics::IRenderer2D& renderer, int32_t x, int32_t y, uint32_t* width, uint32_t* height) override;
   void move_window(uint32_t window, const desktop::WindowsRect& rect) override;
   void activate_window(uint32_t window) override;
+  uint64_t window_process(uint32_t window) override;
   void window_command(uint32_t window, Command command) override;
   void key(uint8_t hid_usage, bool pressed, uint8_t modifiers) override;
   void mouse_motion(int32_t dx, int32_t dy) override;

@@ -210,6 +210,13 @@ bool move_top_level(uint32_t hwnd, const gdi::Rect& r) {
   return post_message(hwnd, 0x112 /* WM_SYSCOMMAND */, kScTcosPlace, packed);
 }
 
+uint64_t top_level_process(uint32_t hwnd) {
+  LockGuard g;
+  if (!state_or_null()) return 0;
+  const Window* w = find_window(hwnd);
+  return w ? w->pid : 0;
+}
+
 bool activate_top_level(uint32_t hwnd) {
   LockGuard g;
   if (!state_or_null()) return false;

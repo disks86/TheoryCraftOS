@@ -115,7 +115,7 @@ void RenderNode::build_accelerated(hardware::VirtioGpu* virtio, hardware::Vmware
   }
   if (gpu_device_) {
     raw_device_ = gpu_device_;
-    locked_ = new (locked_storage_) LockedDevice(*raw_device_);
+    locked_ = new (locked_storage_) ScheduledDevice(*raw_device_, allocator);
     gpu_device_ = locked_;
     active_ = locked_;
   }
@@ -177,7 +177,7 @@ void RenderNode::build_venus(hardware::VirtioGpu& virtio, allocators::IAllocator
 }
 
 void RenderNode::destroy_accelerated() {
-  if (locked_) locked_->~LockedDevice();
+  if (locked_) locked_->~ScheduledDevice();
   if (venus_device_) {   // (after the locked wrapper that points to it)
     venus_device_->~VenusDevice();
     venus_allocator_->deallocate(venus_device_);

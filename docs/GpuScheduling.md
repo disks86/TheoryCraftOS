@@ -1,0 +1,148 @@
+# GPU scheduling
+
+Every graphics device that more than one user draws on has a GPU scheduler in front of it. It decides whose work the GPU gets next, so
+that programs share the GPU fairly, a program that draws a little is not held up by one that never stops, and the desktop keeps its
+frame rate under load. On a GPU that schedules by itself (hardware-accelerated GPU scheduling) the scheduler hands that job to the GPU
+and only sets its policy.
+
+| File | What it holds |
+|---|---|
+| `src/GpuScheduler/GpuTypes.hpp` | clients, classes, the configuration, the hardware-queue interface, the statistics |
+| `src/GpuScheduler/GpuFairQueue.hpp` | which client goes next, in both modes (no locks; the owner locks) |
+| `src/GpuScheduler/GpuScheduler.hpp` | `IScheduler`, the locked `Scheduler<Lock>`, the gate |
+| `src/GpuScheduler/GpuThread.hpp` | the calling thread's client (`kernel::Thread::gpu_*`), `ActingFor`, the clock |
+| `src/Graphics/Graphics3D/ScheduledDevice.hpp` | the device wrapper every thread goes through (`RenderNode` puts it on the GPU's device) |
+| `src/Kernel/Dxgkrnl/Adapter.cpp` | Direct3D's contexts as the scheduler's entities (`pump_one`) |
+| `tests/GpuSchedulerTest.cpp` | host test: policy on simulated time, a model check, threads at the gate, a simulated GPU with queues (ASan+UBSan and TSan) |
+| `tests/DxgkrnlTest.cpp` `test_gpu_scheduling`, `test_gpu_hardware_scheduling` | the Direct3D layer on the scheduler, in both modes |
+| `tests/windows/gpuschedtest.c` | two processes sharing the GPU on the real kernel (`tests/d3d12_qemu.sh gpuschedtest`) |
+
+## Who is scheduled
+
+- A **client** is who the GPU's time is shared between: a process (its id), or a kernel thread that draws on its own, such as the
+  desktop's renderer or a browser canvas (`kThreadClient | thread id`). A process does not get more by having more threads, devices or
+  queues.
+- An **entity** is one queue of work that somebody else runs: a Direct3D context (Direct3D 8 to 12, Vulkan and the Linux libraries
+  all reach the GPU through the Direct3D layer's contexts). The layer's worker thread asks the scheduler which entity goes next, runs
+  one submission of it and reports what it cost.
+- The **gate** is for threads that call the device themselves: the desktop's renderer, OpenGL, WebGL, and the Direct3D worker while it
+  runs an entity's work. `ScheduledDevice` lets one thread into the device at a time, as the drivers need. When it leaves, the waiting
+  thread of the client the scheduler picks goes next, not the one that came first.
+
+Entities and the gate use the same accounts, so a process that has used a lot of the GPU through Direct3D is also behind at the gate.
+The time a piece of Direct3D work took (the replay of its command stream and the device's part) is charged once, by the worker; the
+gate does not charge it again (`gpusched::ActingFor`), and the time the worker stood at the gate behind other clients is taken off.
+
+## Software mode
+
+The devices in the tree run what they are given, one submission at a time, so the scheduler orders the work. What a piece of GPU work
+costs is not known until it has run, so the policy is start-time fair queueing on measured time:
+
+- Every client has a **virtual time** that moves on by the cost of its work divided by its weight. Of the clients that have work, the
+  one with the least virtual time goes. The host test measures 1.00 between two programs whose pieces differ in size by ten, and 1.00
+  between a process with eight contexts and one with a single context.
+- **Classes** are Windows' (`D3DKMT_SCHEDULINGPRIORITYCLASS`): Idle, BelowNormal, Normal, AboveNormal, High, Realtime. The four in the
+  middle share by weight (50 : 100 : 200 : 400). Realtime goes before them and Idle after them.
+- **Nothing waits for ever.** A client that has waited longer than its class allows (`Config::max_wait_ns`: 50 ms for High up to 2 s
+  for Idle) while a higher band is served goes next. Under a Realtime load a Normal client still gets a turn every 200 ms, and Idle
+  work behind a saturating load one every 2 s. Inside the weighted classes the shares already give every client its turns.
+- **Idle work waits for quiet.** Queued work of an Idle client starts only when every other client has been quiet for
+  `idle_grace_ns` (5 ms). Work is not preempted, so otherwise a program that draws piece after piece would find an Idle piece in the
+  short gap after each of its own: on the real kernel a program kept 48% of its solo rate next to an Idle process without the grace
+  time, and keeps all of it with it. A thread that waits for Idle work (a lock, a fence wait) gets it at once.
+- **The foreground program** has three times its weight. The desktop reports the process of the active window
+  (`Desktop::set_gpu_foreground_hook`, from the Windows, X11 and Wayland sessions' `window_process`).
+- **Interactive programs go first without a special rule.** A program that draws a little each frame has used less than its share, so
+  its virtual time is behind and it goes as soon as the piece in progress ends. A client that comes back after doing nothing starts at
+  most `wake_credit_ns` (8 ms) behind the client being served, so sleeping does not save up a long stretch of the GPU.
+- **Inside a process** the context with the highest priority goes first (-7 to 7), and contexts of the same priority take turns.
+- The desktop's render thread is a High client (`gpusched::set_thread_class` in `gui::RenderLoop`), so windows, the pointer and the
+  taskbar are drawn ahead of the programs' shares.
+
+The clock is the time stamp counter. Before it is calibrated every piece costs nothing and clients simply take turns.
+
+Work is not preempted: the unit is one device call at the gate and one submission in the Direct3D layer. A long submission delays
+others by its length once.
+
+## Who runs the queued work
+
+The Direct3D layer's worker thread runs the contexts' queues, one submission at a time, in the scheduler's order
+(`dxgk::Kernel::pump_one`). A program's thread that needs queued work done runs it itself, but only what it needs:
+
+- a wait for a fence (`wait_sync_cpu`: every frame of a Direct3D 12 program) runs submissions in the scheduler's order until the fence
+  is there, and
+- a lock of an allocation runs them until no queued submission uses the allocation (`Adapter::pump_for`).
+
+Before, both ran every queue empty, so a program waiting for its own frame also ran every other process's backlog first. Destroying
+a device or context, exports and `context_idle` still run everything.
+
+## Measured on the real kernel
+
+`tests/d3d12_qemu.sh gpuschedtest` (QEMU, 4 cores, Venus on the host's GPU). One process draws pieces of work of about 4 ms as fast as
+it can; a second process never stops drawing on eight queues, with three pieces handed over ahead on each.
+
+| | before (main at 497b1043, one run) | with the scheduler (two runs) |
+|---|---|---|
+| alone | 231 pieces a second | 224 to 227 |
+| next to the second process | 79 (34% of alone) | 100 to 106 (44% to 47%) |
+| a frame of little work every 16 ms next to it: median / 90% | 6.0 ms / 8.8 ms | 4.0 to 5.0 ms / 6.1 to 7.4 ms |
+| the second process's class Idle | (no such call) | 212 to 227 (95% to 100%) |
+| the second process's class High | (no such call) | 68 to 75 (30% to 33%) |
+
+The two processes are also limited by their own threads and by the Direct3D layer's lock (see "Not done"), so the share is not what
+the scheduler's own test measures on simulated time (0.50, and 0.20 against a High process).
+
+## Hardware mode
+
+A GPU that schedules by itself has queues that it switches between by priority and time slice, and can preempt running work (Intel's
+GuC submission, NVIDIA's runlists and time-slice groups, AMD's MES). A device says so by returning its queues from
+`IGraphicsDevice::hardware_queues()` (`gpusched::IHardwareQueues`) and taking work with `submit_on_queue`, which returns once the work
+is on the queue. The scheduler takes hardware mode when the device has at least two queues (`Config::allow_hardware` switches it off).
+
+- Each client gets a **hardware queue** of its own, with a level and a time slice from its class (Idle at the lowest level, Realtime at
+  the highest, the four weighted classes spread between; 1 ms to 16 ms slices). High and Realtime queues ask to preempt lower ones. The
+  foreground program's slice is three times as long. A change of class or of the foreground program updates the queue's policy.
+- Work is handed over **as it comes** (the higher class first, since the handing over is the worker's time). The GPU does the sharing.
+- A queue holds at most `hardware_queue_depth` (2) unfinished submissions. More wait in the kernel, where they can still be dropped
+  with their context; only that client is held back.
+- One of the GPU's queues is kept for sharing. A client that cannot get a queue of its own takes the queue of a client that has nothing
+  to do, and otherwise goes on the shared queue until one comes free. A client only changes queue when the old one is empty, so its
+  work stays in order.
+- A fence signal or a present waits until the GPU has finished the process's work handed over before it.
+- With `HardwareCaps::runtime_accounting` the statistics are the GPU's own count of each queue's time.
+
+**No device in the tree offers hardware queues yet.** Every 3D device (software, virgl, Venus, SVGA, Intel Gen9, Vega, V3D) runs one
+context and one submission at a time, so the system runs in software mode on all of them today. Hardware mode is tested against
+simulated GPUs with queues, levels, time slices and preemption (`GpuSchedulerTest`, `DxgkrnlTest`). What each vendor's hardware needs
+before it can return queues:
+
+| GPU | What is missing |
+|---|---|
+| Intel Gen11+ / Xe | GuC firmware loading and its host-to-GuC channel; a context (LRC) per client. Gen9 has only execlists, where the driver schedules. |
+| NVIDIA | a 3D device at all; channels on a runlist with time-slice groups (GSP firmware on RTX 20 and later) |
+| AMD | a multi-context device; MES firmware (Navi and later) or per-ring priorities before it |
+| virtio-gpu (virgl, Venus) | one host context per client; the host kernel then schedules them. Venus exposes one queue per family on the host tested. |
+
+## What programs can ask for
+
+| Call | Effect |
+|---|---|
+| `D3DKMTSetProcessSchedulingPriorityClass` / `Get` | the class of all of a process's GPU work, on every adapter |
+| `D3DKMTSetContextSchedulingPriority`, `D3DKMTSetContextInProcessSchedulingPriority` / `Get` | a context's priority inside its process: the two added up, clamped to -7 .. 7 |
+| `ID3D12Device::CreateCommandQueue` with `D3D12_COMMAND_QUEUE_PRIORITY_HIGH` | the queue's context gets priority 4. `GLOBAL_REALTIME` is refused (`E_INVALIDARG`) and reported unsupported |
+| `IDXGIDevice::SetGPUThreadPriority`, `IDirect3DDevice9Ex::SetGPUThreadPriority` | the device's queue's priority inside the process, -7 .. 7 |
+
+No privilege is asked for the Realtime class (as for the CPU's realtime class here); the wait bound keeps other processes moving.
+
+Inside the kernel: `dxgk::Kernel::set_process_priority_class`, `set_context_priority`, `set_foreground_process`, and
+`query_scheduler` for the mode, the counters and each client's GPU time, runs and waits.
+
+## Not done
+
+- No real device has hardware queues (see the table above).
+- Linux has no call for it yet: DRM's context priority and `sched_setattr`-style GPU controls are not wired to the classes.
+- Work is not preempted or split in software mode; a submission runs to its end.
+- A Venus submit whose completion is deferred is charged when it is handed over, and its GPU time lands on whoever next waits for it.
+- The Direct3D layer still validates and queues a stream under its one lock, in the order callers arrive; that part is not scheduled.
+- OpenGL from a program is charged to the program's process only when it draws on the program's own thread.
+- The task manager does not show per-process GPU time yet (`query_scheduler` has it).

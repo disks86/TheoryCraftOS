@@ -269,6 +269,12 @@ class Desktop {
   // (Win32Windows.hpp). Null: none.
   void set_windows_session(IWindowsSession* session) { win32_windows_.set_session(session, &windows_); }
   Win32Windows& win32_windows() { return win32_windows_; }
+  // Who is told which process the user is working with - the process of the active window, 0 when that is one of the desktop's own - each time it changes (the
+  // GPU scheduler raises that process's share: dxgk::Kernel::set_foreground_process). Called from pump().
+  void set_gpu_foreground_hook(void (*hook)(void* context, uint64_t process), void* context) {
+    gpu_foreground_hook_ = hook;
+    gpu_foreground_context_ = context;
+  }
   // The X programs' windows and input (the kernel's X server, src/X11/X11Server.hpp): shown, framed and handled by the same code as the Windows programs'
   // windows (Win32Windows speaks desktop::IWindowsSession, which the X server implements too), so both look and behave alike. Null: none.
   void set_x11_session(IWindowsSession* session) { x11_windows_.set_session(session, &windows_); }
@@ -504,6 +510,9 @@ class Desktop {
   ComputerManager computer_manager_;
   VideoViewer video_viewer_;
   Win32Windows win32_windows_;
+  uint64_t gpu_foreground_ = 0;                                  // (the process last reported to gpu_foreground_hook_)
+  void (*gpu_foreground_hook_)(void*, uint64_t) = nullptr;
+  void* gpu_foreground_context_ = nullptr;
   Win32Windows x11_windows_;      // (the X server's windows: see set_x11_session)
   Win32Windows wayland_windows_;  // (the Wayland compositor's windows: see set_wayland_session)
   Notepad notepad_;

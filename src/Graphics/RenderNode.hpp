@@ -20,7 +20,7 @@
 // SVGA3D on a VMware SVGA adapter), else the CPU renderer. SystemGraphics has one for the display GPU; GraphicsPool has one for each other GPU of
 // the machine, so a frame can be rendered on any of them (see GraphicsPool).
 #pragma once
-#include "Graphics/Graphics3D/LockedDevice.hpp"
+#include "Graphics/Graphics3D/ScheduledDevice.hpp"
 #include "Graphics/Graphics3D/Software/SoftwareDevice.hpp"
 #include "Graphics/Graphics3D/Svga/SvgaDevice.hpp"
 #include "Graphics/Graphics3D/Virgl/VirglDevice.hpp"
@@ -78,10 +78,10 @@ class RenderNode {
   SoftwareDevice software_;
   alignas(8) unsigned char virgl_storage_[sizeof(VirglDevice)];
   alignas(8) unsigned char svga_storage_[sizeof(SvgaDevice)];
-  // The accelerated device is used through a locked wrapper (it is shared by the 2D renderer, the 3D test window and the browser's canvases, which run on
-  // different threads); raw_device_ is the real one.
-  alignas(8) unsigned char locked_storage_[sizeof(LockedDevice)];
-  LockedDevice* locked_ = nullptr;
+  // The accelerated device is used through the GPU scheduler's wrapper (it is shared by the 2D renderer, the 3D test window, the browser's canvases, OpenGL and the
+  // Direct3D layer, which run on different threads: one call at a time, the next caller chosen by docs/GpuScheduling.md); raw_device_ is the real one.
+  alignas(8) unsigned char locked_storage_[sizeof(ScheduledDevice)];
+  ScheduledDevice* locked_ = nullptr;
   IGraphicsDevice* raw_device_ = nullptr;
   bool svga_ = false;
   IntelRenderStack* intel_stack_ = nullptr;          // (RenderNodeAccel.cpp makes and destroys it, so this file needs nothing of the Intel driver)

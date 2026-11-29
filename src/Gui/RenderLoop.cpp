@@ -17,6 +17,7 @@
  */
 
 #include "Gui/RenderLoop.hpp"
+#include "GpuScheduler/GpuThread.hpp"
 #include "Kernel/Delay.hpp"
 #include "Kernel/Thread.hpp"
 #include "console.hpp"
@@ -68,6 +69,9 @@ void RenderLoop::stop() {
 void RenderLoop::thread_main(void* loop) { static_cast<RenderLoop*>(loop)->run(); }
 
 void RenderLoop::run() {
+  // What this thread draws is the desktop itself: its device calls go before the programs' weighted shares (docs/GpuScheduling.md), so the windows, the pointer
+  // and the taskbar keep their frame rate however hard a program drives the GPU.
+  gpusched::set_thread_class(gpusched::PriorityClass::High);
   uint64_t last_frame_us = hardware::uptime_us();
   uint64_t last_render_time_us = 0;
   uint64_t period_start_us = last_frame_us, period_frames = 0, period_slow = 0, period_max_us = 0, period_total_us = 0;

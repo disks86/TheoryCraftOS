@@ -179,7 +179,8 @@ EXPORT NTSTATUS WINAPI D3DKMTGetPresentQueueEvent(void *params) { return NtGdiDd
 EXPORT NTSTATUS WINAPI D3DKMTGetProcessDeviceRemovalSupport(void *params) { return NtGdiDdDDIGetProcessDeviceRemovalSupport(params); }
 EXPORT NTSTATUS WINAPI D3DKMTGetProcessList(void *params) { return NtDxgkGetProcessList(params); }
 EXPORT NTSTATUS WINAPI D3DKMTGetProcessSchedulingPriorityBand(void *params) { return NtGdiDdDDIGetProcessSchedulingPriorityBand(params); }
-EXPORT NTSTATUS WINAPI D3DKMTGetProcessSchedulingPriorityClass(void *params) { return NtGdiDdDDIGetProcessSchedulingPriorityClass(params); }
+/* (these two take a process handle and the class - D3DKMT_SCHEDULINGPRIORITYCLASS, IDLE 0 .. REALTIME 5 -, not a structure: the kernel's GPU scheduler has the class) */
+EXPORT NTSTATUS WINAPI D3DKMTGetProcessSchedulingPriorityClass(HANDLE process, int *priority) { return NtGdiDdDDIGetProcessSchedulingPriorityClass(process, priority); }
 EXPORT NTSTATUS WINAPI D3DKMTGetResourcePresentPrivateDriverData(void *params) { return NtGdiDdDDIGetResourcePresentPrivateDriverData(params); }
 EXPORT NTSTATUS WINAPI D3DKMTGetRuntimeData(void *params) { return NtGdiDdDDIGetRuntimeData(params); }
 EXPORT NTSTATUS WINAPI D3DKMTGetScanLine(void *params) { return NtGdiDdDDIGetScanLine(params); }
@@ -246,7 +247,7 @@ EXPORT NTSTATUS WINAPI D3DKMTSetMemoryBudgetTarget(void *params) { return NtGdiD
 EXPORT NTSTATUS WINAPI D3DKMTSetMonitorColorSpaceTransform(void *params) { return NtGdiDdDDISetMonitorColorSpaceTransform(params); }
 EXPORT NTSTATUS WINAPI D3DKMTSetProcessDeviceRemovalSupport(void *params) { return NtGdiDdDDISetProcessDeviceRemovalSupport(params); }
 EXPORT NTSTATUS WINAPI D3DKMTSetProcessSchedulingPriorityBand(void *params) { return NtGdiDdDDISetProcessSchedulingPriorityBand(params); }
-EXPORT NTSTATUS WINAPI D3DKMTSetProcessSchedulingPriorityClass(void *params) { return NtGdiDdDDISetProcessSchedulingPriorityClass(params); }
+EXPORT NTSTATUS WINAPI D3DKMTSetProcessSchedulingPriorityClass(HANDLE process, int priority) { return NtGdiDdDDISetProcessSchedulingPriorityClass(process, priority); }
 EXPORT NTSTATUS WINAPI D3DKMTSetStablePowerState(void *params) { return NtGdiDdDDISetStablePowerState(params); }
 EXPORT NTSTATUS WINAPI D3DKMTSetStereoEnabled(void *params) { return NtGdiDdDDISetStereoEnabled(params); }
 EXPORT NTSTATUS WINAPI D3DKMTSetSyncRefreshCountWaitTarget(void *params) { return NtGdiDdDDISetSyncRefreshCountWaitTarget(params); }

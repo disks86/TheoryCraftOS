@@ -495,6 +495,7 @@ void Win32Windows::follow_frames(gui::WindowManager& manager) {
     }
     if (now) session_->activate_window(now->window_);
     else if (was_host) session_->activate_window(0);      // a desktop window took the activation from a program's
+    foreground_process_ = now ? session_->window_process(now->window_) : 0;
     last_active_ = active;
   }
   for (UniquePointer<Win32Window>& p : hosts_.view()) {

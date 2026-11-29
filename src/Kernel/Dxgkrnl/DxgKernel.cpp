@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "GpuScheduler/GpuThread.hpp"
 #include "Kernel/Dxgkrnl/DxgKernel.hpp"
 #include "Kernel/Dxgkrnl/CommandStream.hpp"
 #include "Graphics/Graphics3D/Mipmaps.hpp"
@@ -228,6 +229,7 @@ void Kernel::close_process_locked(ProcessId pid) {
       processes_.remove_at(i);
       break;
     }
+  for (UniquePointer<Adapter>& a : adapters_.view()) a->scheduler().forget_client(pid);   // (its contexts went with its devices)
   pump_locked();   // (fence signals the process owed, work other processes waited on it for)
 }
 
@@ -243,13 +245,18 @@ bool Kernel::pump() {
   return pump_locked();
 }
 
-bool Kernel::pump_one() {
+bool Kernel::pump_one(bool* held) {
   kernel::ScopedMutex g(lock_);
-  for (UniquePointer<Adapter>& a : adapters_.view())
-    if (a->pump_one()) {
+  if (held) *held = false;
+  for (UniquePointer<Adapter>& a : adapters_.view()) {
+    bool adapter_held = false;
+    if (a->pump_one(&adapter_held)) {
       if (hook_) hook_->wake();
+      if (held) *held = false;   // (work ran: look again at once, whatever another adapter holds back)
       return true;
     }
+    if (held && adapter_held) *held = true;
+  }
   return false;
 }
 
@@ -449,7 +456,7 @@ NtStatus Kernel::create_context(ProcessId pid, Handle device, ContextPriority pr
   SharedPointer<DeviceObject> d = p ? p->devices.get(device) : SharedPointer<DeviceObject>();
   if (!d) return status::kInvalidHandle;
   SharedPointer<ContextObject> c;
-  NtStatus s = d->adapter().create_context(d, priority, &c);
+  NtStatus s = d->adapter().create_context(d, priority, &c, pid);
   if (s != status::kSuccess) return s;
   SharedPointer<ContextRec> rec = SharedPointer<ContextRec>::make(allocator_);
   if (!rec) {
@@ -474,6 +481,58 @@ NtStatus Kernel::destroy_context(ProcessId pid, Handle context) {
   rec->context->device->adapter().destroy_context(rec->context);
   p->contexts.remove(context);
   pump_locked();
+  return status::kSuccess;
+}
+
+// --- GPU scheduling ------------------------------------------------------------------------------------------------------------------------------------------
+
+NtStatus Kernel::set_context_priority(ProcessId pid, Handle context, int32_t priority) {
+  if (priority < gpusched::kMinEntityPriority || priority > gpusched::kMaxEntityPriority) return status::kInvalidParameter;
+  kernel::ScopedMutex g(lock_);
+  Process* p = find_process(pid);
+  SharedPointer<ContextRec> rec = p ? p->contexts.get(context) : SharedPointer<ContextRec>();
+  if (!rec) return status::kInvalidHandle;
+  rec->context->device->adapter().set_context_priority(*rec->context, priority);
+  return status::kSuccess;
+}
+
+NtStatus Kernel::get_context_priority(ProcessId pid, Handle context, int32_t* priority) {
+  kernel::ScopedMutex g(lock_);
+  Process* p = find_process(pid);
+  SharedPointer<ContextRec> rec = p ? p->contexts.get(context) : SharedPointer<ContextRec>();
+  if (!rec) return status::kInvalidHandle;
+  *priority = rec->context->device->adapter().context_priority(*rec->context);
+  return status::kSuccess;
+}
+
+NtStatus Kernel::set_process_priority_class(ProcessId target, gpusched::PriorityClass priority_class) {
+  if (!target || static_cast<uint32_t>(priority_class) >= gpusched::kPriorityClasses) return status::kInvalidParameter;
+  kernel::ScopedMutex g(lock_);
+  bool ok = true;
+  // (adapters that share a device share its scheduler: setting the class there twice is harmless)
+  for (UniquePointer<Adapter>& a : adapters_.view()) ok = a->scheduler().set_client_class(target, priority_class, gpusched::clock_ns()) && ok;
+  return ok ? status::kSuccess : status::kNoMemory;
+}
+
+NtStatus Kernel::get_process_priority_class(ProcessId target, gpusched::PriorityClass* priority_class) {
+  if (!target) return status::kInvalidParameter;
+  kernel::ScopedMutex g(lock_);
+  *priority_class = adapters_.count() ? adapters_[0]->scheduler().client_class(target) : gpusched::PriorityClass::Normal;
+  return status::kSuccess;
+}
+
+void Kernel::set_foreground_process(ProcessId pid) {
+  kernel::ScopedMutex g(lock_);
+  for (UniquePointer<Adapter>& a : adapters_.view()) a->scheduler().set_foreground(pid);
+}
+
+NtStatus Kernel::query_scheduler(uint32_t index, gpusched::SchedulerStatistics* totals, ArrayView<gpusched::ClientStatistics> clients, uint32_t* count) {
+  kernel::ScopedMutex g(lock_);
+  if (index >= adapters_.count()) return status::kInvalidParameter;
+  gpusched::IScheduler& scheduler = adapters_[index]->scheduler();
+  if (totals) *totals = scheduler.totals();
+  const uint32_t n = scheduler.statistics(clients);
+  if (count) *count = n;
   return status::kSuccess;
 }
 
@@ -526,7 +585,7 @@ NtStatus Kernel::write_buffers(ProcessId pid, ArrayView<const BufferWrite> write
   for (const BufferWrite& w : writes) {
     Allocation& a = *p->allocations.raw(w.allocation)->allocation;
     if (Adapter* adapter = adapter_of_locked(a)) {
-      if (adapter->allocation_in_use(a)) adapter->pump();
+      if (adapter->allocation_in_use(a)) adapter->pump_for(a);
       if (adapter->allocation_in_use(a)) return status::kGraphicsAllocationBusy;
       adapter->complete_pending_results(a);
     }
@@ -559,7 +618,7 @@ NtStatus Kernel::read_buffers(ProcessId pid, ArrayView<const BufferRead> reads, 
   for (const BufferRead& r : reads) {
     Allocation& a = *p->allocations.raw(r.allocation)->allocation;
     if (Adapter* adapter = adapter_of_locked(a)) {
-      if (adapter->allocation_in_use(a)) adapter->pump();
+      if (adapter->allocation_in_use(a)) adapter->pump_for(a);
       if (adapter->allocation_in_use(a)) return status::kGraphicsAllocationBusy;
       adapter->complete_pending_results(a, r.offset, r.size);
     }
@@ -896,7 +955,7 @@ NtStatus Kernel::lock(ProcessId pid, Handle allocation, uint32_t flags, uint32_t
     if (&ad->vidmm() == &a.manager()) adapter = ad.get();
   if (adapter) {
     // (only when queued work uses it: running everything queued here would bring the streams back onto the program's thread - Kernel::set_work_signal)
-    if (adapter->allocation_in_use(a)) adapter->pump();
+    if (adapter->allocation_in_use(a)) adapter->pump_for(a);
     if (adapter->allocation_in_use(a)) return status::kGraphicsAllocationBusy;
     adapter->complete_pending_results(a);   // (query results a stream left to be counted, and copied, into it)
   }
@@ -1076,14 +1135,33 @@ NtStatus Kernel::wait_sync_cpu(ProcessId pid, ArrayView<const Handle> syncs, Arr
   }
   const uint64_t start = hook_ ? hook_->now_ns() : 0;
   for (;;) {
-    pump_locked();
+    // Queued work is run, in the GPU scheduler's order, until the wait is satisfied - not until every queue is empty: a thread waiting for its own frame does
+    // not stand in for every other process's backlog, and what the scheduler puts before its work is what it would have waited for anyway. With no thread
+    // of the kernel's to run the queues (no work signal) nothing else will run the work, so Idle work is not left waiting for quiet.
     uint64_t ready = 0;
     uint64_t first = n;
-    for (uint64_t i = 0; i < n; ++i)
-      if (objects[i]->satisfied(values[i])) {
-        ++ready;
-        if (first == n) first = i;
+    for (;;) {
+      ready = 0;
+      first = n;
+      for (uint64_t i = 0; i < n; ++i)
+        if (objects[i]->satisfied(values[i])) {
+          ++ready;
+          if (first == n) first = i;
+        }
+      if (wait_all ? ready == n : ready > 0) break;
+      bool ran = false, held = false;
+      for (UniquePointer<Adapter>& a : adapters_.view()) {
+        bool adapter_held = false;
+        ran = a->pump_one(&adapter_held, work_signal_ == nullptr) || ran;
+        held = held || adapter_held;
       }
+      if (ran) {
+        if (hook_) hook_->wake();
+        continue;
+      }
+      if (!held || work_signal_) break;   // (nothing can run now; with a work signal its thread runs what is held when its time comes, and wakes the hook)
+      kernel::sleep_us(50);               // (a full hardware queue, and nobody else to wait for it)
+    }
     if (wait_all ? ready == n : ready > 0) {
       if (wait_all) {
         for (uint64_t i = 0; i < n; ++i) objects[i]->consume();

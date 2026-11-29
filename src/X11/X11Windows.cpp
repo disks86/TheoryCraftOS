@@ -1361,6 +1361,12 @@ void Server::move_window(uint32_t window, const desktop::WindowsRect& rect) {
   wake();
 }
 
+uint64_t Server::window_process(uint32_t window) {
+  kernel::ScopedMutex lock(mutex_);
+  const Window* w = find_window(window);
+  return w && w->owner < kMaxClients && clients_[w->owner] ? clients_[w->owner]->pid : 0;
+}
+
 void Server::activate_window(uint32_t window) {
   {
     kernel::ScopedMutex lock(mutex_);

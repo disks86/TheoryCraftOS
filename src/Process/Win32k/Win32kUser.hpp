@@ -109,6 +109,7 @@ void top_levels(List<uint32_t>* out);                                      // th
 // What the desktop's window does to its top-level: the user moved or sized it (window rectangle, screen coordinates), activated it, asked to close / minimize /
 // maximize / restore it (WM_SYSCOMMAND to the program, as a click on its own caption would).
 bool move_top_level(uint32_t hwnd, const gdi::Rect& window);
+uint64_t top_level_process(uint32_t hwnd);                                  // the process that owns the window (0: no such window)
 bool activate_top_level(uint32_t hwnd);                                     // 0: no Windows window is active (the desktop's own is)
 uint32_t top_level_surface_locked(uint32_t hwnd);
 uint32_t top_level_surface_scale_locked(uint32_t hwnd);

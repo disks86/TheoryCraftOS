@@ -396,9 +396,15 @@ static HRESULT STDMETHODCALLTYPE dev_GetGPUThreadPriority(Dev *d, INT *priority)
   *priority = d->gpu_priority;
   return D3D_OK;
 }
-/* The priority of the device's work against other devices' (-7 .. 7): kept; the kernel's queue runs work in order. */
+/* The priority of the device's work against the process's other devices' (-7 .. 7): the priority of its queue in the kernel's GPU scheduler (ITcosPresenter::
+ * SetGpuPriority of the Direct3D 12 queue below), which runs the work of the higher one first. */
 static HRESULT STDMETHODCALLTYPE dev_SetGPUThreadPriority(Dev *d, INT priority) {
+  ITcosPresenter *presenter = NULL;
   if (priority < -7 || priority > 7) return D3DERR_INVALIDCALL;
+  if (FAILED(ID3D12CommandQueue_QueryInterface(d->queue, &IID_ITcosPresenter, (void **)&presenter))) return D3DERR_DEVICELOST;
+  const HRESULT hr = presenter->lpVtbl->SetGpuPriority(presenter, priority);
+  presenter->lpVtbl->Release(presenter);
+  if (FAILED(hr)) return D3DERR_DEVICELOST;
   d->gpu_priority = priority;
   return D3D_OK;
 }

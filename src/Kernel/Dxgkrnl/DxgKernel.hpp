@@ -200,6 +200,19 @@ class Kernel {
   NtStatus create_context(ProcessId pid, Handle device, ContextPriority priority, Handle* context);
   NtStatus destroy_context(ProcessId pid, Handle context);
 
+  // --- GPU scheduling (docs/GpuScheduling.md).
+  // The context's priority among its process's contexts, -7 .. 7 (kInvalidParameter outside): what D3DKMTSetContextSchedulingPriority and
+  // D3DKMTSetContextInProcessSchedulingPriority ask for, added up by the caller.
+  NtStatus set_context_priority(ProcessId pid, Handle context, int32_t priority);
+  NtStatus get_context_priority(ProcessId pid, Handle context, int32_t* priority);
+  // The class of all of process `target`'s GPU work, on every adapter (D3DKMTSetProcessSchedulingPriorityClass). `target` need not have opened the kernel yet.
+  NtStatus set_process_priority_class(ProcessId target, gpusched::PriorityClass priority_class);
+  NtStatus get_process_priority_class(ProcessId target, gpusched::PriorityClass* priority_class);
+  // The process the user is working with (0: none): its share of every GPU is raised (Config::foreground_boost).
+  void set_foreground_process(ProcessId pid);
+  // The scheduler of adapter `index`: its mode and counts, and its clients (as many as fit in `clients`; *count: how many there are).
+  NtStatus query_scheduler(uint32_t index, gpusched::SchedulerStatistics* totals, ArrayView<gpusched::ClientStatistics> clients, uint32_t* count);
+
   // --- Allocations.
   NtStatus create_allocation(ProcessId pid, Handle device, const AllocationDesc& desc, Handle* allocation);
   NtStatus destroy_allocation(ProcessId pid, Handle allocation);
@@ -306,7 +319,9 @@ class Kernel {
   bool pump();
   // One submission of one adapter, if any can run (Kernel::set_work_signal's thread: the lock is let go between submissions, so that a program's own calls - its
   // locks above all - wait for one stream, not for all that are queued). True if one ran.
-  bool pump_one();
+  // `held`: nothing ran, but work that can run was left for now - its hardware queue is full (hardware GPU scheduling), or it is Idle work waiting for the
+  // other processes to stay quiet (docs/GpuScheduling.md) - try again shortly.
+  bool pump_one(bool* held = nullptr);
 
  private:
   friend class ExportedAllocation;

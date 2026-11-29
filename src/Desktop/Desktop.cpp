@@ -1601,6 +1601,14 @@ void Desktop::pump(uint64_t uptime_us) {
   win32_windows_.pump(windows_);
   x11_windows_.pump(windows_);
   wayland_windows_.pump(windows_);
+  {
+    // The program the user is working with gets a larger share of the GPU (docs/GpuScheduling.md): the process of the active window, if it is a program's.
+    uint64_t foreground = win32_windows_.foreground_process();
+    if (!foreground) foreground = x11_windows_.foreground_process();
+    if (!foreground) foreground = wayland_windows_.foreground_process();
+    if (foreground != gpu_foreground_ && gpu_foreground_hook_) gpu_foreground_hook_(gpu_foreground_context_, foreground);
+    gpu_foreground_ = foreground;
+  }
   web_browser_.tick(uptime_us);
   toasts_.tick(uptime_us);
   window_.locked([&] { update_notifications_button(); });

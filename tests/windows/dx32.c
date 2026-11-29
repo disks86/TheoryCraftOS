@@ -55,6 +55,9 @@ NTSTATUS WINAPI D3DKMTQueryVideoMemoryInfo(KMT_QUERYVIDEOMEMORYINFO *);
 NTSTATUS WINAPI D3DKMTGetDisplayModeList(KMT_GETDISPLAYMODELIST *);
 NTSTATUS WINAPI D3DKMTCreateDevice(KMT_CREATEDEVICE *);
 NTSTATUS WINAPI D3DKMTDestroyDevice(const KMT_DESTROYDEVICE *);
+/* (these two take a process handle and a class, not a structure: D3DKMT_SCHEDULINGPRIORITYCLASS, IDLE 0 .. REALTIME 5) */
+NTSTATUS WINAPI D3DKMTSetProcessSchedulingPriorityClass(HANDLE, int);
+NTSTATUS WINAPI D3DKMTGetProcessSchedulingPriorityClass(HANDLE, int *);
 
 static void thunks(void) {
   check(sizeof(KMT_ENUMADAPTERS2) == 2 * sizeof(void *) && sizeof(KMT_QUERYADAPTERINFO) == 8 + 2 * sizeof(void *) && sizeof(KMT_CREATEDEVICE) == (sizeof(void *) == 4 ? 36 : 64),
@@ -93,6 +96,14 @@ static void thunks(void) {
   memset(&device, 0, sizeof(device));
   device.hAdapter = adapter;
   check(D3DKMTCreateDevice(&device) >= 0 && device.hDevice != 0 && device.hAdapter == adapter, "D3DKMTCreateDevice");
+  /* The class of the process's GPU work: two arguments of a 32-bit program's sizes, the pseudo-handle of the process as it passes it. */
+  int priority_class = -1;
+  check(D3DKMTGetProcessSchedulingPriorityClass(GetCurrentProcess(), &priority_class) >= 0 && priority_class == 2, "D3DKMTGetProcessSchedulingPriorityClass: NORMAL");
+  check(D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(), 3) >= 0 && D3DKMTGetProcessSchedulingPriorityClass(GetCurrentProcess(), &priority_class) >= 0 && priority_class == 3,
+        "D3DKMTSetProcessSchedulingPriorityClass: ABOVE_NORMAL");
+  check(D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(), 6) == (NTSTATUS)0xC000000D && D3DKMTSetProcessSchedulingPriorityClass((HANDLE)0x7ff4, 2) == (NTSTATUS)0xC0000008,
+        "D3DKMTSetProcessSchedulingPriorityClass: a class that is none, a handle that is none");
+  check(D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(), 2) >= 0, "D3DKMTSetProcessSchedulingPriorityClass: NORMAL again");
   const KMT_DESTROYDEVICE destroy = {device.hDevice};
   check(device.hDevice != 0 && D3DKMTDestroyDevice(&destroy) >= 0, "D3DKMTDestroyDevice");
 

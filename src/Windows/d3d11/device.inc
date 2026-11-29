@@ -433,8 +433,27 @@ static HRESULT STDMETHODCALLTYPE dxgi_QueryResourceResidency(IDXGIDevice1 *p, IU
   for (UINT i = 0; status && i < count; ++i) status[i] = DXGI_RESIDENCY_FULLY_RESIDENT;
   return S_OK;
 }
-static HRESULT STDMETHODCALLTYPE dxgi_SetGPUThreadPriority(IDXGIDevice1 *p, INT priority) { (void)p; (void)priority; return S_OK; }
-static HRESULT STDMETHODCALLTYPE dxgi_GetGPUThreadPriority(IDXGIDevice1 *p, INT *priority) { (void)p; if (priority) *priority = 0; return S_OK; }
+/* The priority of the device's GPU work, -7 .. 7 (E_INVALIDARG outside): the priority of its queue among the process's queues in the kernel's GPU scheduler
+ * (ITcosPresenter::SetGpuPriority of the Direct3D 12 queue below), which runs the work of the higher one first. */
+static HRESULT queue_gpu_priority(Dev *d, INT priority) {
+  ITcosPresenter *inner = NULL;
+  if (FAILED(ID3D12CommandQueue_QueryInterface(d->queue, &IID_ITcosPresenter, (void **)&inner))) return E_FAIL;
+  const HRESULT hr = inner->lpVtbl->SetGpuPriority(inner, priority);
+  inner->lpVtbl->Release(inner);
+  return hr;
+}
+static HRESULT STDMETHODCALLTYPE dxgi_SetGPUThreadPriority(IDXGIDevice1 *p, INT priority) {
+  Dev *d = dev_of_dxgi(p);
+  if (priority < -7 || priority > 7) return E_INVALIDARG;
+  const HRESULT hr = queue_gpu_priority(d, priority);
+  if (SUCCEEDED(hr)) d->gpu_priority = priority;
+  return hr;
+}
+static HRESULT STDMETHODCALLTYPE dxgi_GetGPUThreadPriority(IDXGIDevice1 *p, INT *priority) {
+  if (!priority) return E_POINTER;
+  *priority = dev_of_dxgi(p)->gpu_priority;
+  return S_OK;
+}
 static HRESULT STDMETHODCALLTYPE dxgi_SetMaximumFrameLatency(IDXGIDevice1 *p, UINT latency) { (void)p; (void)latency; return S_OK; }
 static HRESULT STDMETHODCALLTYPE dxgi_GetMaximumFrameLatency(IDXGIDevice1 *p, UINT *latency) { (void)p; if (latency) *latency = 3; return S_OK; }
 /* IDXGIDevice2 and 3: memory is never taken back from a resource, so an offered one is always reclaimed intact; the queue runs each list before it returns,
@@ -503,7 +522,14 @@ static HRESULT STDMETHODCALLTYPE pres_ReadBackBuffer(ITcosPresenter *p, IUnknown
   inner->lpVtbl->Release(inner);
   return hr;
 }
-static const ITcosPresenterVtbl g_presenter_vtbl = {pres_QueryInterface, pres_AddRef, pres_Release, pres_CreateBackBuffers, pres_ReadBackBuffer};
+static HRESULT STDMETHODCALLTYPE pres_SetGpuPriority(ITcosPresenter *p, INT priority) {
+  Dev *d = dev_of_presenter(p);
+  if (priority < -7 || priority > 7) return E_INVALIDARG;
+  const HRESULT hr = queue_gpu_priority(d, priority);
+  if (SUCCEEDED(hr)) d->gpu_priority = priority;
+  return hr;
+}
+static const ITcosPresenterVtbl g_presenter_vtbl = {pres_QueryInterface, pres_AddRef, pres_Release, pres_CreateBackBuffers, pres_ReadBackBuffer, pres_SetGpuPriority};
 
 /* ---- making a device ---------------------------------------------------------------------------------------------------------------------------------- */
 
