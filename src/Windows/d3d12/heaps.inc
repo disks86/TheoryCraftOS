@@ -81,6 +81,7 @@ struct DescHeap {
   /* (a kernel-side heap: the entries written since the kernel's copy was, a bit each - dheap_sync sends those alone -, and the next such heap; under g_lock) */
   UINT *dirty;
   int any_dirty;
+  volatile LONG writes;    /* (counts the writes of descriptors into it: a command list sends a root table again when its heap was written since - send_binding) */
   struct DescHeap *next_kernel_side;
 };
 static struct DescHeap *g_kernel_heaps;   /* (the kernel-side heaps, under g_lock: where a written descriptor is looked for) */
@@ -161,6 +162,7 @@ static void desc_mark(const SoftDesc *first, UINT count) {
     const UINT index = (UINT)(first - begin), n = count < (UINT)(end - first) ? count : (UINT)(end - first);
     for (UINT i = index; i < index + n; ++i) h->dirty[i / 32] |= 1u << (i % 32);
     h->any_dirty = 1;
+    ++h->writes;
     break;
   }
   LeaveCriticalSection(&g_lock);

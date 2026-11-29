@@ -329,6 +329,63 @@ class Replay {
   VenusPipeline* pipeline_ = nullptr;          // graphics
   VenusPipeline* compute_ = nullptr;
   VkPipeline bound_pipeline_ = nullptr;
+  // What the command buffer being recorded was last told, so that a draw sends only what differs from the draw before it (a scene's draws mostly repeat the
+  // viewport, the stencil reference, the vertex buffers and often every binding of the descriptor set). Forgotten - forget_sent() - when the command buffer
+  // is another one, or the replay drew something of its own into it.
+  static constexpr uint32_t kMaxWrites = 1 + 2 * tgsi::kMaxUnits + tgsi::kMaxStages * (tgsi::kMaxTexelViews + tgsi::kMaxStorage + tgsi::kMaxImages);
+  struct SentWrite {
+    uint32_t binding = 0;
+    VkDescriptorType type = VK_DESCRIPTOR_TYPE_SAMPLER;
+    VkSampler sampler = nullptr;
+    VkImageView view = nullptr;
+    VkBuffer buffer = nullptr;
+    VkDeviceSize offset = 0, range = 0;
+    VkBufferView texel = nullptr;
+    bool operator==(const SentWrite& o) const {
+      return binding == o.binding && type == o.type && sampler == o.sampler && view == o.view && buffer == o.buffer && offset == o.offset && range == o.range && texel == o.texel;
+    }
+  };
+  struct Sent {
+    bool viewports = false;
+    uint32_t viewport_count = 0;
+    VkViewport vps[kMaxViewports];
+    VkRect2D scs[kMaxViewports];
+    bool stencil = false;
+    uint32_t stencil_front = 0, stencil_back = 0;
+    bool vertex[kMaxVertexBuffers] = {};
+    VkBuffer vertex_buffer[kMaxVertexBuffers] = {};
+    VkDeviceSize vertex_offset[kMaxVertexBuffers] = {};
+    bool rate = false;
+    VkExtent2D rate_size = {0, 0};
+    VkFragmentShadingRateCombinerOpKHR rate_ops[2] = {};
+    // the graphics descriptor set: the variant it is of, what was written into it, and how it is bound
+    const VenusPipeline::Variant* set_variant = nullptr;
+    VkDescriptorSet set = nullptr;
+    uint32_t write_count = 0;
+    SentWrite writes[kMaxWrites];
+    VkDescriptorSet bound_set = nullptr;
+    VkPipelineLayout bound_layout = nullptr;
+    uint32_t bound_offset = 0;
+  } sent_;
+  void forget_sent() {
+    sent_.viewports = sent_.stencil = sent_.rate = false;
+    for (bool& v : sent_.vertex) v = false;
+    sent_.set_variant = nullptr, sent_.set = nullptr, sent_.bound_set = nullptr;
+  }
+  void set_stencil_reference(uint32_t front, uint32_t back) {
+    if (sent_.stencil && sent_.stencil_front == front && sent_.stencil_back == back) return;
+    if (front == back) {
+      vk_.CmdSetStencilReference(cb_, VK_STENCIL_FACE_FRONT_AND_BACK, front);
+    } else {
+      vk_.CmdSetStencilReference(cb_, VK_STENCIL_FACE_FRONT_BIT, front);
+      vk_.CmdSetStencilReference(cb_, VK_STENCIL_FACE_BACK_BIT, back);
+    }
+    sent_.stencil = true, sent_.stencil_front = front, sent_.stencil_back = back;
+  }
+  // (the variant the last draw used: most draws use the pipeline and the binding shape of the draw before)
+  VenusPipeline* last_variant_pipeline_ = nullptr;
+  VenusVariantKey last_variant_key_;
+  VenusPipeline::Variant* last_variant_ = nullptr;
   struct VertexBinding {
     VenusBuffer* buffer = nullptr;
     uint64_t offset = 0;
@@ -709,16 +766,9 @@ bool Replay::bind_resources(VenusPipeline& p, VenusPipeline::Variant& v, VkPipel
     offset = constants_offset(&room, rows);
     if (!room) return VENUS_SUBMIT_FAILED;
   }
-  VkDescriptorSet set = p.next_set(v);
-  if (!set) {
-    if (!flush_midway()) return VENUS_SUBMIT_FAILED;   // (a set this submit has not used is free again after a flush)
-    set = p.next_set(v);
-    if (!set) return VENUS_SUBMIT_FAILED;
-    offset = constants_offset(&room, rows);
-    if (!room) return VENUS_SUBMIT_FAILED;
-  }
+  // (the set is chosen once what goes into it is known: the same bindings as the draw before go on with its set)
+  VkDescriptorSet set = nullptr;
   note_pipeline(&p);
-  static constexpr uint32_t kMaxWrites = 1 + 2 * tgsi::kMaxUnits + tgsi::kMaxStages * (tgsi::kMaxTexelViews + tgsi::kMaxStorage + tgsi::kMaxImages);
   VkWriteDescriptorSet writes[kMaxWrites];
   VkDescriptorImageInfo image_infos[kMaxWrites];
   VkDescriptorBufferInfo buffer_infos[kMaxWrites];
@@ -833,8 +883,33 @@ bool Replay::bind_resources(VenusPipeline& p, VenusPipeline::Variant& v, VkPipel
       }
     }
   }
-  vk_.UpdateDescriptorSets(d_.device(), n, writes, 0, nullptr);
+  // The same variant with the same bindings as the last draw: its set has them already. (Draws only: a dispatch has its own binding point and is rare.)
+  const bool graphics = point == VK_PIPELINE_BIND_POINT_GRAPHICS;
+  bool same = graphics && sent_.set_variant == &v && sent_.set && sent_.write_count == n;
+  for (uint32_t i = 0; same && i < n; ++i) {
+    const SentWrite w = {writes[i].dstBinding, writes[i].descriptorType, image_infos[i].sampler, image_infos[i].imageView, buffer_infos[i].buffer, buffer_infos[i].offset, buffer_infos[i].range, texel_views[i]};
+    same = w == sent_.writes[i];
+  }
+  if (same) {
+    set = sent_.set;
+  } else {
+    set = p.next_set(v);
+    if (!set) {
+      // (a set this submit has not used is free again after a flush - which starts another command buffer: the caller binds everything again)
+      if (!flush_midway()) return VENUS_SUBMIT_FAILED;
+      return bind_resources(p, v, point);
+    }
+    for (uint32_t i = 0; i < n; ++i) writes[i].dstSet = set;
+    vk_.UpdateDescriptorSets(d_.device(), n, writes, 0, nullptr);
+    if (graphics) {
+      sent_.set_variant = &v, sent_.set = set, sent_.write_count = n;
+      for (uint32_t i = 0; i < n; ++i)
+        sent_.writes[i] = {writes[i].dstBinding, writes[i].descriptorType, image_infos[i].sampler, image_infos[i].imageView, buffer_infos[i].buffer, buffer_infos[i].offset, buffer_infos[i].range, texel_views[i]};
+    }
+  }
+  if (graphics && sent_.bound_set == set && sent_.bound_layout == v.layout && sent_.bound_offset == offset) return true;
   vk_.CmdBindDescriptorSets(cb_, point, v.layout, 0, 1, &set, 1, &offset);
+  if (graphics) sent_.bound_set = set, sent_.bound_layout = v.layout, sent_.bound_offset = offset;
   return true;
 }
 
@@ -855,8 +930,13 @@ void Replay::set_viewports() {
     if (y1 < y0) y1 = y0;
     scs[i] = {{static_cast<int32_t>(x0), static_cast<int32_t>(y0)}, {static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)}};
   }
+  if (sent_.viewports && sent_.viewport_count == count && __builtin_memcmp(sent_.vps, vps, sizeof(VkViewport) * count) == 0 &&
+      __builtin_memcmp(sent_.scs, scs, sizeof(VkRect2D) * count) == 0)
+    return;
   vk_.CmdSetViewport(cb_, 0, count, vps);
   vk_.CmdSetScissor(cb_, 0, count, scs);
+  sent_.viewports = true, sent_.viewport_count = count;
+  for (uint32_t i = 0; i < count; ++i) sent_.vps[i] = vps[i], sent_.scs[i] = scs[i];
 }
 
 bool Replay::draw(const RecordedCommand& c, bool indexed) {
@@ -869,35 +949,34 @@ bool Replay::draw(const RecordedCommand& c, bool indexed) {
     if (!textures_[u].image) return VENUS_SUBMIT_FAILED;
   VenusVariantKey key;
   if (!key_for(p, &key)) return VENUS_SUBMIT_FAILED;
-  VenusPipeline::Variant* v = p.variant(key);
+  VenusPipeline::Variant* v = &p == last_variant_pipeline_ && key == last_variant_key_ ? last_variant_ : p.variant(key);
   if (!v) return VENUS_SUBMIT_FAILED;
+  last_variant_pipeline_ = &p, last_variant_key_ = key, last_variant_ = v;
+  const uint32_t stencil_front = desc.stencil.enable ? desc.stencil.reference : 0;
+  const uint32_t stencil_back = !desc.stencil.enable ? 0 : desc.separate_back_stencil ? desc.back_stencil.reference : desc.stencil.reference;
   if (bound_pipeline_ != v->pipeline) {
     vk_.CmdBindPipeline(cb_, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipeline);
     bound_pipeline_ = v->pipeline;
   }
   set_viewports();
-  if (desc.stencil.enable) {
-    vk_.CmdSetStencilReference(cb_, VK_STENCIL_FACE_FRONT_BIT, desc.stencil.reference);
-    vk_.CmdSetStencilReference(cb_, VK_STENCIL_FACE_BACK_BIT, desc.separate_back_stencil ? desc.back_stencil.reference : desc.stencil.reference);
-  } else {
-    vk_.CmdSetStencilReference(cb_, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
-  }
+  set_stencil_reference(stencil_front, stencil_back);
   const uint32_t flushes = flushes_;
   if (!bind_resources(p, *v, VK_PIPELINE_BIND_POINT_GRAPHICS)) return VENUS_SUBMIT_FAILED;
   if (flushes != flushes_ && !bind_resources(p, *v, VK_PIPELINE_BIND_POINT_GRAPHICS)) return VENUS_SUBMIT_FAILED;   // (a flush started a new command buffer: everything bound again)
-  if (bound_pipeline_ != v->pipeline) {
+  if (bound_pipeline_ != v->pipeline) {   // (the new command buffer has nothing of what was sent: forget_sent)
     vk_.CmdBindPipeline(cb_, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipeline);
     bound_pipeline_ = v->pipeline;
     set_viewports();
-    vk_.CmdSetStencilReference(cb_, VK_STENCIL_FACE_FRONT_BIT, desc.stencil.reference);
-    vk_.CmdSetStencilReference(cb_, VK_STENCIL_FACE_BACK_BIT, desc.separate_back_stencil ? desc.back_stencil.reference : desc.stencil.reference);
+    set_stencil_reference(stencil_front, stencil_back);
   }
   for (uint32_t b = 0; b < p.binding_count(); ++b) {
     const VertexBinding& vb = vertex_[p.binding_slot(b)];
     if (!vb.buffer && !d_.context().caps().null_descriptor) return VENUS_SUBMIT_FAILED;   // (no buffer: the null descriptor, kFeature3NullVertexBuffers)
     const VkBuffer buffer = vb.buffer ? vb.buffer->buffer() : VK_NULL_HANDLE;
     const VkDeviceSize offset = vb.buffer ? vb.offset & 0xFFFFFFFFu : 0;
+    if (b < kMaxVertexBuffers && sent_.vertex[b] && sent_.vertex_buffer[b] == buffer && sent_.vertex_offset[b] == offset) continue;
     vk_.CmdBindVertexBuffers(cb_, b, 1, &buffer, &offset);
+    if (b < kMaxVertexBuffers) sent_.vertex[b] = true, sent_.vertex_buffer[b] = buffer, sent_.vertex_offset[b] = offset;
   }
   if (depth_bounds_dirty_) set_depth_bounds_state();
   if (key.flags & kVariantSampleLocations) set_sample_locations();
@@ -956,6 +1035,7 @@ bool Replay::flush_midway() {
   cb_ = d_.begin_main();
   if (!cb_) return VENUS_SUBMIT_FAILED;
   bound_pipeline_ = nullptr;
+  forget_sent();
   depth_bounds_dirty_ = true;
   if (resume) resume_rendering();
   else segments_open();
@@ -1250,6 +1330,7 @@ bool Replay::resolve(const RecordedCommand& c) {
       constants_ = saved_constants;
       constants_dirty_ = true;
       bound_pipeline_ = nullptr;
+      forget_sent();   // (the draws above set their own viewport, stencil reference and shading rate)
     }
   }
   barrier();
@@ -1472,7 +1553,9 @@ void Replay::set_fragment_shading_rate() {
   const VkExtent2D size = {shading_rate_x(rate), shading_rate_y(rate)};
   // (without a shading-rate image the image's rate is 1x1, which Vulkan's attachment rate is when the rendering has none)
   const VkFragmentShadingRateCombinerOpKHR ops[2] = {op(rate_primitive_), op(rate_image_combiner_)};
+  if (sent_.rate && sent_.rate_size.width == size.width && sent_.rate_size.height == size.height && sent_.rate_ops[0] == ops[0] && sent_.rate_ops[1] == ops[1]) return;
   vk_.CmdSetFragmentShadingRateKHR(cb_, &size, ops);
+  sent_.rate = true, sent_.rate_size = size, sent_.rate_ops[0] = ops[0], sent_.rate_ops[1] = ops[1];
 }
 
 // The shading-rate image of the draws that follow (an R8_UINT image of one level, one sample; nullptr: none). Inside a pass the rendering ends and resumes with it.

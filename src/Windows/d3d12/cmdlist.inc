@@ -82,6 +82,7 @@ typedef struct RootArg {
   UINT alloc;          /* a root descriptor's buffer */
   UINT64 offset;
   UINT64 gpu;          /* a table's first descriptor (GPU handle) */
+  LONG writes;         /* a table: its heap's count of descriptor writes when it was last sent (DescHeap.writes) */
 } RootArg;
 
 typedef struct SoTarget {
@@ -99,7 +100,12 @@ typedef struct SoTarget {
 typedef struct Binding {
   RootSig *rs;
   RootArg args[16];
+  UINT changed;        /* the arguments set to something else since the binding was last sent (bit n: parameter n) */
 } Binding;
+
+/* What a binding's dirty flag (CmdList.dirty_gfx, dirty_cs) says: all of it is to be sent again - the signature, the heaps, every argument -, or only the arguments in
+ * Binding.changed. A draw mostly changes one or two arguments (its constants), and the kernel keeps the others. */
+enum { BINDING_ALL = 1, BINDING_CHANGED = 2 };
 
 typedef struct CmdAlloc {
   DObj d;
@@ -131,6 +137,7 @@ struct CmdList {
   UINT nlog, cap_log;
   Chunk **chunks;
   UINT nchunks, cap_chunks;
+  UINT kept_last;              /* (the entry of refs that keep() was last asked for) */
   IUnknown **refs;
   UINT nrefs, cap_refs;
   /* the render pass's resolve parameters, copied from the program's at BeginRenderPass (kept across resets: only the room) */
@@ -151,6 +158,10 @@ struct CmdList {
   UINT query_scratch;
   /* the state of the recording */
   Pso *pso;
+  /* the pipeline the last draw was made with and what it was made for (draw_pipeline): the next draw with the same takes it without asking the state object */
+  Pso *drawn_pso;
+  UINT drawn_handle, drawn_strides[8], drawn_stencil[2];
+  float drawn_bias[3], drawn_factor[4];
   UINT nopen_q;
   Resource *pred;              /* the predication in force */
   UINT64 pred_off;
@@ -327,8 +338,9 @@ static void end_pass(CmdList *l) {
 /* The list holds a reference to `o` until it is reset. Returns 0 when it could not (no memory): a caller that made `o` for the list must then let it go itself. */
 static int keep(CmdList *l, IUnknown *o) {
   if (!o) return 1;
+  if (l->nrefs && l->refs[l->kept_last] == o) return 1;      /* (the object kept last: a draw's pipeline and signature, set again for each draw) */
   for (UINT i = 0; i < l->nrefs; ++i)
-    if (l->refs[i] == o) return 1;
+    if (l->refs[i] == o) { l->kept_last = i; return 1; }
   if (l->nrefs == l->cap_refs) {
     if (l->cap_refs > 0x7FFFFFFFu / sizeof(IUnknown *) / 2) return 0;
     const UINT cap = l->cap_refs ? l->cap_refs * 2 : 16;
@@ -338,6 +350,7 @@ static int keep(CmdList *l, IUnknown *o) {
     l->cap_refs = cap;
   }
   o->lpVtbl->AddRef(o);
+  l->kept_last = l->nrefs;
   l->refs[l->nrefs++] = o;
   return 1;
 }
@@ -357,8 +370,10 @@ static void list_free_recording(CmdList *l) {
   l->nlog = 0;
   for (UINT i = 0; i < l->nbound; ++i) pso_unuse(l->bound[i].pso, l->bound[i].handle);      /* (before the references: the list holds the PSOs) */
   l->nbound = 0;
+  l->drawn_handle = 0;      /* (the list holds no pipeline any more: draw_pipeline) */
   for (UINT i = 0; i < l->nrefs; ++i) l->refs[i]->lpVtbl->Release(l->refs[i]);
   l->nrefs = 0;
+  l->kept_last = 0;
   for (UINT i = 0; i < l->ntemps; ++i) kmt_destroy_allocation(l->d.dev->kdev, l->temps[i]);
   l->ntemps = 0;
   l->last_decode_chunk = 0;
@@ -673,22 +688,65 @@ static DescHeap *heap_for_gpu(CmdList *l, UINT64 gpu, UINT *index) {
   return NULL;
 }
 
-/* Sends the root signature and its arguments of a binding (graphics 1, compute 2). */
-static void send_binding(CmdList *l, Binding *b, int which) {
+static DescHeap *heap_for_gpu(CmdList *l, UINT64 gpu, UINT *index);
+/* Whether argument `i` of a binding has something to send (send_binding sends nothing for one that has not: an argument never set, a view of no resource, a table in no
+ * heap of the list). */
+static int root_arg_sendable(CmdList *l, const Binding *b, UINT i) {
+  const RootArg *a = &b->args[i];
+  UINT index = 0;
+  switch (a->kind) {
+    case 1: return (a->count < b->rs->pconstants[i] ? a->count : b->rs->pconstants[i]) != 0;
+    case 2: case 3: case 4: return a->alloc != 0;
+    case 5: return heap_for_gpu(l, a->gpu, &index) != NULL;
+    default: return 0;
+  }
+}
+/* What of a binding (graphics 1, compute 2; `dirty` its flag) the next draw or dispatch has to send: ~0 all of it, else the arguments to send (bit n: parameter n; 0
+ * nothing). All of it when the stream has another binding or none (a new pass or chunk), the heaps changed, or an argument that changed has nothing to send - the kernel
+ * would keep what it had, where a whole binding sent again leaves it unset. A table goes again when descriptors were written into its heap since it was sent: the
+ * resources its descriptors name now go into the chunk's list with it. */
+static UINT binding_pending(CmdList *l, Binding *b, int which, int dirty) {
+  if (!b->rs) return 0;
+  if (l->sent_binding != which || (dirty & BINDING_ALL) || l->dirty_heaps) return ~0u;
+  UINT mask = (dirty & BINDING_CHANGED) ? b->changed : 0;
+  for (UINT i = 0; i < b->rs->parameter_count && i < 16; ++i) {
+    const RootArg *a = &b->args[i];
+    UINT index = 0;
+    if (a->kind == 5) {
+      const DescHeap *h = heap_for_gpu(l, a->gpu, &index);
+      if (h && h->writes != a->writes) mask |= 1u << i;
+    }
+    if ((mask >> i & 1) && !root_arg_sendable(l, b, i)) return ~0u;
+  }
+  return mask & ((b->rs->parameter_count < 16 ? 1u << b->rs->parameter_count : 1u << 16) - 1);
+}
+/* (whether what is pending of a binding has a table in it: only a table can bring mirrors - binding_has_mirrors) */
+static int pending_has_table(const Binding *b, UINT pending) {
+  for (UINT i = 0; i < 16; ++i)
+    if ((pending >> i & 1) && b->args[i].kind == 5) return 1;
+  return 0;
+}
+
+/* Sends the root signature and the arguments of a binding (graphics 1, compute 2): all of it (`pending` ~0), or only the arguments in `pending` - the stream has the
+ * signature, the heaps and the other arguments from an earlier send (binding_pending). */
+static void send_binding(CmdList *l, Binding *b, int which, UINT pending) {
   if (!b->rs) return;
   UINT w[8 + 64];
-  w[0] = b->rs->khandle;
-  packet(l, OP_SET_ROOT_SIGNATURE, w, 1);
-  if (l->heaps[0] || l->heaps[1]) {
-    UINT n = 1;
-    w[0] = 0;
-    for (int i = 0; i < 2; ++i)
-      if (l->heaps[i] && l->heaps[i]->khandle) w[n++] = l->heaps[i]->khandle;
-    w[0] = n - 1;
-    if (n > 1) packet(l, OP_SET_DESCRIPTOR_HEAPS, w, n);
+  if (pending == ~0u) {
+    w[0] = b->rs->khandle;
+    packet(l, OP_SET_ROOT_SIGNATURE, w, 1);
+    if (l->heaps[0] || l->heaps[1]) {
+      UINT n = 1;
+      w[0] = 0;
+      for (int i = 0; i < 2; ++i)
+        if (l->heaps[i] && l->heaps[i]->khandle) w[n++] = l->heaps[i]->khandle;
+      w[0] = n - 1;
+      if (n > 1) packet(l, OP_SET_DESCRIPTOR_HEAPS, w, n);
+    }
   }
   for (UINT i = 0; i < b->rs->parameter_count && i < 16; ++i) {
     RootArg *a = &b->args[i];
+    if (!(pending >> i & 1)) continue;
     switch (a->kind) {
       case 1: {
         UINT n = a->count;
@@ -708,6 +766,7 @@ static void send_binding(CmdList *l, Binding *b, int which) {
         UINT index = 0;
         DescHeap *h = heap_for_gpu(l, a->gpu, &index);
         if (!h) break;
+        a->writes = h->writes;      /* (read before the descriptors: one written meanwhile sends the table again) */
         /* The resources the descriptors of the table are views of go into the list of the chunk: the kernel binds a texture or a buffer by its place
          * there, and refuses a draw that reads one that is not in it. */
         if (h->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
@@ -729,6 +788,30 @@ static void send_binding(CmdList *l, Binding *b, int which) {
   }
   l->sent_binding = which;
   if (which == 1) l->dirty_gfx = 0; else l->dirty_cs = 0;
+  b->changed = 0;
+}
+
+/* The kernel's pipeline of the list's state object for what the draw has set (the strides of its vertex buffers, the stencil references, the depth bias, the blend
+ * factor), held by the list until it is reset; 0 when it cannot be made. The draw before mostly asked for the same one. */
+static int list_bind_pipeline(CmdList *l, Pso *p, UINT handle);
+static UINT draw_pipeline(CmdList *l) {
+  UINT strides[8] = {0};
+  for (UINT slot = 0; slot < 8; ++slot)
+    if ((l->pso->slots_used >> slot & 1) && l->vb[slot].alloc) strides[slot] = l->vb[slot].stride;      /* (a slot with no buffer: 0) */
+  if (l->drawn_handle && l->drawn_pso == l->pso && l->drawn_stencil[0] == l->stencil_ref && l->drawn_stencil[1] == l->stencil_ref_back &&
+      memcmp(l->drawn_strides, strides, sizeof strides) == 0 && memcmp(l->drawn_bias, l->depth_bias, sizeof l->drawn_bias) == 0 &&
+      memcmp(l->drawn_factor, l->blend_factor, sizeof l->drawn_factor) == 0)
+    return l->drawn_handle;
+  l->drawn_handle = 0;
+  const UINT pipeline = pso_pipeline(l->pso, strides, l->stencil_ref, l->stencil_ref_back, l->depth_bias, l->blend_factor);
+  if (!pipeline || !list_bind_pipeline(l, l->pso, pipeline)) return 0;
+  l->drawn_pso = l->pso;
+  l->drawn_handle = pipeline;
+  memcpy(l->drawn_strides, strides, sizeof strides);
+  l->drawn_stencil[0] = l->stencil_ref, l->drawn_stencil[1] = l->stencil_ref_back;
+  memcpy(l->drawn_bias, l->depth_bias, sizeof l->drawn_bias);
+  memcpy(l->drawn_factor, l->blend_factor, sizeof l->drawn_factor);
+  return pipeline;
 }
 
 static UINT topology_code(D3D12_PRIMITIVE_TOPOLOGY t) {
@@ -788,15 +871,13 @@ static int prepare_draw(CmdList *l, int indexed) {
   ensure_room(l, ROOM_BYTES, ROOM_ALLOCS);
   /* (the kernel brings the mirrors a table's views show up to date when the table is set outside a pass - inside one, what the GPU drew cannot be read back -: such a
    * binding goes before the pass begins, ending the pass it would have been sent in) */
-  if ((l->sent_binding != 1 || l->dirty_gfx || l->dirty_heaps) && binding_has_mirrors(l, &l->gfx)) {
+  UINT pending = binding_pending(l, &l->gfx, 1, l->dirty_gfx);
+  if (pending && (pending == ~0u || pending_has_table(&l->gfx, pending)) && binding_has_mirrors(l, &l->gfx)) {
     end_pass(l);
     /* (the pipeline first: the kernel copies only the images it reads - a view's own, or its array for a unit declared one -; the pass sends it again) */
-    UINT strides[8] = {0};
-    for (UINT slot = 0; slot < 8; ++slot)
-      if ((l->pso->slots_used >> slot & 1) && l->vb[slot].alloc) strides[slot] = l->vb[slot].stride;
-    const UINT pipeline = pso_pipeline(l->pso, strides, l->stencil_ref, l->stencil_ref_back, l->depth_bias, l->blend_factor);
-    if (pipeline && list_bind_pipeline(l, l->pso, pipeline)) packet(l, OP_BIND_PIPELINE, &pipeline, 1);
-    send_binding(l, &l->gfx, 1);
+    const UINT pipeline = draw_pipeline(l);
+    if (pipeline) packet(l, OP_BIND_PIPELINE, &pipeline, 1);
+    send_binding(l, &l->gfx, 1, ~0u);
     l->dirty_heaps = 0;
   }
   if (l->pass_open && l->uav_only_samples && !l->rtv_count && !l->dsv) {
@@ -805,16 +886,13 @@ static int prepare_draw(CmdList *l, int indexed) {
     if (l->pso->samples != l->uav_only_samples || right > (float)l->uav_only_width || bottom > (float)l->uav_only_height) end_pass(l);
   }
   if (!ensure_pass(l)) return 0;
-  if (l->sent_binding != 1 || l->dirty_gfx || l->dirty_heaps) {
-    send_binding(l, &l->gfx, 1);
+  pending = binding_pending(l, &l->gfx, 1, l->dirty_gfx);      /* (a pass begun just now has nothing of the binding) */
+  if (pending) {
+    send_binding(l, &l->gfx, 1, pending);
     l->dirty_heaps = 0;
   }
-  UINT strides[8] = {0};
-  for (UINT slot = 0; slot < 8; ++slot)
-    if ((l->pso->slots_used >> slot & 1) && l->vb[slot].alloc) strides[slot] = l->vb[slot].stride;      /* (a slot with no buffer: 0) */
-  const UINT pipeline = pso_pipeline(l->pso, strides, l->stencil_ref, l->stencil_ref_back, l->depth_bias, l->blend_factor);
+  const UINT pipeline = draw_pipeline(l);
   if (!pipeline) return 0;
-  if (!list_bind_pipeline(l, l->pso, pipeline)) return 0;
   if (pipeline != l->sent_pipeline) {
     packet(l, OP_BIND_PIPELINE, &pipeline, 1);
     l->sent_pipeline = pipeline;
@@ -967,10 +1045,11 @@ static void STDMETHODCALLTYPE list_Dispatch(CmdList *l, UINT x, UINT y, UINT z) 
   end_pass(l);
   ensure_room(l, ROOM_BYTES, ROOM_ALLOCS);
   UINT pipeline = l->pso->compute_pipe;
-  if (l->sent_binding != 2 || l->dirty_cs || l->dirty_heaps) {
+  const UINT pending = binding_pending(l, &l->cs, 2, l->dirty_cs);
+  if (pending) {
     /* (a binding with mirrors goes after the pipeline, which says which images of the views the kernel copies; the pipeline is bound again after it all the same) */
-    if (binding_has_mirrors(l, &l->cs)) packet(l, OP_BIND_PIPELINE, &pipeline, 1);
-    send_binding(l, &l->cs, 2);
+    if ((pending == ~0u || pending_has_table(&l->cs, pending)) && binding_has_mirrors(l, &l->cs)) packet(l, OP_BIND_PIPELINE, &pipeline, 1);
+    send_binding(l, &l->cs, 2, pending);
     l->dirty_heaps = 0;
   }
   packet(l, OP_BIND_PIPELINE, &pipeline, 1);
@@ -1110,27 +1189,34 @@ static RootArg *root_arg(Binding *b, UINT index) { return index < 16 ? &b->args[
 static void set_constants(CmdList *l, Binding *b, int *dirty, UINT index, UINT count, const UINT *data, UINT dst) {
   RootArg *a = root_arg(b, index);
   if (!a || dst > 64 || count > 64 - dst) return;
+  if (a->kind == 1 && dst + count <= a->count && memcmp(a->values + dst, data, (SIZE_T)count * 4) == 0) return;      /* (the values it has) */
   a->kind = 1;
   memcpy(a->values + dst, data, (SIZE_T)count * 4);
   if (dst + count > a->count) a->count = dst + count;
-  *dirty = 1;
+  b->changed |= 1u << index;
+  *dirty |= BINDING_CHANGED;
 }
 static void set_view(Binding *b, int *dirty, UINT index, UINT kind, UINT64 address) {
   RootArg *a = root_arg(b, index);
   if (!a) return;
   UINT64 offset = 0;
   Resource *r = va_find(address, &offset);
+  const UINT alloc = r ? r->alloc : 0;
+  if (a->kind == kind && a->alloc == alloc && a->offset == offset) return;
   a->kind = kind;
-  a->alloc = r ? r->alloc : 0;
+  a->alloc = alloc;
   a->offset = offset;
-  *dirty = 1;
+  b->changed |= 1u << index;
+  *dirty |= BINDING_CHANGED;
 }
 static void set_table(Binding *b, int *dirty, UINT index, UINT64 gpu) {
   RootArg *a = root_arg(b, index);
   if (!a) return;
+  if (a->kind == 5 && a->gpu == gpu) return;      /* (descriptors written into the table since: binding_pending) */
   a->kind = 5;
   a->gpu = gpu;
-  *dirty = 1;
+  b->changed |= 1u << index;
+  *dirty |= BINDING_CHANGED;
 }
 static void STDMETHODCALLTYPE list_SetGraphicsRoot32BitConstant(CmdList *l, UINT i, UINT v, UINT dst) { BUNDLE_LOG_DATA(l, B_GRAPHICS_CONSTANTS, &v, 1, i, dst); set_constants(l, &l->gfx, &l->dirty_gfx, i, 1, &v, dst); }
 static void STDMETHODCALLTYPE list_SetComputeRoot32BitConstant(CmdList *l, UINT i, UINT v, UINT dst) { BUNDLE_LOG_DATA(l, B_COMPUTE_CONSTANTS, &v, 1, i, dst); set_constants(l, &l->cs, &l->dirty_cs, i, 1, &v, dst); }

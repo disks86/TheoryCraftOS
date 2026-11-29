@@ -95,6 +95,12 @@ static ID3D12PipelineState *pipeline_get(Dev *d, Ctx *c) {
     if (c->dsv->tex->desc.SampleDesc.Count > 1) key.samples = c->dsv->tex->desc.SampleDesc.Count;
   }
   if (!c->dsv) { key.depth.DepthEnable = FALSE; key.depth.StencilEnable = FALSE; }
+  /* (the pipeline of the draw before, when this one asks for the same: the slot still holds it - a slot changes only below, which names the new one here) */
+  if (d->pipeline_last && memcmp(&key, &d->pipeline_last_key, offsetof(Pipeline, state)) == 0) {
+    d->pipeline_last->last_used = ++d->pipeline_clock;
+    return d->pipeline_last->state;
+  }
+  const Pipeline asked = key;
   {
     UINT h = 2166136261u;   /* (FNV-1a) */
     const BYTE *bytes = (const BYTE *)&key;
@@ -109,6 +115,8 @@ static ID3D12PipelineState *pipeline_get(Dev *d, Ctx *c) {
         memcmp(&p->blend, &key.blend, sizeof key.blend) == 0 && memcmp(&p->depth, &key.depth, sizeof key.depth) == 0 && memcmp(&p->raster, &key.raster, sizeof key.raster) == 0 && p->logic_op == key.logic_op && p->conservative == key.conservative &&
         p->forced == key.forced) {
       p->last_used = ++d->pipeline_clock;
+      d->pipeline_last_key = asked;
+      d->pipeline_last = p;
       return p->state;
     }
     if (p->last_used < oldest->last_used) oldest = p;
@@ -199,6 +207,7 @@ static ID3D12PipelineState *pipeline_get(Dev *d, Ctx *c) {
   if (FAILED(TcosD3D12PipelineOptions(d->d12, ps_base, 0)) || FAILED(TcosD3D12StageConstantBases(d->d12, gs_base, hs_base, ds_base))) return NULL;
   if (FAILED(ID3D12Device_CreateGraphicsPipelineState(d->d12, &pd, &IID_ID3D12PipelineState, (void **)&state)) || !state) return NULL;
 
+  d->pipeline_last = NULL;      /* (a slot is about to change, and flush() may draw) */
   Pipeline *slot = d->pipeline_count < PIPELINES ? &d->pipelines[d->pipeline_count++] : oldest;
   if (slot == oldest && slot->state) {
     flush(d);      /* (a recorded draw may use the one that goes) */
@@ -207,6 +216,8 @@ static ID3D12PipelineState *pipeline_get(Dev *d, Ctx *c) {
   *slot = key;
   slot->state = state;
   slot->last_used = ++d->pipeline_clock;
+  d->pipeline_last_key = asked;
+  d->pipeline_last = slot;
   return state;
 }
 

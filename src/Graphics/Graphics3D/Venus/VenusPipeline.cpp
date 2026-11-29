@@ -144,11 +144,12 @@ VenusPipeline::Variant* VenusPipeline::variant(const VenusVariantKey& key) {
 }
 
 VkDescriptorSet VenusPipeline::next_set(Variant& v) {
-  uint32_t seen = 0;
-  for (const Set& s : sets_)
-    if (s.variant == &v && seen++ == v.sets_used) {
+  // (the variant's sets are in sets_ in the order they were made: the next one this submit has not used is the next of them after the last one handed out)
+  for (uint64_t i = v.set_cursor; i < sets_.count(); ++i)
+    if (sets_[i].variant == &v) {
+      v.set_cursor = static_cast<uint32_t>(i + 1);
       ++v.sets_used;
-      return s.set;
+      return sets_[i].set;
     }
   // (another set of the layout: from the device's newest pool, or a new pool)
   VkDescriptorPool pool = device_.descriptor_pool_current();
@@ -168,6 +169,7 @@ VkDescriptorSet VenusPipeline::next_set(Variant& v) {
     device_.vk().FreeDescriptorSets(device_.device(), pool, 1, &set);
     return nullptr;
   }
+  v.set_cursor = static_cast<uint32_t>(sets_.count());
   ++v.sets_used;
   return set;
 }

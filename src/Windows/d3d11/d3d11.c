@@ -457,6 +457,8 @@ struct Dev {
   UINT dirty;                              /* what the next draw has to set again (DIRTY_*) */
   Pipeline pipelines[PIPELINES];
   UINT pipeline_count, pipeline_clock;
+  Pipeline pipeline_last_key;              /* the key of the last pipeline asked for (as it was before its hash was made) and where it is: most draws ask for */
+  Pipeline *pipeline_last;                 /* the one the draw before did, and need neither the hash nor the search (NULL: none) */
   /* the queries (query.inc): those begun and not ended; the kernel's measurements of the list's draws, into slots of the heaps of samples, pipeline statistics and
    * stream output statistics (NULL: the adapter has none), read back through `measure_readback` once the list ran, and the queries each is for (references) */
   struct Query *active[ACTIVE_QUERIES];

@@ -222,13 +222,14 @@ class VenusPipeline final : public IPipeline {
     uint32_t stage_count = 0;
     bool constants = false;
     uint32_t sets_used = 0;           // this submit's
+    uint32_t set_cursor = 0;          // (where in the pipeline's sets the next one of this variant is looked for: next_set)
   };
   // The variant for `key`, made on first use. nullptr when the shaders do not compile for it or the host refuses the pipeline.
   Variant* variant(const VenusVariantKey& key);
   // A descriptor set of the variant's layout this submit has not used yet (made once, reused by later submits). nullptr when the pool is out of sets.
   VkDescriptorSet next_set(Variant& v);
   void reset_sets() {
-    for (Variant& v : variants_) v.sets_used = 0;
+    for (Variant& v : variants_) v.sets_used = 0, v.set_cursor = 0;
   }
 
  private:
