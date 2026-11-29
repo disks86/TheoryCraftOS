@@ -1062,6 +1062,22 @@ void test_render_and_present() {
   CHECK(m.kernel.get_context_priority(100, ctx.handle, &weight, false) == kOk && weight == 0);
   w.put32(kA, 0x999);
   CHECK(w.call(WN::NtGdiDdDDIGetContextSchedulingPriority, kA) == kInvalidHandle);
+  // A realtime context (the SetContextRealtime escape, Direct3D 12's GLOBAL_REALTIME queues): given to a process whose token has
+  // SeIncreaseBasePriorityPrivilege enabled, STATUS_PRIVILEGE_NOT_HELD otherwise - and always taken away again.
+  {
+    auto realtime = [&](uint32_t on) {
+      w.put32(kB, uint32_t(dxgk::EscapeOp::SetContextRealtime)), w.put32(kB + 4, ctx.handle), w.put32(kB + 8, on);
+      w.zero(kC, 32);
+      w.put32(kC + 4, device), w.put32(kC + 8, 0 /* D3DKMT_ESCAPE_DRIVERPRIVATE */), w.put64(kC + 16, kB), w.put32(kC + 24, 12);
+      return w.call(WN::NtGdiDdDDIEscape, kC);
+    };
+    // (asking for it looks the caller's token up, which this rig's object manager would keep: the privilege's two cases are run on the real kernel -
+    // tests/d3d12_qemu.sh gpuschedtest, with ELEVATED=ON and without. Here: giving it up, which anybody may, and a word that is neither.)
+    bool is_realtime = true;
+    CHECK(m.kernel.set_context_realtime(100, ctx.handle, true) == kOk);
+    CHECK(realtime(0) == kOk && m.kernel.get_context_realtime(100, ctx.handle, &is_realtime) == kOk && !is_realtime);
+    CHECK(realtime(2) == kInvalidParameter);
+  }
   // The class of the process's GPU work (D3DKMTSet/GetProcessSchedulingPriorityClass(process handle, class)): IDLE 0 .. REALTIME 5, by the pseudo-handle of the caller.
   gpusched::PriorityClass cls = gpusched::PriorityClass::Idle;
   CHECK(w.call_args(WN::NtGdiDdDDIGetProcessSchedulingPriorityClass, {~uint64_t{0}, kA}) == kOk && w.get32(kA) == 2);

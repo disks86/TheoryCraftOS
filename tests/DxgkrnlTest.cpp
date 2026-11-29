@@ -1052,6 +1052,135 @@ void test_stream_slices() {
   set_scheduler_clock(nullptr);
 }
 
+// A pass that draws for longer than a slice is split after one of its draws: the device's pass ends, the stream stops, and when it goes on the pass is opened
+// again without its clears and with its state, and the draws already made are not made again. The picture is the same as in one piece (additive blending
+// would show a draw made twice, a clear made twice would lose the first draws), and the other process's work gets in between.
+void test_pass_splits() {
+  if (g_slices_forced) return;   // (the counts below are of slices by time; with every stream in slices every test's passes are split after each draw)
+  g_fake_clock_ns = 0;
+  set_scheduler_clock(&fake_clock_ns);
+  {
+    Env e;
+    QuietSignal quiet;
+    e.kernel.set_work_signal(&quiet);
+    constexpr ProcessId kOther = 81;
+    Handle b_adapter = 0, b_dev = 0, b_ctx = 0, fence = 0;
+    e.open(kOther, &b_adapter, &b_dev, &b_ctx);
+    Handle rt = e.alloc(kTarget, Format::A8R8G8B8, 16, 16), rt_b = e.alloc(kTarget, Format::A8R8G8B8, 8, 8, 1, kOther, b_dev);
+    Handle vb = e.buffer(kAllocVertexBuffer, 12 * 3 * 28);
+    Handle pipe = make_colored_pipeline(e);
+    CHECK(e.kernel.create_sync(kPid, e.dev, SyncType::Fence, 0, 0, &fence) == status::kSuccess);
+    // Twelve triangles, each covering the whole target, each a different colour: the last one drawn is what shows, and every one counts in the query.
+    {
+      float v[12 * 3 * 7];
+      const float xy[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+      for (int t = 0; t < 12; ++t)
+        for (int k = 0; k < 3; ++k) {
+          float* o = &v[(t * 3 + k) * 7];
+          o[0] = xy[k][0], o[1] = xy[k][1], o[2] = 0.5f;
+          o[3] = t == 11 ? 0.0f : 1.0f, o[4] = t == 11 ? 1.0f : 0.0f, o[5] = static_cast<float>(t) / 16.0f, o[6] = 1.0f;
+        }
+      CHECK(e.write(vb, floats(v, 12 * 3 * 7)));
+    }
+    const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    CommandWriter w(e.allocator);
+    w.begin_pass(0, kNoAllocation, kPassClearColor, {0, 0, 1, 1}, 1.0f, 0);
+    w.bind_pipeline(pipe);
+    w.bind_vertex_buffer(1, 0);
+    w.push_constants(ConstByteView(reinterpret_cast<const uint8_t*>(identity), sizeof identity));
+    w.set_viewport({0, 0, 16, 16, 0, 1});
+    w.set_scissor({0, 0, 16, 16});
+    for (uint32_t t = 0; t < 12; ++t) w.draw(3, t * 3);
+    w.end_pass();
+    CHECK(e.render(w, {rt, vb}) == status::kSuccess && e.kernel.signal_sync_gpu(kPid, e.ctx, fence, 1) == status::kSuccess);
+    CHECK(clear_as(e, kOther, b_ctx, rt_b, {0, 1, 0, 1}) == status::kSuccess);
+    uint64_t value = 9;
+    uint32_t slices = 0, before_other = 0;
+    while (e.kernel.pump_one()) {
+      ++slices;
+      if (!before_other && client_of(e, kOther).runs == 1) {
+        before_other = slices;
+        CHECK(e.kernel.query_sync(kPid, fence, &value) == status::kSuccess && value == 0);   // (the pass is not through)
+      }
+    }
+    CHECK(before_other == 2 && slices == 4);   // (the pass's first piece, the other's stream, the rest of the pass - nobody is waiting now -, the signal)
+    CHECK(e.kernel.query_sync(kPid, fence, &value) == status::kSuccess && value == 1);
+    // The last triangle's colour everywhere: green with blue 11/16 (not the clear's blue, and not an earlier triangle's red).
+    const uint32_t px = e.pixel(rt, 5, 9);
+    CHECK((px >> 24) == 0xFF && (px >> 16 & 0xFF) == 0 && (px >> 8 & 0xFF) == 0xFF && (px & 0xFF) >= 0xAE && (px & 0xFF) <= 0xB1);
+    CHECK(e.pixel(rt_b, 1, 1, 0, kOther) == 0xFF00FF00);
+    // Alone, the pass runs in one piece and shows the same.
+    CHECK(e.render(w, {rt, vb}) == status::kSuccess);
+    CHECK(e.kernel.pump_one() && !e.kernel.pump_one() && e.pixel(rt, 5, 9) == px);
+    // A context destroyed while its pass is split.
+    Handle extra = 0;
+    CHECK(e.kernel.create_context(kPid, e.dev, ContextPriority::Normal, &extra) == status::kSuccess);
+    CHECK(e.render(w, {rt, vb}, extra) == status::kSuccess && clear_as(e, kOther, b_ctx, rt_b, {0, 0, 0, 1}) == status::kSuccess);
+    CHECK(e.kernel.pump_one() && e.kernel.destroy_context(kPid, extra) == status::kSuccess);
+    while (e.kernel.pump_one()) {}
+    e.kernel.close_process(kPid);
+    e.kernel.close_process(kOther);
+    CHECK(e.kernel.adapter(0)->vidmm().system_bytes() == 0 && e.kernel.adapter(0)->vidmm().resident_count() == 0);
+    e.kernel.set_work_signal(nullptr);
+  }
+  set_scheduler_clock(nullptr);
+}
+
+// A realtime context (Direct3D 12's GLOBAL_REALTIME queues): its work goes before another process's that was queued first and has had less of the GPU; the
+// SetContextRealtime escape sets it; a process that never opened the kernel is forgotten with its class when it ends.
+void test_realtime_context() {
+  g_fake_clock_ns = 0;
+  set_scheduler_clock(&fake_clock_ns);
+  {
+    Env e;
+    QuietSignal quiet;
+    e.kernel.set_work_signal(&quiet);
+    constexpr ProcessId kOther = 82;
+    Handle b_adapter = 0, b_dev = 0, b_ctx = 0;
+    e.open(kOther, &b_adapter, &b_dev, &b_ctx);
+    Handle rt_a = e.alloc(kTarget, Format::A8R8G8B8, 8, 8), rt_b = e.alloc(kTarget, Format::A8R8G8B8, 8, 8, 1, kOther, b_dev);
+    bool realtime = true;
+    CHECK(e.kernel.get_context_realtime(kPid, e.ctx, &realtime) == status::kSuccess && !realtime);
+    // (this process has had ten pieces of work, the other none)
+    for (int i = 0; i < 10; ++i) CHECK(clear_as(e, kPid, e.ctx, rt_a, {1, 0, 0, 1}) == status::kSuccess);
+    while (e.kernel.pump_one()) {}
+    for (int i = 0; i < 4; ++i) CHECK(clear_as(e, kOther, b_ctx, rt_b, {0, 1, 0, 1}) == status::kSuccess);
+    for (int i = 0; i < 4; ++i) CHECK(clear_as(e, kPid, e.ctx, rt_a, {0, 0, 1, 1}) == status::kSuccess);
+    // The escape: [SetContextRealtime, context, on].
+    ByteBuffer req(e.allocator), reply(e.allocator);
+    uint32_t reply_bytes = 0;
+    req.put32(static_cast<uint32_t>(EscapeOp::SetContextRealtime)), req.put32(e.ctx), req.put32(1);
+    CHECK(reply.put_zeros(16));
+    CHECK(e.kernel.escape(kPid, e.dev, req.view(), reply.writable_view(), &reply_bytes) == status::kSuccess && reply_bytes == 0);
+    CHECK(e.kernel.get_context_realtime(kPid, e.ctx, &realtime) == status::kSuccess && realtime);
+    for (int i = 0; i < 4; ++i) CHECK(e.kernel.pump_one());
+    CHECK(client_of(e, kPid).runs == 14 && client_of(e, kOther).runs == 0);   // (all four of the realtime context's first)
+    while (e.kernel.pump_one()) {}
+    // Refusals: a context that is none, another process's, a word that is neither on nor off, a short request.
+    req.clear();
+    req.put32(static_cast<uint32_t>(EscapeOp::SetContextRealtime)), req.put32(0x7777), req.put32(1);
+    CHECK(e.kernel.escape(kPid, e.dev, req.view(), reply.writable_view(), &reply_bytes) == status::kInvalidHandle);
+    req.clear();
+    req.put32(static_cast<uint32_t>(EscapeOp::SetContextRealtime)), req.put32(e.ctx), req.put32(2);
+    CHECK(e.kernel.escape(kPid, e.dev, req.view(), reply.writable_view(), &reply_bytes) == status::kInvalidParameter);
+    req.clear();
+    req.put32(static_cast<uint32_t>(EscapeOp::SetContextRealtime)), req.put32(e.ctx);
+    CHECK(e.kernel.escape(kPid, e.dev, req.view(), reply.writable_view(), &reply_bytes) == status::kInvalidParameter);
+    CHECK(e.kernel.set_context_realtime(kPid, e.ctx, false) == status::kSuccess && e.kernel.get_context_realtime(kPid, e.ctx, &realtime) == status::kSuccess && !realtime);
+    CHECK(e.kernel.set_context_realtime(kPid, 0x7777, true) == status::kInvalidHandle && e.kernel.get_context_realtime(kPid, 0x7777, &realtime) == status::kInvalidHandle);
+    // A process that has a class and never opened the kernel (a niced Linux program that draws nothing): gone with its class when it ends.
+    uint32_t clients = 0;
+    gpusched::PriorityClass c = gpusched::PriorityClass::Normal;
+    CHECK(e.kernel.set_process_priority_class(4040, gpusched::PriorityClass::BelowNormal) == status::kSuccess);
+    CHECK(client_of(e, 4040, &clients).client == 4040 && clients == 3);
+    e.kernel.close_process(4040);
+    CHECK(client_of(e, 4040, &clients).client == 0 && clients == 2);
+    CHECK(e.kernel.get_process_priority_class(4040, &c) == status::kSuccess && c == gpusched::PriorityClass::Normal);
+    e.kernel.set_work_signal(nullptr);
+  }
+  set_scheduler_clock(nullptr);
+}
+
 // A device that schedules by itself: the software device with hardware queues in front. A submission handed to a queue is run at once (its results are there, as
 // the contract asks) but stays "on the GPU" until the test finishes it - or, in `automatic`, until the queue has been asked about a few times.
 struct QueueDevice final : graphics::IGraphicsDevice, gpusched::IHardwareQueues {
@@ -12932,6 +13061,8 @@ int main() {
   test_gpu_scheduling();
   test_gpu_hardware_scheduling();
   test_stream_slices();
+  test_pass_splits();
+  test_realtime_context();
   test_buffer_writes();
   test_unbound_vertex_buffers();
   test_stream_fuzz();

@@ -47,6 +47,25 @@ NTSTATUS WINAPI D3DKMTGetProcessSchedulingPriorityClass(HANDLE process, int *pri
 #define STATUS_INVALID_PARAMETER_ ((NTSTATUS)0xC000000D)
 #define STATUS_INVALID_HANDLE_ ((NTSTATUS)0xC0000008)
 
+/* Whether this process has SeIncreaseBasePriorityPrivilege - an administrator's token does, a standard user's does not - and has it enabled now: what a
+ * GLOBAL_REALTIME queue is given for. */
+static int g_privileged;
+static int enable_realtime_privilege(void) {
+  HANDLE token = NULL;
+  TOKEN_PRIVILEGES tp;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) return 0;
+  memset(&tp, 0, sizeof tp);
+  tp.PrivilegeCount = 1;
+  tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+  int held = 0;
+  if (LookupPrivilegeValueW(NULL, L"SeIncreaseBasePriorityPrivilege", &tp.Privileges[0].Luid)) {
+    SetLastError(0);
+    held = AdjustTokenPrivileges(token, FALSE, &tp, 0, NULL, NULL) && GetLastError() == ERROR_SUCCESS;
+  }
+  CloseHandle(token);
+  return held;
+}
+
 /* A queue with all it needs to draw: a list, a fence and a target to clear. */
 typedef struct Gpu {
   ID3D12CommandQueue *queue;
@@ -207,6 +226,10 @@ static void test_queue_priorities(ID3D12Device *dev) {
   CHECK(p.PriorityForTypeIsSupported);
   p.CommandListType = D3D12_COMMAND_LIST_TYPE_DIRECT;
   p.Priority = D3D12_COMMAND_QUEUE_PRIORITY_GLOBAL_REALTIME;
+  p.PriorityForTypeIsSupported = FALSE;
+  CHECK_HR(ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_COMMAND_QUEUE_PRIORITY, &p, sizeof p));
+  CHECK(p.PriorityForTypeIsSupported);      /* (the device has it; whether this process may have one is decided when the queue is made) */
+  p.Priority = (D3D12_COMMAND_QUEUE_PRIORITY)7;
   p.PriorityForTypeIsSupported = TRUE;
   CHECK_HR(ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_COMMAND_QUEUE_PRIORITY, &p, sizeof p));
   CHECK(!p.PriorityForTypeIsSupported);
@@ -224,9 +247,21 @@ static void test_queue_priorities(ID3D12Device *dev) {
     CHECK(piece(&high, 4) && ID3D12Fence_GetCompletedValue(high.fence) == 1);
   }
   gpu_close(&high);
+  /* A GLOBAL_REALTIME queue: made for a process that has SeIncreaseBasePriorityPrivilege enabled, refused otherwise - never made at a lower priority. */
   ID3D12CommandQueue *queue = NULL;
   D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_GLOBAL_REALTIME, D3D12_COMMAND_QUEUE_FLAG_NONE, 0};
-  CHECK(ID3D12Device_CreateCommandQueue(dev, &qd, &IID_ID3D12CommandQueue, (void **)&queue) == E_INVALIDARG && !queue);
+  if (g_privileged) {
+    Gpu realtime;
+    CHECK(gpu_open(&realtime, dev, D3D12_COMMAND_QUEUE_PRIORITY_GLOBAL_REALTIME));
+    if (realtime.queue) {
+      D3D12_COMMAND_QUEUE_DESC d = ID3D12CommandQueue_GetDesc(realtime.queue);
+      CHECK(d.Priority == D3D12_COMMAND_QUEUE_PRIORITY_GLOBAL_REALTIME);
+      CHECK(piece(&realtime, 4) && ID3D12Fence_GetCompletedValue(realtime.fence) == 1);
+    }
+    gpu_close(&realtime);
+  } else {
+    CHECK(ID3D12Device_CreateCommandQueue(dev, &qd, &IID_ID3D12CommandQueue, (void **)&queue) == E_INVALIDARG && !queue);
+  }
   qd.Priority = 7;
   CHECK(ID3D12Device_CreateCommandQueue(dev, &qd, &IID_ID3D12CommandQueue, (void **)&queue) == E_INVALIDARG && !queue);
 }
@@ -357,6 +392,20 @@ static void test_sharing(ID3D12Device *dev) {
   /* A light frame goes as soon as the hog's piece in progress is done: about one piece, where turns between the queues would make it eight. */
   CHECK(light <= light_alone + piece_ms * 3.5);
 
+  /* A GLOBAL_REALTIME queue (a privileged process only): its work is picked before the other process's. How many pieces a second that makes here is no more
+   * than a normal queue's, though: next to a process that hands over streams from eight threads, both wait most for the Direct3D layer's lock, where callers
+   * go in the order they came (docs/GpuScheduling.md, "Not done"). What the queue is for shows below, in how long a frame waits behind long pieces. */
+  if (g_privileged) {
+    Gpu realtime;
+    CHECK(gpu_open(&realtime, dev, D3D12_COMMAND_QUEUE_PRIORITY_GLOBAL_REALTIME));
+    if (realtime.queue) {
+      const double beside = rate(&realtime, clears, 4000);
+      printf("gpuschedtest: a GLOBAL_REALTIME queue next to it: %.1f pieces a second (%.0f%% of alone)\n", beside, beside * 100 / alone);
+      CHECK(beside >= shared * 0.85);
+    }
+    gpu_close(&realtime);
+  }
+
   /* The hog's class Idle: nearly everything again. High: clearly less than the equal share. */
   int c = -1;
   CHECK(D3DKMTSetProcessSchedulingPriorityClass(pi.hProcess, 0) == 0);
@@ -392,6 +441,19 @@ static void test_sharing(ID3D12Device *dev) {
     frame_latency(&gpu, 4000, &beside_long, &beside_long_p90);
     printf("gpuschedtest: next to a process whose pieces take %.0f ms: a light frame %.2f ms (90%%: %.2f)\n", piece_ms * 8, beside_long, beside_long_p90);
     CHECK(beside_long <= light_alone + piece_ms * 8 * 0.5);
+    /* The same frames on a GLOBAL_REALTIME queue. They are picked first, but what a frame waits for here is the slice of the other process's stream that is
+     * running when it comes, and the device's round trip that ends the slice: the same wait as for a normal queue (measured, and only checked not to be worse). */
+    if (g_privileged) {
+      Gpu realtime;
+      CHECK(gpu_open(&realtime, dev, D3D12_COMMAND_QUEUE_PRIORITY_GLOBAL_REALTIME));
+      if (realtime.queue) {
+        double rt = 0, rt_p90 = 0;
+        frame_latency(&realtime, 4000, &rt, &rt_p90);
+        printf("gpuschedtest: ... on a GLOBAL_REALTIME queue: a light frame %.2f ms (90%%: %.2f)\n", rt, rt_p90);
+        CHECK(rt <= beside_long * 1.5 + 2.0);
+      }
+      gpu_close(&realtime);
+    }
     TerminateProcess(pi.hProcess, 0);
     CHECK(WaitForSingleObject(pi.hProcess, 30000) == WAIT_OBJECT_0);
     CloseHandle(pi.hThread);
@@ -420,6 +482,8 @@ int main(int argc, char **argv) {
     printf("gpuschedtest: %d checks, %d failed\n", checks, failed + 1);
     return 1;
   }
+  g_privileged = enable_realtime_privilege();
+  printf("gpuschedtest: SeIncreaseBasePriorityPrivilege %s\n", g_privileged ? "enabled" : "not held");
   test_process_class();
   test_queue_priorities(dev);
   test_thread_priorities();

@@ -25,7 +25,7 @@ static inline __attribute__((always_inline)) long sys6(long n, long a, long b, l
 
 enum { SYS_read = 0, SYS_write = 1, SYS_close = 3, SYS_mmap = 9, SYS_munmap = 11, SYS_rt_sigaction = 13, SYS_rt_sigprocmask = 14, SYS_mremap = 25, SYS_mincore = 27,
        SYS_madvise = 28, SYS_pause = 34, SYS_nanosleep = 35, SYS_setitimer = 38, SYS_getpid = 39, SYS_clone = 56, SYS_fork = 57, SYS_vfork = 58, SYS_exit = 60,
-       SYS_wait4 = 61, SYS_kill = 62, SYS_getppid = 110, SYS_setsid = 112, SYS_getpgid = 121, SYS_getsid = 124, SYS_rt_sigpending = 127, SYS_rt_sigtimedwait = 128,
+       SYS_wait4 = 61, SYS_kill = 62, SYS_getppid = 110, SYS_getpriority = 140, SYS_setpriority = 141, SYS_sched_setscheduler = 144, SYS_sched_getscheduler = 145, SYS_setsid = 112, SYS_getpgid = 121, SYS_getsid = 124, SYS_rt_sigpending = 127, SYS_rt_sigtimedwait = 128,
        SYS_prctl = 157, SYS_gettid = 186, SYS_tgkill = 234, SYS_exit_group = 231, SYS_waitid = 247, SYS_pipe2 = 293, SYS_clone3 = 435 };
 
 static u64 length(const char* s) { u64 n = 0; while (s[n]) ++n; return n; }
@@ -230,6 +230,19 @@ void start_c(void) {
   report("mincore", S3(SYS_mincore, shrunk, 4096, vec));
   report("  in core", vec[0] & 1);
   report("munmap", S2(SYS_munmap, shrunk, 4096));
+  /* --- scheduling across fork: the child has its parent's nice value and policy; SCHED_RESET_ON_FORK stays with the parent (a policy that is not a realtime
+   * one and a nice value that is not negative are not reset) */
+  int no_priority = 0;
+  report("setpriority", S3(SYS_setpriority, 0, 0, 12));
+  report("SCHED_BATCH with reset on fork", S3(SYS_sched_setscheduler, 0, 3 | 0x40000000, &no_priority));
+  report("  the parent's policy has the flag", S1(SYS_sched_getscheduler, 0) == (3 | 0x40000000));
+  pid = S0(SYS_fork);
+  if (pid == 0) {
+    const int nice_kept = S2(SYS_getpriority, 0, 0) == 20 - 12;     /* (the system call's answer is 20 - nice) */
+    const int policy_kept = S1(SYS_sched_getscheduler, 0) == 3;
+    leave(nice_kept && policy_kept ? 70 : nice_kept ? 71 : 72);
+  }
+  report("child's nice value and policy", wait_how(pid, 0, 0));
   put("fork ok\n");
   leave(0);
 }

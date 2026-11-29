@@ -125,6 +125,11 @@ class Adapter {
   // is its weight against other processes' work (D3DKMTSetContextSchedulingPriority).
   void set_context_priority(ContextObject& context, int32_t priority, bool in_process);
   int32_t context_priority(const ContextObject& context, bool in_process) const;
+  // A realtime context's work goes before every other process's (gpusched's realtime entity).
+  void set_context_realtime(ContextObject& context, bool realtime) {
+    if (context.entity) scheduler_->set_entity_realtime(context.entity, realtime);
+  }
+  bool context_realtime(const ContextObject& context) const { return context.entity && scheduler_->entity_realtime(context.entity); }
   // Is the allocation named by a submission waiting in some queue?
   bool allocation_in_use(const Allocation& a) const;
   bool context_idle(const ContextObject& context) const { return context.queue.count() == 0; }

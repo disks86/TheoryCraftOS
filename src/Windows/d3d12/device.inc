@@ -494,11 +494,12 @@ static HRESULT STDMETHODCALLTYPE dev_CheckFeatureSupport(Dev *This, D3D12_FEATUR
     case D3D12_FEATURE_COMMAND_QUEUE_PRIORITY: {
       D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY *p = data;
       if (size != sizeof *p) return E_INVALIDARG;
-      /* (every kind of queue this device makes, at NORMAL and HIGH: CreateCommandQueue) */
+      /* (every kind of queue this device makes, at NORMAL, HIGH and GLOBAL_REALTIME - the last one only for a process that holds the privilege: CreateCommandQueue) */
       const BOOL type = p->CommandListType == D3D12_COMMAND_LIST_TYPE_DIRECT || p->CommandListType == D3D12_COMMAND_LIST_TYPE_COMPUTE || p->CommandListType == D3D12_COMMAND_LIST_TYPE_COPY ||
                         p->CommandListType == D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE || p->CommandListType == D3D12_COMMAND_LIST_TYPE_VIDEO_PROCESS ||
                         p->CommandListType == D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE;
-      p->PriorityForTypeIsSupported = type && (p->Priority == D3D12_COMMAND_QUEUE_PRIORITY_NORMAL || p->Priority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH);
+      p->PriorityForTypeIsSupported = type && (p->Priority == D3D12_COMMAND_QUEUE_PRIORITY_NORMAL || p->Priority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH ||
+                                               p->Priority == D3D12_COMMAND_QUEUE_PRIORITY_GLOBAL_REALTIME);
       return S_OK;
     }
     case D3D12_FEATURE_EXISTING_HEAPS: {

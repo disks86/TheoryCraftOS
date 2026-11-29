@@ -113,6 +113,9 @@ enum class EscapeOp : uint32_t {
   // ReadBuffers (count, then count times: allocation, offset lo, hi, size) -> each one's bytes, padded to a word: read_buffers - a program reading back the part of
   // a buffer it needs (d3d12.dll's Map of a readback buffer with a range: what was a lock of the whole of it)
   ReadBuffers = 20,
+  // SetContextRealtime (context, on): set_context_realtime - the context's work goes before every other process's. win32k lets it through with `on` only for
+  // a Windows process whose token has SeIncreaseBasePriorityPrivilege enabled (STATUS_PRIVILEGE_NOT_HELD otherwise).
+  SetContextRealtime = 21,
 };
 
 // A render target lent to a compositor that draws on the same device (Kernel::acquire_image).
@@ -206,6 +209,10 @@ class Kernel {
   // one is charged to its process as less than it took.
   NtStatus set_context_priority(ProcessId pid, Handle context, int32_t priority, bool in_process = true);
   NtStatus get_context_priority(ProcessId pid, Handle context, int32_t* priority, bool in_process = true);
+  // A realtime context: its work goes before the work of every other process (Direct3D 12's D3D12_COMMAND_QUEUE_PRIORITY_GLOBAL_REALTIME). Whether the
+  // caller may have one is for whoever calls to decide (win32k asks for SeIncreaseBasePriorityPrivilege: EscapeOp::SetContextRealtime).
+  NtStatus set_context_realtime(ProcessId pid, Handle context, bool realtime);
+  NtStatus get_context_realtime(ProcessId pid, Handle context, bool* realtime);
   // The class of all of process `target`'s GPU work, on every adapter (D3DKMTSetProcessSchedulingPriorityClass). `target` need not have opened the kernel yet.
   NtStatus set_process_priority_class(ProcessId target, gpusched::PriorityClass priority_class);
   NtStatus get_process_priority_class(ProcessId target, gpusched::PriorityClass* priority_class);

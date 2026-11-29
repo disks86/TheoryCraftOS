@@ -87,6 +87,24 @@ void note_child_exit(Process& parent, uint64_t pid, uint32_t code, uint32_t sign
   }
 }
 
+uint8_t gpu_class_of(int32_t nice, uint32_t policy) {
+  constexpr uint32_t kFifo = 1, kRoundRobin = 2, kIdle = 5;
+  if (policy == kIdle) return 0;
+  if (policy == kFifo || policy == kRoundRobin || nice <= -20) return 4;
+  return nice >= 10 ? 1 : nice <= -10 ? 3 : 2;
+}
+
+namespace {
+void (*g_gpu_class_hook)(uint64_t pid, uint8_t priority_class) = nullptr;
+// The process's nice value or policy changed (or it was made, with its parent's): its GPU class follows.
+void gpu_class_changed(Process& p) {
+  void (*hook)(uint64_t, uint8_t) = __atomic_load_n(&g_gpu_class_hook, __ATOMIC_ACQUIRE);
+  if (hook) hook(p.id(), gpu_class_of(p.linux_state().nice, p.linux_state().policy));
+}
+}  // namespace
+
+void set_gpu_class_hook(void (*hook)(uint64_t pid, uint8_t priority_class)) { __atomic_store_n(&g_gpu_class_hook, hook, __ATOMIC_RELEASE); }
+
 void inherit_fork_state(Process& child, Process& parent, const LinuxProcessState::ForkRequest& request) {
   LinuxProcessState& to = child.linux_state();
   const LinuxProcessState& from = parent.linux_state();
@@ -114,6 +132,16 @@ void inherit_fork_state(Process& child, Process& parent, const LinuxProcessState
   if (caller.has_saved_mask) caller.blocked = caller.saved_mask;
   caller.has_saved_mask = false;
   to.threads[0] = caller;
+  // Its nice value and scheduling policy are its parent's (they came with the copy) - unless the parent asked for them to be reset on fork: then a realtime
+  // policy becomes SCHED_OTHER and a negative nice value 0, and the flag does not pass on (sched(7)). The class of its GPU work follows from them, as the
+  // parent's did (docs/GpuScheduling.md): whoever listens is told about the new process when it is anything but the default.
+  if (to.reset_on_fork) {
+    constexpr uint32_t kFifo = 1, kRoundRobin = 2;
+    if (to.policy == kFifo || to.policy == kRoundRobin) to.policy = 0, to.realtime_priority = 0;
+    if (to.nice < 0) to.nice = 0;
+    to.reset_on_fork = false;
+  }
+  if (gpu_class_of(to.nice, to.policy) != 2) gpu_class_changed(child);
   // It stays in its parent's process group and session.
   to.process_group = from.process_group ? from.process_group : parent.id();
   to.session = from.session ? from.session : parent.id();
@@ -499,24 +527,6 @@ uint64_t sys_getpriority(Process& p, uint64_t which, uint64_t who) {
   return uint64_t(20 - p.linux_state().nice);      // (the call answers 20 - nice, 1..40, so that it never looks like an error)
 }
 
-namespace {
-void (*g_gpu_class_hook)(uint64_t pid, uint8_t priority_class) = nullptr;
-// The process's nice value or policy changed: its GPU class follows.
-void gpu_class_changed(Process& p) {
-  void (*hook)(uint64_t, uint8_t) = __atomic_load_n(&g_gpu_class_hook, __ATOMIC_ACQUIRE);
-  if (hook) hook(p.id(), gpu_class_of(p.linux_state().nice, p.linux_state().policy));
-}
-}  // namespace
-
-uint8_t gpu_class_of(int32_t nice, uint32_t policy) {
-  constexpr uint32_t kFifo = 1, kRoundRobin = 2, kIdle = 5;
-  if (policy == kIdle) return 0;
-  if (policy == kFifo || policy == kRoundRobin || nice <= -20) return 4;
-  return nice >= 10 ? 1 : nice <= -10 ? 3 : 2;
-}
-
-void set_gpu_class_hook(void (*hook)(uint64_t pid, uint8_t priority_class)) { __atomic_store_n(&g_gpu_class_hook, hook, __ATOMIC_RELEASE); }
-
 uint64_t sys_setpriority(Process& p, uint64_t which, uint64_t who, uint64_t priority) {
   if (which > 2) return error(kEinval);
   if (which == 0 && !is_self(p, who)) return find_child(p, uint32_t(who)) ? 0 : error(kEsrch);
@@ -550,7 +560,7 @@ uint64_t sys_sched(Process& p, SchedCall call, uint64_t a, uint64_t b, uint64_t 
       const bool realtime = policy == kFifo || policy == kRoundRobin;
       return !realtime ? 0 : call == SchedCall::PriorityMax ? 99 : 1;
     }
-    case SchedCall::GetScheduler: return int32_t(a) < 0 ? error(kEinval) : known_thread(a) ? s.policy : error(kEsrch);
+    case SchedCall::GetScheduler: return int32_t(a) < 0 ? error(kEinval) : known_thread(a) ? s.policy | (s.reset_on_fork ? kResetOnFork : 0) : error(kEsrch);
     case SchedCall::GetParam:
       if (int32_t(a) < 0 || b == 0) return error(kEinval);
       if (!known_thread(a)) return error(kEsrch);
@@ -568,6 +578,7 @@ uint64_t sys_sched(Process& p, SchedCall call, uint64_t a, uint64_t b, uint64_t 
       if (!valid(policy, priority)) return error(kEinval);
       s.policy = policy;
       s.realtime_priority = priority;
+      if (call == SchedCall::SetScheduler) s.reset_on_fork = (uint32_t(b) & kResetOnFork) != 0;
       gpu_class_changed(p);
       return 0;
     }
@@ -582,7 +593,7 @@ uint64_t sys_sched(Process& p, SchedCall call, uint64_t a, uint64_t b, uint64_t 
       ByteWriter writer{ByteView(raw, sizeof(raw))};
       writer.le32(kAttrBytes);
       writer.le32(s.policy);
-      writer.le64(0);
+      writer.le64(s.reset_on_fork ? 1 : 0);      // sched_flags: SCHED_FLAG_RESET_ON_FORK
       writer.le32(uint32_t(s.nice));
       writer.le32(s.realtime_priority);
       return p.write_user(b, ConstByteView(raw, sizeof(raw))) ? 0 : error(kEfault);
@@ -594,7 +605,7 @@ uint64_t sys_sched(Process& p, SchedCall call, uint64_t a, uint64_t b, uint64_t 
       if (!p.read_user(b, ByteView(raw, sizeof(raw)))) return error(kEfault);
       ByteReader reader{ConstByteView(raw, sizeof(raw))};
       const uint32_t size = reader.le32(), policy = reader.le32();
-      reader.skip(8);
+      const uint64_t sched_flags = reader.le64();
       const int32_t nice = int32_t(reader.le32());
       const uint32_t priority = reader.le32();
       if (size != 0 && size < kAttrBytes) return error(kEinval);
@@ -602,6 +613,7 @@ uint64_t sys_sched(Process& p, SchedCall call, uint64_t a, uint64_t b, uint64_t 
       s.policy = policy;
       s.realtime_priority = priority;
       s.nice = nice < -20 ? -20 : nice > 19 ? 19 : nice;
+      s.reset_on_fork = (sched_flags & 1) != 0;      // SCHED_FLAG_RESET_ON_FORK (the other flags are of SCHED_DEADLINE and the utilization clamps: taken, not applied)
       gpu_class_changed(p);
       return 0;
     }

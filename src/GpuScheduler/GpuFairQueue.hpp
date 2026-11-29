@@ -107,11 +107,25 @@ class FairQueue {
     return e ? e->weight_priority : 0;
   }
 
+  // A realtime entity's work goes before the work of every other client (as a Realtime client's does, and with the same bound on the others' waits), and
+  // before its own client's other entities: Direct3D 12's GLOBAL_REALTIME queues. Whoever sets it decides who may.
+  void set_entity_realtime(uint32_t id, bool realtime) {
+    Entity* e = entity(id);
+    if (!e || e->realtime == realtime) return;
+    if (e->ready) clients_[e->client].ready_realtime += realtime ? 1 : -1;
+    e->realtime = realtime;
+  }
+  bool entity_realtime(uint32_t id) const {
+    const Entity* e = entity(id);
+    return e && e->realtime;
+  }
+
   // Whether the entity has work that can run now.
   void set_entity_ready(uint32_t id, bool ready, uint64_t now_ns) {
     Entity* e = entity(id);
     if (!e || e->ready == ready) return;
     e->ready = ready;
+    if (e->realtime) clients_[e->client].ready_realtime += ready ? 1 : -1;
     count_ready(clients_[e->client], Domain::Queue, ready, now_ns);
   }
 
@@ -125,9 +139,13 @@ class FairQueue {
     for (uint64_t i = 0; i < entities_.count(); ++i) {
       const Entity& e = entities_[i];
       if (!e.used || !e.ready || e.client != static_cast<uint32_t>(c)) continue;
-      if (best < 0 || e.priority > entities_[static_cast<uint64_t>(best)].priority ||
-          (e.priority == entities_[static_cast<uint64_t>(best)].priority && e.last_turn < entities_[static_cast<uint64_t>(best)].last_turn))
+      if (best < 0) {
         best = static_cast<int64_t>(i);
+        continue;
+      }
+      // (a realtime entity first, then the higher priority, then the one longest without a turn)
+      const Entity& o = entities_[static_cast<uint64_t>(best)];
+      if (e.realtime != o.realtime ? e.realtime : e.priority != o.priority ? e.priority > o.priority : e.last_turn < o.last_turn) best = static_cast<int64_t>(i);
     }
     if (best < 0) return 0;   // (cannot happen: the client's count of ready entities says there is one)
     entities_[static_cast<uint64_t>(best)].last_turn = turn_;
@@ -136,7 +154,10 @@ class FairQueue {
   }
 
   void charge(uint32_t id, uint64_t cost_ns, uint64_t now_ns) {
-    if (Entity* e = entity(id)) charge_client(clients_[e->client], cost_ns, now_ns, kWeightPriorityCost[e->weight_priority - kMinEntityPriority]);
+    Entity* e = entity(id);
+    if (!e) return;
+    // (a realtime entity's work is outside the shares: it is in the statistics, and does not put its client's other work behind)
+    charge_client(clients_[e->client], cost_ns, now_ns, e->realtime ? 0 : kWeightPriorityCost[e->weight_priority - kMinEntityPriority]);
   }
 
   // --- Clients -----------------------------------------------------------------------------------------------------------------------------------------------------
@@ -291,6 +312,7 @@ class FairQueue {
     uint64_t last_turn = 0;
     uint64_t gpu_ns = 0, runs = 0, max_wait_ns = 0, waited_ns = 0, retired_ns = 0;
     uint32_t ready[2] = {0, 0};     // per Domain: entities with work, threads at the gate
+    int32_t ready_realtime = 0;     // (of the entities with work: the realtime ones)
     uint32_t entities = 0;
     uint32_t queue = 0;             // hardware mode
     PriorityClass priority_class = PriorityClass::Normal;
@@ -304,11 +326,14 @@ class FairQueue {
     uint32_t client = 0;
     int8_t priority = 0;
     int8_t weight_priority = 0;
+    bool realtime = false;
     bool used = false;
     bool ready = false;
   };
 
   static uint32_t band(const Client& c) { return c.priority_class == PriorityClass::Realtime ? 2 : c.priority_class == PriorityClass::Idle ? 0 : 1; }
+  // (the band its work of `domain` competes in now: queued work of a client that has a realtime entity ready is realtime work)
+  static uint32_t band_now(const Client& c, Domain domain) { return domain == Domain::Queue && c.ready_realtime > 0 ? 2 : band(c); }
   uint64_t weight(const Client& c) const {
     return uint64_t{config_.class_weight[static_cast<uint32_t>(c.priority_class)]} * (c.id == foreground_ ? config_.foreground_boost : 1);
   }
@@ -421,7 +446,7 @@ class FairQueue {
         continue;
       }
       // (hardware mode: the higher class's work is handed over first - the handing over is this thread's time -, then by arrival)
-      const int32_t b = by_arrival ? static_cast<int32_t>(c.priority_class) : static_cast<int32_t>(band(c));
+      const int32_t b = by_arrival ? static_cast<int32_t>(c.priority_class) : static_cast<int32_t>(band_now(c, domain));
       bool better = best < 0 || b > best_band;
       if (!better && b == best_band) {
         const Client& o = clients_[static_cast<uint64_t>(best)];
@@ -451,7 +476,7 @@ class FairQueue {
       uint64_t starved_deadline = 0;
       for (uint64_t i = 0; i < clients_.count(); ++i) {
         const Client& c = clients_[i];
-        if (!c.used || !c.ready[d] || static_cast<int32_t>(band(c)) >= best_band) continue;
+        if (!c.used || !c.ready[d] || static_cast<int32_t>(band_now(c, domain)) >= best_band) continue;
         const uint64_t limit = config_.max_wait_ns[static_cast<uint32_t>(c.priority_class)];
         if (now_ns < c.ready_since[d] || now_ns - c.ready_since[d] <= limit) continue;
         const uint64_t deadline = c.ready_since[d] + limit;
@@ -464,8 +489,9 @@ class FairQueue {
       }
     }
     Client& c = clients_[static_cast<uint64_t>(best)];
-    if (band(c) != 0) last_active_ns_ = now_ns;
-    serve(c, now_ns > c.ready_since[d] ? now_ns - c.ready_since[d] : 0, in_order);
+    if (band_now(c, domain) != 0) last_active_ns_ = now_ns;
+    // (a client served as realtime only for an entity of its, not for its class, leaves its own band's clock alone)
+    serve(c, now_ns > c.ready_since[d] ? now_ns - c.ready_since[d] : 0, in_order && band_now(c, domain) == band(c));
     c.ready_since[d] = now_ns;   // (what it still has waits from now)
     return best;
   }

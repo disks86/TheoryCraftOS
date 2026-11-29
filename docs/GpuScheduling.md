@@ -56,6 +56,9 @@ costs is not known until it has run, so the policy is start-time fair queueing o
 - **Interactive programs go first without a special rule.** A program that draws a little each frame has used less than its share, so
   its virtual time is behind and it goes as soon as the piece in progress ends. A client that comes back after doing nothing starts at
   most `wake_credit_ns` (8 ms) behind the client being served, so sleeping does not save up a long stretch of the GPU.
+- **A realtime context** (Direct3D 12's `GLOBAL_REALTIME` queues) goes before every other process's work and before its own
+  process's other contexts. The others still get their turns by the wait bound. Its work is in the statistics but is not counted
+  against its process's share.
 - **Inside a process** the context with the highest priority goes first (-7 to 7), and contexts of the same priority take turns.
 - **A context's weight priority** (also -7 to 7) counts against other processes: its work is charged to its process as less or more
   than it took, by a factor of two for every 3.5 steps. Work at 4 gets about 2.2 times a share, at -4 about 0.45.
@@ -68,7 +71,17 @@ Work on the device is not preempted: the unit at the gate is one device call. In
 **slices**. Between two passes, once it has run for 4 ms and somebody is waiting (another context has work, or a thread stands at the
 layer's lock with a submission to queue), the stream runs what it has recorded on the device and stops. It stays at the head of its
 queue and goes on from there when the scheduler picks its context again (`Adapter::run_stream`, `dxgk::set_stream_slicing`). A stream
-alone on the GPU runs in one piece. A single pass is never split, so one very long pass still delays others by its length.
+alone on the GPU runs in one piece.
+
+A **pass** that draws for longer than a slice is split the same way, after one of its draws (`StreamRunner::split_pass`): the
+device's pass is ended and what was recorded runs. When the stream goes on, the walk starts again at the pass's `BeginPass`. The
+pass is opened without its clears, the commands that set its state (pipeline, buffers, textures, viewport, constants, root arguments)
+run again so that the new command buffer is where the old one was, and the draws and queries already done are passed over. Only a
+pass made of such commands and draws is split. One that binds unordered-access views or stream output, or runs while a compute
+pipeline is bound, runs in one piece; so does a single draw, however long.
+
+Stopping after a pass relies on a rule of the command stream that every producer already follows: what a draw needs is bound again
+after each `BeginPass` (`d3d12.dll`: "a new pass forgets what was bound").
 
 ## Who runs the queued work
 
@@ -97,6 +110,12 @@ it can; a second process never stops drawing on eight queues, with three pieces 
 
 With slices, a third run: next to a process whose every piece of work takes 56 ms (one stream of many passes), a frame of little
 work waits 12 ms (median; 14 ms at 90%), not for a whole piece.
+
+A `GLOBAL_REALTIME` queue (the program run with an administrator's token and the privilege enabled) measured the same as a normal
+queue in both of these: 110 pieces a second (48%) next to the second process, and 12 ms for a light frame behind 34 ms pieces. Its
+work is picked first, but what it waits for here is not the pick: it is the Direct3D layer's lock, and the device's round trip that
+ends the slice of the stream that is running when it comes (under QEMU a fenced virtio-gpu command is answered at the host's next
+poll, several milliseconds later). The scheduler's own test shows the order on simulated time.
 
 The two processes are also limited by their own threads and by the Direct3D layer's lock (see "Not done"), so the share is not what
 the scheduler's own test measures on simulated time (0.50, and 0.20 against a High process).
@@ -139,7 +158,8 @@ before it can return queues:
 | `D3DKMTSetProcessSchedulingPriorityClass` / `Get` | the class of all of a process's GPU work, on every adapter |
 | `D3DKMTSetContextSchedulingPriority` / `Get` | the context's weight priority against other processes' work, -7 .. 7 |
 | `D3DKMTSetContextInProcessSchedulingPriority` / `Get` | the context's place among its process's contexts, -7 .. 7 |
-| `ID3D12Device::CreateCommandQueue` with `D3D12_COMMAND_QUEUE_PRIORITY_HIGH` | the queue's context gets weight priority 4. `GLOBAL_REALTIME` is refused (`E_INVALIDARG`) and reported unsupported |
+| `ID3D12Device::CreateCommandQueue` with `D3D12_COMMAND_QUEUE_PRIORITY_HIGH` | the queue's context gets weight priority 4 |
+| ... with `D3D12_COMMAND_QUEUE_PRIORITY_GLOBAL_REALTIME` | a realtime context, for a process whose token has `SeIncreaseBasePriorityPrivilege` enabled (an administrator's token has it, disabled until the program enables it). Otherwise `E_INVALIDARG`; never a queue of a lower priority |
 | Vulkan `VK_EXT_global_priority` (the Direct3D-backed driver, Windows and Linux) | `LOW`, `MEDIUM`, `HIGH` are weight priority -4, 0, 4. `REALTIME` is `VK_ERROR_NOT_PERMITTED_EXT` |
 | Linux `setpriority`, `sched_setscheduler`, `sched_setparam`, `sched_setattr` | the process's class follows its nice value and policy (below) |
 | `IDXGIDevice::SetGPUThreadPriority`, `IDirect3DDevice9Ex::SetGPUThreadPriority` | the device's queue's priority inside the process, -7 .. 7 |
@@ -148,7 +168,8 @@ No privilege is asked for the Realtime class (as for the CPU's realtime class he
 
 Linux has no call for a process's GPU priority, so a Linux process's nice value and scheduling policy stand for it
 (`process::linuxabi::gpu_class_of`): `SCHED_IDLE` is Idle, nice 10 to 19 BelowNormal, -9 to 9 Normal, -19 to -10 AboveNormal, and
-nice -20 or a realtime policy High. `nice -n 19 program` therefore also lowers the program's share of the GPU. On Venus the
+nice -20 or a realtime policy High. `nice -n 19 program` therefore also lowers the program's share of the GPU. A child made by `fork()` has its parent's nice value and
+policy, and so its class; with `SCHED_RESET_ON_FORK` a realtime policy and a negative nice value are reset in the child, as on Linux. On Venus the
 `VK_KHR_global_priority` of the host's driver is passed through instead.
 
 Inside the kernel: `dxgk::Kernel::set_process_priority_class`, `set_context_priority`, `set_foreground_process`, and
@@ -158,8 +179,10 @@ each program's share of the GPU's time since the last update ("GPU %", from `Ker
 ## Not done
 
 - No real device has hardware queues (see the table above).
-- A forked Linux child does not inherit its parent's class (nice values are not inherited here either).
-- A single pass is not split, and device calls at the gate are not preempted.
+- A single draw is not split, nor a pass that binds unordered-access views or stream output, and device calls at the gate are not
+  preempted.
+- A Linux process cannot have a realtime queue (it has no token to hold the privilege); Vulkan's `REALTIME` global priority stays
+  `VK_ERROR_NOT_PERMITTED_EXT`. Hardware mode ignores realtime contexts as it does weight priorities.
 - A Venus submit whose completion is deferred: the wait for it is charged to the client that submitted it, whoever waits
   (`gpusched::IDeferredWork`). GPU time nobody had to wait for is not counted.
 - Hardware mode ignores a context's weight priority (the queue's policy comes from the class alone).

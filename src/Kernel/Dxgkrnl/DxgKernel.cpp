@@ -214,7 +214,11 @@ void Kernel::close_process(ProcessId pid) {
 
 void Kernel::close_process_locked(ProcessId pid) {
   Process* p = find_process(pid);
-  if (!p) return;
+  if (!p) {
+    // (a process that never opened the kernel may still have a class: one given to it, or - a Linux process - its nice value's)
+    for (UniquePointer<Adapter>& a : adapters_.view()) a->scheduler().forget_client(pid);
+    return;
+  }
   // The tokens the process made for others go; what others already opened stays alive in their tables.
   for (uint64_t i = tokens_.count(); i-- > 0;)
     if (tokens_[i]->owner == pid) tokens_.remove_at(i);
@@ -504,6 +508,24 @@ NtStatus Kernel::get_context_priority(ProcessId pid, Handle context, int32_t* pr
   SharedPointer<ContextRec> rec = p ? p->contexts.get(context) : SharedPointer<ContextRec>();
   if (!rec) return status::kInvalidHandle;
   *priority = rec->context->device->adapter().context_priority(*rec->context, in_process);
+  return status::kSuccess;
+}
+
+NtStatus Kernel::set_context_realtime(ProcessId pid, Handle context, bool realtime) {
+  kernel::ScopedMutex g(lock_);
+  Process* p = find_process(pid);
+  SharedPointer<ContextRec> rec = p ? p->contexts.get(context) : SharedPointer<ContextRec>();
+  if (!rec) return status::kInvalidHandle;
+  rec->context->device->adapter().set_context_realtime(*rec->context, realtime);
+  return status::kSuccess;
+}
+
+NtStatus Kernel::get_context_realtime(ProcessId pid, Handle context, bool* realtime) {
+  kernel::ScopedMutex g(lock_);
+  Process* p = find_process(pid);
+  SharedPointer<ContextRec> rec = p ? p->contexts.get(context) : SharedPointer<ContextRec>();
+  if (!rec) return status::kInvalidHandle;
+  *realtime = rec->context->device->adapter().context_realtime(*rec->context);
   return status::kSuccess;
 }
 
@@ -1788,6 +1810,12 @@ NtStatus Kernel::escape_d3d12(ProcessId pid, Handle device, uint32_t op, ByteRea
         out.le32(static_cast<uint32_t>(value >> 32));
       }
       return st;
+    }
+    case EscapeOp::SetContextRealtime: {
+      const Handle context = in.le32();
+      const uint32_t on = in.le32();
+      if (!in.ok() || !in.at_end() || on > 1) return status::kInvalidParameter;
+      return set_context_realtime(pid, context, on != 0);
     }
     default: return status::kNotSupported;
   }

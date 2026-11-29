@@ -18,6 +18,7 @@
 #include "Process/Win32k/Dxg/DxgInternal.hpp"
 #include "Process/Win32k/Dxg/DxgLayouts.hpp"
 #include "Process/WindowsProcess.hpp"
+#include "Process/WindowsTokens.hpp"
 #include "Process/Win32k/Win32kUser.hpp"
 #include "Process/Win32k/Win32kUserMisc.hpp"
 
@@ -105,6 +106,7 @@ uint32_t destroy_context(Session& s, Call& call, uint64_t arg) {
 // (docs/GpuScheduling.md) takes as the weight of the context's work against other processes', and the one inside its process of
 // D3DKMTSetContextInProcessSchedulingPriority, which orders the process's contexts.
 constexpr int32_t kMinPriority = -7, kMaxPriority = 7;
+constexpr uint32_t kStatusPrivilegeNotHeld = 0xC0000061u;
 
 uint32_t get_priority(Session& s, Call& call, uint64_t arg, bool in_process) {
   UserBlock b;
@@ -311,6 +313,18 @@ uint32_t escape(Session& s, Call& call, uint64_t arg) {
   if (data == 0 || size == 0 || size > kMaxEscapeData) return kStatusInvalidParameter;
   ByteBuffer request(s.allocator()), reply(s.allocator());
   if (!read_blob(call, data, size, &request, kMaxEscapeData)) return kStatusAccessViolation;
+  {
+    // A realtime context puts a process's work before everybody else's: as on Windows (a GLOBAL_REALTIME queue of Direct3D 12), only for a process whose token
+    // has SeIncreaseBasePriorityPrivilege, enabled. An administrator's has it, disabled until the program enables it; a Linux process has no token.
+    constexpr uint32_t kSeIncreaseBasePriorityPrivilege = 14;
+    ByteReader peek(request.view());
+    const uint32_t op = peek.le32();
+    peek.skip(4);
+    const uint32_t on = peek.le32();
+    if (peek.ok() && op == static_cast<uint32_t>(dxgk::EscapeOp::SetContextRealtime) && on == 1 &&
+        (call.process().abi() != SyscallAbi::Windows || !windowsabi::caller_privilege_enabled(call.process(), kSeIncreaseBasePriorityPrivilege)))
+      return kStatusPrivilegeNotHeld;
+  }
   // (not cleared: the kernel writes every byte of the reply below reply_bytes, and only those go back - Kernel::escape)
   if (!reply.append_unwritten(size)) return status::kNoMemory;
   uint32_t reply_bytes = 0;

@@ -58,6 +58,8 @@ class IScheduler {
   virtual int32_t entity_priority(uint32_t entity) const = 0;
   virtual void set_entity_weight_priority(uint32_t entity, int32_t priority) = 0;
   virtual int32_t entity_weight_priority(uint32_t entity) const = 0;
+  virtual void set_entity_realtime(uint32_t entity, bool realtime) = 0;
+  virtual bool entity_realtime(uint32_t entity) const = 0;
   virtual void set_entity_ready(uint32_t entity, bool ready, uint64_t now_ns) = 0;
   [[nodiscard]] virtual uint32_t pick(uint64_t now_ns, bool urgent = false) = 0;
   virtual void charge(uint32_t entity, uint64_t cost_ns, uint64_t now_ns) = 0;
@@ -128,6 +130,14 @@ class Scheduler final : public IScheduler {
   int32_t entity_weight_priority(uint32_t entity) const override {
     Guard g(lock_);
     return queue_.entity_weight_priority(entity);
+  }
+  void set_entity_realtime(uint32_t entity, bool realtime) override {
+    Guard g(lock_);
+    queue_.set_entity_realtime(entity, realtime);
+  }
+  bool entity_realtime(uint32_t entity) const override {
+    Guard g(lock_);
+    return queue_.entity_realtime(entity);
   }
   void set_entity_ready(uint32_t entity, bool ready, uint64_t now_ns) override {
     Guard g(lock_);

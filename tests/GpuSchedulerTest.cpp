@@ -430,6 +430,49 @@ void test_weight_priorities() {
   CHECK(near(ratio(time_of(m, 1), time_of(m, 2)), 2.125, 0.03));
 }
 
+// A realtime entity: its work goes before every other client's and before its own client's other work, the others still get their turns by the wait bound,
+// and without it the client is what its class says.
+void test_realtime_entities() {
+  TestAllocator a;
+  FairQueue q(a);
+  Config config;
+  q.configure(config, nullptr);
+  Load load(q);
+  const uint32_t plain = load.add(1, 2 * kMs), realtime = load.add(2, 2 * kMs), sibling = load.add(2, 2 * kMs), high = load.add(3, 2 * kMs);
+  CHECK(q.set_client_class(3, PriorityClass::High, 0));
+  q.set_entity_priority(sibling, 7);   // (the realtime one goes first all the same)
+  q.set_entity_realtime(realtime, true);
+  q.set_entity_realtime(realtime, true);
+  CHECK(q.entity_realtime(realtime) && !q.entity_realtime(sibling) && !q.entity_realtime(999));
+  load.run(10'000 * kMs);
+  // (the realtime entity nearly all of it; clients 1 and 3 by their bounds, every 200 and 50 ms; the sibling never: its client is served for the realtime one)
+  CHECK(load.pieces[1] > 4600 && load.pieces[2] == 0);
+  CHECK(load.pieces[0] >= 45 && load.pieces[0] <= 55 && load.pieces[3] >= 180 && load.pieces[3] <= 210);
+  // The realtime entity has nothing to do: its client is a Normal one again, and shares by weight (1 : 1 with client 1, 1 : 4 with the High one).
+  q.set_entity_ready(realtime, false, load.now);
+  const uint64_t p0 = load.pieces[0], p2 = load.pieces[2], p3 = load.pieces[3];
+  load.run(22'000 * kMs);
+  CHECK(near(ratio(load.pieces[2] - p2, load.pieces[0] - p0), 1.0, 0.05) && near(ratio(load.pieces[3] - p3, load.pieces[0] - p0), 4.0, 0.05));
+  // Back, then no longer realtime while it has work: an ordinary entity of its client.
+  q.set_entity_ready(realtime, true, load.now);
+  const uint64_t p1 = load.pieces[1];
+  load.run(22'100 * kMs);
+  CHECK(load.pieces[1] - p1 >= 45);
+  q.set_entity_realtime(realtime, false);
+  const uint64_t q0 = load.pieces[0], q1 = load.pieces[1], q2 = load.pieces[2];
+  load.run(34'000 * kMs);
+  // (the sibling's priority 7 puts it before the other in their client)
+  CHECK(load.pieces[1] == q1 && near(ratio(load.pieces[2] - q2, load.pieces[0] - q0), 1.0, 0.05));
+  // Removed while realtime and ready: the client's count goes with it.
+  q.set_entity_realtime(realtime, true);
+  q.remove_entity(realtime, load.now);
+  q.set_entity_ready(sibling, false, load.now);
+  const uint64_t r0 = load.pieces[0], r3 = load.pieces[3];
+  load.run(36'000 * kMs);
+  CHECK(near(ratio(load.pieces[3] - r3, load.pieces[0] - r0), 4.0, 0.05));
+  (void)plain, (void)high;
+}
+
 void test_entity_priorities() {
   TestAllocator a;
   FairQueue q(a);
@@ -988,6 +1031,7 @@ int main() {
   test_idle_grace();
   test_bound_and_wakers();
   test_weight_priorities();
+  test_realtime_entities();
   test_entity_priorities();
   test_records();
   test_model();

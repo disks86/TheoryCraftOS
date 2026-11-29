@@ -28,6 +28,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "Process/LinuxProcess.hpp"
 #include "Emulation/GuestCpu.hpp"
 #include "Process/Objects.hpp"
 #include "Process/Process.hpp"
@@ -179,7 +180,27 @@ int main(int argc, char** argv) {
     printf("usage: LinuxForkTest <forktest.elf> <its output on Linux> {<signaltest.elf> <its output on Linux>}...\n");
     return 2;
   }
-  test_program(argv[1], argv[2], 15, "fork ok\n");
+  // (forktest raises its nice value to 12 and forks: the class of the process's GPU work follows - BelowNormal 1 -, and the child is reported with its
+  // parent's when it is made: docs/GpuScheduling.md)
+  static uint64_t class_pids[16];
+  static uint32_t class_values[16], class_calls;
+  process::linuxabi::set_gpu_class_hook([](uint64_t pid, uint8_t priority_class) {
+    if (class_calls < 16) class_pids[class_calls] = pid, class_values[class_calls] = priority_class;
+    ++class_calls;
+  });
+  test_program(argv[1], argv[2], 16, "fork ok\n");
+  process::linuxabi::set_gpu_class_hook(nullptr);
+  // (each of the three whole runs: the parent at setpriority, the parent again at sched_setscheduler, then the child - another process - when it is forked;
+  // the run that is stopped early may add some)
+  bool told = class_calls >= 9;
+  for (uint32_t run = 0; told && run < 3; ++run) {
+    const uint32_t i = run * 3;
+    told = class_values[i] == 1 && class_values[i + 1] == 1 && class_values[i + 2] == 1 && class_pids[i] == class_pids[i + 1] && class_pids[i + 2] != class_pids[i];
+  }
+  if (!told) {
+    printf("FAILED: the GPU class of the niced program and its child (%u calls)\n", class_calls);
+    ++g_failed;
+  }
   for (int i = 3; i + 1 < argc; i += 2) test_program(argv[i], argv[i + 1], 8, "signals ok\n");      // (the x86-64 build, then the AArch64 and RISC-V ones)
   if (g_failed) {
     printf("LinuxForkTest: %d FAILED\n", g_failed);

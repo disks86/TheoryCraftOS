@@ -23,6 +23,7 @@
 # kernel decides); GPU=virgl leaves Venus off the device (virglrenderer: the host's OpenGL).
 # Passes if the program's checks all pass, it says the device it drew on was not the CPU renderer (GPU=venus or virgl), and the autorun sees it end with exit code 0.
 # Uses its own build folder (build-d3d12-qemu) so the normal build keeps no autorun.
+# ELEVATED=ON runs the program with an administrator's token (gpuschedtest: a GLOBAL_REALTIME queue needs its SeIncreaseBasePriorityPrivilege).
 # Usage: [ARGS="..."] tests/d3d12_qemu.sh [program]      (default d3d12test; the source is tests/windows/<program>.c; d3d11test, d3d9test and d3d8test run Direct3D 11, 9 and 8 there, ddrawtest DirectDraw, d3dimtest Direct3D 1-7
 # too; ARGS="processes" d3dsharetest shares resources and fences with a second process it starts; opengltest runs opengl32.dll's checks)
 set -euo pipefail
@@ -45,7 +46,7 @@ PY
 x86_64-w64-mingw32-dlltool -d src/Windows/d3d8/d3d8.def -l "$work/libd3d8.a"
 x86_64-w64-mingw32-gcc -O1 -Wall -Wextra -Wno-unused-parameter -Wno-unused-const-variable -I "$work" -L "$work" -o "$work/$program.exe" "tests/windows/$program.c" -ld3d10 -ld3d11 -ld3d9 -ld3d8 -lddraw -ldxgi -ld3d12 -luuid -ldxguid -luser32 -lopengl32 -lgdi32
 if [ "$gpu" = venus ]; then backend=${GPU_BACKEND:-VENUS}; else backend=${GPU_BACKEND:-AUTO}; fi
-cmake -S . -B "$build" -G Ninja "-DTCOS_AUTORUN=/Windows/$program.exe" "-DTCOS_AUTORUN_ARGUMENTS=${ARGS:-}" -DTCOS_AUTORUN_ELEVATED=OFF "-DTCOS_TRACE_SERVICE_FAILURES=${TRACE:-OFF}" \
+cmake -S . -B "$build" -G Ninja "-DTCOS_AUTORUN=/Windows/$program.exe" "-DTCOS_AUTORUN_ARGUMENTS=${ARGS:-}" "-DTCOS_AUTORUN_ELEVATED=${ELEVATED:-OFF}" "-DTCOS_TRACE_SERVICE_FAILURES=${TRACE:-OFF}" \
   "-DTCOS_GPU_BACKEND=$backend" >/dev/null
 cmake --build "$build" -j "${JOBS:-8}" >"$work/build.log" 2>&1 || { tail -30 "$work/build.log"; exit 1; }
 cmake --build "$build" --target vars >/dev/null

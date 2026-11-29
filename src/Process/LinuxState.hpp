@@ -85,6 +85,7 @@ struct LinuxProcessState {
   // --- scheduling and the odds and ends of prctl
   int32_t nice = 0;
   uint32_t policy = 0, realtime_priority = 0;
+  bool reset_on_fork = false;      // SCHED_RESET_ON_FORK / SCHED_FLAG_RESET_ON_FORK: a child made by fork() does not get a realtime policy or a negative nice value
   char name[16] = {};      // PR_SET_NAME (not NUL-terminated when it is 16 long)
   bool name_set = false;
   uint32_t dumpable = 1, parent_death_signal = 0, keep_capabilities = 0, no_new_privileges = 0, child_subreaper = 0, thp_disable = 0;

@@ -280,6 +280,9 @@ class Adapter::StreamRunner {
     uint32_t commands = resume_commands_;
     if (!in.seek(resume_position_)) return kBad;   // (where the last slice stopped; the start otherwise)
     while (!in.at_end()) {
+      if (replaying_ && in.position() >= replay_until_) replaying_ = false;   // (the pass is as it was when it was split: on with its next command)
+      const uint64_t packet_position = in.position();
+      const ReplayCursors cursors_before = {replay_cursor_, replay_decoder_cursor_, replay_signature_cursor_, replay_heap_cursor_};
       command_index_ = commands;
       const uint32_t header = in.le32();
       const uint32_t words = header >> 16;
@@ -288,12 +291,30 @@ class Adapter::StreamRunner {
       if (!in.ok()) return kBad;
       ByteReader p(body);
       const Op op = static_cast<Op>(header & 0xFFFF);
-      const NtStatus s = packet(op, p);
+      // (a pass being opened again after a split: what it drew and counted before the split is done - only its state goes to the device again)
+      const NtStatus s = replaying_ && done_once(op) ? status::kSuccess : packet(op, p);
       if (s != status::kSuccess) {
         if (g_stream_trace) g_stream_trace(header & 0xFFFF, s, commands, refused_line_);
         return s;
       }
       ++commands;
+      if (exec_ && !replaying_) {
+        if (op == Op::BeginPass) {
+          pass_position_ = packet_position, pass_commands_ = commands - 1, pass_cursors_ = cursors_before;
+          pass_splittable_ = true;
+        } else if (in_pass_ && !done_once(op) && !pass_state(op)) {
+          pass_splittable_ = false;   // (a command whose effect on the device a second run would not simply repeat: this pass runs in one piece)
+        }
+        // After a draw of a pass, with more to come, the slice over: the pass is split here (split_pass).
+        if (in_pass_ && pass_splittable_ && draws(op) && !compute_ && !in.at_end() && adapter_.slice_over()) {
+          const NtStatus f = split_pass(in.position());
+          if (f != status::kSuccess) {
+            if (g_stream_trace) g_stream_trace(0xFFFD, f, commands, refused_line_);
+            return f;
+          }
+          return status::kSuccess;
+        }
+      }
       // Right after a pass, with more of the stream to come: the place where it can let others in. What was recorded runs on the device (as before the CPU
       // reads an allocation in the middle of a stream), and the walk goes on from here in the next slice. Only where the command buffer holds nothing the
       // next one would miss: what a pass draws with is bound inside it, but what compute work is set up with (its pipeline's buffers, images and constants)
@@ -318,6 +339,57 @@ class Adapter::StreamRunner {
     final_flush_ = false;
     if (s != status::kSuccess && g_stream_trace) g_stream_trace(0xFFFF, s, commands, refused_line_);   // (the run of the commands failed at the end)
     return s;
+  }
+
+  // --- Splitting a pass. A pass that draws for longer than a slice stops after one of its draws when others are waiting: the device's pass is ended, what
+  // was recorded runs, and the stream stops there. When it goes on, the walk starts again at the pass's BeginPass: the pass is opened without its clears (its
+  // targets hold what was drawn), the commands that set its state - pipeline, buffers, textures, viewport, constants, root arguments - run again and put the
+  // new command buffer where the old one was, and the draws and queries already done are passed over, up to the place of the split. Only a pass made of such
+  // commands and draws is split (pass_splittable_); one that binds unordered-access views or stream output, say, runs in one piece.
+  struct ReplayCursors {
+    uint64_t pipelines = 0, decoders = 0, signatures = 0, heaps = 0;
+  };
+  static bool draws(Op op) { return op == Op::Draw || op == Op::DrawIndexed || op == Op::DrawInstanced || op == Op::DrawIndexedInstanced; }
+  // (what a pass did once and does not do again when it is opened again)
+  static bool done_once(Op op) { return draws(op) || op == Op::BeginQuery || op == Op::EndQuery; }
+  // (what only sets state the next draw reads: running it again leaves the stream and the device as they were)
+  static bool pass_state(Op op) {
+    switch (op) {
+      case Op::BindPipeline:
+      case Op::BindVertexBuffer:
+      case Op::BindIndexBuffer:
+      case Op::PushConstants:
+      case Op::BindTexture:
+      case Op::SetViewport:
+      case Op::SetScissor:
+      case Op::SetTopology:
+      case Op::SetRootSignature:
+      case Op::SetDescriptorHeaps:
+      case Op::SetRootConstants:
+      case Op::SetRootDescriptor:
+      case Op::SetRootTable:
+      case Op::SetDepthBounds:
+      case Op::SetSamplePositions:
+      case Op::SetViewInstance:
+      case Op::SetShadingRate: return true;
+      default: return false;
+    }
+  }
+  NtStatus split_pass(uint64_t position) {
+    in_pass_ = false;
+    cb_->end_render_pass();
+    NtStatus s = write_back_targets();
+    if (s == status::kSuccess) s = write_back_images();
+    if (s == status::kSuccess) s = flush_keeping_state();
+    if (s != status::kSuccess) return s;
+    resume_position_ = pass_position_;
+    resume_commands_ = pass_commands_;
+    replay_cursor_ = pass_cursors_.pipelines, replay_decoder_cursor_ = pass_cursors_.decoders;
+    replay_signature_cursor_ = pass_cursors_.signatures, replay_heap_cursor_ = pass_cursors_.heaps;
+    replay_until_ = position;
+    replaying_ = true;
+    paused_ = true;
+    return status::kSuccess;
   }
 
   // The device command buffer being recorded (made when the first command needs it).
@@ -775,11 +847,12 @@ class Adapter::StreamRunner {
     graphics::RenderPassBegin pass;
     pass.color = color->image();
     pass.depth = depth ? depth->image() : nullptr;
-    pass.clear_color = (flags & kPassClearColor) != 0;
+    // (a pass opened again after a split - split_pass - keeps what was drawn into its targets)
+    pass.clear_color = !replaying_ && (flags & kPassClearColor) != 0;
     pass.clear_color_value = clear;
-    pass.clear_depth = (flags & kPassClearDepth) != 0;
+    pass.clear_depth = !replaying_ && (flags & kPassClearDepth) != 0;
     pass.clear_depth_value = clear_depth;
-    pass.clear_stencil = (flags & kPassClearStencil) != 0;
+    pass.clear_stencil = !replaying_ && (flags & kPassClearStencil) != 0;
     pass.clear_stencil_value = static_cast<uint8_t>(clear_stencil);
     for (uint32_t n = 0; n < extra_count; ++n) pass.extra_colors[n] = extras[n]->image();
     for (uint32_t n = 0; n <= graphics::kMaxColorTargets; ++n) pass.first_layer[n] = first_layer[n], pass.layer_count[n] = layer_count[n], pass.level[n] = level[n];
@@ -3109,6 +3182,12 @@ class Adapter::StreamRunner {
   bool paused_ = false;                  // (the last walk stopped at a slice's end)
   uint64_t resume_position_ = 0;         // (where in the commands the next slice goes on, and how many commands came before)
   uint32_t resume_commands_ = 0;
+  uint64_t pass_position_ = 0;           // (the pass being run: where its BeginPass is, and what the replay cursors were before it)
+  uint32_t pass_commands_ = 0;
+  ReplayCursors pass_cursors_;
+  bool pass_splittable_ = false;         // (every command of the pass so far sets state or draws: split_pass)
+  bool replaying_ = false;               // (a split pass is being opened again: up to replay_until_ only its state runs)
+  uint64_t replay_until_ = 0;
   IPipelineLookup* lookup_ = nullptr;
   List<SharedPointer<PipelineObject>>* collected_ = nullptr;
   ArrayView<const SharedPointer<PipelineObject>> replay_;
