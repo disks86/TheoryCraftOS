@@ -322,6 +322,41 @@ static void chain_flip(Dev *d, SwapChain *c) {
   d->targets_dirty = 1;
   d->tables_valid = 0;
 }
+/* The picture a window shows on the GPU (chain_present: a window picture) into `pixels`, the back buffer's size: read from the window through GDI, which brings the
+ * picture into the window's own pixels. Nothing when the last Present showed it by copying (`pixels` is that copy). */
+static void chain_pixels_from_window(SwapChain *c) {
+  const UINT w = c->pp.BackBufferWidth, h = c->pp.BackBufferHeight;
+  const HWND window = c->pictured;
+  RECT client;
+  if (!window || !c->pixels || c->pixel_bytes < (SIZE_T)w * h * 4 || !GetClientRect(window, &client) || client.right <= 0 || client.bottom <= 0) return;
+  HDC dc = GetDC(window);
+  if (!dc) return;
+  HDC memory = CreateCompatibleDC(dc);
+  BITMAPINFO info;
+  memset(&info, 0, sizeof info);
+  info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  info.bmiHeader.biWidth = (LONG)w;
+  info.bmiHeader.biHeight = -(LONG)h;      /* (top-down) */
+  info.bmiHeader.biPlanes = 1;
+  info.bmiHeader.biBitCount = 32;
+  info.bmiHeader.biCompression = BI_RGB;
+  void *bits = NULL;
+  HBITMAP bitmap = memory ? CreateDIBSection(memory, &info, DIB_RGB_COLORS, &bits, NULL, 0) : NULL;
+  if (bitmap && bits) {
+    HGDIOBJ old = SelectObject(memory, bitmap);
+    SetStretchBltMode(memory, COLORONCOLOR);
+    if (StretchBlt(memory, 0, 0, (int)w, (int)h, dc, 0, 0, client.right, client.bottom, SRCCOPY)) {
+      GdiFlush();
+      memcpy(c->pixels, bits, (SIZE_T)w * h * 4);
+      c->pictured = NULL;      /* (`pixels` is the picture now) */
+    }
+    SelectObject(memory, old);
+  }
+  if (bitmap) DeleteObject(bitmap);
+  if (memory) DeleteDC(memory);
+  ReleaseDC(window, dc);
+}
+
 /* Shows the first back buffer: `src` of it (NULL: all) into `dst` of the window (NULL: its client area), only the parts the dirty region names (COPY). */
 static HRESULT chain_present(SwapChain *c, const RECT *src, const RECT *dst, HWND override, const RGNDATA *dirty, DWORD flags) {
   Dev *d = c->c.dev;
@@ -346,11 +381,17 @@ static HRESULT chain_present(SwapChain *c, const RECT *src, const RECT *dst, HWN
   if (FAILED(ID3D12CommandQueue_QueryInterface(d->queue, &IID_ITcosPresenter, (void **)&presenter))) return D3DERR_DEVICELOST;
   EnterCriticalSection(&d->lock);
   flush(d);
-  HRESULT hr = presenter->lpVtbl->ReadBackBuffer(presenter, (IUnknown *)c->buffer[0]->res, c->pixels, w * 4);
+  /* (all of the buffer into all of the window's client area: on the GPU where the window can show it so - ITcosPresenter::PresentToWindow, which the desktop
+   * stretches over the client area as StretchDIBits would; a part of the buffer, a part of the window, a dirty region or a gamma ramp go through the pixels) */
+  const int whole = c->pp.Windowed && !src && !dst && !(dirty && c->pp.SwapEffect == D3DSWAPEFFECT_COPY && dirty->rdh.nCount);
+  HRESULT hr = whole ? presenter->lpVtbl->PresentToWindow(presenter, (IUnknown *)c->buffer[0]->res, window) : S_FALSE;
+  const int pictured = hr == S_OK;
+  if (!pictured) hr = presenter->lpVtbl->ReadBackBuffer(presenter, (IUnknown *)c->buffer[0]->res, c->pixels, w * 4);
   if (SUCCEEDED(hr)) chain_flip(d, c);
   LeaveCriticalSection(&d->lock);
   presenter->lpVtbl->Release(presenter);
   if (FAILED(hr)) return D3DERR_DEVICELOST;
+  c->pictured = pictured ? window : NULL;
   /* (a gamma ramp of a full-screen swap chain: the pixels through it) */
   if (!c->pp.Windowed && c->ramp_set)
     for (SIZE_T i = 0; i < (SIZE_T)w * h; ++i) {
@@ -364,7 +405,7 @@ static HRESULT chain_present(SwapChain *c, const RECT *src, const RECT *dst, HWN
   if (!window || !GetClientRect(window, &t)) SetRect(&t, 0, 0, (int)w, (int)h);
   if (!c->pp.Windowed) SetRect(&t, 0, 0, (int)c->mode.Width, (int)c->mode.Height);
   else if (dst) t = *dst;
-  HDC dc = window ? GetDC(window) : NULL;
+  HDC dc = window && !pictured ? GetDC(window) : NULL;
   if (dc) {
     HRGN clip = NULL;
     if (dirty && c->pp.Windowed && c->pp.SwapEffect == D3DSWAPEFFECT_COPY && dirty->rdh.nCount) {
@@ -456,7 +497,8 @@ static HRESULT chain_front_buffer(SwapChain *c, Surface *s) {
   /* (the picture this swap chain showed last is put where its window is: the compositor may not have drawn it yet when this is asked right after Present) */
   if (!captured) memset(out, 0, (SIZE_T)w * h * 4);
   {
-    if (c->pixels && c->presents && (!captured || (c->pp.Windowed && c->window && IsWindowVisible(c->window) && !IsIconic(c->window)))) {
+    chain_pixels_from_window(c);      /* (a picture shown on the GPU: its pixels) */
+    if (c->pixels && c->presents && !c->pictured && (!captured || (c->pp.Windowed && c->window && IsWindowVisible(c->window) && !IsIconic(c->window)))) {
       POINT corner = {0, 0};
       if (c->pp.Windowed && c->window) ClientToScreen(c->window, &corner);
       for (UINT y = 0; y < c->pp.BackBufferHeight; ++y) {

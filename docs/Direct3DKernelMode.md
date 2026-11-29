@@ -140,7 +140,10 @@ Two things under it were needed for this to be faster and not only different:
   another caller left running, and `ScheduledDevice` lets it past the scheduler's gate (`IGraphicsDevice::presents_alongside`), so the programs go on submitting while
   a frame is on its way to the display.
 
-Not done: Direct3D 9's swap chains (`d3d9/swapchain.inc`) still present by copying, as do DirectDraw and OpenGL; the virgl device has no `copy_image` and no
+Direct3D 9's swap chains (`d3d9/swapchain.inc`) present this way too when all of the back buffer goes to all of the window's client area (a part of either, a
+dirty region or a gamma ramp go through the pixels); `GetFrontBufferData` then reads the picture from the window through GDI.
+
+Not done: DirectDraw and OpenGL still present by copying; the virgl device has no `copy_image` and no
 present of its own; the desktop's frame is still read back whole to reach the display (no scan-out from the host's image, no damage rectangle).
 
 ## Direct3D 10 and 11

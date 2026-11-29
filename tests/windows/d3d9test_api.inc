@@ -322,6 +322,17 @@ static void test_front_buffer_gamma_cursor(void) {
     check((p & 0xFFFFFF) == 0x4080C0 && (p >> 24) == 0xFF, "... the picture shown is where the window is");
     IDirect3DSurface9_Release(front);
   }
+  /* What was presented is what GDI reads from the window (on this system the window may be showing the frame from the GPU), also the frame after it. */
+  {
+    HDC dc = GetDC(g_window);
+    check(dc != NULL && GetPixel(dc, 8, 8) == RGB(0x40, 0x80, 0xC0), "... and GDI reads it from the window");
+    if (dc) ReleaseDC(g_window, dc);
+    clear(0xFF20C040);
+    IDirect3DDevice9_Present(g_device, NULL, NULL, NULL, NULL);
+    dc = GetDC(g_window);
+    check(dc != NULL && GetPixel(dc, 8, 8) == RGB(0x20, 0xC0, 0x40), "... and the next Present in its turn");
+    if (dc) ReleaseDC(g_window, dc);
+  }
   IDirect3DSurface9 *small = NULL;
   IDirect3DDevice9_CreateOffscreenPlainSurface(g_device, 8, 8, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &small, NULL);
   check(small && IDirect3DDevice9_GetFrontBufferData(g_device, 0, small) == D3DERR_INVALIDCALL, "... not into one of another size");

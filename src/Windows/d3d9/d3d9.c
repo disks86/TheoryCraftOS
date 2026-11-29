@@ -357,6 +357,7 @@ struct SwapChain {
   D3DDISPLAYMODEEX mode;         /* the display mode it has (full screen) or the desktop's */
   BYTE *pixels;                  /* (Present: the picture read back, kept for the next) */
   SIZE_T pixel_bytes;
+  HWND pictured;                 /* the window the last Present showed the picture in on the GPU (a window picture): `pixels` is then read from it when asked for */
 };
 
 #define QUERY_SLOTS 256u
