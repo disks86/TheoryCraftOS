@@ -17,6 +17,7 @@
  */
 #include "Process/Win32k/Win32kUserMisc.hpp"
 #include "Process/Win32k/Win32kGdi.hpp"
+#include "Process/Win32k/Win32kWindowPictures.hpp"
 #include "Graphics/DeviceScale.hpp"
 #include <new>
 #include "Process/AddressSpace.hpp"
@@ -40,6 +41,7 @@ constexpr ColorRef kDesktopColor = make_rgb(58, 110, 165);
 // The backing store of a top-level window the desktop composites (not in the handle table: a program cannot select it).
 struct WindowSurface {
   uint32_t id = 0, window = 0;
+  bool pictured = false;      // (a window picture lies over it: set_window_surface_pictured)
   UniquePointer<Bitmap> bitmap;
 };
 
@@ -532,9 +534,19 @@ ArrayView<uint32_t> window_surface_pixels(uint32_t id, uint32_t* width, uint32_t
   return bytes.cast<uint32_t>();
 }
 
+// (what a DC of the window draws on and reads: with a picture over it, the picture first goes into it)
 Bitmap* window_surface_bitmap(uint32_t id) {
   WindowSurface* s = find_surface(id);
+  if (s && s->pictured) {
+    s->pictured = false;
+    pictures::materialize_locked(s->window);
+    s = find_surface(id);
+  }
   return s ? s->bitmap.get() : nullptr;
+}
+
+void set_window_surface_pictured(uint32_t id, bool pictured) {
+  if (WindowSurface* s = find_surface(id)) s->pictured = pictured;
 }
 
 void set_window_surface_sink(IWindowSurfaceSink* sink) { g_window_sink = sink; }

@@ -79,8 +79,11 @@ VenusDevice::~VenusDevice() {
     if (p) vk().DestroyQueryPool(device(), p, nullptr);
   free_memory(&so_counters_);
   free_memory(&staging_);
+  free_memory(&present_staging_);
   free_memory(&constants_);
   if (fence_) vk().DestroyFence(device(), fence_, nullptr);
+  if (present_fence_) vk().DestroyFence(device(), present_fence_, nullptr);
+  if (present_pool_) vk().DestroyCommandPool(device(), present_pool_, nullptr);
   if (pool_) vk().DestroyCommandPool(device(), pool_, nullptr);
   ctx_.close();
 }
@@ -108,6 +111,19 @@ bool VenusDevice::initialize() {
     return false;
   }
   once_ = buffers[0], main_ = buffers[1];
+  // (present()'s own pool, command buffer and fence: a command pool is one thread's at a time, and the display's frames are read back while others record)
+  if (vk().CreateCommandPool(device(), &pci, nullptr, &present_pool_) == VK_SUCCESS) {
+    VkCommandBufferAllocateInfo pai = cai;
+    pai.commandPool = present_pool_;
+    pai.commandBufferCount = 1;
+    if (vk().AllocateCommandBuffers(device(), &pai, &present_cb_) != VK_SUCCESS || vk().CreateFence(device(), &fci, nullptr, &present_fence_) != VK_SUCCESS) {
+      if (present_fence_) vk().DestroyFence(device(), present_fence_, nullptr);
+      vk().DestroyCommandPool(device(), present_pool_, nullptr);
+      present_fence_ = nullptr, present_cb_ = nullptr, present_pool_ = nullptr;
+    }
+  } else {
+    present_pool_ = nullptr;
+  }
   const VkPhysicalDeviceLimits& l = ctx_.properties().limits;
   uniform_alignment_ = static_cast<uint32_t>(l.minUniformBufferOffsetAlignment > 16 ? l.minUniformBufferOffsetAlignment : 16);
   max_image_dimension_ = l.maxImageDimension2D < 16384 ? l.maxImageDimension2D : 16384;
@@ -1488,10 +1504,69 @@ VkImageView VenusImage::target_view(uint32_t level, uint32_t first_layer, uint32
 // ---- presentation ----------------------------------------------------------------------------------------------------------------------------------
 // The image's pixels go to the virtio-gpu's 2D screen (the display driver's own: monitors, layouts, the console's comeback all work as they do for every 2D
 // present). One copy through guest memory per frame.
+// The frame read back without the queue being kept: the copy is recorded into present()'s own command buffer and submitted behind whatever is on the queue
+// (what drew the image was submitted before), and the wait for it holds only the lock of the presents - the other callers go on submitting meanwhile, and a
+// submit one of them left running is not waited for here.
+bool VenusDevice::present_alongside(VenusImage& v) {
+  const Extent2D e = v.extent();
+  const uint64_t count = uint64_t{e.width} * e.height;
+  kernel::ScopedMutex one(present_lock_);
+  if (present_staging_.size < count * 4) {
+    VenusMemory fresh;
+    queue_lock_.lock();   // (the device's memory window is its callers' in turn)
+    const bool made = make_memory(count * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &fresh);
+    if (made) {
+      free_memory(&present_staging_);
+      present_staging_ = fresh;
+    }
+    queue_lock_.unlock();
+    if (!made) return false;
+  }
+  const VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+  if (vk().BeginCommandBuffer(present_cb_, &bi) != VK_SUCCESS) return false;
+  VkBufferImageCopy region{};
+  region.bufferRowLength = e.width;
+  region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.imageExtent = {e.width, e.height, 1};
+  VkMemoryBarrier2 before = vk_struct<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+  before.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, before.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+  before.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, before.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+  VkDependencyInfo di = vk_struct<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+  di.memoryBarrierCount = 1, di.pMemoryBarriers = &before;
+  vk().CmdPipelineBarrier2(present_cb_, &di);
+  vk().CmdCopyImageToBuffer(present_cb_, v.image(), VK_IMAGE_LAYOUT_GENERAL, present_staging_.buffer, 1, &region);
+  // (what the copy wrote reaches the host's view before the fence: the CPU reads it after)
+  VkMemoryBarrier2 after = vk_struct<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+  after.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, after.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+  after.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+  after.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT;
+  di.pMemoryBarriers = &after;
+  vk().CmdPipelineBarrier2(present_cb_, &di);
+  bool ok = vk().EndCommandBuffer(present_cb_) == VK_SUCCESS;
+  if (ok) {
+    VkSubmitInfo si = vk_struct<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+    si.commandBufferCount = 1, si.pCommandBuffers = &present_cb_;
+    queue_lock_.lock();   // (the queue is one caller's at a time; a submit left running is not waited for: the host runs this one after it)
+    ok = vk().QueueSubmit(ctx_.queue(), 1, &si, present_fence_) == VK_SUCCESS;
+    queue_lock_.unlock();
+    if (ok) ok = wait_fence(present_fence_);
+  }
+  vk().ResetCommandBuffer(present_cb_, 0);
+  if (!ok) return false;
+  ArrayView<uint32_t> words;   // (B8G8R8A8 rows are 0xAARRGGBB words)
+  if (!ByteView(present_staging_.map, count * 4).try_cast<uint32_t>(&words)) return false;
+  if (v.swaps_rb())
+    for (uint32_t& w : words) w = (w & 0xFF00FF00u) | ((w & 0xFF) << 16) | ((w >> 16) & 0xFF);
+  screen_.blit(0, 0, e.width < screen_.width() ? e.width : screen_.width(), e.height < screen_.height() ? e.height : screen_.height(), words.data(), e.width);
+  screen_.present();
+  return true;
+}
+
 bool VenusDevice::present(IImage* image) {
   if (!image) return false;
   VenusImage* v = static_cast<VenusImage*>(image);
   if (!(v->desc().usage & kImagePresent)) return false;
+  if (present_cb_) return present_alongside(*v);
   const Extent2D e = v->extent();
   const uint64_t count = uint64_t{e.width} * e.height;
   kernel::ScopedMutex staged(staging_lock_);   // (the frame goes through the staging buffer, which image transfers on other threads use too)

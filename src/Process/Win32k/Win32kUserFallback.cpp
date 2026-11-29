@@ -61,6 +61,7 @@ TCOS_WEAK void destroy_window_surface(uint32_t surface) { (void)surface; }
 TCOS_WEAK bool window_surface_size(uint32_t surface, uint32_t* width, uint32_t* height) { (void)surface; (void)width; (void)height; return false; }
 TCOS_WEAK ByteView window_surface_bytes(uint32_t surface, uint32_t* width, uint32_t* height) { (void)surface; (void)width; (void)height; return ByteView(); }
 TCOS_WEAK void window_surface_damaged(uint32_t surface, const Rect& dirty) { (void)surface; (void)dirty; }
+TCOS_WEAK void set_window_surface_pictured(uint32_t surface, bool pictured) { (void)surface; (void)pictured; }
 TCOS_WEAK bool is_dc(uint32_t handle) {
   for (const FallbackDc& d : g_dcs) if (d.used && d.handle == handle) return true;
   return false;

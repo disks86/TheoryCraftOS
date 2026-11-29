@@ -252,7 +252,10 @@ class Kernel {
   NtStatus import_sync(ProcessId pid, Handle device, const ExportedSync& exported, Handle* sync);
   NtStatus read_export(ExportedAllocation& exported, LockResult* out);
   NtStatus end_read_export(ExportedAllocation& exported);
-  NtStatus acquire_export_image(ExportedAllocation& exported, AcquiredImage* out);
+  // (`wait` false: the work queued on the image is not run first, and the image is lent as the GPU has it now - the picture a program keeps drawing a
+  // window's frames into, each drawn whole by one piece of queued work: what is sampled is the last frame that ran. kGraphicsAllocationBusy when the image is
+  // not on the device yet.)
+  NtStatus acquire_export_image(ExportedAllocation& exported, AcquiredImage* out, bool wait = true);
   NtStatus release_export_image(ExportedAllocation& exported);
   // The CPU's view of one subresource (a mip level; 0 for a buffer). The view is the allocation's system-memory backing and stays valid until unlock().
   NtStatus lock(ProcessId pid, Handle allocation, uint32_t flags, uint32_t subresource, LockResult* out);

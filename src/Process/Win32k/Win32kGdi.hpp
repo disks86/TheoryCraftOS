@@ -72,6 +72,9 @@ bool copy_to_layered_surface(Call& c, uint32_t source_handle, int32_t sx, int32_
                              uint8_t constant, bool keyed = false, uint32_t key = 0);
 // The surface's bytes (B, G, R, X; rows width * 4 bytes apart), for writing them.
 ByteView window_surface_bytes(uint32_t surface, uint32_t* width, uint32_t* height);
+// A window picture lies over the surface (Win32kWindowPictures.hpp): before a DC draws on the surface or reads it, the picture is brought into it
+// (pictures::materialize_locked) and the mark goes.
+void set_window_surface_pictured(uint32_t surface, bool pictured);
 class IWindowSurfaceSink {
  public:
   virtual void surface_changed(uint32_t window, const Rect& dirty) = 0;

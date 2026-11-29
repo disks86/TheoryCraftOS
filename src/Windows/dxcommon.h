@@ -145,6 +145,8 @@ __declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDIUnlock(void *);
 #define D3DKMTUnlock NtGdiDdDDIUnlock
 __declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDIRender(void *);
 #define D3DKMTRender NtGdiDdDDIRender
+__declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDIPresent(void *);
+#define D3DKMTPresent NtGdiDdDDIPresent
 __declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDIEscape(void *);
 #define D3DKMTEscape NtGdiDdDDIEscape
 __declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDICreateSynchronizationObject2(void *);
@@ -211,6 +213,7 @@ NTSTATUS WINAPI D3DKMTDestroyAllocation(void *);
 NTSTATUS WINAPI D3DKMTLock(void *);
 NTSTATUS WINAPI D3DKMTUnlock(void *);
 NTSTATUS WINAPI D3DKMTRender(void *);
+NTSTATUS WINAPI D3DKMTPresent(void *);
 NTSTATUS WINAPI D3DKMTEscape(void *);
 NTSTATUS WINAPI D3DKMTCreateSynchronizationObject2(void *);
 NTSTATUS WINAPI D3DKMTDestroySynchronizationObject(void *);
@@ -384,6 +387,19 @@ static NTSTATUS kmt_render(const KmtContext *context, UINT bytes, UINT allocatio
   KPUT32(block, 8, bytes);
   KPUT32(block, 12, allocations);
   return D3DKMTRender(block);
+}
+
+/* A window picture (src/Process/Win32k/Win32kWindowPictures.hpp): window `window` shows the image `source` over its client area from now on, where it is on the GPU;
+ * `fence` (0: none) is a fence the context's queue raises each time a new frame has been drawn into it. STATUS_NOT_SUPPORTED when the window or the image cannot be
+ * shown that way. */
+static NTSTATUS kmt_present_picture(const KmtContext *context, UINT64 window, UINT source, UINT fence) {
+  BYTE block[160] __attribute__((aligned(16))) = {0};
+  KPUT32(block, 0, context->handle);
+  KPUT64(block, 8, window);
+  KPUT32(block, 20, source);
+  KPUT32(block, 24, fence);
+  KPUT32(block, 88, 4u | (1u << 30));      /* (Flip, and win32k's kPresentTcosPicture) */
+  return D3DKMTPresent(block);
 }
 
 /* The private driver data of an allocation (src/Process/Win32k/Dxg/DxgLayouts.hpp AllocWord) */

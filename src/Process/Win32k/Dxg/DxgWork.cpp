@@ -211,6 +211,9 @@ uint32_t render(Session& s, Call& call, uint64_t arg) {
 // --- Present ---------------------------------------------------------------------------------------------------------------------------------------------------------
 
 constexpr uint32_t kPresentBlt = 1u << 0, kPresentColorFill = 1u << 1, kPresentFlip = 1u << 2, kPresentDstRectValid = 1u << 6, kPresentSrcRectValid = 1u << 7;
+// (this system's own: a flip into a window that goes on showing the source where it is - a window picture, Win32kWindowPictures.hpp -; hDestination is then the
+// fence the program's queue raises after each frame's copy into the source, or 0)
+constexpr uint32_t kPresentTcosPicture = 1u << 30;
 
 // A flip into a window that is one of the desktop's (win32k redirects it): the back buffer goes into the window's surface (one copy, at the client area) instead of onto
 // the display, and the desktop composites it like any window. Locks in the order the process exit hook takes them (the system lock, the session's, then the kernel's
@@ -245,6 +248,12 @@ uint32_t present(Session& s, Call& call, uint64_t arg) {
   const bool blt = (flags & kPresentBlt) != 0, flip = (flags & kPresentFlip) != 0;
   if (blt == flip) return kStatusInvalidParameter;      // exactly one of the two
   const uint64_t window = b.u64(8);
+  if (flags & kPresentTcosPicture) {
+    if (!flip || window == 0 || window > 0xFFFFFFFFu) return kStatusInvalidParameter;
+    user_misc::SystemLock system;
+    Locked g(s);
+    return pictures::present_locked(s.kernel(), s.pid(), source, destination, static_cast<uint32_t>(window));
+  }
   if (flip && window != 0 && window <= 0xFFFFFFFFu) {
     bool handled = false;
     const uint32_t st = present_to_window(s, source, static_cast<uint32_t>(window), &handled);

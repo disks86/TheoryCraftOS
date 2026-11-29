@@ -317,3 +317,11 @@ inline void add(WindowsSyscallNumber number) {
 inline uint32_t load_failure(uint64_t address) { return address == 0 ? kStatusInvalidParameter : kStatusAccessViolation; }
 
 }  // namespace process::win32k::dxg
+
+namespace process::win32k::pictures {
+// A program presented into window `window` by having its queue copy the frame into the image `source` (an allocation of its own that the desktop can sample:
+// a shared 2D render target of an 8-bit colour format) and raise `fence` (0: none) once the copy has run: the window shows that image from now on
+// (Win32kWindowPictures.hpp). With the system lock, then the session's. kStatusNotSupported when the window or the image cannot be shown that way - the program
+// then presents by copying the pixels.
+uint32_t present_locked(dxgk::Kernel& kernel, uint64_t pid, dxgk::Handle source, dxgk::Handle fence, uint32_t window);
+}  // namespace process::win32k::pictures

@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "Process/AddressSpace.hpp"
+#include "Process/Win32k/Win32kWindowPictures.hpp"
 #include "Process/Win32k/Dxg/DxgInternal.hpp"
 
 // The shared parts of the Direct3D services: the registry of processes and global shares, the Session of one call, the helpers that reach the caller's memory, the polling wait
@@ -209,6 +210,7 @@ Session::Session(Call& call) : pid_(call.pid()) {
 }
 
 void process_exited(uint64_t pid) {
+  pictures::process_exited_locked(pid);      // (the exit hooks run with the system lock; before the kernel closes the process: the pictures hold exports of its images)
   SharedPointer<ProcessState> state;
   dxgk::Kernel* kernel = nullptr;
   {

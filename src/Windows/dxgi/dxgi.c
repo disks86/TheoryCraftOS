@@ -863,6 +863,9 @@ static HRESULT STDMETHODCALLTYPE sc_GetBuffer(SwapChain *This, UINT index, REFII
 
 /* Puts the pixels of the buffer in the window. */
 static HRESULT show(SwapChain *s, IUnknown *buffer) {
+  /* (on the GPU where the runtime and the window can: the window shows an image the runtime's queue copies the buffer into - ITcosPresenter::PresentToWindow -;
+   * otherwise the buffer is read back and its pixels are drawn into the window) */
+  if (s->kind == SC_PRESENTER && s->window && s->presenter->lpVtbl->PresentToWindow(s->presenter, buffer, s->window) == S_OK) return S_OK;
   const SIZE_T bytes = (SIZE_T)s->desc.Width * s->desc.Height * 4;
   if (s->pixels_size < bytes) {
     mem_free(s->pixels);

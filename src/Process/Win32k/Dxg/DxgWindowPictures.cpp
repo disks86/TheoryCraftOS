@@ -1,0 +1,224 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+// The window pictures (Win32kWindowPictures.hpp): which image each window of the desktop shows over its client area, and the fence that says a new frame of
+// it has been drawn. One picture for a top-level window - that of the window presented into last, itself or a child. All of it under the system lock; the
+// kernel's lock is taken inside it (the order of a present: system, session, kernel).
+#include <new>
+#include "Graphics/Graphics2D/IRenderer2D.hpp"
+#include "Process/Win32k/Dxg/DxgInternal.hpp"
+#include "Process/Win32k/Win32kGdi.hpp"
+#include "Process/Win32k/Win32kUser.hpp"
+#include "Process/Win32k/Win32kWindowPictures.hpp"
+
+namespace process::win32k::pictures {
+
+namespace {
+
+namespace status = dxgk::status;
+
+struct Picture {
+  uint32_t top = 0;        // the top-level window whose surface it lies over (0: a free entry)
+  uint32_t window = 0;     // the window presented into: its client area is where the picture shows
+  uint32_t surface = 0;    // the top-level's surface, marked pictured
+  uint64_t pid = 0;
+  dxgk::Kernel* kernel = nullptr;
+  dxgk::Handle source = 0, fence_handle = 0;      // (the program's handles: the same ones again need no new export)
+  SharedPointer<dxgk::ExportedAllocation> image;
+  SharedPointer<dxgk::ExportedSync> fence;        // raised by the program's queue after each frame's copy into the image; none: every present is a frame
+  uint64_t reported = 0;                          // the fence's value the desktop was last told of
+  bool fresh = false;                             // presented since the desktop was last told (a picture without a fence, or a new one)
+  bool rgba = false;
+};
+
+constexpr uint32_t kPictures = 64;
+alignas(Picture) unsigned char g_memory[sizeof(Picture) * kPictures];
+bool g_made = false;
+uint64_t g_in_place = 0, g_from_cpu = 0;      // (atomic: counts() is read without the lock)
+
+// The table: made on first use (the kernel runs no constructors of globals). Safe: g_memory is aligned and large enough for kPictures of them, and they are
+// never destroyed (a free entry is a default one).
+ArrayView<Picture> table() {
+  Picture* first = reinterpret_cast<Picture*>(g_memory);
+  if (!g_made) {
+    for (uint32_t i = 0; i < kPictures; ++i) new (&first[i]) Picture();
+    g_made = true;
+  }
+  return ArrayView<Picture>(first, kPictures);
+}
+
+Picture* find(uint32_t top) {
+  if (top == 0) return nullptr;
+  for (Picture& p : table())
+    if (p.top == top) return &p;
+  return nullptr;
+}
+
+void drop(Picture& p) {
+  if (p.surface) gdi::set_window_surface_pictured(p.surface, false);
+  p = Picture();      // (the exports go: with the system lock, not the kernel's)
+}
+
+// The picture's pixels into the window's surface, as a present that copies would have put them there.
+void read_into_surface(Picture& p) {
+  if (!p.image || !p.kernel) return;
+  dxgk::LockResult view;
+  if (p.kernel->read_export(*p.image, &view) != status::kSuccess) return;
+  const dxgk::ExportInfo& info = dxgk::export_info(*p.image);
+  user::present_to_window_locked(p.window, view.data, info.desc.width, info.desc.height, view.pitch, p.rgba);
+  p.kernel->end_read_export(*p.image);
+  __atomic_add_fetch(&g_from_cpu, 1, __ATOMIC_RELAXED);
+}
+
+}  // namespace
+
+uint32_t present_locked(dxgk::Kernel& kernel, uint64_t pid, dxgk::Handle source, dxgk::Handle fence, uint32_t window) {
+  uint32_t top = 0, surface = 0;
+  gdi::Rect client;
+  if (!user::window_picture_place_locked(window, &top, &surface, &client)) return kStatusNotSupported;
+  dxgk::AllocationInfo info;
+  uint32_t st = kernel.query_allocation(pid, source, &info);
+  if (st != status::kSuccess) return st;
+  const dxgk::Format f = info.desc.format;
+  if (!dxgk::is_plain_bgra(f) && !dxgk::is_rgba_order(f) && f != dxgk::Format::X8R8G8B8) return kStatusNotSupported;
+  if (!(info.desc.flags & dxgk::kAllocTexture) || !(info.desc.flags & dxgk::kAllocRenderTarget)) return kStatusNotSupported;
+  Picture* p = find(top);
+  if (!p)
+    for (Picture& free : table())
+      if (free.top == 0) {
+        p = &free;
+        break;
+      }
+  if (!p) return kStatusNotSupported;      // (more windows with pictures than the table has room for: this one is shown through its surface)
+  if (p->top != top || p->pid != pid || p->kernel != &kernel || p->source != source || !p->image) {
+    SharedPointer<dxgk::ExportedAllocation> image;
+    st = kernel.export_allocation(pid, source, &image);
+    if (st != status::kSuccess || !image) {
+      if (p->top) drop(*p);
+      return st == status::kSuccess ? kStatusNoMemory : kStatusNotSupported;      // (not an image the desktop can take: shown through the surface)
+    }
+    if (p->top) drop(*p);
+    p->image = util::move(image);
+    p->source = source;
+    p->fresh = true;
+  }
+  if (p->fence_handle != fence || (fence && !p->fence)) {
+    SharedPointer<dxgk::ExportedSync> exported;
+    if (fence && (kernel.export_sync(pid, fence, &exported) != status::kSuccess || !exported)) {
+      drop(*p);
+      return kStatusInvalidParameter;
+    }
+    p->fence = util::move(exported);
+    p->fence_handle = fence;
+    p->fresh = true;
+  }
+  if (!p->fence) p->fresh = true;
+  p->top = top;
+  p->window = window;
+  p->surface = surface;
+  p->pid = pid;
+  p->kernel = &kernel;
+  p->rgba = dxgk::is_rgba_order(f);
+  gdi::set_window_surface_pictured(surface, true);
+  return status::kSuccess;
+}
+
+bool draw_locked(uint32_t top, graphics::IRenderer2D& renderer, int32_t x, int32_t y, uint32_t surface_w, uint32_t surface_h, Pass pass, bool* covers) {
+  *covers = false;
+  Picture* p = find(top);
+  if (!p) return false;
+  uint32_t now_top = 0, surface = 0;
+  gdi::Rect client;
+  if (!user::window_picture_place_locked(p->window, &now_top, &surface, &client) || now_top != top) return false;      // (take_changed_locked drops it)
+  const bool all = client.left <= 0 && client.top <= 0 && client.right >= int32_t(surface_w) && client.bottom >= int32_t(surface_h);
+  if (pass == Pass::Alone && !all) return true;      // (the surface first: Pass::Over draws it)
+  dxgk::AcquiredImage lent;
+  const dxgk::NtStatus acquired = p->kernel->acquire_export_image(*p->image, &lent, false);
+  if (acquired == status::kGraphicsAllocationBusy) return false;      // (its first frame is still queued: the surface as it is, until the fence says it was drawn)
+  bool shown = false;
+  if (acquired == status::kSuccess) {
+    const dxgk::ExportInfo& info = dxgk::export_info(*p->image);
+    const uint32_t cw = uint32_t(client.right - client.left), ch = uint32_t(client.bottom - client.top);
+    const graphics::Rect2D whole{0, 0, info.desc.width, info.desc.height};
+    renderer.set_blend(graphics::BlendMode::Replace);
+    shown = cw == info.desc.width && ch == info.desc.height
+                ? renderer.draw_device_image(*lent.device, *lent.image, whole, x + client.left, y + client.top)
+                : renderer.draw_device_image_scaled(*lent.device, *lent.image, whole, graphics::Rect2D{x + client.left, y + client.top, cw, ch}, graphics::ImageFilter::Bilinear);
+    renderer.set_blend(graphics::BlendMode::Alpha);
+    p->kernel->release_export_image(*p->image);
+  }
+  if (shown) {
+    __atomic_add_fetch(&g_in_place, 1, __ATOMIC_RELAXED);
+    *covers = all;
+    return true;
+  }
+  // (a renderer that draws with the CPU, or on another device: through the surface, and the window has no picture until its next present)
+  read_into_surface(*p);
+  drop(*p);
+  return false;
+}
+
+void materialize_locked(uint32_t top) {
+  Picture* p = find(top);
+  if (!p) return;
+  read_into_surface(*p);
+  drop(*p);
+}
+
+uint32_t take_changed_locked(ArrayView<uint32_t> tops) {
+  uint32_t n = 0;
+  for (Picture& p : table()) {
+    if (p.top == 0) continue;
+    uint32_t top = 0, surface = 0;
+    gdi::Rect client;
+    if (!user::window_picture_place_locked(p.window, &top, &surface, &client) || top != p.top) {
+      // (the window went, hid, or is drawn another way now: what it showed last goes into its surface, if it still has one)
+      const uint32_t was = p.top;
+      read_into_surface(p);
+      drop(p);
+      if (n < tops.size()) tops[n++] = was;
+      continue;
+    }
+    if (surface != p.surface) {      // (the surface was made again: the mark with it)
+      p.surface = surface;
+      gdi::set_window_surface_pictured(surface, true);
+    }
+    const uint64_t value = p.fence ? dxgk::exported_sync_value(*p.fence) : 0;
+    if (!p.fresh && value == p.reported) continue;
+    if (n == tops.size()) continue;      // (told by the next call)
+    p.fresh = false;
+    p.reported = value;
+    tops[n++] = p.top;
+  }
+  return n;
+}
+
+void process_exited_locked(uint64_t pid) {
+  if (!g_made) return;
+  for (Picture& p : table())
+    if (p.top && p.pid == pid) drop(p);
+}
+
+Counts counts() {
+  Counts c;
+  c.in_place = __atomic_load_n(&g_in_place, __ATOMIC_RELAXED);
+  c.from_cpu = __atomic_load_n(&g_from_cpu, __ATOMIC_RELAXED);
+  return c;
+}
+
+}  // namespace process::win32k::pictures

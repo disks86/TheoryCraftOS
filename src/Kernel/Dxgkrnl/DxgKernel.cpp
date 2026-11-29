@@ -976,15 +976,19 @@ NtStatus Kernel::end_read_export(ExportedAllocation& exported) {
   return status::kSuccess;
 }
 
-NtStatus Kernel::acquire_export_image(ExportedAllocation& exported, AcquiredImage* out) {
+NtStatus Kernel::acquire_export_image(ExportedAllocation& exported, AcquiredImage* out, bool wait) {
   if (&exported.kernel_ != this || !out) return status::kInvalidParameter;
   if (!exported.info_.image) return status::kNotSupported;
   LockGuard g(lock_);
   Allocation& a = *exported.allocation_;
   if (!(a.desc().flags & kAllocTexture) || !(a.desc().flags & kAllocRenderTarget)) return status::kNotSupported;
   if (a.lock_count() != exported.reads_) return status::kInvalidDeviceState;      // (the CPU of a process has it locked: its picture may be half written)
-  exported.adapter_.pump();
-  if (exported.adapter_.allocation_in_use(a)) return status::kGraphicsAllocationBusy;
+  if (wait) {
+    exported.adapter_.pump();
+    if (exported.adapter_.allocation_in_use(a)) return status::kGraphicsAllocationBusy;
+  } else if (!a.image() && exported.adapter_.allocation_in_use(a)) {
+    return status::kGraphicsAllocationBusy;      // (the queued work puts it on the device)
+  }
   const NtStatus s = a.manager().make_resident(a);
   if (s != status::kSuccess) return s;
   if (!a.image()) return status::kInvalidDeviceState;

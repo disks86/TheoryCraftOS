@@ -21,12 +21,30 @@
  * A queue is a context of the kernel (D3DKMTCreateContext); ExecuteCommandLists sends each list's chunks to it with D3DKMTRender, which runs them (on the calling thread) before it
  * returns unless a fence they wait for is not there yet. Signal and Wait are the context's fence operations, ordered with the lists. */
 
+/* A window picture (ITcosPresenter::PresentToWindow): the image a window shows, which the queue copies each presented frame into, with the list that does the copy
+ * and the fence that counts the frames copied. */
+#define QUEUE_PICTURES 4
+typedef struct QueuePicture {
+  HWND window;                         /* NULL: a free entry */
+  ID3D12Resource *image;
+  UINT width, height;
+  DXGI_FORMAT format;
+  ID3D12CommandAllocator *allocator;
+  ID3D12GraphicsCommandList *list;
+  ID3D12Fence *fence;
+  UINT64 frames;                       /* presented into it so far: the fence's value once the last copy has run */
+  UINT last_used;                      /* (the entry least lately presented into makes room for a new window) */
+  UINT refused;                        /* the next presents that are not tried: the window could not be shown that way */
+} QueuePicture;
+
 typedef struct Queue {
   DObj d;
   ITcosPresenter presenter;
   D3D12_COMMAND_QUEUE_DESC desc;
   KmtContext ctx;
   CRITICAL_SECTION lock;
+  QueuePicture pictures[QUEUE_PICTURES];
+  UINT picture_clock;
 } Queue;
 
 typedef struct Fence {
@@ -131,8 +149,17 @@ static HRESULT STDMETHODCALLTYPE fence_Signal(Fence *This, UINT64 value) {
 
 static Queue *queue_of_presenter(ITcosPresenter *p) { return (Queue *)((BYTE *)p - offsetof(Queue, presenter)); }
 
+static void queue_picture_free(QueuePicture *p) {
+  if (p->list) ID3D12GraphicsCommandList_Release(p->list);
+  if (p->allocator) ID3D12CommandAllocator_Release(p->allocator);
+  if (p->fence) ID3D12Fence_Release(p->fence);
+  if (p->image) ID3D12Resource_Release(p->image);
+  memset(p, 0, sizeof *p);
+}
+
 static void queue_destroy(DxObj *o) {
   Queue *q = (Queue *)o;
+  for (UINT i = 0; i < QUEUE_PICTURES; ++i) queue_picture_free(&q->pictures[i]);
   if (q->ctx.handle) kmt_destroy_context(q->ctx.handle);
   DeleteCriticalSection(&q->lock);
   dobj_child_destroy(o);
@@ -377,4 +404,80 @@ static HRESULT STDMETHODCALLTYPE pres_SetGpuPriority(ITcosPresenter *p, INT prio
   return hr_from(kmt_set_context_priority(q->ctx.handle, priority, TRUE));
 }
 
-const ITcosPresenterVtbl pres_vtbl = {pres_QueryInterface, pres_AddRef, pres_Release, pres_CreateBackBuffers, pres_ReadBackBuffer, pres_SetGpuPriority};
+/* The picture of `window` on the queue, made (or made again) for a buffer of this size and format; NULL when it cannot be made. */
+static QueuePicture *queue_picture(Queue *q, HWND window, const Resource *buffer) {
+  const UINT width = (UINT)buffer->desc.Width, height = buffer->desc.Height;
+  QueuePicture *p = NULL, *oldest = &q->pictures[0];
+  for (UINT i = 0; i < QUEUE_PICTURES; ++i) {
+    QueuePicture *e = &q->pictures[i];
+    if (e->window == window) { p = e; break; }
+    if (!e->window) { if (oldest->window) oldest = e; }
+    else if (oldest->window && e->last_used < oldest->last_used) oldest = e;
+  }
+  if (p && p->image && p->width == width && p->height == height && p->format == buffer->desc.Format) return p;
+  if (!p) p = oldest;
+  /* (what was queued with the old one is run before it goes: the lists hold their references until then) */
+  const UINT refused = p->window == window ? p->refused : 0;
+  queue_picture_free(p);
+  ID3D12Device *dev = (ID3D12Device *)q->d.dev;
+  D3D12_RESOURCE_DESC desc;
+  D3D12_HEAP_PROPERTIES props;
+  memset(&desc, 0, sizeof desc);
+  memset(&props, 0, sizeof props);
+  props.Type = D3D12_HEAP_TYPE_DEFAULT;
+  props.CreationNodeMask = props.VisibleNodeMask = 1;
+  desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  desc.Width = width;
+  desc.Height = height;
+  desc.DepthOrArraySize = 1;
+  desc.MipLevels = 1;
+  desc.SampleDesc.Count = 1;
+  desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;      /* (what the desktop samples: a render target that can be shared) */
+  desc.Format = buffer->desc.Format;
+  Resource *image = NULL;
+  if (FAILED(resource_make(q->d.dev, &props, D3D12_HEAP_FLAG_SHARED, &desc, NULL, 0, 0, &image)) || !image) return NULL;
+  p->image = (ID3D12Resource *)image;
+  if (FAILED(ID3D12Device_CreateCommandAllocator(dev, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator, (void **)&p->allocator)) ||
+      FAILED(ID3D12Device_CreateCommandList(dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, p->allocator, NULL, &IID_ID3D12GraphicsCommandList, (void **)&p->list)) ||
+      FAILED(ID3D12GraphicsCommandList_Close(p->list)) || FAILED(ID3D12Device_CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&p->fence))) {
+    queue_picture_free(p);
+    return NULL;
+  }
+  p->window = window;
+  p->width = width;
+  p->height = height;
+  p->format = buffer->desc.Format;
+  p->refused = refused;
+  return p;
+}
+
+static HRESULT STDMETHODCALLTYPE pres_PresentToWindow(ITcosPresenter *This, IUnknown *buffer, HWND window) {
+  Queue *q = queue_of_presenter(This);
+  const Resource *r = (const Resource *)tcos_own(buffer, &res_vtbl);
+  if (!r || !window || !r->fmt || q->desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return S_FALSE;
+  switch (r->fmt->kernel) {      /* (what the desktop samples as it is) */
+    case KF_A8R8G8B8: case KF_X8R8G8B8: case KF_BGRA8_SRGB: case KF_A8B8G8R8: case KF_X8B8G8R8: case KF_RGBA8_SRGB: break;
+    default: return S_FALSE;
+  }
+  if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || r->desc.SampleDesc.Count > 1 || r->desc.DepthOrArraySize != 1) return S_FALSE;
+  EnterCriticalSection(&q->lock);
+  QueuePicture *p = queue_picture(q, window, r);
+  if (p) p->last_used = ++q->picture_clock;
+  if (p && p->refused) { --p->refused; p = NULL; }
+  LeaveCriticalSection(&q->lock);
+  if (!p) return S_FALSE;
+  /* (no more than two frames ahead of the GPU: the frame before the last has been copied) */
+  if (p->frames >= 2 && ID3D12Fence_GetCompletedValue(p->fence) + 2 <= p->frames) ID3D12Fence_SetEventOnCompletion(p->fence, p->frames - 1, NULL);
+  ID3D12CommandList *lists[1] = {(ID3D12CommandList *)p->list};
+  if (FAILED(ID3D12CommandAllocator_Reset(p->allocator)) || FAILED(ID3D12GraphicsCommandList_Reset(p->list, p->allocator, NULL))) return S_FALSE;
+  ID3D12GraphicsCommandList_CopyResource(p->list, p->image, (ID3D12Resource *)r);
+  if (FAILED(ID3D12GraphicsCommandList_Close(p->list))) return S_FALSE;
+  ID3D12CommandQueue_ExecuteCommandLists((ID3D12CommandQueue *)q, 1, lists);
+  ID3D12CommandQueue_Signal((ID3D12CommandQueue *)q, p->fence, ++p->frames);
+  const NTSTATUS st = kmt_present_picture(&q->ctx, (UINT64)(UINT_PTR)window, ((const Resource *)p->image)->alloc, ((const Fence *)p->fence)->sync);
+  if (KMT_OK(st)) return S_OK;
+  p->refused = 120;      /* (a window that cannot have a picture: asked again after a while - it may be one that can by then) */
+  return S_FALSE;
+}
+
+const ITcosPresenterVtbl pres_vtbl = {pres_QueryInterface, pres_AddRef, pres_Release, pres_CreateBackBuffers, pres_ReadBackBuffer, pres_SetGpuPriority, pres_PresentToWindow};

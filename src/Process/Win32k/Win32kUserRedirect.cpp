@@ -299,6 +299,27 @@ bool window_redirected_locked(uint32_t hwnd) {
   return redirected(w);
 }
 
+bool window_picture_place_locked(uint32_t hwnd, uint32_t* top_out, uint32_t* surface, gdi::Rect* client) {
+  if (!state_or_null()) return false;
+  Window* w = find_window(hwnd);
+  if (!w) return false;
+  Window* top = w;
+  while (top->parent && !on_desktop(top)) top = top->parent;
+  if (!redirected(top) || !is_visible(w) || (top->style & wn::WS_MINIMIZE)) return false;
+  const Window* mixed = dpi_drawing_root(w);
+  if (mixed && mixed != top && mixed->dpi_mixed) return false;
+  if (top_level_surface_blend_locked(top->handle).mode != SurfaceBlend::Opaque) return false;
+  sync_surface(top);
+  if (!top->surface) return false;
+  const uint32_t k = window_scale(top);
+  const Rect origin = surface_rect_in_window_units(top);
+  const Rect c = dpi_down(client_rect_screen(w), k);
+  *client = Rect{c.left - origin.left, c.top - origin.top, c.right - origin.left, c.bottom - origin.top};
+  *top_out = top->handle;
+  *surface = top->surface;
+  return client->right > client->left && client->bottom > client->top;
+}
+
 bool present_to_window_locked(uint32_t hwnd, ConstByteView pixels, uint32_t width, uint32_t height, uint32_t pitch, bool rgba) {
   if (!state_or_null()) return false;
   Window* w = find_window(hwnd);

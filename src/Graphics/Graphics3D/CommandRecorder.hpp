@@ -36,6 +36,8 @@ struct RecordedCommand {
     // combiners (primitive | image << 8); set_shading_rate_image: `image`)
     SetDepthBounds, SetSamplePositions, SetViewInstance, SetShadingRate, SetShadingRateImage,
     CopySamples,   // (copy_samples: `image` the destination, `image2` the source, `scissor` the region, `count` and `first` x and y)
+    // (copy_image: as CopySamples, with `unit` the destination's level | the source's << 16 and `offset` the destination's layer | the source's << 32)
+    CopyImage,
   };
   Type type = Type::Draw;
   RenderPassBegin pass;
@@ -271,6 +273,21 @@ class CommandRecorder : public ICommandBuffer {
     c.image2 = source;
     c.scissor = region;
     c.count = x, c.first = y;
+    add(c);
+  }
+  void copy_image(IImage* destination, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, IImage* source, uint32_t source_level, uint32_t source_layer, const Rect2D& region) override {
+    if (!destination || !source || level > 0xFFFF || source_level > 0xFFFF) {
+      ok_ = false;
+      return;
+    }
+    RecordedCommand c;
+    c.type = RecordedCommand::Type::CopyImage;
+    c.image = destination;
+    c.image2 = source;
+    c.scissor = region;
+    c.count = x, c.first = y;
+    c.unit = level | (source_level << 16);
+    c.offset = uint64_t{layer} | (uint64_t{source_layer} << 32);
     add(c);
   }
   void bind_stream_output(uint32_t slot, IBuffer* buffer, uint64_t offset, uint64_t end = kStreamOutputNoEnd) override {

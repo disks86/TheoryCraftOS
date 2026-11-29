@@ -289,6 +289,7 @@ class Replay {
   void segment_open(uint32_t category, bool no_fragment);
   void set_depth_bounds_state();
   bool copy_samples(const RecordedCommand& c);
+  bool copy_image(const RecordedCommand& c);
   // gap pass 5: sample positions, view instancing, coarse shading
   bool set_sample_positions(const RecordedCommand& c, ConstByteView all_constants);
   bool custom_locations() const;
@@ -1372,6 +1373,32 @@ bool Replay::copy_samples(const RecordedCommand& c) {
   return true;
 }
 
+// A region of a level's layer of one image into another's, texel for texel (ICommandBuffer::copy_image): between images the device keeps the same way.
+bool Replay::copy_image(const RecordedCommand& c) {
+  VenusImage* dst = static_cast<VenusImage*>(c.image);
+  VenusImage* src = static_cast<VenusImage*>(c.image2);
+  if (in_pass_ || !dst || !src || !dst->copies_from(*src)) return VENUS_SUBMIT_FAILED;
+  const uint32_t level = c.unit & 0xFFFF, source_level = c.unit >> 16;
+  const uint32_t layer = static_cast<uint32_t>(c.offset), source_layer = static_cast<uint32_t>(c.offset >> 32);
+  if (level >= dst->mip_levels() || source_level >= src->mip_levels() || layer >= dst->desc().layers || source_layer >= src->desc().layers) return VENUS_SUBMIT_FAILED;
+  const Rect2D& r = c.scissor;
+  const uint32_t sw = mip_extent(src->extent().width, source_level), sh = mip_extent(src->extent().height, source_level);
+  const uint32_t dw = mip_extent(dst->extent().width, level), dh = mip_extent(dst->extent().height, level);
+  if (r.x < 0 || r.y < 0 || r.width == 0 || r.height == 0 || uint64_t{static_cast<uint32_t>(r.x)} + r.width > sw || uint64_t{static_cast<uint32_t>(r.y)} + r.height > sh ||
+      uint64_t{c.count} + r.width > dw || uint64_t{c.first} + r.height > dh)
+    return VENUS_SUBMIT_FAILED;
+  barrier();
+  VkImageCopy region{};
+  region.srcSubresource = {src->aspect(), source_level, source_layer, 1};
+  region.srcOffset = {r.x, r.y, 0};
+  region.dstSubresource = {dst->aspect(), level, layer, 1};
+  region.dstOffset = {static_cast<int32_t>(c.count), static_cast<int32_t>(c.first), 0};
+  region.extent = {r.width, r.height, 1};
+  vk_.CmdCopyImage(cb_, src->image(), VK_IMAGE_LAYOUT_GENERAL, dst->image(), VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+  barrier();
+  return true;
+}
+
 // ---- stream output -------------------------------------------------------------------------------------------------------------------------------
 // VirglDevice's rules: an append starts where the buffer's last stream output ended, which is not known for a buffer that is a target earlier in the same submit
 // (refused) or whose end is not known (refused); a slot bound again with the same buffer and an append goes on.
@@ -1741,6 +1768,7 @@ bool Replay::run() {
         depth_bounds_dirty_ = true;
         break;
       case RecordedCommand::Type::CopySamples: ok = copy_samples(c); break;
+      case RecordedCommand::Type::CopyImage: ok = copy_image(c); break;
       // (each only where the device offers its feature: the kernel sends none otherwise, and a stray one fails the submit)
       case RecordedCommand::Type::SetSamplePositions: ok = set_sample_positions(c, all_constants); break;
       case RecordedCommand::Type::SetViewInstance:

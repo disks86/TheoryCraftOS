@@ -1678,6 +1678,26 @@ class Adapter::StreamRunner {
                        dst->layers() == 1 && src->layers() == 1;
     if (!plain && !(adapter_.caps_.features2 & graphics::kFeature2MipmappedLayers) && (is_compressed(sf) || dst->mip_levels() != 1 || src->mip_levels() != 1)) return kBad;
     if (!exec_) return status::kSuccess;
+    // On the device, where it can copy between the two as they are (IImage::copies_from): recorded in its place, with nothing read back or uploaded and no
+    // wait. Only images the device alone has to be right about - not a heap's memory seen through two allocations, a mirror, a reserved texture, or a
+    // staging copy the CPU reads next.
+    const auto device_kept = [](const Allocation* a) {
+      return a->can_be_resident() && !a->reserved() && !a->is_mirror() && !a->writes_back() && a->desc().heap == 0 && a->texture_kind() != graphics::TextureKind::Texture3D;
+    };
+    if (dst != src && df == sf && !is_compressed(sf) && device_kept(dst) && device_kept(src)) {
+      NtStatus s = resident(*dst);
+      if (s == status::kSuccess) s = resident(*src);
+      if (s != status::kSuccess) return s;
+      if (dst->image() && src->image() && dst->image()->copies_from(*src->image())) {
+        s = ensure_cb();
+        if (s != status::kSuccess) return s;
+        for (uint32_t k = 0; k < layers; ++k)
+          cb_->copy_image(dst->image(), dst_level, dst_layer + k, dx, dy, src->image(), src_level, src_layer + k, {static_cast<int32_t>(sx), static_cast<int32_t>(sy), w, h});
+        mm_.note_gpu_write(*dst);
+        unbind_textures_of(dst);
+        return status::kSuccess;
+      }
+    }
     NtStatus s = flush();
     if (s == status::kSuccess) s = copy_subresources_cpu(mm_, *dst, dst_level, dst_layer, dx, dy, *src, src_level, src_layer, sx, sy, w, h, layers);
     unbind_textures_of(dst);

@@ -1114,6 +1114,22 @@ void test_render_and_present() {
   CHECK(present(1u << 1, back_buffer, 0) == kNotSupported);                                           // ColorFill
   CHECK(present(1u << 2, 0, 0) == kInvalidParameter && present(1u << 2, 0x4444, 0) == kInvalidHandle);
   CHECK(present(1u << 2, target, 0) != kOk);                                                          // (not presentable)
+  // A window picture (kPresentTcosPicture, bit 30: the window goes on showing the source where it is): only as a flip into a window, and only into a window of
+  // the desktop - there is none here, so the program is told to present by copying.
+  auto picture = [&](uint32_t flags, uint64_t window, uint32_t source, uint32_t fence) {
+    w.zero(kA, 128);
+    w.put32(kA, ctx.handle);
+    w.put64(kA + 8, window);
+    w.put32(kA + 20, source);
+    w.put32(kA + 24, fence);
+    w.put32(kA + 88, flags | (1u << 30));
+    return w.call(WN::NtGdiDdDDIPresent, kA);
+  };
+  CHECK(picture(1u << 2, 0, back_buffer, 0) == kInvalidParameter);                 // (no window)
+  CHECK(picture(1u << 0, 0x10010, back_buffer, 0) == kInvalidParameter);           // (a blt)
+  CHECK(picture(1u << 2, uint64_t{1} << 32, back_buffer, 0) == kInvalidParameter); // (not a window handle)
+  CHECK(picture(1u << 2, 0x10010, back_buffer, 0) == kNotSupported);               // (not a window of the desktop)
+  CHECK(m.screen.presents == presents_before + 1);                                 // (none of them reached the display)
   AllocSpec dest = image_spec(dxgk::kAllocRenderTarget | dxgk::kAllocPresent, 8, 6);
   const uint32_t destination = alloc_ok(w, device, dest);
   CHECK(present(1u << 0, back_buffer, destination, true, true) == kOk);

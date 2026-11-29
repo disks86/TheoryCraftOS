@@ -45,6 +45,11 @@ typedef struct ITcosPresenterVtbl {
   /* The priority of the queue's work among the process's queues, -7 .. 7 (IDXGIDevice::SetGPUThreadPriority, IDirect3DDevice9Ex::SetGPUThreadPriority): the kernel's
    * GPU scheduler runs the work of the process's higher queue first. E_INVALIDARG outside the range. */
   HRESULT(STDMETHODCALLTYPE *SetGpuPriority)(ITcosPresenter *This, INT priority);
+  /* Shows a back buffer in `window` without its pixels passing through the CPU: the queue copies it on the GPU into an image the window goes on showing (a window
+   * picture), after the work queued before, and the call returns without waiting for that - only for the frame before the last to have been drawn, so a program cannot
+   * run ahead of the GPU by more than two frames. S_OK: shown. S_FALSE: this window or buffer cannot be shown that way (a layered window, a format the desktop does not
+   * sample, a desktop that composes on the CPU): the caller shows it with ReadBackBuffer, as before. */
+  HRESULT(STDMETHODCALLTYPE *PresentToWindow)(ITcosPresenter *This, IUnknown *buffer, HWND window);
 } ITcosPresenterVtbl;
 struct ITcosPresenter { const ITcosPresenterVtbl *lpVtbl; };
 

@@ -529,7 +529,21 @@ static HRESULT STDMETHODCALLTYPE pres_SetGpuPriority(ITcosPresenter *p, INT prio
   if (SUCCEEDED(hr)) d->gpu_priority = priority;
   return hr;
 }
-static const ITcosPresenterVtbl g_presenter_vtbl = {pres_QueryInterface, pres_AddRef, pres_Release, pres_CreateBackBuffers, pres_ReadBackBuffer, pres_SetGpuPriority};
+/* (what was recorded goes to the queue first: the queue copies the buffer after it) */
+static HRESULT STDMETHODCALLTYPE pres_PresentToWindow(ITcosPresenter *p, IUnknown *buffer, HWND window) {
+  Dev *d = dev_of_presenter(p);
+  Tex *t = (Tex *)buffer;
+  ITcosPresenter *inner = NULL;
+  if (!t || FAILED(ID3D12CommandQueue_QueryInterface(d->queue, &IID_ITcosPresenter, (void **)&inner))) return S_FALSE;
+  EnterCriticalSection(&d->lock);
+  flush(d);
+  const HRESULT hr = inner->lpVtbl->PresentToWindow(inner, (IUnknown *)t->res, window);
+  LeaveCriticalSection(&d->lock);
+  inner->lpVtbl->Release(inner);
+  return hr;
+}
+static const ITcosPresenterVtbl g_presenter_vtbl = {pres_QueryInterface, pres_AddRef, pres_Release, pres_CreateBackBuffers, pres_ReadBackBuffer, pres_SetGpuPriority,
+                                                    pres_PresentToWindow};
 
 /* ---- making a device ---------------------------------------------------------------------------------------------------------------------------------- */
 

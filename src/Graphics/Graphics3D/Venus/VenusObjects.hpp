@@ -75,6 +75,12 @@ class VenusImage final : public IImage {
   bool read_depth_subresource(uint32_t level, uint32_t layer, ArrayView<float> depth, ArrayView<uint8_t> stencil) override;
   bool write_depth_subresource(uint32_t level, uint32_t layer, ArrayView<const float> depth, ArrayView<const uint8_t> stencil) override;
   bool copy_subresource(IImage& source, uint32_t level, uint32_t layer, uint32_t source_level, uint32_t source_layer, uint32_t planes) override;
+  // (two colour images of one sample in the same host format, with red and blue the same way round in both: the host copies texels as they are)
+  bool copies_from(const IImage& source) const override {
+    const VenusImage& s = static_cast<const VenusImage&>(source);   // (the device's own: the caller's images are all of one device)
+    return &s != this && &s.device_ == &device_ && format_ == s.format_ && swap_rb_ == s.swap_rb_ && desc_.samples <= 1 && s.desc_.samples <= 1 &&
+           desc_.format != Format::D32Float && !desc_.stencil && desc_.kind != TextureKind::Texture3D && s.desc_.kind != TextureKind::Texture3D;
+  }
   // Residency (kFeature2TileResidency): the image becomes a sparse one of the host's standard block shape the first time, whose blocks - the tiles - and per-slice
   // mip tails - the packed levels - are bound where `r` says they are mapped and left unbound elsewhere, so that the shaders' sparse lookups report what Direct3D's
   // residency feedback does and unbound texels read zero. The contents of the tiles bound anew are what the next writes give (the memory manager uploads after it).

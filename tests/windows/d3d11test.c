@@ -634,6 +634,21 @@ static void test_swap_chain(void) {
         }
       }
       check(first == 0xFF0000FFu, "the back buffer holds what was cleared into it");
+      /* What was presented is what GDI reads from the window (on this system the window may be showing the frame from the GPU: reading it brings it into the
+       * window's own pixels), also for a second frame presented after that, and GDI's drawing goes over it. */
+      HDC dc = GetDC(window);
+      check(dc != NULL && GetPixel(dc, 5, 5) == RGB(0, 0, 255), "... and the window shows it to GDI");
+      if (dc) ReleaseDC(window, dc);
+      const float red_colour[4] = {1, 0, 0, 1};
+      ID3D11DeviceContext_ClearRenderTargetView(context, view, red_colour);
+      check(IDXGISwapChain_Present(chain, 0, 0) == S_OK, "a second Present");
+      dc = GetDC(window);
+      check(dc != NULL && GetPixel(dc, 5, 5) == RGB(255, 0, 0), "... which the window shows in its turn");
+      if (dc) {
+        SetPixel(dc, 5, 5, RGB(0, 255, 0));
+        check(GetPixel(dc, 5, 5) == RGB(0, 255, 0) && GetPixel(dc, 20, 20) == RGB(255, 0, 0), "... and GDI draws over, the rest of the frame staying");
+        ReleaseDC(window, dc);
+      }
     } else check(0, "a render target view of the back buffer");
     if (copy) ID3D11Texture2D_Release(copy);
     if (view) ID3D11RenderTargetView_Release(view);

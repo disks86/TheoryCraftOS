@@ -327,6 +327,13 @@ class IImage {
     (void)source, (void)level, (void)layer, (void)source_level, (void)source_layer, (void)planes;
     return false;
   }
+  // Whether a command buffer of the device can copy texels of `source` into this image where both are (ICommandBuffer::copy_image) and this image then holds
+  // them as a CPU copy would have left them: two colour images of one sample that the device keeps in the same way. False (the default): the copy goes through
+  // the CPU - read_pixels and write_rect, or the caller's own copies of both.
+  virtual bool copies_from(const IImage& source) const {
+    (void)source;
+    return false;
+  }
   // Makes every level above 0 from level 0 by the 2 x 2 box filter of mip_box_downsample, each from the one before it (with kFeature2MipmappedLayers: every layer of an array or a
   // cube its own chain, a volume's levels by the 2 x 2 x 2 box of its slices). False when the image has one level or cannot.
   virtual bool generate_mipmaps() { return false; }
@@ -1306,6 +1313,12 @@ class ICommandBuffer {
   // Copies `region` of a multisampled image - every sample of each pixel, a depth image's depth and stencil - to (x, y) of another of the same format, sample count and kind (kFeature2SampleCopies),
   // outside a render pass; both regions inside their images, the two images not the same.
   virtual void copy_samples(IImage* destination, IImage* source, const Rect2D& region, uint32_t x, uint32_t y) { (void)destination, (void)source, (void)region, (void)x, (void)y; }
+  // Copies `region` of level `source_level`, layer `source_layer` of an image to (x, y) of level `level`, layer `layer` of another, on the device, outside a
+  // render pass - only between two images for which destination->copies_from(*source) holds, both regions inside their levels, the two images not the same.
+  // In its place among the commands: what was drawn into the source before is copied, what is drawn into the destination after goes over the copy.
+  virtual void copy_image(IImage* destination, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, IImage* source, uint32_t source_level, uint32_t source_layer, const Rect2D& region) {
+    (void)destination, (void)level, (void)layer, (void)x, (void)y, (void)source, (void)source_level, (void)source_layer, (void)region;
+  }
   // Compute (kFeatureCompute), outside a render pass: bind_compute_pipeline makes the pipeline of create_compute_pipeline current for the dispatches that follow, bind_storage_buffer
   // puts `size` bytes of a kBufferStorage buffer from `offset` in slot 0 .. kMaxStorageBuffers - 1, and dispatch runs x * y * z thread groups. A device without the feature ignores all three.
   virtual void bind_compute_pipeline(const IPipeline* pipeline) { (void)pipeline; }
@@ -1566,6 +1579,10 @@ class IGraphicsDevice {
   virtual uint32_t last_submit_failure() const { return 0; }
   // Shows `image` (created with kImagePresent) on the screen.
   virtual bool present(IImage* image) = 0;
+  // True: present() may be called while other threads use the device and takes whatever locks it needs itself, holding none of them while it waits for the
+  // GPU - so a wrapper that lets one caller at a time into the device (ScheduledDevice) lets present() through without making the others wait for a frame to
+  // reach the display.
+  virtual bool presents_alongside() const { return false; }
 
   // --- GPU scheduling (docs/GpuScheduling.md).
   // The scheduler in front of this device, when it has one (ScheduledDevice): whoever queues work for the device on behalf of others (the Direct3D layer) shares the

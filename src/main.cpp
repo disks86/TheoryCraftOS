@@ -99,6 +99,7 @@
 #include "Graphics/Graphics3D/WebGlAccelerator.hpp"
 #include "Graphics/GraphicsPool.hpp"
 #include "Graphics/SystemDxg.hpp"
+#include "Process/Win32k/Win32kWindowPictures.hpp"
 #include "Kernel/Dxgkrnl/Adapter.hpp"
 #include "Kernel/Dxgkrnl/Conformance.hpp"
 #include "Graphics/SystemGraphics.hpp"
@@ -2828,6 +2829,12 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         console::put_dec(static_cast<int64_t>(work.calls_that_waited));
         console::puts(" calls, ms ");
         console::put_dec(static_cast<int64_t>(work.caller_ns / 1000000));
+        console::puts("\n");
+        const process::win32k::pictures::Counts shown = process::win32k::pictures::counts();      // (how the desktop showed what Direct3D programs presented)
+        console::puts("autorun: window pictures drawn in place ");
+        console::put_dec(static_cast<int64_t>(shown.in_place));
+        console::puts(", through the surface ");
+        console::put_dec(static_cast<int64_t>(shown.from_cpu));
         console::puts("\n");
         console::puts("autorun: wayland GPU buffer draws in place ");
         console::put_dec(static_cast<int64_t>(draws.in_place));

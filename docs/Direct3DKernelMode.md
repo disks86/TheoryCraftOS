@@ -108,6 +108,41 @@ or ordered with a context's work (`signal_sync_gpu` / `wait_sync_gpu`). A contex
 count), its queue is dropped but the fence signals still happen, and destroying a context does the same, so nobody waits forever. `present()` flips a `kAllocPresent`
 allocation to the screen (`IGraphicsDevice::present`) or blits a region into one and shows that.
 
+## Presenting into a window of the desktop
+
+A swap chain's window is one of the desktop's frames (win32k redirects it: `docs/WindowsUserMode.md`), so a frame has to end up in what the desktop composes.
+There are two ways, and the runtime tries the first on every present:
+
+- **A window picture** (`src/Process/Win32k/Win32kWindowPictures.hpp`, `Dxg/DxgWindowPictures.cpp`). The queue of the runtime (`ITcosPresenter::PresentToWindow`,
+  d3d12.dll `queue.inc`; d3d11.dll flushes and hands on) copies the back buffer on the GPU into an image it keeps for the window - a shared render target of the
+  buffer's size and format -, raises a fence, and tells win32k with `D3DKMTPresent` (a flip with `kPresentTcosPicture`, bit 30; `hDestination` is the fence). win32k
+  exports the image and the fence and keeps them for the window's top-level. The desktop's bridge asks for the changed pictures in `take_changes` (a fence that moved
+  is a new frame) and draws the image where it is, over the client area, with `IRenderer2D::draw_device_image`; the kernel lends it without running or waiting for
+  the work queued on it (`Kernel::acquire_export_image(..., wait = false)`): what is sampled is the last frame that ran. Nothing is read back, the program does not
+  wait for the frame it presented - only for the one before the last, so it is never more than two frames ahead of the GPU.
+- **The copy.** `ITcosPresenter::ReadBackBuffer` waits for the queue, the pixels are read into memory and drawn into the window with `SetDIBitsToDevice`. This is what
+  happens when the picture is refused (`STATUS_NOT_SUPPORTED`): a window that is not the desktop's, hidden or minimized, layered with attributes or per-pixel alpha, a
+  child with a DPI awareness of its own, a format the desktop does not sample, or a desktop that composes with the CPU. The runtime asks again after 120 presents.
+
+The window's own surface still holds what GDI drew. When a DC of a window with a picture draws or reads (`gdi::window_surface_bitmap`), the picture is first read
+into the surface - once - and the window has no picture until its next present, so `GetPixel` after `Present` reads the frame and GDI's drawing goes over it. The
+same happens when the desktop cannot draw the picture in place (a surface it has to resample, a renderer on another device). `pictures::counts()` says how often each
+happened; the autorun report prints it.
+
+Two things under it were needed for this to be faster and not only different:
+
+- **Colour images are copied on the device.** `CopyRegion` between two colour images used to go through the CPU for every device: flush, read the source back, copy,
+  upload the destination. Where the device can copy between the two as they are (`IImage::copies_from`: on Venus, one sample each, the same host format and the same
+  order of red and blue) the kernel records `ICommandBuffer::copy_image` in the copy's place among the commands. A heap's placed images, mirrors, reserved textures,
+  staging images, volumes and compressed images still take the CPU path, as does every other device.
+- **The Venus device shows the desktop without keeping the queue.** `VenusDevice::present` reads the composed frame back with a command pool, command buffer, fence and
+  staging buffer of its own (`present_alongside`): it submits behind what is on the queue and waits with only the presents' lock. It no longer waits for a submit
+  another caller left running, and `ScheduledDevice` lets it past the scheduler's gate (`IGraphicsDevice::presents_alongside`), so the programs go on submitting while
+  a frame is on its way to the display.
+
+Not done: Direct3D 9's swap chains (`d3d9/swapchain.inc`) still present by copying, as do DirectDraw and OpenGL; the virgl device has no `copy_image` and no
+present of its own; the desktop's frame is still read back whole to reach the display (no scan-out from the host's image, no damage rectangle).
+
 ## Direct3D 10 and 11
 
 The kernel-mode driver is the D3DKMT layer, which Direct3D 9, 10, 11 and 12 all sit on; nothing in the services (adapters, allocations, residency, fences, contexts, queues, `render`,

@@ -18,6 +18,7 @@
 
 #include "Graphics/DeviceScale.hpp"
 #include "Process/Win32k/Win32kDesktopBridge.hpp"
+#include "Process/Win32k/Win32kWindowPictures.hpp"
 #include "FileSystem/SystemLayout.hpp"
 #include "Hardware/Keyboard/KeyCodes.hpp"
 #include "Process/Win32k/Win32kUser.hpp"
@@ -297,6 +298,14 @@ void DesktopBridge::take_changes(List<uint32_t>* changed, List<Repaint>* repaint
   bool overflow = false;
   {
     user_misc::SystemLock lock;
+    // (the windows whose picture has a new frame: all of each is to be drawn again)
+    uint32_t pictured[16];
+    const uint32_t pictured_count = pictures::take_changed_locked(ArrayView<uint32_t>(pictured, 16));
+    for (uint32_t i = 0; i < pictured_count; ++i) {
+      uint32_t w = 0, h = 0;
+      const uint32_t id = user::top_level_surface_locked(pictured[i]);
+      if (id && gdi::window_surface_size(id, &w, &h)) surface_changed(pictured[i], gdi::Rect{0, 0, int32_t(w), int32_t(h)});
+    }
     for (uint32_t i = 0; i < pending_count_; ++i) {
       const Pending& p = pending_[i];
       if (p.changed) changed->push_back(p.window);
@@ -428,6 +437,16 @@ bool DesktopBridge::draw_window(uint32_t window, graphics::IRenderer2D& renderer
   user_misc::SystemLock lock;
   const uint32_t id = user::top_level_surface_locked(window);
   if (id == 0) return false;
+  const uint32_t k = user::top_level_surface_scale_locked(window);
+  const uint32_t km = user::top_level_monitor_scale_locked(window);      // (win32k's pixels per unit where the window is: its monitor's scale)
+  const bool resample = k != km;      // (a surface in units is drawn as it is)
+  // (a window picture - what a Direct3D program presented - is drawn where it is, on the GPU, when the surface goes down one pixel to one and unblended;
+  // otherwise it is brought into the surface. Before the surface's pixels are looked at: either may make the surface again.)
+  const bool plain = !resample && user::top_level_surface_blend_locked(window).mode == user::SurfaceBlend::Opaque;
+  bool pictured = false, covered = false;
+  uint32_t pw = 0, ph = 0;
+  if (!plain) pictures::materialize_locked(window);
+  else if (gdi::window_surface_size(id, &pw, &ph)) pictured = pictures::draw_locked(window, renderer, x, y, pw, ph, pictures::Pass::Alone, &covered);
   uint32_t w = 0, h = 0;
   const ArrayView<uint32_t> pixels = gdi::window_surface_pixels(id, &w, &h);
   if (pixels.empty() || pixels.size() < uint64_t{w} * h) return false;
@@ -435,13 +454,11 @@ bool DesktopBridge::draw_window(uint32_t window, graphics::IRenderer2D& renderer
   s.pixels = pixels;
   s.width = s.pitch = w;
   s.height = h;
-  const uint32_t k = user::top_level_surface_scale_locked(window);
-  const uint32_t km = user::top_level_monitor_scale_locked(window);      // (win32k's pixels per unit where the window is: its monitor's scale)
-  const bool resample = k != km;      // (a surface in units is drawn as it is)
   const uint32_t uw = resample ? uint32_t(graphics::device_to_units(graphics::units_to_device(int32_t(w), k), km)) : w;
   const uint32_t uh = resample ? uint32_t(graphics::device_to_units(graphics::units_to_device(int32_t(h), k), km)) : h;
   *width = uw;
   *height = uh;
+  if (pictured && covered) return true;      // (the picture hides all of the surface)
   allocators::IAllocator* allocator = system_allocator();
   if (!allocator) return false;
   List<uint32_t> scratch(*allocator);
@@ -451,6 +468,7 @@ bool DesktopBridge::draw_window(uint32_t window, graphics::IRenderer2D& renderer
   if (resample) renderer.draw_image_scaled(s, {0, 0, float(w), float(h)}, {x, y, uw, uh}, graphics::ImageFilter::Bilinear);
   else renderer.draw_image(s, {0, 0, w, h}, x, y);
   renderer.set_blend(graphics::BlendMode::Alpha);
+  if (pictured) (void)pictures::draw_locked(window, renderer, x, y, w, h, pictures::Pass::Over, &covered);      // (over its part of the surface)
   return true;
 }
 
@@ -463,6 +481,12 @@ bool DesktopBridge::draw_window_scaled(uint32_t window, graphics::IRenderer2D& d
   if (k == 0 || km * 100 / k != scale || km * 100 % k != 0 || scale == 100) return false;
   const uint32_t id = user::top_level_surface_locked(window);
   if (id == 0) return false;
+  // (the window's picture, as in draw_window: the surface goes down one pixel to one here)
+  const bool plain = user::top_level_surface_blend_locked(window).mode == user::SurfaceBlend::Opaque;
+  bool pictured = false, covered = false;
+  uint32_t pw = 0, ph = 0;
+  if (!plain) pictures::materialize_locked(window);
+  else if (gdi::window_surface_size(id, &pw, &ph)) pictured = pictures::draw_locked(window, device, x, y, pw, ph, pictures::Pass::Alone, &covered);
   uint32_t w = 0, h = 0;
   const ArrayView<uint32_t> pixels = gdi::window_surface_pixels(id, &w, &h);
   if (pixels.empty() || pixels.size() < uint64_t{w} * h) return false;
@@ -472,6 +496,7 @@ bool DesktopBridge::draw_window_scaled(uint32_t window, graphics::IRenderer2D& d
   s.height = h;
   *width = uint32_t(graphics::device_to_units(int32_t(w), scale));
   *height = uint32_t(graphics::device_to_units(int32_t(h), scale));
+  if (pictured && covered) return true;
   allocators::IAllocator* allocator = system_allocator();
   if (!allocator) return false;
   List<uint32_t> scratch(*allocator);
@@ -480,6 +505,7 @@ bool DesktopBridge::draw_window_scaled(uint32_t window, graphics::IRenderer2D& d
   device.set_blend(mode);
   device.draw_image(s, {0, 0, w, h}, x, y);
   device.set_blend(graphics::BlendMode::Alpha);
+  if (pictured) (void)pictures::draw_locked(window, device, x, y, w, h, pictures::Pass::Over, &covered);
   return true;
 }
 

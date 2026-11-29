@@ -64,7 +64,12 @@ class ScheduledDevice final : public IGraphicsDevice, private gpusched::IDeferre
   }
   bool submit_on_queue(uint32_t queue, ICommandBuffer* commands) override { Pass p(*this); return inner_.submit_on_queue(queue, commands); }
   uint32_t last_submit_failure() const override { return inner_.last_submit_failure(); }
-  bool present(IImage* image) override { Pass p(*this); return inner_.present(image); }
+  bool present(IImage* image) override {
+    if (inner_.presents_alongside()) return inner_.present(image);   // (it waits for the GPU with no lock that the device's other callers need: not through the gate)
+    Pass p(*this);
+    return inner_.present(image);
+  }
+  bool presents_alongside() const override { return inner_.presents_alongside(); }
   gpusched::IScheduler* scheduler() override { return &scheduler_; }
   gpusched::IHardwareQueues* hardware_queues() override { return inner_.hardware_queues(); }
 

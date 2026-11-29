@@ -98,6 +98,7 @@ class VenusDevice final : public IGraphicsDevice {
   bool submit(ICommandBuffer* commands) override;
   uint32_t last_submit_failure() const override;   // (the line of VenusSubmit.cpp where the last submit that failed gave up; 0: none, or the host refused it)
   bool present(IImage* image) override;
+  bool presents_alongside() const override { return present_cb_ != nullptr; }
 
   // What this host's Vulkan device lacks for the device to behave as virgl does, beyond what info() shows (features it reports but would refuse, or approximate,
   // in some of their uses): bits of ParityGap, 0 when nothing. RenderNode's AUTO choice keeps virgl while any is set.
@@ -240,6 +241,14 @@ class VenusDevice final : public IGraphicsDevice {
   uint32_t max_image_dimension_ = 4096;
   uint32_t sample_counts_ = 0;
   bool shading_rate_usable_ = false;   // (the host's coarse shading with its R8_UINT attachment, whatever its largest coarse pixel)
+  // What present() reads a frame back with: a command pool, command buffer, fence and staging buffer of its own, so that it neither waits for a submit another
+  // caller left running nor keeps the queue while the GPU copies (present_cb_ nullptr: they could not be made, and present() goes through run_once as before).
+  bool present_alongside(VenusImage& v);
+  kernel::Mutex present_lock_;        // one present at a time (taken before the queue's lock)
+  VkCommandPool present_pool_ = nullptr;
+  VkCommandBuffer present_cb_ = nullptr;
+  VkFence present_fence_ = nullptr;
+  VenusMemory present_staging_;
   kernel::Mutex staging_lock_;        // staging_ and what is in it
   kernel::Mutex queue_lock_;          // the queue and the two command buffers (images are written from several threads)
   bool pending_ = false;                         // main_ is submitted and not yet waited for (under the queue's lock)

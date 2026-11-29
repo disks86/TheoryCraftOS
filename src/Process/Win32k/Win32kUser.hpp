@@ -175,6 +175,10 @@ bool touch_available();
 // DefWindowProc of WM_POINTERDOWN / UPDATE / UP and WM_TOUCH: the first finger as the mouse (moves and the left button). The caller holds the lock.
 void promote_touch(uint64_t pid, uint32_t message, uint64_t wparam, uint64_t lparam);
 bool window_redirected_locked(uint32_t hwnd);
+// Where a picture presented into window `hwnd` shows (Win32kWindowPictures.hpp): the top-level window whose surface the desktop draws, that surface, and the
+// window's client area on it in the surface's pixels. False when the window cannot have one: it is not one of the desktop's, hidden or minimized, layered with
+// attributes or per-pixel alpha (those are blended from the surface's own pixels), or draws on a surface of its own (a child of another DPI awareness).
+bool window_picture_place_locked(uint32_t hwnd, uint32_t* top, uint32_t* surface, gdi::Rect* client);
 bool present_to_window_locked(uint32_t hwnd, ConstByteView pixels, uint32_t width, uint32_t height, uint32_t pitch, bool rgba);                       // SC_CLOSE, SC_MINIMIZE, SC_MAXIMIZE, SC_RESTORE
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------
