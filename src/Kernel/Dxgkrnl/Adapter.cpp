@@ -3473,6 +3473,8 @@ Adapter::~Adapter() {
   running_.clear();   // (streams between two slices: before their submissions go)
   for (uint64_t i = 0; i < contexts_.count(); ++i) {
     contexts_[i]->queue.clear();
+    if (contexts_[i]->realtime && lock_scheduler_) lock_scheduler_->adjust_gate_realtime(contexts_[i]->owner, -1, 0);
+    contexts_[i]->realtime = false;
     if (contexts_[i]->entity) scheduler_->remove_entity(contexts_[i]->entity, 0);   // (the scheduler may be the device's and outlive the adapter)
     contexts_[i]->entity = 0;
   }
@@ -3891,6 +3893,8 @@ void Adapter::destroy_context(const SharedPointer<ContextObject>& context) {
     if (s->kind == SubmissionKind::Signal) s->sync->signal(s->value);
   context->queue.clear();
   context->queued_bytes = 0;
+  if (context->realtime && lock_scheduler_) lock_scheduler_->adjust_gate_realtime(context->owner, -1, scheduler_now());
+  context->realtime = false;
   if (context->entity) scheduler_->remove_entity(context->entity, scheduler_now());
   context->entity = 0;
   context->ready = false;
@@ -3899,6 +3903,13 @@ void Adapter::destroy_context(const SharedPointer<ContextObject>& context) {
       contexts_.remove_at(i);
       break;
     }
+}
+
+void Adapter::set_context_realtime(ContextObject& context, bool realtime) {
+  if (!context.entity || context.realtime == realtime) return;
+  context.realtime = realtime;
+  scheduler_->set_entity_realtime(context.entity, realtime);
+  if (lock_scheduler_) lock_scheduler_->adjust_gate_realtime(context.owner, realtime ? 1 : -1, scheduler_now());
 }
 
 void Adapter::set_context_priority(ContextObject& context, int32_t priority, bool in_process) {

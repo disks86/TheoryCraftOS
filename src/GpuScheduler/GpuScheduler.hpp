@@ -79,6 +79,11 @@ class IScheduler {
   virtual void leave(uint64_t now_ns, bool charge, uint64_t discount_ns = 0) = 0;
   // Time that is `client`'s whoever spent it: a wait for work a device was left to finish on its own (IDeferredWork).
   virtual void charge_client(ClientId client, uint64_t cost_ns, uint64_t now_ns) = 0;
+  // Should the thread inside the gate let go now, were it able to (it does its work in steps)? True when a waiting thread's client would go through before
+  // the holder's if the holder asked again.
+  virtual bool gate_should_yield(uint64_t now_ns) const = 0;
+  // A client's claims to go through the gate as realtime (FairQueue::adjust_gate_realtime).
+  virtual void adjust_gate_realtime(ClientId client, int32_t delta, uint64_t now_ns) = 0;
 
   virtual uint32_t statistics(ArrayView<ClientStatistics> out) const = 0;
   virtual SchedulerStatistics totals() const = 0;
@@ -203,6 +208,15 @@ class Scheduler final : public IScheduler {
   void charge_client(ClientId client, uint64_t cost_ns, uint64_t now_ns) override {
     Guard g(lock_);
     queue_.gate_charge(client, cost_ns, now_ns);
+  }
+
+  bool gate_should_yield(uint64_t now_ns) const override {
+    Guard g(lock_);
+    return busy_ && head_ && queue_.gate_waiter_precedes(holder_, now_ns > held_since_ns_ ? now_ns - held_since_ns_ : 0, now_ns);
+  }
+  void adjust_gate_realtime(ClientId client, int32_t delta, uint64_t now_ns) override {
+    Guard g(lock_);
+    queue_.adjust_gate_realtime(client, delta, now_ns);
   }
 
   void leave(uint64_t now_ns, bool charge, uint64_t discount_ns = 0) override {

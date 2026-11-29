@@ -248,6 +248,38 @@ class FairQueue {
     count_ready(c, Domain::Gate, false, now_ns);
     return c.id;
   }
+  // A client with a realtime claim on the gate (it has realtime work elsewhere: a process with a realtime context, at the lock its calls go through) goes
+  // through before the clients of every class; `delta` adds to or takes from the count of its claims.
+  void adjust_gate_realtime(ClientId client, int32_t delta, uint64_t now_ns) {
+    const int64_t i = ensure_client(client, now_ns);
+    if (i < 0) return;
+    Client& c = clients_[static_cast<uint64_t>(i)];
+    c.gate_realtime = c.gate_realtime + delta > 0 ? c.gate_realtime + delta : 0;
+  }
+  // Would a client waiting at the gate be let through before `holder` if `holder`, which has been inside for `held_ns`, came out and asked again? (Whoever is
+  // inside for long, in steps, lets go between two steps then - and not when it would only get the gate back.)
+  bool gate_waiter_precedes(ClientId holder, uint64_t held_ns, uint64_t now_ns) const {
+    const int64_t h = find_client(holder);
+    const uint32_t d = static_cast<uint32_t>(Domain::Gate);
+    uint32_t holder_band = 1;
+    uint64_t holder_time = 0;
+    if (h >= 0) {
+      const Client& c = clients_[static_cast<uint64_t>(h)];
+      holder_band = band_now(c, Domain::Gate);
+      constexpr uint64_t kMaxCost = ~uint64_t{0} / (128 * 4096);
+      const uint64_t step = (held_ns < kMaxCost ? held_ns : kMaxCost) * 100 / weight(c);
+      holder_time = step > ~uint64_t{0} - c.vruntime ? ~uint64_t{0} : c.vruntime + step;
+    }
+    for (uint64_t i = 0; i < clients_.count(); ++i) {
+      const Client& c = clients_[i];
+      if (!c.used || !c.ready[d] || static_cast<int64_t>(i) == h) continue;
+      if (h < 0) return true;
+      const uint32_t b = band_now(c, Domain::Gate);
+      if (b > holder_band || (b == holder_band && c.vruntime < holder_time)) return true;
+      if (b < holder_band && now_ns > c.ready_since[d] && now_ns - c.ready_since[d] > config_.max_wait_ns[static_cast<uint32_t>(c.priority_class)]) return true;
+    }
+    return false;
+  }
   // (also: time a device reports as `client`'s after the fact - IDeferredWork)
   void gate_charge(ClientId client, uint64_t cost_ns, uint64_t now_ns) {
     const int64_t i = find_client(client);
@@ -313,6 +345,7 @@ class FairQueue {
     uint64_t gpu_ns = 0, runs = 0, max_wait_ns = 0, waited_ns = 0, retired_ns = 0;
     uint32_t ready[2] = {0, 0};     // per Domain: entities with work, threads at the gate
     int32_t ready_realtime = 0;     // (of the entities with work: the realtime ones)
+    int32_t gate_realtime = 0;      // (adjust_gate_realtime: its claims to go through the gate as realtime)
     uint32_t entities = 0;
     uint32_t queue = 0;             // hardware mode
     PriorityClass priority_class = PriorityClass::Normal;
@@ -333,7 +366,9 @@ class FairQueue {
 
   static uint32_t band(const Client& c) { return c.priority_class == PriorityClass::Realtime ? 2 : c.priority_class == PriorityClass::Idle ? 0 : 1; }
   // (the band its work of `domain` competes in now: queued work of a client that has a realtime entity ready is realtime work)
-  static uint32_t band_now(const Client& c, Domain domain) { return domain == Domain::Queue && c.ready_realtime > 0 ? 2 : band(c); }
+  static uint32_t band_now(const Client& c, Domain domain) {
+    return (domain == Domain::Queue ? c.ready_realtime > 0 : c.gate_realtime > 0) ? 2 : band(c);
+  }
   uint64_t weight(const Client& c) const {
     return uint64_t{config_.class_weight[static_cast<uint32_t>(c.priority_class)]} * (c.id == foreground_ ? config_.foreground_boost : 1);
   }
@@ -348,7 +383,7 @@ class FairQueue {
   }
   // The GPU itself counts this client's time (it has a queue of its own on a GPU with runtime accounting): what the runner charges is not added on top.
   bool counted(const Client& c) const { return hardware_ && caps_.runtime_accounting && c.queue && !c.shared; }
-  static bool quiet(const Client& c) { return c.entities == 0 && c.ready[0] + c.ready[1] == 0; }
+  static bool quiet(const Client& c) { return c.entities == 0 && c.ready[0] + c.ready[1] == 0 && c.gate_realtime == 0; }
 
   int64_t ensure_client(ClientId id, uint64_t now_ns) {
     (void)now_ns;

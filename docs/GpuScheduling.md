@@ -13,6 +13,7 @@ and only sets its policy.
 | `src/GpuScheduler/GpuThread.hpp` | the calling thread's client (`kernel::Thread::gpu_*`), `ActingFor`, the clock |
 | `src/Graphics/Graphics3D/ScheduledDevice.hpp` | the device wrapper every thread goes through (`RenderNode` puts it on the GPU's device) |
 | `src/Kernel/Dxgkrnl/Adapter.cpp` | Direct3D's contexts as the scheduler's entities (`pump_one`) |
+| `src/Kernel/Dxgkrnl/SchedulerLock.hpp` | the Direct3D kernel's lock as a gate of the scheduler |
 | `tests/GpuSchedulerTest.cpp` | host test: policy on simulated time, a model check, threads at the gate, a simulated GPU with queues (ASan+UBSan and TSan) |
 | `tests/DxgkrnlTest.cpp` `test_gpu_scheduling`, `test_gpu_hardware_scheduling` | the Direct3D layer on the scheduler, in both modes |
 | `tests/windows/gpuschedtest.c` | two processes sharing the GPU on the real kernel (`tests/d3d12_qemu.sh gpuschedtest`) |
@@ -95,6 +96,21 @@ The Direct3D layer's worker thread runs the contexts' queues, one submission at 
 Before, both ran every queue empty, so a program waiting for its own frame also ran every other process's backlog first. Destroying
 a device or context, exports and `context_idle` still run everything.
 
+## The layer's lock
+
+Every call into the Direct3D kernel holds its one lock, and so does the worker while it runs a slice of a stream. The lock is a gate
+of the scheduler with accounts of its own (`dxgk::SchedulerLock`), not a mutex that serves callers in the order they came:
+
+- The waiting thread of the client that has held the lock least for its class and weight goes next. A client is a process, or a
+  kernel thread such as the worker, which is a High client there.
+- The time a thread holds the lock is charged to its client: checking and queueing a stream, or running a slice.
+- A process with a realtime context goes through before every class.
+- The classes and the foreground process are set on the lock as on the adapters' schedulers.
+- The worker lets go between two slices of a stream when a waiting thread's client would get the lock before it
+  (`gate_should_yield`), and not for one that would only hand the lock back to it.
+
+`Kernel::query_lock` gives how often the lock was taken and waited for, and how long each client held it.
+
 ## Measured on the real kernel
 
 `tests/d3d12_qemu.sh gpuschedtest` (QEMU, 4 cores, Venus on the host's GPU). One process draws pieces of work of about 4 ms as fast as
@@ -111,13 +127,17 @@ it can; a second process never stops drawing on eight queues, with three pieces 
 With slices, a third run: next to a process whose every piece of work takes 56 ms (one stream of many passes), a frame of little
 work waits 12 ms (median; 14 ms at 90%), not for a whole piece.
 
-A `GLOBAL_REALTIME` queue (the program run with an administrator's token and the privilege enabled) measured the same as a normal
-queue in both of these: 110 pieces a second (48%) next to the second process, and 12 ms for a light frame behind 34 ms pieces. Its
-work is picked first, but what it waits for here is not the pick: it is the Direct3D layer's lock, and the device's round trip that
-ends the slice of the stream that is running when it comes (under QEMU a fenced virtio-gpu command is answered at the host's next
-poll, several milliseconds later). The scheduler's own test shows the order on simulated time.
+A `GLOBAL_REALTIME` queue (the program run with an administrator's token and the privilege enabled) measures about the same as a
+normal queue in both of these: 110 to 115 pieces a second (48% to 50%) next to the second process, and 12 ms for a light frame behind
+34 ms pieces. Its work is picked first and its calls get the lock first, but what it waits for here is the piece of the other
+process's stream that is running when it comes, and the device's round trip that ends that piece's slice (under QEMU a fenced
+virtio-gpu command is answered at the host's next poll, several milliseconds later; stopping the other stream sooner cost more than
+it saved). The scheduler's own test shows the order on simulated time.
 
-The two processes are also limited by their own threads and by the Direct3D layer's lock (see "Not done"), so the share is not what
+With the lock ordered by the scheduler (it was first come, first served), the class of the other process counts for more: next to
+a High process the program has 28% to 29% of its solo rate, where it had 33%; on simulated time the share is 20%.
+
+The two processes are also limited by their own threads and by what each holds the layer's lock for, so the share is not what
 the scheduler's own test measures on simulated time (0.50, and 0.20 against a High process).
 
 ## Hardware mode
@@ -186,6 +206,7 @@ each program's share of the GPU's time since the last update ("GPU %", from `Ker
 - A Venus submit whose completion is deferred: the wait for it is charged to the client that submitted it, whoever waits
   (`gpusched::IDeferredWork`). GPU time nobody had to wait for is not counted.
 - Hardware mode ignores a context's weight priority (the queue's policy comes from the class alone).
-- The Direct3D layer still validates and queues a stream under its one lock, in the order callers arrive; that part is not scheduled.
+- A stream is still checked and queued under the layer's one lock. The lock is ordered by the scheduler now, but one caller at a time
+  holds it, and a slice of a stream is not interrupted for a caller.
 - OpenGL from a program is charged to the program's process only when it draws on the program's own thread.
 

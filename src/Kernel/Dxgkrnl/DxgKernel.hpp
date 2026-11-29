@@ -37,6 +37,7 @@
 #pragma once
 #include "Kernel/Dxgkrnl/Adapter.hpp"
 #include "Kernel/Dxgkrnl/HandleTable.hpp"
+#include "Kernel/Dxgkrnl/SchedulerLock.hpp"
 #include "Kernel/Sync.hpp"
 
 namespace dxgk {
@@ -220,6 +221,8 @@ class Kernel {
   void set_foreground_process(ProcessId pid);
   // The scheduler of adapter `index`: its mode and counts, and its clients (as many as fit in `clients`; *count: how many there are).
   NtStatus query_scheduler(uint32_t index, gpusched::SchedulerStatistics* totals, ArrayView<gpusched::ClientStatistics> clients, uint32_t* count);
+  // The same for the kernel's lock (SchedulerLock.hpp): how often it was taken and waited for, and how long each client held it.
+  void query_lock(gpusched::SchedulerStatistics* totals, ArrayView<gpusched::ClientStatistics> clients, uint32_t* count);
   // Every GPU's time by client: the schedulers' clients merged (a scheduler that several adapters share counts once; a client of several schedulers has its
   // times and runs added up, its longest wait the longest, its class and queue the first's). As many as fit in `clients`; *count: how many there are.
   void query_gpu_clients(ArrayView<gpusched::ClientStatistics> clients, uint32_t* count);
@@ -356,7 +359,9 @@ class Kernel {
   NtStatus create_pipeline_locked(Process& p, Handle device, const PipelineDesc& desc, Handle* pipeline);
 
   allocators::IAllocator& allocator_;
-  kernel::Mutex lock_{true};   // (fair: the work signal's thread takes it again and again, and a program's calls must get their turn between its submissions)
+  // (a gate of the GPU scheduler, not a mutex: the work signal's thread takes it again and again, and which of the programs' calls gets it in between is by
+  // class and share, not by arrival - SchedulerLock.hpp. Declared before the adapters, which tell it of realtime contexts until they go.)
+  SchedulerLock lock_;
   IWaitHook* hook_ = nullptr;
   IWorkSignal* work_signal_ = nullptr;
   uint32_t next_luid_ = 1, next_token_ = 0x1000;

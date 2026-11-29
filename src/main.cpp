@@ -2517,6 +2517,9 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       void work_queued() override { queued.set(); }      // (from inside the kernel's lock: only a wake-up)
       static void main(void* self) {
         DxgWorker* w = static_cast<DxgWorker*>(self);
+        // (at the Direct3D kernel's lock the worker is a client like the programs whose calls wait there, of four times a program's weight: what it runs
+        // while it holds the lock is every program's work - SchedulerLock.hpp)
+        gpusched::set_thread_class(gpusched::PriorityClass::High);
         for (;;) {
           w->queued.wait();
           if (__atomic_load_n(&w->stop, __ATOMIC_ACQUIRE)) return;

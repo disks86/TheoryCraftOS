@@ -255,6 +255,7 @@ class ContextObject {
   ProcessId owner = 0;        // the GPU scheduler's client: the process whose work this is
   uint32_t entity = 0;        // the GPU scheduler's entity for this queue (GpuScheduler/GpuScheduler.hpp)
   bool ready = false;         // what the scheduler was last told: the head of the queue can run
+  bool realtime = false;      // a realtime context (Adapter::set_context_realtime): its process has a realtime claim at the kernel's lock
   bool lost = false;       // a submission failed: nothing more runs on this context
   uint64_t queued_bytes = 0;
   List<UniquePointer<Submission>> queue;

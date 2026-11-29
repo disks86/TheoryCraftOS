@@ -126,9 +126,9 @@ class Adapter {
   void set_context_priority(ContextObject& context, int32_t priority, bool in_process);
   int32_t context_priority(const ContextObject& context, bool in_process) const;
   // A realtime context's work goes before every other process's (gpusched's realtime entity).
-  void set_context_realtime(ContextObject& context, bool realtime) {
-    if (context.entity) scheduler_->set_entity_realtime(context.entity, realtime);
-  }
+  void set_context_realtime(ContextObject& context, bool realtime);
+  // The scheduler of the kernel's lock (SchedulerLock.hpp): told which processes have realtime contexts, whose calls go through the lock first.
+  void set_lock_scheduler(gpusched::IScheduler* scheduler) { lock_scheduler_ = scheduler; }
   bool context_realtime(const ContextObject& context) const { return context.entity && scheduler_->entity_realtime(context.entity); }
   // Is the allocation named by a submission waiting in some queue?
   bool allocation_in_use(const Allocation& a) const;
@@ -202,6 +202,7 @@ class Adapter {
   List<UniquePointer<RunningStream>> running_;
   uint64_t slice_start_ns_ = 0;                      // (the slice being run: when it began, and whether another context had work then)
   bool slice_others_ = false;
+  gpusched::IScheduler* lock_scheduler_ = nullptr;   // (set_lock_scheduler)
   bool (*yield_hint_)(void*) = nullptr;              // (set_yield_hint)
   void* yield_context_ = nullptr;
   IPresentTap* present_tap_ = nullptr;

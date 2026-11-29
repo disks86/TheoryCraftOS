@@ -1167,6 +1167,11 @@ void test_realtime_context() {
     req.put32(static_cast<uint32_t>(EscapeOp::SetContextRealtime)), req.put32(e.ctx);
     CHECK(e.kernel.escape(kPid, e.dev, req.view(), reply.writable_view(), &reply_bytes) == status::kInvalidParameter);
     CHECK(e.kernel.set_context_realtime(kPid, e.ctx, false) == status::kSuccess && e.kernel.get_context_realtime(kPid, e.ctx, &realtime) == status::kSuccess && !realtime);
+    // The kernel's lock is a gate of the scheduler with accounts of its own: every call went through it (nobody had to wait: one thread).
+    gpusched::SchedulerStatistics lock_totals;
+    uint32_t lock_clients = 0;
+    e.kernel.query_lock(&lock_totals, ArrayView<gpusched::ClientStatistics>(), &lock_clients);
+    CHECK(lock_totals.gate_entries > 40 && lock_totals.gate_waits == 0 && lock_clients >= 1 && lock_totals.mode == gpusched::Mode::Software);
     CHECK(e.kernel.set_context_realtime(kPid, 0x7777, true) == status::kInvalidHandle && e.kernel.get_context_realtime(kPid, 0x7777, &realtime) == status::kInvalidHandle);
     // A process that has a class and never opened the kernel (a niced Linux program that draws nothing): gone with its class when it ends.
     uint32_t clients = 0;

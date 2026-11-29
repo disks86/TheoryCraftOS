@@ -771,6 +771,70 @@ void test_gate_and_entities() {
   CHECK(time(4242) == 0);
 }
 
+// The gate as a lock that a thread holds for long, in steps (the Direct3D kernel's lock and its worker): the holder is told to let go when a waiting
+// thread's client would get the gate before it, and not when it would only get the gate back; a client with a realtime claim goes through before every
+// class, for as long as it has the claim.
+void test_gate_as_lock() {
+  TestAllocator a;
+  {
+    Scheduler<NoLock> lock(a);
+    lock.configure(Config{}, nullptr);
+    struct Flag final : GateWaiter {
+      bool granted = false;
+      void grant() override { granted = true; }
+    };
+    constexpr ClientId kWorker = kThreadClient | 7, kLight = 1, kHeavy = 2, kRealtime = 3;
+    // The heavy client has held the lock for 50 ms already; the light one never.
+    Flag in;
+    CHECK(lock.enter(kHeavy, kClassUnset, in, 0));
+    lock.leave(50 * kMs, true);
+    CHECK(lock.enter(kLight, kClassUnset, in, 50 * kMs));
+    lock.leave(50 * kMs, true);
+    // The worker (High: four times the weight) is inside. Nobody waits: no reason to let go.
+    Flag worker;
+    CHECK(lock.enter(kWorker, static_cast<uint8_t>(PriorityClass::High), worker, 50 * kMs));
+    CHECK(!lock.gate_should_yield(60 * kMs));
+    // The heavy client waits: it has had far more of the lock than the worker will have had - the worker keeps going.
+    Flag heavy, light, realtime;
+    CHECK(!lock.enter(kHeavy, kClassUnset, heavy, 51 * kMs));
+    CHECK(!lock.gate_should_yield(52 * kMs));
+    // The light client waits too: it goes before the worker once the worker has held the lock for a while (its weighted time passes the light one's).
+    CHECK(!lock.enter(kLight, kClassUnset, light, 52 * kMs));
+    CHECK(lock.gate_should_yield(54 * kMs));
+    lock.leave(54 * kMs, true);
+    CHECK(light.granted && !heavy.granted);
+    // A realtime claim: that client's thread goes before the others whatever it has had, and the holder is told to let go at once.
+    lock.adjust_gate_realtime(kRealtime, 1, 54 * kMs);
+    lock.charge_client(kRealtime, 500 * kMs, 54 * kMs);
+    CHECK(!lock.enter(kRealtime, kClassUnset, realtime, 54 * kMs));
+    CHECK(lock.gate_should_yield(54 * kMs));
+    lock.leave(55 * kMs, true);
+    CHECK(realtime.granted && !heavy.granted);
+    lock.leave(56 * kMs, true);
+    CHECK(heavy.granted);
+    // The claim given up (and given up once more than it was made: no less than none): a client like any other, far behind now.
+    lock.adjust_gate_realtime(kRealtime, -1, 56 * kMs);
+    lock.adjust_gate_realtime(kRealtime, -1, 56 * kMs);
+    Flag again, other;
+    CHECK(!lock.enter(kRealtime, kClassUnset, again, 56 * kMs) && !lock.enter(kLight, kClassUnset, other, 56 * kMs));
+    lock.leave(57 * kMs, true);
+    CHECK(other.granted && !again.granted);
+    lock.leave(58 * kMs, true);
+    CHECK(again.granted);
+    lock.leave(59 * kMs, true);
+    CHECK(!lock.gate_should_yield(60 * kMs));   // (nobody inside)
+    // A client that waits for the lock longer than its class allows, behind a holder of a higher band: the holder is told.
+    CHECK(lock.set_client_class(kLight, PriorityClass::Idle, 60 * kMs));
+    Flag idle;
+    CHECK(lock.enter(kWorker, kClassUnset, worker, 60 * kMs) && !lock.enter(kLight, kClassUnset, idle, 60 * kMs));
+    CHECK(!lock.gate_should_yield(100 * kMs) && lock.gate_should_yield(2200 * kMs));
+    lock.leave(2200 * kMs, true);
+    CHECK(idle.granted);
+    lock.leave(2201 * kMs, true);
+  }
+  CHECK(a.live == 0);
+}
+
 // --- Hardware mode ---------------------------------------------------------------------------------------------------------------------------------------------------
 
 // A GPU that schedules by itself: queues with a level and a time slice; the highest level with work runs, its queues in turn for a slice each; work of a queue
@@ -1037,6 +1101,7 @@ int main() {
   test_model();
   test_gate_threads();
   test_gate_and_entities();
+  test_gate_as_lock();
   test_hardware_mode();
   printf("GpuSchedulerTest: %d checks, %d failed\n", g_checks.load(), g_failed.load());
   return g_failed ? 1 : 0;
