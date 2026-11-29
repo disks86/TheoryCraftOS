@@ -88,6 +88,8 @@ static const VkExtensionProperties kInstanceExtensions[] = {
 };
 static const VkExtensionProperties kDeviceExtensions[] = {
     {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_SWAPCHAIN_SPEC_VERSION},
+    /* (the queue's priority against other programs' queues: the kernel's GPU scheduler, see vkCreateDevice) */
+    {VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME, VK_EXT_GLOBAL_PRIORITY_SPEC_VERSION},
 #if VK_OS_EXTERNAL_MEMORY_FD
     {VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_SPEC_VERSION},
     {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_FD_SPEC_VERSION},
@@ -420,8 +422,23 @@ VKAPI VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physical, const VkDevi
     for (uint32_t i = 0; i < sizeof have / sizeof(VkBool32); ++i)
       if (want[i] && !got[i]) return VK_ERROR_FEATURE_NOT_PRESENT;
   }
-  for (uint32_t i = 0; i < ci->queueCreateInfoCount; ++i)
+  /* VK_EXT_global_priority: the queue's priority against the queues of other programs. LOW, MEDIUM and HIGH are the weight of the kernel context's work in the
+   * GPU scheduler (D3DKMTSetContextSchedulingPriority -4, 0, 4: about 0.45, 1 and 2.2 times a share); REALTIME, which would put the queue before every other
+   * program's work, is not given to a program: VK_ERROR_NOT_PERMITTED_EXT, as the extension says for a priority the caller may not have. */
+  int global_priority = 0;
+  for (uint32_t i = 0; i < ci->queueCreateInfoCount; ++i) {
     if (ci->pQueueCreateInfos[i].queueFamilyIndex != 0 || ci->pQueueCreateInfos[i].queueCount > 1) return VK_ERROR_INITIALIZATION_FAILED;
+    for (const VkBaseInStructure *s = ci->pQueueCreateInfos[i].pNext; s; s = s->pNext) {
+      if (s->sType != VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_EXT) continue;
+      switch (((const VkDeviceQueueGlobalPriorityCreateInfoEXT *)s)->globalPriority) {
+        case VK_QUEUE_GLOBAL_PRIORITY_LOW_EXT: global_priority = -4; break;
+        case VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_EXT: global_priority = 0; break;
+        case VK_QUEUE_GLOBAL_PRIORITY_HIGH_EXT: global_priority = 4; break;
+        case VK_QUEUE_GLOBAL_PRIORITY_REALTIME_EXT: return VK_ERROR_NOT_PERMITTED_EXT;
+        default: return VK_ERROR_INITIALIZATION_FAILED;
+      }
+    }
+  }
   Device *d = vk_alloc(sizeof(Device));
   if (!d) return VK_ERROR_OUT_OF_HOST_MEMORY;
   d->h.magic = MAGIC_DEVICE;
@@ -452,6 +469,22 @@ VKAPI VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physical, const VkDevi
     return VK_ERROR_INITIALIZATION_FAILED;
   }
   d->ctx = get32(cargs, 32);
+  if (global_priority != 0) {
+    uint8_t pargs[8];
+    put32(pargs, 0, d->ctx);
+    put32(pargs, 4, (uint32_t)global_priority);
+    st = kmt(TCOS_DXG_SET_CONTEXT_SCHEDULING_PRIORITY, pargs);
+    if (!STATUS_OK(st)) {
+      trace_status("D3DKMTSetContextSchedulingPriority", (uint32_t)st);
+      uint8_t a[4];
+      put32(a, 0, d->ctx);
+      kmt(TCOS_DXG_DESTROY_CONTEXT, a);
+      put32(a, 0, d->dev);
+      kmt(TCOS_DXG_DESTROY_DEVICE, a);
+      vk_free(d);
+      return VK_ERROR_INITIALIZATION_FAILED;
+    }
+  }
   d->dma = (uint8_t *)(uintptr_t)get64(cargs, 40);
   d->dma_bytes = get32(cargs, 48);
   d->alloc_list = (uint8_t *)(uintptr_t)get64(cargs, 56);

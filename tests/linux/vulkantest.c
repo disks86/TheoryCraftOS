@@ -449,6 +449,40 @@ static void test_device(VkInstance instance, VkPhysicalDevice pd, unsigned numbe
     check(0, "vkCreateDevice");
     return;
   }
+  /* VK_EXT_global_priority (the system's own driver, through /dev/dxg: on Venus the host's driver decides): a queue of LOW or HIGH priority is made - the weight
+   * of its work in the kernel's GPU scheduler -, one of REALTIME is VK_ERROR_NOT_PERMITTED_EXT. */
+  {
+    static VkExtensionProperties listed[512];
+    uint32_t listed_count = 512;
+    int has_ext = 0, has_khr = 0;
+    if (vkEnumerateDeviceExtensionProperties(pd, NULL, &listed_count, listed) >= 0)
+      for (uint32_t i = 0; i < listed_count; ++i) {
+        const char *n = listed[i].extensionName, *e = "VK_EXT_global_priority", *k = "VK_KHR_global_priority";
+        int is_ext = 1, is_khr = 1;
+        for (int c = 0; c < 24 && (n[c] || e[c]); ++c) {
+          if (n[c] != e[c]) is_ext = 0;
+          if (n[c] != k[c]) is_khr = 0;
+        }
+        has_ext |= is_ext, has_khr |= is_khr;
+      }
+    if (has_ext && !has_khr) {
+      const VkQueueGlobalPriorityEXT asked[4] = {VK_QUEUE_GLOBAL_PRIORITY_LOW_EXT, VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_EXT, VK_QUEUE_GLOBAL_PRIORITY_HIGH_EXT, VK_QUEUE_GLOBAL_PRIORITY_REALTIME_EXT};
+      for (int i = 0; i < 4; ++i) {
+        VkDeviceQueueGlobalPriorityCreateInfoEXT gp = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_EXT};
+        gp.globalPriority = asked[i];
+        VkDeviceQueueCreateInfo q2 = qc;
+        q2.pNext = &gp;
+        const char *names[2] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, "VK_EXT_global_priority"};
+        VkDeviceCreateInfo d2 = dc;
+        d2.pQueueCreateInfos = &q2, d2.enabledExtensionCount = 2, d2.ppEnabledExtensionNames = names;
+        VkDevice other = NULL;
+        const VkResult made = vkCreateDevice(pd, &d2, NULL, &other);
+        if (i == 3) check(made == VK_ERROR_NOT_PERMITTED_EXT && !other, "global priority: REALTIME is not given");
+        else check(made == VK_SUCCESS && other, "global priority: a device with a queue of LOW, MEDIUM or HIGH");
+        if (made == VK_SUCCESS && other) vkDestroyDevice(other, NULL);
+      }
+    }
+  }
   vkGetDeviceQueue(r->dev, 0, 0, &r->queue);
   VkCommandPoolCreateInfo pc = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
   pc.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;

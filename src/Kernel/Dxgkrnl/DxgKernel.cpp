@@ -168,6 +168,8 @@ uint32_t Kernel::add_adapter(graphics::IGraphicsDevice& device, const AdapterCon
   if (luid.low == 0 && luid.high == 0) luid.low = next_luid_++;
   UniquePointer<Adapter> a = UniquePointer<Adapter>::make(allocator_, allocator_, device, config, index, luid);
   if (a) a->set_present_tap(present_tap_);
+  // (a stream that has run for its slice stops for a thread standing at this lock: the worker lets the lock go between slices - pump_one)
+  if (a) a->set_yield_hint([](void* kernel) { return static_cast<Kernel*>(kernel)->lock_.contended(); }, this);
   if (!a || !adapters_.push_back(util::move(a))) return kInvalidIndex;
   return index;
 }
@@ -486,22 +488,22 @@ NtStatus Kernel::destroy_context(ProcessId pid, Handle context) {
 
 // --- GPU scheduling ------------------------------------------------------------------------------------------------------------------------------------------
 
-NtStatus Kernel::set_context_priority(ProcessId pid, Handle context, int32_t priority) {
+NtStatus Kernel::set_context_priority(ProcessId pid, Handle context, int32_t priority, bool in_process) {
   if (priority < gpusched::kMinEntityPriority || priority > gpusched::kMaxEntityPriority) return status::kInvalidParameter;
   kernel::ScopedMutex g(lock_);
   Process* p = find_process(pid);
   SharedPointer<ContextRec> rec = p ? p->contexts.get(context) : SharedPointer<ContextRec>();
   if (!rec) return status::kInvalidHandle;
-  rec->context->device->adapter().set_context_priority(*rec->context, priority);
+  rec->context->device->adapter().set_context_priority(*rec->context, priority, in_process);
   return status::kSuccess;
 }
 
-NtStatus Kernel::get_context_priority(ProcessId pid, Handle context, int32_t* priority) {
+NtStatus Kernel::get_context_priority(ProcessId pid, Handle context, int32_t* priority, bool in_process) {
   kernel::ScopedMutex g(lock_);
   Process* p = find_process(pid);
   SharedPointer<ContextRec> rec = p ? p->contexts.get(context) : SharedPointer<ContextRec>();
   if (!rec) return status::kInvalidHandle;
-  *priority = rec->context->device->adapter().context_priority(*rec->context);
+  *priority = rec->context->device->adapter().context_priority(*rec->context, in_process);
   return status::kSuccess;
 }
 
@@ -534,6 +536,37 @@ NtStatus Kernel::query_scheduler(uint32_t index, gpusched::SchedulerStatistics* 
   const uint32_t n = scheduler.statistics(clients);
   if (count) *count = n;
   return status::kSuccess;
+}
+
+void Kernel::query_gpu_clients(ArrayView<gpusched::ClientStatistics> clients, uint32_t* count) {
+  kernel::ScopedMutex g(lock_);
+  constexpr uint32_t kBatch = 64;
+  gpusched::ClientStatistics batch[kBatch];
+  uint32_t total = 0;
+  for (uint64_t a = 0; a < adapters_.count(); ++a) {
+    gpusched::IScheduler& scheduler = adapters_[a]->scheduler();
+    bool seen = false;
+    for (uint64_t before = 0; before < a; ++before) seen = seen || &adapters_[before]->scheduler() == &scheduler;
+    if (seen) continue;
+    uint32_t n = scheduler.statistics(ArrayView<gpusched::ClientStatistics>(batch, kBatch));
+    if (n > kBatch) n = kBatch;   // (the first 64 clients of a scheduler: more than draw at once in practice)
+    for (uint32_t i = 0; i < n; ++i) {
+      gpusched::ClientStatistics* merged = nullptr;
+      for (uint32_t k = 0; k < total && k < clients.size() && !merged; ++k)
+        if (clients[k].client == batch[i].client) merged = &clients[k];
+      if (merged) {
+        merged->gpu_time_ns += batch[i].gpu_time_ns;
+        merged->runs += batch[i].runs;
+        merged->waited_ns += batch[i].waited_ns;
+        merged->entities += batch[i].entities;
+        if (batch[i].max_wait_ns > merged->max_wait_ns) merged->max_wait_ns = batch[i].max_wait_ns;
+        continue;
+      }
+      if (total < clients.size()) clients[total] = batch[i];
+      ++total;
+    }
+  }
+  if (count) *count = total;
 }
 
 // --- Allocations ---------------------------------------------------------------------------------------------------------------------------------------------

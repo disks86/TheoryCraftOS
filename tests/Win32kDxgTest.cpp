@@ -1031,7 +1031,7 @@ void test_render_and_present() {
     }
   }
 
-  // Scheduling priority: both kinds are kept for the Get calls, and the GPU scheduler's entity has their sum
+  // Scheduling priority: both kinds are kept for the Get calls, and the GPU scheduler's entity has each (its weight, and its place in the process)
   w.zero(kA, 8);
   w.put32(kA, ctx.handle);
   CHECK(w.call(WN::NtGdiDdDDIGetContextSchedulingPriority, kA) == kOk && w.get32(kA + 4) == 0);
@@ -1045,11 +1045,13 @@ void test_render_and_present() {
   CHECK(w.call(WN::NtGdiDdDDISetContextInProcessSchedulingPriority, kA) == kOk);
   w.put32(kA + 4, 0);
   CHECK(w.call(WN::NtGdiDdDDIGetContextInProcessSchedulingPriority, kA) == kOk && w.get32(kA + 4) == 2);
-  int32_t effective = 99;
-  CHECK(m.kernel.get_context_priority(100, ctx.handle, &effective) == kOk && effective == -1);
+  int32_t effective = 99, weight = 99;
+  CHECK(m.kernel.get_context_priority(100, ctx.handle, &effective) == kOk && effective == 2);
+  CHECK(m.kernel.get_context_priority(100, ctx.handle, &weight, false) == kOk && weight == -3);
   w.put32(kA + 4, uint32_t(-7));
   CHECK(w.call(WN::NtGdiDdDDISetContextInProcessSchedulingPriority, kA) == kOk);
-  CHECK(m.kernel.get_context_priority(100, ctx.handle, &effective) == kOk && effective == -7);      // (-3 and -7: clamped)
+  CHECK(m.kernel.get_context_priority(100, ctx.handle, &effective) == kOk && effective == -7);
+  CHECK(m.kernel.get_context_priority(100, ctx.handle, &weight, false) == kOk && weight == -3);      // (each call sets its own)
   w.put32(kA + 4, uint32_t(-8));
   CHECK(w.call(WN::NtGdiDdDDISetContextInProcessSchedulingPriority, kA) == kInvalidParameter);
   w.put32(kA + 4, 0);
@@ -1057,6 +1059,7 @@ void test_render_and_present() {
   w.put32(kA + 4, 0);
   CHECK(w.call(WN::NtGdiDdDDISetContextInProcessSchedulingPriority, kA) == kOk && w.call(WN::NtGdiDdDDISetContextSchedulingPriority, kA) == kOk);
   CHECK(m.kernel.get_context_priority(100, ctx.handle, &effective) == kOk && effective == 0);
+  CHECK(m.kernel.get_context_priority(100, ctx.handle, &weight, false) == kOk && weight == 0);
   w.put32(kA, 0x999);
   CHECK(w.call(WN::NtGdiDdDDIGetContextSchedulingPriority, kA) == kInvalidHandle);
   // The class of the process's GPU work (D3DKMTSet/GetProcessSchedulingPriorityClass(process handle, class)): IDLE 0 .. REALTIME 5, by the pseudo-handle of the caller.

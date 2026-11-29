@@ -17,6 +17,7 @@
  */
 
 #include "SystemMonitor.hpp"
+#include "Kernel/Dxgkrnl/DxgKernel.hpp"
 #include "Hardware/CentralProcessingUnit/CpuTemperature.hpp"
 #include "Hardware/HardwareMonitor/SystemHardwareMonitor.hpp"
 #include "Kernel/Thread.hpp"
@@ -73,6 +74,20 @@ uint32_t SystemMonitor::processes(desktop::TaskProcess* out, uint32_t capacity) 
     p.memory_bytes = info[i].memory_bytes;
   }
   release_view(heap_, info);
+  // The time each program's GPU work took, from the GPU schedulers (docs/GpuScheduling.md).
+  if (dxgk::Kernel* dxg = dxgk::system_kernel()) {
+    constexpr uint32_t kClients = 128;
+    ArrayView<gpusched::ClientStatistics> clients = allocate_view<gpusched::ClientStatistics>(heap_, kClients);
+    if (!clients.empty()) {
+      uint32_t count = 0;
+      dxg->query_gpu_clients(clients, &count);
+      if (count > kClients) count = kClients;
+      for (const gpusched::ClientStatistics& c : clients.first(count))
+        for (uint32_t i = 0; i < n; ++i)
+          if (out[i].id == c.client) out[i].gpu_time_ns = c.gpu_time_ns;
+      release_view(heap_, clients);
+    }
+  }
   return n;
 }
 

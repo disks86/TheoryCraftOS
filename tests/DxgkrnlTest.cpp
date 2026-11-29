@@ -913,6 +913,16 @@ void test_gpu_scheduling() {
     CHECK(client_of(e, kPid, &clients, &totals).runs == 10 && client_of(e, kOther).runs == 10);
     CHECK(clients == 2 && totals.mode == gpusched::Mode::Software && totals.entities == 5 && totals.picks == 20);
     CHECK(client_of(e, kPid).entities == 4 && client_of(e, kPid).gpu_time_ns == 10'000'000 && client_of(e, kOther).gpu_time_ns == 10'000'000);
+    {
+      // (the same through the list of every GPU's clients, which the task manager reads; one scheduler here)
+      gpusched::ClientStatistics all[4];
+      uint32_t n = 0;
+      e.kernel.query_gpu_clients(ArrayView<gpusched::ClientStatistics>(all, 4), &n);
+      CHECK(n == 2 && all[0].gpu_time_ns == 10'000'000 && all[1].gpu_time_ns == 10'000'000 && all[0].client != all[1].client);
+      e.kernel.query_gpu_clients(ArrayView<gpusched::ClientStatistics>(all, 1), &n);
+      CHECK(n == 2);
+      e.kernel.query_gpu_clients(ArrayView<gpusched::ClientStatistics>(), nullptr);
+    }
     // The class of a process (D3DKMTSetProcessSchedulingPriorityClass): High has four times Normal's share.
     gpusched::PriorityClass c = gpusched::PriorityClass::Idle;
     CHECK(e.kernel.get_process_priority_class(kOther, &c) == status::kSuccess && c == gpusched::PriorityClass::Normal);
@@ -943,6 +953,12 @@ void test_gpu_scheduling() {
     CHECK(e.kernel.set_context_priority(kOther, a_ctx[2], 1) == status::kInvalidHandle);
     CHECK(e.kernel.get_context_priority(kPid, a_ctx[2], &priority) == status::kSuccess && priority == 5);
     CHECK(e.kernel.get_context_priority(kPid, 0x7777, &priority) == status::kInvalidHandle);
+    // (its weight against other processes' work is another number: D3DKMTSetContextSchedulingPriority)
+    CHECK(e.kernel.get_context_priority(kPid, a_ctx[2], &priority, false) == status::kSuccess && priority == 0);
+    CHECK(e.kernel.set_context_priority(kPid, a_ctx[2], -3, false) == status::kSuccess && e.kernel.set_context_priority(kPid, a_ctx[2], 8, false) == status::kInvalidParameter);
+    CHECK(e.kernel.get_context_priority(kPid, a_ctx[2], &priority, false) == status::kSuccess && priority == -3);
+    CHECK(e.kernel.get_context_priority(kPid, a_ctx[2], &priority) == status::kSuccess && priority == 5);
+    CHECK(e.kernel.set_context_priority(kPid, a_ctx[2], 0, false) == status::kSuccess);
     CHECK(e.kernel.wait_sync_gpu(kPid, a_ctx[1], gate, 1) == status::kSuccess && clear_as(e, kPid, a_ctx[1], rt_a, {0, 0, 1, 1}) == status::kSuccess);
     CHECK(e.kernel.wait_sync_gpu(kPid, a_ctx[2], gate, 1) == status::kSuccess && clear_as(e, kPid, a_ctx[2], rt_a, {1, 1, 0, 1}) == status::kSuccess);
     const uint64_t one = 1;
@@ -958,6 +974,79 @@ void test_gpu_scheduling() {
     CHECK(client_of(e, kOther, &clients).client == 0 && clients == 1);
     CHECK(e.kernel.get_process_priority_class(kOther, &c) == status::kSuccess && c == gpusched::PriorityClass::Normal);
     CHECK(e.kernel.query_scheduler(5, nullptr, ArrayView<gpusched::ClientStatistics>(), nullptr) == status::kInvalidParameter);
+    e.kernel.set_work_signal(nullptr);
+  }
+  set_scheduler_clock(nullptr);
+}
+
+// A long stream runs in slices: between two passes it lets another process's work in when that work is waiting and the stream has had its time, and goes on
+// from where it stopped. The picture is the same as when it runs in one piece, a failure in a later slice loses the context as any failure does, and a
+// stream given up between slices (its context destroyed) lets go of what it held.
+bool g_slices_forced = false;   // (DXGK_SLICES=1: every stream of every test stops wherever it can - main)
+
+void test_stream_slices() {
+  if (g_slices_forced) return;   // (the counts below are of slices by time)
+  g_fake_clock_ns = 0;
+  set_scheduler_clock(&fake_clock_ns);   // (every look at the clock is a millisecond later: with the slice at 4 ms, a stream stops every few commands)
+  {
+    Env e;
+    QuietSignal quiet;
+    e.kernel.set_work_signal(&quiet);
+    constexpr ProcessId kOther = 80;
+    Handle b_adapter = 0, b_dev = 0, b_ctx = 0, fence = 0;
+    e.open(kOther, &b_adapter, &b_dev, &b_ctx);
+    Handle rt_a = e.alloc(kTarget, Format::A8R8G8B8, 8, 8), rt_a2 = e.alloc(kTarget, Format::A8R8G8B8, 8, 8), rt_b = e.alloc(kTarget, Format::A8R8G8B8, 8, 8, 1, kOther, b_dev);
+    CHECK(e.kernel.create_sync(kPid, e.dev, SyncType::Fence, 0, 0, &fence) == status::kSuccess);
+    // One stream of forty passes: clears of two targets in turn, the last ones blue and yellow.
+    CommandWriter w(e.allocator);
+    for (int i = 0; i < 40; ++i) {
+      const bool last = i >= 38;
+      w.begin_pass(i & 1, kNoAllocation, kPassClearColor, last ? ((i & 1) ? graphics::Vec4{1, 1, 0, 1} : graphics::Vec4{0, 0, 1, 1}) : graphics::Vec4{1, 0, 0, 1}, 1.0f, 0);
+      w.end_pass();
+    }
+    CHECK(e.render(w, {rt_a, rt_a2}) == status::kSuccess && e.kernel.signal_sync_gpu(kPid, e.ctx, fence, 1) == status::kSuccess);
+    CHECK(clear_as(e, kOther, b_ctx, rt_b, {0, 1, 0, 1}) == status::kSuccess);
+    // The other process's stream is waiting: the long stream runs for its slice and stops; the other's stream goes before the long one is through.
+    uint64_t value = 9;
+    uint32_t slices = 0, before_other = 0;
+    bool other_done = false;
+    while (e.kernel.pump_one()) {
+      ++slices;
+      if (!other_done && client_of(e, kOther).runs == 1) {
+        other_done = true;
+        before_other = slices;
+        CHECK(e.kernel.query_sync(kPid, fence, &value) == status::kSuccess && value == 0);   // (the long stream is not through)
+      }
+    }
+    CHECK(other_done && before_other == 2 && slices >= 4);   // (the long stream's first slice, then the other's stream; the rest of the long one after)
+    CHECK(e.kernel.query_sync(kPid, fence, &value) == status::kSuccess && value == 1);
+    CHECK(e.pixel(rt_a, 1, 1) == 0xFF0000FF && e.pixel(rt_a2, 1, 1) == 0xFFFFFF00 && e.pixel(rt_b, 1, 1, 0, kOther) == 0xFF00FF00);
+    CHECK(client_of(e, kPid).runs == slices - 1);   // (a slice is a turn: every one charged)
+    // Alone, the same stream runs in one piece.
+    CHECK(e.render(w, {rt_a2, rt_a}) == status::kSuccess);
+    CHECK(e.kernel.pump_one() && !e.kernel.pump_one());
+    CHECK(e.pixel(rt_a2, 1, 1) == 0xFF0000FF && e.pixel(rt_a, 1, 1) == 0xFFFFFF00);
+    // A lock of a target of a stream that stopped between slices runs the rest of it first.
+    CHECK(e.render(w, {rt_a, rt_a2}) == status::kSuccess && clear_as(e, kOther, b_ctx, rt_b, {1, 1, 1, 1}) == status::kSuccess);
+    CHECK(e.kernel.pump_one());
+    CHECK(e.pixel(rt_a, 1, 1) == 0xFF0000FF && e.pixel(rt_a2, 1, 1) == 0xFFFFFF00);
+    while (e.kernel.pump_one()) {}
+    // A stream given up between two slices: its context is destroyed, and the allocations it had pinned can go.
+    Handle extra = 0, rt_c = e.alloc(kTarget, Format::A8R8G8B8, 8, 8), rt_d = e.alloc(kTarget, Format::A8R8G8B8, 8, 8);
+    CHECK(e.kernel.create_context(kPid, e.dev, ContextPriority::Normal, &extra) == status::kSuccess);
+    CHECK(e.render(w, {rt_c, rt_d}, extra) == status::kSuccess && clear_as(e, kOther, b_ctx, rt_b, {0, 0, 0, 1}) == status::kSuccess);
+    CHECK(e.kernel.pump_one());
+    bool idle = true;
+    CHECK(e.kernel.destroy_context(kPid, extra) == status::kSuccess);
+    CHECK(e.kernel.destroy_allocation(kPid, rt_c) == status::kSuccess && e.kernel.destroy_allocation(kPid, rt_d) == status::kSuccess);
+    CHECK(e.kernel.context_idle(kOther, b_ctx, &idle) == status::kSuccess && idle);
+    // ... and one whose process ends between two slices.
+    CHECK(e.render(w, {rt_a, rt_a2}) == status::kSuccess && clear_as(e, kOther, b_ctx, rt_b, {0, 0, 0, 1}) == status::kSuccess);
+    CHECK(e.kernel.pump_one());
+    e.kernel.close_process(kPid);
+    while (e.kernel.pump_one()) {}
+    e.kernel.close_process(kOther);
+    CHECK(e.kernel.adapter(0)->vidmm().system_bytes() == 0 && e.kernel.adapter(0)->vidmm().resident_count() == 0);
     e.kernel.set_work_signal(nullptr);
   }
   set_scheduler_clock(nullptr);
@@ -4020,7 +4109,7 @@ void test_occlusion_queries() {
     cw.end_pass();
     const Handle list[3] = {target, counts, out};
     CHECK(cw.ok() && k.render(kPid, c, cw.view(), ArrayView<const Handle>(list, 3)) == status::kSuccess);
-    CHECK(spy.submits == 1);      // (one command buffer: the copy did not cut it in two)
+    if (!g_slices_forced) CHECK(spy.submits == 1);      // (one command buffer: the copy did not cut it in two)   // (with every stream in slices there are more submits: DXGK_SLICES)
     if (k.lock(kPid, out, kLockReadOnly, 0, &lr) == status::kSuccess) {
       ByteReader r(lr.data);
       const uint64_t first = r.le64(), second = r.le64();
@@ -4038,7 +4127,7 @@ void test_occlusion_queries() {
     q.begin_pass(0, kNoAllocation, kPassClearColor, {0, 1, 0, 1}, 1, 0);
     q.end_pass();
     CHECK(q.ok() && k.render(kPid, c, q.view(), ArrayView<const Handle>(list, 3)) == status::kSuccess);
-    CHECK(spy.submits == 2);
+    if (!g_slices_forced) CHECK(spy.submits == 2);   // (with every stream in slices there are more submits: DXGK_SLICES)
     if (k.lock(kPid, out, kLockReadOnly, 0, &lr) == status::kSuccess) {
       ByteReader r(lr.data);
       const uint64_t first = r.le64(), second = r.le64();
@@ -12823,6 +12912,13 @@ void test_msaa_shaders_kernel() {
 }
 
 int main() {
+  // DXGK_SLICES=1: the whole suite with every command stream run in as many slices as it has places to stop (set_stream_slicing), so that each test also
+  // checks that a stream which stops and goes on draws what it draws in one piece.
+  if (getenv("DXGK_SLICES")) {
+    g_slices_forced = true;
+    set_stream_slicing(0, true);
+    printf("every stream in slices\n");
+  }
   test_handle_table();
   test_adapters_and_processes();
   test_allocation_checks();
@@ -12835,6 +12931,7 @@ int main() {
   test_work_signal();
   test_gpu_scheduling();
   test_gpu_hardware_scheduling();
+  test_stream_slices();
   test_buffer_writes();
   test_unbound_vertex_buffers();
   test_stream_fuzz();

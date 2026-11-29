@@ -41,6 +41,7 @@ static_assert(TCOS_DXG_CLOSE_ADAPTER == uint32_t(N::NtGdiDdDDICloseAdapter) && T
               TCOS_DXG_GET_DISPLAY_MODE_LIST == uint32_t(N::NtGdiDdDDIGetDisplayModeList) && TCOS_DXG_LOCK == uint32_t(N::NtGdiDdDDILock) &&
               TCOS_DXG_OPEN_ADAPTER_FROM_LUID == uint32_t(N::NtGdiDdDDIOpenAdapterFromLuid) && TCOS_DXG_PRESENT == uint32_t(N::NtGdiDdDDIPresent) &&
               TCOS_DXG_QUERY_ADAPTER_INFO == uint32_t(N::NtGdiDdDDIQueryAdapterInfo) && TCOS_DXG_RENDER == uint32_t(N::NtGdiDdDDIRender) &&
+              TCOS_DXG_SET_CONTEXT_SCHEDULING_PRIORITY == uint32_t(N::NtGdiDdDDISetContextSchedulingPriority) &&
               TCOS_DXG_UNLOCK == uint32_t(N::NtGdiDdDDIUnlock) && TCOS_DXG_CREATE_SYNCHRONIZATION_OBJECT2 == uint32_t(N::NtGdiDdDDICreateSynchronizationObject2) &&
               TCOS_DXG_SIGNAL_SYNCHRONIZATION_OBJECT_FROM_CPU == uint32_t(N::NtGdiDdDDISignalSynchronizationObjectFromCpu) &&
               TCOS_DXG_WAIT_FOR_SYNCHRONIZATION_OBJECT_FROM_CPU == uint32_t(N::NtGdiDdDDIWaitForSynchronizationObjectFromCpu),

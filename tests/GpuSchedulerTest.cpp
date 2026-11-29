@@ -389,6 +389,47 @@ void test_bound_and_wakers() {
   CHECK(frames >= 150 && worst <= 30 * kMs);   // (one piece at most: when the Idle program's turn by the bound comes just then)
 }
 
+// The weight priority of an entity counts against other clients: at 4 its work is charged as 1024/2261 of what it took (2.2 times the share), at 7 a quarter,
+// at -7 four times - while the statistics keep the real time. Inside the client it orders nothing.
+void test_weight_priorities() {
+  TestAllocator a;
+  const int32_t priorities[3] = {4, 7, -7};
+  const double shares[3] = {2261.0 / 1024, 4.0, 0.25};
+  for (int i = 0; i < 3; ++i) {
+    FairQueue q(a);
+    q.configure(Config{}, nullptr);
+    Load load(q);
+    const uint32_t plain = load.add(1, 2 * kMs), weighted = load.add(2, 2 * kMs);
+    q.set_entity_weight_priority(weighted, priorities[i]);
+    CHECK(q.entity_weight_priority(weighted) == priorities[i] && q.entity_weight_priority(plain) == 0 && q.entity_priority(weighted) == 0);
+    load.run(8000 * kMs);
+    CHECK(near(ratio(time_of(q, 2), time_of(q, 1)), shares[i], 0.03));
+    CHECK(time_of(q, 1) + time_of(q, 2) == 8000 * kMs);
+  }
+  FairQueue q(a);
+  q.configure(Config{}, nullptr);
+  const uint32_t one = q.add_entity(1, 0), two = q.add_entity(1, 0);
+  q.set_entity_weight_priority(one, 100);
+  q.set_entity_weight_priority(two, -100);
+  CHECK(q.entity_weight_priority(one) == kMaxEntityPriority && q.entity_weight_priority(two) == kMinEntityPriority && q.entity_weight_priority(77) == 0);
+  // (the two take turns: the weight is not an order)
+  q.set_entity_ready(one, true, 0);
+  q.set_entity_ready(two, true, 0);
+  const uint32_t first = q.pick(0), second = q.pick(0);
+  CHECK(first != second && first && second);
+  // A client's two entities of different weights: each piece is charged by its own.
+  FairQueue m(a);
+  m.configure(Config{}, nullptr);
+  Load mixed(m);
+  mixed.add(1, 2 * kMs);
+  const uint32_t light = mixed.add(2, 2 * kMs), heavy = mixed.add(2, 2 * kMs);
+  m.set_entity_weight_priority(light, 7);
+  m.set_entity_weight_priority(heavy, -7);
+  mixed.run(8000 * kMs);
+  // (client 2's pieces alternate: on average one costs (0.25 + 4) / 2 of its time, so its share is 1 / 2.125 of client 1's)
+  CHECK(near(ratio(time_of(m, 1), time_of(m, 2)), 2.125, 0.03));
+}
+
 void test_entity_priorities() {
   TestAllocator a;
   FairQueue q(a);
@@ -665,6 +706,26 @@ void test_gate_and_entities() {
   scheduler.leave(107 * kMs, true);
   CHECK(scheduler.totals().gate_entries == 5 && scheduler.totals().gate_waits == 3);
   CHECK(scheduler.entity_priority(e) == 0 && scheduler.hardware_queue(1, 0) == 0);
+  // Time inside the gate that was another client's (a wait for work the device was left to finish for it) is that client's: charged to it, and taken off
+  // what the thread's own client pays.
+  ClientStatistics s[8];
+  auto time = [&](ClientId c) -> uint64_t {
+    const uint32_t n = scheduler.statistics(ArrayView<ClientStatistics>(s, 8));
+    for (uint32_t i = 0; i < n && i < 8; ++i)
+      if (s[i].client == c) return s[i].gpu_time_ns;
+    return 0;
+  };
+  const uint64_t two_before = time(2), nine_before = time(9);
+  Flag in;
+  CHECK(scheduler.enter(9, kClassUnset, in, 200 * kMs));
+  scheduler.charge_client(2, 7 * kMs, 208 * kMs);
+  scheduler.leave(210 * kMs, true, 7 * kMs);
+  CHECK(time(2) == two_before + 7 * kMs && time(9) == nine_before + 3 * kMs);
+  CHECK(scheduler.enter(9, kClassUnset, in, 210 * kMs));
+  scheduler.leave(211 * kMs, true, 5 * kMs);   // (a discount past the time inside charges nothing)
+  CHECK(time(9) == nine_before + 3 * kMs);
+  scheduler.charge_client(4242, 1 * kMs, 211 * kMs);   // (a client the scheduler never saw: nothing to charge)
+  CHECK(time(4242) == 0);
 }
 
 // --- Hardware mode ---------------------------------------------------------------------------------------------------------------------------------------------------
@@ -926,6 +987,7 @@ int main() {
   test_interactive();
   test_idle_grace();
   test_bound_and_wakers();
+  test_weight_priorities();
   test_entity_priorities();
   test_records();
   test_model();

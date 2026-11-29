@@ -156,6 +156,12 @@ uint64_t sys_times(Process& p, uint64_t buffer);
 uint64_t sys_sysinfo(Process& p, uint64_t info);
 uint64_t sys_getpriority(Process& p, uint64_t which, uint64_t who);
 uint64_t sys_setpriority(Process& p, uint64_t which, uint64_t who, uint64_t priority);
+// Linux has no call for a process's GPU priority, so a process's nice value and scheduling policy stand for it (docs/GpuScheduling.md): the class of its GPU
+// work, numbered as gpusched::PriorityClass - SCHED_IDLE 0 (Idle), nice 10 .. 19 1 (BelowNormal), -9 .. 9 2 (Normal), -19 .. -10 3 (AboveNormal), -20 or a
+// realtime policy 4 (High).
+uint8_t gpu_class_of(int32_t nice, uint32_t policy);
+// Who is told a process's class when its nice value or policy changes (the system's Direct3D kernel; nullptr: nobody).
+void set_gpu_class_hook(void (*hook)(uint64_t pid, uint8_t priority_class));
 enum class SchedCall : uint8_t { SetParam, GetParam, SetScheduler, GetScheduler, PriorityMax, PriorityMin, RrInterval, SetAttr, GetAttr };
 uint64_t sys_sched(Process& p, SchedCall call, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 uint64_t sys_sched_setaffinity(Process& p, uint64_t pid, uint64_t size, uint64_t mask_address);

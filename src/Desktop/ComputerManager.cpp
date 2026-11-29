@@ -65,7 +65,8 @@ bool ComputerManager::ProcessModel::cell_text(uint32_t row, uint32_t column, Str
     case 3: return out->assign(r.state == TaskState::Running ? "Running" : r.state == TaskState::Blocked ? "Blocked" : "Ready");
     case 4: return out->append_uint(r.threads);
     case 5: return append_tenths(out, r.tenths);
-    case 6: return format_size(r.memory, out);
+    case 6: return append_tenths(out, r.gpu_tenths);
+    case 7: return format_size(r.memory, out);
     default: return true;
   }
 }
@@ -213,6 +214,7 @@ ComputerManager::ComputerManager(allocators::IAllocator& allocator)
   process_grid_.add_column("State", 62);
   process_grid_.add_column("Threads", 62, Align::Right);
   process_grid_.add_column("CPU %", 48, Align::Right);
+  process_grid_.add_column("GPU %", 48, Align::Right);
   process_grid_.add_column("Memory", 70, Align::Right);
   process_grid_.set_model(&process_model_);
   process_grid_.set_dock(DockStyle::Fill);
@@ -753,9 +755,14 @@ void ComputerManager::update(uint64_t now_us) {
       for (const Previous& before : previous_processes_)
         if (before.id == p.id) {
           row.tenths = static_cast<uint32_t>((p.cpu_ticks > before.ticks ? p.cpu_ticks - before.ticks : 0) * 1000 / period_ticks);
+          // (the GPU's time is in nanoseconds: tenths of a percent of the time that passed; a GPU runs one thing at a time, so never past 100)
+          if (elapsed_us) {
+            const uint64_t gpu = (p.gpu_time_ns > before.gpu_ns ? p.gpu_time_ns - before.gpu_ns : 0) / elapsed_us;
+            row.gpu_tenths = static_cast<uint32_t>(gpu > 1000 ? 1000 : gpu);
+          }
           break;
         }
-    next_processes.push_back(Previous{p.id, p.cpu_ticks});
+    next_processes.push_back(Previous{p.id, p.cpu_ticks, p.gpu_time_ns});
     if (p.id == selected_pid) reselect_program = static_cast<int32_t>(process_model_.rows.count());
     process_model_.rows.push_back(row);
   }

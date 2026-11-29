@@ -20,6 +20,7 @@
 // pass resets the pipeline; textures, buffers, constants and topology carry over between passes), then submitted and waited for. Every pass, dispatch and
 // storing draw is fenced off by a full memory barrier, which is what GL gives virgl implicitly.
 #include <new>
+#include "GpuScheduler/GpuThread.hpp"
 #include "Graphics/Graphics3D/Mipmaps.hpp"
 #include "Graphics/Graphics3D/Venus/VenusObjects.hpp"
 #include "Utility/ByteStream.hpp"
@@ -1726,6 +1727,7 @@ bool VenusDevice::finish_main(VkCommandBuffer cb, bool leave_running) {
       // (the GPU goes on with it while the caller records the next: whoever takes the queue next waits for it - settle_locked -, as do map(), read_back(), the
       // destroys and a count asked of its command buffer; it is reset then)
       pending_ = true;
+      pending_client_ = gpusched::caller().client;
       unlock_queue();
       return true;
     }

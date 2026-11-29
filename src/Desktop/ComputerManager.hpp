@@ -65,6 +65,7 @@ struct TaskProcess {
   uint32_t threads = 0;
   uint64_t cpu_ticks = 0;      // cumulative, all threads
   uint64_t memory_bytes = 0;
+  uint64_t gpu_time_ns = 0;    // cumulative: the time its GPU work took, on every adapter (the GPU scheduler's count)
 };
 
 struct TaskCore {
@@ -231,6 +232,7 @@ class ComputerManager : public gui::Frame {
   };
   struct Previous {
     uint64_t id, ticks;
+    uint64_t gpu_ns = 0;   // (programs only)
   };
 
   class Model final : public gui::IGridModel {
@@ -249,6 +251,7 @@ class ComputerManager : public gui::Frame {
     TaskState state = TaskState::Blocked;
     uint32_t threads = 0;
     uint32_t tenths = 0;
+    uint32_t gpu_tenths = 0;   // its share of the GPU's time since the last update, in tenths of a percent
     uint64_t memory = 0;
   };
 

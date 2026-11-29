@@ -199,7 +199,10 @@ class Adapter::StreamRunner {
   StreamRunner(Adapter& adapter, ConstByteView commands, ArrayView<const SharedPointer<Allocation>> allocations)
       : adapter_(adapter), mm_(adapter.vidmm_), commands_(commands), allocations_(allocations), queries_(adapter.allocator_), deferred_copies_(adapter.allocator_), transient_(adapter.allocator_) {}
   
-  ~StreamRunner() { release_transient(); }
+  ~StreamRunner() {
+    if (begun_ && !ended_) end();   // (a stream given up between two slices: its context was lost or destroyed)
+    release_transient();
+  }
 
   NtStatus validate(IPipelineLookup& lookup, List<SharedPointer<PipelineObject>>& pipelines, List<SharedPointer<RootSignatureObject>>& signatures, List<SharedPointer<DescriptorHeapObject>>& heaps) {
     exec_ = false;
@@ -221,18 +224,23 @@ class Adapter::StreamRunner {
   void collect_last_uses(List<AllocationUse>* uses) { collected_uses_ = uses; }
   void replay_last_uses(ArrayView<const AllocationUse> uses) { replay_uses_ = uses; }
 
-  NtStatus execute(ArrayView<const SharedPointer<PipelineObject>> pipelines, ArrayView<const SharedPointer<RootSignatureObject>> signatures, ArrayView<const SharedPointer<DescriptorHeapObject>> heaps) {
+  // Running a stream: begin(), then step() until it says the stream is through (or failed). A step runs commands until the stream ends or - between two
+  // passes, when the adapter says the slice is over (Adapter::slice_over: others are waiting and this stream has had its time) - until what was recorded so far
+  // has been run on the device; the next step goes on from there. The allocations stay pinned from begin() to the end.
+  void begin(ArrayView<const SharedPointer<PipelineObject>> pipelines, ArrayView<const SharedPointer<RootSignatureObject>> signatures, ArrayView<const SharedPointer<DescriptorHeapObject>> heaps) {
     exec_ = true;
     replay_ = pipelines;
     replay_signatures_ = signatures;
     replay_heaps_ = heaps;
     for (const SharedPointer<Allocation>& a : allocations_) mm_.pin(*a);
-    NtStatus s = walk();
-    if (cb_) {
-      adapter_.device_.destroy_command_buffer(cb_);   // (only after a failure: a good run flushed it)
-      cb_ = nullptr;
-    }
-    for (const SharedPointer<Allocation>& a : allocations_) mm_.unpin(*a);
+    begun_ = true;
+  }
+  // *more: the stream is not through (kSuccess only): call again.
+  NtStatus step(bool* more) {
+    paused_ = false;
+    const NtStatus s = walk();
+    *more = s == status::kSuccess && paused_;
+    if (!*more) end();
     return s;
   }
 
@@ -258,9 +266,19 @@ class Adapter::StreamRunner {
     return false;
   }
 
+  void end() {
+    if (cb_) {
+      adapter_.device_.destroy_command_buffer(cb_);   // (only after a failure, or a stream given up: a good run flushed it)
+      cb_ = nullptr;
+    }
+    for (const SharedPointer<Allocation>& a : allocations_) mm_.unpin(*a);
+    ended_ = true;
+  }
+
   NtStatus walk() {
     ByteReader in(commands_);
-    uint32_t commands = 0;
+    uint32_t commands = resume_commands_;
+    if (!in.seek(resume_position_)) return kBad;   // (where the last slice stopped; the start otherwise)
     while (!in.at_end()) {
       command_index_ = commands;
       const uint32_t header = in.le32();
@@ -269,12 +287,28 @@ class Adapter::StreamRunner {
       ConstByteView body = in.take(uint64_t{words - 1} * 4);
       if (!in.ok()) return kBad;
       ByteReader p(body);
-      const NtStatus s = packet(static_cast<Op>(header & 0xFFFF), p);
+      const Op op = static_cast<Op>(header & 0xFFFF);
+      const NtStatus s = packet(op, p);
       if (s != status::kSuccess) {
         if (g_stream_trace) g_stream_trace(header & 0xFFFF, s, commands, refused_line_);
         return s;
       }
       ++commands;
+      // Right after a pass, with more of the stream to come: the place where it can let others in. What was recorded runs on the device (as before the CPU
+      // reads an allocation in the middle of a stream), and the walk goes on from here in the next slice. Only where the command buffer holds nothing the
+      // next one would miss: what a pass draws with is bound inside it, but what compute work is set up with (its pipeline's buffers, images and constants)
+      // is bound outside passes, so a stream with a compute pipeline bound runs on.
+      if (exec_ && op == Op::EndPass && !compute_ && !in.at_end() && adapter_.slice_over()) {
+        const NtStatus f = flush_keeping_state();
+        if (f != status::kSuccess) {
+          if (g_stream_trace) g_stream_trace(0xFFFE, f, commands, refused_line_);
+          return f;
+        }
+        resume_position_ = in.position();
+        resume_commands_ = commands;
+        paused_ = true;
+        return status::kSuccess;
+      }
     }
     if (in_pass_) return kBad;   // a pass left open
     for (const StreamQuery& q : queries_.view())
@@ -3071,6 +3105,10 @@ class Adapter::StreamRunner {
   ConstByteView commands_;
   ArrayView<const SharedPointer<Allocation>> allocations_;
   bool exec_ = false;
+  bool begun_ = false, ended_ = false;   // (begin() pinned the allocations; end() let them go)
+  bool paused_ = false;                  // (the last walk stopped at a slice's end)
+  uint64_t resume_position_ = 0;         // (where in the commands the next slice goes on, and how many commands came before)
+  uint32_t resume_commands_ = 0;
   IPipelineLookup* lookup_ = nullptr;
   List<SharedPointer<PipelineObject>>* collected_ = nullptr;
   ArrayView<const SharedPointer<PipelineObject>> replay_;
@@ -3157,7 +3195,7 @@ class Adapter::StreamRunner {
 // --- The adapter ----------------------------------------------------------------------------------------------------------------------------------------------------
 
 Adapter::Adapter(allocators::IAllocator& allocator, graphics::IGraphicsDevice& device, const AdapterConfig& config, uint32_t index, Luid luid)
-    : allocator_(allocator), device_(device), display_(config.display), index_(index), luid_(luid), vidmm_(allocator, device, config.local_memory_budget, config.system_memory_limit), contexts_(allocator), own_scheduler_(allocator), pending_results_(allocator) {
+    : allocator_(allocator), device_(device), display_(config.display), index_(index), luid_(luid), vidmm_(allocator, device, config.local_memory_budget, config.system_memory_limit), contexts_(allocator), own_scheduler_(allocator), running_(allocator), pending_results_(allocator) {
   // The device's scheduler when it has one (everything that draws on the device shares its accounts); else the adapter's own, in hardware mode if the device
   // schedules by itself.
   scheduler_ = device.scheduler();
@@ -3353,6 +3391,7 @@ void Adapter::complete_pending_results(const Allocation& a, uint64_t offset, uin
 }
 
 Adapter::~Adapter() {
+  running_.clear();   // (streams between two slices: before their submissions go)
   for (uint64_t i = 0; i < contexts_.count(); ++i) {
     contexts_[i]->queue.clear();
     if (contexts_[i]->entity) scheduler_->remove_entity(contexts_[i]->entity, 0);   // (the scheduler may be the device's and outlive the adapter)
@@ -3767,6 +3806,7 @@ NtStatus Adapter::create_context(const SharedPointer<DeviceObject>& device, Cont
 
 void Adapter::destroy_context(const SharedPointer<ContextObject>& context) {
   context->lost = true;
+  drop_running(*context);   // (a stream of it between two slices, before its submission goes)
   // (fence signals the context still owes are carried out, so that nobody waits for work that will never run)
   for (UniquePointer<Submission>& s : context->queue.view())
     if (s->kind == SubmissionKind::Signal) s->sync->signal(s->value);
@@ -3782,11 +3822,16 @@ void Adapter::destroy_context(const SharedPointer<ContextObject>& context) {
     }
 }
 
-void Adapter::set_context_priority(ContextObject& context, int32_t priority) {
-  if (context.entity) scheduler_->set_entity_priority(context.entity, priority);
+void Adapter::set_context_priority(ContextObject& context, int32_t priority, bool in_process) {
+  if (!context.entity) return;
+  if (in_process) scheduler_->set_entity_priority(context.entity, priority);
+  else scheduler_->set_entity_weight_priority(context.entity, priority);
 }
 
-int32_t Adapter::context_priority(const ContextObject& context) const { return context.entity ? scheduler_->entity_priority(context.entity) : 0; }
+int32_t Adapter::context_priority(const ContextObject& context, bool in_process) const {
+  if (!context.entity) return 0;
+  return in_process ? scheduler_->entity_priority(context.entity) : scheduler_->entity_weight_priority(context.entity);
+}
 
 NtStatus Adapter::queue(ContextObject& context, UniquePointer<Submission> submission) {
   if (context.lost) return status::kDeviceRemoved;
@@ -3860,12 +3905,63 @@ NtStatus Adapter::queue_present(ContextObject& context, const PresentArgs& args,
   return queue(context, util::move(s));
 }
 
-NtStatus Adapter::execute_render(Submission& s) {
-  StreamRunner runner(*this, s.commands.view(), ArrayView<const SharedPointer<Allocation>>(s.allocations.view().data(), s.allocations.count()));
-  runner.replay_decoders(ArrayView<const SharedPointer<VideoDecoderObject>>(s.decoders.view().data(), s.decoders.count()));
-  runner.replay_last_uses(ArrayView<const AllocationUse>(s.last_uses.view().data(), s.last_uses.count()));
-  return runner.execute(ArrayView<const SharedPointer<PipelineObject>>(s.pipelines.view().data(), s.pipelines.count()), ArrayView<const SharedPointer<RootSignatureObject>>(s.signatures.view().data(), s.signatures.count()),
-                        ArrayView<const SharedPointer<DescriptorHeapObject>>(s.heaps.view().data(), s.heaps.count()));
+// A stream that is being run: the submission at the head of `context`'s queue (it stays there until the stream is through: the runner reads its lists) and
+// the runner, which keeps the stream's place between slices.
+struct Adapter::RunningStream {
+  RunningStream(Adapter& adapter, ContextObject& owner, Submission& s)
+      : context(&owner), runner(adapter, s.commands.view(), ArrayView<const SharedPointer<Allocation>>(s.allocations.view().data(), s.allocations.count())) {
+    runner.replay_decoders(ArrayView<const SharedPointer<VideoDecoderObject>>(s.decoders.view().data(), s.decoders.count()));
+    runner.replay_last_uses(ArrayView<const AllocationUse>(s.last_uses.view().data(), s.last_uses.count()));
+    runner.begin(ArrayView<const SharedPointer<PipelineObject>>(s.pipelines.view().data(), s.pipelines.count()),
+                 ArrayView<const SharedPointer<RootSignatureObject>>(s.signatures.view().data(), s.signatures.count()),
+                 ArrayView<const SharedPointer<DescriptorHeapObject>>(s.heaps.view().data(), s.heaps.count()));
+  }
+  ContextObject* context;
+  StreamRunner runner;
+};
+
+namespace {
+// How long a stream runs before it lets others in, when others are waiting (set_stream_slicing).
+uint64_t g_slice_ns = 4'000'000;
+bool g_slice_always = false;
+}  // namespace
+
+void set_stream_slicing(uint64_t slice_ns, bool always) {
+  g_slice_ns = slice_ns;
+  g_slice_always = always;
+}
+
+bool Adapter::slice_over() {
+  if (g_slice_always) return true;
+  // (others are waiting: another context had work when the slice began, or a thread stands at the kernel's lock - with a submission to queue, most likely)
+  if (!slice_others_ && !(yield_hint_ && yield_hint_(yield_context_))) return false;
+  const uint64_t now = scheduler_now();
+  return now < slice_start_ns_ || now - slice_start_ns_ >= g_slice_ns;
+}
+
+void Adapter::drop_running(const ContextObject& context) {
+  for (uint64_t i = 0; i < running_.count(); ++i)
+    if (running_[i]->context == &context) {
+      running_.remove_at(i);
+      return;
+    }
+}
+
+// One slice of the stream at the head of the context's queue. *more: the stream is not through and stays at the head.
+NtStatus Adapter::run_stream(ContextObject& context, bool* more) {
+  *more = false;
+  RunningStream* running = nullptr;
+  for (UniquePointer<RunningStream>& r : running_.view())
+    if (r->context == &context) running = r.get();
+  if (!running) {
+    UniquePointer<RunningStream> made = UniquePointer<RunningStream>::make(allocator_, *this, context, *context.queue[0]);
+    if (!made) return status::kNoMemory;
+    running = made.get();
+    if (!running_.push_back(util::move(made))) return status::kNoMemory;   // (the runner's destructor lets the allocations go)
+  }
+  const NtStatus st = running->runner.step(more);
+  if (!*more) drop_running(context);   // (before the submission goes: the runner reads its lists)
+  return st;
 }
 
 NtStatus Adapter::execute_present(Submission& s) {
@@ -3907,6 +4003,7 @@ void Adapter::fault(ContextObject& context, NtStatus why) {
   state.execution = why == status::kGraphicsNoVideoMemory || why == status::kNoMemory ? DeviceExecState::ErrorOutOfMemory : why == status::kInvalidParameter ? DeviceExecState::PageFault : DeviceExecState::Hung;
   ++state.reset_count;
   state.last_fault = why;
+  drop_running(context);   // (a stream of it between two slices: given up, before its submission goes)
   for (UniquePointer<Submission>& s : context.queue.view())
     if (s->kind == SubmissionKind::Signal) s->sync->signal(s->value);
   context.queue.clear();
@@ -3914,12 +4011,17 @@ void Adapter::fault(ContextObject& context, NtStatus why) {
 }
 
 void Adapter::run_head(ContextObject& context) {
+  NtStatus st = status::kSuccess;
+  if (context.queue[0]->kind == SubmissionKind::Render) {
+    bool more = false;
+    st = run_stream(context, &more);
+    if (more) return;   // (it stays at the head of the queue, to go on when the scheduler picks the context again)
+  }
   UniquePointer<Submission> s = util::move(context.queue[0]);
   context.queue.remove_at(0);
   context.queued_bytes -= s->commands.size();
-  NtStatus st = status::kSuccess;
   switch (s->kind) {
-    case SubmissionKind::Render: st = execute_render(*s); break;
+    case SubmissionKind::Render: break;   // (run above)
     case SubmissionKind::Present: st = execute_present(*s); break;
     case SubmissionKind::Signal: s->sync->signal(s->value); break;
     case SubmissionKind::Wait: s->sync->consume(); break;
@@ -3957,6 +4059,7 @@ bool Adapter::pump_one(bool* held, bool urgent) {
   // What the scheduler knows of each context: whether the head of its queue can run now (a wait's fence may have been signalled since, or not yet).
   uint64_t now = scheduler_now();
   bool any_ready = false, behind_gpu = false;
+  uint32_t ready_count = 0;
   // A GPU that schedules by itself may not have finished a process's streams when they have been handed over: a fence signal means they are done, and a present
   // shows their result, so those two wait for the process's hardware queue to run empty - and while one waits, no more of that process's streams are handed
   // over, or the queue would never be empty. (Software mode: hardware_pending is 0 and none of this happens.)
@@ -3985,6 +4088,7 @@ bool Adapter::pump_one(bool* held, bool urgent) {
       }
     }
     any_ready = any_ready || ready;
+    ready_count += ready ? 1 : 0;
     if (ready == c.ready) continue;
     c.ready = ready;
     scheduler_->set_entity_ready(c.entity, ready, now);
@@ -4006,6 +4110,8 @@ bool Adapter::pump_one(bool* held, bool urgent) {
     // thread and the device's - is charged here, less what the thread stood waiting behind other clients' device calls.
     gpusched::ActingFor acting(picked->owner);
     if (scheduler_ == &own_scheduler_) hardware_queue_ = own_scheduler_.hardware_queue(picked->owner, now);
+    slice_start_ns_ = now;
+    slice_others_ = ready_count > 1;
     run_head(*picked);
     hardware_queue_ = 0;
     const uint64_t end = scheduler_now();

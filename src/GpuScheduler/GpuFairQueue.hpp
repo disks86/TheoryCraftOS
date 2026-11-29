@@ -98,6 +98,14 @@ class FairQueue {
     const Entity* e = entity(id);
     return e ? e->priority : 0;
   }
+  // The weight priority (clamped likewise): what the entity's work counts for against other clients (kWeightPriorityCost).
+  void set_entity_weight_priority(uint32_t id, int32_t priority) {
+    if (Entity* e = entity(id)) e->weight_priority = static_cast<int8_t>(priority < kMinEntityPriority ? kMinEntityPriority : priority > kMaxEntityPriority ? kMaxEntityPriority : priority);
+  }
+  int32_t entity_weight_priority(uint32_t id) const {
+    const Entity* e = entity(id);
+    return e ? e->weight_priority : 0;
+  }
 
   // Whether the entity has work that can run now.
   void set_entity_ready(uint32_t id, bool ready, uint64_t now_ns) {
@@ -128,7 +136,7 @@ class FairQueue {
   }
 
   void charge(uint32_t id, uint64_t cost_ns, uint64_t now_ns) {
-    if (Entity* e = entity(id)) charge_client(clients_[e->client], cost_ns, now_ns);
+    if (Entity* e = entity(id)) charge_client(clients_[e->client], cost_ns, now_ns, kWeightPriorityCost[e->weight_priority - kMinEntityPriority]);
   }
 
   // --- Clients -----------------------------------------------------------------------------------------------------------------------------------------------------
@@ -219,6 +227,7 @@ class FairQueue {
     count_ready(c, Domain::Gate, false, now_ns);
     return c.id;
   }
+  // (also: time a device reports as `client`'s after the fact - IDeferredWork)
   void gate_charge(ClientId client, uint64_t cost_ns, uint64_t now_ns) {
     const int64_t i = find_client(client);
     if (i >= 0) charge_client(clients_[static_cast<uint64_t>(i)], cost_ns, now_ns);
@@ -294,6 +303,7 @@ class FairQueue {
     uint64_t last_turn = 0;
     uint32_t client = 0;
     int8_t priority = 0;
+    int8_t weight_priority = 0;
     bool used = false;
     bool ready = false;
   };
@@ -384,14 +394,15 @@ class FairQueue {
     if (in_order && c.vruntime > clock) clock = c.vruntime;
   }
 
-  void charge_client(Client& c, uint64_t cost_ns, uint64_t now_ns) {
+  // `counts_1024`: what the work counts for in the client's virtual time, in 1024ths of its cost (kWeightPriorityCost); the statistics have the cost itself.
+  void charge_client(Client& c, uint64_t cost_ns, uint64_t now_ns, uint32_t counts_1024 = 1024) {
     if (band(c) != 0 && now_ns > last_active_ns_) last_active_ns_ = now_ns;
     if (!counted(c)) c.gpu_ns += cost_ns;
     ++c.runs;
     // (a cost so large that the division's product would wrap is far past any real piece of work: it counts as that much)
-    constexpr uint64_t kMaxCost = ~uint64_t{0} / 128;
+    constexpr uint64_t kMaxCost = ~uint64_t{0} / (128 * 4096);
     const uint64_t cost = cost_ns < kMaxCost ? cost_ns : kMaxCost;
-    const uint64_t step = cost * 100 / weight(c);
+    const uint64_t step = cost * 100 / weight(c) * counts_1024 / 1024;
     c.vruntime = step > ~uint64_t{0} - c.vruntime ? ~uint64_t{0} : c.vruntime + step;
   }
 

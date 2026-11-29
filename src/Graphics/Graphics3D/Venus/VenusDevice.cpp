@@ -19,6 +19,7 @@
 // The Venus device's resources: the device itself, formats, buffers, images and their CPU transfers, samplers, presentation (VenusDevice.hpp). Pipelines are in
 // VenusPipeline.cpp, the command replay in VenusSubmit.cpp.
 #include "Graphics/Graphics3D/Venus/VenusDevice.hpp"
+#include "GpuScheduler/GpuThread.hpp"
 #include <new>
 #include "Graphics/BlockCompression.hpp"
 #include "Graphics/Graphics3D/Mipmaps.hpp"
@@ -291,7 +292,12 @@ void VenusDevice::unlock_queue() { queue_lock_.unlock(); }
 void VenusDevice::settle_locked() {
   if (!pending_) return;
   pending_ = false;
+  // (the wait is the time of the client whose submit it is, whoever waits: docs/GpuScheduling.md)
+  const uint64_t before = gpusched::clock_ns();
   const bool waited = wait_fence(fence_);
+  const uint64_t after = gpusched::clock_ns();
+  gpusched::IDeferredWork* sink = __atomic_load_n(&deferred_sink_, __ATOMIC_ACQUIRE);
+  if (sink) sink->waited_for(pending_client_, after > before ? after - before : 0);
   finish_readback_locked(waited);
   vk().ResetCommandBuffer(main_, 0);
   for (VkBufferView v : retired_views_) vk().DestroyBufferView(device(), v, nullptr);

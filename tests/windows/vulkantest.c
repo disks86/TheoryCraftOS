@@ -1215,6 +1215,54 @@ static void test_device(VkPhysicalDevice pd, unsigned index) {
   VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
   dci.queueCreateInfoCount = 1, dci.pQueueCreateInfos = &qci, dci.enabledExtensionCount = 1, dci.ppEnabledExtensionNames = extensions;
   check(p_vkCreateDevice(pd, &dci, NULL, &r.dev) == VK_SUCCESS && r.dev, "vkCreateDevice");
+  /* VK_EXT_global_priority: the queue's priority against other programs' queues, asked for when the device is made. MEDIUM is what a queue has anyway. The
+   * system's own driver (which has the EXT extension and not the KHR one) gives LOW and HIGH - the weight of the queue's work in the kernel's GPU scheduler -
+   * and refuses REALTIME with VK_ERROR_NOT_PERMITTED_EXT; a host's driver behind Venus decides for itself what the caller may have. */
+  {
+    static VkExtensionProperties listed[512];
+    unsigned listed_count = 512;
+    int has_ext = 0, has_khr = 0;
+    if (p_vkEnumerateDeviceExtensionProperties(pd, NULL, &listed_count, listed) >= 0)
+      for (unsigned i = 0; i < listed_count; ++i) {
+        if (strcmp(listed[i].extensionName, "VK_EXT_global_priority") == 0) has_ext = 1;
+        if (strcmp(listed[i].extensionName, "VK_KHR_global_priority") == 0) has_khr = 1;
+      }
+    if (has_ext) {
+      const int own = !has_khr;
+      const VkQueueGlobalPriorityEXT asked[4] = {VK_QUEUE_GLOBAL_PRIORITY_LOW_EXT, VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_EXT, VK_QUEUE_GLOBAL_PRIORITY_HIGH_EXT, VK_QUEUE_GLOBAL_PRIORITY_REALTIME_EXT};
+      for (unsigned i = 0; i < 4; ++i) {
+        VkDeviceQueueGlobalPriorityCreateInfoEXT gp = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_EXT};
+        gp.globalPriority = asked[i];
+        VkDeviceQueueCreateInfo q2 = qci;
+        q2.pNext = &gp;
+        const char *names[2] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, "VK_EXT_global_priority"};
+        VkDeviceCreateInfo d2 = dci;
+        d2.pQueueCreateInfos = &q2, d2.enabledExtensionCount = 2, d2.ppEnabledExtensionNames = names;
+        VkDevice other = NULL;
+        const VkResult made = p_vkCreateDevice(pd, &d2, NULL, &other);
+        if (asked[i] == VK_QUEUE_GLOBAL_PRIORITY_REALTIME_EXT) check(own ? made == VK_ERROR_NOT_PERMITTED_EXT && !other : made == VK_SUCCESS || made == VK_ERROR_NOT_PERMITTED_EXT, "global priority: REALTIME");
+        else if (asked[i] == VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_EXT || own) check(made == VK_SUCCESS && other, "global priority: a device with a queue of LOW, MEDIUM or HIGH");
+        else check(made == VK_SUCCESS || made == VK_ERROR_NOT_PERMITTED_EXT, "global priority: LOW or HIGH on a host's driver");
+        if (made == VK_SUCCESS && other) {
+          VkQueue q = NULL;
+          p_vkGetDeviceQueue(other, 0, 0, &q);
+          check(q != NULL, "global priority: the device's queue");
+          p_vkDestroyDevice(other, NULL);
+        }
+      }
+      if (own) {
+        VkDeviceQueueGlobalPriorityCreateInfoEXT gp = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_EXT};
+        gp.globalPriority = (VkQueueGlobalPriorityEXT)300;      /* (no priority at all) */
+        VkDeviceQueueCreateInfo q2 = qci;
+        q2.pNext = &gp;
+        VkDeviceCreateInfo d2 = dci;
+        d2.pQueueCreateInfos = &q2;
+        VkDevice other = NULL;
+        check(p_vkCreateDevice(pd, &d2, NULL, &other) == VK_ERROR_INITIALIZATION_FAILED && !other, "global priority: a value that is none");
+      }
+    }
+    printf("  global priority: %s\n", !has_ext ? "not offered" : has_khr ? "the host driver's" : "the system driver's");
+  }
   if (!r.dev) return;
   p_vkGetDeviceQueue(r.dev, 0, 0, &r.queue);
   check(r.queue != NULL, "vkGetDeviceQueue");

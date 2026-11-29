@@ -34,6 +34,7 @@
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
+#include "GpuScheduler/GpuTypes.hpp"
 #include "Graphics/Graphics3D/IGraphicsDevice.hpp"
 #include "Graphics/Graphics3D/Venus/VenusContext.hpp"
 #include "Kernel/Sync.hpp"
@@ -170,6 +171,7 @@ class VenusDevice final : public IGraphicsDevice {
   VkCommandBuffer begin_main();
   bool finish_main(VkCommandBuffer cb, bool leave_running = false);
   // The queue's lock; taking it first waits for a submit left running (ICommandBuffer::defer_completion) and lets go of what it used.
+  void set_deferred_work_sink(gpusched::IDeferredWork* sink) override { __atomic_store_n(&deferred_sink_, sink, __ATOMIC_RELEASE); }
   bool lock_queue();
   void unlock_queue();
   // Waits for a submit left running, if there is one: before the CPU reads or writes memory the GPU may be using, or something it uses goes.
@@ -240,6 +242,8 @@ class VenusDevice final : public IGraphicsDevice {
   kernel::Mutex staging_lock_;        // staging_ and what is in it
   kernel::Mutex queue_lock_;          // the queue and the two command buffers (images are written from several threads)
   bool pending_ = false;                         // main_ is submitted and not yet waited for (under the queue's lock)
+  uint64_t pending_client_ = 0;                  // (whose work it is: the GPU scheduler's client of the thread that submitted it)
+  gpusched::IDeferredWork* deferred_sink_ = nullptr;   // (set_deferred_work_sink: told how long whoever settles it waited)
   List<VkBufferView> retired_views_;             // (the pending submit's buffer views)
   List<VenusPipeline*> retired_sets_;            // (the pipelines whose descriptor sets the pending submit uses)
   VenusQueryReadback* readback_ = nullptr;       // (its queries)

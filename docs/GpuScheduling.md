@@ -16,6 +16,7 @@ and only sets its policy.
 | `tests/GpuSchedulerTest.cpp` | host test: policy on simulated time, a model check, threads at the gate, a simulated GPU with queues (ASan+UBSan and TSan) |
 | `tests/DxgkrnlTest.cpp` `test_gpu_scheduling`, `test_gpu_hardware_scheduling` | the Direct3D layer on the scheduler, in both modes |
 | `tests/windows/gpuschedtest.c` | two processes sharing the GPU on the real kernel (`tests/d3d12_qemu.sh gpuschedtest`) |
+| `DXGK_SLICES=1 DxgkrnlTest` | the whole Direct3D kernel suite again with every stream run in slices (`tests/run_host_tests.sh DxgkrnlTest` runs both) |
 
 ## Who is scheduled
 
@@ -56,13 +57,18 @@ costs is not known until it has run, so the policy is start-time fair queueing o
   its virtual time is behind and it goes as soon as the piece in progress ends. A client that comes back after doing nothing starts at
   most `wake_credit_ns` (8 ms) behind the client being served, so sleeping does not save up a long stretch of the GPU.
 - **Inside a process** the context with the highest priority goes first (-7 to 7), and contexts of the same priority take turns.
+- **A context's weight priority** (also -7 to 7) counts against other processes: its work is charged to its process as less or more
+  than it took, by a factor of two for every 3.5 steps. Work at 4 gets about 2.2 times a share, at -4 about 0.45.
 - The desktop's render thread is a High client (`gpusched::set_thread_class` in `gui::RenderLoop`), so windows, the pointer and the
   taskbar are drawn ahead of the programs' shares.
 
 The clock is the time stamp counter. Before it is calibrated every piece costs nothing and clients simply take turns.
 
-Work is not preempted: the unit is one device call at the gate and one submission in the Direct3D layer. A long submission delays
-others by its length once.
+Work on the device is not preempted: the unit at the gate is one device call. In the Direct3D layer a long command stream runs in
+**slices**. Between two passes, once it has run for 4 ms and somebody is waiting (another context has work, or a thread stands at the
+layer's lock with a submission to queue), the stream runs what it has recorded on the device and stops. It stays at the head of its
+queue and goes on from there when the scheduler picks its context again (`Adapter::run_stream`, `dxgk::set_stream_slicing`). A stream
+alone on the GPU runs in one piece. A single pass is never split, so one very long pass still delays others by its length.
 
 ## Who runs the queued work
 
@@ -88,6 +94,9 @@ it can; a second process never stops drawing on eight queues, with three pieces 
 | a frame of little work every 16 ms next to it: median / 90% | 6.0 ms / 8.8 ms | 4.0 to 5.0 ms / 6.1 to 7.4 ms |
 | the second process's class Idle | (no such call) | 212 to 227 (95% to 100%) |
 | the second process's class High | (no such call) | 68 to 75 (30% to 33%) |
+
+With slices, a third run: next to a process whose every piece of work takes 56 ms (one stream of many passes), a frame of little
+work waits 12 ms (median; 14 ms at 90%), not for a whole piece.
 
 The two processes are also limited by their own threads and by the Direct3D layer's lock (see "Not done"), so the share is not what
 the scheduler's own test measures on simulated time (0.50, and 0.20 against a High process).
@@ -128,21 +137,32 @@ before it can return queues:
 | Call | Effect |
 |---|---|
 | `D3DKMTSetProcessSchedulingPriorityClass` / `Get` | the class of all of a process's GPU work, on every adapter |
-| `D3DKMTSetContextSchedulingPriority`, `D3DKMTSetContextInProcessSchedulingPriority` / `Get` | a context's priority inside its process: the two added up, clamped to -7 .. 7 |
-| `ID3D12Device::CreateCommandQueue` with `D3D12_COMMAND_QUEUE_PRIORITY_HIGH` | the queue's context gets priority 4. `GLOBAL_REALTIME` is refused (`E_INVALIDARG`) and reported unsupported |
+| `D3DKMTSetContextSchedulingPriority` / `Get` | the context's weight priority against other processes' work, -7 .. 7 |
+| `D3DKMTSetContextInProcessSchedulingPriority` / `Get` | the context's place among its process's contexts, -7 .. 7 |
+| `ID3D12Device::CreateCommandQueue` with `D3D12_COMMAND_QUEUE_PRIORITY_HIGH` | the queue's context gets weight priority 4. `GLOBAL_REALTIME` is refused (`E_INVALIDARG`) and reported unsupported |
+| Vulkan `VK_EXT_global_priority` (the Direct3D-backed driver, Windows and Linux) | `LOW`, `MEDIUM`, `HIGH` are weight priority -4, 0, 4. `REALTIME` is `VK_ERROR_NOT_PERMITTED_EXT` |
+| Linux `setpriority`, `sched_setscheduler`, `sched_setparam`, `sched_setattr` | the process's class follows its nice value and policy (below) |
 | `IDXGIDevice::SetGPUThreadPriority`, `IDirect3DDevice9Ex::SetGPUThreadPriority` | the device's queue's priority inside the process, -7 .. 7 |
 
 No privilege is asked for the Realtime class (as for the CPU's realtime class here); the wait bound keeps other processes moving.
 
+Linux has no call for a process's GPU priority, so a Linux process's nice value and scheduling policy stand for it
+(`process::linuxabi::gpu_class_of`): `SCHED_IDLE` is Idle, nice 10 to 19 BelowNormal, -9 to 9 Normal, -19 to -10 AboveNormal, and
+nice -20 or a realtime policy High. `nice -n 19 program` therefore also lowers the program's share of the GPU. On Venus the
+`VK_KHR_global_priority` of the host's driver is passed through instead.
+
 Inside the kernel: `dxgk::Kernel::set_process_priority_class`, `set_context_priority`, `set_foreground_process`, and
-`query_scheduler` for the mode, the counters and each client's GPU time, runs and waits.
+`query_scheduler` for the mode, the counters and each client's GPU time, runs and waits. The Computer Manager's program list shows
+each program's share of the GPU's time since the last update ("GPU %", from `Kernel::query_gpu_clients`).
 
 ## Not done
 
 - No real device has hardware queues (see the table above).
-- Linux has no call for it yet: DRM's context priority and `sched_setattr`-style GPU controls are not wired to the classes.
-- Work is not preempted or split in software mode; a submission runs to its end.
-- A Venus submit whose completion is deferred is charged when it is handed over, and its GPU time lands on whoever next waits for it.
+- A forked Linux child does not inherit its parent's class (nice values are not inherited here either).
+- A single pass is not split, and device calls at the gate are not preempted.
+- A Venus submit whose completion is deferred: the wait for it is charged to the client that submitted it, whoever waits
+  (`gpusched::IDeferredWork`). GPU time nobody had to wait for is not counted.
+- Hardware mode ignores a context's weight priority (the queue's policy comes from the class alone).
 - The Direct3D layer still validates and queues a stream under its one lock, in the order callers arrive; that part is not scheduled.
 - OpenGL from a program is charged to the program's process only when it draws on the program's own thread.
-- The task manager does not show per-process GPU time yet (`query_scheduler` has it).
+

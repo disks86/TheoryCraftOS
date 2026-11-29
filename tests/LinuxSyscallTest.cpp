@@ -670,6 +670,26 @@ static void test_limits_and_scheduling() {
   CHECK(rig.s(315, 0, buf, 40, 0) == -22 && rig.s(315, 0, buf, 48, 1) == -22 && rig.s(315, 0, kBad, 48, 0) == -14);
   rig.put32(buf + 4, 3); rig.put32(buf + 16, uint32_t(-7));
   CHECK(rig.s(314, 0, buf, 0) == 0 && rig.s(145, 0) == 3 && rig.s(140, 0, 0) == 27 && rig.s(314, 0, kBad, 0) == -14 && rig.s(314, 0, buf, 1) == -22);      // sched_setattr: SCHED_BATCH, nice -7
+  // The class of the process's GPU work follows its nice value and policy (Linux has no call for it: docs/GpuScheduling.md): whoever listens is told at
+  // each change - Idle 0 for SCHED_IDLE, BelowNormal 1 from nice 10, Normal 2, AboveNormal 3 down to nice -10, High 4 at nice -20 or a realtime policy.
+  using linuxabi::gpu_class_of;
+  CHECK(gpu_class_of(0, 0) == 2 && gpu_class_of(9, 0) == 2 && gpu_class_of(10, 0) == 1 && gpu_class_of(19, 3) == 1 && gpu_class_of(-9, 0) == 2 && gpu_class_of(-10, 0) == 3);
+  CHECK(gpu_class_of(-19, 0) == 3 && gpu_class_of(-20, 0) == 4 && gpu_class_of(0, 1) == 4 && gpu_class_of(19, 2) == 4 && gpu_class_of(-20, 5) == 0 && gpu_class_of(0, 5) == 0);
+  static uint64_t told_pid;
+  static uint32_t told_class, told_count;
+  told_pid = 0, told_class = 99, told_count = 0;
+  linuxabi::set_gpu_class_hook([](uint64_t pid, uint8_t priority_class) { told_pid = pid, told_class = priority_class, ++told_count; });
+  CHECK(rig.s(141, 0, 0, 12) == 0 && told_count == 1 && told_pid == 42 && told_class == 1);                 // setpriority: nice 12
+  CHECK(rig.s(141, 0, 0, uint64_t(-20)) == 0 && told_count == 2 && told_class == 4);
+  CHECK(rig.s(141, 0, 4242, 1) == -3 && rig.s(141, 3, 0, 1) == -22 && told_count == 2);                     // (a call that fails changes nothing)
+  rig.put32(buf + 4, 5); rig.put32(buf + 16, 0); rig.put32(buf + 20, 0);
+  CHECK(rig.s(314, 0, buf, 0) == 0 && told_count == 3 && told_class == 0);                                  // sched_setattr: SCHED_IDLE
+  rig.put32(param, 10);
+  CHECK(rig.s(144, 0, 2, param) == 0 && told_count == 4 && told_class == 4);                                // sched_setscheduler: SCHED_RR
+  rig.put32(param, 0);
+  CHECK(rig.s(144, 0, 0, param) == 0 && told_count == 5 && told_class == 2);                                // SCHED_OTHER at nice 0
+  linuxabi::set_gpu_class_hook(nullptr);
+  CHECK(rig.s(141, 0, 0, 15) == 0 && told_count == 5 && rig.s(141, 0, 0, 0) == 0);
   // affinity (203 set, 204 get), getcpu (309): one processor without a runtime
   rig.put64(buf, 1);
   CHECK(rig.s(203, 0, 8, buf) == 0 && rig.s(204, 0, 8, buf) == 8 && rig.u64(buf) == 1);

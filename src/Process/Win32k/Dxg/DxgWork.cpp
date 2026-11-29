@@ -101,9 +101,9 @@ uint32_t destroy_context(Session& s, Call& call, uint64_t arg) {
   return status::kSuccess;
 }
 
-// A context has two priorities, both -7 .. 7 and both kept for the Get calls: the one of D3DKMTSetContextSchedulingPriority and the one inside its process of
-// D3DKMTSetContextInProcessSchedulingPriority. The GPU scheduler (docs/GpuScheduling.md) shares the GPU between processes by their class and what they used, and
-// orders one process's contexts by priority: the two added up (clamped) is what it gets.
+// A context has two priorities, both -7 .. 7 and both kept for the Get calls: the one of D3DKMTSetContextSchedulingPriority, which the GPU scheduler
+// (docs/GpuScheduling.md) takes as the weight of the context's work against other processes', and the one inside its process of
+// D3DKMTSetContextInProcessSchedulingPriority, which orders the process's contexts.
 constexpr int32_t kMinPriority = -7, kMaxPriority = 7;
 
 uint32_t get_priority(Session& s, Call& call, uint64_t arg, bool in_process) {
@@ -125,8 +125,7 @@ uint32_t set_priority(Session& s, Call& call, uint64_t arg, bool in_process) {
   Locked g(s);
   ContextRecord* c = s.state().find_context(b.u32(0));
   if (!c) return status::kInvalidHandle;
-  const int32_t sum = priority + (in_process ? c->priority : c->in_process_priority);
-  const uint32_t st = s.kernel().set_context_priority(s.pid(), c->context, sum < kMinPriority ? kMinPriority : sum > kMaxPriority ? kMaxPriority : sum);
+  const uint32_t st = s.kernel().set_context_priority(s.pid(), c->context, priority, in_process);
   if (st != status::kSuccess) return st;
   (in_process ? c->in_process_priority : c->priority) = priority;
   return status::kSuccess;

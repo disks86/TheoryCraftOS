@@ -276,6 +276,16 @@ int main() {
       if (slot != ~0u) cb->end_query(slot);
       return cb->end() && locked.submit(cb);
     };
+    // (whoever waits for a submit left running is told whose it was - the GPU scheduler charges the wait to that client: here everything is the one
+    // client of code outside any thread)
+    struct WaitSink final : gpusched::IDeferredWork {
+      uint32_t waits = 0, foreign = 0;
+      void waited_for(gpusched::ClientId owner, uint64_t) override {
+        ++waits;
+        if (owner != gpusched::kSystemClient) ++foreign;
+      }
+    } wait_sink;
+    device.set_deferred_work_sink(&wait_sink);
     {
       graphics::IImage* image = locked.create_image({{4, 4}, graphics::Format::B8G8R8A8Unorm, graphics::kImageColorAttachment | graphics::kImageSampled});
       graphics::ICommandBuffer* cb = locked.create_command_buffer();
@@ -294,6 +304,11 @@ int main() {
       const bool ok = pending_before && counted && samples == 16 && kept && all;
       printf("  left running: %s (count %llu, pending first %d, pixel 0x%08x)\n", ok ? "right" : "FAILED", static_cast<unsigned long long>(samples), pending_before ? 1 : 0, px[5]);
       if (!ok) ++g_failed;
+      // (three submits were left running and each was waited for once: by the count, by the next submit, by the read)
+      const bool told = wait_sink.waits == 3 && wait_sink.foreign == 0;
+      device.set_deferred_work_sink(nullptr);
+      printf("  left running, who waited: %s (%u waits)\n", told ? "right" : "FAILED", wait_sink.waits);
+      if (!told) ++g_failed;
       // (a command buffer let go of while its counts are still to come)
       graphics::ICommandBuffer* dropped = locked.create_command_buffer();
       if (dropped && image && draw(dropped, image, 1)) locked.destroy_command_buffer(dropped);

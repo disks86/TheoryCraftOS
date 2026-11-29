@@ -35,9 +35,14 @@ enum class PriorityClass : uint8_t { Idle = 0, BelowNormal = 1, Normal = 2, Abov
 constexpr uint32_t kPriorityClasses = 6;
 constexpr uint8_t kClassUnset = 0xFF;
 
-// An entity's priority inside its client, as Direct3D's contexts have it (-7 .. 7): of one client's entities that can run, the highest goes first.
+// An entity has two priorities, both as Direct3D's contexts have them (-7 .. 7). Its priority inside its client orders the client's entities: of those that can
+// run, the highest goes first. Its weight priority counts against other clients: its work is charged to its client as less (above 0) or more (below 0) than it
+// took, by a factor of two for every 3.5 steps - a quarter at 7, four times at -7 - so a client whose work is all of weight priority 4 gets about 2.2 times the
+// share of one at 0 (Direct3D 12's HIGH queues, Vulkan's global priority HIGH).
 constexpr int32_t kMinEntityPriority = -7;
 constexpr int32_t kMaxEntityPriority = 7;
+// What a piece of work of each weight priority counts for, in 1024ths of what it took: 1024 * 2^(-priority / 3.5), from -7 to 7.
+constexpr uint32_t kWeightPriorityCost[15] = {4096, 3360, 2756, 2261, 1855, 1522, 1248, 1024, 840, 689, 565, 464, 380, 312, 256};
 
 // Software: the scheduler picks which work the GPU gets next, one piece at a time. Hardware: the GPU has queues of its own that it switches between by priority and
 // time slice (hardware-accelerated GPU scheduling); the scheduler gives every client a queue, sets the queue's policy and only keeps a queue from being flooded.
@@ -104,6 +109,17 @@ class IHardwareQueues {
  protected:
   constexpr IHardwareQueues() = default;
   ~IHardwareQueues() = default;
+};
+
+// A device that was left to finish a client's work on its own (a submit whose completion was deferred) tells this when a thread later had to wait for that work:
+// whose it was, and how long the wait took. The time is the owner's, not the waiting thread's client's.
+class IDeferredWork {
+ public:
+  virtual void waited_for(ClientId owner, uint64_t wait_ns) = 0;
+
+ protected:
+  constexpr IDeferredWork() = default;
+  ~IDeferredWork() = default;
 };
 
 struct ClientStatistics {

@@ -67,6 +67,9 @@ void set_texture_kind_trace(TextureKindTrace trace);
 void set_stream_trace(StreamTrace trace);
 // The GPU scheduler's clock as the adapters read it (nanoseconds; nullptr: the time stamp counter's, gpusched::clock_ns). For tests, which give work a made-up cost.
 void set_scheduler_clock(uint64_t (*clock_ns)());
+// How long a command stream runs before it lets others in when others are waiting - it stops between two passes, and goes on when the scheduler picks its
+// context again (4 ms by default). `always`: at every place it can stop, waiting or not (tests: every stream then runs in as many slices as it has places).
+void set_stream_slicing(uint64_t slice_ns, bool always);
 
 class Adapter {
  public:
@@ -118,16 +121,22 @@ class Adapter {
   void pump_for(const Allocation& a);
   // The GPU scheduler this adapter's contexts are entities of.
   gpusched::IScheduler& scheduler() { return *scheduler_; }
-  // A context's priority among its process's contexts (-7 .. 7; D3DKMTSetContextInProcessSchedulingPriority) plus its priority as Direct3D gives it
-  // (D3DKMTSetContextSchedulingPriority): the scheduler's entity gets their sum, clamped.
-  void set_context_priority(ContextObject& context, int32_t priority);
-  int32_t context_priority(const ContextObject& context) const;
+  // A context's two priorities, -7 .. 7 (gpusched's entity): `in_process` orders its process's contexts (D3DKMTSetContextInProcessSchedulingPriority); the other
+  // is its weight against other processes' work (D3DKMTSetContextSchedulingPriority).
+  void set_context_priority(ContextObject& context, int32_t priority, bool in_process);
+  int32_t context_priority(const ContextObject& context, bool in_process) const;
   // Is the allocation named by a submission waiting in some queue?
   bool allocation_in_use(const Allocation& a) const;
   bool context_idle(const ContextObject& context) const { return context.queue.count() == 0; }
   // Query results a stream left to be counted later (its last command buffer's, which the device did not wait for): those that write `a` - and every one before them,
   // in order - are counted and written now. Before the CPU or a later stream touches `a` (Allocation::results_pending).
   void complete_pending_results(const Allocation& a, uint64_t offset = 0, uint64_t bytes = ~uint64_t{0});   // (only the records that write those bytes of it, and those before)
+  // Who can tell that somebody is waiting for the adapter's owner to let go between two slices of a stream (the kernel: a thread stands at its lock). Asked
+  // while a stream runs, at the places where it can stop.
+  void set_yield_hint(bool (*hint)(void* context), void* context) {
+    yield_hint_ = hint;
+    yield_context_ = context;
+  }
   // (Kernel::set_present_tap)
   void set_present_tap(IPresentTap* tap) { __atomic_store_n(&present_tap_, tap, __ATOMIC_RELEASE); }
 
@@ -154,7 +163,12 @@ class Adapter {
   bool runnable(const ContextObject& context) const;
   void run_head(ContextObject& context);
   void fault(ContextObject& context, NtStatus why);
-  NtStatus execute_render(Submission& s);
+  // Streams in the middle of being run (StreamRunner::step): a long one runs in slices, and stays at the head of its context's queue between them.
+  struct RunningStream;
+  NtStatus run_stream(ContextObject& context, bool* more);
+  void drop_running(const ContextObject& context);
+  // Is the slice of the stream being run over? (Others are waiting and it has run for the slice's time: set_stream_slicing.)
+  bool slice_over();
   NtStatus execute_present(Submission& s);
   // A query of a stream (StreamRunner), the copies out of query results that wait for the results (StreamRunner::copy_buffer), and the results of a stream's last command
   // buffer that are counted when something needs them (complete_pending_results).
@@ -180,6 +194,11 @@ class Adapter {
   gpusched::Scheduler<gpusched::NoLock> own_scheduler_;   // (used when the device has none: under the kernel's lock)
   gpusched::IScheduler* scheduler_ = nullptr;
   uint32_t hardware_queue_ = 0;                      // own scheduler in hardware mode: the queue of the context being run (StreamRunner's submits go on it)
+  List<UniquePointer<RunningStream>> running_;
+  uint64_t slice_start_ns_ = 0;                      // (the slice being run: when it began, and whether another context had work then)
+  bool slice_others_ = false;
+  bool (*yield_hint_)(void*) = nullptr;              // (set_yield_hint)
+  void* yield_context_ = nullptr;
   IPresentTap* present_tap_ = nullptr;
   List<UniquePointer<PendingResults>> pending_results_;   // (in the order their streams ran)
 };

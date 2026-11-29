@@ -201,10 +201,11 @@ class Kernel {
   NtStatus destroy_context(ProcessId pid, Handle context);
 
   // --- GPU scheduling (docs/GpuScheduling.md).
-  // The context's priority among its process's contexts, -7 .. 7 (kInvalidParameter outside): what D3DKMTSetContextSchedulingPriority and
-  // D3DKMTSetContextInProcessSchedulingPriority ask for, added up by the caller.
-  NtStatus set_context_priority(ProcessId pid, Handle context, int32_t priority);
-  NtStatus get_context_priority(ProcessId pid, Handle context, int32_t* priority);
+  // A context's priorities, -7 .. 7 (kInvalidParameter outside). `in_process`: its place among its process's contexts, the highest first
+  // (D3DKMTSetContextInProcessSchedulingPriority). Otherwise its weight against other processes' work (D3DKMTSetContextSchedulingPriority): work of a higher
+  // one is charged to its process as less than it took.
+  NtStatus set_context_priority(ProcessId pid, Handle context, int32_t priority, bool in_process = true);
+  NtStatus get_context_priority(ProcessId pid, Handle context, int32_t* priority, bool in_process = true);
   // The class of all of process `target`'s GPU work, on every adapter (D3DKMTSetProcessSchedulingPriorityClass). `target` need not have opened the kernel yet.
   NtStatus set_process_priority_class(ProcessId target, gpusched::PriorityClass priority_class);
   NtStatus get_process_priority_class(ProcessId target, gpusched::PriorityClass* priority_class);
@@ -212,6 +213,9 @@ class Kernel {
   void set_foreground_process(ProcessId pid);
   // The scheduler of adapter `index`: its mode and counts, and its clients (as many as fit in `clients`; *count: how many there are).
   NtStatus query_scheduler(uint32_t index, gpusched::SchedulerStatistics* totals, ArrayView<gpusched::ClientStatistics> clients, uint32_t* count);
+  // Every GPU's time by client: the schedulers' clients merged (a scheduler that several adapters share counts once; a client of several schedulers has its
+  // times and runs added up, its longest wait the longest, its class and queue the first's). As many as fit in `clients`; *count: how many there are.
+  void query_gpu_clients(ArrayView<gpusched::ClientStatistics> clients, uint32_t* count);
 
   // --- Allocations.
   NtStatus create_allocation(ProcessId pid, Handle device, const AllocationDesc& desc, Handle* allocation);

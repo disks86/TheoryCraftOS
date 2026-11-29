@@ -39,6 +39,7 @@
 namespace gpusched {
 class IScheduler;
 class IHardwareQueues;
+class IDeferredWork;
 }  // namespace gpusched
 
 namespace graphics {
@@ -1572,6 +1573,9 @@ class IGraphicsDevice {
   // With hardware_queues(): hands the recorded commands to hardware queue `queue` (one made by IHardwareQueues::create_queue) and returns once they are on it; the
   // GPU runs them when the queue's turn comes, and a later call that needs their results waits for them, as after a submit whose completion was deferred. Devices
   // without hardware queues run the commands as submit() does.
+  // A device that leaves submits running (ICommandBuffer::defer_completion) tells `sink` when a thread later had to wait for one: whose work it was (the client
+  // of the thread that submitted it: gpusched::caller) and how long the wait took. nullptr: nobody. Other devices ignore it.
+  virtual void set_deferred_work_sink(gpusched::IDeferredWork* sink) { (void)sink; }
   virtual bool submit_on_queue(uint32_t queue, ICommandBuffer* commands) {
     (void)queue;
     return submit(commands);

@@ -56,6 +56,7 @@
 #include "Hardware/MmioMapper.hpp"
 #include "Graphics/VirtGpu/VirtioVirtGpuHost.hpp"
 #include "Process/WindowsVirtGpu.hpp"
+#include "Process/LinuxProcess.hpp"
 #include "Process/LinuxRenderNode.hpp"
 #include "Process/UserPageTables.hpp"
 #include "Hardware/MidiDevice/X86MidiPortIo.hpp"
@@ -2499,6 +2500,10 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     desktop.set_print_service(&print_service);
     desktop.set_monitors(&monitors);
     desktop.set_graphics(&dxg_kernel, &system_graphics, opengl::system_gl());
+    // (a Linux process's nice value and scheduling policy stand for the class of its GPU work: docs/GpuScheduling.md)
+    process::linuxabi::set_gpu_class_hook([](uint64_t pid, uint8_t priority_class) {
+      if (dxgk::Kernel* k = dxgk::system_kernel()) (void)k->set_process_priority_class(pid, static_cast<gpusched::PriorityClass>(priority_class));
+    });
     desktop.set_gpu_foreground_hook([](void* kernel, uint64_t process) { static_cast<dxgk::Kernel*>(kernel)->set_foreground_process(process); }, &dxg_kernel);
     // The Direct3D layer's queued work - command streams, presents, fence operations - runs on a thread of its own (dxgk::Kernel::set_work_signal), so that a
     // program's thread goes on with its next frame while the last one is replayed to the device: running the streams in the program's own calls was most of a

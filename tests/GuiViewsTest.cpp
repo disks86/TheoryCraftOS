@@ -1633,6 +1633,7 @@ struct FakeMonitor final : desktop::ISystemMonitor {
     return n;
   }
   uint64_t program_ticks = 0;
+  uint64_t program_gpu_ns = 0;
   bool program_running = true;
   uint32_t processes(desktop::TaskProcess* out, uint32_t capacity) override {
     if (!program_running || capacity == 0) return 0;
@@ -1644,6 +1645,7 @@ struct FakeMonitor final : desktop::ISystemMonitor {
     out[0].threads = 2;
     out[0].cpu_ticks = program_ticks;
     out[0].memory_bytes = 3ull << 20;
+    out[0].gpu_time_ns = program_gpu_ns;
     return 1;
   }
   desktop::TaskMemory memory() override { return {1ull << 30, free_bytes}; }
@@ -1710,12 +1712,18 @@ static void test_computer_manager_usermode() {
     CHECK(tm.process_cell(0, 2, &cell) && cell.view().equals("Windows"));
     CHECK(tm.process_cell(0, 3, &cell) && cell.view().equals("Running"));
     CHECK(tm.process_cell(0, 4, &cell) && cell.view().equals("2"));
-    CHECK(tm.process_cell(0, 6, &cell) && cell.view().equals("3.0 MB"));
+    CHECK(tm.process_cell(0, 7, &cell) && cell.view().equals("3.0 MB"));
+    CHECK(tm.process_cell(0, 6, &cell) && cell.view().equals("0.0"));
     mon.program_ticks = 500;
+    mon.program_gpu_ns = 250'000'000;   // a quarter of the second its GPU work took
     tm.update(2000000);            // 500 of the 1000 ticks one core counts in a second
     CHECK(tm.process_load_tenths(100) == 500 && tm.process_cell(0, 5, &cell) && cell.view().equals("50.0"));
-    mon.program_running = false;   // the program ended
+    CHECK(tm.process_cell(0, 6, &cell) && cell.view().equals("25.0"));
+    mon.program_gpu_ns += 5'000'000'000ull;   // (more than the time that passed - two adapters, say - reads as all of it)
     tm.update(3000000);
+    CHECK(tm.process_cell(0, 6, &cell) && cell.view().equals("100.0"));
+    mon.program_running = false;   // the program ended
+    tm.update(4000000);
     CHECK(tm.process_grid().row_count() == 0 && tm.process_load_tenths(100) == -1);
   }
   CHECK(a.live == 0);

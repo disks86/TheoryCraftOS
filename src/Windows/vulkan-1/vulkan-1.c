@@ -90,6 +90,7 @@ KMT_DECL(D3DKMTPresent);
 KMT_DECL(D3DKMTEscape);
 KMT_DECL(D3DKMTGetDisplayModeList);
 KMT_DECL(D3DKMTGetDeviceState);
+KMT_DECL(D3DKMTSetContextSchedulingPriority);
 
 #define STATUS_NOT_IMPLEMENTED_KMT ((KmtStatus)0xC0000002u)
 static KmtStatus kmt(uint32_t service, void *params) {
@@ -111,6 +112,7 @@ static KmtStatus kmt(uint32_t service, void *params) {
     case TCOS_DXG_ESCAPE: return D3DKMTEscape(params);
     case TCOS_DXG_GET_DISPLAY_MODE_LIST: return D3DKMTGetDisplayModeList(params);
     case TCOS_DXG_GET_DEVICE_STATE: return D3DKMTGetDeviceState(params);
+    case TCOS_DXG_SET_CONTEXT_SCHEDULING_PRIORITY: return D3DKMTSetContextSchedulingPriority(params);
     default: return STATUS_NOT_IMPLEMENTED_KMT;
   }
 }

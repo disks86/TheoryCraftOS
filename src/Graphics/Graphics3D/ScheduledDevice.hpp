@@ -32,11 +32,15 @@
 
 namespace graphics {
 
-class ScheduledDevice final : public IGraphicsDevice {
+class ScheduledDevice final : public IGraphicsDevice, private gpusched::IDeferredWork {
  public:
   ScheduledDevice(IGraphicsDevice& inner, allocators::IAllocator& allocator, const gpusched::Config& config = gpusched::Config{}) : inner_(inner), scheduler_(allocator) {
     scheduler_.configure(config, inner.hardware_queues());
+    inner_.set_deferred_work_sink(this);
   }
+  ~ScheduledDevice() { inner_.set_deferred_work_sink(nullptr); }
+  ScheduledDevice(const ScheduledDevice&) = delete;
+  ScheduledDevice& operator=(const ScheduledDevice&) = delete;
 
   DeviceInfo info() const override { return inner_.info(); }
   uint32_t format_caps(Format format) const override { return inner_.format_caps(format); }
@@ -65,6 +69,15 @@ class ScheduledDevice final : public IGraphicsDevice {
   gpusched::IHardwareQueues* hardware_queues() override { return inner_.hardware_queues(); }
 
  private:
+  // The device made the calling thread wait for work it was left to finish on its own: the wait is the time of the client whose work it was. It is charged to
+  // that client here, and taken off what the calling thread's own client is charged - by the gate when this call's Pass ends, or by whoever charges the whole
+  // piece of work the thread is running (both read kernel::Thread::gpu_gate_wait_ns).
+  void waited_for(gpusched::ClientId owner, uint64_t wait_ns) override {
+    if (wait_ns == 0) return;   // (the work was done already)
+    scheduler_.charge_client(owner, wait_ns, gpusched::clock_ns());
+    if (kernel::Thread* t = kernel::current_thread()) t->gpu_gate_wait_ns += wait_ns;
+  }
+
   // The scheduler's lock: the kernel's wait-list lock, a spinlock that masks interrupts on this core while held.
   class Lock {
    public:
@@ -85,11 +98,19 @@ class ScheduledDevice final : public IGraphicsDevice {
    public:
     explicit Pass(ScheduledDevice& device) : device_(device), caller_(gpusched::caller()) {
       Waiter waiter;
-      if (device_.scheduler_.enter(caller_.client, caller_.class_hint, waiter, gpusched::clock_ns())) return;
-      waiter.event.wait();
-      if (kernel::Thread* t = kernel::current_thread()) t->gpu_gate_wait_ns += waiter.waited_ns;
+      kernel::Thread* t = kernel::current_thread();
+      if (!device_.scheduler_.enter(caller_.client, caller_.class_hint, waiter, gpusched::clock_ns())) {
+        waiter.event.wait();
+        if (t) t->gpu_gate_wait_ns += waiter.waited_ns;
+      }
+      waits_at_entry_ = t ? t->gpu_gate_wait_ns : 0;
     }
-    ~Pass() { device_.scheduler_.leave(gpusched::clock_ns(), !caller_.accounted); }
+    ~Pass() {
+      // (what the thread waited for other clients' deferred work while inside is theirs: waited_for)
+      const kernel::Thread* t = kernel::current_thread();
+      const uint64_t foreign = t && t->gpu_gate_wait_ns > waits_at_entry_ ? t->gpu_gate_wait_ns - waits_at_entry_ : 0;
+      device_.scheduler_.leave(gpusched::clock_ns(), !caller_.accounted, foreign);
+    }
     Pass(const Pass&) = delete;
     Pass& operator=(const Pass&) = delete;
     gpusched::ClientId client() const { return caller_.client; }
@@ -97,6 +118,7 @@ class ScheduledDevice final : public IGraphicsDevice {
    private:
     ScheduledDevice& device_;
     gpusched::Caller caller_;
+    uint64_t waits_at_entry_ = 0;   // (the thread's count of waits when it got in)
   };
 
   IGraphicsDevice& inner_;

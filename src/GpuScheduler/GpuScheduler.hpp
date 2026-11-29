@@ -56,6 +56,8 @@ class IScheduler {
   virtual void remove_entity(uint32_t entity, uint64_t now_ns) = 0;
   virtual void set_entity_priority(uint32_t entity, int32_t priority) = 0;
   virtual int32_t entity_priority(uint32_t entity) const = 0;
+  virtual void set_entity_weight_priority(uint32_t entity, int32_t priority) = 0;
+  virtual int32_t entity_weight_priority(uint32_t entity) const = 0;
   virtual void set_entity_ready(uint32_t entity, bool ready, uint64_t now_ns) = 0;
   [[nodiscard]] virtual uint32_t pick(uint64_t now_ns, bool urgent = false) = 0;
   virtual void charge(uint32_t entity, uint64_t cost_ns, uint64_t now_ns) = 0;
@@ -70,9 +72,11 @@ class IScheduler {
 
   // The gate. enter(): true when the thread is in at once; false when it must wait for waiter.grant(). `class_hint`: the class of a client nobody chose one for
   // (kClassUnset: leave it). leave(): the thread is done; `charge`: its time inside is charged to its client (false when whoever runs the entity charges the whole
-  // piece of work).
+  // piece of work); `discount_ns`: part of that time that was another client's and has been charged to it (charge_client).
   [[nodiscard]] virtual bool enter(ClientId client, uint8_t class_hint, GateWaiter& waiter, uint64_t now_ns) = 0;
-  virtual void leave(uint64_t now_ns, bool charge) = 0;
+  virtual void leave(uint64_t now_ns, bool charge, uint64_t discount_ns = 0) = 0;
+  // Time that is `client`'s whoever spent it: a wait for work a device was left to finish on its own (IDeferredWork).
+  virtual void charge_client(ClientId client, uint64_t cost_ns, uint64_t now_ns) = 0;
 
   virtual uint32_t statistics(ArrayView<ClientStatistics> out) const = 0;
   virtual SchedulerStatistics totals() const = 0;
@@ -116,6 +120,14 @@ class Scheduler final : public IScheduler {
   int32_t entity_priority(uint32_t entity) const override {
     Guard g(lock_);
     return queue_.entity_priority(entity);
+  }
+  void set_entity_weight_priority(uint32_t entity, int32_t priority) override {
+    Guard g(lock_);
+    queue_.set_entity_weight_priority(entity, priority);
+  }
+  int32_t entity_weight_priority(uint32_t entity) const override {
+    Guard g(lock_);
+    return queue_.entity_weight_priority(entity);
   }
   void set_entity_ready(uint32_t entity, bool ready, uint64_t now_ns) override {
     Guard g(lock_);
@@ -178,11 +190,17 @@ class Scheduler final : public IScheduler {
     return false;
   }
 
-  void leave(uint64_t now_ns, bool charge) override {
+  void charge_client(ClientId client, uint64_t cost_ns, uint64_t now_ns) override {
+    Guard g(lock_);
+    queue_.gate_charge(client, cost_ns, now_ns);
+  }
+
+  void leave(uint64_t now_ns, bool charge, uint64_t discount_ns = 0) override {
     GateWaiter* next = nullptr;
     {
       Guard g(lock_);
-      if (charge && now_ns > held_since_ns_) queue_.gate_charge(holder_, now_ns - held_since_ns_, now_ns);
+      const uint64_t held = now_ns > held_since_ns_ ? now_ns - held_since_ns_ : 0;
+      if (charge && held > discount_ns) queue_.gate_charge(holder_, held - discount_ns, now_ns);
       const ClientId client = queue_.gate_pick(now_ns);
       next = take_waiter(client);
       if (!next) {

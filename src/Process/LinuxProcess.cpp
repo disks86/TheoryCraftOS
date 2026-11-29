@@ -499,11 +499,30 @@ uint64_t sys_getpriority(Process& p, uint64_t which, uint64_t who) {
   return uint64_t(20 - p.linux_state().nice);      // (the call answers 20 - nice, 1..40, so that it never looks like an error)
 }
 
+namespace {
+void (*g_gpu_class_hook)(uint64_t pid, uint8_t priority_class) = nullptr;
+// The process's nice value or policy changed: its GPU class follows.
+void gpu_class_changed(Process& p) {
+  void (*hook)(uint64_t, uint8_t) = __atomic_load_n(&g_gpu_class_hook, __ATOMIC_ACQUIRE);
+  if (hook) hook(p.id(), gpu_class_of(p.linux_state().nice, p.linux_state().policy));
+}
+}  // namespace
+
+uint8_t gpu_class_of(int32_t nice, uint32_t policy) {
+  constexpr uint32_t kFifo = 1, kRoundRobin = 2, kIdle = 5;
+  if (policy == kIdle) return 0;
+  if (policy == kFifo || policy == kRoundRobin || nice <= -20) return 4;
+  return nice >= 10 ? 1 : nice <= -10 ? 3 : 2;
+}
+
+void set_gpu_class_hook(void (*hook)(uint64_t pid, uint8_t priority_class)) { __atomic_store_n(&g_gpu_class_hook, hook, __ATOMIC_RELEASE); }
+
 uint64_t sys_setpriority(Process& p, uint64_t which, uint64_t who, uint64_t priority) {
   if (which > 2) return error(kEinval);
   if (which == 0 && !is_self(p, who)) return find_child(p, uint32_t(who)) ? 0 : error(kEsrch);
   const int32_t nice = int32_t(priority);
   p.linux_state().nice = nice < -20 ? -20 : nice > 19 ? 19 : nice;
+  gpu_class_changed(p);
   return 0;
 }
 
@@ -549,6 +568,7 @@ uint64_t sys_sched(Process& p, SchedCall call, uint64_t a, uint64_t b, uint64_t 
       if (!valid(policy, priority)) return error(kEinval);
       s.policy = policy;
       s.realtime_priority = priority;
+      gpu_class_changed(p);
       return 0;
     }
     case SchedCall::RrInterval:      // a time slice of 100 ms, whatever the policy
@@ -582,6 +602,7 @@ uint64_t sys_sched(Process& p, SchedCall call, uint64_t a, uint64_t b, uint64_t 
       s.policy = policy;
       s.realtime_priority = priority;
       s.nice = nice < -20 ? -20 : nice > 19 ? 19 : nice;
+      gpu_class_changed(p);
       return 0;
     }
   }

@@ -23,7 +23,8 @@
  *    of its own, three pieces of work ahead on each. The GPU is shared between the two processes, not between the nine queues: this one keeps about half of what
  *    it had alone (a ninth, if queues took turns). A frame of little work, drawn every 16 ms next to the hog, waits for about one of the hog's pieces of work, not
  *    for all that the hog has queued;
- *  - classes: with the hog's class Idle this process has nearly all of the GPU again, with the hog's class High clearly less than its equal share. */
+ *  - classes: with the hog's class Idle this process has nearly all of the GPU again, with the hog's class High clearly less than its equal share;
+ *  - slices: next to a process whose pieces of work are eight times as long, a light frame waits for a slice of a piece, not for a whole one. */
 #define COBJMACROS
 #define WIDL_C_INLINE_WRAPPERS
 #include <windows.h>
@@ -373,10 +374,30 @@ static void test_sharing(ID3D12Device *dev) {
   CHECK(WaitForSingleObject(pi.hProcess, 30000) == WAIT_OBJECT_0);
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);
-  CloseHandle(ready);
   const double after = rate(&gpu, clears, 2000);
   printf("gpuschedtest: alone again: %.1f pieces a second\n", after);
   CHECK(after >= alone * 0.70);
+
+  /* Long pieces: a process whose every piece of work is eight times as long (one queue). A piece is one command stream of many passes, and the kernel runs a
+   * long stream in slices when somebody is waiting: a light frame waits for a slice of it, not for the whole piece. */
+  ResetEvent(ready);
+  swprintf(line, MAX_PATH + 96, L"\"%ls\" hog %u 1 %llu", self, clears * 8, (unsigned long long)(UINT_PTR)ready);
+  memset(&si, 0, sizeof si);
+  si.cb = sizeof si;
+  const BOOL long_started = CreateProcessW(NULL, line, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+  CHECK(long_started);
+  if (long_started) {
+    CHECK(WaitForSingleObject(ready, 60000) == WAIT_OBJECT_0);
+    double beside_long = 0, beside_long_p90 = 0;
+    frame_latency(&gpu, 4000, &beside_long, &beside_long_p90);
+    printf("gpuschedtest: next to a process whose pieces take %.0f ms: a light frame %.2f ms (90%%: %.2f)\n", piece_ms * 8, beside_long, beside_long_p90);
+    CHECK(beside_long <= light_alone + piece_ms * 8 * 0.5);
+    TerminateProcess(pi.hProcess, 0);
+    CHECK(WaitForSingleObject(pi.hProcess, 30000) == WAIT_OBJECT_0);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+  }
+  CloseHandle(ready);
   gpu_close(&gpu);
 }
 
