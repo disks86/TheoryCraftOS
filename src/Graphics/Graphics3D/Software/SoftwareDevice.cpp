@@ -422,9 +422,23 @@ class SoftwareShaderModule final : public IShaderModule {
   ShaderModuleDesc desc_;
 };
 
-class SoftwareComputePipeline final : public IPipeline {
+// What both kinds of this device's pipelines are: destroy_pipeline is handed either and has to know which it is letting go.
+class SoftwarePipelineKind : public IPipeline {
  public:
-  SoftwareComputePipeline(ComputeShaderFn function, ComputeGroupShaderFn group_function, const uint32_t group[3]) : function_(function), group_function_(group_function) {
+  bool compute() const { return compute_; }
+
+ protected:
+  explicit SoftwarePipelineKind(bool compute) : compute_(compute) {}
+  ~SoftwarePipelineKind() = default;
+
+ private:
+  bool compute_;
+};
+
+class SoftwareComputePipeline final : public SoftwarePipelineKind {
+ public:
+  SoftwareComputePipeline(ComputeShaderFn function, ComputeGroupShaderFn group_function, const uint32_t group[3])
+      : SoftwarePipelineKind(true), function_(function), group_function_(group_function) {
     for (uint32_t i = 0; i < 3; ++i) group_[i] = group[i];
   }
   ComputeShaderFn function() const { return function_; }
@@ -437,7 +451,7 @@ class SoftwareComputePipeline final : public IPipeline {
   uint32_t group_[3];
 };
 
-class SoftwarePipeline final : public IPipeline {
+class SoftwarePipeline final : public SoftwarePipelineKind {
  public:
   // How the fragment shader takes its inputs (ShaderModuleDesc::interpolation, position_location, sample_shading, writes_coverage), and what that asks of the rasterizer.
   struct Inputs {
@@ -452,7 +466,7 @@ class SoftwarePipeline final : public IPipeline {
   };
   SoftwarePipeline(const GraphicsPipelineDesc& desc, VertexShaderFn vs, FragmentShaderFn fs, TexturedFragmentShaderFn textured, VertexShaderFnEx vs_ex, FragmentShaderFnEx fs_ex,
                    const ShaderModuleDesc& fragment)
-      : desc_(desc), vertex_(vs), fragment_(fs), textured_(textured), vertex_ex_(vs_ex), fragment_ex_(fs_ex) {
+      : SoftwarePipelineKind(false), desc_(desc), vertex_(vs), fragment_(fs), textured_(textured), vertex_ex_(vs_ex), fragment_ex_(fs_ex) {
     inputs_.position_location = fragment.position_location;
     inputs_.sample_shading = fragment.sample_shading;
     inputs_.writes_coverage = fragment.writes_coverage;
@@ -2828,7 +2842,10 @@ IPipeline* SoftwareDevice::create_graphics_pipeline(const GraphicsPipelineDesc& 
                                 fs->desc().fragment_function_ex, fs->desc());
 }
 void SoftwareDevice::destroy_pipeline(IPipeline* pipeline) {
-  destroy(allocator_, static_cast<SoftwarePipeline*>(pipeline));
+  if (!pipeline) return;
+  SoftwarePipelineKind* kind = static_cast<SoftwarePipelineKind*>(pipeline);
+  if (kind->compute()) destroy(allocator_, static_cast<SoftwareComputePipeline*>(kind));
+  else destroy(allocator_, static_cast<SoftwarePipeline*>(kind));
 }
 
 ICommandBuffer* SoftwareDevice::create_command_buffer() { return make<CommandRecorder>(allocator_, allocator_); }

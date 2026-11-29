@@ -199,6 +199,10 @@ class VenusPipeline final : public IPipeline {
   // The stages' modules, in the order of the pipeline's stage slots (CompileOptions::stage_slot).
   uint32_t stage_modules(const VenusShaderModule** out) const;
   // The rows of a draw's constants any of its stages declares (~0u: all): the rows a constant block of a draw with it needs written (Replay::constants_offset).
+  uint32_t constant_bytes() const override {
+    const uint32_t rows = constant_rows();
+    return rows > kMaxShaderConstantBytes / 16 ? ~0u : rows * 16;
+  }
   uint32_t constant_rows() const {
     const VenusShaderModule* modules[tgsi::kMaxStages] = {};
     const uint32_t n = stage_modules(modules);

@@ -68,6 +68,16 @@ void set_stream_trace(StreamTrace trace);
 // How many times a draw or dispatch being run looked through its root arguments' tables to bind what they name (a draw that follows one with the same
 // pipeline and tables takes the bindings as they are, and does not count). For tests and measurements.
 uint64_t root_argument_walks();
+// Who ran the queued work, counted since boot: pieces (a slice of a stream, a present, a fence signal or wait) run in all, those of them a caller ran itself
+// because it needed an allocation that queued work used (a lock, a buffer write or read: Adapter::pump_for), how many such calls found the allocation in use, and
+// how long those callers spent on it. For tests and measurements.
+struct WorkCounts {
+  uint64_t pieces = 0;
+  uint64_t pieces_by_callers = 0;
+  uint64_t calls_that_waited = 0;
+  uint64_t caller_ns = 0;
+};
+WorkCounts work_counts();
 // The GPU scheduler's clock as the adapters read it (nanoseconds; nullptr: the time stamp counter's, gpusched::clock_ns). For tests, which give work a made-up cost.
 void set_scheduler_clock(uint64_t (*clock_ns)());
 // How long a command stream runs before it lets others in when others are waiting - it stops between two passes, and goes on when the scheduler picks its

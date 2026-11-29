@@ -42,6 +42,17 @@ namespace {
 uint64_t g_root_argument_walks = 0;
 }
 uint64_t root_argument_walks() { return __atomic_load_n(&g_root_argument_walks, __ATOMIC_RELAXED); }
+namespace {
+WorkCounts g_work_counts;
+}
+WorkCounts work_counts() {
+  WorkCounts c;
+  c.pieces = __atomic_load_n(&g_work_counts.pieces, __ATOMIC_RELAXED);
+  c.pieces_by_callers = __atomic_load_n(&g_work_counts.pieces_by_callers, __ATOMIC_RELAXED);
+  c.calls_that_waited = __atomic_load_n(&g_work_counts.calls_that_waited, __ATOMIC_RELAXED);
+  c.caller_ns = __atomic_load_n(&g_work_counts.caller_ns, __ATOMIC_RELAXED);
+  return c;
+}
 void set_pipeline_trace(PipelineTrace trace) { g_pipeline_trace = trace; }
 void set_texture_kind_trace(TextureKindTrace trace) { g_texture_kind_trace = trace; }
 // (a pipeline the adapter refuses: its line goes to the trace)
@@ -1127,8 +1138,8 @@ class Adapter::StreamRunner {
     ConstByteView data = p.take(count);
     if (!exact(p)) return kBad;
     if (!exec_) return status::kSuccess;
-    alignas(16) uint8_t block[graphics::kMaxPushConstantBytes] = {};   // (the device reads vec4s: an aligned copy)
-    ByteView(block, sizeof(block)).copy_from(data);
+    alignas(16) uint8_t block[graphics::kMaxPushConstantBytes];   // (the device reads vec4s: an aligned copy, of the bytes pushed)
+    if (!ByteView(block, sizeof(block)).first(count).copy_from(data)) return kBad;
     const NtStatus s = ensure_cb();
     if (s != status::kSuccess) return s;
     cb_->push_constants(block, count);
@@ -3066,8 +3077,15 @@ class Adapter::StreamRunner {
     const RootSignatureDesc& sig = signature_->desc;
     bindings_table_constants_ = false;
     bool constants_found = false;
-    uint8_t block[graphics::kMaxPushConstantBytes] = {};
+    // (the constants: only as many as the pipeline's shaders can read - a constant buffer view names all of its buffer from its offset on, most of which no
+    // shader of the draw declares -, and only looked at when the stream runs: the check has nothing to read them for)
+    alignas(16) uint8_t block[graphics::kMaxPushConstantBytes];
     uint32_t block_bytes = 0;
+    uint32_t constants_limit = adapter_.caps_.max_push_constant_bytes;
+    if (const PipelineObject* reads = compute ? compute_ : pipeline_; reads && reads->pipeline()) {
+      const uint32_t read = reads->pipeline()->constant_bytes();
+      if (read < constants_limit) constants_limit = read < 16 ? 16 : (read + 15) / 16 * 16;
+    }
     auto sampler_for = [&](uint32_t unit) {
       const graphics::SamplerDesc* found = nullptr;
       const graphics::SamplerDesc* zero = nullptr;
@@ -3104,16 +3122,19 @@ class Adapter::StreamRunner {
         if (constants_found || bytes > adapter_.caps_.max_push_constant_bytes) return refuse(__LINE__);
         constants_found = true;
         block_bytes = bytes;
-        ByteWriter w(ByteView(block, sizeof block));
-        for (uint32_t k = 0; k < rp.constant_count; ++k) w.le32(arg.values[k]);
+        if (exec_) {
+          ByteWriter w(ByteView(block, sizeof block));
+          for (uint32_t k = 0; k < rp.constant_count; ++k) w.le32(arg.values[k]);
+          w.zeros(bytes - rp.constant_count * 4);   // (up to the multiple of 16)
+        }
       } else if (rp.type == RootParameterType::Cbv) {
         if (rp.space != 0 || rp.shader_register != 0 || constants_found || !arg.set) return refuse(__LINE__);
         constants_found = true;
         const uint64_t avail = arg.allocation->desc().size - arg.offset;
-        block_bytes = static_cast<uint32_t>(avail < adapter_.caps_.max_push_constant_bytes ? avail / 16 * 16 : adapter_.caps_.max_push_constant_bytes);
+        block_bytes = static_cast<uint32_t>(avail < constants_limit ? avail / 16 * 16 : constants_limit);
         if (block_bytes == 0 || block_bytes > sizeof block) return refuse(__LINE__);
         ByteView out(block, block_bytes);
-        if (!out.copy_from(arg.allocation->backing().subview(arg.offset, block_bytes))) return refuse(__LINE__);
+        if (exec_ && !out.copy_from(arg.allocation->backing().subview(arg.offset, block_bytes))) return refuse(__LINE__);
       } else if (constants_only) {
         continue;
       } else if (rp.type == RootParameterType::Uav) {
@@ -3187,10 +3208,10 @@ class Adapter::StreamRunner {
               if (reg != 0 || constants_found) return refuse(__LINE__);
               constants_found = true;
               bindings_table_constants_ = true;   // (constants a table names: read with the table at every draw)
-              block_bytes = static_cast<uint32_t>(d.size < adapter_.caps_.max_push_constant_bytes ? d.size / 16 * 16 : adapter_.caps_.max_push_constant_bytes);
+              block_bytes = static_cast<uint32_t>(d.size < constants_limit ? d.size / 16 * 16 : constants_limit);
               if (block_bytes == 0 || block_bytes > sizeof block || !use(d.allocation.get(), state::kVertexAndConstantBuffer)) return refuse(__LINE__);
               ByteView out(block, block_bytes);
-              if (!out.copy_from(d.allocation->backing().subview(d.offset, block_bytes))) return refuse(__LINE__);
+              if (exec_ && !out.copy_from(d.allocation->backing().subview(d.offset, block_bytes))) return refuse(__LINE__);
             } else if (d.kind != DescriptorKind::Srv && d.kind != DescriptorKind::Uav && d.kind != DescriptorKind::Cbv && d.kind != DescriptorKind::UavTexture) {
               return refuse(__LINE__);
             } else if ((range.type == RangeType::Srv) != (d.kind == DescriptorKind::Srv) || (range.type == RangeType::Uav) != (d.kind == DescriptorKind::Uav || d.kind == DescriptorKind::UavTexture)) {
@@ -3200,13 +3221,11 @@ class Adapter::StreamRunner {
         }
       }
     }
-    if (constants_found && (!constants_sent_ || block_bytes != last_constants_bytes_ || __builtin_memcmp(block, last_constants_, block_bytes) != 0)) {
-      ByteBuffer packet(adapter_.allocator_);
-      packet.put32(block_bytes);
-      packet.append(ConstByteView(block, block_bytes));
-      ByteReader reader(packet.view());
-      const NtStatus s = push_constants(reader);
+    if (constants_found && (block_bytes > adapter_.caps_.max_push_constant_bytes || block_bytes % 16)) return kBad;   // (as push_constants has it)
+    if (exec_ && constants_found && (!constants_sent_ || block_bytes != last_constants_bytes_ || __builtin_memcmp(block, last_constants_, block_bytes) != 0)) {
+      const NtStatus s = ensure_cb();
       if (s != status::kSuccess) return s;
+      cb_->push_constants(block, block_bytes);
       constants_sent_ = true;
       last_constants_bytes_ = block_bytes;
       ByteView(last_constants_, sizeof last_constants_).copy_from(ConstByteView(block, block_bytes));
@@ -4229,12 +4248,20 @@ bool Adapter::pump() {
 }
 
 void Adapter::pump_for(const Allocation& a) {
+  if (!allocation_in_use(a)) return;
+  __atomic_fetch_add(&g_work_counts.calls_that_waited, 1, __ATOMIC_RELAXED);
+  const uint64_t began = scheduler_now();
   while (allocation_in_use(a)) {
     bool held = false;
-    if (pump_one(&held, true)) continue;
+    if (pump_one(&held, true)) {
+      __atomic_fetch_add(&g_work_counts.pieces_by_callers, 1, __ATOMIC_RELAXED);
+      continue;
+    }
     if (!held) break;
     kernel::sleep_us(50);   // (as in pump())
   }
+  const uint64_t now = scheduler_now();
+  if (now > began) __atomic_fetch_add(&g_work_counts.caller_ns, now - began, __ATOMIC_RELAXED);
 }
 
 bool Adapter::pump_one(bool* held, bool urgent) {
@@ -4295,6 +4322,7 @@ bool Adapter::pump_one(bool* held, bool urgent) {
     if (scheduler_ == &own_scheduler_) hardware_queue_ = own_scheduler_.hardware_queue(picked->owner, now);
     slice_start_ns_ = now;
     slice_others_ = ready_count > 1;
+    __atomic_fetch_add(&g_work_counts.pieces, 1, __ATOMIC_RELAXED);
     run_head(*picked);
     hardware_queue_ = 0;
     const uint64_t end = scheduler_now();

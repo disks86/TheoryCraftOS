@@ -2819,6 +2819,16 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         console::puts(message.view());
         console::puts("\n");
         const wayland::DxgImageDraws draws = wayland::dxg_image_draws();      // (how the desktop showed Wayland GPU buffers meanwhile)
+        const dxgk::WorkCounts work = dxgk::work_counts();      // (who ran the Direct3D work: docs/GpuScheduling.md)
+        console::puts("autorun: direct3d pieces ");
+        console::put_dec(static_cast<int64_t>(work.pieces));
+        console::puts(", run by callers ");
+        console::put_dec(static_cast<int64_t>(work.pieces_by_callers));
+        console::puts(" in ");
+        console::put_dec(static_cast<int64_t>(work.calls_that_waited));
+        console::puts(" calls, ms ");
+        console::put_dec(static_cast<int64_t>(work.caller_ns / 1000000));
+        console::puts("\n");
         console::puts("autorun: wayland GPU buffer draws in place ");
         console::put_dec(static_cast<int64_t>(draws.in_place));
         console::puts(", from the CPU ");

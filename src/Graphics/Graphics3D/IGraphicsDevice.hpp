@@ -1140,6 +1140,10 @@ struct GraphicsPipelineDesc {
 
 class IPipeline {
  public:
+  // The bytes of a draw's or dispatch's constants the pipeline's shaders can read, from the first (a multiple of 16); ~0u when the device does not know: all
+  // that push_constants takes. What is pushed past them is read by nothing, so a caller with a large block need not push the rest.
+  virtual uint32_t constant_bytes() const { return ~0u; }
+
  protected:
   constexpr IPipeline() = default;
   ~IPipeline() = default;
