@@ -1436,55 +1436,105 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   if (!ok) return no("too many vertices");
   if (tris.count() == 0) return true;
 
-  // vertex data: four floats per attribute per vertex (IN[] order, the per-instance ones left out), then four per per-instance attribute per instance
+  // vertex data: four floats per attribute per vertex (IN[] order, the per-instance ones left out), then four per per-instance attribute per instance.
+  // Laid out an attribute at a time: what an attribute is - its buffer, its stride, how its type becomes floats - is worked out once, the buffer's end is
+  // checked once against the largest element the draw reads, and the common types (floats, half floats, normalized bytes) are converted in a loop of their own.
+  if (instanced && instanced == (nattr >= 32 ? ~0u : (1u << nattr) - 1u)) return no("an instanced draw without a per-vertex attribute");
+  uint32_t per_vertex = 0, per_instance = 0;
+  for (uint32_t k = 0; k < nattr; ++k) ++((instanced & (1u << k)) ? per_instance : per_vertex);
+  const uint64_t vertex_count = tris.count(), instance_count = instanced ? static_cast<uint32_t>(instances) : 0u;
+  const uint64_t vertex_bytes = vertex_count * per_vertex * 16, instance_bytes = instance_count * per_instance * 16;
   ByteBuffer vertices(a_);
-  const auto put_attribute = [&](uint32_t k, uint32_t index) {
-    if (!attribs[k]) {
-      const uint32_t x = t.attributes[k].slot == kTgsiVertexId ? f2u(static_cast<float>(index)) : 0;
-      return vertices.put32(x) && vertices.put32(0) && vertices.put32(0) && vertices.put32(0);
-    }
-    const VertexAttrib& at = *attribs[k];
-    uint32_t lanes[4];
-    if (at.enabled) {
+  if (!vertices.put_zeros(vertex_bytes + instance_bytes)) return no("out of memory");
+  uint32_t largest_vertex = 0;
+  for (const int64_t v : tris.view())
+    if (static_cast<uint32_t>(v) > largest_vertex) largest_vertex = static_cast<uint32_t>(v);
+  {
+    // (the lanes of element `e` of the attribute being laid out. Safe: `first_lane` is inside `vertices`, sized above for every element of every attribute, and
+    // `step` bytes apart they stay inside it - element e < count of an attribute's `count` elements.)
+    uint8_t* const all = vertices.writable_view().data();
+    uint32_t vertex_slot = 0, instance_slot = 0;
+    for (uint32_t k = 0; k < nattr; ++k) {
+      const bool per_inst = (instanced & (1u << k)) != 0;
+      const uint64_t count_k = per_inst ? instance_count : vertex_count;
+      const uint64_t step = uint64_t{per_inst ? per_instance : per_vertex} * 16;
+      uint8_t* const first_lane = all + (per_inst ? vertex_bytes + uint64_t{instance_slot++} * 16 : uint64_t{vertex_slot++} * 16);
+      if (count_k == 0) continue;
+      // (which element of its array vertex or instance `e` reads: the draw's index, or the instance's number over the divisor after the base instance)
+      const uint32_t divisor = per_inst ? attribs[k]->divisor : 1u;
+      const auto element = [&](uint64_t e) -> uint32_t { return per_inst ? static_cast<uint32_t>(e) / divisor + desktop.base_instance : static_cast<uint32_t>(tris[e]); };
+      const auto put = [&](uint64_t e, const uint32_t lanes[4]) { __builtin_memcpy(first_lane + e * step, lanes, 16); };
+      if (!attribs[k]) {
+        if (t.attributes[k].slot != kTgsiVertexId) continue;      // (zeros)
+        for (uint64_t e = 0; e < count_k; ++e) {
+          const uint32_t lanes[4] = {f2u(static_cast<float>(element(e))), 0, 0, 0};
+          put(e, lanes);
+        }
+        continue;
+      }
+      const VertexAttrib& at = *attribs[k];
+      const uint8_t convert = t.attributes[k].convert;
+      if (!at.enabled) {      // (the attribute's current value, for every element)
+        uint32_t lanes[4];
+        if (convert != kTgsiAsIs) {
+          for (int i = 0; i < 4; ++i) lanes[i] = f2u(static_cast<float>(at.cur_is_int ? at.cur_i[i] : static_cast<int32_t>(at.cur_f[i])));
+        } else {
+          for (int i = 0; i < 4; ++i) lanes[i] = f2u(at.cur_is_int ? static_cast<float>(at.cur_i[i]) : at.cur_f[i]);
+        }
+        for (uint64_t e = 0; e < count_k; ++e) put(e, lanes);
+        continue;
+      }
       const Buffer* b = buffer_at(at.buffer);
       const uint32_t esize = vertex_attrib_element_bytes(at);
       const uint32_t stride = at.stride ? at.stride : esize;
-      if (!b || at.offset + uint64_t{index} * stride + esize > b->data.size()) {
-        *why = "an attribute past its buffer";
-        return false;
+      const uint32_t largest = per_inst ? static_cast<uint32_t>(count_k - 1) / divisor + desktop.base_instance : largest_vertex;
+      if (!b || at.offset + uint64_t{largest} * stride + esize > b->data.size()) return no("an attribute past its buffer");
+      // (element `i` of the array: inside the buffer for every i up to `largest`, checked above)
+      const uint8_t* const source = b->data.view().data() + at.offset;
+      if (convert != kTgsiAsIs) {      // an integer input: read as the CPU reads it (integers), sent as their float values
+        for (uint64_t e = 0; e < count_k; ++e) {
+          uint32_t lanes[4];
+          read_vertex_attrib_int(at, source + uint64_t{element(e)} * stride, lanes);
+          for (uint32_t l : lanes)
+            if (convert == kTgsiFromUint ? l > kExactInt : !exact_int(static_cast<int32_t>(l))) return no("an integer the device cannot hold exactly");
+          for (uint32_t& l : lanes) l = f2u(convert == kTgsiFromUint ? static_cast<float>(l) : static_cast<float>(static_cast<int32_t>(l)));
+          put(e, lanes);
+        }
+        continue;
       }
-      if (t.attributes[k].convert == kTgsiAsIs) {
-        read_vertex_attrib(at, b->data.view().data() + at.offset + uint64_t{index} * stride, lanes);
-      } else {      // an integer input: read as the CPU reads it (integers), sent as their float values
-        read_vertex_attrib_int(at, b->data.view().data() + at.offset + uint64_t{index} * stride, lanes);
-        for (uint32_t l : lanes)
-          if (t.attributes[k].convert == kTgsiFromUint ? l > kExactInt : !exact_int(static_cast<int32_t>(l))) {
-            *why = "an integer the device cannot hold exactly";
-            return false;
-          }
-        for (uint32_t& l : lanes) l = f2u(t.attributes[k].convert == kTgsiFromUint ? static_cast<float>(l) : static_cast<float>(static_cast<int32_t>(l)));
+      const uint32_t comps = at.size < 4 ? at.size : 4u;
+      const uint32_t one = f2u(1.0f);
+      if (at.type == 0x1406 && !at.bgra) {      // GL_FLOAT: the components as they are, then 0, 0, 1
+        for (uint64_t e = 0; e < count_k; ++e) {
+          uint32_t lanes[4] = {0, 0, 0, one};
+          __builtin_memcpy(lanes, source + uint64_t{element(e)} * stride, uint64_t{comps} * 4);
+          put(e, lanes);
+        }
+      } else if (at.type == 0x140B && !at.bgra) {      // GL_HALF_FLOAT
+        for (uint64_t e = 0; e < count_k; ++e) {
+          uint16_t halves[4] = {0, 0, 0, 0};
+          __builtin_memcpy(halves, source + uint64_t{element(e)} * stride, uint64_t{comps} * 2);
+          uint32_t lanes[4] = {0, 0, 0, one};
+          for (uint32_t i = 0; i < comps; ++i) lanes[i] = f2u(shader::half_to_float(halves[i]));
+          put(e, lanes);
+        }
+      } else if (at.type == 0x1401 && at.normalized) {      // GL_UNSIGNED_BYTE, normalized (colours; GL_BGRA puts red and blue the other way round)
+        for (uint64_t e = 0; e < count_k; ++e) {
+          const uint8_t* bytes = source + uint64_t{element(e)} * stride;
+          uint32_t lanes[4] = {0, 0, 0, one};
+          for (uint32_t i = 0; i < comps; ++i) lanes[i] = f2u(static_cast<float>(bytes[i]) / 255.0f);
+          if (at.bgra) { const uint32_t r = lanes[0]; lanes[0] = lanes[2]; lanes[2] = r; }
+          put(e, lanes);
+        }
+      } else {
+        for (uint64_t e = 0; e < count_k; ++e) {
+          uint32_t lanes[4];
+          read_vertex_attrib(at, source + uint64_t{element(e)} * stride, lanes);
+          put(e, lanes);
+        }
       }
-    } else if (t.attributes[k].convert != kTgsiAsIs) {
-      for (int i = 0; i < 4; ++i) lanes[i] = f2u(static_cast<float>(at.cur_is_int ? at.cur_i[i] : static_cast<int32_t>(at.cur_f[i])));
-    } else {
-      for (int i = 0; i < 4; ++i) lanes[i] = f2u(at.cur_is_int ? static_cast<float>(at.cur_i[i]) : at.cur_f[i]);
     }
-    for (uint32_t i = 0; i < 4; ++i)
-      if (!vertices.put32(lanes[i])) {
-        *why = "out of memory";
-        return false;
-      }
-    return true;
-  };
-  if (instanced && instanced == (nattr >= 32 ? ~0u : (1u << nattr) - 1u)) return no("an instanced draw without a per-vertex attribute");
-  for (uint64_t v = 0; v < tris.count(); ++v) {
-    const uint32_t index = static_cast<uint32_t>(tris[v]);
-    for (uint32_t k = 0; k < nattr; ++k)
-      if (!(instanced & (1u << k)) && !put_attribute(k, index)) return false;
   }
-  for (uint32_t i = 0; instanced && i < static_cast<uint32_t>(instances); ++i)      // (the element of instance i: i / divisor, after the base instance)
-    for (uint32_t k = 0; k < nattr; ++k)
-      if ((instanced & (1u << k)) && !put_attribute(k, i / attribs[k]->divisor + desktop.base_instance)) return false;
 
   // uniforms: the CONST rows (zero where no constant is; each constant written into its row, in one pass over them)
   ByteBuffer constants(a_);
