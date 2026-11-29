@@ -6580,6 +6580,110 @@ void test_d3d12_binding() {
   CHECK(e.kernel.destroy_descriptor_heap(kPid, small) == status::kSuccess && e.kernel.destroy_descriptor_heap(kPid, small) == status::kInvalidHandle);
 }
 
+// What the root arguments bind is kept from one draw to the next (StreamRunner::apply_root_arguments): the tables are looked through once for draws that differ
+// only in their constants, vertex buffers and scissor rectangles, and again after anything that changes what they name. The constants are read at every draw.
+void test_d3d12_bindings_kept() {
+  Env e;
+  Handle rt = e.alloc(kTarget, Format::A8R8G8B8, 8, 8), first = e.alloc(kTexture, Format::A8R8G8B8, 4, 4), second = e.alloc(kTexture, Format::A8R8G8B8, 4, 4);
+  Handle vb = e.buffer(kAllocVertexBuffer, 4 * 20), cb = e.buffer(kAllocConstantBuffer, 128);
+  CHECK(e.fill(first, 0xFFC08040) && e.fill(second, 0xFF2060A0));
+  Handle pipe = make_colored_pipeline(e, true);
+  const float quad[20] = {-1, -1, 0.5f, 0, 0, 3, -1, 0.5f, 2, 0, -1, 3, 0.5f, 0, 2};
+  CHECK(e.write(vb, floats(quad, 15)));
+  // (two blocks of constants: the identity, and a matrix of zeros - a triangle drawn with it covers nothing)
+  float blocks[32] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  CHECK(e.write(cb, floats(blocks, 32)));
+  auto signature = [&](const std::vector<SigParam>& p, const std::vector<std::vector<uint32_t>>& samplers, Handle* out) {
+    const std::vector<uint8_t> blob = serialize_signature(2, p, samplers);
+    return e.kernel.create_root_signature(kPid, e.dev, ConstByteView(blob.data(), blob.size()), out);
+  };
+  Handle constants_sig = 0, view_sig = 0, views = 0;
+  CHECK(signature({{0, 0, {{0, 1, 0, 0, 0}}}, {1, 0, {}, 0, 0, 16}}, {static_sampler(0, 1, 0)}, &constants_sig) == status::kSuccess);   // (t0 in a table, b0 as root constants)
+  CHECK(signature({{0, 0, {{0, 1, 0, 0, 0}}}, {2, 0, {}, 0, 0, 0}}, {static_sampler(0, 1, 0)}, &view_sig) == status::kSuccess);         // (... b0 as a root constant buffer view)
+  CHECK(e.kernel.create_descriptor_heap(kPid, e.dev, DescriptorHeapType::CbvSrvUav, 4, &views) == status::kSuccess);
+  DescriptorDesc srv;
+  srv.kind = DescriptorKind::Srv, srv.allocation = first;
+  CHECK(e.kernel.write_descriptor(kPid, views, 0, srv) == status::kSuccess);
+  srv.allocation = second;
+  CHECK(e.kernel.write_descriptor(kPid, views, 1, srv) == status::kSuccess);
+  // (each draw fills one column of two pixels: the scissor rectangle says which)
+  auto column = [](CommandWriter& w, uint32_t n) { w.set_scissor({static_cast<int32_t>(2 * n), 0, 2, 8}); };
+  auto begin = [&](CommandWriter& w, Handle sig) {
+    w.begin_pass(0, kNoAllocation, kPassClearColor, {0, 0, 0, 1}, 1, 0);
+    w.bind_pipeline(pipe);
+    w.bind_vertex_buffer(3);
+    w.set_root_signature(sig);
+    w.set_descriptor_heaps({views});
+  };
+  // Root constants: two draws with the first texture, the table moved to the second texture, two draws with that.
+  {
+    CommandWriter w(e.allocator);   // (list: target 0, first 1, second 2, vertices 3, constants 4)
+    begin(w, constants_sig);
+    w.set_root_constants(1, 0, floats(blocks, 16));
+    w.set_root_table(0, 0);
+    column(w, 0);
+    w.draw(3);
+    column(w, 1);
+    w.set_root_constants(1, 0, floats(blocks, 16));
+    w.draw(3);
+    w.set_root_table(0, 1);
+    column(w, 2);
+    w.draw(3);
+    column(w, 3);
+    w.bind_vertex_buffer(3);
+    w.draw(3);
+    w.end_pass();
+    const uint64_t walks = root_argument_walks();
+    CHECK(e.render(w, {rt, first, second, vb, cb}) == status::kSuccess);
+    CHECK(e.pixel(rt, 0, 4) == 0xFFC08040 && e.pixel(rt, 3, 4) == 0xFFC08040 && e.pixel(rt, 4, 4) == 0xFF2060A0 && e.pixel(rt, 7, 4) == 0xFF2060A0);
+    if (!g_slices_forced) CHECK(root_argument_walks() - walks == 2);   // (once for each table; with every stream in slices a pass split looks again)
+  }
+  // A root constant buffer view moved between draws: each draw reads its own constants though the tables are not looked through again.
+  {
+    CommandWriter w(e.allocator);
+    begin(w, view_sig);
+    w.set_root_table(0, 1);
+    w.set_root_descriptor(1, 4, 0);
+    column(w, 0);
+    w.draw(3);
+    w.set_root_descriptor(1, 4, 64);   // (zeros: nothing drawn)
+    column(w, 1);
+    w.draw(3);
+    w.set_root_descriptor(1, 4, 0);
+    column(w, 2);
+    w.draw(3);
+    w.end_pass();
+    const uint64_t walks = root_argument_walks();
+    CHECK(e.render(w, {rt, first, second, vb, cb}) == status::kSuccess);
+    CHECK(e.pixel(rt, 1, 4) == 0xFF2060A0 && e.pixel(rt, 2, 4) == 0xFF000000 && e.pixel(rt, 5, 4) == 0xFF2060A0 && e.pixel(rt, 6, 4) == 0xFF000000);
+    if (!g_slices_forced) CHECK(root_argument_walks() - walks == 1);
+  }
+  // What ends the keeping: another pipeline, and another pass (whose target a unit may no longer show).
+  {
+    Handle other = make_colored_pipeline(e, true);
+    CommandWriter w(e.allocator);
+    begin(w, constants_sig);
+    w.set_root_constants(1, 0, floats(blocks, 16));
+    w.set_root_table(0, 0);
+    column(w, 0);
+    w.draw(3);
+    w.bind_pipeline(other);
+    column(w, 1);
+    w.draw(3);
+    w.end_pass();
+    w.begin_pass(0, kNoAllocation, 0, {0, 0, 0, 1}, 1, 0);
+    w.bind_pipeline(other);
+    w.bind_vertex_buffer(3);
+    column(w, 2);
+    w.draw(3);
+    w.end_pass();
+    const uint64_t walks = root_argument_walks();
+    CHECK(e.render(w, {rt, first, second, vb, cb}) == status::kSuccess);
+    CHECK(e.pixel(rt, 0, 4) == 0xFFC08040 && e.pixel(rt, 2, 4) == 0xFFC08040 && e.pixel(rt, 4, 4) == 0xFFC08040 && e.pixel(rt, 6, 4) == 0xFF000000);
+    if (!g_slices_forced) CHECK(root_argument_walks() - walks == 3);
+  }
+}
+
 // The buffer copies (CopyBuffer, CopyBufferImage) of the stream and the escapes that make Direct3D 12 objects, as d3d12.dll uses them.
 void test_d3d12_copies_and_escapes() {
   Env e;
@@ -13105,6 +13209,7 @@ int main() {
   test_stream_output_extras();
   test_root_signature_parse();
   test_d3d12_binding();
+  test_d3d12_bindings_kept();
   test_d3d12_copies_and_escapes();
   test_reserved_mip_tail();
   test_reserved_texel_sizes();

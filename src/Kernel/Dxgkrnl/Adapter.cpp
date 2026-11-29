@@ -38,6 +38,10 @@ PipelineTrace g_pipeline_trace = nullptr;
 TextureKindTrace g_texture_kind_trace = nullptr;
 }
 void set_stream_trace(StreamTrace trace) { g_stream_trace = trace; }
+namespace {
+uint64_t g_root_argument_walks = 0;
+}
+uint64_t root_argument_walks() { return __atomic_load_n(&g_root_argument_walks, __ATOMIC_RELAXED); }
 void set_pipeline_trace(PipelineTrace trace) { g_pipeline_trace = trace; }
 void set_texture_kind_trace(TextureKindTrace trace) { g_texture_kind_trace = trace; }
 // (a pipeline the adapter refuses: its line goes to the trace)
@@ -238,6 +242,7 @@ class Adapter::StreamRunner {
   // *more: the stream is not through (kSuccess only): call again.
   NtStatus step(bool* more) {
     paused_ = false;
+    invalidate_bindings();   // (between two slices descriptors may have been written into the heaps)
     const NtStatus s = walk();
     *more = s == status::kSuccess && paused_;
     if (!*more) end();
@@ -298,6 +303,7 @@ class Adapter::StreamRunner {
         return s;
       }
       ++commands;
+      if (!keeps_bindings(op)) invalidate_bindings();
       if (exec_ && !replaying_) {
         if (op == Op::BeginPass) {
           pass_position_ = packet_position, pass_commands_ = commands - 1, pass_cursors_ = cursors_before;
@@ -334,11 +340,40 @@ class Adapter::StreamRunner {
     if (in_pass_) return kBad;   // a pass left open
     for (const StreamQuery& q : queries_.view())
       if (q.open) return kBad;   // a query left open
+    invalidate_bindings();   // (the check: the uses of the draws that took the bindings as they were are noted)
     final_flush_ = true;
     const NtStatus s = exec_ ? flush() : status::kSuccess;
     final_flush_ = false;
     if (s != status::kSuccess && g_stream_trace) g_stream_trace(0xFFFF, s, commands, refused_line_);   // (the run of the commands failed at the end)
     return s;
+  }
+
+  // --- The bindings of the root arguments, kept from one draw to the next. A draw binds what its root arguments name (apply_root_arguments): every descriptor
+  // of every table is looked at and bound. Most draws follow one with the same pipeline and tables and differ in their constants and buffers, so the walk is done
+  // once and stands (bindings_clean_) until something that could change what it bound: any command other than those of keeps_bindings, a root descriptor of a
+  // buffer view, a new command buffer, a slice's end. The constants are read at every draw all the same.
+  static bool keeps_bindings(Op op) {
+    switch (op) {
+      case Op::Draw:
+      case Op::DrawIndexed:
+      case Op::DrawInstanced:
+      case Op::DrawIndexedInstanced:
+      case Op::BindVertexBuffer:
+      case Op::BindIndexBuffer:
+      case Op::SetViewport:
+      case Op::SetScissor:
+      case Op::SetTopology:
+      case Op::SetRootConstants:
+      case Op::SetRootDescriptor: return true;   // (of a constant buffer: set_root_descriptor says so itself for the others)
+      default: return false;
+    }
+  }
+  void invalidate_bindings() {
+    // (the check: the draws that took the bindings as they were used what the walk before them used - the last of them is the last use so far of each)
+    if (!exec_ && collected_uses_ && bindings_reused_)
+      for (const Allocation* a : bindings_uses_.view()) (void)note_use_at(a, bindings_reused_at_);
+    bindings_reused_ = false;
+    bindings_clean_ = false;
   }
 
   // --- Splitting a pass. A pass that draws for longer than a slice stops after one of its draws when others are waiting: the device's pass is ended, what
@@ -403,6 +438,7 @@ class Adapter::StreamRunner {
     device_topology_ = graphics::PrimitiveTopology::TriangleList;
     device_patch_points_ = 0;
     cb_->begin();
+    invalidate_bindings();   // (a new command buffer has none of what the root arguments bound)
     raster_sent_ = false;   // (a new command buffer has the rasterizer state's defaults: the next draw sends the stream's)
     // (the queries still open go on in this command buffer: a segment each)
     for (StreamQuery& q : queries_.view())
@@ -2601,6 +2637,7 @@ class Adapter::StreamRunner {
   // (Replaying a stream that was checked does not check again: the states are those it left.)
   bool use(const Allocation* a, uint32_t needed) {
     if (!exec_ && collected_uses_ && !note_use(a)) return false;
+    if (!exec_ && collected_uses_ && bindings_walking_ && !bindings_uses_.push_back(a)) bindings_uses_failed_ = true;
     // (results an earlier stream left to be counted later, into what this command uses: written first. A query buffer's are looked at by the bytes read or written -
     // copy_buffer, begin_query, store_query_results -: the next query of a heap does not wait for the one before)
     if (exec_ && a->results_pending() && !a->is_query_result()) adapter_.complete_pending_results(*a);
@@ -2614,6 +2651,15 @@ class Adapter::StreamRunner {
         return true;
       }
     return collected_uses_->push_back(AllocationUse{a, command_index_});
+  }
+  // (... or by an earlier command, `command`, which is its last use only if nothing later was noted)
+  bool note_use_at(const Allocation* a, uint32_t command) {
+    for (AllocationUse& u : collected_uses_->view())
+      if (u.allocation == a) {
+        if (u.last_command < command) u.last_command = command;
+        return true;
+      }
+    return collected_uses_->push_back(AllocationUse{a, command});
   }
   // (the run: whether a command after the one running uses `a`; with nothing noted, as if one did)
   bool used_later(const Allocation* a) const {
@@ -2698,8 +2744,10 @@ class Adapter::StreamRunner {
       if (!a->is_buffer() || a->is_query_result() || !use(a, state::kVertexAndConstantBuffer)) return refuse(__LINE__);
     } else if (rp.type == RootParameterType::Uav) {
       if (!(a->desc().flags & kAllocUnorderedAccess) || !use(a, state::kUnorderedAccess)) return refuse(__LINE__);
+      invalidate_bindings();   // (a buffer the next draw binds)
     } else if (rp.type == RootParameterType::Srv) {
       if (!(a->desc().flags & kAllocUnorderedAccess) || !use(a, state::kNonPixelShaderResource)) return refuse(__LINE__);   // (a buffer: a storage buffer the shader only reads)
+      invalidate_bindings();
     } else {
       return refuse(__LINE__);
     }
@@ -2989,6 +3037,34 @@ class Adapter::StreamRunner {
   NtStatus apply_root_arguments(bool compute) {
     if (!signature_) return status::kSuccess;
     const RootSignatureDesc& sig = signature_->desc;
+    // (a draw after one with the same pipeline and nothing since that changes what the tables and buffer views bind: only its constants are looked at)
+    const bool reuse = !compute && bindings_clean_ && bindings_pipeline_ == pipeline_;
+    if (!reuse) {
+      invalidate_bindings();
+      bindings_uses_.clear();
+      bindings_uses_failed_ = false;
+    }
+    bindings_walking_ = !reuse;
+    if (exec_ && !reuse) __atomic_fetch_add(&g_root_argument_walks, 1, __ATOMIC_RELAXED);
+    const NtStatus walked = walk_root_arguments(compute, reuse);
+    bindings_walking_ = false;
+    if (walked != status::kSuccess) {
+      invalidate_bindings();
+      return walked;
+    }
+    if (reuse) {
+      bindings_reused_ = true;
+      bindings_reused_at_ = command_index_;
+    } else if (!compute && !bindings_table_constants_ && !bindings_uses_failed_) {
+      bindings_clean_ = true;
+      bindings_pipeline_ = pipeline_;
+    }
+    return status::kSuccess;
+  }
+  // (`constants_only`: the bindings stand - apply_root_arguments -, the root constants and the root constant buffer view are read)
+  NtStatus walk_root_arguments(bool compute, bool constants_only) {
+    const RootSignatureDesc& sig = signature_->desc;
+    bindings_table_constants_ = false;
     bool constants_found = false;
     uint8_t block[graphics::kMaxPushConstantBytes] = {};
     uint32_t block_bytes = 0;
@@ -3038,6 +3114,8 @@ class Adapter::StreamRunner {
         if (block_bytes == 0 || block_bytes > sizeof block) return refuse(__LINE__);
         ByteView out(block, block_bytes);
         if (!out.copy_from(arg.allocation->backing().subview(arg.offset, block_bytes))) return refuse(__LINE__);
+      } else if (constants_only) {
+        continue;
       } else if (rp.type == RootParameterType::Uav) {
         if (rp.space != 0 || !arg.set || rp.shader_register >= graphics::kMaxUavBuffers) return refuse(__LINE__);
         const NtStatus s = lower_uav(rp.shader_register, arg.allocation, arg.offset, arg.allocation->desc().size - arg.offset);
@@ -3108,6 +3186,7 @@ class Adapter::StreamRunner {
             } else if (range.type == RangeType::Cbv && d.kind == DescriptorKind::Cbv) {
               if (reg != 0 || constants_found) return refuse(__LINE__);
               constants_found = true;
+              bindings_table_constants_ = true;   // (constants a table names: read with the table at every draw)
               block_bytes = static_cast<uint32_t>(d.size < adapter_.caps_.max_push_constant_bytes ? d.size / 16 * 16 : adapter_.caps_.max_push_constant_bytes);
               if (block_bytes == 0 || block_bytes > sizeof block || !use(d.allocation.get(), state::kVertexAndConstantBuffer)) return refuse(__LINE__);
               ByteView out(block, block_bytes);
@@ -3176,6 +3255,13 @@ class Adapter::StreamRunner {
   }
 
   bool constants_sent_ = false;
+  bool bindings_clean_ = false;             // (what the root arguments bind is bound, for bindings_pipeline_: invalidate_bindings)
+  const PipelineObject* bindings_pipeline_ = nullptr;
+  bool bindings_walking_ = false;           // (the root arguments are being walked: the check notes what the walk uses)
+  bool bindings_table_constants_ = false;   // (the walk found the constants in a table)
+  bool bindings_reused_ = false;            // (the check: a draw took the bindings as they were; the last such draw is command bindings_reused_at_)
+  uint32_t bindings_reused_at_ = 0;
+  bool bindings_uses_failed_ = false;
   uint32_t last_constants_bytes_ = 0;
   alignas(16) uint8_t last_constants_[graphics::kMaxPushConstantBytes] = {};
 
@@ -3216,6 +3302,7 @@ class Adapter::StreamRunner {
     uint64_t offset = 0;
     uint32_t first = 0;                 // a table: its first descriptor in the heap
   } arguments_[kMaxRootParameters];
+  List<const Allocation*> bindings_uses_{adapter_.allocator_};   // (the check: the allocations the last walk used)
   List<uint32_t> shadow_{adapter_.allocator_};   // the resource state of each allocation of the list, as the barriers so far leave it (empty until one is asked)
   graphics::ICommandBuffer* cb_ = nullptr;
   // The state a stream builds up, to check the draws.

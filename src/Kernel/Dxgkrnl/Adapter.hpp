@@ -65,6 +65,9 @@ void set_pipeline_trace(PipelineTrace trace);
 using TextureKindTrace = void (*)(uint32_t unit, uint32_t declared, uint32_t bound, uint32_t layers);
 void set_texture_kind_trace(TextureKindTrace trace);
 void set_stream_trace(StreamTrace trace);
+// How many times a draw or dispatch being run looked through its root arguments' tables to bind what they name (a draw that follows one with the same
+// pipeline and tables takes the bindings as they are, and does not count). For tests and measurements.
+uint64_t root_argument_walks();
 // The GPU scheduler's clock as the adapters read it (nanoseconds; nullptr: the time stamp counter's, gpusched::clock_ns). For tests, which give work a made-up cost.
 void set_scheduler_clock(uint64_t (*clock_ns)());
 // How long a command stream runs before it lets others in when others are waiting - it stops between two passes, and goes on when the scheduler picks its
