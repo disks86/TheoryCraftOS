@@ -388,6 +388,45 @@ void scene_dxbc_texture(Rig& rig, ArrayView<uint32_t> out) {
   textured_quad(rig, pipe, texture, target, graphics::Filter::Nearest, out);
 }
 
+// A texture unit bound in one pass and counted on in the next: the pipeline's pixel shader samples unit 0, the first pass binds it and the second draws without
+// binding it again, as a layer that sends only what changed does. Where the stream stops
+// between the two passes - a slice's end, or a flush for the CPU - the second pass is in a new command buffer, which must be given that unit again: a device
+// that wants every unit of a pipeline bound refuses the draw otherwise, and the context is lost.
+void scene_texture_unit_kept(Rig& rig, ArrayView<uint32_t> out) {
+  // (ps_2_0: dcl v0; dcl_2d s0; mov r0, v0; texld r1, r0, s0; mov oC0, r1 - the texture read at the vertex colour's red and green)
+  static const uint32_t kSampleTokens[] = {0xFFFF0200, 0x0200001F, 0x8000000A, 0x900F0000, 0x0200001F, 0x90000000, 0xA00F0800, 0x02000001, 0x800F0000, 0x90E40000,
+                                           0x03000042, 0x800F0001, 0x80E40000, 0xA0E40800, 0x02000001, 0x800F0800, 0x80E40001, 0x0000FFFF};
+  Handle vs = rig.vertex_shader(bytes_of(kVertexTokens, sizeof kVertexTokens), ShaderKind::D3d9Bytecode);
+  Handle ps = rig.pixel_shader(bytes_of(kSampleTokens, sizeof kSampleTokens), ShaderKind::D3d9Bytecode);
+  PipelineDesc pd = colour_pipeline_desc(vs, ps);
+  pd.texture_count = 1;
+  Handle pipe = rig.pipeline(pd);
+  Handle target = rig.image(kAllocRenderTarget, Format::A8R8G8B8, kSize, kSize);
+  Handle other = rig.image(kAllocRenderTarget, Format::A8R8G8B8, kSize, kSize);
+  Handle texture = checker(rig);
+  const Vertex tri[6] = {{-0.8f, -0.8f, 0.5f, 1, 0, 0, 1}, {0.8f, -0.8f, 0.5f, 0, 1, 0, 1}, {0.0f, 0.8f, 0.5f, 0, 0, 1, 1},
+                         {-0.9f, 0.9f, 0.5f, 1, 1, 0, 1}, {0.9f, 0.9f, 0.5f, 0, 1, 1, 1}, {0.0f, -0.7f, 0.5f, 1, 0, 1, 1}};
+  Handle vb = rig.buffer(kAllocVertexBuffer, bytes_of(tri, sizeof tri));
+  graphics::SamplerDesc sampler;
+  sampler.address_u = sampler.address_v = graphics::AddressMode::ClampToEdge;
+  CommandWriter w(rig.allocator());   // (list: target 0, other 1, texture 2, vertices 3)
+  begin(w, 1, kNoAllocation, {0.1f, 0.1f, 0.1f, 1});
+  w.bind_pipeline(pipe);
+  w.bind_vertex_buffer(3);
+  w.push_constants(bytes_of(kIdentity, sizeof kIdentity));
+  w.bind_texture(0, 2, sampler);
+  w.draw(3);
+  w.end_pass();
+  begin(w, 0, kNoAllocation, {0, 0, 0, 1});
+  w.bind_pipeline(pipe);
+  w.bind_vertex_buffer(3);
+  w.push_constants(bytes_of(kIdentity, sizeof kIdentity));
+  w.draw(6);
+  w.end_pass();
+  rig.render(w, {target, other, texture, vb});
+  rig.read(target, out);
+}
+
 void scene_dxbc_texture_linear(Rig& rig, ArrayView<uint32_t> out) {
   namespace b = conformance_blobs;
   Handle pipe = dxbc_pipeline(rig, b::k_vs, sizeof b::k_vs, b::k_ps_tex, sizeof b::k_ps_tex, 1);
@@ -3672,6 +3711,7 @@ const Entry kScenes[] = {
     {"Direct3D 11 instanced geometry (DXBC)", scene_geometry_instances},
     {"Direct3D 10 adjacency primitives (DXBC)", scene_geometry_adjacency},
     {"Direct3D 12 root signature, descriptors and states: compute (DXBC)", scene_d3d12_compute},
+    {"a texture unit bound in one pass, kept by the next", scene_texture_unit_kept},
     {"Direct3D 12 root signature, descriptors and states: textures (DXBC)", scene_d3d12_textures},
     {"Direct3D 12 resource heap: a target and a texture aliased (DXBC)", scene_d3d12_heap},
     {"Direct3D 12 DXIL shaders (Shader Model 6)", scene_dxil},

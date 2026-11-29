@@ -407,6 +407,12 @@ class Adapter::StreamRunner {
     // (the queries still open go on in this command buffer: a segment each)
     for (StreamQuery& q : queries_.view())
       if (q.open) begin_segment(q);
+    // (the texture units the stream has bound: a draw counts on a unit bound earlier that its root tables leave alone - fill_unread_units keeps such a binding -,
+    // and a command buffer begun in the middle of the stream - after a flush for the CPU, a slice's end, a pass split - has none of them. A unit that shows what
+    // the open pass draws into stays empty: no draw of the pass can use it as it is. The images are there: bind_texture made them resident, and the stream's
+    // allocations are pinned from its begin to its end.)
+    for (uint32_t u = 0; u < graphics::kMaxTextureUnits; ++u)
+      if (texture_bound_[u] && !(in_pass_ && drawn_in_pass(u))) rebind_unit(u, texture_sampler_[u]);
     return status::kSuccess;
   }
   // Runs what has been recorded so far. Needed before the CPU touches an allocation the recorded commands use.

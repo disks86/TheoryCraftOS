@@ -96,6 +96,7 @@ class VenusDevice final : public IGraphicsDevice {
   void destroy_command_buffer(ICommandBuffer* commands) override;
   void interrupt_clock() override { __atomic_store_n(&clock_interrupted_, true, __ATOMIC_RELEASE); }
   bool submit(ICommandBuffer* commands) override;
+  uint32_t last_submit_failure() const override;   // (the line of VenusSubmit.cpp where the last submit that failed gave up; 0: none, or the host refused it)
   bool present(IImage* image) override;
 
   // What this host's Vulkan device lacks for the device to behave as virgl does, beyond what info() shows (features it reports but would refuse, or approximate,

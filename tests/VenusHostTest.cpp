@@ -80,6 +80,9 @@ static const char* g_filter = nullptr;
 
 int main() {
   g_filter = getenv("VENUS_SCENE");
+  // DXGK_SLICES=1: every command stream of the Direct3D scenes stops wherever it can - after each pass, and after each draw of a pass that can be split
+  // (set_stream_slicing) -, so the scenes also show that this device takes a pass ended and opened again in the middle.
+  if (getenv("DXGK_SLICES")) dxgk::set_stream_slicing(0, true);
   if (!load_host_vulkan()) {
     printf("no host Vulkan loader: skipped\n");
     return 0;
