@@ -3891,7 +3891,12 @@ void Adapter::run_head(ContextObject& context) {
 
 bool Adapter::pump() {
   bool any = false;
-  for (;;) {
+  while (pump_one()) any = true;
+  return any;
+}
+
+bool Adapter::pump_one() {
+  {
     ContextObject* picked = nullptr;
     const uint64_t n = contexts_.count();
     for (int priority = 2; priority >= 0 && !picked; --priority) {
@@ -3904,9 +3909,9 @@ bool Adapter::pump() {
         break;
       }
     }
-    if (!picked) return any;
+    if (!picked) return false;
     run_head(*picked);
-    any = true;
+    return true;
   }
 }
 

@@ -540,6 +540,16 @@ static DWORD WINAPI late_signal(void *p) {
   ID3D11DeviceContext4_Signal(s->ctx, s->fence, s->value);
   return 0;
 }
+/* Waits until a Direct3D 11 fence has `value`: a signal queued on a context or a queue is reached later - the kernel runs the queues on a thread of its own. */
+static void wait11(ID3D11Fence *f, UINT64 value) {
+  HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+  CHECK(event != NULL);
+  if (!event) return;
+  CHECK_HR(ID3D11Fence_SetEventOnCompletion(f, value, event));
+  CHECK(WaitForSingleObject(event, 10000) == WAIT_OBJECT_0);
+  CloseHandle(event);
+}
+
 static void test_d3d11_fences(D12 *a) {
   ID3D11DeviceContext4 *cx = NULL, *cy = NULL;
   ID3D11Device5 *x = device5(&cx), *y = device5(&cy);
@@ -573,6 +583,7 @@ static void test_d3d11_fences(D12 *a) {
     CHECK(ID3D11Fence_GetCompletedValue(opened) == 3);
     /* a signal of one device's context is the other's value */
     CHECK_HR(ID3D11DeviceContext4_Signal(cx, fence, 5));
+    wait11(opened, 5);
     CHECK(ID3D11Fence_GetCompletedValue(opened) == 5);
     HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
     CHECK_HR(ID3D11Fence_SetEventOnCompletion(fence, 7, event));
@@ -606,6 +617,7 @@ static void test_d3d11_fences(D12 *a) {
   if (f12) {
     CHECK(ID3D12Fence_GetCompletedValue(f12) == 11);
     CHECK_HR(ID3D12CommandQueue_Signal(a->queue, f12, 13));
+    wait11(fence, 13);
     CHECK(ID3D11Fence_GetCompletedValue(fence) == 13);
     ID3D12Fence_Release(f12);
   }
@@ -619,6 +631,7 @@ static void test_d3d11_fences(D12 *a) {
     if (in11) {
       CHECK(ID3D11Fence_GetCompletedValue(in11) == 21);
       CHECK_HR(ID3D11DeviceContext4_Signal(cx, in11, 22));
+      CHECK_HR(ID3D12Fence_SetEventOnCompletion(from12, 22, NULL));
       CHECK(ID3D12Fence_GetCompletedValue(from12) == 22);
       HANDLE again = NULL;      /* (an opened fence is shared too: it gives a handle of its own) */
       CHECK_HR(ID3D11Fence_CreateSharedHandle(in11, NULL, GENERIC_ALL, NULL, &again));

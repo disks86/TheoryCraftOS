@@ -148,6 +148,17 @@ void Kernel::set_wait_hook(IWaitHook* hook) {
   hook_ = hook;
 }
 
+void Kernel::set_work_signal(IWorkSignal* signal) {
+  kernel::ScopedMutex g(lock_);
+  work_signal_ = signal;
+  if (!signal) pump_locked();   // (what was left for the signal's thread)
+}
+
+void Kernel::queued_locked() {
+  if (work_signal_) work_signal_->work_queued();
+  else pump_locked();
+}
+
 uint32_t Kernel::add_adapter(graphics::IGraphicsDevice& device, const AdapterConfig& config) {
   kernel::ScopedMutex g(lock_);
   if (adapters_.count() >= kMaxAdapters) return kInvalidIndex;
@@ -230,6 +241,16 @@ bool Kernel::pump_locked() {
 bool Kernel::pump() {
   kernel::ScopedMutex g(lock_);
   return pump_locked();
+}
+
+bool Kernel::pump_one() {
+  kernel::ScopedMutex g(lock_);
+  for (UniquePointer<Adapter>& a : adapters_.view())
+    if (a->pump_one()) {
+      if (hook_) hook_->wake();
+      return true;
+    }
+  return false;
 }
 
 // --- Adapters ------------------------------------------------------------------------------------------------------------------------------------------------
@@ -495,6 +516,7 @@ NtStatus Kernel::query_stream_output(ProcessId pid, Handle allocation, uint64_t*
   AllocRec* rec = p ? p->allocations.raw(allocation) : nullptr;
   if (!rec) return status::kInvalidHandle;
   if (!(rec->allocation->desc().flags & kAllocStreamOutput)) return status::kInvalidParameter;
+  pump_locked();   // (where the streams queued so far got to)
   *offset = rec->allocation->stream_output_filled();
   return status::kSuccess;
 }
@@ -810,7 +832,8 @@ NtStatus Kernel::lock(ProcessId pid, Handle allocation, uint32_t flags, uint32_t
   for (UniquePointer<Adapter>& ad : adapters_.view())
     if (&ad->vidmm() == &a.manager()) adapter = ad.get();
   if (adapter) {
-    adapter->pump();
+    // (only when queued work uses it: running everything queued here would bring the streams back onto the program's thread - Kernel::set_work_signal)
+    if (adapter->allocation_in_use(a)) adapter->pump();
     if (adapter->allocation_in_use(a)) return status::kGraphicsAllocationBusy;
     adapter->complete_pending_results(a);   // (query results a stream left to be counted, and copied, into it)
   }
@@ -1026,7 +1049,7 @@ NtStatus Kernel::signal_sync_gpu(ProcessId pid, Handle context, Handle sync, uin
   SharedPointer<SyncRec> s = p ? p->syncs.get(sync) : SharedPointer<SyncRec>();
   if (!c || !s) return status::kInvalidHandle;
   const NtStatus st = c->context->device->adapter().queue_signal(*c->context, s->sync, value);
-  if (st == status::kSuccess) pump_locked();
+  if (st == status::kSuccess) queued_locked();
   return st;
 }
 
@@ -1037,7 +1060,7 @@ NtStatus Kernel::wait_sync_gpu(ProcessId pid, Handle context, Handle sync, uint6
   SharedPointer<SyncRec> s = p ? p->syncs.get(sync) : SharedPointer<SyncRec>();
   if (!c || !s) return status::kInvalidHandle;
   const NtStatus st = c->context->device->adapter().queue_wait(*c->context, s->sync, value);
-  if (st == status::kSuccess) pump_locked();
+  if (st == status::kSuccess) queued_locked();
   return st;
 }
 
@@ -1059,7 +1082,7 @@ NtStatus Kernel::render(ProcessId pid, Handle context, ConstByteView commands, A
   }
   DeviceLookup lookup(p->pipelines, p->signatures, p->heaps, p->video_decoders, c->device);
   const NtStatus st = adapter.queue_render(*c->context, commands, ArrayView<const SharedPointer<Allocation>>(list.view().data(), list.count()), lookup);
-  if (st == status::kSuccess) pump_locked();
+  if (st == status::kSuccess) queued_locked();
   return st;
 }
 
@@ -1074,7 +1097,7 @@ NtStatus Kernel::present(ProcessId pid, Handle context, const PresentArgs& args)
   if (!source || (args.destination && !destination)) return status::kInvalidHandle;
   if (&source->allocation->manager() != &adapter.vidmm() || (destination && &destination->allocation->manager() != &adapter.vidmm())) return status::kInvalidParameter;
   const NtStatus st = adapter.queue_present(*c->context, args, source->allocation, destination ? destination->allocation : SharedPointer<Allocation>());
-  if (st == status::kSuccess) pump_locked();
+  if (st == status::kSuccess) queued_locked();
   return st;
 }
 

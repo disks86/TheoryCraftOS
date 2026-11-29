@@ -55,9 +55,12 @@ static ID3D12Resource *make_buffer(ID3D12Device *dev, D3D12_HEAP_TYPE type, UINT
   return r;
 }
 
+/* (the queue's work is done when the fence says so: a signal queued behind it is reached later - the kernel runs streams on a thread of its own -, and a NULL event
+ * waits for it) */
 static void wait_fence(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 *value) {
   ++*value;
   CHECK_HR(ID3D12CommandQueue_Signal(queue, fence, *value));
+  CHECK_HR(ID3D12Fence_SetEventOnCompletion(fence, *value, NULL));
   CHECK(ID3D12Fence_GetCompletedValue(fence) >= *value);
 }
 
@@ -812,6 +815,7 @@ static void test_fences(ID3D12Device *dev, ID3D12CommandQueue *queue) {
   /* a queue waits for a value another signals */
   CHECK_HR(ID3D12CommandQueue_Wait(queue, fence, 9));
   CHECK_HR(ID3D12CommandQueue_Signal(queue, fence, 12));
+  CHECK_HR(ID3D12Fence_SetEventOnCompletion(fence, 12, NULL));
   CHECK(ID3D12Fence_GetCompletedValue(fence) == 12);
   CloseHandle(event);
   ID3D12Fence_Release(fence);

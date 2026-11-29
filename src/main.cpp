@@ -2499,6 +2499,35 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     desktop.set_print_service(&print_service);
     desktop.set_monitors(&monitors);
     desktop.set_graphics(&dxg_kernel, &system_graphics, opengl::system_gl());
+    // The Direct3D layer's queued work - command streams, presents, fence operations - runs on a thread of its own (dxgk::Kernel::set_work_signal), so that a
+    // program's thread goes on with its next frame while the last one is replayed to the device: running the streams in the program's own calls was most of a
+    // game's frame. (The boot's conformance scenes above ran without it.) On the way out the signal goes first, which runs what is left on this thread.
+    struct DxgWorker final : dxgk::IWorkSignal {
+      dxgk::Kernel& k;
+      kernel::Event queued{true};
+      bool stop = false;
+      kernel::Thread* thread = nullptr;
+      explicit DxgWorker(dxgk::Kernel& kernel) : k(kernel) {}
+      void work_queued() override { queued.set(); }      // (from inside the kernel's lock: only a wake-up)
+      static void main(void* self) {
+        DxgWorker* w = static_cast<DxgWorker*>(self);
+        for (;;) {
+          w->queued.wait();
+          if (__atomic_load_n(&w->stop, __ATOMIC_ACQUIRE)) return;
+          while (w->k.pump_one()) {}      // (a submission at a time: the program's calls get the kernel's lock in between)
+        }
+      }
+      ~DxgWorker() {
+        k.set_work_signal(nullptr);
+        __atomic_store_n(&stop, true, __ATOMIC_RELEASE);
+        queued.set();
+        if (thread) kernel::join(thread);
+      }
+    } dxg_worker(dxg_kernel);
+    if (kernel::running()) {
+      dxg_worker.thread = kernel::spawn(&DxgWorker::main, &dxg_worker, "dxg-worker");
+      if (dxg_worker.thread) dxg_kernel.set_work_signal(&dxg_worker);
+    }
     VBoxDisplayContext vbox_display{&monitors, &desktop};
     guest.set_display_request_handler(on_vbox_display_request, &vbox_display);
     desktop.set_display_changer(&DisplayPipeline::apply, &display_pipeline);

@@ -102,6 +102,8 @@ class Adapter {
 
   // Runs what can run. True if anything did.
   bool pump();
+  // Runs one submission that can run (the next by priority, round robin within one). True if one did.
+  bool pump_one();
   // Is the allocation named by a submission waiting in some queue?
   bool allocation_in_use(const Allocation& a) const;
   bool context_idle(const ContextObject& context) const { return context.queue.count() == 0; }

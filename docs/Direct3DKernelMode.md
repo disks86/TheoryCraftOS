@@ -25,8 +25,13 @@ system calls are thin.
 
 - The "miniport" is `graphics::IGraphicsDevice` (software rasterizer, virgl, SVGA3D, Intel Gen9, ...). So the user-mode driver emits one device-independent command
   stream, and the kernel validates it and replays it on whichever device the adapter has. There are no hardware DMA buffers, patch lists or GPU virtual addresses.
-- Nothing blocks by itself. The scheduler runs on the calling thread (every call that can unblock work calls `pump()`; a kernel thread may call it too), and
-  `wait_sync_cpu` sleeps only if a wait hook (`IWaitHook`) is set.
+- Nothing blocks by itself. Without a work signal the scheduler runs on the calling thread (every call that can unblock work calls `pump()`), and
+  `wait_sync_cpu` sleeps only if a wait hook (`IWaitHook`) is set. With one (`set_work_signal`: the OS sets it once the desktop is up, a `dxg-worker` thread in
+  main.cpp) a render, a present and a fence signal or wait on a context return once queued and the worker runs them (`pump_one`: a submission at a time, the
+  kernel's lock - fair - let go in between), while the program records its next frame; a call that needs queued work done still runs it first itself - a lock
+  of an allocation a queued submission uses, a CPU wait, an export, `context_idle`, `query_stream_output` -, and a fence's value (`query_sync`) is what the
+  work run so far signalled. Heaven's Direct3D 11 went from 9.9 to 14.1 FPS (Direct3D 9 1.1 to 1.8); the program's calls now wait for the kernel's lock while the worker runs a
+  stream (its locks, ~5000 a second, are what is left to cut).
 
 ## Memory (VidMm)
 

@@ -42,6 +42,17 @@
 namespace dxgk {
 
 // How wait_sync_cpu sleeps. wait() is called with the kernel lock released and returns when wake() was called or the time (nanoseconds) has passed - it may return early.
+// Who runs queued work (Kernel::pump) when render, present and the queued fence operations do not run it themselves (Kernel::set_work_signal): told each time
+// work is queued, from inside the kernel's lock - it must not call back into the kernel there, only wake whoever pumps.
+class IWorkSignal {
+ public:
+  virtual void work_queued() = 0;
+
+ protected:
+  IWorkSignal() = default;
+  ~IWorkSignal() = default;
+};
+
 class IWaitHook {
  public:
   virtual void wait(uint64_t timeout_ns) = 0;
@@ -148,6 +159,10 @@ class Kernel {
   Kernel& operator=(const Kernel&) = delete;
 
   void set_wait_hook(IWaitHook* hook);
+  // With a signal, a render, a present and a fence signal or wait queued on a context return once queued, and `signal` is told: a thread of its own then runs the
+  // work (pump), while the program goes on - the stream's execution was most of a game's thread. Every call that needs the work done (a lock, a wait, an export,
+  // an idle check, a destroy) still runs what is queued itself first, as without one. nullptr: the calling thread runs it at once.
+  void set_work_signal(IWorkSignal* signal);
 
   // --- The machine's adapters. Returns the adapter number (kInvalidIndex if there is no room). `device` must outlive the kernel; give the locked wrapper when others share it.
   uint32_t add_adapter(graphics::IGraphicsDevice& device, const AdapterConfig& config);
@@ -266,6 +281,9 @@ class Kernel {
 
   // Runs every adapter's queues. Called by every call that can unblock work; a kernel thread may call it too.
   bool pump();
+  // One submission of one adapter, if any can run (Kernel::set_work_signal's thread: the lock is let go between submissions, so that a program's own calls - its
+  // locks above all - wait for one stream, not for all that are queued). True if one ran.
+  bool pump_one();
 
  private:
   friend class ExportedAllocation;
@@ -280,6 +298,8 @@ class Kernel {
   Adapter* adapter_of_locked(const Allocation& a);
   Process* find_process(ProcessId pid);
   bool pump_locked();
+  // Work was queued: the signal's thread runs it, or (without one) this thread now.
+  void queued_locked();
   NtStatus escape_d3d12(ProcessId pid, Handle device, uint32_t op, ByteReader& in, ByteWriter& out, ByteView reply);
   void destroy_device_locked(Process& p, Handle device);
   void close_process_locked(ProcessId pid);
@@ -287,8 +307,9 @@ class Kernel {
   NtStatus create_pipeline_locked(Process& p, Handle device, const PipelineDesc& desc, Handle* pipeline);
 
   allocators::IAllocator& allocator_;
-  kernel::Mutex lock_;
+  kernel::Mutex lock_{true};   // (fair: the work signal's thread takes it again and again, and a program's calls must get their turn between its submissions)
   IWaitHook* hook_ = nullptr;
+  IWorkSignal* work_signal_ = nullptr;
   uint32_t next_luid_ = 1, next_token_ = 0x1000;
   // (declared in the order the parts must be destroyed in, last to first: the processes and tokens hold references into the adapters)
   List<UniquePointer<Adapter>> adapters_;

@@ -24,7 +24,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 #include "Graphics/Graphics3D/BuiltinShaders.hpp"
 #include "Graphics/Graphics3D/Software/SoftwareDevice.hpp"
@@ -763,6 +765,70 @@ void test_index_range_cache() {
   run("a vertex offset that takes the lowest below 0", {{{2, 1, 0}, 0}, {{2, 1, 0}, -1}}, true);
   run("a vertex offset that takes the highest past them", {{{2, 1, 0}, 0}, {{2, 1, 0}, 1}}, true);
   run("a vertex offset that keeps them inside", {{{1, 1, 1}, 0}, {{1, 1, 1}, 1}}, false);
+}
+
+// A work signal (Kernel::set_work_signal): renders, presents and fence operations queue and return, a thread of its own runs them; what needs the work done
+// (a lock reading a target, a CPU wait) runs what is queued itself. A program thread clears a target in a new colour each time and signals a fence after it,
+// a second one reads another target and the fence the whole time, and the worker pumps when told: every colour read is the last one cleared, the fence ends
+// at the last value, and nothing is lost or deadlocks.
+void test_work_signal() {
+  Env e;
+  struct Signal final : IWorkSignal {
+    std::atomic<uint32_t> told{0};
+    void work_queued() override { told.fetch_add(1, std::memory_order_release); }
+  } signal;
+  std::atomic<bool> stop{false};
+  std::atomic<uint32_t> pumps{0};
+  std::thread worker([&] {
+    uint32_t seen = 0;
+    while (!stop.load(std::memory_order_acquire)) {
+      const uint32_t now = signal.told.load(std::memory_order_acquire);
+      if (now == seen) { std::this_thread::yield(); continue; }
+      seen = now;
+      e.kernel.pump();
+      pumps.fetch_add(1);
+    }
+  });
+  e.kernel.set_work_signal(&signal);
+  Handle rt = e.alloc(kTarget, Format::A8R8G8B8, 8, 8), other = e.alloc(kTarget, Format::A8R8G8B8, 8, 8), fence = 0;
+  CHECK(e.kernel.create_sync(kPid, e.dev, SyncType::Fence, 0, 0, &fence) == status::kSuccess);
+  Handle ctx2 = 0;
+  CHECK(e.kernel.create_context(kPid, e.dev, ContextPriority::Normal, &ctx2) == status::kSuccess);
+  CHECK(e.clear(other, {0, 1, 0, 1}, ctx2) == status::kSuccess);
+  std::atomic<bool> reading{true};
+  std::atomic<int> bad_reads{0};
+  std::thread reader([&] {
+    uint64_t last = 0;
+    while (reading.load(std::memory_order_acquire)) {
+      if (e.pixel(other, 3, 3) != 0xFF00FF00u) bad_reads.fetch_add(1);
+      uint64_t value = 0;
+      if (e.kernel.query_sync(kPid, fence, &value) != status::kSuccess || value < last) bad_reads.fetch_add(1);   // (a fence never goes back)
+      last = value;
+    }
+  });
+  int wrong = 0;
+  constexpr uint32_t kRounds = 300;
+  for (uint32_t i = 1; i <= kRounds; ++i) {
+    const float r = static_cast<float>(i & 255) / 255.0f, b = static_cast<float>((i * 7) & 255) / 255.0f;
+    CHECK(e.clear(rt, {r, 0, b, 1}) == status::kSuccess);
+    CHECK(e.kernel.signal_sync_gpu(kPid, e.ctx, fence, i) == status::kSuccess);
+    if (i % 10 == 0) {   // (a read: the lock runs what is queued before it)
+      const uint32_t want = 0xFF000000u | ((i & 255) << 16) | ((i * 7) & 255);
+      if (e.pixel(rt, 1, 1) != want) ++wrong;
+    }
+  }
+  const Handle syncs[1] = {fence};
+  const uint64_t values[1] = {kRounds};
+  CHECK(e.kernel.wait_sync_cpu(kPid, ArrayView<const Handle>(syncs, 1), ArrayView<const uint64_t>(values, 1), true, 0) == status::kSuccess);   // (runs what is left)
+  reading.store(false, std::memory_order_release);
+  reader.join();
+  e.kernel.set_work_signal(nullptr);
+  stop.store(true, std::memory_order_release);
+  worker.join();
+  uint64_t value = 0;
+  CHECK(e.kernel.query_sync(kPid, fence, &value) == status::kSuccess && value == kRounds);
+  if (wrong || bad_reads.load()) printf("  work signal: %d wrong colours, %d bad reads, %u pumps\n", wrong, bad_reads.load(), pumps.load());
+  CHECK(wrong == 0 && bad_reads.load() == 0 && signal.told.load() >= kRounds);
 }
 
 void test_stream_errors() {
@@ -12375,6 +12441,7 @@ int main() {
   test_texture_copy_mips();
   test_stream_errors();
   test_index_range_cache();
+  test_work_signal();
   test_unbound_vertex_buffers();
   test_stream_fuzz();
   test_fault();
