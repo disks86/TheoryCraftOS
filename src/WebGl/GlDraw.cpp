@@ -649,9 +649,9 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
   // (a framebuffer object's images and the textures on the device: their copies there come back to the CPU first, when they are newer)
   if (!desktop.primitive_sink && (mode <= 6 || p->has_extra())) {
     if (hw_draw(*p, target, mode, first, count, index_type, idx, indexed, instances)) return true;
-    if (target.is_default) hw_cpu_write();
+    if (target.is_default) hw_cpu_write("a draw into the default framebuffer on the CPU");
   } else {
-    if (target.is_default) hw_cpu_write();      // (the CPU draws over the device's picture: it comes back first)
+    if (target.is_default) hw_cpu_write("a draw into the default framebuffer on the CPU");      // (the CPU draws over the device's picture: it comes back first)
     hw_stats_.refused(desktop.primitive_sink ? "selection or feedback" : "adjacency or patches without a geometry or tessellation stage");
   }
   hw_sync_for_cpu_draw(target);
@@ -1251,7 +1251,7 @@ void GlContext::copy_tex_sub_image(uint32_t target, int32_t level, int32_t xo, i
 }
 
 void GlContext::blit_framebuffer(int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1, int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1, uint32_t mask, uint32_t filter) {
-  if (read_fb_ == 0 || draw_fb_ == 0) hw_cpu_write();   // (conservative: a blit between two other framebuffers is not touched)
+  if (read_fb_ == 0 || draw_fb_ == 0) hw_cpu_write("a blit from or to the default framebuffer (on the CPU)");   // (conservative: a blit between two other framebuffers is not touched)
   Target rt, dt;
   resolve_target(read_fb_, false, &rt);
   resolve_target(draw_fb_, true, &dt);

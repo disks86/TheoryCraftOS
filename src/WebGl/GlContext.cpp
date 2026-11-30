@@ -55,9 +55,9 @@ GlContext::~GlContext() {
 
 void GlContext::restore() { lost_ = false; }
 
-void GlContext::set_default_images(Image* color, Image* read, Image* depth, uint32_t width, uint32_t height) {
+void GlContext::set_default_images(Image* color, Image* read, Image* depth, uint32_t width, uint32_t height, bool swapped) {
   Image* const next = color ? color : &own_color_;
-  hw_retarget(next->w, next->h);
+  hw_retarget(next->w, next->h, swapped && (depth ? depth : &own_depth_) == ddepth_);
   dcolor_ = next;
   dread_ = read ? read : dcolor_;
   ddepth_ = depth ? depth : &own_depth_;

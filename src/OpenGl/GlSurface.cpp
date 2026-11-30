@@ -57,6 +57,7 @@ void GlSurface::swap() {
   if (config_.double_buffered) {
     front_ = 1 - front_;
     ++generation_;
+    ++swaps_;
   }
 }
 

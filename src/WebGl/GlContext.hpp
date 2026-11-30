@@ -708,7 +708,9 @@ class GlContext final : public shader::ITextureHost {
   void resize(uint32_t w, uint32_t h);
   // Desktop GL: the default framebuffer lives in a window surface shared by the contexts drawing to it (src/OpenGl/GlSurface.hpp). `read` is the colour buffer reads take; null
   // `color` = there is no default framebuffer (an incomplete one).
-  void set_default_images(Image* color, Image* read, Image* depth, uint32_t width, uint32_t height);
+  // (`swapped`: the colour image is the other buffer of a window after a swap - its contents are undefined, so the picture the 3D hardware has, the frame
+  // just shown, stays the default framebuffer's: nothing is sent to the device for a frame that does not start with a clear)
+  void set_default_images(Image* color, Image* read, Image* depth, uint32_t width, uint32_t height, bool swapped = false);
   // Desktop GL (wglShareLists): from now on the context uses these objects. Names of the old ones bound in the context must be dropped by the caller first.
   void set_objects(GlObjects* objects) { objects_ = objects ? objects : &own_objects_; }
   DesktopState desktop;
@@ -1137,9 +1139,11 @@ class GlContext final : public shader::ITextureHost {
   bool hw_texture(const TgsiSampler& sampler_info, uint32_t unit, uint32_t* handle, AccelSampler* sampler, float params[16], const char** why);
   void hw_forget_texture(uint32_t name);
   void hw_drop();
-  void hw_retarget(uint32_t w, uint32_t h);
+  void hw_retarget(uint32_t w, uint32_t h, bool swapped);
   void hw_sync();
-  void hw_cpu_write();
+  // (`why`: what the CPU is about to write the default framebuffer for - noted when the picture has to be sent to the device again because of it, hw_upload)
+  void hw_cpu_write(const char* why = "a write of the default framebuffer on the CPU");
+  const char* hw_stale_why_ = nullptr;
   bool hw_write_depth(IAccelerator* acc);
   bool hw_read_depth();
   // A whole-buffer clear done on the device alone (see clear()); the CPU's depth and stencil clears it leaves for later.

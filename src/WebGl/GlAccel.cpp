@@ -986,9 +986,17 @@ void GlContext::hw_drop() {
 
 // The default framebuffer is about to be other images (a window's buffers after a swap, or a resize). The picture on the device is the old images' (whoever needs it
 // has synced it: GlService::swap does before the swap), so it says nothing of the new ones; a target of the same size is kept for the next frame's clear to start over in.
-void GlContext::hw_retarget(uint32_t w, uint32_t h) {
+// After a swap alone (`swapped`: the other colour buffer of the same window, the same depth) the new buffer's contents are undefined, and the device's picture -
+// the frame just shown - is as good as any: it stays the default framebuffer's, newer than the CPU's image (which gets it when something reads it), and its depth
+// is the depth the two already shared. A frame that starts without a clear then draws on, instead of having the CPU's old image and depth sent up first.
+void GlContext::hw_retarget(uint32_t w, uint32_t h, bool swapped) {
   if (!hw_target_ || w != hw_w_ || h != hw_h_) {
     hw_drop();
+    return;
+  }
+  if (swapped && hw_valid_) {
+    hw_ahead_ = true;
+    all_dirty_ = true;
     return;
   }
   hw_valid_ = false;
@@ -1015,6 +1023,9 @@ void GlContext::hw_sync() {
 bool GlContext::hw_upload(IAccelerator* acc) {
   hw_apply_pending_clears();
   if (!hw_target(acc) || dcolor_->px.size() != uint64_t{hw_w_} * hw_h_ * 4 || !acc->write_color(hw_target_, dcolor_->px.view())) return false;
+  // (the whole picture and its depth went up: said with what made the device's out of date)
+  hw_stats_.note(hw_stale_why_ ? hw_stale_why_ : "the default framebuffer sent to the device");
+  hw_stale_why_ = nullptr;
   hw_valid_ = true;
   hw_ahead_ = false;
   hw_depth_stale_ = ddepth_->defined() && !hw_write_depth(acc);
@@ -1055,7 +1066,8 @@ bool GlContext::hw_read_depth() {
   return true;
 }
 
-void GlContext::hw_cpu_write() {
+void GlContext::hw_cpu_write(const char* why) {
+  if (hw_valid_) hw_stale_why_ = why;
   hw_sync();
   // (the device's depth is newer than the CPU's: it comes back, so the CPU's depth test sees what the device drew)
   if (hw_valid_ && hw_depth_ahead_ && !hw_depth_stale_ && !hw_read_depth()) hw_stats_.note("depth the device drew that the CPU then needed");
@@ -1083,9 +1095,29 @@ bool GlContext::hw_target(IAccelerator* acc) {
 bool GlContext::hw_fast_clear(uint32_t mask) {
   // (every channel written: by the mask of draw buffer 0 where each buffer has its own)
   const bool every = desktop.active && desktop.per_buffer_masks ? (desktop.color_mask[0] & 15) == 15 : cmask_[0] && cmask_[1] && cmask_[2] && cmask_[3];
-  if (hw_clearing_cpu_ || !(mask & 0x4000) || !every) return false;
+  if (hw_clearing_cpu_ || ((mask & 0x4000) && !every)) return false;
   if (draw_fb_ != 0 || !default_draw_back_ || desktop.front_also || desktop.draw_front_and_back || !dcolor_->defined()) return false;
   IAccelerator* acc = accelerator();
+  if (!(mask & 0x4000)) {
+    // The depth or the stencil alone, of a picture the device has: its depth is cleared there and the colour stays - on the CPU the picture would come back,
+    // and go up again, colour and depth, with the next draw. (The device's target has no stencil: that clear is the CPU's alone, owed like the depth's.)
+    if (!acc || !hw_valid_ || hw_depth_stale_ || hw_owner_ != acc || !hw_target_) return false;
+    const bool depth_asked = (mask & 0x100) != 0 && dmask_ && ddepth_->defined();
+    const float d = clear_depth_ < 0 ? 0 : (clear_depth_ > 1 ? 1 : clear_depth_);
+    const float none[4] = {0, 0, 0, 0};
+    if (depth_asked) {
+      if (!acc->clear(hw_target_, false, none, true, d)) return false;
+      hw_depth_ahead_ = false;      // (the CPU owes the same clear: hw_apply_pending_clears)
+      hw_pending_depth_ = true;
+      hw_pending_depth_value_ = d;
+    }
+    if ((mask & 0x400) && ddepth_->defined() && ddepth_->info->store == Store::DepthStencil) {
+      hw_pending_stencil_ = true;
+      hw_pending_stencil_value_ = clear_stencil_;
+      hw_pending_stencil_mask_ = swmask_[0];
+    }
+    return true;
+  }
   if (!acc || !hw_target(acc)) return false;
   float rgba[4] = {clear_color_[0], clear_color_[1], clear_color_[2], clear_color_[3]};
   if (!attrs_.alpha) rgba[3] = 1;
@@ -1150,6 +1182,7 @@ void GlContext::hw_after_clear(uint32_t mask, bool whole) {
   const bool color = (mask & 0x4000) != 0 && cmask_[0] && cmask_[1] && cmask_[2] && cmask_[3];
   const bool depth = ddepth_->defined();
   if (!acc || !whole || !color || !hw_target(acc)) {
+    if (hw_valid_) hw_stale_why_ = !whole ? "a clear of part of the default framebuffer (on the CPU)" : "a clear of the default framebuffer the device does not do (on the CPU)";
     hw_valid_ = false;
     return;
   }

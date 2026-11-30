@@ -156,7 +156,11 @@ void GlApi::surface_changed() {
     return;
   }
   if (surface_generation_ == surface_->generation()) return;
+  // (swaps alone since the context last ran, drawing to the back buffer: the buffer it draws to now holds nothing it may count on)
+  const bool swapped = surface_generation_ != 0 && surface_->double_buffered() && (default_draw_buffer_ == GL_BACK || default_draw_buffer_ == GL_BACK_LEFT) &&
+                       surface_->generation() - surface_generation_ == surface_->swaps() - surface_swaps_;
   surface_generation_ = surface_->generation();
+  surface_swaps_ = surface_->swaps();
   const auto image = [&](uint32_t mode) -> webgl::Image* {
     switch (mode) {
       case GL_FRONT: case GL_FRONT_LEFT: case GL_LEFT: return &surface_->front();
@@ -165,7 +169,7 @@ void GlApi::surface_changed() {
       default: return nullptr;
     }
   };
-  gl_.set_default_images(image(default_draw_buffer_) ? image(default_draw_buffer_) : &surface_->back(), image(default_read_buffer_), &surface_->depth_stencil(), surface_->width(), surface_->height());
+  gl_.set_default_images(image(default_draw_buffer_) ? image(default_draw_buffer_) : &surface_->back(), image(default_read_buffer_), &surface_->depth_stencil(), surface_->width(), surface_->height(), swapped);
   gl_.default_draw_back_ = default_draw_buffer_ != GL_NONE;
   gl_.default_read_back_ = default_read_buffer_ != GL_NONE;
   gl_.desktop.draw_front_and_back = default_draw_buffer_ == GL_FRONT_AND_BACK && surface_->double_buffered();

@@ -1394,6 +1394,74 @@ static void test_device_only_clear() {
 
 #include "TgsiAccel.hpp"
 
+// A clear of the default framebuffer's depth alone is the device's when it has the picture: the colour stays there, and the draws after it go on there (on a
+// device that takes no picture from the CPU they could not otherwise).
+static void test_depth_only_clear_on_the_device() {
+  TestAllocator a;
+  TgsiAccel ref;
+  ref.upload = false;
+  set_accelerator(&ref);
+  {
+    GlContext gl(a, false, 64, 64, noaa());
+    Scene sc(gl);
+    sc.setup(kVs, kFs);
+    gl.clear(0x4000 | 0x100);
+    gl.enable(0x0B71, true);      // DEPTH_TEST (LESS)
+    gl.draw_arrays(4, 0, 3, 1);
+    CHECK(gl.hardware_stats().gpu_draws == 1);
+    const uint32_t green = make_program(gl, kVs, "precision mediump float; varying vec3 vcol; void main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0) + vec4(vcol, 0.0) * 0.0; }");
+    gl.use_program(green);
+    const int32_t pl = gl.get_attrib_location(green, "pos"), cl = gl.get_attrib_location(green, "col");
+    gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+    gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 2, 0x1406, false, 20, 0, false);
+    gl.enable_vertex_attrib(static_cast<uint32_t>(cl), true);
+    gl.vertex_attrib_pointer(static_cast<uint32_t>(cl), 3, 0x1406, false, 20, 8, false);
+    // the same triangle again at the same depth: hidden
+    gl.draw_arrays(4, 0, 3, 1);
+    CHECK(gl.hardware_stats().gpu_draws == 2);
+    // ... and after a clear of the depth: drawn, on the device, over the red that stayed
+    gl.clear(0x100);
+    gl.draw_arrays(4, 0, 3, 1);
+    CHECK(gl.hardware_stats().gpu_draws == 3 && gl.hardware_stats().cpu_draws == 0);
+    gl.enable(0x0C11, true);      // SCISSOR_TEST: the right half is left to show what the picture held
+    gl.scissor(0, 0, 64, 64);
+    CHECK(pixel(gl, 10, 10) == 0xFF00FF00u && pixel(gl, 60, 60) == 0);
+    // a clear of the stencil alone leaves the device's picture as it is
+    gl.clear(0x400);
+    gl.draw_arrays(4, 0, 3, 1);
+    CHECK(gl.hardware_stats().gpu_draws == 4 && gl.hardware_stats().cpu_draws == 0);
+  }
+  set_accelerator(nullptr);
+  CHECK(a.live == 0);
+}
+
+// After a swap the default framebuffer is the window's other buffer, whose contents are undefined: the device's picture stays (the frame just shown), so a frame
+// that starts without a clear draws on there. Any other change of the images leaves the device's picture behind.
+static void test_device_picture_kept_over_a_swap() {
+  TestAllocator a;
+  TgsiAccel ref;
+  ref.upload = false;      // (a device that takes no picture from the CPU: a draw after the picture went out of date is the CPU's)
+  set_accelerator(&ref);
+  {
+    GlContext gl(a, false, 64, 64, noaa());
+    Scene sc(gl);
+    sc.setup(kVs, kFs);
+    gl.clear(0x4000 | 0x100);
+    gl.draw_arrays(4, 0, 3, 1);
+    CHECK(gl.hardware_stats().gpu_draws == 1);
+    CHECK(pixel(gl, 10, 10) == 0xFFFF0000u);      // (read, as a swap reads it: the CPU's image has the picture)
+    gl.set_default_images(nullptr, nullptr, nullptr, 64, 64, true);
+    gl.draw_arrays(4, 0, 3, 1);
+    CHECK(gl.hardware_stats().gpu_draws == 2 && gl.hardware_stats().cpu_draws == 0);
+    CHECK(pixel(gl, 10, 10) == 0xFFFF0000u && pixel(gl, 60, 60) == 0);
+    gl.set_default_images(nullptr, nullptr, nullptr, 64, 64, false);
+    gl.draw_arrays(4, 0, 3, 1);
+    CHECK(gl.hardware_stats().gpu_draws == 2 && gl.hardware_stats().cpu_draws == 1);
+  }
+  set_accelerator(nullptr);
+  CHECK(a.live == 0);
+}
+
 // After the CPU drew, the next draw the device can take goes to it again: the CPU's picture is written up first (write_color). Its depth is not, so a draw with
 // the depth test stays on the CPU until a clear of the depth on the device; a device without write_color stays on the CPU until the next clear.
 static void test_color_upload() {
@@ -2185,6 +2253,8 @@ int main() {
   test_unused_uniforms_are_not_active();
   test_clear_with_buffer_masks();
   test_vertex_data_on_the_device();
+  test_depth_only_clear_on_the_device();
+  test_device_picture_kept_over_a_swap();
   test_fallbacks();
   test_wide_device_state();
   test_device_only_clear();

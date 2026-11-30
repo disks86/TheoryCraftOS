@@ -46,6 +46,9 @@ class GlSurface {
   ArrayView<float> accum() { return accum_.view(); }
   // Changes each time images move (swap, resize): contexts look at it before they run.
   uint64_t generation() const { return generation_; }
+  // The swaps among those changes: a context whose only changes since it last ran were swaps knows its back buffer is the one it drew before last, whose
+  // contents a swap leaves undefined.
+  uint64_t swaps() const { return swaps_; }
   // After a resize the contents are undefined. False if the memory is not there (the old size stays).
   bool resize(uint32_t width, uint32_t height);
   void swap();
@@ -62,6 +65,7 @@ class GlSurface {
   List<float> accum_;
   uint32_t front_ = 0;
   uint64_t generation_ = 1;
+  uint64_t swaps_ = 0;
   bool valid_ = false;
   bool flushed_ = false;
 };

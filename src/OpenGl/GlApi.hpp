@@ -146,6 +146,7 @@ class GlApi {
   GlSurface* surface_ = nullptr;
   bool surface_seen_ = false;
   uint64_t surface_generation_ = 0;
+  uint64_t surface_swaps_ = 0;      // (the surface's swaps when surface_generation_ was taken)
   uint32_t default_draw_buffer_ = 0x0405, default_read_buffer_ = 0x0405;      // GL_BACK
   float depth_range_values_[2];
   struct ClientString { const char* text; uint64_t address; };
