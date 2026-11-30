@@ -221,9 +221,12 @@ class IntelHdaAudioDevice final : public RingAudioDevice {
   static constexpr uint32_t kPositionSlackBytes = 3840;      // (20 ms of the stream: the two are written a moment apart)
   ArrayView<uint32_t> positions_;
   uint32_t position_agreed_ = 0, position_disagreed_ = 0;
-  bool position_buffer_trusted_ = false, position_buffer_refused_ = false;
+  bool position_buffer_trusted_ = false, position_buffer_refused_ = false;      // (trusted_: read by the capture stream too, without mutex_ - atomically)
+  bool position_buffer_trusted() const { return __atomic_load_n(&position_buffer_trusted_, __ATOMIC_ACQUIRE); }
+  void set_position_buffer_trusted(bool trusted) { __atomic_store_n(&position_buffer_trusted_, trusted, __ATOMIC_RELEASE); }
   uint64_t position_checked_us_ = 0;
   uint32_t buffer_position() const;
+  uint32_t buffer_position_of(uint32_t stream) const;
   bool start_command_rings();
   bool verb(uint8_t nid, uint32_t command, uint32_t* response);
   bool get_parameter(uint8_t nid, uint8_t parameter, uint32_t* response);

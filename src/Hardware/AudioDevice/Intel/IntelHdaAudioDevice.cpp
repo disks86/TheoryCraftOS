@@ -164,7 +164,7 @@ bool IntelHdaAudioDevice::start_command_rings() {
   {
     kernel::ScopedMutex guard(mutex_);      // (refresh() keeps these, under the same lock: a resume runs beside the callers that ask for the position)
     position_agreed_ = position_disagreed_ = 0;
-    position_buffer_trusted_ = false;      // (a controller just reset: its buffer is to be believed anew)
+    set_position_buffer_trusted(false);      // (a controller just reset: its buffer is to be believed anew)
     position_read_us_ = position_checked_us_ = 0;
   }
 
@@ -592,7 +592,7 @@ void IntelHdaAudioDevice::refresh() {
   const uint64_t now = hardware::uptime_us();
   if (position_read_us_ == 0 || now == 0 || now - position_read_us_ >= kPositionAgeUs) {
     const bool buffer = !positions_.empty() && !position_buffer_refused_ && now != 0;
-    if (buffer && position_buffer_trusted_ && position_checked_us_ != 0 && now - position_checked_us_ < kPositionCheckUs) {
+    if (buffer && position_buffer_trusted() && position_checked_us_ != 0 && now - position_checked_us_ < kPositionCheckUs) {
       position_ = buffer_position();
     } else {
       position_ = hardware_position();
@@ -604,12 +604,12 @@ void IntelHdaAudioDevice::refresh() {
         if (agree) {
           position_disagreed_ = 0;
           // (a buffer of zeros agrees with a stream that has not moved: only positions past the slack say that the controller writes it)
-          if (!position_buffer_trusted_ && position_ > kPositionSlackBytes && ++position_agreed_ >= kPositionAgreements) position_buffer_trusted_ = true;
+          if (!position_buffer_trusted() && position_ > kPositionSlackBytes && ++position_agreed_ >= kPositionAgreements) set_position_buffer_trusted(true);
         } else {
           position_agreed_ = 0;
           if (++position_disagreed_ >= kPositionAgreements) {
             position_buffer_refused_ = true;
-            position_buffer_trusted_ = false;
+            set_position_buffer_trusted(false);
           }
         }
       }
@@ -621,8 +621,11 @@ void IntelHdaAudioDevice::refresh() {
 
 // The output stream's position as the controller last wrote it into the position buffer (its first word of the stream's two). The controller writes the word
 // while this reads it: an aligned 32-bit load is whole either way.
-uint32_t IntelHdaAudioDevice::buffer_position() const {
-  const uint64_t index = uint64_t{(stream_ - 0x80) / 0x20} * 2;      // (the descriptors start at 0x80, 0x20 apart: those of the input streams first)
+uint32_t IntelHdaAudioDevice::buffer_position() const { return buffer_position_of(stream_); }
+
+// (`stream`: the register offset of a stream's descriptor)
+uint32_t IntelHdaAudioDevice::buffer_position_of(uint32_t stream) const {
+  const uint64_t index = uint64_t{(stream - 0x80) / 0x20} * 2;      // (the descriptors start at 0x80, 0x20 apart: those of the input streams first)
   if (index >= positions_.size()) return 0;
   return __atomic_load_n(&positions_[index], __ATOMIC_RELAXED) % kRingBytes;
 }
@@ -870,7 +873,12 @@ void IntelHdaAudioDevice::Capture::stop() {
   release_view(d.allocator_, descriptors_);
 }
 
-uint32_t IntelHdaAudioDevice::Capture::hardware_position() { return owner_.read32(stream_ + kSdPosition) % kRingBytes; }
+// (from the position buffer once the output stream has found the controller to keep it - refresh() -: the capture hub asks every few milliseconds, with or
+// without a listener, and each read of the register is an exit to the hypervisor)
+uint32_t IntelHdaAudioDevice::Capture::hardware_position() {
+  if (owner_.position_buffer_trusted()) return owner_.buffer_position_of(stream_);
+  return owner_.read32(stream_ + kSdPosition) % kRingBytes;
+}
 
 bool IntelHdaAudioDevice::Capture::hardware_gain() const { return amp_nid_ && amp_.offset > 0; }
 
