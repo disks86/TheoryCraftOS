@@ -757,7 +757,8 @@ static void test_device_accelerator() {
     CHECK(target != 0 && dev.images == 2);
     const float rgba[4] = {0, 0.5f, 1, 1};
     CHECK(acc.clear(target, true, rgba, true, 1.0f));
-    CHECK(dev.submits == 1 && dev.commands.pass.clear_color && dev.commands.pass.clear_depth && dev.commands.pass.clear_color_value.y == 0.5f);
+    // (recorded, not yet sent: the passes after it join its command buffer, which goes when something needs the device's answer)
+    CHECK(dev.submits == 0 && dev.commands.begins == 1 && dev.commands.pass.clear_color && dev.commands.pass.clear_depth && dev.commands.pass.clear_color_value.y == 0.5f);
     CHECK(acc.clear(target, true, rgba, false, 1.0f));
     CHECK(dev.commands.pass.clear_color && !dev.commands.pass.clear_depth);
 

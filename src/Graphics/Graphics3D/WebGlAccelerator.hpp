@@ -148,11 +148,12 @@ class WebGlAccelerator final : public webgl::IAccelerator {
   List<UniquePointer<Target>> targets_;
   List<UniquePointer<Texture>> textures_;
   ICommandBuffer* commands_ = nullptr;
-  // Draws into the same images go into one command buffer (run_pass_on), submitted by flush_pending - when another pass, a clear, or a read, write or destroy of
-  // something the draws use comes, or after kMaxBatchedDraws. Their vertex data is one after the other in vertex_buffer_ (vertex_used_ bytes of it so far).
+  // Draws and clears go into one command buffer, pass after pass (run_pass_on), submitted by flush_pending - when a read, write or destroy of something they
+  // use comes, when a frame is shown, or after kMaxBatchedDraws. Their vertex data is one after the other in vertex_buffer_ (vertex_used_ bytes of it so far).
   bool flush_pending();
-  static constexpr uint32_t kMaxBatchedDraws = 256;
-  bool pending_ = false;
+  static constexpr uint32_t kMaxBatchedDraws = 1024;
+  bool recording_ = false;      // commands_ has work not yet submitted
+  bool pending_ = false;        // ... whose last render pass, into pending_pass_, is still open for more draws
   RenderPassBegin pending_pass_;
   uint32_t pending_draws_ = 0;
   uint64_t vertex_used_ = 0;

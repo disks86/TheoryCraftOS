@@ -728,12 +728,13 @@ SharedPointer<ShownPicture> WebGlAccelerator::show_target(uint32_t handle, const
 }
 
 bool WebGlAccelerator::flush_pending() {
-  if (!pending_) return true;
-  pending_ = false;
+  if (!recording_) return true;
+  recording_ = false;
   pending_draws_ = 0;
   const uint64_t used = vertex_used_;
   vertex_used_ = 0;      // (the batch's vertex data is the GPU's now: the next batch starts the buffer again - unmap_range moves it to a new host resource)
-  commands_->end_render_pass();
+  if (pending_) commands_->end_render_pass();
+  pending_ = false;
   if (!upload_batch(used)) return false;
   if (!commands_->end()) return failed("the device's command buffer refused the commands");
   if (!device_.submit(commands_)) return failed("the device's submit failed");
@@ -749,11 +750,14 @@ bool WebGlAccelerator::run_pass_on(const RenderPassBegin& pass, uint32_t width, 
     if (commands_) commands_->defer_completion(true);
   }
   if (!commands_) return failed("no command buffer");
-  // A draw that clears nothing joins the draws before it into the same images (one command buffer, submitted when something else needs the device: flush_pending);
-  // a clear, or a pass without a program, is submitted on its own.
+  // A draw that clears nothing joins the draws before it into the same images - one render pass. A pass into other images, a clear, or a pass without a
+  // program ends that pass and follows it in the same command buffer, which is submitted when something else needs the device or after kMaxBatchedDraws
+  // (flush_pending): a frame of many passes - shadow maps, the passes of a deferred renderer - is a few submits, not one a pass, each of which waited for
+  // the one before.
   const bool batched = program && !pass.clear_color && !pass.clear_depth && !pass.clear_stencil;
-  if (!batched || (pending_ && !same_targets(pass, pending_pass_))) {
-    if (!flush_pending()) return false;
+  if (pending_ && (!batched || !same_targets(pass, pending_pass_))) {
+    commands_->end_render_pass();
+    pending_ = false;
   }
   IPipeline* pipeline = nullptr;
   uint64_t per_vertex_bytes = vertices.size();      // (the per-instance values follow the vertices: AccelState::instanced)
@@ -811,8 +815,11 @@ bool WebGlAccelerator::run_pass_on(const RenderPassBegin& pass, uint32_t width, 
     vertex_source = vertex_buffer_;
     }
   }
-  if (!pending_) {
+  if (!recording_) {
     commands_->begin();
+    recording_ = true;
+  }
+  if (!pending_) {
     commands_->begin_render_pass(pass);
     if (batched) {
       pending_ = true;
@@ -865,17 +872,10 @@ bool WebGlAccelerator::run_pass_on(const RenderPassBegin& pass, uint32_t width, 
     commands_->set_primitive_topology(kTopologies[state->topology]);
     commands_->draw(vertex_count, 0, state->instances ? state->instances : 1);
   }
-  if (batched) {
-    // (a long batch goes now: the command buffer holds every draw's constants until it is submitted)
-    if (++pending_draws_ >= kMaxBatchedDraws && !flush_pending()) return false;
-    return true;
-  }
-  commands_->end_render_pass();
-  const uint64_t used = vertex_used_;
-  vertex_used_ = 0;
-  if (!upload_batch(used)) return false;
-  if (!commands_->end()) return failed("the device's command buffer refused the commands");
-  if (!device_.submit(commands_)) return failed("the device's submit failed");
+  // (a pass that is not kept open - a clear, a pass without a program - ends here, and stays in the command buffer)
+  if (!batched) commands_->end_render_pass();
+  // (a long batch goes now: the command buffer holds every draw's constants until it is submitted)
+  if (++pending_draws_ >= kMaxBatchedDraws && !flush_pending()) return false;
   return true;
 }
 
