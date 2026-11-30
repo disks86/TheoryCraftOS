@@ -1249,6 +1249,59 @@ static void test_shader_stages(void) {
   begin(NULL);
 }
 
+/* A hull shader as a displacement-mapping engine writes it (hs_cull): no control point phase - the control points pass through -, one patch-constant function
+ * that reads the control points' attributes and drops a patch with factors of 0 from a return in its middle, and fractional partitioning. */
+static void test_hull_pass_through(void) {
+  ID3D11HullShader *hs = NULL;
+  ID3D11DomainShader *ds = NULL;
+  HRESULT hr = ID3D11Device_CreateHullShader(g_device, dx_hs_cull_dxbc, sizeof dx_hs_cull_dxbc, NULL, &hs);
+  if (SUCCEEDED(hr)) hr = ID3D11Device_CreateDomainShader(g_device, dx_ds_shift_dxbc, sizeof dx_ds_shift_dxbc, NULL, &ds);
+  check(SUCCEEDED(hr) && hs && ds, "a hull shader without a control point phase");
+  if (SUCCEEDED(hr)) {
+    /* (the matrix, the factors, the cut: a patch all of which is left of it is dropped) */
+    float hull_constants[24] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3.5f, 2.5f, 4.5f, 3, -2, 0, 0, 0};
+    const float domain_constants[4] = {0.5f, 0, 0, 0};
+    ID3D11Buffer *hull_buffer = make_buffer(D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, hull_constants, sizeof hull_constants);
+    ID3D11Buffer *domain_buffer = make_buffer(D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, domain_constants, sizeof domain_constants);
+    ID3D11Buffer *vertices = triangle(0.5f, 0, 1, 0), *no_buffer = NULL;
+    int lit = 0;
+    begin(NULL);
+    clear(0, 0, 0);
+    bind_floats(vertices);
+    ID3D11DeviceContext_PSSetShader(g_context, g_ps_color, NULL, 0);
+    ID3D11DeviceContext_HSSetShader(g_context, hs, NULL, 0);
+    ID3D11DeviceContext_DSSetShader(g_context, ds, NULL, 0);
+    ID3D11DeviceContext_HSSetConstantBuffers(g_context, 0, 1, &hull_buffer);
+    ID3D11DeviceContext_DSSetConstantBuffers(g_context, 0, 1, &domain_buffer);
+    ID3D11DeviceContext_IASetPrimitiveTopology(g_context, D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+    ID3D11DeviceContext_Draw(g_context, 3, 0);
+    read_target();
+    for (int i = 0; i < SIZE * SIZE; ++i) if (g_pixels[i] & 0xFFFFFF) ++lit;
+    printf("d3d11test: hull pass-through: %08x %08x, %d lit\n", (unsigned)pixel(48, 40), (unsigned)pixel(10, 56), lit);
+    /* (as test_shader_stages' triangle: all of it, moved right by a quarter of the target by the domain shader) */
+    check(green(pixel(48, 40)) == 255 && (pixel(10, 56) & 0xFFFFFF) == 0 && lit > 600, "the control points pass through, the function goes on past the return it did not take, fractional factors");
+    /* the patch left of the cut: dropped by the factors of 0 the function returns early with */
+    hull_constants[20] = 2;
+    ID3D11DeviceContext_UpdateSubresource(g_context, (ID3D11Resource *)hull_buffer, 0, NULL, hull_constants, 0, 0);
+    clear(0, 0, 0);
+    ID3D11DeviceContext_Draw(g_context, 3, 0);
+    read_target();
+    lit = 0;
+    for (int i = 0; i < SIZE * SIZE; ++i) if (g_pixels[i] & 0xFFFFFF) ++lit;
+    check(lit == 0, "a patch the function returns factors of 0 for is not drawn");
+    ID3D11DeviceContext_HSSetShader(g_context, NULL, NULL, 0);
+    ID3D11DeviceContext_DSSetShader(g_context, NULL, NULL, 0);
+    ID3D11DeviceContext_HSSetConstantBuffers(g_context, 0, 1, &no_buffer);
+    ID3D11DeviceContext_DSSetConstantBuffers(g_context, 0, 1, &no_buffer);
+    if (vertices) ID3D11Buffer_Release(vertices);
+    if (hull_buffer) ID3D11Buffer_Release(hull_buffer);
+    if (domain_buffer) ID3D11Buffer_Release(domain_buffer);
+  }
+  if (hs) ID3D11HullShader_Release(hs);
+  if (ds) ID3D11DomainShader_Release(ds);
+  begin(NULL);
+}
+
 /* ---- block-compressed textures ----------------------------------------------------------------------------------------------------------------------------------------- */
 
 static void test_compressed(void) {
@@ -6639,7 +6692,7 @@ int main(void) {
       test_streamed_offsets();
       test_pixel_constants();
       test_texture();
-  test_sampled_after_drawn();
+      test_sampled_after_drawn();
       test_depth_and_blend();
       test_indexed();
       test_multisample();
@@ -6650,6 +6703,7 @@ int main(void) {
       test_texture_kinds();
       test_mip_layers();
       test_shader_stages();
+      test_hull_pass_through();
       test_compressed();
       test_compute();
       test_typed_buffers();

@@ -234,6 +234,7 @@ class D3d9Program {
   // A hull shader's phases: the instruction range of the control point phase (run once per output control point) and of the one fork and the one join phase, and which patch
   // constant registers the tessellation factors are in (-1: not written).
   uint64_t hs_cp_begin_ = 0, hs_cp_end_ = 0, hs_fork_begin_ = 0, hs_fork_end_ = 0, hs_join_begin_ = 0, hs_join_end_ = 0;
+  bool hs_pass_through_ = false;   // a hull shader without a control point phase: each output control point is the input one of its number
   int8_t outer_factor_reg_[4] = {-1, -1, -1, -1}, inner_factor_reg_[2] = {-1, -1};
   graphics::TessDomain tess_domain_ = graphics::TessDomain::Triangle;
   BufferKind uav_kind_[graphics::kMaxStorageBuffers + graphics::kMaxSharedMemories] = {};   // (the group-shared memories g0 .. after the u# slots)

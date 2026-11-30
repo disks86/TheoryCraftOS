@@ -821,6 +821,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
   const bool patch_stage = hull || domain;
   int phase = 0;   // a hull shader: 0 declarations, 1 control point, 2 fork, 3 join
   uint32_t input_points = 0, output_points = 0;
+  bool control_point_phase = false;   // a hull shader: it has a control point phase (without one the control points pass through: hs_pass_through_)
   bool tess_domain_declared = false, tess_output_declared = false;
   uint32_t factors_domain = 0;   // which domain the tessellation factors a hull shader writes are for (0: none yet)
   bool geometry_input_declared = false, geometry_output_declared = false;
@@ -1847,6 +1848,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         if (!hull) return dxbc_refused(__LINE__);
         const int next = opcode == kHsControlPointPhase4 ? 1 : opcode == kHsForkPhase4 ? 2 : 3;
         if (next <= phase) return dxbc_refused(__LINE__);   // (the phases come once each, in order)
+        if (next == 1) control_point_phase = true;
         phase = next;
         (next == 1 ? program->hs_cp_begin_ : next == 2 ? program->hs_fork_begin_ : program->hs_join_begin_) = program->code_.count();
         continue;
@@ -2035,6 +2037,15 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       }
     }
     if (opcode == kRet4) {
+      if (hull && (open_ifs.count() || loops.count())) {
+        // (a return in the middle of a phase - a patch constant function that gives up on a patch with factors of 0 -: it ends the run of that phase, not the
+        // phase's code, which goes on to the return that is not inside anything)
+        if (phase < 1 || phase > 3) return status::kInvalidParameter;
+        Instr early;
+        early.op = kRetEarly;
+        if ((s = emit(early)) != status::kSuccess) return s;
+        continue;
+      }
       if (hull) {
         // (a phase ends; a program with no more phases is done)
         if (phase == 1) program->hs_cp_end_ = program->code_.count();
@@ -2631,6 +2642,14 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
     }
     program->tess_input_points_ = input_points;
     program->tess_output_points_ = hull ? output_points : input_points;
+    if (hull && !control_point_phase) {
+      // No control point phase: the output control points are the input ones, register for register (what the compiler leaves of a control point function
+      // that only returns its input). The two signatures then name the same registers the same way, and there are as many points out as in.
+      if (output_points != input_points) return dxbc_refused(__LINE__);
+      for (uint32_t r = 0; r < kRegisters; ++r)
+        if (out_slot[r] != kSlotNone && out_slot[r] != in_slot[r]) return dxbc_refused(__LINE__);
+      program->hs_pass_through_ = true;
+    }
   }
   if (vertex || geometry || domain) {
     bool writes_position = false;

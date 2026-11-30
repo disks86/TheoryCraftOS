@@ -1854,8 +1854,13 @@ void D3d9Program::run_hull(const graphics::HullInputData& input, const uint8_t* 
     s.sys[kSysOutputControlPointId].f[0] = from_bits(cp);
     s.pos = {{0, 0, 0, 0}};
     for (Q& v : s.var) v = {{0, 0, 0, 0}};
-    execute(s, hs_cp_begin_, hs_cp_end_);
     graphics::ShaderIo& out = output->control_point[cp];
+    if (hs_pass_through_) {      // (no control point phase: the input control point as it came, in the hull shader's space)
+      out.position = upright.position[cp];
+      for (uint32_t i = 0; i < graphics::kMaxVaryings; ++i) out.varying[i] = upright.varying[cp][i];
+      continue;
+    }
+    execute(s, hs_cp_begin_, hs_cp_end_);
     out.position = {s.pos.f[0], s.pos.f[1], s.pos.f[2], s.pos.f[3]};
     for (uint32_t i = 0; i < graphics::kMaxVaryings; ++i) out.varying[i] = {s.var[i].f[0], s.var[i].f[1], s.var[i].f[2], s.var[i].f[3]};
   }

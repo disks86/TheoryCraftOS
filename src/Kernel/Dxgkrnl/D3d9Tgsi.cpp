@@ -380,6 +380,16 @@ class TgsiEmitter {
   bool shared_used_ = false;   // group-shared memory is used (MEMORY[0]), barriers too
   bool compute_ = false;
   bool geometry_ = false, hull_ = false, domain_ = false;
+  // A hull shader's phase that returns from its middle is written inside a loop that runs once (the return is a BRK): phase_in_loop_ while such a phase is
+  // being written, phase_loops_ the shader's own loops open in it (a return from inside one of those cannot be written that way).
+  bool phase_in_loop_ = false;
+  uint32_t phase_loops_ = 0;
+  bool phase_returns_early(uint64_t begin, uint64_t end) const {
+    const uint64_t count = p_.code_.count();
+    for (uint64_t i = begin; i < end && i < count; ++i)
+      if (p_.code_[i].op == kRetEarly) return true;
+    return false;
+  }
   uint32_t current_cp_ = 0;   // a hull shader: the output control point the copy of the control point phase being written makes
   uint32_t max_attribute_ = 0;
   bool sampler_used_[graphics::kMaxTextureUnits] = {};
@@ -861,8 +871,8 @@ bool TgsiEmitter::instruction_body(const Instr& ins) {
       line("IF", &cond);
       return true;
     }
-    case kLoopBegin: line("BGNLOOP"); return true;
-    case kLoopEnd: line("ENDLOOP"); return true;
+    case kLoopBegin: line("BGNLOOP"); ++phase_loops_; return true;
+    case kLoopEnd: line("ENDLOOP"); if (phase_loops_) --phase_loops_; return true;
     case kBreak0: line("BRK"); return true;
     case kContinue0: line("CONT"); return true;
     case kBreakNz: case kBreakZ: case kContinueNz: case kContinueZ: {   // (the test is on the 32 bits being non-zero: UIF)
@@ -878,6 +888,10 @@ bool TgsiEmitter::instruction_body(const Instr& ins) {
       return true;
     }
     case kRetEarly:
+      if (hull_ && phase_in_loop_ && phase_loops_ == 0) {      // (a hull shader's phase: out of the loop it is written in - not from inside a loop of its own)
+        line("BRK");
+        return true;
+      }
       if (hull_ || geometry_ || compute_) {
         unsupported_ = true;
         return true;
@@ -2799,9 +2813,39 @@ NtStatus TgsiEmitter::run(String* out) {
       String as_id = str();
       add(as_id, "SV[0].xxxx");
       line("MOV", &id_reg, &as_id);
+      if (p_.hs_pass_through_) {
+        // (no control point phase: the input control point of the same number, its position turned to Direct3D's +Y up as every read of one is)
+        const float flip[4] = {1.0f, -1.0f, 1.0f, 1.0f};
+        const String factor = imm_text(flip, ".xyzw");
+        String from = str();
+        add(from, "IN[");
+        add_uint(from, cp);
+        add(from, "][0]");
+        line("MUL", &pos, &from, &factor);
+        for (uint32_t i = 0; i < varyings_; ++i) {
+          const String v = temp(kVarying + i);
+          String in = str();
+          add(in, "IN[");
+          add_uint(in, cp);
+          add(in, "][");
+          add_uint(in, i + 1);
+          add(in, "]");
+          line("MOV", &v, &in);
+        }
+      }
+      // (a return in the middle of the phase leaves the loop the phase's code is in, which runs once)
+      const bool cp_returns = phase_returns_early(p_.hs_cp_begin_, p_.hs_cp_end_);
+      if (cp_returns) line("BGNLOOP");
+      phase_in_loop_ = cp_returns;
+      phase_loops_ = 0;
       for (uint64_t i = p_.hs_cp_begin_; i < p_.hs_cp_end_ && i < code_count; ++i) {
         instruction(code[i]);
         if (oom_ || unsupported_) break;
+      }
+      phase_in_loop_ = false;
+      if (cp_returns) {
+        line("BRK");
+        line("ENDLOOP");
       }
       write_control_point_outputs();
       line("ENDIF");
@@ -2814,9 +2858,27 @@ NtStatus TgsiEmitter::run(String* out) {
     const String cond = temp(kWork3, ".xxxx");
     line("UIF", &cond);
   }
+  // (a hull shader's fork and join phases: each in a loop that runs once when it returns from its middle - phase_returns_early -, so that the return ends the
+  // phase alone and the phases after it still run)
+  const bool fork_returns = hull_ && phase_returns_early(p_.hs_fork_begin_, p_.hs_fork_end_), join_returns = hull_ && phase_returns_early(p_.hs_join_begin_, p_.hs_join_end_);
   for (uint64_t i = first; i < code_count && !oom_ && !unsupported_; ++i) {
+    if (hull_ && ((fork_returns && i == p_.hs_fork_end_) || (join_returns && i == p_.hs_join_end_))) {
+      line("BRK");
+      line("ENDLOOP");
+      phase_in_loop_ = false;
+    }
+    if (hull_ && ((fork_returns && i == p_.hs_fork_begin_) || (join_returns && i == p_.hs_join_begin_))) {
+      line("BGNLOOP");
+      phase_in_loop_ = true;
+      phase_loops_ = 0;
+    }
     instruction(code[i]);
     if (oom_ || unsupported_) break;
+  }
+  if (hull_ && phase_in_loop_ && !oom_ && !unsupported_) {      // (the last phase ended with the program)
+    line("BRK");
+    line("ENDLOOP");
+    phase_in_loop_ = false;
   }
 
   // Epilogue: the shadows to the outputs.

@@ -3165,6 +3165,12 @@ TESS_SCENE(scene_tess_pow2,
 TESS_SCENE(scene_tess_fractional_odd,
            {TESS_BLOB(hs_tri_odd_cb), TESS_BLOB(ds_noise), 3, {2.5f, 3.7f, 5.2f, 4.4f}, {0, 0, 0, 0}, kNoCull}, {TESS_BLOB(hs_quad_odd_cb), TESS_BLOB(ds_quad), 4, {3.3f, 2.2f, 6.6f, 4.1f}, {3.7f, 5.5f, 0, 0}, kNoCull},
            {TESS_BLOB(hs_iso_odd_cb), TESS_BLOB(ds_iso), 2, {3, 5.5f, 0, 0}, {0, 0, 0, 0}, kNoCull}, {TESS_BLOB(hs_tri_odd_cb), TESS_BLOB(ds_noise), 3, {1, 1, 1, 1.6f}, {0, 0, 0, 0}, kNoCull})
+// A hull shader without a control point phase (the control points pass through), whose patch constant function reads the control points and returns from its
+// middle, with factors of 0, for a patch all of which lies left of the cut in the constants after the factors: drawn whole, drawn with factors that differ, and
+// dropped (the third cell stays empty).
+TESS_SCENE(scene_tess_pass_through,
+           {TESS_BLOB(hs_cull), TESS_BLOB(ds_noise), 3, {3, 3, 3, 3}, {-4, 0, 0, 0}, kNoCull}, {TESS_BLOB(hs_cull), TESS_BLOB(ds_noise), 3, {2.5f, 3.7f, 5.2f, 4.4f}, {-4, 0, 0, 0}, kNoCull},
+           {TESS_BLOB(hs_cull), TESS_BLOB(ds_noise), 3, {3, 3, 3, 3}, {4, 0, 0, 0}, kNoCull}, {TESS_BLOB(hs_cull), TESS_BLOB(ds_noise), 3, {1, 7, 4, 1}, {-4, 0, 0, 0}, kNoCull})
 TESS_SCENE(scene_tess_fractional_even,
            {TESS_BLOB(hs_tri_even_cb), TESS_BLOB(ds_noise), 3, {2.5f, 3.7f, 5.2f, 4.4f}, {0, 0, 0, 0}, kNoCull}, {TESS_BLOB(hs_quad_even_cb), TESS_BLOB(ds_quad), 4, {3.3f, 2.2f, 6.6f, 4.1f}, {3.7f, 5.5f, 0, 0}, kNoCull},
            {TESS_BLOB(hs_iso_even_cb), TESS_BLOB(ds_iso), 2, {3, 5.5f, 0, 0}, {0, 0, 0, 0}, kNoCull}, {TESS_BLOB(hs_tri_even_cb), TESS_BLOB(ds_noise), 3, {1, 1, 1, 1.6f}, {0, 0, 0, 0}, kNoCull})
@@ -3755,6 +3761,7 @@ const Entry kScenes[] = {
     {"Direct3D 11 tessellation, winding (DXBC)", scene_tess_winding},
     {"Direct3D 11 tessellation, power-of-two partitioning (DXBC)", scene_tess_pow2, false, 6},
     {"Direct3D 11 tessellation, fractional odd partitioning (DXBC)", scene_tess_fractional_odd, true},
+    {"Direct3D 11 tessellation, control points passed through and a patch dropped by a return (DXBC)", scene_tess_pass_through, true},
     {"Direct3D 11 tessellation, fractional even partitioning (DXBC)", scene_tess_fractional_even, true},
     {"Direct3D 10 sRGB render target and texture", scene_srgb},
     {"Direct3D 10 16-bit normalised render target and texture", scene_unorm16},
