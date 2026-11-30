@@ -227,6 +227,10 @@ bool GlContext::link_collect_uniforms(ProgramObj* p) {
     for (uint64_t i = 0; i < m.globals.count(); ++i) {
       const shader::Global& g = *m.globals[i];
       if (g.kind != GlobalKind::Uniform || g.block >= 0) continue;
+      // (a uniform no stage names is not active: it has no location and is not listed, as on every driver that drops what a shader does not use. Programs
+      // count on it - an engine that asks for the location of each uniform a shader might have, and sets what it finds, would set parameters of features
+      // the shader was built without; a stage that declares it and does not name it has no slot of it here either)
+      if (!g.referenced) continue;
       flatten_uniform(p, m, s, g, g.type, g.name.view(), g.slot);
     }
   }

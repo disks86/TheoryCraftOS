@@ -412,6 +412,38 @@ static void test_vertex_data_kept() {
   CHECK(a.live == 0);
 }
 
+// A uniform no stage names is not active: no location, not listed (what an engine that sets every uniform it finds counts on); one a single stage names is.
+static void test_unused_uniforms_are_not_active() {
+  TestAllocator a;
+  {
+    GlContext gl(a, false, 16, 16, noaa());
+    const uint32_t p = make_program(gl, "attribute vec2 pos; uniform vec4 u_both; uniform vec4 u_vertex; uniform vec4 u_none; void main() { gl_Position = vec4(pos, 0.0, 1.0) + u_both * u_vertex; }",
+                                    "precision mediump float; uniform vec4 u_both; uniform vec4 u_fragment; uniform vec4 u_none; uniform sampler2D u_tex_none;\n"
+                                    "vec4 unused() { return u_fragment; }\nvoid main() { gl_FragColor = u_both; }");
+    CHECK(gl.get_uniform_location(p, "u_both") >= 0 && gl.get_uniform_location(p, "u_vertex") >= 0);
+    CHECK(gl.get_uniform_location(p, "u_fragment") >= 0);      // (named in a function, though the function is not called: statically used)
+    CHECK(gl.get_uniform_location(p, "u_none") == -1 && gl.get_uniform_location(p, "u_tex_none") == -1);
+    uint32_t listed = 0;
+    bool none_listed = false;
+    for (uint32_t i = 0; i < 16; ++i) {
+      const UniformLeaf* u = gl.active_uniform(p, i);
+      if (!u) break;
+      ++listed;
+      none_listed = none_listed || u->name.view().equals(StringView("u_none")) || u->name.view().equals(StringView("u_tex_none"));
+    }
+    CHECK(listed == 3 && !none_listed);
+    // (setting one that is not active is nothing, as GL says of location -1)
+    const float v[4] = {1, 2, 3, 4};
+    gl.use_program(p);
+    (void)gl.get_error();
+    gl.uniform(gl.get_uniform_location(p, "u_none"), 'f', 1, 4, 1, reinterpret_cast<const uint32_t*>(v));
+    CHECK(gl.get_error() == 0);
+    gl.uniform(gl.get_uniform_location(p, "u_both"), 'f', 1, 4, 1, reinterpret_cast<const uint32_t*>(v));
+    CHECK(gl.get_error() == 0);
+  }
+  CHECK(a.live == 0);
+}
+
 static void test_fallbacks() {
   TestAllocator a;
   FakeAccel fake;
@@ -2019,6 +2051,7 @@ int main() {
   test_depth_only_framebuffer();
   test_hardware_draw_and_readback();
   test_vertex_data_kept();
+  test_unused_uniforms_are_not_active();
   test_fallbacks();
   test_wide_device_state();
   test_device_only_clear();
