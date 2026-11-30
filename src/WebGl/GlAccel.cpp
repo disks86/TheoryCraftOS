@@ -290,7 +290,10 @@ uint8_t channels_kept(const Image& im) {
 // or now. False: the CPU clears (after hw_sync_target).
 bool GlContext::hw_fbo_clear(uint32_t mask, const Target& t) {
   IAccelerator* acc = accelerator();
-  if (!acc || acc->limits().image_colors == 0 || t.ss != 1 || t.layered || (desktop.active && desktop.per_buffer_masks)) return false;
+  if (!acc || acc->limits().image_colors == 0) return false;
+  // (why the CPU clears - its images come back from the device for it - is counted with the draws' reasons)
+  if (t.ss != 1) return hw_stats_.note("a clear of a multisampled framebuffer object (on the CPU)"), false;
+  if (t.layered) return hw_stats_.note("a clear of every layer of a layered framebuffer object (on the CPU)"), false;
   const char* why = nullptr;
   const bool color = (mask & 0x4000) != 0;
   const bool depth = (mask & 0x100) != 0 && t.depth && dmask_;
@@ -298,7 +301,14 @@ bool GlContext::hw_fbo_clear(uint32_t mask, const Target& t) {
     hw_stats_.note(reason);
     return false;
   };
-  if (color && !(cmask_[0] && cmask_[1] && cmask_[2] && cmask_[3])) return no("a framebuffer object clear with a colour mask (on the CPU)");
+  // (the colour mask: every channel of every image cleared - with a mask for each draw buffer, glColorMaski, each buffer's own; a clear of the depth alone has
+  // nothing to do with it)
+  if (color && desktop.active && desktop.per_buffer_masks) {
+    for (uint32_t i = 0; i < kMaxDrawBuffers; ++i)
+      if (t.color[i] && (desktop.color_mask[i] & 15) != 15) return no("a framebuffer object clear with a colour mask (on the CPU)");
+  } else if (color && !(cmask_[0] && cmask_[1] && cmask_[2] && cmask_[3])) {
+    return no("a framebuffer object clear with a colour mask (on the CPU)");
+  }
   uint32_t n = 0;
   if (color && !hw_fbo_colors(t, &n, &why)) return no(why);
   if (n > acc->limits().image_colors) return no("a framebuffer object clear of more draw buffers than the device has");
@@ -1070,7 +1080,9 @@ bool GlContext::hw_target(IAccelerator* acc) {
 // A clear of the whole default framebuffer on the device instead of the CPU, when its colour is cleared (all channels) and the device has the picture or can start one.
 // The CPU's colour is left as it is (hw_ahead_: hw_sync() brings the device's); a depth or stencil clear the CPU owes is remembered for hw_apply_pending_clears().
 bool GlContext::hw_fast_clear(uint32_t mask) {
-  if (hw_clearing_cpu_ || !(mask & 0x4000) || !(cmask_[0] && cmask_[1] && cmask_[2] && cmask_[3])) return false;
+  // (every channel written: by the mask of draw buffer 0 where each buffer has its own)
+  const bool every = desktop.active && desktop.per_buffer_masks ? (desktop.color_mask[0] & 15) == 15 : cmask_[0] && cmask_[1] && cmask_[2] && cmask_[3];
+  if (hw_clearing_cpu_ || !(mask & 0x4000) || !every) return false;
   if (draw_fb_ != 0 || !default_draw_back_ || desktop.front_also || desktop.draw_front_and_back || !dcolor_->defined()) return false;
   IAccelerator* acc = accelerator();
   if (!acc || !hw_target(acc)) return false;

@@ -1002,12 +1002,17 @@ void GlContext::clear(uint32_t mask) {
   }
   if (x0 >= x1 || y0 >= y1) return;
   const bool whole = x0 == 0 && y0 == 0 && x1 == static_cast<int32_t>(t.w) && y1 == static_cast<int32_t>(t.h);
+  // The colour mask of a draw buffer: its own where there is one for each (glColorMaski), else the one of them all.
+  const auto writes = [this](uint32_t buffer, int k) {
+    return desktop.active && desktop.per_buffer_masks ? ((desktop.color_mask[buffer] >> k) & 1) != 0 : cmask_[k];
+  };
   if (!t.is_default) {
     // A framebuffer object's clear on the device when it can (its images stay there); else its images come back and the CPU clears them.
     if (whole && hw_fbo_clear(mask, t)) {
       ++version_;
       return;
     }
+    if (!whole) hw_stats_.note("a clear of part of a framebuffer object (on the CPU)");
     hw_sync_target(t);
   }
   if (t.is_default) {
@@ -1018,7 +1023,7 @@ void GlContext::clear(uint32_t mask) {
       return;
     }
     // The CPU clear below builds on the picture that is there - unless it replaces all of it.
-    if ((mask & 0x4000) && whole && cmask_[0] && cmask_[1] && cmask_[2] && cmask_[3]) {
+    if ((mask & 0x4000) && whole && writes(0, 0) && writes(0, 1) && writes(0, 2) && writes(0, 3)) {
       hw_ahead_ = false;
       hw_apply_pending_clears();
     } else {
@@ -1040,7 +1045,7 @@ void GlContext::clear(uint32_t mask) {
           read_texel(*im, static_cast<uint32_t>(x), static_cast<uint32_t>(y), t.layer[bi], raw);
           uint32_t w4[4];
           for (int k = 0; k < 4; ++k) {
-            if (!cmask_[k]) { w4[k] = raw[k]; continue; }
+            if (!writes(bi, k)) { w4[k] = raw[k]; continue; }
             float v = clear_color_[k];
             switch (fi->store) {
               case Store::U8x4:
@@ -1110,7 +1115,7 @@ void GlContext::clear_buffer(uint32_t buffer, int32_t drawbuffer, const uint32_t
         uint32_t raw[4], w4[4];
         read_texel(*im, static_cast<uint32_t>(x), static_cast<uint32_t>(y), t.layer[drawbuffer], raw);
         for (int k = 0; k < 4; ++k) {
-          if (!cmask_[k]) { w4[k] = raw[k]; continue; }
+          if (!(desktop.active && desktop.per_buffer_masks ? ((desktop.color_mask[drawbuffer] >> k) & 1) != 0 : cmask_[k])) { w4[k] = raw[k]; continue; }
           if (fi->store == Store::U8x4) { float v = u2f(value[k]); if (fi->srgb && k < 3) v = linear_to_srgb(v); w4[k] = to_u8(v); }
           else if (fi->store == Store::F32x4) w4[k] = kind == 0 ? value[k] : f2u(static_cast<float>(static_cast<int32_t>(value[k])));
           else w4[k] = kind == 0 ? static_cast<uint32_t>(static_cast<int32_t>(u2f(value[k]))) : value[k];

@@ -1512,6 +1512,44 @@ static void test_bound_fragment_outputs() {
   CHECK(a.live == 0);
 }
 
+// A mask for each draw buffer (glColorMaski) sends a clear to the CPU only when a buffer being cleared has a channel masked off.
+static void test_clear_with_buffer_masks() {
+  TestAllocator a;
+  TgsiAccel ref;
+  set_accelerator(&ref);
+  {
+    GlContext gl(a, true, 16, 16, noaa());
+    gl.desktop.active = true;
+    const uint32_t t0 = rgba_texture(gl, 16, 16), t1 = rgba_texture(gl, 16, 16);
+    const uint32_t fb = gl.create_framebuffer();
+    gl.bind_framebuffer(0x8D40, fb);
+    gl.framebuffer_texture(0x8D40, 0x8CE0, 0x0DE1, t0, 0, 0);
+    gl.framebuffer_texture(0x8D40, 0x8CE1, 0x0DE1, t1, 0, 0);
+    const uint32_t bufs[2] = {0x8CE0, 0x8CE1};
+    gl.draw_buffers(ArrayView<const uint32_t>(bufs, 2));
+    gl.clear_color(0, 0, 0, 1);
+    gl.clear(0x4000);
+    const uint64_t before = gl.hardware_stats().gpu_clears;
+    // masks per buffer that hold nothing back: the device's clear
+    gl.desktop.per_buffer_masks = true;
+    gl.clear_color(1, 0, 0, 1);
+    gl.clear(0x4000);
+    CHECK(gl.hardware_stats().gpu_clears == before + 1);
+    gl.read_buffer(0x8CE1);
+    CHECK(pixel(gl, 4, 4) == 0xFFFF0000u);
+    // the second buffer keeps its alpha: the CPU's clear, each buffer by its own mask
+    gl.desktop.color_mask[1] = 7;
+    gl.clear_color(0, 1, 0, 0);
+    gl.clear(0x4000);
+    CHECK(gl.hardware_stats().gpu_clears == before + 1);
+    CHECK(pixel(gl, 4, 4) == 0xFF00FF00u);
+    gl.read_buffer(0x8CE0);
+    CHECK(pixel(gl, 4, 4) == 0x0000FF00u);
+  }
+  set_accelerator(nullptr);
+  CHECK(a.live == 0);
+}
+
 // A framebuffer object's pictures stay on the device: draws and clears into its images there, a later draw samples them there (nothing read back), and the CPU
 // gets them back only when it reads or writes them - glReadPixels, glTexSubImage, a draw the device refuses.
 static void test_framebuffer_objects() {
@@ -2052,6 +2090,7 @@ int main() {
   test_hardware_draw_and_readback();
   test_vertex_data_kept();
   test_unused_uniforms_are_not_active();
+  test_clear_with_buffer_masks();
   test_fallbacks();
   test_wide_device_state();
   test_device_only_clear();
