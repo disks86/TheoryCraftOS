@@ -22,6 +22,7 @@
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
+#include "ObjectContainer/Dictionary.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/ArrayView.hpp"
 #include "Utility/ByteBuffer.hpp"
@@ -219,9 +220,24 @@ struct SampleSource {
 
 // --- Objects ---------------------------------------------------------------------------------------------------------------------------------------------
 
+// A new number for a buffer's contents (Buffer::stamp): never given twice, in any context.
+uint64_t next_buffer_stamp();
+
 struct Buffer {
-  explicit Buffer(allocators::IAllocator& a) : data(a) {}
-  ByteBuffer data;
+  explicit Buffer(allocators::IAllocator& a) : store_(a), stamp(next_buffer_stamp()) {}
+  // The bytes to read. Every change of them goes through writable(), which gives the contents a new stamp: two reads under one stamp saw the same bytes (what the
+  // kept vertex data of a draw is known by, GlContext::HwVertexEntry). A view from writable() is written at once, not kept past the call that asked for it.
+  const ByteBuffer& data = store_;
+  ByteBuffer& writable() {
+    stamp = next_buffer_stamp();
+    return store_;
+  }
+  uint64_t stamp;
+
+ private:
+  ByteBuffer store_;
+
+ public:
   uint32_t usage = 0x88E4;
   bool ever_bound = false;
   bool immutable = false;      // glBufferStorage
@@ -639,6 +655,7 @@ class GlContext final : public shader::ITextureHost {
   // How the draws of the default framebuffer went: on the 3D hardware or on the CPU, and why the last one the hardware did not take was refused (a static string).
   struct HardwareStats {
     uint64_t gpu_draws = 0, cpu_draws = 0;
+    uint64_t vertex_hashes = 0;      // (draws whose index and vertex bytes were read to know them: a buffer written since the draw before)
     uint64_t gpu_clears = 0;   // clears of framebuffer objects done on the device (the default framebuffer's are not counted)
     // device draws whose vertex data was laid out for them, and those that took the data an earlier draw of the same vertices left (hw_vertex_cache_)
     uint64_t vertex_layouts = 0, vertex_reuses = 0;
@@ -1083,11 +1100,14 @@ class GlContext final : public shader::ITextureHost {
   HardwareStats hw_stats_;
   // The vertex data of device draws, kept: a draw of the same vertices - the same arrays, indices and bytes in the buffers it reads, which is what most
   // draws of a scene are, frame after frame - takes it as it was laid out before (hw_draw_inner). An entry is known by a hash of everything that shapes the
-  // layout (`state`) and two of the index and vertex bytes the draw reads (`data`), not by counters the buffers' many writers would have to keep; the least
-  // lately used go when the bytes kept pass kHwVertexCacheBytes.
+  // layout (`state`) and two of the index and vertex bytes the draw reads (`data`); the least lately used go when the bytes kept pass kHwVertexCacheBytes.
+  // Reading those bytes for every draw costs more than the draw: an entry is first looked for by the stamps of the buffers read (`stamps`, Buffer::stamp - the
+  // same stamps, the same bytes), and the bytes are hashed only when a buffer was written since (the same contents sent again find their entry by `data`).
   struct HwVertexEntry {
     explicit HwVertexEntry(allocators::IAllocator& a) : bytes(a) {}
     uint64_t state = 0, data[2] = {0, 0};
+    uint64_t stamps[2] = {0, 0};      // (the layout and the buffers' stamps of the draw that last took it; `stamped` when there are any)
+    bool stamped = false;
     uint64_t vertices = 0;      // (the draw's vertices: the device's count)
     uint8_t topology = 0;
     uint64_t used = 0;          // (hw_vertex_clock_ when it was last taken)
@@ -1097,8 +1117,13 @@ class GlContext final : public shader::ITextureHost {
   static constexpr uint64_t kHwVertexEntries = 4096;
   List<UniquePointer<HwVertexEntry>> hw_vertex_cache_{a_};
   uint64_t hw_vertex_bytes_ = 0, hw_vertex_clock_ = 0;
-  const HwVertexEntry* hw_vertex_find(uint64_t state, const uint64_t data[2]);
-  void hw_vertex_keep(uint64_t state, const uint64_t data[2], uint64_t vertices, uint8_t topology, ConstByteView bytes);
+  // (the entries by `stamps[0]` and by `state ^ data[0]`; an entry another took the place of is in the list alone, and goes when its turn comes)
+  Dictionary<uint64_t, HwVertexEntry*> hw_vertex_by_stamps_{a_}, hw_vertex_by_data_{a_};
+  HwVertexEntry* hw_vertex_find_stamped(const uint64_t stamps[2]);
+  HwVertexEntry* hw_vertex_find(uint64_t state, const uint64_t data[2]);
+  void hw_vertex_stamp(HwVertexEntry& e, const uint64_t stamps[2]);
+  void hw_vertex_forget(HwVertexEntry& e);
+  void hw_vertex_keep(uint64_t state, const uint64_t data[2], const uint64_t* stamps, uint64_t vertices, uint8_t topology, ConstByteView bytes);
   static constexpr uint32_t kMaxLoggedPrograms = 4;
   uint32_t hw_logged_ = 0;   // (programs whose refusal went to accelerator_log())
   AccelTextureCache hw_textures_;   // the device copies of the textures the accelerated draws sampled, by GL name

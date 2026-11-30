@@ -210,8 +210,8 @@ bool GlApi::upload_client_arrays(int64_t lowest, int64_t highest, uint32_t insta
     if (client_buffers_[attr] == 0) client_buffers_[attr] = gl_.create_buffer();
     webgl::Buffer* buffer = gl_.buffer_at(client_buffers_[attr]);
     if (!buffer) { error(GL_OUT_OF_MEMORY); return false; }
-    if (buffer->data.size() < bytes && !buffer->data.put_zeros(bytes - buffer->data.size())) { error(GL_OUT_OF_MEMORY); return false; }
-    ByteView all = buffer->data.writable_view();
+    if (buffer->data.size() < bytes && !buffer->writable().put_zeros(bytes - buffer->data.size())) { error(GL_OUT_OF_MEMORY); return false; }
+    ByteView all = buffer->writable().writable_view();
     // A tightly packed array is one read; otherwise element by element, so that memory between elements need not be readable.
     if (stride == element) {
       if (!read_client(UserPtr{at.client + first * stride}, all.subview(first * stride, (last - first + 1) * stride))) { error(GL_INVALID_OPERATION); return false; }
@@ -359,8 +359,8 @@ void GlApi::draw_any(uint32_t mode, int32_t first, int32_t count, uint32_t type,
         gl_.draw_elements(mode, count, type, index_offset, instances);
       } else {
         webgl::Buffer* hidden = gl_.buffer_at(index_buffer_);
-        hidden->data.clear();
-        if (!hidden->data.append(index_bytes)) { error(GL_OUT_OF_MEMORY); finish_draw(); return; }
+        hidden->writable().clear();
+        if (!hidden->writable().append(index_bytes)) { error(GL_OUT_OF_MEMORY); finish_draw(); return; }
         const uint32_t saved = vao->element_buffer;
         vao->element_buffer = index_buffer_;
         gl_.draw_elements(mode, count, type, 0, instances);
@@ -375,13 +375,13 @@ void GlApi::draw_any(uint32_t mode, int32_t first, int32_t count, uint32_t type,
 
   // Quads, quad strips and polygons: triangles whose last vertex is the one flat shading takes, with the inner edges marked for the polygon modes.
   webgl::Buffer* hidden = gl_.buffer_at(index_buffer_);
-  hidden->data.clear();
+  hidden->writable().clear();
   tri_edges_.clear();
   const auto vertex = [&](int32_t i) -> uint32_t { return indexed ? read_index_at(index_bytes, isize, static_cast<uint64_t>(i)) : static_cast<uint32_t>(first + i); };
   const auto triangle = [&](int32_t a, int32_t b, int32_t c, uint8_t edges) {
-    hidden->data.put32(vertex(a));
-    hidden->data.put32(vertex(b));
-    hidden->data.put32(vertex(c));
+    hidden->writable().put32(vertex(a));
+    hidden->writable().put32(vertex(b));
+    hidden->writable().put32(vertex(c));
     tri_edges_.push_back(edges);
   };
   if (mode == GL_QUADS) {

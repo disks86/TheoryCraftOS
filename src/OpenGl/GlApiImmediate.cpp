@@ -66,9 +66,9 @@ void GlApi::imm_end() {
   const webgl::Vao saved = *vao;
   webgl::Buffer* buffer = gl_.buffer_at(imm_buffer_);
   if (!buffer) return;
-  buffer->data.clear();
+  buffer->writable().clear();
   // (float rows as their bytes: a trivial type, read back by the attribute fetch through offsets)
-  if (!buffer->data.append(ConstByteView(reinterpret_cast<const uint8_t*>(imm_.view().data()), imm_.count() * sizeof(float)))) { error(GL_OUT_OF_MEMORY); return; }
+  if (!buffer->writable().append(ConstByteView(reinterpret_cast<const uint8_t*>(imm_.view().data()), imm_.count() * sizeof(float)))) { error(GL_OUT_OF_MEMORY); return; }
   const auto layout = [&](uint32_t attr, uint32_t size, uint32_t first_float) {
     webgl::VertexAttrib& at = vao->attribs[attr];
     at.enabled = true;

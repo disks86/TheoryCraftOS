@@ -918,7 +918,7 @@ void GlApi::glGetCompressedTexImage(GLenum target, GLint level, UserPtr img) {
   const ConstByteView blocks = im->blocks.view();
   if (webgl::Buffer* pbo = gl_.buffer_at(gl_.pixel_pack_)) {
     ByteView dst;
-    if (!pbo->data.writable_view().try_subview(img.address, blocks.size(), &dst)) { error(GL_INVALID_OPERATION); return; }
+    if (!pbo->writable().writable_view().try_subview(img.address, blocks.size(), &dst)) { error(GL_INVALID_OPERATION); return; }
     dst.copy_from(blocks);
     return;
   }

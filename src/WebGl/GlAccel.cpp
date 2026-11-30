@@ -1300,16 +1300,41 @@ struct LayoutHash {
 };
 }  // namespace
 
-const GlContext::HwVertexEntry* GlContext::hw_vertex_find(uint64_t state, const uint64_t data[2]) {
-  for (const UniquePointer<HwVertexEntry>& e : hw_vertex_cache_)
-    if (e->state == state && e->data[0] == data[0] && e->data[1] == data[1]) {
-      e->used = ++hw_vertex_clock_;
-      return e.get();
-    }
-  return nullptr;
+GlContext::HwVertexEntry* GlContext::hw_vertex_find_stamped(const uint64_t stamps[2]) {
+  HwVertexEntry** at = hw_vertex_by_stamps_.find(stamps[0]);
+  if (!at || !(*at)->stamped || (*at)->stamps[0] != stamps[0] || (*at)->stamps[1] != stamps[1]) return nullptr;
+  (*at)->used = ++hw_vertex_clock_;
+  return *at;
 }
 
-void GlContext::hw_vertex_keep(uint64_t state, const uint64_t data[2], uint64_t vertices, uint8_t topology, ConstByteView bytes) {
+GlContext::HwVertexEntry* GlContext::hw_vertex_find(uint64_t state, const uint64_t data[2]) {
+  HwVertexEntry** at = hw_vertex_by_data_.find(state ^ data[0]);
+  if (!at || (*at)->state != state || (*at)->data[0] != data[0] || (*at)->data[1] != data[1]) return nullptr;
+  (*at)->used = ++hw_vertex_clock_;
+  return *at;
+}
+
+// The entry is the one of a draw with these stamps from now on (and of its earlier stamps no more).
+void GlContext::hw_vertex_stamp(HwVertexEntry& e, const uint64_t stamps[2]) {
+  if (e.stamped) {
+    HwVertexEntry** old = hw_vertex_by_stamps_.find(e.stamps[0]);
+    if (old && *old == &e) hw_vertex_by_stamps_.remove(e.stamps[0]);
+  }
+  e.stamps[0] = stamps[0], e.stamps[1] = stamps[1];
+  e.stamped = hw_vertex_by_stamps_.put(stamps[0], &e);      // (no memory: found by its bytes alone)
+}
+
+// Before an entry goes: nothing looks it up any more.
+void GlContext::hw_vertex_forget(HwVertexEntry& e) {
+  if (e.stamped) {
+    HwVertexEntry** at = hw_vertex_by_stamps_.find(e.stamps[0]);
+    if (at && *at == &e) hw_vertex_by_stamps_.remove(e.stamps[0]);
+  }
+  HwVertexEntry** at = hw_vertex_by_data_.find(e.state ^ e.data[0]);
+  if (at && *at == &e) hw_vertex_by_data_.remove(e.state ^ e.data[0]);
+}
+
+void GlContext::hw_vertex_keep(uint64_t state, const uint64_t data[2], const uint64_t* stamps, uint64_t vertices, uint8_t topology, ConstByteView bytes) {
   if (bytes.size() > kHwVertexEntryBytes) return;      // (one very large draw would push everything else out)
   // room: the least lately used go
   while (hw_vertex_cache_.count() && (hw_vertex_bytes_ + bytes.size() > kHwVertexCacheBytes || hw_vertex_cache_.count() >= kHwVertexEntries)) {
@@ -1317,6 +1342,7 @@ void GlContext::hw_vertex_keep(uint64_t state, const uint64_t data[2], uint64_t 
     for (uint64_t i = 1; i < hw_vertex_cache_.count(); ++i)
       if (hw_vertex_cache_[i]->used < hw_vertex_cache_[oldest]->used) oldest = i;
     hw_vertex_bytes_ -= hw_vertex_cache_[oldest]->bytes.size();
+    hw_vertex_forget(*hw_vertex_cache_[oldest]);
     hw_vertex_cache_.remove_at(oldest);
   }
   UniquePointer<HwVertexEntry> e = UniquePointer<HwVertexEntry>::make(a_, a_);
@@ -1327,7 +1353,11 @@ void GlContext::hw_vertex_keep(uint64_t state, const uint64_t data[2], uint64_t 
   e->topology = topology;
   e->used = ++hw_vertex_clock_;
   const uint64_t size = e->bytes.size();
-  if (hw_vertex_cache_.push_back(util::move(e))) hw_vertex_bytes_ += size;
+  HwVertexEntry* kept = e.get();
+  if (!hw_vertex_cache_.push_back(util::move(e))) return;
+  hw_vertex_bytes_ += size;
+  // (an entry that cannot be listed is never found, and goes like any other)
+  if (hw_vertex_by_data_.put(state ^ data[0], kept) && stamps) hw_vertex_stamp(*kept, stamps);
 }
 
 bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode, int32_t first, int32_t count, uint32_t index_type, const uint8_t* idx, bool indexed,
@@ -1524,10 +1554,63 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   // The draw's vertex data as an earlier draw of the same vertices laid it out (hw_vertex_cache_): looked for by everything the layout below reads - the
   // arrays, how the draw walks them, and the index and vertex bytes themselves. Left out (laid out each time) when an array would be read past its buffer:
   // the layout says so.
-  uint64_t layout_state = 0, layout_data[2] = {0, 0};
-  bool layout_known = false;
+  uint64_t layout_state = 0, layout_data[2] = {0, 0}, layout_stamps[2] = {0, 0};
+  bool layout_known = false, stamps_known = false;
+  const HwVertexEntry* kept = nullptr;
   if (count > 0) {
     const uint32_t index_bytes = index_type == 0x1401 ? 1u : (index_type == 0x1403 ? 2u : 4u);
+    // what shapes the layout, and the stamps of the buffers it reads
+    LayoutHash state, stamps;
+    const uint64_t shape[] = {uint64_t{mode}, static_cast<uint64_t>(static_cast<uint32_t>(first)), static_cast<uint64_t>(static_cast<uint32_t>(count)), uint64_t{index_type},
+                             uint64_t{indexed}, static_cast<uint64_t>(static_cast<uint32_t>(instances)), uint64_t{instanced}, uint64_t{desktop.base_instance},
+                             static_cast<uint64_t>(static_cast<int64_t>(desktop.base_vertex)), uint64_t{restarts}, uint64_t{restart}, uint64_t{rotate}, uint64_t{nattr},
+                             uint64_t{p.has_extra()}, uint64_t{tes != nullptr}, uint64_t{gs ? gs->module->gs_input : 0xFFu}, uint64_t{desktop.patch_vertices},
+                             uint64_t{topology}};
+    for (const uint64_t v : shape) state.word(v);
+    stamps_known = true;
+    for (uint32_t k = 0; k < nattr; ++k) {
+      state.word(uint64_t{t.attributes[k].slot} | (uint64_t{t.attributes[k].convert} << 32));
+      if (!attribs[k]) {
+        state.word(1);
+        continue;
+      }
+      const VertexAttrib& at = *attribs[k];
+      state.word(2 | (uint64_t{at.enabled} << 8) | (uint64_t{at.normalized} << 9) | (uint64_t{at.bgra} << 10) | (uint64_t{at.size} << 16) | (uint64_t{at.type} << 32));
+      if (!at.enabled) {      // (its current value)
+        state.word(at.cur_is_int);
+        for (int i = 0; i < 4; ++i) state.word(at.cur_is_int ? static_cast<uint64_t>(static_cast<uint32_t>(at.cur_i[i])) : uint64_t{f2u(at.cur_f[i])});
+        continue;
+      }
+      const uint32_t esize = vertex_attrib_element_bytes(at);
+      state.word(uint64_t{at.stride ? at.stride : esize} | (uint64_t{at.divisor} << 32));
+      state.word(at.offset);
+      const Buffer* b = buffer_at(at.buffer);
+      if (!b) stamps_known = false;
+      else stamps.word(b->stamp);
+    }
+    if (indexed) {
+      // (the indices: the element array buffer's, by where in it they start)
+      const Vao* vao = current_vao_ptr();
+      const Buffer* eb = vao ? buffer_at(vao->element_buffer) : nullptr;
+      const ConstByteView all = eb ? eb->data.view() : ConstByteView();
+      const uint64_t need = uint64_t{static_cast<uint32_t>(count)} * index_bytes;
+      if (!eb || idx < all.data() || static_cast<uint64_t>(idx - all.data()) > all.size() || need > all.size() - static_cast<uint64_t>(idx - all.data())) {
+        stamps_known = false;
+      } else {
+        stamps.word(eb->stamp);
+        stamps.word(static_cast<uint64_t>(idx - all.data()));
+      }
+    }
+    layout_state = state.h[0] ^ (state.h[1] << 1);
+    if (stamps_known) {
+      stamps.word(state.h[0]);
+      stamps.word(state.h[1]);
+      layout_stamps[0] = stamps.h[0], layout_stamps[1] = stamps.h[1];
+      kept = hw_vertex_find_stamped(layout_stamps);
+    }
+    if (!kept) {
+    // A buffer written since (or a draw not seen before): the bytes say whether it is a draw there is an entry of.
+    ++hw_stats_.vertex_hashes;
     // the vertices the draw reads: the least and the greatest (a restart marker is none)
     uint64_t least = ~uint64_t{0}, greatest = 0;
     if (!indexed) {
@@ -1543,32 +1626,14 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
         if (at > greatest) greatest = at;
       }
     }
-    LayoutHash state, data;
-    const uint64_t shape[] = {uint64_t{mode}, static_cast<uint64_t>(static_cast<uint32_t>(first)), static_cast<uint64_t>(static_cast<uint32_t>(count)), uint64_t{index_type},
-                             uint64_t{indexed}, static_cast<uint64_t>(static_cast<uint32_t>(instances)), uint64_t{instanced}, uint64_t{desktop.base_instance},
-                             static_cast<uint64_t>(static_cast<int64_t>(desktop.base_vertex)), uint64_t{restarts}, uint64_t{restart}, uint64_t{rotate}, uint64_t{nattr},
-                             uint64_t{p.has_extra()}, uint64_t{tes != nullptr}, uint64_t{gs ? gs->module->gs_input : 0xFFu}, uint64_t{desktop.patch_vertices},
-                             uint64_t{topology}};
-    for (const uint64_t v : shape) state.word(v);
+    LayoutHash data;
     bool readable = least <= greatest || indexed;      // (an indexed draw of restart markers alone reads no vertex)
     for (uint32_t k = 0; k < nattr && readable; ++k) {
-      state.word(uint64_t{t.attributes[k].slot} | (uint64_t{t.attributes[k].convert} << 32));
-      if (!attribs[k]) {
-        state.word(1);
-        continue;
-      }
+      if (!attribs[k] || !attribs[k]->enabled) continue;
       const VertexAttrib& at = *attribs[k];
-      state.word(2 | (uint64_t{at.enabled} << 8) | (uint64_t{at.normalized} << 9) | (uint64_t{at.bgra} << 10) | (uint64_t{at.size} << 16) | (uint64_t{at.type} << 32));
-      if (!at.enabled) {      // (its current value)
-        state.word(at.cur_is_int);
-        for (int i = 0; i < 4; ++i) state.word(at.cur_is_int ? static_cast<uint64_t>(static_cast<uint32_t>(at.cur_i[i])) : uint64_t{f2u(at.cur_f[i])});
-        continue;
-      }
       const Buffer* b = buffer_at(at.buffer);
       const uint32_t esize = vertex_attrib_element_bytes(at);
       const uint32_t stride = at.stride ? at.stride : esize;
-      state.word(uint64_t{stride} | (uint64_t{at.divisor} << 32));
-      state.word(at.offset);
       // the elements of the array the draw reads: of the vertices, or of the instances
       const bool per_inst = (instanced & (1u << k)) != 0;
       uint64_t lo = least, hi = greatest;
@@ -1587,12 +1652,14 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     }
     if (readable) {
       if (indexed) data.bytes(idx, uint64_t{static_cast<uint32_t>(count)} * index_bytes);      // (the caller's `count` indices)
-      layout_state = state.h[0] ^ (state.h[1] << 1);
       layout_data[0] = data.h[0], layout_data[1] = data.h[1];
       layout_known = true;
+      HwVertexEntry* found = hw_vertex_find(layout_state, layout_data);
+      if (found && stamps_known) hw_vertex_stamp(*found, layout_stamps);      // (the next draw of it finds it without reading the bytes)
+      kept = found;
+    }
     }
   }
-  const HwVertexEntry* kept = layout_known ? hw_vertex_find(layout_state, layout_data) : nullptr;
   if (kept) {
     topology = kept->topology;
     drawn_vertices = kept->vertices;
@@ -1759,7 +1826,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
 
   drawn_vertices = tris.count();
   ++hw_stats_.vertex_layouts;
-  if (layout_known) hw_vertex_keep(layout_state, layout_data, drawn_vertices, topology, vertices.view());
+  if (layout_known) hw_vertex_keep(layout_state, layout_data, stamps_known ? layout_stamps : nullptr, drawn_vertices, topology, vertices.view());
   }      // (laid out)
   if (!kept) vertex_data = vertices.view();
 

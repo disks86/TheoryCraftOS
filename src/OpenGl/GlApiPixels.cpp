@@ -326,7 +326,7 @@ bool GlApi::pixels_out(uint32_t w, uint32_t h, uint32_t format, uint32_t type, C
   ByteView dst;
   if (pbo) {
     if (at.address > pbo->data.size() || total > pbo->data.size() - at.address) { error(GL_INVALID_OPERATION); return false; }
-    dst = pbo->data.writable_view().subview(at.address, total);
+    dst = pbo->writable().writable_view().subview(at.address, total);
   } else {
     // Bytes between the rows are left as the program has them.
     if (!raw.put_zeros(total)) { error(GL_OUT_OF_MEMORY); return false; }
@@ -563,8 +563,8 @@ void GlApi::fragment_rect(int32_t x, int32_t y, uint32_t w, uint32_t h, ConstByt
   const auto cy = [&](float v) { return 2 * v / vh - 1; };
   const float quad[24] = {cx(x0), cy(y0), ndc_z, 0, cx(x1), cy(y0), ndc_z, 0, cx(x1), cy(y1), ndc_z, 0, cx(x0), cy(y0), ndc_z, 0, cx(x1), cy(y1), ndc_z, 0, cx(x0), cy(y1), ndc_z, 0};
   webgl::Buffer* qb = gl_.buffer_at(pixel_buffer_);
-  qb->data.clear();
-  qb->data.append(ConstByteView(reinterpret_cast<const uint8_t*>(quad), sizeof(quad)));
+  qb->writable().clear();
+  qb->writable().append(ConstByteView(reinterpret_cast<const uint8_t*>(quad), sizeof(quad)));
   webgl::Vao* vao = gl_.current_vao_ptr();
   const webgl::Vao saved_vao = *vao;
   for (auto& at : vao->attribs) at.enabled = false;

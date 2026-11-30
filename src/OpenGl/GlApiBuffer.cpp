@@ -79,9 +79,9 @@ void GlApi::buffer_data_named(uint32_t object, int64_t size, UserPtr data, uint3
   if (b->immutable) { error(GL_INVALID_OPERATION); return; }
   unmap_engine_buffer(object, false);
   b->usage = usage;
-  b->data.clear();
-  if (!b->data.put_zeros(static_cast<uint64_t>(size))) { error(GL_OUT_OF_MEMORY); return; }
-  if (!data.null() && size && !read_client(data, b->data.writable_view())) error(GL_INVALID_VALUE);
+  b->writable().clear();
+  if (!b->writable().put_zeros(static_cast<uint64_t>(size))) { error(GL_OUT_OF_MEMORY); return; }
+  if (!data.null() && size && !read_client(data, b->writable().writable_view())) error(GL_INVALID_VALUE);
 }
 
 void GlApi::glBufferData(GLenum target, GLsizeiptr size, UserPtr data, GLenum usage) {
@@ -96,9 +96,9 @@ void GlApi::buffer_storage_named(uint32_t object, int64_t size, UserPtr data, ui
   if (!b || b->immutable) { error(GL_INVALID_OPERATION); return; }
   b->immutable = true;
   b->storage_flags = flags;
-  b->data.clear();
-  if (!b->data.put_zeros(static_cast<uint64_t>(size))) { error(GL_OUT_OF_MEMORY); return; }
-  if (!data.null() && !read_client(data, b->data.writable_view())) error(GL_INVALID_VALUE);
+  b->writable().clear();
+  if (!b->writable().put_zeros(static_cast<uint64_t>(size))) { error(GL_OUT_OF_MEMORY); return; }
+  if (!data.null() && !read_client(data, b->writable().writable_view())) error(GL_INVALID_VALUE);
 }
 void GlApi::glBufferStorage(GLenum target, GLsizeiptr size, UserPtr data, GLbitfield flags) { buffer_storage_named(gl_.bound_buffer(target), size, data, flags); }
 void GlApi::glNamedBufferStorage(GLuint buffer, GLsizeiptr size, UserPtr data, GLbitfield flags) { buffer_storage_named(group_->buffers.object(buffer), size, data, flags); }
@@ -108,7 +108,7 @@ void GlApi::buffer_sub_data_named(uint32_t object, int64_t offset, int64_t size,
   webgl::Buffer* b = gl_.buffer_at(object);
   if (!b) { error(GL_INVALID_OPERATION); return; }
   ByteView part;
-  if (!b->data.writable_view().try_subview(static_cast<uint64_t>(offset), static_cast<uint64_t>(size), &part)) { error(GL_INVALID_VALUE); return; }
+  if (!b->writable().writable_view().try_subview(static_cast<uint64_t>(offset), static_cast<uint64_t>(size), &part)) { error(GL_INVALID_VALUE); return; }
   if (size && !read_client(data, part)) error(GL_INVALID_VALUE);
 }
 void GlApi::glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, UserPtr data) { buffer_sub_data_named(gl_.bound_buffer(target), offset, size, data); }
@@ -138,7 +138,7 @@ void GlApi::copy_buffer_named(uint32_t from, uint32_t to, int64_t ro, int64_t wo
   if (ro < 0 || wo < 0 || size < 0) { error(GL_INVALID_VALUE); return; }
   ConstByteView src;
   ByteView dst;
-  if (!r->data.view().try_subview(static_cast<uint64_t>(ro), static_cast<uint64_t>(size), &src) || !w->data.writable_view().try_subview(static_cast<uint64_t>(wo), static_cast<uint64_t>(size), &dst)) { error(GL_INVALID_VALUE); return; }
+  if (!r->data.view().try_subview(static_cast<uint64_t>(ro), static_cast<uint64_t>(size), &src) || !w->writable().writable_view().try_subview(static_cast<uint64_t>(wo), static_cast<uint64_t>(size), &dst)) { error(GL_INVALID_VALUE); return; }
   if (r == w) {      // overlap in one buffer goes by way of a copy
     ByteBuffer temp(a_);
     if (!temp.append(src)) { error(GL_OUT_OF_MEMORY); return; }
@@ -185,7 +185,7 @@ bool GlApi::unmap_engine_buffer(uint32_t object, bool copy_back) {
     if (m.object != object) continue;
     webgl::Buffer* b = gl_.buffer_at(object);
     if (copy_back && b && (m.access & GL_MAP_WRITE_BIT) && !(m.access & GL_MAP_FLUSH_EXPLICIT_BIT) && m.length) {
-      memory_->read(m.address, b->data.writable_view().subview(m.offset, m.length));
+      memory_->read(m.address, b->writable().writable_view().subview(m.offset, m.length));
     }
     if (memory_) memory_->release(m.address, m.pages);
     mappings_.remove_at(i);
@@ -201,7 +201,7 @@ void GlApi::sync_coherent_maps() {
     const Mapping& m = mappings_[i];
     if (!(m.access & GL_MAP_PERSISTENT_BIT) || !(m.access & GL_MAP_COHERENT_BIT) || !(m.access & GL_MAP_WRITE_BIT) || !m.length) continue;
     webgl::Buffer* b = gl_.buffer_at(m.object);
-    if (b) memory_->read(m.address, b->data.writable_view().subview(m.offset, m.length));
+    if (b) memory_->read(m.address, b->writable().writable_view().subview(m.offset, m.length));
   }
 }
 
@@ -237,7 +237,7 @@ void GlApi::flush_range(uint32_t object, int64_t offset, int64_t length) {
   if (!m || !(m->access & GL_MAP_FLUSH_EXPLICIT_BIT)) { error(GL_INVALID_OPERATION); return; }
   if (offset < 0 || length < 0 || uint64_t(offset) > m->length || uint64_t(length) > m->length - uint64_t(offset)) { error(GL_INVALID_VALUE); return; }
   webgl::Buffer* b = gl_.buffer_at(object);
-  if (b && length) memory_->read(m->address + static_cast<uint64_t>(offset), b->data.writable_view().subview(m->offset + static_cast<uint64_t>(offset), static_cast<uint64_t>(length)));
+  if (b && length) memory_->read(m->address + static_cast<uint64_t>(offset), b->writable().writable_view().subview(m->offset + static_cast<uint64_t>(offset), static_cast<uint64_t>(length)));
 }
 void GlApi::glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeiptr length) { flush_range(gl_.bound_buffer(target), offset, length); }
 void GlApi::glFlushMappedNamedBufferRange(GLuint buffer, GLintptr offset, GLsizeiptr length) { flush_range(group_->buffers.object(buffer), offset, length); }

@@ -347,8 +347,8 @@ void GlContext::buffer_data(uint32_t target, ConstByteView data, uint64_t size, 
   const uint64_t n = data.size() ? data.size() : size;
   if (!budget_allows(n, b->data.size())) { set_error(OUT_OF_MEMORY); return; }
   objects_->budget.bytes -= b->data.size() < objects_->budget.bytes ? b->data.size() : objects_->budget.bytes;
-  b->data.clear();
-  if (!(data.size() ? b->data.append(data) : b->data.put_zeros(n))) { b->data.clear(); set_error(OUT_OF_MEMORY); return; }
+  b->writable().clear();
+  if (!(data.size() ? b->writable().append(data) : b->writable().put_zeros(n))) { b->writable().clear(); set_error(OUT_OF_MEMORY); return; }
   objects_->budget.bytes += n;
   b->usage = usage;
 }
@@ -357,7 +357,7 @@ void GlContext::buffer_sub_data(uint32_t target, uint64_t offset, ConstByteView 
   Buffer* b = buffer_at(bound_buffer(target));
   if (!b) { set_error(INVALID_OPERATION); return; }
   if (offset > b->data.size() || data.size() > b->data.size() - offset) { set_error(INVALID_VALUE); return; }
-  if (data.size()) b->data.writable_view().subview(offset, data.size()).copy_from(data);
+  if (data.size()) b->writable().writable_view().subview(offset, data.size()).copy_from(data);
 }
 
 bool GlContext::get_buffer_sub_data(uint32_t target, uint64_t offset, ByteView out) {
@@ -374,7 +374,7 @@ void GlContext::copy_buffer_sub_data(uint32_t rt, uint32_t wt, uint64_t ro, uint
   if (!r || !w) { set_error(INVALID_OPERATION); return; }
   if (ro > r->data.size() || size > r->data.size() - ro || wo > w->data.size() || size > w->data.size() - wo) { set_error(INVALID_VALUE); return; }
   if (r == w && ro < wo + size && wo < ro + size) { set_error(INVALID_VALUE); return; }
-  if (size) w->data.writable_view().subview(wo, size).copy_from(r->data.view().subview(ro, size));
+  if (size) w->writable().writable_view().subview(wo, size).copy_from(r->data.view().subview(ro, size));
 }
 
 bool GlContext::pixel_unpack_view(uint64_t offset, ConstByteView* out) {
@@ -387,7 +387,7 @@ bool GlContext::pixel_unpack_view(uint64_t offset, ConstByteView* out) {
 bool GlContext::pixel_pack_view(uint64_t offset, ByteView* out) {
   Buffer* b = buffer_at(pixel_pack_);
   if (!b || offset > b->data.size()) return false;
-  *out = b->data.writable_view().subview(offset);
+  *out = b->writable().writable_view().subview(offset);
   return true;
 }
 

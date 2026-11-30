@@ -1271,7 +1271,7 @@ void GlContext::TfRecorder::primitive(uint32_t stream) {
     const BufferBinding& bb = gl_.tf_bindings_[b];
     Buffer* buf = gl_.buffer_at(bb.buffer);
     if (!buf) return;
-    const ByteView all = buf->data.writable_view();
+    const ByteView all = buf->writable().writable_view();
     uint64_t end = all.size();
     if (bb.size && bb.offset <= end && bb.size < end - bb.offset) end = bb.offset + bb.size;
     const uint64_t need = uint64_t{p_.tf_stride[b]} * n;

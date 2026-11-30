@@ -24,6 +24,12 @@
 namespace webgl {
 
 namespace {
+uint64_t g_buffer_stamps = 0;      // (the last stamp handed out, to every buffer of every context: atomically)
+}
+uint64_t next_buffer_stamp() { return __atomic_add_fetch(&g_buffer_stamps, 1, __ATOMIC_RELAXED); }
+
+
+namespace {
 constexpr uint32_t RED = 0x1903, RG = 0x8227, RGB = 0x1907, RGBA = 0x1908, LUM = 0x1909, ALPHA = 0x1906, LUMA = 0x190A, DEPTHC = 0x1902, DEPTHSTENCIL = 0x84F9;
 
 const FormatInfo kFormats[] = {

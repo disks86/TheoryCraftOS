@@ -364,6 +364,7 @@ static void test_vertex_data_kept() {
     gl.draw_arrays(4, 0, 3, 1);      // (the same again: kept)
     gl.draw_arrays(4, 0, 3, 1);
     CHECK(fake.draws == 3 && gl.hardware_stats().vertex_layouts == 1 && gl.hardware_stats().vertex_reuses == 2);
+    CHECK(gl.hardware_stats().vertex_hashes == 1);      // (no buffer written since: known by the buffers' stamps, the bytes not read)
     CHECK(fake.first_vertex[0] == 1 && fake.first_vertex[1] == 0 && fake.last_count == 3 && fake.vertex_bytes == 3 * 2 * 16);
     // one float of the buffer changed (the first vertex's green): laid out again, with the new value
     const float green = 0.5f;
@@ -375,6 +376,9 @@ static void test_vertex_data_kept() {
     gl.buffer_sub_data(0x8892, 12, ConstByteView(reinterpret_cast<const uint8_t*>(&zero), 4));
     gl.draw_arrays(4, 0, 3, 1);
     CHECK(gl.hardware_stats().vertex_layouts == 2 && gl.hardware_stats().vertex_reuses == 3 && fake.first_vertex[1] == 0);
+    CHECK(gl.hardware_stats().vertex_hashes == 3);      // (written twice: the bytes read twice, and found the second time)
+    gl.draw_arrays(4, 0, 3, 1);                         // (... which is the entry of these stamps now)
+    CHECK(gl.hardware_stats().vertex_hashes == 3 && gl.hardware_stats().vertex_reuses == 4 && fake.first_vertex[1] == 0);
     // the same arrays walked another way (a strip) are another draw
     gl.draw_arrays(5, 0, 3, 1);
     CHECK(gl.hardware_stats().vertex_layouts == 3 && fake.last_count == 3);
@@ -386,11 +390,11 @@ static void test_vertex_data_kept() {
     gl.draw_elements(4, 3, 0x1403, 0, 1);
     CHECK(gl.get_error() == 0 && gl.hardware_stats().vertex_layouts == 4 && fake.last_count == 3);
     gl.draw_elements(4, 3, 0x1403, 0, 1);
-    CHECK(gl.hardware_stats().vertex_layouts == 4 && gl.hardware_stats().vertex_reuses == 4);
+    CHECK(gl.hardware_stats().vertex_layouts == 4 && gl.hardware_stats().vertex_reuses == 5);
     const uint16_t other[3] = {0, 2, 1};
     gl.buffer_sub_data(0x8893, 0, ConstByteView(reinterpret_cast<const uint8_t*>(other), sizeof other));
     gl.draw_elements(4, 3, 0x1403, 0, 1);
-    CHECK(gl.hardware_stats().vertex_layouts == 5 && gl.hardware_stats().vertex_reuses == 4);
+    CHECK(gl.hardware_stats().vertex_layouts == 5 && gl.hardware_stats().vertex_reuses == 5);
     // an array read another way (the colour from the positions' place) is another layout
     const int32_t cl = gl.get_attrib_location(sc.prog, "col");
     gl.vertex_attrib_pointer(static_cast<uint32_t>(cl), 2, 0x1406, false, 20, 0, false);
