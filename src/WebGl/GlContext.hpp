@@ -655,6 +655,7 @@ class GlContext final : public shader::ITextureHost {
   // How the draws of the default framebuffer went: on the 3D hardware or on the CPU, and why the last one the hardware did not take was refused (a static string).
   struct HardwareStats {
     uint64_t gpu_draws = 0, cpu_draws = 0;
+    uint64_t vertex_sends = 0;       // (device draws whose vertex data was sent to the device with the draw: the others drew from the device's copy)
     uint64_t vertex_hashes = 0;      // (draws whose index and vertex bytes were read to know them: a buffer written since the draw before)
     uint64_t gpu_clears = 0;   // clears of framebuffer objects done on the device (the default framebuffer's are not counted)
     // device draws whose vertex data was laid out for them, and those that took the data an earlier draw of the same vertices left (hw_vertex_cache_)
@@ -1108,6 +1109,9 @@ class GlContext final : public shader::ITextureHost {
     uint64_t state = 0, data[2] = {0, 0};
     uint64_t stamps[2] = {0, 0};      // (the layout and the buffers' stamps of the draw that last took it; `stamped` when there are any)
     bool stamped = false;
+    // (the device's copy of `bytes`, IAccelerator::keep_vertices of hw_vertex_owner_: asked for when the entry is first taken again; `device_asked` once)
+    uint32_t device = 0;
+    bool device_asked = false;
     uint64_t vertices = 0;      // (the draw's vertices: the device's count)
     uint8_t topology = 0;
     uint64_t used = 0;          // (hw_vertex_clock_ when it was last taken)
@@ -1123,6 +1127,8 @@ class GlContext final : public shader::ITextureHost {
   HwVertexEntry* hw_vertex_find(uint64_t state, const uint64_t data[2]);
   void hw_vertex_stamp(HwVertexEntry& e, const uint64_t stamps[2]);
   void hw_vertex_forget(HwVertexEntry& e);
+  IAccelerator* hw_vertex_owner_ = nullptr;      // (the accelerator the entries' device copies are of)
+  void hw_vertex_release();
   void hw_vertex_keep(uint64_t state, const uint64_t data[2], const uint64_t* stamps, uint64_t vertices, uint8_t topology, ConstByteView bytes);
   static constexpr uint32_t kMaxLoggedPrograms = 4;
   uint32_t hw_logged_ = 0;   // (programs whose refusal went to accelerator_log())

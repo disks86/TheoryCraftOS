@@ -200,7 +200,19 @@ static void test_translate_refusals() {
 // An accelerator that records what it was asked and "renders" a recognisable picture: every pixel is 0x80 0x40 0x20 0xFF after a draw.
 struct FakeAccel final : IAccelerator {
   const char* name() const override { return "fake"; }
-  AccelLimits limits() const override { return wide ? wide_limits : AccelLimits(); }
+  AccelLimits limits() const override {
+    AccelLimits l = wide ? wide_limits : AccelLimits();
+    l.kept_vertices = keeps;
+    return l;
+  }
+  bool keeps = false;      // a device that keeps vertex data (keep_vertices)
+  int kept_made = 0, kept_released = 0;
+  uint64_t kept_bytes = 0;
+  uint32_t keep_vertices(ConstByteView v) override {
+    kept_bytes = v.size();
+    return static_cast<uint32_t>(100 + ++kept_made);
+  }
+  void release_vertices(uint32_t) override { ++kept_released; }
   bool wide = false;      // limits of a device like virgl's: blend state, lines, more constants
   AccelLimits wide_limits{256, 16, 14, 16, true, true};
   uint32_t vertex_floats(uint32_t v, uint32_t attr) const { return v * last_attributes * 4 + attr * 4; }
@@ -650,7 +662,9 @@ struct FakeCommands final : graphics::ICommandBuffer {
   }
   void begin_render_pass(const graphics::RenderPassBegin& p) override { pass = p; }
   void bind_pipeline(const graphics::IPipeline* p) override { pipeline = p; }
-  void bind_vertex_buffer(graphics::IBuffer*, uint64_t) override {}
+  graphics::IBuffer* vertex_buffer = nullptr;
+  uint64_t vertex_offset = 0;
+  void bind_vertex_buffer(graphics::IBuffer* b, uint64_t at) override { vertex_buffer = b, vertex_offset = at; }
   void bind_index_buffer(graphics::IBuffer*, graphics::IndexType, uint64_t) override {}
   void push_constants(const void*, uint32_t size) override { ++pushes; push_size = size; }
   int bound = 0;
@@ -680,6 +694,8 @@ struct FakeDevice final : graphics::IGraphicsDevice {
   int images = 0, modules = 0, pipelines = 0, submits = 0;
   FakeCommands commands;
   uint32_t features = 0;
+  bool in_place = false;
+  bool buffers_in_place() const override { return in_place; }
   graphics::DeviceInfo info() const override {
     graphics::DeviceInfo i{"fake gpu", graphics::DeviceKind::VirtualGpu, true};
     i.features = features;
@@ -767,6 +783,48 @@ static void test_device_accelerator() {
     CHECK(!acc.draw(target, prog, st, ConstByteView(vertices, 16), 3, ConstByteView()));
     CHECK(!acc.draw(target, prog, st, ConstByteView(vertices, sizeof vertices), 3, ConstByteView(constants, 8)));
     CHECK(!acc.draw(99, prog, st, ConstByteView(vertices, sizeof vertices), 3, ConstByteView()));
+
+    // Vertex data the device keeps: written once into a buffer of its own, and drawn from there (nothing copied for the draw); only on a device whose buffers
+    // are the memory the GPU reads.
+    {
+      CHECK(!acc.limits().kept_vertices && acc.keep_vertices(ConstByteView(vertices, sizeof vertices)) == 0);
+      dev.in_place = true;
+      CHECK(acc.limits().kept_vertices);
+      uint8_t marked[3 * 2 * 16];
+      for (uint64_t i = 0; i < sizeof marked; ++i) marked[i] = static_cast<uint8_t>(i + 1);
+      const uint32_t first = acc.keep_vertices(ConstByteView(marked, sizeof marked));
+      const uint32_t second = acc.keep_vertices(ConstByteView(vertices, sizeof vertices));
+      CHECK(first != 0 && second != 0 && first != second);
+      st.blend = false;
+      st.scissor = false;
+      CHECK(acc.draw(target, prog, st, ConstByteView(vertices, sizeof vertices), 3, ConstByteView()));
+      graphics::IBuffer* const batch = dev.commands.vertex_buffer;
+      st.kept_vertices = first;
+      CHECK(acc.draw(target, prog, st, ConstByteView(marked, sizeof marked), 3, ConstByteView()));
+      graphics::IBuffer* const kept = dev.commands.vertex_buffer;
+      CHECK(kept && kept != batch && dev.commands.vertex_offset == 0);
+      CHECK(static_cast<FakeBuffer*>(kept)->data[0] == 1 && static_cast<FakeBuffer*>(kept)->data[95] == 96);
+      st.kept_vertices = second;
+      CHECK(acc.draw(target, prog, st, ConstByteView(vertices, sizeof vertices), 3, ConstByteView()));
+      CHECK(dev.commands.vertex_buffer == kept && dev.commands.vertex_offset == 96);
+      // a number that is none (or bytes of another size) draws from the bytes given
+      st.kept_vertices = 77;
+      CHECK(acc.draw(target, prog, st, ConstByteView(vertices, sizeof vertices), 3, ConstByteView()));
+      CHECK(dev.commands.vertex_buffer == batch);
+      // given back, its room is the next one's
+      acc.release_vertices(first);
+      st.kept_vertices = first;
+      CHECK(acc.draw(target, prog, st, ConstByteView(marked, sizeof marked), 3, ConstByteView()));
+      CHECK(dev.commands.vertex_buffer == batch);
+      const uint32_t third = acc.keep_vertices(ConstByteView(vertices, sizeof vertices));
+      st.kept_vertices = third;
+      CHECK(third != 0 && acc.draw(target, prog, st, ConstByteView(vertices, sizeof vertices), 3, ConstByteView()));
+      CHECK(dev.commands.vertex_buffer == kept && dev.commands.vertex_offset == 0 && static_cast<FakeBuffer*>(kept)->data[0] == 0);
+      acc.release_vertices(second);
+      acc.release_vertices(third);
+      st.kept_vertices = 0;
+      dev.in_place = false;
+    }
 
     uint8_t px[8 * 4 * 4];
     CHECK(acc.read_color(target, ByteView(px, sizeof px)));
@@ -1516,6 +1574,37 @@ static void test_bound_fragment_outputs() {
   CHECK(a.live == 0);
 }
 
+// Vertices drawn again are the device's to keep: asked for once, named by the draws after, given back when the buffer's contents go or the context does.
+static void test_vertex_data_on_the_device() {
+  TestAllocator a;
+  FakeAccel fake;
+  fake.keeps = true;
+  set_accelerator(&fake);
+  {
+    GlContext gl(a, false, 64, 64, noaa());
+    Scene sc(gl);
+    sc.setup(kVs, kFs);
+    gl.clear_color(0, 0, 0, 1);
+    gl.clear(0x4000 | 0x100);
+    gl.draw_arrays(4, 0, 3, 1);      // (the first draw of them sends them)
+    CHECK(fake.draws == 1 && fake.kept_made == 0 && fake.last_state.kept_vertices == 0 && gl.hardware_stats().vertex_sends == 1);
+    gl.draw_arrays(4, 0, 3, 1);      // (drawn again: kept, and named)
+    CHECK(fake.draws == 2 && fake.kept_made == 1 && fake.kept_bytes == 3 * 2 * 16 && fake.last_state.kept_vertices == 101);
+    gl.draw_arrays(4, 0, 3, 1);
+    CHECK(fake.draws == 3 && fake.kept_made == 1 && fake.last_state.kept_vertices == 101 && gl.hardware_stats().vertex_sends == 1);
+    // other contents are another draw's
+    const float green = 0.5f;
+    gl.buffer_sub_data(0x8892, 12, ConstByteView(reinterpret_cast<const uint8_t*>(&green), 4));
+    gl.draw_arrays(4, 0, 3, 1);
+    CHECK(fake.draws == 4 && fake.last_state.kept_vertices == 0 && fake.kept_made == 1 && fake.kept_released == 0);
+    gl.draw_arrays(4, 0, 3, 1);
+    CHECK(fake.draws == 5 && fake.last_state.kept_vertices == 102 && fake.kept_made == 2);
+  }
+  CHECK(fake.kept_released == 2);      // (the context's end gives them back)
+  set_accelerator(nullptr);
+  CHECK(a.live == 0);
+}
+
 // A mask for each draw buffer (glColorMaski) sends a clear to the CPU only when a buffer being cleared has a channel masked off.
 static void test_clear_with_buffer_masks() {
   TestAllocator a;
@@ -2095,6 +2184,7 @@ int main() {
   test_vertex_data_kept();
   test_unused_uniforms_are_not_active();
   test_clear_with_buffer_masks();
+  test_vertex_data_on_the_device();
   test_fallbacks();
   test_wide_device_state();
   test_device_only_clear();

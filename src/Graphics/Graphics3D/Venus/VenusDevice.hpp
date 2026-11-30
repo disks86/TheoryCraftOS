@@ -99,6 +99,7 @@ class VenusDevice final : public IGraphicsDevice {
   uint32_t last_submit_failure() const override;   // (the line of VenusSubmit.cpp where the last submit that failed gave up; 0: none, or the host refused it)
   bool present(IImage* image) override;
   bool presents_alongside() const override { return present_cb_ != nullptr; }
+  bool buffers_in_place() const override { return true; }      // (host-coherent memory: VenusBuffer::unmap)
 
   // What this host's Vulkan device lacks for the device to behave as virgl does, beyond what info() shows (features it reports but would refuse, or approximate,
   // in some of their uses): bits of ParityGap, 0 when nothing. RenderNode's AUTO choice keeps virgl while any is set.

@@ -85,6 +85,7 @@ struct AccelLimits {
   uint8_t max_anisotropy = 1;
   // create_texture_levels: sampled textures of every kind with levels (and their formats: colour, float, blocks the device takes - takes_blocks)
   bool texture_levels = false;
+  bool kept_vertices = false;   // keep_vertices: vertex data the device holds, drawn again without being sent again (AccelState::kept_vertices)
 };
 
 // The kinds of device image (create_image). Rgba8 (Srgb: sRGB encoded) has 8-bit channels; Rgba16F and Rgba32F floats; Depth a float depth image. Pixels go in and out
@@ -128,6 +129,9 @@ struct AccelStages {
 };
 
 struct AccelState {
+  // AccelLimits::kept_vertices: the draw's vertex data is what keep_vertices() returned this for (the same bytes as the `vertices` given, which a device that
+  // no longer has it draws from instead). 0: none.
+  uint32_t kept_vertices = 0;
   // Window coordinates as in GL: origin at the bottom left, rows counted from there (the device image is stored the same way, see GlAccel.cpp).
   float vp_x = 0, vp_y = 0, vp_w = 0, vp_h = 0;
   float depth_near = 0, depth_far = 1;
@@ -226,6 +230,13 @@ class IAccelerator {
   virtual void destroy_target(uint32_t target) = 0;
   // Clears color (to rgba) and/or depth (to `depth`).
   virtual bool clear(uint32_t target, bool color, const float rgba[4], bool depth, float depth_value) = 0;
+  // AccelLimits::kept_vertices: the device's own copy of a draw's vertex data (the bytes draw() takes as `vertices`), for the draws of the same vertices that
+  // follow - they name it in AccelState::kept_vertices, and nothing is copied or sent for them. 0: no room for it (the draws send their bytes as before).
+  virtual uint32_t keep_vertices(ConstByteView vertices) {
+    (void)vertices;
+    return 0;
+  }
+  virtual void release_vertices(uint32_t kept) { (void)kept; }
   // Draws `vertex_count` vertices (a list of AccelState::topology: triangles by default) of `attributes` float4 each from `vertices`, with `constants` (a multiple of 16 bytes: the CONST rows).
   virtual bool draw(uint32_t target, uint32_t program, const AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) = 0;
   // Copies the color image to `rgba` (width * height * 4 bytes: R, G, B, A of each pixel), the rows in the order the GL window has them - the bottom row first.

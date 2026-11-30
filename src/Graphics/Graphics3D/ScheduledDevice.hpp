@@ -70,6 +70,7 @@ class ScheduledDevice final : public IGraphicsDevice, private gpusched::IDeferre
     return inner_.present(image);
   }
   bool presents_alongside() const override { return inner_.presents_alongside(); }
+  bool buffers_in_place() const override { return inner_.buffers_in_place(); }
   gpusched::IScheduler* scheduler() override { return &scheduler_; }
   gpusched::IHardwareQueues* hardware_queues() override { return inner_.hardware_queues(); }
 

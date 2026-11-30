@@ -22,6 +22,7 @@
 // A device that cannot take TGSI shaders (the VMware SVGA3D device wants Direct3D bytecode, the Raspberry Pi's V3D has fixed QPU programs) refuses every program,
 // and the contexts then draw on the CPU: the choice is made per draw by whether the device accepted the shaders, never by a list of device names.
 #pragma once
+#include "Utility/RangeAllocator.hpp"
 #include "Allocators/IAllocator.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Graphics/Graphics3D/IGraphicsDevice.hpp"
@@ -53,6 +54,8 @@ class WebGlAccelerator final : public webgl::IAccelerator {
   void destroy_target(uint32_t target) override;
   bool clear(uint32_t target, bool color, const float rgba[4], bool depth, float depth_value) override;
   bool draw(uint32_t target, uint32_t program, const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) override;
+  uint32_t keep_vertices(ConstByteView vertices) override;
+  void release_vertices(uint32_t kept) override;
   bool read_color(uint32_t target, ByteView rgba) override;
   bool write_color(uint32_t target, ConstByteView rgba) override;
   bool write_depth(uint32_t target, ConstByteView depth) override;
@@ -164,6 +167,20 @@ class WebGlAccelerator final : public webgl::IAccelerator {
   // before with what the buffer holds, and laying out this one's vertices need not wait for that.
   ByteBuffer batch_vertices_;
   bool upload_batch(uint64_t used);
+  // Kept vertex data (keep_vertices): ranges of a few large vertex buffers, written once and drawn from as often as the draw comes again. On a device whose
+  // buffers are the memory the GPU reads (IGraphicsDevice::buffers_in_place) only: a write of one range then leaves the draws of the others alone.
+  static constexpr uint64_t kKeptSlabBytes = 16ull * 1024 * 1024;
+  static constexpr uint32_t kKeptSlabs = 12, kKeptRanges = 1024;
+  struct KeptSlab {
+    IBuffer* buffer = nullptr;
+    RangeAllocator<kKeptRanges> ranges;
+  };
+  struct Kept {
+    KeptSlab* slab = nullptr;      // (null: a free slot)
+    uint64_t at = 0, size = 0;
+  };
+  List<UniquePointer<KeptSlab>> kept_slabs_;
+  List<Kept> kept_;      // (keep_vertices' number - 1)
 };
 
 }  // namespace graphics

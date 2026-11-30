@@ -973,6 +973,7 @@ bool GlContext::hw_texture(const TgsiSampler& ts, uint32_t unit, uint32_t* handl
 }
 
 void GlContext::hw_drop() {
+  hw_vertex_release();
   if (hw_owner_) hw_textures_.release(*hw_owner_);
   if (hw_owner_ && hw_target_) hw_owner_->destroy_target(hw_target_);
   hw_owner_ = nullptr;
@@ -1324,8 +1325,20 @@ void GlContext::hw_vertex_stamp(HwVertexEntry& e, const uint64_t stamps[2]) {
   e.stamped = hw_vertex_by_stamps_.put(stamps[0], &e);      // (no memory: found by its bytes alone)
 }
 
-// Before an entry goes: nothing looks it up any more.
+// The device's copies of the kept vertex data are given back (the entries stay: the next accelerator is asked for its own).
+void GlContext::hw_vertex_release() {
+  for (const UniquePointer<HwVertexEntry>& e : hw_vertex_cache_) {
+    if (e->device && hw_vertex_owner_) hw_vertex_owner_->release_vertices(e->device);
+    e->device = 0;
+    e->device_asked = false;
+  }
+  hw_vertex_owner_ = nullptr;
+}
+
+// Before an entry goes: nothing looks it up any more, and the device's copy of it is given back.
 void GlContext::hw_vertex_forget(HwVertexEntry& e) {
+  if (e.device && hw_vertex_owner_) hw_vertex_owner_->release_vertices(e.device);
+  e.device = 0;
   if (e.stamped) {
     HwVertexEntry** at = hw_vertex_by_stamps_.find(e.stamps[0]);
     if (at && *at == &e) hw_vertex_by_stamps_.remove(e.stamps[0]);
@@ -1556,7 +1569,8 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   // the layout says so.
   uint64_t layout_state = 0, layout_data[2] = {0, 0}, layout_stamps[2] = {0, 0};
   bool layout_known = false, stamps_known = false;
-  const HwVertexEntry* kept = nullptr;
+  HwVertexEntry* kept = nullptr;
+  uint32_t kept_device = 0;      // (the device's copy of the vertex data, when it has one)
   if (count > 0) {
     const uint32_t index_bytes = index_type == 0x1401 ? 1u : (index_type == 0x1403 ? 2u : 4u);
     // what shapes the layout, and the stamps of the buffers it reads
@@ -1665,6 +1679,18 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     drawn_vertices = kept->vertices;
     vertex_data = kept->bytes.view();
     ++hw_stats_.vertex_reuses;
+    // Vertices drawn again: the device keeps them from here on, and the draws of them send nothing.
+    if (limits.kept_vertices) {
+      if (hw_vertex_owner_ != acc) {
+        hw_vertex_release();
+        hw_vertex_owner_ = acc;
+      }
+      if (!kept->device && !kept->device_asked) {
+        kept->device = acc->keep_vertices(kept->bytes.view());
+        kept->device_asked = true;
+      }
+      kept_device = kept->device;
+    }
   } else {
   if (p.has_extra()) {
     // The draw's primitives as the first stage after the vertex shader takes them: patches for tessellation, the geometry shader's input primitive (lists of the
@@ -1991,6 +2017,8 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     st.op_alpha = st.targets[0].op_alpha;
     st.color_mask = st.targets[0].color_mask;
   }
+  st.kept_vertices = kept_device;
+  if (!kept_device) ++hw_stats_.vertex_sends;
   if (fbo) {
     // (a draw that samples one of its own images is the CPU's: the device refuses it, and nothing is drawn)
     for (uint32_t k = 0; k < st.texture_count; ++k) {

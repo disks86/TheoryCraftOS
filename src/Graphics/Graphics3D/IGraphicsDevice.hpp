@@ -1583,6 +1583,8 @@ class IGraphicsDevice {
   // GPU - so a wrapper that lets one caller at a time into the device (ScheduledDevice) lets present() through without making the others wait for a frame to
   // reach the display.
   virtual bool presents_alongside() const { return false; }
+  // IBuffer::map() is the memory the GPU reads: unmap() sends nothing, and bytes written to one part of a buffer leave a submit that reads another part alone.
+  virtual bool buffers_in_place() const { return false; }
 
   // --- GPU scheduling (docs/GpuScheduling.md).
   // The scheduler in front of this device, when it has one (ScheduledDevice): whoever queues work for the device on behalf of others (the Direct3D layer) shares the

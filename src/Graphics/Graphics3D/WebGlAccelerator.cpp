@@ -25,7 +25,7 @@
 namespace graphics {
 
 WebGlAccelerator::WebGlAccelerator(IGraphicsDevice& device, allocators::IAllocator& allocator)
-    : blanks_(allocator), device_(device), allocator_(allocator), programs_(allocator), targets_(allocator), textures_(allocator), batch_vertices_(allocator) {}
+    : blanks_(allocator), device_(device), allocator_(allocator), programs_(allocator), targets_(allocator), textures_(allocator), batch_vertices_(allocator), kept_slabs_(allocator), kept_(allocator) {}
 
 WebGlAccelerator::~WebGlAccelerator() {
   (void)flush_pending();      // (the draws not yet sent go before what they use)
@@ -41,6 +41,8 @@ WebGlAccelerator::~WebGlAccelerator() {
   }
   if (commands_) device_.destroy_command_buffer(commands_);
   if (vertex_buffer_) device_.destroy_buffer(vertex_buffer_);
+  for (const UniquePointer<KeptSlab>& slab : kept_slabs_)
+    if (slab->buffer) device_.destroy_buffer(slab->buffer);
 }
 
 void WebGlAccelerator::destroy_program_locked(Program& p) {
@@ -63,6 +65,7 @@ webgl::AccelLimits WebGlAccelerator::limits() const {
   const uint32_t most = info.limits.shader_constant_bytes > info.max_push_constant_bytes ? info.limits.shader_constant_bytes : info.max_push_constant_bytes;
   const uint32_t rows = (most < kMaxShaderConstantBytes ? most : kMaxShaderConstantBytes) / 16;
   l.const_rows = rows < 8 ? 8 : rows;
+  l.kept_vertices = device_.buffers_in_place();
   l.attributes = info.limits.vertex_attributes < kMaxVertexAttributes ? info.limits.vertex_attributes : kMaxVertexAttributes;
   l.varyings = info.limits.varyings < kMaxVaryings ? info.limits.varyings : kMaxVaryings;
   const uint32_t units = info.limits.texture_units < kMaxTextureUnits ? info.limits.texture_units : kMaxTextureUnits;
@@ -621,6 +624,69 @@ bool WebGlAccelerator::upload_batch(uint64_t used) {
   return true;
 }
 
+uint32_t WebGlAccelerator::keep_vertices(ConstByteView vertices) {
+  kernel::ScopedMutex guard(lock_);
+  if (!device_.buffers_in_place() || vertices.empty() || vertices.size() > kKeptSlabBytes) return 0;
+  // room in a buffer there is, or in a new one
+  KeptSlab* slab = nullptr;
+  uint64_t at = 0;
+  for (const UniquePointer<KeptSlab>& s : kept_slabs_) {
+    const Optional<uint64_t> got = s->ranges.allocate(vertices.size(), 16);
+    if (!got) continue;
+    slab = s.get();
+    at = *got;
+    break;
+  }
+  if (!slab) {
+    if (kept_slabs_.count() >= kKeptSlabs) return 0;
+    UniquePointer<KeptSlab> made = UniquePointer<KeptSlab>::make(allocator_);
+    if (!made || !made->ranges.reset(0, kKeptSlabBytes)) return 0;
+    made->buffer = device_.create_buffer(kKeptSlabBytes, kBufferVertex);
+    if (!made->buffer) return 0;
+    const Optional<uint64_t> got = made->ranges.allocate(vertices.size(), 16);
+    KeptSlab* raw = made.get();
+    if (!got || !kept_slabs_.push_back(util::move(made))) {
+      device_.destroy_buffer(raw->buffer);
+      return 0;
+    }
+    slab = raw;
+    at = *got;
+  }
+  // (the range is no draw's: a draw recorded from what it held before was submitted when that was released, and map() waits for it)
+  ByteView region;
+  if (!slab->buffer->map().try_subview(at, vertices.size(), &region)) {
+    slab->buffer->unmap();
+    (void)slab->ranges.release(at);
+    return 0;
+  }
+  region.copy_from(vertices);
+  slab->buffer->unmap_range(at, vertices.size());
+  Kept entry;
+  entry.slab = slab;
+  entry.at = at;
+  entry.size = vertices.size();
+  for (uint64_t i = 0; i < kept_.count(); ++i)
+    if (!kept_[i].slab) {
+      kept_[i] = entry;
+      return static_cast<uint32_t>(i + 1);
+    }
+  if (kept_.count() >= 0xFFFFFFFEull || !kept_.push_back(entry)) {
+    (void)slab->ranges.release(at);
+    return 0;
+  }
+  return static_cast<uint32_t>(kept_.count());
+}
+
+void WebGlAccelerator::release_vertices(uint32_t kept) {
+  kernel::ScopedMutex guard(lock_);
+  if (kept == 0 || kept > kept_.count() || !kept_[kept - 1].slab) return;
+  // (draws recorded from it go to the device first: the range may be written again once it is free)
+  (void)flush_pending();
+  Kept& entry = kept_[kept - 1];
+  (void)entry.slab->ranges.release(entry.at);
+  entry = Kept();
+}
+
 bool WebGlAccelerator::flush_pending() {
   if (!pending_) return true;
   pending_ = false;
@@ -652,6 +718,14 @@ bool WebGlAccelerator::run_pass_on(const RenderPassBegin& pass, uint32_t width, 
   IPipeline* pipeline = nullptr;
   uint64_t per_vertex_bytes = vertices.size();      // (the per-instance values follow the vertices: AccelState::instanced)
   uint64_t vertex_at = 0;      // (where the draw's vertex data is in vertex_buffer_)
+  IBuffer* vertex_source = nullptr;      // (the buffer the draw's vertex data is in: vertex_buffer_, or the one that keeps it - keep_vertices)
+  if (program && state->kept_vertices && state->kept_vertices <= kept_.count()) {
+    const Kept& entry = kept_[state->kept_vertices - 1];
+    if (entry.slab && entry.size == vertices.size()) {
+      vertex_source = entry.slab->buffer;
+      vertex_at = entry.at;
+    }
+  }
   if (program) {
     pipeline = pipeline_for(*program, *state, color_count);
     if (!pipeline) return failed("the device refused the pipeline");
@@ -670,6 +744,7 @@ bool WebGlAccelerator::run_pass_on(const RenderPassBegin& pass, uint32_t width, 
       if (instance_bytes > vertices.size()) return failed("instances past the vertices");
       per_vertex_bytes = vertices.size() - instance_bytes;
     }
+    if (!vertex_source) {
     // The vertex data goes after the batch's (16-byte aligned); a buffer too small for it ends the batch, and grows when the draw alone does not fit.
     vertex_at = (vertex_used_ + 15) & ~uint64_t{15};
     if (!vertex_buffer_ || vertex_at > vertex_capacity_ || vertices.size() > vertex_capacity_ - vertex_at) {
@@ -693,6 +768,8 @@ bool WebGlAccelerator::run_pass_on(const RenderPassBegin& pass, uint32_t width, 
     if (!batch_vertices_.writable_view().try_subview(vertex_at, vertices.size(), &region)) return failed("a batch's vertices past their buffer");
     region.copy_from(vertices);
     vertex_used_ = end;
+    vertex_source = vertex_buffer_;
+    }
   }
   if (!pending_) {
     commands_->begin();
@@ -704,8 +781,8 @@ bool WebGlAccelerator::run_pass_on(const RenderPassBegin& pass, uint32_t width, 
   }
   if (program) {
     commands_->bind_pipeline(pipeline);
-    commands_->bind_vertex_buffer(vertex_buffer_, vertex_at);
-    if (state->instanced) commands_->bind_vertex_buffer_slot(1, vertex_buffer_, vertex_at + per_vertex_bytes);
+    commands_->bind_vertex_buffer(vertex_source, vertex_at);
+    if (state->instanced) commands_->bind_vertex_buffer_slot(1, vertex_source, vertex_at + per_vertex_bytes);
     for (uint32_t i = 0; i < program->textures; ++i) {
       const webgl::AccelSampler& as = state->samplers[i];
       SamplerDesc sampler;
