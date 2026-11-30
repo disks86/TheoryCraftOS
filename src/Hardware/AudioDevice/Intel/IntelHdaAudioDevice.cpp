@@ -28,6 +28,8 @@ constexpr uint32_t kPciCommand = 0x04;
 
 // Controller registers.
 constexpr uint32_t kGcap = 0x00, kGctl = 0x08, kStatests = 0x0E, kIntctl = 0x20;
+constexpr uint32_t kDpLower = 0x70, kDpUpper = 0x74, kDpEnable = 1;      // the DMA position buffer
+constexpr uint32_t kPositionWords = 64;      // (two words for each of the 30 streams a controller may have, rounded up)
 constexpr uint32_t kCorbLower = 0x40, kCorbUpper = 0x44, kCorbWrite = 0x48, kCorbRead = 0x4A, kCorbControl = 0x4C,
                    kCorbSize = 0x4E;
 constexpr uint32_t kRirbLower = 0x50, kRirbUpper = 0x54, kRirbWrite = 0x58, kRirbCount = 0x5A, kRirbControl = 0x5C,
@@ -148,6 +150,23 @@ bool IntelHdaAudioDevice::start_command_rings() {
   write32(kCorbUpper, static_cast<uint32_t>(corb_address >> 32));
   write32(kRirbLower, static_cast<uint32_t>(rirb_address));
   write32(kRirbUpper, static_cast<uint32_t>(rirb_address >> 32));
+
+  // The DMA position buffer: the controller writes the streams' positions there from now on (a controller without it ignores the registers; refresh() finds
+  // out which by comparing). Without memory for it the positions are read from the registers.
+  if (positions_.empty()) positions_ = allocate_dma_view<uint32_t>(allocator_, kPositionWords, 128);
+  if (!positions_.empty() && !dma_reachable(reinterpret_cast<uint64_t>(positions_.data()), positions_.size() * 4)) release_view(allocator_, positions_);
+  if (!positions_.empty()) {
+    positions_.fill(0);
+    const uint64_t positions_address = reinterpret_cast<uint64_t>(positions_.data());
+    write32(kDpUpper, static_cast<uint32_t>(positions_address >> 32));
+    write32(kDpLower, static_cast<uint32_t>(positions_address) | kDpEnable);
+  }
+  {
+    kernel::ScopedMutex guard(mutex_);      // (refresh() keeps these, under the same lock: a resume runs beside the callers that ask for the position)
+    position_agreed_ = position_disagreed_ = 0;
+    position_buffer_trusted_ = false;      // (a controller just reset: its buffer is to be believed anew)
+    position_read_us_ = position_checked_us_ = 0;
+  }
 
   // Reset the read pointer of the CORB (set the bit, see it stick, clear it, see that stick) and the write pointer of the RIRB.
   write16(kCorbRead, kPointerReset);
@@ -511,6 +530,7 @@ bool IntelHdaAudioDevice::initialize() {
   }
   write32(kIntctl, 0);  // polled
   running_ = true;
+  position_read_us_ = 0;
   apply_volume();
   capture_.start();  // the input is optional
   return true;
@@ -540,6 +560,7 @@ void IntelHdaAudioDevice::shutdown() {
   release_view(allocator_, descriptors_);
   release_view(allocator_, corb_);
   release_view(allocator_, rirb_);
+  release_view(allocator_, positions_);
   if (owns_device_) {
     owns_device_ = false;
     reattach_firmware_drivers(st_, device_.address);
@@ -564,7 +585,46 @@ uint32_t IntelHdaAudioDevice::hardware_position() { return read32(stream_ + kSdP
 // --- Runtime power
 
 void IntelHdaAudioDevice::refresh() {
-  if (running_ && hardware_usable()) ring_.advance(hardware_position());   // (suspended: nothing plays, the ring is empty)
+  if (!running_ || !hardware_usable()) {      // (suspended: nothing plays, the ring is empty)
+    position_read_us_ = 0;
+    return;
+  }
+  const uint64_t now = hardware::uptime_us();
+  if (position_read_us_ == 0 || now == 0 || now - position_read_us_ >= kPositionAgeUs) {
+    const bool buffer = !positions_.empty() && !position_buffer_refused_ && now != 0;
+    if (buffer && position_buffer_trusted_ && position_checked_us_ != 0 && now - position_checked_us_ < kPositionCheckUs) {
+      position_ = buffer_position();
+    } else {
+      position_ = hardware_position();
+      if (buffer) {
+        // (how far the register is from the buffer, either way round the ring)
+        const uint32_t ahead = (position_ + kRingBytes - buffer_position()) % kRingBytes;
+        const bool agree = ahead <= kPositionSlackBytes || kRingBytes - ahead <= kPositionSlackBytes;
+        position_checked_us_ = now;
+        if (agree) {
+          position_disagreed_ = 0;
+          // (a buffer of zeros agrees with a stream that has not moved: only positions past the slack say that the controller writes it)
+          if (!position_buffer_trusted_ && position_ > kPositionSlackBytes && ++position_agreed_ >= kPositionAgreements) position_buffer_trusted_ = true;
+        } else {
+          position_agreed_ = 0;
+          if (++position_disagreed_ >= kPositionAgreements) {
+            position_buffer_refused_ = true;
+            position_buffer_trusted_ = false;
+          }
+        }
+      }
+    }
+    position_read_us_ = now;
+  }
+  ring_.advance(position_);
+}
+
+// The output stream's position as the controller last wrote it into the position buffer (its first word of the stream's two). The controller writes the word
+// while this reads it: an aligned 32-bit load is whole either way.
+uint32_t IntelHdaAudioDevice::buffer_position() const {
+  const uint64_t index = uint64_t{(stream_ - 0x80) / 0x20} * 2;      // (the descriptors start at 0x80, 0x20 apart: those of the input streams first)
+  if (index >= positions_.size()) return 0;
+  return __atomic_load_n(&positions_[index], __ATOMIC_RELAXED) % kRingBytes;
 }
 
 uint32_t IntelHdaAudioDevice::write(ConstByteView pcm) {
@@ -684,6 +744,7 @@ bool IntelHdaAudioDevice::resume_locked() {
     {
       kernel::ScopedMutex guard(mutex_);
       ring_.reset(0);   // (empty when it was suspended; the stream starts at the beginning again)
+      position_read_us_ = 0;
     }
     if (!run_stream(stream_, descriptors_, ring_.address(), kStreamTag)) failed = "could not start the output stream after the resume";
   }

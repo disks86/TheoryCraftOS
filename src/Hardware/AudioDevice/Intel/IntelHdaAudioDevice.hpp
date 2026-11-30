@@ -206,6 +206,24 @@ class IntelHdaAudioDevice final : public RingAudioDevice {
   void set_hardware_usable(bool usable) { __atomic_store_n(&hw_suspended_, !usable, __ATOMIC_RELEASE); }   // (mutex_ held)
   void set_power_state(PowerState s) { __atomic_store_n(&power_state_, static_cast<uint8_t>(s), __ATOMIC_RELEASE); }
   void refresh() override;
+  // The stream's position as last read, and when: a read of the register leaves the guest under a hypervisor (and is a bus access on hardware), and the mixer
+  // asks several times each time it runs - within kPositionAgeUs the last answer stands (at most that much of the ring is taken for still unplayed). 0 for the
+  // time: read anew (a start or a resume of the stream, or a clock that does not run).
+  static constexpr uint64_t kPositionAgeUs = 1000;
+  uint64_t position_read_us_ = 0;
+  uint32_t position_ = 0;
+  // The DMA position buffer (DPLBASE / DPUBASE): memory the controller writes each stream's position into, read without touching a register. Not every
+  // controller keeps it (some never write it, some write it late), so it is taken only once it has agreed with the register kPositionAgreements times running,
+  // and checked against the register every kPositionCheckUs from then on - kPositionAgreements disagreements running and the register is read as before, for
+  // good. Two words a stream, input streams first; empty when there was no memory for it.
+  static constexpr uint32_t kPositionAgreements = 3;
+  static constexpr uint64_t kPositionCheckUs = 100000;
+  static constexpr uint32_t kPositionSlackBytes = 3840;      // (20 ms of the stream: the two are written a moment apart)
+  ArrayView<uint32_t> positions_;
+  uint32_t position_agreed_ = 0, position_disagreed_ = 0;
+  bool position_buffer_trusted_ = false, position_buffer_refused_ = false;
+  uint64_t position_checked_us_ = 0;
+  uint32_t buffer_position() const;
   bool start_command_rings();
   bool verb(uint8_t nid, uint32_t command, uint32_t* response);
   bool get_parameter(uint8_t nid, uint8_t parameter, uint32_t* response);

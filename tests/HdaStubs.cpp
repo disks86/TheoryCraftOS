@@ -25,6 +25,9 @@
 
 namespace hardware {
 void delay_us(uint64_t) {}
+// (the clock stands at 0 unless a test moves it: the driver then reads the stream's position every time it is asked)
+uint64_t g_hda_uptime_us = 0;
+uint64_t uptime_us() { return g_hda_uptime_us; }
 bool detach_firmware_drivers(efi::SystemTable*, PciAddress) { return true; }
 bool reattach_firmware_drivers(efi::SystemTable*, PciAddress) { return true; }
 }  // namespace hardware

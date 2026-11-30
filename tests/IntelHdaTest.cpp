@@ -31,6 +31,10 @@
 
 using namespace hardware;
 
+namespace hardware {
+extern uint64_t g_hda_uptime_us;      // (tests/HdaStubs.cpp: the clock the driver reads)
+}
+
 static int g_failed = 0;
 #define CHECK(...) do { if (!(__VA_ARGS__)) { printf("FAILED line %d: %s\n", __LINE__, #__VA_ARGS__); ++g_failed; } } while (0)
 
@@ -129,6 +133,57 @@ static void test_pin_choice() {
   CHECK(!dev2.initialize());
 }
 
+// The DMA position buffer: taken for the stream's position once it has agreed with the register three times running (the register is then read only now and
+// again, to check it), and given up for good when it stops agreeing - a controller that does not write it never gets that far.
+static void test_position_buffer() {
+  TestAllocator alloc;
+  FakeHda hda;
+  IntelHdaAudioDevice dev(hda, alloc);
+  CHECK(dev.initialize());
+  const uint64_t at = (uint64_t{hda.load(0x74, 4)} << 32) | (hda.load(0x70, 4) & ~1u);
+  CHECK((hda.load(0x70, 4) & 1) == 1 && at != 0 && (at % 128) == 0);
+  // (the test's controller has no input streams: the output stream's position is the buffer's first word)
+  const auto controller_writes = [&](uint32_t position) { memcpy(reinterpret_cast<void*>(at), &position, 4); };
+  std::vector<uint8_t> pcm(8192, 1);
+  hardware::g_hda_uptime_us = 1000000;
+  hda.store(0x84, 4, 4096);
+  controller_writes(4096);
+  CHECK(dev.write(ConstByteView(pcm.data(), 4096)) == 4096);      // (ring: written to 8192 of the round, played to 4096 once the position is read)
+  uint32_t queued = dev.queued_bytes();
+  for (uint32_t step = 1; step <= 2; ++step) {      // two more agreements
+    hardware::g_hda_uptime_us += 1000;
+    hda.store(0x84, 4, 4096 + step * 256);
+    controller_writes(4096 + step * 256);
+    CHECK(dev.queued_bytes() == queued - step * 256);
+  }
+  // believed now: the buffer says where the stream is, whatever the register holds
+  hardware::g_hda_uptime_us += 1000;
+  controller_writes(4096 + 1024);
+  CHECK(dev.queued_bytes() == queued - 1024);
+  // ... until the next check, a tenth of a second on, which reads the register
+  hardware::g_hda_uptime_us += 100000;
+  hda.store(0x84, 4, 4096 + 2048);
+  controller_writes(4096 + 2048);
+  CHECK(dev.queued_bytes() == queued - 2048);
+  // a buffer the controller stopped writing: three checks that disagree, and the register is the position from then on
+  uint32_t position = 4096 + 2048;
+  for (uint32_t check = 0; check < 3; ++check) {
+    CHECK(dev.write(ConstByteView(pcm.data(), 8192)) == 8192);
+    hardware::g_hda_uptime_us += 100000;
+    position += 8192;
+    hda.store(0x84, 4, position % 65536);
+    (void)dev.queued_bytes();
+  }
+  CHECK(dev.write(ConstByteView(pcm.data(), 2048)) == 2048);
+  queued = dev.queued_bytes();
+  hardware::g_hda_uptime_us += 1000;
+  hda.store(0x84, 4, (position + 512) % 65536);
+  controller_writes(4096);      // (ignored)
+  CHECK(dev.queued_bytes() == queued - 512);
+  hardware::g_hda_uptime_us = 0;
+  dev.shutdown();
+}
+
 static void test_analog_preferred() {
   TestAllocator alloc;
   FakeHda hda;
@@ -170,6 +225,24 @@ static void test_stream_and_playback() {
   CHECK(dev.queued_bytes() == 2048);
   hda.store(0x84, 4, 4096);
   CHECK(dev.queued_bytes() == 0 && dev.statistics().frames_played == 1024);
+  // with a running clock the position is read once for the questions of one moment, and again a millisecond later
+  {
+    hardware::g_hda_uptime_us = 5000000;
+    CHECK(dev.write(ConstByteView(pcm.data(), 1024)) == 1024 && dev.queued_bytes() == 1024);
+    hda.store(0x84, 4, 4096 + 512);
+    CHECK(dev.queued_bytes() == 1024);      // (asked in the same moment: the answer of then)
+    hardware::g_hda_uptime_us += 999;
+    CHECK(dev.queued_bytes() == 1024);
+    hardware::g_hda_uptime_us += 1;
+    CHECK(dev.queued_bytes() == 512);
+    hda.store(0x84, 4, 4096 + 1024);
+    hardware::g_hda_uptime_us += 1000;
+    CHECK(dev.queued_bytes() == 0);
+    hda.store(0x84, 4, 4096);
+    hardware::g_hda_uptime_us = 0;      // (the clock stands again: every question reads)
+    hda.store(0x84, 4, 4096 + 1024);
+    CHECK(dev.queued_bytes() == 0);
+  }
   hda.store(0x84, 4, 0);        // the buffer wraps (65536 bytes): played to the end and round again
   CHECK(dev.write(ConstByteView(pcm.data(), 1024)) == 1024);
   // the digital output keeps its state while playing
@@ -253,6 +326,7 @@ static void test_failures() {
 int main() {
   test_digital_pin_without_display();
   test_pin_choice();
+  test_position_buffer();
   test_analog_preferred();
   test_stream_and_playback();
   test_retarget();
