@@ -29,6 +29,8 @@
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
+#include "Graphics/Graphics3D/ShownPicture.hpp"
+#include "Utility/SharedPointer.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/ArrayView.hpp"
 #include "Utility/StringView.hpp"
@@ -237,6 +239,13 @@ class IAccelerator {
     return 0;
   }
   virtual void release_vertices(uint32_t kept) { (void)kept; }
+  // The colour of a target as it is now, copied on the device into a picture for showing (graphics::ShownPicture: a window's frame, which the desktop draws
+  // from the device). `into`: the picture of the frame before, copied into again when it is this device's and of the target's size; otherwise a new one is
+  // made. Empty: the device cannot (the caller reads the colour back and shows that).
+  virtual SharedPointer<graphics::ShownPicture> show_target(uint32_t target, const SharedPointer<graphics::ShownPicture>& into) {
+    (void)target, (void)into;
+    return SharedPointer<graphics::ShownPicture>();
+  }
   // Draws `vertex_count` vertices (a list of AccelState::topology: triangles by default) of `attributes` float4 each from `vertices`, with `constants` (a multiple of 16 bytes: the CONST rows).
   virtual bool draw(uint32_t target, uint32_t program, const AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) = 0;
   // Copies the color image to `rgba` (width * height * 4 bytes: R, G, B, A of each pixel), the rows in the order the GL window has them - the bottom row first.

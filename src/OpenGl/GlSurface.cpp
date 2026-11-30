@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "Utility/AllocatedView.hpp"
 #include "OpenGl/GlSurface.hpp"
 
 namespace opengl {
@@ -43,6 +44,7 @@ bool GlSurface::allocate(uint32_t width, uint32_t height) {
   config_.width = width;
   config_.height = height;
   ++generation_;
+  drop_shown();
   return true;
 }
 
@@ -53,11 +55,36 @@ bool GlSurface::resize(uint32_t width, uint32_t height) {
   return allocate(width, height);
 }
 
+void GlSurface::sync_front() {
+  if (!front_stale_) return;
+  front_stale_ = false;
+  webgl::Image& f = front();
+  const uint64_t pixels = uint64_t{f.w} * f.h;
+  if (!shown_ || shown_->width != f.w || shown_->height != f.h || f.px.size() != pixels * 4 || pixels == 0) return;
+  ArrayView<uint32_t> scratch = allocate_view<uint32_t>(a_, pixels);
+  if (scratch.empty()) return;
+  if (shown_->image->read_pixels(scratch)) {
+    // (0xAARRGGBB, the picture's rows as the image has them: R, G, B, A bytes in the same rows - what GlContext::hw_sync leaves in a drawing buffer)
+    ByteView out = f.px.writable_view();
+    const bool opaque = shown_->opaque;
+    for (uint64_t i = 0; i < pixels; ++i) {
+      const uint32_t v = scratch[i];
+      out[i * 4] = static_cast<uint8_t>(v >> 16);
+      out[i * 4 + 1] = static_cast<uint8_t>(v >> 8);
+      out[i * 4 + 2] = static_cast<uint8_t>(v);
+      out[i * 4 + 3] = opaque ? uint8_t{255} : static_cast<uint8_t>(v >> 24);
+    }
+    f.touched();
+  }
+  release_view(a_, scratch);
+}
+
 void GlSurface::swap() {
   if (config_.double_buffered) {
     front_ = 1 - front_;
     ++generation_;
     ++swaps_;
+    front_stale_ = false;      // (the front is the buffer just drawn; set_front_shown says when that one's frame is on the device too)
   }
 }
 

@@ -196,16 +196,50 @@ void GlService::sync_hardware(Process& p, GlSurface* surface) {
     if (c && c->api && c->api->surface() == surface) c->api->sync_hardware();
 }
 
-GlStatus GlService::swap(uint64_t pid, uint64_t window, uint32_t width, uint32_t height, bool do_swap, PresentFunction present, void* present_context) {
+// The frame the one context drawing to `surface` has on the device, as a picture to show; empty when there are several, or it is not there.
+SharedPointer<graphics::ShownPicture> GlService::show_hardware(Process& p, GlSurface* surface) {
+  GlApi* only = nullptr;
+  for (const UniquePointer<Context>& c : p.contexts) {
+    if (!c || !c->api || c->api->surface() != surface) continue;
+    if (only) return SharedPointer<graphics::ShownPicture>();
+    only = c->api.get();
+  }
+  return only ? only->show_hardware(surface->shown()) : SharedPointer<graphics::ShownPicture>();
+}
+
+GlStatus GlService::swap(uint64_t pid, uint64_t window, uint32_t width, uint32_t height, bool do_swap, PresentFunction present, void* present_context,
+                         PresentPictureFunction present_picture) {
   SharedPointer<Process> p = process(pid, false);
   if (!p) return GlStatus::InvalidHandle;
   ByteBuffer rows(a_);
   uint32_t w = 0, h = 0;
+  // The front buffer's pixels for `present`: top row first (GL keeps the bottom row first).
+  const auto front_rows = [&](GlSurface& surface) {
+    surface.sync_front();
+    const webgl::Image& front = surface.front();
+    if (!present || !front.defined()) return true;
+    const uint64_t row = uint64_t{front.w} * 4;
+    rows.clear();
+    if (!rows.put_zeros(row * front.h)) return false;
+    ByteView dst = rows.writable_view();
+    const ConstByteView src = front.px.view();
+    for (uint32_t y = 0; y < front.h; ++y) dst.subview(uint64_t{y} * row, row).copy_from(src.subview(uint64_t{front.h - 1 - y} * row, row));
+    w = front.w;
+    h = front.h;
+    return true;
+  };
+  // A changed window size takes effect from the next frame (the contexts drawing to it see the new images when they next run).
+  const auto resized = [&](GlSurface& surface) {
+    if (width && height && (width != surface.width() || height != surface.height())) surface.resize(width, height);
+  };
+  SharedPointer<graphics::ShownPicture> picture;
   {
     kernel::ScopedMutex g(p->lock);
     Surface* s = p->surface(window);
     if (!s) return GlStatus::InvalidHandle;
-    sync_hardware(*p, s->surface.get());
+    // The frame stays on the device when the window can show it from there; else it comes into the surface's images (before they are shown or swapped).
+    if (do_swap && present_picture && s->surface->double_buffered()) picture = show_hardware(*p, s->surface.get());
+    if (!picture) sync_hardware(*p, s->surface.get());
     // A long-running program's draw statistics are reported every kReportFrames frames (and the rest when its context goes), so a run that is stopped still says them.
     for (const UniquePointer<Context>& c : p->contexts) {
       if (!c || !c->api || c->api->surface() != s->surface.get() || ++c->frames_since_report < kReportFrames) continue;
@@ -214,19 +248,24 @@ GlStatus GlService::swap(uint64_t pid, uint64_t window, uint32_t width, uint32_t
       c->api->reset_hardware_stats();
     }
     if (do_swap) s->surface->swap();
-    const webgl::Image& front = s->surface->front();
-    if (present && front.defined()) {
-      // GL keeps the bottom row first.
-      const uint64_t row = uint64_t{front.w} * 4;
-      if (!rows.put_zeros(row * front.h)) return GlStatus::NoMemory;
-      ByteView dst = rows.writable_view();
-      const ConstByteView src = front.px.view();
-      for (uint32_t y = 0; y < front.h; ++y) dst.subview(uint64_t{y} * row, row).copy_from(src.subview(uint64_t{front.h - 1 - y} * row, row));
-      w = front.w;
-      h = front.h;
+    if (picture) {
+      s->surface->set_front_shown(picture);
+    } else {
+      if (do_swap) s->surface->drop_shown();      // (the front is the CPU's frame: the picture of an earlier one is nobody's)
+      if (!front_rows(*s->surface)) return GlStatus::NoMemory;
+      resized(*s->surface);
     }
-    // A changed window size takes effect from the next frame (the contexts drawing to it see the new images when they next run).
-    if (width && height && (width != s->surface->width() || height != s->surface->height())) s->surface->resize(width, height);
+  }
+  if (picture) {
+    const bool taken = present_picture(present_context, window, picture);
+    kernel::ScopedMutex g(p->lock);
+    Surface* s = p->surface(window);
+    if (!s) return GlStatus::Ok;
+    // (a window that takes no picture: the frame through the CPU after all, read from the picture)
+    if (!taken && s->surface->shown() == picture && !front_rows(*s->surface)) return GlStatus::NoMemory;
+    if (!taken && s->surface->shown() == picture) s->surface->drop_shown();
+    resized(*s->surface);
+    if (taken) return GlStatus::Ok;
   }
   if (present && w) present(present_context, window, rows.view(), w, h);
   return GlStatus::Ok;
@@ -265,6 +304,7 @@ GlStatus GlService::read_front(uint64_t pid, uint64_t window, ByteView out, uint
   Surface* s = p->surface(window);
   if (!s) return GlStatus::InvalidHandle;
   sync_hardware(*p, s->surface.get());
+  s->surface->sync_front();
   const webgl::Image& front = s->surface->front();
   *width = front.w;
   *height = front.h;

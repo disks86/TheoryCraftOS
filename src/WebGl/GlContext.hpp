@@ -1141,6 +1141,9 @@ class GlContext final : public shader::ITextureHost {
   void hw_drop();
   void hw_retarget(uint32_t w, uint32_t h, bool swapped);
   void hw_sync();
+  // The default framebuffer's picture as the device has it, copied there for showing (IAccelerator::show_target; `into`: the picture of the frame before).
+  // Empty when the device has not the picture or cannot: the caller brings it back (hw_sync) and shows the CPU's image.
+  SharedPointer<graphics::ShownPicture> hw_show(const SharedPointer<graphics::ShownPicture>& into);
   // (`why`: what the CPU is about to write the default framebuffer for - noted when the picture has to be sent to the device again because of it, hw_upload)
   void hw_cpu_write(const char* why = "a write of the default framebuffer on the CPU");
   const char* hw_stale_why_ = nullptr;

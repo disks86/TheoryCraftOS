@@ -140,9 +140,9 @@ bool MultiScaleRenderer2D::draw_device_image(IGraphicsDevice& owner, IImage& ima
   return all;
 }
 
-bool MultiScaleRenderer2D::draw_device_image_scaled(IGraphicsDevice& owner, IImage& image, const Rect2D& source, const Rect2D& dest, ImageFilter filter) {
+bool MultiScaleRenderer2D::draw_device_image_scaled(IGraphicsDevice& owner, IImage& image, const Rect2D& source, const Rect2D& dest, ImageFilter filter, bool rows_up) {
   bool all = true;
-  for (IRenderer2D* v : views()) all = v->draw_device_image_scaled(owner, image, source, dest, filter) && all;
+  for (IRenderer2D* v : views()) all = v->draw_device_image_scaled(owner, image, source, dest, filter, rows_up) && all;
   return all;
 }
 

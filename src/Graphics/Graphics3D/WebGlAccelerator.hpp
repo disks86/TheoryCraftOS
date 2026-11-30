@@ -56,6 +56,7 @@ class WebGlAccelerator final : public webgl::IAccelerator {
   bool draw(uint32_t target, uint32_t program, const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) override;
   uint32_t keep_vertices(ConstByteView vertices) override;
   void release_vertices(uint32_t kept) override;
+  SharedPointer<ShownPicture> show_target(uint32_t target, const SharedPointer<ShownPicture>& into) override;
   bool read_color(uint32_t target, ByteView rgba) override;
   bool write_color(uint32_t target, ConstByteView rgba) override;
   bool write_depth(uint32_t target, ConstByteView depth) override;
@@ -181,6 +182,7 @@ class WebGlAccelerator final : public webgl::IAccelerator {
   };
   List<UniquePointer<KeptSlab>> kept_slabs_;
   List<Kept> kept_;      // (keep_vertices' number - 1)
+  bool cannot_show_ = false;      // (show_target: the device does not copy between its images - asked once)
 };
 
 }  // namespace graphics

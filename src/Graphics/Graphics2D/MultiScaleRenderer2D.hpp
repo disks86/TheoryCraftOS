@@ -108,7 +108,7 @@ class MultiScaleRenderer2D final : public IRenderer2D {
   void pop_layer() override { for (IRenderer2D* v : views()) v->pop_layer(); }
   bool copy_rect(const Rect2D&, int32_t, int32_t) override { return false; }
   bool draw_device_image(IGraphicsDevice& owner, IImage& image, const Rect2D& source, int32_t x, int32_t y) override;
-  bool draw_device_image_scaled(IGraphicsDevice& owner, IImage& image, const Rect2D& source, const Rect2D& dest, ImageFilter filter) override;
+  bool draw_device_image_scaled(IGraphicsDevice& owner, IImage& image, const Rect2D& source, const Rect2D& dest, ImageFilter filter, bool rows_up = false) override;
   uint32_t scale_percent() const override;      // (the largest of the views': what programs are told to draw at)
   uint32_t device_views() override;
   bool device_view(uint32_t index, DeviceView* out) override;

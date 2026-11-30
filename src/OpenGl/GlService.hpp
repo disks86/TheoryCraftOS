@@ -64,7 +64,12 @@ class GlService {
   // Swaps the surface of a window (swap false: only shows the front buffer as it is). `present` gets the picture to show (rows top first, R, G, B, A bytes) and may be null;
   // it runs after the service's locks are let go, so it may take the window system's.
   using PresentFunction = void (*)(void* context, uint64_t window, ConstByteView rgba, uint32_t width, uint32_t height);
-  GlStatus swap(uint64_t pid, uint64_t window, uint32_t width, uint32_t height, bool swap, PresentFunction present, void* present_context);
+  // `present_picture`, when given, is offered the frame first as a picture on the graphics device (the one context drawing to the window's back buffer has it
+  // there, and the device can copy it: GlApi::show_hardware) - true: the window shows it from there, and nothing is read back; the front buffer's image gets
+  // the frame when something on the CPU asks for it (GlSurface::sync_front). False, or no such picture: `present` with the pixels, as ever.
+  using PresentPictureFunction = bool (*)(void* context, uint64_t window, const SharedPointer<graphics::ShownPicture>& picture);
+  GlStatus swap(uint64_t pid, uint64_t window, uint32_t width, uint32_t height, bool swap, PresentFunction present, void* present_context,
+                PresentPictureFunction present_picture = nullptr);
   // The picture a window shows, top row first, 0xAARRGGBB (B, G, R, A bytes), `pitch` bytes a row.
   GlStatus read_front(uint64_t pid, uint64_t window, ByteView out, uint32_t pitch, uint32_t* width, uint32_t* height);
   // A single-buffered surface that was flushed since the last call (glFlush): shown like a swap would.
@@ -115,6 +120,7 @@ class GlService {
   SharedPointer<Process> process(uint64_t pid, bool create);
   Surface* surface_for(Process& p, const SurfaceRequest& request);
   static void sync_hardware(Process& p, GlSurface* surface);
+  static SharedPointer<graphics::ShownPicture> show_hardware(Process& p, GlSurface* surface);
 
   void report(uint64_t pid, const Context& c) const;
   allocators::IAllocator& a_;

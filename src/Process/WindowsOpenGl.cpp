@@ -23,12 +23,15 @@ namespace process::windowsabi {
 namespace {
 OpenGlHandler g_handler = nullptr;
 GlWindowPresent g_present = nullptr;
+GlWindowPresentPicture g_present_picture = nullptr;
 constexpr uint32_t kStatusNotSupported = 0xC00000BBu;
 }  // namespace
 
 void set_opengl_handler(OpenGlHandler handler) { g_handler = handler; }
 void set_gl_window_present(GlWindowPresent present) { g_present = present; }
 GlWindowPresent gl_window_present() { return g_present; }
+void set_gl_window_present_picture(GlWindowPresentPicture present) { g_present_picture = present; }
+GlWindowPresentPicture gl_window_present_picture() { return g_present_picture; }
 
 uint32_t nt_tcos_opengl(Process& p, const SyscallRequest& r) { return g_handler ? g_handler(p, r) : kStatusNotSupported; }
 

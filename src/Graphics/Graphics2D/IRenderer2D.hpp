@@ -260,8 +260,9 @@ class IRenderer2D {
     return false;
   }
   // The same, `source` stretched over `dest` (a scaled desktop drawing a picture made at 1x): the same conditions, false and nothing drawn otherwise.
-  virtual bool draw_device_image_scaled(IGraphicsDevice& owner, IImage& image, const Rect2D& source, const Rect2D& dest, ImageFilter filter) {
-    (void)owner, (void)image, (void)source, (void)dest, (void)filter;
+  // `rows_up`: the image's first row is the picture's bottom one (an OpenGL picture); `source` is in the picture's coordinates, top row first, either way.
+  virtual bool draw_device_image_scaled(IGraphicsDevice& owner, IImage& image, const Rect2D& source, const Rect2D& dest, ImageFilter filter, bool rows_up = false) {
+    (void)owner, (void)image, (void)source, (void)dest, (void)filter, (void)rows_up;
     return false;
   }
 

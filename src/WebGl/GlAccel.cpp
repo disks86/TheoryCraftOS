@@ -1004,6 +1004,13 @@ void GlContext::hw_retarget(uint32_t w, uint32_t h, bool swapped) {
   hw_depth_ahead_ = false;
 }
 
+SharedPointer<graphics::ShownPicture> GlContext::hw_show(const SharedPointer<graphics::ShownPicture>& into) {
+  if (!hw_valid_ || !hw_owner_ || !hw_target_) return SharedPointer<graphics::ShownPicture>();
+  SharedPointer<graphics::ShownPicture> shown = hw_owner_->show_target(hw_target_, into);
+  if (shown) shown->opaque = !attrs_.alpha;
+  return shown;
+}
+
 void GlContext::hw_sync() {
   hw_apply_pending_clears();
   if (!hw_ahead_) return;

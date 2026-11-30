@@ -24,7 +24,10 @@
 #include "Process/Win32k/Dxg/DxgInternal.hpp"
 #include "Process/Win32k/Win32kGdi.hpp"
 #include "Process/Win32k/Win32kUser.hpp"
+#include "Process/Win32k/Win32k.hpp"
 #include "Process/Win32k/Win32kWindowPictures.hpp"
+#include "Utility/AllocatedView.hpp"
+#include "Utility/ByteBuffer.hpp"
 
 namespace process::win32k::pictures {
 
@@ -40,6 +43,7 @@ struct Picture {
   dxgk::Kernel* kernel = nullptr;
   dxgk::Handle source = 0, fence_handle = 0;      // (the program's handles: the same ones again need no new export)
   SharedPointer<dxgk::ExportedAllocation> image;
+  SharedPointer<graphics::ShownPicture> shown;    // an OpenGL program's picture (present_shown_locked) in place of `kernel`, `image` and `fence`
   SharedPointer<dxgk::ExportedSync> fence;        // raised by the program's queue after each frame's copy into the image; none: every present is a frame
   uint64_t reported = 0;                          // the fence's value the desktop was last told of
   bool fresh = false;                             // presented since the desktop was last told (a picture without a fence, or a new one)
@@ -76,6 +80,34 @@ void drop(Picture& p) {
 
 // The picture's pixels into the window's surface, as a present that copies would have put them there.
 void read_into_surface(Picture& p) {
+  if (p.shown) {
+    const graphics::ShownPicture& s = *p.shown;
+    const uint64_t pixels = uint64_t{s.width} * s.height;
+    allocators::IAllocator* a = system_allocator();
+    if (!a || pixels == 0) return;
+    ArrayView<uint32_t> device_rows = allocate_view<uint32_t>(*a, pixels);
+    if (device_rows.empty()) return;
+    ByteBuffer rows(*a);
+    if (rows.put_zeros(pixels * 4) && s.image->read_pixels(device_rows)) {
+      // (0xAARRGGBB words are B, G, R, A bytes; the picture's top row is the image's last when its rows run upwards)
+      ByteView out = rows.writable_view();
+      for (uint32_t y = 0; y < s.height; ++y) {
+        const ArrayView<uint32_t> from = device_rows.subview(uint64_t{s.rows_up ? s.height - 1 - y : y} * s.width, s.width);
+        ByteView to = out.subview(uint64_t{y} * s.width * 4, uint64_t{s.width} * 4);
+        for (uint32_t x = 0; x < s.width; ++x) {
+          const uint32_t v = s.opaque ? from[x] | 0xFF000000u : from[x];
+          to[x * 4] = static_cast<uint8_t>(v);
+          to[x * 4 + 1] = static_cast<uint8_t>(v >> 8);
+          to[x * 4 + 2] = static_cast<uint8_t>(v >> 16);
+          to[x * 4 + 3] = static_cast<uint8_t>(v >> 24);
+        }
+      }
+      user::present_to_window_locked(p.window, rows.view(), s.width, s.height, s.width * 4, false);
+      __atomic_add_fetch(&g_from_cpu, 1, __ATOMIC_RELAXED);
+    }
+    release_view(*a, device_rows);
+    return;
+  }
   if (!p.image || !p.kernel) return;
   dxgk::LockResult view;
   if (p.kernel->read_export(*p.image, &view) != status::kSuccess) return;
@@ -138,6 +170,29 @@ uint32_t present_locked(dxgk::Kernel& kernel, uint64_t pid, dxgk::Handle source,
   return status::kSuccess;
 }
 
+bool present_shown_locked(uint64_t pid, uint32_t window, const SharedPointer<graphics::ShownPicture>& picture) {
+  uint32_t top = 0, surface = 0;
+  gdi::Rect client;
+  if (!picture || !picture->image || !user::window_picture_place_locked(window, &top, &surface, &client)) return false;
+  Picture* p = find(top);
+  if (!p)
+    for (Picture& free : table())
+      if (free.top == 0) {
+        p = &free;
+        break;
+      }
+  if (!p) return false;      // (more windows with pictures than the table has room for)
+  if (p->top) drop(*p);      // (what it showed before - a Direct3D image, or the frame before - is not read back: this frame takes its place)
+  p->shown = picture;
+  p->fresh = true;
+  p->top = top;
+  p->window = window;
+  p->surface = surface;
+  p->pid = pid;
+  gdi::set_window_surface_pictured(surface, true);
+  return true;
+}
+
 bool draw_locked(uint32_t top, graphics::IRenderer2D& renderer, int32_t x, int32_t y, uint32_t surface_w, uint32_t surface_h, Pass pass, bool* covers) {
   *covers = false;
   Picture* p = find(top);
@@ -147,6 +202,24 @@ bool draw_locked(uint32_t top, graphics::IRenderer2D& renderer, int32_t x, int32
   if (!user::window_picture_place_locked(p->window, &now_top, &surface, &client) || now_top != top) return false;      // (take_changed_locked drops it)
   const bool all = client.left <= 0 && client.top <= 0 && client.right >= int32_t(surface_w) && client.bottom >= int32_t(surface_h);
   if (pass == Pass::Alone && !all) return true;      // (the surface first: Pass::Over draws it)
+  if (p->shown) {
+    // An OpenGL program's frame: the device already has the copy that made it (its swap submitted it), so it is drawn as it is - rows upwards, over the
+    // client area, resampled when the two are not the same size (a drawing buffer with samples, a scaled desktop).
+    const graphics::ShownPicture& s = *p->shown;
+    const uint32_t cw = uint32_t(client.right - client.left), ch = uint32_t(client.bottom - client.top);
+    renderer.set_blend(graphics::BlendMode::Replace);
+    const bool drawn = renderer.draw_device_image_scaled(s.device, *s.image, graphics::Rect2D{0, 0, s.width, s.height}, graphics::Rect2D{x + client.left, y + client.top, cw, ch},
+                                                         cw == s.width && ch == s.height ? graphics::ImageFilter::Nearest : graphics::ImageFilter::Bilinear, s.rows_up);
+    renderer.set_blend(graphics::BlendMode::Alpha);
+    if (drawn) {
+      __atomic_add_fetch(&g_in_place, 1, __ATOMIC_RELAXED);
+      *covers = all;
+      return true;
+    }
+    read_into_surface(*p);
+    drop(*p);
+    return false;
+  }
   dxgk::AcquiredImage lent;
   const dxgk::NtStatus acquired = p->kernel->acquire_export_image(*p->image, &lent, false);
   if (acquired == status::kGraphicsAllocationBusy) return false;      // (its first frame is still queued: the surface as it is, until the fence says it was drawn)

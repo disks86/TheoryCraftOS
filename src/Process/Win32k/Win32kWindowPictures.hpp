@@ -26,7 +26,9 @@
 // Win32kWindowPicturesFallback.cpp (no window ever has a picture).
 #pragma once
 #include <stdint.h>
+#include "Graphics/Graphics3D/ShownPicture.hpp"
 #include "Utility/ArrayView.hpp"
+#include "Utility/SharedPointer.hpp"
 
 namespace graphics {
 class IRenderer2D;
@@ -47,6 +49,10 @@ void materialize_locked(uint32_t top);
 // The top-level windows whose picture has a new frame since the last call (at most tops.size(); the others are reported by the next call). Pictures of
 // windows that are gone, hidden or no longer plain are dropped here.
 uint32_t take_changed_locked(ArrayView<uint32_t> tops);
+// The frame an OpenGL program swapped into `window` is `picture`, on the graphics device: the window's picture from now on (until its next frame, or until
+// GDI needs the surface). False when the window cannot show one - it is not a plain window of the desktop, or the table is full -: the program's frame then
+// comes as pixels.
+bool present_shown_locked(uint64_t pid, uint32_t window, const SharedPointer<graphics::ShownPicture>& picture);
 // A process went: its pictures go (before the kernel closes the process).
 void process_exited_locked(uint64_t pid);
 

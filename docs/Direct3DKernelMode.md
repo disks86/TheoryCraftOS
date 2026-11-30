@@ -146,6 +146,13 @@ dirty region or a gamma ramp go through the pixels); `GetFrontBufferData` then r
 Not done: DirectDraw and OpenGL still present by copying; the virgl device has no `copy_image` and no
 present of its own; the desktop's frame is still read back whole to reach the display (no scan-out from the host's image, no damage rectangle).
 
+OpenGL programs use the same table. At `SwapBuffers` the kernel's OpenGL (`GlService::swap`) asks the accelerator to copy the default framebuffer's picture, on
+the device, into a `graphics::ShownPicture` (`IAccelerator::show_target`) and offers it to the window system (`pictures::present_shown_locked`); the desktop
+draws it with `IRenderer2D::draw_device_image_scaled(..., rows_up)` because OpenGL keeps the bottom row first. The front buffer's image on the CPU is filled from
+the picture only when something reads it (`GlSurface::sync_front`: `glReadBuffer(GL_FRONT)`, `read_front`, GDI through the window's surface). It needs a device
+that copies between its images (Venus), one context drawing to the window's back buffer, and a plain window of the desktop; otherwise the frame is read back and
+presented as pixels, as before.
+
 ## Direct3D 10 and 11
 
 The kernel-mode driver is the D3DKMT layer, which Direct3D 9, 10, 11 and 12 all sit on; nothing in the services (adapters, allocations, residency, fences, contexts, queues, `render`,

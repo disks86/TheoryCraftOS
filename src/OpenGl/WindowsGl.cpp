@@ -70,8 +70,16 @@ class ProcessMemory final : public IClientMemory {
 };
 
 struct PresentState {
+  uint64_t pid = 0;
   bool shown = false;
 };
+
+bool present_picture_to_window(void* context, uint64_t window, const SharedPointer<graphics::ShownPicture>& picture) {
+  PresentState& st = *static_cast<PresentState*>(context);
+  process::windowsabi::GlWindowPresentPicture present = process::windowsabi::gl_window_present_picture();
+  st.shown = present && present(st.pid, window, picture);
+  return st.shown;
+}
 
 void present_to_window(void* context, uint64_t window, ConstByteView rgba, uint32_t width, uint32_t height) {
   PresentState& st = *static_cast<PresentState*>(context);
@@ -186,8 +194,10 @@ uint32_t gl_request(process::Process& p, uint64_t at, bool linux_process) {
     case kSwap: case kFlushed: {
       if (width > 16384 || height > 16384) return kInvalidParameter;
       PresentState st;
+      st.pid = pid;
       if (le32(q, 4) == kFlushed && !service->take_flushed(pid, window)) return put_result(2) ? kSuccess : kAccessViolation;
-      const GlStatus s = service->swap(pid, window, width, height, le32(q, 4) == kSwap, linux_process ? nullptr : &present_to_window, &st);
+      const GlStatus s = service->swap(pid, window, width, height, le32(q, 4) == kSwap, linux_process ? nullptr : &present_to_window, &st,
+                                         linux_process ? nullptr : &present_picture_to_window);
       if (s != GlStatus::Ok) return to_nt(s);
       return put_result(st.shown ? 1 : 0) ? kSuccess : kAccessViolation;
     }

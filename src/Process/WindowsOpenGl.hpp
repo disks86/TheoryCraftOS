@@ -44,7 +44,9 @@
 #include <stdint.h>
 #include "Process/Process.hpp"
 #include "Process/Syscall.hpp"
+#include "Graphics/Graphics3D/ShownPicture.hpp"
 #include "Utility/ArrayView.hpp"
+#include "Utility/SharedPointer.hpp"
 
 namespace process::windowsabi {
 
@@ -56,5 +58,10 @@ uint32_t nt_tcos_opengl(Process& p, const SyscallRequest& r);
 using GlWindowPresent = bool (*)(uint64_t window, ConstByteView rgba, uint32_t width, uint32_t height);
 void set_gl_window_present(GlWindowPresent present);
 GlWindowPresent gl_window_present();
+// The same for a frame that is a picture on the graphics device (graphics::ShownPicture): the window shows it from there. False if it does not (the frame then
+// comes through gl_window_present).
+using GlWindowPresentPicture = bool (*)(uint64_t pid, uint64_t window, const SharedPointer<graphics::ShownPicture>& picture);
+void set_gl_window_present_picture(GlWindowPresentPicture present);
+GlWindowPresentPicture gl_window_present_picture();
 
 }  // namespace process::windowsabi

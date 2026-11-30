@@ -15,6 +15,7 @@
  * You should have received a copy of the GNU Affero General Public License
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
+#include "Process/Win32k/Win32kWindowPictures.hpp"
 #include "Process/Win32k/Win32k.hpp"
 #include "Process/WindowsObjects.hpp"
 #include "Process/WindowsStartup.hpp"
@@ -353,11 +354,18 @@ bool present_gl_frame(uint64_t window, ConstByteView rgba, uint32_t width, uint3
   if (window > 0xFFFFFFFFu || !user::window_redirected_locked(static_cast<uint32_t>(window))) return false;
   return user::present_to_window_locked(static_cast<uint32_t>(window), rgba, width, height, width * 4, true);
 }
+// ... and, when a frame is a picture on the graphics device, shows it from there (Win32kWindowPictures.hpp).
+bool present_gl_picture(uint64_t pid, uint64_t window, const SharedPointer<graphics::ShownPicture>& picture) {
+  user_misc::SystemLock system;
+  if (window > 0xFFFFFFFFu || !user::window_redirected_locked(static_cast<uint32_t>(window))) return false;
+  return pictures::present_shown_locked(pid, static_cast<uint32_t>(window), picture);
+}
 }  // namespace
 
 void install() {
   if (g_table.installed) return;
   windowsabi::set_gl_window_present(&present_gl_frame);
+  windowsabi::set_gl_window_present_picture(&present_gl_picture);
   g_table.installed = true;
   install_gdi();
   install_user();

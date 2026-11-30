@@ -310,6 +310,20 @@ static void test_shared(TestAllocator& a) {
   CHECK(differing == 0);
   CHECK(composed[0] == 0xFF303030 && composed[uint64_t{70} * (W + 40) + 100] != 0xFF303030);   // (the margin is untouched, the cube is there)
 
+  // An image whose rows run upwards (an OpenGL picture): drawn with its last row at the top
+  {
+    CHECK(r.acquire_target(&lent_device, &lent_image));
+    d.clear(0xFF303030);
+    CHECK(d.draw_device_image_scaled(*lent_device, *lent_image, {0, 0, W, H}, graphics::Rect2D{20, 10, W, H}, graphics::ImageFilter::Nearest, true));
+    r.release_target();
+    CHECK(d.read_pixels(composed));
+    uint64_t wrong = 0;
+    for (uint32_t y = 0; y < H; ++y)
+      for (uint32_t x = 0; x < W; ++x) wrong += composed[uint64_t{y + 10} * (W + 40) + x + 20] != pixel(r, x, H - 1 - y);
+    printf("   shared frame, rows upwards: %llu of %u pixels differ\n", static_cast<unsigned long long>(wrong), W * H);
+    CHECK(wrong == 0 && composed[0] == 0xFF303030);
+  }
+
   // A desktop at 200 % shows it enlarged where it is, on the device: each pixel of the frame two by two
   {
     CHECK(r.acquire_target(&lent_device, &lent_image));

@@ -207,9 +207,9 @@ bool ScaledRenderer2D::draw_device_image(IGraphicsDevice& owner, IImage& image, 
   return device_->draw_device_image_scaled(owner, image, source, up(Rect2D{x, y, source.width, source.height}), whole() ? ImageFilter::Nearest : ImageFilter::Bilinear);
 }
 
-bool ScaledRenderer2D::draw_device_image_scaled(IGraphicsDevice& owner, IImage& image, const Rect2D& source, const Rect2D& dest, ImageFilter filter) {
-  if (identity()) return device_->draw_device_image_scaled(owner, image, source, dest, filter);
-  return device_->draw_device_image_scaled(owner, image, source, up(dest), filter);
+bool ScaledRenderer2D::draw_device_image_scaled(IGraphicsDevice& owner, IImage& image, const Rect2D& source, const Rect2D& dest, ImageFilter filter, bool rows_up) {
+  if (identity()) return device_->draw_device_image_scaled(owner, image, source, dest, filter, rows_up);
+  return device_->draw_device_image_scaled(owner, image, source, up(dest), filter, rows_up);
 }
 
 bool ScaledRenderer2D::read_frame(ArrayView<uint32_t> out) {

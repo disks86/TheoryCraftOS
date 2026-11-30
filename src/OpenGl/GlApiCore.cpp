@@ -162,6 +162,8 @@ void GlApi::surface_changed() {
   surface_generation_ = surface_->generation();
   surface_swaps_ = surface_->swaps();
   const auto image = [&](uint32_t mode) -> webgl::Image* {
+    // (the front buffer on the CPU: what the window shows from the device comes into it first)
+    if (mode == GL_FRONT || mode == GL_FRONT_LEFT || mode == GL_LEFT || mode == GL_FRONT_AND_BACK) surface_->sync_front();
     switch (mode) {
       case GL_FRONT: case GL_FRONT_LEFT: case GL_LEFT: return &surface_->front();
       case GL_BACK: case GL_BACK_LEFT: case GL_RIGHT: return &surface_->back();

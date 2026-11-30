@@ -641,6 +641,8 @@ struct FakeImage final : graphics::IImage {
     return true;
   }
   uint32_t first_written = 0;
+  bool copies = false;
+  bool copies_from(const graphics::IImage&) const override { return copies; }
 };
 struct FakeModule final : graphics::IShaderModule {
   graphics::ShaderStage st;
@@ -662,6 +664,14 @@ struct FakeCommands final : graphics::ICommandBuffer {
   }
   void begin_render_pass(const graphics::RenderPassBegin& p) override { pass = p; }
   void bind_pipeline(const graphics::IPipeline* p) override { pipeline = p; }
+  int copies = 0;
+  graphics::IImage* copy_to = nullptr;
+  graphics::IImage* copy_from = nullptr;
+  graphics::Rect2D copy_region;
+  void copy_image(graphics::IImage* d, uint32_t, uint32_t, uint32_t, uint32_t, graphics::IImage* s, uint32_t, uint32_t, const graphics::Rect2D& r) override {
+    ++copies;
+    copy_to = d, copy_from = s, copy_region = r;
+  }
   graphics::IBuffer* vertex_buffer = nullptr;
   uint64_t vertex_offset = 0;
   void bind_vertex_buffer(graphics::IBuffer* b, uint64_t at) override { vertex_buffer = b, vertex_offset = at; }
@@ -696,6 +706,7 @@ struct FakeDevice final : graphics::IGraphicsDevice {
   uint32_t features = 0;
   bool in_place = false;
   bool buffers_in_place() const override { return in_place; }
+  bool image_copies = false;      // (a device whose images copy to one another: IImage::copies_from)
   graphics::DeviceInfo info() const override {
     graphics::DeviceInfo i{"fake gpu", graphics::DeviceKind::VirtualGpu, true};
     i.features = features;
@@ -708,6 +719,7 @@ struct FakeDevice final : graphics::IGraphicsDevice {
     FakeImage* i = new FakeImage();
     i->e = d.extent;
     i->f = d.format;
+    i->copies = image_copies;
     return i;
   }
   void destroy_image(graphics::IImage* i) override { --images; delete static_cast<FakeImage*>(i); }
@@ -840,6 +852,49 @@ static void test_device_accelerator() {
     CHECK(acc.create_program("VERT\nEND\n", "FRAG\nEND\n", 9, 1, 0) == 0);
   }
   CHECK(dev.images == 0 && dev.modules == 0 && dev.pipelines == 0);
+  CHECK(a.live == 0);
+}
+
+// A target's colour shown from the device: copied there into a picture of its own, the same one frame after frame; not on a device that cannot copy.
+static void test_device_shows_target() {
+  TestAllocator a;
+  {
+    FakeDevice dev;
+    dev.image_copies = true;
+    {
+      graphics::WebGlAccelerator acc(dev, a);
+      const uint32_t target = acc.create_target(8, 4);
+      const int images = dev.images, submits = dev.submits;
+      SharedPointer<graphics::ShownPicture> shown = acc.show_target(target, SharedPointer<graphics::ShownPicture>());
+      CHECK(shown && shown->width == 8 && shown->height == 4 && shown->rows_up && &shown->device == &dev && dev.images == images + 1);
+      CHECK(dev.commands.copies == 1 && dev.commands.copy_to == shown->image && dev.commands.copy_from != shown->image && dev.submits == submits + 1);
+      CHECK(dev.commands.copy_region.width == 8 && dev.commands.copy_region.height == 4);
+      SharedPointer<graphics::ShownPicture> again = acc.show_target(target, shown);
+      CHECK(again.get() == shown.get() && dev.commands.copies == 2 && dev.images == images + 1);
+      // a target of another size has a picture of its own
+      const uint32_t wide = acc.create_target(16, 4);
+      SharedPointer<graphics::ShownPicture> other = acc.show_target(wide, shown);
+      CHECK(other && other.get() != shown.get() && other->width == 16 && dev.commands.copies == 3);
+      CHECK(!acc.show_target(99, shown));
+      acc.destroy_target(wide);
+      acc.destroy_target(target);
+      // (the pictures outlive the accelerator's targets: their holders' until the last lets go)
+      CHECK(dev.images == 2);
+    }
+    CHECK(dev.images == 0);      // (the last holders went)
+  }
+  {
+    FakeDevice dev;
+    {
+      graphics::WebGlAccelerator acc(dev, a);
+      const uint32_t target = acc.create_target(8, 4);
+      const int images = dev.images;
+      CHECK(!acc.show_target(target, SharedPointer<graphics::ShownPicture>()) && dev.images == images && dev.commands.copies == 0);
+      CHECK(!acc.show_target(target, SharedPointer<graphics::ShownPicture>()) && dev.images == images);
+      acc.destroy_target(target);
+    }
+    CHECK(dev.images == 0);
+  }
   CHECK(a.live == 0);
 }
 
@@ -2255,6 +2310,7 @@ int main() {
   test_vertex_data_on_the_device();
   test_depth_only_clear_on_the_device();
   test_device_picture_kept_over_a_swap();
+  test_device_shows_target();
   test_fallbacks();
   test_wide_device_state();
   test_device_only_clear();

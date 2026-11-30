@@ -1982,8 +1982,50 @@ struct AcceptingAccel final : webgl::IAccelerator {
   void destroy_program(uint32_t) override {}
   uint32_t create_texture(uint32_t, uint32_t) override { return ++textures; }
   bool write_texture(uint32_t, ConstByteView) override { return true; }
-  uint32_t create_target(uint32_t, uint32_t) override { return ++targets; }
+  uint32_t create_target(uint32_t w, uint32_t h) override {
+    target_w = w, target_h = h;
+    return ++targets;
+  }
   void destroy_target(uint32_t) override {}
+  // (a device that can show a target's colour from where it is: a picture of the target's size whose pixels read back as one known colour)
+  struct PictureImage final : graphics::IImage {
+    graphics::Extent2D e;
+    graphics::Extent2D extent() const override { return e; }
+    graphics::Format format() const override { return graphics::Format::B8G8R8A8Unorm; }
+    bool read_pixels(ArrayView<uint32_t> out) override {
+      for (uint32_t& v : out) v = 0x800A141Eu;      // A R G B
+      return true;
+    }
+    bool write_pixels(ArrayView<const uint32_t>) override { return false; }
+  };
+  struct PictureDevice final : graphics::IGraphicsDevice {
+    int images = 0;
+    graphics::DeviceInfo info() const override { return graphics::DeviceInfo{"test gpu", graphics::DeviceKind::VirtualGpu, true}; }
+    graphics::IBuffer* create_buffer(uint64_t, uint32_t) override { return nullptr; }
+    void destroy_buffer(graphics::IBuffer*) override {}
+    graphics::IImage* create_image(const graphics::ImageDesc&) override { return nullptr; }
+    void destroy_image(graphics::IImage* i) override { --images; delete static_cast<PictureImage*>(i); }
+    graphics::IShaderModule* create_shader_module(const graphics::ShaderModuleDesc&) override { return nullptr; }
+    void destroy_shader_module(graphics::IShaderModule*) override {}
+    graphics::IPipeline* create_graphics_pipeline(const graphics::GraphicsPipelineDesc&) override { return nullptr; }
+    void destroy_pipeline(graphics::IPipeline*) override {}
+    graphics::ICommandBuffer* create_command_buffer() override { return nullptr; }
+    void destroy_command_buffer(graphics::ICommandBuffer*) override {}
+    bool submit(graphics::ICommandBuffer*) override { return false; }
+    bool present(graphics::IImage*) override { return false; }
+  };
+  PictureDevice picture_device;
+  bool shows = false;
+  uint32_t shown = 0, target_w = 0, target_h = 0;
+  SharedPointer<graphics::ShownPicture> show_target(uint32_t, const SharedPointer<graphics::ShownPicture>& into) override {
+    if (!shows) return SharedPointer<graphics::ShownPicture>();
+    ++shown;
+    if (into && into->width == target_w && into->height == target_h) return into;
+    PictureImage* image = new PictureImage();
+    image->e = graphics::Extent2D{target_w, target_h};
+    ++picture_device.images;
+    return SharedPointer<graphics::ShownPicture>::make(g_alloc, picture_device, image, target_w, target_h);
+  }
   bool clear(uint32_t, bool, const float*, bool, float) override { drawn = false; return true; }
   bool draw(uint32_t, uint32_t, const webgl::AccelState&, ConstByteView, uint32_t, ConstByteView) override { ++draws; drawn = true; return true; }
   bool read_color(uint32_t, ByteView rgba) override {
@@ -2081,8 +2123,56 @@ static void test_hardware_path() {
     const uint32_t targets = acc.targets;
     CHECK(service.execute(2, 10, ConstByteView(reinterpret_cast<const uint8_t*>(words.view().data()), words.count() * 4), g_memory, &result) == GlStatus::Ok);
     CHECK(acc.targets == targets);
+    // A frame the device can show from where it is goes to the window as a picture: nothing is read back, and no pixels are presented.
+    {
+      struct Shown {
+        int pictures = 0, pixels = 0;
+        bool take = true;
+        uint8_t first[4] = {};
+        SharedPointer<graphics::ShownPicture> last;
+      } shown;
+      const auto pixels = [](void* c, uint64_t, ConstByteView rgba, uint32_t, uint32_t) {
+        Shown& s = *static_cast<Shown*>(c);
+        ++s.pixels;
+        for (int i = 0; i < 4; ++i) s.first[i] = rgba[static_cast<uint64_t>(i)];
+      };
+      const auto picture = [](void* c, uint64_t window, const SharedPointer<graphics::ShownPicture>& p) {
+        Shown& s = *static_cast<Shown*>(c);
+        ++s.pictures;
+        s.last = p;
+        return s.take && window == 0x200;
+      };
+      acc.shows = true;
+      const uint32_t reads = acc.reads;
+      CHECK(service.swap(2, 0x200, 8, 8, true, pixels, &shown, picture) == GlStatus::Ok);
+      CHECK(shown.pictures == 1 && shown.pixels == 0 && acc.reads == reads && acc.shown == 1);
+      CHECK(shown.last && shown.last->width == acc.target_w && shown.last->height == acc.target_h && shown.last->rows_up && acc.picture_device.images == 1);
+      // the front buffer on the CPU gets the frame from the picture when it is read (B, G, R, A: the window's format has alpha, which the picture's is)
+      uint8_t front[8 * 8 * 4] = {};
+      uint32_t fw = 0, fh = 0;
+      CHECK(service.read_front(2, 0x200, ByteView(front, sizeof front), 32, &fw, &fh) == GlStatus::Ok && fw == 8 && fh == 8);
+      CHECK(front[0] == 0x1E && front[1] == 0x14 && front[2] == 0x0A && front[3] == 0x80);
+      // the next frame's picture is the same image, copied into again
+      CHECK(service.execute(2, 10, ConstByteView(reinterpret_cast<const uint8_t*>(words.view().data()), words.count() * 4), g_memory, &result) == GlStatus::Ok);
+      const graphics::ShownPicture* const first = shown.last.get();
+      CHECK(service.swap(2, 0x200, 8, 8, true, pixels, &shown, picture) == GlStatus::Ok);
+      CHECK(shown.pictures == 2 && shown.pixels == 0 && shown.last.get() == first && acc.picture_device.images == 1);
+      // a window that takes no picture gets the frame's pixels after all, read from the picture
+      CHECK(service.execute(2, 10, ConstByteView(reinterpret_cast<const uint8_t*>(words.view().data()), words.count() * 4), g_memory, &result) == GlStatus::Ok);
+      shown.take = false;
+      CHECK(service.swap(2, 0x200, 8, 8, true, pixels, &shown, picture) == GlStatus::Ok);
+      CHECK(shown.pictures == 3 && shown.pixels == 1 && shown.first[0] == 0x0A && shown.first[1] == 0x14 && shown.first[2] == 0x1E);
+      const uint32_t reads_before = acc.reads;
+      // a device that cannot show it: the picture read back and presented, as before
+      CHECK(service.execute(2, 10, ConstByteView(reinterpret_cast<const uint8_t*>(words.view().data()), words.count() * 4), g_memory, &result) == GlStatus::Ok);
+      acc.shows = false;
+      CHECK(service.swap(2, 0x200, 8, 8, true, pixels, &shown, picture) == GlStatus::Ok);
+      CHECK(shown.pictures == 3 && shown.pixels == 2 && acc.reads == reads_before + 1 && shown.first[0] == 10 && shown.first[1] == 200);
+    }
+    CHECK(acc.picture_device.images == 0);      // (the picture went with its last holder)
     CHECK(service.delete_context(2, a) == GlStatus::Ok);
-    CHECK(reported_gpu == 2);
+    if (reported_gpu != 5) printf("reported_gpu %llu\n", static_cast<unsigned long long>(reported_gpu));
+    CHECK(reported_gpu == 5);      // (a draw a frame)
     service.process_exited(2);
   }
   webgl::set_accelerator(nullptr);

@@ -20,6 +20,8 @@
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
+#include "Graphics/Graphics3D/ShownPicture.hpp"
+#include "Utility/SharedPointer.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/ArrayView.hpp"
 #include "WebGl/GlContext.hpp"
@@ -52,6 +54,18 @@ class GlSurface {
   // After a resize the contents are undefined. False if the memory is not there (the old size stays).
   bool resize(uint32_t width, uint32_t height);
   void swap();
+  // The front buffer's frame is on the device (a picture the window shows from there: GlService::swap) and its image here has yet to get it; sync_front()
+  // brings it, before anything on the CPU reads the front image or draws into it. swap() and resize() end that: the image is another's then, or undefined.
+  void set_front_shown(const SharedPointer<graphics::ShownPicture>& picture) {
+    shown_ = picture;
+    front_stale_ = true;
+  }
+  const SharedPointer<graphics::ShownPicture>& shown() const { return shown_; }
+  void drop_shown() {
+    shown_ = SharedPointer<graphics::ShownPicture>();
+    front_stale_ = false;
+  }
+  void sync_front();
   // A context finished drawing to a buffer that shows (a single-buffered window, glDrawBuffer(GL_FRONT)): the window should show it now.
   void mark_flushed() { flushed_ = true; }
   bool take_flushed() { const bool f = flushed_; flushed_ = false; return f; }
@@ -66,6 +80,8 @@ class GlSurface {
   uint32_t front_ = 0;
   uint64_t generation_ = 1;
   uint64_t swaps_ = 0;
+  SharedPointer<graphics::ShownPicture> shown_;
+  bool front_stale_ = false;
   bool valid_ = false;
   bool flushed_ = false;
 };

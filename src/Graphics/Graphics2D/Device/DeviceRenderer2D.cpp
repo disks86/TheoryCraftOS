@@ -697,7 +697,7 @@ bool DeviceRenderer2D::draw_device_image(IGraphicsDevice& owner, IImage& image, 
   return draw_textured_quad(image, dx, dy, w, h, static_cast<float>(sx0) / iw, static_cast<float>(sy0) / ih, static_cast<float>(sx1) / iw, static_cast<float>(sy1) / ih);
 }
 
-bool DeviceRenderer2D::draw_device_image_scaled(IGraphicsDevice& owner, IImage& image, const Rect2D& rect, const Rect2D& dest, ImageFilter filter) {
+bool DeviceRenderer2D::draw_device_image_scaled(IGraphicsDevice& owner, IImage& image, const Rect2D& rect, const Rect2D& dest, ImageFilter filter, bool rows_up) {
   if (!valid_ || &owner != &device_ || !texture_blended_ || !texture_opaque_ || !texture_vertices_ || opacity_ != 1.0f) return false;
   if (rect.width == 0 || rect.height == 0 || dest.width == 0 || dest.height == 0) return true;
   const Extent2D e = image.extent();
@@ -713,7 +713,9 @@ bool DeviceRenderer2D::draw_device_image_scaled(IGraphicsDevice& owner, IImage& 
   if (raster::intersect(covered, clip_).width == 0) return true;
   const float xs[4] = {x0, x1, x1, x0}, ys[4] = {y0, y0, y1, y1};
   const float iw = static_cast<float>(e.width), ih = static_cast<float>(e.height);
-  return draw_textured_corners(image, xs, ys, float(sx0) / iw, float(sy0) / ih, float(sx1) / iw, float(sy1) / ih, filter == ImageFilter::Nearest ? Filter::Nearest : Filter::Linear);
+  // (rows bottom first: the picture's row y is the image's row height - 1 - y, so the texture coordinate runs the other way)
+  const float v0 = rows_up ? float(int64_t{e.height} - sy0) / ih : float(sy0) / ih, v1 = rows_up ? float(int64_t{e.height} - sy1) / ih : float(sy1) / ih;
+  return draw_textured_corners(image, xs, ys, float(sx0) / iw, v0, float(sx1) / iw, v1, filter == ImageFilter::Nearest ? Filter::Nearest : Filter::Linear);
 }
 
 void DeviceRenderer2D::draw_image(const Surface& s, const Rect2D& rect, int32_t x, int32_t y) {
