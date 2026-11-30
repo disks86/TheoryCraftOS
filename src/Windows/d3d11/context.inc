@@ -289,11 +289,13 @@ static void record_pending_clears(Dev *d) {
   }
 }
 
-/* The kernel keeps a texture bound the way a list first uses it. So a list does not write a texture (draw into it, clear it, copy into it) after it sampled it,
- * nor read one (sample it, copy from it) after it wrote it: the list is sent first. (When a write to whatever a recorded draw reads sent the list, as it did
- * for every buffer write, these cases hardly came up; with long lists they show stale pixels.) */
+/* A list does not write a texture (draw into it, clear it, copy into it) after it sampled it: the list is sent first, because the kernel keeps a texture a
+ * list's draws sampled bound as a texture for the whole list. The other way round needs nothing: a texture the list drew into, cleared or copied into is
+ * sampled by a later draw of the same list as the list left it (d3d11test: "sampled after the list drew into it", on Venus and virgl). The list used to be sent
+ * for that too, since 2026-11-20, when Chrome showed stale pixels on virgl with long lists; a deferred renderer samples what it has just drawn in every pass,
+ * and Heaven sent 80 lists a frame, each a submit that waited for the one before. */
 static void tex_before_write(Dev *d, const Tex *t) { settle(d, t->sampled); }
-static void tex_before_read(Dev *d, const Tex *t) { settle(d, t->written); }
+static void tex_before_read(Dev *d, const Tex *t) { (void)d, (void)t; }
 
 /* What texture slot `i` of the table holds: the pixel shader's, else the first of the other stages' that has one bound (they share the kernel's units). */
 static View *slot_view(const Ctx *c, UINT i) {
@@ -847,7 +849,7 @@ static BOOL draw_prepare(Ctx *c, BOOL indexed) {
     else tex_before_write(d, c->rtv[i]->tex);
   }
   if (c->dsv) tex_before_write(d, c->dsv->tex);
-  /* (... nor be sampled after the list has drawn into it, cleared it or copied into it: the draw would see the texture as it was before the list) */
+  /* (sampled after the list has drawn into it, cleared it or copied into it, it is as the list left it: tex_before_read) */
   for (UINT i = 0; i < view_count; ++i) if (slot_view(c, i) && slot_view(c, i)->tex) tex_before_read(d, slot_view(c, i)->tex);
   {
     UINT64 uav_mask = 0;

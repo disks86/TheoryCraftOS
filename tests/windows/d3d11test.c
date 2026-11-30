@@ -476,6 +476,64 @@ static void test_texture(void) {
   ID3D11Texture2D_Release(texture);
 }
 
+/* A texture drawn into and then sampled with nothing sent in between: the draw that samples it sees what the list drew, not what the texture held before the
+ * list. (A deferred renderer does this for every pass of every frame.) */
+static void test_sampled_after_drawn(void) {
+  D3D11_TEXTURE2D_DESC desc = {2, 2, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0, 0};
+  D3D11_SAMPLER_DESC sampler_desc;
+  memset(&sampler_desc, 0, sizeof sampler_desc);
+  sampler_desc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+  sampler_desc.AddressU = sampler_desc.AddressV = sampler_desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+  sampler_desc.MaxLOD = D3D11_FLOAT32_MAX;
+  ID3D11Texture2D *texture = NULL;
+  ID3D11ShaderResourceView *view = NULL, *none = NULL;
+  ID3D11RenderTargetView *into = NULL;
+  ID3D11SamplerState *sampler = NULL;
+  HRESULT hr = ID3D11Device_CreateTexture2D(g_device, &desc, NULL, &texture);
+  if (SUCCEEDED(hr)) hr = ID3D11Device_CreateShaderResourceView(g_device, (ID3D11Resource *)texture, NULL, &view);
+  if (SUCCEEDED(hr)) hr = ID3D11Device_CreateRenderTargetView(g_device, (ID3D11Resource *)texture, NULL, &into);
+  if (SUCCEEDED(hr)) hr = ID3D11Device_CreateSamplerState(g_device, &sampler_desc, &sampler);
+  check(SUCCEEDED(hr) && texture && view && into && sampler, "a texture that is a render target and a shader resource");
+  if (SUCCEEDED(hr)) {
+    const float black[4] = {0, 0, 0, 1}, white[4] = {1, 1, 1, 1};
+    const D3D11_VIEWPORT left = {0, 0, SIZE / 2, SIZE, 0, 1}, right = {SIZE / 2, 0, SIZE / 2, SIZE, 0, 1};
+    ID3D11Buffer *vertices = triangle(0.5f, 0.1f, 0.1f, 1.0f);
+    /* its first contents, shown once, so that it holds something from before the list that is under test */
+    ID3D11DeviceContext_ClearRenderTargetView(g_context, into, black);
+    begin(NULL);
+    clear(0, 0, 0);
+    bind_floats(vertices);
+    ID3D11DeviceContext_PSSetShader(g_context, g_ps_tex, NULL, 0);
+    ID3D11DeviceContext_PSSetSamplers(g_context, 0, 1, &sampler);
+    ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &view);
+    ID3D11DeviceContext_Draw(g_context, 3, 0);
+    read_target();
+    check(blue(pixel(SIZE / 2, SIZE * 5 / 8)) == 0, "a render target sampled: black as it was cleared");
+    /* white drawn into it and sampled on the left; black drawn into it again and sampled on the right - no Flush, nothing read, in between */
+    ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &none);
+    ID3D11DeviceContext_ClearRenderTargetView(g_context, into, white);
+    begin(NULL);
+    clear(0, 0, 0);
+    ID3D11DeviceContext_RSSetViewports(g_context, 1, &left);
+    ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &view);
+    ID3D11DeviceContext_Draw(g_context, 3, 0);
+    ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &none);
+    ID3D11DeviceContext_ClearRenderTargetView(g_context, into, black);
+    ID3D11DeviceContext_RSSetViewports(g_context, 1, &right);
+    ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &view);
+    ID3D11DeviceContext_Draw(g_context, 3, 0);
+    read_target();
+    check(blue(pixel(SIZE / 4, SIZE * 5 / 8)) == 255, "sampled after the list drew into it: what the list drew");
+    check(blue(pixel(SIZE * 3 / 4, SIZE * 5 / 8)) == 0 && red(pixel(SIZE * 3 / 4, SIZE * 5 / 8)) == 0, "... and what it drew after that, for the draw that follows");
+    ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &none);
+    if (vertices) ID3D11Buffer_Release(vertices);
+  }
+  if (sampler) ID3D11SamplerState_Release(sampler);
+  if (into) ID3D11RenderTargetView_Release(into);
+  if (view) ID3D11ShaderResourceView_Release(view);
+  if (texture) ID3D11Texture2D_Release(texture);
+}
+
 static void test_depth_and_blend(void) {
   D3D11_TEXTURE2D_DESC desc = {SIZE, SIZE, 1, 1, DXGI_FORMAT_D32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_DEPTH_STENCIL, 0, 0};
   ID3D11Texture2D *depth = NULL;
@@ -6581,6 +6639,7 @@ int main(void) {
       test_streamed_offsets();
       test_pixel_constants();
       test_texture();
+  test_sampled_after_drawn();
       test_depth_and_blend();
       test_indexed();
       test_multisample();
