@@ -25,7 +25,7 @@
 namespace graphics {
 
 WebGlAccelerator::WebGlAccelerator(IGraphicsDevice& device, allocators::IAllocator& allocator)
-    : blanks_(allocator), device_(device), allocator_(allocator), programs_(allocator), targets_(allocator), textures_(allocator) {}
+    : blanks_(allocator), device_(device), allocator_(allocator), programs_(allocator), targets_(allocator), textures_(allocator), batch_vertices_(allocator) {}
 
 WebGlAccelerator::~WebGlAccelerator() {
   (void)flush_pending();      // (the draws not yet sent go before what they use)
@@ -605,12 +605,30 @@ static bool same_targets(const RenderPassBegin& a, const RenderPassBegin& b) {
   return true;
 }
 
+// The batch's vertex data (the first `used` bytes of batch_vertices_) into the vertex buffer the batch's draws were recorded with. The map waits for a submit
+// the device left running that may still read the buffer (ICommandBuffer::defer_completion).
+bool WebGlAccelerator::upload_batch(uint64_t used) {
+  if (used == 0) return true;
+  if (!vertex_buffer_ || used > vertex_capacity_ || used > batch_vertices_.size()) return failed("a batch's vertices past the vertex buffer");
+  ByteView mapped = vertex_buffer_->map();
+  ByteView region;
+  if (!mapped.try_subview(0, used, &region)) {
+    vertex_buffer_->unmap();
+    return failed("a vertex buffer the device would not map");
+  }
+  region.copy_from(batch_vertices_.view().first(used));
+  vertex_buffer_->unmap_range(0, used, /*others_unused=*/true);
+  return true;
+}
+
 bool WebGlAccelerator::flush_pending() {
   if (!pending_) return true;
   pending_ = false;
   pending_draws_ = 0;
+  const uint64_t used = vertex_used_;
   vertex_used_ = 0;      // (the batch's vertex data is the GPU's now: the next batch starts the buffer again - unmap_range moves it to a new host resource)
   commands_->end_render_pass();
+  if (!upload_batch(used)) return false;
   if (!commands_->end()) return failed("the device's command buffer refused the commands");
   if (!device_.submit(commands_)) return failed("the device's submit failed");
   return true;
@@ -618,7 +636,12 @@ bool WebGlAccelerator::flush_pending() {
 
 bool WebGlAccelerator::run_pass_on(const RenderPassBegin& pass, uint32_t width, uint32_t height, uint32_t color_count, Program* program, const webgl::AccelState* state,
                                    ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) {
-  if (!commands_) commands_ = device_.create_command_buffer();
+  if (!commands_) {
+    commands_ = device_.create_command_buffer();
+    // (a submit need not wait for the GPU: the buffers and images it uses are read and written afterwards only through map() - asked for again each time -, the
+    // images' own calls and the device's, which wait for it where they must)
+    if (commands_) commands_->defer_completion(true);
+  }
   if (!commands_) return failed("no command buffer");
   // A draw that clears nothing joins the draws before it into the same images (one command buffer, submitted when something else needs the device: flush_pending);
   // a clear, or a pass without a program, is submitted on its own.
@@ -663,15 +686,13 @@ bool WebGlAccelerator::run_pass_on(const RenderPassBegin& pass, uint32_t width, 
         vertex_capacity_ = want;
       }
     }
-    ByteView mapped = vertex_buffer_->map();
+    // (kept until the batch is submitted: upload_batch)
+    const uint64_t end = vertex_at + vertices.size();
+    if (batch_vertices_.size() < end && !batch_vertices_.put_zeros(end - batch_vertices_.size())) return failed("out of memory");
     ByteView region;
-    if (!mapped.try_subview(vertex_at, vertices.size(), &region)) {
-      vertex_buffer_->unmap();
-      return failed("a vertex buffer the device would not map");
-    }
+    if (!batch_vertices_.writable_view().try_subview(vertex_at, vertices.size(), &region)) return failed("a batch's vertices past their buffer");
     region.copy_from(vertices);
-    vertex_buffer_->unmap_range(vertex_at, vertices.size(), /*others_unused=*/vertex_at == 0);
-    vertex_used_ = vertex_at + vertices.size();
+    vertex_used_ = end;
   }
   if (!pending_) {
     commands_->begin();
@@ -733,6 +754,9 @@ bool WebGlAccelerator::run_pass_on(const RenderPassBegin& pass, uint32_t width, 
     return true;
   }
   commands_->end_render_pass();
+  const uint64_t used = vertex_used_;
+  vertex_used_ = 0;
+  if (!upload_batch(used)) return false;
   if (!commands_->end()) return failed("the device's command buffer refused the commands");
   if (!device_.submit(commands_)) return failed("the device's submit failed");
   return true;

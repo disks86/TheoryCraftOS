@@ -23,6 +23,7 @@
 // and the contexts then draw on the CPU: the choice is made per draw by whether the device accepted the shaders, never by a list of device names.
 #pragma once
 #include "Allocators/IAllocator.hpp"
+#include "Utility/ByteBuffer.hpp"
 #include "Graphics/Graphics3D/IGraphicsDevice.hpp"
 #include "Kernel/Sync.hpp"
 #include "ObjectContainer/List.hpp"
@@ -159,6 +160,10 @@ class WebGlAccelerator final : public webgl::IAccelerator {
   }
   IBuffer* vertex_buffer_ = nullptr;
   uint64_t vertex_capacity_ = 0;
+  // The batch's vertex data, kept here until the batch is submitted (upload_batch writes it into vertex_buffer_ then): the device may still be drawing the batch
+  // before with what the buffer holds, and laying out this one's vertices need not wait for that.
+  ByteBuffer batch_vertices_;
+  bool upload_batch(uint64_t used);
 };
 
 }  // namespace graphics
