@@ -1917,6 +1917,13 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
         const ExtraStage* extra = c.stage >= 2 && c.stage < 5 ? p.extra[c.stage - 2].get() : nullptr;
         if (c.stage >= 2 && !extra) continue;
         const List<uint32_t>& shared = c.stage == 0 ? p.vs_shared : (c.stage == 1 ? p.fs_shared : extra->shared);
+        // (most constants are float values taken as they are: their words go into the row in one copy - the device reads little-endian words, as they are kept)
+        const uint32_t comps = c.comps < 4 ? c.comps : 4u;
+        if (c.convert == kTgsiAsIs && comps != 0 && c.slot <= shared.count() && comps <= shared.count() - c.slot) {
+          const ArrayView<const uint32_t> words = shared.view().subview(c.slot, comps);
+          rows.subview(uint64_t{c.row} * 16, uint64_t{comps} * 4).copy_from(words_as_bytes(words));
+          continue;
+        }
         for (uint32_t i = 0; i < c.comps && i < 4; ++i) {
           if (c.slot + i >= shared.count()) continue;
           const uint32_t bits = shared[c.slot + i];
