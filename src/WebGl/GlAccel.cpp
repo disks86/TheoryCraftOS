@@ -1261,6 +1261,63 @@ bool GlContext::hw_draw(ProgramObj& p, const Target& target, uint32_t mode, int3
   return done;
 }
 
+namespace {
+// Two 64-bit hashes of words and bytes, fed together (the kept vertex data's identity: GlContext::HwVertexEntry).
+struct LayoutHash {
+  uint64_t h[2] = {0x9E3779B97F4A7C15ull, 0xC2B2AE3D27D4EB4Full};
+  void word(uint64_t v) {
+    h[0] = (h[0] ^ v) * 0xFF51AFD7ED558CCDull;
+    h[0] ^= h[0] >> 32;
+    h[1] = (h[1] + v) * 0x9FB21C651E98DF25ull;
+    h[1] ^= h[1] >> 29;
+  }
+  // (`size` bytes at `bytes`: the caller's range of a buffer's or the indices' bytes, read a word at a time)
+  void bytes(const uint8_t* bytes, uint64_t size) {
+    word(size);
+    for (; size >= 8; bytes += 8, size -= 8) {
+      uint64_t v;
+      __builtin_memcpy(&v, bytes, 8);
+      word(v);
+    }
+    if (size) {
+      uint64_t v = 0;
+      __builtin_memcpy(&v, bytes, size);
+      word(v);
+    }
+  }
+};
+}  // namespace
+
+const GlContext::HwVertexEntry* GlContext::hw_vertex_find(uint64_t state, const uint64_t data[2]) {
+  for (const UniquePointer<HwVertexEntry>& e : hw_vertex_cache_)
+    if (e->state == state && e->data[0] == data[0] && e->data[1] == data[1]) {
+      e->used = ++hw_vertex_clock_;
+      return e.get();
+    }
+  return nullptr;
+}
+
+void GlContext::hw_vertex_keep(uint64_t state, const uint64_t data[2], uint64_t vertices, uint8_t topology, ConstByteView bytes) {
+  if (bytes.size() > kHwVertexEntryBytes) return;      // (one very large draw would push everything else out)
+  // room: the least lately used go
+  while (hw_vertex_cache_.count() && (hw_vertex_bytes_ + bytes.size() > kHwVertexCacheBytes || hw_vertex_cache_.count() >= kHwVertexEntries)) {
+    uint64_t oldest = 0;
+    for (uint64_t i = 1; i < hw_vertex_cache_.count(); ++i)
+      if (hw_vertex_cache_[i]->used < hw_vertex_cache_[oldest]->used) oldest = i;
+    hw_vertex_bytes_ -= hw_vertex_cache_[oldest]->bytes.size();
+    hw_vertex_cache_.remove_at(oldest);
+  }
+  UniquePointer<HwVertexEntry> e = UniquePointer<HwVertexEntry>::make(a_, a_);
+  if (!e || !e->bytes.append(bytes)) return;      // (no memory to keep it: the next such draw lays it out again)
+  e->state = state;
+  e->data[0] = data[0], e->data[1] = data[1];
+  e->vertices = vertices;
+  e->topology = topology;
+  e->used = ++hw_vertex_clock_;
+  const uint64_t size = e->bytes.size();
+  if (hw_vertex_cache_.push_back(util::move(e))) hw_vertex_bytes_ += size;
+}
+
 bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode, int32_t first, int32_t count, uint32_t index_type, const uint8_t* idx, bool indexed,
                               int32_t instances, const char** why) {
   const auto no = [why](const char* reason) { *why = reason; return false; };
@@ -1449,6 +1506,87 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   };
   bool ok = true;
   uint8_t topology = static_cast<uint8_t>(points ? 2 : (lines ? 1 : 0));
+  ByteBuffer vertices(a_);
+  ConstByteView vertex_data;      // (the draw's vertex data: `vertices`, or what an earlier draw of the same vertices left)
+  uint64_t drawn_vertices = 0;
+  // The draw's vertex data as an earlier draw of the same vertices laid it out (hw_vertex_cache_): looked for by everything the layout below reads - the
+  // arrays, how the draw walks them, and the index and vertex bytes themselves. Left out (laid out each time) when an array would be read past its buffer:
+  // the layout says so.
+  uint64_t layout_state = 0, layout_data[2] = {0, 0};
+  bool layout_known = false;
+  if (count > 0) {
+    const uint32_t index_bytes = index_type == 0x1401 ? 1u : (index_type == 0x1403 ? 2u : 4u);
+    // the vertices the draw reads: the least and the greatest (a restart marker is none)
+    uint64_t least = ~uint64_t{0}, greatest = 0;
+    if (!indexed) {
+      least = static_cast<uint64_t>(first < 0 ? 0 : first);
+      greatest = least + static_cast<uint32_t>(count) - 1;
+    } else {
+      for (int32_t i = 0; i < count; ++i) {
+        const uint32_t v = read_index_value(idx + uint64_t{static_cast<uint32_t>(i)} * index_bytes, index_type);
+        if (restarts && v == restart) continue;
+        const int64_t rebased = static_cast<int64_t>(v) + desktop.base_vertex;
+        const uint64_t at = rebased < 0 ? 0u : static_cast<uint64_t>(rebased);
+        if (at < least) least = at;
+        if (at > greatest) greatest = at;
+      }
+    }
+    LayoutHash state, data;
+    const uint64_t shape[] = {uint64_t{mode}, static_cast<uint64_t>(static_cast<uint32_t>(first)), static_cast<uint64_t>(static_cast<uint32_t>(count)), uint64_t{index_type},
+                             uint64_t{indexed}, static_cast<uint64_t>(static_cast<uint32_t>(instances)), uint64_t{instanced}, uint64_t{desktop.base_instance},
+                             static_cast<uint64_t>(static_cast<int64_t>(desktop.base_vertex)), uint64_t{restarts}, uint64_t{restart}, uint64_t{rotate}, uint64_t{nattr},
+                             uint64_t{p.has_extra()}, uint64_t{tes != nullptr}, uint64_t{gs ? gs->module->gs_input : 0xFFu}, uint64_t{desktop.patch_vertices},
+                             uint64_t{topology}};
+    for (const uint64_t v : shape) state.word(v);
+    bool readable = least <= greatest || indexed;      // (an indexed draw of restart markers alone reads no vertex)
+    for (uint32_t k = 0; k < nattr && readable; ++k) {
+      state.word(uint64_t{t.attributes[k].slot} | (uint64_t{t.attributes[k].convert} << 32));
+      if (!attribs[k]) {
+        state.word(1);
+        continue;
+      }
+      const VertexAttrib& at = *attribs[k];
+      state.word(2 | (uint64_t{at.enabled} << 8) | (uint64_t{at.normalized} << 9) | (uint64_t{at.bgra} << 10) | (uint64_t{at.size} << 16) | (uint64_t{at.type} << 32));
+      if (!at.enabled) {      // (its current value)
+        state.word(at.cur_is_int);
+        for (int i = 0; i < 4; ++i) state.word(at.cur_is_int ? static_cast<uint64_t>(static_cast<uint32_t>(at.cur_i[i])) : uint64_t{f2u(at.cur_f[i])});
+        continue;
+      }
+      const Buffer* b = buffer_at(at.buffer);
+      const uint32_t esize = vertex_attrib_element_bytes(at);
+      const uint32_t stride = at.stride ? at.stride : esize;
+      state.word(uint64_t{stride} | (uint64_t{at.divisor} << 32));
+      state.word(at.offset);
+      // the elements of the array the draw reads: of the vertices, or of the instances
+      const bool per_inst = (instanced & (1u << k)) != 0;
+      uint64_t lo = least, hi = greatest;
+      if (per_inst) {
+        lo = desktop.base_instance;
+        hi = (static_cast<uint32_t>(instances) - 1) / at.divisor + uint64_t{desktop.base_instance};
+      } else if (least > greatest) {
+        continue;      // (no vertex: nothing of it is read)
+      }
+      if (!b || hi > (uint64_t{1} << 32) || at.offset > b->data.size() || hi * stride + esize > b->data.size() - at.offset) {
+        readable = false;
+        break;
+      }
+      // (inside the buffer: checked just above)
+      data.bytes(b->data.view().data() + at.offset + lo * stride, (hi - lo) * stride + esize);
+    }
+    if (readable) {
+      if (indexed) data.bytes(idx, uint64_t{static_cast<uint32_t>(count)} * index_bytes);      // (the caller's `count` indices)
+      layout_state = state.h[0] ^ (state.h[1] << 1);
+      layout_data[0] = data.h[0], layout_data[1] = data.h[1];
+      layout_known = true;
+    }
+  }
+  const HwVertexEntry* kept = layout_known ? hw_vertex_find(layout_state, layout_data) : nullptr;
+  if (kept) {
+    topology = kept->topology;
+    drawn_vertices = kept->vertices;
+    vertex_data = kept->bytes.view();
+    ++hw_stats_.vertex_reuses;
+  } else {
   if (p.has_extra()) {
     // The draw's primitives as the first stage after the vertex shader takes them: patches for tessellation, the geometry shader's input primitive (lists of the
     // device's topologies; adjacency strips become lists as the CPU makes them).
@@ -1516,7 +1654,6 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   for (uint32_t k = 0; k < nattr; ++k) ++((instanced & (1u << k)) ? per_instance : per_vertex);
   const uint64_t vertex_count = tris.count(), instance_count = instanced ? static_cast<uint32_t>(instances) : 0u;
   const uint64_t vertex_bytes = vertex_count * per_vertex * 16, instance_bytes = instance_count * per_instance * 16;
-  ByteBuffer vertices(a_);
   if (!vertices.put_zeros(vertex_bytes + instance_bytes)) return no("out of memory");
   uint32_t largest_vertex = 0;
   for (const int64_t v : tris.view())
@@ -1607,6 +1744,12 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
       }
     }
   }
+
+  drawn_vertices = tris.count();
+  ++hw_stats_.vertex_layouts;
+  if (layout_known) hw_vertex_keep(layout_state, layout_data, drawn_vertices, topology, vertices.view());
+  }      // (laid out)
+  if (!kept) vertex_data = vertices.view();
 
   // uniforms: the CONST rows (zero where no constant is; each constant written into its row, in one pass over them)
   ByteBuffer constants(a_);
@@ -1776,7 +1919,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
         if (st.textures[k] == att.colors[i]) return no("a texture the draw also renders into");
       if (dcopy && st.textures[k] == att.depth) return no("a texture the draw also renders into");
     }
-    if (!acc->draw_images(att, p.accel_program, st, vertices.view(), static_cast<uint32_t>(tris.count()), constants.view())) return no(acc->last_failure() ? acc->last_failure() : "the device failed the draw");
+    if (!acc->draw_images(att, p.accel_program, st, vertex_data, static_cast<uint32_t>(drawn_vertices), constants.view())) return no(acc->last_failure() ? acc->last_failure() : "the device failed the draw");
     for (uint32_t i = 0; i < att.color_count; ++i) copies[i]->set_ahead(true);
     if (dcopy && (st.depth_write || stencil_writes)) {
       dcopy->set_ahead(true);
@@ -1787,7 +1930,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   }
   if (!hw_valid_ && !hw_upload(acc)) return no("the device picture is out of date");
   if (depth_test && hw_depth_stale_) return no("the device depth is out of date");      // (the upload's depth was refused)
-  if (!acc->draw(hw_target_, p.accel_program, st, vertices.view(), static_cast<uint32_t>(tris.count()), constants.view())) {
+  if (!acc->draw(hw_target_, p.accel_program, st, vertex_data, static_cast<uint32_t>(drawn_vertices), constants.view())) {
     hw_valid_ = false;   // the device may have drawn part of it: the caller reads the picture back and goes on on the CPU
     return no(acc->last_failure() ? acc->last_failure() : "the device failed the draw");
   }

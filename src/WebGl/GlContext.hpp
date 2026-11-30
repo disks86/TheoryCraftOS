@@ -640,6 +640,8 @@ class GlContext final : public shader::ITextureHost {
   struct HardwareStats {
     uint64_t gpu_draws = 0, cpu_draws = 0;
     uint64_t gpu_clears = 0;   // clears of framebuffer objects done on the device (the default framebuffer's are not counted)
+    // device draws whose vertex data was laid out for them, and those that took the data an earlier draw of the same vertices left (hw_vertex_cache_)
+    uint64_t vertex_layouts = 0, vertex_reuses = 0;
     const char* last_refusal = nullptr;
     // the reasons draws went to the CPU, and how many each (the first kReasons distinct ones)
     static constexpr uint32_t kReasons = 16;
@@ -1079,6 +1081,24 @@ class GlContext final : public shader::ITextureHost {
   bool hw_upload(IAccelerator* acc);
   uint32_t hw_w_ = 0, hw_h_ = 0;    // the size of hw_target_
   HardwareStats hw_stats_;
+  // The vertex data of device draws, kept: a draw of the same vertices - the same arrays, indices and bytes in the buffers it reads, which is what most
+  // draws of a scene are, frame after frame - takes it as it was laid out before (hw_draw_inner). An entry is known by a hash of everything that shapes the
+  // layout (`state`) and two of the index and vertex bytes the draw reads (`data`), not by counters the buffers' many writers would have to keep; the least
+  // lately used go when the bytes kept pass kHwVertexCacheBytes.
+  struct HwVertexEntry {
+    explicit HwVertexEntry(allocators::IAllocator& a) : bytes(a) {}
+    uint64_t state = 0, data[2] = {0, 0};
+    uint64_t vertices = 0;      // (the draw's vertices: the device's count)
+    uint8_t topology = 0;
+    uint64_t used = 0;          // (hw_vertex_clock_ when it was last taken)
+    ByteBuffer bytes;
+  };
+  static constexpr uint64_t kHwVertexCacheBytes = 192ull * 1024 * 1024, kHwVertexEntryBytes = 32ull * 1024 * 1024;
+  static constexpr uint64_t kHwVertexEntries = 4096;
+  List<UniquePointer<HwVertexEntry>> hw_vertex_cache_{a_};
+  uint64_t hw_vertex_bytes_ = 0, hw_vertex_clock_ = 0;
+  const HwVertexEntry* hw_vertex_find(uint64_t state, const uint64_t data[2]);
+  void hw_vertex_keep(uint64_t state, const uint64_t data[2], uint64_t vertices, uint8_t topology, ConstByteView bytes);
   static constexpr uint32_t kMaxLoggedPrograms = 4;
   uint32_t hw_logged_ = 0;   // (programs whose refusal went to accelerator_log())
   AccelTextureCache hw_textures_;   // the device copies of the textures the accelerated draws sampled, by GL name

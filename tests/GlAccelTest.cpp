@@ -346,6 +346,72 @@ static void test_hardware_draw_and_readback() {
   CHECK(a.live == 0);
 }
 
+// The vertex data of a draw is kept: a draw of the same vertices takes it as it was laid out; a byte of a buffer it reads, another range of vertices, other
+// indices or another array changed, and it is laid out again - and what the device is given is right each time.
+static void test_vertex_data_kept() {
+  TestAllocator a;
+  FakeAccel fake;
+  set_accelerator(&fake);
+  {
+    GlContext gl(a, false, 64, 64, noaa());
+    Scene sc(gl);
+    sc.setup(kVs, kFs);
+    gl.clear_color(0, 0, 0, 1);
+    gl.clear(0x4000 | 0x100);
+    gl.draw_arrays(4, 0, 3, 1);
+    CHECK(fake.draws == 1 && gl.hardware_stats().vertex_layouts == 1 && gl.hardware_stats().vertex_reuses == 0);
+    CHECK(fake.first_vertex[0] == 1 && fake.first_vertex[1] == 0 && fake.vertex_bytes == 3 * 2 * 16);
+    gl.draw_arrays(4, 0, 3, 1);      // (the same again: kept)
+    gl.draw_arrays(4, 0, 3, 1);
+    CHECK(fake.draws == 3 && gl.hardware_stats().vertex_layouts == 1 && gl.hardware_stats().vertex_reuses == 2);
+    CHECK(fake.first_vertex[0] == 1 && fake.first_vertex[1] == 0 && fake.last_count == 3 && fake.vertex_bytes == 3 * 2 * 16);
+    // one float of the buffer changed (the first vertex's green): laid out again, with the new value
+    const float green = 0.5f;
+    gl.buffer_sub_data(0x8892, 12, ConstByteView(reinterpret_cast<const uint8_t*>(&green), 4));
+    gl.draw_arrays(4, 0, 3, 1);
+    CHECK(gl.hardware_stats().vertex_layouts == 2 && fake.first_vertex[0] == 1 && fake.first_vertex[1] == 0.5f);
+    // ... and back: the first layout is still kept
+    const float zero = 0.0f;
+    gl.buffer_sub_data(0x8892, 12, ConstByteView(reinterpret_cast<const uint8_t*>(&zero), 4));
+    gl.draw_arrays(4, 0, 3, 1);
+    CHECK(gl.hardware_stats().vertex_layouts == 2 && gl.hardware_stats().vertex_reuses == 3 && fake.first_vertex[1] == 0);
+    // the same arrays walked another way (a strip) are another draw
+    gl.draw_arrays(5, 0, 3, 1);
+    CHECK(gl.hardware_stats().vertex_layouts == 3 && fake.last_count == 3);
+    // indices: the same ones are kept, others are not, and the device gets the vertices they name
+    const uint32_t ib = gl.create_buffer();
+    gl.bind_buffer(0x8893, ib);
+    const uint16_t order[3] = {2, 1, 0};
+    gl.buffer_data(0x8893, ConstByteView(reinterpret_cast<const uint8_t*>(order), sizeof order), 0, 0x88E4);
+    gl.draw_elements(4, 3, 0x1403, 0, 1);
+    CHECK(gl.get_error() == 0 && gl.hardware_stats().vertex_layouts == 4 && fake.last_count == 3);
+    gl.draw_elements(4, 3, 0x1403, 0, 1);
+    CHECK(gl.hardware_stats().vertex_layouts == 4 && gl.hardware_stats().vertex_reuses == 4);
+    const uint16_t other[3] = {0, 2, 1};
+    gl.buffer_sub_data(0x8893, 0, ConstByteView(reinterpret_cast<const uint8_t*>(other), sizeof other));
+    gl.draw_elements(4, 3, 0x1403, 0, 1);
+    CHECK(gl.hardware_stats().vertex_layouts == 5 && gl.hardware_stats().vertex_reuses == 4);
+    // an array read another way (the colour from the positions' place) is another layout
+    const int32_t cl = gl.get_attrib_location(sc.prog, "col");
+    gl.vertex_attrib_pointer(static_cast<uint32_t>(cl), 2, 0x1406, false, 20, 0, false);
+    gl.draw_arrays(4, 0, 3, 1);
+    CHECK(gl.hardware_stats().vertex_layouts == 6 && fake.first_vertex[0] == -1 && fake.first_vertex[1] == -1 && fake.first_vertex[2] == 0 && fake.first_vertex[3] == 1);
+    // a disabled array's current value is part of it
+    gl.enable_vertex_attrib(static_cast<uint32_t>(cl), false);
+    const float tint[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    gl.vertex_attrib_value(static_cast<uint32_t>(cl), tint, nullptr);
+    gl.draw_arrays(4, 0, 3, 1);
+    CHECK(gl.hardware_stats().vertex_layouts == 7 && fake.first_vertex[0] == 0.25f && fake.first_vertex[2] == 0.75f);
+    const float other_tint[4] = {0.5f, 0.5f, 0.5f, 1.0f};
+    gl.vertex_attrib_value(static_cast<uint32_t>(cl), other_tint, nullptr);
+    gl.draw_arrays(4, 0, 3, 1);
+    CHECK(gl.hardware_stats().vertex_layouts == 8 && fake.first_vertex[0] == 0.5f);
+    CHECK(gl.hardware_stats().cpu_draws == 0);
+  }
+  set_accelerator(nullptr);
+  CHECK(a.live == 0);
+}
+
 static void test_fallbacks() {
   TestAllocator a;
   FakeAccel fake;
@@ -1952,6 +2018,7 @@ int main() {
   test_batched_topologies();
   test_depth_only_framebuffer();
   test_hardware_draw_and_readback();
+  test_vertex_data_kept();
   test_fallbacks();
   test_wide_device_state();
   test_device_only_clear();
