@@ -466,6 +466,41 @@ void read_attrib(const VertexAttrib& at, const uint8_t* base, uint32_t comps, bo
 }
 }  // namespace
 
+GlContext::IndexRange GlContext::index_range(const Buffer& buffer, uint64_t offset, uint32_t count, uint32_t type, bool restarts, uint32_t restart) {
+  uint64_t h = buffer.stamp * 0x9E3779B97F4A7C15ull;
+  h = (h ^ offset) * 0xFF51AFD7ED558CCDull;
+  h = (h ^ (uint64_t{count} << 32 | type)) * 0xC2B2AE3D27D4EB4Full;
+  h = (h ^ (uint64_t{restart} << 1 | uint64_t{restarts})) * 0x9FB21C651E98DF25ull;
+  IndexRangeEntry& e = index_ranges_[(h >> 40) % kIndexRanges];
+  if (e.stamp == buffer.stamp && e.offset == offset && e.count == count && e.type == type && e.restarts == restarts && (!restarts || e.restart == restart)) return e.range;
+  IndexRange r;
+  const uint32_t size = type == 0x1401 ? 1u : (type == 0x1403 ? 2u : 4u);
+  ConstByteView bytes;
+  if (!buffer.data.view().try_subview(offset, uint64_t{count} * size, &bytes)) return r;
+  ++index_scans_;
+  const auto take = [&](uint32_t v) {
+    if (restarts && v == restart) return;
+    if (v < r.lowest) r.lowest = v;
+    if (v > r.highest) r.highest = v;
+    r.any = true;
+  };
+  if (size == 1) {
+    for (const uint8_t v : bytes) take(v);
+  } else if (size == 2) {
+    for (uint64_t i = 0; i < bytes.size(); i += 2) take(uint32_t{bytes[i]} | uint32_t{bytes[i + 1]} << 8);
+  } else {
+    for (uint64_t i = 0; i < bytes.size(); i += 4) take(uint32_t{bytes[i]} | uint32_t{bytes[i + 1]} << 8 | uint32_t{bytes[i + 2]} << 16 | uint32_t{bytes[i + 3]} << 24);
+  }
+  e.stamp = buffer.stamp;
+  e.offset = offset;
+  e.count = count;
+  e.type = type;
+  e.restarts = restarts;
+  e.restart = restart;
+  e.range = r;
+  return r;
+}
+
 uint32_t GlContext::fetch_index(const uint8_t* idx, uint32_t type, uint32_t i) const {
   const uint32_t sz = type == 0x1401 ? 1 : (type == 0x1403 ? 2 : 4);
   return read_index(idx + uint64_t{i} * sz, type);
@@ -606,10 +641,7 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
     const uint32_t fixed_restart = index_type == 0x1401 ? 0xFF : (index_type == 0x1403 ? 0xFFFF : 0xFFFFFFFFu);
     const bool restarts = !desktop.active || desktop.primitive_restart || desktop.primitive_restart_fixed;
     const uint32_t restart = !desktop.active || desktop.primitive_restart_fixed ? fixed_restart : desktop.restart_index;
-    for (int32_t i = 0; i < count; ++i) {
-      const uint32_t v = fetch_index(idx, index_type, static_cast<uint32_t>(i));
-      if ((!restarts || v != restart) && v > max_index) max_index = v;
-    }
+    max_index = index_range(*eb, index_offset, static_cast<uint32_t>(count), index_type, restarts, restart).highest;      // (0 when there is none)
     if (desktop.base_vertex < 0 && max_index < static_cast<uint32_t>(-desktop.base_vertex)) max_index = 0;
     else max_index = static_cast<uint32_t>(static_cast<int64_t>(max_index) + desktop.base_vertex);
   } else {

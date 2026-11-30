@@ -334,16 +334,24 @@ void GlApi::draw_any(uint32_t mode, int32_t first, int32_t count, uint32_t type,
     const bool restarts = gl_.desktop.primitive_restart || gl_.desktop.primitive_restart_fixed;
     const uint32_t restart = gl_.desktop.primitive_restart_fixed ? (type == GL_UNSIGNED_BYTE ? 0xFFu : type == GL_UNSIGNED_SHORT ? 0xFFFFu : 0xFFFFFFFFu) : gl_.desktop.restart_index;
     bool any = false;
-    for (int32_t i = 0; i < count; ++i) {
-      const uint32_t v = read_index_at(index_bytes, isize, static_cast<uint64_t>(i));
-      if (restarts && v == restart) continue;
-      const int64_t rebased = int64_t{v} + base_vertex;
-      if (rebased < 0) { error(GL_INVALID_OPERATION); return; }
-      if (rebased < lowest) lowest = rebased;
-      if (rebased > highest) highest = rebased;
-      any = true;
+    if (element) {
+      // (the element buffer's indices: their range is kept from the draw before, while the buffer is as it was)
+      const webgl::GlContext::IndexRange range = gl_.index_range(*element, index_offset, static_cast<uint32_t>(count), type, restarts, restart);
+      any = range.any;
+      lowest = int64_t{range.lowest} + base_vertex;
+      highest = int64_t{range.highest} + base_vertex;
+    } else {
+      for (int32_t i = 0; i < count; ++i) {
+        const uint32_t v = read_index_at(index_bytes, isize, static_cast<uint64_t>(i));
+        if (restarts && v == restart) continue;
+        const int64_t rebased = int64_t{v} + base_vertex;
+        if (rebased < lowest) lowest = rebased;
+        if (rebased > highest) highest = rebased;
+        any = true;
+      }
     }
     if (!any) return;
+    if (lowest < 0) { error(GL_INVALID_OPERATION); return; }
   }
   if (!prepare_draw(mode, lowest, highest, static_cast<uint32_t>(instances))) { finish_draw(); return; }
   gl_.desktop.base_vertex = base_vertex;

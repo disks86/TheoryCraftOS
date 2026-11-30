@@ -1002,6 +1002,34 @@ class GlContext final : public shader::ITextureHost {
 
   struct VertexOut;
   bool run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t index_type, uint64_t index_offset, int32_t instances, bool indexed);
+
+ public:
+  // The least and the greatest of `count` indices of `type` (GL_UNSIGNED_BYTE, _SHORT or _INT) at `offset` of a buffer, those that are `restart` left out when
+  // `restarts`; `any` false when there is none (or they do not lie in the buffer). Every indexed draw asks, twice (the client arrays' range, the bounds of the
+  // vertex buffers): the answer is kept by the buffer's stamp, so the indices of a draw that comes again are not read again.
+  struct IndexRange {
+    uint32_t lowest = 0xFFFFFFFFu, highest = 0;
+    bool any = false;
+  };
+  IndexRange index_range(const Buffer& buffer, uint64_t offset, uint32_t count, uint32_t type, bool restarts, uint32_t restart);
+  // (the same of the buffer object `name`; none when there is no such buffer)
+  IndexRange index_range_of(uint32_t name, uint64_t offset, uint32_t count, uint32_t type, bool restarts, uint32_t restart) {
+    const Buffer* b = buffer_at(name);
+    return b ? index_range(*b, offset, count, type, restarts, restart) : IndexRange();
+  }
+  // (how many of those were answered by reading the indices)
+  uint64_t index_scans() const { return index_scans_; }
+
+ private:
+  struct IndexRangeEntry {
+    uint64_t stamp = 0, offset = 0;      // (stamp 0: no entry - no buffer has it)
+    uint32_t count = 0, type = 0, restart = 0;
+    bool restarts = false;
+    IndexRange range;
+  };
+  static constexpr uint32_t kIndexRanges = 1024;      // (a table addressed by a hash of the question: a newer one takes the place of an older)
+  IndexRangeEntry index_ranges_[kIndexRanges];
+  uint64_t index_scans_ = 0;
   // run_draw's way through the geometry and tessellation stages (and adjacency primitives without them); the lambdas are run_draw's (GlDraw.cpp).
   template <class RunVertex, class ShadeVertex, class EmitTriangle, class EmitLine, class Pipe>
   bool draw_through_stages(ProgramObj& p, uint32_t mode, int32_t count, int32_t instances, int32_t first, const uint8_t* idx, uint32_t index_type, bool indexed, bool restart_ok,

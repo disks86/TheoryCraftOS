@@ -855,6 +855,45 @@ static void test_device_accelerator() {
   CHECK(a.live == 0);
 }
 
+// The range of a draw's indices is read once for a buffer's contents: asked again it is known, until the buffer is written.
+static void test_index_range_kept() {
+  TestAllocator a;
+  {
+    GlContext gl(a, false, 16, 16, noaa());
+    const uint32_t ib = gl.create_buffer();
+    gl.bind_buffer(0x8893, ib);
+    const uint16_t order[6] = {7, 2, 0xFFFF, 9, 3, 5};
+    gl.buffer_data(0x8893, ConstByteView(reinterpret_cast<const uint8_t*>(order), sizeof order), 0, 0x88E4);
+    {
+      GlContext::IndexRange r = gl.index_range_of(ib, 0, 6, 0x1403, true, 0xFFFF);
+      CHECK(r.any && r.lowest == 2 && r.highest == 9 && gl.index_scans() == 1);
+      r = gl.index_range_of(ib, 0, 6, 0x1403, true, 0xFFFF);
+      CHECK(r.any && r.lowest == 2 && r.highest == 9 && gl.index_scans() == 1);
+      // another question of the same buffer is another answer: no restart, a part of it, other sizes of index
+      r = gl.index_range_of(ib, 0, 6, 0x1403, false, 0);
+      CHECK(r.highest == 0xFFFF && gl.index_scans() == 2);
+      r = gl.index_range_of(ib, 6, 3, 0x1403, true, 0xFFFF);
+      CHECK(r.lowest == 3 && r.highest == 9 && gl.index_scans() == 3);
+      r = gl.index_range_of(ib, 0, 12, 0x1401, false, 0);
+      CHECK(r.lowest == 0 && r.highest == 0xFF && gl.index_scans() == 4);
+      r = gl.index_range_of(ib, 0, 3, 0x1405, false, 0);
+      CHECK(r.lowest == 0x00020007u && r.highest == 0x0009FFFFu && gl.index_scans() == 5);
+      // nothing but restarts, and indices past the buffer: none
+      r = gl.index_range_of(ib, 4, 1, 0x1403, true, 0xFFFF);
+      CHECK(!r.any);
+      r = gl.index_range_of(ib, 8, 6, 0x1403, false, 0);
+      CHECK(!r.any);
+      // written: read again
+      const uint64_t scans = gl.index_scans();
+      const uint16_t one = 40;
+      gl.buffer_sub_data(0x8893, 0, ConstByteView(reinterpret_cast<const uint8_t*>(&one), 2));
+      r = gl.index_range_of(ib, 0, 6, 0x1403, true, 0xFFFF);
+      CHECK(r.lowest == 2 && r.highest == 40 && gl.index_scans() == scans + 1);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 // A target's colour shown from the device: copied there into a picture of its own, the same one frame after frame; not on a device that cannot copy.
 static void test_device_shows_target() {
   TestAllocator a;
@@ -2311,6 +2350,7 @@ int main() {
   test_depth_only_clear_on_the_device();
   test_device_picture_kept_over_a_swap();
   test_device_shows_target();
+  test_index_range_kept();
   test_fallbacks();
   test_wide_device_state();
   test_device_only_clear();
