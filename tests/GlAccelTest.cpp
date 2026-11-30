@@ -1133,9 +1133,27 @@ static void test_depth_only_images() {
     CHECK(acc.draw_images(att, prog, st, ConstByteView(vertices, sizeof vertices), 3, ConstByteView()));
     pl = static_cast<const FakePipeline*>(dev.commands.pipeline);
     CHECK(dev.commands.draws == 2 && pl && pl->desc.blend.write_mask == 0 && !pl->desc.independent_blend && pl->desc.depth_compare == graphics::CompareOp::Less);
-    dev.features = 0;
-    st.custom_blend = false;
-    st.per_target = false;
+    acc.destroy_texture(depth);
+    acc.destroy_program(prog);
+  }
+  CHECK(dev.images == 0 && dev.modules == 0 && dev.pipelines == 0);
+  // a device without colour masks (an accelerator knows its device from when it was made)
+  dev.features = 0;
+  {
+    graphics::WebGlAccelerator acc(dev, a);
+    const uint32_t prog = acc.create_program("VERT\nEND\n", "FRAG\nEND\n", 2, 1, 0);
+    const uint32_t depth = acc.create_image(8, 4, webgl::AccelFormat::Depth, 1);
+    CHECK(prog != 0 && depth != 0);
+    AccelAttachments att;
+    att.depth = depth;
+    AccelState st;
+    st.vp_w = 8;
+    st.vp_h = 4;
+    st.depth_far = 1;
+    st.depth_test = true;
+    st.depth_write = true;
+    st.blend = true;
+    uint8_t vertices[3 * 2 * 16] = {};
     CHECK(!acc.draw_images(att, prog, st, ConstByteView(vertices, sizeof vertices), 3, ConstByteView()));
     CHECK(acc.last_failure() && strstr(acc.last_failure(), "colour masks") != nullptr);
     acc.destroy_texture(depth);

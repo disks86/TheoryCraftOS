@@ -182,6 +182,10 @@ class WebGlAccelerator final : public webgl::IAccelerator {
   };
   List<UniquePointer<KeptSlab>> kept_slabs_;
   List<Kept> kept_;      // (keep_vertices' number - 1)
+  // (the device's description and what it makes of the accelerator's limits, as they were when the accelerator was made: limits())
+  static webgl::AccelLimits limits_of(const DeviceInfo& info);
+  const DeviceInfo info_;
+  const webgl::AccelLimits limits_;
   bool cannot_show_ = false;      // (show_target: the device does not copy between its images - asked once)
 };
 

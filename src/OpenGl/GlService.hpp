@@ -100,8 +100,10 @@ class GlService {
     ContextRequest request;
     uint32_t frames_since_report = 0;   // (swaps of its surface since its draw statistics were last reported)
   };
-  static constexpr uint32_t kReportFrames = 30;
-  static constexpr uint64_t kReportDraws = 5000;
+  // (seldom: a line of the log is a port write a character, each one an exit to the hypervisor - at 30 frames and 5000 draws a program of 2000 draws a frame
+  // wrote five lines a second, 6% of its CPU time)
+  static constexpr uint32_t kReportFrames = 600;
+  static constexpr uint64_t kReportDraws = 500000;
   struct Surface {
     uint64_t window = 0;
     UniquePointer<GlSurface> surface;

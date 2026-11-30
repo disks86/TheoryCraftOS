@@ -25,7 +25,7 @@
 namespace graphics {
 
 WebGlAccelerator::WebGlAccelerator(IGraphicsDevice& device, allocators::IAllocator& allocator)
-    : blanks_(allocator), device_(device), allocator_(allocator), programs_(allocator), targets_(allocator), textures_(allocator), batch_vertices_(allocator), kept_slabs_(allocator), kept_(allocator) {}
+    : blanks_(allocator), device_(device), allocator_(allocator), programs_(allocator), targets_(allocator), textures_(allocator), batch_vertices_(allocator), kept_slabs_(allocator), kept_(allocator), info_(device.info()), limits_(limits_of(info_)) {}
 
 WebGlAccelerator::~WebGlAccelerator() {
   (void)flush_pending();      // (the draws not yet sent go before what they use)
@@ -58,14 +58,19 @@ void WebGlAccelerator::destroy_program_locked(Program& p) {
 }
 
 // What the device takes: its push constants as CONST rows, its vertex attributes, varyings and texture units.
+// (what the device is does not change while it lives: asked once - every draw asks for the limits, and a DeviceInfo is not small)
 webgl::AccelLimits WebGlAccelerator::limits() const {
-  const DeviceInfo info = device_.info();
+  webgl::AccelLimits l = limits_;
+  l.kept_vertices = device_.buffers_in_place();
+  return l;
+}
+
+webgl::AccelLimits WebGlAccelerator::limits_of(const DeviceInfo& info) {
   webgl::AccelLimits l;
   // (a device with larger constant blocks: those - the GL path's programs have many uniforms)
   const uint32_t most = info.limits.shader_constant_bytes > info.max_push_constant_bytes ? info.limits.shader_constant_bytes : info.max_push_constant_bytes;
   const uint32_t rows = (most < kMaxShaderConstantBytes ? most : kMaxShaderConstantBytes) / 16;
   l.const_rows = rows < 8 ? 8 : rows;
-  l.kept_vertices = device_.buffers_in_place();
   l.attributes = info.limits.vertex_attributes < kMaxVertexAttributes ? info.limits.vertex_attributes : kMaxVertexAttributes;
   l.varyings = info.limits.varyings < kMaxVaryings ? info.limits.varyings : kMaxVaryings;
   const uint32_t units = info.limits.texture_units < kMaxTextureUnits ? info.limits.texture_units : kMaxTextureUnits;
@@ -129,7 +134,7 @@ bool WebGlAccelerator::takes_blocks(webgl::AccelBlocks blocks) const {
   const Format f = blocks_format(blocks);
   if (f == Format::Undefined) return false;
   // (BC1-3 are the device's with kFeatureCompressedFormats; the others when it keeps them as blocks - kFormatNative - and samples them)
-  if (static_cast<uint32_t>(f) < static_cast<uint32_t>(Format::R8Unorm)) return (device_.info().features & kFeatureCompressedFormats) != 0;
+  if (static_cast<uint32_t>(f) < static_cast<uint32_t>(Format::R8Unorm)) return (info_.features & kFeatureCompressedFormats) != 0;
   const uint32_t caps = device_.format_caps(f);
   return (caps & kFormatSampled) && (caps & kFormatNative) && (caps & kFormatMipmaps);
 }
@@ -323,12 +328,12 @@ void WebGlAccelerator::destroy_program(uint32_t handle) {
 uint32_t WebGlAccelerator::create_texture(uint32_t w, uint32_t h) { return make_texture(w, h, webgl::AccelFormat::Rgba8, 1, false); }
 
 uint32_t WebGlAccelerator::create_texture_float(uint32_t w, uint32_t h) {
-  if (!(device_.info().features & kFeatureFloatFormats)) return 0;
+  if (!(info_.features & kFeatureFloatFormats)) return 0;
   return make_texture(w, h, webgl::AccelFormat::Rgba32F, 1, false);
 }
 
 uint32_t WebGlAccelerator::create_image(uint32_t w, uint32_t h, webgl::AccelFormat format, uint32_t levels) {
-  const uint32_t features = device_.info().features;
+  const uint32_t features = info_.features;
   using webgl::AccelFormat;
   if ((format == AccelFormat::Rgba16F || format == AccelFormat::Rgba32F) && !(features & kFeatureFloatFormats)) return 0;
   if (format == AccelFormat::Rgba8Srgb && !(features & kFeatureSrgbFormats)) return 0;
@@ -359,10 +364,10 @@ uint32_t WebGlAccelerator::make_texture(uint32_t w, uint32_t h, webgl::AccelForm
     case webgl::AccelFormat::DepthStencil: d.format = Format::D32Float; d.stencil = true; break;
   }
   if (format == webgl::AccelFormat::Depth || format == webgl::AccelFormat::DepthStencil) {
-    if (format == webgl::AccelFormat::DepthStencil && !device_.info().limits.stencil) return 0;
+    if (format == webgl::AccelFormat::DepthStencil && !info_.limits.stencil) return 0;
     if (!renderable) return 0;
     // (sampled as well when the device can: a depth texture a later draw reads)
-    d.usage = kImageDepthAttachment | (device_.info().limits.sampled_depth ? kImageSampled : 0u);
+    d.usage = kImageDepthAttachment | (info_.limits.sampled_depth ? kImageSampled : 0u);
   } else {
     d.usage = kImageSampled | (renderable ? kImageColorAttachment : 0u);
   }
@@ -532,7 +537,7 @@ IPipeline* WebGlAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
     d.alpha_blend = s.blend;
   }
   if (s.per_target) {      // (each colour target its own blending and mask: target 0 the fields above, the others target_blend)
-    if (!s.custom_blend || !(device_.info().features & kFeatureIndependentBlend)) return nullptr;
+    if (!s.custom_blend || !(info_.features & kFeatureIndependentBlend)) return nullptr;
     const auto blend_of = [](const webgl::AccelState::TargetBlend& t, BlendState* b) {
       if (t.src_rgb > 10 || t.dst_rgb > 10 || t.src_alpha > 10 || t.dst_alpha > 10 || t.op_rgb > 4 || t.op_alpha > 4) return false;
       b->custom = true;
@@ -552,7 +557,7 @@ IPipeline* WebGlAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
       if (!blend_of(s.targets[i], &d.target_blend[i - 1])) return nullptr;
   }
   if (s.stencil_test) {
-    if (!device_.info().limits.stencil || s.stencil_compare > 7 || s.stencil_fail > 7 || s.stencil_depth_fail > 7 || s.stencil_pass > 7) return nullptr;
+    if (!info_.limits.stencil || s.stencil_compare > 7 || s.stencil_fail > 7 || s.stencil_depth_fail > 7 || s.stencil_pass > 7) return nullptr;
     d.stencil.enable = true;
     d.stencil.compare = static_cast<CompareOp>(s.stencil_compare);
     d.stencil.fail_op = static_cast<StencilOp>(s.stencil_fail);
@@ -563,7 +568,7 @@ IPipeline* WebGlAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
     d.stencil.write_mask = s.stencil_write_mask;
   }
   if (s.depth_bias_modes) {
-    if (!device_.info().limits.depth_bias) return nullptr;
+    if (!info_.limits.depth_bias) return nullptr;
     d.depth_bias_modes = s.depth_bias_modes & 7;
     d.depth_bias_slope = bias_slope;
     d.depth_bias_units = bias_units;
@@ -889,7 +894,7 @@ bool WebGlAccelerator::clear(uint32_t handle, bool color, const float rgba[4], b
 
 bool WebGlAccelerator::draw_checks(Program& p, const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) {
   if (vertex_count == 0 || constants.size() > kMaxShaderConstantBytes || constants.size() % 16) return failed("no vertices, or constants of a size the device has not");
-  const DeviceInfo info = device_.info();
+  const DeviceInfo& info = info_;
   // the vertex data: per vertex the attributes that are not per instance, then (AccelState::instanced) per instance the others
   if (p.attributes > 16 || (state.instanced >> p.attributes)) return failed("attributes the device has not");
   const uint32_t instanced = static_cast<uint32_t>(__builtin_popcount(state.instanced));
@@ -940,7 +945,7 @@ IImage* WebGlAccelerator::blank_color(uint32_t w, uint32_t h) {
 
 bool WebGlAccelerator::images_pass(const webgl::AccelAttachments& a, RenderPassBegin* pass, uint32_t* width, uint32_t* height) {
   if (a.color_count > kMaxColorTargets || a.color_count > webgl::kAccelMaxColors) return failed("more colour images than the device draws into");
-  const DeviceInfo info = device_.info();
+  const DeviceInfo& info = info_;
   if (a.color_count > 1 && (!(info.features & kFeatureMultipleTargets) || a.color_count > info.limits.color_targets)) return failed("more colour images than the device draws into");
   uint32_t w = 0, h = 0;
   const auto same_size = [&](const Texture& t) {
@@ -1001,7 +1006,7 @@ bool WebGlAccelerator::draw_images(const webgl::AccelAttachments& a, uint32_t pr
   if (a.color_count == 0) {
     // A framebuffer with no colour image (a depth-only pass) writes no colour whatever the program outputs (GL 4.6 17.4.2), but the pass has the blank colour
     // image, which must never be written: the draw runs with every colour channel masked off, through the device's blend state.
-    if (!(device_.info().features & kFeatureBlendState)) return failed("a depth-only draw on a device without colour masks");
+    if (!(info_.features & kFeatureBlendState)) return failed("a depth-only draw on a device without colour masks");
     webgl::AccelState masked = state;
     if (!masked.custom_blend) {   // (the defaults' meaning in the custom fields: no blending, a depth test that passes when closer or equal)
       masked.custom_blend = true;
@@ -1029,7 +1034,7 @@ uint32_t WebGlAccelerator::add_texture(UniquePointer<Texture>&& t) {
 }
 
 uint32_t WebGlAccelerator::create_layered(uint32_t w, uint32_t h, uint32_t layers, webgl::AccelKind kind) {
-  if (!(device_.info().features & kFeatureTextureKinds) || w == 0 || h == 0 || layers == 0 || layers > kMaxTextureLayers) return 0;
+  if (!(info_.features & kFeatureTextureKinds) || w == 0 || h == 0 || layers == 0 || layers > kMaxTextureLayers) return 0;
   if (kind == webgl::AccelKind::Cube && (layers != 6 || w != h)) return 0;
   kernel::ScopedMutex guard(lock_);
   UniquePointer<Texture> t = UniquePointer<Texture>::make(allocator_);
@@ -1183,7 +1188,7 @@ bool WebGlAccelerator::read_image(uint32_t handle, ByteView pixels) {
 // The planes of a depth image to or from `bytes` (`out` null: written to the image from `in`; else read into *out): 4 bytes a texel - the depth as a float -, or with
 // `stencil` 8 - the depth, then the stencil in a word -, all little-endian, level 0, rows as the image's colour transfers have them.
 bool WebGlAccelerator::depth_planes(IImage& image, bool stencil, ConstByteView in, ByteView* out, uint32_t layer) {
-  if (!(device_.info().features2 & kFeature2DepthCopies)) return false;
+  if (!(info_.features2 & kFeature2DepthCopies)) return false;
   const Extent2D e = image.extent();
   const uint64_t texels = uint64_t{e.width} * e.height, texel = stencil ? 8u : 4u;
   if ((out ? out->size() : in.size()) != texels * texel) return false;
