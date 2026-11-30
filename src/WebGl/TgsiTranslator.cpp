@@ -2805,7 +2805,9 @@ bool Gen::tex_call(const Node& n, Val* out) {
   // (a 3D, cube or array texture: three coordinates, no comparison, no size row)
   const bool volume = dim == kDim3D || dim == kDimCube || dim == kDim2DArray || dim == kDimMultisampledArray;
   const bool multisampled = dim == kDimMultisampled || dim == kDimMultisampledArray;
-  if (volume && (shadow || size_query || legacy)) return fail("a lookup of a 3D, cube or array texture the device cannot take");
+  // (but a comparison with a 2D array of depths - sampler2DArrayShadow, the shadow maps of a cascade -: s, t, the layer, then the reference)
+  const bool shadow_array = shadow && dim == kDim2DArray && !legacy && !size_query;
+  if (volume && (shadow || size_query || legacy) && !shadow_array) return fail("a lookup of a 3D, cube or array texture the device cannot take");
   if (multisampled && !fetch && !size_query) return fail("a lookup of a multisampled texture the device cannot take");
   if (fetch && (shadow || dim == kDimCube)) return fail("a texel fetch the device cannot take");
   if (volume && proj && dim != kDim3D) return fail("a projective lookup of a cube or array texture");
@@ -2902,7 +2904,7 @@ bool Gen::tex_call(const Node& n, Val* out) {
   // what the coordinate holds: s (and t but in 1D), the reference of a comparison in its third component, a projective lookup's q last
   const uint32_t nc = coord.rows;
   const uint32_t plain_count = volume ? 3u : (dim == kDim1D ? 1u : 2u);
-  const uint32_t needed = (shadow ? 3u : plain_count) + (proj ? 1u : 0u);
+  const uint32_t needed = (shadow_array ? 4u : shadow ? 3u : plain_count) + (proj ? 1u : 0u);
   if (nc < needed || (!proj && !shadow && nc != plain_count)) return fail("a texture coordinate the device cannot take");
   Oper half;
   uint16_t uv, ref = 0;
@@ -2916,7 +2918,7 @@ bool Gen::tex_call(const Node& n, Val* out) {
     inst("MOV", uv, "y", &ct);
   }
   if (shadow) {
-    const Oper cr = component(coord.c[0], 2);
+    const Oper cr = component(coord.c[0], shadow_array ? 3 : 2);
     inst("MOV", ref, "x", &cr);
   }
   if (volume) {
@@ -3025,6 +3027,10 @@ bool Gen::tex_call(const Node& n, Val* out) {
     inst("ADD", c, "xy", &io, &offo);
     const Oper co = filled('T', c, 2);
     inst("MUL", c, "xy", &co, &inv);
+    if (volume) {      // (the layer of the array)
+      const Oper layer = component(filled('T', uv, 3), 2);
+      inst("MOV", c, "z", &layer);
+    }
     tex(tk, c);
     if (!compare(tk, &cmp)) return false;
     // the weight: (ix ? a.x : 1 - a.x) * (iy ? a.y : 1 - a.y)

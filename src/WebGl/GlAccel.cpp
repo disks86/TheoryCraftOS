@@ -115,10 +115,12 @@ AccelImage* GlContext::hw_image(Image& im, AccelFormat format, const char** why)
     *why = "no accelerator";
     return nullptr;
   }
-  if (im.hw && im.hw->owner == acc && im.hw->format == format && im.hw->w == im.w && im.hw->h == im.h && im.hw->levels == 1) return im.hw.get();
+  if (im.hw && im.hw->owner == acc && im.hw->format == format && im.hw->w == im.w && im.hw->h == im.h && im.hw->levels == 1 && im.hw->layers == im.d) return im.hw.get();
   if (im.hw && im.hw->ahead) hw_sync_image(im);      // (a copy of another kind that is newer: its pixels come back before it goes)
   im.hw.reset();
-  if (im.d != 1 || im.ss != 1) {
+  // (several layers: a depth array - a cascade's shadow maps -, where the device draws into a layer of one and samples it: AccelLimits::layered_depth)
+  const bool layers = im.d > 1 && im.ss == 1 && format == AccelFormat::Depth && acc->limits().layered_depth;
+  if ((im.d != 1 && !layers) || im.ss != 1) {
     *why = "a layered or multisampled image";
     return nullptr;
   }
@@ -126,7 +128,7 @@ AccelImage* GlContext::hw_image(Image& im, AccelFormat format, const char** why)
     *why = "an image larger than the device takes";
     return nullptr;
   }
-  const uint32_t handle = acc->create_image(im.w, im.h, format, 1);
+  const uint32_t handle = layers ? acc->create_image_layers(im.w, im.h, im.d, format) : acc->create_image(im.w, im.h, format, 1);
   if (!handle) {
     *why = "the device refused an image";
     return nullptr;
@@ -142,6 +144,7 @@ AccelImage* GlContext::hw_image(Image& im, AccelFormat format, const char** why)
   im.hw->format = format;
   im.hw->w = im.w;
   im.hw->h = im.h;
+  im.hw->layers = im.d;
   im.hw->ahead_count = &objects_->hw_ahead;
   return im.hw.get();
 }
@@ -160,7 +163,13 @@ bool GlContext::hw_current(Image& im, AccelImage& copy) {
   // (a depth copy is written up only where the device takes depth: AccelLimits::depth_transfer)
   if ((copy.format == AccelFormat::Depth || copy.format == AccelFormat::DepthStencil) && !copy.owner->limits().depth_transfer) return false;
   const uint64_t bytes = uint64_t{im.w} * im.h * texel_bytes(im.info->store);
-  if (im.px.size() != bytes || !copy.owner->write_image(copy.handle, 0, im.px.view())) return false;
+  if (copy.layers > 1) {      // (a depth array: a layer at a time)
+    if (im.px.size() != bytes * copy.layers) return false;
+    for (uint32_t k = 0; k < copy.layers; ++k)
+      if (!copy.owner->write_image_layer(copy.handle, k, im.px.view().subview(k * bytes, bytes))) return false;
+  } else if (im.px.size() != bytes || !copy.owner->write_image(copy.handle, 0, im.px.view())) {
+    return false;
+  }
   copy.synced = version;
   copy.cleared = false;
   return true;
@@ -200,7 +209,14 @@ void GlContext::hw_sync_image(Image& im) {
   }
   ByteView dst = im.px.writable_view();
   im.touched();
-  if (dst.size() == uint64_t{im.w} * im.h * texel_bytes(im.info->store) && copy.owner->read_image(copy.handle, dst)) {
+  const uint64_t layer_bytes = uint64_t{im.w} * im.h * texel_bytes(im.info->store);
+  bool read = dst.size() == layer_bytes * copy.layers;
+  if (read && copy.layers > 1) {      // (a depth array: a layer at a time)
+    for (uint32_t k = 0; read && k < copy.layers; ++k) read = copy.owner->read_image_layer(copy.handle, k, dst.subview(k * layer_bytes, layer_bytes));
+  } else if (read) {
+    read = copy.owner->read_image(copy.handle, dst);
+  }
+  if (read) {
     copy.synced = im.version();
     copy.cleared = false;
   } else {
@@ -312,10 +328,16 @@ bool GlContext::hw_fbo_clear(uint32_t mask, const Target& t) {
   if (t.depth && !hw_format(*t.depth, &dformat, &why)) return no(why);
   const bool device_stencil = stencil && t.stencil == t.depth && dformat == AccelFormat::DepthStencil && (swmask_[0] & 255) == 255;
   if (depth || device_stencil) {
-    if (t.depth->w != t.w || t.depth->h != t.h || t.depth->d != 1 || t.depth_layer != 0) return no("framebuffer images of different sizes, or a layer of a texture");
+    if (t.depth->w != t.w || t.depth->h != t.h) return no("framebuffer images of different sizes, or a layer of a texture");
+    // (a layer of a depth array - a cascade's shadow map -: on a device that draws into one, AccelLimits::layered_depth; hw_image says no otherwise)
+    if (t.depth->d == 1 && t.depth_layer != 0) return no("framebuffer images of different sizes, or a layer of a texture");
+    if (t.depth->d != 1 && (device_stencil || t.depth_layer >= t.depth->d)) return no("framebuffer images of different sizes, or a layer of a texture");
     dcopy = hw_image(*t.depth, dformat, &why);
     if (!dcopy) return no(why);
+    // (the other layers are what the CPU has: the device's copy holds them before one of its layers is cleared there)
+    if (dcopy->layers > 1 && !hw_current(*t.depth, *dcopy)) return no("the device depth is out of date");
     att.depth = dcopy->handle;
+    att.depth_layer = dcopy->layers > 1 ? t.depth_layer : 0;
     if (device_stencil) att.stencil_clear = clear_stencil_ & 255;
     // (a stencil clear alone leaves the depth as it is: a depth the device does not have stays out of date)
     if (!depth && !hw_current(*t.depth, *dcopy)) return no("a stencil clear of a depth the device does not have");
@@ -341,7 +363,9 @@ bool GlContext::hw_fbo_clear(uint32_t mask, const Target& t) {
     if (device_stencil) dcopy->stencil_cleared = clear_stencil_ & 255;
     // (clears only: a clear of all of it, or one on top of clears only - the part it leaves is still what the CPU has or what an earlier clear left)
     const bool whole = depth && (dformat == AccelFormat::Depth || device_stencil);
-    dcopy->cleared = whole || was_clears_only;
+    // (a layer of an array is not all of the image: its copy is not "clears only", and comes back from the device when the CPU wants it)
+    dcopy->cleared = dcopy->layers == 1 && (whole || was_clears_only);
+    if (dcopy->layers > 1) dcopy->depth_cleared = false;
   }
   if (stencil && !device_stencil) {      // (a device without the stencil plane: the stencil is the CPU's, but its image's version must not make the device depth look out of date)
     Image& s = *t.stencil;
@@ -781,12 +805,57 @@ bool GlContext::hw_sampled_texture(Texture& t, uint8_t dim, bool mipmapped, uint
 // device as its copy there (Image::hw), which is what a framebuffer object drew into when it did (no CPU copy then); a mipmapped filter takes the texture's levels
 // (hw_mip_texture). A shadow sampler reads depth (a depth image the device drew into, or the CPU's depth sent as floats in R) with nearest filtering; the shader
 // filters and compares, by `params`: the sampler's four CONST rows, see TgsiSampler. False: the CPU samples it.
+// A depth array a shadow sampler reads (sampler2DArrayShadow: the shadow maps of a cascade): the device's copy of the array - the one its layers were drawn
+// into, or the CPU's depth written up -, sampled as a 2D array with the depth in R; the comparison and its filtering are the shader's (params, as hw_texture).
+bool GlContext::hw_shadow_array(const TgsiSampler& ts, uint32_t unit, uint32_t* handle, AccelSampler* sampler, float params[16], const char** why) {
+  const auto no = [why](const char* reason) { *why = reason; return false; };
+  IAccelerator* acc = accelerator();
+  if (!acc || !acc->limits().layered_depth) return no("a depth array texture on a device that cannot sample one");
+  const TextureUnit& u = units_[unit];
+  Texture* t = u.array && u.array <= objects_->textures.count() ? objects_->textures[u.array - 1].get() : nullptr;
+  if (!t || t->target != 0x8C1A) return no("a texture of a kind the device cannot sample");
+  const SamplerObj so = unit_sampler(u, *t);
+  if (t->swizzle[0] != 0x1903 || t->swizzle[1] != 0x1904 || t->swizzle[2] != 0x1905 || t->swizzle[3] != 0x1906) return no("a texture swizzle");
+  bool mipmapped;
+  if (!hw_sampler_state(so, sampler, &mipmapped, why)) return false;
+  const bool linear = so.min_filter == 0x2601 && so.mag_filter == 0x2601;
+  sampler->linear = sampler->separate_mag = false;      // (the filtering is the shader's: the device reads the nearest texel)
+  sampler->mip = 0;
+  bool cube;
+  if (!texture_complete(*t, so, &cube) || t->images.count() == 0) return no("an incomplete texture");
+  const int32_t base = t->base_level < 0 ? 0 : t->base_level;
+  if (static_cast<uint64_t>(base) >= t->images.count() || !t->images[static_cast<uint64_t>(base)] || !t->images[static_cast<uint64_t>(base)]->defined()) return no("an incomplete texture");
+  Image& im = *t->images[static_cast<uint64_t>(base)];
+  if (im.info->store != Store::Depth) return no("a shadow sampler of a texture that is not a depth array the device takes");
+  // (one layer would be a plain image on the device, which an array sampler cannot read)
+  if (im.d < 2 || im.ss != 1) return no("a depth array of one layer, or a multisampled one");
+  if (ts.params >= 0) {
+    for (uint32_t i = 0; i < 16; ++i) params[i] = 0;
+    const uint32_t bits = so.compare_func >= 0x0200 && so.compare_func <= 0x0207 ? so.compare_func - 0x0200 : 3;      // (as hw_texture's rows)
+    params[0] = bits & 1 ? 1.0f : 0.0f;
+    params[1] = bits & 2 ? 1.0f : 0.0f;
+    params[2] = bits & 4 ? 1.0f : 0.0f;
+    params[3] = linear || (mipmapped && so.mag_filter == 0x2601) ? 1.0f : 0.0f;
+    params[4] = static_cast<float>(im.w);
+    params[5] = static_cast<float>(im.h);
+    params[6] = 1.0f / static_cast<float>(im.w);
+    params[7] = 1.0f / static_cast<float>(im.h);
+    params[8] = params[9] = params[10] = params[15] = 1.0f;      // (rows 2 and 3: luminance, which only the legacy lookups read)
+  }
+  AccelImage* copy = hw_image(im, AccelFormat::Depth, why);
+  if (!copy) return false;
+  if (!hw_current(im, *copy)) return no("the device refused the texture");
+  *handle = copy->handle;
+  return true;
+}
+
 bool GlContext::hw_texture(const TgsiSampler& ts, uint32_t unit, uint32_t* handle, AccelSampler* sampler, float params[16], const char** why) {
   const auto no = [why](const char* reason) { *why = reason; return false; };
   // (a larger texture than the device can make is refused, and the draw is then the CPU's; the cost of a large one is its upload once, far less than drawing with it
   // on the CPU: Unigine Heaven's 2048-wide loading picture took 4 s a frame there)
   constexpr uint32_t kMaxSide = 8192;
   if (unit >= kMaxTextureUnits) return no("a texture unit past the last");
+  if (ts.dim == shader::kDim2DArray && ts.shadow) return hw_shadow_array(ts, unit, handle, sampler, params, why);
   if (ts.dim == shader::kDim3D || ts.dim == shader::kDimCube || ts.dim == shader::kDim2DArray || ts.dim == shader::kDimMultisampledArray)
     return hw_layered_texture(ts, unit, handle, sampler, why);
   const TextureUnit& u = units_[unit];
@@ -1306,12 +1375,15 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     att.color_count = n;
     if (depth && (depth_test || dmask_ || stencil_test_)) {
       Image& dim = *target.depth;
-      if (dim.w != target.w || dim.h != target.h || dim.d != 1 || target.depth_layer != 0) return no("framebuffer images of different sizes, or a layer of a texture");
+      if (dim.w != target.w || dim.h != target.h) return no("framebuffer images of different sizes, or a layer of a texture");
+      // (a layer of a depth array: hw_fbo_clear)
+      if (dim.d == 1 ? target.depth_layer != 0 : target.depth_layer >= dim.d) return no("framebuffer images of different sizes, or a layer of a texture");
       AccelFormat dformat;
       if (!hw_format(dim, &dformat, why)) return false;
       if (stencil_test_ && (dformat != AccelFormat::DepthStencil || target.stencil != target.depth)) return no("the stencil test");
       dcopy = hw_image(dim, dformat, why);
       if (!dcopy) return false;
+      att.depth_layer = dcopy->layers > 1 ? target.depth_layer : 0;
       if (!hw_current(dim, *dcopy)) {
         if (depth_test || stencil_test_) return no("the device depth is out of date");
         dcopy = nullptr;      // (no test: drawn without the depth, which stays out of date on the device until it is cleared there)

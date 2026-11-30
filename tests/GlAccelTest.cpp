@@ -1287,6 +1287,7 @@ static void test_color_upload() {
 static void test_translated_shaders_match_the_cpu() {
   TestAllocator a;
   TgsiAccel ref;
+  ref.depth_transfer = true;      // (depth arrays - the shadow maps of a cascade - go up to and come back from the device: AccelLimits::layered_depth)
   struct Seen { int scenes = 0; } seen;
   const uint32_t wrong = run_accel_conformance(a, ref, [](void* c, const AccelSceneResult& r) {
     ++static_cast<Seen*>(c)->scenes;

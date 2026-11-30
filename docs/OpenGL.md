@@ -193,6 +193,13 @@ draw is offered to the device and runs on the CPU rasterizer when the device can
   element of a sampler array (by a constant index, as GLSL wants) are all one uniform slot, known when the shader is translated (`Val` kind 5, `Var::sampler`).
   Texture lookups work in every stage; the stages but the fragment one use `TXL` of level 0, and each stage declares the samplers it reads (the textures
   are bound to every stage the pipeline has). `textureSize(s, 0)` is the size row of the sampler's constant rows (another level's size is the CPU's).
+- Shadow maps of a cascade: a depth 2D array texture whose layers are framebuffer attachments (`glFramebufferTextureLayer`) and that a
+  `sampler2DArrayShadow` then compares against. The device keeps one image of all the layers (`IAccelerator::create_image_layers`,
+  `AccelLimits::layered_depth`: a device that samples depth, moves depth to and from the CPU, has texture kinds and layered targets - Venus), a clear or a
+  draw goes into one of them (`AccelAttachments::depth_layer`), and the lookup is translated like `sampler2DShadow`'s - the comparison and its four-tap
+  filtering are the shader's - with the layer as the third coordinate and the reference as the fourth. Before a layer is first drawn on the device the CPU's
+  layers are written up (the other layers are still the CPU's), and they come back a layer at a time when the CPU needs them. Not on the device: colour
+  images that are layers, depth arrays of one layer, cube and cube-array shadow samplers, `textureSize` of an array.
 - `continue` inside a `switch`: a flag of the switch, set before it leaves the switch, and after the switch a continue of the loop around. A conditional
   whose sides have effects (calls, assignments, `++`) runs only the side it takes (IF / ELSE), also with sides of no value (`b ? f() : g();`).
   `.length()` is the array's size. A fragment shader without a colour output draws with every channel masked (the CPU writes none). A varying that no

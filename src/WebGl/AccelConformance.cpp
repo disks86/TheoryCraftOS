@@ -379,6 +379,34 @@ constexpr Scene kScenes[] = {
       {"a depth texture, drawn and then sampled", kHead "in vec2 pos; in vec4 col; in float k; out vec4 v; out float vk;\nvoid main(){ v = col; vk = k; gl_Position = vec4(pos, col.r * 1.6 - 0.8, 1.0); }\n",
        kFsHead "void main(){ o = v; }\n", 5, [](GlContext& gl, uint32_t) { fbo_setup(gl, false, true); gl.enable(0x0B71, true); }, false, nullptr, nullptr, nullptr, 0, 0,
        [](GlContext& gl) { fbo_finish(gl, kFinishHead "void main(){ o = vec4(texture(d, uv).r, texture(t0, uv).g, 0.5, 1.0); }\n"); }, 2},
+      // (the shadow maps of a cascade: depth drawn into one layer of a 2D array - the other layer is as the CPU has it -, then compared by a shadow sampler,
+      // linear, in both layers)
+      {"a layer of a depth array, drawn and then compared by a shadow sampler", kHead "in vec2 pos; in vec4 col; in float k; out vec4 v; out float vk;\nvoid main(){ v = col; vk = k; gl_Position = vec4(pos, col.r * 1.6 - 0.8, 1.0); }\n",
+       kFsHead "void main(){ o = v; }\n", 5,
+       [](GlContext& gl, uint32_t) {
+         const uint32_t fb = gl.create_framebuffer();
+         gl.bind_framebuffer(0x8D40, fb);
+         gl.framebuffer_texture(0x8D40, 0x8CE0, 0x0DE1, fbo_texture(gl, 0, 0x8058, 0x1908, 0x1401), 0, 0);
+         const uint32_t maps = gl.create_texture();
+         gl.active_texture(0x84C2);
+         gl.bind_texture(0x8C1A, maps);
+         ByteBuffer depths(gl.allocator());      // (two layers: the first a pattern the CPU made, the second drawn over)
+         for (uint32_t i = 0; i < 2 * kFboSize * kFboSize; ++i) depths.put32(__builtin_bit_cast(uint32_t, static_cast<float>((i * 5 + i / kFboSize * 3) % 13) / 12.0f));
+         gl.tex_image(0x8C1A, 0, 0x8CAC, kFboSize, kFboSize, 2, 0, 0x1902, 0x1406, depths.view(), true, true);
+         gl.tex_parameter(0x8C1A, 0x2801, 0x2601);
+         gl.tex_parameter(0x8C1A, 0x2800, 0x2601);
+         gl.tex_parameter(0x8C1A, 0x2802, 0x812F);
+         gl.tex_parameter(0x8C1A, 0x2803, 0x812F);
+         gl.tex_parameter(0x8C1A, 0x884C, 0x884E);      // COMPARE_REF_TO_TEXTURE
+         gl.tex_parameter(0x8C1A, 0x884D, 0x0203);      // LEQUAL
+         gl.active_texture(0x84C0);
+         gl.framebuffer_texture(0x8D40, 0x8D00, 0, maps, 0, 1);      // (glFramebufferTextureLayer: layer 1)
+         gl.enable(0x0B71, true);
+       }, false, nullptr, nullptr, nullptr, 0, 0,
+       [](GlContext& gl) {
+         fbo_finish(gl, "#version 300 es\nprecision highp float;\nin vec2 uv; uniform sampler2D t0; uniform highp sampler2DArrayShadow d; out vec4 o;\n"
+                        "void main(){ o = vec4(texture(d, vec4(uv, 1.0, uv.x * 0.8 + 0.1)), texture(d, vec4(uv, 0.0, 0.5)), texture(t0, uv).g, 1.0); }\n");
+       }, 2},
       {"instances and gl_InstanceID", kHead "in vec2 pos; in vec4 col; in float k; out vec4 v; out float vk;\nvoid main(){ v = col * (0.4 + 0.5 * float(gl_InstanceID)); vk = k; gl_Position = vec4(pos.x * 0.5 - 0.5 + float(gl_InstanceID), pos.y, 0.0, 1.0); }\n",
        kFsHead "void main(){ o = v; }\n", 5, nullptr, false, nullptr, nullptr, nullptr, 0, 0, nullptr, 1, 2},
       {"polygon offset", kHead "in vec2 pos; in vec4 col; in float k; out vec4 v; out float vk;\nvoid main(){ v = col; vk = k; gl_Position = vec4(pos, 0.25, 1.0); }\n",

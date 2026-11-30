@@ -66,6 +66,7 @@ struct TgsiAccel : IAccelerator {
     l.layered_textures = true;
     l.stencil = true;
     l.depth_transfer = depth_transfer;
+    l.layered_depth = depth_transfer;      // (create_image_layers: depth arrays, a layer drawn into at a time)
     l.texture_levels = texture_levels;
     l.sampler_state = sampler_state;
     return l;
@@ -211,6 +212,36 @@ struct TgsiAccel : IAccelerator {
     texs.push_back(t);
     return static_cast<uint32_t>(texs.size());
   }
+  // A depth array: `layers` layers of floats in `f`, one after the other (a draw's depth is one of them: AccelAttachments::depth_layer; sampled as an array).
+  uint32_t create_image_layers(uint32_t w, uint32_t h, uint32_t layers, AccelFormat f) override {
+    if (!images || !depth_transfer || f != AccelFormat::Depth || w == 0 || h == 0 || layers == 0) return 0;
+    Tex t;
+    t.w = w;
+    t.h = h;
+    t.image = true;
+    t.depth = true;
+    t.layers = layers;
+    t.kind = AccelKind::Array;
+    t.f.assign(uint64_t{w} * h * layers, 1.0f);
+    texs.push_back(t);
+    return static_cast<uint32_t>(texs.size());
+  }
+  bool write_image_layer(uint32_t image, uint32_t layer, ConstByteView px) override {
+    Tex& t = texs.at(image - 1);
+    const uint64_t n = uint64_t{t.w} * t.h;
+    if (!t.depth || !t.layers || layer >= t.layers || px.size() != n * 4) return false;
+    memcpy(t.f.data() + n * layer, px.data(), n * 4);
+    ++depth_writes;
+    return true;
+  }
+  bool read_image_layer(uint32_t image, uint32_t layer, ByteView px) override {
+    const Tex& t = texs.at(image - 1);
+    const uint64_t n = uint64_t{t.w} * t.h;
+    if (!t.depth || !t.layers || layer >= t.layers || px.size() != n * 4) return false;
+    memcpy(px.data(), t.f.data() + n * layer, n * 4);
+    ++depth_reads;
+    return true;
+  }
   uint32_t create_layered(uint32_t w, uint32_t h, uint32_t layers, AccelKind kind) override {
     if (w == 0 || h == 0 || layers == 0 || (kind == AccelKind::Cube && (layers != 6 || w != h))) return 0;
     Tex t;
@@ -231,6 +262,7 @@ struct TgsiAccel : IAccelerator {
   }
   bool write_image(uint32_t image, uint32_t level, ConstByteView px) override {
     Tex& t = texs.at(image - 1);
+    if (t.image && t.depth && t.layers) return false;      // (a depth array: write_image_layer)
     if (t.image && t.depth && level == 0) return depth_image_transfer(t, px.data(), nullptr, px.size());
     if (!t.image || t.depth || level >= t.levels) return false;
     ++image_writes;
@@ -243,6 +275,7 @@ struct TgsiAccel : IAccelerator {
   }
   bool read_image(uint32_t image, ByteView px) override {
     Tex& t = texs.at(image - 1);
+    if (t.image && t.depth && t.layers) return false;      // (a depth array: read_image_layer)
     if (t.image && t.depth) return depth_image_transfer(t, nullptr, px.data(), px.size());
     if (!t.image || t.depth) return false;
     ++image_reads;
@@ -267,7 +300,8 @@ struct TgsiAccel : IAccelerator {
       Tex& d = texs[a.depth - 1];
       if (a.color_count == 0) { out->w = d.w; out->h = d.h; }
       if (d.w != out->w || d.h != out->h) return false;
-      out->depth = d.f.data();
+      if (a.depth_layer >= (d.layers ? d.layers : 1u)) return false;
+      out->depth = d.f.data() + uint64_t{d.w} * d.h * a.depth_layer;      // (the layer of a depth array the draw goes into)
       out->stencil = d.stencil.empty() ? nullptr : d.stencil.data();
     }
     return out->w != 0;
@@ -391,7 +425,7 @@ struct TgsiAccel : IAccelerator {
         const auto wrap = [](int i, int n, bool repeat) { return repeat ? ((i % n) + n) % n : (i < 0 ? 0 : (i >= n ? n - 1 : i)); };
         x = wrap(x, static_cast<int>(t.w), sm.repeat_s);
         y = wrap(y, static_cast<int>(t.h), sm.repeat_t);
-        if (t.depth) return k == 0 ? t.f[uint64_t(y) * t.w + uint64_t(x)] : (k == 3 ? 1.0f : 0.0f);
+        if (t.depth) return k == 0 ? t.f[(uint64_t{layer_} * t.h + uint64_t(y)) * t.w + uint64_t(x)] : (k == 3 ? 1.0f : 0.0f);      // (a depth array: its layer)
         const uint64_t at = ((uint64_t{layer_} * t.h + uint64_t(y)) * t.w + uint64_t(x)) * 4 + k;
         return t.floats ? t.f[at] : t.rgba[at] / 255.0f;
       };

@@ -665,6 +665,7 @@ class GlContext final : public shader::ITextureHost {
   // writes a texture's pixels on the CPU calls one of these first.
   // (they also decode lazy compressed images - Image::lazy - which a CPU use needs as pixels)
   void hw_sync_texture(Texture& t);
+  bool hw_shadow_array(const TgsiSampler& ts, uint32_t unit, uint32_t* handle, AccelSampler* sampler, float params[16], const char** why);
   void hw_sync_images();
   // What the share group's images and buffers may hold together (default kMaxTotalBytes, a WebGL page's share; a desktop GL context gets the machine's).
   void set_memory_budget(uint64_t bytes) { max_total_bytes_ = bytes; }

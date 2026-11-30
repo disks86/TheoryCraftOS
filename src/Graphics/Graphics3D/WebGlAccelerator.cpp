@@ -82,6 +82,8 @@ webgl::AccelLimits WebGlAccelerator::limits() const {
   l.float_images = l.float_textures;
   l.srgb_images = (info.features & kFeatureSrgbFormats) != 0;
   l.sampled_depth = info.limits.sampled_depth;
+  // (a depth array a pass draws into a layer of, a shader samples and the CPU can have back)
+  l.layered_depth = l.sampled_depth && l.depth_transfer && (info.features & kFeatureTextureKinds) != 0 && (info.features2 & kFeature2LayeredTargets) != 0;
   l.mip_images = true;      // (a device without mipmaps refuses such an image, and the texture is then the CPU's)
   l.instancing = (info.features & kFeatureInstancing) && info.limits.vertex_buffers >= 2;
   l.independent_blend = (info.features & kFeatureIndependentBlend) && l.blend_state;
@@ -821,7 +823,10 @@ bool WebGlAccelerator::images_pass(const webgl::AccelAttachments& a, RenderPassB
   if (a.depth) {
     const Texture* t = texture_at(a.depth);
     if (!t || (t->format != webgl::AccelFormat::Depth && t->format != webgl::AccelFormat::DepthStencil) || !same_size(*t)) return failed("a depth image of another size, or not a depth image");
+    if (a.depth_layer >= (t->layers ? t->layers : 1u)) return failed("a layer the depth image has not");
     pass->depth = t->image;
+    pass->first_layer[kMaxColorTargets] = a.depth_layer;      // (one layer of an array: create_image_layers)
+    pass->layer_count[kMaxColorTargets] = 1;
   }
   if (w == 0) return failed("no image to draw into");
   if (!pass->color) pass->color = blank_color(w, h);
@@ -908,11 +913,48 @@ uint32_t WebGlAccelerator::create_layered(uint32_t w, uint32_t h, uint32_t layer
   return handle;
 }
 
+uint32_t WebGlAccelerator::create_image_layers(uint32_t w, uint32_t h, uint32_t layers, webgl::AccelFormat format) {
+  if (format != webgl::AccelFormat::Depth || !limits().layered_depth || w == 0 || h == 0 || layers == 0 || layers > kMaxTextureLayers) return 0;
+  kernel::ScopedMutex guard(lock_);
+  UniquePointer<Texture> t = UniquePointer<Texture>::make(allocator_);
+  if (!t) return 0;
+  t->width = w;
+  t->height = h;
+  t->format = format;
+  t->layers = layers;
+  t->renderable = true;
+  ImageDesc d;
+  d.extent = {w, h};
+  d.format = Format::D32Float;
+  d.usage = kImageDepthAttachment | kImageSampled;
+  d.kind = TextureKind::Texture2DArray;
+  d.layers = layers;
+  t->image = device_.create_image(d);
+  if (!t->image) return 0;
+  return add_texture(static_cast<UniquePointer<Texture>&&>(t));
+}
+
+bool WebGlAccelerator::write_image_layer(uint32_t handle, uint32_t layer, ConstByteView pixels) {
+  kernel::ScopedMutex guard(lock_);
+  if (!flush_pending()) return false;
+  Texture* t = texture_at(handle);
+  if (!t || t->format != webgl::AccelFormat::Depth || !t->renderable || layer >= t->layers) return false;
+  return depth_planes(*t->image, false, pixels, nullptr, layer);
+}
+
+bool WebGlAccelerator::read_image_layer(uint32_t handle, uint32_t layer, ByteView pixels) {
+  kernel::ScopedMutex guard(lock_);
+  if (!flush_pending()) return false;
+  Texture* t = texture_at(handle);
+  if (!t || t->format != webgl::AccelFormat::Depth || !t->renderable || layer >= t->layers) return false;
+  return depth_planes(*t->image, false, ConstByteView(), &pixels, layer);
+}
+
 bool WebGlAccelerator::write_layer(uint32_t handle, uint32_t layer, ConstByteView rgba) {
   kernel::ScopedMutex guard(lock_);
   if (!flush_pending()) return false;
   Texture* t = texture_at(handle);
-  if (!t || !t->layers || layer >= t->layers) return false;
+  if (!t || !t->layers || layer >= t->layers || t->format != webgl::AccelFormat::Rgba8) return false;      // (a depth array's layers: write_image_layer)
   const uint64_t texels = uint64_t{t->width} * t->height;
   if (rgba.size() != texels * 4) return false;
   ArrayView<uint32_t> scratch = allocate_view<uint32_t>(allocator_, texels);
@@ -929,6 +971,7 @@ bool WebGlAccelerator::write_image(uint32_t handle, uint32_t level, ConstByteVie
   if (!flush_pending()) return false;
   Texture* t = texture_at(handle);
   if (!t || level >= t->levels) return false;
+  if (t->layers && t->format == webgl::AccelFormat::Depth) return false;      // (a depth array: write_image_layer)
   if (t->format == webgl::AccelFormat::Depth || t->format == webgl::AccelFormat::DepthStencil) return level == 0 && depth_planes(*t->image, t->format == webgl::AccelFormat::DepthStencil, pixels, nullptr);
   const uint32_t w = t->width >> level ? t->width >> level : 1, h = t->height >> level ? t->height >> level : 1;
   const uint64_t texels = uint64_t{w} * h;
@@ -963,6 +1006,7 @@ bool WebGlAccelerator::read_image(uint32_t handle, ByteView pixels) {
   if (!flush_pending()) return false;
   Texture* t = texture_at(handle);
   if (!t) return false;
+  if (t->layers && t->format == webgl::AccelFormat::Depth) return false;      // (a depth array: read_image_layer)
   if (t->format == webgl::AccelFormat::Depth || t->format == webgl::AccelFormat::DepthStencil) return depth_planes(*t->image, t->format == webgl::AccelFormat::DepthStencil, ConstByteView(), &pixels);
   const uint64_t texels = uint64_t{t->width} * t->height;
   const bool floats = t->format == webgl::AccelFormat::Rgba16F || t->format == webgl::AccelFormat::Rgba32F;
@@ -1002,7 +1046,7 @@ bool WebGlAccelerator::read_image(uint32_t handle, ByteView pixels) {
 // The inverse of read_color: the same rows, the pixels as 0xAARRGGBB.
 // The planes of a depth image to or from `bytes` (`out` null: written to the image from `in`; else read into *out): 4 bytes a texel - the depth as a float -, or with
 // `stencil` 8 - the depth, then the stencil in a word -, all little-endian, level 0, rows as the image's colour transfers have them.
-bool WebGlAccelerator::depth_planes(IImage& image, bool stencil, ConstByteView in, ByteView* out) {
+bool WebGlAccelerator::depth_planes(IImage& image, bool stencil, ConstByteView in, ByteView* out, uint32_t layer) {
   if (!(device_.info().features2 & kFeature2DepthCopies)) return false;
   const Extent2D e = image.extent();
   const uint64_t texels = uint64_t{e.width} * e.height, texel = stencil ? 8u : 4u;
@@ -1011,7 +1055,7 @@ bool WebGlAccelerator::depth_planes(IImage& image, bool stencil, ConstByteView i
   ArrayView<uint8_t> stencil_plane = stencil ? allocate_view<uint8_t>(allocator_, texels) : ArrayView<uint8_t>();
   bool ok = !depth.empty() && (!stencil || !stencil_plane.empty());
   if (ok && out) {
-    ok = image.read_depth_subresource(0, 0, depth, stencil_plane);
+    ok = image.read_depth_subresource(0, layer, depth, stencil_plane);
     ByteWriter w(*out);
     for (uint64_t i = 0; ok && i < texels; ++i) {
       w.le32(__builtin_bit_cast(uint32_t, depth[i]));
@@ -1024,7 +1068,7 @@ bool WebGlAccelerator::depth_planes(IImage& image, bool stencil, ConstByteView i
       depth[i] = __builtin_bit_cast(float, r.le32());
       if (stencil) stencil_plane[i] = static_cast<uint8_t>(r.le32());
     }
-    ok = r.ok() && image.write_depth_subresource(0, 0, depth, stencil_plane);
+    ok = r.ok() && image.write_depth_subresource(0, layer, depth, stencil_plane);
   }
   if (!depth.empty()) release_view(allocator_, depth);
   if (!stencil_plane.empty()) release_view(allocator_, stencil_plane);

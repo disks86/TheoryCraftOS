@@ -69,6 +69,9 @@ struct AccelLimits {
   bool float_images = false;      // AccelFormat::Rgba16F / Rgba32F images
   bool srgb_images = false;       // AccelFormat::Rgba8Srgb images
   bool sampled_depth = false;     // a Depth image can be sampled too (its depth in R)
+  // create_image_layers: Depth images of several layers - drawn into and cleared a layer at a time (AccelAttachments::depth_layer), sampled as a 2D array
+  // (the depth in R), read and written a layer at a time (read_image_layer / write_image_layer): the shadow maps of a cascade.
+  bool layered_depth = false;
   bool mip_images = false;        // create_image with more than one level (sampled only)
   bool instancing = false;        // AccelState::instances and per-instance attributes (AccelState::instanced)
   bool independent_blend = false; // AccelState::per_target
@@ -105,6 +108,8 @@ struct AccelAttachments {
   uint32_t colors[kAccelMaxColors] = {};
   uint32_t color_count = 0;
   uint32_t depth = 0;
+  // (the layer of a depth image of several - create_image_layers - the draw or clear goes into)
+  uint32_t depth_layer = 0;
   // clear_images of a DepthStencil image: its stencil plane to this value (0 .. 255; -1: left as it is)
   int32_t stencil_clear = -1;
 };
@@ -257,6 +262,20 @@ class IAccelerator {
   // Copies level 0 of an image to `pixels` (as AccelFormat says; a Depth or DepthStencil image as write_image takes it, with AccelLimits::depth_transfer only).
   virtual bool read_image(uint32_t image, ByteView pixels) {
     (void)image, (void)pixels;
+    return false;
+  }
+  // A Depth image of `layers` layers, w x h each (AccelLimits::layered_depth): a 2D array texture a draw can render into, a layer at a time. 0: the device cannot.
+  virtual uint32_t create_image_layers(uint32_t w, uint32_t h, uint32_t layers, AccelFormat format) {
+    (void)w, (void)h, (void)layers, (void)format;
+    return 0;
+  }
+  // One layer of such an image to or from `pixels`: 4 bytes a texel, the depth as a little-endian float, rows as write_image has them.
+  virtual bool write_image_layer(uint32_t image, uint32_t layer, ConstByteView pixels) {
+    (void)image, (void)layer, (void)pixels;
+    return false;
+  }
+  virtual bool read_image_layer(uint32_t image, uint32_t layer, ByteView pixels) {
+    (void)image, (void)layer, (void)pixels;
     return false;
   }
   // A sampled texture of layers (AccelLimits::layered_textures): a volume of `layers` slices, a cube (six faces +X, -X, +Y, -Y, +Z, -Z; `layers` is 6), or an
