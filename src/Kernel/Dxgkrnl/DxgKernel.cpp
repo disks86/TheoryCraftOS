@@ -137,22 +137,118 @@ bool handles_of_device(const Table& table, Handle device, List<Handle>& out) {
 
 }  // namespace
 
-Kernel::Kernel(allocators::IAllocator& allocator) : allocator_(allocator), lock_(allocator), adapters_(allocator), tokens_(allocator), processes_(allocator) {}
+struct Kernel::Deferred {
+  explicit Deferred(allocators::IAllocator& allocator) : handles(allocator), ranges(allocator), bytes(allocator) {}
+  struct Range {
+    uint64_t offset = 0, size = 0;
+  };
+  enum class Kind : uint8_t { Render, Buffers, Descriptors, Signal };
+  Kind kind = Kind::Render;
+  ProcessId pid = 0;
+  Handle context = 0;
+  Handle sync = 0;                    // a fence signal on the context: the fence and its value
+  uint64_t value = 0;
+  UniquePointer<Submission> stream;   // a render: the stream, copied
+  List<Handle> handles;               // its allocation list, or the buffers written
+  List<Range> ranges;                 // where in each buffer
+  ByteBuffer bytes;                   // ... and what, one buffer's bytes after another's; or a WriteDescriptors escape from its heap word on
+  uint64_t cost = 0;                  // the bytes it holds
+};
+
+class Kernel::Entry {
+ public:
+  explicit Entry(Kernel& kernel) : kernel_(kernel) {
+    kernel_.lock_.lock();
+    kernel_.drain_locked();
+  }
+  ~Entry() { kernel_.lock_.unlock(); }
+  Entry(const Entry&) = delete;
+  Entry& operator=(const Entry&) = delete;
+
+ private:
+  Kernel& kernel_;
+};
+
+Kernel::Kernel(allocators::IAllocator& allocator) : allocator_(allocator), lock_(allocator), adapters_(allocator), tokens_(allocator), processes_(allocator), inbox_(allocator) {}
+
+bool Kernel::defer(UniquePointer<Deferred>& entry) {
+  // (counted before the signal is read: set_work_signal(nullptr) waits for the threads in here, so none tells a signal that is gone, and none hands over
+  // something nobody is left to apply)
+  __atomic_fetch_add(&deferring_, 1, __ATOMIC_SEQ_CST);
+  IWorkSignal* signal = __atomic_load_n(&work_signal_, __ATOMIC_SEQ_CST);
+  bool handed = false;
+  if (signal) {
+    const uint64_t cost = entry->cost;
+    const uint32_t count = __atomic_fetch_add(&inbox_count_, 1, __ATOMIC_ACQ_REL);
+    const uint64_t bytes = __atomic_fetch_add(&inbox_bytes_, cost, __ATOMIC_ACQ_REL);
+    if (count < kMaxDeferred && bytes <= kMaxDeferredBytes && cost <= kMaxDeferredBytes - bytes) {
+      kernel::ScopedMutex m(inbox_lock_);
+      handed = inbox_.enqueue(util::move(entry));
+    }
+    if (handed) {
+      count_handed_over(false);
+      signal->work_queued();
+    } else {
+      __atomic_fetch_sub(&inbox_count_, 1, __ATOMIC_ACQ_REL);
+      __atomic_fetch_sub(&inbox_bytes_, cost, __ATOMIC_ACQ_REL);
+    }
+  }
+  __atomic_fetch_sub(&deferring_, 1, __ATOMIC_SEQ_CST);
+  return handed;
+}
+
+void Kernel::drain_locked() {
+  while (__atomic_load_n(&inbox_count_, __ATOMIC_ACQUIRE) != 0) {
+    UniquePointer<Deferred> d;
+    {
+      kernel::ScopedMutex m(inbox_lock_);
+      if (!inbox_.dequeue(&d)) break;   // (counted, not in yet: its thread tells the signal when it is)
+    }
+    __atomic_fetch_sub(&inbox_count_, 1, __ATOMIC_ACQ_REL);
+    __atomic_fetch_sub(&inbox_bytes_, d->cost, __ATOMIC_ACQ_REL);
+    if (d->kind == Deferred::Kind::Render) {
+      if (render_locked(d->pid, d->context, util::move(d->stream), ConstByteView(), d->handles.view()) != status::kSuccess) count_handed_over(true);
+      continue;
+    }
+    if (d->kind == Deferred::Kind::Signal) {
+      if (signal_sync_gpu_locked(d->pid, d->context, d->sync, d->value, true) != status::kSuccess) count_handed_over(true);
+      continue;
+    }
+    if (d->kind == Deferred::Kind::Descriptors) {
+      if (write_descriptors_locked(d->pid, d->bytes.view()) != status::kSuccess) count_handed_over(true);
+      continue;
+    }
+    // (each buffer on its own: one that is refused does not take the others with it - what a program does that writes them one by one after a refusal)
+    uint64_t at = 0;
+    for (uint64_t i = 0; i < d->handles.count(); ++i) {
+      BufferWrite w;
+      w.allocation = d->handles[i];
+      w.offset = d->ranges[i].offset;
+      w.bytes = d->bytes.view().subview(at, d->ranges[i].size);
+      at += d->ranges[i].size;
+      if (write_buffers_locked(d->pid, ArrayView<const BufferWrite>(&w, 1)) != status::kSuccess) count_handed_over(true);
+    }
+  }
+}
 
 Kernel::~Kernel() {
-  LockGuard g(lock_);
+  Entry g(*this);
   while (processes_.count()) close_process_locked(processes_[0]->pid);
 }
 
 void Kernel::set_wait_hook(IWaitHook* hook) {
-  LockGuard g(lock_);
+  Entry g(*this);
   hook_ = hook;
 }
 
 void Kernel::set_work_signal(IWorkSignal* signal) {
-  LockGuard g(lock_);
-  work_signal_ = signal;
-  if (!signal) pump_locked();   // (what was left for the signal's thread)
+  Entry g(*this);
+  __atomic_store_n(&work_signal_, signal, __ATOMIC_SEQ_CST);
+  if (signal) return;
+  // (what was left for the signal's thread: first what threads are handing over this moment - they have read the old signal -, then the queues)
+  while (__atomic_load_n(&deferring_, __ATOMIC_SEQ_CST) != 0) kernel::yield();
+  drain_locked();
+  pump_locked();
 }
 
 void Kernel::queued_locked() {
@@ -161,7 +257,7 @@ void Kernel::queued_locked() {
 }
 
 uint32_t Kernel::add_adapter(graphics::IGraphicsDevice& device, const AdapterConfig& config) {
-  LockGuard g(lock_);
+  Entry g(*this);
   if (adapters_.count() >= kMaxAdapters) return kInvalidIndex;
   const uint32_t index = static_cast<uint32_t>(adapters_.count());
   Luid luid = config.luid;
@@ -176,18 +272,18 @@ uint32_t Kernel::add_adapter(graphics::IGraphicsDevice& device, const AdapterCon
 }
 
 void Kernel::set_present_tap(IPresentTap* tap) {
-  LockGuard g(lock_);
+  Entry g(*this);
   present_tap_ = tap;
   for (UniquePointer<Adapter>& a : adapters_.view()) a->set_present_tap(tap);
 }
 
 uint32_t Kernel::adapter_count() {
-  LockGuard g(lock_);
+  Entry g(*this);
   return static_cast<uint32_t>(adapters_.count());
 }
 
 Adapter* Kernel::adapter(uint32_t index) {
-  LockGuard g(lock_);
+  Entry g(*this);
   return index < adapters_.count() ? adapters_[index].get() : nullptr;
 }
 
@@ -200,7 +296,7 @@ Kernel::Process* Kernel::find_process(ProcessId pid) {
 }
 
 NtStatus Kernel::open_process(ProcessId pid) {
-  LockGuard g(lock_);
+  Entry g(*this);
   if (find_process(pid)) return status::kSuccess;
   if (processes_.count() >= kMaxProcesses) return status::kInsufficientResources;
   UniquePointer<Process> p = UniquePointer<Process>::make(allocator_, allocator_, pid);
@@ -209,7 +305,7 @@ NtStatus Kernel::open_process(ProcessId pid) {
 }
 
 void Kernel::close_process(ProcessId pid) {
-  LockGuard g(lock_);
+  Entry g(*this);
   close_process_locked(pid);
 }
 
@@ -250,12 +346,12 @@ bool Kernel::pump_locked() {
 }
 
 bool Kernel::pump() {
-  LockGuard g(lock_);
+  Entry g(*this);
   return pump_locked();
 }
 
 bool Kernel::pump_one(bool* held) {
-  LockGuard g(lock_);
+  Entry g(*this);
   if (held) *held = false;
   for (UniquePointer<Adapter>& a : adapters_.view()) {
     bool adapter_held = false;
@@ -272,7 +368,7 @@ bool Kernel::pump_one(bool* held) {
 // --- Adapters ------------------------------------------------------------------------------------------------------------------------------------------------
 
 NtStatus Kernel::enum_adapters(ProcessId pid, ArrayView<AdapterEntry> out, uint32_t* total) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   if (!p) return status::kInvalidParameter;
   *total = static_cast<uint32_t>(adapters_.count());
@@ -290,7 +386,7 @@ NtStatus Kernel::enum_adapters(ProcessId pid, ArrayView<AdapterEntry> out, uint3
 }
 
 NtStatus Kernel::open_adapter_from_index(ProcessId pid, uint32_t index, Handle* adapter) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   if (!p) return status::kInvalidParameter;
   if (index >= adapters_.count()) return status::kNotFound;
@@ -304,7 +400,7 @@ NtStatus Kernel::open_adapter_from_index(ProcessId pid, uint32_t index, Handle* 
 NtStatus Kernel::open_adapter_from_luid(ProcessId pid, Luid luid, Handle* adapter) {
   uint32_t index = kInvalidIndex;
   {
-    LockGuard g(lock_);
+    Entry g(*this);
     for (UniquePointer<Adapter>& a : adapters_.view())
       if (a->luid() == luid) index = a->index();
   }
@@ -313,13 +409,13 @@ NtStatus Kernel::open_adapter_from_luid(ProcessId pid, Luid luid, Handle* adapte
 }
 
 NtStatus Kernel::close_adapter(ProcessId pid, Handle adapter) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   return p && p->adapters.remove(adapter) ? status::kSuccess : status::kInvalidHandle;
 }
 
 NtStatus Kernel::query_adapter_caps(ProcessId pid, Handle adapter, AdapterCaps* out) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   AdapterRec* rec = p ? p->adapters.raw(adapter) : nullptr;
   if (!rec) return status::kInvalidHandle;
@@ -328,7 +424,7 @@ NtStatus Kernel::query_adapter_caps(ProcessId pid, Handle adapter, AdapterCaps* 
 }
 
 NtStatus Kernel::query_video_memory_info(ProcessId pid, Handle adapter, MemorySegmentGroup group, VideoMemoryInfo* out) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   AdapterRec* rec = p ? p->adapters.raw(adapter) : nullptr;
   if (!rec) return status::kInvalidHandle;
@@ -350,7 +446,7 @@ NtStatus Kernel::query_video_memory_info(ProcessId pid, Handle adapter, MemorySe
 }
 
 NtStatus Kernel::display_mode_count(ProcessId pid, Handle adapter, uint32_t* count) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   AdapterRec* rec = p ? p->adapters.raw(adapter) : nullptr;
   if (!rec) return status::kInvalidHandle;
@@ -360,7 +456,7 @@ NtStatus Kernel::display_mode_count(ProcessId pid, Handle adapter, uint32_t* cou
 }
 
 NtStatus Kernel::display_mode(ProcessId pid, Handle adapter, uint32_t index, DisplayModeInfo* out) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   AdapterRec* rec = p ? p->adapters.raw(adapter) : nullptr;
   if (!rec) return status::kInvalidHandle;
@@ -372,7 +468,7 @@ NtStatus Kernel::display_mode(ProcessId pid, Handle adapter, uint32_t index, Dis
 }
 
 NtStatus Kernel::current_display_mode(ProcessId pid, Handle adapter, uint32_t* index) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   AdapterRec* rec = p ? p->adapters.raw(adapter) : nullptr;
   if (!rec) return status::kInvalidHandle;
@@ -382,7 +478,7 @@ NtStatus Kernel::current_display_mode(ProcessId pid, Handle adapter, uint32_t* i
 }
 
 NtStatus Kernel::set_display_mode(ProcessId pid, Handle adapter, uint32_t index) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   AdapterRec* rec = p ? p->adapters.raw(adapter) : nullptr;
   if (!rec) return status::kInvalidHandle;
@@ -394,7 +490,7 @@ NtStatus Kernel::set_display_mode(ProcessId pid, Handle adapter, uint32_t index)
 // --- Devices and contexts --------------------------------------------------------------------------------------------------------------------------------------
 
 NtStatus Kernel::create_device(ProcessId pid, Handle adapter, Handle* device) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   AdapterRec* rec = p ? p->adapters.raw(adapter) : nullptr;
   if (!rec) return status::kInvalidHandle;
@@ -442,7 +538,7 @@ void Kernel::destroy_device_locked(Process& p, Handle device) {
 }
 
 NtStatus Kernel::destroy_device(ProcessId pid, Handle device) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   if (!p || !p->devices.raw(device)) return status::kInvalidHandle;
   destroy_device_locked(*p, device);
@@ -451,7 +547,7 @@ NtStatus Kernel::destroy_device(ProcessId pid, Handle device) {
 }
 
 NtStatus Kernel::get_device_state(ProcessId pid, Handle device, DeviceState* out) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   DeviceObject* d = p ? p->devices.raw(device) : nullptr;
   if (!d) return status::kInvalidHandle;
@@ -460,7 +556,7 @@ NtStatus Kernel::get_device_state(ProcessId pid, Handle device, DeviceState* out
 }
 
 NtStatus Kernel::create_context(ProcessId pid, Handle device, ContextPriority priority, Handle* context) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   SharedPointer<DeviceObject> d = p ? p->devices.get(device) : SharedPointer<DeviceObject>();
   if (!d) return status::kInvalidHandle;
@@ -483,7 +579,7 @@ NtStatus Kernel::create_context(ProcessId pid, Handle device, ContextPriority pr
 }
 
 NtStatus Kernel::destroy_context(ProcessId pid, Handle context) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   SharedPointer<ContextRec> rec = p ? p->contexts.get(context) : SharedPointer<ContextRec>();
   if (!rec) return status::kInvalidHandle;
@@ -497,7 +593,7 @@ NtStatus Kernel::destroy_context(ProcessId pid, Handle context) {
 
 NtStatus Kernel::set_context_priority(ProcessId pid, Handle context, int32_t priority, bool in_process) {
   if (priority < gpusched::kMinEntityPriority || priority > gpusched::kMaxEntityPriority) return status::kInvalidParameter;
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   SharedPointer<ContextRec> rec = p ? p->contexts.get(context) : SharedPointer<ContextRec>();
   if (!rec) return status::kInvalidHandle;
@@ -506,7 +602,7 @@ NtStatus Kernel::set_context_priority(ProcessId pid, Handle context, int32_t pri
 }
 
 NtStatus Kernel::get_context_priority(ProcessId pid, Handle context, int32_t* priority, bool in_process) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   SharedPointer<ContextRec> rec = p ? p->contexts.get(context) : SharedPointer<ContextRec>();
   if (!rec) return status::kInvalidHandle;
@@ -515,7 +611,7 @@ NtStatus Kernel::get_context_priority(ProcessId pid, Handle context, int32_t* pr
 }
 
 NtStatus Kernel::set_context_realtime(ProcessId pid, Handle context, bool realtime) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   SharedPointer<ContextRec> rec = p ? p->contexts.get(context) : SharedPointer<ContextRec>();
   if (!rec) return status::kInvalidHandle;
@@ -524,7 +620,7 @@ NtStatus Kernel::set_context_realtime(ProcessId pid, Handle context, bool realti
 }
 
 NtStatus Kernel::get_context_realtime(ProcessId pid, Handle context, bool* realtime) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   SharedPointer<ContextRec> rec = p ? p->contexts.get(context) : SharedPointer<ContextRec>();
   if (!rec) return status::kInvalidHandle;
@@ -534,7 +630,7 @@ NtStatus Kernel::get_context_realtime(ProcessId pid, Handle context, bool* realt
 
 NtStatus Kernel::set_process_priority_class(ProcessId target, gpusched::PriorityClass priority_class) {
   if (!target || static_cast<uint32_t>(priority_class) >= gpusched::kPriorityClasses) return status::kInvalidParameter;
-  LockGuard g(lock_);
+  Entry g(*this);
   bool ok = true;
   // (adapters that share a device share its scheduler: setting the class there twice is harmless)
   for (UniquePointer<Adapter>& a : adapters_.view()) ok = a->scheduler().set_client_class(target, priority_class, gpusched::clock_ns()) && ok;
@@ -544,13 +640,13 @@ NtStatus Kernel::set_process_priority_class(ProcessId target, gpusched::Priority
 
 NtStatus Kernel::get_process_priority_class(ProcessId target, gpusched::PriorityClass* priority_class) {
   if (!target) return status::kInvalidParameter;
-  LockGuard g(lock_);
+  Entry g(*this);
   *priority_class = adapters_.count() ? adapters_[0]->scheduler().client_class(target) : gpusched::PriorityClass::Normal;
   return status::kSuccess;
 }
 
 void Kernel::set_foreground_process(ProcessId pid) {
-  LockGuard g(lock_);
+  Entry g(*this);
   for (UniquePointer<Adapter>& a : adapters_.view()) a->scheduler().set_foreground(pid);
   lock_.scheduler().set_foreground(pid);
 }
@@ -562,7 +658,7 @@ void Kernel::query_lock(gpusched::SchedulerStatistics* totals, ArrayView<gpusche
 }
 
 NtStatus Kernel::query_scheduler(uint32_t index, gpusched::SchedulerStatistics* totals, ArrayView<gpusched::ClientStatistics> clients, uint32_t* count) {
-  LockGuard g(lock_);
+  Entry g(*this);
   if (index >= adapters_.count()) return status::kInvalidParameter;
   gpusched::IScheduler& scheduler = adapters_[index]->scheduler();
   if (totals) *totals = scheduler.totals();
@@ -572,7 +668,7 @@ NtStatus Kernel::query_scheduler(uint32_t index, gpusched::SchedulerStatistics* 
 }
 
 void Kernel::query_gpu_clients(ArrayView<gpusched::ClientStatistics> clients, uint32_t* count) {
-  LockGuard g(lock_);
+  Entry g(*this);
   constexpr uint32_t kBatch = 64;
   gpusched::ClientStatistics batch[kBatch];
   uint32_t total = 0;
@@ -605,7 +701,7 @@ void Kernel::query_gpu_clients(ArrayView<gpusched::ClientStatistics> clients, ui
 // --- Allocations ---------------------------------------------------------------------------------------------------------------------------------------------
 
 NtStatus Kernel::create_allocation(ProcessId pid, Handle device, const AllocationDesc& desc, Handle* allocation) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   DeviceObject* d = p ? p->devices.raw(device) : nullptr;
   if (!d) return status::kInvalidHandle;
@@ -626,7 +722,7 @@ NtStatus Kernel::create_allocation(ProcessId pid, Handle device, const Allocatio
 }
 
 NtStatus Kernel::destroy_allocation(ProcessId pid, Handle allocation) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   SharedPointer<AllocRec> rec = p ? p->allocations.get(allocation) : SharedPointer<AllocRec>();
   if (!rec) return status::kInvalidHandle;
@@ -636,7 +732,22 @@ NtStatus Kernel::destroy_allocation(ProcessId pid, Handle allocation) {
 }
 
 NtStatus Kernel::write_buffers(ProcessId pid, ArrayView<const BufferWrite> writes) {
-  LockGuard g(lock_);
+  if (deferring() && !writes.empty() && writes.size() <= kMaxAllocationList) {
+    UniquePointer<Deferred> d = UniquePointer<Deferred>::make(allocator_, allocator_);
+    bool ok = static_cast<bool>(d);
+    if (ok) d->pid = pid, d->kind = Deferred::Kind::Buffers;
+    for (const BufferWrite& w : writes) {
+      if (!ok) break;
+      ok = d->handles.push_back(w.allocation) && d->ranges.push_back(Deferred::Range{w.offset, w.bytes.size()}) && d->bytes.append(w.bytes);
+    }
+    if (ok) d->cost = d->bytes.size();
+    if (ok && defer(d)) return status::kSuccess;
+  }
+  Entry g(*this);
+  return write_buffers_locked(pid, writes);
+}
+
+NtStatus Kernel::write_buffers_locked(ProcessId pid, ArrayView<const BufferWrite> writes) {
   Process* p = find_process(pid);
   if (!p) return status::kInvalidHandle;
   for (const BufferWrite& w : writes) {
@@ -647,17 +758,24 @@ NtStatus Kernel::write_buffers(ProcessId pid, ArrayView<const BufferWrite> write
     const uint64_t size = a.backing().size();
     if (w.offset > size || w.bytes.size() > size - w.offset) return status::kInvalidParameter;
   }
-  // (queued work that uses them is run first, as for a lock; one still waiting for a fence keeps them busy)
+  // Queued work that uses a buffer comes first. When it is all in one context's queue the write goes into that queue behind it, and neither this thread nor
+  // the one that applies a handed-over write runs the work to get there (a game writes its constants before every list while the lists before are still
+  // queued); otherwise the work is run now, as for a lock, and one still waiting for a fence keeps the buffer busy.
   for (const BufferWrite& w : writes) {
-    Allocation& a = *p->allocations.raw(w.allocation)->allocation;
+    AllocRec* rec = p->allocations.raw(w.allocation);
+    Allocation& a = *rec->allocation;
     if (Adapter* adapter = adapter_of_locked(a)) {
-      if (adapter->allocation_in_use(a)) adapter->pump_for(a);
+      if (adapter->allocation_in_use(a)) {
+        ContextObject* user = w.bytes.empty() ? nullptr : adapter->sole_user(a);
+        if (user && adapter->queue_write(*user, rec->allocation, w.offset, w.bytes) == status::kSuccess) {
+          queued_locked();
+          continue;
+        }
+        pump_for_locked(*adapter, a);
+      }
       if (adapter->allocation_in_use(a)) return status::kGraphicsAllocationBusy;
       adapter->complete_pending_results(a);
     }
-  }
-  for (const BufferWrite& w : writes) {
-    Allocation& a = *p->allocations.raw(w.allocation)->allocation;
     if (w.bytes.empty()) continue;
     if (a.gpu_newer() && !a.manager().read_back(a)) return status::kInvalidDeviceState;   // (the rest of it is what the GPU wrote)
     if (!a.writable_backing().subview(w.offset, w.bytes.size()).copy_from(w.bytes)) return status::kInvalidDeviceState;
@@ -667,7 +785,7 @@ NtStatus Kernel::write_buffers(ProcessId pid, ArrayView<const BufferWrite> write
 }
 
 NtStatus Kernel::read_buffers(ProcessId pid, ArrayView<const BufferRead> reads, ByteWriter& out) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   if (!p) return status::kInvalidHandle;
   uint64_t total = 0;
@@ -684,7 +802,7 @@ NtStatus Kernel::read_buffers(ProcessId pid, ArrayView<const BufferRead> reads, 
   for (const BufferRead& r : reads) {
     Allocation& a = *p->allocations.raw(r.allocation)->allocation;
     if (Adapter* adapter = adapter_of_locked(a)) {
-      if (adapter->allocation_in_use(a)) adapter->pump_for(a);
+      if (adapter->allocation_in_use(a)) pump_for_locked(*adapter, a);
       if (adapter->allocation_in_use(a)) return status::kGraphicsAllocationBusy;
       adapter->complete_pending_results(a, r.offset, r.size);
     }
@@ -699,7 +817,7 @@ NtStatus Kernel::read_buffers(ProcessId pid, ArrayView<const BufferRead> reads, 
 }
 
 NtStatus Kernel::query_stream_output(ProcessId pid, Handle allocation, uint64_t* offset) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   AllocRec* rec = p ? p->allocations.raw(allocation) : nullptr;
   if (!rec) return status::kInvalidHandle;
@@ -710,7 +828,7 @@ NtStatus Kernel::query_stream_output(ProcessId pid, Handle allocation, uint64_t*
 }
 
 NtStatus Kernel::query_allocation(ProcessId pid, Handle allocation, AllocationInfo* out) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   AllocRec* rec = p ? p->allocations.raw(allocation) : nullptr;
   if (!rec) return status::kInvalidHandle;
@@ -724,7 +842,7 @@ NtStatus Kernel::query_allocation(ProcessId pid, Handle allocation, AllocationIn
 }
 
 NtStatus Kernel::share_allocation(ProcessId pid, Handle allocation, uint32_t* token) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   AllocRec* rec = p ? p->allocations.raw(allocation) : nullptr;
   if (!rec) return status::kInvalidHandle;
@@ -739,7 +857,7 @@ NtStatus Kernel::share_allocation(ProcessId pid, Handle allocation, uint32_t* to
 }
 
 NtStatus Kernel::open_shared_allocation(ProcessId pid, Handle device, uint32_t token, Handle* allocation, AllocationDesc* desc) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   DeviceObject* d = p ? p->devices.raw(device) : nullptr;
   if (!d) return status::kInvalidHandle;
@@ -758,7 +876,7 @@ NtStatus Kernel::open_shared_allocation(ProcessId pid, Handle device, uint32_t t
 }
 
 NtStatus Kernel::close_share(ProcessId pid, uint32_t token) {
-  LockGuard g(lock_);
+  Entry g(*this);
   for (uint64_t i = 0; i < tokens_.count(); ++i)
     if (tokens_[i]->token == token) {
       if (tokens_[i]->owner != pid) return status::kAccessDenied;
@@ -776,7 +894,7 @@ class ExportedAllocation {
       : kernel_(kernel), allocation_(util::move(allocation)), adapter_(adapter), info_(info) {}
   // What the kernel's readers still hold is given back, and the allocation let go, under the kernel's lock (the video memory manager is not safe without it).
   ~ExportedAllocation() {
-    LockGuard g(kernel_.lock_);
+    Kernel::Entry g(kernel_);
     for (; reads_; --reads_) allocation_->manager().lock_released(*allocation_);
     for (; acquires_; --acquires_) allocation_->manager().unpin(*allocation_);
     allocation_.reset();
@@ -799,14 +917,14 @@ class ExportedAllocation {
 const ExportInfo& export_info(const ExportedAllocation& exported) { return exported.info_; }
 
 bool export_idle(ExportedAllocation& exported) {
-  LockGuard g(exported.kernel_.lock_);
+  Kernel::Entry g(exported.kernel_);
   exported.adapter_.pump();
   return !exported.adapter_.allocation_in_use(*exported.allocation_);
 }
 
 bool copy_export(ExportedAllocation& exported, ByteView bytes, bool to_image) {
   if (!exported.info_.image) return false;      // (an NT handle's export: not a dmabuf's image)
-  LockGuard g(exported.kernel_.lock_);
+  Kernel::Entry g(exported.kernel_);
   Allocation& a = *exported.allocation_;
   exported.adapter_.pump();
   if (exported.adapter_.allocation_in_use(a)) return false;
@@ -846,7 +964,7 @@ class ExportedSync {
  public:
   ExportedSync(Kernel& kernel, SharedPointer<SyncObject> sync) : kernel_(kernel), sync_(util::move(sync)) {}
   ~ExportedSync() {
-    LockGuard g(kernel_.lock_);
+    Kernel::Entry g(kernel_);
     sync_.reset();
   }
   ExportedSync(const ExportedSync&) = delete;
@@ -861,13 +979,13 @@ class ExportedSync {
 };
 
 uint64_t exported_sync_value(ExportedSync& exported) {
-  LockGuard g(exported.kernel_.lock_);
+  Kernel::Entry g(exported.kernel_);
   return exported.sync_->value();
 }
 
 void signal_exported_sync(ExportedSync& exported, uint64_t point) {
   Kernel& k = exported.kernel_;
-  LockGuard g(k.lock_);
+  Kernel::Entry g(k);
   if (exported.sync_->value() >= point) return;
   exported.sync_->signal(point);
   k.pump_locked();
@@ -877,7 +995,7 @@ void signal_exported_sync(ExportedSync& exported, uint64_t point) {
 NtStatus Kernel::export_sync(ProcessId pid, Handle sync, SharedPointer<ExportedSync>* out) {
   SharedPointer<ExportedSync> made;
   {
-    LockGuard g(lock_);
+    Entry g(*this);
     Process* p = find_process(pid);
     SyncRec* rec = p ? p->syncs.raw(sync) : nullptr;
     if (!rec) return status::kInvalidHandle;
@@ -891,7 +1009,7 @@ NtStatus Kernel::export_sync(ProcessId pid, Handle sync, SharedPointer<ExportedS
 
 NtStatus Kernel::import_sync(ProcessId pid, Handle device, const ExportedSync& exported, Handle* sync) {
   if (&exported.kernel_ != this) return status::kInvalidParameter;
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   if (!p || !p->devices.raw(device)) return status::kInvalidHandle;
   SharedPointer<SyncRec> rec = SharedPointer<SyncRec>::make(allocator_);
@@ -908,7 +1026,7 @@ NtStatus Kernel::export_shared_allocation(ProcessId pid, Handle allocation, Shar
 NtStatus Kernel::export_locked_common(ProcessId pid, Handle allocation, bool image_only, SharedPointer<ExportedAllocation>* out) {
   SharedPointer<ExportedAllocation> made;
   {
-    LockGuard g(lock_);
+    Entry g(*this);
     Process* p = find_process(pid);
     AllocRec* rec = p ? p->allocations.raw(allocation) : nullptr;
     if (!rec) return status::kInvalidHandle;
@@ -935,7 +1053,7 @@ NtStatus Kernel::export_locked_common(ProcessId pid, Handle allocation, bool ima
 
 NtStatus Kernel::import_allocation(ProcessId pid, Handle device, const ExportedAllocation& exported, Handle* allocation, AllocationDesc* desc) {
   if (&exported.kernel_ != this) return status::kInvalidParameter;
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   DeviceObject* d = p ? p->devices.raw(device) : nullptr;
   if (!d) return status::kInvalidHandle;
@@ -952,7 +1070,7 @@ NtStatus Kernel::import_allocation(ProcessId pid, Handle device, const ExportedA
 NtStatus Kernel::read_export(ExportedAllocation& exported, LockResult* out) {
   if (&exported.kernel_ != this) return status::kInvalidParameter;
   if (!exported.info_.image) return status::kNotSupported;
-  LockGuard g(lock_);
+  Entry g(*this);
   Allocation& a = *exported.allocation_;
   exported.adapter_.pump();
   if (exported.adapter_.allocation_in_use(a)) return status::kGraphicsAllocationBusy;
@@ -969,7 +1087,7 @@ NtStatus Kernel::read_export(ExportedAllocation& exported, LockResult* out) {
 
 NtStatus Kernel::end_read_export(ExportedAllocation& exported) {
   if (&exported.kernel_ != this) return status::kInvalidParameter;
-  LockGuard g(lock_);
+  Entry g(*this);
   if (!exported.reads_) return status::kInvalidDeviceState;
   exported.allocation_->manager().lock_released(*exported.allocation_);
   --exported.reads_;
@@ -979,7 +1097,7 @@ NtStatus Kernel::end_read_export(ExportedAllocation& exported) {
 NtStatus Kernel::acquire_export_image(ExportedAllocation& exported, AcquiredImage* out, bool wait) {
   if (&exported.kernel_ != this || !out) return status::kInvalidParameter;
   if (!exported.info_.image) return status::kNotSupported;
-  LockGuard g(lock_);
+  Entry g(*this);
   Allocation& a = *exported.allocation_;
   if (!(a.desc().flags & kAllocTexture) || !(a.desc().flags & kAllocRenderTarget)) return status::kNotSupported;
   if (a.lock_count() != exported.reads_) return status::kInvalidDeviceState;      // (the CPU of a process has it locked: its picture may be half written)
@@ -1001,7 +1119,7 @@ NtStatus Kernel::acquire_export_image(ExportedAllocation& exported, AcquiredImag
 
 NtStatus Kernel::release_export_image(ExportedAllocation& exported) {
   if (&exported.kernel_ != this) return status::kInvalidParameter;
-  LockGuard g(lock_);
+  Entry g(*this);
   if (!exported.acquires_) return status::kInvalidDeviceState;
   exported.allocation_->manager().unpin(*exported.allocation_);
   --exported.acquires_;
@@ -1009,7 +1127,7 @@ NtStatus Kernel::release_export_image(ExportedAllocation& exported) {
 }
 
 NtStatus Kernel::lock(ProcessId pid, Handle allocation, uint32_t flags, uint32_t subresource, LockResult* out) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   AllocRec* rec = p ? p->allocations.raw(allocation) : nullptr;
   if (!rec) return status::kInvalidHandle;
@@ -1025,7 +1143,7 @@ NtStatus Kernel::lock(ProcessId pid, Handle allocation, uint32_t flags, uint32_t
     if (&ad->vidmm() == &a.manager()) adapter = ad.get();
   if (adapter) {
     // (only when queued work uses it: running everything queued here would bring the streams back onto the program's thread - Kernel::set_work_signal)
-    if (adapter->allocation_in_use(a)) adapter->pump_for(a);
+    if (adapter->allocation_in_use(a)) pump_for_locked(*adapter, a);
     if (adapter->allocation_in_use(a)) return status::kGraphicsAllocationBusy;
     adapter->complete_pending_results(a);   // (query results a stream left to be counted, and copied, into it)
   }
@@ -1044,7 +1162,7 @@ NtStatus Kernel::lock(ProcessId pid, Handle allocation, uint32_t flags, uint32_t
 }
 
 NtStatus Kernel::unlock(ProcessId pid, Handle allocation) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   AllocRec* rec = p ? p->allocations.raw(allocation) : nullptr;
   if (!rec) return status::kInvalidHandle;
@@ -1056,7 +1174,7 @@ NtStatus Kernel::unlock(ProcessId pid, Handle allocation) {
 }
 
 NtStatus Kernel::acquire_image(ProcessId pid, Handle allocation, AcquiredImage* out) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   AllocRec* rec = p ? p->allocations.raw(allocation) : nullptr;
   if (!rec || !out) return status::kInvalidHandle;
@@ -1080,7 +1198,7 @@ NtStatus Kernel::acquire_image(ProcessId pid, Handle allocation, AcquiredImage* 
 }
 
 NtStatus Kernel::release_image(ProcessId pid, Handle allocation) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   AllocRec* rec = p ? p->allocations.raw(allocation) : nullptr;
   if (!rec) return status::kInvalidHandle;
@@ -1091,7 +1209,7 @@ NtStatus Kernel::release_image(ProcessId pid, Handle allocation) {
 }
 
 NtStatus Kernel::make_resident(ProcessId pid, Handle device, ArrayView<const Handle> allocations) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   DeviceObject* d = p ? p->devices.raw(device) : nullptr;
   if (!d) return status::kInvalidHandle;
@@ -1114,7 +1232,7 @@ NtStatus Kernel::make_resident(ProcessId pid, Handle device, ArrayView<const Han
 }
 
 NtStatus Kernel::evict(ProcessId pid, Handle device, ArrayView<const Handle> allocations) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   DeviceObject* d = p ? p->devices.raw(device) : nullptr;
   if (!d) return status::kInvalidHandle;
@@ -1127,7 +1245,7 @@ NtStatus Kernel::evict(ProcessId pid, Handle device, ArrayView<const Handle> all
 }
 
 NtStatus Kernel::trim(ProcessId pid, Handle device) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   DeviceObject* d = p ? p->devices.raw(device) : nullptr;
   if (!d) return status::kInvalidHandle;
@@ -1140,7 +1258,7 @@ NtStatus Kernel::trim(ProcessId pid, Handle device) {
 // --- Synchronization -------------------------------------------------------------------------------------------------------------------------------------------
 
 NtStatus Kernel::create_sync(ProcessId pid, Handle device, SyncType type, uint64_t initial, uint64_t limit, Handle* sync) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   if (!p || !p->devices.raw(device)) return status::kInvalidHandle;
   if (type != SyncType::Fence && type != SyncType::Semaphore) return status::kInvalidParameter;
@@ -1155,13 +1273,13 @@ NtStatus Kernel::create_sync(ProcessId pid, Handle device, SyncType type, uint64
 }
 
 NtStatus Kernel::destroy_sync(ProcessId pid, Handle sync) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   return p && p->syncs.remove(sync) ? status::kSuccess : status::kInvalidHandle;
 }
 
 NtStatus Kernel::query_sync(ProcessId pid, Handle sync, uint64_t* value) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   SyncRec* rec = p ? p->syncs.raw(sync) : nullptr;
   if (!rec) return status::kInvalidHandle;
@@ -1170,7 +1288,7 @@ NtStatus Kernel::query_sync(ProcessId pid, Handle sync, uint64_t* value) {
 }
 
 NtStatus Kernel::signal_sync_cpu(ProcessId pid, ArrayView<const Handle> syncs, ArrayView<const uint64_t> values) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   if (!p) return status::kInvalidParameter;
   if (syncs.size() != values.size() || syncs.empty() || syncs.size() > kMaxSyncWait) return status::kInvalidParameter;
@@ -1192,7 +1310,7 @@ NtStatus Kernel::signal_sync_cpu(ProcessId pid, ArrayView<const Handle> syncs, A
 }
 
 NtStatus Kernel::wait_sync_cpu(ProcessId pid, ArrayView<const Handle> syncs, ArrayView<const uint64_t> values, bool wait_all, uint64_t timeout_ns) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   if (!p) return status::kInvalidParameter;
   if (syncs.size() != values.size() || syncs.empty() || syncs.size() > kMaxSyncWait) return status::kInvalidParameter;
@@ -1250,22 +1368,37 @@ NtStatus Kernel::wait_sync_cpu(ProcessId pid, ArrayView<const Handle> syncs, Arr
     lock_.unlock();
     hook_->wait(remaining);
     lock_.lock();
+    drain_locked();
   }
 }
 
 NtStatus Kernel::signal_sync_gpu(ProcessId pid, Handle context, Handle sync, uint64_t value) {
-  LockGuard g(lock_);
+  // (handed over with a work signal, like the streams it follows: Kernel::set_work_signal)
+  if (deferring()) {
+    UniquePointer<Deferred> d = UniquePointer<Deferred>::make(allocator_, allocator_);
+    if (d) {
+      d->kind = Deferred::Kind::Signal;
+      d->pid = pid, d->context = context, d->sync = sync, d->value = value;
+      if (defer(d)) return status::kSuccess;
+    }
+  }
+  Entry g(*this);
+  return signal_sync_gpu_locked(pid, context, sync, value, false);
+}
+
+NtStatus Kernel::signal_sync_gpu_locked(ProcessId pid, Handle context, Handle sync, uint64_t value, bool handed_over) {
   Process* p = find_process(pid);
   SharedPointer<ContextRec> c = p ? p->contexts.get(context) : SharedPointer<ContextRec>();
   SharedPointer<SyncRec> s = p ? p->syncs.get(sync) : SharedPointer<SyncRec>();
   if (!c || !s) return status::kInvalidHandle;
+  if (handed_over) make_room_locked(c->context->device->adapter(), *c->context, 0);
   const NtStatus st = c->context->device->adapter().queue_signal(*c->context, s->sync, value);
   if (st == status::kSuccess) queued_locked();
   return st;
 }
 
 NtStatus Kernel::wait_sync_gpu(ProcessId pid, Handle context, Handle sync, uint64_t value) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   SharedPointer<ContextRec> c = p ? p->contexts.get(context) : SharedPointer<ContextRec>();
   SharedPointer<SyncRec> s = p ? p->syncs.get(sync) : SharedPointer<SyncRec>();
@@ -1278,12 +1411,54 @@ NtStatus Kernel::wait_sync_gpu(ProcessId pid, Handle context, Handle sync, uint6
 // --- Work -------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 NtStatus Kernel::render(ProcessId pid, Handle context, ConstByteView commands, ArrayView<const Handle> allocation_list) {
-  LockGuard g(lock_);
+  // (a stream of a size that is refused whatever it holds goes the locked way, which says so)
+  UniquePointer<Deferred> d;
+  if (deferring() && allocation_list.size() <= kMaxAllocationList && !commands.empty() && commands.size() <= kMaxCommandBytes && commands.size() % 4 == 0) {
+    d = UniquePointer<Deferred>::make(allocator_, allocator_);
+    bool ok = static_cast<bool>(d);
+    if (ok) {
+      d->pid = pid;
+      d->context = context;
+      d->cost = commands.size();
+      d->stream = UniquePointer<Submission>::make(allocator_, allocator_);
+      ok = d->stream && d->stream->commands.append(commands);
+    }
+    for (Handle h : allocation_list) ok = ok && d->handles.push_back(h);
+    if (ok && defer(d)) return status::kSuccess;
+    if (!ok && d) d->stream.reset();
+  }
+  // (too much is handed over already: this thread takes the lock, which applies it, and its stream - copied, when it was - waits for room like those)
+  Entry g(*this);
+  return render_locked(pid, context, d ? util::move(d->stream) : UniquePointer<Submission>(), commands, allocation_list);
+}
+
+// Runs the queued work that uses `a` (Adapter::pump_for) and wakes the fence waiters: a signal may have been among it.
+void Kernel::pump_for_locked(Adapter& adapter, const Allocation& a) {
+  if (adapter.pump_for(a) && hook_) hook_->wake();
+}
+
+// Runs the adapter's queues until `bytes` more fit in the context's (or nothing can run any more): for what was handed over, whose caller is gone and cannot
+// be told to come again.
+void Kernel::make_room_locked(Adapter& adapter, ContextObject& context, uint64_t bytes) {
+  bool ran = false;
+  while (!context.lost && !adapter.queue_room(context, bytes)) {
+    bool held = false;
+    if (adapter.pump_one(&held, true)) ran = true;
+    else if (held) kernel::sleep_us(50);   // (as in Adapter::pump)
+    else break;
+  }
+  if (ran && hook_) hook_->wake();
+}
+
+// `stream`: the commands, copied already (a stream that was handed over; `commands` is not looked at). Such a stream's caller is gone, so when the context's
+// queue is full it waits here for the queue to run, where the caller would have been told to come again.
+NtStatus Kernel::render_locked(ProcessId pid, Handle context, UniquePointer<Submission> stream, ConstByteView commands, ArrayView<const Handle> allocation_list) {
   Process* p = find_process(pid);
   SharedPointer<ContextRec> c = p ? p->contexts.get(context) : SharedPointer<ContextRec>();
   if (!c) return status::kInvalidHandle;
   if (allocation_list.size() > kMaxAllocationList) return status::kInvalidParameter;
   Adapter& adapter = c->context->device->adapter();
+  if (stream) make_room_locked(adapter, *c->context, stream->commands.size());
   List<SharedPointer<Allocation>> list(allocator_);
   for (Handle h : allocation_list) {
     AllocRec* rec = p->allocations.raw(h);
@@ -1291,14 +1466,19 @@ NtStatus Kernel::render(ProcessId pid, Handle context, ConstByteView commands, A
     if (&rec->allocation->manager() != &adapter.vidmm()) return status::kInvalidParameter;
     if (!list.push_back(rec->allocation)) return status::kNoMemory;
   }
+  // (a buffer with writes queued behind another context's work - write_buffers -: that work and the writes run before this stream is queued, or the stream
+  // could run ahead of them and read the old bytes)
+  for (SharedPointer<Allocation>& a : list.view())
+    if (a->queued_writes() && a->write_queue() != c->context.get()) pump_for_locked(adapter, *a);
   DeviceLookup lookup(p->pipelines, p->signatures, p->heaps, p->video_decoders, c->device);
-  const NtStatus st = adapter.queue_render(*c->context, commands, ArrayView<const SharedPointer<Allocation>>(list.view().data(), list.count()), lookup);
+  const ArrayView<const SharedPointer<Allocation>> allocations(list.view().data(), list.count());
+  const NtStatus st = stream ? adapter.queue_render(*c->context, util::move(stream), allocations, lookup) : adapter.queue_render(*c->context, commands, allocations, lookup);
   if (st == status::kSuccess) queued_locked();
   return st;
 }
 
 NtStatus Kernel::present(ProcessId pid, Handle context, const PresentArgs& args) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   SharedPointer<ContextRec> c = p ? p->contexts.get(context) : SharedPointer<ContextRec>();
   if (!c) return status::kInvalidHandle;
@@ -1313,7 +1493,7 @@ NtStatus Kernel::present(ProcessId pid, Handle context, const PresentArgs& args)
 }
 
 NtStatus Kernel::context_idle(ProcessId pid, Handle context, bool* idle) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   SharedPointer<ContextRec> c = p ? p->contexts.get(context) : SharedPointer<ContextRec>();
   if (!c) return status::kInvalidHandle;
@@ -1373,13 +1553,13 @@ NtStatus Kernel::create_pipeline_locked(Process& p, Handle device, const Pipelin
 }
 
 NtStatus Kernel::create_shader(ProcessId pid, Handle device, const ShaderDesc& desc, Handle* shader) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   return p ? create_shader_locked(*p, device, desc, shader) : status::kInvalidParameter;
 }
 
 NtStatus Kernel::create_pipeline(ProcessId pid, Handle device, const PipelineDesc& desc, Handle* pipeline) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   return p ? create_pipeline_locked(*p, device, desc, pipeline) : status::kInvalidParameter;
 }
@@ -1387,7 +1567,7 @@ NtStatus Kernel::create_pipeline(ProcessId pid, Handle device, const PipelineDes
 // --- Direct3D 12 binding objects ------------------------------------------------------------------------------------------------------------------------------------
 
 NtStatus Kernel::create_root_signature(ProcessId pid, Handle device, ConstByteView blob, Handle* out) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   if (!p || !p->devices.raw(device)) return status::kInvalidHandle;
   SharedPointer<SignatureRec> rec = SharedPointer<SignatureRec>::make(allocator_);
@@ -1402,13 +1582,13 @@ NtStatus Kernel::create_root_signature(ProcessId pid, Handle device, ConstByteVi
 }
 
 NtStatus Kernel::destroy_root_signature(ProcessId pid, Handle signature) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   return p && p->signatures.remove(signature) ? status::kSuccess : status::kInvalidHandle;
 }
 
 NtStatus Kernel::create_descriptor_heap(ProcessId pid, Handle device, DescriptorHeapType type, uint32_t count, Handle* out) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   if (!p || !p->devices.raw(device)) return status::kInvalidHandle;
   if (count == 0 || count > kMaxHeapDescriptors) return status::kInvalidParameter;
@@ -1422,16 +1602,39 @@ NtStatus Kernel::create_descriptor_heap(ProcessId pid, Handle device, Descriptor
 }
 
 NtStatus Kernel::destroy_descriptor_heap(ProcessId pid, Handle heap) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   return p && p->heaps.remove(heap) ? status::kSuccess : status::kInvalidHandle;
 }
 
+// A heap's descriptors are read by the streams that set it when they run, so a write waits for the streams queued before it: the WriteDescriptors escape's
+// go into the queue behind them (begin_descriptors_locked); a single one, and a copy between heaps, have them run first.
+Adapter* Kernel::heap_adapter_locked(Process& p, const HeapRec& heap) {
+  DeviceObject* d = p.devices.raw(heap.device);
+  return d ? &d->adapter() : nullptr;
+}
+
+void Kernel::settle_heap_locked(Process& p, const HeapRec& heap) {
+  Adapter* adapter = heap_adapter_locked(p, heap);
+  if (adapter && adapter->heap_in_use(*heap.heap) && adapter->pump_for_heap(*heap.heap) && hook_) hook_->wake();
+}
+
+NtStatus Kernel::put_descriptor_locked(HeapRec& heap, uint32_t index, const Descriptor& d) {
+  if (descriptor_batch_) {
+    if (!descriptor_batch_->descriptors.push_back(QueuedDescriptor{index, d})) return status::kNoMemory;
+    heap.heap->put_latest(index, d);   // (what the streams queued from now on are checked against; the queued ones read it when the batch has run)
+    return status::kSuccess;
+  }
+  heap.heap->put(index, d);
+  return status::kSuccess;
+}
+
 NtStatus Kernel::write_descriptor(ProcessId pid, Handle heap, uint32_t index, const DescriptorDesc& desc) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   SharedPointer<HeapRec> h = p ? p->heaps.get(heap) : SharedPointer<HeapRec>();
   if (!h) return status::kInvalidHandle;
+  settle_heap_locked(*p, *h);
   return write_descriptor_locked(*p, *h, index, desc);
 }
 
@@ -1444,8 +1647,7 @@ NtStatus Kernel::write_descriptor_locked(Process& process, HeapRec& heap_rec, ui
   d.kind = desc.kind;
   d.sampler = desc.sampler;
   if (desc.kind == DescriptorKind::None) {
-    h->heap->at(index) = d;
-    return status::kSuccess;
+    return put_descriptor_locked(*h, index, d);
   }
   if ((desc.kind == DescriptorKind::Sampler) != (h->heap->type() == DescriptorHeapType::Sampler)) return status::kInvalidParameter;
   if (desc.kind != DescriptorKind::Sampler) {
@@ -1466,8 +1668,7 @@ NtStatus Kernel::write_descriptor_locked(Process& process, HeapRec& heap_rec, ui
       d.image = v;
       d.image.format = view;
       d.view_format = desc.view_format;
-      h->heap->at(index) = d;
-      return status::kSuccess;
+      return put_descriptor_locked(*h, index, d);
     }
     if (desc.kind == DescriptorKind::Srv ? (buffer_view ? !(alloc.desc().flags & kAllocUnorderedAccess) : (!alloc.is_image() || !(alloc.desc().flags & kAllocTexture)))
         : desc.kind == DescriptorKind::Uav ? !(alloc.desc().flags & kAllocUnorderedAccess)
@@ -1529,29 +1730,30 @@ NtStatus Kernel::write_descriptor_locked(Process& process, HeapRec& heap_rec, ui
       d.alternate = alt->allocation;
     }
   }
-  h->heap->at(index) = d;
-  return status::kSuccess;
+  return put_descriptor_locked(*h, index, d);
 }
 
 NtStatus Kernel::copy_descriptors(ProcessId pid, Handle destination, uint32_t destination_index, Handle source, uint32_t source_index, uint32_t count) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   SharedPointer<HeapRec> to = p ? p->heaps.get(destination) : SharedPointer<HeapRec>(), from = p ? p->heaps.get(source) : SharedPointer<HeapRec>();
   if (!to || !from) return status::kInvalidHandle;
+  settle_heap_locked(*p, *to);
+  settle_heap_locked(*p, *from);
   if (to->heap->type() != from->heap->type() || count == 0 || destination_index > to->heap->count() || count > to->heap->count() - destination_index || source_index > from->heap->count() ||
       count > from->heap->count() - source_index)
     return status::kInvalidParameter;
   // (an overlap within one heap: copied the way memmove would)
   if (destination_index <= source_index) {
-    for (uint32_t i = 0; i < count; ++i) to->heap->at(destination_index + i) = from->heap->at(source_index + i);
+    for (uint32_t i = 0; i < count; ++i) to->heap->put(destination_index + i, Descriptor(from->heap->latest(source_index + i)));
   } else {
-    for (uint32_t i = count; i-- > 0;) to->heap->at(destination_index + i) = from->heap->at(source_index + i);
+    for (uint32_t i = count; i-- > 0;) to->heap->put(destination_index + i, Descriptor(from->heap->latest(source_index + i)));
   }
   return status::kSuccess;
 }
 
 NtStatus Kernel::update_tile_mappings(ProcessId pid, Handle reserved, uint32_t first_tile, Handle heap, uint64_t heap_offset, uint32_t tile_count) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   SharedPointer<AllocRec> r = p ? p->allocations.get(reserved) : SharedPointer<AllocRec>();
   if (!r) return status::kInvalidHandle;
@@ -1565,7 +1767,7 @@ NtStatus Kernel::update_tile_mappings(ProcessId pid, Handle reserved, uint32_t f
 }
 
 NtStatus Kernel::set_mirror(ProcessId pid, Handle mirror, uint32_t mode, uint32_t channels, ArrayView<const Handle> sources, ArrayView<const uint32_t> subresources) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   SharedPointer<AllocRec> m = p ? p->allocations.get(mirror) : SharedPointer<AllocRec>();
   if (!m) return status::kInvalidHandle;
@@ -1589,7 +1791,7 @@ bool Kernel::video_decode_supported(uint32_t profile, uint32_t surface_format, u
 
 NtStatus Kernel::create_video_decoder(ProcessId pid, Handle device, const VideoDecoderDesc& desc, Handle* out) {
   *out = 0;
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   if (!p || !p->devices.raw(device)) return status::kInvalidHandle;
   if (desc.surfaces == 0 || desc.surfaces > kMaxVideoDecodeSurfaces || desc.surface_format >= hardware::kDxvaSurfaceFormatCount) return status::kInvalidParameter;
@@ -1612,21 +1814,120 @@ NtStatus Kernel::create_video_decoder(ProcessId pid, Handle device, const VideoD
 }
 
 NtStatus Kernel::destroy_video_decoder(ProcessId pid, Handle decoder) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   return p && p->video_decoders.remove(decoder) ? status::kSuccess : status::kInvalidHandle;
 }
 
 NtStatus Kernel::destroy_shader(ProcessId pid, Handle shader) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   return p && p->shaders.remove(shader) ? status::kSuccess : status::kInvalidHandle;
 }
 
 NtStatus Kernel::destroy_pipeline(ProcessId pid, Handle pipeline) {
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   return p && p->pipelines.remove(pipeline) ? status::kSuccess : status::kInvalidHandle;
+}
+
+// The WriteDescriptors escape from its heap word on: one look for the heap for all of them.
+NtStatus Kernel::write_descriptors_locked(ProcessId pid, ConstByteView request) {
+  ByteReader in(request);
+  const Handle heap = in.le32();
+  const uint32_t count = in.le32();
+  if (!in.ok() || count > 4096) return status::kInvalidParameter;
+  Process* p = find_process(pid);
+  SharedPointer<HeapRec> h = p ? p->heaps.get(heap) : SharedPointer<HeapRec>();
+  if (!h) return status::kInvalidHandle;
+  // Streams queued before this read the heap when they run: with all of them in one context's queue the descriptors go into that queue behind them (those
+  // written before one that is refused, too, as without a queue); otherwise the streams run first.
+  struct Batch {
+    Kernel& k;
+    Adapter* adapter = nullptr;
+    ContextObject* user = nullptr;
+    SharedPointer<DescriptorHeapObject> heap;
+    UniquePointer<Submission> batch;
+    ~Batch() {
+      k.descriptor_batch_ = nullptr;
+      if (!batch || batch->descriptors.count() == 0) return;
+      k.make_room_locked(*adapter, *user, 0);
+      if (adapter->queue_descriptors(*user, heap, batch) == status::kSuccess) {
+        k.queued_locked();
+        return;
+      }
+      // (the queue does not take them - it is full behind a fence, or the context is lost: the streams that can run do, and the descriptors go in now)
+      if (adapter->pump_for_heap(*heap) && k.hook_) k.hook_->wake();
+      if (!batch) return;   // (gone with a queue that could not grow)
+      for (const QueuedDescriptor& q : batch->descriptors.view())
+        if (q.index < heap->count()) heap->put_running(q.index, q.descriptor);
+    }
+  } queued{*this};
+  if (Adapter* adapter = heap_adapter_locked(*p, *h); adapter && adapter->heap_in_use(*h->heap)) {
+    queued.adapter = adapter;
+    queued.user = adapter->sole_heap_user(*h->heap);
+    queued.heap = h->heap;
+    if (queued.user) queued.batch = adapter->new_descriptor_batch();
+    if (queued.batch) descriptor_batch_ = queued.batch.get();
+    else if (adapter->pump_for_heap(*h->heap) && hook_) hook_->wake();
+  }
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t index = in.le32(), kind_word = in.le32(), allocation = in.le32(), off_lo = in.le32(), off_hi = in.le32(), size_lo = in.le32(), size_hi = in.le32();
+    const uint32_t filter = in.le32(), au = in.le32(), av = in.le32(), mip = in.le32(), bias = in.le32(), min_lod = in.le32(), max_lod = in.le32();
+    DescriptorDesc d;
+    // (kDescriptorSamplerExtras in the kind word: six more words follow, a sampler's anisotropy, whether its border colour is its own, and the colour's r, g, b, a)
+    const uint32_t kind = kind_word & ~kDescriptorSamplerExtras;
+    if (kind_word & kDescriptorSamplerExtras) {
+      const uint32_t anisotropy = in.le32(), custom = in.le32();
+      for (float& c : d.sampler.border_rgba) c = bits_float(in.le32());
+      if (!in.ok() || anisotropy < 1 || anisotropy > graphics::kMaxAnisotropy || custom > 1) return status::kInvalidParameter;
+      d.sampler.max_anisotropy = static_cast<uint8_t>(anisotropy);
+      d.sampler.custom_border = custom != 0;
+    }
+    graphics::BorderColor no_border;
+    if (!in.ok() || kind > static_cast<uint32_t>(DescriptorKind::UavTexture) || !decode_filter_word(filter, &d.sampler) || !decode_address_word(au, &d.sampler.address_u, &d.sampler.border) ||
+        !decode_address_word(av, &d.sampler.address_v, &no_border) || mip > 2)
+      return status::kInvalidParameter;
+    d.kind = static_cast<DescriptorKind>(kind);
+    d.allocation = allocation;
+    d.offset = off_lo | (uint64_t{off_hi} << 32);
+    d.size = size_lo | (uint64_t{size_hi} << 32);
+    d.sampler.mip_filter = static_cast<graphics::MipFilter>(mip);
+    d.sampler.lod_bias = bits_float(bias);
+    d.sampler.min_lod = bits_float(min_lod);
+    d.sampler.max_lod = bits_float(max_lod);
+    // (a texture's view has no range: its size word names the array image a shader that declares one reads instead - Descriptor::alternate)
+    if (d.kind == DescriptorKind::Srv && size_hi == 0xFFFFFFFFu) {
+      d.alternate = size_lo;
+      d.size = 0;
+    }
+    // (a sampler: the offset's low word is its comparison, a graphics::CompareOp - SampleCmp, GatherCmp -; nothing for the others, whose offsets are buffers' ranges - or a
+    // texture's view: its levels and layers, DescriptorDesc::view)
+    if (d.kind == DescriptorKind::Sampler) {
+      if (off_lo > static_cast<uint32_t>(graphics::CompareOp::Always) || off_hi) return status::kInvalidParameter;
+      d.sampler.compare = static_cast<graphics::CompareOp>(off_lo);
+      d.offset = 0;
+    }
+    // (a view of a buffer has no sampler: those words are the view's element format - typed views - and an unordered access view's counter, its buffer and offset; a texture's
+    // view has no sampler either: its element-format word is the plane of a depth buffer it reads, 1 the stencil - write_descriptor)
+    if (d.kind == DescriptorKind::Srv || d.kind == DescriptorKind::Uav) {
+      d.texel_format = bias;
+      d.counter = min_lod;
+      d.counter_offset = max_lod;
+      if (d.kind == DescriptorKind::Srv) d.min_lod_clamp = bits_float(min_lod);   // (a texture's view: its min_lod word is the clamp; a buffer's is 0)
+      d.sampler.lod_bias = d.sampler.min_lod = 0.0f;
+      d.sampler.max_lod = 1000.0f;
+    }
+    // (a texture's unordered access view: the level, the first layer and the layer count)
+    if (d.kind == DescriptorKind::UavTexture) {
+      d.image.level = off_lo, d.image.first_layer = off_hi, d.image.layer_count = size_lo;
+      d.view_format = size_hi;   // (the view's format: 0, the allocation's own)
+      d.offset = d.size = 0;
+    }
+    const NtStatus st = write_descriptor_locked(*p, *h, index, d);
+    if (st != status::kSuccess) return st;
+  }
+  return in.at_end() ? status::kSuccess : status::kInvalidParameter;
 }
 
 NtStatus Kernel::escape_d3d12(ProcessId pid, Handle device, uint32_t op, ByteReader& in, ByteWriter& out, ByteView reply) {
@@ -1683,72 +1984,25 @@ NtStatus Kernel::escape_d3d12(ProcessId pid, Handle device, uint32_t op, ByteRea
       return st;
     }
     case EscapeOp::WriteDescriptors: {
-      const Handle heap = in.le32();
-      const uint32_t count = in.le32();
-      if (!in.ok() || count > 4096) return status::kInvalidParameter;
-      if (count == 0) return in.at_end() ? status::kSuccess : status::kInvalidParameter;
-      // (one lock and one look for the heap for all of them: a Direct3D 11 program's draws write tens of thousands a frame)
-      LockGuard g(lock_);
-      Process* p = find_process(pid);
-      SharedPointer<HeapRec> h = p ? p->heaps.get(heap) : SharedPointer<HeapRec>();
-      if (!h) return status::kInvalidHandle;
-      for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t index = in.le32(), kind_word = in.le32(), allocation = in.le32(), off_lo = in.le32(), off_hi = in.le32(), size_lo = in.le32(), size_hi = in.le32();
-        const uint32_t filter = in.le32(), au = in.le32(), av = in.le32(), mip = in.le32(), bias = in.le32(), min_lod = in.le32(), max_lod = in.le32();
-        DescriptorDesc d;
-        // (kDescriptorSamplerExtras in the kind word: six more words follow, a sampler's anisotropy, whether its border colour is its own, and the colour's r, g, b, a)
-        const uint32_t kind = kind_word & ~kDescriptorSamplerExtras;
-        if (kind_word & kDescriptorSamplerExtras) {
-          const uint32_t anisotropy = in.le32(), custom = in.le32();
-          for (float& c : d.sampler.border_rgba) c = bits_float(in.le32());
-          if (!in.ok() || anisotropy < 1 || anisotropy > graphics::kMaxAnisotropy || custom > 1) return status::kInvalidParameter;
-          d.sampler.max_anisotropy = static_cast<uint8_t>(anisotropy);
-          d.sampler.custom_border = custom != 0;
+      const ConstByteView request = in.take(in.remaining());
+      ByteReader head(request);
+      (void)head.le32();
+      const uint32_t count = head.le32();
+      if (!head.ok() || count > 4096) return status::kInvalidParameter;
+      if (count == 0) return head.at_end() ? status::kSuccess : status::kInvalidParameter;
+      // (handed over like a stream when there is a signal's thread - Kernel::set_work_signal: a Direct3D 11 program writes tens of thousands a frame, in some
+      // forty calls, and each stood at the lock for the rest of a piece of work)
+      if (deferring()) {
+        UniquePointer<Deferred> d = UniquePointer<Deferred>::make(allocator_, allocator_);
+        if (d && d->bytes.append(request)) {
+          d->kind = Deferred::Kind::Descriptors;
+          d->pid = pid;
+          d->cost = request.size();
+          if (defer(d)) return status::kSuccess;
         }
-        graphics::BorderColor no_border;
-        if (!in.ok() || kind > static_cast<uint32_t>(DescriptorKind::UavTexture) || !decode_filter_word(filter, &d.sampler) || !decode_address_word(au, &d.sampler.address_u, &d.sampler.border) ||
-            !decode_address_word(av, &d.sampler.address_v, &no_border) || mip > 2)
-          return status::kInvalidParameter;
-        d.kind = static_cast<DescriptorKind>(kind);
-        d.allocation = allocation;
-        d.offset = off_lo | (uint64_t{off_hi} << 32);
-        d.size = size_lo | (uint64_t{size_hi} << 32);
-        d.sampler.mip_filter = static_cast<graphics::MipFilter>(mip);
-        d.sampler.lod_bias = bits_float(bias);
-        d.sampler.min_lod = bits_float(min_lod);
-        d.sampler.max_lod = bits_float(max_lod);
-        // (a texture's view has no range: its size word names the array image a shader that declares one reads instead - Descriptor::alternate)
-        if (d.kind == DescriptorKind::Srv && size_hi == 0xFFFFFFFFu) {
-          d.alternate = size_lo;
-          d.size = 0;
-        }
-        // (a sampler: the offset's low word is its comparison, a graphics::CompareOp - SampleCmp, GatherCmp -; nothing for the others, whose offsets are buffers' ranges - or a
-        // texture's view: its levels and layers, DescriptorDesc::view)
-        if (d.kind == DescriptorKind::Sampler) {
-          if (off_lo > static_cast<uint32_t>(graphics::CompareOp::Always) || off_hi) return status::kInvalidParameter;
-          d.sampler.compare = static_cast<graphics::CompareOp>(off_lo);
-          d.offset = 0;
-        }
-        // (a view of a buffer has no sampler: those words are the view's element format - typed views - and an unordered access view's counter, its buffer and offset; a texture's
-        // view has no sampler either: its element-format word is the plane of a depth buffer it reads, 1 the stencil - write_descriptor)
-        if (d.kind == DescriptorKind::Srv || d.kind == DescriptorKind::Uav) {
-          d.texel_format = bias;
-          d.counter = min_lod;
-          d.counter_offset = max_lod;
-          if (d.kind == DescriptorKind::Srv) d.min_lod_clamp = bits_float(min_lod);   // (a texture's view: its min_lod word is the clamp; a buffer's is 0)
-          d.sampler.lod_bias = d.sampler.min_lod = 0.0f;
-          d.sampler.max_lod = 1000.0f;
-        }
-        // (a texture's unordered access view: the level, the first layer and the layer count)
-        if (d.kind == DescriptorKind::UavTexture) {
-          d.image.level = off_lo, d.image.first_layer = off_hi, d.image.layer_count = size_lo;
-          d.view_format = size_hi;   // (the view's format: 0, the allocation's own)
-          d.offset = d.size = 0;
-        }
-        const NtStatus st = write_descriptor_locked(*p, *h, index, d);
-        if (st != status::kSuccess) return st;
       }
-      return in.at_end() ? status::kSuccess : status::kInvalidParameter;
+      Entry g(*this);
+      return write_descriptors_locked(pid, request);
     }
     case EscapeOp::CopyDescriptors: {
       const Handle dst = in.le32();
@@ -1865,7 +2119,7 @@ NtStatus Kernel::escape(ProcessId pid, Handle device, ConstByteView request, Byt
       return status::kSuccess;
     }
   }
-  LockGuard g(lock_);
+  Entry g(*this);
   Process* p = find_process(pid);
   DeviceObject* d = p ? p->devices.raw(device) : nullptr;
   if (!d) return status::kInvalidHandle;

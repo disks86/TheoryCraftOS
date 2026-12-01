@@ -39,12 +39,14 @@
 #include "Kernel/Dxgkrnl/HandleTable.hpp"
 #include "Kernel/Dxgkrnl/SchedulerLock.hpp"
 #include "Kernel/Sync.hpp"
+#include "ObjectContainer/Queue.hpp"
 
 namespace dxgk {
 
 // How wait_sync_cpu sleeps. wait() is called with the kernel lock released and returns when wake() was called or the time (nanoseconds) has passed - it may return early.
 // Who runs queued work (Kernel::pump) when render, present and the queued fence operations do not run it themselves (Kernel::set_work_signal): told each time
-// work is queued, from inside the kernel's lock - it must not call back into the kernel there, only wake whoever pumps.
+// work is queued, from inside the kernel's lock or (a call handed over without it: Kernel::render) from the caller's thread with no lock held - it must not
+// call back into the kernel there, only wake whoever pumps.
 class IWorkSignal {
  public:
   virtual void work_queued() = 0;
@@ -173,6 +175,12 @@ class Kernel {
   // With a signal, a render, a present and a fence signal or wait queued on a context return once queued, and `signal` is told: a thread of its own then runs the
   // work (pump), while the program goes on - the stream's execution was most of a game's thread. Every call that needs the work done (a lock, a wait, an export,
   // an idle check, a destroy) still runs what is queued itself first, as without one. nullptr: the calling thread runs it at once.
+  // With a signal a render, a write_buffers, a signal_sync_gpu and the WriteDescriptors escape do not take the kernel's lock at all (the signal's thread holds it while it runs a piece of work, and a game that
+  // stood there before each of its submissions waited for the rest of that piece every time): the call is copied, handed over and reported as done, and whoever
+  // takes the lock next - every call does, and the signal's thread before each piece - applies what was handed over first, in the order it came, so no call sees
+  // the kernel without it. What is wrong with such a call is found then and cannot be reported: a stream that is not valid is dropped (as a program that
+  // ignores the status drops it), a write of a buffer that is not there, locked or still in use behind a fence is not made (each buffer of the call on its own).
+  // They are counted (WorkCounts::handed_over_refused). The sizes that need no lock are still checked by the call itself.
   void set_work_signal(IWorkSignal* signal);
 
   // --- The machine's adapters. Returns the adapter number (kInvalidIndex if there is no room). `device` must outlive the kernel; give the locked wrapper when others share it.
@@ -276,10 +284,11 @@ class Kernel {
   NtStatus destroy_sync(ProcessId pid, Handle sync);
   NtStatus query_sync(ProcessId pid, Handle sync, uint64_t* value);
   // How far the last stream output into a kAllocStreamOutput allocation got (the offset the next appending one starts at).
-  // Writes `bytes` into buffers at `offset`, as a lock, a copy and an unlock of each would - queued work that uses one is run first (not waited for: one that is
-  // still queued behind a fence makes it kGraphicsAllocationBusy) - in one call. The device's copies get those bytes alone at their next use
+  // Writes `bytes` into buffers at `offset`, as a lock, a copy and an unlock of each would, in one call. Queued work that uses a buffer comes first: the write is
+  // queued behind it when one context's queue holds all of it (it is then made in its turn, and every later stream and every read sees it), and otherwise that
+  // work is run first (not waited for: one that is still queued behind a fence makes it kGraphicsAllocationBusy, with the buffers before it written). The device's copies get those bytes alone at their next use
   // (VidMm::note_cpu_write_range). Everything is checked first: an allocation that is not a buffer, is locked, is tiled, or a range past its end fails the
-  // call and nothing is written.
+  // call and nothing is written. (With a work signal the call is handed over: set_work_signal.)
   struct BufferWrite {
     Handle allocation = 0;
     uint64_t offset = 0;
@@ -303,6 +312,7 @@ class Kernel {
 
   // --- Work. `allocation_list` names the allocations the stream's indices refer to. The stream is checked at once (kInvalidParameter and nothing is queued if it is wrong); it
   // runs as soon as the context's earlier work and the fences it waits for allow, which is before this call returns when nothing holds it back.
+  // (With a work signal the stream is handed over and checked when its turn comes: set_work_signal.)
   NtStatus render(ProcessId pid, Handle context, ConstByteView commands, ArrayView<const Handle> allocation_list);
   NtStatus present(ProcessId pid, Handle context, const PresentArgs& args);
   // Is everything queued on the context done?
@@ -351,6 +361,24 @@ class Kernel {
   friend void signal_exported_sync(ExportedSync& exported, uint64_t point);
   struct Process;
   struct ShareToken;
+  // A render or a write_buffers handed over without the lock, and the lock with what was handed over applied (what every call holds).
+  struct Deferred;
+  class Entry;
+  static constexpr uint32_t kMaxDeferred = 1024;
+  static constexpr uint64_t kMaxDeferredBytes = 64ull << 20;
+  bool deferring() const { return __atomic_load_n(&work_signal_, __ATOMIC_ACQUIRE) != nullptr; }
+  // Hands `entry` over (false, and the entry is the caller's still: there is no signal's thread, or too much is waiting - the caller takes the lock instead).
+  bool defer(UniquePointer<Deferred>& entry);
+  void drain_locked();
+  NtStatus render_locked(ProcessId pid, Handle context, UniquePointer<Submission> stream, ConstByteView commands, ArrayView<const Handle> allocation_list);
+  NtStatus write_buffers_locked(ProcessId pid, ArrayView<const BufferWrite> writes);
+  NtStatus write_descriptors_locked(ProcessId pid, ConstByteView request);
+  NtStatus signal_sync_gpu_locked(ProcessId pid, Handle context, Handle sync, uint64_t value, bool handed_over);
+  void make_room_locked(Adapter& adapter, ContextObject& context, uint64_t bytes);
+  void pump_for_locked(Adapter& adapter, const Allocation& a);
+  Adapter* heap_adapter_locked(Process& p, const HeapRec& heap);
+  void settle_heap_locked(Process& p, const HeapRec& heap);
+  NtStatus put_descriptor_locked(HeapRec& heap, uint32_t index, const Descriptor& d);
   Adapter* adapter_of_locked(const Allocation& a);
   Process* find_process(ProcessId pid);
   bool pump_locked();
@@ -369,12 +397,19 @@ class Kernel {
   SchedulerLock lock_;
   IWaitHook* hook_ = nullptr;
   IWorkSignal* work_signal_ = nullptr;
+  Submission* descriptor_batch_ = nullptr;   // (write_descriptors_locked: where the descriptors being written go instead of into the heap)
   uint32_t next_luid_ = 1, next_token_ = 0x1000;
   // (declared in the order the parts must be destroyed in, last to first: the processes and tokens hold references into the adapters)
   List<UniquePointer<Adapter>> adapters_;
   IPresentTap* present_tap_ = nullptr;
   List<UniquePointer<ShareToken>> tokens_;
   List<UniquePointer<Process>> processes_;
+  // What was handed over (drain_locked takes it out under lock_; the mutex is held for the queue's own operations alone). The counts are reserved before an
+  // entry goes in, so a caller's own entry is always seen by its next call; `deferring_` is how many threads are between reading the signal and having told it.
+  kernel::Mutex inbox_lock_;
+  Queue<UniquePointer<Deferred>> inbox_;
+  uint32_t inbox_count_ = 0, deferring_ = 0;
+  uint64_t inbox_bytes_ = 0;
 };
 
 // The system's one kernel-mode Direct3D driver (set by main once the GPUs are known); null before that.

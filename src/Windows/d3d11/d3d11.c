@@ -98,7 +98,8 @@ __asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
 #define ACTIVE_QUERIES 32u            /* queries begun and not ended at once */
 /* (a frame's worth of lists: reading the oldest waits for the kernel to be done with the list running at that moment, and with 4 a game that sends a dozen lists a
  * frame waited so once for every list it sent - its queries are asked for a frame later, when the lists have long run) */
-#define MEASURE_BATCHES 16u           /* lists sent whose measurements wait to be read (query.inc): when one more is sent, the oldest is read */
+#define MEASURE_BATCHES 256u          /* lists sent whose measurements wait to be read (query.inc): when one more is sent, the oldest buffer's are read */
+#define MEASURE_SLABS 8u              /* the read-back buffers those lists' counts are in: each takes the lists sent until its results are asked for, or it is full */
 #define MEASURES 2048u                /* the kernel's measurements one list holds (query.inc: one a run of draws for the same active queries) */
 #define UAV_SLOTS 64u                 /* u0 .. u63: of the compute shader, and of the graphics stages beside the render targets (D3D11_1_UAV_SLOT_COUNT; at feature level 11_0 u0 .. u7,
                                        * D3D11_PS_CS_UAV_REGISTER_COUNT: dev_uav_slots) */
@@ -335,6 +336,7 @@ typedef struct Query {
   D3D11_QUERY_DATA_PIPELINE_STATISTICS stats;
   UINT64 so_written[4], so_needed[4];
   UINT outstanding;                           /* measurements made for it whose counts have not been read back yet (query.inc) */
+  UINT64 measured;                            /* the fence value signalled after the last list sent with a measurement for it */
 } Query;
 
 typedef struct Pipeline {
@@ -497,19 +499,26 @@ struct Dev {
   SlotPlan plans[PLAN_SLOTS];              /* which stage's register each slot of a draw's tables shows, by the draw's shaders (slots.inc) */
   UINT plan_clock;
   /* the queries (query.inc): those begun and not ended; the kernel's measurements of the list's draws, into slots of the heaps of samples, pipeline statistics and
-   * stream output statistics (NULL: the adapter has none), read back through `measure_readback` once the list ran, and the queries each is for (references) */
+   * stream output statistics (NULL: the adapter has none), read back through a buffer of `slabs` once the list ran, and the queries each is for (references) */
   struct Query *active[ACTIVE_QUERIES];
   UINT active_count;
   ID3D12QueryHeap *measure_heap, *measure_stats_heap, *measure_so_heap;
-  ID3D12Resource *measure_readback;
   struct Measure *measures;                /* MEASURES of them */
   UINT measure_count;
-  /* The lists sent whose measurements have not been read back (query.inc: read when a query of theirs is asked for - GetData -, or when MEASURE_BATCHES wait), oldest
-   * first, each with its read-back buffer and measurements; and the buffers and measurement arrays free for the next list. */
-  struct MeasureBatch { ID3D12Resource *readback; struct Measure *measures; UINT count; } batches[MEASURE_BATCHES];
+  /* Where the lists' counts are read from (query.inc): a read-back buffer takes the counts of list after list, each list's in the slots after the one before
+   * (`used`), until a query of one of them is asked for (GetData: it is `sealed`, and the next list starts another buffer) or its slots are all used. A buffer is
+   * read once, all its lists at a time, when the fence says its last list has run (`last`: the value the queue signals after that list). Oldest first; the last
+   * one is where the list being recorded goes unless it is sealed. `free_readbacks`: buffers read and free for another turn. */
+  struct MeasureSlab { ID3D12Resource *readback; UINT used, pending; UINT64 last; BOOL sealed; } slabs[MEASURE_SLABS];
+  UINT slab_first, slab_count;
+  ID3D12Resource *free_readbacks[MEASURE_SLABS + 1];
+  UINT free_readback_count;
+  /* The lists sent whose measurements have not been read back, oldest first: the buffer and the slot its first measurement is in, and its measurements (a copy). */
+  struct MeasureBatch { struct MeasureSlab *slab; struct Measure *measures; UINT base, count; UINT64 serial; } batches[MEASURE_BATCHES];
   UINT batch_first, batch_count;
-  struct MeasureSet { ID3D12Resource *readback; struct Measure *measures; } free_sets[MEASURE_BATCHES];
-  UINT free_set_count;
+  UINT measure_base;                       /* the slot of the recorded list's first measurement (set when its results are resolved) */
+  ID3D12Fence *measure_fence;              /* signalled after each list that measured, with `measure_sent`; `measure_done`: the last value it was seen at */
+  UINT64 measure_sent, measure_done;
   BOOL measure_open;                       /* the last of them is open (its queries begun on the list) */
   Buf *so_written[16];                     /* the stream output buffers the list has bound (references): where their records end is read when it has run */
   UINT so_written_count;

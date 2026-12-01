@@ -70,14 +70,18 @@ void set_stream_trace(StreamTrace trace);
 uint64_t root_argument_walks();
 // Who ran the queued work, counted since boot: pieces (a slice of a stream, a present, a fence signal or wait) run in all, those of them a caller ran itself
 // because it needed an allocation that queued work used (a lock, a buffer write or read: Adapter::pump_for), how many such calls found the allocation in use, and
-// how long those callers spent on it. For tests and measurements.
+// how long those callers spent on it; and the streams and buffer writes programs handed over without the kernel's lock (Kernel::render), with those of them
+// that were refused when their turn came (a stream that was not valid, a write to a buffer that was not there or still in use). For tests and measurements.
 struct WorkCounts {
   uint64_t pieces = 0;
   uint64_t pieces_by_callers = 0;
   uint64_t calls_that_waited = 0;
   uint64_t caller_ns = 0;
+  uint64_t handed_over = 0;
+  uint64_t handed_over_refused = 0;
 };
 WorkCounts work_counts();
+void count_handed_over(bool refused);
 // The GPU scheduler's clock as the adapters read it (nanoseconds; nullptr: the time stamp counter's, gpusched::clock_ns). For tests, which give work a made-up cost.
 void set_scheduler_clock(uint64_t (*clock_ns)());
 // How long a command stream runs before it lets others in when others are waiting - it stops between two passes, and goes on when the scheduler picks its
@@ -119,6 +123,10 @@ class Adapter {
 
   // Checks a command stream against its allocation list and pipelines and queues it. Nothing is queued when it is not valid (kInvalidParameter).
   NtStatus queue_render(ContextObject& context, ConstByteView commands, ArrayView<const SharedPointer<Allocation>> allocations, IPipelineLookup& pipelines);
+  // The same for a stream that was copied already: `stream` holds the commands and nothing else yet.
+  NtStatus queue_render(ContextObject& context, UniquePointer<Submission> stream, ArrayView<const SharedPointer<Allocation>> allocations, IPipelineLookup& pipelines);
+  // Would a stream of `bytes` fit in the context's queue now (false: queue_render says kGraphicsTryAgainLater)?
+  bool queue_room(const ContextObject& context, uint64_t bytes) const;
   NtStatus queue_signal(ContextObject& context, const SharedPointer<SyncObject>& sync, uint64_t value);
   NtStatus queue_wait(ContextObject& context, const SharedPointer<SyncObject>& sync, uint64_t value);
   NtStatus queue_present(ContextObject& context, const PresentArgs& args, const SharedPointer<Allocation>& source, const SharedPointer<Allocation>& destination);
@@ -131,7 +139,12 @@ class Adapter {
   bool pump_one(bool* held = nullptr, bool urgent = false);
   // Runs submissions, in the scheduler's order, until none in any queue names `a` (a lock of it can go ahead) or none can run. The work of other processes that
   // the scheduler puts first is run on the way; what comes after is left queued.
-  void pump_for(const Allocation& a);
+  bool pump_for(const Allocation& a);   // (true: it ran something)
+  // The context whose queue alone holds work that uses `a` (nullptr: none does, or several do).
+  ContextObject* sole_user(const Allocation& a) const;
+  // A write of `bytes` into the buffer `a` at `offset`, in its turn after the context's queued work (which is what uses `a`): the program need not wait for
+  // that work, and its later streams on the context see the bytes. kGraphicsTryAgainLater when the queue is full.
+  NtStatus queue_write(ContextObject& context, const SharedPointer<Allocation>& a, uint64_t offset, ConstByteView bytes);
   // The GPU scheduler this adapter's contexts are entities of.
   gpusched::IScheduler& scheduler() { return *scheduler_; }
   // A context's two priorities, -7 .. 7 (gpusched's entity): `in_process` orders its process's contexts (D3DKMTSetContextInProcessSchedulingPriority); the other
@@ -145,6 +158,15 @@ class Adapter {
   bool context_realtime(const ContextObject& context) const { return context.entity && scheduler_->entity_realtime(context.entity); }
   // Is the allocation named by a submission waiting in some queue?
   bool allocation_in_use(const Allocation& a) const;
+  // The same for a descriptor heap, which the streams that set it read when they run: the context whose queue alone holds such streams (or descriptor writes
+  // queued behind them); whether any does; running them now; and a submission of descriptors - `batch`, its `descriptors` filled - into the context's queue
+  // behind them (kGraphicsTryAgainLater when it is full, kDeviceRemoved when the context is lost).
+  ContextObject* sole_heap_user(const DescriptorHeapObject& heap) const;
+  bool heap_in_use(const DescriptorHeapObject& heap) const;
+  bool pump_for_heap(const DescriptorHeapObject& heap);
+  UniquePointer<Submission> new_descriptor_batch();
+  // (`batch` is taken only when it is queued)
+  NtStatus queue_descriptors(ContextObject& context, const SharedPointer<DescriptorHeapObject>& heap, UniquePointer<Submission>& batch);
   bool context_idle(const ContextObject& context) const { return context.queue.count() == 0; }
   // Query results a stream left to be counted later (its last command buffer's, which the device did not wait for): those that write `a` - and every one before them,
   // in order - are counted and written now. Before the CPU or a later stream touches `a` (Allocation::results_pending).
@@ -188,6 +210,8 @@ class Adapter {
   // Is the slice of the stream being run over? (Others are waiting and it has run for the slice's time: set_stream_slicing.)
   bool slice_over();
   NtStatus execute_present(Submission& s);
+  void execute_write(Submission& s);
+  void execute_descriptors(Submission& s);
   // A query of a stream (StreamRunner), the copies out of query results that wait for the results (StreamRunner::copy_buffer), and the results of a stream's last command
   // buffer that are counted when something needs them (complete_pending_results).
   struct StreamQuery;

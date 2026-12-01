@@ -859,6 +859,224 @@ gpusched::ClientStatistics client_of(Env& e, ProcessId pid, uint32_t* clients = 
   return gpusched::ClientStatistics{};
 }
 
+// With a work signal a render and a write_buffers are handed over without the kernel's lock (Kernel::set_work_signal) and applied, in order, by whoever takes
+// the lock next. Three programs, a thread each, write a buffer and clear a target round after round while a worker runs the queues and a fourth thread keeps
+// taking the lock: every read sees the last thing its program handed over, nothing is refused, nothing is lost. Then what cannot be reported any more (a
+// stream that is not valid, a buffer that is not there), a full hand-over queue, a full context queue, and a signal taken away with work still handed over.
+void test_handed_over() {
+  struct Told final : IWorkSignal {
+    std::atomic<uint32_t> told{0};
+    void work_queued() override { told.fetch_add(1, std::memory_order_release); }
+  };
+  auto one_write = [](Kernel& k, ProcessId pid, Handle buffer, uint64_t offset, uint32_t word) {
+    const uint8_t bytes[4] = {static_cast<uint8_t>(word), static_cast<uint8_t>(word >> 8), static_cast<uint8_t>(word >> 16), static_cast<uint8_t>(word >> 24)};
+    Kernel::BufferWrite w;
+    w.allocation = buffer, w.offset = offset, w.bytes = ConstByteView(bytes, 4);
+    return k.write_buffers(pid, ArrayView<const Kernel::BufferWrite>(&w, 1));
+  };
+  auto one_read = [](Kernel& k, ProcessId pid, Handle buffer, uint64_t offset) {
+    uint8_t bytes[4] = {0xEE, 0xEE, 0xEE, 0xEE};
+    ByteWriter out{ByteView(bytes, 4)};
+    Kernel::BufferRead r;
+    r.allocation = buffer, r.offset = offset, r.size = 4;
+    if (k.read_buffers(pid, ArrayView<const Kernel::BufferRead>(&r, 1), out) != status::kSuccess) return 0xDEADDEADu;
+    return uint32_t{bytes[0]} | uint32_t{bytes[1]} << 8 | uint32_t{bytes[2]} << 16 | uint32_t{bytes[3]} << 24;
+  };
+  auto buffer_of = [](Env& e, ProcessId pid, Handle device) {
+    AllocationDesc d;
+    d.flags = kAllocVertexBuffer, d.size = 64;
+    Handle out = 0;
+    CHECK(e.kernel.create_allocation(pid, device, d, &out) == status::kSuccess);
+    return out;
+  };
+  {
+    Env e;
+    Told signal;
+    std::atomic<bool> stop{false};
+    std::thread worker([&] {
+      uint32_t seen = 0;
+      while (!stop.load(std::memory_order_acquire)) {
+        const uint32_t now = signal.told.load(std::memory_order_acquire);
+        if (now == seen) { std::this_thread::yield(); continue; }
+        seen = now;
+        while (e.kernel.pump_one()) {}
+      }
+    });
+    e.kernel.set_work_signal(&signal);
+    const WorkCounts before = work_counts();
+    constexpr int kPrograms = 3;
+    constexpr uint32_t kRounds = 400;
+    std::atomic<int> wrong{0};
+    std::atomic<bool> looking{true};
+    std::thread looker([&] {   // (a thread that only takes the lock: it applies what the others handed over, too)
+      Handle fence = 0;
+      CHECK(e.kernel.create_sync(kPid, e.dev, SyncType::Fence, 7, 0, &fence) == status::kSuccess);
+      while (looking.load(std::memory_order_acquire)) {
+        uint64_t value = 0;
+        if (e.kernel.query_sync(kPid, fence, &value) != status::kSuccess || value != 7) wrong.fetch_add(1);
+      }
+    });
+    std::vector<std::thread> programs;
+    for (int n = 0; n < kPrograms; ++n)
+      programs.emplace_back([&, n] {
+        const ProcessId pid = 300 + static_cast<ProcessId>(n);
+        Handle adapter = 0, dev = 0, ctx = 0;
+        e.open(pid, &adapter, &dev, &ctx);
+        const Handle rt = e.alloc(kTarget, Format::A8R8G8B8, 8, 8, 1, pid, dev), buffer = buffer_of(e, pid, dev);
+        for (uint32_t i = 1; i <= kRounds; ++i) {
+          const uint32_t word = (static_cast<uint32_t>(n) << 24) | i;
+          if (one_write(e.kernel, pid, buffer, 8, word ^ 0xFFFFu) != status::kSuccess) wrong.fetch_add(1);   // (written over by the next)
+          if (one_write(e.kernel, pid, buffer, 8, word) != status::kSuccess) wrong.fetch_add(1);
+          const float r = static_cast<float>(i & 255) / 255.0f, b = static_cast<float>((i * 7) & 255) / 255.0f;
+          if (clear_as(e, pid, ctx, rt, {r, 0, b, 1}) != status::kSuccess) wrong.fetch_add(1);
+          if (i % 8 == 0) {
+            if (e.pixel(rt, 1, 1, 0, pid) != (0xFF000000u | ((i & 255) << 16) | ((i * 7) & 255))) wrong.fetch_add(1);
+            if (one_read(e.kernel, pid, buffer, 8) != word) wrong.fetch_add(1);
+          }
+        }
+        if (e.pixel(rt, 1, 1, 0, pid) != (0xFF000000u | ((kRounds & 255) << 16) | ((kRounds * 7) & 255))) wrong.fetch_add(1);
+        e.kernel.close_process(pid);
+      });
+    for (std::thread& t : programs) t.join();
+    looking.store(false, std::memory_order_release);
+    looker.join();
+    const WorkCounts after = work_counts();
+    if (wrong.load()) printf("  handed over: %d wrong\n", wrong.load());
+    CHECK(wrong.load() == 0);
+    CHECK(after.handed_over - before.handed_over == uint64_t{kPrograms} * kRounds * 3 && after.handed_over_refused == before.handed_over_refused);
+
+    // What is wrong with a call that was handed over is found when its turn comes: the call said yes, the stream is dropped and the write not made (the good
+    // buffer of the same call is), and the context goes on. A stream of a size that is never right is still refused by the call.
+    const Handle rt = e.alloc(kTarget, Format::A8R8G8B8, 8, 8), buffer = e.buffer(kAllocVertexBuffer, 64);
+    CHECK(e.clear(rt, {0, 1, 0, 1}) == status::kSuccess);
+    CommandWriter bad(e.allocator);
+    bad.begin_pass(5, kNoAllocation, kPassClearColor, {1, 0, 0, 1}, 1, 0);   // (no such allocation in its list)
+    bad.end_pass();
+    CHECK(e.render(bad, {rt}) == status::kSuccess);
+    CHECK(e.kernel.render(kPid, 0x7777, bad.view(), ArrayView<const Handle>(&rt, 1)) == status::kSuccess);   // (no such context)
+    CHECK(e.kernel.render(kPid, e.ctx, ConstByteView(), ArrayView<const Handle>(&rt, 1)) == status::kInvalidParameter);
+    CHECK(e.kernel.render(kPid, e.ctx, bad.view().first(6), ArrayView<const Handle>(&rt, 1)) == status::kInvalidParameter);
+    const uint8_t four[4] = {1, 2, 3, 4};
+    Kernel::BufferWrite two[3];
+    two[0].allocation = 0x7777, two[0].bytes = ConstByteView(four, 4);
+    two[1].allocation = buffer, two[1].offset = 4, two[1].bytes = ConstByteView(four, 4);
+    two[2].allocation = buffer, two[2].offset = 62, two[2].bytes = ConstByteView(four, 4);   // (past its end)
+    CHECK(e.kernel.write_buffers(kPid, ArrayView<const Kernel::BufferWrite>(two, 3)) == status::kSuccess);
+    CHECK(e.pixel(rt, 2, 2) == 0xFF00FF00u && one_read(e.kernel, kPid, buffer, 4) == 0x04030201u);
+    CHECK(work_counts().handed_over_refused - after.handed_over_refused == 4);
+    DeviceState state;
+    CHECK(e.kernel.get_device_state(kPid, e.dev, &state) == status::kSuccess && state.execution == DeviceExecState::Running);
+    CHECK(e.clear(rt, {0, 0, 1, 1}) == status::kSuccess && e.pixel(rt, 2, 2) == 0xFF0000FFu);
+
+    // The signal is taken away with a stream still handed over: it is applied and run before the call returns.
+    stop.store(true, std::memory_order_release);
+    worker.join();
+    CHECK(e.clear(rt, {1, 1, 0, 1}) == status::kSuccess && one_write(e.kernel, kPid, buffer, 12, 0xABCD1234u) == status::kSuccess);
+    e.kernel.set_work_signal(nullptr);
+    bool idle = false;
+    CHECK(e.kernel.context_idle(kPid, e.ctx, &idle) == status::kSuccess && idle);
+    CHECK(e.pixel(rt, 2, 2) == 0xFFFFFF00u && one_read(e.kernel, kPid, buffer, 12) == 0xABCD1234u);
+    // (without one a call is its own again, and says what is wrong)
+    CHECK(e.render(bad, {rt}) == status::kInvalidParameter);
+  }
+  {
+    // Nobody runs anything: more streams than the hand-over queue takes (the call that finds it full takes the lock and applies them), and more than the
+    // context's queue takes (the one that finds that full runs the queue until there is room). All of them run, in order.
+    Env e;
+    QuietSignal quiet;
+    e.kernel.set_work_signal(&quiet);
+    const WorkCounts before = work_counts();
+    const Handle rt = e.alloc(kTarget, Format::A8R8G8B8, 8, 8), buffer = e.buffer(kAllocVertexBuffer, 64);
+    constexpr uint32_t kStreams = Adapter::kMaxQueuedSubmissions + 1500;
+    bool all = true;
+    for (uint32_t i = 1; i <= kStreams; ++i) {
+      const float r = static_cast<float>(i & 255) / 255.0f, g = static_cast<float>((i >> 8) & 255) / 255.0f;
+      all = all && e.clear(rt, {r, g, 0, 1}) == status::kSuccess && one_write(e.kernel, kPid, buffer, 0, i) == status::kSuccess;
+    }
+    CHECK(all);
+    CHECK(e.pixel(rt, 3, 3) == (0xFF000000u | ((kStreams & 255) << 16) | (((kStreams >> 8) & 255) << 8)) && one_read(e.kernel, kPid, buffer, 0) == kStreams);
+    const WorkCounts after = work_counts();
+    CHECK(after.handed_over_refused == before.handed_over_refused && after.handed_over > before.handed_over);
+    e.kernel.set_work_signal(nullptr);
+  }
+  {
+    // A write of a buffer that queued streams still use goes into their context's queue behind them: nothing is run to make it (the program is not held up by
+    // its own earlier work), each stream draws with the bytes written before it, and a read of the buffer sees the last ones. Eight triangles, each a colour
+    // of its own from the same vertex buffer, into eight targets, with nothing run until the first read.
+    Env e;
+    QuietSignal quiet;
+    e.kernel.set_work_signal(&quiet);
+    const Handle pipe = make_colored_pipeline(e), vb = e.buffer(kAllocVertexBuffer, 3 * 28);
+    constexpr int kDraws = 8;
+    const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    Handle rt[kDraws];
+    for (Handle& t : rt) t = e.alloc(kTarget, Format::A8R8G8B8, 8, 8);
+    const WorkCounts before = work_counts();
+    bool ok = true;
+    for (int i = 0; i < kDraws; ++i) {
+      const float c = static_cast<float>(i + 1) / kDraws;
+      const float v[21] = {-1, -1, 0.5f, c, 0, 1 - c, 1, 3, -1, 0.5f, c, 0, 1 - c, 1, -1, 3, 0.5f, c, 0, 1 - c, 1};
+      Kernel::BufferWrite w;
+      w.allocation = vb, w.bytes = floats(v, 21);
+      ok = ok && e.kernel.write_buffers(kPid, ArrayView<const Kernel::BufferWrite>(&w, 1)) == status::kSuccess;
+      CommandWriter s(e.allocator);
+      s.begin_pass(0, kNoAllocation, kPassClearColor, {0, 0, 0, 1}, 1, 0);
+      s.bind_pipeline(pipe);
+      s.push_constants(floats(identity, 16));
+      s.set_viewport({0, 0, 8, 8, 0, 1});
+      s.set_scissor({0, 0, 8, 8});
+      s.bind_vertex_buffer(1);
+      s.draw(3);
+      s.end_pass();
+      ok = ok && e.render(s, {rt[i], vb}) == status::kSuccess;
+    }
+    CHECK(ok);
+    bool idle = true;
+    CHECK(e.kernel.context_idle(kPid, e.ctx, &idle) == status::kSuccess);   // (pumps: the writes and the streams, in their order)
+    const WorkCounts after = work_counts();
+    CHECK(after.pieces_by_callers == before.pieces_by_callers && after.handed_over_refused == before.handed_over_refused);   // (no write ran a stream to get in)
+    int wrong = 0;
+    for (int i = 0; i < kDraws; ++i) {
+      const uint32_t c = static_cast<uint32_t>((i + 1) * 255 / kDraws), want = 0xFF000000u | (c << 16) | (255 - c);
+      const uint32_t got = e.pixel(rt[i], 2, 2);
+      if (!close8((got >> 16) & 255, (want >> 16) & 255) || !close8(got & 255, want & 255)) {
+        printf("  queued write %d: %08x, want %08x\n", i, got, want);
+        ++wrong;
+      }
+    }
+    CHECK(wrong == 0);
+    // (a read of the buffer runs the write queued behind a stream that is still queued)
+    CHECK(e.clear(rt[0], {1, 1, 1, 1}) == status::kSuccess);
+    CommandWriter s(e.allocator);
+    s.begin_pass(0, kNoAllocation, 0, {}, 1, 0);
+    s.bind_pipeline(pipe);
+    s.bind_vertex_buffer(1);
+    s.draw(3);
+    s.end_pass();
+    CHECK(e.render(s, {rt[1], vb}) == status::kSuccess);
+    const float last[21] = {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    Kernel::BufferWrite w;
+    w.allocation = vb, w.bytes = floats(last, 21);
+    CHECK(e.kernel.write_buffers(kPid, ArrayView<const Kernel::BufferWrite>(&w, 1)) == status::kSuccess);
+    uint8_t back[84];
+    ByteWriter out{ByteView(back, sizeof back)};
+    Kernel::BufferRead r;
+    r.allocation = vb, r.size = sizeof back;
+    CHECK(e.kernel.read_buffers(kPid, ArrayView<const Kernel::BufferRead>(&r, 1), out) == status::kSuccess && memcmp(back, last, sizeof back) == 0);
+    // (a context destroyed with a write still queued: the write is made, the buffer outlives the context)
+    Handle ctx2 = 0;
+    CHECK(e.kernel.create_context(kPid, e.dev, ContextPriority::Normal, &ctx2) == status::kSuccess);
+    CHECK(e.render(s, {rt[2], vb}, ctx2) == status::kSuccess);
+    const float end[21] = {1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3};
+    w.bytes = floats(end, 21);
+    CHECK(e.kernel.write_buffers(kPid, ArrayView<const Kernel::BufferWrite>(&w, 1)) == status::kSuccess);
+    CHECK(e.kernel.destroy_context(kPid, ctx2) == status::kSuccess);
+    ByteWriter out2{ByteView(back, sizeof back)};
+    CHECK(e.kernel.read_buffers(kPid, ArrayView<const Kernel::BufferRead>(&r, 1), out2) == status::kSuccess && memcmp(back, end, sizeof back) == 0);
+    e.kernel.set_work_signal(nullptr);
+  }
+}
+
 // The contexts are the scheduler's entities: the GPU is shared between processes (not contexts, and not by how much each has queued), by class and weight; a
 // context's priority orders its process's contexts; the numbers come out of query_scheduler; a process that ends is forgotten.
 void test_gpu_scheduling() {
@@ -1167,11 +1385,13 @@ void test_realtime_context() {
     req.put32(static_cast<uint32_t>(EscapeOp::SetContextRealtime)), req.put32(e.ctx);
     CHECK(e.kernel.escape(kPid, e.dev, req.view(), reply.writable_view(), &reply_bytes) == status::kInvalidParameter);
     CHECK(e.kernel.set_context_realtime(kPid, e.ctx, false) == status::kSuccess && e.kernel.get_context_realtime(kPid, e.ctx, &realtime) == status::kSuccess && !realtime);
-    // The kernel's lock is a gate of the scheduler with accounts of its own: every call went through it (nobody had to wait: one thread).
+    // The kernel's lock is a gate of the scheduler with accounts of its own: every call went through it but the renders, which a work signal has handed
+    // over (nobody had to wait: one thread).
     gpusched::SchedulerStatistics lock_totals;
     uint32_t lock_clients = 0;
     e.kernel.query_lock(&lock_totals, ArrayView<gpusched::ClientStatistics>(), &lock_clients);
-    CHECK(lock_totals.gate_entries > 40 && lock_totals.gate_waits == 0 && lock_clients >= 1 && lock_totals.mode == gpusched::Mode::Software);
+    if (lock_totals.gate_entries <= 20) printf("  lock entries: %llu\n", static_cast<unsigned long long>(lock_totals.gate_entries));
+    CHECK(lock_totals.gate_entries > 20 && lock_totals.gate_waits == 0 && lock_clients >= 1 && lock_totals.mode == gpusched::Mode::Software);
     CHECK(e.kernel.set_context_realtime(kPid, 0x7777, true) == status::kInvalidHandle && e.kernel.get_context_realtime(kPid, 0x7777, &realtime) == status::kInvalidHandle);
     // A process that has a class and never opened the kernel (a niced Linux program that draws nothing): gone with its class when it ends.
     uint32_t clients = 0;
@@ -6587,6 +6807,79 @@ void test_d3d12_binding() {
   // Destroying a device takes the signatures and heaps with it.
   CHECK(e.kernel.destroy_root_signature(kPid, sig) == status::kSuccess && e.kernel.destroy_root_signature(kPid, sig) == status::kInvalidHandle);
   CHECK(e.kernel.destroy_descriptor_heap(kPid, small) == status::kSuccess && e.kernel.destroy_descriptor_heap(kPid, small) == status::kInvalidHandle);
+}
+
+// A stream reads its descriptor heap when it runs, and a program writes the heap's slots again for its next stream while the first is still queued (a
+// Direct3D 11 program's view heap is a ring). With a work signal nothing has run by then: the WriteDescriptors escape's descriptors go into the queue behind
+// the streams that use the heap, each stream is checked against what was written before it was queued, and draws with that. Six draws through the same slot,
+// each with its own texture, into six targets; then a single write and a copy, which have the queued streams run first.
+void test_d3d12_descriptors_queued() {
+  Env e;
+  QuietSignal quiet;
+  e.kernel.set_work_signal(&quiet);
+  constexpr int kDraws = 6;
+  Handle rt[kDraws], tex[kDraws];
+  const Handle vb = e.buffer(kAllocVertexBuffer, 4 * 20), pipe = make_colored_pipeline(e, true);
+  const float quad[20] = {-1, -1, 0.5f, 0, 0, 3, -1, 0.5f, 2, 0, -1, 3, 0.5f, 0, 2};
+  CHECK(e.write(vb, floats(quad, 15)));
+  const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  for (int i = 0; i < kDraws; ++i) {
+    rt[i] = e.alloc(kTarget, Format::A8R8G8B8, 8, 8), tex[i] = e.alloc(kTexture, Format::A8R8G8B8, 4, 4);
+    CHECK(e.fill(tex[i], 0xFF000000u | static_cast<uint32_t>(0x203040 * (i + 1))));
+  }
+  Handle sig = 0, views = 0;
+  const std::vector<uint8_t> blob = serialize_signature(2, {{0, 0, {{0, 1, 0, 0, 0}}}, {1, 0, {}, 0, 0, 16}}, {static_sampler(0, 1, 0)});
+  CHECK(e.kernel.create_root_signature(kPid, e.dev, ConstByteView(blob.data(), blob.size()), &sig) == status::kSuccess);
+  CHECK(e.kernel.create_descriptor_heap(kPid, e.dev, DescriptorHeapType::CbvSrvUav, 8, &views) == status::kSuccess);
+  auto write_slot = [&](uint32_t slot, Handle texture) {
+    ByteBuffer req(e.allocator), reply(e.allocator);
+    uint32_t reply_bytes = 0;
+    req.put32(static_cast<uint32_t>(EscapeOp::WriteDescriptors)), req.put32(views), req.put32(1);
+    req.put32(slot), req.put32(static_cast<uint32_t>(DescriptorKind::Srv)), req.put32(texture);
+    for (int w = 0; w < 11; ++w) req.put32(0);   // (no range, a plain sampler)
+    return e.kernel.escape(kPid, e.dev, req.view(), reply.writable_view(), &reply_bytes);
+  };
+  auto draw = [&](int i, int bound) {   // (`bound`: the texture the slot has when the stream is queued - it is in the stream's list)
+    CommandWriter w(e.allocator);
+    w.begin_pass(0, kNoAllocation, kPassClearColor, {0, 0, 0, 1}, 1, 0);
+    w.bind_pipeline(pipe);
+    w.bind_vertex_buffer(2);
+    w.set_root_signature(sig);
+    w.set_descriptor_heaps({views});
+    w.set_root_constants(1, 0, floats(identity, 16));
+    w.set_root_table(0, 1);
+    w.draw(3);
+    w.end_pass();
+    return w.ok() ? e.render(w, {rt[i], tex[bound], vb}) : status::kNoMemory;
+  };
+  const WorkCounts before = work_counts();
+  bool ok = true;
+  for (int i = 0; i < kDraws; ++i) ok = ok && write_slot(1, tex[i]) == status::kSuccess && draw(i, i) == status::kSuccess;
+  CHECK(ok);
+  bool idle = false;
+  CHECK(e.kernel.context_idle(kPid, e.ctx, &idle) == status::kSuccess && idle);
+  const WorkCounts after = work_counts();
+  CHECK(after.handed_over_refused == before.handed_over_refused && after.pieces_by_callers == before.pieces_by_callers);
+  int wrong = 0;
+  for (int i = 0; i < kDraws; ++i) {
+    const uint32_t want = 0xFF000000u | static_cast<uint32_t>(0x203040 * (i + 1)), got = e.pixel(rt[i], 4, 4);
+    if (got != want) {
+      printf("  queued descriptors %d: %08x, want %08x\n", i, got, want);
+      ++wrong;
+    }
+  }
+  CHECK(wrong == 0);
+  // (a single write and a copy are made at once: the stream queued before them runs first, and draws with what the slot had)
+  CHECK(e.fill(rt[0], 0) && draw(0, kDraws - 1) == status::kSuccess);   // (slot 1 has the last texture)
+  DescriptorDesc srv;
+  srv.kind = DescriptorKind::Srv, srv.allocation = tex[0];
+  CHECK(e.kernel.write_descriptor(kPid, views, 1, srv) == status::kSuccess);
+  CHECK(e.pixel(rt[0], 4, 4) == (0xFF000000u | static_cast<uint32_t>(0x203040 * kDraws)));
+  CHECK(e.fill(rt[1], 0) && write_slot(2, tex[2]) == status::kSuccess && draw(1, 0) == status::kSuccess);   // (slot 1 has texture 0 now)
+  CHECK(e.kernel.copy_descriptors(kPid, views, 1, views, 2, 1) == status::kSuccess);
+  CHECK(e.pixel(rt[1], 4, 4) == (0xFF000000u | 0x203040u));
+  CHECK(e.fill(rt[2], 0) && draw(2, 2) == status::kSuccess && e.pixel(rt[2], 4, 4) == (0xFF000000u | static_cast<uint32_t>(0x203040 * 3)));
+  e.kernel.set_work_signal(nullptr);
 }
 
 // What the root arguments bind is kept from one draw to the next (StreamRunner::apply_root_arguments): the tables are looked through once for draws that differ
@@ -13177,6 +13470,7 @@ int main() {
   test_stream_errors();
   test_index_range_cache();
   test_work_signal();
+  test_handed_over();
   test_gpu_scheduling();
   test_gpu_hardware_scheduling();
   test_stream_slices();
@@ -13219,6 +13513,7 @@ int main() {
   test_stream_output_extras();
   test_root_signature_parse();
   test_d3d12_binding();
+  test_d3d12_descriptors_queued();
   test_d3d12_bindings_kept();
   test_d3d12_copies_and_escapes();
   test_reserved_mip_tail();

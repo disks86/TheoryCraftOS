@@ -163,20 +163,36 @@ struct Descriptor {
 
 class DescriptorHeapObject {
  public:
-  DescriptorHeapObject(allocators::IAllocator& allocator, DescriptorHeapType type) : type_(type), descriptors_(allocator) {}
+  DescriptorHeapObject(allocators::IAllocator& allocator, DescriptorHeapType type) : type_(type), descriptors_(allocator), running_(allocator) {}
   DescriptorHeapType type() const { return type_; }
   uint64_t count() const { return descriptors_.count(); }
   bool resize(uint32_t count) {
     for (uint32_t i = 0; i < count; ++i)
-      if (!descriptors_.push_back(Descriptor{})) return false;
+      if (!descriptors_.push_back(Descriptor{}) || !running_.push_back(Descriptor{})) return false;
     return true;
   }
-  const Descriptor& at(uint64_t index) const { return descriptors_[index]; }
-  Descriptor& at(uint64_t index) { return descriptors_[index]; }
+  // The heap has two faces. A stream is checked, when it is queued, against the descriptors as the program has written them so far (`latest`); when it runs
+  // it reads them as the work queued before it left them (`running`): a write made while streams that use the heap are still queued must not reach those
+  // streams, so it goes into the latest face at once and into the running one in its turn (Adapter::queue_descriptors). With nothing queued the two are the same.
+  const Descriptor& at(uint64_t index, bool running) const { return running ? running_[index] : descriptors_[index]; }
+  const Descriptor& latest(uint64_t index) const { return descriptors_[index]; }
+  void put(uint64_t index, const Descriptor& d) { descriptors_[index] = d, running_[index] = d; }
+  void put_latest(uint64_t index, const Descriptor& d) { descriptors_[index] = d; }
+  void put_running(uint64_t index, const Descriptor& d) { running_[index] = d; }
+  // Descriptor writes queued behind the streams that use the heap (Adapter::queue_descriptors), and the context whose queue they are in: a stream of another
+  // context that uses the heap has them run first.
+  uint32_t queued_writes() const { return queued_writes_; }
+  const void* write_queue() const { return write_queue_; }
+  void write_queued(const void* queue) { ++queued_writes_, write_queue_ = queue; }
+  void write_done() {
+    if (queued_writes_ && --queued_writes_ == 0) write_queue_ = nullptr;
+  }
 
  private:
   DescriptorHeapType type_;
-  List<Descriptor> descriptors_;
+  List<Descriptor> descriptors_, running_;
+  uint32_t queued_writes_ = 0;
+  const void* write_queue_ = nullptr;
 };
 
 }  // namespace dxgk

@@ -219,7 +219,13 @@ class VideoDecoderObject {
 };
 
 // What waits in a context's queue (WDDM's per-context DMA buffer queue).
-enum class SubmissionKind : uint8_t { Render, Signal, Wait, Present };
+enum class SubmissionKind : uint8_t { Render, Signal, Wait, Present, Write, Descriptors };
+
+// A descriptor on its way into a heap (SubmissionKind::Descriptors).
+struct QueuedDescriptor {
+  uint32_t index = 0;
+  Descriptor descriptor;
+};
 
 // The last command of a stream that uses an allocation (its index from 0), as its check found it: what the stream does with it afterwards (StreamRunner's deferred copies).
 struct AllocationUse {
@@ -229,7 +235,11 @@ struct AllocationUse {
 
 struct Submission {
   explicit Submission(allocators::IAllocator& allocator)
-      : commands(allocator), allocations(allocator), pipelines(allocator), signatures(allocator), heaps(allocator), decoders(allocator), last_uses(allocator) {}
+      : commands(allocator), allocations(allocator), pipelines(allocator), signatures(allocator), heaps(allocator), decoders(allocator), last_uses(allocator), descriptors(allocator) {}
+  ~Submission() {
+    if (kind == SubmissionKind::Write && allocations.count()) allocations[0]->write_done();
+    if (kind == SubmissionKind::Descriptors && heaps.count()) heaps[0]->write_done();
+  }
   SubmissionKind kind = SubmissionKind::Render;
   // Render: a copy of the command stream (what the process wrote afterwards does not matter), the allocation list and the pipelines it binds, in the order it binds them.
   ByteBuffer commands;
@@ -244,6 +254,9 @@ struct Submission {
   uint64_t value = 0;
   // Present: allocations[0] is the source, allocations[1] the destination (if any).
   PresentArgs present;
+  // Write: `commands` are the bytes that go into the buffer allocations[0] at offset `value`, once the work queued before it has run.
+  // Descriptors: these go into the heap heaps[0], once the streams queued before it - which read the heap when they run - have run.
+  List<QueuedDescriptor> descriptors;
 };
 
 class ContextObject {

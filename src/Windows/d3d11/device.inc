@@ -576,7 +576,7 @@ static void dev_destroy(DxObj *o) {
   if (d->measure_stats_heap) ID3D12QueryHeap_Release(d->measure_stats_heap);
   if (d->measure_so_heap) ID3D12QueryHeap_Release(d->measure_so_heap);
   measures_release(d);
-  if (d->measure_readback) ID3D12Resource_Release(d->measure_readback);
+  if (d->measure_fence) ID3D12Fence_Release(d->measure_fence);
   mem_free(d->measures);
   if (d->root) ID3D12RootSignature_Release(d->root);
   if (d->list) ID3D12GraphicsCommandList_Release(d->list);
@@ -676,9 +676,12 @@ static HRESULT dev_start(Dev *d) {
   if (FAILED(ID3D12Device_CreateQueryHeap(d->d12, &stats_desc, &IID_ID3D12QueryHeap, (void **)&d->measure_stats_heap))) d->measure_stats_heap = NULL;
   if (FAILED(ID3D12Device_CreateQueryHeap(d->d12, &so_desc, &IID_ID3D12QueryHeap, (void **)&d->measure_so_heap))) d->measure_so_heap = NULL;
   if (d->measure_heap || d->measure_stats_heap || d->measure_so_heap) {
-    d->measure_readback = make_buffer(d, D3D12_HEAP_TYPE_READBACK, MEASURE_READBACK_BYTES);
+    /* (one read-back buffer from the start: there is then always one to go on with when no more can be made - slab_open) */
+    d->free_readbacks[0] = make_buffer(d, D3D12_HEAP_TYPE_READBACK, MEASURE_READBACK_BYTES);
+    d->free_readback_count = d->free_readbacks[0] ? 1 : 0;
     d->measures = mem_alloc(sizeof(Measure) * MEASURES);
-    if (!d->measure_readback || !d->measures) return E_OUTOFMEMORY;
+    if (FAILED(ID3D12Device_CreateFence(d->d12, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&d->measure_fence))) d->measure_fence = NULL;
+    if (!d->free_readback_count || !d->measures || !d->measure_fence) return E_OUTOFMEMORY;
     memset(d->measures, 0, sizeof(Measure) * MEASURES);
   }
   hr = make_heap(d, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, RTV_SLOTS, FALSE, &d->rtv_heap);

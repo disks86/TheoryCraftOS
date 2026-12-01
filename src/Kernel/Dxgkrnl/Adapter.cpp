@@ -51,8 +51,11 @@ WorkCounts work_counts() {
   c.pieces_by_callers = __atomic_load_n(&g_work_counts.pieces_by_callers, __ATOMIC_RELAXED);
   c.calls_that_waited = __atomic_load_n(&g_work_counts.calls_that_waited, __ATOMIC_RELAXED);
   c.caller_ns = __atomic_load_n(&g_work_counts.caller_ns, __ATOMIC_RELAXED);
+  c.handed_over = __atomic_load_n(&g_work_counts.handed_over, __ATOMIC_RELAXED);
+  c.handed_over_refused = __atomic_load_n(&g_work_counts.handed_over_refused, __ATOMIC_RELAXED);
   return c;
 }
+void count_handed_over(bool refused) { __atomic_fetch_add(refused ? &g_work_counts.handed_over_refused : &g_work_counts.handed_over, 1, __ATOMIC_RELAXED); }
 void set_pipeline_trace(PipelineTrace trace) { g_pipeline_trace = trace; }
 void set_texture_kind_trace(TextureKindTrace trace) { g_texture_kind_trace = trace; }
 // (a pipeline the adapter refuses: its line goes to the trace)
@@ -2827,7 +2830,7 @@ class Adapter::StreamRunner {
       for (uint64_t k = 0; k < count; ++k) {
         const uint64_t at = uint64_t{first} + range.offset + k;
         if (at >= view_heap_->count()) break;
-        const Descriptor& d = view_heap_->at(at);
+        const Descriptor& d = view_heap_->at(at, exec_);
         if (d.kind == DescriptorKind::UavTexture) {   // (an unordered access view of a plane: its mirror starts with what the plane has)
           const NtStatus s = refresh_mirror(d.allocation.get(), true);
           if (s != status::kSuccess) return s;
@@ -3123,9 +3126,9 @@ class Adapter::StreamRunner {
           for (uint32_t k : {unit, 0u}) {
             if (k < range.base_register || (range.count != kUnboundedDescriptors && k - range.base_register >= range.count)) continue;
             const uint64_t at = uint64_t{arguments_[i].first} + range.offset + (k - range.base_register);
-            if (at < sampler_heap_->count() && sampler_heap_->at(at).kind == DescriptorKind::Sampler) {
-              if (k == unit) return sampler_heap_->at(at).sampler;
-              if (!zero) zero = &sampler_heap_->at(at).sampler;
+            if (at < sampler_heap_->count() && sampler_heap_->at(at, exec_).kind == DescriptorKind::Sampler) {
+              if (k == unit) return sampler_heap_->at(at, exec_).sampler;
+              if (!zero) zero = &sampler_heap_->at(at, exec_).sampler;
             }
           }
         }
@@ -3175,7 +3178,7 @@ class Adapter::StreamRunner {
           for (uint64_t k = 0; k < count; ++k) {
             const uint64_t at = uint64_t{arg.first} + range.offset + k;
             if (at >= view_heap_->count()) return refuse(__LINE__);
-            const Descriptor& d = view_heap_->at(at);
+            const Descriptor& d = view_heap_->at(at, exec_);
             const uint32_t reg = range.base_register + static_cast<uint32_t>(k);
             if (d.kind == DescriptorKind::None) continue;   // (a descriptor that was never written: not used by a shader that is right)
             const PipelineObject* reads = compute ? compute_ : pipeline_;
@@ -4027,8 +4030,12 @@ void Adapter::destroy_context(const SharedPointer<ContextObject>& context) {
   context->lost = true;
   drop_running(*context);   // (a stream of it between two slices, before its submission goes)
   // (fence signals the context still owes are carried out, so that nobody waits for work that will never run)
-  for (UniquePointer<Submission>& s : context->queue.view())
+  // (... and the buffer writes it holds are made: the buffers outlive it)
+  for (UniquePointer<Submission>& s : context->queue.view()) {
     if (s->kind == SubmissionKind::Signal) s->sync->signal(s->value);
+    else if (s->kind == SubmissionKind::Write) execute_write(*s);
+    else if (s->kind == SubmissionKind::Descriptors) execute_descriptors(*s);
+  }
   context->queue.clear();
   context->queued_bytes = 0;
   if (context->realtime && lock_scheduler_) lock_scheduler_->adjust_gate_realtime(context->owner, -1, scheduler_now());
@@ -4061,10 +4068,14 @@ int32_t Adapter::context_priority(const ContextObject& context, bool in_process)
   return in_process ? scheduler_->entity_priority(context.entity) : scheduler_->entity_weight_priority(context.entity);
 }
 
+bool Adapter::queue_room(const ContextObject& context, uint64_t bytes) const {
+  return context.queue.count() < kMaxQueuedSubmissions && bytes <= kMaxQueuedBytes - context.queued_bytes;
+}
+
 NtStatus Adapter::queue(ContextObject& context, UniquePointer<Submission> submission) {
   if (context.lost) return status::kDeviceRemoved;
   const uint64_t bytes = submission->commands.size();
-  if (context.queue.count() >= kMaxQueuedSubmissions || bytes > kMaxQueuedBytes - context.queued_bytes) return status::kGraphicsTryAgainLater;
+  if (!queue_room(context, bytes)) return status::kGraphicsTryAgainLater;
   if (!context.queue.push_back(util::move(submission))) return status::kNoMemory;
   context.queued_bytes += bytes;
   return status::kSuccess;
@@ -4073,12 +4084,17 @@ NtStatus Adapter::queue(ContextObject& context, UniquePointer<Submission> submis
 NtStatus Adapter::queue_render(ContextObject& context, ConstByteView commands, ArrayView<const SharedPointer<Allocation>> allocations, IPipelineLookup& pipelines) {
   if (context.lost) return status::kDeviceRemoved;
   if (commands.empty() || commands.size() > kMaxCommandBytes || commands.size() % 4) return status::kInvalidParameter;
+  UniquePointer<Submission> s = UniquePointer<Submission>::make(allocator_, allocator_);
+  if (!s || !s->commands.append(commands)) return status::kNoMemory;
+  return queue_render(context, util::move(s), allocations, pipelines);
+}
+
+NtStatus Adapter::queue_render(ContextObject& context, UniquePointer<Submission> s, ArrayView<const SharedPointer<Allocation>> allocations, IPipelineLookup& pipelines) {
+  if (context.lost) return status::kDeviceRemoved;
+  if (!s || s->commands.size() == 0 || s->commands.size() > kMaxCommandBytes || s->commands.size() % 4) return status::kInvalidParameter;
   for (const SharedPointer<Allocation>& a : allocations)
     if (!a) return status::kInvalidParameter;
-  UniquePointer<Submission> s = UniquePointer<Submission>::make(allocator_, allocator_);
-  if (!s) return status::kNoMemory;
   s->kind = SubmissionKind::Render;
-  if (!s->commands.append(commands)) return status::kNoMemory;
   for (const SharedPointer<Allocation>& a : allocations)
     if (!s->allocations.push_back(a)) return status::kNoMemory;
   StreamRunner runner(*this, s->commands.view(), ArrayView<const SharedPointer<Allocation>>(s->allocations.view().data(), s->allocations.count()));
@@ -4086,7 +4102,108 @@ NtStatus Adapter::queue_render(ContextObject& context, ConstByteView commands, A
   runner.collect_last_uses(&s->last_uses);
   const NtStatus v = runner.validate(pipelines, s->pipelines, s->signatures, s->heaps);
   if (v != status::kSuccess) return v;
+  // (a heap with descriptor writes queued behind another context's streams: those run first, or this stream could run ahead of the writes)
+  for (SharedPointer<DescriptorHeapObject>& h : s->heaps.view())
+    if (h->queued_writes() && h->write_queue() != &context) (void)pump_for_heap(*h);
   return queue(context, util::move(s));
+}
+
+ContextObject* Adapter::sole_user(const Allocation& a) const {
+  ContextObject* user = nullptr;
+  for (uint64_t i = 0; i < contexts_.count(); ++i) {
+    bool uses = false;
+    for (const UniquePointer<Submission>& s : contexts_[i]->queue.view()) {
+      for (const SharedPointer<Allocation>& held : s->allocations.view())
+        if (held.get() == &a) uses = true;
+      if (uses) break;
+    }
+    if (!uses) continue;
+    if (user) return nullptr;
+    user = contexts_[i].get();
+  }
+  return user;
+}
+
+NtStatus Adapter::queue_write(ContextObject& context, const SharedPointer<Allocation>& a, uint64_t offset, ConstByteView bytes) {
+  if (!a || !a->is_buffer()) return status::kInvalidParameter;
+  const uint64_t size = a->backing().size();
+  if (offset > size || bytes.size() > size - offset) return status::kInvalidParameter;
+  UniquePointer<Submission> s = UniquePointer<Submission>::make(allocator_, allocator_);
+  if (!s || !s->commands.append(bytes)) return status::kNoMemory;
+  s->value = offset;
+  if (!s->allocations.push_back(a)) return status::kNoMemory;
+  s->kind = SubmissionKind::Write;   // (from here on the submission owes the allocation a write_done)
+  a->write_queued(&context);
+  return queue(context, util::move(s));
+}
+
+// The bytes go in as Kernel::write_buffers puts them when nothing uses the buffer. A buffer that cannot take them (its contents could not be read back from
+// the device) keeps what it has, as there.
+void Adapter::execute_write(Submission& s) {
+  Allocation& a = *s.allocations[0];
+  complete_pending_results(a);
+  if (a.gpu_newer() && !a.manager().read_back(a)) return;
+  ByteView into;
+  if (!a.writable_backing().try_subview(s.value, s.commands.size(), &into) || !into.copy_from(s.commands.view())) return;
+  a.manager().note_cpu_write_range(a, s.value, s.commands.size());
+}
+
+ContextObject* Adapter::sole_heap_user(const DescriptorHeapObject& heap) const {
+  ContextObject* user = nullptr;
+  for (uint64_t i = 0; i < contexts_.count(); ++i) {
+    bool uses = false;
+    for (const UniquePointer<Submission>& s : contexts_[i]->queue.view()) {
+      for (const SharedPointer<DescriptorHeapObject>& held : s->heaps.view())
+        if (held.get() == &heap) uses = true;
+      if (uses) break;
+    }
+    if (!uses) continue;
+    if (user) return nullptr;
+    user = contexts_[i].get();
+  }
+  return user;
+}
+
+bool Adapter::heap_in_use(const DescriptorHeapObject& heap) const {
+  for (uint64_t i = 0; i < contexts_.count(); ++i)
+    for (const UniquePointer<Submission>& s : contexts_[i]->queue.view())
+      for (const SharedPointer<DescriptorHeapObject>& held : s->heaps.view())
+        if (held.get() == &heap) return true;
+  return false;
+}
+
+bool Adapter::pump_for_heap(const DescriptorHeapObject& heap) {
+  bool ran = false;
+  while (heap_in_use(heap)) {
+    bool held = false;
+    if (pump_one(&held, true)) {
+      __atomic_fetch_add(&g_work_counts.pieces_by_callers, 1, __ATOMIC_RELAXED);
+      ran = true;
+      continue;
+    }
+    if (!held) break;
+    kernel::sleep_us(50);   // (as in pump())
+  }
+  return ran;
+}
+
+UniquePointer<Submission> Adapter::new_descriptor_batch() { return UniquePointer<Submission>::make(allocator_, allocator_); }
+
+NtStatus Adapter::queue_descriptors(ContextObject& context, const SharedPointer<DescriptorHeapObject>& heap, UniquePointer<Submission>& batch) {
+  if (!heap || !batch) return status::kInvalidParameter;
+  if (context.lost) return status::kDeviceRemoved;
+  if (!queue_room(context, 0)) return status::kGraphicsTryAgainLater;
+  if (!batch->heaps.push_back(heap)) return status::kNoMemory;
+  batch->kind = SubmissionKind::Descriptors;   // (from here on the submission owes the heap a write_done)
+  heap->write_queued(&context);
+  const NtStatus st = queue(context, util::move(batch));   // (it has room: only the list's growth can fail, and the submission goes with it)
+  return st;
+}
+
+void Adapter::execute_descriptors(Submission& s) {
+  DescriptorHeapObject& heap = *s.heaps[0];
+  for (QueuedDescriptor& q : s.descriptors.view())
+    if (q.index < heap.count()) heap.put_running(q.index, q.descriptor);
 }
 
 NtStatus Adapter::queue_signal(ContextObject& context, const SharedPointer<SyncObject>& sync, uint64_t value) {
@@ -4232,8 +4349,12 @@ void Adapter::fault(ContextObject& context, NtStatus why) {
   ++state.reset_count;
   state.last_fault = why;
   drop_running(context);   // (a stream of it between two slices: given up, before its submission goes)
-  for (UniquePointer<Submission>& s : context.queue.view())
+  // (and the buffer writes it holds are made: the buffers may be another context's too)
+  for (UniquePointer<Submission>& s : context.queue.view()) {
     if (s->kind == SubmissionKind::Signal) s->sync->signal(s->value);
+    else if (s->kind == SubmissionKind::Write) execute_write(*s);
+    else if (s->kind == SubmissionKind::Descriptors) execute_descriptors(*s);
+  }
   context.queue.clear();
   context.queued_bytes = 0;
 }
@@ -4253,6 +4374,8 @@ void Adapter::run_head(ContextObject& context) {
     case SubmissionKind::Present: st = execute_present(*s); break;
     case SubmissionKind::Signal: s->sync->signal(s->value); break;
     case SubmissionKind::Wait: s->sync->consume(); break;
+    case SubmissionKind::Write: execute_write(*s); break;
+    case SubmissionKind::Descriptors: execute_descriptors(*s); break;
   }
   if (st != status::kSuccess) fault(context, st);
 }
@@ -4273,14 +4396,16 @@ bool Adapter::pump() {
   return any;
 }
 
-void Adapter::pump_for(const Allocation& a) {
-  if (!allocation_in_use(a)) return;
+bool Adapter::pump_for(const Allocation& a) {
+  if (!allocation_in_use(a)) return false;
+  bool ran = false;
   __atomic_fetch_add(&g_work_counts.calls_that_waited, 1, __ATOMIC_RELAXED);
   const uint64_t began = scheduler_now();
   while (allocation_in_use(a)) {
     bool held = false;
     if (pump_one(&held, true)) {
       __atomic_fetch_add(&g_work_counts.pieces_by_callers, 1, __ATOMIC_RELAXED);
+      ran = true;
       continue;
     }
     if (!held) break;
@@ -4288,6 +4413,7 @@ void Adapter::pump_for(const Allocation& a) {
   }
   const uint64_t now = scheduler_now();
   if (now > began) __atomic_fetch_add(&g_work_counts.caller_ns, now - began, __ATOMIC_RELAXED);
+  return ran;
 }
 
 bool Adapter::pump_one(bool* held, bool urgent) {

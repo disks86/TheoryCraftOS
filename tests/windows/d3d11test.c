@@ -1821,7 +1821,9 @@ static void test_compute(void) {
   check(read_buffer(total, sum, sizeof sum) && sum[0] == 528, "... and adds with atomics into a buffer cleared with ClearUnorderedAccessViewUint");
   D3D11_QUERY_DATA_PIPELINE_STATISTICS counted;
   memset(&counted, 0xFF, sizeof counted);
-  check(stats && ID3D11DeviceContext_GetData(g_context, (ID3D11Asynchronous *)stats, &counted, sizeof counted, 0) == S_OK && counted.CSInvocations == 32 && counted.IAVertices == 0,
+  HRESULT asked = S_FALSE;      /* (S_FALSE until the device has counted, as on Windows) */
+  while (stats && (asked = ID3D11DeviceContext_GetData(g_context, (ID3D11Asynchronous *)stats, &counted, sizeof counted, 0)) == S_FALSE) {}
+  check(stats && asked == S_OK && counted.CSInvocations == 32 && counted.IAVertices == 0,
         "a pipeline statistics query counts the compute shader's invocations");
 
   ID3D11ComputeShader *bound = NULL;
@@ -2584,7 +2586,9 @@ static void test_deferred(void) {
     printf("d3d11test: (after the list: corner %08x, middle %08x, above %08x)\n", (unsigned)pixel(1, 1), (unsigned)pixel(32, 32), (unsigned)pixel(32, 12));
   check(pixel(1, 1) == 0xFFFF0000u && pixel(32, 32) == 0xFF0000FFu && pixel(32, 12) == 0xFFFF0000u, "ExecuteCommandList: the clear, and the draw with the matrix the deferred Map wrote");
   samples = 0;
-  check(occlusion && ID3D11DeviceContext_GetData(g_context, (ID3D11Asynchronous *)occlusion, &samples, sizeof samples, 0) == S_OK && samples > 100 && samples < 1000,
+  HRESULT answered = S_FALSE;      /* (S_FALSE until the device has counted, as on Windows) */
+  while (occlusion && (answered = ID3D11DeviceContext_GetData(g_context, (ID3D11Asynchronous *)occlusion, &samples, sizeof samples, 0)) == S_FALSE) {}
+  check(occlusion && answered == S_OK && samples > 100 && samples < 1000,
         "a query begun and ended in the list is answered on the immediate context");
   bound = (ID3D11RenderTargetView *)1;
   ID3D11DeviceContext_OMGetRenderTargets(g_context, 1, &bound, NULL);

@@ -124,6 +124,14 @@ class Allocation {
   // Query results that a stream's last command buffer has yet to write into it, or copy into it (Adapter::complete_pending_results).
   bool results_pending() const { return pending_results_ != 0; }
   void add_pending_results() { ++pending_results_; }
+  // Writes of it queued behind the work that uses it (Adapter::queue_write), and the context whose queue they are in: a stream of another context that
+  // uses it has them run first (Kernel::render).
+  uint32_t queued_writes() const { return queued_writes_; }
+  const void* write_queue() const { return write_queue_; }
+  void write_queued(const void* queue) { ++queued_writes_, write_queue_ = queue; }
+  void write_done() {
+    if (queued_writes_ && --queued_writes_ == 0) write_queue_ = nullptr;
+  }
   void remove_pending_results() { if (pending_results_) --pending_results_; }
   uint32_t mip_levels() const { return desc_.mip_levels; }
   // The 2D images of level 0 of the allocation (1 for a plain texture, 6 a cube); they follow each other in the backing, each width * height pixels.
@@ -191,6 +199,8 @@ class Allocation {
   void stale_none() { device_stale_ = false, stale_lo_ = 0, stale_hi_ = ~uint64_t{0}; }
   bool cpu_written_ = false;     // something other than the GPU wrote the backing since creation (a device that cannot take pixels may skip the upload of an allocation nobody wrote)
   uint32_t pending_results_ = 0;   // (the Adapter's pending query records that write it)
+  uint32_t queued_writes_ = 0;
+  const void* write_queue_ = nullptr;
   bool gpu_newer_ = false;       // the device object holds contents the backing lacks
   uint32_t lock_count_ = 0;
   uint32_t pin_count_ = 0;

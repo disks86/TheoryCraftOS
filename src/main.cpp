@@ -2829,6 +2829,10 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         console::put_dec(static_cast<int64_t>(work.calls_that_waited));
         console::puts(" calls, ms ");
         console::put_dec(static_cast<int64_t>(work.caller_ns / 1000000));
+        console::puts(", handed over ");
+        console::put_dec(static_cast<int64_t>(work.handed_over));
+        console::puts(", refused ");
+        console::put_dec(static_cast<int64_t>(work.handed_over_refused));
         console::puts("\n");
         const process::win32k::pictures::Counts shown = process::win32k::pictures::counts();      // (how the desktop showed what Direct3D programs presented)
         console::puts("autorun: window pictures drawn in place ");

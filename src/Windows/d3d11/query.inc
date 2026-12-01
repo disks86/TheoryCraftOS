@@ -134,47 +134,27 @@ static HRESULT STDMETHODCALLTYPE dev_CreateCounter(Dev *d, const D3D11_COUNTER_D
 /* ---- what the kernel measures ---------------------------------------------------------------------------------------------------------------------------- */
 
 static void measure_close(Dev *d);
-/* After the list's last command: the results of its measurements into memory the CPU reads. */
-static void measures_resolve(Dev *d) {
-  measure_close(d);
-  if (!d->measure_count) return;
-  if (d->measure_heap) ID3D12GraphicsCommandList_ResolveQueryData(d->list, d->measure_heap, D3D12_QUERY_TYPE_OCCLUSION, 0, d->measure_count, d->measure_readback, MEASURE_SAMPLES_AT(0));
-  if (d->measure_stats_heap)
-    ID3D12GraphicsCommandList_ResolveQueryData(d->list, d->measure_stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, d->measure_count, d->measure_readback, MEASURE_STATS_AT(0));
-  if (d->measure_so_heap)
-    for (UINT n = 0; n < 4; ++n) {
-      /* (each stream's slots are every fourth one: resolved one by one where their measurement has them) */
-      for (UINT i = 0; i < d->measure_count; ++i)
-        if (d->measures[i].what & MEASURE_STREAM(n))
-          ID3D12GraphicsCommandList_ResolveQueryData(d->list, d->measure_so_heap, (D3D12_QUERY_TYPE)(D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 + n), 4 * i + n, 1, d->measure_readback,
-                                                    MEASURE_STREAM_AT(i, n));
-    }
+static struct MeasureSlab *slab_newest(Dev *d) { return d->slab_count ? &d->slabs[(d->slab_first + d->slab_count - 1) % MEASURE_SLABS] : NULL; }
+/* How many measurements the list being recorded may have: the slots left in the buffer its counts will go to. */
+static UINT measure_slots(Dev *d) {
+  const struct MeasureSlab *s = slab_newest(d);
+  return s && !s->sealed ? MEASURES - s->used : MEASURES;
 }
-/* After a list ran: each of its measurements added to its queries (`b`: the list's batch). */
-static void measures_collect_batch(struct MeasureBatch *b) {
-  if (!b->count) return;
-  const BYTE *values = NULL;
-  /* (what the batch's measurements have: from the start to the end of the last kind's results they use - the samples, the statistics after all the samples, the
-   * streams after all the statistics -; the rest of the buffer is not read back) */
-  UINT what = 0;
-  for (UINT i = 0; i < b->count; ++i) what |= b->measures[i].what;
-  UINT64 end = MEASURE_SAMPLES_AT(b->count);
-  if (what & MEASURE_STATS) end = MEASURE_STATS_AT(b->count);
-  if (what & (MEASURE_STREAM(0) | MEASURE_STREAM(1) | MEASURE_STREAM(2) | MEASURE_STREAM(3))) end = MEASURE_STREAM_AT(b->count, 0);
-  const D3D12_RANGE read = {0, (SIZE_T)end};
-  if (FAILED(ID3D12Resource_Map(b->readback, 0, &read, (void **)&values))) values = NULL;
+/* What one list's measurements counted (`values`: its buffer, read) added to their queries. NULL: the buffer could not be read, and they count nothing. */
+static void batch_apply(struct MeasureBatch *b, const BYTE *values) {
   for (UINT i = 0; i < b->count; ++i) {
     Measure *m = &b->measures[i];
+    const UINT slot = b->base + i;
     UINT64 samples = 0;
     D3D11_QUERY_DATA_PIPELINE_STATISTICS stats;
     D3D12_QUERY_DATA_SO_STATISTICS so[4];
     memset(&stats, 0, sizeof stats);
     memset(so, 0, sizeof so);
     if (values) {
-      if (m->what & MEASURE_SAMPLES) memcpy(&samples, values + MEASURE_SAMPLES_AT(i), 8);
-      if (m->what & MEASURE_STATS) memcpy(&stats, values + MEASURE_STATS_AT(i), sizeof stats);      /* (D3D12_QUERY_DATA_PIPELINE_STATISTICS has the same fields) */
+      if (m->what & MEASURE_SAMPLES) memcpy(&samples, values + MEASURE_SAMPLES_AT(slot), 8);
+      if (m->what & MEASURE_STATS) memcpy(&stats, values + MEASURE_STATS_AT(slot), sizeof stats);      /* (D3D12_QUERY_DATA_PIPELINE_STATISTICS has the same fields) */
       for (UINT n = 0; n < 4; ++n)
-        if (m->what & MEASURE_STREAM(n)) memcpy(&so[n], values + MEASURE_STREAM_AT(i, n), sizeof so[n]);
+        if (m->what & MEASURE_STREAM(n)) memcpy(&so[n], values + MEASURE_STREAM_AT(slot, n), sizeof so[n]);
     }
     for (UINT k = 0; k < m->count; ++k) {
       Query *q = m->queries[k];
@@ -193,55 +173,113 @@ static void measures_collect_batch(struct MeasureBatch *b) {
     }
     m->count = 0;
   }
-  const D3D12_RANGE none = {0, 0};      /* (nothing written) */
-  if (values) ID3D12Resource_Unmap(b->readback, 0, &none);
   b->count = 0;
 }
-
-/* Reads the oldest list's measurements (waiting for it if the device has not counted them yet) and frees its buffer for another list. */
-static void measures_collect_oldest(Dev *d) {
-  if (!d->batch_count) return;
-  struct MeasureBatch *b = &d->batches[d->batch_first];
-  measures_collect_batch(b);
-  d->free_sets[d->free_set_count].readback = b->readback;
-  d->free_sets[d->free_set_count].measures = b->measures;
-  ++d->free_set_count;
-  b->readback = NULL;
-  b->measures = NULL;
-  d->batch_first = (d->batch_first + 1) % MEASURE_BATCHES;
-  --d->batch_count;
+/* Maps a read-back buffer to read the results of its first `used` slots that the kinds `what` have (from the start to the end of the last kind's - the samples,
+ * the statistics after all the samples, the streams after all the statistics -; the rest is not read back). It waits for the lists that write the buffer. */
+static const BYTE *slab_map(ID3D12Resource *readback, UINT used, UINT what) {
+  const BYTE *values = NULL;
+  UINT64 end = MEASURE_SAMPLES_AT(used);
+  if (what & MEASURE_STATS) end = MEASURE_STATS_AT(used);
+  if (what & (MEASURE_STREAM(0) | MEASURE_STREAM(1) | MEASURE_STREAM(2) | MEASURE_STREAM(3))) end = MEASURE_STREAM_AT(used, 0);
+  const D3D12_RANGE read = {0, (SIZE_T)end};
+  return SUCCEEDED(ID3D12Resource_Map(readback, 0, &read, (void **)&values)) ? values : NULL;
 }
-/* After a list was sent: its measurements wait in a batch, read when one of their queries is asked for (GetData), not now - asking the device for its counts right
- * after every list would have it finish its work each time (Direct3D 11's End does not wait either). The next list measures into a free buffer. */
+/* Reads the oldest buffer - one call for all its lists, which waits for them if the device has not run them yet - and frees it for another turn. */
+static void measures_collect_oldest(Dev *d) {
+  if (!d->slab_count) return;
+  struct MeasureSlab *s = &d->slabs[d->slab_first];
+  UINT what = 0;
+  for (UINT j = 0; j < d->batch_count; ++j) {
+    const struct MeasureBatch *b = &d->batches[(d->batch_first + j) % MEASURE_BATCHES];
+    if (b->slab != s) break;
+    for (UINT i = 0; i < b->count; ++i) what |= b->measures[i].what;
+  }
+  const BYTE *values = s->pending ? slab_map(s->readback, s->used, what) : NULL;
+  while (d->batch_count && d->batches[d->batch_first].slab == s) {
+    struct MeasureBatch *b = &d->batches[d->batch_first];
+    batch_apply(b, values);
+    mem_free(b->measures);
+    b->measures = NULL;
+    d->batch_first = (d->batch_first + 1) % MEASURE_BATCHES;
+    --d->batch_count;
+  }
+  const D3D12_RANGE none = {0, 0};      /* (nothing written) */
+  if (values) ID3D12Resource_Unmap(s->readback, 0, &none);
+  if (s->last > d->measure_done) d->measure_done = s->last;      /* (the read waited for them) */
+  d->free_readbacks[d->free_readback_count++] = s->readback;
+  s->readback = NULL;
+  d->slab_first = (d->slab_first + 1) % MEASURE_SLABS;
+  --d->slab_count;
+}
+/* The buffer the recorded list's counts go to: the newest, or - it is sealed, or there is none - another one. */
+static struct MeasureSlab *slab_open(Dev *d) {
+  struct MeasureSlab *s = slab_newest(d);
+  if (s && !s->sealed) return s;
+  if (d->slab_count == MEASURE_SLABS) measures_collect_oldest(d);
+  ID3D12Resource *readback = d->free_readback_count ? d->free_readbacks[--d->free_readback_count] : make_buffer(d, D3D12_HEAP_TYPE_READBACK, MEASURE_READBACK_BYTES);
+  if (!readback) {      /* (no more can be made: the ones there are read, which frees them) */
+    while (d->slab_count) measures_collect_oldest(d);
+    readback = d->free_readbacks[--d->free_readback_count];      /* (the device always has one: device.inc) */
+  }
+  s = &d->slabs[(d->slab_first + d->slab_count) % MEASURE_SLABS];
+  ++d->slab_count;
+  s->readback = readback;
+  s->used = s->pending = 0;
+  s->last = 0;
+  s->sealed = FALSE;
+  return s;
+}
+/* After the list's last command: the results of its measurements into memory the CPU reads, in the slots after those of the lists before it. */
+static void measures_resolve(Dev *d) {
+  measure_close(d);
+  if (!d->measure_count) return;
+  if (d->batch_count == MEASURE_BATCHES) measures_collect_oldest(d);      /* (room for this list among those that wait) */
+  const struct MeasureSlab *s = slab_open(d);
+  const UINT base = d->measure_base = s->used;
+  if (d->measure_heap) ID3D12GraphicsCommandList_ResolveQueryData(d->list, d->measure_heap, D3D12_QUERY_TYPE_OCCLUSION, 0, d->measure_count, s->readback, MEASURE_SAMPLES_AT(base));
+  if (d->measure_stats_heap)
+    ID3D12GraphicsCommandList_ResolveQueryData(d->list, d->measure_stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, d->measure_count, s->readback, MEASURE_STATS_AT(base));
+  if (d->measure_so_heap)
+    for (UINT n = 0; n < 4; ++n) {
+      /* (each stream's slots are every fourth one: resolved one by one where their measurement has them) */
+      for (UINT i = 0; i < d->measure_count; ++i)
+        if (d->measures[i].what & MEASURE_STREAM(n))
+          ID3D12GraphicsCommandList_ResolveQueryData(d->list, d->measure_so_heap, (D3D12_QUERY_TYPE)(D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 + n), 4 * i + n, 1, s->readback,
+                                                    MEASURE_STREAM_AT(base + i, n));
+    }
+}
+/* After a list was sent: its measurements wait, read when one of their queries is asked for (GetData) and the device has counted them, not now - asking the device
+ * for its counts right after every list would have it finish its work each time (Direct3D 11's End does not wait either). The queue signals the fence after the
+ * list, which is how GetData knows that it has run. */
 static void measures_send(Dev *d) {
   if (!d->measure_count) return;
-  if (d->batch_count == MEASURE_BATCHES) measures_collect_oldest(d);
-  ID3D12Resource *readback = NULL;
-  Measure *measures = NULL;
-  if (d->free_set_count) {
-    --d->free_set_count;
-    readback = d->free_sets[d->free_set_count].readback;
-    measures = d->free_sets[d->free_set_count].measures;
+  struct MeasureSlab *s = slab_newest(d);      /* (measures_resolve opened it) */
+  const UINT64 serial = ++d->measure_sent;
+  ID3D12CommandQueue_Signal(d->queue, d->measure_fence, serial);
+  s->last = serial;
+  Measure *measures = mem_alloc(sizeof(Measure) * d->measure_count);
+  if (!measures) {      /* (nowhere to keep them: this list's are read now, on their own) */
+    UINT what = 0;
+    for (UINT i = 0; i < d->measure_count; ++i) what |= d->measures[i].what;
+    struct MeasureBatch now = {s, d->measures, d->measure_base, d->measure_count, serial};
+    const BYTE *values = slab_map(s->readback, s->used + d->measure_count, what);
+    batch_apply(&now, values);
+    const D3D12_RANGE none = {0, 0};
+    if (values) ID3D12Resource_Unmap(s->readback, 0, &none);
   } else {
-    readback = make_buffer(d, D3D12_HEAP_TYPE_READBACK, MEASURE_READBACK_BYTES);
-    measures = mem_alloc(sizeof(Measure) * MEASURES);
-    if (measures) memset(measures, 0, sizeof(Measure) * MEASURES);
+    memcpy(measures, d->measures, sizeof(Measure) * d->measure_count);
+    for (UINT i = 0; i < d->measure_count; ++i) {
+      for (UINT k = 0; k < measures[i].count; ++k) measures[i].queries[k]->measured = serial;
+      d->measures[i].count = 0;      /* (the references went with the copy) */
+    }
+    struct MeasureBatch *b = &d->batches[(d->batch_first + d->batch_count) % MEASURE_BATCHES];
+    b->slab = s, b->measures = measures, b->base = d->measure_base, b->count = d->measure_count, b->serial = serial;
+    ++d->batch_count;
+    ++s->pending;
   }
-  if (!readback || !measures) {      /* (no room for another: this list's are read now) */
-    if (readback) ID3D12Resource_Release(readback);
-    mem_free(measures);
-    struct MeasureBatch now = {d->measure_readback, d->measures, d->measure_count};
-    measures_collect_batch(&now);
-    d->measure_count = 0;
-    return;
-  }
-  struct MeasureBatch *b = &d->batches[(d->batch_first + d->batch_count) % MEASURE_BATCHES];
-  b->readback = d->measure_readback;
-  b->measures = d->measures;
-  b->count = d->measure_count;
-  ++d->batch_count;
-  d->measure_readback = readback;
-  d->measures = measures;
+  s->used += d->measure_count;      /* (read or not, the slots were written) */
+  if (s->used == MEASURES) s->sealed = TRUE;
   d->measure_count = 0;
 }
 /* Whether a measurement of the list being recorded is for `q`. */
@@ -251,24 +289,35 @@ static BOOL measured_in_list(const Dev *d, const Query *q) {
       if (d->measures[i].queries[k] == q) return TRUE;
   return FALSE;
 }
-/* The counts of `q` are all in: the list it was measured in sent (unless `no_flush`: then FALSE), the batches up to its last read. */
-static BOOL query_settle(Dev *d, Query *q, BOOL no_flush) {
+/* The counts of `q` are all in: the list it was measured in sent (unless `no_flush`: then FALSE) and the buffers up to the one its last counts are in read. That
+ * buffer takes no more lists from now on, so nothing sent later keeps it from being read. Unless `wait`, FALSE when the device has not run the buffer's lists yet
+ * (GetData's S_FALSE: Windows does not wait there either, and a program that asks again every frame is not held up by the frame it has just sent). */
+static BOOL query_settle(Dev *d, Query *q, BOOL no_flush, BOOL wait) {
   if (!q->outstanding) return TRUE;
   if (measured_in_list(d, q)) {
     if (no_flush) return FALSE;
     flush(d);
   }
-  while (q->outstanding && d->batch_count) measures_collect_oldest(d);
+  if (!q->outstanding) return TRUE;
+  UINT through = d->slab_count;      /* (how many buffers, from the oldest, its counts need) */
+  for (UINT j = 0; j < d->slab_count; ++j)
+    if (d->slabs[(d->slab_first + j) % MEASURE_SLABS].last >= q->measured) { through = j + 1; break; }
+  if (through) {
+    struct MeasureSlab *s = &d->slabs[(d->slab_first + through - 1) % MEASURE_SLABS];
+    s->sealed = TRUE;
+    if (!wait) {
+      if (s->last > d->measure_done) d->measure_done = ID3D12Fence_GetCompletedValue(d->measure_fence);
+      if (s->last > d->measure_done) return FALSE;
+    }
+  }
+  for (; through && q->outstanding; --through) measures_collect_oldest(d);
   return TRUE;
 }
-/* At the device's end: every batch read (its queries let go) and the buffers freed. */
+/* At the device's end: every buffer read (its queries let go) and the buffers freed. */
 static void measures_release(Dev *d) {
-  while (d->batch_count) measures_collect_oldest(d);
-  for (UINT i = 0; i < d->free_set_count; ++i) {
-    if (d->free_sets[i].readback) ID3D12Resource_Release(d->free_sets[i].readback);
-    mem_free(d->free_sets[i].measures);
-  }
-  d->free_set_count = 0;
+  while (d->slab_count) measures_collect_oldest(d);
+  for (UINT i = 0; i < d->free_readback_count; ++i) ID3D12Resource_Release(d->free_readbacks[i]);
+  d->free_readback_count = 0;
 }
 
 /* Ends the measurement that is open (Begin and End of a query change what one is for; the list's end ends it too). */
@@ -284,14 +333,14 @@ static void measure_close(Dev *d) {
 }
 /* Before a draw or a dispatch is prepared: room for a measurement (the list is sent when its measurements are all used; not after the draw's state is recorded on it). */
 static void measure_room(Dev *d) {
-  if (!d->measure_open && d->active_count && d->measure_count == MEASURES) flush(d);
+  if (!d->measure_open && d->active_count && d->measure_count >= measure_slots(d)) flush(d);
 }
 /* Before a draw or a dispatch: a measurement for the active queries is open (one that is open already goes on). */
 static void measure_draw(Dev *d) {
   if (d->measure_open || !d->active_count) return;
   UINT what = 0;
   for (UINT i = 0; i < d->active_count; ++i) what |= query_measures(d->active[i]->desc.Query);
-  if (!what || d->measure_count == MEASURES) return;      /* (measure_room left room: only a draw that cannot be measured comes here) */
+  if (!what || d->measure_count >= measure_slots(d)) return;      /* (measure_room left room: only a draw that cannot be measured comes here) */
   const UINT i = d->measure_count;
   Measure *m = &d->measures[i];
   m->what = what;
@@ -395,10 +444,11 @@ static HRESULT STDMETHODCALLTYPE ctx_GetData(Ctx *c, ID3D11Asynchronous *async, 
   if ((data && size != need && size != 0) || (!data && size)) return E_INVALIDARG;
   if (q->begun && !q->ended) return DXGI_ERROR_INVALID_CALL;      /* (begun and not ended: being built, nothing to ask yet - as Windows answers) */
   if (!q->ended) return DXGI_ERROR_INVALID_CALL;  /* (never issued) */
-  /* (its counts: the list it was measured in is sent unless DONOTFLUSH - then the result is not there yet, S_FALSE, as Windows answers -, and read back) */
+  /* (its counts: the list it was measured in is sent unless DONOTFLUSH, and read back once the device has run it - until then the result is not there yet,
+   * S_FALSE, as Windows answers) */
   Dev *d = c->dev;
   EnterCriticalSection(&d->lock);
-  const BOOL settled = query_settle(d, q, (flags & D3D11_ASYNC_GETDATA_DONOTFLUSH) != 0);
+  const BOOL settled = query_settle(d, q, (flags & D3D11_ASYNC_GETDATA_DONOTFLUSH) != 0, FALSE);
   LeaveCriticalSection(&d->lock);
   if (!settled) return S_FALSE;
   if (!data || size == 0) return S_OK;
@@ -447,6 +497,6 @@ static void STDMETHODCALLTYPE ctx_GetPredication(Ctx *c, ID3D11Predicate **predi
 /* Whether the next predicated command of the immediate context is left out. */
 static BOOL predicated_out(Dev *d) {
   Query *p = d->ctx->predicate;
-  if (p && p->ended) (void)query_settle(d, p, FALSE);      /* (its result is needed now) */
+  if (p && p->ended) (void)query_settle(d, p, FALSE, TRUE);      /* (its result is needed now) */
   return p && p->ended && query_predicate_value(p) == d->ctx->predicate_value;
 }
