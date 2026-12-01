@@ -1431,6 +1431,15 @@ void test_buffer_writes() {
   CHECK(e.kernel.escape(kPid, e.dev, ConstByteView(write_request.data(), write_request.size()), ByteView(reply, 64), &reply_bytes) == status::kSuccess);
   CHECK(e.kernel.escape(kPid, e.dev, ConstByteView(read_request.data(), read_request.size()), ByteView(reply, 64), &reply_bytes) == status::kSuccess && reply_bytes == 12 &&
         reply[0] == 0x40 && reply[5] == 0x45 && reply[6] == 0 && reply[8] == 0x50 && reply[11] == 0x53);
+  {
+    // (as d3d12.dll sends it: the request as long as its reply, the room for the bytes read after the ranges)
+    std::vector<uint8_t> roomy = read_request;
+    roomy.resize(roomy.size() + 12, 0xEE);
+    uint8_t into[64] = {};
+    reply_bytes = 0;
+    CHECK(e.kernel.escape(kPid, e.dev, ConstByteView(roomy.data(), roomy.size()), ByteView(into, 64), &reply_bytes) == status::kSuccess && reply_bytes == 12 && into[0] == 0x40 &&
+          into[8] == 0x50 && into[11] == 0x53);
+  }
   for (const std::vector<uint8_t>* request : {&write_request, &read_request}) {
     for (size_t cut = 4; cut < request->size(); ++cut)
       CHECK(e.kernel.escape(kPid, e.dev, ConstByteView(request->data(), cut), ByteView(reply, 64), &reply_bytes) != status::kSuccess);

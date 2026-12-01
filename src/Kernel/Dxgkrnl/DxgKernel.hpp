@@ -152,6 +152,7 @@ bool export_idle(ExportedAllocation& exported);
 // (a compositor waits for an acquire point and signals a release point). Only fences (their value never goes down). The same lifetime rules as an
 // ExportedAllocation: gone before the kernel, never dropped by someone holding the kernel's lock.
 class ExportedSync;
+struct HeapRec;
 // The fence's value now.
 uint64_t exported_sync_value(ExportedSync& exported);
 // Raises the fence to `point` (nothing when it is there already) and lets the work and waits that were held for it go on.
@@ -359,6 +360,7 @@ class Kernel {
   void destroy_device_locked(Process& p, Handle device);
   void close_process_locked(ProcessId pid);
   NtStatus create_shader_locked(Process& p, Handle device, const ShaderDesc& desc, Handle* shader);
+  NtStatus write_descriptor_locked(Process& p, HeapRec& heap, uint32_t index, const DescriptorDesc& desc);
   NtStatus create_pipeline_locked(Process& p, Handle device, const PipelineDesc& desc, Handle* pipeline);
 
   allocators::IAllocator& allocator_;

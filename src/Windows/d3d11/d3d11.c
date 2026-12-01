@@ -96,7 +96,9 @@ __asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
 #define VERTEX_SLOTS 8u
 #define VB_BIND_SLOTS 32u             /* the vertex buffer slots a program binds (D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT): kept and given back; draws read the first VERTEX_SLOTS (a layout of an element past them is not drawn) */
 #define ACTIVE_QUERIES 32u            /* queries begun and not ended at once */
-#define MEASURE_BATCHES 4u            /* lists sent whose measurements wait to be read (query.inc): when one more is sent, the oldest is read */
+/* (a frame's worth of lists: reading the oldest waits for the kernel to be done with the list running at that moment, and with 4 a game that sends a dozen lists a
+ * frame waited so once for every list it sent - its queries are asked for a frame later, when the lists have long run) */
+#define MEASURE_BATCHES 16u           /* lists sent whose measurements wait to be read (query.inc): when one more is sent, the oldest is read */
 #define MEASURES 2048u                /* the kernel's measurements one list holds (query.inc: one a run of draws for the same active queries) */
 #define UAV_SLOTS 64u                 /* u0 .. u63: of the compute shader, and of the graphics stages beside the render targets (D3D11_1_UAV_SLOT_COUNT; at feature level 11_0 u0 .. u7,
                                        * D3D11_PS_CS_UAV_REGISTER_COUNT: dev_uav_slots) */

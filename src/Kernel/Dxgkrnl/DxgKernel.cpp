@@ -1432,6 +1432,13 @@ NtStatus Kernel::write_descriptor(ProcessId pid, Handle heap, uint32_t index, co
   Process* p = find_process(pid);
   SharedPointer<HeapRec> h = p ? p->heaps.get(heap) : SharedPointer<HeapRec>();
   if (!h) return status::kInvalidHandle;
+  return write_descriptor_locked(*p, *h, index, desc);
+}
+
+// (the lock held, the heap found: the WriteDescriptors escape writes thousands at a time into one heap, and takes the lock and looks the heap up once for all of them)
+NtStatus Kernel::write_descriptor_locked(Process& process, HeapRec& heap_rec, uint32_t index, const DescriptorDesc& desc) {
+  Process* p = &process;
+  HeapRec* h = &heap_rec;
   if (index >= h->heap->count()) return status::kInvalidParameter;
   Descriptor d;
   d.kind = desc.kind;
@@ -1679,6 +1686,12 @@ NtStatus Kernel::escape_d3d12(ProcessId pid, Handle device, uint32_t op, ByteRea
       const Handle heap = in.le32();
       const uint32_t count = in.le32();
       if (!in.ok() || count > 4096) return status::kInvalidParameter;
+      if (count == 0) return in.at_end() ? status::kSuccess : status::kInvalidParameter;
+      // (one lock and one look for the heap for all of them: a Direct3D 11 program's draws write tens of thousands a frame)
+      LockGuard g(lock_);
+      Process* p = find_process(pid);
+      SharedPointer<HeapRec> h = p ? p->heaps.get(heap) : SharedPointer<HeapRec>();
+      if (!h) return status::kInvalidHandle;
       for (uint32_t i = 0; i < count; ++i) {
         const uint32_t index = in.le32(), kind_word = in.le32(), allocation = in.le32(), off_lo = in.le32(), off_hi = in.le32(), size_lo = in.le32(), size_hi = in.le32();
         const uint32_t filter = in.le32(), au = in.le32(), av = in.le32(), mip = in.le32(), bias = in.le32(), min_lod = in.le32(), max_lod = in.le32();
@@ -1732,7 +1745,7 @@ NtStatus Kernel::escape_d3d12(ProcessId pid, Handle device, uint32_t op, ByteRea
           d.view_format = size_hi;   // (the view's format: 0, the allocation's own)
           d.offset = d.size = 0;
         }
-        const NtStatus st = write_descriptor(pid, heap, index, d);
+        const NtStatus st = write_descriptor_locked(*p, *h, index, d);
         if (st != status::kSuccess) return st;
       }
       return in.at_end() ? status::kSuccess : status::kInvalidParameter;
@@ -1783,7 +1796,8 @@ NtStatus Kernel::escape_d3d12(ProcessId pid, Handle device, uint32_t op, ByteRea
     }
     case EscapeOp::ReadBuffers: {
       const uint32_t count = in.le32();
-      if (!in.ok() || count == 0 || count > kMaxAllocationList || in.remaining() != uint64_t{count} * 16) return status::kInvalidParameter;
+      // (what follows the ranges is the room the caller left for the bytes read: the reply goes into the request's own buffer, so a request is as long as its reply)
+      if (!in.ok() || count == 0 || count > kMaxAllocationList || in.remaining() / 16 < count) return status::kInvalidParameter;
       List<BufferRead> reads(allocator_);
       for (uint32_t i = 0; i < count; ++i) {
         BufferRead r;

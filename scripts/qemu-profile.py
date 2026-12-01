@@ -19,6 +19,7 @@
 # (-monitor unix:<socket>,server=on,wait=off) `info registers -a` as often as it can for a while, then names the places by the
 # kernel's symbols (BOOTX64.efi, loaded at the TCOS_IMAGE_BASE the boot prints) and by the symbols of the user-mode modules the
 # kernel's program report lists ("  module <name> at <base>", found in the given folders by name). Idle CPUs (HLT) are counted apart.
+# The second line of the report gives the CPUs and how many of them each module keeps busy. QEMU_PROFILE_ROWS=<n> lists that many places (60 otherwise).
 # Usage: scripts/qemu-profile.py <monitor socket> <seconds> <BOOTX64.efi> <debugcon.log> [dll folder...]
 import collections
 import os
@@ -100,9 +101,11 @@ def main():
     samples = collections.Counter()
     idle = 0
     total = 0
+    rounds = 0
     end = time.time() + seconds
     while time.time() < end:
         text = command("info registers -a")
+        rounds += 1
         for m in re.finditer(r"(?:RIP|EIP)=([0-9a-fA-F]+)[^\n]*?HLT=(\d)", text):
             total += 1
             if m.group(2) == "1":
@@ -164,7 +167,14 @@ def main():
                 f.write(f"{address:#x} {count} {best[1] if best else '-'} {hex(address - best[0]) if best else '-'}\n")
     busy = total - idle
     print(f"{total} samples, {idle} idle ({100.0 * idle / max(total, 1):.1f}%), {busy} busy")
-    for name, count in by_name.most_common(60):
+    # (how many CPUs' worth of work each module is: one thread that never waits is 1.00)
+    by_module = collections.Counter()
+    for name, count in by_name.items():
+        where, _, rest = name.partition(" ")
+        by_module["kernel" if where == "kernel" else rest.split("!")[0].split("+")[0]] += count
+    print(f"{total / max(rounds, 1):.0f} CPUs, {busy / max(rounds, 1):.2f} busy; by module: " + ", ".join(f"{m} {c / max(rounds, 1):.2f}" for m, c in by_module.most_common(12)))
+    # (QEMU_PROFILE_ROWS=<n>: that many places listed, 60 otherwise)
+    for name, count in by_name.most_common(int(os.environ.get("QEMU_PROFILE_ROWS", "60"))):
         print(f"{100.0 * count / max(busy, 1):6.2f}%  {name}")
 
 
