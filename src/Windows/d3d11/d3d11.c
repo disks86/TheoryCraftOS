@@ -516,7 +516,8 @@ struct Dev {
   /* The lists sent whose measurements have not been read back, oldest first: the buffer and the slot its first measurement is in, and its measurements (a copy). */
   struct MeasureBatch { struct MeasureSlab *slab; struct Measure *measures; UINT base, count; UINT64 serial; } batches[MEASURE_BATCHES];
   UINT batch_first, batch_count;
-  UINT measure_base;                       /* the slot of the recorded list's first measurement (set when its results are resolved) */
+  struct MeasureSlab *measure_slab;        /* the buffer the recorded list's counts go to, and the slot of its first measurement there and in the heaps */
+  UINT measure_base;                       /* (both chosen at the list's first measurement) */
   ID3D12Fence *measure_fence;              /* signalled after each list that measured, with `measure_sent`; `measure_done`: the last value it was seen at */
   UINT64 measure_sent, measure_done;
   BOOL measure_open;                       /* the last of them is open (its queries begun on the list) */

@@ -145,12 +145,13 @@ class VenusDevice final : public IGraphicsDevice {
   // Pipelines, descriptor sets (a new pool; the newest one, nullptr before the first)
   VkDescriptorPool descriptor_pool();
   VkDescriptorPool descriptor_pool_current();
-  VenusMemory& constants_ring() { return constants_; }
+  VenusMemory& constants_ring() { return slots_[slot_].constants; }
   // The query pools (made on first use; every submit resets the ones it uses): occlusion, pipeline statistics (all eleven), transform feedback streams,
   // timestamps. kQuerySegments segments of each a submit.
   static constexpr uint32_t kQuerySegments = 4096, kTimestamps = 512, kStreamOutputCounters = 4096;   // (counter slots: one per binding and one per draw that writes it)
   enum QueryPoolKind : uint32_t { kPoolOcclusion, kPoolStatistics, kPoolStreams, kPoolTimestamps, kPoolKinds };
-  VkQueryPool query_pool(QueryPoolKind kind);
+  VkQueryPool query_pool(QueryPoolKind kind) { return query_pool_of(slot_, kind); }   // (the pool of the submit being recorded)
+  VkQueryPool query_pool_of(uint32_t slot, QueryPoolKind kind);
   // The counters of stream output bindings (host-visible: the replay writes each binding's start, the GPU where it got to).
   VenusMemory* stream_output_counters();
   // The pipeline of a colour resolve to the least or greatest sample (a full-screen triangle whose fragment shader fetches every sample), for a target format and a
@@ -171,22 +172,34 @@ class VenusDevice final : public IGraphicsDevice {
   bool clock_interrupted() const { return __atomic_load_n(&clock_interrupted_, __ATOMIC_ACQUIRE); }
   void clear_clock_interrupted() { __atomic_store_n(&clock_interrupted_, false, __ATOMIC_RELEASE); }
   // submit's command buffer: begun (the queue's lock taken), and submitted, waited for and reset (the lock let go). Also used to split a long submit. With
-  // `leave_running` the submit is not waited for: it is the pending one, which whoever takes the queue next waits for (settle).
+  // `leave_running` the submit is not waited for: it stays pending in its slot.
+  //
+  // Two submits may be pending at a time (kSubmitSlots). A slot is what a submit has for itself while the GPU may still be using it: its command buffer and
+  // fence, its ring of constant blocks, its query pools and the counts read from them afterwards, the buffer views it made, and the descriptor sets it wrote
+  // (a pipeline's sets are marked with the slot that uses them). begin_main takes the slot that is free - waiting only for the older of two pending submits -
+  // so the next submit is recorded while the one before runs on the host. Everything else that takes the queue (lock_queue: image transfers, destroys, a
+  // count asked of a command buffer) still waits for all that is pending first; a buffer's memory waits for the last submit that uses the buffer alone
+  // (settle_through: VenusBuffer::map).
   VkCommandBuffer begin_main();
   bool finish_main(VkCommandBuffer cb, bool leave_running = false);
   // The queue's lock; taking it first waits for a submit left running (ICommandBuffer::defer_completion) and lets go of what it used.
   void set_deferred_work_sink(gpusched::IDeferredWork* sink) override { __atomic_store_n(&deferred_sink_, sink, __ATOMIC_RELEASE); }
   bool lock_queue();
   void unlock_queue();
+  static constexpr uint32_t kSubmitSlots = 2;
+  uint32_t recording_slot() const { return slot_; }
+  // The number the submit being recorded has (submits are numbered as they are submitted), and a wait for every pending submit up to number `serial`.
+  uint64_t recording_serial() const { return submit_serial_ + 1; }
+  void settle_through(uint64_t serial);
   // Waits for a submit left running, if there is one: before the CPU reads or writes memory the GPU may be using, or something it uses goes.
   void settle() {
     lock_queue();
     unlock_queue();
   }
   // What a submit left running made for itself and may still be using: let go of by settle.
-  [[nodiscard]] bool retire_view(VkBufferView view) { return retired_views_.push_back(view); }
+  [[nodiscard]] bool retire_view(VkBufferView view) { return slots_[slot_].retired_views.push_back(view); }
   [[nodiscard]] bool retire_sets(VenusPipeline* pipeline);
-  // Where the queries of a submit left running wait to be counted (one submit is left running at a time; made on first use). nullptr when memory ran out.
+  // Where the queries of the submit being recorded wait to be counted when it is left running (its slot's; made on first use). nullptr when memory ran out.
   VenusQueryReadback* query_readback();
   // Sparse memory bound and unbound on the queue (VenusImage::set_residency), and waited for. False if the host refused it.
   bool bind_sparse(const VkBindSparseInfo& info);
@@ -201,9 +214,10 @@ class VenusDevice final : public IGraphicsDevice {
   bool begin_once();
   bool end_once();
   bool wait_fence(VkFence fence);
-  void settle_locked();
+  void settle_locked();              // (every pending submit, the older first)
+  void settle_slot_locked(uint32_t slot);
   // The counts of a submit left running into its command buffer (`counted`: it ran - else it has none), after the wait; the pools are not reset before.
-  void finish_readback_locked(bool counted);
+  void finish_readback_locked(uint32_t slot, bool counted);
   void drop_query_readback();
 
   allocators::IAllocator& allocator_;
@@ -213,12 +227,9 @@ class VenusDevice final : public IGraphicsDevice {
   VenusContext ctx_;
   VkCommandPool pool_ = nullptr;
   VkCommandBuffer once_ = nullptr;     // run_once's command buffer
-  VkCommandBuffer main_ = nullptr;     // submit's
-  VkFence fence_ = nullptr;
+  VkFence fence_ = nullptr;            // run_once's and bind_sparse's
   VenusMemory staging_;
-  VenusMemory constants_;              // the per-submit ring of constant blocks
   VenusMemory so_counters_;
-  VkQueryPool pools_by_kind_[kPoolKinds] = {};
   List<VkDescriptorPool> pools_;
   struct CachedSampler {
     SamplerDesc desc;
@@ -253,17 +264,28 @@ class VenusDevice final : public IGraphicsDevice {
   VenusMemory present_staging_;
   kernel::Mutex staging_lock_;        // staging_ and what is in it
   kernel::Mutex queue_lock_;          // the queue and the two command buffers (images are written from several threads)
-  bool pending_ = false;                         // main_ is submitted and not yet waited for (under the queue's lock)
-  uint64_t pending_client_ = 0;                  // (whose work it is: the GPU scheduler's client of the thread that submitted it)
+  struct Slot {
+    explicit Slot(allocators::IAllocator& allocator) : retired_views(allocator), retired_sets(allocator) {}
+    VkCommandBuffer cb = nullptr;
+    VkFence fence = nullptr;
+    VenusMemory constants;                       // the submit's ring of constant blocks
+    VkQueryPool pools[kPoolKinds] = {};
+    bool pending = false;                        // submitted and not yet waited for
+    uint64_t serial = 0;                         // (its number)
+    uint64_t client = 0;                         // (whose work it is: the GPU scheduler's client of the thread that submitted it)
+    List<VkBufferView> retired_views;            // (the buffer views it made)
+    List<VenusPipeline*> retired_sets;           // (the pipelines whose descriptor sets it uses)
+    VenusQueryReadback* readback = nullptr;      // (its queries)
+  };
+  Slot slots_[kSubmitSlots];                     // (under the queue's lock)
+  uint32_t slot_ = 0;                            // the slot being recorded, or last recorded
+  uint64_t submit_serial_ = 0, done_serial_ = 0; // the last submit's number, and the last one known to be through (read without the lock: atomic)
   gpusched::IDeferredWork* deferred_sink_ = nullptr;   // (set_deferred_work_sink: told how long whoever settles it waited)
-  List<VkBufferView> retired_views_;             // (the pending submit's buffer views)
-  List<VenusPipeline*> retired_sets_;            // (the pipelines whose descriptor sets the pending submit uses)
   // Command buffers given back (destroy_command_buffer), kept for the next create_command_buffer with the room their lists grew to: a client makes one for every flush,
   // and a frame's worth of commands is megabytes that would be grown into again each time.
   static constexpr uint32_t kSpareCommands = 4;
   kernel::Mutex spare_lock_;
   List<VenusCommands*> spare_commands_;
-  VenusQueryReadback* readback_ = nullptr;       // (its queries)
   bool clock_interrupted_ = false;
   bool initialized_ = false;
 };

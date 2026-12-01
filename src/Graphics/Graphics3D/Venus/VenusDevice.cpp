@@ -37,7 +37,7 @@ constexpr uint64_t kStagingStart = 4u << 20;
 
 VenusDevice::VenusDevice(allocators::IAllocator& allocator, hardware::IGraphicsProcessingUnit& screen, MemoryAccount account, void* account_context)
     : allocator_(allocator), screen_(screen), account_(account), account_context_(account_context), pools_(allocator), samplers_(allocator), resolve_pipelines_(allocator),
-      retired_views_(allocator), retired_sets_(allocator), spare_commands_(allocator) {}
+      slots_{Slot(allocator), Slot(allocator)}, spare_commands_(allocator) {}
 
 void VenusDevice::trace(StringView what, uint32_t line, StringView message) {
   char text[200];
@@ -77,12 +77,15 @@ VenusDevice::~VenusDevice() {
   free_rate_attachment();
   for (CachedSampler& s : samplers_) vk().DestroySampler(device(), s.sampler, nullptr);
   for (VkDescriptorPool p : pools_) vk().DestroyDescriptorPool(device(), p, nullptr);
-  for (VkQueryPool p : pools_by_kind_)
-    if (p) vk().DestroyQueryPool(device(), p, nullptr);
+  for (Slot& slot : slots_) {
+    for (VkQueryPool p : slot.pools)
+      if (p) vk().DestroyQueryPool(device(), p, nullptr);
+    free_memory(&slot.constants);
+    if (slot.fence) vk().DestroyFence(device(), slot.fence, nullptr);
+  }
   free_memory(&so_counters_);
   free_memory(&staging_);
   free_memory(&present_staging_);
-  free_memory(&constants_);
   if (fence_) vk().DestroyFence(device(), fence_, nullptr);
   if (present_fence_) vk().DestroyFence(device(), present_fence_, nullptr);
   if (present_pool_) vk().DestroyCommandPool(device(), present_pool_, nullptr);
@@ -93,8 +96,8 @@ VenusDevice::~VenusDevice() {
 bool VenusDevice::initialize() {
   if (!ctx_.open()) return false;
   const VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, ctx_.queue_family()};
-  VkCommandBuffer buffers[2] = {};
-  const VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, nullptr, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 2};
+  VkCommandBuffer buffers[1 + kSubmitSlots] = {};
+  const VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, nullptr, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 + kSubmitSlots};
   const VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
   if (vk().CreateCommandPool(device(), &pci, nullptr, &pool_) != VK_SUCCESS) {
     pool_ = nullptr;
@@ -103,16 +106,27 @@ bool VenusDevice::initialize() {
   }
   VkCommandBufferAllocateInfo ai = cai;
   ai.commandPool = pool_;
-  if (vk().AllocateCommandBuffers(device(), &ai, buffers) != VK_SUCCESS || vk().CreateFence(device(), &fci, nullptr, &fence_) != VK_SUCCESS ||
-      !make_memory(kConstantRingBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &constants_) || !staging(kStagingStart)) {
+  bool made = vk().AllocateCommandBuffers(device(), &ai, buffers) == VK_SUCCESS;
+  if (made && vk().CreateFence(device(), &fci, nullptr, &fence_) != VK_SUCCESS) fence_ = nullptr, made = false;
+  for (Slot& slot : slots_) {
+    if (made && vk().CreateFence(device(), &fci, nullptr, &slot.fence) != VK_SUCCESS) slot.fence = nullptr, made = false;
+    made = made && make_memory(kConstantRingBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &slot.constants);
+  }
+  if (!made || !staging(kStagingStart)) {
+    for (Slot& slot : slots_) {
+      if (slot.fence) vk().DestroyFence(device(), slot.fence, nullptr);
+      slot.fence = nullptr;
+      free_memory(&slot.constants);
+    }
+    if (fence_) vk().DestroyFence(device(), fence_, nullptr);
     fence_ = nullptr;
     if (pool_) vk().DestroyCommandPool(device(), pool_, nullptr);
     pool_ = nullptr;
-    free_memory(&constants_);
     ctx_.close();
     return false;
   }
-  once_ = buffers[0], main_ = buffers[1];
+  once_ = buffers[0];
+  for (uint32_t i = 0; i < kSubmitSlots; ++i) slots_[i].cb = buffers[1 + i];
   // (present()'s own pool, command buffer and fence: a command pool is one thread's at a time, and the display's frames are read back while others record)
   if (vk().CreateCommandPool(device(), &pci, nullptr, &present_pool_) == VK_SUCCESS) {
     VkCommandBufferAllocateInfo pai = cai;
@@ -305,33 +319,52 @@ bool VenusDevice::lock_queue() {
 }
 void VenusDevice::unlock_queue() { queue_lock_.unlock(); }
 
-// The submit left running (finish_main's leave_running) waited for, its command buffer reset, and what it used let go of. A wait that fails (the host lost the
+// A submit left running (finish_main's leave_running) waited for, its command buffer reset, and what it used let go of. A wait that fails (the host lost the
 // device, or 20 s passed) leaves nothing pending all the same: the device is lost then, and whatever comes next fails on its own.
-void VenusDevice::settle_locked() {
-  if (!pending_) return;
-  pending_ = false;
+void VenusDevice::settle_slot_locked(uint32_t index) {
+  Slot& slot = slots_[index];
+  if (!slot.pending) return;
+  slot.pending = false;
   // (the wait is the time of the client whose submit it is, whoever waits: docs/GpuScheduling.md)
   const uint64_t before = gpusched::clock_ns();
-  const bool waited = wait_fence(fence_);
+  const bool waited = wait_fence(slot.fence);
   const uint64_t after = gpusched::clock_ns();
   gpusched::IDeferredWork* sink = __atomic_load_n(&deferred_sink_, __ATOMIC_ACQUIRE);
-  if (sink) sink->waited_for(pending_client_, after > before ? after - before : 0);
-  finish_readback_locked(waited);
-  vk().ResetCommandBuffer(main_, 0);
-  for (VkBufferView v : retired_views_) vk().DestroyBufferView(device(), v, nullptr);
-  retired_views_.clear();
-  for (VenusPipeline* p : retired_sets_) p->reset_sets();
-  retired_sets_.clear();
+  if (sink) sink->waited_for(slot.client, after > before ? after - before : 0);
+  finish_readback_locked(index, waited);
+  vk().ResetCommandBuffer(slot.cb, 0);
+  for (VkBufferView v : slot.retired_views) vk().DestroyBufferView(device(), v, nullptr);
+  slot.retired_views.clear();
+  for (VenusPipeline* p : slot.retired_sets) p->reset_sets(index);
+  slot.retired_sets.clear();
+  if (slot.serial > done_serial_) __atomic_store_n(&done_serial_, slot.serial, __ATOMIC_RELEASE);
+}
+
+void VenusDevice::settle_locked() {
+  // (the older first: a submit is through when those before it are)
+  const uint32_t older = slots_[0].serial <= slots_[1].serial ? 0 : 1;
+  settle_slot_locked(older);
+  settle_slot_locked(older ^ 1);
+}
+
+void VenusDevice::settle_through(uint64_t serial) {
+  if (serial <= __atomic_load_n(&done_serial_, __ATOMIC_ACQUIRE)) return;
+  queue_lock_.lock();
+  const uint32_t older = slots_[0].serial <= slots_[1].serial ? 0 : 1;
+  if (slots_[older].serial <= serial) settle_slot_locked(older);
+  if (slots_[older ^ 1].serial <= serial) settle_slot_locked(older ^ 1);
+  queue_lock_.unlock();
 }
 
 bool VenusDevice::retire_sets(VenusPipeline* pipeline) {
-  for (VenusPipeline* p : retired_sets_)
+  List<VenusPipeline*>& retired = slots_[slot_].retired_sets;
+  for (VenusPipeline* p : retired)
     if (p == pipeline) return true;
-  return retired_sets_.push_back(pipeline);
+  return retired.push_back(pipeline);
 }
 
 bool VenusBuffer::read_back() {
-  device_.settle();
+  device_.settle_through(used_serial_);   // (the last submit that may have written it)
   return true;
 }
 
@@ -402,7 +435,8 @@ VkDescriptorPool VenusDevice::descriptor_pool() {
   return p;
 }
 
-VkQueryPool VenusDevice::query_pool(QueryPoolKind kind) {
+VkQueryPool VenusDevice::query_pool_of(uint32_t slot, QueryPoolKind kind) {
+  VkQueryPool* pools_by_kind_ = slots_[slot].pools;
   if (pools_by_kind_[kind]) return pools_by_kind_[kind];
   VkQueryPoolCreateInfo ci = vk_struct<VkQueryPoolCreateInfo>(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO);
   ci.queryCount = kind == kPoolTimestamps ? kTimestamps : kQuerySegments;
@@ -772,7 +806,7 @@ void VenusDevice::destroy_buffer(IBuffer* buffer) {
 }
 
 ByteView VenusBuffer::map() {
-  device_.settle();   // (the CPU's view: after any submit still running that may read or write it)
+  device_.settle_through(used_serial_);   // (the CPU's view: after the last submit that reads or writes it - one still running that does not use it goes on)
   return ByteView(memory_.map, size_);
 }
 

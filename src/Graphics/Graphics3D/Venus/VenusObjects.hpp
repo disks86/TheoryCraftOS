@@ -37,11 +37,14 @@ class VenusBuffer final : public IBuffer {
   bool read_back() override;   // (waits for a submit still running: the device makes the GPU's writes visible to the host when it ends)
   VkBuffer buffer() const { return memory_.buffer; }
   uint64_t room() const { return memory_.size; }   // (the memory behind it: a stream output buffer's is a word more than size())
+  // The last submit that reads or writes it (its number: VenusDevice::recording_serial); the CPU's view waits for that one.
+  void used_by(uint64_t serial) { used_serial_ = serial; }
 
  private:
   friend class VenusDevice;
   VenusDevice& device_;
   uint64_t size_;
+  uint64_t used_serial_ = 0;
   VenusMemory memory_;
 };
 
@@ -236,9 +239,13 @@ class VenusPipeline final : public IPipeline {
   };
   // The variant for `key`, made on first use. nullptr when the shaders do not compile for it or the host refuses the pipeline.
   Variant* variant(const VenusVariantKey& key);
-  // A descriptor set of the variant's layout this submit has not used yet (made once, reused by later submits). nullptr when the pool is out of sets.
+  // A descriptor set of the variant's layout that no submit still running uses (made once, reused by later submits), marked as the recording submit's.
+  // nullptr when the pool is out of sets.
   VkDescriptorSet next_set(Variant& v);
-  void reset_sets() {
+  // The sets the submit of slot `slot` used are free again (it is through).
+  void reset_sets(uint32_t slot) {
+    for (Set& s : sets_)
+      if (s.user == slot + 1) s.user = 0;
     for (Variant& v : variants_) v.sets_used = 0, v.set_cursor = 0;
   }
 
@@ -255,6 +262,7 @@ class VenusPipeline final : public IPipeline {
     const Variant* variant = nullptr;
     VkDescriptorSet set = nullptr;
     VkDescriptorPool pool = nullptr;
+    uint8_t user = 0;   // (the slot, plus one, of the submit that uses it; 0: free)
   };
   List<Set> sets_;
 };

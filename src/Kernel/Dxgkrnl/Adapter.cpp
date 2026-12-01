@@ -1825,11 +1825,14 @@ class Adapter::StreamRunner {
     if (!exact(p) || in_pass_) return kBad;
     Allocation* dst = alloc(di);
     Allocation* src = alloc(si);
-    if (!copyable_buffer(dst) || !copyable_buffer(src, true) || !use(dst, state::kCopyDest) || !use(src, state::kCopySource)) return kBad;
+    if (!copyable_buffer(dst) || !copyable_buffer(src, true) || !use(dst, state::kCopyDest, true) || !use(src, state::kCopySource)) return kBad;
     if (uint64_t{doff} + bytes > dst->desc().size || uint64_t{soff} + bytes > src->desc().size) return kBad;
     if (dst == src && doff < soff + uint64_t{bytes} && soff < doff + uint64_t{bytes}) return kBad;
     if (!exec_) return status::kSuccess;
     if (src->results_pending()) adapter_.complete_pending_results(*src, soff, bytes);   // (an earlier stream's results that the copy reads)
+    // (... and those it writes over: older bytes must not land on newer ones. Results left pending elsewhere in the destination stay pending: a program
+    // resolves list after list into one read-back buffer, each into bytes of its own, and must not wait for the list before at every one)
+    if (dst->results_pending()) adapter_.complete_pending_results(*dst, doff, bytes);
     // A copy the CPU makes where it stands in the stream, with nothing sent first, when the backings already have what the device would: the destination has no device
     // copy (nothing recorded reads it on the device; a draw recorded later that does makes it resident from the backing, the copy included) and the source's backing has
     // its contents - no GPU write recorded or run that the backing lacks, not tiles, and for a query result buffer no query of this stream that has yet to write its
@@ -2669,12 +2672,13 @@ class Adapter::StreamRunner {
   }
   // Whether `a` may be used for `needed` (any one of the bits) in the state the stream has left it in; an allocation that does not track states always may.
   // (Replaying a stream that was checked does not check again: the states are those it left.)
-  bool use(const Allocation* a, uint32_t needed) {
+  // (`by_bytes`: the caller sees to the pending results itself, for the bytes it reads or writes alone)
+  bool use(const Allocation* a, uint32_t needed, bool by_bytes = false) {
     if (!exec_ && collected_uses_ && !note_use(a)) return false;
     if (!exec_ && collected_uses_ && bindings_walking_ && !bindings_uses_.push_back(a)) bindings_uses_failed_ = true;
     // (results an earlier stream left to be counted later, into what this command uses: written first. A query buffer's are looked at by the bytes read or written -
     // copy_buffer, begin_query, store_query_results -: the next query of a heap does not wait for the one before)
-    if (exec_ && a->results_pending() && !a->is_query_result()) adapter_.complete_pending_results(*a);
+    if (exec_ && !by_bytes && a->results_pending() && !a->is_query_result()) adapter_.complete_pending_results(*a);
     return exec_ || !a->state_tracked() || state_allows(state_of(a), needed);
   }
   // (the check: `a` is used by the command being checked - its last use so far)

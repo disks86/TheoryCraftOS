@@ -137,6 +137,7 @@ static void measure_close(Dev *d);
 static struct MeasureSlab *slab_newest(Dev *d) { return d->slab_count ? &d->slabs[(d->slab_first + d->slab_count - 1) % MEASURE_SLABS] : NULL; }
 /* How many measurements the list being recorded may have: the slots left in the buffer its counts will go to. */
 static UINT measure_slots(Dev *d) {
+  if (d->measure_count) return MEASURES - d->measure_base;      /* (its buffer is chosen: measure_draw) */
   const struct MeasureSlab *s = slab_newest(d);
   return s && !s->sealed ? MEASURES - s->used : MEASURES;
 }
@@ -207,6 +208,8 @@ static void measures_collect_oldest(Dev *d) {
   const D3D12_RANGE none = {0, 0};      /* (nothing written) */
   if (values) ID3D12Resource_Unmap(s->readback, 0, &none);
   if (s->last > d->measure_done) d->measure_done = s->last;      /* (the read waited for them) */
+  s->pending = 0;
+  if (s == d->measure_slab && d->measure_count) return;      /* (the list being recorded has its slots in it: it stays for that list) */
   d->free_readbacks[d->free_readback_count++] = s->readback;
   s->readback = NULL;
   d->slab_first = (d->slab_first + 1) % MEASURE_SLABS;
@@ -230,22 +233,22 @@ static struct MeasureSlab *slab_open(Dev *d) {
   s->sealed = FALSE;
   return s;
 }
-/* After the list's last command: the results of its measurements into memory the CPU reads, in the slots after those of the lists before it. */
+/* After the list's last command: the results of its measurements into memory the CPU reads - the slots of the read-back buffer that are theirs in the query
+ * heaps too (measure_draw). */
 static void measures_resolve(Dev *d) {
   measure_close(d);
   if (!d->measure_count) return;
-  if (d->batch_count == MEASURE_BATCHES) measures_collect_oldest(d);      /* (room for this list among those that wait) */
-  const struct MeasureSlab *s = slab_open(d);
-  const UINT base = d->measure_base = s->used;
-  if (d->measure_heap) ID3D12GraphicsCommandList_ResolveQueryData(d->list, d->measure_heap, D3D12_QUERY_TYPE_OCCLUSION, 0, d->measure_count, s->readback, MEASURE_SAMPLES_AT(base));
+  const struct MeasureSlab *s = d->measure_slab;
+  const UINT base = d->measure_base;
+  if (d->measure_heap) ID3D12GraphicsCommandList_ResolveQueryData(d->list, d->measure_heap, D3D12_QUERY_TYPE_OCCLUSION, base, d->measure_count, s->readback, MEASURE_SAMPLES_AT(base));
   if (d->measure_stats_heap)
-    ID3D12GraphicsCommandList_ResolveQueryData(d->list, d->measure_stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, d->measure_count, s->readback, MEASURE_STATS_AT(base));
+    ID3D12GraphicsCommandList_ResolveQueryData(d->list, d->measure_stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, base, d->measure_count, s->readback, MEASURE_STATS_AT(base));
   if (d->measure_so_heap)
     for (UINT n = 0; n < 4; ++n) {
       /* (each stream's slots are every fourth one: resolved one by one where their measurement has them) */
       for (UINT i = 0; i < d->measure_count; ++i)
         if (d->measures[i].what & MEASURE_STREAM(n))
-          ID3D12GraphicsCommandList_ResolveQueryData(d->list, d->measure_so_heap, (D3D12_QUERY_TYPE)(D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 + n), 4 * i + n, 1, s->readback,
+          ID3D12GraphicsCommandList_ResolveQueryData(d->list, d->measure_so_heap, (D3D12_QUERY_TYPE)(D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 + n), 4 * (base + i) + n, 1, s->readback,
                                                     MEASURE_STREAM_AT(base + i, n));
     }
 }
@@ -254,7 +257,7 @@ static void measures_resolve(Dev *d) {
  * list, which is how GetData knows that it has run. */
 static void measures_send(Dev *d) {
   if (!d->measure_count) return;
-  struct MeasureSlab *s = slab_newest(d);      /* (measures_resolve opened it) */
+  struct MeasureSlab *s = d->measure_slab;      /* (measure_draw chose it) */
   const UINT64 serial = ++d->measure_sent;
   ID3D12CommandQueue_Signal(d->queue, d->measure_fence, serial);
   s->last = serial;
@@ -324,8 +327,8 @@ static void measures_release(Dev *d) {
 static void measure_close(Dev *d) {
   if (!d->measure_open) return;
   d->measure_open = FALSE;
-  const UINT i = d->measure_count - 1;
-  const UINT what = d->measures[i].what;
+  const UINT what = d->measures[d->measure_count - 1].what;
+  const UINT i = d->measure_base + d->measure_count - 1;      /* (its slot in the heaps) */
   if (what & MEASURE_SAMPLES) ID3D12GraphicsCommandList_EndQuery(d->list, d->measure_heap, D3D12_QUERY_TYPE_OCCLUSION, i);
   if (what & MEASURE_STATS) ID3D12GraphicsCommandList_EndQuery(d->list, d->measure_stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, i);
   for (UINT n = 0; n < 4; ++n)
@@ -341,17 +344,24 @@ static void measure_draw(Dev *d) {
   UINT what = 0;
   for (UINT i = 0; i < d->active_count; ++i) what |= query_measures(d->active[i]->desc.Query);
   if (!what || d->measure_count >= measure_slots(d)) return;      /* (measure_room left room: only a draw that cannot be measured comes here) */
-  const UINT i = d->measure_count;
-  Measure *m = &d->measures[i];
+  if (!d->measure_count) {
+    /* (the list's first: the read-back buffer its counts go to, and its slots there, which are its slots in the query heaps too - a list that used the
+     * slots of the list before would have the kernel finish that list's counts before its own could be written over them) */
+    if (d->batch_count == MEASURE_BATCHES) measures_collect_oldest(d);      /* (room for this list among those that wait) */
+    d->measure_slab = slab_open(d);
+    d->measure_base = d->measure_slab->used;
+  }
+  Measure *m = &d->measures[d->measure_count];
   m->what = what;
   m->count = 0;
   for (UINT k = 0; k < d->active_count; ++k)
     if (query_measures(d->active[k]->desc.Query)) { hold(d->active[k]); ++d->active[k]->outstanding; m->queries[m->count++] = d->active[k]; }
+  const UINT i = d->measure_base + d->measure_count;      /* (its slot in the heaps) */
   if (what & MEASURE_SAMPLES) ID3D12GraphicsCommandList_BeginQuery(d->list, d->measure_heap, D3D12_QUERY_TYPE_OCCLUSION, i);
   if (what & MEASURE_STATS) ID3D12GraphicsCommandList_BeginQuery(d->list, d->measure_stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, i);
   for (UINT n = 0; n < 4; ++n)
     if (what & MEASURE_STREAM(n)) ID3D12GraphicsCommandList_BeginQuery(d->list, d->measure_so_heap, (D3D12_QUERY_TYPE)(D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 + n), 4 * i + n);
-  d->measure_count = i + 1;
+  d->measure_count = d->measure_count + 1;
   d->measure_open = TRUE;
   d->recorded = 1;
 }

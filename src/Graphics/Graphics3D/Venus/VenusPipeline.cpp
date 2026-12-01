@@ -145,8 +145,10 @@ VenusPipeline::Variant* VenusPipeline::variant(const VenusVariantKey& key) {
 
 VkDescriptorSet VenusPipeline::next_set(Variant& v) {
   // (the variant's sets are in sets_ in the order they were made: the next one this submit has not used is the next of them after the last one handed out)
+  const uint8_t user = static_cast<uint8_t>(device_.recording_slot() + 1);
   for (uint64_t i = v.set_cursor; i < sets_.count(); ++i)
-    if (sets_[i].variant == &v) {
+    if (sets_[i].variant == &v && sets_[i].user == 0) {   // (one a submit still running wrote is that submit's)
+      sets_[i].user = user;
       v.set_cursor = static_cast<uint32_t>(i + 1);
       ++v.sets_used;
       return sets_[i].set;
@@ -164,7 +166,7 @@ VkDescriptorSet VenusPipeline::next_set(Variant& v) {
   }
   if (!set) return nullptr;
   Set s;
-  s.variant = &v, s.set = set, s.pool = pool;
+  s.variant = &v, s.set = set, s.pool = pool, s.user = static_cast<uint8_t>(device_.recording_slot() + 1);
   if (!sets_.push_back(s)) {
     device_.vk().FreeDescriptorSets(device_.device(), pool, 1, &set);
     return nullptr;
