@@ -1876,9 +1876,12 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       }
       case kDclTessOutputPrimitive4: {
         // (D3D11_SB_TESSELLATOR_OUTPUT_PRIMITIVE: 1 point, 2 line, 3 triangle_cw, 4 triangle_ccw)
+        // Direct3D names the order as it is in a domain drawn with its origin at the top left, graphics::TessOutput as in one with the origin at the bottom left (OpenGL's, which the
+        // devices have): the same triangles are clockwise in the one and counter-clockwise in the other. So triangle_cw is TriangleCcw: the order that leaves a patch facing the way
+        // its control points do - a mesh is drawn with the same culling state as patches and as plain triangles.
         const uint32_t mode = (token >> 11) & 7;
         if (!hull || mode < 1 || mode > 4) return dxbc_refused(__LINE__);
-        program->tess_output_ = mode == 1 ? graphics::TessOutput::Point : mode == 2 ? graphics::TessOutput::Line : mode == 3 ? graphics::TessOutput::TriangleCw : graphics::TessOutput::TriangleCcw;
+        program->tess_output_ = mode == 1 ? graphics::TessOutput::Point : mode == 2 ? graphics::TessOutput::Line : mode == 3 ? graphics::TessOutput::TriangleCcw : graphics::TessOutput::TriangleCw;
         tess_output_declared = true;
         continue;
       }

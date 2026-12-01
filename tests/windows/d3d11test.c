@@ -1409,6 +1409,267 @@ static void test_stage_textures(void) {
   begin(NULL);
 }
 
+/* A block-compressed texture with all of its levels, square and not: the levels narrower or lower than a block (4 x 2, 2 x 1, 1 x 1) are blocks all the same.
+ * A height map is one - BC4, sampled by a domain shader at the level its distance picks. Each level holds its own value, shown through a view of that level. */
+static void test_block_levels(void) {
+  static const struct { UINT w, h; } sizes[3] = {{16, 16}, {32, 8}, {8, 32}};
+  ID3D11SamplerState *sampler = point_sampler();
+  for (int n = 0; n < 3; ++n) {
+    UINT levels = 0;
+    for (UINT m = sizes[n].w > sizes[n].h ? sizes[n].w : sizes[n].h; m; m >>= 1) ++levels;
+    BYTE blocks[8][8 * 8 * 8];
+    D3D11_SUBRESOURCE_DATA initial[8];
+    memset(blocks, 0, sizeof blocks);
+    for (UINT l = 0; l < levels && l < 8; ++l) {
+      const UINT w = sizes[n].w >> l ? sizes[n].w >> l : 1, h = sizes[n].h >> l ? sizes[n].h >> l : 1;
+      const UINT across = (w + 3) / 4, down = (h + 3) / 4;
+      for (UINT b = 0; b < across * down; ++b) blocks[l][b * 8] = blocks[l][b * 8 + 1] = (BYTE)(30 + 30 * l);      /* (BC4: the two end values, then indices of 0 - the first) */
+      initial[l].pSysMem = blocks[l];
+      initial[l].SysMemPitch = across * 8;
+      initial[l].SysMemSlicePitch = 0;
+    }
+    D3D11_TEXTURE2D_DESC desc = {sizes[n].w, sizes[n].h, levels, 1, DXGI_FORMAT_BC4_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    ID3D11Texture2D *texture = NULL;
+    const HRESULT hr = ID3D11Device_CreateTexture2D(g_device, &desc, initial, &texture);
+    char what[160];
+    snprintf(what, sizeof what, "a BC4 texture of %u x %u with its %u levels", (unsigned)sizes[n].w, (unsigned)sizes[n].h, (unsigned)levels);
+    check(SUCCEEDED(hr) && texture, what);
+    if (!texture) continue;
+    int right = 0;
+    char got_text[96] = "";
+    int at = 0;
+    for (UINT l = 0; l < levels; ++l) {
+      D3D11_SHADER_RESOURCE_VIEW_DESC vd;
+      memset(&vd, 0, sizeof vd);
+      vd.Format = DXGI_FORMAT_BC4_UNORM;
+      vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      vd.Texture2D.MostDetailedMip = l;
+      vd.Texture2D.MipLevels = 1;
+      ID3D11ShaderResourceView *view = NULL;
+      if (FAILED(ID3D11Device_CreateShaderResourceView(g_device, (ID3D11Resource *)texture, &vd, &view)) || !view) continue;
+      /* (ps_tex: the texel times the vertex colour, whose red is 1) */
+      ID3D11Buffer *vertices = triangle(0.5f, 1.0f, 0.1f, 0.0f);
+      begin(NULL);
+      clear(0, 0, 0);
+      bind_floats(vertices);
+      ID3D11DeviceContext_PSSetShader(g_context, g_ps_tex, NULL, 0);
+      ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &view);
+      ID3D11DeviceContext_PSSetSamplers(g_context, 0, 1, &sampler);
+      ID3D11DeviceContext_Draw(g_context, 3, 0);
+      const int got = read_target() ? red(pixel(32, 40)) : -1;
+      if (got >= (int)(30 + 30 * l) - 2 && got <= (int)(30 + 30 * l) + 2) ++right;
+      if (at < 80) at += snprintf(got_text + at, sizeof got_text - (size_t)at, " %d", got);
+      ID3D11ShaderResourceView *none = NULL;
+      ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &none);
+      if (vertices) ID3D11Buffer_Release(vertices);
+      ID3D11ShaderResourceView_Release(view);
+    }
+    snprintf(what, sizeof what, "... each level sampled holds its own value (30, 60, ...; got%s)", got_text);
+    check(right == (int)levels, what);
+    ID3D11Texture2D_Release(texture);
+  }
+  if (sampler) ID3D11SamplerState_Release(sampler);
+}
+
+/* A domain shader's lookup as a displacement-mapping engine compiles it (ds_height_lod): the texture coordinate, the level and the height it reads share one
+ * register (sample_l r1.y, r1.zwzz, t0, s0, r1.y), and the coordinate is passed on to the pixel shader after the lookup. The pixel shader shows it. */
+static void test_displacement_lookup(void) {
+  ID3D11HullShader *hs = NULL;
+  ID3D11DomainShader *ds = NULL;
+  ID3D11PixelShader *show = NULL;
+  ID3D11SamplerState *sampler = point_sampler();
+  HRESULT hr = ID3D11Device_CreateHullShader(g_device, dx_hs_cull_dxbc, sizeof dx_hs_cull_dxbc, NULL, &hs);
+  if (SUCCEEDED(hr)) hr = ID3D11Device_CreateDomainShader(g_device, dx_ds_height_lod_dxbc, sizeof dx_ds_height_lod_dxbc, NULL, &ds);
+  if (SUCCEEDED(hr)) hr = ID3D11Device_CreatePixelShader(g_device, dx_ps_texcoord0_dxbc, sizeof dx_ps_texcoord0_dxbc, NULL, &show);
+  ID3D11ShaderResourceView *white = one_texel_view(0xFFFFFFFFu), *none = NULL;
+  check(SUCCEEDED(hr) && hs && ds && show && sampler && white, "a domain shader whose lookup's coordinate, level and result share a register");
+  if (SUCCEEDED(hr) && white) {
+    const float hull_constants[24] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 3, 3, 3, -2, 0, 0, 0};
+    /* (shift x, y; the fade's power; what the distance is multiplied by for the fade and the level - then the eye and where the fade starts) */
+    float domain_constants[8] = {0.5f, 0, 1, 0, 0, 0, 0, 0};
+    ID3D11Buffer *hull_buffer = make_buffer(D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, hull_constants, sizeof hull_constants);
+    ID3D11Buffer *domain_buffer = make_buffer(D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, domain_constants, sizeof domain_constants);
+    ID3D11Buffer *vertices = triangle(0.5f, 0.1f, 0.2f, 0.0f), *no_buffer = NULL;      /* (vs: the texture coordinate is twice the colour's red and green) */
+    ID3D11SamplerState *no_sampler = NULL;
+    begin(NULL);
+    clear(0, 0, 0);
+    bind_floats(vertices);
+    ID3D11DeviceContext_PSSetShader(g_context, show, NULL, 0);
+    ID3D11DeviceContext_HSSetShader(g_context, hs, NULL, 0);
+    ID3D11DeviceContext_DSSetShader(g_context, ds, NULL, 0);
+    ID3D11DeviceContext_HSSetConstantBuffers(g_context, 0, 1, &hull_buffer);
+    ID3D11DeviceContext_DSSetConstantBuffers(g_context, 0, 1, &domain_buffer);
+    ID3D11DeviceContext_DSSetSamplers(g_context, 0, 1, &sampler);
+    ID3D11DeviceContext_DSSetShaderResources(g_context, 0, 1, &white);
+    ID3D11DeviceContext_IASetPrimitiveTopology(g_context, D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+    /* near (the distance counts for nothing): the whole height, the triangle moved right by a quarter of the target; its colour is the coordinate (0.2, 0.4) */
+    ID3D11DeviceContext_Draw(g_context, 3, 0);
+    read_target();
+    printf("d3d11test: displacement lookup, near: %08x %08x\n", (unsigned)pixel(48, 40), (unsigned)pixel(10, 56));
+    check((pixel(10, 56) & 0xFFFFFF) == 0 && red(pixel(48, 40)) >= 49 && red(pixel(48, 40)) <= 53 && green(pixel(48, 40)) >= 100 && green(pixel(48, 40)) <= 104,
+          "the height moves the points, and the coordinate reaches the pixel shader as it was before the lookup");
+    /* far (the distance times 10 is past 1): the fade is 0 - a power of 0, the logarithm of which is minus infinity - and the level past the texture's last */
+    domain_constants[3] = 10;
+    ID3D11DeviceContext_UpdateSubresource(g_context, (ID3D11Resource *)domain_buffer, 0, NULL, domain_constants, 0, 0);
+    clear(0, 0, 0);
+    ID3D11DeviceContext_Draw(g_context, 3, 0);
+    read_target();
+    printf("d3d11test: displacement lookup, far: %08x %08x\n", (unsigned)pixel(32, 40), (unsigned)pixel(10, 56));
+    check(red(pixel(10, 56)) >= 49 && red(pixel(10, 56)) <= 53 && green(pixel(32, 40)) >= 100 && green(pixel(32, 40)) <= 104, "... faded to nothing far away: not moved, the coordinate the same");
+    ID3D11DeviceContext_HSSetShader(g_context, NULL, NULL, 0);
+    ID3D11DeviceContext_DSSetShader(g_context, NULL, NULL, 0);
+    ID3D11DeviceContext_HSSetConstantBuffers(g_context, 0, 1, &no_buffer);
+    ID3D11DeviceContext_DSSetConstantBuffers(g_context, 0, 1, &no_buffer);
+    ID3D11DeviceContext_DSSetShaderResources(g_context, 0, 1, &none);
+    ID3D11DeviceContext_DSSetSamplers(g_context, 0, 1, &no_sampler);
+    if (vertices) ID3D11Buffer_Release(vertices);
+    if (hull_buffer) ID3D11Buffer_Release(hull_buffer);
+    if (domain_buffer) ID3D11Buffer_Release(domain_buffer);
+  }
+  if (white) ID3D11ShaderResourceView_Release(white);
+  if (sampler) ID3D11SamplerState_Release(sampler);
+  if (show) ID3D11PixelShader_Release(show);
+  if (hs) ID3D11HullShader_Release(hs);
+  if (ds) ID3D11DomainShader_Release(ds);
+  begin(NULL);
+}
+
+/* Which way a tessellated patch faces: a hull shader that puts out clockwise triangles (hs_cull: triangle_cw) leaves a patch facing the way its three control
+ * points do, so with every culling state the patch is drawn exactly when the same three vertices are as a plain triangle. An engine relies on it: it draws a
+ * mesh with FrontCounterClockwise set and the back faces culled, tessellated when near and plain when far. */
+static void test_patch_winding(void) {
+  ID3D11HullShader *hs = NULL;
+  ID3D11DomainShader *ds = NULL;
+  HRESULT hr = ID3D11Device_CreateHullShader(g_device, dx_hs_cull_dxbc, sizeof dx_hs_cull_dxbc, NULL, &hs);
+  if (SUCCEEDED(hr)) hr = ID3D11Device_CreateDomainShader(g_device, dx_ds_shift_dxbc, sizeof dx_ds_shift_dxbc, NULL, &ds);
+  check(SUCCEEDED(hr) && hs && ds, "a hull and a domain shader for the facing of patches");
+  if (SUCCEEDED(hr)) {
+    const float hull_constants[24] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3.5f, 2.5f, 4.5f, 3, -2, 0, 0, 0};
+    const float domain_constants[4] = {0, 0, 0, 0};
+    ID3D11Buffer *hull_buffer = make_buffer(D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, hull_constants, sizeof hull_constants);
+    ID3D11Buffer *domain_buffer = make_buffer(D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, domain_constants, sizeof domain_constants);
+    /* (the triangle both ways round) */
+    const VertexF turned[3] = {{-0.8f, -0.8f, 0.5f, 0, 1, 0, 1}, {0.0f, 0.8f, 0.5f, 0, 1, 0, 1}, {0.8f, -0.8f, 0.5f, 0, 1, 0, 1}};
+    ID3D11Buffer *orders[2] = {triangle(0.5f, 0, 1, 0), make_buffer(D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, 0, turned, sizeof turned)}, *no_buffer = NULL;
+    int same = 1, drawn = 0, dropped = 0;
+    for (int state = 0; state < 4; ++state) {
+      D3D11_RASTERIZER_DESC rd = {D3D11_FILL_SOLID, state & 1 ? D3D11_CULL_FRONT : D3D11_CULL_BACK, state & 2 ? TRUE : FALSE, 0, 0, 0, TRUE, FALSE, FALSE, FALSE};
+      ID3D11RasterizerState *raster = NULL;
+      if (FAILED(ID3D11Device_CreateRasterizerState(g_device, &rd, &raster)) || !raster) { same = 0; break; }
+      for (int order = 0; order < 2; ++order) {
+        int lit[2] = {0, 0};
+        for (int tessellated = 0; tessellated < 2; ++tessellated) {
+          begin(NULL);
+          clear(0, 0, 0);
+          ID3D11DeviceContext_RSSetState(g_context, raster);
+          bind_floats(orders[order]);
+          ID3D11DeviceContext_PSSetShader(g_context, g_ps_color, NULL, 0);
+          ID3D11DeviceContext_HSSetShader(g_context, tessellated ? hs : NULL, NULL, 0);
+          ID3D11DeviceContext_DSSetShader(g_context, tessellated ? ds : NULL, NULL, 0);
+          ID3D11DeviceContext_HSSetConstantBuffers(g_context, 0, 1, &hull_buffer);
+          ID3D11DeviceContext_DSSetConstantBuffers(g_context, 0, 1, &domain_buffer);
+          ID3D11DeviceContext_IASetPrimitiveTopology(g_context, tessellated ? D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST : D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+          ID3D11DeviceContext_Draw(g_context, 3, 0);
+          read_target();
+          for (int i = 0; i < SIZE * SIZE; ++i) if (g_pixels[i] & 0xFFFFFF) ++lit[tessellated];
+        }
+        printf("d3d11test: patch winding: cull %s, front %s, order %d: plain %d, tessellated %d\n", state & 1 ? "front" : "back", state & 2 ? "ccw" : "cw", order, lit[0],
+               lit[1]);
+        if ((lit[0] > 600) != (lit[1] > 600) || (lit[0] == 0) != (lit[1] == 0)) same = 0;
+        if (lit[0] > 600) ++drawn; else if (lit[0] == 0) ++dropped;
+      }
+      ID3D11RasterizerState_Release(raster);
+    }
+    check(drawn == 4 && dropped == 4, "a triangle is drawn or culled by the way it faces and what FrontCounterClockwise and CullMode say");
+    check(same, "... and a patch of clockwise triangles exactly when the triangle of its control points is");
+    ID3D11DeviceContext_HSSetShader(g_context, NULL, NULL, 0);
+    ID3D11DeviceContext_DSSetShader(g_context, NULL, NULL, 0);
+    ID3D11DeviceContext_HSSetConstantBuffers(g_context, 0, 1, &no_buffer);
+    ID3D11DeviceContext_DSSetConstantBuffers(g_context, 0, 1, &no_buffer);
+    ID3D11DeviceContext_RSSetState(g_context, g_no_cull);
+    for (int i = 0; i < 2; ++i) if (orders[i]) ID3D11Buffer_Release(orders[i]);
+    if (hull_buffer) ID3D11Buffer_Release(hull_buffer);
+    if (domain_buffer) ID3D11Buffer_Release(domain_buffer);
+  }
+  if (hs) ID3D11HullShader_Release(hs);
+  if (ds) ID3D11DomainShader_Release(ds);
+  begin(NULL);
+}
+
+/* Patches drawn as an engine draws a mesh several times: indexed, with a base vertex, two instances that the vertex shader places by SV_InstanceID
+ * (vs_instance). The same draw without tessellation says what it should look like. */
+static void test_instanced_patches(void) {
+  ID3D11VertexShader *vs = NULL;
+  ID3D11InputLayout *layout = NULL;
+  ID3D11HullShader *hs = NULL;
+  ID3D11DomainShader *ds = NULL;
+  const D3D11_INPUT_ELEMENT_DESC floats[2] = {{"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+                                              {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0}};
+  HRESULT hr = ID3D11Device_CreateVertexShader(g_device, dx_vs_instance_dxbc, sizeof dx_vs_instance_dxbc, NULL, &vs);
+  if (SUCCEEDED(hr)) hr = ID3D11Device_CreateInputLayout(g_device, floats, 2, dx_vs_instance_dxbc, sizeof dx_vs_instance_dxbc, &layout);
+  if (SUCCEEDED(hr)) hr = ID3D11Device_CreateHullShader(g_device, dx_hs_cull_dxbc, sizeof dx_hs_cull_dxbc, NULL, &hs);
+  if (SUCCEEDED(hr)) hr = ID3D11Device_CreateDomainShader(g_device, dx_ds_shift_dxbc, sizeof dx_ds_shift_dxbc, NULL, &ds);
+  check(SUCCEEDED(hr) && vs && layout && hs && ds, "a vertex shader that reads SV_InstanceID, its input layout, a hull and a domain shader");
+  if (SUCCEEDED(hr)) {
+    /* (the matrix: 0.4 the size, moved left by half the target; then where each instance goes: the first there, the second right by a whole clip unit) */
+    const float vertex_constants[32] = {0.4f, 0, 0, -0.5f, 0, 0.4f, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};      /* (kept column by column: set_matrix) */
+    const float hull_constants[24] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 3, 3, 3, -4, 0, 0, 0};
+    const float domain_constants[4] = {0, 0, 0, 0};
+    /* (three vertices nothing draws - far to the side - before the triangle's: the indices 0, 1, 2 with a base vertex of 3) */
+    const VertexF v[6] = {{9, 9, 0.5f, 1, 0, 0, 1}, {9, 9, 0.5f, 1, 0, 0, 1}, {9, 9, 0.5f, 1, 0, 0, 1},
+                          {-0.8f, -0.8f, 0.5f, 0, 1, 0, 1}, {0.8f, -0.8f, 0.5f, 0, 1, 0, 1}, {0.0f, 0.8f, 0.5f, 0, 1, 0, 1}};
+    const WORD indices[3] = {0, 1, 2};
+    ID3D11Buffer *vertex_buffer = make_buffer(D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, 0, v, sizeof v);
+    ID3D11Buffer *index_buffer = make_buffer(D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_DEFAULT, 0, indices, sizeof indices);
+    ID3D11Buffer *vs_buffer = make_buffer(D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, vertex_constants, sizeof vertex_constants);
+    ID3D11Buffer *hull_buffer = make_buffer(D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, hull_constants, sizeof hull_constants);
+    ID3D11Buffer *domain_buffer = make_buffer(D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, domain_constants, sizeof domain_constants);
+    ID3D11Buffer *no_buffer = NULL;
+    const UINT stride = sizeof(VertexF), offset = 0;
+    for (int tessellated = 0; tessellated < 2; ++tessellated) {
+      begin(NULL);
+      clear(0, 0, 0);
+      ID3D11DeviceContext_IASetInputLayout(g_context, layout);
+      ID3D11DeviceContext_IASetVertexBuffers(g_context, 0, 1, &vertex_buffer, &stride, &offset);
+      ID3D11DeviceContext_IASetIndexBuffer(g_context, index_buffer, DXGI_FORMAT_R16_UINT, 0);
+      ID3D11DeviceContext_VSSetShader(g_context, vs, NULL, 0);
+      ID3D11DeviceContext_VSSetConstantBuffers(g_context, 0, 1, &vs_buffer);
+      ID3D11DeviceContext_PSSetShader(g_context, g_ps_color, NULL, 0);
+      if (tessellated) {
+        ID3D11DeviceContext_HSSetShader(g_context, hs, NULL, 0);
+        ID3D11DeviceContext_DSSetShader(g_context, ds, NULL, 0);
+        ID3D11DeviceContext_HSSetConstantBuffers(g_context, 0, 1, &hull_buffer);
+        ID3D11DeviceContext_DSSetConstantBuffers(g_context, 0, 1, &domain_buffer);
+        ID3D11DeviceContext_IASetPrimitiveTopology(g_context, D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+      }
+      ID3D11DeviceContext_DrawIndexedInstanced(g_context, 3, 2, 0, 3, 0);
+      read_target();
+      int lit = 0;
+      for (int i = 0; i < SIZE * SIZE; ++i) if (g_pixels[i] & 0xFFFFFF) ++lit;
+      int x0 = SIZE, x1 = -1, y0 = SIZE, y1 = -1, left = 0;
+      for (int y = 0; y < SIZE; ++y) for (int x = 0; x < SIZE; ++x) if (g_pixels[y * SIZE + x] & 0xFFFFFF) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; if (x < SIZE / 2) ++left; }
+      printf("d3d11test: instanced %s: %08x %08x, %d lit (%d left), x %d..%d y %d..%d\n", tessellated ? "patches" : "triangles", (unsigned)pixel(16, 36), (unsigned)pixel(48, 36), lit, left, x0, x1, y0, y1);
+      check(green(pixel(16, 36)) == 255 && green(pixel(48, 36)) == 255 && (pixel(32, 60) & 0xFFFFFF) == 0 && lit > 150 && lit < 500,
+            tessellated ? "... and the same as patches: both instances tessellated, each in its place" : "two instances of an indexed triangle with a base vertex, placed by SV_InstanceID");
+      ID3D11DeviceContext_HSSetShader(g_context, NULL, NULL, 0);
+      ID3D11DeviceContext_DSSetShader(g_context, NULL, NULL, 0);
+      ID3D11DeviceContext_HSSetConstantBuffers(g_context, 0, 1, &no_buffer);
+      ID3D11DeviceContext_DSSetConstantBuffers(g_context, 0, 1, &no_buffer);
+    }
+    ID3D11DeviceContext_IASetIndexBuffer(g_context, NULL, DXGI_FORMAT_R16_UINT, 0);
+    if (vertex_buffer) ID3D11Buffer_Release(vertex_buffer);
+    if (index_buffer) ID3D11Buffer_Release(index_buffer);
+    if (vs_buffer) ID3D11Buffer_Release(vs_buffer);
+    if (hull_buffer) ID3D11Buffer_Release(hull_buffer);
+    if (domain_buffer) ID3D11Buffer_Release(domain_buffer);
+  }
+  if (layout) ID3D11InputLayout_Release(layout);
+  if (vs) ID3D11VertexShader_Release(vs);
+  if (hs) ID3D11HullShader_Release(hs);
+  if (ds) ID3D11DomainShader_Release(ds);
+  begin(NULL);
+}
+
 /* ---- block-compressed textures ----------------------------------------------------------------------------------------------------------------------------------------- */
 
 static void test_compressed(void) {
@@ -6812,7 +7073,11 @@ int main(void) {
       test_shader_stages();
       test_hull_pass_through();
       test_stage_textures();
+      test_displacement_lookup();
+      test_instanced_patches();
+      test_patch_winding();
       test_compressed();
+      test_block_levels();
       test_compute();
       test_typed_buffers();
       test_append_consume();

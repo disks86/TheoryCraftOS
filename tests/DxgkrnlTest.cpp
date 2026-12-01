@@ -10045,11 +10045,12 @@ void test_conformance() {
       if (__builtin_strstr(r.name, "3D image")) CHECK((r.device_picture[20 * 32 + 8] & 0xFFFF00) == 0x102000);
     }
     if (__builtin_strstr(r.name, "tessellation, winding")) {
-      // Back faces culled: the counter-clockwise patches (the right cells) are drawn, the clockwise ones (the left cells) are not.
+      // Back faces culled, the control points facing the viewer: the triangle_cw patches (the left cells) are drawn as their control points face, the triangle_ccw ones (the right
+      // cells) are turned round and not drawn.
       uint32_t left = 0, right = 0;
       for (uint32_t y = 0; y < 32; ++y)
         for (uint32_t x = 0; x < 32; ++x) (x < 16 ? left : right) += (r.device_picture[y * 32 + x] & 0xFFFFFF) != 0;
-      CHECK(left == 0 && right > 100);
+      CHECK(left > 100 && right == 0);
     }
     if (__builtin_strstr(r.name, "tessellation")) {
       // Every tessellation scene draws something in all four cells (the winding one in two), and the rings show: more than a plain triangle's worth of distinct colours.

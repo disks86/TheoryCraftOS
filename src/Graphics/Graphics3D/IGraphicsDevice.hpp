@@ -755,6 +755,8 @@ constexpr uint32_t kMaxPatchControlPoints = 32;
 constexpr uint32_t kMaxPatchRegisters = 16;   // patch constant registers (tessellation factors included)
 enum class TessDomain : uint8_t { Isoline, Triangle, Quad };
 enum class TessPartitioning : uint8_t { Integer, Pow2, FractionalOdd, FractionalEven };
+// (TessOutput's two orders are named as OpenGL names them - in a domain with its origin at the bottom left: TriangleCcw leaves a triangle patch facing the way its control points do.
+// Direct3D's triangle_cw and triangle_ccw are named in a domain with the origin at the top left, so they are the other way round: triangle_cw is TriangleCcw.)
 enum class TessOutput : uint8_t { TriangleCw, TriangleCcw, Point, Line };
 struct HullInputData {
   const ByteView* storage = nullptr;

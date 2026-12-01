@@ -3153,7 +3153,8 @@ TESS_SCENE(scene_tess_quad,
 TESS_SCENE(scene_tess_lines_points,
            {TESS_BLOB(hs_iso_cb), TESS_BLOB(ds_iso), 2, {4, 6, 0, 0}, {0, 0, 0, 0}, kNoCull}, {TESS_BLOB(hs_iso_point_cb), TESS_BLOB(ds_iso), 2, {3, 5, 0, 0}, {0, 0, 0, 0}, kNoCull},
            {TESS_BLOB(hs_tri_point_cb), TESS_BLOB(ds_noise), 3, {5, 5, 5, 5}, {0, 0, 0, 0}, kNoCull}, {TESS_BLOB(hs_quad_point_cb), TESS_BLOB(ds_quad), 4, {4, 4, 4, 4}, {3, 3, 0, 0}, kNoCull})
-// Which way the triangles wind: with back faces culled, the clockwise output of a triangle patch and of a quad patch is drawn or not as the counter-clockwise output is not or is.
+// Which way the triangles wind: with back faces culled, a triangle patch and a quad patch whose control points face the viewer (counter-clockwise, the front face of these pipelines) are
+// drawn with the clockwise output - Direct3D's triangle_cw leaves a patch facing the way its control points do - and not drawn with the counter-clockwise one.
 TESS_SCENE(scene_tess_winding,
            {TESS_BLOB(hs_tri_cb), TESS_BLOB(ds_noise), 3, {3, 3, 3, 3}, {0, 0, 0, 0}, graphics::CullMode::Back}, {TESS_BLOB(hs_tri_ccw_cb), TESS_BLOB(ds_noise), 3, {3, 3, 3, 3}, {0, 0, 0, 0}, graphics::CullMode::Back},
            {TESS_BLOB(hs_quad_cb), TESS_BLOB(ds_quad), 4, {3, 3, 3, 3}, {3, 3, 0, 0}, graphics::CullMode::Back}, {TESS_BLOB(hs_quad_ccw_cb), TESS_BLOB(ds_quad), 4, {3, 3, 3, 3}, {3, 3, 0, 0}, graphics::CullMode::Back})

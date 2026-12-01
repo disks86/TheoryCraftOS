@@ -216,9 +216,9 @@ class Tessellator {
     if (row.reversed) j = row.count - 1 - j;
     return row.base + (row.start + j) % row.length;
   }
-  // A triangle that is clockwise in the domain (drawn with V down); the output primitive decides the order it is stored in. A domain shader that puts V up on the screen, as the
-  // usual ones do, turns the domain's clockwise into counter-clockwise, so "triangle_cw" is the reverse of the order here (a real GPU, through virgl, culls the triangles of a
-  // triangle_cw patch as back faces with Direct3D's default front face, which is what this order does too).
+  // A triangle that is clockwise in the domain drawn with V down (Direct3D's picture of it), which is counter-clockwise in the domain drawn with V up (OpenGL's, which TessOutput
+  // is named by): TriangleCcw stores it as it is, TriangleCw turned round. Stored as it is, a triangle patch faces the way its three control points do; that is Direct3D's
+  // triangle_cw (which D3d9Dxbc.cpp makes TriangleCcw) and OpenGL's ccw.
   void clockwise(uint32_t a, uint32_t b, uint32_t c) {
     add_index(a);
     if (output_ == TessOutput::TriangleCw) {
