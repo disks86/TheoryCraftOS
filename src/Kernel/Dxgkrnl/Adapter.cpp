@@ -3958,16 +3958,22 @@ NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<Sha
   pipeline->texture_count_ = texture_count;
   // (a unit has the kind the stage that reads it declared, and the texture and sampler pair it reads; a vertex and a pixel shader that read one unit as two kinds, or as two
   // pairs - each takes the units of its own pairs from the last down -, do not go together)
+  // (every stage: a unit the hull, domain or geometry shader alone reads - a displacement map - is theirs as much as one the vertex or pixel shader reads)
   for (uint32_t u = 0; u < graphics::kMaxTextureUnits; ++u) {
-    const bool in_vertex = (vertex->texture_mask_ >> u) & 1, in_fragment = (fragment->texture_mask_ >> u) & 1;
-    if (in_vertex && in_fragment && vertex->texture_kind(u) != fragment->texture_kind(u)) return pipeline_refused(status::kNotSupported, __LINE__);
-    if (in_vertex && in_fragment && vertex->unit_texture_[u] != fragment->unit_texture_[u]) return pipeline_refused(status::kNotSupported, __LINE__);
-    const bool vertex_samples = (vertex->sampled_mask_ >> u) & 1, fragment_samples = (fragment->sampled_mask_ >> u) & 1;
-    if (vertex_samples && fragment_samples && vertex->unit_sampler_[u] != fragment->unit_sampler_[u]) return pipeline_refused(status::kNotSupported, __LINE__);
-    pipeline->texture_kinds_[u] = in_vertex ? vertex->texture_kind(u) : fragment->texture_kind(u);
-    const ShaderObject& reader = in_vertex ? *vertex : *fragment;
-    pipeline->unit_texture_[u] = reader.unit_texture_[u];
-    pipeline->unit_sampler_[u] = vertex_samples ? vertex->unit_sampler_[u] : fragment_samples ? fragment->unit_sampler_[u] : reader.unit_sampler_[u];
+    const ShaderObject* reader = nullptr;    // the first stage that reads the unit
+    const ShaderObject* sampler = nullptr;   // ... and the first that samples through it
+    for (const ShaderObject* stage : {vertex.get(), fragment.get(), geometry.get(), hull.get(), domain.get()}) {
+      if (!stage || !((stage->texture_mask_ >> u) & 1)) continue;
+      if (reader && (reader->texture_kind(u) != stage->texture_kind(u) || reader->unit_texture_[u] != stage->unit_texture_[u])) return pipeline_refused(status::kNotSupported, __LINE__);
+      if (!reader) reader = stage;
+      if (!((stage->sampled_mask_ >> u) & 1)) continue;
+      if (sampler && sampler->unit_sampler_[u] != stage->unit_sampler_[u]) return pipeline_refused(status::kNotSupported, __LINE__);
+      if (!sampler) sampler = stage;
+    }
+    const ShaderObject& kind_of = reader ? *reader : *fragment;
+    pipeline->texture_kinds_[u] = kind_of.texture_kind(u);
+    pipeline->unit_texture_[u] = kind_of.unit_texture_[u];
+    pipeline->unit_sampler_[u] = sampler ? sampler->unit_sampler_[u] : kind_of.unit_sampler_[u];
   }
   pipeline->color_target_count_ = d.color_target_count;
   pipeline->declared_units_ = vertex->texture_mask_ | fragment->texture_mask_ | (geometry ? geometry->texture_mask_ : 0u) | (hull ? hull->texture_mask_ : 0u) | (domain ? domain->texture_mask_ : 0u);

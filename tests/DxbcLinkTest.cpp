@@ -33,6 +33,7 @@
 #include <vector>
 #include "Kernel/Dxgkrnl/D3d9Shader.hpp"
 #include "../src/Windows/d3d11/dxbc_link.h"
+#include "../src/Windows/d3d11/dxbc_slots.h"
 
 using namespace dxgk;
 
@@ -238,6 +239,63 @@ struct RegisterTextures final : graphics::ITextureSet {
 
 // ps_iface_dyn: a body that samples t[this.texture + pick] (pick read from the instance's data): the index is a register the kernel cannot take, so the sample
 // is written once for each declared texture inside ifs; the call goes through an array indexed by a register (which).
+// dxbc_slots.h: a shader's t<n> and s<n> renumbered. The kernel's front end takes the result and reads the lookup through the new registers; nothing else of
+// the container changes; containers cut short and with a bit turned are walked without a read or write outside them (ASan, UBSan).
+struct AlignedCopy {
+  std::vector<uint32_t> words;
+  size_t size = 0;
+  explicit AlignedCopy(const std::vector<uint8_t>& from) : words((from.size() + 3) / 4 + 1), size(from.size()) {
+    if (!from.empty()) memcpy(words.data(), from.data(), from.size());
+  }
+  uint8_t* bytes() { return reinterpret_cast<uint8_t*>(words.data()); }      // (the words' own bytes: aligned for the program's words, as mem_alloc's blocks are)
+};
+void test_slots(HostAllocator& allocator, const char* path, bool sampled) {
+  const std::vector<uint8_t> dxbc = read_file(path);
+  CHECK(!dxbc.empty());
+  if (dxbc.empty()) return;
+  uint8_t textures[DS_TEXTURES], samplers[DS_SAMPLERS];
+  memset(textures, DS_KEEP, sizeof textures);
+  memset(samplers, DS_KEEP, sizeof samplers);
+  textures[0] = 5;
+  samplers[0] = 3;
+  UniquePointer<D3d9Program> before, after;
+  CHECK(D3d9Program::compile_dxbc(allocator, ConstByteView(dxbc.data(), dxbc.size()), &before) == status::kSuccess);
+  AlignedCopy copy(dxbc);
+  CHECK(ds_remap(copy.bytes(), copy.size, textures, samplers) == DL_OK);
+  CHECK(D3d9Program::compile_dxbc(allocator, ConstByteView(copy.bytes(), copy.size), &after) == status::kSuccess);
+  if (before && after) {
+    // (the lookup's unit: t0 with s0 before, t5 with s3 after - a texture's first pair has the unit of the texture's number)
+    CHECK(before->texture_register(0) == 0 && before->sampler_register(0) == 0);
+    CHECK(after->texture_register(5) == 5 && after->sampler_register(5) == 3);
+    if (sampled) CHECK((before->sampled_units() & 1u) != 0 && (after->sampled_units() & (1u << 5)) != 0 && (after->sampled_units() & 1u) == 0);
+  }
+  size_t changed = 0;
+  for (size_t i = 0; i < dxbc.size(); ++i) changed += copy.bytes()[i] != dxbc[i];
+  CHECK(changed >= 2 && changed <= 16);      // (the register numbers of the two declarations and of the lookups)
+  // a map that keeps everything changes nothing
+  memset(textures, DS_KEEP, sizeof textures);
+  memset(samplers, DS_KEEP, sizeof samplers);
+  AlignedCopy same(dxbc);
+  CHECK(ds_remap(same.bytes(), same.size, textures, samplers) == DL_OK && memcmp(same.bytes(), dxbc.data(), dxbc.size()) == 0);
+  textures[0] = 5;
+  samplers[0] = 3;
+  int walked = 0;
+  for (size_t n = 0; n < dxbc.size(); n += (n < 256 ? 1 : 5)) {
+    AlignedCopy cut(std::vector<uint8_t>(dxbc.begin(), dxbc.begin() + static_cast<long>(n)));
+    if (ds_remap(cut.bytes(), cut.size, textures, samplers) == DL_OK) ++walked;
+  }
+  for (size_t bit = 0; bit < dxbc.size() * 8; ++bit) {
+    std::vector<uint8_t> turned = dxbc;
+    turned[bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
+    AlignedCopy damaged(turned);
+    if (ds_remap(damaged.bytes(), damaged.size, textures, samplers) != DL_OK) continue;
+    ++walked;
+    UniquePointer<D3d9Program> program;
+    (void)D3d9Program::compile_dxbc(allocator, ConstByteView(damaged.bytes(), damaged.size), &program);
+  }
+  printf("  %s: %d damaged copies renumbered\n", path, walked);
+}
+
 void test_dynamic_index(HostAllocator& allocator, DlWork* work) {
   const std::vector<uint8_t> dxbc = read_file("tests/data/dxbc/ps_iface_dyn.dxbc");
   CHECK(dxbc.size() > 100);
@@ -335,6 +393,8 @@ int main() {
     test_damaged(allocator, dxbc, work.get(), types, 3);
   }
   test_dynamic_index(allocator, work.get());
+  test_slots(allocator, "tests/data/dxbc/ds_height.dxbc", true);
+  test_slots(allocator, "tests/data/dxbc/ps_tex.dxbc", true);
   test_subroutines(allocator, work.get());
   // a shader without interfaces: nothing to read
   {

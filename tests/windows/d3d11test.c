@@ -1302,6 +1302,113 @@ static void test_hull_pass_through(void) {
   begin(NULL);
 }
 
+/* Each stage has its own t<n> and s<n>: a domain shader that moves its points by the texture at its t0 (ds_height), under a pixel shader that reads another
+ * texture at its own t0 - and under one that reads none. */
+static ID3D11ShaderResourceView *one_texel_view(UINT32 texel) {
+  const UINT32 texels[4] = {texel, texel, texel, texel};
+  D3D11_TEXTURE2D_DESC desc = {2, 2, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+  D3D11_SUBRESOURCE_DATA initial = {texels, 8, 0};
+  ID3D11Texture2D *texture = NULL;
+  ID3D11ShaderResourceView *view = NULL;
+  if (SUCCEEDED(ID3D11Device_CreateTexture2D(g_device, &desc, &initial, &texture))) {
+    ID3D11Device_CreateShaderResourceView(g_device, (ID3D11Resource *)texture, NULL, &view);
+    ID3D11Texture2D_Release(texture);
+  }
+  return view;
+}
+static void test_stage_textures(void) {
+  ID3D11HullShader *hs = NULL;
+  ID3D11DomainShader *ds = NULL;
+  ID3D11SamplerState *sampler = NULL;
+  D3D11_SAMPLER_DESC sampler_desc;
+  memset(&sampler_desc, 0, sizeof sampler_desc);
+  sampler_desc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+  sampler_desc.AddressU = sampler_desc.AddressV = sampler_desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+  sampler_desc.MaxLOD = D3D11_FLOAT32_MAX;
+  HRESULT hr = ID3D11Device_CreateHullShader(g_device, dx_hs_cull_dxbc, sizeof dx_hs_cull_dxbc, NULL, &hs);
+  if (SUCCEEDED(hr)) hr = ID3D11Device_CreateDomainShader(g_device, dx_ds_height_dxbc, sizeof dx_ds_height_dxbc, NULL, &ds);
+  if (SUCCEEDED(hr)) hr = ID3D11Device_CreateSamplerState(g_device, &sampler_desc, &sampler);
+  ID3D11ShaderResourceView *white = one_texel_view(0xFFFFFFFFu), *black = one_texel_view(0xFF000000u), *blue_only = one_texel_view(0xFFFF0000u), *none = NULL;
+  check(SUCCEEDED(hr) && hs && ds && sampler && white && black && blue_only, "a domain shader that samples a texture");
+  if (SUCCEEDED(hr) && white && black && blue_only) {
+    const float hull_constants[24] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 3, 3, 3, -2, 0, 0, 0};
+    const float domain_constants[4] = {0.5f, 0, 0, 0};
+    ID3D11Buffer *hull_buffer = make_buffer(D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, hull_constants, sizeof hull_constants);
+    ID3D11Buffer *domain_buffer = make_buffer(D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, domain_constants, sizeof domain_constants);
+    ID3D11Buffer *green_vertices = triangle(0.5f, 0, 1, 0), *lookup_vertices = triangle(0.5f, 0.1f, 0.1f, 1.0f), *no_buffer = NULL;
+    ID3D11SamplerState *no_sampler = NULL;
+    int lit = 0;
+    begin(NULL);
+    clear(0, 0, 0);
+    bind_floats(green_vertices);
+    ID3D11DeviceContext_PSSetShader(g_context, g_ps_color, NULL, 0);
+    ID3D11DeviceContext_HSSetShader(g_context, hs, NULL, 0);
+    ID3D11DeviceContext_DSSetShader(g_context, ds, NULL, 0);
+    ID3D11DeviceContext_HSSetConstantBuffers(g_context, 0, 1, &hull_buffer);
+    ID3D11DeviceContext_DSSetConstantBuffers(g_context, 0, 1, &domain_buffer);
+    ID3D11DeviceContext_DSSetSamplers(g_context, 0, 1, &sampler);
+    ID3D11DeviceContext_IASetPrimitiveTopology(g_context, D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+    /* under a pixel shader that reads no texture: the height white, every point moved right by a quarter of the target (as test_shader_stages' triangle) */
+    ID3D11DeviceContext_DSSetShaderResources(g_context, 0, 1, &white);
+    ID3D11DeviceContext_Draw(g_context, 3, 0);
+    read_target();
+    for (int i = 0; i < SIZE * SIZE; ++i) if (g_pixels[i] & 0xFFFFFF) ++lit;
+    printf("d3d11test: a domain shader's texture: %08x %08x, %d lit\n", (unsigned)pixel(48, 40), (unsigned)pixel(10, 56), lit);
+    check(green(pixel(48, 40)) == 255 && (pixel(10, 56) & 0xFFFFFF) == 0 && lit > 600, "the points moved by the texture at the domain stage's t0");
+    /* the height black: not moved */
+    clear(0, 0, 0);
+    ID3D11DeviceContext_DSSetShaderResources(g_context, 0, 1, &black);
+    ID3D11DeviceContext_Draw(g_context, 3, 0);
+    read_target();
+    check(green(pixel(10, 56)) == 255 && green(pixel(32, 40)) == 255, "... and left where they are by a texture of zeros");
+    /* The pixel shader samples its own t0 (ps_tex: the texel times the vertex colour, whose blue is 1): blue where the domain shader's white height moved
+     * the triangle to - the domain shader does not read the pixel shader's texture, whose red is 0 and would move nothing. */
+    clear(0, 0, 0);
+    bind_floats(lookup_vertices);
+    ID3D11DeviceContext_PSSetShader(g_context, g_ps_tex, NULL, 0);
+    ID3D11DeviceContext_PSSetSamplers(g_context, 0, 1, &sampler);
+    ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &blue_only);
+    ID3D11DeviceContext_DSSetShaderResources(g_context, 0, 1, &white);
+    ID3D11DeviceContext_Draw(g_context, 3, 0);
+    read_target();
+    printf("d3d11test: two stages' t0: %08x %08x\n", (unsigned)pixel(48, 40), (unsigned)pixel(10, 56));
+    check(blue(pixel(48, 40)) == 255 && (pixel(10, 56) & 0xFFFFFF) == 0, "t0 of the domain stage and t0 of the pixel stage are two textures: moved by the one, coloured by the other");
+    /* ... and the other way round: the domain shader's height has no red (not moved), the pixel shader's texture is white */
+    clear(0, 0, 0);
+    ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &white);
+    ID3D11DeviceContext_DSSetShaderResources(g_context, 0, 1, &blue_only);
+    ID3D11DeviceContext_Draw(g_context, 3, 0);
+    read_target();
+    check(blue(pixel(10, 56)) == 255 && blue(pixel(32, 40)) == 255, "... exchanged: not moved, and white times the vertex colour");
+    /* the domain stage's s0 is its own too: with none bound to the pixel stage, the pixel shader's lookup takes the default sampler and the domain shader's its own */
+    clear(0, 0, 0);
+    ID3D11DeviceContext_PSSetSamplers(g_context, 0, 1, &no_sampler);
+    ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &blue_only);
+    ID3D11DeviceContext_DSSetShaderResources(g_context, 0, 1, &white);
+    ID3D11DeviceContext_Draw(g_context, 3, 0);
+    read_target();
+    check(blue(pixel(48, 40)) == 255 && (pixel(10, 56) & 0xFFFFFF) == 0, "... and with a sampler bound to the domain stage alone");
+    ID3D11DeviceContext_HSSetShader(g_context, NULL, NULL, 0);
+    ID3D11DeviceContext_DSSetShader(g_context, NULL, NULL, 0);
+    ID3D11DeviceContext_HSSetConstantBuffers(g_context, 0, 1, &no_buffer);
+    ID3D11DeviceContext_DSSetConstantBuffers(g_context, 0, 1, &no_buffer);
+    ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &none);
+    ID3D11DeviceContext_DSSetShaderResources(g_context, 0, 1, &none);
+    ID3D11DeviceContext_DSSetSamplers(g_context, 0, 1, &no_sampler);
+    if (green_vertices) ID3D11Buffer_Release(green_vertices);
+    if (lookup_vertices) ID3D11Buffer_Release(lookup_vertices);
+    if (hull_buffer) ID3D11Buffer_Release(hull_buffer);
+    if (domain_buffer) ID3D11Buffer_Release(domain_buffer);
+  }
+  if (white) ID3D11ShaderResourceView_Release(white);
+  if (black) ID3D11ShaderResourceView_Release(black);
+  if (blue_only) ID3D11ShaderResourceView_Release(blue_only);
+  if (sampler) ID3D11SamplerState_Release(sampler);
+  if (hs) ID3D11HullShader_Release(hs);
+  if (ds) ID3D11DomainShader_Release(ds);
+  begin(NULL);
+}
+
 /* ---- block-compressed textures ----------------------------------------------------------------------------------------------------------------------------------------- */
 
 static void test_compressed(void) {
@@ -6704,6 +6811,7 @@ int main(void) {
       test_mip_layers();
       test_shader_stages();
       test_hull_pass_through();
+      test_stage_textures();
       test_compressed();
       test_compute();
       test_typed_buffers();

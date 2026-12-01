@@ -69,6 +69,7 @@
 #include "../tcosdx.h"
 #include "../tcos_swizzle.h"
 #include "dxbc_link.h"
+#include "dxbc_slots.h"
 #include "../dx_layout.h"
 
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -250,6 +251,8 @@ typedef struct Shader {
   UINT registers;                         /* ... and all of them together */
   BYTE tex_kind[SRV_SLOTS];               /* what each t<n> is declared as (Tex.kind, KIND_BUFFER; 0xFF: not declared) */
   BOOL wide;                              /* it declares a shader resource above t7: its draws and dispatches take the wide table (SRV_SLOTS) */
+  UINT smp_mask;                          /* the s<n> it declares */
+  struct SlotVariant *slot_variants;      /* its code with registers renumbered for the draws it shares registers with another stage in (slots.inc) */
   UINT64 uav_mask;                        /* the u<n> it declares */
   BOOL rov;                               /* one of them is a rasterizer ordered view (the dcl_uav_* token's D3D11_SB_RASTERIZER_ORDERED_ACCESS) */
   BOOL uav_beyond;                        /* it declares one past u63 */
@@ -268,6 +271,34 @@ typedef struct Shader {
   UINT used;                              /* ... and the list that last dispatched it */
   struct ShaderLink *link;                /* a shader with interface slots: what they are, and the shader specialised for the instances bound (linkage.inc) */
 } Shader;
+
+/* ---- the slots of a draw's tables (slots.inc) ----
+ * Each stage of Direct3D 11 has its own t<n> and s<n>; a draw here has one table of shader resources and one of samplers, which every stage reads by the
+ * register's number. A slot plan says, for the shaders of a draw, which stage's register each slot of the tables shows: a stage keeps the number of a register
+ * no stage before it (the pixel shader first, then the vertex, geometry, hull and domain shaders) declares too, and has its code renumbered (dxbc_slots.h) for
+ * the others, to slots no stage declares. Only the registers a narrow or a wide table of the kernel's units reach are planned: t0 .. t15, s0 .. s15. */
+#define PLAN_REGISTERS 16u
+#define PLAN_SLOTS 64u
+#define PLAN_NONE 0xFFu
+typedef struct SlotVariant {
+  struct SlotVariant *next;
+  UINT base;                              /* the code it was made of (a shader's, or a class linkage variant's: their id) */
+  BYTE textures[PLAN_REGISTERS], samplers[PLAN_REGISTERS];      /* (DS_KEEP: as it is) */
+  BYTE *code;
+  UINT id;
+} SlotVariant;
+typedef struct SlotPlan {
+  UINT base[5];                           /* the key: the ids of the stages' code (vertex, pixel, geometry, hull, domain; 0: no shader) */
+  BOOL made;
+  BOOL shared;                            /* no plan could be made (a shader's code could not be renumbered): the slots are shared as they were before plans */
+  BOOL wide;                              /* a slot above t7 is planned: the draw takes the wide table */
+  BYTE tex_stage[PLAN_REGISTERS], tex_register[PLAN_REGISTERS];      /* slot n: the stage (PLAN_NONE: no stage declares it) and its register */
+  BYTE smp_stage[PLAN_REGISTERS], smp_register[PLAN_REGISTERS];
+  const BYTE *code[5];                    /* what the pipeline is made of */
+  SIZE_T bytes[5];
+  UINT id[5];
+  UINT last_used;
+} SlotPlan;
 
 typedef struct Layout {
   Child c;
@@ -331,6 +362,8 @@ typedef struct Ctx {
   ID3D11Multithread multithread;              /* the same object as ID3D11Multithread (the immediate context's) and ID3DUserDefinedAnnotation (context1.inc) */
   ID3DUserDefinedAnnotation annotation;
   BOOL protected_;                            /* SetMultithreadProtected (the device's lock is taken by every call that needs it, whatever this says) */
+  const SlotPlan *plan;                       /* the slot plan of the draw being recorded (slots.inc; set by each draw - not one of the bound objects below, which
+                                               * are references every one) */
   /* ---- the bound objects (references) */
   Shader *vs, *ps;
   Layout *layout;
@@ -459,6 +492,8 @@ struct Dev {
   UINT pipeline_count, pipeline_clock;
   Pipeline pipeline_last_key;              /* the key of the last pipeline asked for (as it was before its hash was made) and where it is: most draws ask for */
   Pipeline *pipeline_last;                 /* the one the draw before did, and need neither the hash nor the search (NULL: none) */
+  SlotPlan plans[PLAN_SLOTS];              /* which stage's register each slot of a draw's tables shows, by the draw's shaders (slots.inc) */
+  UINT plan_clock;
   /* the queries (query.inc): those begun and not ended; the kernel's measurements of the list's draws, into slots of the heaps of samples, pipeline statistics and
    * stream output statistics (NULL: the adapter has none), read back through `measure_readback` once the list ran, and the queries each is for (references) */
   struct Query *active[ACTIVE_QUERIES];
@@ -2340,15 +2375,19 @@ static HRESULT STDMETHODCALLTYPE dev_CreateUnorderedAccessView(Dev *d, ID3D11Res
 }
 
 #include "linkage.inc"
+#include "slots.inc"
 
 /* ---- shaders, layouts and states ------------------------------------------------------------------------------------------------------------------- */
 
+struct Shader;
+static void slot_variants_free(struct Shader *s);
 static void shader_destroy(DxObj *o) {
   Shader *s = (Shader *)o;
   if (s->compute) { settle(s->c.dev, s->used); ID3D12PipelineState_Release(s->compute); }
   shader_link_free(s->c.dev, s->link);
   mem_free(s->so);
   mem_free(s->so_names);
+  slot_variants_free(s);
   mem_free(s->code);
   child_destroy(o);
 }
@@ -2396,6 +2435,15 @@ static void shader_constants(Shader *s) {
             s->tex_kind[slot] = op != 88 || dimension == 1 ? KIND_BUFFER : dimension == 5 ? 1 : (dimension == 8 || dimension == 7) ? 2 : dimension == 6 ? 3 : dimension == 10 ? 5 : 0;
             if (slot >= TEXTURE_SLOTS) s->wide = TRUE;
           }
+        }
+      }
+      if (op == 90 /* dcl_sampler: the operand, then its register */ && length >= 3) {
+        UINT operand, slot;
+        memcpy(&operand, code + 4 * (w + 1), 4);
+        const UINT k = w + ((operand >> 31) ? 3 : 2);
+        if (k < w + length && ((operand >> 20) & 3) == 1) {
+          memcpy(&slot, code + 4 * k, 4);
+          if (slot < SAMPLER_SLOTS) s->smp_mask |= 1u << slot;
         }
       }
       if (op == 155 /* dcl_thread_group x, y, z */ && length >= 4) for (UINT k = 0; k < 3; ++k) memcpy(&s->group[k], code + 4 * (w + 1 + k), 4);

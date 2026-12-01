@@ -1849,6 +1849,7 @@ void D3d9Program::run_hull(const graphics::HullInputData& input, const uint8_t* 
   s.sys[kSysViewId].f[0] = from_bits(input.view_id);
   s.storage = input.storage;
   s.images = input.images;
+  s.textures = input.textures;
   // The control point phase once for each output control point, then the fork and join phases (which make the patch constants).
   for (uint32_t cp = 0; cp < tess_output_points_ && cp < graphics::kMaxPatchControlPoints; ++cp) {
     s.sys[kSysOutputControlPointId].f[0] = from_bits(cp);
@@ -1878,6 +1879,7 @@ void D3d9Program::run_domain(const graphics::HullOutputData& patch, float u, flo
   s.patch_in = &patch;
   s.storage = patch.storage;
   s.images = patch.images;
+  s.textures = patch.textures;
   s.sys[kSysDomainLocation] = {{u, v, w, 0.0f}};
   s.sys[kSysViewId].f[0] = from_bits(patch.view_id);
   execute(s);
@@ -1897,6 +1899,7 @@ void D3d9Program::run_geometry(const graphics::GeometryInputData& input, const u
   s.geometry_in = &upright;
   s.storage = input.storage;
   s.images = input.images;
+  s.textures = input.textures;
   s.sys[kSysGsInstanceId].f[0] = from_bits(input.instance_id);
   s.sys[kSysViewId].f[0] = from_bits(input.view_id);
   s.sys[kSysPrimitiveId].f[0] = from_bits(input.primitive_id);

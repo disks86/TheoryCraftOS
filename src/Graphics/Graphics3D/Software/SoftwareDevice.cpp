@@ -2609,6 +2609,7 @@ void run_geometry_shader(const DrawState& s, const SoftwareShaderModule& module,
   GeometryInputData input;
   input.storage = s.storage;
   input.images = s.images;
+  input.textures = &s.textures;
   for (uint32_t k = 0; k < count && k < kMaxGeometryInputVertices; ++k) {
     input.position[k] = v[k].position;
     for (uint32_t i = 0; i < kMaxVaryings; ++i) input.varying[k][i] = v[k].varying[i];
@@ -2629,6 +2630,7 @@ void run_tessellation(allocators::IAllocator& allocator, const DrawState& s, Tes
   HullInputData input;
   input.storage = s.storage;
   input.images = s.images;
+  input.textures = &s.textures;
   input.control_points = count;
   input.primitive_id = s.primitive_id;
   input.view_id = s.view_id;
@@ -2641,6 +2643,7 @@ void run_tessellation(allocators::IAllocator& allocator, const DrawState& s, Tes
   hd.hull_function(input, s.constants, &patch);
   patch.storage = s.storage;
   patch.images = s.images;
+  patch.textures = &s.textures;
   patch.view_id = s.view_id;
   if (!tessellator.tessellate(hd.tess_domain, hd.tess_partitioning, hd.tess_output, patch.outer, patch.inner)) return;
   const DomainShaderFn ds = domain.desc().domain_function;
@@ -2836,7 +2839,9 @@ IPipeline* SoftwareDevice::create_graphics_pipeline(const GraphicsPipelineDesc& 
   // (one with system values reads whatever it likes)
   const bool textured = fs->desc().textured_fragment_function != nullptr;
   // (textures without a fragment shader that samples them: those of a vertex shader that reads them, through its context)
-  const bool vertex_reads = vs->desc().vertex_function_ex != nullptr;
+  // (... or of a geometry, hull or domain shader, which get them with their input: a domain shader that moves its points by a height map, under a pixel
+  // shader that reads no texture)
+  const bool vertex_reads = vs->desc().vertex_function_ex != nullptr || desc.geometry_shader || desc.hull_shader || desc.domain_shader;
   if (desc.texture_count > kMaxTextureUnits || (!fs->desc().fragment_function_ex && (textured ? desc.texture_count == 0 : desc.texture_count != 0 && !vertex_reads))) return nullptr;
   return make<SoftwarePipeline>(allocator_, desc, vs->desc().vertex_function, fs->desc().fragment_function, fs->desc().textured_fragment_function, vs->desc().vertex_function_ex,
                                 fs->desc().fragment_function_ex, fs->desc());

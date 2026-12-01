@@ -731,6 +731,7 @@ struct StreamOutputEntry {
 struct GeometryInputData {
   const ByteView* storage = nullptr;   // the views of buffers the draw can read (kFeatureStorageInDraws), as for the vertex shader
   const IStorageImages* images = nullptr;   // the storage images of the draw (kFeature2StorageImagesAllStages)
+  const ITextureSet* textures = nullptr;    // the textures bound for the draw (kFeatureTexelAccess): read at a level the shader names, as a vertex shader does
   Vec4 position[kMaxGeometryInputVertices];
   Vec4 varying[kMaxGeometryInputVertices][kMaxVaryings];
   uint32_t primitive_id = 0;   // the number of the primitive in the draw
@@ -758,6 +759,7 @@ enum class TessOutput : uint8_t { TriangleCw, TriangleCcw, Point, Line };
 struct HullInputData {
   const ByteView* storage = nullptr;
   const IStorageImages* images = nullptr;   // (kFeature2StorageImagesAllStages)
+  const ITextureSet* textures = nullptr;    // (the draw's textures, as a vertex shader has them)
   uint32_t control_points = 0;
   uint32_t primitive_id = 0;
   uint32_t view_id = 0;        // SV_ViewID (kFeature2ViewInstancing)
@@ -767,6 +769,7 @@ struct HullInputData {
 struct HullOutputData {
   const ByteView* storage = nullptr;                // (the domain shader's views of buffers: the draw's)
   const IStorageImages* images = nullptr;           // (and its storage images, kFeature2StorageImagesAllStages)
+  const ITextureSet* textures = nullptr;            // (and its textures: a displacement map is a lookup the domain shader does)
   uint32_t view_id = 0;                             // (and SV_ViewID, kFeature2ViewInstancing)
   ShaderIo control_point[kMaxPatchControlPoints];   // the output control points
   Vec4 patch[kMaxPatchRegisters];                   // the patch constant registers (the tessellation factors are in the x of theirs)

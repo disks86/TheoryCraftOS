@@ -62,17 +62,15 @@ static ID3D12PipelineState *pipeline_get(Dev *d, Ctx *c) {
   Pipeline key;
   memset(&key, 0, sizeof key);
   /* the code of each stage: the shader's, or for one with interfaces the shader specialised for the class instances bound with it */
-  Shader *const stage_shader[5] = {c->vs, c->ps, c->gs, c->hs, c->ds};
-  const BYTE *code[5] = {NULL, NULL, NULL, NULL, NULL};
-  SIZE_T code_bytes[5] = {0, 0, 0, 0, 0};
-  UINT code_id[5] = {0, 0, 0, 0, 0};
-  for (UINT k = 0; k < 5; ++k) {
-    Variant *variant;
-    if (stage_shader[k] && !shader_code(d, c, k, stage_shader[k], &code[k], &code_bytes[k], &code_id[k], &variant)) return NULL;
-  }
+  /* (and with the registers renumbered that two stages declare: the draw's slot plan, which the draw has made before it asks) */
+  const SlotPlan *plan = c->plan;
+  if (!plan) return NULL;
+  const BYTE *code[5] = {plan->code[0], plan->code[1], plan->code[2], plan->code[3], plan->code[4]};
+  SIZE_T code_bytes[5] = {plan->bytes[0], plan->bytes[1], plan->bytes[2], plan->bytes[3], plan->bytes[4]};
+  UINT code_id[5] = {plan->id[0], plan->id[1], plan->id[2], plan->id[3], plan->id[4]};
   key.vs = code_id[0];
   key.ps = code_id[1];
-  key.gs = code_id[2];
+  key.gs = code_id[2] ? code_id[2] : (c->gs ? c->gs->c.id : 0);      /* (a geometry shader that is stream output alone has no code in the plan: its capture is the pipeline's all the same) */
   key.hs = code_id[3];
   key.ds = code_id[4];
   key.layout = c->layout ? c->layout->c.id : 0;
@@ -300,18 +298,26 @@ static void tex_before_read(Dev *d, const Tex *t) { (void)d, (void)t; }
 /* What texture slot `i` of the table holds: the pixel shader's, else the first of the other stages' that has one bound (they share the kernel's units). */
 static View *slot_view(const Ctx *c, UINT i) {
   if (i >= SRV_SLOTS) return NULL;
+  /* (a draw's plan: the slot is one stage's register, and shows what is bound to that stage there) */
+  if (c->plan && !c->plan->shared && i < PLAN_REGISTERS && c->plan->tex_stage[i] != PLAN_NONE) return stage_view(c, c->plan->tex_stage[i], c->plan->tex_register[i]);
   if (c->srv[i]) return c->srv[i];
   for (UINT k = 0; k < 4; ++k) if (c->stage_srv[k][i]) return c->stage_srv[k][i];
   return NULL;
 }
 static Sampler *slot_sampler(const Ctx *c, UINT i) {
   if (i >= SAMPLER_SLOTS) return NULL;
+  if (c->plan && !c->plan->shared && i < PLAN_REGISTERS && c->plan->smp_stage[i] != PLAN_NONE) return stage_sampler_of(c, c->plan->smp_stage[i], c->plan->smp_register[i]);
   if (c->sampler[i]) return c->sampler[i];
   for (UINT k = 0; k < 4; ++k) if (c->stage_sampler[k][i]) return c->stage_sampler[k][i];
   return NULL;
 }
 /* What fills a slot with nothing bound: a white texture of the kind the shaders declare there (the kernel refuses a draw whose texture is of another kind). */
 static Tex *slot_blank(const Dev *d, const Ctx *c, UINT i) {
+  if (c->plan && !c->plan->shared && i < PLAN_REGISTERS && c->plan->tex_stage[i] != PLAN_NONE) {
+    const Shader *s = stage_shader_of(c, c->plan->tex_stage[i]);
+    const UINT kind = s ? s->tex_kind[c->plan->tex_register[i]] : 0xFF;
+    return kind >= 1 && kind <= 5 && d->blank_kind[kind] ? d->blank_kind[kind] : d->blank;
+  }
   const Shader *stages[5] = {c->ps, c->vs, c->gs, c->hs, c->ds};
   for (UINT k = 0; k < 5; ++k) {
     const UINT kind = stages[k] ? stages[k]->tex_kind[i] : 0xFF;
@@ -356,6 +362,10 @@ static void constants_record(Dev *d, Ctx *c, const Shader *const *stages, const 
 
 /* What the shaders of a draw declare t<n> as (Tex.kind, KIND_BUFFER; 0xFF: none declares it). */
 static BYTE slot_declared_kind(const Ctx *c, UINT i) {
+  if (c->plan && !c->plan->shared && i < PLAN_REGISTERS && c->plan->tex_stage[i] != PLAN_NONE) {
+    const Shader *s = stage_shader_of(c, c->plan->tex_stage[i]);
+    return s ? s->tex_kind[c->plan->tex_register[i]] : 0xFF;
+  }
   const Shader *stages[5] = {c->ps, c->vs, c->gs, c->hs, c->ds};
   for (UINT k = 0; k < 5; ++k) if (stages[k] && stages[k]->tex_kind[i] != 0xFF) return stages[k]->tex_kind[i];
   return 0xFF;
@@ -836,10 +846,13 @@ static BOOL draw_prepare(Ctx *c, BOOL indexed) {
     sources[slot] = vertex_source(d, c, slot, &strides[slot], &offsets[slot], &sizes[slot]);
     if (!sources[slot]) return FALSE;
   }
-  /* (the table of shader resources: the wide one when a stage declares one above t7) */
+  /* (which stage's register each slot of the tables shows: slots.inc) */
+  c->plan = plan_get(d, c);
+  if (!c->plan) return FALSE;
+  /* (the table of shader resources: the wide one when a stage declares one above t7, or the plan put a register there) */
   const Shader *declaring[5] = {c->vs, c->ps, c->gs, c->hs, c->ds};
-  UINT view_count = TEXTURE_SLOTS;
-  for (UINT k = 0; k < 5; ++k) if (declaring[k] && declaring[k]->wide) view_count = SRV_SLOTS;
+  UINT view_count = c->plan->wide ? SRV_SLOTS : TEXTURE_SLOTS;
+  for (UINT k = 0; k < 5; ++k) if (declaring[k] && declaring[k]->wide) view_count = SRV_SLOTS;      /* (a geometry shader of stream output alone too) */
   /* (what views drew into the textures sampled goes into them first: rtshadow.inc) */
   for (UINT i = 0; i < view_count; ++i) if (slot_view(c, i) && slot_view(c, i)->tex) tex_sync(d, slot_view(c, i)->tex);
   /* (a texture the list's draws sampled cannot become its target: the kernel keeps it bound as a texture for the whole list; a view with a target of its own is
