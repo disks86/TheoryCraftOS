@@ -28,6 +28,14 @@
 namespace graphics {
 
 ICommandBuffer* VenusDevice::create_command_buffer() {
+  VenusCommands* spare = nullptr;
+  spare_lock_.lock();
+  if (spare_commands_.count()) {
+    spare = spare_commands_[spare_commands_.count() - 1];
+    (void)spare_commands_.remove_at(spare_commands_.count() - 1);
+  }
+  spare_lock_.unlock();
+  if (spare) return spare;   // (begun and with nothing deferred: destroy_command_buffer left it as a new one is)
   void* memory = allocator_.allocate_aligned(sizeof(VenusCommands), alignof(VenusCommands));
   if (!memory) return nullptr;
   return new (memory) VenusCommands(*this, allocator_);
@@ -37,6 +45,16 @@ void VenusDevice::destroy_command_buffer(ICommandBuffer* commands) {
   if (!commands) return;
   VenusCommands* c = static_cast<VenusCommands*>(commands);
   if (c->results_pending()) settle();   // (its counts are still to come from a submit left running)
+  c->begin();                           // (nothing recorded, no results; the lists keep their room)
+  c->defer_completion(false);
+  spare_lock_.lock();
+  const bool kept = spare_commands_.count() < kSpareCommands && spare_commands_.push_back(c);
+  spare_lock_.unlock();
+  if (kept) return;
+  free_commands(c);
+}
+
+void VenusDevice::free_commands(VenusCommands* c) {
   c->~VenusCommands();
   allocator_.deallocate(c);
 }

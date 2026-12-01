@@ -208,6 +208,44 @@ int main() {
     CHECK(Counted::live == 0);
   }
 
+  // ---- List::emplace_back (built in place, across growth), clear() of plain data and of objects, growth of plain data in one copy
+  {
+    HostAllocator a;
+    struct Record {
+      uint32_t id = 7;
+      uint8_t pad[100] = {};
+    };
+    List<Record> records(a);
+    for (uint32_t i = 0; i < 1000; ++i) {
+      Record* r = records.emplace_back();
+      CHECK(r && r->id == 7 && r->pad[99] == 0);
+      if (r) r->id = i, r->pad[99] = static_cast<uint8_t>(i);
+    }
+    bool kept = records.count() == 1000;
+    for (uint32_t i = 0; i < 1000 && kept; ++i) kept = records[i].id == i && records[i].pad[99] == static_cast<uint8_t>(i);
+    CHECK(kept);
+    const uint64_t room = records.capacity();
+    records.clear();
+    CHECK(records.count() == 0 && records.capacity() == room);
+    Record* again = records.emplace_back();
+    CHECK(again && again->id == 7 && again->pad[99] == 0 && records.count() == 1);   // (a record built anew, not what the slot held)
+    {
+      struct Live {
+        Live() { ++Counted::live; }
+        Live(Live&&) { ++Counted::live; }
+        Live& operator=(Live&&) { return *this; }
+        ~Live() { --Counted::live; }
+      };
+      List<Live> objects(a);
+      for (uint32_t i = 0; i < 100; ++i) CHECK(objects.emplace_back() != nullptr);
+      CHECK(Counted::live == 100);
+      objects.clear();
+      CHECK(Counted::live == 0 && objects.count() == 0);
+      CHECK(objects.emplace_back() != nullptr && Counted::live == 1);
+    }
+    CHECK(Counted::live == 0);
+  }
+
   // ---- ByteBuffer::append_filled / append_unwritten
   {
     HostAllocator a;

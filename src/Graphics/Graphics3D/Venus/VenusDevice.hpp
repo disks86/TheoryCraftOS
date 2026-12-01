@@ -94,6 +94,7 @@ class VenusDevice final : public IGraphicsDevice {
   void destroy_pipeline(IPipeline* pipeline) override;
   ICommandBuffer* create_command_buffer() override;
   void destroy_command_buffer(ICommandBuffer* commands) override;
+  void free_commands(VenusCommands* commands);
   void interrupt_clock() override { __atomic_store_n(&clock_interrupted_, true, __ATOMIC_RELEASE); }
   bool submit(ICommandBuffer* commands) override;
   uint32_t last_submit_failure() const override;   // (the line of VenusSubmit.cpp where the last submit that failed gave up; 0: none, or the host refused it)
@@ -257,6 +258,11 @@ class VenusDevice final : public IGraphicsDevice {
   gpusched::IDeferredWork* deferred_sink_ = nullptr;   // (set_deferred_work_sink: told how long whoever settles it waited)
   List<VkBufferView> retired_views_;             // (the pending submit's buffer views)
   List<VenusPipeline*> retired_sets_;            // (the pipelines whose descriptor sets the pending submit uses)
+  // Command buffers given back (destroy_command_buffer), kept for the next create_command_buffer with the room their lists grew to: a client makes one for every flush,
+  // and a frame's worth of commands is megabytes that would be grown into again each time.
+  static constexpr uint32_t kSpareCommands = 4;
+  kernel::Mutex spare_lock_;
+  List<VenusCommands*> spare_commands_;
   VenusQueryReadback* readback_ = nullptr;       // (its queries)
   bool clock_interrupted_ = false;
   bool initialized_ = false;

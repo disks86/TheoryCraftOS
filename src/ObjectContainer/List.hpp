@@ -43,7 +43,10 @@ class List final : public IObjectContainer<T> {
 
   // Destroys the elements; the memory is kept for reuse.
   void clear() override {
-    for (uint64_t i = 0; i < size_; ++i) storage_[i].~T();
+    // (elements with nothing to destroy are not walked: a list of bytes is cleared in one step)
+    if constexpr (!__is_trivially_destructible(T)) {
+      for (uint64_t i = 0; i < size_; ++i) storage_[i].~T();
+    }
     size_ = 0;
   }
 
@@ -53,10 +56,14 @@ class List final : public IObjectContainer<T> {
     T* fresh = container_support::allocate_array<T>(allocator_, capacity);
     if (!fresh) return false;
     
-    // Move existing elements to new allocation
-    for (uint64_t i = 0; i < size_; ++i) {
-      new (&fresh[i]) T(container_support::move(storage_[i]));
-      storage_[i].~T();
+    // Move existing elements to new allocation (plain data in one copy)
+    if constexpr (__is_trivially_copyable(T)) {
+      if (size_) (void)ArrayView<T>(fresh, capacity).first(size_).copy_from(ArrayView<const T>(storage_).first(size_));
+    } else {
+      for (uint64_t i = 0; i < size_; ++i) {
+        new (&fresh[i]) T(container_support::move(storage_[i]));
+        storage_[i].~T();
+      }
     }
     
     // Deallocate old memory, but only if it's not null
@@ -88,6 +95,15 @@ class List final : public IObjectContainer<T> {
       }
     }
     return true;
+  }
+
+  // Appends a default-constructed element, built where it stays, and returns it (valid until the list grows or shrinks). nullptr if memory ran out.
+  T* emplace_back() {
+    const uint64_t grown = storage_.size() <= UINT64_MAX / 2 ? storage_.size() * 2 : UINT64_MAX;
+    if (size_ == storage_.size() && !reserve(storage_.size() ? grown : 8)) return nullptr;
+    T* made = new (&storage_[size_]) T();
+    ++size_;
+    return made;
   }
 
   // Inserts before `index` (index == count() appends), shifting later elements up.

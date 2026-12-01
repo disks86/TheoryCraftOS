@@ -37,7 +37,7 @@ constexpr uint64_t kStagingStart = 4u << 20;
 
 VenusDevice::VenusDevice(allocators::IAllocator& allocator, hardware::IGraphicsProcessingUnit& screen, MemoryAccount account, void* account_context)
     : allocator_(allocator), screen_(screen), account_(account), account_context_(account_context), pools_(allocator), samplers_(allocator), resolve_pipelines_(allocator),
-      retired_views_(allocator), retired_sets_(allocator) {}
+      retired_views_(allocator), retired_sets_(allocator), spare_commands_(allocator) {}
 
 void VenusDevice::trace(StringView what, uint32_t line, StringView message) {
   char text[200];
@@ -62,6 +62,8 @@ void VenusDevice::trace(StringView what, uint32_t line, StringView message) {
 }
 
 VenusDevice::~VenusDevice() {
+  for (VenusCommands* c : spare_commands_.view()) free_commands(c);   // (none has results pending: destroy_command_buffer settled them)
+  spare_commands_.clear();
   if (!ctx_.opened()) return;
   settle();
   drop_query_readback();
@@ -678,7 +680,7 @@ float clamp_lod(float v, float lo, float hi) { return !(v >= lo) ? lo : v > hi ?
 // The sampler of a SamplerDesc (VirglDevice's rules: integer textures point-sampled, r always clamped to the edge, no comparison - the shaders compare -, a border
 // only when an axis clamps to it, anisotropy only with linear filtering). Made once each.
 VkSampler VenusDevice::sampler_for(const SamplerDesc& d, bool integer) {
-  for (const CachedSampler& c : samplers_)
+  for (const CachedSampler& c : samplers_.view())   // (the view: a walk without a call for each element - every bound texture comes through here)
     if (c.integer == integer && same_sampler(c.desc, d)) return c.sampler;
   // (reductions need the host's samplerFilterMinmax)
   if (d.reduction != SamplerReduction::Weighted && !ctx_.caps().sampler_minmax) return nullptr;
