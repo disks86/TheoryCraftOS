@@ -126,6 +126,17 @@ class Allocation {
   void add_pending_results() { ++pending_results_; }
   // Writes of it queued behind the work that uses it (Adapter::queue_write), and the context whose queue they are in: a stream of another context that
   // uses it has them run first (Kernel::render).
+  // How many queued submissions hold it, and whose queue they are in (Adapter::queue counts, a submission's end takes away): what Adapter::allocation_in_use
+  // and sole_user answer without looking through the queues. Once two contexts' queues have held it at a time it counts as used by several until none does.
+  uint32_t queued_uses() const { return queued_uses_; }
+  const void* sole_queue() const { return queued_uses_ && !queue_mixed_ ? queue_owner_ : nullptr; }
+  void use_queued(const void* queue) {
+    if (queued_uses_++ == 0) queue_owner_ = queue, queue_mixed_ = false;
+    else if (queue_owner_ != queue) queue_mixed_ = true;
+  }
+  void use_done() {
+    if (queued_uses_ && --queued_uses_ == 0) queue_owner_ = nullptr, queue_mixed_ = false;
+  }
   uint32_t queued_writes() const { return queued_writes_; }
   const void* write_queue() const { return write_queue_; }
   void write_queued(const void* queue) { ++queued_writes_, write_queue_ = queue; }
@@ -201,6 +212,9 @@ class Allocation {
   uint32_t pending_results_ = 0;   // (the Adapter's pending query records that write it)
   uint32_t queued_writes_ = 0;
   const void* write_queue_ = nullptr;
+  uint32_t queued_uses_ = 0;
+  const void* queue_owner_ = nullptr;
+  bool queue_mixed_ = false;
   bool gpu_newer_ = false;       // the device object holds contents the backing lacks
   uint32_t lock_count_ = 0;
   uint32_t pin_count_ = 0;

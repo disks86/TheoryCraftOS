@@ -239,7 +239,10 @@ struct Submission {
   ~Submission() {
     if (kind == SubmissionKind::Write && allocations.count()) allocations[0]->write_done();
     if (kind == SubmissionKind::Descriptors && heaps.count()) heaps[0]->write_done();
+    if (queued)
+      for (SharedPointer<Allocation>& a : allocations.view()) a->use_done();
   }
+  bool queued = false;   // (in a context's queue: its allocations are counted as used by queued work - Allocation::use_queued)
   SubmissionKind kind = SubmissionKind::Render;
   // Render: a copy of the command stream (what the process wrote afterwards does not matter), the allocation list and the pipelines it binds, in the order it binds them.
   ByteBuffer commands;

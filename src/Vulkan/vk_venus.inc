@@ -102,8 +102,10 @@ static void vn_unlock(VnLock *l) { __atomic_store_n(&l->taken, 0, __ATOMIC_RELEA
 /* Waiting for the host. Its ring thread runs on a CPU of its own and answers a command in tens of microseconds, but a sleep lasts as long as the system's
  * timer makes it (in the kernel most of a millisecond for any sleep) - with a thousand calls a second that was most of the time. So for the first VN_SPIN_NS
  * the waiter only gives its CPU to whoever else wants it (a sleep of 0: a yield) and looks again; after that it sleeps, longer each time, up to a millisecond
- * (a submission still running on the host's GPU, a cold shader compile). */
-#define VN_SPIN_NS 250000ull
+ * (a long submission still running on the host's GPU, a cold shader compile). Two milliseconds: a game's submit takes the host's GPU a few hundred microseconds,
+ * and at a quarter of a millisecond the wait for one fell into the first sleep often enough to be a quarter of the kernel's Direct3D time (Heaven on Direct3D 11
+ * went from 58 to 66 frames a second with nothing else changed). */
+#define VN_SPIN_NS 2000000ull
 typedef struct VnRelax {
   uint32_t sleeps;
   bool started;

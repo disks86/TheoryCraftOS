@@ -4076,8 +4076,11 @@ NtStatus Adapter::queue(ContextObject& context, UniquePointer<Submission> submis
   if (context.lost) return status::kDeviceRemoved;
   const uint64_t bytes = submission->commands.size();
   if (!queue_room(context, bytes)) return status::kGraphicsTryAgainLater;
+  Submission* queued = submission.get();
   if (!context.queue.push_back(util::move(submission))) return status::kNoMemory;
   context.queued_bytes += bytes;
+  queued->queued = true;
+  for (SharedPointer<Allocation>& a : queued->allocations.view()) a->use_queued(&context);
   return status::kSuccess;
 }
 
@@ -4109,19 +4112,10 @@ NtStatus Adapter::queue_render(ContextObject& context, UniquePointer<Submission>
 }
 
 ContextObject* Adapter::sole_user(const Allocation& a) const {
-  ContextObject* user = nullptr;
-  for (uint64_t i = 0; i < contexts_.count(); ++i) {
-    bool uses = false;
-    for (const UniquePointer<Submission>& s : contexts_[i]->queue.view()) {
-      for (const SharedPointer<Allocation>& held : s->allocations.view())
-        if (held.get() == &a) uses = true;
-      if (uses) break;
-    }
-    if (!uses) continue;
-    if (user) return nullptr;
-    user = contexts_[i].get();
-  }
-  return user;
+  const void* queue = a.sole_queue();
+  for (uint64_t i = 0; queue && i < contexts_.count(); ++i)
+    if (contexts_[i].get() == queue) return contexts_[i].get();
+  return nullptr;
 }
 
 NtStatus Adapter::queue_write(ContextObject& context, const SharedPointer<Allocation>& a, uint64_t offset, ConstByteView bytes) {
@@ -4485,12 +4479,6 @@ bool Adapter::pump_one(bool* held, bool urgent) {
   return true;
 }
 
-bool Adapter::allocation_in_use(const Allocation& a) const {
-  for (uint64_t i = 0; i < contexts_.count(); ++i)
-    for (const UniquePointer<Submission>& s : contexts_[i]->queue.view())
-      for (const SharedPointer<Allocation>& held : s->allocations.view())
-        if (held.get() == &a) return true;
-  return false;
-}
+bool Adapter::allocation_in_use(const Allocation& a) const { return a.queued_uses() != 0; }
 
 }  // namespace dxgk
