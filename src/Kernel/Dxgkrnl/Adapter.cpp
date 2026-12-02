@@ -1925,6 +1925,7 @@ class Adapter::StreamRunner {
     NtStatus s = flush();
     if (s != status::kSuccess) return s;
     if (!mm_.read_back(*image) || !mm_.read_back(*buffer)) return status::kInvalidDeviceState;
+    bool changed = narrow != NarrowLayout::None;   // (a narrow buffer's rows are converted, not compared)
     for (uint32_t row = 0; row < rows; ++row) {
       const uint64_t image_at = level_offset + uint64_t{first_row + row} * level_row_bytes + x_bytes;
       const uint64_t buffer_at = uint64_t{boff} + uint64_t{pitch} * row;
@@ -1943,10 +1944,15 @@ class Adapter::StreamRunner {
       } else {
         if (!buffer->writable_backing().try_subview(buffer_at, row_bytes, &to) || !image->backing().try_subview(image_at, row_bytes, &from)) return status::kInvalidDeviceState;
       }
-      to.copy_from(from);
+      // (a program that writes a texture anew with what it holds already - every layer of an array at each update, say - leaves it as it is: nothing goes to the device)
+      if (direction == 0 && !changed && __builtin_memcmp(to.data(), from.data(), row_bytes) != 0) changed = true;
+      if (direction != 0 || changed) to.copy_from(from);
     }
-    if (direction == 0) {
-      mm_.note_cpu_write(*image);
+    if (direction == 0 && !changed) {
+      // (the image is what it was)
+    } else if (direction == 0) {
+      // (the rows of the level written: all the device lacks of an image whose levels and layers go to it one by one)
+      mm_.note_cpu_write_range(*image, level_offset + uint64_t{first_row} * level_row_bytes, uint64_t{rows} * level_row_bytes);
       unbind_textures_of(image);
     } else {
       mm_.note_cpu_write(*buffer);

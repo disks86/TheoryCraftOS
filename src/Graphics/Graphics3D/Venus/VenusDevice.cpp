@@ -1172,9 +1172,9 @@ bool VenusImage::bind_residency(const ImageResidency& r) {
 
 uint32_t VenusImage::level_layers(uint32_t level) const { return level_layer_count(desc_.kind, desc_.layers, level); }
 
-// Copies between the staging buffer and one level of one layer (a volume's slice); the staging buffer holds `width * height` texels of `texel` bytes (blocks for
-// a compressed image) from offset 0.
-bool VenusImage::copy(bool to_image, uint32_t level, uint32_t layer, uint32_t row_texels) {
+// Copies between the staging buffer and one level of one layer (a volume's slice) - or of `layer_count` of them from `layer` on, one after another in the
+// buffer; the staging buffer holds `width * height` texels of `texel` bytes (blocks for a compressed image) a layer, from offset 0.
+bool VenusImage::copy(bool to_image, uint32_t level, uint32_t layer, uint32_t row_texels, uint32_t layer_count) {
   const uint32_t width = mip_extent(desc_.extent.width, level), height = mip_extent(desc_.extent.height, level);
   VenusMemory* staging = device_.staging(0);
   if (!staging) return false;
@@ -1184,9 +1184,9 @@ bool VenusImage::copy(bool to_image, uint32_t level, uint32_t layer, uint32_t ro
   region.bufferImageHeight = 0;
   const bool volume = desc_.kind == TextureKind::Texture3D;
   const VkImageAspectFlags aspect = (aspect_ & VK_IMAGE_ASPECT_DEPTH_BIT) ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT) : aspect_;
-  region.imageSubresource = {aspect, level, volume ? 0u : layer, 1};
+  region.imageSubresource = {aspect, level, volume ? 0u : layer, volume ? 1u : layer_count};
   region.imageOffset = {0, 0, volume ? static_cast<int32_t>(layer) : 0};
-  region.imageExtent = {width, height, 1};
+  region.imageExtent = {width, height, volume ? layer_count : 1u};
   const TcosKernelVulkan& vk = device_.vk();
   VkImage image = image_;
   VkBuffer buffer = staging->buffer;
@@ -1208,6 +1208,15 @@ uint32_t VenusImage::stage(ArrayView<const uint32_t> pixels) {
   const uint32_t texel = is_packed32_format(desc_.format) ? bytes_per_pixel(desc_.format) : 4u;
   VenusMemory* s = device_.staging(pixels.size() * texel);
   if (!s) return 0;
+  // (32-bit texels, the usual case: the words as they are, or with red and blue exchanged - a whole image at a time, not a checked write a pixel)
+  if (ArrayView<uint32_t> words; texel == 4 && s->size / 4 >= pixels.size() && ByteView(s->map, pixels.size() * 4).try_cast<uint32_t>(&words)) {
+    if (!swap_rb_) return words.copy_from(pixels) ? texel : 0;
+    for (uint64_t i = 0; i < pixels.size(); ++i) {
+      const uint32_t p = pixels[i];
+      words[i] = (p & 0xFF00FF00u) | ((p & 0xFF) << 16) | ((p >> 16) & 0xFF);
+    }
+    return texel;
+  }
   ByteWriter out{ByteView(s->map, s->size)};
   for (const uint32_t p : pixels) {
     if (texel == 4) out.le32(swap_rb_ ? (p & 0xFF00FF00u) | ((p & 0xFF) << 16) | ((p >> 16) & 0xFF) : p);
@@ -1275,6 +1284,14 @@ bool VenusImage::write_subresource(uint32_t level, uint32_t layer, ArrayView<con
   if (!transferable(level, layer, pixels.size()) || is_wide_format(desc_.format)) return false;
   const uint32_t width = mip_extent(desc_.extent.width, level);
   return stage(pixels) != 0 && copy(true, level, layer, width);
+}
+
+bool VenusImage::write_subresources(uint32_t level, uint32_t first_layer, uint32_t count, ArrayView<const uint32_t> pixels) {
+  kernel::ScopedMutex staged(device_.staging_lock());   // (the staging buffer is the device's: one transfer at a time)
+  if (count == 0 || pixels.size() % count || first_layer >= level_layers(level) || count > level_layers(level) - first_layer) return false;
+  if (!transferable(level, first_layer, pixels.size() / count) || is_wide_format(desc_.format)) return false;
+  const uint32_t width = mip_extent(desc_.extent.width, level);
+  return stage(pixels) != 0 && copy(true, level, first_layer, width, count);
 }
 
 bool VenusImage::read_subresource(uint32_t level, uint32_t layer, ArrayView<uint32_t> out) {

@@ -188,6 +188,8 @@ class VenusDevice final : public IGraphicsDevice {
   void unlock_queue();
   static constexpr uint32_t kSubmitSlots = 4;
   uint32_t recording_slot() const { return slot_; }
+  // A number no recording had before (Replay::note_pipeline).
+  uint64_t new_note_stamp() { return __atomic_add_fetch(&note_stamps_, 1, __ATOMIC_RELAXED); }
   // The number the submit being recorded has (submits are numbered as they are submitted), and a wait for every pending submit up to number `serial`.
   uint64_t recording_serial() const { return submit_serial_ + 1; }
   void settle_through(uint64_t serial);
@@ -290,6 +292,7 @@ class VenusDevice final : public IGraphicsDevice {
   VenusMemory feedback_;                         // its first word: the number of the last submit whose commands have run (written by the GPU)
   uint32_t slot_ = 0;                            // the slot being recorded, or last recorded
   uint64_t last_submitted_ = 0;                  // the number of the last submit the host was given (under the queue's lock)
+  uint64_t note_stamps_ = 0;
   uint64_t submit_serial_ = 0, done_serial_ = 0; // the last submit's number, and the last one known to be through (read without the lock: atomic)
   gpusched::IDeferredWork* deferred_sink_ = nullptr;   // (set_deferred_work_sink: told how long whoever settles it waited)
   // Command buffers given back (destroy_command_buffer), kept for the next create_command_buffer with the room their lists grew to: a client makes one for every flush,

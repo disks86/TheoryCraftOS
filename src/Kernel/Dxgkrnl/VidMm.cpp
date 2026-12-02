@@ -1060,22 +1060,37 @@ bool VidMm::upload_compressed(Allocation& a) {
 bool VidMm::upload_packed32(Allocation& a) {
   const graphics::Format gf = static_cast<graphics::Format>(a.desc_.format);
   const uint32_t texel = pixel_bytes(a.desc_.format);
-  // (every layer of every level, a 2D image of its own: IImage::write_subresource)
+  // (every layer of every level, a 2D image of its own - but only what was written since the device last had the image: note_cpu_write_range, a program that
+  // writes one layer of an array at a time -, and the layers of a level that follow one another in one transfer: IImage::write_subresources)
+  auto lacks = [&](uint32_t level, uint32_t layer, uint64_t* offset, uint64_t* bytes) {
+    if (layer >= a.level_layers(level) || !a.subresource_range(level, layer, offset, bytes)) return false;
+    return *offset < a.stale_hi_ && *offset + *bytes > a.stale_lo_;
+  };
   for (uint32_t level = 0; level < a.desc_.mip_levels; ++level)
-    for (uint32_t layer = 0; layer < a.level_layers(level); ++layer) {
+    for (uint32_t layer = 0; layer < a.level_layers(level);) {
       uint64_t offset = 0, bytes = 0;
       if (!a.subresource_range(level, layer, &offset, &bytes)) return false;
-      ConstByteView source;
-      if (!ConstByteView(a.cpu_).try_subview(offset, bytes, &source)) return false;
-      const uint64_t count = bytes / texel;
+      if (!lacks(level, layer, &offset, &bytes)) {
+        ++layer;
+        continue;
+      }
       scratch_.clear();
-      ArrayView<uint32_t> pixels;
-      if (!scratch_.put_zeros(count * 4) || !as_words(scratch_.writable_view(), &pixels)) return false;
-      ByteReader in(source);
-      for (uint32_t& p : pixels) p = graphics::packed32_to_argb(gf, texel == 1 ? in.u8() : in.le16());
-      if (!in.ok()) return false;
-      const bool ok = a.image_->write_subresource(level, layer, ArrayView<const uint32_t>(pixels.data(), pixels.size()));
+      uint32_t count = 0;
+      for (; lacks(level, layer + count, &offset, &bytes); ++count) {
+        ConstByteView source;
+        if (!ConstByteView(a.cpu_).try_subview(offset, bytes, &source)) return false;
+        const uint64_t texels = bytes / texel, at = scratch_.size();
+        ArrayView<uint32_t> pixels;
+        if (!scratch_.put_zeros(texels * 4) || !as_words(scratch_.writable_view().subview(at, texels * 4), &pixels)) return false;
+        ByteReader in(source);
+        for (uint32_t& p : pixels) p = graphics::packed32_to_argb(gf, texel == 1 ? in.u8() : in.le16());
+        if (!in.ok()) return false;
+      }
+      ArrayView<uint32_t> all;
+      if (!as_words(scratch_.writable_view(), &all)) return false;
+      const bool ok = a.image_->write_subresources(level, layer, count, ArrayView<const uint32_t>(all.data(), all.size()));
       if (!ok && a.cpu_written_) return false;
+      layer += count;
     }
   return true;
 }
@@ -1215,8 +1230,9 @@ void VidMm::note_cpu_write(Allocation& a) {
       }
 }
 void VidMm::note_cpu_write_range(Allocation& a, uint64_t offset, uint64_t size) {
-  // (a buffer of its own: the device lacks only this part, with what it lacked already; anything else - an image, a placed or reserved allocation - as a whole)
-  const bool ranged = a.is_buffer() && !a.heap_ && !a.reserved_ && !a.is_heap();
+  // (a buffer of its own: the device lacks only this part, with what it lacked already; so does an image of a packed format, whose levels and layers go to the
+  // device one by one - upload_packed32 sends those the part reaches; anything else - another image, a placed or reserved allocation - as a whole)
+  const bool ranged = (a.is_buffer() || (a.is_image() && is_packed32(a.desc_.format))) && !a.heap_ && !a.reserved_ && !a.is_heap();
   const bool was_stale = a.device_stale_;
   const uint64_t old_lo = a.stale_lo_, old_hi = a.stale_hi_;
   note_cpu_write(a);   // (the version, overlapping placed allocations: as any write; the whole of it stale)

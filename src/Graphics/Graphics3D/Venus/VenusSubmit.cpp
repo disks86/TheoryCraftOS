@@ -448,6 +448,7 @@ class Replay {
   };
   List<MadeView> views_;
   List<VenusPipeline*> pipelines_;   // (their descriptor sets are given back after the submit)
+  uint64_t note_stamp_ = d_.new_note_stamp();   // (what a pipeline in pipelines_ is marked with: note_pipeline)
   // (queries: see QueryCategory, UserQuery and QuerySegment)
   enum Category : uint32_t { kCatOcclusion = kQueryCatOcclusion, kCatStatistics = kQueryCatStatistics, kCatStream0 = kQueryCatStream0, kCategories = kQueryCategories };
   using UserQuery = ReplayQuery;
@@ -515,9 +516,10 @@ void Replay::barrier() {
 }
 
 void Replay::note_pipeline(VenusPipeline* p) {
+  if (p->noted_by() == note_stamp_) return;   // (every draw comes here: not a search of the list)
   for (VenusPipeline* q : pipelines_)
-    if (q == p) return;
-  if (pipelines_.push_back(p)) return;
+    if (q == p) return;   // (another recording noted it in between)
+  if (pipelines_.push_back(p)) p->set_noted_by(note_stamp_);
 }
 
 VkBufferView Replay::buffer_view(VenusBuffer* b, uint64_t offset, uint64_t range, VkFormat format) {
@@ -555,6 +557,7 @@ void Replay::retire() {
   }
   views_.clear();
   pipelines_.clear();
+  note_stamp_ = d_.new_note_stamp();   // (the list is empty again: nothing is noted by this recording)
 }
 
 // The pass's attachments, cleared or kept (VirglDevice's refusals: a colour target is needed, depth is D32F, the extents agree, no gaps in the extra targets).

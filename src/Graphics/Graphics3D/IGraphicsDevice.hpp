@@ -297,6 +297,15 @@ class IImage {
     if (level == 0) return layer_count() > 1 || layer != 0 ? write_layer_pixels(layer, pixels) : write_pixels(pixels);
     return layer == 0 && layer_count() == 1 && write_mip_pixels(level, pixels);
   }
+  // `count` layers of a level from `first_layer` on, their pixels one layer after another (each what write_subresource takes): one transfer on a device that
+  // can make it one - an array whose layers are all written anew costs one, not one a layer.
+  virtual bool write_subresources(uint32_t level, uint32_t first_layer, uint32_t count, ArrayView<const uint32_t> pixels) {
+    if (count == 0 || pixels.size() % count) return false;
+    const uint64_t each = pixels.size() / count;
+    for (uint32_t i = 0; i < count; ++i)
+      if (!write_subresource(level, first_layer + i, pixels.subview(uint64_t{i} * each, each))) return false;
+    return true;
+  }
   virtual bool read_subresource(uint32_t level, uint32_t layer, ArrayView<uint32_t> out) {
     if (level == 0) return layer_count() > 1 || layer != 0 ? read_layer_pixels(layer, out) : read_pixels(out);
     return layer == 0 && layer_count() == 1 && read_mip_pixels(level, out);

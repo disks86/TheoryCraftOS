@@ -1144,6 +1144,43 @@ static void test_texture_kinds(void) {
     }
     if (volume) ID3D11Texture3D_Release(volume);
   }
+  {
+    /* An array of a two-channel format: its layers go to the device together, only those written since it last had them, and none when a layer is
+     * written again with what it holds. */
+    D3D11_TEXTURE2D_DESC desc = {2, 2, 1, 4, DXGI_FORMAT_R8G8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    ID3D11Texture2D *layers = NULL;
+    ID3D11ShaderResourceView *view = NULL;
+    if (SUCCEEDED(ID3D11Device_CreateTexture2D(g_device, &desc, NULL, &layers)) && layers &&
+        SUCCEEDED(ID3D11Device_CreateShaderResourceView(g_device, (ID3D11Resource *)layers, NULL, &view)) && view) {
+      BYTE texels[4][8];
+      for (int z = 0; z < 4; ++z) {
+        for (int i = 0; i < 4; ++i) texels[z][2 * i] = (BYTE)(40 + 50 * z), texels[z][2 * i + 1] = (BYTE)(200 - 40 * z);
+        ID3D11DeviceContext_UpdateSubresource(g_context, (ID3D11Resource *)layers, (UINT)z, NULL, texels[z], 4, 8);
+      }
+      int good = 1;
+      for (int z = 0; z < 4; ++z) {
+        const UINT32 got = draw_lookup(vs, ps_array, view, sampler, 0.5f, 0.5f, (float)z);
+        if (abs(red(got) - (40 + 50 * z)) > 1 || abs(green(got) - (200 - 40 * z)) > 1) good = 0;
+      }
+      check(good, "an array of four R8G8 layers, each written and sampled");
+      for (int i = 0; i < 4; ++i) texels[2][2 * i] = 255, texels[2][2 * i + 1] = 0;
+      ID3D11DeviceContext_UpdateSubresource(g_context, (ID3D11Resource *)layers, 2, NULL, texels[2], 4, 8);
+      good = 1;
+      for (int z = 0; z < 4; ++z) {
+        const UINT32 got = draw_lookup(vs, ps_array, view, sampler, 0.5f, 0.5f, (float)z);
+        const int r = z == 2 ? 255 : 40 + 50 * z, g = z == 2 ? 0 : 200 - 40 * z;
+        if (abs(red(got) - r) > 1 || abs(green(got) - g) > 1) good = 0;
+      }
+      check(good, "... one layer written anew: that layer changes and the others stay");
+      ID3D11DeviceContext_UpdateSubresource(g_context, (ID3D11Resource *)layers, 1, NULL, texels[1], 4, 8);      /* (what it holds) */
+      ID3D11DeviceContext_UpdateSubresource(g_context, (ID3D11Resource *)layers, 3, NULL, texels[0], 4, 8);
+      const UINT32 same = draw_lookup(vs, ps_array, view, sampler, 0.5f, 0.5f, 1.0f), moved = draw_lookup(vs, ps_array, view, sampler, 0.5f, 0.5f, 3.0f);
+      check(abs(red(same) - 90) <= 1 && abs(green(same) - 160) <= 1 && abs(red(moved) - 40) <= 1 && abs(green(moved) - 200) <= 1,
+            "... a layer written with what it holds stays, and one written beside it changes");
+    }
+    if (view) ID3D11ShaderResourceView_Release(view);
+    if (layers) ID3D11Texture2D_Release(layers);
+  }
 done:
   if (sampler) ID3D11SamplerState_Release(sampler);
   if (ps_cube) ID3D11PixelShader_Release(ps_cube);

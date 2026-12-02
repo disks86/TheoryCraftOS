@@ -25,6 +25,7 @@
 #include "Graphics/Graphics3D/Venus/VenusDevice.hpp"
 #include "ObjectContainer/Hive.hpp"
 #include "Utility/ByteBuffer.hpp"
+#include "Utility/UniquePointer.hpp"
 
 namespace graphics {
 
@@ -71,6 +72,7 @@ class VenusImage final : public IImage {
   bool read_mip_pixels(uint32_t level, ArrayView<uint32_t> out) override;
   bool write_compressed(uint32_t level, uint32_t layer, ConstByteView blocks) override;
   bool write_subresource(uint32_t level, uint32_t layer, ArrayView<const uint32_t> pixels) override;
+  bool write_subresources(uint32_t level, uint32_t first_layer, uint32_t count, ArrayView<const uint32_t> pixels) override;
   bool read_subresource(uint32_t level, uint32_t layer, ArrayView<uint32_t> out) override;
   bool write_subresource_float(uint32_t level, uint32_t layer, ArrayView<const Vec4> pixels) override;
   bool read_subresource_float(uint32_t level, uint32_t layer, ArrayView<Vec4> out) override;
@@ -100,7 +102,7 @@ class VenusImage final : public IImage {
   VkImageView storage_view(uint32_t level, uint32_t first_layer, uint32_t layer_count, VkFormat format);
   VkImageView target_view(uint32_t level, uint32_t first_layer, uint32_t layer_count);
   // Copies one level of one layer between the image and the device's staging buffer (rows of `row_texels`).
-  bool copy(bool to_image, uint32_t level, uint32_t layer, uint32_t row_texels);
+  bool copy(bool to_image, uint32_t level, uint32_t layer, uint32_t row_texels, uint32_t layer_count = 1);
 
  private:
   uint32_t stage(ArrayView<const uint32_t> pixels);
@@ -150,7 +152,7 @@ class VenusImage final : public IImage {
 // A shader module: its TGSI text (checked by the reader at creation) and what its description says; compiled to SPIR-V per pipeline variant.
 class VenusShaderModule final : public IShaderModule {
  public:
-  VenusShaderModule(allocators::IAllocator& allocator, const ShaderModuleDesc& desc) : desc_(desc), text_(allocator), program_(allocator) {}
+  VenusShaderModule(allocators::IAllocator& allocator, const ShaderModuleDesc& desc) : desc_(desc), text_(allocator), program_(allocator), compiled_(allocator) {}
   ShaderStage stage() const override { return desc_.stage; }
   bool create();
   const ShaderModuleDesc& desc() const { return desc_; }
@@ -158,12 +160,37 @@ class VenusShaderModule final : public IShaderModule {
   StringView text() const { return StringView(text_.view()); }
   // The rows of the draw's constants its text declares (declared_constant_rows; ~0u: all of them).
   uint32_t constant_rows() const { return constant_rows_; }
+  // Bit k: the text has an atomic operation on IMAGE[k] (found once, when the module is made).
+  uint32_t image_atomics() const { return image_atomics_; }
+
+  // The module compiled to SPIR-V for one set of options (`key`: every option, VenusPipeline::make's options_key). A module is a stage of many pipelines and of
+  // each of their variants, most of which compile it the same way: what was compiled is kept with the module and found again by its options.
+  struct Compiled {
+    explicit Compiled(allocators::IAllocator& a) : key(a), result(a) {}
+    ByteBuffer key;
+    tgsi::CompileResult result;
+  };
+  // (nullptr: not compiled with these options yet. What it gives stays until the module goes.)
+  const tgsi::CompileResult* compiled(ConstByteView key) const {
+    kernel::ScopedMutex hold(compiled_lock_);
+    for (const UniquePointer<Compiled>& c : compiled_.view())
+      if (c->key.view().size() == key.size() && __builtin_memcmp(c->key.view().data(), key.data(), key.size()) == 0) return &c->result;
+    return nullptr;
+  }
+  // (false without memory: `entry` stays the caller's)
+  bool keep_compiled(UniquePointer<Compiled>& entry) const {
+    kernel::ScopedMutex hold(compiled_lock_);
+    return compiled_.push_back(static_cast<UniquePointer<Compiled>&&>(entry));
+  }
 
  private:
   ShaderModuleDesc desc_;
   uint32_t constant_rows_ = ~0u;
+  uint32_t image_atomics_ = 0;
   ByteBuffer text_;
   tgsi::Program program_;
+  mutable kernel::Mutex compiled_lock_;   // (pipelines are made by the kernel's Direct3D and by the desktop's renderer, each on its own thread)
+  mutable List<UniquePointer<Compiled>> compiled_;
 };
 
 // What a pipeline variant depends on besides the pipeline itself: the value types of the bound textures and storage images (a shader's sampled types must match
@@ -200,6 +227,9 @@ class VenusPipeline final : public IPipeline {
   VenusPipeline(VenusDevice& device, const VenusShaderModule* compute) : device_(device), compute_(compute), variants_(device.allocator()), sets_(device.allocator()) {}
   ~VenusPipeline();
   bool compute() const { return compute_ != nullptr; }
+  // The recording that noted the pipeline last (Replay::note_pipeline: each draw notes its pipeline, and a recording keeps each once).
+  uint64_t noted_by() const { return noted_by_; }
+  void set_noted_by(uint64_t stamp) { noted_by_ = stamp; }
   const GraphicsPipelineDesc& desc() const { return desc_; }
   const VenusShaderModule* compute_module() const { return compute_; }
   // The vertex buffer slot binding b of the pipeline's vertex input reads, and how many bindings there are.
@@ -250,6 +280,7 @@ class VenusPipeline final : public IPipeline {
   }
 
  private:
+  uint64_t noted_by_ = 0;
   bool make(Variant& v);
   bool make_graphics(Variant& v, const VkPipelineShaderStageCreateInfo* stages, uint32_t stage_count);
   VenusDevice& device_;

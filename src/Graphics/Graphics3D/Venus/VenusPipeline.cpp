@@ -27,6 +27,31 @@ namespace graphics {
 static_assert(tgsi::CompileOptions().constant_rows == kDeviceConstantRegisters, "the TGSI translator's default constant buffer has the device's rows");
 
 // ---- shader modules -------------------------------------------------------------------------------------------------------------------------------
+namespace {
+// Bit k: the text has an atomic operation on IMAGE[k] (a line with ATOM and that register). One pass over the text.
+uint32_t image_atomics_of(StringView text) {
+  uint32_t mask = 0;
+  uint64_t start = 0;
+  while (start < text.size()) {
+    uint64_t end = start;
+    while (end < text.size() && text[end] != '\n') ++end;
+    const StringView line = text.substr(start, end - start);
+    bool atom = false;
+    for (uint64_t i = 0; i + 4 <= line.size() && !atom; ++i) atom = line.substr(i, 4) == StringView("ATOM");
+    for (uint64_t i = 0; atom && i + 6 < line.size(); ++i) {
+      if (line.substr(i, 6) != StringView("IMAGE[")) continue;
+      // (the register's number, to its bracket: "IMAGE[3]" and not "IMAGE[31]" for k = 3)
+      uint32_t k = 0, digits = 0;
+      uint64_t at = i + 6;
+      while (at < line.size() && line[at] >= '0' && line[at] <= '9' && digits < 4) k = k * 10 + static_cast<uint32_t>(line[at] - '0'), ++at, ++digits;
+      if (digits && at < line.size() && line[at] == ']' && k < tgsi::kMaxImages) mask |= 1u << k;
+    }
+    start = end + 1;
+  }
+  return mask;
+}
+static_assert(tgsi::kMaxImages <= 32, "VenusShaderModule::image_atomics_ has a bit an image");
+}  // namespace
 bool VenusShaderModule::create() {
   if (!desc_.tgsi) return false;
   constant_rows_ = declared_constant_rows(desc_.tgsi);
@@ -35,6 +60,7 @@ bool VenusShaderModule::create() {
   desc_.tgsi = nullptr;   // (the caller's text may go; ours is text_)
   // A text with marks is read per variant (the marks become numbers and formats then); any other is read now, so that a module the device cannot run is refused
   // here, as the host refuses it on virgl.
+  image_atomics_ = image_atomics_of(this->text());
   if (tgsi::has_marks(this->text())) return true;
   tgsi::ParseError error;
   if (!tgsi::parse(this->text(), &program_, &error)) {
@@ -341,31 +367,27 @@ tgsi::ValueType format_value_type(uint32_t vk_format) {
   }
 }
 
-// Whether the text has an atomic operation on IMAGE[k] (a line with ATOM and that register).
-bool has_image_atomics(StringView text, uint32_t k) {
-  char name[16] = "IMAGE[";
-  uint32_t n = 6;
-  char digits[4];
-  uint32_t d = 0;
-  do digits[d++] = static_cast<char>('0' + k % 10), k /= 10;
-  while (k && d < 4);
-  while (d) name[n++] = digits[--d];
-  name[n++] = ']';
-  const StringView reg(name, n);
-  uint64_t start = 0;
-  while (start < text.size()) {
-    uint64_t end = start;
-    while (end < text.size() && text[end] != '\n') ++end;
-    const StringView line = text.substr(start, end - start);
-    bool atom = false, uses = false;
-    for (uint64_t i = 0; i + 4 <= line.size(); ++i)
-      if (line.substr(i, 4) == StringView("ATOM")) atom = true;
-    for (uint64_t i = 0; i + reg.size() <= line.size(); ++i)
-      if (line.substr(i, reg.size()) == reg) uses = true;
-    if (atom && uses) return true;
-    start = end + 1;
+// Every option of a compile, as bytes: what a module's compiled SPIR-V is found by (VenusShaderModule::compiled). A new option belongs here too.
+bool options_key(const tgsi::CompileOptions& o, ByteBuffer* key) {
+  bool ok = true;
+  auto put = [&](uint32_t v) { ok = key->put32(v) && ok; };
+  put(o.stage_slot), put(o.constant_rows);
+  for (tgsi::ValueType t : o.sview_type) put(static_cast<uint32_t>(t));
+  for (tgsi::ValueType t : o.image_type) put(static_cast<uint32_t>(t));
+  for (tgsi::ValueType t : o.attribute_type) put(static_cast<uint32_t>(t));
+  put(o.attribute_one_w);
+  for (tgsi::ValueType t : o.color_type) put(static_cast<uint32_t>(t));
+  for (tgsi::ImageFormat f : o.image_format) put(static_cast<uint32_t>(f));
+  put(o.write_point_size), put(o.clip_distances), put(o.clip_mask), put(o.dual_source), put(o.color_targets), put(o.patch_base), put(o.patch_vertices), put(o.shared_bytes);
+  put(o.stream_output_count);
+  for (uint32_t e = 0; e < o.stream_output_count && o.stream_output; ++e) {
+    const tgsi::StreamOutputEntry& so = o.stream_output[e];
+    put(so.reg), put(so.first), put(so.count), put(so.buffer), put(so.stream), put(so.offset);
   }
-  return false;
+  for (uint32_t stride : o.stream_output_stride) put(stride);
+  put(o.swap_stream), put(o.tess_override), put(o.tess_cw), put(o.tess_points), put(o.tess_spacing), put(o.ddy_up), put(o.output_layer_any_stage), put(o.pixel_interlock);
+  put(o.system_row), put(o.view_offsets), put(o.unnormalized_units);
+  return ok;
 }
 
 // The register a stream output entry names (VirglDevice's rule: output 0 is the position as the shader wrote it, kept after the varyings for each stream).
@@ -450,7 +472,7 @@ bool VenusPipeline::make(Variant& v) {
     tgsi::ImageFormat image_formats[tgsi::kMaxImages];
     for (uint32_t k = 0; k < tgsi::kMaxImages; ++k) {
       image_formats[k] = static_cast<tgsi::ImageFormat>(v.key.image_format[s][k]);
-      if (image_formats[k] == tgsi::ImageFormat::None) image_formats[k] = has_image_atomics(m.text(), k) ? tgsi::ImageFormat::R32Uint : tgsi::ImageFormat::R32G32B32A32Float;
+      if (image_formats[k] == tgsi::ImageFormat::None) image_formats[k] = (m.image_atomics() >> k & 1) ? tgsi::ImageFormat::R32Uint : tgsi::ImageFormat::R32G32B32A32Float;
       o.image_format[k] = image_formats[k];
       o.image_type[k] = tgsi::ValueType::Float;
     }
@@ -497,29 +519,44 @@ bool VenusPipeline::make(Variant& v) {
     o.ddy_up = m.desc().tgsi_gl;
     o.pixel_interlock = m.desc().rasterizer_ordered;   // (a module with rasterizer ordered views: the device has the interlock, or it offers no kFeature3RasterizerOrderedViews)
     o.unnormalized_units = v.key.unnormalized;
-    // The program: the module's, or (marks) its text read with the bound views' numbers.
-    tgsi::Program marked(device_.allocator());
-    const tgsi::Program* program = &m.program();
-    if (tgsi::has_marks(m.text())) {
-      tgsi::MarkValues mv;
-      for (uint32_t k = 0; k < tgsi::kMarkImages; ++k) mv.image_format[k] = image_formats[k];
-      for (uint32_t k = 0; k < tgsi::kMarkImages; ++k) mv.image_count[k] = 0x7FFFFFFF;   // (Vulkan's buffer views are exact: the shader's own bounds stay out of the way)
-      for (uint32_t k = 0; k < tgsi::kMarkTexelViews; ++k) mv.texel_count[k] = 0x7FFFFFFF;
-      ByteBuffer text(device_.allocator());
-      tgsi::ParseError pe;
-      if (!tgsi::substitute_marks(m.text(), mv, &text) || !tgsi::parse(StringView(text.view()), &marked, &pe)) {
-        VenusDevice::trace("TGSI with marks refused", pe.line, pe.message.view());
+    // Compiled with these options before (for another pipeline, or another variant of this one): that SPIR-V again.
+    ByteBuffer key(device_.allocator());
+    const bool keyed = options_key(o, &key);
+    const tgsi::CompileResult* found = keyed ? m.compiled(key.view()) : nullptr;
+    UniquePointer<VenusShaderModule::Compiled> fresh;
+    if (!found) {
+      // The program: the module's, or (marks) its text read with the bound views' numbers.
+      tgsi::Program marked(device_.allocator());
+      const tgsi::Program* program = &m.program();
+      if (tgsi::has_marks(m.text())) {
+        tgsi::MarkValues mv;
+        for (uint32_t k = 0; k < tgsi::kMarkImages; ++k) mv.image_format[k] = image_formats[k];
+        for (uint32_t k = 0; k < tgsi::kMarkImages; ++k) mv.image_count[k] = 0x7FFFFFFF;   // (Vulkan's buffer views are exact: the shader's own bounds stay out of the way)
+        for (uint32_t k = 0; k < tgsi::kMarkTexelViews; ++k) mv.texel_count[k] = 0x7FFFFFFF;
+        ByteBuffer text(device_.allocator());
+        tgsi::ParseError pe;
+        if (!tgsi::substitute_marks(m.text(), mv, &text) || !tgsi::parse(StringView(text.view()), &marked, &pe)) {
+          VenusDevice::trace("TGSI with marks refused", pe.line, pe.message.view());
+          ok = false;
+          break;
+        }
+        program = &marked;
+      }
+      fresh = UniquePointer<VenusShaderModule::Compiled>::make(device_.allocator(), device_.allocator());
+      if (!fresh) {
         ok = false;
         break;
       }
-      program = &marked;
+      if (!tgsi::compile_spirv(*program, o, &fresh->result)) {
+        VenusDevice::trace("TGSI not compiled", fresh->result.line, fresh->result.error.view());
+        ok = false;
+        break;
+      }
+      found = &fresh->result;
+      // (kept with the module; without the memory for that it is this variant's alone)
+      if (keyed && fresh->key.append(key.view())) (void)m.keep_compiled(fresh);
     }
-    tgsi::CompileResult r(device_.allocator());
-    if (!tgsi::compile_spirv(*program, o, &r)) {
-      VenusDevice::trace("TGSI not compiled", r.line, r.error.view());
-      ok = false;
-      break;
-    }
+    const tgsi::CompileResult& r = *found;
     v.unit_mask |= r.sview_mask & 0xFFFFu, v.sampler_mask |= r.sampler_mask & 0xFFFFu;
     v.texel_mask[s] = r.sview_mask >> tgsi::kMaxUnits;
     v.storage_mask[s] = r.storage_mask, v.image_mask[s] = r.image_mask;
