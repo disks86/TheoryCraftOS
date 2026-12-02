@@ -37,7 +37,7 @@ constexpr uint64_t kStagingStart = 4u << 20;
 
 VenusDevice::VenusDevice(allocators::IAllocator& allocator, hardware::IGraphicsProcessingUnit& screen, MemoryAccount account, void* account_context)
     : allocator_(allocator), screen_(screen), account_(account), account_context_(account_context), pools_(allocator), samplers_(allocator), resolve_pipelines_(allocator),
-      slots_{Slot(allocator), Slot(allocator)}, spare_commands_(allocator) {}
+      slots_{Slot(allocator), Slot(allocator), Slot(allocator), Slot(allocator)}, spare_commands_(allocator) {}
 
 void VenusDevice::trace(StringView what, uint32_t line, StringView message) {
   char text[200];
@@ -83,6 +83,7 @@ VenusDevice::~VenusDevice() {
     free_memory(&slot.constants);
     if (slot.fence) vk().DestroyFence(device(), slot.fence, nullptr);
   }
+  free_memory(&feedback_);
   free_memory(&so_counters_);
   free_memory(&staging_);
   free_memory(&present_staging_);
@@ -112,7 +113,9 @@ bool VenusDevice::initialize() {
     if (made && vk().CreateFence(device(), &fci, nullptr, &slot.fence) != VK_SUCCESS) slot.fence = nullptr, made = false;
     made = made && make_memory(kConstantRingBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &slot.constants);
   }
+  made = made && make_memory(4096, 0, &feedback_);
   if (!made || !staging(kStagingStart)) {
+    free_memory(&feedback_);
     for (Slot& slot : slots_) {
       if (slot.fence) vk().DestroyFence(device(), slot.fence, nullptr);
       slot.fence = nullptr;
@@ -321,16 +324,28 @@ void VenusDevice::unlock_queue() { queue_lock_.unlock(); }
 
 // A submit left running (finish_main's leave_running) waited for, its command buffer reset, and what it used let go of. A wait that fails (the host lost the
 // device, or 20 s passed) leaves nothing pending all the same: the device is lost then, and whatever comes next fails on its own.
-void VenusDevice::settle_slot_locked(uint32_t index) {
+void VenusDevice::settle_slot_locked(uint32_t index, bool through) {
   Slot& slot = slots_[index];
   if (!slot.pending) return;
   slot.pending = false;
-  // (the wait is the time of the client whose submit it is, whoever waits: docs/GpuScheduling.md)
-  const uint64_t before = gpusched::clock_ns();
-  const bool waited = wait_fence(slot.fence);
-  const uint64_t after = gpusched::clock_ns();
-  gpusched::IDeferredWork* sink = __atomic_load_n(&deferred_sink_, __ATOMIC_ACQUIRE);
-  if (sink) sink->waited_for(slot.client, after > before ? after - before : 0);
+  bool waited = true;
+  // (a submit with a later one behind it: the word says when the queue is past it, within the time the host's GPU takes - looked at for as long as a wait
+  // for the host only yields (vk_venus.inc's VN_SPIN_NS), a question about its fence being a round trip that takes that long by itself)
+  if (!through && !completed(slot.serial) && slot.serial < last_submitted_) {
+    const uint64_t start = gpusched::clock_ns();
+    do kernel::yield();
+    while (!completed(slot.serial) && gpusched::clock_ns() - start < 2000000);
+  }
+  if (through || completed(slot.serial)) {
+    vk().ResetFences(device(), 1, &slot.fence);   // (signalled, or about to be: the queue is past the submit - not waited for, and no question asked)
+  } else {
+    // (the wait is the time of the client whose submit it is, whoever waits: docs/GpuScheduling.md)
+    const uint64_t before = gpusched::clock_ns();
+    waited = wait_fence(slot.fence);
+    const uint64_t after = gpusched::clock_ns();
+    gpusched::IDeferredWork* sink = __atomic_load_n(&deferred_sink_, __ATOMIC_ACQUIRE);
+    if (sink) sink->waited_for(slot.client, after > before ? after - before : 0);
+  }
   finish_readback_locked(index, waited);
   vk().ResetCommandBuffer(slot.cb, 0);
   for (VkBufferView v : slot.retired_views) vk().DestroyBufferView(device(), v, nullptr);
@@ -340,19 +355,53 @@ void VenusDevice::settle_slot_locked(uint32_t index) {
   if (slot.serial > done_serial_) __atomic_store_n(&done_serial_, slot.serial, __ATOMIC_RELEASE);
 }
 
+// The first word of the feedback memory. (The memory is a mapping of whole pages, so the word is aligned; the host's GPU writes it while this reads - one
+// aligned 32-bit load, which sees the old number or the new one.)
+uint32_t VenusDevice::feedback_word() const {
+  return feedback_.map ? __atomic_load_n(reinterpret_cast<const uint32_t*>(feedback_.map), __ATOMIC_ACQUIRE) : 0;
+}
+
 void VenusDevice::settle_locked() {
-  // (the older first: a submit is through when those before it are)
-  const uint32_t older = slots_[0].serial <= slots_[1].serial ? 0 : 1;
-  settle_slot_locked(older);
-  settle_slot_locked(older ^ 1);
+  // (the oldest first: a submit is through when those before it are; the newest is the one waited for, the others are through with it)
+  for (;;) {
+    uint32_t oldest = kSubmitSlots, pending = 0;
+    for (uint32_t i = 0; i < kSubmitSlots; ++i) {
+      if (!slots_[i].pending) continue;
+      ++pending;
+      if (oldest == kSubmitSlots || slots_[i].serial < slots_[oldest].serial) oldest = i;
+    }
+    if (oldest == kSubmitSlots) return;
+    if (pending > 1 && !completed(slots_[oldest].serial)) {
+      // (one wait, for the newest, instead of one for each)
+      uint32_t newest = oldest;
+      for (uint32_t i = 0; i < kSubmitSlots; ++i)
+        if (slots_[i].pending && slots_[i].serial > slots_[newest].serial) newest = i;
+      const uint64_t last = slots_[newest].serial;
+      settle_slot_locked(newest);
+      for (;;) {   // (the rest, oldest first)
+        uint32_t next = kSubmitSlots;
+        for (uint32_t i = 0; i < kSubmitSlots; ++i)
+          if (slots_[i].pending && (next == kSubmitSlots || slots_[i].serial < slots_[next].serial)) next = i;
+        if (next == kSubmitSlots) break;
+        settle_slot_locked(next, slots_[next].serial < last);
+      }
+      return;
+    }
+    settle_slot_locked(oldest);
+  }
 }
 
 void VenusDevice::settle_through(uint64_t serial) {
   if (serial <= __atomic_load_n(&done_serial_, __ATOMIC_ACQUIRE)) return;
+  if (executed(serial)) return;   // (its commands have run: what it wrote is there to read, though its slot is not let go of yet)
   queue_lock_.lock();
-  const uint32_t older = slots_[0].serial <= slots_[1].serial ? 0 : 1;
-  if (slots_[older].serial <= serial) settle_slot_locked(older);
-  if (slots_[older ^ 1].serial <= serial) settle_slot_locked(older ^ 1);
+  for (;;) {
+    uint32_t oldest = kSubmitSlots;
+    for (uint32_t i = 0; i < kSubmitSlots; ++i)
+      if (slots_[i].pending && slots_[i].serial <= serial && (oldest == kSubmitSlots || slots_[i].serial < slots_[oldest].serial)) oldest = i;
+    if (oldest == kSubmitSlots) break;
+    settle_slot_locked(oldest);
+  }
   queue_lock_.unlock();
 }
 

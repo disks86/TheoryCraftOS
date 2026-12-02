@@ -39,6 +39,7 @@
 #include "Kernel/Dxgkrnl/HandleTable.hpp"
 #include "Kernel/Dxgkrnl/SchedulerLock.hpp"
 #include "Kernel/Sync.hpp"
+#include "ObjectContainer/Dictionary.hpp"
 #include "ObjectContainer/Queue.hpp"
 
 namespace dxgk {
@@ -408,6 +409,18 @@ class Kernel {
   // entry goes in, so a caller's own entry is always seen by its next call; `deferring_` is how many threads are between reading the signal and having told it.
   kernel::Mutex inbox_lock_;
   Queue<UniquePointer<Deferred>> inbox_;
+  // The synchronization objects by process and handle, for query_sync: a program asks how far a fence is several times a frame, and the answer is one word
+  // that needs none of what the kernel's lock guards - behind that lock the question waited for whatever the worker was running. Kept in step with the
+  // processes' handle tables under the kernel's lock (remember_sync, forget_sync); looked up under a short lock of its own.
+  kernel::Mutex sync_values_lock_;
+  Dictionary<uint64_t, SharedPointer<SyncObject>> sync_values_;
+  static bool sync_key(ProcessId pid, Handle sync, uint64_t* key) {
+    if (pid >> 32) return false;   // (no such process ids here; one would simply take the lock)
+    *key = (pid << 32) | sync;
+    return true;
+  }
+  void remember_sync(ProcessId pid, Handle sync, const SharedPointer<SyncObject>& object);
+  void forget_sync(ProcessId pid, Handle sync);
   uint32_t inbox_count_ = 0, deferring_ = 0;
   uint64_t inbox_bytes_ = 0;
 };

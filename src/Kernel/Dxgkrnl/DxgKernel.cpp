@@ -169,7 +169,7 @@ class Kernel::Entry {
   Kernel& kernel_;
 };
 
-Kernel::Kernel(allocators::IAllocator& allocator) : allocator_(allocator), lock_(allocator), adapters_(allocator), tokens_(allocator), processes_(allocator), inbox_(allocator) {}
+Kernel::Kernel(allocators::IAllocator& allocator) : allocator_(allocator), lock_(allocator), adapters_(allocator), tokens_(allocator), processes_(allocator), inbox_(allocator), sync_values_(allocator) {}
 
 bool Kernel::defer(UniquePointer<Deferred>& entry) {
   // (counted before the signal is read: set_work_signal(nullptr) waits for the threads in here, so none tells a signal that is gone, and none hands over
@@ -533,7 +533,10 @@ void Kernel::destroy_device_locked(Process& p, Handle device) {
     }
   doomed.clear();
   if (handles_of_device(p.syncs, device, doomed))
-    for (Handle h : doomed.view()) p.syncs.remove(h);
+    for (Handle h : doomed.view()) {
+      forget_sync(p.pid, h);
+      p.syncs.remove(h);
+    }
   p.devices.remove(device);
 }
 
@@ -978,10 +981,8 @@ class ExportedSync {
   SharedPointer<SyncObject> sync_;
 };
 
-uint64_t exported_sync_value(ExportedSync& exported) {
-  Kernel::Entry g(exported.kernel_);
-  return exported.sync_->value();
-}
+// (without the kernel's lock: one word of an object the export keeps alive - the desktop asks for every picture it shows)
+uint64_t exported_sync_value(ExportedSync& exported) { return exported.sync_->value(); }
 
 void signal_exported_sync(ExportedSync& exported, uint64_t point) {
   Kernel& k = exported.kernel_;
@@ -1017,6 +1018,7 @@ NtStatus Kernel::import_sync(ProcessId pid, Handle device, const ExportedSync& e
   rec->sync = exported.sync_;
   rec->device = device;
   *sync = p->syncs.insert(rec);
+  if (*sync) remember_sync(pid, *sync, rec->sync);
   return *sync ? status::kSuccess : status::kInsufficientResources;
 }
 
@@ -1269,16 +1271,50 @@ NtStatus Kernel::create_sync(ProcessId pid, Handle device, SyncType type, uint64
   if (!rec->sync) return status::kNoMemory;
   rec->device = device;
   *sync = p->syncs.insert(rec);
+  if (*sync) remember_sync(pid, *sync, rec->sync);
   return *sync ? status::kSuccess : status::kInsufficientResources;
 }
 
 NtStatus Kernel::destroy_sync(ProcessId pid, Handle sync) {
   Entry g(*this);
   Process* p = find_process(pid);
-  return p && p->syncs.remove(sync) ? status::kSuccess : status::kInvalidHandle;
+  if (!p || !p->syncs.raw(sync)) return status::kInvalidHandle;
+  forget_sync(pid, sync);
+  return p->syncs.remove(sync) ? status::kSuccess : status::kInvalidHandle;
+}
+
+// (with the kernel's lock held; an object that cannot be remembered - no memory - is found the slow way, under the lock)
+void Kernel::remember_sync(ProcessId pid, Handle sync, const SharedPointer<SyncObject>& object) {
+  uint64_t key = 0;
+  if (!sync_key(pid, sync, &key)) return;
+  kernel::ScopedMutex m(sync_values_lock_);
+  (void)sync_values_.put(key, object);
+}
+
+void Kernel::forget_sync(ProcessId pid, Handle sync) {
+  uint64_t key = 0;
+  if (!sync_key(pid, sync, &key)) return;
+  SharedPointer<SyncObject> last;   // (let go of after the short lock)
+  kernel::ScopedMutex m(sync_values_lock_);
+  if (const SharedPointer<SyncObject>* found = sync_values_.find(key)) last = *found;
+  sync_values_.remove(key);
 }
 
 NtStatus Kernel::query_sync(ProcessId pid, Handle sync, uint64_t* value) {
+  // (without the kernel's lock when the object is known by its handle: the value is one word, and a signal handed over but not yet applied has not
+  // raised it either way)
+  uint64_t key = 0;
+  if (sync_key(pid, sync, &key)) {
+    SharedPointer<SyncObject> object;
+    {
+      kernel::ScopedMutex m(sync_values_lock_);
+      if (const SharedPointer<SyncObject>* found = sync_values_.find(key)) object = *found;
+    }
+    if (object) {
+      *value = object->value();
+      return status::kSuccess;
+    }
+  }
   Entry g(*this);
   Process* p = find_process(pid);
   SyncRec* rec = p ? p->syncs.raw(sync) : nullptr;

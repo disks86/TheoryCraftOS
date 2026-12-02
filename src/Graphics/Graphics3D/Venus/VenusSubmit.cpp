@@ -1848,13 +1848,22 @@ bool Replay::run() {
 
 }  // namespace
 
-// The submit's command buffer, begun (the queue's lock held until finish_main): the slot of the last submit when that is through, else the other slot, once
-// the submit that had it is through - the one before the last, which the host has had the whole of the last one's recording for.
+// The submit's command buffer, begun (the queue's lock held until finish_main): the slot of the last submit when that is through, else a free slot, else
+// the slot of the oldest pending submit once that is through - which the kernel mostly knows without asking (VenusDevice::completed).
 VkCommandBuffer VenusDevice::begin_main() {
   queue_lock_.lock();
   if (slots_[slot_].pending) {
-    slot_ ^= 1;
-    settle_slot_locked(slot_);
+    // (a free slot, else the oldest pending submit's, which the host has had the recording of the ones after it for)
+    uint32_t take = kSubmitSlots;
+    for (uint32_t i = 0; i < kSubmitSlots && take == kSubmitSlots; ++i)
+      if (!slots_[i].pending) take = i;
+    if (take == kSubmitSlots) {
+      take = 0;
+      for (uint32_t i = 1; i < kSubmitSlots; ++i)
+        if (slots_[i].serial < slots_[take].serial) take = i;
+      settle_slot_locked(take);
+    }
+    slot_ = take;
   }
   const VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
   if (vk().BeginCommandBuffer(slots_[slot_].cb, &bi) != VK_SUCCESS) {
@@ -1872,6 +1881,8 @@ bool VenusDevice::finish_main(VkCommandBuffer cb, bool leave_running) {
   mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT;
   VkDependencyInfo di = vk_struct<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
   di.memoryBarrierCount = 1, di.pMemoryBarriers = &mb;
+  // (the submit's last command writes its number where the kernel reads it without asking: VenusDevice::executed)
+  vk().CmdFillBuffer(cb, feedback_.buffer, 0, 4, static_cast<uint32_t>(submit_serial_ + 1));
   vk().CmdPipelineBarrier2(cb, &di);
   bool ok = vk().EndCommandBuffer(cb) == VK_SUCCESS;
   ++submit_serial_;   // (its number, submitted or not: what the replay marked its buffers with)
@@ -1879,6 +1890,7 @@ bool VenusDevice::finish_main(VkCommandBuffer cb, bool leave_running) {
     VkSubmitInfo si = vk_struct<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
     si.commandBufferCount = 1, si.pCommandBuffers = &cb;
     ok = vk().QueueSubmit(ctx_.queue(), 1, &si, slot.fence) == VK_SUCCESS;
+    if (ok) last_submitted_ = submit_serial_;
     if (ok && leave_running) {
       // (the GPU goes on with it while the caller records the next, and the one after that waits for it - begin_main -, as do the memory of the buffers it
       // uses, image transfers, the destroys and a count asked of its command buffer; it is reset then)
@@ -1890,7 +1902,14 @@ bool VenusDevice::finish_main(VkCommandBuffer cb, bool leave_running) {
     }
     ok = ok && wait_fence(slot.fence);
   }
-  settle_slot_locked(slot_ ^ 1);   // (the one before it is through too: its fence is signalled)
+  // (the ones before it are through too when its fence is signalled; else each is waited for)
+  for (;;) {
+    uint32_t oldest = kSubmitSlots;
+    for (uint32_t i = 0; i < kSubmitSlots; ++i)
+      if (slots_[i].pending && (oldest == kSubmitSlots || slots_[i].serial < slots_[oldest].serial)) oldest = i;
+    if (oldest == kSubmitSlots) break;
+    settle_slot_locked(oldest, ok);
+  }
   if (leave_running) finish_readback_locked(slot_, false);   // (not submitted: no counts)
   vk().ResetCommandBuffer(cb, 0);
   __atomic_store_n(&done_serial_, submit_serial_, __ATOMIC_RELEASE);

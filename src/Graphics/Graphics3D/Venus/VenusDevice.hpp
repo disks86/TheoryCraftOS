@@ -174,10 +174,10 @@ class VenusDevice final : public IGraphicsDevice {
   // submit's command buffer: begun (the queue's lock taken), and submitted, waited for and reset (the lock let go). Also used to split a long submit. With
   // `leave_running` the submit is not waited for: it stays pending in its slot.
   //
-  // Two submits may be pending at a time (kSubmitSlots). A slot is what a submit has for itself while the GPU may still be using it: its command buffer and
+  // Four submits may be pending at a time (kSubmitSlots). A slot is what a submit has for itself while the GPU may still be using it: its command buffer and
   // fence, its ring of constant blocks, its query pools and the counts read from them afterwards, the buffer views it made, and the descriptor sets it wrote
-  // (a pipeline's sets are marked with the slot that uses them). begin_main takes the slot that is free - waiting only for the older of two pending submits -
-  // so the next submit is recorded while the one before runs on the host. Everything else that takes the queue (lock_queue: image transfers, destroys, a
+  // (a pipeline's sets are marked with the slot that uses them). begin_main takes the slot that is free - waiting only for the oldest of the pending submits -
+  // so the next submit is recorded while the ones before run on the host. Everything else that takes the queue (lock_queue: image transfers, destroys, a
   // count asked of a command buffer) still waits for all that is pending first; a buffer's memory waits for the last submit that uses the buffer alone
   // (settle_through: VenusBuffer::map).
   VkCommandBuffer begin_main();
@@ -186,7 +186,7 @@ class VenusDevice final : public IGraphicsDevice {
   void set_deferred_work_sink(gpusched::IDeferredWork* sink) override { __atomic_store_n(&deferred_sink_, sink, __ATOMIC_RELEASE); }
   bool lock_queue();
   void unlock_queue();
-  static constexpr uint32_t kSubmitSlots = 2;
+  static constexpr uint32_t kSubmitSlots = 4;
   uint32_t recording_slot() const { return slot_; }
   // The number the submit being recorded has (submits are numbered as they are submitted), and a wait for every pending submit up to number `serial`.
   uint64_t recording_serial() const { return submit_serial_ + 1; }
@@ -214,8 +214,17 @@ class VenusDevice final : public IGraphicsDevice {
   bool begin_once();
   bool end_once();
   bool wait_fence(VkFence fence);
-  void settle_locked();              // (every pending submit, the older first)
-  void settle_slot_locked(uint32_t slot);
+  void settle_locked();              // (every pending submit, the oldest first)
+  void settle_slot_locked(uint32_t slot, bool through = false);   // (`through`: a later submit's fence was waited for, so this one needs no wait)
+  // Which submits the host's GPU is through with, without asking the host. A question about a fence is a round trip through the host's ring, and a game's
+  // few thousand submits a second each cost one. So every submit ends by writing its number into a word of memory the host and the kernel share
+  // (feedback_, as Mesa's Venus driver does for its fences), and the kernel reads the word. `executed`: the submit's commands have run - what they wrote can
+  // be read. `completed`: the submit AFTER it has run its commands, so the queue is done with this one for certain - its command buffer and fence may be
+  // reset and what it used let go of (a command buffer whose last command has run may still be pending for a moment, and a fence reset before the host
+  // signals it would read signalled at its next use). A device that is lost never writes the word: the waits fall back to the fence, which times out.
+  bool executed(uint64_t serial) const { return static_cast<int32_t>(feedback_word() - static_cast<uint32_t>(serial)) >= 0; }
+  bool completed(uint64_t serial) const { return executed(serial + 1); }
+  uint32_t feedback_word() const;
   // The counts of a submit left running into its command buffer (`counted`: it ran - else it has none), after the wait; the pools are not reset before.
   void finish_readback_locked(uint32_t slot, bool counted);
   void drop_query_readback();
@@ -278,7 +287,9 @@ class VenusDevice final : public IGraphicsDevice {
     VenusQueryReadback* readback = nullptr;      // (its queries)
   };
   Slot slots_[kSubmitSlots];                     // (under the queue's lock)
+  VenusMemory feedback_;                         // its first word: the number of the last submit whose commands have run (written by the GPU)
   uint32_t slot_ = 0;                            // the slot being recorded, or last recorded
+  uint64_t last_submitted_ = 0;                  // the number of the last submit the host was given (under the queue's lock)
   uint64_t submit_serial_ = 0, done_serial_ = 0; // the last submit's number, and the last one known to be through (read without the lock: atomic)
   gpusched::IDeferredWork* deferred_sink_ = nullptr;   // (set_deferred_work_sink: told how long whoever settles it waited)
   // Command buffers given back (destroy_command_buffer), kept for the next create_command_buffer with the room their lists grew to: a client makes one for every flush,

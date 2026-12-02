@@ -39,22 +39,24 @@ class SyncObject {
   SyncObject(SyncType type, uint64_t initial, uint64_t limit) : type_(type), value_(initial), limit_(limit) {}
   SyncType type() const { return type_; }
   // A fence: the value reached so far. A semaphore: the signals not yet consumed.
-  uint64_t value() const { return value_; }
+  // (read without the kernel's lock too - a program asking how far its fence is, the desktop asking about a picture's: Kernel::query_sync - so the value
+  // is loaded and stored whole; it changes only under the lock)
+  uint64_t value() const { return __atomic_load_n(&value_, __ATOMIC_ACQUIRE); }
   // Whether a wait for `target` is satisfied now (a fence reached it; a semaphore has a signal to take).
-  bool satisfied(uint64_t target) const { return type_ == SyncType::Fence ? value_ >= target : value_ > 0; }
+  bool satisfied(uint64_t target) const { return type_ == SyncType::Fence ? value() >= target : value() > 0; }
   // A wait that is satisfied takes what it waits for (nothing for a fence, one signal of a semaphore).
   void consume() {
-    if (type_ == SyncType::Semaphore && value_) --value_;
+    if (type_ == SyncType::Semaphore && value_) __atomic_store_n(&value_, value_ - 1, __ATOMIC_RELEASE);
   }
   // Raises a fence to `value` (not below its current value) or adds one signal to a semaphore (not past its limit). False if that is not allowed.
   bool signal(uint64_t value) {
     if (type_ == SyncType::Fence) {
       if (value < value_) return false;
-      value_ = value;
+      __atomic_store_n(&value_, value, __ATOMIC_RELEASE);
       return true;
     }
     if (value_ >= limit_) return false;
-    ++value_;
+    __atomic_store_n(&value_, value_ + 1, __ATOMIC_RELEASE);
     return true;
   }
 

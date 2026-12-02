@@ -859,6 +859,58 @@ gpusched::ClientStatistics client_of(Env& e, ProcessId pid, uint32_t* clients = 
   return gpusched::ClientStatistics{};
 }
 
+// A fence's value is read without the kernel's lock (Kernel::query_sync finds the object by process and handle under a short lock of its own). A thread asks
+// about a fence that stays and about handles that come and go while another makes fences, signals them and destroys them: the fence that stays never goes
+// back, a handle either names a fence with a value the maker gave it or is refused, and a handle destroyed - by itself or with its device - is refused.
+void test_query_sync_unlocked() {
+  Env e;
+  Handle stays = 0;
+  CHECK(e.kernel.create_sync(kPid, e.dev, SyncType::Fence, 0, 0, &stays) == status::kSuccess);
+  std::atomic<bool> stop{false};
+  std::atomic<uint32_t> wrong{0}, asked{0};
+  std::atomic<Handle> comes_and_goes{0};
+  std::thread reader([&] {
+    uint64_t last = 0;
+    while (!stop.load(std::memory_order_acquire)) {
+      uint64_t value = 0;
+      if (e.kernel.query_sync(kPid, stays, &value) != status::kSuccess || value < last) wrong.fetch_add(1);
+      last = value;
+      const Handle h = comes_and_goes.load(std::memory_order_acquire);
+      if (h) {
+        const NtStatus st = e.kernel.query_sync(kPid, h, &value);
+        // (the handle may be gone by now, or name the next fence made: 100 before its signal, 101 after)
+        if (st != status::kInvalidHandle && !(st == status::kSuccess && (value == 100 || value == 101))) wrong.fetch_add(1);
+      }
+      asked.fetch_add(1, std::memory_order_release);
+    }
+  });
+  const uint32_t kRounds = 2000;
+  for (uint32_t round = 1; round <= kRounds; ++round) {
+    const uint64_t to = round;
+    CHECK(e.kernel.signal_sync_cpu(kPid, ArrayView<const Handle>(&stays, 1), ArrayView<const uint64_t>(&to, 1)) == status::kSuccess);
+    Handle h = 0;
+    CHECK(e.kernel.create_sync(kPid, e.dev, SyncType::Fence, 100, 0, &h) == status::kSuccess);
+    comes_and_goes.store(h, std::memory_order_release);
+    const uint64_t next = 101;
+    CHECK(e.kernel.signal_sync_cpu(kPid, ArrayView<const Handle>(&h, 1), ArrayView<const uint64_t>(&next, 1)) == status::kSuccess);
+    uint64_t value = 0;
+    CHECK(e.kernel.query_sync(kPid, h, &value) == status::kSuccess && value == 101);
+    CHECK(e.kernel.destroy_sync(kPid, h) == status::kSuccess);
+    CHECK(e.kernel.query_sync(kPid, h, &value) == status::kInvalidHandle);
+    CHECK(e.kernel.destroy_sync(kPid, h) == status::kInvalidHandle);
+  }
+  while (asked.load(std::memory_order_acquire) < 100) std::this_thread::yield();
+  stop.store(true, std::memory_order_release);
+  reader.join();
+  uint64_t value = 0;
+  CHECK(e.kernel.query_sync(kPid, stays, &value) == status::kSuccess && value == kRounds);
+  CHECK(e.kernel.query_sync(kPid + 1000, stays, &value) == status::kInvalidHandle);   // (another process's handle of the same number)
+  CHECK(wrong.load() == 0);
+  // (a fence goes with its device, and so does what query_sync knows of it)
+  CHECK(e.kernel.destroy_device(kPid, e.dev) == status::kSuccess);
+  CHECK(e.kernel.query_sync(kPid, stays, &value) == status::kInvalidHandle);
+}
+
 // With a work signal a render and a write_buffers are handed over without the kernel's lock (Kernel::set_work_signal) and applied, in order, by whoever takes
 // the lock next. Three programs, a thread each, write a buffer and clear a target round after round while a worker runs the queues and a fourth thread keeps
 // taking the lock: every read sees the last thing its program handed over, nothing is refused, nothing is lost. Then what cannot be reported any more (a
@@ -13471,6 +13523,7 @@ int main() {
   test_index_range_cache();
   test_work_signal();
   test_handed_over();
+  test_query_sync_unlocked();
   test_gpu_scheduling();
   test_gpu_hardware_scheduling();
   test_stream_slices();
