@@ -2530,6 +2530,52 @@ static void test_min_lod(void) {
 
 /* ---- deferred contexts and command lists ----------------------------------------------------------------------------------------------------------------- */
 
+/* The tables of descriptors the runtime keeps from one command list to the next (d3d11.dll tables_record): a draw that binds what an earlier list bound uses that
+ * list's table, a texture made where one was released does not show the old one, and more tables than are kept start over. */
+static void test_kept_tables(void) {
+  ID3D11SamplerState *sampler = point_sampler();
+  ID3D11ShaderResourceView *white = one_texel_view(0xFFFFFFFFu), *black = one_texel_view(0xFF000000u), *none = NULL;
+  ID3D11Buffer *vertices = triangle(0.5f, 0.1f, 0.1f, 1.0f);
+  check(sampler && white && black && vertices, "two textures of one colour each");
+  if (sampler && white && black && vertices) {
+    begin(NULL);
+    clear(0, 0, 0);
+    bind_floats(vertices);
+    ID3D11DeviceContext_PSSetShader(g_context, g_ps_tex, NULL, 0);
+    ID3D11DeviceContext_PSSetSamplers(g_context, 0, 1, &sampler);
+    int ok = 1;
+    for (int round = 0; round < 3; ++round) {      /* (each read sends the list: the second and third rounds find the first's tables) */
+      ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &white);
+      ID3D11DeviceContext_Draw(g_context, 3, 0);
+      ok = ok && read_target() && blue(pixel(32, 40)) == 255;
+      ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &black);
+      ID3D11DeviceContext_Draw(g_context, 3, 0);
+      ok = ok && read_target() && blue(pixel(32, 40)) == 0;
+    }
+    check(ok, "a texture bound again in a later list is the one sampled");
+    /* (textures that come and go, more of them than tables are kept: each draw samples its own) */
+    ok = 1;
+    for (int i = 0; i < 640 && ok; ++i) {
+      ID3D11ShaderResourceView *view = one_texel_view((i & 1) ? 0xFFFFFFFFu : 0xFF000000u);
+      if (!view) { ok = 0; break; }
+      ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &view);
+      ID3D11DeviceContext_Draw(g_context, 3, 0);
+      if (i % 40 == 39 || i % 40 == 0) ok = read_target() && blue(pixel(32, 40)) == ((i & 1) ? 255 : 0);
+      ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &none);
+      ID3D11ShaderResourceView_Release(view);
+    }
+    check(ok, "640 textures made, drawn with and released: each draw samples its own");
+    ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &white);
+    ID3D11DeviceContext_Draw(g_context, 3, 0);
+    check(read_target() && blue(pixel(32, 40)) == 255, "... and the first texture is still itself afterwards");
+    ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &none);
+  }
+  if (vertices) ID3D11Buffer_Release(vertices);
+  if (white) ID3D11ShaderResourceView_Release(white);
+  if (black) ID3D11ShaderResourceView_Release(black);
+  if (sampler) ID3D11SamplerState_Release(sampler);
+}
+
 static void test_deferred(void) {
   ID3D11DeviceContext *deferred = NULL;
   HRESULT hr = ID3D11Device_CreateDeferredContext(g_device, 0, &deferred);
@@ -7091,6 +7137,7 @@ int main(void) {
       test_simultaneous_queries();
       test_indirect_draws();
       test_min_lod();
+      test_kept_tables();
       test_deferred();
       test_d3d11_1();
       test_feature_level_11_1();

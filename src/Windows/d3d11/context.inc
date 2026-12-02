@@ -559,6 +559,7 @@ static BOOL srv_desc12(const View *v, D3D12_SHADER_RESOURCE_VIEW_DESC *r) {
  * (UAV_TABLE_NARROW, or UAV_SLOTS where a shader declares one above u7). */
 static UINT uav_table_count(UINT64 uav_mask) { return (uav_mask >> UAV_TABLE_NARROW) ? UAV_SLOTS : UAV_TABLE_NARROW; }
 static ID3D12RootSignature *root_for(Dev *d, UINT view_count, UINT uav_count) {
+  if (view_count == MID_SLOTS) return d->root_mid[uav_count == UAV_SLOTS];
   if (uav_count == UAV_SLOTS) return d->root_uavs[view_count == SRV_SLOTS];
   return view_count == SRV_SLOTS ? d->root_wide : d->root;
 }
@@ -571,7 +572,9 @@ static BOOL tables_record(Dev *d, View *const *srvs, Sampler *const *samplers, c
   FLOAT min_lods[SRV_SLOTS];
   for (UINT i = 0; i < view_count; ++i) {
     view_ids[i] = srvs[i] ? srvs[i]->c.id : kinds[i] == KIND_BUFFER ? d->blank_buffer->c.id : (kinds[i] >= 1 && kinds[i] <= 5 && d->blank_kind[kinds[i]] ? d->blank_kind[kinds[i]] : d->blank)->c.id;
+    if (!srvs[i] && kinds[i] == 0xFF && i >= TEXTURE_SLOTS) view_ids[i] = 0;      /* (the wide table past t7 where no shader reads: no descriptor, not the blank one's) */
     min_lods[i] = srvs[i] && srvs[i]->tex ? srvs[i]->tex->min_lod : 0.0f;      /* (SetResourceMinLOD: the view's ResourceMinLODClamp) */
+    if (min_lods[i] == 0.0f) min_lods[i] = 0.0f;      /* (-0 as 0: the tables are compared as bytes) */
   }
   for (UINT i = 0; i < SAMPLER_SLOTS; ++i) sampler_ids[i] = samplers[i] ? samplers[i]->s.c.id : 0;
   /* (an append or counter view whose count was set since: its counter is written now, in order with what the list did before; the table is made again) */
@@ -584,10 +587,29 @@ static BOOL tables_record(Dev *d, View *const *srvs, Sampler *const *samplers, c
   const D3D12_GPU_DESCRIPTOR_HANDLE view_gpu = ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(d->view_heap);
   if (!cache || !d->tables_valid || d->table_view_count != view_count || memcmp(view_ids, d->table_view_ids, view_count * sizeof view_ids[0]) != 0 ||
       memcmp(min_lods, d->table_min_lods, view_count * sizeof min_lods[0]) != 0) {
+    /* (a narrow table: the kept one of the same things, if there is one; otherwise written, and kept) */
+    struct ViewSlot key[SRV_SLOTS];
+    USHORT *bucket = NULL;
+    BOOL found = FALSE;
+    const UINT written = view_count;
+    memset(key, 0, written * sizeof key[0]);
+    for (UINT i = 0; i < written; ++i) {
+      const Buf *b = srvs[i] ? srvs[i]->buf : kinds[i] == KIND_BUFFER ? d->blank_buffer : NULL;
+      key[i].id = view_ids[i], key[i].stamp = b ? b->renames : 0, key[i].lod = min_lods[i];
+    }
+    for (UINT k = table_hash(key, written * (UINT)sizeof key[0]) & (TABLE_BUCKETS - 1);; k = (k + 1) & (TABLE_BUCKETS - 1)) {
+      bucket = &d->view_buckets[k];
+      if (!*bucket) break;
+      const struct ViewTable *t = &d->view_tables[*bucket - 1];
+      if (t->count != written || memcmp(&d->view_keys[t->at], key, written * sizeof key[0]) != 0) continue;
+      d->table_views = view_gpu.ptr + (UINT64)t->at * step_views;
+      found = TRUE;
+      break;
+    }
     D3D12_CPU_DESCRIPTOR_HANDLE at = view_start;
     at.ptr += (SIZE_T)d->view_used * step_views;
-    d->table_views = view_gpu.ptr + (UINT64)d->view_used * step_views;
-    for (UINT i = 0; i < view_count; ++i) {
+    if (!found) d->table_views = view_gpu.ptr + (UINT64)d->view_used * step_views;
+    for (UINT i = 0; i < written && !found; ++i) {
       View *v = srvs[i];
       if (v && v->buf) { if (!buffer_descriptor(d, v, FALSE, at)) return FALSE; }
       else if (!v && kinds[i] == 0xFF && i >= TEXTURE_SLOTS) ID3D12Device_CreateShaderResourceView(d->d12, NULL, NULL, at);      /* (the wide table past t7: nothing where no shader reads) */
@@ -659,12 +681,30 @@ static BOOL tables_record(Dev *d, View *const *srvs, Sampler *const *samplers, c
       }
       at.ptr += step_views;
     }
-    d->view_used += view_count;
+    if (!found) {
+      if (d->view_table_count < VIEW_TABLES) {
+        const struct ViewTable t = {d->view_used, written};
+        memcpy(&d->view_keys[t.at], key, written * sizeof key[0]);
+        d->view_tables[d->view_table_count] = t;
+        *bucket = (USHORT)++d->view_table_count;
+        for (UINT i = 0; i < written; ++i) {      /* (what the table names: gone, the tables are made anew) */
+          if (srvs[i] && srvs[i]->tex) srvs[i]->tex->tabled = 1;
+          if (srvs[i] && srvs[i]->buf) srvs[i]->buf->tabled = 1;
+        }
+      }
+      d->view_used += written;
+    }
     memcpy(d->table_view_ids, view_ids, view_count * sizeof view_ids[0]);
     memcpy(d->table_min_lods, min_lods, view_count * sizeof min_lods[0]);
     d->table_view_count = view_count;
   }
-  if (!cache || !d->tables_valid || d->table_uav_count != uav_count || memcmp(uav_ids, d->table_uav_ids, uav_count * sizeof uav_ids[0]) != 0) {
+  UINT *const empty_uavs = &d->empty_uavs_at[uav_count == UAV_SLOTS];      /* (the table of a draw that declares none: written once) */
+  if (!uav_mask && *empty_uavs) {
+    d->table_uavs = view_gpu.ptr + (UINT64)(*empty_uavs - 1) * step_views;
+    memcpy(d->table_uav_ids, uav_ids, uav_count * sizeof uav_ids[0]);
+    d->table_uav_count = uav_count;
+  } else if (!cache || !d->tables_valid || d->table_uav_count != uav_count || memcmp(uav_ids, d->table_uav_ids, uav_count * sizeof uav_ids[0]) != 0) {
+    if (!uav_mask) *empty_uavs = d->view_used + 1;
     D3D12_CPU_DESCRIPTOR_HANDLE at = view_start;
     at.ptr += (SIZE_T)d->view_used * step_views;
     d->table_uavs = view_gpu.ptr + (UINT64)d->view_used * step_views;
@@ -686,14 +726,30 @@ static BOOL tables_record(Dev *d, View *const *srvs, Sampler *const *samplers, c
                                                 D3D11_COMPARISON_NEVER, {0, 0, 0, 0}, 0.0f, 3.402823466e+38f};
     D3D12_CPU_DESCRIPTOR_HANDLE at = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(d->sampler_heap);
     D3D12_GPU_DESCRIPTOR_HANDLE gpu = ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(d->sampler_heap);
+    /* (the kept table of the same samplers, if there is one; otherwise written, and kept) */
+    USHORT *bucket = NULL;
+    BOOL found = FALSE;
+    for (UINT k = table_hash(sampler_ids, sizeof sampler_ids) & (TABLE_BUCKETS - 1);; k = (k + 1) & (TABLE_BUCKETS - 1)) {
+      bucket = &d->sampler_buckets[k];
+      if (!*bucket) break;
+      if (memcmp(d->sampler_tables[*bucket - 1].ids, sampler_ids, sizeof sampler_ids) != 0) continue;
+      d->table_samplers = gpu.ptr + (UINT64)d->sampler_tables[*bucket - 1].at * step_samplers;
+      found = TRUE;
+      break;
+    }
     at.ptr += (SIZE_T)d->sampler_used * step_samplers;
-    d->table_samplers = gpu.ptr + (UINT64)d->sampler_used * step_samplers;
-    for (UINT i = 0; i < SAMPLER_SLOTS; ++i) {
+    if (!found) d->table_samplers = gpu.ptr + (UINT64)d->sampler_used * step_samplers;
+    for (UINT i = 0; i < SAMPLER_SLOTS && !found; ++i) {
       const D3D11_SAMPLER_DESC desc = samplers[i] ? samplers[i]->desc : fallback;
       ID3D12Device_CreateSampler(d->d12, (const D3D12_SAMPLER_DESC *)&desc, at);      /* (the two structures are the same) */
       at.ptr += step_samplers;
     }
-    d->sampler_used += SAMPLER_SLOTS;
+    if (!found && d->sampler_table_count < SAMPLER_TABLES) {
+      memcpy(d->sampler_tables[d->sampler_table_count].ids, sampler_ids, sizeof sampler_ids);
+      d->sampler_tables[d->sampler_table_count].at = d->sampler_used;
+      *bucket = (USHORT)++d->sampler_table_count;
+    }
+    if (!found) d->sampler_used += SAMPLER_SLOTS;
     memcpy(d->table_sampler_ids, sampler_ids, sizeof sampler_ids);
   }
   d->tables_valid = cache;
@@ -851,8 +907,9 @@ static BOOL draw_prepare(Ctx *c, BOOL indexed) {
   if (!c->plan) return FALSE;
   /* (the table of shader resources: the wide one when a stage declares one above t7, or the plan put a register there) */
   const Shader *declaring[5] = {c->vs, c->ps, c->gs, c->hs, c->ds};
-  UINT view_count = c->plan->wide ? SRV_SLOTS : TEXTURE_SLOTS;
-  for (UINT k = 0; k < 5; ++k) if (declaring[k] && declaring[k]->wide) view_count = SRV_SLOTS;      /* (a geometry shader of stream output alone too) */
+  UINT view_count = c->plan->wide ? MID_SLOTS : TEXTURE_SLOTS;      /* (a plan's slots are below MID_SLOTS: PLAN_REGISTERS) */
+  for (UINT k = 0; k < 5; ++k) if (declaring[k] && declaring[k]->wide && view_count < MID_SLOTS) view_count = MID_SLOTS;      /* (a geometry shader of stream output alone too) */
+  for (UINT k = 0; k < 5; ++k) if (declaring[k] && declaring[k]->wider) view_count = SRV_SLOTS;      /* (a register above t15: its own slot, which no plan moves) */
   /* (what views drew into the textures sampled goes into them first: rtshadow.inc) */
   for (UINT i = 0; i < view_count; ++i) if (slot_view(c, i) && slot_view(c, i)->tex) tex_sync(d, slot_view(c, i)->tex);
   /* (a texture the list's draws sampled cannot become its target: the kernel keeps it bound as a texture for the whole list; a view with a target of its own is
@@ -879,7 +936,8 @@ static BOOL draw_prepare(Ctx *c, BOOL indexed) {
     for (UINT k = 0; k < 5; ++k) if (declared[k]) registers += declared[k]->registers;
     block_bytes += (registers * 16 > CONSTANT_BLOCK ? CONSTANT_BLOCK : registers * 16);
   }
-  if (d->ring_used + block_bytes > RING_BYTES || d->view_used + SRV_SLOTS + UAV_SLOTS > VIEW_HEAP || d->sampler_used + SAMPLER_SLOTS > VIEW_HEAP) flush(d);
+  if (d->ring_used + block_bytes > RING_BYTES) flush(d);
+  if (tables_full(d)) { flush(d); tables_reset(d); }
   ID3D12PipelineState *pipeline = pipeline_get(d, c);
   if (!pipeline) return FALSE;
 
@@ -1454,13 +1512,12 @@ static BOOL compute_prepare(Ctx *c) {
   Dev *d = c->dev;
   Shader *cs = c->cs;
   if (!cs) return FALSE;
-  const UINT view_count = cs->wide ? SRV_SLOTS : TEXTURE_SLOTS;
+  const UINT view_count = cs->wider ? SRV_SLOTS : cs->wide ? MID_SLOTS : TEXTURE_SLOTS;
   for (UINT i = 0; i < view_count; ++i) if (c->cs_srv[i] && c->cs_srv[i]->tex) tex_sync(d, c->cs_srv[i]->tex);
   for (UINT i = 0; i < view_count; ++i) if (c->cs_srv[i] && c->cs_srv[i]->tex) tex_before_read(d, c->cs_srv[i]->tex);
   uav_textures_before(d, c->cs_uav, cs->uav_mask);
-  if (d->ring_used + 256 + (cs->registers * 16 > CONSTANT_BLOCK ? CONSTANT_BLOCK : cs->registers * 16) > RING_BYTES || d->view_used + SRV_SLOTS + UAV_SLOTS > VIEW_HEAP ||
-      d->sampler_used + SAMPLER_SLOTS > VIEW_HEAP)
-    flush(d);
+  if (d->ring_used + 256 + (cs->registers * 16 > CONSTANT_BLOCK ? CONSTANT_BLOCK : cs->registers * 16) > RING_BYTES) flush(d);
+  if (tables_full(d)) { flush(d); tables_reset(d); }
   /* (a shader with interfaces: the variant for the instances bound keeps the pipeline) */
   const BYTE *cs_code;
   SIZE_T cs_bytes;
@@ -1577,6 +1634,7 @@ static BOOL buf_rename(Dev *d, Buf *b, BOOL keep) {
   retire(d, b->res, b->mapped ? b->data : NULL, b->bytes);      /* (a mapping of the old memory goes with it) */
   b->mapped = 0;
   b->res = fresh;
+  ++b->renames;
   b->data = data;
   b->bytes = bytes;
   b->used = d->epoch - 1u;      /* (nothing recorded reads the new memory) */

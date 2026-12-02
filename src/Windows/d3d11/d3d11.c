@@ -81,11 +81,16 @@ __asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
 #define OBJ(x) ((DxObj *)(x))
 #define TEXTURE_SLOTS 8u              /* the shader resources of a draw whose shaders declare none above t7 (the narrow table) */
 #define SAMPLER_SLOTS 16u             /* s0 .. s15 a stage binds (D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT): the draws' table of samplers has them all */
+#define MID_SLOTS 16u                 /* the table of a draw whose shaders declare one above t7 and none above t15: all a draw's plan uses (PLAN_REGISTERS) */
 #define SRV_SLOTS 128u                /* t0 .. t127 (D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT): the wide table, for shaders that declare one above t7 */
 #define CONSTANT_SLOTS 14u            /* b0 .. b13 a stage */
 #define CONSTANT_BLOCK (960u * 16u)   /* the bytes of constants a draw has in all (the kernel's limit: graphics::kMaxPushConstantBytes) */
 #define RING_BYTES (1u << 20)         /* the upload memory the constant blocks of one command list go into */
-#define VIEW_HEAP 4096u               /* descriptors of the heap the textures of the draws go into */
+#define VIEW_HEAP 4096u               /* descriptors of the heap the textures of the draws go into (the kernel's most: dxgk::kMaxHeapDescriptors) */
+#define SAMPLER_HEAP 4096u            /* ... and of the heap their samplers go into */
+#define VIEW_TABLES 512u              /* the tables of shader resources kept to be used again (ViewTable; VIEW_HEAP / TEXTURE_SLOTS) */
+#define SAMPLER_TABLES 256u           /* ... and the tables of samplers (SAMPLER_HEAP / SAMPLER_SLOTS) */
+#define TABLE_BUCKETS 4096u           /* where a kept table is looked for by its hash (a power of two, more than both) */
 #define RETIRED_MAX 256u              /* upload buffers a list being recorded may still read after the program has moved on from them */
 #define RETIRED_MAX_BYTES (32u << 20) /* ... and their bytes: beyond that the list is sent first, as without renaming (memory for textures must stay) */
 #define SPARES_MAX 64u                /* upload buffers kept for the next buffer of their size */
@@ -145,6 +150,8 @@ struct Buf {
   UINT converted_used;         /* ... reading `converted` (the two are apart: `res` may be renamed while a draw reads the copy made from the old) */
   UINT64 converted_bytes;      /* the size of `converted` */
   UINT version;                /* counts the writes: what a converted copy is compared with */
+  UINT renames;                /* counts the times `res` became other memory (buf_rename): a kept table of descriptors names the memory it was made for */
+  int tabled;                  /* a kept table of descriptors names it (tables_record): the tables are made anew once it is gone */
   /* the copy with float colours, for a layout that needs one */
   ID3D12Resource *converted;
   UINT converted_layout, converted_version, converted_stride, converted_offset, converted_vertices, converted_out_stride;
@@ -169,6 +176,7 @@ struct Buf {
 
 struct Tex {
   Child c;
+  int tabled;                  /* a kept table of descriptors names it (tables_record): the tables are made anew once it is gone */
   D3D11_TEXTURE2D_DESC desc;   /* (a volume: its width, height and levels, with one layer; its depth is `slices`) */
   UINT kind;                   /* the kernel's TextureKind: 0 2D, 1 3D (a volume), 2 2D array, 3 cube, 5 cube array (several cubes) */
   UINT slices;                 /* a volume's depth (1 for the others) */
@@ -253,7 +261,8 @@ typedef struct Shader {
   UINT cb_registers[CONSTANT_SLOTS];      /* the size each constant buffer is declared with, in 16-byte registers (0: not used) */
   UINT registers;                         /* ... and all of them together */
   BYTE tex_kind[SRV_SLOTS];               /* what each t<n> is declared as (Tex.kind, KIND_BUFFER; 0xFF: not declared) */
-  BOOL wide;                              /* it declares a shader resource above t7: its draws and dispatches take the wide table (SRV_SLOTS) */
+  BOOL wide;                              /* it declares a shader resource above t7: its draws and dispatches take a wider table (MID_SLOTS) */
+  BOOL wider;                             /* ... above t15: the widest (SRV_SLOTS) */
   UINT smp_mask;                          /* the s<n> it declares */
   struct SlotVariant *slot_variants;      /* its code with registers renumbered for the draws it shares registers with another stage in (slots.inc) */
   UINT64 uav_mask;                        /* the u<n> it declares */
@@ -463,6 +472,8 @@ struct Dev {
   ID3D12RootSignature *root;
   ID3D12RootSignature *bound_root;         /* the graphics root signature the list has now (draw_prepare: the narrow or the wide one) */
   ID3D12RootSignature *root_wide;          /* the same with a table of SRV_SLOTS shader resources: for the draws and dispatches whose shaders declare one above t7 */
+  ID3D12RootSignature *root_mid[2];        /* the same with a table of MID_SLOTS shader resources (which most draws of many textures need: a table of SRV_SLOTS is 128 descriptors to write
+                                            * and for the kernel to read), and that with the table of UAV_SLOTS unordered access views */
   ID3D12RootSignature *root_uavs[2];       /* root and root_wide with the unordered access table of UAV_SLOTS views: for those whose shaders declare one above u7 (feature level 11_1) */
   ID3D12CommandSignature *sig_draw, *sig_draw_indexed, *sig_dispatch;      /* the indirect draws and dispatches (ExecuteIndirect of one command) */
   ID3D12DescriptorHeap *rtv_heap, *dsv_heap, *view_heap, *sampler_heap;
@@ -476,7 +487,18 @@ struct Dev {
   UINT64 spare_bytes;
   BYTE *ring_data;
   UINT ring_used, ring_last, ring_last_bytes;
-  UINT view_used, sampler_used;            /* descriptors of the two heaps the list's draws have taken */
+  UINT view_used, sampler_used;            /* descriptors of the two heaps the tables have taken (since the last tables_reset) */
+  /* The tables written into the two heaps stay there and are used again by every draw that binds the same things, in this list and the ones after it: a narrow
+   * table of shader resources by what is in it (ViewTable), a table of samplers by its samplers, and the unordered access table of a draw that declares none.
+   * Only a table not seen before costs descriptors (which d3d12.dll sends to the kernel one by one). They are made anew - from the heaps' start - when a heap
+   * or the list of tables is full, and after something a table names is gone (tables_stale: the kernel's descriptor keeps its memory until it is overwritten). */
+  struct ViewTable *view_tables;
+  struct ViewSlot *view_keys;              /* (VIEW_HEAP: what was written into each descriptor of the heap that a kept table has) */
+  struct SamplerTable *sampler_tables;
+  USHORT *view_buckets, *sampler_buckets;  /* (TABLE_BUCKETS each: the table's number + 1 by its hash, the next bucket where that one is taken) */
+  UINT view_table_count, sampler_table_count;
+  UINT empty_uavs_at[2];                   /* the unordered access table of no views, narrow and wide: where it is in the heap, + 1 (0: not written) */
+  int tables_stale;
   UINT64 table_views, table_samplers;      /* the GPU handles of the tables the last draw used ... */
   UINT table_view_ids[SRV_SLOTS], table_sampler_ids[SAMPLER_SLOTS];      /* ... and what was in them */
   UINT table_view_count;                   /* ... and how many views the view table has (TEXTURE_SLOTS, or SRV_SLOTS for the wide root signature) */
@@ -712,8 +734,41 @@ static void retire(Dev *d, ID3D12Resource *res, BYTE *data, UINT64 bytes) { reti
 static void measures_resolve(Dev *d);
 static void measures_send(Dev *d);
 static void so_collect(Dev *d);
+/* A kept table of shader resources: where it is in the heap and how many descriptors it has; and of each of them (Dev.view_keys, by its place in the heap) the view
+ * (or what stands in for none), the memory a buffer's view names (Buf.renames) and the most detailed level a texture's lookups take. */
+struct ViewTable {
+  UINT at, count;
+};
+struct ViewSlot {
+  UINT id, stamp;
+  FLOAT lod;
+};
+struct SamplerTable {
+  UINT ids[SAMPLER_SLOTS];
+  UINT at;
+};
+/* Forgets the kept tables: the next ones go to the heaps' start. Only with nothing recorded that uses them (after flush). */
+static void tables_reset(Dev *d) {
+  d->view_used = d->sampler_used = 0;
+  d->view_table_count = d->sampler_table_count = 0;
+  if (d->view_buckets) memset(d->view_buckets, 0, TABLE_BUCKETS * sizeof d->view_buckets[0]);
+  if (d->sampler_buckets) memset(d->sampler_buckets, 0, TABLE_BUCKETS * sizeof d->sampler_buckets[0]);
+  d->empty_uavs_at[0] = d->empty_uavs_at[1] = 0;
+  d->tables_valid = 0;
+  d->tables_stale = 0;
+}
+/* No room for the tables of one more draw or dispatch (the widest: SRV_SLOTS views, UAV_SLOTS unordered access views, the samplers, a kept table of each kind). */
+static BOOL tables_full(const Dev *d) {
+  return d->view_used + SRV_SLOTS + UAV_SLOTS > VIEW_HEAP || d->sampler_used + SAMPLER_SLOTS > SAMPLER_HEAP || d->view_table_count >= VIEW_TABLES || d->sampler_table_count >= SAMPLER_TABLES;
+}
+static UINT table_hash(const void *words, UINT bytes) {
+  const BYTE *p = words;
+  UINT h = 2166136261u;      /* (FNV-1a) */
+  for (UINT i = 0; i < bytes; ++i) h = (h ^ p[i]) * 16777619u;
+  return h ^ h >> 15;
+}
 static void flush(Dev *d) {
-  if (!d->recorded) return;
+  if (!d->recorded) { if (d->tables_stale) tables_reset(d); return; }
   measures_resolve(d);      /* (what the kernel measured for the queries goes into memory the CPU reads after the list ran) */
   if (d->ring_used) {      /* (the constants go with the list: the part of the ring it used, which d3d12.dll sends alone) */
     void *p = NULL;
@@ -731,8 +786,8 @@ static void flush(Dev *d) {
   d->recorded = 0;
   d->dirty = DIRTY_ALL;
   d->ring_used = d->ring_last_bytes = 0;
-  d->view_used = d->sampler_used = 0;
   d->tables_valid = 0;
+  if (d->tables_stale) tables_reset(d);
   ++d->epoch;
   record_pending_clears(d);
 }
@@ -786,6 +841,7 @@ static void buf_destroy(DxObj *o) {
   if (b->so_fill) { settle(d, b->used); ID3D12Resource_Release(b->so_fill); }
   unhold(b->mapped_pool);
   if (b->tile_pool) tile_pool_free(b->tile_pool);
+  if (b->tabled) d->tables_stale = 1;
   if (b->res) {
     const Spare s = {b->res, b->mapped ? b->data : NULL, b->bytes, b->gpu ? -1 : b->uav};
     if (b->used == d->epoch) retire_of(d, s.res, s.data, s.bytes, s.uav); else spare_keep(d, s);
@@ -1351,6 +1407,7 @@ static void tex_destroy(DxObj *o) {
   if (t->shadow) for (UINT i = 0; i < tex_subresources(t); ++i) mem_free(t->shadow[i]);
   mem_free(t->shadow);
   mem_free(t->mapped);
+  if (t->tabled) t->c.dev->tables_stale = 1;
   if (t->res) ID3D12Resource_Release(t->res);
   if (t->keyed_mutex) kmt_destroy_keyed_mutex(t->keyed_mutex);      /* (held: abandoned, as Windows has it) */
   unhold(t->mapped_pool);
@@ -2446,6 +2503,7 @@ static void shader_constants(Shader *s) {
           else if (slot < SRV_SLOTS) {
             s->tex_kind[slot] = op != 88 || dimension == 1 ? KIND_BUFFER : dimension == 5 ? 1 : (dimension == 8 || dimension == 7) ? 2 : dimension == 6 ? 3 : dimension == 10 ? 5 : 0;
             if (slot >= TEXTURE_SLOTS) s->wide = TRUE;
+            if (slot >= MID_SLOTS) s->wider = TRUE;
           }
         }
       }

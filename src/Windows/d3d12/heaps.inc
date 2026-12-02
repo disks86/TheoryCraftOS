@@ -794,6 +794,7 @@ static void dheap_sync(DescHeap *h) {
   if (!h->khandle) return;
   /* (the entries written since the last time - desc_mark -, taken and cleared at once: one written while this runs is sent next time) */
   const UINT count = h->desc.NumDescriptors, words = (count + 31) / 32;
+  if (!h->any_dirty) return;      /* (nothing written: the usual case of a heap whose tables are used again. One written this moment is sent next time, as below) */
   UINT *written = mem_alloc((SIZE_T)words * 4);
   if (!written) return;
   EnterCriticalSection(&g_lock);
@@ -811,8 +812,10 @@ static void dheap_sync(DescHeap *h) {
   UINT next = 0;      /* (where the search for the next written entry goes on) */
   for (;;) {
     UINT index[1000], n = 0;
-    for (; next < count && n < 1000; ++next)
+    for (; next < count && n < 1000; ++next) {
+      if (next % 32 == 0 && !written[next / 32]) { next += 31; continue; }      /* (a word of none) */
       if (written[next / 32] >> (next % 32) & 1) index[n++] = next;
+    }
     if (!n) break;
     UINT *request = mem_alloc((SIZE_T)(3 + n * 20) * 4);      /* (an entry is 14 words, a sampler with its extras 20) */
     UINT starts[1000];

@@ -560,11 +560,17 @@ static void dev_destroy(DxObj *o) {
   if (d->blank_uav) dx_Release(OBJ(d->blank_uav));
   if (d->root_wide) ID3D12RootSignature_Release(d->root_wide);
   for (UINT k = 0; k < 2; ++k) if (d->root_uavs[k]) ID3D12RootSignature_Release(d->root_uavs[k]);
+  for (UINT k = 0; k < 2; ++k) if (d->root_mid[k]) ID3D12RootSignature_Release(d->root_mid[k]);
   for (UINT i = 0; i < d->pipeline_count; ++i) if (d->pipelines[i].state) ID3D12PipelineState_Release(d->pipelines[i].state);
   if (d->ring) ID3D12Resource_Release(d->ring);
   spares_release(d);
   if (d->view_heap) ID3D12DescriptorHeap_Release(d->view_heap);
   if (d->sampler_heap) ID3D12DescriptorHeap_Release(d->sampler_heap);
+  mem_free(d->view_tables);
+  mem_free(d->view_keys);
+  mem_free(d->sampler_tables);
+  mem_free(d->view_buckets);
+  mem_free(d->sampler_buckets);
   if (d->rtv_heap) ID3D12DescriptorHeap_Release(d->rtv_heap);
   if (d->dsv_heap) ID3D12DescriptorHeap_Release(d->dsv_heap);
   for (UINT i = 0; i < d->active_count; ++i) dx_Release(OBJ(d->active[i]));
@@ -643,6 +649,18 @@ static HRESULT dev_start(Dev *d) {
     hr = ID3D12Device_CreateRootSignature(d->d12, 0, ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob), &IID_ID3D12RootSignature, (void **)&d->root_wide);
   if (blob) ID3D10Blob_Release(blob);
   if (FAILED(hr) || !d->root_wide) return FAILED(hr) ? hr : E_FAIL;
+  /* (and the one between: t0 .. t15, with either table of unordered access views) */
+  views.NumDescriptors = MID_SLOTS;
+  for (UINT k = 0; k < 2; ++k) {
+    uavs.NumDescriptors = k ? UAV_SLOTS : UAV_TABLE_NARROW;
+    blob = error = NULL;
+    hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, &error);
+    if (error) ID3D10Blob_Release(error);
+    if (SUCCEEDED(hr) && blob)
+      hr = ID3D12Device_CreateRootSignature(d->d12, 0, ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob), &IID_ID3D12RootSignature, (void **)&d->root_mid[k]);
+    if (blob) ID3D10Blob_Release(blob);
+    if (FAILED(hr) || !d->root_mid[k]) return FAILED(hr) ? hr : E_FAIL;
+  }
   /* (and both with the table of UAV_SLOTS unordered access views: feature level 11_1's u0 .. u63) */
   uavs.NumDescriptors = UAV_SLOTS;
   for (UINT k = 0; k < 2; ++k) {
@@ -687,8 +705,15 @@ static HRESULT dev_start(Dev *d) {
   hr = make_heap(d, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, RTV_SLOTS, FALSE, &d->rtv_heap);
   if (SUCCEEDED(hr)) hr = make_heap(d, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, DSV_SLOTS, FALSE, &d->dsv_heap);
   if (SUCCEEDED(hr)) hr = make_heap(d, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, VIEW_HEAP, TRUE, &d->view_heap);
-  if (SUCCEEDED(hr)) hr = make_heap(d, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, VIEW_HEAP, TRUE, &d->sampler_heap);
+  if (SUCCEEDED(hr)) hr = make_heap(d, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLER_HEAP, TRUE, &d->sampler_heap);
   if (FAILED(hr)) return hr;
+  d->view_tables = mem_alloc(VIEW_TABLES * sizeof d->view_tables[0]);
+  d->sampler_tables = mem_alloc(SAMPLER_TABLES * sizeof d->sampler_tables[0]);
+  d->view_buckets = mem_alloc(TABLE_BUCKETS * sizeof d->view_buckets[0]);
+  d->sampler_buckets = mem_alloc(TABLE_BUCKETS * sizeof d->sampler_buckets[0]);
+  d->view_keys = mem_alloc(VIEW_HEAP * sizeof d->view_keys[0]);
+  if (!d->view_keys || !d->view_tables || !d->sampler_tables || !d->view_buckets || !d->sampler_buckets) return E_OUTOFMEMORY;
+  tables_reset(d);
   for (UINT i = 0; i < RTV_SLOTS; ++i) d->rtv_free[i] = RTV_SLOTS - 1 - i;
   for (UINT i = 0; i < DSV_SLOTS; ++i) d->dsv_free[i] = DSV_SLOTS - 1 - i;
   d->rtv_free_count = RTV_SLOTS;
