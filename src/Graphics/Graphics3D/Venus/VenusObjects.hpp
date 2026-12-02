@@ -73,6 +73,8 @@ class VenusImage final : public IImage {
   bool write_compressed(uint32_t level, uint32_t layer, ConstByteView blocks) override;
   bool write_subresource(uint32_t level, uint32_t layer, ArrayView<const uint32_t> pixels) override;
   bool write_subresources(uint32_t level, uint32_t first_layer, uint32_t count, ArrayView<const uint32_t> pixels) override;
+  bool takes_packed_texels() const override { return is_packed32_format(desc_.format); }
+  bool write_subresources_packed(uint32_t level, uint32_t first_layer, uint32_t count, ConstByteView texels) override;
   bool read_subresource(uint32_t level, uint32_t layer, ArrayView<uint32_t> out) override;
   bool write_subresource_float(uint32_t level, uint32_t layer, ArrayView<const Vec4> pixels) override;
   bool read_subresource_float(uint32_t level, uint32_t layer, ArrayView<Vec4> out) override;

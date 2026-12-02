@@ -306,6 +306,14 @@ class IImage {
       if (!write_subresource(level, first_layer + i, pixels.subview(uint64_t{i} * each, each))) return false;
     return true;
   }
+  // The same from the texels as an image of a packed 32-bit format keeps them in memory (1 or 2 bytes each, little endian, rows top to bottom, a layer after
+  // another): the bytes the words would be turned back into, taken as they are. False from a device that takes only the words (the default), for an image of
+  // another format, and for what write_subresources refuses; the caller then sends the words.
+  virtual bool takes_packed_texels() const { return false; }   // (whether write_subresources_packed is worth gathering the bytes for)
+  virtual bool write_subresources_packed(uint32_t level, uint32_t first_layer, uint32_t count, ConstByteView texels) {
+    (void)level, (void)first_layer, (void)count, (void)texels;
+    return false;
+  }
   virtual bool read_subresource(uint32_t level, uint32_t layer, ArrayView<uint32_t> out) {
     if (level == 0) return layer_count() > 1 || layer != 0 ? read_layer_pixels(layer, out) : read_pixels(out);
     return layer == 0 && layer_count() == 1 && read_mip_pixels(level, out);

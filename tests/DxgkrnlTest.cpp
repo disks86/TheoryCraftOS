@@ -569,6 +569,49 @@ void test_texture_copy_mips() {
   w_ping.draw(3);
   w_ping.end_pass();
   CHECK(e.render(w_ping, {rt, tex_rt, vb}) == status::kSuccess && e.pixel(rt, 4, 4) == 0xFF00FF00);
+  // A buffer copied into a texture between two draws of one stream. Into the texture the first draw sampled: that draw shows what the texture had, the next what
+  // the copy brought (what was recorded runs before the copy). Into a texture nothing recorded uses: the copy is made as the stream stands, and both draws are right.
+  {
+    Handle rt_b = e.alloc(kTarget, Format::A8R8G8B8, 8, 8), tex_b = e.alloc(kTexture, Format::A8R8G8B8, 4, 4), pixels = e.buffer(kAllocVertexBuffer, 64);
+    uint32_t solid[16];
+    for (uint32_t& v : solid) v = 0xFF11EE77u;
+    CHECK(e.write(pixels, ConstByteView(reinterpret_cast<const uint8_t*>(solid), sizeof solid), kLockDiscard));
+    CHECK(e.fill(tex, 0xFF705030) && e.fill(tex_b, 0xFF0A0B0C));
+    // list: 0 rt, 1 tex, 2 vb, 3 rt_b, 4 tex_b, 5 pixels
+    auto draw_from = [&](CommandWriter& to, uint32_t target, uint32_t texture) {
+      to.begin_pass(target, kNoAllocation, kPassClearColor, {0, 0, 0, 1}, 1, 0);
+      to.bind_pipeline(pipe);
+      to.bind_vertex_buffer(2);
+      to.push_constants(floats(identity, 16));
+      to.bind_texture(0, texture, graphics::SamplerDesc());
+      to.draw(3);
+      to.end_pass();
+    };
+    CommandWriter same(e.allocator);
+    draw_from(same, 0, 1);
+    same.copy_buffer_to_image(1, 0, 0, 0, 0, 4, 4, 5, 0, 16);
+    draw_from(same, 3, 1);
+    CHECK(e.render(same, {rt, tex, vb, rt_b, tex_b, pixels}) == status::kSuccess && e.pixel(rt, 4, 4) == 0xFF705030 && e.pixel(rt_b, 4, 4) == 0xFF11EE77);
+    CHECK(e.fill(tex, 0xFF705030));
+    CommandWriter apart(e.allocator);
+    draw_from(apart, 0, 1);
+    apart.copy_buffer_to_image(4, 0, 0, 0, 0, 4, 4, 5, 0, 16);
+    draw_from(apart, 3, 4);
+    CHECK(e.render(apart, {rt, tex, vb, rt_b, tex_b, pixels}) == status::kSuccess && e.pixel(rt, 4, 4) == 0xFF705030 && e.pixel(rt_b, 4, 4) == 0xFF11EE77);
+    // (and a texture the stream drew from, written, drawn from, written again and drawn from again: each draw shows what the texture had then)
+    for (uint32_t& v : solid) v = 0xFF2244AAu;
+    CHECK(e.fill(tex_b, 0xFF0A0B0C));
+    Handle pixels_b = e.buffer(kAllocVertexBuffer, 64), rt_c = e.alloc(kTarget, Format::A8R8G8B8, 8, 8);
+    CHECK(e.write(pixels_b, ConstByteView(reinterpret_cast<const uint8_t*>(solid), sizeof solid), kLockDiscard));
+    CommandWriter twice(e.allocator);
+    draw_from(twice, 0, 4);
+    twice.copy_buffer_to_image(4, 0, 0, 0, 0, 4, 4, 5, 0, 16);
+    draw_from(twice, 3, 4);
+    twice.copy_buffer_to_image(4, 0, 0, 0, 0, 4, 4, 6, 0, 16);
+    draw_from(twice, 7, 4);
+    CHECK(e.render(twice, {rt, tex, vb, rt_b, tex_b, pixels, pixels_b, rt_c}) == status::kSuccess);
+    CHECK(e.pixel(rt, 4, 4) == 0xFF0A0B0C && e.pixel(rt_b, 4, 4) == 0xFF11EE77 && e.pixel(rt_c, 4, 4) == 0xFF2244AA);
+  }
   // A render target is used as a texture afterwards.
   CommandWriter w2(e.allocator);
   w2.begin_pass(0, kNoAllocation, kPassClearColor, {0, 0, 1, 1}, 1, 0);

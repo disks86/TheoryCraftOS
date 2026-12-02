@@ -1294,6 +1294,17 @@ bool VenusImage::write_subresources(uint32_t level, uint32_t first_layer, uint32
   return stage(pixels) != 0 && copy(true, level, first_layer, width, count);
 }
 
+bool VenusImage::write_subresources_packed(uint32_t level, uint32_t first_layer, uint32_t count, ConstByteView texels) {
+  kernel::ScopedMutex staged(device_.staging_lock());   // (the staging buffer is the device's: one transfer at a time)
+  if (!is_packed32_format(desc_.format) || count == 0 || first_layer >= level_layers(level) || count > level_layers(level) - first_layer) return false;
+  const uint32_t texel = bytes_per_pixel(desc_.format);
+  if (texels.size() % (uint64_t{count} * texel) || !transferable(level, first_layer, texels.size() / count / texel)) return false;
+  // (the image keeps these very bytes: what stage() makes of the words they would have been widened into)
+  VenusMemory* s = device_.staging(texels.size());
+  if (!s || s->size < texels.size() || !ByteView(s->map, texels.size()).copy_from(texels)) return false;
+  return copy(true, level, first_layer, mip_extent(desc_.extent.width, level), count);
+}
+
 bool VenusImage::read_subresource(uint32_t level, uint32_t layer, ArrayView<uint32_t> out) {
   kernel::ScopedMutex staged(device_.staging_lock());   // (the staging buffer is the device's: one transfer at a time)
   if (!transferable(level, layer, out.size()) || is_wide_format(desc_.format) || is_compressed_format(desc_.format) || desc_.format == Format::D32Float) return false;

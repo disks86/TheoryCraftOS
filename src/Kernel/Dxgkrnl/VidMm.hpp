@@ -181,6 +181,10 @@ class Allocation {
   // A mirror (VidMm::set_mirror): an image whose contents are other images' - each source a layer of it - kept up to date by the command streams that use it.
   bool is_mirror() const { return mirror_sources_.count() != 0; }
   bool writes_back() const { return (mirror_mode_ & kMirrorWriteBack) != 0; }
+  // Whether a mirror has ever shown it (it stays so): its contents are then also another image's, brought up to date when that one is used.
+  bool mirrored() const { return mirrored_; }
+  // The manager's clock when the device object was last asked for (VidMm::make_resident, touch): VidMm::clock() taken before is less.
+  uint64_t last_use() const { return last_use_; }
 
  private:
   friend class VidMm;
@@ -223,8 +227,9 @@ class Allocation {
   bool gpu_newer_ = false;       // the device object holds contents the backing lacks
   uint32_t lock_count_ = 0;
   uint32_t pin_count_ = 0;
-  uint64_t last_use_ = 0;
+  mutable uint64_t last_use_ = 0;   // (mutable: VidMm::touch notes a use of an allocation the stream holds as const)
   uint64_t version_ = 0;
+  bool mirrored_ = false;
   struct MirrorSource {
     SharedPointer<Allocation> source;
     uint32_t level = 0, layer = 0;  // the subresource of the source the mirror's layer shows (level 0 of a 2D image)
@@ -312,6 +317,9 @@ class VidMm {
   void discard_gpu_contents(Allocation& a) { a.gpu_newer_ = false; }
 
   // A pinned allocation is not evicted: the working set of a command stream being run.
+  // The clock of uses: an allocation whose last_use() is above a value read here had its device object asked for since.
+  uint64_t clock() const { return clock_; }
+  void touch(const Allocation& a) { a.last_use_ = ++clock_; }
   void pin(Allocation& a) { ++a.pin_count_; }
   void unpin(Allocation& a) { if (a.pin_count_) --a.pin_count_; }
   void lock_taken(Allocation& a) { ++a.lock_count_; }

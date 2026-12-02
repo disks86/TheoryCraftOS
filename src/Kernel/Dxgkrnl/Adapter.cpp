@@ -449,6 +449,7 @@ class Adapter::StreamRunner {
     // (the GPU may go on with it after submit: everything here reaches the memory of allocations through VidMm, which maps buffers and reads and writes images
     // through the device after every flush - ICommandBuffer::defer_completion)
     cb_->defer_completion(true);
+    cb_clock_ = mm_.clock();   // (in_recorded)
     device_topology_ = graphics::PrimitiveTopology::TriangleList;
     device_patch_points_ = 0;
     cb_->begin();
@@ -462,9 +463,15 @@ class Adapter::StreamRunner {
     // the open pass draws into stays empty: no draw of the pass can use it as it is. The images are there: bind_texture made them resident, and the stream's
     // allocations are pinned from its begin to its end.)
     for (uint32_t u = 0; u < graphics::kMaxTextureUnits; ++u)
-      if (texture_bound_[u] && !(in_pass_ && drawn_in_pass(u))) rebind_unit(u, texture_sampler_[u]);
+      if (texture_bound_[u] && !(in_pass_ && drawn_in_pass(u))) {
+        rebind_unit(u, texture_sampler_[u]);
+        mm_.touch(*texture_alloc_[u]);   // (the command buffer has it without having asked for it: in_recorded)
+      }
     return status::kSuccess;
   }
+  // Whether the commands recorded and not yet run may use `a`'s device object: it was asked for (VidMm::make_resident, which every command that records a use
+  // calls) or bound again since the command buffer began. Another stream's asking counts too, which only makes this say yes more often.
+  bool in_recorded(const Allocation* a) const { return cb_ && a->last_use() > cb_clock_; }
   // Runs what has been recorded so far. Needed before the CPU touches an allocation the recorded commands use.
   NtStatus flush() {
     if (!cb_) return store_query_results() && apply_deferred_copies() ? status::kSuccess : status::kInvalidDeviceState;
@@ -1922,8 +1929,15 @@ class Adapter::StreamRunner {
     uint64_t level_offset = 0, level_bytes = 0;
     if (!image->subresource_range(level, layer, &level_offset, &level_bytes)) return refuse(__LINE__);
     if (!exec_) return status::kSuccess;
-    NtStatus s = flush();
-    if (s != status::kSuccess) return s;
+    // What was recorded runs first when it could see the copy: it uses the image, whose new contents go to the device when the image is next used, before the
+    // recorded commands run; or the newest of either is the GPU's, or to come from it. A buffer's bytes into an image that nothing recorded uses - a program
+    // filling its textures between draws, a layer of an array at a time - are copied in the backing as the stream stands, as copy_buffer does.
+    const bool image_apart = !image->gpu_newer() && !image->reserved() && !image->placed() && !image->is_mirror() && !image->mirrored() && !in_recorded(image);
+    const bool buffer_current = !buffer->gpu_newer() && !buffer->reserved();
+    if (!(direction == 0 && image_apart && buffer_current)) {
+      NtStatus s = flush();
+      if (s != status::kSuccess) return s;
+    }
     if (!mm_.read_back(*image) || !mm_.read_back(*buffer)) return status::kInvalidDeviceState;
     bool changed = narrow != NarrowLayout::None;   // (a narrow buffer's rows are converted, not compared)
     for (uint32_t row = 0; row < rows; ++row) {
@@ -3375,6 +3389,7 @@ class Adapter::StreamRunner {
   ConstByteView commands_;
   ArrayView<const SharedPointer<Allocation>> allocations_;
   bool exec_ = false;
+  uint64_t cb_clock_ = 0;   // VidMm::clock() when the command buffer being recorded began (in_recorded)
   bool begun_ = false, ended_ = false;   // (begin() pinned the allocations; end() let them go)
   bool paused_ = false;                  // (the last walk stopped at a slice's end)
   uint64_t resume_position_ = 0;         // (where in the commands the next slice goes on, and how many commands came before)

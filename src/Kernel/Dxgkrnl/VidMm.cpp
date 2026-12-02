@@ -1074,6 +1074,32 @@ bool VidMm::upload_packed32(Allocation& a) {
         ++layer;
         continue;
       }
+      // (a device that keeps the format's own bytes takes them as they are - the layers' bytes where they lie when they follow one another in the backing, which
+      // those of an image of one level do -; the others get them widened into words)
+      const uint64_t first_offset = offset;
+      uint64_t run_bytes = 0;
+      uint32_t run = 0;
+      bool together = true;
+      for (; lacks(level, layer + run, &offset, &bytes); ++run) {
+        together = together && offset == first_offset + run_bytes;
+        run_bytes += bytes;
+      }
+      ConstByteView own;
+      bool have = together && ConstByteView(a.cpu_).try_subview(first_offset, run_bytes, &own);
+      if (!together && a.image_->takes_packed_texels()) {
+        // (an image of several levels keeps a layer's levels together: the level's layers one after another, copied once)
+        scratch_.clear();
+        have = true;
+        for (uint32_t i = 0; i < run && have; ++i) {
+          ConstByteView part;
+          have = a.subresource_range(level, layer + i, &offset, &bytes) && ConstByteView(a.cpu_).try_subview(offset, bytes, &part) && scratch_.append(part);
+        }
+        own = scratch_.view();
+      }
+      if (have && a.image_->write_subresources_packed(level, layer, run, own)) {
+        layer += run;
+        continue;
+      }
       scratch_.clear();
       uint32_t count = 0;
       for (; lacks(level, layer + count, &offset, &bytes); ++count) {
@@ -1352,11 +1378,13 @@ NtStatus VidMm::set_mirror(Allocation& mirror, ArrayView<const SharedPointer<All
     if (!made.push_back(util::move(ms))) return status::kNoMemory;
   }
   mirror.mirror_sources_.clear();
-  for (Allocation::MirrorSource& ms : made.view())
+  for (Allocation::MirrorSource& ms : made.view()) {
+    ms.source->mirrored_ = true;
     if (!mirror.mirror_sources_.push_back(util::move(ms))) {
       mirror.mirror_sources_.clear();
       return status::kNoMemory;
     }
+  }
   mirror.mirror_mode_ = mode;
   mirror.mirror_channels_ = channels;
   return status::kSuccess;
