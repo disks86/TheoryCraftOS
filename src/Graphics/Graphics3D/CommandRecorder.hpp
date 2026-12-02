@@ -73,6 +73,7 @@ class CommandRecorder : public ICommandBuffer {
   void begin() override {
     commands_.clear();
     constants_.clear();
+    pushed_offset_ = pushed_size_ = 0;
     for (bool& done : result_done_) done = false;
     ok_ = true;
   }
@@ -111,7 +112,17 @@ class CommandRecorder : public ICommandBuffer {
     c.type = RecordedCommand::Type::PushConstants;
     c.constants_offset = static_cast<uint32_t>(constants_.count());
     c.constants_size = size;
-    if (!constants_.append(ConstByteView(static_cast<const uint8_t*>(data), size))) ok_ = false;
+    if (!constants_.append(ConstByteView(static_cast<const uint8_t*>(data), size))) {
+      ok_ = false;
+      pushed_offset_ = pushed_size_ = 0;
+      return;
+    }
+    pushed_offset_ = c.constants_offset;
+    pushed_size_ = size;
+  }
+  ConstByteView pushed_constants() const override {
+    ConstByteView last;
+    return pushed_size_ && constants().try_subview(pushed_offset_, pushed_size_, &last) ? last : ConstByteView();
   }
   void bind_texture(uint32_t unit, IImage* image, const SamplerDesc& sampler) override {
     if (unit >= kMaxTextureUnits || !image) {
@@ -385,6 +396,7 @@ class CommandRecorder : public ICommandBuffer {
   List<RecordedCommand> commands_;
   RecordedCommand unrecorded_;
   List<uint8_t> constants_;
+  uint32_t pushed_offset_ = 0, pushed_size_ = 0;   // the last push_constants' bytes in constants_ (pushed_size_ 0: none since begin())
   uint32_t max_constant_bytes_ = kMaxPushConstantBytes;
   uint64_t results_[kMaxOcclusionQueries][kMaxQueryValues] = {};
   bool result_done_[kMaxOcclusionQueries] = {};

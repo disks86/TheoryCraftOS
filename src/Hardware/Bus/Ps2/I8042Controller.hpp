@@ -76,6 +76,7 @@ class I8042Controller final : public IHardware {
   IoPort data_{0x60};
   IoPort status_command_{0x64};
   Queue keyboard_, mouse_;
+  bool keyboard_found_empty_ = false;   // the keyboard's last asking found nothing in the controller: the mouse's next one need not read the port
 };
 
 }  // namespace hardware

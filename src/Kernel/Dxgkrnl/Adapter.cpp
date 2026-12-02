@@ -3324,13 +3324,27 @@ class Adapter::StreamRunner {
       }
     }
     if (constants_found && (block_bytes > adapter_.caps_.max_push_constant_bytes || block_bytes % 16)) return kBad;   // (as push_constants has it)
-    if (exec_ && constants_found && (!constants_sent_ || block_bytes != last_constants_bytes_ || __builtin_memcmp(constants.data(), last_constants_, block_bytes) != 0)) {
-      const NtStatus s = ensure_cb();
-      if (s != status::kSuccess) return s;
-      cb_->push_constants(constants.data(), block_bytes);
-      constants_sent_ = true;
-      last_constants_bytes_ = block_bytes;
-      ByteView(last_constants_, block_bytes).copy_from(constants);
+    if (exec_ && constants_found) {
+      // (the same block as the last one sent is not sent again. The last one is read where the command buffer keeps it - a copy of the walk's own was some kilobytes
+      // written for every draw that changes a constant -; only a command buffer that does not keep them has the walk keep them)
+      bool same = false;
+      if (constants_sent_ && cb_) {
+        const ConstByteView kept = cb_->pushed_constants();
+        if (!kept.empty()) same = kept.size() == block_bytes && __builtin_memcmp(constants.data(), kept.data(), block_bytes) == 0;
+        else same = block_bytes == last_constants_bytes_ && __builtin_memcmp(constants.data(), last_constants_, block_bytes) == 0;
+      }
+      if (!same) {
+        const NtStatus s = ensure_cb();
+        if (s != status::kSuccess) return s;
+        cb_->push_constants(constants.data(), block_bytes);
+        constants_sent_ = true;
+        if (cb_->pushed_constants().empty()) {
+          last_constants_bytes_ = block_bytes;
+          ByteView(last_constants_, block_bytes).copy_from(constants);
+        } else {
+          last_constants_bytes_ = 0;
+        }
+      }
     }
     return status::kSuccess;
   }

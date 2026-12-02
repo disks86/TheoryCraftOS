@@ -71,15 +71,22 @@ void I8042Controller::pump() {
   }
 }
 
+// The keyboard and the mouse are asked one after the other, many times a second, and each asking ends with a read of the status port that finds nothing - under a
+// virtual machine every such read is a trip out of it. So where the keyboard's asking has just found the controller empty, the mouse's next one takes its word
+// instead of reading the port again: one read for a round of both. (A byte that arrives between the two is found by the next round; a mouse asked alone, as
+// while it is set up, reads the port every time.)
 bool I8042Controller::read_keyboard(uint8_t* out) {
   kernel::RawSpinGuard guard(lock_);
   pump();
-  return keyboard_.pop(out);
+  if (keyboard_.pop(out)) return true;
+  keyboard_found_empty_ = true;
+  return false;
 }
 
 bool I8042Controller::read_mouse(uint8_t* out) {
   kernel::RawSpinGuard guard(lock_);
-  pump();
+  if (keyboard_found_empty_) keyboard_found_empty_ = false;
+  else pump();
   return mouse_.pop(out);
 }
 

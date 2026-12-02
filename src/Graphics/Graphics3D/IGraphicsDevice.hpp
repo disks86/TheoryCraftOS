@@ -1279,6 +1279,10 @@ class ICommandBuffer {
   virtual void bind_index_buffer(IBuffer* buffer, IndexType type, uint64_t offset = 0) = 0;
   // Sets the shader constants (at most kMaxPushConstantBytes, a multiple of 16).
   virtual void push_constants(const void* data, uint32_t size) = 0;
+  // The bytes of the last push_constants as the command buffer keeps them, for a caller that asks whether the next block is the same before it pushes it (and so
+  // need not keep a copy of its own). They are the buffer's: read them at once, before anything else is recorded. Empty when nothing was pushed since begin(), or
+  // when the buffer does not keep them.
+  virtual ConstByteView pushed_constants() const { return ConstByteView(); }
   // Binds a sampled image (created with kImageSampled) to a texture unit with a sampler, for the draws that follow. A render pass may not draw into an image it samples.
   virtual void bind_texture(uint32_t unit, IImage* image, const SamplerDesc& sampler) = 0;
   // The same through a view (kFeature2MipmappedLayers: texture_view_fits): the shader sees the view's levels and layers as the whole image, of the view's kind. A pass may draw into
