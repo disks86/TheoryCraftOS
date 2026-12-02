@@ -37,6 +37,8 @@ typedef struct Chunk { ULONGLONG prev_size, size_flags; struct Chunk *next, *pre
 #define INITIAL_COMMIT (0x400ull * sizeof(void *))
 #define LARGE_MIN 0xFF000ull        /* a block of this size or more is a block of its own (growable heaps) */
 #define LARGE_HEADER 0x40ull
+#define LARGE_SPARES 4               /* freed big blocks a heap keeps: a program that makes a megabyte or two anew for every frame gets the same pages again, */
+#define LARGE_SPARE_MAX 0x800000ull  /* not fresh ones that fault in page by page; bigger ones go back at once */
 #define LARGE_MAGIC 0x4C415247454B4C42ull
 #define MIN_CHUNK 32ull
 #define PAGE 0x1000ull
@@ -68,7 +70,8 @@ typedef struct Heap {
   Chunk lfh_list;                  /* the free slots of the low-fragmentation heap, the newest first (the chunks' own links are used) */
   ULONG lfh_active, lfh_count;     /* low fragmentation is on (a heap that asked for it, or got it by use, after enough allocations) */
   SIZE_T lfh_bytes;
-  BYTE pad[0x800 - 0x100 - 0x30 - 16];      /* (the header is 0x800 bytes in all: the first chunk follows it) */
+  struct Large *spare[LARGE_SPARES];      /* big blocks that were freed, kept with their pages for the next ones (large_alloc), the oldest first */
+  BYTE pad[0x800 - 0x100 - 0x30 - 16 - LARGE_SPARES * 8];      /* (the header is 0x800 bytes in all: the first chunk follows it) */
 } Heap;
 
 _Static_assert(sizeof(Heap) <= 0x800, "the header of a heap is 0x800 bytes");
@@ -244,13 +247,55 @@ static void chunk_set_asked(Heap *h, Chunk *c, SIZE_T bytes) {
 static BYTE *chunk_info(Heap *h, Chunk *c) { return (BYTE *)c + 16 + chunk_asked(h, c) + chunk_tail(h) + chunk_pad(h); }
 static int heap_is_fixed(Heap *h) { return h->maximum != 0; }
 
+/* A freed big block is kept, unless the heap checks its blocks (a checked heap gives the pages back, so that a use after the free faults) or it is very big; the
+ * oldest kept one goes back when there is no room. */
+static void large_release(Large *l) {
+  PVOID base = l;
+  SIZE_T zero = 0;
+  NtFreeVirtualMemory(NtCurrentProcess(), &base, &zero, MEM_RELEASE);
+}
+static void large_free(Heap *h, Large *l) {
+  if (l->reserved > LARGE_SPARE_MAX || (h->flags & (HF_TAIL | HF_FREE | HF_PAGE_ALLOCS | 0x70000000u)) || *(ULONG *)(PEB_RAW() + 0xBC) != 0) { large_release(l); return; }
+  l->magic = 0;      /* (not a block any more) */
+  if (h->spare[LARGE_SPARES - 1]) {
+    large_release(h->spare[0]);
+    for (int i = 0; i + 1 < LARGE_SPARES; ++i) h->spare[i] = h->spare[i + 1];
+    h->spare[LARGE_SPARES - 1] = NULL;
+  }
+  for (int i = 0; i < LARGE_SPARES; ++i) if (!h->spare[i]) { h->spare[i] = l; return; }
+}
+static void large_drop_spares(Heap *h) {
+  for (int i = 0; i < LARGE_SPARES; ++i) if (h->spare[i]) { large_release(h->spare[i]); h->spare[i] = NULL; }
+}
+/* The kept block that fits `total` bytes best - all of them committed, and not more than twice as much reserved -, taken out of the kept ones; NULL if none does. */
+static Large *large_reuse(Heap *h, SIZE_T total) {
+  int best = -1;
+  for (int i = 0; i < LARGE_SPARES; ++i) {
+    Large *l = h->spare[i];
+    if (!l || l->committed < total || l->reserved / 2 > total) continue;
+    if (best < 0 || l->reserved < h->spare[best]->reserved) best = i;
+  }
+  if (best < 0) return NULL;
+  Large *l = h->spare[best];
+  for (int i = best; i + 1 < LARGE_SPARES; ++i) h->spare[i] = h->spare[i + 1];
+  h->spare[LARGE_SPARES - 1] = NULL;
+  return l;
+}
+
 static PVOID large_alloc(Heap *h, ULONG flags, SIZE_T bytes) {
   const SIZE_T total = (SIZE_T)round_up((ULONGLONG)bytes + LARGE_HEADER, PAGE);
-  PVOID base = NULL;
-  SIZE_T size = total;
-  if (!NT_SUCCESS(NtAllocateVirtualMemory(NtCurrentProcess(), &base, 0, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) return NULL;
-  Large *l = (Large *)base;
-  l->reserved = l->committed = total;
+  Large *l = large_reuse(h, total);
+  if (l) {
+    /* (its pages hold what the block before left: zeros only where they are asked for - then to the end of its last page, as fresh pages have them: a zeroed
+     * block is zero past its size too) */
+    if ((flags | h->flags) & HEAP_FLAG_ZERO_MEMORY) memset((BYTE *)l + LARGE_HEADER, 0, total - LARGE_HEADER);
+  } else {
+    PVOID base = NULL;
+    SIZE_T size = total;
+    if (!NT_SUCCESS(NtAllocateVirtualMemory(NtCurrentProcess(), &base, 0, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) return NULL;
+    l = (Large *)base;
+    l->reserved = l->committed = total;
+  }
   l->asked = bytes;
   l->user_value = 0;
   l->user_flags = flags & 0xE00;
@@ -259,7 +304,7 @@ static PVOID large_alloc(Heap *h, ULONG flags, SIZE_T bytes) {
   Large **tail = &h->large;
   while (*tail) tail = &(*tail)->next;
   *tail = l;      /* (the list is in the order the blocks were made: HeapWalk reports them so) */
-  return (BYTE *)base + LARGE_HEADER;      /* (fresh pages are zero) */
+  return (BYTE *)l + LARGE_HEADER;      /* (fresh pages are zero; a kept block was cleared above where zeros were asked for) */
 }
 
 /* A chunk of `need` bytes (or a little more) from the free chunks, marked in use; the caller sets the rest of its header. Commits more of a region, or adds one, if there is no
@@ -414,9 +459,7 @@ static BOOLEAN heap_free_locked(Heap *h, PVOID memory) {
     Large **link = &h->large;
     while (*link != l) link = &(*link)->next;
     *link = l->next;
-    PVOID base = l;
-    SIZE_T zero = 0;
-    NtFreeVirtualMemory(NtCurrentProcess(), &base, &zero, MEM_RELEASE);
+    large_free(h, l);
     return TRUE;
   }
   Chunk *c = heap_chunk_of(h, memory);
@@ -741,6 +784,7 @@ EXPORT PVOID NTAPI RtlDestroyHeap(PVOID heap) {
   inner_lock(h);
   h->magic = 0;
   heaps_remove(h);
+  large_drop_spares(h);
   for (Large *l = h->large; l;) {
     Large *next = l->next;
     PVOID base = l;
@@ -780,6 +824,7 @@ EXPORT ULONG NTAPI RtlCompactHeap(PVOID heap, ULONG flags) {
   if (!heap_ok(h)) return 0;
   void *held = heap_lock_for(h, flags, 0);
   ULONGLONG best = 0;
+  large_drop_spares(h);      /* (compacting gives back what the heap holds without using it) */
   for (Chunk *c = h->free_list.next; c != &h->free_list; c = c->next) if (CHUNK_SIZE(c) > best) best = CHUNK_SIZE(c);
   heap_unlock_for(h, held);
   return best > 32 ? (ULONG)(best - 32) : 0;

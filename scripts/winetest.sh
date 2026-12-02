@@ -98,8 +98,8 @@ QEMU
   chmod +x "$out/qemu.sh"
   : > build/debugcon.log
   cmake -S . -B build -DTCOS_USERMODE_DEMO=OFF -DTCOS_WINE_TEST_PROGRAM="$PWD/$out/winerun.exe" "-DTCOS_WINE_TEST_FILES=$(IFS=';'; echo "${files[*]}")" -DQEMU="$PWD/$out/qemu.sh" >/dev/null
-  ninja -C build esp primary vars >"$out/build.log" 2>&1 || { tail -20 "$out/build.log"; exit 1; }
-  if [ "${WINETEST_GPU:-}" = venus ]; then ninja -C build run-gl >/dev/null 2>&1 || true; elif [ "${WINETEST_GPU:-}" = virgl ]; then ninja -C build run-virgl >/dev/null 2>&1 || true; else ninja -C build run-std >/dev/null 2>&1 || true; fi
+  cmake --build build -j "$(nproc)" --target esp primary vars >"$out/build.log" 2>&1 || { tail -20 "$out/build.log"; exit 1; }
+  if [ "${WINETEST_GPU:-}" = venus ]; then cmake --build build --target run-gl >/dev/null 2>&1 || true; elif [ "${WINETEST_GPU:-}" = virgl ]; then cmake --build build --target run-virgl >/dev/null 2>&1 || true; else cmake --build build --target run-std >/dev/null 2>&1 || true; fi
   [ -s "$out/hang-dump.txt" ] && { cat "$out/hang-dump.txt" >> "$out/$dll.hang"; rm -f "$out/hang-dump.txt"; }
   sed -n '/Windows test program/,$p' build/debugcon.log | { grep -av "^\[" || true; } | { grep -av "^  \(test program\|Windows test program\)" || true; } >> "$out/$dll.log"      # (-a: a console test writes control characters)
   # the tests that did not start in this round are the next round's; the one that started and never ended is recorded as hung

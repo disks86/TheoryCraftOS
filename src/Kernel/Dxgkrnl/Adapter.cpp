@@ -3179,7 +3179,10 @@ class Adapter::StreamRunner {
     bool constants_found = false;
     // (the constants: only as many as the pipeline's shaders can read - a constant buffer view names all of its buffer from its offset on, most of which no
     // shader of the draw declares -, and only looked at when the stream runs: the check has nothing to read them for)
+    // (a constant buffer's are read where they lie in its backing - a draw's block is some kilobytes, and gathering it into a block of the walk's own was a copy
+    // of all of it for every draw -; only root constants, a few words, are put together here)
     alignas(16) uint8_t block[graphics::kMaxPushConstantBytes];
+    ConstByteView constants;
     uint32_t block_bytes = 0;
     uint32_t constants_limit = adapter_.caps_.max_push_constant_bytes;
     if (const PipelineObject* reads = compute ? compute_ : pipeline_; reads && reads->pipeline()) {
@@ -3226,6 +3229,7 @@ class Adapter::StreamRunner {
           ByteWriter w(ByteView(block, sizeof block));
           for (uint32_t k = 0; k < rp.constant_count; ++k) w.le32(arg.values[k]);
           w.zeros(bytes - rp.constant_count * 4);   // (up to the multiple of 16)
+          constants = ConstByteView(block, block_bytes);
         }
       } else if (rp.type == RootParameterType::Cbv) {
         if (rp.space != 0 || rp.shader_register != 0 || constants_found || !arg.set) return refuse(__LINE__);
@@ -3233,8 +3237,7 @@ class Adapter::StreamRunner {
         const uint64_t avail = arg.allocation->desc().size - arg.offset;
         block_bytes = static_cast<uint32_t>(avail < constants_limit ? avail / 16 * 16 : constants_limit);
         if (block_bytes == 0 || block_bytes > sizeof block) return refuse(__LINE__);
-        ByteView out(block, block_bytes);
-        if (exec_ && !out.copy_from(arg.allocation->backing().subview(arg.offset, block_bytes))) return refuse(__LINE__);
+        if (exec_ && !ConstByteView(arg.allocation->backing()).try_subview(arg.offset, block_bytes, &constants)) return refuse(__LINE__);
       } else if (constants_only) {
         continue;
       } else if (rp.type == RootParameterType::Uav) {
@@ -3310,8 +3313,7 @@ class Adapter::StreamRunner {
               bindings_table_constants_ = true;   // (constants a table names: read with the table at every draw)
               block_bytes = static_cast<uint32_t>(d.size < constants_limit ? d.size / 16 * 16 : constants_limit);
               if (block_bytes == 0 || block_bytes > sizeof block || !use(d.allocation.get(), state::kVertexAndConstantBuffer)) return refuse(__LINE__);
-              ByteView out(block, block_bytes);
-              if (exec_ && !out.copy_from(d.allocation->backing().subview(d.offset, block_bytes))) return refuse(__LINE__);
+              if (exec_ && !ConstByteView(d.allocation->backing()).try_subview(d.offset, block_bytes, &constants)) return refuse(__LINE__);
             } else if (d.kind != DescriptorKind::Srv && d.kind != DescriptorKind::Uav && d.kind != DescriptorKind::Cbv && d.kind != DescriptorKind::UavTexture) {
               return refuse(__LINE__);
             } else if ((range.type == RangeType::Srv) != (d.kind == DescriptorKind::Srv) || (range.type == RangeType::Uav) != (d.kind == DescriptorKind::Uav || d.kind == DescriptorKind::UavTexture)) {
@@ -3322,13 +3324,13 @@ class Adapter::StreamRunner {
       }
     }
     if (constants_found && (block_bytes > adapter_.caps_.max_push_constant_bytes || block_bytes % 16)) return kBad;   // (as push_constants has it)
-    if (exec_ && constants_found && (!constants_sent_ || block_bytes != last_constants_bytes_ || __builtin_memcmp(block, last_constants_, block_bytes) != 0)) {
+    if (exec_ && constants_found && (!constants_sent_ || block_bytes != last_constants_bytes_ || __builtin_memcmp(constants.data(), last_constants_, block_bytes) != 0)) {
       const NtStatus s = ensure_cb();
       if (s != status::kSuccess) return s;
-      cb_->push_constants(block, block_bytes);
+      cb_->push_constants(constants.data(), block_bytes);
       constants_sent_ = true;
       last_constants_bytes_ = block_bytes;
-      ByteView(last_constants_, sizeof last_constants_).copy_from(ConstByteView(block, block_bytes));
+      ByteView(last_constants_, block_bytes).copy_from(constants);
     }
     return status::kSuccess;
   }
