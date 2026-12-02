@@ -1439,8 +1439,9 @@ class Adapter::StreamRunner {
     }
     if (both_planes(pipeline_->declared_units())) return refuse(__LINE__);   // (a depth buffer's two planes at once, read by the shaders)
     if (pipeline_->color_target_count() > pass_target_count_) return refuse(__LINE__);
-    for (uint32_t slot = 0; slot < graphics::kMaxStorageBuffers; ++slot)
-      if (pipeline_->storage_mask().test(slot) && !uav_bound_[slot]) return refuse(__LINE__);   // (a buffer the shaders read must be bound)
+    if (pipeline_->storage_mask().any())   // (most pipelines read none: not 256 slots looked at for every draw)
+      for (uint32_t slot = 0; slot < graphics::kMaxStorageBuffers; ++slot)
+        if (pipeline_->storage_mask().test(slot) && !uav_bound_[slot]) return refuse(__LINE__);   // (a buffer the shaders read must be bound)
     if (!images_fit(*pipeline_)) return refuse(__LINE__);   // (the storage images the shaders declare)
     if (pipeline_->blends()) {   // (an integer target takes no blending)
       if (is_integer(pass_color_->desc().format)) return refuse(__LINE__);
@@ -2654,10 +2655,34 @@ class Adapter::StreamRunner {
 
   // --- Direct3D 12 binding -----------------------------------------------------------------------------------------------------------------------------------
 
+  // The first place of `a` in the list. A draw asks this of every texture it binds, several times: the allocation remembers where it was found
+  // (Allocation::slot_hint), which holds when the list has it there and nowhere before - true of every list that names nothing twice, which is found out once.
   uint64_t slot_of(const Allocation* a) const {
+    if (!hints_known_) {
+      hints_known_ = true;
+      hints_ = true;
+      for (uint64_t i = allocations_.size(); i-- > 0;) allocations_[i]->set_slot_hint(static_cast<uint32_t>(i));
+      for (uint64_t i = 0; i < allocations_.size() && hints_; ++i) hints_ = allocations_[i]->slot_hint() == i;   // (named twice: the later place's hint was overwritten)
+    }
+    if (hints_) {
+      const uint32_t hint = a->slot_hint();
+      if (hint < allocations_.size() && allocations_[hint].get() == a) return hint;
+    }
     for (uint64_t i = 0; i < allocations_.size(); ++i)
-      if (allocations_[i].get() == a) return i;
+      if (allocations_[i].get() == a) {
+        if (hints_) a->set_slot_hint(static_cast<uint32_t>(i));   // (another walk's list has it elsewhere)
+        return i;
+      }
     return ~uint64_t{0};
+  }
+  // Where the note of an allocation's last use is (collected_uses_ when checking, replay_uses_ when running), + 1, by its place in the list: nullptr for one
+  // that is not in the list (or without memory), which is looked for among the notes.
+  uint32_t* use_place(const Allocation* a) {
+    const uint64_t slot = slot_of(a);
+    if (slot == ~uint64_t{0}) return nullptr;
+    while (use_places_.count() < allocations_.size())
+      if (!use_places_.push_back(0)) return nullptr;
+    return &use_places_[slot];
   }
   bool ensure_shadow() {
     if (shadow_.count() == allocations_.size()) return true;
@@ -2683,6 +2708,15 @@ class Adapter::StreamRunner {
   }
   // (the check: `a` is used by the command being checked - its last use so far)
   bool note_use(const Allocation* a) {
+    if (uint32_t* place = use_place(a)) {
+      if (*place) {
+        (*collected_uses_)[*place - 1].last_command = command_index_;
+        return true;
+      }
+      if (!collected_uses_->push_back(AllocationUse{a, command_index_})) return false;
+      *place = static_cast<uint32_t>(collected_uses_->count());
+      return true;
+    }
     for (AllocationUse& u : collected_uses_->view())
       if (u.allocation == a) {
         u.last_command = command_index_;
@@ -2692,6 +2726,16 @@ class Adapter::StreamRunner {
   }
   // (... or by an earlier command, `command`, which is its last use only if nothing later was noted)
   bool note_use_at(const Allocation* a, uint32_t command) {
+    if (uint32_t* place = use_place(a)) {
+      if (*place) {
+        AllocationUse& u = (*collected_uses_)[*place - 1];
+        if (u.last_command < command) u.last_command = command;
+        return true;
+      }
+      if (!collected_uses_->push_back(AllocationUse{a, command})) return false;
+      *place = static_cast<uint32_t>(collected_uses_->count());
+      return true;
+    }
     for (AllocationUse& u : collected_uses_->view())
       if (u.allocation == a) {
         if (u.last_command < command) u.last_command = command;
@@ -2907,12 +2951,14 @@ class Adapter::StreamRunner {
   }
   // The storage images a pipeline's shader declares: each bound and of what it declared.
   bool images_fit(const PipelineObject& p) const {
+    if (!p.image_mask().any()) return true;
     for (uint32_t slot = 0; slot < graphics::kMaxImageSlots; ++slot)
       if (p.image_mask().test(slot) && !image_fits(slot, p.image_dim(slot), p.image_return(slot))) return false;
     return true;
   }
   // After a dispatch or a draw: the storage images its shader declares have newer contents on the device; those that are mirrors that write back are noted to give them back.
   void note_images_written(const PipelineObject& p) {
+    if (!p.image_mask().any()) return;
     for (uint32_t slot = 0; slot < graphics::kMaxStorageImages; ++slot) {   // (the u# ones: the views of t# are read)
       if (!p.image_mask().test(slot) || !image_bound_[slot]) continue;
       mm_.note_gpu_write(*image_alloc_[slot]);
@@ -2989,11 +3035,18 @@ class Adapter::StreamRunner {
     return status::kSuccess;
   }
 
+  // A binding lowered to the words of the command that makes it (bind_texture and the like: at most 20), on the stack: a draw lowers every descriptor of its tables.
+  struct WordPacket {
+    uint8_t bytes[24 * 4];
+    ByteWriter writer{ByteView(bytes, sizeof bytes)};
+    void put32(uint32_t w) { writer.le32(w); }
+    ConstByteView view() const { return writer.ok() ? ConstByteView(writer.written()) : ConstByteView(); }
+  };
   NtStatus lower_texel_buffer(uint32_t slot, Allocation* a, uint64_t offset, uint64_t size, uint32_t format) {
     uint32_t index = 0;
     const uint32_t bytes = graphics::texel_bytes(static_cast<graphics::TexelFormat>(format));
     if (!a || !index_of(a, &index) || bytes == 0 || offset % bytes || size % bytes || offset / bytes > 0xFFFFFFFFu || size / bytes > 0xFFFFFFFFu) return refuse(__LINE__);
-    ByteBuffer packet(adapter_.allocator_);
+    WordPacket packet;
     for (uint32_t w : {slot, index, static_cast<uint32_t>(offset / bytes), static_cast<uint32_t>(size / bytes), format}) packet.put32(w);
     ByteReader reader(packet.view());
     return bind_texel_buffer(reader);
@@ -3002,7 +3055,7 @@ class Adapter::StreamRunner {
   NtStatus lower_uav_image(uint32_t slot, Allocation* a, const graphics::StorageImageView& v, uint32_t view_format) {
     uint32_t index = 0;
     if (!a || !index_of(a, &index)) return refuse(__LINE__);
-    ByteBuffer packet(adapter_.allocator_);
+    WordPacket packet;
     for (uint32_t w : {slot, index, v.level, v.first_layer, v.layer_count, view_format}) packet.put32(w);
     ByteReader reader(packet.view());
     return bind_uav_image(reader);
@@ -3263,7 +3316,7 @@ class Adapter::StreamRunner {
   NtStatus lower_texture(uint32_t unit, const Allocation* a, const graphics::SamplerDesc& sampler, const graphics::TextureView& view) {
     uint32_t index = 0;
     if (!a || !index_of(a, &index)) return refuse(__LINE__);   // (the allocation is in the list or the draw is refused)
-    ByteBuffer packet(adapter_.allocator_);
+    WordPacket packet;
     // (a descriptor's filters on a device that has no magnification filter of its own: the one filter, linear where either is - what such a device can come nearest with)
     graphics::SamplerDesc lowered = sampler;
     if (lowered.separate_mag && !(adapter_.caps_.features2 & graphics::kFeature2SeparateFilters)) {
@@ -3294,7 +3347,7 @@ class Adapter::StreamRunner {
   NtStatus lower_uav(uint32_t slot, Allocation* a, uint64_t offset, uint64_t size) {
     uint32_t index = 0;
     if (!a || !index_of(a, &index) || offset > 0xFFFFFFFFu || size > 0xFFFFFFFFu) return refuse(__LINE__);
-    ByteBuffer packet(adapter_.allocator_);
+    WordPacket packet;
     for (uint32_t w : {slot, index, static_cast<uint32_t>(offset), static_cast<uint32_t>(size)}) packet.put32(w);
     ByteReader reader(packet.view());
     return bind_uav(reader);
@@ -3349,6 +3402,8 @@ class Adapter::StreamRunner {
     uint32_t first = 0;                 // a table: its first descriptor in the heap
   } arguments_[kMaxRootParameters];
   List<const Allocation*> bindings_uses_{adapter_.allocator_};   // (the check: the allocations the last walk used)
+  mutable bool hints_known_ = false, hints_ = false;   // (slot_of: whether the allocations' hints can be trusted for this list)
+  List<uint32_t> use_places_{adapter_.allocator_};      // (use_place)
   List<uint32_t> shadow_{adapter_.allocator_};   // the resource state of each allocation of the list, as the barriers so far leave it (empty until one is asked)
   graphics::ICommandBuffer* cb_ = nullptr;
   // The state a stream builds up, to check the draws.

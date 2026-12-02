@@ -123,6 +123,10 @@ class Allocation {
   bool gpu_newer() const { return gpu_newer_; }   // the device holds contents the backing lacks (or will: a GPU write recorded and not yet run)
   // Query results that a stream's last command buffer has yet to write into it, or copy into it (Adapter::complete_pending_results).
   bool results_pending() const { return pending_results_ != 0; }
+  // Where a stream's walk found the allocation in its list last (StreamRunner::slot_of): a guess the walk checks against its list, so that whatever another
+  // walk left here does no harm.
+  uint32_t slot_hint() const { return __atomic_load_n(&slot_hint_, __ATOMIC_RELAXED); }
+  void set_slot_hint(uint32_t slot) const { __atomic_store_n(&slot_hint_, slot, __ATOMIC_RELAXED); }
   void add_pending_results() { ++pending_results_; }
   // Writes of it queued behind the work that uses it (Adapter::queue_write), and the context whose queue they are in: a stream of another context that
   // uses it has them run first (Kernel::render).
@@ -200,6 +204,7 @@ class Allocation {
   List<TileBinding> tiles_;            // a reserved buffer or texture: where each of its tiles is (a null heap: nowhere), in ReservedLayout's order for a texture
   bool reserved_ = false;
   bool state_tracked_ = false;
+  mutable uint32_t slot_hint_ = 0;
   uint32_t state_ = 0;
   uint64_t so_filled_ = 0;   // a stream output buffer: how far the last stream output into it got (kept while the device object is gone)
   uint64_t device_bytes_ = 0;    // what residency costs

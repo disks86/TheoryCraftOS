@@ -495,6 +495,29 @@ void test_texture_copy_mips() {
   w.draw(3);
   w.end_pass();
   CHECK(e.render(w, {rt, tex, vb}) == status::kSuccess && e.pixel(rt, 4, 4) == 0xFFC08040);
+  // The same allocations at other places of the next stream's list (where the walk before found them is only a guess: StreamRunner::slot_of), and a list that
+  // names the texture twice, bound through its second place.
+  CHECK(e.fill(tex, 0xFF2060A0));
+  CommandWriter w_moved(e.allocator);
+  w_moved.begin_pass(2, kNoAllocation, kPassClearColor, {0, 0, 0, 1}, 1, 0);
+  w_moved.bind_pipeline(pipe);
+  w_moved.bind_vertex_buffer(0);
+  w_moved.push_constants(floats(identity, 16));
+  w_moved.bind_texture(0, 1, graphics::SamplerDesc());
+  w_moved.draw(3);
+  w_moved.end_pass();
+  CHECK(e.render(w_moved, {vb, tex, rt}) == status::kSuccess && e.pixel(rt, 4, 4) == 0xFF2060A0);
+  CHECK(e.fill(tex, 0xFF705030));
+  CommandWriter w_twice(e.allocator);
+  w_twice.begin_pass(0, kNoAllocation, kPassClearColor, {0, 0, 0, 1}, 1, 0);
+  w_twice.bind_pipeline(pipe);
+  w_twice.bind_vertex_buffer(2);
+  w_twice.push_constants(floats(identity, 16));
+  w_twice.bind_texture(0, 3, graphics::SamplerDesc());
+  w_twice.draw(3);
+  w_twice.end_pass();
+  CHECK(e.render(w_twice, {rt, tex, vb, tex}) == status::kSuccess && e.pixel(rt, 4, 4) == 0xFF705030);
+  CHECK(e.render(w, {rt, tex, vb}) == status::kSuccess && e.pixel(rt, 4, 4) == 0xFF705030);   // (and the first list again)
   // Drawing with the texture unbound is refused.
   CommandWriter w_unbound(e.allocator);
   w_unbound.begin_pass(0, kNoAllocation, 0, {0, 0, 0, 0}, 1, 0);
