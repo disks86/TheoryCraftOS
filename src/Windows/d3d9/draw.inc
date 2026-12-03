@@ -291,10 +291,52 @@ static UINT draw_targets(const Dev *d, Surface **out) {
   }
   return n;
 }
-static ID3D12PipelineState *pipeline_get(Dev *d, const Shader *vs, const Shader *ps, D3DPRIMITIVETYPE type) {
+/* The vertices of a draw that the GPU reads in place: the inputs of the vertex shader as elements of the streams' buffers. */
+typedef struct Native {
+  DWORD place[SHADER_INPUTS], rate[SHADER_INPUTS];      /* (Pipeline.input_place, input_rate) */
+  UINT streams;                                         /* the streams read, a bit each */
+} Native;
+/* The DXGI format the input assembler reads a declaration type as - the same four floats decode_element makes of it, what the element has not being 0, 0, 0, 1 -,
+ * or DXGI_FORMAT_UNKNOWN for a type it has none for (integers that are not normalised, the 10-bit types). */
+static DXGI_FORMAT native_format(BYTE type) {
+  switch (type) {
+    case D3DDECLTYPE_FLOAT1: return DXGI_FORMAT_R32_FLOAT;
+    case D3DDECLTYPE_FLOAT2: return DXGI_FORMAT_R32G32_FLOAT;
+    case D3DDECLTYPE_FLOAT3: return DXGI_FORMAT_R32G32B32_FLOAT;
+    case D3DDECLTYPE_FLOAT4: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    case D3DDECLTYPE_D3DCOLOR: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case D3DDECLTYPE_UBYTE4N: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case D3DDECLTYPE_SHORT2N: return DXGI_FORMAT_R16G16_SNORM;
+    case D3DDECLTYPE_SHORT4N: return DXGI_FORMAT_R16G16B16A16_SNORM;
+    case D3DDECLTYPE_USHORT2N: return DXGI_FORMAT_R16G16_UNORM;
+    case D3DDECLTYPE_USHORT4N: return DXGI_FORMAT_R16G16B16A16_UNORM;
+    case D3DDECLTYPE_FLOAT16_2: return DXGI_FORMAT_R16G16_FLOAT;
+    case D3DDECLTYPE_FLOAT16_4: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    default: return DXGI_FORMAT_UNKNOWN;
+  }
+}
+static DWORD pipeline_hash(const Pipeline *key) {
+  const BYTE *p = (const BYTE *)key;
+  DWORD h = 2166136261u;
+  for (UINT i = 0; i < offsetof(Pipeline, state); ++i) h = (h ^ p[i]) * 16777619u;
+  return h;
+}
+/* Every pipeline let go of (the list that may use them sent first). */
+static void pipelines_drop(Dev *d) {
+  flush(d);
+  for (UINT i = 0; i < d->pipeline_count; ++i) ID3D12PipelineState_Release(d->pipelines[i].state);
+  d->pipeline_count = 0;
+  memset(d->pipeline_slot, 0, sizeof d->pipeline_slot);
+}
+static ID3D12PipelineState *pipeline_get(Dev *d, const Shader *vs, const Shader *ps, D3DPRIMITIVETYPE type, const Native *native) {
   const DWORD *rs = d->state.rs;
   Pipeline key;
   memset(&key, 0, sizeof key);
+  if (native) {
+    key.native = 1;
+    memcpy(key.input_place, native->place, sizeof key.input_place);
+    memcpy(key.input_rate, native->rate, sizeof key.input_rate);
+  }
   key.topology = type == D3DPT_POINTLIST ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT : type == D3DPT_LINELIST || type == D3DPT_LINESTRIP ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
                                                                                                                                  : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
   key.depth_format = d->depth ? (DWORD)depth_dxgi(d->depth->tex->format) : 0;
@@ -364,14 +406,10 @@ static ID3D12PipelineState *pipeline_get(Dev *d, const Shader *vs, const Shader 
     key.bias = (DWORD)(INT)(units > 2147483647.0 ? 2147483647.0 : units < -2147483648.0 ? -2147483648.0 : (units < 0 ? units - 0.5 : units + 0.5));
     key.slope = slope == slope ? rs[D3DRS_SLOPESCALEDEPTHBIAS] : 0;
   }
-  Pipeline *oldest = &d->pipelines[0];
-  for (UINT i = 0; i < d->pipeline_count; ++i) {
-    Pipeline *p = &d->pipelines[i];
-    if (memcmp(p, &key, offsetof(Pipeline, state)) == 0) {
-      p->last_used = ++d->pipeline_clock;
-      return p->state;
-    }
-    if (p->last_used < oldest->last_used) oldest = p;
+  key.hash = pipeline_hash(&key);
+  for (UINT at = key.hash & (PIPELINE_SLOTS - 1); d->pipeline_slot[at]; at = (at + 1) & (PIPELINE_SLOTS - 1)) {
+    const Pipeline *p = &d->pipelines[d->pipeline_slot[at] - 1];
+    if (p->hash == key.hash && memcmp(p, &key, offsetof(Pipeline, state)) == 0) return p->state;
   }
 
   /* The fixed-function vertex shader's inputs: the position, the colour, the fog factor and specular colour (TEXCOORD8), and the eight sets of
@@ -388,7 +426,16 @@ static ID3D12PipelineState *pipeline_get(Dev *d, const Shader *vs, const Shader 
   /* (a program's vertex shader: its inputs are "ATTR" and the number of the register, each four floats, in the order the vertices are decoded in) */
   D3D12_INPUT_ELEMENT_DESC inputs[SHADER_INPUTS];
   for (UINT i = 0; vs && i < vs->input_count; ++i) {
-    const D3D12_INPUT_ELEMENT_DESC input = {"ATTR", vs->inputs[i].reg, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16 * i, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0};
+    D3D12_INPUT_ELEMENT_DESC input = {"ATTR", vs->inputs[i].reg, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16 * i, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0};
+    if (native) {      /* (read in place: the element of the stream's buffer, in its own type) */
+      input.Format = native_format((BYTE)(native->place[i] >> 8));
+      input.InputSlot = native->place[i] & 0xFF;
+      input.AlignedByteOffset = native->place[i] >> 16;
+      if (native->rate[i]) {
+        input.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
+        input.InstanceDataStepRate = native->rate[i] & 0x7FFFFFFFu;
+      }
+    }
     inputs[i] = input;
   }
   pd.pRootSignature = root_get(d, texture_slots(ps));
@@ -448,23 +495,17 @@ static ID3D12PipelineState *pipeline_get(Dev *d, const Shader *vs, const Shader 
   if (FAILED(ID3D12Device_CreateGraphicsPipelineState(d->d12, &pd, &IID_ID3D12PipelineState, (void **)&state)) || !state) {
     /* (the system has only so many shaders at a time: without the pipelines that are kept there may be room) */
     if (!d->pipeline_count) return NULL;
-    flush(d);      /* (a recorded draw may use one of them) */
-    for (UINT i = 0; i < d->pipeline_count; ++i) ID3D12PipelineState_Release(d->pipelines[i].state);
-    d->pipeline_count = 0;
-    oldest = &d->pipelines[0];
+    pipelines_drop(d);
     state = NULL;
     if (FAILED(TcosD3D12PipelineOptions(d->d12, vs ? vs->registers : VERTEX_REGISTERS, 0))) return NULL;
     if (FAILED(ID3D12Device_CreateGraphicsPipelineState(d->d12, &pd, &IID_ID3D12PipelineState, (void **)&state)) || !state) return NULL;
   }
-  const BOOL full = d->pipeline_count >= PIPELINES;
-  Pipeline *slot = full ? oldest : &d->pipelines[d->pipeline_count++];
-  if (full) {
-    flush(d);      /* (a recorded draw may use the one that goes) */
-    ID3D12PipelineState_Release(slot->state);
-  }
-  *slot = key;
-  slot->state = state;
-  slot->last_used = ++d->pipeline_clock;
+  if (d->pipeline_count >= PIPELINES) pipelines_drop(d);      /* (full: all of them go, and those still drawn with are made again) */
+  UINT at = key.hash & (PIPELINE_SLOTS - 1);
+  while (d->pipeline_slot[at]) at = (at + 1) & (PIPELINE_SLOTS - 1);
+  d->pipelines[d->pipeline_count] = key;
+  d->pipelines[d->pipeline_count].state = state;
+  d->pipeline_slot[at] = (WORD)++d->pipeline_count;
   return state;
 }
 
@@ -886,6 +927,151 @@ static UINT primitive_elements(D3DPRIMITIVETYPE type, UINT primitives) {
   }
 }
 
+/* What every draw records before its vertices: the targets, viewport and scissor rectangle when they changed, the root signature, the pipeline, the topology,
+ * the stencil reference and the blend factor. */
+static HRESULT draw_setup(Dev *d, ID3D12PipelineState *pipeline, D3DPRIMITIVETYPE draw_type, UINT slots) {
+  if (d->open_queries) queries_before_draw(d);      /* (occlusion queries count from the first draw after their begin) */
+  ID3D12GraphicsCommandList *list = d->list;
+  const BOOL depth = d->depth != NULL;
+  if (d->targets_dirty) {
+    const State *s = &d->state;
+    ID3D12DescriptorHeap *heaps[2] = {d->view_heap, d->sampler_heap};
+    ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 2, heaps);
+    Surface *targets[TARGETS];
+    D3D12_CPU_DESCRIPTOR_HANDLE target_views[TARGETS];
+    const UINT target_count = draw_targets(d, targets);
+    for (UINT i = 0; i < target_count; ++i) {
+      target_views[i] = surface_target_view(d, targets[i]);
+      if (!target_views[i].ptr) return E_OUTOFMEMORY;
+    }
+    ID3D12GraphicsCommandList_OMSetRenderTargets(list, target_count, target_views, FALSE, depth ? &d->depth->tex->view : NULL);
+    D3D12_VIEWPORT vp = {(FLOAT)s->viewport.X, (FLOAT)s->viewport.Y, (FLOAT)s->viewport.Width, (FLOAT)s->viewport.Height, s->viewport.MinZ, s->viewport.MaxZ};
+    D3D12_RECT sc = {(LONG)s->viewport.X, (LONG)s->viewport.Y, (LONG)(s->viewport.X + s->viewport.Width), (LONG)(s->viewport.Y + s->viewport.Height)};
+    if (s->rs[D3DRS_SCISSORTESTENABLE]) {      /* (the rectangle, inside the viewport) */
+      if (s->scissor.left > sc.left) sc.left = s->scissor.left;
+      if (s->scissor.top > sc.top) sc.top = s->scissor.top;
+      if (s->scissor.right < sc.right) sc.right = s->scissor.right;
+      if (s->scissor.bottom < sc.bottom) sc.bottom = s->scissor.bottom;
+      if (sc.right < sc.left) sc.right = sc.left;
+      if (sc.bottom < sc.top) sc.bottom = sc.top;
+    }
+    ID3D12GraphicsCommandList_RSSetViewports(list, 1, &vp);
+    ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &sc);
+    d->targets_dirty = 0;
+  }
+  ID3D12RootSignature *root = root_get(d, slots);      /* (there: the pipeline was made with it) */
+  if (d->root_set != root) {
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, root);
+    d->root_set = root;
+  }
+  ID3D12GraphicsCommandList_SetPipelineState(list, pipeline);
+  ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, draw_type == D3DPT_POINTLIST ? D3D_PRIMITIVE_TOPOLOGY_POINTLIST : draw_type == D3DPT_LINELIST ? D3D_PRIMITIVE_TOPOLOGY_LINELIST
+                                                         : draw_type == D3DPT_LINESTRIP ? D3D_PRIMITIVE_TOPOLOGY_LINESTRIP
+                                                         : draw_type == D3DPT_TRIANGLESTRIP ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  ID3D12GraphicsCommandList_OMSetStencilRef(list, d->state.rs[D3DRS_STENCILREF] & 0xFF);
+  {
+    /* (D3DRS_BLENDFACTOR: a D3DCOLOR, alpha in the top byte) */
+    const DWORD c = d->state.rs[D3DRS_BLENDFACTOR];
+    const float factor[4] = {((c >> 16) & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f, (c & 0xFF) / 255.0f, (c >> 24) / 255.0f};
+    ID3D12GraphicsCommandList_OMSetBlendFactor(list, factor);
+  }
+  return D3D_OK;
+}
+/* After a draw is recorded: what it sampled and drew into is in use by the list. */
+static void draw_marks(Dev *d, UINT slots) {
+  Tex *target = d->target[0]->tex;
+  const BOOL depth = d->depth != NULL;
+  for (UINT i = 0; i < slots; ++i)
+    if (d->state.tex[i]) ((Tex *)d->state.tex[i])->used = ((Tex *)d->state.tex[i])->sampled = d->epoch;
+  target->used = d->epoch;
+  for (UINT i = 1; i < TARGETS && d->target[i]; ++i) d->target[i]->tex->used = d->epoch;
+  if (depth) {
+    d->depth->tex->used = d->epoch;
+    for (UINT i = 0; i < d->clear_count;) {      /* (its clear is done by the pass this draw begins) */
+      if (d->clears[i].depth == d->depth->tex) d->clears[i] = d->clears[--d->clear_count]; else ++i;
+    }
+  }
+  d->recorded = 1;
+}
+
+/* A draw whose vertices the GPU reads in place: the streams' buffers are bound as they are, each input of the program's vertex shader an element of the
+ * declaration in its own type, and an indexed draw reads the index buffer. Nothing is decoded or copied, so the draw costs what its commands cost whatever
+ * the size of the mesh (decoded, a mesh of a few thousand vertices filled the vertex ring, and the list was sent every few draws).
+ * S_FALSE - nothing recorded, the caller decodes the vertices - when it cannot be: no vertex shader of the program's (the fixed-function vertex stage is
+ * done on the CPU), positions that are pixels, a triangle fan, an input the vertices have not or of a type the input assembler has none for, a stream
+ * without a buffer of the GPU's or with a stride of 0, vertices outside a stream, or no pipeline.
+ * `first_vertex`, `vertices`: the vertices the draw reads (for the check against the streams). `start`: the first index, or the first vertex.
+ * `instances`: stream 0's D3DSTREAMSOURCE_INDEXEDDATA count (1 without). */
+static HRESULT draw_native(Dev *d, D3DPRIMITIVETYPE type, UINT primitives, BOOL indexed, INT base, UINT first_vertex, UINT vertices, UINT start, UINT instances) {
+  const UINT elements = primitive_elements(type, primitives);
+  const Shader *vs = d->state.vs;
+  if (!elements || !d->target[0] || !vs || !vs->input_count || type == D3DPT_TRIANGLEFAN || (!d->state.decl && !d->state.fvf) || !instances) return S_FALSE;
+  Layout layout;
+  D3DVERTEXELEMENT9 fvf[16];
+  const D3DVERTEXELEMENT9 *declared = d->state.decl ? d->state.decl->elements : fvf;
+  if (d->state.decl) layout = d->state.decl->layout;
+  else layout_of_elements(fvf, fvf_elements(d->state.fvf, fvf), &layout);
+  if (layout.transformed) return S_FALSE;
+  const Shader *ps = d->state.ps ? d->state.ps : fixed_shader_get(d);
+  if (!ps || constant_registers(vs, ps) > CONSTANT_REGISTERS) return S_FALSE;
+  Buffer *ib = d->state.indices;
+  if (indexed && (!ib || !ib->gpu)) return S_FALSE;
+  Attribute inputs[SHADER_INPUTS];
+  shader_attributes(vs, declared, inputs);
+  Native native;
+  memset(&native, 0, sizeof native);
+  for (UINT i = 0; i < vs->input_count; ++i) {
+    const Attribute *a = &inputs[i];
+    if (a->type == 255 || native_format(a->type) == DXGI_FORMAT_UNKNOWN) return S_FALSE;
+    const Stream *s = &d->state.stream[a->stream];
+    if (!s->buffer || !s->buffer->gpu || !s->stride || s->offset >= s->buffer->length) return S_FALSE;
+    const BOOL instanced = (s->freq & D3DSTREAMSOURCE_INSTANCEDATA) != 0;
+    const UINT every = s->freq & ~(D3DSTREAMSOURCE_INDEXEDDATA | D3DSTREAMSOURCE_INSTANCEDATA);
+    /* (the last element read: a vertex, or the instance data's - element instance / n, element 0 when n is 0) */
+    const UINT64 last = instanced ? (every ? (instances - 1) / every : 0) : (UINT64)first_vertex + vertices - 1;
+    if (last * s->stride + a->offset + type_bytes(a->type) > s->buffer->length - s->offset) return S_FALSE;
+    native.place[i] = a->stream | (DWORD)a->type << 8 | (DWORD)a->offset << 16;
+    native.rate[i] = instanced ? 0x80000000u | every : 0;
+    native.streams |= 1u << a->stream;
+  }
+  const UINT slots = texture_slots(ps);
+
+  /* what may have to send the list first */
+  settle(d, d->target[0]->tex->sampled);      /* (a texture the list's draws sampled cannot become its target) */
+  for (UINT i = 1; i < TARGETS && d->target[i]; ++i) settle(d, d->target[i]->tex->sampled);
+  textures_refresh(d, ps);
+  if (d->constant_used + ((constant_registers(vs, ps) * 16 + 255) & ~255u) > CONSTANT_RING || d->view_used + slots > VIEW_HEAP || d->sampler_used + slots > VIEW_HEAP ||
+      (d->open_queries && queries_need_slots(d)))
+    flush(d);
+  ID3D12PipelineState *pipeline = pipeline_get(d, vs, ps, type, &native);
+  if (!pipeline) return S_FALSE;
+  const HRESULT set = draw_setup(d, pipeline, type, slots);
+  if (FAILED(set)) return set;
+  ID3D12GraphicsCommandList *list = d->list;
+  for (UINT i = 0; i < STREAMS; ++i) {
+    if (!(native.streams >> i & 1)) continue;
+    const Stream *s = &d->state.stream[i];
+    const D3D12_VERTEX_BUFFER_VIEW view = {ID3D12Resource_GetGPUVirtualAddress(s->buffer->gpu) + s->offset, s->buffer->length - s->offset, s->stride};
+    ID3D12GraphicsCommandList_IASetVertexBuffers(list, i, 1, &view);
+    s->buffer->used = d->epoch;
+  }
+  ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(list, 0, constants_of(d, &layout, vs, ps, d->state.ps == NULL));
+  tables_of(d, slots, ps);
+  D3D12_GPU_DESCRIPTOR_HANDLE views = {d->table_views}, samplers = {d->table_samplers};
+  ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, 1, views);
+  ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, 2, samplers);
+  if (indexed) {
+    const D3D12_INDEX_BUFFER_VIEW index_view = {ID3D12Resource_GetGPUVirtualAddress(ib->gpu), ib->length, ib->format == D3DFMT_INDEX32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT};
+    ID3D12GraphicsCommandList_IASetIndexBuffer(list, &index_view);
+    ID3D12GraphicsCommandList_DrawIndexedInstanced(list, elements, instances, start, base, 0);
+    ib->used = d->epoch;
+  } else {
+    ID3D12GraphicsCommandList_DrawInstanced(list, elements, 1, start, 0);
+  }
+  draw_marks(d, slots);
+  return D3D_OK;
+}
+
 /* One draw. `sources`: the streams. The vertices it reads are `first_vertex .. first_vertex + vertices - 1` of the streams. `indices` (or NULL):
  * `elements` indices of `index_bytes` bytes each, which count from the vertex `index_base` of the streams - an index i reads vertex index_base + i,
  * and first_vertex is the lowest such vertex. Without indices the draw reads `elements` vertices from first_vertex on. */
@@ -939,7 +1125,7 @@ static HRESULT draw(Dev *d, D3DPRIMITIVETYPE type, UINT primitives, const Source
       d->view_used + slots > VIEW_HEAP || d->sampler_used + slots > VIEW_HEAP || (d->open_queries && queries_need_slots(d)))
     flush(d);
   const D3DPRIMITIVETYPE draw_type = !flat ? type : type == D3DPT_LINELIST || type == D3DPT_LINESTRIP ? D3DPT_LINELIST : D3DPT_TRIANGLELIST;
-  ID3D12PipelineState *pipeline = pipeline_get(d, vs, ps, draw_type);
+  ID3D12PipelineState *pipeline = pipeline_get(d, vs, ps, draw_type, NULL);
   if (!pipeline) return D3DERR_INVALIDCALL;
 
   /* the vertices, and the indices counted from the first of them */
@@ -1026,52 +1212,11 @@ static HRESULT draw(Dev *d, D3DPRIMITIVETYPE type, UINT primitives, const Source
     d->vertex_used += flat_vertices * stride;
   }
 
-  if (d->open_queries) queries_before_draw(d);      /* (occlusion queries count from the first draw after their begin) */
-  ID3D12GraphicsCommandList *list = d->list;
-  Tex *target = d->target[0]->tex;
-  const BOOL depth = d->depth != NULL;
-  if (d->targets_dirty) {
-    const State *s = &d->state;
-    ID3D12DescriptorHeap *heaps[2] = {d->view_heap, d->sampler_heap};
-    ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 2, heaps);
-    Surface *targets[TARGETS];
-    D3D12_CPU_DESCRIPTOR_HANDLE target_views[TARGETS];
-    const UINT target_count = draw_targets(d, targets);
-    for (UINT i = 0; i < target_count; ++i) {
-      target_views[i] = surface_target_view(d, targets[i]);
-      if (!target_views[i].ptr) return E_OUTOFMEMORY;
-    }
-    ID3D12GraphicsCommandList_OMSetRenderTargets(list, target_count, target_views, FALSE, depth ? &d->depth->tex->view : NULL);
-    D3D12_VIEWPORT vp = {(FLOAT)s->viewport.X, (FLOAT)s->viewport.Y, (FLOAT)s->viewport.Width, (FLOAT)s->viewport.Height, s->viewport.MinZ, s->viewport.MaxZ};
-    D3D12_RECT sc = {(LONG)s->viewport.X, (LONG)s->viewport.Y, (LONG)(s->viewport.X + s->viewport.Width), (LONG)(s->viewport.Y + s->viewport.Height)};
-    if (s->rs[D3DRS_SCISSORTESTENABLE]) {      /* (the rectangle, inside the viewport) */
-      if (s->scissor.left > sc.left) sc.left = s->scissor.left;
-      if (s->scissor.top > sc.top) sc.top = s->scissor.top;
-      if (s->scissor.right < sc.right) sc.right = s->scissor.right;
-      if (s->scissor.bottom < sc.bottom) sc.bottom = s->scissor.bottom;
-      if (sc.right < sc.left) sc.right = sc.left;
-      if (sc.bottom < sc.top) sc.bottom = sc.top;
-    }
-    ID3D12GraphicsCommandList_RSSetViewports(list, 1, &vp);
-    ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &sc);
-    d->targets_dirty = 0;
-  }
-  ID3D12RootSignature *root = root_get(d, slots);      /* (there: the pipeline was made with it) */
-  if (d->root_set != root) {
-    ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, root);
-    d->root_set = root;
-  }
-  ID3D12GraphicsCommandList_SetPipelineState(list, pipeline);
-  ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, draw_type == D3DPT_POINTLIST ? D3D_PRIMITIVE_TOPOLOGY_POINTLIST : draw_type == D3DPT_LINELIST ? D3D_PRIMITIVE_TOPOLOGY_LINELIST
-                                                         : draw_type == D3DPT_LINESTRIP ? D3D_PRIMITIVE_TOPOLOGY_LINESTRIP
-                                                         : draw_type == D3DPT_TRIANGLESTRIP ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-  ID3D12GraphicsCommandList_OMSetStencilRef(list, d->state.rs[D3DRS_STENCILREF] & 0xFF);
   {
-    /* (D3DRS_BLENDFACTOR: a D3DCOLOR, alpha in the top byte) */
-    const DWORD c = d->state.rs[D3DRS_BLENDFACTOR];
-    const float factor[4] = {((c >> 16) & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f, (c & 0xFF) / 255.0f, (c >> 24) / 255.0f};
-    ID3D12GraphicsCommandList_OMSetBlendFactor(list, factor);
+    const HRESULT set = draw_setup(d, pipeline, draw_type, slots);
+    if (FAILED(set)) return set;
   }
+  ID3D12GraphicsCommandList *list = d->list;
   D3D12_VERTEX_BUFFER_VIEW vertex_view = {ID3D12Resource_GetGPUVirtualAddress(d->vertex_ring) + (flat ? flat_at : vertex_at), (flat ? flat_vertices : vertices) * stride, stride};
   ID3D12GraphicsCommandList_IASetVertexBuffers(list, 0, 1, &vertex_view);
   ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(list, 0, constants_of(d, &layout, vs, ps, d->state.ps == NULL));
@@ -1093,17 +1238,7 @@ static HRESULT draw(Dev *d, D3DPRIMITIVETYPE type, UINT primitives, const Source
     ID3D12GraphicsCommandList_DrawInstanced(list, vertices, 1, 0, 0);
   }
 
-  for (UINT i = 0; i < slots; ++i)
-    if (d->state.tex[i]) ((Tex *)d->state.tex[i])->used = ((Tex *)d->state.tex[i])->sampled = d->epoch;
-  target->used = d->epoch;
-  for (UINT i = 1; i < TARGETS && d->target[i]; ++i) d->target[i]->tex->used = d->epoch;
-  if (depth) {
-    d->depth->tex->used = d->epoch;
-    for (UINT i = 0; i < d->clear_count;) {      /* (its clear is done by the pass this draw begins) */
-      if (d->clears[i].depth == d->depth->tex) d->clears[i] = d->clears[--d->clear_count]; else ++i;
-    }
-  }
-  d->recorded = 1;
+  draw_marks(d, slots);
   return D3D_OK;
 }
 
@@ -1129,8 +1264,11 @@ static void instance_sources(Dev *d, Source *sources, UINT instance) {
 static HRESULT STDMETHODCALLTYPE dev_DrawPrimitive(Dev *d, D3DPRIMITIVETYPE type, UINT start, UINT primitives) {
   Source sources[STREAMS];
   EnterCriticalSection(&d->lock);
-  stream_sources(d, sources);
-  const HRESULT hr = draw(d, type, primitives, sources, start, 0, NULL, 0, 0);
+  HRESULT hr = draw_native(d, type, primitives, FALSE, 0, start, primitive_elements(type, primitives), start, 1);
+  if (hr == S_FALSE) {
+    stream_sources(d, sources);
+    hr = draw(d, type, primitives, sources, start, 0, NULL, 0, 0);
+  }
   LeaveCriticalSection(&d->lock);
   return hr;
 }
@@ -1148,11 +1286,13 @@ static HRESULT STDMETHODCALLTYPE dev_DrawIndexedPrimitive(Dev *d, D3DPRIMITIVETY
   /* Instancing: stream 0's D3DSTREAMSOURCE_INDEXEDDATA | n draws the indices n times (n = 0: no instance), the instance data streams stepping with the instances. */
   const DWORD freq0 = d->state.stream[0].freq;
   const UINT instances = freq0 & D3DSTREAMSOURCE_INDEXEDDATA ? freq0 & ~D3DSTREAMSOURCE_INDEXEDDATA : 1;
-  HRESULT hr = D3D_OK;
-  for (UINT instance = 0; instance < instances && SUCCEEDED(hr); ++instance) {
+  HRESULT hr = draw_native(d, type, primitives, TRUE, base, (UINT)(base + (INT)lowest), vertices, start, instances);
+  for (UINT instance = 0; hr == S_FALSE && instance < instances; ++instance) {
     instance_sources(d, sources, instance);
     hr = draw(d, type, primitives, sources, (UINT)(base + (INT)lowest), vertices, ib->data + (SIZE_T)start * index_bytes, index_bytes, base);
+    if (SUCCEEDED(hr) && instance + 1 < instances) hr = S_FALSE;      /* (the next instance) */
   }
+  if (hr == S_FALSE) hr = D3D_OK;      /* (no instance at all: nothing drawn) */
   LeaveCriticalSection(&d->lock);
   return hr;
 }
@@ -1414,6 +1554,8 @@ static HRESULT STDMETHODCALLTYPE dev_ProcessVertices(Dev *d, UINT src_start, UIN
       d->clip_status.ClipUnion = clip_union;
       d->clip_status.ClipIntersection = clip_intersection;
     }
+    settle(d, out->used);      /* (recorded draws that bind the destination read what it had) */
+    buffer_written(out, dst_index * o.stride, (dst_index + count) * o.stride);
   }
   if (blend) {
     s->world[0] = world;

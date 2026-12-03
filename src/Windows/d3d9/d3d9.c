@@ -98,7 +98,8 @@ __asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
 #define VIEW_HEAP 4096u
 #define RTV_SLOTS 256u
 #define DSV_SLOTS 64u
-#define PIPELINES 64u
+#define PIPELINES 2048u               /* the pipelines kept: a game draws with hundreds of combinations of shaders and states a frame, and making one again translates its shaders again */
+#define PIPELINE_SLOTS 4096u          /* (the table they are found through: a power of two, twice the pipelines) */
 #define RENDER_STATES 256u
 #define SAMPLER_STATES 14u             /* D3DSAMP_ADDRESSU (1) .. D3DSAMP_DMAPOFFSET (13) */
 #define STAGE_STATES 34u               /* D3DTSS_COLOROP (1) .. D3DTSS_CONSTANT (32), and TCOS_TSS_KEY_KILL */
@@ -146,8 +147,14 @@ typedef struct Child {
 } Child;
 static LONG g_next_id;
 
-typedef struct Buffer {      /* a vertex or an index buffer: plain memory, read when something is drawn from it */
+/* A vertex or an index buffer. Its memory (`data`) is the CPU copy of a Direct3D 12 upload buffer (`gpu`) when that could be made: a draw whose vertices the
+ * GPU can read as they are binds it (draw_native), and d3d12.dll sends the bytes written since the last list with the next one (Unlock says which). A draw
+ * that cannot (the fixed-function vertex stage, a type the input assembler has not) decodes the vertices from the same memory. Without `gpu` it is plain memory. */
+typedef struct Buffer {
   Child c;
+  ID3D12Resource *gpu;
+  UINT used;                 /* the list (Dev.epoch) whose draws bind it */
+  UINT written_lo, written_hi;   /* what the locks that are open may write */
   UINT length;
   DWORD usage, fvf;
   D3DFORMAT format;          /* an index buffer's */
@@ -326,8 +333,11 @@ typedef struct Pipeline {
   DWORD targets;                 /* the render targets drawn into (1 .. 4) */
   DWORD extra_format[3];         /* the formats of targets 1 .. 3 */
   DWORD extra_write;             /* their D3DRS_COLORWRITEENABLE1 .. 3, four bits each */
+  /* the vertices read in place (draw_native): 1, and for each input of the vertex shader where it is (stream | type << 8 | offset << 16) and how it steps
+   * (0 per vertex; 0x80000000 | n: per instance, every n instances) */
+  DWORD native, input_place[SHADER_INPUTS], input_rate[SHADER_INPUTS];
   ID3D12PipelineState *state;
-  UINT last_used;
+  DWORD hash;                    /* (of the key above) */
 } Pipeline;
 
 /* The pixel shader of a set-up of the texture stages (ff_stages.h), made when a draw first came with it. */
@@ -393,7 +403,8 @@ struct Dev {
   int recorded;
   int targets_dirty;             /* the next draw sets the render target, the viewport and the scissor rectangle again */
   Pipeline pipelines[PIPELINES];
-  UINT pipeline_count, pipeline_clock;
+  WORD pipeline_slot[PIPELINE_SLOTS];      /* (by the key's hash, linear probing: the pipeline's index and one, 0 none) */
+  UINT pipeline_count;
   FixedShader fixed[FIXED_SHADERS];      /* (the shaders hold no reference of the device) */
   UINT fixed_count, fixed_clock;
   PendingClear clears[4];

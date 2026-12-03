@@ -1721,7 +1721,7 @@ static void test_declaration_types_and_instancing(void) {
     {D3DDECLTYPE_FLOAT16_2, {W16(0x3800), W16(0xBC00)}, 191, 0, 128, "FLOAT16_2"},
     {D3DDECLTYPE_FLOAT16_4, {W16(0), W16(0x3C00), W16(0xB800), W16(0)}, 128, 255, 64, "FLOAT16_4"},
   };
-  int types_ok = 0;
+  int types_ok = 0, buffers_ok = 0;
   for (UINT i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
     const D3DVERTEXELEMENT9 elements[3] = {{0, 0, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_POSITION, 0}, {0, 12, cases[i].type, 0, D3DDECLUSAGE_COLOR, 0}, D3DDECL_END()};
     IDirect3DVertexDeclaration9 *declaration = NULL;
@@ -1736,9 +1736,89 @@ static void test_declaration_types_and_instancing(void) {
     read_back();
     if (near_colour(pixel(32, 32), cases[i].r, cases[i].g, cases[i].b)) ++types_ok;
     else printf("d3d9test: (%s)\n", cases[i].name);
+    /* (the same vertices from a vertex buffer: the draw may bind the buffer as it is instead of decoding it) */
+    IDirect3DVertexBuffer9 *buffer = NULL;
+    void *memory = NULL;
+    if (SUCCEEDED(IDirect3DDevice9_CreateVertexBuffer(g_device, sizeof vertices, 0, 0, D3DPOOL_DEFAULT, &buffer, NULL)) && buffer &&
+        SUCCEEDED(IDirect3DVertexBuffer9_Lock(buffer, 0, 0, &memory, 0)) && memory) {
+      memcpy(memory, vertices, sizeof vertices);
+      IDirect3DVertexBuffer9_Unlock(buffer);
+      IDirect3DDevice9_SetStreamSource(g_device, 0, buffer, 0, 28);
+      clear(0xFF000000);
+      IDirect3DDevice9_DrawPrimitive(g_device, D3DPT_TRIANGLELIST, 0, 1);
+      read_back();
+      if (near_colour(pixel(32, 32), cases[i].r, cases[i].g, cases[i].b)) ++buffers_ok;
+      else printf("d3d9test: (%s from a vertex buffer)\n", cases[i].name);
+      IDirect3DDevice9_SetStreamSource(g_device, 0, NULL, 0, 0);
+    }
+    if (buffer) IDirect3DVertexBuffer9_Release(buffer);
     IDirect3DVertexDeclaration9_Release(declaration);
   }
   check(types_ok == (int)(sizeof cases / sizeof cases[0]), "every declaration type reaches the vertex shader as Direct3D 9 reads it (UDEC3, DEC3N, the normalised ones, half floats)");
+  check(buffers_ok == (int)(sizeof cases / sizeof cases[0]), "... and the same from a vertex buffer");
+  {
+    /* A buffer written between two draws: the first draw has what the buffer held when it was drawn, the second what it holds now. And an indexed draw
+     * with a base vertex and a first index, 16-bit and 32-bit indices. */
+    const D3DVERTEXELEMENT9 elements[3] = {{0, 0, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_POSITION, 0}, {0, 12, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0}, D3DDECL_END()};
+    typedef struct { float x, y, z; DWORD colour; } Corner;
+    const Corner whole[3] = {{-1, -1, 0.5f, 0xFFFF0000}, {-1, 3, 0.5f, 0xFFFF0000}, {3, -1, 0.5f, 0xFFFF0000}};
+    const Corner right[3] = {{0, -1, 0.5f, 0xFF00FF00}, {0, 3, 0.5f, 0xFF00FF00}, {4, -1, 0.5f, 0xFF00FF00}};
+    IDirect3DVertexDeclaration9 *declaration = NULL;
+    IDirect3DVertexBuffer9 *buffer = NULL;
+    IDirect3DIndexBuffer9 *short_indices = NULL, *long_indices = NULL;
+    void *memory = NULL;
+    IDirect3DDevice9_CreateVertexDeclaration(g_device, elements, &declaration);
+    IDirect3DDevice9_CreateVertexBuffer(g_device, 8 * sizeof(Corner), 0, 0, D3DPOOL_DEFAULT, &buffer, NULL);
+    IDirect3DDevice9_CreateIndexBuffer(g_device, 8 * 2, 0, D3DFMT_INDEX16, D3DPOOL_DEFAULT, &short_indices, NULL);
+    IDirect3DDevice9_CreateIndexBuffer(g_device, 8 * 4, 0, D3DFMT_INDEX32, D3DPOOL_DEFAULT, &long_indices, NULL);
+    if (declaration && buffer && short_indices && long_indices && SUCCEEDED(IDirect3DVertexBuffer9_Lock(buffer, 0, 0, &memory, 0)) && memory) {
+      memset(memory, 0, 8 * sizeof(Corner));
+      memcpy(memory, whole, sizeof whole);
+      IDirect3DVertexBuffer9_Unlock(buffer);
+      IDirect3DDevice9_SetVertexShader(g_device, show);
+      IDirect3DDevice9_SetVertexDeclaration(g_device, declaration);
+      IDirect3DDevice9_SetStreamSource(g_device, 0, buffer, 0, sizeof(Corner));
+      clear(0xFF000000);
+      IDirect3DDevice9_DrawPrimitive(g_device, D3DPT_TRIANGLELIST, 0, 1);
+      memory = NULL;
+      if (SUCCEEDED(IDirect3DVertexBuffer9_Lock(buffer, 0, sizeof right, &memory, 0)) && memory) {
+        memcpy(memory, right, sizeof right);
+        IDirect3DVertexBuffer9_Unlock(buffer);
+      }
+      IDirect3DDevice9_DrawPrimitive(g_device, D3DPT_TRIANGLELIST, 0, 1);
+      read_back();
+      check(near_colour(pixel(8, 32), 255, 128, 128) && near_colour(pixel(56, 32), 128, 255, 128), "a vertex buffer written between two draws: each draw has what it held then");
+      /* (vertices 5 .. 7 hold the whole triangle; the indices 1, 2, 3 from the second index on with a base of 4 name them) */
+      memory = NULL;
+      if (SUCCEEDED(IDirect3DVertexBuffer9_Lock(buffer, 5 * sizeof(Corner), sizeof whole, &memory, 0)) && memory) {
+        memcpy(memory, whole, sizeof whole);
+        IDirect3DVertexBuffer9_Unlock(buffer);
+      }
+      const WORD short_values[8] = {0, 0, 1, 2, 3, 0, 0, 0};
+      const DWORD long_values[8] = {0, 0, 1, 2, 3, 0, 0, 0};
+      memory = NULL;
+      if (SUCCEEDED(IDirect3DIndexBuffer9_Lock(short_indices, 0, 0, &memory, 0)) && memory) { memcpy(memory, short_values, sizeof short_values); IDirect3DIndexBuffer9_Unlock(short_indices); }
+      memory = NULL;
+      if (SUCCEEDED(IDirect3DIndexBuffer9_Lock(long_indices, 0, 0, &memory, 0)) && memory) { memcpy(memory, long_values, sizeof long_values); IDirect3DIndexBuffer9_Unlock(long_indices); }
+      int indexed_ok = 1;
+      for (int wide = 0; wide < 2; ++wide) {
+        IDirect3DDevice9_SetIndices(g_device, wide ? long_indices : short_indices);
+        clear(0xFF000000);
+        const HRESULT hr = IDirect3DDevice9_DrawIndexedPrimitive(g_device, D3DPT_TRIANGLELIST, 4, 1, 3, 2, 1);
+        read_back();
+        if (hr != D3D_OK || !near_colour(pixel(8, 32), 255, 128, 128) || !near_colour(pixel(56, 8), 255, 128, 128)) indexed_ok = 0;
+      }
+      check(indexed_ok, "an indexed draw from buffers with a base vertex and a first index, 16-bit and 32-bit indices");
+      IDirect3DDevice9_SetIndices(g_device, NULL);
+      IDirect3DDevice9_SetStreamSource(g_device, 0, NULL, 0, 0);
+    } else {
+      check(0, "the buffers of the draws between writes");
+    }
+    if (buffer) IDirect3DVertexBuffer9_Release(buffer);
+    if (short_indices) IDirect3DIndexBuffer9_Release(short_indices);
+    if (long_indices) IDirect3DIndexBuffer9_Release(long_indices);
+    if (declaration) IDirect3DVertexDeclaration9_Release(declaration);
+  }
 
   /* Stream frequencies: what SetStreamSourceFreq refuses, and what GetStreamSourceFreq gives back. */
   UINT freq = 0;

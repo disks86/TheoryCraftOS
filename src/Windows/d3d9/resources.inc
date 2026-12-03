@@ -112,7 +112,17 @@ static void buffer_destroy(DxObj *o) {
   Buffer *b = (Buffer *)o;
   default_resource_gone(b->c.dev, b->pool);
   if (b->pool == D3DPOOL_DEFAULT || b->pool == D3DPOOL_MANAGED) b->c.dev->video_bytes -= b->length;
-  mem_free(b->data);
+  if (b->gpu) {
+    settle(b->c.dev, b->used);      /* (a recorded draw may read it) */
+    ID3D12Resource_Release(b->gpu);
+  } else mem_free(b->data);
+}
+/* Tells d3d12.dll which bytes of a buffer the CPU wrote (it sends them with the next list). */
+static void buffer_written(Buffer *b, UINT lo, UINT hi) {
+  if (!b->gpu || lo >= hi) return;
+  void *p = NULL;
+  const D3D12_RANGE none = {0, 0}, range = {lo, hi};
+  if (SUCCEEDED(ID3D12Resource_Map(b->gpu, 0, &none, &p))) ID3D12Resource_Unmap(b->gpu, 0, &range);
 }
 static HRESULT buffer_make(Dev *d, UINT length, DWORD usage, DWORD fvf, D3DFORMAT format, D3DPOOL pool, const void *vtbl, const GUID *const *iids, void **out) {
   if (!out) return D3DERR_INVALIDCALL;
@@ -123,7 +133,20 @@ static HRESULT buffer_make(Dev *d, UINT length, DWORD usage, DWORD fvf, D3DFORMA
     return D3DERR_INVALIDCALL;
   Buffer *b = child_new(sizeof *b, d, vtbl, iids, buffer_destroy);
   if (!b) return E_OUTOFMEMORY;
-  b->data = mem_alloc(length);
+  /* (the upload buffer's CPU copy is the buffer's memory: it stays where Map put it - make_ring -, and nothing is sent until something is written) */
+  b->gpu = make_buffer(d, D3D12_HEAP_TYPE_UPLOAD, length);
+  if (b->gpu) {
+    const D3D12_RANGE none = {0, 0};
+    void *p = NULL;
+    if (SUCCEEDED(ID3D12Resource_Map(b->gpu, 0, &none, &p)) && p) {
+      ID3D12Resource_Unmap(b->gpu, 0, &none);
+      b->data = p;
+    } else {
+      ID3D12Resource_Release(b->gpu);
+      b->gpu = NULL;
+    }
+  }
+  if (!b->gpu) b->data = mem_alloc(length);
   if (!b->data) { b->pool = D3DPOOL_SYSTEMMEM; obj_free(OBJ(b)); dx_Release(OBJ(d)); return E_OUTOFMEMORY; }
   b->length = length;
   b->usage = usage;
@@ -138,16 +161,24 @@ static HRESULT buffer_make(Dev *d, UINT length, DWORD usage, DWORD fvf, D3DFORMA
 /* A buffer is the program's memory: a lock hands it out (an offset past the end, or a size that goes past it, gives the end; a size of 0 the rest).
  * The buffer counts its locks: each Unlock ends one. */
 static HRESULT STDMETHODCALLTYPE buf_Lock(Buffer *b, UINT offset, UINT size, void **data, DWORD flags) {
-  (void)flags;
   if (!data) return D3DERR_INVALIDCALL;
   *data = NULL;
   Dev *d = b->c.dev;
   EnterCriticalSection(&d->lock);
-  /* (the draws recorded before read the buffer when the list is sent: they get what it had then) */
-  if (d->recorded) flush(d);
+  /* (the draws recorded that bind the buffer read it when the list is sent: they get what it has now. Not for a lock that promises to leave what they read
+   * alone - D3DLOCK_NOOVERWRITE - or to write nothing. The draws that decoded its vertices have them already.) */
+  if (!(flags & (D3DLOCK_NOOVERWRITE | D3DLOCK_READONLY))) settle(d, b->used);
+  const UINT from = offset < b->length ? offset : b->length;
+  if (!(flags & D3DLOCK_READONLY)) {
+    const UINT to = size && size <= b->length - from ? from + size : b->length;
+    if (b->written_lo == b->written_hi) b->written_lo = from, b->written_hi = to;
+    else {
+      if (from < b->written_lo) b->written_lo = from;
+      if (to > b->written_hi) b->written_hi = to;
+    }
+  }
   LeaveCriticalSection(&d->lock);
-  (void)size;
-  *data = b->data + (offset < b->length ? offset : b->length);
+  *data = b->data + from;
   ++b->lock_count;
   b->locked = TRUE;
   return D3D_OK;
@@ -155,6 +186,13 @@ static HRESULT STDMETHODCALLTYPE buf_Lock(Buffer *b, UINT offset, UINT size, voi
 static HRESULT STDMETHODCALLTYPE buf_Unlock(Buffer *b) {
   if (b->lock_count) --b->lock_count;
   b->locked = b->lock_count != 0;
+  if (!b->locked && b->written_lo != b->written_hi) {
+    Dev *d = b->c.dev;
+    EnterCriticalSection(&d->lock);
+    buffer_written(b, b->written_lo, b->written_hi);
+    b->written_lo = b->written_hi = 0;
+    LeaveCriticalSection(&d->lock);
+  }
   return D3D_OK;
 }
 static D3DRESOURCETYPE STDMETHODCALLTYPE vb_GetType(Buffer *b) { (void)b; return D3DRTYPE_VERTEXBUFFER; }
