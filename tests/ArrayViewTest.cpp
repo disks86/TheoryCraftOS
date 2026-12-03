@@ -109,6 +109,46 @@ int main() {
   CHECK(copy[0] == 7 && copy[3] == 7);
   CHECK(ArrayView<const int>(copy).equals(ArrayView<const int>(copy)) && !target.equals(view.first(3)));
 
+  // ---- List: range-for over the list itself (its own iterator: an index, read through the checked storage)
+  {
+    HostAllocator a;
+    List<int> list(a);
+    int seen = 0;
+    for (int v : list) seen += v + 1;
+    CHECK(seen == 0 && !(list.begin() != list.end()));      // an empty list: no round
+    for (int i = 0; i < 5; ++i) CHECK(list.push_back(i * 3));
+    int total = 0, rounds = 0;
+    for (int v : list) total += v, ++rounds;
+    CHECK(total == 30 && rounds == 5);
+    for (int& v : list) v += 1;                             // the elements themselves
+    CHECK(list[0] == 1 && list[4] == 13);
+    const List<int>& fixed = list;
+    total = 0;
+    for (const int& v : fixed) total += v;
+    CHECK(total == 35);
+    // an element appended during the loop is reached too (the list grows and moves meanwhile), and the loop ends where the list then ends
+    rounds = 0;
+    for (int v : list) {
+      if (v < 100 && list.count() < 40) CHECK(list.push_back(v + 100));
+      ++rounds;
+    }
+    CHECK(rounds == 10 && list.count() == 10 && list[9] == 113);
+    // ... and one taken away: the loop does not read past the new end
+    rounds = 0;
+    for (int v : list) {
+      (void)v;
+      if (rounds == 0) list.clear();
+      ++rounds;
+    }
+    CHECK(rounds == 1);
+    // through the container interface the same elements, in the same order
+    CHECK(list.push_back(7) && list.push_back(8));
+    const IObjectContainer<int>& general = list;
+    total = 0;
+    for (const int& v : general) total = total * 10 + v;
+    CHECK(total == 78);
+  }
+
   // ---- cast
   alignas(8) uint8_t raw[16] = {1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0};
   ByteView bytes(raw);

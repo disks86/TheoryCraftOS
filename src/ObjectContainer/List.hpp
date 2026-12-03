@@ -144,6 +144,36 @@ class List final : public IObjectContainer<T> {
   ArrayView<T> view() { return storage_.first(size_); }
   ArrayView<const T> view() const { return ArrayView<const T>(storage_).first(size_); }
 
+  // Range-for over a List itself: the iterator of IObjectContainer makes two virtual calls an element, which is what a loop over a list in a draw or a
+  // command stream then mostly costs. This one is an index into the list, read through the checked view: an element appended during the loop is still
+  // reached, and the loop ends where the list ends then, as with the cursor.
+  template <class Elem>
+  class IndexIterator {
+   public:
+    Elem& operator*() const { return list_->storage_[index_]; }
+    Elem* operator->() const { return &list_->storage_[index_]; }
+    IndexIterator& operator++() {
+      ++index_;
+      return *this;
+    }
+    bool operator==(const IndexIterator& other) const { return (at_end() && other.at_end()) || (list_ == other.list_ && index_ == other.index_); }
+    bool operator!=(const IndexIterator& other) const { return !(*this == other); }
+
+   private:
+    friend class List;
+    IndexIterator(const List* list, uint64_t index) : list_(list), index_(index) {}
+    bool at_end() const { return index_ >= list_->size_; }
+
+    const List* list_;
+    uint64_t index_;
+  };
+  using Iterator = IndexIterator<T>;
+  using ConstIterator = IndexIterator<const T>;
+  Iterator begin() { return Iterator(this, 0); }
+  Iterator end() { return Iterator(this, UINT64_MAX); }
+  ConstIterator begin() const { return ConstIterator(this, 0); }
+  ConstIterator end() const { return ConstIterator(this, UINT64_MAX); }
+
   // --- IObjectContainer iteration: the cursor's `index` is the element's index.
   bool first(ObjectCursor* cursor) const override {
     if (size_ == 0) return false;

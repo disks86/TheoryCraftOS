@@ -3257,12 +3257,14 @@ GLAPI void APIENTRY glProgramUniform1f(GLuint a0, GLint a1, GLfloat a2) {
   gl_stream_end(4);
 }
 GLAPI void APIENTRY glProgramUniform1fv(GLuint a0, GLint a1, GLsizei a2, const GLfloat * a3) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a2 * 4u, 6) : 0;
   uint32_t *s = gl_stream_begin(470, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI void APIENTRY glProgramUniform1i(GLuint a0, GLint a1, GLint a2) {
   uint32_t *s = gl_stream_begin(471, 4);
@@ -3272,12 +3274,14 @@ GLAPI void APIENTRY glProgramUniform1i(GLuint a0, GLint a1, GLint a2) {
   gl_stream_end(4);
 }
 GLAPI void APIENTRY glProgramUniform1iv(GLuint a0, GLint a1, GLsizei a2, const GLint * a3) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a2 * 4u, 6) : 0;
   uint32_t *s = gl_stream_begin(472, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI void APIENTRY glProgramUniform1ui(GLuint a0, GLint a1, GLuint a2) {
   uint32_t *s = gl_stream_begin(473, 4);
@@ -3287,12 +3291,14 @@ GLAPI void APIENTRY glProgramUniform1ui(GLuint a0, GLint a1, GLuint a2) {
   gl_stream_end(4);
 }
 GLAPI void APIENTRY glProgramUniform1uiv(GLuint a0, GLint a1, GLsizei a2, const GLuint * a3) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a2 * 4u, 6) : 0;
   uint32_t *s = gl_stream_begin(474, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI void APIENTRY glProgramUniform2dv(GLuint a0, GLint a1, GLsizei a2, const GLdouble * a3) {
   uint32_t *s = gl_stream_begin(475, 6);
@@ -3311,12 +3317,14 @@ GLAPI void APIENTRY glProgramUniform2f(GLuint a0, GLint a1, GLfloat a2, GLfloat 
   gl_stream_end(5);
 }
 GLAPI void APIENTRY glProgramUniform2fv(GLuint a0, GLint a1, GLsizei a2, const GLfloat * a3) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a2 * 8u, 6) : 0;
   uint32_t *s = gl_stream_begin(477, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI void APIENTRY glProgramUniform2i(GLuint a0, GLint a1, GLint a2, GLint a3) {
   uint32_t *s = gl_stream_begin(478, 5);
@@ -3327,12 +3335,14 @@ GLAPI void APIENTRY glProgramUniform2i(GLuint a0, GLint a1, GLint a2, GLint a3) 
   gl_stream_end(5);
 }
 GLAPI void APIENTRY glProgramUniform2iv(GLuint a0, GLint a1, GLsizei a2, const GLint * a3) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a2 * 8u, 6) : 0;
   uint32_t *s = gl_stream_begin(479, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI void APIENTRY glProgramUniform2ui(GLuint a0, GLint a1, GLuint a2, GLuint a3) {
   uint32_t *s = gl_stream_begin(480, 5);
@@ -3343,12 +3353,14 @@ GLAPI void APIENTRY glProgramUniform2ui(GLuint a0, GLint a1, GLuint a2, GLuint a
   gl_stream_end(5);
 }
 GLAPI void APIENTRY glProgramUniform2uiv(GLuint a0, GLint a1, GLsizei a2, const GLuint * a3) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a2 * 8u, 6) : 0;
   uint32_t *s = gl_stream_begin(481, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI void APIENTRY glProgramUniform3dv(GLuint a0, GLint a1, GLsizei a2, const GLdouble * a3) {
   uint32_t *s = gl_stream_begin(482, 6);
@@ -3368,12 +3380,14 @@ GLAPI void APIENTRY glProgramUniform3f(GLuint a0, GLint a1, GLfloat a2, GLfloat 
   gl_stream_end(6);
 }
 GLAPI void APIENTRY glProgramUniform3fv(GLuint a0, GLint a1, GLsizei a2, const GLfloat * a3) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a2 * 12u, 6) : 0;
   uint32_t *s = gl_stream_begin(484, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI void APIENTRY glProgramUniform3i(GLuint a0, GLint a1, GLint a2, GLint a3, GLint a4) {
   uint32_t *s = gl_stream_begin(485, 6);
@@ -3385,12 +3399,14 @@ GLAPI void APIENTRY glProgramUniform3i(GLuint a0, GLint a1, GLint a2, GLint a3, 
   gl_stream_end(6);
 }
 GLAPI void APIENTRY glProgramUniform3iv(GLuint a0, GLint a1, GLsizei a2, const GLint * a3) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a2 * 12u, 6) : 0;
   uint32_t *s = gl_stream_begin(486, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI void APIENTRY glProgramUniform3ui(GLuint a0, GLint a1, GLuint a2, GLuint a3, GLuint a4) {
   uint32_t *s = gl_stream_begin(487, 6);
@@ -3402,12 +3418,14 @@ GLAPI void APIENTRY glProgramUniform3ui(GLuint a0, GLint a1, GLuint a2, GLuint a
   gl_stream_end(6);
 }
 GLAPI void APIENTRY glProgramUniform3uiv(GLuint a0, GLint a1, GLsizei a2, const GLuint * a3) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a2 * 12u, 6) : 0;
   uint32_t *s = gl_stream_begin(488, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI void APIENTRY glProgramUniform4dv(GLuint a0, GLint a1, GLsizei a2, const GLdouble * a3) {
   uint32_t *s = gl_stream_begin(489, 6);
@@ -3428,12 +3446,14 @@ GLAPI void APIENTRY glProgramUniform4f(GLuint a0, GLint a1, GLfloat a2, GLfloat 
   gl_stream_end(7);
 }
 GLAPI void APIENTRY glProgramUniform4fv(GLuint a0, GLint a1, GLsizei a2, const GLfloat * a3) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a2 * 16u, 6) : 0;
   uint32_t *s = gl_stream_begin(491, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI void APIENTRY glProgramUniform4i(GLuint a0, GLint a1, GLint a2, GLint a3, GLint a4, GLint a5) {
   uint32_t *s = gl_stream_begin(492, 7);
@@ -3446,12 +3466,14 @@ GLAPI void APIENTRY glProgramUniform4i(GLuint a0, GLint a1, GLint a2, GLint a3, 
   gl_stream_end(7);
 }
 GLAPI void APIENTRY glProgramUniform4iv(GLuint a0, GLint a1, GLsizei a2, const GLint * a3) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a2 * 16u, 6) : 0;
   uint32_t *s = gl_stream_begin(493, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI void APIENTRY glProgramUniform4ui(GLuint a0, GLint a1, GLuint a2, GLuint a3, GLuint a4, GLuint a5) {
   uint32_t *s = gl_stream_begin(494, 7);
@@ -3464,12 +3486,14 @@ GLAPI void APIENTRY glProgramUniform4ui(GLuint a0, GLint a1, GLuint a2, GLuint a
   gl_stream_end(7);
 }
 GLAPI void APIENTRY glProgramUniform4uiv(GLuint a0, GLint a1, GLsizei a2, const GLuint * a3) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a2 * 16u, 6) : 0;
   uint32_t *s = gl_stream_begin(495, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI void APIENTRY glProgramUniformMatrix2dv(GLuint a0, GLint a1, GLsizei a2, GLboolean a3, const GLdouble * a4) {
   uint32_t *s = gl_stream_begin(496, 7);
@@ -3481,13 +3505,15 @@ GLAPI void APIENTRY glProgramUniformMatrix2dv(GLuint a0, GLint a1, GLsizei a2, G
   gl_stream_sync(7);
 }
 GLAPI void APIENTRY glProgramUniformMatrix2fv(GLuint a0, GLint a1, GLsizei a2, GLboolean a3, const GLfloat * a4) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a4, (uint64_t)(uint32_t)a2 * 16u, 7) : 0;
   uint32_t *s = gl_stream_begin(497, 7);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
   s[4] = (uint32_t)a3;
-  gl_stream_u64(s + 5, (uint64_t)(uintptr_t)a4);
-  gl_stream_sync(7);
+  gl_stream_u64(s + 5, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a4));
+  if (kept) gl_stream_end(7);
+  else gl_stream_sync(7);
 }
 GLAPI void APIENTRY glProgramUniformMatrix2x3dv(GLuint a0, GLint a1, GLsizei a2, GLboolean a3, const GLdouble * a4) {
   uint32_t *s = gl_stream_begin(498, 7);
@@ -3499,13 +3525,15 @@ GLAPI void APIENTRY glProgramUniformMatrix2x3dv(GLuint a0, GLint a1, GLsizei a2,
   gl_stream_sync(7);
 }
 GLAPI void APIENTRY glProgramUniformMatrix2x3fv(GLuint a0, GLint a1, GLsizei a2, GLboolean a3, const GLfloat * a4) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a4, (uint64_t)(uint32_t)a2 * 24u, 7) : 0;
   uint32_t *s = gl_stream_begin(499, 7);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
   s[4] = (uint32_t)a3;
-  gl_stream_u64(s + 5, (uint64_t)(uintptr_t)a4);
-  gl_stream_sync(7);
+  gl_stream_u64(s + 5, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a4));
+  if (kept) gl_stream_end(7);
+  else gl_stream_sync(7);
 }
 GLAPI void APIENTRY glProgramUniformMatrix2x4dv(GLuint a0, GLint a1, GLsizei a2, GLboolean a3, const GLdouble * a4) {
   uint32_t *s = gl_stream_begin(500, 7);
@@ -3517,13 +3545,15 @@ GLAPI void APIENTRY glProgramUniformMatrix2x4dv(GLuint a0, GLint a1, GLsizei a2,
   gl_stream_sync(7);
 }
 GLAPI void APIENTRY glProgramUniformMatrix2x4fv(GLuint a0, GLint a1, GLsizei a2, GLboolean a3, const GLfloat * a4) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a4, (uint64_t)(uint32_t)a2 * 32u, 7) : 0;
   uint32_t *s = gl_stream_begin(501, 7);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
   s[4] = (uint32_t)a3;
-  gl_stream_u64(s + 5, (uint64_t)(uintptr_t)a4);
-  gl_stream_sync(7);
+  gl_stream_u64(s + 5, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a4));
+  if (kept) gl_stream_end(7);
+  else gl_stream_sync(7);
 }
 GLAPI void APIENTRY glProgramUniformMatrix3dv(GLuint a0, GLint a1, GLsizei a2, GLboolean a3, const GLdouble * a4) {
   uint32_t *s = gl_stream_begin(502, 7);
@@ -3535,13 +3565,15 @@ GLAPI void APIENTRY glProgramUniformMatrix3dv(GLuint a0, GLint a1, GLsizei a2, G
   gl_stream_sync(7);
 }
 GLAPI void APIENTRY glProgramUniformMatrix3fv(GLuint a0, GLint a1, GLsizei a2, GLboolean a3, const GLfloat * a4) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a4, (uint64_t)(uint32_t)a2 * 36u, 7) : 0;
   uint32_t *s = gl_stream_begin(503, 7);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
   s[4] = (uint32_t)a3;
-  gl_stream_u64(s + 5, (uint64_t)(uintptr_t)a4);
-  gl_stream_sync(7);
+  gl_stream_u64(s + 5, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a4));
+  if (kept) gl_stream_end(7);
+  else gl_stream_sync(7);
 }
 GLAPI void APIENTRY glProgramUniformMatrix3x2dv(GLuint a0, GLint a1, GLsizei a2, GLboolean a3, const GLdouble * a4) {
   uint32_t *s = gl_stream_begin(504, 7);
@@ -3553,13 +3585,15 @@ GLAPI void APIENTRY glProgramUniformMatrix3x2dv(GLuint a0, GLint a1, GLsizei a2,
   gl_stream_sync(7);
 }
 GLAPI void APIENTRY glProgramUniformMatrix3x2fv(GLuint a0, GLint a1, GLsizei a2, GLboolean a3, const GLfloat * a4) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a4, (uint64_t)(uint32_t)a2 * 24u, 7) : 0;
   uint32_t *s = gl_stream_begin(505, 7);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
   s[4] = (uint32_t)a3;
-  gl_stream_u64(s + 5, (uint64_t)(uintptr_t)a4);
-  gl_stream_sync(7);
+  gl_stream_u64(s + 5, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a4));
+  if (kept) gl_stream_end(7);
+  else gl_stream_sync(7);
 }
 GLAPI void APIENTRY glProgramUniformMatrix3x4dv(GLuint a0, GLint a1, GLsizei a2, GLboolean a3, const GLdouble * a4) {
   uint32_t *s = gl_stream_begin(506, 7);
@@ -3571,13 +3605,15 @@ GLAPI void APIENTRY glProgramUniformMatrix3x4dv(GLuint a0, GLint a1, GLsizei a2,
   gl_stream_sync(7);
 }
 GLAPI void APIENTRY glProgramUniformMatrix3x4fv(GLuint a0, GLint a1, GLsizei a2, GLboolean a3, const GLfloat * a4) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a4, (uint64_t)(uint32_t)a2 * 48u, 7) : 0;
   uint32_t *s = gl_stream_begin(507, 7);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
   s[4] = (uint32_t)a3;
-  gl_stream_u64(s + 5, (uint64_t)(uintptr_t)a4);
-  gl_stream_sync(7);
+  gl_stream_u64(s + 5, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a4));
+  if (kept) gl_stream_end(7);
+  else gl_stream_sync(7);
 }
 GLAPI void APIENTRY glProgramUniformMatrix4dv(GLuint a0, GLint a1, GLsizei a2, GLboolean a3, const GLdouble * a4) {
   uint32_t *s = gl_stream_begin(508, 7);
@@ -3589,13 +3625,15 @@ GLAPI void APIENTRY glProgramUniformMatrix4dv(GLuint a0, GLint a1, GLsizei a2, G
   gl_stream_sync(7);
 }
 GLAPI void APIENTRY glProgramUniformMatrix4fv(GLuint a0, GLint a1, GLsizei a2, GLboolean a3, const GLfloat * a4) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a4, (uint64_t)(uint32_t)a2 * 64u, 7) : 0;
   uint32_t *s = gl_stream_begin(509, 7);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
   s[4] = (uint32_t)a3;
-  gl_stream_u64(s + 5, (uint64_t)(uintptr_t)a4);
-  gl_stream_sync(7);
+  gl_stream_u64(s + 5, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a4));
+  if (kept) gl_stream_end(7);
+  else gl_stream_sync(7);
 }
 GLAPI void APIENTRY glProgramUniformMatrix4x2dv(GLuint a0, GLint a1, GLsizei a2, GLboolean a3, const GLdouble * a4) {
   uint32_t *s = gl_stream_begin(510, 7);
@@ -3607,13 +3645,15 @@ GLAPI void APIENTRY glProgramUniformMatrix4x2dv(GLuint a0, GLint a1, GLsizei a2,
   gl_stream_sync(7);
 }
 GLAPI void APIENTRY glProgramUniformMatrix4x2fv(GLuint a0, GLint a1, GLsizei a2, GLboolean a3, const GLfloat * a4) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a4, (uint64_t)(uint32_t)a2 * 32u, 7) : 0;
   uint32_t *s = gl_stream_begin(511, 7);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
   s[4] = (uint32_t)a3;
-  gl_stream_u64(s + 5, (uint64_t)(uintptr_t)a4);
-  gl_stream_sync(7);
+  gl_stream_u64(s + 5, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a4));
+  if (kept) gl_stream_end(7);
+  else gl_stream_sync(7);
 }
 GLAPI void APIENTRY glProgramUniformMatrix4x3dv(GLuint a0, GLint a1, GLsizei a2, GLboolean a3, const GLdouble * a4) {
   uint32_t *s = gl_stream_begin(512, 7);
@@ -3625,13 +3665,15 @@ GLAPI void APIENTRY glProgramUniformMatrix4x3dv(GLuint a0, GLint a1, GLsizei a2,
   gl_stream_sync(7);
 }
 GLAPI void APIENTRY glProgramUniformMatrix4x3fv(GLuint a0, GLint a1, GLsizei a2, GLboolean a3, const GLfloat * a4) {
+  const void *kept = a2 > 0 ? gl_stream_keep(a4, (uint64_t)(uint32_t)a2 * 48u, 7) : 0;
   uint32_t *s = gl_stream_begin(513, 7);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
   s[4] = (uint32_t)a3;
-  gl_stream_u64(s + 5, (uint64_t)(uintptr_t)a4);
-  gl_stream_sync(7);
+  gl_stream_u64(s + 5, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a4));
+  if (kept) gl_stream_end(7);
+  else gl_stream_sync(7);
 }
 GLAPI void APIENTRY glProvokingVertex(GLenum a0) {
   uint32_t *s = gl_stream_begin(514, 2);
@@ -4662,11 +4704,13 @@ GLAPI void APIENTRY glUniform1f(GLint a0, GLfloat a1) {
   gl_stream_end(3);
 }
 GLAPI void APIENTRY glUniform1fv(GLint a0, GLsizei a1, const GLfloat * a2) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a2, (uint64_t)(uint32_t)a1 * 4u, 5) : 0;
   uint32_t *s = gl_stream_begin(663, 5);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
-  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)a2);
-  gl_stream_sync(5);
+  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a2));
+  if (kept) gl_stream_end(5);
+  else gl_stream_sync(5);
 }
 GLAPI void APIENTRY glUniform1i(GLint a0, GLint a1) {
   uint32_t *s = gl_stream_begin(664, 3);
@@ -4675,11 +4719,13 @@ GLAPI void APIENTRY glUniform1i(GLint a0, GLint a1) {
   gl_stream_end(3);
 }
 GLAPI void APIENTRY glUniform1iv(GLint a0, GLsizei a1, const GLint * a2) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a2, (uint64_t)(uint32_t)a1 * 4u, 5) : 0;
   uint32_t *s = gl_stream_begin(665, 5);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
-  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)a2);
-  gl_stream_sync(5);
+  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a2));
+  if (kept) gl_stream_end(5);
+  else gl_stream_sync(5);
 }
 GLAPI void APIENTRY glUniform1ui(GLint a0, GLuint a1) {
   uint32_t *s = gl_stream_begin(666, 3);
@@ -4688,11 +4734,13 @@ GLAPI void APIENTRY glUniform1ui(GLint a0, GLuint a1) {
   gl_stream_end(3);
 }
 GLAPI void APIENTRY glUniform1uiv(GLint a0, GLsizei a1, const GLuint * a2) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a2, (uint64_t)(uint32_t)a1 * 4u, 5) : 0;
   uint32_t *s = gl_stream_begin(667, 5);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
-  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)a2);
-  gl_stream_sync(5);
+  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a2));
+  if (kept) gl_stream_end(5);
+  else gl_stream_sync(5);
 }
 GLAPI void APIENTRY glUniform2dv(GLint a0, GLsizei a1, const GLdouble * a2) {
   uint32_t *s = gl_stream_begin(668, 5);
@@ -4709,11 +4757,13 @@ GLAPI void APIENTRY glUniform2f(GLint a0, GLfloat a1, GLfloat a2) {
   gl_stream_end(4);
 }
 GLAPI void APIENTRY glUniform2fv(GLint a0, GLsizei a1, const GLfloat * a2) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a2, (uint64_t)(uint32_t)a1 * 8u, 5) : 0;
   uint32_t *s = gl_stream_begin(670, 5);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
-  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)a2);
-  gl_stream_sync(5);
+  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a2));
+  if (kept) gl_stream_end(5);
+  else gl_stream_sync(5);
 }
 GLAPI void APIENTRY glUniform2i(GLint a0, GLint a1, GLint a2) {
   uint32_t *s = gl_stream_begin(671, 4);
@@ -4723,11 +4773,13 @@ GLAPI void APIENTRY glUniform2i(GLint a0, GLint a1, GLint a2) {
   gl_stream_end(4);
 }
 GLAPI void APIENTRY glUniform2iv(GLint a0, GLsizei a1, const GLint * a2) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a2, (uint64_t)(uint32_t)a1 * 8u, 5) : 0;
   uint32_t *s = gl_stream_begin(672, 5);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
-  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)a2);
-  gl_stream_sync(5);
+  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a2));
+  if (kept) gl_stream_end(5);
+  else gl_stream_sync(5);
 }
 GLAPI void APIENTRY glUniform2ui(GLint a0, GLuint a1, GLuint a2) {
   uint32_t *s = gl_stream_begin(673, 4);
@@ -4737,11 +4789,13 @@ GLAPI void APIENTRY glUniform2ui(GLint a0, GLuint a1, GLuint a2) {
   gl_stream_end(4);
 }
 GLAPI void APIENTRY glUniform2uiv(GLint a0, GLsizei a1, const GLuint * a2) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a2, (uint64_t)(uint32_t)a1 * 8u, 5) : 0;
   uint32_t *s = gl_stream_begin(674, 5);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
-  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)a2);
-  gl_stream_sync(5);
+  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a2));
+  if (kept) gl_stream_end(5);
+  else gl_stream_sync(5);
 }
 GLAPI void APIENTRY glUniform3dv(GLint a0, GLsizei a1, const GLdouble * a2) {
   uint32_t *s = gl_stream_begin(675, 5);
@@ -4759,11 +4813,13 @@ GLAPI void APIENTRY glUniform3f(GLint a0, GLfloat a1, GLfloat a2, GLfloat a3) {
   gl_stream_end(5);
 }
 GLAPI void APIENTRY glUniform3fv(GLint a0, GLsizei a1, const GLfloat * a2) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a2, (uint64_t)(uint32_t)a1 * 12u, 5) : 0;
   uint32_t *s = gl_stream_begin(677, 5);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
-  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)a2);
-  gl_stream_sync(5);
+  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a2));
+  if (kept) gl_stream_end(5);
+  else gl_stream_sync(5);
 }
 GLAPI void APIENTRY glUniform3i(GLint a0, GLint a1, GLint a2, GLint a3) {
   uint32_t *s = gl_stream_begin(678, 5);
@@ -4774,11 +4830,13 @@ GLAPI void APIENTRY glUniform3i(GLint a0, GLint a1, GLint a2, GLint a3) {
   gl_stream_end(5);
 }
 GLAPI void APIENTRY glUniform3iv(GLint a0, GLsizei a1, const GLint * a2) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a2, (uint64_t)(uint32_t)a1 * 12u, 5) : 0;
   uint32_t *s = gl_stream_begin(679, 5);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
-  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)a2);
-  gl_stream_sync(5);
+  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a2));
+  if (kept) gl_stream_end(5);
+  else gl_stream_sync(5);
 }
 GLAPI void APIENTRY glUniform3ui(GLint a0, GLuint a1, GLuint a2, GLuint a3) {
   uint32_t *s = gl_stream_begin(680, 5);
@@ -4789,11 +4847,13 @@ GLAPI void APIENTRY glUniform3ui(GLint a0, GLuint a1, GLuint a2, GLuint a3) {
   gl_stream_end(5);
 }
 GLAPI void APIENTRY glUniform3uiv(GLint a0, GLsizei a1, const GLuint * a2) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a2, (uint64_t)(uint32_t)a1 * 12u, 5) : 0;
   uint32_t *s = gl_stream_begin(681, 5);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
-  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)a2);
-  gl_stream_sync(5);
+  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a2));
+  if (kept) gl_stream_end(5);
+  else gl_stream_sync(5);
 }
 GLAPI void APIENTRY glUniform4dv(GLint a0, GLsizei a1, const GLdouble * a2) {
   uint32_t *s = gl_stream_begin(682, 5);
@@ -4812,11 +4872,13 @@ GLAPI void APIENTRY glUniform4f(GLint a0, GLfloat a1, GLfloat a2, GLfloat a3, GL
   gl_stream_end(6);
 }
 GLAPI void APIENTRY glUniform4fv(GLint a0, GLsizei a1, const GLfloat * a2) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a2, (uint64_t)(uint32_t)a1 * 16u, 5) : 0;
   uint32_t *s = gl_stream_begin(684, 5);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
-  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)a2);
-  gl_stream_sync(5);
+  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a2));
+  if (kept) gl_stream_end(5);
+  else gl_stream_sync(5);
 }
 GLAPI void APIENTRY glUniform4i(GLint a0, GLint a1, GLint a2, GLint a3, GLint a4) {
   uint32_t *s = gl_stream_begin(685, 6);
@@ -4828,11 +4890,13 @@ GLAPI void APIENTRY glUniform4i(GLint a0, GLint a1, GLint a2, GLint a3, GLint a4
   gl_stream_end(6);
 }
 GLAPI void APIENTRY glUniform4iv(GLint a0, GLsizei a1, const GLint * a2) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a2, (uint64_t)(uint32_t)a1 * 16u, 5) : 0;
   uint32_t *s = gl_stream_begin(686, 5);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
-  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)a2);
-  gl_stream_sync(5);
+  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a2));
+  if (kept) gl_stream_end(5);
+  else gl_stream_sync(5);
 }
 GLAPI void APIENTRY glUniform4ui(GLint a0, GLuint a1, GLuint a2, GLuint a3, GLuint a4) {
   uint32_t *s = gl_stream_begin(687, 6);
@@ -4844,11 +4908,13 @@ GLAPI void APIENTRY glUniform4ui(GLint a0, GLuint a1, GLuint a2, GLuint a3, GLui
   gl_stream_end(6);
 }
 GLAPI void APIENTRY glUniform4uiv(GLint a0, GLsizei a1, const GLuint * a2) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a2, (uint64_t)(uint32_t)a1 * 16u, 5) : 0;
   uint32_t *s = gl_stream_begin(688, 5);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
-  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)a2);
-  gl_stream_sync(5);
+  gl_stream_u64(s + 3, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a2));
+  if (kept) gl_stream_end(5);
+  else gl_stream_sync(5);
 }
 GLAPI void APIENTRY glUniformBlockBinding(GLuint a0, GLuint a1, GLuint a2) {
   uint32_t *s = gl_stream_begin(689, 4);
@@ -4866,12 +4932,14 @@ GLAPI void APIENTRY glUniformMatrix2dv(GLint a0, GLsizei a1, GLboolean a2, const
   gl_stream_sync(6);
 }
 GLAPI void APIENTRY glUniformMatrix2fv(GLint a0, GLsizei a1, GLboolean a2, const GLfloat * a3) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a1 * 16u, 6) : 0;
   uint32_t *s = gl_stream_begin(691, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI void APIENTRY glUniformMatrix2x3dv(GLint a0, GLsizei a1, GLboolean a2, const GLdouble * a3) {
   uint32_t *s = gl_stream_begin(692, 6);
@@ -4882,12 +4950,14 @@ GLAPI void APIENTRY glUniformMatrix2x3dv(GLint a0, GLsizei a1, GLboolean a2, con
   gl_stream_sync(6);
 }
 GLAPI void APIENTRY glUniformMatrix2x3fv(GLint a0, GLsizei a1, GLboolean a2, const GLfloat * a3) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a1 * 24u, 6) : 0;
   uint32_t *s = gl_stream_begin(693, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI void APIENTRY glUniformMatrix2x4dv(GLint a0, GLsizei a1, GLboolean a2, const GLdouble * a3) {
   uint32_t *s = gl_stream_begin(694, 6);
@@ -4898,12 +4968,14 @@ GLAPI void APIENTRY glUniformMatrix2x4dv(GLint a0, GLsizei a1, GLboolean a2, con
   gl_stream_sync(6);
 }
 GLAPI void APIENTRY glUniformMatrix2x4fv(GLint a0, GLsizei a1, GLboolean a2, const GLfloat * a3) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a1 * 32u, 6) : 0;
   uint32_t *s = gl_stream_begin(695, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI void APIENTRY glUniformMatrix3dv(GLint a0, GLsizei a1, GLboolean a2, const GLdouble * a3) {
   uint32_t *s = gl_stream_begin(696, 6);
@@ -4914,12 +4986,14 @@ GLAPI void APIENTRY glUniformMatrix3dv(GLint a0, GLsizei a1, GLboolean a2, const
   gl_stream_sync(6);
 }
 GLAPI void APIENTRY glUniformMatrix3fv(GLint a0, GLsizei a1, GLboolean a2, const GLfloat * a3) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a1 * 36u, 6) : 0;
   uint32_t *s = gl_stream_begin(697, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI void APIENTRY glUniformMatrix3x2dv(GLint a0, GLsizei a1, GLboolean a2, const GLdouble * a3) {
   uint32_t *s = gl_stream_begin(698, 6);
@@ -4930,12 +5004,14 @@ GLAPI void APIENTRY glUniformMatrix3x2dv(GLint a0, GLsizei a1, GLboolean a2, con
   gl_stream_sync(6);
 }
 GLAPI void APIENTRY glUniformMatrix3x2fv(GLint a0, GLsizei a1, GLboolean a2, const GLfloat * a3) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a1 * 24u, 6) : 0;
   uint32_t *s = gl_stream_begin(699, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI void APIENTRY glUniformMatrix3x4dv(GLint a0, GLsizei a1, GLboolean a2, const GLdouble * a3) {
   uint32_t *s = gl_stream_begin(700, 6);
@@ -4946,12 +5022,14 @@ GLAPI void APIENTRY glUniformMatrix3x4dv(GLint a0, GLsizei a1, GLboolean a2, con
   gl_stream_sync(6);
 }
 GLAPI void APIENTRY glUniformMatrix3x4fv(GLint a0, GLsizei a1, GLboolean a2, const GLfloat * a3) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a1 * 48u, 6) : 0;
   uint32_t *s = gl_stream_begin(701, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI void APIENTRY glUniformMatrix4dv(GLint a0, GLsizei a1, GLboolean a2, const GLdouble * a3) {
   uint32_t *s = gl_stream_begin(702, 6);
@@ -4962,12 +5040,14 @@ GLAPI void APIENTRY glUniformMatrix4dv(GLint a0, GLsizei a1, GLboolean a2, const
   gl_stream_sync(6);
 }
 GLAPI void APIENTRY glUniformMatrix4fv(GLint a0, GLsizei a1, GLboolean a2, const GLfloat * a3) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a1 * 64u, 6) : 0;
   uint32_t *s = gl_stream_begin(703, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI void APIENTRY glUniformMatrix4x2dv(GLint a0, GLsizei a1, GLboolean a2, const GLdouble * a3) {
   uint32_t *s = gl_stream_begin(704, 6);
@@ -4978,12 +5058,14 @@ GLAPI void APIENTRY glUniformMatrix4x2dv(GLint a0, GLsizei a1, GLboolean a2, con
   gl_stream_sync(6);
 }
 GLAPI void APIENTRY glUniformMatrix4x2fv(GLint a0, GLsizei a1, GLboolean a2, const GLfloat * a3) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a1 * 32u, 6) : 0;
   uint32_t *s = gl_stream_begin(705, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI void APIENTRY glUniformMatrix4x3dv(GLint a0, GLsizei a1, GLboolean a2, const GLdouble * a3) {
   uint32_t *s = gl_stream_begin(706, 6);
@@ -4994,12 +5076,14 @@ GLAPI void APIENTRY glUniformMatrix4x3dv(GLint a0, GLsizei a1, GLboolean a2, con
   gl_stream_sync(6);
 }
 GLAPI void APIENTRY glUniformMatrix4x3fv(GLint a0, GLsizei a1, GLboolean a2, const GLfloat * a3) {
+  const void *kept = a1 > 0 ? gl_stream_keep(a3, (uint64_t)(uint32_t)a1 * 48u, 6) : 0;
   uint32_t *s = gl_stream_begin(707, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   s[3] = (uint32_t)a2;
-  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)a3);
-  gl_stream_sync(6);
+  gl_stream_u64(s + 4, (uint64_t)(uintptr_t)(kept ? kept : (const void *)a3));
+  if (kept) gl_stream_end(6);
+  else gl_stream_sync(6);
 }
 GLAPI GLboolean APIENTRY glUnmapBuffer(GLenum a0) {
   uint32_t *s = gl_stream_begin(708, 2);

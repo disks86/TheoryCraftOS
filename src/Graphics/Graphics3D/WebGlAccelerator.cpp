@@ -613,11 +613,21 @@ static bool same_targets(const RenderPassBegin& a, const RenderPassBegin& b) {
   return true;
 }
 
-// The batch's vertex data (the first `used` bytes of batch_vertices_) into the vertex buffer the batch's draws were recorded with. The map waits for a submit
-// the device left running that may still read the buffer (ICommandBuffer::defer_completion).
+// The batch's vertex data (the first `used` bytes of batch_vertices_) into the vertex buffer the batch's draws were recorded with. A map waits for a submit
+// the device left running that may still read the buffer (ICommandBuffer::defer_completion); IBuffer::write need not.
 bool WebGlAccelerator::upload_batch(uint64_t used) {
   if (used == 0) return true;
   if (!vertex_buffer_ || used > vertex_capacity_ || used > batch_vertices_.size()) [[unlikely]] return failed("a batch's vertices past the vertex buffer");
+  // (a device whose buffers the GPU reads in place queues the bytes behind the submits still running that read the buffer: map() would wait for them, which
+  // was most of what a batch's upload took)
+  // (in pieces: a device queues only so much in one write)
+  if (device_.buffers_in_place()) {
+    constexpr uint64_t kPiece = 1u << 20;
+    const ConstByteView all = batch_vertices_.view().first(used);
+    bool written = true;
+    for (uint64_t at = 0; at < used && written; at += kPiece) written = vertex_buffer_->write(at, all.subview(at, used - at < kPiece ? used - at : kPiece), /*whole=*/false);
+    if (written) return true;
+  }
   ByteView mapped = vertex_buffer_->map();
   ByteView region;
   if (!mapped.try_subview(0, used, &region)) [[unlikely]] {

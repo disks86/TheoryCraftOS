@@ -46,6 +46,19 @@ POINTER_STORED = {"glVertexPointer", "glNormalPointer", "glColorPointer", "glTex
 ALWAYS_SYNC = {"glDrawArrays", "glDrawArraysInstanced", "glDrawArraysInstancedBaseInstance", "glArrayElement", "glMultiDrawArrays", "glDrawTransformFeedback", "glFlush", "glFinish", "glEndList", "glCallList",
                "glUnmapBuffer", "glUnmapNamedBuffer"}
 
+# Commands whose array is copied by the library when they are called (gl_stream_keep, GlClient.h) so that they can wait in the stream: the values of uniforms, which a
+# program sets several of before every draw. By name: the parameter that counts the elements, the bytes of one element, the parameter that points at them.
+def _kept_arrays():
+    kept = {}
+    for prefix, first in (("glUniform", 1), ("glProgramUniform", 2)):
+        for n in (1, 2, 3, 4):
+            for t in ("f", "i", "ui"):
+                kept["%s%d%sv" % (prefix, n, t)] = (first, n * 4, first + 1)
+        for shape, cells in (("2", 4), ("3", 9), ("4", 16), ("2x3", 6), ("3x2", 6), ("2x4", 8), ("4x2", 8), ("3x4", 12), ("4x3", 12)):
+            kept["%sMatrix%sfv" % (prefix, shape)] = (first, cells * 4, first + 2)
+    return kept
+KEPT_ARRAYS = _kept_arrays()
+
 # Commands whose user-mode side does more than send the command (opengl32.dll defines them, calling tcos_<name>): a flush shows a single-buffered window.
 CLIENT_WRAPPED = {"glFlush", "glFinish", "glGetError"}
 
@@ -457,6 +470,11 @@ def stub_body_for(c, op, words, narrow):
                 out.append("  uint64_t wide_%s = 0;\n" % p.c_name)
                 names[p.c_name] = "(%s ? &wide_%s : 0)" % (p.c_name, p.c_name)
                 after.append("  if (%s) *%s = (void *)(uintptr_t)wide_%s;\n" % (p.c_name, p.c_name, p.c_name))
+    kept = KEPT_ARRAYS.get(c.name)
+    if kept:      # (before the command begins: keeping may submit what is queued)
+        count, element, array = kept
+        out.append("  const void *kept = a%d > 0 ? gl_stream_keep(a%d, (uint64_t)(uint32_t)a%d * %du, %d) : 0;\n" % (count, array, count, element, words))
+        names["a%d" % array] = "(kept ? kept : (const void *)a%d)" % array
     out.append(("  uint32_t *s = gl_stream_begin(%d, %d);\n" if c.params else "  (void)gl_stream_begin(%d, %d);\n") % (op + 1, words))
     at = 1
     for p in c.params:
@@ -479,7 +497,9 @@ def stub_body_for(c, op, words, narrow):
         else:
             out.append("  s[%d] = (uint32_t)%s;\n" % (at, p.c_name))
         at += words_of(p)
-    if c.sync():
+    if kept:
+        out.append("  if (kept) gl_stream_end(%d);\n  else gl_stream_sync(%d);\n" % (words, words))
+    elif c.sync():
         out.append("  %sgl_stream_sync(%d);\n" % ("" if c.is_void() else "const uint64_t r = ", words))
         out += after
         if not c.is_void():

@@ -79,9 +79,16 @@ typedef void (APIENTRY *GLVULKANPROCNV)(void);
 #define GL_STREAM_WORDS 16384u      /* kMaxStreamWords */
 #define GL_WIDE_POINTERS 1024u      /* the pointers of one array a client with 4-byte pointers widens for the kernel (scripts/gen-opengl.py) */
 
+/* What the library keeps of the program's memory for commands that wait in the stream: the values of glUniform*v and glUniformMatrix*v, copied when the
+ * command is called (the program may change its array the moment the call returns), which the queued command then points at. Empty again after every
+ * submission. */
+#define GL_KEPT_BYTES 65536u
+
 typedef struct GlStream {
   uint32_t used;
+  uint32_t kept_used;
   uint32_t words[GL_STREAM_WORDS];
+  uint8_t kept[GL_KEPT_BYTES];
 } GlStream;
 
 GlStream *gl_stream_current(void);
@@ -92,6 +99,7 @@ static inline uint32_t *gl_stream_begin(uint32_t op, uint32_t words) {
   if (s->used + words > GL_STREAM_WORDS) {
     gl_stream_submit(s->words, s->used);
     s->used = 0;
+    s->kept_used = 0;
   }
   uint32_t *at = &s->words[s->used];
   at[0] = op | words << 16;
@@ -103,6 +111,7 @@ static inline uint64_t gl_stream_sync(uint32_t words) {
   s->used += words;
   const uint64_t r = gl_stream_submit(s->words, s->used);
   s->used = 0;
+  s->kept_used = 0;
   return r;
 }
 /* Sends what is queued (before the thread's context changes, a swap, a flush). */
@@ -110,6 +119,20 @@ static inline void gl_stream_flush(void) {
   GlStream *s = gl_stream_current();
   if (s->used) gl_stream_submit(s->words, s->used);
   s->used = 0;
+  s->kept_used = 0;
+}
+/* A copy of `bytes` bytes at `data` that stays as it is until the stream is next submitted, for a command of `words` words that is about to be queued: where the
+ * copy is, or NULL when it cannot be kept (no data, or more than the library keeps) - the command is then sent at once with the program's own pointer. What is
+ * queued is submitted first when the copy or the command would not fit, so that the command and its copy go in the same submission. */
+static inline const void *gl_stream_keep(const void *data, uint64_t bytes, uint32_t words) {
+  GlStream *s = gl_stream_current();
+  if (!data || bytes == 0 || bytes > GL_KEPT_BYTES) return 0;
+  const uint32_t rounded = ((uint32_t)bytes + 7u) & ~7u;
+  if (rounded > GL_KEPT_BYTES - s->kept_used || s->used + words > GL_STREAM_WORDS) gl_stream_flush();
+  uint8_t *at = &s->kept[s->kept_used];
+  __builtin_memcpy(at, data, (size_t)bytes);
+  s->kept_used += rounded;
+  return at;
 }
 static inline uint32_t gl_stream_f32(float f) {
   union { float f; uint32_t u; } v;

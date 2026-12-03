@@ -215,9 +215,35 @@ int main(void) {
     enableVertexAttribArray(1);
     vertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, tri);
     glDrawArrays(GL_TRIANGLES, 0, 3);
-    useProgram(0);
     read_at(w / 2 + 5, h / 2 + 5, px);
     CHECK(close_to(px, 255, 0, 255));
+    /* glUniform4fv takes the values as they are when it is called: the array changed afterwards, before the draw, changes nothing (the library keeps a copy
+     * while the command waits) */
+    typedef void (APIENTRY *Uniform4fv)(GLint, GLsizei, const GLfloat *);
+    Uniform4fv uniform4fv = (Uniform4fv)(void *)wglGetProcAddress("glUniform4fv");
+    CHECK(uniform4fv != NULL);
+    if (uniform4fv) {
+      const GLint c = getUniformLocation(p, "c");
+      float value[4] = {0, 1, 0, 1};
+      uniform4fv(c, 1, value);
+      value[0] = 1, value[1] = 0;
+      glDrawArrays(GL_TRIANGLES, 0, 3);
+      read_at(w / 2 + 5, h / 2 + 5, px);
+      CHECK(close_to(px, 0, 255, 0));
+      /* ... and more of them than the library keeps at once: each has its values, the last one counts */
+      for (int i = 0; i < 6000; ++i) {
+        value[0] = (float)(i & 1), value[1] = (float)((i >> 1) & 1), value[2] = i == 5999 ? 1.0f : 0.0f;
+        uniform4fv(c, 1, value);
+      }
+      value[0] = value[1] = value[2] = 0.5f;
+      glDrawArrays(GL_TRIANGLES, 0, 3);
+      read_at(w / 2 + 5, h / 2 + 5, px);
+      CHECK(close_to(px, 255, 255, 255));
+      /* a count below 1 keeps nothing: the error is the kernel's */
+      uniform4fv(c, -1, value);
+      CHECK(glGetError() == GL_INVALID_VALUE);
+    }
+    useProgram(0);
   }
   CHECK(glGetError() == GL_NO_ERROR);
 
