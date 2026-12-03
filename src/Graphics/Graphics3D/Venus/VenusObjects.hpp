@@ -118,6 +118,7 @@ class VenusImage final : public IImage {
   VkImageView target_view(uint32_t level, uint32_t first_layer, uint32_t layer_count);
   // Copies one level of one layer between the image and the device's staging buffer (rows of `row_texels`).
   bool copy(bool to_image, uint32_t level, uint32_t layer, uint32_t row_texels, uint32_t layer_count = 1);
+  VkBufferImageCopy copy_region(uint32_t level, uint32_t layer, uint32_t row_texels, uint32_t layer_count) const;
 
  private:
   uint32_t stage(ArrayView<const uint32_t> pixels);

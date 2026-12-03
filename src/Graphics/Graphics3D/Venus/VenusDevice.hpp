@@ -211,6 +211,8 @@ class VenusDevice final : public IGraphicsDevice {
   bool submit_ran(uint64_t serial) const { return serial == 0 || serial <= __atomic_load_n(&done_serial_, __ATOMIC_ACQUIRE) || executed(serial); }
   // A write of `buffer` that must not wait for the submits still running that use it (VenusBuffer::write). False when the staging memory cannot take it.
   [[nodiscard]] bool stage_write(VenusBuffer& buffer, uint64_t offset, ConstByteView bytes);
+  // The same for texels written to an image (VenusImage's whole-subresource writes): `region` as for a copy from a buffer that holds `texels` from its start.
+  [[nodiscard]] bool stage_image_write(VkImage image, const VkBufferImageCopy& region, ConstByteView texels);
   void copy_staged(VkCommandBuffer cb, uint64_t before, uint64_t serial);
   // What Replay::run copies in: the writes made before the recording it replays was handed over (all of them, for one its caller runs).
   uint64_t staged_before() const { return staged_before_; }
@@ -334,7 +336,9 @@ class VenusDevice final : public IGraphicsDevice {
     uint64_t serial = 0;      // the last submit that copies from it (0: none, or waited for)
   };
   struct StagedWrite {
-    VenusBuffer* buffer = nullptr;
+    VenusBuffer* buffer = nullptr;   // the buffer written, or
+    VkImage image = nullptr;         // the image (in the general layout, as all are), with `region` (its buffer offset is `from`)
+    VkBufferImageCopy region{};
     uint32_t block = 0;
     uint64_t from = 0, to = 0, size = 0;
     uint64_t after = 0;       // the number of the last recording handed to the replay thread before it was made
@@ -345,6 +349,8 @@ class VenusDevice final : public IGraphicsDevice {
   List<StagedWrite> staged_;
   uint64_t staged_before_ = ~uint64_t{0};        // (set by whoever runs a Replay, for it)
   bool flush_staged_locked();
+  bool staged_pending() { kernel::ScopedMutex g(staged_lock_); return staged_.count() != 0; }
+  [[nodiscard]] bool stage_bytes(ConstByteView bytes, StagedWrite w);
   uint32_t replay_failure_line_ = 0;             // (atomic) the first replay the host refused since it was last asked: its line + 1
   void replay_one(VenusCommands* c);
   void recycle_commands(VenusCommands* c);

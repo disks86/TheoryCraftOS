@@ -886,35 +886,54 @@ bool VenusBuffer::write(uint64_t offset, ConstByteView bytes, bool whole) {
 // it was made: a recording replayed there takes the writes made before it was handed over (its own number is higher), a submit run by its caller takes all
 // (it waited for the replay thread). Whatever takes the queue (lock_queue) copies in what is left and waits for it.
 bool VenusDevice::stage_write(VenusBuffer& buffer, uint64_t offset, ConstByteView bytes) {
+  StagedWrite w;
+  w.buffer = &buffer, w.to = offset;
+  return stage_bytes(bytes, w);
+}
+
+bool VenusDevice::stage_image_write(VkImage image, const VkBufferImageCopy& region, ConstByteView texels) {
+  StagedWrite w;
+  w.image = image, w.region = region;
+  return stage_bytes(texels, w);
+}
+
+bool VenusDevice::stage_bytes(ConstByteView bytes, StagedWrite w) {
   const uint64_t size = bytes.size();
-  if (size > kStageBlockBytes) return false;
-  kernel::ScopedMutex g(staged_lock_);
-  // (the block being filled, else one whose copies have all run, else a new one)
+  if (size == 0 || size > kStageBlockBytes) return false;
+  // (the block being filled, else one whose copies have all run, else a new one - made with the queue's lock, as all of the device's memory is, which is
+  // taken before the lock of the writes: so in a second go)
   uint32_t block = kStageBlocks;
-  if (stage_block_ < kStageBlocks && stage_blocks_[stage_block_].memory.map && kStageBlockBytes - stage_blocks_[stage_block_].filled >= size) block = stage_block_;
-  for (uint32_t i = 0; i < kStageBlocks && block == kStageBlocks; ++i) {
-    StageBlock& b = stage_blocks_[i];
-    if (!b.memory.map || b.waiting || !submit_ran(b.serial)) continue;
-    b.filled = 0;
-    block = i;
-  }
-  for (uint32_t i = 0; i < kStageBlocks && block == kStageBlocks; ++i) {
-    StageBlock& b = stage_blocks_[i];
-    if (b.memory.map) continue;
-    if (!make_memory(kStageBlockBytes, 0, &b.memory)) [[unlikely]] return false;
-    b.filled = 0, b.waiting = 0, b.serial = 0;
-    block = i;
+  for (uint32_t attempt = 0; attempt < 2 && block == kStageBlocks; ++attempt) {
+    if (attempt) queue_lock_.lock();
+    staged_lock_.lock();
+    if (stage_block_ < kStageBlocks && stage_blocks_[stage_block_].memory.map && kStageBlockBytes - stage_blocks_[stage_block_].filled >= size) block = stage_block_;
+    for (uint32_t i = 0; i < kStageBlocks && block == kStageBlocks; ++i) {
+      StageBlock& b = stage_blocks_[i];
+      if (!b.memory.map || b.waiting || !submit_ran(b.serial)) continue;
+      b.filled = 0;
+      block = i;
+    }
+    for (uint32_t i = 0; attempt && i < kStageBlocks && block == kStageBlocks; ++i) {
+      StageBlock& b = stage_blocks_[i];
+      if (b.memory.map) continue;
+      if (!make_memory(kStageBlockBytes, 0, &b.memory)) [[unlikely]] break;
+      b.filled = 0, b.waiting = 0, b.serial = 0;
+      block = i;
+    }
+    if (attempt) queue_lock_.unlock();
+    if (block == kStageBlocks) staged_lock_.unlock();
   }
   if (block == kStageBlocks) return false;   // (all in use: the caller waits, as it did)
+  struct Unlock { kernel::Mutex& m; ~Unlock() { m.unlock(); } } g{staged_lock_};
   StageBlock& b = stage_blocks_[block];
-  StagedWrite w;
-  w.buffer = &buffer, w.block = block, w.from = b.filled, w.to = offset, w.size = size, w.after = replays_.started() ? replays_.pushed() : 0;
+  w.block = block, w.from = b.filled, w.size = size, w.after = replays_.started() ? replays_.pushed() : 0;
+  w.region.bufferOffset = w.from;
   if (!ByteView(b.memory.map, kStageBlockBytes).subview(b.filled, size).copy_from(bytes) || !staged_.push_back(w)) [[unlikely]] return false;
-  b.filled += (size + 15) & ~uint64_t{15};
+  b.filled += (size + 15) & ~uint64_t{15};   // (a multiple of every texel size)
   if (b.filled > kStageBlockBytes) b.filled = kStageBlockBytes;
   ++b.waiting;
   stage_block_ = block;
-  buffer.add_staged_writes(1);
+  if (w.buffer) w.buffer->add_staged_writes(1);
   return true;
 }
 
@@ -925,12 +944,25 @@ void VenusDevice::copy_staged(VkCommandBuffer cb, uint64_t before, uint64_t seri
   for (const StagedWrite& w : staged_.view()) {
     if (w.after >= before) break;   // (in the order they were made)
     StageBlock& b = stage_blocks_[w.block];
-    const VkBufferCopy region = {w.from, w.to, w.size};
-    vk().CmdCopyBuffer(cb, b.memory.buffer, w.buffer->buffer(), 1, &region);
-    w.buffer->used_by(serial);
+    if (taken == 0) {
+      // (the staging memory's bytes, written by the CPU, and whatever came before: done and visible to the copies)
+      VkMemoryBarrier2 mb = vk_struct<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+      mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT, mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_WRITE_BIT;
+      mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+      VkDependencyInfo di = vk_struct<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+      di.memoryBarrierCount = 1, di.pMemoryBarriers = &mb;
+      vk().CmdPipelineBarrier2(cb, &di);
+    }
+    if (w.buffer) {
+      const VkBufferCopy region = {w.from, w.to, w.size};
+      vk().CmdCopyBuffer(cb, b.memory.buffer, w.buffer->buffer(), 1, &region);
+      w.buffer->used_by(serial);
+      w.buffer->add_staged_writes(-1);
+    } else {
+      vk().CmdCopyBufferToImage(cb, b.memory.buffer, w.image, VK_IMAGE_LAYOUT_GENERAL, 1, &w.region);
+    }
     b.serial = serial;
     --b.waiting;
-    w.buffer->add_staged_writes(-1);
     ++taken;
   }
   if (taken == 0) return;
@@ -1278,10 +1310,8 @@ uint32_t VenusImage::level_layers(uint32_t level) const { return level_layer_cou
 
 // Copies between the staging buffer and one level of one layer (a volume's slice) - or of `layer_count` of them from `layer` on, one after another in the
 // buffer; the staging buffer holds `width * height` texels of `texel` bytes (blocks for a compressed image) a layer, from offset 0.
-bool VenusImage::copy(bool to_image, uint32_t level, uint32_t layer, uint32_t row_texels, uint32_t layer_count) {
+VkBufferImageCopy VenusImage::copy_region(uint32_t level, uint32_t layer, uint32_t row_texels, uint32_t layer_count) const {
   const uint32_t width = mip_extent(desc_.extent.width, level), height = mip_extent(desc_.extent.height, level);
-  VenusMemory* staging = device_.staging(0);
-  if (!staging) return false;
   VkBufferImageCopy region{};
   region.bufferOffset = 0;
   region.bufferRowLength = row_texels;
@@ -1291,6 +1321,13 @@ bool VenusImage::copy(bool to_image, uint32_t level, uint32_t layer, uint32_t ro
   region.imageSubresource = {aspect, level, volume ? 0u : layer, volume ? 1u : layer_count};
   region.imageOffset = {0, 0, volume ? static_cast<int32_t>(layer) : 0};
   region.imageExtent = {width, height, volume ? layer_count : 1u};
+  return region;
+}
+
+bool VenusImage::copy(bool to_image, uint32_t level, uint32_t layer, uint32_t row_texels, uint32_t layer_count) {
+  VenusMemory* staging = device_.staging(0);
+  if (!staging) return false;
+  const VkBufferImageCopy region = copy_region(level, layer, row_texels, layer_count);
   const TcosKernelVulkan& vk = device_.vk();
   VkImage image = image_;
   VkBuffer buffer = staging->buffer;
@@ -1404,6 +1441,8 @@ bool VenusImage::write_subresources_packed(uint32_t level, uint32_t first_layer,
   const uint32_t texel = bytes_per_pixel(desc_.format);
   if (texels.size() % (uint64_t{count} * texel) || !transferable(level, first_layer, texels.size() / count / texel)) return false;
   // (the image keeps these very bytes: what stage() makes of the words they would have been widened into)
+  // (behind the submits still running, without waiting for them, when the device's staging memory takes them: VenusDevice::stage_write)
+  if (device_.stage_image_write(image_, copy_region(level, first_layer, mip_extent(desc_.extent.width, level), count), texels)) return true;
   VenusMemory* s = device_.staging(texels.size());
   if (!s || s->size < texels.size() || !ByteView(s->map, texels.size()).copy_from(texels)) return false;
   return copy(true, level, first_layer, mip_extent(desc_.extent.width, level), count);
@@ -1490,6 +1529,7 @@ bool VenusImage::write_compressed(uint32_t level, uint32_t layer, ConstByteView 
   if (!is_compressed_format(desc_.format) || level >= desc_.mip_levels || layer >= level_layers(level)) return false;
   const uint32_t width = mip_extent(desc_.extent.width, level), height = mip_extent(desc_.extent.height, level);
   if (blocks.size() != compressed_image_bytes(desc_.format, width, height)) return false;
+  if (device_.stage_image_write(image_, copy_region(level, layer, (width + 3) & ~3u, 1), blocks)) return true;   // (as write_subresources_packed)
   VenusMemory* s = device_.staging(blocks.size());
   if (!s || !ByteView(s->map, blocks.size()).copy_from(blocks)) return false;
   return copy(true, level, layer, (width + 3) & ~3u);
@@ -1728,6 +1768,7 @@ bool VenusDevice::present_alongside(VenusImage& v) {
   const Extent2D e = v.extent();
   const uint64_t count = uint64_t{e.width} * e.height;
   wait_replays();   // (what drew the image may still be with the replay thread: the copy goes behind it)
+  if (staged_pending()) settle();   // (and texels written to it may wait for a submit to copy them in)
   kernel::ScopedMutex one(present_lock_);
   if (present_staging_.size < count * 4) {
     VenusMemory fresh;
