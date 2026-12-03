@@ -1673,6 +1673,7 @@ void Replay::mark_buffers() {
 bool Replay::run() {
   cb_ = d_.begin_main();
   if (!cb_) return VENUS_SUBMIT_FAILED;
+  d_.copy_staged(cb_, d_.staged_before(), d_.recording_serial());   // (buffer writes that did not wait for the submits before this one: VenusDevice::stage_write)
   mark_buffers();
   // (the pools this submit may use, reset before anything is counted)
   for (const RecordedCommand& c : rec_.commands())
@@ -1933,14 +1934,35 @@ bool VenusDevice::finish_main(VkCommandBuffer cb, bool leave_running) {
   return ok;
 }
 
-bool VenusDevice::submit(ICommandBuffer* commands) {
+bool VenusDevice::submit(ICommandBuffer* commands) { return submit_start(commands) && submit_finish(commands); }
+
+bool VenusDevice::submit_finish(ICommandBuffer* commands) {
+  VenusCommands* c = static_cast<VenusCommands*>(commands);
+  const uint64_t number = c->awaited_number();
+  if (!number) return true;   // (run by submit_start itself, or left running)
+  c->set_awaited_number(0);
+  wait_replay(number);
+  const uint32_t failure = c->awaited_failure();
+  if (failure) [[unlikely]] {
+    c->set_awaited_failure(0);
+    __atomic_store_n(&g_submit_failure_line, failure - 1, __ATOMIC_RELAXED);
+    return false;
+  }
+  return true;
+}
+
+bool VenusDevice::submit_start(ICommandBuffer* commands) {
   if (!commands) [[unlikely]] return false;
   VenusCommands* c = static_cast<VenusCommands*>(commands);
+  c->set_awaited_number(0);
+  c->set_awaited_failure(0);
   // (a recording whose caller lets the submit go on without it is replayed by the replay thread: DeferredSubmits.hpp, and VenusDevice.hpp on what waits for
   // it. The thread is started with the first of them, where the system has threads.)
   // (not one that writes stream output: where its buffers' writes ended is kept in the buffers - IBuffer::stream_output_filled -, which the caller reads as soon
   // as submit() has returned and the next recording's appending binds start from)
-  bool hand_over = c->completion_deferred() && !replays_.on_thread();
+  // (one whose caller waits for it goes to the thread as well: submit_finish waits for it)
+  const bool awaited = !c->completion_deferred();
+  bool hand_over = !replays_.on_thread();
   if (hand_over)
     for (const RecordedCommand& command : c->commands())
       if (command.type == RecordedCommand::Type::BindStreamOutput) {
@@ -1950,7 +1972,7 @@ bool VenusDevice::submit(ICommandBuffer* commands) {
   if (hand_over &&
       replays_.start([](void* device, void* piece) { static_cast<VenusDevice*>(device)->replay_one(static_cast<VenusCommands*>(piece)); }, this, "venus-replay")) {
     c->set_client(gpusched::caller().client);
-    (void)replays_.push(c, [](void* device, void* piece, uint64_t number) {
+    const uint64_t pushed = replays_.push(c, [](void* device, void* piece, uint64_t number) {
       VenusDevice& d = *static_cast<VenusDevice*>(device);
       VenusCommands* held = static_cast<VenusCommands*>(piece);
       // (the buffers it uses: the CPU's view of one waits for this number - VenusBuffer::map - until the replay has given it the submit's)
@@ -1960,10 +1982,12 @@ bool VenusDevice::submit(ICommandBuffer* commands) {
       held->set_replay_number(number);
       d.spare_lock_.unlock();
     }, this);
+    if (awaited) c->set_awaited_number(pushed);
     return true;
   }
   wait_replays();   // (in the order of the submit() calls)
   __atomic_store_n(&g_submit_failure_line, 0, __ATOMIC_RELAXED);
+  staged_before_ = ~uint64_t{0};   // (every buffer write made so far)
   Replay replay(*this, *c);
   return replay.run();
 }
@@ -1974,10 +1998,13 @@ void VenusDevice::replay_one(VenusCommands* c) {
   {
     gpusched::ActingFor client(c->client());
     __atomic_store_n(&g_submit_failure_line, 0, __ATOMIC_RELAXED);
+    staged_before_ = c->replay_number();   // (the writes made before it was handed over; its number is still set: cleared below)
     Replay replay(*this, *c);
     ok = replay.run();
   }
-  if (!ok) [[unlikely]] {
+  if (!ok && !c->completion_deferred()) [[unlikely]] {
+    c->set_awaited_failure(__atomic_load_n(&g_submit_failure_line, __ATOMIC_RELAXED) + 1);   // (its caller waits for it: submit_finish says so)
+  } else if (!ok) [[unlikely]] {
     // (submit() said yes long ago: the caller hears of it when it next asks - take_deferred_submit_failure; the first failure's line is kept)
     uint32_t none = 0;
     (void)__atomic_compare_exchange_n(&replay_failure_line_, &none, __atomic_load_n(&g_submit_failure_line, __ATOMIC_RELAXED) + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);

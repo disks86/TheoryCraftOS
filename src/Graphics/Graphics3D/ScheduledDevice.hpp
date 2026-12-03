@@ -58,9 +58,14 @@ class ScheduledDevice final : public IGraphicsDevice, private gpusched::IDeferre
   void destroy_command_buffer(ICommandBuffer* commands) override { Pass p(*this); inner_.destroy_command_buffer(commands); }
   void interrupt_clock() override { inner_.interrupt_clock(); }
   bool submit(ICommandBuffer* commands) override {
-    Pass p(*this);
-    const uint32_t queue = scheduler_.hardware_queue(p.client(), gpusched::clock_ns());   // (0 in software mode)
-    return queue ? inner_.submit_on_queue(queue, commands) : inner_.submit(commands);
+    {
+      Pass p(*this);
+      const uint32_t queue = scheduler_.hardware_queue(p.client(), gpusched::clock_ns());   // (0 in software mode)
+      if (queue) return inner_.submit_on_queue(queue, commands);
+      if (!inner_.submit_start(commands)) [[unlikely]] return false;
+    }
+    // (outside the gate: a device that replays the recording on its own thread is waited for here, and the other clients' calls go on meanwhile)
+    return inner_.submit_finish(commands);
   }
   bool submit_on_queue(uint32_t queue, ICommandBuffer* commands) override { Pass p(*this); return inner_.submit_on_queue(queue, commands); }
   uint32_t last_submit_failure() const override { return inner_.last_submit_failure(); }

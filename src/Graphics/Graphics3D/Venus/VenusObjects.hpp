@@ -35,11 +35,18 @@ class VenusBuffer final : public IBuffer {
   uint64_t size() const override { return size_; }
   ByteView map() override;
   void unmap() override {}   // (host-coherent memory: the GPU sees what was written)
+  // (written in place when no submit still running uses it; else the bytes wait in the device's staging memory and the next submit copies them in first:
+  // VenusDevice::stage_write)
+  bool write(uint64_t offset, ConstByteView bytes, bool whole) override;
   bool read_back() override;   // (waits for a submit still running: the device makes the GPU's writes visible to the host when it ends)
   VkBuffer buffer() const { return memory_.buffer; }
   uint64_t room() const { return memory_.size; }   // (the memory behind it: a stream output buffer's is a word more than size())
   // The last submit that reads or writes it (its number: VenusDevice::recording_serial); the CPU's view waits for that one.
-  void used_by(uint64_t serial) { used_serial_ = serial; }
+  void used_by(uint64_t serial) { __atomic_store_n(&used_serial_, serial, __ATOMIC_RELEASE); }
+  uint64_t used_serial() const { return __atomic_load_n(&used_serial_, __ATOMIC_ACQUIRE); }
+  // Writes of it that wait in the device's staging memory (VenusDevice::stage_write; counted under the device's lock of them, read by anyone).
+  uint32_t staged_writes() const { return __atomic_load_n(&staged_writes_, __ATOMIC_ACQUIRE); }
+  void add_staged_writes(int32_t n) { __atomic_fetch_add(&staged_writes_, static_cast<uint32_t>(n), __ATOMIC_ACQ_REL); }
   // The last recording handed to the device's replay thread that uses it (VenusDevice::submit): the CPU's view waits for that one to have been replayed
   // first - used_serial_ is only written then.
   void replayed_by(uint64_t number) { __atomic_store_n(&replay_number_, number, __ATOMIC_RELEASE); }
@@ -51,6 +58,7 @@ class VenusBuffer final : public IBuffer {
   uint64_t size_;
   uint64_t used_serial_ = 0;
   uint64_t replay_number_ = 0;
+  uint32_t staged_writes_ = 0;
   VenusMemory memory_;
 };
 
@@ -333,6 +341,12 @@ class VenusCommands final : public CommandRecorder {
   // Whose work the recording is (the GPU scheduler's client of the thread that submitted it): the replay thread acts for it.
   uint64_t client() const { return client_; }
   void set_client(uint64_t client) { client_ = client; }
+  // Handed to the replay thread by a submit whose caller waits for it (VenusDevice::submit_start): the number submit_finish waits for (0: not), and, once that
+  // one is done, where the replay gave up plus one (0: it did not). The submitting thread's, but for the replay thread's one write of the failure.
+  uint64_t awaited_number() const { return awaited_number_; }
+  void set_awaited_number(uint64_t number) { awaited_number_ = number; }
+  uint32_t awaited_failure() const { return __atomic_load_n(&awaited_failure_, __ATOMIC_ACQUIRE); }
+  void set_awaited_failure(uint32_t line_plus_one) { __atomic_store_n(&awaited_failure_, line_plus_one, __ATOMIC_RELEASE); }
   // Nothing recorded and no results, without waiting for anything (the device's, when it lets go of an orphan).
   void reset_recording() { CommandRecorder::begin(); }
   bool results_pending() const { return __atomic_load_n(&results_pending_, __ATOMIC_ACQUIRE); }
@@ -345,6 +359,8 @@ class VenusCommands final : public CommandRecorder {
   uint64_t replay_number_ = 0;
   bool orphaned_ = false;
   uint64_t client_ = 0;
+  uint64_t awaited_number_ = 0;
+  uint32_t awaited_failure_ = 0;
 };
 
 }  // namespace graphics

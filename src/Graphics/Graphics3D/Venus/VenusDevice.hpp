@@ -98,6 +98,8 @@ class VenusDevice final : public IGraphicsDevice {
   void free_commands(VenusCommands* commands);
   void interrupt_clock() override { __atomic_store_n(&clock_interrupted_, true, __ATOMIC_RELEASE); }
   bool submit(ICommandBuffer* commands) override;
+  bool submit_start(ICommandBuffer* commands) override;
+  bool submit_finish(ICommandBuffer* commands) override;
   uint32_t last_submit_failure() const override;   // (the line of VenusSubmit.cpp where the last submit that failed gave up; 0: none, or the host refused it)
   bool present(IImage* image) override;
   bool presents_alongside() const override { return present_cb_ != nullptr; }
@@ -199,7 +201,19 @@ class VenusDevice final : public IGraphicsDevice {
   // caller records the next one meanwhile. Everything that depends on a recording having been replayed waits for it first: a submit that is not handed over
   // (in the order of the submit() calls), lock_queue (image transfers, destroys, a present), the CPU's view of a buffer the recording uses (VenusBuffer::map),
   // the counts asked of the command buffer itself. A recording the host refuses is found out after submit() said yes: take_deferred_submit_failure.
+  // A recording whose caller does wait for its submit goes to the thread too, and the caller waits for its number in submit_finish(), which a wrapper that
+  // lets one caller into the device at a time calls with nobody held out: the desktop's renderer waiting for its frame does not keep the programs' submits
+  // from being handed over.
   void wait_replay(uint64_t number) { if (number) replays_.wait(number); }
+  // Recording `number` of the replay thread has been replayed (0: none was meant).
+  bool replayed(uint64_t number) const { return number == 0 || replays_.done() >= number; }
+  // Submit `serial`'s commands have run on the host (0: none was meant).
+  bool submit_ran(uint64_t serial) const { return serial == 0 || serial <= __atomic_load_n(&done_serial_, __ATOMIC_ACQUIRE) || executed(serial); }
+  // A write of `buffer` that must not wait for the submits still running that use it (VenusBuffer::write). False when the staging memory cannot take it.
+  [[nodiscard]] bool stage_write(VenusBuffer& buffer, uint64_t offset, ConstByteView bytes);
+  void copy_staged(VkCommandBuffer cb, uint64_t before, uint64_t serial);
+  // What Replay::run copies in: the writes made before the recording it replays was handed over (all of them, for one its caller runs).
+  uint64_t staged_before() const { return staged_before_; }
   void wait_replays() { replays_.wait_all(); }
   uint32_t take_deferred_submit_failure() override { return __atomic_exchange_n(&replay_failure_line_, 0u, __ATOMIC_ACQ_REL); }
   // Waits for a submit left running, if there is one: before the CPU reads or writes memory the GPU may be using, or something it uses goes.
@@ -309,6 +323,28 @@ class VenusDevice final : public IGraphicsDevice {
   static constexpr uint32_t kSpareCommands = 4;
   kernel::Mutex spare_lock_;                     // the spare command buffers; a command buffer's replay number and `orphaned`
   DeferredSubmits replays_;
+  // Buffer writes that wait to be copied in (stage_write), oldest first, and the staging memory their bytes are in: blocks filled from the start, a block
+  // used again when no write in it waits and the last submit that copied from it has run.
+  static constexpr uint32_t kStageBlocks = 16;
+  static constexpr uint64_t kStageBlockBytes = 2u << 20;
+  struct StageBlock {
+    VenusMemory memory;
+    uint64_t filled = 0;
+    uint32_t waiting = 0;     // writes in it not yet copied in
+    uint64_t serial = 0;      // the last submit that copies from it (0: none, or waited for)
+  };
+  struct StagedWrite {
+    VenusBuffer* buffer = nullptr;
+    uint32_t block = 0;
+    uint64_t from = 0, to = 0, size = 0;
+    uint64_t after = 0;       // the number of the last recording handed to the replay thread before it was made
+  };
+  kernel::Mutex staged_lock_;
+  StageBlock stage_blocks_[kStageBlocks];
+  uint32_t stage_block_ = kStageBlocks;          // the block being filled
+  List<StagedWrite> staged_;
+  uint64_t staged_before_ = ~uint64_t{0};        // (set by whoever runs a Replay, for it)
+  bool flush_staged_locked();
   uint32_t replay_failure_line_ = 0;             // (atomic) the first replay the host refused since it was last asked: its line + 1
   void replay_one(VenusCommands* c);
   void recycle_commands(VenusCommands* c);

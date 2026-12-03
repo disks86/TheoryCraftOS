@@ -940,13 +940,11 @@ bool VidMm::upload(Allocation& a) {
 bool VidMm::upload_contents(Allocation& a) {
   if (a.buffer_) {
     // (only the bytes written since the device last had them: note_cpu_write_range - an upload buffer a program writes a part of at a time)
-    ByteView mapped = a.buffer_->map();
-    const uint64_t size = a.cpu_.size() < mapped.size() ? a.cpu_.size() : mapped.size();
+    // (IBuffer::write: a device that can queue the bytes behind the submits still running does not make this thread wait for them)
+    const uint64_t room = a.buffer_->size();
+    const uint64_t size = a.cpu_.size() < room ? a.cpu_.size() : room;
     const uint64_t lo = a.stale_lo_ < size ? a.stale_lo_ : size, hi = a.stale_hi_ < size ? a.stale_hi_ : size;
-    const bool ok = lo >= hi || mapped.subview(lo, hi - lo).copy_from(ConstByteView(a.cpu_).subview(lo, hi - lo));
-    if (lo == 0 && hi == size) a.buffer_->unmap();
-    else a.buffer_->unmap_range(lo, hi - lo);
-    if (!ok) [[unlikely]] return false;
+    if (lo < hi && !a.buffer_->write(lo, ConstByteView(a.cpu_).subview(lo, hi - lo), lo == 0 && hi == size)) [[unlikely]] return false;
     a.stale_none();
     return true;
   }

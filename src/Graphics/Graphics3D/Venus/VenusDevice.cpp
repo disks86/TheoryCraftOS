@@ -37,7 +37,7 @@ constexpr uint64_t kStagingStart = 4u << 20;
 
 VenusDevice::VenusDevice(allocators::IAllocator& allocator, hardware::IGraphicsProcessingUnit& screen, MemoryAccount account, void* account_context)
     : allocator_(allocator), screen_(screen), account_(account), account_context_(account_context), pools_(allocator), samplers_(allocator), resolve_pipelines_(allocator),
-      slots_{Slot(allocator), Slot(allocator), Slot(allocator), Slot(allocator)}, spare_commands_(allocator) {}
+      slots_{Slot(allocator), Slot(allocator), Slot(allocator), Slot(allocator)}, staged_(allocator), spare_commands_(allocator) {}
 
 void VenusDevice::trace(StringView what, uint32_t line, StringView message) {
   char text[200];
@@ -86,6 +86,7 @@ VenusDevice::~VenusDevice() {
   }
   free_memory(&feedback_);
   free_memory(&so_counters_);
+  for (StageBlock& b : stage_blocks_) free_memory(&b.memory);
   free_memory(&staging_);
   free_memory(&present_staging_);
   if (fence_) vk().DestroyFence(device(), fence_, nullptr);
@@ -320,6 +321,7 @@ bool VenusDevice::lock_queue() {
   wait_replays();   // (what was handed to the replay thread comes first: it is part of what is pending)
   queue_lock_.lock();
   settle_locked();
+  (void)flush_staged_locked();   // (buffer writes that wait for a submit to copy them in: VenusDevice::stage_write)
   return true;
 }
 void VenusDevice::unlock_queue() { queue_lock_.unlock(); }
@@ -415,8 +417,9 @@ bool VenusDevice::retire_sets(VenusPipeline* pipeline) {
 }
 
 bool VenusBuffer::read_back() {
+  if (staged_writes()) device_.settle();   // (bytes written to it that still wait to be copied in: with everything else)
   device_.wait_replay(replay_number());   // (a recording that uses it and is still to be replayed: used_serial_ is that one's once it has been)
-  device_.settle_through(used_serial_);   // (the last submit that may have written it)
+  device_.settle_through(used_serial());   // (the last submit that may have written it)
   return true;
 }
 
@@ -858,9 +861,106 @@ void VenusDevice::destroy_buffer(IBuffer* buffer) {
 }
 
 ByteView VenusBuffer::map() {
+  if (staged_writes()) device_.settle();   // (bytes written to it that still wait to be copied in: with everything else)
   device_.wait_replay(replay_number());   // (a recording that uses it and is still to be replayed: used_serial_ is that one's once it has been)
-  device_.settle_through(used_serial_);   // (the CPU's view: after the last submit that reads or writes it - one still running that does not use it goes on)
+  device_.settle_through(used_serial());   // (the CPU's view: after the last submit that reads or writes it - one still running that does not use it goes on)
   return ByteView(memory_.map, size_);
+}
+
+bool VenusBuffer::write(uint64_t offset, ConstByteView bytes, bool whole) {
+  (void)whole;
+  ByteView range;
+  if (!ByteView(memory_.map, size_).try_subview(offset, bytes.size(), &range)) [[unlikely]] return false;
+  if (bytes.size() == 0) return true;
+  // (in place when nothing still to run uses it: no write of it waits, no recording that uses it is still to be replayed, and the last submit that used it has
+  // run. Otherwise behind them, without waiting; and when the staging memory cannot take it, as map() would.)
+  const bool idle = !staged_writes() && device_.replayed(replay_number()) && device_.submit_ran(used_serial());
+  if (!idle && device_.stage_write(*this, offset, bytes)) return true;
+  if (!idle) range = map().subview(offset, bytes.size());
+  return range.copy_from(bytes);
+}
+
+// ---- writes of buffers that submits still running use ----------------------------------------------------------------------------------------------------
+// The bytes are kept in staging memory and copied into the buffer on the queue, by the next submit that may come after the write: the submits before it read
+// what the buffer held, the ones after it what was written, and nobody waits. A write has the number of the last recording handed to the replay thread when
+// it was made: a recording replayed there takes the writes made before it was handed over (its own number is higher), a submit run by its caller takes all
+// (it waited for the replay thread). Whatever takes the queue (lock_queue) copies in what is left and waits for it.
+bool VenusDevice::stage_write(VenusBuffer& buffer, uint64_t offset, ConstByteView bytes) {
+  const uint64_t size = bytes.size();
+  if (size > kStageBlockBytes) return false;
+  kernel::ScopedMutex g(staged_lock_);
+  // (the block being filled, else one whose copies have all run, else a new one)
+  uint32_t block = kStageBlocks;
+  if (stage_block_ < kStageBlocks && stage_blocks_[stage_block_].memory.map && kStageBlockBytes - stage_blocks_[stage_block_].filled >= size) block = stage_block_;
+  for (uint32_t i = 0; i < kStageBlocks && block == kStageBlocks; ++i) {
+    StageBlock& b = stage_blocks_[i];
+    if (!b.memory.map || b.waiting || !submit_ran(b.serial)) continue;
+    b.filled = 0;
+    block = i;
+  }
+  for (uint32_t i = 0; i < kStageBlocks && block == kStageBlocks; ++i) {
+    StageBlock& b = stage_blocks_[i];
+    if (b.memory.map) continue;
+    if (!make_memory(kStageBlockBytes, 0, &b.memory)) [[unlikely]] return false;
+    b.filled = 0, b.waiting = 0, b.serial = 0;
+    block = i;
+  }
+  if (block == kStageBlocks) return false;   // (all in use: the caller waits, as it did)
+  StageBlock& b = stage_blocks_[block];
+  StagedWrite w;
+  w.buffer = &buffer, w.block = block, w.from = b.filled, w.to = offset, w.size = size, w.after = replays_.started() ? replays_.pushed() : 0;
+  if (!ByteView(b.memory.map, kStageBlockBytes).subview(b.filled, size).copy_from(bytes) || !staged_.push_back(w)) [[unlikely]] return false;
+  b.filled += (size + 15) & ~uint64_t{15};
+  if (b.filled > kStageBlockBytes) b.filled = kStageBlockBytes;
+  ++b.waiting;
+  stage_block_ = block;
+  buffer.add_staged_writes(1);
+  return true;
+}
+
+// The writes made before recording `before` was handed over, copied in at the start of command buffer `cb`, which is submit `serial`.
+void VenusDevice::copy_staged(VkCommandBuffer cb, uint64_t before, uint64_t serial) {
+  kernel::ScopedMutex g(staged_lock_);
+  uint64_t taken = 0;
+  for (const StagedWrite& w : staged_.view()) {
+    if (w.after >= before) break;   // (in the order they were made)
+    StageBlock& b = stage_blocks_[w.block];
+    const VkBufferCopy region = {w.from, w.to, w.size};
+    vk().CmdCopyBuffer(cb, b.memory.buffer, w.buffer->buffer(), 1, &region);
+    w.buffer->used_by(serial);
+    b.serial = serial;
+    --b.waiting;
+    w.buffer->add_staged_writes(-1);
+    ++taken;
+  }
+  if (taken == 0) return;
+  for (uint64_t i = 0; i < taken; ++i) (void)staged_.remove_at(0);   // (a handful at most)
+  // (what the copies wrote, before anything in the submit reads it)
+  VkMemoryBarrier2 mb = vk_struct<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+  mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+  mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+  VkDependencyInfo di = vk_struct<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+  di.memoryBarrierCount = 1, di.pMemoryBarriers = &mb;
+  vk().CmdPipelineBarrier2(cb, &di);
+}
+
+// With the queue's lock held and nothing pending: every write that waits is copied in, and waited for.
+bool VenusDevice::flush_staged_locked() {
+  {
+    kernel::ScopedMutex g(staged_lock_);
+    if (staged_.count() == 0) return true;
+  }
+  const VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+  if (vk().BeginCommandBuffer(once_, &bi) != VK_SUCCESS) [[unlikely]] return false;
+  copy_staged(once_, ~uint64_t{0}, 0);   // (waited for here: the blocks and the buffers are free of it at once)
+  bool ok = vk().EndCommandBuffer(once_) == VK_SUCCESS;
+  if (ok) {
+    VkSubmitInfo si = vk_struct<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+    si.commandBufferCount = 1, si.pCommandBuffers = &once_;
+    ok = vk().QueueSubmit(ctx_.queue(), 1, &si, fence_) == VK_SUCCESS && wait_fence(fence_);
+  }
+  vk().ResetCommandBuffer(once_, 0);
+  return ok;
 }
 
 // ---- images ------------------------------------------------------------------------------------------------------------------------------------------

@@ -105,6 +105,17 @@ class IBuffer {
     (void)offset, (void)size, (void)others_unused;
     unmap();
   }
+  // `bytes` become the buffer's contents at `offset`, for every submit() from now on and for none before: map(), a copy and unmap()/unmap_range() in one
+  // (`whole`: the write covers the buffer, the unmap() case). A device whose buffers the GPU reads in place need not wait for the submits still running that
+  // use the buffer, as map() must - it may queue the bytes behind them. False when the range is not in the buffer or the device could not take the bytes.
+  [[nodiscard]] virtual bool write(uint64_t offset, ConstByteView bytes, bool whole) {
+    ByteView mapped = map(), range;
+    if (!mapped.try_subview(offset, bytes.size(), &range)) [[unlikely]] return false;
+    const bool ok = range.copy_from(bytes);
+    if (whole) unmap();
+    else unmap_range(offset, bytes.size());
+    return ok;
+  }
   // After a submit() in which the GPU may have written the buffer (a storage buffer a compute shader wrote): brings what it holds into map(). True if the contents are current.
   virtual bool read_back() { return true; }
   // A tiled buffer (the memory manager's reserved buffers, Direct3D's tiled resources; kFeature2TileResidency): one byte per kBufferTileBytes of the buffer, non-zero where that
@@ -1607,6 +1618,12 @@ class IGraphicsDevice {
   // once: 0 when no such submit failed since it was last asked, else where in the device's own code the first of them gave up, plus one. The caller treats it
   // as it would have treated submit() returning false, for the work it handed over since.
   virtual uint32_t take_deferred_submit_failure() { return 0; }
+  // submit() in two steps, for a wrapper that lets one caller into the device at a time (ScheduledDevice): submit_start() is called inside like any other
+  // call, submit_finish() - only after a submit_start() that returned true, by the same thread, with the same command buffer and nothing done to it in
+  // between - with no other caller held out, so a device that runs the recording on a thread of its own waits for it there and the others go on meanwhile.
+  // Together they are submit(): the commands are done (or failed: false, and last_submit_failure) when submit_finish() returns.
+  [[nodiscard]] virtual bool submit_start(ICommandBuffer* commands) { return submit(commands); }
+  [[nodiscard]] virtual bool submit_finish(ICommandBuffer* commands) { (void)commands; return true; }
   // Shows `image` (created with kImagePresent) on the screen.
   virtual bool present(IImage* image) = 0;
   // True: present() may be called while other threads use the device and takes whatever locks it needs itself, holding none of them while it waits for the
