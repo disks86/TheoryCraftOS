@@ -72,7 +72,7 @@ rm -f "$mon"
 args=(); skip=0
 # (with WINETEST_GPU=venus or virgl the 3D target's window becomes egl-headless: virgl 3D with no display)
 for a in "$@"; do if [ $skip = 1 ]; then skip=0; elif [ "$a" = -qmp ]; then skip=1; else case "$a" in gtk,gl=on*) a=egl-headless;; esac; args+=("$a"); fi; done
-/usr/bin/qemu-system-x86_64 -display none -enable-kvm -monitor unix:"$mon",server,nowait "${args[@]}" >/dev/null 2>"$(dirname "$0")/qemu-err.txt" &
+/usr/bin/qemu-system-x86_64 -display none -enable-kvm -cpu host -monitor unix:"$mon",server,nowait "${args[@]}" >/dev/null 2>"$(dirname "$0")/qemu-err.txt" &
 pid=$!
 n=0; quiet=0; last=0
 while kill -0 $pid 2>/dev/null && [ $n -lt 2400 ]; do

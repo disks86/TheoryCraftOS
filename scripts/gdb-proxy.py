@@ -48,6 +48,16 @@ def cache(build, key):
     sys.exit(f"{key} missing from CMakeCache.txt")
 
 
+def accel_arguments():
+    """KVM with the host's own CPU (-cpu host: every instruction set extension the hardware has) when this user can open /dev/kvm, as the CMake run
+    targets and scripts/qemu-debug.sh do; -cpu host needs KVM, so both or neither. Under KVM the hardware breakpoints this proxy turns every
+    breakpoint into are the CPU's four debug registers, so at most four can be set at once: QEMU_ACCEL=tcg goes back to QEMU's software CPU,
+    which has no such limit and is 10-30 times slower."""
+    if os.environ.get("QEMU_ACCEL", "kvm") != "tcg" and os.access("/dev/kvm", os.R_OK | os.W_OK):
+        return ["-accel", "kvm", "-cpu", "host"]
+    return []
+
+
 def gpu_arguments():
     """The display adapter and display backend, from QEMU_GPU like scripts/qemu-debug.sh: auto (the default: gl when this QEMU has
     virtio-gpu-gl-pci, else std), gl (3D with Venus - the host's Vulkan - when
@@ -94,7 +104,7 @@ def start_qemu(build):
     log = os.path.join(build, "debugcon.log")
     gpu, display = gpu_arguments()
     cmd = [
-        "qemu-system-x86_64", "-machine", "q35", "-smp", os.environ.get("QEMU_SMP", "4"), "-m", "8G", "-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0", "-rtc", "base=localtime",
+        "qemu-system-x86_64", *accel_arguments(), "-machine", "q35", "-smp", os.environ.get("QEMU_SMP", "4"), "-m", "8G", "-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0", "-rtc", "base=localtime",
         # The tablet gives the desktop an absolute pointer: no click-to-grab, and the host pointer maps
         # straight onto the guest's (relative PS/2 grabbing is unreliable under Wayland).
         "-device", "virtio-tablet-pci",

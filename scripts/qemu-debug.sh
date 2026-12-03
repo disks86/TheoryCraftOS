@@ -60,7 +60,13 @@ AUDIO_OPTS=
 echo "QEMU audio backend: $AUDIO_CHOICE" >&2
 AUDIO_ARGS="-audiodev $AUDIO_CHOICE,id=snd0$AUDIO_OPTS -device ich9-intel-hda -device hda-duplex,audiodev=snd0"
 
-exec qemu-system-x86_64 -machine q35 -smp ${QEMU_SMP:-4} -m 8G -netdev user,id=net0 -device virtio-net-pci,netdev=net0 -rtc base=localtime $GPU_ARGS -device virtio-tablet-pci $AUDIO_ARGS -display ${QEMU_DISPLAY:-$DISPLAY_ARGS} ${QEMU_GDB:+-gdb tcp:127.0.0.1:2159} \
+# The guest gets this machine's own CPU (KVM with -cpu host: every instruction set extension the hardware has, at hardware speed) whenever this user can
+# open /dev/kvm, as the CMake run targets do. -cpu host needs KVM, so both or neither; QEMU_ACCEL=tcg forces QEMU's software CPU (10-30 times slower).
+ACCEL_ARGS=
+if [ "${QEMU_ACCEL:-kvm}" != tcg ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL_ARGS="-accel kvm -cpu host"; fi
+echo "QEMU CPU: ${ACCEL_ARGS:-software emulation (TCG)}" >&2
+
+exec qemu-system-x86_64 $ACCEL_ARGS -machine q35 -smp ${QEMU_SMP:-4} -m 8G -netdev user,id=net0 -device virtio-net-pci,netdev=net0 -rtc base=localtime $GPU_ARGS -device virtio-tablet-pci $AUDIO_ARGS -display ${QEMU_DISPLAY:-$DISPLAY_ARGS} ${QEMU_GDB:+-gdb tcp:127.0.0.1:2159} \
   -qmp unix:"$BUILD/qmp.sock",server=on,wait=off -d guest_errors,unimp -D "$BUILD/qemu-guest.log" \
   -drive if=pflash,format=raw,readonly=on,file="$(sed -n 's/^OVMF_CODE:FILEPATH=//p' "$BUILD/CMakeCache.txt")" \
   -drive if=pflash,format=raw,file="$BUILD/OVMF_VARS.fd" \

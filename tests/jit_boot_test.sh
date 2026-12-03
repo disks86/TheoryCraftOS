@@ -39,7 +39,9 @@ for arch in "${archs[@]}"; do
       code=/usr/share/edk2/x64/OVMF_CODE.4m.fd; vars=/usr/share/edk2/x64/OVMF_VARS.4m.fd
       [ -f "$code" ] || { echo "skipped (no OVMF)"; continue; }
       cp "$vars" "$dir/vars.fd"
-      log=$(cd "$dir" && boot 120 qemu-system-x86_64 -machine q35 -smp 4 -m 4G -drive if=pflash,format=raw,readonly=on,file=$code -drive if=pflash,format=raw,file=vars.fd -drive format=raw,file=fat:rw:esp -vga none -device VGA,vgamem_mb=64 -display none -chardev stdio,id=dbg -device isa-debugcon,iobase=0x402,chardev=dbg -serial null) ;;
+      # (the host's own CPU through KVM when this user can open /dev/kvm; -cpu host needs KVM, so both or neither)
+      x86_accel=(); [ -r /dev/kvm ] && [ -w /dev/kvm ] && x86_accel=(-accel kvm -cpu host)
+      log=$(cd "$dir" && boot 120 qemu-system-x86_64 "${x86_accel[@]}" -machine q35 -smp 4 -m 4G -drive if=pflash,format=raw,readonly=on,file=$code -drive if=pflash,format=raw,file=vars.fd -drive format=raw,file=fat:rw:esp -vga none -device VGA,vgamem_mb=64 -display none -chardev stdio,id=dbg -device isa-debugcon,iobase=0x402,chardev=dbg -serial null) ;;
     aarch64)
       code=$(ls /usr/share/AAVMF/AAVMF_CODE.fd /usr/share/edk2/aarch64/QEMU_EFI.fd 2>/dev/null | head -1)
       [ -n "$code" ] || { echo "skipped (no AAVMF)"; continue; }

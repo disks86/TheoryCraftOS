@@ -53,6 +53,11 @@ translation to OpenGL on the host. `scripts/qemu-debug.sh` and `scripts/gdb-prox
 take `QEMU_GPU=gl` (Venus when QEMU has it, else virgl), `virgl` (virgl only), `virtio` (virtio-gpu, software rendering), `std` (Bochs VGA, software rendering) or the default
 `auto`. Without a 3D engine everything falls back to the software renderers.
 
+Every x86_64 launcher (the cmake targets, `scripts/qemu-debug.sh`, `scripts/gdb-proxy.py`, the test scripts) gives the guest this machine's
+own CPU, `-accel kvm -cpu host`, whenever the user can open `/dev/kvm`: the guest sees every instruction set extension the hardware has and
+runs at hardware speed. Without KVM they fall back to QEMU's software CPU, 10-30 times slower. `QEMU_ACCEL=tcg` forces that in the two
+scripts (under KVM `scripts/gdb-proxy.py` can set at most four breakpoints at once, the CPU's debug registers).
+
 The VM has an Intel HD Audio card (`ich9-intel-hda` with an `hda-duplex` codec) played through the host's sound server: PipeWire,
 else PulseAudio, ALSA or SDL. `QEMU_AUDIO=<driver>` in the scripts (`-DQEMU_AUDIO_DRIVER=<driver>` for the cmake targets) picks
 another `-audiodev` driver; `QEMU_AUDIO=wav` records to `audio.wav` in the build directory to check without speakers.
