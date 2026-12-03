@@ -85,6 +85,7 @@ IShaderModule* VenusDevice::create_shader_module(const ShaderModuleDesc& desc) {
 }
 
 void VenusDevice::destroy_shader_module(IShaderModule* module) {
+  wait_replays();   // (a recording still to be replayed may make a pipeline's variant from it)
   if (!module) return;
   VenusShaderModule* m = static_cast<VenusShaderModule*>(module);
   m->~VenusShaderModule();

@@ -487,6 +487,14 @@ class Adapter::StreamRunner {
     if (defer) cb_->defer_query_results(true);
     bool done = ended && (adapter_.hardware_queue_ ? adapter_.device_.submit_on_queue(adapter_.hardware_queue_, cb_) : adapter_.device_.submit(cb_));
     if (!done) refused_line_ = ended ? kDeviceLineBase + adapter_.device_.last_submit_failure() : __LINE__;   // (the device's own reason, or: the command buffer refused a command)
+    // (a device that goes on with a submit after it said yes - one that replays the recording on a thread of its own - says here that an earlier one failed:
+    // the stream that is running answers for it, as it would have for its own)
+    if (done) {
+      if (const uint32_t late = adapter_.device_.take_deferred_submit_failure()) [[unlikely]] {
+        refused_line_ = kDeviceLineBase + late - 1;
+        done = false;
+      }
+    }
     if (done && defer) {
       if (!keep_results()) {
         refused_line_ = __LINE__;

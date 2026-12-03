@@ -40,12 +40,17 @@ class VenusBuffer final : public IBuffer {
   uint64_t room() const { return memory_.size; }   // (the memory behind it: a stream output buffer's is a word more than size())
   // The last submit that reads or writes it (its number: VenusDevice::recording_serial); the CPU's view waits for that one.
   void used_by(uint64_t serial) { used_serial_ = serial; }
+  // The last recording handed to the device's replay thread that uses it (VenusDevice::submit): the CPU's view waits for that one to have been replayed
+  // first - used_serial_ is only written then.
+  void replayed_by(uint64_t number) { __atomic_store_n(&replay_number_, number, __ATOMIC_RELEASE); }
+  uint64_t replay_number() const { return __atomic_load_n(&replay_number_, __ATOMIC_ACQUIRE); }
 
  private:
   friend class VenusDevice;
   VenusDevice& device_;
   uint64_t size_;
   uint64_t used_serial_ = 0;
+  uint64_t replay_number_ = 0;
   VenusMemory memory_;
 };
 
@@ -308,14 +313,28 @@ class VenusCommands final : public CommandRecorder {
   bool completion_deferred() const { return defer_completion_; }
   // The counts of a submit the device left running (ICommandBuffer::defer_completion) come when it has been waited for: asking for one waits.
   void begin() override {
+    device_.wait_replay(replay_number());
     if (results_pending()) device_.settle();
     CommandRecorder::begin();
   }
   bool query_value(uint32_t slot, uint32_t index, uint64_t* value) const override {
+    device_.wait_replay(replay_number());
     if (results_pending()) device_.settle();
     return CommandRecorder::query_value(slot, index, value);
   }
-  bool query_results_ready() const override { return !results_pending(); }
+  bool query_results_ready() const override { return !replay_number() && !results_pending(); }
+  // Handed to the device's replay thread and not replayed yet: its number there (0: not). Set and cleared by the device (under its lock of the spare
+  // command buffers, with `orphaned`); read by anyone.
+  uint64_t replay_number() const { return __atomic_load_n(&replay_number_, __ATOMIC_ACQUIRE); }
+  void set_replay_number(uint64_t number) { __atomic_store_n(&replay_number_, number, __ATOMIC_RELEASE); }
+  // Given back (destroy_command_buffer) while the replay thread still had it, or while its counts were still to come: the device lets go of it when both are over.
+  bool orphaned() const { return orphaned_; }
+  void set_orphaned(bool orphaned) { orphaned_ = orphaned; }
+  // Whose work the recording is (the GPU scheduler's client of the thread that submitted it): the replay thread acts for it.
+  uint64_t client() const { return client_; }
+  void set_client(uint64_t client) { client_ = client; }
+  // Nothing recorded and no results, without waiting for anything (the device's, when it lets go of an orphan).
+  void reset_recording() { CommandRecorder::begin(); }
   bool results_pending() const { return __atomic_load_n(&results_pending_, __ATOMIC_ACQUIRE); }
   void set_results_pending(bool pending) { __atomic_store_n(&results_pending_, pending, __ATOMIC_RELEASE); }   // (the device's, under the queue's lock)
 
@@ -323,6 +342,9 @@ class VenusCommands final : public CommandRecorder {
   VenusDevice& device_;
   bool defer_completion_ = false;
   bool results_pending_ = false;
+  uint64_t replay_number_ = 0;
+  bool orphaned_ = false;
+  uint64_t client_ = 0;
 };
 
 }  // namespace graphics

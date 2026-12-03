@@ -123,13 +123,21 @@ uint32_t present_locked(dxgk::Kernel& kernel, uint64_t pid, dxgk::Handle source,
   uint32_t top = 0, surface = 0;
   gdi::Rect client;
   if (!user::window_picture_place_locked(window, &top, &surface, &client)) return kStatusNotSupported;
-  dxgk::AllocationInfo info;
-  uint32_t st = kernel.query_allocation(pid, source, &info);
-  if (st != status::kSuccess) [[unlikely]] return st;
-  const dxgk::Format f = info.desc.format;
-  if (!dxgk::is_plain_bgra(f) && !dxgk::is_rgba_order(f) && f != dxgk::Format::X8R8G8B8) return kStatusNotSupported;
-  if (!(info.desc.flags & dxgk::kAllocTexture) || !(info.desc.flags & dxgk::kAllocRenderTarget)) return kStatusNotSupported;
   Picture* p = find(top);
+  // (the picture the window has already, of the same image: what the image is was asked when it became the window's - asking again for every frame took the
+  // Direct3D kernel's lock, which the worker has while it runs a stream's slice, and a game's thread stood there for a sixth of its frame)
+  const bool same = p && p->top == top && p->pid == pid && p->kernel == &kernel && p->source == source && p->image;
+  uint32_t st = status::kSuccess;
+  bool rgba = same && p->rgba;
+  if (!same) {
+    dxgk::AllocationInfo info;
+    st = kernel.query_allocation(pid, source, &info);
+    if (st != status::kSuccess) [[unlikely]] return st;
+    const dxgk::Format f = info.desc.format;
+    if (!dxgk::is_plain_bgra(f) && !dxgk::is_rgba_order(f) && f != dxgk::Format::X8R8G8B8) return kStatusNotSupported;
+    if (!(info.desc.flags & dxgk::kAllocTexture) || !(info.desc.flags & dxgk::kAllocRenderTarget)) return kStatusNotSupported;
+    rgba = dxgk::is_rgba_order(f);
+  }
   if (!p)
     for (Picture& free : table())
       if (free.top == 0) {
@@ -165,7 +173,7 @@ uint32_t present_locked(dxgk::Kernel& kernel, uint64_t pid, dxgk::Handle source,
   p->surface = surface;
   p->pid = pid;
   p->kernel = &kernel;
-  p->rgba = dxgk::is_rgba_order(f);
+  p->rgba = rgba;
   gdi::set_window_surface_pictured(surface, true);
   return status::kSuccess;
 }

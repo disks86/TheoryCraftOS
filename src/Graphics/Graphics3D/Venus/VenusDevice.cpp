@@ -62,6 +62,7 @@ void VenusDevice::trace(StringView what, uint32_t line, StringView message) {
 }
 
 VenusDevice::~VenusDevice() {
+  replays_.stop();   // (what it still holds is replayed first; nothing is handed over any more)
   for (VenusCommands* c : spare_commands_.view()) free_commands(c);   // (none has results pending: destroy_command_buffer settled them)
   spare_commands_.clear();
   if (!ctx_.opened()) return;
@@ -316,6 +317,7 @@ void VenusDevice::add_video_memory(int64_t bytes) {
 }
 
 bool VenusDevice::lock_queue() {
+  wait_replays();   // (what was handed to the replay thread comes first: it is part of what is pending)
   queue_lock_.lock();
   settle_locked();
   return true;
@@ -413,6 +415,7 @@ bool VenusDevice::retire_sets(VenusPipeline* pipeline) {
 }
 
 bool VenusBuffer::read_back() {
+  device_.wait_replay(replay_number());   // (a recording that uses it and is still to be replayed: used_serial_ is that one's once it has been)
   device_.settle_through(used_serial_);   // (the last submit that may have written it)
   return true;
 }
@@ -855,6 +858,7 @@ void VenusDevice::destroy_buffer(IBuffer* buffer) {
 }
 
 ByteView VenusBuffer::map() {
+  device_.wait_replay(replay_number());   // (a recording that uses it and is still to be replayed: used_serial_ is that one's once it has been)
   device_.settle_through(used_serial_);   // (the CPU's view: after the last submit that reads or writes it - one still running that does not use it goes on)
   return ByteView(memory_.map, size_);
 }
@@ -1623,6 +1627,7 @@ VkImageView VenusImage::target_view(uint32_t level, uint32_t first_layer, uint32
 bool VenusDevice::present_alongside(VenusImage& v) {
   const Extent2D e = v.extent();
   const uint64_t count = uint64_t{e.width} * e.height;
+  wait_replays();   // (what drew the image may still be with the replay thread: the copy goes behind it)
   kernel::ScopedMutex one(present_lock_);
   if (present_staging_.size < count * 4) {
     VenusMemory fresh;

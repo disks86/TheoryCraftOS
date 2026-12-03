@@ -44,9 +44,22 @@ ICommandBuffer* VenusDevice::create_command_buffer() {
 void VenusDevice::destroy_command_buffer(ICommandBuffer* commands) {
   if (!commands) return;
   VenusCommands* c = static_cast<VenusCommands*>(commands);
+  // (still with the replay thread: let go of when it has been replayed - replay_one -, or, if it has counts to come then, when those are in -
+  // finish_readback_locked. The caller is not made to wait for either.)
+  spare_lock_.lock();
+  const bool with_thread = c->replay_number() != 0;
+  if (with_thread) c->set_orphaned(true);
+  spare_lock_.unlock();
+  if (with_thread) return;
   if (c->results_pending()) settle();   // (its counts are still to come from a submit left running)
-  c->begin();                           // (nothing recorded, no results; the lists keep their room)
+  recycle_commands(c);
+}
+
+// A command buffer nobody has any more becomes a new one for the next create_command_buffer (its lists keep their room), or goes.
+void VenusDevice::recycle_commands(VenusCommands* c) {
+  c->reset_recording();   // (nothing recorded, no results)
   c->defer_completion(false);
+  c->set_orphaned(false);
   spare_lock_.lock();
   const bool kept = spare_commands_.count() < kSpareCommands && spare_commands_.push_back(c);
   spare_lock_.unlock();
@@ -1922,9 +1935,58 @@ bool VenusDevice::finish_main(VkCommandBuffer cb, bool leave_running) {
 
 bool VenusDevice::submit(ICommandBuffer* commands) {
   if (!commands) [[unlikely]] return false;
+  VenusCommands* c = static_cast<VenusCommands*>(commands);
+  // (a recording whose caller lets the submit go on without it is replayed by the replay thread: DeferredSubmits.hpp, and VenusDevice.hpp on what waits for
+  // it. The thread is started with the first of them, where the system has threads.)
+  // (not one that writes stream output: where its buffers' writes ended is kept in the buffers - IBuffer::stream_output_filled -, which the caller reads as soon
+  // as submit() has returned and the next recording's appending binds start from)
+  bool hand_over = c->completion_deferred() && !replays_.on_thread();
+  if (hand_over)
+    for (const RecordedCommand& command : c->commands())
+      if (command.type == RecordedCommand::Type::BindStreamOutput) {
+        hand_over = false;
+        break;
+      }
+  if (hand_over &&
+      replays_.start([](void* device, void* piece) { static_cast<VenusDevice*>(device)->replay_one(static_cast<VenusCommands*>(piece)); }, this, "venus-replay")) {
+    c->set_client(gpusched::caller().client);
+    (void)replays_.push(c, [](void* device, void* piece, uint64_t number) {
+      VenusDevice& d = *static_cast<VenusDevice*>(device);
+      VenusCommands* held = static_cast<VenusCommands*>(piece);
+      // (the buffers it uses: the CPU's view of one waits for this number - VenusBuffer::map - until the replay has given it the submit's)
+      for (const RecordedCommand& command : held->commands())
+        if (command.buffer) static_cast<VenusBuffer*>(command.buffer)->replayed_by(number);
+      d.spare_lock_.lock();
+      held->set_replay_number(number);
+      d.spare_lock_.unlock();
+    }, this);
+    return true;
+  }
+  wait_replays();   // (in the order of the submit() calls)
   __atomic_store_n(&g_submit_failure_line, 0, __ATOMIC_RELAXED);
-  Replay replay(*this, *static_cast<VenusCommands*>(commands));
+  Replay replay(*this, *c);
   return replay.run();
+}
+
+// On the replay thread: one recording replayed and submitted, for the client whose it is.
+void VenusDevice::replay_one(VenusCommands* c) {
+  bool ok = false;
+  {
+    gpusched::ActingFor client(c->client());
+    __atomic_store_n(&g_submit_failure_line, 0, __ATOMIC_RELAXED);
+    Replay replay(*this, *c);
+    ok = replay.run();
+  }
+  if (!ok) [[unlikely]] {
+    // (submit() said yes long ago: the caller hears of it when it next asks - take_deferred_submit_failure; the first failure's line is kept)
+    uint32_t none = 0;
+    (void)__atomic_compare_exchange_n(&replay_failure_line_, &none, __atomic_load_n(&g_submit_failure_line, __ATOMIC_RELAXED) + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  }
+  spare_lock_.lock();
+  c->set_replay_number(0);
+  const bool gone = c->orphaned() && !c->results_pending();   // (given back meanwhile, and no counts to come: nobody has it)
+  spare_lock_.unlock();
+  if (gone) recycle_commands(c);
 }
 
 uint32_t VenusDevice::last_submit_failure() const { return __atomic_load_n(&g_submit_failure_line, __ATOMIC_RELAXED); }
@@ -1945,7 +2007,11 @@ void VenusDevice::finish_readback_locked(uint32_t slot, bool counted) {
   VenusCommands* c = readback->commands;
   readback->commands = nullptr;
   if (counted) (void)count_queries(*this, slot, readback->used, readback->queries, readback->segments, *c);
+  spare_lock_.lock();
   c->set_results_pending(false);
+  const bool gone = c->orphaned() && !c->replay_number();   // (given back while its counts were still to come, and the replay thread is done with it)
+  spare_lock_.unlock();
+  if (gone) recycle_commands(c);
 }
 
 void VenusDevice::drop_query_readback() {

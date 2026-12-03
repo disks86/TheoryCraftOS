@@ -1603,6 +1603,10 @@ class IGraphicsDevice {
   virtual bool submit(ICommandBuffer* commands) = 0;
   // Where in the device's own code the last submit that failed gave up (a source line, for the log of a lost context; 0: not known).
   virtual uint32_t last_submit_failure() const { return 0; }
+  // A device that goes on with a submit after submit() returned true (ICommandBuffer::defer_completion) may find only then that it cannot run it. This says so,
+  // once: 0 when no such submit failed since it was last asked, else where in the device's own code the first of them gave up, plus one. The caller treats it
+  // as it would have treated submit() returning false, for the work it handed over since.
+  virtual uint32_t take_deferred_submit_failure() { return 0; }
   // Shows `image` (created with kImagePresent) on the screen.
   virtual bool present(IImage* image) = 0;
   // True: present() may be called while other threads use the device and takes whatever locks it needs itself, holding none of them while it waits for the

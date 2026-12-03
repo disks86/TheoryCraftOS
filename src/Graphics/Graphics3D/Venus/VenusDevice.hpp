@@ -35,6 +35,7 @@
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
 #include "GpuScheduler/GpuTypes.hpp"
+#include "Graphics/Graphics3D/DeferredSubmits.hpp"
 #include "Graphics/Graphics3D/IGraphicsDevice.hpp"
 #include "Graphics/Graphics3D/Venus/VenusContext.hpp"
 #include "Kernel/Sync.hpp"
@@ -193,6 +194,14 @@ class VenusDevice final : public IGraphicsDevice {
   // The number the submit being recorded has (submits are numbered as they are submitted), and a wait for every pending submit up to number `serial`.
   uint64_t recording_serial() const { return submit_serial_ + 1; }
   void settle_through(uint64_t serial);
+  // The replay thread (DeferredSubmits.hpp): a command buffer whose caller let the device leave its submit running (ICommandBuffer::defer_completion) is
+  // replayed - turned into the host's commands and submitted - on a thread of the device's own, so submit() returns once the recording is handed over and the
+  // caller records the next one meanwhile. Everything that depends on a recording having been replayed waits for it first: a submit that is not handed over
+  // (in the order of the submit() calls), lock_queue (image transfers, destroys, a present), the CPU's view of a buffer the recording uses (VenusBuffer::map),
+  // the counts asked of the command buffer itself. A recording the host refuses is found out after submit() said yes: take_deferred_submit_failure.
+  void wait_replay(uint64_t number) { if (number) replays_.wait(number); }
+  void wait_replays() { replays_.wait_all(); }
+  uint32_t take_deferred_submit_failure() override { return __atomic_exchange_n(&replay_failure_line_, 0u, __ATOMIC_ACQ_REL); }
   // Waits for a submit left running, if there is one: before the CPU reads or writes memory the GPU may be using, or something it uses goes.
   void settle() {
     lock_queue();
@@ -298,7 +307,11 @@ class VenusDevice final : public IGraphicsDevice {
   // Command buffers given back (destroy_command_buffer), kept for the next create_command_buffer with the room their lists grew to: a client makes one for every flush,
   // and a frame's worth of commands is megabytes that would be grown into again each time.
   static constexpr uint32_t kSpareCommands = 4;
-  kernel::Mutex spare_lock_;
+  kernel::Mutex spare_lock_;                     // the spare command buffers; a command buffer's replay number and `orphaned`
+  DeferredSubmits replays_;
+  uint32_t replay_failure_line_ = 0;             // (atomic) the first replay the host refused since it was last asked: its line + 1
+  void replay_one(VenusCommands* c);
+  void recycle_commands(VenusCommands* c);
   List<VenusCommands*> spare_commands_;
   bool clock_interrupted_ = false;
   bool initialized_ = false;
