@@ -82,6 +82,7 @@ VenusDevice::~VenusDevice() {
     for (VkQueryPool p : slot.pools)
       if (p) vk().DestroyQueryPool(device(), p, nullptr);
     free_memory(&slot.constants);
+    free_memory(&slot.query_results);
     if (slot.fence) vk().DestroyFence(device(), slot.fence, nullptr);
   }
   free_memory(&feedback_);
@@ -488,6 +489,45 @@ VkDescriptorPool VenusDevice::descriptor_pool() {
     return nullptr;
   }
   return p;
+}
+
+VenusMemory* VenusDevice::query_results() {
+  VenusMemory& m = slots_[slot_].query_results;
+  if (m.map) return &m;
+  if (!make_memory(kQueryResultBytes, 0, &m)) [[unlikely]] return nullptr;
+  return &m;
+}
+
+bool VenusDevice::wait_submit_ran(uint64_t serial, uint64_t client) {
+  if (submit_ran(serial)) return true;
+  // (as a wait for the host's ring: the CPU given away for the first two milliseconds, short sleeps after that - vk_venus.inc's VN_SPIN_NS)
+  const uint64_t start = gpusched::clock_ns();
+  uint64_t waited = 0;
+  bool ran = false;
+  for (;;) {
+    if (waited < 2000000) kernel::yield();
+    else kernel::sleep_us(waited < 20000000 ? 100 : 1000);
+    ran = submit_ran(serial);
+    const uint64_t now = gpusched::clock_ns();
+    waited = now > start ? now - start : 0;
+    if (ran || waited >= 20ull * 1000 * 1000 * 1000) break;
+  }
+  // (the wait is the time of the client whose submit it is: docs/GpuScheduling.md)
+  gpusched::IDeferredWork* sink = __atomic_load_n(&deferred_sink_, __ATOMIC_ACQUIRE);
+  if (sink) sink->waited_for(client, waited);
+  return ran;
+}
+
+void VenusDevice::settle_submit(uint64_t serial) {
+  queue_lock_.lock();
+  for (;;) {
+    uint32_t oldest = kSubmitSlots;
+    for (uint32_t i = 0; i < kSubmitSlots; ++i)
+      if (slots_[i].pending && slots_[i].serial <= serial && (oldest == kSubmitSlots || slots_[i].serial < slots_[oldest].serial)) oldest = i;
+    if (oldest == kSubmitSlots) break;
+    settle_slot_locked(oldest);
+  }
+  queue_lock_.unlock();
 }
 
 VkQueryPool VenusDevice::query_pool_of(uint32_t slot, QueryPoolKind kind) {

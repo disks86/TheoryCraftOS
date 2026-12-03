@@ -155,6 +155,19 @@ class VenusDevice final : public IGraphicsDevice {
   enum QueryPoolKind : uint32_t { kPoolOcclusion, kPoolStatistics, kPoolStreams, kPoolTimestamps, kPoolKinds };
   VkQueryPool query_pool(QueryPoolKind kind) { return query_pool_of(slot_, kind); }   // (the pool of the submit being recorded)
   VkQueryPool query_pool_of(uint32_t slot, QueryPoolKind kind);
+  // Where a submit's query results go without a question to the host: the submit's last commands copy its pools' results into host-visible memory of its
+  // slot (vkCmdCopyQueryPoolResults), which the kernel reads once the submit has run. A question (vkGetQueryPoolResults) is a round trip through the host's
+  // ring, behind every command stream already sent: a game's occlusion queries cost a tenth of a millisecond each that way. 64-bit values, each kind's at
+  // its own offset. query_results(): the memory of the submit being recorded, made on first use; nullptr when it cannot be made (the caller asks the host).
+  static constexpr uint32_t kQueryResultWords[kPoolKinds] = {1, kPipelineStatisticCount, 2, 1};   // (64-bit words a query, by kind)
+  static constexpr uint64_t query_results_offset(QueryPoolKind kind) {
+    uint64_t at = 0;
+    for (uint32_t k = 0; k < kind; ++k) at += uint64_t{k == kPoolTimestamps ? kTimestamps : kQuerySegments} * kQueryResultWords[k] * 8;
+    return at;
+  }
+  static constexpr uint64_t kQueryResultBytes = uint64_t{kQuerySegments} * (1 + kPipelineStatisticCount + 2) * 8 + uint64_t{kTimestamps} * 8;
+  VenusMemory* query_results();
+  ConstByteView query_results_of(uint32_t slot) const { return slots_[slot].query_results.map ? ConstByteView(slots_[slot].query_results.map, slots_[slot].query_results.size) : ConstByteView(); }
   // The counters of stream output bindings (host-visible: the replay writes each binding's start, the GPU where it got to).
   VenusMemory* stream_output_counters();
   // The pipeline of a colour resolve to the least or greatest sample (a full-screen triangle whose fragment shader fetches every sample), for a target format and a
@@ -205,6 +218,12 @@ class VenusDevice final : public IGraphicsDevice {
   // lets one caller into the device at a time calls with nobody held out: the desktop's renderer waiting for its frame does not keep the programs' submits
   // from being handed over.
   void wait_replay(uint64_t number) { if (number) replays_.wait(number); }
+  bool on_replay_thread() const { return replays_.on_thread(); }
+  // Waits, without the queue's lock, until submit `serial`'s commands have run on the host: what the caller of a waited-for submit does while the replay
+  // thread goes on with the recordings behind it. False when the host does not get there in 20 s (the device is lost).
+  [[nodiscard]] bool wait_submit_ran(uint64_t serial, uint64_t client);
+  // Every pending submit up to `serial` waited for and let go of (its counts are in its command buffer then).
+  void settle_submit(uint64_t serial);
   // Recording `number` of the replay thread has been replayed (0: none was meant).
   bool replayed(uint64_t number) const { return number == 0 || replays_.done() >= number; }
   // Submit `serial`'s commands have run on the host (0: none was meant).
@@ -312,6 +331,7 @@ class VenusDevice final : public IGraphicsDevice {
     List<VkBufferView> retired_views;            // (the buffer views it made)
     List<VenusPipeline*> retired_sets;           // (the pipelines whose descriptor sets it uses)
     VenusQueryReadback* readback = nullptr;      // (its queries)
+    VenusMemory query_results;                   // (where it copies their results: query_results())
   };
   Slot slots_[kSubmitSlots];                     // (under the queue's lock)
   VenusMemory feedback_;                         // its first word: the number of the last submit whose commands have run (written by the GPU)

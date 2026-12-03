@@ -346,6 +346,9 @@ class VenusCommands final : public CommandRecorder {
   // one is done, where the replay gave up plus one (0: it did not). The submitting thread's, but for the replay thread's one write of the failure.
   uint64_t awaited_number() const { return awaited_number_; }
   void set_awaited_number(uint64_t number) { awaited_number_ = number; }
+  // (the number of its submit when the replay thread left that running for the caller to wait for: submit_finish; 0 when the thread waited itself)
+  uint64_t awaited_serial() const { return __atomic_load_n(&awaited_serial_, __ATOMIC_ACQUIRE); }
+  void set_awaited_serial(uint64_t serial) { __atomic_store_n(&awaited_serial_, serial, __ATOMIC_RELEASE); }
   uint32_t awaited_failure() const { return __atomic_load_n(&awaited_failure_, __ATOMIC_ACQUIRE); }
   void set_awaited_failure(uint32_t line_plus_one) { __atomic_store_n(&awaited_failure_, line_plus_one, __ATOMIC_RELEASE); }
   // Nothing recorded and no results, without waiting for anything (the device's, when it lets go of an orphan).
@@ -361,6 +364,7 @@ class VenusCommands final : public CommandRecorder {
   bool orphaned_ = false;
   uint64_t client_ = 0;
   uint64_t awaited_number_ = 0;
+  uint64_t awaited_serial_ = 0;
   uint32_t awaited_failure_ = 0;
 };
 

@@ -270,6 +270,7 @@ struct VenusQueryReadback {
   explicit VenusQueryReadback(allocators::IAllocator& allocator) : segments(allocator) {}
   VenusCommands* commands = nullptr;   // (whose counts these are; nullptr: none waiting)
   uint32_t used[VenusDevice::kPoolKinds] = {};
+  bool copied = false;                 // (the submit copied its results into its slot's memory: VenusDevice::query_results)
   ReplayQuery queries[kMaxOcclusionQueries];
   List<QuerySegment> segments;
 };
@@ -294,6 +295,7 @@ class Replay {
     features2_ = device.info().features2;
   }
   bool run();
+  uint64_t left_running_serial() const { return left_serial_; }   // (after run(): the number of the submit when it was left running, else 0)
   void mark_buffers();
   void release();   // (after the GPU is done: what the replay made for itself)
   void retire();   // (for a submit left running: release() when the device has waited for it)
@@ -339,6 +341,9 @@ class Replay {
   void set_fragment_shading_rate();
   bool read_queries();
   [[nodiscard]] bool defer_counts();
+  void copy_query_results();
+  bool results_copied_ = false;   // (copy_query_results did: the counts are read from the slot's memory, not asked of the host)
+  uint64_t left_serial_ = 0;      // (the number of the submit when it was left running)
   bool resolve(const RecordedCommand& c);
   // stream output
   bool bind_stream_output(const RecordedCommand& c);
@@ -1170,14 +1175,23 @@ bool Replay::end_query(const RecordedCommand& c) {
 // After the fence: every segment's counts, added up into the queries that were open while it ran, for the command buffer's query_value. (Before the next submit
 // resets the pools.)
 bool count_queries(VenusDevice& d, uint32_t submit_slot, const uint32_t (&used)[VenusDevice::kPoolKinds], const ReplayQuery (&queries)[kMaxOcclusionQueries], const List<QuerySegment>& segments,
-                   CommandRecorder& rec) {
-  const uint32_t strides[VenusDevice::kPoolKinds] = {1, kPipelineStatisticCount, 2, 1};
+                   CommandRecorder& rec, bool copied) {
+  const uint32_t (&strides)[VenusDevice::kPoolKinds] = VenusDevice::kQueryResultWords;
+  const ConstByteView copies = copied ? d.query_results_of(submit_slot) : ConstByteView();
   List<uint64_t> results[VenusDevice::kPoolKinds] = {List<uint64_t>(d.allocator()), List<uint64_t>(d.allocator()), List<uint64_t>(d.allocator()), List<uint64_t>(d.allocator())};
   for (uint32_t k = 0; k < VenusDevice::kPoolKinds; ++k) {
     if (!used[k]) continue;
     const uint64_t words = uint64_t{used[k]} * strides[k];
     for (uint64_t i = 0; i < words; ++i)
       if (!results[k].push_back(0)) return VENUS_SUBMIT_FAILED;
+    if (copied) {
+      // (what the submit's own last commands copied out of the pool: no question to the host)
+      ConstByteView bytes;
+      if (!copies.try_subview({VenusDevice::query_results_offset(static_cast<VenusDevice::QueryPoolKind>(k)), words * 8}, &bytes)) [[unlikely]] return VENUS_SUBMIT_FAILED;
+      ByteReader reader(bytes);
+      for (uint64_t& value : results[k]) value = reader.le64();
+      continue;
+    }
     if (d.vk().GetQueryPoolResults(d.device(), d.query_pool_of(submit_slot, static_cast<VenusDevice::QueryPoolKind>(k)), 0, used[k], words * 8, results[k].view().data(), strides[k] * 8,
                                 VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS)
       return VENUS_SUBMIT_FAILED;
@@ -1226,7 +1240,23 @@ bool count_queries(VenusDevice& d, uint32_t submit_slot, const uint32_t (&used)[
 
 bool Replay::read_queries() {
   if (!any_queries_) return true;
-  return count_queries(d_, d_.recording_slot(), used_, queries_, segments_, rec_);
+  return count_queries(d_, d_.recording_slot(), used_, queries_, segments_, rec_, results_copied_);
+}
+
+// The submit's last commands: every pool's results into the slot's memory, where count_queries reads them once the submit has run. (Outside a rendering,
+// every segment closed. Without the memory the host is asked instead.)
+void Replay::copy_query_results() {
+  results_copied_ = false;
+  if (!any_queries_) return;
+  VenusMemory* memory = d_.query_results();
+  if (!memory) [[unlikely]] return;
+  for (uint32_t k = 0; k < VenusDevice::kPoolKinds; ++k) {
+    if (!used_[k]) continue;
+    const VenusDevice::QueryPoolKind kind = static_cast<VenusDevice::QueryPoolKind>(k);
+    vk_.CmdCopyQueryPoolResults(cb_, d_.query_pool(kind), 0, used_[k], memory->buffer, VenusDevice::query_results_offset(kind), uint64_t{VenusDevice::kQueryResultWords[k]} * 8,
+                                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+  }
+  results_copied_ = true;
 }
 
 // For a submit left running: what count_queries needs, handed to the device, which counts once it has waited for the submit (VenusDevice::settle_locked).
@@ -1241,6 +1271,7 @@ bool Replay::defer_counts() {
       return VENUS_SUBMIT_FAILED;
     }
   for (uint32_t k = 0; k < VenusDevice::kPoolKinds; ++k) r->used[k] = used_[k];
+  r->copied = results_copied_;
   for (uint32_t slot = 0; slot < kMaxOcclusionQueries; ++slot) r->queries[slot] = queries_[slot];
   r->commands = &rec_;
   rec_.set_results_pending(true);
@@ -1849,9 +1880,14 @@ bool Replay::run() {
   // disjoint clock; its queries are counted when it has been waited for, and what it made for itself goes then)
   bool disjoint = false;
   for (const UserQuery& q : queries_) disjoint = disjoint || (q.begun && q.kind == QueryKind::TimestampDisjoint);
-  const bool leave_running = ok && rec_.completion_deferred() && fill_count_ == 0 && !disjoint && defer_counts();
+  if (ok) copy_query_results();
+  // (a recording whose caller waits for it is left running too when the replay thread has it: the caller waits for the submit - submit_finish - and the
+  // thread goes on with the recordings behind it, which waited for the desktop's every frame otherwise)
+  const bool leave_running = ok && (rec_.completion_deferred() || d_.on_replay_thread()) && fill_count_ == 0 && !disjoint && defer_counts();
+  const uint64_t serial = d_.recording_serial();
   const bool done = d_.finish_main(cb_, leave_running);
   if (leave_running && done) {
+    left_serial_ = serial;
     retire();
     return true;
   }
@@ -1942,6 +1978,16 @@ bool VenusDevice::submit_finish(ICommandBuffer* commands) {
   if (!number) return true;   // (run by submit_start itself, or left running)
   c->set_awaited_number(0);
   wait_replay(number);
+  // (left running by the replay thread: waited for here, with nothing of the device held)
+  const uint64_t serial = c->awaited_serial();
+  if (serial) {
+    c->set_awaited_serial(0);
+    if (!wait_submit_ran(serial, c->client())) [[unlikely]] {
+      __atomic_store_n(&g_submit_failure_line, __LINE__, __ATOMIC_RELAXED);
+      return false;
+    }
+    if (c->results_pending()) settle_submit(serial);   // (its counts: in the command buffer when submit() returns)
+  }
   const uint32_t failure = c->awaited_failure();
   if (failure) [[unlikely]] {
     c->set_awaited_failure(0);
@@ -1955,6 +2001,7 @@ bool VenusDevice::submit_start(ICommandBuffer* commands) {
   if (!commands) [[unlikely]] return false;
   VenusCommands* c = static_cast<VenusCommands*>(commands);
   c->set_awaited_number(0);
+  c->set_awaited_serial(0);
   c->set_awaited_failure(0);
   // (a recording whose caller lets the submit go on without it is replayed by the replay thread: DeferredSubmits.hpp, and VenusDevice.hpp on what waits for
   // it. The thread is started with the first of them, where the system has threads.)
@@ -2001,6 +2048,7 @@ void VenusDevice::replay_one(VenusCommands* c) {
     staged_before_ = c->replay_number();   // (the writes made before it was handed over; its number is still set: cleared below)
     Replay replay(*this, *c);
     ok = replay.run();
+    if (ok && !c->completion_deferred()) c->set_awaited_serial(replay.left_running_serial());
   }
   if (!ok && !c->completion_deferred()) [[unlikely]] {
     c->set_awaited_failure(__atomic_load_n(&g_submit_failure_line, __ATOMIC_RELAXED) + 1);   // (its caller waits for it: submit_finish says so)
@@ -2033,7 +2081,7 @@ void VenusDevice::finish_readback_locked(uint32_t slot, bool counted) {
   if (!readback || !readback->commands) return;
   VenusCommands* c = readback->commands;
   readback->commands = nullptr;
-  if (counted) (void)count_queries(*this, slot, readback->used, readback->queries, readback->segments, *c);
+  if (counted) (void)count_queries(*this, slot, readback->used, readback->queries, readback->segments, *c, readback->copied);
   spare_lock_.lock();
   c->set_results_pending(false);
   const bool gone = c->orphaned() && !c->replay_number();   // (given back while its counts were still to come, and the replay thread is done with it)
