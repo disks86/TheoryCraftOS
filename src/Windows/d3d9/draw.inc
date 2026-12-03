@@ -315,6 +315,8 @@ static DXGI_FORMAT native_format(BYTE type) {
     default: return DXGI_FORMAT_UNKNOWN;
   }
 }
+static UINT depth_samplers(const Dev *d, const Shader *ps);
+static const BYTE *pixel_shader_code(const Shader *shader, UINT mask, UINT *bytes, UINT *id);
 static DWORD pipeline_hash(const Pipeline *key) {
   const BYTE *p = (const BYTE *)key;
   DWORD h = 2166136261u;
@@ -351,7 +353,10 @@ static ID3D12PipelineState *pipeline_get(Dev *d, const Shader *vs, const Shader 
     }
   }
   key.vs = vs ? vs->c.id : 0;
-  key.ps = ps->c.id;
+  UINT ps_bytes = 0, ps_id = 0;
+  const BYTE *ps_code = pixel_shader_code(ps, depth_samplers(d, ps), &ps_bytes, &ps_id);
+  if (!ps_code) return NULL;
+  key.ps = ps_id;
   key.sets = vs ? 0 : coordinate_sets(ps);
   key.cull = rs[D3DRS_CULLMODE];
   key.z = rs[D3DRS_ZENABLE] != D3DZB_FALSE && d->depth != NULL;
@@ -442,8 +447,8 @@ static ID3D12PipelineState *pipeline_get(Dev *d, const Shader *vs, const Shader 
   if (!pd.pRootSignature) return NULL;
   pd.VS.pShaderBytecode = vs ? vs->dxbc : g_ff_vs;
   pd.VS.BytecodeLength = vs ? vs->dxbc_bytes : sizeof g_ff_vs;
-  pd.PS.pShaderBytecode = ps->dxbc;
-  pd.PS.BytecodeLength = ps->dxbc_bytes;
+  pd.PS.pShaderBytecode = ps_code;
+  pd.PS.BytecodeLength = ps_bytes;
   pd.SampleMask = 0xFFFFFFFFu;
   D3D12_RENDER_TARGET_BLEND_DESC *blend = &pd.BlendState.RenderTarget[0];
   blend->BlendEnable = key.blend;
@@ -828,8 +833,52 @@ static void textures_refresh(Dev *d, const Shader *ps) {
 static Tex *stage_texture(const Dev *d, const Shader *ps, UINT i) {
   Tex *t = d->state.tex[i];
   const UINT kind = ps && i < 16 ? ps->sampler_kind[i] : 0;
-  if (t && t->res && !t->depth && t->kind == kind) return t;
+  if (t && t->res && t->kind == kind && (!t->depth || (ps && i < 16 && (ps->samplers_read >> i & 1)))) return t;      /* (a depth texture: compared, depth_samplers) */
   return kind && kind < 4 && d->blank_kind[kind] ? d->blank_kind[kind] : d->blank;
+}
+
+/* The samplers of a pixel shader that have a depth texture in a draw, a bit each: Direct3D 9's hardware shadow maps - a lookup there compares its third
+ * coordinate with the depths (sm_to_dxbc.h's sm_sample_depth). */
+static UINT depth_samplers(const Dev *d, const Shader *ps) {
+  UINT mask = 0;
+  for (UINT i = 0; i < ps->sampler_count && i < 16; ++i) {
+    const Tex *t = d->state.tex[i];
+    if (t && t->res && t->depth && t->kind == 0 && ps->sampler_kind[i] == 0 && (ps->samplers_read >> i & 1)) mask |= 1u << i;
+  }
+  return mask;
+}
+/* The translation of a pixel shader for depth textures on the samplers of `mask` (0: the shader as it was made), and its number; NULL when it cannot be made. */
+static const BYTE *pixel_shader_code(const Shader *shader, UINT mask, UINT *bytes, UINT *id) {
+  Shader *ps = (Shader *)shader;      /* (the translations kept are the shader's own) */
+  if (!mask) { *bytes = ps->dxbc_bytes; *id = ps->c.id; return ps->dxbc; }
+  for (UINT i = 0; i < ps->depth_count; ++i)
+    if (ps->depth[i].mask == mask) { *bytes = ps->depth[i].bytes; *id = ps->depth[i].id; return ps->depth[i].dxbc; }
+  SmShader *translated = mem_alloc(sizeof *translated);
+  SmContext *context = mem_alloc(sizeof *context);
+  BYTE *code = NULL;
+  if (translated && context && sm_translate_depth((const uint32_t *)ps->code, ps->code_bytes / 4, translated, context, mask) == SM_OK &&
+      translated->constant_registers == ps->registers && translated->fill_register == ps->fill && translated->state_register == ps->state) {
+    code = mem_alloc(translated->dxbc_size);
+    if (code) {
+      memcpy(code, translated->dxbc, translated->dxbc_size);
+      /* (full: the oldest goes - the pipelines made of it keep what they were made of) */
+      if (ps->depth_count == DEPTH_VARIANTS) {
+        mem_free(ps->depth[0].dxbc);
+        memmove(&ps->depth[0], &ps->depth[1], (DEPTH_VARIANTS - 1) * sizeof ps->depth[0]);
+        --ps->depth_count;
+      }
+      const UINT at = ps->depth_count++;
+      ps->depth[at].mask = mask;
+      ps->depth[at].id = (UINT)InterlockedIncrement(&g_next_id);
+      ps->depth[at].bytes = (UINT)translated->dxbc_size;
+      ps->depth[at].dxbc = code;
+      *bytes = ps->depth[at].bytes;
+      *id = ps->depth[at].id;
+    }
+  }
+  if (translated) mem_free(translated);
+  if (context) mem_free(context);
+  return code;
 }
 
 /* The textures and samplers of the first `slots` stages: a table of each, made again when what is set changed. */
@@ -837,7 +886,7 @@ static void tables_of(Dev *d, UINT slots, const Shader *ps) {
   const State *s = &d->state;
   UINT ids[TEXTURE_SLOTS];
   Tex *textures[TEXTURE_SLOTS];
-  DWORD samplers[TEXTURE_SLOTS][8];      /* (address modes, magnification, minification and mip filters, anisotropy, border colour, LOD bias, largest level) */
+  DWORD samplers[TEXTURE_SLOTS][9];      /* (address modes, magnification, minification and mip filters, anisotropy, border colour, LOD bias, largest level, a depth texture) */
   if (d->table_count != slots) d->tables_valid = 0;
   d->table_count = slots;
   for (UINT i = 0; i < slots; ++i) {
@@ -851,6 +900,7 @@ static void tables_of(Dev *d, UINT slots, const Shader *ps) {
     samplers[i][5] = s->sampler[i][D3DSAMP_BORDERCOLOR];
     samplers[i][6] = s->sampler[i][D3DSAMP_MIPMAPLODBIAS];
     samplers[i][7] = s->sampler[i][D3DSAMP_MAXMIPLEVEL];
+    samplers[i][8] = textures[i]->depth != 0;
   }
   const UINT step_views = ID3D12Device_GetDescriptorHandleIncrementSize(d->d12, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
   const UINT step_samplers = ID3D12Device_GetDescriptorHandleIncrementSize(d->d12, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
@@ -860,7 +910,15 @@ static void tables_of(Dev *d, UINT slots, const Shader *ps) {
     at.ptr += (SIZE_T)d->view_used * step_views;
     d->table_views = gpu.ptr + (UINT64)d->view_used * step_views;
     for (UINT i = 0; i < slots; ++i) {
-      ID3D12Device_CreateShaderResourceView(d->d12, textures[i]->res, NULL, at);
+      if (textures[i]->depth) {      /* (the depth plane of a depth buffer: the view names it) */
+        D3D12_SHADER_RESOURCE_VIEW_DESC view;
+        memset(&view, 0, sizeof view);
+        view.Format = depth_dxgi(textures[i]->format) == DXGI_FORMAT_D24_UNORM_S8_UINT ? DXGI_FORMAT_R24_UNORM_X8_TYPELESS : DXGI_FORMAT_R32_FLOAT;
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        view.Shader4ComponentMapping = 0x1688;      /* (D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) */
+        view.Texture2D.MipLevels = textures[i]->kmips;
+        ID3D12Device_CreateShaderResourceView(d->d12, textures[i]->res, &view, at);
+      } else ID3D12Device_CreateShaderResourceView(d->d12, textures[i]->res, NULL, at);
       at.ptr += step_views;
     }
     d->view_used += slots;
@@ -884,6 +942,11 @@ static void tables_of(Dev *d, UINT slots, const Shader *ps) {
       desc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
       desc.MaxAnisotropy = desc.Filter == D3D12_FILTER_ANISOTROPIC ? anisotropy : 1;
       desc.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+      if (samplers[i][8]) {      /* (a depth texture: the lookup's third coordinate against the depths, filtered as the sampler filters) */
+        desc.Filter = (D3D12_FILTER)(desc.Filter == D3D12_FILTER_ANISOTROPIC ? D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR : (desc.Filter | 0x80));
+        desc.MaxAnisotropy = 1;
+        desc.ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+      }
       /* (D3DSAMP_BORDERCOLOR is a D3DCOLOR: alpha, red, green, blue from the top byte down) */
       const DWORD border = samplers[i][5];
       desc.BorderColor[0] = (float)((border >> 16) & 0xFF) / 255.0f, desc.BorderColor[1] = (float)((border >> 8) & 0xFF) / 255.0f;
@@ -1039,6 +1102,7 @@ static HRESULT draw_native(Dev *d, D3DPRIMITIVETYPE type, UINT primitives, BOOL 
   /* what may have to send the list first */
   settle(d, d->target[0]->tex->sampled);      /* (a texture the list's draws sampled cannot become its target) */
   for (UINT i = 1; i < TARGETS && d->target[i]; ++i) settle(d, d->target[i]->tex->sampled);
+  if (d->depth) settle(d, d->depth->tex->sampled);      /* (nor its depth buffer) */
   textures_refresh(d, ps);
   if (d->constant_used + ((constant_registers(vs, ps) * 16 + 255) & ~255u) > CONSTANT_RING || d->view_used + slots > VIEW_HEAP || d->sampler_used + slots > VIEW_HEAP ||
       (d->open_queries && queries_need_slots(d)))
@@ -1120,6 +1184,7 @@ static HRESULT draw(Dev *d, D3DPRIMITIVETYPE type, UINT primitives, const Source
   /* what may have to send the list first */
   settle(d, d->target[0]->tex->sampled);      /* (a texture the list's draws sampled cannot become its target) */
   for (UINT i = 1; i < TARGETS && d->target[i]; ++i) settle(d, d->target[i]->tex->sampled);
+  if (d->depth) settle(d, d->depth->tex->sampled);      /* (nor its depth buffer) */
   textures_refresh(d, ps);
   if (d->vertex_used + (vertices + flat_vertices) * stride > VERTEX_RING || d->index_used + out_indices * 4 > INDEX_RING || d->constant_used + ((constant_registers(vs, ps) * 16 + 255) & ~255u) > CONSTANT_RING ||
       d->view_used + slots > VIEW_HEAP || d->sampler_used + slots > VIEW_HEAP || (d->open_queries && queries_need_slots(d)))

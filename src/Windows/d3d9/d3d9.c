@@ -95,6 +95,7 @@ __asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
 #define VS_FLOATS 256u                 /* the float constants a program sets for its vertex shaders, */
 #define PS_FLOATS 224u                 /* ... and for its pixel shaders */
 #define SHADER_INPUTS 16u
+#define DEPTH_VARIANTS 4u             /* the translations of a pixel shader for depth textures on its samplers that are kept */
 #define VIEW_HEAP 4096u
 #define RTV_SLOTS 256u
 #define DSV_SLOTS 64u
@@ -275,6 +276,11 @@ typedef struct Shader {
   UINT coordinates;              /* ... and the highest set of texture coordinates */
   SmInput inputs[SHADER_INPUTS]; /* a vertex shader: what each input register is */
   UINT input_count;
+  UINT samplers_read;            /* a pixel shader: the samplers it reads, a bit each */
+  /* a pixel shader translated again for draws with depth textures on some of its samplers (`mask`: which; their lookups compare - sm_translate_depth):
+   * made when a draw first comes with that mask, each with a number of its own for the pipelines' keys */
+  struct { UINT mask, id, bytes; BYTE *dxbc; } depth[DEPTH_VARIANTS];
+  UINT depth_count;
 } Shader;
 
 /* A light, by its number: Direct3D 9 takes any number (the device keeps those that were set, in the order of their numbers). */
@@ -322,7 +328,7 @@ typedef struct StateMask {
 typedef struct StateBlock { Child c; State state; StateMask mask; } StateBlock;
 
 typedef struct Pipeline {
-  DWORD vs, ps;                  /* the shaders' numbers (Child.id); 0: the fixed-function vertex shader */
+  DWORD vs, ps;                  /* the shaders' numbers (Child.id, or a pixel shader's translation for depth textures: Shader.depth); 0: the fixed-function vertex shader */
   DWORD sets;                    /* ... which has so many sets of texture coordinates in its vertices */
   DWORD cull, z, zwrite, zfunc, blend, src, dst, op, separate, src_alpha, dst_alpha, op_alpha, write, stencil, sfail, szfail, spass, sfunc, smask, swrite;
   DWORD wireframe, bias, slope;   /* D3DRS_FILLMODE, D3DRS_DEPTHBIAS (in the depth buffer's units) and D3DRS_SLOPESCALEDEPTHBIAS (float bits) */
@@ -394,7 +400,7 @@ struct Dev {
   UINT view_used, sampler_used;
   UINT64 table_views, table_samplers;
   UINT table_ids[TEXTURE_SLOTS];
-  DWORD table_sampler_states[TEXTURE_SLOTS][8];
+  DWORD table_sampler_states[TEXTURE_SLOTS][9];
   UINT table_count;
   int tables_valid;
   Tex *blank;                    /* a white pixel: what a stage with no texture samples */

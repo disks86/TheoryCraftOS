@@ -143,7 +143,7 @@ typedef struct SmParam {
 
 enum { DXO_ADD = 0, DXO_AND = 1, DXO_DERIV_RTX = 11, DXO_DERIV_RTY = 12, DXO_DISCARD = 13, DXO_DIV = 14, DXO_DP2 = 15, DXO_DP3 = 16, DXO_DP4 = 17, DXO_ELSE = 18, DXO_ENDIF = 21,
        DXO_EQ = 24, DXO_EXP = 25, DXO_FRC = 26, DXO_FTOI = 27, DXO_GE = 29, DXO_IF = 31, DXO_LOG = 47, DXO_LT = 49, DXO_MAD = 50, DXO_MIN = 51, DXO_MAX = 52, DXO_MOV = 54,
-       DXO_MOVC = 55, DXO_MUL = 56, DXO_NE = 57, DXO_OR = 60, DXO_RET = 62, DXO_ROUND_NE = 64, DXO_ROUND_NI = 65, DXO_RSQ = 68, DXO_SAMPLE = 69, DXO_SAMPLE_B = 74, DXO_SINCOS = 77,
+       DXO_MOVC = 55, DXO_MUL = 56, DXO_NE = 57, DXO_OR = 60, DXO_RET = 62, DXO_ROUND_NE = 64, DXO_ROUND_NI = 65, DXO_RSQ = 68, DXO_SAMPLE = 69, DXO_SAMPLE_C = 70, DXO_SAMPLE_B = 74, DXO_SINCOS = 77,
        DXO_DCL_RESOURCE = 88, DXO_DCL_CONSTANT_BUFFER = 89, DXO_DCL_TEMPS = 104 };
 enum { DXT_TEMP = 0, DXT_INPUT = 1, DXT_OUTPUT = 2, DXT_IMMEDIATE = 4, DXT_SAMPLER = 6, DXT_RESOURCE = 7, DXT_CONSTANT_BUFFER = 8 };
 #define DX_SATURATE (1u << 13)
@@ -165,6 +165,7 @@ typedef struct DxOperand { uint32_t w[8]; unsigned n; } DxOperand;
 
 typedef struct SmContext {
   SmShader *out;
+  unsigned depth_mask;                  /* the samplers whose texture is a depth texture (sm_translate_depth): their lookups compare */
   uint32_t code[SM_CODE_WORDS];
   unsigned words;
   int failed;                           /* the code did not fit */
@@ -185,6 +186,7 @@ typedef struct SmContext {
   unsigned pad_rows;                    /* a pixel shader 1.x: the rows texm3x2pad / texm3x3pad have left so far */
 } SmContext;
 static void sm_sample_fill(SmContext *c, DxOperand d, unsigned saturate, unsigned n);
+static void sm_sample_depth(SmContext *c, DxOperand d, unsigned saturate, unsigned n);
 
 static void sm_emit(SmContext *c, uint32_t opcode, uint32_t bits, const DxOperand *operands, unsigned count) {
   unsigned words = 1;
@@ -673,6 +675,10 @@ static int sm_instruction(SmContext *c, unsigned op, unsigned flags, const SmPar
       sampler.n = 2;
       sm_emit2(c, DXO_MOV, 0, sm_scratch(1, 0xF), a);
       if (project) sm_emit3(c, DXO_DIV, 0, sm_scratch(1, 0x7), sm_scratch_source(1), dx_temp(DX_TEMP_SCRATCH + 1, SM_SWIZZLE_OF(3)));
+      if ((c->depth_mask >> p[2].number & 1) && c->sampler_declared[p[2].number] == 2) {
+        sm_sample_depth(c, d, saturate, p[2].number);
+        return SM_OK;
+      }
       const DxOperand fill = dx_dst(DXT_TEMP, DX_TEMP_FILL, 0xF);
       if (bias) {
         DxOperand o[5];
@@ -685,6 +691,23 @@ static int sm_instruction(SmContext *c, unsigned op, unsigned flags, const SmPar
     default:
       return SM_UNSUPPORTED;      /* loops, subroutines, predicates, texldl and texldd */
   }
+}
+
+/* A lookup in a depth texture (a shadow map; the coordinates are in scratch 1, already divided for a projected lookup): Direct3D 9's hardware compares the
+ * third coordinate with the depths the sampler's filter reads - 1 where it is no farther than what the texture holds, 0 where it is - and filters the
+ * results, and all four channels are that number. Here: sample_c with the sampler the draw sets up for the comparison (less or equal), sampler n. */
+static void sm_sample_depth(SmContext *c, DxOperand d, unsigned saturate, unsigned n) {
+  DxOperand o[5], sampler;
+  sampler.w[0] = ((unsigned)DXT_SAMPLER << 12) | (1u << 20);
+  sampler.w[1] = n;
+  sampler.n = 2;
+  o[0] = dx_dst(DXT_TEMP, DX_TEMP_FILL, 0xF);
+  o[1] = sm_scratch_source(1);
+  o[2] = dx_src(DXT_RESOURCE, n, 0 /* .xxxx: the one number */, 0);
+  o[3] = sampler;
+  o[4] = dx_scalar(DXT_TEMP, DX_TEMP_SCRATCH + 1, 2);
+  sm_emit(c, DXO_SAMPLE_C, 0, o, 5);
+  sm_emit2(c, DXO_MOV, saturate, d, dx_temp(DX_TEMP_FILL, DX_SWIZZLE_XYZW));
 }
 
 /* ---- pixel shaders 1.x ----------------------------------------------------------------------------------------------------------------------------------- */
@@ -701,6 +724,11 @@ static int sm_ps1_sample(SmContext *c, DxOperand d, DxOperand at, unsigned n) {
   DxOperand sampler;
   if (n >= 6) return SM_INVALID;
   c->out->sampler_mask |= 1u << n;
+  if (c->depth_mask >> n & 1) {      /* (a depth texture on the stage: the third coordinate is compared) */
+    sm_emit2(c, DXO_MOV, 0, sm_scratch(1, 0xF), at);
+    sm_sample_depth(c, d, 0, n);
+    return SM_OK;
+  }
   sampler.w[0] = ((unsigned)DXT_SAMPLER << 12) | (1u << 20);
   sampler.w[1] = n;
   sampler.n = 2;
@@ -1027,12 +1055,17 @@ static unsigned sm_parameters_v1(unsigned op) {
 }
 
 /* Translates the shader at `tokens` (at most `available` tokens of it are there). SM_OK and *out filled in, or why not. */
-static int sm_translate(const uint32_t *tokens, size_t available, SmShader *out, SmContext *c) {
+static int sm_translate_depth(const uint32_t *tokens, size_t available, SmShader *out, SmContext *c, unsigned depth_mask);
+static int sm_translate(const uint32_t *tokens, size_t available, SmShader *out, SmContext *c) { return sm_translate_depth(tokens, available, out, c, 0); }
+/* The same for a pixel shader whose samplers of `depth_mask` (bit n: sampler n, two-dimensional) have a depth texture: their lookups compare (sm_sample_depth).
+ * Everything else of the translation - the registers, the slots - is as without. */
+static int sm_translate_depth(const uint32_t *tokens, size_t available, SmShader *out, SmContext *c, unsigned depth_mask) {
   size_t at = 1;
   int ended = 0;
   memset(out, 0, sizeof *out);
   memset(c, 0, sizeof *c);
   c->out = out;
+  c->depth_mask = depth_mask;
   memset(c->slot_of_register, 255, sizeof c->slot_of_register);
   if (!tokens || available < 2) return SM_INVALID;
   if ((tokens[0] >> 16) == 0xFFFE) out->vertex = 1;

@@ -113,7 +113,8 @@ in the program, in the kernel, on the device - and the kernel could not make rin
 - Of the texture stages: `D3DTOP_PREMODULATE`; cube maps of the fixed-function stages (their pixel shader samples 2D). The dot product writes the colour only,
   with the alpha by its own operation - not checked against Direct3D 9.
 - Multisampling of any kind (`CheckDeviceMultiSampleType` says D3DERR_NOTAVAILABLE, a multisampled surface is D3DERR_INVALIDCALL), compressed
-  volumes, volume targets, depth textures (INTZ, shadow maps) and cubes of depth.
+  volumes, volume targets, the INTZ / DF16 / DF24 depth textures (read as numbers) and cubes of depth. A depth texture of the depth formats
+  (`D3DUSAGE_DEPTHSTENCIL`) is a shadow map: a lookup compares its third coordinate with the depths, filtered as the sampler filters.
 - Several render targets with a gap between them, or of different sizes (Direct3D 12 here takes neither).
 - `GetDC` of a 9Ex surface in the program's memory (the kernel has no `D3DKMTCreateDCFromMemory`); `ComposeRects` (no A1 surfaces).
 - Of windows: the window procedure a full-screen device puts on its window (focus, minimizing, `WM_ACTIVATEAPP`) that Wine's `test_wndproc`

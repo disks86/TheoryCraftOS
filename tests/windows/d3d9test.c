@@ -1666,6 +1666,105 @@ static void test_compressed(void) {
 
 /* ---- vertex declaration types and instancing ---------------------------------------------------------------------------------------------------------------------------- */
 
+/* A depth texture as a shadow map: a lookup compares its third coordinate with the depths drawn into the texture - 1 where the coordinate is no farther,
+ * 0 where it is - in all four channels, through a pixel shader 2.0 (texld and the projected texldp) and a pixel shader 1.1 (tex). */
+static void test_depth_texture_lookup(void) {
+  static const DWORD lookup_ps[] = {
+      0xFFFF0200,                                                      /* ps_2_0 */
+      0x0200001F, 0x80000000, 0xB00F0000,                              /* dcl t0 */
+      0x0200001F, 0x90000000, 0xA00F0800,                              /* dcl_2d s0 */
+      0x03000042, 0x800F0000, 0xB0E40000, 0xA0E40800,                  /* texld r0, t0, s0 */
+      0x02000001, 0x800F0800, 0x80E40000,                              /* mov oC0, r0 */
+      0x0000FFFF};
+  static const DWORD projected_ps[] = {
+      0xFFFF0200,                                                      /* ps_2_0 */
+      0x0200001F, 0x80000000, 0xB00F0000,                              /* dcl t0 */
+      0x0200001F, 0x90000000, 0xA00F0800,                              /* dcl_2d s0 */
+      0x03010042, 0x800F0000, 0xB0E40000, 0xA0E40800,                  /* texldp r0, t0, s0 */
+      0x02000001, 0x800F0800, 0x80E40000,                              /* mov oC0, r0 */
+      0x0000FFFF};
+  static const DWORD stage_ps[] = {
+      0xFFFF0101,                                                      /* ps_1_1 */
+      0x00000042, 0xB00F0000,                                          /* tex t0 */
+      0x00000001, 0x800F0000, 0xB0E40000,                              /* mov r0, t0 */
+      0x0000FFFF};
+  IDirect3D9 *d3d = NULL;
+  IDirect3DDevice9_GetDirect3D(g_device, &d3d);
+  const HRESULT available = d3d ? IDirect3D9_CheckDeviceFormat(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DUSAGE_DEPTHSTENCIL, D3DRTYPE_TEXTURE, D3DFMT_D24X8) : E_FAIL;
+  if (d3d) IDirect3D9_Release(d3d);
+  IDirect3DTexture9 *shadow = NULL;
+  IDirect3DSurface9 *shadow_surface = NULL, *old_depth = NULL;
+  IDirect3DPixelShader9 *lookup = NULL, *projected = NULL, *stage = NULL;
+  check(available == D3D_OK && IDirect3DDevice9_CreateTexture(g_device, SIZE, SIZE, 1, D3DUSAGE_DEPTHSTENCIL, D3DFMT_D24X8, D3DPOOL_DEFAULT, &shadow, NULL) == D3D_OK && shadow &&
+        IDirect3DTexture9_GetSurfaceLevel(shadow, 0, &shadow_surface) == D3D_OK && shadow_surface, "a depth texture (D3DFMT_D24X8, D3DUSAGE_DEPTHSTENCIL) and its level");
+  IDirect3DDevice9_CreatePixelShader(g_device, lookup_ps, &lookup);
+  IDirect3DDevice9_CreatePixelShader(g_device, projected_ps, &projected);
+  IDirect3DDevice9_CreatePixelShader(g_device, stage_ps, &stage);
+  if (shadow && shadow_surface && lookup && projected && stage) {
+    typedef struct { float x, y, z, rhw; DWORD colour; } Flat;
+    typedef struct { float x, y, z, rhw; float u, v, r, q; } Looked;
+    /* the depths: 1 everywhere, 0.5 in the left half */
+    IDirect3DDevice9_GetDepthStencilSurface(g_device, &old_depth);
+    IDirect3DDevice9_SetDepthStencilSurface(g_device, shadow_surface);
+    IDirect3DDevice9_SetVertexShader(g_device, NULL);
+    IDirect3DDevice9_SetPixelShader(g_device, NULL);
+    IDirect3DDevice9_SetTexture(g_device, 0, NULL);
+    IDirect3DDevice9_SetRenderState(g_device, D3DRS_LIGHTING, FALSE);
+    IDirect3DDevice9_SetRenderState(g_device, D3DRS_CULLMODE, D3DCULL_NONE);
+    IDirect3DDevice9_SetRenderState(g_device, D3DRS_ZENABLE, D3DZB_TRUE);
+    IDirect3DDevice9_SetRenderState(g_device, D3DRS_ZWRITEENABLE, TRUE);
+    IDirect3DDevice9_SetRenderState(g_device, D3DRS_ZFUNC, D3DCMP_ALWAYS);
+    clear(0xFF000000);
+    const Flat half[4] = {{0, 0, 0.5f, 1, 0xFF404040}, {SIZE / 2, 0, 0.5f, 1, 0xFF404040}, {0, SIZE, 0.5f, 1, 0xFF404040}, {SIZE / 2, SIZE, 0.5f, 1, 0xFF404040}};
+    IDirect3DDevice9_SetFVF(g_device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    IDirect3DDevice9_DrawPrimitiveUP(g_device, D3DPT_TRIANGLESTRIP, 2, half, sizeof half[0]);
+    IDirect3DDevice9_SetDepthStencilSurface(g_device, old_depth);
+    IDirect3DDevice9_SetRenderState(g_device, D3DRS_ZENABLE, D3DZB_FALSE);
+    IDirect3DDevice9_SetRenderState(g_device, D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+    /* the lookups: the whole target reads the whole texture; the third coordinate 0.75 in the top half and 0.25 in the bottom half */
+    IDirect3DDevice9_SetTexture(g_device, 0, (IDirect3DBaseTexture9 *)shadow);
+    IDirect3DDevice9_SetSamplerState(g_device, 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    IDirect3DDevice9_SetSamplerState(g_device, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    IDirect3DDevice9_SetSamplerState(g_device, 0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    IDirect3DDevice9_SetSamplerState(g_device, 0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    IDirect3DDevice9_SetSamplerState(g_device, 0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    IDirect3DDevice9_SetFVF(g_device, D3DFVF_XYZRHW | D3DFVF_TEX1 | D3DFVF_TEXCOORDSIZE4(0));
+    IDirect3DPixelShader9 *shaders[3] = {lookup, projected, stage};
+    static const char *const names[3] = {"a depth texture's lookup compares the third coordinate with the depths (texld)", "... divided by the fourth first (texldp)",
+                                         "... and in a pixel shader 1.1 (tex)"};
+    for (int k = 0; k < 3; ++k) {
+      const float q = k == 1 ? 2.0f : 1.0f;      /* (texldp: every coordinate is twice what it means) */
+      Looked quad[8];
+      for (int band = 0; band < 2; ++band) {
+        const float y0 = band ? SIZE / 2.0f : 0.0f, y1 = y0 + SIZE / 2.0f, r = band ? 0.25f : 0.75f;
+        const Looked corners[4] = {{0, y0, 0, 1, 0, y0 / SIZE * q, r * q, q}, {SIZE, y0, 0, 1, q, y0 / SIZE * q, r * q, q},
+                                   {0, y1, 0, 1, 0, y1 / SIZE * q, r * q, q}, {SIZE, y1, 0, 1, q, y1 / SIZE * q, r * q, q}};
+        memcpy(quad + band * 4, corners, sizeof corners);
+      }
+      IDirect3DDevice9_SetPixelShader(g_device, shaders[k]);
+      clear(0xFF000080);
+      IDirect3DDevice9_DrawPrimitiveUP(g_device, D3DPT_TRIANGLESTRIP, 2, quad, sizeof quad[0]);
+      IDirect3DDevice9_DrawPrimitiveUP(g_device, D3DPT_TRIANGLESTRIP, 2, quad + 4, sizeof quad[0]);
+      read_back();
+      /* (0.75 against 0.5 on the left: farther, 0; against 1 on the right: 1; 0.25 is nearer than both) */
+      check(pixel(8, 8) == 0x000000 && pixel(56, 8) == 0xFFFFFF && pixel(8, 56) == 0xFFFFFF && pixel(56, 56) == 0xFFFFFF, names[k]);
+    }
+    IDirect3DDevice9_SetPixelShader(g_device, NULL);
+    IDirect3DDevice9_SetTexture(g_device, 0, NULL);
+    IDirect3DDevice9_SetSamplerState(g_device, 0, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
+    IDirect3DDevice9_SetSamplerState(g_device, 0, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
+    IDirect3DDevice9_SetRenderState(g_device, D3DRS_ZENABLE, D3DZB_TRUE);
+  } else {
+    check(0, "the depth texture's shaders");
+  }
+  if (old_depth) IDirect3DSurface9_Release(old_depth);
+  if (lookup) IDirect3DPixelShader9_Release(lookup);
+  if (projected) IDirect3DPixelShader9_Release(projected);
+  if (stage) IDirect3DPixelShader9_Release(stage);
+  if (shadow_surface) IDirect3DSurface9_Release(shadow_surface);
+  if (shadow) IDirect3DTexture9_Release(shadow);
+}
+
 /* Every D3DDECLTYPE through a vertex shader that shows its value v as v * 0.5 + 0.5; then instancing (SetStreamSourceFreq) with instance data of two step rates. */
 static void test_declaration_types_and_instancing(void) {
   static const DWORD show_vs[] = {
@@ -1929,6 +2028,7 @@ int main(void) {
     test_cube_and_volume();
     test_compressed();
     test_declaration_types_and_instancing();
+    test_depth_texture_lookup();
     test_api();
     test_present_and_reset();
     check(IDirect3DDevice9_Release(g_device) == 0, "the device is gone with its last reference");
