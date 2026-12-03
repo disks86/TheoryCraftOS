@@ -80,6 +80,10 @@ done
 [ -n "${QEMU_ARGS:-}" ] && args+=(${QEMU_ARGS})
 # HOST_GDB=<gdb script>: QEMU runs under gdb with that script - scripts/host-gl-error.gdb stops at the host's first GL error in a draw and says why its GL refused it
 [ -n "${HOST_GDB:-}" ] && args=(gdb -batch -x "$HOST_GDB" --args "${args[@]}")
+# HOST_WRAP="<command>": QEMU runs under that command - e.g. "perf record -o /tmp/qemu.data -F 499 --call-graph fp --user-callchains -e cycles:u --" profiles QEMU and the Venus render server it
+# starts (a process of its own, which a profiler cannot attach to afterwards where the host limits ptrace to a process's children)
+# shellcheck disable=SC2206
+[ -n "${HOST_WRAP:-}" ] && args=(${HOST_WRAP} "${args[@]}")
 # (UNIX socket paths are at most 107 bytes: the sockets go in a short folder of their own)
 sockets=$(mktemp -d /tmp/tcos-heaven.XXXXXX)
 vnc=$sockets/vnc monitor=$sockets/mon
