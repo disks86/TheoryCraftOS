@@ -227,7 +227,7 @@ static bool vn_renderer_submit(VnRenderer *r, const void *commands, size_t size)
  * QEMU's main thread takes and passes on - so an idle time shorter than the gaps between a program's calls costs that on almost every call) */
 #define VN_RING_IDLE_TIMEOUT_NS 10000000ull
 #define VN_REPLY_MIN_BYTES (1u << 20)
-#define VN_STREAM_MIN_BYTES (1u << 20)   /* (the big-command memory's first size) */
+#define VN_STREAM_MIN_BYTES (4u << 20)   /* (the big-command memory's first size: some dozens of command buffers' recordings before it is used again from its start) */
 
 struct vn_ring {
   VnRenderer *renderer;
@@ -239,6 +239,9 @@ struct vn_ring {
   VnLock lock;
   VnShmem reply;     /* where replies go (grown when a reply does not fit) */
   VnShmem stream;    /* where a command too big for the ring goes (grown when one does not fit) */
+  size_t stream_used;      /* the bytes of it the big commands sent so far have: the next one goes after them */
+  uint32_t stream_seqno;   /* the seqno of the last big command: once the host is past it, all of the memory is free again */
+  bool stream_busy;        /* a big command was sent since the host was last seen past stream_seqno */
   bool fatal;
 };
 
@@ -307,21 +310,37 @@ static bool vn_ring_submit_locked(struct vn_ring *ring, const void *data, size_t
   if (ring->fatal || !size) return false;
   if (size <= VN_RING_DIRECT_BYTES) return vn_ring_submit_direct_locked(ring, data, (uint32_t)size, seqno);
   /* A big command (a large command buffer, a shader, an update): in the ring's stream memory, which the ring points the host at. The host executes the stream
-   * when it reaches the pointer, so once it has consumed that the memory is free for the next big command; it is kept (and grown when a command does not fit)
-   * because making and dropping one is a round trip to the device each. */
-  if (ring->stream.size < size) {
-    vn_shmem_destroy(ring->renderer, &ring->stream);
-    const size_t want = size > VN_STREAM_MIN_BYTES ? size : VN_STREAM_MIN_BYTES;
-    if (!vn_shmem_create(ring->renderer, want, &ring->stream)) return false;
+   * when it reaches the pointer. The commands go into the memory one after the other, and the host is not waited for: waiting for each to be consumed before
+   * returning made the caller and the host's ring thread take turns - every recorded command buffer is such a command, and the caller could have been
+   * recording the next while the host decoded this one (a fifth of the Direct3D worker's time in a game was that wait). Only when the memory is full is the
+   * host waited for, up to the last big command; then all of it is free and the next goes at its start. The memory is kept (and grown when a command does not
+   * fit at all) because making and dropping one is a round trip to the device each. */
+  const size_t aligned = (size + 63) & ~(size_t)63;
+  if (aligned < size) return false;
+  if (ring->stream.size < aligned || ring->stream_used > ring->stream.size - aligned) {
+    if (ring->stream_busy) vn_ring_wait_seqno(ring, ring->stream_seqno);   /* (the host has what it was pointed at: none of the memory is read any more) */
+    if (ring->fatal) return false;
+    ring->stream_busy = false;
+    ring->stream_used = 0;
+    if (ring->stream.size < aligned) {
+      vn_shmem_destroy(ring->renderer, &ring->stream);
+      const size_t want = aligned > VN_STREAM_MIN_BYTES ? aligned : VN_STREAM_MIN_BYTES;
+      if (!vn_shmem_create(ring->renderer, want, &ring->stream)) return false;
+    }
   }
-  memcpy(ring->stream.map, data, size);
-  const VkCommandStreamDescriptionMESA desc = {ring->stream.res, 0, size};
+  const size_t at = ring->stream_used;
+  memcpy(ring->stream.map + at, data, size);
+  const VkCommandStreamDescriptionMESA desc = {ring->stream.res, at, size};
   uint32_t exec[32];
   struct vn_cs_encoder enc = {(uint8_t *)exec, (uint8_t *)exec, (uint8_t *)exec + sizeof exec, false, false};
   vn_encode_vkExecuteCommandStreamsMESA(&enc, 0, 1, &desc, NULL, 0, NULL, 0);
   uint32_t done = 0;
   const bool ok = !enc.fatal && vn_ring_submit_direct_locked(ring, exec, (uint32_t)vn_cs_encoder_get_len(&enc), &done);
-  if (ok) vn_ring_wait_seqno(ring, done);
+  if (ok) {
+    ring->stream_used = at + aligned;
+    ring->stream_seqno = done;
+    ring->stream_busy = true;
+  }
   if (ok && seqno) *seqno = done;
   return ok;
 }
