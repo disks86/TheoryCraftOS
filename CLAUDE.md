@@ -76,6 +76,20 @@ Report errors through return values, not exceptions, wherever the requirements a
   up, or, if the state is unrecoverable, panic.
 - Use exceptions only in user-mode code where a requirement demands them, such as an emulated ABI or third-party code whose contract is
   defined in terms of them. Keep them inside that boundary and turn them into return values before they reach kernel code.
+- Mark error-path branches with the C++20 `[[unlikely]]` attribute, so the compiler lays out the success path as the straight-line,
+  fall-through code and moves the failure handling out of the way. This applies to any branch that tests a condition and then returns
+  an error code, an empty `Optional`, `false` or `nullptr`, or panics: failed allocations, bad arguments, bounds and overflow checks,
+  truncated input, a failed call being passed up.
+
+  ```cpp
+  if (!buffer.try_resize(size)) [[unlikely]] {
+      return Status::OutOfMemory;
+  }
+  ```
+
+  Use the attribute itself, not `__builtin_expect` or a new macro. Put it only on branches that really are rare: an outcome that is
+  part of normal operation (end of file in a read loop, a cache or lookup miss, would-block on a non-blocking handle, a timeout that
+  is polled for) is not an error path and gets no hint. Do not use `[[likely]]` to say the same thing from the other side.
 
 ## Concurrent data structures
 
