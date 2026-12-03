@@ -27,7 +27,7 @@ constexpr uint8_t kErrorResponse = 0x01, kSearchAttributeRequest = 0x06, kSearch
 
 bool read_element(ByteReader& in, Element* out) {
   const uint8_t header = in.u8();
-  if (!in.ok()) return false;
+  if (!in.ok()) [[unlikely]] return false;
   const uint8_t type = header >> 3, size_index = header & 7;
   if (type > static_cast<uint8_t>(Type::Url)) return false;
   const Type t = static_cast<Type>(type);
@@ -43,9 +43,9 @@ bool read_element(ByteReader& in, Element* out) {
   } else {
     if (!variable) return false;
     length = size_index == 5 ? in.u8() : size_index == 6 ? in.be16() : in.be32();
-    if (!in.ok()) return false;
+    if (!in.ok()) [[unlikely]] return false;
   }
-  if (length > in.remaining()) return false;
+  if (length > in.remaining()) [[unlikely]] return false;
   out->type = t;
   out->data = in.take(length);
   return in.ok();
@@ -89,7 +89,7 @@ bool hid_report_descriptor(const Element& descriptor_list, ConstByteView* out) {
   ByteReader in(descriptor_list.data);
   while (!in.at_end()) {
     Element entry;
-    if (!read_element(in, &entry)) return false;
+    if (!read_element(in, &entry)) [[unlikely]] return false;
     if (entry.type != Type::Sequence) continue;
     ByteReader inner(entry.data);
     Element kind, descriptor;
@@ -166,7 +166,7 @@ SdpResult SdpClient::search_attributes(uint16_t acl_handle, uint16_t service_cla
     close();
     closed_ = open_ = false;
     channel_ = l2cap_.connect(acl_handle, sdp::kPsm, this);
-    if (!channel_) return SdpResult::Refused;
+    if (!channel_) [[unlikely]] return SdpResult::Refused;
     handle_ = acl_handle;
     cid_ = channel_->local_cid;
     controller_.wait_for(&SdpClient::channel_settled, this, timeout_ms);
@@ -190,7 +190,7 @@ SdpResult SdpClient::search_attributes(uint16_t acl_handle, uint16_t service_cla
     w.u8(0x35); w.u8(5); w.u8(0x0A); w.be32(0x0000FFFF);                  // every attribute (one range, 0 to 0xFFFF)
     w.u8(static_cast<uint8_t>(continuation_length));
     w.bytes(ConstByteView(continuation).first(continuation_length));
-    if (!w.ok()) return SdpResult::Error;
+    if (!w.ok()) [[unlikely]] return SdpResult::Error;
     have_answer_ = false;
     waiting_ = true;
     if (!channel_ || l2cap_.send(*channel_, w.written()) != HciResult::Ok) { waiting_ = false; return closed_ ? SdpResult::NoLink : SdpResult::Error; }
@@ -202,19 +202,19 @@ SdpResult SdpClient::search_attributes(uint16_t acl_handle, uint16_t service_cla
     const uint8_t id = in.u8();
     in.skip(2);
     const uint16_t parameters = in.be16();
-    if (!in.ok() || parameters != in.remaining()) return SdpResult::Malformed;
-    if (id == sdp::kErrorResponse) {
+    if (!in.ok() || parameters != in.remaining()) [[unlikely]] return SdpResult::Malformed;
+    if (id == sdp::kErrorResponse) [[unlikely]] {
       error_code_ = in.be16();
       return SdpResult::Error;
     }
-    if (id != sdp::kSearchAttributeResponse) return SdpResult::Malformed;
+    if (id != sdp::kSearchAttributeResponse) [[unlikely]] return SdpResult::Malformed;
     const uint16_t count = in.be16();
     const ConstByteView lists = in.take(count);
     const uint8_t next = in.u8();
     const ConstByteView state = in.take(next);
-    if (!in.ok() || !in.at_end() || next > sdp::kMaxContinuation || count > kMaxAttributeBytes) return SdpResult::Malformed;
-    if (lists.size() > kMaxAnswer - out.size()) return SdpResult::TooLarge;
-    if (!out.append(lists)) return SdpResult::TooLarge;
+    if (!in.ok() || !in.at_end() || next > sdp::kMaxContinuation || count > kMaxAttributeBytes) [[unlikely]] return SdpResult::Malformed;
+    if (lists.size() > kMaxAnswer - out.size()) [[unlikely]] return SdpResult::TooLarge;
+    if (!out.append(lists)) [[unlikely]] return SdpResult::TooLarge;
     if (next == 0) return sdp::valid(out.view()) ? SdpResult::Ok : SdpResult::Malformed;
     ByteView(continuation).first(next).copy_from(state);
     continuation_length = next;

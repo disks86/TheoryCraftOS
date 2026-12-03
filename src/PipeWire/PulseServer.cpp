@@ -200,7 +200,7 @@ bool parse_module_arguments(StringView text, Properties* out) {
     const uint64_t key_start = i;
     while (i < n && text[i] != '=' && !space(text[i])) ++i;
     if (i >= n || text[i] != '=' || i == key_start) return false;      // (a key without a value)
-    if (!key.assign(text.substr(key_start, i - key_start))) return false;
+    if (!key.assign(text.substr(key_start, i - key_start))) [[unlikely]] return false;
     ++i;
     char end = ' ';
     if (i < n && (text[i] == '"' || text[i] == '\'')) end = text[i++];
@@ -217,7 +217,7 @@ bool parse_module_arguments(StringView text, Properties* out) {
         if (++i >= n) return false;
         ch = text[i];
       }
-      if (!value.append(StringView(&ch, 1))) return false;
+      if (!value.append(StringView(&ch, 1))) [[unlikely]] return false;
       ++i;
     }
     if (!closed) return false;      // (a quote not closed)
@@ -457,12 +457,12 @@ uint32_t PulseServer::load_module(StringView name, StringView arguments, uint32_
       Loopback::From from;
       uint32_t to = 0, latency = Loopback::kDefaultLatencyMs, channels = 2;
       if (!source_origin(args.get("source"), &from) || !sink_target(args.get("sink"), &to)) return fail(kErrNoEntity);
-      if (args.has("latency_msec") && (!parse_number(args.get("latency_msec"), &latency) || latency == 0 || latency > Loopback::kMaxLatencyMs))
+      if (args.has("latency_msec") && (!parse_number(args.get("latency_msec"), &latency) || latency == 0 || latency > Loopback::kMaxLatencyMs)) [[unlikely]]
         return fail(kErrInvalid);
-      if (args.has("channels") && (!parse_number(args.get("channels"), &channels) || channels == 0 || channels > pulse::kChannelsMax))
+      if (args.has("channels") && (!parse_number(args.get("channels"), &channels) || channels == 0 || channels > pulse::kChannelsMax)) [[unlikely]]
         return fail(kErrInvalid);
       if (channels > 2) channels = 2;
-      if (!add_loop(from, to, channels, latency, false, "loopback")) return fail(kErrInvalid);
+      if (!add_loop(from, to, channels, latency, false, "loopback")) [[unlikely]] return fail(kErrInvalid);
       break;
     }
     case Kind::RemapSink: case Kind::VirtualSink: {
@@ -472,7 +472,7 @@ uint32_t PulseServer::load_module(StringView name, StringView arguments, uint32_
       m->node = module_node(args, false, kind == Kind::RemapSink ? "remapped" : "vsink", error);
       if (!m->node) return 0;
       const bool swap = kind == Kind::RemapSink && map_reversed(args.get("channel_map")) != map_reversed(args.get("master_channel_map"));
-      if (!add_loop(Loopback::From{true, m->node}, master, channels_of(m->node), 50, swap, kind == Kind::RemapSink ? "remap-sink" : "virtual-sink"))
+      if (!add_loop(Loopback::From{true, m->node}, master, channels_of(m->node), 50, swap, kind == Kind::RemapSink ? "remap-sink" : "virtual-sink")) [[unlikely]]
         return fail(kErrInvalid);
       break;
     }
@@ -497,11 +497,11 @@ uint32_t PulseServer::load_module(StringView name, StringView arguments, uint32_
           targets.push_back(to);
         }
       }
-      if (targets.empty() || targets.count() > 8) return fail(kErrInvalid);
+      if (targets.empty() || targets.count() > 8) [[unlikely]] return fail(kErrInvalid);
       m->node = module_node(args, false, "combined", error);
       if (!m->node) return 0;
       for (uint32_t to : targets.view())
-        if (!add_loop(Loopback::From{true, m->node}, to, 2, 50, false, "combine-sink")) return fail(kErrInvalid);
+        if (!add_loop(Loopback::From{true, m->node}, to, 2, 50, false, "combine-sink")) [[unlikely]] return fail(kErrInvalid);
       break;
     }
     case Kind::RemapSource: case Kind::VirtualSource: {
@@ -520,15 +520,15 @@ uint32_t PulseServer::load_module(StringView name, StringView arguments, uint32_
       m->node = module_node(args, true, default_name.c_str(), error);
       if (!m->node) return 0;
       const bool swap = kind == Kind::RemapSource && map_reversed(args.get("channel_map")) != map_reversed(args.get("master_channel_map"));
-      if (!add_loop(from, m->node, channels_of(m->node), 50, swap, kind == Kind::RemapSource ? "remap-source" : "virtual-source"))
+      if (!add_loop(from, m->node, channels_of(m->node), 50, swap, kind == Kind::RemapSource ? "remap-source" : "virtual-source")) [[unlikely]]
         return fail(kErrInvalid);
       if (kind == Kind::VirtualSource && !args.get("uplink_sink").empty()) {
         Properties uplink(allocator_);
         uplink.set("sink_name", args.get("uplink_sink"));
         if (args.has("channels")) uplink.set("channels", args.get("channels"));
         m->extra = module_node(uplink, false, "uplink", error);
-        if (!m->extra) return fail(*error ? *error : kErrInvalid);
-        if (!add_loop(Loopback::From{true, m->extra}, m->node, channels_of(m->node), 50, false, "virtual-source uplink")) return fail(kErrInvalid);
+        if (!m->extra) [[unlikely]] return fail(*error ? *error : kErrInvalid);
+        if (!add_loop(Loopback::From{true, m->extra}, m->node, channels_of(m->node), 50, false, "virtual-source uplink")) [[unlikely]] return fail(kErrInvalid);
       }
       break;
     }
@@ -538,7 +538,7 @@ uint32_t PulseServer::load_module(StringView name, StringView arguments, uint32_
       uint32_t master = 0;
       if (!source_origin(args.get("source_master"), &mic) || !sink_target(args.get("sink_master"), &master)) return fail(kErrNoEntity);
       const StringView method = args.get("aec_method");
-      if (!method.empty() && method != StringView("webrtc") && method != StringView("null") && method != StringView("nlms"))
+      if (!method.empty() && method != StringView("webrtc") && method != StringView("null") && method != StringView("nlms")) [[unlikely]]
         return fail(kErrNotSupported);
       // what follows the canceller: webrtc's defaults (a high pass, noise and residual echo suppression, the extended filter; no gain control), or for
       // nlms the filter alone; aec_args sets them, by pulseaudio's names or pipewire's webrtc.* ones (others are taken and not used, as webrtc does)
@@ -547,7 +547,7 @@ uint32_t PulseServer::load_module(StringView name, StringView arguments, uint32_
       if (extended) options.high_pass_filter = options.noise_suppression = options.echo_suppression = true;
       if (args.has("aec_args")) {
         Properties aec(allocator_);
-        if (!parse_module_arguments(args.get("aec_args"), &aec)) return fail(kErrInvalid);
+        if (!parse_module_arguments(args.get("aec_args"), &aec)) [[unlikely]] return fail(kErrInvalid);
         bool bad = false;
         auto flag = [&](StringView value) {
           if (value == StringView("1") || value == StringView("true") || value == StringView("yes") || value == StringView("on")) return true;
@@ -565,7 +565,7 @@ uint32_t PulseServer::load_module(StringView name, StringView arguments, uint32_
             options.gain_control = flag(value) || options.gain_control;
           else if (key == StringView("extended_filter")) extended = flag(value);
         }
-        if (bad) return fail(kErrInvalid);
+        if (bad) [[unlikely]] return fail(kErrInvalid);
       }
       Properties sink_args(allocator_), source_args(allocator_);
       for (uint64_t k = 0; k < args.count(); ++k) {
@@ -580,73 +580,73 @@ uint32_t PulseServer::load_module(StringView name, StringView arguments, uint32_
       m->extra = module_node(sink_args, false, "echo-cancel-sink", error);
       if (!m->extra) return 0;
       m->node = module_node(source_args, true, "echo-cancel-source", error);
-      if (!m->node) return fail(*error ? *error : kErrInvalid);
+      if (!m->node) [[unlikely]] return fail(*error ? *error : kErrInvalid);
       m->echo = UniquePointer<EchoCancelLoop>::make(allocator_, graph_, allocator_);
       if (!m->echo || !m->echo->open(graph_.native_client_id(), mic, master, m->extra, m->node, channels_of(m->node), method == StringView("null"), options,
-                                     extended ? 2 * EchoCanceller::kDefaultPartitions : EchoCanceller::kDefaultPartitions))
+                                     extended ? 2 * EchoCanceller::kDefaultPartitions : EchoCanceller::kDefaultPartitions)) [[unlikely]]
         return fail(kErrInvalid);
       break;
     }
     case Kind::RtpSend: {
       // a source (default: the speakers' monitor, as PulseAudio's) recorded and sent: format s16be (L16), ulaw or alaw; destination_ip, port, mtu
-      if (!rtp_network_) return fail(kErrNotSupported);
-      if (args.get("enable_opus") == StringView("true") || args.get("enable_opus") == StringView("1")) return fail(kErrNotSupported);
+      if (!rtp_network_) [[unlikely]] return fail(kErrNotSupported);
+      if (args.get("enable_opus") == StringView("true") || args.get("enable_opus") == StringView("1")) [[unlikely]] return fail(kErrNotSupported);
       Loopback::From from{true, 0};
       if (args.has("source") && !source_origin(args.get("source"), &from)) return fail(kErrNoEntity);
       RtpSender::Options o;
       const StringView format = args.get("format");
       o.encoding = format.empty() || format == StringView("s16be") ? StringView("L16") : format == StringView("ulaw") ? StringView("PCMU")
                    : format == StringView("alaw") ? StringView("PCMA") : StringView();
-      if (o.encoding.empty()) return fail(kErrNotSupported);
+      if (o.encoding.empty()) [[unlikely]] return fail(kErrNotSupported);
       uint32_t number = 0;
-      if (args.has("rate") && (!parse_number(args.get("rate"), &number) || number < 1000 || number > 192000)) return fail(kErrInvalid);
+      if (args.has("rate") && (!parse_number(args.get("rate"), &number) || number < 1000 || number > 192000)) [[unlikely]] return fail(kErrInvalid);
       if (args.has("rate")) o.rate = number;
-      if (args.has("channels") && (!parse_number(args.get("channels"), &number) || number < 1 || number > 2)) return fail(kErrInvalid);
+      if (args.has("channels") && (!parse_number(args.get("channels"), &number) || number < 1 || number > 2)) [[unlikely]] return fail(kErrInvalid);
       if (args.has("channels")) o.channels = number;
       if (o.encoding != StringView("L16") && !args.has("rate")) o.rate = 8000;      // (mu-law and A-law are telephone audio: 8 kHz mono)
       if (o.encoding != StringView("L16") && !args.has("channels")) o.channels = 1;
-      if (args.has("destination_ip") && !rtp::parse_address(args.get("destination_ip"), &o.destination)) return fail(kErrInvalid);
-      if (args.has("port") && (!parse_number(args.get("port"), &number) || number == 0 || number > 65535)) return fail(kErrInvalid);
+      if (args.has("destination_ip") && !rtp::parse_address(args.get("destination_ip"), &o.destination)) [[unlikely]] return fail(kErrInvalid);
+      if (args.has("port") && (!parse_number(args.get("port"), &number) || number == 0 || number > 65535)) [[unlikely]] return fail(kErrInvalid);
       if (args.has("port")) o.port = static_cast<uint16_t>(number);
-      if (args.has("mtu") && (!parse_number(args.get("mtu"), &number) || number < 128 || number > 9000)) return fail(kErrInvalid);
+      if (args.has("mtu") && (!parse_number(args.get("mtu"), &number) || number < 128 || number > 9000)) [[unlikely]] return fail(kErrInvalid);
       if (args.has("mtu")) o.mtu = number;
       o.stream_name = args.get("stream_name");
       m->rtp_send = UniquePointer<RtpSender>::make(allocator_, graph_, *rtp_network_, allocator_);
       rtp_seed_ = rtp_seed_ * 1664525u + 1013904223u + static_cast<uint32_t>(graph_.now_ns());
-      if (!m->rtp_send || !m->rtp_send->open(graph_.native_client_id(), from, o, rtp_seed_)) return fail(kErrInvalid);
+      if (!m->rtp_send || !m->rtp_send->open(graph_.native_client_id(), from, o, rtp_seed_)) [[unlikely]] return fail(kErrInvalid);
       break;
     }
     case Kind::RtpRecv: {
       // the streams announced on sap_address (224.0.0.56 by default) played into a sink (default: the speakers), latency_msec queued (500)
-      if (!rtp_network_) return fail(kErrNotSupported);
+      if (!rtp_network_) [[unlikely]] return fail(kErrNotSupported);
       uint32_t to = 0, latency = 500;
       network::Ipv4Address sap = rtp::kSapAddress;
       if (!sink_target(args.get("sink"), &to)) return fail(kErrNoEntity);
-      if (args.has("sap_address") && !rtp::parse_address(args.get("sap_address"), &sap)) return fail(kErrInvalid);
-      if (args.has("latency_msec") && (!parse_number(args.get("latency_msec"), &latency) || latency < 10 || latency > 5000)) return fail(kErrInvalid);
+      if (args.has("sap_address") && !rtp::parse_address(args.get("sap_address"), &sap)) [[unlikely]] return fail(kErrInvalid);
+      if (args.has("latency_msec") && (!parse_number(args.get("latency_msec"), &latency) || latency < 10 || latency > 5000)) [[unlikely]] return fail(kErrInvalid);
       m->rtp_recv = UniquePointer<RtpReceiver>::make(allocator_, graph_, *rtp_network_, allocator_);
-      if (!m->rtp_recv || !m->rtp_recv->open(graph_.native_client_id(), to, sap, latency)) return fail(kErrInvalid);
+      if (!m->rtp_recv || !m->rtp_recv->open(graph_.native_client_id(), to, sap, latency)) [[unlikely]] return fail(kErrInvalid);
       break;
     }
     case Kind::PipeSink: case Kind::PipeSource: {
       // a virtual sink whose audio goes into the named pipe `file` (default /tmp/music.output), or a virtual source fed from one (/tmp/music.input),
       // made when missing; raw PCM in `format` (default s16le), rate (48000) and channels (2: at most two, as every virtual node here)
-      if (!pipe_files_) return fail(kErrNotSupported);
+      if (!pipe_files_) [[unlikely]] return fail(kErrNotSupported);
       const bool sink = kind == Kind::PipeSink;
       PcmFormat format{SampleFormat::S16Le, hardware::kAudioSampleRate, 2};
-      if (args.has("format") && !pulse_format_named(args.get("format"), &format.format)) return fail(kErrNotSupported);
+      if (args.has("format") && !pulse_format_named(args.get("format"), &format.format)) [[unlikely]] return fail(kErrNotSupported);
       if (args.has("rate") && (!parse_number(args.get("rate"), &format.rate) || format.rate < audio::StreamFormat::kMinRate ||
-                               format.rate > audio::StreamFormat::kMaxRate))
+                               format.rate > audio::StreamFormat::kMaxRate)) [[unlikely]]
         return fail(kErrInvalid);
       uint32_t channels = 0;
-      if (args.has("channels") && (!parse_number(args.get("channels"), &channels) || channels == 0 || channels > pulse::kChannelsMax))
+      if (args.has("channels") && (!parse_number(args.get("channels"), &channels) || channels == 0 || channels > pulse::kChannelsMax)) [[unlikely]]
         return fail(kErrInvalid);
       if (channels == 0) channels = map_channels(args.get("channel_map"));
-      if (channels > 2) return fail(kErrNotSupported);
+      if (channels > 2) [[unlikely]] return fail(kErrNotSupported);
       if (channels) format.channels = channels;
       const StringView file = args.get("file").empty() ? StringView(sink ? "/tmp/music.output" : "/tmp/music.input") : args.get("file");
       UniquePointer<IPipeFile> pipe = pipe_files_->open(file);
-      if (!pipe) return fail(kErrIo);
+      if (!pipe) [[unlikely]] return fail(kErrIo);
       Properties node_args(allocator_);
       for (uint64_t k = 0; k < args.count(); ++k) {
         const StringView key = args.at(k).key.view();
@@ -662,17 +662,17 @@ uint32_t PulseServer::load_module(StringView name, StringView arguments, uint32_
       if (!m->node) return 0;
       if (sink) {
         m->pipe_sink = UniquePointer<pipewire::PipeSink>::make(allocator_, graph_, allocator_);
-        if (!m->pipe_sink || !m->pipe_sink->open(graph_.native_client_id(), m->node, format, util::move(pipe))) return fail(kErrInvalid);
+        if (!m->pipe_sink || !m->pipe_sink->open(graph_.native_client_id(), m->node, format, util::move(pipe))) [[unlikely]] return fail(kErrInvalid);
       } else {
         m->pipe_source = UniquePointer<pipewire::PipeSource>::make(allocator_, graph_, allocator_);
-        if (!m->pipe_source || !m->pipe_source->open(graph_.native_client_id(), m->node, format, util::move(pipe))) return fail(kErrInvalid);
+        if (!m->pipe_source || !m->pipe_source->open(graph_.native_client_id(), m->node, format, util::move(pipe))) [[unlikely]] return fail(kErrInvalid);
       }
       break;
     }
     case Kind::StreamRestoreModule:
       // the remembered volumes, from the storage; streams get them from the next tick
       restore_ = UniquePointer<StreamRestore>::make(allocator_, graph_, allocator_, restore_storage_);
-      if (!restore_) return fail(kErrTooLarge);
+      if (!restore_) [[unlikely]] return fail(kErrTooLarge);
       restore_->load();
       break;
     case Kind::AlwaysSink:
@@ -716,9 +716,9 @@ void PulseServer::extension(Client& c, uint32_t tag, TagReader& t) {
   uint32_t index = 0, sub = 0;
   StringView name;
   bool null_name = true;
-  if (!t.u32(&index) || !t.string(&name, &null_name) || !t.u32(&sub)) return send_error(c, tag, kErrProtocol);
+  if (!t.u32(&index) || !t.string(&name, &null_name) || !t.u32(&sub)) [[unlikely]] return send_error(c, tag, kErrProtocol);
   const bool restore = restore_ && ((!null_name && name == StringView("module-stream-restore")) || (null_name && index == restore_module_));
-  if (!restore) return send_error(c, tag, kErrNoExtension);
+  if (!restore) [[unlikely]] return send_error(c, tag, kErrNoExtension);
   switch (sub) {
     case kTest: {
       const uint64_t m = begin_command(c, kReply, tag);
@@ -750,7 +750,7 @@ void PulseServer::extension(Client& c, uint32_t tag, TagReader& t) {
     case kWrite: {
       uint32_t mode = 0;
       bool apply = false;
-      if (!t.u32(&mode) || !t.boolean(&apply) || mode > 2) return send_error(c, tag, kErrInvalid);
+      if (!t.u32(&mode) || !t.boolean(&apply) || mode > 2) [[unlikely]] return send_error(c, tag, kErrInvalid);
       List<UniquePointer<RestoreEntry>> entries(allocator_);
       while (!t.at_end()) {
         UniquePointer<RestoreEntry> e = UniquePointer<RestoreEntry>::make(allocator_, allocator_);
@@ -759,12 +759,12 @@ void PulseServer::extension(Client& c, uint32_t tag, TagReader& t) {
         pulse::ChannelMap map;
         pulse::Cvolume volume;
         bool mute = false;
-        if (!e || !t.string(&entry_name) || !t.channel_map(&map) || !t.cvolume(&volume) || !t.string(&device, &null_device) || !t.boolean(&mute))
+        if (!e || !t.string(&entry_name) || !t.channel_map(&map) || !t.cvolume(&volume) || !t.string(&device, &null_device) || !t.boolean(&mute)) [[unlikely]]
           return send_error(c, tag, kErrProtocol);
         // (a volume and its map must agree, as libpulse checks; a name must be there)
-        if (entry_name.empty() || entry_name.size() > StreamRestore::kMaxNameBytes || (volume.channels && map.channels != volume.channels))
+        if (entry_name.empty() || entry_name.size() > StreamRestore::kMaxNameBytes || (volume.channels && map.channels != volume.channels)) [[unlikely]]
           return send_error(c, tag, kErrInvalid);
-        if (entries.count() >= StreamRestore::kMaxEntries || !e->name.assign(entry_name) || !e->device.assign(null_device ? StringView() : device))
+        if (entries.count() >= StreamRestore::kMaxEntries || !e->name.assign(entry_name) || !e->device.assign(null_device ? StringView() : device)) [[unlikely]]
           return send_error(c, tag, kErrTooLarge);
         e->channels = volume.channels;
         for (uint32_t i = 0; i < volume.channels && i < RestoreEntry::kMaxChannels; ++i) {
@@ -776,7 +776,7 @@ void PulseServer::extension(Client& c, uint32_t tag, TagReader& t) {
       }
       List<const RestoreEntry*> pointers(allocator_);
       for (const UniquePointer<RestoreEntry>& e : entries.view()) pointers.push_back(e.get());
-      if (!restore_->write(static_cast<StreamRestore::Mode>(mode), pointers.view(), apply)) return send_error(c, tag, kErrInvalid);
+      if (!restore_->write(static_cast<StreamRestore::Mode>(mode), pointers.view(), apply)) [[unlikely]] return send_error(c, tag, kErrInvalid);
       send_simple_reply(c, tag);
       send_restore_events();
       return;
@@ -784,7 +784,7 @@ void PulseServer::extension(Client& c, uint32_t tag, TagReader& t) {
     case kDelete: {
       while (!t.at_end()) {
         StringView entry_name;
-        if (!t.string(&entry_name)) return send_error(c, tag, kErrProtocol);
+        if (!t.string(&entry_name)) [[unlikely]] return send_error(c, tag, kErrProtocol);
         restore_->remove(entry_name);
       }
       send_simple_reply(c, tag);
@@ -793,7 +793,7 @@ void PulseServer::extension(Client& c, uint32_t tag, TagReader& t) {
     }
     case kSubscribeRestore: {
       bool enabled = false;
-      if (!t.boolean(&enabled)) return send_error(c, tag, kErrProtocol);
+      if (!t.boolean(&enabled)) [[unlikely]] return send_error(c, tag, kErrProtocol);
       c.restore_events = enabled;
       return send_simple_reply(c, tag);
     }
@@ -1048,7 +1048,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     case kAuth: {
       uint32_t version = 0;
       ConstByteView cookie;
-      if (!t.u32(&version) || !t.arbitrary(&cookie)) return invalid();
+      if (!t.u32(&version) || !t.arbitrary(&cookie)) [[unlikely]] return invalid();
       version &= kVersionMask;
       if (version < 8) {
         send_error(c, tag, kErrVersion);
@@ -1064,10 +1064,10 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     case kSetClientName: {
       Properties props(allocator_);
       if (c.version >= 13) {
-        if (!t.proplist(&props)) return invalid();
+        if (!t.proplist(&props)) [[unlikely]] return invalid();
       } else {
         StringView name;
-        if (!t.string(&name)) return invalid();
+        if (!t.string(&name)) [[unlikely]] return invalid();
         props.set("application.name", name);
       }
       c.props.update(props, Properties::Mode::kReplace);
@@ -1080,14 +1080,14 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     case kCreatePlaybackStream: create_playback(c, tag, t); return;
     case kDeletePlaybackStream: {
       uint32_t channel = 0;
-      if (!t.u32(&channel)) return invalid();
+      if (!t.u32(&channel)) [[unlikely]] return invalid();
       if (!stream(c, channel)) return send_error(c, tag, kErrNoEntity);
       delete_stream(c, channel, false);
       return send_simple_reply(c, tag);
     }
     case kDrainPlaybackStream: {
       uint32_t channel = 0;
-      if (!t.u32(&channel)) return invalid();
+      if (!t.u32(&channel)) [[unlikely]] return invalid();
       Stream* s = stream(c, channel);
       if (!s) return send_error(c, tag, kErrNoEntity);
       s->drains.push_back(tag);      // (answered by flow() once it has played out)
@@ -1097,7 +1097,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     case kCorkPlaybackStream: {
       uint32_t channel = 0;
       bool cork = false;
-      if (!t.u32(&channel) || !t.boolean(&cork)) return invalid();
+      if (!t.u32(&channel) || !t.boolean(&cork)) [[unlikely]] return invalid();
       Stream* s = stream(c, channel);
       if (!s) return send_error(c, tag, kErrNoEntity);
       s->corked = cork;
@@ -1108,7 +1108,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     }
     case kFlushPlaybackStream: {
       uint32_t channel = 0;
-      if (!t.u32(&channel)) return invalid();
+      if (!t.u32(&channel)) [[unlikely]] return invalid();
       Stream* s = stream(c, channel);
       if (!s) return send_error(c, tag, kErrNoEntity);
       s->pending.clear();
@@ -1120,13 +1120,13 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     }
     case kTriggerPlaybackStream: case kPrebufPlaybackStream: {
       uint32_t channel = 0;
-      if (!t.u32(&channel)) return invalid();
+      if (!t.u32(&channel)) [[unlikely]] return invalid();
       if (!stream(c, channel)) return send_error(c, tag, kErrNoEntity);
       return send_simple_reply(c, tag);
     }
     case kGetPlaybackLatency: {
       uint32_t channel = 0, sec = 0, usec = 0;
-      if (!t.u32(&channel) || !t.timeval(&sec, &usec)) return invalid();
+      if (!t.u32(&channel) || !t.timeval(&sec, &usec)) [[unlikely]] return invalid();
       Stream* s = stream(c, channel);
       if (!s) return send_error(c, tag, kErrNoEntity);
       const uint64_t played = s->playback->played_bytes();
@@ -1152,9 +1152,9 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     case kSetPlaybackStreamBufferAttr: {
       uint32_t channel = 0, maxlength = 0, tlength = 0, prebuf = 0, minreq = 0;
       bool adjust = false, early = false;
-      if (!t.u32(&channel) || !t.u32(&maxlength) || !t.u32(&tlength) || !t.u32(&prebuf) || !t.u32(&minreq)) return invalid();
-      if (c.version >= 13 && !t.boolean(&adjust)) return invalid();
-      if (c.version >= 14 && !t.boolean(&early)) return invalid();
+      if (!t.u32(&channel) || !t.u32(&maxlength) || !t.u32(&tlength) || !t.u32(&prebuf) || !t.u32(&minreq)) [[unlikely]] return invalid();
+      if (c.version >= 13 && !t.boolean(&adjust)) [[unlikely]] return invalid();
+      if (c.version >= 14 && !t.boolean(&early)) [[unlikely]] return invalid();
       Stream* s = stream(c, channel);
       if (!s) return send_error(c, tag, kErrNoEntity);
       const uint32_t frame = s->spec.frame_size();
@@ -1177,10 +1177,10 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     case kUpdatePlaybackStreamProplist: {
       uint32_t channel = 0, mode = 0;
       Properties props(allocator_);
-      if (!t.u32(&channel) || !t.u32(&mode) || !t.proplist(&props)) return invalid();
+      if (!t.u32(&channel) || !t.u32(&mode) || !t.proplist(&props)) [[unlikely]] return invalid();
       Stream* s = stream(c, channel);
       if (!s) return send_error(c, tag, kErrNoEntity);
-      if (mode > 2) return send_error(c, tag, kErrInvalid);
+      if (mode > 2) [[unlikely]] return send_error(c, tag, kErrInvalid);
       graph_.update_node(s->node, props, mode == 0 ? Properties::Mode::kReplace : static_cast<Properties::Mode>(mode));
       return send_simple_reply(c, tag);
     }
@@ -1188,7 +1188,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     case kSetPlaybackStreamName: {
       uint32_t channel = 0;
       StringView name;
-      if (!t.u32(&channel) || !t.string(&name)) return invalid();
+      if (!t.u32(&channel) || !t.string(&name)) [[unlikely]] return invalid();
       Stream* s = stream(c, channel);
       if (!s) return send_error(c, tag, kErrNoEntity);
       Properties props(allocator_);
@@ -1199,8 +1199,8 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     case kUpdateClientProplist: {
       uint32_t mode = 0;
       Properties props(allocator_);
-      if (!t.u32(&mode) || !t.proplist(&props)) return invalid();
-      if (mode > 2) return send_error(c, tag, kErrInvalid);
+      if (!t.u32(&mode) || !t.proplist(&props)) [[unlikely]] return invalid();
+      if (mode > 2) [[unlikely]] return send_error(c, tag, kErrInvalid);
       c.props.update(props, static_cast<Properties::Mode>(mode));
       graph_.update_client(c.graph_client, props, mode == 0 ? Properties::Mode::kReplace : static_cast<Properties::Mode>(mode));
       return send_simple_reply(c, tag);
@@ -1224,7 +1224,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     }
     case kLookupSink: {
       StringView name;
-      if (!t.string(&name)) return invalid();
+      if (!t.string(&name)) [[unlikely]] return invalid();
       const uint32_t found = find_sink(pulse::kInvalidIndex, name, false);
       if (!found) return send_error(c, tag, kErrNoEntity);
       const uint64_t m = begin_command(c, kReply, tag);
@@ -1236,7 +1236,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
       uint32_t index = 0;
       StringView name;
       bool null_name = true;
-      if (!t.u32(&index) || !t.string(&name, &null_name)) return invalid();
+      if (!t.u32(&index) || !t.string(&name, &null_name)) [[unlikely]] return invalid();
       const uint32_t found = find_sink(index, name, null_name);
       if (!found) return send_error(c, tag, kErrNoEntity);
       const uint64_t m = begin_command(c, kReply, tag);
@@ -1258,7 +1258,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     }
     case kGetSinkInputInfo: case kGetClientInfo: {
       uint32_t index = 0;
-      if (!t.u32(&index)) return invalid();
+      if (!t.u32(&index)) [[unlikely]] return invalid();
       bool found = false;
       const uint64_t m = begin_command(c, kReply, tag);
       TagWriter w(c.outbox);
@@ -1306,7 +1306,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
       uint32_t index = 0, of_sink = 0;
       StringView name;
       bool null_name = true, monitor = false;
-      if (!t.u32(&index) || !t.string(&name, &null_name)) return invalid();
+      if (!t.u32(&index) || !t.string(&name, &null_name)) [[unlikely]] return invalid();
       if (!find_source(index, name, null_name, &monitor, &of_sink)) return send_error(c, tag, kErrNoEntity);
       const uint64_t m = begin_command(c, kReply, tag);
       TagWriter w(c.outbox);
@@ -1318,7 +1318,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
       StringView name;
       bool monitor = false;
       uint32_t of_sink = 0;
-      if (!t.string(&name)) return invalid();
+      if (!t.string(&name)) [[unlikely]] return invalid();
       if (name.empty() || !find_source(pulse::kInvalidIndex, name, false, &monitor, &of_sink)) return send_error(c, tag, kErrNoEntity);
       const uint64_t m = begin_command(c, kReply, tag);
       TagWriter(c.outbox).u32(index_of_source(monitor, of_sink));
@@ -1327,7 +1327,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     }
     case kGetSourceOutputInfo: {
       uint32_t index = 0;
-      if (!t.u32(&index)) return invalid();
+      if (!t.u32(&index)) [[unlikely]] return invalid();
       bool found = false;
       const uint64_t m = begin_command(c, kReply, tag);
       TagWriter w(c.outbox);
@@ -1363,7 +1363,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     }
     case kGetModuleInfo: {
       uint32_t index = 0;
-      if (!t.u32(&index)) return invalid();
+      if (!t.u32(&index)) [[unlikely]] return invalid();
       prune_modules();
       for (const UniquePointer<Module>& mod : modules_.view()) {
         if (mod->index != index) continue;
@@ -1378,11 +1378,11 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     case kLoadModule: {
       StringView name, arguments;
       bool null_name = false, null_args = false;
-      if (!t.string(&name, &null_name) || !t.string(&arguments, &null_args)) return invalid();
-      if (null_name) return send_error(c, tag, kErrInvalid);
+      if (!t.string(&name, &null_name) || !t.string(&arguments, &null_args)) [[unlikely]] return invalid();
+      if (null_name) [[unlikely]] return send_error(c, tag, kErrInvalid);
       uint32_t error = 0;
       const uint32_t index = load_module(name, null_args ? StringView() : arguments, &error);
-      if (!index) return send_error(c, tag, error ? error : kErrInvalid);
+      if (!index) [[unlikely]] return send_error(c, tag, error ? error : kErrInvalid);
       const uint64_t m = begin_command(c, kReply, tag);
       TagWriter(c.outbox).u32(index);
       end_command(c, m);
@@ -1390,7 +1390,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     }
     case kUnloadModule: {
       uint32_t index = 0;
-      if (!t.u32(&index)) return invalid();
+      if (!t.u32(&index)) [[unlikely]] return invalid();
       return unload_module(index) ? send_simple_reply(c, tag) : send_error(c, tag, kErrNoEntity);
     }
     case kGetSampleInfoList: case kGetCardInfoList:
@@ -1400,7 +1400,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     case kCreateRecordStream: create_record(c, tag, t); return;
     case kDeleteRecordStream: {
       uint32_t channel = 0;
-      if (!t.u32(&channel)) return invalid();
+      if (!t.u32(&channel)) [[unlikely]] return invalid();
       if (!stream(c, channel, true)) return send_error(c, tag, kErrNoEntity);
       delete_stream(c, channel, false);
       return send_simple_reply(c, tag);
@@ -1408,7 +1408,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     case kCorkRecordStream: {
       uint32_t channel = 0;
       bool cork = false;
-      if (!t.u32(&channel) || !t.boolean(&cork)) return invalid();
+      if (!t.u32(&channel) || !t.boolean(&cork)) [[unlikely]] return invalid();
       Stream* s = stream(c, channel, true);
       if (!s) return send_error(c, tag, kErrNoEntity);
       s->corked = cork;
@@ -1417,7 +1417,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     }
     case kFlushRecordStream: {
       uint32_t channel = 0;
-      if (!t.u32(&channel)) return invalid();
+      if (!t.u32(&channel)) [[unlikely]] return invalid();
       Stream* s = stream(c, channel, true);
       if (!s) return send_error(c, tag, kErrNoEntity);
       s->record->flush();
@@ -1425,7 +1425,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     }
     case kGetRecordLatency: {
       uint32_t channel = 0, sec = 0, usec = 0;
-      if (!t.u32(&channel) || !t.timeval(&sec, &usec)) return invalid();
+      if (!t.u32(&channel) || !t.timeval(&sec, &usec)) [[unlikely]] return invalid();
       Stream* s = stream(c, channel, true);
       if (!s) return send_error(c, tag, kErrNoEntity);
       const uint64_t waiting = s->record->available_bytes();
@@ -1446,9 +1446,9 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     case kSetRecordStreamBufferAttr: {
       uint32_t channel = 0, maxlength = 0, fragsize = 0;
       bool adjust = false, early = false;
-      if (!t.u32(&channel) || !t.u32(&maxlength) || !t.u32(&fragsize)) return invalid();
-      if (c.version >= 13 && !t.boolean(&adjust)) return invalid();
-      if (c.version >= 14 && !t.boolean(&early)) return invalid();
+      if (!t.u32(&channel) || !t.u32(&maxlength) || !t.u32(&fragsize)) [[unlikely]] return invalid();
+      if (c.version >= 13 && !t.boolean(&adjust)) [[unlikely]] return invalid();
+      if (c.version >= 14 && !t.boolean(&early)) [[unlikely]] return invalid();
       Stream* s = stream(c, channel, true);
       if (!s) return send_error(c, tag, kErrNoEntity);
       const uint32_t frame = s->spec.frame_size();
@@ -1468,10 +1468,10 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     case kUpdateRecordStreamProplist: {
       uint32_t channel = 0, mode = 0;
       Properties props(allocator_);
-      if (!t.u32(&channel) || !t.u32(&mode) || !t.proplist(&props)) return invalid();
+      if (!t.u32(&channel) || !t.u32(&mode) || !t.proplist(&props)) [[unlikely]] return invalid();
       Stream* s = stream(c, channel, true);
       if (!s) return send_error(c, tag, kErrNoEntity);
-      if (mode > 2) return send_error(c, tag, kErrInvalid);
+      if (mode > 2) [[unlikely]] return send_error(c, tag, kErrInvalid);
       graph_.update_node(s->node, props, mode == 0 ? Properties::Mode::kReplace : static_cast<Properties::Mode>(mode));
       return send_simple_reply(c, tag);
     }
@@ -1479,7 +1479,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     case kSetRecordStreamName: {
       uint32_t channel = 0;
       StringView name;
-      if (!t.u32(&channel) || !t.string(&name)) return invalid();
+      if (!t.u32(&channel) || !t.string(&name)) [[unlikely]] return invalid();
       Stream* s = stream(c, channel, true);
       if (!s) return send_error(c, tag, kErrNoEntity);
       Properties props(allocator_);
@@ -1491,7 +1491,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
       uint32_t index = 0;
       StringView name;
       bool null_name = true, monitor = false;
-      if (!t.u32(&index) || !t.string(&name, &null_name)) return invalid();
+      if (!t.u32(&index) || !t.string(&name, &null_name)) [[unlikely]] return invalid();
       uint32_t of_sink = 0;
       if (!find_source(index, name, null_name, &monitor, &of_sink)) return send_error(c, tag, kErrNoEntity);
       const bool virtual_source = monitor && graph_.is_virtual_source(of_sink);
@@ -1502,9 +1502,9 @@ void PulseServer::command(Client& c, ConstByteView payload) {
       graph_.get_volume(target, &volume, &mute);
       if (cmd == kSetSourceVolume) {
         Cvolume v;
-        if (!t.cvolume(&v) || v.channels == 0) return invalid();
+        if (!t.cvolume(&v) || v.channels == 0) [[unlikely]] return invalid();
         volume = pulse_volume_to_linear(v.max());
-      } else if (!t.boolean(&mute)) {
+      } else if (!t.boolean(&mute)) [[unlikely]] {
         return invalid();
       }
       graph_.set_volume(target, volume, mute);
@@ -1512,7 +1512,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     }
     case kSetSourceOutputVolume: case kSetSourceOutputMute: {
       uint32_t index = 0;
-      if (!t.u32(&index)) return invalid();
+      if (!t.u32(&index)) [[unlikely]] return invalid();
       float volume = 1.0f;
       bool mute = false;
       bool source_output = false;      // (a record stream of any kind, the native ones too)
@@ -1520,9 +1520,9 @@ void PulseServer::command(Client& c, ConstByteView payload) {
       if (!source_output || !graph_.get_volume(index, &volume, &mute)) return send_error(c, tag, kErrNoEntity);
       if (cmd == kSetSourceOutputVolume) {
         Cvolume v;
-        if (!t.cvolume(&v) || v.channels == 0) return invalid();
+        if (!t.cvolume(&v) || v.channels == 0) [[unlikely]] return invalid();
         volume = pulse_volume_to_linear(v.max());
-      } else if (!t.boolean(&mute)) {
+      } else if (!t.boolean(&mute)) [[unlikely]] {
         return invalid();
       }
       graph_.set_volume(index, volume, mute);
@@ -1530,14 +1530,14 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     }
     case kKillSourceOutput: {
       uint32_t index = 0;
-      if (!t.u32(&index)) return invalid();
+      if (!t.u32(&index)) [[unlikely]] return invalid();
       if (!graph_.record_of(index)) return send_error(c, tag, kErrNoEntity);
       graph_.destroy_node(index, false);
       return send_simple_reply(c, tag);
     }
     case kSubscribe: {
       uint32_t mask = 0;
-      if (!t.u32(&mask)) return invalid();
+      if (!t.u32(&mask)) [[unlikely]] return invalid();
       c.subscriptions = mask;
       graph_.snapshot(&c.known);
       return send_simple_reply(c, tag);
@@ -1546,7 +1546,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
       uint32_t index = 0;
       StringView name;
       bool null_name = true;
-      if (!t.u32(&index) || !t.string(&name, &null_name)) return invalid();
+      if (!t.u32(&index) || !t.string(&name, &null_name)) [[unlikely]] return invalid();
       const uint32_t which = find_sink(index, name, null_name);
       if (!which) return send_error(c, tag, kErrNoEntity);
       float volume = 1.0f;
@@ -1554,9 +1554,9 @@ void PulseServer::command(Client& c, ConstByteView payload) {
       graph_.get_volume(which, &volume, &mute);
       if (cmd == kSetSinkVolume) {
         Cvolume v;
-        if (!t.cvolume(&v) || v.channels == 0) return invalid();
+        if (!t.cvolume(&v) || v.channels == 0) [[unlikely]] return invalid();
         volume = pulse_volume_to_linear(v.max());
-      } else if (!t.boolean(&mute)) {
+      } else if (!t.boolean(&mute)) [[unlikely]] {
         return invalid();
       }
       graph_.set_volume(which, volume, mute);
@@ -1564,7 +1564,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     }
     case kSetSinkInputVolume: case kSetSinkInputMute: {
       uint32_t index = 0;
-      if (!t.u32(&index)) return invalid();
+      if (!t.u32(&index)) [[unlikely]] return invalid();
       float volume = 1.0f;
       bool mute = false;
       bool sink_input = false;      // (a playing stream of any kind; not the sink, the source or a record stream)
@@ -1572,12 +1572,12 @@ void PulseServer::command(Client& c, ConstByteView payload) {
       if (!sink_input || !graph_.get_volume(index, &volume, &mute)) return send_error(c, tag, kErrNoEntity);
       if (cmd == kSetSinkInputVolume) {
         Cvolume v;
-        if (!t.cvolume(&v) || v.channels == 0) return invalid();
+        if (!t.cvolume(&v) || v.channels == 0) [[unlikely]] return invalid();
         // (two channels or more: the first two are front left and right, a balance; pavucontrol's balance slider)
         if (v.channels >= 2) graph_.set_balance(index, pulse_volume_to_linear(v.values[0]), pulse_volume_to_linear(v.values[1]), mute);
         else graph_.set_volume(index, pulse_volume_to_linear(v.max()), mute);
         return send_simple_reply(c, tag);
-      } else if (!t.boolean(&mute)) {
+      } else if (!t.boolean(&mute)) [[unlikely]] {
         return invalid();
       }
       graph_.set_volume(index, volume, mute);
@@ -1585,7 +1585,7 @@ void PulseServer::command(Client& c, ConstByteView payload) {
     }
     case kKillSinkInput: {
       uint32_t index = 0;
-      if (!t.u32(&index)) return invalid();
+      if (!t.u32(&index)) [[unlikely]] return invalid();
       if (index == sink || !graph_.playback_of(index)) return send_error(c, tag, kErrNoEntity);
       graph_.destroy_node(index, false);
       return send_simple_reply(c, tag);
@@ -1616,48 +1616,48 @@ void PulseServer::create_playback(Client& c, uint32_t tag, TagReader& t) {
   bool corked = false, b = false, muted = false, volume_set = false, muted_set = false;
   Properties props(allocator_);
   auto invalid = [&] { send_error(c, tag, kErrProtocol); };
-  if (c.version < 13 && !t.string(&legacy_name)) return invalid();
+  if (c.version < 13 && !t.string(&legacy_name)) [[unlikely]] return invalid();
   if (!t.sample_spec(&spec) || !t.channel_map(&map) || !t.u32(&sink_index) || !t.string(&sink_name) || !t.u32(&maxlength) || !t.boolean(&corked) ||
-      !t.u32(&tlength) || !t.u32(&prebuf) || !t.u32(&minreq) || !t.u32(&syncid) || !t.cvolume(&volume))
+      !t.u32(&tlength) || !t.u32(&prebuf) || !t.u32(&minreq) || !t.u32(&syncid) || !t.cvolume(&volume)) [[unlikely]]
     return invalid();
   if (c.version >= 12)
     for (int i = 0; i < 7; ++i)      // no_remap, no_remix, fix_format, fix_rate, fix_channels, no_move, variable_rate
-      if (!t.boolean(&b)) return invalid();
-  if (c.version >= 13 && (!t.boolean(&muted) || !t.boolean(&b) || !t.proplist(&props))) return invalid();      // muted, adjust_latency, proplist
-  if (c.version >= 14 && (!t.boolean(&volume_set) || !t.boolean(&b))) return invalid();      // volume_set, early_requests
-  if (c.version >= 15 && (!t.boolean(&muted_set) || !t.boolean(&b) || !t.boolean(&b))) return invalid();      // muted_set, dont_inhibit_auto_suspend, fail_on_suspend
-  if (c.version >= 17 && !t.boolean(&b)) return invalid();      // relative_volume
-  if (c.version >= 18 && !t.boolean(&b)) return invalid();      // passthrough
+      if (!t.boolean(&b)) [[unlikely]] return invalid();
+  if (c.version >= 13 && (!t.boolean(&muted) || !t.boolean(&b) || !t.proplist(&props))) [[unlikely]] return invalid();      // muted, adjust_latency, proplist
+  if (c.version >= 14 && (!t.boolean(&volume_set) || !t.boolean(&b))) [[unlikely]] return invalid();      // volume_set, early_requests
+  if (c.version >= 15 && (!t.boolean(&muted_set) || !t.boolean(&b) || !t.boolean(&b))) [[unlikely]] return invalid();      // muted_set, dont_inhibit_auto_suspend, fail_on_suspend
+  if (c.version >= 17 && !t.boolean(&b)) [[unlikely]] return invalid();      // relative_volume
+  if (c.version >= 18 && !t.boolean(&b)) [[unlikely]] return invalid();      // passthrough
   if (c.version >= 21) {
     uint8_t formats = 0;
-    if (!t.u8(&formats)) return invalid();
+    if (!t.u8(&formats)) [[unlikely]] return invalid();
     for (uint8_t i = 0; i < formats; ++i) {
       uint8_t encoding = 0;
       Properties fp(allocator_);
-      if (!t.format_info(&encoding, &fp)) return invalid();
+      if (!t.format_info(&encoding, &fp)) [[unlikely]] return invalid();
     }
   }
   if (c.version < 13 && !legacy_name.empty()) props.set("media.name", legacy_name);
-  if (!spec.valid()) return send_error(c, tag, kErrInvalid);
+  if (!spec.valid()) [[unlikely]] return send_error(c, tag, kErrInvalid);
   if (map.channels == 0) map = default_map(spec.channels);
-  if (map.channels != spec.channels) return send_error(c, tag, kErrInvalid);
+  if (map.channels != spec.channels) [[unlikely]] return send_error(c, tag, kErrInvalid);
   // the speakers, or a virtual sink the stream names
   const uint32_t to_sink = sink_index == pulse::kInvalidIndex && sink_name.empty() ? graph_.sink_id() : find_sink(sink_index, sink_name, sink_name.empty());
   if (!to_sink) return send_error(c, tag, kErrNoEntity);
   const uint32_t target = to_sink == graph_.sink_id() ? 0 : to_sink;
   PcmFormat format;
-  if (!to_pcm_format(spec, &format)) return send_error(c, tag, kErrNotSupported);
-  if (c.streams.count() >= kMaxStreamsPerClient) return send_error(c, tag, kErrTooLarge);
+  if (!to_pcm_format(spec, &format)) [[unlikely]] return send_error(c, tag, kErrNotSupported);
+  if (c.streams.count() >= kMaxStreamsPerClient) [[unlikely]] return send_error(c, tag, kErrTooLarge);
 
   // the client's own properties go to its streams too (application.name, .icon_name, ...)
   props.update(c.props, Properties::Mode::kMerge);
   props.set("client.api", "pipewire-pulse");
   SharedPointer<PlaybackStream> playback;
   const uint32_t node = graph_.create_playback(c.graph_client, format, props, &playback, target);
-  if (!node) return send_error(c, tag, kErrTooLarge);
+  if (!node) [[unlikely]] return send_error(c, tag, kErrTooLarge);
 
   UniquePointer<Stream> s = UniquePointer<Stream>::make(allocator_, allocator_);
-  if (!s) {
+  if (!s) [[unlikely]] {
     graph_.destroy_node(node);
     return send_error(c, tag, kErrTooLarge);
   }
@@ -1725,32 +1725,32 @@ void PulseServer::create_record(Client& c, uint32_t tag, TagReader& t) {
   bool corked = false, b = false, muted = false, volume_set = false, muted_set = false;
   Properties props(allocator_);
   auto invalid = [&] { send_error(c, tag, kErrProtocol); };
-  if (c.version < 13 && !t.string(&legacy_name)) return invalid();
+  if (c.version < 13 && !t.string(&legacy_name)) [[unlikely]] return invalid();
   if (!t.sample_spec(&spec) || !t.channel_map(&map) || !t.u32(&source_index) || !t.string(&source_name) || !t.u32(&maxlength) || !t.boolean(&corked) ||
-      !t.u32(&fragsize))
+      !t.u32(&fragsize)) [[unlikely]]
     return invalid();
   if (c.version >= 12)
     for (int i = 0; i < 7; ++i)      // no_remap, no_remix, fix_format, fix_rate, fix_channels, no_move, variable_rate
-      if (!t.boolean(&b)) return invalid();
-  if (c.version >= 13 && (!t.boolean(&b) || !t.boolean(&b) || !t.proplist(&props) || !t.u32(&direct_on_input)))
+      if (!t.boolean(&b)) [[unlikely]] return invalid();
+  if (c.version >= 13 && (!t.boolean(&b) || !t.boolean(&b) || !t.proplist(&props) || !t.u32(&direct_on_input))) [[unlikely]]
     return invalid();      // peak_detect, adjust_latency, proplist, direct_on_input
-  if (c.version >= 14 && !t.boolean(&b)) return invalid();      // early_requests
-  if (c.version >= 15 && (!t.boolean(&b) || !t.boolean(&b))) return invalid();      // dont_inhibit_auto_suspend, fail_on_suspend
+  if (c.version >= 14 && !t.boolean(&b)) [[unlikely]] return invalid();      // early_requests
+  if (c.version >= 15 && (!t.boolean(&b) || !t.boolean(&b))) [[unlikely]] return invalid();      // dont_inhibit_auto_suspend, fail_on_suspend
   if (c.version >= 22) {
     uint8_t formats = 0;
-    if (!t.u8(&formats)) return invalid();
+    if (!t.u8(&formats)) [[unlikely]] return invalid();
     for (uint8_t i = 0; i < formats; ++i) {
       uint8_t encoding = 0;
       Properties fp(allocator_);
-      if (!t.format_info(&encoding, &fp)) return invalid();
+      if (!t.format_info(&encoding, &fp)) [[unlikely]] return invalid();
     }
-    if (!t.cvolume(&volume) || !t.boolean(&muted) || !t.boolean(&volume_set) || !t.boolean(&muted_set) || !t.boolean(&b) || !t.boolean(&b))
+    if (!t.cvolume(&volume) || !t.boolean(&muted) || !t.boolean(&volume_set) || !t.boolean(&muted_set) || !t.boolean(&b) || !t.boolean(&b)) [[unlikely]]
       return invalid();      // volume, muted, volume_set, muted_set, relative_volume, passthrough
   }
   if (c.version < 13 && !legacy_name.empty()) props.set("media.name", legacy_name);
-  if (!spec.valid()) return send_error(c, tag, kErrInvalid);
+  if (!spec.valid()) [[unlikely]] return send_error(c, tag, kErrInvalid);
   if (map.channels == 0) map = default_map(spec.channels);
-  if (map.channels != spec.channels) return send_error(c, tag, kErrInvalid);
+  if (map.channels != spec.channels) [[unlikely]] return send_error(c, tag, kErrInvalid);
   bool monitor = false;
   uint32_t of_sink = 0;
   if (!find_source(source_index == pulse::kInvalidIndex && source_name.empty() ? graph_.source_id() : source_index, source_name, source_name.empty(), &monitor,
@@ -1763,18 +1763,18 @@ void PulseServer::create_record(Client& c, uint32_t tag, TagReader& t) {
   const uint32_t from_virtual = monitor && of_sink != graph_.sink_id() ? of_sink : 0;
   const bool from_virtual_source = from_virtual && graph_.is_virtual_source(from_virtual);
   const uint32_t source = index_of_source(monitor, of_sink);
-  if (direct_on_input != pulse::kInvalidIndex && direct_on_input != 0) return send_error(c, tag, kErrNotSupported);      // (recording one stream's output)
+  if (direct_on_input != pulse::kInvalidIndex && direct_on_input != 0) [[unlikely]] return send_error(c, tag, kErrNotSupported);      // (recording one stream's output)
   PcmFormat format;
-  if (!to_pcm_format(spec, &format)) return send_error(c, tag, kErrNotSupported);
-  if (c.streams.count() >= kMaxStreamsPerClient) return send_error(c, tag, kErrTooLarge);
+  if (!to_pcm_format(spec, &format)) [[unlikely]] return send_error(c, tag, kErrNotSupported);
+  if (c.streams.count() >= kMaxStreamsPerClient) [[unlikely]] return send_error(c, tag, kErrTooLarge);
 
   props.update(c.props, Properties::Mode::kMerge);
   props.set("client.api", "pipewire-pulse");
   SharedPointer<RecordStream> record;
   const uint32_t node = graph_.create_record(c.graph_client, format, props, &record, monitor, from_virtual);
-  if (!node) return send_error(c, tag, kErrTooLarge);
+  if (!node) [[unlikely]] return send_error(c, tag, kErrTooLarge);
   UniquePointer<Stream> s = UniquePointer<Stream>::make(allocator_, allocator_);
-  if (!s) {
+  if (!s) [[unlikely]] {
     graph_.destroy_node(node);
     return send_error(c, tag, kErrTooLarge);
   }

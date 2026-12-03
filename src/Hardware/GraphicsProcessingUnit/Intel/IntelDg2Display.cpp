@@ -284,7 +284,7 @@ bool Gmbus::wait(uint32_t status) {
 }
 
 bool Gmbus::read(uint8_t address, ByteView out, uint32_t index_cycle) {
-  if (out.size() > kGmbusMaxBytes) return false;
+  if (out.size() > kGmbusMaxBytes) [[unlikely]] return false;
   uint32_t len = static_cast<uint32_t>(out.size());
   r_.write32(kGmbus1, index_cycle | kGmbusCycleWait | len << kGmbusByteCountShift | uint32_t{address} << kGmbusSlaveAddrShift | kGmbusSlaveRead | kGmbusSwRdy);
   uint32_t at = 0;
@@ -297,7 +297,7 @@ bool Gmbus::read(uint8_t address, ByteView out, uint32_t index_cycle) {
 }
 
 bool Gmbus::write(uint8_t address, ConstByteView data) {
-  if (data.size() > kGmbusMaxBytes) return false;
+  if (data.size() > kGmbusMaxBytes) [[unlikely]] return false;
   uint32_t len = static_cast<uint32_t>(data.size()), at = 0;
   uint32_t v = 0;
   for (uint32_t i = 0; i < 4 && len; ++i, --len) v |= uint32_t{data[at++]} << (8 * i);
@@ -396,14 +396,14 @@ class Engine::Source final : public IDpSource {
 
 bool Engine::enable_well(uint64_t ctl, uint32_t idx, bool fuses, bool fixed_delay) {
   const uint32_t pg = pg_of_well(idx);
-  if (fuses && pg == 1 && !wait_for(r_, clock_, kFuseStatus, fuse_pg_dist(0), fuse_pg_dist(0), kFuseTimeoutUs)) return fail("PG0's fuses were not distributed");
+  if (fuses && pg == 1 && !wait_for(r_, clock_, kFuseStatus, fuse_pg_dist(0), fuse_pg_dist(0), kFuseTimeoutUs)) [[unlikely]] return fail("PG0's fuses were not distributed");
   rmw(r_, ctl, 0, pw_request(idx));
   if (fixed_delay) {
     delay_us(clock_, kAuxWellFixedDelayUs);
-  } else if (!wait_for(r_, clock_, ctl, pw_state(idx), pw_state(idx), kWellTimeoutUs)) {
+  } else if (!wait_for(r_, clock_, ctl, pw_state(idx), pw_state(idx), kWellTimeoutUs)) [[unlikely]] {
     return fail("a power well did not turn on");
   }
-  if (fuses && !wait_for(r_, clock_, kFuseStatus, fuse_pg_dist(pg), fuse_pg_dist(pg), kFuseTimeoutUs)) return fail("a power well's fuses were not distributed");
+  if (fuses && !wait_for(r_, clock_, kFuseStatus, fuse_pg_dist(pg), fuse_pg_dist(pg), kFuseTimeoutUs)) [[unlikely]] return fail("a power well's fuses were not distributed");
   return true;
 }
 
@@ -413,20 +413,20 @@ bool Engine::init() {
   // icl_display_core_init
   r_.write32(kDcStateEn, 0);
   rmw(r_, kNdeRstwrnOpt, kResetPchHandshakeEnable, kResetPchHandshakeEnable);     // (DG2 has a "PCH": not PCH_NOP)
-  if (!enable_well(kPwrWellCtl2, kPwIdx1, true, false)) return false;
+  if (!enable_well(kPwrWellCtl2, kPwIdx1, true, false)) [[unlikely]] return false;
   if (!set_cdclk(kCdclk[0].khz)) return false;                                       // bxt_cdclk_init_hw: the lowest
   for (uint32_t s = 0; s < 4; ++s) rmw(r_, kDbufCtlS[s], kDbufTrackerMask, kDbufTracker8);   // gen12_dbuf_slices_config
   for (uint32_t s = 0; s < 2; ++s) {                                                 // gen9_dbuf_enable, with pipe A's slices S1 and S2
     rmw(r_, kDbufCtlS[s], 0, kDbufPowerRequest);
     delay_us(clock_, kDbufSettleUs);
-    if (!(r_.read32(kDbufCtlS[s]) & kDbufPowerState)) return fail("a DBUF slice did not power up");
+    if (!(r_.read32(kDbufCtlS[s]) & kDbufPowerState)) [[unlikely]] return fail("a DBUF slice did not power up");
   }
   for (uint64_t abox : kMbusAboxCtl) rmw(r_, abox, kAboxCreditMask, kAboxCredits);  // icl_mbus_init
   uncalibrated_ = phy_.wait_for_calibration();
   rmw(r_, kChickenDcpr2, 0, kDcpr2Wa14011508470);
   r_.write32(kDisplayErrFatalMask, 0xFFFFFFFFu);
   // pipe A's well and PG2 (the tree of Xe_LPD: PGA and PG2 both under PG1)
-  if (!enable_well(kPwrWellCtl2, kPwIdxA, true, false)) return false;
+  if (!enable_well(kPwrWellCtl2, kPwIdxA, true, false)) [[unlikely]] return false;
   return enable_well(kPwrWellCtl2, kPwIdx2, true, false);
 }
 
@@ -437,20 +437,20 @@ void Engine::disable_ddi_power(const PortInfo& port) { disable_well(kPwrWellCtlD
 
 bool Engine::set_cdclk(uint32_t khz) {
   const uint16_t waveform = cdclk_waveform(khz);
-  if (!waveform) return fail("not a CDCLK of DG2's table");
+  if (!waveform) [[unlikely]] return fail("not a CDCLK of DG2's table");
   // _bxt_set_cdclk, display version 11+ without crawl: wa_15010685871 (squash off while the PLL changes), the PLL to the one VCO, the waveform, CDCLK_CTL
   const uint32_t pll = r_.read32(kDePllEnable);
   const bool running = (pll & kDePllEnableBit) && (pll & kDePllLock);
   if (running && (pll & kDePllRatioMask) != kCdclkRatio) {
     r_.write32(kCdclkSquashCtl, 0);
     rmw(r_, kDePllEnable, kDePllEnableBit, 0);
-    if (!wait_for(r_, clock_, kDePllEnable, kDePllLock, 0, kCdclkLockTimeoutUs)) return fail("the CDCLK PLL did not unlock");
+    if (!wait_for(r_, clock_, kDePllEnable, kDePllLock, 0, kCdclkLockTimeoutUs)) [[unlikely]] return fail("the CDCLK PLL did not unlock");
   }
   if (!running || (pll & kDePllRatioMask) != kCdclkRatio) {
     if (running) r_.write32(kCdclkSquashCtl, 0);
     r_.write32(kDePllEnable, kCdclkRatio);
     r_.write32(kDePllEnable, kCdclkRatio | kDePllEnableBit);
-    if (!wait_for(r_, clock_, kDePllEnable, kDePllLock, kDePllLock, kCdclkLockTimeoutUs)) return fail("the CDCLK PLL did not lock");
+    if (!wait_for(r_, clock_, kDePllEnable, kDePllLock, kDePllLock, kCdclkLockTimeoutUs)) [[unlikely]] return fail("the CDCLK PLL did not lock");
   }
   r_.write32(kCdclkSquashCtl, kSquashEnable | kSquashWindow15 | waveform);
   // cd2x divider 1 for every entry (vco * popcount(waveform) / (cdclk * 16) is 2), no pipe to sync to, the decimal frequency
@@ -516,17 +516,17 @@ void Engine::teardown(const PortInfo& port, Output output, bool pll, bool ddi_po
 }
 
 Stage Engine::enable(const ModeRequest& q) {
-  if (lit_ || !q.port || !q.port->drivable) return Stage::Unsupported;
+  if (lit_ || !q.port || !q.port->drivable) [[unlikely]] return Stage::Unsupported;
   const PortInfo& port = *q.port;
   const CrtcMode& m = q.mode;
   const bool dp = q.output == Output::DisplayPort;
   if (m.interlaced || m.double_scan || m.h_display == 0 || m.v_display == 0 || m.h_total <= m.h_display || m.v_total <= m.v_display ||
-      q.surface == 0 || q.surface >= (uint64_t{1} << 32) || (q.surface & 0xFFF) || q.stride_bytes % 64 || q.stride_bytes < uint32_t{m.h_display} * 4)
+      q.surface == 0 || q.surface >= (uint64_t{1} << 32) || (q.surface & 0xFFF) || q.stride_bytes % 64 || q.stride_bytes < uint32_t{m.h_display} * 4) [[unlikely]]
     return Stage::Unsupported;
   const MpllbState* pll = dp ? find_dp_mpllb(q.link_khz) : find_hdmi_mpllb(m.pixel_clock_khz);    // (8 bpc: the TMDS clock is the pixel clock)
-  if (!pll || (dp && (!q.aux || (q.lanes != 1 && q.lanes != 2 && q.lanes != 4)))) return Stage::Unsupported;
+  if (!pll || (dp && (!q.aux || (q.lanes != 1 && q.lanes != 2 && q.lanes != 4)))) [[unlikely]] return Stage::Unsupported;
   const uint32_t cdclk = cdclk_for(m.pixel_clock_khz);
-  if (!cdclk) return Stage::Unsupported;
+  if (!cdclk) [[unlikely]] return Stage::Unsupported;
   if (cdclk > cdclk_ && !set_cdclk(cdclk)) return Stage::Cdclk;
 
   // pre-enable (tgl_ddi_pre_enable_dp / intel_ddi_pre_enable_hdmi): the port PLL, the DDI's IO power, the transcoder's clock

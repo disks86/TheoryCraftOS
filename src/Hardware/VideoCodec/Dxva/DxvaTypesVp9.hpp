@@ -117,7 +117,7 @@ static_assert(offsetof(SliceVpxShort, SliceBytesInBuffer) == 4 && offsetof(Slice
 template <class T>
 [[nodiscard]] bool read_vp9_struct(ConstByteView buffer, uint64_t offset, T* out) {
   ConstByteView source;
-  if (!buffer.try_subview(offset, sizeof(T), &source)) return false;
+  if (!buffer.try_subview(offset, sizeof(T), &source)) [[unlikely]] return false;
   return ByteView(reinterpret_cast<uint8_t*>(out), sizeof(T)).copy_from(source);   // (the one cast: a packed integer structure seen as its bytes)
 }
 

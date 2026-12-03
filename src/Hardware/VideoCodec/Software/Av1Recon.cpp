@@ -450,7 +450,7 @@ ArrayView<uint8_t> ctx_view(uint8_t (&ctx)[32], int start) { return ArrayView<ui
 // The row of samples at (x, y) of the plane, n long.
 ArrayView<Pixel> pixel_row(PixelView v, int x, int y, int n) {
   const int64_t index = v.origin + static_cast<int64_t>(y) * v.stride + x;
-  if (index < 0) bounds_violation("pixel_row", 0, v.plane.size());
+  if (index < 0) [[unlikely]] bounds_violation("pixel_row", 0, v.plane.size());
   return v.plane.subview(static_cast<uint64_t>(index), static_cast<uint64_t>(n));
 }
 
@@ -494,18 +494,18 @@ bool read_coef_tree(TaskContext& t, BlockSize bs, const Av1Block& b, int ytx, in
     const TxfmInfo& sub_t_dim = k_txfm_dimensions[sub];
     const int txsw = sub_t_dim.w, txsh = sub_t_dim.h;
 
-    if (!read_coef_tree(t, bs, b, sub, depth + 1, tx_split, x_off * 2 + 0, y_off * 2 + 0, dst)) return false;
+    if (!read_coef_tree(t, bs, b, sub, depth + 1, tx_split, x_off * 2 + 0, y_off * 2 + 0, dst)) [[unlikely]] return false;
     t.bx += txsw;
     if (txw >= txh && t.bx < f.bw)
-      if (!read_coef_tree(t, bs, b, sub, depth + 1, tx_split, x_off * 2 + 1, y_off * 2 + 0, dst.offset(4 * txsw, 0))) return false;
+      if (!read_coef_tree(t, bs, b, sub, depth + 1, tx_split, x_off * 2 + 1, y_off * 2 + 0, dst.offset(4 * txsw, 0))) [[unlikely]] return false;
     t.bx -= txsw;
     t.by += txsh;
     if (txh >= txw && t.by < f.bh) {
       dst = dst.offset(0, 4 * txsh);
-      if (!read_coef_tree(t, bs, b, sub, depth + 1, tx_split, x_off * 2 + 0, y_off * 2 + 1, dst)) return false;
+      if (!read_coef_tree(t, bs, b, sub, depth + 1, tx_split, x_off * 2 + 0, y_off * 2 + 1, dst)) [[unlikely]] return false;
       t.bx += txsw;
       if (txw >= txh && t.bx < f.bw)
-        if (!read_coef_tree(t, bs, b, sub, depth + 1, tx_split, x_off * 2 + 1, y_off * 2 + 1, dst.offset(4 * txsw, 0))) return false;
+        if (!read_coef_tree(t, bs, b, sub, depth + 1, tx_split, x_off * 2 + 1, y_off * 2 + 1, dst.offset(4 * txsw, 0))) [[unlikely]] return false;
       t.bx -= txsw;
     }
     t.by -= txsh;
@@ -1140,7 +1140,7 @@ bool Core::recon_b_inter(TaskContext& t, BlockSize bs, const Av1Block& b) {
       for (y = init_y, t.by += init_y; y < imin(h4, init_y + 16); y += ytx.h, y_off++) {
         int x, x_off = !!init_x;
         for (x = init_x, t.bx += init_x; x < imin(w4, init_x + 16); x += ytx.w, x_off++) {
-          if (!read_coef_tree(t, bs, b, b.max_ytx, 0, tx_split, x_off, y_off, dst.offset(x * 4, y * 4))) return false;
+          if (!read_coef_tree(t, bs, b, b.max_ytx, 0, tx_split, x_off, y_off, dst.offset(x * 4, y * 4))) [[unlikely]] return false;
           t.bx += ytx.w;
         }
         t.bx -= x;

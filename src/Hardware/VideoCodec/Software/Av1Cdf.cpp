@@ -78,7 +78,7 @@ void cdf_load_default(CdfContext& dst, unsigned qcat) {
   const bool ok = out.subview(0, coef_words).copy_from(coef.subview(qcat * coef_words, coef_words)) &&
                   out.subview(m_start, joint).copy_from(mode.first(joint)) &&
                   out.subview(comp1_start).copy_from(mode.subview(comp));
-  if (!ok) bounds_violation("cdf_load_default", qcat, 4);  // cannot happen: the sizes are static_assert-ed
+  if (!ok) [[unlikely]] bounds_violation("cdf_load_default", qcat, 4);  // cannot happen: the sizes are static_assert-ed
 }
 
 void cdf_update(const FrameHeader& hdr, CdfContext& dst, const CdfContext& src) {

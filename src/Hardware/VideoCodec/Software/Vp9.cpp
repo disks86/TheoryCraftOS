@@ -97,7 +97,7 @@ bool Vp9Decoder::decode(ConstByteView packet, int64_t pts_us) {
         uint64_t sz = 0;
         for (int b = 0; b < mag; ++b) sz |= uint64_t{packet[pos++]} << (8 * b);
         sizes[i] = sz;
-        if (sz > packet.size() - index_size - total) return false;
+        if (sz > packet.size() - index_size - total) [[unlikely]] return false;
         total += sz;
       }
     }

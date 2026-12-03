@@ -343,7 +343,7 @@ bool NuvotonNct668x::set_pwm_duty(uint32_t channel, uint8_t duty) {
   switch (customer_->pwm) {
     case Nct668xPwmControl::ReadOnly: return false;
     case Nct668xPwmControl::Request:
-      if (!write_duty(output, duty)) return false;
+      if (!write_duty(output, duty)) [[unlikely]] return false;
       ArrayView<bool>{manual_}[output] = true;
       return true;
     case Nct668xPwmControl::MsiModeBits:

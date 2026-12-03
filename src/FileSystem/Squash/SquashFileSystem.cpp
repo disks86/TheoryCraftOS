@@ -59,7 +59,7 @@ class SquashFileSystem::MetaReader {
   Status read(ByteView out) {
     uint64_t done = 0;
     while (done < out.size()) {
-      if (const Status s = ensure(); s != Status::Ok) return s;
+      if (const Status s = ensure(); s != Status::Ok) [[unlikely]] return s;
       const uint64_t available = buffer_.size() - offset_, want = out.size() - done, n = available < want ? available : want;
       out.subview(done, n).copy_from(buffer_.view().subview(offset_, n));
       offset_ += static_cast<uint32_t>(n);
@@ -69,7 +69,7 @@ class SquashFileSystem::MetaReader {
   }
   Status skip(uint64_t count) {
     while (count) {
-      if (const Status s = ensure(); s != Status::Ok) return s;
+      if (const Status s = ensure(); s != Status::Ok) [[unlikely]] return s;
       const uint64_t available = buffer_.size() - offset_, n = available < count ? available : count;
       offset_ += static_cast<uint32_t>(n);
       count -= n;
@@ -83,22 +83,22 @@ class SquashFileSystem::MetaReader {
   // A block is loaded and has bytes left at offset_.
   Status ensure() {
     if (!loaded_) {
-      if (const Status s = load(); s != Status::Ok) return s;
-      if (offset_ > buffer_.size()) return Status::Corrupt;
+      if (const Status s = load(); s != Status::Ok) [[unlikely]] return s;
+      if (offset_ > buffer_.size()) [[unlikely]] return Status::Corrupt;
     }
     while (offset_ == buffer_.size()) {
-      if (disk_size_ > ~uint64_t{0} - block_) return Status::Corrupt;
+      if (disk_size_ > ~uint64_t{0} - block_) [[unlikely]] return Status::Corrupt;
       block_ += disk_size_;
       offset_ = 0;
-      if (const Status s = load(); s != Status::Ok) return s;
+      if (const Status s = load(); s != Status::Ok) [[unlikely]] return s;
     }
     return Status::Ok;
   }
   Status load() {
-    if (block_ > ~uint64_t{0} - table_) return Status::Corrupt;
+    if (block_ > ~uint64_t{0} - table_) [[unlikely]] return Status::Corrupt;
     const Status s = fs_.metadata_block(table_ + block_, &buffer_, &disk_size_);
-    if (s != Status::Ok) return s;
-    if (buffer_.size() == 0) return Status::Corrupt;
+    if (s != Status::Ok) [[unlikely]] return s;
+    if (buffer_.size() == 0) [[unlikely]] return Status::Corrupt;
     loaded_ = true;
     return Status::Ok;
   }
@@ -124,12 +124,12 @@ class SquashFileSystem::File final : public IFile {
     for (uint64_t left = inode_.block_count; left;) {
       const uint64_t words = left < sizeof(chunk) / 4 ? left : sizeof(chunk) / 4;
       const ByteView bytes = ByteView(chunk).first(words * 4);
-      if (const Status s = reader.read(bytes); s != Status::Ok) return s;
+      if (const Status s = reader.read(bytes); s != Status::Ok) [[unlikely]] return s;
       for (uint64_t i = 0; i < words; ++i) {
         const uint32_t word = le32_at(bytes, i * 4), disk = word & kDataSizeMask;
-        if (disk > fs_.block_size_ || (word != 0 && disk == 0)) return Status::Corrupt;
-        if (position > fs_.bytes_used_ || disk > fs_.bytes_used_ - position) return Status::Corrupt;
-        if (!sizes_.push_back(word) || !positions_.push_back(position)) return Status::OutOfMemory;
+        if (disk > fs_.block_size_ || (word != 0 && disk == 0)) [[unlikely]] return Status::Corrupt;
+        if (position > fs_.bytes_used_ || disk > fs_.bytes_used_ - position) [[unlikely]] return Status::Corrupt;
+        if (!sizes_.push_back(word) || !positions_.push_back(position)) [[unlikely]] return Status::OutOfMemory;
         position += disk;
       }
       left -= words;
@@ -158,12 +158,12 @@ class SquashFileSystem::File final : public IFile {
         // The tail, in a fragment block.
         Fragment fragment;
         s = fs_.fragment(inode_.fragment, &fragment);
-        if (s != Status::Ok) return s;
+        if (s != Status::Ok) [[unlikely]] return s;
         const uint64_t tail = total - inode_.block_count * bs;
         n = tail - within < want - done ? tail - within : want - done;
         s = fs_.read_data_block(fragment.start, fragment.size, static_cast<uint32_t>(inode_.fragment_offset + tail), inode_.fragment_offset + within, buffer.subview(done, n));
       }
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       done += n;
       *transferred = done;
     }
@@ -188,7 +188,7 @@ class SquashFileSystem::Directory final : public IDirectory {
   Status next(DirectoryEntry* entry) override {
     if (!reader_) {
       reader_ = UniquePointer<MetaReader>::make(fs_.allocator_, fs_, fs_.directory_table_, inode_.listing_block, inode_.listing_offset);
-      if (!reader_) return Status::OutOfMemory;
+      if (!reader_) [[unlikely]] return Status::OutOfMemory;
       left_ = inode_.listing_size;
       run_ = 0;
     }
@@ -199,18 +199,18 @@ class SquashFileSystem::Directory final : public IDirectory {
       left_ -= 12;
       const ConstByteView h(header);
       const uint32_t count = le32_at(h, 0);
-      if (count >= kMaxDirectoryRun) return Status::Corrupt;
+      if (count >= kMaxDirectoryRun) [[unlikely]] return Status::Corrupt;
       run_ = count + 1;
       start_ = le32_at(h, 4);
       base_ = le32_at(h, 8);
     }
     uint8_t raw[8];
-    if (left_ < 8) return Status::Corrupt;
+    if (left_ < 8) [[unlikely]] return Status::Corrupt;
     if (const Status s = reader_->read(ByteView(raw)); s != Status::Ok) return s;
     const ConstByteView e(raw);
     const uint16_t offset = le16_at(e, 0);
     const uint32_t name_size = uint32_t(le16_at(e, 6)) + 1;
-    if (offset >= kMetadataSize || name_size > kMaxNameLength || left_ - 8 < name_size) return Status::Corrupt;
+    if (offset >= kMetadataSize || name_size > kMaxNameLength || left_ - 8 < name_size) [[unlikely]] return Status::Corrupt;
     char name[kMaxNameLength + 1];
     if (const Status s = reader_->read(char_bytes(name, name_size)); s != Status::Ok) return s;
     left_ -= 8 + name_size;
@@ -234,33 +234,33 @@ SquashFileSystem::SquashFileSystem(allocators::IAllocator& allocator, UniquePoin
     : allocator_(allocator), source_(util::move(source)), offset_(offset), fragments_(allocator), meta_cache_(allocator), data_cache_(allocator) {}
 
 bool SquashFileSystem::looks_like_squash(ConstByteView head) {
-  if (head.size() < kSuperblockSize) return false;
+  if (head.size() < kSuperblockSize) [[unlikely]] return false;
   return le32_at(head, sb::kMagicAt) == kMagic && le16_at(head, sb::kVersionMajor) == 4;
 }
 
 Status SquashFileSystem::mount(allocators::IAllocator& allocator, UniquePointer<IFile> source, uint64_t offset, UniquePointer<SquashFileSystem>* result) {
-  if (!source) return Status::InvalidArgument;
+  if (!source) [[unlikely]] return Status::InvalidArgument;
   UniquePointer<SquashFileSystem> fs = UniquePointer<SquashFileSystem>::make(allocator, allocator, util::move(source), offset);
-  if (!fs) return Status::OutOfMemory;
-  if (const Status s = fs->load(); s != Status::Ok) return s;
+  if (!fs) [[unlikely]] return Status::OutOfMemory;
+  if (const Status s = fs->load(); s != Status::Ok) [[unlikely]] return s;
   *result = util::move(fs);
   return Status::Ok;
 }
 
 Status SquashFileSystem::load() {
   const uint64_t file_size = source_->size();
-  if (offset_ > file_size || file_size - offset_ < kSuperblockSize) return Status::Corrupt;
+  if (offset_ > file_size || file_size - offset_ < kSuperblockSize) [[unlikely]] return Status::Corrupt;
   bytes_used_ = kSuperblockSize;      // (for read_raw of the superblock itself)
   uint8_t raw[kSuperblockSize];
-  if (const Status s = read_raw(0, ByteView(raw)); s != Status::Ok) return s;
+  if (const Status s = read_raw(0, ByteView(raw)); s != Status::Ok) [[unlikely]] return s;
   const ConstByteView h(raw);
-  if (le32_at(h, sb::kMagicAt) != kMagic) return Status::Corrupt;
-  if (le16_at(h, sb::kVersionMajor) != 4 || le16_at(h, sb::kVersionMinor) != 0) return Status::Unsupported;
+  if (le32_at(h, sb::kMagicAt) != kMagic) [[unlikely]] return Status::Corrupt;
+  if (le16_at(h, sb::kVersionMajor) != 4 || le16_at(h, sb::kVersionMinor) != 0) [[unlikely]] return Status::Unsupported;
   block_size_ = le32_at(h, sb::kBlockSize);
   const uint16_t block_log = le16_at(h, sb::kBlockLog);
-  if (block_size_ < kMinBlockSize || block_size_ > kMaxBlockSize || block_log >= 32 || (1u << block_log) != block_size_) return Status::Corrupt;
+  if (block_size_ < kMinBlockSize || block_size_ > kMaxBlockSize || block_log >= 32 || (1u << block_log) != block_size_) [[unlikely]] return Status::Corrupt;
   const uint16_t compression = le16_at(h, sb::kCompression);
-  if (compression < 1 || compression > 6) return Status::Unsupported;
+  if (compression < 1 || compression > 6) [[unlikely]] return Status::Unsupported;
   compression_ = static_cast<Compression>(compression);
   inode_count_ = le32_at(h, sb::kInodeCount);
   fragment_count_ = le32_at(h, sb::kFragmentCount);
@@ -268,43 +268,43 @@ Status SquashFileSystem::load() {
   flags_ = le16_at(h, sb::kFlags);
   root_ref_ = le64_at(h, sb::kRootInode);
   const uint64_t bytes_used = le64_at(h, sb::kBytesUsed);
-  if (bytes_used < kSuperblockSize || bytes_used > file_size - offset_) return Status::Corrupt;
+  if (bytes_used < kSuperblockSize || bytes_used > file_size - offset_) [[unlikely]] return Status::Corrupt;
   bytes_used_ = bytes_used;
   inode_table_ = le64_at(h, sb::kInodeTable);
   directory_table_ = le64_at(h, sb::kDirectoryTable);
   const uint64_t fragment_table = le64_at(h, sb::kFragmentTable);
-  if (inode_table_ < kSuperblockSize || inode_table_ >= directory_table_ || directory_table_ >= bytes_used_) return Status::Corrupt;
-  if ((root_ref_ & 0xFFFF) >= kMetadataSize) return Status::Corrupt;
+  if (inode_table_ < kSuperblockSize || inode_table_ >= directory_table_ || directory_table_ >= bytes_used_) [[unlikely]] return Status::Corrupt;
+  if ((root_ref_ & 0xFFFF) >= kMetadataSize) [[unlikely]] return Status::Corrupt;
 
   // The caches.
   for (uint32_t i = 0; i < kMetaCacheEntries + kDataCacheEntries; ++i) {
     UniquePointer<CacheEntry> entry = UniquePointer<CacheEntry>::make(allocator_, allocator_);
-    if (!entry) return Status::OutOfMemory;
-    if (!(i < kMetaCacheEntries ? meta_cache_ : data_cache_).push_back(util::move(entry))) return Status::OutOfMemory;
+    if (!entry) [[unlikely]] return Status::OutOfMemory;
+    if (!(i < kMetaCacheEntries ? meta_cache_ : data_cache_).push_back(util::move(entry))) [[unlikely]] return Status::OutOfMemory;
   }
 
   // The fragment table: an array of pointers to metadata blocks of 16-byte entries.
   if (fragment_count_ != 0 && !(flags_ & flag::kNoFragments)) {
-    if (fragment_count_ > (1u << 24)) return Status::Corrupt;
+    if (fragment_count_ > (1u << 24)) [[unlikely]] return Status::Corrupt;
     const uint64_t blocks = (uint64_t(fragment_count_) + kFragmentsPerBlock - 1) / kFragmentsPerBlock;
-    if (fragment_table > bytes_used_ || blocks * 8 > bytes_used_ - fragment_table) return Status::Corrupt;
+    if (fragment_table > bytes_used_ || blocks * 8 > bytes_used_ - fragment_table) [[unlikely]] return Status::Corrupt;
     ByteBuffer pointers(allocator_), block(allocator_);
-    if (!pointers.put_zeros(blocks * 8)) return Status::OutOfMemory;
-    if (const Status s = read_raw(fragment_table, pointers.writable_view()); s != Status::Ok) return s;
-    if (!fragments_.reserve(fragment_count_)) return Status::OutOfMemory;
+    if (!pointers.put_zeros(blocks * 8)) [[unlikely]] return Status::OutOfMemory;
+    if (const Status s = read_raw(fragment_table, pointers.writable_view()); s != Status::Ok) [[unlikely]] return s;
+    if (!fragments_.reserve(fragment_count_)) [[unlikely]] return Status::OutOfMemory;
     uint64_t left = fragment_count_;
     for (uint64_t b = 0; b < blocks; ++b) {
       uint32_t disk = 0;
-      if (const Status s = metadata_block(le64_at(pointers.view(), b * 8), &block, &disk); s != Status::Ok) return s;
+      if (const Status s = metadata_block(le64_at(pointers.view(), b * 8), &block, &disk); s != Status::Ok) [[unlikely]] return s;
       const uint64_t here = left < kFragmentsPerBlock ? left : kFragmentsPerBlock;
-      if (block.size() < here * kFragmentEntrySize) return Status::Corrupt;
+      if (block.size() < here * kFragmentEntrySize) [[unlikely]] return Status::Corrupt;
       for (uint64_t i = 0; i < here; ++i) {
         Fragment fragment;
         fragment.start = le64_at(block.view(), i * kFragmentEntrySize);
         fragment.size = le32_at(block.view(), i * kFragmentEntrySize + 8);
         const uint32_t disk_bytes = fragment.size & kDataSizeMask;
-        if (disk_bytes == 0 || disk_bytes > block_size_ || fragment.start > bytes_used_ || disk_bytes > bytes_used_ - fragment.start) return Status::Corrupt;
-        if (!fragments_.push_back(fragment)) return Status::OutOfMemory;
+        if (disk_bytes == 0 || disk_bytes > block_size_ || fragment.start > bytes_used_ || disk_bytes > bytes_used_ - fragment.start) [[unlikely]] return Status::Corrupt;
+        if (!fragments_.push_back(fragment)) [[unlikely]] return Status::OutOfMemory;
       }
       left -= here;
     }
@@ -313,8 +313,8 @@ Status SquashFileSystem::load() {
   }
 
   Inode root;
-  if (const Status s = read_inode(root_ref_, &root); s != Status::Ok) return s;
-  if (root.kind != Kind::Directory) return Status::Corrupt;
+  if (const Status s = read_inode(root_ref_, &root); s != Status::Ok) [[unlikely]] return s;
+  if (root.kind != Kind::Directory) [[unlikely]] return Status::Corrupt;
   return Status::Ok;
 }
 
@@ -328,13 +328,13 @@ FileSystemInfo SquashFileSystem::info() const {
 }
 
 Status SquashFileSystem::read_raw(uint64_t position, ByteView out) const {
-  if (position > bytes_used_ || out.size() > bytes_used_ - position) return Status::Corrupt;
+  if (position > bytes_used_ || out.size() > bytes_used_ - position) [[unlikely]] return Status::Corrupt;
   uint64_t done = 0;
   while (done < out.size()) {
     uint64_t got = 0;
     const Status s = source_->read(offset_ + position + done, out.subview(done), &got);
-    if (s != Status::Ok) return s;
-    if (got == 0) return Status::IoError;
+    if (s != Status::Ok) [[unlikely]] return s;
+    if (got == 0) [[unlikely]] return Status::IoError;
     done += got;
   }
   return Status::Ok;
@@ -361,23 +361,23 @@ Status SquashFileSystem::metadata_block(uint64_t position, ByteBuffer* out, uint
       if (entry->position != position) continue;
       entry->stamp = ++clock_;
       out->clear();
-      if (!out->append(entry->data.view())) return Status::OutOfMemory;
+      if (!out->append(entry->data.view())) [[unlikely]] return Status::OutOfMemory;
       *disk_size = entry->disk_size;
       return Status::Ok;
     }
   }
   uint8_t header[2];
-  if (const Status s = read_raw(position, ByteView(header)); s != Status::Ok) return s;
+  if (const Status s = read_raw(position, ByteView(header)); s != Status::Ok) [[unlikely]] return s;
   const uint16_t word = le16_at(ConstByteView(header), 0);
   const uint32_t size = word & ~kMetadataUncompressed;
-  if (size == 0 || size > kMetadataSize) return Status::Corrupt;
+  if (size == 0 || size > kMetadataSize) [[unlikely]] return Status::Corrupt;
   ByteBuffer raw(allocator_);
-  if (!raw.put_zeros(size)) return Status::OutOfMemory;
-  if (const Status s = read_raw(position + 2, raw.writable_view()); s != Status::Ok) return s;
+  if (!raw.put_zeros(size)) [[unlikely]] return Status::OutOfMemory;
+  if (const Status s = read_raw(position + 2, raw.writable_view()); s != Status::Ok) [[unlikely]] return s;
   if (word & kMetadataUncompressed) {
     out->clear();
-    if (!out->append(raw.view())) return Status::OutOfMemory;
-  } else if (const Status s = decompress(raw.view(), out, kMetadataSize); s != Status::Ok) {
+    if (!out->append(raw.view())) [[unlikely]] return Status::OutOfMemory;
+  } else if (const Status s = decompress(raw.view(), out, kMetadataSize); s != Status::Ok) [[unlikely]] {
     return s;
   }
   *disk_size = 2 + size;
@@ -400,32 +400,32 @@ Status SquashFileSystem::metadata_block(uint64_t position, ByteBuffer* out, uint
 }
 
 Status SquashFileSystem::read_data_block(uint64_t position, uint32_t size_word, uint32_t expected, uint64_t offset, ByteView out) {
-  if (offset > expected || out.size() > expected - offset) return Status::Corrupt;
+  if (offset > expected || out.size() > expected - offset) [[unlikely]] return Status::Corrupt;
   if (size_word == 0) {      // a hole
     out.fill(0);
     return Status::Ok;
   }
   const uint32_t disk = size_word & kDataSizeMask;
-  if (disk == 0 || disk > block_size_) return Status::Corrupt;
+  if (disk == 0 || disk > block_size_) [[unlikely]] return Status::Corrupt;
   {
     kernel::ScopedMutex lock(cache_mutex_);
     for (UniquePointer<CacheEntry>& entry : data_cache_.view()) {
       if (entry->position != position) continue;
-      if (entry->data.size() < expected) return Status::Corrupt;
+      if (entry->data.size() < expected) [[unlikely]] return Status::Corrupt;
       entry->stamp = ++clock_;
       out.copy_from(entry->data.view().subview(offset, out.size()));
       return Status::Ok;
     }
   }
   ByteBuffer raw(allocator_), data(allocator_);
-  if (!raw.put_zeros(disk)) return Status::OutOfMemory;
-  if (const Status s = read_raw(position, raw.writable_view()); s != Status::Ok) return s;
+  if (!raw.put_zeros(disk)) [[unlikely]] return Status::OutOfMemory;
+  if (const Status s = read_raw(position, raw.writable_view()); s != Status::Ok) [[unlikely]] return s;
   ByteBuffer* block = &raw;
   if (!(size_word & kDataUncompressed)) {
-    if (const Status s = decompress(raw.view(), &data, block_size_); s != Status::Ok) return s;
+    if (const Status s = decompress(raw.view(), &data, block_size_); s != Status::Ok) [[unlikely]] return s;
     block = &data;
   }
-  if (block->size() < expected) return Status::Corrupt;
+  if (block->size() < expected) [[unlikely]] return Status::Corrupt;
   out.copy_from(block->view().subview(offset, out.size()));
   kernel::ScopedMutex lock(cache_mutex_);
   CacheEntry* oldest = nullptr;
@@ -445,17 +445,17 @@ Status SquashFileSystem::read_data_block(uint64_t position, uint32_t size_word, 
 }
 
 Status SquashFileSystem::fragment(uint32_t index, Fragment* out) const {
-  if (index >= fragments_.count()) return Status::Corrupt;
+  if (index >= fragments_.count()) [[unlikely]] return Status::Corrupt;
   *out = fragments_.view()[index];
   return Status::Ok;
 }
 
 Status SquashFileSystem::read_inode(uint64_t ref, Inode* inode) {
   const uint32_t offset = static_cast<uint32_t>(ref & 0xFFFF);
-  if (offset >= kMetadataSize) return Status::Corrupt;
+  if (offset >= kMetadataSize) [[unlikely]] return Status::Corrupt;
   MetaReader reader(*this, inode_table_, ref >> 16, offset);
   uint8_t header[16];
-  if (const Status s = reader.read(ByteView(header)); s != Status::Ok) return s;
+  if (const Status s = reader.read(ByteView(header)); s != Status::Ok) [[unlikely]] return s;
   const ConstByteView h(header);
   *inode = Inode();
   inode->ref = ref;
@@ -507,7 +507,7 @@ Status SquashFileSystem::read_inode(uint64_t ref, Inode* inode) {
       inode->kind = Kind::Symlink;
       inode->links = le32_at(b, 0);
       inode->target_size = le32_at(b, 4);
-      if (inode->target_size == 0 || inode->target_size > kMaxTarget) return Status::Corrupt;
+      if (inode->target_size == 0 || inode->target_size > kMaxTarget) [[unlikely]] return Status::Corrupt;
       break;
     case InodeType::BlockDevice:
     case InodeType::CharDevice:
@@ -535,13 +535,13 @@ Status SquashFileSystem::read_inode(uint64_t ref, Inode* inode) {
     const uint64_t bs = block_size_;
     const bool has_fragment = inode->fragment != kNoFragment;
     inode->block_count = has_fragment ? inode->size / bs : (inode->size + bs - 1) / bs;
-    if (inode->size > (uint64_t{1} << 48)) return Status::Corrupt;
+    if (inode->size > (uint64_t{1} << 48)) [[unlikely]] return Status::Corrupt;
     if (has_fragment) {
       const uint64_t tail = inode->size % bs;
-      if (tail == 0 || inode->fragment >= fragment_count_ || inode->fragment_offset > bs - tail) return Status::Corrupt;
+      if (tail == 0 || inode->fragment >= fragment_count_ || inode->fragment_offset > bs - tail) [[unlikely]] return Status::Corrupt;
     }
   }
-  if (inode->kind == Kind::Directory && inode->listing_offset >= kMetadataSize) return Status::Corrupt;
+  if (inode->kind == Kind::Directory && inode->listing_offset >= kMetadataSize) [[unlikely]] return Status::Corrupt;
   inode->list_block = reader.block();
   inode->list_offset = reader.offset();
   return Status::Ok;
@@ -550,7 +550,7 @@ Status SquashFileSystem::read_inode(uint64_t ref, Inode* inode) {
 Status SquashFileSystem::read_target(const Inode& link, String* target) {
   MetaReader reader(*this, inode_table_, link.list_block, link.list_offset);
   char text[kMaxTarget];
-  if (const Status s = reader.read(char_bytes(text, link.target_size)); s != Status::Ok) return s;
+  if (const Status s = reader.read(char_bytes(text, link.target_size)); s != Status::Ok) [[unlikely]] return s;
   return target->assign(StringView(text, link.target_size)) ? Status::Ok : Status::OutOfMemory;
 }
 
@@ -564,15 +564,15 @@ Status SquashFileSystem::lookup(const Inode& directory, StringView name, Inode* 
     left -= 12;
     const ConstByteView h(header);
     const uint32_t count = le32_at(h, 0) + 1, start = le32_at(h, 4);
-    if (count > kMaxDirectoryRun) return Status::Corrupt;
+    if (count > kMaxDirectoryRun) [[unlikely]] return Status::Corrupt;
     for (uint32_t i = 0; i < count; ++i) {
       uint8_t raw[8];
-      if (left < 8) return Status::Corrupt;
+      if (left < 8) [[unlikely]] return Status::Corrupt;
       if (const Status s = reader.read(ByteView(raw)); s != Status::Ok) return s;
       const ConstByteView e(raw);
       const uint16_t offset = le16_at(e, 0);
       const uint32_t name_size = uint32_t(le16_at(e, 6)) + 1;
-      if (offset >= kMetadataSize || name_size > kMaxNameLength || left - 8 < name_size) return Status::Corrupt;
+      if (offset >= kMetadataSize || name_size > kMaxNameLength || left - 8 < name_size) [[unlikely]] return Status::Corrupt;
       left -= 8 + name_size;
       if (name_size != name.size()) {
         if (const Status s = reader.skip(name_size); s != Status::Ok) return s;
@@ -621,7 +621,7 @@ Status SquashFileSystem::fill_entry(const Inode& inode, StringView name, StringV
       entry->is_symlink = true;
       entry->type = NodeType::File;
       String path(allocator_);
-      if (!path.assign(parent_path) || !path.push_back('/') || !path.append(name)) return Status::OutOfMemory;
+      if (!path.assign(parent_path) || !path.push_back('/') || !path.append(name)) [[unlikely]] return Status::OutOfMemory;
       Inode target;
       if (resolve(path.view(), true, &target) == Status::Ok) {
         entry->type = target.kind == Kind::Directory ? NodeType::Directory : NodeType::File;
@@ -649,10 +649,10 @@ Status SquashFileSystem::open_file(StringView path, OpenMode mode, UniquePointer
   Inode inode;
   const Status s = resolve(path, true, &inode);
   if (s != Status::Ok) return s == Status::NotFound && mode != OpenMode::Read && mode != OpenMode::ReadWrite ? Status::ReadOnly : s;
-  if (inode.kind == Kind::Directory) return Status::IsADirectory;
-  if (mode != OpenMode::Read) return Status::ReadOnly;
+  if (inode.kind == Kind::Directory) [[unlikely]] return Status::IsADirectory;
+  if (mode != OpenMode::Read) [[unlikely]] return Status::ReadOnly;
   UniquePointer<File> opened = UniquePointer<File>::make(allocator_, *this, inode);
-  if (!opened) return Status::OutOfMemory;
+  if (!opened) [[unlikely]] return Status::OutOfMemory;
   if (const Status l = opened->load(); l != Status::Ok) return l;
   *file = util::move(opened);
   return Status::Ok;
@@ -661,9 +661,9 @@ Status SquashFileSystem::open_file(StringView path, OpenMode mode, UniquePointer
 Status SquashFileSystem::open_directory(StringView path, UniquePointer<IDirectory>* directory) {
   Inode inode;
   if (const Status s = resolve(path, true, &inode); s != Status::Ok) return s;
-  if (inode.kind != Kind::Directory) return Status::NotADirectory;
+  if (inode.kind != Kind::Directory) [[unlikely]] return Status::NotADirectory;
   UniquePointer<Directory> opened = UniquePointer<Directory>::make(allocator_, *this, inode);
-  if (!opened || !opened->set_path(path)) return Status::OutOfMemory;
+  if (!opened || !opened->set_path(path)) [[unlikely]] return Status::OutOfMemory;
   *directory = util::move(opened);
   return Status::Ok;
 }
@@ -671,8 +671,8 @@ Status SquashFileSystem::open_directory(StringView path, UniquePointer<IDirector
 Status SquashFileSystem::read_symbolic_link(StringView path, String* target, bool* target_is_directory) {
   Inode inode;
   if (const Status s = resolve(path, false, &inode); s != Status::Ok) return s;
-  if (inode.kind != Kind::Symlink) return Status::InvalidArgument;
-  if (const Status s = read_target(inode, target); s != Status::Ok) return s;
+  if (inode.kind != Kind::Symlink) [[unlikely]] return Status::InvalidArgument;
+  if (const Status s = read_target(inode, target); s != Status::Ok) [[unlikely]] return s;
   Inode pointed;
   *target_is_directory = resolve(path, true, &pointed) == Status::Ok && pointed.kind == Kind::Directory;
   return Status::Ok;

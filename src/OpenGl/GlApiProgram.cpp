@@ -382,7 +382,7 @@ void GlApi::glGetVertexAttribPointerv(GLuint index, GLenum pname, UserPtr pointe
   write_values(pointer, &value, 1);
 }
 bool GlApi::vertex_attrib_get(uint32_t index, uint32_t pname, double* out, uint32_t* count) {
-  if (index >= webgl::kMaxAttribs) { error(GL_INVALID_VALUE); return false; }
+  if (index >= webgl::kMaxAttribs) [[unlikely]] { error(GL_INVALID_VALUE); return false; }
   const webgl::VertexAttrib& at = gl_.current_vao_ptr()->attribs[index];
   *count = 1;
   switch (pname) {

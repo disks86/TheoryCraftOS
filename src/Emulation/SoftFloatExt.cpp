@@ -151,11 +151,11 @@ Ext invalid(Env& env) {
 // Shared by add and subtract.
 Ext add_signed(const Ext& a, const Ext& b, bool negate_b, uint32_t precision, Env& env) {
   const Class ca = classify(a), cb = classify(b);
-  if (ca == Class::Unsupported || cb == Class::Unsupported) return invalid(env);
+  if (ca == Class::Unsupported || cb == Class::Unsupported) [[unlikely]] return invalid(env);
   if (is_nan_class(ca) || is_nan_class(cb)) return nan_result(a, ca, b, cb, env);
   const bool sb = b.sign() != negate_b;
   if (ca == Class::Infinity || cb == Class::Infinity) {
-    if (ca == Class::Infinity && cb == Class::Infinity && a.sign() != sb) return invalid(env);
+    if (ca == Class::Infinity && cb == Class::Infinity && a.sign() != sb) [[unlikely]] return invalid(env);
     note_denormal(a, b, env);
     return ca == Class::Infinity ? infinity(a.sign()) : infinity(sb);
   }
@@ -209,7 +209,7 @@ Class classify(const Ext& x) {
   const uint32_t e = x.exponent();
   if (e == 0x7FFF) {
     if (x.mant == kTop) return Class::Infinity;
-    if (!(x.mant & kTop)) return Class::Unsupported;
+    if (!(x.mant & kTop)) [[unlikely]] return Class::Unsupported;
     return (x.mant & 0x4000000000000000ull) ? Class::QuietNan : Class::SignalingNan;
   }
   if (e == 0) return x.mant == 0 ? Class::Zero : Class::Denormal;
@@ -393,11 +393,11 @@ Ext sub(const Ext& a, const Ext& b, uint32_t precision, Env& env) { return add_s
 
 Ext mul(const Ext& a, const Ext& b, uint32_t precision, Env& env) {
   const Class ca = classify(a), cb = classify(b);
-  if (ca == Class::Unsupported || cb == Class::Unsupported) return invalid(env);
+  if (ca == Class::Unsupported || cb == Class::Unsupported) [[unlikely]] return invalid(env);
   if (is_nan_class(ca) || is_nan_class(cb)) return nan_result(a, ca, b, cb, env);
   const bool sign = a.sign() != b.sign();
   if (ca == Class::Infinity || cb == Class::Infinity) {
-    if (ca == Class::Zero || cb == Class::Zero) return invalid(env);
+    if (ca == Class::Zero || cb == Class::Zero) [[unlikely]] return invalid(env);
     note_denormal(a, b, env);
     return infinity(sign);
   }
@@ -412,17 +412,17 @@ Ext mul(const Ext& a, const Ext& b, uint32_t precision, Env& env) {
 
 Ext div(const Ext& a, const Ext& b, uint32_t precision, Env& env) {
   const Class ca = classify(a), cb = classify(b);
-  if (ca == Class::Unsupported || cb == Class::Unsupported) return invalid(env);
+  if (ca == Class::Unsupported || cb == Class::Unsupported) [[unlikely]] return invalid(env);
   if (is_nan_class(ca) || is_nan_class(cb)) return nan_result(a, ca, b, cb, env);
   const bool sign = a.sign() != b.sign();
   if (ca == Class::Infinity) {
-    if (cb == Class::Infinity) return invalid(env);
+    if (cb == Class::Infinity) [[unlikely]] return invalid(env);
     note_denormal(a, b, env);
     return infinity(sign);
   }
   if (cb == Class::Infinity) { note_denormal(a, b, env); return zero(sign); }
   if (cb == Class::Zero) {
-    if (ca == Class::Zero) return invalid(env);
+    if (ca == Class::Zero) [[unlikely]] return invalid(env);
     env.flags |= kDivideByZero;
     return infinity(sign);
   }
@@ -439,10 +439,10 @@ Ext div(const Ext& a, const Ext& b, uint32_t precision, Env& env) {
 
 Ext sqrt(const Ext& a, uint32_t precision, Env& env) {
   const Class c = classify(a);
-  if (c == Class::Unsupported) return invalid(env);
+  if (c == Class::Unsupported) [[unlikely]] return invalid(env);
   if (is_nan_class(c)) return nan_result(a, c, a, c, env);
   if (c == Class::Zero) return a;
-  if (a.sign()) return invalid(env);
+  if (a.sign()) [[unlikely]] return invalid(env);
   if (c == Class::Infinity) return a;
   const Num x = finite_of(a, env);
   // value = mant * 2^(exp-63). Make exp - 63 even by using mant << 1 when it is odd: value = X * 2^(2k) with X = mant or mant<<1, k = (exp - 63 [- 1]) / 2.
@@ -471,7 +471,7 @@ Ext sqrt(const Ext& a, uint32_t precision, Env& env) {
 
 Ext round_to_integer(const Ext& a, Rounding mode, Env& env) {
   const Class c = classify(a);
-  if (c == Class::Unsupported) return invalid(env);
+  if (c == Class::Unsupported) [[unlikely]] return invalid(env);
   if (is_nan_class(c)) return nan_result(a, c, a, c, env);
   if (c == Class::Zero || c == Class::Infinity) return a;
   const Num n = finite_of(a, env);
@@ -508,15 +508,15 @@ Ext round_to_integer(const Ext& a, Rounding mode, Env& env) {
 
 Ext scale(const Ext& a, const Ext& b, Env& env) {
   const Class ca = classify(a), cb = classify(b);
-  if (ca == Class::Unsupported || cb == Class::Unsupported) return invalid(env);
+  if (ca == Class::Unsupported || cb == Class::Unsupported) [[unlikely]] return invalid(env);
   if (is_nan_class(ca) || is_nan_class(cb)) return nan_result(a, ca, b, cb, env);
   if (ca == Class::Infinity) {
-    if (cb == Class::Infinity && b.sign()) return invalid(env);
+    if (cb == Class::Infinity && b.sign()) [[unlikely]] return invalid(env);
     note_denormal(a, b, env);
     return a;
   }
   if (cb == Class::Infinity) {
-    if (!b.sign() && ca == Class::Zero) return invalid(env);
+    if (!b.sign() && ca == Class::Zero) [[unlikely]] return invalid(env);
     note_denormal(a, b, env);
     return b.sign() ? zero(a.sign()) : infinity(a.sign());
   }
@@ -537,9 +537,9 @@ Ext remainder(const Ext& a, const Ext& b, bool nearest, bool* complete, uint32_t
   *complete = true;
   *quotient_bits = 0;
   const Class ca = classify(a), cb = classify(b);
-  if (ca == Class::Unsupported || cb == Class::Unsupported) return invalid(env);
+  if (ca == Class::Unsupported || cb == Class::Unsupported) [[unlikely]] return invalid(env);
   if (is_nan_class(ca) || is_nan_class(cb)) return nan_result(a, ca, b, cb, env);
-  if (ca == Class::Infinity || cb == Class::Zero) return invalid(env);
+  if (ca == Class::Infinity || cb == Class::Zero) [[unlikely]] return invalid(env);
   note_denormal(a, b, env);
   if (cb == Class::Infinity || ca == Class::Zero) return canonical(a);
   const Num x = finite_of(a, env), y = finite_of(b, env);

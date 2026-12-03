@@ -55,7 +55,7 @@ class SyncObject {
       __atomic_store_n(&value_, value, __ATOMIC_RELEASE);
       return true;
     }
-    if (value_ >= limit_) return false;
+    if (value_ >= limit_) [[unlikely]] return false;
     __atomic_store_n(&value_, value_ + 1, __ATOMIC_RELEASE);
     return true;
   }

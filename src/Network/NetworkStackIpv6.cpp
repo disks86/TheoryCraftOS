@@ -52,7 +52,7 @@ hardware::MacAddress multicast_mac(const Ipv6Address& group) {
 template <class F>
 bool for_each_option(ConstByteView options, F fn) {
   while (!options.empty()) {
-    if (options.size() < 2) return false;
+    if (options.size() < 2) [[unlikely]] return false;
     const uint32_t length = uint32_t{options[1]} * 8;
     if (length == 0 || length > options.size()) return false;
     fn(options[0], options.subview(2, length - 2));
@@ -62,7 +62,7 @@ bool for_each_option(ConstByteView options, F fn) {
 }
 
 bool link_address_option(ConstByteView body, hardware::MacAddress* mac) {
-  if (body.size() < 6) return false;
+  if (body.size() < 6) [[unlikely]] return false;
   ByteReader in(body);
   *mac = hardware::MacAddress::read(in);
   return in.ok();
@@ -441,7 +441,7 @@ bool NetworkStack::send_ip6(const Ipv6Address& source, const Ipv6Address& destin
                             bool router_alert) {
   kernel::ScopedRecursiveMutex guard(ip_lock_);
   const uint32_t extension = router_alert ? 8 : 0;
-  if (payload.size() > kMaxIpv6Payload - extension) return false;
+  if (payload.size() > kMaxIpv6Payload - extension) [[unlikely]] return false;
   uint8_t storage[kMtu];
   ByteWriter out{ByteView(storage)};
   out.be32(0x60000000u | (uint32_t{outgoing_ecn_} << 20));  // version 6, traffic class 0 but for the ECN field, no flow label
@@ -460,7 +460,7 @@ bool NetworkStack::send_ip6(const Ipv6Address& source, const Ipv6Address& destin
     out.u8(0);
   }
   out.bytes(payload);
-  if (!out.ok()) return false;
+  if (!out.ok()) [[unlikely]] return false;
   const ByteView writable = ByteView(storage).first(out.position());
   const ConstByteView packet = writable;
 
@@ -469,7 +469,7 @@ bool NetworkStack::send_ip6(const Ipv6Address& source, const Ipv6Address& destin
   if (next_header == kProtocolTcp || next_header == kProtocolUdp) {
     const uint32_t start = kIpv6HeaderSize + extension;
     const uint16_t field = static_cast<uint16_t>(start + (next_header == kProtocolTcp ? 16 : 6));
-    if (packet.size() < field + 2u) return false;
+    if (packet.size() < field + 2u) [[unlikely]] return false;
     const uint16_t folded = static_cast<uint16_t>(~checksum_finish(pseudo_header_sum(source, destination, next_header, static_cast<uint32_t>(payload.size()))));
     writable[field] = static_cast<uint8_t>(folded >> 8);
     writable[field + 1] = static_cast<uint8_t>(folded);
@@ -513,7 +513,7 @@ bool NetworkStack::send_ip6(const Ipv6Address& source, const Ipv6Address& destin
 // ICMPv6 checksums cover the pseudo-header too; they are always computed here.
 bool NetworkStack::send_icmpv6(const Ipv6Address& source, const Ipv6Address& destination, ConstByteView message, uint8_t hop_limit, bool router_alert) {
   uint8_t storage[kMaxIpv6Payload];
-  if (message.size() < 4 || message.size() > sizeof(storage)) return false;
+  if (message.size() < 4 || message.size() > sizeof(storage)) [[unlikely]] return false;
   const ByteView m = ByteView(storage).first(message.size());
   m.copy_from(message);
   m[2] = m[3] = 0;

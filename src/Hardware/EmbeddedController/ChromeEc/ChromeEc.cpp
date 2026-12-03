@@ -345,7 +345,7 @@ Optional<EcTemperatureReading> ChromeEc::temperature(uint32_t sensor) {
   else if (sensor < kMaxTemperatureSensors && thermal_version_ >= 2) offset = memmap::kTempSensorB + (sensor - memmap::kTempSensorEntries);
   else return {};
   uint8_t raw = 0;
-  if (!read_memmap(offset, ByteView(&raw, 1))) return {};
+  if (!read_memmap(offset, ByteView(&raw, 1))) [[unlikely]] return {};
   EcTemperatureReading t;
   if (raw == memmap::kTempNotPresent) return t;
   t.present = true;
@@ -356,9 +356,9 @@ Optional<EcTemperatureReading> ChromeEc::temperature(uint32_t sensor) {
 }
 
 Optional<uint32_t> ChromeEc::fan_rpm(uint32_t fan) {
-  if (fan >= kMaxFans) return {};
+  if (fan >= kMaxFans) [[unlikely]] return {};
   uint8_t raw[2] = {};
-  if (!read_memmap(memmap::kFan + 2 * fan, ByteView(raw))) return {};
+  if (!read_memmap(memmap::kFan + 2 * fan, ByteView(raw))) [[unlikely]] return {};
   const uint16_t rpm = static_cast<uint16_t>(raw[0] | (raw[1] << 8));
   if (rpm == memmap::kFanNotPresent) return {};
   if (rpm == memmap::kFanStalled) return 0u;
@@ -369,7 +369,7 @@ Optional<EcBatteryInfo> ChromeEc::battery() {
   uint8_t version = 0;
   if (!read_memmap(memmap::kBatteryVersion, ByteView(&version, 1)) || version == 0) return {};
   uint8_t block[0x30] = {};   // 0x40..0x6F
-  if (!read_memmap(memmap::kBatteryVoltage, ByteView(block))) return {};
+  if (!read_memmap(memmap::kBatteryVoltage, ByteView(block))) [[unlikely]] return {};
   ByteReader r{ConstByteView(block)};
   EcBatteryInfo b;
   b.voltage_mv = r.le32();
@@ -383,7 +383,7 @@ Optional<EcBatteryInfo> ChromeEc::battery() {
   b.cycle_count = r.le32();
   copy_text(r.take(8), &b.manufacturer);
   copy_text(r.take(8), &b.model);
-  if (!r.ok()) return {};
+  if (!r.ok()) [[unlikely]] return {};
   b.ac_present = flags & memmap::kBatteryAcPresent;
   b.present = flags & memmap::kBatteryPresent;
   b.discharging = flags & memmap::kBatteryDischarging;
@@ -395,7 +395,7 @@ Optional<EcBatteryInfo> ChromeEc::battery() {
 Optional<uint8_t> ChromeEc::switches() {
   uint8_t version = 0, value = 0;
   if (!read_memmap(memmap::kSwitchesVersion, ByteView(&version, 1)) || version == 0) return {};
-  if (!read_memmap(memmap::kSwitches, ByteView(&value, 1))) return {};
+  if (!read_memmap(memmap::kSwitches, ByteView(&value, 1))) [[unlikely]] return {};
   return value;
 }
 

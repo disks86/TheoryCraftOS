@@ -194,7 +194,7 @@ bool tokenize(Script* script) {
     token.size = static_cast<uint32_t>(end - start);
     return script->tokens.push_back(token);
   };
-  if (text.size() > kMaxScriptBytes) return false;
+  if (text.size() > kMaxScriptBytes) [[unlikely]] return false;
   uint64_t i = 0;
   while (i < text.size()) {
     const char c = text[i];
@@ -205,7 +205,7 @@ bool tokenize(Script* script) {
       continue;
     }
     if (c == '\n') {
-      if (!push(TokenKind::Newline, i, i + 1)) return false;
+      if (!push(TokenKind::Newline, i, i + 1)) [[unlikely]] return false;
       ++i;
       if (!heredoc.empty()) {      // the body of a here-document: skipped up to its delimiter line
         while (i < text.size()) {
@@ -261,17 +261,17 @@ bool tokenize(Script* script) {
         }
         if (here) {
           for (char d : text.substr(word, j - word))
-            if (d != '\'' && d != '"' && d != '\\' && !heredoc.push_back(d)) return false;
+            if (d != '\'' && d != '"' && d != '\\' && !heredoc.push_back(d)) [[unlikely]] return false;
         }
       }
-      if (!push(TokenKind::Redirect, start, j)) return false;
+      if (!push(TokenKind::Redirect, start, j)) [[unlikely]] return false;
       i = j;
       continue;
     }
     if (is_operator_char(c) && !is_process_substitution(text, i)) {
       uint64_t j = i + 1;
       if (j < text.size() && ((c == '&' && text[j] == '&') || (c == '|' && text[j] == '|') || (c == ';' && text[j] == ';'))) ++j;
-      if (!push(TokenKind::Op, i, j)) return false;
+      if (!push(TokenKind::Op, i, j)) [[unlikely]] return false;
       i = j;
       continue;
     }
@@ -307,7 +307,7 @@ bool tokenize(Script* script) {
       ++i;
     }
     if (i > text.size()) i = text.size();
-    if (!push(TokenKind::Word, start, i)) return false;
+    if (!push(TokenKind::Word, start, i)) [[unlikely]] return false;
   }
   return push(TokenKind::End, text.size(), text.size());
 }
@@ -347,10 +347,10 @@ class Shell {
     }
     for (const StringView argument : arguments) {
       String copy(allocator_);
-      if (!copy.assign(argument) || !positional_.push_back(util::move(copy))) return false;
+      if (!copy.assign(argument) || !positional_.push_back(util::move(copy))) [[unlikely]] return false;
     }
     if (const Var* dir = find_var("APPDIR")) {
-      if (!appdir_.assign(dir->value.view())) return false;
+      if (!appdir_.assign(dir->value.view())) [[unlikely]] return false;
     }
     if (const Var* pwd = find_var("PWD"); pwd && pwd->value.view().starts_with('/')) return cwd_.assign(pwd->value.view());
     return cwd_.assign("/");
@@ -371,16 +371,16 @@ class Shell {
     // A script: interpreted, as its own program (its own $0 and arguments).
     String saved_zero(allocator_);
     List<String> saved(allocator_);
-    if (!saved_zero.assign(zero_.view())) return fail_memory();
+    if (!saved_zero.assign(zero_.view())) [[unlikely]] return fail_memory();
     for (String& arg : positional_.view()) {
       String copy(allocator_);
-      if (!copy.assign(arg.view()) || !saved.push_back(util::move(copy))) return fail_memory();
+      if (!copy.assign(arg.view()) || !saved.push_back(util::move(copy))) [[unlikely]] return fail_memory();
     }
-    if (!zero_.assign(path)) return fail_memory();
+    if (!zero_.assign(path)) [[unlikely]] return fail_memory();
     positional_.clear();
     for (uint64_t i = 1; i < argv.size(); ++i) {
       String copy(allocator_);
-      if (!copy.assign(argv[i].view()) || !positional_.push_back(util::move(copy))) return fail_memory();
+      if (!copy.assign(argv[i].view()) || !positional_.push_back(util::move(copy))) [[unlikely]] return fail_memory();
     }
     const int status = source(path, true);
     if (exec || halted_) {
@@ -388,7 +388,7 @@ class Shell {
       return status;
     }
     zero_ = util::move(saved_zero);
-    if (!restore(saved)) return fail_memory();
+    if (!restore(saved)) [[unlikely]] return fail_memory();
     return status;
   }
 
@@ -400,7 +400,7 @@ class Shell {
   void forbid_launch() { no_launch_ = true; }
   int run_program_text(StringView text) {
     UniquePointer<Script> script = UniquePointer<Script>::make(allocator_, allocator_);
-    if (!script || !script->text.assign(text)) return fail_memory();
+    if (!script || !script->text.assign(text)) [[unlikely]] return fail_memory();
     return run_text(util::move(script), true);
   }
   bool variable(StringView name, String* out) const {
@@ -419,14 +419,14 @@ class Shell {
   Var* make_var(StringView name) {
     if (Var* var = find_var(name)) return var;
     UniquePointer<Var> var = UniquePointer<Var>::make(allocator_, allocator_);
-    if (!var || !var->name.assign(name)) return nullptr;
+    if (!var || !var->name.assign(name)) [[unlikely]] return nullptr;
     Var* raw = var.get();
-    if (!vars_.push_back(util::move(var))) return nullptr;
+    if (!vars_.push_back(util::move(var))) [[unlikely]] return nullptr;
     return raw;
   }
   Var* set_var(StringView name, StringView value) {
     Var* var = make_var(name);
-    if (!var || !var->value.assign(value)) return nullptr;
+    if (!var || !var->value.assign(value)) [[unlikely]] return nullptr;
     var->items.clear();
     var->array = false;
     var->is_set = true;
@@ -471,7 +471,7 @@ class Shell {
   bool restore_snapshot(Snapshot& snapshot) {
     vars_.clear();
     for (UniquePointer<Var>& var : snapshot.vars.view())
-      if (!vars_.push_back(util::move(var))) return false;
+      if (!vars_.push_back(util::move(var))) [[unlikely]] return false;
     return restore(snapshot.positional) && cwd_.assign(snapshot.cwd.view());
   }
 
@@ -479,7 +479,7 @@ class Shell {
   bool restore(List<String>& saved) {
     positional_.clear();
     for (String& arg : saved.view())
-      if (!positional_.push_back(util::move(arg))) return false;
+      if (!positional_.push_back(util::move(arg))) [[unlikely]] return false;
     return true;
   }
   int fail_memory() {
@@ -494,7 +494,7 @@ class Shell {
 
   // ---------------------------------------------------------------- files
   bool host(StringView path, String* out) const {
-    if (!out->assign(root_)) return false;
+    if (!out->assign(root_)) [[unlikely]] return false;
     if (path.equals("/")) return true;
     return out->append(path);
   }
@@ -502,9 +502,9 @@ class Shell {
   bool absolute(StringView path, String* out) const {
     String joined(allocator_);
     if (!path.starts_with('/')) {
-      if (!joined.assign(cwd_.view()) || !joined.push_back('/')) return false;
+      if (!joined.assign(cwd_.view()) || !joined.push_back('/')) [[unlikely]] return false;
     }
-    if (!joined.append(path) || !out->assign("")) return false;
+    if (!joined.append(path) || !out->assign("")) [[unlikely]] return false;
     StringView rest = joined.view();
     StringView part;
     while (rest.next_token('/', &part)) {
@@ -514,7 +514,7 @@ class Shell {
         out->truncate(slash == npos ? 0 : slash);
         continue;
       }
-      if (!out->push_back('/') || !out->append(part)) return false;
+      if (!out->push_back('/') || !out->append(part)) [[unlikely]] return false;
     }
     return out->empty() ? out->assign("/") : true;
   }
@@ -536,12 +536,12 @@ class Shell {
         pos = end;
         continue;
       }
-      if (!probe.assign(result.view()) || !probe.push_back('/') || !probe.append(part)) return false;
+      if (!probe.assign(result.view()) || !probe.push_back('/') || !probe.append(part)) [[unlikely]] return false;
       String host_path(allocator_);
       bool is_directory = false;
       if (hops < kMaxLinkHops && host(probe.view(), &host_path) && files_.read_symbolic_link(host_path.view(), &target, &is_directory) == filesystem::Status::Ok && !target.empty()) {
         ++hops;
-        if (!next.assign(target.view()) || !next.push_back('/') || !next.append(pending.view().substr(end))) return false;
+        if (!next.assign(target.view()) || !next.push_back('/') || !next.append(pending.view().substr(end))) [[unlikely]] return false;
         if (target.view().starts_with('/')) result.clear();
         pending = util::move(next);
         next = String(allocator_);
@@ -600,14 +600,14 @@ class Shell {
     launch_->arguments.clear();
     for (uint64_t i = 1; i < argv.size(); ++i) {
       String copy(allocator_);
-      if (!copy.assign(argv[i].view()) || !launch_->arguments.push_back(util::move(copy))) return false;
+      if (!copy.assign(argv[i].view()) || !launch_->arguments.push_back(util::move(copy))) [[unlikely]] return false;
     }
     launch_->environment.clear();
     for (const UniquePointer<Var>& var : vars_.view()) {
       if (!var->exported || !var->is_set) continue;
       String entry(allocator_);
       const StringView value = var->array ? (var->items.count() ? var->items.view()[0].view() : StringView()) : var->value.view();
-      if (!entry.assign(var->name.view()) || !entry.push_back('=') || !entry.append(value) || !launch_->environment.push_back(util::move(entry))) return false;
+      if (!entry.assign(var->name.view()) || !entry.push_back('=') || !entry.append(value) || !launch_->environment.push_back(util::move(entry))) [[unlikely]] return false;
     }
     launched_ = true;
     halted_ = true;
@@ -619,26 +619,26 @@ class Shell {
   int source(StringView path, bool program) {
     if (depth_ >= kMaxDepth) return 1;
     UniquePointer<Script> script = UniquePointer<Script>::make(allocator_, allocator_);
-    if (!script) return fail_memory();
+    if (!script) [[unlikely]] return fail_memory();
     if (!read_file(path, kMaxScriptBytes, &script->text)) return 1;
     return run_text(util::move(script), program);
   }
   int eval(StringView text) {
     UniquePointer<Script> script = UniquePointer<Script>::make(allocator_, allocator_);
-    if (!script || !script->text.assign(text)) return fail_memory();
+    if (!script || !script->text.assign(text)) [[unlikely]] return fail_memory();
     return run_text(util::move(script), false);
   }
   int run_text(UniquePointer<Script> script, bool program) {
     if (!tokenize(script.get())) return 2;
     const Script* raw = script.get();
-    if (!scripts_.push_back(util::move(script))) return fail_memory();      // (kept: functions defined in it point into it)
+    if (!scripts_.push_back(util::move(script))) [[unlikely]] return fail_memory();      // (kept: functions defined in it point into it)
     ++depth_;
     Cursor c{raw, 0, raw->tokens.count()};
     int status = list(c, true);
     returning_ = false;
     if (program && !launched_ && !trap_.empty() && !out_of_memory_) {
       String command(allocator_);
-      if (!command.assign(trap_.view())) { --depth_; return fail_memory(); }
+      if (!command.assign(trap_.view())) [[unlikely]] { --depth_; return fail_memory(); }
       trap_.clear();
       halted_ = false;
       status = eval(command.view());
@@ -760,9 +760,9 @@ class Shell {
     if (op_is(c, "(")) {      // a subshell: what it changes stays in it
       ++c.pos;
       Snapshot snapshot(allocator_);
-      if (run && !take_snapshot(&snapshot)) return fail_memory();
+      if (run && !take_snapshot(&snapshot)) [[unlikely]] return fail_memory();
       const int status = list(c, run);
-      if (run && !launched_ && !restore_snapshot(snapshot)) return fail_memory();
+      if (run && !launched_ && !restore_snapshot(snapshot)) [[unlikely]] return fail_memory();
       if (op_is(c, ")")) ++c.pos;
       else syntax_ = true;
       skip_redirects(c);
@@ -843,14 +843,14 @@ class Shell {
       have_in = true;
       ++c.pos;
       while (token(c).kind == TokenKind::Word) {
-        if (live(run) && !expand(text(c), Mode::Fields, &values)) return fail_memory();
+        if (live(run) && !expand(text(c), Mode::Fields, &values)) [[unlikely]] return fail_memory();
         ++c.pos;
       }
     }
     if (!have_in && live(run)) {
       for (String& arg : positional_.view()) {
         String copy(allocator_);
-        if (!copy.assign(arg.view()) || !values.push_back(util::move(copy))) return fail_memory();
+        if (!copy.assign(arg.view()) || !values.push_back(util::move(copy))) [[unlikely]] return fail_memory();
       }
     }
     if (!expect(c, "do")) return 2;
@@ -861,7 +861,7 @@ class Shell {
     } else {
       for (String& value : values.view()) {
         c.pos = body;
-        if (!set_var(name, value.view())) return fail_memory();
+        if (!set_var(name, value.view())) [[unlikely]] return fail_memory();
         result = list(c, live(run));
         continuing_ = false;
         if (breaking_ || halted_ || syntax_) break;
@@ -914,9 +914,9 @@ class Shell {
       if (f->name.view().equals(name)) function = f.get();
     if (!function) {
       UniquePointer<Function> made = UniquePointer<Function>::make(allocator_, allocator_);
-      if (!made || !made->name.assign(name)) return fail_memory();
+      if (!made || !made->name.assign(name)) [[unlikely]] return fail_memory();
       function = made.get();
-      if (!functions_.push_back(util::move(made))) return fail_memory();
+      if (!functions_.push_back(util::move(made))) [[unlikely]] return fail_memory();
     }
     function->script = c.script;
     function->begin = begin;
@@ -958,7 +958,7 @@ class Shell {
     List<String> assignments(allocator_);
     while (w.pos < w.end && token(w).kind == TokenKind::Word && is_assignment(text(w))) {
       String copy(allocator_);
-      if (!copy.assign(text(w)) || !assignments.push_back(util::move(copy))) return fail_memory();
+      if (!copy.assign(text(w)) || !assignments.push_back(util::move(copy))) [[unlikely]] return fail_memory();
       ++w.pos;
     }
     List<String> argv(allocator_);
@@ -968,7 +968,7 @@ class Shell {
       if (t.kind == TokenKind::Redirect) continue;
       if (t.kind == TokenKind::Op) {      // (inside [[ ]] only)
         String copy(allocator_);
-        if (!copy.assign(text(w)) || !argv.push_back(util::move(copy))) return fail_memory();
+        if (!copy.assign(text(w)) || !argv.push_back(util::move(copy))) [[unlikely]] return fail_memory();
         continue;
       }
       if (!expand(text(w), brackets ? Mode::Single : Mode::Fields, &argv)) {
@@ -1073,7 +1073,7 @@ class Shell {
       if (skip >= args.size()) return 0;
       for (String& assignment : assignments.view()) assign(assignment.view(), true);
       String program(allocator_);
-      if (!find_program(arg(skip), &program)) return fail_memory();
+      if (!find_program(arg(skip), &program)) [[unlikely]] return fail_memory();
       if (program.empty()) {
         halt(false);      // a failed exec ends a non-interactive shell
         return kNotFound;
@@ -1088,7 +1088,7 @@ class Shell {
       positional_.clear();
       for (uint64_t i = 2; i < args.size(); ++i) {
         String copy(allocator_);
-        if (!copy.assign(arg(i)) || !positional_.push_back(util::move(copy))) return fail_memory();
+        if (!copy.assign(arg(i)) || !positional_.push_back(util::move(copy))) [[unlikely]] return fail_memory();
       }
       return 0;
     }
@@ -1105,12 +1105,12 @@ class Shell {
         } else if (export_it && is_name(a)) {
           const bool existed = find_var(a) != nullptr;
           Var* var = make_var(a);
-          if (!var) return fail_memory();
+          if (!var) [[unlikely]] return fail_memory();
           if (!existed) var->is_set = false;      // (exported, but still unset: not in the environment until it gets a value)
           var->exported = true;
         } else if (is_name(a) && !find_var(a)) {
           Var* var = make_var(a);
-          if (!var) return fail_memory();
+          if (!var) [[unlikely]] return fail_memory();
           var->is_set = false;
         }
       }
@@ -1144,24 +1144,24 @@ class Shell {
         target = home ? home->value.view() : StringView("/");
       }
       String full(allocator_);
-      if (!absolute(target, &full)) return fail_memory();
+      if (!absolute(target, &full)) [[unlikely]] return fail_memory();
       filesystem::DirectoryEntry entry;
       if (!stat(full.view(), &entry) || entry.type != filesystem::NodeType::Directory) return 1;
       cwd_ = util::move(full);
-      if (!set_var("PWD", cwd_.view())) return fail_memory();
+      if (!set_var("PWD", cwd_.view())) [[unlikely]] return fail_memory();
       return 0;
     }
     if (name.equals("source") || name.equals(".")) {
       if (args.size() < 2) return 2;
       String path(allocator_);
-      if (!find_program(arg(1), &path)) return fail_memory();
-      if (path.empty() && !absolute(arg(1), &path)) return fail_memory();
+      if (!find_program(arg(1), &path)) [[unlikely]] return fail_memory();
+      if (path.empty() && !absolute(arg(1), &path)) [[unlikely]] return fail_memory();
       return source(path.view(), false);
     }
     if (name.equals("eval")) {
       String text(allocator_);
       for (uint64_t i = 1; i < args.size(); ++i)
-        if ((i > 1 && !text.push_back(' ')) || !text.append(arg(i))) return fail_memory();
+        if ((i > 1 && !text.push_back(' ')) || !text.append(arg(i))) [[unlikely]] return fail_memory();
       return eval(text.view());
     }
     if (name.equals("exit")) {
@@ -1184,7 +1184,7 @@ class Shell {
         for (uint64_t i = 2; i < args.size(); ++i) exit_signal |= arg(i).equals("EXIT") || arg(i).equals("0");
         if (exit_signal) {
           if (arg(1).equals("-")) trap_.clear();
-          else if (!trap_.assign(arg(1))) return fail_memory();
+          else if (!trap_.assign(arg(1))) [[unlikely]] return fail_memory();
         }
       }
       return 0;
@@ -1259,11 +1259,11 @@ class Shell {
       if (path.empty()) return 1;
       String result(allocator_);
       if (canonicalize) {
-        if (!canonical(path, &result)) return fail_memory();
+        if (!canonical(path, &result)) [[unlikely]] return fail_memory();
       } else {
         String full(allocator_), host_path(allocator_);
         bool is_directory = false;
-        if (!absolute(path, &full) || !host(full.view(), &host_path)) return fail_memory();
+        if (!absolute(path, &full) || !host(full.view(), &host_path)) [[unlikely]] return fail_memory();
         if (files_.read_symbolic_link(host_path.view(), &result, &is_directory) != filesystem::Status::Ok) return 1;
       }
       output(result.view());
@@ -1305,7 +1305,7 @@ class Shell {
         List<String> rest(allocator_), none(allocator_);
         for (uint64_t j = 1; j < args.size(); ++j) {
           String copy(allocator_);
-          if (!copy.assign(arg(j)) || !rest.push_back(util::move(copy))) return fail_memory();
+          if (!copy.assign(arg(j)) || !rest.push_back(util::move(copy))) [[unlikely]] return fail_memory();
         }
         return dispatch(rest, none);
       }
@@ -1315,7 +1315,7 @@ class Shell {
         return 0;
       }
       String program(allocator_);
-      if (!find_program(arg(i), &program)) return fail_memory();
+      if (!find_program(arg(i), &program)) [[unlikely]] return fail_memory();
       if (program.empty()) return 1;
       output(program.view());
       output("\n");
@@ -1327,7 +1327,7 @@ class Shell {
       // The text filters (ShellTools.hpp) over this command's input.
       List<StringView> tool_args(allocator_);
       for (uint64_t i = 1; i < args.size(); ++i)
-        if (!tool_args.push_back(arg(i))) return fail_memory();
+        if (!tool_args.push_back(arg(i))) [[unlikely]] return fail_memory();
       String written(allocator_);
       int status = 0;
       if (shell_tools::run(allocator_, name, tool_args.view(), input_, &written, &status)) {
@@ -1338,7 +1338,7 @@ class Shell {
 
     // Another program. One inside the AppImage is where the script hands over; anything else this shell does not have.
     String program(allocator_);
-    if (!find_program(name, &program)) return fail_memory();
+    if (!find_program(name, &program)) [[unlikely]] return fail_memory();
     if (program.empty()) return kNotFound;
     if (inside_app(program.view()) && substitutions_ == 0) {
       for (String& assignment : assignments.view()) assign(assignment.view(), true);
@@ -1419,19 +1419,19 @@ class Shell {
     List<String> saved(allocator_);
     for (String& arg : positional_.view()) {
       String copy(allocator_);
-      if (!copy.assign(arg.view()) || !saved.push_back(util::move(copy))) return fail_memory();
+      if (!copy.assign(arg.view()) || !saved.push_back(util::move(copy))) [[unlikely]] return fail_memory();
     }
     positional_.clear();
     for (uint64_t i = 1; i < args.size(); ++i) {
       String copy(allocator_);
-      if (!copy.assign(args[i].view()) || !positional_.push_back(util::move(copy))) return fail_memory();
+      if (!copy.assign(args[i].view()) || !positional_.push_back(util::move(copy))) [[unlikely]] return fail_memory();
     }
     ++depth_;
     Cursor body{function.script, function.begin, function.end};
     const int status = command(body, true);
     --depth_;
     returning_ = false;
-    if (!restore(saved)) return fail_memory();
+    if (!restore(saved)) [[unlikely]] return fail_memory();
     return status;
   }
 
@@ -1444,17 +1444,17 @@ class Shell {
       const char c = format[i];
       if (c == '\\' && i + 1 < format.size()) {
         const char e = format[++i];
-        if (!out.push_back(e == 'n' ? '\n' : e == 't' ? '\t' : e)) return fail_memory();
+        if (!out.push_back(e == 'n' ? '\n' : e == 't' ? '\t' : e)) [[unlikely]] return fail_memory();
         continue;
       }
       if (c == '%' && i + 1 < format.size()) {
         const char f = format[++i];
-        if (f == '%') { if (!out.push_back('%')) return fail_memory(); continue; }
-        if (next < args.size() && !out.append(args[next].view())) return fail_memory();
+        if (f == '%') { if (!out.push_back('%')) [[unlikely]] return fail_memory(); continue; }
+        if (next < args.size() && !out.append(args[next].view())) [[unlikely]] return fail_memory();
         ++next;
         continue;
       }
-      if (!out.push_back(c)) return fail_memory();
+      if (!out.push_back(c)) [[unlikely]] return fail_memory();
     }
     output(out.view());
     return 0;
@@ -1487,7 +1487,7 @@ class Shell {
     return test_primary(w, pos, brackets, error);
   }
   bool test_primary(ArrayView<String> w, uint64_t* pos, bool brackets, bool* error) {
-    if (*pos >= w.size()) { *error = true; return false; }
+    if (*pos >= w.size()) [[unlikely]] { *error = true; return false; }
     const StringView a = w[*pos].view();
     if (a.equals("(")) {
       ++*pos;
@@ -1565,14 +1565,14 @@ class Shell {
   };
 
   bool append_literal(Builder& b, StringView part, bool quoted) {
-    if (!b.text.append(part)) return false;
+    if (!b.text.append(part)) [[unlikely]] return false;
     for (char c : part) {
       if (quoted && (is_glob_char(c) || c == '\\')) {
-        if (!b.pattern.push_back('\\')) return false;
+        if (!b.pattern.push_back('\\')) [[unlikely]] return false;
       } else if (!quoted && is_glob_char(c)) {
         b.glob = true;
       }
-      if (!b.pattern.push_back(c)) return false;
+      if (!b.pattern.push_back(c)) [[unlikely]] return false;
     }
     return true;
   }
@@ -1580,8 +1580,8 @@ class Shell {
     if (b.glob && mode == Mode::Fields) {
       const uint64_t before = out->count();
       if (!glob(b.pattern.view(), out)) return false;
-      if (out->count() == before && !out->push_back(util::move(b.text))) return false;
-    } else if (!out->push_back(util::move(b.text))) {
+      if (out->count() == before && !out->push_back(util::move(b.text))) [[unlikely]] return false;
+    } else if (!out->push_back(util::move(b.text))) [[unlikely]] {
       return false;
     }
     b.text = String(allocator_);
@@ -1603,7 +1603,7 @@ class Shell {
       }
       uint64_t end = i;
       while (end < value.size() && value[end] != ' ' && value[end] != '\t' && value[end] != '\n') ++end;
-      if (!append_literal(b, value.substr(i, end - i), true)) return false;
+      if (!append_literal(b, value.substr(i, end - i), true)) [[unlikely]] return false;
       b.have = true;
       i = end;
     }
@@ -1612,14 +1612,14 @@ class Shell {
   bool append_list(Builder& b, ArrayView<String> items, bool quoted, Mode mode, List<String>* out) {
     if (mode != Mode::Fields || !quoted) {
       for (uint64_t i = 0; i < items.size(); ++i) {
-        if (i > 0 && !append_value(b, " ", quoted, mode, out)) return false;
-        if (!append_value(b, items[i].view(), quoted, mode, out)) return false;
+        if (i > 0 && !append_value(b, " ", quoted, mode, out)) [[unlikely]] return false;
+        if (!append_value(b, items[i].view(), quoted, mode, out)) [[unlikely]] return false;
       }
       return true;
     }
     for (uint64_t i = 0; i < items.size(); ++i) {
       if (i > 0 && !end_field(b, mode, out)) return false;
-      if (!append_literal(b, items[i].view(), true)) return false;
+      if (!append_literal(b, items[i].view(), true)) [[unlikely]] return false;
       b.have = true;
     }
     return true;
@@ -1836,7 +1836,7 @@ class Shell {
       is_set = value.assign("4242");
     } else if (is_digit(name[0])) {
       uint64_t index = 0;
-      if (!name.parse_uint(&index)) return false;
+      if (!name.parse_uint(&index)) [[unlikely]] return false;
       is_set = index == 0 || index <= positional_.count();
       if (!positional(index, &value)) return fail_memory() == 0;
     } else if (const Var* var = find_var(name); var && var->is_set) {
@@ -1941,7 +1941,7 @@ class Shell {
 
   // $( ... ): runs the commands with their output collected, trailing newlines removed.
   bool substitute(StringView commands, String* result) {
-    if (depth_ >= kMaxDepth) return false;
+    if (depth_ >= kMaxDepth) [[unlikely]] return false;
     String* saved_capture = capture_;
     const bool saved_halted = halted_;
     capture_ = result;
@@ -1969,7 +1969,7 @@ class Shell {
       char c = dir_pattern[i];
       if (c == '\\' && i + 1 < dir_pattern.size()) c = dir_pattern[++i];
       else if (is_glob_char(c)) return true;      // (only the last component is expanded)
-      if (!dir.push_back(c)) return false;
+      if (!dir.push_back(c)) [[unlikely]] return false;
     }
     String full(allocator_), host_path(allocator_);
     if (!absolute(slash == npos ? StringView(".") : (dir.empty() ? StringView("/") : dir.view()), &full) || !host(full.view(), &host_path)) return false;
@@ -1982,8 +1982,8 @@ class Shell {
       if (name.starts_with('.') && !name_pattern.starts_with('.')) continue;
       if (!glob_match(name_pattern, name)) continue;
       String match(allocator_);
-      if (slash != npos && (!match.assign(dir.view()) || !match.push_back('/'))) return false;
-      if (!match.append(name) || !out->push_back(util::move(match))) return false;
+      if (slash != npos && (!match.assign(dir.view()) || !match.push_back('/'))) [[unlikely]] return false;
+      if (!match.append(name) || !out->push_back(util::move(match))) [[unlikely]] return false;
     }
     // Sorted (insertion sort: listings are short).
     ArrayView<String> found = out->view().subview(first);
@@ -2025,16 +2025,16 @@ class Shell {
 AppRunResult evaluate_apprun(allocators::IAllocator& allocator, filesystem::IFileSystem& files, StringView world_root, StringView entry,
                              ArrayView<const StringView> arguments, ArrayView<const StringView> environment, AppRunLaunch* launch) {
   Shell shell(allocator, files, world_root, launch);
-  if (!shell.init(arguments, environment)) return AppRunResult::OutOfMemory;
+  if (!shell.init(arguments, environment)) [[unlikely]] return AppRunResult::OutOfMemory;
   List<String> argv(allocator);
   String zero(allocator);
-  if (!zero.assign(entry) || !argv.push_back(util::move(zero))) return AppRunResult::OutOfMemory;
+  if (!zero.assign(entry) || !argv.push_back(util::move(zero))) [[unlikely]] return AppRunResult::OutOfMemory;
   for (const StringView argument : arguments) {
     String copy(allocator);
-    if (!copy.assign(argument) || !argv.push_back(util::move(copy))) return AppRunResult::OutOfMemory;
+    if (!copy.assign(argument) || !argv.push_back(util::move(copy))) [[unlikely]] return AppRunResult::OutOfMemory;
   }
   shell.run_file(entry, argv.view(), true);
-  if (shell.out_of_memory()) return AppRunResult::OutOfMemory;
+  if (shell.out_of_memory()) [[unlikely]] return AppRunResult::OutOfMemory;
   return shell.launched() ? AppRunResult::Launch : AppRunResult::NoProgram;
 }
 
@@ -2046,11 +2046,11 @@ bool evaluate_script_variable(allocators::IAllocator& allocator, filesystem::IFi
                               ArrayView<const StringView> environment, IScriptNetwork* network, String* value) {
   AppRunLaunch unused(allocator);
   Shell shell(allocator, files, world_root, &unused);
-  if (!shell.init(ArrayView<const StringView>(), environment)) return false;
+  if (!shell.init(ArrayView<const StringView>(), environment)) [[unlikely]] return false;
   shell.set_network(network);
   shell.forbid_launch();
   shell.run_program_text(script);
-  if (shell.out_of_memory()) return false;
+  if (shell.out_of_memory()) [[unlikely]] return false;
   return shell.variable(variable, value);
 }
 

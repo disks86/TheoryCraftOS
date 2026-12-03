@@ -95,12 +95,12 @@ AuxStatus NvAuxChannel::xfer(uint8_t request, uint32_t address, ByteView data, u
 AuxStatus NvAuxChannel::xfer_locked(uint8_t request, uint32_t address, ByteView data, uint8_t* reply, uint32_t* done) {
   *reply = 0;
   *done = 0;
-  if (!valid() || data.size() > kMaxPayload || request > 0xf || address > 0xfffff) return AuxStatus::Invalid;
+  if (!valid() || data.size() > kMaxPayload || request > 0xf || address > 0xfffff) [[unlikely]] return AuxStatus::Invalid;
   const bool read = (request & 1) != 0;
   const uint32_t size = static_cast<uint32_t>(data.size());
-  if (!set_pad_mode(regs_, variant_, channel_, PadMode::Aux)) return AuxStatus::Invalid;
+  if (!set_pad_mode(regs_, variant_, channel_, PadMode::Aux)) [[unlikely]] return AuxStatus::Invalid;
   AuxStatus status = claim();
-  if (status != AuxStatus::Ok) return status;
+  if (status != AuxStatus::Ok) [[unlikely]] return status;
 
   const uint32_t stat0 = regs_.read32(base_ + kStatus);
   const bool sink = variant_ == I2cVariant::Gm200 ? (stat0 & kStatNoSinkBit) != 0 : (stat0 & kStatNoSinkBit) == 0;
@@ -227,7 +227,7 @@ AuxStatus NvAuxChannel::i2c_msg_locked(uint8_t request, uint32_t address, ByteVi
     uint32_t got = 0;
     const AuxStatus s = xfer_locked(request, address, data, &reply, &got);
     if (s == AuxStatus::Busy) { last = s; continue; }
-    if (s != AuxStatus::Ok) return s;
+    if (s != AuxStatus::Ok) [[unlikely]] return s;
     switch (reply & kNativeReplyMask) {
       case kNativeAck: break;
       case kNativeNack: return AuxStatus::Nack;

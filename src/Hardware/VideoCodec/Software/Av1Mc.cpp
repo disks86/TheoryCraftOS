@@ -79,12 +79,12 @@ bool block_size_ok(int w, int h) { return w >= 1 && w <= 128 && h >= 1 && h <= 1
 // n samples of row y of the view starting at column x (checked once for the whole run).
 ArrayView<const Pixel> row_of(const PixelView& v, int x, int y, int n) {
   const int64_t index = v.origin + static_cast<int64_t>(y) * v.stride + x;
-  if (index < 0) bounds_violation("Av1Mc row", 0, v.plane.size());
+  if (index < 0) [[unlikely]] bounds_violation("Av1Mc row", 0, v.plane.size());
   return ArrayView<const Pixel>(v.plane).subview(static_cast<uint64_t>(index), static_cast<uint64_t>(n));
 }
 ArrayView<Pixel> row_of_mut(const PixelView& v, int x, int y, int n) {
   const int64_t index = v.origin + static_cast<int64_t>(y) * v.stride + x;
-  if (index < 0) bounds_violation("Av1Mc row", 0, v.plane.size());
+  if (index < 0) [[unlikely]] bounds_violation("Av1Mc row", 0, v.plane.size());
   return v.plane.subview(static_cast<uint64_t>(index), static_cast<uint64_t>(n));
 }
 

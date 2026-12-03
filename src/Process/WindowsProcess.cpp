@@ -241,7 +241,7 @@ static uint32_t create_user_process(Process& p, const SyscallRequest& r) {
   if (status == kSuccess) status = read_text(p, cwd_at, &directory);
   uint32_t entry_count = 0;
   if (status == kSuccess) status = read_environment(p, environment_at, &environment, &entry_count);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   if (image_path.empty()) return (g_create_failure_line = __LINE__, kInvalidParameter);
   if (directory.empty() ? !world_directory.assign(p.files().cwd()) : p.files().resolve(directory.view(), &world_directory) != PathResult::Ok) return kObjectNameNotFound;
   ByteBuffer image(allocator);
@@ -272,7 +272,7 @@ static uint32_t create_user_process(Process& p, const SyscallRequest& r) {
     startup_console = pointers[0];
     status = read_text(p, pointers[1], &startup_title);
     if (status == kSuccess) status = read_text(p, pointers[2], &startup_desktop);
-    if (status != kSuccess) return status;
+    if (status != kSuccess) [[unlikely]] return status;
   }
   ChildSpec spec;
   spec.startup.flags = startup_words[1]; spec.startup.x = startup_words[2]; spec.startup.y = startup_words[3]; spec.startup.x_size = startup_words[4]; spec.startup.y_size = startup_words[5];
@@ -362,7 +362,7 @@ static uint32_t create_user_process(Process& p, const SyscallRequest& r) {
   const ObjectManager::Created created = objects->create_process(spec.pid);
   if (created.id == 0) return created.status;
   const uint32_t joined = objects->job_inherit(p.id(), spec.pid, (flags_arg & kBreakawayFromJob) != 0);      // the child belongs to the job of the one that starts it
-  if (joined != kSuccess) { objects->release(created.id); return joined; }
+  if (joined != kSuccess) [[unlikely]] { objects->release(created.id); return joined; }
   objects->add_ref(created.id);      // (one reference for each of the two handles)
   token_inherit(parent_pid, spec.pid);      // (the child starts with a copy of the token of its parent)
   status = parent_pid == p.id() ? runtime->spawn_process(spec) : runtime->spawn_process_for(parent_pid, spec);
@@ -380,7 +380,7 @@ static uint32_t create_user_process(Process& p, const SyscallRequest& r) {
     if (line.assign(StringView(head, at)) && line.append(command_line.view())) process_log(line.view());
   }
 #endif
-  if (status != kSuccess) {
+  if (status != kSuccess) [[unlikely]] {
     token_process_exited(spec.pid);
     objects->job_forget(spec.pid);
     objects->release(created.id);

@@ -77,7 +77,7 @@ bool size_picture(allocators::IAllocator& allocator, vc1::Picture& p, int mb_wid
   if (p.width == static_cast<int>(w) && p.height == static_cast<int>(h) && p.plane[0].size() == w * h && p.direct_mv.size() == w / 16 * (h / 16) * 2) return true;
   p.width = p.height = 0;
   if (!p.plane[0].alloc(allocator, w * h) || !p.plane[1].alloc(allocator, w * h / 4) || !p.plane[2].alloc(allocator, w * h / 4) ||
-      !p.direct_mv.alloc(allocator, w / 16 * (h / 16) * 2))
+      !p.direct_mv.alloc(allocator, w / 16 * (h / 16) * 2)) [[unlikely]]
     return false;
   p.width = static_cast<int>(w);
   p.height = static_cast<int>(h);
@@ -98,10 +98,10 @@ bool copy_mem(allocators::IAllocator& allocator, h264::Mem<T>& dst, const h264::
 // The whole picture: its samples, what direct mode and field prediction read of it, and how it is output.
 bool copy_picture(allocators::IAllocator& allocator, vc1::Picture& dst, const vc1::Picture& src) {
   for (int c = 0; c < 3; ++c) {
-    if (!copy_mem(allocator, dst.plane[c], src.plane[c])) return false;
+    if (!copy_mem(allocator, dst.plane[c], src.plane[c])) [[unlikely]] return false;
     dst.stride[c] = src.stride[c];
   }
-  if (!copy_mem(allocator, dst.direct_mv, src.direct_mv) || !copy_mem(allocator, dst.mb_flags, src.mb_flags) || !copy_mem(allocator, dst.direct_mv_bottom, src.direct_mv_bottom))
+  if (!copy_mem(allocator, dst.direct_mv, src.direct_mv) || !copy_mem(allocator, dst.mb_flags, src.mb_flags) || !copy_mem(allocator, dst.direct_mv_bottom, src.direct_mv_bottom)) [[unlikely]]
     return false;
   dst.width = src.width;
   dst.height = src.height;
@@ -171,11 +171,11 @@ bool DxvaVc1Decoder::to_nv12(const vc1::Picture& picture, int mb_height) {
   const uint64_t w = format.width, h = format.height, cw = w / 2, ch = h / 2;
   const ConstByteView y(picture.plane[0].data(), picture.plane[0].size()), u(picture.plane[1].data(), picture.plane[1].size()),
       v(picture.plane[2].data(), picture.plane[2].size());
-  if (y.size() < w * h || u.size() < cw * ch || v.size() < cw * ch) return false;
+  if (y.size() < w * h || u.size() < cw * ch || v.size() < cw * ch) [[unlikely]] return false;
   ByteView luma = out_.plane(0), chroma = out_.plane(1);
   for (uint64_t row = 0; row < h; ++row) {
     ByteView line = luma.subview(row * format.plane_stride(0), w);
-    if (!line.copy_from(y.subview(row * w, w))) return false;
+    if (!line.copy_from(y.subview(row * w, w))) [[unlikely]] return false;
     if (map.any)
       for (uint8_t& s : line) s = ly[s];
   }
@@ -199,35 +199,35 @@ DxvaResult DxvaVc1Decoder::decode(const DxvaPicture& picture, DxvaDecodedPicture
   const bool pair_pending = pair_pending_;
   pair_pending_ = false;
   PictureParametersVc1 pp;
-  if (picture.picture_parameters.size() < sizeof(PictureParametersVc1) || !dxva::read_mpeg2_picture_parameters(picture.picture_parameters, &pp))
+  if (picture.picture_parameters.size() < sizeof(PictureParametersVc1) || !dxva::read_mpeg2_picture_parameters(picture.picture_parameters, &pp)) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "the picture parameters are missing or shorter than DXVA_PictureParameters");
-  if (picture.slice_control.empty() || picture.bitstream.empty()) return refuse(out, DxvaResult::Invalid, "no slice control or bitstream buffer");
+  if (picture.slice_control.empty() || picture.bitstream.empty()) [[unlikely]] return refuse(out, DxvaResult::Invalid, "no slice control or bitstream buffer");
   out->surface = pp.wDecodedPictureIndex;
 
   // --- what the picture is
-  if (pp.bChromaFormat != 1) return refuse(out, DxvaResult::Invalid, "bChromaFormat is not 4:2:0");
-  if (pp.bBPPminus1 != 7 || pp.bMacroblockWidthMinus1 != 15 || pp.bMacroblockHeightMinus1 != 15 || pp.bBlockWidthMinus1 != 7 || pp.bBlockHeightMinus1 != 7)
+  if (pp.bChromaFormat != 1) [[unlikely]] return refuse(out, DxvaResult::Invalid, "bChromaFormat is not 4:2:0");
+  if (pp.bBPPminus1 != 7 || pp.bMacroblockWidthMinus1 != 15 || pp.bMacroblockHeightMinus1 != 15 || pp.bBlockWidthMinus1 != 7 || pp.bBlockHeightMinus1 != 7) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "macroblock, block or sample sizes other than VC-1's");
-  if (pp.bPicStructure < 1 || pp.bPicStructure > 3 || pp.bSecondField > 1) return refuse(out, DxvaResult::Invalid, "bPicStructure is not 1, 2 or 3");
-  if (pp.bPicExtrapolation != 1 && pp.bPicExtrapolation != 2) return refuse(out, DxvaResult::Invalid, "bPicExtrapolation is not 1 (progressive) or 2 (interlaced)");
+  if (pp.bPicStructure < 1 || pp.bPicStructure > 3 || pp.bSecondField > 1) [[unlikely]] return refuse(out, DxvaResult::Invalid, "bPicStructure is not 1, 2 or 3");
+  if (pp.bPicExtrapolation != 1 && pp.bPicExtrapolation != 2) [[unlikely]] return refuse(out, DxvaResult::Invalid, "bPicExtrapolation is not 1 (progressive) or 2 (interlaced)");
   const bool field = pp.bPicStructure != dxva::kVc1StructureFrame, interlaced = pp.bPicExtrapolation == 2;
-  if (field && !interlaced) return refuse(out, DxvaResult::Invalid, "a field picture (bPicStructure 1 or 2) whose bPicExtrapolation is not 2 (interlaced)");
-  if (!field && pp.bSecondField) return refuse(out, DxvaResult::Invalid, "bSecondField in a frame picture (bPicStructure 3)");
-  if (pp.bPicIntra > 1 || pp.bPicBackwardPrediction > 1 || (pp.bPicIntra && pp.bPicBackwardPrediction)) return refuse(out, DxvaResult::Invalid, "bPicIntra / bPicBackwardPrediction");
-  if (pp.bRcontrol > 1) return refuse(out, DxvaResult::Invalid, "bRcontrol is not 0 or 1");
+  if (field && !interlaced) [[unlikely]] return refuse(out, DxvaResult::Invalid, "a field picture (bPicStructure 1 or 2) whose bPicExtrapolation is not 2 (interlaced)");
+  if (!field && pp.bSecondField) [[unlikely]] return refuse(out, DxvaResult::Invalid, "bSecondField in a frame picture (bPicStructure 3)");
+  if (pp.bPicIntra > 1 || pp.bPicBackwardPrediction > 1 || (pp.bPicIntra && pp.bPicBackwardPrediction)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "bPicIntra / bPicBackwardPrediction");
+  if (pp.bRcontrol > 1) [[unlikely]] return refuse(out, DxvaResult::Invalid, "bRcontrol is not 0 or 1");
   const bool advanced = (pp.bBidirectionalAveragingMode & dxva::kVc1AveragingAdvanced) != 0;
-  if (interlaced && (!advanced || (pp.bPicDeblockConfined & dxva::kVc1ConfinedInterlace) == 0))
+  if (interlaced && (!advanced || (pp.bPicDeblockConfined & dxva::kVc1ConfinedInterlace) == 0)) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "an interlaced picture (bPicExtrapolation 2) of a sequence that is not an interlaced Advanced profile one (INTERLACE)");
-  if ((pp.bPicDeblocked & (dxva::kVc1DeblockedDeblocking | dxva::kVc1DeblockedDeringing)) != 0)
+  if ((pp.bPicDeblocked & (dxva::kVc1DeblockedDeblocking | dxva::kVc1DeblockedDeringing)) != 0) [[unlikely]]
     return refuse(out, DxvaResult::Unsupported, "post-processing (deblocking or deringing into wDeblockedPictureIndex)");
-  if ((pp.bPicSpatialResid8 & dxva::kVc1SpatialPanScan) != 0) return refuse(out, DxvaResult::Unsupported, "pan-scan windows (PANSCAN_FLAG)");
-  if (advanced && (pp.bPicDeblockConfined & dxva::kVc1ConfinedPsf) != 0) return refuse(out, DxvaResult::Unsupported, "progressive segmented frames (PSF)");
+  if ((pp.bPicSpatialResid8 & dxva::kVc1SpatialPanScan) != 0) [[unlikely]] return refuse(out, DxvaResult::Unsupported, "pan-scan windows (PANSCAN_FLAG)");
+  if (advanced && (pp.bPicDeblockConfined & dxva::kVc1ConfinedPsf) != 0) [[unlikely]] return refuse(out, DxvaResult::Unsupported, "progressive segmented frames (PSF)");
   const bool intra = pp.bPicIntra != 0, backward_prediction = pp.bPicBackwardPrediction != 0;
   const bool second_field = field && pp.bSecondField;
   // A B field pair's REFDIST (bMV_RPS - 9; 0 to 16).
   int refdist = -1;
   if (field && backward_prediction) {
-    if (pp.bMV_RPS < dxva::kVc1MvRpsRefdistBias || pp.bMV_RPS > dxva::kVc1MvRpsRefdistBias + 16)
+    if (pp.bMV_RPS < dxva::kVc1MvRpsRefdistBias || pp.bMV_RPS > dxva::kVc1MvRpsRefdistBias + 16) [[unlikely]]
       return refuse(out, DxvaResult::Invalid, "bMV_RPS of a B field picture is not REFDIST + 9 (9 to 25)");
     refdist = pp.bMV_RPS - dxva::kVc1MvRpsRefdistBias;
   }
@@ -237,14 +237,14 @@ DxvaResult DxvaVc1Decoder::decode(const DxvaPicture& picture, DxvaDecodedPicture
   if (advanced) {
     width = uint32_t{pp.wPicWidthInMBminus1} + 1;
     height = uint32_t{pp.wPicHeightInMBminus1} + 1;
-    if ((width & 1) || (height & 1)) return refuse(out, DxvaResult::Invalid, "an Advanced profile size that is odd");
+    if ((width & 1) || (height & 1)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "an Advanced profile size that is odd");
   } else {
     width = (uint32_t{pp.wPicWidthInMBminus1} + 1) * 16;
     height = (uint32_t{pp.wPicHeightInMBminus1} + 1) * 16;
   }
   const int mb_width = static_cast<int>((width + 15) / 16), mb_height = static_cast<int>((height + 15) / 16);
   if (mb_width > vc1::kMaxMbWidth || mb_height > vc1::kMaxMbHeight || static_cast<uint32_t>(mb_width) * 16 > (config_.width + 15) / 16 * 16 ||
-      static_cast<uint32_t>(mb_height) * 16 > (config_.height + 15) / 16 * 16)
+      static_cast<uint32_t>(mb_height) * 16 > (config_.height + 15) / 16 * 16) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "the picture is larger than the decoder's surfaces");
 
   // --- the sequence and entry point layers the parameters stand for
@@ -277,7 +277,7 @@ DxvaResult DxvaVc1Decoder::decode(const DxvaPicture& picture, DxvaDecodedPicture
     seq.range_mapuv = seq.range_mapuv_flag ? pp.bPicOBMC & 7 : 0;
     seq.max_coded_width = static_cast<int>(width);
     seq.max_coded_height = static_cast<int>(height);
-  } else if (seq.max_b_frames == 0 && backward_prediction) {
+  } else if (seq.max_b_frames == 0 && backward_prediction) [[unlikely]] {
     return refuse(out, DxvaResult::Invalid, "a B picture in a Simple or Main profile sequence without B pictures (MAXBFRAMES 0)");
   }
   seq.finterpflag = (pp.bPicDeblockConfined & dxva::kVc1ConfinedFinterp) != 0;
@@ -287,36 +287,36 @@ DxvaResult DxvaVc1Decoder::decode(const DxvaPicture& picture, DxvaDecodedPicture
 
   // --- the surfaces
   uint32_t key = 0, forward_key = 0, backward_key = 0;
-  if (!dxva::output_surface_key(picture, config_.surfaces, pp.wDecodedPictureIndex, &key)) return refuse(out, DxvaResult::Invalid, "wDecodedPictureIndex is out of range");
-  if (second_field && (!pair_pending || pair_key_ != key || pair_structure_ != 3 - pp.bPicStructure || pair_mb_width_ != mb_width || pair_mb_height_ != mb_height))
+  if (!dxva::output_surface_key(picture, config_.surfaces, pp.wDecodedPictureIndex, &key)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "wDecodedPictureIndex is out of range");
+  if (second_field && (!pair_pending || pair_key_ != key || pair_structure_ != 3 - pp.bPicStructure || pair_mb_width_ != mb_width || pair_mb_height_ != mb_height)) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "a second field (bSecondField) that does not follow its first field (the other parity, into the same surface)");
-  if (!intra && !dxva::surface_key(picture, config_.surfaces, pp.wForwardRefPictureIndex, &forward_key))
+  if (!intra && !dxva::surface_key(picture, config_.surfaces, pp.wForwardRefPictureIndex, &forward_key)) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "wForwardRefPictureIndex is out of range");
-  if (backward_prediction && !dxva::surface_key(picture, config_.surfaces, pp.wBackwardRefPictureIndex, &backward_key))
+  if (backward_prediction && !dxva::surface_key(picture, config_.surfaces, pp.wBackwardRefPictureIndex, &backward_key)) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "wBackwardRefPictureIndex is out of range");
 
   // --- the slices, back to back
-  if (picture.slice_control.size() % sizeof(SliceInfoVc1) != 0) return refuse(out, DxvaResult::Invalid, "the slice control buffer is not a whole number of DXVA_SliceInfo");
+  if (picture.slice_control.size() % sizeof(SliceInfoVc1) != 0) [[unlikely]] return refuse(out, DxvaResult::Invalid, "the slice control buffer is not a whole number of DXVA_SliceInfo");
   const uint64_t slice_count = picture.slice_control.size() / sizeof(SliceInfoVc1);
-  if (slice_count > kMaxSlices) return refuse(out, DxvaResult::Invalid, "too many slices");
+  if (slice_count > kMaxSlices) [[unlikely]] return refuse(out, DxvaResult::Invalid, "too many slices");
   data_.clear();
   ByteReader sr(picture.slice_control);
   for (uint64_t i = 0; i < slice_count; ++i) {
     SliceInfoVc1 si;
-    if (!dxva::read_mpeg2_slice_info(sr, &si)) return refuse(out, DxvaResult::Invalid, "the slice control buffer is truncated");
-    if (si.wBadSliceChopping != 0) return refuse(out, DxvaResult::Unsupported, "a slice split over several bitstream buffers (wBadSliceChopping)");
-    if (si.bStartCodeBitOffset != 0) return refuse(out, DxvaResult::Unsupported, "a slice whose data does not begin at the first bit of a byte");
+    if (!dxva::read_mpeg2_slice_info(sr, &si)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "the slice control buffer is truncated");
+    if (si.wBadSliceChopping != 0) [[unlikely]] return refuse(out, DxvaResult::Unsupported, "a slice split over several bitstream buffers (wBadSliceChopping)");
+    if (si.bStartCodeBitOffset != 0) [[unlikely]] return refuse(out, DxvaResult::Unsupported, "a slice whose data does not begin at the first bit of a byte");
     const uint64_t bytes = (uint64_t{si.dwSliceBitsInBuffer} + 7) / 8;
     ConstByteView slice;
-    if (bytes == 0 || !picture.bitstream.try_subview(si.dwSliceDataLocation, bytes, &slice)) return refuse(out, DxvaResult::Invalid, "a slice outside the bitstream buffer");
+    if (bytes == 0 || !picture.bitstream.try_subview(si.dwSliceDataLocation, bytes, &slice)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "a slice outside the bitstream buffer");
     if (advanced) {
       // The program puts the start code in front of each piece: the frame's (0D; a second field's 0C), then the slices' (0B). A first piece without one is taken too.
       const bool start_code = slice.size() >= 4 && slice[0] == 0 && slice[1] == 0 && slice[2] == 1;
-      if (i == 0 && start_code && slice[3] != (second_field ? dxva::kVc1StartCodeField : dxva::kVc1StartCodeFrame))
+      if (i == 0 && start_code && slice[3] != (second_field ? dxva::kVc1StartCodeField : dxva::kVc1StartCodeFrame)) [[unlikely]]
         return refuse(out, DxvaResult::Invalid, "the first slice does not begin with the frame start code (00 00 01 0D; a second field's 00 00 01 0C)");
-      if (i > 0 && (!start_code || slice[3] != dxva::kVc1StartCodeSlice)) return refuse(out, DxvaResult::Invalid, "a slice after the first that does not begin with a slice start code (00 00 01 0B)");
+      if (i > 0 && (!start_code || slice[3] != dxva::kVc1StartCodeSlice)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "a slice after the first that does not begin with a slice start code (00 00 01 0B)");
     }
-    if (!data_.append(slice)) return refuse(out, DxvaResult::Invalid, "out of memory");
+    if (!data_.append(slice)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "out of memory");
   }
 
   // --- the pictures: the references (missing ones are grey), and where this one goes
@@ -339,14 +339,14 @@ DxvaResult DxvaVc1Decoder::decode(const DxvaPicture& picture, DxvaDecodedPicture
   const bool into_reference = (!intra && forward_key == key) || (backward_prediction && backward_key == key);
   bool fresh = false;
   Vc1Surface* target = surfaces_.claim(key, ArrayView<const uint32_t>(keep, keep_count), &fresh);
-  if (!target) return refuse(out, DxvaResult::Invalid, "no surface entry is free");
-  if (second_field && (fresh || !target->decoded)) return refuse(out, DxvaResult::Invalid, "a second field whose first field is not in the surface");
+  if (!target) [[unlikely]] return refuse(out, DxvaResult::Invalid, "no surface entry is free");
+  if (second_field && (fresh || !target->decoded)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "a second field whose first field is not in the surface");
   vc1::Core::ExternalPicture ext;
   Vc1Surface* forward_surface = nullptr;
   Vc1Surface* backward_surface = nullptr;
   ext.forward = intra ? nullptr : reference(forward_key, &forward_surface);
   ext.backward = backward_prediction ? reference(backward_key, &backward_surface) : nullptr;
-  if ((!intra && !ext.forward) || (backward_prediction && !ext.backward)) return refuse(out, DxvaResult::Invalid, "out of memory");
+  if ((!intra && !ext.forward) || (backward_prediction && !ext.backward)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "out of memory");
   // The intensity compensation tables (a missing reference reads its grey samples as they are). The forward reference's: what the picture after it that this
   // one depends on did to it (a B picture: its backward anchor, when that predicted from the same reference; a second field: its first field), else its own. The
   // backward reference's: its own. The target's: a second field's starts as its first field left it.
@@ -375,7 +375,7 @@ DxvaResult DxvaVc1Decoder::decode(const DxvaPicture& picture, DxvaDecodedPicture
   ext.refdist = refdist;
   ext.target = into_reference ? &scratch_ : &target->picture;
   // (a second field decoded into a surface it also predicts from: the copy gets the first field first)
-  if (second_field && into_reference && !copy_picture(allocator_, scratch_, target->picture)) return refuse(out, DxvaResult::Invalid, "out of memory");
+  if (second_field && into_reference && !copy_picture(allocator_, scratch_, target->picture)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "out of memory");
   if (!into_reference && !second_field) target->decoded = false;
   const auto fail = [&](DxvaResult result, const char* detail) {
     if (!into_reference) target->decoded = false;
@@ -395,23 +395,23 @@ DxvaResult DxvaVc1Decoder::decode(const DxvaPicture& picture, DxvaDecodedPicture
   }
   // --- what both the parameters and the bitstream say must agree
   const bool header_intra = header.type == vc1::kPictureI || header.type == vc1::kPictureBI, header_b = header.type == vc1::kPictureB;
-  if (header_intra != intra || header_b != backward_prediction) return fail(DxvaResult::Invalid, "bPicIntra / bPicBackwardPrediction are not the type of the picture in the bitstream");
-  if ((header.fcm != vc1::kFcmProgressive) != interlaced) return fail(DxvaResult::Invalid, "bPicExtrapolation is not the frame coding mode (FCM) of the bitstream");
+  if (header_intra != intra || header_b != backward_prediction) [[unlikely]] return fail(DxvaResult::Invalid, "bPicIntra / bPicBackwardPrediction are not the type of the picture in the bitstream");
+  if ((header.fcm != vc1::kFcmProgressive) != interlaced) [[unlikely]] return fail(DxvaResult::Invalid, "bPicExtrapolation is not the frame coding mode (FCM) of the bitstream");
   if (field) {
     // The first field is the top one when TFF is set.
     const bool top = header.tff != second_field;
-    if (pp.bPicStructure != (top ? dxva::kVc1StructureTopField : dxva::kVc1StructureBottomField))
+    if (pp.bPicStructure != (top ? dxva::kVc1StructureTopField : dxva::kVc1StructureBottomField)) [[unlikely]]
       return fail(DxvaResult::Invalid, "bPicStructure is not the field the bitstream's field order (TFF) makes this one");
   }
-  if (!advanced && ((pp.bPicDeblocked & dxva::kVc1DeblockedRangeRedFrame) != 0) != header.rangeredfrm)
+  if (!advanced && ((pp.bPicDeblocked & dxva::kVc1DeblockedRangeRedFrame) != 0) != header.rangeredfrm) [[unlikely]]
     return fail(DxvaResult::Invalid, "bit 5 of bPicDeblocked is not the RANGEREDFRM of the bitstream");
   if ((pp.bBidirectionalAveragingMode & dxva::kVc1AveragingIntensityComp) != 0) {
     const uint16_t scale = static_cast<uint16_t>(field ? header.lumscale << 8 | header.lumscale2 : header.lumscale);
     const uint16_t shift = static_cast<uint16_t>(field ? header.lumshift << 8 | header.lumshift2 : header.lumshift);
-    if (header.type != vc1::kPictureP || !header.use_ic || pp.wBitstreamFcodes != scale || pp.wBitstreamPCEelements != shift)
+    if (header.type != vc1::kPictureP || !header.use_ic || pp.wBitstreamFcodes != scale || pp.wBitstreamPCEelements != shift) [[unlikely]]
       return fail(DxvaResult::Invalid, "the intensity compensation of the parameters (wBitstreamFcodes / wBitstreamPCEelements) is not the bitstream's LUMSCALE / LUMSHIFT");
   }
-  if (into_reference && !copy_picture(allocator_, target->picture, scratch_)) {
+  if (into_reference && !copy_picture(allocator_, target->picture, scratch_)) [[unlikely]] {
     target->decoded = false;
     return refuse(out, DxvaResult::Invalid, "out of memory");
   }
@@ -431,7 +431,7 @@ DxvaResult DxvaVc1Decoder::decode(const DxvaPicture& picture, DxvaDecodedPicture
       target->has_applied = false;   // (an intra first field: the second field may still predict)
     }
   }
-  if (!to_nv12(target->picture, mb_height)) return refuse(out, DxvaResult::Invalid, "out of memory");
+  if (!to_nv12(target->picture, mb_height)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "out of memory");
   out->frame = out_.frame();
   out->frame.limited_range = true;
   out->frame.keyframe = header.type == vc1::kPictureI;

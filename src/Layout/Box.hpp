@@ -156,7 +156,7 @@ class BoxTree {
   }
   // Puts `child` last among the children of `parent`. False if memory ran out.
   bool append(BoxId parent, BoxId child) {
-    if (!box(parent).children.push_back(child)) return false;
+    if (!box(parent).children.push_back(child)) [[unlikely]] return false;
     box(child).parent = parent;
     return true;
   }

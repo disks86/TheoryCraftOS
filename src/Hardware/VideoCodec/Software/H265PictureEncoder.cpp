@@ -1888,14 +1888,14 @@ bool PictureEncoder::write_slices(ByteBuffer* out, List<H265EncSlice>* slices, b
       cw.terminate(ctb + 1 == end ? 1 : 0);   // end_of_slice_segment_flag
     }
     w.align_zero();
-    if (!w.ok()) return false;
+    if (!w.ok()) [[unlikely]] return false;
     H265EncSlice rec;
     rec.offset = out->size();
     uint64_t hb = 0;
-    if (!put_nal(out, nal_type, pic_->temporal_id, w.bytes(), header_bytes, &hb)) return false;
+    if (!put_nal(out, nal_type, pic_->temporal_id, w.bytes(), header_bytes, &hb)) [[unlikely]] return false;
     rec.size = out->size() - rec.offset;
     rec.header_bits = hb * 8;
-    if (!slices->push_back(rec)) return false;
+    if (!slices->push_back(rec)) [[unlikely]] return false;
   }
   return true;
 }
@@ -1967,11 +1967,11 @@ bool PictureEncoder::decode(ConstByteView stream, ArrayView<const H265EncSlice> 
     return p;
   };
   for (int i = 0; i < n_before_; ++i)
-    if (!(e.st_before[i] = make(st_before_[i], false))) return false;
+    if (!(e.st_before[i] = make(st_before_[i], false))) [[unlikely]] return false;
   for (int i = 0; i < n_after_; ++i)
-    if (!(e.st_after[i] = make(st_after_[i], false))) return false;
+    if (!(e.st_after[i] = make(st_after_[i], false))) [[unlikely]] return false;
   for (int i = 0; i < n_lt_; ++i)
-    if (!(e.lt_curr[i] = make(lt_curr_[i], true))) return false;
+    if (!(e.lt_curr[i] = make(lt_curr_[i], true))) [[unlikely]] return false;
   e.st_before_count = n_before_;
   e.st_after_count = n_after_;
   e.lt_count = n_lt_;
@@ -2128,30 +2128,30 @@ H265EncResult PictureEncoder::prepare(const H265EncPicture& pic, const EncPlanes
   w8_ = ctb_w_ << (log2_ctb_ - 3);
   h8_ = ctb_h_ << (log2_ctb_ - 3);
   const uint64_t ctbs = static_cast<uint64_t>(ctb_w_) * ctb_h_;
-  if (pic.pps_id > 63 || pic.temporal_id > 6 || pic.poc < 0 || pic.qp < -qp_bd_ || pic.qp > 51 || static_cast<uint8_t>(pic.type) > 3)
+  if (pic.pps_id > 63 || pic.temporal_id > 6 || pic.poc < 0 || pic.qp < -qp_bd_ || pic.qp > 51 || static_cast<uint8_t>(pic.type) > 3) [[unlikely]]
     return H265EncResult::PictureControlNotSupported;
-  if (pic.type == H265EncFrameType::Idr && (pic.poc != 0 || pic.temporal_id != 0)) return H265EncResult::PictureControlNotSupported;
+  if (pic.type == H265EncFrameType::Idr && (pic.poc != 0 || pic.temporal_id != 0)) [[unlikely]] return H265EncResult::PictureControlNotSupported;
   slice_type_ = pic.type == H265EncFrameType::B ? kSliceB : pic.type == H265EncFrameType::P ? kSliceP : kSliceI;
   // the reference picture set
   n_neg_ = n_pos_ = n_ltall_ = n_before_ = n_after_ = n_lt_ = 0;
   if (pic.type != H265EncFrameType::Idr) {
-    if (pic.dpb.size() > kH265EncMaxReferences) return H265EncResult::PictureControlNotSupported;
+    if (pic.dpb.size() > kH265EncMaxReferences) [[unlikely]] return H265EncResult::PictureControlNotSupported;
     const int32_t max_lsb = 1 << seq.log2_max_poc_lsb;
     const int32_t cur_msb = pic.poc - (pic.poc & (max_lsb - 1));
     for (uint64_t k = 0; k < pic.dpb.size(); ++k) {
       const H265EncReference& r = pic.dpb[k];
-      if (r.picture.width != seq.width || r.picture.height != seq.height || !r.picture.fits()) return H265EncResult::InvalidReferences;
-      if (r.poc == pic.poc || r.poc < 0) return H265EncResult::PictureControlNotSupported;
+      if (r.picture.width != seq.width || r.picture.height != seq.height || !r.picture.fits()) [[unlikely]] return H265EncResult::InvalidReferences;
+      if (r.poc == pic.poc || r.poc < 0) [[unlikely]] return H265EncResult::PictureControlNotSupported;
       for (uint64_t j = 0; j < k; ++j)
-        if (pic.dpb[j].poc == r.poc) return H265EncResult::PictureControlNotSupported;
+        if (pic.dpb[j].poc == r.poc) [[unlikely]] return H265EncResult::PictureControlNotSupported;
       if (r.long_term) {
-        if (!seq.long_term_refs || r.poc > pic.poc) return H265EncResult::PictureControlNotSupported;
+        if (!seq.long_term_refs || r.poc > pic.poc) [[unlikely]] return H265EncResult::PictureControlNotSupported;
         lt_[n_ltall_++] = static_cast<int>(k);
       } else if (r.poc < pic.poc) {
-        if (pic.poc - r.poc > 32768) return H265EncResult::PictureControlNotSupported;
+        if (pic.poc - r.poc > 32768) [[unlikely]] return H265EncResult::PictureControlNotSupported;
         neg_[n_neg_++] = static_cast<int>(k);
       } else {
-        if (r.poc - pic.poc > 32768) return H265EncResult::PictureControlNotSupported;
+        if (r.poc - pic.poc > 32768) [[unlikely]] return H265EncResult::PictureControlNotSupported;
         pos_[n_pos_++] = static_cast<int>(k);
       }
     }
@@ -2173,17 +2173,17 @@ H265EncResult PictureEncoder::prepare(const H265EncPicture& pic, const EncPlanes
     sort(lt_, n_ltall_, [&](int a, int b) { return cycle(a) < cycle(b); });
     for (int i = 0; i < n_neg_; ++i)
       if (pic.dpb[static_cast<uint64_t>(neg_[i])].used_by_current) {
-        if (n_before_ == 8) return H265EncResult::PictureControlNotSupported;
+        if (n_before_ == 8) [[unlikely]] return H265EncResult::PictureControlNotSupported;
         st_before_[n_before_++] = neg_[i];
       }
     for (int i = 0; i < n_pos_; ++i)
       if (pic.dpb[static_cast<uint64_t>(pos_[i])].used_by_current) {
-        if (n_after_ == 8) return H265EncResult::PictureControlNotSupported;
+        if (n_after_ == 8) [[unlikely]] return H265EncResult::PictureControlNotSupported;
         st_after_[n_after_++] = pos_[i];
       }
     for (int i = 0; i < n_ltall_; ++i)
       if (pic.dpb[static_cast<uint64_t>(lt_[i])].used_by_current) {
-        if (n_lt_ == 8) return H265EncResult::PictureControlNotSupported;
+        if (n_lt_ == 8) [[unlikely]] return H265EncResult::PictureControlNotSupported;
         lt_curr_[n_lt_++] = lt_[i];
       }
   }
@@ -2202,34 +2202,34 @@ H265EncResult PictureEncoder::prepare(const H265EncPicture& pic, const EncPlanes
     for (int i = 0; i < ns; ++i) temp[nt++] = second[i];
     for (int i = 0; i < n_lt_; ++i) temp[nt++] = lt_curr_[i];
     const ArrayView<const uint8_t> final_list = pic.list[l];
-    if (final_list.empty() || final_list.size() > 15 || total == 0) return H265EncResult::InvalidReferences;
+    if (final_list.empty() || final_list.size() > 15 || total == 0) [[unlikely]] return H265EncResult::InvalidReferences;
     num_ref_[l] = static_cast<int>(final_list.size());
     for (int i = 0; i < num_ref_[l]; ++i) {
       const int d = final_list[static_cast<uint64_t>(i)];
-      if (d >= static_cast<int>(pic.dpb.size()) || !pic.dpb[static_cast<uint64_t>(d)].used_by_current) return H265EncResult::InvalidReferences;
+      if (d >= static_cast<int>(pic.dpb.size()) || !pic.dpb[static_cast<uint64_t>(d)].used_by_current) [[unlikely]] return H265EncResult::InvalidReferences;
       int entry = -1;
       for (int k = 0; k < nt && entry < 0; ++k)
         if (temp[k] == d) entry = k;
-      if (entry < 0) return H265EncResult::InvalidReferences;
+      if (entry < 0) [[unlikely]] return H265EncResult::InvalidReferences;
       list_entry_[l][i] = entry;
       if (temp[i % nt] != d) modify_[l] = true;
       list_[l][i] = {d, pic.dpb[static_cast<uint64_t>(d)].poc, pic.dpb[static_cast<uint64_t>(d)].long_term};
     }
     const ArrayView<const uint32_t> given = pic.modification[l];
     if (!given.empty()) {
-      if (given.size() != static_cast<uint64_t>(num_ref_[l])) return H265EncResult::PictureControlNotSupported;
+      if (given.size() != static_cast<uint64_t>(num_ref_[l])) [[unlikely]] return H265EncResult::PictureControlNotSupported;
       for (int i = 0; i < num_ref_[l]; ++i) {
         const uint32_t e = given[static_cast<uint64_t>(i)];
-        if (e >= static_cast<uint32_t>(total) || temp[e] != final_list[static_cast<uint64_t>(i)]) return H265EncResult::PictureControlNotSupported;
+        if (e >= static_cast<uint32_t>(total) || temp[e] != final_list[static_cast<uint64_t>(i)]) [[unlikely]] return H265EncResult::PictureControlNotSupported;
         list_entry_[l][i] = static_cast<int>(e);
       }
       modify_[l] = total > 1;
     }
-    if (modify_[l] && total <= 1) return H265EncResult::InvalidReferences;
+    if (modify_[l] && total <= 1) [[unlikely]] return H265EncResult::InvalidReferences;
   }
   // slices
   const uint32_t count = H265PictureEncoder::slice_count(pic.slice_mode, pic.slice_value, static_cast<uint32_t>(ctb_w_), static_cast<uint32_t>(ctb_h_));
-  if (count == 0) return H265EncResult::SubregionLayoutNotSupported;
+  if (count == 0) [[unlikely]] return H265EncResult::SubregionLayoutNotSupported;
   slice_bounds_.clear();
   for (uint32_t s = 0; s <= count; ++s) {
     uint64_t start;
@@ -2239,16 +2239,16 @@ H265EncResult PictureEncoder::prepare(const H265EncPicture& pic, const EncPlanes
       case H265EncSliceMode::SlicesPerFrame: start = uint64_t{s} * ctbs / count; break;
       default: start = s == 0 ? 0 : ctbs;
     }
-    if (!slice_bounds_.push_back(static_cast<uint32_t>(start < ctbs ? start : ctbs))) return H265EncResult::NoMemory;
+    if (!slice_bounds_.push_back(static_cast<uint32_t>(start < ctbs ? start : ctbs))) [[unlikely]] return H265EncResult::NoMemory;
   }
   slice_count_ = count;
   // the planes and maps
   if (!rec_[0].reset(static_cast<uint64_t>(W_) * H_) || !rec_[1].reset(static_cast<uint64_t>(cw_) * ch_) || !rec_[2].reset(static_cast<uint64_t>(cw_) * ch_) ||
       !coef_[0].reset(static_cast<uint64_t>(W_) * H_) || !coef_[1].reset(static_cast<uint64_t>(cw_) * ch_) || !coef_[2].reset(static_cast<uint64_t>(cw_) * ch_) ||
-      !cells_.reset(static_cast<uint64_t>(w8_) * h8_) || !ctb_qp_.reset(ctbs) || !ctb_sao_.reset(ctbs))
+      !cells_.reset(static_cast<uint64_t>(w8_) * h8_) || !ctb_qp_.reset(ctbs) || !ctb_sao_.reset(ctbs)) [[unlikely]]
     return H265EncResult::NoMemory;
   // the quantizers of the blocks (before the limits of cu_qp_delta, which the decisions apply)
-  if (!pic.qp_map.empty() && pic.qp_map.size() != ctbs) return H265EncResult::PictureControlNotSupported;
+  if (!pic.qp_map.empty() && pic.qp_map.size() != ctbs) [[unlikely]] return H265EncResult::PictureControlNotSupported;
   for (uint64_t i = 0; i < ctbs; ++i) {
     int q = pic.qp;
     if (!pic.qp_map.empty()) q = pic.qp_map_absolute ? pic.qp_map[i] : q + pic.qp_map[i];
@@ -2267,7 +2267,7 @@ H265EncResult PictureEncoder::prepare(const H265EncPicture& pic, const EncPlanes
       }
     const uint64_t luma = static_cast<uint64_t>(W_) * H_;
     motion_blocks_ = ((W_ + 15) / 16) * ((H_ + 15) / 16);
-    if (!luma8_.reset(luma * 2) || !motion_.reset(static_cast<uint64_t>(motion_blocks_) * nr)) return H265EncResult::NoMemory;
+    if (!luma8_.reset(luma * 2) || !motion_.reset(static_cast<uint64_t>(motion_blocks_) * nr)) [[unlikely]] return H265EncResult::NoMemory;
     const int shift = bd_ - 8;
     for (uint64_t i = 0; i < luma; ++i) luma8_[i] = static_cast<uint8_t>(src.y[i] >> shift);
     for (int k = 0; k < nr; ++k) {
@@ -2275,7 +2275,7 @@ H265EncResult PictureEncoder::prepare(const H265EncPicture& pic, const EncPlanes
       for (uint64_t i = 0; i < luma; ++i) luma8_[luma + i] = static_cast<uint8_t>(ry[i] >> shift);
       const LumaPlane cur{ConstByteView(luma8_.view().subview(0, luma)), W_, H_, W_};
       const LumaPlane ref{ConstByteView(luma8_.view().subview(luma, luma)), W_, H_, W_};
-      if (!estimate_motion(cur, ref, 16, ArrayView<const MotionVector>(), motion_.view().subview(static_cast<uint64_t>(k) * motion_blocks_, motion_blocks_)))
+      if (!estimate_motion(cur, ref, 16, ArrayView<const MotionVector>(), motion_.view().subview(static_cast<uint64_t>(k) * motion_blocks_, motion_blocks_))) [[unlikely]]
         return H265EncResult::NoMemory;
       motion_slot_[refs[k]] = k;
     }
@@ -2285,12 +2285,12 @@ H265EncResult PictureEncoder::prepare(const H265EncPicture& pic, const EncPlanes
 
 H265EncResult PictureEncoder::encode(const H265EncPicture& pic, const EncPlanes16& src, const EncWritablePlanes16& rec, ByteBuffer* out, List<H265EncSlice>* slices,
                                      EncStatistics* stats) {
-  if (!core_) return H265EncResult::NoMemory;
-  if (!out || !slices || !H265PictureEncoder::sequence_valid(pic.seq)) return H265EncResult::PictureControlNotSupported;
-  if (src.width != pic.seq.width || src.height != pic.seq.height || !src.fits() || rec.width != pic.seq.width || rec.height != pic.seq.height || !rec.fits())
+  if (!core_) [[unlikely]] return H265EncResult::NoMemory;
+  if (!out || !slices || !H265PictureEncoder::sequence_valid(pic.seq)) [[unlikely]] return H265EncResult::PictureControlNotSupported;
+  if (src.width != pic.seq.width || src.height != pic.seq.height || !src.fits() || rec.width != pic.seq.width || rec.height != pic.seq.height || !rec.fits()) [[unlikely]]
     return H265EncResult::PictureControlNotSupported;
   const H265EncResult r = prepare(pic, src);
-  if (r != H265EncResult::Ok) return r;
+  if (r != H265EncResult::Ok) [[unlikely]] return r;
   // 1. decisions, coding tree block by coding tree block, slice by slice
   for (uint32_t s = 0; s < slice_count_; ++s) {
     slice_start_ = static_cast<int>(slice_bounds_[s]);
@@ -2321,7 +2321,7 @@ H265EncResult PictureEncoder::encode(const H265EncPicture& pic, const EncPlanes1
   drift_ = 0;
   if (check_drift) {
     pass_.clear();
-    if (!write_slices(&pass_, &slices_tmp_, false, true)) return H265EncResult::NoMemory;
+    if (!write_slices(&pass_, &slices_tmp_, false, true)) [[unlikely]] return H265EncResult::NoMemory;
     if (!decode(pass_.view(), slices_tmp_.view(), true)) {
       drift_ = ~uint64_t{0};
     } else {
@@ -2332,8 +2332,8 @@ H265EncResult PictureEncoder::encode(const H265EncPicture& pic, const EncPlanes1
   }
   if (pic.seq.sao) {
     pass_.clear();
-    if (!write_slices(&pass_, &slices_tmp_, false, false)) return H265EncResult::NoMemory;
-    if (!decode(pass_.view(), slices_tmp_.view(), false)) return H265EncResult::NoMemory;
+    if (!write_slices(&pass_, &slices_tmp_, false, false)) [[unlikely]] return H265EncResult::NoMemory;
+    if (!decode(pass_.view(), slices_tmp_.view(), false)) [[unlikely]] return H265EncResult::NoMemory;
     choose_sao();
   }
   EncStatistics local;
@@ -2341,10 +2341,10 @@ H265EncResult PictureEncoder::encode(const H265EncPicture& pic, const EncPlanes1
   nal_.clear();
   const bool written = write_slices(&nal_, slices, pic.seq.sao, false);
   stats_ = nullptr;
-  if (!written) return H265EncResult::NoMemory;
-  if (!decode(nal_.view(), slices->view(), false)) return H265EncResult::NoMemory;
+  if (!written) [[unlikely]] return H265EncResult::NoMemory;
+  if (!decode(nal_.view(), slices->view(), false)) [[unlikely]] return H265EncResult::NoMemory;
   const uint64_t base = out->size();
-  if (!out->append(nal_.view())) return H265EncResult::NoMemory;
+  if (!out->append(nal_.view())) [[unlikely]] return H265EncResult::NoMemory;
   for (H265EncSlice& s : slices->view()) s.offset += base;
   for (int c = 0; c < 3; ++c) {
     const ArrayView<uint16_t> d = c == 0 ? rec.y : c == 1 ? rec.u : rec.v;
@@ -2366,7 +2366,7 @@ bool H265PictureEncoder::sequence_valid(const H265EncSequence& s) {
   if (s.bit_depth != 8 && s.bit_depth != 10) return false;
   if (s.log2_ctb < 4 || s.log2_ctb > 6 || s.log2_min_cb < 3 || s.log2_min_cb > s.log2_ctb) return false;
   if (s.log2_min_tb < 2 || s.log2_min_tb >= s.log2_min_cb || s.log2_max_tb < 3 || s.log2_max_tb > 5 || s.log2_max_tb > s.log2_ctb || s.log2_max_tb < s.log2_min_tb) return false;
-  if (s.max_th_depth_inter > s.log2_ctb - s.log2_min_tb || s.max_th_depth_intra > s.log2_ctb - s.log2_min_tb) return false;
+  if (s.max_th_depth_inter > s.log2_ctb - s.log2_min_tb || s.max_th_depth_intra > s.log2_ctb - s.log2_min_tb) [[unlikely]] return false;
   if (s.log2_max_poc_lsb < 4 || s.log2_max_poc_lsb > 16) return false;
   const uint32_t min_cb = 1u << s.log2_min_cb;
   if (s.width < 16 || s.height < 16 || s.width > 8192 || s.height > 4320 || s.width % min_cb || s.height % min_cb) return false;
@@ -2390,7 +2390,7 @@ H265EncResult H265PictureEncoder::encode(const H265EncPicture& picture, const En
                                          List<H265EncSlice>* slices, EncStatistics* statistics) {
   if (!core_) {
     core_ = UniquePointer<h265::PictureEncoder>::make(allocator_, allocator_);
-    if (!core_) return H265EncResult::NoMemory;
+    if (!core_) [[unlikely]] return H265EncResult::NoMemory;
   }
   core_->check_drift = check_drift_;
   const H265EncResult r = core_->encode(picture, source, reconstruction, out, slices, statistics);
@@ -2449,7 +2449,7 @@ bool H265PictureEncoder::write_parameter_sets(const H265EncSequence& seq, uint32
     w.bit(0);       // vps_timing_info_present_flag
     w.bit(0);       // vps_extension_flag
     w.trailing();
-    if (!w.ok() || !h265::put_nal(out, h265::kVps, 0, w.bytes(), 0, nullptr)) return false;
+    if (!w.ok() || !h265::put_nal(out, h265::kVps, 0, w.bytes(), 0, nullptr)) [[unlikely]] return false;
   }
   {
     h265::BitWriter w(a);
@@ -2491,7 +2491,7 @@ bool H265PictureEncoder::write_parameter_sets(const H265EncSequence& seq, uint32
     w.bit(0);   // vui_parameters_present_flag
     w.bit(0);   // sps_extension_present_flag
     w.trailing();
-    if (!w.ok() || !h265::put_nal(out, h265::kSpsNal, 0, w.bytes(), 0, nullptr)) return false;
+    if (!w.ok() || !h265::put_nal(out, h265::kSpsNal, 0, w.bytes(), 0, nullptr)) [[unlikely]] return false;
   }
   {
     h265::BitWriter w(a);
@@ -2529,7 +2529,7 @@ bool H265PictureEncoder::write_parameter_sets(const H265EncSequence& seq, uint32
     w.bit(0);       // slice_segment_header_extension_present_flag
     w.bit(0);       // pps_extension_present_flag
     w.trailing();
-    if (!w.ok() || !h265::put_nal(out, h265::kPpsNal, 0, w.bytes(), 0, nullptr)) return false;
+    if (!w.ok() || !h265::put_nal(out, h265::kPpsNal, 0, w.bytes(), 0, nullptr)) [[unlikely]] return false;
   }
   return true;
 }

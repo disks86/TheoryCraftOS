@@ -31,7 +31,7 @@ struct Raw {
 uint32_t be32(ConstByteView d, uint64_t at) { return (uint32_t{d[at]} << 24) | (uint32_t{d[at + 1]} << 16) | (uint32_t{d[at + 2]} << 8) | d[at + 3]; }
 uint16_t be16(ConstByteView d, uint64_t at) { return static_cast<uint16_t>((d[at] << 8) | d[at + 1]); }
 bool tag_is(ConstByteView d, uint64_t at, const char* tag) {
-  if (at + 4 > d.size()) return false;
+  if (at + 4 > d.size()) [[unlikely]] return false;
   for (int i = 0; i < 4; ++i)
     if (d[at + i] != static_cast<uint8_t>(tag[i])) return false;
   return true;
@@ -82,7 +82,7 @@ bool read_track(allocators::IAllocator& allocator, ConstByteView d, uint64_t beg
           r.tick = tick;
           r.status = 0xFF;
           r.tempo = (uint32_t{d[at]} << 16) | (uint32_t{d[at + 1]} << 8) | d[at + 2];
-          if (r.tempo && !out->push_back(r)) return false;
+          if (r.tempo && !out->push_back(r)) [[unlikely]] return false;
         }
         at += len;
         if (type == 0x2F) break;   // end of track
@@ -103,7 +103,7 @@ bool read_track(allocators::IAllocator& allocator, ConstByteView d, uint64_t beg
     r.status = status;
     r.data1 = d[at++] & 0x7F;
     r.data2 = two ? (d[at++] & 0x7F) : 0;
-    if (!out->push_back(r)) return false;
+    if (!out->push_back(r)) [[unlikely]] return false;
   }
   (void)allocator;
   *length = tick;
@@ -153,14 +153,14 @@ bool Sequence::parse(ConstByteView file) {
     if (!tag_is(d, position - length - 8, "MTrk")) continue;
     const uint64_t first = raw.count();
     uint64_t ticks = 0;
-    if (!starts.push_back(first) || !read_track(allocator_, d, body, end, &raw, &ticks)) return false;
+    if (!starts.push_back(first) || !read_track(allocator_, d, body, end, &raw, &ticks)) [[unlikely]] return false;
     if (offset)
       for (uint64_t i = first; i < raw.count(); ++i) raw[i].tick += offset;
     if (format == 2) offset += ticks;
-    if (raw.count() > kMaxEvents) return false;
+    if (raw.count() > kMaxEvents) [[unlikely]] return false;
   }
   if (starts.count() == 0) return false;
-  if (!starts.push_back(raw.count())) return false;
+  if (!starts.push_back(raw.count())) [[unlikely]] return false;
   format_ = format;
   tracks_ = static_cast<uint16_t>(starts.count() - 1);
 
@@ -175,7 +175,7 @@ bool Sequence::parse(ConstByteView file) {
   }
   List<uint64_t> next(allocator_);
   for (uint64_t t = 0; t + 1 < starts.count(); ++t)
-    if (!next.push_back(starts[t])) return false;
+    if (!next.push_back(starts[t])) [[unlikely]] return false;
   uint64_t segment_tick = 0, segment_us = 0;
   uint32_t tempo = 500000;
   auto time_of = [&](uint64_t tick) -> uint64_t {
@@ -203,7 +203,7 @@ bool Sequence::parse(ConstByteView file) {
     e.status = r.status;
     e.data1 = r.data1;
     e.data2 = r.data2;
-    if (events_.count() >= kMaxEvents || !events_.push_back(e)) return false;
+    if (events_.count() >= kMaxEvents || !events_.push_back(e)) [[unlikely]] return false;
   }
   return events_.count() > 0;
 }

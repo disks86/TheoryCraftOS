@@ -230,7 +230,7 @@ bool make_image_descriptor(ArrayView<uint32_t> out, const ImageDescriptor& d) {
 }
 
 bool decode_image_descriptor(ArrayView<const uint32_t> w, ImageDescriptor* d) {
-  if (w.size() < 8) return false;
+  if (w.size() < 8) [[unlikely]] return false;
   const uint32_t type = w[3] >> SQ_IMG_RSRC_WORD3__TYPE__SHIFT;
   if (type == kSQ_RSRC_IMG_2D) d->type = ImageType::Image2D;
   else if (type == kSQ_RSRC_IMG_3D) d->type = ImageType::Image3D;
@@ -288,7 +288,7 @@ bool make_sampler_descriptor(ArrayView<uint32_t> out, const SamplerDescriptor& s
 }
 
 bool decode_sampler_descriptor(ArrayView<const uint32_t> w, SamplerDescriptor* s) {
-  if (w.size() < 4) return false;
+  if (w.size() < 4) [[unlikely]] return false;
   s->clamp_x = w[0] & 7;
   s->clamp_y = (w[0] >> SQ_IMG_SAMP_WORD0__CLAMP_Y__SHIFT) & 7;
   s->clamp_z = (w[0] >> SQ_IMG_SAMP_WORD0__CLAMP_Z__SHIFT) & 7;
@@ -323,13 +323,13 @@ SampleStatus fetch(ITexelMemory& memory, const ImageDescriptor& d, const LevelLa
   if (d.format == TexelFormat::Rgba32Float) {
     for (uint32_t c = 0; c < 4; ++c) {
       uint32_t v;
-      if (!memory.read32(at + 4ull * c, &v)) return SampleStatus::Fault;
+      if (!memory.read32(at + 4ull * c, &v)) [[unlikely]] return SampleStatus::Fault;
       rgba[c] = bits_float(v);
     }
     return SampleStatus::Ok;
   }
   uint32_t word;
-  if (!memory.read32(at & ~3ull, &word)) return SampleStatus::Fault;
+  if (!memory.read32(at & ~3ull, &word)) [[unlikely]] return SampleStatus::Fault;
   if (d.format == TexelFormat::R8Unorm) {
     rgba[0] = static_cast<float>((word >> ((at & 3) * 8)) & 0xFF) / 255.0f;
     rgba[1] = rgba[2] = 0.0f;
@@ -381,10 +381,10 @@ struct Lookup {
 SampleStatus sample_image(ITexelMemory& memory, ArrayView<const uint32_t> image, ArrayView<const uint32_t> sampler, const SampleRequest& r, float out[4]) {
   ImageDescriptor d;
   SamplerDescriptor s;
-  if (!decode_image_descriptor(image, &d) || !decode_sampler_descriptor(sampler, &s)) return SampleStatus::Unsupported;
+  if (!decode_image_descriptor(image, &d) || !decode_sampler_descriptor(sampler, &s)) [[unlikely]] return SampleStatus::Unsupported;
   const bool cube = d.type == ImageType::Cube;
-  if (cube && !s.disable_cube_wrap && (s.bilinear || (s.min_bilinear_set && s.min_bilinear))) return SampleStatus::Unsupported;       // (filtering across the faces is not done)
-  if (s.unnormalized && (d.levels > 1 || d.type != ImageType::Image2D)) return SampleStatus::Unsupported;
+  if (cube && !s.disable_cube_wrap && (s.bilinear || (s.min_bilinear_set && s.min_bilinear))) [[unlikely]] return SampleStatus::Unsupported;       // (filtering across the faces is not done)
+  if (s.unnormalized && (d.levels > 1 || d.type != ImageType::Image2D)) [[unlikely]] return SampleStatus::Unsupported;
   static const float kBorders[3][4] = {{0, 0, 0, 0}, {0, 0, 0, 1}, {1, 1, 1, 1}};
   Lookup lookup{memory, d, {kBorders[s.border][0], kBorders[s.border][1], kBorders[s.border][2], kBorders[s.border][3]}};
 
@@ -414,7 +414,7 @@ SampleStatus sample_image(ITexelMemory& memory, ArrayView<const uint32_t> image,
   const uint32_t levels_used = l1 != l0 ? 2 : 1;
   for (uint32_t pass = 0; pass < levels_used; ++pass) {
     LevelLayout level;
-    if (!image_level(d, pass == 0 ? l0 : l1, &level)) return SampleStatus::Unsupported;
+    if (!image_level(d, pass == 0 ? l0 : l1, &level)) [[unlikely]] return SampleStatus::Unsupported;
     float c[4] = {0, 0, 0, 0};
     const bool one_d = is_1d(d.type);
     const float u = cube ? r.coord[0] - 1.0f : r.coord[0], v = cube ? r.coord[1] - 1.0f : r.coord[1];

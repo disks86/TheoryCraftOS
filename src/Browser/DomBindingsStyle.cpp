@@ -341,7 +341,7 @@ HostClass::Set style_set(Vm& vm, JsObject* o, JsString* key, const Value& value)
   const StringView k = key->view();
   if (k.empty() || (k.size() > 1 && k[0] == '_' && k[1] == '_') || style_method_name(k) || IS("length") || IS("parentRule")) return HostClass::Set::NotHandled;
   String text(vm.allocator());
-  if (!arg_text(vm, value, &text)) return HostClass::Set::Threw;
+  if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
   if (IS("cssText")) {
     dom::set_attribute(n, "style", text.view());
     return HostClass::Set::Handled;
@@ -1551,7 +1551,7 @@ bool token_list_get(Vm& vm, JsObject* o, JsString* key, Value* out) {
 HostClass::Set token_list_set(Vm& vm, JsObject* o, JsString* key, const Value& value) {
   if (!key->view().equals("value")) return HostClass::Set::NotHandled;
   String text(vm.allocator());
-  if (!arg_text(vm, value, &text)) return HostClass::Set::Threw;
+  if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
   dom::set_attribute(token_node(o), "class", text.view());
   return HostClass::Set::Handled;
 }
@@ -1566,9 +1566,9 @@ dom::Node* this_tokens(Vm& vm, const Value& self) {
 
 bool token_arg(Vm& vm, const Value& v, String* out) {
   if (!arg_string(vm, v, out)) return false;   // (null is the token "null")
-  if (out->empty()) return throw_dom(vm, "SyntaxError", "The token provided must not be empty.");
+  if (out->empty()) [[unlikely]] return throw_dom(vm, "SyntaxError", "The token provided must not be empty.");
   for (uint64_t i = 0; i < out->size(); ++i)
-    if (is_space((*out)[i])) return throw_dom(vm, "InvalidCharacterError", "The token provided contains HTML space characters, which are not valid in tokens.");
+    if (is_space((*out)[i])) [[unlikely]] return throw_dom(vm, "InvalidCharacterError", "The token provided contains HTML space characters, which are not valid in tokens.");
   return true;
 }
 
@@ -1662,7 +1662,7 @@ NATIVE(tokens_for_each) {
   dom::Node* n = this_tokens(vm, self);
   if (!n) return false;
   const Value fn = arg_at(args, argc, 0);
-  if (!Vm::is_callable(fn)) return vm.throw_error(ErrorKind::TypeError, "parameter 1 is not of type 'Function'.");
+  if (!Vm::is_callable(fn)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "parameter 1 is not of type 'Function'.");
   List<String> tokens(vm.allocator());
   tokens_of(vm.allocator(), n, &tokens);
   for (uint64_t i = 0; i < tokens.count(); ++i) {
@@ -1718,14 +1718,14 @@ HostClass::Set dataset_set(Vm& vm, JsObject* o, JsString* key, const Value& valu
   const StringView k = key->view();
   if (k.empty() || (k.size() > 1 && k[0] == '_' && k[1] == '_')) return HostClass::Set::NotHandled;
   for (uint64_t i = 0; i + 1 < k.size(); ++i) {   // (a name with a hyphen before a lower case letter would not survive the round trip)
-    if (k[i] == '-' && k[i + 1] >= 'a' && k[i + 1] <= 'z') {
+    if (k[i] == '-' && k[i + 1] >= 'a' && k[i + 1] <= 'z') [[unlikely]] {
       throw_dom(vm, "SyntaxError", "The property name contains a hyphen followed by a lower case letter.");
       return HostClass::Set::Threw;
     }
   }
   String attribute(vm.allocator()), text(vm.allocator());
   data_attribute(k, &attribute);
-  if (!arg_text(vm, value, &text)) return HostClass::Set::Threw;
+  if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
   dom::set_attribute(data_node(o), attribute.view(), text.view());
   return HostClass::Set::Handled;
 }
@@ -1784,7 +1784,7 @@ NATIVE(css_escape) {   // CSSOM 2.1 "serialize an identifier"
 
 NATIVE(css_supports_native) {   // CSS.supports(property, value) and CSS.supports(condition)
   String first(vm.allocator()), second(vm.allocator());
-  if (argc == 0) return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'supports' on 'CSS': 1 argument required, but only 0 present.");
+  if (argc == 0) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'supports' on 'CSS': 1 argument required, but only 0 present.");
   if (!arg_text(vm, args[0], &first)) return false;
   if (argc >= 2) {
     if (!arg_text(vm, args[1], &second)) return false;

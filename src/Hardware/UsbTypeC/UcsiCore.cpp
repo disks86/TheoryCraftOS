@@ -56,7 +56,7 @@ UcsiCore::Result UcsiCore::wait_for(uint32_t bits, uint32_t timeout_us, uint32_t
   for (uint64_t look = 0; look < max_looks; ++look) {
     uint32_t value = 0;
     if (!transport_.read_cci(&value)) {
-      if (++failures >= kTransportRetries) return Result::Transport;
+      if (++failures >= kTransportRetries) [[unlikely]] return Result::Transport;
     } else {
       failures = 0;
       note(value);
@@ -73,7 +73,7 @@ UcsiCore::Result UcsiCore::wait_for(uint32_t bits, uint32_t timeout_us, uint32_t
 
 UcsiCore::Result UcsiCore::acknowledge(bool command, uint32_t connector) {
   const uint64_t control = control_word(kAckCcCi, (command ? kAckCommandComplete : 0) | (connector ? kAckConnectorChange : 0));
-  if (!transport_.write_control(control)) return Result::Transport;
+  if (!transport_.write_control(control)) [[unlikely]] return Result::Transport;
   uint32_t cci = 0;
   return wait_for(kCciAckComplete, timing_.command_timeout_us, &cci);
 }
@@ -87,7 +87,7 @@ void UcsiCore::cancel() {
 
 UcsiCore::Result UcsiCore::reset() {
   pending_ = 0;
-  if (!transport_.write_control(control_word(kPpmReset))) return Result::Transport;
+  if (!transport_.write_control(control_word(kPpmReset))) [[unlikely]] return Result::Transport;
   const uint64_t start = clock_.now_us();
   const uint32_t pause = timing_.reset_poll_us ? timing_.reset_poll_us : 1;
   const uint64_t max_looks = uint64_t{timing_.reset_timeout_us} / pause + 16;
@@ -95,14 +95,14 @@ UcsiCore::Result UcsiCore::reset() {
   for (uint64_t look = 0; look < max_looks; ++look) {
     uint32_t cci = 0;
     if (!transport_.read_cci(&cci)) {
-      if (++failures >= kTransportRetries) return Result::Transport;
+      if (++failures >= kTransportRetries) [[unlikely]] return Result::Transport;
     } else {
       failures = 0;
       if (cci & kCciResetComplete) {
         pending_ = 0;
         return Result::Ok;
       }
-      if (cci != 0 && !transport_.write_control(control_word(kPpmReset))) return Result::Transport;   // still doing something else: reset again
+      if (cci != 0 && !transport_.write_control(control_word(kPpmReset))) [[unlikely]] return Result::Transport;   // still doing something else: reset again
     }
     if (clock_.now_us() - start >= timing_.reset_timeout_us) break;
     clock_.sleep_us(pause);
@@ -120,7 +120,7 @@ UcsiCore::Result UcsiCore::execute(uint64_t control, ByteView data, uint32_t* le
   } acknowledging(acknowledging_, ack_connector);
   *length = 0;
   ++commands_;
-  if (!transport_.write_control(control)) return Result::Transport;
+  if (!transport_.write_control(control)) [[unlikely]] return Result::Transport;
   uint32_t cci = 0;
   const Result waited = wait_for(kCciCommandComplete | kCciError | kCciNotSupported, timing_.command_timeout_us, &cci);
   if (waited == Result::Timeout) {
@@ -135,9 +135,9 @@ UcsiCore::Result UcsiCore::execute(uint64_t control, ByteView data, uint32_t* le
     const Result r = acknowledge(true, ack_connector);
     return r == Result::Ok ? Result::NotSupported : r;
   }
-  if (cci & kCciError) {
+  if (cci & kCciError) [[unlikely]] {
     const Result r = acknowledge(true, ack_connector);
-    if (r != Result::Ok) return r;
+    if (r != Result::Ok) [[unlikely]] return r;
     if (!in_error_status_ && control_command(control) != kGetErrorStatus) {
       in_error_status_ = true;
       uint8_t status[16] = {};
@@ -157,11 +157,11 @@ UcsiCore::Result UcsiCore::execute(uint64_t control, ByteView data, uint32_t* le
     return r == Result::Ok ? Result::Malformed : r;
   }
   uint8_t message[kMessageBytesV2] = {};
-  if (reported != 0 && !transport_.read_message_in(ByteView(message, reported))) return Result::Transport;
+  if (reported != 0 && !transport_.read_message_in(ByteView(message, reported))) [[unlikely]] return Result::Transport;
   const uint32_t copied = min32(reported, data.size());
   for (uint32_t i = 0; i < copied; ++i) data[i] = message[i];
   const Result r = acknowledge(true, ack_connector);
-  if (r != Result::Ok) return r;
+  if (r != Result::Ok) [[unlikely]] return r;
   *length = reported;
   return Result::Ok;
 }
@@ -170,18 +170,18 @@ UcsiCore::Result UcsiCore::initialize(UsbTypeCSnapshot* out) {
   const uint32_t generation = out->generation;
   *out = UsbTypeCSnapshot();
   out->generation = generation;
-  if (!transport_.read_version(&version_)) return Result::Transport;
+  if (!transport_.read_version(&version_)) [[unlikely]] return Result::Transport;
   out->ucsi_version = version_;
   Result r = reset();
-  if (r != Result::Ok) return r;
+  if (r != Result::Ok) [[unlikely]] return r;
   uint8_t data[kMessageBytesV2] = {};
   uint32_t length = 0;
   r = execute(control_word(kSetNotificationEnable, kNotifyCommandComplete | kNotifyError), ByteView(data), &length);
   if (fatal(r)) return r;
   r = execute(control_word(kGetCapability), ByteView(data), &length);
-  if (r != Result::Ok) return r;
+  if (r != Result::Ok) [[unlikely]] return r;
   Capability cap;
-  if (!decode_capability(ConstByteView(data, min32(length, sizeof data)), version_, &cap)) return Result::Malformed;
+  if (!decode_capability(ConstByteView(data, min32(length, sizeof data)), version_, &cap)) [[unlikely]] return Result::Malformed;
   features_ = cap.features;
   out->attributes = cap.attributes;
   out->features = cap.features;
@@ -258,13 +258,13 @@ UcsiCore::Result UcsiCore::read_details(UsbTypeCConnector* c) {
   if (!c->connected) return Result::Ok;
   if (c->power_mode == UsbTypeCPowerMode::PowerDelivery && (features_ & kFeaturePdoDetails)) {
     const Result r = read_pdos(c);
-    if (r != Result::Ok) return r;
+    if (r != Result::Ok) [[unlikely]] return r;
   }
   if (c->power_mode == UsbTypeCPowerMode::PowerDelivery) c->contract = decode_contract(c->contract.rdo, ArrayView<const UsbPdo>(c->source_pdos, c->source_pdo_count));
   else c->contract = UsbPdContract();
   if (c->partner_alt_mode && (features_ & kFeatureAltModeDetails)) {
     const Result r = read_alt_modes(c);
-    if (r != Result::Ok) return r;
+    if (r != Result::Ok) [[unlikely]] return r;
   }
   if (features_ & kFeatureCableDetails) {
     uint8_t data[16] = {};
@@ -285,7 +285,7 @@ UcsiCore::Result UcsiCore::read_status(UsbTypeCSnapshot* snapshot, uint32_t inde
   uint16_t change = 0;
   UsbTypeCConnector next = c;
   if (r == Result::Ok && !decode_connector_status(ConstByteView(data, min32(length, sizeof data)), version_, &next, &change)) r = Result::Malformed;
-  if (r != Result::Ok) {
+  if (r != Result::Ok) [[unlikely]] {
     c.status_valid = false;
     *changed = !usb_type_c_connector_equal(before, c);
     return r;
@@ -305,14 +305,14 @@ UcsiCore::Result UcsiCore::read_status(UsbTypeCSnapshot* snapshot, uint32_t inde
 
 UcsiCore::Result UcsiCore::refresh_connector(UsbTypeCSnapshot* snapshot, uint32_t index, bool* changed) {
   *changed = false;
-  if (index >= snapshot->connector_count) return Result::Malformed;
+  if (index >= snapshot->connector_count) [[unlikely]] return Result::Malformed;
   return read_status(snapshot, index, 0, changed);
 }
 
 UcsiCore::Result UcsiCore::service(UsbTypeCSnapshot* out, bool* changed) {
   *changed = false;
   uint32_t cci = 0;
-  if (!transport_.read_cci(&cci)) return Result::Transport;
+  if (!transport_.read_cci(&cci)) [[unlikely]] return Result::Transport;
   note(cci);
   // Each connector that reported a change, once per call: the PPM shows one connector at a time in CCI and the next one after the acknowledgement,
   // so the loop goes on while new ones come up; one that keeps reporting itself waits for the next call (it cannot hold the caller here).

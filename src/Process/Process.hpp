@@ -399,7 +399,7 @@ class Process {
   void set_image_information(const uint8_t (&bytes)[64]) { for (uint32_t i = 0; i < 64; ++i) image_information_[i] = bytes[i]; }
   void set_threads_terminated() { threads_terminated_ = true; }
   static bool queue_apc(ThreadRecord& t, const ThreadRecord::Apc& apc) {
-    if (t.apc_count >= ThreadRecord::kMaxApcs) return false;
+    if (t.apc_count >= ThreadRecord::kMaxApcs) [[unlikely]] return false;
     t.apcs[t.apc_count++] = apc;
     return true;
   }

@@ -136,7 +136,7 @@ bool normalize(StringView in, String* out) {
   while (to > from && in[to - 1] == ' ') --to;
   out->clear();
   if (from == to) return true;
-  if (in[from] != '/' && !out->push_back('/')) return false;
+  if (in[from] != '/' && !out->push_back('/')) [[unlikely]] return false;
   return out->append(in.substr(from, to - from));
 }
 
@@ -650,7 +650,7 @@ bool Paint::write_picture(StringView requested) {
   }
   media::ImageFormat format = format_of_name(path.view());
   if (format == media::ImageFormat::Unknown) {  // no known extension: a PNG file with .png added
-    if (!path.append(".png")) {
+    if (!path.append(".png")) [[unlikely]] {
       save_abandoned();
       return false;
     }

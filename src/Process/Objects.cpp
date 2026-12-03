@@ -332,7 +332,7 @@ bool ObjectManager::ObjectTable::has_free() const {
 bool ObjectManager::ObjectTable::grow(allocators::IAllocator* allocator) {
   if (!allocator || chunk_count_ >= kChunks) return false;
   void* memory = allocator->allocate(sizeof(Object) * kCapacity);
-  if (!memory) return false;
+  if (!memory) [[unlikely]] return false;
   Object* chunk = static_cast<Object*>(memory);
   for (uint32_t i = 0; i < kCapacity; ++i) new (&chunk[i]) Object();      // (one by one: an array new may put a count in front of them)
   chunks_[chunk_count_] = chunk;
@@ -556,7 +556,7 @@ bool ObjectManager::pipe_grow_locked(Pipe& p, uint32_t q, uint64_t needed) {
   while (size < needed) size *= 2;      // (needed is at most kMaxPipeQueue)
   if (size > kMaxPipeQueue) size = kMaxPipeQueue;
   ByteView bigger = allocate_view<uint8_t>(*allocator_, size);
-  if (bigger.empty()) return false;
+  if (bigger.empty()) [[unlikely]] return false;
   if (p.count[q] != 0) ring_read(ConstByteView(p.data[q]), p.head[q], 0, bigger.first(p.count[q]));
   release_view(*allocator_, p.data[q]);
   p.data[q] = bigger;
@@ -761,7 +761,7 @@ ObjectManager::PipeResult ObjectManager::pipe_read_locked(uint32_t id, uint32_t 
   Pipe* p = pipe_of(id);
   uint32_t end = 0;
   if (p && !p->end_of(end_code, &end) && (end_code & 1)) return PipeResult::NotConnected;      // (a client of an earlier connection)
-  if (!p || !p->end_of(end_code, &end)) return PipeResult::Broken;
+  if (!p || !p->end_of(end_code, &end)) [[unlikely]] return PipeResult::Broken;
   if (end == 1 && !p->connected) return p->disconnected ? PipeResult::NotConnected : PipeResult::Broken;
   const uint32_t q = 1 - end;      // the queue the other end writes
   if (available) *available = p->count[q];
@@ -787,7 +787,7 @@ ObjectManager::PipeResult ObjectManager::pipe_write_locked(uint32_t id, uint32_t
   }
   if (p->end_refs[1 - end] == 0) return PipeResult::Closing;
   const uint32_t q = end;
-  if (p->data[q].empty() || p->capacity[q] == 0) return PipeResult::Broken;
+  if (p->data[q].empty() || p->capacity[q] == 0) [[unlikely]] return PipeResult::Broken;
   if (count == 0) {      // an empty write: a message of no bytes on a message pipe, nothing on a byte one
     if (p->message_type) pipe_append_locked(*p, q, ConstByteView(), 0);
     pipe_settle_locked(*p, q);
@@ -804,7 +804,7 @@ ObjectManager::PipeResult ObjectManager::pipe_write_locked(uint32_t id, uint32_t
 
 ObjectManager::PipeResult ObjectManager::pipe_listen_locked(uint32_t id) {
   Pipe* p = pipe_of(id);
-  if (!p) return PipeResult::Broken;
+  if (!p) [[unlikely]] return PipeResult::Broken;
   if (p->connected) return p->end_refs[1] == 0 ? PipeResult::Closing : PipeResult::Ok;      // (Closing: the client came and went)
   if (p->disconnected) { p->listen_order = ++pipe_sequence_; sync_.notify_all(); }
   p->listening = true;
@@ -815,12 +815,12 @@ ObjectManager::PipeResult ObjectManager::pipe_listen_locked(uint32_t id) {
 ObjectManager::PipeResult ObjectManager::pipe_begin_read_locked(uint32_t id, uint32_t end_code, uint32_t length, bool message_mode, uint64_t owner, uint32_t* tag) {
   Pipe* p = pipe_of(id);
   uint32_t end = 0;
-  if (!p || !p->end_of(end_code, &end)) return PipeResult::Broken;
+  if (!p || !p->end_of(end_code, &end)) [[unlikely]] return PipeResult::Broken;
   uint32_t got = 0;
   const PipeResult now = pipe_read_locked(id, end_code, nullptr, 0, &got, true, nullptr, message_mode);
   if (now != PipeResult::WouldBlock) return now;      // (it can be answered: by the call itself)
   PipeOp* op = pipe_new_op_locked(*p, PipeOpKind::Read, end, owner);
-  if (!op) return PipeResult::NoResources;
+  if (!op) [[unlikely]] return PipeResult::NoResources;
   op->length = length;
   op->message_mode = message_mode;
   *tag = op->tag;
@@ -838,8 +838,8 @@ ObjectManager::PipeResult ObjectManager::pipe_begin_write_locked(uint32_t id, ui
   }
   if (p->end_refs[1 - end] == 0) return PipeResult::Closing;
   const uint32_t q = end;
-  if (p->data[q].empty() || p->capacity[q] == 0) return PipeResult::Broken;
-  if (data.size() > kMaxPipeWrite) return PipeResult::NoResources;
+  if (p->data[q].empty() || p->capacity[q] == 0) [[unlikely]] return PipeResult::Broken;
+  if (data.size() > kMaxPipeWrite) [[unlikely]] return PipeResult::NoResources;
   if (data.empty()) {      // an empty write is never kept waiting
     if (p->message_type) pipe_append_locked(*p, q, data, 0);
     pipe_settle_locked(*p, q);
@@ -847,8 +847,8 @@ ObjectManager::PipeResult ObjectManager::pipe_begin_write_locked(uint32_t id, ui
   }
   if (p->record_count[q] == Pipe::kRecords) return PipeResult::WouldBlock;
   PipeOp* op = pipe_new_op_locked(*p, PipeOpKind::Write, end, owner);
-  if (!op) return PipeResult::NoResources;
-  if (!pipe_append_locked(*p, q, data, op->tag)) { pipe_free_op_locked(*p, *op); return PipeResult::NoResources; }
+  if (!op) [[unlikely]] return PipeResult::NoResources;
+  if (!pipe_append_locked(*p, q, data, op->tag)) [[unlikely]] { pipe_free_op_locked(*p, *op); return PipeResult::NoResources; }
   op->length = static_cast<uint32_t>(data.size());
   pipe_settle_locked(*p, q);      // the reads that wait take their share, and the write may fit then
   if (op->state == 2) {
@@ -869,20 +869,20 @@ ObjectManager::PipeResult ObjectManager::pipe_begin_transact_locked(uint32_t id,
     if (p->disconnected) return PipeResult::NotConnected;
     return end == 0 ? (p->client_seen ? PipeResult::Closing : PipeResult::Listening) : PipeResult::Closing;
   }
-  if (!p->message_type || !message_mode) return PipeResult::InvalidState;
+  if (!p->message_type || !message_mode) [[unlikely]] return PipeResult::InvalidState;
   if (p->end_refs[1 - end] == 0) return PipeResult::Closing;
   const uint32_t q = end, reader = 1 - end;
-  if (p->data[q].empty() || p->capacity[q] == 0) return PipeResult::Broken;
+  if (p->data[q].empty() || p->capacity[q] == 0) [[unlikely]] return PipeResult::Broken;
   if (p->count[reader] != 0 || p->record_count[reader] != 0) return PipeResult::Busy;
-  if (data.size() > kMaxPipeWrite || p->record_count[q] == Pipe::kRecords) return PipeResult::NoResources;
+  if (data.size() > kMaxPipeWrite || p->record_count[q] == Pipe::kRecords) [[unlikely]] return PipeResult::NoResources;
   PipeOp* read = pipe_new_op_locked(*p, PipeOpKind::Read, end, owner);
-  if (!read) return PipeResult::NoResources;
+  if (!read) [[unlikely]] return PipeResult::NoResources;
   const uint32_t read_tag = read->tag;
   read->length = read_length;
   read->message_mode = true;
   PipeOp* write = data.empty() ? nullptr : pipe_new_op_locked(*p, PipeOpKind::Write, end, owner);
-  if (!data.empty() && !write) { pipe_free_op_locked(*p, *read); return PipeResult::NoResources; }
-  if (!pipe_append_locked(*p, q, data, write ? write->tag : 0)) {
+  if (!data.empty() && !write) [[unlikely]] { pipe_free_op_locked(*p, *read); return PipeResult::NoResources; }
+  if (!pipe_append_locked(*p, q, data, write ? write->tag : 0)) [[unlikely]] {
     if (write) pipe_free_op_locked(*p, *write);
     pipe_free_op_locked(*p, *read);
     return PipeResult::NoResources;
@@ -895,10 +895,10 @@ ObjectManager::PipeResult ObjectManager::pipe_begin_transact_locked(uint32_t id,
 
 ObjectManager::PipeResult ObjectManager::pipe_begin_listen_locked(uint32_t id, uint64_t owner, uint32_t* tag) {
   Pipe* p = pipe_of(id);
-  if (!p) return PipeResult::Broken;
+  if (!p) [[unlikely]] return PipeResult::Broken;
   if (p->connected) return PipeResult::Ok;
   PipeOp* op = pipe_new_op_locked(*p, PipeOpKind::Listen, 0, owner);
-  if (!op) return PipeResult::NoResources;
+  if (!op) [[unlikely]] return PipeResult::NoResources;
   if (p->disconnected) { p->listen_order = ++pipe_sequence_; sync_.notify_all(); }      // (it can take a client again, after the ones that listened before)
   p->listening = true;
   p->disconnected = false;
@@ -911,7 +911,7 @@ ObjectManager::PipeResult ObjectManager::pipe_begin_flush_locked(uint32_t id, ui
   uint32_t end = 0;
   if (!p || !p->end_of(end_code, &end) || p->end_refs[1 - end] == 0 || !p->connected || p->count[end] == 0) return PipeResult::Ok;
   PipeOp* op = pipe_new_op_locked(*p, PipeOpKind::Flush, end, owner);
-  if (!op) return PipeResult::NoResources;
+  if (!op) [[unlikely]] return PipeResult::NoResources;
   *tag = op->tag;
   return PipeResult::WouldBlock;
 }
@@ -934,9 +934,9 @@ ObjectManager::PipeOpPoll ObjectManager::pipe_op_poll_locked(uint32_t id, uint32
 ObjectManager::PipeResult ObjectManager::pipe_op_cancel_locked(uint32_t id, uint32_t end_code, uint32_t tag, uint32_t status) {
   Pipe* p = pipe_of(id);
   uint32_t end = 0;
-  if (!p || !p->end_of(end_code, &end)) return PipeResult::Broken;
+  if (!p || !p->end_of(end_code, &end)) [[unlikely]] return PipeResult::Broken;
   PipeOp* op = pipe_find_op_locked(*p, tag);
-  if (!op || op->end != end || op->state != 1) return PipeResult::Broken;
+  if (!op || op->end != end || op->state != 1) [[unlikely]] return PipeResult::Broken;
   pipe_cancel_op_locked(*p, *op, status);
   return PipeResult::Ok;
 }
@@ -1164,7 +1164,7 @@ ObjectManager::PipeResult ObjectManager::pipe_process(uint32_t id, uint32_t end_
   Locked hold(sync_);
   Pipe* p = pipe_of(id);
   uint32_t end = 0;
-  if (!p || !p->end_of(end_code, &end)) return PipeResult::Broken;
+  if (!p || !p->end_of(end_code, &end)) [[unlikely]] return PipeResult::Broken;
   if (!p->connected && (end == 1 || which == 0)) return end == 1 ? PipeResult::NotConnected : PipeResult::Listening;
   *pid = p->process_id[which ? 0 : 1];
   return PipeResult::Ok;
@@ -1181,7 +1181,7 @@ ObjectManager::PipeResult ObjectManager::pipe_write_nowait_locked(uint32_t id, u
   }
   if (p->end_refs[1 - end] == 0) return PipeResult::Closing;
   const uint32_t q = end, reader = 1 - end;
-  if (p->data[q].empty() || p->capacity[q] == 0) return PipeResult::Broken;
+  if (p->data[q].empty() || p->capacity[q] == 0) [[unlikely]] return PipeResult::Broken;
   if (data.empty()) {
     if (p->message_type) pipe_append_locked(*p, q, data, 0);
     pipe_settle_locked(*p, q);
@@ -1263,7 +1263,7 @@ bool ObjectManager::lock_table_locked(StringView path) {
   if (!allocator_ || path.size() >= 260) return false;
   if (locks_) return true;
   void* memory = allocator_->allocate(sizeof(RangeLock) * kMaxLocks);
-  if (!memory) return false;
+  if (!memory) [[unlikely]] return false;
   locks_ = static_cast<RangeLock*>(memory);
   for (uint32_t i = 0; i < kMaxLocks; ++i) new (&locks_[i]) RangeLock();
   return true;
@@ -1628,7 +1628,7 @@ bool ObjectManager::security_set(StringView path, ConstByteView descriptor) {
   if (!allocator_ || path.size() >= 260 || descriptor.size() > kMaxSecurityBlob) return false;
   if (!security_) {
     void* memory = allocator_->allocate(sizeof(SecurityEntry) * kMaxSecurity);
-    if (!memory) return false;
+    if (!memory) [[unlikely]] return false;
     security_ = static_cast<SecurityEntry*>(memory);
     for (uint32_t i = 0; i < kMaxSecurity; ++i) new (&security_[i]) SecurityEntry();
   }
@@ -2143,7 +2143,7 @@ bool ObjectManager::directory_child(StringView directory, uint32_t index, char* 
     objpath::split_flat(StringView(o.name, o.name_size), &parent, &leaf);
     if (parent != directory || leaf.empty()) continue;
     if (seen++ != index) continue;
-    if (leaf.size() > capacity) return false;
+    if (leaf.size() > capacity) [[unlikely]] return false;
     for (uint32_t i = 0; i < leaf.size(); ++i) name[i] = leaf[i];
     *name_size = static_cast<uint32_t>(leaf.size());
     *kind = o.kind;

@@ -39,15 +39,15 @@ uint64_t size_mask(uint32_t size) { return size >= 8 ? ~uint64_t{0} : (uint64_t{
 
 X86_64Cpu::Step X86_64Cpu::apx_map4(GuestMemory& m, uint8_t p0, uint8_t p1, uint8_t p2, uint8_t op) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
-  if (d_.operand16 || d_.rep || d_.repne || d_.rex_present) return fail(6);
-  if (d_.position >= d_.available) return bad_decode();
+  if (d_.operand16 || d_.rep || d_.repne || d_.rex_present) [[unlikely]] return fail(6);
+  if (d_.position >= d_.available) [[unlikely]] return bad_decode();
   const uint8_t modrm = d_.bytes[d_.position];
   const bool is_reg = (modrm >> 6) == 3;
   const uint32_t reg3 = (modrm >> 3) & 7;
   const bool w = p1 >> 7, u = p1 & 4;
   const uint32_t pp = p1 & 3;
-  if (is_reg && !u) return fail(6);
-  if (p2 & 0xE0) return fail(6);      // EVEX.z and L'L must be zero
+  if (is_reg && !u) [[unlikely]] return fail(6);
+  if (p2 & 0xE0) [[unlikely]] return fail(6);      // EVEX.z and L'L must be zero
   d_.rex_present = true;
   d_.rex_w = w;
   d_.rex_r = !(p0 & 0x80);
@@ -64,9 +64,9 @@ X86_64Cpu::Step X86_64Cpu::apx_map4(GuestMemory& m, uint8_t p0, uint8_t p1, uint
   const bool is_ccmp_op = (op >= 0x38 && op <= 0x3B) || ((op == 0x80 || op == 0x81 || op == 0x83) && reg3 == 7);
   const bool is_ctest_op = op == 0x84 || op == 0x85 || ((op == 0xF6 || op == 0xF7) && reg3 < 2);
   if (is_ccmp_op || is_ctest_op) {
-    if (p2 & 0x10) return fail(6);      // ND must be zero
+    if (p2 & 0x10) [[unlikely]] return fail(6);      // ND must be zero
     const bool byte_op = op == 0x38 || op == 0x3A || op == 0x80 || op == 0x84 || op == 0xF6;
-    if (pp > 1 || (byte_op && pp != 0)) return fail(6);
+    if (pp > 1 || (byte_op && pp != 0)) [[unlikely]] return fail(6);
     const uint32_t scc = p2 & 15;
     const uint64_t saved = s_.rflags;
     const bool taken = scc == 0xA ? true : scc == 0xB ? false : condition(scc);
@@ -83,25 +83,25 @@ X86_64Cpu::Step X86_64Cpu::apx_map4(GuestMemory& m, uint8_t p0, uint8_t p1, uint
     return Step::Ok;
   }
 
-  if (p2 & 3) return fail(6);      // the two low payload bits are reserved
+  if (p2 & 3) [[unlikely]] return fail(6);      // the two low payload bits are reserved
   const bool nd = p2 & 0x10, nf = p2 & 4;
   const uint32_t v = ((~(p1 >> 3)) & 15) | ((p2 & 8) ? 0u : 16u);
 
   // --- PUSH2, POP2 ---
   if ((op == 0xFF && reg3 == 6) || (op == 0x8F && reg3 == 0)) {
-    if (!is_reg || !nd || nf || pp != 0) return fail(6);
-    if (!decode_modrm() || !finish_decode()) return bad_decode();
+    if (!is_reg || !nd || nf || pp != 0) [[unlikely]] return fail(6);
+    if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
     const uint32_t b = d_.rm;
-    if (b == 4 || v == 4) return fail(6);
-    if (s_.r[4] & 15) return fail(13);
+    if (b == 4 || v == 4) [[unlikely]] return fail(6);
+    if (s_.r[4] & 15) [[unlikely]] return fail(13);
     if (op == 0xFF) {      // push v, then push b
       const uint64_t sp = s_.r[4];
-      if (!store(m, sp - 8, 8, s_.r[v]) || !store(m, sp - 16, 8, s_.r[b])) return Step::Fault;
+      if (!store(m, sp - 8, 8, s_.r[v]) || !store(m, sp - 16, 8, s_.r[b])) [[unlikely]] return Step::Fault;
       s_.r[4] = sp - 16;
     } else {      // pop v, then pop b
-      if (b == v) return fail(6);
+      if (b == v) [[unlikely]] return fail(6);
       uint64_t first = 0, second = 0;
-      if (!load(m, s_.r[4], 8, &first) || !load(m, s_.r[4] + 8, 8, &second)) return Step::Fault;
+      if (!load(m, s_.r[4], 8, &first) || !load(m, s_.r[4] + 8, 8, &second)) [[unlikely]] return Step::Fault;
       s_.r[v] = first;
       s_.r[b] = second;
       s_.r[4] += 16;
@@ -112,9 +112,9 @@ X86_64Cpu::Step X86_64Cpu::apx_map4(GuestMemory& m, uint8_t p0, uint8_t p1, uint
 
   // --- the promoted legacy map 2 instructions ---
   if (op == 0x66 || op == 0xF0 || op == 0xF1 || op == 0x60 || op == 0x61 || op == 0xF9 || op == 0xF8 || op == 0xFC || op == 0x65) {
-    if (nf || (op != 0x66 && (nd || v != 0))) return fail(6);
+    if (nf || (op != 0x66 && (nd || v != 0))) [[unlikely]] return fail(6);
     if (op == 0x65) {      // wruss (66)
-      if (pp != 1) return fail(6);
+      if (pp != 1) [[unlikely]] return fail(6);
       d_.operand16 = false;
       return wrss_instruction(m, true);
     }
@@ -124,11 +124,11 @@ X86_64Cpu::Step X86_64Cpu::apx_map4(GuestMemory& m, uint8_t p0, uint8_t p1, uint
       return enqcmd_instruction(m, pp == 2);
     }
     if (op == 0x66) {      // adcx (66), adox (F3), with an optional new destination
-      if (pp != 1 && pp != 2) return fail(6);
-      if (!nd && v != 0) return fail(6);
+      if (pp != 1 && pp != 2) [[unlikely]] return fail(6);
+      if (!nd && v != 0) [[unlikely]] return fail(6);
       d_.operand16 = false;
       const uint32_t start = d_.position;
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       const uint32_t dest = d_.reg;
       d_.position = start;
       d_.truncated = false;
@@ -143,32 +143,32 @@ X86_64Cpu::Step X86_64Cpu::apx_map4(GuestMemory& m, uint8_t p0, uint8_t p1, uint
       return Step::Ok;
     }
     if (op == 0xF0 || op == 0xF1) {      // crc32 (no prefix, or 66 for the 16-bit source)
-      if (pp > 1 || (op == 0xF0 && pp != 0)) return fail(6);
+      if (pp > 1 || (op == 0xF0 && pp != 0)) [[unlikely]] return fail(6);
       d_.repne = true;
       return crc32_instruction(m, op);
     }
     if (op == 0x60 || op == 0x61) {      // movbe, which also has register forms here
-      if (pp > 1) return fail(6);
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (pp > 1) [[unlikely]] return fail(6);
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       auto swap = [&](uint64_t value) { uint64_t out = 0; for (uint32_t i = 0; i < osize; ++i) out = (out << 8) | ((value >> (8 * i)) & 0xFF); return out; };
       if (op == 0x60) {
         uint64_t value = 0;
-        if (!read_rm(m, osize, &value)) return Step::Fault;
+        if (!read_rm(m, osize, &value)) [[unlikely]] return Step::Fault;
         set_reg(d_.reg, osize, swap(value));
       } else if (d_.mod == 3) {
         set_reg(d_.rm, osize, swap(get_reg(d_.reg, osize)));
-      } else if (!store(m, memory_address(), osize, swap(get_reg(d_.reg, osize)))) {
+      } else if (!store(m, memory_address(), osize, swap(get_reg(d_.reg, osize)))) [[unlikely]] {
         return Step::Fault;
       }
       s_.rip += d_.position;
       return Step::Ok;
     }
     if (op == 0xF9) {      // movdiri
-      if (pp != 0) return fail(6);
+      if (pp != 0) [[unlikely]] return fail(6);
       return direct_store(m, op);
     }
     if (op == 0xF8) {      // movdir64b
-      if (pp != 1) return fail(6);
+      if (pp != 1) [[unlikely]] return fail(6);
       d_.operand16 = false;
       return direct_store(m, op);
     }
@@ -179,41 +179,41 @@ X86_64Cpu::Step X86_64Cpu::apx_map4(GuestMemory& m, uint8_t p0, uint8_t p1, uint
   // --- CMOVcc, CFCMOVcc, SETcc ---
   if (op >= 0x40 && op <= 0x4F) {
     if (pp == 3) {      // setcc: ND is the zero-upper control
-      if (nf || v != 0) return fail(6);
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (nf || v != 0) [[unlikely]] return fail(6);
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       const uint64_t value = condition(op & 15) ? 1 : 0;
       if (d_.mod == 3) {
         if (nd) s_.r[d_.rm] = value;
         else set_reg(d_.rm, 1, value);
-      } else if (!store(m, memory_address(), 1, value)) {
+      } else if (!store(m, memory_address(), 1, value)) [[unlikely]] {
         return Step::Fault;
       }
       s_.rip += d_.position;
       return Step::Ok;
     }
-    if (pp > 1) return fail(6);
-    if (!nd && v != 0) return fail(6);
-    if (!decode_modrm() || !finish_decode()) return bad_decode();
+    if (pp > 1) [[unlikely]] return fail(6);
+    if (!nd && v != 0) [[unlikely]] return fail(6);
+    if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
     const bool taken = condition(op & 15);
     const uint64_t mask = size_mask(osize);
     const uint64_t reg_value = s_.r[d_.reg] & mask;
     uint64_t value = 0;
     if (!nd && !nf) {      // CFCMOVcc reg, r/m
-      if (taken && !read_rm(m, osize, &value)) return Step::Fault;
+      if (taken && !read_rm(m, osize, &value)) [[unlikely]] return Step::Fault;
       s_.r[d_.reg] = taken ? value & mask : 0;
     } else if (!nd) {      // CFCMOVcc r/m, reg
       if (taken) {
         if (d_.mod == 3) s_.r[d_.rm] = reg_value;
-        else if (!store(m, memory_address(), osize, reg_value)) return Step::Fault;
+        else if (!store(m, memory_address(), osize, reg_value)) [[unlikely]] return Step::Fault;
       } else if (d_.mod == 3) {
         s_.r[d_.rm] = 0;
       }
     } else if (!nf) {      // CMOVcc ndd, reg, r/m (the memory operand is always read)
-      if (!read_rm(m, osize, &value)) return Step::Fault;
+      if (!read_rm(m, osize, &value)) [[unlikely]] return Step::Fault;
       s_.r[v] = (taken ? value : reg_value) & mask;
     } else {      // CFCMOVcc ndd, reg, r/m
       if (taken) {
-        if (!read_rm(m, osize, &value)) return Step::Fault;
+        if (!read_rm(m, osize, &value)) [[unlikely]] return Step::Fault;
         s_.r[v] = value & mask;
       } else {
         s_.r[v] = reg_value;
@@ -274,12 +274,12 @@ X86_64Cpu::Step X86_64Cpu::apx_map4(GuestMemory& m, uint8_t p0, uint8_t p1, uint
   } else {
     known = false;
   }
-  if (!known) return fail(6);
-  if (pp > 1 || (info.byte_op && pp != 0)) return fail(6);
-  if (nf && !info.nf_ok) return fail(6);
-  if (nd && !info.nd_ok && !info.zero_upper) return fail(6);
+  if (!known) [[unlikely]] return fail(6);
+  if (pp > 1 || (info.byte_op && pp != 0)) [[unlikely]] return fail(6);
+  if (nf && !info.nf_ok) [[unlikely]] return fail(6);
+  if (nd && !info.nd_ok && !info.zero_upper) [[unlikely]] return fail(6);
   const bool ndd = nd && info.nd_ok;
-  if (!ndd && v != 0) return fail(6);
+  if (!ndd && v != 0) [[unlikely]] return fail(6);
   const uint32_t size = info.byte_op ? 1 : osize;
   const uint64_t mask = size_mask(size);
   d_.rep = info.rep;
@@ -290,14 +290,14 @@ X86_64Cpu::Step X86_64Cpu::apx_map4(GuestMemory& m, uint8_t p0, uint8_t p1, uint
   uint32_t dest_register = 0;
   if (ndd) {
     const uint32_t start = d_.position;
-    if (!decode_modrm()) return bad_decode();
+    if (!decode_modrm()) [[unlikely]] return bad_decode();
     if (info.immediate) next_imm(info.immediate, false);
-    if (!finish_decode()) return bad_decode();
+    if (!finish_decode()) [[unlikely]] return bad_decode();
     dest_in_memory = !info.dest_reg && d_.mod != 3;
     dest_register = info.dest_reg ? d_.reg : d_.rm;
     if (dest_in_memory) {
       address = memory_address();
-      if (!load(m, address, size, &old_memory)) return Step::Fault;
+      if (!load(m, address, size, &old_memory)) [[unlikely]] return Step::Fault;
     }
     d_.position = start;
     d_.truncated = false;
@@ -310,8 +310,8 @@ X86_64Cpu::Step X86_64Cpu::apx_map4(GuestMemory& m, uint8_t p0, uint8_t p1, uint
   if (ndd) {
     uint64_t result = 0;
     if (dest_in_memory) {
-      if (!load(m, address, size, &result)) return Step::Fault;
-      if (!store(m, address, size, old_memory)) return Step::Fault;
+      if (!load(m, address, size, &result)) [[unlikely]] return Step::Fault;
+      if (!store(m, address, size, old_memory)) [[unlikely]] return Step::Fault;
     } else {
       result = s_.r[dest_register];
       s_.r[dest_register] = old_register;
@@ -333,14 +333,14 @@ X86_64Cpu::Step X86_64Cpu::apx_promoted_vex(GuestMemory& m, uint8_t p0, uint8_t 
   const bool amx = map == 2 && (op == 0x49 || op == 0x4B);
   const bool cmpxadd = map == 2 && (op & 0xF0) == 0xE0;
   const bool user_msr = map == 7 && op == 0xF8;
-  if (!bmi && !kmov && !amx && !cmpxadd && !user_msr) return fail(6);
-  if (d_.position >= d_.available) return bad_decode();
+  if (!bmi && !kmov && !amx && !cmpxadd && !user_msr) [[unlikely]] return fail(6);
+  if (d_.position >= d_.available) [[unlikely]] return bad_decode();
   const bool is_reg = (d_.bytes[d_.position] >> 6) == 3, u = p1 & 4, nf = p2 & 4;
-  if (p2 & ~0x0C) return fail(6);      // payload byte 3: only V4 and NF may be set (so L must be 0)
-  if (is_reg && !u) return fail(6);
+  if (p2 & ~0x0C) [[unlikely]] return fail(6);      // payload byte 3: only V4 and NF may be set (so L must be 0)
+  if (is_reg && !u) [[unlikely]] return fail(6);
   const uint32_t pp = p1 & 3;
   const bool nf_ok = map == 2 && pp == 0 && (op == 0xF2 || op == 0xF3 || op == 0xF5 || op == 0xF7);
-  if (nf && !nf_ok) return fail(6);
+  if (nf && !nf_ok) [[unlikely]] return fail(6);
   d_.rex_b4 = p0 & 8;
   d_.rex_x4 = !is_reg && !u;
   if (!amx) d_.rex_r4 = !(p0 & 0x10);      // (the tile register is not a GPR: R4 is ignored)
@@ -351,11 +351,11 @@ X86_64Cpu::Step X86_64Cpu::apx_promoted_vex(GuestMemory& m, uint8_t p0, uint8_t 
   const uint64_t saved_flags = s_.rflags;
   Step r;
   if (user_msr) {      // urdmsr r64, imm32 (F2) / uwrmsr imm32, r64 (F3), with R16..R31 for the register
-    if ((pp != 2 && pp != 3) || w || vvvv != 0 || (p2 & 4)) return fail(6);
-    if (!decode_modrm()) return bad_decode();
+    if ((pp != 2 && pp != 3) || w || vvvv != 0 || (p2 & 4)) [[unlikely]] return fail(6);
+    if (!decode_modrm()) [[unlikely]] return bad_decode();
     const uint32_t index = static_cast<uint32_t>(next_imm(4, false));
-    if (!finish_decode()) return bad_decode();
-    if (d_.mod != 3 || (d_.reg & 7) != 0) return fail(6);
+    if (!finish_decode()) [[unlikely]] return bad_decode();
+    if (d_.mod != 3 || (d_.reg & 7) != 0) [[unlikely]] return fail(6);
     return user_msr_instruction(pp == 2, true, index);
   }
   if (bmi) r = vex_bmi(m, static_cast<int>(map), op, w, vvvv);

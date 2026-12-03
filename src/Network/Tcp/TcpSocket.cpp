@@ -332,7 +332,7 @@ void TcpSocket::send_segment(uint8_t flags, uint32_t sequence, ConstByteView dat
 
 bool TcpSocket::send_burst(uint8_t flags, uint32_t sequence, uint32_t offset, uint32_t length, uint16_t mss) {
   if (burst_.empty()) burst_ = allocate_view<uint8_t>(allocator_, uint64_t{kBufferSize} + 20);
-  if (burst_.size() < uint64_t{length} + 20) return false;
+  if (burst_.size() < uint64_t{length} + 20) [[unlikely]] return false;
   const uint32_t window = advertised_window();
   __atomic_store_n(&last_advertised_window_, window, __ATOMIC_RELAXED);
   ByteWriter out{burst_};
@@ -351,7 +351,7 @@ bool TcpSocket::send_burst(uint8_t flags, uint32_t sequence, uint32_t offset, ui
   out.be16(static_cast<uint16_t>(window));
   out.be16(0);  // checksum: the IP layer fills it in
   out.be16(0);
-  if (!out.ok()) return false;
+  if (!out.ok()) [[unlikely]] return false;
   send_peek(offset, burst_.subview(20, length));
   return ip_.send_tcp_segmented(remote_, burst_.first(20 + length), mss, ecn_ok_ && fresh_data ? kEcnEct0 : 0);
 }
@@ -620,7 +620,7 @@ bool TcpSocket::keep_in_backlog(const TcpSegment& s) {
   entry.segment.data = ConstByteView();
   entry.offset = used;
   entry.length = static_cast<uint32_t>(s.data.size());
-  if (!half.data.append(s.data) || !half.entries.push_back(entry)) {
+  if (!half.data.append(s.data) || !half.entries.push_back(entry)) [[unlikely]] {
     half.data.truncate(used);
     __atomic_fetch_add(&backlog_drops_, 1, __ATOMIC_RELAXED);
     return false;

@@ -203,20 +203,20 @@ int d3d9_op_parameter_tokens(uint16_t op) {
 
 NtStatus D3d9Program::compile(allocators::IAllocator& allocator, ConstByteView bytes, UniquePointer<D3d9Program>* out) {
   using Instr = Instruction;
-  if (bytes.size() < 8 || bytes.size() % 4 || bytes.size() / 4 > kMaxTokens) return status::kInvalidParameter;
+  if (bytes.size() < 8 || bytes.size() % 4 || bytes.size() / 4 > kMaxTokens) [[unlikely]] return status::kInvalidParameter;
   UniquePointer<D3d9Program> program = UniquePointer<D3d9Program>::make(allocator, allocator);
-  if (!program) return status::kNoMemory;
+  if (!program) [[unlikely]] return status::kNoMemory;
   ByteReader in(bytes);
   const uint32_t version = in.le32();
   const uint32_t kind = version >> 16;
-  if (kind != 0xFFFE && kind != 0xFFFF) return status::kInvalidParameter;
+  if (kind != 0xFFFE && kind != 0xFFFF) [[unlikely]] return status::kInvalidParameter;
   const bool vertex = kind == 0xFFFE;
   if (!vertex && ((version >> 8) & 0xFF) == 1) return compile_ps1(allocator, bytes, out);
   program->stage_ = vertex ? graphics::ShaderStage::Vertex : graphics::ShaderStage::Fragment;
   const uint32_t major = (version >> 8) & 0xFF, minor = version & 0xFF;
   program->major_ = major;
   program->minor_ = minor;
-  if (vertex ? !((major == 1 && minor == 1) || major == 2 || major == 3) : !(major == 2 || major == 3)) return status::kNotSupported;
+  if (vertex ? !((major == 1 && minor == 1) || major == 2 || major == 3) : !(major == 2 || major == 3)) [[unlikely]] return status::kNotSupported;
 
   // Shader Model 3 declares the meaning of its inputs / outputs; the older ones have fixed registers.
   int8_t decl_slot[kMaxOutputs];
@@ -226,18 +226,18 @@ NtStatus D3d9Program::compile(allocators::IAllocator& allocator, ConstByteView b
 
   auto read_src = [&](ByteReader& p, Instr::Src* s) -> NtStatus {
     const uint32_t t = p.le32();
-    if (!p.ok()) return status::kInvalidParameter;
+    if (!p.ok()) [[unlikely]] return status::kInvalidParameter;
     s->type = reg_type(t);
     s->number = static_cast<uint16_t>(t & 0x7FF);
     for (uint32_t i = 0; i < 4; ++i) s->swizzle[i] = static_cast<uint8_t>((t >> (16 + 2 * i)) & 3);
     s->modifier = static_cast<uint8_t>((t >> 24) & 0xF);
-    if (s->modifier == kModDz || s->modifier == kModDw || s->modifier == kModNot || s->modifier > kModNot) return status::kNotSupported;
+    if (s->modifier == kModDz || s->modifier == kModDw || s->modifier == kModNot || s->modifier > kModNot) [[unlikely]] return status::kNotSupported;
     s->relative = ((t >> 13) & 1) != 0;
     if (s->relative) {
-      if (!vertex || s->type != kConst) return status::kNotSupported;
+      if (!vertex || s->type != kConst) [[unlikely]] return status::kNotSupported;
       if (major >= 2) {
         const uint32_t a = p.le32();
-        if (!p.ok() || reg_type(a) != kAddrTex || (a & 0x7FF) != 0) return status::kNotSupported;
+        if (!p.ok() || reg_type(a) != kAddrTex || (a & 0x7FF) != 0) [[unlikely]] return status::kNotSupported;
         s->relative_component = static_cast<uint8_t>((a >> 16) & 3);
       }
     }
@@ -245,21 +245,21 @@ NtStatus D3d9Program::compile(allocators::IAllocator& allocator, ConstByteView b
       case kTemp: return s->number < kMaxD3d9Temps ? status::kSuccess : status::kInvalidParameter;
       case kConst: return status::kSuccess;   // (checked against the defs at the end)
       case kInput:
-        if (s->number >= kMaxInputs) return status::kInvalidParameter;
+        if (s->number >= kMaxInputs) [[unlikely]] return status::kInvalidParameter;
         if (vertex) {
-          if (s->number >= graphics::kMaxVertexAttributes) return status::kNotSupported;
+          if (s->number >= graphics::kMaxVertexAttributes) [[unlikely]] return status::kNotSupported;
           s->slot = static_cast<int8_t>(s->number);
         } else if (major >= 3) {
           s->slot = decl_slot[s->number];
-          if (s->slot < 0) return status::kNotSupported;
+          if (s->slot < 0) [[unlikely]] return status::kNotSupported;
         } else {
-          if (s->number >= 2) return status::kNotSupported;
+          if (s->number >= 2) [[unlikely]] return status::kNotSupported;
           s->slot = static_cast<int8_t>(s->number);
         }
         return status::kSuccess;
       case kAddrTex:
         if (vertex) return s->number == 0 ? status::kSuccess : status::kInvalidParameter;
-        if (major >= 3 || s->number >= 2) return status::kNotSupported;
+        if (major >= 3 || s->number >= 2) [[unlikely]] return status::kNotSupported;
         s->slot = static_cast<int8_t>(2 + s->number);
         return status::kSuccess;
       case kSampler: return s->number < graphics::kMaxTextureUnits ? status::kSuccess : status::kNotSupported;
@@ -270,10 +270,10 @@ NtStatus D3d9Program::compile(allocators::IAllocator& allocator, ConstByteView b
 
   auto read_dst = [&](ByteReader& p, Instr::Dst* d) -> NtStatus {
     const uint32_t t = p.le32();
-    if (!p.ok()) return status::kInvalidParameter;
+    if (!p.ok()) [[unlikely]] return status::kInvalidParameter;
     d->type = reg_type(t);
     d->number = static_cast<uint16_t>(t & 0x7FF);
-    if ((t >> 13) & 1) return status::kNotSupported;   // relative addressing of an output
+    if ((t >> 13) & 1) [[unlikely]] return status::kNotSupported;   // relative addressing of an output
     d->mask = static_cast<uint8_t>((t >> 16) & 0xF);
     const uint32_t mod = (t >> 20) & 0xF;   // (1 saturate; partial precision and centroid change nothing here)
     d->saturate = (mod & 1) != 0;
@@ -286,24 +286,24 @@ NtStatus D3d9Program::compile(allocators::IAllocator& allocator, ConstByteView b
         if (vertex && d->number == 0) return status::kSuccess;
         return status::kNotSupported;
       case kRastOut:
-        if (!vertex || d->number != 0) return status::kNotSupported;   // fog and point size
+        if (!vertex || d->number != 0) [[unlikely]] return status::kNotSupported;   // fog and point size
         d->slot = kSlotPosition;
         return status::kSuccess;
       case kAttrOut:
-        if (!vertex || major >= 3 || d->number >= 2) return status::kNotSupported;
+        if (!vertex || major >= 3 || d->number >= 2) [[unlikely]] return status::kNotSupported;
         d->slot = static_cast<int8_t>(d->number);
         return status::kSuccess;
       case kTexCrdOut:   // (Shader Model 3: the generic output register)
-        if (!vertex || d->number >= kMaxOutputs) return status::kNotSupported;
+        if (!vertex || d->number >= kMaxOutputs) [[unlikely]] return status::kNotSupported;
         if (major >= 3) {
           d->slot = decl_slot[d->number];
           return d->slot == kSlotNone ? status::kNotSupported : status::kSuccess;
         }
-        if (d->number >= 2) return status::kNotSupported;
+        if (d->number >= 2) [[unlikely]] return status::kNotSupported;
         d->slot = static_cast<int8_t>(2 + d->number);
         return status::kSuccess;
       case kColorOut:
-        if (vertex || d->number != 0) return status::kNotSupported;
+        if (vertex || d->number != 0) [[unlikely]] return status::kNotSupported;
         d->slot = 0;
         return status::kSuccess;
       default: return status::kNotSupported;
@@ -312,30 +312,30 @@ NtStatus D3d9Program::compile(allocators::IAllocator& allocator, ConstByteView b
 
   while (!in.at_end() && !ended) {
     const uint32_t token = in.le32();
-    if (!in.ok()) return status::kInvalidParameter;
+    if (!in.ok()) [[unlikely]] return status::kInvalidParameter;
     const uint16_t op = static_cast<uint16_t>(token & 0xFFFF);
     if (token == 0x0000FFFF) {
       ended = true;
       break;
     }
     if (op == kComment) {
-      if (!in.skip(uint64_t{(token >> 16) & 0x7FFF} * 4)) return status::kInvalidParameter;
+      if (!in.skip(uint64_t{(token >> 16) & 0x7FFF} * 4)) [[unlikely]] return status::kInvalidParameter;
       continue;
     }
     if (op == kDcl) {
       const uint32_t usage_token = in.le32();
       const uint32_t reg = in.le32();
-      if (!in.ok()) return status::kInvalidParameter;
+      if (!in.ok()) [[unlikely]] return status::kInvalidParameter;
       const uint8_t type = reg_type(reg);
       const uint16_t number = static_cast<uint16_t>(reg & 0x7FF);
       const uint32_t usage = usage_token & 0x1F, index = (usage_token >> 16) & 0xF;
       if (type == kSampler) {
-        if (number >= graphics::kMaxTextureUnits || ((usage_token >> 27) & 0xF) != 2) return status::kNotSupported;   // 2D only
+        if (number >= graphics::kMaxTextureUnits || ((usage_token >> 27) & 0xF) != 2) [[unlikely]] return status::kNotSupported;   // 2D only
       } else if (major >= 3 && ((vertex && type == kTexCrdOut) || (!vertex && type == kInput))) {
-        if (number >= kMaxOutputs) return status::kInvalidParameter;
+        if (number >= kMaxOutputs) [[unlikely]] return status::kInvalidParameter;
         if (vertex && usage == kUsagePosition && index == 0) decl_slot[number] = kSlotPosition;
         else decl_slot[number] = semantic_slot(usage, index);
-        if (decl_slot[number] == kSlotNone) return status::kNotSupported;
+        if (decl_slot[number] == kSlotNone) [[unlikely]] return status::kNotSupported;
       }
       continue;
     }
@@ -343,24 +343,24 @@ NtStatus D3d9Program::compile(allocators::IAllocator& allocator, ConstByteView b
       const uint32_t reg = in.le32();
       float v[4];
       for (float& f : v) f = __builtin_bit_cast(float, in.le32());
-      if (!in.ok() || reg_type(reg) != kConst) return status::kNotSupported;
-      if (program->defs_.count() >= 256 || !program->defs_.push_back({static_cast<uint16_t>(reg & 0x7FF), {v[0], v[1], v[2], v[3]}})) return status::kNoMemory;
+      if (!in.ok() || reg_type(reg) != kConst) [[unlikely]] return status::kNotSupported;
+      if (program->defs_.count() >= 256 || !program->defs_.push_back({static_cast<uint16_t>(reg & 0x7FF), {v[0], v[1], v[2], v[3]}})) [[unlikely]] return status::kNoMemory;
       continue;
     }
     if (op == kDefB) {
       const uint32_t reg = in.le32(), value = in.le32();
-      if (!in.ok() || reg_type(reg) != kConstBool) return status::kNotSupported;
-      if (!program->bools_.push_back({static_cast<uint16_t>(reg & 0x7FF), (value & 1) != 0})) return status::kNoMemory;
+      if (!in.ok() || reg_type(reg) != kConstBool) [[unlikely]] return status::kNotSupported;
+      if (!program->bools_.push_back({static_cast<uint16_t>(reg & 0x7FF), (value & 1) != 0})) [[unlikely]] return status::kNoMemory;
       continue;
     }
     const OpInfo* info = find_op(op);
-    if (!info) return status::kNotSupported;
+    if (!info) [[unlikely]] return status::kNotSupported;
     uint32_t params = info->dst + info->src;
     if (major >= 2) {
       params = (token >> 24) & 0xF;
-      if (params < info->dst + info->src || params > 5u) return status::kInvalidParameter;
+      if (params < info->dst + info->src || params > 5u) [[unlikely]] return status::kInvalidParameter;
     }
-    if (program->code_.count() >= kMaxInstructions) return status::kInvalidParameter;
+    if (program->code_.count() >= kMaxInstructions) [[unlikely]] return status::kInvalidParameter;
     ByteReader p(in.rest());
     Instr ins;
     ins.op = op;
@@ -370,18 +370,18 @@ NtStatus D3d9Program::compile(allocators::IAllocator& allocator, ConstByteView b
       if (op == kTexKill) {
         // texkill names a register to test, written like a destination.
         const uint32_t t = p.le32();
-        if (!p.ok()) return status::kInvalidParameter;
+        if (!p.ok()) [[unlikely]] return status::kInvalidParameter;
         ins.src[0].type = reg_type(t);
         ins.src[0].number = static_cast<uint16_t>(t & 0x7FF);
-        if (vertex || (ins.src[0].type != kTemp && ins.src[0].type != kAddrTex) || ins.src[0].number >= kMaxD3d9Temps) return status::kNotSupported;
+        if (vertex || (ins.src[0].type != kTemp && ins.src[0].type != kAddrTex) || ins.src[0].number >= kMaxD3d9Temps) [[unlikely]] return status::kNotSupported;
         if (ins.src[0].type == kAddrTex) {
-          if (major >= 3 || ins.src[0].number >= 2) return status::kNotSupported;
+          if (major >= 3 || ins.src[0].number >= 2) [[unlikely]] return status::kNotSupported;
           ins.src[0].slot = static_cast<int8_t>(2 + ins.src[0].number);
         }
         ins.src_count = 1;
       } else {
         s = read_dst(p, &ins.dst);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
       }
     }
     // The sources: the ones the instruction uses are decoded; extra ones (sincos has two more in Shader Model 2) are read and dropped.
@@ -394,43 +394,43 @@ NtStatus D3d9Program::compile(allocators::IAllocator& allocator, ConstByteView b
       if (major >= 2 && p.position() >= uint64_t{params} * 4) break;
       Instr::Src tmp;
       s = read_src(p, &tmp);
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
       if (i < 3) ins.src[i] = tmp;
       ++read;
     }
-    if (read < (op == kTexKill ? 0u : info->src)) return status::kInvalidParameter;
+    if (read < (op == kTexKill ? 0u : info->src)) [[unlikely]] return status::kInvalidParameter;
     if (op != kTexKill) ins.src_count = static_cast<uint8_t>(read < 3 ? read : 3);
     // Whatever the length said must be all there was (the reader is a copy: advance the real one).
     const uint64_t used = p.position();
-    if (!p.ok() || !in.skip(used)) return status::kInvalidParameter;
-    if (major >= 2 && used != uint64_t{params} * 4) return status::kInvalidParameter;
+    if (!p.ok() || !in.skip(used)) [[unlikely]] return status::kInvalidParameter;
+    if (major >= 2 && used != uint64_t{params} * 4) [[unlikely]] return status::kInvalidParameter;
 
     if (op == kTexLd) {
-      if (vertex || ins.src[1].type != kSampler) return status::kNotSupported;
+      if (vertex || ins.src[1].type != kSampler) [[unlikely]] return status::kNotSupported;
       program->uses_textures_ = true;
     }
     if (op == kIf) {
-      if (ins.src[0].type != kConstBool) return status::kNotSupported;
+      if (ins.src[0].type != kConstBool) [[unlikely]] return status::kNotSupported;
     }
     const uint32_t index = static_cast<uint32_t>(program->code_.count());
     if (op == kIf || op == kIfc) {
-      if (open_ifs.count() >= 24 || !open_ifs.push_back(index)) return status::kInvalidParameter;
+      if (open_ifs.count() >= 24 || !open_ifs.push_back(index)) [[unlikely]] return status::kInvalidParameter;
     } else if (op == kElse) {
-      if (!open_ifs.count()) return status::kInvalidParameter;
+      if (!open_ifs.count()) [[unlikely]] return status::kInvalidParameter;
       Instr& open = program->code_[open_ifs[open_ifs.count() - 1]];
-      if (open.op == kElse) return status::kInvalidParameter;
+      if (open.op == kElse) [[unlikely]] return status::kInvalidParameter;
       open.target = index + 1;   // a failed condition continues after the else
       open_ifs.remove_at(open_ifs.count() - 1);
       open_ifs.push_back(index);
     } else if (op == kEndIf) {
-      if (!open_ifs.count()) return status::kInvalidParameter;
+      if (!open_ifs.count()) [[unlikely]] return status::kInvalidParameter;
       Instr& open = program->code_[open_ifs[open_ifs.count() - 1]];
       open.target = index + 1;
       open_ifs.remove_at(open_ifs.count() - 1);
     }
-    if (!program->code_.push_back(ins)) return status::kNoMemory;
+    if (!program->code_.push_back(ins)) [[unlikely]] return status::kNoMemory;
   }
-  if (!ended || open_ifs.count()) return status::kInvalidParameter;
+  if (!ended || open_ifs.count()) [[unlikely]] return status::kInvalidParameter;
 
   // Constants the program reads without a relative address must exist: a push constant register or one it defines.
   for (uint64_t i = 0; i < program->code_.count(); ++i) {
@@ -445,14 +445,14 @@ NtStatus D3d9Program::compile(allocators::IAllocator& allocator, ConstByteView b
         bool defined = reg < kPushConstantRegisters;
         for (const Def& d : program->defs_.view())
           if (d.number == reg) defined = true;
-        if (!defined) return status::kNotSupported;
+        if (!defined) [[unlikely]] return status::kNotSupported;
       }
     }
     if (ins.op == kIf) {
       bool defined = false;
       for (const DefBool& b : program->bools_.view())
         if (b.number == ins.src[0].number) defined = true;
-      if (!defined) return status::kNotSupported;
+      if (!defined) [[unlikely]] return status::kNotSupported;
     }
   }
   if (vertex) {
@@ -460,7 +460,7 @@ NtStatus D3d9Program::compile(allocators::IAllocator& allocator, ConstByteView b
     bool writes_position = false;
     for (const Instr& ins : program->code_.view())
       if (ins.dst.slot == kSlotPosition) writes_position = true;
-    if (!writes_position) return status::kInvalidParameter;
+    if (!writes_position) [[unlikely]] return status::kInvalidParameter;
   }
   program->count_temps();
   *out = util::move(program);
@@ -1786,7 +1786,7 @@ bool D3d9Program::run_fragment_wave(const graphics::Vec4* varyings, const graphi
     graphics::Vec4 varyings[kLanes][graphics::kMaxVaryings];
   };
   ArrayView<Memory> memory = allocate_view<Memory>(allocator_, 1);
-  if (memory.empty()) return false;
+  if (memory.empty()) [[unlikely]] return false;
   Memory& m = *new (memory.data()) Memory();
   const uint32_t own = context.quad_corner & 3;
   State* lanes[kLanes];
@@ -2122,7 +2122,7 @@ constexpr auto kTrampolines = make_trampolines(std::make_integer_sequence<uint32
 
 NtStatus D3d9Binding::bind(UniquePointer<D3d9Program> program, graphics::ShaderModuleDesc* desc) {
   release();
-  if (!program) return status::kInvalidParameter;
+  if (!program) [[unlikely]] return status::kInvalidParameter;
   if (program->stage() == graphics::ShaderStage::Hull || program->stage() == graphics::ShaderStage::Domain) {
     const bool is_hull = program->stage() == graphics::ShaderStage::Hull;
     const D3d9Program** table = is_hull ? g_hull : g_domain;

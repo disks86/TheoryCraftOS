@@ -191,20 +191,20 @@ bool VideoChannel::publish(ArrayView<const VideoPlaneData> planes, int64_t pts, 
   }
   // the frame is made outside the lock (a copy of the rows), then put in place
   SharedPointer<VideoFrame> frame = SharedPointer<VideoFrame>::make(allocator_, allocator_);
-  if (!frame) return false;
+  if (!frame) [[unlikely]] return false;
   if (format.encoded()) {
     if (planes.size() < 1 || planes[0].data.size() == 0 || planes[0].data.size() > VideoFormat::kMaxEncodedFrame) return false;
-    if (!frame->pixels.append(planes[0].data)) return false;
+    if (!frame->pixels.append(planes[0].data)) [[unlikely]] return false;
   } else {
     const uint32_t n = format.planes();
-    if (planes.size() < n || !frame->pixels.put_zeros(format.frame_bytes())) return false;
+    if (planes.size() < n || !frame->pixels.put_zeros(format.frame_bytes())) [[unlikely]] return false;
     ByteView out = frame->pixels.writable_view();
     for (uint32_t i = 0; i < n; ++i) {
       const VideoPlane pl = format.plane(i);
       const VideoPlaneData& in = planes[i];
       if (in.stride < pl.row_bytes) return false;
       const uint64_t needed = uint64_t{in.stride} * (pl.rows - 1) + pl.row_bytes;      // (the last row needs no padding after it)
-      if (in.data.size() < needed) return false;
+      if (in.data.size() < needed) [[unlikely]] return false;
       const uint64_t base = format.plane_offset(i);
       for (uint32_t y = 0; y < pl.rows; ++y)
         out.subview(base + uint64_t{y} * pl.row_bytes, pl.row_bytes).copy_from(in.data.subview(uint64_t{y} * in.stride, pl.row_bytes));

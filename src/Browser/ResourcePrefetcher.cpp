@@ -123,7 +123,7 @@ ResourcePrefetcher::Result ResourcePrefetcher::take(StringView address, uint32_t
         case State::Running: break;
       }
     }
-    if (waited_us >= uint64_t{wait_ms} * 1000) return Result::Failed;   // (it takes too long: the page goes on without it)
+    if (waited_us >= uint64_t{wait_ms} * 1000) [[unlikely]] return Result::Failed;   // (it takes too long: the page goes on without it)
     kernel::sleep_us(1000);
   }
 }

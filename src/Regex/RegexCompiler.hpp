@@ -96,7 +96,7 @@ class Compiler {
   constexpr bool append_copy(uint64_t from, uint64_t count) {
     for (uint64_t i = 0; i < count; ++i) {
       const Inst inst = code_[from + i];
-      if (!code_.push(inst)) return fail_full();
+      if (!code_.push(inst)) [[unlikely]] return fail_full();
     }
     return true;
   }
@@ -137,10 +137,10 @@ class Compiler {
   }
   // After \p or \P (at the '{'): the ranges of the property, added to the set being made. `negate`: the code points that are not in it.
   constexpr bool add_property(bool negate) {
-    if (!accept('{')) return fail(Error::BadEscape);
+    if (!accept('{')) [[unlikely]] return fail(Error::BadEscape);
     const uint64_t start = pos_;
     while (!at_end() && peek() != '}') ++pos_;
-    if (at_end()) return fail(Error::BadEscape);
+    if (at_end()) [[unlikely]] return fail(Error::BadEscape);
     const uint64_t length = pos_ - start;
     ++pos_;
     uint64_t eq = length;
@@ -158,7 +158,7 @@ class Compiler {
       for (const unicode::PropertyEntry& e : unicode::kScripts)
         if (same_text(e.name, start + eq + 1, length - eq - 1)) { found = &e; have = true; break; }
     }
-    if (!have) return fail(Error::BadProperty);
+    if (!have) [[unlikely]] return fail(Error::BadProperty);
     if (!negate) {
       for (uint32_t i = 0; i < found->count; ++i)
         if (!push_folded(found->ranges[i].lo, found->ranges[i].hi)) return false;
@@ -191,7 +191,7 @@ class Compiler {
     Range r;
     r.lo = lo;
     r.hi = hi;
-    if (!ranges_.push(r)) return fail_full();
+    if (!ranges_.push(r)) [[unlikely]] return fail_full();
     if (fold_) {  // the other case of any letters in the range
       uint32_t a = lo > 'a' ? lo : 'a', b = hi < 'z' ? hi : 'z';
       if (a <= b && !push_range(a - 32, b - 32)) return false;
@@ -253,12 +253,12 @@ class Compiler {
       return true;
     }
     uint32_t n = lead >= 0xF0 ? 3 : lead >= 0xE0 ? 2 : lead >= 0xC0 ? 1 : 0;
-    if (n == 0 || lead >= 0xF8) return fail(Error::BadUtf8);
+    if (n == 0 || lead >= 0xF8) [[unlikely]] return fail(Error::BadUtf8);
     uint32_t v = lead & (0x3F >> n);
     for (uint32_t i = 1; i <= n; ++i) {
-      if (pos_ + i >= length_) return fail(Error::BadUtf8);
+      if (pos_ + i >= length_) [[unlikely]] return fail(Error::BadUtf8);
       const uint8_t c = static_cast<uint8_t>(text_[pos_ + i]);
-      if ((c & 0xC0) != 0x80) return fail(Error::BadUtf8);
+      if ((c & 0xC0) != 0x80) [[unlikely]] return fail(Error::BadUtf8);
       v = (v << 6) | (c & 0x3F);
     }
     pos_ += n + 1;
@@ -275,7 +275,7 @@ class Compiler {
     uint32_t v = 0;
     for (uint32_t i = 0; i < digits; ++i) {
       const int h = hex_value(peek());
-      if (h < 0) return fail(Error::BadEscape);
+      if (h < 0) [[unlikely]] return fail(Error::BadEscape);
       v = (v << 4) | static_cast<uint32_t>(h);
       ++pos_;
     }
@@ -289,7 +289,7 @@ class Compiler {
   // After a backslash that is not a class shorthand, assertion or backreference:
   // the character it stands for.
   constexpr bool read_escaped_char(uint32_t* cp) {
-    if (at_end()) return fail(Error::TrailingBackslash);
+    if (at_end()) [[unlikely]] return fail(Error::TrailingBackslash);
     const char c = peek();
     switch (c) {
       case 'n': ++pos_; *cp = '\n'; return true;
@@ -299,7 +299,7 @@ class Compiler {
       case 'v': ++pos_; *cp = '\v'; return true;
       case '0':
         ++pos_;
-        if (is_digit(peek())) return fail(Error::BadEscape);
+        if (is_digit(peek())) [[unlikely]] return fail(Error::BadEscape);
         *cp = 0;
         return true;
       case 'x': ++pos_; return read_hex(2, cp);
@@ -310,16 +310,16 @@ class Compiler {
           while (hex_value(peek()) >= 0) {
             v = (v << 4) | static_cast<uint32_t>(hex_value(peek()));
             ++pos_;
-            if (++n > 6 || v > kMaxCodePoint) return fail(Error::BadEscape);
+            if (++n > 6 || v > kMaxCodePoint) [[unlikely]] return fail(Error::BadEscape);
           }
-          if (n == 0 || !accept('}')) return fail(Error::BadEscape);
+          if (n == 0 || !accept('}')) [[unlikely]] return fail(Error::BadEscape);
           *cp = v;
           return true;
         }
         return read_hex(4, cp);
       default:
         if ((c == 'p' || c == 'P') && !has_flag(flags_, Flags::Unicode)) return read_char(cp);   // (without the u flag \p is just a p)
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c)) return fail(Error::BadEscape);
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c)) [[unlikely]] return fail(Error::BadEscape);
         return read_char(cp);  // an escaped punctuation mark stands for itself
     }
   }
@@ -327,7 +327,7 @@ class Compiler {
   // ---- grammar
   // alternation := branch ('|' branch)*
   constexpr bool parse_alternation(bool* nullable, uint32_t depth) {
-    if (depth > kMaxNesting) return fail(Error::NestingTooDeep);
+    if (depth > kMaxNesting) [[unlikely]] return fail(Error::NestingTooDeep);
     uint64_t branch_start = code_.size();
     int64_t last_jmp = -1;  // the jumps to the end form a chain through their `a` fields until it is known
     bool any_nullable = false;
@@ -365,14 +365,14 @@ class Compiler {
       if (!parse_term(&n, depth)) return false;
       all = all && n;
       if (backward_) {
-        if (terms >= kMaxTerms) return fail(Error::ProgramTooLarge);
+        if (terms >= kMaxTerms) [[unlikely]] return fail(Error::ProgramTooLarge);
         bounds[++terms] = code_.size();
       }
     }
     if (backward_ && terms > 1) {   // a lookbehind matches the terms of a branch from the last to the first (every term is a block that moves as it is)
       const uint64_t total = bounds[terms] - bounds[0];
       for (uint32_t i = terms; i > 0; --i)
-        if (!append_copy(bounds[i - 1], bounds[i] - bounds[i - 1])) return false;
+        if (!append_copy(bounds[i - 1], bounds[i] - bounds[i - 1])) [[unlikely]] return false;
       erase_code(bounds[0], total);
     }
     *nullable = all;
@@ -392,7 +392,7 @@ class Compiler {
       case '{': {
         uint32_t lo, hi;
         uint64_t length;
-        if (read_braces(pos_, &lo, &hi, &length)) return fail(Error::NothingToRepeat);
+        if (read_braces(pos_, &lo, &hi, &length)) [[unlikely]] return fail(Error::NothingToRepeat);
         ++pos_;
         if (!emit_char('{')) return false;
         break;
@@ -431,7 +431,7 @@ class Compiler {
     }
     const char q = peek();
     if (q == '*' || q == '+' || q == '?' || (q == '{' && quantifier_ahead())) {
-      if (!repeatable) return fail(Error::NothingToRepeat);
+      if (!repeatable) [[unlikely]] return fail(Error::NothingToRepeat);
       return parse_quantifier(start, atom_nullable, nullable);
     }
     *nullable = atom_nullable || !repeatable;  // an assertion matches the empty string
@@ -440,7 +440,7 @@ class Compiler {
 
   // \ ... outside a class
   constexpr bool parse_escape(bool* nullable, bool* repeatable) {
-    if (at_end()) return fail(Error::TrailingBackslash);
+    if (at_end()) [[unlikely]] return fail(Error::TrailingBackslash);
     const char c = peek();
     switch (c) {
       case 'd': case 'D': case 'w': case 'W': case 's': case 'S': {
@@ -462,13 +462,13 @@ class Compiler {
       case 'z': ++pos_; *repeatable = false; return emit(Op::TextEnd);
       case 'k': {
         ++pos_;
-        if (!accept('<')) return fail(Error::BadGroupName);
+        if (!accept('<')) [[unlikely]] return fail(Error::BadGroupName);
         const uint64_t name_start = pos_;
         while (!at_end() && peek() != '>') ++pos_;
-        if (at_end()) return fail(Error::BadGroupName);
+        if (at_end()) [[unlikely]] return fail(Error::BadGroupName);
         const int32_t g = find_name(name_start, pos_ - name_start);
         ++pos_;
-        if (g < 0) return fail(Error::BadBackreference);
+        if (g < 0) [[unlikely]] return fail(Error::BadBackreference);
         *nullable = true;
         return emit(reading(fold_ ? Op::BackrefFold : Op::Backref), g);
       }
@@ -478,10 +478,10 @@ class Compiler {
       uint32_t n = 0;
       while (is_digit(peek())) {
         n = n * 10 + static_cast<uint32_t>(peek() - '0');
-        if (n >= kMaxGroups) return fail(Error::BadBackreference);
+        if (n >= kMaxGroups) [[unlikely]] return fail(Error::BadBackreference);
         ++pos_;
       }
-      if (n >= groups_) return fail(Error::BadBackreference);
+      if (n >= groups_) [[unlikely]] return fail(Error::BadBackreference);
       *nullable = true;
       return emit(reading(fold_ ? Op::BackrefFold : Op::Backref), static_cast<int32_t>(n));
     }
@@ -494,7 +494,7 @@ class Compiler {
     const bool negate = accept('^');
     const uint64_t first = ranges_.size();
     for (;;) {
-      if (at_end()) return fail(Error::UnterminatedClass);
+      if (at_end()) [[unlikely]] return fail(Error::UnterminatedClass);
       if (accept(']')) break;
       if (peek() == '\\' && (peek(1) == 'p' || peek(1) == 'P') && has_flag(flags_, Flags::Unicode)) {   // \p{...} inside a set
         const bool negated_property = peek(1) == 'P';
@@ -514,7 +514,7 @@ class Compiler {
         ++pos_;
         char hi_set = 0;
         if (!parse_class_atom(&hi, &hi_set)) return false;
-        if (hi_set || hi < lo) return fail(Error::BadClassRange);
+        if (hi_set || hi < lo) [[unlikely]] return fail(Error::BadClassRange);
       }
       if (!add_range(lo, hi)) return false;
     }
@@ -522,7 +522,7 @@ class Compiler {
   }
   constexpr bool parse_class_atom(uint32_t* cp, char* set) {
     if (!accept('\\')) return read_char(cp);
-    if (at_end()) return fail(Error::TrailingBackslash);
+    if (at_end()) [[unlikely]] return fail(Error::TrailingBackslash);
     const char c = peek();
     if (c == 'd' || c == 'D' || c == 'w' || c == 'W' || c == 's' || c == 'S') {
       ++pos_;
@@ -544,14 +544,14 @@ class Compiler {
 
   // After '(': a group.
   constexpr bool parse_group(bool* nullable, bool* repeatable, uint32_t depth) {
-    if (accept('?')) {
+    if (accept('?')) [[unlikely]] {
       if (accept(':')) return parse_group_body(nullable, depth);
       if (peek() == '=' || peek() == '!' || (peek() == '<' && (peek(1) == '=' || peek(1) == '!'))) {
         const bool behind = peek() == '<';
         if (behind) ++pos_;
         const bool negate = peek() == '!';
         ++pos_;
-        if (look_depth_ >= kMaxLookDepth) return fail(Error::NestingTooDeep);
+        if (look_depth_ >= kMaxLookDepth) [[unlikely]] return fail(Error::NestingTooDeep);
         ++look_depth_;
         const uint64_t look = code_.size();
         if (!emit(Op::Look, 0, negate ? 1 : 0)) return false;
@@ -560,7 +560,7 @@ class Compiler {
         bool inner = false;
         if (!parse_alternation(&inner, depth + 1)) return false;
         backward_ = saved_direction;
-        if (!accept(')')) return fail(Error::UnbalancedParen);
+        if (!accept(')')) [[unlikely]] return fail(Error::UnbalancedParen);
         if (!emit(Op::LookEnd)) return false;
         code_[look].a = static_cast<int32_t>(code_.size() - look);
         --look_depth_;
@@ -570,23 +570,23 @@ class Compiler {
       }
       if (accept('<')) {
         const uint64_t name_start = pos_;
-        if (!is_name_start(peek())) return fail(Error::BadGroupName);
+        if (!is_name_start(peek())) [[unlikely]] return fail(Error::BadGroupName);
         while (!at_end() && peek() != '>') {
           const char c = peek();
-          if (!is_name_start(c) && !is_digit(c)) return fail(Error::BadGroupName);
+          if (!is_name_start(c) && !is_digit(c)) [[unlikely]] return fail(Error::BadGroupName);
           ++pos_;
         }
-        if (at_end()) return fail(Error::BadGroupName);
+        if (at_end()) [[unlikely]] return fail(Error::BadGroupName);
         const uint64_t name_length = pos_ - name_start;
         ++pos_;
-        if (name_length > kMaxNameLength) return fail(Error::BadGroupName);
+        if (name_length > kMaxNameLength) [[unlikely]] return fail(Error::BadGroupName);
         // (the same name may be used again: in another alternative, only one of the groups takes part in a match)
-        if (groups_ >= kMaxGroups) return fail(Error::TooManyGroups);
+        if (groups_ >= kMaxGroups) [[unlikely]] return fail(Error::TooManyGroups);
         NameEntry entry;
         for (uint64_t i = 0; i < name_length; ++i) entry.text[i] = text_[name_start + i];
         entry.length = static_cast<uint32_t>(name_length);
         entry.group = groups_;
-        if (!names_.push(entry)) return fail_full();
+        if (!names_.push(entry)) [[unlikely]] return fail_full();
         return parse_capture(nullable, depth);
       }
       return fail(Error::BadGroup);
@@ -594,7 +594,7 @@ class Compiler {
     return parse_capture(nullable, depth);
   }
   constexpr bool parse_capture(bool* nullable, uint32_t depth) {
-    if (groups_ >= kMaxGroups) return fail(Error::TooManyGroups);
+    if (groups_ >= kMaxGroups) [[unlikely]] return fail(Error::TooManyGroups);
     const uint32_t g = groups_++;
     if (!emit(Op::Save, static_cast<int32_t>(backward_ ? g * 2 + 1 : g * 2)) || !parse_group_body(nullable, depth)) return false;   // (read backwards, the end of a group comes first)
     return emit(Op::Save, static_cast<int32_t>(backward_ ? g * 2 : g * 2 + 1));
@@ -660,8 +660,8 @@ class Compiler {
     }
     const bool greedy = !accept('?');
     constexpr uint32_t kInfinite = ~uint32_t{0};
-    if (hi != kInfinite && hi < lo) return fail(Error::BadRepeat);
-    if (lo > kMaxRepeat || (hi != kInfinite && hi > kMaxRepeat)) return fail(Error::RepeatTooLarge);
+    if (hi != kInfinite && hi < lo) [[unlikely]] return fail(Error::BadRepeat);
+    if (lo > kMaxRepeat || (hi != kInfinite && hi > kMaxRepeat)) [[unlikely]] return fail(Error::RepeatTooLarge);
     *nullable = body_nullable || lo == 0;
     return apply_repeat(start, lo, hi, greedy, body_nullable);
   }
@@ -680,7 +680,7 @@ class Compiler {
         uint64_t last = start;
         for (uint32_t i = 1; i < lo; ++i) {
           last = code_.size();
-          if (!append_copy(start, length)) return false;
+          if (!append_copy(start, length)) [[unlikely]] return false;
         }
         const int32_t back = static_cast<int32_t>(last) - static_cast<int32_t>(code_.size());
         return emit(Op::Split, greedy ? back : 1, greedy ? 1 : back);
@@ -689,9 +689,9 @@ class Compiler {
       uint64_t star = start;
       if (lo >= 1) {
         for (uint32_t i = 1; i < lo; ++i)
-          if (!append_copy(start, length)) return false;
+          if (!append_copy(start, length)) [[unlikely]] return false;
         star = code_.size();
-        if (!append_copy(start, length)) return false;
+        if (!append_copy(start, length)) [[unlikely]] return false;
       }
       return wrap_star(star, greedy, body_nullable);
     }
@@ -706,13 +706,13 @@ class Compiler {
       --optional;
     } else {
       for (uint32_t i = 1; i < lo; ++i)
-        if (!append_copy(start, length)) return false;
+        if (!append_copy(start, length)) [[unlikely]] return false;
     }
     for (uint32_t i = 0; i < optional; ++i) {
       const int64_t at = static_cast<int64_t>(code_.size());
       if (!emit(Op::Split, 0, last_split >= 0 ? static_cast<int32_t>(at - last_split) : 0)) return false;
       last_split = at;
-      if (!append_copy(start + (lo == 0 ? 1 : 0), length)) return false;
+      if (!append_copy(start + (lo == 0 ? 1 : 0), length)) [[unlikely]] return false;
     }
     const int64_t end = static_cast<int64_t>(code_.size());
     while (last_split >= 0) {
@@ -734,7 +734,7 @@ class Compiler {
       if (!insert_at(at, Op::Split, greedy ? 1 : length + 2, greedy ? length + 2 : 1)) return false;
       return emit(Op::Jmp, -(length + 1));
     }
-    if (loops_ >= kMaxLoops) return fail(Error::TooManyLoops);
+    if (loops_ >= kMaxLoops) [[unlikely]] return fail(Error::TooManyLoops);
     const int32_t slot = static_cast<int32_t>(kLoopSlotBase + loops_++);
     // Split, LoopEnter, body, LoopCheck, Jmp back
     if (!insert_at(at, Op::LoopEnter, slot, 0)) return false;

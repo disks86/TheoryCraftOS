@@ -46,7 +46,7 @@ void walk_data_blocks(ConstByteView ext, F&& block) {
 bool parse_monitor_info(ConstByteView edid, MonitorInfo* out) {
   *out = MonitorInfo();
   static constexpr uint8_t kHeader[8] = {0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0};
-  if (edid.size() < 128) return false;
+  if (edid.size() < 128) [[unlikely]] return false;
   uint8_t sum = 0;
   for (uint32_t i = 0; i < 128; ++i) {
     sum = static_cast<uint8_t>(sum + edid[i]);

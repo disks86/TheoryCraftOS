@@ -31,7 +31,7 @@ constexpr uint32_t kStandardWriteBits = kDelete | kWriteDac | kWriteOwner;
 
 bool get16(ConstByteView v, uint64_t at, uint16_t* out) {
   uint8_t a, b;
-  if (!v.try_get(at, &a) || !v.try_get(at + 1, &b)) return false;
+  if (!v.try_get(at, &a) || !v.try_get(at + 1, &b)) [[unlikely]] return false;
   *out = uint16_t(a | b << 8);
   return true;
 }
@@ -107,7 +107,7 @@ bool ace_at(ConstByteView acl, uint64_t at, uint64_t* size, Ace* out) {
   }
   if (sid_at_offset >= at + ace_size) return false;
   ConstByteView rest;
-  if (!acl.try_subview(sid_at_offset, at + ace_size - sid_at_offset, &rest)) return false;
+  if (!acl.try_subview(sid_at_offset, at + ace_size - sid_at_offset, &rest)) [[unlikely]] return false;
   out->sid = sid_at(rest);
   return !out->sid.empty();
 }
@@ -140,9 +140,9 @@ bool TokenView::parse(ConstByteView blob) {
   if (user_off == 0 || user_off >= blob_.size()) return false;
   user_ = sid_at(blob_.subview(user_off));
   if (user_.empty()) return false;
-  if (owner_off != 0) { if (owner_off >= blob_.size()) return false; owner_ = sid_at(blob_.subview(owner_off)); if (owner_.empty()) return false; }
-  if (pgroup_off != 0) { if (pgroup_off >= blob_.size()) return false; primary_group_ = sid_at(blob_.subview(pgroup_off)); if (primary_group_.empty()) return false; }
-  if (dacl_off != 0) { if (dacl_off >= blob_.size()) return false; default_dacl_ = acl_at(blob_.subview(dacl_off)); if (default_dacl_.empty()) return false; }
+  if (owner_off != 0) { if (owner_off >= blob_.size()) [[unlikely]] return false; owner_ = sid_at(blob_.subview(owner_off)); if (owner_.empty()) return false; }
+  if (pgroup_off != 0) { if (pgroup_off >= blob_.size()) [[unlikely]] return false; primary_group_ = sid_at(blob_.subview(pgroup_off)); if (primary_group_.empty()) return false; }
+  if (dacl_off != 0) { if (dacl_off >= blob_.size()) [[unlikely]] return false; default_dacl_ = acl_at(blob_.subview(dacl_off)); if (default_dacl_.empty()) return false; }
   for (uint32_t i = 0; i < group_count_; ++i) { uint32_t a; if (group(i, &a).empty()) return false; }
   for (uint32_t i = 0; i < restricted_count_; ++i) { uint32_t a; if (restricted(i, &a).empty()) return false; }
   uint32_t low;

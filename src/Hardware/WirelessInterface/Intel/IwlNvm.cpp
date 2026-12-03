@@ -102,7 +102,7 @@ bool iwl_read_nvm_section(IwlTransport& transport, uint16_t section, ByteBuffer&
       return false;
     }
     if (data.size() == 0) return true;                        // the end
-    if (offset + data.size() > iwl_nvm::kMaxSectionBytes || !out.append(data)) {
+    if (offset + data.size() > iwl_nvm::kMaxSectionBytes || !out.append(data)) [[unlikely]] {
       *error = "the NVM section is too large";
       return false;
     }
@@ -176,7 +176,7 @@ bool iwl_parse_nvm_get_info(ConstByteView payload, uint8_t firmware_tx, uint8_t 
   out->channel_count = 0;
   for (uint32_t i = 0; i < entries; ++i) {
     const uint32_t profile = wide ? r.le32() : r.le16();
-    if (!r.ok()) {
+    if (!r.ok()) [[unlikely]] {
       *error = "the NVM info response is truncated";
       return false;
     }

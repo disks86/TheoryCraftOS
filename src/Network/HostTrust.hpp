@@ -43,7 +43,7 @@ class HostTrust {
       return diff == 0 ? Result::Match : Result::Changed;
     }
     Entry e(allocator_);
-    if (!e.key.assign(key)) return Result::OutOfMemory;
+    if (!e.key.assign(key)) [[unlikely]] return Result::OutOfMemory;
     for (uint32_t i = 0; i < kFingerprintSize; ++i) e.fingerprint[i] = fingerprint[i];
     return entries_.push_back(util::move(e)) ? Result::New : Result::OutOfMemory;
   }

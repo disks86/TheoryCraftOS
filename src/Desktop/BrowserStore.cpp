@@ -93,7 +93,7 @@ bool BrowserStore::load(browser::CookieJar& cookies, browser::StorageHub& local_
   *cookie_count = *item_count = 0;
   if (cache_entries) *cache_entries = 0;
   if (registrations) *registrations = 0;
-  if (!ensure_tables()) return false;
+  if (!ensure_tables()) [[unlikely]] return false;
   UniquePointer<database::IResultSet> rows;
   if (connection_.execute("SELECT name, value, domain, path, host_only, secure, http_only, partitioned, same_site, expires, created, accessed, position FROM web_cookies ORDER BY position", &rows) ==
           DbStatus::Ok && rows) {

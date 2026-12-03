@@ -97,7 +97,7 @@ const char* UsbAudioCapture::name() const { return device_.name(); }
 
 bool UsbAudioCapture::start(allocators::IAllocator& allocator) {
   kernel::ScopedMutex guard(mutex_);
-  if (!ring_.allocate(allocator, UsbAudioDevice::kRingBytes)) return false;
+  if (!ring_.allocate(allocator, UsbAudioDevice::kRingBytes)) [[unlikely]] return false;
   running_ = true;
   return true;
 }
@@ -193,7 +193,7 @@ bool UsbAudioDevice::initialize() {
   if (in_.stream >= 0 && !bring_up(in_, true)) in_.stream = -1;
   if (!out_.running && !in_.running) return false;
   if (out_.running) {
-    if (!ring_.allocate(allocator_, kRingBytes)) {
+    if (!ring_.allocate(allocator_, kRingBytes)) [[unlikely]] {
       shutdown();
       return false;
     }

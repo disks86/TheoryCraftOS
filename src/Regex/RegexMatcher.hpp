@@ -314,7 +314,7 @@ class Matcher {
       if (ok) continue;
       // Backtrack to the most recent choice.
       for (;;) {
-        if (stack_.size() <= base) return Run::Failed;
+        if (stack_.size() <= base) [[unlikely]] return Run::Failed;
         const Frame f = stack_[stack_.size() - 1];
         stack_.truncate(stack_.size() - 1);
         if (f.kind == 1) {

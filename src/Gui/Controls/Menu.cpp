@@ -39,7 +39,7 @@ Menu::~Menu() {
 
 MenuItem* Menu::add(uint64_t index, StringView text, StringView shortcut, bool separator, Handler on_click) {
   void* memory = allocator_.allocate(sizeof(MenuItem));
-  if (!memory) return nullptr;
+  if (!memory) [[unlikely]] return nullptr;
   UiGuard lock(owner_);
   MenuItem* item = new (memory) MenuItem(allocator_, owner_);
   item->separator = separator;
@@ -301,10 +301,10 @@ MenuBar::~MenuBar() {
 
 Menu* MenuBar::add_menu(StringView title) {
   void* memory = allocator().allocate(sizeof(Menu));
-  if (!memory) return nullptr;
+  if (!memory) [[unlikely]] return nullptr;
   UiGuard lock(this);
   Menu* m = new (memory) Menu(allocator(), this);
-  if (!m->title_.assign(title) || !menus_.push_back(m)) {
+  if (!m->title_.assign(title) || !menus_.push_back(m)) [[unlikely]] {
     destroy(allocator(), m);
     return nullptr;
   }

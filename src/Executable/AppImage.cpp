@@ -91,7 +91,7 @@ AppImageType identify_appimage(ConstByteView head) {
 
 bool appimage_payload_offset(filesystem::IFile& file, uint64_t* offset, AppImagePayload* payload) {
   uint8_t header[64];
-  if (file.size() < sizeof(header) || !read_exact(file, 0, ByteView(header))) return false;
+  if (file.size() < sizeof(header) || !read_exact(file, 0, ByteView(header))) [[unlikely]] return false;
   if (identify_appimage(ConstByteView(header)) != AppImageType::Type2) return false;
   const uint8_t elf_class = header[4], order = header[5];
   if ((elf_class != kClass32 && elf_class != kClass64) || (order != kLittle && order != kBig)) return false;
@@ -105,7 +105,7 @@ bool appimage_payload_offset(filesystem::IFile& file, uint64_t* offset, AppImage
   // The last section may lie past the table (the runtime's own rule).
   uint8_t section[64];
   const ByteView last = ByteView(section).first(wide ? 64 : 40);
-  if (!read_exact(file, shoff + shentsize * (shnum - 1), last)) return false;
+  if (!read_exact(file, shoff + shentsize * (shnum - 1), last)) [[unlikely]] return false;
   const Fields s{ConstByteView(last), order == kBig};
   const uint64_t section_offset = wide ? s.at(0x18, 8) : s.at(0x10, 4), section_size = wide ? s.at(0x20, 8) : s.at(0x14, 4);
   const uint64_t type = s.at(4, 4);

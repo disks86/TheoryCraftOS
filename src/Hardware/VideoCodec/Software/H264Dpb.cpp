@@ -266,7 +266,7 @@ bool Dpb::fill_frame_num_gap(const SliceHeader& sh, NonExistingHook prepare, voi
     p->non_existing = true;
     p->keyframe = false;
     p->pts = 0;
-    if (prepare && !prepare(context, p, previous)) {
+    if (prepare && !prepare(context, p, previous)) [[unlikely]] {
       unmark(*p);
       p->in_use = false;
       return false;

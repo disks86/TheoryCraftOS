@@ -124,21 +124,21 @@ bool X86_64Cpu::lwp_insert(GuestMemory& m, uint8_t event_id, uint16_t flags, uin
 
 X86_64Cpu::Step X86_64Cpu::lwp_instruction(GuestMemory& m, uint32_t map, uint32_t vvvv) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
-  if (!decode_modrm()) return bad_decode();
+  if (!decode_modrm()) [[unlikely]] return bad_decode();
   const uint32_t kind = d_.reg & 7;
   const uint32_t size = d_.rex_w ? 8 : 4;
   const uint64_t mask = d_.rex_w ? ~uint64_t{0} : 0xFFFFFFFFu;
   if (map == 9) {      // llwpcb reg (/0), slwpcb reg (/1): the register form only, with VEX.vvvv = 1111
-    if (!finish_decode()) return bad_decode();
-    if (d_.mod != 3 || vvvv != 0 || vex_.wide || kind > 1) return fail(6);
+    if (!finish_decode()) [[unlikely]] return bad_decode();
+    if (d_.mod != 3 || vvvv != 0 || vex_.wide || kind > 1) [[unlikely]] return fail(6);
     if (kind == 1) {      // slwpcb
-      if (!lwp_flush(m)) return Step::Fault;
+      if (!lwp_flush(m)) [[unlikely]] return Step::Fault;
       set_reg(d_.rm, size, lwp_.cb & mask);
       s_.rip += d_.position;
       return Step::Ok;
     }
     // llwpcb: flush the running session, then start the one in the control block at the address in the register
-    if (!lwp_flush(m)) return Step::Fault;
+    if (!lwp_flush(m)) [[unlikely]] return Step::Fault;
     const uint64_t address = get_reg(d_.rm, size) & mask;
     if (address == 0) {
       lwp_ = Lwp();
@@ -150,12 +150,12 @@ X86_64Cpu::Step X86_64Cpu::lwp_instruction(GuestMemory& m, uint32_t map, uint32_
     dcache_on_ = false;
     uint8_t block[kControlBlockBytes] = {};
     ByteView view(block, sizeof(block));
-    if (!m.read(address, view)) return fail(14, address, 0);
+    if (!m.read(address, view)) [[unlikely]] return fail(14, address, 0);
     const uint32_t flags = get32(view, kFlagsAt), buffer_size = get32(view, kBufferSizeAt) & 0x0FFFFFFFu;
     const uint64_t buffer_base = get64(view, kBufferBaseAt);
     const uint32_t records = buffer_size / kRecordBytes;
-    if (records < kMinBufferRecords) return fail(13);
-    if (buffer_base + records * kRecordBytes < buffer_base) return fail(13);      // (the buffer wraps around the address space)
+    if (records < kMinBufferRecords) [[unlikely]] return fail(13);
+    if (buffer_base + records * kRecordBytes < buffer_base) [[unlikely]] return fail(13);      // (the buffer wraps around the address space)
     const uint32_t enabled = flags & kAvailableFlags;
     put32(view, kFlagsAt, enabled);
     for (uint32_t id = 1; id <= kMaxEvents; ++id) {
@@ -167,7 +167,7 @@ X86_64Cpu::Step X86_64Cpu::lwp_instruction(GuestMemory& m, uint32_t map, uint32_
       lwp_.counter[id] = counter;
       lwp_.interval[id] = interval;
     }
-    if (!m.write(address, ConstByteView(block, sizeof(block)))) return fail(14, address, 2);
+    if (!m.write(address, ConstByteView(block, sizeof(block)))) [[unlikely]] return fail(14, address, 2);
     uint32_t head = get32(view, kHeadAt);
     head -= head % kRecordBytes;
     lwp_.cb = address;
@@ -187,10 +187,10 @@ X86_64Cpu::Step X86_64Cpu::lwp_instruction(GuestMemory& m, uint32_t map, uint32_
     return Step::Ok;
   }
   // lwpins (/0) and lwpval (/1): vvvv is the Data2 register, the r/m operand Data1, a 32-bit immediate the flags
-  if (kind > 1) return fail(6);
+  if (kind > 1) [[unlikely]] return fail(6);
   const uint32_t imm = static_cast<uint32_t>(next_imm(4, false));
-  if (!finish_decode()) return bad_decode();
-  if (vex_.wide) return fail(6);
+  if (!finish_decode()) [[unlikely]] return bad_decode();
+  if (vex_.wide) [[unlikely]] return fail(6);
   const bool insert = kind == 0;      // lwpins; lwpval counts down first
   const bool running = lwp_.cb != 0 && (insert || ((lwp_.flags & kFlagVal) && lwp_ip_eligible(s_.rip)));
   const bool store_record = running && (insert || lwp_.counter[1] - 1 < 0);
@@ -201,9 +201,9 @@ X86_64Cpu::Step X86_64Cpu::lwp_instruction(GuestMemory& m, uint32_t map, uint32_
     return Step::Ok;
   }
   uint64_t data1 = 0;
-  if (!read_rm(m, 4, &data1)) return Step::Fault;
+  if (!read_rm(m, 4, &data1)) [[unlikely]] return Step::Fault;
   bool full = false;
-  if (!lwp_insert(m, insert ? 255 : 1, static_cast<uint16_t>(imm), static_cast<uint32_t>(data1), s_.rip, s_.r[vvvv] & mask, &full)) return Step::Fault;
+  if (!lwp_insert(m, insert ? 255 : 1, static_cast<uint16_t>(imm), static_cast<uint32_t>(data1), s_.rip, s_.r[vvvv] & mask, &full)) [[unlikely]] return Step::Fault;
   if (insert) {
     s_.rflags = (s_.rflags & ~kCarry) | (full ? kCarry : 0);
   } else {

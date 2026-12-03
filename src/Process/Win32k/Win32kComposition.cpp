@@ -55,10 +55,10 @@ bool screen_size_of(uint32_t* width, uint32_t* height) {
 MappedMemory* MappedMemory::create(allocators::IAllocator& allocator, uint64_t size) {
   if (size == 0 || size > (64ull << 20) || size % 4096 != 0) return nullptr;
   uint8_t* storage = static_cast<uint8_t*>(allocator.allocate_aligned(size, 4096));
-  if (!storage) return nullptr;
+  if (!storage) [[unlikely]] return nullptr;
   for (uint64_t i = 0; i < size; ++i) storage[i] = 0;
   void* self = allocator.allocate(sizeof(MappedMemory));
-  if (!self) { allocator.deallocate(storage); return nullptr; }
+  if (!self) [[unlikely]] { allocator.deallocate(storage); return nullptr; }
   return new (self) MappedMemory(allocator, storage, size);      // (the one place the object is placed: it destroys itself in release())
 }
 void MappedMemory::release() {
@@ -75,7 +75,7 @@ bool map_into_caller(Call& c, MappedMemory& memory, uint64_t* base) {
   if (!space) return false;
   uint64_t at = 0;
   if (!space->find_free(memory.size(), 0x00007FF500000000ull, &at)) return false;
-  if (!space->map_shared(at, memory.size(), kProtRead | kProtWrite, memory.data(), &memory)) return false;
+  if (!space->map_shared(at, memory.size(), kProtRead | kProtWrite, memory.data(), &memory)) [[unlikely]] return false;
   PageAttributes attributes;
   attributes.type = PageAttributes::Mapped;
   attributes.protect = attributes.allocation_protect = 0x04;      // PAGE_READWRITE

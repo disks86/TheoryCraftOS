@@ -86,13 +86,13 @@ class RcuSocketTable {
   bool insert(uint32_t hash, const SocketKey& key, const SharedPointer<Socket>& socket) {
     if (!buckets_) {
       Buckets* first = make_buckets(kMinBuckets);
-      if (!first) return false;
+      if (!first) [[unlikely]] return false;
       kernel::rcu_assign_pointer(&buckets_, first);
     }
     const uint32_t held = count();
     if (held >= 2 * bucket_count() && bucket_count() < kMaxBuckets) resize(2 * bucket_count());   // (failing is fine: longer chains)
     Node* node = make_node(hash, key, socket);
-    if (!node) return false;
+    if (!node) [[unlikely]] return false;
     Node** head = &buckets_->heads[hash & buckets_->mask];
     node->next = *head;
     kernel::rcu_assign_pointer(head, node);   // (published whole: a reader sees the node with its key and socket, or not at all)
@@ -176,7 +176,7 @@ class RcuSocketTable {
   // (placement new into allocator memory: RCU ends these objects' lives, not an owner - see FreeNode and FreeBuckets)
   Node* make_node(uint32_t hash, const SocketKey& key, const SharedPointer<Socket>& socket) {
     void* memory = allocator_.allocate(sizeof(Node));
-    if (!memory) return nullptr;
+    if (!memory) [[unlikely]] return nullptr;
     Node* node = new (memory) Node();
     node->hash = hash;
     node->key = key;
@@ -189,7 +189,7 @@ class RcuSocketTable {
     if (heads.empty()) return nullptr;
     for (Node*& head : heads) head = nullptr;
     void* memory = allocator_.allocate(sizeof(Buckets));
-    if (!memory) {
+    if (!memory) [[unlikely]] {
       release_view(allocator_, heads);
       return nullptr;
     }

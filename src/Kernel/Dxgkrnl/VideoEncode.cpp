@@ -169,7 +169,7 @@ class ReferenceStore {
  public:
   // The store of `heap` (past the rate controller's state), if it has room for pictures of mb_w x mb_h macroblocks; made empty if it was never set up for its size.
   bool open(ByteView heap, uint32_t mb_w, uint32_t mb_h) {
-    if (heap.size() < uint64_t{kVideoEncodeHeapBytes} + kH264StoreHeader + kH264StoreSlots * 8) return false;
+    if (heap.size() < uint64_t{kVideoEncodeHeapBytes} + kH264StoreHeader + kH264StoreSlots * 8) [[unlikely]] return false;
     region_ = heap.subview(kVideoEncodeHeapBytes, heap.size() - kVideoEncodeHeapBytes);
     slot_bytes_ = (region_.size() - kH264StoreHeader) / kH264StoreSlots / 8 * 8;
     if (slot_bytes_ < h264_slot_bytes(mb_w * 16, mb_h * 16)) return false;
@@ -439,7 +439,7 @@ bool run_video_encode(allocators::IAllocator& allocator, const VideoEncodeJob& j
     m.long_term_pic_num = r.le32();
     m.long_term_frame_idx = r.le32();
     m.max_long_term_frame_idx_plus1 = r.le32();
-    if (!marking.push_back(m)) return false;
+    if (!marking.push_back(m)) [[unlikely]] return false;
   }
   for (int l = 0; l < 2; ++l)
     for (uint32_t i = 0; i < (l == 0 ? nmod0 : nmod1); ++i) {
@@ -447,14 +447,14 @@ bool run_video_encode(allocators::IAllocator& allocator, const VideoEncodeJob& j
       m.idc = static_cast<uint8_t>(r.le32());
       m.abs_diff_pic_num_minus1 = r.le32();
       m.long_term_pic_num = r.le32();
-      if (!mods[l].push_back(m)) return false;
+      if (!mods[l].push_back(m)) [[unlikely]] return false;
     }
   const ConstByteView qp_bytes = r.take(nqp);
   r.skip((4 - nqp % 4) % 4);
   const ConstByteView unchanged_bytes = r.take(nunchanged);
   r.skip((4 - nunchanged % 4) % 4);
   List<hardware::H264EncHint> hints(allocator);
-  if (!hints.reserve(nhints)) return false;
+  if (!hints.reserve(nhints)) [[unlikely]] return false;
   for (uint32_t i = 0; i < nhints && r.ok(); ++i) {
     hardware::H264EncHint h;
     h.ref[0] = static_cast<int8_t>(r.u8());
@@ -462,7 +462,7 @@ bool run_video_encode(allocators::IAllocator& allocator, const VideoEncodeJob& j
     r.skip(2);
     for (int l = 0; l < 2; ++l)
       for (int c = 0; c < 2; ++c) h.mv[l][c] = static_cast<int16_t>(r.le16());
-    if (!hints.push_back(h)) return false;
+    if (!hints.push_back(h)) [[unlikely]] return false;
   }
   if (!r.ok() || !r.at_end()) return finish(kErrorPictureControl);
 
@@ -573,7 +573,7 @@ bool run_video_encode(allocators::IAllocator& allocator, const VideoEncodeJob& j
 
   // the pictures: the source in whole macroblocks (its last column and row repeated)
   CompactPicture source(allocator), recon(allocator);
-  if (!source.make(coded_w, coded_h) || !recon.make(coded_w, coded_h)) return false;
+  if (!source.make(coded_w, coded_h) || !recon.make(coded_w, coded_h)) [[unlikely]] return false;
   source.read(job.input, width, height);
   ReferenceStore store;
   if (!job.heap.empty()) (void)store.open(job.heap, pic.mb_width, pic.mb_height);
@@ -591,7 +591,7 @@ bool run_video_encode(allocators::IAllocator& allocator, const VideoEncodeJob& j
     }
   const uint64_t frame_bytes = uint64_t{coded_w} * coded_h * 3 / 2, luma_bytes = uint64_t{coded_w} * coded_h;
   ByteBuffer ref_bytes(allocator);
-  if (!ref_bytes.put_zeros(frame_bytes * slots)) return false;
+  if (!ref_bytes.put_zeros(frame_bytes * slots)) [[unlikely]] return false;
   struct RefExtra {
     uint32_t exact_w = 0, exact_h = 0, clean_rows = 0;
     int store_slot = -1;
@@ -602,7 +602,7 @@ bool run_video_encode(allocators::IAllocator& allocator, const VideoEncodeJob& j
     const uint32_t tw = umin(img.luma.width, coded_w) & ~1u, th = umin(img.luma.height, coded_h) & ~1u;
     if (tw < width || th < height || !plane_fits(img.luma, tw, th) || !plane_fits(img.chroma, tw / 2, th / 2)) return finish(kErrorReferences);
     CompactPicture c(allocator);
-    if (!c.make(coded_w, coded_h)) return false;
+    if (!c.make(coded_w, coded_h)) [[unlikely]] return false;
     c.read(img, tw, th);
     // (the order count of the picture in the texture: any descriptor naming it)
     int32_t poc = 0;
@@ -649,10 +649,10 @@ bool run_video_encode(allocators::IAllocator& allocator, const VideoEncodeJob& j
       e.exact_height = extra[k].exact_h;
       if (l == 1 && i == 0 && pic.type == hardware::H264EncFrameType::B && pic.direct != hardware::H264EncDirect::None && extra[k].store_slot >= 0 &&
           store.info(static_cast<uint32_t>(extra[k].store_slot)).has_motion) {
-        if (!colocated.reserve(mbs)) return false;
+        if (!colocated.reserve(mbs)) [[unlikely]] return false;
         ByteReader mr(ConstByteView(store.slot(static_cast<uint32_t>(extra[k].store_slot))).subview(kH264SlotHeader, mbs * kH264MotionBytes));
         for (uint64_t a = 0; a < mbs; ++a)
-          if (!colocated.push_back(get_motion(mr))) return false;
+          if (!colocated.push_back(get_motion(mr))) [[unlikely]] return false;
         e.motion = ArrayView<const hardware::H264EncMbMotion>(colocated.view().data(), colocated.count());
       }
     }
@@ -662,9 +662,9 @@ bool run_video_encode(allocators::IAllocator& allocator, const VideoEncodeJob& j
   const bool keep = store.is_open() && job.has_reconstruction && job.reconstruction_key != 0 && (pic.reference || pic.type == hardware::H264EncFrameType::Idr);
   List<hardware::H264EncMbMotion> motion(allocator);
   if (keep) {
-    if (!motion.reserve(mbs)) return false;
+    if (!motion.reserve(mbs)) [[unlikely]] return false;
     for (uint64_t a = 0; a < mbs; ++a)
-      if (!motion.push_back(hardware::H264EncMbMotion())) return false;
+      if (!motion.push_back(hardware::H264EncMbMotion())) [[unlikely]] return false;
   }
   hardware::H264EncOutputs outputs;
   outputs.motion = ArrayView<hardware::H264EncMbMotion>(motion.view().data(), motion.count());
@@ -744,17 +744,17 @@ bool resolve_video_encode_metadata(ConstByteView metadata, ByteView out, ByteVie
   ByteWriter w(out);
   if (r.ok() && magic == kVideoEncodeMetadataMagic && version == kVideoEncodeMetadataVersionAv1) return resolve_av1_encode_metadata(metadata, out);
   if (!r.ok() || magic != kVideoEncodeMetadataMagic || (version != 1 && version != 2)) {
-    if (out.size() < 72) return false;
+    if (out.size() < 72) [[unlikely]] return false;
     w.le64(kErrorMetadataSource);
     w.zeros(64);
     return true;
   }
   const ConstByteView head = r.take(72);
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
   const uint64_t count = ByteReader(head.subview(64, 8)).le64();
-  if (count > (metadata.size() - kVideoEncodeMetadataHeader) / kVideoEncodeSubregionBytes) return false;
+  if (count > (metadata.size() - kVideoEncodeMetadataHeader) / kVideoEncodeSubregionBytes) [[unlikely]] return false;
   const uint64_t bytes = 72 + count * kVideoEncodeSubregionBytes;
-  if (out.size() < bytes) return false;
+  if (out.size() < bytes) [[unlikely]] return false;
   out.subview(0, bytes).copy_from(metadata.subview(8, bytes));
   // the optional metadata: PSNR of the frame and of each slice
   ByteReader o(metadata.subview(kVideoEncodeMetadataHeader + count * kVideoEncodeSubregionBytes));
@@ -762,14 +762,14 @@ bool resolve_video_encode_metadata(ConstByteView metadata, ByteView out, ByteVie
   if (version == 2 && o.le32() == kVideoEncodeMetadataOptionalMagic) optional = o.le32();
   const bool has = o.ok() && optional != 0 && o.remaining() >= kVideoEncodePsnrRecordBytes * (1 + count);
   if (!frame_psnr.empty()) {
-    if (frame_psnr.size() < 12) return false;
+    if (frame_psnr.size() < 12) [[unlikely]] return false;
     ByteWriter fw(frame_psnr);
     ByteReader fr(has && (optional & kVideoEncodeOptionalFramePsnr) ? o.rest().first(kVideoEncodePsnrRecordBytes) : ConstByteView());
     if (fr.remaining() == kVideoEncodePsnrRecordBytes) put_psnr(fw, fr);
     else fw.zeros(12);
   }
   if (!subregion_psnr.empty()) {
-    if (subregion_psnr.size() < 12 * count) return false;
+    if (subregion_psnr.size() < 12 * count) [[unlikely]] return false;
     ByteWriter sw(subregion_psnr);
     if (has && (optional & kVideoEncodeOptionalSubregionPsnr)) {
       o.skip(kVideoEncodePsnrRecordBytes);
@@ -786,7 +786,7 @@ bool run_motion_estimation(allocators::IAllocator& allocator, const VideoPlaneIm
   if ((block != 8 && block != 16) || !plane_fits(current, width, height) || !plane_fits(reference, width, height) || heap.size() < motion_vector_heap_bytes(width, height, block))
     return false;
   ByteBuffer planes(allocator);
-  if (!planes.put_zeros(uint64_t{width} * height * 2)) return false;
+  if (!planes.put_zeros(uint64_t{width} * height * 2)) [[unlikely]] return false;
   ByteView v = planes.writable_view();
   for (uint32_t y = 0; y < height; ++y)
     for (uint32_t x = 0; x < width; ++x) {
@@ -797,9 +797,9 @@ bool run_motion_estimation(allocators::IAllocator& allocator, const VideoPlaneIm
   const uint64_t count = uint64_t{cols} * rows;
   List<hardware::MotionBlockResult> results(allocator);
   List<hardware::MotionVector> hint_vectors(allocator);
-  if (!results.reserve(count)) return false;
+  if (!results.reserve(count)) [[unlikely]] return false;
   for (uint64_t i = 0; i < count; ++i)
-    if (!results.push_back(hardware::MotionBlockResult())) return false;
+    if (!results.push_back(hardware::MotionBlockResult())) [[unlikely]] return false;
   // (a hint heap of the same layout lends its vectors as candidates)
   ByteReader h(hints);
   if (!hints.empty() && h.le32() == kMotionVectorHeapMagic && h.le32() == block && h.le32() == cols && h.le32() == rows && hints.size() >= motion_vector_heap_bytes(width, height, block)) {
@@ -808,7 +808,7 @@ bool run_motion_estimation(allocators::IAllocator& allocator, const VideoPlaneIm
       mv.x = static_cast<int16_t>(h.le16());
       mv.y = static_cast<int16_t>(h.le16());
       h.le32();
-      if (!hint_vectors.push_back(mv)) return false;
+      if (!hint_vectors.push_back(mv)) [[unlikely]] return false;
     }
   }
   const hardware::LumaPlane cur{ConstByteView(v).subview(0, uint64_t{width} * height), static_cast<int>(width), static_cast<int>(height), static_cast<int>(width)};
@@ -834,7 +834,7 @@ bool resolve_motion_vectors(ConstByteView heap, uint32_t width, uint32_t height,
   const uint32_t magic = r.le32(), block = r.le32(), cols = r.le32(), rows = r.le32();
   if (!r.ok() || magic != kMotionVectorHeapMagic || (block != 8 && block != 16) || cols != (width + block - 1) / block || rows != (height + block - 1) / block) return false;
   if (uint64_t{x} + cols > image.width || uint64_t{y} + rows > image.height || image.pitch < uint64_t{image.width} * texel) return false;
-  if (image.memory.size() < image.pitch * (uint64_t{y} + rows - 1) + (uint64_t{x} + cols) * texel) return false;
+  if (image.memory.size() < image.pitch * (uint64_t{y} + rows - 1) + (uint64_t{x} + cols) * texel) [[unlikely]] return false;
   for (uint32_t row = 0; row < rows; ++row)
     for (uint32_t col = 0; col < cols; ++col) {
       const uint16_t mx = r.le16(), my = r.le16();

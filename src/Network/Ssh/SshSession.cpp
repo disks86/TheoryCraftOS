@@ -53,9 +53,9 @@ const char* const kMacs[] = {"hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm
 bool write_list(SshWriter& w, allocators::IAllocator& allocator, const char* const* names, uint32_t count, const char* extra = nullptr) {
   String joined(allocator);
   for (uint32_t i = 0; i < count; ++i) {
-    if ((i && !joined.push_back(',')) || !joined.append(StringView(names[i]))) return false;
+    if ((i && !joined.push_back(',')) || !joined.append(StringView(names[i]))) [[unlikely]] return false;
   }
-  if (extra && ((!joined.empty() && !joined.push_back(',')) || !joined.append(StringView(extra)))) return false;
+  if (extra && ((!joined.empty() && !joined.push_back(',')) || !joined.append(StringView(extra)))) [[unlikely]] return false;
   w.string(joined.view());
   return true;
 }
@@ -77,7 +77,7 @@ bool names_equal(const char* a, const char* b) { return StringView(a).equals(Str
 
 // 32 bytes, big endian, from a magnitude of at most 32 bytes.
 bool pad32(ConstByteView in, uint8_t out[32]) {
-  if (in.size() > 32) return false;
+  if (in.size() > 32) [[unlikely]] return false;
   for (uint32_t i = 0; i < 32; ++i) out[i] = 0;
   for (uint64_t i = 0; i < in.size(); ++i) out[32 - in.size() + i] = in[i];
   return true;
@@ -175,8 +175,8 @@ Status SshSession::send_packet(ConstByteView payload) {
   w.u32(length);
   w.u8(static_cast<uint8_t>(padding));
   w.raw(payload);
-  if (!w.ok() || !packet.put_zeros(padding)) return Status::OutOfMemory;
-  if (!random_.fill(ByteView(packet.writable_view().data() + packet.size() - padding, padding))) return Status::IoError;
+  if (!w.ok() || !packet.put_zeros(padding)) [[unlikely]] return Status::OutOfMemory;
+  if (!random_.fill(ByteView(packet.writable_view().data() + packet.size() - padding, padding))) [[unlikely]] return Status::IoError;
   uint8_t sequence[4] = {static_cast<uint8_t>(out_.sequence >> 24), static_cast<uint8_t>(out_.sequence >> 16), static_cast<uint8_t>(out_.sequence >> 8),
                          static_cast<uint8_t>(out_.sequence)};
   uint8_t mac[kMaxHashSize];
@@ -185,13 +185,13 @@ Status SshSession::send_packet(ConstByteView payload) {
     ByteBuffer macdata(allocator_);
     if (out_.etm) {
       out_.crypt(bytes.subview(4));
-      if (!macdata.append(ConstByteView(sequence, 4)) || !macdata.append(packet.view())) return Status::OutOfMemory;
+      if (!macdata.append(ConstByteView(sequence, 4)) || !macdata.append(packet.view())) [[unlikely]] return Status::OutOfMemory;
     } else {
-      if (!macdata.append(ConstByteView(sequence, 4)) || !macdata.append(packet.view())) return Status::OutOfMemory;
+      if (!macdata.append(ConstByteView(sequence, 4)) || !macdata.append(packet.view())) [[unlikely]] return Status::OutOfMemory;
       out_.crypt(bytes);
     }
     hmac(out_.mac_hash, ConstByteView(out_.mac_key, hash_size(out_.mac_hash)), macdata.view(), mac);
-    if (!packet.append(ConstByteView(mac, out_.mac_length))) return Status::OutOfMemory;
+    if (!packet.append(ConstByteView(mac, out_.mac_length))) [[unlikely]] return Status::OutOfMemory;
   }
   ++out_.sequence;
   return write_all(packet.view());
@@ -213,7 +213,7 @@ Status SshSession::receive_packet(ByteBuffer* payload) {
       fail();
       return Status::Network;
     }
-    if (!body.put_zeros(length)) return Status::OutOfMemory;
+    if (!body.put_zeros(length)) [[unlikely]] return Status::OutOfMemory;
     s = read_exact(body.writable_view().data(), length);
     if (s != Status::Ok) return s;
   } else if (in_.etm) {
@@ -224,13 +224,13 @@ Status SshSession::receive_packet(ByteBuffer* payload) {
       fail();
       return Status::Network;
     }
-    if (!body.put_zeros(length)) return Status::OutOfMemory;
+    if (!body.put_zeros(length)) [[unlikely]] return Status::OutOfMemory;
     s = read_exact(body.writable_view().data(), length);
     if (s != Status::Ok) return s;
     s = read_exact(mac, in_.mac_length);
     if (s != Status::Ok) return s;
     ByteBuffer macdata(allocator_);
-    if (!macdata.append(ConstByteView(sequence, 4)) || !macdata.append(ConstByteView(first, 4)) || !macdata.append(body.view())) return Status::OutOfMemory;
+    if (!macdata.append(ConstByteView(sequence, 4)) || !macdata.append(ConstByteView(first, 4)) || !macdata.append(body.view())) [[unlikely]] return Status::OutOfMemory;
     hmac(in_.mac_hash, ConstByteView(in_.mac_key, hash_size(in_.mac_hash)), macdata.view(), expected);
     if (!equal_constant_time(mac, expected, in_.mac_length)) {
       fail();
@@ -246,7 +246,7 @@ Status SshSession::receive_packet(ByteBuffer* payload) {
       fail();
       return Status::Network;
     }
-    if (!body.append(ConstByteView(first + 4, 12)) || !body.put_zeros(length - 12)) return Status::OutOfMemory;
+    if (!body.append(ConstByteView(first + 4, 12)) || !body.put_zeros(length - 12)) [[unlikely]] return Status::OutOfMemory;
     if (length > 12) {
       s = read_exact(body.writable_view().data() + 12, length - 12);
       if (s != Status::Ok) return s;
@@ -255,7 +255,7 @@ Status SshSession::receive_packet(ByteBuffer* payload) {
     s = read_exact(mac, in_.mac_length);
     if (s != Status::Ok) return s;
     ByteBuffer macdata(allocator_);
-    if (!macdata.append(ConstByteView(sequence, 4)) || !macdata.append(ConstByteView(first, 4)) || !macdata.append(body.view())) return Status::OutOfMemory;
+    if (!macdata.append(ConstByteView(sequence, 4)) || !macdata.append(ConstByteView(first, 4)) || !macdata.append(body.view())) [[unlikely]] return Status::OutOfMemory;
     hmac(in_.mac_hash, ConstByteView(in_.mac_key, hash_size(in_.mac_hash)), macdata.view(), expected);
     if (!equal_constant_time(mac, expected, in_.mac_length)) {
       fail();
@@ -268,7 +268,7 @@ Status SshSession::receive_packet(ByteBuffer* payload) {
     fail();
     return Status::Network;
   }
-  if (!payload->append(body.view().subview(1, length - 1 - padding))) return Status::OutOfMemory;
+  if (!payload->append(body.view().subview(1, length - 1 - padding))) [[unlikely]] return Status::OutOfMemory;
   return Status::Ok;
 }
 
@@ -333,7 +333,7 @@ bool SshSession::derive(const uint8_t* shared, uint32_t shared_length, const uin
 bool SshSession::verify_host_key(StringView algorithm, ConstByteView host_key, ConstByteView signature, const uint8_t* exchange_hash) {
   SshReader key(host_key), sig(signature);
   const StringView key_type = key.text(64), sig_type = sig.text(64);
-  if (!key.ok() || !sig.ok()) return false;
+  if (!key.ok() || !sig.ok()) [[unlikely]] return false;
   if (algorithm.equals("ssh-ed25519")) {
     const ConstByteView pk = key.string(64), sg = sig.string(128);
     if (!key.ok() || !sig.ok() || !key_type.equals("ssh-ed25519") || !sig_type.equals("ssh-ed25519") || pk.size() != 32 || sg.size() != 64) return false;
@@ -370,16 +370,16 @@ Status SshSession::handshake(HostTrust& trust, StringView trust_key) {
   line.put8('\r');
   line.put8('\n');
   Status s = write_all(line.view());
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   String server_version(allocator_);
   for (uint32_t lines = 0;; ++lines) {   // (a server may say something first; the version line starts with "SSH-")
     server_version.clear();
     for (;;) {
       uint8_t c = 0;
       s = read_exact(&c, 1);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       if (c == '\n') break;
-      if (c != '\r' && !server_version.push_back(static_cast<char>(c))) return Status::OutOfMemory;
+      if (c != '\r' && !server_version.push_back(static_cast<char>(c))) [[unlikely]] return Status::OutOfMemory;
       if (server_version.size() > 255) {
         fail();
         return Status::Network;
@@ -391,7 +391,7 @@ Status SshSession::handshake(HostTrust& trust, StringView trust_key) {
       return Status::Network;
     }
   }
-  if (!server_version.view().starts_with(StringView("SSH-2.0-")) && !server_version.view().starts_with(StringView("SSH-1.99-"))) {
+  if (!server_version.view().starts_with(StringView("SSH-2.0-")) && !server_version.view().starts_with(StringView("SSH-1.99-"))) [[unlikely]] {
     fail();
     return Status::Unsupported;
   }
@@ -402,7 +402,7 @@ Status SshSession::handshake(HostTrust& trust, StringView trust_key) {
     SshWriter w(&client_init);
     w.u8(kKexInit);
     uint8_t cookie[16];
-    if (!random_.fill(ByteView(cookie, 16))) return Status::IoError;
+    if (!random_.fill(ByteView(cookie, 16))) [[unlikely]] return Status::IoError;
     w.raw(ConstByteView(cookie, 16));
     bool ok = write_list(w, allocator_, kKexAlgorithms, 2, "kex-strict-c-v00@openssh.com");
     ok = ok && write_list(w, allocator_, kHostKeyAlgorithms, 4);
@@ -414,14 +414,14 @@ Status SshSession::handshake(HostTrust& trust, StringView trust_key) {
     w.string("");
     w.boolean(false);
     w.u32(0);
-    if (!ok || !w.ok()) return Status::OutOfMemory;
+    if (!ok || !w.ok()) [[unlikely]] return Status::OutOfMemory;
   }
   s = send_packet(client_init.view());
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
 
   ByteBuffer server_init(allocator_);
   s = next_message(&server_init);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (server_init.view()[0] != kKexInit) {
     fail();
     return Status::Network;
@@ -444,7 +444,7 @@ Status SshSession::handshake(HostTrust& trust, StringView trust_key) {
   const char* cipher_in = pick(kCiphers, 2, cipher_s2c);
   const char* mac_out = pick(kMacs, 4, mac_c2s);
   const char* mac_in = pick(kMacs, 4, mac_s2c);
-  if (!kex || !host_key || !cipher_out || !cipher_in || !mac_out || !mac_in || !ssh_list_has(comp_c2s, "none") || !ssh_list_has(comp_s2c, "none")) {
+  if (!kex || !host_key || !cipher_out || !cipher_in || !mac_out || !mac_in || !ssh_list_has(comp_c2s, "none") || !ssh_list_has(comp_s2c, "none")) [[unlikely]] {
     fail();
     return Status::Unsupported;
   }
@@ -459,26 +459,26 @@ Status SshSession::handshake(HostTrust& trust, StringView trust_key) {
     if (!guess_kex.equals(StringView(kex)) || !guess_host.equals(StringView(host_key))) {
       ByteBuffer ignored(allocator_);
       s = receive_packet(&ignored);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
     }
   }
 
   // The Diffie-Hellman exchange.
   uint8_t secret[32], mine[32];
-  if (!random_.fill(ByteView(secret, 32))) return Status::IoError;
+  if (!random_.fill(ByteView(secret, 32))) [[unlikely]] return Status::IoError;
   x25519_public_key(secret, mine);
   ByteBuffer init(allocator_);
   {
     SshWriter w(&init);
     w.u8(kEcdhInit);
     w.string(ConstByteView(mine, 32));
-    if (!w.ok()) return Status::OutOfMemory;
+    if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
   }
   s = send_packet(init.view());
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   ByteBuffer reply(allocator_);
   s = next_message(&reply);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   SshReader r(reply.view());
   if (r.u8() != kEcdhReply) {
     fail();
@@ -507,7 +507,7 @@ Status SshSession::handshake(HostTrust& trust, StringView trust_key) {
     w.string(ConstByteView(mine, 32));
     w.string(theirs);
     w.raw(shared_mpint.view());
-    if (!k.ok() || !w.ok()) return Status::OutOfMemory;
+    if (!k.ok() || !w.ok()) [[unlikely]] return Status::OutOfMemory;
   }
   uint8_t exchange_hash[32];
   hash(HashKind::Sha256, hashed.view(), exchange_hash);
@@ -522,7 +522,7 @@ Status SshSession::handshake(HostTrust& trust, StringView trust_key) {
     fail();
     return Status::UntrustedHost;
   }
-  if (trusted == HostTrust::Result::OutOfMemory) return Status::OutOfMemory;
+  if (trusted == HostTrust::Result::OutOfMemory) [[unlikely]] return Status::OutOfMemory;
   if (!have_session_id_) {
     for (int i = 0; i < 32; ++i) session_id_[i] = exchange_hash[i];
     have_session_id_ = true;
@@ -545,9 +545,9 @@ Status SshSession::handshake(HostTrust& trust, StringView trust_key) {
   ByteBuffer newkeys(allocator_);
   newkeys.put8(kNewKeys);
   s = send_packet(newkeys.view());
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (strict_) out_.sequence = 0;
-  if (!out_.aes.set_key(ConstByteView(enc_out, key_out))) return Status::IoError;
+  if (!out_.aes.set_key(ConstByteView(enc_out, key_out))) [[unlikely]] return Status::IoError;
   for (int i = 0; i < 16; ++i) out_.counter[i] = iv_out[i];
   for (uint32_t i = 0; i < hash_size(kind_out); ++i) out_.mac_key[i] = int_out[i];
   out_.stream_used = 16;
@@ -559,13 +559,13 @@ Status SshSession::handshake(HostTrust& trust, StringView trust_key) {
 
   ByteBuffer theirs_new(allocator_);
   s = next_message(&theirs_new);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (theirs_new.view()[0] != kNewKeys) {
     fail();
     return Status::Network;
   }
   if (strict_) in_.sequence = 0;
-  if (!in_.aes.set_key(ConstByteView(enc_in, key_in))) return Status::IoError;
+  if (!in_.aes.set_key(ConstByteView(enc_in, key_in))) [[unlikely]] return Status::IoError;
   for (int i = 0; i < 16; ++i) in_.counter[i] = iv_in[i];
   for (uint32_t i = 0; i < hash_size(kind_in); ++i) in_.mac_key[i] = int_in[i];
   in_.stream_used = 16;
@@ -586,12 +586,12 @@ Status SshSession::login_password(StringView user, StringView password) {
     SshWriter w(&request);
     w.u8(kServiceRequest);
     w.string("ssh-userauth");
-    if (!w.ok()) return Status::OutOfMemory;
+    if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
   }
   Status s = send_packet(request.view());
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   s = next_message(&reply);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (reply.view()[0] != kServiceAccept) {
     fail();
     return Status::Network;
@@ -605,13 +605,13 @@ Status SshSession::login_password(StringView user, StringView password) {
     w.string("password");
     w.boolean(false);
     w.string(password);
-    if (!w.ok()) return Status::OutOfMemory;
+    if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
   }
   s = send_packet(request.view());
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   for (;;) {
     s = next_message(&reply);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     switch (reply.view()[0]) {
       case kUserauthSuccess: return Status::Ok;
       case kUserauthBanner: continue;
@@ -668,7 +668,7 @@ Status SshSession::take_channel_message(ConstByteView message, bool* handled) {
         SshWriter w(&no);
         w.u8(kChannelFailure);
         w.u32(remote_channel_);
-        if (!w.ok()) return Status::OutOfMemory;
+        if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
         return send_packet(no.view());
       }
       return Status::Ok;
@@ -702,7 +702,7 @@ Status SshSession::open_subsystem(StringView name) {
     w.u32(0);
     w.u32(kWindow);
     w.u32(kChannelPacket);
-    if (!w.ok()) return Status::OutOfMemory;
+    if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
   }
   local_window_ = kWindow;
   Status s = send_packet(request.view());
@@ -710,7 +710,7 @@ Status SshSession::open_subsystem(StringView name) {
   for (;;) {
     s = next_message(&reply);
     if (s != Status::Ok) return s;
-    if (reply.view()[0] == kChannelOpenFailure) return Status::Unsupported;
+    if (reply.view()[0] == kChannelOpenFailure) [[unlikely]] return Status::Unsupported;
     if (reply.view()[0] == kChannelConfirm) break;
   }
   {
@@ -733,7 +733,7 @@ Status SshSession::open_subsystem(StringView name) {
     w.string("subsystem");
     w.boolean(true);
     w.string(name);
-    if (!w.ok()) return Status::OutOfMemory;
+    if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
   }
   s = send_packet(request.view());
   if (s != Status::Ok) return s;
@@ -741,7 +741,7 @@ Status SshSession::open_subsystem(StringView name) {
     s = next_channel_message(&reply);
     if (s != Status::Ok) return s;
     if (reply.view()[0] == kChannelSuccess) break;
-    if (reply.view()[0] == kChannelFailure) return Status::Unsupported;
+    if (reply.view()[0] == kChannelFailure) [[unlikely]] return Status::Unsupported;
   }
   channel_open_ = true;
   return Status::Ok;
@@ -765,9 +765,9 @@ Status SshSession::send(ConstByteView data) {
     w.u8(kChannelData);
     w.u32(remote_channel_);
     w.string(data.first(chunk));
-    if (!w.ok()) return Status::OutOfMemory;
+    if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
     const Status s = send_packet(message.view());
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     remote_window_ -= chunk;
     data = data.subview(chunk);
   }
@@ -781,7 +781,7 @@ Status SshSession::adjust_window() {
   w.u8(kChannelWindowAdjust);
   w.u32(remote_channel_);
   w.u32(kWindow - local_window_);
-  if (!w.ok()) return Status::OutOfMemory;
+  if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
   local_window_ = kWindow;
   return send_packet(message.view());
 }

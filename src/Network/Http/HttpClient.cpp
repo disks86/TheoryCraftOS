@@ -113,7 +113,7 @@ bool gunzip(ConstByteView in, ByteBuffer* out, uint64_t max_output) {
   const uint8_t flags = in[3];
   uint64_t at = 10;
   if (flags & 0x04) {   // extra field
-    if (at + 2 > in.size()) return false;
+    if (at + 2 > in.size()) [[unlikely]] return false;
     at += 2 + (in[at] | (in[at + 1] << 8));
   }
   const uint8_t text_fields[2] = {0x08, 0x10};
@@ -124,7 +124,7 @@ bool gunzip(ConstByteView in, ByteBuffer* out, uint64_t max_output) {
     }
   }
   if (flags & 0x02) at += 2;   // header CRC
-  if (at + 8 > in.size()) return false;
+  if (at + 8 > in.size()) [[unlikely]] return false;
   const uint64_t before = out->size();
   uint64_t consumed = 0;
   if (!media::inflate(in.subview(at, in.size() - at - 8), out, max_output, true, &consumed)) return false;
@@ -229,7 +229,7 @@ bool HttpClient::start(HttpMethod method, StringView url, ConstByteView body, St
   cipher_suite_ = "";
   tls_resumed_ = false;
   HttpUrl parsed(allocator_);
-  if (!parse_http_url(url, &parsed)) {
+  if (!parse_http_url(url, &parsed)) [[unlikely]] {
     error_ = HttpError::BadUrl;
     state_ = HttpState::Failed;
     return false;
@@ -237,7 +237,7 @@ bool HttpClient::start(HttpMethod method, StringView url, ConstByteView body, St
   url_ = util::move(parsed);
   method_ = method;
   request_body_ = body;
-  if (!content_type_.assign(content_type)) {
+  if (!content_type_.assign(content_type)) [[unlikely]] {
     error_ = HttpError::OutOfMemory;
     state_ = HttpState::Failed;
     return false;
@@ -337,7 +337,7 @@ bool HttpClient::begin_connection() {
     state_ = HttpState::Failed;
     return false;
   }
-  if (!build_request()) {
+  if (!build_request()) [[unlikely]] {
     error_ = HttpError::OutOfMemory;
     state_ = HttpState::Failed;
     return false;
@@ -414,7 +414,7 @@ HttpError HttpClient::open_attempt(const IpAddress& address, SharedPointer<ITcpS
   } else {
     *socket = stack_.tcp_open();
   }
-  if (!*socket) return HttpError::OutOfMemory;
+  if (!*socket) [[unlikely]] return HttpError::OutOfMemory;
   if (!(*socket)->connect_ip(address, url_.port)) {
     *socket = SharedPointer<ITcpSocket>();
     *tls = nullptr;
@@ -489,7 +489,7 @@ void HttpClient::poll_connecting(uint64_t now) {
     racer_ = SharedPointer<ITcpSocket>();
     racer_tls_ = nullptr;
   }
-  if (socket_->failed()) return fail(socket_failure());
+  if (socket_->failed()) [[unlikely]] return fail(socket_failure());
   if (now > deadline_ms_) return fail(HttpError::Timeout);
   if (!socket_->is_connected()) return;
   if (racer_) {
@@ -604,7 +604,7 @@ bool HttpClient::h3_head() {
   reason_.clear();
   headers_.clear();
   for (uint64_t i = 0; i < fields.count(); ++i) {
-    if (!headers_.append(fields.name(i)) || !headers_.append(": ") || !headers_.append(fields.value(i)) || !headers_.append("\r\n")) {
+    if (!headers_.append(fields.name(i)) || !headers_.append(": ") || !headers_.append(fields.value(i)) || !headers_.append("\r\n")) [[unlikely]] {
       fail(HttpError::OutOfMemory);
       return false;
     }
@@ -615,13 +615,13 @@ bool HttpClient::h3_head() {
     body_mode_ = Body::None;
   } else if (!header("content-length").empty()) {
     uint64_t length = 0;
-    if (!parse_decimal(header("content-length"), &length)) {
+    if (!parse_decimal(header("content-length"), &length)) [[unlikely]] {
       fail(HttpError::Protocol);
       return false;
     }
     content_length_ = length;
     body_mode_ = length == 0 ? Body::None : Body::Length;
-    if (!sink_ && length > max_body_) {
+    if (!sink_ && length > max_body_) [[unlikely]] {
       fail(HttpError::TooLarge);
       return false;
     }
@@ -668,7 +668,7 @@ void HttpClient::poll_http3(uint64_t now) {
       x.consume_body(pending.size());
     }
     if (phase == Http3Phase::Done && x.pending_body().empty()) {
-      if (body_mode_ == Body::Length && received_ != content_length_) return fail(HttpError::Protocol);
+      if (body_mode_ == Body::Length && received_ != content_length_) [[unlikely]] return fail(HttpError::Protocol);
       return finish();
     }
   }
@@ -685,7 +685,7 @@ void HttpClient::poll() {
   const uint64_t now = stack_.now_ms();
   if (state_ == HttpState::Resolving) {
     if (!literal_address_ && !address_ready_) {
-      if (!dns_ && !dns6_) return fail(HttpError::Resolve);
+      if (!dns_ && !dns6_) [[unlikely]] return fail(HttpError::Resolve);
       if (!resolution_done(now)) return;
       address_ready_ = true;
     }
@@ -697,7 +697,7 @@ void HttpClient::poll() {
     poll_connecting(now);
     if (state_ != HttpState::Sending) return;
   }
-  if (socket_->failed() && state_ != HttpState::ReceivingBody) return fail(socket_failure());
+  if (socket_->failed() && state_ != HttpState::ReceivingBody) [[unlikely]] return fail(socket_failure());
   if (state_ == HttpState::Sending) {
     const bool with_body = method_ == HttpMethod::Post || method_ == HttpMethod::Put || method_ == HttpMethod::Patch;
     while (sent_ < request_total_) {
@@ -733,7 +733,7 @@ bool HttpClient::pump_receive() {
     fail(tls_socket_ && socket_->failed() ? HttpError::Tls : HttpError::Protocol);   // closed in the middle of the answer
     return false;
   }
-  if (socket_->failed()) {
+  if (socket_->failed()) [[unlikely]] {
     fail(socket_failure());
     return false;
   }
@@ -747,11 +747,11 @@ bool HttpClient::feed(ConstByteView data) {
 }
 
 bool HttpClient::feed_head(ConstByteView data) {
-  if (head_.size() + data.size() > kMaxHeadBytes) {
+  if (head_.size() + data.size() > kMaxHeadBytes) [[unlikely]] {
     fail(HttpError::Protocol);
     return false;
   }
-  if (!head_.append(data)) {
+  if (!head_.append(data)) [[unlikely]] {
     fail(HttpError::OutOfMemory);
     return false;
   }
@@ -766,12 +766,12 @@ bool HttpClient::feed_head(ConstByteView data) {
       }
     if (end == 0) return true;   // not all here yet
     ByteBuffer rest(allocator_);
-    if (!rest.append(all.subview(end))) {
+    if (!rest.append(all.subview(end))) [[unlikely]] {
       fail(HttpError::OutOfMemory);
       return false;
     }
     head_.truncate(end);
-    if (!parse_head()) return false;
+    if (!parse_head()) [[unlikely]] return false;
     if (websocket_) {   // the answer to the upgrade request: the switch, or a refusal
       if (status_ == 101) {
         accept_upgrade(rest.view());
@@ -833,7 +833,7 @@ bool HttpClient::parse_head() {
   status_ = status;
   const StringView reason = line.size() > 13 ? line.substr(13) : StringView();
   const StringView block = text.substr(eol + 1);
-  if (!reason_.assign(reason.size() > 200 ? reason.first(200) : reason) || !headers_.assign(block)) {
+  if (!reason_.assign(reason.size() > 200 ? reason.first(200) : reason) || !headers_.assign(block)) [[unlikely]] {
     fail(HttpError::OutOfMemory);
     return false;
   }
@@ -856,14 +856,14 @@ bool HttpClient::parse_head() {
     else body_mode_ = Body::UntilClose;   // (an unknown coding: the data cannot be framed, so read to the end)
   } else if (!header("content-length").empty()) {
     const StringView value = header("content-length");
-    if (!parse_decimal(value, &length)) {
+    if (!parse_decimal(value, &length)) [[unlikely]] {
       fail(HttpError::Protocol);
       return false;
     }
     content_length_ = length;
     remaining_ = length;
     body_mode_ = length == 0 ? Body::None : Body::Length;
-    if (!sink_ && length > max_body_) {
+    if (!sink_ && length > max_body_) [[unlikely]] {
       fail(HttpError::TooLarge);
       return false;
     }
@@ -969,11 +969,11 @@ bool HttpClient::emit(ConstByteView data) {
     }
     return true;
   }
-  if (body_.size() + data.size() > max_body_) {
+  if (body_.size() + data.size() > max_body_) [[unlikely]] {
     fail(HttpError::TooLarge);
     return false;
   }
-  if (!body_.append(data)) {
+  if (!body_.append(data)) [[unlikely]] {
     fail(HttpError::OutOfMemory);
     return false;
   }
@@ -982,7 +982,7 @@ bool HttpClient::emit(ConstByteView data) {
 
 bool HttpClient::follow_redirect() {
   const StringView location = header("location");
-  if (redirect_count_ >= max_redirects_) {
+  if (redirect_count_ >= max_redirects_) [[unlikely]] {
     fail(HttpError::TooManyRedirects);
     return false;
   }
@@ -1011,7 +1011,7 @@ bool HttpClient::follow_redirect() {
       const uint64_t colon = line.find(':');
       const StringView name = colon == StringView::npos ? StringView() : line.first(colon);
       if (!(name.equals_ignore_case("authorization") || name.equals_ignore_case("cookie") || name.equals_ignore_case("proxy-authorization")))
-        if (!kept.append(line)) {
+        if (!kept.append(line)) [[unlikely]] {
           fail(HttpError::OutOfMemory);
           return false;
         }
@@ -1268,7 +1268,7 @@ bool HttpClient::ws_receive(WebSocketMessage* message) {
   if (!ws_have_message_) return false;
   message->text = ws_message_text_;
   message->data.clear();
-  if (!message->data.append(ws_message_.view())) return false;
+  if (!message->data.append(ws_message_.view())) [[unlikely]] return false;
   ws_have_message_ = false;
   ws_message_.clear();
   if (state_ == HttpState::Upgraded) ws_service();

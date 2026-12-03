@@ -32,11 +32,11 @@ int run_builtin_shell(allocators::IAllocator& allocator, filesystem::IFileSystem
   const AppRunResult result = evaluate_apprun(allocator, files, world_root, script, arguments, environment, &launch);
   if (result == AppRunResult::OutOfMemory) return -1;
   if (result != AppRunResult::Launch) return 0;
-  if (!program->assign(launch.program.view())) return -1;
+  if (!program->assign(launch.program.view())) [[unlikely]] return -1;
   for (String& argument : launch.arguments.view())
-    if (!program_arguments->push_back(util::move(argument))) return -1;
+    if (!program_arguments->push_back(util::move(argument))) [[unlikely]] return -1;
   for (String& variable : launch.environment.view())
-    if (!program_environment->push_back(util::move(variable))) return -1;
+    if (!program_environment->push_back(util::move(variable))) [[unlikely]] return -1;
   return 1;
 }
 

@@ -123,7 +123,7 @@ bool decode_x86(ConstByteView bytes, X86Insn* out) {
     p.b = op & 1;
     op = f.u8();
   }
-  if (f.truncated()) return false;
+  if (f.truncated()) [[unlikely]] return false;
   X86Insn& d = *out;
   d.rex = p.rex;
   d.segment = p.segment;
@@ -142,7 +142,7 @@ bool decode_x86(ConstByteView bytes, X86Insn* out) {
 
   if (op == 0x0F) {
     const uint8_t op2 = f.u8();
-    if (f.truncated()) return false;
+    if (f.truncated()) [[unlikely]] return false;
     switch (op2) {
       case 0x1F:      // multi-byte nop
         if (has_rep || !modrm()) return false;

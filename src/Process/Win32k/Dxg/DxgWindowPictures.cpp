@@ -125,7 +125,7 @@ uint32_t present_locked(dxgk::Kernel& kernel, uint64_t pid, dxgk::Handle source,
   if (!user::window_picture_place_locked(window, &top, &surface, &client)) return kStatusNotSupported;
   dxgk::AllocationInfo info;
   uint32_t st = kernel.query_allocation(pid, source, &info);
-  if (st != status::kSuccess) return st;
+  if (st != status::kSuccess) [[unlikely]] return st;
   const dxgk::Format f = info.desc.format;
   if (!dxgk::is_plain_bgra(f) && !dxgk::is_rgba_order(f) && f != dxgk::Format::X8R8G8B8) return kStatusNotSupported;
   if (!(info.desc.flags & dxgk::kAllocTexture) || !(info.desc.flags & dxgk::kAllocRenderTarget)) return kStatusNotSupported;

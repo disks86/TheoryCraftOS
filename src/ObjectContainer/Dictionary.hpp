@@ -68,11 +68,11 @@ class Dictionary final : public IObjectContainer<KeyValue<K, V>> {
       existing->entry.value = value;
       return true;
     }
-    if (buckets_.empty() && !resize(kInitialBuckets)) return false;
+    if (buckets_.empty() && !resize(kInitialBuckets)) [[unlikely]] return false;
     if (size_ * 4 >= buckets_.size() * 3) resize(buckets_.size() * 2);  // best effort
 
     void* memory = allocator_.allocate(sizeof(Node));
-    if (!memory) return false;
+    if (!memory) [[unlikely]] return false;
     Node** slot = &buckets_[h & (buckets_.size() - 1)];
     *slot = new (memory) Node{*slot, h, KeyValue<K, V>(key, value)};
     ++size_;

@@ -93,7 +93,7 @@ bool FtpFileSystem::parse_passive_reply(uint32_t code, StringView text, uint16_t
   if (open == StringView::npos) return false;
   if (code == 229) {   // (|||port|)
     StringView rest = text.substr(open + 1);
-    if (rest.size() < 5) return false;
+    if (rest.size() < 5) [[unlikely]] return false;
     const char d = rest[0];
     if (rest[1] != d || rest[2] != d) return false;
     rest = rest.substr(3);
@@ -162,7 +162,7 @@ bool FtpFileSystem::parse_mlsx_line(StringView line, DirectoryEntry* entry) {
   }
   if (!have_type) return false;
   *entry = DirectoryEntry();
-  if (!entry->name.assign(name)) return false;
+  if (!entry->name.assign(name)) [[unlikely]] return false;
   entry->type = directory ? NodeType::Directory : NodeType::File;
   entry->size = directory ? 0 : size;
   entry->read_only = !directory && read_only;
@@ -179,7 +179,7 @@ bool FtpFileSystem::parse_list_line(StringView line, DirectoryEntry* entry) {
     tokenize(line, t, 3, &name);
     if (name.empty() || name.equals(".") || name.equals("..")) return false;
     *entry = DirectoryEntry();
-    if (!entry->name.assign(name)) return false;
+    if (!entry->name.assign(name)) [[unlikely]] return false;
     const bool directory = t[2].equals("<DIR>");
     entry->type = directory ? NodeType::Directory : NodeType::File;
     entry->size = directory ? 0 : to_number(t[2]);
@@ -207,7 +207,7 @@ bool FtpFileSystem::parse_list_line(StringView line, DirectoryEntry* entry) {
   }
   if (name.empty() || name.equals(".") || name.equals("..")) return false;
   *entry = DirectoryEntry();
-  if (!entry->name.assign(name)) return false;
+  if (!entry->name.assign(name)) [[unlikely]] return false;
   entry->type = kind == 'd' ? NodeType::Directory : NodeType::File;
   entry->size = kind == 'd' ? 0 : to_number(t[size_index]);
   entry->read_only = kind != 'd' && tokens[0][2] != 'w';
@@ -245,19 +245,19 @@ class FtpFileSystem::File final : public IFile, public Transfer {
     if (!usable()) return Status::Network;
     if (uploading_) {
       const Status s = end_upload();
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
     }
     if (offset >= size_ || buffer.empty()) return Status::Ok;
     if (!reading_ || offset != data_position_) {
       if (reading_) end_download(true);
       const Status s = begin_download(offset);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
     }
     uint64_t done = 0;
     while (done < buffer.size()) {
       uint32_t got = 0;
       const Status s = fs_.data_read(*server_, data_, buffer.subview(done, buffer.size() - done), &got);
-      if (s != Status::Ok) {
+      if (s != Status::Ok) [[unlikely]] {
         *transferred = done;
         release();
         return s;
@@ -276,21 +276,21 @@ class FtpFileSystem::File final : public IFile, public Transfer {
   Status write(uint64_t offset, ConstByteView bytes, uint64_t* transferred) override {
     kernel::ScopedRecursiveMutex lock(fs_.mutex_);
     *transferred = 0;
-    if (!writable_) return Status::ReadOnly;
+    if (!writable_) [[unlikely]] return Status::ReadOnly;
     if (!usable()) return Status::Network;
     if (bytes.empty()) return Status::Ok;
     if (reading_) end_download(true);
     if (!uploading_) {
-      if (offset != 0 && offset != size_) return Status::Unsupported;   // (FTP writes whole files from the start, or append)
+      if (offset != 0 && offset != size_) [[unlikely]] return Status::Unsupported;   // (FTP writes whole files from the start, or append)
       const Status s = begin_upload(offset == 0 ? "STOR" : "APPE");
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       if (offset == 0) size_ = 0;
       upload_position_ = offset;
-    } else if (offset != upload_position_) {
+    } else if (offset != upload_position_) [[unlikely]] {
       return Status::Unsupported;
     }
     const Status s = fs_.data_write(*server_, data_, bytes);
-    if (s != Status::Ok) {
+    if (s != Status::Ok) [[unlikely]] {
       release();
       return s;
     }
@@ -303,14 +303,14 @@ class FtpFileSystem::File final : public IFile, public Transfer {
 
   Status resize(uint64_t new_size) override {
     kernel::ScopedRecursiveMutex lock(fs_.mutex_);
-    if (!writable_) return Status::ReadOnly;
+    if (!writable_) [[unlikely]] return Status::ReadOnly;
     if (!usable()) return Status::Network;
     if (new_size == size_) return Status::Ok;
-    if (new_size != 0) return Status::Unsupported;
+    if (new_size != 0) [[unlikely]] return Status::Unsupported;
     if (reading_) end_download(true);
     if (uploading_) {
       const Status e = end_upload();
-      if (e != Status::Ok) return e;
+      if (e != Status::Ok) [[unlikely]] return e;
     }
     return end_upload_with_empty();
   }
@@ -336,7 +336,7 @@ class FtpFileSystem::File final : public IFile, public Transfer {
   Status begin_download(uint64_t offset) {
     fs_.stop_active(*server_);
     Status s = fs_.start_transfer(*server_, "RETR", path_.view(), offset, &data_);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     reading_ = true;
     data_position_ = offset;
     server_->active = this;
@@ -371,7 +371,7 @@ class FtpFileSystem::File final : public IFile, public Transfer {
     create_pending_ = false;
     fs_.stop_active(*server_);
     const Status s = begin_upload("STOR");
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     size_ = 0;
     return end_upload();
   }
@@ -431,9 +431,9 @@ bool FtpFileSystem::trust_key(StringView host, String* key) {
   uint16_t port = 21;
   split_host_port(host, 21, &name, &port);
   key->clear();
-  if (!key->append("ftps:")) return false;
+  if (!key->append("ftps:")) [[unlikely]] return false;
   for (char c : name) {
-    if (!key->push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c)) return false;
+    if (!key->push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c)) [[unlikely]] return false;
   }
   return key->push_back(':') && key->append_uint(port);
 }
@@ -497,7 +497,7 @@ Status FtpFileSystem::secure(Server& server, SharedPointer<ITcpSocket> inner, Sh
   config.clock_context = environment_.clock_context;
   config.random = environment_.random;
   SharedPointer<ITcpSocket> socket = SharedPointer<ITcpSocket>::make_as<TlsSocket>(allocator_, *server.stack, allocator_, config, util::move(inner));
-  if (!socket) return Status::OutOfMemory;
+  if (!socket) [[unlikely]] return Status::OutOfMemory;
   TlsSocket* t = static_cast<TlsSocket*>(socket.get());
   const uint64_t started = server.stack->now_ms();
   while (!t->handshake_complete()) {
@@ -520,13 +520,13 @@ Status FtpFileSystem::secure(Server& server, SharedPointer<ITcpSocket> inner, Sh
     uint8_t fingerprint[32];
     crypto::hash(crypto::HashKind::Sha256, t->server_certificate(), fingerprint);
     String key(allocator_);
-    if (!trust_key(server.host.view(), &key)) return Status::OutOfMemory;
+    if (!trust_key(server.host.view(), &key)) [[unlikely]] return Status::OutOfMemory;
     const HostTrust::Result trusted = environment_.trust->check(key.view(), fingerprint);
     if (trusted == HostTrust::Result::Changed) {
       socket->abort();
       return Status::UntrustedHost;
     }
-    if (trusted == HostTrust::Result::OutOfMemory) {
+    if (trusted == HostTrust::Result::OutOfMemory) [[unlikely]] {
       socket->abort();
       return Status::OutOfMemory;
     }
@@ -541,7 +541,7 @@ Status FtpFileSystem::secure(Server& server, SharedPointer<ITcpSocket> inner, Sh
 Status FtpFileSystem::send_line(Server& server, StringView line) {
   if (!server.control) return Status::Network;
   ByteBuffer bytes(allocator_);
-  if (!bytes.append(ConstByteView(reinterpret_cast<const uint8_t*>(line.data()), line.size())) || !bytes.put8('\r') || !bytes.put8('\n')) return Status::OutOfMemory;
+  if (!bytes.append(ConstByteView(reinterpret_cast<const uint8_t*>(line.data()), line.size())) || !bytes.put8('\r') || !bytes.put8('\n')) [[unlikely]] return Status::OutOfMemory;
   ConstByteView rest = bytes.view();
   server.last_progress_ms = server.stack->now_ms();
   while (!rest.empty()) {
@@ -602,14 +602,14 @@ Status FtpFileSystem::read_reply(Server& server, uint32_t* code, String* text) {
       reply_code = static_cast<uint32_t>((line[0] - '0') * 100 + (line[1] - '0') * 10 + (line[2] - '0'));
       multiline = line[3] == '-';
       first = false;
-      if (!text->append(line.view().substr(4))) return Status::OutOfMemory;
+      if (!text->append(line.view().substr(4))) [[unlikely]] return Status::OutOfMemory;
       if (!multiline) break;
       continue;
     }
     // A multi-line reply ends with "code<space>".
     const bool last = line.size() >= 4 && is_digit(line[0]) && is_digit(line[1]) && is_digit(line[2]) && line[3] == ' ' &&
                       static_cast<uint32_t>((line[0] - '0') * 100 + (line[1] - '0') * 10 + (line[2] - '0')) == reply_code;
-    if (!text->push_back('\n') || !text->append(last ? line.view().substr(4) : line.view())) return Status::OutOfMemory;
+    if (!text->push_back('\n') || !text->append(last ? line.view().substr(4) : line.view())) [[unlikely]] return Status::OutOfMemory;
     if (last) break;
   }
   *code = reply_code;
@@ -617,12 +617,12 @@ Status FtpFileSystem::read_reply(Server& server, uint32_t* code, String* text) {
 }
 
 Status FtpFileSystem::raw_command(Server& server, StringView text, uint32_t* code, String* reply) {
-  if (has_control_characters(text)) return Status::InvalidPath;
+  if (has_control_characters(text)) [[unlikely]] return Status::InvalidPath;
   Status s = send_line(server, text);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   for (;;) {
     s = read_reply(server, code, reply);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     if (*code >= 100 && *code < 200 && *code != 125 && *code != 150) continue;   // (a progress remark)
     break;
   }
@@ -639,12 +639,12 @@ Status FtpFileSystem::ensure_connected(Server& server) {
   SharedPointer<ITcpSocket> socket;
   INetworkStack* stack = nullptr;
   Status s = network_.connect(server.name.view(), server.port, 10000, &socket, &stack);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   server.stack = stack;
   const bool implicit = server.port == 990;
   if (implicit) {
     s = secure(server, util::move(socket), &server.control, &server.control_tls);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   } else {
     server.control = util::move(socket);
     server.control_tls = nullptr;
@@ -652,15 +652,15 @@ Status FtpFileSystem::ensure_connected(Server& server) {
   uint32_t code = 0;
   String text(allocator_);
   s = read_reply(server, &code, &text);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (code != 220) {
     drop_connection(server);
     return code == 421 ? Status::Network : Status::Unsupported;
   }
   if (!implicit) {   // AUTH TLS, then everything else is encrypted. A server that cannot is not used: the password would go in the clear.
     s = raw_command(server, "AUTH TLS", &code, &text);
-    if (s != Status::Ok) return s;
-    if (code != 234) {
+    if (s != Status::Ok) [[unlikely]] return s;
+    if (code != 234) [[unlikely]] {
       drop_connection(server);
       return Status::Unsupported;
     }
@@ -668,20 +668,20 @@ Status FtpFileSystem::ensure_connected(Server& server) {
     TlsSocket* tls = nullptr;
     s = secure(server, util::move(server.control), &secured, &tls);
     server.control = SharedPointer<ITcpSocket>();
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     server.control = util::move(secured);
     server.control_tls = tls;
   }
   // Protected data connections.
   s = raw_command(server, "PBSZ 0", &code, &text);
-  if (s != Status::Ok) return s;
-  if (code != 200) {
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (code != 200) [[unlikely]] {
     drop_connection(server);
     return Status::Unsupported;
   }
   s = raw_command(server, "PROT P", &code, &text);
-  if (s != Status::Ok) return s;
-  if (code != 200) {
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (code != 200) [[unlikely]] {
     drop_connection(server);
     return Status::Unsupported;
   }
@@ -698,12 +698,12 @@ Status FtpFileSystem::ensure_connected(Server& server) {
   command.assign("USER ");
   command.append(user.view());
   s = raw_command(server, command.view(), &code, &text);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (code == 331 || code == 332) {
     command.assign("PASS ");
     command.append(password.view());
     s = raw_command(server, command.view(), &code, &text);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   }
   if (code != 230) {
     drop_connection(server);
@@ -730,7 +730,7 @@ Status FtpFileSystem::command(Server& server, StringView text, uint32_t* code, S
   stop_active(server);
   for (int attempt = 0; attempt < 2; ++attempt) {
     Status s = ensure_connected(server);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     s = raw_command(server, text, code, reply);
     if (s == Status::Network && attempt == 0) {   // (an idle connection the server closed)
       drop_connection(server);
@@ -758,7 +758,7 @@ Status FtpFileSystem::open_data(Server& server, Data* data) {
   const Ipv4Address peer = server.control->remote_address();
   String address(allocator_);
   for (int i = 0; i < 4; ++i) {
-    if ((i && !address.push_back('.')) || !address.append_uint(peer.octets[i])) return Status::OutOfMemory;
+    if ((i && !address.push_back('.')) || !address.append_uint(peer.octets[i])) [[unlikely]] return Status::OutOfMemory;
   }
   INetworkStack* stack = nullptr;
   s = network_.connect(address.view(), port, 10000, &data->socket, &stack);
@@ -767,20 +767,20 @@ Status FtpFileSystem::open_data(Server& server, Data* data) {
 }
 
 Status FtpFileSystem::start_transfer(Server& server, StringView verb, StringView path, uint64_t rest, Data* data) {
-  if (has_control_characters(path)) return Status::InvalidPath;
+  if (has_control_characters(path)) [[unlikely]] return Status::InvalidPath;
   uint32_t code = 0;
   String text(allocator_);
   Status s = ensure_connected(server);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   s = open_data(server, data);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (rest > 0) {
     String command(allocator_);
     command.assign("REST ");
     command.append_uint(rest);
     s = raw_command(server, command.view(), &code, &text);
     if (s == Status::Ok && code != 350) s = Status::Unsupported;
-    if (s != Status::Ok) {
+    if (s != Status::Ok) [[unlikely]] {
       data->socket->abort();
       *data = Data();
       return s;
@@ -794,7 +794,7 @@ Status FtpFileSystem::start_transfer(Server& server, StringView verb, StringView
   }
   s = raw_command(server, command.view(), &code, &text);
   if (s == Status::Ok && code != 125 && code != 150) s = code == 501 ? Status::NotFound : map_reply(code);   // (501: a path the server cannot make sense of)
-  if (s != Status::Ok) {
+  if (s != Status::Ok) [[unlikely]] {
     data->socket->abort();
     *data = Data();
     return s;
@@ -803,7 +803,7 @@ Status FtpFileSystem::start_transfer(Server& server, StringView verb, StringView
   TlsSocket* tls = nullptr;
   s = secure(server, util::move(data->socket), &secured, &tls);
   *data = Data();
-  if (s != Status::Ok) {   // (the server is left with a transfer nobody takes: start over)
+  if (s != Status::Ok) [[unlikely]] {   // (the server is left with a transfer nobody takes: start over)
     drop_connection(server);
     return s;
   }
@@ -866,7 +866,7 @@ Status FtpFileSystem::finish_transfer(Server& server, Data& data, bool abort) {
   uint32_t code = 0;
   String text(allocator_);
   Status s = read_reply(server, &code, &text);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (abort) return Status::Ok;
   if (code == 226 || code == 250 || code == 200) return Status::Ok;
   return map_reply(code);
@@ -875,28 +875,28 @@ Status FtpFileSystem::finish_transfer(Server& server, Data& data, bool abort) {
 Status FtpFileSystem::list_remote(Server& server, StringView path, List<DirectoryEntry>* entries) {
   stop_active(server);
   Status s = ensure_connected(server);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Data data;
   s = start_transfer(server, server.mlst ? "MLSD" : "LIST", path, 0, &data);
   if (s == Status::Busy && !server.mlst) return Status::Ok;   // (some servers answer an empty folder with "no files found")
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   ByteBuffer listing(allocator_);
   uint8_t chunk[4096];
   for (;;) {
     uint32_t got = 0;
     s = data_read(server, data, ByteView(chunk, sizeof chunk), &got);
-    if (s != Status::Ok) {
+    if (s != Status::Ok) [[unlikely]] {
       finish_transfer(server, data, true);
       return s;
     }
     if (got == 0) break;
-    if (listing.size() + got > kMaxListing || !listing.append(ConstByteView(chunk, got))) {
+    if (listing.size() + got > kMaxListing || !listing.append(ConstByteView(chunk, got))) [[unlikely]] {
       finish_transfer(server, data, true);
       return Status::OutOfMemory;
     }
   }
   s = finish_transfer(server, data, false);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   StringView rest(reinterpret_cast<const char*>(listing.view().data()), listing.size());
   while (!rest.empty()) {
     const uint64_t nl = rest.find('\n');
@@ -906,7 +906,7 @@ Status FtpFileSystem::list_remote(Server& server, StringView path, List<Director
     if (line.empty()) continue;
     DirectoryEntry e;
     if (server.mlst ? parse_mlsx_line(line, &e) : parse_list_line(line, &e))
-      if (!entries->push_back(e)) return Status::OutOfMemory;
+      if (!entries->push_back(e)) [[unlikely]] return Status::OutOfMemory;
   }
   return Status::Ok;
 }
@@ -972,31 +972,31 @@ bool FtpFileSystem::parse(StringView path, Parsed* out) const {
     if (is_dot(component)) continue;
     if (component.equals("..") || component.size() > 255 || has_control_characters(component)) return false;
     if (depth == 0) {
-      if (!out->server.assign(component)) return false;
+      if (!out->server.assign(component)) [[unlikely]] return false;
     } else {
-      if (!out->remote.push_back('/') || !out->remote.append(component)) return false;
+      if (!out->remote.push_back('/') || !out->remote.append(component)) [[unlikely]] return false;
       out->last.assign(component);
     }
     ++depth;
   }
-  if (out->remote.empty() && !out->server.empty() && !out->remote.push_back('/')) return false;
+  if (out->remote.empty() && !out->server.empty() && !out->remote.push_back('/')) [[unlikely]] return false;
   return true;
 }
 
 Status FtpFileSystem::open_directory(StringView path, UniquePointer<IDirectory>* directory) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed where(allocator_);
-  if (!parse(path, &where)) return Status::InvalidPath;
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
   UniquePointer<ListDirectory> list = UniquePointer<ListDirectory>::make(allocator_, allocator_);
-  if (!list) return Status::OutOfMemory;
+  if (!list) [[unlikely]] return Status::OutOfMemory;
   if (where.server.empty()) {
     for (const SharedPointer<Server>& v : servers_.view())
-      if (!list->add_name(v->host.view())) return Status::OutOfMemory;
+      if (!list->add_name(v->host.view())) [[unlikely]] return Status::OutOfMemory;
     *directory = UniquePointer<IDirectory>(util::move(list));
     return Status::Ok;
   }
   SharedPointer<Server> server = find_server(where.server.view(), true);
-  if (!server) return Status::OutOfMemory;
+  if (!server) [[unlikely]] return Status::OutOfMemory;
   for (int attempt = 0; attempt < 2; ++attempt) {
     list->entries().clear();
     const Status s = list_remote(*server, where.remote.view(), &list->entries());
@@ -1011,14 +1011,14 @@ Status FtpFileSystem::open_directory(StringView path, UniquePointer<IDirectory>*
 Status FtpFileSystem::stat(StringView path, DirectoryEntry* entry) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed where(allocator_);
-  if (!parse(path, &where)) return Status::InvalidPath;
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
   if (where.server.empty()) {
     *entry = DirectoryEntry();
     entry->type = NodeType::Directory;
     return Status::Ok;
   }
   SharedPointer<Server> server = find_server(where.server.view(), true);
-  if (!server) return Status::OutOfMemory;
+  if (!server) [[unlikely]] return Status::OutOfMemory;
   stop_active(*server);
   Status s = ensure_connected(*server);
   if (s != Status::Ok) return s;
@@ -1028,10 +1028,10 @@ Status FtpFileSystem::stat(StringView path, DirectoryEntry* entry) {
 Status FtpFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IFile>* file) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed where(allocator_);
-  if (!parse(path, &where)) return Status::InvalidPath;
-  if (where.server.empty() || where.at_root()) return Status::IsADirectory;
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
+  if (where.server.empty() || where.at_root()) [[unlikely]] return Status::IsADirectory;
   SharedPointer<Server> server = find_server(where.server.view(), true);
-  if (!server) return Status::OutOfMemory;
+  if (!server) [[unlikely]] return Status::OutOfMemory;
   stop_active(*server);
   Status s = ensure_connected(*server);
   if (s != Status::Ok) return s;
@@ -1043,14 +1043,14 @@ Status FtpFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IF
     found = DirectoryEntry();
   } else if (s != Status::Ok) {
     return s;
-  } else if (found.type == NodeType::Directory) {
+  } else if (found.type == NodeType::Directory) [[unlikely]] {
     return Status::IsADirectory;
   } else if (mode == OpenMode::CreateTruncate) {
     create = true;   // (made empty: when it is written to, or flushed)
     found.size = 0;
   }
   UniquePointer<IFile> opened = UniquePointer<IFile>::make_as<File>(allocator_, *this, server, where.remote.view(), found.size, mode != OpenMode::Read, create);
-  if (!opened) return Status::OutOfMemory;
+  if (!opened) [[unlikely]] return Status::OutOfMemory;
   *file = util::move(opened);
   return Status::Ok;
 }
@@ -1058,16 +1058,16 @@ Status FtpFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IF
 Status FtpFileSystem::create_directory(StringView path) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed where(allocator_);
-  if (!parse(path, &where)) return Status::InvalidPath;
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
   if (where.server.empty() || where.at_root()) return Status::AlreadyExists;
   SharedPointer<Server> server = find_server(where.server.view(), true);
-  if (!server) return Status::OutOfMemory;
+  if (!server) [[unlikely]] return Status::OutOfMemory;
   String command(allocator_), text(allocator_);
   command.assign("MKD ");
   command.append(where.remote.view());
   uint32_t code = 0;
   Status s = this->command(*server, command.view(), &code, &text);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (code == 257 || code == 250) return Status::Ok;
   DirectoryEntry existing;
   if (code == 550 && stat_remote(*server, where, &existing) == Status::Ok) return Status::AlreadyExists;
@@ -1078,22 +1078,22 @@ Status FtpFileSystem::create_directory(StringView path) {
 Status FtpFileSystem::remove(StringView path) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed where(allocator_);
-  if (!parse(path, &where)) return Status::InvalidPath;
-  if (where.server.empty() || where.at_root()) return Status::AccessDenied;
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
+  if (where.server.empty() || where.at_root()) [[unlikely]] return Status::AccessDenied;
   SharedPointer<Server> server = find_server(where.server.view(), true);
-  if (!server) return Status::OutOfMemory;
+  if (!server) [[unlikely]] return Status::OutOfMemory;
   stop_active(*server);
   Status s = ensure_connected(*server);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   DirectoryEntry entry;
   s = stat_remote(*server, where, &entry);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   String command(allocator_), text(allocator_);
   command.assign(entry.type == NodeType::Directory ? "RMD " : "DELE ");
   command.append(where.remote.view());
   uint32_t code = 0;
   s = this->command(*server, command.view(), &code, &text);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (code == 250 || code == 200) return Status::Ok;
   if (entry.type == NodeType::Directory && (code == 550 || code == 450)) {   // not empty?
     List<DirectoryEntry> entries(allocator_);
@@ -1106,14 +1106,14 @@ Status FtpFileSystem::remove(StringView path) {
 Status FtpFileSystem::rename(StringView from, StringView to) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed a(allocator_), b(allocator_);
-  if (!parse(from, &a) || !parse(to, &b)) return Status::InvalidPath;
-  if (a.server.empty() || b.server.empty() || a.at_root() || b.at_root()) return Status::AccessDenied;
-  if (!a.server.view().equals_ignore_case(b.server.view())) return Status::Unsupported;
+  if (!parse(from, &a) || !parse(to, &b)) [[unlikely]] return Status::InvalidPath;
+  if (a.server.empty() || b.server.empty() || a.at_root() || b.at_root()) [[unlikely]] return Status::AccessDenied;
+  if (!a.server.view().equals_ignore_case(b.server.view())) [[unlikely]] return Status::Unsupported;
   SharedPointer<Server> server = find_server(a.server.view(), true);
-  if (!server) return Status::OutOfMemory;
+  if (!server) [[unlikely]] return Status::OutOfMemory;
   stop_active(*server);
   Status s = ensure_connected(*server);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   DirectoryEntry existing;
   const Status found = stat_remote(*server, b, &existing);
   if (found == Status::Ok) return Status::AlreadyExists;
@@ -1123,12 +1123,12 @@ Status FtpFileSystem::rename(StringView from, StringView to) {
   command.append(a.remote.view());
   uint32_t code = 0;
   s = this->command(*server, command.view(), &code, &text);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (code != 350) return map_reply(code);
   command.assign("RNTO ");
   command.append(b.remote.view());
   s = this->command(*server, command.view(), &code, &text);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (code == 250 || code == 200) return Status::Ok;
   s = map_reply(code);
   return s == Status::NotFound ? Status::AccessDenied : s;

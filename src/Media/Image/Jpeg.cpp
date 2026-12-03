@@ -24,7 +24,7 @@ namespace media {
 bool decode_jpeg(ConstByteView data, Image* out) {
   out->clear();
   hardware::JpegDecoder decoder(out->allocator());
-  if (!decoder.decode(data) || !out->create(decoder.width(), decoder.height(), 1)) return false;
+  if (!decoder.decode(data) || !out->create(decoder.width(), decoder.height(), 1)) [[unlikely]] return false;
   if (!decoder.output_bgra(out->frame(0).data(), decoder.width())) {
     out->clear();
     return false;

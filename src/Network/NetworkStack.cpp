@@ -384,7 +384,7 @@ bool NetworkStack::join_multicast(Ipv4Address group) {
   kernel::ScopedRecursiveMutex guard(ip_lock_);
   if (!group.is_multicast()) return false;
   if (is_member(group)) return true;
-  if (group_count_ >= kMaxGroups) return false;
+  if (group_count_ >= kMaxGroups) [[unlikely]] return false;
   groups_[group_count_++] = group;
   nic_.accept_all_multicast(true);
   send_igmp_report(group);
@@ -489,14 +489,14 @@ void NetworkStack::handle_icmp(Ipv4Address source, ConstByteView icmp) {
 // ------------------------------------------------------------------ sending
 
 bool NetworkStack::send_frame(const hardware::MacAddress& destination, uint16_t ether_type, ConstByteView payload, hardware::TransmitChecksum checksum) {
-  if (payload.size() > kMtu) return false;
+  if (payload.size() > kMtu) [[unlikely]] return false;
   uint8_t frame[hardware::kEthernetMaxFrame];
   ByteWriter out{ByteView(frame)};
   destination.write(out);
   nic_.mac_address().write(out);
   out.be16(ether_type);
   out.bytes(payload);
-  if (!out.ok()) return false;
+  if (!out.ok()) [[unlikely]] return false;
   if (!checksum.requested()) return transmit(EgressQueue::Kind::Plain, out.written());
   checksum.start = static_cast<uint16_t>(checksum.start + hardware::kEthernetHeaderSize);
   checksum.field = static_cast<uint16_t>(checksum.field + hardware::kEthernetHeaderSize);
@@ -587,7 +587,7 @@ bool NetworkStack::send_tcp_segmented(const IpAddress& destination, ConstByteVie
   const uint32_t ip_header = destination.v6 ? kIpv6HeaderSize : kIpv4HeaderSize;
   if (bytes == 0 || mss == 0 || segment.size() < 20) return false;
   if (destination.v6 ? !link_address6_for(destination.ipv6, &mac) : !next_hop_for(destination.ipv4, &mac)) return false;
-  if (segment.size() > bytes - hardware::kEthernetHeaderSize - ip_header) return false;
+  if (segment.size() > bytes - hardware::kEthernetHeaderSize - ip_header) [[unlikely]] return false;
   if (segment_frame_.size() != bytes) {  // (made when the first large segment goes out)
     release_view(allocator_, segment_frame_);
     segment_frame_ = allocate_view<uint8_t>(allocator_, bytes);
@@ -622,7 +622,7 @@ bool NetworkStack::send_tcp_segmented(const IpAddress& destination, ConstByteVie
     out.patch_be16(hardware::kEthernetHeaderSize + 10, checksum_finish(checksum_add(0, out.written().dropped(hardware::kEthernetHeaderSize))));
   }
   out.bytes(segment);
-  if (!out.ok()) return false;
+  if (!out.ok()) [[unlikely]] return false;
   const ByteView frame = segment_frame_.first(out.position());
   const uint32_t tcp = hardware::kEthernetHeaderSize + ip_header;
   const uint16_t seed = static_cast<uint16_t>(~checksum_finish(pseudo_header_sum(source, destination, kProtocolTcp, static_cast<uint32_t>(segment.size()))));
@@ -698,7 +698,7 @@ bool NetworkStack::send_ip(Ipv4Address destination, uint8_t protocol, ConstByteV
 bool NetworkStack::send_ip_from(Ipv4Address source, Ipv4Address destination, uint8_t protocol, ConstByteView payload,
                                 bool link_broadcast) {
   kernel::ScopedRecursiveMutex guard(ip_lock_);
-  if (payload.size() > kMaxIpPayload) return false;
+  if (payload.size() > kMaxIpPayload) [[unlikely]] return false;
 
   uint8_t packet_storage[kMtu];
   ByteWriter out{ByteView(packet_storage)};
@@ -714,7 +714,7 @@ bool NetworkStack::send_ip_from(Ipv4Address source, Ipv4Address destination, uin
   destination.write(out);
   out.patch_be16(10, checksum_finish(checksum_add(0, out.written())));  // so far: just the 20 header bytes
   out.bytes(payload);
-  if (!out.ok()) return false;
+  if (!out.ok()) [[unlikely]] return false;
   const ByteView writable = ByteView(packet_storage).first(out.position());
   const ConstByteView packet = writable;
 
@@ -723,7 +723,7 @@ bool NetworkStack::send_ip_from(Ipv4Address source, Ipv4Address destination, uin
   hardware::TransmitChecksum checksum;
   if (protocol == kProtocolTcp || protocol == kProtocolUdp) {
     const uint16_t field = static_cast<uint16_t>(kIpv4HeaderSize + (protocol == kProtocolTcp ? 16 : 6));
-    if (packet.size() < field + 2u) return false;
+    if (packet.size() < field + 2u) [[unlikely]] return false;
     const uint32_t seed = pseudo_header_sum(source, destination, protocol, static_cast<uint16_t>(payload.size()));
     const uint16_t folded = static_cast<uint16_t>(~checksum_finish(seed));  // (finish complements: undo that, keep the fold)
     writable[field] = static_cast<uint8_t>(folded >> 8);
@@ -769,7 +769,7 @@ bool NetworkStack::send_ip_from(Ipv4Address source, Ipv4Address destination, uin
   p.requests = 1;
   p.next_request_ms = now_ms() + kArpRetryMs;
   p.length = static_cast<uint16_t>(packet.size());
-  if (!ByteView(p.ip_packet).copy_from(packet)) return false;
+  if (!ByteView(p.ip_packet).copy_from(packet)) [[unlikely]] return false;
   if (!pending_.enqueue(p)) return false;
   send_arp(kArpRequest, hardware::MacAddress{}, next_hop);
   return true;

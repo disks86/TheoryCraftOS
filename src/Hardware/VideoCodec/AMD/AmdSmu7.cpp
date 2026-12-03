@@ -103,19 +103,19 @@ AmdSmu7::DpmResult AmdSmu7::dpm_enable(uint32_t count_offset, uint32_t boot_offs
   // vegam_process_firmware_header: where the SMC keeps its DPM table.
   uint32_t table = 0;
   if (!read_sram_dword(kFirmwareHeaderLocation + kHeaderDpmTableOffset, &table) || table == 0 || table == 0xFFFFFFFFu || (table & 3) != 0) return DpmResult::NoDpmTable;
-  if (table > kSmcRamEnd || boot_offset >= kSmcRamEnd - table || count_offset >= kSmcRamEnd - table) return DpmResult::BadDpmTable;
+  if (table > kSmcRamEnd || boot_offset >= kSmcRamEnd - table || count_offset >= kSmcRamEnd - table) [[unlikely]] return DpmResult::BadDpmTable;
   // The byte of a field in the big-endian dword that holds it.
   const uint32_t count_address = table + count_offset, boot_address = table + boot_offset;
   uint32_t word = 0;
-  if (!read_sram_dword(count_address & ~3u, &word)) return DpmResult::BadDpmTable;
+  if (!read_sram_dword(count_address & ~3u, &word)) [[unlikely]] return DpmResult::BadDpmTable;
   const uint32_t count = (word >> (24 - 8 * (count_address & 3))) & 0xFF;
-  if (count == 0 || count > max_levels) return DpmResult::BadDpmTable;
+  if (count == 0 || count > max_levels) [[unlikely]] return DpmResult::BadDpmTable;
   const uint32_t boot = top ? count - 1 : 0;
   // vegam_update_vce_smc_table / _uvd_: the boot level into its byte of the table.
   const uint32_t shift = 24 - 8 * (boot_address & 3);
-  if (!read_sram_dword(boot_address & ~3u, &word)) return DpmResult::BadDpmTable;
+  if (!read_sram_dword(boot_address & ~3u, &word)) [[unlikely]] return DpmResult::BadDpmTable;
   word = (word & ~(0xFFu << shift)) | (boot << shift);
-  if (!write_sram_dword(boot_address & ~3u, word)) return DpmResult::BadDpmTable;
+  if (!write_sram_dword(boot_address & ~3u, word)) [[unlikely]] return DpmResult::BadDpmTable;
   if (mask) {
     const Result sent = send_with_parameter(mask_message, 1u << boot);
     if (sent != Result::Ok) return dpm_result(sent);

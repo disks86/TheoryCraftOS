@@ -157,7 +157,7 @@ class SvgaImage final : public IImage {
     if (rows == 0) return false;
     for (uint32_t y = 0; y < height; y += rows) {
       const uint32_t n = height - y < rows ? height - y : rows;
-      if (!device_.upload(id_, level, y, width, n, width * 4, &pixels[uint64_t{y} * width])) return false;
+      if (!device_.upload(id_, level, y, width, n, width * 4, &pixels[uint64_t{y} * width])) [[unlikely]] return false;
     }
     return true;
   }
@@ -166,7 +166,7 @@ class SvgaImage final : public IImage {
     if (desc_.format == Format::D32Float || !(desc_.usage & kImageSampled) || desc_.mip_levels < 2) return false;
     uint32_t width = desc_.extent.width, height = desc_.extent.height;
     ArrayView<uint32_t> above = allocate_view<uint32_t>(device_.allocator(), uint64_t{width} * height);
-    if (above.empty()) return false;
+    if (above.empty()) [[unlikely]] return false;
     bool ok = true;
     const uint32_t rows = device_.scratch_bytes() / (width * 4);
     for (uint32_t y = 0; ok && rows != 0 && y < height; y += rows) {
@@ -369,7 +369,7 @@ ICommandBuffer* SvgaDevice::create_command_buffer() { return make<CommandRecorde
 void SvgaDevice::destroy_command_buffer(ICommandBuffer* commands) { destroy(allocator_, static_cast<CommandRecorder*>(commands)); }
 
 bool SvgaDevice::submit(ICommandBuffer* commands) {
-  if (!commands) return false;
+  if (!commands) [[unlikely]] return false;
   const CommandRecorder& recorder = *static_cast<CommandRecorder*>(commands);
 
   const SvgaPipeline* pipeline = nullptr;
@@ -503,7 +503,7 @@ bool SvgaDevice::submit(ICommandBuffer* commands) {
       }
       case RecordedCommand::Type::PushConstants: {
         ConstByteView block;
-        if (!pool.try_subview(cmd.constants_offset, cmd.constants_size, &block)) return false;
+        if (!pool.try_subview(cmd.constants_offset, cmd.constants_size, &block)) [[unlikely]] return false;
         for (uint32_t k = 0; k < block.size(); ++k) reinterpret_cast<uint8_t*>(constants)[k] = block[k];
         constants_dwords = cmd.constants_size / 4;
         constants_dirty = true;

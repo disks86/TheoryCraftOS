@@ -61,7 +61,7 @@ bool RegisterAllocation::allocate(const IrBlock& block, RegisterPool pool, uint3
   spill_slots_ = 0;
   used_ = 0;
   has_calls_ = false;
-  if (!ok) {
+  if (!ok) [[unlikely]] {
     release_view(allocator_, first_def);
     release_view(allocator_, label_pos);
     return false;

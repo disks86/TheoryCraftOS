@@ -95,7 +95,7 @@ const char* AtomBios::status_name(Status status) {
 }
 
 bool AtomBios::in_image(uint32_t index, uint32_t bytes) {
-  if (uint64_t{index} + bytes > bios_.size()) {
+  if (uint64_t{index} + bytes > bios_.size()) [[unlikely]] {
     if (!failed()) fail_ = Status::BadRead;
     return false;
   }
@@ -125,7 +125,7 @@ uint32_t AtomBios::scratch_read(uint32_t word) {
 }
 
 bool AtomBios::scratch_write(uint32_t word, uint32_t value) {
-  if (uint64_t{word} * 4 + 4 > scratch_.size()) return false;
+  if (uint64_t{word} * 4 + 4 > scratch_.size()) [[unlikely]] return false;
   ByteView v = scratch_.writable_view();
   v[word * 4] = static_cast<uint8_t>(value);
   v[word * 4 + 1] = static_cast<uint8_t>(value >> 8);
@@ -769,13 +769,13 @@ AtomBios::Status AtomBios::execute_table(uint32_t index, ArrayView<uint32_t> par
   io_mode_ = kIoMm;
   divmul_[0] = 0;
   divmul_[1] = 0;
-  if (!valid_) return Status::BadImage;
+  if (!valid_) [[unlikely]] return Status::BadImage;
   return execute_locked(index, params, 0);
 }
 
 AtomBios::Status AtomBios::asic_init() {
   fail_ = Status::Ok;
-  if (!valid_) return Status::BadImage;
+  if (!valid_) [[unlikely]] return Status::BadImage;
   const uint32_t hwi = cu16(data_table_ + kDataFwiPtr);
   uint32_t ps[16] = {};
   ps[0] = cu32(hwi + kFwiDefSclkPtr);

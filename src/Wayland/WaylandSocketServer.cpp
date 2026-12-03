@@ -266,8 +266,8 @@ bool SocketServer::listen(filesystem::IFileSystem& files) {
   if (listening_) return true;
   String linux_path(allocator_), host_path(allocator_);
   namespace layout = filesystem::layout;
-  if (!linux_path.append(layout::kLinuxRuntimeFolder) || !linux_path.push_back('/') || !linux_path.append(layout::kWaylandDisplay)) return false;
-  if (!host_path.append(layout::kRuntimeFolder) || !host_path.push_back('/') || !host_path.append(layout::kWaylandDisplay)) return false;
+  if (!linux_path.append(layout::kLinuxRuntimeFolder) || !linux_path.push_back('/') || !linux_path.append(layout::kWaylandDisplay)) [[unlikely]] return false;
+  if (!host_path.append(layout::kRuntimeFolder) || !host_path.push_back('/') || !host_path.append(layout::kWaylandDisplay)) [[unlikely]] return false;
   // the socket's file, made afresh (one left from an earlier start would say "address in use")
   layout::create_folder(files, layout::kLinux);
   layout::create_folder(files, layout::kLinuxRun);

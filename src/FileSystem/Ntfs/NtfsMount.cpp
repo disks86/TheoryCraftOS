@@ -42,68 +42,68 @@ bool record_field(int8_t field, uint32_t cluster_bytes, uint32_t* bytes) {
 Status NtfsFileSystem::init() {
   const hardware::StorageInfo storage = device_.info();
   block_size_ = storage.block_size;
-  if (block_size_ == 0 || (block_size_ & (block_size_ - 1)) != 0 || first_block_ >= storage.block_count) return Status::InvalidArgument;
+  if (block_size_ == 0 || (block_size_ & (block_size_ - 1)) != 0 || first_block_ >= storage.block_count) [[unlikely]] return Status::InvalidArgument;
   block_ = allocate_view<uint8_t>(allocator_, block_size_);
-  if (block_.empty()) return Status::OutOfMemory;
+  if (block_.empty()) [[unlikely]] return Status::OutOfMemory;
 
   uint8_t boot_storage[512];
   Status s = read_bytes(0, ByteView(boot_storage));
   ConstByteView boot(boot_storage);
-  if (s != Status::Ok) return s;
-  if (boot[510] != 0x55 || boot[511] != 0xAA || !boot.subview(3, 8).equals(text_bytes("NTFS    "))) return Status::Corrupt;
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (boot[510] != 0x55 || boot[511] != 0xAA || !boot.subview(3, 8).equals(text_bytes("NTFS    "))) [[unlikely]] return Status::Corrupt;
 
   bytes_per_sector_ = rd16(boot, 0x0B);
-  if (bytes_per_sector_ < 512 || bytes_per_sector_ > 4096 || (bytes_per_sector_ & (bytes_per_sector_ - 1)) != 0) return Status::Corrupt;
+  if (bytes_per_sector_ < 512 || bytes_per_sector_ > 4096 || (bytes_per_sector_ & (bytes_per_sector_ - 1)) != 0) [[unlikely]] return Status::Corrupt;
   uint32_t sectors_per_cluster = boot[0x0D];
   if (sectors_per_cluster > 0x80) {
-    if (256 - sectors_per_cluster > 16) return Status::Corrupt;
+    if (256 - sectors_per_cluster > 16) [[unlikely]] return Status::Corrupt;
     sectors_per_cluster = 1u << (256 - sectors_per_cluster);
   }
-  if (sectors_per_cluster == 0 || (sectors_per_cluster & (sectors_per_cluster - 1)) != 0) return Status::Corrupt;
-  if (uint64_t{bytes_per_sector_} * sectors_per_cluster > (1u << 21)) return Status::Unsupported;
+  if (sectors_per_cluster == 0 || (sectors_per_cluster & (sectors_per_cluster - 1)) != 0) [[unlikely]] return Status::Corrupt;
+  if (uint64_t{bytes_per_sector_} * sectors_per_cluster > (1u << 21)) [[unlikely]] return Status::Unsupported;
   cluster_bytes_ = bytes_per_sector_ * sectors_per_cluster;
   const uint64_t total_sectors = rd64(boot, 0x28);
   const uint64_t device_bytes = (storage.block_count - first_block_) * block_size_;
-  if (total_sectors == 0 || total_sectors > device_bytes / bytes_per_sector_) return Status::Corrupt;
+  if (total_sectors == 0 || total_sectors > device_bytes / bytes_per_sector_) [[unlikely]] return Status::Corrupt;
   cluster_count_ = total_sectors / sectors_per_cluster;
-  if (cluster_count_ == 0) return Status::Corrupt;
+  if (cluster_count_ == 0) [[unlikely]] return Status::Corrupt;
   mft_lcn_ = rd64(boot, 0x30);
   mirror_lcn_ = rd64(boot, 0x38);
-  if (mft_lcn_ >= cluster_count_ || mirror_lcn_ >= cluster_count_) return Status::Corrupt;
-  if (!record_field(static_cast<int8_t>(boot[0x40]), cluster_bytes_, &record_size_) || record_size_ > (1u << 16)) return Status::Corrupt;
-  if (!record_field(static_cast<int8_t>(boot[0x44]), cluster_bytes_, &index_block_size_) || index_block_size_ > (1u << 16)) return Status::Corrupt;
+  if (mft_lcn_ >= cluster_count_ || mirror_lcn_ >= cluster_count_) [[unlikely]] return Status::Corrupt;
+  if (!record_field(static_cast<int8_t>(boot[0x40]), cluster_bytes_, &record_size_) || record_size_ > (1u << 16)) [[unlikely]] return Status::Corrupt;
+  if (!record_field(static_cast<int8_t>(boot[0x44]), cluster_bytes_, &index_block_size_) || index_block_size_ > (1u << 16)) [[unlikely]] return Status::Corrupt;
   alloc_hint_ = cluster_count_ / 8;
 
   // The MFT: its first record says where the rest is. Until then it is one record at the place the boot sector names.
   Run first_run;
   first_run.length = (record_size_ + cluster_bytes_ - 1) / cluster_bytes_;
   first_run.lcn = mft_lcn_;
-  if (first_run.length > cluster_count_ - mft_lcn_) return Status::Corrupt;
-  if (!mft_runs_.push_back(first_run)) return Status::OutOfMemory;
+  if (first_run.length > cluster_count_ - mft_lcn_) [[unlikely]] return Status::Corrupt;
+  if (!mft_runs_.push_back(first_run)) [[unlikely]] return Status::OutOfMemory;
   mft_size_ = record_size_;
   Record mft(allocator_);
   s = read_record(kRecMft, &mft);
   if (s != Status::Ok) return s == Status::NotFound ? Status::Corrupt : s;
-  if (rd32(mft.bytes(), 0x20) != 0 || (rd16(mft.bytes(), 0x16) & kRecordDirectory)) return Status::Corrupt;
+  if (rd32(mft.bytes(), 0x20) != 0 || (rd16(mft.bytes(), 0x16) & kRecordDirectory)) [[unlikely]] return Status::Corrupt;
   Attr data;
   s = attr_find(mft, kAttrData, "", &data);
   if (s != Status::Ok) return s == Status::NotFound ? Status::Corrupt : s;
-  if (!data.nonresident || data.size < 16ull * record_size_ || data.size > (uint64_t{1} << 40)) return Status::Corrupt;
+  if (!data.nonresident || data.size < 16ull * record_size_ || data.size > (uint64_t{1} << 40)) [[unlikely]] return Status::Corrupt;
   {  // first only the runs in this record, enough to find the extension records of a MFT with an attribute list
     RunList head(allocator_);
     s = decode_runs(mft.bytes().subview(data.runs_offset, data.length - (data.runs_offset - data.offset)), 0, &head);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     s = copy_runs(head, &mft_runs_);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     mft_size_ = data.size;
   }
   {
     Stream full(allocator_);
     s = stream_open(mft, kAttrData, "", &full);
-    if (s != Status::Ok) return s;
-    if (full.resident || runs_end(full.runs) * cluster_bytes_ < full.size) return Status::Corrupt;
+    if (s != Status::Ok) [[unlikely]] return s;
+    if (full.resident || runs_end(full.runs) * cluster_bytes_ < full.size) [[unlikely]] return Status::Corrupt;
     s = copy_runs(full.runs, &mft_runs_);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     mft_size_ = full.size;
   }
 
@@ -115,9 +115,9 @@ Status NtfsFileSystem::init() {
     Stream bitmap(allocator_);
     s = stream_open(record, kAttrData, "", &bitmap);
     if (s != Status::Ok) return s == Status::NotFound ? Status::Corrupt : s;
-    if (bitmap.resident || bitmap.initialized < (cluster_count_ + 7) / 8 || runs_end(bitmap.runs) * cluster_bytes_ < bitmap.size) return Status::Corrupt;
+    if (bitmap.resident || bitmap.initialized < (cluster_count_ + 7) / 8 || runs_end(bitmap.runs) * cluster_bytes_ < bitmap.size) [[unlikely]] return Status::Corrupt;
     s = copy_runs(bitmap.runs, &bitmap_runs_);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     bitmap_size_ = bitmap.size;
   }
 
@@ -129,17 +129,17 @@ Status NtfsFileSystem::init() {
         table.size == 65536 * 2 && !(table.flags & (kStreamCompressed | kStreamEncrypted))) {
       ByteBuffer raw(allocator_);
       uint64_t got = 0;
-      if (!raw.put_zeros(table.size)) return Status::OutOfMemory;
+      if (!raw.put_zeros(table.size)) [[unlikely]] return Status::OutOfMemory;
       if (stream_read(table, 0, raw.writable_view(), &got) == Status::Ok && got == table.size) {
         upcase_ = allocate_view<uint16_t>(allocator_, 65536);
-        if (upcase_.empty()) return Status::OutOfMemory;
+        if (upcase_.empty()) [[unlikely]] return Status::OutOfMemory;
         for (uint32_t i = 0; i < 65536; ++i) upcase_[i] = rd16(raw.view(), 2ull * i);
       }
     }
   }
 
   s = load_label();
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   uint32_t volume_flags = 0;
   writable_ = false;
   if (!storage.read_only && check_writable(&volume_flags) == Status::Ok) writable_ = true;
@@ -153,9 +153,9 @@ Status NtfsFileSystem::load_label() {
   Status s = read_record(kRecVolume, &record);
   if (s != Status::Ok) return s == Status::NotFound ? Status::Corrupt : s;
   Attr a;
-  if (attr_find(record, kAttrVolumeInformation, "", &a) != Status::Ok || a.nonresident || a.value_length < 12) return Status::Corrupt;
+  if (attr_find(record, kAttrVolumeInformation, "", &a) != Status::Ok || a.nonresident || a.value_length < 12) [[unlikely]] return Status::Corrupt;
   major_version_ = record.bytes()[a.value_offset + 8];
-  if (major_version_ < 1 || major_version_ > 3) return Status::Unsupported;
+  if (major_version_ < 1 || major_version_ > 3) [[unlikely]] return Status::Unsupported;
   if (attr_find(record, kAttrVolumeName, "", &a) == Status::Ok && !a.nonresident) {
     uint16_t buffer[255];
     ArrayView<uint16_t> units(buffer);
@@ -173,29 +173,29 @@ Status NtfsFileSystem::load_label() {
 
 // Decides whether it is safe to change the volume: only if Windows left it clean (see the class comment).
 Status NtfsFileSystem::check_writable(uint32_t* volume_flags) {
-  if (major_version_ != 3 || mirror_lcn_ == 0) return Status::ReadOnly;
+  if (major_version_ != 3 || mirror_lcn_ == 0) [[unlikely]] return Status::ReadOnly;
   Record record(allocator_);
   Status s = read_record(kRecVolume, &record);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Attr a;
-  if (attr_find(record, kAttrVolumeInformation, "", &a) != Status::Ok || a.nonresident) return Status::ReadOnly;
+  if (attr_find(record, kAttrVolumeInformation, "", &a) != Status::Ok || a.nonresident) [[unlikely]] return Status::ReadOnly;
   *volume_flags = rd16(record.bytes(), a.value_offset + 10);
-  if (*volume_flags & 0x007D) return Status::ReadOnly;  // dirty, log resize, upgrade, mounted by NT4, USN delete or object id repair pending
+  if (*volume_flags & 0x007D) [[unlikely]] return Status::ReadOnly;  // dirty, log resize, upgrade, mounted by NT4, USN delete or object id repair pending
 
   Stream log(allocator_);
   s = stream_open_number(kRecLogFile, kAttrData, "", &log);
-  if (s != Status::Ok || log.resident || log.size < 8192 || (log.flags & (kStreamCompressed | kStreamEncrypted))) return Status::ReadOnly;
+  if (s != Status::Ok || log.resident || log.size < 8192 || (log.flags & (kStreamCompressed | kStreamEncrypted))) [[unlikely]] return Status::ReadOnly;
   uint8_t page_storage[512];
   ConstByteView page(page_storage);
   uint64_t got = 0;
   s = stream_read(log, 0, ByteView(page_storage), &got);
-  if (s != Status::Ok || got != page.size()) return Status::ReadOnly;
+  if (s != Status::Ok || got != page.size()) [[unlikely]] return Status::ReadOnly;
   if (rd32(page, 0) != 0xFFFFFFFFu) {  // not a log that was just reset: the restart area must say it was shut down
-    if (page[0] != 'R' || page[1] != 'S' || page[2] != 'T' || page[3] != 'R') return Status::ReadOnly;
+    if (page[0] != 'R' || page[1] != 'S' || page[2] != 'T' || page[3] != 'R') [[unlikely]] return Status::ReadOnly;
     const uint32_t area = rd16(page, 0x18);
-    if (area < 0x20 || area + 0x10 > page.size() - 2) return Status::ReadOnly;
+    if (area < 0x20 || area + 0x10 > page.size() - 2) [[unlikely]] return Status::ReadOnly;
     const uint32_t in_use = rd16(page, area + 0x0C), flags = rd16(page, area + 0x0E);
-    if (in_use != 0xFFFF && !(flags & 0x0002)) return Status::ReadOnly;
+    if (in_use != 0xFFFF && !(flags & 0x0002)) [[unlikely]] return Status::ReadOnly;
   }
 
   // Windows hibernated or started fast on this volume: its state is on the hibernation file, not on the volume.
@@ -210,14 +210,14 @@ Status NtfsFileSystem::check_writable(uint32_t* volume_flags) {
     Stream file(allocator_);
     uint8_t head[4] = {};
     got = 0;
-    if (stream_open_number(ref & kRefMask, kAttrData, "", &file) != Status::Ok) return Status::ReadOnly;
+    if (stream_open_number(ref & kRefMask, kAttrData, "", &file) != Status::Ok) [[unlikely]] return Status::ReadOnly;
     if (!file.resident && !(file.flags & (kStreamCompressed | kStreamEncrypted)) && file.size >= 4) {
-      if (stream_read(file, 0, ByteView(head), &got) != Status::Ok) return Status::ReadOnly;
+      if (stream_read(file, 0, ByteView(head), &got) != Status::Ok) [[unlikely]] return Status::ReadOnly;
       static const char* const kMagic[] = {"hibr", "HIBR", "wake", "WAKE"};
       for (const char* magic : kMagic)
-        if (__builtin_memcmp(head, magic, 4) == 0) return Status::ReadOnly;
+        if (__builtin_memcmp(head, magic, 4) == 0) [[unlikely]] return Status::ReadOnly;
     }
-  } else if (s != Status::NotFound) {
+  } else if (s != Status::NotFound) [[unlikely]] {
     return Status::ReadOnly;
   }
   return Status::Ok;

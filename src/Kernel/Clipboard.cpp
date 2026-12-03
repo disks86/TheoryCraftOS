@@ -40,7 +40,7 @@ bool Clipboard::replace(ClipboardFormat format, ArrayView<uint8_t> data, uint32_
 bool Clipboard::set_text(StringView text) {
   if (text.empty() || text.size() > kMaxBytes) return false;
   ArrayView<uint8_t> copy = allocate_view<uint8_t>(allocator_, text.size());
-  if (copy.empty()) return false;
+  if (copy.empty()) [[unlikely]] return false;
   copy.copy_from(ConstByteView(reinterpret_cast<const uint8_t*>(text.data()), text.size()));
   return replace(ClipboardFormat::Text, copy, 0, 0);
 }
@@ -48,9 +48,9 @@ bool Clipboard::set_text(StringView text) {
 bool Clipboard::set_image(const uint32_t* pixels, uint32_t width, uint32_t height) {
   if (!pixels || width == 0 || height == 0) return false;
   const uint64_t bytes = uint64_t{width} * height * sizeof(uint32_t);
-  if (bytes > kMaxBytes) return false;
+  if (bytes > kMaxBytes) [[unlikely]] return false;
   ArrayView<uint8_t> copy = allocate_view<uint8_t>(allocator_, bytes);
-  if (copy.empty()) return false;
+  if (copy.empty()) [[unlikely]] return false;
   copy.copy_from(ConstByteView(reinterpret_cast<const uint8_t*>(pixels), bytes));
   return replace(ClipboardFormat::Image, copy, width, height);
 }

@@ -170,9 +170,9 @@ bool inotify_ready_locked(uint64_t link) {
 // inotify_init1(flags) (inotify_init() is inotify_init1(0)): IN_NONBLOCK and IN_CLOEXEC are O_NONBLOCK and O_CLOEXEC.
 uint64_t sys_inotify_init1(Process& p, uint64_t flags) {
   constexpr uint64_t kNonBlock = 0x800, kCloseOnExec = 0x80000;
-  if (flags & ~(kNonBlock | kCloseOnExec)) return error(kEinval);
+  if (flags & ~(kNonBlock | kCloseOnExec)) [[unlikely]] return error(kEinval);
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc || !system_objects()) return error(kEnosys);
+  if (!ipc || !system_objects()) [[unlikely]] return error(kEnosys);
   UnixSocketManager::set_link_release_hook(UnixType::Inotify, instance_gone);
   uint64_t link = 0;
   {
@@ -180,9 +180,9 @@ uint64_t sys_inotify_init1(Process& p, uint64_t flags) {
     LinuxIpcManager::InotifyInstance* instance = nullptr;
     for (LinuxIpcManager::InotifyInstance& candidate : ipc->inotify_instances)
       if (!candidate.used) { instance = &candidate; break; }
-    if (!instance) return error(kEmfile);
+    if (!instance) [[unlikely]] return error(kEmfile);
     UniquePointer<ByteBuffer> pending = UniquePointer<ByteBuffer>::make(ipc->allocator(), ipc->allocator());
-    if (!pending) return error(kEnomem);
+    if (!pending) [[unlikely]] return error(kEnomem);
     const uint16_t sequence = instance->sequence;
     *instance = LinuxIpcManager::InotifyInstance();
     instance->sequence = sequence;
@@ -202,21 +202,21 @@ uint64_t sys_inotify_add_watch(Process& p, uint64_t fd, uint64_t path, uint64_t 
   const uint32_t mask = uint32_t(mask_argument);
   LinuxIpcManager* ipc = system_linux_ipc();
   ObjectManager* objects = system_objects();
-  if (!ipc || !objects) return error(kEnosys);
+  if (!ipc || !objects) [[unlikely]] return error(kEnosys);
   uint64_t link = 0;
   uint32_t mode = 0;
   if (linked_of(p, fd, UnixType::Inotify, &link, &mode) != 0) return error(p.files().kind(fd) == DescriptorKind::Closed ? kEbadf : kEinval);
-  if ((mask & kInAllEvents) == 0 || (mask & ~(kInAllEvents | kInOnlyDir | kInDontFollow | kInExclUnlink | kInMaskCreate | kInMaskAdd | kInOneShot)) != 0) return error(kEinval);
-  if ((mask & kInMaskCreate) && (mask & kInMaskAdd)) return error(kEinval);
+  if ((mask & kInAllEvents) == 0 || (mask & ~(kInAllEvents | kInOnlyDir | kInDontFollow | kInExclUnlink | kInMaskCreate | kInMaskAdd | kInOneShot)) != 0) [[unlikely]] return error(kEinval);
+  if ((mask & kInMaskCreate) && (mask & kInMaskAdd)) [[unlikely]] return error(kEinval);
   ProcessFiles& files = p.files();
   if (!files.attached()) return error(kEnoent);
   String virtual_path(files.allocator()), host(files.allocator());
-  if (const int64_t r = resolve_user_path(p, ~uint64_t{99}, path, false, &virtual_path); r < 0) return error(-r);
+  if (const int64_t r = resolve_user_path(p, ~uint64_t{99}, path, false, &virtual_path); r < 0) [[unlikely]] return error(-r);
   filesystem::DirectoryEntry entry;
   if (virtual_path.view() != StringView("/") && files.stat(virtual_path.view(), &entry) != filesystem::Status::Ok) return error(kEnoent);
   const bool directory = virtual_path.view() == StringView("/") || entry.type == filesystem::NodeType::Directory;
-  if (!directory && (mask & kInOnlyDir)) return error(kEnotdir);
-  if (!files.host_path_of(virtual_path.view(), &host) || host.size() >= LinuxIpcManager::kInotifyPathBytes) return error(kEnametoolong);
+  if (!directory && (mask & kInOnlyDir)) [[unlikely]] return error(kEnotdir);
+  if (!files.host_path_of(virtual_path.view(), &host) || host.size() >= LinuxIpcManager::kInotifyPathBytes) [[unlikely]] return error(kEnametoolong);
   // A file is watched through its folder: the last name of the path is kept, and the folder is what the change notification is on.
   StringView watched = host.view(), name;
   if (!directory) {
@@ -224,13 +224,13 @@ uint64_t sys_inotify_add_watch(Process& p, uint64_t fd, uint64_t path, uint64_t 
     while (slash > 0 && watched[slash - 1] != '/') --slash;
     name = watched.without_prefix(slash);
     watched = slash > 1 ? watched.first(slash - 1) : StringView("/");
-    if (name.empty() || name.size() >= LinuxIpcManager::kInotifyNameBytes) return error(kEnametoolong);
+    if (name.empty() || name.size() >= LinuxIpcManager::kInotifyNameBytes) [[unlikely]] return error(kEnametoolong);
   }
   const uint32_t kept = mask & (kInAllEvents | kInOneShot);
   {
     Locked locked(ipc->sync());
     LinuxIpcManager::InotifyInstance* instance = instance_of(*ipc, link);
-    if (!instance) return error(kEbadf);
+    if (!instance) [[unlikely]] return error(kEbadf);
     for (LinuxIpcManager::InotifyWatch& watch : ipc->inotify_watches) {      // the same thing again: its watch, with the new mask (or the two together)
       if (!watch.used || watch.instance != link || StringView(watch.path, watch.path_size) != host.view()) continue;
       if (mask & kInMaskCreate) return error(kEexist);
@@ -240,14 +240,14 @@ uint64_t sys_inotify_add_watch(Process& p, uint64_t fd, uint64_t path, uint64_t 
   }
   // (the notification is made without the lock: the object manager takes it itself)
   const ObjectManager::Created made = objects->create_change_notification(watched, false, kEveryChange);
-  if (made.id == 0) return error(kEnospc);
+  if (made.id == 0) [[unlikely]] return error(kEnospc);
   objects->watch_set_want_data(made.id, true);
   Locked locked(ipc->sync());
   LinuxIpcManager::InotifyInstance* instance = instance_of(*ipc, link);
   LinuxIpcManager::InotifyWatch* slot = nullptr;
   for (LinuxIpcManager::InotifyWatch& candidate : ipc->inotify_watches)
     if (!candidate.used) { slot = &candidate; break; }
-  if (!instance || !slot) {
+  if (!instance || !slot) [[unlikely]] {
     objects->release_locked(made.id);
     return error(instance ? kEnospc : kEbadf);
   }
@@ -268,13 +268,13 @@ uint64_t sys_inotify_add_watch(Process& p, uint64_t fd, uint64_t path, uint64_t 
 
 uint64_t sys_inotify_rm_watch(Process& p, uint64_t fd, uint64_t descriptor) {
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEnosys);
+  if (!ipc) [[unlikely]] return error(kEnosys);
   uint64_t link = 0;
   uint32_t mode = 0;
   if (linked_of(p, fd, UnixType::Inotify, &link, &mode) != 0) return error(p.files().kind(fd) == DescriptorKind::Closed ? kEbadf : kEinval);
   Locked locked(ipc->sync());
   LinuxIpcManager::InotifyInstance* instance = instance_of(*ipc, link);
-  if (!instance) return error(kEbadf);
+  if (!instance) [[unlikely]] return error(kEbadf);
   for (LinuxIpcManager::InotifyWatch& watch : ipc->inotify_watches) {
     if (!watch.used || watch.instance != link || watch.descriptor != int32_t(descriptor)) continue;
     collect_locked(*ipc, *instance, link);      // (what it saw until now is still told)
@@ -289,7 +289,7 @@ uint64_t sys_inotify_rm_watch(Process& p, uint64_t fd, uint64_t descriptor) {
 
 uint64_t inotify_read(Process& p, uint64_t link, uint64_t buffer, uint64_t count, bool non_blocking) {
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEbadf);
+  if (!ipc) [[unlikely]] return error(kEbadf);
   ByteBuffer out(ipc->allocator());
   uint64_t result = 0;
   const uint32_t outcome = system_wait(p, ipc->sync(), non_blocking ? 0 : ~uint64_t{0}, [&]() -> bool {

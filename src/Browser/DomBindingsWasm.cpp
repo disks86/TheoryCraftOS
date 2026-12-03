@@ -91,7 +91,7 @@ bool throw_wasm(Vm& vm, const char* kind, StringView message) {
   if (vm.get_named(Value::make_object(vm.global()), "WebAssembly", &api) && api.is_object() && vm.get_named(api, kind, &ctor) && Vm::is_callable(ctor)) {
     Value text = Value::make_string(vm.new_string(message));
     Value error;
-    if (vm.construct(ctor, &text, 1, &error)) return vm.throw_value(error);
+    if (vm.construct(ctor, &text, 1, &error)) [[unlikely]] return vm.throw_value(error);
     return false;
   }
   return vm.throw_error(ErrorKind::Error, message);
@@ -101,8 +101,8 @@ bool throw_trap(Vm& vm, const char* message) {
   uint64_t length = 0;
   while (message[length]) ++length;
   const StringView m(message, length);
-  if (m.equals("Maximum call stack size exceeded")) return vm.throw_error(ErrorKind::RangeError, m);
-  if (m.equals("out of memory")) return vm.throw_error(ErrorKind::RangeError, "WebAssembly: out of memory");
+  if (m.equals("Maximum call stack size exceeded")) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, m);
+  if (m.equals("out of memory")) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly: out of memory");
   return throw_wasm(vm, "RuntimeError", m);
 }
 
@@ -119,7 +119,7 @@ void with_api(String* out, const Value& api, Vm& vm, StringView text) {
 }
 
 bool bytes_of(Vm& vm, const Value& v, ArrayView<uint8_t>* out, const char* what) {
-  if (!script::typed_array_bytes(v, out)) {
+  if (!script::typed_array_bytes(v, out)) [[unlikely]] {
     String m(vm.allocator());
     m.append(what);
     m.append(" must be a BufferSource");
@@ -192,7 +192,7 @@ bool bigint_to(Vm& vm, const Value& v, int64_t* out) {
       *out = 0;
       return true;
     }
-  } else if (!Vm::is_bigint(value) || !vm.bigint_parts(value, &negative, &digits)) {
+  } else if (!Vm::is_bigint(value) || !vm.bigint_parts(value, &negative, &digits)) [[unlikely]] {
     String m(vm.allocator());
     String d(vm.allocator());
     vm.describe(v, &d);
@@ -203,7 +203,7 @@ bool bigint_to(Vm& vm, const Value& v, int64_t* out) {
   }
   uint64_t acc = 0;
   for (uint64_t i = 0; i < digits.size(); ++i) {
-    if (digits[i] < '0' || digits[i] > '9') {
+    if (digits[i] < '0' || digits[i] > '9') [[unlikely]] {
       String m(vm.allocator());
       m.append("Cannot convert ");
       m.append(digits);
@@ -218,7 +218,7 @@ bool bigint_to(Vm& vm, const Value& v, int64_t* out) {
 
 bool call_global(Vm& vm, const char* name, const Value& arg, Value* out) {
   Value fn;
-  if (!vm.get_named(Value::make_object(vm.global()), name, &fn) || !Vm::is_callable(fn)) return vm.throw_error(ErrorKind::TypeError, "WebAssembly is not available");
+  if (!vm.get_named(Value::make_object(vm.global()), name, &fn) || !Vm::is_callable(fn)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "WebAssembly is not available");
   return vm.call(fn, Value(), &arg, 1, out);
 }
 
@@ -238,7 +238,7 @@ wasm::FuncInst* function_of(WasmState& st, const Value& v) {
 // ToWebAssemblyValue
 bool to_wasm(Vm& vm, WasmState& st, ValType t, const Value& v, Slot* out) {
   *out = Slot();
-  if ((t == ValType::I32 || t == ValType::F32 || t == ValType::F64) && Vm::is_bigint(v)) return vm.throw_error(ErrorKind::TypeError, "Cannot convert a BigInt value to a number");
+  if ((t == ValType::I32 || t == ValType::F32 || t == ValType::F64) && Vm::is_bigint(v)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Cannot convert a BigInt value to a number");
   switch (t) {
     case ValType::I32: {
       int32_t i;
@@ -268,7 +268,7 @@ bool to_wasm(Vm& vm, WasmState& st, ValType t, const Value& v, Slot* out) {
     case ValType::FuncRef: {
       if (v.is_null()) return true;
       wasm::FuncInst* f = function_of(st, v);
-      if (!f) return vm.throw_error(ErrorKind::TypeError, "WebAssembly function reference must be null or an exported WebAssembly function");
+      if (!f) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "WebAssembly function reference must be null or an exported WebAssembly function");
       out->lo = wasm::func_ref(f);
       return true;
     }
@@ -333,7 +333,7 @@ uint32_t handle_for(List<T*>& list, T* object) {
 bool handle_arg(Vm& vm, const Value* args, uint32_t argc, uint32_t i, uint64_t limit, uint32_t* out) {
   double d;
   if (!vm.to_number(arg_at(args, argc, i), &d)) return false;
-  if (!(d >= 1) || d > static_cast<double>(limit)) return vm.throw_error(ErrorKind::TypeError, "Not a WebAssembly object");
+  if (!(d >= 1) || d > static_cast<double>(limit)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Not a WebAssembly object");
   *out = static_cast<uint32_t>(d);
   return true;
 }
@@ -384,7 +384,7 @@ bool exception_to_js(WasmState& st, wasm::ExnObj* e, Value* out) {
   if (!e->tag) return call_global(vm, "__wasm_extern_out", number(static_cast<double>(e->foreign)), out);
   e->referenced = true;
   if (e->host_id == 0) {
-    if (st.exns.count() >= kMaxHandles || !st.exns.push_back(e)) return vm.throw_error(ErrorKind::RangeError, "WebAssembly: too many exceptions");
+    if (st.exns.count() >= kMaxHandles || !st.exns.push_back(e)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly: too many exceptions");
     e->host_id = static_cast<uint32_t>(st.exns.count());
   }
   return call_global(vm, "__wasm_exception_wrap", number(e->host_id), out);
@@ -409,7 +409,7 @@ bool WasmState::call(wasm::Store&, wasm::FuncInst& function, const Slot* args, S
   Value thrown;
   vm.take_exception_value(&thrown);
   wasm::ExnObj* e = exception_from_js(*this, thrown);
-  if (!e) return vm.throw_value(thrown);
+  if (!e) [[unlikely]] return vm.throw_value(thrown);
   store.set_pending_exception(e);
   return false;
 }
@@ -417,9 +417,9 @@ bool WasmState::call(wasm::Store&, wasm::FuncInst& function, const Slot* args, S
 bool WasmState::call_script(wasm::FuncInst& function, const Slot* args, Slot* results) {
   const wasm::FuncSig& sig = *function.sig;
   Value fn;
-  if (!array_get(vm, host_fns, function.host_id - 1, &fn) || !Vm::is_callable(fn)) return vm.throw_error(ErrorKind::TypeError, "imported function is not callable");
+  if (!array_get(vm, host_fns, function.host_id - 1, &fn) || !Vm::is_callable(fn)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "imported function is not callable");
   wasm::SmallArray<Value, 8> js_args(vm.allocator(), sig.nparams);
-  if (!js_args.ok()) return vm.throw_error(ErrorKind::RangeError, "WebAssembly: out of memory");
+  if (!js_args.ok()) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly: out of memory");
   for (uint32_t i = 0; i < sig.nparams; ++i)
     if (!to_js(vm, *this, sig.params[i], args[i], &js_args[i])) return false;
   Value r;
@@ -457,17 +457,17 @@ NATIVE(wasm_function_call) {
   WasmState& st = state(vm);
   JsObject* me = vm.current_native();
   wasm::FuncInst* f = me && me->length >= 1 && me->items[0].is_number() ? st.funcs[static_cast<uint64_t>(me->items[0].u.number) - 1] : nullptr;
-  if (!f) return vm.throw_error(ErrorKind::TypeError, "not a WebAssembly function");
+  if (!f) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "not a WebAssembly function");
   const wasm::FuncSig& sig = *f->sig;
   wasm::SmallArray<Slot, 8> in(vm.allocator(), sig.nparams), out(vm.allocator(), sig.nresults);
-  if (!in.ok() || !out.ok()) return vm.throw_error(ErrorKind::RangeError, "WebAssembly: out of memory");
+  if (!in.ok() || !out.ok()) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly: out of memory");
   for (uint32_t i = 0; i < sig.nparams; ++i)
     if (!to_wasm(vm, st, sig.params[i], arg_at(args, argc, i), &in[i])) return false;
   const char* trap = nullptr;
   const wasm::Status status = st.store.invoke(*f, in.data(), out.data(), &trap);
   if (status == wasm::Status::HostError) return false;
-  if (status == wasm::Status::Exception) return throw_pending(st);
-  if (status == wasm::Status::Trap) return throw_trap(vm, trap ? trap : "trap");
+  if (status == wasm::Status::Exception) [[unlikely]] return throw_pending(st);
+  if (status == wasm::Status::Trap) [[unlikely]] return throw_trap(vm, trap ? trap : "trap");
   if (sig.nresults == 0) {
     *result = Value();
     return true;
@@ -509,12 +509,12 @@ NATIVE(wasm_compile) {
   if (!bytes_of(vm, arg_at(args, argc, 0), &bytes, "WebAssembly.Module(): Argument 0")) return false;
   SharedPointer<wasm::Module> m = SharedPointer<wasm::Module>::make(vm.allocator(), vm.allocator());
   String error(vm.allocator());
-  if (!m || !m->parse(ConstByteView(bytes.data(), bytes.size()), &error)) {
+  if (!m || !m->parse(ConstByteView(bytes.data(), bytes.size()), &error)) [[unlikely]] {
     String message(vm.allocator());
     with_api(&message, arg_at(args, argc, 1), vm, error.view());
     return throw_wasm(vm, "CompileError", message.view());
   }
-  if (st.modules.count() >= kMaxHandles || !st.modules.push_back(m)) return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Module(): out of memory");
+  if (st.modules.count() >= kMaxHandles || !st.modules.push_back(m)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Module(): out of memory");
   *result = number(static_cast<double>(st.modules.count()));
   return true;
 }
@@ -614,7 +614,7 @@ bool resolve_import(Vm& vm, WasmState& st, const wasm::Module& m, const wasm::Im
       const wasm::FuncSig* sig = st.store.intern_sig(*m.types[imp.type_index]);
       array_set(vm, st.host_fns, st.host_fns->length, v);
       wasm::FuncInst* f = sig ? st.store.new_host_function(sig, st.host_fns->length, nullptr) : nullptr;
-      if (!f) return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Instance(): out of memory");
+      if (!f) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Instance(): out of memory");
       out->ptr = f;
       return true;
     }
@@ -666,7 +666,7 @@ bool resolve_import(Vm& vm, WasmState& st, const wasm::Module& m, const wasm::Im
       Slot value;
       if (!to_wasm(vm, st, t, v, &value)) return false;
       wasm::Global* g = st.store.new_global(imp.global, value);
-      if (!g) return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Instance(): out of memory");
+      if (!g) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Instance(): out of memory");
       out->ptr = g;
       return true;
     }
@@ -690,7 +690,7 @@ NATIVE(wasm_instantiate) {
     wasm::ExternVal ev;
     const char* why;
     if (!resolve_import(vm, st, *m, imp, v, &ev, &why)) return false;
-    if (why) {
+    if (why) [[unlikely]] {
       String message(vm.allocator());
       String text(vm.allocator());
       text.append("Import #");
@@ -704,22 +704,22 @@ NATIVE(wasm_instantiate) {
       with_api(&message, api, vm, text.view());
       return throw_wasm(vm, "LinkError", message.view());
     }
-    if (!resolved.push_back(ev)) return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Instance(): out of memory");
+    if (!resolved.push_back(ev)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Instance(): out of memory");
   }
   wasm::Instance* inst = nullptr;
   String error(vm.allocator());
   bool link = false;
   wasm::Status status = wasm::Status::Ok;
-  if (!st.store.instantiate(m, ArrayView<const wasm::ExternVal>(resolved.view().data(), resolved.count()), &inst, &error, &link, &status)) {
+  if (!st.store.instantiate(m, ArrayView<const wasm::ExternVal>(resolved.view().data(), resolved.count()), &inst, &error, &link, &status)) [[unlikely]] {
     if (status == wasm::Status::HostError) return false;
-    if (status == wasm::Status::Exception) return throw_pending(st);
+    if (status == wasm::Status::Exception) [[unlikely]] return throw_pending(st);
     String message(vm.allocator());
     with_api(&message, api, vm, error.view());
-    if (link) return throw_wasm(vm, "LinkError", message.view());
-    if (status == wasm::Status::Trap) return throw_trap(vm, error.c_str());
+    if (link) [[unlikely]] return throw_wasm(vm, "LinkError", message.view());
+    if (status == wasm::Status::Trap) [[unlikely]] return throw_trap(vm, error.c_str());
     return vm.throw_error(ErrorKind::RangeError, message.view());
   }
-  if (!inst || st.instances.count() >= kMaxHandles || !st.instances.push_back(inst)) return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Instance(): out of memory");
+  if (!inst || st.instances.count() >= kMaxHandles || !st.instances.push_back(inst)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Instance(): out of memory");
   *result = number(static_cast<double>(st.instances.count()));
   return true;
 }
@@ -759,8 +759,8 @@ NATIVE(wasm_instance_exports) {
 bool pages_arg(Vm& vm, const Value& v, uint32_t* out) {
   double d;
   if (!vm.to_number(v, &d)) return false;
-  if (d > 65536 && d <= 4294967295.0) return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Memory(): Property 'initial': value is above the upper bound");
-  if (!(d >= 0) || d > 65536 || d != static_cast<double>(static_cast<uint32_t>(d))) return vm.throw_error(ErrorKind::TypeError, "WebAssembly.Memory(): Property 'initial': value is out of range");
+  if (d > 65536 && d <= 4294967295.0) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Memory(): Property 'initial': value is above the upper bound");
+  if (!(d >= 0) || d > 65536 || d != static_cast<double>(static_cast<uint32_t>(d))) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "WebAssembly.Memory(): Property 'initial': value is out of range");
   *out = static_cast<uint32_t>(d);
   return true;
 }
@@ -775,10 +775,10 @@ NATIVE(wasm_memory_new) {
   if (!max.is_undefined()) {
     type.limits.has_max = true;
     if (!pages_arg(vm, max, &type.limits.max)) return false;
-    if (type.limits.max < type.limits.min) return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Memory(): Property 'maximum': value is below the 'initial' value");
+    if (type.limits.max < type.limits.min) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Memory(): Property 'maximum': value is below the 'initial' value");
   }
   wasm::Memory* m = st.store.new_memory(type, memory_resize, &st);
-  if (!m) return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Memory(): could not allocate memory");
+  if (!m) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Memory(): could not allocate memory");
   *result = number(handle_for(st.mems, m));
   return true;
 }
@@ -787,7 +787,7 @@ NATIVE(wasm_memory_new) {
 NATIVE(wasm_memory_buffer) {
   (void)self;
   WasmState& st = state(vm);
-  uint32_t h;
+  uint32_t h = 0;
   if (!handle_arg(vm, args, argc, 0, st.mems.count(), &h)) return false;
   return array_get(vm, st.buffers, h - 1, result);
 }
@@ -800,11 +800,11 @@ NATIVE(wasm_memory_grow) {
   if (!handle_arg(vm, args, argc, 0, st.mems.count(), &h)) return false;
   double d;
   if (!vm.to_number(arg_at(args, argc, 1), &d)) return false;
-  if (!(d >= 0) || d > 65536 || d != static_cast<double>(static_cast<uint32_t>(d))) return vm.throw_error(ErrorKind::TypeError, "WebAssembly.Memory.grow(): Argument 0 must be non-negative");
+  if (!(d >= 0) || d > 65536 || d != static_cast<double>(static_cast<uint32_t>(d))) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "WebAssembly.Memory.grow(): Argument 0 must be non-negative");
   delta = static_cast<uint32_t>(d);
   wasm::Memory* m = st.mems[h - 1];
   const int64_t old = m->grow(delta);
-  if (old < 0) return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Memory.grow(): Maximum memory size exceeded");
+  if (old < 0) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Memory.grow(): Maximum memory size exceeded");
   *result = number(static_cast<double>(old));
   return true;
 }
@@ -812,7 +812,7 @@ NATIVE(wasm_memory_grow) {
 // --- Table -----------------------------------------------------------------------------------------------------------------------------------------------
 
 bool table_arg(Vm& vm, WasmState& st, const Value* args, uint32_t argc, wasm::Table** out) {
-  uint32_t h;
+  uint32_t h = 0;
   if (!handle_arg(vm, args, argc, 0, st.tables.count(), &h)) return false;
   *out = st.tables[h - 1];
   return true;
@@ -826,23 +826,23 @@ NATIVE(wasm_table_new) {
   if (!arg_text(vm, arg_at(args, argc, 0), &text)) return false;
   wasm::TableType type;
   ValType t;
-  if (!type_from_text(text.view(), &t) || !wasm::is_ref_type(t)) return vm.throw_error(ErrorKind::TypeError, "WebAssembly.Table(): Descriptor property 'element' must be a WebAssembly reference type");
+  if (!type_from_text(text.view(), &t) || !wasm::is_ref_type(t)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "WebAssembly.Table(): Descriptor property 'element' must be a WebAssembly reference type");
   type.elem = t;
   double d;
   if (!vm.to_number(arg_at(args, argc, 1), &d)) return false;
-  if (!(d >= 0) || d > wasm::kMaxTableSize) return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Table(): Property 'initial': value is above the upper bound");
+  if (!(d >= 0) || d > wasm::kMaxTableSize) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Table(): Property 'initial': value is above the upper bound");
   type.limits.min = static_cast<uint32_t>(d);
   const Value max = arg_at(args, argc, 2);
   if (!max.is_undefined()) {
     if (!vm.to_number(max, &d)) return false;
-    if (!(d >= type.limits.min) || d > 4294967295.0) return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Table(): Property 'maximum': value is below the 'initial' value");
+    if (!(d >= type.limits.min) || d > 4294967295.0) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Table(): Property 'maximum': value is below the 'initial' value");
     type.limits.has_max = true;
     type.limits.max = static_cast<uint32_t>(d);
   }
   Slot init;   // (the script side gives null for a funcref table and undefined for an externref one when the page named no value)
   if (!to_wasm(vm, st, t, arg_at(args, argc, 3), &init)) return false;
   wasm::Table* table = st.store.new_table(type, init.lo);
-  if (!table) return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Table(): could not allocate memory");
+  if (!table) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Table(): could not allocate memory");
   *result = number(handle_for(st.tables, table));
   return true;
 }
@@ -859,8 +859,8 @@ NATIVE(wasm_table_length) {
 bool index_arg(Vm& vm, const Value& v, wasm::Table& t, uint32_t* out, const char* api) {
   double d;
   if (!vm.to_number(v, &d)) return false;
-  if (!(d >= 0) || d > 4294967295.0 || d != static_cast<double>(static_cast<uint32_t>(d))) return vm.throw_error(ErrorKind::TypeError, "invalid table index");
-  if (d >= static_cast<double>(t.items.count())) {
+  if (!(d >= 0) || d > 4294967295.0 || d != static_cast<double>(static_cast<uint32_t>(d))) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "invalid table index");
+  if (d >= static_cast<double>(t.items.count())) [[unlikely]] {
     String m(vm.allocator());
     m.append(api);
     m.append(": invalid address ");
@@ -909,11 +909,11 @@ NATIVE(wasm_table_grow) {
   if (!table_arg(vm, st, args, argc, &t)) return false;
   double d;
   if (!vm.to_number(arg_at(args, argc, 1), &d)) return false;
-  if (!(d >= 0) || d != static_cast<double>(static_cast<uint32_t>(d))) return vm.throw_error(ErrorKind::TypeError, "WebAssembly.Table.grow(): Argument 0 must be convertible to a valid number");
+  if (!(d >= 0) || d != static_cast<double>(static_cast<uint32_t>(d))) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "WebAssembly.Table.grow(): Argument 0 must be convertible to a valid number");
   Slot init;
   if (argc > 2 && !args[2].is_undefined() && !to_wasm(vm, st, t->elem, args[2], &init)) return false;
   const int64_t old = t->grow(static_cast<uint32_t>(d), init.lo);
-  if (old < 0) return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Table.grow(): failed to grow table");
+  if (old < 0) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Table.grow(): failed to grow table");
   *result = number(static_cast<double>(old));
   return true;
 }
@@ -921,7 +921,7 @@ NATIVE(wasm_table_grow) {
 // --- Global --------------------------------------------------------------------------------------------------------------------------------------------------
 
 bool global_arg(Vm& vm, WasmState& st, const Value* args, uint32_t argc, wasm::Global** out) {
-  uint32_t h;
+  uint32_t h = 0;
   if (!handle_arg(vm, args, argc, 0, st.globals.count(), &h)) return false;
   *out = st.globals[h - 1];
   return true;
@@ -934,12 +934,12 @@ NATIVE(wasm_global_new) {
   String text(vm.allocator());
   if (!arg_text(vm, arg_at(args, argc, 0), &text)) return false;
   wasm::GlobalType type;
-  if (!type_from_text(text.view(), &type.type) || type.type == ValType::V128) return vm.throw_error(ErrorKind::TypeError, "WebAssembly.Global(): Descriptor property 'value' must be a WebAssembly type");
+  if (!type_from_text(text.view(), &type.type) || type.type == ValType::V128) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "WebAssembly.Global(): Descriptor property 'value' must be a WebAssembly type");
   type.mut = Vm::to_boolean(arg_at(args, argc, 1));
   Slot value;
   if (!to_wasm(vm, st, type.type, arg_at(args, argc, 2), &value)) return false;
   wasm::Global* g = st.store.new_global(type, value);
-  if (!g) return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Global(): out of memory");
+  if (!g) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Global(): out of memory");
   *result = number(handle_for(st.globals, g));
   return true;
 }
@@ -957,7 +957,7 @@ NATIVE(wasm_global_set) {
   WasmState& st = state(vm);
   wasm::Global* g;
   if (!global_arg(vm, st, args, argc, &g)) return false;
-  if (!g->type.mut) return vm.throw_error(ErrorKind::TypeError, "WebAssembly.Global.value: Can't set the value of an immutable global.");
+  if (!g->type.mut) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "WebAssembly.Global.value: Can't set the value of an immutable global.");
   Slot s;
   if (!to_wasm(vm, st, g->type.type, arg_at(args, argc, 1), &s)) return false;
   g->value = s;
@@ -999,23 +999,23 @@ NATIVE(wasm_tag_new) {
   (void)self;
   WasmState& st = state(vm);
   const Value list = arg_at(args, argc, 0);
-  if (!list.is_object()) return vm.throw_error(ErrorKind::TypeError, "WebAssembly.Tag(): Argument 0 must be a tag type with 'parameters'");
+  if (!list.is_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "WebAssembly.Tag(): Argument 0 must be a tag type with 'parameters'");
   JsObject* items = vm.new_array();
   if (!vm.iterate_into(items, list, -1)) return false;
-  if (items->length > wasm::kMaxParams) return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Tag(): too many parameters");
+  if (items->length > wasm::kMaxParams) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Tag(): too many parameters");
   wasm::FuncSig sig(vm.allocator());
-  if (!sig.init(items->length, 0)) return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Tag(): out of memory");
+  if (!sig.init(items->length, 0)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Tag(): out of memory");
   for (uint32_t i = 0; i < items->length; ++i) {
     Value item;
     String text(vm.allocator());
     ValType t;
     if (!array_get(vm, items, i, &item) || !arg_text(vm, item, &text)) return false;
-    if (!type_from_text(text.view(), &t) || t == ValType::V128 || t == ValType::ExnRef) return vm.throw_error(ErrorKind::TypeError, "WebAssembly.Tag(): Argument 0 parameter type at index #0 must be a value type");
+    if (!type_from_text(text.view(), &t) || t == ValType::V128 || t == ValType::ExnRef) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "WebAssembly.Tag(): Argument 0 parameter type at index #0 must be a value type");
     sig.params[i] = t;
   }
   const wasm::FuncSig* interned = st.store.intern_sig(sig);
   wasm::Tag* tag = interned ? st.store.new_tag(interned) : nullptr;
-  if (!tag) return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Tag(): out of memory");
+  if (!tag) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Tag(): out of memory");
   *result = number(handle_for(st.tags, tag));
   return true;
 }
@@ -1023,7 +1023,7 @@ NATIVE(wasm_tag_new) {
 bool tag_arg(Vm& vm, WasmState& st, const Value* args, uint32_t argc, uint32_t i, wasm::Tag** out) {
   double d;
   if (!vm.to_number(arg_at(args, argc, i), &d)) return false;
-  if (!(d >= 1) || d > static_cast<double>(st.tags.count())) return vm.throw_error(ErrorKind::TypeError, "Argument 0 must be a WebAssembly.Tag");
+  if (!(d >= 1) || d > static_cast<double>(st.tags.count())) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Argument 0 must be a WebAssembly.Tag");
   *out = st.tags[static_cast<uint64_t>(d) - 1];
   return true;
 }
@@ -1036,17 +1036,17 @@ NATIVE(wasm_exception_new) {
   if (!tag_arg(vm, st, args, argc, 0, &tag)) return false;
   JsObject* items = vm.new_array();
   if (!vm.iterate_into(items, arg_at(args, argc, 1), -1)) return false;
-  if (items->length != tag->sig->nparams) return vm.throw_error(ErrorKind::TypeError, "WebAssembly.Exception(): Number of exception values does not match signature length");
+  if (items->length != tag->sig->nparams) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "WebAssembly.Exception(): Number of exception values does not match signature length");
   wasm::SmallArray<Slot, 8> values(vm.allocator(), items->length);
-  if (!values.ok()) return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Exception(): out of memory");
+  if (!values.ok()) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Exception(): out of memory");
   for (uint32_t i = 0; i < items->length; ++i) {
     Value item;
     if (!array_get(vm, items, i, &item) || !to_wasm(vm, st, tag->sig->params[i], item, &values[i])) return false;
   }
   wasm::ExnObj* e = st.store.new_exception(tag, values.data(), items->length);
-  if (!e) return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Exception(): out of memory");
+  if (!e) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Exception(): out of memory");
   e->referenced = true;
-  if (st.exns.count() >= kMaxHandles || !st.exns.push_back(e)) return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Exception(): too many exceptions");
+  if (st.exns.count() >= kMaxHandles || !st.exns.push_back(e)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Exception(): too many exceptions");
   e->host_id = static_cast<uint32_t>(st.exns.count());
   *result = number(e->host_id);
   return true;
@@ -1055,7 +1055,7 @@ NATIVE(wasm_exception_new) {
 bool exception_arg(Vm& vm, WasmState& st, const Value* args, uint32_t argc, wasm::ExnObj** out) {
   double d;
   if (!vm.to_number(arg_at(args, argc, 0), &d)) return false;
-  if (!(d >= 1) || d > static_cast<double>(st.exns.count())) return vm.throw_error(ErrorKind::TypeError, "Receiver is not a WebAssembly.Exception");
+  if (!(d >= 1) || d > static_cast<double>(st.exns.count())) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Receiver is not a WebAssembly.Exception");
   *out = st.exns[static_cast<uint64_t>(d) - 1];
   return true;
 }
@@ -1078,10 +1078,10 @@ NATIVE(wasm_exception_get) {
   wasm::ExnObj* e;
   wasm::Tag* tag;
   if (!exception_arg(vm, st, args, argc, &e) || !tag_arg(vm, st, args, argc, 1, &tag)) return false;
-  if (e->tag != tag) return vm.throw_error(ErrorKind::TypeError, "WebAssembly.Exception.getArg(): First argument does not match the exception tag");
+  if (e->tag != tag) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "WebAssembly.Exception.getArg(): First argument does not match the exception tag");
   double d;
   if (!vm.to_number(arg_at(args, argc, 2), &d)) return false;
-  if (!(d >= 0) || d != static_cast<double>(static_cast<uint32_t>(d)) || d >= static_cast<double>(e->values.count()))
+  if (!(d >= 0) || d != static_cast<double>(static_cast<uint32_t>(d)) || d >= static_cast<double>(e->values.count())) [[unlikely]]
     return vm.throw_error(ErrorKind::RangeError, "WebAssembly.Exception.getArg(): Index out of range");
   return to_js(vm, st, tag->sig->params[static_cast<uint32_t>(d)], e->values[static_cast<uint64_t>(d)], result);
 }

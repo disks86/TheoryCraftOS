@@ -88,8 +88,8 @@ bool WingetCatalog::add(StringView id, StringView name, StringView moniker, Stri
   if (!valid_package_id(id) || name.empty() || !plain_field(name) || !plain_field(moniker) || version.empty() || !plain_field(version) || hash.size() != 32) return true;
   if (entries_.count() >= kMaxWingetPackages) return false;
   UniquePointer<WingetPackage> entry = UniquePointer<WingetPackage>::make(allocator_, allocator_);
-  if (!entry || !entry->id.assign(id) || !entry->name.assign(name) || !entry->moniker.assign(moniker) || !entry->version.assign(version)) return false;
-  if (!ByteView(entry->hash).copy_from(hash)) return false;
+  if (!entry || !entry->id.assign(id) || !entry->name.assign(name) || !entry->moniker.assign(moniker) || !entry->version.assign(version)) [[unlikely]] return false;
+  if (!ByteView(entry->hash).copy_from(hash)) [[unlikely]] return false;
   return entries_.push_back(util::move(entry));
 }
 
@@ -144,15 +144,15 @@ bool WingetCatalog::parse_database(ConstByteView database) {
 
 bool WingetCatalog::write_list(String* out) const {
   out->clear();
-  if (!out->append(kListHeader) || !out->push_back('\n')) return false;
+  if (!out->append(kListHeader) || !out->push_back('\n')) [[unlikely]] return false;
   static constexpr char kHex[] = "0123456789abcdef";
   for (const UniquePointer<WingetPackage>& entry : entries_.view()) {
     if (!out->append(entry->id.view()) || !out->push_back('\t') || !out->append(entry->name.view()) || !out->push_back('\t') || !out->append(entry->moniker.view()) ||
-        !out->push_back('\t') || !out->append(entry->version.view()) || !out->push_back('\t'))
+        !out->push_back('\t') || !out->append(entry->version.view()) || !out->push_back('\t')) [[unlikely]]
       return false;
     for (const uint8_t byte : entry->hash)
-      if (!out->push_back(kHex[byte >> 4]) || !out->push_back(kHex[byte & 15])) return false;
-    if (!out->push_back('\n')) return false;
+      if (!out->push_back(kHex[byte >> 4]) || !out->push_back(kHex[byte & 15])) [[unlikely]] return false;
+    if (!out->push_back('\n')) [[unlikely]] return false;
   }
   return true;
 }
@@ -217,12 +217,12 @@ bool WingetCatalog::search(StringView query, uint64_t limit, List<uint64_t>* ind
     ++*total;
     uint64_t at = 0;
     const int tier = query.empty() ? 0 : compare_folded(e.moniker.view(), query) == 0 ? 0 : contains_folded(e.name.view(), query, &at) ? (at == 0 ? 0 : 1) : 2;
-    if (found[tier].count() < limit && !found[tier].push_back(i)) return false;
+    if (found[tier].count() < limit && !found[tier].push_back(i)) [[unlikely]] return false;
   }
   for (uint8_t tier = 0; tier < 3; ++tier)
     for (const uint64_t i : found[tier].view()) {
       if (indices->count() >= limit) return true;
-      if (!indices->push_back(i) || (tiers && !tiers->push_back(tier))) return false;
+      if (!indices->push_back(i) || (tiers && !tiers->push_back(tier))) [[unlikely]] return false;
     }
   return true;
 }

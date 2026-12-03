@@ -70,7 +70,7 @@ bool SqliteReader::open() {
   const uint8_t reserved = in.u8();
   in.seek(56);
   const uint32_t encoding = in.be32();
-  if (!in.ok()) return false;
+  if (!in.ok()) [[unlikely]] return false;
   page_size_ = size == 1 ? 65536 : size;
   if (page_size_ < 512 || (page_size_ & (page_size_ - 1)) != 0) return false;
   if (reserved > page_size_ - 480) return false;      // (the format's own limit: at least 480 usable bytes)
@@ -112,7 +112,7 @@ bool SqliteReader::walk(uint32_t page_number, uint32_t depth, RowSink sink, void
   const uint32_t right_most = type == kInteriorTable ? in.be32() : 0;
   if (!in.ok() || (type != kInteriorTable && type != kLeafTable)) return false;
   ByteReader pointers(in.take(uint64_t{cells} * 2));
-  if (!in.ok()) return false;
+  if (!in.ok()) [[unlikely]] return false;
   for (uint32_t i = 0; i < cells; ++i) {
     const uint64_t cell_at = pointers.be16();
     if (type == kLeafTable) {
@@ -139,7 +139,7 @@ bool SqliteReader::row(ConstByteView page_bytes, uint64_t cell_at, RowSink sink,
   const uint64_t max_local = usable_ - 35;
   if (payload_size <= max_local) {
     payload = cell.take(payload_size);
-    if (!cell.ok()) return false;
+    if (!cell.ok()) [[unlikely]] return false;
   } else {
     const uint64_t min_local = (uint64_t{usable_} - 12) * 32 / 255 - 23;
     const uint64_t spill = min_local + (payload_size - min_local) % (usable_ - 4);
@@ -147,14 +147,14 @@ bool SqliteReader::row(ConstByteView page_bytes, uint64_t cell_at, RowSink sink,
     const ConstByteView start = cell.take(local);
     uint32_t next = cell.be32();
     scratch_.clear();
-    if (!cell.ok() || !scratch_.append(start)) return false;
+    if (!cell.ok() || !scratch_.append(start)) [[unlikely]] return false;
     while (scratch_.size() < payload_size) {
       ConstByteView overflow;
       if (++pages_walked_ > uint64_t{page_count_} * 2 || !page(next, &overflow)) return false;
       ByteReader in(overflow.first(usable_));
       next = in.be32();
       const uint64_t left = payload_size - scratch_.size();
-      if (!scratch_.append(in.take(left < in.remaining() ? left : in.remaining()))) return false;
+      if (!scratch_.append(in.take(left < in.remaining() ? left : in.remaining()))) [[unlikely]] return false;
     }
     payload = scratch_.view();
   }
@@ -170,10 +170,10 @@ bool SqliteReader::row(ConstByteView page_bytes, uint64_t cell_at, RowSink sink,
   uint32_t count = 0;
   while (!types.at_end() && count < kMaxColumns) {
     const uint64_t type = varint(types);
-    if (!types.ok()) return false;
+    if (!types.ok()) [[unlikely]] return false;
     SqliteValue& value = values[count++];
     const ConstByteView bytes = body.take(serial_size(type));
-    if (!body.ok()) return false;
+    if (!body.ok()) [[unlikely]] return false;
     if (type == 0) {
       value.kind = SqliteValue::Kind::Null;
     } else if (type <= 6) {

@@ -107,11 +107,11 @@ AmdUvd6Plan amd_plan_uvd6_memory(const AmdGmc8MemoryMap& map, uint64_t aperture_
 bool amd_map_uvd6_plan(const AmdUvd6Plan& plan, IRegisterMapper& mapper, uint64_t aperture_physical, AmdUvd6Memory* memory) {
   if (plan.result != AmdUvd6Plan::Result::Ok || !memory || aperture_physical == 0) return false;
   const uint64_t block_bytes = align_up(plan.block_bytes, kMiB);
-  if (plan.block_offset > UINT64_MAX - aperture_physical || plan.work_offset > UINT64_MAX - aperture_physical || plan.work_bytes > UINT64_MAX - aperture_physical - plan.work_offset) return false;
+  if (plan.block_offset > UINT64_MAX - aperture_physical || plan.work_offset > UINT64_MAX - aperture_physical || plan.work_bytes > UINT64_MAX - aperture_physical - plan.work_offset) [[unlikely]] return false;
   MmioRegion block, ring, work;
-  if (!mapper.map_registers(aperture_physical + plan.block_offset, block_bytes, &block)) return false;
-  if (!mapper.map_registers(aperture_physical + plan.ring_offset, kMiB, &ring)) return false;
-  if (!mapper.map_registers(aperture_physical + plan.work_offset, plan.work_bytes, &work)) return false;
+  if (!mapper.map_registers(aperture_physical + plan.block_offset, block_bytes, &block)) [[unlikely]] return false;
+  if (!mapper.map_registers(aperture_physical + plan.ring_offset, kMiB, &ring)) [[unlikely]] return false;
+  if (!mapper.map_registers(aperture_physical + plan.work_offset, plan.work_bytes, &work)) [[unlikely]] return false;
   memory->engine.block_gpu_address = plan.block_gpu_address;
   memory->engine.block = block;
   memory->engine.ring_gpu_address = plan.ring_gpu_address;

@@ -102,19 +102,19 @@ DxvaResult DxvaVp9Decoder::decode(const DxvaPicture& picture, DxvaDecodedPicture
     return result;
   };
   dxva::PicParamsVp9 pp;
-  if (!dxva::read_vp9_struct(picture.picture_parameters, 0, &pp)) return refuse(DxvaResult::Invalid, "the picture parameters are shorter than DXVA_PicParams_VP9");
+  if (!dxva::read_vp9_struct(picture.picture_parameters, 0, &pp)) [[unlikely]] return refuse(DxvaResult::Invalid, "the picture parameters are shorter than DXVA_PicParams_VP9");
   dxva::SliceVpxShort slice;
-  if (!dxva::read_vp9_struct(picture.slice_control, 0, &slice)) return refuse(DxvaResult::Invalid, "no DXVA_Slice_VPx_Short in the slice control buffer");
-  if (slice.wBadSliceChopping != 0) return refuse(DxvaResult::Unsupported, "a frame split over several bitstream buffers (wBadSliceChopping)");
+  if (!dxva::read_vp9_struct(picture.slice_control, 0, &slice)) [[unlikely]] return refuse(DxvaResult::Invalid, "no DXVA_Slice_VPx_Short in the slice control buffer");
+  if (slice.wBadSliceChopping != 0) [[unlikely]] return refuse(DxvaResult::Unsupported, "a frame split over several bitstream buffers (wBadSliceChopping)");
   ConstByteView frame;
-  if (slice.SliceBytesInBuffer == 0 || !picture.bitstream.try_subview(slice.BSNALunitDataLocation, slice.SliceBytesInBuffer, &frame))
+  if (slice.SliceBytesInBuffer == 0 || !picture.bitstream.try_subview(slice.BSNALunitDataLocation, slice.SliceBytesInBuffer, &frame)) [[unlikely]]
     return refuse(DxvaResult::Invalid, "the frame's bytes are not inside the bitstream buffer");
 
   // The surfaces.
   uint32_t current_key = 0;
   // (Kept under DxvaPicture::output_key when the program gives one: the index is then not looked up. A reference with that key is the picture there before this one,
   // which is what the table holds until this frame is decoded.)
-  if (pp.CurrPic.none() || !dxva::output_surface_key(picture, config_.surfaces, pp.CurrPic.index(), &current_key))
+  if (pp.CurrPic.none() || !dxva::output_surface_key(picture, config_.surfaces, pp.CurrPic.index(), &current_key)) [[unlikely]]
     return refuse(DxvaResult::Invalid, "CurrPic names no surface");
   out->surface = pp.CurrPic.index();
 
@@ -122,18 +122,18 @@ DxvaResult DxvaVp9Decoder::decode(const DxvaPicture& picture, DxvaDecodedPicture
   const uint16_t flags = pp.wFormatAndPictureInfoFlags;
   const bool ten_bit = config_.profile == DxvaProfile::Vp9Vld10BitProfile2;
   const int bit_depth = ten_bit ? 10 : 8;
-  if (pp.profile != (ten_bit ? 2 : 0) || pp.BitDepthMinus8Luma != bit_depth - 8 || pp.BitDepthMinus8Chroma != bit_depth - 8)
+  if (pp.profile != (ten_bit ? 2 : 0) || pp.BitDepthMinus8Luma != bit_depth - 8 || pp.BitDepthMinus8Chroma != bit_depth - 8) [[unlikely]]
     return refuse(DxvaResult::Invalid, ten_bit ? "the decoder takes VP9 profile 2 at 10 bits" : "the decoder takes VP9 profile 0 (8 bits)");
-  if (!(flags & dxva::kVp9SubsamplingX) || !(flags & dxva::kVp9SubsamplingY) || (flags & dxva::kVp9ExtraPlane))
+  if (!(flags & dxva::kVp9SubsamplingX) || !(flags & dxva::kVp9SubsamplingY) || (flags & dxva::kVp9ExtraPlane)) [[unlikely]]
     return refuse(DxvaResult::Invalid, "the decoder takes 4:2:0 only");
   const uint32_t max_w = (config_.width + 15) & ~15u, max_h = (config_.height + 15) & ~15u;
-  if (pp.width == 0 || pp.height == 0 || pp.width > max_w || pp.height > max_h) return refuse(DxvaResult::Invalid, "the frame does not fit the decoder's surfaces");
+  if (pp.width == 0 || pp.height == 0 || pp.width > max_w || pp.height > max_h) [[unlikely]] return refuse(DxvaResult::Invalid, "the frame does not fit the decoder's surfaces");
   const FrameStart start = read_frame_start(frame);
-  if (!start.valid) return refuse(DxvaResult::Invalid, "the bitstream does not start with a VP9 frame header");
-  if (start.show_existing) return refuse(DxvaResult::Invalid, "a show_existing_frame header (the program shows that frame itself)");
-  if (start.profile != pp.profile) return refuse(DxvaResult::Invalid, "the frame's profile is not the parameters' profile");
+  if (!start.valid) [[unlikely]] return refuse(DxvaResult::Invalid, "the bitstream does not start with a VP9 frame header");
+  if (start.show_existing) [[unlikely]] return refuse(DxvaResult::Invalid, "a show_existing_frame header (the program shows that frame itself)");
+  if (start.profile != pp.profile) [[unlikely]] return refuse(DxvaResult::Invalid, "the frame's profile is not the parameters' profile");
   const bool key_frame = !(flags & dxva::kVp9FrameType);
-  if (start.key_frame != key_frame || start.show_frame != ((flags & dxva::kVp9ShowFrame) != 0))
+  if (start.key_frame != key_frame || start.show_frame != ((flags & dxva::kVp9ShowFrame) != 0)) [[unlikely]]
     return refuse(DxvaResult::Invalid, "frame_type or show_frame differ from the frame header");
   const bool inter = !key_frame && !(flags & dxva::kVp9IntraOnly);
 
@@ -142,7 +142,7 @@ DxvaResult DxvaVp9Decoder::decode(const DxvaPicture& picture, DxvaDecodedPicture
   for (int i = 0; i < 8; ++i) {
     if (pp.ref_frame_map[i].none()) continue;
     uint32_t key = 0;
-    if (!key_of(picture, pp.ref_frame_map[i], &key)) return refuse(DxvaResult::Invalid, "ref_frame_map names no surface");
+    if (!key_of(picture, pp.ref_frame_map[i], &key)) [[unlikely]] return refuse(DxvaResult::Invalid, "ref_frame_map names no surface");
     if (const Surface* s = find(key)) refs.slot[i] = s->frame;
   }
   int stand_ins[3] = {-1, -1, -1};
@@ -156,7 +156,7 @@ DxvaResult DxvaVp9Decoder::decode(const DxvaPicture& picture, DxvaDecodedPicture
   if (inter) {
     for (int i = 0; i < 3; ++i) {
       uint32_t key = 0;
-      if (pp.frame_refs[i].none() || !key_of(picture, pp.frame_refs[i], &key)) {
+      if (pp.frame_refs[i].none() || !key_of(picture, pp.frame_refs[i], &key)) [[unlikely]] {
         release_stand_ins();
         return refuse(DxvaResult::Invalid, "an inter frame's frame_refs names no surface");
       }
@@ -174,7 +174,7 @@ DxvaResult DxvaVp9Decoder::decode(const DxvaPicture& picture, DxvaDecodedPicture
           break;
         }
       stand_ins[i] = core_.make_blank_frame(static_cast<int>(w), static_cast<int>(h), 1, 1, bit_depth);
-      if (stand_ins[i] < 0) {
+      if (stand_ins[i] < 0) [[unlikely]] {
         release_stand_ins();
         return refuse(DxvaResult::Invalid, "no memory for a stand-in reference picture");
       }
@@ -189,11 +189,11 @@ DxvaResult DxvaVp9Decoder::decode(const DxvaPicture& picture, DxvaDecodedPicture
   const bool decoded = core_.decode_frame(frame, &shown, &info);
   core_.set_external_references(nullptr);
   release_stand_ins();
-  if (!decoded) return refuse(DxvaResult::Invalid, "the frame could not be decoded (damaged data, or an inter frame before any key frame)");
+  if (!decoded) [[unlikely]] return refuse(DxvaResult::Invalid, "the frame could not be decoded (damaged data, or an inter frame before any key frame)");
   const int index = core_.decoded_frame();
-  if (info.width != static_cast<int>(pp.width) || info.height != static_cast<int>(pp.height) || info.bit_depth != bit_depth || info.profile != pp.profile)
+  if (info.width != static_cast<int>(pp.width) || info.height != static_cast<int>(pp.height) || info.bit_depth != bit_depth || info.profile != pp.profile) [[unlikely]]
     return refuse(DxvaResult::Invalid, "the frame header's size or bit depth differ from the picture parameters");
-  if (index < 0 || index >= vp9::Core::kPoolSize || !convert(index)) return refuse(DxvaResult::Invalid, "no memory for the decoded picture");
+  if (index < 0 || index >= vp9::Core::kPoolSize || !convert(index)) [[unlikely]] return refuse(DxvaResult::Invalid, "no memory for the decoded picture");
 
   // Keep the picture under its surface's key, and the frame for the next one's motion vectors; let go of every surface the next frame can no longer name (those
   // neither in this frame's slots nor this frame's own: VP9 can only refer to what the slots hold).

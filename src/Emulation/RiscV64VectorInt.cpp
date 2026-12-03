@@ -58,7 +58,7 @@ constexpr uint8_t kAllowedInteger[64] = {
 // OPIVV, OPIVX, OPIVI
 RiscV64Cpu::Step VectorUnit::integer() {
   const bool vv = funct3 == 0, vi = funct3 == 3;
-  if (!(kAllowedInteger[funct6] & (vv ? 1 : funct3 == 4 ? 2 : 4))) return undefined();
+  if (!(kAllowedInteger[funct6] & (vv ? 1 : funct3 == 4 ? 2 : 4))) [[unlikely]] return undefined();
   const uint64_t mask = sew_mask();
   const bool unsigned_immediate = funct6 == 12 || funct6 == 14 || funct6 == 15 || funct6 == 37 || (funct6 >= 40 && funct6 <= 47) || funct6 == 39;
   const uint64_t scalar = vv ? 0 : vi ? (unsigned_immediate ? vs1 : static_cast<uint64_t>(sext(vs1, 5))) & mask : s.x[vs1] & mask;
@@ -69,8 +69,8 @@ RiscV64Cpu::Step VectorUnit::integer() {
     case 39:
       if (vi) {      // vmv<nr>r.v
         const uint32_t count = vs1 + 1;
-        if (!vm || (count != 1 && count != 2 && count != 4 && count != 8)) return undefined();
-        if (!group_ok(vd, count) || !group_ok(vs2, count)) return undefined();
+        if (!vm || (count != 1 && count != 2 && count != 4 && count != 8)) [[unlikely]] return undefined();
+        if (!group_ok(vd, count) || !group_ok(vs2, count)) [[unlikely]] return undefined();
         if (s.vstart >= count * kVlenBytes) return ok();
         uint8_t copy[8 * kVlenBytes];
         for (uint32_t k = 0; k < count * kVlenBytes; ++k) copy[k] = s.v[vs2 * kVlenBytes + k];
@@ -141,8 +141,8 @@ RiscV64Cpu::Step VectorUnit::integer() {
     }
     case 12: case 14: case 15: return mask_and_permute();
     case 16: case 18: {      // vadc, vsbc (the carry or borrow comes from v0)
-      if (vm || vd == 0) return undefined();
-      if (!group_ok(vd, regs) || !group_ok(vs2, regs) || (vv && !group_ok(vs1, regs))) return undefined();
+      if (vm || vd == 0) [[unlikely]] return undefined();
+      if (!group_ok(vd, regs) || !group_ok(vs2, regs) || (vv && !group_ok(vs1, regs))) [[unlikely]] return undefined();
       if (s.vstart >= vl) return ok();
       for (uint64_t i = s.vstart; i < vl; ++i) {
         const uint64_t a = get(vs2, sew_bytes, i), b = vv ? get(vs1, sew_bytes, i) : scalar, carry = mask_bit(0, i);
@@ -152,7 +152,7 @@ RiscV64Cpu::Step VectorUnit::integer() {
       return ok();
     }
     case 17: case 19: {      // vmadc, vmsbc: the carry or borrow out, as a mask
-      if (!group_ok(vs2, regs) || (vv && !group_ok(vs1, regs))) return undefined();
+      if (!group_ok(vs2, regs) || (vv && !group_ok(vs1, regs))) [[unlikely]] return undefined();
       if (s.vstart >= vl) return ok();
       for (uint64_t i = s.vstart; i < vl; ++i) {
         const uint64_t a = get(vs2, sew_bytes, i), b = vv ? get(vs1, sew_bytes, i) : scalar, carry = vm ? 0 : mask_bit(0, i);
@@ -169,8 +169,8 @@ RiscV64Cpu::Step VectorUnit::integer() {
       return ok();
     }
     case 23: {      // vmerge, vmv.v.*
-      if (!group_ok(vd, regs) || (vm && vs2 != 0) || (!vm && !group_ok(vs2, regs)) || (vv && !group_ok(vs1, regs))) return undefined();
-      if (!vm && vd == 0) return undefined();
+      if (!group_ok(vd, regs) || (vm && vs2 != 0) || (!vm && !group_ok(vs2, regs)) || (vv && !group_ok(vs1, regs))) [[unlikely]] return undefined();
+      if (!vm && vd == 0) [[unlikely]] return undefined();
       if (s.vstart >= vl) return ok();
       for (uint64_t i = s.vstart; i < vl; ++i) {
         const uint64_t b = vv ? get(vs1, sew_bytes, i) : scalar;
@@ -180,7 +180,7 @@ RiscV64Cpu::Step VectorUnit::integer() {
       return ok();
     }
     case 24: case 25: case 26: case 27: case 28: case 29: case 30: case 31: {      // vmseq ... vmsgt: a mask result
-      if (!group_ok(vs2, regs) || (vv && !group_ok(vs1, regs))) return undefined();
+      if (!group_ok(vs2, regs) || (vv && !group_ok(vs1, regs))) [[unlikely]] return undefined();
       if (s.vstart >= vl) return ok();
       for (uint64_t i = s.vstart; i < vl; ++i) {
         if (!active(i)) {
@@ -206,10 +206,10 @@ RiscV64Cpu::Step VectorUnit::integer() {
       return ok();
     }
     case 44: case 45: case 46: case 47: {      // narrowing shifts and clips: the source is twice as wide
-      if (sew > 32 || lmul_log > 2) return undefined();
+      if (sew > 32 || lmul_log > 2) [[unlikely]] return undefined();
       const uint32_t wide_regs = regs_of(lmul_log + 1);
-      if (!group_ok(vd, regs) || !group_ok(vs2, wide_regs) || (vv && !group_ok(vs1, regs))) return undefined();
-      if (!vm && vd == 0) return undefined();
+      if (!group_ok(vd, regs) || !group_ok(vs2, wide_regs) || (vv && !group_ok(vs1, regs))) [[unlikely]] return undefined();
+      if (!vm && vd == 0) [[unlikely]] return undefined();
       if (s.vstart >= vl) return ok();
       const uint32_t wide_bits = sew * 2;
       const int64_t max = static_cast<int64_t>(mask >> 1), min = -max - 1;
@@ -264,7 +264,7 @@ RiscV64Cpu::Step VectorUnit::opm() {
   const uint32_t bits = sew;
   switch (funct6) {
     case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7:
-      if (!vv) return undefined();
+      if (!vv) [[unlikely]] return undefined();
       return reductions();
     case 8: case 9: case 10: case 11: {      // vaaddu, vaadd, vasubu, vasub
       const uint32_t op = funct6;
@@ -278,7 +278,7 @@ RiscV64Cpu::Step VectorUnit::opm() {
       });
     }
     case 14: case 15:
-      if (vv) return undefined();
+      if (vv) [[unlikely]] return undefined();
       return mask_and_permute();
     case 16: case 18: case 20: case 23: case 24: case 25: case 26: case 27: case 28: case 29: case 30: case 31: return mask_and_permute();
     case 32: return binary_loop(*this, vv, scalar, [](uint64_t a, uint64_t b, uint64_t) { return b == 0 ? ~uint64_t{0} : a / b; });
@@ -313,7 +313,7 @@ RiscV64Cpu::Step VectorUnit::opm() {
 // vwadd & co., vwmul & co., vwmacc & co.: the destination is twice as wide
 RiscV64Cpu::Step VectorUnit::integer_wide() {
   const bool vv = funct3 == 2;
-  if (sew > 32 || lmul_log > 2) return undefined();
+  if (sew > 32 || lmul_log > 2) [[unlikely]] return undefined();
   const uint32_t wide_bytes = sew_bytes * 2, wide_bits = sew * 2;
   const uint32_t regs = regs_of(lmul_log), wide_regs = regs_of(lmul_log + 1);
   const uint64_t wide_mask = wide_bits == 64 ? ~uint64_t{0} : (uint64_t{1} << wide_bits) - 1;
@@ -333,12 +333,12 @@ RiscV64Cpu::Step VectorUnit::integer_wide() {
     case 59: kind = kMul; a_signed = b_signed = true; break;
     case 60: kind = kMacc; break;
     case 61: kind = kMacc; a_signed = b_signed = true; break;
-    case 62: kind = kMacc; a_signed = true; if (vv) return undefined(); break;      // vwmaccus.vx
+    case 62: kind = kMacc; a_signed = true; if (vv) [[unlikely]] return undefined(); break;      // vwmaccus.vx
     case 63: kind = kMacc; b_signed = true; break;      // vwmaccsu
     default: return undefined();
   }
-  if (!group_ok(vd, wide_regs) || !group_ok(vs2, wide_source ? wide_regs : regs) || (vv && !group_ok(vs1, regs))) return undefined();
-  if (!vm && vd == 0) return undefined();
+  if (!group_ok(vd, wide_regs) || !group_ok(vs2, wide_source ? wide_regs : regs) || (vv && !group_ok(vs1, regs))) [[unlikely]] return undefined();
+  if (!vm && vd == 0) [[unlikely]] return undefined();
   if (s.vstart >= vl) return ok();
   const uint64_t scalar = vv ? 0 : s.x[vs1];
   for (uint64_t i = s.vstart; i < vl; ++i) {
@@ -368,10 +368,10 @@ RiscV64Cpu::Step VectorUnit::integer_wide() {
 
 RiscV64Cpu::Step VectorUnit::reductions() {
   const bool widening = funct3 == 0;
-  if (widening && sew > 32) return undefined();
-  if (s.vstart != 0) return undefined();
+  if (widening && sew > 32) [[unlikely]] return undefined();
+  if (s.vstart != 0) [[unlikely]] return undefined();
   const uint32_t regs = regs_of(lmul_log);
-  if (!group_ok(vs2, regs)) return undefined();
+  if (!group_ok(vs2, regs)) [[unlikely]] return undefined();
   if (vl == 0) return ok();
   const uint32_t acc_bytes = widening ? sew_bytes * 2 : sew_bytes, acc_bits = acc_bytes * 8;
   const uint64_t acc_mask = acc_bits == 64 ? ~uint64_t{0} : (uint64_t{1} << acc_bits) - 1;
@@ -409,8 +409,8 @@ RiscV64Cpu::Step VectorUnit::mask_and_permute() {
     const bool vv = funct3 == 0, vi = funct3 == 3;
     const uint64_t amount = vv ? 0 : vi ? vs1 : s.x[vs1];
     if (funct6 == 15 || (funct6 == 14 && !vv)) {      // vslidedown, vslideup
-      if (!group_ok(vd, regs) || !group_ok(vs2, regs) || (!vm && vd == 0)) return undefined();
-      if (funct6 == 14 && vd == vs2) return undefined();      // the groups may not overlap
+      if (!group_ok(vd, regs) || !group_ok(vs2, regs) || (!vm && vd == 0)) [[unlikely]] return undefined();
+      if (funct6 == 14 && vd == vs2) [[unlikely]] return undefined();      // the groups may not overlap
       if (s.vstart >= vl) return ok();
       uint64_t start = s.vstart;
       if (funct6 == 14 && amount > start) start = amount;
@@ -433,9 +433,9 @@ RiscV64Cpu::Step VectorUnit::mask_and_permute() {
     const bool ei16 = funct6 == 14;
     const uint32_t index_bytes = ei16 ? 2 : sew_bytes;
     int32_t index_emul = lmul_log;
-    if (ei16 && !emul_for(2, &index_emul)) return undefined();
-    if (!group_ok(vd, regs) || !group_ok(vs2, regs) || (vv && !group_ok(vs1, regs_of(index_emul))) || (!vm && vd == 0)) return undefined();
-    if (vd == vs2 || (vv && vd == vs1)) return undefined();
+    if (ei16 && !emul_for(2, &index_emul)) [[unlikely]] return undefined();
+    if (!group_ok(vd, regs) || !group_ok(vs2, regs) || (vv && !group_ok(vs1, regs_of(index_emul))) || (!vm && vd == 0)) [[unlikely]] return undefined();
+    if (vd == vs2 || (vv && vd == vs1)) [[unlikely]] return undefined();
     if (s.vstart >= vl) return ok();
     for (uint64_t i = s.vstart; i < vl; ++i) {
       if (!active(i)) {
@@ -452,8 +452,8 @@ RiscV64Cpu::Step VectorUnit::mask_and_permute() {
   const bool vv = funct3 == 2;
   switch (funct6) {
     case 14: case 15: {      // vslide1up, vslide1down
-      if (!group_ok(vd, regs) || !group_ok(vs2, regs) || (!vm && vd == 0)) return undefined();
-      if (funct6 == 14 && vd == vs2) return undefined();
+      if (!group_ok(vd, regs) || !group_ok(vs2, regs) || (!vm && vd == 0)) [[unlikely]] return undefined();
+      if (funct6 == 14 && vd == vs2) [[unlikely]] return undefined();
       if (s.vstart >= vl) return ok();
       const uint64_t x = s.x[vs1] & mask;
       for (uint64_t i = s.vstart; i < vl; ++i) {
@@ -470,13 +470,13 @@ RiscV64Cpu::Step VectorUnit::mask_and_permute() {
       return ok();
     }
     case 16: {
-      if (vv) {
+      if (vv) [[unlikely]] {
         if (vs1 == 0) {      // vmv.x.s
           c.set_x(vd, static_cast<uint64_t>(sext(get(vs2, sew_bytes, 0), sew)));
           return ok();
         }
         if (vs1 == 0x10 || vs1 == 0x11) {      // vcpop.m, vfirst.m
-          if (s.vstart != 0) return undefined();
+          if (s.vstart != 0) [[unlikely]] return undefined();
           uint64_t count = 0, first = ~uint64_t{0};
           for (uint64_t i = 0; i < vl; ++i) {
             if (!active(i) || !mask_bit(vs2, i)) continue;
@@ -488,21 +488,21 @@ RiscV64Cpu::Step VectorUnit::mask_and_permute() {
         }
         return undefined();
       }
-      if (vs2 != 0) return undefined();      // vmv.s.x
+      if (vs2 != 0) [[unlikely]] return undefined();      // vmv.s.x
       if (s.vstart >= vl) return ok();
       put(vd, sew_bytes, 0, s.x[vs1] & mask);
       tail(vd, 1, sew_bytes, 1);
       return ok();
     }
     case 18: {      // vzext.vf*, vsext.vf*
-      if (!vv || vs1 < 2 || vs1 > 7) return undefined();
+      if (!vv || vs1 < 2 || vs1 > 7) [[unlikely]] return undefined();
       const uint32_t factor = vs1 >= 6 ? 2 : vs1 >= 4 ? 4 : 8;
       const bool is_signed = vs1 & 1;
-      if (sew_bytes < factor) return undefined();
+      if (sew_bytes < factor) [[unlikely]] return undefined();
       const uint32_t source_bytes = sew_bytes / factor;
       int32_t source_emul = lmul_log - static_cast<int32_t>(factor == 2 ? 1 : factor == 4 ? 2 : 3);
-      if (source_emul < -3) return undefined();
-      if (!group_ok(vd, regs) || !group_ok(vs2, regs_of(source_emul)) || (!vm && vd == 0)) return undefined();
+      if (source_emul < -3) [[unlikely]] return undefined();
+      if (!group_ok(vd, regs) || !group_ok(vs2, regs_of(source_emul)) || (!vm && vd == 0)) [[unlikely]] return undefined();
       if (s.vstart >= vl) return ok();
       for (uint64_t i = s.vstart; i < vl; ++i) {
         if (!active(i)) {
@@ -516,9 +516,9 @@ RiscV64Cpu::Step VectorUnit::mask_and_permute() {
       return ok();
     }
     case 20: {      // vmsbf.m, vmsof.m, vmsif.m, viota.m, vid.v
-      if (!vv) return undefined();
+      if (!vv) [[unlikely]] return undefined();
       if (vs1 == 0x11) {      // vid.v
-        if (vs2 != 0 || !group_ok(vd, regs) || (!vm && vd == 0)) return undefined();
+        if (vs2 != 0 || !group_ok(vd, regs) || (!vm && vd == 0)) [[unlikely]] return undefined();
         if (s.vstart >= vl) return ok();
         for (uint64_t i = s.vstart; i < vl; ++i) {
           if (!active(i)) {
@@ -530,9 +530,9 @@ RiscV64Cpu::Step VectorUnit::mask_and_permute() {
         tail(vd, regs, sew_bytes, vl);
         return ok();
       }
-      if (s.vstart != 0) return undefined();
+      if (s.vstart != 0) [[unlikely]] return undefined();
       if (vs1 == 0x10) {      // viota.m
-        if (!group_ok(vd, regs) || (!vm && vd == 0) || vd == vs2) return undefined();
+        if (!group_ok(vd, regs) || (!vm && vd == 0) || vd == vs2) [[unlikely]] return undefined();
         if (vl == 0) return ok();
         uint64_t count = 0;
         for (uint64_t i = 0; i < vl; ++i) {
@@ -546,8 +546,8 @@ RiscV64Cpu::Step VectorUnit::mask_and_permute() {
         tail(vd, regs, sew_bytes, vl);
         return ok();
       }
-      if (vs1 != 1 && vs1 != 2 && vs1 != 3) return undefined();
-      if (vd == vs2 || (!vm && vd == 0)) return undefined();
+      if (vs1 != 1 && vs1 != 2 && vs1 != 3) [[unlikely]] return undefined();
+      if (vd == vs2 || (!vm && vd == 0)) [[unlikely]] return undefined();
       if (vl == 0) return ok();
       bool seen = false;
       for (uint64_t i = 0; i < vl; ++i) {
@@ -567,8 +567,8 @@ RiscV64Cpu::Step VectorUnit::mask_and_permute() {
       return ok();
     }
     case 23: {      // vcompress.vm
-      if (!vv || !vm || s.vstart != 0) return undefined();
-      if (!group_ok(vd, regs) || !group_ok(vs2, regs) || vd == vs2 || vd == vs1) return undefined();
+      if (!vv || !vm || s.vstart != 0) [[unlikely]] return undefined();
+      if (!group_ok(vd, regs) || !group_ok(vs2, regs) || vd == vs2 || vd == vs1) [[unlikely]] return undefined();
       if (vl == 0) return ok();
       uint64_t count = 0;
       for (uint64_t i = 0; i < vl; ++i) {
@@ -581,7 +581,7 @@ RiscV64Cpu::Step VectorUnit::mask_and_permute() {
     default: break;
   }
   if (funct6 >= 24 && funct6 <= 31) {      // mask-register logical instructions
-    if (!vv) return undefined();
+    if (!vv) [[unlikely]] return undefined();
     if (s.vstart >= vl) return ok();
     for (uint64_t i = s.vstart; i < vl; ++i) {
       const bool a = mask_bit(vs2, i), b = mask_bit(vs1, i);
@@ -613,7 +613,7 @@ namespace emulation {
 RiscV64Cpu::Step RiscV64Cpu::vector(GuestMemory& m, uint32_t insn) {
   VectorUnit u(*this, m, insn);
   if (u.funct3 == 7) return u.configure();
-  if (!u.prepare()) return undefined();
+  if (!u.prepare()) [[unlikely]] return undefined();
   if (u.funct3 != 1 && u.funct3 != 5) {
     Step bits_result;
     if (u.bit_instruction(&bits_result)) return bits_result;

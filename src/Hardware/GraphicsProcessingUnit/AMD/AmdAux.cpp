@@ -104,7 +104,7 @@ int32_t AmdAux::do_msg(Msg* msg) {
   uint32_t defers = 0;
   for (uint32_t retry = 0; retry < kTries + defers; ++retry) {
     const int32_t result = aux_transfer(msg);
-    if (result < 0) {
+    if (result < 0) [[unlikely]] {
       if (result == kBusy) continue;
       return result;
     }

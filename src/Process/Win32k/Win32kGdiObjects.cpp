@@ -60,14 +60,14 @@ void fill_default_colors(uint32_t bpp, List<uint32_t>* out) {
 Bitmap* new_bitmap(uint64_t pid, int32_t w, int32_t h, uint32_t bpp) {
   if (w <= 0 || h <= 0 || w > 32768 || h > 32768 || (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32)) return nullptr;
   const uint64_t stride = dib_stride(uint32_t(w), bpp);
-  if (stride * uint32_t(h) > kMaxBitmapBytes) return nullptr;
+  if (stride * uint32_t(h) > kMaxBitmapBytes) [[unlikely]] return nullptr;
   Bitmap* b = make_object<Bitmap>(kObjBitmap, pid);
-  if (!b) return nullptr;
+  if (!b) [[unlikely]] return nullptr;
   b->width = w;
   b->height = h;
   b->bpp = bpp;
   b->stride = uint32_t(stride);
-  if (!b->data.put_zeros(stride * uint32_t(h))) { destroy_object(b->handle); return nullptr; }
+  if (!b->data.put_zeros(stride * uint32_t(h))) [[unlikely]] { destroy_object(b->handle); return nullptr; }
   if (bpp <= 8) fill_default_colors(bpp, &b->colors);
   return b;
 }
@@ -101,7 +101,7 @@ uint64_t select_generic(Call& c, uint8_t type) {
   Object* o = owned(c, c.arg32(1), type);
   if (!o) return 0;
   uint32_t prev = 0;
-  if (!dc_select_object(*dc, o, &prev)) return c.fail(kErrorInvalidParameter);
+  if (!dc_select_object(*dc, o, &prev)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   return prev;
 }
 
@@ -116,7 +116,7 @@ uint64_t NtUserSelectPalette(Call& c) { return select_generic(c, kObjPalette); }
 
 uint64_t NtGdiCreateSolidBrush(Call& c) {
   Brush* b = make_object<Brush>(kObjBrush, c.pid());
-  if (!b) return c.fail(kErrorNotEnoughMemory);
+  if (!b) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   b->style = 0;
   b->color = c.arg32(0);
   return b->handle;
@@ -124,9 +124,9 @@ uint64_t NtGdiCreateSolidBrush(Call& c) {
 
 uint64_t NtGdiCreateHatchBrushInternal(Call& c) {
   const uint32_t style = c.arg32(0);
-  if (style > 5) return c.fail(kErrorInvalidParameter);
+  if (style > 5) [[unlikely]] return c.fail(kErrorInvalidParameter);
   Brush* b = make_object<Brush>(kObjBrush, c.pid());
-  if (!b) return c.fail(kErrorNotEnoughMemory);
+  if (!b) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   b->style = 2;
   b->hatch = style;
   b->color = c.arg32(1);
@@ -138,7 +138,7 @@ uint64_t NtGdiCreatePatternBrushInternal(Call& c) {
   if (!bm) return 0;
   const bool is_8x8 = c.arg_bool(2);
   Brush* b = make_object<Brush>(kObjBrush, c.pid());
-  if (!b) return c.fail(kErrorNotEnoughMemory);
+  if (!b) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   dib_sync_in(*bm);
   Surface s = surface_of(*bm);
   b->style = is_8x8 ? 7 : 3;
@@ -149,7 +149,7 @@ uint64_t NtGdiCreatePatternBrushInternal(Call& c) {
     for (int32_t x = 0; x < bm->width; ++x) {
       uint32_t v = s.get(x, y);
       if (b->mono) v = (v & 0xFFFFFF) ? 1 : 0;
-      if (!b->pattern.push_back(v)) { destroy_object(b->handle); return c.fail(kErrorNotEnoughMemory); }
+      if (!b->pattern.push_back(v)) [[unlikely]] { destroy_object(b->handle); return c.fail(kErrorNotEnoughMemory); }
     }
   }
   return b->handle;
@@ -158,9 +158,9 @@ uint64_t NtGdiCreatePatternBrushInternal(Call& c) {
 uint64_t NtGdiCreatePen(Call& c) {
   const uint32_t style = c.arg32(0);
   const int32_t width = c.argi(1);
-  if (style > 6) return c.fail(kErrorInvalidParameter);
+  if (style > 6) [[unlikely]] return c.fail(kErrorInvalidParameter);
   Pen* p = make_object<Pen>(kObjPen, c.pid());
-  if (!p) return c.fail(kErrorNotEnoughMemory);
+  if (!p) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   p->style = style;
   p->width = width < 0 ? uint32_t(-width) : uint32_t(width);
   if (style == 5) p->width = 1;
@@ -172,13 +172,13 @@ uint64_t NtGdiExtCreatePen(Call& c) {
   const uint32_t style = c.arg32(0), width = c.arg32(1), brush_style = c.arg32(2), count = c.arg32(6);
   const uint64_t bits = c.arg(7);
   const uint32_t kind = style & 0xF, type = style & 0xF0000;
-  if (kind > 8 || (type != 0 && type != 0x10000) || brush_style > 9) return c.fail(kErrorInvalidParameter);
-  if (type == 0 && width != 1 && kind != 5) return c.fail(kErrorInvalidParameter);      // a cosmetic pen is one pixel wide
-  if (kind == 7) { if (count == 0 || count > 16) return c.fail(kErrorInvalidParameter); }
-  else if (count != 0) return c.fail(kErrorInvalidParameter);
-  if (kind == 8) return c.fail(kErrorInvalidParameter);
+  if (kind > 8 || (type != 0 && type != 0x10000) || brush_style > 9) [[unlikely]] return c.fail(kErrorInvalidParameter);
+  if (type == 0 && width != 1 && kind != 5) [[unlikely]] return c.fail(kErrorInvalidParameter);      // a cosmetic pen is one pixel wide
+  if (kind == 7) { if (count == 0 || count > 16) [[unlikely]] return c.fail(kErrorInvalidParameter); }
+  else if (count != 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
+  if (kind == 8) [[unlikely]] return c.fail(kErrorInvalidParameter);
   Pen* p = make_object<Pen>(kObjExtPen, c.pid());
-  if (!p) return c.fail(kErrorNotEnoughMemory);
+  if (!p) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   p->ext = true;
   p->style = style;
   p->width = width;
@@ -187,7 +187,7 @@ uint64_t NtGdiExtCreatePen(Call& c) {
   p->hatch = uint32_t(c.arg(5));
   for (uint32_t i = 0; i < count; ++i) {
     uint32_t d = 0;
-    if (!c.read_u32(bits + uint64_t{i} * 4, &d)) { destroy_object(p->handle); return c.fail(kErrorInvalidParameter); }
+    if (!c.read_u32(bits + uint64_t{i} * 4, &d)) [[unlikely]] { destroy_object(p->handle); return c.fail(kErrorInvalidParameter); }
     p->dashes.push_back(d);
   }
   if (Brush* br = find_brush(c.arg32(10))) {
@@ -199,9 +199,9 @@ uint64_t NtGdiExtCreatePen(Call& c) {
 
 uint64_t NtGdiHfontCreate(Call& c) {
   uint8_t raw[92] = {};
-  if (!c.read(c.arg(0), ByteView(raw, 92))) return c.fail(kErrorInvalidParameter);
+  if (!c.read(c.arg(0), ByteView(raw, 92))) [[unlikely]] return c.fail(kErrorInvalidParameter);
   Font* f = make_object<Font>(kObjFont, c.pid());
-  if (!f) return c.fail(kErrorNotEnoughMemory);
+  if (!f) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   f->lf_height = int32_t(get_u32(raw));
   f->lf_width = int32_t(get_u32(raw + 4));
   f->lf_escapement = int32_t(get_u32(raw + 8));
@@ -225,12 +225,12 @@ uint64_t NtGdiHfontCreate(Call& c) {
 
 uint64_t NtGdiCreatePaletteInternal(Call& c) {
   const uint32_t count = c.arg32(1);
-  if (count == 0 || count > 65536) return c.fail(kErrorInvalidParameter);
+  if (count == 0 || count > 65536) [[unlikely]] return c.fail(kErrorInvalidParameter);
   Palette* p = make_object<Palette>(kObjPalette, c.pid());
-  if (!p) return c.fail(kErrorNotEnoughMemory);
+  if (!p) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   for (uint32_t i = 0; i < count; ++i) {
     uint32_t e = 0;
-    if (!c.read_u32(c.arg(0) + 4 + uint64_t{i} * 4, &e)) { destroy_object(p->handle); return c.fail(kErrorInvalidParameter); }
+    if (!c.read_u32(c.arg(0) + 4 + uint64_t{i} * 4, &e)) [[unlikely]] { destroy_object(p->handle); return c.fail(kErrorInvalidParameter); }
     p->entries.push_back(e);
   }
   return p->handle;
@@ -238,7 +238,7 @@ uint64_t NtGdiCreatePaletteInternal(Call& c) {
 
 uint64_t NtGdiCreateHalftonePalette(Call& c) {
   Palette* p = make_object<Palette>(kObjPalette, c.pid());
-  if (!p) return c.fail(kErrorNotEnoughMemory);
+  if (!p) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   List<uint32_t> d(*alloc());
   fill_default_colors(8, &d);
   for (uint32_t e : d.view()) p->entries.push_back(e & 0xFFFFFF);
@@ -363,16 +363,16 @@ uint64_t NtGdiCreateBitmap(Call& c) {
   const int32_t w = c.argi(0), h = c.argi(1);
   const uint32_t planes = c.arg32(2), bpp = c.arg32(3);
   const uint64_t bits = c.arg(4);
-  if (w < 0 || h < 0) return c.fail(kErrorInvalidParameter);
+  if (w < 0 || h < 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
   uint32_t depth = planes * bpp;
   if (planes == 0 || bpp == 0) depth = 1;
   Bitmap* b = (w == 0 || h == 0) ? new_bitmap(c.pid(), 1, 1, 1) : new_bitmap(c.pid(), w, h, depth);
-  if (!b) return c.fail(kErrorInvalidParameter);
+  if (!b) [[unlikely]] return c.fail(kErrorInvalidParameter);
   if (bits != 0 && w > 0 && h > 0) {
     const uint64_t src_stride = ((uint64_t(w) * b->bpp + 15) / 16) * 2;
     for (int32_t y = 0; y < h; ++y) {
       uint8_t* row = b->data.writable_view().subview(uint64_t(y) * b->stride, src_stride <= b->stride ? src_stride : b->stride).data();
-      if (!c.read(bits + uint64_t(y) * src_stride, ByteView(row, src_stride <= b->stride ? src_stride : b->stride))) { destroy_object(b->handle); return c.fail(kErrorInvalidParameter); }
+      if (!c.read(bits + uint64_t(y) * src_stride, ByteView(row, src_stride <= b->stride ? src_stride : b->stride))) [[unlikely]] { destroy_object(b->handle); return c.fail(kErrorInvalidParameter); }
     }
   }
   return b->handle;
@@ -465,21 +465,21 @@ uint64_t NtGdiMonoBitmap(Call& c) {
 
 uint64_t NtGdiCreateClientObj(Call& c) {
   const uint32_t type = c.arg32(0);
-  if (type == 0 || type > 0x7F) return c.fail(kErrorInvalidParameter);
+  if (type == 0 || type > 0x7F) [[unlikely]] return c.fail(kErrorInvalidParameter);
   Object* o = make_object<ClientObject>(kObjClient, c.pid());
-  if (!o) return c.fail(kErrorNotEnoughMemory);
+  if (!o) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   return o->handle;
 }
 
 uint64_t NtGdiDeleteClientObj(Call& c) {
   Object* o = find_object(c.arg32(0), kObjClient);
-  if (!o || o->pid != c.pid()) return c.fail(kErrorInvalidHandle);
+  if (!o || o->pid != c.pid()) [[unlikely]] return c.fail(kErrorInvalidHandle);
   return ret_bool(destroy_object(o->handle));
 }
 
 uint64_t NtGdiDeleteObjectApp(Call& c) {
   Object* o = find_object(c.arg32(0));
-  if (!o || (!o->stock && o->pid != c.pid() && o->pid != 0)) return c.fail(kErrorInvalidHandle);
+  if (!o || (!o->stock && o->pid != c.pid() && o->pid != 0)) [[unlikely]] return c.fail(kErrorInvalidHandle);
   if (o->stock) return 1;
   if (o->type == kObjDc) return ret_bool(destroy_object(o->handle));
   if (o->selected > 0) return 0;
@@ -488,7 +488,7 @@ uint64_t NtGdiDeleteObjectApp(Call& c) {
 
 uint64_t NtGdiUnrealizeObject(Call& c) {
   Object* o = find_object(c.arg32(0));
-  if (!o || (o->type != kObjBrush && o->type != kObjPalette && o->type != kObjPen)) return c.fail(kErrorInvalidHandle);
+  if (!o || (o->type != kObjBrush && o->type != kObjPalette && o->type != kObjPen)) [[unlikely]] return c.fail(kErrorInvalidHandle);
   return o->stock ? 0 : 1;
 }
 
@@ -574,12 +574,12 @@ uint64_t NtGdiExtGetObjectW(Call& c) {
 // Colour spaces and colour management are accepted and remembered; nothing is converted.
 uint64_t NtGdiCreateColorSpace(Call& c) {
   Object* o = make_object<ClientObject>(kObjColorSpace, c.pid());
-  if (!o) return c.fail(kErrorNotEnoughMemory);
+  if (!o) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   return o->handle;
 }
 uint64_t NtGdiDeleteColorSpace(Call& c) {
   Object* o = find_object(c.arg32(0), kObjColorSpace);
-  if (!o || o->pid != c.pid()) return c.fail(kErrorInvalidHandle);
+  if (!o || o->pid != c.pid()) [[unlikely]] return c.fail(kErrorInvalidHandle);
   return ret_bool(destroy_object(o->handle));
 }
 uint64_t NtGdiSetColorSpace(Call& c) {

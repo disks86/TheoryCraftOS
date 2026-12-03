@@ -39,7 +39,7 @@ bool normalize(StringView in, String* out) {
   while (to > from && in[to - 1] == ' ') --to;
   out->clear();
   if (from == to) return true;
-  if (in[from] != '/' && !out->push_back('/')) return false;
+  if (in[from] != '/' && !out->push_back('/')) [[unlikely]] return false;
   return out->append(in.substr(from, to - from));
 }
 

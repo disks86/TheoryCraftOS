@@ -214,7 +214,7 @@ bool Device::hw_draw(RenderPipeline& rp, uint32_t count, uint32_t first, int32_t
   // the uniforms: bind the groups like the CPU path does and read the CONST rows from the loaded regions
   bound_.clear();
   List<uint32_t> vregion(a_), fregion(a_);
-  if (!setup_stage(*rp.vs, &vregion, nullptr) || !setup_stage(*rp.fs, &fregion, nullptr)) return false;
+  if (!setup_stage(*rp.vs, &vregion, nullptr) || !setup_stage(*rp.fs, &fregion, nullptr)) [[unlikely]] return false;
   ByteBuffer constants(a_);
   for (uint32_t row = 0; row < t.const_rows; ++row) {
     uint32_t lanes[4] = {0, 0, 0, 0};

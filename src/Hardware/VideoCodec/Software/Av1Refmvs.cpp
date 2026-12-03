@@ -376,7 +376,7 @@ void RefmvsFrame::release() {
 bool RefmvsFrame::init_frame(const SequenceHeader& seq_hdr, const FrameHeader& frm_hdr, ArrayView<const uint8_t> ref_poc,
                              MotionVectorStore* cur, ArrayView<const MotionVectorStore* const> refs) {
   if (frm_hdr.width[0] <= 0 || frm_hdr.height <= 0 || frm_hdr.width[0] > 65536 || frm_hdr.height > 65536) return false;
-  if (ref_poc.size() < 7 || refs.size() < 7) return false;
+  if (ref_poc.size() < 7 || refs.size() < 7) [[unlikely]] return false;
   const int rp_stride = ((frm_hdr.width[0] + 127) & ~127) >> 3;
   const int n_blocks = rp_stride;
 
@@ -466,7 +466,7 @@ bool RefmvsFrame::init_frame(const SequenceHeader& seq_hdr, const FrameHeader& f
 
 ArrayView<RefmvsBlock> RefmvsFrame::row(const RefmvsTile& rt, int slot) const {
   const int row_index = at(rt.r, slot);
-  if (row_index < 0) bounds_violation("RefmvsFrame::row", static_cast<uint64_t>(slot), 37);
+  if (row_index < 0) [[unlikely]] bounds_violation("RefmvsFrame::row", static_cast<uint64_t>(slot), 37);
   const uint64_t stride = static_cast<uint64_t>(rp_stride_) * 2;
   return r_.subview(static_cast<uint64_t>(row_index) * stride, stride);
 }
@@ -507,7 +507,7 @@ void RefmvsFrame::splat_mv(const RefmvsTile& rt, const RefmvsBlock& rmv, int by4
 }
 
 void RefmvsFrame::load_tmvs(int col_start8, int col_end8, int row_start8, int row_end8) {
-  if (row_start8 < 0 || row_end8 - row_start8 > 16) bounds_violation("RefmvsFrame::load_tmvs", static_cast<uint64_t>(row_end8), 16);
+  if (row_start8 < 0 || row_end8 - row_start8 > 16) [[unlikely]] bounds_violation("RefmvsFrame::load_tmvs", static_cast<uint64_t>(row_end8), 16);
   row_end8 = imin(row_end8, ih8_);
   const int col_start8i = imax(col_start8 - 8, 0);
   const int col_end8i = imin(col_end8 + 8, iw8_);
@@ -570,7 +570,7 @@ void RefmvsFrame::load_tmvs(int col_start8, int col_end8, int row_start8, int ro
 }
 
 void RefmvsFrame::save_tmvs(const RefmvsTile& rt, int col_start8, int col_end8, int row_start8, int row_end8) {
-  if (!cur_ || row_start8 < 0 || row_end8 - row_start8 > 16) bounds_violation("RefmvsFrame::save_tmvs", static_cast<uint64_t>(row_end8), 16);
+  if (!cur_ || row_start8 < 0 || row_end8 - row_start8 > 16) [[unlikely]] bounds_violation("RefmvsFrame::save_tmvs", static_cast<uint64_t>(row_end8), 16);
   row_end8 = imin(row_end8, ih8_);
   col_end8 = imin(col_end8, iw8_);
 
@@ -607,7 +607,7 @@ void RefmvsFrame::find(const RefmvsTile& rt, ArrayView<RefmvsCandidate> mvstack,
   const uint8_t* const b_dim = k_block_dimensions[bs < N_BS_SIZES ? bs : 0];
   const int bw4 = b_dim[0], w4 = imin(imin(bw4, 16), rt.tile_col.end - bx4);
   const int bh4 = b_dim[1], h4 = imin(imin(bh4, 16), rt.tile_row.end - by4);
-  if (mvstack.size() < 8 || ref.ref[0] < 0 || ref.ref[0] > 8 || ref.ref[1] < -1 || ref.ref[1] > 8) bounds_violation("RefmvsFrame::find", 8, mvstack.size());
+  if (mvstack.size() < 8 || ref.ref[0] < 0 || ref.ref[0] > 8 || ref.ref[1] < -1 || ref.ref[1] > 8) [[unlikely]] bounds_violation("RefmvsFrame::find", 8, mvstack.size());
   Mv gmv[2], tgmv[2];
 
   cnt = 0;

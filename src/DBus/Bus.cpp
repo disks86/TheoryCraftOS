@@ -78,7 +78,7 @@ uint32_t Bus::owner_of(StringView name) const {
 }
 
 Bus::NameEntry* Bus::name_entry(StringView name) const {
-  if (!scratch_.assign(name)) return nullptr;
+  if (!scratch_.assign(name)) [[unlikely]] return nullptr;
   NameEntry* const* e = name_index_.find(scratch_.c_str());
   return e ? *e : nullptr;
 }
@@ -483,10 +483,10 @@ Bus::ExpectStatus Bus::expect_reply(Connection& from, uint32_t serial, Connectio
         while (whole && live.dequeue(&e)) whole = expiries_.enqueue(e);
       }
     }
-    if (!expiries_.enqueue(Expiry{key, generation_, now_us_})) return ExpectStatus::NoMemory;
+    if (!expiries_.enqueue(Expiry{key, generation_, now_us_})) [[unlikely]] return ExpectStatus::NoMemory;
     if (!now_us_) unset_times_ = true;
   }
-  if (!pending_.put(key, Pending{to.id, generation_})) return ExpectStatus::NoMemory;      // (its Expiry, if made, is stale: skipped)
+  if (!pending_.put(key, Pending{to.id, generation_})) [[unlikely]] return ExpectStatus::NoMemory;      // (its Expiry, if made, is stale: skipped)
   if (!known) ++from.pending_calls;
   return ExpectStatus::Ok;
 }
@@ -543,14 +543,14 @@ void Bus::set_activation(IServiceLauncher* launcher, filesystem::IFileSystem* fi
 }
 
 Bus::EnvStatus Bus::set_activation_variable(StringView name, StringView value) {
-  if (name.empty() || name.contains('=')) return EnvStatus::Invalid;
+  if (name.empty() || name.contains('=')) [[unlikely]] return EnvStatus::Invalid;
   for (String& e : activation_environment_.view()) {
     const StringView v = e.view();
     if (v.size() <= name.size() || v[name.size()] != '=' || !v.starts_with(name)) continue;
     const uint64_t old_value = v.size() - name.size() - 1;
     if (value.size() > old_value && value.size() - old_value > kMaxActivationEnvironmentBytes - activation_environment_bytes_) return EnvStatus::TooMany;
     String entry(allocator_);
-    if (!entry.append(name) || !entry.push_back('=') || !entry.append(value)) return EnvStatus::NoMemory;
+    if (!entry.append(name) || !entry.push_back('=') || !entry.append(value)) [[unlikely]] return EnvStatus::NoMemory;
     activation_environment_bytes_ = activation_environment_bytes_ - old_value + value.size();
     e = util::move(entry);
     return EnvStatus::Ok;
@@ -560,7 +560,7 @@ Bus::EnvStatus Bus::set_activation_variable(StringView name, StringView value) {
   if (name.size() > kMaxActivationEnvironmentBytes || value.size() > kMaxActivationEnvironmentBytes || bytes > kMaxActivationEnvironmentBytes - activation_environment_bytes_)
     return EnvStatus::TooMany;
   String entry(allocator_);
-  if (!entry.append(name) || !entry.push_back('=') || !entry.append(value) || !activation_environment_.push_back(util::move(entry))) return EnvStatus::NoMemory;
+  if (!entry.append(name) || !entry.push_back('=') || !entry.append(value) || !activation_environment_.push_back(util::move(entry))) [[unlikely]] return EnvStatus::NoMemory;
   activation_environment_bytes_ += bytes;
   return EnvStatus::Ok;
 }
@@ -641,7 +641,7 @@ Bus::Activation* Bus::activate(StringView name, Connection& asker, const Message
     if (a->name == name) return a.get();
   const ServiceFile* service = service_for(name);
   if (!service) return nullptr;
-  if (activations_.count() >= kMaxActivations) {
+  if (activations_.count() >= kMaxActivations) [[unlikely]] {
     error_to(asker, call, "org.freedesktop.DBus.Error.LimitsExceeded", "Too many services are starting");
     return nullptr;
   }
@@ -684,7 +684,7 @@ Bus::Activation* Bus::activate(StringView name, Connection& asker, const Message
   }
   a->deadline_us = now_us_ ? now_us_ + activation_timeout_us_ : 0;
   Activation* made = a.get();
-  if (!activations_.push_back(util::move(a))) {
+  if (!activations_.push_back(util::move(a))) [[unlikely]] {
     launcher_->forget(made->handle);
     error_to(asker, call, "org.freedesktop.DBus.Error.NoMemory", "Not enough memory");
     return nullptr;

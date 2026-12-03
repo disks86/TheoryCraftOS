@@ -1064,7 +1064,7 @@ bool WebBrowser::fetch(StringView address, Fetched* page, uint64_t limit, bool s
   browser::header_value(result.headers.view(), "Content-Type", &type);
   page->type.assign(type);
   page->status = result.status;
-  if (!page->body.append(result.body.view())) {
+  if (!page->body.append(result.body.view())) [[unlikely]] {
     page->error.assign(kNoMemory);
     return false;
   }
@@ -1108,7 +1108,7 @@ bool WebBrowser::fetch_post(StringView address, Fetched* page) {
   browser::header_value(result.headers.view(), "Content-Type", &result_type);
   page->type.assign(result_type);
   page->status = result.status;
-  if (!page->body.append(result.body.view())) {
+  if (!page->body.append(result.body.view())) [[unlikely]] {
     page->error.assign(kNoMemory);
     return false;
   }
@@ -1745,7 +1745,7 @@ bool WebBrowser::fetch_subresource(StringView address, uint64_t limit, ByteBuffe
       Fetched f(allocator());
       f.address.assign(address);
       if (!fetch(address, &f, kMaxFileBytes, true) || f.status >= 400) return false;
-      if (!got.append(f.body.view())) return false;
+      if (!got.append(f.body.view())) [[unlikely]] return false;
       break;
     }
   }

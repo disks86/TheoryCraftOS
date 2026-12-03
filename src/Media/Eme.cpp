@@ -37,14 +37,14 @@ bool ClearKeyStore::add_key(uint32_t session, const uint8_t kid[16], const uint8
     ++epoch_;
     return true;
   }
-  if (entries_.count() >= kMaxKeys) return false;
+  if (entries_.count() >= kMaxKeys) [[unlikely]] return false;
   Entry e;
   e.session = session;
   for (int k = 0; k < 16; ++k) {
     e.kid[k] = kid[k];
     e.key[k] = key[k];
   }
-  if (!entries_.push_back(e)) return false;
+  if (!entries_.push_back(e)) [[unlikely]] return false;
   ++epoch_;
   return true;
 }

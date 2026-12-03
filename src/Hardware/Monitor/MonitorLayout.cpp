@@ -49,7 +49,7 @@ bool MonitorLayout::add(uint32_t id, uint32_t width, uint32_t height) {
   slot.physical_width = width;
   slot.physical_height = height;
   slot.primary = slots_.count() == 0;
-  if (!slots_.push_back(slot)) return false;
+  if (!slots_.push_back(slot)) [[unlikely]] return false;
   pack_row();
   return true;
 }
@@ -347,10 +347,10 @@ bool MonitorLayout::place_adjacent(uint32_t id, int32_t x, int32_t y) {
 }
 
 bool MonitorLayout::assign(const MonitorSlot* slots, uint32_t count) {
-  if (count > kMaxMonitors) return false;
+  if (count > kMaxMonitors) [[unlikely]] return false;
   slots_.clear();
   for (uint32_t i = 0; i < count; ++i)
-    if (!slots_.push_back(slots[i])) return false;
+    if (!slots_.push_back(slots[i])) [[unlikely]] return false;
   return true;
 }
 

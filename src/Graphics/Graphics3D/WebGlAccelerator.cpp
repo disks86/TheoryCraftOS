@@ -204,7 +204,7 @@ bool WebGlAccelerator::write_level(uint32_t handle, uint32_t level, uint32_t lay
   bool ok = false;
   if (floats) {
     ArrayView<Vec4> scratch = allocate_view<Vec4>(allocator_, texels);
-    if (scratch.empty()) return false;
+    if (scratch.empty()) [[unlikely]] return false;
     ByteReader r(data);
     for (Vec4& v : scratch) {
       v.x = __builtin_bit_cast(float, r.le32());      // (the size was checked: every read is inside)
@@ -217,7 +217,7 @@ bool WebGlAccelerator::write_level(uint32_t handle, uint32_t level, uint32_t lay
     return ok;
   }
   ArrayView<uint32_t> scratch = allocate_view<uint32_t>(allocator_, texels);
-  if (scratch.empty()) return false;
+  if (scratch.empty()) [[unlikely]] return false;
   for (uint64_t i = 0; i < texels; ++i)   // 0xAARRGGBB
     scratch[i] = (uint32_t{data[i * 4 + 3]} << 24) | (uint32_t{data[i * 4]} << 16) | (uint32_t{data[i * 4 + 1]} << 8) | data[i * 4 + 2];
   ok = t->image->write_subresource(level, layer, scratch);
@@ -399,7 +399,7 @@ bool WebGlAccelerator::write_texture(uint32_t handle, ConstByteView rgba) {
   const uint64_t texels = uint64_t{t->width} * t->height;
   if (rgba.size() != texels * 4) return false;
   ArrayView<uint32_t> scratch = allocate_view<uint32_t>(allocator_, texels);
-  if (scratch.empty()) return false;
+  if (scratch.empty()) [[unlikely]] return false;
   for (uint64_t i = 0; i < texels; ++i)   // 0xAARRGGBB
     scratch[i] = (uint32_t{rgba[i * 4 + 3]} << 24) | (uint32_t{rgba[i * 4]} << 16) | (uint32_t{rgba[i * 4 + 1]} << 8) | rgba[i * 4 + 2];
   const bool ok = t->image->write_pixels(scratch);
@@ -415,7 +415,7 @@ bool WebGlAccelerator::write_texture_float(uint32_t handle, ConstByteView rgba32
   const uint64_t texels = uint64_t{t->width} * t->height;
   if (rgba32f.size() != texels * 16) return false;
   ArrayView<Vec4> scratch = allocate_view<Vec4>(allocator_, texels);
-  if (scratch.empty()) return false;
+  if (scratch.empty()) [[unlikely]] return false;
   ByteReader r(rgba32f);
   for (Vec4& v : scratch) {
     uint32_t c[4] = {0, 0, 0, 0};
@@ -574,7 +574,7 @@ IPipeline* WebGlAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
     d.depth_bias_units = bias_units;
   }
   IPipeline* made = device_.create_graphics_pipeline(d);
-  if (!made) return nullptr;
+  if (!made) [[unlikely]] return nullptr;
   Variant variant;
   variant.key = key;
   variant.key2 = key2;
@@ -583,7 +583,7 @@ IPipeline* WebGlAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
   variant.per_target = s.per_target;
   for (uint32_t i = 0; i < webgl::kAccelMaxColors; ++i) variant.targets[i] = s.targets[i];
   variant.pipeline = made;
-  if (!p.variants.push_back(variant)) {
+  if (!p.variants.push_back(variant)) [[unlikely]] {
     device_.destroy_pipeline(made);
     return nullptr;
   }
@@ -617,10 +617,10 @@ static bool same_targets(const RenderPassBegin& a, const RenderPassBegin& b) {
 // the device left running that may still read the buffer (ICommandBuffer::defer_completion).
 bool WebGlAccelerator::upload_batch(uint64_t used) {
   if (used == 0) return true;
-  if (!vertex_buffer_ || used > vertex_capacity_ || used > batch_vertices_.size()) return failed("a batch's vertices past the vertex buffer");
+  if (!vertex_buffer_ || used > vertex_capacity_ || used > batch_vertices_.size()) [[unlikely]] return failed("a batch's vertices past the vertex buffer");
   ByteView mapped = vertex_buffer_->map();
   ByteView region;
-  if (!mapped.try_subview(0, used, &region)) {
+  if (!mapped.try_subview(0, used, &region)) [[unlikely]] {
     vertex_buffer_->unmap();
     return failed("a vertex buffer the device would not map");
   }
@@ -699,7 +699,7 @@ SharedPointer<ShownPicture> WebGlAccelerator::show_target(uint32_t handle, const
   SharedPointer<ShownPicture> shown = into;
   if (!shown || &shown->device != &device_ || shown->width != t->width || shown->height != t->height || !shown->image->copies_from(*t->color)) {
     IImage* image = device_.create_image({{t->width, t->height}, Format::B8G8R8A8Unorm, kImageColorAttachment | kImageSampled});
-    if (!image) return SharedPointer<ShownPicture>();
+    if (!image) [[unlikely]] return SharedPointer<ShownPicture>();
     if (!image->copies_from(*t->color)) {
       device_.destroy_image(image);
       cannot_show_ = true;
@@ -736,8 +736,8 @@ bool WebGlAccelerator::flush_pending() {
   if (pending_) commands_->end_render_pass();
   pending_ = false;
   if (!upload_batch(used)) return false;
-  if (!commands_->end()) return failed("the device's command buffer refused the commands");
-  if (!device_.submit(commands_)) return failed("the device's submit failed");
+  if (!commands_->end()) [[unlikely]] return failed("the device's command buffer refused the commands");
+  if (!device_.submit(commands_)) [[unlikely]] return failed("the device's submit failed");
   return true;
 }
 
@@ -749,7 +749,7 @@ bool WebGlAccelerator::run_pass_on(const RenderPassBegin& pass, uint32_t width, 
     // images' own calls and the device's, which wait for it where they must)
     if (commands_) commands_->defer_completion(true);
   }
-  if (!commands_) return failed("no command buffer");
+  if (!commands_) [[unlikely]] return failed("no command buffer");
   // A draw that clears nothing joins the draws before it into the same images - one render pass. A pass into other images, a clear, or a pass without a
   // program ends that pass and follows it in the same command buffer, which is submitted when something else needs the device or after kMaxBatchedDraws
   // (flush_pending): a frame of many passes - shadow maps, the passes of a deferred renderer - is a few submits, not one a pass, each of which waited for
@@ -772,20 +772,20 @@ bool WebGlAccelerator::run_pass_on(const RenderPassBegin& pass, uint32_t width, 
   }
   if (program) {
     pipeline = pipeline_for(*program, *state, color_count);
-    if (!pipeline) return failed("the device refused the pipeline");
-    if (state->texture_count != program->textures) return failed("a texture count the program has not");
+    if (!pipeline) [[unlikely]] return failed("the device refused the pipeline");
+    if (state->texture_count != program->textures) [[unlikely]] return failed("a texture count the program has not");
     for (uint32_t i = 0; i < program->textures; ++i) {
       const Texture* tex = texture_at(state->textures[i]);
-      if (!tex) return failed("a texture that is not there");
+      if (!tex) [[unlikely]] return failed("a texture that is not there");
       // (an image the pass draws into is not also read by it)
-      if (tex->image == pass.depth || tex->image == pass.color) return failed("a texture the draw also renders into");
+      if (tex->image == pass.depth || tex->image == pass.color) [[unlikely]] return failed("a texture the draw also renders into");
       for (IImage* extra : pass.extra_colors)
-        if (extra && tex->image == extra) return failed("a texture the draw also renders into");
+        if (extra && tex->image == extra) [[unlikely]] return failed("a texture the draw also renders into");
     }
     if (state->instanced) {
       const uint32_t instanced = static_cast<uint32_t>(__builtin_popcount(state->instanced));
       const uint64_t instance_bytes = uint64_t{state->instances} * instanced * 16;
-      if (instance_bytes > vertices.size()) return failed("instances past the vertices");
+      if (instance_bytes > vertices.size()) [[unlikely]] return failed("instances past the vertices");
       per_vertex_bytes = vertices.size() - instance_bytes;
     }
     if (!vertex_source) {
@@ -801,15 +801,15 @@ bool WebGlAccelerator::run_pass_on(const RenderPassBegin& pass, uint32_t width, 
         uint64_t want = 1024 * 1024;
         while (want < vertices.size()) want *= 2;
         vertex_buffer_ = device_.create_buffer(want, kBufferVertex);
-        if (!vertex_buffer_) return failed("the device refused a vertex buffer");
+        if (!vertex_buffer_) [[unlikely]] return failed("the device refused a vertex buffer");
         vertex_capacity_ = want;
       }
     }
     // (kept until the batch is submitted: upload_batch)
     const uint64_t end = vertex_at + vertices.size();
-    if (batch_vertices_.size() < end && !batch_vertices_.put_zeros(end - batch_vertices_.size())) return failed("out of memory");
+    if (batch_vertices_.size() < end && !batch_vertices_.put_zeros(end - batch_vertices_.size())) [[unlikely]] return failed("out of memory");
     ByteView region;
-    if (!batch_vertices_.writable_view().try_subview(vertex_at, vertices.size(), &region)) return failed("a batch's vertices past their buffer");
+    if (!batch_vertices_.writable_view().try_subview(vertex_at, vertices.size(), &region)) [[unlikely]] return failed("a batch's vertices past their buffer");
     region.copy_from(vertices);
     vertex_used_ = end;
     vertex_source = vertex_buffer_;
@@ -893,26 +893,26 @@ bool WebGlAccelerator::clear(uint32_t handle, bool color, const float rgba[4], b
 }
 
 bool WebGlAccelerator::draw_checks(Program& p, const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) {
-  if (vertex_count == 0 || constants.size() > kMaxShaderConstantBytes || constants.size() % 16) return failed("no vertices, or constants of a size the device has not");
+  if (vertex_count == 0 || constants.size() > kMaxShaderConstantBytes || constants.size() % 16) [[unlikely]] return failed("no vertices, or constants of a size the device has not");
   const DeviceInfo& info = info_;
   // the vertex data: per vertex the attributes that are not per instance, then (AccelState::instanced) per instance the others
-  if (p.attributes > 16 || (state.instanced >> p.attributes)) return failed("attributes the device has not");
+  if (p.attributes > 16 || (state.instanced >> p.attributes)) [[unlikely]] return failed("attributes the device has not");
   const uint32_t instanced = static_cast<uint32_t>(__builtin_popcount(state.instanced));
-  if ((state.instanced || state.instances != 1) && (!(info.features & kFeatureInstancing) || info.limits.vertex_buffers < 2 || state.instances == 0)) return failed("instancing the device has not");
-  if (instanced && instanced == p.attributes) return failed("no per-vertex attribute");      // (a vertex has at least one attribute of its own)
+  if ((state.instanced || state.instances != 1) && (!(info.features & kFeatureInstancing) || info.limits.vertex_buffers < 2 || state.instances == 0)) [[unlikely]] return failed("instancing the device has not");
+  if (instanced && instanced == p.attributes) [[unlikely]] return failed("no per-vertex attribute");      // (a vertex has at least one attribute of its own)
   const uint64_t expected = uint64_t{vertex_count} * (p.attributes - instanced) * 16 + uint64_t{state.instances} * instanced * 16;
-  if (vertices.size() != expected) return failed("vertex data of the wrong size");
-  if (constants.size() > (info.limits.shader_constant_bytes > info.max_push_constant_bytes ? info.limits.shader_constant_bytes : info.max_push_constant_bytes)) return failed("more constants than the device takes");
-  if (state.topology > 5 || (state.topology && !(info.features & kFeatureLines))) return failed("a topology the device has not");
+  if (vertices.size() != expected) [[unlikely]] return failed("vertex data of the wrong size");
+  if (constants.size() > (info.limits.shader_constant_bytes > info.max_push_constant_bytes ? info.limits.shader_constant_bytes : info.max_push_constant_bytes)) [[unlikely]] return failed("more constants than the device takes");
+  if (state.topology > 5 || (state.topology && !(info.features & kFeatureLines))) [[unlikely]] return failed("a topology the device has not");
   // (patches go to the tessellation stages and only there, with as many vertices as the program was made for; adjacency only to a geometry stage that takes it)
-  if ((state.topology == 3) != (p.hs != nullptr) || (state.topology == 3 && (state.patch_vertices != p.patch_vertices || vertex_count % p.patch_vertices))) return failed("patches the program does not take");
+  if ((state.topology == 3) != (p.hs != nullptr) || (state.topology == 3 && (state.patch_vertices != p.patch_vertices || vertex_count % p.patch_vertices))) [[unlikely]] return failed("patches the program does not take");
   if (p.gs && !p.hs) {
     static constexpr uint8_t kTakes[6] = {2, 1, 0, 0xFF, 3, 4};   // (the GeometryPrimitive each topology makes)
-    if (kTakes[state.topology] != p.gs_input) return failed("primitives the geometry stage does not take");
+    if (kTakes[state.topology] != p.gs_input) [[unlikely]] return failed("primitives the geometry stage does not take");
   }
-  if ((state.topology == 4 || state.topology == 5) && !p.gs) return failed("adjacency without a geometry stage");
-  if (state.custom_blend && !(info.features & kFeatureBlendState)) return failed("blending the device has not");
-  if (state.clip_mask && !(info.features & kFeatureClipDistances)) return failed("clip distances the device has not");
+  if ((state.topology == 4 || state.topology == 5) && !p.gs) [[unlikely]] return failed("adjacency without a geometry stage");
+  if (state.custom_blend && !(info.features & kFeatureBlendState)) [[unlikely]] return failed("blending the device has not");
+  if (state.clip_mask && !(info.features & kFeatureClipDistances)) [[unlikely]] return failed("clip distances the device has not");
   return true;
 }
 
@@ -920,7 +920,7 @@ bool WebGlAccelerator::draw(uint32_t handle, uint32_t program, const webgl::Acce
   kernel::ScopedMutex guard(lock_);
   Target* t = target_at(handle);
   Program* p = program_at(program);
-  if (!t || !p) return failed("no such target or program");
+  if (!t || !p) [[unlikely]] return failed("no such target or program");
   if (!draw_checks(*p, state, vertices, vertex_count, constants)) return false;
   return run_pass(*t, false, Vec4(), false, 1.0f, p, &state, vertices, vertex_count, constants);
 }
@@ -931,12 +931,12 @@ IImage* WebGlAccelerator::blank_color(uint32_t w, uint32_t h) {
     if (b.width == w && b.height == h) return b.image;
   // (sampled too: stored upright, as the images it is drawn with - see VirglDevice's row order)
   IImage* image = device_.create_image({{w, h}, Format::B8G8R8A8Unorm, kImageColorAttachment | kImageSampled});
-  if (!image) return nullptr;
+  if (!image) [[unlikely]] return nullptr;
   if (blanks_.count() >= 8) {      // (a few sizes at once at most: the oldest goes)
     device_.destroy_image(blanks_[0].image);
     blanks_.remove_at(0);
   }
-  if (!blanks_.push_back(Blank{image, w, h})) {
+  if (!blanks_.push_back(Blank{image, w, h})) [[unlikely]] {
     device_.destroy_image(image);
     return nullptr;
   }
@@ -944,9 +944,9 @@ IImage* WebGlAccelerator::blank_color(uint32_t w, uint32_t h) {
 }
 
 bool WebGlAccelerator::images_pass(const webgl::AccelAttachments& a, RenderPassBegin* pass, uint32_t* width, uint32_t* height) {
-  if (a.color_count > kMaxColorTargets || a.color_count > webgl::kAccelMaxColors) return failed("more colour images than the device draws into");
+  if (a.color_count > kMaxColorTargets || a.color_count > webgl::kAccelMaxColors) [[unlikely]] return failed("more colour images than the device draws into");
   const DeviceInfo& info = info_;
-  if (a.color_count > 1 && (!(info.features & kFeatureMultipleTargets) || a.color_count > info.limits.color_targets)) return failed("more colour images than the device draws into");
+  if (a.color_count > 1 && (!(info.features & kFeatureMultipleTargets) || a.color_count > info.limits.color_targets)) [[unlikely]] return failed("more colour images than the device draws into");
   uint32_t w = 0, h = 0;
   const auto same_size = [&](const Texture& t) {
     if (w == 0) {
@@ -957,21 +957,21 @@ bool WebGlAccelerator::images_pass(const webgl::AccelAttachments& a, RenderPassB
   };
   for (uint32_t i = 0; i < a.color_count; ++i) {
     const Texture* t = texture_at(a.colors[i]);
-    if (!t || !t->renderable || t->format == webgl::AccelFormat::Depth || t->format == webgl::AccelFormat::DepthStencil || !same_size(*t)) return failed(t && t->renderable && !same_size(*t) ? "colour images of different sizes" : "a colour image the device cannot draw into");
+    if (!t || !t->renderable || t->format == webgl::AccelFormat::Depth || t->format == webgl::AccelFormat::DepthStencil || !same_size(*t)) [[unlikely]] return failed(t && t->renderable && !same_size(*t) ? "colour images of different sizes" : "a colour image the device cannot draw into");
     if (i == 0) pass->color = t->image;
     else pass->extra_colors[i - 1] = t->image;
   }
   if (a.depth) {
     const Texture* t = texture_at(a.depth);
-    if (!t || (t->format != webgl::AccelFormat::Depth && t->format != webgl::AccelFormat::DepthStencil) || !same_size(*t)) return failed("a depth image of another size, or not a depth image");
-    if (a.depth_layer >= (t->layers ? t->layers : 1u)) return failed("a layer the depth image has not");
+    if (!t || (t->format != webgl::AccelFormat::Depth && t->format != webgl::AccelFormat::DepthStencil) || !same_size(*t)) [[unlikely]] return failed("a depth image of another size, or not a depth image");
+    if (a.depth_layer >= (t->layers ? t->layers : 1u)) [[unlikely]] return failed("a layer the depth image has not");
     pass->depth = t->image;
     pass->first_layer[kMaxColorTargets] = a.depth_layer;      // (one layer of an array: create_image_layers)
     pass->layer_count[kMaxColorTargets] = 1;
   }
-  if (w == 0) return failed("no image to draw into");
+  if (w == 0) [[unlikely]] return failed("no image to draw into");
   if (!pass->color) pass->color = blank_color(w, h);
-  if (!pass->color) return failed("the device refused a blank colour image");
+  if (!pass->color) [[unlikely]] return failed("the device refused a blank colour image");
   *width = w;
   *height = h;
   return true;
@@ -998,7 +998,7 @@ bool WebGlAccelerator::draw_images(const webgl::AccelAttachments& a, uint32_t pr
   Program* p = program_at(program);
   RenderPassBegin pass;
   uint32_t w = 0, h = 0;
-  if (!p) return failed("no such program");
+  if (!p) [[unlikely]] return failed("no such program");
   if (!draw_checks(*p, state, vertices, vertex_count, constants) || !images_pass(a, &pass, &w, &h)) return false;
   pass.clear_color = false;
   pass.clear_depth = false;
@@ -1006,7 +1006,7 @@ bool WebGlAccelerator::draw_images(const webgl::AccelAttachments& a, uint32_t pr
   if (a.color_count == 0) {
     // A framebuffer with no colour image (a depth-only pass) writes no colour whatever the program outputs (GL 4.6 17.4.2), but the pass has the blank colour
     // image, which must never be written: the draw runs with every colour channel masked off, through the device's blend state.
-    if (!(info_.features & kFeatureBlendState)) return failed("a depth-only draw on a device without colour masks");
+    if (!(info_.features & kFeatureBlendState)) [[unlikely]] return failed("a depth-only draw on a device without colour masks");
     webgl::AccelState masked = state;
     if (!masked.custom_blend) {   // (the defaults' meaning in the custom fields: no blending, a depth test that passes when closer or equal)
       masked.custom_blend = true;
@@ -1099,7 +1099,7 @@ bool WebGlAccelerator::write_layer(uint32_t handle, uint32_t layer, ConstByteVie
   const uint64_t texels = uint64_t{t->width} * t->height;
   if (rgba.size() != texels * 4) return false;
   ArrayView<uint32_t> scratch = allocate_view<uint32_t>(allocator_, texels);
-  if (scratch.empty()) return false;
+  if (scratch.empty()) [[unlikely]] return false;
   for (uint64_t i = 0; i < texels; ++i)   // 0xAARRGGBB
     scratch[i] = (uint32_t{rgba[i * 4 + 3]} << 24) | (uint32_t{rgba[i * 4]} << 16) | (uint32_t{rgba[i * 4 + 1]} << 8) | rgba[i * 4 + 2];
   const bool ok = t->image->write_layer_pixels(layer, scratch);
@@ -1121,7 +1121,7 @@ bool WebGlAccelerator::write_image(uint32_t handle, uint32_t level, ConstByteVie
   bool ok = false;
   if (floats) {
     ArrayView<Vec4> scratch = allocate_view<Vec4>(allocator_, texels);
-    if (scratch.empty()) return false;
+    if (scratch.empty()) [[unlikely]] return false;
     ByteReader r(pixels);
     for (Vec4& v : scratch) {
       v.x = __builtin_bit_cast(float, r.le32());      // (the size was checked: every read is inside)
@@ -1134,7 +1134,7 @@ bool WebGlAccelerator::write_image(uint32_t handle, uint32_t level, ConstByteVie
     return ok;
   }
   ArrayView<uint32_t> scratch = allocate_view<uint32_t>(allocator_, texels);
-  if (scratch.empty()) return false;
+  if (scratch.empty()) [[unlikely]] return false;
   for (uint64_t i = 0; i < texels; ++i)   // 0xAARRGGBB
     scratch[i] = (uint32_t{pixels[i * 4 + 3]} << 24) | (uint32_t{pixels[i * 4]} << 16) | (uint32_t{pixels[i * 4 + 1]} << 8) | pixels[i * 4 + 2];
   ok = level == 0 ? t->image->write_pixels(scratch) : t->image->write_mip_pixels(level, scratch);
@@ -1154,7 +1154,7 @@ bool WebGlAccelerator::read_image(uint32_t handle, ByteView pixels) {
   if (pixels.size() != texels * (floats ? 16 : 4)) return false;
   if (floats) {
     ArrayView<Vec4> scratch = allocate_view<Vec4>(allocator_, texels);
-    if (scratch.empty()) return false;
+    if (scratch.empty()) [[unlikely]] return false;
     const bool ok = t->image->read_pixels_float(scratch);
     if (ok) {
       ByteWriter w(pixels);
@@ -1169,7 +1169,7 @@ bool WebGlAccelerator::read_image(uint32_t handle, ByteView pixels) {
     return ok;
   }
   ArrayView<uint32_t> scratch = allocate_view<uint32_t>(allocator_, texels);
-  if (scratch.empty()) return false;
+  if (scratch.empty()) [[unlikely]] return false;
   const bool ok = t->image->read_pixels(scratch);
   if (ok) {
     for (uint64_t i = 0; i < texels; ++i) {
@@ -1238,7 +1238,7 @@ bool WebGlAccelerator::write_color(uint32_t handle, ConstByteView rgba) {
   const uint64_t pixels = uint64_t{t->width} * t->height;
   if (rgba.size() != pixels * 4) return false;
   ArrayView<uint32_t> scratch = allocate_view<uint32_t>(allocator_, pixels);
-  if (scratch.empty()) return false;
+  if (scratch.empty()) [[unlikely]] return false;
   for (uint64_t i = 0; i < pixels; ++i)
     scratch[i] = (uint32_t{rgba[i * 4 + 3]} << 24) | (uint32_t{rgba[i * 4]} << 16) | (uint32_t{rgba[i * 4 + 1]} << 8) | rgba[i * 4 + 2];
   const bool ok = t->color->write_pixels(scratch);
@@ -1254,7 +1254,7 @@ bool WebGlAccelerator::read_color(uint32_t handle, ByteView rgba) {
   const uint64_t pixels = uint64_t{t->width} * t->height;
   if (rgba.size() != pixels * 4) return false;
   ArrayView<uint32_t> scratch = allocate_view<uint32_t>(allocator_, pixels);
-  if (scratch.empty()) return false;
+  if (scratch.empty()) [[unlikely]] return false;
   bool ok = t->color->read_pixels(scratch);
   if (ok) {
     for (uint64_t i = 0; i < pixels; ++i) {

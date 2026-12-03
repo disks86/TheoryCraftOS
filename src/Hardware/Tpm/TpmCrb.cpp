@@ -49,7 +49,7 @@ bool TpmCrb::request_locality() {
 }
 
 bool TpmCrb::transmit(ConstByteView command, ByteBuffer* response) {
-  if (command.size() < 10 || command.size() > kMaxResponse) return false;
+  if (command.size() < 10 || command.size() > kMaxResponse) [[unlikely]] return false;
   if (registers_.read32(kCtrlSts) & kStsFatal) return false;
   if (!request_locality()) return false;
   const uint32_t cmd_size = registers_.read32(kCmdSize), rsp_size = registers_.read32(kRspSize);

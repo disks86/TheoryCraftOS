@@ -24,11 +24,11 @@ namespace database::postgres {
 DbStatus PostgresDriver::connect(const ConnectionOptions& options, IDatabaseTransport& transport, UniquePointer<IConnection>* connection, DbError* error) {
   DbError local(allocator_);
   DbError* e = error ? error : &local;
-  if (options.host.empty()) {
+  if (options.host.empty()) [[unlikely]] {
     e->set(DbStatus::InvalidArgument, "no host to connect to");
     return DbStatus::InvalidArgument;
   }
-  if (options.user.empty()) {
+  if (options.user.empty()) [[unlikely]] {
     e->set(DbStatus::InvalidArgument, "PostgreSQL needs a user name");
     return DbStatus::InvalidArgument;
   }

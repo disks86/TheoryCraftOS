@@ -228,8 +228,8 @@ class FormulaParser {
   Value parse_all() {
     Value v = expression();
     blanks();
-    if (pos_ < src_.size() || syntax_) return error(ErrorKind::Syntax);
-    if (v.kind == ValueKind::Range) return error(ErrorKind::Value);
+    if (pos_ < src_.size() || syntax_) [[unlikely]] return error(ErrorKind::Syntax);
+    if (v.kind == ValueKind::Range) [[unlikely]] return error(ErrorKind::Value);
     return v;
   }
 
@@ -295,7 +295,7 @@ class FormulaParser {
   }
 
   Value expression() {
-    if (++depth_ > kMaxDepth) {
+    if (++depth_ > kMaxDepth) [[unlikely]] {
       syntax_ = true;
       --depth_;
       return error(ErrorKind::Syntax);
@@ -326,7 +326,7 @@ class FormulaParser {
     if (skip_) return number(0);
     if (l.kind == ValueKind::Error) return copy(l);
     if (r.kind == ValueKind::Error) return copy(r);
-    if (l.kind == ValueKind::Range || r.kind == ValueKind::Range) return error(ErrorKind::Value);
+    if (l.kind == ValueKind::Range || r.kind == ValueKind::Range) [[unlikely]] return error(ErrorKind::Value);
     int order;
     if (l.kind == ValueKind::Text && r.kind == ValueKind::Text) {
       order = 0;
@@ -380,7 +380,7 @@ class FormulaParser {
     double a, b;
     ErrorKind e = as_number(l, &a);
     if (e == ErrorKind::None) e = as_number(r, &b);
-    if (e != ErrorKind::None) return error(e);
+    if (e != ErrorKind::None) [[unlikely]] return error(e);
     switch (op) {
       case '+': return number(a + b);
       case '-': return number(a - b);
@@ -393,7 +393,7 @@ class FormulaParser {
   Value raise(double a, double b) {
     const bool integer = b == floor_of(b) && b >= -1000 && b <= 1000;
     if (integer) {   // by repeated squaring: exact for the usual cases, and defined for a negative base
-      if (a == 0 && b < 0) return error(ErrorKind::DivideByZero);
+      if (a == 0 && b < 0) [[unlikely]] return error(ErrorKind::DivideByZero);
       uint32_t k = static_cast<uint32_t>(b < 0 ? -b : b);
       double result = 1, base = a;
       while (k) {
@@ -403,7 +403,7 @@ class FormulaParser {
       }
       return number(b < 0 ? 1.0 / result : result);
     }
-    if (a < 0) return error(ErrorKind::Number);
+    if (a < 0) [[unlikely]] return error(ErrorKind::Number);
     if (a == 0) return number(b > 0 ? 0 : 1);
     return number(fmath::pow(a, b));
   }
@@ -446,7 +446,7 @@ class FormulaParser {
     const char c = peek();
     if (c == '-' || c == '+') {
       ++pos_;
-      if (++depth_ > kMaxDepth) {
+      if (++depth_ > kMaxDepth) [[unlikely]] {
         syntax_ = true;
         --depth_;
         return error(ErrorKind::Syntax);
@@ -485,7 +485,7 @@ class FormulaParser {
 
   Value primary() {
     const char c = peek();
-    if (c == '\0') {
+    if (c == '\0') [[unlikely]] {
       syntax_ = true;
       return error(ErrorKind::Syntax);
     }
@@ -499,7 +499,7 @@ class FormulaParser {
       ++pos_;
       String s(a_);
       for (;;) {
-        if (pos_ >= src_.size()) {
+        if (pos_ >= src_.size()) [[unlikely]] {
           syntax_ = true;
           return error(ErrorKind::Syntax);
         }
@@ -528,14 +528,14 @@ class FormulaParser {
         }
       }
       double d;
-      if (!Sheet::parse_number(src_.substr(pos_, i - pos_), &d)) {
+      if (!Sheet::parse_number(src_.substr(pos_, i - pos_), &d)) [[unlikely]] {
         syntax_ = true;
         return error(ErrorKind::Syntax);
       }
       pos_ = i;
       return number(d);
     }
-    if (is_letter(c) || c == '$' || c == '_') {
+    if (is_letter(c) || c == '$' || c == '_') [[unlikely]] {
       const uint64_t start = pos_;
       uint64_t i = pos_;
       while (i < src_.size() && (is_letter(src_[i]) || is_digit(src_[i]) || src_[i] == '$' || src_[i] == '_' || src_[i] == '.')) ++i;
@@ -552,11 +552,11 @@ class FormulaParser {
           blanks();
           uint32_t c2, r2;
           bool ok = false;
-          if (!reference_at(&c2, &r2, &ok)) {
+          if (!reference_at(&c2, &r2, &ok)) [[unlikely]] {
             syntax_ = true;
             return error(ErrorKind::Syntax);
           }
-          if (!ok) return error(ErrorKind::Reference);
+          if (!ok) [[unlikely]] return error(ErrorKind::Reference);
           Value range(a_);
           range.kind = ValueKind::Range;
           range.c0 = column < c2 ? column : c2;
@@ -570,10 +570,10 @@ class FormulaParser {
       pos_ = i;
       if (equal_text(word, "TRUE")) return number(1);
       if (equal_text(word, "FALSE")) return number(0);
-      if (word.size() >= 2 && word[0] == '#') return error(ErrorKind::Syntax);
+      if (word.size() >= 2 && word[0] == '#') [[unlikely]] return error(ErrorKind::Syntax);
       return error(ErrorKind::Name);
     }
-    if (c == '#') {   // an error typed or copied into a formula
+    if (c == '#') [[unlikely]] {   // an error typed or copied into a formula
       pos_ = src_.size();
       return error(ErrorKind::Reference);
     }
@@ -634,7 +634,7 @@ class FormulaParser {
     if (skip_) return number(0);
     double d;
     const ErrorKind e = as_number(arg, &d);
-    if (e != ErrorKind::None) return error(e);
+    if (e != ErrorKind::None) [[unlikely]] return error(e);
     if (equal_text(name, "ABS")) return number(d < 0 ? -d : d);
     if (equal_text(name, "INT")) return number(floor_of(d));
     if (equal_text(name, "SQRT")) return d < 0 ? error(ErrorKind::Number) : number(fmath::sqrt(d));
@@ -642,7 +642,7 @@ class FormulaParser {
   }
 
   Value function(StringView name) {
-    if (++depth_ > kMaxDepth) {
+    if (++depth_ > kMaxDepth) [[unlikely]] {
       syntax_ = true;
       --depth_;
       return error(ErrorKind::Syntax);
@@ -662,9 +662,9 @@ class FormulaParser {
           fold_argument(&totals, v);
         } while (eat(','));
       }
-      if (!close()) return error(ErrorKind::Syntax);
+      if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
       if (skip_) return number(0);
-      if (totals.error != ErrorKind::None) return error(totals.error);
+      if (totals.error != ErrorKind::None) [[unlikely]] return error(totals.error);
       if (equal_text(name, "SUM")) return number(totals.sum);
       if (equal_text(name, "COUNT")) return number(totals.count);
       if (equal_text(name, "AVERAGE")) return totals.count ? number(totals.sum / totals.count) : error(ErrorKind::DivideByZero);
@@ -682,7 +682,7 @@ class FormulaParser {
       }
       const bool outer_skip = skip_;
       Value chosen = empty();
-      if (!eat(',')) { syntax_ = true; return error(ErrorKind::Syntax); }
+      if (!eat(',')) [[unlikely]] { syntax_ = true; return error(ErrorKind::Syntax); }
       skip_ = outer_skip || e != ErrorKind::None || truth == 0;
       Value yes = argument();
       skip_ = outer_skip;
@@ -694,24 +694,24 @@ class FormulaParser {
         no = argument();
         skip_ = outer_skip;
       }
-      if (!close()) return error(ErrorKind::Syntax);
+      if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
       if (skip_) return number(0);
-      if (e != ErrorKind::None) return error(e);
+      if (e != ErrorKind::None) [[unlikely]] return error(e);
       if (truth != 0) return yes.kind == ValueKind::Range ? error(ErrorKind::Value) : copy(yes);
       if (!has_else) return number(0);   // (FALSE)
       return no.kind == ValueKind::Range ? error(ErrorKind::Value) : copy(no);
     }
     if (equal_text(name, "ABS") || equal_text(name, "INT") || equal_text(name, "SQRT") || equal_text(name, "NOT")) {
       Value arg = argument();
-      if (!close()) return error(ErrorKind::Syntax);
+      if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
       return one_number_function(name, arg);
     }
     if (equal_text(name, "LEN")) {
       Value arg = argument();
-      if (!close()) return error(ErrorKind::Syntax);
+      if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
       if (skip_) return number(0);
       if (arg.kind == ValueKind::Error) return copy(arg);
-      if (arg.kind == ValueKind::Range) return error(ErrorKind::Value);
+      if (arg.kind == ValueKind::Range) [[unlikely]] return error(ErrorKind::Value);
       String s(a_);
       as_text(arg, &s);
       return number(static_cast<double>(s.size()));
@@ -721,15 +721,15 @@ class FormulaParser {
       Value y = empty();
       if (eat(',')) y = argument();
       else syntax_ = true;
-      if (!close()) return error(ErrorKind::Syntax);
+      if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
       if (skip_) return number(0);
       double a, b;
       ErrorKind e = as_number(x, &a);
       if (e == ErrorKind::None) e = as_number(y, &b);
-      if (e != ErrorKind::None) return error(e);
+      if (e != ErrorKind::None) [[unlikely]] return error(e);
       if (equal_text(name, "POWER")) return raise(a, b);
       if (equal_text(name, "MOD")) {
-        if (b == 0) return error(ErrorKind::DivideByZero);
+        if (b == 0) [[unlikely]] return error(ErrorKind::DivideByZero);
         return number(a - b * floor_of(a / b));
       }
       int32_t digits = static_cast<int32_t>(b < -15 ? -15 : b > 15 ? 15 : floor_of(b));
@@ -758,7 +758,7 @@ class FormulaParser {
           }
         } while (eat(','));
       }
-      if (!close()) return error(ErrorKind::Syntax);
+      if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
       if (skip_) return number(0);
       return e != ErrorKind::None ? error(e) : number(result ? 1 : 0);
     }
@@ -768,7 +768,7 @@ class FormulaParser {
         argument();
       } while (eat(','));
     }
-    if (!close()) return error(ErrorKind::Syntax);
+    if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
     return error(ErrorKind::Name);
   }
 
@@ -807,7 +807,7 @@ Sheet::Cell* Sheet::make_cell(uint32_t column, uint32_t row) {
   Cell*& slot = cells_[row * kColumns + column];
   if (!slot) {
     void* memory = allocator_.allocate(sizeof(Cell));
-    if (!memory) return nullptr;
+    if (!memory) [[unlikely]] return nullptr;
     slot = new (memory) Cell(allocator_);
   }
   return slot;
@@ -826,7 +826,7 @@ bool Sheet::set_text(uint32_t column, uint32_t row, StringView typed) {
     for (uint64_t i = 0; i < typed.size() && same; ++i) same = c->typed[i] == typed[i];
     if (same) return true;
   }
-  if (!c->typed.assign(typed)) return false;
+  if (!c->typed.assign(typed)) [[unlikely]] return false;
   changed();
   return true;
 }
@@ -1054,7 +1054,7 @@ bool Sheet::save_csv(String* out) const {
   used_extent(&columns, &rows);
   for (uint32_t r = 0; r < rows; ++r) {
     for (uint32_t c = 0; c < columns; ++c) {
-      if (c > 0 && !out->push_back(',')) return false;
+      if (c > 0 && !out->push_back(',')) [[unlikely]] return false;
       const StringView v = text(c, r);
       bool quote = false;
       for (uint64_t i = 0; i < v.size(); ++i) {
@@ -1063,17 +1063,17 @@ bool Sheet::save_csv(String* out) const {
       }
       if (!v.empty() && (v[0] == ' ' || v[v.size() - 1] == ' ')) quote = true;
       if (!quote) {
-        if (!out->append(v)) return false;
+        if (!out->append(v)) [[unlikely]] return false;
         continue;
       }
-      if (!out->push_back('"')) return false;
+      if (!out->push_back('"')) [[unlikely]] return false;
       for (uint64_t i = 0; i < v.size(); ++i) {
-        if (v[i] == '"' && !out->push_back('"')) return false;
-        if (!out->push_back(v[i])) return false;
+        if (v[i] == '"' && !out->push_back('"')) [[unlikely]] return false;
+        if (!out->push_back(v[i])) [[unlikely]] return false;
       }
-      if (!out->push_back('"')) return false;
+      if (!out->push_back('"')) [[unlikely]] return false;
     }
-    if (!out->push_back('\n')) return false;
+    if (!out->push_back('\n')) [[unlikely]] return false;
   }
   return true;
 }
@@ -1099,7 +1099,7 @@ bool Sheet::shift_references(StringView f, int32_t dc, int32_t dr, String* out) 
         }
         ++j;
       }
-      if (!out->append(f.substr(i, j - i))) return false;
+      if (!out->append(f.substr(i, j - i))) [[unlikely]] return false;
       i = j;
       continue;
     }
@@ -1116,22 +1116,22 @@ bool Sheet::shift_references(StringView f, int32_t dc, int32_t dr, String* out) 
         const int64_t nc = column_fixed ? static_cast<int64_t>(c) : static_cast<int64_t>(c) + dc;
         const int64_t nr = row_fixed ? static_cast<int64_t>(r) : static_cast<int64_t>(r) + dr;
         if (nc < 0 || nc >= static_cast<int64_t>(kColumns) || nr < 0 || nr >= static_cast<int64_t>(kRows)) {
-          if (!out->append("#REF!")) return false;
+          if (!out->append("#REF!")) [[unlikely]] return false;
         } else {
-          if (column_fixed && !out->push_back('$')) return false;
-          if (nc >= 26 && !out->push_back(static_cast<char>('A' + nc / 26 - 1))) return false;
-          if (!out->push_back(static_cast<char>('A' + nc % 26))) return false;
-          if (row_fixed && !out->push_back('$')) return false;
-          if (!out->append_uint(static_cast<uint64_t>(nr + 1))) return false;
+          if (column_fixed && !out->push_back('$')) [[unlikely]] return false;
+          if (nc >= 26 && !out->push_back(static_cast<char>('A' + nc / 26 - 1))) [[unlikely]] return false;
+          if (!out->push_back(static_cast<char>('A' + nc % 26))) [[unlikely]] return false;
+          if (row_fixed && !out->push_back('$')) [[unlikely]] return false;
+          if (!out->append_uint(static_cast<uint64_t>(nr + 1))) [[unlikely]] return false;
         }
         i = j;
         continue;
       }
-      if (!out->append(word)) return false;
+      if (!out->append(word)) [[unlikely]] return false;
       i = j;
       continue;
     }
-    if (!out->push_back(ch)) return false;
+    if (!out->push_back(ch)) [[unlikely]] return false;
     ++i;
   }
   return true;

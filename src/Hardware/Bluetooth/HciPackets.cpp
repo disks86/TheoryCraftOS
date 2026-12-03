@@ -22,7 +22,7 @@ namespace hardware {
 namespace hci {
 
 bool build_command(uint16_t opcode, ConstByteView params, ByteWriter& out) {
-  if (params.size() > kMaxCommandParams) return false;
+  if (params.size() > kMaxCommandParams) [[unlikely]] return false;
   out.le16(opcode);
   out.u8(static_cast<uint8_t>(params.size()));
   out.bytes(params);
@@ -34,7 +34,7 @@ bool parse_event(ConstByteView packet, Event* out) {
   const uint8_t code = in.u8();
   const uint8_t length = in.u8();
   const ConstByteView params = in.take(length);
-  if (!in.ok()) return false;
+  if (!in.ok()) [[unlikely]] return false;
   out->code = code;
   out->params = params;
   return true;
@@ -71,7 +71,7 @@ bool parse_acl(ConstByteView packet, AclPacket* out) {
   const uint16_t first = in.le16();
   const uint16_t length = in.le16();
   const ConstByteView data = in.take(length);
-  if (!in.ok()) return false;
+  if (!in.ok()) [[unlikely]] return false;
   out->handle = first & 0x0FFF;
   out->boundary = (first >> 12) & 3;
   out->broadcast = (first >> 14) & 3;
@@ -123,14 +123,14 @@ int parse_inquiry_results(const Event& event, ArrayView<InquiryResult> out) {
     r.clock_offset = in.le16();
     r.rssi = static_cast<int8_t>(in.u8());
     r.eir = in.take(in.remaining() < 240 ? in.remaining() : 240);
-    if (!in.ok()) return -1;
+    if (!in.ok()) [[unlikely]] return -1;
     out[0] = r;
     return 1;
   }
   const bool with_rssi = event.code == kEvInquiryResultWithRssi;
   if (!with_rssi && event.code != kEvInquiryResult) return -1;
   const uint32_t count = in.u8();
-  if (!in.ok() || in.remaining() < uint64_t{count} * 14) return -1;
+  if (!in.ok() || in.remaining() < uint64_t{count} * 14) [[unlikely]] return -1;
   const ConstByteView block = in.take(uint64_t{count} * 14);
   // address[n*6], page scan repetition mode[n], then reserved: two bytes each for the plain format, one for the one with a signal strength, class of device[n*3], clock offset[n*2], rssi[n]
   const uint32_t cod_at = count * (with_rssi ? 8u : 9u), clock_at = cod_at + count * 3, rssi_at = clock_at + count * 2;
@@ -152,7 +152,7 @@ int parse_advertising_reports(const Event& event, ArrayView<AdvertisingReport> o
   ByteReader in(event.params);
   if (in.u8() != kLeAdvertisingReport) return -1;
   const uint8_t count = in.u8();
-  if (!in.ok()) return -1;
+  if (!in.ok()) [[unlikely]] return -1;
   int stored = 0;
   for (uint32_t i = 0; i < count; ++i) {
     AdvertisingReport r;
@@ -163,7 +163,7 @@ int parse_advertising_reports(const Event& event, ArrayView<AdvertisingReport> o
     if (length > 31) return -1;
     r.data = in.take(length);
     r.rssi = static_cast<int8_t>(in.u8());
-    if (!in.ok()) return -1;
+    if (!in.ok()) [[unlikely]] return -1;
     if (static_cast<uint64_t>(stored) < out.size()) out[stored++] = r;
   }
   return stored;

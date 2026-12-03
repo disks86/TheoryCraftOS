@@ -40,7 +40,7 @@ bool decode_tga(ConstByteView data, Image* out) {
   if (map_type == 1) {
     const uint32_t entry_bytes = (map_entry_bits + 7) / 8;
     if (map_entry_bits != 15 && map_entry_bits != 16 && map_entry_bits != 24 && map_entry_bits != 32) return false;
-    if (at + uint64_t{map_length} * entry_bytes > data.size()) return false;
+    if (at + uint64_t{map_length} * entry_bytes > data.size()) [[unlikely]] return false;
     for (uint32_t i = 0; i < map_length; ++i) {
       const uint8_t* p = data.data() + at + uint64_t{i} * entry_bytes;
       uint32_t c;
@@ -60,7 +60,7 @@ bool decode_tga(ConstByteView data, Image* out) {
   if ((mapped && bits != 8) || (grey && bits != 8 && bits != 16) || (!mapped && !grey && bits != 15 && bits != 16 && bits != 24 && bits != 32)) return false;
   if (type != 1 && type != 2 && type != 3 && type != 9 && type != 10 && type != 11) return false;
   const uint32_t pixel_bytes = (bits + 7) / 8;
-  if (!out->create(width, height, 1)) return false;
+  if (!out->create(width, height, 1)) [[unlikely]] return false;
   ArrayView<uint32_t> pixels = out->frame(0);
   bool has_alpha = false;
   auto convert = [&](const uint8_t* p) -> uint32_t {

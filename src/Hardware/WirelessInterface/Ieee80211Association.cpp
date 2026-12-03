@@ -35,19 +35,19 @@ WifiResult Ieee80211Association::start(const WifiNetwork& network, ConstByteView
   association_id_ = 0;
   rsn_ie_length_ = 0;
   secure_ = false;
-  if (network.ssid[0] == 0) return WifiResult::InvalidArgument;
+  if (network.ssid[0] == 0) [[unlikely]] return WifiResult::InvalidArgument;
   network_ = network;
   for (uint32_t i = 0; i < 6; ++i) our_address_[i] = our_address[i];
   uint32_t ssid_length = 0;
   while (ssid_length < kMaxSsidLength && network.ssid[ssid_length]) ++ssid_length;
-  if (network.security == WifiSecurity::Enterprise || network.security == WifiSecurity::Wpa3 || network.security == WifiSecurity::Wep || network.security == WifiSecurity::Wpa) return WifiResult::Unsupported;
+  if (network.security == WifiSecurity::Enterprise || network.security == WifiSecurity::Wpa3 || network.security == WifiSecurity::Wep || network.security == WifiSecurity::Wpa) [[unlikely]] return WifiResult::Unsupported;
   if (network.security == WifiSecurity::Wpa2) {
     secure_ = true;
     uint8_t pmk[wpa2::kPmkBytes];
-    if (!wpa2::derive_pmk(passphrase, ConstByteView(reinterpret_cast<const uint8_t*>(network.ssid), ssid_length), pmk)) return WifiResult::BadPassphrase;
+    if (!wpa2::derive_pmk(passphrase, ConstByteView(reinterpret_cast<const uint8_t*>(network.ssid), ssid_length), pmk)) [[unlikely]] return WifiResult::BadPassphrase;
     const char* why = nullptr;
     rsn_ie_length_ = negotiate_rsn(ap_rsn_element, ByteView(rsn_ie_, sizeof rsn_ie_), &why);
-    if (rsn_ie_length_ == 0) {
+    if (rsn_ie_length_ == 0) [[unlikely]] {
       failure_ = why ? why : "no usable RSN element";
       return WifiResult::Unsupported;
     }
@@ -61,7 +61,7 @@ WifiResult Ieee80211Association::start(const WifiNetwork& network, ConstByteView
 }
 
 bool Ieee80211Association::set_extra_elements(ConstByteView elements) {
-  if (elements.size() > kMaxExtraElements) {
+  if (elements.size() > kMaxExtraElements) [[unlikely]] {
     extra_length_ = 0;
     return false;
   }
@@ -110,10 +110,10 @@ void Ieee80211Association::on_frame(ConstByteView frame) {
     }
     if (m.subtype == kSubtypeAuthentication && state_ == State::Authenticating) {
       if (m.algorithm != 0 || m.sequence != 2) return;
-      if (m.status != kStatusSuccess) return fail("the access point refused authentication");
+      if (m.status != kStatusSuccess) [[unlikely]] return fail("the access point refused authentication");
       begin_association();
     } else if (m.subtype == kSubtypeAssocResponse && state_ == State::Associating) {
-      if (m.status != kStatusSuccess) return fail("the access point refused the association");
+      if (m.status != kStatusSuccess) [[unlikely]] return fail("the access point refused the association");
       association_id_ = m.association_id;
       if (secure_) begin_handshake_wait();
       else {
@@ -142,8 +142,8 @@ void Ieee80211Association::on_eapol(ConstByteView eapol) {
     if (n) link_.transmit(ConstByteView(data, n));
   }
   // the keys go in after message 4 is out (it is not encrypted)
-  if (result.install_ptk && !link_.install_pairwise_key(supplicant_.tk())) return fail("the radio would not take the pairwise key");
-  if (result.install_gtk && !link_.install_group_key(supplicant_.gtk())) return fail("the radio would not take the group key");
+  if (result.install_ptk && !link_.install_pairwise_key(supplicant_.tk())) [[unlikely]] return fail("the radio would not take the pairwise key");
+  if (result.install_gtk && !link_.install_group_key(supplicant_.gtk())) [[unlikely]] return fail("the radio would not take the group key");
   if (result.handshake_complete) {
     state_ = State::Connected;
     link_.port_opened(association_id_);
@@ -156,7 +156,7 @@ void Ieee80211Association::poll() {
     case State::Authenticating:
     case State::Associating:
       if (now - step_started_ms_ < kStepTimeoutMs) return;
-      if (attempts_ >= kStepAttempts) return fail(state_ == State::Authenticating ? "the access point did not answer the authentication" : "the access point did not answer the association request");
+      if (attempts_ >= kStepAttempts) [[unlikely]] return fail(state_ == State::Authenticating ? "the access point did not answer the authentication" : "the access point did not answer the association request");
       send_step();
       break;
     case State::Handshaking:

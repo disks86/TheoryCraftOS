@@ -74,7 +74,7 @@ class FixedString {
   }
 
   bool assign(StringView text) {
-    if (text.size() > kCapacity) return false;
+    if (text.size() > kCapacity) [[unlikely]] return false;
     // `text` may point into this string, so move rather than copy.
     if (text.size()) __builtin_memmove(buffer_, text.data(), text.size());
     set_size(text.size());
@@ -82,7 +82,7 @@ class FixedString {
   }
   bool append(StringView text) {
     const uint64_t length = size();
-    if (text.size() > kCapacity - length) return false;
+    if (text.size() > kCapacity - length) [[unlikely]] return false;
     __builtin_memmove(buffer_ + length, text.data(), text.size());
     set_size(length + text.size());
     return true;
@@ -103,7 +103,7 @@ class FixedString {
   bool append_int(int64_t value) {
     if (value >= 0) return append_uint(static_cast<uint64_t>(value));
     FixedString<N> backup = *this;
-    if (!push_back('-') || !append_uint(0 - static_cast<uint64_t>(value))) {
+    if (!push_back('-') || !append_uint(0 - static_cast<uint64_t>(value))) [[unlikely]] {
       *this = backup;
       return false;
     }

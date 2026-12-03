@@ -28,7 +28,7 @@ bool replay_words(ConstByteView physical, uint64_t limit, uint32_t block, uint8_
   for (uint32_t i = 0; i < 4; ++i) {
     if (word_enable & (1u << i)) continue;
     const uint64_t log = uint64_t{block} * 8 + i * 2;
-    if (*phy + 2 > limit || log + 2 > logical.size()) return false;
+    if (*phy + 2 > limit || log + 2 > logical.size()) [[unlikely]] return false;
     logical[log] = physical[*phy];
     logical[log + 1] = physical[*phy + 1];
     *phy += 2;
@@ -40,7 +40,7 @@ bool replay_words(ConstByteView physical, uint64_t limit, uint32_t block, uint8_
 
 bool rtw88_efuse_logical_map(ConstByteView physical, uint32_t protect_size, ByteView logical) {
   logical.fill(0xFF);
-  if (protect_size > physical.size()) return false;
+  if (protect_size > physical.size()) [[unlikely]] return false;
   const uint64_t limit = physical.size() - protect_size;
   uint64_t phy = 0;
   while (phy < limit) {
@@ -52,7 +52,7 @@ bool rtw88_efuse_logical_map(ConstByteView physical, uint32_t protect_size, Byte
     uint8_t word_enable;
     if ((hdr1 & 0x1F) == 0x0F) {
       if (hdr2 == 0xFF) break;
-      if (phy + 2 > limit) return false;
+      if (phy + 2 > limit) [[unlikely]] return false;
       block = static_cast<uint32_t>((hdr2 & 0xF0) >> 1 | (hdr1 >> 5 & 0x07));
       word_enable = hdr2 & 0x0F;
       phy += 2;
@@ -68,7 +68,7 @@ bool rtw88_efuse_logical_map(ConstByteView physical, uint32_t protect_size, Byte
 
 bool rtw89_efuse_logical_map(ConstByteView physical, uint32_t protect_size, ByteView logical) {
   logical.fill(0xFF);
-  if (protect_size > physical.size()) return false;
+  if (protect_size > physical.size()) [[unlikely]] return false;
   const uint64_t limit = physical.size() - protect_size;
   uint64_t phy = 0;
   while (phy + 1 < limit) {
@@ -84,7 +84,7 @@ bool rtw89_efuse_logical_map(ConstByteView physical, uint32_t protect_size, Byte
 
 bool rtw_efuse_mac_address(ConstByteView logical, uint32_t offset, MacAddress* out) {
   ConstByteView bytes;
-  if (!logical.try_subview(offset, 6, &bytes)) return false;
+  if (!logical.try_subview(offset, 6, &bytes)) [[unlikely]] return false;
   bool all_ff = true, all_zero = true;
   for (uint32_t i = 0; i < 6; ++i) {
     out->bytes[i] = bytes[i];
@@ -98,7 +98,7 @@ bool rtw88_read_physical_efuse(INicRegisters& registers, ByteView physical) {
   constexpr uint32_t kFlag = 1u << 31, kAddressMask = 0x3FF, kAddressShift = 8;
   constexpr uint32_t kBankSelect = 3u << 8;            // BIT_MASK_EFUSE_BANK_SEL in REG_LDO_EFUSE_CTRL: bank 0 is the Wi-Fi bank
   constexpr uint8_t kLdo25Enable = 1u << 7;            // BIT_LDO25_EN in REG_LDO_EFUSE_CTRL + 3
-  if (physical.size() > kAddressMask + 1) return false;
+  if (physical.size() > kAddressMask + 1) [[unlikely]] return false;
   registers.write8(kRtwRegEfuseAccess, kRtwEfuseAccessOn);     // rtw_chip_efuse_grant_on
   registers.write32(kRtwRegLdoEfuseCtrl, registers.read32(kRtwRegLdoEfuseCtrl) & ~kBankSelect);
   registers.write8(kRtwRegLdoEfuseCtrl + 3, static_cast<uint8_t>(registers.read8(kRtwRegLdoEfuseCtrl + 3) & ~kLdo25Enable));   // cfg_ldo25(false)

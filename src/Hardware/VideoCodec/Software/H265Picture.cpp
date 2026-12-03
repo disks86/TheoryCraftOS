@@ -41,7 +41,7 @@ bool Core::alloc_picture(Picture* p) {
   const int cw = p->chroma_width(), ch = p->chroma_height();
   const uint64_t bytes = p->deep ? 2 : 1;
   if (!p->plane[0].alloc(allocator_, static_cast<uint64_t>(s.width) * s.height * bytes) || !p->plane[1].alloc(allocator_, static_cast<uint64_t>(cw) * ch * bytes) ||
-      !p->plane[2].alloc(allocator_, static_cast<uint64_t>(cw) * ch * bytes) || !p->col.alloc(allocator_, static_cast<uint64_t>((s.width + 15) / 16) * ((s.height + 15) / 16)))
+      !p->plane[2].alloc(allocator_, static_cast<uint64_t>(cw) * ch * bytes) || !p->col.alloc(allocator_, static_cast<uint64_t>((s.width + 15) / 16) * ((s.height + 15) / 16))) [[unlikely]]
     return false;
   p->stride[0] = s.width * static_cast<int>(bytes);
   p->stride[1] = p->stride[2] = cw * static_cast<int>(bytes);
@@ -71,7 +71,7 @@ void Core::clear_dpb() {
 Picture* Core::generate_missing(int poc, bool long_term) {
   Picture* p = find_free_picture();
   if (!p) return nullptr;
-  if (!alloc_picture(p)) return nullptr;
+  if (!alloc_picture(p)) [[unlikely]] return nullptr;
   fill_grey(p);
   for (uint64_t i = 0; i < p->col.size(); ++i) p->col[i].pred_flags = 0;
   p->poc = poc;
@@ -358,7 +358,7 @@ bool Core::setup_picture_state() {
   if (!pred_mode_.alloc(allocator_, n4) || !intra_mode_.alloc(allocator_, n4) || !qp_map_.alloc(allocator_, n4) || !ct_depth_.alloc(allocator_, n4) ||
       !mvf_.alloc(allocator_, n4) || !nz_.alloc(allocator_, n4) || !edge_.alloc(allocator_, n4) || !zscan_.alloc(allocator_, n4) || !rs_to_ts_.alloc(allocator_, nctb) ||
       !ts_to_rs_.alloc(allocator_, nctb) || !tile_id_ts_.alloc(allocator_, nctb) || !col_bd_.alloc(allocator_, 25) || !row_bd_.alloc(allocator_, 25) ||
-      !ctb_slice_.alloc(allocator_, nctb) || !sao_.alloc(allocator_, nctb))
+      !ctb_slice_.alloc(allocator_, nctb) || !sao_.alloc(allocator_, nctb)) [[unlikely]]
     return false;
   bd_y_ = s.bit_depth_luma;
   bd_c_ = s.bit_depth_chroma;
@@ -370,7 +370,7 @@ bool Core::setup_picture_state() {
   const uint64_t sample_bytes = s.bit_depth_luma > 8 || s.bit_depth_chroma > 8 ? 2 : 1;   // (as alloc_picture lays the planes out)
   const uint64_t cw = s.chroma_format_idc == 3 ? s.width : s.width / 2, ch = s.chroma_format_idc >= 2 ? s.height : s.height / 2;
   for (int c = 0; c < 3; ++c)
-    if (!sao_plane_[c].alloc(allocator_, (c == 0 ? static_cast<uint64_t>(s.width) * s.height : cw * ch) * sample_bytes)) return false;
+    if (!sao_plane_[c].alloc(allocator_, (c == 0 ? static_cast<uint64_t>(s.width) * s.height : cw * ch) * sample_bytes)) [[unlikely]] return false;
   for (uint64_t i = 0; i < nctb; ++i) ctb_slice_[i] = -1;
   slices_.clear();
   slice_idx_ = -1;

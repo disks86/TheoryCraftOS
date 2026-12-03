@@ -156,7 +156,7 @@ struct PrinterDiscovery::Tables {
   DiscoveredPrinter* printer_for(Ipv4Address address) {
     for (uint32_t i = 0; i < printer_count; ++i)
       if (printers[i].address == address) return &printers[i];
-    if (printer_count >= PrinterDiscovery::kMaxPrinters) return nullptr;
+    if (printer_count >= PrinterDiscovery::kMaxPrinters) [[unlikely]] return nullptr;
     DiscoveredPrinter& p = printers[printer_count++];
     p = DiscoveredPrinter();
     p.address = address;

@@ -30,7 +30,7 @@ constexpr uint16_t kReceiveQueue = 0, kTransmitQueue = 1;
 
 bool VirtioNetworkInterface::initialize() {
   transport_.request_features(kFeatureMac | kFeatureStatus);
-  if (!transport_.initialize()) {
+  if (!transport_.initialize()) [[unlikely]] {
     transport_.shutdown();
     return false;
   }
@@ -48,7 +48,7 @@ bool VirtioNetworkInterface::initialize() {
   for (uint16_t i = 0; i < kBuffers; ++i) rx_.post(i, rx_buffer(i).data(), kBufferSize);  // empty buffers for the device to fill
   tx_busy_ = 0;
 
-  if (!transport_.start()) {
+  if (!transport_.start()) [[unlikely]] {
     shutdown();
     return false;
   }

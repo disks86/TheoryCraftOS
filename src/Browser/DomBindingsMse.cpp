@@ -189,7 +189,7 @@ NATIVE(mse_append) {
   (void)self;
   ID(0, buffer);
   ArrayView<uint8_t> bytes;
-  if (!typed_array_bytes(arg_at(args, argc, 1), &bytes)) return vm.throw_error(ErrorKind::TypeError, "The provided value is not of type '(ArrayBuffer or ArrayBufferView)'");
+  if (!typed_array_bytes(arg_at(args, argc, 1), &bytes)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "The provided value is not of type '(ArrayBuffer or ArrayBufferView)'");
   PageObjects& o = objs(vm);
   PageObjects::Lock lock(o);
   media::MseSource* source = nullptr;
@@ -305,7 +305,7 @@ NATIVE(mse_tracks) {
   ID(0, buffer);
   PageObjects::Lock lock(objs(vm));
   JsObject* array = vm.new_array();
-  if (!array) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+  if (!array) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
   if (media::MseBuffer* b = objs(vm).mse().find_buffer(buffer)) {
     for (uint32_t i = 0; i < b->track_count(); ++i) {
       media::MseTrackKind kind;
@@ -422,7 +422,7 @@ NATIVE(blob_register) {
   String url(vm.allocator());
   if (!arg_text(vm, arg_at(args, argc, 0), &url)) return false;
   ArrayView<uint8_t> bytes;
-  if (!typed_array_bytes(arg_at(args, argc, 1), &bytes)) return vm.throw_error(ErrorKind::TypeError, "The bytes of a blob have to be a byte array.");
+  if (!typed_array_bytes(arg_at(args, argc, 1), &bytes)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "The bytes of a blob have to be a byte array.");
   *result = bool_value(objs(vm).register_blob(url.view(), ConstByteView(bytes.data(), bytes.size())));
   return true;
 }
@@ -454,7 +454,7 @@ NATIVE(eme_add_key) {
   ID(0, keys);
   ID(1, session);
   ArrayView<uint8_t> kid, key;
-  if (!typed_array_bytes(arg_at(args, argc, 2), &kid) || !typed_array_bytes(arg_at(args, argc, 3), &key)) return vm.throw_error(ErrorKind::TypeError, "The key and its identifier have to be byte arrays.");
+  if (!typed_array_bytes(arg_at(args, argc, 2), &kid) || !typed_array_bytes(arg_at(args, argc, 3), &key)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "The key and its identifier have to be byte arrays.");
   PageObjects::Lock lock(objs(vm));
   media::ClearKeyStore* store = objs(vm).eme().find(keys);
   const bool added = store && kid.size() == 16 && key.size() == 16 && store->add_key(session, kid.data(), key.data());
@@ -478,7 +478,7 @@ NATIVE(eme_remove_session) {
 NATIVE(eme_set_keys) {
   (void)self;
   dom::Node* element = node_of(arg_at(args, argc, 0));
-  if (!element) return vm.throw_error(ErrorKind::TypeError, "The first argument is not an element.");
+  if (!element) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "The first argument is not an element.");
   double id = 0;
   if (!number_arg(vm, args, argc, 1, &id)) return false;
   PageObjects::Lock lock(objs(vm));
@@ -495,13 +495,13 @@ NATIVE(mse_encrypted) {
   ID(0, buffer);
   PageObjects::Lock lock(objs(vm));
   JsObject* array = vm.new_array();
-  if (!array) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+  if (!array) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
   if (media::MseBuffer* b = objs(vm).mse().find_buffer(buffer)) {
     UniquePointer<media::MseBuffer::EncryptedEvent> e;
     while (b->take_encrypted(&e)) {
       const ConstByteView data = e->data.view();
       JsObject* bytes = make_byte_array(impl(vm), StringView(reinterpret_cast<const char*>(data.data()), data.size()));
-      if (!bytes) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+      if (!bytes) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
       vm.array_push(array, num_value(e->kind));
       vm.array_push(array, Value::make_object(bytes));
     }

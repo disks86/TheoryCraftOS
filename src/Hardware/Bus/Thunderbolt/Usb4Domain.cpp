@@ -86,9 +86,9 @@ int Usb4Domain::allocate_router() {
       *routers_[i] = Usb4Router();
       return static_cast<int>(i);
     }
-  if (routers_.count() >= kMaxRouters) return -1;
+  if (routers_.count() >= kMaxRouters) [[unlikely]] return -1;
   UniquePointer<Usb4Router> router = UniquePointer<Usb4Router>::make(allocator_);
-  if (!router || !routers_.push_back(util::move(router))) return -1;
+  if (!router || !routers_.push_back(util::move(router))) [[unlikely]] return -1;
   return static_cast<int>(routers_.count() - 1);
 }
 
@@ -100,14 +100,14 @@ bool Usb4Domain::read_router(uint64_t route, int16_t parent, uint8_t parent_port
   if (!error) error = &local;
   uint32_t header[5];
   uint8_t upstream = 0;
-  if (!read(route, 0, TbConfigSpace::Switch, 0, ArrayView<uint32_t>(header, 5), &upstream)) {
+  if (!read(route, 0, TbConfigSpace::Switch, 0, ArrayView<uint32_t>(header, 5), &upstream)) [[unlikely]] {
     *error = "the router does not answer";
     if (silent) *silent = true;                              // (nothing there to be a router: another host, perhaps)
     return false;
   }
   const uint32_t depth = route_length(route);
   const uint8_t version = static_cast<uint8_t>((header[4] >> 24) >> 5 & 0x7);   // (the USB4 major version, zero for Thunderbolt 3)
-  if (depth > kMaxDepth) {
+  if (depth > kMaxDepth) [[unlikely]] {
     *error = "too deep";
     return false;
   }
@@ -164,7 +164,7 @@ bool Usb4Domain::read_router(uint64_t route, int16_t parent, uint8_t parent_port
   uint32_t uid[2] = {0, 0};
   if (read(route, 0, TbConfigSpace::Switch, kRouterCs7, ArrayView<uint32_t>(uid, 2))) r.uid = uid[0] | (static_cast<uint64_t>(uid[1]) << 32);
   r.configured = true;
-  if (!init_ports(r)) {
+  if (!init_ports(r)) [[unlikely]] {
     r.present = false;
     *error = "could not read the router's ports";
     return false;
@@ -263,12 +263,12 @@ bool Usb4Domain::configure_port(const Usb4Router& r, uint32_t port, bool upstrea
 bool Usb4Domain::lc_set_configured(const Usb4Router& r, uint32_t port, bool upstream) {
   if (r.cap_lc == 0) return false;
   uint32_t desc = 0;
-  if (!read(r.route, 0, TbConfigSpace::Switch, r.cap_lc + kLcDesc, ArrayView<uint32_t>(&desc, 1))) return false;
+  if (!read(r.route, 0, TbConfigSpace::Switch, r.cap_lc + kLcDesc, ArrayView<uint32_t>(&desc, 1))) [[unlikely]] return false;
   const uint32_t start = (desc >> 8) & 0xFF, size = (desc >> 16) & 0xFFF, phys = (port - 1) / 2;
   const uint32_t cap = r.cap_lc + start + phys * size;
   if (cap + kLcSxCtrl >= 0x1FFF) return false;
   uint32_t ctrl = 0;
-  if (!read(r.route, 0, TbConfigSpace::Switch, cap + kLcSxCtrl, ArrayView<uint32_t>(&ctrl, 1))) return false;
+  if (!read(r.route, 0, TbConfigSpace::Switch, cap + kLcSxCtrl, ArrayView<uint32_t>(&ctrl, 1))) [[unlikely]] return false;
   ctrl |= (port % 2) ? kLcSxCtrlL1c : kLcSxCtrlL2c;
   if (upstream) ctrl |= kLcSxCtrlUpstream;
   return write(r.route, 0, TbConfigSpace::Switch, cap + kLcSxCtrl, ArrayView<const uint32_t>(&ctrl, 1));
@@ -282,7 +282,7 @@ bool Usb4Domain::bonding_possible(const Usb4Router& child) {
   }
   if (child.cap_lc == 0) return false;
   uint32_t desc = 0;
-  if (!read(child.route, 0, TbConfigSpace::Switch, child.cap_lc + kLcDesc, ArrayView<uint32_t>(&desc, 1))) return false;
+  if (!read(child.route, 0, TbConfigSpace::Switch, child.cap_lc + kLcDesc, ArrayView<uint32_t>(&desc, 1))) [[unlikely]] return false;
   const uint32_t cap = child.cap_lc + ((desc >> 8) & 0xFF) + ((child.upstream_port - 1) / 2) * ((desc >> 16) & 0xFFF);
   return cap + kLcPortAttr < 0x1FFF && read(child.route, 0, TbConfigSpace::Switch, cap + kLcPortAttr, ArrayView<uint32_t>(&word, 1)) && (word & kLcPortAttrBe);
 }
@@ -296,7 +296,7 @@ bool Usb4Domain::configure_link(Usb4Router& child, Usb4Router& parent, uint32_t 
 bool Usb4Domain::switch_setup(Usb4Router& child, const Usb4Router& parent) {
   uint32_t cs6 = 0, cs5 = 0;
   if (child.tbt3) return true;                              // (nothing of this for a Thunderbolt 3 router)
-  if (!read(child.route, 0, TbConfigSpace::Switch, kRouterCs6, ArrayView<uint32_t>(&cs6, 1)) || !read(child.route, 0, TbConfigSpace::Switch, kRouterCs5, ArrayView<uint32_t>(&cs5, 1))) return false;
+  if (!read(child.route, 0, TbConfigSpace::Switch, kRouterCs6, ArrayView<uint32_t>(&cs6, 1)) || !read(child.route, 0, TbConfigSpace::Switch, kRouterCs5, ArrayView<uint32_t>(&cs5, 1))) [[unlikely]] return false;
   bool parent_has_pcie = false;
   for (uint32_t p = 1; p <= parent.max_port; ++p) parent_has_pcie = parent_has_pcie || parent.ports[p].type == kTypePcieDown;
   if (parent_has_pcie) {
@@ -310,9 +310,9 @@ bool Usb4Domain::switch_setup(Usb4Router& child, const Usb4Router& parent) {
 bool Usb4Domain::configuration_valid(Usb4Router& r) {
   if (r.tbt3) return true;
   uint32_t cs5 = 0;
-  if (!read(r.route, 0, TbConfigSpace::Switch, kRouterCs5, ArrayView<uint32_t>(&cs5, 1))) return false;
+  if (!read(r.route, 0, TbConfigSpace::Switch, kRouterCs5, ArrayView<uint32_t>(&cs5, 1))) [[unlikely]] return false;
   cs5 |= kCs5Cv;
-  if (!write(r.route, 0, TbConfigSpace::Switch, kRouterCs5, ArrayView<const uint32_t>(&cs5, 1))) return false;
+  if (!write(r.route, 0, TbConfigSpace::Switch, kRouterCs5, ArrayView<const uint32_t>(&cs5, 1))) [[unlikely]] return false;
   for (uint32_t waited = 0; waited < 50000; waited += 1000) {
     uint32_t cs6 = 0;
     if (read(r.route, 0, TbConfigSpace::Switch, kRouterCs6, ArrayView<uint32_t>(&cs6, 1)) && (cs6 & kCs6Cr)) return true;
@@ -325,22 +325,22 @@ bool Usb4Domain::configuration_valid(Usb4Router& r) {
 
 bool Usb4Domain::router_op(const Usb4Router& r, uint32_t opcode, uint32_t* metadata, uint8_t* status, const uint32_t* tx, uint32_t tx_dwords, uint32_t* rx, uint32_t rx_dwords) {
   if (tx_dwords > kOpDataDwords || rx_dwords > kOpDataDwords) return false;
-  if (metadata && !write(r.route, 0, TbConfigSpace::Switch, kRouterCs25, ArrayView<const uint32_t>(metadata, 1))) return false;
-  if (tx_dwords && !write(r.route, 0, TbConfigSpace::Switch, kRouterCs9, ArrayView<const uint32_t>(tx, tx_dwords))) return false;
+  if (metadata && !write(r.route, 0, TbConfigSpace::Switch, kRouterCs25, ArrayView<const uint32_t>(metadata, 1))) [[unlikely]] return false;
+  if (tx_dwords && !write(r.route, 0, TbConfigSpace::Switch, kRouterCs9, ArrayView<const uint32_t>(tx, tx_dwords))) [[unlikely]] return false;
   op_unsupported_ = false;
   uint32_t word = opcode | kCs26Ov;
-  if (!write(r.route, 0, TbConfigSpace::Switch, kRouterCs26, ArrayView<const uint32_t>(&word, 1))) return false;
+  if (!write(r.route, 0, TbConfigSpace::Switch, kRouterCs26, ArrayView<const uint32_t>(&word, 1))) [[unlikely]] return false;
   bool done = false;
   for (uint32_t waited = 0; waited < 500000 && !done; waited += 1000) {
-    if (!read(r.route, 0, TbConfigSpace::Switch, kRouterCs26, ArrayView<uint32_t>(&word, 1))) return false;
+    if (!read(r.route, 0, TbConfigSpace::Switch, kRouterCs26, ArrayView<uint32_t>(&word, 1))) [[unlikely]] return false;
     done = (word & kCs26Ov) == 0;
     if (!done) delay_us(1000);
   }
   op_unsupported_ = done && (word & kCs26Ons);
   if (!done || (word & kCs26Ons)) return false;
   if (status) *status = static_cast<uint8_t>((word & kCs26StatusMask) >> kCs26StatusShift);
-  if (metadata && !read(r.route, 0, TbConfigSpace::Switch, kRouterCs25, ArrayView<uint32_t>(metadata, 1))) return false;
-  if (rx_dwords && !read(r.route, 0, TbConfigSpace::Switch, kRouterCs9, ArrayView<uint32_t>(rx, rx_dwords))) return false;
+  if (metadata && !read(r.route, 0, TbConfigSpace::Switch, kRouterCs25, ArrayView<uint32_t>(metadata, 1))) [[unlikely]] return false;
+  if (rx_dwords && !read(r.route, 0, TbConfigSpace::Switch, kRouterCs9, ArrayView<uint32_t>(rx, rx_dwords))) [[unlikely]] return false;
   return true;
 }
 
@@ -571,11 +571,11 @@ int Usb4Domain::find_router_vse(const Usb4Router& r, uint8_t vsec) {
 // tb_plug_events_active(true) for the Thunderbolt 3 kind: the pause between events set to its longest, and the USB hot plug event disabled (Alpine Ridge needs it for its xHCI).
 bool Usb4Domain::plug_events_active(const Usb4Router& r) {
   uint32_t word = 0;
-  if (!read(r.route, 0, TbConfigSpace::Switch, 4, ArrayView<uint32_t>(&word, 1))) return false;
+  if (!read(r.route, 0, TbConfigSpace::Switch, 4, ArrayView<uint32_t>(&word, 1))) [[unlikely]] return false;
   word = (word & ~0xFFu) | 0xFF;
-  if (!write(r.route, 0, TbConfigSpace::Switch, 4, ArrayView<const uint32_t>(&word, 1))) return false;
+  if (!write(r.route, 0, TbConfigSpace::Switch, 4, ArrayView<const uint32_t>(&word, 1))) [[unlikely]] return false;
   uint32_t events = 0;
-  if (!read(r.route, 0, TbConfigSpace::Switch, r.cap_plug_events + 1, ArrayView<uint32_t>(&events, 1))) return false;
+  if (!read(r.route, 0, TbConfigSpace::Switch, r.cap_plug_events + 1, ArrayView<uint32_t>(&events, 1))) [[unlikely]] return false;
   events &= 0xFFFFFF83u;
   const uint16_t id = r.device_id;
   const bool alpine = r.vendor_id == 0x8086 && (id == 0x1576 || id == 0x1578 || id == 0x15C0 || id == 0x15D3 || id == 0x15DA);
@@ -587,7 +587,7 @@ bool Usb4Domain::plug_events_active(const Usb4Router& r) {
 bool Usb4Domain::lc_port_block(const Usb4Router& r, uint32_t port, uint32_t* cap) {
   if (r.cap_lc == 0) return false;
   uint32_t desc = 0;
-  if (!read(r.route, 0, TbConfigSpace::Switch, r.cap_lc + kLcDesc, ArrayView<uint32_t>(&desc, 1))) return false;
+  if (!read(r.route, 0, TbConfigSpace::Switch, r.cap_lc + kLcDesc, ArrayView<uint32_t>(&desc, 1))) [[unlikely]] return false;
   *cap = r.cap_lc + ((desc >> 8) & 0xFF) + ((port - 1) / 2) * ((desc >> 16) & 0xFFF);
   return *cap + kLcLinkReq < 0x1F00;
 }
@@ -595,12 +595,12 @@ bool Usb4Domain::lc_port_block(const Usb4Router& r, uint32_t port, uint32_t* cap
 // tb_switch_pcie_bridge_write: a write to one of the router's PCIe bridges through the plug events capability, acknowledged within 100 ms.
 bool Usb4Domain::pcie_bridge_write(const Usb4Router& r, uint32_t bridge, uint32_t offset, uint32_t value) {
   if (r.cap_plug_events == 0) return false;
-  if (!write(r.route, 0, TbConfigSpace::Switch, r.cap_plug_events + kPlugEventsPcieWrData, ArrayView<const uint32_t>(&value, 1))) return false;
+  if (!write(r.route, 0, TbConfigSpace::Switch, r.cap_plug_events + kPlugEventsPcieWrData, ArrayView<const uint32_t>(&value, 1))) [[unlikely]] return false;
   const uint32_t command = (offset & 0x3FF) | (1u << (bridge + kPcieCmdBridgeShift)) | kPcieCmdWrite | kPcieCmdValue | kPcieCmdReqAck;
-  if (!write(r.route, 0, TbConfigSpace::Switch, r.cap_plug_events + kPlugEventsPcieCmd, ArrayView<const uint32_t>(&command, 1))) return false;
+  if (!write(r.route, 0, TbConfigSpace::Switch, r.cap_plug_events + kPlugEventsPcieCmd, ArrayView<const uint32_t>(&command, 1))) [[unlikely]] return false;
   for (uint32_t waited = 0; waited < 100000; waited += 1000) {
     uint32_t word = 0;
-    if (!read(r.route, 0, TbConfigSpace::Switch, r.cap_plug_events + kPlugEventsPcieCmd, ArrayView<uint32_t>(&word, 1))) return false;
+    if (!read(r.route, 0, TbConfigSpace::Switch, r.cap_plug_events + kPlugEventsPcieCmd, ArrayView<uint32_t>(&word, 1))) [[unlikely]] return false;
     if (!(word & kPcieCmdReqAck)) return !(word & kPcieCmdTimeout);
     delay_us(1000);
   }
@@ -637,17 +637,17 @@ void Usb4Domain::tbt3_after_pcie(const Usb4Router& host, const Usb4Router& devic
 bool Usb4Domain::lc_sleep(const Usb4Router& r, bool runtime) {
   if (r.cap_lc == 0) return false;
   uint32_t desc = 0;
-  if (!read(r.route, 0, TbConfigSpace::Switch, r.cap_lc + kLcDesc, ArrayView<uint32_t>(&desc, 1))) return false;
+  if (!read(r.route, 0, TbConfigSpace::Switch, r.cap_lc + kLcDesc, ArrayView<uint32_t>(&desc, 1))) [[unlikely]] return false;
   const uint32_t count = desc & 0xF, start = (desc >> 8) & 0xFF, size = (desc >> 16) & 0xFFF;
   for (uint32_t i = 0; i < count && i < 8; ++i) {
     const uint32_t cap = r.cap_lc + start + i * size;
     if (cap + kLcSxCtrl >= 0x1FFF) return false;
     uint32_t ctrl = 0;
-    if (!read(r.route, 0, TbConfigSpace::Switch, cap + kLcSxCtrl, ArrayView<uint32_t>(&ctrl, 1))) return false;
+    if (!read(r.route, 0, TbConfigSpace::Switch, cap + kLcSxCtrl, ArrayView<uint32_t>(&ctrl, 1))) [[unlikely]] return false;
     ctrl &= ~(kLcSxCtrlWoc | kLcSxCtrlWod | kLcSxCtrlWodpc | kLcSxCtrlWodpd | kLcSxCtrlWop | kLcSxCtrlWou4);
     if (runtime && r.parent >= 0) ctrl |= kLcSxCtrlWoc | kLcSxCtrlWod | kLcSxCtrlWou4 | kLcSxCtrlWop | kLcSxCtrlWodpc | kLcSxCtrlWodpd;
     ctrl |= kLcSxCtrlSlp;
-    if (!write(r.route, 0, TbConfigSpace::Switch, cap + kLcSxCtrl, ArrayView<const uint32_t>(&ctrl, 1))) return false;
+    if (!write(r.route, 0, TbConfigSpace::Switch, cap + kLcSxCtrl, ArrayView<const uint32_t>(&ctrl, 1))) [[unlikely]] return false;
   }
   return true;
 }
@@ -682,14 +682,14 @@ bool Usb4Domain::tmu_set_time_disruption(const Usb4Router& r, bool set) {
     word = set ? (word | kTime2Cs26Td) : (word & ~kTime2Cs26Td);
     return write(r.route, 0, TbConfigSpace::Switch, cap + kTime2Cs26, ArrayView<const uint32_t>(&word, 1));
   }
-  if (!read(r.route, 0, TbConfigSpace::Switch, r.cap_tmu + kTmuRtrCs0, ArrayView<uint32_t>(&word, 1))) return false;
+  if (!read(r.route, 0, TbConfigSpace::Switch, r.cap_tmu + kTmuRtrCs0, ArrayView<uint32_t>(&word, 1))) [[unlikely]] return false;
   word = set ? (word | kTmuRtrCs0Td) : (word & ~kTmuRtrCs0Td);
   return write(r.route, 0, TbConfigSpace::Switch, r.cap_tmu + kTmuRtrCs0, ArrayView<const uint32_t>(&word, 1));
 }
 
 bool Usb4Domain::tmu_rate_write(const Usb4Router& r, uint32_t rate) {
   uint32_t word = 0;
-  if (!read(r.route, 0, TbConfigSpace::Switch, r.cap_tmu + kTmuRtrCs3, ArrayView<uint32_t>(&word, 1))) return false;
+  if (!read(r.route, 0, TbConfigSpace::Switch, r.cap_tmu + kTmuRtrCs3, ArrayView<uint32_t>(&word, 1))) [[unlikely]] return false;
   word = (word & 0xFFFFu) | (rate << kTmuRtrCs3IntervalShift);
   return write(r.route, 0, TbConfigSpace::Switch, r.cap_tmu + kTmuRtrCs3, ArrayView<const uint32_t>(&word, 1));
 }
@@ -707,7 +707,7 @@ bool Usb4Domain::tmu_port_write(const Usb4Router& r, uint32_t port, uint32_t off
 bool Usb4Domain::tmu_post_time(const Usb4Router& child, const Usb4Router& host) {
   if (host.cap_tmu == 0 || child.cap_tmu == 0) return false;
   uint32_t gm[3];
-  if (!read(host.route, 0, TbConfigSpace::Switch, host.cap_tmu + kTmuRtrCs1, ArrayView<uint32_t>(gm, 3))) return false;
+  if (!read(host.route, 0, TbConfigSpace::Switch, host.cap_tmu + kTmuRtrCs1, ArrayView<uint32_t>(gm, 3))) [[unlikely]] return false;
   const uint64_t hi = gm[2] & 0xFFFFu, mid = gm[1], lo = (gm[0] & 0xFFFF0000u) >> 16;
   const uint64_t local_time = hi << 48 | mid << 16 | lo;
   if (!tmu_set_time_disruption(child, true)) return false;
@@ -867,11 +867,11 @@ Usb4Domain::RetimerNvm Usb4Domain::retimer_nvm_write(uint32_t router_index, uint
   const Usb4Router* r = nullptr;
   const Usb4Port::Retimer* rt = find_retimer(router_index, port, index, &r);
   if (!rt) return RetimerNvm::NoSuchRetimer;
-  if (rt->vendor != kRetimerVendorIntel) return RetimerNvm::Unsupported;
+  if (rt->vendor != kRetimerVendorIntel) [[unlikely]] return RetimerNvm::Unsupported;
   uint32_t start = 0;
-  if (!tb_nvm_validate_image(image, static_cast<uint16_t>(rt->product), false, &start) || (image.size() - start) % 4 != 0) return RetimerNvm::BadImage;
+  if (!tb_nvm_validate_image(image, static_cast<uint16_t>(rt->product), false, &start) || (image.size() - start) % 4 != 0) [[unlikely]] return RetimerNvm::BadImage;
   const uint32_t sb_index = index + 1;
-  if (!retimer_set_offset(*r, port, sb_index, 0)) return RetimerNvm::Failed;
+  if (!retimer_set_offset(*r, port, sb_index, 0)) [[unlikely]] return RetimerNvm::Failed;
   const uint64_t total = image.size() - start;
   for (uint64_t done = 0; done < total;) {
     const uint32_t bytes = static_cast<uint32_t>(total - done < 64 ? total - done : 64);
@@ -880,7 +880,7 @@ Usb4Domain::RetimerNvm Usb4Domain::retimer_nvm_write(uint32_t router_index, uint
     bool ok = false;
     for (uint32_t attempt = 0; attempt < 4 && !ok; ++attempt)        // (a timeout is tried again, three times)
       ok = sb_transfer(*r, port, kSbTargetRetimer, sb_index, kSbData, true, block, bytes) == 0 && sb_op(*r, port, kSbTargetRetimer, sb_index, kSbOpNvmBlockWrite, 1000000) == 0;
-    if (!ok) return RetimerNvm::Failed;
+    if (!ok) [[unlikely]] return RetimerNvm::Failed;
     done += bytes;
   }
   return RetimerNvm::Ok;
@@ -892,19 +892,19 @@ Usb4Domain::RetimerNvm Usb4Domain::retimer_nvm_authenticate(uint32_t router_inde
   const Usb4Router* r = nullptr;
   const Usb4Port::Retimer* rt = find_retimer(router_index, port, index, &r);
   if (!rt) return RetimerNvm::NoSuchRetimer;
-  if (rt->vendor != kRetimerVendorIntel) return RetimerNvm::Unsupported;
+  if (rt->vendor != kRetimerVendorIntel) [[unlikely]] return RetimerNvm::Unsupported;
   const uint32_t sb_index = index + 1;
-  if (auth_only && !retimer_set_offset(*r, port, sb_index, 0)) return RetimerNvm::Failed;
+  if (auth_only && !retimer_set_offset(*r, port, sb_index, 0)) [[unlikely]] return RetimerNvm::Failed;
   uint32_t opcode = kSbOpNvmAuthWrite;
-  if (sb_transfer(*r, port, kSbTargetRetimer, sb_index, kSbOpcode, true, &opcode, 4) != 0) return RetimerNvm::Failed;
+  if (sb_transfer(*r, port, kSbTargetRetimer, sb_index, kSbOpcode, true, &opcode, 4) != 0) [[unlikely]] return RetimerNvm::Failed;
   delay_us(150);
   if (status) *status = 0;
   uint32_t value = 0;
   if (sb_transfer(*r, port, kSbTargetRetimer, sb_index, kSbOpcode, false, &value, 4) != 0) return RetimerNvm::Ok;        // (gone: it restarts)
   if (value == 0) return RetimerNvm::Ok;
-  if (value != kSbOpErr) return RetimerNvm::Failed;
+  if (value != kSbOpErr) [[unlikely]] return RetimerNvm::Failed;
   uint32_t metadata = 0;
-  if (sb_transfer(*r, port, kSbTargetRetimer, sb_index, kSbMetadata, false, &metadata, 4) != 0) return RetimerNvm::Failed;
+  if (sb_transfer(*r, port, kSbTargetRetimer, sb_index, kSbMetadata, false, &metadata, 4) != 0) [[unlikely]] return RetimerNvm::Failed;
   if (status) *status = metadata & kSbMetadataAuthMask;
   return (metadata & kSbMetadataAuthMask) != 0 ? RetimerNvm::AuthFailed : RetimerNvm::Ok;
 }
@@ -914,7 +914,7 @@ Usb4Domain::RetimerNvm Usb4Domain::retimer_nvm_read(uint32_t router_index, uint3
   const Usb4Router* r = nullptr;
   const Usb4Port::Retimer* rt = find_retimer(router_index, port, index, &r);
   if (!rt) return RetimerNvm::NoSuchRetimer;
-  if (address % 4 != 0 || out.size() % 4 != 0 || address > 0x3FFFFFu) return RetimerNvm::Failed;
+  if (address % 4 != 0 || out.size() % 4 != 0 || address > 0x3FFFFFu) [[unlikely]] return RetimerNvm::Failed;
   const uint32_t sb_index = index + 1;
   for (uint64_t done = 0; done < out.size();) {
     const uint32_t bytes = static_cast<uint32_t>(out.size() - done < 64 ? out.size() - done : 64), dwords = bytes / 4;
@@ -922,7 +922,7 @@ Usb4Domain::RetimerNvm Usb4Domain::retimer_nvm_read(uint32_t router_index, uint3
     if (dwords < kOpDataDwords) metadata |= dwords << 24;
     uint32_t block[kOpDataDwords] = {};
     if (sb_transfer(*r, port, kSbTargetRetimer, sb_index, kSbMetadata, true, &metadata, 4) != 0 || sb_op(*r, port, kSbTargetRetimer, sb_index, kSbOpNvmRead, 500000) != 0 ||
-        sb_transfer(*r, port, kSbTargetRetimer, sb_index, kSbData, false, block, bytes) != 0)
+        sb_transfer(*r, port, kSbTargetRetimer, sb_index, kSbData, false, block, bytes) != 0) [[unlikely]]
       return RetimerNvm::Failed;
     for (uint32_t i = 0; i < bytes; ++i) out[done + i] = static_cast<uint8_t>(block[i / 4] >> (8 * (i % 4)));
     done += bytes;
@@ -937,7 +937,7 @@ bool Usb4Domain::start(const char** error) {
   if (!error) error = &local;
   if (started_) return true;
   int root = -1;
-  if (!read_router(0, -1, 0, &root, error)) return false;
+  if (!read_router(0, -1, 0, &root, error)) [[unlikely]] return false;
   started_ = true;
   tmu_enable_root(*routers_[root]);
   scan_router(root);
@@ -1107,9 +1107,9 @@ bool Usb4Domain::set_wake(Usb4Router& r, bool runtime) {
   }
   if (r.parent >= 0) {
     uint32_t cs5 = 0;
-    if (!read(r.route, 0, TbConfigSpace::Switch, kRouterCs5, ArrayView<uint32_t>(&cs5, 1))) return false;
+    if (!read(r.route, 0, TbConfigSpace::Switch, kRouterCs5, ArrayView<uint32_t>(&cs5, 1))) [[unlikely]] return false;
     cs5 |= kCs5Wop | kCs5Wou | kCs5Wod;
-    if (!write(r.route, 0, TbConfigSpace::Switch, kRouterCs5, ArrayView<const uint32_t>(&cs5, 1))) return false;
+    if (!write(r.route, 0, TbConfigSpace::Switch, kRouterCs5, ArrayView<const uint32_t>(&cs5, 1))) [[unlikely]] return false;
   }
   return true;
 }
@@ -1118,9 +1118,9 @@ bool Usb4Domain::put_to_sleep(Usb4Router& r, bool runtime) {
   if (r.tbt3) return lc_sleep(r, runtime);                  // (a Thunderbolt 3 router sleeps through its link controller)
   if (!set_wake(r, runtime)) return false;
   uint32_t cs5 = 0;
-  if (!read(r.route, 0, TbConfigSpace::Switch, kRouterCs5, ArrayView<uint32_t>(&cs5, 1))) return false;
+  if (!read(r.route, 0, TbConfigSpace::Switch, kRouterCs5, ArrayView<uint32_t>(&cs5, 1))) [[unlikely]] return false;
   cs5 |= kCs5Slp;
-  if (!write(r.route, 0, TbConfigSpace::Switch, kRouterCs5, ArrayView<const uint32_t>(&cs5, 1))) return false;
+  if (!write(r.route, 0, TbConfigSpace::Switch, kRouterCs5, ArrayView<const uint32_t>(&cs5, 1))) [[unlikely]] return false;
   for (uint32_t waited = 0; waited < 500000; waited += 1000) {
     uint32_t cs6 = 0;
     if (read(r.route, 0, TbConfigSpace::Switch, kRouterCs6, ArrayView<uint32_t>(&cs6, 1)) && (cs6 & kCs6Slpr)) return true;
@@ -1358,12 +1358,12 @@ bool Usb4Domain::write_hop(const Usb4Router& r, uint32_t port, uint32_t hop_inde
 // Disables a hop entry and waits for what it holds to drain (__tb_path_deactivate_hop).
 bool Usb4Domain::disable_hop(const Usb4Router& r, uint32_t port, uint32_t hop_index) {
   uint32_t words[2];
-  if (!read(r.route, port, TbConfigSpace::Hops, 2 * hop_index, ArrayView<uint32_t>(words, 2))) return false;
+  if (!read(r.route, port, TbConfigSpace::Hops, 2 * hop_index, ArrayView<uint32_t>(words, 2))) [[unlikely]] return false;
   if (!(words[0] & (1u << 31))) return true;
   words[0] &= ~(1u << 31);
-  if (!write(r.route, port, TbConfigSpace::Hops, 2 * hop_index, ArrayView<const uint32_t>(words, 2))) return false;
+  if (!write(r.route, port, TbConfigSpace::Hops, 2 * hop_index, ArrayView<const uint32_t>(words, 2))) [[unlikely]] return false;
   for (uint32_t waited = 0; waited < 500000; waited += 20) {
-    if (!read(r.route, port, TbConfigSpace::Hops, 2 * hop_index, ArrayView<uint32_t>(words, 2))) return false;
+    if (!read(r.route, port, TbConfigSpace::Hops, 2 * hop_index, ArrayView<uint32_t>(words, 2))) [[unlikely]] return false;
     if (!(words[1] & (1u << 28))) {                       // pending
       words[1] &= ~((1u << 25) | (1u << 27));              // egress flow control and shared buffer off (the ingress ones are the adapter's own on USB4)
       return write(r.route, port, TbConfigSpace::Hops, 2 * hop_index, ArrayView<const uint32_t>(words, 2));
@@ -1397,7 +1397,7 @@ bool Usb4Domain::activate_path(Usb4Path* path) {
     const Usb4Hop& hop = path->hops[i];
     const Usb4Router& r = *routers_[hop.router];
     disable_hop(r, hop.in_port, hop.in_hop);              // (left over from before)
-    if (!write_hop(r, hop.in_port, hop.in_hop, hop, i == 0, i == static_cast<int>(path->length) - 1, *path)) {
+    if (!write_hop(r, hop.in_port, hop.in_hop, hop, i == 0, i == static_cast<int>(path->length) - 1, *path)) [[unlikely]] {
       for (uint32_t k = static_cast<uint32_t>(i) + 1; k < path->length; ++k) disable_hop(*routers_[path->hops[k].router], path->hops[k].in_port, path->hops[k].in_hop);
       for (uint32_t k = 0; k < path->length; ++k) add_nfc(*routers_[path->hops[k].router], path->hops[k].in_port, -static_cast<int>(path->hops[k].nfc_credits));
       return false;
@@ -1632,20 +1632,20 @@ bool Usb4Domain::make_tunnel(uint32_t router_index, Usb4TunnelKind kind, const c
     return false;
   };
   if (!build_path(&t.down, device.parent, static_cast<uint32_t>(down), static_cast<int>(router_index), static_cast<uint32_t>(up), kind) ||
-      !build_path(&t.up, static_cast<int>(router_index), static_cast<uint32_t>(up), device.parent, static_cast<uint32_t>(down), kind))
+      !build_path(&t.up, static_cast<int>(router_index), static_cast<uint32_t>(up), device.parent, static_cast<uint32_t>(down), kind)) [[unlikely]]
     return fail("no HopIDs left for the paths");
   // USB 3 over the host router's adapter has its bandwidth allocated first
   if (!pcie && host.parent < 0) {
     uint32_t allocated = 0;
-    if (!usb3_allocate_bandwidth(host, static_cast<uint32_t>(down), device, static_cast<uint32_t>(up), &allocated)) return fail("the USB 3 bandwidth could not be allocated");
+    if (!usb3_allocate_bandwidth(host, static_cast<uint32_t>(down), device, static_cast<uint32_t>(up), &allocated)) [[unlikely]] return fail("the USB 3 bandwidth could not be allocated");
     t.allocated_bw = allocated;
   }
-  if (!activate_path(&t.down) || !activate_path(&t.up)) return fail("the paths could not be written");
+  if (!activate_path(&t.down) || !activate_path(&t.up)) [[unlikely]] return fail("the paths could not be written");
   // PCIe: the far adapter first; USB 3: the near one first (tb_pci_activate / tb_usb3_activate)
   if (pcie) {
-    if (!set_adapter_enable(device, static_cast<uint32_t>(up), kind, true) || !set_adapter_enable(host, static_cast<uint32_t>(down), kind, true)) return fail("the adapters could not be enabled");
+    if (!set_adapter_enable(device, static_cast<uint32_t>(up), kind, true) || !set_adapter_enable(host, static_cast<uint32_t>(down), kind, true)) [[unlikely]] return fail("the adapters could not be enabled");
   } else {
-    if (!set_adapter_enable(host, static_cast<uint32_t>(down), kind, true) || !set_adapter_enable(device, static_cast<uint32_t>(up), kind, true)) return fail("the adapters could not be enabled");
+    if (!set_adapter_enable(host, static_cast<uint32_t>(down), kind, true) || !set_adapter_enable(device, static_cast<uint32_t>(up), kind, true)) [[unlikely]] return fail("the adapters could not be enabled");
   }
   t.active = true;
   if (pcie) {
@@ -1821,7 +1821,7 @@ bool Usb4Domain::open_paths(const TbXDomain& xd, uint16_t transmit_path, uint16_
   t.kind = Usb4TunnelKind::Dma;
   t.xdomain_route = xd.route;
   // we send on `transmit_path` from `transmit_ring`; the other host sends on `receive_path` into `receive_ring`
-  if (!build_dma_path(&t.down, chain, n, false, xdomain_port, nhi_port, transmit_ring, transmit_path) || !build_dma_path(&t.up, chain, n, true, xdomain_port, nhi_port, receive_ring, receive_path)) {
+  if (!build_dma_path(&t.down, chain, n, false, xdomain_port, nhi_port, transmit_ring, transmit_path) || !build_dma_path(&t.up, chain, n, true, xdomain_port, nhi_port, receive_ring, receive_path)) [[unlikely]] {
     release_path(&t.down);
     release_path(&t.up);
     t = Usb4Tunnel();
@@ -2088,7 +2088,7 @@ bool Usb4Domain::tunnel_dp(uint32_t in_router, uint32_t in_port, uint32_t out_ro
   for (uint32_t i = 0; i < n; ++i) chain_down[i] = chain_up[n - 1 - i];
   // video and AUX transmit from the input to the output, AUX receive back
   if (!build_chain_path(&t.down, chain_down, n, in_port, kDpVideoHop, out_port, kDpVideoHop) || !build_chain_path(&t.up, chain_down, n, in_port, kDpAuxTxHop, out_port, kDpAuxTxHop) ||
-      !build_chain_path(&t.third, chain_up, n, out_port, kDpAuxRxHop, in_port, kDpAuxRxHop))
+      !build_chain_path(&t.third, chain_up, n, out_port, kDpAuxRxHop, in_port, kDpAuxRxHop)) [[unlikely]]
     return fail("no HopIDs left for the paths");
   const bool pm = in.usb4_version >= 2;
   // video: no flow control, buffers that are not flow controlled; AUX: flow control, one credit (the router's minimum with an allocation)
@@ -2119,14 +2119,14 @@ bool Usb4Domain::tunnel_dp(uint32_t in_router, uint32_t in_port, uint32_t out_ro
   int limit = 0;
   if (!alloc_mode) {
     limit = dp_available(slot);
-    if (limit == 0) return fail("no bandwidth left on the links");
+    if (limit == 0) [[unlikely]] return fail("no bandwidth left on the links");
     if (limit < 0 || limit == 0x7FFFFFFF) limit = 0;
   }
   const char* why = "the adapters did not exchange their capabilities";
-  if (!dp_exchange_caps(in, in_port, out, out_port, static_cast<uint32_t>(limit), &why)) return fail(why);
-  if (!dp_enable_bandwidth_mode(slot)) return fail("the bandwidth allocation mode could not be set up");
-  if (!activate_path(&t.down) || !activate_path(&t.up) || !activate_path(&t.third)) return fail("the paths could not be written");
-  if (!set_dp_enable(in, in_port, true) || !set_dp_enable(out, out_port, true)) return fail("the DisplayPort adapters could not be enabled");
+  if (!dp_exchange_caps(in, in_port, out, out_port, static_cast<uint32_t>(limit), &why)) [[unlikely]] return fail(why);
+  if (!dp_enable_bandwidth_mode(slot)) [[unlikely]] return fail("the bandwidth allocation mode could not be set up");
+  if (!activate_path(&t.down) || !activate_path(&t.up) || !activate_path(&t.third)) [[unlikely]] return fail("the paths could not be written");
+  if (!set_dp_enable(in, in_port, true) || !set_dp_enable(out, out_port, true)) [[unlikely]] return fail("the DisplayPort adapters could not be enabled");
   t.active = true;
   dp_recalc_estimates();
   return true;

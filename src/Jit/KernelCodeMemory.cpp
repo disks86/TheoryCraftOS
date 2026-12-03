@@ -32,7 +32,7 @@ bool KernelCodeMemory::allocate(uint64_t size, CodeRegion* out) {
   if (size == 0 || size > UINT64_MAX - (kPage - 1)) return false;
   const uint64_t pages = (size + kPage - 1) / kPage;
   uint8_t* memory = pages_.allocate_pages(pages);
-  if (!memory) return false;
+  if (!memory) [[unlikely]] return false;
   CodeRegion region;
   region.bytes = ByteView(memory, pages * kPage);
   // Writable now, executable only after the code is in: the window in which the pages are both never exists.

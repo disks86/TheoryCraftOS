@@ -73,7 +73,7 @@ uint64_t float_to_integer(Format f, uint64_t bits, uint32_t width, bool is_signe
 }  // namespace
 
 RiscV64Cpu::Step VectorUnit::floating() {
-  if (sew != 16 && sew != 32 && sew != 64 && !(funct6 == 18 && sew == 8)) return undefined();      // (SEW 8 only for the conversions between 8-bit integers and half precision)
+  if (sew != 16 && sew != 32 && sew != 64 && !(funct6 == 18 && sew == 8)) [[unlikely]] return undefined();      // (SEW 8 only for the conversions between 8-bit integers and half precision)
   const bool vf = funct3 == 5;
   if (funct6 == 18) return floating_convert();
   const Format f = format_of(sew);
@@ -91,7 +91,7 @@ RiscV64Cpu::Step VectorUnit::floating() {
     return r;
   };
   auto arithmetic = [&](auto&& fn) -> Step {
-    if (!rounding_ok) return undefined();
+    if (!rounding_ok) [[unlikely]] return undefined();
     return finish(binary_loop(*this, !vf, scalar, fn));
   };
 
@@ -106,10 +106,10 @@ RiscV64Cpu::Step VectorUnit::floating() {
     case 32: return arithmetic([&](uint64_t a, uint64_t b, uint64_t) { return canonical(f, softfloat::div(f, a, b, env)); });
     case 36: return arithmetic([&](uint64_t a, uint64_t b, uint64_t) { return canonical(f, mul(f, a, b, env)); });
     case 33:
-      if (!vf) return undefined();
+      if (!vf) [[unlikely]] return undefined();
       return arithmetic([&](uint64_t a, uint64_t b, uint64_t) { return canonical(f, softfloat::div(f, b, a, env)); });
     case 39:
-      if (!vf) return undefined();
+      if (!vf) [[unlikely]] return undefined();
       return arithmetic([&](uint64_t a, uint64_t b, uint64_t) { return canonical(f, softfloat::sub(f, b, a, env)); });
     case 40: return arithmetic([&](uint64_t a, uint64_t b, uint64_t d) { return canonical(f, fused_multiply_add(f, b, d, a, env)); });      // vd = vs1 * vd + vs2
     case 41: return arithmetic([&](uint64_t a, uint64_t b, uint64_t d) { return canonical(f, fused_multiply_add(f, negate(f, b), d, negate(f, a), env)); });
@@ -120,7 +120,7 @@ RiscV64Cpu::Step VectorUnit::floating() {
     case 46: return arithmetic([&](uint64_t a, uint64_t b, uint64_t d) { return canonical(f, fused_multiply_add(f, b, a, negate(f, d), env)); });
     case 47: return arithmetic([&](uint64_t a, uint64_t b, uint64_t d) { return canonical(f, fused_multiply_add(f, negate(f, b), a, d, env)); });
     case 14: case 15: {      // vfslide1up, vfslide1down
-      if (!vf || !group_ok(vd, regs) || !group_ok(vs2, regs) || (!vm && vd == 0) || (funct6 == 14 && vd == vs2)) return undefined();
+      if (!vf || !group_ok(vd, regs) || !group_ok(vs2, regs) || (!vm && vd == 0) || (funct6 == 14 && vd == vs2)) [[unlikely]] return undefined();
       if (s.vstart >= vl) return ok();
       for (uint64_t i = s.vstart; i < vl; ++i) {
         if (!active(i)) {
@@ -137,29 +137,29 @@ RiscV64Cpu::Step VectorUnit::floating() {
     }
     case 16: {
       if (!vf) {      // vfmv.f.s
-        if (vs1 != 0) return undefined();
+        if (vs1 != 0) [[unlikely]] return undefined();
         const uint64_t v = get(vs2, sew_bytes, 0);
         if (sew == 32) c.write_single(vd, v);
         else if (sew == 16) c.write_half(vd, v);
         else s.f[vd] = v;
         return ok();
       }
-      if (vs2 != 0) return undefined();      // vfmv.s.f
+      if (vs2 != 0) [[unlikely]] return undefined();      // vfmv.s.f
       if (s.vstart >= vl) return ok();
       put(vd, sew_bytes, 0, scalar);
       tail(vd, 1, sew_bytes, 1);
       return ok();
     }
     case 23: {      // vfmerge.vfm, vfmv.v.f
-      if (!vf || !group_ok(vd, regs) || (vm && vs2 != 0) || (!vm && (!group_ok(vs2, regs) || vd == 0))) return undefined();
+      if (!vf || !group_ok(vd, regs) || (vm && vs2 != 0) || (!vm && (!group_ok(vs2, regs) || vd == 0))) [[unlikely]] return undefined();
       if (s.vstart >= vl) return ok();
       for (uint64_t i = s.vstart; i < vl; ++i) put(vd, sew_bytes, i, vm || mask_bit(0, i) ? scalar : get(vs2, sew_bytes, i));
       tail(vd, regs, sew_bytes, vl);
       return ok();
     }
     case 24: case 25: case 27: case 28: case 29: case 31: {      // vmfeq, vmfle, vmflt, vmfne, vmfgt, vmfge
-      if ((funct6 == 29 || funct6 == 31) && !vf) return undefined();
-      if (!group_ok(vs2, regs) || (!vf && !group_ok(vs1, regs))) return undefined();
+      if ((funct6 == 29 || funct6 == 31) && !vf) [[unlikely]] return undefined();
+      if (!group_ok(vs2, regs) || (!vf && !group_ok(vs1, regs))) [[unlikely]] return undefined();
       if (s.vstart >= vl) return ok();
       for (uint64_t i = s.vstart; i < vl; ++i) {
         if (!active(i)) {
@@ -183,9 +183,9 @@ RiscV64Cpu::Step VectorUnit::floating() {
       return finish(ok());
     }
     case 19: {      // vfsqrt.v, vfclass.v (vfrsqrt7 and vfrec7 below)
-      if (vf) return undefined();
+      if (vf) [[unlikely]] return undefined();
       if (vs1 == 0) {
-        if (!rounding_ok) return undefined();
+        if (!rounding_ok) [[unlikely]] return undefined();
         return finish(binary_loop(*this, false, 0, [&](uint64_t a, uint64_t, uint64_t) { return canonical(f, sqrt(f, a, env)); }));
       }
       if (vs1 == 16) return binary_loop(*this, false, 0, [&](uint64_t a, uint64_t, uint64_t) { return classify(f, a); });
@@ -204,14 +204,14 @@ RiscV64Cpu::Step VectorUnit::floating() {
 
 RiscV64Cpu::Step VectorUnit::float_reduction() {
   const bool widening = funct6 == 49 || funct6 == 51;
-  if (funct3 != 1 || s.vstart != 0) return undefined();
-  if (widening && sew != 32 && sew != 16) return undefined();
+  if (funct3 != 1 || s.vstart != 0) [[unlikely]] return undefined();
+  if (widening && sew != 32 && sew != 16) [[unlikely]] return undefined();
   Env env;
   env.arm = true;
   env.tininess_after = true;
-  if (!c.rounding_mode(7, &env.mode)) return undefined();
+  if (!c.rounding_mode(7, &env.mode)) [[unlikely]] return undefined();
   const uint32_t regs = regs_of(lmul_log);
-  if (!group_ok(vs2, regs)) return undefined();
+  if (!group_ok(vs2, regs)) [[unlikely]] return undefined();
   if (vl == 0) return ok();
   const Format f = format_of(sew), acc_format = widening ? (sew == 16 ? Format::F32 : Format::F64) : f;
   const uint32_t acc_bytes = widening ? sew_bytes * 2 : sew_bytes;
@@ -291,15 +291,15 @@ uint64_t VectorUnit::estimate7(Format f, uint64_t a, bool reciprocal, Env& env) 
 }
 
 RiscV64Cpu::Step VectorUnit::float_wide() {
-  if ((sew != 32 && sew != 16) || lmul_log > 2 || (funct6 == 59 && sew != 16)) return undefined();      // (funct6 59: Zvfbfwma's vfwmaccbf16)
+  if ((sew != 32 && sew != 16) || lmul_log > 2 || (funct6 == 59 && sew != 16)) [[unlikely]] return undefined();      // (funct6 59: Zvfbfwma's vfwmaccbf16)
   const bool vf = funct3 == 5;
   const bool wide_source = funct6 == 52 || funct6 == 54;
   Env env;
   env.arm = true;
   env.tininess_after = true;
-  if (!c.rounding_mode(7, &env.mode)) return undefined();
+  if (!c.rounding_mode(7, &env.mode)) [[unlikely]] return undefined();
   const uint32_t regs = regs_of(lmul_log), wide_regs = regs_of(lmul_log + 1);
-  if (!group_ok(vd, wide_regs) || !group_ok(vs2, wide_source ? wide_regs : regs) || (!vf && !group_ok(vs1, regs)) || (!vm && vd == 0)) return undefined();
+  if (!group_ok(vd, wide_regs) || !group_ok(vs2, wide_source ? wide_regs : regs) || (!vf && !group_ok(vs1, regs)) || (!vm && vd == 0)) [[unlikely]] return undefined();
   if (s.vstart >= vl) return ok();
   const Format d = sew == 16 ? Format::F32 : Format::F64, src = funct6 == 59 ? Format::BF16 : sew == 16 ? Format::F16 : Format::F32;
   const uint32_t wide_bytes = sew_bytes * 2;
@@ -331,16 +331,16 @@ RiscV64Cpu::Step VectorUnit::float_wide() {
 }
 
 RiscV64Cpu::Step VectorUnit::floating_convert() {
-  if (funct3 != 1) return undefined();
+  if (funct3 != 1) [[unlikely]] return undefined();
   if ((vs1 == 13 || vs1 == 29) && sew == 16) {      // Zvfbfmin: vfwcvtbf16.f.f.v (BFloat16 to single) and vfncvtbf16.f.f.w (single to BFloat16)
     const bool widening_bf = vs1 == 13;
-    if (lmul_log > 2) return undefined();
+    if (lmul_log > 2) [[unlikely]] return undefined();
     const uint32_t src_regs = regs_of(lmul_log + (widening_bf ? 0 : 1)), dst_regs = regs_of(lmul_log + (widening_bf ? 1 : 0));
-    if (!group_ok(vd, dst_regs) || !group_ok(vs2, src_regs) || (!vm && vd == 0)) return undefined();
+    if (!group_ok(vd, dst_regs) || !group_ok(vs2, src_regs) || (!vm && vd == 0)) [[unlikely]] return undefined();
     Env env;
     env.arm = true;
     env.tininess_after = true;
-    if (!c.rounding_mode(7, &env.mode)) return undefined();
+    if (!c.rounding_mode(7, &env.mode)) [[unlikely]] return undefined();
     if (s.vstart >= vl) return ok();
     const uint32_t dst_bytes = widening_bf ? 4 : 2, src_bytes = widening_bf ? 2 : 4;
     for (uint64_t i = s.vstart; i < vl; ++i) {
@@ -357,9 +357,9 @@ RiscV64Cpu::Step VectorUnit::floating_convert() {
   }
   const uint32_t sel = vs1, kind = sel & 7;
   const bool widening = sel >= 8 && sel < 16, narrowing = sel >= 16 && sel < 24;
-  if (sel >= 24) return undefined();
-  if (!widening && !narrowing && (sel > 7 || sel == 4 || sel == 5)) return undefined();
-  if (widening && kind == 5) return undefined();
+  if (sel >= 24) [[unlikely]] return undefined();
+  if (!widening && !narrowing && (sel > 7 || sel == 4 || sel == 5)) [[unlikely]] return undefined();
+  if (widening && kind == 5) [[unlikely]] return undefined();
   const bool float_to_int = kind == 0 || kind == 1 || kind == 6 || kind == 7;
   const bool int_to_float = kind == 2 || kind == 3;
   const bool float_to_float = kind == 4 || (narrowing && kind == 5);
@@ -367,24 +367,24 @@ RiscV64Cpu::Step VectorUnit::floating_convert() {
   uint32_t src_bits = sew, dst_bits = sew;
   if (widening) {
     dst_bits = sew * 2;
-    if (dst_bits > 64) return undefined();
+    if (dst_bits > 64) [[unlikely]] return undefined();
   } else if (narrowing) {
     src_bits = sew * 2;
-    if (src_bits > 64) return undefined();
+    if (src_bits > 64) [[unlikely]] return undefined();
   }
   // half-precision values (Zvfh) are not supported: a float operand has to be 32 or 64 bits
-  if ((float_to_int || float_to_float) && format_bits_unsupported(src_bits)) return undefined();
-  if ((int_to_float || float_to_float) && format_bits_unsupported(dst_bits)) return undefined();
+  if ((float_to_int || float_to_float) && format_bits_unsupported(src_bits)) [[unlikely]] return undefined();
+  if ((int_to_float || float_to_float) && format_bits_unsupported(dst_bits)) [[unlikely]] return undefined();
   const uint32_t src_bytes = src_bits / 8, dst_bytes = dst_bits / 8;
   const int32_t src_emul = lmul_log + (narrowing ? 1 : 0), dst_emul = lmul_log + (widening ? 1 : 0);
-  if (src_emul > 3 || dst_emul > 3) return undefined();
+  if (src_emul > 3 || dst_emul > 3) [[unlikely]] return undefined();
   const uint32_t src_regs = regs_of(src_emul), dst_regs = regs_of(dst_emul);
-  if (!group_ok(vd, dst_regs) || !group_ok(vs2, src_regs) || (!vm && vd == 0)) return undefined();
+  if (!group_ok(vd, dst_regs) || !group_ok(vs2, src_regs) || (!vm && vd == 0)) [[unlikely]] return undefined();
   Env env;
   env.arm = true;
   env.tininess_after = true;
   const bool uses_frm = !(kind == 6 || kind == 7 || sel == 21);
-  if (!c.rounding_mode(7, &env.mode) && uses_frm) return undefined();
+  if (!c.rounding_mode(7, &env.mode) && uses_frm) [[unlikely]] return undefined();
   if (!uses_frm) env.mode = Rounding::TowardZero;
   if (s.vstart >= vl) return ok();
   for (uint64_t i = s.vstart; i < vl; ++i) {

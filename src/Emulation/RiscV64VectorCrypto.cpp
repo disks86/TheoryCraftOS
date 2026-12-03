@@ -23,18 +23,18 @@
 namespace emulation {
 
 RiscV64Cpu::Step VectorUnit::crypto() {
-  if (funct3 != 2 || !vm) return undefined();
+  if (funct3 != 2 || !vm) [[unlikely]] return undefined();
   const bool sha2 = funct6 >= 45 && funct6 <= 47;
-  if (sew != 32 && !(sha2 && sew == 64)) return undefined();
-  if (vl % 4 != 0 || s.vstart % 4 != 0) return undefined();
+  if (sew != 32 && !(sha2 && sew == 64)) [[unlikely]] return undefined();
+  if (vl % 4 != 0 || s.vstart % 4 != 0) [[unlikely]] return undefined();
   const uint32_t regs = regs_of(lmul_log);
   const uint64_t groups = vl / 4;
   auto group_bytes = [&](uint32_t reg, uint64_t g) { return s.v + reg * kVlenBytes + 16 * g; };
-  if ((funct6 == 40 && vs1 <= 3) || (funct6 == 41 && (vs1 <= 3 || vs1 == 7))) {      // vaes*, vaesz
+  if ((funct6 == 40 && vs1 <= 3) || (funct6 == 41 && (vs1 <= 3 || vs1 == 7))) [[unlikely]] {      // vaes*, vaesz
     const bool scalar_key = funct6 == 41;
-    if (!group_ok(vd, regs) || (!scalar_key && !group_ok(vs2, regs))) return undefined();
-    if (scalar_key && vs2 >= 32) return undefined();
-    if (vd >= vs2 && vd < vs2 + regs && !scalar_key && vd != vs2) return undefined();
+    if (!group_ok(vd, regs) || (!scalar_key && !group_ok(vs2, regs))) [[unlikely]] return undefined();
+    if (scalar_key && vs2 >= 32) [[unlikely]] return undefined();
+    if (vd >= vs2 && vd < vs2 + regs && !scalar_key && vd != vs2) [[unlikely]] return undefined();
     if (vs1 == 7 && scalar_key) {      // vaesz.vs: the first round key is added
       for (uint64_t g = s.vstart / 4; g < groups; ++g)
         for (uint32_t i = 0; i < 16; ++i) group_bytes(vd, g)[i] ^= s.v[vs2 * kVlenBytes + i];
@@ -54,7 +54,7 @@ RiscV64Cpu::Step VectorUnit::crypto() {
     return undefined();
   }
   if (funct6 == 34 || funct6 == 42) {      // vaeskf1.vi, vaeskf2.vi: the round number is in the vs1 field
-    if (!group_ok(vd, regs) || !group_ok(vs2, regs)) return undefined();
+    if (!group_ok(vd, regs) || !group_ok(vs2, regs)) [[unlikely]] return undefined();
     for (uint64_t g = s.vstart / 4; g < groups; ++g) {
       uint8_t out[16], second[16];
       for (uint32_t i = 0; i < 16; ++i) second[i] = group_bytes(vs2, g)[i];
@@ -67,7 +67,7 @@ RiscV64Cpu::Step VectorUnit::crypto() {
   }
   if (funct6 == 33 || (funct6 == 40 && vs1 == 16) || (funct6 == 41 && vs1 == 16)) {      // vsm4k.vi, vsm4r.vv, vsm4r.vs
     const bool vs_form = funct6 == 41;
-    if (!group_ok(vd, regs) || (!vs_form && !group_ok(vs2, regs))) return undefined();
+    if (!group_ok(vd, regs) || (!vs_form && !group_ok(vs2, regs))) [[unlikely]] return undefined();
     for (uint64_t g = s.vstart / 4; g < groups; ++g) {
       uint32_t a[4], b[4], out[4];
       for (uint32_t i = 0; i < 4; ++i) {
@@ -82,8 +82,8 @@ RiscV64Cpu::Step VectorUnit::crypto() {
     return ok();
   }
   if (funct6 == 32 || funct6 == 43) {      // vsm3me.vv, vsm3c.vi (element groups of eight)
-    if (vl % 8 != 0 || s.vstart % 8 != 0) return undefined();
-    if (!group_ok(vd, regs) || !group_ok(vs2, regs) || (funct6 == 32 && !group_ok(vs1, regs))) return undefined();
+    if (vl % 8 != 0 || s.vstart % 8 != 0) [[unlikely]] return undefined();
+    if (!group_ok(vd, regs) || !group_ok(vs2, regs) || (funct6 == 32 && !group_ok(vs1, regs))) [[unlikely]] return undefined();
     for (uint64_t g = s.vstart / 8; g < vl / 8; ++g) {
       uint32_t d[8], a[8], b[8], out[8];
       for (uint32_t i = 0; i < 8; ++i) { d[i] = static_cast<uint32_t>(get(vd, 4, 8 * g + i)); a[i] = static_cast<uint32_t>(get(vs2, 4, 8 * g + i)); b[i] = funct6 == 32 ? static_cast<uint32_t>(get(vs1, 4, 8 * g + i)) : 0; }
@@ -95,7 +95,7 @@ RiscV64Cpu::Step VectorUnit::crypto() {
     return ok();
   }
   if (funct6 == 44 || (funct6 == 40 && vs1 == 17)) {      // vghsh.vv, vgmul.vv
-    if (!group_ok(vd, regs) || !group_ok(vs2, regs) || (funct6 == 44 && !group_ok(vs1, regs))) return undefined();
+    if (!group_ok(vd, regs) || !group_ok(vs2, regs) || (funct6 == 44 && !group_ok(vs1, regs))) [[unlikely]] return undefined();
     for (uint64_t g = s.vstart / 4; g < groups; ++g) {
       uint8_t x[16];
       for (uint32_t i = 0; i < 16; ++i) x[i] = group_bytes(vd, g)[i] ^ (funct6 == 44 ? group_bytes(vs1, g)[i] : 0);
@@ -108,7 +108,7 @@ RiscV64Cpu::Step VectorUnit::crypto() {
     return ok();
   }
   if (sha2) {
-    if (!group_ok(vd, regs) || !group_ok(vs2, regs) || !group_ok(vs1, regs) || vd == vs1 || vd == vs2) return undefined();
+    if (!group_ok(vd, regs) || !group_ok(vs2, regs) || !group_ok(vs1, regs) || vd == vs1 || vd == vs2) [[unlikely]] return undefined();
     for (uint64_t g = s.vstart / 4; g < groups; ++g) {
       uint64_t d[4], b2[4], b1[4];
       for (uint32_t i = 0; i < 4; ++i) { d[i] = get(vd, sew_bytes, 4 * g + i); b2[i] = get(vs2, sew_bytes, 4 * g + i); b1[i] = get(vs1, sew_bytes, 4 * g + i); }

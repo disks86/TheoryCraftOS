@@ -145,12 +145,12 @@ FragmentKernel D3d9Program::classify_fragment(uint8_t* varying) const {
 
 NtStatus D3d9Program::emit_svga_tokens(ConstByteView original, List<uint32_t>* out) const {
   const bool vertex = stage_ == graphics::ShaderStage::Vertex;
-  if (!(((major_ == 2 || major_ == 3) && minor_ == 0) || (major_ == 1 && (vertex ? minor_ == 1 : minor_ <= 4))) || original.size() < 8 || original.size() % 4) return status::kNotSupported;   // (a DXBC program has major 4 or 5)
+  if (!(((major_ == 2 || major_ == 3) && minor_ == 0) || (major_ == 1 && (vertex ? minor_ == 1 : minor_ <= 4))) || original.size() < 8 || original.size() % 4) [[unlikely]] return status::kNotSupported;   // (a DXBC program has major 4 or 5)
   if (!vertex && major_ == 1) {
     // (a ps_1_x stream goes as it is: the device takes the model as it takes the others, and a pixel shader needs no declarations of its own)
     ByteReader all(original);
     while (!all.at_end()) {
-      if (!out->push_back(all.le32())) return status::kNoMemory;
+      if (!out->push_back(all.le32())) [[unlikely]] return status::kNoMemory;
     }
     return status::kSuccess;
   }
@@ -163,9 +163,9 @@ NtStatus D3d9Program::emit_svga_tokens(ConstByteView original, List<uint32_t>* o
     }
   }
   if (vertex) {
-    if (temporaries >= (major_ == 3 ? 32u : 12u)) return status::kNotSupported;   // (vs_2_0 has r0..r11, vs_3_0 r0..r31)
+    if (temporaries >= (major_ == 3 ? 32u : 12u)) [[unlikely]] return status::kNotSupported;   // (vs_2_0 has r0..r11, vs_3_0 r0..r31)
     for (const Def& d : defs_.view())
-      if (d.number == 31) return status::kNotSupported;
+      if (d.number == 31) [[unlikely]] return status::kNotSupported;
   }
   const uint32_t position_temp = temporaries;
   int32_t position_register = -1;   // Shader Model 3: the output register declared as the position
@@ -173,22 +173,22 @@ NtStatus D3d9Program::emit_svga_tokens(ConstByteView original, List<uint32_t>* o
   ByteReader in(original);
   auto put = [&](uint32_t v) { return out->push_back(v); };
   const uint32_t version = in.le32();
-  if (!put(version)) return status::kNoMemory;
+  if (!put(version)) [[unlikely]] return status::kNoMemory;
   while (!in.at_end()) {
     const uint32_t token = in.le32();
-    if (!in.ok()) return status::kInvalidParameter;
+    if (!in.ok()) [[unlikely]] return status::kInvalidParameter;
     const uint16_t op = static_cast<uint16_t>(token & 0xFFFF);
     if (token == 0x0000FFFF) {
       if (vertex) {
         // mul oPos, rT, c31
-        if (major_ == 3 && position_register < 0) return status::kNotSupported;
+        if (major_ == 3 && position_register < 0) [[unlikely]] return status::kNotSupported;
         // (oPos in Shader Model 2, the declared output register in 3)
         const uint32_t destination = major_ == 3 ? 0xE00F0000u | static_cast<uint32_t>(position_register) : 0xC00F0000u;
         const uint32_t extra[] = {kMul | (major_ < 2 ? 0u : 3u << 24), destination, 0x80E40000u | position_temp, 0xA0E4001Fu};
         for (uint32_t w : extra)
-          if (!put(w)) return status::kNoMemory;
+          if (!put(w)) [[unlikely]] return status::kNoMemory;
       }
-      if (!put(token)) return status::kNoMemory;
+      if (!put(token)) [[unlikely]] return status::kNoMemory;
       return status::kSuccess;
     }
     uint32_t words = (token >> 24) & 0xF;
@@ -197,13 +197,13 @@ NtStatus D3d9Program::emit_svga_tokens(ConstByteView original, List<uint32_t>* o
     } else if (major_ < 2) {
       // (Shader Model 1 instructions say nothing of their length: it is the opcode's)
       const int n = d3d9_op_parameter_tokens(op);
-      if (n < 0) return status::kInvalidParameter;
+      if (n < 0) [[unlikely]] return status::kInvalidParameter;
       words = static_cast<uint32_t>(n);
     }
-    if (!put(token)) return status::kNoMemory;
+    if (!put(token)) [[unlikely]] return status::kNoMemory;
     for (uint32_t i = 0; i < words; ++i) {
       uint32_t w = in.le32();
-      if (!in.ok()) return status::kInvalidParameter;
+      if (!in.ok()) [[unlikely]] return status::kInvalidParameter;
       if (vertex && op == kDcl && i == 0) {
         // The declaration of an input says what it is: the device's vertex declaration names location 0 the position, 1 the colour, 2.. texture coordinates.
         // (the register is the next word; a sampler or output declaration has no such meaning)
@@ -219,7 +219,7 @@ NtStatus D3d9Program::emit_svga_tokens(ConstByteView original, List<uint32_t>* o
                  (major_ == 3 ? reg_type_of(w) == kTexCrdOut && position_register >= 0 && (w & 0x7FF) == static_cast<uint32_t>(position_register) : reg_type_of(w) == kRastOut && (w & 0x7FF) == 0)) {
         w = (w & ~(0x70000000u | 0x00001800u | 0x7FFu)) | position_temp;   // oPos becomes the temporary
       }
-      if (!put(w)) return status::kNoMemory;
+      if (!put(w)) [[unlikely]] return status::kNoMemory;
     }
   }
   return status::kInvalidParameter;   // (no end token)

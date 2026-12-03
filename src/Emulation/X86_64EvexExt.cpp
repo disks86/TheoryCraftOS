@@ -54,7 +54,7 @@ X86_64Cpu::Step X86_64Cpu::evex_ext(GuestMemory& m, const EvexOp& defn) {
 
   switch (def->kind) {
     case kVnni: {
-      if (!ev_read_rm(m, &b, 32, true, true)) return Step::Fault;
+      if (!ev_read_rm(m, &b, 32, true, true)) [[unlikely]] return Step::Fault;
       for (uint32_t i = 0; i < vl / 32; ++i) {
         int64_t sum = 0;
         if (def->sub < 2) {
@@ -71,7 +71,7 @@ X86_64Cpu::Step X86_64Cpu::evex_ext(GuestMemory& m, const EvexOp& defn) {
       return finish();
     }
     case kDot: {      // AVX-VNNI-INT8 / INT16: four bytes (or two words) of each dword multiplied and added to the accumulator, with the signedness the sub value says
-      if (!ev_read_rm(m, &b, 32, true, true)) return Step::Fault;
+      if (!ev_read_rm(m, &b, 32, true, true)) [[unlikely]] return Step::Fault;
       const bool sixteen = def->sub & 16, a_signed = def->sub & 8, b_signed = def->sub & 4, saturate = def->sub & 1;
       const uint32_t width = sixteen ? 16 : 8, count = sixteen ? 2 : 4;
       const bool unsigned_accumulator = !a_signed && !b_signed;
@@ -93,7 +93,7 @@ X86_64Cpu::Step X86_64Cpu::evex_ext(GuestMemory& m, const EvexOp& defn) {
       return finish();
     }
     case kMadd52: {
-      if (!ev_read_rm(m, &b, 64, true, true)) return Step::Fault;
+      if (!ev_read_rm(m, &b, 64, true, true)) [[unlikely]] return Step::Fault;
       const uint64_t mask52 = (uint64_t{1} << 52) - 1;
       for (uint32_t i = 0; i < vl / 64; ++i) {
         uint64_t hi, lo;
@@ -105,7 +105,7 @@ X86_64Cpu::Step X86_64Cpu::evex_ext(GuestMemory& m, const EvexOp& defn) {
       return finish();
     }
     case kMultishift: {
-      if (!ev_read_rm(m, &b, 64, true, false)) return Step::Fault;
+      if (!ev_read_rm(m, &b, 64, true, false)) [[unlikely]] return Step::Fault;
       for (uint32_t i = 0; i < vl / 64; ++i) {
         for (uint32_t j = 0; j < 8; ++j) {
           const uint32_t c = static_cast<uint32_t>(element(a, 8, 8 * i + j)) & 63;
@@ -117,7 +117,7 @@ X86_64Cpu::Step X86_64Cpu::evex_ext(GuestMemory& m, const EvexOp& defn) {
       return finish();
     }
     case kShufBit: {
-      if (!ev_read_rm(m, &b, 8, false, false)) return Step::Fault;
+      if (!ev_read_rm(m, &b, 8, false, false)) [[unlikely]] return Step::Fault;
       uint64_t bits = 0;
       for (uint32_t q = 0; q < vl / 64; ++q)
         for (uint32_t j = 0; j < 8; ++j) {
@@ -128,7 +128,7 @@ X86_64Cpu::Step X86_64Cpu::evex_ext(GuestMemory& m, const EvexOp& defn) {
       return finish();
     }
     case kShift2: case kShift2Var: {
-      if (!ev_read_rm(m, &b, elem, broadcastable, true)) return Step::Fault;
+      if (!ev_read_rm(m, &b, elem, broadcastable, true)) [[unlikely]] return Step::Fault;
       const uint32_t n = vl / elem;
       for (uint32_t i = 0; i < n; ++i) {
         const uint64_t x = element(a, elem, i), y = element(b, elem, i), d = element(old_dest, elem, i);
@@ -153,7 +153,7 @@ X86_64Cpu::Step X86_64Cpu::evex_ext(GuestMemory& m, const EvexOp& defn) {
     }
     case kGfAffine: case kGfMul: {
       const bool affine = def->kind == kGfAffine;
-      if (!ev_read_rm(m, &b, affine ? 64 : 8, affine, !affine)) return Step::Fault;
+      if (!ev_read_rm(m, &b, affine ? 64 : 8, affine, !affine)) [[unlikely]] return Step::Fault;
       for (uint32_t i = 0; i < vl / 8; ++i) {
         const uint8_t x = static_cast<uint8_t>(element(a, 8, i));
         if (!affine) {
@@ -175,7 +175,7 @@ X86_64Cpu::Step X86_64Cpu::evex_ext(GuestMemory& m, const EvexOp& defn) {
       return finish();
     }
     case kBf16: {
-      if (!ev_read_rm(m, &b, 32, true, false)) return Step::Fault;
+      if (!ev_read_rm(m, &b, 32, true, false)) [[unlikely]] return Step::Fault;
       if (def->sub == 2) {      // vdpbf16ps
         softfloat::Env env;
         env.mode = softfloat::Rounding::NearestEven;
@@ -214,7 +214,7 @@ X86_64Cpu::Step X86_64Cpu::evex_ext(GuestMemory& m, const EvexOp& defn) {
       return finish();
     }
     case kAesNi: case kClmul: {
-      if (!ev_read_rm(m, &b, 64, false, false)) return Step::Fault;
+      if (!ev_read_rm(m, &b, 64, false, false)) [[unlikely]] return Step::Fault;
       for (uint32_t l = 0; l < vl / 128; ++l) {
         Xmm x, y;
         x.lo = a.q[2 * l]; x.hi = a.q[2 * l + 1];
@@ -232,7 +232,7 @@ X86_64Cpu::Step X86_64Cpu::evex_ext(GuestMemory& m, const EvexOp& defn) {
       return finish();
     }
     case kDbpsadbw: {      // double block packed sum of absolute differences
-      if (!ev_read_rm(m, &b, 16, false, false)) return Step::Fault;
+      if (!ev_read_rm(m, &b, 16, false, false)) [[unlikely]] return Step::Fault;
       for (uint32_t l = 0; l < vl / 128; ++l) {
         uint8_t x[16], y[16], t[16];
         lane_bytes(a, l, x);
@@ -255,7 +255,7 @@ X86_64Cpu::Step X86_64Cpu::evex_ext(GuestMemory& m, const EvexOp& defn) {
       return finish();
     }
     case kBroadcastMask: {
-      if (ev_.memory) return fail(6);
+      if (ev_.memory) [[unlikely]] return fail(6);
       const uint64_t k = s_.k[d_.rm & 7];
       if (def->sub == 0) for (uint32_t i = 0; i < vl / 64; ++i) result.q[i] = k & 0xFF;
       else for (uint32_t i = 0; i < vl / 32; ++i) set_element(result, 32, i, k & 0xFFFF);

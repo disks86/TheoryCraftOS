@@ -1172,7 +1172,7 @@ class TreeBuilder {
   }
   bool push(Node* n) {
     if (open_.count() >= kMaxDepth) return false;
-    if (!open_.push_back(n)) {
+    if (!open_.push_back(n)) [[unlikely]] {
       failed_ = true;
       return false;
     }
@@ -1284,7 +1284,7 @@ class TreeBuilder {
   // An element for a tag token. `ns` is null for HTML.
   Node* create_for(const Token& t, const char* ns) {
     Node* el = make_element(t.name.view());
-    if (!el) return nullptr;
+    if (!el) [[unlikely]] return nullptr;
     if (ns) {
       el->ns_set = true;
       el->ns.assign(ns);
@@ -1314,7 +1314,7 @@ class TreeBuilder {
   }
   Node* clone_for_formatting(const Node* src) {
     Node* el = make_element(src->name.view());
-    if (!el) return nullptr;
+    if (!el) [[unlikely]] return nullptr;
     el->ns_set = src->ns_set;
     el->ns.assign(src->ns.view());
     el->qname.assign(src->qname.view());
@@ -1329,7 +1329,7 @@ class TreeBuilder {
 
   Node* insert_element(const Token& t, const char* ns = nullptr, bool push_it = true) {
     Node* el = create_for(t, ns);
-    if (!el) return nullptr;
+    if (!el) [[unlikely]] return nullptr;
     const Place p = appropriate_place();
     put(p.parent, p.before, el);
     if (push_it) push(el);
@@ -2865,7 +2865,7 @@ bool build_document(Document& doc, StringView html, IScriptRunner* scripts) {
 
 static Node* parse_in_context(Document& doc, StringView html, Node* context, bool allow_shadow_roots = false) {
   Node* fragment = doc.create_fragment();
-  if (!fragment) return nullptr;
+  if (!fragment) [[unlikely]] return nullptr;
   TreeBuilder builder(doc, nullptr, fragment, context, allow_shadow_roots);
   const bool ok = builder.run(html);
   adopt_template_contents(doc);
@@ -2874,7 +2874,7 @@ static Node* parse_in_context(Document& doc, StringView html, Node* context, boo
 
 Node* parse_fragment(Document& doc, StringView html, StringView context_tag) {
   Node* context = doc.create_element(context_tag);
-  if (!context) return nullptr;
+  if (!context) [[unlikely]] return nullptr;
   return parse_in_context(doc, html, context);
 }
 
@@ -2883,12 +2883,12 @@ DomError set_inner_html(Node* element, StringView html, bool allow_shadow_roots)
   Node* context = element;
   if (element->type == NodeType::Fragment) {   // (a shadow root or fragment: parsed as for a <body>)
     context = element->owner->create_element("body");
-    if (!context) return DomError::OutOfMemory;
+    if (!context) [[unlikely]] return DomError::OutOfMemory;
   }
   Node* fragment = parse_in_context(*element->owner, html, context, allow_shadow_roots);
-  if (!fragment) return DomError::OutOfMemory;
+  if (!fragment) [[unlikely]] return DomError::OutOfMemory;
   Node* target = element->is_tag("template") ? template_content(element) : element;   // (a template's markup is its content)
-  if (!target) return DomError::OutOfMemory;
+  if (!target) [[unlikely]] return DomError::OutOfMemory;
   return replace_children(target, fragment);
 }
 

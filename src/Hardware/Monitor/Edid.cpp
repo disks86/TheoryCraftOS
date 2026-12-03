@@ -177,7 +177,7 @@ bool block_checksum_ok(const uint8_t* b) {
 
 bool looks_like_edid(ConstByteView d) {
   static const uint8_t kHeader[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
-  if (d.size() < kBlock) return false;
+  if (d.size() < kBlock) [[unlikely]] return false;
   for (int i = 0; i < 8; ++i)
     if (d[i] != kHeader[i]) return false;
   return true;

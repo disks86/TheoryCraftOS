@@ -179,15 +179,15 @@ void Ppgtt32::abandon() {
 
 bool Ppgtt32::initialize(bool four_level) {
   release();
-  if (!pages_.allocate_page(&scratch_page_, &scratch_dma_) || !pages_.allocate_page(&scratch_table_, &scratch_table_dma_)) { release(); return false; }
+  if (!pages_.allocate_page(&scratch_page_, &scratch_dma_) || !pages_.allocate_page(&scratch_table_, &scratch_table_dma_)) [[unlikely]] { release(); return false; }
   for (uint64_t& e : scratch_table_) e = ppgtt_pte(scratch_dma_, Caching::Cached);
   for (uint32_t i = 0; i < 4; ++i) {
-    if (!pages_.allocate_page(&directories_[i], &directories_dma_[i])) { release(); return false; }
+    if (!pages_.allocate_page(&directories_[i], &directories_dma_[i])) [[unlikely]] { release(); return false; }
     for (uint64_t& e : directories_[i]) e = ppgtt_pde(scratch_table_dma_, Caching::Cached);
   }
   if (four_level) {
     if (!pages_.allocate_page(&scratch_pd_, &scratch_pd_dma_) || !pages_.allocate_page(&scratch_pdpt_, &scratch_pdpt_dma_) || !pages_.allocate_page(&pdpt_, &pdpt_dma_) ||
-        !pages_.allocate_page(&pml4_, &pml4_dma_)) {
+        !pages_.allocate_page(&pml4_, &pml4_dma_)) [[unlikely]] {
       release();
       return false;
     }
@@ -209,7 +209,7 @@ bool Ppgtt32::map(uint64_t gpu_address, uint64_t dma_address) {
   const uint32_t pte = static_cast<uint32_t>((gpu_address >> 12) & 511);
   const uint32_t slot = dir * kEntriesPerPage + pde;
   if (tables_[slot].empty()) {
-    if (!pages_.allocate_page(&tables_[slot], &tables_dma_[slot])) return false;
+    if (!pages_.allocate_page(&tables_[slot], &tables_dma_[slot])) [[unlikely]] return false;
     for (uint64_t& e : tables_[slot]) e = ppgtt_pte(scratch_dma_, Caching::Cached);
     directories_[dir][pde] = ppgtt_pde(tables_dma_[slot], Caching::Cached);
   }

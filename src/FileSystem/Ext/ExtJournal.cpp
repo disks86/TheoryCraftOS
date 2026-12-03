@@ -58,14 +58,14 @@ struct Revoke {
 // Replays the journal and leaves it empty. Unsupported (nothing changed) if the journal is not one this code can replay.
 Status ExtFileSystem::replay_journal() {
   const uint32_t number = sb32(kSbJournalInum);
-  if (number == 0 || number > inodes_count_) return Status::Unsupported;  // a journal on a device of its own
+  if (number == 0 || number > inodes_count_) [[unlikely]] return Status::Unsupported;  // a journal on a device of its own
   Inode journal;
   Status s = read_inode(number, &journal);
-  if (s != Status::Ok) return s;
-  if (!journal.is_regular()) return Status::Corrupt;
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (!journal.is_regular()) [[unlikely]] return Status::Corrupt;
 
   ByteBuffer block(allocator_), data(allocator_);
-  if (!block.put_zeros(block_size_) || !data.put_zeros(block_size_)) return Status::OutOfMemory;
+  if (!block.put_zeros(block_size_) || !data.put_zeros(block_size_)) [[unlikely]] return Status::OutOfMemory;
   auto disk_block = [&](uint64_t index, uint64_t* disk) {
     uint64_t run = 0;
     const Status m = map_run(journal, index, 1, disk, &run);
@@ -79,17 +79,17 @@ Status ExtFileSystem::replay_journal() {
   };
 
   s = load(0, block);
-  if (s != Status::Ok) return s;
-  if (be32(block.view(), 0) != kJournalMagic) return Status::Corrupt;
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (be32(block.view(), 0) != kJournalMagic) [[unlikely]] return Status::Corrupt;
   const uint32_t super_type = be32(block.view(), 4);
-  if (super_type != kBlockSuperV1 && super_type != kBlockSuperV2) return Status::Corrupt;
-  if (be32(block.view(), 0x0C) != block_size_) return Status::Corrupt;
+  if (super_type != kBlockSuperV1 && super_type != kBlockSuperV2) [[unlikely]] return Status::Corrupt;
+  if (be32(block.view(), 0x0C) != block_size_) [[unlikely]] return Status::Corrupt;
   const uint32_t length = be32(block.view(), 0x10), first = be32(block.view(), 0x14), sequence = be32(block.view(), 0x18),
                  start = be32(block.view(), 0x1C);
   const uint32_t features = super_type == kBlockSuperV2 ? be32(block.view(), 0x28) : 0;
-  if (features & ~(kJournalIncompatRevoke | kJournalIncompat64Bit | kJournalIncompatAsyncCommit | kJournalIncompatCsumV2 | kJournalIncompatCsumV3))
+  if (features & ~(kJournalIncompatRevoke | kJournalIncompat64Bit | kJournalIncompatAsyncCommit | kJournalIncompatCsumV2 | kJournalIncompatCsumV3)) [[unlikely]]
     return Status::Unsupported;
-  if (length < 2 || uint64_t{length} * block_size_ > journal.size() || first < 1 || first >= length || start >= length) return Status::Corrupt;
+  if (length < 2 || uint64_t{length} * block_size_ > journal.size() || first < 1 || first >= length || start >= length) [[unlikely]] return Status::Corrupt;
   if (start == 0) return Status::Ok;  // nothing in the journal
 
   const bool wide = (features & kJournalIncompat64Bit) != 0;
@@ -107,7 +107,7 @@ Status ExtFileSystem::replay_journal() {
     for (uint32_t visited = 0; visited <= length; ++visited) {
       if (pass != 0 && next == end_transaction) break;
       s = load(position, block);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       if (be32(block.view(), 0) != kJournalMagic || be32(block.view(), 8) != next) break;
       const uint32_t type = be32(block.view(), 4);
       if (type == kBlockDescriptor) {
@@ -126,12 +126,12 @@ Status ExtFileSystem::replay_journal() {
             }
             if (low < revoked.count() && revoked[low].block == target && revoked[low].sequence >= next) skip = true;
             if (!skip) {
-              if (target >= blocks_count_) return Status::Corrupt;
+              if (target >= blocks_count_) [[unlikely]] return Status::Corrupt;
               s = load(data_position, data);
-              if (s != Status::Ok) return s;
+              if (s != Status::Ok) [[unlikely]] return s;
               if (flags & kTagEscape) put_be32(data.writable_view(), 0, kJournalMagic);  // (the journal stored it zeroed so as not to look like its own block)
               s = write_block(target, data.view());
-              if (s != Status::Ok) return s;
+              if (s != Status::Ok) [[unlikely]] return s;
             }
           }
           data_position = advance(data_position);
@@ -146,7 +146,7 @@ Status ExtFileSystem::replay_journal() {
         if (pass == 1) {
           const uint32_t used = be32(block.view(), 12);
           const uint32_t size = wide ? 8 : 4;
-          if (used > block_size_) return Status::Corrupt;
+          if (used > block_size_) [[unlikely]] return Status::Corrupt;
           for (uint32_t offset = 16; offset + size <= used; offset += size) {
             uint64_t target = be32(block.view(), offset);
             if (wide) target = (target << 32) | be32(block.view(), offset + 4);
@@ -162,7 +162,7 @@ Status ExtFileSystem::replay_journal() {
               Revoke record;
               record.block = target;
               record.sequence = next;
-              if (!revoked.insert(low, record)) return Status::OutOfMemory;
+              if (!revoked.insert(low, record)) [[unlikely]] return Status::OutOfMemory;
             }
           }
         }
@@ -178,7 +178,7 @@ Status ExtFileSystem::replay_journal() {
   uint64_t disk = 0;
   s = load(0, block);
   if (s == Status::Ok) s = disk_block(0, &disk);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   put_be32(block.writable_view(), 0x1C, 0);
   put_be32(block.writable_view(), 0x18, end_transaction + 1);
   return write_block(disk, block.view());
@@ -187,24 +187,24 @@ Status ExtFileSystem::replay_journal() {
 // Replays the journal, then reads the volume again (the replay rewrote blocks of it, the superblock and group descriptors among them) and
 // marks it as needing no recovery.
 Status ExtFileSystem::recover() {
-  if (!(compat_ & kCompatHasJournal)) return Status::Unsupported;
+  if (!(compat_ & kCompatHasJournal)) [[unlikely]] return Status::Unsupported;
   writable_ = true;  // (the replay writes to a volume that is not clean)
   Status s = replay_journal();
-  if (s != Status::Ok) {
+  if (s != Status::Ok) [[unlikely]] {
     writable_ = false;
     return s;
   }
   s = load_volume();
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   writable_ = true;
   incompat_ &= ~kIncompatRecover;
   wr32(sb_.writable_view(), kSbFeatureIncompat, incompat_);
   s = write_super();
-  if (s != Status::Ok) {
+  if (s != Status::Ok) [[unlikely]] {
     writable_ = false;
     return s;
   }
-  if (!device_.flush()) return Status::IoError;
+  if (!device_.flush()) [[unlikely]] return Status::IoError;
   decide_writable();
   return Status::Ok;
 }

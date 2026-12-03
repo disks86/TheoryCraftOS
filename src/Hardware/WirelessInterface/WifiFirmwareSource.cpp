@@ -43,13 +43,13 @@ bool wifi_firmware_name_valid(StringView name) {
 bool FileSystemFirmwareSource::read(const char* name, ByteBuffer& out) {
   if (!name || !wifi_firmware_name_valid(StringView(name))) return false;
   String path(allocator_);
-  if (!path.assign("/firmware/") || !path.append(StringView(name))) return false;
+  if (!path.assign("/firmware/") || !path.append(StringView(name))) [[unlikely]] return false;
   UniquePointer<filesystem::IFile> file;
   if (file_system_.open_file(StringView(path.c_str()), filesystem::OpenMode::Read, &file) != filesystem::Status::Ok || !file) return false;
   const uint64_t size = file->size();
   if (size == 0 || size > kMaxBytes) return false;
   out.clear();
-  if (!out.put_zeros(size)) return false;
+  if (!out.put_zeros(size)) [[unlikely]] return false;
   uint64_t got = 0;
   if (file->read(0, out.writable_view(), &got) != filesystem::Status::Ok || got != size) {
     out.clear();

@@ -112,19 +112,19 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
   // The stream's profile must be the one of the decoder's profile (Main: 0; High: 1; Professional: 2), and the format one the profile has (5.5.2: profile 0 is 8 or 10
   // bits 4:2:0 or monochrome, profile 1 8 or 10 bits 4:4:4, profile 2 12 bits of any layout or 8 or 10 bits 4:2:2 or monochrome).
   const uint32_t wanted = config_.profile == DxvaProfile::Av1VldProfile0 ? 0 : config_.profile == DxvaProfile::Av1VldProfile1 ? 1 : 2;
-  if (pp.seq_profile > 2) {
+  if (pp.seq_profile > 2) [[unlikely]] {
     *why = "AV1: seq_profile out of range";
     return DxvaResult::Invalid;
   }
-  if (pp.seq_profile != wanted) {
+  if (pp.seq_profile != wanted) [[unlikely]] {
     *why = wanted == 0 ? "AV1: only the Main profile (seq_profile 0) is decoded by a profile 0 decoder" : "AV1: the stream's seq_profile is not the one of the decoder's profile";
     return DxvaResult::Unsupported;
   }
-  if (pp.bitdepth != 8 && pp.bitdepth != 10 && pp.bitdepth != 12) {
+  if (pp.bitdepth != 8 && pp.bitdepth != 10 && pp.bitdepth != 12) [[unlikely]] {
     *why = "AV1: bitdepth out of range";
     return DxvaResult::Invalid;
   }
-  if ((mono && (!ss_x || !ss_y)) || (!ss_x && ss_y)) {
+  if ((mono && (!ss_x || !ss_y)) || (!ss_x && ss_y)) [[unlikely]] {
     *why = "AV1: a chroma subsampling AV1 does not have (monochrome sets both flags; there is no 4:4:0)";
     return DxvaResult::Invalid;
   }
@@ -135,7 +135,7 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
     case 1: legal = pp.bitdepth != 12 && i444; break;
     default: legal = pp.bitdepth == 12 || i422 || mono; break;
   }
-  if (!legal) {
+  if (!legal) [[unlikely]] {
     *why = "AV1: the bit depth and chroma layout are not ones of seq_profile (5.5.2)";
     return DxvaResult::Invalid;
   }
@@ -153,7 +153,7 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
     case S::Y210: fits = pp.bitdepth == 10 && i422; break;
     case S::Y216: fits = pp.bitdepth == 12 && i422; break;
   }
-  if (!fits) {
+  if (!fits) [[unlikely]] {
     *why = "AV1: the frame's bit depth or chroma layout does not match the decoder's output format";
     return DxvaResult::Invalid;
   }
@@ -179,7 +179,7 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
   seq.ref_frame_mvs = bit(coding, c::kEnableRefFrameMvs);
   seq.order_hint_n_bits = pp.order_hint_bits;
   seq.order_hint = pp.order_hint_bits != 0;
-  if (pp.order_hint_bits > 8) return DxvaResult::Invalid;
+  if (pp.order_hint_bits > 8) [[unlikely]] return DxvaResult::Invalid;
   seq.super_res = bit(coding, c::kSuperres);
   seq.cdef = bit(coding, c::kCdef);
   seq.restoration = bit(coding, c::kRestoration);
@@ -196,9 +196,9 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
   hdr.show_frame = bit(format, 2);
   hdr.showable_frame = bit(format, 3);
   if (pp.width == 0 || pp.height == 0 || pp.width > 65536 || pp.height > 65536 || pp.max_width > 65536 || pp.max_height > 65536 || pp.width > pp.max_width ||
-      pp.height > pp.max_height)
+      pp.height > pp.max_height) [[unlikely]]
     return DxvaResult::Invalid;
-  if (pp.width > config_.width || pp.height > config_.height) {
+  if (pp.width > config_.width || pp.height > config_.height) [[unlikely]] {
     *why = "AV1: the frame is larger than the decoder's surfaces";
     return DxvaResult::Invalid;
   }
@@ -208,7 +208,7 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
   hdr.render_height = hdr.height;
   hdr.super_res.enabled = bit(coding, c::kSuperres);
   if (hdr.super_res.enabled) {
-    if (pp.superres_denom < 9 || pp.superres_denom > 16) return DxvaResult::Invalid;
+    if (pp.superres_denom < 9 || pp.superres_denom > 16) [[unlikely]] return DxvaResult::Invalid;
     const int d = hdr.super_res.width_scale_denominator = pp.superres_denom;
     hdr.width[0] = imax((hdr.width[1] * 8 + (d >> 1)) / d, imin(16, hdr.width[1]));
   } else {
@@ -219,13 +219,13 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
   hdr.disable_cdf_update = bit(coding, c::kDisableCdfUpdate);
   hdr.allow_screen_content_tools = bit(coding, c::kScreenContentTools);
   hdr.force_integer_mv = intra ? 1 : bit(coding, c::kIntegerMv);
-  if (pp.primary_ref_frame > av1::PRIMARY_REF_NONE || (intra && pp.primary_ref_frame != av1::PRIMARY_REF_NONE)) return DxvaResult::Invalid;
+  if (pp.primary_ref_frame > av1::PRIMARY_REF_NONE || (intra && pp.primary_ref_frame != av1::PRIMARY_REF_NONE)) [[unlikely]] return DxvaResult::Invalid;
   hdr.primary_ref_frame = pp.primary_ref_frame;
   hdr.allow_intrabc = bit(coding, c::kIntrabc);
-  if (hdr.allow_intrabc && (!intra || !hdr.allow_screen_content_tools || hdr.super_res.enabled)) return DxvaResult::Invalid;
+  if (hdr.allow_intrabc && (!intra || !hdr.allow_screen_content_tools || hdr.super_res.enabled)) [[unlikely]] return DxvaResult::Invalid;
   for (int i = 0; i < av1::REFS_PER_FRAME; ++i) {
     const uint8_t slot = pp.frame_refs[i].Index;
-    if (!intra && slot >= av1::NUM_REF_FRAMES) {
+    if (!intra && slot >= av1::NUM_REF_FRAMES) [[unlikely]] {
       *why = "AV1: frame_refs[].Index names no reference slot";
       return DxvaResult::Invalid;
     }
@@ -233,7 +233,7 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
   }
   if (!intra) {
     hdr.hp = hdr.force_integer_mv ? 0 : bit(coding, c::kHighPrecisionMv);
-    if (pp.interp_filter > av1::FILTER_SWITCHABLE) return DxvaResult::Invalid;
+    if (pp.interp_filter > av1::FILTER_SWITCHABLE) [[unlikely]] return DxvaResult::Invalid;
     hdr.subpel_filter_mode = static_cast<av1::FilterMode>(pp.interp_filter);
     hdr.switchable_motion_mode = bit(coding, c::kSwitchableMotionMode);
     hdr.use_ref_frame_mvs = bit(coding, c::kUseRefFrameMvs) && seq.ref_frame_mvs && seq.order_hint;
@@ -244,28 +244,28 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
   const int sb_log2 = 6 + seq.sb128;
   const int sbw = (hdr.width[0] + (1 << sb_log2) - 1) >> sb_log2, sbh = (hdr.height + (1 << sb_log2) - 1) >> sb_log2;
   const int max_tile_width_sb = 4096 >> sb_log2;
-  if (pp.tiles.cols == 0 || pp.tiles.rows == 0 || pp.tiles.cols > av1::MAX_TILE_COLS || pp.tiles.rows > av1::MAX_TILE_ROWS) return DxvaResult::Invalid;
+  if (pp.tiles.cols == 0 || pp.tiles.rows == 0 || pp.tiles.cols > av1::MAX_TILE_COLS || pp.tiles.rows > av1::MAX_TILE_ROWS) [[unlikely]] return DxvaResult::Invalid;
   hdr.tiling.cols = pp.tiles.cols;
   hdr.tiling.rows = pp.tiles.rows;
   int start = 0;
   for (int i = 0; i < hdr.tiling.cols; ++i) {
     const int w = pp.tiles.widths[i];
-    if (w < 1 || w > max_tile_width_sb || w > sbw - start) return DxvaResult::Invalid;
+    if (w < 1 || w > max_tile_width_sb || w > sbw - start) [[unlikely]] return DxvaResult::Invalid;
     hdr.tiling.col_start_sb[i] = static_cast<uint16_t>(start);
     start += w;
   }
-  if (start != sbw) return DxvaResult::Invalid;
+  if (start != sbw) [[unlikely]] return DxvaResult::Invalid;
   hdr.tiling.col_start_sb[hdr.tiling.cols] = static_cast<uint16_t>(sbw);
   start = 0;
   for (int i = 0; i < hdr.tiling.rows; ++i) {
     const int h = pp.tiles.heights[i];
-    if (h < 1 || h > sbh - start) return DxvaResult::Invalid;
+    if (h < 1 || h > sbh - start) [[unlikely]] return DxvaResult::Invalid;
     hdr.tiling.row_start_sb[i] = static_cast<uint16_t>(start);
     start += h;
   }
-  if (start != sbh) return DxvaResult::Invalid;
+  if (start != sbh) [[unlikely]] return DxvaResult::Invalid;
   hdr.tiling.row_start_sb[hdr.tiling.rows] = static_cast<uint16_t>(sbh);
-  if (pp.tiles.context_update_id >= hdr.tiling.cols * hdr.tiling.rows) return DxvaResult::Invalid;
+  if (pp.tiles.context_update_id >= hdr.tiling.cols * hdr.tiling.rows) [[unlikely]] return DxvaResult::Invalid;
   hdr.tiling.update = pp.tiles.context_update_id;
   int log2 = 0;
   while ((1 << log2) < hdr.tiling.cols) ++log2;
@@ -279,7 +279,7 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
   // quantization
   auto delta_ok = [](int v) { return v >= -64 && v <= 63; };
   const auto& q = pp.quantization;
-  if (!delta_ok(q.y_dc_delta_q) || !delta_ok(q.u_dc_delta_q) || !delta_ok(q.v_dc_delta_q) || !delta_ok(q.u_ac_delta_q) || !delta_ok(q.v_ac_delta_q))
+  if (!delta_ok(q.y_dc_delta_q) || !delta_ok(q.u_dc_delta_q) || !delta_ok(q.v_dc_delta_q) || !delta_ok(q.u_ac_delta_q) || !delta_ok(q.v_ac_delta_q)) [[unlikely]]
     return DxvaResult::Invalid;
   hdr.quant.yac = q.base_qindex;
   hdr.quant.ydc_delta = q.y_dc_delta_q;
@@ -291,7 +291,7 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
   }
   hdr.quant.qm = q.qm_y != 0xFF;
   if (hdr.quant.qm) {
-    if (q.qm_y > 15 || q.qm_u > 15 || q.qm_v > 15) return DxvaResult::Invalid;
+    if (q.qm_y > 15 || q.qm_u > 15 || q.qm_v > 15) [[unlikely]] return DxvaResult::Invalid;
     hdr.quant.qm_y = q.qm_y;
     hdr.quant.qm_u = q.qm_u;
     hdr.quant.qm_v = q.qm_v;
@@ -306,7 +306,7 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
     hdr.segmentation.update_map = bit(sg.ControlFlags, 1);
     hdr.segmentation.update_data = bit(sg.ControlFlags, 2);
     hdr.segmentation.temporal = hdr.segmentation.update_map && bit(sg.ControlFlags, 3);
-    if (hdr.primary_ref_frame == av1::PRIMARY_REF_NONE && !hdr.segmentation.update_map) return DxvaResult::Invalid;   // (5.9.14: inferred 1)
+    if (hdr.primary_ref_frame == av1::PRIMARY_REF_NONE && !hdr.segmentation.update_map) [[unlikely]] return DxvaResult::Invalid;   // (5.9.14: inferred 1)
     static const int kMax[6] = {255, 63, 63, 63, 63, 7};
     for (int i = 0; i < av1::MAX_SEGMENTS; ++i) {
       av1::SegmentationData& d = hdr.segmentation.seg_data.d[i];
@@ -314,7 +314,7 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
       for (int j = 0; j < 6; ++j) {
         if (!bit(mask, j)) continue;
         const int v = sg.feature_data[i][j];
-        if (j == 5 ? (v < 0 || v > kMax[j]) : (v < -kMax[j] || v > kMax[j])) return DxvaResult::Invalid;
+        if (j == 5 ? (v < 0 || v > kMax[j]) : (v < -kMax[j] || v > kMax[j])) [[unlikely]] return DxvaResult::Invalid;
       }
       if (bit(mask, 0)) d.delta_q = sg.feature_data[i][0];
       if (bit(mask, 1)) d.delta_lf_y_v = static_cast<int8_t>(sg.feature_data[i][1]);
@@ -334,11 +334,11 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
   const auto& lf = pp.loop_filter;
   hdr.delta.q.present = bit(q.ControlFlags, 0);
   if (hdr.delta.q.present) {
-    if (!hdr.quant.yac) return DxvaResult::Invalid;
+    if (!hdr.quant.yac) [[unlikely]] return DxvaResult::Invalid;
     hdr.delta.q.res_log2 = static_cast<uint8_t>(bits(q.ControlFlags, 1, 2));
     hdr.delta.lf.present = bit(lf.ControlFlags, 3);
     if (hdr.delta.lf.present) {
-      if (hdr.allow_intrabc || lf.delta_lf_res > 3) return DxvaResult::Invalid;
+      if (hdr.allow_intrabc || lf.delta_lf_res > 3) [[unlikely]] return DxvaResult::Invalid;
       hdr.delta.lf.res_log2 = lf.delta_lf_res;
       hdr.delta.lf.multi = bit(lf.ControlFlags, 2);
     }
@@ -360,7 +360,7 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
     hdr.loopfilter.mode_ref_delta_update = 1;
     hdr.loopfilter.mode_ref_deltas = {{0, 0}, {1, 0, 0, 0, -1, 0, -1, -1}};
   } else {
-    if (lf.filter_level[0] > 63 || lf.filter_level[1] > 63 || lf.filter_level_u > 63 || lf.filter_level_v > 63 || lf.sharpness_level > 7) return DxvaResult::Invalid;
+    if (lf.filter_level[0] > 63 || lf.filter_level[1] > 63 || lf.filter_level_u > 63 || lf.filter_level_v > 63 || lf.sharpness_level > 7) [[unlikely]] return DxvaResult::Invalid;
     hdr.loopfilter.level_y[0] = lf.filter_level[0];
     hdr.loopfilter.level_y[1] = lf.filter_level[1];
     if (!mono) {
@@ -371,11 +371,11 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
     hdr.loopfilter.mode_ref_delta_enabled = bit(lf.ControlFlags, 0);
     hdr.loopfilter.mode_ref_delta_update = bit(lf.ControlFlags, 1);
     for (int i = 0; i < 8; ++i) {
-      if (!delta_ok(lf.ref_deltas[i])) return DxvaResult::Invalid;
+      if (!delta_ok(lf.ref_deltas[i])) [[unlikely]] return DxvaResult::Invalid;
       hdr.loopfilter.mode_ref_deltas.ref_delta[i] = lf.ref_deltas[i];
     }
     for (int i = 0; i < 2; ++i) {
-      if (!delta_ok(lf.mode_deltas[i])) return DxvaResult::Invalid;
+      if (!delta_ok(lf.mode_deltas[i])) [[unlikely]] return DxvaResult::Invalid;
       hdr.loopfilter.mode_ref_deltas.mode_delta[i] = lf.mode_deltas[i];
     }
   }
@@ -386,7 +386,7 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
     hdr.cdef.n_bits = static_cast<uint8_t>(bits(pp.cdef.ControlFlags, 2, 2));
     for (int i = 0; i < (1 << hdr.cdef.n_bits); ++i) {
       const uint8_t y = pp.cdef.y_strengths[i], uv = pp.cdef.uv_strengths[i];
-      if ((y & 0x3F) > 15 || (uv & 0x3F) > 15) return DxvaResult::Invalid;
+      if ((y & 0x3F) > 15 || (uv & 0x3F) > 15) [[unlikely]] return DxvaResult::Invalid;
       hdr.cdef.y_strength[i] = static_cast<uint8_t>(((y & 0x3F) << 2) | (y >> 6));
       if (!mono) hdr.cdef.uv_strength[i] = static_cast<uint8_t>(((uv & 0x3F) << 2) | (uv >> 6));
     }
@@ -397,17 +397,17 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
     static const av1::RestorationType kType[4] = {av1::RESTORATION_NONE, av1::RESTORATION_WIENER, av1::RESTORATION_SGRPROJ, av1::RESTORATION_SWITCHABLE};
     bool any = false;
     for (int p = 0; p < (mono ? 1 : 3); ++p) {
-      if (lf.frame_restoration_type[p] > 3) return DxvaResult::Invalid;
+      if (lf.frame_restoration_type[p] > 3) [[unlikely]] return DxvaResult::Invalid;
       hdr.restoration.type[p] = kType[lf.frame_restoration_type[p]];
       any = any || hdr.restoration.type[p] != av1::RESTORATION_NONE;
     }
     if (any) {
       const int y = lf.log2_restoration_unit_size[0], uv = lf.log2_restoration_unit_size[1];
-      if (y < 6 + seq.sb128 || y > 8) return DxvaResult::Invalid;
+      if (y < 6 + seq.sb128 || y > 8) [[unlikely]] return DxvaResult::Invalid;
       hdr.restoration.unit_size[0] = static_cast<uint8_t>(y);
       hdr.restoration.unit_size[1] = static_cast<uint8_t>(y);
       if (!mono && (hdr.restoration.type[1] || hdr.restoration.type[2])) {
-        if (uv != y && uv != y - 1) return DxvaResult::Invalid;
+        if (uv != y && uv != y - 1) [[unlikely]] return DxvaResult::Invalid;
         hdr.restoration.unit_size[1] = static_cast<uint8_t>(uv);
       }
     } else {
@@ -417,7 +417,7 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
 
   const uint32_t tx_mode = bits(coding, c::kTxMode, 2);
   // (5.9.21: TX_MODE_ONLY_4X4 when every segment is lossless, else TX_MODE_LARGEST or TX_MODE_SELECT)
-  if (tx_mode > av1::TX_SWITCHABLE || (!hdr.all_lossless && tx_mode == av1::TX_4X4_ONLY)) return DxvaResult::Invalid;
+  if (tx_mode > av1::TX_SWITCHABLE || (!hdr.all_lossless && tx_mode == av1::TX_4X4_ONLY)) [[unlikely]] return DxvaResult::Invalid;
   hdr.txfm_mode = hdr.all_lossless ? av1::TX_4X4_ONLY : static_cast<av1::TxfmMode>(tx_mode);
   if (!intra) {
     hdr.switchable_comp_refs = bit(coding, c::kReferenceMode);
@@ -444,7 +444,7 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
       }
       // (the range the syntax can give: 7.10.2.12, decode_signed_subexp_with_ref)
       if (iabs(g.matrix[0]) > (1 << 22) || iabs(g.matrix[1]) > (1 << 22) || iabs(g.matrix[2] - (1 << 16)) > (1 << 13) || iabs(g.matrix[3]) > (1 << 13) ||
-          iabs(g.matrix[4]) > (1 << 13) || iabs(g.matrix[5] - (1 << 16)) > (1 << 13))
+          iabs(g.matrix[4]) > (1 << 13) || iabs(g.matrix[5] - (1 << 16)) > (1 << 13)) [[unlikely]]
         return DxvaResult::Invalid;
     }
   }
@@ -456,12 +456,12 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
     hdr.film_grain.update = 1;
     av1::FilmGrainData& d = hdr.film_grain.data;
     d.seed = fg.grain_seed;
-    if (fg.num_y_points > 14 || fg.num_cb_points > 10 || fg.num_cr_points > 10) return DxvaResult::Invalid;
+    if (fg.num_y_points > 14 || fg.num_cb_points > 10 || fg.num_cr_points > 10) [[unlikely]] return DxvaResult::Invalid;
     d.num_y_points = fg.num_y_points;
     for (int i = 0; i < d.num_y_points; ++i) {
       d.y_points[i][0] = fg.scaling_points_y[i][0];
       d.y_points[i][1] = fg.scaling_points_y[i][1];
-      if (i && d.y_points[i - 1][0] >= d.y_points[i][0]) return DxvaResult::Invalid;
+      if (i && d.y_points[i - 1][0] >= d.y_points[i][0]) [[unlikely]] return DxvaResult::Invalid;
     }
     d.chroma_scaling_from_luma = mono ? 0 : bit(fg.ControlFlags, 3);
     if (mono || d.chroma_scaling_from_luma || !d.num_y_points) {
@@ -474,9 +474,9 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
           const uint8_t(*points)[2] = pl ? fg.scaling_points_cr : fg.scaling_points_cb;
           d.uv_points[pl][i][0] = points[i][0];
           d.uv_points[pl][i][1] = points[i][1];
-          if (i && d.uv_points[pl][i - 1][0] >= d.uv_points[pl][i][0]) return DxvaResult::Invalid;
+          if (i && d.uv_points[pl][i - 1][0] >= d.uv_points[pl][i][0]) [[unlikely]] return DxvaResult::Invalid;
         }
-      if (!!d.num_uv_points[0] != !!d.num_uv_points[1]) return DxvaResult::Invalid;
+      if (!!d.num_uv_points[0] != !!d.num_uv_points[1]) [[unlikely]] return DxvaResult::Invalid;
     }
     d.scaling_shift = static_cast<int>(bits(fg.ControlFlags, 1, 2)) + 8;
     d.ar_coeff_lag = static_cast<int>(bits(fg.ControlFlags, 4, 2));
@@ -497,7 +497,7 @@ DxvaResult Av1DxvaDecoder::make_headers(const dxva::PicParamsAv1& pp, SequenceHe
         d.uv_mult[pl] = static_cast<int>(pl ? fg.cr_mult : fg.cb_mult) - 128;
         d.uv_luma_mult[pl] = static_cast<int>(pl ? fg.cr_luma_mult : fg.cb_luma_mult) - 128;
         const int offset = pl ? fg.cr_offset : fg.cb_offset;
-        if (offset < 0 || offset > 511) return DxvaResult::Invalid;
+        if (offset < 0 || offset > 511) [[unlikely]] return DxvaResult::Invalid;
         d.uv_offset[pl] = offset - 256;
       }
     d.overlap_flag = bit(fg.ControlFlags, 10);
@@ -514,12 +514,12 @@ DxvaResult Av1DxvaDecoder::collect_tiles(const DxvaPicture& picture, const Frame
   *large_scale = false;
   // A first control that names an anchor frame makes the call a tile list (large-scale tile decoding): one control per tile_list_entry(), in the list's order.
   uint8_t first_anchor = 0xFF;
-  if (picture.slice_control.size() >= kControl && !picture.slice_control.try_get(14, &first_anchor)) return DxvaResult::Invalid;
+  if (picture.slice_control.size() >= kControl && !picture.slice_control.try_get(14, &first_anchor)) [[unlikely]] return DxvaResult::Invalid;
   if (first_anchor != 0xFF) {
     *why = "AV1: the tile controls of a tile list are not 1 to 512 whole DXVA_Tile_AV1, each naming an anchor frame and a tile inside the bitstream";
     const uint64_t n = picture.slice_control.size() / kControl;
-    if (picture.slice_control.size() % kControl != 0 || n == 0 || n > av1::kMaxTileListEntries || picture.bitstream.empty()) return DxvaResult::Invalid;
-    if (!list_.reset(n)) {
+    if (picture.slice_control.size() % kControl != 0 || n == 0 || n > av1::kMaxTileListEntries || picture.bitstream.empty()) [[unlikely]] return DxvaResult::Invalid;
+    if (!list_.reset(n)) [[unlikely]] {
       *why = "AV1: out of memory";
       return DxvaResult::Invalid;
     }
@@ -531,7 +531,7 @@ DxvaResult Av1DxvaDecoder::collect_tiles(const DxvaPicture& picture, const Frame
       const uint8_t anchor = in.u8();
       ConstByteView data;
       if (!in.ok() || anchor == 0xFF || anchor >= av1::kMaxAnchorFrames || row >= hdr.tiling.rows || column >= hdr.tiling.cols || size == 0 ||
-          !picture.bitstream.try_subview(offset, size, &data))
+          !picture.bitstream.try_subview(offset, size, &data)) [[unlikely]]
         return DxvaResult::Invalid;
       av1::TileListEntry& e = list_[i];
       e.data = data;
@@ -545,8 +545,8 @@ DxvaResult Av1DxvaDecoder::collect_tiles(const DxvaPicture& picture, const Frame
   }
   const uint64_t count = static_cast<uint64_t>(hdr.tiling.cols) * hdr.tiling.rows;
   *why = "AV1: the tile controls do not describe every tile of the frame once, inside the bitstream";
-  if (picture.slice_control.size() != count * kControl || picture.bitstream.empty()) return DxvaResult::Invalid;
-  if (!tiles_.reset(count)) {
+  if (picture.slice_control.size() != count * kControl || picture.bitstream.empty()) [[unlikely]] return DxvaResult::Invalid;
+  if (!tiles_.reset(count)) [[unlikely]] {
     *why = "AV1: out of memory";
     return DxvaResult::Invalid;
   }
@@ -556,15 +556,15 @@ DxvaResult Av1DxvaDecoder::collect_tiles(const DxvaPicture& picture, const Frame
     const uint16_t row = in.le16(), column = in.le16();
     in.skip(2);
     const uint8_t anchor = in.u8();
-    if (!in.ok()) return DxvaResult::Invalid;
-    if (anchor != 0xFF) {
+    if (!in.ok()) [[unlikely]] return DxvaResult::Invalid;
+    if (anchor != 0xFF) [[unlikely]] {
       *why = "AV1: a tile of an ordinary frame names an anchor frame (only a tile list's do, from its first control on)";
       return DxvaResult::Invalid;
     }
     ConstByteView data;
-    if (row >= hdr.tiling.rows || column >= hdr.tiling.cols || size == 0 || !picture.bitstream.try_subview(offset, size, &data)) return DxvaResult::Invalid;
+    if (row >= hdr.tiling.rows || column >= hdr.tiling.cols || size == 0 || !picture.bitstream.try_subview(offset, size, &data)) [[unlikely]] return DxvaResult::Invalid;
     TileData& t = tiles_[static_cast<uint64_t>(row) * hdr.tiling.cols + column];
-    if (!t.data.empty()) return DxvaResult::Invalid;   // the same tile twice
+    if (!t.data.empty()) [[unlikely]] return DxvaResult::Invalid;   // the same tile twice
     t.data = data;
     t.tile_row = row;
     t.tile_col = column;
@@ -582,11 +582,11 @@ DxvaResult Av1DxvaDecoder::collect_tiles(const DxvaPicture& picture, const Frame
 // (i % columns, i / columns) - and samples no tile is written to are 0, as libaom leaves them. A list that does not fit is refused. The output is no reference.
 DxvaResult Av1DxvaDecoder::decode_tile_list(const DxvaPicture& picture, const dxva::PicParamsAv1& pp, const SequenceHeader& seq, const FrameHeader& hdr,
                                             uint32_t cur_key, DxvaDecodedPicture* out) {
-  if (!av1::is_inter_or_switch(hdr)) return refuse(out, DxvaResult::Invalid, "AV1: the camera frame of a tile list is not an inter frame (7.3.1)");
+  if (!av1::is_inter_or_switch(hdr)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "AV1: the camera frame of a tile list is not an inter frame (7.3.1)");
   const int sb_px = 64 << seq.sb128;
   const int tile_w = (hdr.tiling.col_start_sb[1] - hdr.tiling.col_start_sb[0]) * sb_px, tile_h = sb_px;
   const uint32_t columns = tile_w > 0 ? config_.width / static_cast<uint32_t>(tile_w) : 0, rows = config_.height / static_cast<uint32_t>(tile_h);
-  if (columns == 0 || rows == 0 || list_.size() > uint64_t{columns} * rows)
+  if (columns == 0 || rows == 0 || list_.size() > uint64_t{columns} * rows) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "AV1: the tile list does not fit the output frame (the decoder's surface size in whole tiles)");
   uint32_t keep[1 + av1::NUM_REF_FRAMES + av1::kMaxAnchorFrames];
   uint32_t keep_count = 0;
@@ -599,17 +599,17 @@ DxvaResult Av1DxvaDecoder::decode_tile_list(const DxvaPicture& picture, const dx
     SharedPointer<Picture>& a = anchors[e.anchor_frame_idx];
     if (a) continue;
     uint32_t key = 0;
-    if (!dxva::surface_key(picture, config_.surfaces, e.anchor_frame_idx, &key)) return refuse(out, DxvaResult::Invalid, "AV1: anchor_frame names no surface");
+    if (!dxva::surface_key(picture, config_.surfaces, e.anchor_frame_idx, &key)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "AV1: anchor_frame names no surface");
     keep[keep_count++] = key;
     const Av1Surface* s = surfaces_.find(key);
     if (s && s->state.pic) {
       a = s->state.pic;
       surfaces_.touch(key);
-      if (a->layout() != seq.layout || a->bpc() != bpc || a->width() != hdr.width[1] || a->height() != hdr.height)
+      if (a->layout() != seq.layout || a->bpc() != bpc || a->width() != hdr.width[1] || a->height() != hdr.height) [[unlikely]]
         return refuse(out, DxvaResult::Invalid, "AV1: an anchor frame has another format or size than the camera frame (7.3.1)");
     } else {
       RefSlot grey;
-      if (!grey_reference(seq, hdr, hdr.width[1], hdr.height, &grey)) return refuse(out, DxvaResult::Invalid, "AV1: out of memory");
+      if (!grey_reference(seq, hdr, hdr.width[1], hdr.height, &grey)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "AV1: out of memory");
       a = grey.pic;
       missing = true;
     }
@@ -620,7 +620,7 @@ DxvaResult Av1DxvaDecoder::decode_tile_list(const DxvaPicture& picture, const dx
     const uint8_t index = pp.RefFrameMapTextureIndex[i];
     if (index == kNoSlot) continue;
     uint32_t key = 0;
-    if (!dxva::surface_key(picture, config_.surfaces, index, &key)) return refuse(out, DxvaResult::Invalid, "AV1: RefFrameMapTextureIndex names no surface");
+    if (!dxva::surface_key(picture, config_.surfaces, index, &key)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "AV1: RefFrameMapTextureIndex names no surface");
     keep[keep_count++] = key;
     if (const Av1Surface* s = surfaces_.find(key)) {
       slots[i] = s->state;
@@ -632,7 +632,7 @@ DxvaResult Av1DxvaDecoder::decode_tile_list(const DxvaPicture& picture, const dx
     const bool primary = hdr.primary_ref_frame != av1::PRIMARY_REF_NONE && i == hdr.primary_ref_frame;
     if (slot.pic && slot.cdf) continue;
     if (primary) {
-      if (!grey_reference(seq, hdr, hdr.width[1], hdr.height, &slot)) return refuse(out, DxvaResult::Invalid, "AV1: out of memory");
+      if (!grey_reference(seq, hdr, hdr.width[1], hdr.height, &slot)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "AV1: out of memory");
       missing = true;
     } else if (!slot.pic) {
       slot.pic = anchors[list_[0].anchor_frame_idx];
@@ -640,21 +640,21 @@ DxvaResult Av1DxvaDecoder::decode_tile_list(const DxvaPicture& picture, const dx
   }
   const av1::TileList list{columns, rows, ArrayView<const av1::TileListEntry>(list_.view())};
   SharedPointer<Picture> pic;
-  if (!core_->decode_tile_list_external(seq, hdr, ArrayView<const RefSlot>(slots), ArrayView<const SharedPointer<Picture>>(anchors), list, &pic) || !pic)
+  if (!core_->decode_tile_list_external(seq, hdr, ArrayView<const RefSlot>(slots), ArrayView<const SharedPointer<Picture>>(anchors), list, &pic) || !pic) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "AV1: the tile list cannot be decoded (damaged tile data, or a camera frame outside the constraints of 7.3.1)");
   bool fresh = false;
   Av1Surface* target = surfaces_.claim(cur_key, ArrayView<const uint32_t>(keep, keep_count), &fresh);
-  if (!target) return refuse(out, DxvaResult::Invalid, "AV1: no room for the surface");
+  if (!target) [[unlikely]] return refuse(out, DxvaResult::Invalid, "AV1: no room for the surface");
   target->state = RefSlot();   // (the output frame is no reference and no anchor frame)
   out->surface = pp.CurrPicTextureIndex;
-  if (!output(*pic, out)) return refuse(out, DxvaResult::Invalid, "AV1: out of memory");
+  if (!output(*pic, out)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "AV1: out of memory");
   return missing ? DxvaResult::MissingReference : DxvaResult::Ok;
 }
 
 bool Av1DxvaDecoder::grey_reference(const SequenceHeader& seq, const FrameHeader& hdr, int width, int height, RefSlot* slot) {
   const int bpc = 8 + 2 * seq.hbd;
   SharedPointer<Picture> pic = SharedPointer<Picture>::make(allocator_, allocator_);
-  if (!pic || !pic->allocate(seq.layout, bpc, width, height)) return false;
+  if (!pic || !pic->allocate(seq.layout, bpc, width, height)) [[unlikely]] return false;
   for (int p = 0; p < (seq.layout == av1::PIXEL_LAYOUT_I400 ? 1 : 3); ++p) pic->plane(p).plane.fill(static_cast<av1::Pixel>(1 << (bpc - 1)));
   pic->hdr = FrameHeader{};
   pic->hdr.width[0] = pic->hdr.width[1] = width;
@@ -662,7 +662,7 @@ bool Av1DxvaDecoder::grey_reference(const SequenceHeader& seq, const FrameHeader
   pic->hdr.frame_offset = hdr.frame_offset;
   for (av1::WarpedMotionParams& g : pic->hdr.gmv) g = av1::default_wm_params();
   SharedPointer<av1::CdfContext> cdf = SharedPointer<av1::CdfContext>::make(allocator_);
-  if (!cdf) return false;
+  if (!cdf) [[unlikely]] return false;
   av1::cdf_load_default(*cdf, av1::cdf_qcat(hdr.quant.yac));
   slot->pic = pic;
   slot->cdf = cdf;
@@ -687,7 +687,7 @@ bool Av1DxvaDecoder::output(const Picture& p, DxvaDecodedPicture* out) {
   f.limited_range = true;
   if (dxva_surface_packed(surface)) {
     const uint64_t row_bytes = dxva_packed_row_bytes(surface, static_cast<uint32_t>(w));
-    if (!out_.put_zeros(row_bytes * h)) return false;
+    if (!out_.put_zeros(row_bytes * h)) [[unlikely]] return false;
     ByteWriter dst(out_.writable_view());
     for (uint64_t row = 0; row < h; ++row) {
       switch (surface) {
@@ -726,7 +726,7 @@ bool Av1DxvaDecoder::output(const Picture& p, DxvaDecodedPicture* out) {
         }
       }
     }
-    if (!dst.ok()) return false;
+    if (!dst.ok()) [[unlikely]] return false;
     f.format = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), PixelFormat::Bgra8888};
     f.plane[0] = out_.view().data();
     f.stride[0] = static_cast<uint32_t>(row_bytes);
@@ -738,7 +738,7 @@ bool Av1DxvaDecoder::output(const Picture& p, DxvaDecodedPicture* out) {
   const uint64_t cw = (w + 1) / 2, ch = (h + 1) / 2;
   const bool deep = surface != DxvaSurfaceFormat::Nv12;
   const uint64_t bytes = deep ? 2 : 1;
-  if (!out_.put_zeros((w * h + cw * ch * 2) * bytes)) return false;
+  if (!out_.put_zeros((w * h + cw * ch * 2) * bytes)) [[unlikely]] return false;
   ByteWriter dst(out_.writable_view());
   auto put = [&](uint32_t sample) {
     if (deep) dst.le16(static_cast<uint16_t>(sample << shift));
@@ -751,7 +751,7 @@ bool Av1DxvaDecoder::output(const Picture& p, DxvaDecodedPicture* out) {
       put(mono ? neutral : U(x, row));
       put(mono ? neutral : V(x, row));
     }
-  if (!dst.ok()) return false;
+  if (!dst.ok()) [[unlikely]] return false;
   f.format = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), deep ? PixelFormat::P010 : PixelFormat::Nv12};
   const ConstByteView all = out_.view();
   f.plane[0] = all.data();
@@ -768,20 +768,20 @@ DxvaResult Av1DxvaDecoder::decode(const DxvaPicture& picture, DxvaDecodedPicture
   dxva::PicParamsAv1 pp;
   {
     ByteReader in(picture.picture_parameters);
-    if (!in.read_into(bytes_of(pp))) return refuse(out, DxvaResult::Invalid, "AV1: the picture parameter buffer is shorter than DXVA_PicParams_AV1");
+    if (!in.read_into(bytes_of(pp))) [[unlikely]] return refuse(out, DxvaResult::Invalid, "AV1: the picture parameter buffer is shorter than DXVA_PicParams_AV1");
   }
   const char* why = nullptr;
   SequenceHeader seq;
   FrameHeader hdr;
   const DxvaResult made = make_headers(pp, &seq, &hdr, &why);
-  if (made != DxvaResult::Ok) return refuse(out, made, why);
+  if (made != DxvaResult::Ok) [[unlikely]] return refuse(out, made, why);
   bool large_scale = false;
   const DxvaResult tiled = collect_tiles(picture, hdr, &large_scale, &why);
-  if (tiled != DxvaResult::Ok) return refuse(out, tiled, why);
+  if (tiled != DxvaResult::Ok) [[unlikely]] return refuse(out, tiled, why);
 
   // The surfaces: the current one and the eight reference slots.
   uint32_t cur_key = 0;
-  if (!dxva::output_surface_key(picture, config_.surfaces, pp.CurrPicTextureIndex, &cur_key))
+  if (!dxva::output_surface_key(picture, config_.surfaces, pp.CurrPicTextureIndex, &cur_key)) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "AV1: CurrPicTextureIndex names no surface");
   if (large_scale) return decode_tile_list(picture, pp, seq, hdr, cur_key, out);
   uint32_t keep[1 + av1::NUM_REF_FRAMES];
@@ -793,7 +793,7 @@ DxvaResult Av1DxvaDecoder::decode(const DxvaPicture& picture, DxvaDecodedPicture
     const uint8_t index = pp.RefFrameMapTextureIndex[i];
     if (index == kNoSlot) continue;
     uint32_t key = 0;
-    if (!dxva::surface_key(picture, config_.surfaces, index, &key)) return refuse(out, DxvaResult::Invalid, "AV1: RefFrameMapTextureIndex names no surface");
+    if (!dxva::surface_key(picture, config_.surfaces, index, &key)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "AV1: RefFrameMapTextureIndex names no surface");
     slot_named[i] = true;
     keep[keep_count++] = key;
     if (const Av1Surface* s = surfaces_.find(key)) {
@@ -812,7 +812,7 @@ DxvaResult Av1DxvaDecoder::decode(const DxvaPicture& picture, DxvaDecodedPicture
       const bool usable = rp && rp->layout() == seq.layout && rp->bpc() == bpc && hdr.width[0] * 2 >= rp->width() && hdr.height * 2 >= rp->height() &&
                           hdr.width[0] <= rp->width() * 16 && hdr.height <= rp->height() * 16 && slot.cdf;
       if (usable) continue;
-      if (rp && slot_named[hdr.refidx[i]] && slot.cdf) {
+      if (rp && slot_named[hdr.refidx[i]] && slot.cdf) [[unlikely]] {
         // There, but not a picture this frame can use (format or scale): the stream and the surfaces do not belong together.
         return refuse(out, DxvaResult::Invalid, "AV1: a reference frame has another format, or a size it cannot be scaled from");
       }
@@ -822,7 +822,7 @@ DxvaResult Av1DxvaDecoder::decode(const DxvaPicture& picture, DxvaDecodedPicture
         w = hdr.width[1];
         h = hdr.height;
       }
-      if (!grey_reference(seq, hdr, w, h, &slot)) return refuse(out, DxvaResult::Invalid, "AV1: out of memory");
+      if (!grey_reference(seq, hdr, w, h, &slot)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "AV1: out of memory");
     }
     // The skip mode references (5.9.22), from the order hints of the references - as the parser derives them.
     if (hdr.switchable_comp_refs && seq.order_hint) {
@@ -863,27 +863,27 @@ DxvaResult Av1DxvaDecoder::decode(const DxvaPicture& picture, DxvaDecodedPicture
       }
     }
     if (bit(pp.CodingParamToolFlags, dxva::av1_coding::kSkipMode)) {
-      if (!hdr.skip_mode_allowed && !missing)
+      if (!hdr.skip_mode_allowed && !missing) [[unlikely]]
         return refuse(out, DxvaResult::Invalid, "AV1: skip mode with references that do not allow it (5.9.22)");
       hdr.skip_mode_enabled = hdr.skip_mode_allowed;
     }
   }
 
   RefSlot state;
-  if (!core_->decode_frame_external(seq, hdr, ArrayView<const TileData>(tiles_.view()), ArrayView<const RefSlot>(slots), &state) || !state.pic) {
+  if (!core_->decode_frame_external(seq, hdr, ArrayView<const TileData>(tiles_.view()), ArrayView<const RefSlot>(slots), &state) || !state.pic) [[unlikely]] {
     // The frame is lost: its surface holds nothing a later frame can use.
     if (Av1Surface* s = surfaces_.find(cur_key)) s->state = RefSlot();
     return refuse(out, DxvaResult::Invalid, "AV1: the tile data is damaged");
   }
   bool fresh = false;
   Av1Surface* target = surfaces_.claim(cur_key, ArrayView<const uint32_t>(keep, keep_count), &fresh);
-  if (!target) return refuse(out, DxvaResult::Invalid, "AV1: no room for the surface");
+  if (!target) [[unlikely]] return refuse(out, DxvaResult::Invalid, "AV1: no room for the surface");
   target->state = state;
   // The output: with film grain applied when the parameters say so (the reference keeps the frame without it).
   const Picture* shown = core_->grained(*state.pic);
-  if (!shown) return refuse(out, DxvaResult::Invalid, "AV1: out of memory");
+  if (!shown) [[unlikely]] return refuse(out, DxvaResult::Invalid, "AV1: out of memory");
   out->surface = pp.CurrPicTextureIndex;
-  if (!output(*shown, out)) return refuse(out, DxvaResult::Invalid, "AV1: out of memory");
+  if (!output(*shown, out)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "AV1: out of memory");
   return missing ? DxvaResult::MissingReference : DxvaResult::Ok;
 }
 
@@ -894,7 +894,7 @@ UniquePointer<IDxvaDecoder> create_dxva_av1(allocators::IAllocator& allocator, c
                    config.profile == DxvaProfile::Av1Vld12BitProfile2 || config.profile == DxvaProfile::Av1Vld12BitProfile2_420;
   if (!av1 || !dxva_profile_supports(config.profile, config.surface, config.width, config.height)) return {};
   UniquePointer<Av1DxvaDecoder> decoder = UniquePointer<Av1DxvaDecoder>::make(allocator, allocator, config);
-  if (!decoder || !decoder->init()) return {};
+  if (!decoder || !decoder->init()) [[unlikely]] return {};
   return UniquePointer<IDxvaDecoder>(util::move(decoder));
 }
 

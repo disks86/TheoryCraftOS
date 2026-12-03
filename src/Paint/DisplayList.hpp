@@ -304,7 +304,7 @@ class DisplayList {
     spec.stretch = query.stretch;
     spec.size = query.size;
     spec.default_generic = query.default_generic;
-    if (!spec.families.assign(query.families)) return false;
+    if (!spec.families.assign(query.families)) [[unlikely]] return false;
     *index = static_cast<uint32_t>(fonts_.count());
     return fonts_.push_back(util::move(spec));
   }

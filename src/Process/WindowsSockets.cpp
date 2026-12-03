@@ -121,7 +121,7 @@ uint32_t write_address(Process& p, uint64_t at, uint32_t capacity, uint64_t leng
 // A little-endian ULONG of the program's.
 bool read_user_u32(Process& p, uint64_t at, uint32_t* out) {
   uint8_t in[4] = {};
-  if (!p.read_user(at, ByteView(in, 4))) return false;
+  if (!p.read_user(at, ByteView(in, 4))) [[unlikely]] return false;
   *out = in[0] | (uint32_t{in[1]} << 8) | (uint32_t{in[2]} << 16) | (uint32_t{in[3]} << 24);
   return true;
 }
@@ -149,7 +149,7 @@ uint32_t nt_create_socket(Process& p, const SyscallRequest& r) {
   if (c.id == 0) return c.status;
   uint64_t handle = 0;
   const uint32_t status = give_socket_handle(p, c.id, &handle);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   if (!p.write_user_u64(r.args[3], handle)) { p.close_descriptor(handle / 4 - 1); return kAccessViolation; }
   return kSuccess;
 }
@@ -161,7 +161,7 @@ uint32_t nt_bind_socket(Process& p, const SyscallRequest& r) {
   if (!sockets) return kInvalidHandle;
   network::IpAddress address;
   uint16_t port = 0;
-  if (const uint32_t status = read_address(p, r.args[1], r.args[2], &address, &port); status != kSuccess) return status;
+  if (const uint32_t status = read_address(p, r.args[1], r.args[2], &address, &port); status != kSuccess) [[unlikely]] return status;
   return sockets->bind(uint32_t(id), address, port);
 }
 
@@ -172,7 +172,7 @@ uint32_t nt_connect_socket(Process& p, const SyscallRequest& r) {
   if (!sockets) return kInvalidHandle;
   network::IpAddress address;
   uint16_t port = 0;
-  if (const uint32_t status = read_address(p, r.args[1], r.args[2], &address, &port); status != kSuccess) return status;
+  if (const uint32_t status = read_address(p, r.args[1], r.args[2], &address, &port); status != kSuccess) [[unlikely]] return status;
   return socket_wait(p, uint32_t(id), [&](bool* would_block) { return sockets->connect(uint32_t(id), address, port, would_block); });
 }
 
@@ -225,7 +225,7 @@ uint32_t nt_send_socket(Process& p, const SyscallRequest& r) {
   uint16_t port = 0;
   const bool has_address = to_at != 0;
   if (has_address)
-    if (const uint32_t status = read_address(p, to_at, to_length, &address, &port); status != kSuccess) return status;
+    if (const uint32_t status = read_address(p, to_at, to_length, &address, &port); status != kSuccess) [[unlikely]] return status;
   uint32_t sent = 0;
   const uint32_t status = socket_wait(p, uint32_t(id), [&](bool* would_block) {
     return sockets->send(uint32_t(id), ConstByteView(stack_buffer, length), has_address ? &address : nullptr, has_address ? &port : nullptr, &sent, would_block);
@@ -281,7 +281,7 @@ uint32_t nt_socket_control(Process& p, const SyscallRequest& r) {
   switch (operation) {
     case 0: {      // Shutdown
       uint32_t how = 0;
-      if (const uint32_t status = read_u32_in(p, r.args[2], in_length, &how); status != kSuccess) return status;
+      if (const uint32_t status = read_u32_in(p, r.args[2], in_length, &how); status != kSuccess) [[unlikely]] return status;
       return sockets->shutdown(uint32_t(id), how);
     }
     case 1:        // SetNonBlocking
@@ -318,7 +318,7 @@ uint32_t nt_socket_control(Process& p, const SyscallRequest& r) {
     }
     case 5: {    // InterfaceConfiguration (In: ULONG index; Out: address, netmask, gateway, DNS server, each as a sockaddr_in carries it)
       uint32_t index = 0;
-      if (const uint32_t status = read_u32_in(p, r.args[2], in_length, &index); status != kSuccess) return status;
+      if (const uint32_t status = read_u32_in(p, r.args[2], in_length, &index); status != kSuccess) [[unlikely]] return status;
       if (out_length < 16) return kInfoLengthMismatch;
       network::IpConfiguration c;
       if (!sockets->interface_configuration(index, &c)) return 0x8000001Au;      // STATUS_NO_MORE_ENTRIES
@@ -339,7 +339,7 @@ uint32_t nt_socket_control(Process& p, const SyscallRequest& r) {
     }
     case 8: {    // InterfaceConfiguration6 (In: ULONG index; Out: link-local, global, router, DNS server (16 bytes each), UCHAR prefix length, UCHAR flags, 2 pad, ULONG MTU)
       uint32_t index = 0;
-      if (const uint32_t status = read_u32_in(p, r.args[2], in_length, &index); status != kSuccess) return status;
+      if (const uint32_t status = read_u32_in(p, r.args[2], in_length, &index); status != kSuccess) [[unlikely]] return status;
       if (out_length < 72) return kInfoLengthMismatch;
       network::Ipv6Configuration c;
       if (!sockets->interface_configuration6(index, &c)) return 0x8000001Au;

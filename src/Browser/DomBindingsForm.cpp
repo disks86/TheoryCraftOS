@@ -458,7 +458,7 @@ HostClass::Set form_set(DomBindings::Impl& c, dom::Node* n, StringView k, const 
   if (n->is_tag("form")) {
     if (IS("elements") || IS("length")) return HostClass::Set::Handled;
     if (IS("method") || IS("enctype") || IS("encoding")) {
-      if (!text_arg()) return HostClass::Set::Threw;
+      if (!text_arg()) [[unlikely]] return HostClass::Set::Threw;
       dom::set_attribute(n, IS("method") ? "method" : "enctype", text.view());
       return HostClass::Set::Handled;
     }
@@ -466,7 +466,7 @@ HostClass::Set form_set(DomBindings::Impl& c, dom::Node* n, StringView k, const 
   }
   if (n->is_tag("dialog")) {
     if (IS("returnValue")) {
-      if (!text_arg()) return HostClass::Set::Threw;
+      if (!text_arg()) [[unlikely]] return HostClass::Set::Threw;
       n->data.assign(text.view());
       return HostClass::Set::Handled;
     }
@@ -493,7 +493,7 @@ HostClass::Set form_set(DomBindings::Impl& c, dom::Node* n, StringView k, const 
       return HostClass::Set::Handled;
     }
     if (IS("value") || IS("label")) {
-      if (!text_arg()) return HostClass::Set::Threw;
+      if (!text_arg()) [[unlikely]] return HostClass::Set::Threw;
       dom::set_attribute(n, k, text.view());
       return HostClass::Set::Handled;
     }
@@ -503,7 +503,7 @@ HostClass::Set form_set(DomBindings::Impl& c, dom::Node* n, StringView k, const 
   if (n->is_tag("progress") || n->is_tag("meter")) {
     if (IS("value") || IS("max") || IS("min")) {
       double d;
-      if (!vm.to_number(value, &d)) return HostClass::Set::Threw;
+      if (!vm.to_number(value, &d)) [[unlikely]] return HostClass::Set::Threw;
       String s(a);
       dom::format_number(d, &s);
       dom::set_attribute(n, k, s.view());
@@ -516,21 +516,21 @@ HostClass::Set form_set(DomBindings::Impl& c, dom::Node* n, StringView k, const 
       IS("list") || IS("length") || IS("selectedOptions") || IS("elements") || IS("valueAsDate"))
     return HostClass::Set::Handled;
   if (IS("type")) {
-    if (!text_arg()) return HostClass::Set::Threw;
+    if (!text_arg()) [[unlikely]] return HostClass::Set::Threw;
     dom::set_attribute(n, "type", text.view());
     return HostClass::Set::Handled;
   }
   if (IS("minLength")) {
     double d;
-    if (!vm.to_number(value, &d)) return HostClass::Set::Threw;
+    if (!vm.to_number(value, &d)) [[unlikely]] return HostClass::Set::Threw;
     String s(a);
     s.append_uint(d > 0 ? static_cast<uint64_t>(d) : 0);
     dom::set_attribute(n, "minlength", s.view());
     return HostClass::Set::Handled;
   }
   if (IS("value")) {
-    if (!text_arg()) return HostClass::Set::Threw;
-    if (n->is_tag("input") && dom::input_type(n) == dom::InputType::File && !text.empty()) {
+    if (!text_arg()) [[unlikely]] return HostClass::Set::Threw;
+    if (n->is_tag("input") && dom::input_type(n) == dom::InputType::File && !text.empty()) [[unlikely]] {
       throw_dom(vm, "InvalidStateError", "This input element accepts a filename, which may only be programmatically set to the empty string.");
       return HostClass::Set::Threw;
     }
@@ -543,14 +543,14 @@ HostClass::Set form_set(DomBindings::Impl& c, dom::Node* n, StringView k, const 
     return HostClass::Set::Handled;
   }
   if (IS("defaultValue")) {
-    if (!text_arg()) return HostClass::Set::Threw;
+    if (!text_arg()) [[unlikely]] return HostClass::Set::Threw;
     if (n->is_tag("textarea") || n->is_tag("output")) dom::set_text_content(n, text.view());
     else dom::set_attribute(n, "value", text.view());
     return HostClass::Set::Handled;
   }
   if (IS("valueAsNumber")) {
     double d;
-    if (!vm.to_number(value, &d)) return HostClass::Set::Threw;
+    if (!vm.to_number(value, &d)) [[unlikely]] return HostClass::Set::Threw;
     String s(a);
     dom::format_number(d, &s);
     dom::set_value(n, s.view());
@@ -568,7 +568,7 @@ HostClass::Set form_set(DomBindings::Impl& c, dom::Node* n, StringView k, const 
   }
   if ((IS("selectionStart") || IS("selectionEnd")) && (n->is_tag("input") || n->is_tag("textarea"))) {
     double d;
-    if (!vm.to_number(value, &d)) return HostClass::Set::Threw;
+    if (!vm.to_number(value, &d)) [[unlikely]] return HostClass::Set::Threw;
     uint32_t s, e, caret;
     dom::get_selection(n, &s, &e, &caret);
     String text(vm.allocator());
@@ -585,7 +585,7 @@ HostClass::Set form_set(DomBindings::Impl& c, dom::Node* n, StringView k, const 
   }
   if (IS("selectedIndex") && n->is_tag("select")) {
     double d;
-    if (!vm.to_number(value, &d)) return HostClass::Set::Threw;
+    if (!vm.to_number(value, &d)) [[unlikely]] return HostClass::Set::Threw;
     dom::set_selected_index(n, static_cast<int32_t>(d));
     return HostClass::Set::Handled;
   }
@@ -599,7 +599,7 @@ namespace {
 NATIVE(el_submit) {
   dom::Node* n = this_node(vm, self);
   if (!n) return false;
-  if (!n->is_tag("form")) return vm.throw_error(ErrorKind::TypeError, "submit is not a function");
+  if (!n->is_tag("form")) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "submit is not a function");
   impl(vm).host.submit_form(n, nullptr, false);
   return true;
 }
@@ -608,11 +608,11 @@ NATIVE(el_request_submit) {
   DomBindings::Impl& c = impl(vm);
   dom::Node* n = this_node(vm, self);
   if (!n) return false;
-  if (!n->is_tag("form")) return vm.throw_error(ErrorKind::TypeError, "requestSubmit is not a function");
+  if (!n->is_tag("form")) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "requestSubmit is not a function");
   dom::Node* submitter = argc > 0 && !args[0].is_nullish() ? node_of(args[0]) : nullptr;
   if (argc > 0 && !args[0].is_nullish()) {
-    if (!submitter) return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'requestSubmit' on 'HTMLFormElement': parameter 1 is not of type 'HTMLElement'.");
-    if (!dom::is_submit_button(submitter) || dom::form_owner(submitter) != n) return throw_dom(vm, "NotFoundError", "The specified element is not a submit button of this form.");
+    if (!submitter) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'requestSubmit' on 'HTMLFormElement': parameter 1 is not of type 'HTMLElement'.");
+    if (!dom::is_submit_button(submitter) || dom::form_owner(submitter) != n) [[unlikely]] return throw_dom(vm, "NotFoundError", "The specified element is not a submit button of this form.");
   }
   c.host.submit_form(n, submitter, true);
   return true;
@@ -621,7 +621,7 @@ NATIVE(el_request_submit) {
 NATIVE(el_reset) {
   dom::Node* n = this_node(vm, self);
   if (!n) return false;
-  if (!n->is_tag("form")) return vm.throw_error(ErrorKind::TypeError, "reset is not a function");
+  if (!n->is_tag("form")) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "reset is not a function");
   impl(vm).host.reset_form(n);
   return true;
 }
@@ -709,7 +709,7 @@ NATIVE(el_step_up) {
   if (!n) return false;
   double d = 1;
   if (argc > 0 && !args[0].is_undefined() && !vm.to_number(args[0], &d)) return false;
-  if (!dom::step_value(n, static_cast<int32_t>(d))) return throw_dom(vm, "InvalidStateError", "This form element is not steppable.");
+  if (!dom::step_value(n, static_cast<int32_t>(d))) [[unlikely]] return throw_dom(vm, "InvalidStateError", "This form element is not steppable.");
   return true;
 }
 
@@ -718,15 +718,15 @@ NATIVE(el_step_down) {
   if (!n) return false;
   double d = 1;
   if (argc > 0 && !args[0].is_undefined() && !vm.to_number(args[0], &d)) return false;
-  if (!dom::step_value(n, static_cast<int32_t>(-d))) return throw_dom(vm, "InvalidStateError", "This form element is not steppable.");
+  if (!dom::step_value(n, static_cast<int32_t>(-d))) [[unlikely]] return throw_dom(vm, "InvalidStateError", "This form element is not steppable.");
   return true;
 }
 
 NATIVE(el_dialog_show) {
   dom::Node* n = this_node(vm, self);
   if (!n) return false;
-  if (!n->is_tag("dialog")) return vm.throw_error(ErrorKind::TypeError, "show is not a function");
-  if (dom::has_attribute(n, "open") && (n->form_state & dom::kFormModal)) return throw_dom(vm, "InvalidStateError", "The dialog is already open as a modal dialog, and therefore cannot be opened as a non-modal dialog.");
+  if (!n->is_tag("dialog")) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "show is not a function");
+  if (dom::has_attribute(n, "open") && (n->form_state & dom::kFormModal)) [[unlikely]] return throw_dom(vm, "InvalidStateError", "The dialog is already open as a modal dialog, and therefore cannot be opened as a non-modal dialog.");
   impl(vm).host.show_dialog(n, false);
   return true;
 }
@@ -734,8 +734,8 @@ NATIVE(el_dialog_show) {
 NATIVE(el_dialog_show_modal) {
   dom::Node* n = this_node(vm, self);
   if (!n) return false;
-  if (!n->is_tag("dialog")) return vm.throw_error(ErrorKind::TypeError, "showModal is not a function");
-  if (dom::has_attribute(n, "open")) return throw_dom(vm, "InvalidStateError", "The element already has an 'open' attribute, and therefore cannot be opened modally.");
+  if (!n->is_tag("dialog")) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "showModal is not a function");
+  if (dom::has_attribute(n, "open")) [[unlikely]] return throw_dom(vm, "InvalidStateError", "The element already has an 'open' attribute, and therefore cannot be opened modally.");
   impl(vm).host.show_dialog(n, true);
   return true;
 }
@@ -743,7 +743,7 @@ NATIVE(el_dialog_show_modal) {
 NATIVE(el_dialog_close) {
   dom::Node* n = this_node(vm, self);
   if (!n) return false;
-  if (!n->is_tag("dialog")) return vm.throw_error(ErrorKind::TypeError, "close is not a function");
+  if (!n->is_tag("dialog")) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "close is not a function");
   String value(vm.allocator());
   const bool given = argc > 0 && !args[0].is_undefined();
   if (given && !arg_text(vm, args[0], &value)) return false;
@@ -823,15 +823,15 @@ bool entry_name(Vm& vm, const Value& entry, String* out) {
 
 NATIVE(formdata_constructor) {
   DomBindings::Impl& c = impl(vm);
-  if (!self.is_object()) return vm.throw_error(ErrorKind::TypeError, "Failed to construct 'FormData': Please use the 'new' operator.");
+  if (!self.is_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Failed to construct 'FormData': Please use the 'new' operator.");
   JsObject* entries = vm.new_array();
   vm.define_named(self.as_object(), "__entries", Value::make_object(entries), kWritable);
   if (argc > 0 && !args[0].is_nullish()) {
     dom::Node* form = node_of(args[0]);
-    if (!form || !form->is_tag("form")) return vm.throw_error(ErrorKind::TypeError, "Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
+    if (!form || !form->is_tag("form")) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
     dom::Node* submitter = argc > 1 ? node_of(args[1]) : nullptr;
     List<dom::Entry> list(vm.allocator());
-    if (!dom::form_entries(form, submitter, &list)) return vm.throw_error(ErrorKind::Error, "out of memory");
+    if (!dom::form_entries(form, submitter, &list)) [[unlikely]] return vm.throw_error(ErrorKind::Error, "out of memory");
     for (uint64_t i = 0; i < list.count(); ++i) {
       Value v = str_value(vm, list[i].value.view());
       if (list[i].file) {   // (a file is an object with its name, type and size)
@@ -865,7 +865,7 @@ bool entry_value(Vm& vm, const Value& v, Value* out) {
 
 NATIVE(formdata_append) {
   JsObject* entries = entries_of(vm, self);
-  if (!entries) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!entries) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   String name(vm.allocator());
   Value value;
   if (!arg_text(vm, arg_at(args, argc, 0), &name) || !entry_value(vm, arg_at(args, argc, 1), &value)) return false;
@@ -884,7 +884,7 @@ bool find_all(Vm& vm, JsObject* entries, StringView name, List<uint32_t>* at) {
 
 NATIVE(formdata_get) {
   JsObject* entries = entries_of(vm, self);
-  if (!entries) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!entries) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   String name(vm.allocator());
   if (!arg_text(vm, arg_at(args, argc, 0), &name)) return false;
   List<uint32_t> at(vm.allocator());
@@ -896,7 +896,7 @@ NATIVE(formdata_get) {
 
 NATIVE(formdata_get_all) {
   JsObject* entries = entries_of(vm, self);
-  if (!entries) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!entries) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   String name(vm.allocator());
   if (!arg_text(vm, arg_at(args, argc, 0), &name)) return false;
   List<uint32_t> at(vm.allocator());
@@ -913,7 +913,7 @@ NATIVE(formdata_get_all) {
 
 NATIVE(formdata_has) {
   JsObject* entries = entries_of(vm, self);
-  if (!entries) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!entries) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   String name(vm.allocator());
   if (!arg_text(vm, arg_at(args, argc, 0), &name)) return false;
   List<uint32_t> at(vm.allocator());
@@ -943,7 +943,7 @@ bool rebuild(Vm& vm, const Value& self, JsObject* entries, const List<uint32_t>&
 
 NATIVE(formdata_delete) {
   JsObject* entries = entries_of(vm, self);
-  if (!entries) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!entries) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   String name(vm.allocator());
   if (!arg_text(vm, arg_at(args, argc, 0), &name)) return false;
   List<uint32_t> at(vm.allocator());
@@ -953,7 +953,7 @@ NATIVE(formdata_delete) {
 
 NATIVE(formdata_set) {
   JsObject* entries = entries_of(vm, self);
-  if (!entries) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!entries) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   String name(vm.allocator());
   Value value;
   if (!arg_text(vm, arg_at(args, argc, 0), &name) || !entry_value(vm, arg_at(args, argc, 1), &value)) return false;
@@ -966,7 +966,7 @@ NATIVE(formdata_set) {
 // entries(), keys() and values() give arrays (which a for...of reads); forEach(callback) calls it with (value, name, formData).
 NATIVE(formdata_entries) {
   JsObject* entries = entries_of(vm, self);
-  if (!entries) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!entries) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   JsObject* list = vm.new_array();
   for (uint32_t i = 0; i < entries->length; ++i) vm.array_push(list, entries->items[i]);
   *result = Value::make_object(list);
@@ -975,7 +975,7 @@ NATIVE(formdata_entries) {
 
 NATIVE(formdata_keys) {
   JsObject* entries = entries_of(vm, self);
-  if (!entries) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!entries) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   JsObject* list = vm.new_array();
   for (uint32_t i = 0; i < entries->length; ++i) {
     Value v;
@@ -988,7 +988,7 @@ NATIVE(formdata_keys) {
 
 NATIVE(formdata_values) {
   JsObject* entries = entries_of(vm, self);
-  if (!entries) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!entries) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   JsObject* list = vm.new_array();
   for (uint32_t i = 0; i < entries->length; ++i) {
     Value v;
@@ -1001,9 +1001,9 @@ NATIVE(formdata_values) {
 
 NATIVE(formdata_for_each) {
   JsObject* entries = entries_of(vm, self);
-  if (!entries) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!entries) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   const Value callback = arg_at(args, argc, 0);
-  if (!Vm::is_callable(callback)) return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'forEach' on 'FormData': parameter 1 is not of type 'Function'.");
+  if (!Vm::is_callable(callback)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'forEach' on 'FormData': parameter 1 is not of type 'Function'.");
   for (uint32_t i = 0; i < entries->length; ++i) {
     Value n, v, ignored;
     if (!vm.get(entries->items[i], vm.intern("0"), &n) || !vm.get(entries->items[i], vm.intern("1"), &v)) return false;

@@ -176,7 +176,7 @@ void EhciController::shutdown() {
 
 Qh* EhciController::make_queue_head(uint8_t address, uint8_t endpoint, uint16_t max_packet, bool control) {
   Qh* qh = static_cast<Qh*>(allocator_.allocate_dma(sizeof(Qh), 64));
-  if (!qh) return nullptr;
+  if (!qh) [[unlikely]] return nullptr;
   if (address_of(qh) >> 32) {
     allocator_.deallocate(qh);
     return nullptr;
@@ -345,7 +345,7 @@ bool EhciController::control(Device& d, uint8_t request_type, uint8_t request, u
 
 bool EhciController::enumerate_port(uint32_t port) {
   Device& d = devices_[port];
-  if (!reset_port(port)) return false;
+  if (!reset_port(port)) [[unlikely]] return false;
   d.control_qh = make_queue_head(0, 0, 64, true);  // high-speed devices always have 64-byte EP0 packets
   if (!d.control_qh) return false;
   link_async(d.control_qh);

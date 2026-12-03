@@ -163,7 +163,7 @@ class ConditionReader {
     return true;
   }
   bool factor(bool* result, uint32_t depth) {
-    if (depth > kMaxDepth) return false;
+    if (depth > kMaxDepth) [[unlikely]] return false;
     if (keyword("NOT")) {
       if (!factor(result, depth + 1)) return false;
       *result = !*result;
@@ -235,7 +235,7 @@ class ConditionReader {
   bool value(Value* out) {
     skip_blanks();
     char c = 0;
-    if (!text_.try_get(at_, &c)) return false;
+    if (!text_.try_get(at_, &c)) [[unlikely]] return false;
     if (c == '"') {
       const uint64_t close = text_.find('"', at_ + 1);
       if (close == StringView::npos) return false;
@@ -286,13 +286,13 @@ bool format_into(allocators::IAllocator& allocator, StringView text, const IExpr
   while (at < text.size()) {
     const char c = text[at];
     if (c != '[') {
-      if (!out->push_back(c)) return false;
+      if (!out->push_back(c)) [[unlikely]] return false;
       ++at;
       continue;
     }
     // "[\x]" is the character x, whatever it is (a bracket, usually).
     if (at + 3 < text.size() && text[at + 1] == '\\' && text[at + 3] == ']') {
-      if (!out->push_back(text[at + 2])) return false;
+      if (!out->push_back(text[at + 2])) [[unlikely]] return false;
       at += 4;
       continue;
     }
@@ -305,7 +305,7 @@ bool format_into(allocators::IAllocator& allocator, StringView text, const IExpr
       else if (text[close] == ']' && --open == 0) break;
     }
     if (close >= text.size()) {      // (no closing bracket: text)
-      if (!out->push_back(c)) return false;
+      if (!out->push_back(c)) [[unlikely]] return false;
       ++at;
       continue;
     }
@@ -324,13 +324,13 @@ bool format_into(allocators::IAllocator& allocator, StringView text, const IExpr
     if (key.starts_with('%')) {
       // (an environment variable: none are set)
     } else if ((key.starts_with('#') || key.starts_with('!')) && context.file_path(key.without_prefix(1), &path)) {
-      if (!out->append(path.view())) return false;
+      if (!out->append(path.view())) [[unlikely]] return false;
     } else if (key.starts_with('$') && context.component_folder(key.without_prefix(1), &path)) {
-      if (!out->append(path.view())) return false;
+      if (!out->append(path.view())) [[unlikely]] return false;
     } else if (plain && !parse_integer(key, &number)) {
-      if (!out->append(context.property(key))) return false;
+      if (!out->append(context.property(key))) [[unlikely]] return false;
     } else {      // "[~]", "[1]" and what is not a name at all stay as written
-      if (!out->push_back('[') || !out->append(key) || !out->push_back(']')) return false;
+      if (!out->push_back('[') || !out->append(key) || !out->push_back(']')) [[unlikely]] return false;
     }
   }
   return true;

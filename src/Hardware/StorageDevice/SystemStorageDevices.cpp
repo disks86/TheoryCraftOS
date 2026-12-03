@@ -134,7 +134,7 @@ void SystemStorageDevices::initialize() {
 }
 
 bool SystemStorageDevices::add_source(IRemovableMediaSource* source) {
-  if (!source) return false;
+  if (!source) [[unlikely]] return false;
   for (IRemovableMediaSource*& slot : sources_)
     if (!slot) { slot = source; return true; }
   return false;
@@ -206,8 +206,8 @@ bool SystemStorageDevices::can_eject(uint32_t id) const {
 EjectResult SystemStorageDevices::eject(uint32_t id) {
   SharedPointer<IStorageDevice> device = find(id);
   if (!device || !device->present()) return EjectResult::NotFound;
-  if (!device->can_eject()) return EjectResult::NotSupported;
-  if (!device->eject()) return EjectResult::Failed;
+  if (!device->can_eject()) [[unlikely]] return EjectResult::NotSupported;
+  if (!device->eject()) [[unlikely]] return EjectResult::Failed;
   sweep_removed();   // it is no longer present: out of the list, shut down, reported
   return EjectResult::Ok;
 }

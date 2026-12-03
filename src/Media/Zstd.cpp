@@ -198,7 +198,7 @@ struct Decoder {
   if (in.empty() || max_symbol >= counts.size()) return false;
   ForwardBits r{in, 0};
   const uint32_t log = static_cast<uint32_t>(r.read(4)) + 5;
-  if (log > max_log) return false;
+  if (log > max_log) [[unlikely]] return false;
   int32_t remaining = (1 << log) + 1;
   int32_t threshold = 1 << log;
   uint32_t bits = log + 1;
@@ -210,13 +210,13 @@ struct Decoder {
       do {
         repeat = static_cast<uint32_t>(r.read(2));
         for (uint32_t k = 0; k < repeat; ++k) {
-          if (symbol > max_symbol) return false;
+          if (symbol > max_symbol) [[unlikely]] return false;
           counts[symbol++] = 0;
         }
-        if (r.position > in.size() * 8) return false;
+        if (r.position > in.size() * 8) [[unlikely]] return false;
       } while (repeat == 3);
     }
-    if (symbol > max_symbol) return false;
+    if (symbol > max_symbol) [[unlikely]] return false;
     const int32_t max = 2 * threshold - 1 - remaining;
     const int32_t value = static_cast<int32_t>(r.peek(bits));
     int32_t count;
@@ -230,14 +230,14 @@ struct Decoder {
     }
     --count;  // -1: a probability below one
     remaining -= count < 0 ? -count : count;
-    if (remaining < 1) return false;
+    if (remaining < 1) [[unlikely]] return false;
     counts[symbol++] = static_cast<int16_t>(count);
     previous_zero = count == 0;
     while (remaining < threshold) {
       --bits;
       threshold >>= 1;
     }
-    if (r.position > in.size() * 8) return false;
+    if (r.position > in.size() * 8) [[unlikely]] return false;
   }
   if (remaining != 1 || r.position > in.size() * 8) return false;
   for (uint32_t s = symbol; s < counts.size(); ++s) counts[s] = 0;
@@ -306,24 +306,24 @@ void build_rle(FseTable* table, uint8_t symbol) {
   ArrayView<int16_t> counts(counts_storage);
   uint32_t log = 0, symbols = 0;
   uint64_t used = 0;
-  if (!read_counts(in, counts, 12, 6, &log, &symbols, &used)) return false;
-  if (used >= in.size()) return false;
-  if (!build_fse(&d.weights, ArrayView<const int16_t>(counts_storage, symbols), log)) return false;
+  if (!read_counts(in, counts, 12, 6, &log, &symbols, &used)) [[unlikely]] return false;
+  if (used >= in.size()) [[unlikely]] return false;
+  if (!build_fse(&d.weights, ArrayView<const int16_t>(counts_storage, symbols), log)) [[unlikely]] return false;
   BackwardBits b;
-  if (!b.init(in.subview(used))) return false;
+  if (!b.init(in.subview(used))) [[unlikely]] return false;
   ArrayView<FseEntry> table = d.weights.view().first(1u << log);
   uint32_t s1 = static_cast<uint32_t>(b.read(log)), s2 = static_cast<uint32_t>(b.read(log));
   uint32_t n = 0;
   const uint32_t max = static_cast<uint32_t>(weights.size());
   for (;;) {
-    if (n + 2 > max) return false;
+    if (n + 2 > max) [[unlikely]] return false;
     weights[n++] = table[s1].symbol;
     s1 = table[s1].base + static_cast<uint32_t>(b.read(table[s1].bits));
     if (b.overflowed()) {
       weights[n++] = table[s2].symbol;
       break;
     }
-    if (n + 2 > max) return false;
+    if (n + 2 > max) [[unlikely]] return false;
     weights[n++] = table[s2].symbol;
     s2 = table[s2].base + static_cast<uint32_t>(b.read(table[s2].bits));
     if (b.overflowed()) {
@@ -346,25 +346,25 @@ void build_rle(FseTable* table, uint8_t symbol) {
   if (header < 128) {
     ConstByteView fse;
     if (header == 0 || !in.try_subview(1, header, &fse)) return false;
-    if (!decode_fse_weights(d, fse, weights.first(255), &count)) return false;
+    if (!decode_fse_weights(d, fse, weights.first(255), &count)) [[unlikely]] return false;
     *consumed = 1 + uint64_t{header};
   } else {
     count = header - 127u;
     const uint64_t bytes = (count + 1) / 2;
     ConstByteView packed;
-    if (!in.try_subview(1, bytes, &packed)) return false;
+    if (!in.try_subview(1, bytes, &packed)) [[unlikely]] return false;
     for (uint32_t i = 0; i < count; ++i) weights[i] = (i & 1) ? (packed[i / 2] & 15) : (packed[i / 2] >> 4);
     *consumed = 1 + bytes;
   }
   // The last symbol's weight is implied: the one that makes the code complete.
   uint32_t total = 0;
   for (uint32_t i = 0; i < count; ++i) {
-    if (weights[i] > kMaxHuffmanBits) return false;
+    if (weights[i] > kMaxHuffmanBits) [[unlikely]] return false;
     if (weights[i]) total += 1u << (weights[i] - 1);
   }
   if (total == 0) return false;
   const uint32_t max_bits = highest_bit(total) + 1;
-  if (max_bits > kMaxHuffmanBits) return false;
+  if (max_bits > kMaxHuffmanBits) [[unlikely]] return false;
   const uint32_t left = (1u << max_bits) - total;
   if (left & (left - 1)) return false;
   weights[count] = static_cast<uint8_t>(highest_bit(left) + 1);
@@ -393,14 +393,14 @@ void build_rle(FseTable* table, uint8_t symbol) {
 // Decodes one Huffman stream, which must end exactly where `out` is full.
 [[nodiscard]] bool decode_huffman_stream(const Decoder& d, ConstByteView stream, ByteView out) {
   BackwardBits b;
-  if (!b.init(stream)) return false;
+  if (!b.init(stream)) [[unlikely]] return false;
   ArrayView<const HuffmanEntry> table(d.huffman);
   const uint32_t log = d.huffman_log;
   for (uint8_t& byte : out) {
     const HuffmanEntry& e = table[b.peek(log)];
     byte = e.symbol;
     b.position -= e.bits;
-    if (b.overflowed()) return false;
+    if (b.overflowed()) [[unlikely]] return false;
   }
   return b.finished();
 }
@@ -418,22 +418,22 @@ void build_rle(FseTable* table, uint8_t symbol) {
       size = b0 >> 3;
       header = 1;
     } else if (format == 1) {
-      if (in.size() < 2) return false;
+      if (in.size() < 2) [[unlikely]] return false;
       size = (b0 >> 4) + (uint64_t{in[1]} << 4);
       header = 2;
     } else {
-      if (in.size() < 3) return false;
+      if (in.size() < 3) [[unlikely]] return false;
       size = (b0 >> 4) + (uint64_t{in[1]} << 4) + (uint64_t{in[2]} << 12);
       header = 3;
     }
-    if (size > block_max) return false;
+    if (size > block_max) [[unlikely]] return false;
     if (type == 0) {
-      if (!in.try_subview(header, size, literals)) return false;
+      if (!in.try_subview(header, size, literals)) [[unlikely]] return false;
       *consumed = header + size;
     } else {
-      if (in.size() <= header) return false;
+      if (in.size() <= header) [[unlikely]] return false;
       buffer.clear();
-      if (!buffer.put_zeros(size)) return false;
+      if (!buffer.put_zeros(size)) [[unlikely]] return false;
       buffer.writable_view().fill(in[header]);
       *literals = buffer.view();
       *consumed = header + 1;
@@ -443,29 +443,29 @@ void build_rle(FseTable* table, uint8_t symbol) {
   // Huffman-coded: compressed (with a tree) or treeless (the previous block's tree).
   const uint32_t header = format <= 1 ? 3 : format == 2 ? 4 : 5;
   const uint32_t field_bits = format <= 1 ? 10 : format == 2 ? 14 : 18;
-  if (in.size() < header) return false;
+  if (in.size() < header) [[unlikely]] return false;
   const uint64_t fields = load_le(in, 0, header) >> 4;
   const uint64_t size = fields & ((uint64_t{1} << field_bits) - 1);
   const uint64_t compressed = (fields >> field_bits) & ((uint64_t{1} << field_bits) - 1);
   const bool four_streams = format != 0;
-  if (size > block_max) return false;
+  if (size > block_max) [[unlikely]] return false;
   ConstByteView data;
-  if (!in.try_subview(header, compressed, &data)) return false;
+  if (!in.try_subview(header, compressed, &data)) [[unlikely]] return false;
   *consumed = header + compressed;
   if (type == 2) {
     uint64_t tree = 0;
-    if (!read_huffman_tree(d, data, &tree)) return false;
+    if (!read_huffman_tree(d, data, &tree)) [[unlikely]] return false;
     data = data.subview(tree);
   } else if (!d.huffman_valid) {
     return false;
   }
   buffer.clear();
-  if (!buffer.put_zeros(size)) return false;
+  if (!buffer.put_zeros(size)) [[unlikely]] return false;
   ByteView out = buffer.writable_view();
   if (!four_streams) {
-    if (!decode_huffman_stream(d, data, out)) return false;
+    if (!decode_huffman_stream(d, data, out)) [[unlikely]] return false;
   } else {
-    if (data.size() < 6) return false;
+    if (data.size() < 6) [[unlikely]] return false;
     const uint64_t s1 = load_le(data, 0, 2), s2 = load_le(data, 2, 2), s3 = load_le(data, 4, 2);
     const uint64_t rest = data.size() - 6;
     if (s1 + s2 + s3 > rest) return false;
@@ -476,7 +476,7 @@ void build_rle(FseTable* table, uint8_t symbol) {
     uint64_t at = 6;
     for (uint32_t i = 0; i < 4; ++i) {
       const uint64_t length = i < 3 ? segment : size - 3 * segment;
-      if (!decode_huffman_stream(d, data.subview(at, sizes[i]), out.subview(i * segment, length))) return false;
+      if (!decode_huffman_stream(d, data.subview(at, sizes[i]), out.subview(i * segment, length))) [[unlikely]] return false;
       at += sizes[i];
     }
   }
@@ -508,7 +508,7 @@ constexpr uint8_t kMatchLengthBits[53] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
       return build_fse(table, defaults, default_log);
     case 1: {
       uint8_t symbol;
-      if (!in.try_get(*at, &symbol) || symbol > max_symbol) return false;
+      if (!in.try_get(*at, &symbol) || symbol > max_symbol) [[unlikely]] return false;
       ++*at;
       build_rle(table, symbol);
       return true;
@@ -517,9 +517,9 @@ constexpr uint8_t kMatchLengthBits[53] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
       int16_t storage[kMaxFseSymbols];
       uint32_t log = 0, symbols = 0;
       uint64_t used = 0;
-      if (*at > in.size()) return false;
-      if (!read_counts(in.subview(*at), ArrayView<int16_t>(storage), max_symbol, max_log, &log, &symbols, &used)) return false;
-      if (!build_fse(table, ArrayView<const int16_t>(storage, symbols), log)) return false;
+      if (*at > in.size()) [[unlikely]] return false;
+      if (!read_counts(in.subview(*at), ArrayView<int16_t>(storage), max_symbol, max_log, &log, &symbols, &used)) [[unlikely]] return false;
+      if (!build_fse(table, ArrayView<const int16_t>(storage, symbols), log)) [[unlikely]] return false;
       *at += used;
       return true;
     }
@@ -551,7 +551,7 @@ struct BlockOutput {
   uint64_t limit;
 
   [[nodiscard]] bool literals(ConstByteView bytes) {
-    if (bytes.size() > limit - position) return false;
+    if (bytes.size() > limit - position) [[unlikely]] return false;
     data.subview(position, bytes.size()).copy_from(bytes);
     position += bytes.size();
     return true;
@@ -580,12 +580,12 @@ struct BlockOutput {
     return out.literals(literals);
   }
   if (count >= 128) {
-    if (in.size() < 2) return false;
+    if (in.size() < 2) [[unlikely]] return false;
     if (count < 255) {
       count = ((count - 128) << 8) + in[1];
       at = 2;
     } else {
-      if (in.size() < 3) return false;
+      if (in.size() < 3) [[unlikely]] return false;
       count = in[1] + (uint64_t{in[2]} << 8) + 0x7F00;
       at = 3;
     }
@@ -594,12 +594,12 @@ struct BlockOutput {
   }
   uint8_t modes;
   if (!in.try_get(at++, &modes) || (modes & 3) != 0) return false;
-  if (!read_sequence_table(&d.literal_lengths, modes >> 6, in, &at, ArrayView<const int16_t>(kLiteralLengthDefault), 6, 35, 9)) return false;
-  if (!read_sequence_table(&d.offsets, (modes >> 4) & 3, in, &at, ArrayView<const int16_t>(kOffsetDefault), 5, 31, 8)) return false;
-  if (!read_sequence_table(&d.match_lengths, (modes >> 2) & 3, in, &at, ArrayView<const int16_t>(kMatchLengthDefault), 6, 52, 9)) return false;
-  if (at > in.size()) return false;
+  if (!read_sequence_table(&d.literal_lengths, modes >> 6, in, &at, ArrayView<const int16_t>(kLiteralLengthDefault), 6, 35, 9)) [[unlikely]] return false;
+  if (!read_sequence_table(&d.offsets, (modes >> 4) & 3, in, &at, ArrayView<const int16_t>(kOffsetDefault), 5, 31, 8)) [[unlikely]] return false;
+  if (!read_sequence_table(&d.match_lengths, (modes >> 2) & 3, in, &at, ArrayView<const int16_t>(kMatchLengthDefault), 6, 52, 9)) [[unlikely]] return false;
+  if (at > in.size()) [[unlikely]] return false;
   BackwardBits b;
-  if (!b.init(in.subview(at))) return false;
+  if (!b.init(in.subview(at))) [[unlikely]] return false;
   SequenceState ll, of, ml;
   ll.init(d.literal_lengths, b);
   of.init(d.offsets, b);
@@ -611,7 +611,7 @@ struct BlockOutput {
     const uint64_t offset_value = (uint64_t{1} << of_code) + b.read(of_code);
     const uint64_t match_length = kMatchLengthBase[ml_code] + b.read(kMatchLengthBits[ml_code]);
     const uint64_t literal_length = kLiteralLengthBase[ll_code] + b.read(kLiteralLengthBits[ll_code]);
-    if (b.overflowed()) return false;
+    if (b.overflowed()) [[unlikely]] return false;
     uint64_t offset;
     if (offset_value > 3) {
       offset = offset_value - 3;
@@ -630,7 +630,7 @@ struct BlockOutput {
         d.repeat[0] = offset;
       }
     }
-    if (literal_length > literals.size() - literal_position) return false;
+    if (literal_length > literals.size() - literal_position) [[unlikely]] return false;
     if (!out.literals(literals.subview(literal_position, literal_length))) return false;
     literal_position += literal_length;
     if (!out.match(offset, match_length)) return false;
@@ -638,7 +638,7 @@ struct BlockOutput {
       ll.update(b);
       ml.update(b);
       of.update(b);
-      if (b.overflowed()) return false;
+      if (b.overflowed()) [[unlikely]] return false;
     }
   }
   if (!b.finished()) return false;
@@ -649,7 +649,7 @@ struct BlockOutput {
                                 ByteBuffer& literal_buffer) {
   uint64_t at = *position;
   uint8_t descriptor;
-  if (!in.try_get(at++, &descriptor)) return false;
+  if (!in.try_get(at++, &descriptor)) [[unlikely]] return false;
   const uint32_t size_flag = descriptor >> 6;
   const bool single_segment = (descriptor >> 5) & 1;
   const bool has_checksum = (descriptor >> 2) & 1;
@@ -658,16 +658,16 @@ struct BlockOutput {
   uint64_t window_size = 0;
   if (!single_segment) {
     uint8_t w;
-    if (!in.try_get(at++, &w)) return false;
+    if (!in.try_get(at++, &w)) [[unlikely]] return false;
     const uint64_t base = uint64_t{1} << (10 + (w >> 3));
     window_size = base + (base / 8) * (w & 7);
   }
   const uint32_t dictionary_bytes = dictionary_flag == 3 ? 4 : dictionary_flag;
-  if (at > in.size() || dictionary_bytes > in.size() - at) return false;
+  if (at > in.size() || dictionary_bytes > in.size() - at) [[unlikely]] return false;
   if (load_le(in, at, dictionary_bytes) != 0) return false;  // dictionaries are not supported
   at += dictionary_bytes;
   const uint32_t size_bytes = size_flag == 0 ? (single_segment ? 1 : 0) : size_flag == 1 ? 2 : size_flag == 2 ? 4 : 8;
-  if (size_bytes > in.size() - at) return false;
+  if (size_bytes > in.size() - at) [[unlikely]] return false;
   uint64_t content_size = load_le(in, at, size_bytes);
   if (size_bytes == 2) content_size += 256;
   const bool has_content_size = size_bytes != 0;
@@ -678,7 +678,7 @@ struct BlockOutput {
   d.reset();
   const uint64_t frame_start = out->size();
   for (;;) {
-    if (in.size() - at < 3) return false;
+    if (in.size() - at < 3) [[unlikely]] return false;
     const uint32_t header = static_cast<uint32_t>(load_le(in, at, 3));
     at += 3;
     const bool last = header & 1;
@@ -694,19 +694,19 @@ struct BlockOutput {
       uint8_t byte;
       if (size > block_max || size > budget || !in.try_get(at, &byte)) return false;
       const uint64_t start = out->size();
-      if (!out->put_zeros(size)) return false;
+      if (!out->put_zeros(size)) [[unlikely]] return false;
       out->writable_view().subview(start).fill(byte);
       at += 1;
     } else if (type == 2) {  // compressed
       ConstByteView block;
-      if (size > block_max || !in.try_subview(at, size, &block)) return false;
+      if (size > block_max || !in.try_subview(at, size, &block)) [[unlikely]] return false;
       at += size;
       ConstByteView literals;
       uint64_t literal_bytes = 0;
-      if (!read_literals(d, block, block_max, literal_buffer, &literals, &literal_bytes)) return false;
+      if (!read_literals(d, block, block_max, literal_buffer, &literals, &literal_bytes)) [[unlikely]] return false;
       const uint64_t space = block_max < budget ? block_max : budget;
       const uint64_t start = out->size();
-      if (!out->put_zeros(space)) return false;
+      if (!out->put_zeros(space)) [[unlikely]] return false;
       BlockOutput target{out->writable_view(), frame_start, start, start + space};
       const bool ok = execute_sequences(d, block.subview(literal_bytes), literals, target);
       out->truncate(target.position);
@@ -714,12 +714,12 @@ struct BlockOutput {
     } else {
       return false;
     }
-    if (has_content_size && out->size() - frame_start > content_size) return false;
+    if (has_content_size && out->size() - frame_start > content_size) [[unlikely]] return false;
     if (last) break;
   }
   if (has_content_size && out->size() - frame_start != content_size) return false;
   if (has_checksum) {
-    if (in.size() - at < 4) return false;
+    if (in.size() - at < 4) [[unlikely]] return false;
     const uint32_t want = static_cast<uint32_t>(load_le(in, at, 4));
     at += 4;
     if (static_cast<uint32_t>(xxh64(out->view().subview(frame_start))) != want) return false;
@@ -734,24 +734,24 @@ bool zstd_decompress(ConstByteView in, ByteBuffer* out, uint64_t max_output) {
   const uint64_t out_start = out->size();
   if (in.empty()) return false;
   UniquePointer<Decoder> decoder = UniquePointer<Decoder>::make(out->allocator());
-  if (!decoder) return false;
+  if (!decoder) [[unlikely]] return false;
   ByteBuffer literal_buffer(out->allocator());
   uint64_t at = 0;
   while (at < in.size()) {
-    if (in.size() - at < 4) {
+    if (in.size() - at < 4) [[unlikely]] {
       out->truncate(out_start);
       return false;
     }
     const uint32_t magic = static_cast<uint32_t>(load_le(in, at, 4));
     at += 4;
     if ((magic & 0xFFFFFFF0u) == kSkippableMagic) {
-      if (in.size() - at < 4) {
+      if (in.size() - at < 4) [[unlikely]] {
         out->truncate(out_start);
         return false;
       }
       const uint64_t skip = load_le(in, at, 4);
       at += 4;
-      if (skip > in.size() - at) {
+      if (skip > in.size() - at) [[unlikely]] {
         out->truncate(out_start);
         return false;
       }

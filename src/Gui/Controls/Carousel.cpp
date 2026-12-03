@@ -37,7 +37,7 @@ bool subtree_hovered(const Control& control) {
 int32_t Carousel::add_slide(Control* slide) {
   UiGuard lock(this);
   if (!slide) return -1;
-  if (!slides_.push_back(slide)) return -1;
+  if (!slides_.push_back(slide)) [[unlikely]] return -1;
   if (!add(slide)) {
     slides_.remove_at(slides_.count() - 1);
     return -1;

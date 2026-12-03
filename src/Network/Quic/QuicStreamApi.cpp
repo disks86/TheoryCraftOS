@@ -60,13 +60,13 @@ bool QuicConnection::open_stream(bool bidirectional, uint64_t* id) {
   if (state_ != QuicState::Established || !transport_parameters_applied_) return false;
   const uint64_t limit = bidirectional ? peer_max_streams_bidi_ : peer_max_streams_uni_;
   uint64_t& opened = bidirectional ? streams_opened_bidi_ : streams_opened_uni_;
-  if (opened >= limit) return false;
+  if (opened >= limit) [[unlikely]] return false;
   const uint64_t new_id = (opened << 2) | (bidirectional ? 0 : 2);
   auto s = UniquePointer<Stream>::make(allocator_, allocator_, new_id);
-  if (!s) return false;
+  if (!s) [[unlikely]] return false;
   s->send_limit = bidirectional ? peer_initial_bidi_remote_ : peer_initial_uni_;
   s->recv_limit = bidirectional ? config_.stream_window : 0;
-  if (!streams_.push_back(util::move(s))) return false;
+  if (!streams_.push_back(util::move(s))) [[unlikely]] return false;
   ++opened;
   *id = new_id;
   return true;

@@ -71,16 +71,16 @@ bool HidInputMap::parse(ConstByteView d) {
   while (at < d.size()) {
     const uint8_t prefix = d[at++];
     if (prefix == 0xFE) {                                       // a long item: skip it
-      if (at + 2 > d.size()) return false;
+      if (at + 2 > d.size()) [[unlikely]] return false;
       const uint32_t length = d[at];
       at += 2;
-      if (at + length > d.size()) return false;
+      if (at + length > d.size()) [[unlikely]] return false;
       at += length;
       continue;
     }
     const uint32_t size = (prefix & 3) == 3 ? 4 : (prefix & 3);
     const uint32_t type = (prefix >> 2) & 3, tag = prefix >> 4;
-    if (at + size > d.size()) return false;
+    if (at + size > d.size()) [[unlikely]] return false;
     uint8_t raw[4] = {};
     for (uint32_t i = 0; i < size; ++i) raw[i] = d[at + i];
     at += size;
@@ -105,7 +105,7 @@ bool HidInputMap::parse(ConstByteView d) {
           if (feature_bits_[g.report_id] == 0) feature_bits_[g.report_id] = 8;
           break;
         case 9: g.report_count = unsigned_value; break;
-        case 10: if (pushed_count >= kMaxPushed) return false; pushed[pushed_count++] = g; break;
+        case 10: if (pushed_count >= kMaxPushed) [[unlikely]] return false; pushed[pushed_count++] = g; break;
         case 11: if (pushed_count == 0) return false; g = pushed[--pushed_count]; break;
         default: break;
       }
@@ -131,7 +131,7 @@ bool HidInputMap::parse(ConstByteView d) {
         }
       }
       if (tag == 10) {                                          // collection
-        if (depth >= kMaxCollectionDepth) return false;
+        if (depth >= kMaxCollectionDepth) [[unlikely]] return false;
         Collection c;
         c.page = usage_count > 0 ? usage_pages[0] : g.usage_page;
         c.usage = usage_count > 0 ? static_cast<uint16_t>(usages[0]) : 0;
@@ -172,7 +172,7 @@ bool HidInputMap::parse(ConstByteView d) {
             f.unit_exponent = g.unit_exponent;
             f.slot = slot;
             f.application = current_app;
-            if (fields_.count() >= kMaxFields || !fields_.push_back(f)) return false;
+            if (fields_.count() >= kMaxFields || !fields_.push_back(f)) [[unlikely]] return false;
           }
         }
         report_bits_[g.report_id] += static_cast<uint32_t>(bits);
@@ -200,7 +200,7 @@ bool HidInputMap::parse(ConstByteView d) {
               f.owner_usage = depth > 0 ? stack[depth - 1].usage : 0;
               for (uint32_t u = 0; u < usage_count && f.usage_count < 8; ++u) f.usages[f.usage_count++] = static_cast<uint16_t>(usages[u]);
             }
-            if (features_.count() >= kMaxFields || !features_.push_back(f)) return false;
+            if (features_.count() >= kMaxFields || !features_.push_back(f)) [[unlikely]] return false;
           }
         }
         feature_bits_[g.report_id] += static_cast<uint32_t>(bits);

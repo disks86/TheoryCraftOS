@@ -64,10 +64,10 @@ Rect rect_offset(const Rect& r, int32_t dx, int32_t dy) {
 static bool rect_minus(const Rect& a, const Rect& b, List<Rect>& out) {
   const Rect i = rect_intersect(a, b);
   if (rect_empty(i)) return out.push_back(a);
-  if (i.top > a.top && !out.push_back(Rect{a.left, a.top, a.right, i.top})) return false;
-  if (i.bottom < a.bottom && !out.push_back(Rect{a.left, i.bottom, a.right, a.bottom})) return false;
-  if (i.left > a.left && !out.push_back(Rect{a.left, i.top, i.left, i.bottom})) return false;
-  if (i.right < a.right && !out.push_back(Rect{i.right, i.top, a.right, i.bottom})) return false;
+  if (i.top > a.top && !out.push_back(Rect{a.left, a.top, a.right, i.top})) [[unlikely]] return false;
+  if (i.bottom < a.bottom && !out.push_back(Rect{a.left, i.bottom, a.right, a.bottom})) [[unlikely]] return false;
+  if (i.left > a.left && !out.push_back(Rect{a.left, i.top, i.left, i.bottom})) [[unlikely]] return false;
+  if (i.right < a.right && !out.push_back(Rect{i.right, i.top, a.right, i.bottom})) [[unlikely]] return false;
   return true;
 }
 
@@ -82,16 +82,16 @@ void region_subtract(List<Rect>& region, const Rect& r) {
 bool region_add(List<Rect>& region, const Rect& r) {
   if (rect_empty(r)) return true;
   List<Rect> pieces(state().alloc);
-  if (!pieces.push_back(r)) return false;
+  if (!pieces.push_back(r)) [[unlikely]] return false;
   // pieces = r minus everything already in the region, then appended
   for (const Rect& existing : region) {
     List<Rect> next(state().alloc);
     for (const Rect& p : pieces) if (!rect_minus(p, existing, next)) return false;
     pieces.clear();
-    for (const Rect& p : next) if (!pieces.push_back(p)) return false;
+    for (const Rect& p : next) if (!pieces.push_back(p)) [[unlikely]] return false;
     if (pieces.count() == 0) return true;
   }
-  for (const Rect& p : pieces) if (!region.push_back(p)) return false;
+  for (const Rect& p : pieces) if (!region.push_back(p)) [[unlikely]] return false;
   return true;
 }
 
@@ -129,7 +129,7 @@ bool region_contains(const List<Rect>& region, int32_t x, int32_t y) {
 
 bool region_copy(List<Rect>& to, const List<Rect>& from) {
   to.clear();
-  for (const Rect& r : from) if (!to.push_back(r)) return false;
+  for (const Rect& r : from) if (!to.push_back(r)) [[unlikely]] return false;
   return true;
 }
 
@@ -167,7 +167,7 @@ int32_t write_wide_z(Call& call, uint64_t address, ArrayView<const char16_t> tex
 
 bool read_rect(Call& call, uint64_t address, Rect* out) {
   int32_t v[4];
-  if (!call.read_array(address, v, 4)) return false;
+  if (!call.read_array(address, v, 4)) [[unlikely]] return false;
   *out = Rect{v[0], v[1], v[2], v[3]};
   return true;
 }
@@ -177,7 +177,7 @@ bool write_rect(Call& call, uint64_t address, const Rect& r) {
 }
 bool read_point(Call& call, uint64_t address, Point* out) {
   int32_t v[2];
-  if (!call.read_array(address, v, 2)) return false;
+  if (!call.read_array(address, v, 2)) [[unlikely]] return false;
   out->x = v[0];
   out->y = v[1];
   return true;
@@ -318,11 +318,11 @@ Desktop* default_desktop() {
   if (s.input_desktop) return s.input_desktop;
   create_system_classes();
   WinSta* station = s.stations.create(s.alloc);
-  if (!station) return nullptr;
+  if (!station) [[unlikely]] return nullptr;
   station->name.append_ascii("WinSta0");
   station->flags = 1;      // WSF_VISIBLE
   Desktop* desktop = s.desktops.create(s.alloc);
-  if (!desktop) return nullptr;
+  if (!desktop) [[unlikely]] return nullptr;
   desktop->name.append_ascii("Default");
   desktop->station = station;
   auto make_root = [&](uint32_t atom, bool message) -> Window* {

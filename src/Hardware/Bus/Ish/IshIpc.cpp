@@ -73,7 +73,7 @@ bool IshIpc::write_message(uint32_t doorbell, ConstByteView first, ConstByteView
 }
 
 bool IshIpc::send_ishtp(uint8_t fw_addr, uint8_t host_addr, bool complete, ConstByteView payload) {
-  if (payload.size() > ish_reg::kMaxMessage - 4) return false;
+  if (payload.size() > ish_reg::kMaxMessage - 4) [[unlikely]] return false;
   const uint32_t header = fw_addr | (uint32_t{host_addr} << 8) | (static_cast<uint32_t>(payload.size()) << 16) | (complete ? (1u << 31) : 0u);
   const uint8_t bytes[4] = {static_cast<uint8_t>(header), static_cast<uint8_t>(header >> 8), static_cast<uint8_t>(header >> 16), static_cast<uint8_t>(header >> 24)};
   return write_message(build_header(static_cast<uint32_t>(payload.size()) + 4, ish_reg::kProtocolIshtp, 0), ConstByteView(bytes, 4), payload);

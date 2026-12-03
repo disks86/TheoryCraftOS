@@ -43,7 +43,7 @@ class MjpegDecoder final : public IVideoDecoder {
   VideoCodec codec() const override { return VideoCodec::Mjpeg; }
   SubmitResult submit(const VideoPacket& packet) override {
     if (pending_) return SubmitResult::Full;
-    if (!jpeg_.decode(packet.data) || !out_.allocate({jpeg_.width(), jpeg_.height(), config_.output}) || !jpeg_.output(out_)) {
+    if (!jpeg_.decode(packet.data) || !out_.allocate({jpeg_.width(), jpeg_.height(), config_.output}) || !jpeg_.output(out_)) [[unlikely]] {
       ++stats_.errors;
       return SubmitResult::Invalid;
     }
@@ -85,7 +85,7 @@ class RawDecoder final : public IVideoDecoder {
   VideoCodec codec() const override { return VideoCodec::Raw; }
   SubmitResult submit(const VideoPacket& packet) override {
     if (pending_) return SubmitResult::Full;
-    if (packet.data.size() != raw_.frame_bytes()) {
+    if (packet.data.size() != raw_.frame_bytes()) [[unlikely]] {
       ++stats_.errors;
       return SubmitResult::Invalid;
     }
@@ -97,7 +97,7 @@ class RawDecoder final : public IVideoDecoder {
       in.stride[p] = raw_.plane_stride(p);
       offset += raw_.plane_bytes(p);
     }
-    if (!convert_frame(in, out_)) {
+    if (!convert_frame(in, out_)) [[unlikely]] {
       ++stats_.errors;
       return SubmitResult::Invalid;
     }
@@ -138,7 +138,7 @@ class H264Adapter final : public IVideoDecoder {
   VideoCodec codec() const override { return VideoCodec::H264; }
   SubmitResult submit(const VideoPacket& packet) override {
     if (dec_.ready()) return SubmitResult::Full;
-    if (!dec_.decode(packet.data, packet.pts_us)) {
+    if (!dec_.decode(packet.data, packet.pts_us)) [[unlikely]] {
       ++stats_.errors;
       return SubmitResult::Invalid;
     }
@@ -184,7 +184,7 @@ class H265Adapter final : public IVideoDecoder {
   VideoCodec codec() const override { return VideoCodec::Hevc; }
   SubmitResult submit(const VideoPacket& packet) override {
     if (dec_.ready()) return SubmitResult::Full;
-    if (!dec_.decode(packet.data, packet.pts_us)) {
+    if (!dec_.decode(packet.data, packet.pts_us)) [[unlikely]] {
       ++stats_.errors;
       return SubmitResult::Invalid;
     }
@@ -230,7 +230,7 @@ class Mpeg2Adapter final : public IVideoDecoder {
   VideoCodec codec() const override { return VideoCodec::Mpeg2; }
   SubmitResult submit(const VideoPacket& packet) override {
     if (dec_.ready()) return SubmitResult::Full;
-    if (!dec_.decode(packet.data, packet.pts_us)) {
+    if (!dec_.decode(packet.data, packet.pts_us)) [[unlikely]] {
       ++stats_.errors;
       return SubmitResult::Invalid;
     }
@@ -277,7 +277,7 @@ class Vc1Adapter final : public IVideoDecoder {
   VideoCodec codec() const override { return VideoCodec::Vc1; }
   SubmitResult submit(const VideoPacket& packet) override {
     if (dec_.ready()) return SubmitResult::Full;
-    if (!dec_.decode(packet.data, packet.pts_us)) {
+    if (!dec_.decode(packet.data, packet.pts_us)) [[unlikely]] {
       ++stats_.errors;
       return SubmitResult::Invalid;
     }
@@ -324,7 +324,7 @@ class Mpeg4Adapter final : public IVideoDecoder {
   VideoCodec codec() const override { return config_.codec; }
   SubmitResult submit(const VideoPacket& packet) override {
     if (dec_.ready()) return SubmitResult::Full;
-    if (!dec_.decode(packet.data, packet.pts_us)) {
+    if (!dec_.decode(packet.data, packet.pts_us)) [[unlikely]] {
       ++stats_.errors;
       return SubmitResult::Invalid;
     }
@@ -368,7 +368,7 @@ class Vp8Adapter final : public IVideoDecoder {
   VideoCodec codec() const override { return VideoCodec::Vp8; }
   SubmitResult submit(const VideoPacket& packet) override {
     if (dec_.ready()) return SubmitResult::Full;
-    if (!dec_.decode(packet.data, packet.pts_us)) {
+    if (!dec_.decode(packet.data, packet.pts_us)) [[unlikely]] {
       ++stats_.errors;
       return SubmitResult::Invalid;
     }
@@ -412,7 +412,7 @@ class Vp9Adapter final : public IVideoDecoder {
   VideoCodec codec() const override { return VideoCodec::Vp9; }
   SubmitResult submit(const VideoPacket& packet) override {
     if (dec_.ready()) return SubmitResult::Full;
-    if (!dec_.decode(packet.data, packet.pts_us)) {
+    if (!dec_.decode(packet.data, packet.pts_us)) [[unlikely]] {
       ++stats_.errors;
       return SubmitResult::Invalid;
     }
@@ -458,7 +458,7 @@ class Av1Adapter final : public IVideoDecoder {
   VideoCodec codec() const override { return VideoCodec::Av1; }
   SubmitResult submit(const VideoPacket& packet) override {
     if (dec_.ready()) return SubmitResult::Full;
-    if (!dec_.decode(packet.data, packet.pts_us)) {
+    if (!dec_.decode(packet.data, packet.pts_us)) [[unlikely]] {
       ++stats_.errors;
       return SubmitResult::Invalid;
     }
@@ -508,14 +508,14 @@ class H264EncoderAdapter final : public IVideoEncoder {
   VideoCodec codec() const override { return VideoCodec::H264; }
   SubmitResult submit(const VideoFrame& frame) override {
     if (pending_) return SubmitResult::Full;
-    if (frame.format.width != config_.width || frame.format.height != config_.height || frame.format.pixel_format != config_.input) {
+    if (frame.format.width != config_.width || frame.format.height != config_.height || frame.format.pixel_format != config_.input) [[unlikely]] {
       ++stats_.errors;
       return SubmitResult::Invalid;
     }
     // The encoder takes full-range I420; a limited-range YUV input is expanded by convert_frame() on the way.
     out_.clear();
     bool key = false;
-    if (!convert_frame(frame, yuv_) || !enc_.encode(yuv_.frame(frame.pts_us, true), false, &out_, &key)) {
+    if (!convert_frame(frame, yuv_) || !enc_.encode(yuv_.frame(frame.pts_us, true), false, &out_, &key)) [[unlikely]] {
       ++stats_.errors;
       return SubmitResult::Invalid;
     }
@@ -557,7 +557,7 @@ class MjpegEncoder final : public IVideoEncoder {
   SubmitResult submit(const VideoFrame& frame) override {
     if (pending_) return SubmitResult::Full;
     if (frame.format.width != config_.width || frame.format.height != config_.height || frame.format.pixel_format != config_.input ||
-        !jpeg_.encode(frame, config_.quality)) {
+        !jpeg_.encode(frame, config_.quality)) [[unlikely]] {
       ++stats_.errors;
       return SubmitResult::Invalid;
     }
@@ -596,12 +596,12 @@ class RawEncoder final : public IVideoEncoder {
   SubmitResult submit(const VideoFrame& frame) override {
     if (pending_) return SubmitResult::Full;
     const VideoFormat want{config_.width, config_.height, config_.input};
-    if (frame.format != want || !copy_.allocate(want)) {
+    if (frame.format != want || !copy_.allocate(want)) [[unlikely]] {
       ++stats_.errors;
       return SubmitResult::Invalid;
     }
     for (uint32_t p = 0; p < want.plane_count(); ++p) {
-      if (!frame.plane[p]) {
+      if (!frame.plane[p]) [[unlikely]] {
         ++stats_.errors;
         return SubmitResult::Invalid;
       }

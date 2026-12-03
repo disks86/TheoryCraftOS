@@ -30,7 +30,7 @@ bool all_digits(StringView s) {
 }
 
 bool copy_out(StringView text, char* out, uint32_t capacity, uint32_t* size) {
-  if (text.size() >= capacity) return false;
+  if (text.size() >= capacity) [[unlikely]] return false;
   for (uint64_t i = 0; i < text.size(); ++i) out[i] = text[i];
   out[text.size()] = 0;
   *size = uint32_t(text.size());
@@ -115,7 +115,7 @@ bool Path::push(StringView part) {
 bool Path::replace_last(StringView part) {
   if (count_ == 0 || part.empty()) return false;
   const uint32_t start = begin_[count_ - 1];
-  if (part.size() > kMaxPath - start) return false;
+  if (part.size() > kMaxPath - start) [[unlikely]] return false;
   for (uint64_t i = 0; i < part.size(); ++i) text_[start + i] = part[i];
   length_[count_ - 1] = uint16_t(part.size());
   used_ = start + uint32_t(part.size());
@@ -130,7 +130,7 @@ bool Path::parse(StringView text) {
   while (!text.empty()) {
     const uint64_t at = text.find('\\');
     const StringView part = at == StringView::npos ? text : text.first(at);
-    if (!push(part)) return false;
+    if (!push(part)) [[unlikely]] return false;
     text = at == StringView::npos ? StringView() : text.without_prefix(at + 1);
     if (at != StringView::npos && text.empty()) return false;      // (a trailing backslash)
   }
@@ -144,7 +144,7 @@ bool Path::format(char* out, uint32_t capacity, uint32_t* size) const {
     out[n++] = '\\';
   }
   for (uint32_t i = 0; i < count_; ++i) {
-    if (uint64_t{n} + 1 + length_[i] + 1 > capacity) return false;
+    if (uint64_t{n} + 1 + length_[i] + 1 > capacity) [[unlikely]] return false;
     out[n++] = '\\';
     for (uint32_t k = 0; k < length_[i]; ++k) out[n++] = text_[begin_[i] + k];
   }
@@ -157,18 +157,18 @@ bool Path::to_flat(char* out, uint32_t capacity, uint32_t* size) const {
   uint32_t n = 0, first = 0;
   auto put = [&](char c) { if (n + 1 >= capacity) return false; out[n++] = c; return true; };
   if (count_ == 0) {
-    if (!put('\\')) return false;
+    if (!put('\\')) [[unlikely]] return false;
   } else if (part(0).equals_ignore_case(kBaseNamed)) {
     first = 1;
   } else if (count_ >= 3 && part(0).equals_ignore_case("Sessions") && all_digits(part(1)) && part(2).equals_ignore_case(kBaseNamed)) {
-    if (!put(kSessionMark)) return false;
+    if (!put(kSessionMark)) [[unlikely]] return false;
     first = 3;
   } else {
-    if (!put('\\')) return false;
+    if (!put('\\')) [[unlikely]] return false;
   }
   for (uint32_t i = first; i < count_; ++i) {
-    if (i != first && !put('\\')) return false;
-    for (uint32_t k = 0; k < length_[i]; ++k) if (!put(text_[begin_[i] + k])) return false;
+    if (i != first && !put('\\')) [[unlikely]] return false;
+    for (uint32_t k = 0; k < length_[i]; ++k) if (!put(text_[begin_[i] + k])) [[unlikely]] return false;
   }
   out[n] = 0;
   *size = n;
@@ -191,13 +191,13 @@ bool flat_to_path(StringView flat, Path* out) {
   if (flat.empty() || flat[0] != '\\') {
     if (flat.starts_with(kSessionMark)) {
       rest = flat.without_prefix(1);
-      if (!out->push("Sessions") || !out->push("1") || !out->push(kBaseNamed)) return false;
-    } else if (!out->push(kBaseNamed)) {
+      if (!out->push("Sessions") || !out->push("1") || !out->push(kBaseNamed)) [[unlikely]] return false;
+    } else if (!out->push(kBaseNamed)) [[unlikely]] {
       return false;
     }
     while (!rest.empty()) {
       const uint64_t at = rest.find('\\');
-      if (!out->push(at == StringView::npos ? rest : rest.first(at))) return false;
+      if (!out->push(at == StringView::npos ? rest : rest.first(at))) [[unlikely]] return false;
       rest = at == StringView::npos ? StringView() : rest.without_prefix(at + 1);
     }
     return true;

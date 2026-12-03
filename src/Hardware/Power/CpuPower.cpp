@@ -112,7 +112,7 @@ bool CpuPower::initialize(const CpuPowerCaps& caps) {
   if (!caps.intel || caps.virtual_machine) return false;
   if (caps.hwp) {
     uint64_t cap;
-    if (!msr_.read(kHwpCapabilities, &cap)) return false;
+    if (!msr_.read(kHwpCapabilities, &cap)) [[unlikely]] return false;
     highest_ = cap & 0xFF;
     guaranteed_ = (cap >> 8) & 0xFF;
     efficient_ = (cap >> 16) & 0xFF;
@@ -120,10 +120,10 @@ bool CpuPower::initialize(const CpuPowerCaps& caps) {
     if (highest_ == 0 || lowest_ == 0 || lowest_ > highest_) return false;          // not a range worth believing
     if (guaranteed_ < lowest_ || guaranteed_ > highest_) guaranteed_ = highest_;
     if (efficient_ < lowest_ || efficient_ > highest_) efficient_ = lowest_;
-    if (!msr_.write(kPmEnable, 1)) return false;
+    if (!msr_.write(kPmEnable, 1)) [[unlikely]] return false;
     mode_ = Mode::Hwp;
     // every core follows the package request (the per-core request with the package control bit; its other fields are ignored then)
-    if (caps.hwp_package_request && !msr_.write_every_core(kHwpRequest, kHwpPackageControl | (uint64_t{highest_} << 8) | lowest_)) {
+    if (caps.hwp_package_request && !msr_.write_every_core(kHwpRequest, kHwpPackageControl | (uint64_t{highest_} << 8) | lowest_)) [[unlikely]] {
       mode_ = Mode::None;
       return false;
     }
@@ -131,7 +131,7 @@ bool CpuPower::initialize(const CpuPowerCaps& caps) {
   }
   if (caps.eist) {
     uint64_t info;
-    if (!msr_.read(kPlatformInfo, &info)) return false;
+    if (!msr_.read(kPlatformInfo, &info)) [[unlikely]] return false;
     max_ratio_ = (info >> 8) & 0xFF;
     min_ratio_ = (info >> 40) & 0xFF;
     turbo_ratio_ = max_ratio_;

@@ -122,11 +122,11 @@ MotionVector whole(MotionVector v) { return {static_cast<int16_t>(v.x & ~3), sta
 bool estimate_motion(const LumaPlane& current, const LumaPlane& reference, int block, ArrayView<const MotionVector> hints, ArrayView<MotionBlockResult> out) {
   if ((block != 8 && block != 16) || current.width <= 0 || current.height <= 0 || current.width != reference.width || current.height != reference.height) return false;
   if (current.pitch < current.width || reference.pitch < reference.width) return false;
-  if (current.samples.size() < static_cast<uint64_t>(current.pitch) * static_cast<uint64_t>(current.height - 1) + static_cast<uint64_t>(current.width)) return false;
-  if (reference.samples.size() < static_cast<uint64_t>(reference.pitch) * static_cast<uint64_t>(reference.height - 1) + static_cast<uint64_t>(reference.width)) return false;
+  if (current.samples.size() < static_cast<uint64_t>(current.pitch) * static_cast<uint64_t>(current.height - 1) + static_cast<uint64_t>(current.width)) [[unlikely]] return false;
+  if (reference.samples.size() < static_cast<uint64_t>(reference.pitch) * static_cast<uint64_t>(reference.height - 1) + static_cast<uint64_t>(reference.width)) [[unlikely]] return false;
   const int cols = (current.width + block - 1) / block, rows = (current.height + block - 1) / block;
   const uint64_t count = static_cast<uint64_t>(cols) * static_cast<uint64_t>(rows);
-  if (out.size() < count || (!hints.empty() && hints.size() < count)) return false;
+  if (out.size() < count || (!hints.empty() && hints.size() < count)) [[unlikely]] return false;
   for (int by = 0; by < rows; ++by) {
     for (int bx = 0; bx < cols; ++bx) {
       const uint64_t index = static_cast<uint64_t>(by) * static_cast<uint64_t>(cols) + static_cast<uint64_t>(bx);

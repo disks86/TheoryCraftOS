@@ -484,12 +484,12 @@ bool JpegDecoder::decode_scan(ConstByteView data, uint64_t* position, const uint
             }
             if (progressive_) {
               int16_t* block = c.coefficients.data() + (uint64_t{block_y} * c.blocks_x + block_x) * 64;
-              if (!decode_block_progressive(bits, c, block, params, &eob_run)) return false;
+              if (!decode_block_progressive(bits, c, block, params, &eob_run)) [[unlikely]] return false;
               continue;
             }
             const uint32_t stride = c.blocks_x * 8;
             uint8_t* destination = c.plane.data() + uint64_t{block_y} * 8 * stride + uint64_t{block_x} * 8;
-            if (!decode_block(bits, c, destination, stride)) return false;
+            if (!decode_block(bits, c, destination, stride)) [[unlikely]] return false;
           }
       }
       if (restart_interval_) --until_restart;
@@ -556,10 +556,10 @@ bool JpegDecoder::decode(ConstByteView data) {
     const ConstByteView segment = data.subview(at + 4, length - 2);
     at += 2 + length;
     switch (marker) {
-      case 0xDB: if (!parse_quant(segment)) return false; break;
-      case 0xC4: if (!parse_huffman(segment)) return false; break;
+      case 0xDB: if (!parse_quant(segment)) [[unlikely]] return false; break;
+      case 0xC4: if (!parse_huffman(segment)) [[unlikely]] return false; break;
       case 0xDD:
-        if (segment.size() < 2) return false;
+        if (segment.size() < 2) [[unlikely]] return false;
         restart_interval_ = be16(segment, 0);
         break;
       case 0xC0:
@@ -569,7 +569,7 @@ bool JpegDecoder::decode(ConstByteView data) {
       case 0xC2:
         if (frame_seen_) return false;
         progressive_ = true;
-        if (!parse_frame_header(segment)) return false;
+        if (!parse_frame_header(segment)) [[unlikely]] return false;
         break;
       case 0xC3: case 0xC5: case 0xC6: case 0xC7: case 0xC9: case 0xCA: case 0xCB: case 0xCD: case 0xCE: case 0xCF:
         return false;  // progressive, lossless, arithmetic or hierarchical: not supported
@@ -610,7 +610,7 @@ bool JpegDecoder::decode(ConstByteView data) {
           const bool need_ac = !progressive_ || params.spectral_start > 0;
           if ((need_dc && !dc_[c.dc_table].defined) || (need_ac && !ac_[c.ac_table].defined)) return false;
         }
-        if (!decode_scan(data, &at, scan, count, params)) return false;
+        if (!decode_scan(data, &at, scan, count, params)) [[unlikely]] return false;
         scanned = true;
         break;
       }

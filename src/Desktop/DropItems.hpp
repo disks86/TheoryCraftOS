@@ -44,7 +44,7 @@ inline bool drop_items_of(ConstByteView data, bool uri, String* out) {
       bool clean = true;
       for (char ch : system.view()) if (ch == '\n') clean = false;
       if (!clean) continue;
-      if ((!out->empty() && !out->push_back('\n')) || !out->append(system.view())) return false;
+      if ((!out->empty() && !out->push_back('\n')) || !out->append(system.view())) [[unlikely]] return false;
     }
   } else {
     for (char ch : all) {

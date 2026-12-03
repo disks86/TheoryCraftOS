@@ -33,7 +33,7 @@ bool same(const char* a, const char* b) {
 }  // namespace
 
 const IntelGpioLayout* intel_gpio_layout(const char* hid, const char* uid) {
-  if (!hid) return nullptr;
+  if (!hid) [[unlikely]] return nullptr;
   for (const IntelGpioLayout& layout : kIntelGpioLayouts) {
     if (!same(layout.hid, hid)) continue;
     if (layout.uid && (!uid || !same(layout.uid, uid))) continue;

@@ -31,21 +31,21 @@ bool split_exec(allocators::IAllocator& allocator, StringView line, List<String>
     const char c = line[i];
     if (quote == '\'') {
       if (c == '\'') quote = 0;
-      else if (!word.push_back(c)) return false;
+      else if (!word.push_back(c)) [[unlikely]] return false;
       continue;
     }
     if (quote == '"') {
       if (c == '"') { quote = 0; continue; }
       if (c == '\\' && i + 1 < line.size() && (line[i + 1] == '"' || line[i + 1] == '\\' || line[i + 1] == '$' || line[i + 1] == '`')) {
-        if (!word.push_back(line[++i])) return false;
+        if (!word.push_back(line[++i])) [[unlikely]] return false;
         continue;
       }
-      if (!word.push_back(c)) return false;
+      if (!word.push_back(c)) [[unlikely]] return false;
       continue;
     }
     if (c == ' ' || c == '\t') {
       if (in_word) {
-        if (words->count() >= kMaxExecWords || !words->push_back(util::move(word))) return false;
+        if (words->count() >= kMaxExecWords || !words->push_back(util::move(word))) [[unlikely]] return false;
         word = String(allocator);
         in_word = false;
       }
@@ -55,13 +55,13 @@ bool split_exec(allocators::IAllocator& allocator, StringView line, List<String>
     if (c == '\'' || c == '"') {
       quote = c;
     } else if (c == '\\' && i + 1 < line.size()) {
-      if (!word.push_back(line[++i])) return false;
-    } else if (!word.push_back(c)) {
+      if (!word.push_back(line[++i])) [[unlikely]] return false;
+    } else if (!word.push_back(c)) [[unlikely]] {
       return false;
     }
   }
   if (quote) return false;
-  if (in_word && (words->count() >= kMaxExecWords || !words->push_back(util::move(word)))) return false;
+  if (in_word && (words->count() >= kMaxExecWords || !words->push_back(util::move(word)))) [[unlikely]] return false;
   return words->count() > 0;
 }
 
@@ -99,7 +99,7 @@ namespace {
 // between are skipped). `f(group, key, value)` for each, with the group's header ("[Service]"); false when `f` is.
 template <typename F>
 bool for_each_assignment(allocators::IAllocator& allocator, StringView text, F&& f) {
-  if (text.size() > kMaxServiceFileBytes) return false;
+  if (text.size() > kMaxServiceFileBytes) [[unlikely]] return false;
   String logical(allocator);
   StringView group, rest = text, line;
   bool going_on = false;
@@ -117,9 +117,9 @@ bool for_each_assignment(allocators::IAllocator& allocator, StringView text, F&&
       logical.clear();
     }
     const bool more = line.ends_with('\\');
-    if (!logical.append(more ? line.without_suffix(1) : line)) return false;
+    if (!logical.append(more ? line.without_suffix(1) : line)) [[unlikely]] return false;
     if (more) {
-      if (!logical.push_back(' ')) return false;
+      if (!logical.push_back(' ')) [[unlikely]] return false;
       going_on = true;
       continue;
     }
@@ -137,7 +137,7 @@ bool expand_percent(StringView word, String* out) {
       if (i + 1 >= word.size() || word[i + 1] != '%') return false;
       ++i;
     }
-    if (!out->push_back(word[i])) return false;
+    if (!out->push_back(word[i])) [[unlikely]] return false;
   }
   return true;
 }
@@ -212,7 +212,7 @@ bool unit_has_alias(StringView text, StringView alias) {
   // (no allocation needed: an Alias= line is matched as it stands; continued lines are rare in [Install] and are not looked at)
   bool in_install = false;
   StringView rest = text, line;
-  if (text.size() > kMaxServiceFileBytes) return false;
+  if (text.size() > kMaxServiceFileBytes) [[unlikely]] return false;
   while (rest.next_token('\n', &line)) {
     line = line.trimmed();
     if (line.empty() || line[0] == '#' || line[0] == ';') continue;

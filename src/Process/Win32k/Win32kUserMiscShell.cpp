@@ -54,9 +54,9 @@ uint64_t svc_set_shell_window_ex(Call& c) {
   ShellState* s = st();
   const uint32_t shell = c.arg32(0), list_view = c.arg32(1);
   if (!s) return 0;
-  if (!user::is_window(shell) || (list_view != 0 && !user::is_window(list_view))) return c.fail(kErrorInvalidWindowHandle);
-  if (user::window_process(shell) != c.pid()) return c.fail(kErrorAccessDenied);
-  if (s->shell != 0 && user::is_window(s->shell)) return c.fail(kErrorAccessDenied);      // there is a shell already
+  if (!user::is_window(shell) || (list_view != 0 && !user::is_window(list_view))) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
+  if (user::window_process(shell) != c.pid()) [[unlikely]] return c.fail(kErrorAccessDenied);
+  if (s->shell != 0 && user::is_window(s->shell)) [[unlikely]] return c.fail(kErrorAccessDenied);      // there is a shell already
   s->shell = shell;
   s->list_view = list_view;
   return 1;
@@ -66,7 +66,7 @@ uint64_t set_special_window(Call& c, uint32_t ShellState::*slot) {
   ShellState* s = st();
   const uint32_t hwnd = c.arg32(0);
   if (!s) return 0;
-  if (hwnd != 0 && !user::is_window(hwnd)) return c.fail(kErrorInvalidWindowHandle);
+  if (hwnd != 0 && !user::is_window(hwnd)) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
   s->*slot = hwnd;
   return hwnd;
 }
@@ -77,8 +77,8 @@ uint64_t svc_register_shell_hook_window(Call& c) {
   ShellState* s = st();
   const uint32_t hwnd = c.arg32(0);
   if (!s) return 0;
-  if (!user::is_window(hwnd)) return c.fail(kErrorInvalidWindowHandle);
-  if (user::window_process(hwnd) != c.pid()) return c.fail(kErrorAccessDenied);
+  if (!user::is_window(hwnd)) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
+  if (user::window_process(hwnd) != c.pid()) [[unlikely]] return c.fail(kErrorAccessDenied);
   for (uint32_t w : s->hook_windows.view()) if (w == hwnd) return 1;
   return s->hook_windows.push_back(hwnd) ? 1 : c.fail(kErrorNotEnoughMemory);
 }
@@ -98,7 +98,7 @@ uint64_t svc_get_process_default_layout(Call& c) {
 
 uint64_t svc_set_process_default_layout(Call& c) {
   const uint32_t layout = c.arg32(0);
-  if ((layout & ~0xFu) != 0) return c.fail(kErrorInvalidParameter);
+  if ((layout & ~0xFu) != 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
   ProcessRecord* p = process_record(c.pid());
   if (!p) return 0;
   p->default_layout = layout;
@@ -109,14 +109,14 @@ uint64_t svc_shutdown_block_reason_create(Call& c) {
   ShellState* s = st();
   const uint32_t hwnd = c.arg32(0);
   if (!s) return 0;
-  if (!user::is_window(hwnd)) return c.fail(kErrorInvalidWindowHandle);
-  if (user::window_process(hwnd) != c.pid()) return c.fail(kErrorAccessDenied);
+  if (!user::is_window(hwnd)) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
+  if (user::window_process(hwnd) != c.pid()) [[unlikely]] return c.fail(kErrorAccessDenied);
   WideString text(*c.allocator());
-  if (!c.read_wide_z(c.arg(1), kMaxReasonChars, &text)) return c.fail(c.arg(1) == 0 ? kErrorInvalidParameter : kErrorNoAccess);
-  if (text.empty()) return c.fail(kErrorInvalidParameter);
+  if (!c.read_wide_z(c.arg(1), kMaxReasonChars, &text)) [[unlikely]] return c.fail(c.arg(1) == 0 ? kErrorInvalidParameter : kErrorNoAccess);
+  if (text.empty()) [[unlikely]] return c.fail(kErrorInvalidParameter);
   BlockReason* r = find_reason(*s, hwnd);
   if (!r) r = s->reasons.emplace(*c.allocator(), hwnd);
-  if (!r) return c.fail(kErrorNotEnoughMemory);
+  if (!r) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   r->reason.clear();
   r->reason.append(text.view());
   return 1;
@@ -127,19 +127,19 @@ uint64_t svc_shutdown_block_reason_query(Call& c) {
   const uint32_t hwnd = c.arg32(0);
   if (!s) return 0;
   BlockReason* r = find_reason(*s, hwnd);
-  if (!r) return c.fail(kErrorRequestAborted);
+  if (!r) [[unlikely]] return c.fail(kErrorRequestAborted);
   uint32_t capacity = 0;
-  if (!c.read_u32(c.arg(2), &capacity)) return c.fail(kErrorInvalidParameter);
+  if (!c.read_u32(c.arg(2), &capacity)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   const uint32_t need = uint32_t(r->reason.size()) + 1;
   if (c.arg(1) == 0 || capacity < need) { c.write_u32(c.arg(2), need); return c.fail(kErrorInsufficientBuffer); }
-  if (c.write_wide(c.arg(1), r->reason.view(), capacity) < 0 || !c.write_u32(c.arg(2), need)) return c.fail(kErrorNoAccess);
+  if (c.write_wide(c.arg(1), r->reason.view(), capacity) < 0 || !c.write_u32(c.arg(2), need)) [[unlikely]] return c.fail(kErrorNoAccess);
   return 1;
 }
 
 uint64_t svc_shutdown_reason_destroy(Call& c) {
   ShellState* s = st();
   BlockReason* r = s ? find_reason(*s, c.arg32(0)) : nullptr;
-  if (!r) return c.fail(kErrorRequestAborted);
+  if (!r) [[unlikely]] return c.fail(kErrorRequestAborted);
   s->reasons.erase(r);
   return 1;
 }
@@ -148,9 +148,9 @@ uint64_t svc_set_window_display_affinity(Call& c) {
   ShellState* s = st();
   const uint32_t hwnd = c.arg32(0), value = c.arg32(1);
   if (!s) return 0;
-  if (!user::is_window(hwnd)) return c.fail(kErrorInvalidWindowHandle);
-  if (value != 0 && value != 1 && value != 0x11) return c.fail(kErrorInvalidParameter);
-  if (user::window_process(hwnd) != c.pid()) return c.fail(kErrorAccessDenied);
+  if (!user::is_window(hwnd)) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
+  if (value != 0 && value != 1 && value != 0x11) [[unlikely]] return c.fail(kErrorInvalidParameter);
+  if (user::window_process(hwnd) != c.pid()) [[unlikely]] return c.fail(kErrorAccessDenied);
   for (Affinity& a : s->affinities.view()) if (a.hwnd == hwnd) { a.value = value; return 1; }
   return s->affinities.push_back(Affinity{hwnd, value}) ? 1 : c.fail(kErrorNotEnoughMemory);
 }
@@ -159,7 +159,7 @@ uint64_t svc_get_window_display_affinity(Call& c) {
   ShellState* s = st();
   const uint32_t hwnd = c.arg32(0);
   if (!s) return 0;
-  if (!user::is_window(hwnd)) return c.fail(kErrorInvalidWindowHandle);
+  if (!user::is_window(hwnd)) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
   uint32_t value = 0;
   for (const Affinity& a : s->affinities.view()) if (a.hwnd == hwnd) value = a.value;
   return c.write_u32(c.arg(1), value) ? 1 : c.fail(kErrorNoAccess);

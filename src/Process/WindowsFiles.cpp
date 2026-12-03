@@ -195,7 +195,7 @@ uint32_t object_path(Process& p, uint64_t attributes, String* virtual_path) {
   if (length < 0x30) return kInvalidParameter;
   String text(files.allocator());
   const uint32_t read = read_unicode_string(p, name, &text);
-  if (read != kSuccess) return read;
+  if (read != kSuccess) [[unlikely]] return read;
   PathResult result;
   if (root != 0) {
     uint64_t slot = 0;
@@ -554,7 +554,7 @@ uint32_t file_io_core(Process& p, const SyscallRequest& r, bool write, const IoC
   if (write ? !object.writable : !object.readable) return kAccessDenied;
   uint64_t requested = 0;
   uint32_t status = read_offset(p, offset_pointer, &requested);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   if (int64_t(requested) < 0 && requested != kUseFilePointer && requested != kWriteToEnd) return kInvalidParameter;      // (a negative offset other than the two special ones)
   uint64_t at = requested == kUseFilePointer ? object.position : requested;
   // A handle that may append and may not write elsewhere (FILE_APPEND_DATA without FILE_WRITE_DATA: how a program opens a log that others write too) writes at the
@@ -1010,7 +1010,7 @@ uint32_t nt_set_information_file(Process& p, const SyscallRequest& r) {
       if (!util::append_utf8_from_utf16le(&name, ConstByteView(units, name_bytes))) return kNoMemory;
       if (files.resolve(name.view(), &target) != PathResult::Ok) return kObjectNameInvalid;
       DirectoryEntry existing;
-      if (directory_part(target.view()) != directory_part(object->path.view())) if (const uint32_t allowed = check_add_below(p, target.view(), files.kind(slot) == DescriptorKind::Directory); allowed != kSuccess) return allowed;
+      if (directory_part(target.view()) != directory_part(object->path.view())) if (const uint32_t allowed = check_add_below(p, target.view(), files.kind(slot) == DescriptorKind::Directory); allowed != kSuccess) [[unlikely]] return allowed;
       if (file_is_mapped(files, object->path.view()) == 1) return kSharingViolation;      // (a file with a data view stays where it is; a program image can be renamed)
       auto same_ignoring_case = [](StringView a, StringView b) {
         if (a.size() != b.size()) return false;
@@ -1059,7 +1059,7 @@ uint32_t nt_set_information_file(Process& p, const SyscallRequest& r) {
       String name(files.allocator()), target(files.allocator());
       if (!util::append_utf8_from_utf16le(&name, ConstByteView(units, name_bytes))) return kNoMemory;
       if (files.resolve(name.view(), &target) != PathResult::Ok) return kObjectNameInvalid;
-      if (const uint32_t allowed = check_add_below(p, target.view(), false); allowed != kSuccess) return allowed;
+      if (const uint32_t allowed = check_add_below(p, target.view(), false); allowed != kSuccess) [[unlikely]] return allowed;
       DirectoryEntry existing;
       if (files.stat(target.view(), &existing) == Status::Ok) {
         if (!header[0]) return kObjectNameCollision;
@@ -1094,7 +1094,7 @@ uint32_t nt_query_directory_file(Process& p, const SyscallRequest& r) {
   if (restart & 0xFF) files.rewind(object);
   if (pattern_pointer != 0 && (restart & 0xFF || object.pattern.empty())) {
     const uint32_t named = read_unicode_string(p, pattern_pointer, &object.pattern);
-    if (named != kSuccess) return named;
+    if (named != kSuccess) [[unlikely]] return named;
   }
   const StringView pattern = object.pattern.view();
   uint64_t used = 0, last_header = 0;
@@ -1147,7 +1147,7 @@ uint32_t nt_query_attributes_file(Process& p, const SyscallRequest& r) {
   if (!files.attached()) return kObjectPathNotFound;
   String virtual_path(files.allocator());
   const uint32_t named = object_path(p, r.args[0], &virtual_path);
-  if (named != kSuccess) return named;
+  if (named != kSuccess) [[unlikely]] return named;
   DirectoryEntry e;
   if (files.stat_link(virtual_path.view(), &e) == Status::Ok) return write_basic(p, r.args[1], e) ? kSuccess : kAccessViolation;      // (a link answers for itself)
   const Status status = files.stat(virtual_path.view(), &e);
@@ -1160,11 +1160,11 @@ uint32_t nt_create_symbolic_link(Process& p, const SyscallRequest& r) {
   if (!files.attached()) return kObjectPathNotFound;
   String link_virtual(files.allocator());
   const uint32_t named = object_path(p, r.args[0], &link_virtual);
-  if (named != kSuccess) return named;
+  if (named != kSuccess) [[unlikely]] return named;
   if (link_virtual.view() == StringView("/")) return kAccessDenied;
   String raw_target(files.allocator());
   const uint32_t read = read_unicode_string(p, r.args[1], &raw_target);
-  if (read != kSuccess) return read;
+  if (read != kSuccess) [[unlikely]] return read;
   if (raw_target.view().empty()) return kInvalidParameter;
   String target_virtual(files.allocator());
   // A relative target is the app's own idea of "next to the link", so it is resolved against the link's directory, not the process's current directory.
@@ -1183,7 +1183,7 @@ uint32_t nt_delete_file(Process& p, const SyscallRequest& r) {
   if (!files.attached()) return kObjectPathNotFound;
   String virtual_path(files.allocator());
   const uint32_t named = object_path(p, r.args[0], &virtual_path);
-  if (named != kSuccess) return named;
+  if (named != kSuccess) [[unlikely]] return named;
   if (virtual_path.view() == StringView("/")) return kAccessDenied;
   if (const uint32_t allowed = check_open(p, virtual_path.view(), kDeleteAccess); allowed != kSuccess) return allowed;
   if (ObjectManager* sharing = system_objects()) {
@@ -1210,7 +1210,7 @@ uint32_t nt_create_change_notification(Process& p, const SyscallRequest& r) {
   if (!files.attached()) return kObjectPathNotFound;
   String virtual_path(files.allocator());
   const uint32_t named = object_path(p, r.args[0], &virtual_path);
-  if (named != kSuccess) return named;
+  if (named != kSuccess) [[unlikely]] return named;
   DirectoryEntry e;
   const Status status = files.stat(virtual_path.view(), &e);
   if (status != Status::Ok) return status_for(files, status, virtual_path.view());

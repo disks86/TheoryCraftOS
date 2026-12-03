@@ -51,7 +51,7 @@ uint8_t key_for(uint16_t type, uint16_t code) {
 }
 
 bool word_at(ConstByteView buffer, uint64_t index, uint16_t* out) {
-  if (buffer.size() < 2 || index > buffer.size() / 2 - 1) return false;
+  if (buffer.size() < 2 || index > buffer.size() / 2 - 1) [[unlikely]] return false;
   *out = static_cast<uint16_t>(buffer[index * 2] | (buffer[index * 2 + 1] << 8));
   return true;
 }

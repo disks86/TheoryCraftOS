@@ -136,7 +136,7 @@ bool RtcService::service_op(StringView name, StringView origin, int64_t n1, Stri
       return false;
     }
     UniquePointer<Source> s = UniquePointer<Source>::make(allocator_);
-    if (!s) {
+    if (!s) [[unlikely]] {
       out->assign("NotReadableError: Out of memory");
       return false;
     }
@@ -227,7 +227,7 @@ bool RtcService::op(uint32_t id, StringView name, StringView a, StringView b, Co
     const bool ordered = n1 & 1, negotiated = n1 & 2;
     const int32_t rtx = static_cast<int32_t>((n1 >> 8) & 0xFFFF) - 1, life = static_cast<int32_t>((n1 >> 24) & 0xFFFF) - 1;
     const uint32_t handle = pc->create_channel(a, b, ordered, rtx, life, negotiated, static_cast<int32_t>(n2), &error);
-    if (handle == 0) return fail();
+    if (handle == 0) [[unlikely]] return fail();
     out->append_uint(handle);
     return true;
   }
@@ -262,7 +262,7 @@ bool RtcService::op(uint32_t id, StringView name, StringView a, StringView b, Co
   }
   if (name.equals("addtransceiver")) {
     const int32_t index = pc->add_transceiver(a, static_cast<int>(n1), &error);
-    if (index < 0) return fail();
+    if (index < 0) [[unlikely]] return fail();
     out->append_uint(static_cast<uint32_t>(index));
     return true;
   }
@@ -272,7 +272,7 @@ bool RtcService::op(uint32_t id, StringView name, StringView a, StringView b, Co
       if (src->handle == static_cast<uint32_t>(n2)) source = src->source.get();
     if (name.equals("addtrack")) {
       const int32_t index = pc->add_track(source, a, b, &error);
-      if (index < 0) return fail();
+      if (index < 0) [[unlikely]] return fail();
       out->append_uint(static_cast<uint32_t>(index));
       return true;
     }

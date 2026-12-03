@@ -77,14 +77,14 @@ void release_thread(IProcessRuntime* runtime, uint64_t pid, uint64_t tid) {
 // What an event that is gone leaves to undo for its thread.
 void undo_hold(IProcessRuntime* runtime, const ThreadRef& r) { if (r.gated) release_thread(runtime, r.pid, r.tid); else resume_thread(runtime, r.pid, r.tid); }
 bool suspend_thread(IProcessRuntime* runtime, uint64_t pid, uint64_t tid) {
-  if (!runtime) return false;
+  if (!runtime) [[unlikely]] return false;
   IProcessRuntime::RemoteOp op;
   op.kind = IProcessRuntime::RemoteOp::SuspendThread;
   op.thread_id = tid;
   return runtime->remote_operation(pid, op) == kSuccess;
 }
 bool thread_is_suspended(IProcessRuntime* runtime, uint64_t pid, uint64_t tid) {
-  if (!runtime) return false;
+  if (!runtime) [[unlikely]] return false;
   IProcessRuntime::RemoteOp op;
   op.kind = IProcessRuntime::RemoteOp::ThreadStatus;
   op.thread_id = tid;

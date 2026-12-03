@@ -418,11 +418,11 @@ uint32_t Compiler::make_io(uint32_t storage, uint32_t type, uint32_t array_lengt
 }
 
 bool Compiler::declare_input(const Declaration& d) {
-  if (d.last >= kMaxIn) return fail("too many input registers", d.line);
+  if (d.last >= kMaxIn) [[unlikely]] return fail("too many input registers", d.line);
   const bool per_vertex = d.two_dimensional;
   const bool fragment_vertices = per_vertex && p_.stage == Stage::Fragment;   // (GetAttributeAtVertex: the three vertices of the primitive, PerVertexKHR)
-  if (per_vertex && !in_vertices_ && !fragment_vertices) return fail("a per-vertex input outside the geometry, tessellation and fragment stages", d.line);
-  if (fragment_vertices && d.semantic != Semantic::Generic) return fail("a per-vertex fragment input that is not GENERIC", d.line);
+  if (per_vertex && !in_vertices_ && !fragment_vertices) [[unlikely]] return fail("a per-vertex input outside the geometry, tessellation and fragment stages", d.line);
+  if (fragment_vertices && d.semantic != Semantic::Generic) [[unlikely]] return fail("a per-vertex fragment input that is not GENERIC", d.line);
   if (fragment_vertices) {
     b_.capability(CapFragmentBarycentricKHR);
     b_.extension("SPV_KHR_fragment_shader_barycentric");
@@ -516,14 +516,14 @@ bool Compiler::declare_input(const Declaration& d) {
         b_.decorate(io.var, DecPatch);
         break;
       case Semantic::Barycentric:
-        if (p_.stage != Stage::Fragment || per_vertex) return fail("barycentrics outside the fragment stage", d.line);
+        if (p_.stage != Stage::Fragment || per_vertex) [[unlikely]] return fail("barycentrics outside the fragment stage", d.line);
         b_.capability(CapFragmentBarycentricKHR);
         b_.extension("SPV_KHR_fragment_shader_barycentric");
         io.kind = IoKind::Barycentric, io.type = f3_;
         io.var = make_io(Input, f3_, 0, 0, d.interpolation == Interpolation::Linear ? BiBaryCoordNoPerspKHR : BiBaryCoordKHR, false);
         break;
       case Semantic::ShadingRate:
-        if (p_.stage != Stage::Fragment || per_vertex) return fail("a shading rate input outside the fragment stage", d.line);
+        if (p_.stage != Stage::Fragment || per_vertex) [[unlikely]] return fail("a shading rate input outside the fragment stage", d.line);
         b_.capability(CapFragmentShadingRateKHR);
         b_.extension("SPV_KHR_fragment_shading_rate");
         io.kind = IoKind::ShadingRate, io.type = i_, io.value = ValueType::Sint;
@@ -531,7 +531,7 @@ bool Compiler::declare_input(const Declaration& d) {
         break;
       case Semantic::ClipDist:
         io.kind = IoKind::ClipDist, io.type = f_;
-        if (!per_vertex) return fail("a clip distance input outside the geometry and tessellation stages", d.line);
+        if (!per_vertex) [[unlikely]] return fail("a clip distance input outside the geometry and tessellation stages", d.line);
         if (!in_block_) in_block_ = per_vertex_block(Input, in_vertices_);
         io.var = in_block_;
         break;
@@ -542,10 +542,10 @@ bool Compiler::declare_input(const Declaration& d) {
 }
 
 bool Compiler::declare_output(const Declaration& d) {
-  if (d.last >= kMaxOut) return fail("too many output registers", d.line);
+  if (d.last >= kMaxOut) [[unlikely]] return fail("too many output registers", d.line);
   const bool tcs = p_.stage == Stage::TessControl;
   const bool per_vertex = d.two_dimensional;
-  if (per_vertex && !tcs) return fail("per-vertex outputs outside the tessellation control stage", d.line);
+  if (per_vertex && !tcs) [[unlikely]] return fail("per-vertex outputs outside the tessellation control stage", d.line);
   const uint32_t n = per_vertex ? out_vertices_ : 0;
   for (uint32_t r = d.first; r <= d.last; ++r) {
     Io& io = out_[r];
@@ -569,7 +569,7 @@ bool Compiler::declare_output(const Declaration& d) {
         io.var = out_block_;
         break;
       case Semantic::ClipDist:
-        if (io.index > 1 || clip_count_ < 4 * (io.index + 1)) return fail("a clip distance output the pipeline has no room for", d.line);
+        if (io.index > 1 || clip_count_ < 4 * (io.index + 1)) [[unlikely]] return fail("a clip distance output the pipeline has no room for", d.line);
         io.kind = IoKind::ClipDist, io.type = f_;
         if (!out_block_) out_block_ = per_vertex_block(Output, n);
         io.var = out_block_;
@@ -580,7 +580,7 @@ bool Compiler::declare_output(const Declaration& d) {
       case Semantic::BColor:
       case Semantic::Color:
         if (p_.stage == Stage::Fragment && d.semantic == Semantic::Color) {
-          if (io.index >= 8) return fail("colour output past the eighth", d.line);
+          if (io.index >= 8) [[unlikely]] return fail("colour output past the eighth", d.line);
           io.kind = IoKind::Color;
           io.value = o_.color_type[io.index];
           io.type = io.value == ValueType::Float ? f4_ : io.value == ValueType::Sint ? i4_ : u4_;
@@ -607,9 +607,9 @@ bool Compiler::declare_output(const Declaration& d) {
       case Semantic::ViewportIndex: {
         const bool layer = d.semantic == Semantic::Layer;
         io.kind = layer ? IoKind::Layer : IoKind::ViewportIndex, io.type = i_;
-        if (p_.stage == Stage::Fragment) return fail("a layer output from a fragment shader", d.line);
+        if (p_.stage == Stage::Fragment) [[unlikely]] return fail("a layer output from a fragment shader", d.line);
         if (p_.stage != Stage::Geometry) {
-          if (!o_.output_layer_any_stage) return fail("a layer or viewport from a vertex or domain shader (the device lacks shaderOutputLayer)", d.line);
+          if (!o_.output_layer_any_stage) [[unlikely]] return fail("a layer or viewport from a vertex or domain shader (the device lacks shaderOutputLayer)", d.line);
           b_.capability(layer ? CapShaderLayer : CapShaderViewportIndex);
         } else {
           b_.capability(layer ? CapGeometry : CapMultiViewport);
@@ -638,7 +638,7 @@ bool Compiler::declare_output(const Declaration& d) {
         io.var = make_io(Output, b_.t_array(i_, 1), 0, 0, BiSampleMask, false);
         break;
       case Semantic::ShadingRate:
-        if (p_.stage != Stage::Vertex && p_.stage != Stage::Geometry) return fail("a primitive's shading rate from a stage other than the vertex and geometry ones", d.line);
+        if (p_.stage != Stage::Vertex && p_.stage != Stage::Geometry) [[unlikely]] return fail("a primitive's shading rate from a stage other than the vertex and geometry ones", d.line);
         b_.capability(CapFragmentShadingRateKHR);
         b_.extension("SPV_KHR_fragment_shading_rate");
         io.kind = IoKind::ShadingRate, io.type = i_;
@@ -651,7 +651,7 @@ bool Compiler::declare_output(const Declaration& d) {
 }
 
 bool Compiler::declare_sv(const Declaration& d) {
-  if (d.last >= kMaxSv) return fail("too many system values", d.line);
+  if (d.last >= kMaxSv) [[unlikely]] return fail("too many system values", d.line);
   for (uint32_t r = d.first; r <= d.last; ++r) {
     Io& io = sv_[r];
     switch (d.semantic) {
@@ -740,7 +740,7 @@ bool Compiler::declare_sv(const Declaration& d) {
         io.var = make_io(Input, f4_, 0, 0, BiFragCoord, false);
         break;
       case Semantic::ViewIndex:
-        if (!o_.system_row || p_.stage == Stage::Compute) return fail("a view index without the constants' system row", d.line);
+        if (!o_.system_row || p_.stage == Stage::Compute) [[unlikely]] return fail("a view index without the constants' system row", d.line);
         io.kind = IoKind::ViewIndex, io.type = u_;
         break;
       default: return fail("a system value this compiler does not take", d.line);
@@ -795,20 +795,20 @@ bool Compiler::declare() {
   } else if (p_.stage == Stage::TessControl || p_.stage == Stage::TessEval) {
     in_vertices_ = o_.patch_vertices && p_.stage == Stage::TessControl ? o_.patch_vertices : 32;
     out_vertices_ = p_.get(Property::TcsVerticesOut);
-    if (p_.stage == Stage::TessControl && (out_vertices_ == 0 || out_vertices_ > 32)) return fail("a tessellation control shader needs TCS_VERTICES_OUT 1 .. 32");
+    if (p_.stage == Stage::TessControl && (out_vertices_ == 0 || out_vertices_ > 32)) [[unlikely]] return fail("a tessellation control shader needs TCS_VERTICES_OUT 1 .. 32");
   }
   for (const Declaration& d : p_.declarations) {
     switch (d.file) {
       case File::Temp:
-        if (d.last >= kMaxConstantRows * 2) return fail("too many temporaries", d.line);
+        if (d.last >= kMaxConstantRows * 2) [[unlikely]] return fail("too many temporaries", d.line);
         if (d.array) {
           TempArray a;
           a.first = d.first, a.last = d.last, a.id = d.array;
-          if (!temp_arrays_.push_back(a)) return fail("out of memory");
+          if (!temp_arrays_.push_back(a)) [[unlikely]] return fail("out of memory");
         }
         break;
       case File::Addr:
-        if (d.last >= kMaxAddr) return fail("too many address registers", d.line);
+        if (d.last >= kMaxAddr) [[unlikely]] return fail("too many address registers", d.line);
         break;
       case File::In:
         if (!declare_input(d)) return false;
@@ -820,11 +820,11 @@ bool Compiler::declare() {
         if (!declare_sv(d)) return false;
         break;
       case File::Const:
-        if (d.dimension != 0) return fail("constant buffers other than 0", d.line);
-        if (d.last >= o_.constant_rows) return fail("constants past the constant buffer", d.line);
+        if (d.dimension != 0) [[unlikely]] return fail("constant buffers other than 0", d.line);
+        if (d.last >= o_.constant_rows) [[unlikely]] return fail("constants past the constant buffer", d.line);
         break;
       case File::Sview:
-        if (d.last >= kMaxSviews) return fail("SVIEW past the last unit", d.line);
+        if (d.last >= kMaxSviews) [[unlikely]] return fail("SVIEW past the last unit", d.line);
         for (uint32_t u = d.first; u <= d.last; ++u) {
           sview_target_[u] = d.target;
           if (d.target == Target::Buffer) r_.sview_buffer[u] = true;
@@ -832,15 +832,15 @@ bool Compiler::declare() {
         }
         break;
       case File::Samp:
-        if (d.last >= kMaxSviews) return fail("SAMP past the last unit", d.line);
+        if (d.last >= kMaxSviews) [[unlikely]] return fail("SAMP past the last unit", d.line);
         break;
       case File::Image:
-        if (d.last >= kMaxImages) return fail("IMAGE past the last slot", d.line);
+        if (d.last >= kMaxImages) [[unlikely]] return fail("IMAGE past the last slot", d.line);
         for (uint32_t k = d.first; k <= d.last; ++k) {
           image_target_[k] = d.target;
           if (d.target == Target::Buffer) r_.image_buffer[k] = true;
           const uint32_t t = storage_image_type(k, d.target, d.format);
-          if (!t) return fail("an image target this compiler does not take", d.line);
+          if (!t) [[unlikely]] return fail("an image target this compiler does not take", d.line);
           image_var_[k] = b_.global(UniformConstant, t);
           image_decl_type_[k] = t;
           b_.decorate(image_var_[k], DecDescriptorSet, {0});
@@ -849,7 +849,7 @@ bool Compiler::declare() {
         }
         break;
       case File::Buffer:
-        if (d.last >= kMaxStorage) return fail("BUFFER past the last slot", d.line);
+        if (d.last >= kMaxStorage) [[unlikely]] return fail("BUFFER past the last slot", d.line);
         for (uint32_t k = d.first; k <= d.last; ++k) {
           const uint32_t rt = b_.id();
           b_.op(Builder::kGlobals, OpTypeRuntimeArray, {rt, u_});
@@ -865,7 +865,7 @@ bool Compiler::declare() {
         }
         break;
       case File::Memory:
-        if (!d.shared || d.first != 0 || d.last != 0) return fail("only MEMORY[0], SHARED is taken", d.line);
+        if (!d.shared || d.first != 0 || d.last != 0) [[unlikely]] return fail("only MEMORY[0], SHARED is taken", d.line);
         shared_words_ = o_.shared_bytes / 4 ? o_.shared_bytes / 4 : 1;
         shared_var_ = b_.global(Workgroup, b_.t_array(u_, shared_words_));
         break;
@@ -897,7 +897,7 @@ bool Compiler::declare() {
   for (uint32_t u = 0; u < kMaxSviews; ++u)
     if (sview_target_[u] != Target::None) {
       sview_type_[u] = texture_image_type(u, sview_target_[u]);
-      if (!sview_type_[u]) return fail("an SVIEW target this compiler does not take");
+      if (!sview_type_[u]) [[unlikely]] return fail("an SVIEW target this compiler does not take");
       sview_var_[u] = b_.global(UniformConstant, sview_type_[u]);
       b_.decorate(sview_var_[u], DecDescriptorSet, {0});
       b_.decorate(sview_var_[u], DecBinding, {u < kMaxUnits ? kBindingTexture + u : binding_texel(o_.stage_slot, u - kMaxUnits)});
@@ -907,8 +907,8 @@ bool Compiler::declare() {
   const bool last_vertex_stage = p_.stage == Stage::Vertex || p_.stage == Stage::TessEval || p_.stage == Stage::Geometry;
   if (last_vertex_stage && !out_block_) out_block_ = per_vertex_block(Output, 0);
   if (last_vertex_stage && o_.view_offsets) {
-    if (!o_.system_row) return fail("view offsets without the constants' system row");
-    if (p_.stage != Stage::Geometry && !o_.output_layer_any_stage) return fail("view offsets from a vertex or domain shader (the device lacks shaderOutputLayer)");
+    if (!o_.system_row) [[unlikely]] return fail("view offsets without the constants' system row");
+    if (p_.stage != Stage::Geometry && !o_.output_layer_any_stage) [[unlikely]] return fail("view offsets from a vertex or domain shader (the device lacks shaderOutputLayer)");
     if (!out_has_kind(IoKind::Layer)) {
       b_.capability(p_.stage == Stage::Geometry ? CapGeometry : CapShaderLayer);
       view_layer_var_ = make_io(Output, i_, 0, 0, BiLayer, false);
@@ -1141,11 +1141,11 @@ uint32_t Compiler::raw(const Operand& o) {
 // INTERP_CENTROID / INTERP_SAMPLE / INTERP_OFFSET of a fragment shader's float input: GLSL.std.450's InterpolateAtCentroid / AtSample / AtOffset of its variable, swizzled as the
 // operand says (the sample an integer, the offset two floats in pixels).
 bool Compiler::interpolate(const Instruction& ins) {
-  if (p_.stage != Stage::Fragment || ins.src_count < 1 || ins.dst_count != 1) return fail("an interpolation outside the fragment stage");
+  if (p_.stage != Stage::Fragment || ins.src_count < 1 || ins.dst_count != 1) [[unlikely]] return fail("an interpolation outside the fragment stage");
   const Operand& o = ins.src[0];
-  if (o.file != File::In || o.index.indirect || o.index.value < 0 || o.index.value >= static_cast<int32_t>(kMaxIn) || o.negate || o.absolute) return fail("an interpolation of what is not an input");
+  if (o.file != File::In || o.index.indirect || o.index.value < 0 || o.index.value >= static_cast<int32_t>(kMaxIn) || o.negate || o.absolute) [[unlikely]] return fail("an interpolation of what is not an input");
   const Io& io = in_[o.index.value];
-  if (io.kind != IoKind::Generic || io.type != f4_ || !io.var || io.per_vertex) return fail("an interpolation of an input that is not a float varying");
+  if (io.kind != IoKind::Generic || io.type != f4_ || !io.var || io.per_vertex) [[unlikely]] return fail("an interpolation of an input that is not a float varying");
   b_.capability(CapInterpolationFunction);
   uint32_t v = 0;
   if (ins.op == Op::InterpCentroid) {
@@ -1489,7 +1489,7 @@ bool Compiler::alu(const Instruction& ins) {
     case Op::Ddy:
     case Op::DdxFine:
     case Op::DdyFine: {
-      if (p_.stage != Stage::Fragment) return fail("a derivative outside the fragment stage");
+      if (p_.stage != Stage::Fragment) [[unlikely]] return fail("a derivative outside the fragment stage");
       if (op == Op::DdxFine || op == Op::DdyFine) b_.capability(CapDerivativeControl);
       const uint16_t spv = op == Op::Ddx ? OpDPdx : op == Op::Ddy ? OpDPdy : op == Op::DdxFine ? OpDPdxFine : OpDPdyFine;
       uint32_t r = emit(spv, f4_, {src(ins, 0, Ty::F)});
@@ -1585,7 +1585,7 @@ bool Compiler::alu(const Instruction& ins) {
     case Op::Arl:
     case Op::Arr:
     case Op::Uarl: {
-      if (ins.dst[0].file != File::Addr) return fail("ARL writes an address register");
+      if (ins.dst[0].file != File::Addr) [[unlikely]] return fail("ARL writes an address register");
       uint32_t v;
       if (op == Op::Uarl) v = src(ins, 0, Ty::I);
       else v = emit(OpConvertFToS, i4_, {ext(f4_, op == Op::Arl ? GlslFloor : GlslRoundEven, {src(ins, 0, Ty::F)})});
@@ -1614,7 +1614,7 @@ bool Compiler::doubles(const Instruction& ins) {
   };
   const bool to_double = op == Op::F2d || op == Op::I2d || op == Op::U2d;
   const bool to_32 = op == Op::Dseq || op == Op::Dsge || op == Op::Dslt || op == Op::Dsne || op == Op::D2f || op == Op::D2i || op == Op::D2u;
-  if (ins.src_count < op_info(op).srcs) return fail("a double instruction without all its sources");
+  if (ins.src_count < op_info(op).srcs) [[unlikely]] return fail("a double instruction without all its sources");
   uint32_t out_bits = zero4();
   uint8_t out_mask = 0;
   uint32_t parts[4] = {b_.c_uint(0), b_.c_uint(0), b_.c_uint(0), b_.c_uint(0)};
@@ -1728,14 +1728,14 @@ bool Compiler::texture(const Instruction& ins) {
   int32_t samp = -1;
   for (uint32_t i = 0; i < ins.src_count; ++i)
     if (ins.src[i].file == File::Samp) samp = static_cast<int32_t>(i);
-  if (samp < 0) return fail("a texture instruction without SAMP");
+  if (samp < 0) [[unlikely]] return fail("a texture instruction without SAMP");
   const int32_t u = ins.src[samp].index.value;
-  if (u < 0 || u >= static_cast<int32_t>(kMaxSviews) || ins.src[samp].index.indirect) return fail("a sampler unit out of range");
+  if (u < 0 || u >= static_cast<int32_t>(kMaxSviews) || ins.src[samp].index.indirect) [[unlikely]] return fail("a sampler unit out of range");
   const uint32_t unit = static_cast<uint32_t>(u);
   const Target target = ins.target != Target::None ? ins.target : sview_target_[unit];
   TargetShape s;
-  if (!shape_of(target, &s)) return fail("a texture instruction without a target");
-  if (s.shadow) return fail("shadow targets (the producers compare in the shader)");
+  if (!shape_of(target, &s)) [[unlikely]] return fail("a texture instruction without a target");
+  if (s.shadow) [[unlikely]] return fail("shadow targets (the producers compare in the shader)");
   if (sview_var_[unit] == 0 && op != Op::Txf && op != Op::Txq && op != Op::Txqs) {
     if (!sampled_image(unit, target)) return false;   // (declares the view)
   } else if (sview_var_[unit] == 0) {
@@ -1760,7 +1760,7 @@ bool Compiler::texture(const Instruction& ins) {
   if (ins.offsets) {
     const Operand& off = ins.src[ins.src_count - 1];
     const uint32_t on = s.dim == Dim3D ? 3 : s.dim == Dim1D ? 1 : 2;
-    if (s.dim == DimCube) return fail("texel offsets on a cube");
+    if (s.dim == DimCube) [[unlikely]] return fail("texel offsets on a cube");
     if (off.file == File::Imm && !off.index.indirect && off.index.value >= 0 && static_cast<uint64_t>(off.index.value) < p_.immediates.count()) {
       const Immediate& imm = p_.immediates[static_cast<uint64_t>(off.index.value)];
       uint32_t c[3];
@@ -1788,7 +1788,7 @@ bool Compiler::texture(const Instruction& ins) {
     case Op::Txl:
     case Op::Txl2:
     case Op::Txd: {
-      if (s.ms || s.dim == DimBuffer) return fail("a sampled lookup of a multisampled or buffer view");
+      if (s.ms || s.dim == DimBuffer) [[unlikely]] return fail("a sampled lookup of a multisampled or buffer view");
       const uint32_t si = sampled_image(unit, target);
       uint32_t c = src(ins, 0, Ty::F);
       if (op == Op::Txp) {   // (projective: the coordinates over w)
@@ -1804,7 +1804,7 @@ bool Compiler::texture(const Instruction& ins) {
       uint32_t operands[6];
       uint32_t on = 0;
       if (op == Op::Txb || op == Op::Txb2) {
-        if (!fragment) return fail("a biased lookup outside the fragment stage");
+        if (!fragment) [[unlikely]] return fail("a biased lookup outside the fragment stage");
         mask |= ImBias;
         operands[on++] = op == Op::Txb2 ? scalar(ins, 1, Ty::F) : extract(f_, src(ins, 0, Ty::F), 3);
       } else if (!implicit && op != Op::Txd) {
@@ -1855,7 +1855,7 @@ bool Compiler::texture(const Instruction& ins) {
         operands[on++] = extract(i_, c, 3);
       }
       mask = with_offset(mask, operands, on);
-      if (mask & ImOffset) return fail("a texel fetch with a register offset");
+      if (mask & ImOffset) [[unlikely]] return fail("a texel fetch with a register offset");
       if (mask) {
         words[count++] = mask;
         for (uint32_t i = 0; i < on; ++i) words[count++] = operands[i];
@@ -1891,12 +1891,12 @@ bool Compiler::texture(const Instruction& ins) {
       return ok_;
     }
     case Op::Tg4: {
-      if (s.ms || s.dim == DimBuffer || s.dim == Dim3D || s.dim == Dim1D) return fail("a gather from a view that has no gather");
+      if (s.ms || s.dim == DimBuffer || s.dim == Dim3D || s.dim == Dim1D) [[unlikely]] return fail("a gather from a view that has no gather");
       const uint32_t si = sampled_image(unit, target);
       const uint32_t coords = coords_f(unnormalized_scale(unit, s, src(ins, 0, Ty::F)));
       // the component: src1.x, an immediate
       const Operand& co = ins.src[1];
-      if (co.file != File::Imm || co.index.indirect || co.index.value < 0 || static_cast<uint64_t>(co.index.value) >= p_.immediates.count())
+      if (co.file != File::Imm || co.index.indirect || co.index.value < 0 || static_cast<uint64_t>(co.index.value) >= p_.immediates.count()) [[unlikely]]
         return fail("a gather component that is not an immediate");
       uint32_t comp = p_.immediates[static_cast<uint64_t>(co.index.value)].bits[co.swizzle[0]];
       if (comp > 3) {   // (a float immediate: 0.0 .. 3.0)
@@ -1925,14 +1925,14 @@ bool Compiler::texture(const Instruction& ins) {
       break;
     }
     case Op::Txqs: {   // (the samples per texel of a multisampled view: OpImageQuerySamples)
-      if (!s.ms) return fail("TXQS of a view that is not multisampled");
+      if (!s.ms) [[unlikely]] return fail("TXQS of a view that is not multisampled");
       b_.capability(CapImageQuery);
       const uint32_t samples = emit(OpImageQuerySamples, i_, {texture_image(unit)});
       write(ins, splat(i4_, samples), Ty::I);
       return ok_;
     }
     case Op::Lodq: {
-      if (!fragment) return fail("LODQ outside the fragment stage");
+      if (!fragment) [[unlikely]] return fail("LODQ outside the fragment stage");
       b_.capability(CapImageQuery);
       const uint32_t si = sampled_image(unit, target);
       uint32_t c = unnormalized_scale(unit, s, src(ins, 0, Ty::F));
@@ -1957,7 +1957,7 @@ bool Compiler::sparse(const Instruction& ins) {
     b_.op(Builder::kFunctionVariables, OpVariable, {b_.t_pointer(Function, f_), min_lod_var_, Function, b_.c_float(0.0f)});
   }
   if (ins.op == Op::SparseBegin) {
-    if (sparse_) return fail("SPARSE_BEGIN inside another");
+    if (sparse_) [[unlikely]] return fail("SPARSE_BEGIN inside another");
     b_.capability(CapSparseResidency);
     store(resident_var_, b_.c_bool(true));
     sparse_clamp_ = ins.src_count != 0;
@@ -1968,7 +1968,7 @@ bool Compiler::sparse(const Instruction& ins) {
     sparse_ = true;
     return ok_;
   }
-  if (!sparse_) return fail("SPARSE_END without its SPARSE_BEGIN");
+  if (!sparse_) [[unlikely]] return fail("SPARSE_END without its SPARSE_BEGIN");
   sparse_ = sparse_clamp_ = false;
   // (1 when every texel was resident, else 0: the CPU machine's status)
   write_bits(ins.dst[0], splat(u4_, select(u_, load(bool_, resident_var_), b_.c_uint(1), b_.c_uint(0))));
@@ -2017,12 +2017,12 @@ bool Compiler::memory(const Instruction& ins) {
   const Op op = ins.op;
   const Operand& res = op == Op::Store ? ins.dst[0] : ins.src[0];
   const bool image = res.file == File::Image;
-  if (!image && res.file != File::Buffer && res.file != File::Memory) return fail("a memory instruction on a file that is not memory");
-  if (res.file == File::Memory && !shared_var_) return fail("MEMORY without its declaration");
+  if (!image && res.file != File::Buffer && res.file != File::Memory) [[unlikely]] return fail("a memory instruction on a file that is not memory");
+  if (res.file == File::Memory && !shared_var_) [[unlikely]] return fail("MEMORY without its declaration");
   const uint32_t scope = res.file == File::Memory ? ScopeWorkgroup : ScopeDevice;
   if (image) {
     const int32_t k = res.index.value;
-    if (k < 0 || k >= static_cast<int32_t>(kMaxImages) || !image_var_[k]) return fail("an undeclared IMAGE");
+    if (k < 0 || k >= static_cast<int32_t>(kMaxImages) || !image_var_[k]) [[unlikely]] return fail("an undeclared IMAGE");
     const Target t = ins.target != Target::None ? ins.target : image_target_[k];
     const uint32_t texel = image_texel_type(static_cast<uint32_t>(k));
     const uint32_t declared_type = image_decl_type_[k];
@@ -2052,7 +2052,7 @@ bool Compiler::memory(const Instruction& ins) {
         return ok_;
       }
       default: {
-        if (image_type_[k] == f_) return fail("an atomic on a float image");
+        if (image_type_[k] == f_) [[unlikely]] return fail("an atomic on a float image");
         const uint32_t elem = image_type_[k];
         const uint32_t coords = image_coordinate(t, src(ins, 1, Ty::U));
         const uint32_t ptr = emit(OpImageTexelPointer, b_.t_pointer(spirv::StorageClass(11), elem), {image_var_[k], coords, b_.c_uint(0)});
@@ -2103,7 +2103,7 @@ bool Compiler::memory(const Instruction& ins) {
         return ok_;
       }
       const int32_t k = res.index.value;
-      if (k < 0 || k >= static_cast<int32_t>(kMaxStorage) || !storage_var_[k]) return fail("an undeclared BUFFER");
+      if (k < 0 || k >= static_cast<int32_t>(kMaxStorage) || !storage_var_[k]) [[unlikely]] return fail("an undeclared BUFFER");
       const uint32_t words = emit(OpArrayLength, u_, {storage_var_[k], 0});
       write_scalar(ins, emit(OpShiftLeftLogical, u_, {words, b_.c_uint(2)}), Ty::U);
       return ok_;
@@ -2196,11 +2196,11 @@ bool Compiler::control(const Instruction& ins) {
       emit_void(OpBranchConditional, {cond, then_label, c.else_label});
       terminated_ = true;
       place(then_label);
-      if (!constructs_.push_back(c)) return fail("out of memory");
+      if (!constructs_.push_back(c)) [[unlikely]] return fail("out of memory");
       return ok_;
     }
     case Op::Else: {
-      if (constructs_.count() == 0 || constructs_[constructs_.count() - 1].loop || constructs_[constructs_.count() - 1].has_else) return fail("ELSE without its IF");
+      if (constructs_.count() == 0 || constructs_[constructs_.count() - 1].loop || constructs_[constructs_.count() - 1].has_else) [[unlikely]] return fail("ELSE without its IF");
       Construct& c = constructs_[constructs_.count() - 1];
       branch(c.merge);
       place(c.else_label);
@@ -2208,7 +2208,7 @@ bool Compiler::control(const Instruction& ins) {
       return ok_;
     }
     case Op::EndIf: {
-      if (constructs_.count() == 0 || constructs_[constructs_.count() - 1].loop) return fail("ENDIF without its IF");
+      if (constructs_.count() == 0 || constructs_[constructs_.count() - 1].loop) [[unlikely]] return fail("ENDIF without its IF");
       const Construct c = constructs_[constructs_.count() - 1];
       (void)constructs_.remove_at(constructs_.count() - 1);
       branch(c.merge);
@@ -2232,11 +2232,11 @@ bool Compiler::control(const Instruction& ins) {
       emit_void(OpBranch, {body});
       terminated_ = true;
       place(body);
-      if (!constructs_.push_back(c)) return fail("out of memory");
+      if (!constructs_.push_back(c)) [[unlikely]] return fail("out of memory");
       return ok_;
     }
     case Op::EndLoop: {
-      if (constructs_.count() == 0 || !constructs_[constructs_.count() - 1].loop) return fail("ENDLOOP without its BGNLOOP");
+      if (constructs_.count() == 0 || !constructs_[constructs_.count() - 1].loop) [[unlikely]] return fail("ENDLOOP without its BGNLOOP");
       const Construct c = constructs_[constructs_.count() - 1];
       (void)constructs_.remove_at(constructs_.count() - 1);
       branch(c.cont);
@@ -2258,7 +2258,7 @@ bool Compiler::control(const Instruction& ins) {
     }
     case Op::Ret:
     case Op::End: {
-      if (ins.op == Op::End && constructs_.count()) return fail("END inside an IF or a loop");
+      if (ins.op == Op::End && constructs_.count()) [[unlikely]] return fail("END inside an IF or a loop");
       resume();
       finish_outputs();
       if (interlock_) emit_void(OpEndInvocationInterlockEXT, {});   // (the pixel interlock ends with the invocation: CompileOptions::pixel_interlock)
@@ -2267,13 +2267,13 @@ bool Compiler::control(const Instruction& ins) {
       return ok_;
     }
     case Op::Kill: {
-      if (p_.stage != Stage::Fragment) return fail("KILL outside the fragment stage");
+      if (p_.stage != Stage::Fragment) [[unlikely]] return fail("KILL outside the fragment stage");
       resume();
       emit_void(OpDemoteToHelperInvocation, {});
       return ok_;
     }
     case Op::KillIf: {
-      if (p_.stage != Stage::Fragment) return fail("KILL_IF outside the fragment stage");
+      if (p_.stage != Stage::Fragment) [[unlikely]] return fail("KILL_IF outside the fragment stage");
       resume();
       const uint32_t any = emit(OpAny, bool_, {emit(OpFOrdLessThan, b4_, {src(ins, 0, Ty::F), fconst4(0.0f)})});
       const uint32_t yes = label(), merge = label();
@@ -2288,7 +2288,7 @@ bool Compiler::control(const Instruction& ins) {
     }
     case Op::Emit:
     case Op::EndPrim: {
-      if (p_.stage != Stage::Geometry) return fail("EMIT outside the geometry stage");
+      if (p_.stage != Stage::Geometry) [[unlikely]] return fail("EMIT outside the geometry stage");
       resume();
       const uint32_t stream = stream_of(ins);
       if (ins.op == Op::Emit) emit_vertex(stream);
@@ -2374,10 +2374,10 @@ bool Compiler::run() {
     uint32_t location = used, component = 0;
     for (uint32_t i = 0; i < o_.stream_output_count; ++i) {
       const StreamOutputEntry& e = o_.stream_output[i];
-      if (e.reg >= kMaxOut || out_[e.reg].kind == IoKind::None) return fail("stream output of a register the shader does not write");
-      if (e.count == 0 || e.count > 4 || e.first + e.count > 4 || e.buffer > 3) return fail("a stream output entry out of range");
+      if (e.reg >= kMaxOut || out_[e.reg].kind == IoKind::None) [[unlikely]] return fail("stream output of a register the shader does not write");
+      if (e.count == 0 || e.count > 4 || e.first + e.count > 4 || e.buffer > 3) [[unlikely]] return fail("a stream output entry out of range");
       if (component + e.count > 4) ++location, component = 0;
-      if (location >= 32) return fail("stream output needs more locations than a stage has");
+      if (location >= 32) [[unlikely]] return fail("stream output needs more locations than a stage has");
       XfbCopy x;
       x.reg = e.reg, x.first = e.first, x.count = e.count;
       x.type = b_.t_vector(f_, e.count);
@@ -2390,7 +2390,7 @@ bool Compiler::run() {
       uint32_t stream = e.stream;
       if (o_.swap_stream) stream = stream == 0 ? o_.swap_stream : stream == o_.swap_stream ? 0 : stream;
       if (p_.stage == Stage::Geometry && multi_stream_) b_.decorate(x.var, DecStream, {stream});
-      if (!xfb_.push_back(x)) return fail("out of memory");
+      if (!xfb_.push_back(x)) [[unlikely]] return fail("out of memory");
       component += e.count;
     }
   }
@@ -2402,16 +2402,16 @@ bool Compiler::run() {
   // (rasterizer ordered views: the whole body in the pixel interlock, which keeps the fragments of a pixel in primitive order)
   interlock_ = o_.pixel_interlock;
   if (interlock_) {
-    if (p_.stage != Stage::Fragment) return fail("a pixel interlock outside the fragment stage");
+    if (p_.stage != Stage::Fragment) [[unlikely]] return fail("a pixel interlock outside the fragment stage");
     emit_void(OpBeginInvocationInterlockEXT, {});
   }
   for (const Instruction& ins : p_.instructions) {
     if (!instruction(ins)) return false;
     if (!ok_) return false;
   }
-  if (!terminated_) return fail("the program does not end with END");
+  if (!terminated_) [[unlikely]] return fail("the program does not end with END");
   b_.op(Builder::kCode, OpFunctionEnd, {});
-  if (constructs_.count()) return fail("an IF or a loop without its end");
+  if (constructs_.count()) [[unlikely]] return fail("an IF or a loop without its end");
 
   // the kill instruction's extension
   bool demotes = false;
@@ -2478,7 +2478,7 @@ bool Compiler::run() {
     default: break;
   }
   if (o_.stream_output_count) b_.op(Builder::kModes, OpExecutionMode, {main, ModeXfb});
-  if (!b_.finish(&r_.words)) return fail("out of memory");
+  if (!b_.finish(&r_.words)) [[unlikely]] return fail("out of memory");
   return ok_;
 }
 

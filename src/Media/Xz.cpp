@@ -84,7 +84,7 @@ struct Window {
   [[nodiscard]] bool copy(uint64_t distance, uint64_t length) {
     if (distance == 0 || distance > available() || length > limit - out->size()) return false;
     const uint64_t at = out->size();
-    if (!out->put_zeros(length)) return false;
+    if (!out->put_zeros(length)) [[unlikely]] return false;
     ByteView data = out->writable_view();
     for (uint64_t i = 0; i < length; ++i) data[at + i] = data[at + i - distance];
     return true;
@@ -218,11 +218,11 @@ class LzmaDecoder {
   LzmaResult decode(RangeDecoder& rc, Window& w, uint64_t end, bool allow_end_marker) {
     const uint32_t pb_mask = (1u << pb_) - 1;
     while (w.size() < end) {
-      if (rc.failed) return LzmaResult::Error;
+      if (rc.failed) [[unlikely]] return LzmaResult::Error;
       const uint64_t position = w.position();
       const uint32_t pos_state = static_cast<uint32_t>(position) & pb_mask;
       if (!rc.bit(probs_[kIsMatch + state_ * kPosStatesMax + pos_state])) {
-        if (!literal(rc, w, position)) return LzmaResult::Error;
+        if (!literal(rc, w, position)) [[unlikely]] return LzmaResult::Error;
         continue;
       }
       uint64_t length;
@@ -238,7 +238,7 @@ class LzmaDecoder {
         if (!rc.bit(probs_[kIsRep0 + state_])) {
           if (!rc.bit(probs_[kIsRep0Long + state_ * kPosStatesMax + pos_state])) {  // a single byte at rep0
             state_ = state_ < 7 ? 9 : 11;
-            if (!w.copy(uint64_t{rep_[0]} + 1, 1)) return LzmaResult::Error;
+            if (!w.copy(uint64_t{rep_[0]} + 1, 1)) [[unlikely]] return LzmaResult::Error;
             continue;
           }
         } else {
@@ -260,7 +260,7 @@ class LzmaDecoder {
         length = decode_length(rc, kRepLen, pos_state);
         state_ = state_ < 7 ? 8 : 11;
       }
-      if (rc.failed || length > end - w.size() || !w.copy(uint64_t{rep_[0]} + 1, length)) return LzmaResult::Error;
+      if (rc.failed || length > end - w.size() || !w.copy(uint64_t{rep_[0]} + 1, length)) [[unlikely]] return LzmaResult::Error;
     }
     return rc.failed ? LzmaResult::Error : LzmaResult::Ok;
   }
@@ -325,12 +325,12 @@ uint64_t effective_dictionary(uint64_t dict_size) {
 // Decodes into `w` up to `end`; `consumed` gets the bytes used, end byte included.
 [[nodiscard]] bool lzma2_decode(ConstByteView in, Window& w, uint64_t end, uint64_t* consumed) {
   LzmaDecoder lzma(w.out->allocator());
-  if (!lzma.allocate(4)) return false;
+  if (!lzma.allocate(4)) [[unlikely]] return false;
   ByteReader r(in);
   bool need_dictionary_reset = true, need_properties = true;
   for (;;) {
     const uint8_t control = r.u8();
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     if (control == 0x00) {
       *consumed = r.position();
       return true;
@@ -355,16 +355,16 @@ uint64_t effective_dictionary(uint64_t dict_size) {
         lzma.reset();
       }
       const ConstByteView chunk = r.take(packed);
-      if (!r.ok() || unpacked > end - w.size()) return false;
+      if (!r.ok() || unpacked > end - w.size()) [[unlikely]] return false;
       RangeDecoder rc(chunk);
-      if (!rc.init()) return false;
+      if (!rc.init()) [[unlikely]] return false;
       if (lzma.decode(rc, w, w.size() + unpacked, false) != LzmaResult::Ok) return false;
       rc.normalize();
       if (rc.failed || rc.position != chunk.size() || rc.code != 0) return false;
     } else {
       if (control > 0x02) return false;
       const ConstByteView data = r.take(uint64_t{r.be16()} + 1);
-      if (!r.ok() || data.size() > end - w.size() || !w.out->append(data)) return false;
+      if (!r.ok() || data.size() > end - w.size() || !w.out->append(data)) [[unlikely]] return false;
     }
   }
 }
@@ -605,7 +605,7 @@ uint32_t check_size(uint32_t type) {
   uint64_t result = 0;
   for (uint32_t i = 0; i < 9; ++i) {
     const uint8_t byte = r.u8();
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     result |= uint64_t{byte & 0x7Fu} << (7 * i);
     if ((byte & 0x80) == 0) {
       if (byte == 0 && i > 0) return false;  // not the shortest encoding
@@ -644,7 +644,7 @@ struct IndexSummary {
   uint32_t crc = 0;  // over each record's two sizes
 
   [[nodiscard]] bool add(uint64_t unpadded_size, uint64_t uncompressed_size) {
-    if (unpadded_size > UINT64_MAX - unpadded || uncompressed_size > UINT64_MAX - uncompressed) return false;
+    if (unpadded_size > UINT64_MAX - unpadded || uncompressed_size > UINT64_MAX - uncompressed) [[unlikely]] return false;
     ++count;
     unpadded += unpadded_size;
     uncompressed += uncompressed_size;
@@ -688,10 +688,10 @@ struct IndexSummary {
 // One block, its header starting at `*pos` (header size byte already known to be non-zero).
 [[nodiscard]] bool decode_block(ConstByteView in, uint64_t* pos, Window& w, uint32_t check_type, IndexSummary* summary) {
   uint8_t size_byte;
-  if (!in.try_get(*pos, &size_byte)) return false;
+  if (!in.try_get(*pos, &size_byte)) [[unlikely]] return false;
   const uint64_t header_size = (uint64_t{size_byte} + 1) * 4;
   ConstByteView header;
-  if (!in.try_subview(*pos, header_size, &header)) return false;
+  if (!in.try_subview(*pos, header_size, &header)) [[unlikely]] return false;
   ByteReader crc_reader(header.last(4));
   if (crc32(header.first(header_size - 4)) != crc_reader.le32()) return false;
 
@@ -702,13 +702,13 @@ struct IndexSummary {
   const uint32_t filter_count = (flags & 3u) + 1;
   uint64_t compressed_size = 0, uncompressed_size = 0;
   if ((flags & 0x40) && (!read_varint(hr, &compressed_size) || compressed_size == 0)) return false;
-  if ((flags & 0x80) && !read_varint(hr, &uncompressed_size)) return false;
+  if ((flags & 0x80) && !read_varint(hr, &uncompressed_size)) [[unlikely]] return false;
   Filter filters[4];
   for (uint32_t i = 0; i < filter_count; ++i) {
     uint64_t properties_size;
-    if (!read_varint(hr, &filters[i].id) || !read_varint(hr, &properties_size)) return false;
+    if (!read_varint(hr, &filters[i].id) || !read_varint(hr, &properties_size)) [[unlikely]] return false;
     const ConstByteView properties = hr.take(properties_size);
-    if (!hr.ok()) return false;
+    if (!hr.ok()) [[unlikely]] return false;
     const bool last = i + 1 == filter_count;
     const uint64_t id = filters[i].id;
     if (last != (id == kFilterLzma2)) return false;  // LZMA2 comes last and only last
@@ -730,7 +730,7 @@ struct IndexSummary {
     if (padding != 0) return false;
 
   ConstByteView data = in.subview(*pos + header_size);
-  if ((flags & 0x40) && !data.try_subview(0, compressed_size, &data)) return false;
+  if ((flags & 0x40) && !data.try_subview(0, compressed_size, &data)) [[unlikely]] return false;
   const uint64_t block_start = w.size();
   uint64_t end = w.limit;
   if ((flags & 0x80) && uncompressed_size < end - block_start) end = block_start + uncompressed_size;
@@ -759,7 +759,7 @@ struct IndexSummary {
 // One stream starting at `*pos`.
 [[nodiscard]] bool decode_stream(ConstByteView in, uint64_t* pos, Window& w) {
   ConstByteView header;
-  if (!in.try_subview(*pos, 12, &header)) return false;
+  if (!in.try_subview(*pos, 12, &header)) [[unlikely]] return false;
   if (!header.first(6).equals(ConstByteView(kStreamMagic))) return false;
   if (crc32(header.subview(6, 2)) != ByteReader(header.subview(8, 4)).le32()) return false;
   if (header[6] != 0 || (header[7] & 0xF0) != 0) return false;
@@ -769,9 +769,9 @@ struct IndexSummary {
   IndexSummary blocks;
   for (;;) {
     uint8_t size_byte;
-    if (!in.try_get(*pos, &size_byte)) return false;
+    if (!in.try_get(*pos, &size_byte)) [[unlikely]] return false;
     if (size_byte == 0) break;  // the index indicator
-    if (!decode_block(in, pos, w, check_type, &blocks)) return false;
+    if (!decode_block(in, pos, w, check_type, &blocks)) [[unlikely]] return false;
   }
 
   // The index.
@@ -796,7 +796,7 @@ struct IndexSummary {
 
   // The footer.
   ConstByteView footer;
-  if (!in.try_subview(*pos, 12, &footer)) return false;
+  if (!in.try_subview(*pos, 12, &footer)) [[unlikely]] return false;
   ByteReader fr(footer);
   const uint32_t footer_crc = fr.le32();
   const uint64_t backward_size = (uint64_t{fr.le32()} + 1) * 4;
@@ -831,11 +831,11 @@ bool lzma_decompress(ConstByteView in, ByteBuffer* out, uint64_t max_output) {
   const uint8_t properties = r.u8();
   const uint32_t dict_size = r.le32();
   const uint64_t size = r.le64();
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
   const uint64_t start = out->size();
   const uint64_t limit = max_output > UINT64_MAX - start ? UINT64_MAX : start + max_output;
   const bool known = size != UINT64_MAX;
-  if (known && size > limit - start) return false;
+  if (known && size > limit - start) [[unlikely]] return false;
   if (properties >= 9 * 5 * 5) return false;
   LzmaDecoder lzma(out->allocator());  // literal coders for exactly this lc + lp (up to 12 bits: 6 MiB of probabilities)
   if (!lzma.allocate(properties % 9 + (properties / 9) % 5) || !lzma.set_properties(properties)) return false;

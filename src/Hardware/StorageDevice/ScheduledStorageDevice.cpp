@@ -78,7 +78,7 @@ bool ScheduledStorageDevice::attach(UniquePointer<IStorageDevice>& device) {
   config.depth = info.queue_depth ? info.queue_depth : 1;
   config.capacity = 256 + 4 * config.depth;
   config.fair.cost = iosched::IoCostModel::for_media(media_kind(info));
-  if (!scheduler_.initialize(config, now_us())) return false;
+  if (!scheduler_.initialize(config, now_us())) [[unlikely]] return false;
   inner_ = util::move(device);
   return true;
 }

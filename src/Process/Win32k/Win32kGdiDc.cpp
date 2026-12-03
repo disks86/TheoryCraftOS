@@ -64,8 +64,8 @@ bool DcState::copy_from(const DcState& o) {
   static_cast<DcPod&>(*this) = static_cast<const DcPod&>(o);
   clip.clear();
   meta.clear();
-  for (const Rect& r : o.clip.view()) if (!clip.push_back(r)) return false;
-  for (const Rect& r : o.meta.view()) if (!meta.push_back(r)) return false;
+  for (const Rect& r : o.clip.view()) if (!clip.push_back(r)) [[unlikely]] return false;
+  for (const Rect& r : o.meta.view()) if (!meta.push_back(r)) [[unlikely]] return false;
   return true;
 }
 
@@ -149,7 +149,7 @@ void dc_apply_default_state(Dc& dc) {
 
 Dc* new_dc(uint64_t pid) {
   Dc* dc = make_object<Dc>(kObjDc, pid);
-  if (!dc) return nullptr;
+  if (!dc) [[unlikely]] return nullptr;
   dc_apply_default_state(*dc);
   return dc;
 }
@@ -185,7 +185,7 @@ namespace {
 
 bool translate(ArrayView<const Rect> in, int32_t dx, int32_t dy, List<Rect>* out) {
   out->clear();
-  for (const Rect& r : in) if (!out->push_back(Rect{sat_add(r.left, dx), sat_add(r.top, dy), sat_add(r.right, dx), sat_add(r.bottom, dy)})) return false;
+  for (const Rect& r : in) if (!out->push_back(Rect{sat_add(r.left, dx), sat_add(r.top, dy), sat_add(r.right, dx), sat_add(r.bottom, dy)})) [[unlikely]] return false;
   return true;
 }
 
@@ -193,12 +193,12 @@ bool translate(ArrayView<const Rect> in, int32_t dx, int32_t dy, List<Rect>* out
 
 bool dc_effective_clip(Dc& dc, const Surface& s, List<Rect>* out) {
   allocators::IAllocator* al = alloc();
-  if (!al) return false;
+  if (!al) [[unlikely]] return false;
   List<Rect> base(*al), tmp(*al), t2(*al);
   const Rect bounds = s.bounds();
   if (dc.screen) {
-    for (const Rect& r : dc.surface_clip.view()) { const Rect c = rect_and(r, bounds); if (!rect_empty(c) && !base.push_back(c)) return false; }
-  } else if (!base.push_back(bounds)) {
+    for (const Rect& r : dc.surface_clip.view()) { const Rect c = rect_and(r, bounds); if (!rect_empty(c) && !base.push_back(c)) [[unlikely]] return false; }
+  } else if (!base.push_back(bounds)) [[unlikely]] {
     return false;
   }
   if (dc.s.has_clip) {
@@ -210,7 +210,7 @@ bool dc_effective_clip(Dc& dc, const Surface& s, List<Rect>* out) {
     if (!rgn_assign(base, tmp.view())) return false;
   }
   out->clear();
-  for (const Rect& r : base.view()) if (!out->push_back(r)) return false;
+  for (const Rect& r : base.view()) if (!out->push_back(r)) [[unlikely]] return false;
   return true;
 }
 
@@ -236,7 +236,7 @@ uint64_t ret_region(const List<Rect>& r) { return uint64_t(region_complexity(r.v
 uint64_t NtGdiCreateCompatibleDC(Call& c) {
   if (c.arg32(0) && !dc_arg(c, c.arg32(0))) return 0;
   Dc* dc = new_dc(c.pid());
-  if (!dc) return c.fail(kErrorNotEnoughMemory);
+  if (!dc) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   dc->memory = true;
   dc->bitmap = default_bitmap_handle();
   if (Object* o = find_object(dc->bitmap)) ++o->selected;
@@ -246,7 +246,7 @@ uint64_t NtGdiCreateCompatibleDC(Call& c) {
 uint64_t NtGdiOpenDCW(Call& c) {
   WideString name(*alloc());
   bool display = c.arg_bool(4);
-  if (c.arg(0) != 0 && !c.read_unicode_string(c.arg(0), &name)) return c.fail(kErrorInvalidParameter);
+  if (c.arg(0) != 0 && !c.read_unicode_string(c.arg(0), &name)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   static const char kDisplay[] = "DISPLAY";
   if (name.empty()) display = true;
   else {
@@ -257,7 +257,7 @@ uint64_t NtGdiOpenDCW(Call& c) {
     if (same) display = true;
   }
   Dc* dc = new_dc(c.pid());
-  if (!dc) return c.fail(kErrorNotEnoughMemory);
+  if (!dc) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   if (display) {
     dc->screen = true;
     dc->surface_clip.push_back(Rect{0, 0, int32_t(screen_width()), int32_t(screen_height())});
@@ -288,7 +288,7 @@ uint64_t NtGdiCombineTransform(Call& c) {
 
 uint64_t NtGdiGetDCforBitmap(Call& c) {
   Bitmap* b = find_bitmap(c.arg32(0));
-  if (!b || (!b->stock && b->pid != c.pid())) return c.fail(kErrorInvalidHandle);
+  if (!b || (!b->stock && b->pid != c.pid())) [[unlikely]] return c.fail(kErrorInvalidHandle);
   Dc* dc = find_dc_with_bitmap(b->handle);
   return dc ? dc->handle : 0;
 }
@@ -314,9 +314,9 @@ bool reselect(Dc& dc, uint32_t* slot, uint32_t wanted, uint8_t type, int fallbac
 uint64_t NtGdiSaveDC(Call& c) {
   Dc* dc = dc_arg(c, c.arg32(0));
   if (!dc) return 0;
-  if (dc->saved.count() >= 8192) return c.fail(kErrorNotEnoughMemory);
+  if (dc->saved.count() >= 8192) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   UniquePointer<DcState> st = UniquePointer<DcState>::make(*alloc(), *alloc());
-  if (!st || !st->copy_from(dc->s) || !dc->saved.push_back(util::move(st))) return c.fail(kErrorNotEnoughMemory);
+  if (!st || !st->copy_from(dc->s) || !dc->saved.push_back(util::move(st))) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   return dc->saved.count();
 }
 
@@ -326,9 +326,9 @@ uint64_t NtGdiRestoreDC(Call& c) {
   int64_t level = c.argi(1);
   const int64_t n = int64_t(dc->saved.count());
   if (level < 0) level = n + level + 1;
-  if (level < 1 || level > n) return c.fail(kErrorInvalidParameter);
+  if (level < 1 || level > n) [[unlikely]] return c.fail(kErrorInvalidParameter);
   DcState target(*alloc());
-  if (!target.copy_from(*dc->saved[uint64_t(level - 1)])) return c.fail(kErrorNotEnoughMemory);
+  if (!target.copy_from(*dc->saved[uint64_t(level - 1)])) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   while (int64_t(dc->saved.count()) >= level) dc->saved.remove_at(dc->saved.count() - 1);
   const uint32_t pen = target.pen, brush = target.brush, font = target.font, pal = target.palette;
   uint32_t cur_pen = dc->s.pen, cur_brush = dc->s.brush, cur_font = dc->s.font, cur_pal = dc->s.palette;
@@ -358,27 +358,27 @@ uint64_t NtGdiGetAndSetDCDword(Call& c) {
   uint32_t prev = 0;
   switch (method) {
     case kSetMapMode:
-      if (value < 1 || value > 8) return c.fail(kErrorInvalidParameter);
+      if (value < 1 || value > 8) [[unlikely]] return c.fail(kErrorInvalidParameter);
       prev = uint32_t(s.map_mode);
       s.map_mode = int32_t(value);
       set_mapping_extents(s, int32_t(value));
       break;
     case kSetBkColor: prev = s.bk_color; s.bk_color = value; break;
-    case kSetBkMode: if (value != 1 && value != 2) return c.fail(kErrorInvalidParameter); prev = uint32_t(s.bk_mode); s.bk_mode = int32_t(value); break;
+    case kSetBkMode: if (value != 1 && value != 2) [[unlikely]] return c.fail(kErrorInvalidParameter); prev = uint32_t(s.bk_mode); s.bk_mode = int32_t(value); break;
     case kSetTextColor: prev = s.text_color; s.text_color = value; break;
     case kSetDCBrushColor: prev = s.dc_brush_color; s.dc_brush_color = value; break;
     case kSetDCPenColor: prev = s.dc_pen_color; s.dc_pen_color = value; break;
     case kSetGraphicsMode:
-      if (value != 1 && value != 2) return c.fail(kErrorInvalidParameter);
+      if (value != 1 && value != 2) [[unlikely]] return c.fail(kErrorInvalidParameter);
       prev = uint32_t(s.graphics_mode);
       if (value == 1) s.world = Xform();      // back to compatible mode: the world transform is gone
       s.graphics_mode = int32_t(value);
       break;
-    case kSetROP2: if (value < 1 || value > 16) return c.fail(kErrorInvalidParameter); prev = uint32_t(s.rop2); s.rop2 = int32_t(value); break;
+    case kSetROP2: if (value < 1 || value > 16) [[unlikely]] return c.fail(kErrorInvalidParameter); prev = uint32_t(s.rop2); s.rop2 = int32_t(value); break;
     case kSetTextAlign: prev = uint32_t(s.text_align); s.text_align = int32_t(value & 0x1FF); break;
-    case kSetPolyFillMode: if (value != 1 && value != 2) return c.fail(kErrorInvalidParameter); prev = uint32_t(s.poly_fill); s.poly_fill = int32_t(value); break;
-    case kSetStretchBltMode: if (value < 1 || value > 4) return c.fail(kErrorInvalidParameter); prev = uint32_t(s.stretch); s.stretch = int32_t(value); break;
-    case kSetArcDirection: if (value != 1 && value != 2) return c.fail(kErrorInvalidParameter); prev = uint32_t(s.arc_dir); s.arc_dir = int32_t(value); break;
+    case kSetPolyFillMode: if (value != 1 && value != 2) [[unlikely]] return c.fail(kErrorInvalidParameter); prev = uint32_t(s.poly_fill); s.poly_fill = int32_t(value); break;
+    case kSetStretchBltMode: if (value < 1 || value > 4) [[unlikely]] return c.fail(kErrorInvalidParameter); prev = uint32_t(s.stretch); s.stretch = int32_t(value); break;
+    case kSetArcDirection: if (value != 1 && value != 2) [[unlikely]] return c.fail(kErrorInvalidParameter); prev = uint32_t(s.arc_dir); s.arc_dir = int32_t(value); break;
     case kSetRelAbs: prev = uint32_t(s.rel_abs); s.rel_abs = int32_t(value); break;
     case kSetCharExtra: prev = uint32_t(s.char_extra); s.char_extra = int32_t(value); break;
     case kSetWndOrgX: prev = uint32_t(s.wnd_org.x); s.wnd_org.x = int32_t(value); break;
@@ -471,9 +471,9 @@ uint64_t NtGdiModifyWorldTransform(Call& c) {
   const uint32_t mode = c.arg32(2);
   if (!dc) return 0;
   if (mode == 1) { dc->s.world = Xform(); return 1; }
-  if (dc->s.graphics_mode != 2) return c.fail(kErrorInvalidParameter);
+  if (dc->s.graphics_mode != 2) [[unlikely]] return c.fail(kErrorInvalidParameter);
   float m[6];
-  if (mode < 1 || mode > 4 || !c.read_array(c.arg(1), m, 6)) return c.fail(kErrorInvalidParameter);
+  if (mode < 1 || mode > 4 || !c.read_array(c.arg(1), m, 6)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   Xform x{m[0], m[1], m[2], m[3], m[4], m[5]}, result;
   switch (mode) {
     case 2: result = multiply(x, dc->s.world); break;
@@ -481,7 +481,7 @@ uint64_t NtGdiModifyWorldTransform(Call& c) {
     default: result = x; break;
   }
   Xform inv;
-  if (!xform_invert(result, &inv)) return c.fail(kErrorInvalidParameter);
+  if (!xform_invert(result, &inv)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   dc->s.world = result;
   return 1;
 }
@@ -634,7 +634,7 @@ uint64_t NtGdiExtSelectClipRgn(Call& c) {
     return 2;
   }
   Region* r = find_region(c.arg32(1));
-  if (!r || mode < 1 || mode > 5) return c.fail(kErrorInvalidHandle);
+  if (!r || mode < 1 || mode > 5) [[unlikely]] return c.fail(kErrorInvalidHandle);
   List<Rect> result(al), whole(al);
   if (mode == 5) {
     if (!rgn_assign(result, r->rects.view())) return 0;

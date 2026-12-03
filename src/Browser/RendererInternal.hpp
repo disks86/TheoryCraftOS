@@ -691,7 +691,7 @@ class DocumentRenderer {
         while (col < kMaxTableColumns && occupied[r * kMaxTableColumns + col] != 0) ++col;
         if (col >= kMaxTableColumns || cells.count() >= kMaxTableCells) break;
         auto cell = UniquePointer<Cell>::make(a, a);
-        if (!cell) return false;
+        if (!cell) [[unlikely]] return false;
         cell->node = c;
         cell->row = r;
         cell->col = col;

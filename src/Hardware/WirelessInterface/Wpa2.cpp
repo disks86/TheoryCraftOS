@@ -134,7 +134,7 @@ bool aes_key_wrap(ConstByteView kek, ConstByteView plain, ByteView wrapped) {
 bool aes_key_unwrap(ConstByteView kek, ConstByteView wrapped, ByteView plain) {
   if (wrapped.size() % 8 != 0 || wrapped.size() < 24 || wrapped.size() > 8 * 35) return false;
   const uint64_t n = wrapped.size() / 8 - 1;
-  if (plain.size() < n * 8) return false;
+  if (plain.size() < n * 8) [[unlikely]] return false;
   crypto::Aes aes;
   if (!aes.set_key(kek)) return false;
   uint8_t a[8];
@@ -177,9 +177,9 @@ bool parse_eapol_key(ConstByteView frame, EapolKey* out) {
   b.skip(8);
   b.read_into(ByteView(k.mic));
   const uint16_t data_length = b.be16();
-  if (!b.ok() || data_length > kMaxKeyData) return false;
+  if (!b.ok() || data_length > kMaxKeyData) [[unlikely]] return false;
   k.data = b.take(data_length);
-  if (!b.ok()) return false;
+  if (!b.ok()) [[unlikely]] return false;
   *out = k;
   return true;
 }
@@ -215,7 +215,7 @@ static void compute_mic(ConstByteView kck, ConstByteView frame, uint8_t mic[kMic
 }
 
 bool set_mic(ConstByteView kck, ByteView frame) {
-  if (frame.size() < kMicOffset + kMicBytes || frame.size() > kMaxFrame) return false;
+  if (frame.size() < kMicOffset + kMicBytes || frame.size() > kMaxFrame) [[unlikely]] return false;
   uint8_t mic[kMicBytes];
   compute_mic(kck, frame, mic);
   for (uint32_t i = 0; i < kMicBytes; ++i) frame[kMicOffset + i] = mic[i];
@@ -223,7 +223,7 @@ bool set_mic(ConstByteView kck, ByteView frame) {
 }
 
 bool verify_mic(ConstByteView kck, ConstByteView frame) {
-  if (frame.size() < kMicOffset + kMicBytes || frame.size() > kMaxFrame) return false;
+  if (frame.size() < kMicOffset + kMicBytes || frame.size() > kMaxFrame) [[unlikely]] return false;
   uint8_t mic[kMicBytes];
   compute_mic(kck, frame, mic);
   uint8_t have[kMicBytes];
@@ -284,7 +284,7 @@ bool Supplicant::parse_key_data(ConstByteView data, bool pairwise) {
     const uint8_t length = r.u8();
     if (id == 0 && length == 0) break;                                // padding
     ConstByteView body = r.take(length);
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     if (id == 0xDD && length >= 6 && body[0] == 0x00 && body[1] == 0x0F && body[2] == 0xAC && body[3] == 1) {
       const uint32_t key_bytes = length - 6;
       if (key_bytes != 16 && key_bytes != 32) return false;          // CCMP: 16 (TKIP groups are not supported)
@@ -314,7 +314,7 @@ bool Supplicant::message3(ConstByteView frame, const EapolKey& key, ByteView rep
   if (!aes_key_unwrap(ConstByteView(ptk_ + kKckBytes, kKekBytes), key.data, ByteView(plain, sizeof plain))) return false;
   const bool first = state_ != State::Established;
   GroupKey saved = gtk_;
-  if (!parse_key_data(ConstByteView(plain, key.data.size() - 8), true)) {
+  if (!parse_key_data(ConstByteView(plain, key.data.size() - 8), true)) [[unlikely]] {
     gtk_ = saved;
     state_ = State::Failed;
     failure_ = "message 3 carries no usable group key";
@@ -342,7 +342,7 @@ bool Supplicant::group_message1(ConstByteView frame, const EapolKey& key, ByteVi
   uint8_t plain[kMaxKeyData];
   if (!aes_key_unwrap(ConstByteView(ptk_ + kKckBytes, kKekBytes), key.data, ByteView(plain, sizeof plain))) return false;
   GroupKey saved = gtk_;
-  if (!parse_key_data(ConstByteView(plain, key.data.size() - 8), false)) {
+  if (!parse_key_data(ConstByteView(plain, key.data.size() - 8), false)) [[unlikely]] {
     gtk_ = saved;
     return false;
   }

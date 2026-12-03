@@ -52,7 +52,7 @@ X86Reg pool_reg(uint32_t index) {
 bool X86_64Backend::compile(const IrBlock& block, CodeBuffer& out) {
   if (block.vreg_count > 0x0FFFFFFFu) return false;
   RegisterAllocation alloc(allocator_);
-  if (!alloc.allocate(block, kPool, max_registers_)) return false;
+  if (!alloc.allocate(block, kPool, max_registers_)) [[unlikely]] return false;
 
   // The frame, from the entry rsp: [return address][saved rbp][saved rbx][saved callee-saved pool registers...][spill slots][padding][Win64 shadow space].
   // rbp points at the saved rbp. The padding keeps rsp 16-byte aligned at calls (entry rsp is 8 mod 16).
@@ -106,7 +106,7 @@ bool X86_64Backend::compile(const IrBlock& block, CodeBuffer& out) {
   // One CodeBuffer label per IR label, and one for the shared epilogue.
   List<Label> labels(allocator_);
   for (uint32_t i = 0; i < block.label_count; ++i) {
-    if (!labels.push_back(out.new_label())) return false;
+    if (!labels.push_back(out.new_label())) [[unlikely]] return false;
   }
   const Label epilogue = out.new_label();
 

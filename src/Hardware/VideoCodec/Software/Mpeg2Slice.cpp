@@ -284,14 +284,14 @@ bool Core::macroblock(BitReader& br, Mb& mb) {
   mb.field_select[0][0] = mb.field_select[0][1] = mb.field_select[1][0] = mb.field_select[1][1] = 0;
   if (mb.intra) {
     if (pic_.concealment_motion_vectors) {
-      if (!read_motion_vectors(br, mb)) return false;
+      if (!read_motion_vectors(br, mb)) [[unlikely]] return false;
       br.skip(1);   // marker_bit
     } else {
       for (auto& a : pmv_)
         for (auto& b : a) b[0] = b[1] = 0;
     }
   } else if (mb.forward || mb.backward) {
-    if (!read_motion_vectors(br, mb)) return false;
+    if (!read_motion_vectors(br, mb)) [[unlikely]] return false;
   } else {
     // A predicted picture's macroblock with no motion: the forward prediction with a zero vector (from the field of the picture's own parity in a field picture).
     mb.forward = true;
@@ -312,7 +312,7 @@ bool Core::macroblock(BitReader& br, Mb& mb) {
   if (!mb.intra) dc_pred_[0] = dc_pred_[1] = dc_pred_[2] = 128 << pic_.intra_dc_precision;
   for (int b = 0; b < 6; ++b) {
     if (!(mb.cbp & (32 >> b))) continue;
-    if (!decode_block(br, mb, b, blocks_[b])) return false;
+    if (!decode_block(br, mb, b, blocks_[b])) [[unlikely]] return false;
   }
   return !br.error();
 }
@@ -346,7 +346,7 @@ bool Core::decode_slice(ConstByteView unit, int mb_row) {
       break;
     }
     info.mb_col = increment > 0 ? increment - 1 : 0;
-    if (!slices_.push_back(unit) || !slice_infos_.push_back(info)) return false;
+    if (!slices_.push_back(unit) || !slice_infos_.push_back(info)) [[unlikely]] return false;
     if (offloaded_) {
       ++slice_count_;
       return true;
@@ -374,7 +374,7 @@ bool Core::decode_slice(ConstByteView unit, int mb_row) {
     for (;;) {
       if (sequence_.mpeg1 && br.peek(11) == 0x00F) {   // MPEG-1 macroblock_stuffing
         br.skip(11);
-        if (br.error()) return false;
+        if (br.error()) [[unlikely]] return false;
         continue;
       }
       const uint16_t entry = lut_address_[br.peek(11)];

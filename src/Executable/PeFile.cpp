@@ -24,14 +24,14 @@ namespace exe {
 namespace {
 
 bool file_range(ConstByteView file, uint64_t offset, uint64_t size, ConstByteView* out) {
-  if (offset > file.size() || size > file.size() - offset) return false;
+  if (offset > file.size() || size > file.size() - offset) [[unlikely]] return false;
   *out = file.subview(offset, size);
   return true;
 }
 
 // The NUL-terminated string at `offset` of the file, appended to `out`; false if the NUL is missing.
 bool read_c_string(ConstByteView file, uint64_t offset, String* out) {
-  if (offset >= file.size()) return false;
+  if (offset >= file.size()) [[unlikely]] return false;
   ConstByteView rest = file.subview(offset);
   uint64_t length = 0;
   while (length < rest.size() && rest[length] != 0) ++length;
@@ -172,7 +172,7 @@ bool PeFile::parse_all(ConstByteView file) {
   r.le32();      // NumberOfSymbols
   const uint16_t optional_size = r.le16();
   characteristics_ = r.le16();
-  if (!r.ok() || section_count > kMaxSections) return false;
+  if (!r.ok() || section_count > kMaxSections) [[unlikely]] return false;
 
   // --- optional header, read from its own view so a short SizeOfOptionalHeader cannot lead into the section table
   ConstByteView optional;
@@ -218,7 +218,7 @@ bool PeFile::parse_all(ConstByteView file) {
     }
     loader_flags_ = o.le32();
     const uint32_t declared = o.le32();
-    if (!o.ok()) return false;
+    if (!o.ok()) [[unlikely]] return false;
     // Only the directories that fit in the header count (a lying NumberOfRvaAndSizes is clipped, not trusted).
     const uint64_t fit = o.remaining() / 8;
     directory_count_ = declared < fit ? declared : static_cast<uint32_t>(fit);
@@ -227,7 +227,7 @@ bool PeFile::parse_all(ConstByteView file) {
       directory_rva_[i] = o.le32();
       directory_size_[i] = o.le32();
     }
-    if (!o.ok()) return false;
+    if (!o.ok()) [[unlikely]] return false;
   }
 
   // --- section table
@@ -239,14 +239,14 @@ bool PeFile::parse_all(ConstByteView file) {
     ConstByteView raw_name = s.take(8);
     uint64_t name_length = 0;
     while (name_length < raw_name.size() && raw_name[name_length] != 0) ++name_length;
-    if (!s.ok() || !section.name.append(bytes_as_text(raw_name.first(name_length)))) return false;
+    if (!s.ok() || !section.name.append(bytes_as_text(raw_name.first(name_length)))) [[unlikely]] return false;
     section.virtual_size = s.le32();
     section.virtual_address = s.le32();
     section.raw_size = s.le32();
     section.raw_offset = s.le32();
     s.skip(4 + 4 + 2 + 2);      // relocations and line numbers
     section.characteristics = s.le32();
-    if (!s.ok() || !sections_.push_back(static_cast<PeSection&&>(section))) return false;
+    if (!s.ok() || !sections_.push_back(static_cast<PeSection&&>(section))) [[unlikely]] return false;
   }
 
   // The raw data of a section must lie inside the file: a header that says otherwise is damaged.
@@ -278,8 +278,8 @@ bool PeFile::parse_exports(ConstByteView file) {
   d.skip(12);
   const uint32_t name_rva = d.le32(), base = d.le32(), function_count = d.le32(), name_count = d.le32();
   const uint32_t functions_rva = d.le32(), names_rva = d.le32(), ordinals_rva = d.le32();
-  if (!d.ok() || function_count > kMaxEntries || name_count > kMaxEntries) return false;
-  if (name_rva != 0 && !read_string_at(file, name_rva, &export_name_)) return false;
+  if (!d.ok() || function_count > kMaxEntries || name_count > kMaxEntries) [[unlikely]] return false;
+  if (name_rva != 0 && !read_string_at(file, name_rva, &export_name_)) [[unlikely]] return false;
 
   ConstByteView functions, names, ordinals;
   if (function_count != 0 && (!rva_to_offset(functions_rva, &offset) || !file_range(file, offset, uint64_t{function_count} * 4, &functions))) return false;
@@ -293,11 +293,11 @@ bool PeFile::parse_exports(ConstByteView file) {
     PeExport e(allocator_);
     e.rva = f.le32();
     e.ordinal = base + i;      // base is 32-bit and function_count is capped, so this cannot reach 2^33
-    if (!f.ok()) return false;
+    if (!f.ok()) [[unlikely]] return false;
     if (e.rva == 0) continue;      // an unused slot
     // An address inside the export directory is a forwarder string, not code.
-    if (e.rva >= dir_rva && e.rva - dir_rva < dir_size && !read_string_at(file, e.rva, &e.forwarder)) return false;
-    if (!exports_.push_back(static_cast<PeExport&&>(e))) return false;
+    if (e.rva >= dir_rva && e.rva - dir_rva < dir_size && !read_string_at(file, e.rva, &e.forwarder)) [[unlikely]] return false;
+    if (!exports_.push_back(static_cast<PeExport&&>(e))) [[unlikely]] return false;
   }
   ByteReader n(names), o(ordinals);
   for (uint32_t i = 0; i < name_count; ++i) {
@@ -312,7 +312,7 @@ bool PeFile::parse_exports(ConstByteView file) {
       if (exports_[middle].ordinal < ordinal) low = middle + 1;
       else high = middle;
     }
-    if (low < exports_.count() && exports_[low].ordinal == ordinal && !read_string_at(file, string_rva, &exports_[low].name)) return false;
+    if (low < exports_.count() && exports_[low].ordinal == ordinal && !read_string_at(file, string_rva, &exports_[low].name)) [[unlikely]] return false;
   }
   return true;
 }
@@ -332,7 +332,7 @@ bool PeFile::parse_imports(ConstByteView file) {
     const uint32_t name_rva = d.le32(), address_rva = d.le32();
     if (lookup_rva == 0 && name_rva == 0 && address_rva == 0) return true;      // the all-zero terminator
     String dll_name(allocator_);
-    if (!read_string_at(file, name_rva, &dll_name)) return false;
+    if (!read_string_at(file, name_rva, &dll_name)) [[unlikely]] return false;
     uint64_t thunks_offset = 0;
     if (!rva_to_offset(lookup_rva != 0 ? lookup_rva : address_rva, &thunks_offset)) return false;
     for (uint32_t i = 0; i < kMaxEntries; ++i) {
@@ -342,7 +342,7 @@ bool PeFile::parse_imports(ConstByteView file) {
       const uint64_t thunk = plus_ ? t.le64() : t.le32();
       if (thunk == 0) break;
       PeImport imp(allocator_);
-      if (!imp.dll.append(dll_name.view())) return false;
+      if (!imp.dll.append(dll_name.view())) [[unlikely]] return false;
       if (address_rva > 0xFFFFFFFFu - i * thunk_size) return false;
       imp.slot_rva = address_rva + static_cast<uint32_t>(i * thunk_size);
       const uint64_t ordinal_flag = plus_ ? (uint64_t{1} << 63) : (uint64_t{1} << 31);
@@ -354,9 +354,9 @@ bool PeFile::parse_imports(ConstByteView file) {
         ConstByteView hint;
         if (thunk > 0xFFFFFFFFu || !rva_to_offset(static_cast<uint32_t>(thunk), &name_offset) || !file_range(file, name_offset, 2, &hint)) return false;
         imp.hint = static_cast<uint16_t>(hint[0] | hint[1] << 8);
-        if (!read_c_string(file, name_offset + 2, &imp.name)) return false;
+        if (!read_c_string(file, name_offset + 2, &imp.name)) [[unlikely]] return false;
       }
-      if (!imports_.push_back(static_cast<PeImport&&>(imp))) return false;
+      if (!imports_.push_back(static_cast<PeImport&&>(imp))) [[unlikely]] return false;
     }
   }
   return false;      // more DLLs than any real file has: not terminated
@@ -379,7 +379,7 @@ bool PeFile::parse_relocations(ConstByteView file) {
       const uint16_t entry = entries.le16();
       const uint8_t type = static_cast<uint8_t>(entry >> 12);
       if (type == kPeRelocationAbsolute) continue;
-      if (relocations_.count() >= kMaxRelocations) return false;
+      if (relocations_.count() >= kMaxRelocations) [[unlikely]] return false;
       if (type != kPeRelocationDir64 && type != kPeRelocationHighLow) return false;      // (the other kinds do not occur on x86-64 images)
       PeRelocation r;
       r.rva = page + (entry & 0xFFF);

@@ -95,7 +95,7 @@ UniquePointer<IWebSocket> HttpPageLoader::open_websocket(StringView url, StringV
     return UniquePointer<IWebSocket>();
   }
   auto socket = UniquePointer<HttpWebSocket>::make(allocator_, *stack, allocator_);
-  if (!socket) {
+  if (!socket) [[unlikely]] {
     error->assign("Out of memory.");
     return UniquePointer<IWebSocket>();
   }

@@ -25,10 +25,10 @@ namespace hardware {
 
 bool FileTbKeyStore::path_of(const uint8_t uuid[16], String& path) {
   static const char hex[] = "0123456789abcdef";
-  if (!path.assign(filesystem::layout::kThunderboltKeys) || !path.append(StringView("/"))) return false;
+  if (!path.assign(filesystem::layout::kThunderboltKeys) || !path.append(StringView("/"))) [[unlikely]] return false;
   for (uint32_t i = 0; i < 16; ++i) {
     const char pair[3] = {hex[uuid[i] >> 4], hex[uuid[i] & 15], 0};
-    if (!path.append(StringView(pair))) return false;
+    if (!path.append(StringView(pair))) [[unlikely]] return false;
   }
   return true;
 }

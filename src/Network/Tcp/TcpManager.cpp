@@ -31,9 +31,9 @@ uint32_t TcpManager::hash_of(TcpSocket::Table table, const SocketKey& key) {
 
 SharedPointer<TcpSocket> TcpManager::create() {
   SharedPointer<TcpSocket> socket = SharedPointer<TcpSocket>::make(allocator_, ip_, *this, allocator_);
-  if (!socket) return SharedPointer<TcpSocket>();
+  if (!socket) [[unlikely]] return SharedPointer<TcpSocket>();
   kernel::ScopedMutex guard(table_mutex_);
-  if (!sockets_.put(id_of(socket.get()), socket)) return SharedPointer<TcpSocket>();
+  if (!sockets_.put(id_of(socket.get()), socket)) [[unlikely]] return SharedPointer<TcpSocket>();
   return socket;
 }
 
@@ -121,7 +121,7 @@ void TcpManager::release(TcpSocket* socket) {
 
 bool TcpManager::snapshot(List<Snapshot>* out) const {
   kernel::ScopedMutex guard(table_mutex_);
-  if (!out->reserve(sockets_.count())) return false;
+  if (!out->reserve(sockets_.count())) [[unlikely]] return false;
   for (const KeyValue<uint64_t, SharedPointer<TcpSocket>>& e : sockets_) {
     Snapshot s;
     s.socket = e.value;

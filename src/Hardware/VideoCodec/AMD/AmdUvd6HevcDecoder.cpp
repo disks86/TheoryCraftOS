@@ -52,11 +52,11 @@ bool AmdUvd6HevcDecoder::prepare() {
 bool AmdUvd6HevcDecoder::send_session_message(bool create) {
   if (engine_.ring->wedged()) return false;
   host_message_.clear();
-  if (!host_message_.put_zeros(amd_uvd6::kMessageFeedbackItBytes)) return false;
+  if (!host_message_.put_zeros(amd_uvd6::kMessageFeedbackItBytes)) [[unlikely]] return false;
   ByteView image = host_message_.writable_view();
   const bool built = create ? amd_uvd6::build_create_message(image, engine_.stream_handle, width_, height_, static_cast<uint32_t>(dpb_buffer_.bytes), amd_uvd6::kStreamTypeH265)
                             : amd_uvd6::build_destroy_message(image, engine_.stream_handle);
-  if (!built) return false;
+  if (!built) [[unlikely]] return false;
   mmio_write_bytes(message_.cpu, 0, ConstByteView(image).first(amd_uvd6::message_bytes()));
   amd_uvd6::JobAddresses addresses;
   addresses.session_context = session_context_.gpu_address;
@@ -85,7 +85,7 @@ bool AmdUvd6HevcDecoder::allocate_buffers() {
   const bool ok = memory.allocate(amd_uvd6::kMessageFeedbackItBytes, page, &message_) && memory.allocate(amd_uvd6::kSessionContextBytes, page, &session_context_) &&
                   memory.allocate(sizes_.context, page, &context_) && memory.allocate(sizes_.dpb, page, &dpb_buffer_) &&
                   memory.allocate(amd_uvd6::bitstream_buffer_bytes(width_, height_), page, &bitstream_) && memory.allocate(layout_.bytes, page, &target_);
-  if (!ok) return false;
+  if (!ok) [[unlikely]] return false;
   // Everything the engine reads starts as zeros, as Mesa clears its buffers when it makes them.
   const AmdVcnWorkMemory::Piece* const pieces[] = {&message_, &session_context_, &context_, &dpb_buffer_, &bitstream_, &target_};
   for (const AmdVcnWorkMemory::Piece* piece : pieces) mmio_fill(piece->cpu, 0, piece->bytes, 0);
@@ -136,7 +136,7 @@ bool AmdUvd6HevcDecoder::open_session(const h265::Sps& sps) {
   sizes_ = amd_uvd6::hevc_buffer_sizes(width_, height_, static_cast<uint32_t>(dpb > 0 ? dpb : 1), deep_ ? static_cast<uint32_t>(sps.log2_ctb) : 0);
   layout_ = target_for(width_, height_, deep_);
   if (sizes_.dpb == 0 || layout_.bytes == 0) return false;
-  if (!allocate_buffers()) {
+  if (!allocate_buffers()) [[unlikely]] {
     engine_.memory->reset();
     return false;
   }
@@ -150,7 +150,7 @@ bool AmdUvd6HevcDecoder::gather_bitstream(ArrayView<const ConstByteView> slices)
   host_bits_.clear();
   for (const ConstByteView& nal : slices) {
     if (nal.empty()) return false;
-    if (!host_bits_.append(ConstByteView(kStartCode)) || !host_bits_.append(nal)) return false;
+    if (!host_bits_.append(ConstByteView(kStartCode)) || !host_bits_.append(nal)) [[unlikely]] return false;
   }
   const uint64_t size = host_bits_.size();
   if (size == 0 || size > bitstream_.bytes - kBitstreamAlignment) return false;   // (a picture the buffer cannot hold)
@@ -229,12 +229,12 @@ bool AmdUvd6HevcDecoder::decode_picture(const h265::OffloadPicture& picture) {
   buffers.context_bytes = context_.bytes;
   buffers.target = layout_;
   host_message_.clear();
-  if (!host_message_.put_zeros(amd_uvd6::kMessageFeedbackItBytes)) {
+  if (!host_message_.put_zeros(amd_uvd6::kMessageFeedbackItBytes)) [[unlikely]] {
     ++failed_;
     return false;
   }
   ByteView image = host_message_.writable_view();
-  if (!amd_uvd6::build_hevc_decode_message(image, engine_.stream_handle, ++picture_number_, picture, buffers) || !amd_uvd6::prepare_hevc_feedback_and_tables(image, sps, *picture.pps)) {
+  if (!amd_uvd6::build_hevc_decode_message(image, engine_.stream_handle, ++picture_number_, picture, buffers) || !amd_uvd6::prepare_hevc_feedback_and_tables(image, sps, *picture.pps)) [[unlikely]] {
     ++failed_;
     return false;
   }
@@ -259,12 +259,12 @@ bool AmdUvd6HevcDecoder::decode_picture(const h265::OffloadPicture& picture) {
 }
 
 SubmitResult AmdUvd6HevcDecoder::submit(const VideoPacket& packet) {
-  if (!leased_) {
+  if (!leased_) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
   if (cpu_.ready()) return SubmitResult::Full;
-  if (!cpu_.decode(packet.data, packet.pts_us)) {
+  if (!cpu_.decode(packet.data, packet.pts_us)) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }

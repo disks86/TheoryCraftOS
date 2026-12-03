@@ -101,11 +101,11 @@ static uint32_t wide_to_ansi_byte(char16_t c) { return c < 0x100 ? uint32_t(c) :
 uint64_t def_window_proc_entry(Call& call, uint32_t hwnd, uint32_t msg, uint64_t wparam, uint64_t lparam, bool ansi) {
   (void)ansi;
   Window* w = find_window(hwnd);
-  if (!w) return call.fail(kErrorInvalidWindowHandle);
+  if (!w) [[unlikely]] return call.fail(kErrorInvalidWindowHandle);
   Queue* q = queue_of(call, true);
   if (!q) return 0;
   Op* op = op_begin(call, def_step);
-  if (!op) return call.fail(kErrorNotEnoughMemory);
+  if (!op) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   op->result = 0;
   switch (msg) {
     case 0x240: case 0x245: case 0x246: case 0x247:      // WM_TOUCH, WM_POINTERUPDATE / DOWN / UP: the first finger becomes the mouse

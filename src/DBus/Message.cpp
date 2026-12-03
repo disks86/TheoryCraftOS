@@ -48,10 +48,10 @@ bool Message::copy_to(Message* out) const {
   out->body.clear();
   out->fds.clear();
   if (!out->path.assign(path) || !out->interface.assign(interface) || !out->member.assign(member) || !out->error_name.assign(error_name) ||
-      !out->destination.assign(destination) || !out->sender.assign(sender) || !out->signature.assign(signature) || !out->body.append(body.view()))
+      !out->destination.assign(destination) || !out->sender.assign(sender) || !out->signature.assign(signature) || !out->body.append(body.view())) [[unlikely]]
     return false;
   for (const FdRef& fd : fds.view())
-    if (!out->fds.push_back(fd)) return false;
+    if (!out->fds.push_back(fd)) [[unlikely]] return false;
   return true;
 }
 
@@ -61,16 +61,16 @@ int64_t framed_size(ConstByteView prefix) {
   if (!endian_of(prefix[0], &big_endian) || prefix[3] != 1) return -1;
   const uint64_t body = read32(prefix, 4, big_endian);
   const uint64_t fields = read32(prefix, 12, big_endian);
-  if (fields > kMaxArrayBytes) return -1;
+  if (fields > kMaxArrayBytes) [[unlikely]] return -1;
   uint64_t header = 16 + fields;
   header += (8 - header % 8) % 8;
-  if (body > kMaxMessageBytes || header + body > kMaxMessageBytes) return -1;
+  if (body > kMaxMessageBytes || header + body > kMaxMessageBytes) [[unlikely]] return -1;
   return int64_t(header + body);
 }
 
 DecodeStatus decode(ConstByteView bytes, Message* m) {
   const int64_t size = framed_size(bytes);
-  if (size <= 0 || uint64_t(size) != bytes.size()) return DecodeStatus::Invalid;
+  if (size <= 0 || uint64_t(size) != bytes.size()) [[unlikely]] return DecodeStatus::Invalid;
   bool big_endian = false;
   endian_of(bytes[0], &big_endian);
   Reader r(bytes, big_endian);
@@ -83,25 +83,25 @@ DecodeStatus decode(ConstByteView bytes, Message* m) {
   r.u32(&body_length);
   r.u32(&m->serial);
   m->big_endian = big_endian;
-  if (m->type < kMethodCall || m->type > kSignal || m->serial == 0) return DecodeStatus::Invalid;
+  if (m->type < kMethodCall || m->type > kSignal || m->serial == 0) [[unlikely]] return DecodeStatus::Invalid;
   m->path.clear(); m->interface.clear(); m->member.clear(); m->error_name.clear(); m->destination.clear(); m->sender.clear(); m->signature.clear();
   m->has_reply_serial = false;
   m->reply_serial = 0;
   m->unix_fds = 0;
   m->fds.clear();
   uint64_t fields_end = 0;
-  if (!r.begin_array(8, &fields_end)) return DecodeStatus::Invalid;
+  if (!r.begin_array(8, &fields_end)) [[unlikely]] return DecodeStatus::Invalid;
   uint32_t seen = 0;
   while (r.position() < fields_end) {
     uint8_t code = 0;
     StringView type;
-    if (!r.align(8) || !r.u8(&code) || !r.signature(&type)) return DecodeStatus::Invalid;
-    if (code == 0) return DecodeStatus::Invalid;
+    if (!r.align(8) || !r.u8(&code) || !r.signature(&type)) [[unlikely]] return DecodeStatus::Invalid;
+    if (code == 0) [[unlikely]] return DecodeStatus::Invalid;
     if (code > kFieldUnixFds) {      // (one the specification does not name: checked and dropped)
-      if (!read_value(r, type, UINT32_MAX)) return DecodeStatus::Invalid;
+      if (!read_value(r, type, UINT32_MAX)) [[unlikely]] return DecodeStatus::Invalid;
       continue;
     }
-    if (seen & (1u << code)) return DecodeStatus::Invalid;
+    if (seen & (1u << code)) [[unlikely]] return DecodeStatus::Invalid;
     seen |= 1u << code;
     StringView text;
     bool ok = true;
@@ -116,25 +116,25 @@ DecodeStatus decode(ConstByteView bytes, Message* m) {
       case kFieldReplySerial: ok = type == "u" && r.u32(&m->reply_serial) && m->reply_serial != 0; m->has_reply_serial = true; break;
       case kFieldUnixFds: ok = type == "u" && r.u32(&m->unix_fds); break;
     }
-    if (!ok) return DecodeStatus::Invalid;
+    if (!ok) [[unlikely]] return DecodeStatus::Invalid;
   }
-  if (r.position() != fields_end || !r.align(8) || r.failed()) return DecodeStatus::Invalid;
-  if (bytes.size() - r.position() != body_length) return DecodeStatus::Invalid;
+  if (r.position() != fields_end || !r.align(8) || r.failed()) [[unlikely]] return DecodeStatus::Invalid;
+  if (bytes.size() - r.position() != body_length) [[unlikely]] return DecodeStatus::Invalid;
   switch (m->type) {
-    case kMethodCall: if (!(seen & (1u << kFieldPath)) || !(seen & (1u << kFieldMember))) return DecodeStatus::Invalid; break;
-    case kMethodReturn: if (!m->has_reply_serial) return DecodeStatus::Invalid; break;
-    case kError: if (!m->has_reply_serial || m->error_name.empty()) return DecodeStatus::Invalid; break;
-    case kSignal: if (!(seen & (1u << kFieldPath)) || m->interface.empty() || m->member.empty()) return DecodeStatus::Invalid; break;
+    case kMethodCall: if (!(seen & (1u << kFieldPath)) || !(seen & (1u << kFieldMember))) [[unlikely]] return DecodeStatus::Invalid; break;
+    case kMethodReturn: if (!m->has_reply_serial) [[unlikely]] return DecodeStatus::Invalid; break;
+    case kError: if (!m->has_reply_serial || m->error_name.empty()) [[unlikely]] return DecodeStatus::Invalid; break;
+    case kSignal: if (!(seen & (1u << kFieldPath)) || m->interface.empty() || m->member.empty()) [[unlikely]] return DecodeStatus::Invalid; break;
   }
   const ConstByteView body = bytes.subview(r.position(), body_length);
-  if (!validate_body(body, m->signature.view(), big_endian, m->unix_fds)) return DecodeStatus::Invalid;
+  if (!validate_body(body, m->signature.view(), big_endian, m->unix_fds)) [[unlikely]] return DecodeStatus::Invalid;
   m->body.clear();
-  if (!m->body.append(body)) return DecodeStatus::NoMemory;
+  if (!m->body.append(body)) [[unlikely]] return DecodeStatus::NoMemory;
   return DecodeStatus::Ok;
 }
 
 bool encode(const Message& m, ByteBuffer* out) {
-  if (m.body.size() > kMaxMessageBytes) return false;
+  if (m.body.size() > kMaxMessageBytes) [[unlikely]] return false;
   const uint64_t start = out->size();
   Writer w(*out, m.big_endian);
   w.u8(m.big_endian ? 'B' : 'l');
@@ -170,7 +170,7 @@ bool encode(const Message& m, ByteBuffer* out) {
   w.end_array(fields);
   w.pad(8);
   w.raw(m.body.view());
-  if (!w.ok() || out->size() - start > kMaxMessageBytes) {
+  if (!w.ok() || out->size() - start > kMaxMessageBytes) [[unlikely]] {
     out->truncate(start);
     return false;
   }
@@ -203,7 +203,7 @@ bool make_error(const Message& call, StringView error_name, StringView text, Mes
   reset(out, kError);
   out->has_reply_serial = true;
   out->reply_serial = call.serial;
-  if (!out->destination.assign(call.sender.view()) || !out->error_name.assign(error_name) || !out->signature.assign("s")) return false;
+  if (!out->destination.assign(call.sender.view()) || !out->error_name.assign(error_name) || !out->signature.assign("s")) [[unlikely]] return false;
   Writer w(out->body);
   w.string(text);
   return w.ok();

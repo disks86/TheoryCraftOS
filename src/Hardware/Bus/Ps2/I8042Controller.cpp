@@ -100,10 +100,10 @@ bool I8042Controller::read_data_blocking(uint8_t* out, bool from_mouse) {
 
 bool I8042Controller::send(uint8_t byte, bool to_mouse) {
   for (int attempt = 0; attempt < 3; ++attempt) {
-    if (to_mouse && !write_command(kCommandWriteMouse)) return false;
-    if (!write_data(byte)) return false;
+    if (to_mouse && !write_command(kCommandWriteMouse)) [[unlikely]] return false;
+    if (!write_data(byte)) [[unlikely]] return false;
     uint8_t reply;
-    if (!read_data_blocking(&reply, to_mouse)) return false;
+    if (!read_data_blocking(&reply, to_mouse)) [[unlikely]] return false;
     if (reply == kAck) return true;
     if (reply != kResend) return false;
   }
@@ -127,14 +127,14 @@ bool I8042Controller::initialize() {
   write_command(kCommandDisableMouse);
   for (uint32_t i = 0; i < 16 && (status_command_.read8() & kStatusOutputFull); ++i) data_.read8();
 
-  if (!write_command(kCommandReadConfig)) return false;
+  if (!write_command(kCommandReadConfig)) [[unlikely]] return false;
   uint8_t config = 0;
   for (uint32_t i = 0; i < kSpins && !(status_command_.read8() & kStatusOutputFull); ++i) {}
   if (!(status_command_.read8() & kStatusOutputFull)) return false;
   config = data_.read8();
   config &= ~(kConfigIrqKeyboard | kConfigIrqMouse | kConfigKeyboardClockOff | kConfigMouseClockOff);
   config |= kConfigTranslate;
-  if (!write_command(kCommandWriteConfig) || !write_data(config)) return false;
+  if (!write_command(kCommandWriteConfig) || !write_data(config)) [[unlikely]] return false;
 
   write_command(kCommandEnableKeyboard);
   write_command(kCommandEnableMouse);

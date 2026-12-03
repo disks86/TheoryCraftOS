@@ -157,7 +157,7 @@ bool SystemVideoCodecs::intel_hardware_setup(const PciDeviceInfo& d, IntelHardwa
   const uint64_t base = pci_.memory_bar(d.address, 0);
   intel_gt::GgttGeometry geometry;
   if (base == 0 || !(fixed_ggtt ? intel_gt::ggtt_geometry_xehp(kBarSize, &geometry) : intel_gt::ggtt_geometry(static_cast<uint16_t>(pci_.read32(d.address, kGmchControl)), kBarSize, &geometry))) return false;
-  if (!mmio_->map_registers(base, kRegisters, &out->registers) || !mmio_->map_registers(base + geometry.table_offset, geometry.table_bytes, &out->ggtt_table)) return false;
+  if (!mmio_->map_registers(base, kRegisters, &out->registers) || !mmio_->map_registers(base + geometry.table_offset, geometry.table_bytes, &out->ggtt_table)) [[unlikely]] return false;
   return intel_gt::find_unused_ggtt_range(out->ggtt_table, intel_gt::VcsDriver::kGgttPagesNeeded, kGuardPages, &out->first_page);
 }
 
@@ -211,7 +211,7 @@ void SystemVideoCodecs::add_intel(const PciDeviceInfo& d) {
 
 bool SystemVideoCodecs::add_device(UniquePointer<IVideoCodecDevice> device) {
   if (!device) return false;
-  if (!device->initialize()) {
+  if (!device->initialize()) [[unlikely]] {
     device->shutdown();
     return false;
   }

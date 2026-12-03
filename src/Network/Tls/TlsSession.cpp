@@ -62,7 +62,7 @@ bool TlsSessionCache::store(const TlsTicket& ticket) {
   }
   if (tickets_.count() >= kMaxTickets) tickets_.remove_at(0);
   UniquePointer<TlsTicket> copy = UniquePointer<TlsTicket>::make(allocator_);
-  if (!copy) return false;
+  if (!copy) [[unlikely]] return false;
   copy->quic = ticket.quic;
   for (uint32_t i = 0; i < sizeof copy->server_name; ++i) copy->server_name[i] = ticket.server_name[i];
   copy->suite_id = ticket.suite_id;

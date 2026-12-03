@@ -22,7 +22,7 @@
 namespace hardware {
 
 bool amd_parse_firmware_header(ConstByteView image, AmdFirmwareHeader* out) {
-  if (image.size() < kAmdFirmwareHeaderBytes || image.size() > UINT32_MAX) return false;
+  if (image.size() < kAmdFirmwareHeaderBytes || image.size() > UINT32_MAX) [[unlikely]] return false;
   ByteReader in(image);
   AmdFirmwareHeader h;
   h.size_bytes = in.le32();
@@ -38,7 +38,7 @@ bool amd_parse_firmware_header(ConstByteView image, AmdFirmwareHeader* out) {
   if (!in.ok() || h.size_bytes != image.size()) return false;                    // the driver's own check
   if (h.header_size_bytes < kAmdFirmwareHeaderBytes || h.header_size_bytes > h.size_bytes) return false;
   if (h.ucode_size_bytes == 0 || h.ucode_array_offset_bytes < h.header_size_bytes) return false;   // the microcode does not overlap the header
-  if (h.ucode_array_offset_bytes > h.size_bytes || h.ucode_size_bytes > h.size_bytes - h.ucode_array_offset_bytes) return false;
+  if (h.ucode_array_offset_bytes > h.size_bytes || h.ucode_size_bytes > h.size_bytes - h.ucode_array_offset_bytes) [[unlikely]] return false;
   if (out) *out = h;
   return true;
 }
@@ -84,8 +84,8 @@ const char* amd_firmware_status_name(AmdFirmwareStatus status) {
 AmdFirmwareStatus AmdVcnFirmware::adopt(ConstByteView image) {
   clear();
   AmdFirmwareHeader header;
-  if (!amd_parse_firmware_header(image, &header)) return AmdFirmwareStatus::Invalid;
-  if (!image_.append(image)) return AmdFirmwareStatus::NoMemory;
+  if (!amd_parse_firmware_header(image, &header)) [[unlikely]] return AmdFirmwareStatus::Invalid;
+  if (!image_.append(image)) [[unlikely]] return AmdFirmwareStatus::NoMemory;
   header_ = header;
   loaded_ = true;
   return AmdFirmwareStatus::Ok;
@@ -99,23 +99,23 @@ AmdFirmwareStatus AmdVcnFirmware::load(filesystem::IFileSystem& file_system, con
   for (const char* c = file_name; *c; ++c)
     if (*c == '/' || *c == '\\') return AmdFirmwareStatus::NotFound;
   if (!path.append(ConstByteView(reinterpret_cast<const uint8_t*>(kFolder), StringView(kFolder).size())) ||
-      !path.append(ConstByteView(reinterpret_cast<const uint8_t*>(file_name), StringView(file_name).size())))
+      !path.append(ConstByteView(reinterpret_cast<const uint8_t*>(file_name), StringView(file_name).size()))) [[unlikely]]
     return AmdFirmwareStatus::NoMemory;
   UniquePointer<filesystem::IFile> file;
   const filesystem::Status opened = file_system.open_file(StringView(reinterpret_cast<const char*>(path.view().data()), path.size()), filesystem::OpenMode::Read, &file);
   if (opened == filesystem::Status::NotFound) return AmdFirmwareStatus::NotFound;
-  if (opened != filesystem::Status::Ok || !file) return AmdFirmwareStatus::ReadFailed;
+  if (opened != filesystem::Status::Ok || !file) [[unlikely]] return AmdFirmwareStatus::ReadFailed;
   const uint64_t size = file->size();
-  if (size > kMaxBytes) return AmdFirmwareStatus::TooLarge;
-  if (size < kAmdFirmwareHeaderBytes) return AmdFirmwareStatus::Invalid;
-  if (!image_.put_zeros(size)) return AmdFirmwareStatus::NoMemory;
+  if (size > kMaxBytes) [[unlikely]] return AmdFirmwareStatus::TooLarge;
+  if (size < kAmdFirmwareHeaderBytes) [[unlikely]] return AmdFirmwareStatus::Invalid;
+  if (!image_.put_zeros(size)) [[unlikely]] return AmdFirmwareStatus::NoMemory;
   uint64_t got = 0;
-  if (file->read(0, image_.writable_view(), &got) != filesystem::Status::Ok || got != size) {
+  if (file->read(0, image_.writable_view(), &got) != filesystem::Status::Ok || got != size) [[unlikely]] {
     image_.clear();
     return AmdFirmwareStatus::ReadFailed;
   }
   AmdFirmwareHeader header;
-  if (!amd_parse_firmware_header(image_.view(), &header)) {
+  if (!amd_parse_firmware_header(image_.view(), &header)) [[unlikely]] {
     image_.clear();
     return AmdFirmwareStatus::Invalid;
   }

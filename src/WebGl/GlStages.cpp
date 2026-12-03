@@ -34,7 +34,7 @@ int32_t slot_of(const shader::Module& m, const char* name) {
 
 // Copies a list of slots, both ends checked against their regions.
 bool copy_slots(ArrayView<uint32_t> dst, uint64_t to, ArrayView<const uint32_t> src, uint64_t from, uint32_t count) {
-  if (to > dst.size() || count > dst.size() - to || from > src.size() || count > src.size() - from) return false;
+  if (to > dst.size() || count > dst.size() - to || from > src.size() || count > src.size() - from) [[unlikely]] return false;
   for (uint32_t k = 0; k < count; ++k) dst[to + k] = src[from + k];
   return true;
 }
@@ -72,13 +72,13 @@ bool StagePipeline::prepare(StageRun& run) {
   }
   if (st.initial.count() != m.private_slots) {
     Machine& first = *st.machines[0];
-    if (!first.reset_privates()) return false;
+    if (!first.reset_privates()) [[unlikely]] return false;
     st.initial.clear();
-    if (!st.initial.reserve(m.private_slots)) return false;
+    if (!st.initial.reserve(m.private_slots)) [[unlikely]] return false;
     for (uint32_t i = 0; i < m.private_slots; ++i) st.initial.push_back(first.private_region()[i]);
   }
   run.snapshot.clear();
-  if (!run.snapshot.reserve(m.private_slots)) return false;
+  if (!run.snapshot.reserve(m.private_slots)) [[unlikely]] return false;
   for (uint32_t i = 0; i < m.private_slots; ++i) run.snapshot.push_back(0);
   run.invocation_slot = slot_of(m, "gl_InvocationID");
   run.primitive_slot = slot_of(m, &run == &gs_ ? "gl_PrimitiveIDIn" : "gl_PrimitiveID");
@@ -88,10 +88,10 @@ bool StagePipeline::prepare(StageRun& run) {
 }
 
 bool StagePipeline::begin() {
-  if (!prepare(gs_) || !prepare(tcs_) || !prepare(tes_)) return false;
+  if (!prepare(gs_) || !prepare(tcs_) || !prepare(tes_)) [[unlikely]] return false;
   if (gs_.stage && tf_.capturing()) {
     const uint64_t n = uint64_t{3} * tf_.record_slots();
-    if (!strip_tf_.reserve(n)) return false;
+    if (!strip_tf_.reserve(n)) [[unlikely]] return false;
     for (uint64_t i = 0; i < n; ++i) strip_tf_.push_back(0);
   }
   if (tes_.stage) {
@@ -134,7 +134,7 @@ bool StagePipeline::gather(const ExtraStage& stage, const uint32_t* privates, ui
   const ArrayView<const uint32_t> src(privates, stage.module->private_slots);
   ArrayView<uint32_t> dst(record, stage.record_slots);
   for (const StageCopy& r : stage.record)
-    if (!copy_slots(dst, r.dst, src, r.src, r.count)) return false;
+    if (!copy_slots(dst, r.dst, src, r.src, r.count)) [[unlikely]] return false;
   return true;
 }
 
@@ -321,7 +321,7 @@ bool StagePipeline::tessellate(ArrayView<const uint32_t* const> records, uint32_
   if (to_geometry ? !tes_records_.reserve(uint64_t{rs} * points.size()) : !tes_vertices_.reserve(points.size())) return false;
   const bool tf = !to_geometry && tf_.capturing();
   const uint32_t tfs = tf_.record_slots();
-  if (tf && !tes_tf_.reserve(uint64_t{tfs} * points.size())) return false;
+  if (tf && !tes_tf_.reserve(uint64_t{tfs} * points.size())) [[unlikely]] return false;
   Machine& tm = *te.machines[0];
   for (const graphics::Tessellator::Point& pt : points) {
     if (tes_.coord_slot >= 0 && static_cast<uint64_t>(tes_.coord_slot) + 2 < tsnap.size()) {

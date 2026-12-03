@@ -562,7 +562,7 @@ uint64_t swp_step(Call& call, Op& op) {
 uint64_t swp_op_begin(Call& call, const SwpArgs& args, uint32_t show_cmd, bool want_visible_result, bool defer_hdwp) {
   if (args.w && args.w->parent && args.w->parent == args.w->desktop->message_root && !defer_hdwp) return 1;      // (a message-only window is not moved, restacked or told: the call succeeds)
   Op* op = op_begin(call, swp_step);
-  if (!op) return call.fail(kErrorNotEnoughMemory);
+  if (!op) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   op->a[0] = args.w ? args.w->handle : 0;
   op->a[1] = args.after;
   op->a[2] = uint32_t(args.x) | uint64_t{uint32_t(args.y)} << 32;
@@ -579,18 +579,18 @@ namespace {
 uint64_t nt_set_window_pos(Call& call) {
   Window* w = window_arg(call, 0);
   if (!w) return 0;
-  if (!w->parent) return call.fail(kErrorAccessDenied);
-  if (w->destroy_stage == 2) return call.fail(kErrorInvalidParameter);
+  if (!w->parent) [[unlikely]] return call.fail(kErrorAccessDenied);
+  if (w->destroy_stage == 2) [[unlikely]] return call.fail(kErrorInvalidParameter);
   const uint32_t flags = call.arg32(6);
   if (flags & ~0x7FFFu & ~0u) {
-    if (flags & 0xFFFF8000u) return call.fail(kErrorInvalidParameter);
+    if (flags & 0xFFFF8000u) [[unlikely]] return call.fail(kErrorInvalidParameter);
   }
   uint32_t after = call.arg32(1);
   if (!(flags & wn::SWP_NOZORDER)) {
     if (after != kHwndTop && after != kHwndBottom && after != kHwndTopmost && after != kHwndNotopmost) {
       Window* a = find_window(after);
-      if (!a) return call.fail(kErrorInvalidWindowHandle);
-      if (a->parent != w->parent && a != w) return call.fail(kErrorInvalidParameter);
+      if (!a) [[unlikely]] return call.fail(kErrorInvalidWindowHandle);
+      if (a->parent != w->parent && a != w) [[unlikely]] return call.fail(kErrorInvalidParameter);
     }
   }
   SwpArgs args;
@@ -606,7 +606,7 @@ uint64_t nt_set_window_pos(Call& call) {
 uint64_t nt_move_window(Call& call) {
   Window* w = window_arg(call, 0);
   if (!w) return 0;
-  if (!w->parent) return call.fail(kErrorAccessDenied);
+  if (!w->parent) [[unlikely]] return call.fail(kErrorAccessDenied);
   SwpArgs args;
   args.w = w;
   const uint32_t k = caller_scale_for(call, w);
@@ -620,8 +620,8 @@ uint64_t nt_show_window(Call& call) {
   Window* w = window_arg(call, 0);
   if (!w) return 0;
   const uint32_t cmd = call.arg32(1);
-  if (cmd > wn::SW_FORCEMINIMIZE) return call.fail(kErrorInvalidShowwinCommand);
-  if (!w->parent) return call.fail(kErrorAccessDenied);
+  if (cmd > wn::SW_FORCEMINIMIZE) [[unlikely]] return call.fail(kErrorInvalidShowwinCommand);
+  if (!w->parent) [[unlikely]] return call.fail(kErrorAccessDenied);
   SwpArgs args;
   args.w = w;
   return swp_op_begin(call, args, cmd, true, false);
@@ -638,10 +638,10 @@ uint64_t nt_show_window_async(Call& call) {
 
 // HDWP NtUserBeginDeferWindowPos(INT count)
 uint64_t nt_begin_defer(Call& call) {
-  if (call.argi(0) < 0) return call.fail(kErrorInvalidParameter);
+  if (call.argi(0) < 0) [[unlikely]] return call.fail(kErrorInvalidParameter);
   State& s = S();
   DeferPos* d = s.defers.create(s.alloc);
-  if (!d) return call.fail(kErrorNotEnoughMemory);
+  if (!d) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   d->thread = thread_of(call);
   return d->handle;
 }
@@ -650,11 +650,11 @@ uint64_t nt_begin_defer(Call& call) {
 uint64_t nt_defer_window_pos(Call& call) {
   State& s = S();
   DeferPos* d = s.defers.find(call.arg32(0));
-  if (!d) return call.fail(kErrorInvalidDwpHandle);
+  if (!d) [[unlikely]] return call.fail(kErrorInvalidDwpHandle);
   Window* w = window_arg(call, 1);
   if (!w) { s.defers.destroy(d); return 0; }
   const uint32_t flags = call.arg32(7);
-  if (flags & 0xFFFF8000u) { s.defers.destroy(d); return call.fail(kErrorInvalidParameter); }
+  if (flags & 0xFFFF8000u) [[unlikely]] { s.defers.destroy(d); return call.fail(kErrorInvalidParameter); }
   // a second entry for the same window replaces the first
   DeferPos::Item item;
   item.hwnd = w->handle;
@@ -663,7 +663,7 @@ uint64_t nt_defer_window_pos(Call& call) {
   item.x = dpi_up(call.argi(3), k); item.y = dpi_up(call.argi(4), k); item.cx = dpi_up(call.argi(5), k); item.cy = dpi_up(call.argi(6), k);
   item.flags = flags;
   for (DeferPos::Item& existing : d->items) if (existing.hwnd == item.hwnd) { existing = item; return d->handle; }
-  if (!d->items.push_back(item)) return call.fail(kErrorNotEnoughMemory);
+  if (!d->items.push_back(item)) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   return d->handle;
 }
 
@@ -671,10 +671,10 @@ uint64_t nt_defer_window_pos(Call& call) {
 uint64_t nt_end_defer(Call& call) {
   State& s = S();
   DeferPos* d = s.defers.find(call.arg32(0));
-  if (!d) return call.fail(kErrorInvalidDwpHandle);
+  if (!d) [[unlikely]] return call.fail(kErrorInvalidDwpHandle);
   if (d->items.count() == 0) { s.defers.destroy(d); return 1; }
   Op* op = op_begin(call, swp_step);
-  if (!op) return call.fail(kErrorNotEnoughMemory);
+  if (!op) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   op->a[8] = 1;
   op->a[9] = 0;
   op->a[10] = d->handle;
@@ -689,7 +689,7 @@ uint64_t nt_get_window_placement(Call& call) {
   Window* w = window_arg(call, 0);
   if (!w) return 0;
   uint32_t length = 0;
-  if (!call.read_u32(call.arg(1), &length) || length != 44) return call.fail(kErrorInvalidParameter);
+  if (!call.read_u32(call.arg(1), &length) || length != 44) [[unlikely]] return call.fail(kErrorInvalidParameter);
   const uint32_t k = caller_scale_for(call, w);
   uint8_t raw[44] = {};
   put32(raw, 0, 44);
@@ -708,10 +708,10 @@ uint64_t nt_set_window_placement(Call& call) {
   Window* w = window_arg(call, 0);
   if (!w) return 0;
   uint8_t raw[44];
-  if (!call.read(call.arg(1), ByteView(raw, 44)) || get32(raw, 0) != 44) return call.fail(kErrorInvalidParameter);
+  if (!call.read(call.arg(1), ByteView(raw, 44)) || get32(raw, 0) != 44) [[unlikely]] return call.fail(kErrorInvalidParameter);
   const uint32_t flags = get32(raw, 4), cmd = get32(raw, 8);
-  if (cmd > wn::SW_FORCEMINIMIZE) return call.fail(kErrorInvalidShowwinCommand);
-  if (!w->parent) return call.fail(kErrorAccessDenied);
+  if (cmd > wn::SW_FORCEMINIMIZE) [[unlikely]] return call.fail(kErrorInvalidShowwinCommand);
+  if (!w->parent) [[unlikely]] return call.fail(kErrorAccessDenied);
   const uint32_t k = caller_scale_for(call, w);
   if (flags & 1) { w->placement.min_x = dpi_up(int32_t(get32(raw, 12)), k); w->placement.min_y = dpi_up(int32_t(get32(raw, 16)), k); }
   w->placement.max_x = dpi_up(int32_t(get32(raw, 20)), k);
@@ -738,8 +738,8 @@ uint64_t nt_get_internal_window_pos(Call& call) {
   if (!w) return 0;
   const uint32_t k = caller_scale_for(call, w);
   const Rect r = dpi_down((w->placement.has_normal) ? w->placement.normal : w->bounds, k);
-  if (call.arg(1) != 0 && !write_rect(call, call.arg(1), r)) return call.fail(kErrorInvalidParameter);
-  if (call.arg(2) != 0 && !write_point(call, call.arg(2), Point{dpi_down(w->placement.min_x, k), dpi_down(w->placement.min_y, k)})) return call.fail(kErrorInvalidParameter);
+  if (call.arg(1) != 0 && !write_rect(call, call.arg(1), r)) [[unlikely]] return call.fail(kErrorInvalidParameter);
+  if (call.arg(2) != 0 && !write_point(call, call.arg(2), Point{dpi_down(w->placement.min_x, k), dpi_down(w->placement.min_y, k)})) [[unlikely]] return call.fail(kErrorInvalidParameter);
   return (w->style & wn::WS_MINIMIZE) ? wn::SW_SHOWMINIMIZED : (w->style & wn::WS_MAXIMIZE) ? wn::SW_SHOWMAXIMIZED : wn::SW_SHOWNORMAL;
 }
 
@@ -791,7 +791,7 @@ uint64_t nt_set_window_rgn(Call& call) {
   Window* w = window_arg(call, 0);
   if (!w) return 0;
   const uint32_t rgn = call.arg32(1);
-  if (rgn != 0 && !gdi::is_region(rgn)) return call.fail(kErrorInvalidHandle);
+  if (rgn != 0 && !gdi::is_region(rgn)) [[unlikely]] return call.fail(kErrorInvalidHandle);
   w->region = rgn;
   if (call.arg_bool(2) && (w->style & wn::WS_VISIBLE)) {
     invalidate_screen_rect(window_rect_screen(w), nullptr);

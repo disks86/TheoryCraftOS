@@ -57,7 +57,7 @@ bool AviWriter::add_chunk(const char* id, ConstByteView data, uint32_t flags) {
   if (!begun_ || data.size() > 0x7FFFFFF0u) return false;
   const uint32_t offset = static_cast<uint32_t>(movi_.size()) + 4;  // from the "movi" tag
   if (!movi_.put_tag(id) || !movi_.put32(static_cast<uint32_t>(data.size())) || !movi_.append(data) || ((data.size() & 1) && !movi_.put8(0))) return false;
-  if (!index_.push_back({fourcc(id), flags, offset, static_cast<uint32_t>(data.size())})) return false;
+  if (!index_.push_back({fourcc(id), flags, offset, static_cast<uint32_t>(data.size())})) [[unlikely]] return false;
   if (data.size() > largest_chunk_) largest_chunk_ = static_cast<uint32_t>(data.size());
   return true;
 }

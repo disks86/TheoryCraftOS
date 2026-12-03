@@ -84,7 +84,7 @@ inline bool valid_path(StringView path) {
 // With `exit` null, links never leave the tree. With it, a walk that leaves ends with Ok, *exit set and *out unchanged; *exit stays empty otherwise.
 // *exit = head + rest, without trailing slashes.
 inline Status set_exit(String* exit, StringView head, StringView rest) {
-  if (!exit->assign(head) || !exit->append(rest)) return Status::OutOfMemory;
+  if (!exit->assign(head) || !exit->append(rest)) [[unlikely]] return Status::OutOfMemory;
   while (exit->size() > 1 && (*exit)[exit->size() - 1] == '/') exit->truncate(exit->size() - 1);
   return Status::Ok;
 }
@@ -92,11 +92,11 @@ inline Status set_exit(String* exit, StringView head, StringView rest) {
 template <class Node, class Ops>
 Status walk_path(allocators::IAllocator& allocator, StringView path, bool follow_last, const Node& root, Ops& ops, Node* out, String* exit = nullptr) {
   if (exit) exit->clear();
-  if (!link_walk::valid_path(path)) return Status::InvalidPath;
+  if (!link_walk::valid_path(path)) [[unlikely]] return Status::InvalidPath;
   List<Node> stack(allocator);
-  if (!stack.push_back(root)) return Status::OutOfMemory;
+  if (!stack.push_back(root)) [[unlikely]] return Status::OutOfMemory;
   String pending(allocator), spliced(allocator), target(allocator);
-  if (!pending.assign(path)) return Status::OutOfMemory;
+  if (!pending.assign(path)) [[unlikely]] return Status::OutOfMemory;
   uint32_t hops = 0;
   for (uint64_t pos = 0;;) {
     const StringView part = link_walk::next_component(pending.view(), &pos);
@@ -110,9 +110,9 @@ Status walk_path(allocators::IAllocator& allocator, StringView path, bool follow
       }
       continue;
     }
-    if (part.size() > kMaxNameLength) return Status::InvalidPath;
+    if (part.size() > kMaxNameLength) [[unlikely]] return Status::InvalidPath;
     const Node& current = stack.view().back();
-    if (!ops.is_directory(current)) return Status::NotADirectory;
+    if (!ops.is_directory(current)) [[unlikely]] return Status::NotADirectory;
     Node child;
     if (const Status s = ops.lookup(current, part, &child); s != Status::Ok) return s;
     const bool more = link_walk::more_components(pending.view(), pos);
@@ -124,13 +124,13 @@ Status walk_path(allocators::IAllocator& allocator, StringView path, bool follow
         if (exit) return set_exit(exit, target.view(), pending.view().substr(pos));
         while (stack.count() > 1) stack.remove_at(stack.count() - 1);
       }
-      if (!spliced.assign(target.view()) || !spliced.push_back('/') || !spliced.append(pending.view().substr(pos))) return Status::OutOfMemory;
+      if (!spliced.assign(target.view()) || !spliced.push_back('/') || !spliced.append(pending.view().substr(pos))) [[unlikely]] return Status::OutOfMemory;
       pending = util::move(spliced);
       spliced = String(allocator);
       pos = 0;
       continue;
     }
-    if (!stack.push_back(child)) return Status::OutOfMemory;
+    if (!stack.push_back(child)) [[unlikely]] return Status::OutOfMemory;
   }
   *out = stack.view().back();
   return Status::Ok;

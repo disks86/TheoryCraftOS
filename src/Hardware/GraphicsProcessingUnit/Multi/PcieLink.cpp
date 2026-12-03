@@ -201,7 +201,7 @@ bool pcie_aspm_apply(const IPciBus& pci, PciAddress bridge, ArrayView<const PciD
   PcieLinkCapabilities up;
   if (!pcie_link_capabilities(pci, bridge, &up)) return false;
   uint16_t caps[kMaxDeviceFunctions] = {};
-  if (functions.size() > kMaxDeviceFunctions) return false;
+  if (functions.size() > kMaxDeviceFunctions) [[unlikely]] return false;
   for (uint64_t i = 0; i < functions.size(); ++i) {
     PcieLinkCapabilities d;
     if (!pcie_link_capabilities(pci, functions[i].address, &d)) return false;

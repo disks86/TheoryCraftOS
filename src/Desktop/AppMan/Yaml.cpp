@@ -76,7 +76,7 @@ class Parser {
       line.blank = line.text.empty() || line.text[0] == '#';
       // (a document start, a document end and directives are skipped: there is one document)
       if (line.indent == 0 && (line.text.equals("---") || line.text.equals("...") || line.text.starts_with('%'))) line.blank = true, line.text = StringView();
-      if (!lines_.push_back(line)) return false;
+      if (!lines_.push_back(line)) [[unlikely]] return false;
     }
     skip_blank();
     if (at_ >= lines_.count()) {      // an empty document: an empty mapping
@@ -152,7 +152,7 @@ class Parser {
         ++at_;
         if (!scalar(rest, indent, &item->value)) return false;
       }
-      if (!node->children.push_back(util::move(item))) return false;
+      if (!node->children.push_back(util::move(item))) [[unlikely]] return false;
     }
     // (a line indented further than the items that belongs to none of them is not YAML)
     return at_ >= lines_.count() || lines_[at_].indent <= indent;
@@ -173,7 +173,7 @@ class Parser {
       if (!entry) return false;
       StringView key = text.first(colon);
       if (key.size() >= 2 && (key[0] == '"' || key[0] == '\'')) key = key.substr(1, key.size() - 2);
-      if (!entry->key.assign(key)) return false;
+      if (!entry->key.assign(key)) [[unlikely]] return false;
       StringView rest = text.substr(colon + 1);
       while (!rest.empty() && is_space(rest[0])) rest = rest.substr(1);
       ++at_;
@@ -186,7 +186,7 @@ class Parser {
       } else if (!scalar(rest, indent, &entry->value)) {
         return false;
       }
-      if (!node->children.push_back(util::move(entry))) return false;
+      if (!node->children.push_back(util::move(entry))) [[unlikely]] return false;
     }
     return at_ >= lines_.count() || lines_[at_].indent <= indent;
   }
@@ -198,20 +198,20 @@ class Parser {
     if (first[0] == '|' || first[0] == '>') return block_scalar(first[0] == '>', parent, out);
     if (first[0] == '"' || first[0] == '\'') return quoted(first, parent, out);
     // Plain: the lines are joined by single spaces.
-    if (!out->assign(trim_right(first.first(comment_start(first))))) return false;
+    if (!out->assign(trim_right(first.first(comment_start(first))))) [[unlikely]] return false;
     while (at_ < lines_.count() && (lines_[at_].blank ? lines_[at_].text.empty() : lines_[at_].indent > parent)) {
       const Line& line = lines_[at_];
       if (line.blank) {      // an empty line inside: a line break - if the scalar goes on after it
         uint64_t next = at_;
         while (next < lines_.count() && lines_[next].blank) ++next;
         if (next >= lines_.count() || lines_[next].indent <= parent) break;
-        if (!out->push_back('\n')) return false;
+        if (!out->push_back('\n')) [[unlikely]] return false;
         at_ = next;
         continue;
       }
       const StringView piece = trim_right(line.text.first(comment_start(line.text)));
-      if (!out->empty() && !out->view().ends_with('\n') && !out->push_back(' ')) return false;
-      if (!out->append(piece)) return false;
+      if (!out->empty() && !out->view().ends_with('\n') && !out->push_back(' ')) [[unlikely]] return false;
+      if (!out->append(piece)) [[unlikely]] return false;
       ++at_;
     }
     return true;
@@ -229,7 +229,7 @@ class Parser {
         const char c = text[i];
         if (c == quote) {
           if (quote == '\'' && i + 1 < text.size() && text[i + 1] == '\'') {      // '' is a quote
-            if (!out->push_back('\'')) return false;
+            if (!out->push_back('\'')) [[unlikely]] return false;
             i += 2;
             continue;
           }
@@ -246,16 +246,16 @@ class Parser {
           i += 2;
           uint32_t digits = 0;
           switch (e) {
-            case 'n': if (!out->push_back('\n')) return false; break;
-            case 't': if (!out->push_back('\t')) return false; break;
-            case 'r': if (!out->push_back('\r')) return false; break;
-            case '0': if (!out->push_back(' ')) return false; break;      // (a NUL would end the text for every reader after this one)
+            case 'n': if (!out->push_back('\n')) [[unlikely]] return false; break;
+            case 't': if (!out->push_back('\t')) [[unlikely]] return false; break;
+            case 'r': if (!out->push_back('\r')) [[unlikely]] return false; break;
+            case '0': if (!out->push_back(' ')) [[unlikely]] return false; break;      // (a NUL would end the text for every reader after this one)
             case 'a': case 'b': case 'v': case 'f': case 'e': break;      // (control characters: dropped)
-            case ' ': case '"': case '/': case '\\': if (!out->push_back(e)) return false; break;
-            case 'N': if (!append_code_point(out, 0x85)) return false; break;
-            case '_': if (!append_code_point(out, 0xA0)) return false; break;
-            case 'L': if (!append_code_point(out, 0x2028)) return false; break;
-            case 'P': if (!append_code_point(out, 0x2029)) return false; break;
+            case ' ': case '"': case '/': case '\\': if (!out->push_back(e)) [[unlikely]] return false; break;
+            case 'N': if (!append_code_point(out, 0x85)) [[unlikely]] return false; break;
+            case '_': if (!append_code_point(out, 0xA0)) [[unlikely]] return false; break;
+            case 'L': if (!append_code_point(out, 0x2028)) [[unlikely]] return false; break;
+            case 'P': if (!append_code_point(out, 0x2029)) [[unlikely]] return false; break;
             case 'x': digits = 2; break;
             case 'u': digits = 4; break;
             case 'U': digits = 8; break;
@@ -270,11 +270,11 @@ class Parser {
               cp = (cp << 4) | static_cast<uint32_t>(d);
             }
             i += digits;
-            if (!append_code_point(out, cp < 0x20 && cp != '\n' && cp != '\t' ? ' ' : cp)) return false;
+            if (!append_code_point(out, cp < 0x20 && cp != '\n' && cp != '\t' ? ' ' : cp)) [[unlikely]] return false;
           }
           continue;
         }
-        if (!out->push_back(c)) return false;
+        if (!out->push_back(c)) [[unlikely]] return false;
         ++i;
       }
       pending_space = true;
@@ -286,8 +286,8 @@ class Parser {
       // (a "comment" line inside quotes is text, which Line::blank does not know: its text is still there)
       if (breaks) {
         for (uint32_t k = 0; k < breaks; ++k)
-          if (!out->push_back('\n')) return false;
-      } else if (pending_space && !out->push_back(' ')) {
+          if (!out->push_back('\n')) [[unlikely]] return false;
+      } else if (pending_space && !out->push_back(' ')) [[unlikely]] {
         return false;
       }
       text = lines_[at_].text;
@@ -306,14 +306,14 @@ class Parser {
       if (!empty && indent == 0) indent = line.indent;
       if (!empty && line.indent < indent) break;
       if (empty) {
-        if (!first && !out->push_back('\n')) return false;
+        if (!first && !out->push_back('\n')) [[unlikely]] return false;
         after_break = true;
       } else {
-        if (!first && !after_break && !out->push_back(folded ? ' ' : '\n')) return false;
-        if (!first && after_break && !folded && !out->push_back('\n')) return false;
+        if (!first && !after_break && !out->push_back(folded ? ' ' : '\n')) [[unlikely]] return false;
+        if (!first && after_break && !folded && !out->push_back('\n')) [[unlikely]] return false;
         for (uint32_t k = indent; k < line.indent; ++k)
-          if (!out->push_back(' ')) return false;
-        if (!out->append(line.text)) return false;
+          if (!out->push_back(' ')) [[unlikely]] return false;
+        if (!out->append(line.text)) [[unlikely]] return false;
         after_break = false;
       }
       first = false;

@@ -207,7 +207,7 @@ bool DtlsTransport::send_record(uint8_t type, ConstByteView payload, bool flight
   const uint8_t slot = epoch > 1 ? 1 : static_cast<uint8_t>(epoch);
   const uint64_t sequence = write_seq_[slot]++;
   UniquePointer<ByteBuffer> rec = UniquePointer<ByteBuffer>::make(allocator_, allocator_);
-  if (!rec) return false;
+  if (!rec) [[unlikely]] return false;
   ByteBuffer& r = *rec;
   uint8_t seq6[8];
   store_be16(ByteView(seq6, 8), 0, epoch);
@@ -216,7 +216,7 @@ bool DtlsTransport::send_record(uint8_t type, ConstByteView payload, bool flight
   const uint64_t body_len = encrypt ? 8 + payload.size() + 16 : payload.size();
   if (body_len > 1300 || !r.put8(type) || !put_be16(&r, kVersion) || !r.append(ConstByteView(seq6, 8)) || !put_be16(&r, static_cast<uint32_t>(body_len))) return false;
   if (!encrypt) {
-    if (!r.append(payload)) return false;
+    if (!r.append(payload)) [[unlikely]] return false;
   } else {
     uint8_t nonce[12], aad[13], tag[16];
     for (int i = 0; i < 4; ++i) nonce[i] = write_keys_.iv[i];
@@ -225,9 +225,9 @@ bool DtlsTransport::send_record(uint8_t type, ConstByteView payload, bool flight
     aad[8] = type;
     store_be16(ByteView(aad, 13), 9, kVersion);
     store_be16(ByteView(aad, 13), 11, static_cast<uint32_t>(payload.size()));
-    if (!r.append(ConstByteView(seq6, 8))) return false;
+    if (!r.append(ConstByteView(seq6, 8))) [[unlikely]] return false;
     const uint64_t start = r.size();
-    if (!r.append(payload) || !r.put_zeros(16)) return false;
+    if (!r.append(payload) || !r.put_zeros(16)) [[unlikely]] return false;
     write_keys_.gcm.seal(nonce, ConstByteView(aad, 13), r.writable_view().subview(start, payload.size()), tag);
     r.writable_view().subview(start + payload.size(), 16).copy_from(ConstByteView(tag, 16));
   }
@@ -339,15 +339,15 @@ void DtlsTransport::hello_extensions(ByteBuffer* out, bool server) {
 bool DtlsTransport::parse_hello_extensions(ConstByteView ext, bool server) {
   uint64_t at = 0;
   while (at < ext.size()) {
-    if (ext.size() - at < 4) return false;
+    if (ext.size() - at < 4) [[unlikely]] return false;
     const uint16_t type = load_be16(ext, at);
     const uint64_t len = load_be16(ext, at + 2);
-    if (len > ext.size() - at - 4) return false;
+    if (len > ext.size() - at - 4) [[unlikely]] return false;
     const ConstByteView body = ext.subview(at + 4, len);
     if (type == 23) {
       peer_ems_ = true;
     } else if (type == 14) {   // use_srtp: profiles<2..>, mki<0..255>
-      if (body.size() < 3) return false;
+      if (body.size() < 3) [[unlikely]] return false;
       const uint64_t list = load_be16(body, 0);
       if (list + 3 > body.size() || (list & 1)) return false;
       if (server) {   // we are the server: our preference among the client's offers
@@ -436,9 +436,9 @@ bool DtlsTransport::take_certificate(ConstByteView body, bool*) {
   const ConstByteView der = body.subview(6, len);
   uint8_t digest[32];
   crypto::hash(HashKind::Sha256, der, digest);
-  if (!has_expected_ || !crypto::equal_constant_time(digest, expected_fp_, 32)) return fail("the certificate does not match the fingerprint", 42);
+  if (!has_expected_ || !crypto::equal_constant_time(digest, expected_fp_, 32)) [[unlikely]] return fail("the certificate does not match the fingerprint", 42);
   Certificate cert;
-  if (parse_certificate(der, &cert) != CertStatus::Ok || cert.key_type != KeyType::EcP256 || cert.ec_point.size() != 65) return fail("unsupported certificate", 43);
+  if (parse_certificate(der, &cert) != CertStatus::Ok || cert.key_type != KeyType::EcP256 || cert.ec_point.size() != 65) [[unlikely]] return fail("unsupported certificate", 43);
   for (int i = 0; i < 65; ++i) peer_public_[i] = cert.ec_point[i];
   have_peer_key_ = true;
   return true;
@@ -470,17 +470,17 @@ bool DtlsTransport::send_client_flight() {
   }
   uint8_t shared[32];
   if (!crypto::ec_generate_private(EcCurve::P256, random_, ephemeral_private_) || !crypto::ec_public_key(EcCurve::P256, ephemeral_private_, own_point_) ||
-      !crypto::ec_ecdh(EcCurve::P256, ephemeral_private_, ConstByteView(peer_point_, 65), shared))
+      !crypto::ec_ecdh(EcCurve::P256, ephemeral_private_, ConstByteView(peer_point_, 65), shared)) [[unlikely]]
     return fail("key agreement failed", 40);
   ByteBuffer cke(allocator_);
   cke.put8(65);
   cke.append(ConstByteView(own_point_, 65));
-  if (!send_handshake(kClientKeyExchange, cke.view()) || !derive_keys(ConstByteView(shared, 32))) return fail("key derivation failed", 80);
+  if (!send_handshake(kClientKeyExchange, cke.view()) || !derive_keys(ConstByteView(shared, 32))) [[unlikely]] return fail("key derivation failed", 80);
   if (cert_requested_) {
     uint8_t h[32];
     ByteBuffer der(allocator_), m(allocator_);
     transcript_hash(h);
-    if (!sign(h, &der)) return fail("signing failed", 80);
+    if (!sign(h, &der)) [[unlikely]] return fail("signing failed", 80);
     put_be16(&m, kSchemeEcdsaSha256);
     put_be16(&m, static_cast<uint32_t>(der.size()));
     m.append(der.view());
@@ -516,7 +516,7 @@ bool DtlsTransport::send_server_flight() {
     if (!send_handshake(kCertificate, m.view())) return false;
   }
   {
-    if (!crypto::ec_generate_private(EcCurve::P256, random_, ephemeral_private_) || !crypto::ec_public_key(EcCurve::P256, ephemeral_private_, own_point_)) return fail("key generation failed", 80);
+    if (!crypto::ec_generate_private(EcCurve::P256, random_, ephemeral_private_) || !crypto::ec_public_key(EcCurve::P256, ephemeral_private_, own_point_)) [[unlikely]] return fail("key generation failed", 80);
     ByteBuffer params(allocator_), signed_data(allocator_), der(allocator_), m(allocator_);
     params.put8(3);
     put_be16(&params, kCurveP256);
@@ -527,7 +527,7 @@ bool DtlsTransport::send_server_flight() {
     signed_data.append(params.view());
     uint8_t digest[32];
     crypto::hash(HashKind::Sha256, signed_data.view(), digest);
-    if (!sign(digest, &der)) return fail("signing failed", 80);
+    if (!sign(digest, &der)) [[unlikely]] return fail("signing failed", 80);
     m.append(params.view());
     put_be16(&m, kSchemeEcdsaSha256);
     put_be16(&m, static_cast<uint32_t>(der.size()));
@@ -686,7 +686,7 @@ bool DtlsTransport::handle_message(uint8_t type, ConstByteView body, ConstByteVi
   if (role_ == Role::Client) {
     switch (type) {
       case kHelloVerify: {   // version(2) cookie<0..32>: ask again with the cookie
-        if (step_ != Step::ServerHello || body.size() < 3 || body[2] > 32 || body.size() < 3u + body[2] || cookie_size_ != 0) return fail("unexpected HelloVerifyRequest", 10);
+        if (step_ != Step::ServerHello || body.size() < 3 || body[2] > 32 || body.size() < 3u + body[2] || cookie_size_ != 0) [[unlikely]] return fail("unexpected HelloVerifyRequest", 10);
         cookie_size_ = body[2];
         for (uint32_t i = 0; i < cookie_size_; ++i) cookie_[i] = body[3 + i];
         ++recv_message_seq_;
@@ -697,54 +697,54 @@ bool DtlsTransport::handle_message(uint8_t type, ConstByteView body, ConstByteVi
         return true;
       }
       case kServerHello: {
-        if (step_ != Step::ServerHello || body.size() < 38) return fail("bad ServerHello", 50);
+        if (step_ != Step::ServerHello || body.size() < 38) [[unlikely]] return fail("bad ServerHello", 50);
         uint64_t at = 2;
-        if (load_be16(body, 0) != kVersion) return fail("not DTLS 1.2", 70);
+        if (load_be16(body, 0) != kVersion) [[unlikely]] return fail("not DTLS 1.2", 70);
         for (int i = 0; i < 32; ++i) server_random_[i] = body[at + i];
         at += 32;
         const uint64_t sid = body[at++];
-        if (sid > 32 || body.size() < at + sid + 3) return fail("bad ServerHello", 50);
+        if (sid > 32 || body.size() < at + sid + 3) [[unlikely]] return fail("bad ServerHello", 50);
         at += sid;
-        if (load_be16(body, at) != kSuite || body[at + 2] != 0) return fail("cipher suite not offered", 47);
+        if (load_be16(body, at) != kSuite || body[at + 2] != 0) [[unlikely]] return fail("cipher suite not offered", 47);
         at += 3;
         if (at < body.size()) {
-          if (body.size() - at < 2 || load_be16(body, at) != body.size() - at - 2 || !parse_hello_extensions(body.subview(at + 2), false)) return fail("bad ServerHello", 50);
+          if (body.size() - at < 2 || load_be16(body, at) != body.size() - at - 2 || !parse_hello_extensions(body.subview(at + 2), false)) [[unlikely]] return fail("bad ServerHello", 50);
         }
         use_ems_ = peer_ems_;
         step_ = Step::Certificate;
         break;
       }
       case kCertificate:
-        if (step_ != Step::Certificate) return fail("unexpected Certificate", 10);
+        if (step_ != Step::Certificate) [[unlikely]] return fail("unexpected Certificate", 10);
         if (!take_certificate(body, &ok)) return state_ != State::Failed ? fail("bad Certificate", 42) : false;
         step_ = Step::KeyExchange;
         break;
       case kServerKeyExchange: {
-        if (step_ != Step::KeyExchange || body.size() < 4 + 65 + 4 || body[0] != 3 || load_be16(body, 1) != kCurveP256 || body[3] != 65) return fail("bad ServerKeyExchange", 40);
+        if (step_ != Step::KeyExchange || body.size() < 4 + 65 + 4 || body[0] != 3 || load_be16(body, 1) != kCurveP256 || body[3] != 65) [[unlikely]] return fail("bad ServerKeyExchange", 40);
         const uint16_t scheme = load_be16(body, 69), siglen = load_be16(body, 71);
-        if (siglen + 73u != body.size()) return fail("bad ServerKeyExchange", 40);
+        if (siglen + 73u != body.size()) [[unlikely]] return fail("bad ServerKeyExchange", 40);
         ByteBuffer signed_data(allocator_);
         signed_data.append(ConstByteView(client_random_, 32));
         signed_data.append(ConstByteView(server_random_, 32));
         signed_data.append(body.first(69));
         uint8_t digest[32];
         crypto::hash(HashKind::Sha256, signed_data.view(), digest);
-        if (!verify(digest, scheme, body.subview(73, siglen))) return fail("the key exchange signature is wrong", 51);
+        if (!verify(digest, scheme, body.subview(73, siglen))) [[unlikely]] return fail("the key exchange signature is wrong", 51);
         for (int i = 0; i < 65; ++i) peer_point_[i] = body[4 + i];
         step_ = Step::HelloDone;
         break;
       }
       case kCertificateRequest:
-        if (step_ != Step::HelloDone) return fail("unexpected CertificateRequest", 10);
+        if (step_ != Step::HelloDone) [[unlikely]] return fail("unexpected CertificateRequest", 10);
         cert_requested_ = true;
         break;
       case kServerHelloDone:
-        if (step_ != Step::HelloDone) return fail("unexpected ServerHelloDone", 10);
+        if (step_ != Step::HelloDone) [[unlikely]] return fail("unexpected ServerHelloDone", 10);
         ++recv_message_seq_;
         return send_client_flight();
       case kFinished:
         if (step_ != Step::Finished) return false;
-        if (!check_finished(body)) return fail("the Finished message is wrong", 51);
+        if (!check_finished(body)) [[unlikely]] return fail("the Finished message is wrong", 51);
         add_transcript(type, seq, body);
         flight_.clear();
         state_ = State::Connected;
@@ -755,60 +755,60 @@ bool DtlsTransport::handle_message(uint8_t type, ConstByteView body, ConstByteVi
   } else {
     switch (type) {
       case kClientHello: {
-        if (step_ != Step::ClientHello || body.size() < 2 + 32 + 1) return fail("bad ClientHello", 50);
+        if (step_ != Step::ClientHello || body.size() < 2 + 32 + 1) [[unlikely]] return fail("bad ClientHello", 50);
         uint64_t at = 2 + 32;
         for (int i = 0; i < 32; ++i) client_random_[i] = body[2 + i];
         const uint64_t sid = body[at++];
-        if (body.size() < at + sid + 1) return fail("bad ClientHello", 50);
+        if (body.size() < at + sid + 1) [[unlikely]] return fail("bad ClientHello", 50);
         at += sid;
         const uint64_t cookie = body[at++];
-        if (body.size() < at + cookie + 2) return fail("bad ClientHello", 50);
+        if (body.size() < at + cookie + 2) [[unlikely]] return fail("bad ClientHello", 50);
         at += cookie;
         const uint64_t suites = load_be16(body, at);
         at += 2;
-        if ((suites & 1) || body.size() < at + suites + 1) return fail("bad ClientHello", 50);
+        if ((suites & 1) || body.size() < at + suites + 1) [[unlikely]] return fail("bad ClientHello", 50);
         bool found = false;
         for (uint64_t i = 0; i < suites; i += 2) found = found || load_be16(body, at + i) == kSuite;
         at += suites;
         const uint64_t comp = body[at++];
-        if (body.size() < at + comp) return fail("bad ClientHello", 50);
+        if (body.size() < at + comp) [[unlikely]] return fail("bad ClientHello", 50);
         at += comp;
-        if (!found) return fail("no common cipher suite", 40);
+        if (!found) [[unlikely]] return fail("no common cipher suite", 40);
         peer_ems_ = false;
         srtp_profile_ = 0;
         if (at < body.size()) {
-          if (body.size() - at < 2 || load_be16(body, at) != body.size() - at - 2 || !parse_hello_extensions(body.subview(at + 2), true)) return fail("bad ClientHello", 50);
+          if (body.size() - at < 2 || load_be16(body, at) != body.size() - at - 2 || !parse_hello_extensions(body.subview(at + 2), true)) [[unlikely]] return fail("bad ClientHello", 50);
         }
         use_ems_ = peer_ems_;
         ++recv_message_seq_;
         return send_server_flight();
       }
       case kCertificate:
-        if (step_ != Step::ClientCertificate) return fail("unexpected Certificate", 10);
+        if (step_ != Step::ClientCertificate) [[unlikely]] return fail("unexpected Certificate", 10);
         if (!take_certificate(body, &ok)) return state_ != State::Failed ? fail("bad Certificate", 42) : false;
         step_ = Step::ClientKeyExchange;
         break;
       case kClientKeyExchange: {
         uint8_t shared[32];
-        if (step_ != Step::ClientKeyExchange || body.size() != 66 || body[0] != 65) return fail("bad ClientKeyExchange", 40);
+        if (step_ != Step::ClientKeyExchange || body.size() != 66 || body[0] != 65) [[unlikely]] return fail("bad ClientKeyExchange", 40);
         for (int i = 0; i < 65; ++i) peer_point_[i] = body[1 + i];
-        if (!crypto::ec_ecdh(EcCurve::P256, ephemeral_private_, ConstByteView(peer_point_, 65), shared)) return fail("key agreement failed", 40);
-        if (!derive_keys(ConstByteView(shared, 32))) return fail("key derivation failed", 80);
+        if (!crypto::ec_ecdh(EcCurve::P256, ephemeral_private_, ConstByteView(peer_point_, 65), shared)) [[unlikely]] return fail("key agreement failed", 40);
+        if (!derive_keys(ConstByteView(shared, 32))) [[unlikely]] return fail("key derivation failed", 80);
         step_ = Step::CertificateVerify;
         break;
       }
       case kCertificateVerify: {
-        if (step_ != Step::CertificateVerify || body.size() < 4 || load_be16(body, 2) + 4u != body.size()) return fail("bad CertificateVerify", 51);
+        if (step_ != Step::CertificateVerify || body.size() < 4 || load_be16(body, 2) + 4u != body.size()) [[unlikely]] return fail("bad CertificateVerify", 51);
         uint8_t h[32];
         transcript_hash(h);
-        if (!verify(h, load_be16(body, 0), body.subview(4))) return fail("the certificate verification is wrong", 51);
+        if (!verify(h, load_be16(body, 0), body.subview(4))) [[unlikely]] return fail("the certificate verification is wrong", 51);
         add_transcript(type, seq, body);
         step_ = Step::ChangeCipherSpec;
         break;
       }
       case kFinished: {
         if (step_ != Step::Finished) return false;
-        if (!check_finished(body)) return fail("the Finished message is wrong", 51);
+        if (!check_finished(body)) [[unlikely]] return fail("the Finished message is wrong", 51);
         add_transcript(type, seq, body);
         ++recv_message_seq_;
         begin_flight();

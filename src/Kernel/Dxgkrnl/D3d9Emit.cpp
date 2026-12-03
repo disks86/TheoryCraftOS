@@ -458,7 +458,7 @@ bool D3d9Writer::instruction(const Instr& ins) {
 }
 
 NtStatus D3d9Writer::run(List<uint32_t>* out) {
-  if (p_.major_ < 4) return status::kNotSupported;   // (only programs made from DXBC; a Direct3D 9 program is its own token stream)
+  if (p_.major_ < 4) [[unlikely]] return status::kNotSupported;   // (only programs made from DXBC; a Direct3D 9 program is its own token stream)
   vertex_ = p_.stage_ == graphics::ShaderStage::Vertex;
   for (const Instr& ins : p_.code_.view()) {
     if (ins.op == kIfNz || ins.op == kIfZ) sm3_ = true;
@@ -471,9 +471,9 @@ NtStatus D3d9Writer::run(List<uint32_t>* out) {
     instruction(ins);
     if (oom_ || unsupported_) break;
   }
-  if (oom_) return status::kNoMemory;
-  if (unsupported_) return status::kNotSupported;
-  if (temps_ + scratch_used_ > (sm3_ ? 32u : 12u)) return status::kNotSupported;
+  if (oom_) [[unlikely]] return status::kNoMemory;
+  if (unsupported_) [[unlikely]] return status::kNotSupported;
+  if (temps_ + scratch_used_ > (sm3_ ? 32u : 12u)) [[unlikely]] return status::kNotSupported;
 
   // The header: version, the constants, the declarations.
   push(*out, (vertex_ ? 0xFFFE0000u : 0xFFFF0000u) | (sm3_ ? 0x0300u : 0x0200u));
@@ -515,7 +515,7 @@ NtStatus D3d9Writer::run(List<uint32_t>* out) {
 }
 
 NtStatus D3d9Program::emit_d3d9_tokens(List<uint32_t>* out) const {
-  if (uses_feedback_) return status::kNotSupported;   // (Direct3D 9 tokens have no residency feedback or per-lookup clamp)
+  if (uses_feedback_) [[unlikely]] return status::kNotSupported;   // (Direct3D 9 tokens have no residency feedback or per-lookup clamp)
   D3d9Writer writer(*this, allocator_);
   return writer.run(out);
 }

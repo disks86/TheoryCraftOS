@@ -53,7 +53,7 @@ bool HeapCodeMemory::allocate(uint64_t size, CodeRegion* out) {
   if (size == 0 || size > UINT64_MAX - (kPage - 1)) return false;
   const uint64_t rounded = (size + kPage - 1) & ~(kPage - 1);
   auto* memory = static_cast<uint8_t*>(allocator_.allocate_aligned(rounded, kPage));
-  if (!memory) return false;
+  if (!memory) [[unlikely]] return false;
   out->bytes = ByteView(memory, rounded);
   out->bytes.fill(0);
   return true;

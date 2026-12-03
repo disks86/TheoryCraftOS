@@ -52,8 +52,8 @@ bool parse_header(ConstByteView packet, Header* out) {
   const bool a = r.read_into(ByteView(uuid, 16)), b = r.read_into(ByteView(h.initiator, 16)), c = r.read_into(ByteView(h.target, 16));
   h.type = r.le32();
   h.command_id = r.le32();
-  if (!r.ok() || !a || !b || !c) return false;
-  if (12 + 4ull * (length_sn & kLengthMask) > packet.size()) return false;
+  if (!r.ok() || !a || !b || !c) [[unlikely]] return false;
+  if (12 + 4ull * (length_sn & kLengthMask) > packet.size()) [[unlikely]] return false;
   for (uint32_t i = 0; i < 16; ++i)
     if (uuid[i] != kServiceUuid[i]) return false;
   h.route = ((static_cast<uint64_t>(hi) << 32) | lo) & ~(1ull << 63);
@@ -96,18 +96,18 @@ uint32_t build_status(uint64_t route, uint8_t sequence, const uint8_t initiator[
 }
 
 bool parse_login(ConstByteView packet, uint32_t* proto_version, uint32_t* transmit_path) {
-  if (packet.size() < kLoginBytes) return false;
+  if (packet.size() < kLoginBytes) [[unlikely]] return false;
   ByteReader r(packet);
   r.skip(kHeaderBytes);
   const uint32_t version = r.le32(), path = r.le32();
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
   *proto_version = version;
   *transmit_path = path;
   return true;
 }
 
 bool parse_login_response(ConstByteView packet, uint32_t* status, uint8_t mac[6]) {
-  if (packet.size() < kLoginResponseBytes) return false;
+  if (packet.size() < kLoginResponseBytes) [[unlikely]] return false;
   ByteReader r(packet);
   r.skip(kHeaderBytes);
   const uint32_t s = r.le32();
@@ -370,7 +370,7 @@ void ThunderboltNet::drain_transmit() {
 }
 
 bool ThunderboltNet::queue_packet(ConstByteView packet) {
-  if (packet.size() < kEthernetHeaderSize || queue_used_ + 4 + packet.size() > queue_.size()) {
+  if (packet.size() < kEthernetHeaderSize || queue_used_ + 4 + packet.size() > queue_.size()) [[unlikely]] {
     ++stats_.frames_dropped;
     return false;
   }

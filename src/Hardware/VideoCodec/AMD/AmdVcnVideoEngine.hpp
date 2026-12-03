@@ -89,10 +89,10 @@ class AmdVcnVideoEngine final : public SoftwareVideoCodec {
   // as the GPU addresses it, and the GPU's address configuration - and the registers and a clock that outlive the engine. A wrong address makes the engine's DMA
   // hit whatever is there, so nothing in the OS calls this yet. The engine is only brought up and left idle: no decode path exists, and info().accelerated stays false.
   AmdVcn1::Status start_engine(IVcnRegisters& registers, const IClock& clock, const AmdVcn1::Memory& memory, const AmdVcn1::Config& config) {
-    if (!firmware_.loaded()) return AmdVcn1::Status::BadFirmware;
+    if (!firmware_.loaded()) [[unlikely]] return AmdVcn1::Status::BadFirmware;
     stop_engine();
     vcn1_ = UniquePointer<AmdVcn1>::make(allocator_, registers, clock);
-    if (!vcn1_) return AmdVcn1::Status::NoMemory;
+    if (!vcn1_) [[unlikely]] return AmdVcn1::Status::NoMemory;
     const AmdVcn1::Status status = vcn1_->start(firmware_, memory, config);
     if (status == AmdVcn1::Status::Ok) {
       engine_note_ = "engine started, idle; nothing decodes on it yet";
@@ -152,9 +152,9 @@ class AmdVcnVideoEngine final : public SoftwareVideoCodec {
   // Starts the engine with what plan_engine found: the planned block, power and clock gating left off (the engine always powered). The DMA of the engine goes to
   // the planned addresses, so this is only as safe as the plan; nothing in the OS calls it yet. It writes the register BAR of the card.
   AmdVcn1::Status start_planned_engine(const IClock& clock) {
-    if (!planned_) return AmdVcn1::Status::BadMemory;
+    if (!planned_) [[unlikely]] return AmdVcn1::Status::BadMemory;
     vcn_registers_ = UniquePointer<MmioVcnRegisters>::make(allocator_, registers_);
-    if (!vcn_registers_) return AmdVcn1::Status::NoMemory;
+    if (!vcn_registers_) [[unlikely]] return AmdVcn1::Status::NoMemory;
     AmdVcn1::Config config;
     config.gb_addr_config = plan_.gb_addr_config;
     config.boot_attempts = kBootAttempts;
@@ -175,7 +175,7 @@ class AmdVcnVideoEngine final : public SoftwareVideoCodec {
     }
     if (start_planned_engine(clock) != AmdVcn1::Status::Ok) return false;
     if (!mapper_ || plan_.work_bytes == 0) return true;   // up, idle: no memory to decode in
-    if (!enable_decode(*vcn_registers_, clock, memory_.rings.subregion(0, AmdVcn1::kRingBytes), *mapper_, plan_.work_gpu_address, plan_.work_physical, plan_.work_bytes))
+    if (!enable_decode(*vcn_registers_, clock, memory_.rings.subregion(0, AmdVcn1::kRingBytes), *mapper_, plan_.work_gpu_address, plan_.work_physical, plan_.work_bytes)) [[unlikely]]
       return false;
     enable_hevc_decode();   // (H.264 works either way)
     enable_vp9_decode();

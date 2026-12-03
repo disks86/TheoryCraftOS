@@ -241,7 +241,7 @@ inline bool linux_view_of(StringView system_path, String* out) {
     if (system_path.size() < root.size() || system_path.first(root.size()) != root) continue;
     const StringView rest = system_path.without_prefix(root.size());
     if (!rest.empty() && rest[0] != '/') continue;      // ("/Linuxish" is not)
-    if (!out->assign(StringView(m.seen)) || !out->append(rest)) return false;
+    if (!out->assign(StringView(m.seen)) || !out->append(rest)) [[unlikely]] return false;
     if (out->empty()) return out->push_back('/');
     return true;
   }
@@ -261,7 +261,7 @@ inline bool system_path_of_linux(StringView linux_path, String* out) {
     if (!rest.empty() && rest[0] != '/') continue;
     return out->assign(StringView(m.system)) && out->append(rest);
   }
-  if (!out->assign(StringView(kLinux))) return false;
+  if (!out->assign(StringView(kLinux))) [[unlikely]] return false;
   return linux_path == StringView("/") || out->append(linux_path);
 }
 
@@ -287,9 +287,9 @@ inline bool windows_view_of(StringView system_path, String* out) {
         if (same && (rest.size() == hidden.size() || rest[hidden.size()] == '/')) return false;
       }
     }
-    if (!out->assign(StringView("C:"))) return false;
-    for (char c : StringView(m.seen)) if (!out->push_back(c == '/' ? '\\' : c)) return false;
-    for (char c : rest) if (!out->push_back(c == '/' ? '\\' : c)) return false;
+    if (!out->assign(StringView("C:"))) [[unlikely]] return false;
+    for (char c : StringView(m.seen)) if (!out->push_back(c == '/' ? '\\' : c)) [[unlikely]] return false;
+    for (char c : rest) if (!out->push_back(c == '/' ? '\\' : c)) [[unlikely]] return false;
     if (out->size() == 2) return out->push_back('\\');
     return true;
   }
@@ -302,14 +302,14 @@ inline bool system_path_of_windows(StringView windows_path, String* out) {
   if (windows_path.size() < 3 || !detail::same_letters(windows_path[0], 'c') || windows_path[1] != ':' || (windows_path[2] != '\\' && windows_path[2] != '/'))
     return false;
   String rest(out->allocator());
-  for (char c : windows_path.without_prefix(2)) if (!rest.push_back(c == '\\' ? '/' : c)) return false;
+  for (char c : windows_path.without_prefix(2)) if (!rest.push_back(c == '\\' ? '/' : c)) [[unlikely]] return false;
   StringView r = rest.view();
   while (r.size() > 1 && r[r.size() - 1] == '/') r = r.first(r.size() - 1);
   const StringView hidden(kWindowsDesktopFolder);
   bool desktop = r.size() >= hidden.size() && (r.size() == hidden.size() || r[hidden.size()] == '/');
   for (uint64_t i = 0; desktop && i < hidden.size(); ++i) desktop = detail::same_letters(r[i], hidden[i]);
   if (desktop) return out->assign(StringView(kDesktop)) && out->append(r.without_prefix(hidden.size()));
-  if (!out->assign(StringView(kWindows))) return false;
+  if (!out->assign(StringView(kWindows))) [[unlikely]] return false;
   return r == StringView("/") || out->append(r);
 }
 
@@ -317,7 +317,7 @@ inline bool system_path_of_windows(StringView windows_path, String* out) {
 // path ("Cache", "Cache/images") or empty. False if `app` is not a valid folder name, or on out-of-memory.
 inline bool app_store_path(String* path, StringView app, StringView sub = StringView()) {
   if (!filesystem::valid_name(app)) return false;
-  if (!path->assign(kAppStore) || !path->push_back('/') || !path->append(app)) return false;
+  if (!path->assign(kAppStore) || !path->push_back('/') || !path->append(app)) [[unlikely]] return false;
   if (sub.empty()) return true;
   return path->push_back('/') && path->append(sub);
 }
@@ -326,7 +326,7 @@ inline bool app_store_path(String* path, StringView app, StringView sub = String
 // store something; an existing folder is fine.
 inline Status create_app_folder(filesystem::IFileSystem& fs, StringView app, allocators::IAllocator& allocator) {
   String path(allocator);
-  if (!app_store_path(&path, app)) return Status::InvalidPath;
+  if (!app_store_path(&path, app)) [[unlikely]] return Status::InvalidPath;
   const Status parent = fs.create_directory(kAppStore);
   if (parent != Status::Ok && parent != Status::AlreadyExists) return parent;
   const Status status = fs.create_directory(path.view());

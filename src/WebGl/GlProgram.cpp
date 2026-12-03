@@ -266,10 +266,10 @@ bool GlContext::link_extra_stages(ProgramObj* p) {
     }
     if (sources.empty()) continue;
     UniquePointer<ExtraStage> st = UniquePointer<ExtraStage>::make(a_, a_);
-    if (!st) { link_failed(p, "out of memory"); return false; }
+    if (!st) [[unlikely]] { link_failed(p, "out of memory"); return false; }
     st->module = UniquePointer<shader::Module>::make(a_, a_);
     if (!st->module) { link_failed(p, "out of memory"); return false; }
-    if (!shader::parse_glsl_units(*st->module, static_cast<const List<StringView>&>(sources).view(), kStages[k], glsl)) {
+    if (!shader::parse_glsl_units(*st->module, static_cast<const List<StringView>&>(sources).view(), kStages[k], glsl)) [[unlikely]] {
       String why(a_);
       why.assign(kNames[k]);
       why.append(st->module->error.view());
@@ -312,7 +312,7 @@ bool GlContext::link_extra_stages(ProgramObj* p) {
     const shader::Module& m = *tcs->module;
     for (uint64_t i = 0; i < m.globals.count(); ++i) {
       const shader::Global& g = *m.globals[i];
-      if (g.kind == GlobalKind::Out && g.shared && !tcs->output_slots.push_back(ExtraStage::Range{g.slot, m.slots_of(g.type)})) { link_failed(p, "out of memory"); return false; }
+      if (g.kind == GlobalKind::Out && g.shared && !tcs->output_slots.push_back(ExtraStage::Range{g.slot, m.slots_of(g.type)})) [[unlikely]] { link_failed(p, "out of memory"); return false; }
     }
   }
   return true;
@@ -390,7 +390,7 @@ bool GlContext::link_stage_inputs(ProgramObj* p, const shader::Module& producer,
         r.src = pg->slot;
         r.dst = *record_slots;
         r.count = c.count;
-        if (!record->push_back(r)) { link_failed(p, "out of memory"); return false; }
+        if (!record->push_back(r)) [[unlikely]] { link_failed(p, "out of memory"); return false; }
         at = *record_slots;
         *record_slots += c.count;
       }
@@ -398,7 +398,7 @@ bool GlContext::link_stage_inputs(ProgramObj* p, const shader::Module& producer,
       c.per_vertex = true;
       c.dst_stride = cm.slots_of(ct);
     }
-    if (!consumer.inputs.push_back(c)) { link_failed(p, "out of memory"); return false; }
+    if (!consumer.inputs.push_back(c)) [[unlikely]] { link_failed(p, "out of memory"); return false; }
   }
   return true;
 }
@@ -1153,7 +1153,7 @@ bool GlContext::link_transform_feedback(ProgramObj* p, const shader::Module& las
       p->tf_stride[binding] += n * 4;      // (a gap the vertex's bytes leave as they are)
       total += n;
       in_binding += n;
-      if (total > kMaxTfComponents) { link_failed(p, "too many transform feedback components"); return false; }
+      if (total > kMaxTfComponents) [[unlikely]] { link_failed(p, "too many transform feedback components"); return false; }
       continue;
     } else {
       // name[index]
@@ -1215,7 +1215,7 @@ bool GlContext::link_transform_feedback(ProgramObj* p, const shader::Module& las
     }
     total += piece.count;
     in_binding += piece.count;
-    if (total > kMaxTfComponents || (separate && in_binding > kMaxTfSeparateComponents)) { link_failed(p, "too many transform feedback components"); return false; }
+    if (total > kMaxTfComponents || (separate && in_binding > kMaxTfSeparateComponents)) [[unlikely]] { link_failed(p, "too many transform feedback components"); return false; }
     p->tf_stride[binding] += piece.count * 4;
     if (!add(piece)) return false;
   }

@@ -44,7 +44,7 @@ Optional<AtpxVerifyInterface> AmdAtpx::parse_verify_interface(ConstByteView answ
   AtpxVerifyInterface v;
   v.version = in.le16();
   v.functions = in.le32();
-  if (!in.ok()) return {};
+  if (!in.ok()) [[unlikely]] return {};
   return v;
 }
 
@@ -54,7 +54,7 @@ Optional<AtpxPxParameters> AmdAtpx::parse_px_parameters(ConstByteView answer) {
   AtpxPxParameters p;
   p.valid_flags = in.le32();
   p.flags = in.le32();
-  if (!in.ok()) return {};
+  if (!in.ok()) [[unlikely]] return {};
   return p;
 }
 
@@ -112,7 +112,7 @@ Optional<AmdAtpxInfo> AmdAtpx::read(acpi::AmlInterpreter& aml, acpi::Node* metho
   acpi::Value r;
   if (!aml.evaluate(method, args, 2, &r) || r.kind != acpi::ValueKind::Buffer) return {};
   const Optional<AtpxVerifyInterface> verify = parse_verify_interface(acpi_value_bytes(r));
-  if (!verify) return {};
+  if (!verify) [[unlikely]] return {};
   Optional<AtpxPxParameters> parameters;
   if (verify->functions & kPxParametersSupported) {
     args[0].integer = kGetPxParameters;

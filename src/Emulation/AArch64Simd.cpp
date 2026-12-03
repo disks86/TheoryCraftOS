@@ -99,20 +99,20 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
   // --- copy: DUP, INS, UMOV, SMOV ---
   if ((insn & 0x9FE08400u) == 0x0E000400u || (insn & 0xDFE08400u) == 0x5E000400u) {
     const uint32_t imm5 = bits_of(insn, 20, 16), imm4 = bits_of(insn, 14, 11);
-    if ((imm5 & 15) == 0) return undefined();
+    if ((imm5 & 15) == 0) [[unlikely]] return undefined();
     uint32_t lg = 0;
     while (!((imm5 >> lg) & 1)) ++lg;
     const uint32_t w = 8u << lg, index = imm5 >> (lg + 1);
     const bool op = (insn >> 29) & 1;
     if (scalar) {      // DUP (element) to a scalar
-      if (imm4 != 0 || op) return undefined();
+      if (imm4 != 0 || op) [[unlikely]] return undefined();
       Vec v;
       v.lo = gl(a, w, index);
       s_.v[rd] = v;
       return Step::Ok;
     }
     if (op) {      // INS (element)
-      if (!q) return undefined();
+      if (!q) [[unlikely]] return undefined();
       Vec v = s_.v[rd];
       sl(&v, w, index, gl(a, w, imm4 >> lg));
       s_.v[rd] = v;
@@ -120,7 +120,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
     }
     switch (imm4) {
       case 0: case 1: {      // DUP element / general
-        if (lg == 3 && !q) return undefined();
+        if (lg == 3 && !q) [[unlikely]] return undefined();
         const uint64_t value = imm4 == 0 ? gl(a, w, index) : reg(rn, true);
         const uint32_t n = datasize / w;
         for (uint32_t i = 0; i < n; ++i) sl(&r, w, i, value);
@@ -134,7 +134,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
         return Step::Ok;
       }
       case 5: case 7: {      // SMOV, UMOV
-        if (imm4 == 7 ? (w == 64) != q : (w == 64 || (w == 32 && !q))) return undefined();
+        if (imm4 == 7 ? (w == 64) != q : (w == 64 || (w == 32 && !q))) [[unlikely]] return undefined();
         uint64_t value = gl(a, w, index);
         if (imm4 == 5) value = static_cast<uint64_t>(sext(value, w));
         set_reg(rd, value, q);
@@ -149,7 +149,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
     const uint32_t cmode = bits_of(insn, 15, 12);
     const uint64_t imm8 = (uint64_t{bits_of(insn, 18, 16)} << 5) | bits_of(insn, 9, 5);
     if ((insn >> 11) & 1) {      // bit 11 (o2) is only set for FMOV (vector, half precision)
-      if (cmode != 15 || u) return undefined();
+      if (cmode != 15 || u) [[unlikely]] return undefined();
       const uint64_t half = ((imm8 & 0x80) << 8) | ((imm8 & 0x40) ? 0x3000ull : 0x4000ull) | ((imm8 & 0x30) << 6) | ((imm8 & 0x0F) << 6);
       Vec v;
       v.lo = half * 0x0001000100010001ull;
@@ -182,7 +182,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
     } else {      // 15: FMOV
       if (!u) imm = ((imm8 & 0x80) << 24) | ((imm8 & 0x40) ? 0x3E000000ull : 0x40000000ull) | ((imm8 & 0x3F) << 19);
       else imm = ((imm8 & 0x80) << 56) | ((imm8 & 0x40) ? 0x3FC0000000000000ull : 0x4000000000000000ull) | ((imm8 & 0x3F) << 48), w = 64;
-      if (u && !q) return undefined();
+      if (u && !q) [[unlikely]] return undefined();
     }
     if (w == 32 || w == 16) {
       const uint64_t pattern = w == 32 ? imm | (imm << 32) : imm | (imm << 16) | (imm << 32) | (imm << 48);
@@ -217,7 +217,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
       const bool sz = size & 1, high = size >> 1;
       const Format f = sz ? Format::F64 : Format::F32;
       const uint32_t fw = sz ? 64 : 32;
-      if (sz && !q && !scalar) return undefined();
+      if (sz && !q && !scalar) [[unlikely]] return undefined();
       n = scalar ? 1 : datasize / fw;
       Vec v = s_.v[rd];
       const bool pairwise = u && (opcode == 0x18 || opcode == 0x1A || opcode == 0x1E) && !(opcode == 0x1A && high);
@@ -281,7 +281,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
       return finish(r);
     }
     if (scalar && w != 64 && opcode != 0x16) {
-      if (opcode != 0x01 && opcode != 0x05) return undefined();
+      if (opcode != 0x01 && opcode != 0x05) [[unlikely]] return undefined();
     }
     Vec acc = s_.v[rd];
     switch (opcode) {
@@ -376,11 +376,11 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
         }
         return finish(r);
       case 0x13:      // MUL (PMUL is not implemented)
-        if (u) return undefined();
+        if (u) [[unlikely]] return undefined();
         for (uint32_t i = 0; i < n; ++i) sl(&r, w, i, gl(a, w, i) * gl(b, w, i));
         return finish(r);
       case 0x14: case 0x15: case 0x17: {      // SMAXP/UMAXP, SMINP/UMINP, ADDP
-        if (opcode == 0x17 && u) return undefined();
+        if (opcode == 0x17 && u) [[unlikely]] return undefined();
         const uint32_t half_n = n / 2;
         for (uint32_t i = 0; i < n; ++i) {
           const Vec& src = i < half_n ? a : b;
@@ -394,7 +394,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
           }
           sl(&r, w, i, res);
         }
-        if (scalar) {      // ADDP (scalar) reads one vector, handled below
+        if (scalar) [[unlikely]] {      // ADDP (scalar) reads one vector, handled below
           return undefined();
         }
         return finish(r);
@@ -405,11 +405,11 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
   }
 
   // --- scalar pairwise: ADDP, FADDP, FMAXP... ---
-  if ((insn & 0xDF3E0C00u) == 0x5E300800u) {
+  if ((insn & 0xDF3E0C00u) == 0x5E300800u) [[unlikely]] {
     const uint32_t opcode = bits_of(insn, 16, 12);
     Vec out;
     if (opcode == 0x1B && !u) {      // ADDP Dd, Vn.2D
-      if (size != 3) return undefined();
+      if (size != 3) [[unlikely]] return undefined();
       out.lo = a.lo + a.hi;
       s_.v[rd] = out;
       return Step::Ok;
@@ -433,7 +433,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
   if ((insn & 0x9F200C00u) == 0x0E200000u) {
     const uint32_t opcode = bits_of(insn, 15, 12);
     const uint32_t w = 8u << size;
-    if (size == 3 || w > 32) return undefined();
+    if (size == 3 || w > 32) [[unlikely]] return undefined();
     const uint32_t n = 64 / w;      // result lanes (twice as wide)
     const Vec an = half_of(a, q), bn = half_of(b, q);
     Vec acc = s_.v[rd];
@@ -474,13 +474,13 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
     switch (opcode) {
       case 0x00: case 0x01: {      // REV64, REV32 (U), REV16
         const uint32_t group = opcode == 0x01 ? 16 : (u ? 32 : 64);
-        if (w >= group) return undefined();
+        if (w >= group) [[unlikely]] return undefined();
         const uint32_t per = group / w;
         for (uint32_t i = 0; i < n; ++i) sl(&r, w, (i / per) * per + (per - 1 - i % per), gl(a, w, i));
         return finish(r);
       }
       case 0x02: case 0x06: {      // SADDLP/UADDLP, SADALP/UADALP
-        if (size == 3) return undefined();
+        if (size == 3) [[unlikely]] return undefined();
         const uint32_t m = datasize / (2 * w);
         for (uint32_t i = 0; i < m; ++i) {
           const __int128 x = u ? static_cast<__int128>(gl(a, w, 2 * i)) : sext(gl(a, w, 2 * i), w);
@@ -504,7 +504,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
       case 0x05:      // CNT, NOT, RBIT
         for (uint32_t i = 0; i < n; ++i) {
           const uint64_t x = gl(a, w, i);
-          if (!u) { if (size != 0) return undefined(); sl(&r, 8, i, popcount8(x)); }
+          if (!u) { if (size != 0) [[unlikely]] return undefined(); sl(&r, 8, i, popcount8(x)); }
           else if (size == 0) sl(&r, 8, i, ~x);
           else if (size == 1) sl(&r, 8, i, reverse_bits(x, 8));
           else return undefined();
@@ -516,7 +516,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
           bool t;
           if (opcode == 0x08) t = u ? x >= 0 : x > 0;
           else if (opcode == 0x09) t = u ? x <= 0 : x == 0;
-          else { if (u) return undefined(); t = x < 0; }
+          else { if (u) [[unlikely]] return undefined(); t = x < 0; }
           sl(&r, w, i, t ? ones(w) : 0);
         }
         return finish(r);
@@ -527,7 +527,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
         }
         return finish(r);
       case 0x12:      // XTN, XTN2 (SQXTUN is not implemented)
-        if (u || size == 3) return undefined();
+        if (u || size == 3) [[unlikely]] return undefined();
         {
           const Vec dst = s_.v[rd];
           for (uint32_t i = 0; i < 64 / w; ++i) sl(&r, w, i, gl(a, 2 * w, i));
@@ -536,7 +536,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
           return Step::Ok;
         }
       case 0x13: {      // SHLL, SHLL2
-        if (!u || size == 3) return undefined();
+        if (!u || size == 3) [[unlikely]] return undefined();
         const Vec src = half_of(a, q);
         for (uint32_t i = 0; i < 64 / w; ++i) sl(&r, 2 * w, i, gl(src, w, i) << w);
         s_.v[rd] = r;
@@ -550,18 +550,18 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
     const Format f = sz ? Format::F64 : Format::F32;
     const uint32_t fw = sz ? 64 : 32;
     const uint32_t fn = scalar ? 1 : datasize / fw;
-    if (sz && !q && !scalar && opcode != 0x16 && opcode != 0x17) return undefined();
+    if (sz && !q && !scalar && opcode != 0x16 && opcode != 0x17) [[unlikely]] return undefined();
     switch (opcode) {
       case 0x16: case 0x17: {      // FCVTN(2) (double -> single), FCVTL(2) (single -> double)
         if (opcode == 0x16) {
-          if (!sz) return undefined();
+          if (!sz) [[unlikely]] return undefined();
           for (uint32_t i = 0; i < 2; ++i) sl(&r, 32, i, convert(Format::F64, Format::F32, gl(a, 64, i), env));
           if (q) { Vec v = s_.v[rd]; v.hi = r.lo; r = v; } else r.hi = 0;
           s_.v[rd] = r;
           fp_finish(env);
           return Step::Ok;
         }
-        if (!sz) return undefined();
+        if (!sz) [[unlikely]] return undefined();
         const Vec src = half_of(a, q);
         for (uint32_t i = 0; i < 2; ++i) sl(&r, 64, i, convert(Format::F32, Format::F64, gl(src, 32, i), env));
         s_.v[rd] = r;
@@ -575,7 +575,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
       uint64_t res;
       switch (opcode) {
         case 0x0C: case 0x0D: case 0x0E: {      // FCMGT/FCMGE, FCMEQ/FCMLE, FCMLT with zero
-          if (!variant) return undefined();
+          if (!variant) [[unlikely]] return undefined();
           const Order o = compare(f, x, 0, !(opcode == 0x0D && !u), env);      // (FCMEQ is a quiet comparison)
           bool t;
           if (opcode == 0x0C) t = u ? (o == Order::Greater || o == Order::Equal) : o == Order::Greater;
@@ -584,10 +584,10 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
           res = t ? ones(fw) : 0;
           break;
         }
-        case 0x0F: if (!variant) return undefined(); res = u ? negate(f, x) : absolute(f, x); break;      // FABS, FNEG
-        case 0x1F: if (!variant || !u) return undefined(); res = sqrt(f, x, env); break;      // FSQRT
+        case 0x0F: if (!variant) [[unlikely]] return undefined(); res = u ? negate(f, x) : absolute(f, x); break;      // FABS, FNEG
+        case 0x1F: if (!variant || !u) [[unlikely]] return undefined(); res = sqrt(f, x, env); break;      // FSQRT
         case 0x1D:      // SCVTF, UCVTF
-          if (variant) return undefined();
+          if (variant) [[unlikely]] return undefined();
           {
             const bool negative = !u && sext(x, fw) < 0;
             const uint64_t mag = u ? x : (negative ? static_cast<uint64_t>(-sext(x, fw)) : x);
@@ -599,7 +599,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
           res = to_integer_saturating(f, x, mode, fw, u, 0, env);
           break;
         }
-        case 0x1C: if (variant) return undefined(); res = to_integer_saturating(f, x, Rounding::TieAway, fw, u, 0, env); break;      // FCVTAS, FCVTAU
+        case 0x1C: if (variant) [[unlikely]] return undefined(); res = to_integer_saturating(f, x, Rounding::TieAway, fw, u, 0, env); break;      // FCVTAS, FCVTAU
         case 0x18: case 0x19: {      // FRINTN/FRINTM... (variant 0), FRINTP/FRINTZ (variant 1)
           Rounding mode;
           bool exact = false;
@@ -621,9 +621,9 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
   if ((insn & 0x9F3E0C00u) == 0x0E300800u) {
     const uint32_t opcode = bits_of(insn, 16, 12);
     const uint32_t w = 8u << size;
-    if (size == 3) return undefined();
+    if (size == 3) [[unlikely]] return undefined();
     const uint32_t n = datasize / w;
-    if (w == 32 && !q) return undefined();
+    if (w == 32 && !q) [[unlikely]] return undefined();
     __int128 acc = 0;
     uint64_t res;
     switch (opcode) {
@@ -634,7 +634,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
         s_.v[rd] = r;
         return Step::Ok;
       case 0x1B:      // ADDV
-        if (u) return undefined();
+        if (u) [[unlikely]] return undefined();
         for (uint32_t i = 0; i < n; ++i) acc += gl(a, w, i);
         r.lo = static_cast<uint64_t>(acc) & ones(w);
         s_.v[rd] = r;
@@ -658,7 +658,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
   // --- permute: UZP, TRN, ZIP ---
   if ((insn & 0xBF208C00u) == 0x0E000800u) {
     const uint32_t opcode = bits_of(insn, 14, 12), w = 8u << size, n = datasize / w;
-    if (w == 64 && !q) return undefined();
+    if (w == 64 && !q) [[unlikely]] return undefined();
     for (uint32_t i = 0; i < n; ++i) {
       uint64_t value;
       switch (opcode) {
@@ -687,7 +687,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
   // --- EXT ---
   if ((insn & 0xBF208400u) == 0x2E000000u) {
     const uint32_t pos = bits_of(insn, 14, 11);
-    if (!q && pos >= 8) return undefined();
+    if (!q && pos >= 8) [[unlikely]] return undefined();
     const uint32_t bytes = datasize / 8;
     for (uint32_t i = 0; i < bytes; ++i) {
       const uint32_t j = i + pos;
@@ -714,7 +714,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
   // --- shift by immediate ---
   if ((insn & 0x9F800400u) == 0x0F000400u || (insn & 0xDF800400u) == 0x5F000400u) {
     const uint32_t immh = bits_of(insn, 22, 19), immb = bits_of(insn, 18, 16), opcode = bits_of(insn, 15, 11);
-    if (immh == 0) return undefined();
+    if (immh == 0) [[unlikely]] return undefined();
     const uint32_t hb = (immh << 3) | immb;
     const uint32_t lg = immh >= 8 ? 3 : immh >= 4 ? 2 : immh >= 2 ? 1 : 0;
     const uint32_t w = 8u << lg;
@@ -723,7 +723,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
     Vec acc = s_.v[rd];
     switch (opcode) {
       case 0x00: case 0x02: case 0x08: case 0x0A: {      // SSHR/USHR, SSRA/USRA, SRI, SHL/SLI
-        if (w == 64 && !q && !scalar) return undefined();
+        if (w == 64 && !q && !scalar) [[unlikely]] return undefined();
         for (uint32_t i = 0; i < n; ++i) {
           const uint64_t x = gl(a, w, i);
           uint64_t res;
@@ -745,7 +745,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
         return finish(r);
       }
       case 0x10: {      // SHRN, SHRN2 (U = 0)
-        if (u || lg == 3) return undefined();
+        if (u || lg == 3) [[unlikely]] return undefined();
         const uint32_t dw = w;      // destination lane width is w; sources are 2w
         const uint32_t sr = 2 * w - hb;
         (void)dw;
@@ -755,7 +755,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
         return Step::Ok;
       }
       case 0x14: {      // SSHLL, USHLL (and the 2 forms)
-        if (lg == 3) return undefined();
+        if (lg == 3) [[unlikely]] return undefined();
         const Vec src = half_of(a, q);
         const uint32_t sh = hb - w;
         for (uint32_t i = 0; i < 64 / w; ++i) {
@@ -771,7 +771,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
   }
 
   // --- vector by indexed element ---
-  if ((insn & 0x9F000400u) == 0x0F000000u || (insn & 0xDF000400u) == 0x5F000000u) {
+  if ((insn & 0x9F000400u) == 0x0F000000u || (insn & 0xDF000400u) == 0x5F000000u) [[unlikely]] {
     const uint32_t opcode = bits_of(insn, 15, 12);
     const uint32_t l = (insn >> 21) & 1, mbit = (insn >> 20) & 1, h = (insn >> 11) & 1;
     const bool fp_form = opcode == 0x1 || opcode == 0x5 || opcode == 0x9;
@@ -781,7 +781,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
       const uint32_t fw = sz ? 64 : 32;
       const uint32_t index = sz ? h : (h << 1) | l;
       const uint32_t m_reg = (mbit << 4) | rm;
-      if (sz && (l || (!q && !scalar))) return undefined();
+      if (sz && (l || (!q && !scalar))) [[unlikely]] return undefined();
       const uint64_t y = gl(s_.v[m_reg], fw, index);
       const uint32_t n = scalar ? 1 : datasize / fw;
       Vec acc = s_.v[rd];
@@ -795,7 +795,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
       if (scalar) { Vec out; out.lo = r.lo & ones(fw); return finish(out); }
       return finish(r);
     }
-    if (size == 0 || size == 3) return undefined();
+    if (size == 0 || size == 3) [[unlikely]] return undefined();
     const uint32_t w = 8u << size;
     uint32_t index, m_reg;
     if (size == 1) { index = (h << 2) | (l << 1) | mbit; m_reg = rm & 15; }
@@ -803,7 +803,7 @@ AArch64Cpu::Step AArch64Cpu::simd(uint32_t insn) {
     const uint64_t y = gl(s_.v[m_reg], w, index);
     Vec acc = s_.v[rd];
     if (opcode == 0x8 || opcode == 0x0 || opcode == 0x4) {      // MUL, MLA, MLS
-      if ((opcode != 0x8 && !u) || (opcode == 0x8 && u)) return undefined();
+      if ((opcode != 0x8 && !u) || (opcode == 0x8 && u)) [[unlikely]] return undefined();
       const uint32_t n = datasize / w;
       for (uint32_t i = 0; i < n; ++i) {
         const uint64_t p = gl(a, w, i) * y;
@@ -845,7 +845,7 @@ AArch64Cpu::Step AArch64Cpu::simd_load_store_multiple(GuestMemory& m, uint32_t i
     case 10: regs = 2; selem = 1; break;
     default: return undefined();
   }
-  if (size == 3 && !q && selem != 1) return undefined();
+  if (size == 3 && !q && selem != 1) [[unlikely]] return undefined();
   const uint32_t ebytes = 1u << size, datasize = q ? 16 : 8, per_reg = datasize / ebytes;
   const uint64_t base = reg_sp(rn, true);
   for (uint32_t k = 0; k < regs; ++k) {
@@ -854,9 +854,9 @@ AArch64Cpu::Step AArch64Cpu::simd_load_store_multiple(GuestMemory& m, uint32_t i
       const uint64_t address = selem == 1 ? base + k * datasize + e * ebytes : base + (e * selem + k) * ebytes;
       if (load_bit) {
         uint64_t x;
-        if (!load(m, address, ebytes, &x)) return Step::Fault;
+        if (!load(m, address, ebytes, &x)) [[unlikely]] return Step::Fault;
         sl(&v, ebytes * 8, e, x);
-      } else if (!store(m, address, ebytes, gl(v, ebytes * 8, e))) {
+      } else if (!store(m, address, ebytes, gl(v, ebytes * 8, e))) [[unlikely]] {
         return Step::Fault;
       }
     }
@@ -875,14 +875,14 @@ AArch64Cpu::Step AArch64Cpu::simd_load_store_single(GuestMemory& m, uint32_t ins
   bool replicate = false;
   switch (scale) {
     case 0: ebytes = 1; index = (uint32_t{q} << 3) | (s_bit << 2) | size; break;
-    case 1: if (size & 1) return undefined(); ebytes = 2; index = (uint32_t{q} << 2) | (s_bit << 1) | (size >> 1); break;
+    case 1: if (size & 1) [[unlikely]] return undefined(); ebytes = 2; index = (uint32_t{q} << 2) | (s_bit << 1) | (size >> 1); break;
     case 2:
       if (size == 0) { ebytes = 4; index = (uint32_t{q} << 1) | s_bit; }
       else if (size == 1 && !s_bit) { ebytes = 8; index = q; }
       else return undefined();
       break;
     default:
-      if (!load_bit || s_bit) return undefined();
+      if (!load_bit || s_bit) [[unlikely]] return undefined();
       replicate = true;
       ebytes = 1u << size;
       break;
@@ -893,16 +893,16 @@ AArch64Cpu::Step AArch64Cpu::simd_load_store_single(GuestMemory& m, uint32_t ins
     Vec v = s_.v[(rt + k) & 31];
     if (replicate) {
       uint64_t x;
-      if (!load(m, address, ebytes, &x)) return Step::Fault;
+      if (!load(m, address, ebytes, &x)) [[unlikely]] return Step::Fault;
       Vec out;
       for (uint32_t e = 0; e < (q ? 16u : 8u) / ebytes; ++e) sl(&out, ebytes * 8, e, x);
       s_.v[(rt + k) & 31] = out;
     } else if (load_bit) {
       uint64_t x;
-      if (!load(m, address, ebytes, &x)) return Step::Fault;
+      if (!load(m, address, ebytes, &x)) [[unlikely]] return Step::Fault;
       sl(&v, ebytes * 8, index, x);
       s_.v[(rt + k) & 31] = v;
-    } else if (!store(m, address, ebytes, gl(v, ebytes * 8, index))) {
+    } else if (!store(m, address, ebytes, gl(v, ebytes * 8, index))) [[unlikely]] {
       return Step::Fault;
     }
   }

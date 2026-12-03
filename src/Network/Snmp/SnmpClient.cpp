@@ -41,7 +41,7 @@ bool SnmpClient::set_v3_user(const char* user, UsmAuth auth, const char* auth_pa
     return !src || !src[n];  // false if it did not fit
   };
   if (!copy(user_, sizeof user_, user) || !copy(auth_password_, sizeof auth_password_, auth_password) ||
-      !copy(priv_password_, sizeof priv_password_, priv_password))
+      !copy(priv_password_, sizeof priv_password_, priv_password)) [[unlikely]]
     return false;
   auto length = [](const char* s) { uint32_t n = 0; while (s[n]) ++n; return n; };
   if ((auth != UsmAuth::None && length(auth_password_) < 8) || (priv != UsmPriv::None && length(priv_password_) < 8)) return false;
@@ -149,19 +149,19 @@ void SnmpClient::handle_report(const SnmpMessage& m) {
   const SnmpV3& v = m.v3;
   const bool has_stat = m.count > 0;
   if (discovering_ || (has_stat && is_usm_stat(m.binds[0].oid, 4))) {  // unknown engine ID: take the one the agent gives
-    if (v.engine_id_length == 0) return fail(SnmpError::Security);
+    if (v.engine_id_length == 0) [[unlikely]] return fail(SnmpError::Security);
     engine_id_length_ = v.engine_id_length;
     for (uint32_t i = 0; i < engine_id_length_; ++i) engine_id_[i] = v.engine_id[i];
     boots_ = v.boots;
     engine_time_ = v.time;
     time_seen_ms_ = stack_.now_ms();
     if (auth_ != UsmAuth::None) {
-      if (!usm_make_keys(auth_, auth_password_, priv_, priv_password_, engine_id_, engine_id_length_, &keys_)) return fail(SnmpError::Security);
+      if (!usm_make_keys(auth_, auth_password_, priv_, priv_password_, engine_id_, engine_id_length_, &keys_)) [[unlikely]] return fail(SnmpError::Security);
     } else {
       keys_ = UsmKeys();
     }
     engine_known_ = true;
-    if (!send_v3_request()) return fail(SnmpError::Invalid);
+    if (!send_v3_request()) [[unlikely]] return fail(SnmpError::Invalid);
     attempts_ = 0;
     transmit();
     return;
@@ -171,7 +171,7 @@ void SnmpClient::handle_report(const SnmpMessage& m) {
     boots_ = v.boots;
     engine_time_ = v.time;
     time_seen_ms_ = stack_.now_ms();
-    if (!send_v3_request()) return fail(SnmpError::Invalid);
+    if (!send_v3_request()) [[unlikely]] return fail(SnmpError::Invalid);
     attempts_ = 0;
     transmit();
     return;

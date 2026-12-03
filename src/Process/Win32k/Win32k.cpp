@@ -81,19 +81,19 @@ uint64_t Call::arg(uint32_t index) {
 
 bool Call::read_u16(uint64_t address, uint16_t* out) {
   uint8_t raw[2];
-  if (!read(address, ByteView(raw, 2))) return false;
+  if (!read(address, ByteView(raw, 2))) [[unlikely]] return false;
   *out = uint16_t(raw[0] | raw[1] << 8);
   return true;
 }
 bool Call::read_u32(uint64_t address, uint32_t* out) {
   uint8_t raw[4];
-  if (!read(address, ByteView(raw, 4))) return false;
+  if (!read(address, ByteView(raw, 4))) [[unlikely]] return false;
   *out = uint32_t(raw[0]) | uint32_t(raw[1]) << 8 | uint32_t(raw[2]) << 16 | uint32_t(raw[3]) << 24;
   return true;
 }
 bool Call::read_u64(uint64_t address, uint64_t* out) {
   uint8_t raw[8];
-  if (!read(address, ByteView(raw, 8))) return false;
+  if (!read(address, ByteView(raw, 8))) [[unlikely]] return false;
   uint64_t value = 0;
   for (uint32_t i = 0; i < 8; ++i) value |= uint64_t{raw[i]} << (8 * i);
   *out = value;
@@ -121,8 +121,8 @@ bool Call::read_wide(uint64_t address, uint32_t chars, WideString* out) {
   uint32_t done = 0;
   while (done < chars) {
     const uint32_t n = chars - done < 128 ? chars - done : 128;
-    if (!read(address + uint64_t{done} * 2, ByteView(raw, uint64_t{n} * 2))) return false;
-    for (uint32_t i = 0; i < n; ++i) if (!out->append(char16_t(raw[2 * i] | raw[2 * i + 1] << 8))) return false;
+    if (!read(address + uint64_t{done} * 2, ByteView(raw, uint64_t{n} * 2))) [[unlikely]] return false;
+    for (uint32_t i = 0; i < n; ++i) if (!out->append(char16_t(raw[2 * i] | raw[2 * i + 1] << 8))) [[unlikely]] return false;
     done += n;
   }
   return true;
@@ -132,9 +132,9 @@ bool Call::read_wide_z(uint64_t address, uint32_t max_chars, WideString* out) {
   if (address == 0) return false;
   for (uint32_t i = 0; i < max_chars; ++i) {
     uint16_t c = 0;
-    if (!read_u16(address + uint64_t{i} * 2, &c)) return false;
+    if (!read_u16(address + uint64_t{i} * 2, &c)) [[unlikely]] return false;
     if (c == 0) return true;
-    if (!out->append(char16_t(c))) return false;
+    if (!out->append(char16_t(c))) [[unlikely]] return false;
   }
   return false;
 }
@@ -143,9 +143,9 @@ bool Call::read_ansi_z(uint64_t address, uint32_t max_chars, WideString* out) {
   if (address == 0) return false;
   for (uint32_t i = 0; i < max_chars; ++i) {
     uint8_t c = 0;
-    if (!read_u8(address + i, &c)) return false;
+    if (!read_u8(address + i, &c)) [[unlikely]] return false;
     if (c == 0) return true;
-    if (!out->append(char16_t(c))) return false;
+    if (!out->append(char16_t(c))) [[unlikely]] return false;
   }
   return false;
 }
@@ -153,7 +153,7 @@ bool Call::read_ansi_z(uint64_t address, uint32_t max_chars, WideString* out) {
 bool Call::read_unicode_string(uint64_t address, WideString* out) {
   uint16_t length = 0;
   uint64_t buffer = 0;
-  if (!read_u16(address, &length) || !read_u64(address + 8, &buffer)) return false;
+  if (!read_u16(address, &length) || !read_u64(address + 8, &buffer)) [[unlikely]] return false;
   return length == 0 || read_wide(buffer, length / 2, out);
 }
 
@@ -168,10 +168,10 @@ int32_t Call::write_wide(uint64_t address, ArrayView<const char16_t> text, uint3
       raw[2 * i] = uint8_t(c);
       raw[2 * i + 1] = uint8_t(c >> 8);
     }
-    if (!write(address + uint64_t{done} * 2, ConstByteView(raw, uint64_t{k} * 2))) return -1;
+    if (!write(address + uint64_t{done} * 2, ConstByteView(raw, uint64_t{k} * 2))) [[unlikely]] return -1;
     done += k;
   }
-  if (terminate && n < capacity && !write_u16(address + uint64_t{n} * 2, 0)) return -1;
+  if (terminate && n < capacity && !write_u16(address + uint64_t{n} * 2, 0)) [[unlikely]] return -1;
   return int32_t(n);
 }
 
@@ -249,7 +249,7 @@ uint32_t take_later_unmaps(Process& process, ArrayView<uint64_t> out) {
 }  // namespace
 
 bool unmap_view_later(Process& process, uint64_t view) {
-  if (g_later_unmap_count >= kMaxLaterUnmaps) return false;
+  if (g_later_unmap_count >= kMaxLaterUnmaps) [[unlikely]] return false;
   g_later_unmaps[g_later_unmap_count++] = LaterUnmap{&process, view};
   return true;
 }
@@ -286,7 +286,7 @@ bool dispatch(Process& process, const SyscallRequest& request, uint64_t* result)
 }
 
 bool register_process_exit_hook(ProcessExitHook hook) {
-  if (!hook || g_table.exit_hook_count >= kMaxExitHooks) return false;
+  if (!hook || g_table.exit_hook_count >= kMaxExitHooks) [[unlikely]] return false;
   g_table.exit_hooks[g_table.exit_hook_count++] = hook;
   return true;
 }

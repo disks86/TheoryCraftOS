@@ -47,9 +47,9 @@ uint64_t NtGdiSetDeviceGammaRamp(Call& c) {
   Dc* dc = dc_arg(c, c.arg32(0));
   if (!dc) return 0;
   uint16_t ramp[768];
-  if (!c.read_array(c.arg(1), ramp, 768)) return c.fail(kErrorInvalidParameter);
+  if (!c.read_array(c.arg(1), ramp, 768)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   // Windows refuses ramps that dim the screen to nearly nothing: entry 127 must be at least 0x8000 above the entry-0 value... keep its rule (each step may not fall)
-  for (uint32_t ch = 0; ch < 3; ++ch) for (uint32_t i = 1; i < 256; ++i) if (ramp[ch * 256 + i] < ramp[ch * 256 + i - 1]) return c.fail(kErrorInvalidParameter);
+  for (uint32_t ch = 0; ch < 3; ++ch) for (uint32_t i = 1; i < 256; ++i) if (ramp[ch * 256 + i] < ramp[ch * 256 + i - 1]) [[unlikely]] return c.fail(kErrorInvalidParameter);
   for (uint32_t i = 0; i < 768; ++i) g_gamma[i] = ramp[i];
   g_gamma_ready = true;
   return 1;
@@ -74,7 +74,7 @@ uint64_t NtGdiSetColorAdjustment(Call& c) {
   Dc* dc = dc_arg(c, c.arg32(0));
   uint8_t ca[24];
   if (!dc || !c.read(c.arg(1), ByteView(ca, 24))) return 0;
-  if (ca[0] != 24 || ca[1] != 0) return c.fail(kErrorInvalidParameter);
+  if (ca[0] != 24 || ca[1] != 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
   for (int i = 0; i < 24; ++i) dc->color_adjust[i] = ca[i];
   dc->has_color_adjust = true;
   return 1;
@@ -120,7 +120,7 @@ uint64_t NtGdiSetPixelFormat(Call& c) {
   Dc* dc = dc_arg(c, c.arg32(0));
   const int32_t format = c.argi(1);
   if (!dc) return 0;
-  if (format < 1 || uint32_t(format) > kPixelFormats) return c.fail(kErrorInvalidParameter);
+  if (format < 1 || uint32_t(format) > kPixelFormats) [[unlikely]] return c.fail(kErrorInvalidParameter);
   if (dc->pixel_format != 0) return dc->pixel_format == uint32_t(format) ? 1 : c.fail(kErrorInvalidParameter);      // (set once; the same one again is fine)
   dc->pixel_format = uint32_t(format);
   return 1;
@@ -135,7 +135,7 @@ uint64_t NtGdiExtEscape(Call& c) {
 uint64_t NtGdiCreateMetafileDC(Call& c) {
   if (c.arg32(0) && !dc_arg(c, c.arg32(0))) return 0;
   Dc* dc = new_dc(c.pid());
-  if (!dc) return c.fail(kErrorNotEnoughMemory);
+  if (!dc) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   dc->enhmeta = true;
   dc->info = true;
   return dc->handle;
@@ -149,15 +149,15 @@ uint64_t NtGdiEngCreateBitmap(Call& c) {
   const int32_t w = int32_t(uint32_t(sizl)), h = int32_t(uint32_t(sizl >> 32));
   static const uint32_t kBpp[7] = {0, 1, 4, 8, 16, 24, 32};
   const uint32_t fmt = c.arg32(2);
-  if (fmt < 1 || fmt > 6) return c.fail(kErrorInvalidParameter);
+  if (fmt < 1 || fmt > 6) [[unlikely]] return c.fail(kErrorInvalidParameter);
   Bitmap* b = new_bitmap(c.pid(), w, h, kBpp[fmt]);
-  if (!b) return c.fail(kErrorInvalidParameter);
+  if (!b) [[unlikely]] return c.fail(kErrorInvalidParameter);
   if (c.arg(4) != 0) {
     const uint32_t stride_in = c.arg32(1) ? c.arg32(1) : b->stride;
     for (int32_t y = 0; y < h; ++y) {
       const uint64_t n = stride_in < b->stride ? stride_in : b->stride;
       ByteView row = b->data.writable_view().subview(uint64_t(y) * b->stride, n);
-      if (!c.read(c.arg(4) + uint64_t(y) * stride_in, row)) { destroy_object(b->handle); return c.fail(kErrorInvalidParameter); }
+      if (!c.read(c.arg(4) + uint64_t(y) * stride_in, row)) [[unlikely]] { destroy_object(b->handle); return c.fail(kErrorInvalidParameter); }
     }
   }
   return b->handle;
@@ -171,12 +171,12 @@ uint64_t NtGdiEngDeleteSurface(Call& c) {
 
 uint64_t NtGdiEngCreatePalette(Call& c) {
   const uint32_t mode = c.arg32(0), count = c.arg32(1);
-  if (mode != 1 || count == 0 || count > 65536) return c.fail(kErrorInvalidParameter);      // PAL_INDEXED only
+  if (mode != 1 || count == 0 || count > 65536) [[unlikely]] return c.fail(kErrorInvalidParameter);      // PAL_INDEXED only
   Palette* p = make_object<Palette>(kObjPalette, c.pid());
-  if (!p) return c.fail(kErrorNotEnoughMemory);
+  if (!p) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   for (uint32_t i = 0; i < count; ++i) {
     uint32_t e = 0;
-    if (!c.read_u32(c.arg(2) + uint64_t{i} * 4, &e)) { destroy_object(p->handle); return c.fail(kErrorInvalidParameter); }
+    if (!c.read_u32(c.arg(2) + uint64_t{i} * 4, &e)) [[unlikely]] { destroy_object(p->handle); return c.fail(kErrorInvalidParameter); }
     p->entries.push_back(e & 0xFFFFFF);
   }
   return p->handle;

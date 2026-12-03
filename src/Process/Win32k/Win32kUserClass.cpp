@@ -51,10 +51,10 @@ bool read_class_name(Call& call, uint64_t address, WideString* out, uint32_t* at
   *atom = 0;
   uint16_t length = 0;
   uint64_t buffer = 0;
-  if (!call.read_u16(address, &length) || !call.read_u64(address + 8, &buffer)) return false;
+  if (!call.read_u16(address, &length) || !call.read_u64(address + 8, &buffer)) [[unlikely]] return false;
   if (length == 0 && buffer != 0 && buffer < 0x10000) { *atom = uint32_t(buffer); return true; }
   if (length == 0) return false;
-  if (!call.read_wide(buffer, length / 2, out)) return false;
+  if (!call.read_wide(buffer, length / 2, out)) [[unlikely]] return false;
   *atom = atom_from_name(out->view());
   return true;
 }
@@ -199,19 +199,19 @@ namespace {
 uint64_t register_class(Call& call) {
   State& s = state();
   uint8_t raw[kWndClassSize];
-  if (!call.read(call.arg(0), ByteView(raw, kWndClassSize))) return call.fail(kErrorInvalidParameter);
+  if (!call.read(call.arg(0), ByteView(raw, kWndClassSize))) [[unlikely]] return call.fail(kErrorInvalidParameter);
   auto u32 = [&](uint32_t o) { return uint32_t(raw[o]) | uint32_t(raw[o + 1]) << 8 | uint32_t(raw[o + 2]) << 16 | uint32_t(raw[o + 3]) << 24; };
   auto u64 = [&](uint32_t o) { return uint64_t(u32(o)) | uint64_t(u32(o + 4)) << 32; };
-  if (u32(0) != kWndClassSize) return call.fail(kErrorInvalidParameter);
+  if (u32(0) != kWndClassSize) [[unlikely]] return call.fail(kErrorInvalidParameter);
   WideString name(s.alloc);
   uint32_t atom_from_arg = 0;
-  if (!read_class_name(call, call.arg(1), &name, &atom_from_arg)) return call.fail(kErrorInvalidParameter);
+  if (!read_class_name(call, call.arg(1), &name, &atom_from_arg)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   const int32_t cb_cls = int32_t(u32(16)), cb_wnd = int32_t(u32(20));
-  if (u64(8) == 0 || cb_cls < 0 || cb_wnd < 0 || cb_cls > 0x7FFF || cb_wnd > 0x7FFF) return call.fail(kErrorInvalidParameter);
+  if (u64(8) == 0 || cb_cls < 0 || cb_wnd < 0 || cb_cls > 0x7FFF || cb_wnd > 0x7FFF) [[unlikely]] return call.fail(kErrorInvalidParameter);
   uint32_t atom = atom_from_arg;
   if (atom == 0 || atom >= 0xC000) {
     if (atom == 0) atom = atom_add(name.view());
-    if (atom == 0) return call.fail(kErrorInvalidParameter);
+    if (atom == 0) [[unlikely]] return call.fail(kErrorInvalidParameter);
   }
   const uint64_t instance = u64(24);
   const uint32_t style = u32(4);
@@ -220,7 +220,7 @@ uint64_t register_class(Call& call) {
     if (c.is_system || (c.pid == call.pid() && (c.instance == instance || (c.style & wn::CS_GLOBALCLASS) || (style & wn::CS_GLOBALCLASS)))) return call.fail(kErrorClassAlreadyExists);
   }
   Class* c = s.classes.emplace(s.alloc);
-  if (!c) return call.fail(kErrorNotEnoughMemory);
+  if (!c) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   c->atom = atom;
   c->name.append(name.view());
   c->pid = call.pid();
@@ -244,10 +244,10 @@ uint64_t register_class(Call& call) {
 uint64_t unregister_class(Call& call) {
   WideString name(state().alloc);
   uint32_t atom = 0;
-  if (!read_class_name(call, call.arg(0), &name, &atom)) return call.fail(kErrorClassDoesNotExist);
+  if (!read_class_name(call, call.arg(0), &name, &atom)) [[unlikely]] return call.fail(kErrorClassDoesNotExist);
   Class* c = find_class(call, atom, name.view(), call.arg(1), true);
-  if (!c || c->pid != call.pid() || c->is_system) return call.fail(kErrorClassDoesNotExist);
-  if (c->windows != 0) return call.fail(kErrorClassHasWindows);
+  if (!c || c->pid != call.pid() || c->is_system) [[unlikely]] return call.fail(kErrorClassDoesNotExist);
+  if (c->windows != 0) [[unlikely]] return call.fail(kErrorClassHasWindows);
   if (call.arg(2) != 0) call.write_u64(call.arg(2), c->menu_name_ptr);
   state().classes.erase(c);
   return 1;
@@ -257,9 +257,9 @@ uint64_t unregister_class(Call& call) {
 uint64_t get_class_info(Call& call) {
   WideString name(state().alloc);
   uint32_t atom = 0;
-  if (!read_class_name(call, call.arg(1), &name, &atom)) return call.fail(kErrorClassDoesNotExist);
+  if (!read_class_name(call, call.arg(1), &name, &atom)) [[unlikely]] return call.fail(kErrorClassDoesNotExist);
   Class* c = find_class(call, atom, name.view(), call.arg(0), true);
-  if (!c) return call.fail(kErrorClassDoesNotExist);
+  if (!c) [[unlikely]] return call.fail(kErrorClassDoesNotExist);
   const uint64_t out = call.arg(2);
   if (out != 0) {
     uint8_t raw[kWndClassSize] = {};
@@ -281,9 +281,9 @@ uint64_t get_class_info(Call& call) {
     put64(72, c->icon_small);
     // lpszMenuName and lpszClassName belong to the caller: it knows the strings
     uint8_t keep[16];
-    if (!call.read(out + 56, ByteView(keep, 16))) return call.fail(kErrorInvalidParameter);
+    if (!call.read(out + 56, ByteView(keep, 16))) [[unlikely]] return call.fail(kErrorInvalidParameter);
     for (uint32_t i = 0; i < 16; ++i) raw[56 + i] = keep[i];
-    if (!call.write(out, ConstByteView(raw, kWndClassSize))) return call.fail(kErrorInvalidParameter);
+    if (!call.write(out, ConstByteView(raw, kWndClassSize))) [[unlikely]] return call.fail(kErrorInvalidParameter);
   }
   if (call.arg(3) != 0) call.write_u64(call.arg(3), c->menu_name_ptr);
   return c->atom;
@@ -295,12 +295,12 @@ uint64_t get_class_name(Call& call) {
   if (!w || !w->cls) return 0;
   uint16_t max_bytes = 0;
   uint64_t buffer = 0;
-  if (!call.read_u16(call.arg(2) + 2, &max_bytes) || !call.read_u64(call.arg(2) + 8, &buffer)) return call.fail(kErrorInvalidParameter);
+  if (!call.read_u16(call.arg(2) + 2, &max_bytes) || !call.read_u64(call.arg(2) + 8, &buffer)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   const WideString& n = w->cls->name;
   const uint32_t capacity = max_bytes / 2;
   if (capacity == 0) return call.fail(kErrorInsufficientBuffer);
   const int32_t written = write_wide_z(call, buffer, n.view(), capacity);
-  if (written < 0) return call.fail(kErrorInvalidParameter);
+  if (written < 0) [[unlikely]] return call.fail(kErrorInvalidParameter);
   call.write_u16(call.arg(2), uint16_t(written * 2));
   return uint64_t(written);
 }
@@ -325,8 +325,8 @@ uint64_t register_window_message(Call& call) {
   WideString name(state().alloc);
   uint16_t length = 0;
   uint64_t buffer = 0;
-  if (!call.read_u16(call.arg(0), &length) || !call.read_u64(call.arg(0) + 8, &buffer) || length == 0 || (length & 1) || length > 510) return call.fail(kErrorInvalidParameter);
-  if (!call.read_wide(buffer, length / 2, &name)) return call.fail(kErrorInvalidParameter);
+  if (!call.read_u16(call.arg(0), &length) || !call.read_u64(call.arg(0) + 8, &buffer) || length == 0 || (length & 1) || length > 510) [[unlikely]] return call.fail(kErrorInvalidParameter);
+  if (!call.read_wide(buffer, length / 2, &name)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   const uint32_t atom = atom_add(name.view());
   return atom ? atom : call.fail(kErrorNotEnoughMemory);
 }
@@ -340,13 +340,13 @@ uint64_t get_atom_name(Call& call) {
   else {
     for (Class& c : state().classes) if (c.atom == id) { name = &c.name; break; }
   }
-  if (!name) return call.fail(kErrorInvalidHandle);
+  if (!name) [[unlikely]] return call.fail(kErrorInvalidHandle);
   uint16_t max_bytes = 0;
   uint64_t buffer = 0;
-  if (!call.read_u16(call.arg(1) + 2, &max_bytes) || !call.read_u64(call.arg(1) + 8, &buffer)) return call.fail(kErrorInvalidParameter);
+  if (!call.read_u16(call.arg(1) + 2, &max_bytes) || !call.read_u64(call.arg(1) + 8, &buffer)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   if (max_bytes < 2) return call.fail(kErrorInsufficientBuffer);
   const int32_t written = write_wide_z(call, buffer, name->view(), max_bytes / 2u);
-  if (written < 0) return call.fail(kErrorInvalidParameter);
+  if (written < 0) [[unlikely]] return call.fail(kErrorInvalidParameter);
   call.write_u16(call.arg(1), uint16_t(written * 2));
   return uint64_t(written);
 }

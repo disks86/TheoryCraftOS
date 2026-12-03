@@ -384,15 +384,15 @@ AmdUvd6::Status AmdUvd6::run_start(const AmdVcnFirmware& firmware, const Memory&
 }
 
 AmdUvd6::Status AmdUvd6::start(const AmdVcnFirmware& firmware, const Memory& memory, const Config& config) {
-  if (!firmware.loaded() || firmware.header().ip_version_major != 6) return Status::BadFirmware;
-  if (config.max_handles == 0 || config.max_handles > kMaxHandles) return Status::BadMemory;
+  if (!firmware.loaded() || firmware.header().ip_version_major != 6) [[unlikely]] return Status::BadFirmware;
+  if (config.max_handles == 0 || config.max_handles > kMaxHandles) [[unlikely]] return Status::BadMemory;
   const uint64_t block = block_bytes(firmware, config.max_handles);
   auto fits = [](uint64_t gpu_address, const MmioRegion& window, uint64_t bytes) {
     return gpu_address != 0 && gpu_address % kPageSize == 0 && gpu_address <= UINT64_MAX - bytes && window.length() >= bytes && window.address() % 4 == 0;
   };
-  if (!fits(memory.block_gpu_address, memory.block, block) || !fits(memory.ring_gpu_address, memory.ring, kRingBytes)) return Status::BadMemory;
+  if (!fits(memory.block_gpu_address, memory.block, block) || !fits(memory.ring_gpu_address, memory.ring, kRingBytes)) [[unlikely]] return Status::BadMemory;
   // The two ranges, as the GPU sees them, must not overlap: the engine writes to both.
-  if (memory.block_gpu_address < memory.ring_gpu_address + kRingBytes && memory.ring_gpu_address < memory.block_gpu_address + block) return Status::BadMemory;
+  if (memory.block_gpu_address < memory.ring_gpu_address + kRingBytes && memory.ring_gpu_address < memory.block_gpu_address + block) [[unlikely]] return Status::BadMemory;
 
   // amdgpu_uvd_resume: the microcode at the start of the block, everything after it cleared.
   const ConstByteView ucode = firmware.ucode();

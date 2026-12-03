@@ -62,8 +62,8 @@ bool IntelAvcDecoder::place(GpuBuffer* buffer, uint64_t bytes, uint32_t* address
   bytes = round_up(bytes, kPage);
   const uint64_t at = round_up(next_address_, kAddressAlignment);
   if (bytes == 0 || at > kAddressLimit || bytes > kAddressLimit - at) return false;
-  if (!driver_.memory().allocate(bytes, buffer)) return false;
-  if (!driver_.map_buffer(*buffer, static_cast<uint32_t>(at))) {
+  if (!driver_.memory().allocate(bytes, buffer)) [[unlikely]] return false;
+  if (!driver_.map_buffer(*buffer, static_cast<uint32_t>(at))) [[unlikely]] {
     driver_.memory().free(buffer->cpu);
     *buffer = GpuBuffer();
     return false;
@@ -140,12 +140,12 @@ bool IntelAvcDecoder::ensure_bitstream(uint64_t bytes) {
 }
 
 SubmitResult IntelAvcDecoder::submit(const VideoPacket& packet) {
-  if (driver_.state() != intel_gt::VcsDriver::State::Ready || batch_words_.empty()) {
+  if (driver_.state() != intel_gt::VcsDriver::State::Ready || batch_words_.empty()) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
   if (dpb_.output_ready()) return SubmitResult::Full;
-  if (!parser_.parse(packet.data, &slices_)) {
+  if (!parser_.parse(packet.data, &slices_)) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
@@ -153,13 +153,13 @@ SubmitResult IntelAvcDecoder::submit(const VideoPacket& packet) {
   if (!all.empty()) {
     const H264Slice& first = all[0];
     const h264::Sps* sps = parser_.sps_for(first.header);
-    if (!sps) {
+    if (!sps) [[unlikely]] {
       ++stats_.errors;
       return SubmitResult::Invalid;
     }
     if (!configured_ || mb_w_ != sps->mb_w || mb_h_ != sps->mb_h) {
       // Nothing is decoded before the first IDR picture (an I picture will do), and a new picture size needs new buffers: first let everything of the old size out.
-      if (!configured_ && !first.header.idr() && first.header.type != h264::kSliceI) {
+      if (!configured_ && !first.header.idr() && first.header.type != h264::kSliceI) [[unlikely]] {
         ++stats_.errors;
         return SubmitResult::Invalid;
       }
@@ -170,12 +170,12 @@ SubmitResult IntelAvcDecoder::submit(const VideoPacket& packet) {
       }
       dpb_.set_sps(sps);
       dpb_.clear_pictures();
-      if (!configure_stream(*sps)) {
+      if (!configure_stream(*sps)) [[unlikely]] {
         ++stats_.errors;
         return SubmitResult::Invalid;
       }
     }
-    if (!ensure_bitstream(packet.data.size()) || !bitstream_.cpu.first(packet.data.size()).copy_from(packet.data)) {
+    if (!ensure_bitstream(packet.data.size()) || !bitstream_.cpu.first(packet.data.size()).copy_from(packet.data)) [[unlikely]] {
       ++stats_.errors;
       return SubmitResult::Invalid;
     }
@@ -205,7 +205,7 @@ bool IntelAvcDecoder::decode_picture(ConstByteView packet, ArrayView<const H264S
   dpb_.set_sps(sps);
   h264::PictureInfo* cur = dpb_.begin_picture(first.header, pts);
   if (!cur) { ++stats_.errors; return false; }
-  if (!ensure_slot(cur->slot)) {
+  if (!ensure_slot(cur->slot)) [[unlikely]] {
     dpb_.abort_picture();
     ++stats_.errors;
     return false;

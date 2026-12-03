@@ -120,7 +120,7 @@ int64_t tcos_kvk_virtgpu_open(void) {
   allocators::IAllocator* allocator = __atomic_load_n(&g_state.allocator, __ATOMIC_ACQUIRE);
   if (!host || !allocator) return -1;
   UniquePointer<graphics::venus::Node> node = UniquePointer<graphics::venus::Node>::make(*allocator, *allocator);
-  if (!node) return -1;
+  if (!node) [[unlikely]] return -1;
   node->session = UniquePointer<graphics::virtgpu::Session>::make(*allocator, *host, *allocator);
   if (!node->session) return -1;
   int64_t handle = -1;
@@ -137,7 +137,7 @@ int64_t tcos_kvk_virtgpu_open(void) {
 
 int tcos_kvk_virtgpu_ioctl(int64_t handle, uint32_t request, void* argument) {
   graphics::venus::Node* node = graphics::venus::node_of(handle);
-  if (!node) return graphics::virtgpu::kEbadf;
+  if (!node) [[unlikely]] return graphics::virtgpu::kEbadf;
   graphics::venus::KernelMemory memory;
   const int32_t answer = node->session->ioctl(memory, request, reinterpret_cast<uintptr_t>(argument), nullptr);
   return answer < 0 ? -answer : 0;

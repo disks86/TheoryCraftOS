@@ -392,7 +392,7 @@ class RiscV64JitEngine final : public IRiscVJit {
 
 SharedPointer<IRiscVJit> create_riscv64_jit(allocators::IAllocator& allocator, jit::ICodeMemory& code_memory, const GuestJitOptions& options) {
   SharedPointer<RiscV64JitEngine> engine = SharedPointer<RiscV64JitEngine>::make(allocator, allocator, code_memory, options);
-  if (!engine || !engine->ok()) return SharedPointer<IRiscVJit>();
+  if (!engine || !engine->ok()) [[unlikely]] return SharedPointer<IRiscVJit>();
   return SharedPointer<IRiscVJit>(engine);
 }
 

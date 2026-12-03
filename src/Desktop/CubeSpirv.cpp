@@ -93,7 +93,7 @@ bool translate_spirv(allocators::IAllocator& allocator, ArrayView<const uint32_t
     if (error) *error = spv_error(guard.module);
     return false;
   }
-  if (!dxbc.append(ConstByteView(out, size))) return false;
+  if (!dxbc.append(ConstByteView(out, size))) [[unlikely]] return false;
   if (info) {
     info->inputs = spv_input_mask(guard.module);
     info->outputs = spv_output_mask(guard.module);

@@ -219,7 +219,7 @@ bool Scanout::set(uint32_t crtc, const ScanoutSurface& s) {
 }
 
 bool Scanout::load_lut(uint32_t crtc, const LutEntry* table) {
-  if (crtc >= kMaxCrtcs) return false;
+  if (crtc >= kMaxCrtcs) [[unlikely]] return false;
   const uint32_t off = kCrtcOffsets[crtc];
   auto modify = [&](uint32_t reg, uint32_t clear, uint32_t set) { r_.write(reg + off, (r_.read(reg + off) & ~clear) | set); };
   modify(kInputCscControl, kInputCscGrphModeMask, 0);
@@ -249,21 +249,21 @@ bool Scanout::load_lut(uint32_t crtc, const LutEntry* table) {
 }
 
 bool Scanout::vga_enable(uint32_t crtc, bool enable) {
-  if (crtc >= kMaxCrtcs) return false;
+  if (crtc >= kMaxCrtcs) [[unlikely]] return false;
   const uint32_t control = r_.read(kVgaControl[crtc]) & ~1u;
   r_.write(kVgaControl[crtc], enable ? control | 1u : control);
   return true;
 }
 
 bool Scanout::set_interleave(uint32_t crtc, bool interlaced) {
-  if (crtc >= kMaxCrtcs) return false;
+  if (crtc >= kMaxCrtcs) [[unlikely]] return false;
   const uint32_t tmp = r_.read(kLbDataFormat + kCrtcOffsets[crtc]) & ~kInterleaveEnable;
   r_.write(kLbDataFormat + kCrtcOffsets[crtc], interlaced ? tmp | kInterleaveEnable : tmp);
   return true;
 }
 
 bool Scanout::program_fmt(uint32_t crtc, uint32_t bpc, bool dither) {
-  if (crtc >= kMaxCrtcs) return false;
+  if (crtc >= kMaxCrtcs) [[unlikely]] return false;
   if (bpc == 0) return true;       // (the driver returns before writing when the monitor's depth is unknown)
   uint32_t tmp = 0;
   const uint32_t depth = bpc == 6 ? 0 : bpc == 8 ? 1 : 2;
@@ -472,7 +472,7 @@ bool Watermarks::update(const WatermarkHead* heads, const WatermarkClocks& clock
 }
 
 bool Scanout::disable(uint32_t crtc) {
-  if (crtc >= kMaxCrtcs) return false;
+  if (crtc >= kMaxCrtcs) [[unlikely]] return false;
   r_.write(kGrphEnable + kCrtcOffsets[crtc], 0);
   return true;
 }
@@ -508,7 +508,7 @@ bool Display::engage(const FirmwareFramebuffer& fb, ByteView* memory) {
   const uint64_t firmware_gpu = gpu_base_ + (fb.physical - cpu_base_);
   if (!plane_.probe(firmware_gpu, fb.pitch_pixels) || !plane_.in_aperture(region_gpu_, picture)) return false;
   const ByteView ours = view_of(region_, region_.length());
-  if (!ours.first(picture).copy_from(firmware_view(fb, picture))) return false;
+  if (!ours.first(picture).copy_from(firmware_view(fb, picture))) [[unlikely]] return false;
   if (!plane_.set_surface(region_gpu_, picture)) return false;
   firmware_ = fb;
   memory_ = ours.first(picture);
@@ -634,7 +634,7 @@ void Interrupts::ack_vline(uint32_t crtc) {
 }
 
 bool Interrupts::ack_pageflip(uint32_t crtc) {
-  if (crtc >= kMaxCrtcs) return false;
+  if (crtc >= kMaxCrtcs) [[unlikely]] return false;
   if (!(r_.read(mmGRPH_INTERRUPT_STATUS + kCrtcOffsets[crtc]) & GRPH_INTERRUPT_STATUS__GRPH_PFLIP_INT_OCCURRED_MASK)) return false;
   r_.write(mmGRPH_INTERRUPT_STATUS + kCrtcOffsets[crtc], GRPH_INTERRUPT_STATUS__GRPH_PFLIP_INT_CLEAR_MASK);
   return true;
@@ -656,7 +656,7 @@ uint32_t AudioPins::port_connectivity(uint32_t pin) {
 }
 
 bool AudioPins::endpoint_write(uint32_t pin, uint32_t reg, uint32_t value) {
-  if (pin >= kMaxPins) return false;
+  if (pin >= kMaxPins) [[unlikely]] return false;
   r_.write(mmAZALIA_F0_CODEC_ENDPOINT_INDEX + kAudioPinOffsets[pin], reg);
   r_.write(mmAZALIA_F0_CODEC_ENDPOINT_DATA + kAudioPinOffsets[pin], value);
   return true;
@@ -671,7 +671,7 @@ bool AudioPins::enabled(uint32_t pin) {
 }
 
 bool AudioPins::write_speaker_allocation(uint32_t pin, const EdidAudio::Info& info) {
-  if (pin >= kMaxPins) return false;
+  if (pin >= kMaxPins) [[unlikely]] return false;
   uint32_t tmp = endpoint_read(pin, ixAZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER);
   tmp = REG_SET_FIELD(tmp, AZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER, DP_CONNECTION, 0);
   tmp = REG_SET_FIELD(tmp, AZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER, HDMI_CONNECTION, 1);
@@ -909,7 +909,7 @@ bool Presenter::start(INativeDisplay& display, ByteView video, uint32_t pitch_by
   if (pitch_bytes == 0 || height == 0 || video.size() != bytes) return false;
   back_.clear();
   display_ = nullptr;
-  if (!back_.put_zeros(bytes) || !back_.writable_view().copy_from(video)) return false;
+  if (!back_.put_zeros(bytes) || !back_.writable_view().copy_from(video)) [[unlikely]] return false;
   display_ = &display;
   video_ = video;
   pitch_ = pitch_bytes;

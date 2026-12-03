@@ -207,7 +207,7 @@ int Core::make_blank_frame(int width, int height, int ss_x, int ss_y, int bit_de
   ss_x_ = saved_ss_x;
   ss_y_ = saved_ss_y;
   bit_depth_ = saved_bd;
-  if (!ok) return -1;
+  if (!ok) [[unlikely]] return -1;
   Frame& f = frames_[index];
   f.pixels.fill(static_cast<uint16_t>(1u << (bit_depth - 1)));
   for (MvRef& m : f.mvs) m = MvRef();
@@ -336,7 +336,7 @@ bool Core::resize_context(int width, int height) {
 bool Core::setup_frame_size(BitReader& rb) {
   const int width = rb.literal(16) + 1, height = rb.literal(16) + 1;
   if (rb.error() || width > 16384 || height > 16384) return false;
-  if (!resize_context(width, height)) return false;
+  if (!resize_context(width, height)) [[unlikely]] return false;
   if (rb.bit()) {  // render size: not needed
     rb.literal(16);
     rb.literal(16);
@@ -371,7 +371,7 @@ bool Core::setup_frame_size_with_refs(BitReader& rb) {
     const Frame& f = frames_[frame_refs_[i].idx];
     if (f.bit_depth != bit_depth_ || f.ss_x != ss_x_ || f.ss_y != ss_y_) return false;
   }
-  if (!resize_context(width, height)) return false;
+  if (!resize_context(width, height)) [[unlikely]] return false;
   if (rb.bit()) {
     rb.literal(16);
     rb.literal(16);
@@ -552,10 +552,10 @@ bool Core::read_uncompressed_header(BitReader& rb, uint32_t* header_size, int* s
   frames_[new_fb_idx_].ref_count = 1;  // held by the decoding itself until the references are updated
   if (frame_type_ == 0) {
     if (rb.literal(8) != 0x49 || rb.literal(8) != 0x83 || rb.literal(8) != 0x42) return false;
-    if (!read_color_config(rb)) return false;
+    if (!read_color_config(rb)) [[unlikely]] return false;
     refresh_frame_flags_ = (1 << REF_FRAMES) - 1;
     for (RefBuffer& r : frame_refs_) r.idx = -1;
-    if (!setup_frame_size(rb)) return false;
+    if (!setup_frame_size(rb)) [[unlikely]] return false;
     if (need_resync_) {
       for (int& i : ref_frame_map_) i = -1;
       for (int i = 0; i < kPoolSize; ++i)
@@ -568,7 +568,7 @@ bool Core::read_uncompressed_header(BitReader& rb, uint32_t* header_size, int* s
     if (intra_only_) {
       if (rb.literal(8) != 0x49 || rb.literal(8) != 0x83 || rb.literal(8) != 0x42) return false;
       if (profile_ > 0) {
-        if (!read_color_config(rb)) return false;
+        if (!read_color_config(rb)) [[unlikely]] return false;
       } else {
         color_space_ = 2;  // BT.601
         full_range_ = false;
@@ -576,7 +576,7 @@ bool Core::read_uncompressed_header(BitReader& rb, uint32_t* header_size, int* s
         bit_depth_ = 8;
       }
       refresh_frame_flags_ = rb.literal(REF_FRAMES);
-      if (!setup_frame_size(rb)) return false;
+      if (!setup_frame_size(rb)) [[unlikely]] return false;
       if (need_resync_) {
         for (int& i : ref_frame_map_) i = -1;
         need_resync_ = false;
@@ -591,7 +591,7 @@ bool Core::read_uncompressed_header(BitReader& rb, uint32_t* header_size, int* s
         ref_slots_[i] = ref;
         ref_frame_sign_bias_[LAST_FRAME + i] = rb.bit();
       }
-      if (!setup_frame_size_with_refs(rb)) return false;
+      if (!setup_frame_size_with_refs(rb)) [[unlikely]] return false;
       allow_high_precision_mv_ = rb.bit() != 0;
       static const int kLiteralToFilter[4] = {EIGHTTAP_SMOOTH, EIGHTTAP, EIGHTTAP_SHARP, BILINEAR};
       interp_filter_ = rb.bit() ? SWITCHABLE : kLiteralToFilter[rb.literal(2)];
@@ -652,7 +652,7 @@ void Core::read_coef_probs(BoolDecoder& r) {
 
 bool Core::read_compressed_header(ConstByteView data) {
   BoolDecoder r;
-  if (!r.init(data)) return false;
+  if (!r.init(data)) [[unlikely]] return false;
   corrupted_ = false;
   if (lossless_) {
     tx_mode_ = ONLY_4X4;
@@ -1728,10 +1728,10 @@ bool Core::decode_tiles(ConstByteView data) {
       const bool is_last = tr == tile_rows - 1 && tc == tile_cols - 1;
       ConstByteView buf;
       if (!is_last) {
-        if (rest.size() < 4) return false;
+        if (rest.size() < 4) [[unlikely]] return false;
         const uint64_t size = (uint64_t{rest[0]} << 24) | (uint64_t{rest[1]} << 16) | (uint64_t{rest[2]} << 8) | rest[3];
         rest = rest.subview(4, rest.size() - 4);
-        if (size > rest.size()) return false;
+        if (size > rest.size()) [[unlikely]] return false;
         buf = rest.subview(0, size);
         rest = rest.subview(size, rest.size() - size);
       } else {
@@ -1747,7 +1747,7 @@ bool Core::decode_tiles(ConstByteView data) {
       tile_.mi_col_start = tile_offset(tc, mi_cols_, log2_tile_cols_);
       tile_.mi_col_end = tile_offset(tc + 1, mi_cols_, log2_tile_cols_);
       BoolDecoder r;
-      if (!r.init(buf)) return false;
+      if (!r.init(buf)) [[unlikely]] return false;
       for (int mi_row = tile_.mi_row_start; mi_row < tile_.mi_row_end; mi_row += 8) {
         for (auto& l : left_ctx_)
           for (uint8_t& v : l) v = 0;
@@ -1877,11 +1877,11 @@ bool Core::decode_frame(ConstByteView data, int* shown, FrameHeaderInfo* info) {
   }
   BitReader rb(data);
   uint32_t header_size = 0;
-  if (!read_uncompressed_header(rb, &header_size, shown, info)) return fail();
+  if (!read_uncompressed_header(rb, &header_size, shown, info)) [[unlikely]] return fail();
   if (info->show_existing_frame) return true;
-  if (header_size == 0) return fail();
+  if (header_size == 0) [[unlikely]] return fail();
   const uint64_t offset = rb.bytes_read();
-  if (offset > data.size() || header_size > data.size() - offset) return fail();
+  if (offset > data.size() || header_size > data.size() - offset) [[unlikely]] return fail();
   // A stream is the offload's or ours from its key frame on (an intra-only frame that starts the stream will do): a stream with frames of both could be decoded by neither.
   if (offload_ && (!offload_decided_ || frame_type_ == 0)) {
     offloaded_ = offload_->accepts(*info, ss_x_, ss_y_);
@@ -1892,16 +1892,16 @@ bool Core::decode_frame(ConstByteView data, int* shown, FrameHeaderInfo* info) {
                         last_frame_type_ != 0 && prev_frame_idx_ >= 0 && frames_[prev_frame_idx_].mi_cols == mi_cols_ &&
                         frames_[prev_frame_idx_].mi_rows == mi_rows_;
   fc_ = frame_contexts_[frame_context_idx_];
-  if (!fc_.initialized) return fail();
+  if (!fc_.initialized) [[unlikely]] return fail();
   corrupted_ = false;
-  if (!read_compressed_header(data.subview(offset, header_size))) return fail();
+  if (!read_compressed_header(data.subview(offset, header_size))) [[unlikely]] return fail();
   count_enabled_ = !frame_parallel_decoding_mode_;
   if (count_enabled_) __builtin_memset(&counts_, 0, sizeof counts_);
   for (ModeInfo& m : mi_) m = ModeInfo();
   for (int32_t& g : grid_) g = 0;
   if (lf_.filter_level) loop_filter_frame_init();
   cur_frame_ = &frames_[new_fb_idx_];
-  if (!decode_tiles(data.subview(offset + header_size, data.size() - offset - header_size))) return fail();
+  if (!decode_tiles(data.subview(offset + header_size, data.size() - offset - header_size))) [[unlikely]] return fail();
   if (!error_resilient_ && !frame_parallel_decoding_mode_) {
     adapt_coef_probs();
     if (!(frame_type_ == 0 || intra_only_)) {

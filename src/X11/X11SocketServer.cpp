@@ -80,7 +80,7 @@ bool SocketServer::listen(uint32_t display, filesystem::IFileSystem* files) {
     return true;
   };
   String linux_path(allocator_), host_path(allocator_);
-  if (!linux_path.append(filesystem::layout::kLinuxX11SocketFolder) || !linux_path.push_back('/') || !linux_path.append(name_leaf)) return false;
+  if (!linux_path.append(filesystem::layout::kLinuxX11SocketFolder) || !linux_path.push_back('/') || !linux_path.append(name_leaf)) [[unlikely]] return false;
   bool any = bind_one(UnixName::Kind::Abstract, linux_path.view(), StringView());
   if (files) {
     // the socket's file, made afresh (one left from an earlier start would say "address in use")

@@ -273,7 +273,7 @@ void SecurityManager::abort_pairing() {
 
 SmResult SecurityManager::pair(uint16_t link, uint32_t timeout_ms) {
   const SmResult started = start_pairing(link);
-  if (started != SmResult::Ok) return started;
+  if (started != SmResult::Ok) [[unlikely]] return started;
   const uint64_t limit = uint64_t{timeout_ms} * 10;
   for (uint64_t round = 0; round < limit && session_.state != State::Done && session_.state != State::Failed; ++round)
     if (controller_.poll() == 0) delay_us(100);

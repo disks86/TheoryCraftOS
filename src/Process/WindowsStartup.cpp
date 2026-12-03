@@ -97,7 +97,7 @@ bool write_tls(Writer& w, AddressSpace& space, uint64_t teb, uint64_t area, cons
     uint8_t chunk[256];
     for (uint64_t done = 0; done < t[i].bytes;) {
       const uint64_t k = t[i].bytes - done < sizeof(chunk) ? t[i].bytes - done : sizeof(chunk);
-      if (!space.read_privileged(t[i].address + done, ByteView(chunk, k))) return false;      // the template lies outside the image
+      if (!space.read_privileged(t[i].address + done, ByteView(chunk, k))) [[unlikely]] return false;      // the template lies outside the image
       w.bytes(block + done, ConstByteView(chunk, k));
       done += k;
     }
@@ -237,28 +237,28 @@ bool map_shared_user_data(AddressSpace& space, uint32_t processor_count) {
 }  // namespace
 
 LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, const LoadedImage& image, const WindowsStartupInput& input, WindowsStartup* out) {
-  if (!input.allocator || input.stack_top < input.stack_size) return LoadStatus::Malformed;
+  if (!input.allocator || input.stack_top < input.stack_size) [[unlikely]] return LoadStatus::Malformed;
   allocators::IAllocator& allocator = *input.allocator;
 
   // --- the text, as UTF-16, and its sizes
   ByteBuffer image_path(allocator), command_line(allocator), environment(allocator), directory(allocator);
-  if (!utf16(input.image_path, &image_path) || !utf16(input.command_line, &command_line) || !utf16("C:", &directory)) return LoadStatus::Malformed;
+  if (!utf16(input.image_path, &image_path) || !utf16(input.command_line, &command_line) || !utf16("C:", &directory)) [[unlikely]] return LoadStatus::Malformed;
   {
     // C:\dir\ : the folder with backslashes and a trailing one.
     if (input.current_directory.size() > 1) {
       for (char c : input.current_directory) {
         const char converted = c == '/' ? '\\' : c;
-        if (!utf16(StringView(&converted, 1), &directory)) return LoadStatus::Malformed;
+        if (!utf16(StringView(&converted, 1), &directory)) [[unlikely]] return LoadStatus::Malformed;
       }
     }
-    if (!utf16("\\", &directory)) return LoadStatus::Malformed;
+    if (!utf16("\\", &directory)) [[unlikely]] return LoadStatus::Malformed;
   }
   for (const StringView& entry : input.environment) {
-    if (!utf16(entry, &environment) || !environment.put16(0)) return LoadStatus::Malformed;
+    if (!utf16(entry, &environment) || !environment.put16(0)) [[unlikely]] return LoadStatus::Malformed;
   }
-  if (!environment.put16(0) || (input.environment.empty() && !environment.put16(0))) return LoadStatus::OutOfMemory;      // ends with an empty string (two NULs if empty)
+  if (!environment.put16(0) || (input.environment.empty() && !environment.put16(0))) [[unlikely]] return LoadStatus::OutOfMemory;      // ends with an empty string (two NULs if empty)
   ByteBuffer window_title(allocator), desktop_info(allocator);
-  if (input.startup && (!utf16(input.startup->title, &window_title) || !utf16(input.startup->desktop, &desktop_info))) return LoadStatus::Malformed;
+  if (input.startup && (!utf16(input.startup->title, &window_title) || !utf16(input.startup->desktop, &desktop_info))) [[unlikely]] return LoadStatus::Malformed;
   const uint64_t title_bytes = window_title.size(), desktop_bytes = desktop_info.size();
   const uint64_t path_bytes = image_path.size(), command_bytes = command_line.size(), directory_bytes = directory.size(), environment_bytes = environment.size();
 
@@ -269,25 +269,25 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
   auto find_tls = [&](uint64_t base, uint32_t rva, uint32_t size) -> LoadStatus {
     if (space.is_32bit()) {      // IMAGE_TLS_DIRECTORY32: four 32-bit addresses (start, end, index, callbacks), then the size of the zero fill
       if (rva == 0 || size < 0x18) return LoadStatus::Ok;
-      if (tls_count == kMaxTlsModules) return LoadStatus::Malformed;
+      if (tls_count == kMaxTlsModules) [[unlikely]] return LoadStatus::Malformed;
       uint8_t raw32[0x18];
-      if (!space.read_privileged(base + rva, ByteView(raw32, sizeof(raw32)))) return LoadStatus::Malformed;
+      if (!space.read_privileged(base + rva, ByteView(raw32, sizeof(raw32)))) [[unlikely]] return LoadStatus::Malformed;
       auto word32 = [&](uint32_t at) { return uint64_t{raw32[at]} | (uint64_t{raw32[at + 1]} << 8) | (uint64_t{raw32[at + 2]} << 16) | (uint64_t{raw32[at + 3]} << 24); };
       const uint64_t start = word32(0), end = word32(4), zero = word32(0x10);
-      if (end < start || end - start > kMaxStartupBytes || zero > kMaxStartupBytes) return LoadStatus::Malformed;
+      if (end < start || end - start > kMaxStartupBytes || zero > kMaxStartupBytes) [[unlikely]] return LoadStatus::Malformed;
       tls[tls_count] = TlsTemplate{start, end - start, zero};
       tls_index_at[tls_count] = word32(8);
       ++tls_count;
       return LoadStatus::Ok;
     }
     if (rva == 0 || size < 0x28) return LoadStatus::Ok;
-    if (tls_count == kMaxTlsModules) return LoadStatus::Malformed;
+    if (tls_count == kMaxTlsModules) [[unlikely]] return LoadStatus::Malformed;
     uint8_t raw[0x28];
-    if (!space.read_privileged(base + rva, ByteView(raw, sizeof(raw)))) return LoadStatus::Malformed;
+    if (!space.read_privileged(base + rva, ByteView(raw, sizeof(raw)))) [[unlikely]] return LoadStatus::Malformed;
     auto word = [&](uint32_t at) { uint64_t v = 0; for (uint32_t i = 0; i < 8; ++i) v |= uint64_t{raw[at + i]} << (8 * i); return v; };
     const uint64_t start = word(0), end = word(8);
     const uint64_t zero = raw[0x20] | (uint32_t{raw[0x21]} << 8) | (uint32_t{raw[0x22]} << 16) | (uint32_t{raw[0x23]} << 24);
-    if (end < start || end - start > kMaxStartupBytes || zero > kMaxStartupBytes) return LoadStatus::Malformed;
+    if (end < start || end - start > kMaxStartupBytes || zero > kMaxStartupBytes) [[unlikely]] return LoadStatus::Malformed;
     tls[tls_count] = TlsTemplate{start, end - start, zero};
     tls_index_at[tls_count] = word(0x10);
     ++tls_count;
@@ -295,9 +295,9 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
   };
   if (input.modules.empty()) {
     uint32_t rva = 0, size = 0;
-    if (pe.directory(kTlsDirectory, &rva, &size)) { const LoadStatus st = find_tls(image.base, rva, size); if (st != LoadStatus::Ok) return st; }
+    if (pe.directory(kTlsDirectory, &rva, &size)) { const LoadStatus st = find_tls(image.base, rva, size); if (st != LoadStatus::Ok) [[unlikely]] return st; }
   } else {
-    for (const WindowsModule& m : input.modules) { const LoadStatus st = find_tls(m.base, m.tls_rva, m.tls_size); if (st != LoadStatus::Ok) return st; }
+    for (const WindowsModule& m : input.modules) { const LoadStatus st = find_tls(m.base, m.tls_rva, m.tls_size); if (st != LoadStatus::Ok) [[unlikely]] return st; }
   }
   const uint64_t tls_total = tls_bytes_needed(tls, tls_count);
 
@@ -306,15 +306,15 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
   const uint64_t directory_room = directory_bytes + 2 > 520 ? directory_bytes + 2 : 520;      // (MAX_PATH characters, as Windows keeps the current directory)
   const uint64_t strings_bytes = path_bytes + command_bytes + directory_room + environment_bytes + title_bytes + desktop_bytes + 32;      // (the three strings are followed by a NUL each: 6 of the 16)
   uint64_t parameters_bytes = 0, tls_bytes = 0, total = 0;
-  if (strings_bytes > kMaxStartupBytes || !AddressSpace::round_up(strings_at + strings_bytes, &parameters_bytes)) return LoadStatus::Malformed;
-  if (!AddressSpace::round_up(tls_total, &tls_bytes)) return LoadStatus::Malformed;
+  if (strings_bytes > kMaxStartupBytes || !AddressSpace::round_up(strings_at + strings_bytes, &parameters_bytes)) [[unlikely]] return LoadStatus::Malformed;
+  if (!AddressSpace::round_up(tls_total, &tls_bytes)) [[unlikely]] return LoadStatus::Malformed;
   // The loader lists: PEB_LDR_DATA, and per module a LDR_DATA_TABLE_ENTRY with its two names.
   constexpr uint64_t kLdrHeader = 0x60, kEntrySize = 0x140, kPerModule = 1024;
   uint64_t ldr_bytes = 0;
-  if (!input.modules.empty() && !AddressSpace::round_up(kLdrHeader + input.modules.size() * kPerModule, &ldr_bytes)) return LoadStatus::Malformed;
+  if (!input.modules.empty() && !AddressSpace::round_up(kLdrHeader + input.modules.size() * kPerModule, &ldr_bytes)) [[unlikely]] return LoadStatus::Malformed;
   total = kPebSize + teb_bytes(space) + parameters_bytes + tls_bytes + ldr_bytes;
   uint64_t base = 0;
-  if (!space.find_free(total, kPlacementHint, &base) || !space.map(base, total, kProtRead | kProtWrite)) return LoadStatus::OutOfMemory;
+  if (!space.find_free(total, kPlacementHint, &base) || !space.map(base, total, kProtRead | kProtWrite)) [[unlikely]] return LoadStatus::OutOfMemory;
   if (input.stack_size > 4 * AddressSpace::kPageSize) reserve_stack_floor(space, input.stack_top - input.stack_size);
   const uint64_t peb = base, teb = base + kPebSize, parameters = teb + teb_bytes(space), tls_area = parameters + parameters_bytes, ldr = tls_area + tls_bytes;
   const uint64_t tls_block = tls_count ? tls_area + kTlsArrayBytes : 0;
@@ -386,7 +386,7 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
   w.unicode_string(teb + 0x1258, teb + 0x1268, 0, 522);      // StaticUnicodeString
   w.u64(teb + 0x1478, input.stack_top - input.stack_size);    // DeallocationStack
   if (space.is_32bit()) write_teb32(w, teb, input.stack_top, input.stack_top - input.stack_size, input.process_id, input.thread_id);
-  if (!write_tls(w, space, teb, tls_area, tls, tls_count)) return LoadStatus::Malformed;
+  if (!write_tls(w, space, teb, tls_area, tls, tls_count)) [[unlikely]] return LoadStatus::Malformed;
   for (uint32_t i = 0; i < tls_count; ++i) if (tls_index_at[i] != 0) w.u32(tls_index_at[i], i);      // _tls_index = the module's number
 
   // --- the loader lists
@@ -409,26 +409,26 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
       w.u64(head + 8, previous);                       // head.Blink = last
     };
     List<uint64_t> all(allocator), init(allocator);
-    for (uint64_t i = 0; i < count; ++i) if (!all.push_back(i)) return LoadStatus::OutOfMemory;
+    for (uint64_t i = 0; i < count; ++i) if (!all.push_back(i)) [[unlikely]] return LoadStatus::OutOfMemory;
     for (uint32_t index : input.init_order) {
-      if (index >= count) return LoadStatus::Malformed;
-      if (!init.push_back(index)) return LoadStatus::OutOfMemory;
+      if (index >= count) [[unlikely]] return LoadStatus::Malformed;
+      if (!init.push_back(index)) [[unlikely]] return LoadStatus::OutOfMemory;
     }
     chain(ldr + 0x10, 0x00, all.view().data(), all.count());
     chain(ldr + 0x20, 0x10, all.view().data(), all.count());
     chain(ldr + 0x30, 0x20, init.view().data(), init.count());
     for (uint64_t i = 0; i < count; ++i) {
       const WindowsModule& m = input.modules[i];
-      if (m.name.size() > 100) return LoadStatus::Malformed;
+      if (m.name.size() > 100) [[unlikely]] return LoadStatus::Malformed;
       const uint64_t entry = entry_at(i);
       ByteBuffer base_name(allocator), full_name(allocator);
-      if (!utf16(m.name, &base_name)) return LoadStatus::Malformed;
+      if (!utf16(m.name, &base_name)) [[unlikely]] return LoadStatus::Malformed;
       if (m.main) {
-        if (!utf16(input.image_path, &full_name)) return LoadStatus::Malformed;
-      } else if (!utf16(m.directory.empty() ? StringView("C:\\Windows\\System32\\") : m.directory, &full_name) || !utf16(m.name, &full_name)) {
+        if (!utf16(input.image_path, &full_name)) [[unlikely]] return LoadStatus::Malformed;
+      } else if (!utf16(m.directory.empty() ? StringView("C:\\Windows\\System32\\") : m.directory, &full_name) || !utf16(m.name, &full_name)) [[unlikely]] {
         return LoadStatus::Malformed;
       }
-      if (base_name.size() + full_name.size() + 8 > kPerModule - kEntrySize) return LoadStatus::Malformed;
+      if (base_name.size() + full_name.size() + 8 > kPerModule - kEntrySize) [[unlikely]] return LoadStatus::Malformed;
       const uint64_t strings = entry + kEntrySize;
       w.bytes(strings, base_name.view());
       w.bytes(strings + base_name.size() + 2, full_name.view());
@@ -443,10 +443,10 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
     }
     if (!input.defer_ldr) w.u64(peb + 0x18, ldr);      // PEB.Ldr
   }
-  if (!w.ok()) return LoadStatus::Malformed;
+  if (!w.ok()) [[unlikely]] return LoadStatus::Malformed;
 
   // --- KUSER_SHARED_DATA: one page of the kernel's that every Windows process maps (read-only); refresh_shared_user_data() keeps its clocks running
-  if (!map_shared_user_data(space, input.processor_count)) return LoadStatus::OutOfMemory;
+  if (!map_shared_user_data(space, input.processor_count)) [[unlikely]] return LoadStatus::OutOfMemory;
 
   for (uint32_t i = 0; i < tls_count; ++i) out->tls[i] = tls[i];
   out->tls_count = tls_count;
@@ -462,13 +462,13 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
 LoadStatus build_windows_thread(AddressSpace& space, const WindowsThreadInput& input, WindowsThread* out) {
   constexpr uint64_t kMinStack = 64 * 1024, kMaxStack = 256ull << 20, kPlacement = 0x00007FE000000000ull;
   uint64_t stack = 0, tls_bytes = 0, total = 0;
-  if (input.tls_count > kMaxTlsModules) return LoadStatus::Malformed;
-  for (uint32_t i = 0; i < input.tls_count; ++i) if (input.tls[i].bytes > kMaxStartupBytes || input.tls[i].zero_fill > kMaxStartupBytes) return LoadStatus::Malformed;
-  if (!AddressSpace::round_up(input.stack_bytes < kMinStack ? kMinStack : input.stack_bytes, &stack) || stack > kMaxStack) return LoadStatus::Malformed;
-  if (!AddressSpace::round_up(tls_bytes_needed(input.tls, input.tls_count), &tls_bytes)) return LoadStatus::Malformed;
+  if (input.tls_count > kMaxTlsModules) [[unlikely]] return LoadStatus::Malformed;
+  for (uint32_t i = 0; i < input.tls_count; ++i) if (input.tls[i].bytes > kMaxStartupBytes || input.tls[i].zero_fill > kMaxStartupBytes) [[unlikely]] return LoadStatus::Malformed;
+  if (!AddressSpace::round_up(input.stack_bytes < kMinStack ? kMinStack : input.stack_bytes, &stack) || stack > kMaxStack) [[unlikely]] return LoadStatus::Malformed;
+  if (!AddressSpace::round_up(tls_bytes_needed(input.tls, input.tls_count), &tls_bytes)) [[unlikely]] return LoadStatus::Malformed;
   total = stack + teb_bytes(space) + tls_bytes;
   uint64_t base = 0;
-  if (!space.find_free(total, kPlacement, &base) || !space.map(base, total, kProtRead | kProtWrite)) return LoadStatus::OutOfMemory;
+  if (!space.find_free(total, kPlacement, &base) || !space.map(base, total, kProtRead | kProtWrite)) [[unlikely]] return LoadStatus::OutOfMemory;
   const uint64_t stack_top = base + stack, teb = stack_top, tls_area = teb + teb_bytes(space);
   if (stack > 4 * AddressSpace::kPageSize) reserve_stack_floor(space, base);
   Writer w(space);
@@ -485,8 +485,8 @@ LoadStatus build_windows_thread(AddressSpace& space, const WindowsThreadInput& i
   w.unicode_string(teb + 0x1258, teb + 0x1268, 0, 522);      // StaticUnicodeString
   w.u64(teb + 0x1478, base);                        // DeallocationStack
   if (space.is_32bit()) write_teb32(w, teb, stack_top, base, input.process_id, input.thread_id);
-  if (!write_tls(w, space, teb, tls_area, input.tls, input.tls_count, true)) { space.unmap(base, total); return LoadStatus::Malformed; }
-  if (!w.ok()) { space.unmap(base, total); return LoadStatus::Malformed; }
+  if (!write_tls(w, space, teb, tls_area, input.tls, input.tls_count, true)) [[unlikely]] { space.unmap(base, total); return LoadStatus::Malformed; }
+  if (!w.ok()) [[unlikely]] { space.unmap(base, total); return LoadStatus::Malformed; }
   out->teb = teb;
   out->stack_top = stack_top;
   out->stack_pointer = windows_initial_stack_pointer(stack_top);

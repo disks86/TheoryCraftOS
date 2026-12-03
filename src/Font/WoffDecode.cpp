@@ -67,7 +67,7 @@ bool decode_woff(ConstByteView woff, ByteBuffer* sfnt, uint64_t max_output) {
     t.compressed = r.be32();
     t.original = r.be32();
     t.checksum = r.be32();
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     if (t.offset > length || t.compressed > length - t.offset || t.compressed > t.original) return false;
     if (out_offset > max_output || t.original > max_output - out_offset) return false;
     t.out_offset = static_cast<uint32_t>(out_offset);
@@ -93,7 +93,7 @@ bool decode_woff(ConstByteView woff, ByteBuffer* sfnt, uint64_t max_output) {
   w.be16(static_cast<uint16_t>(search_range * 16));
   w.be16(static_cast<uint16_t>(entry_selector));
   w.be16(static_cast<uint16_t>(num_tables * 16 - search_range * 16));
-  if (!sfnt->append(ConstByteView(header, 8))) return false;
+  if (!sfnt->append(ConstByteView(header, 8))) [[unlikely]] return false;
   for (uint32_t i = 0; i < num_tables; ++i) {
     const WoffTable& t = tables[i];
     uint8_t entry[16];
@@ -102,7 +102,7 @@ bool decode_woff(ConstByteView woff, ByteBuffer* sfnt, uint64_t max_output) {
     e.be32(t.checksum);
     e.be32(t.out_offset);
     e.be32(t.original);
-    if (!sfnt->append(ConstByteView(entry, 16))) return false;
+    if (!sfnt->append(ConstByteView(entry, 16))) [[unlikely]] return false;
   }
   for (uint32_t i = 0; i < num_tables; ++i) {
     const WoffTable& t = tables[i];
@@ -111,7 +111,7 @@ bool decode_woff(ConstByteView woff, ByteBuffer* sfnt, uint64_t max_output) {
     ConstByteView data;
     if (!woff.try_subview(t.offset, t.compressed, &data)) return false;
     if (t.compressed == t.original) {
-      if (!sfnt->append(data)) return false;
+      if (!sfnt->append(data)) [[unlikely]] return false;
     } else {
       const uint64_t before = sfnt->size();
       if (!media::inflate(data, sfnt, t.original) || sfnt->size() - before != t.original) return false;
@@ -128,7 +128,7 @@ bool font_to_sfnt(ConstByteView data, ByteBuffer* sfnt, uint64_t max_output) {
   if (is_woff2(data)) return false;
   ByteReader r(data);
   const uint32_t version = r.be32();
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
   const bool plain = version == 0x00010000 || version == 0x74727565 /* 'true' */ || version == 0x74746366 /* 'ttcf' */;
   if (!plain || data.size() > max_output) return false;
   return sfnt->append(data);

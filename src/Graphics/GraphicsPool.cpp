@@ -107,7 +107,7 @@ bool GraphicsPool::present_image(IImage& image, uint32_t target, uint32_t x, uin
     s.staging = allocate_view<uint32_t>(allocator_, pixels);
     if (s.staging.empty()) return false;
   }
-  if (!image.read_pixels(s.staging.subview(0, pixels))) return false;
+  if (!image.read_pixels(s.staging.subview(0, pixels))) [[unlikely]] return false;
   node->gpu->blit(x, y, size.width, size.height, s.staging.data(), size.width);
   node->gpu->present();
   return true;
@@ -122,7 +122,7 @@ IRenderer2D* GraphicsPool::renderer_2d(uint32_t index) {
   kernel::ScopedMutex guard(renderer_lock_);
   if (!s.renderer) {
     void* memory = allocator_.allocate(sizeof(Renderer2DSlot));
-    if (!memory) return nullptr;
+    if (!memory) [[unlikely]] return nullptr;
     s.renderer = new (memory) Renderer2DSlot(allocator_);
   }
   return s.renderer->get(*s.render, n->gpu, true);

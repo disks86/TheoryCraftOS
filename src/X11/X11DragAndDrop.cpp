@@ -413,7 +413,7 @@ void Server::program_drop_done(bool taken) {
 bool Server::program_drag(String* text, int32_t* x, int32_t* y) {
   kernel::ScopedMutex lock(mutex_);
   if (!in_drag_.active || in_drag_.dropped || !in_drag_.read || in_text_.empty()) return false;
-  if (!text->assign(in_text_.view())) return false;
+  if (!text->assign(in_text_.view())) [[unlikely]] return false;
   *x = down(in_drag_.x);
   *y = down(in_drag_.y);
   return true;

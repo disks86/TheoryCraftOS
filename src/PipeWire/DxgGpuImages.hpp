@@ -48,7 +48,7 @@ class DxgGpuImages final : public IGpuImages {
     d.width = width;
     d.height = height;
     dxgk::Handle image = 0;
-    if (!dxgk::status::ok(kernel_.create_allocation(kProcess, device_, d, &image))) return false;
+    if (!dxgk::status::ok(kernel_.create_allocation(kProcess, device_, d, &image))) [[unlikely]] return false;
     SharedPointer<dxgk::ExportedAllocation> exported;
     const bool ok = dxgk::status::ok(kernel_.export_allocation(kProcess, image, &exported)) && exported;
     kernel_.destroy_allocation(kProcess, image);      // (the export holds the image)
@@ -56,7 +56,7 @@ class DxgGpuImages final : public IGpuImages {
     const dxgk::ExportInfo& info = dxgk::export_info(*exported);
     SharedPointer<process::OpenObject> object = SharedPointer<process::OpenObject>::make(allocator_, allocator_);
     UniquePointer<process::DxgBufferFile> file = UniquePointer<process::DxgBufferFile>::make(allocator_, allocator_, exported, info.bytes);
-    if (!object || !file) return false;
+    if (!object || !file) [[unlikely]] return false;
     object->gpu_buffer = file.get();
     object->file = util::move(file);
     object->readable = true;
@@ -71,11 +71,11 @@ class DxgGpuImages final : public IGpuImages {
   bool open() {
     if (device_) return true;
     if (!opened_) {
-      if (!dxgk::status::ok(kernel_.open_process(kProcess))) return false;
+      if (!dxgk::status::ok(kernel_.open_process(kProcess))) [[unlikely]] return false;
       opened_ = true;
     }
     dxgk::Handle adapter = 0;
-    if (!dxgk::status::ok(kernel_.open_adapter_from_index(kProcess, adapter_index_, &adapter))) return false;
+    if (!dxgk::status::ok(kernel_.open_adapter_from_index(kProcess, adapter_index_, &adapter))) [[unlikely]] return false;
     return dxgk::status::ok(kernel_.create_device(kProcess, adapter, &device_));
   }
 

@@ -692,7 +692,7 @@ struct PixelView {
 
   Pixel& at(int x, int y) const {
     const int64_t index = origin + static_cast<int64_t>(y) * stride + x;
-    if (index < 0) bounds_violation("PixelView::at", 0, plane.size());
+    if (index < 0) [[unlikely]] bounds_violation("PixelView::at", 0, plane.size());
     return plane[static_cast<uint64_t>(index)];
   }
   // The window that starts at (x, y) of this one.

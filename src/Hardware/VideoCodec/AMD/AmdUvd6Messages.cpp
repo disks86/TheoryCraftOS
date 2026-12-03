@@ -60,7 +60,7 @@ bool size_ok(uint32_t width, uint32_t height) {
 
 // The message header and the decode message every codec shares (ruvd_end_frame); the codec's own structure follows it.
 bool build_common_decode(ByteView out, uint32_t stream_type, uint32_t stream_handle, uint32_t feedback_number, uint32_t width, uint32_t height, const DecodeBuffers& b) {
-  if (out.size() < kUvd_Msg_sizeof) return false;
+  if (out.size() < kUvd_Msg_sizeof) [[unlikely]] return false;
   if (b.dpb_bytes > UINT32_MAX || b.context_bytes > UINT32_MAX || b.target.bytes > UINT32_MAX || b.bitstream_bytes > UINT32_MAX - 127 || b.target.luma_pitch == 0) return false;
   Image m(out);
   m.zero(0, kUvd_Msg_sizeof);
@@ -99,7 +99,7 @@ bool build_common_decode(ByteView out, uint32_t stream_type, uint32_t stream_han
 uint32_t message_bytes() { return kUvd_Msg_sizeof; }
 
 bool build_create_message(ByteView out, uint32_t stream_handle, uint32_t width, uint32_t height, uint32_t dpb_bytes, uint32_t stream_type) {
-  if (out.size() < kUvd_Msg_sizeof) return false;
+  if (out.size() < kUvd_Msg_sizeof) [[unlikely]] return false;
   Image m(out);
   m.zero(0, kUvd_Msg_sizeof);
   m.u32(kUvd_Msg_size, kUvd_Msg_sizeof);
@@ -113,7 +113,7 @@ bool build_create_message(ByteView out, uint32_t stream_handle, uint32_t width, 
 }
 
 bool build_destroy_message(ByteView out, uint32_t stream_handle) {
-  if (out.size() < kUvd_Msg_sizeof) return false;
+  if (out.size() < kUvd_Msg_sizeof) [[unlikely]] return false;
   Image m(out);
   m.zero(0, kUvd_Msg_sizeof);
   m.u32(kUvd_Msg_size, kUvd_Msg_sizeof);
@@ -182,7 +182,7 @@ bool build_avc_decode_message(ByteView out, uint32_t stream_handle, uint32_t fee
 }
 
 bool prepare_avc_feedback_and_tables(ByteView message_buffer, const amd_vcn::AvcPictureState& picture) {
-  if (message_buffer.size() < kMessageFeedbackItBytes) return false;
+  if (message_buffer.size() < kMessageFeedbackItBytes) [[unlikely]] return false;
   Image m(message_buffer);
   m.zero(kFeedbackOffset, kFeedbackBytes + kItTableBytes);
   m.u32(kFeedbackOffset, kFeedbackBytes);   // "set at least the feedback buffer size"
@@ -313,7 +313,7 @@ bool build_hevc_decode_message(ByteView out, uint32_t stream_handle, uint32_t fe
 
 bool prepare_hevc_feedback_and_tables(ByteView message_buffer, const h265::Sps& sps, const h265::Pps& pps) {
   static_assert(kMessageFeedbackItBytes == amd_vcn::kMessageFeedbackItBytes && kItTableOffset == amd_vcn::kItTableOffset, "the message pages are laid out alike");
-  if (message_buffer.size() < kMessageFeedbackItBytes || !amd_vcn::prepare_hevc_feedback_and_tables(message_buffer, sps, pps)) return false;
+  if (message_buffer.size() < kMessageFeedbackItBytes || !amd_vcn::prepare_hevc_feedback_and_tables(message_buffer, sps, pps)) [[unlikely]] return false;
   Image m(message_buffer);
   m.zero(kFeedbackOffset, kFeedbackBytes);   // (the VCN feedback header is not this engine's)
   m.u32(kFeedbackOffset, kFeedbackBytes);    // "set at least the feedback buffer size"
@@ -369,7 +369,7 @@ bool build_mpeg2_decode_message(ByteView out, uint32_t stream_handle, uint32_t f
 }
 
 bool prepare_mpeg2_feedback(ByteView message_buffer) {
-  if (message_buffer.size() < kMessageFeedbackItBytes) return false;
+  if (message_buffer.size() < kMessageFeedbackItBytes) [[unlikely]] return false;
   Image m(message_buffer);
   m.zero(kFeedbackOffset, kFeedbackBytes);
   m.u32(kFeedbackOffset, kFeedbackBytes);   // "set at least the feedback buffer size"
@@ -409,7 +409,7 @@ bool build_mpeg4_decode_message(ByteView out, uint32_t stream_handle, uint32_t f
   const uint32_t refs[2] = {p.forward, p.backward};
   for (uint32_t r : refs)
     if (p.current == 0 || r >= p.current || p.current - r > kMpeg2References) return false;
-  if (!build_common_decode(out, kStreamTypeMpeg4, stream_handle, feedback_number, static_cast<uint32_t>(width16), static_cast<uint32_t>(height16), b)) return false;
+  if (!build_common_decode(out, kStreamTypeMpeg4, stream_handle, feedback_number, static_cast<uint32_t>(width16), static_cast<uint32_t>(height16), b)) [[unlikely]] return false;
   Image m(out);
   m.u32(kUvd_Mpeg4_decoded_pic_idx, p.current);
   m.u32(kUvd_Mpeg4_ref_pic_idx, p.forward);

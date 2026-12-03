@@ -40,7 +40,7 @@ ConstByteView linux_vdso_image(UserArch arch) {
 }
 
 bool fill_linux_vdso_data(const UserClock* clock, ByteView page) {
-  if (page.size() < TCOS_VDSO_DATA_BYTES) return false;
+  if (page.size() < TCOS_VDSO_DATA_BYTES) [[unlikely]] return false;
   page.fill(0);
   ByteWriter writer(page.first(TCOS_VDSO_DATA_BYTES));
   writer.le64(TCOS_VDSO_MAGIC);
@@ -63,14 +63,14 @@ bool write_data(AddressSpace& space, uint64_t data_page, IProcessHost& host) {
 
 LoadStatus map_linux_vdso(AddressSpace& space, UserArch arch, IProcessHost& host, uint64_t* image_base) {
   const ConstByteView image = linux_vdso_image(arch);
-  if (image.empty()) return LoadStatus::Unsupported;
+  if (image.empty()) [[unlikely]] return LoadStatus::Unsupported;
   uint64_t image_bytes = 0, at = 0;
-  if (!AddressSpace::round_up(image.size(), &image_bytes)) return LoadStatus::Malformed;
+  if (!AddressSpace::round_up(image.size(), &image_bytes)) [[unlikely]] return LoadStatus::Malformed;
   const uint64_t total = AddressSpace::kPageSize + image_bytes;
-  if (!space.find_free(total, kLinuxVdsoHint, &at) || !space.map(at, total, kProtRead | kProtWrite)) return LoadStatus::OutOfMemory;
+  if (!space.find_free(total, kLinuxVdsoHint, &at) || !space.map(at, total, kProtRead | kProtWrite)) [[unlikely]] return LoadStatus::OutOfMemory;
   const uint64_t code = at + AddressSpace::kPageSize;
   if (!write_data(space, at, host) || !space.write_privileged(code, image) || !space.protect(at, AddressSpace::kPageSize, kProtRead) ||
-      !space.protect(code, image_bytes, kProtRead | kProtExecute)) {
+      !space.protect(code, image_bytes, kProtRead | kProtExecute)) [[unlikely]] {
     (void)space.unmap(at, total);
     return LoadStatus::OutOfMemory;
   }

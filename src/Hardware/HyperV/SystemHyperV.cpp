@@ -24,8 +24,8 @@ namespace hardware {
 bool SystemHyperV::initialize() {
   if (!HyperV::detected()) return false;
   UniquePointer<HyperV> hv = UniquePointer<HyperV>::make(allocator_);
-  if (!hv) return false;
-  if (!hv->initialize(allocator_)) {
+  if (!hv) [[unlikely]] return false;
+  if (!hv->initialize(allocator_)) [[unlikely]] {
     hv->shutdown();
     return false;
   }

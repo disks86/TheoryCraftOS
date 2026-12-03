@@ -253,7 +253,7 @@ bool give_object(Ctx& x, DescriptorKind kind, uint32_t id, uint64_t out, uint32_
   { Ctx::Unlocked u(x); x.st.objects->add_ref(id); }
   uint64_t handle = 0;
   if (!give_descriptor(x.call, kind, id, &handle)) { x.st.defer_event(id, false, true); *status = kStatusNoMemory; return false; }
-  if (!write_handle(x.call, out, handle)) { drop_descriptor(x, handle); *status = kStatusAccessViolation; return false; }
+  if (!write_handle(x.call, out, handle)) [[unlikely]] { drop_descriptor(x, handle); *status = kStatusAccessViolation; return false; }
   return true;
 }
 

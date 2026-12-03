@@ -24,7 +24,7 @@ using namespace hardware;
 
 bool CaptureStream::set_shape(const StreamFormat& shape) {
   StreamFormat device;
-  if (!shape_converter_.configure(device, shape)) return false;
+  if (!shape_converter_.configure(device, shape)) [[unlikely]] return false;
   shape_ = shape;
   shaped_ = !shape.is_native();
   return true;
@@ -32,7 +32,7 @@ bool CaptureStream::set_shape(const StreamFormat& shape) {
 
 bool CaptureStream::allocate(uint32_t ring_bytes) {
   StreamFormat device;  // the defaults are the device's format
-  if (!converter_.configure(shaped_ ? shape_ : device, format_)) return false;
+  if (!converter_.configure(shaped_ ? shape_ : device, format_)) [[unlikely]] return false;
   const uint32_t frame = format_.frame_size();
   return ring_.allocate(allocator_, ring_bytes - ring_bytes % frame, frame);
 }

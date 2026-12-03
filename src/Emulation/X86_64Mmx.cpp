@@ -64,15 +64,15 @@ void X86_64Cpu::mmx_set(uint32_t index, uint64_t value) {
 X86_64Cpu::Step X86_64Cpu::mmx_instruction(GuestMemory& m, uint8_t op) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
   if (op == 0x77) {      // emms: the x87 registers are empty again
-    if (!finish_decode()) return bad_decode();
+    if (!finish_decode()) [[unlikely]] return bad_decode();
     s_.fpu_valid = 0;
     s_.rip += d_.position;
     return Step::Ok;
   }
-  if (!decode_modrm()) return bad_decode();
+  if (!decode_modrm()) [[unlikely]] return bad_decode();
   uint32_t imm = 0;
   if (op == 0x70 || op == 0x71 || op == 0x72 || op == 0x73 || op == 0xC4 || op == 0xC5) imm = static_cast<uint32_t>(next_imm(1, false));
-  if (!finish_decode()) return bad_decode();
+  if (!finish_decode()) [[unlikely]] return bad_decode();
   if (op == 0x2A || op == 0x2C || op == 0x2D) return mmx_convert(m, op);
   const uint32_t reg = d_.reg & 7, rm = d_.rm & 7;
   const bool memory = d_.mod != 3;
@@ -90,7 +90,7 @@ X86_64Cpu::Step X86_64Cpu::mmx_instruction(GuestMemory& m, uint8_t op) {
     case 0x6E: {      // movd / movq mm, r/m32/64
       const uint32_t size = d_.rex_w ? 8 : 4;
       uint64_t v = 0;
-      if (!read_rm(m, size, &v)) return Step::Fault;
+      if (!read_rm(m, size, &v)) [[unlikely]] return Step::Fault;
       mmx_enter();
       mmx_set(reg, v);
       return done();
@@ -98,39 +98,39 @@ X86_64Cpu::Step X86_64Cpu::mmx_instruction(GuestMemory& m, uint8_t op) {
     case 0x7E: {      // movd / movq r/m32/64, mm
       const uint32_t size = d_.rex_w ? 8 : 4;
       mmx_enter();
-      if (!write_rm(m, size, mmx_get(reg) & (size == 8 ? ~uint64_t{0} : 0xFFFFFFFFu))) return Step::Fault;
+      if (!write_rm(m, size, mmx_get(reg) & (size == 8 ? ~uint64_t{0} : 0xFFFFFFFFu))) [[unlikely]] return Step::Fault;
       return done();
     }
     case 0x6F:      // movq mm, mm/m64
-      if (!fetch()) return Step::Fault;
+      if (!fetch()) [[unlikely]] return Step::Fault;
       mmx_enter();
       mmx_set(reg, source);
       return done();
     case 0x7F:      // movq mm/m64, mm
       mmx_enter();
       if (memory) {
-        if (!store(m, memory_address(), 8, mmx_get(reg))) return Step::Fault;
+        if (!store(m, memory_address(), 8, mmx_get(reg))) [[unlikely]] return Step::Fault;
       } else {
         mmx_set(rm, mmx_get(reg));
       }
       return done();
     case 0xE7:      // movntq m64, mm
-      if (!memory) return fail(6);
+      if (!memory) [[unlikely]] return fail(6);
       mmx_enter();
-      if (!store(m, memory_address(), 8, mmx_get(reg))) return Step::Fault;
+      if (!store(m, memory_address(), 8, mmx_get(reg))) [[unlikely]] return Step::Fault;
       return done();
     case 0xF7: {      // maskmovq mm, mm: the bytes of the first register whose mask byte (second register) has the top bit set go to [rdi]
-      if (memory) return fail(6);
+      if (memory) [[unlikely]] return fail(6);
       mmx_enter();
       const uint64_t data = mmx_get(reg), mask = mmx_get(rm);
       const uint64_t base = (d_.segment == 1 ? s_.fs_base : d_.segment == 2 ? s_.gs_base : 0) + s_.r[7];
       for (uint32_t i = 0; i < 8; ++i)
         if ((mask >> (8 * i + 7)) & 1)
-          if (!store(m, base + i, 1, (data >> (8 * i)) & 0xFF)) return Step::Fault;
+          if (!store(m, base + i, 1, (data >> (8 * i)) & 0xFF)) [[unlikely]] return Step::Fault;
       return done();
     }
     case 0xD7: {      // pmovmskb r32, mm
-      if (memory) return fail(6);
+      if (memory) [[unlikely]] return fail(6);
       mmx_enter();
       uint32_t bits = 0;
       for (uint32_t i = 0; i < 8; ++i) bits |= static_cast<uint32_t>((mmx_get(rm) >> (8 * i + 7)) & 1) << i;
@@ -138,21 +138,21 @@ X86_64Cpu::Step X86_64Cpu::mmx_instruction(GuestMemory& m, uint8_t op) {
       return done();
     }
     case 0xC5: {      // pextrw r32, mm, imm8
-      if (memory) return fail(6);
+      if (memory) [[unlikely]] return fail(6);
       mmx_enter();
       set_reg(d_.reg, 4, lane(mmx_get(rm), 16, imm & 3));
       return done();
     }
     case 0xC4: {      // pinsrw mm, r32/m16, imm8
       uint64_t v = 0;
-      if (!read_rm(m, memory ? 2 : 4, &v)) return Step::Fault;
+      if (!read_rm(m, memory ? 2 : 4, &v)) [[unlikely]] return Step::Fault;
       mmx_enter();
       const uint32_t shift = 16 * (imm & 3);
       mmx_set(reg, (mmx_get(reg) & ~(uint64_t{0xFFFF} << shift)) | ((v & 0xFFFF) << shift));
       return done();
     }
     case 0x70: {      // pshufw mm, mm/m64, imm8
-      if (!fetch()) return Step::Fault;
+      if (!fetch()) [[unlikely]] return Step::Fault;
       mmx_enter();
       uint64_t out = 0;
       for (uint32_t i = 0; i < 4; ++i) out |= lane(source, 16, (imm >> (2 * i)) & 3) << (16 * i);
@@ -160,10 +160,10 @@ X86_64Cpu::Step X86_64Cpu::mmx_instruction(GuestMemory& m, uint8_t op) {
       return done();
     }
     case 0x71: case 0x72: case 0x73: {      // shifts of an MMX register by an immediate
-      if (memory) return fail(6);
+      if (memory) [[unlikely]] return fail(6);
       const uint32_t kind = d_.reg & 7, width = op == 0x71 ? 16 : op == 0x72 ? 32 : 64;
       const bool left = kind == 6, arithmetic = kind == 4;
-      if ((kind != 2 && kind != 4 && kind != 6) || (arithmetic && width == 64)) return fail(6);
+      if ((kind != 2 && kind != 4 && kind != 6) || (arithmetic && width == 64)) [[unlikely]] return fail(6);
       mmx_enter();
       const uint64_t value = mmx_get(rm);
       uint64_t out = 0;
@@ -179,7 +179,7 @@ X86_64Cpu::Step X86_64Cpu::mmx_instruction(GuestMemory& m, uint8_t op) {
       return done();
     }
     case 0xD6: {      // movq2dq xmm, mm (F3) / movdq2q mm, xmm (F2): register forms only
-      if (memory) return fail(6);
+      if (memory) [[unlikely]] return fail(6);
       mmx_enter();
       if (d_.rep) s_.xmm[d_.reg] = Xmm{mmx_get(rm), 0};
       else mmx_set(reg, s_.xmm[d_.rm].lo);
@@ -188,7 +188,7 @@ X86_64Cpu::Step X86_64Cpu::mmx_instruction(GuestMemory& m, uint8_t op) {
     default: break;
   }
   // The generic integer operations: the SSE core on 64-bit values.
-  if (!fetch()) return Step::Fault;
+  if (!fetch()) [[unlikely]] return Step::Fault;
   Xmm dst{mmx_get(reg), 0}, src{source, 0};
   uint8_t core_op = op;
   if (op == 0x68 || op == 0x69 || op == 0x6A) {      // punpckh: the same as punpckl of the upper halves
@@ -198,7 +198,7 @@ X86_64Cpu::Step X86_64Cpu::mmx_instruction(GuestMemory& m, uint8_t op) {
   } else if (op == 0x63 || op == 0x67 || op == 0x6B) {      // packs: the first source's lanes fill the low half, the second's the high half
     dst.hi = source;
   }
-  if (!sse_integer_core(core_op, dst, src)) return fail(6);
+  if (!sse_integer_core(core_op, dst, src)) [[unlikely]] return fail(6);
   mmx_enter();
   mmx_set(reg, dst.lo);
   return done();
@@ -212,13 +212,13 @@ bool X86_64Cpu::mmx_ssse3_opcode(uint32_t map, uint8_t op) const {
 
 X86_64Cpu::Step X86_64Cpu::mmx_ssse3(GuestMemory& m, uint32_t map, uint8_t op) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
-  if (!decode_modrm()) return bad_decode();
+  if (!decode_modrm()) [[unlikely]] return bad_decode();
   uint32_t imm = 0;
   if (map == 3) imm = static_cast<uint32_t>(next_imm(1, false));
-  if (!finish_decode()) return bad_decode();
+  if (!finish_decode()) [[unlikely]] return bad_decode();
   uint64_t source = 0;
   if (d_.mod != 3) {
-    if (!load(m, memory_address(), 8, &source)) return Step::Fault;
+    if (!load(m, memory_address(), 8, &source)) [[unlikely]] return Step::Fault;
   } else {
     source = mmx_get(d_.rm);
   }
@@ -303,7 +303,7 @@ X86_64Cpu::Step X86_64Cpu::mmx_convert(GuestMemory& m, uint8_t op) {
   if (op == 0x2A) {
     uint64_t source = 0;
     if (memory) {
-      if (!load(m, memory_address(), 8, &source)) return Step::Fault;
+      if (!load(m, memory_address(), 8, &source)) [[unlikely]] return Step::Fault;
     } else {
       source = mmx_get(rm);
     }
@@ -319,8 +319,8 @@ X86_64Cpu::Step X86_64Cpu::mmx_convert(GuestMemory& m, uint8_t op) {
   } else {
     Xmm source;
     if (memory) {
-      if (!load(m, memory_address(), 8, &source.lo)) return Step::Fault;
-      if (pd && !load(m, memory_address() + 8, 8, &source.hi)) return Step::Fault;
+      if (!load(m, memory_address(), 8, &source.lo)) [[unlikely]] return Step::Fault;
+      if (pd && !load(m, memory_address() + 8, 8, &source.hi)) [[unlikely]] return Step::Fault;
     } else {
       source = s_.xmm[rm];
     }

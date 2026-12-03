@@ -37,7 +37,7 @@ void copy_text(char* out, uint32_t capacity, ConstByteView text) {
 // ------------------------------------------------------------------ commands
 
 HciResult HciController::command(uint16_t opcode, ConstByteView params, uint32_t timeout_ms) {
-  if (!transport_.present()) return HciResult::Transport;
+  if (!transport_.present()) [[unlikely]] return HciResult::Transport;
   uint8_t packet[3 + kMaxCommandParams];
   ByteWriter out{ByteView(packet)};
   if (!build_command(opcode, params, out)) return HciResult::NoRoom;
@@ -47,7 +47,7 @@ HciResult HciController::command(uint16_t opcode, ConstByteView params, uint32_t
   answer_ = HciResult::Timeout;
   reply_size_ = 0;
   status_ = 0;
-  if (!transport_.send_command(out.written())) {
+  if (!transport_.send_command(out.written())) [[unlikely]] {
     waiting_ = false;
     return HciResult::Transport;
   }
@@ -65,7 +65,7 @@ HciResult HciController::command(uint16_t opcode, ConstByteView params, uint32_t
       }
       continue;
     }
-    if (!transport_.present()) { waiting_ = false; return HciResult::Transport; }
+    if (!transport_.present()) [[unlikely]] { waiting_ = false; return HciResult::Transport; }
     delay_us(100);
   }
   waiting_ = false;
@@ -514,7 +514,7 @@ HciResult HciController::disconnect(uint16_t handle, uint8_t reason) {
 
 HciResult HciController::send_acl(uint16_t handle, ConstByteView data, uint32_t timeout_ms) {
   const HciLink* l = link(handle);
-  if (!l || data.empty()) return HciResult::Malformed;
+  if (!l || data.empty()) [[unlikely]] return HciResult::Malformed;
   const bool own_buffers = l->le && info_.le_packets != 0;
   const uint32_t mtu = own_buffers ? info_.le_mtu : info_.acl_mtu;
   if (mtu == 0) return HciResult::NoRoom;
@@ -528,14 +528,14 @@ HciResult HciController::send_acl(uint16_t handle, ConstByteView data, uint32_t 
     while (*credits == 0 && round < limit) {                       // (the controller has no free buffer: wait for it to say so)
       if (drain_events() == 0) delay_us(100);
       ++round;
-      if (!link(handle)) return HciResult::Transport;
+      if (!link(handle)) [[unlikely]] return HciResult::Transport;
     }
     if (*credits == 0) return HciResult::Timeout;
     uint8_t packet[4 + kMaxAclData];
     ByteWriter out{ByteView(packet)};
     if (!build_acl(handle, sent == 0 ? kPbStart : kPbContinue, data.subview(sent, chunk), out)) return HciResult::NoRoom;
     --*credits;
-    if (!transport_.send_acl(out.written())) return HciResult::Transport;
+    if (!transport_.send_acl(out.written())) [[unlikely]] return HciResult::Transport;
     sent += chunk;
   }
   return HciResult::Ok;
@@ -581,7 +581,7 @@ HciResult HciController::pin_code_negative_reply(const BdAddr& address) { return
 HciResult HciController::user_passkey_negative_reply(const BdAddr& address) { return address_command(kOpUserPasskeyNegativeReply, address); }
 
 HciResult HciController::pin_code_reply(const BdAddr& address, ConstByteView pin) {
-  if (pin.empty() || pin.size() > 16) return HciResult::Malformed;
+  if (pin.empty() || pin.size() > 16) [[unlikely]] return HciResult::Malformed;
   uint8_t more[17] = {};
   more[0] = static_cast<uint8_t>(pin.size());
   ByteView(more).subview(1, pin.size()).copy_from(pin);
@@ -643,7 +643,7 @@ HciResult HciController::start_le_scan(bool active) {
   out.u8(0);                                                       // public address, accept every advertiser
   out.u8(0);
   HciResult r = command(kOpLeSetScanParameters, out.written());
-  if (r != HciResult::Ok) return r;
+  if (r != HciResult::Ok) [[unlikely]] return r;
   const uint8_t enable[2] = {1, 0};
   r = command(kOpLeSetScanEnable, ConstByteView(enable, 2));
   le_scanning_ = r == HciResult::Ok;
@@ -675,10 +675,10 @@ HciResult HciController::initialize() {
   device_count_ = 0;
   for (HciLink& l : links_) l.used = false;
   HciResult r = command(kOpReset, ConstByteView(), 5000);
-  if (r != HciResult::Ok) return r;
+  if (r != HciResult::Ok) [[unlikely]] return r;
   inquiring_ = le_scanning_ = false;
   r = command(kOpReadLocalVersion);
-  if (r != HciResult::Ok) return r;
+  if (r != HciResult::Ok) [[unlikely]] return r;
   {
     ByteReader in(reply());
     in.skip(1);
@@ -687,18 +687,18 @@ HciResult HciController::initialize() {
     info_.lmp_version = in.u8();
     info_.manufacturer = in.le16();
     info_.lmp_subversion = in.le16();
-    if (!in.ok()) return HciResult::Malformed;
+    if (!in.ok()) [[unlikely]] return HciResult::Malformed;
   }
   r = command(kOpReadBdAddr);
-  if (r != HciResult::Ok) return r;
+  if (r != HciResult::Ok) [[unlikely]] return r;
   {
     ByteReader in(reply());
     in.skip(1);
     in.read_into(ByteView(info_.address.b, 6));
-    if (!in.ok()) return HciResult::Malformed;
+    if (!in.ok()) [[unlikely]] return HciResult::Malformed;
   }
   r = command(kOpReadBufferSize);
-  if (r != HciResult::Ok) return r;
+  if (r != HciResult::Ok) [[unlikely]] return r;
   {
     ByteReader in(reply());
     in.skip(1);
@@ -706,7 +706,7 @@ HciResult HciController::initialize() {
     info_.sco_mtu = in.u8();
     info_.acl_packets = in.le16();
     info_.sco_packets = in.le16();
-    if (!in.ok() || info_.acl_mtu == 0 || info_.acl_packets == 0) return HciResult::Malformed;
+    if (!in.ok() || info_.acl_mtu == 0 || info_.acl_packets == 0) [[unlikely]] return HciResult::Malformed;
   }
   r = command(kOpReadLocalFeatures);
   if (r == HciResult::Ok) {

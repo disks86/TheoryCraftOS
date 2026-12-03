@@ -74,8 +74,8 @@ bool normalize_path(StringView path_and_query, String* out) {
   }
   out->clear();
   for (uint32_t i = 0; i < count; ++i)
-    if (!out->push_back('/') || !out->append(kept[i])) return false;
-  if ((count == 0 || directory) && !out->push_back('/')) return false;
+    if (!out->push_back('/') || !out->append(kept[i])) [[unlikely]] return false;
+  if ((count == 0 || directory) && !out->push_back('/')) [[unlikely]] return false;
   return out->append(query);
 }
 
@@ -90,15 +90,15 @@ bool HttpUrl::literal_address(IpAddress* address) const {
     return true;
   }
   Ipv4Address v4;
-  if (!parse_ipv4(h, &v4)) return false;
+  if (!parse_ipv4(h, &v4)) [[unlikely]] return false;
   *address = IpAddress(v4);
   return true;
 }
 
 bool HttpUrl::assign_text(String* out) const {
   out->clear();
-  if (!out->append(https ? "https://" : "http://") || !out->append(host.view())) return false;
-  if (!default_port() && (!out->push_back(':') || !out->append_uint(port))) return false;
+  if (!out->append(https ? "https://" : "http://") || !out->append(host.view())) [[unlikely]] return false;
+  if (!default_port() && (!out->push_back(':') || !out->append_uint(port))) [[unlikely]] return false;
   return out->append(path.view());
 }
 
@@ -127,7 +127,7 @@ bool parse_http_url(StringView text, HttpUrl* out) {
     const uint64_t close = authority.find(']');
     if (close == StringView::npos) return false;
     Ipv6Address literal;
-    if (!parse_ipv6(authority.substr(1, close - 1), &literal)) return false;
+    if (!parse_ipv6(authority.substr(1, close - 1), &literal)) [[unlikely]] return false;
     host = authority.first(close + 1);
     if (close + 1 < authority.size()) {
       if (authority[close + 1] != ':') return false;
@@ -155,10 +155,10 @@ bool parse_http_url(StringView text, HttpUrl* out) {
   if (hash != StringView::npos) rest = rest.first(hash);
   out->https = https;
   out->port = static_cast<uint16_t>(port);
-  if (!out->host.assign(host)) return false;
+  if (!out->host.assign(host)) [[unlikely]] return false;
   String raw(out->allocator());
   if (rest.empty() || rest[0] == '?') {
-    if (!raw.push_back('/')) return false;
+    if (!raw.push_back('/')) [[unlikely]] return false;
   }
   return raw.append(rest) && normalize_path(raw.view(), &out->path);
 }
@@ -193,19 +193,19 @@ bool resolve_http_reference(const HttpUrl& base, StringView reference, HttpUrl* 
   }
   out->https = base.https;
   out->port = base.port;
-  if (!out->host.assign(base.host.view())) return false;
+  if (!out->host.assign(base.host.view())) [[unlikely]] return false;
   String merged(base.allocator());
   if (reference[0] == '/') {
-    if (!merged.append(reference)) return false;
+    if (!merged.append(reference)) [[unlikely]] return false;
   } else if (reference[0] == '?') {   // the same path with another query
     const uint64_t q = base.path.view().find('?');
-    if (!merged.append(q == StringView::npos ? base.path.view() : base.path.view().first(q)) || !merged.append(reference)) return false;
+    if (!merged.append(q == StringView::npos ? base.path.view() : base.path.view().first(q)) || !merged.append(reference)) [[unlikely]] return false;
   } else {   // relative to the folder of the base path
     const StringView base_path = base.path.view();
     const uint64_t q = base_path.find('?');
     const StringView without_query = q == StringView::npos ? base_path : base_path.first(q);
     const uint64_t slash = without_query.rfind('/');
-    if (!merged.append(slash == StringView::npos ? StringView("/") : without_query.first(slash + 1)) || !merged.append(reference)) return false;
+    if (!merged.append(slash == StringView::npos ? StringView("/") : without_query.first(slash + 1)) || !merged.append(reference)) [[unlikely]] return false;
   }
   return normalize_path(merged.view(), &out->path);
 }

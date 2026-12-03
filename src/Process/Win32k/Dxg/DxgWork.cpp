@@ -50,17 +50,17 @@ class Locked {
 
 uint32_t create_context_common(Session& s, Call& call, uint64_t arg, bool with_buffers) {
   UserBlock b;
-  if (!b.load(call, arg, with_buffers ? sizeof_create_context : sizeof_create_context_virtual)) return load_failure(arg);
+  if (!b.load(call, arg, with_buffers ? sizeof_create_context : sizeof_create_context_virtual)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(0);
   const uint32_t node = b.u32(4), affinity = b.u32(8);
   if (device == 0) return kStatusInvalidParameter;
   if (node != 0 || affinity > 1) return kStatusInvalidParameter;      // (one engine)
   Locked g(s);
   ProcessState& ps = s.state();
-  if (!ps.find_device(device)) return status::kInvalidHandle;
+  if (!ps.find_device(device)) [[unlikely]] return status::kInvalidHandle;
   dxgk::Handle context = 0;
   uint32_t st = s.kernel().create_context(s.pid(), device, dxgk::ContextPriority::Normal, &context);
-  if (st != status::kSuccess) return st;
+  if (st != status::kSuccess) [[unlikely]] return st;
   ContextRecord rec;
   rec.context = context;
   rec.device = device;
@@ -86,12 +86,12 @@ uint32_t create_context_virtual(Session& s, Call& call, uint64_t arg) { return c
 
 uint32_t destroy_context(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_handle)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_handle)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle context = b.u32(0);
   if (context == 0) return kStatusInvalidParameter;
   Locked g(s);
   const uint32_t st = s.kernel().destroy_context(s.pid(), context);
-  if (st != status::kSuccess) return st;
+  if (st != status::kSuccess) [[unlikely]] return st;
   ProcessState& ps = s.state();
   for (uint64_t i = 0; i < ps.contexts.count(); ++i)
     if (ps.contexts[i].context == context) {
@@ -110,25 +110,25 @@ constexpr uint32_t kStatusPrivilegeNotHeld = 0xC0000061u;
 
 uint32_t get_priority(Session& s, Call& call, uint64_t arg, bool in_process) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_context_priority)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_context_priority)) [[unlikely]] return load_failure(arg);
   if (b.u32(0) == 0) return kStatusInvalidParameter;
   Locked g(s);
   ContextRecord* c = s.state().find_context(b.u32(0));
-  if (!c) return status::kInvalidHandle;
+  if (!c) [[unlikely]] return status::kInvalidHandle;
   return put32(call, arg, 4, static_cast<uint32_t>(in_process ? c->in_process_priority : c->priority)) ? status::kSuccess : kStatusAccessViolation;
 }
 
 uint32_t set_priority(Session& s, Call& call, uint64_t arg, bool in_process) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_context_priority)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_context_priority)) [[unlikely]] return load_failure(arg);
   if (b.u32(0) == 0) return kStatusInvalidParameter;
   const int32_t priority = b.i32(4);
   if (priority < kMinPriority || priority > kMaxPriority) return kStatusInvalidParameter;
   Locked g(s);
   ContextRecord* c = s.state().find_context(b.u32(0));
-  if (!c) return status::kInvalidHandle;
+  if (!c) [[unlikely]] return status::kInvalidHandle;
   const uint32_t st = s.kernel().set_context_priority(s.pid(), c->context, priority, in_process);
-  if (st != status::kSuccess) return st;
+  if (st != status::kSuccess) [[unlikely]] return st;
   (in_process ? c->in_process_priority : c->priority) = priority;
   return status::kSuccess;
 }
@@ -154,7 +154,7 @@ bool target_process(Call& call, uint64_t handle, uint64_t* pid) {
 uint32_t set_process_class(Session& s, Call& call, uint64_t handle) {
   const uint32_t priority_class = call.arg32(1);
   uint64_t pid = 0;
-  if (!target_process(call, handle, &pid)) return status::kInvalidHandle;
+  if (!target_process(call, handle, &pid)) [[unlikely]] return status::kInvalidHandle;
   if (priority_class >= gpusched::kPriorityClasses) return kStatusInvalidParameter;
   return s.kernel().set_process_priority_class(pid, static_cast<gpusched::PriorityClass>(priority_class));
 }
@@ -162,11 +162,11 @@ uint32_t set_process_class(Session& s, Call& call, uint64_t handle) {
 uint32_t get_process_class(Session& s, Call& call, uint64_t handle) {
   const uint64_t out = call.arg(1);
   uint64_t pid = 0;
-  if (!target_process(call, handle, &pid)) return status::kInvalidHandle;
+  if (!target_process(call, handle, &pid)) [[unlikely]] return status::kInvalidHandle;
   if (!out) return kStatusInvalidParameter;
   gpusched::PriorityClass priority_class = gpusched::PriorityClass::Normal;
   const uint32_t st = s.kernel().get_process_priority_class(pid, &priority_class);
-  if (st != status::kSuccess) return st;
+  if (st != status::kSuccess) [[unlikely]] return st;
   return call.write_u32(out, static_cast<uint32_t>(priority_class)) ? status::kSuccess : kStatusAccessViolation;
 }
 
@@ -176,7 +176,7 @@ constexpr uint32_t kRenderNullRendering = 1u << 3, kRenderKm = 1u << 5;
 
 uint32_t render(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_render_head)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_render_head)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle context = b.u32(0);
   const uint32_t offset = b.u32(4), length = b.u32(8), allocation_count = b.u32(12), patch_count = b.u32(16);
   const uint32_t flags = b.u32(68);
@@ -187,11 +187,11 @@ uint32_t render(Session& s, Call& call, uint64_t arg) {
 
   Locked g(s);
   ContextRecord* rec = s.state().find_context(context);
-  if (!rec) return status::kInvalidHandle;
+  if (!rec) [[unlikely]] return status::kInvalidHandle;
   if (rec->region_size == 0) return kStatusInvalidParameter;      // (a virtual context has no DMA buffer)
   // Copies out of the caller's buffers: what is run is what was read here.
   ByteBuffer commands(s.allocator());
-  if (!commands.put_zeros(length)) return status::kNoMemory;
+  if (!commands.put_zeros(length)) [[unlikely]] return status::kNoMemory;
   if (!call.read(rec->region_base + offset, commands.writable_view())) return kStatusAccessViolation;
   List<dxgk::Handle> allocations(s.allocator());
   for (uint32_t i = 0; i < allocation_count; ++i) {
@@ -200,7 +200,7 @@ uint32_t render(Session& s, Call& call, uint64_t arg) {
   }
   const uint32_t st = (flags & kRenderNullRendering) ? status::kSuccess
                                                        : s.kernel().render(s.pid(), context, commands.view(), ArrayView<const dxgk::Handle>(allocations.view()));
-  if (st != status::kSuccess) return st;
+  if (st != status::kSuccess) [[unlikely]] return st;
   // The driver goes on with the same buffers (the commands are copied; nothing is left in them that the kernel needs).
   const uint64_t base = rec->region_base;
   const bool wrote = put64(call, arg, 24, base) && put32(call, arg, 32, static_cast<uint32_t>(kCommandBufferBytes)) && put64(call, arg, 40, base + kAllocationListOffset) &&
@@ -226,19 +226,19 @@ uint32_t present_to_window(Session& s, dxgk::Handle source, uint32_t window, boo
   Locked g(s);
   dxgk::AllocationInfo info;
   uint32_t st = s.kernel().query_allocation(s.pid(), source, &info);
-  if (st != status::kSuccess) return st;
+  if (st != status::kSuccess) [[unlikely]] return st;
   const dxgk::Format f = info.desc.format;
   if (!dxgk::is_plain_bgra(f) && !dxgk::is_rgba_order(f) && f != dxgk::Format::X8R8G8B8) return kStatusNotSupported;
   dxgk::LockResult view;
   st = s.kernel().lock(s.pid(), source, dxgk::kLockReadOnly, 0, &view);
-  if (st != status::kSuccess) return st;
+  if (st != status::kSuccess) [[unlikely]] return st;
   user::present_to_window_locked(window, view.data, info.desc.width, info.desc.height, view.pitch, dxgk::is_rgba_order(f));
   return s.kernel().unlock(s.pid(), source);
 }
 
 uint32_t present(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_present_head)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_present_head)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle first = b.u32(0);
   const dxgk::Handle source = b.u32(20), destination = b.u32(24);
   const uint32_t flags = b.u32(88);
@@ -284,7 +284,7 @@ uint32_t present(Session& s, Call& call, uint64_t arg) {
     if (!(flags & kPresentSrcRectValid)) {
       dxgk::AllocationInfo info;
       const uint32_t st = s.kernel().query_allocation(s.pid(), source, &info);
-      if (st != status::kSuccess) return st;
+      if (st != status::kSuccess) [[unlikely]] return st;
       w = info.desc.width, h = info.desc.height;
     }
     if (static_cast<uint32_t>(dest_w) != w || static_cast<uint32_t>(dest_h) != h) return kStatusNotSupported;
@@ -301,7 +301,7 @@ uint32_t present(Session& s, Call& call, uint64_t arg) {
           context = c.context;
           break;
         }
-    if (!context) return status::kInvalidHandle;
+    if (!context) [[unlikely]] return status::kInvalidHandle;
   }
   return s.kernel().present(s.pid(), context, args);
 }
@@ -312,7 +312,7 @@ constexpr uint32_t kEscapeDriverPrivate = 0;
 
 uint32_t escape(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_escape)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_escape)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(4);
   const uint32_t type = b.u32(8);
   const uint64_t data = b.u64(16);
@@ -335,11 +335,11 @@ uint32_t escape(Session& s, Call& call, uint64_t arg) {
       return kStatusPrivilegeNotHeld;
   }
   // (not cleared: the kernel writes every byte of the reply below reply_bytes, and only those go back - Kernel::escape)
-  if (!reply.append_unwritten(size)) return status::kNoMemory;
+  if (!reply.append_unwritten(size)) [[unlikely]] return status::kNoMemory;
   uint32_t reply_bytes = 0;
   const uint32_t st = s.kernel().escape(s.pid(), device, request.view(), reply.writable_view(), &reply_bytes);
-  if (st != status::kSuccess) return st;
-  if (reply_bytes > size) return status::kInvalidDeviceState;
+  if (st != status::kSuccess) [[unlikely]] return st;
+  if (reply_bytes > size) [[unlikely]] return status::kInvalidDeviceState;
   // (the reply goes into the same buffer, as private driver data does)
   return reply_bytes == 0 || call.write(data, reply.view().first(reply_bytes)) ? status::kSuccess : kStatusAccessViolation;
 }

@@ -55,7 +55,7 @@ Status SftpFileSystem::map_status(uint32_t code) {
 }
 
 Status SftpFileSystem::status_of(uint8_t reply_type, ConstByteView reply) {
-  if (reply_type != kStatus) return Status::IoError;
+  if (reply_type != kStatus) [[unlikely]] return Status::IoError;
   SshReader r(reply);
   const uint32_t code = r.u32();
   return r.ok() ? map_status(code) : Status::Network;
@@ -114,11 +114,11 @@ class SftpFileSystem::File final : public IFile {
         w.string(handle_.view());
         w.u64(offset + position);
         w.u32(length);
-        if (!w.ok()) return Status::OutOfMemory;
+        if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
         ids[count] = server_->next_id++;
         lengths[count] = length;
         const Status s = fs_.send_request(*server_, kRead, ids[count], body.view());
-        if (s != Status::Ok) {
+        if (s != Status::Ok) [[unlikely]] {
           *transferred = done;
           return s;
         }
@@ -135,7 +135,7 @@ class SftpFileSystem::File final : public IFile {
         uint8_t type = 0;
         ByteBuffer reply(fs_.allocator_);
         const Status s = fs_.read_reply(*server_, &id, &type, &reply);
-        if (s != Status::Ok) {
+        if (s != Status::Ok) [[unlikely]] {
           *transferred = valid;
           return s;
         }
@@ -167,7 +167,7 @@ class SftpFileSystem::File final : public IFile {
         chunk_start += lengths[i];
       }
       done = valid;
-      if (result != Status::Ok) {
+      if (result != Status::Ok) [[unlikely]] {
         *transferred = done;
         return result;
       }
@@ -180,7 +180,7 @@ class SftpFileSystem::File final : public IFile {
   Status write(uint64_t offset, ConstByteView data, uint64_t* transferred) override {
     kernel::ScopedRecursiveMutex lock(fs_.mutex_);
     *transferred = 0;
-    if (!writable_) return Status::ReadOnly;
+    if (!writable_) [[unlikely]] return Status::ReadOnly;
     if (!usable()) return Status::Network;
     uint64_t done = 0;
     while (done < data.size()) {
@@ -194,11 +194,11 @@ class SftpFileSystem::File final : public IFile {
         w.string(handle_.view());
         w.u64(offset + position);
         w.string(data.subview(position, length));
-        if (!w.ok()) return Status::OutOfMemory;
+        if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
         ids[count] = server_->next_id++;
         lengths[count] = length;
         const Status s = fs_.send_request(*server_, kWrite, ids[count], body.view());
-        if (s != Status::Ok) {
+        if (s != Status::Ok) [[unlikely]] {
           *transferred = done;
           return s;
         }
@@ -211,7 +211,7 @@ class SftpFileSystem::File final : public IFile {
         uint8_t type = 0;
         ByteBuffer reply(fs_.allocator_);
         const Status s = fs_.read_reply(*server_, &id, &type, &reply);
-        if (s != Status::Ok) {
+        if (s != Status::Ok) [[unlikely]] {
           *transferred = done;
           return s;
         }
@@ -227,7 +227,7 @@ class SftpFileSystem::File final : public IFile {
         }
       }
       if (offset + done > size_) size_ = offset + done;
-      if (result != Status::Ok) {
+      if (result != Status::Ok) [[unlikely]] {
         *transferred = done;
         return result;
       }
@@ -238,17 +238,17 @@ class SftpFileSystem::File final : public IFile {
 
   Status resize(uint64_t new_size) override {
     kernel::ScopedRecursiveMutex lock(fs_.mutex_);
-    if (!writable_) return Status::ReadOnly;
+    if (!writable_) [[unlikely]] return Status::ReadOnly;
     if (!usable()) return Status::Network;
     ByteBuffer body(fs_.allocator_), reply(fs_.allocator_);
     SshWriter w(&body);
     w.string(handle_.view());
     w.u32(1);   // attributes: the size
     w.u64(new_size);
-    if (!w.ok()) return Status::OutOfMemory;
+    if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
     uint8_t type = 0;
     Status s = fs_.call(*server_, kFsetstat, body.view(), &type, &reply, false);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     s = status_of(type, reply.view());
     if (s == Status::Ok) size_ = new_size;
     return s;
@@ -321,10 +321,10 @@ class SftpFileSystem::Directory final : public IDirectory {
     ByteBuffer body(fs_.allocator_), reply(fs_.allocator_);
     SshWriter w(&body);
     w.string(handle_.view());
-    if (!w.ok()) return Status::OutOfMemory;
+    if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
     uint8_t type = 0;
     Status s = fs_.call(*server_, kReaddir, body.view(), &type, &reply, false);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     if (type == kStatus) {
       s = status_of(type, reply.view());
       if (s == Status::EndOfDirectory) {
@@ -357,7 +357,7 @@ class SftpFileSystem::Directory final : public IDirectory {
       e.type = directory ? NodeType::Directory : NodeType::File;
       e.size = directory || !a.has_size() ? 0 : a.size;
       e.read_only = a.read_only();
-      if (!batch_.push_back(e)) return Status::OutOfMemory;
+      if (!batch_.push_back(e)) [[unlikely]] return Status::OutOfMemory;
     }
     if (!r.ok()) return Status::Network;
     if (batch_.count() == 0 && count == 0) eof_ = true;
@@ -416,9 +416,9 @@ bool SftpFileSystem::trust_key(StringView host, String* key) {
   uint16_t port = 22;
   split_host_port(host, 22, &name, &port);
   key->clear();
-  if (!key->append("sftp:")) return false;
+  if (!key->append("sftp:")) [[unlikely]] return false;
   for (char c : name) {
-    if (!key->push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c)) return false;
+    if (!key->push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c)) [[unlikely]] return false;
   }
   return key->push_back(':') && key->append_uint(port);
 }
@@ -464,17 +464,17 @@ Status SftpFileSystem::ensure_connected(Server& server) {
   SharedPointer<ITcpSocket> socket;
   INetworkStack* stack = nullptr;
   Status s = network_.connect(server.name.view(), server.port, 10000, &socket, &stack);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   UniquePointer<SshSession> ssh = UniquePointer<SshSession>::make(allocator_, *stack, util::move(socket), allocator_, random_);
-  if (!ssh) return Status::OutOfMemory;
+  if (!ssh) [[unlikely]] return Status::OutOfMemory;
   String key(allocator_);
-  if (!trust_key(server.host.view(), &key)) return Status::OutOfMemory;
+  if (!trust_key(server.host.view(), &key)) [[unlikely]] return Status::OutOfMemory;
   s = ssh->handshake(trust_, key.view());
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   s = ssh->login_password(server.user.view(), server.password.view());
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   s = ssh->open_subsystem("sftp");
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   // SSH_FXP_INIT with version 3; the answer is the server's version (the lower of the two).
   {
     ByteBuffer init(allocator_);
@@ -482,20 +482,20 @@ Status SftpFileSystem::ensure_connected(Server& server) {
     w.u32(5);
     w.u8(kInit);
     w.u32(3);
-    if (!w.ok()) return Status::OutOfMemory;
+    if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
     s = ssh->send(init.view());
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     uint8_t head[5];
     s = ssh->receive(head, 5);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     const uint32_t length = (uint32_t{head[0]} << 24) | (uint32_t{head[1]} << 16) | (uint32_t{head[2]} << 8) | head[3];
     if (length < 5 || length > kMaxReply || head[4] != kVersion) return Status::Network;
     ByteBuffer rest(allocator_);
-    if (!rest.put_zeros(length - 1)) return Status::OutOfMemory;
+    if (!rest.put_zeros(length - 1)) [[unlikely]] return Status::OutOfMemory;
     s = ssh->receive(rest.writable_view().data(), static_cast<uint32_t>(length - 1));
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     SshReader r(rest.view());
-    if (r.u32() < 3) return Status::Unsupported;
+    if (r.u32() < 3) [[unlikely]] return Status::Unsupported;
   }
   server.ssh = util::move(ssh);
   server.next_id = 1;
@@ -510,7 +510,7 @@ Status SftpFileSystem::send_request(Server& server, uint8_t type, uint32_t id, C
   w.u8(type);
   w.u32(id);
   w.raw(body);
-  if (!w.ok()) return Status::OutOfMemory;
+  if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
   if (!server.ssh) return Status::Network;
   return server.ssh->send(packet.view());
 }
@@ -529,14 +529,14 @@ Status SftpFileSystem::read_reply(Server& server, uint32_t* id, uint8_t* type, B
   *id = (uint32_t{head[5]} << 24) | (uint32_t{head[6]} << 16) | (uint32_t{head[7]} << 8) | head[8];
   reply->clear();
   if (length == 5) return Status::Ok;
-  if (!reply->put_zeros(length - 5)) return Status::OutOfMemory;
+  if (!reply->put_zeros(length - 5)) [[unlikely]] return Status::OutOfMemory;
   return server.ssh->receive(reply->writable_view().data(), length - 5);
 }
 
 Status SftpFileSystem::call(Server& server, uint8_t type, ConstByteView body, uint8_t* reply_type, ByteBuffer* reply, bool retry) {
   for (int attempt = 0; attempt < 2; ++attempt) {
     Status s = ensure_connected(server);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     const uint32_t id = server.next_id++;
     s = send_request(server, type, id, body);
     uint32_t reply_id = 0;
@@ -558,7 +558,7 @@ Status SftpFileSystem::stat_remote(Server& server, StringView remote, bool follo
   ByteBuffer body(allocator_), reply(allocator_);
   SshWriter w(&body);
   w.string(remote);
-  if (!w.ok()) return Status::OutOfMemory;
+  if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
   uint8_t type = 0;
   Status s = call(server, follow ? kStat : kLstat, body.view(), &type, &reply);
   if (s != Status::Ok) return s;
@@ -574,7 +574,7 @@ Status SftpFileSystem::close_handle(Server& server, ConstByteView handle) {
   ByteBuffer body(allocator_), reply(allocator_);
   SshWriter w(&body);
   w.string(handle);
-  if (!w.ok()) return Status::OutOfMemory;
+  if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
   uint8_t type = 0;
   const Status s = call(server, kClose, body.view(), &type, &reply, false);
   return s != Status::Ok ? s : status_of(type, reply.view());
@@ -590,35 +590,35 @@ bool SftpFileSystem::parse(StringView path, Parsed* out) const {
     if (is_dot(component)) continue;
     if (component.equals("..") || component.size() > 255) return false;
     if (depth == 0) {
-      if (!out->server.assign(component)) return false;
+      if (!out->server.assign(component)) [[unlikely]] return false;
     } else {
-      if (!out->remote.push_back('/') || !out->remote.append(component)) return false;
+      if (!out->remote.push_back('/') || !out->remote.append(component)) [[unlikely]] return false;
       out->last.assign(component);
     }
     ++depth;
   }
-  if (out->remote.empty() && !out->server.empty() && !out->remote.push_back('/')) return false;
+  if (out->remote.empty() && !out->server.empty() && !out->remote.push_back('/')) [[unlikely]] return false;
   return true;
 }
 
 Status SftpFileSystem::open_directory(StringView path, UniquePointer<IDirectory>* directory) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed where(allocator_);
-  if (!parse(path, &where)) return Status::InvalidPath;
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
   if (where.server.empty()) {
     UniquePointer<ListDirectory> list = UniquePointer<ListDirectory>::make(allocator_, allocator_);
-    if (!list) return Status::OutOfMemory;
+    if (!list) [[unlikely]] return Status::OutOfMemory;
     for (const SharedPointer<Server>& v : servers_.view())
-      if (!list->add(v->host.view())) return Status::OutOfMemory;
+      if (!list->add(v->host.view())) [[unlikely]] return Status::OutOfMemory;
     *directory = UniquePointer<IDirectory>(util::move(list));
     return Status::Ok;
   }
   SharedPointer<Server> server = find_server(where.server.view(), true);
-  if (!server) return Status::OutOfMemory;
+  if (!server) [[unlikely]] return Status::OutOfMemory;
   ByteBuffer body(allocator_), reply(allocator_);
   SshWriter w(&body);
   w.string(where.remote.view());
-  if (!w.ok()) return Status::OutOfMemory;
+  if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
   uint8_t type = 0;
   Status s = call(*server, kOpendir, body.view(), &type, &reply);
   if (s != Status::Ok) return s;
@@ -630,7 +630,7 @@ Status SftpFileSystem::open_directory(StringView path, UniquePointer<IDirectory>
   const ConstByteView handle = r.string(256);
   if (!r.ok()) return Status::Network;
   UniquePointer<IDirectory> dir = UniquePointer<IDirectory>::make_as<Directory>(allocator_, *this, server, handle, where.remote.view());
-  if (!dir) return Status::OutOfMemory;
+  if (!dir) [[unlikely]] return Status::OutOfMemory;
   *directory = util::move(dir);
   return Status::Ok;
 }
@@ -638,12 +638,12 @@ Status SftpFileSystem::open_directory(StringView path, UniquePointer<IDirectory>
 Status SftpFileSystem::stat(StringView path, DirectoryEntry* entry) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed where(allocator_);
-  if (!parse(path, &where)) return Status::InvalidPath;
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
   *entry = DirectoryEntry();
   entry->type = NodeType::Directory;
   if (where.server.empty()) return Status::Ok;
   SharedPointer<Server> server = find_server(where.server.view(), true);
-  if (!server) return Status::OutOfMemory;
+  if (!server) [[unlikely]] return Status::OutOfMemory;
   Attributes a;
   const Status s = stat_remote(*server, where.remote.view(), true, &a);
   if (s != Status::Ok) return s;
@@ -657,10 +657,10 @@ Status SftpFileSystem::stat(StringView path, DirectoryEntry* entry) {
 Status SftpFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IFile>* file) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed where(allocator_);
-  if (!parse(path, &where)) return Status::InvalidPath;
-  if (where.server.empty() || where.at_root()) return Status::IsADirectory;
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
+  if (where.server.empty() || where.at_root()) [[unlikely]] return Status::IsADirectory;
   SharedPointer<Server> server = find_server(where.server.view(), true);
-  if (!server) return Status::OutOfMemory;
+  if (!server) [[unlikely]] return Status::OutOfMemory;
   uint32_t flags = kFlagRead;
   bool create = false;
   switch (mode) {
@@ -675,7 +675,7 @@ Status SftpFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<I
   w.u32(flags);
   if (create) write_permissions(w, 0644);
   else w.u32(0);
-  if (!w.ok()) return Status::OutOfMemory;
+  if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
   uint8_t type = 0;
   Status s = call(*server, kOpen, body.view(), &type, &reply);
   if (s != Status::Ok) return s;
@@ -683,7 +683,7 @@ Status SftpFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<I
     s = status_of(type, reply.view());
     if (s == Status::IoError || s == Status::Ok) {   // (the generic failure of a server that will not open a folder, or a name that is taken)
       Attributes a;
-      if (stat_remote(*server, where.remote.view(), true, &a) == Status::Ok && a.directory()) return Status::IsADirectory;
+      if (stat_remote(*server, where.remote.view(), true, &a) == Status::Ok && a.directory()) [[unlikely]] return Status::IsADirectory;
     }
     return s == Status::Ok ? Status::IoError : s;
   }
@@ -695,7 +695,7 @@ Status SftpFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<I
   ByteBuffer fbody(allocator_), freply(allocator_);
   SshWriter fw(&fbody);
   fw.string(handle.view());
-  if (!fw.ok()) return Status::OutOfMemory;
+  if (!fw.ok()) [[unlikely]] return Status::OutOfMemory;
   s = call(*server, kFstat, fbody.view(), &type, &freply, false);
   Attributes a;
   if (s == Status::Ok && type == kAttrs) {
@@ -710,7 +710,7 @@ Status SftpFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<I
     return s != Status::Ok ? s : Status::IsADirectory;
   }
   UniquePointer<IFile> opened = UniquePointer<IFile>::make_as<File>(allocator_, *this, server, handle.view(), a.has_size() ? a.size : 0, mode != OpenMode::Read);
-  if (!opened) return Status::OutOfMemory;
+  if (!opened) [[unlikely]] return Status::OutOfMemory;
   *file = util::move(opened);
   return Status::Ok;
 }
@@ -718,18 +718,18 @@ Status SftpFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<I
 Status SftpFileSystem::create_directory(StringView path) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed where(allocator_);
-  if (!parse(path, &where)) return Status::InvalidPath;
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
   if (where.server.empty() || where.at_root()) return Status::AlreadyExists;
   SharedPointer<Server> server = find_server(where.server.view(), true);
-  if (!server) return Status::OutOfMemory;
+  if (!server) [[unlikely]] return Status::OutOfMemory;
   ByteBuffer body(allocator_), reply(allocator_);
   SshWriter w(&body);
   w.string(where.remote.view());
   write_permissions(w, 0755);
-  if (!w.ok()) return Status::OutOfMemory;
+  if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
   uint8_t type = 0;
   Status s = call(*server, kMkdir, body.view(), &type, &reply);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   s = status_of(type, reply.view());
   if (s == Status::IoError) {   // (servers say "failure" for a name that is taken)
     Attributes a;
@@ -741,17 +741,17 @@ Status SftpFileSystem::create_directory(StringView path) {
 Status SftpFileSystem::remove(StringView path) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed where(allocator_);
-  if (!parse(path, &where)) return Status::InvalidPath;
-  if (where.server.empty() || where.at_root()) return Status::AccessDenied;
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
+  if (where.server.empty() || where.at_root()) [[unlikely]] return Status::AccessDenied;
   SharedPointer<Server> server = find_server(where.server.view(), true);
-  if (!server) return Status::OutOfMemory;
+  if (!server) [[unlikely]] return Status::OutOfMemory;
   Attributes a;
   Status s = stat_remote(*server, where.remote.view(), false, &a);   // (a link is removed, not what it points to)
   if (s != Status::Ok) return s;
   ByteBuffer body(allocator_), reply(allocator_);
   SshWriter w(&body);
   w.string(where.remote.view());
-  if (!w.ok()) return Status::OutOfMemory;
+  if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
   uint8_t type = 0;
   s = call(*server, a.directory() ? kRmdir : kRemove, body.view(), &type, &reply);
   if (s != Status::Ok) return s;
@@ -769,11 +769,11 @@ Status SftpFileSystem::remove(StringView path) {
 Status SftpFileSystem::rename(StringView from, StringView to) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed a(allocator_), b(allocator_);
-  if (!parse(from, &a) || !parse(to, &b)) return Status::InvalidPath;
-  if (a.server.empty() || b.server.empty() || a.at_root() || b.at_root()) return Status::AccessDenied;
-  if (!a.server.view().equals_ignore_case(b.server.view())) return Status::Unsupported;   // (not between servers)
+  if (!parse(from, &a) || !parse(to, &b)) [[unlikely]] return Status::InvalidPath;
+  if (a.server.empty() || b.server.empty() || a.at_root() || b.at_root()) [[unlikely]] return Status::AccessDenied;
+  if (!a.server.view().equals_ignore_case(b.server.view())) [[unlikely]] return Status::Unsupported;   // (not between servers)
   SharedPointer<Server> server = find_server(a.server.view(), true);
-  if (!server) return Status::OutOfMemory;
+  if (!server) [[unlikely]] return Status::OutOfMemory;
   Attributes existing;
   const Status found = stat_remote(*server, b.remote.view(), false, &existing);
   if (found == Status::Ok) return Status::AlreadyExists;
@@ -782,10 +782,10 @@ Status SftpFileSystem::rename(StringView from, StringView to) {
   SshWriter w(&body);
   w.string(a.remote.view());
   w.string(b.remote.view());
-  if (!w.ok()) return Status::OutOfMemory;
+  if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
   uint8_t type = 0;
   Status s = call(*server, kRename, body.view(), &type, &reply);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   return status_of(type, reply.view());
 }
 

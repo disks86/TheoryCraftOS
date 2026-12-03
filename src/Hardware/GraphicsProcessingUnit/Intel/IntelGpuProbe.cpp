@@ -61,12 +61,12 @@ IntelGpuProbe::IntelGpuProbe(intel_gt::IRegisterBank& registers, uint16_t device
 
 bool IntelGpuProbe::map_registers() {
   if (registers_) return true;
-  if (!context_.registers || !context_.pci) return fail("no register mapper");
+  if (!context_.registers || !context_.pci) [[unlikely]] return fail("no register mapper");
   const PciAddress address = context_.device.address;
-  if (!(context_.pci->read32(address, kPciCommand) & kMemorySpace)) return fail("memory decoding is off");
+  if (!(context_.pci->read32(address, kPciCommand) & kMemorySpace)) [[unlikely]] return fail("memory decoding is off");
   const uint64_t bar0 = context_.pci->memory_bar(address, 0);
   MmioRegion window;
-  if (bar0 == 0 || !context_.registers->map_registers(bar0, kRegisterBytes, &window)) return fail("BAR 0 not mapped");
+  if (bar0 == 0 || !context_.registers->map_registers(bar0, kRegisterBytes, &window)) [[unlikely]] return fail("BAR 0 not mapped");
   mmio_ = intel_gt::MmioRegisterBank(window);
   registers_ = &mmio_;
   return true;
@@ -89,10 +89,10 @@ bool IntelGpuProbe::read_vram(uint64_t* bytes) {
 
 bool IntelGpuProbe::start() {
   started_ = false;
-  if (platform_ == Platform::None) return fail("not a discrete Intel GPU this probe knows");
-  if (!map_registers()) return false;
+  if (platform_ == Platform::None) [[unlikely]] return fail("not a discrete Intel GPU this probe knows");
+  if (!map_registers()) [[unlikely]] return false;
   uint64_t bytes = 0;
-  if (!read_vram(&bytes)) return fail("the GPU does not answer (powered down?)");
+  if (!read_vram(&bytes)) [[unlikely]] return fail("the GPU does not answer (powered down?)");
   vram_bytes_ = bytes;
   status_ = bytes ? "identified" : "identified; the local memory size reads 0";
   started_ = true;
@@ -100,9 +100,9 @@ bool IntelGpuProbe::start() {
 }
 
 bool IntelGpuProbe::resume() {
-  if (!started_) return fail("not started");
+  if (!started_) [[unlikely]] return fail("not started");
   uint64_t bytes = 0;
-  if (!read_vram(&bytes)) return fail("the GPU does not answer (powered down?)");
+  if (!read_vram(&bytes)) [[unlikely]] return fail("the GPU does not answer (powered down?)");
   // (The card's own firmware sets these up again at power-on; should it not have yet, the size from the first look stays.)
   if (bytes) vram_bytes_ = bytes;
   status_ = bytes ? "identified" : "identified; the local memory size reads 0 since the power cut";

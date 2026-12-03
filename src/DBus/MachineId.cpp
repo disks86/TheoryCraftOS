@@ -29,9 +29,9 @@ bool is_hex_id(StringView text) {
 }
 
 bool random_hex_id(crypto::IEntropySource& entropy, ArrayView<char> out) {
-  if (out.size() < 33) return false;
+  if (out.size() < 33) [[unlikely]] return false;
   uint8_t bytes[16] = {};
-  if (!entropy.read(ByteView(bytes, 16))) return false;
+  if (!entropy.read(ByteView(bytes, 16))) [[unlikely]] return false;
   static const char kHex[] = "0123456789abcdef";
   for (uint32_t i = 0; i < 16; ++i) {
     out[2 * i] = kHex[bytes[i] >> 4];
@@ -42,7 +42,7 @@ bool random_hex_id(crypto::IEntropySource& entropy, ArrayView<char> out) {
 }
 
 bool load_machine_id(filesystem::IFileSystem* files, crypto::IEntropySource& entropy, ArrayView<char> out) {
-  if (out.size() < 33) return false;
+  if (out.size() < 33) [[unlikely]] return false;
   UniquePointer<filesystem::IFile> file;
   if (files && files->open_file(filesystem::layout::kLinuxMachineId, filesystem::OpenMode::Read, &file) == filesystem::Status::Ok) {
     uint8_t text[33] = {};

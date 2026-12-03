@@ -101,7 +101,7 @@ int32_t DataGrid::add_column(StringView title, int32_t width, Align align) {
   UiGuard lock(this);
   if (model_ == &own_ && own_.row_count() > 0) return -1;
   Column column{String(allocator()), width < kMinColumnWidth ? kMinColumnWidth : width, align};
-  if (!column.title.assign(title) || !columns_.push_back(util::move(column))) return -1;
+  if (!column.title.assign(title) || !columns_.push_back(util::move(column))) [[unlikely]] return -1;
   if (model_ == &own_) own_.set_column_count(static_cast<uint32_t>(columns_.count()));
   update_scroll_bars();
   invalidate();
@@ -487,7 +487,7 @@ bool DataGrid::copy_selected_row() {
   String line(allocator());
   for (uint32_t c = 0; c < columns_.count(); ++c) {
     model_->cell_text(static_cast<uint32_t>(selected_), c, &cell_b_);
-    if ((c > 0 && !line.push_back('\t')) || !line.append(cell_b_.view())) return false;
+    if ((c > 0 && !line.push_back('\t')) || !line.append(cell_b_.view())) [[unlikely]] return false;
   }
   return clipboard()->set_text(line.view());
 }

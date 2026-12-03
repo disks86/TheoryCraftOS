@@ -145,7 +145,7 @@ bool lex(StringView src, List<Token>* out) {
       t.text = src.substr(i, len);
       i += len;
     }
-    if (!out->push_back(t)) return false;
+    if (!out->push_back(t)) [[unlikely]] return false;
   }
   Token e;
   e.kind = Tok::End;
@@ -277,7 +277,7 @@ class Parser {
     push_scope();
     while (cur().kind != Tok::End && !failed_) top_level();
     end_unit();
-    if (!failed_ && merge_units_ && (frag_coord_conflict_ || (any_redeclared_ && any_used_bare_)))
+    if (!failed_ && merge_units_ && (frag_coord_conflict_ || (any_redeclared_ && any_used_bare_))) [[unlikely]]
       return err("gl_FragCoord is not redeclared with the same layout in every fragment shader that uses it");
     if (!failed_) finish_unsized();
     pop_scope();
@@ -287,14 +287,14 @@ class Parser {
       m_.main_function = -1;
       return true;
     }
-    if (m_.main_function < 0 || m_.functions[static_cast<uint64_t>(m_.main_function)]->body < 0) return err("no main function");
+    if (m_.main_function < 0 || m_.functions[static_cast<uint64_t>(m_.main_function)]->body < 0) [[unlikely]] return err("no main function");
     if (!compile_only_) {
       // (linking: every function main can reach must be defined in one of the shaders)
       List<bool> reached(a_);
       List<int32_t> work(a_);
-      for (uint64_t i = 0; i < m_.functions.count(); ++i) if (!reached.push_back(false)) return err("out of memory");
+      for (uint64_t i = 0; i < m_.functions.count(); ++i) if (!reached.push_back(false)) [[unlikely]] return err("out of memory");
       reached[static_cast<uint64_t>(m_.main_function)] = true;
-      if (!work.push_back(m_.main_function)) return err("out of memory");
+      if (!work.push_back(m_.main_function)) [[unlikely]] return err("out of memory");
       while (!work.empty()) {
         const int32_t fn = work[work.count() - 1];
         work.remove_at(work.count() - 1);
@@ -329,7 +329,7 @@ class Parser {
             }
             if (!reached[callee]) {
               reached[callee] = true;
-              if (!work.push_back(n.ival)) return err("out of memory");
+              if (!work.push_back(n.ival)) [[unlikely]] return err("out of memory");
             }
           }
         }
@@ -454,7 +454,7 @@ class Parser {
   }
   Sym* add_sym(StringView name, const Type& t, uint8_t kind, int32_t index) {
     UniquePointer<Sym> s = UniquePointer<Sym>::make(a_, a_);
-    if (!s) { err("out of memory"); return nullptr; }
+    if (!s) [[unlikely]] { err("out of memory"); return nullptr; }
     s->name.assign(name);
     s->type = t;
     s->kind = kind;
@@ -471,7 +471,7 @@ class Parser {
 
   // --- nodes
   int32_t add(const Node& n) {
-    if (!m_.nodes.push_back(n)) { err("out of memory"); return -1; }
+    if (!m_.nodes.push_back(n)) [[unlikely]] { err("out of memory"); return -1; }
     return static_cast<int32_t>(m_.nodes.count() - 1);
   }
   int32_t add_kids(const int32_t* ids, uint32_t n) {
@@ -603,8 +603,8 @@ class Parser {
       }
       const int32_t e = expression();
       int64_t v;
-      if (e < 0 || !fold_int(e, &v) || v <= 0) return err("array size must be a positive constant");
-      if (v > static_cast<int64_t>(kMaxArrayLength)) return err("array too large");
+      if (e < 0 || !fold_int(e, &v) || v <= 0) [[unlikely]] return err("array size must be a positive constant");
+      if (v > static_cast<int64_t>(kMaxArrayLength)) [[unlikely]] return err("array too large");
       if (!expect("]")) return false;
       t->array = static_cast<uint32_t>(v);
       if (one) break;
@@ -613,7 +613,7 @@ class Parser {
   }
 
   bool parse_type(Type* t) {
-    if (cur().kind != Tok::Ident || !find_type_name(cur().text, t)) return err("expected a type");
+    if (cur().kind != Tok::Ident || !find_type_name(cur().text, t)) [[unlikely]] return err("expected a type");
     ++pos_;
     if (is("[")) return parse_array_suffix(t);
     return true;
@@ -796,7 +796,7 @@ class Parser {
   bool place_global(Global& g) {
     const uint32_t n = m_.slots_of(g.type);
     uint32_t& top = g.shared ? m_.shared_slots : m_.private_slots;
-    if (n >= kMaxValueSlots || top > kMaxValueSlots - n) return err("the shader's variables are too large");
+    if (n >= kMaxValueSlots || top > kMaxValueSlots - n) [[unlikely]] return err("the shader's variables are too large");
     g.slot = top;
     top += n;
     return true;
@@ -840,7 +840,7 @@ class Parser {
 
   int32_t new_global(StringView name, const Type& t, GlobalKind kind, bool shared) {
     UniquePointer<Global> g = UniquePointer<Global>::make(a_, a_);
-    if (!g) { err("out of memory"); return -1; }
+    if (!g) [[unlikely]] { err("out of memory"); return -1; }
     g->name.assign(name);
     g->type = t;
     g->kind = kind;
@@ -849,7 +849,7 @@ class Parser {
     if (t.array != kUnsizedArray && !place_global(*g)) return -1;
     m_.globals.push_back(static_cast<UniquePointer<Global>&&>(g));
     const int32_t idx = static_cast<int32_t>(m_.globals.count() - 1);
-    if (t.array == kUnsizedArray && !unsized_.push_back(Unsized{idx, 0})) { err("out of memory"); return -1; }
+    if (t.array == kUnsizedArray && !unsized_.push_back(Unsized{idx, 0})) [[unlikely]] { err("out of memory"); return -1; }
     add_sym(name, t, 1, idx);
     return idx;
   }
@@ -909,12 +909,12 @@ class Parser {
     const uint32_t prim = layout_primitive(key);
     if (prim != 0xFFFFFFFFu) { q->prim = prim; return true; }
     if (key.equals("max_vertices")) q->max_vertices = value;
-    else if (key.equals("invocations")) { if (value < 1 || value > 32) return err("bad number of geometry shader invocations"); q->invocations = value; }
-    else if (key.equals("vertices")) { if (value < 1 || value > 32) return err("bad number of patch vertices"); q->vertices = value; }
-    else if (key.equals("stream")) { if (value < 0 || value > 3) return err("bad vertex stream"); q->stream = value; }
-    else if (key.equals("xfb_buffer")) { if (value < 0 || value > 3) return err("bad transform feedback buffer"); q->xfb_buffer = value; }
-    else if (key.equals("xfb_offset")) { if (value % 4) return err("a transform feedback offset must be a multiple of 4"); q->xfb_offset = value; }
-    else if (key.equals("xfb_stride")) { if (value % 4 || value > 4096) return err("bad transform feedback stride"); q->xfb_stride = value; }
+    else if (key.equals("invocations")) { if (value < 1 || value > 32) [[unlikely]] return err("bad number of geometry shader invocations"); q->invocations = value; }
+    else if (key.equals("vertices")) { if (value < 1 || value > 32) [[unlikely]] return err("bad number of patch vertices"); q->vertices = value; }
+    else if (key.equals("stream")) { if (value < 0 || value > 3) [[unlikely]] return err("bad vertex stream"); q->stream = value; }
+    else if (key.equals("xfb_buffer")) { if (value < 0 || value > 3) [[unlikely]] return err("bad transform feedback buffer"); q->xfb_buffer = value; }
+    else if (key.equals("xfb_offset")) { if (value % 4) [[unlikely]] return err("a transform feedback offset must be a multiple of 4"); q->xfb_offset = value; }
+    else if (key.equals("xfb_stride")) { if (value % 4 || value > 4096) [[unlikely]] return err("bad transform feedback stride"); q->xfb_stride = value; }
     else if (key.equals("equal_spacing")) q->spacing = 0x0202;
     else if (key.equals("fractional_even_spacing")) q->spacing = 0x8E7C;
     else if (key.equals("fractional_odd_spacing")) q->spacing = 0x8E7B;
@@ -937,14 +937,14 @@ class Parser {
   }
 
   bool set_stride(int32_t buffer, int32_t stride) {
-    if (m_.xfb_stride[buffer & 3] >= 0 && m_.xfb_stride[buffer & 3] != stride) return err("transform feedback strides conflict");
+    if (m_.xfb_stride[buffer & 3] >= 0 && m_.xfb_stride[buffer & 3] != stride) [[unlikely]] return err("transform feedback strides conflict");
     m_.xfb_stride[buffer & 3] = stride;
     return true;
   }
   // An output's stream and transform feedback capture, from its own qualifiers, its block's, or the defaults; `next`: the offset a block's next member takes (-1 none).
   bool set_capture(Global& gv, const Quals& q, const Quals* block, int32_t* next) {
     const int32_t stream = q.stream >= 0 ? q.stream : (block && block->stream >= 0 ? block->stream : default_stream_);
-    if (stream && stage_ != Stage::Geometry) return err("only geometry shader outputs have streams");
+    if (stream && stage_ != Stage::Geometry) [[unlikely]] return err("only geometry shader outputs have streams");
     gv.stream = static_cast<uint8_t>(stream);
     if (stream) m_.gs_streams = true;
     const int32_t buffer = q.xfb_buffer >= 0 ? q.xfb_buffer : (block && block->xfb_buffer >= 0 ? block->xfb_buffer : default_xfb_buffer_);
@@ -953,7 +953,7 @@ class Parser {
     if (offset < 0 && next && *next >= 0) offset = *next;
     if (offset < 0) return true;
     const uint32_t bytes = m_.slots_of(gv.type) * 4;
-    if (bytes > 0x10000 || static_cast<uint32_t>(offset) > 0x10000) return err("transform feedback offset too large");
+    if (bytes > 0x10000 || static_cast<uint32_t>(offset) > 0x10000) [[unlikely]] return err("transform feedback offset too large");
     gv.xfb_buffer = static_cast<int8_t>(buffer);
     gv.xfb_offset = offset;
     m_.has_xfb = true;
@@ -1041,7 +1041,7 @@ class Parser {
   bool parse_layout(Quals* q) {
     if (!expect("(")) return false;
     while (!is(")") && !failed_) {
-      if (cur().kind != Tok::Ident) return err("bad layout qualifier");
+      if (cur().kind != Tok::Ident) [[unlikely]] return err("bad layout qualifier");
       const StringView key = cur().text;
       ++pos_;
       int32_t value = 0;
@@ -1052,7 +1052,7 @@ class Parser {
         } else {      // (a constant expression: `max_vertices = N * 3`)
           const int32_t e = assignment();
           int64_t v;
-          if (e < 0 || !fold_int(e, &v) || v < 0 || v > 0x7FFFFFFF) return err("bad layout value");
+          if (e < 0 || !fold_int(e, &v) || v < 0 || v > 0x7FFFFFFF) [[unlikely]] return err("bad layout value");
           value = static_cast<int32_t>(v);
         }
       }
@@ -1080,7 +1080,7 @@ class Parser {
       else if (w.equals("inout")) q->inout = true;
       else if (w.equals("flat")) q->flat = true;
       else if (w.equals("patch")) q->patch = true;
-      else if (w.equals("layout")) { if (!parse_layout(q)) return false; }
+      else if (w.equals("layout")) { if (!parse_layout(q)) [[unlikely]] return false; }
     }
     return !failed_;
   }
@@ -1300,7 +1300,7 @@ class Parser {
   bool struct_decl(Type* out) {
     ++pos_;   // struct
     UniquePointer<StructDef> sd = UniquePointer<StructDef>::make(a_, a_);
-    if (!sd) return err("out of memory");
+    if (!sd) [[unlikely]] return err("out of memory");
     if (cur().kind == Tok::Ident) {
       sd->name.assign(cur().text);
       ++pos_;
@@ -1314,19 +1314,19 @@ class Parser {
       Quals q;
       parse_quals(&q);
       Type ft;
-      if (!parse_type(&ft)) return false;
+      if (!parse_type(&ft)) [[unlikely]] return false;
       for (;;) {
-        if (cur().kind != Tok::Ident) return err("expected a field name");
+        if (cur().kind != Tok::Ident) [[unlikely]] return err("expected a field name");
         Field f(a_);
         f.name.assign(cur().text);
         ++pos_;
         Type t = ft;
-        if (is("[") && !parse_array_suffix(&t)) return false;
-        if (t.array == kUnsizedArray) return err("a structure member must have a size");
+        if (is("[") && !parse_array_suffix(&t)) [[unlikely]] return false;
+        if (t.array == kUnsizedArray) [[unlikely]] return err("a structure member must have a size");
         f.type = t;
         f.offset = offset;
         const uint32_t n = m_.slots_of(t);
-        if (n >= kMaxValueSlots || offset > kMaxValueSlots - n) return err("structure too large");
+        if (n >= kMaxValueSlots || offset > kMaxValueSlots - n) [[unlikely]] return err("structure too large");
         offset += n;
         sd->fields.push_back(static_cast<Field&&>(f));
         if (!accept(",")) break;
@@ -1342,7 +1342,7 @@ class Parser {
         if (!old.name.view().equals(sd->name.view())) continue;
         bool same = old.fields.count() == sd->fields.count();
         for (uint64_t k = 0; same && k < old.fields.count(); ++k) same = old.fields[k].name.view().equals(sd->fields[k].name.view()) && old.fields[k].type == sd->fields[k].type;
-        if (!same) return err("a structure is defined differently in two shaders");
+        if (!same) [[unlikely]] return err("a structure is defined differently in two shaders");
         if (out) {
           *out = make_type(Base::Struct);
           out->sid = static_cast<uint16_t>(i);
@@ -1717,7 +1717,7 @@ class Parser {
     if (is_id("struct")) {      // a structure declared inside a function (and maybe variables of it)
       if (!struct_decl(&base)) return -1;
       if (accept(";")) { Node e; e.kind = NodeKind::Empty; return add(e); }
-    } else if (!parse_type(&base)) {
+    } else if (!parse_type(&base)) [[unlikely]] {
       return -1;
     }
     List<int32_t> decls(a_);
@@ -1726,7 +1726,7 @@ class Parser {
       const StringView name = cur().text;
       ++pos_;
       Type t = base;
-      if (is("[") && !parse_array_suffix(&t)) return -1;
+      if (is("[") && !parse_array_suffix(&t)) [[unlikely]] return -1;
       int32_t init = -1;
       if (accept("=")) {
         init = assignment();
@@ -2143,7 +2143,7 @@ class Parser {
     Type ct;
     if (find_type_name(w, &ct) && (peek().kind == Tok::Punct && (peek().text.equals("(") || peek().text.equals("[")))) {
       ++pos_;
-      if (is("[") && !parse_array_suffix(&ct)) return -1;
+      if (is("[") && !parse_array_suffix(&ct)) [[unlikely]] return -1;
       List<int32_t> args(a_);
       if (call_args(&args) < 0) return -1;
       if (ct.array == 0xFFFFFFFFu) ct.array = static_cast<uint32_t>(args.count());
@@ -2366,7 +2366,7 @@ bool parse_glsl_units(Module& module, ArrayView<const StringView> sources, Stage
   for (const StringView source : sources) {
     UniquePointer<String> pp = UniquePointer<String>::make(module.allocator, module.allocator);
     PreprocessResult pre(module.allocator);
-    if (!pp || !texts.push_back(static_cast<UniquePointer<String>&&>(pp))) {
+    if (!pp || !texts.push_back(static_cast<UniquePointer<String>&&>(pp))) [[unlikely]] {
       module.error.assign("out of memory");
       return false;
     }
@@ -2388,14 +2388,14 @@ bool parse_glsl_units(Module& module, ArrayView<const StringView> sources, Stage
     if (texts.count() > 1) {
       Token brk;
       brk.kind = Tok::UnitBreak;
-      if (!toks.push_back(brk)) {
+      if (!toks.push_back(brk)) [[unlikely]] {
         module.error.assign("out of memory");
         return false;
       }
     }
     for (const Token& t : unit) {
       if (t.kind == Tok::End) continue;
-      if (!toks.push_back(t)) {
+      if (!toks.push_back(t)) [[unlikely]] {
         module.error.assign("out of memory");
         return false;
       }
@@ -2403,7 +2403,7 @@ bool parse_glsl_units(Module& module, ArrayView<const StringView> sources, Stage
   }
   Token end;
   end.kind = Tok::End;
-  if (!toks.push_back(end)) {
+  if (!toks.push_back(end)) [[unlikely]] {
     module.error.assign("out of memory");
     return false;
   }

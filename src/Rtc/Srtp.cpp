@@ -151,7 +151,7 @@ constexpr uint64_t kMaxPacket = 2048;
 // HMAC-SHA1 of `data` followed by a 4 byte trailer (the roll-over counter; empty for SRTCP, whose index is part of the data).
 bool mac_of(const uint8_t key[20], ConstByteView data, bool with_trailer, uint32_t trailer, uint8_t out[20]) {
   uint8_t buffer[kMaxPacket + 4];
-  if (data.size() > kMaxPacket) return false;
+  if (data.size() > kMaxPacket) [[unlikely]] return false;
   ByteView(buffer, sizeof(buffer)).first(data.size()).copy_from(data);
   uint64_t n = data.size();
   if (with_trailer) {
@@ -185,7 +185,7 @@ bool Srtp::protect_rtp(ByteBuffer* packet) {
   uint8_t iv[16];
   rtp_iv(h.ssrc, index, iv);
   if (gcm()) {
-    if (!packet->put_zeros(tag)) return false;
+    if (!packet->put_zeros(tag)) [[unlikely]] return false;
     uint8_t t[16];
     ByteView all = packet->writable_view();
     rtp_gcm_.seal(iv, ConstByteView(all.data(), header), all.subview(header, end - header), t);
@@ -246,14 +246,14 @@ bool Srtp::protect_rtcp(ByteBuffer* packet) {
     uint8_t aad[12], t[16];
     ByteView(aad, 12).first(8).copy_from(packet->view().first(8));
     store_be32(ByteView(aad, 12), 8, word);
-    if (!packet->put_zeros(16)) return false;
+    if (!packet->put_zeros(16)) [[unlikely]] return false;
     ByteView all = packet->writable_view();
     rtcp_gcm_.seal(iv, ConstByteView(aad, 12), all.subview(8, end - 8), t);
     all.subview(end, 16).copy_from(ConstByteView(t, 16));
     return put_be32(packet, word);
   }
   aes_cm(rtcp_aes_, iv, packet->writable_view().subview(8, end - 8));
-  if (!put_be32(packet, word)) return false;
+  if (!put_be32(packet, word)) [[unlikely]] return false;
   uint8_t mac[20];
   if (!mac_of(rtcp_auth_, packet->view(), false, 0, mac)) return false;
   return packet->append(ConstByteView(mac, tag));

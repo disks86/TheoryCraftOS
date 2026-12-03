@@ -47,7 +47,7 @@ bool SoftwareNeuralProcessingUnit::matmul(ArrayView<const In> a, ArrayView<const
   if (m == 0 || n == 0 || k == 0) return false;
   BusyTimer timer(*this);
   // The views must hold the matrices the dimensions describe.
-  if (a.size() < uint64_t{m} * k || b.size() < uint64_t{k} * n || c.size() < uint64_t{m} * n) return false;
+  if (a.size() < uint64_t{m} * k || b.size() < uint64_t{k} * n || c.size() < uint64_t{m} * n) [[unlikely]] return false;
 
   uint32_t tasks = cpu_.core_count();
   if (tasks > kMaxTasks) tasks = kMaxTasks;

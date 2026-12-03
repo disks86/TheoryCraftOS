@@ -470,11 +470,11 @@ constexpr uint32_t kMaxPoints = 1u << 20;
 constexpr double kPi = 3.14159265358979323846;
 
 bool read_points(Call& c, uint64_t address, uint32_t count, List<Point>* out) {
-  if (count > kMaxPoints) return false;
+  if (count > kMaxPoints) [[unlikely]] return false;
   for (uint32_t i = 0; i < count; ++i) {
     Point p;
-    if (!c.read_struct(address + uint64_t{i} * 8, &p)) return false;
-    if (!out->push_back(p)) return false;
+    if (!c.read_struct(address + uint64_t{i} * 8, &p)) [[unlikely]] return false;
+    if (!out->push_back(p)) [[unlikely]] return false;
   }
   return true;
 }
@@ -559,7 +559,7 @@ bool round_rect_points(const Dc& dc, const Rect& lr, int32_t ew, int32_t eh, Lis
     for (int i = 0; i <= steps; ++i) {
       const double ang = (-90.0 + corner * 90.0 + 90.0 * i / steps) * kPi / 180.0;
       const DPoint d = lp_to_dp_f(dc, ccx[corner] + a * g_cos(ang), ccy[corner] + b * g_sin(ang));
-      if (!out->push_back(Point{round_i32(d.x), round_i32(d.y)})) return false;
+      if (!out->push_back(Point{round_i32(d.x), round_i32(d.y)})) [[unlikely]] return false;
     }
   }
   return true;
@@ -607,7 +607,7 @@ bool ellipse_points(const Dc& dc, const Rect& lr, double a0, double sweep, bool 
     const double ang = a0 + (full ? 2 * kPi : sweep) * i / n;
     const double lx = cx + rx * g_cos(ang), ly = cy - ry * g_sin(ang);
     const DPoint d = lp_to_dp_f(dc, lx, ly);
-    if (!out->push_back(Point{round_i32(d.x), round_i32(d.y)})) return false;
+    if (!out->push_back(Point{round_i32(d.x), round_i32(d.y)})) [[unlikely]] return false;
   }
   return true;
 }
@@ -733,18 +733,18 @@ enum : uint32_t { kPolyPolygon = 1, kPolyPolyline, kPolyBezier, kPolyBezierTo, k
 
 uint64_t NtGdiPolyPolyDraw(Call& c) {
   const uint32_t func = c.arg32(4), count = c.arg32(3);
-  if (count == 0 || count > kMaxPoints || func < 1 || func > 6) return c.fail(kErrorInvalidParameter);
+  if (count == 0 || count > kMaxPoints || func < 1 || func > 6) [[unlikely]] return c.fail(kErrorInvalidParameter);
   List<uint32_t> counts(*alloc());
   uint64_t total = 0;
   for (uint32_t i = 0; i < count; ++i) {
     uint32_t n = 0;
-    if (!c.read_u32(c.arg(2) + uint64_t{i} * 4, &n)) return c.fail(kErrorInvalidParameter);
+    if (!c.read_u32(c.arg(2) + uint64_t{i} * 4, &n)) [[unlikely]] return c.fail(kErrorInvalidParameter);
     total += n;
-    if (total > kMaxPoints) return c.fail(kErrorInvalidParameter);
+    if (total > kMaxPoints) [[unlikely]] return c.fail(kErrorInvalidParameter);
     counts.push_back(n);
   }
   List<Point> pts(*alloc());
-  if (!read_points(c, c.arg(1), uint32_t(total), &pts)) return c.fail(kErrorInvalidParameter);
+  if (!read_points(c, c.arg(1), uint32_t(total), &pts)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   Dc* dc = func == kPolyPolygonRgn ? nullptr : dc_arg(c, c.arg32(0));
   if (func != kPolyPolygonRgn && !dc) return 0;
   if (func == kPolyPolygonRgn) {
@@ -758,7 +758,7 @@ uint64_t NtGdiPolyPolyDraw(Call& c) {
   to_device(*dc, pts);
   uint64_t base = 0;
   if (func == kPolyPolygon) {
-    for (uint32_t n : counts.view()) if (n < 2) return c.fail(kErrorInvalidParameter);
+    for (uint32_t n : counts.view()) if (n < 2) [[unlikely]] return c.fail(kErrorInvalidParameter);
     if (path_recording(*dc)) {
       for (uint32_t n : counts.view()) { path_add_figure(*dc, pts.view().subview(base, n), true); base += n; }
       return 1;
@@ -772,7 +772,7 @@ uint64_t NtGdiPolyPolyDraw(Call& c) {
     return 1;
   }
   if (func == kPolyPolyline) {
-    for (uint32_t n : counts.view()) if (n < 2) return c.fail(kErrorInvalidParameter);
+    for (uint32_t n : counts.view()) if (n < 2) [[unlikely]] return c.fail(kErrorInvalidParameter);
     if (path_recording(*dc)) {
       for (uint32_t n : counts.view()) { path_add_figure(*dc, pts.view().subview(base, n), false); base += n; }
       return 1;
@@ -784,7 +784,7 @@ uint64_t NtGdiPolyPolyDraw(Call& c) {
   }
   const uint32_t n = counts[0];
   if (func == kPolylineTo) {
-    if (n < 1) return c.fail(kErrorInvalidParameter);
+    if (n < 1) [[unlikely]] return c.fail(kErrorInvalidParameter);
     List<Point> line(*alloc());
     line.push_back(lp_to_dp(*dc, dc->cur_pos));
     for (const Point& q : pts.view()) line.push_back(q);
@@ -795,7 +795,7 @@ uint64_t NtGdiPolyPolyDraw(Call& c) {
   }
   // beziers
   const uint32_t need_mod = n % 3;
-  if (func == kPolyBezier ? (n < 4 || need_mod != 1) : (n < 3 || need_mod != 0)) return c.fail(kErrorInvalidParameter);
+  if (func == kPolyBezier ? (n < 4 || need_mod != 1) : (n < 3 || need_mod != 0)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   List<Point> curve(*alloc());
   uint64_t at = 0;
   Point start = func == kPolyBezier ? pts[at++] : lp_to_dp(*dc, dc->cur_pos);

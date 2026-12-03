@@ -73,9 +73,9 @@ void AmdIh3::disable_interrupts() {
 AmdIh3::Result AmdIh3::start(const Memory& memory) {
   const uint64_t ring_end = uint64_t{kRingBytes} + kWritebackBytes;
   if (!memory.ring.valid() || memory.ring.length() < ring_end || (memory.ring_gpu_address & 0xFF) != 0 || memory.ring_gpu_address > 0xFFFFFFFFFFull - ring_end ||
-      (memory.ring.address() & 3) != 0 || (memory.dummy_page_gpu_address & 0xFF) != 0 || memory.dummy_page_gpu_address > 0xFFFFFFFFFFull)
+      (memory.ring.address() & 3) != 0 || (memory.dummy_page_gpu_address & 0xFF) != 0 || memory.dummy_page_gpu_address > 0xFFFFFFFFFFull) [[unlikely]]
     return Result::BadArgument;
-  if (config_.use_doorbell && (config_.doorbell_index > kMaxDoorbell || !memory.doorbells.valid() || memory.doorbells.length() < (uint64_t{config_.doorbell_index} + 1) * 4))
+  if (config_.use_doorbell && (config_.doorbell_index > kMaxDoorbell || !memory.doorbells.valid() || memory.doorbells.length() < (uint64_t{config_.doorbell_index} + 1) * 4)) [[unlikely]]
     return Result::BadArgument;
   memory_ = memory;
   uint32_t interrupt_cntl, ih_rb_cntl, ih_doorbell_rtpr;

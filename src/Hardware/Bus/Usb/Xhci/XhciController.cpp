@@ -181,10 +181,10 @@ bool XhciController::setup_memory() {
   }
   write64(op_ + kOpDcbaap, reinterpret_cast<uint64_t>(dcbaa_));
 
-  if (!command_ring_.init(allocator_)) return false;
+  if (!command_ring_.init(allocator_)) [[unlikely]] return false;
   write64(op_ + kOpCrcr, command_ring_.address() | command_ring_.cycle());  // RCS = 1
 
-  if (!event_ring_.init(allocator_)) return false;
+  if (!event_ring_.init(allocator_)) [[unlikely]] return false;
   const uint64_t interrupter = runtime_ + kRtInterrupter0;
   write32(interrupter + kIrErstSize, 1);
   write64(interrupter + kIrDequeue, event_ring_.dequeue_address());
@@ -360,7 +360,7 @@ void XhciController::release_device(Device& d) {
 
 bool XhciController::enumerate_port(uint32_t port) {
   Device& d = devices_[port];
-  if (!reset_port(port)) return false;
+  if (!reset_port(port)) [[unlikely]] return false;
   d.speed_id = port_speed_id(read32(port_register(port)));
   if (!address_device(port, d)) {
     release_device(d);
@@ -368,7 +368,7 @@ bool XhciController::enumerate_port(uint32_t port) {
   }
 
   // The first 8 bytes of the device descriptor tell the real EP0 packet size.
-  if (!transfer(d, 0x80, 6, 0x0100, 0, 8, true)) {
+  if (!transfer(d, 0x80, 6, 0x0100, 0, 8, true)) [[unlikely]] {
     release_device(d);
     return false;
   }
@@ -379,7 +379,7 @@ bool XhciController::enumerate_port(uint32_t port) {
     return false;
   }
 
-  if (!transfer(d, 0x80, 6, 0x0100, 0, sizeof(UsbDeviceDescriptor), true)) {
+  if (!transfer(d, 0x80, 6, 0x0100, 0, sizeof(UsbDeviceDescriptor), true)) [[unlikely]] {
     release_device(d);
     return false;
   }
@@ -493,7 +493,7 @@ bool XhciController::set_configuration(uint32_t port, uint8_t configuration) {
   if (port >= ports_ || !devices_[port].present) return false;
   Device& d = devices_[port];
   if (d.configuration == configuration) return true;
-  if (!transfer(d, 0x00, 9, configuration, 0, 0, false)) return false;
+  if (!transfer(d, 0x00, 9, configuration, 0, 0, false)) [[unlikely]] return false;
   d.configuration = configuration;
   return true;
 }
@@ -515,7 +515,7 @@ bool XhciController::control_in(uint32_t port, uint8_t request_type, uint8_t req
                                 uint16_t index, ByteView buffer) {
   kernel::ScopedMutex lock_guard(lock_);
   if (port >= ports_ || !devices_[port].present || buffer.empty() || buffer.size() > 4096) return false;
-  if (!transfer(devices_[port], request_type, request, value, index, static_cast<uint16_t>(buffer.size()), true))
+  if (!transfer(devices_[port], request_type, request, value, index, static_cast<uint16_t>(buffer.size()), true)) [[unlikely]]
     return false;
   buffer.copy_from(buffer_.first(buffer.size()));
   return true;
@@ -684,7 +684,7 @@ bool XhciController::interrupt_out(uint32_t port, uint8_t endpoint_address, Cons
     if (port >= ports_ || !devices_[port].present) return false;
     for (BulkEndpoint& e : devices_[port].bulk) {
       if (!e.active || e.address != endpoint_address || e.out_buffer.empty()) continue;
-      if (data.size() > e.out_buffer.size()) return false;
+      if (data.size() > e.out_buffer.size()) [[unlikely]] return false;
       staging = e.out_buffer.first(data.size());
       staging.copy_from(data);
       break;
@@ -732,7 +732,7 @@ bool XhciController::start_bulk(uint32_t port, uint8_t endpoint_address, uint16_
   if (streams) {
     while ((2u << max_pstreams) < streams + 1) ++max_pstreams;   // entries = 2^(MaxPStreams + 1) > the highest stream id
     entries = 2u << max_pstreams;
-    if (entries > max_stream_array_) return false;
+    if (entries > max_stream_array_) [[unlikely]] return false;
     e->stream_contexts = allocate_dma_view<uint8_t>(allocator_, uint64_t{entries} * 16, 64);
     if (e->stream_contexts.empty() || !dma_reachable(e->stream_contexts.data())) {
       release_bulk(*e);
@@ -741,7 +741,7 @@ bool XhciController::start_bulk(uint32_t port, uint8_t endpoint_address, uint16_
     e->stream_contexts.fill(0);
     for (uint32_t s = 1; s <= streams; ++s) {
       xhci::ProducerRing& ring = e->stream_rings[s - 1];
-      if (!ring.init(allocator_)) {
+      if (!ring.init(allocator_)) [[unlikely]] {
         release_bulk(*e);
         return false;
       }
@@ -750,7 +750,7 @@ bool XhciController::start_bulk(uint32_t port, uint8_t endpoint_address, uint16_
       context.le64(0);
     }
     e->streams = streams;
-  } else if (!e->ring.init(allocator_)) {
+  } else if (!e->ring.init(allocator_)) [[unlikely]] {
     return false;
   }
   const bool interrupt = interrupt_interval >= 0;
@@ -1003,7 +1003,7 @@ bool XhciController::start_iso_endpoint(uint32_t port, uint8_t endpoint_address,
     if (!slot && !free_slot) free_slot = &slot;
   if (!free_slot) return false;
   UniquePointer<IsoEndpoint> e = UniquePointer<IsoEndpoint>::make(allocator_);
-  if (!e) return false;
+  if (!e) [[unlikely]] return false;
 
   const bool in = endpoint_address & 0x80;
   const uint8_t dci = (endpoint_address & 0x0F) * 2 + (in ? 1 : 0);

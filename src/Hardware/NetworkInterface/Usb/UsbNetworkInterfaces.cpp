@@ -71,7 +71,7 @@ UniquePointer<INetworkInterface> open_usb_network_interface(IUsbHostController& 
   UsbDeviceDescriptor device;
   if (!host.device_descriptor(port, &device)) return UniquePointer<INetworkInterface>();
   ByteView buffer = allocate_view<uint8_t>(allocator, kConfigurationBuffer);
-  if (buffer.empty()) return UniquePointer<INetworkInterface>();
+  if (buffer.empty()) [[unlikely]] return UniquePointer<INetworkInterface>();
   UniquePointer<INetworkInterface> nic = open_with(host, port, device, buffer, allocator);
   release_view(allocator, buffer);
   return nic;

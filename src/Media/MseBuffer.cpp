@@ -310,11 +310,11 @@ class MseBuffer::FrameList {
   ArrayView<const Frame> view() const { return ArrayView<const Frame>(storage_).first(size_); }
 
   bool insert(uint64_t index, const Frame& f) {
-    if (index > size_) return false;
+    if (index > size_) [[unlikely]] return false;
     if (size_ == storage_.size()) {
       const uint64_t capacity = storage_.empty() ? 256 : storage_.size() * 2;
       ArrayView<Frame> bigger = allocate_view<Frame>(allocator_, capacity);
-      if (bigger.empty()) return false;
+      if (bigger.empty()) [[unlikely]] return false;
       if (size_) bigger.first(size_).copy_from(ArrayView<const Frame>(storage_).first(size_));
       release_view(allocator_, storage_);
       storage_ = bigger;
@@ -400,7 +400,7 @@ bool MseBuffer::change_format(MseFormat format) {
   const auto has_init = [](MseFormat f) { return f == MseFormat::Mp4 || f == MseFormat::Webm; };
   if (has_init(format) != has_init(format_)) return false;
   UniquePointer<IMseParser> parser = make_mse_parser(allocator_, format);
-  if (!parser) return false;
+  if (!parser) [[unlikely]] return false;
   parser_ = util::move(parser);
   format_ = format;
   reset_group();
@@ -532,7 +532,7 @@ bool MseBuffer::init_segment(UniquePointer<MseInit> init) {
       queue_encrypted(1, json.view());
     }
     if (inits_.count() >= 256) return false;
-    if (!inits_.push_back(util::move(init))) return false;
+    if (!inits_.push_back(util::move(init))) [[unlikely]] return false;
   }
   current_generation_ = static_cast<uint32_t>(generation);
   have_init_ = true;
@@ -586,10 +586,10 @@ bool MseBuffer::frame(uint32_t track, int64_t pts_us, int64_t dts_us, int64_t du
 
 bool MseBuffer::add_frame(uint32_t si, int64_t pts, int64_t dts, int64_t duration, bool sync, ConstByteView data, const MseSampleCrypto* crypto) {
   Slot& slot = *slots_[si];
-  if (data.size() > UINT32_MAX) return false;
+  if (data.size() > UINT32_MAX) [[unlikely]] return false;
   remove_overlap(si, pts, duration);
   const uint64_t offset = arena_->size();
-  if (!arena_->append(data)) {
+  if (!arena_->append(data)) [[unlikely]] {
     memory_error_ = true;
     return false;
   }
@@ -819,7 +819,7 @@ void MseBuffer::remove(int64_t start_us, int64_t end_us) {
 }
 
 bool MseBuffer::make_room(uint64_t needed, int64_t playhead_us) {
-  if (needed > kMaxBytes) return false;
+  if (needed > kMaxBytes) [[unlikely]] return false;
   if (bytes() + needed <= kMaxBytes) return true;
   const uint64_t want = needed + kMaxBytes / 8;
   // The lead track decides where to cut: the first random access point after enough bytes, and never closer to the playhead than half a second.
@@ -1035,19 +1035,19 @@ MseDecrypt MseBuffer::decrypt(const IMseKeys& keys, const MseSnapshotPlan& plan,
       if (f.aux == 0 || f.pts < plan.start_us || f.pts >= plan.end_us) continue;
       CryptoRecord rec;
       uint8_t key[16];
-      if (!get_aux(aux_->view(), f.aux, &rec)) return MseDecrypt::Failed;
+      if (!get_aux(aux_->view(), f.aux, &rec)) [[unlikely]] return MseDecrypt::Failed;
       if (!keys.key_for(rec.kid, key)) {
         if (missing_kid)
           for (int k = 0; k < 16; ++k) missing_kid[k] = rec.kid[k];
         return MseDecrypt::NeedKey;
       }
       if (!have_key || __builtin_memcmp(current_key, key, 16) != 0) {
-        if (!aes.set_key(ConstByteView(key, 16))) return MseDecrypt::Failed;
+        if (!aes.set_key(ConstByteView(key, 16))) [[unlikely]] return MseDecrypt::Failed;
         for (int k = 0; k < 16; ++k) current_key[k] = key[k];
         have_key = true;
       }
       ByteView bytes = arena_->writable_view();
-      if (f.offset > bytes.size() || f.size > bytes.size() - f.offset) return MseDecrypt::Failed;
+      if (f.offset > bytes.size() || f.size > bytes.size() - f.offset) [[unlikely]] return MseDecrypt::Failed;
       decrypt_sample(aes, rec, bytes.subview(f.offset, f.size));
       aux_garbage_ += rec.size;
       f.aux = 0;   // (in the clear from now on)
@@ -1085,7 +1085,7 @@ bool MseBuffer::write_ogg(const MseSnapshotPlan& plan, MseContainer container, B
   ByteBuffer tags(allocator_);
   uint32_t pre_skip = 0;
   if (container == kContainerOpus) {
-    if (priv.size() < 19) return false;
+    if (priv.size() < 19) [[unlikely]] return false;
     pre_skip = priv[10] | (uint32_t{priv[11]} << 8);
     static const char kVendor[] = "TheoryCraftOS";
     tags.append(ConstByteView(reinterpret_cast<const uint8_t*>("OpusTags"), 8));
@@ -1108,7 +1108,7 @@ bool MseBuffer::write_ogg(const MseSnapshotPlan& plan, MseContainer container, B
         size += b;
       } while (b == 255 && r.ok());
     }
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     const ConstByteView identification = r.take(sizes[0]), comment = r.take(sizes[1]), setup = r.rest();
     if (!r.ok() || setup.empty()) return false;
     if (!ogg_page(out, 0x02, 0, kSerial, sequence++, &identification, 1)) return false;
@@ -1144,12 +1144,12 @@ bool MseBuffer::write_ogg(const MseSnapshotPlan& plan, MseContainer container, B
     --remaining;
     const ConstByteView data = arena_->view().subview(f.offset, f.size);
     if (in_group == 64 || group_bytes + data.size() > 6000) {
-      if (!flush(false)) return false;
+      if (!flush(false)) [[unlikely]] return false;
     }
     group[in_group++] = data;
     group_bytes += data.size();
     group_end = f.pts + f.duration - first;
-    if (remaining == 0 && !flush(true)) return false;
+    if (remaining == 0 && !flush(true)) [[unlikely]] return false;
   }
   *base_us = first;
   return wrote;
@@ -1178,7 +1178,7 @@ bool MseBuffer::snapshot(MseSnapshotPlan* plan, ByteBuffer* out) const {
     for (const Frame& f : list.view()) {
       if (f.generation != plan->generation || f.pts < plan->start_us || f.pts >= plan->end_us) continue;
       if (f.pts < first) first = f.pts;
-      if (!out->append(arena_->view().subview(f.offset, f.size))) return false;
+      if (!out->append(arena_->view().subview(f.offset, f.size))) [[unlikely]] return false;
     }
     plan->base_us = first == INT64_MAX ? plan->start_us : first;
     return out->size() > 0;

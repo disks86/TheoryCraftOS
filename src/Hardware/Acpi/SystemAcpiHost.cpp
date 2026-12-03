@@ -35,7 +35,7 @@ bool SystemAcpiHost::memory(uint64_t address, uint32_t bits, uint64_t* value, bo
   if (!mmio_ || address + bytes < address) return false;
   if (!mmio_->is_mapped(address, bytes)) {
     MmioRegion window;
-    if (!mmio_->ensure_mapped(address, bytes, &window)) return false;
+    if (!mmio_->ensure_mapped(address, bytes, &window)) [[unlikely]] return false;
   }
   volatile uint8_t* p = reinterpret_cast<volatile uint8_t*>(address);
   switch (bits) {

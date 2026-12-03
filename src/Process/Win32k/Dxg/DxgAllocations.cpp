@@ -83,7 +83,7 @@ uint32_t parse_private_data(const ByteBuffer& data, Session& s, dxgk::Handle dev
   desc->tile_narrow = data.size() >= (uint64_t{kAwTileNarrow} + 1) * 4 ? word(data, kAwTileNarrow) : 0;   // (the optional word)
   if (desc->heap != 0) {
     AllocationRecord* heap = s.state().find_allocation(desc->heap);
-    if (!heap || heap->device != device) return status::kInvalidHandle;
+    if (!heap || heap->device != device) [[unlikely]] return status::kInvalidHandle;
   }
   if (primary) desc->flags |= dxgk::kAllocPresent;
   if (shared) desc->flags |= dxgk::kAllocShared;
@@ -105,11 +105,11 @@ void drop_resource(Session& s, uint32_t id) {
 uint32_t destroy_one(Session& s, Call& call, dxgk::Handle allocation) {
   ProcessState& ps = s.state();
   AllocationRecord* rec = ps.find_allocation(allocation);
-  if (!rec) return status::kInvalidHandle;
+  if (!rec) [[unlikely]] return status::kInvalidHandle;
   const uint32_t resource = rec->resource;
   release_lock(s, call, allocation, false);
   const uint32_t st = s.kernel().destroy_allocation(s.pid(), allocation);
-  if (st != status::kSuccess) return st;
+  if (st != status::kSuccess) [[unlikely]] return st;
   ps.remove_allocation(allocation);
   if (resource) {
     ResourceRecord* r = ps.find_resource(resource);
@@ -130,7 +130,7 @@ uint32_t destroy_one(Session& s, Call& call, dxgk::Handle allocation) {
 
 uint32_t create_allocation_common(Session& s, Call& call, uint64_t arg, uint64_t info_stride) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_create_allocation)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_create_allocation)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(0);
   const uint64_t runtime_ptr = b.u64(16);
   const uint32_t runtime_size = b.u32(24);
@@ -148,13 +148,13 @@ uint32_t create_allocation_common(Session& s, Call& call, uint64_t arg, uint64_t
 
   Locked g(s);
   ProcessState& ps = s.state();
-  if (!ps.find_device(device)) return status::kInvalidHandle;
+  if (!ps.find_device(device)) [[unlikely]] return status::kInvalidHandle;
   if (create_resource && ps.resources.count() >= kMaxResourcesPerProcess) return status::kInsufficientResources;
 
   UniquePointer<ResourceRecord> resource;
   if (create_resource) {
     resource = UniquePointer<ResourceRecord>::make(s.allocator(), s.allocator());
-    if (!resource) return status::kNoMemory;
+    if (!resource) [[unlikely]] return status::kNoMemory;
     if (!read_blob(call, runtime_ptr, runtime_size, &resource->runtime_data) || !read_blob(call, driver_ptr, driver_size, &resource->driver_data))
       return runtime_size > kMaxPrivateData || driver_size > kMaxPrivateData ? kStatusInvalidParameter : kStatusAccessViolation;
     resource->device = device;
@@ -297,28 +297,28 @@ uint32_t create_allocation2(Session& s, Call& call, uint64_t arg) { return creat
 
 uint32_t destroy_allocation(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_destroy_allocation)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_destroy_allocation)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(0);
   const dxgk::Handle resource = b.u32(4);
   const uint64_t list = b.u64(8);
   const uint32_t count = b.u32(16);
   if (device == 0 || (resource != 0) == (count != 0) || count > kMaxAllocationsPerCall) return kStatusInvalidParameter;
   List<dxgk::Handle> handles(s.allocator());
-  if (resource == 0 && (list == 0 || !read_u32_array(call, list, count, &handles))) return load_failure(list);
+  if (resource == 0 && (list == 0 || !read_u32_array(call, list, count, &handles))) [[unlikely]] return load_failure(list);
   Locked g(s);
   ProcessState& ps = s.state();
-  if (!ps.find_device(device)) return status::kInvalidHandle;
+  if (!ps.find_device(device)) [[unlikely]] return status::kInvalidHandle;
   if (resource != 0) {
     uint32_t id = 0;
-    if (!resource_id(resource, &id)) return status::kInvalidHandle;
+    if (!resource_id(resource, &id)) [[unlikely]] return status::kInvalidHandle;
     ResourceRecord* r = ps.find_resource(id);
-    if (!r || r->device != device) return status::kInvalidHandle;
+    if (!r || r->device != device) [[unlikely]] return status::kInvalidHandle;
     for (uint64_t i = 0; i < r->allocations.count(); ++i) handles.push_back(r->allocations[i]);
   }
   // Everything named has to be this device's before anything is destroyed.
   for (dxgk::Handle h : handles.view()) {
     AllocationRecord* rec = ps.find_allocation(h);
-    if (!rec || rec->device != device) return status::kInvalidHandle;
+    if (!rec || rec->device != device) [[unlikely]] return status::kInvalidHandle;
   }
   uint32_t st = status::kSuccess;
   for (dxgk::Handle h : handles.view()) {
@@ -335,7 +335,7 @@ uint32_t lock_allocation(Session& s, Call& call, uint64_t arg, dxgk::Handle devi
   Locked g(s);
   ProcessState& ps = s.state();
   AllocationRecord* rec = ps.find_allocation(allocation);
-  if (!rec) return status::kInvalidHandle;
+  if (!rec) [[unlikely]] return status::kInvalidHandle;
   if (rec->device != device) return kStatusInvalidParameter;
   if (!call.process().address_space()) return kStatusNotSupported;      // (no way to show the contents to a process without an address space of its own)
   uint32_t kernel_flags = 0;
@@ -344,7 +344,7 @@ uint32_t lock_allocation(Session& s, Call& call, uint64_t arg, dxgk::Handle devi
   if (lock_flags & kLockDiscard) kernel_flags |= dxgk::kLockDiscard;
   dxgk::LockResult result;
   uint32_t st = s.kernel().lock(s.pid(), allocation, kernel_flags, subresource, &result);
-  if (st != status::kSuccess) return st;
+  if (st != status::kSuccess) [[unlikely]] return st;
   UniquePointer<LockRecord> lock = UniquePointer<LockRecord>::make(s.allocator());
   uint64_t base = 0;
   const uint64_t size = result.data.size();
@@ -376,30 +376,30 @@ uint32_t lock_allocation(Session& s, Call& call, uint64_t arg, dxgk::Handle devi
 
 uint32_t lock(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_lock)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_lock)) [[unlikely]] return load_failure(arg);
   // (PrivateDriverData is the subresource: the mip level of an image, 0 for a buffer.)
   return lock_allocation(s, call, arg, b.u32(0), b.u32(4), b.u32(32), b.u32(8), 24);
 }
 
 uint32_t lock2(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_lock2)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_lock2)) [[unlikely]] return load_failure(arg);
   return lock_allocation(s, call, arg, b.u32(0), b.u32(4), b.u32(8), 0, 16);
 }
 
 uint32_t unlock_one(Session& s, Call& call, dxgk::Handle device, dxgk::Handle allocation) {
   ProcessState& ps = s.state();
   AllocationRecord* rec = ps.find_allocation(allocation);
-  if (!rec) return status::kInvalidHandle;
+  if (!rec) [[unlikely]] return status::kInvalidHandle;
   if (rec->device != device) return kStatusInvalidParameter;
-  if (!ps.find_lock(allocation)) return status::kInvalidDeviceState;
+  if (!ps.find_lock(allocation)) [[unlikely]] return status::kInvalidDeviceState;
   release_lock(s, call, allocation, true);
   return status::kSuccess;
 }
 
 uint32_t unlock(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_unlock)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_unlock)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(0);
   const uint32_t count = b.u32(4);
   const uint64_t list = b.u64(8);
@@ -410,9 +410,9 @@ uint32_t unlock(Session& s, Call& call, uint64_t arg) {
   // All of them have to be locked by this device before any is unlocked.
   for (dxgk::Handle h : handles.view()) {
     AllocationRecord* rec = s.state().find_allocation(h);
-    if (!rec) return status::kInvalidHandle;
+    if (!rec) [[unlikely]] return status::kInvalidHandle;
     if (rec->device != device) return kStatusInvalidParameter;
-    if (!s.state().find_lock(h)) return status::kInvalidDeviceState;
+    if (!s.state().find_lock(h)) [[unlikely]] return status::kInvalidDeviceState;
   }
   for (dxgk::Handle h : handles.view()) unlock_one(s, call, device, h);
   return status::kSuccess;
@@ -420,7 +420,7 @@ uint32_t unlock(Session& s, Call& call, uint64_t arg) {
 
 uint32_t unlock2(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_unlock2)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_unlock2)) [[unlikely]] return load_failure(arg);
   if (b.u32(0) == 0 || b.u32(4) == 0) return kStatusInvalidParameter;
   Locked g(s);
   return unlock_one(s, call, b.u32(0), b.u32(4));
@@ -430,7 +430,7 @@ uint32_t unlock2(Session& s, Call& call, uint64_t arg) {
 
 uint32_t query_allocation_residency(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_query_residency)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_query_residency)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(0);
   const dxgk::Handle resource = b.u32(4);
   const uint64_t list = b.u64(8);
@@ -440,23 +440,23 @@ uint32_t query_allocation_residency(Session& s, Call& call, uint64_t arg) {
   List<dxgk::Handle> handles(s.allocator());
   Locked g(s);
   ProcessState& ps = s.state();
-  if (!ps.find_device(device)) return status::kInvalidHandle;
+  if (!ps.find_device(device)) [[unlikely]] return status::kInvalidHandle;
   if (count != 0) {
-    if (list == 0 || !read_u32_array(call, list, count, &handles)) return load_failure(list);
+    if (list == 0 || !read_u32_array(call, list, count, &handles)) [[unlikely]] return load_failure(list);
   } else {
     uint32_t id = 0;
-    if (!resource_id(resource, &id)) return status::kInvalidHandle;
+    if (!resource_id(resource, &id)) [[unlikely]] return status::kInvalidHandle;
     ResourceRecord* r = ps.find_resource(id);
-    if (!r || r->device != device) return status::kInvalidHandle;
+    if (!r || r->device != device) [[unlikely]] return status::kInvalidHandle;
     for (uint64_t i = 0; i < r->allocations.count(); ++i) handles.push_back(r->allocations[i]);
   }
   List<uint32_t> states(s.allocator());
   for (dxgk::Handle h : handles.view()) {
     AllocationRecord* rec = ps.find_allocation(h);
-    if (!rec || rec->device != device) return status::kInvalidHandle;
+    if (!rec || rec->device != device) [[unlikely]] return status::kInvalidHandle;
     dxgk::AllocationInfo info;
     const uint32_t st = s.kernel().query_allocation(s.pid(), h, &info);
-    if (st != status::kSuccess) return st;
+    if (st != status::kSuccess) [[unlikely]] return st;
     // D3DDDI_ALLOCATIONRESIDENCYSTATUS: 1 resident in GPU memory, 2 resident in shared memory, 3 not resident. System-memory-only kinds live in shared memory.
     const uint32_t f = info.desc.flags;
     const bool system_only = (f & (dxgk::kAllocStaging | dxgk::kAllocConstantBuffer | dxgk::kAllocHeap | dxgk::kAllocQueryResult)) != 0;
@@ -497,7 +497,7 @@ uint64_t total_driver_bytes(const ShareSnapshot& snap) {
 
 uint32_t query_resource_info(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_query_resource_info)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_query_resource_info)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(0);
   const uint32_t global = b.u32(4);
   const uint64_t runtime_ptr = b.u64(8);
@@ -505,11 +505,11 @@ uint32_t query_resource_info(Session& s, Call& call, uint64_t arg) {
   if (device == 0 || global == 0) return kStatusInvalidParameter;
   {
     Locked g(s);
-    if (!s.state().find_device(device)) return status::kInvalidHandle;
+    if (!s.state().find_device(device)) [[unlikely]] return status::kInvalidHandle;
   }
   ShareSnapshot snap(s.allocator());
-  if (!with_share(global, snapshot_share, &snap)) return status::kInvalidHandle;
-  if (!snap.ok) return status::kNoMemory;
+  if (!with_share(global, snapshot_share, &snap)) [[unlikely]] return status::kInvalidHandle;
+  if (!snap.ok) [[unlikely]] return status::kNoMemory;
   const uint64_t total = total_driver_bytes(snap);
   // Sizes first, as D3DKMTQueryResourceInfo does: PrivateRuntimeDataSize comes back as what the share holds even when the buffer was too small.
   const bool wrote = put32(call, arg, 16, static_cast<uint32_t>(snap.runtime_data.size())) && put32(call, arg, 20, static_cast<uint32_t>(total)) &&
@@ -522,7 +522,7 @@ uint32_t query_resource_info(Session& s, Call& call, uint64_t arg) {
 
 uint32_t open_resource_common(Session& s, Call& call, uint64_t arg, uint64_t info_stride) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_open_resource)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_open_resource)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(0);
   const uint32_t global = b.u32(4);
   const uint32_t count = b.u32(8);
@@ -533,20 +533,20 @@ uint32_t open_resource_common(Session& s, Call& call, uint64_t arg, uint64_t inf
   const uint32_t total_size = b.u32(64);
   if (device == 0 || global == 0 || count == 0 || count > kMaxAllocationsPerCall || infos == 0) return kStatusInvalidParameter;
   ShareSnapshot snap(s.allocator());
-  if (!with_share(global, snapshot_share, &snap)) return status::kInvalidHandle;
-  if (!snap.ok) return status::kNoMemory;
+  if (!with_share(global, snapshot_share, &snap)) [[unlikely]] return status::kInvalidHandle;
+  if (!snap.ok) [[unlikely]] return status::kNoMemory;
   if (count != snap.tokens.count() || snap.allocation_data.count() != snap.tokens.count()) return kStatusInvalidParameter;
   if (runtime_size < snap.runtime_data.size() || total_size < total_driver_bytes(snap)) return status::kBufferTooSmall;
   if ((snap.runtime_data.size() != 0 && runtime_ptr == 0) || total_ptr == 0) return kStatusInvalidParameter;
 
   Locked g(s);
   ProcessState& ps = s.state();
-  if (!ps.find_device(device)) return status::kInvalidHandle;
+  if (!ps.find_device(device)) [[unlikely]] return status::kInvalidHandle;
   if (ps.resources.count() >= kMaxResourcesPerProcess) return status::kInsufficientResources;
   UniquePointer<ResourceRecord> resource = UniquePointer<ResourceRecord>::make(s.allocator(), s.allocator());
-  if (!resource) return status::kNoMemory;
+  if (!resource) [[unlikely]] return status::kNoMemory;
   resource->device = device;
-  if (!resource->runtime_data.append(snap.runtime_data.view()) || !resource->driver_data.append(snap.driver_data.view())) return status::kNoMemory;
+  if (!resource->runtime_data.append(snap.runtime_data.view()) || !resource->driver_data.append(snap.driver_data.view())) [[unlikely]] return status::kNoMemory;
 
   List<dxgk::Handle> opened(s.allocator());
   uint32_t st = status::kSuccess;

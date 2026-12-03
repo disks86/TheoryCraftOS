@@ -345,7 +345,7 @@ bool Path::flatten(const Transform& m, List<CanvasPoint>* points, List<Sub>* sub
         sub.first = static_cast<uint32_t>(points->count());
         open = true;
         last = CanvasPoint{x, y};
-        if (!points->push_back(last)) return false;
+        if (!points->push_back(last)) [[unlikely]] return false;
         break;
       }
       case Verb::Line: {
@@ -358,7 +358,7 @@ bool Path::flatten(const Transform& m, List<CanvasPoint>* points, List<Sub>* sub
           open = true;
         }
         last = CanvasPoint{x, y};
-        if (!points->push_back(last)) return false;
+        if (!points->push_back(last)) [[unlikely]] return false;
         break;
       }
       case Verb::Cubic: {
@@ -372,7 +372,7 @@ bool Path::flatten(const Transform& m, List<CanvasPoint>* points, List<Sub>* sub
           sub.first = static_cast<uint32_t>(points->count());
           open = true;
           last = CanvasPoint{x1, y1};
-          if (!points->push_back(last)) return false;
+          if (!points->push_back(last)) [[unlikely]] return false;
         }
         const double len = dsqrt((x1 - last.x) * (x1 - last.x) + (y1 - last.y) * (y1 - last.y)) + dsqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1)) +
                            dsqrt((x3 - x2) * (x3 - x2) + (y3 - y2) * (y3 - y2));
@@ -383,8 +383,8 @@ bool Path::flatten(const Transform& m, List<CanvasPoint>* points, List<Sub>* sub
           const double b0 = u * u * u, b1 = 3 * u * u * t, b2 = 3 * u * t * t, b3 = t * t * t;
           const CanvasPoint q{b0 * last.x + b1 * x1 + b2 * x2 + b3 * x3, b0 * last.y + b1 * y1 + b2 * y2 + b3 * y3};
           if (k == n) {
-            if (!points->push_back(CanvasPoint{x3, y3})) return false;
-          } else if (!points->push_back(q)) {
+            if (!points->push_back(CanvasPoint{x3, y3})) [[unlikely]] return false;
+          } else if (!points->push_back(q)) [[unlikely]] {
             return false;
           }
         }
@@ -528,7 +528,7 @@ bool scan_fill(allocators::IAllocator& a, const List<CanvasPoint>& pts, const Li
       if (e.y1 <= cy0 || e.y0 >= cy1) continue;
       if (e.y0 < min_y) min_y = e.y0;
       if (e.y1 > max_y) max_y = e.y1;
-      if (!edges.push_back(e)) return false;
+      if (!edges.push_back(e)) [[unlikely]] return false;
     }
   }
   if (edges.count() == 0) return true;
@@ -542,7 +542,7 @@ bool scan_fill(allocators::IAllocator& a, const List<CanvasPoint>& pts, const Li
   for (int32_t y = y_start; y < y_end; ++y) {
     const double ys = y + 0.5;
     while (next < edges.count() && edges[next].y0 <= ys) {
-      if (!active.push_back(static_cast<uint32_t>(next))) return false;
+      if (!active.push_back(static_cast<uint32_t>(next))) [[unlikely]] return false;
       ++next;
     }
     xs.clear();
@@ -551,7 +551,7 @@ bool scan_fill(allocators::IAllocator& a, const List<CanvasPoint>& pts, const Li
       const Edge& e = edges[active[k]];
       if (e.y1 <= ys) continue;
       active[keep++] = active[k];
-      if (!xs.push_back(Crossing{e.x0 + (ys - e.y0) * (e.x1 - e.x0) / (e.y1 - e.y0), e.dir})) return false;
+      if (!xs.push_back(Crossing{e.x0 + (ys - e.y0) * (e.x1 - e.x0) / (e.y1 - e.y0), e.dir})) [[unlikely]] return false;
     }
     while (active.count() > keep) active.remove_at(active.count() - 1);
     for (uint64_t i = 1; i < xs.count(); ++i) {   // (insertion sort: a row rarely has more than a few crossings)
@@ -612,10 +612,10 @@ bool add_polygon(List<CanvasPoint>* pts, List<Path::Sub>* subs, ArrayView<const 
   sub.closed = true;
   if (polygon_area(p) >= 0) {
     for (uint32_t i = 0; i < n; ++i)
-      if (!pts->push_back(p[i])) return false;
+      if (!pts->push_back(p[i])) [[unlikely]] return false;
   } else {
     for (uint32_t i = n; i > 0; --i)
-      if (!pts->push_back(p[i - 1])) return false;
+      if (!pts->push_back(p[i - 1])) [[unlikely]] return false;
   }
   return subs->push_back(sub);
 }
@@ -640,7 +640,7 @@ bool stroke_one(allocators::IAllocator& a, ArrayView<const CanvasPoint> src, boo
       const CanvasPoint& l = v[v.count() - 1];
       if (dabs(l.x - src[i].x) < 1e-9 && dabs(l.y - src[i].y) < 1e-9) continue;
     }
-    if (!v.push_back(src[i])) return false;
+    if (!v.push_back(src[i])) [[unlikely]] return false;
   }
   if (closed && v.count() > 1 && dabs(v[v.count() - 1].x - v[0].x) < 1e-9 && dabs(v[v.count() - 1].y - v[0].y) < 1e-9) v.remove_at(v.count() - 1);
   const uint32_t n = static_cast<uint32_t>(v.count());
@@ -752,13 +752,13 @@ bool stroke_dashed(allocators::IAllocator& a, ArrayView<const CanvasPoint> v, bo
       if (on) {
         if (cur.count() == 0) {
           const double back = pos - take;
-          if (!cur.push_back(CanvasPoint{p0.x + dx * back / len, p0.y + dy * back / len})) return false;
+          if (!cur.push_back(CanvasPoint{p0.x + dx * back / len, p0.y + dy * back / len})) [[unlikely]] return false;
         }
-        if (!cur.push_back(at)) return false;
+        if (!cur.push_back(at)) [[unlikely]] return false;
       }
       if (remaining <= 1e-9) {
         if (on) {
-          if (cur.count() == 0 && !cur.push_back(at)) return false;
+          if (cur.count() == 0 && !cur.push_back(at)) [[unlikely]] return false;
           if (!stroke_one(a, cur.view(), false, sp, pts, subs)) return false;
           cur.clear();
         }
@@ -971,7 +971,7 @@ bool CanvasBitmap::record_image(int32_t x, int32_t y, const Block& block) {
   copy.pixels = block.pixels;
   copy.width = block.width;
   copy.height = block.height;
-  if (!op_images_.push_back(copy)) return false;
+  if (!op_images_.push_back(copy)) [[unlikely]] return false;
   touch();
   return ops_.push_back(op);
 }
@@ -1179,7 +1179,7 @@ bool CanvasBitmap::emit_solid(const List<Span>& spans, int32_t dx, int32_t dy, u
     if (y != row) {
       if (!flush_list(prev)) return false;
       for (uint64_t k = 0; k < cur.count(); ++k)
-        if (!prev.push_back(cur[k])) return false;
+        if (!prev.push_back(cur[k])) [[unlikely]] return false;
       cur.clear();
       row = y;
     }
@@ -1190,13 +1190,13 @@ bool CanvasBitmap::emit_solid(const List<Span>& spans, int32_t dx, int32_t dy, u
           Open o = prev[k];
           o.y1 = y + 1;
           prev.remove_at(k);
-          if (!cur.push_back(o)) return false;
+          if (!cur.push_back(o)) [[unlikely]] return false;
           merged = true;
           break;
         }
       }
     }
-    if (!merged && !cur.push_back(Open{x0, x1, y, y + 1})) return false;
+    if (!merged && !cur.push_back(Open{x0, x1, y, y + 1})) [[unlikely]] return false;
   }
   return flush_list(prev) && flush_list(cur);
 }
@@ -1360,7 +1360,7 @@ bool CanvasBitmap::new_mask_from(const List<Span>& spans, uint32_t* id) {
       m.bytes[uint64_t{static_cast<uint32_t>(s.y)} * width_ + static_cast<uint32_t>(x)] = v;
     }
   }
-  if (!masks_.push_back(m)) {
+  if (!masks_.push_back(m)) [[unlikely]] {
     release_view(allocator_, m.bytes);
     return false;
   }

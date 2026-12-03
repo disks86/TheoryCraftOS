@@ -191,7 +191,7 @@ bool RiscV64Cpu::set_signal_context(const process::linuxabi::LinuxSignalContext&
 }
 
 RiscV64Cpu::Step RiscV64Cpu::fail(uint8_t vector, uint64_t address) {
-  if (bus_) return sys_fail(vector, address);
+  if (bus_) [[unlikely]] return sys_fail(vector, address);
   fault_.vector = vector;
   fault_.address = address;
   fault_.pc = instruction_start_;
@@ -225,7 +225,7 @@ bool RiscV64Cpu::store(GuestMemory& m, uint64_t address, uint32_t size, uint64_t
 
 UniquePointer<IGuestCpu> RiscV64Cpu::clone_for_thread(allocators::IAllocator& allocator, uint64_t stack_pointer, bool set_tls, uint64_t tls) const {
   UniquePointer<RiscV64Cpu> copy = UniquePointer<RiscV64Cpu>::make(allocator, *this);
-  if (!copy) return UniquePointer<IGuestCpu>();
+  if (!copy) [[unlikely]] return UniquePointer<IGuestCpu>();
   copy->s_.x[10] = 0;
   if (stack_pointer) copy->s_.x[2] = stack_pointer;
   if (set_tls) copy->s_.x[4] = tls;
@@ -248,12 +248,12 @@ StopReason RiscV64Cpu::run(GuestMemory& memory, uint64_t max_instructions) {
       if (result != IRiscVJit::Result::NotRun) {
         retired_ += retired;
         done += retired;
-        if (result == IRiscVJit::Result::Faulted) return StopReason::Fault;
+        if (result == IRiscVJit::Result::Faulted) [[unlikely]] return StopReason::Fault;
         if (retired != 0) continue;
       }
     }
     const Step r = step(memory);
-    if (r == Step::Fault) return StopReason::Fault;
+    if (r == Step::Fault) [[unlikely]] return StopReason::Fault;
     ++retired_;
     ++done;
     if (r == Step::Syscall) return StopReason::Syscall;
@@ -262,7 +262,7 @@ StopReason RiscV64Cpu::run(GuestMemory& memory, uint64_t max_instructions) {
   // the reservation). A reservation still open after a generous allowance is dropped, which the architecture allows at any time (the SC then fails and the program retries).
   for (uint32_t extra = 0; reservation_valid_ && extra < 64; ++extra) {
     const Step r = step(memory);
-    if (r == Step::Fault) return StopReason::Fault;
+    if (r == Step::Fault) [[unlikely]] return StopReason::Fault;
     ++retired_;
     if (r == Step::Syscall) return StopReason::Syscall;
   }
@@ -273,35 +273,35 @@ StopReason RiscV64Cpu::run(GuestMemory& memory, uint64_t max_instructions) {
 RiscV64Cpu::Step RiscV64Cpu::step(GuestMemory& m) {
   instruction_start_ = s_.pc;
   if (bus_) {
-    if (s_.pc & 1) return sys_fail(0, s_.pc);      // (an instruction address misaligned)
+    if (s_.pc & 1) [[unlikely]] return sys_fail(0, s_.pc);      // (an instruction address misaligned)
     uint64_t half, upper;
-    if (!sys_read(s_.pc, 2, Access::Fetch, &half)) return Step::Fault;
+    if (!sys_read(s_.pc, 2, Access::Fetch, &half)) [[unlikely]] return Step::Fault;
     uint32_t insn = static_cast<uint32_t>(half);
     uint32_t length = 2;
     if ((insn & 3) == 3) {
-      if (!sys_read(s_.pc + 2, 2, Access::Fetch, &upper)) return Step::Fault;
+      if (!sys_read(s_.pc + 2, 2, Access::Fetch, &upper)) [[unlikely]] return Step::Fault;
       insn |= static_cast<uint32_t>(upper) << 16;
       length = 4;
     }
     raw_instruction_ = insn;
     if (length == 2) {
       insn = expand_compressed(insn);
-      if (insn == 0) return undefined();
+      if (insn == 0) [[unlikely]] return undefined();
     }
     return execute(m, insn, length);
   }
-  if (s_.pc & 1) return fail(13, s_.pc);
+  if (s_.pc & 1) [[unlikely]] return fail(13, s_.pc);
   uint8_t raw[4];
-  if (!m.fetch(s_.pc, ByteView(raw, 2))) return fail(14, s_.pc);
+  if (!m.fetch(s_.pc, ByteView(raw, 2))) [[unlikely]] return fail(14, s_.pc);
   uint32_t insn = uint32_t{raw[0]} | (uint32_t{raw[1]} << 8);
   uint32_t length = 2;
   if ((insn & 3) == 3) {
-    if (!m.fetch(s_.pc, ByteView(raw, 4))) return fail(14, s_.pc);
+    if (!m.fetch(s_.pc, ByteView(raw, 4))) [[unlikely]] return fail(14, s_.pc);
     insn |= (uint32_t{raw[2]} << 16) | (uint32_t{raw[3]} << 24);
     length = 4;
   } else {
     insn = expand_compressed(insn);
-    if (insn == 0) return undefined();
+    if (insn == 0) [[unlikely]] return undefined();
   }
   return execute(m, insn, length);
 }
@@ -451,7 +451,7 @@ RiscV64Cpu::Step RiscV64Cpu::execute(GuestMemory& m, uint32_t insn, uint32_t len
     }
   }
   const uint32_t unit = bus_ ? sys_unit(insn) : 0;      // system mode: the F/D and V units can be switched off (mstatus.FS, VS) and track whether they were written
-  if (unit && !sys_unit_enabled(unit)) return undefined();
+  if (unit && !sys_unit_enabled(unit)) [[unlikely]] return undefined();
   switch (opcode) {
     case 0x37: set_x(rd, static_cast<uint64_t>(sext(insn & 0xFFFFF000u, 32))); break;      // lui
     case 0x17: set_x(rd, s_.pc + static_cast<uint64_t>(sext(insn & 0xFFFFF000u, 32))); break;      // auipc
@@ -462,7 +462,7 @@ RiscV64Cpu::Step RiscV64Cpu::execute(GuestMemory& m, uint32_t insn, uint32_t len
       break;
     }
     case kJalr: {
-      if (funct3 != 0) return undefined();
+      if (funct3 != 0) [[unlikely]] return undefined();
       const uint64_t target = (a + static_cast<uint64_t>(imm_i)) & ~uint64_t{1};
       set_x(rd, next);
       next = target;
@@ -486,17 +486,17 @@ RiscV64Cpu::Step RiscV64Cpu::execute(GuestMemory& m, uint32_t insn, uint32_t len
     case kLoad: {
       static const uint32_t sizes[8] = {1, 2, 4, 8, 1, 2, 4, 0};
       const uint32_t size = sizes[funct3];
-      if (size == 0) return undefined();
+      if (size == 0) [[unlikely]] return undefined();
       uint64_t v;
-      if (!load(m, a + static_cast<uint64_t>(imm_i), size, &v)) return Step::Fault;
+      if (!load(m, a + static_cast<uint64_t>(imm_i), size, &v)) [[unlikely]] return Step::Fault;
       if (funct3 < 4) v = static_cast<uint64_t>(sext(v, size * 8));
       set_x(rd, v);
       break;
     }
     case kStore: {
-      if (funct3 > 3) return undefined();
+      if (funct3 > 3) [[unlikely]] return undefined();
       const int64_t off = sext((funct7 << 5) | rd, 12);
-      if (!store(m, a + static_cast<uint64_t>(off), 1u << funct3, b)) return Step::Fault;
+      if (!store(m, a + static_cast<uint64_t>(off), 1u << funct3, b)) [[unlikely]] return Step::Fault;
       break;
     }
     case kOpImm: {
@@ -510,7 +510,7 @@ RiscV64Cpu::Step RiscV64Cpu::execute(GuestMemory& m, uint32_t insn, uint32_t len
         case 6: r = a | static_cast<uint64_t>(imm_i); break;
         case 7: r = a & static_cast<uint64_t>(imm_i); break;
         case 1:
-          if ((insn >> 26) != 0) return undefined();
+          if ((insn >> 26) != 0) [[unlikely]] return undefined();
           r = a << shamt;
           break;
         default:
@@ -528,7 +528,7 @@ RiscV64Cpu::Step RiscV64Cpu::execute(GuestMemory& m, uint32_t insn, uint32_t len
       switch (funct3) {
         case 0: r = word(a + static_cast<uint64_t>(imm_i)); break;
         case 1:
-          if (funct7 != 0) return undefined();
+          if (funct7 != 0) [[unlikely]] return undefined();
           r = word(static_cast<uint32_t>(a) << shamt);
           break;
         case 5:
@@ -584,13 +584,13 @@ RiscV64Cpu::Step RiscV64Cpu::execute(GuestMemory& m, uint32_t insn, uint32_t len
         const bool alt = funct7 == 0x20;
         switch (funct3) {
           case 0: r = alt ? a - b : a + b; break;
-          case 1: if (alt) return undefined(); r = a << (b & 63); break;
-          case 2: if (alt) return undefined(); r = static_cast<int64_t>(a) < static_cast<int64_t>(b); break;
-          case 3: if (alt) return undefined(); r = a < b; break;
-          case 4: if (alt) return undefined(); r = a ^ b; break;
+          case 1: if (alt) [[unlikely]] return undefined(); r = a << (b & 63); break;
+          case 2: if (alt) [[unlikely]] return undefined(); r = static_cast<int64_t>(a) < static_cast<int64_t>(b); break;
+          case 3: if (alt) [[unlikely]] return undefined(); r = a < b; break;
+          case 4: if (alt) [[unlikely]] return undefined(); r = a ^ b; break;
           case 5: r = alt ? static_cast<uint64_t>(static_cast<int64_t>(a) >> (b & 63)) : a >> (b & 63); break;
-          case 6: if (alt) return undefined(); r = a | b; break;
-          default: if (alt) return undefined(); r = a & b; break;
+          case 6: if (alt) [[unlikely]] return undefined(); r = a | b; break;
+          default: if (alt) [[unlikely]] return undefined(); r = a & b; break;
         }
       } else {
         return undefined();
@@ -622,7 +622,7 @@ RiscV64Cpu::Step RiscV64Cpu::execute(GuestMemory& m, uint32_t insn, uint32_t len
         const bool alt = funct7 == 0x20;
         switch (funct3) {
           case 0: r = word(alt ? x - y : x + y); break;
-          case 1: if (alt) return undefined(); r = word(x << (y & 31)); break;
+          case 1: if (alt) [[unlikely]] return undefined(); r = word(x << (y & 31)); break;
           case 5: r = alt ? static_cast<uint64_t>(static_cast<int32_t>(x) >> (y & 31)) : word(x >> (y & 31)); break;
           default: return undefined();
         }
@@ -634,18 +634,18 @@ RiscV64Cpu::Step RiscV64Cpu::execute(GuestMemory& m, uint32_t insn, uint32_t len
     }
     case 0x0F:      // fence, fence.i, and the cache-block operations (Zicbom, Zicboz)
       if (funct3 == 2) {
-        if (rd != 0) return undefined();
+        if (rd != 0) [[unlikely]] return undefined();
         const uint32_t operation = insn >> 20;
-        if (operation > 2 && operation != 4) return undefined();
+        if (operation > 2 && operation != 4) [[unlikely]] return undefined();
         if (operation == 4) {      // cbo.zero: clears the 64-byte block holding the address
           const uint64_t block = a & ~uint64_t{63};
           for (uint32_t i = 0; i < 64; i += 8) {
-            if (!store(m, block + i, 8, 0)) return Step::Fault;
+            if (!store(m, block + i, 8, 0)) [[unlikely]] return Step::Fault;
           }
         }      // (the other operations have no effect without caches)
         break;
       }
-      if (funct3 > 1) return undefined();
+      if (funct3 > 1) [[unlikely]] return undefined();
       break;
     case 0x2F: {
       const Step r = atomic(m, insn);
@@ -666,7 +666,7 @@ RiscV64Cpu::Step RiscV64Cpu::execute(GuestMemory& m, uint32_t insn, uint32_t len
     }
     case 0x77: {      // OP-VE: the vector cryptography extensions
       VectorUnit u(*this, m, insn);
-      if (!u.prepare()) return undefined();
+      if (!u.prepare()) [[unlikely]] return undefined();
       const Step r = u.crypto();
       if (r != Step::Ok) return r;
       break;
@@ -697,36 +697,36 @@ RiscV64Cpu::Step RiscV64Cpu::execute(GuestMemory& m, uint32_t insn, uint32_t len
 
 RiscV64Cpu::Step RiscV64Cpu::atomic(GuestMemory& m, uint32_t insn) {
   const uint32_t rd = field(insn, 11, 7), funct3 = field(insn, 14, 12), rs1 = field(insn, 19, 15), rs2 = field(insn, 24, 20), funct5 = insn >> 27;
-  if (funct3 > 4 || (funct3 == 4 && funct5 != 5)) return undefined();
+  if (funct3 > 4 || (funct3 == 4 && funct5 != 5)) [[unlikely]] return undefined();
   const uint32_t size = funct3 == 0 ? 1 : funct3 == 1 ? 2 : funct3 == 2 ? 4 : funct3 == 3 ? 8 : 16;      // (Zabha: bytes and halfwords; Zacas: amocas.q on 16 bytes)
   const uint64_t address = s_.x[rs1];
-  if (address & (size - 1)) return fail(13, address);
+  if (address & (size - 1)) [[unlikely]] return fail(13, address);
   struct AmoScope { bool& f; AmoScope(bool& x, bool on) : f(x) { f = on; } ~AmoScope() { f = false; } } amo_scope(amo_, funct5 != 2);      // (system mode: the load part of an AMO checks for write permission)
   auto widen = [&](uint64_t v) { return size == 1 ? static_cast<uint64_t>(sext(v, 8)) : size == 2 ? static_cast<uint64_t>(sext(v, 16)) : size == 4 ? static_cast<uint64_t>(sext(v, 32)) : v; };
   if (funct5 == 5) {      // Zacas: amocas
     if (size == 16) {      // amocas.q works on the register pairs (rd, rd+1) and (rs2, rs2+1)
-      if ((rd & 1) || (rs2 & 1)) return undefined();
+      if ((rd & 1) || (rs2 & 1)) [[unlikely]] return undefined();
       uint64_t low, high;
-      if (!load(m, address, 8, &low) || !load(m, address + 8, 8, &high)) return Step::Fault;
-      if (low == s_.x[rd] && high == s_.x[rd + 1] && (!store(m, address, 8, s_.x[rs2]) || !store(m, address + 8, 8, s_.x[rs2 + 1]))) return Step::Fault;
+      if (!load(m, address, 8, &low) || !load(m, address + 8, 8, &high)) [[unlikely]] return Step::Fault;
+      if (low == s_.x[rd] && high == s_.x[rd + 1] && (!store(m, address, 8, s_.x[rs2]) || !store(m, address + 8, 8, s_.x[rs2 + 1]))) [[unlikely]] return Step::Fault;
       set_x(rd, low);
       set_x(rd + 1, high);
       reservation_valid_ = false;
       return Step::Ok;
     }
     uint64_t old;
-    if (!load(m, address, size, &old)) return Step::Fault;
+    if (!load(m, address, size, &old)) [[unlikely]] return Step::Fault;
     const uint64_t mask = size == 8 ? ~uint64_t{0} : (uint64_t{1} << (8 * size)) - 1;
-    if ((old & mask) == (s_.x[rd] & mask) && !store(m, address, size, s_.x[rs2])) return Step::Fault;
+    if ((old & mask) == (s_.x[rd] & mask) && !store(m, address, size, s_.x[rs2])) [[unlikely]] return Step::Fault;
     set_x(rd, widen(old));
     reservation_valid_ = false;
     return Step::Ok;
   }
-  if (size < 4 && (funct5 == 2 || funct5 == 3)) return undefined();      // (there is no lr / sc for bytes and halfwords)
+  if (size < 4 && (funct5 == 2 || funct5 == 3)) [[unlikely]] return undefined();      // (there is no lr / sc for bytes and halfwords)
   if (funct5 == 2) {      // lr
-    if (rs2 != 0) return undefined();
+    if (rs2 != 0) [[unlikely]] return undefined();
     uint64_t v;
-    if (!load(m, address, size, &v)) return Step::Fault;
+    if (!load(m, address, size, &v)) [[unlikely]] return Step::Fault;
     set_x(rd, widen(v));
     reservation_valid_ = true;
     reservation_address_ = address;
@@ -735,12 +735,12 @@ RiscV64Cpu::Step RiscV64Cpu::atomic(GuestMemory& m, uint32_t insn) {
   if (funct5 == 3) {      // sc
     const bool ok = reservation_valid_ && reservation_address_ == address;
     reservation_valid_ = false;
-    if (ok && !store(m, address, size, s_.x[rs2])) return Step::Fault;
+    if (ok && !store(m, address, size, s_.x[rs2])) [[unlikely]] return Step::Fault;
     set_x(rd, ok ? 0 : 1);
     return Step::Ok;
   }
   uint64_t old;
-  if (!load(m, address, size, &old)) return Step::Fault;
+  if (!load(m, address, size, &old)) [[unlikely]] return Step::Fault;
   const uint64_t src = s_.x[rs2];
   uint64_t result;
   const int64_t so = static_cast<int64_t>(widen(old)), ss = static_cast<int64_t>(widen(src));
@@ -758,7 +758,7 @@ RiscV64Cpu::Step RiscV64Cpu::atomic(GuestMemory& m, uint32_t insn) {
     case 28: result = uo > us ? old : src; break;
     default: return undefined();
   }
-  if (!store(m, address, size, result)) return Step::Fault;
+  if (!store(m, address, size, result)) [[unlikely]] return Step::Fault;
   set_x(rd, widen(old));
   reservation_valid_ = false;
   return Step::Ok;
@@ -766,10 +766,10 @@ RiscV64Cpu::Step RiscV64Cpu::atomic(GuestMemory& m, uint32_t insn) {
 
 RiscV64Cpu::Step RiscV64Cpu::system(uint32_t insn, uint32_t) {
   const uint32_t funct3 = field(insn, 14, 12);
-  if (funct3 == 0) {
+  if (funct3 == 0) [[unlikely]] {
     if (bus_) return sys_instruction(insn);
     if (insn == 0x00000073) return Step::Syscall;      // ecall
-    if (insn == 0x00100073) return fail(3);            // ebreak
+    if (insn == 0x00100073) [[unlikely]] return fail(3);            // ebreak
     if (insn == 0x00D00073 || insn == 0x01D00073) return Step::Ok;      // Zawrs: wrs.nto, wrs.sto (the reservation set is never lost, so they return at once)
     return undefined();
   }
@@ -777,7 +777,7 @@ RiscV64Cpu::Step RiscV64Cpu::system(uint32_t insn, uint32_t) {
   if (funct3 == 4) {      // Zimop: mop.r.n and mop.rr.n write zero to rd (no instruction redefines them here)
     const bool mop_r = (insn >> 31) == 1 && ((insn >> 28) & 3) == 0 && ((insn >> 22) & 0xF) == 7 && !((insn >> 25) & 1);
     const bool mop_rr = (insn >> 31) == 1 && ((insn >> 28) & 3) == 0 && ((insn >> 25) & 1);
-    if (!mop_r && !mop_rr) return undefined();
+    if (!mop_r && !mop_rr) [[unlikely]] return undefined();
     set_x(field(insn, 11, 7), 0);
     return Step::Ok;
   }
@@ -787,7 +787,7 @@ RiscV64Cpu::Step RiscV64Cpu::system(uint32_t insn, uint32_t) {
 RiscV64Cpu::Step RiscV64Cpu::csr_access(uint32_t insn) {
   const uint32_t rd = field(insn, 11, 7), funct3 = field(insn, 14, 12), rs1 = field(insn, 19, 15), csr = insn >> 20;
   if (bus_) return sys_csr(insn);
-  if (funct3 == 4) return undefined();
+  if (funct3 == 4) [[unlikely]] return undefined();
   const bool immediate = funct3 >= 5;
   const uint64_t operand = immediate ? rs1 : s_.x[rs1];
   const uint32_t kind = funct3 & 3;      // 1 write, 2 set, 3 clear
@@ -809,7 +809,7 @@ RiscV64Cpu::Step RiscV64Cpu::csr_access(uint32_t insn) {
     default: return undefined();
   }
   if (writes) {
-    if (csr >= 0xC00) return undefined();      // read-only
+    if (csr >= 0xC00) [[unlikely]] return undefined();      // read-only
     uint64_t v = kind == 1 ? operand : kind == 2 ? (old | operand) : (old & ~operand);
     switch (csr) {
       case 0x001: s_.fcsr = (s_.fcsr & ~31u) | (static_cast<uint32_t>(v) & 31); break;

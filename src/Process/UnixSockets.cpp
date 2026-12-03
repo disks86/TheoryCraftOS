@@ -49,7 +49,7 @@ UnixStatus UnixSocketManager::make_locked(UnixType type, uint64_t owner_pid, uin
     const uint32_t index = (next_free_ + tried) % kCapacity;
     if (slots_[index]) continue;
     UniquePointer<Socket> s = UniquePointer<Socket>::make(allocator_, allocator_);
-    if (!s) return UnixStatus::NoMemory;
+    if (!s) [[unlikely]] return UnixStatus::NoMemory;
     generations_[index] = uint16_t(generations_[index] + 1 == 0 ? 1 : generations_[index] + 1);      // (never 0: an id is never 0)
     s->id = (uint32_t(generations_[index]) << 16) | (index + 1);
     s->type = type;
@@ -69,10 +69,10 @@ UnixStatus UnixSocketManager::create(UnixType type, uint64_t owner_pid, uint32_t
 }
 
 UnixStatus UnixSocketManager::create_event(uint64_t owner_pid, uint64_t initial, bool semaphore, uint32_t* id) {
-  if (initial > kEventMax) return UnixStatus::Invalid;
+  if (initial > kEventMax) [[unlikely]] return UnixStatus::Invalid;
   Hold hold(sync_);
   const UnixStatus st = make_locked(UnixType::Event, owner_pid, id);
-  if (st != UnixStatus::Ok) return st;
+  if (st != UnixStatus::Ok) [[unlikely]] return st;
   Socket* s = at(*id);
   s->counter = initial;
   s->semaphore = semaphore;
@@ -108,10 +108,10 @@ void UnixSocketManager::set_link_release_hook(UnixType type, LinkReleased hook) 
 }
 
 UnixStatus UnixSocketManager::create_linked(UnixType type, uint64_t owner_pid, uint64_t link, uint32_t mode, uint32_t* id) {
-  if (!unix_type_is_linked(type)) return UnixStatus::Invalid;
+  if (!unix_type_is_linked(type)) [[unlikely]] return UnixStatus::Invalid;
   Hold hold(sync_);
   const UnixStatus st = make_locked(type, owner_pid, id);
-  if (st != UnixStatus::Ok) return st;
+  if (st != UnixStatus::Ok) [[unlikely]] return st;
   Socket* s = at(*id);
   s->link = link;
   s->link_mode = mode;
@@ -156,7 +156,7 @@ bool UnixSocketManager::timer_state_locked(uint32_t id, uint32_t* clock, uint64_
 
 UnixStatus UnixSocketManager::timer_arm_locked(uint32_t id, uint64_t deadline, uint64_t interval) {
   Socket* s = at(id);
-  if (!s) return UnixStatus::BadSocket;
+  if (!s) [[unlikely]] return UnixStatus::BadSocket;
   if (s->type != UnixType::Timer) return UnixStatus::WrongType;
   s->timer_deadline = deadline;
   s->timer_interval = deadline ? interval : 0;
@@ -183,7 +183,7 @@ void UnixSocketManager::timer_advance_locked(uint32_t id, uint64_t now) {
 UnixStatus UnixSocketManager::timer_take_locked(uint32_t id, uint64_t* expirations) {
   *expirations = 0;
   Socket* s = at(id);
-  if (!s) return UnixStatus::BadSocket;
+  if (!s) [[unlikely]] return UnixStatus::BadSocket;
   if (s->type != UnixType::Timer) return UnixStatus::WrongType;
   if (s->counter == 0) return UnixStatus::WouldBlock;
   *expirations = s->counter;
@@ -215,9 +215,9 @@ bool UnixSocketManager::is_event_locked(uint32_t id) const {
 
 UnixStatus UnixSocketManager::event_add_locked(uint32_t id, uint64_t value) {
   Socket* s = at(id);
-  if (!s) return UnixStatus::BadSocket;
+  if (!s) [[unlikely]] return UnixStatus::BadSocket;
   if (s->type != UnixType::Event) return UnixStatus::WrongType;
-  if (value == ~uint64_t{0}) return UnixStatus::Invalid;
+  if (value == ~uint64_t{0}) [[unlikely]] return UnixStatus::Invalid;
   if (value > kEventMax - s->counter) return UnixStatus::WouldBlock;
   if (value == 0) return UnixStatus::Ok;
   s->counter += value;
@@ -228,7 +228,7 @@ UnixStatus UnixSocketManager::event_add_locked(uint32_t id, uint64_t value) {
 UnixStatus UnixSocketManager::event_take_locked(uint32_t id, uint64_t* value) {
   *value = 0;
   Socket* s = at(id);
-  if (!s) return UnixStatus::BadSocket;
+  if (!s) [[unlikely]] return UnixStatus::BadSocket;
   if (s->type != UnixType::Event) return UnixStatus::WrongType;
   if (s->counter == 0) return UnixStatus::WouldBlock;
   *value = s->semaphore ? 1 : s->counter;
@@ -360,8 +360,8 @@ bool UnixSocketManager::path_bound(StringView host_path) {
 
 UnixStatus UnixSocketManager::bind_locked(uint32_t id, const UnixName& name, StringView host_path) {
   Socket* s = at(id);
-  if (!s) return UnixStatus::BadSocket;
-  if (s->bound) return UnixStatus::Invalid;      // (already has a name)
+  if (!s) [[unlikely]] return UnixStatus::BadSocket;
+  if (s->bound) [[unlikely]] return UnixStatus::Invalid;      // (already has a name)
   UnixName chosen = name;
   if (name.kind == UnixName::Kind::Unnamed) {      // autobind: an abstract name of five hex digits nobody has
     for (uint32_t tries = 0;; ++tries) {
@@ -374,10 +374,10 @@ UnixStatus UnixSocketManager::bind_locked(uint32_t id, const UnixName& name, Str
     }
   } else if (name.kind == UnixName::Kind::Abstract) {
     if (find_bound_locked(name, StringView())) return UnixStatus::AddressInUse;
-  } else if (host_path.empty()) {
+  } else if (host_path.empty()) [[unlikely]] {
     return UnixStatus::Invalid;
   }
-  if (name.kind == UnixName::Kind::Path && !s->host_path.assign(host_path)) return UnixStatus::NoMemory;
+  if (name.kind == UnixName::Kind::Path && !s->host_path.assign(host_path)) [[unlikely]] return UnixStatus::NoMemory;
   s->name = chosen;
   s->bound = true;
   return UnixStatus::Ok;
@@ -385,10 +385,10 @@ UnixStatus UnixSocketManager::bind_locked(uint32_t id, const UnixName& name, Str
 
 UnixStatus UnixSocketManager::listen_locked(uint32_t id, uint32_t backlog) {
   Socket* s = at(id);
-  if (!s) return UnixStatus::BadSocket;
-  if (s->type == UnixType::Datagram) return UnixStatus::NotSupported;
-  if (s->state == State::Connected) return UnixStatus::Invalid;
-  if (!s->bound) return UnixStatus::Invalid;      // (Linux: EINVAL for listen() before bind())
+  if (!s) [[unlikely]] return UnixStatus::BadSocket;
+  if (s->type == UnixType::Datagram) [[unlikely]] return UnixStatus::NotSupported;
+  if (s->state == State::Connected) [[unlikely]] return UnixStatus::Invalid;
+  if (!s->bound) [[unlikely]] return UnixStatus::Invalid;      // (Linux: EINVAL for listen() before bind())
   s->state = State::Listening;
   s->backlog_limit = backlog == 0 ? 1 : backlog > kMaxBacklog ? kMaxBacklog : backlog;
   sync_.notify_all();
@@ -397,30 +397,30 @@ UnixStatus UnixSocketManager::listen_locked(uint32_t id, uint32_t backlog) {
 
 UnixStatus UnixSocketManager::connect_locked(uint32_t id, const UnixName& name, StringView host_path, uint64_t pid, bool disconnect) {
   Socket* s = at(id);
-  if (!s) return UnixStatus::BadSocket;
+  if (!s) [[unlikely]] return UnixStatus::BadSocket;
   if (s->type == UnixType::Datagram) {
     if (disconnect) { s->peer = 0; s->peer_pid = 0; s->peer_name = UnixName(); return UnixStatus::Ok; }
     Socket* target = find_bound_locked(name, host_path);
-    if (!target) return UnixStatus::Refused;
+    if (!target) [[unlikely]] return UnixStatus::Refused;
     if (target->type != UnixType::Datagram) return UnixStatus::WrongType;
     s->peer = target->id;
     s->peer_pid = target->owner_pid;
     s->peer_name = target->name;
     return UnixStatus::Ok;
   }
-  if (disconnect) return UnixStatus::Invalid;
+  if (disconnect) [[unlikely]] return UnixStatus::Invalid;
   if (s->state == State::Connected) return UnixStatus::AlreadyConnected;
-  if (s->state == State::Listening) return UnixStatus::Invalid;
+  if (s->state == State::Listening) [[unlikely]] return UnixStatus::Invalid;
   Socket* listener = find_bound_locked(name, host_path);
-  if (!listener) return UnixStatus::Refused;
+  if (!listener) [[unlikely]] return UnixStatus::Refused;
   if (listener->type != s->type) return UnixStatus::WrongType;
-  if (listener->state != State::Listening) return UnixStatus::Refused;
+  if (listener->state != State::Listening) [[unlikely]] return UnixStatus::Refused;
   if (listener->backlog.count() >= listener->backlog_limit) return UnixStatus::WouldBlock;
   uint32_t server_id = 0;
   const UnixStatus made = make_locked(s->type, listener->owner_pid, &server_id);
-  if (made != UnixStatus::Ok) return made;
+  if (made != UnixStatus::Ok) [[unlikely]] return made;
   Socket* server_side = at(server_id);      // (the sockets do not move: `s` and `listener` still point at theirs)
-  if (!listener->backlog.enqueue(server_id)) { release_locked(server_id); return UnixStatus::NoMemory; }
+  if (!listener->backlog.enqueue(server_id)) [[unlikely]] { release_locked(server_id); return UnixStatus::NoMemory; }
   server_side->name = listener->name;      // (getsockname() of an accepted socket reports the listener's name)
   server_side->bound = false;              // (but it does not own that name)
   server_side->peer = s->id;
@@ -440,9 +440,9 @@ UnixStatus UnixSocketManager::connect_locked(uint32_t id, const UnixName& name, 
 
 UnixStatus UnixSocketManager::accept_locked(uint32_t id, uint32_t* out_id) {
   Socket* s = at(id);
-  if (!s) return UnixStatus::BadSocket;
-  if (s->type == UnixType::Datagram) return UnixStatus::NotSupported;
-  if (s->state != State::Listening) return UnixStatus::Invalid;
+  if (!s) [[unlikely]] return UnixStatus::BadSocket;
+  if (s->type == UnixType::Datagram) [[unlikely]] return UnixStatus::NotSupported;
+  if (s->state != State::Listening) [[unlikely]] return UnixStatus::Invalid;
   uint32_t taken = 0;
   if (!s->backlog.dequeue(&taken)) return UnixStatus::WouldBlock;
   *out_id = taken;      // (the use the backlog kept is now the caller's)
@@ -451,7 +451,7 @@ UnixStatus UnixSocketManager::accept_locked(uint32_t id, uint32_t* out_id) {
 }
 
 bool UnixSocketManager::room_for(const Socket& receiver, uint64_t bytes, bool whole) const {
-  if (receiver.records.count() >= kMaxRecords) return false;
+  if (receiver.records.count() >= kMaxRecords) [[unlikely]] return false;
   const uint64_t queued = receiver.queued();
   if (queued >= kBufferBytes) return false;
   return !whole || bytes <= kBufferBytes - queued;
@@ -471,11 +471,11 @@ void UnixSocketManager::compact_locked(Socket& r, uint64_t adding) {
 bool UnixSocketManager::enqueue_locked(Socket& r, ConstByteView data, Queue<UnixInFlight>* rights, uint64_t sender_pid, const UnixName& from, bool merge) {
   compact_locked(r, data.size() < kBufferBytes ? data.size() : kBufferBytes);
   const uint32_t carried = rights ? uint32_t(rights->count()) : 0;
-  if (carried != 0 && !r.rights.reserve(r.rights.count() + carried)) return false;      // (room first: once queued, an entry must not be lost)
+  if (carried != 0 && !r.rights.reserve(r.rights.count() + carried)) [[unlikely]] return false;      // (room first: once queued, an entry must not be lost)
   Record* last = r.records.back();
   const bool merged = merge && carried == 0 && last && last->rights == 0 && last->sender_pid == sender_pid;      // (a stream: plain bytes after plain bytes stay one segment)
-  if (!merged && r.records.count() >= kMaxRecords) return false;
-  if (!r.data.append(data)) return false;
+  if (!merged && r.records.count() >= kMaxRecords) [[unlikely]] return false;
+  if (!r.data.append(data)) [[unlikely]] return false;
   if (merged) {
     last->bytes += uint32_t(data.size());
   } else {
@@ -496,26 +496,26 @@ bool UnixSocketManager::enqueue_locked(Socket& r, ConstByteView data, Queue<Unix
 UnixStatus UnixSocketManager::send_locked(uint32_t id, ConstByteView data, const Destination* to, uint64_t pid, Queue<UnixInFlight>* rights, uint32_t* sent) {
   *sent = 0;
   Socket* s = at(id);
-  if (!s) return UnixStatus::BadSocket;
-  if (!unix_type_is_socket(s->type)) return UnixStatus::NotSupported;      // (an eventfd, a timer, ... is not a socket)
-  if (rights && rights->count() > kMaxRights) return UnixStatus::Invalid;
-  if (s->shut_write) return UnixStatus::Broken;
+  if (!s) [[unlikely]] return UnixStatus::BadSocket;
+  if (!unix_type_is_socket(s->type)) [[unlikely]] return UnixStatus::NotSupported;      // (an eventfd, a timer, ... is not a socket)
+  if (rights && rights->count() > kMaxRights) [[unlikely]] return UnixStatus::Invalid;
+  if (s->shut_write) [[unlikely]] return UnixStatus::Broken;
   if (s->type == UnixType::Datagram) {
     Socket* target = nullptr;
     if (to && to->name) {
       target = find_bound_locked(*to->name, to->host_path);
-      if (!target) return UnixStatus::Refused;
+      if (!target) [[unlikely]] return UnixStatus::Refused;
     } else {
       if (s->peer == 0) return UnixStatus::NotConnected;
       target = at(s->peer);
-      if (!target) return UnixStatus::Refused;      // (the socket it was connected to is gone)
+      if (!target) [[unlikely]] return UnixStatus::Refused;      // (the socket it was connected to is gone)
     }
     if (target->type != UnixType::Datagram) return UnixStatus::WrongType;
     if (target->peer != 0 && target->peer != s->id) return UnixStatus::NotPermitted;
-    if (target->shut_read) return UnixStatus::Broken;
+    if (target->shut_read) [[unlikely]] return UnixStatus::Broken;
     if (data.size() > kBufferBytes) return UnixStatus::MessageTooBig;
     if (!room_for(*target, data.size(), true)) return UnixStatus::WouldBlock;
-    if (!enqueue_locked(*target, data, rights, pid, s->bound ? s->name : UnixName(), false)) return UnixStatus::NoMemory;
+    if (!enqueue_locked(*target, data, rights, pid, s->bound ? s->name : UnixName(), false)) [[unlikely]] return UnixStatus::NoMemory;
     *sent = uint32_t(data.size());
     sync_.notify_all();
     return UnixStatus::Ok;
@@ -523,11 +523,11 @@ UnixStatus UnixSocketManager::send_locked(uint32_t id, ConstByteView data, const
   if (to && to->name) return s->state == State::Connected ? UnixStatus::AlreadyConnected : UnixStatus::NotSupported;
   if (s->state != State::Connected) return s->was_connected ? UnixStatus::Broken : UnixStatus::NotConnected;
   Socket* peer = at(s->peer);
-  if (!peer || s->peer_gone || peer->shut_read) return UnixStatus::Broken;
+  if (!peer || s->peer_gone || peer->shut_read) [[unlikely]] return UnixStatus::Broken;
   if (s->type == UnixType::SeqPacket) {
     if (data.size() > kBufferBytes) return UnixStatus::MessageTooBig;
     if (!room_for(*peer, data.size(), true)) return UnixStatus::WouldBlock;
-    if (!enqueue_locked(*peer, data, rights, pid, UnixName(), false)) return UnixStatus::NoMemory;
+    if (!enqueue_locked(*peer, data, rights, pid, UnixName(), false)) [[unlikely]] return UnixStatus::NoMemory;
     *sent = uint32_t(data.size());
     sync_.notify_all();
     return UnixStatus::Ok;
@@ -536,7 +536,7 @@ UnixStatus UnixSocketManager::send_locked(uint32_t id, ConstByteView data, const
   if (!room_for(*peer, 1, false)) return UnixStatus::WouldBlock;
   const uint64_t room = kBufferBytes - peer->queued();
   const uint64_t n = data.size() < room ? data.size() : room;
-  if (!enqueue_locked(*peer, data.first(n), rights, pid, UnixName(), true)) return UnixStatus::NoMemory;
+  if (!enqueue_locked(*peer, data.first(n), rights, pid, UnixName(), true)) [[unlikely]] return UnixStatus::NoMemory;
   *sent = uint32_t(n);
   sync_.notify_all();
   return UnixStatus::Ok;
@@ -558,16 +558,16 @@ bool UnixSocketManager::reading_ended(const Socket& s) const {
 UnixStatus UnixSocketManager::receive_locked(uint32_t id, ByteView buffer, bool peek, Received* out, Queue<UnixInFlight>* rights) {
   *out = Received();
   Socket* s = at(id);
-  if (!s) return UnixStatus::BadSocket;
-  if (!unix_type_is_socket(s->type)) return UnixStatus::NotSupported;
+  if (!s) [[unlikely]] return UnixStatus::BadSocket;
+  if (!unix_type_is_socket(s->type)) [[unlikely]] return UnixStatus::NotSupported;
   if (s->records.count() == 0) {
     if (s->pending_error != UnixStatus::Ok) {
       const UnixStatus error = s->pending_error;
       if (!peek) s->pending_error = UnixStatus::Ok;
       return error;
     }
-    if (s->type != UnixType::Datagram && s->state == State::Listening) return UnixStatus::Invalid;
-    if (s->type != UnixType::Datagram && s->state != State::Connected && !s->was_connected) return UnixStatus::Invalid;      // (Linux: EINVAL on a socket never connected)
+    if (s->type != UnixType::Datagram && s->state == State::Listening) [[unlikely]] return UnixStatus::Invalid;
+    if (s->type != UnixType::Datagram && s->state != State::Connected && !s->was_connected) [[unlikely]] return UnixStatus::Invalid;      // (Linux: EINVAL on a socket never connected)
     if (reading_ended(*s)) { out->end_of_file = true; return UnixStatus::Ok; }
     return UnixStatus::WouldBlock;
   }
@@ -636,7 +636,7 @@ UnixStatus UnixSocketManager::receive_locked(uint32_t id, ByteView buffer, bool 
 
 UnixStatus UnixSocketManager::shutdown_locked(uint32_t id, bool reading, bool writing) {
   Socket* s = at(id);
-  if (!s) return UnixStatus::BadSocket;
+  if (!s) [[unlikely]] return UnixStatus::BadSocket;
   if (s->type != UnixType::Datagram && s->state != State::Connected && !s->was_connected && s->state != State::Listening) return UnixStatus::NotConnected;
   if (reading) s->shut_read = true;
   if (writing) s->shut_write = true;
@@ -739,7 +739,7 @@ bool UnixSocketManager::is_connected_locked(uint32_t id) const { const Socket* s
 
 UnixStatus UnixSocketManager::take_error_locked(uint32_t id) {
   Socket* s = at(id);
-  if (!s) return UnixStatus::BadSocket;
+  if (!s) [[unlikely]] return UnixStatus::BadSocket;
   const UnixStatus error = s->pending_error;
   s->pending_error = UnixStatus::Ok;
   return error;
@@ -775,7 +775,7 @@ UnixSocketManager::Socket* UnixSocketManager::find_fifo_locked(StringView host_p
 
 UnixStatus UnixSocketManager::fifo_open_locked(StringView host_path, bool reading, bool writing, bool non_blocking, uint64_t owner_pid, uint32_t* end) {
   *end = 0;
-  if (host_path.empty() || (!reading && !writing)) return UnixStatus::Invalid;
+  if (host_path.empty() || (!reading && !writing)) [[unlikely]] return UnixStatus::Invalid;
   Socket* pipe = find_fifo_locked(host_path);
   if (writing && !reading && non_blocking && (!pipe || pipe->readers == 0)) return UnixStatus::NoPartner;
   bool made = false;
@@ -783,7 +783,7 @@ UnixStatus UnixSocketManager::fifo_open_locked(StringView host_path, bool readin
     uint32_t id = 0;
     if (const UnixStatus st = make_locked(UnixType::Fifo, owner_pid, &id); st != UnixStatus::Ok) return st;
     pipe = at(id);
-    if (!pipe->host_path.assign(host_path)) { release_locked(id); return UnixStatus::NoMemory; }
+    if (!pipe->host_path.assign(host_path)) [[unlikely]] { release_locked(id); return UnixStatus::NoMemory; }
     made = true;      // (its one use is the new end's)
   }
   uint32_t id = 0;
@@ -827,9 +827,9 @@ void UnixSocketManager::fifo_end_gone_locked(Socket& end) {
 UnixStatus UnixSocketManager::fifo_read_locked(uint32_t id, ByteView buffer, uint32_t* got) {
   *got = 0;
   Socket* e = at(id);
-  if (!e || e->type != UnixType::FifoEnd || !e->fifo_read) return UnixStatus::BadSocket;
+  if (!e || e->type != UnixType::FifoEnd || !e->fifo_read) [[unlikely]] return UnixStatus::BadSocket;
   Socket* pipe = fifo_of(*e);
-  if (!pipe) return UnixStatus::BadSocket;
+  if (!pipe) [[unlikely]] return UnixStatus::BadSocket;
   if (buffer.empty()) return UnixStatus::Ok;
   const uint64_t queued = pipe->queued();
   if (queued == 0) return pipe->writers == 0 ? UnixStatus::Ok : UnixStatus::WouldBlock;      // (no writer left: the end of the file)
@@ -844,17 +844,17 @@ UnixStatus UnixSocketManager::fifo_read_locked(uint32_t id, ByteView buffer, uin
 UnixStatus UnixSocketManager::fifo_write_locked(uint32_t id, ConstByteView data, uint32_t* wrote) {
   *wrote = 0;
   Socket* e = at(id);
-  if (!e || e->type != UnixType::FifoEnd || !e->fifo_write) return UnixStatus::BadSocket;
+  if (!e || e->type != UnixType::FifoEnd || !e->fifo_write) [[unlikely]] return UnixStatus::BadSocket;
   Socket* pipe = fifo_of(*e);
-  if (!pipe) return UnixStatus::BadSocket;
+  if (!pipe) [[unlikely]] return UnixStatus::BadSocket;
   if (data.empty()) return UnixStatus::Ok;
-  if (pipe->readers == 0) return UnixStatus::Broken;
+  if (pipe->readers == 0) [[unlikely]] return UnixStatus::Broken;
   const uint64_t room = kFifoBytes - pipe->queued();
   uint64_t n = data.size() < room ? data.size() : room;
   if (data.size() <= kPipeAtomic && n < data.size()) return UnixStatus::WouldBlock;      // (a small write goes in whole or not at all)
   if (n == 0) return UnixStatus::WouldBlock;
   compact_locked(*pipe, n);
-  if (!pipe->data.append(data.first(n))) return UnixStatus::NoMemory;
+  if (!pipe->data.append(data.first(n))) [[unlikely]] return UnixStatus::NoMemory;
   *wrote = uint32_t(n);
   sync_.notify_all();      // (a waiting reader)
   return UnixStatus::Ok;
@@ -891,13 +891,13 @@ bool at_or_below(StringView path, StringView prefix) {
 }  // namespace
 
 UnixStatus UnixSocketManager::fifo_mark(StringView host_path) {
-  if (host_path.empty()) return UnixStatus::Invalid;
+  if (host_path.empty()) [[unlikely]] return UnixStatus::Invalid;
   Hold hold(sync_);
   for (const String& known : fifo_paths_.view())
     if (known.view() == host_path) return UnixStatus::Ok;
-  if (fifo_paths_.count() >= kMaxFifoPaths) return UnixStatus::NoMemory;
+  if (fifo_paths_.count() >= kMaxFifoPaths) [[unlikely]] return UnixStatus::NoMemory;
   String name(allocator_);
-  if (!name.assign(host_path) || !fifo_paths_.push_back(static_cast<String&&>(name))) return UnixStatus::NoMemory;
+  if (!name.assign(host_path) || !fifo_paths_.push_back(static_cast<String&&>(name))) [[unlikely]] return UnixStatus::NoMemory;
   return UnixStatus::Ok;
 }
 

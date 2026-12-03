@@ -74,7 +74,7 @@ int TbXdomainHost::add(uint64_t route, const uint8_t local_uuid[16]) {
     live_[i] = true;
     return static_cast<int>(i);
   }
-  if (list_.count() >= kMaxHosts || !list_.push_back(x)) return -1;
+  if (list_.count() >= kMaxHosts || !list_.push_back(x)) [[unlikely]] return -1;
   live_[list_.count() - 1] = true;
   return static_cast<int>(list_.count() - 1);
 }
@@ -176,7 +176,7 @@ void TbXdomainHost::service() {
 
 // The exchange with a host that was found on a port: its UUID, then its properties in pieces.
 bool TbXdomainHost::discover(uint64_t index) {
-  if (!ensure_identity()) return false;
+  if (!ensure_identity()) [[unlikely]] return false;
   const TbXDomain xd = list_[index];
   uint8_t request[tb_frame::kMaxBody], response[tb_frame::kFrameBytes];
   uint32_t got = 0;
@@ -203,7 +203,7 @@ bool TbXdomainHost::discover(uint64_t index) {
       generation = p.generation;
       if (length == 0 || length > tb_xdp::kMaxBlockWords) return false;
       for (uint32_t i = 0; i < length; ++i)
-        if (!block.push_back(0)) return false;
+        if (!block.push_back(0)) [[unlikely]] return false;
     } else if (p.data_length != length) {
       return false;
     }
@@ -211,7 +211,7 @@ bool TbXdomainHost::discover(uint64_t index) {
     ByteReader r(packet);
     r.skip(tb_xdp::kPropertiesResponseHeaderBytes);
     for (uint32_t i = 0; i < p.words && offset + i < length; ++i) block[offset + i] = r.le32();
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     offset += p.words;
     if (offset >= length) break;
   }

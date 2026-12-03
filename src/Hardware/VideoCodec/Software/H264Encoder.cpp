@@ -394,7 +394,7 @@ bool Encoder::configure(uint32_t width, uint32_t height, uint32_t fps_num, uint3
   const int q = static_cast<int>(clip3(1, 100, static_cast<int>(quality)));
   qp_ = clip3(6, 51, 51 - (q * 45 + 50) / 100);
   qpc_ = kChromaQp[qp_];
-  if (!alloc_pic(&src_, mbw_ * 16, mbh_ * 16) || !alloc_pic(&rec_, mbw_ * 16, mbh_ * 16) || !alloc_pic(&ref_, mbw_ * 16, mbh_ * 16)) return false;
+  if (!alloc_pic(&src_, mbw_ * 16, mbh_ * 16) || !alloc_pic(&rec_, mbw_ * 16, mbh_ * 16) || !alloc_pic(&ref_, mbw_ * 16, mbh_ * 16)) [[unlikely]] return false;
   mbs_ = allocate_view<MbInfo>(a_, uint64_t{mbw_} * mbh_);
   if (mbs_.empty()) return false;
   for (MbInfo& m : mbs_) m = MbInfo();
@@ -454,7 +454,7 @@ bool Encoder::write_parameter_sets() {
   bw_.ue(0);   // max_num_reorder_frames
   bw_.ue(1);   // max_dec_frame_buffering
   bw_.trailing();
-  if (!bw_.ok() || !build_nal(&sps_, 3, 7, bw_.bytes())) return false;
+  if (!bw_.ok() || !build_nal(&sps_, 3, 7, bw_.bytes())) [[unlikely]] return false;
 
   bw_.reset();
   bw_.ue(0);        // pic_parameter_set_id

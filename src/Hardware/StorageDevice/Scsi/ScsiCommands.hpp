@@ -120,7 +120,7 @@ inline void build_write_same16(ByteView cdb, uint64_t lba, uint32_t blocks) {
 // UNMAP of one range: the 10-byte CDB in `cdb` and the 24-byte parameter list (header and one block descriptor) in `parameters`.
 constexpr uint32_t kUnmapParameterBytes = 24;
 inline bool build_unmap(ByteView cdb, ByteView parameters, uint64_t lba, uint32_t blocks) {
-  if (cdb.size() < 10 || parameters.size() < kUnmapParameterBytes) return false;
+  if (cdb.size() < 10 || parameters.size() < kUnmapParameterBytes) [[unlikely]] return false;
   cdb.first(10).fill(0);
   cdb[0] = kUnmap;
   cdb[7] = 0;
@@ -231,7 +231,7 @@ inline bool parse_inquiry(ConstByteView data, InquiryInfo* out) {
   const uint8_t flags = in.u8();
   in.skip(6);
   const ConstByteView text = in.take(24);
-  if (!in.ok()) return false;
+  if (!in.ok()) [[unlikely]] return false;
   out->present = (qualifier_and_type >> 5) == 0;
   out->device_type = qualifier_and_type & 0x1F;
   out->removable = flags & 0x80;

@@ -180,7 +180,7 @@ bool Rtl8169NetworkInterface::initialize() {
 
   for (int i = 0; i < 6; ++i) mac_.bytes[i] = regs().read8(kIdr0 + i);
   mask_interrupts();
-  if (!reset()) return false;
+  if (!reset()) [[unlikely]] return false;
   mask_interrupts();
 
   rx_ring_ = allocate_dma_view<Descriptor>(allocator_, kReceiveDescriptors, 256);
@@ -376,7 +376,7 @@ bool Rtl8169NetworkInterface::send(ConstByteView frame, TransmitChecksum checksu
       ++stats_.send_failures;
       return false;
     }
-    if (n == 0 && segment && layout.ipv6 && !prepare_tso_headers(buffer, layout)) return false;  // (IPv6 giant send: tcp_v6_gso_csum_prep)
+    if (n == 0 && segment && layout.ipv6 && !prepare_tso_headers(buffer, layout)) [[unlikely]] return false;  // (IPv6 giant send: tcp_v6_gso_csum_prep)
     volatile Descriptor& d = tx_ring_[slot];
     d.opts2 = opts2;
     d.address = nic_dma_address(tx_buffer(slot));

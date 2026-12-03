@@ -44,7 +44,7 @@ class MmioI2cRegisterSource final : public II2cRegisterSource {
   static constexpr uint32_t kMax = 8;
   explicit MmioI2cRegisterSource(IRegisterMapper& mapper) : mapper_(mapper) {}
   II2cRegisters* open(uint64_t bar) override {
-    if (count_ >= kMax) return nullptr;
+    if (count_ >= kMax) [[unlikely]] return nullptr;
     MmioRegion region;
     if (bar == 0 || !mapper_.map_registers(bar, 0x1000, &region)) return nullptr;
     windows_[count_] = MmioI2cRegisters(region);

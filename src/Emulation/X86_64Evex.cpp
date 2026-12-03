@@ -314,8 +314,8 @@ X86_64Cpu::Step X86_64Cpu::kmask_instruction(GuestMemory& m, uint32_t map, uint8
   else bits = 0;
   const uint64_t mask = bits == 64 ? ~uint64_t{0} : bits ? (uint64_t{1} << bits) - 1 : 0;
   if (map == 3) {      // kshiftr / kshiftl
-    if (op < 0x30 || op > 0x33 || pp != 1) return fail(6);
-    if (!decode_modrm()) return bad_decode();
+    if (op < 0x30 || op > 0x33 || pp != 1) [[unlikely]] return fail(6);
+    if (!decode_modrm()) [[unlikely]] return bad_decode();
     const uint32_t count = static_cast<uint32_t>(next_imm(1, false));
     if (!finish_decode() || d_.mod != 3 || vex_.wide) return d_.truncated ? bad_decode() : fail(6);
     const uint32_t width = op == 0x30 ? (wide_w ? 16 : 8) : op == 0x31 ? (wide_w ? 64 : 32) : op == 0x32 ? (wide_w ? 16 : 8) : (wide_w ? 64 : 32);
@@ -327,10 +327,10 @@ X86_64Cpu::Step X86_64Cpu::kmask_instruction(GuestMemory& m, uint32_t map, uint8
     s_.rip += d_.position;
     return Step::Ok;
   }
-  if (!decode_modrm() || !finish_decode()) return bad_decode();
+  if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
   switch (op) {
     case 0x41: case 0x42: case 0x45: case 0x46: case 0x47: case 0x4A: case 0x4B: {      // kand, kandn, kor, kxnor, kxor, kadd, kunpck
-      if (d_.mod != 3 || !vex_.wide) return fail(6);
+      if (d_.mod != 3 || !vex_.wide) [[unlikely]] return fail(6);
       const uint64_t a = s_.k[vvvv & 7], b = s_.k[d_.rm & 7];
       uint64_t r;
       if (op == 0x4B) {
@@ -338,7 +338,7 @@ X86_64Cpu::Step X86_64Cpu::kmask_instruction(GuestMemory& m, uint32_t map, uint8
         const uint64_t hm = (uint64_t{1} << half) - 1;
         r = ((a & hm) << half) | (b & hm);
         if (pp == 0 && wide_w) r = ((a & 0xFFFFFFFFu) << 32) | (b & 0xFFFFFFFFu);
-      } else if (!bits) {
+      } else if (!bits) [[unlikely]] {
         return fail(6);
       } else {
         switch (op) {
@@ -355,28 +355,28 @@ X86_64Cpu::Step X86_64Cpu::kmask_instruction(GuestMemory& m, uint32_t map, uint8
       break;
     }
     case 0x44: {      // knot
-      if (d_.mod != 3 || vex_.wide || !bits) return fail(6);
+      if (d_.mod != 3 || vex_.wide || !bits) [[unlikely]] return fail(6);
       s_.k[d_.reg & 7] = ~s_.k[d_.rm & 7] & mask;
       break;
     }
     case 0x90: {      // kmov k, k/m
-      if (vex_.wide || !bits) return fail(6);
+      if (vex_.wide || !bits) [[unlikely]] return fail(6);
       if (d_.mod == 3) {
         s_.k[d_.reg & 7] = s_.k[d_.rm & 7] & mask;
       } else {
         uint64_t v;
-        if (!load(m, memory_address(), bits / 8, &v)) return Step::Fault;
+        if (!load(m, memory_address(), bits / 8, &v)) [[unlikely]] return Step::Fault;
         s_.k[d_.reg & 7] = v;
       }
       break;
     }
     case 0x91: {      // kmov m, k
-      if (vex_.wide || !bits || d_.mod == 3) return fail(6);
-      if (!store(m, memory_address(), bits / 8, s_.k[d_.reg & 7] & mask)) return Step::Fault;
+      if (vex_.wide || !bits || d_.mod == 3) [[unlikely]] return fail(6);
+      if (!store(m, memory_address(), bits / 8, s_.k[d_.reg & 7] & mask)) [[unlikely]] return Step::Fault;
       break;
     }
     case 0x92: {      // kmov k, r32/r64
-      if (vex_.wide || d_.mod != 3) return fail(6);
+      if (vex_.wide || d_.mod != 3) [[unlikely]] return fail(6);
       uint32_t width;
       if (pp == 0 && !wide_w) width = 16;
       else if (pp == 1 && !wide_w) width = 8;
@@ -386,7 +386,7 @@ X86_64Cpu::Step X86_64Cpu::kmask_instruction(GuestMemory& m, uint32_t map, uint8
       break;
     }
     case 0x93: {      // kmov r32/r64, k
-      if (vex_.wide || d_.mod != 3) return fail(6);
+      if (vex_.wide || d_.mod != 3) [[unlikely]] return fail(6);
       uint32_t width;
       if (pp == 0 && !wide_w) width = 16;
       else if (pp == 1 && !wide_w) width = 8;
@@ -396,7 +396,7 @@ X86_64Cpu::Step X86_64Cpu::kmask_instruction(GuestMemory& m, uint32_t map, uint8
       break;
     }
     case 0x98: case 0x99: {      // kortest, ktest
-      if (vex_.wide || d_.mod != 3 || !bits) return fail(6);
+      if (vex_.wide || d_.mod != 3 || !bits) [[unlikely]] return fail(6);
       const uint64_t a = s_.k[d_.reg & 7] & mask, b = s_.k[d_.rm & 7] & mask;
       bool zf, cf;
       if (op == 0x98) {
@@ -484,16 +484,16 @@ bool X86_64Cpu::ev_store_vector(GuestMemory& m, const Vec& v, uint32_t elem_bits
 
 X86_64Cpu::Step X86_64Cpu::step_evex(GuestMemory& m) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
-  if (d_.operand16 || d_.rep || d_.repne || d_.rex_present) return fail(6);
+  if (d_.operand16 || d_.rep || d_.repne || d_.rex_present) [[unlikely]] return fail(6);
   const uint8_t p0 = next_u8(), p1 = next_u8(), p2 = next_u8();
   const uint8_t opcode = next_u8();
-  if (d_.truncated) return bad_decode();
+  if (d_.truncated) [[unlikely]] return bad_decode();
   if ((p0 & 7) == 4) return apx_map4(m, p0, p1, p2, opcode);      // Intel APX: the promoted legacy instructions
   // (Intel APX: P0[3] is B4 and, with a memory operand, P1[2] is ~X4; the GPR base / index / r/m registers can be R16..R31. With a register operand U must stay 1.)
   const bool b4 = p0 & 0x08, x4 = !(p1 & 4);
-  if (x4 && d_.position < d_.available && (d_.bytes[d_.position] >> 6) == 3) return fail(6);
+  if (x4 && d_.position < d_.available && (d_.bytes[d_.position] >> 6) == 3) [[unlikely]] return fail(6);
   const uint32_t map = p0 & 7;
-  if (map == 0) return fail(6);
+  if (map == 0) [[unlikely]] return fail(6);
   const bool w = p1 >> 7;
   const uint32_t pp = p1 & 3, vvvv_low = (~(p1 >> 3)) & 15;
   const bool bcst = (p2 >> 4) & 1;
@@ -529,10 +529,10 @@ X86_64Cpu::Step X86_64Cpu::step_evex(GuestMemory& m) {
     if (o.map == map && o.pp == pp && o.opcode == opcode && (o.w < 0 || o.w == static_cast<int>(w))) def = &o;
   }
   if (!def && map == 2 && pp == 1 && (opcode == 0xC6 || opcode == 0xC7)) {      // AVX-512 PF: vgather/vscatterpf0/1 d/q ps/pd: prefetch hints, they do nothing and cannot fault
-    if (!decode_modrm()) return bad_decode();
+    if (!decode_modrm()) [[unlikely]] return bad_decode();
     const uint32_t kind = d_.reg & 7;
-    if (!finish_decode()) return bad_decode();
-    if (d_.mod == 3 || (kind != 1 && kind != 2 && kind != 5 && kind != 6) || vl != 512) return fail(6);
+    if (!finish_decode()) [[unlikely]] return bad_decode();
+    if (d_.mod == 3 || (kind != 1 && kind != 2 && kind != 5 && kind != 6) || vl != 512) [[unlikely]] return fail(6);
     s_.rip += d_.position;
     return Step::Ok;
   }
@@ -560,9 +560,9 @@ X86_64Cpu::Step X86_64Cpu::step_evex(GuestMemory& m) {
     ev_.reg = r_high ? 16 : 0;
     return evex_vsib(m, *def);
   }
-  if (!decode_modrm()) return bad_decode();
+  if (!decode_modrm()) [[unlikely]] return bad_decode();
   const bool memory = d_.mod != 3;
-  if (((p2 >> 5) & 3) == 3 && (memory || !bcst)) return fail(6);      // (with a register operand, EVEX.b makes L'L a rounding mode)
+  if (((p2 >> 5) & 3) == 3 && (memory || !bcst)) [[unlikely]] return fail(6);      // (with a register operand, EVEX.b makes L'L a rounding mode)
   ev_ = EvexContext();
   ev_.map = static_cast<uint8_t>(map);
   ev_.pp = static_cast<uint8_t>(pp);
@@ -608,7 +608,7 @@ X86_64Cpu::Step X86_64Cpu::step_evex(GuestMemory& m) {
   const bool has_imm = def->map == 3 || def->kind == kShiftImm || def->kind == kFpCmp || (def->kind == kShufImm) || def->kind == kInsertElem || def->kind == kExtractElem ||
                        (def->kind == kLane && (def->sub == kShufps || def->sub == kShufpd));
   if (has_imm) ev_.imm = static_cast<uint32_t>(next_imm(1, false));
-  if (!finish_decode()) return bad_decode();
+  if (!finish_decode()) [[unlikely]] return bad_decode();
   ev_.old_dest = get_vec(ev_.reg);
   switch (def->kind) {
     case kMove: case kIntBin: case kMulDq: case kLane: case kShiftCount: case kShiftImm: case kShiftVar: case kRotVar: case kCmpEq: case kCmpImm: case kTest: case kTernlog: case kVp2Intersect: case kVnni4:
@@ -657,7 +657,7 @@ X86_64Cpu::Step X86_64Cpu::evex_int(GuestMemory& m, const EvexOp& defn) {
       if (is_store) {
         Vec src = get_vec(reg);
         if (memory) {
-          if (!store_vector(src, elem)) return Step::Fault;
+          if (!store_vector(src, elem)) [[unlikely]] return Step::Fault;
           return finish();
         }
         const Vec old = get_vec(rm_reg);
@@ -667,19 +667,19 @@ X86_64Cpu::Step X86_64Cpu::evex_int(GuestMemory& m, const EvexOp& defn) {
         set_vec(rm_reg, src, vl);
         return finish();
       }
-      if (!read_rm(&b, elem, false)) return Step::Fault;
+      if (!read_rm(&b, elem, false)) [[unlikely]] return Step::Fault;
       write_masked(reg, b, elem);
       return finish();
     }
     case kIntBin: {
-      if (!read_rm(&b, elem, def->tuple == kFull)) return Step::Fault;
-      if (bcst && memory && def->tuple != kFull) return fail(6);
+      if (!read_rm(&b, elem, def->tuple == kFull)) [[unlikely]] return Step::Fault;
+      if (bcst && memory && def->tuple != kFull) [[unlikely]] return fail(6);
       for (uint32_t i = 0; i < count; ++i) set_element(result, elem, i, evex_integer_op(def->sub, elem, element(a, elem, i), element(b, elem, i)));
       write_masked(reg, result, elem);
       return finish();
     }
     case kMulDq: {      // vpmuludq / vpmuldq: the even dwords make qword products
-      if (!read_rm(&b, 64, true)) return Step::Fault;
+      if (!read_rm(&b, 64, true)) [[unlikely]] return Step::Fault;
       for (uint32_t i = 0; i < vl / 64; ++i) {
         const uint64_t x = element(a, 32, 2 * i), y = element(b, 32, 2 * i);
         result.q[i] = def->sub ? x * y : static_cast<uint64_t>(signed_of(x, 32) * signed_of(y, 32));
@@ -688,7 +688,7 @@ X86_64Cpu::Step X86_64Cpu::evex_int(GuestMemory& m, const EvexOp& defn) {
       return finish();
     }
     case kLane: {
-      if (!read_rm(&b, def->tuple == kFull ? (w ? 64 : 32) : elem, def->tuple == kFull)) return Step::Fault;
+      if (!read_rm(&b, def->tuple == kFull ? (w ? 64 : 32) : elem, def->tuple == kFull)) [[unlikely]] return Step::Fault;
       const uint32_t lanes = vl / 128;
       uint32_t out_elem = def->elem;
       for (uint32_t l = 0; l < lanes; ++l) {
@@ -781,9 +781,9 @@ X86_64Cpu::Step X86_64Cpu::evex_int(GuestMemory& m, const EvexOp& defn) {
     case kShiftCount: {      // the count is the low qword of an XMM register or 128 bits of memory
       uint64_t cnt;
       if (memory) {
-        if (!load(m, memory_address(), 8, &cnt)) return Step::Fault;
+        if (!load(m, memory_address(), 8, &cnt)) [[unlikely]] return Step::Fault;
         uint64_t hi;
-        if (!load(m, memory_address() + 8, 8, &hi)) return Step::Fault;
+        if (!load(m, memory_address() + 8, 8, &hi)) [[unlikely]] return Step::Fault;
       } else {
         cnt = get_vec(rm_reg).q[0];
       }
@@ -805,7 +805,7 @@ X86_64Cpu::Step X86_64Cpu::evex_int(GuestMemory& m, const EvexOp& defn) {
       if (def->opcode == 0x73) e = 64;
       if (def->opcode == 0x72 && w) e = 64;
       const uint32_t dest = vvvv;
-      if (!read_rm(&b, e, def->opcode != 0x71)) return Step::Fault;
+      if (!read_rm(&b, e, def->opcode != 0x71)) [[unlikely]] return Step::Fault;
       const uint32_t n = vl / e;
       bool bytes_shift = false;
       uint32_t op_kind;      // 0 left, 1 right logical, 2 right arithmetic, 3 rotate left, 4 rotate right
@@ -827,14 +827,14 @@ X86_64Cpu::Step X86_64Cpu::evex_int(GuestMemory& m, const EvexOp& defn) {
         else if (group == 3 || group == 7) {
           op_kind = group == 3 ? 1 : 0;
           bytes_shift = true;
-          if (!w && false) return fail(6);
+          if (!w && false) [[unlikely]] return fail(6);
         } else return fail(6);
         if (bytes_shift) {
-          if (aaa != 0) return fail(6);
+          if (aaa != 0) [[unlikely]] return fail(6);
           if (!memory) {}
         }
       }
-      if (def->opcode == 0x73 && !bytes_shift && !w) return fail(6);
+      if (def->opcode == 0x73 && !bytes_shift && !w) [[unlikely]] return fail(6);
       if (def->opcode == 0x71 && w) {}
       if (bytes_shift) {
         for (uint32_t l = 0; l < vl / 128; ++l) {
@@ -876,7 +876,7 @@ X86_64Cpu::Step X86_64Cpu::evex_int(GuestMemory& m, const EvexOp& defn) {
       return finish();
     }
     case kShiftVar: case kRotVar: {
-      if (!read_rm(&b, elem, def->tuple == kFull)) return Step::Fault;
+      if (!read_rm(&b, elem, def->tuple == kFull)) [[unlikely]] return Step::Fault;
       for (uint32_t i = 0; i < count; ++i) {
         const uint64_t x = element(a, elem, i), c = element(b, elem, i);
         uint64_t r;
@@ -896,10 +896,10 @@ X86_64Cpu::Step X86_64Cpu::evex_int(GuestMemory& m, const EvexOp& defn) {
       return finish();
     }
     case kCmpEq: case kCmpImm: case kTest: {
-      if (!read_rm(&b, elem, def->tuple == kFull)) return Step::Fault;
+      if (!read_rm(&b, elem, def->tuple == kFull)) [[unlikely]] return Step::Fault;
       uint64_t bits_out = 0;
       const uint32_t predicate = def->kind == kCmpImm ? (imm & 7) : 0;
-      if (def->kind == kCmpImm && (imm & 0xF8)) return fail(6);
+      if (def->kind == kCmpImm && (imm & 0xF8)) [[unlikely]] return fail(6);
       for (uint32_t i = 0; i < count; ++i) {
         const uint64_t x = element(a, elem, i), y = element(b, elem, i);
         bool r;
@@ -926,8 +926,8 @@ X86_64Cpu::Step X86_64Cpu::evex_int(GuestMemory& m, const EvexOp& defn) {
       return finish();
     }
     case kVp2Intersect: {      // vp2intersectd/q k, zmm, zmm/m: the destination is the mask pair (reg & 6, reg | 1); no write mask, no rounding
-      if (aaa != 0 || z || ev_.er) return fail(6);
-      if (!read_rm(&b, elem, true)) return Step::Fault;
+      if (aaa != 0 || z || ev_.er) [[unlikely]] return fail(6);
+      if (!read_rm(&b, elem, true)) [[unlikely]] return Step::Fault;
       uint64_t first = 0, second = 0;
       for (uint32_t i = 0; i < count; ++i) {
         for (uint32_t j = 0; j < count; ++j) {
@@ -941,11 +941,11 @@ X86_64Cpu::Step X86_64Cpu::evex_int(GuestMemory& m, const EvexOp& defn) {
       return finish();
     }
     case kVnni4: {      // Xeon Phi 4VNNIW: vp4dpwssd / vp4dpwssds, four vpdpwssd steps over the register group (vvvv & ~3 ..+3) with the dwords of the m128 operand as the word pairs
-      if (!memory || bcst || vl != 512) return fail(6);
+      if (!memory || bcst || vl != 512) [[unlikely]] return fail(6);
       int32_t pairs[4][2];
       for (uint32_t j = 0; j < 4; ++j) {
         uint64_t v;
-        if (!load(m, memory_address() + 4 * j, 4, &v)) return Step::Fault;
+        if (!load(m, memory_address() + 4 * j, 4, &v)) [[unlikely]] return Step::Fault;
         pairs[j][0] = static_cast<int16_t>(v);
         pairs[j][1] = static_cast<int16_t>(v >> 16);
       }
@@ -965,7 +965,7 @@ X86_64Cpu::Step X86_64Cpu::evex_int(GuestMemory& m, const EvexOp& defn) {
       return finish();
     }
     case kTernlog: {
-      if (!read_rm(&b, elem, true)) return Step::Fault;
+      if (!read_rm(&b, elem, true)) [[unlikely]] return Step::Fault;
       for (uint32_t i = 0; i < vl / 64; ++i) {
         uint64_t r = 0;
         const uint64_t x = old_dest.q[i], y = a.q[i], zz = b.q[i];

@@ -36,7 +36,7 @@ bool jpeg_dimensions(ConstByteView d, uint32_t* width, uint32_t* height) {
     const uint64_t length = (uint64_t{d[at + 2]} << 8) | d[at + 3];
     const bool sof = marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC;
     if (sof) {
-      if (at + 9 > d.size()) return false;
+      if (at + 9 > d.size()) [[unlikely]] return false;
       *height = (uint32_t{d[at + 5]} << 8) | d[at + 6];
       *width = (uint32_t{d[at + 7]} << 8) | d[at + 8];
       return *width > 0 && *height > 0;
@@ -66,7 +66,7 @@ bool MediaCodecs::decode_jpeg_hardware(ConstByteView data, Image* out) const {
   config.height = height;
   config.output = hardware::PixelFormat::Bgra8888;
   UniquePointer<hardware::IVideoDecoder> decoder = device->create_decoder(config);
-  if (!decoder) return false;
+  if (!decoder) [[unlikely]] return false;
   hardware::VideoPacket packet;
   packet.data = data;
   hardware::VideoFrame frame;
@@ -91,7 +91,7 @@ bool MediaCodecs::encode_jpeg_hardware(const Image& image, uint32_t quality, Byt
   config.input = hardware::PixelFormat::Bgra8888;
   config.quality = quality < 1 ? 1 : quality > 100 ? 100 : quality;
   UniquePointer<hardware::IVideoEncoder> encoder = device->create_encoder(config);
-  if (!encoder) return false;
+  if (!encoder) [[unlikely]] return false;
   hardware::VideoFrame frame;
   frame.format = {image.width(), image.height(), hardware::PixelFormat::Bgra8888};
   frame.plane[0] = reinterpret_cast<const uint8_t*>(image.frame(0).data());

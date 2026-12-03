@@ -61,7 +61,7 @@ class Arena {
     const uint64_t bytes = (count * sizeof(T) + 15) & ~uint64_t{15};
     if (count > (uint64_t{1} << 32) || bytes + sizeof(Block) < bytes) return nullptr;
     Block* b = static_cast<Block*>(allocator_.allocate(sizeof(Block) + bytes));
-    if (!b) return nullptr;
+    if (!b) [[unlikely]] return nullptr;
     b->next = head_;
     head_ = b;
     uint8_t* mem = reinterpret_cast<uint8_t*>(b) + sizeof(Block);
@@ -129,7 +129,7 @@ bool read_codebook(Bits& b, Arena& arena, Codebook* cb) {
   cb->entries = b.read(24);
   if (b.eop || cb->dims == 0 || cb->entries == 0 || cb->entries > kMaxEntries) return false;
   uint8_t* lengths = arena.make<uint8_t>(cb->entries);
-  if (!lengths) return false;
+  if (!lengths) [[unlikely]] return false;
   const uint32_t entries = cb->entries;
   if (b.read(1)) {  // ordered
     uint32_t entry = 0, length = b.read(5) + 1;
@@ -218,7 +218,7 @@ bool read_codebook(Bits& b, Arena& arena, Codebook* cb) {
   } else {
     lookup_values = uint64_t{entries} * cb->dims;
   }
-  if (lookup_values > kMaxVectorFloats || uint64_t{entries} * cb->dims > kMaxVectorFloats) return false;
+  if (lookup_values > kMaxVectorFloats || uint64_t{entries} * cb->dims > kMaxVectorFloats) [[unlikely]] return false;
   uint32_t* multiplicands = arena.make<uint32_t>(lookup_values);
   cb->vq = arena.make<float>(uint64_t{entries} * cb->dims);
   if (!multiplicands || !cb->vq) return false;
@@ -502,7 +502,7 @@ bool Decoder::read_setup(Bits& b) {
   books_ = arena_.make<Codebook>(book_count_);
   if (!books_) return false;
   for (uint32_t i = 0; i < book_count_; ++i)
-    if (!read_codebook(b, arena_, &books_[i])) return false;
+    if (!read_codebook(b, arena_, &books_[i])) [[unlikely]] return false;
   const uint32_t times = b.read(6) + 1;
   for (uint32_t i = 0; i < times; ++i)
     if (b.read(16) != 0) return false;
@@ -511,7 +511,7 @@ bool Decoder::read_setup(Bits& b) {
   if (!floors_) return false;
   for (uint32_t i = 0; i < floor_count_; ++i) {
     if (b.read(16) != 1) return false;  // floor type 0 is not supported
-    if (!read_floor(b, &floors_[i])) return false;
+    if (!read_floor(b, &floors_[i])) [[unlikely]] return false;
   }
   residue_count_ = b.read(6) + 1;
   residues_ = arena_.make<Residue>(residue_count_);
@@ -524,7 +524,7 @@ bool Decoder::read_setup(Bits& b) {
   mappings_ = arena_.make<Mapping>(mapping_count_);
   if (!mappings_) return false;
   for (uint32_t i = 0; i < mapping_count_; ++i)
-    if (!read_mapping(b, &mappings_[i])) return false;
+    if (!read_mapping(b, &mappings_[i])) [[unlikely]] return false;
   mode_count_ = b.read(6) + 1;
   for (uint32_t i = 0; i < mode_count_; ++i) {
     modes_[i].blockflag = b.read(1);
@@ -559,7 +559,7 @@ bool Decoder::prepare() {
 bool Decoder::decode_floor(Bits& b, const Floor1& f, float* out, uint32_t half) {
   static const uint32_t kRanges[4] = {256, 128, 86, 64};
   const uint32_t range = kRanges[f.multiplier - 1];
-  if (!b.read(1)) return false;
+  if (!b.read(1)) [[unlikely]] return false;
   int32_t y[256];
   y[0] = static_cast<int32_t>(b.read(ilog(range - 1)));
   y[1] = static_cast<int32_t>(b.read(ilog(range - 1)));
@@ -797,7 +797,7 @@ bool Decoder::audio_packet(Bits& b) {
   const uint32_t emit = have_previous_ ? previous_n_ / 4 + n / 4 : 0;
   const int32_t start = have_previous_ ? static_cast<int32_t>(previous_n_ / 4) - static_cast<int32_t>(n / 4) : 0;
   const uint64_t pcm_mark = pcm_.size();
-  if (emit && !pcm_.put_zeros(uint64_t{emit} * out_channels_ * 2)) return false;
+  if (emit && !pcm_.put_zeros(uint64_t{emit} * out_channels_ * 2)) [[unlikely]] return false;
   for (uint32_t c = 0; c < channels_; ++c) {
     float* acc = overlap_[c];
     if (!unused[c]) {
@@ -890,7 +890,7 @@ bool Decoder::decode(ConstByteView data, AudioData* out) {
       uint64_t p = body;
       for (uint32_t s = 0; s < segments; ++s) {
         const uint32_t len = data[at + 27 + s];
-        if (!packet.append(data.subview(p, len))) return false;
+        if (!packet.append(data.subview(p, len))) [[unlikely]] return false;
         p += len;
         if (len < 255) {
           if (!on_packet(packet.view())) return false;
@@ -907,7 +907,7 @@ bool Decoder::decode(ConstByteView data, AudioData* out) {
   audio::StreamFormat format;
   format.sample_rate = rate_;
   format.channels = static_cast<uint8_t>(out_channels_);
-  if (!out->create(format, frames)) return false;
+  if (!out->create(format, frames)) [[unlikely]] return false;
   __builtin_memcpy(out->samples().data(), pcm_.view().data(), frames * out_channels_ * 2);
   return true;
 }
@@ -962,7 +962,7 @@ class VorbisStream final : public StreamingPcmSource {
     next_page_ = 0;
     uint64_t guard = 0;
     while (!decoder_.ready() && next_page_ < pages_.count() && guard++ < 64) {
-      if (!decode_page(next_page_++)) return false;
+      if (!decode_page(next_page_++)) [[unlikely]] return false;
     }
     if (!decoder_.ready() || decoder_.output_channels() == 0) return false;
     format_.sample_rate = decoder_.rate();
@@ -994,7 +994,7 @@ class VorbisStream final : public StreamingPcmSource {
       if (next_page_ >= pages_.count()) return false;
       pcm_.clear();
       uint64_t first = 0;
-      if (!decode_next(&first)) return false;
+      if (!decode_next(&first)) [[unlikely]] return false;
       const uint64_t have = pcm_.size() / format_.frame_size();
       if (have == 0) continue;
       if (first + have <= frame) continue;   // all before the place wanted
@@ -1052,7 +1052,7 @@ class VorbisStream final : public StreamingPcmSource {
         const uint64_t g = le32(v.data() + 6) | (uint64_t{le32(v.data() + 10)} << 32);
         page.granule = g == 0xFFFFFFFFFFFFFFFFull ? -1 : static_cast<int64_t>(g);
         page.continued = (v[5] & 1) != 0;
-        if (!pages_.push_back(page)) return false;
+        if (!pages_.push_back(page)) [[unlikely]] return false;
         if (v[5] & 4) break;   // end of stream
       }
       pos += size;
@@ -1077,7 +1077,7 @@ class VorbisStream final : public StreamingPcmSource {
       const uint64_t before = pcm_.size();
       const uint64_t index = next_page_++;
       ++pages_used;
-      if (!decode_page(index)) return false;
+      if (!decode_page(index)) [[unlikely]] return false;
       const uint64_t frame_size = format_.frame_size();
       const uint64_t n = (pcm_.size() - before) / frame_size;
       const int64_t granule = pages_[index].granule;
@@ -1099,14 +1099,14 @@ class VorbisStream final : public StreamingPcmSource {
   bool decode_page(uint64_t index) {
     const Page& page = pages_[index];
     const ConstByteView v = window_.from(page.offset);
-    if (v.size() < 27) return false;
+    if (v.size() < 27) [[unlikely]] return false;
     const uint32_t segments = v[26];
     uint64_t at = 27 + segments;
-    if (v.size() < at) return false;
+    if (v.size() < at) [[unlikely]] return false;
     for (uint32_t s = 0; s < segments; ++s) {
       const uint32_t len = v[27 + s];
-      if (at + len > v.size()) return false;
-      if (!partial_.append(v.subview(at, len))) return false;
+      if (at + len > v.size()) [[unlikely]] return false;
+      if (!partial_.append(v.subview(at, len))) [[unlikely]] return false;
       at += len;
       if (len < 255) {
         if (!decoder_.packet(partial_.view())) return false;
@@ -1114,7 +1114,7 @@ class VorbisStream final : public StreamingPcmSource {
       }
     }
     ByteBuffer& out = decoder_.pcm();
-    if (out.size() && !pcm_.append(out.view())) return false;
+    if (out.size() && !pcm_.append(out.view())) [[unlikely]] return false;
     out.clear();
     return true;
   }
@@ -1133,7 +1133,7 @@ class VorbisStream final : public StreamingPcmSource {
 
 UniquePointer<audio::IPcmSource> open_vorbis_stream(IByteSource& source, allocators::IAllocator& allocator) {
   UniquePointer<VorbisStream> stream = UniquePointer<VorbisStream>::make(allocator, source, allocator);
-  if (!stream || !stream->init()) return UniquePointer<audio::IPcmSource>();
+  if (!stream || !stream->init()) [[unlikely]] return UniquePointer<audio::IPcmSource>();
   return UniquePointer<audio::IPcmSource>(util::move(stream));
 }
 

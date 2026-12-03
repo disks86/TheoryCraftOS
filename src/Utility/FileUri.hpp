@@ -40,11 +40,11 @@ inline int uri_hex_value(uint8_t c) {
 // file://<path> into *out, every byte but the unreserved ones (and '/') percent-encoded, then CR LF (one line of a URI list). False on out-of-memory.
 inline bool file_uri(StringView path, String* out) {
   static constexpr char kHex[] = "0123456789ABCDEF";
-  if (!out->assign(StringView("file://"))) return false;
+  if (!out->assign(StringView("file://"))) [[unlikely]] return false;
   for (const uint8_t c : path.bytes()) {
     if (detail::uri_unreserved(c)) {
-      if (!out->push_back(static_cast<char>(c))) return false;
-    } else if (!out->push_back('%') || !out->push_back(kHex[c >> 4]) || !out->push_back(kHex[c & 15])) {
+      if (!out->push_back(static_cast<char>(c))) [[unlikely]] return false;
+    } else if (!out->push_back('%') || !out->push_back(kHex[c >> 4]) || !out->push_back(kHex[c & 15])) [[unlikely]] {
       return false;
     }
   }
@@ -63,7 +63,7 @@ inline bool path_of_file_uri(StringView uri, String* out) {
   for (uint64_t i = 0; i < b.size(); ++i) {
     uint8_t c = b[i];
     if (c == '%') {
-      if (b.size() - i < 3) return false;
+      if (b.size() - i < 3) [[unlikely]] return false;
       const int hi = detail::uri_hex_value(b[i + 1]), lo = detail::uri_hex_value(b[i + 2]);
       if (hi < 0 || lo < 0) return false;
       c = static_cast<uint8_t>(hi * 16 + lo);

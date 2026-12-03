@@ -53,7 +53,7 @@ bool BrcmfPcieBackplane::write32(uint32_t address, uint32_t value) {
 }
 
 bool BrcmfPcieBackplane::write_block(uint32_t address, ConstByteView data) {
-  if (data.size() > 0x100000000ull - address) return false;
+  if (data.size() > 0x100000000ull - address) [[unlikely]] return false;
   uint64_t done = 0;
   while (done < data.size()) {
     const uint32_t at = address + static_cast<uint32_t>(done);
@@ -72,7 +72,7 @@ bool BrcmfPcieBackplane::write_block(uint32_t address, ConstByteView data) {
 }
 
 bool BrcmfPcieBackplane::read_block(uint32_t address, ByteView data) {
-  if (data.size() > 0x100000000ull - address) return false;
+  if (data.size() > 0x100000000ull - address) [[unlikely]] return false;
   uint64_t done = 0;
   while (done < data.size()) {
     const uint32_t at = address + static_cast<uint32_t>(done);
@@ -150,31 +150,31 @@ bool inside_ram(const BrcmfRamInfo& ram, uint32_t address, uint32_t bytes) {
 
 BrcmfSharedResult brcmf_pcie_parse_shared(ConstByteView bytes, uint32_t address, const BrcmfRamInfo& ram, BrcmfPcieShared* out) {
   *out = BrcmfPcieShared();
-  if (!inside_ram(ram, address, 4)) return BrcmfSharedResult::BadAddress;
-  if (bytes.size() < kSharedBytes) return BrcmfSharedResult::Truncated;
+  if (!inside_ram(ram, address, 4)) [[unlikely]] return BrcmfSharedResult::BadAddress;
+  if (bytes.size() < kSharedBytes) [[unlikely]] return BrcmfSharedResult::Truncated;
   ByteReader in(bytes);
   out->address = address;
   out->flags = in.le32();
   out->version = static_cast<uint8_t>(out->flags & kSharedVersionMask);
-  if (out->version < kMinSharedVersion || out->version > kMaxSharedVersion) return BrcmfSharedResult::UnsupportedVersion;
+  if (out->version < kMinSharedVersion || out->version > kMaxSharedVersion) [[unlikely]] return BrcmfSharedResult::UnsupportedVersion;
   if (out->flags & kSharedDmaIndex) out->dma_index_size = (out->flags & kSharedDma2BIdx) ? 2 : 4;
-  if (!in.seek(kSharedConsoleAddrOffset)) return BrcmfSharedResult::Truncated;
+  if (!in.seek(kSharedConsoleAddrOffset)) [[unlikely]] return BrcmfSharedResult::Truncated;
   out->console_addr = in.le32();
-  if (!in.seek(kSharedMaxRxBufPostOffset)) return BrcmfSharedResult::Truncated;
+  if (!in.seek(kSharedMaxRxBufPostOffset)) [[unlikely]] return BrcmfSharedResult::Truncated;
   out->max_rxbufpost = in.le16();
   if (out->max_rxbufpost == 0) out->max_rxbufpost = kDefaultMaxRxBufPost;
   out->rx_dataoffset = in.le32();
   out->htod_mb_data_addr = in.le32();
   out->dtoh_mb_data_addr = in.le32();
   out->ring_info_addr = in.le32();
-  if (!in.ok()) return BrcmfSharedResult::Truncated;
+  if (!in.ok()) [[unlikely]] return BrcmfSharedResult::Truncated;
   return BrcmfSharedResult::Ok;
 }
 
 bool brcmf_parse_console(ConstByteView bytes, const BrcmfRamInfo& ram, BrcmfConsole* out) {
   *out = BrcmfConsole();
   ByteReader in(bytes);
-  if (!in.seek(kConsoleBufAddrOffset)) return false;
+  if (!in.seek(kConsoleBufAddrOffset)) [[unlikely]] return false;
   out->buffer = in.le32();
   out->size = in.le32();
   out->write_index = in.le32();

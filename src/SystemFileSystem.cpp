@@ -172,7 +172,7 @@ SystemFileSystem::EjectStatus SystemFileSystem::eject(StringView volume, bool fo
   // The device flushes its cache and stops; if that fails nothing has changed. From then on it is not present, so whatever is still open on its
   // volumes (only with `force`) answers NoMedia, and the volumes can be unmounted.
   const EjectResult result = storage_.eject(owner);
-  if (result == EjectResult::Failed) return EjectStatus::Failed;
+  if (result == EjectResult::Failed) [[unlikely]] return EjectStatus::Failed;
   table_.unmount_owner(owner);   // (the device's Removed event comes through poll() as usual)
   return result == EjectResult::NotSupported ? EjectStatus::NotEjectable : EjectStatus::Ok;   // (NotFound: it vanished meanwhile, as good as ejected)
 }

@@ -82,9 +82,9 @@ class List final : public IObjectContainer<T> {
     if (values.empty()) return true;
     const T* own = storage_.data();
     if (own && values.data() + values.size() > own && values.data() < own + storage_.size()) return false;
-    if (values.size() > UINT64_MAX / 2 - size_) return false;
+    if (values.size() > UINT64_MAX / 2 - size_) [[unlikely]] return false;
     const uint64_t need = size_ + values.size();
-    if (need > storage_.size() && !reserve(need > storage_.size() * 2 ? need : storage_.size() * 2)) return false;
+    if (need > storage_.size() && !reserve(need > storage_.size() * 2 ? need : storage_.size() * 2)) [[unlikely]] return false;
     if constexpr (__is_trivially_copyable(T)) {
       (void)storage_.subview(size_, values.size()).copy_from(values);   // (one copy: room was made above)
       size_ += values.size();
@@ -100,7 +100,7 @@ class List final : public IObjectContainer<T> {
   // Appends a default-constructed element, built where it stays, and returns it (valid until the list grows or shrinks). nullptr if memory ran out.
   T* emplace_back() {
     const uint64_t grown = storage_.size() <= UINT64_MAX / 2 ? storage_.size() * 2 : UINT64_MAX;
-    if (size_ == storage_.size() && !reserve(storage_.size() ? grown : 8)) return nullptr;
+    if (size_ == storage_.size() && !reserve(storage_.size() ? grown : 8)) [[unlikely]] return nullptr;
     T* made = new (&storage_[size_]) T();
     ++size_;
     return made;
@@ -112,7 +112,7 @@ class List final : public IObjectContainer<T> {
 
   // Removes the element at `index`, shifting later elements down.
   bool remove_at(uint64_t index) {
-    if (index >= size_) return false;
+    if (index >= size_) [[unlikely]] return false;
     
     // Move elements to fill the gap
     for (uint64_t i = index; i + 1 < size_; ++i) {
@@ -132,11 +132,11 @@ class List final : public IObjectContainer<T> {
   // Checked access: an index at or above count() stops the OS (bounds_violation)
   // rather than touch memory that holds no element. Use get() if it may be out of range.
   T& operator[](uint64_t index) {
-    if (index >= size_) bounds_violation("List::operator[]", index, size_);
+    if (index >= size_) [[unlikely]] bounds_violation("List::operator[]", index, size_);
     return storage_[index];
   }
   const T& operator[](uint64_t index) const {
-    if (index >= size_) bounds_violation("List::operator[]", index, size_);
+    if (index >= size_) [[unlikely]] bounds_violation("List::operator[]", index, size_);
     return storage_[index];
   }
   
@@ -160,13 +160,13 @@ class List final : public IObjectContainer<T> {
  private:
   template <class U>
   bool emplace_at(uint64_t index, U&& value) {
-    if (index > size_) return false;
+    if (index > size_) [[unlikely]] return false;
     
     // Check for potential double allocation when growing; cap the doubled capacity so the
     // arithmetic cannot wrap (a wrapped capacity would make reserve() a silent no-op and the
     // placement-new land one slot past the allocation). Matches ByteBuffer/String.
     const uint64_t grown = storage_.size() <= UINT64_MAX / 2 ? storage_.size() * 2 : UINT64_MAX;
-    if (size_ == storage_.size() && !reserve(storage_.size() ? grown : 8))
+    if (size_ == storage_.size() && !reserve(storage_.size() ? grown : 8)) [[unlikely]]
       return false;
       
     // Open a gap: the last element moves into raw memory, the rest assign upward.

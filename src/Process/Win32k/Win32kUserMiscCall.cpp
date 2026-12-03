@@ -92,9 +92,9 @@ uint64_t one_param(Call& c) {
     case kGetSysColorPen: {
       const bool pen = c.arg32(1) == kGetSysColorPen;
       const uint32_t index = uint32_t(arg);
-      if (index > 30) return c.fail(kErrorInvalidParameter);
+      if (index > 30) [[unlikely]] return c.fail(kErrorInvalidParameter);
       const SolidObjectFactory make = pen ? g_pen_factory : g_brush_factory;
-      if (!make) return c.fail(kErrorNotSupported);      // the GDI module has not said how to make solid brushes / pens
+      if (!make) [[unlikely]] return c.fail(kErrorNotSupported);      // the GDI module has not said how to make solid brushes / pens
       const uint32_t color = system_color(index);
       uint32_t& slot = pen ? g_brushes.pen[index] : g_brushes.brush[index];
       if (slot == 0 || g_brushes.color[index] != color) {      // (the colour changed: a new object; the old one stays with its owner)
@@ -124,47 +124,47 @@ uint64_t two_param(Call& c) {
     case kGetSystemMetricsForDpi: return uint32_t(system_metrics(uint32_t(a), uint32_t(b)));
     case kMonitorFromRect: {
       Rect r;
-      if (!c.read_struct(a, &r)) return c.fail(kErrorNoAccess);
+      if (!c.read_struct(a, &r)) [[unlikely]] return c.fail(kErrorNoAccess);
       const uint32_t k = user::caller_dpi_scale(c);
       auto u = [&](int32_t v) { return graphics::units_to_device(v, k); };
       return monitor_from_rect({u(r.left), u(r.top), u(r.right), u(r.bottom)}, uint32_t(b));
     }
     case kSetIconParam: {
       uint64_t callback = 0, param = 0;      // struct free_icon_params { UINT64 callback; UINT64 param; }
-      if (!c.read_u64(b, &callback) || !c.read_u64(b + 8, &param)) return c.fail(kErrorNoAccess);
-      if (!icon_exists(uint32_t(a))) return c.fail(kErrorInvalidCursorHandle);
+      if (!c.read_u64(b, &callback) || !c.read_u64(b + 8, &param)) [[unlikely]] return c.fail(kErrorNoAccess);
+      if (!icon_exists(uint32_t(a))) [[unlikely]] return c.fail(kErrorInvalidCursorHandle);
       return set_icon_param(uint32_t(a), param);      // (the previous parameter would be handed to the callback to free: there is no way to call into the process from here)
     }
     case kAdjustWindowRect: {
       Rect r;
       uint8_t params[16];
-      if (!c.read_struct(a, &r) || !c.read(b, ByteView(params, 16))) return c.fail(kErrorNoAccess);
+      if (!c.read_struct(a, &r) || !c.read(b, ByteView(params, 16))) [[unlikely]] return c.fail(kErrorNoAccess);
       auto u32 = [&](uint32_t o) { return uint32_t(params[o]) | uint32_t(params[o + 1]) << 8 | uint32_t(params[o + 2]) << 16 | uint32_t(params[o + 3]) << 24; };
-      if (!user::adjust_window_rect(&r, u32(0), u32(4), u32(8) != 0, u32(12))) return c.fail(kErrorInvalidParameter);
+      if (!user::adjust_window_rect(&r, u32(0), u32(4), u32(8) != 0, u32(12))) [[unlikely]] return c.fail(kErrorInvalidParameter);
       return c.write_struct(a, r) ? 1 : c.fail(kErrorNoAccess);
     }
     case kGetVirtualScreenRect2: return c.write_struct(a, user::rect_for_caller(c, virtual_screen_rect())) ? 1 : c.fail(kErrorNoAccess);
     case kTcosTakeDrop: {
       const uint64_t size = user::take_drop(c.pid(), uint32_t(a), ByteView());
-      if (size == 0) return c.fail(kErrorInvalidParameter);
+      if (size == 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
       if (b == 0) return size;
       allocators::IAllocator* alloc = c.allocator();
-      if (!alloc) return c.fail(kErrorNotEnoughMemory);
+      if (!alloc) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
       ByteBuffer block(*alloc);
-      if (!block.put_zeros(size)) return c.fail(kErrorNotEnoughMemory);
-      if (!c.write(b, block.view())) return c.fail(kErrorNoAccess);      // (the caller's buffer is writable: the drop is taken)
-      if (user::take_drop(c.pid(), uint32_t(a), block.writable_view()) != size || !c.write(b, block.view())) return c.fail(kErrorNoAccess);
+      if (!block.put_zeros(size)) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
+      if (!c.write(b, block.view())) [[unlikely]] return c.fail(kErrorNoAccess);      // (the caller's buffer is writable: the drop is taken)
+      if (user::take_drop(c.pid(), uint32_t(a), block.writable_view()) != size || !c.write(b, block.view())) [[unlikely]] return c.fail(kErrorNoAccess);
       return size;
     }
     case kTcosPointerTouchInfo: {
       uint8_t info[144];
-      if (!user::pointer_touch_info(c.pid(), uint32_t(a), ByteView(info, sizeof info))) return c.fail(kErrorInvalidParameter);
+      if (!user::pointer_touch_info(c.pid(), uint32_t(a), ByteView(info, sizeof info))) [[unlikely]] return c.fail(kErrorInvalidParameter);
       return c.write(b, ConstByteView(info, sizeof info)) ? 1 : c.fail(kErrorNoAccess);
     }
     case kTcosTouchInputInfo: {
       if (b == 0) return user::touch_input_info(c.pid(), uint32_t(a), ByteView());
       uint8_t input[48];
-      if (user::touch_input_info(c.pid(), uint32_t(a), ByteView(input, sizeof input)) != 1) return c.fail(kErrorInvalidHandle);
+      if (user::touch_input_info(c.pid(), uint32_t(a), ByteView(input, sizeof input)) != 1) [[unlikely]] return c.fail(kErrorInvalidHandle);
       return c.write(b, ConstByteView(input, sizeof input)) ? 1 : c.fail(kErrorNoAccess);
     }
     case kTcosCloseTouchInput: return user::close_touch_input(c.pid(), uint32_t(a)) ? 1 : c.fail(kErrorInvalidHandle);
@@ -183,7 +183,7 @@ uint64_t two_param(Call& c) {
       return hosting < 0 ? c.fail(kErrorInvalidWindowHandle, uint64_t(int64_t(-1))) : uint64_t(hosting);
     }
     case kTcosTouchWindow: {
-      if (!user::is_window(uint32_t(a))) return c.fail(kErrorInvalidWindowHandle);
+      if (!user::is_window(uint32_t(a))) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
       return user::touch_window_state(uint32_t(a), uint32_t(b & 3), uint32_t(b >> 2));
     }
     default: return c.fail(kErrorInvalidParameter);

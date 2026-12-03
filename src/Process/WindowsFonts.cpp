@@ -116,7 +116,7 @@ uint32_t nt_tcos_font(Process& p, const SyscallRequest& r) {
       if (q.count() > kMaxCount) return kInvalidParameter;
       ByteBuffer in(allocator), out(allocator);
       uint32_t status = read_block(p, q.in(), uint64_t{q.count()} * 4, &in);
-      if (status != kSuccess) return status;
+      if (status != kSuccess) [[unlikely]] return status;
       for (uint32_t i = 0; i < q.count(); ++i) {
         uint32_t glyph = 0;
         if (!fonts->map_codepoint(face, le32(in.view(), i * 4), &glyph)) return kInvalidParameter;
@@ -128,7 +128,7 @@ uint32_t nt_tcos_font(Process& p, const SyscallRequest& r) {
       if (q.count() > kMaxCount) return kInvalidParameter;
       ByteBuffer in(allocator), out(allocator);
       uint32_t status = read_block(p, q.in(), uint64_t{q.count()} * 2, &in);
-      if (status != kSuccess) return status;
+      if (status != kSuccess) [[unlikely]] return status;
       for (uint32_t i = 0; i < q.count(); ++i) {
         FontGlyphBox box;
         const uint32_t glyph = uint32_t(in.view()[i * 2]) | uint32_t(in.view()[i * 2 + 1]) << 8;
@@ -172,7 +172,7 @@ uint32_t nt_tcos_font(Process& p, const SyscallRequest& r) {
       if (q.count() == 0 || q.count() > kMaxFontFile) return kInvalidParameter;
       ByteBuffer data(allocator);
       uint32_t status = read_block(p, q.in(), q.count(), &data);
-      if (status != kSuccess) return status;
+      if (status != kSuccess) [[unlikely]] return status;
       uint32_t added = 0;
       if (!fonts->add_font(data.view(), &added)) return kInvalidImageFormat;
       return write_results(p, request_at, added) ? kSuccess : kAccessViolation;

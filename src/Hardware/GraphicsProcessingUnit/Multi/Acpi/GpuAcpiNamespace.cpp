@@ -114,7 +114,7 @@ acpi::Node* find_locked(acpi::AmlInterpreter& aml, PciAddress function, const Op
 }  // namespace
 
 acpi::Node* GpuAcpiNamespace::child(acpi::AmlInterpreter& aml, acpi::Node* node, const char* name) {
-  if (!node) return nullptr;
+  if (!node) [[unlikely]] return nullptr;
   for (acpi::Node* n = aml.first_child(node); n; n = aml.next_sibling(n))
     if (same_name(aml.name_of(n), name)) return n;
   return nullptr;
@@ -298,7 +298,7 @@ const AcpiPowerResourceRegistry::Entry* AcpiPowerResourceRegistry::find_locked(a
 
 AcpiPowerResourceRegistry::Entry* AcpiPowerResourceRegistry::add_locked(acpi::Node* resource) {
   if (Entry* e = find_locked(resource)) return e;
-  if (count_ >= kMaxResources) return nullptr;
+  if (count_ >= kMaxResources) [[unlikely]] return nullptr;
   Entry& e = entries_[count_++];
   e = Entry();
   e.resource = resource;

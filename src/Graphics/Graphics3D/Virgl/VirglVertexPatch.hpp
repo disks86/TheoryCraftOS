@@ -92,9 +92,9 @@ inline bool is_instruction_line(StringView line) {
       // "DCL TEMP[a..b]" or "DCL TEMP[a]": the temporaries are 0 .. b
       uint32_t first = 0, last = 0;
       uint64_t e = 0;
-      if (!parse_number(tgsi, at + 9, &first, &e)) return false;
+      if (!parse_number(tgsi, at + 9, &first, &e)) [[unlikely]] return false;
       last = first;
-      if (starts_with(tgsi, e, "..") && !parse_number(tgsi, e + 2, &last, &e)) return false;
+      if (starts_with(tgsi, e, "..") && !parse_number(tgsi, e + 2, &last, &e)) [[unlikely]] return false;
       if (e >= tgsi.size() || tgsi[e] != ']') return false;
       if (last + 1 > temps) temps = last + 1;
       if (temp_decl == tgsi.size()) temp_decl = at, temp_decl_end = end;
@@ -106,7 +106,7 @@ inline bool is_instruction_line(StringView line) {
   uint32_t temp_of[64];
   uint32_t fixed = 0;
   bool unpacks = false, force_w = false;
-  if (fixes.size() > 64) return false;
+  if (fixes.size() > 64) [[unlikely]] return false;
   for (uint64_t k = 0; k < fixes.size(); ++k) {
     temp_of[k] = 0;
     if (fixes[k] == InputFix::None) continue;

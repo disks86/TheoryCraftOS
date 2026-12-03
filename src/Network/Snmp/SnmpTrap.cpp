@@ -57,7 +57,7 @@ bool SnmpTrapReceiver::add_v3_user(const char* user, UsmAuth auth, const char* a
     dst[n] = 0;
     return !src || !src[n];
   };
-  if (!copy(u.name, sizeof u.name, user) || !copy(u.auth_password, sizeof u.auth_password, auth_password) || !copy(u.priv_password, sizeof u.priv_password, priv_password)) return false;
+  if (!copy(u.name, sizeof u.name, user) || !copy(u.auth_password, sizeof u.auth_password, auth_password) || !copy(u.priv_password, sizeof u.priv_password, priv_password)) [[unlikely]] return false;
   u.auth = auth;
   u.priv = priv;
   ++user_count_;

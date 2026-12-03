@@ -50,7 +50,7 @@ uint16_t VirtioBlockDevice::read_config16(uint32_t offset) const {
 
 bool VirtioBlockDevice::initialize() {
   transport_.request_features(kFeatureReadOnly | kFeatureBlockSize | kFeatureFlush | kFeatureMultiqueue | kFeatureDiscard | kFeatureWriteZeroes);
-  if (!transport_.initialize()) {
+  if (!transport_.initialize()) [[unlikely]] {
     transport_.shutdown();
     return false;
   }
@@ -106,7 +106,7 @@ bool VirtioBlockDevice::initialize() {
     core_queue_[c] = static_cast<uint8_t>((is_online ? place++ : c) % queue_count_);
   }
   const bool interrupts = enable_interrupts();
-  if (!transport_.start()) {
+  if (!transport_.start()) [[unlikely]] {
     shutdown();
     return false;
   }

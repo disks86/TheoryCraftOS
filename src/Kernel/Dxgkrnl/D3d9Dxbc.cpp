@@ -147,19 +147,19 @@ bool read_signature(ConstByteView chunk, uint32_t element_size, SigElement* out,
   if (!in.ok() || n > kRegisters) return false;
   for (uint32_t i = 0; i < n; ++i) {
     ConstByteView entry = in.take(element_size);
-    if (!in.ok()) return false;
+    if (!in.ok()) [[unlikely]] return false;
     ByteReader e(entry);
     const uint32_t stream = has_stream ? e.le32() : 0;
     const uint32_t name_at = e.le32(), index = e.le32();
     e.le32();
     e.le32();
     const uint32_t reg = e.le32(), masks = e.le32();
-    if (!e.ok() || name_at >= chunk.size()) return false;
+    if (!e.ok() || name_at >= chunk.size()) [[unlikely]] return false;
     SigElement& s = out[i];
     uint32_t k = 0;
     for (; k < 31; ++k) {
       uint8_t c = 0;
-      if (!chunk.try_get(name_at + k, &c)) return false;
+      if (!chunk.try_get(name_at + k, &c)) [[unlikely]] return false;
       if (c == 0) break;
       s.name[k] = static_cast<char>(c);
     }
@@ -253,56 +253,56 @@ class Flattener {
   // `words`: the program after its version and length. *changed false: there was nothing to do (out() is empty).
   NtStatus run(ConstByteView words, bool* changed) {
     *changed = false;
-    if (words.size() % 4) return status::kInvalidParameter;
+    if (words.size() % 4) [[unlikely]] return status::kInvalidParameter;
     ByteReader r(words);
-    if (!w_.reserve(words.size() / 4)) return status::kNoMemory;
+    if (!w_.reserve(words.size() / 4)) [[unlikely]] return status::kNoMemory;
     while (!r.at_end()) {
       const uint32_t v = r.le32();
-      if (!r.ok() || !w_.push_back(v)) return status::kNoMemory;
+      if (!r.ok() || !w_.push_back(v)) [[unlikely]] return status::kNoMemory;
     }
     bool needed = false;
     for (uint64_t at = 0; at < w_.count();) {
       const uint32_t token = w_[at], op = token & 0x7FF;
       uint64_t length = (token >> 24) & 0x7F;
       if (op == kCustomData) {
-        if (w_.count() - at < 2) return status::kInvalidParameter;
+        if (w_.count() - at < 2) [[unlikely]] return status::kInvalidParameter;
         length = w_[at + 1];
       }
-      if (length == 0 || length > w_.count() - at) return status::kInvalidParameter;
-      if (!at_.push_back(static_cast<uint32_t>(at))) return status::kNoMemory;
+      if (length == 0 || length > w_.count() - at) [[unlikely]] return status::kInvalidParameter;
+      if (!at_.push_back(static_cast<uint32_t>(at))) [[unlikely]] return status::kNoMemory;
       if (op == kCall || op == kCallc || op == kLabel || op == kRetc || op == kSwitch) needed = true;
       if (op == kDclTemps) {
-        if (length != 2) return status::kInvalidParameter;
+        if (length != 2) [[unlikely]] return status::kInvalidParameter;
         if (w_[at + 1] > declared_) declared_ = w_[at + 1];
       }
       at += length;
     }
     if (!needed) return status::kSuccess;
-    if (declared_ > kMaxTemps) return dxbc_refused(__LINE__);
+    if (declared_ > kMaxTemps) [[unlikely]] return dxbc_refused(__LINE__);
     // The subroutines: each from after its label to the next label (or the end); the main program up to the first.
     main_end_ = static_cast<uint32_t>(at_.count());
     for (uint32_t i = 0; i < at_.count(); ++i) {
       if (op(i) != kLabel) continue;
-      if (length(i) != 3) return status::kInvalidParameter;
+      if (length(i) != 3) [[unlikely]] return status::kInvalidParameter;
       const uint32_t operand = w_[at_[i] + 1];
-      if (((operand >> 12) & 0xFF) == kTypeFunctionBody) return dxbc_refused(__LINE__);   // (an interface's function body: the shader is not specialised)
-      if (operand != kLabelOperand) return status::kInvalidParameter;
+      if (((operand >> 12) & 0xFF) == kTypeFunctionBody) [[unlikely]] return dxbc_refused(__LINE__);   // (an interface's function body: the shader is not specialised)
+      if (operand != kLabelOperand) [[unlikely]] return status::kInvalidParameter;
       const uint32_t number = w_[at_[i] + 2];
       for (const Label& l : labels_.view())
-        if (l.number == number) return status::kInvalidParameter;
+        if (l.number == number) [[unlikely]] return status::kInvalidParameter;
       if (labels_.count()) labels_[labels_.count() - 1].end = i;
       else main_end_ = i;
-      if (!labels_.push_back({number, i + 1, static_cast<uint32_t>(at_.count())})) return status::kNoMemory;
+      if (!labels_.push_back({number, i + 1, static_cast<uint32_t>(at_.count())})) [[unlikely]] return status::kNoMemory;
     }
     NtStatus s = emit_range(0, main_end_, false, 0);
     if (s != status::kSuccess) return s;
-    if (stack_.count() != 0) return status::kInvalidParameter;   // (a construct left open)
+    if (stack_.count() != 0) [[unlikely]] return status::kInvalidParameter;   // (a construct left open)
     // The temporaries the pass added.
     if (extra_temps_) {
       const uint64_t total = uint64_t{declared_} + extra_temps_;
-      if (total > kMaxTemps - 3) return dxbc_refused(__LINE__);   // (the compiler keeps the last three for itself)
+      if (total > kMaxTemps - 3) [[unlikely]] return dxbc_refused(__LINE__);   // (the compiler keeps the last three for itself)
       for (uint32_t at : temps_at_.view()) out_[at] = static_cast<uint32_t>(total);
-      if (!temps_at_.count() && (!out_.insert(0, kDclTemps | 2u << 24) || !out_.insert(1, static_cast<uint32_t>(total)))) return status::kNoMemory;
+      if (!temps_at_.count() && (!out_.insert(0, kDclTemps | 2u << 24) || !out_.insert(1, static_cast<uint32_t>(total)))) [[unlikely]] return status::kNoMemory;
     }
     *changed = true;
     return status::kSuccess;
@@ -347,13 +347,13 @@ class Flattener {
   uint32_t operand_words(uint32_t k, uint32_t end) const { return dxbc_operand_words(w_.view(), k, end); }
 
   bool put(uint32_t v) {
-    if (out_.count() >= kMaxWords) return false;
+    if (out_.count() >= kMaxWords) [[unlikely]] return false;
     return out_.push_back(v);
   }
   NtStatus copy(uint32_t i) {
     const uint32_t n = length(i);
     for (uint32_t k = 0; k < n; ++k)
-      if (!put(w_[at_[i] + k])) return dxbc_refused(__LINE__);
+      if (!put(w_[at_[i] + k])) [[unlikely]] return dxbc_refused(__LINE__);
     return status::kSuccess;
   }
   NtStatus emit0(uint32_t opcode) { return put(opcode | 1u << 24) ? status::kSuccess : status::kNotSupported; }
@@ -366,12 +366,12 @@ class Flattener {
   // if_z / if_nz with the condition operand of instruction i (its first: callc, retc)
   NtStatus emit_if_of(uint32_t i) {
     const uint32_t k = first_operand(i);
-    if (k == ~0u) return status::kInvalidParameter;
+    if (k == ~0u) [[unlikely]] return status::kInvalidParameter;
     const uint32_t n = operand_words(k, at_[i] + length(i));
-    if (!n) return status::kInvalidParameter;
-    if (!put(kIf | (w_[at_[i]] & kNonZero) | (1u + n) << 24)) return dxbc_refused(__LINE__);
+    if (!n) [[unlikely]] return status::kInvalidParameter;
+    if (!put(kIf | (w_[at_[i]] & kNonZero) | (1u + n) << 24)) [[unlikely]] return dxbc_refused(__LINE__);
     for (uint32_t m = 0; m < n; ++m)
-      if (!put(w_[k + m])) return dxbc_refused(__LINE__);
+      if (!put(w_[k + m])) [[unlikely]] return dxbc_refused(__LINE__);
     return status::kSuccess;
   }
   // mov rT.c, l(v)
@@ -419,14 +419,14 @@ class Flattener {
         sub = static_cast<int64_t>(k - 1);
         break;
       }
-    if (sub < 0) return status::kInvalidParameter;
+    if (sub < 0) [[unlikely]] return status::kInvalidParameter;
     bool through = false;
     for (uint64_t k = static_cast<uint64_t>(sub) + 1; k < stack_.count(); ++k)
       if (stack_[k].kind == Kind::Loop || stack_[k].kind == Kind::SwitchLoop) through = stack_[k].ret_inside = true;
     if (through) {
       stack_[static_cast<uint64_t>(sub)].flag_set = true;
       const NtStatus s = emit_set(flag_temp(), 0, ~0u);
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
     }
     return emit0(kBreak);
   }
@@ -437,7 +437,7 @@ class Flattener {
     if (c.ret_inside && (s = emit_test(kBreakc, true, flag_temp(), 0)) != status::kSuccess) return s;
     if (c.kind != Kind::SwitchLoop || !c.cont_inside) return s;
     const int64_t next = innermost(true);
-    if (next < 0 || stack_[static_cast<uint64_t>(next)].kind == Kind::Subroutine) return status::kInvalidParameter;   // (a continue outside any loop)
+    if (next < 0 || stack_[static_cast<uint64_t>(next)].kind == Kind::Subroutine) [[unlikely]] return status::kInvalidParameter;   // (a continue outside any loop)
     if (stack_[static_cast<uint64_t>(next)].kind == Kind::SwitchLoop) {
       stack_[static_cast<uint64_t>(next)].cont_inside = true;
       return emit_test(kBreakc, true, flag_temp(), 1);
@@ -468,15 +468,15 @@ class Flattener {
     NtStatus s = status::kSuccess;
     if (wrap) {
       if ((s = emit_set(flag_temp(), 0, 0)) != status::kSuccess || (s = emit0(kLoop)) != status::kSuccess) return s;
-      if (!push(Kind::Subroutine)) return status::kNoMemory;
+      if (!push(Kind::Subroutine)) [[unlikely]] return status::kNoMemory;
     }
     const uint64_t open = stack_.count();
     if ((s = emit_range(l.first, l.end, true, depth)) != status::kSuccess) return s;
-    if (stack_.count() != open) return status::kInvalidParameter;
+    if (stack_.count() != open) [[unlikely]] return status::kInvalidParameter;
     if (wrap) {
       Construct c;
       if ((s = emit0(kBreak)) != status::kSuccess || (s = emit0(kEndloop)) != status::kSuccess) return s;
-      if (!pop(Kind::Subroutine, &c)) return status::kInvalidParameter;
+      if (!pop(Kind::Subroutine, &c)) [[unlikely]] return status::kInvalidParameter;
       if (c.flag_set && (s = emit_set(flag_temp(), 0, 0)) != status::kSuccess) return s;
     }
     return s;
@@ -490,7 +490,7 @@ class Flattener {
       if (op(j) == kSwitch) ++nest;
       else if (op(j) == kEndswitch && nest-- == 0) break;
     }
-    if (j >= end) return status::kInvalidParameter;
+    if (j >= end) [[unlikely]] return status::kInvalidParameter;
     *close = j;
     List<Group> groups(allocator_);
     nest = 0;
@@ -506,10 +506,10 @@ class Flattener {
         continue;
       }
       if (groups.count()) groups[groups.count() - 1].end = k;
-      if (!groups.push_back({k, k + 1, k + 1, o == kDefault})) return status::kNoMemory;
+      if (!groups.push_back({k, k + 1, k + 1, o == kDefault})) [[unlikely]] return status::kNoMemory;
     }
     if (groups.count()) groups[groups.count() - 1].end = j;
-    if (!groups.count() || groups[0].labels != i + 1) return status::kInvalidParameter;   // (code before the first case)
+    if (!groups.count() || groups[0].labels != i + 1) [[unlikely]] return status::kInvalidParameter;   // (code before the first case)
     uint32_t defaults = 0;
     for (const Group& g : groups.view()) {
       for (uint32_t k = g.labels; k < g.body; ++k) {
@@ -518,10 +518,10 @@ class Flattener {
           continue;
         }
         const uint32_t operand = first_operand(k);
-        if (length(k) != 3 || operand == ~0u || w_[operand] != 0x00004001u) return status::kInvalidParameter;   // (case l(value))
+        if (length(k) != 3 || operand == ~0u || w_[operand] != 0x00004001u) [[unlikely]] return status::kInvalidParameter;   // (case l(value))
       }
     }
-    if (defaults > 1) return status::kInvalidParameter;
+    if (defaults > 1) [[unlikely]] return status::kInvalidParameter;
     // Can it be a chain of ifs: every break of the switch at the top level of a case and its last instruction, no case falling into the next?
     bool chain = true;
     for (uint64_t gi = 0; gi < groups.count() && chain; ++gi) {
@@ -545,11 +545,11 @@ class Flattener {
     // rS.x = the selector
     {
       const uint32_t k = first_operand(i);
-      if (k == ~0u) return status::kInvalidParameter;
+      if (k == ~0u) [[unlikely]] return status::kInvalidParameter;
       const uint32_t n = operand_words(k, at_[i] + length(i));
-      if (!n || !put(kMov | (3u + n) << 24) || !put(dst(0)) || !put(temp_number)) return status::kInvalidParameter;
+      if (!n || !put(kMov | (3u + n) << 24) || !put(dst(0)) || !put(temp_number)) [[unlikely]] return status::kInvalidParameter;
       for (uint32_t m = 0; m < n; ++m)
-        if (!put(w_[k + m])) return dxbc_refused(__LINE__);
+        if (!put(w_[k + m])) [[unlikely]] return dxbc_refused(__LINE__);
     }
     // rS.y |= (the selector is one of the group's values); with `none` (the default's group) also when it is none of the switch's (rS.w)
     auto match = [&](const Group& g, bool accumulate) -> NtStatus {
@@ -562,7 +562,7 @@ class Flattener {
         } else {
           r = emit_ieq(temp_number, first ? 1 : 2, temp_number, 0, w_[first_operand(k) + 1]);
         }
-        if (r != status::kSuccess) return r;
+        if (r != status::kSuccess) [[unlikely]] return r;
         if (!first && (r = emit_or(temp_number, 1, 1, 2)) != status::kSuccess) return r;
         first = false;
       }
@@ -571,11 +571,11 @@ class Flattener {
     auto body = [&](const Group& g) -> NtStatus {
       const uint64_t open = stack_.count();
       const NtStatus r = emit_range(g.body, g.end, in_sub, depth);
-      if (r == status::kSuccess && stack_.count() != open) return status::kInvalidParameter;
+      if (r == status::kSuccess && stack_.count() != open) [[unlikely]] return status::kInvalidParameter;
       return r;
     };
     if (chain) {
-      if (!push(Kind::SwitchIf)) return status::kNoMemory;
+      if (!push(Kind::SwitchIf)) [[unlikely]] return status::kNoMemory;
       uint32_t opened = 0;
       const Group* fallback = nullptr;
       for (const Group& g : groups.view()) {
@@ -594,7 +594,7 @@ class Flattener {
       for (uint32_t k = 0; k < opened; ++k)
         if ((s = emit0(kEndif)) != status::kSuccess) return s;
       Construct c;
-      if (!pop(Kind::SwitchIf, &c)) return status::kInvalidParameter;
+      if (!pop(Kind::SwitchIf, &c)) [[unlikely]] return status::kInvalidParameter;
     } else {
       if ((s = emit_set(flag_temp(), 1, 0)) != status::kSuccess) return s;
       if (defaults) {
@@ -610,18 +610,18 @@ class Flattener {
         if (first && (s = emit_set(temp_number, 3, 0)) != status::kSuccess) return s;
       }
       if ((s = emit_set(temp_number, 1, 0)) != status::kSuccess || (s = emit0(kLoop)) != status::kSuccess) return s;
-      if (!push(Kind::SwitchLoop)) return status::kNoMemory;
+      if (!push(Kind::SwitchLoop)) [[unlikely]] return status::kNoMemory;
       for (const Group& g : groups.view()) {
         if ((s = match(g, true)) != status::kSuccess || (s = emit_test(kIf, true, temp_number, 1)) != status::kSuccess) return s;
-        if (!push(Kind::If)) return status::kNoMemory;
+        if (!push(Kind::If)) [[unlikely]] return status::kNoMemory;
         if ((s = body(g)) != status::kSuccess) return s;
         Construct c;
-        if (!pop(Kind::If, &c)) return status::kInvalidParameter;
+        if (!pop(Kind::If, &c)) [[unlikely]] return status::kInvalidParameter;
         if ((s = emit0(kEndif)) != status::kSuccess) return s;
       }
       Construct c;
       if ((s = emit0(kBreak)) != status::kSuccess || (s = emit0(kEndloop)) != status::kSuccess) return s;
-      if (!pop(Kind::SwitchLoop, &c)) return status::kInvalidParameter;
+      if (!pop(Kind::SwitchLoop, &c)) [[unlikely]] return status::kInvalidParameter;
       if ((s = after_loop(c)) != status::kSuccess) return s;
     }
     --switch_depth_;
@@ -637,14 +637,14 @@ class Flattener {
         case kLabel: case kCase: case kDefault: case kEndswitch: return status::kInvalidParameter;   // (outside the switch they belong to)
         case kCall: case kCallc: {
           const Label* l = label_of_call(i);
-          if (!l) return status::kInvalidParameter;
-          if (depth + 1 > kMaxCallDepth) return status::kInvalidParameter;   // (recursion: Direct3D has none)
+          if (!l) [[unlikely]] return status::kInvalidParameter;
+          if (depth + 1 > kMaxCallDepth) [[unlikely]] return status::kInvalidParameter;   // (recursion: Direct3D has none)
           if (o == kCallc && (s = emit_if_of(i)) != status::kSuccess) return s;
-          if (o == kCallc && !push(Kind::If)) return status::kNoMemory;
+          if (o == kCallc && !push(Kind::If)) [[unlikely]] return status::kNoMemory;
           const Label copy_of = *l;   // (labels_ does not change, but the reference is not kept across the recursion)
           if ((s = emit_subroutine(copy_of, depth + 1)) != status::kSuccess) return s;
           if (o == kCallc) {
-            if (!pop(Kind::If, &c)) return status::kInvalidParameter;
+            if (!pop(Kind::If, &c)) [[unlikely]] return status::kInvalidParameter;
             if ((s = emit0(kEndif)) != status::kSuccess) return s;
           }
           break;
@@ -654,12 +654,12 @@ class Flattener {
           else if (i + 1 != end) s = emit_return();   // (the last instruction of a subroutine: its end)
           break;
         case kRetc:
-          if (!in_sub && hull_) return dxbc_refused(__LINE__);   // (a hull shader's ret ends its phase)
+          if (!in_sub && hull_) [[unlikely]] return dxbc_refused(__LINE__);   // (a hull shader's ret ends its phase)
           if ((s = emit_if_of(i)) != status::kSuccess) return s;
-          if (!push(Kind::If)) return status::kNoMemory;
+          if (!push(Kind::If)) [[unlikely]] return status::kNoMemory;
           s = in_sub ? emit_return() : emit0(kRet);
-          if (s != status::kSuccess) return s;
-          if (!pop(Kind::If, &c)) return status::kInvalidParameter;
+          if (s != status::kSuccess) [[unlikely]] return s;
+          if (!pop(Kind::If, &c)) [[unlikely]] return status::kInvalidParameter;
           s = emit0(kEndif);
           break;
         case kSwitch: {
@@ -669,19 +669,19 @@ class Flattener {
           break;
         }
         case kLoop:
-          if (!push(Kind::Loop)) return status::kNoMemory;
+          if (!push(Kind::Loop)) [[unlikely]] return status::kNoMemory;
           s = copy(i);
           break;
         case kEndloop:
-          if (!pop(Kind::Loop, &c)) return status::kInvalidParameter;
+          if (!pop(Kind::Loop, &c)) [[unlikely]] return status::kInvalidParameter;
           if ((s = copy(i)) == status::kSuccess) s = after_loop(c);
           break;
         case kIf:
-          if (!push(Kind::If)) return status::kNoMemory;
+          if (!push(Kind::If)) [[unlikely]] return status::kNoMemory;
           s = copy(i);
           break;
         case kEndif:
-          if (!pop(Kind::If, &c)) return status::kInvalidParameter;
+          if (!pop(Kind::If, &c)) [[unlikely]] return status::kInvalidParameter;
           s = copy(i);
           break;
         case kBreak: {
@@ -708,13 +708,13 @@ class Flattener {
           break;
         }
         case kDclTemps:
-          if ((s = copy(i)) == status::kSuccess && !temps_at_.push_back(static_cast<uint32_t>(out_.count() - 1))) return status::kNoMemory;
+          if ((s = copy(i)) == status::kSuccess && !temps_at_.push_back(static_cast<uint32_t>(out_.count() - 1))) [[unlikely]] return status::kNoMemory;
           break;
         default:
           s = copy(i);
           break;
       }
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
     }
     return status::kSuccess;
   }
@@ -733,7 +733,7 @@ class Flattener {
 }  // namespace
 
 NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteView bytes, UniquePointer<D3d9Program>* out, uint32_t constant_base) {
-  if (constant_base > kMaxConstantRegisters) return status::kInvalidParameter;
+  if (constant_base > kMaxConstantRegisters) [[unlikely]] return status::kInvalidParameter;
   using Instr = Instruction;
   // A DXIL container (a DXIL part among the chunks) is translated to the tokens of the same shader first.
   if (bytes.size() >= 32 && bytes.size() <= (1u << 20)) {
@@ -755,32 +755,32 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       }
     }
   }
-  if (bytes.size() < 32 || bytes.size() > kMaxDxbcBytes) return status::kInvalidParameter;
+  if (bytes.size() < 32 || bytes.size() > kMaxDxbcBytes) [[unlikely]] return status::kInvalidParameter;
   ByteReader head(bytes);
-  if (head.le32() != kMagic) return status::kInvalidParameter;
+  if (head.le32() != kMagic) [[unlikely]] return status::kInvalidParameter;
   head.skip(16);
   const uint32_t one = head.le32(), total = head.le32(), chunk_count = head.le32();
-  if (!head.ok() || one != 1 || total > bytes.size() || total < 32 || chunk_count == 0 || chunk_count > 32) return status::kInvalidParameter;
+  if (!head.ok() || one != 1 || total > bytes.size() || total < 32 || chunk_count == 0 || chunk_count > 32) [[unlikely]] return status::kInvalidParameter;
   ConstByteView shader, isgn, osgn;
   uint32_t isgn_size = 24, osgn_size = 24;
   bool osgn_streams = false;
   for (uint32_t i = 0; i < chunk_count; ++i) {
     const uint32_t offset = head.le32();
-    if (!head.ok() || offset > total || total - offset < 8) return status::kInvalidParameter;
+    if (!head.ok() || offset > total || total - offset < 8) [[unlikely]] return status::kInvalidParameter;
     ByteReader c(bytes.subview(offset, total - offset));
     const uint32_t fourcc = c.le32(), size = c.le32();
-    if (!c.ok() || size > c.remaining()) return status::kInvalidParameter;
+    if (!c.ok() || size > c.remaining()) [[unlikely]] return status::kInvalidParameter;
     const ConstByteView data = c.take(size);
     if (fourcc == kShdr || fourcc == kShex) shader = data;
     else if (fourcc == kIsgn || fourcc == kIsg1) isgn = data, isgn_size = fourcc == kIsg1 ? 32 : 24;
     else if (fourcc == kOsgn || fourcc == kOsg1 || fourcc == kOsg5) osgn = data, osgn_size = fourcc == kOsg1 ? 32 : fourcc == kOsg5 ? 28 : 24, osgn_streams = fourcc == kOsg5;
   }
-  if (shader.size() < 8 || shader.size() % 4) return status::kInvalidParameter;
+  if (shader.size() < 8 || shader.size() % 4) [[unlikely]] return status::kInvalidParameter;
 
   ByteReader head_words(shader);
   const uint32_t version = head_words.le32(), length = head_words.le32();
   const uint32_t program_type = version >> 16, major = (version >> 4) & 0xF, minor = version & 0xF;
-  if (length != shader.size() / 4) return status::kInvalidParameter;
+  if (length != shader.size() / 4) [[unlikely]] return status::kInvalidParameter;
   // Subroutines, switches and conditional returns made into the flow control below (Flattener); the program read is then the one it made.
   ByteBuffer flattened(allocator);
   {
@@ -790,17 +790,17 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
     if (st != status::kSuccess) return st;
     if (changed) {
       const List<uint32_t>& words = flattener.out();
-      if (!flattened.put32(version) || !flattened.put32(static_cast<uint32_t>(words.count() + 2))) return status::kNoMemory;
+      if (!flattened.put32(version) || !flattened.put32(static_cast<uint32_t>(words.count() + 2))) [[unlikely]] return status::kNoMemory;
       for (uint32_t w : words.view())
-        if (!flattened.put32(w)) return status::kNoMemory;
+        if (!flattened.put32(w)) [[unlikely]] return status::kNoMemory;
       shader = flattened.view();
     }
   }
   ByteReader in(shader);
   in.skip(8);
-  if (program_type != 0 && program_type != 1 && program_type != 2 && program_type != 3 && program_type != 4 && program_type != 5) return dxbc_refused(__LINE__);   // pixel, vertex, geometry, hull, domain and compute shaders
-  if (program_type == 5 && major != 5) return dxbc_refused(__LINE__);
-  if (!((major == 4 && minor <= 1) || (major == 5 && minor <= 1))) return dxbc_refused(__LINE__);
+  if (program_type != 0 && program_type != 1 && program_type != 2 && program_type != 3 && program_type != 4 && program_type != 5) [[unlikely]] return dxbc_refused(__LINE__);   // pixel, vertex, geometry, hull, domain and compute shaders
+  if (program_type == 5 && major != 5) [[unlikely]] return dxbc_refused(__LINE__);
+  if (!((major == 4 && minor <= 1) || (major == 5 && minor <= 1))) [[unlikely]] return dxbc_refused(__LINE__);
   const bool v51 = major == 5 && minor == 1;   // (constant buffers, textures and samplers are ranges with a space: cb[ID][index][element], t[ID][index])
   const bool major_at_least_41 = major == 5 || (major == 4 && minor >= 1);   // (samplepos, sampleinfo, the eval_* of 5.0: of 4.1 and later)
   int32_t cb_register[8], texture_register[8], sampler_register[8];   // by range ID: the register the range starts at, or -1
@@ -830,7 +830,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
   bool thread_group_declared = false;
 
   UniquePointer<D3d9Program> program = UniquePointer<D3d9Program>::make(allocator, allocator);
-  if (!program) return status::kNoMemory;
+  if (!program) [[unlikely]] return status::kNoMemory;
   program->stage_ = vertex ? graphics::ShaderStage::Vertex : compute ? graphics::ShaderStage::Compute : geometry ? graphics::ShaderStage::Geometry : hull ? graphics::ShaderStage::Hull : domain ? graphics::ShaderStage::Domain : graphics::ShaderStage::Fragment;
   program->major_ = major;
   program->minor_ = minor;
@@ -848,14 +848,14 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
   SigElement elements[kRegisters];
   uint32_t count = 0;
   if (!isgn.empty()) {
-    if (!read_signature(isgn, isgn_size, elements, &count)) return status::kInvalidParameter;
+    if (!read_signature(isgn, isgn_size, elements, &count)) [[unlikely]] return status::kInvalidParameter;
     for (uint32_t i = 0; i < count; ++i)
       if (elements[i].reg < kRegisters) merge_slot(&in_slot[elements[i].reg], signature_slot(elements[i], geometry || patch_stage));   // (a geometry, hull or domain shader's inputs include the position)
   }
   if (vertex || geometry || patch_stage) {
     if (vertex)
       for (uint32_t i = 0; i < graphics::kMaxVertexAttributes; ++i) in_slot[i] = static_cast<int8_t>(i);   // (vN is attribute location N)
-    if (osgn.empty() || !read_signature(osgn, osgn_size, elements, &count, osgn_streams)) return status::kInvalidParameter;
+    if (osgn.empty() || !read_signature(osgn, osgn_size, elements, &count, osgn_streams)) [[unlikely]] return status::kInvalidParameter;
     int8_t first_stream[kRegisters];
     for (int8_t& s : first_stream) s = -1;
     int32_t layer_register = -1, viewport_register = -1;
@@ -900,12 +900,12 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
   // --- operands
   auto read_operand = [&](ByteReader& p, Operand* o) -> NtStatus {
     const uint32_t t = p.le32();
-    if (!p.ok()) return status::kInvalidParameter;
+    if (!p.ok()) [[unlikely]] return status::kInvalidParameter;
     o->components = t & 3;
     const uint32_t selection = (t >> 2) & 3, bits = (t >> 4) & 0xFF;
     o->type = (t >> 12) & 0xFF;
     o->dims = (t >> 20) & 3;
-    if (o->components == 3) return dxbc_refused(__LINE__);   // N components
+    if (o->components == 3) [[unlikely]] return dxbc_refused(__LINE__);   // N components
     if (o->components == 2) {
       if (selection == 0) o->mask = static_cast<uint8_t>(bits & 0xF);
       else if (selection == 1)
@@ -917,11 +917,11 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
     }
     if (t >> 31) {
       const uint32_t e = p.le32();
-      if (!p.ok() || (e >> 31)) return dxbc_refused(__LINE__);
+      if (!p.ok() || (e >> 31)) [[unlikely]] return dxbc_refused(__LINE__);
       if ((e & 0x3F) == 1) o->modifier = static_cast<uint8_t>((e >> 6) & 0xF);
-      if (o->modifier > 3) return dxbc_refused(__LINE__);
+      if (o->modifier > 3) [[unlikely]] return dxbc_refused(__LINE__);
     }
-    if (o->dims > 3) return status::kInvalidParameter;
+    if (o->dims > 3) [[unlikely]] return status::kInvalidParameter;
     for (uint32_t i = 0; i < o->dims; ++i) {
       const uint32_t representation = (t >> (22 + 3 * i)) & 7;
       if (representation == 0) {
@@ -930,11 +930,11 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         // The last index is relative: an immediate (representation 3), then the operand that gives the rest - a temporary's component, as fxc writes it.
         o->index[i] = representation == 3 ? p.le32() : 0;
         const uint32_t sub = p.le32();
-        if (!p.ok() || ((sub >> 12) & 0xFF) != kOpTemp || ((sub >> 20) & 3) != 1 || ((sub >> 22) & 7) != 0 || (sub >> 31)) return dxbc_refused(__LINE__);
+        if (!p.ok() || ((sub >> 12) & 0xFF) != kOpTemp || ((sub >> 20) & 3) != 1 || ((sub >> 22) & 7) != 0 || (sub >> 31)) [[unlikely]] return dxbc_refused(__LINE__);
         o->relative = true;
         o->relative_component = static_cast<uint8_t>(((sub >> 2) & 3) == 2 ? (sub >> 4) & 3 : (sub >> 4) & 3);   // (select_1, or the first of a swizzle)
         const uint32_t temp = p.le32();
-        if (!p.ok() || temp >= kMaxTemps) return dxbc_refused(__LINE__);
+        if (!p.ok() || temp >= kMaxTemps) [[unlikely]] return dxbc_refused(__LINE__);
         o->relative_temp = static_cast<uint16_t>(temp);
       } else if ((representation == 2 || representation == 3) && i == 0 && o->dims == 2 && (patch_stage || geometry) && (o->type == kOpInput || o->type == kOpInputControlPoint)) {
         // vicp[vOutputControlPointID][register]: the control point being made - or vicp[rN.c + 0][register] with rN.c holding vOutputControlPointID (moved there in the same
@@ -942,11 +942,11 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         // or control point at run time: v[r0.x + 1][2] of a geometry shader's loop over its vertices (vertex_relative: emit chooses among them)
         const uint32_t offset = representation == 3 ? p.le32() : 0;
         const uint32_t sub = p.le32();
-        if (!p.ok() || (sub >> 31)) return dxbc_refused(__LINE__);
+        if (!p.ok() || (sub >> 31)) [[unlikely]] return dxbc_refused(__LINE__);
         if (((sub >> 12) & 0xFF) == kOpTemp && ((sub >> 20) & 3) == 1 && ((sub >> 22) & 7) == 0 && (sub & 3) == 2) {
           const uint32_t temp = p.le32();
           const uint8_t component = static_cast<uint8_t>(((sub >> 2) & 3) == 0 ? 0 : (sub >> 4) & 3);
-          if (!p.ok() || temp >= kMaxTemps) return dxbc_refused(__LINE__);
+          if (!p.ok() || temp >= kMaxTemps) [[unlikely]] return dxbc_refused(__LINE__);
           if (patch_stage && offset == 0 && cp_id_marked(temp, component)) {
             o->vertex_from_id = true;
             o->index[0] = 0;
@@ -991,7 +991,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
     uint32_t literals = 0;
     for (const Def& d : program->defs_.view())
       if (d.number >= kLiteralBase && d.number < kImmediateBufferBase) ++literals;
-    if (literals >= 256) return dxbc_refused(__LINE__);
+    if (literals >= 256) [[unlikely]] return dxbc_refused(__LINE__);
     *number = static_cast<uint16_t>(kLiteralBase + literals);
     return program->defs_.push_back({*number, {v[0], v[1], v[2], v[3]}}) ? status::kSuccess : status::kNoMemory;
   };
@@ -1001,34 +1001,34 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
     s->modifier = o.modifier == 1 ? kModNeg : o.modifier == 2 ? kModAbs : o.modifier == 3 ? kModAbsNeg : kModNone;
     switch (o.type) {
       case kOpTemp:
-        if (o.dims != 1 || o.index[0] >= kMaxTemps) return dxbc_refused(__LINE__);
+        if (o.dims != 1 || o.index[0] >= kMaxTemps) [[unlikely]] return dxbc_refused(__LINE__);
         s->type = kTemp, s->number = static_cast<uint16_t>(o.index[0]);
         return status::kSuccess;
       case kOpViewIdPrivate:   // (SV_ViewID: any graphics stage; a device without view instancing draws every draw as view 0, as Direct3D 12 lets a driver without it do)
-        if (compute || o.dims != 0) return dxbc_refused(__LINE__);
+        if (compute || o.dims != 0) [[unlikely]] return dxbc_refused(__LINE__);
         s->type = kSysValue, s->number = kSysViewId;
         program->uses_system_values_ = true;
         return status::kSuccess;
       case kOpSampleIndexPrivate:   // (SV_SampleIndex of a pixel shader from the DXIL translator, which has no input register for it: the shader runs for each sample)
-        if (!pixel || o.dims != 0) return dxbc_refused(__LINE__);
+        if (!pixel || o.dims != 0) [[unlikely]] return dxbc_refused(__LINE__);
         s->type = kSysValue, s->number = kSysSampleIndex;
         program->uses_system_values_ = true;
         program->sample_shading_ = true;
         program->extra_features3_ |= graphics::kFeature3SampleShading;
         return status::kSuccess;
       case kOpInputCoverage: case kOpInnerCoverage:   // (vCoverage, vInnerCoverage: a pixel shader's)
-        if (!pixel || o.dims != 0) return dxbc_refused(__LINE__);
+        if (!pixel || o.dims != 0) [[unlikely]] return dxbc_refused(__LINE__);
         s->type = kSysValue, s->number = o.type == kOpInputCoverage ? kSysCoverage : kSysInnerCoverage;
         program->uses_system_values_ = true;
         program->extra_features3_ |= o.type == kOpInputCoverage ? graphics::kFeature3Coverage : graphics::kFeature3InnerCoverage;
         return status::kSuccess;
       case kOpHelperLanePrivate:   // (IsHelperLane: a pixel shader's)
-        if (vertex || geometry || patch_stage || compute || o.dims != 0) return dxbc_refused(__LINE__);
+        if (vertex || geometry || patch_stage || compute || o.dims != 0) [[unlikely]] return dxbc_refused(__LINE__);
         s->type = kSysValue, s->number = kSysHelperLane;
         program->uses_system_values_ = true;
         return status::kSuccess;
       case kOpBarycentricsPrivate: case kOpBarycentricsLinearPrivate:   // (SV_Barycentrics: a pixel shader's)
-        if (vertex || geometry || patch_stage || compute || o.dims != 0) return dxbc_refused(__LINE__);
+        if (vertex || geometry || patch_stage || compute || o.dims != 0) [[unlikely]] return dxbc_refused(__LINE__);
         s->type = kSysValue, s->number = o.type == kOpBarycentricsPrivate ? kSysBarycentrics : kSysBarycentricsLinear;
         program->uses_system_values_ = true;
         program->extra_features2_ |= graphics::kFeature2Barycentrics;
@@ -1037,7 +1037,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       case kOpInput: {
         if (!vertex && !geometry && !patch_stage && !compute && o.type == kOpInput && o.dims == 2) {
           // v[vertex][register] of a pixel shader: the input as vertex 0, 1 or 2 of the primitive made it (GetAttributeAtVertex, from the DXIL translator)
-          if (o.index[0] >= 3 || o.index[1] >= kRegisters || in_slot[o.index[1]] < 0) return dxbc_refused(__LINE__);
+          if (o.index[0] >= 3 || o.index[1] >= kRegisters || in_slot[o.index[1]] < 0) [[unlikely]] return dxbc_refused(__LINE__);
           s->type = kInput, s->number = static_cast<uint16_t>(o.index[1]), s->slot = in_slot[o.index[1]], s->vertex = static_cast<uint8_t>(o.index[0]);
           s->at_vertex = true;
           program->uses_system_values_ = true;
@@ -1047,9 +1047,9 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         if (geometry || patch_stage) {
           // v[vertex][register]: the vertex immediate, or for a hull shader's control point phase the control point being made
           const uint32_t limit = geometry ? geometry_vertices : input_points;
-          if (o.dims != 2 || (!o.vertex_from_id && !o.vertex_relative && o.index[0] >= limit) || o.index[1] >= kRegisters || in_slot[o.index[1]] == kSlotNone) return dxbc_refused(__LINE__);
-          if (o.vertex_from_id && !(hull && phase == 1)) return dxbc_refused(__LINE__);
-          if (o.vertex_relative && (limit == 0 || limit > graphics::kMaxPatchControlPoints || o.index[0] >= 256)) return dxbc_refused(__LINE__);
+          if (o.dims != 2 || (!o.vertex_from_id && !o.vertex_relative && o.index[0] >= limit) || o.index[1] >= kRegisters || in_slot[o.index[1]] == kSlotNone) [[unlikely]] return dxbc_refused(__LINE__);
+          if (o.vertex_from_id && !(hull && phase == 1)) [[unlikely]] return dxbc_refused(__LINE__);
+          if (o.vertex_relative && (limit == 0 || limit > graphics::kMaxPatchControlPoints || o.index[0] >= 256)) [[unlikely]] return dxbc_refused(__LINE__);
           s->type = kInput, s->number = static_cast<uint16_t>(o.index[1]), s->slot = in_slot[o.index[1]], s->vertex = static_cast<uint8_t>(o.index[0]);
           s->vertex_from_id = o.vertex_from_id;
           if (o.vertex_relative) s->vertex_temp = static_cast<int16_t>(o.vertex_temp), s->vertex_component = o.vertex_component;
@@ -1060,33 +1060,33 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           program->uses_system_values_ = true;
           return status::kSuccess;
         }
-        if (o.dims != 1 || o.index[0] >= kRegisters || in_slot[o.index[0]] < 0) return dxbc_refused(__LINE__);
+        if (o.dims != 1 || o.index[0] >= kRegisters || in_slot[o.index[0]] < 0) [[unlikely]] return dxbc_refused(__LINE__);
         s->type = kInput, s->number = static_cast<uint16_t>(o.index[0]), s->slot = in_slot[o.index[0]];
         return status::kSuccess;
       }
       case kOpInputPatchConstant:
-        if (!domain || o.dims != 1 || o.index[0] >= graphics::kMaxPatchRegisters) return dxbc_refused(__LINE__);
+        if (!domain || o.dims != 1 || o.index[0] >= graphics::kMaxPatchRegisters) [[unlikely]] return dxbc_refused(__LINE__);
         s->type = kPatchIn, s->number = static_cast<uint16_t>(o.index[0]);
         return status::kSuccess;
       case kOpOutputControlPointId:
-        if (!hull || phase != 1) return dxbc_refused(__LINE__);
+        if (!hull || phase != 1) [[unlikely]] return dxbc_refused(__LINE__);
         s->type = kSysValue, s->number = kSysOutputControlPointId;
         return status::kSuccess;
       case kOpGsInstanceId:
-        if (!geometry) return dxbc_refused(__LINE__);
+        if (!geometry) [[unlikely]] return dxbc_refused(__LINE__);
         s->type = kSysValue, s->number = kSysGsInstanceId;
         return status::kSuccess;
       case kOpInputPrimitiveId:   // (a geometry shader's vPrim: the primitive's number in the draw)
-        if (!geometry) return dxbc_refused(__LINE__);
+        if (!geometry) [[unlikely]] return dxbc_refused(__LINE__);
         s->type = kSysValue, s->number = kSysPrimitiveId;
         program->uses_system_values_ = true;
         return status::kSuccess;
       case kOpDomainPoint:
-        if (!domain) return dxbc_refused(__LINE__);
+        if (!domain) [[unlikely]] return dxbc_refused(__LINE__);
         s->type = kSysValue, s->number = kSysDomainLocation;
         return status::kSuccess;
       case kOpThreadId: case kOpThreadGroupId: case kOpThreadIdInGroup: case kOpThreadIdFlat:
-        if (!compute) return dxbc_refused(__LINE__);
+        if (!compute) [[unlikely]] return dxbc_refused(__LINE__);
         s->type = kSysValue;
         s->number = o.type == kOpThreadId ? kSysDispatchThreadId : o.type == kOpThreadGroupId ? kSysGroupId : o.type == kOpThreadIdInGroup ? kSysGroupThreadId : kSysGroupIndex;
         return status::kSuccess;
@@ -1094,17 +1094,17 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         uint32_t slot, element;
         if (v51) {
           // cb[range][index][element]: the range declared as b<slot>, its one register, an element
-          if (o.dims != 3 || o.index[0] >= 8 || cb_register[o.index[0]] < 0 || cb_register[o.index[0]] >= static_cast<int32_t>(kMaxConstantBuffers)) return dxbc_refused(__LINE__);
+          if (o.dims != 3 || o.index[0] >= 8 || cb_register[o.index[0]] < 0 || cb_register[o.index[0]] >= static_cast<int32_t>(kMaxConstantBuffers)) [[unlikely]] return dxbc_refused(__LINE__);
           slot = static_cast<uint32_t>(cb_register[o.index[0]]);
-          if (o.index[1] != slot) return dxbc_refused(__LINE__);
+          if (o.index[1] != slot) [[unlikely]] return dxbc_refused(__LINE__);
           element = o.index[2];
         } else {
-          if (o.dims != 2 || o.index[0] >= kMaxConstantBuffers) return dxbc_refused(__LINE__);
+          if (o.dims != 2 || o.index[0] >= kMaxConstantBuffers) [[unlikely]] return dxbc_refused(__LINE__);
           slot = o.index[0];
           element = o.index[1];
         }
         const uint32_t size = cb_size[slot];
-        if (size == 0 || (!o.relative && element >= size) || element > size) return dxbc_refused(__LINE__);
+        if (size == 0 || (!o.relative && element >= size) || element > size) [[unlikely]] return dxbc_refused(__LINE__);
         const uint32_t base = cb_base(slot);
         s->type = kConst, s->number = static_cast<uint16_t>(base + element);
         if (o.relative) {
@@ -1113,7 +1113,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         return status::kSuccess;
       }
       case kOpImmediateConstantBuffer:
-        if (o.dims != 1 || immediate_buffer_size == 0 || (!o.relative && o.index[0] >= immediate_buffer_size) || o.index[0] > immediate_buffer_size) return dxbc_refused(__LINE__);
+        if (o.dims != 1 || immediate_buffer_size == 0 || (!o.relative && o.index[0] >= immediate_buffer_size) || o.index[0] > immediate_buffer_size) [[unlikely]] return dxbc_refused(__LINE__);
         s->type = kConst, s->number = static_cast<uint16_t>(kImmediateBufferBase + o.index[0]);
         if (o.relative) {
           s->relative = true, s->relative_temp = static_cast<int16_t>(o.relative_temp), s->relative_component = o.relative_component;
@@ -1134,37 +1134,37 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
   auto to_dst = [&](const Operand& o, Instr::Dst* d) -> NtStatus {
     d->mask = o.mask;
     if (o.type == kOpOutputCoverage && o.components == 1) d->mask = 1;   // (oMask: one component)
-    else if (o.components != 2) return status::kInvalidParameter;
+    else if (o.components != 2) [[unlikely]] return status::kInvalidParameter;
     switch (o.type) {
       case kOpTemp:
-        if (o.dims != 1 || o.index[0] >= kMaxTemps) return dxbc_refused(__LINE__);
+        if (o.dims != 1 || o.index[0] >= kMaxTemps) [[unlikely]] return dxbc_refused(__LINE__);
         d->type = kTemp, d->number = static_cast<uint16_t>(o.index[0]);
         return status::kSuccess;
       case kOpOutputCoverage:   // (oMask: the samples a pixel shader's result reaches)
-        if (!pixel || o.dims != 0) return dxbc_refused(__LINE__);
+        if (!pixel || o.dims != 0) [[unlikely]] return dxbc_refused(__LINE__);
         d->type = kCoverageOut, d->number = 0;
         program->writes_coverage_ = true;
         program->extra_features3_ |= graphics::kFeature3Coverage;
         return status::kSuccess;
       case kOpOutput: {
-        if (o.dims != 1 || o.index[0] >= kRegisters) return dxbc_refused(__LINE__);
+        if (o.dims != 1 || o.index[0] >= kRegisters) [[unlikely]] return dxbc_refused(__LINE__);
         if (hull && (phase == 2 || phase == 3)) {   // (a patch constant register)
-          if (o.index[0] >= graphics::kMaxPatchRegisters) return dxbc_refused(__LINE__);
+          if (o.index[0] >= graphics::kMaxPatchRegisters) [[unlikely]] return dxbc_refused(__LINE__);
           d->type = kPatchOut, d->number = static_cast<uint16_t>(o.index[0]);
           return status::kSuccess;
         }
         if (!vertex && !geometry && !patch_stage) {
-          if (o.index[0] >= graphics::kMaxColorTargets) return dxbc_refused(__LINE__);   // (SV_Target0..3)
+          if (o.index[0] >= graphics::kMaxColorTargets) [[unlikely]] return dxbc_refused(__LINE__);   // (SV_Target0..3)
           d->type = kColorOut, d->slot = static_cast<int8_t>(o.index[0]);
           if (o.index[0] + 1 > color_outputs) color_outputs = o.index[0] + 1;
           return status::kSuccess;
         }
         const int8_t slot = out_slot[o.index[0]];
-        if (slot == kSlotNone) return dxbc_refused(__LINE__);
+        if (slot == kSlotNone) [[unlikely]] return dxbc_refused(__LINE__);
         if (slot == kSlotLayer || slot == kSlotViewport) {
           // (from a geometry shader; from a vertex or domain shader it is Direct3D 11.3's VPAndRTArrayIndexFromAnyShaderFeedingRasterizer: kFeature2LayerFromAnyStage. A hull shader's
           // outputs do not reach the rasterizer)
-          if (!geometry && !vertex && !(patch_stage && !hull)) return dxbc_refused(__LINE__);
+          if (!geometry && !vertex && !(patch_stage && !hull)) [[unlikely]] return dxbc_refused(__LINE__);
           d->type = kRastOut, d->slot = slot;
           d->number = static_cast<uint16_t>(o.index[0]);
           (slot == kSlotLayer ? program->writes_layer_ : program->writes_viewport_) = true;
@@ -1173,7 +1173,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           return status::kSuccess;
         }
         if (slot == kSlotShadingRate) {
-          if (!geometry && !vertex) return dxbc_refused(__LINE__);   // (a domain shader's does not reach the rasterizer as a rate: Direct3D says vertex and geometry shaders)
+          if (!geometry && !vertex) [[unlikely]] return dxbc_refused(__LINE__);   // (a domain shader's does not reach the rasterizer as a rate: Direct3D says vertex and geometry shaders)
           d->type = kRastOut, d->slot = slot;
           d->number = static_cast<uint16_t>(o.index[0]);
           program->extra_features2_ |= graphics::kFeature2ShadingRate;
@@ -1227,14 +1227,14 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
   List<uint64_t> pending_exits(allocator), pending_continues(allocator);   // (loop depth << 32) | instruction index
   uint32_t tail_block = 0, tail_start = 0;   // (kDxbcTailBegin: the block + 1 of the copy being read, and where its instructions began)
   auto emit_one = [&](Instr& ins) -> NtStatus {
-    if (program->code_.count() >= kMaxInstructions) return dxbc_refused(__LINE__);
+    if (program->code_.count() >= kMaxInstructions) [[unlikely]] return dxbc_refused(__LINE__);
     const uint32_t index = static_cast<uint32_t>(program->code_.count());
     ins.tail = tail_block;
     ins.tail_at = tail_block ? index - tail_start : 0;
     if (ins.op == kLoopBegin) {
-      if (loops.count() >= kMaxNesting || !loops.push_back({index, static_cast<uint32_t>(open_ifs.count())})) return dxbc_refused(__LINE__);
+      if (loops.count() >= kMaxNesting || !loops.push_back({index, static_cast<uint32_t>(open_ifs.count())})) [[unlikely]] return dxbc_refused(__LINE__);
     } else if (ins.op == kLoopEnd) {
-      if (!loops.count() || loops[loops.count() - 1].ifs != open_ifs.count()) return status::kInvalidParameter;   // (an if that straddles the end)
+      if (!loops.count() || loops[loops.count() - 1].ifs != open_ifs.count()) [[unlikely]] return status::kInvalidParameter;   // (an if that straddles the end)
       const LoopFrame frame = loops[loops.count() - 1];
       const uint64_t depth = loops.count();
       loops.remove_at(loops.count() - 1);
@@ -1251,21 +1251,21 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           pending_continues.remove_at(i - 1);
         }
     } else if (ins.op == kBreak0 || ins.op == kBreakNz || ins.op == kBreakZ) {
-      if (!loops.count() || !pending_exits.push_back((uint64_t{loops.count()} << 32) | index)) return status::kInvalidParameter;
+      if (!loops.count() || !pending_exits.push_back((uint64_t{loops.count()} << 32) | index)) [[unlikely]] return status::kInvalidParameter;
     } else if (ins.op == kContinue0 || ins.op == kContinueNz || ins.op == kContinueZ) {
-      if (!loops.count() || !pending_continues.push_back((uint64_t{loops.count()} << 32) | index)) return status::kInvalidParameter;
+      if (!loops.count() || !pending_continues.push_back((uint64_t{loops.count()} << 32) | index)) [[unlikely]] return status::kInvalidParameter;
     }
     if (ins.op == kIfNz || ins.op == kIfZ) {
-      if (open_ifs.count() >= kMaxNesting || !open_ifs.push_back(index)) return dxbc_refused(__LINE__);
+      if (open_ifs.count() >= kMaxNesting || !open_ifs.push_back(index)) [[unlikely]] return dxbc_refused(__LINE__);
     } else if (ins.op == kElse) {
-      if (!open_ifs.count()) return status::kInvalidParameter;
+      if (!open_ifs.count()) [[unlikely]] return status::kInvalidParameter;
       Instr& open = program->code_[open_ifs[open_ifs.count() - 1]];
-      if (open.op == kElse) return status::kInvalidParameter;
+      if (open.op == kElse) [[unlikely]] return status::kInvalidParameter;
       open.target = index + 1;
       open_ifs.remove_at(open_ifs.count() - 1);
-      if (!open_ifs.push_back(index)) return status::kNoMemory;
+      if (!open_ifs.push_back(index)) [[unlikely]] return status::kNoMemory;
     } else if (ins.op == kEndIf) {
-      if (!open_ifs.count()) return status::kInvalidParameter;
+      if (!open_ifs.count()) [[unlikely]] return status::kInvalidParameter;
       program->code_[open_ifs[open_ifs.count() - 1]].target = index + 1;
       open_ifs.remove_at(open_ifs.count() - 1);
     }
@@ -1282,7 +1282,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       if (src.type != kInput || src.vertex_temp < 0) continue;
       const uint32_t limit = geometry ? geometry_vertices : input_points;
       const uint32_t value_temp = declared_temps + 2 * gathered, cond_temp = value_temp + 1;
-      if (limit == 0 || cond_temp >= kMaxTemps - 3) return dxbc_refused(__LINE__);   // (the last three are the one-dimensional textures')
+      if (limit == 0 || cond_temp >= kMaxTemps - 3) [[unlikely]] return dxbc_refused(__LINE__);   // (the last three are the one-dimensional textures')
       ++gathered;
       Instr::Src vertex_input = src;
       vertex_input.vertex_temp = -1;
@@ -1319,7 +1319,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         pick.src_count = 3;
         st = emit_one(pick);
       }
-      if (st != status::kSuccess) return st;
+      if (st != status::kSuccess) [[unlikely]] return st;
       // (the instruction reads the gathered value with its own swizzle and modifier)
       src.type = kTemp, src.number = static_cast<uint16_t>(value_temp), src.slot = kSlotNone, src.vertex = 0, src.vertex_temp = -1;
     }
@@ -1342,7 +1342,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
   uint32_t one_d_units = 0;
   auto one_d_fix = [&](Instr& ins) -> NtStatus {
     constexpr uint16_t kScratch = static_cast<uint16_t>(kMaxTemps - 1), kGradX = static_cast<uint16_t>(kMaxTemps - 2), kGradY = static_cast<uint16_t>(kMaxTemps - 3);
-    if (declared_temps > kMaxTemps - 3) return dxbc_refused(__LINE__);
+    if (declared_temps > kMaxTemps - 3) [[unlikely]] return dxbc_refused(__LINE__);
     const bool array = program->texture_kind_[ins.src[1].number] == graphics::TextureKind::Texture2DArray;
     auto set_literal = [&](uint16_t temp, uint8_t mask, float value) -> NtStatus {
       Instr m;
@@ -1352,7 +1352,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       o.type = kOpImmediate, o.components = 2;
       for (float& f : o.imm) f = value;
       NtStatus r = to_src(o, &m.src[0]);
-      if (r != status::kSuccess) return r;
+      if (r != status::kSuccess) [[unlikely]] return r;
       m.src_count = 1;
       return emit(m);
     };
@@ -1414,19 +1414,19 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
   // other sampler a unit of that pair's own, the first no t# is declared at (the declarations come before the code), so that the units a pipeline has stay few. kNotSupported
   // when the units run out.
   auto sampler_number = [&](const Operand& sampler, uint32_t* number) -> NtStatus {
-    if (sampler.type != kOpSampler) return dxbc_refused(__LINE__);
+    if (sampler.type != kOpSampler) [[unlikely]] return dxbc_refused(__LINE__);
     if (v51) {
-      if (sampler.dims != 2 || sampler.index[0] >= 8 || sampler_register[sampler.index[0]] < 0 || sampler.index[1] != static_cast<uint32_t>(sampler_register[sampler.index[0]])) return dxbc_refused(__LINE__);
+      if (sampler.dims != 2 || sampler.index[0] >= 8 || sampler_register[sampler.index[0]] < 0 || sampler.index[1] != static_cast<uint32_t>(sampler_register[sampler.index[0]])) [[unlikely]] return dxbc_refused(__LINE__);
       *number = sampler.index[1];
     } else {
-      if (sampler.dims != 1) return dxbc_refused(__LINE__);
+      if (sampler.dims != 1) [[unlikely]] return dxbc_refused(__LINE__);
       *number = sampler.index[0];
     }
     return *number < graphics::kMaxTextureUnits ? status::kSuccess : status::kNotSupported;
   };
   uint32_t paired_textures = 0;   // (bit n: t<n>'s own unit has the sampler of its first lookup)
   auto pair_unit = [&](uint32_t texture, uint32_t sampler, uint32_t* unit) -> NtStatus {
-    if (texture >= graphics::kMaxTextureUnits || sampler >= graphics::kMaxTextureUnits) return dxbc_refused(__LINE__);
+    if (texture >= graphics::kMaxTextureUnits || sampler >= graphics::kMaxTextureUnits) [[unlikely]] return dxbc_refused(__LINE__);
     if (!(paired_textures >> texture & 1) && program->unit_texture_[texture] == texture) {
       paired_textures |= 1u << texture;
       program->unit_sampler_[texture] = static_cast<uint8_t>(sampler);
@@ -1522,37 +1522,37 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
 
   // --- the instructions
   while (!in.at_end()) {
-    if (feedback_unchecked) return dxbc_refused(__LINE__);   // (a status of an instruction that has none)
+    if (feedback_unchecked) [[unlikely]] return dxbc_refused(__LINE__);   // (a status of an instruction that has none)
     const uint32_t token = in.le32();
-    if (returned && (token & 0x7FF) != kDxbcTailEnd) return dxbc_refused(__LINE__);   // (code after a ret; the end of the copy of a return block it ends may follow)
+    if (returned && (token & 0x7FF) != kDxbcTailEnd) [[unlikely]] return dxbc_refused(__LINE__);   // (code after a ret; the end of the copy of a return block it ends may follow)
     uint32_t words = (token >> 24) & 0x7F;
     const uint32_t raw_opcode = token & 0x7FF;
     FeedbackForm form;
     const bool feedback = feedback_form(raw_opcode, &form);
     const uint32_t opcode = feedback ? form.base : raw_opcode;
-    if (!in.ok()) return status::kInvalidParameter;
+    if (!in.ok()) [[unlikely]] return status::kInvalidParameter;
     if (opcode == kCustomData4) {
       // The length is the next word. Class 3 is the immediate constant buffer (vec4s, indexed by icb[i]); the other classes (comments, debug information) matter to nothing here.
       const uint32_t data_class = token >> 11, total_words = in.le32();
-      if (!in.ok() || total_words < 2) return status::kInvalidParameter;
+      if (!in.ok() || total_words < 2) [[unlikely]] return status::kInvalidParameter;
       const uint32_t payload = total_words - 2;
       if (data_class == 3) {
-        if (payload % 4 || payload / 4 > kMaxImmediateBuffer || immediate_buffer_size != 0) return dxbc_refused(__LINE__);
+        if (payload % 4 || payload / 4 > kMaxImmediateBuffer || immediate_buffer_size != 0) [[unlikely]] return dxbc_refused(__LINE__);
         immediate_buffer_size = payload / 4;
         for (uint32_t i = 0; i < immediate_buffer_size; ++i) {
           float v[4];
           for (float& f : v) f = __builtin_bit_cast(float, in.le32());
-          if (!in.ok()) return status::kInvalidParameter;
-          if (!program->defs_.push_back({static_cast<uint16_t>(kImmediateBufferBase + i), {v[0], v[1], v[2], v[3]}})) return status::kNoMemory;
+          if (!in.ok()) [[unlikely]] return status::kInvalidParameter;
+          if (!program->defs_.push_back({static_cast<uint16_t>(kImmediateBufferBase + i), {v[0], v[1], v[2], v[3]}})) [[unlikely]] return status::kNoMemory;
         }
         continue;
       }
-      if (!in.skip(uint64_t{payload} * 4)) return status::kInvalidParameter;
+      if (!in.skip(uint64_t{payload} * 4)) [[unlikely]] return status::kInvalidParameter;
       continue;
     }
-    if (words < 1) return status::kInvalidParameter;
+    if (words < 1) [[unlikely]] return status::kInvalidParameter;
     ConstByteView body = in.take(uint64_t{words - 1} * 4);
-    if (!in.ok()) return status::kInvalidParameter;
+    if (!in.ok()) [[unlikely]] return status::kInvalidParameter;
     if (hull) {
       // (the marks of vOutputControlPointID in temporaries: what the instruction before did to them - this one reads them as they are)
       for (uint32_t k = 0; k < cp_id_pending_clear; ++k) {
@@ -1569,14 +1569,14 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
     int32_t sample_offset[3] = {0, 0, 0};
     for (uint32_t ext = token; (ext >> 31) != 0;) {
       ext = p.le32();
-      if (!p.ok()) return status::kInvalidParameter;
+      if (!p.ok()) [[unlikely]] return status::kInvalidParameter;
       if ((ext & 0x3F) == 1) {
         for (uint32_t k = 0; k < 3; ++k) {
           const int32_t value = static_cast<int32_t>((ext >> (9 + 4 * k)) & 0xF);
           sample_offset[k] = value >= 8 ? value - 16 : value;
         }
         const bool gather = opcode == 109 || opcode == 126, compare = opcode == 70 || opcode == 71;   // (and sample_c / sample_c_lz: a shadow map's taps)
-        if ((sample_offset[0] || sample_offset[1] || sample_offset[2]) && (!(gather || compare) || sample_offset[2])) return dxbc_refused(__LINE__);
+        if ((sample_offset[0] || sample_offset[1] || sample_offset[2]) && (!(gather || compare) || sample_offset[2])) [[unlikely]] return dxbc_refused(__LINE__);
       }
     }
     NtStatus s = status::kSuccess;
@@ -1596,23 +1596,23 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       if (form.clamp && (s = read_operand(q, &feedback_clamp)) != status::kSuccess) return s;
       // (what is left is padding the compiler writes after these instructions' operands: zeros)
       for (ByteReader pad(q.rest()); !pad.at_end();)
-        if (pad.le32() != 0 || !pad.ok()) return status::kInvalidParameter;
+        if (pad.le32() != 0 || !pad.ok()) [[unlikely]] return status::kInvalidParameter;
       const ConstByteView rest = p.rest();
-      if (!plain_operands.append(rest.first(after_dst)) || !plain_operands.append(rest.subview(after_status, after_operands - after_status))) return status::kNoMemory;
+      if (!plain_operands.append(rest.first(after_dst)) || !plain_operands.append(rest.subview(after_status, after_operands - after_status))) [[unlikely]] return status::kNoMemory;
       p = ByteReader(plain_operands.view());
-      if (feedback_status.type != kOpNull && (feedback_status.type != kOpTemp || feedback_status.components != 2)) return dxbc_refused(__LINE__);
+      if (feedback_status.type != kOpNull && (feedback_status.type != kOpTemp || feedback_status.components != 2)) [[unlikely]] return dxbc_refused(__LINE__);
       feedback_unchecked = true;
     }
     if (opcode == kDxbcTailBegin || opcode == kDxbcTailEnd) {
       // (a copy of a return block begins or ends)
       if (opcode == kDxbcTailEnd) {
-        if (!tail_block || !p.at_end()) return status::kInvalidParameter;
+        if (!tail_block || !p.at_end()) [[unlikely]] return status::kInvalidParameter;
         tail_block = 0;
         continue;
       }
       Operand block;
       if ((s = read_operand(p, &block)) != status::kSuccess) return s;
-      if (tail_block || !p.at_end() || block.type != kOpImmediate || block.components != 1 || __builtin_bit_cast(uint32_t, block.imm[0]) == ~0u) return status::kInvalidParameter;
+      if (tail_block || !p.at_end() || block.type != kOpImmediate || block.components != 1 || __builtin_bit_cast(uint32_t, block.imm[0]) == ~0u) [[unlikely]] return status::kInvalidParameter;
       tail_block = __builtin_bit_cast(uint32_t, block.imm[0]) + 1;
       tail_start = static_cast<uint32_t>(program->code_.count());
       continue;
@@ -1631,14 +1631,14 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       }
       w.src_count = sources;
       if ((s = read_operand(p, &site)) != status::kSuccess) return s;
-      if (!p.at_end() || site.type != kOpImmediate || site.components != 1 || w.dst.type != kTemp) return status::kInvalidParameter;
+      if (!p.at_end() || site.type != kOpImmediate || site.components != 1 || w.dst.type != kTemp) [[unlikely]] return status::kInvalidParameter;
       w.stride = __builtin_bit_cast(uint32_t, site.imm[0]);
       const uint8_t type = w.control & 0xF, operation = w.control >> 4;
       const bool typed = w.op == kWaveAllEqual || w.op == kWaveReadLaneAt || w.op == kWaveReadFirst || w.op == kWaveActive || w.op == kWavePrefix || w.op == kQuadReadLaneAt ||
                          w.op == kQuadReadAcross || w.op == kWaveMatch || w.op == kWaveMultiPrefix;
-      if (typed && type > kWaveU64) return status::kInvalidParameter;
-      if ((w.op == kWaveActive || w.op == kWavePrefix || w.op == kWaveMultiPrefix) && operation > kWaveXor) return status::kInvalidParameter;
-      if (w.op == kQuadReadAcross && (operation < 1 || operation > 3)) return status::kInvalidParameter;
+      if (typed && type > kWaveU64) [[unlikely]] return status::kInvalidParameter;
+      if ((w.op == kWaveActive || w.op == kWavePrefix || w.op == kWaveMultiPrefix) && operation > kWaveXor) [[unlikely]] return status::kInvalidParameter;
+      if (w.op == kQuadReadAcross && (operation < 1 || operation > 3)) [[unlikely]] return status::kInvalidParameter;
       const bool later = w.op == kWaveMatch || w.op == kWaveMultiPrefix || w.op == kWaveMultiPrefixCountBits || w.op == kQuadAny || w.op == kQuadAll;
       program->extra_features3_ |= later ? graphics::kFeature3WaveMatch | graphics::kFeature3WaveOps : graphics::kFeature3WaveOps;
       program->uses_wave_ = true;
@@ -1651,7 +1651,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         // check_access_fully_mapped dst, status: all ones when the status says every texel the lookup read was mapped (the status is 1 then, 0 if not)
         Operand d, a;
         if ((s = read_operand(p, &d)) != status::kSuccess || (s = read_operand(p, &a)) != status::kSuccess) return s;
-        if (!p.at_end()) return status::kInvalidParameter;
+        if (!p.at_end()) [[unlikely]] return status::kInvalidParameter;
         Instr m;
         m.op = kINe;
         if ((s = to_dst(d, &m.dst)) != status::kSuccess || (s = to_src(a, &m.src[0])) != status::kSuccess) return s;
@@ -1668,35 +1668,35 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         if (!v51) continue;
         Operand o;
         s = read_operand(p, &o);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         const uint32_t space = p.le32();
-        if (!p.ok() || o.type != kOpSampler || o.dims != 3) return status::kInvalidParameter;
-        if (o.index[0] >= 8 || o.index[1] != o.index[2] || o.index[1] >= graphics::kMaxTextureUnits || space != 0) return dxbc_refused(__LINE__);
+        if (!p.ok() || o.type != kOpSampler || o.dims != 3) [[unlikely]] return status::kInvalidParameter;
+        if (o.index[0] >= 8 || o.index[1] != o.index[2] || o.index[1] >= graphics::kMaxTextureUnits || space != 0) [[unlikely]] return dxbc_refused(__LINE__);
         sampler_register[o.index[0]] = static_cast<int32_t>(o.index[1]);
         continue;
       }
       case kDclTemps4: {
         const uint32_t n = p.le32();
-        if (!p.ok() || n > kMaxTemps) return dxbc_refused(__LINE__);
+        if (!p.ok() || n > kMaxTemps) [[unlikely]] return dxbc_refused(__LINE__);
         declared_temps = n;
         continue;
       }
       case kDclConstantBuffer4: {
         Operand o;
         s = read_operand(p, &o);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         if (v51) {
           // dcl_constant_buffer cb[ID][lower:upper], size, space
           const uint32_t size = p.le32(), space = p.le32();
           (void)size;
-          if (!p.ok() || o.type != kOpConstantBuffer || o.dims != 3) return status::kInvalidParameter;
-          if (o.index[0] >= 8 || o.index[1] != o.index[2] || o.index[1] >= kMaxConstantBuffers || space != 0 || size == 0 || size > kMaxConstantRegisters) return dxbc_refused(__LINE__);
+          if (!p.ok() || o.type != kOpConstantBuffer || o.dims != 3) [[unlikely]] return status::kInvalidParameter;
+          if (o.index[0] >= 8 || o.index[1] != o.index[2] || o.index[1] >= kMaxConstantBuffers || space != 0 || size == 0 || size > kMaxConstantRegisters) [[unlikely]] return dxbc_refused(__LINE__);
           cb_register[o.index[0]] = static_cast<int32_t>(o.index[1]);
           cb_size[o.index[1]] = size;
           continue;
         }
-        if (o.type != kOpConstantBuffer || o.dims != 2) return status::kInvalidParameter;
-        if (o.index[0] >= kMaxConstantBuffers || o.index[1] == 0 || o.index[1] > kMaxConstantRegisters) return dxbc_refused(__LINE__);
+        if (o.type != kOpConstantBuffer || o.dims != 2) [[unlikely]] return status::kInvalidParameter;
+        if (o.index[0] >= kMaxConstantBuffers || o.index[1] == 0 || o.index[1] > kMaxConstantRegisters) [[unlikely]] return dxbc_refused(__LINE__);
         cb_size[o.index[0]] = o.index[1];
         continue;
       }
@@ -1704,16 +1704,16 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         graphics::TextureKind kind = graphics::TextureKind::Texture2D;
         Operand o;
         s = read_operand(p, &o);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         if (((token >> 11) & 0x1F) == 1 && !v51) {
           // dcl_resource_buffer (return types) t#: a typed view of a buffer (Buffer<>), read with ld - a read-only storage image of the slots after the u# ones
           const uint32_t returns = p.le32();
-          if (!p.ok()) return status::kInvalidParameter;
-          if (o.type != kOpResource || o.dims != 1 || o.index[0] >= graphics::kMaxTexelBufferViews) return dxbc_refused(__LINE__);
+          if (!p.ok()) [[unlikely]] return status::kInvalidParameter;
+          if (o.type != kOpResource || o.dims != 1 || o.index[0] >= graphics::kMaxTexelBufferViews) [[unlikely]] return dxbc_refused(__LINE__);
           const uint32_t slot = graphics::kTexelBufferSlotBase + o.index[0];
-          if (program->image_mask_.test(slot)) return status::kInvalidParameter;
+          if (program->image_mask_.test(slot)) [[unlikely]] return status::kInvalidParameter;
           const uint32_t type = returns & 0xF;   // (D3D10_SB_RESOURCE_RETURN_TYPE of the first component: 1 unorm, 2 snorm, 5 float - floats; 3 sint; 4 uint)
-          if (type != 1 && type != 2 && type != 3 && type != 4 && type != 5) return dxbc_refused(__LINE__);
+          if (type != 1 && type != 2 && type != 3 && type != 4 && type != 5) [[unlikely]] return dxbc_refused(__LINE__);
           program->image_dim_[slot] = D3d9Program::ImageDim::Buffer;
           program->image_return_[slot] = type == 3 ? D3d9Program::ImageReturn::Sint : type == 4 ? D3d9Program::ImageReturn::Uint : D3d9Program::ImageReturn::Float;
           program->image_mask_.set(slot);
@@ -1724,8 +1724,8 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           // dcl_resource_texture2d t[ID][lower:upper], return type, space
           const uint32_t return_type = p.le32(), space = p.le32();
           (void)return_type;
-          if (!p.ok() || o.type != kOpResource || o.dims != 3) return status::kInvalidParameter;
-          if (!resource_kind((token >> 11) & 0x1F, &kind) || o.index[0] >= 8 || o.index[1] != o.index[2] || o.index[1] >= graphics::kMaxTextureUnits || space != 0) return dxbc_refused(__LINE__);
+          if (!p.ok() || o.type != kOpResource || o.dims != 3) [[unlikely]] return status::kInvalidParameter;
+          if (!resource_kind((token >> 11) & 0x1F, &kind) || o.index[0] >= 8 || o.index[1] != o.index[2] || o.index[1] >= graphics::kMaxTextureUnits || space != 0) [[unlikely]] return dxbc_refused(__LINE__);
           texture_register[o.index[0]] = static_cast<int32_t>(o.index[1]);
           if (((token >> 11) & 0x1F) == 2 || ((token >> 11) & 0x1F) == 7) one_d_units |= 1u << o.index[1];
           program->texture_unit_mask_ |= 1u << o.index[1];
@@ -1734,7 +1734,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           if (graphics::is_multisampled_kind(kind)) program->extra_features3_ |= multisample_features(kind);
           continue;
         }
-        if (o.type != kOpResource || o.dims != 1 || !resource_kind((token >> 11) & 0x1F, &kind) || o.index[0] >= graphics::kMaxTextureUnits) return dxbc_refused(__LINE__);   // two units
+        if (o.type != kOpResource || o.dims != 1 || !resource_kind((token >> 11) & 0x1F, &kind) || o.index[0] >= graphics::kMaxTextureUnits) [[unlikely]] return dxbc_refused(__LINE__);   // two units
         if (((token >> 11) & 0x1F) == 2 || ((token >> 11) & 0x1F) == 7) one_d_units |= 1u << o.index[0];
         program->texture_unit_mask_ |= 1u << o.index[0];
         program->texture_kind_[o.index[0]] = kind;
@@ -1745,20 +1745,20 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       case kDclInput4: case kDclInputPs4: case kDclOutput4: case kDclInputSiv4: case kDclInputPsSiv4: case kDclOutputSiv4: case kDclInputSgv4: case kDclInputPsSgv4: case kDclOutputSgv4: {
         Operand o;
         s = read_operand(p, &o);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         if (geometry && opcode == kDclInput4 && (o.type == kOpGsInstanceId || o.type == kOpInputPrimitiveId)) continue;   // (vGSInstanceID, vPrim)
         if (geometry && (opcode == kDclInput4 || opcode == kDclInputSiv4) && o.type == kOpInput) {
           // v[N][register] (and for the _siv form the system value after it): the signature says what the register is
           // (the vertex count is the input primitive's, which Microsoft's compiler may declare after the inputs: checked there, or here when it came first)
-          if (o.dims != 2 || o.index[0] == 0 || (geometry_input_declared && o.index[0] != geometry_vertices) || o.index[1] >= kRegisters || in_slot[o.index[1]] == kSlotNone) return dxbc_refused(__LINE__);
-          if (declared_input_vertices && declared_input_vertices != o.index[0]) return status::kInvalidParameter;
+          if (o.dims != 2 || o.index[0] == 0 || (geometry_input_declared && o.index[0] != geometry_vertices) || o.index[1] >= kRegisters || in_slot[o.index[1]] == kSlotNone) [[unlikely]] return dxbc_refused(__LINE__);
+          if (declared_input_vertices && declared_input_vertices != o.index[0]) [[unlikely]] return status::kInvalidParameter;
           declared_input_vertices = o.index[0];
           continue;
         }
-        if (patch_stage && (opcode == kDclInput4 || opcode == kDclInputSiv4)) {
+        if (patch_stage && (opcode == kDclInput4 || opcode == kDclInputSiv4)) [[unlikely]] {
           // control points (v[N][register] of a hull shader, vicp[N][register] of a domain shader), the control point being made, the domain location, the patch constants
           if (o.type == kOpInput || o.type == kOpInputControlPoint) {
-            if (o.dims != 2 || o.index[0] != input_points || o.index[1] >= kRegisters || in_slot[o.index[1]] == kSlotNone) return dxbc_refused(__LINE__);
+            if (o.dims != 2 || o.index[0] != input_points || o.index[1] >= kRegisters || in_slot[o.index[1]] == kSlotNone) [[unlikely]] return dxbc_refused(__LINE__);
             continue;
           }
           if (o.type == kOpOutputControlPointId || o.type == kOpDomainPoint || o.type == kOpInputPatchConstant || o.type == kOpForkInstanceId || o.type == kOpJoinInstanceId) continue;
@@ -1768,7 +1768,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           // a tessellation factor: the register of the patch constant outputs it is in (D3D_NAME 11..14 a quad's edges, 15 and 16 its inside, 17..19 a triangle's edges, 20 its inside, 21 an
           // isoline's detail, 22 its density)
           const uint32_t name = p.le32() & 0xFFFF;
-          if (!p.ok() || o.dims != 1 || o.index[0] >= graphics::kMaxPatchRegisters) return dxbc_refused(__LINE__);
+          if (!p.ok() || o.dims != 1 || o.index[0] >= graphics::kMaxPatchRegisters) [[unlikely]] return dxbc_refused(__LINE__);
           const int8_t reg = static_cast<int8_t>(o.index[0]);
           uint32_t factor_domain = 0;
           if (name >= 11 && name <= 14) program->outer_factor_reg_[name - 11] = reg, factor_domain = 3;
@@ -1778,7 +1778,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           else if (name == 21) program->outer_factor_reg_[1] = reg, factor_domain = 1;   // (the detail: the second factor)
           else if (name == 22) program->outer_factor_reg_[0] = reg, factor_domain = 1;   // (the density: the first)
           else return dxbc_refused(__LINE__);
-          if (factors_domain != 0 && factors_domain != factor_domain) return status::kInvalidParameter;
+          if (factors_domain != 0 && factors_domain != factor_domain) [[unlikely]] return status::kInvalidParameter;
           factors_domain = factor_domain;
           continue;
         }
@@ -1794,13 +1794,13 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           program->extra_features3_ |= graphics::kFeature3Coverage;
           continue;
         }
-        if ((o.type != kOpInput && o.type != kOpOutput) || o.dims != 1 || o.index[0] >= kRegisters) return dxbc_refused(__LINE__);   // (depth and the like)
+        if ((o.type != kOpInput && o.type != kOpOutput) || o.dims != 1 || o.index[0] >= kRegisters) [[unlikely]] return dxbc_refused(__LINE__);   // (depth and the like)
         // How a pixel shader's input is interpolated (D3D10_SB_INTERPOLATION_MODE in the declaration: 1 constant, 2 linear, 3 linear centroid, 4 linear noperspective, 5 linear
         // noperspective centroid, 6 linear sample, 7 linear noperspective sample; 0 is the _sgv / _siv forms' undefined): the varying's, or the position's location.
         uint8_t interpolation = 0;
         if (pixel && o.type == kOpInput && (opcode == kDclInputPs4 || opcode == kDclInputPsSiv4 || opcode == kDclInputPsSgv4)) {
           const uint32_t mode = (token >> 11) & 0xF;
-          if (mode > 7) return status::kInvalidParameter;
+          if (mode > 7) [[unlikely]] return status::kInvalidParameter;
           const graphics::InterpolationKind kind = mode == 1 ? graphics::kInterpolateFlat : mode == 4 || mode == 5 || mode == 7 ? graphics::kInterpolateNoPerspective : graphics::kInterpolatePerspective;
           const graphics::InterpolationLocation at = mode == 3 || mode == 5 ? graphics::kAtCentroid : mode == 6 || mode == 7 ? graphics::kAtSample : graphics::kAtCentre;
           interpolation = graphics::interpolation_word(kind, at);
@@ -1813,7 +1813,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         // An input that is a system value says which in its declaration (a name after the operand); the rest take their meaning from the signature.
         if (o.type == kOpInput && (opcode == kDclInputSgv4 || opcode == kDclInputSiv4 || opcode == kDclInputPsSgv4 || opcode == kDclInputPsSiv4)) {
           const uint32_t name = p.le32() & 0xFFFF;
-          if (!p.ok()) return status::kInvalidParameter;
+          if (!p.ok()) [[unlikely]] return status::kInvalidParameter;
           int sys = -1;
           if (!vertex && name == 1) {                              // SV_Position (at the centroid or the sample its interpolation mode says)
             sys = kSysPosition;
@@ -1829,25 +1829,25 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           else if (!vertex && name == 24) sys = kSysShadingRate, program->extra_features2_ |= graphics::kFeature2ShadingRate;   // SV_ShadingRate
           else if (vertex && name == 6) sys = kSysVertexId;        // SV_VertexID
           else if (vertex && name == 8) sys = kSysInstanceId;      // SV_InstanceID
-          if (sys < 0) return dxbc_refused(__LINE__);
+          if (sys < 0) [[unlikely]] return dxbc_refused(__LINE__);
           in_sys[o.index[0]] = static_cast<int8_t>(sys);
           continue;
         }
         if (o.type == kOpInput && vertex) {
-          if (o.index[0] >= graphics::kMaxVertexAttributes) return dxbc_refused(__LINE__);
+          if (o.index[0] >= graphics::kMaxVertexAttributes) [[unlikely]] return dxbc_refused(__LINE__);
           if (o.index[0] + 1 > program->attributes_used_) program->attributes_used_ = o.index[0] + 1;
         }
         continue;
       }
       case kDclIndexableTemp4: return dxbc_refused(__LINE__);
       case kHsDecls4:
-        if (!hull) return dxbc_refused(__LINE__);
+        if (!hull) [[unlikely]] return dxbc_refused(__LINE__);
         phase = 0;
         continue;
       case kHsControlPointPhase4: case kHsForkPhase4: case kHsJoinPhase4: {
-        if (!hull) return dxbc_refused(__LINE__);
+        if (!hull) [[unlikely]] return dxbc_refused(__LINE__);
         const int next = opcode == kHsControlPointPhase4 ? 1 : opcode == kHsForkPhase4 ? 2 : 3;
-        if (next <= phase) return dxbc_refused(__LINE__);   // (the phases come once each, in order)
+        if (next <= phase) [[unlikely]] return dxbc_refused(__LINE__);   // (the phases come once each, in order)
         if (next == 1) control_point_phase = true;
         phase = next;
         (next == 1 ? program->hs_cp_begin_ : next == 2 ? program->hs_fork_begin_ : program->hs_join_begin_) = program->code_.count();
@@ -1855,14 +1855,14 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       }
       case kDclInputControlPointCount4: case kDclOutputControlPointCount4: {
         const uint32_t n = (token >> 11) & 0x3F;
-        if (!patch_stage || n == 0 || n > graphics::kMaxPatchControlPoints || (opcode == kDclOutputControlPointCount4 && !hull)) return dxbc_refused(__LINE__);
+        if (!patch_stage || n == 0 || n > graphics::kMaxPatchControlPoints || (opcode == kDclOutputControlPointCount4 && !hull)) [[unlikely]] return dxbc_refused(__LINE__);
         (opcode == kDclInputControlPointCount4 ? input_points : output_points) = n;
         continue;
       }
       case kDclTessDomain4: {
         // (D3D11_SB_TESSELLATOR_DOMAIN: 1 isoline, 2 triangle, 3 quad)
         const uint32_t mode = (token >> 11) & 7;
-        if (!patch_stage || mode < 1 || mode > 3) return dxbc_refused(__LINE__);
+        if (!patch_stage || mode < 1 || mode > 3) [[unlikely]] return dxbc_refused(__LINE__);
         program->tess_domain_ = mode == 1 ? graphics::TessDomain::Isoline : mode == 2 ? graphics::TessDomain::Triangle : graphics::TessDomain::Quad;
         tess_domain_declared = true;
         continue;
@@ -1870,7 +1870,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       case kDclTessPartitioning4: {
         // (D3D11_SB_TESSELLATOR_PARTITIONING: 1 integer, 2 power of two, 3 fractional odd, 4 fractional even)
         const uint32_t mode = (token >> 11) & 7;
-        if (!hull || mode < 1 || mode > 4) return dxbc_refused(__LINE__);
+        if (!hull || mode < 1 || mode > 4) [[unlikely]] return dxbc_refused(__LINE__);
         program->tess_partitioning_ = mode == 1 ? graphics::TessPartitioning::Integer : mode == 2 ? graphics::TessPartitioning::Pow2 : mode == 3 ? graphics::TessPartitioning::FractionalOdd : graphics::TessPartitioning::FractionalEven;
         continue;
       }
@@ -1880,7 +1880,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         // devices have): the same triangles are clockwise in the one and counter-clockwise in the other. So triangle_cw is TriangleCcw: the order that leaves a patch facing the way
         // its control points do - a mesh is drawn with the same culling state as patches and as plain triangles.
         const uint32_t mode = (token >> 11) & 7;
-        if (!hull || mode < 1 || mode > 4) return dxbc_refused(__LINE__);
+        if (!hull || mode < 1 || mode > 4) [[unlikely]] return dxbc_refused(__LINE__);
         program->tess_output_ = mode == 1 ? graphics::TessOutput::Point : mode == 2 ? graphics::TessOutput::Line : mode == 3 ? graphics::TessOutput::TriangleCcw : graphics::TessOutput::TriangleCw;
         tess_output_declared = true;
         continue;
@@ -1889,23 +1889,23 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         p.le32();
         continue;
       case kDclHsForkInstances4: case kDclHsJoinInstances4:
-        if (!hull || p.le32() != 1 || !p.ok()) return dxbc_refused(__LINE__);   // (one instance of a phase)
+        if (!hull || p.le32() != 1 || !p.ok()) [[unlikely]] return dxbc_refused(__LINE__);   // (one instance of a phase)
         continue;
       case kDclInputPrimitive4: {
         // (D3D10_SB_PRIMITIVE: 1 point, 2 line, 3 triangle, 6 line with adjacency, 7 triangle with adjacency)
         const uint32_t primitive = (token >> 11) & 0x3F;
-        if (!geometry || !((primitive >= 1 && primitive <= 3) || primitive == 6 || primitive == 7)) return dxbc_refused(__LINE__);
+        if (!geometry || !((primitive >= 1 && primitive <= 3) || primitive == 6 || primitive == 7)) [[unlikely]] return dxbc_refused(__LINE__);
         program->geometry_input_ = primitive == 1 ? graphics::GeometryPrimitive::Point : primitive == 2 ? graphics::GeometryPrimitive::Line : primitive == 3 ? graphics::GeometryPrimitive::Triangle
                                    : primitive == 6 ? graphics::GeometryPrimitive::LineAdjacency : graphics::GeometryPrimitive::TriangleAdjacency;
         geometry_vertices = primitive == 6 ? 4 : primitive == 7 ? 6 : primitive;
-        if (declared_input_vertices && declared_input_vertices != geometry_vertices) return dxbc_refused(__LINE__);
+        if (declared_input_vertices && declared_input_vertices != geometry_vertices) [[unlikely]] return dxbc_refused(__LINE__);
         geometry_input_declared = true;
         continue;
       }
       case kDclOutputTopology4: {
         // (D3D10_SB_PRIMITIVE_TOPOLOGY: 1 point list, 3 line strip, 5 triangle strip)
         const uint32_t topology = (token >> 11) & 0x3F;
-        if (!geometry || (topology != 1 && topology != 3 && topology != 5)) return dxbc_refused(__LINE__);
+        if (!geometry || (topology != 1 && topology != 3 && topology != 5)) [[unlikely]] return dxbc_refused(__LINE__);
         program->geometry_output_ = topology == 1 ? graphics::GeometryTopology::PointList : topology == 3 ? graphics::GeometryTopology::LineStrip : graphics::GeometryTopology::TriangleStrip;
         geometry_output_declared = true;
         continue;
@@ -1913,28 +1913,28 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       case 143: {   // dcl_stream m#
         Operand o;
         s = read_operand(p, &o);
-        if (s != status::kSuccess) return s;
-        if (!geometry || o.type != 16 || o.dims != 1 || o.index[0] >= graphics::kMaxGeometryStreams || o.index[0] != streams_declared) return dxbc_refused(__LINE__);
+        if (s != status::kSuccess) [[unlikely]] return s;
+        if (!geometry || o.type != 16 || o.dims != 1 || o.index[0] >= graphics::kMaxGeometryStreams || o.index[0] != streams_declared) [[unlikely]] return dxbc_refused(__LINE__);
         ++streams_declared;
         continue;
       }
       case kDclGsInstanceCount4: {
         const uint32_t n = p.le32();
-        if (!geometry || !p.ok() || n == 0 || n > 32) return dxbc_refused(__LINE__);
+        if (!geometry || !p.ok() || n == 0 || n > 32) [[unlikely]] return dxbc_refused(__LINE__);
         program->geometry_instances_ = n;
         continue;
       }
       case kDclMaxOutputVertices4: {
         const uint32_t n = p.le32();
-        if (!geometry || !p.ok() || n == 0 || n > graphics::kMaxGeometryVertices) return dxbc_refused(__LINE__);
+        if (!geometry || !p.ok() || n == 0 || n > graphics::kMaxGeometryVertices) [[unlikely]] return dxbc_refused(__LINE__);
         program->geometry_max_vertices_ = n;
         continue;
       }
       case kDclThreadGroup4: {
-        if (!compute) return dxbc_refused(__LINE__);
+        if (!compute) [[unlikely]] return dxbc_refused(__LINE__);
         const uint32_t x = p.le32(), y = p.le32(), z = p.le32();
         if (!p.ok() || x == 0 || y == 0 || z == 0 || x > graphics::kMaxThreadsPerGroup || y > graphics::kMaxThreadsPerGroup || z > graphics::kMaxThreadsPerGroup ||
-            uint64_t{x} * y * z > graphics::kMaxThreadsPerGroup)
+            uint64_t{x} * y * z > graphics::kMaxThreadsPerGroup) [[unlikely]]
           return status::kInvalidParameter;
         program->thread_group_[0] = x, program->thread_group_[1] = y, program->thread_group_[2] = z;
         thread_group_declared = true;
@@ -1944,16 +1944,16 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         // dcl_tgsm_raw g#, bytes / dcl_tgsm_structured g#, stride, count: group-shared memory
         Operand o;
         s = read_operand(p, &o);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         const uint32_t first = p.le32(), second = opcode == kDclTgsmStructured4 ? p.le32() : 0;
-        if (!compute || !p.ok() || o.type != kOpTgsm || o.dims != 1 || o.index[0] >= graphics::kMaxSharedMemories || program->shared_bytes_[o.index[0]] != 0) return dxbc_refused(__LINE__);
+        if (!compute || !p.ok() || o.type != kOpTgsm || o.dims != 1 || o.index[0] >= graphics::kMaxSharedMemories || program->shared_bytes_[o.index[0]] != 0) [[unlikely]] return dxbc_refused(__LINE__);
         const uint32_t slot = graphics::kMaxStorageBuffers + o.index[0];
         uint64_t bytes = first;
         if (opcode == kDclTgsmStructured4) {
-          if (first == 0 || first > 2048 || first % 4 || second == 0) return dxbc_refused(__LINE__);
+          if (first == 0 || first > 2048 || first % 4 || second == 0) [[unlikely]] return dxbc_refused(__LINE__);
           bytes = uint64_t{first} * second;
         }
-        if (bytes == 0 || bytes % 4 || bytes > graphics::kMaxSharedBytes || program->shared_total_bytes() + bytes > graphics::kMaxSharedBytes) return dxbc_refused(__LINE__);
+        if (bytes == 0 || bytes % 4 || bytes > graphics::kMaxSharedBytes || program->shared_total_bytes() + bytes > graphics::kMaxSharedBytes) [[unlikely]] return dxbc_refused(__LINE__);
         program->shared_bytes_[o.index[0]] = static_cast<uint32_t>(bytes);
         program->uav_kind_[slot] = opcode == kDclTgsmRaw4 ? D3d9Program::BufferKind::Raw : D3d9Program::BufferKind::Structured;
         program->uav_stride_[slot] = opcode == kDclTgsmStructured4 ? first : 0;
@@ -1963,12 +1963,12 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         // dcl_uav_typed_buffer / texture1d / 1darray / 2d / 2darray / 3d (return types) u#: a storage image (a typed view of a buffer, or of a texture), in any stage
         Operand o;
         s = read_operand(p, &o);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         const uint32_t returns = p.le32();
-        if (!p.ok()) return status::kInvalidParameter;
-        if (o.type != kOpUav || o.dims != 1 || o.index[0] >= graphics::kMaxStorageImages) return dxbc_refused(__LINE__);
+        if (!p.ok()) [[unlikely]] return status::kInvalidParameter;
+        if (o.type != kOpUav || o.dims != 1 || o.index[0] >= graphics::kMaxStorageImages) [[unlikely]] return dxbc_refused(__LINE__);
         const uint32_t slot = o.index[0];
-        if (program->image_mask_.test(slot) || (slot < graphics::kMaxUavBuffers && program->uav_kind_[slot] != D3d9Program::BufferKind::None)) return status::kInvalidParameter;
+        if (program->image_mask_.test(slot) || (slot < graphics::kMaxUavBuffers && program->uav_kind_[slot] != D3d9Program::BufferKind::None)) [[unlikely]] return status::kInvalidParameter;
         D3d9Program::ImageDim dim;
         switch ((token >> 11) & 0x1F) {
           case 1: dim = D3d9Program::ImageDim::Buffer; break;
@@ -1989,7 +1989,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         // (D3D11_SB_RASTERIZER_ORDERED_ACCESS, bit 17: a rasterizer ordered view - a pixel shader's, on a device that orders them; bit 16, globally coherent, asks for what every
         // device's storage already is)
         if (token & kUavRasterizerOrdered) {
-          if (!pixel) return status::kInvalidParameter;
+          if (!pixel) [[unlikely]] return status::kInvalidParameter;
           program->extra_features3_ |= graphics::kFeature3RasterizerOrderedViews;
         }
         program->image_dim_[slot] = dim;
@@ -2007,14 +2007,14 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         const bool srv = opcode == kDclResourceRaw4 || opcode == kDclResourceStructured4, structured_decl = opcode == kDclUavStructured4 || opcode == kDclResourceStructured4;
         Operand o;
         s = read_operand(p, &o);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         const uint32_t stride = structured_decl ? p.le32() : 0;
-        if ((!compute && !srv && !pixel && !vertex && !geometry && !hull && !domain) || !p.ok() || o.type != (srv ? kOpResource : kOpUav) || o.dims != 1 || o.index[0] >= (srv ? graphics::kMaxSrvBuffers : graphics::kMaxUavBuffers)) return dxbc_refused(__LINE__);
+        if ((!compute && !srv && !pixel && !vertex && !geometry && !hull && !domain) || !p.ok() || o.type != (srv ? kOpResource : kOpUav) || o.dims != 1 || o.index[0] >= (srv ? graphics::kMaxSrvBuffers : graphics::kMaxUavBuffers)) [[unlikely]] return dxbc_refused(__LINE__);
         const uint32_t slot = srv ? graphics::kMaxUavBuffers + o.index[0] : o.index[0];
-        if (program->uav_kind_[slot] != D3d9Program::BufferKind::None || (!srv && program->image_mask_.test(slot))) return dxbc_refused(__LINE__);
-        if (structured_decl && (stride == 0 || stride > 2048 || stride % 4)) return dxbc_refused(__LINE__);
+        if (program->uav_kind_[slot] != D3d9Program::BufferKind::None || (!srv && program->image_mask_.test(slot))) [[unlikely]] return dxbc_refused(__LINE__);
+        if (structured_decl && (stride == 0 || stride > 2048 || stride % 4)) [[unlikely]] return dxbc_refused(__LINE__);
         if (!srv && (token & kUavRasterizerOrdered)) {   // (a rasterizer ordered buffer: RasterizerOrderedBuffer / ByteAddressBuffer / StructuredBuffer)
-          if (!pixel) return status::kInvalidParameter;
+          if (!pixel) [[unlikely]] return status::kInvalidParameter;
           program->extra_features3_ |= graphics::kFeature3RasterizerOrderedViews;
         }
         program->uav_kind_[slot] = structured_decl ? D3d9Program::BufferKind::Structured : D3d9Program::BufferKind::Raw;
@@ -2043,7 +2043,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       if (hull && (open_ifs.count() || loops.count())) {
         // (a return in the middle of a phase - a patch constant function that gives up on a patch with factors of 0 -: it ends the run of that phase, not the
         // phase's code, which goes on to the return that is not inside anything)
-        if (phase < 1 || phase > 3) return status::kInvalidParameter;
+        if (phase < 1 || phase > 3) [[unlikely]] return status::kInvalidParameter;
         Instr early;
         early.op = kRetEarly;
         if ((s = emit(early)) != status::kSuccess) return s;
@@ -2062,7 +2062,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         Instr early;
         early.op = kRetEarly;
         s = emit(early);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         continue;
       }
       returned = true;
@@ -2071,22 +2071,22 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
     if (opcode == kIf4 || opcode == kDiscard4) {
       Operand c;
       s = read_operand(p, &c);
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
       const bool nonzero = ((token >> 18) & 1) != 0;
-      if (opcode == kDiscard4 && vertex) return dxbc_refused(__LINE__);
+      if (opcode == kDiscard4 && vertex) [[unlikely]] return dxbc_refused(__LINE__);
       ins.op = opcode == kIf4 ? (nonzero ? kIfNz : kIfZ) : (nonzero ? kDiscardNz : kDiscardZ);
       s = to_src(c, &ins.src[0]);
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
       ins.src_count = 1;
     } else if (!compute && opcode == kSync4) {
       // sync_uglobal in a shader of a draw (the only sync it may have): what it wrote is in memory before what follows - one invocation runs at a time here, a GPU's is a memory barrier
-      if (((token >> 11) & 0xF) != 8) return dxbc_refused(__LINE__);
+      if (((token >> 11) & 0xF) != 8) [[unlikely]] return dxbc_refused(__LINE__);
       ins.op = kNop;
     } else if (opcode == 178 || opcode == 179) {
       // imm_atomic_alloc / imm_atomic_consume dst, u#: the hidden counter of a structured unordered access view (an append, consume or counter view)
       Operand d, uav;
       if ((s = read_operand(p, &d)) != status::kSuccess || (s = read_operand(p, &uav)) != status::kSuccess) return s;
-      if (uav.type != kOpUav || uav.dims != 1 || uav.index[0] >= graphics::kMaxUavBuffers || program->uav_kind_[uav.index[0]] != D3d9Program::BufferKind::Structured) return dxbc_refused(__LINE__);
+      if (uav.type != kOpUav || uav.dims != 1 || uav.index[0] >= graphics::kMaxUavBuffers || program->uav_kind_[uav.index[0]] != D3d9Program::BufferKind::Structured) [[unlikely]] return dxbc_refused(__LINE__);
       const uint32_t slot = graphics::kCounterSlotBase + uav.index[0];
       program->uav_kind_[slot] = D3d9Program::BufferKind::Raw;   // (the counter's word: a buffer the draw or dispatch must bind)
       ins.op = kBufCounter;
@@ -2102,10 +2102,10 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       // bufinfo dst, t# / u#: the size of a buffer view - in elements for a typed one, structures for a structured one, bytes for a raw one
       Operand d, resource;
       if ((s = read_operand(p, &d)) != status::kSuccess || (s = read_operand(p, &resource)) != status::kSuccess) return s;
-      if ((resource.type != kOpUav && resource.type != kOpResource) || resource.dims != 1) return dxbc_refused(__LINE__);
+      if ((resource.type != kOpUav && resource.type != kOpResource) || resource.dims != 1) [[unlikely]] return dxbc_refused(__LINE__);
       const bool view = resource.type == kOpResource;
       const uint32_t n = resource.index[0];
-      if (n >= (view ? graphics::kMaxSrvBuffers : graphics::kMaxUavBuffers)) return dxbc_refused(__LINE__);
+      if (n >= (view ? graphics::kMaxSrvBuffers : graphics::kMaxUavBuffers)) [[unlikely]] return dxbc_refused(__LINE__);
       const uint32_t image_slot = view ? graphics::kTexelBufferSlotBase + n : n, storage_slot = view ? graphics::kMaxUavBuffers + n : n;
       if (image_slot < graphics::kMaxImageSlots && program->image_mask_.test(image_slot) && program->image_dim_[image_slot] == D3d9Program::ImageDim::Buffer) {
         ins.control = 1;
@@ -2135,13 +2135,13 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       // emit_stream / cut_stream / emitthencut_stream m#
       Operand m;
       s = read_operand(p, &m);
-      if (s != status::kSuccess) return s;
-      if (m.type != 16 || m.dims != 1 || m.index[0] >= graphics::kMaxGeometryStreams) return dxbc_refused(__LINE__);
+      if (s != status::kSuccess) [[unlikely]] return s;
+      if (m.type != 16 || m.dims != 1 || m.index[0] >= graphics::kMaxGeometryStreams) [[unlikely]] return dxbc_refused(__LINE__);
       ins.control = static_cast<uint8_t>(m.index[0]);
       ins.op = opcode == 118 ? kGsCut : kGsEmit;
       if (opcode == 119) {
         s = emit(ins);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         ins.op = kGsCut;
       }
     } else if (opcode == kLoop4 || opcode == kEndloop4 || opcode == kBreak4 || opcode == kContinue4) {
@@ -2149,11 +2149,11 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
     } else if (opcode == kBreakc4 || opcode == kContinuec4) {
       Operand c;
       s = read_operand(p, &c);
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
       const bool nonzero = ((token >> 18) & 1) != 0;
       ins.op = opcode == kBreakc4 ? (nonzero ? kBreakNz : kBreakZ) : (nonzero ? kContinueNz : kContinueZ);
       s = to_src(c, &ins.src[0]);
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
       ins.src_count = 1;
     } else if (opcode == kElse4 || opcode == kEndif4) {
       ins.op = opcode == kElse4 ? kElse : kEndIf;
@@ -2163,7 +2163,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       if ((s = read_operand(p, &sine)) != status::kSuccess || (s = read_operand(p, &cosine)) != status::kSuccess || (s = read_operand(p, &a)) != status::kSuccess) return s;
       Instr::Src source;
       s = to_src(a, &source);
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
       for (int k = 0; k < 2; ++k) {
         const Operand& d = k == 0 ? sine : cosine;
         if (d.type == kOpNull) continue;
@@ -2172,12 +2172,12 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         one_ins.src[0] = source;
         one_ins.src_count = 1;
         s = to_dst(d, &one_ins.dst);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         one_ins.dst.saturate = ((token >> 13) & 1) != 0;
         s = emit(one_ins);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
       }
-      if (!p.at_end()) return status::kInvalidParameter;
+      if (!p.at_end()) [[unlikely]] return status::kInvalidParameter;
       continue;
     } else if (opcode == 38 || opcode == 81 || opcode == 78) {
       // imul / umul (high, low, a, b) and udiv (quotient, remainder, a, b): two destinations, either may be null; the high word of a product is not taken.
@@ -2196,20 +2196,20 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         one_ins.src[0] = source_a, one_ins.src[1] = source_b;
         one_ins.src_count = 2;
         s = to_dst(d, &one_ins.dst);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         s = emit(one_ins);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
       }
-      if (!p.at_end()) return status::kInvalidParameter;
+      if (!p.at_end()) [[unlikely]] return status::kInvalidParameter;
       continue;
     } else if (opcode == 203 || opcode == 204 || opcode == 205) {
       // eval_snapped (dst, input, offset), eval_sample_index (dst, input, sample), eval_centroid (dst, input): a pixel shader's input taken at another point of the pixel (Shader
       // Model 5's EvaluateAttributeSnapped / AtSample / AtCentroid). The input is a v# register of an interpolated varying.
-      if (!pixel || major < 5) return dxbc_refused(__LINE__);
+      if (!pixel || major < 5) [[unlikely]] return dxbc_refused(__LINE__);
       Operand d, input, where;
       if ((s = read_operand(p, &d)) != status::kSuccess || (s = read_operand(p, &input)) != status::kSuccess) return s;
       if (opcode != 205 && (s = read_operand(p, &where)) != status::kSuccess) return s;
-      if (input.type != kOpInput || input.dims != 1 || input.index[0] >= kRegisters || in_slot[input.index[0]] < 0 || in_sys[input.index[0]] >= 0) return dxbc_refused(__LINE__);
+      if (input.type != kOpInput || input.dims != 1 || input.index[0] >= kRegisters || in_slot[input.index[0]] < 0 || in_sys[input.index[0]] >= 0) [[unlikely]] return dxbc_refused(__LINE__);
       ins.op = opcode == 203 ? kEvalSnapped : opcode == 204 ? kEvalSample : kEvalCentroid;
       if ((s = to_dst(d, &ins.dst)) != status::kSuccess || (s = to_src(input, &ins.src[0])) != status::kSuccess) return s;
       ins.src_count = 1;
@@ -2219,7 +2219,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       }
       program->uses_system_values_ = true;
       program->extra_features3_ |= graphics::kFeature3EvaluateAttributes;
-      if (!p.at_end()) return status::kInvalidParameter;
+      if (!p.at_end()) [[unlikely]] return status::kInvalidParameter;
       if ((s = emit(ins)) != status::kSuccess) return s;
       continue;
     } else if (opcode == 45 || opcode == 46 || opcode == 72 || opcode == 61 || opcode == 111 || opcode == 110) {
@@ -2233,12 +2233,12 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       if (opcode == 110) {   // (samplepos: the sample after the resource, and then a word of padding the compiler writes: zero)
         if ((s = read_operand(p, &address)) != status::kSuccess) return s;
         while (!p.at_end())
-          if (p.le32() != 0 || !p.ok()) return status::kInvalidParameter;
+          if (p.le32() != 0 || !p.ok()) [[unlikely]] return status::kInvalidParameter;
       }
-      if ((opcode == 110 || opcode == 111) && !major_at_least_41) return status::kInvalidParameter;   // (Shader Model 4.1 instructions)
+      if ((opcode == 110 || opcode == 111) && !major_at_least_41) [[unlikely]] return status::kInvalidParameter;   // (Shader Model 4.1 instructions)
       if ((opcode == 110 || opcode == 111) && resource.type == kOpRasterizer) {
         // Of the rasterizer: the pass's sample count, or the position of one of its samples (Direct3D's GetRenderTargetSampleCount / GetRenderTargetSamplePosition), in a pixel shader
-        if (!pixel || resource.dims != 0) return dxbc_refused(__LINE__);
+        if (!pixel || resource.dims != 0) [[unlikely]] return dxbc_refused(__LINE__);
         ins.op = opcode == 111 ? kTexSamples : kSamplePos;
         ins.control = 1;
         ins.vector = opcode == 111 && ((token >> 11) & 1) != 0;   // (sampleinfo_uint)
@@ -2253,7 +2253,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         program->uses_system_values_ = true;
         program->reads_rasterizer_ = true;
         program->extra_features3_ |= graphics::kFeature3SampleShading;
-        if (!p.at_end()) return status::kInvalidParameter;
+        if (!p.at_end()) [[unlikely]] return status::kInvalidParameter;
         if ((s = emit(ins)) != status::kSuccess) return s;
         continue;
       }
@@ -2262,10 +2262,10 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       if (opcode == 61 && resource.type == kOpUav) {
         // resinfo of a storage image: its size (the level operand names the view's one level)
         if (v51 || resource.dims != 1 || resource.index[0] >= graphics::kMaxStorageImages || !program->image_mask_.test(resource.index[0]) ||
-            program->image_dim_[resource.index[0]] == D3d9Program::ImageDim::Buffer)
+            program->image_dim_[resource.index[0]] == D3d9Program::ImageDim::Buffer) [[unlikely]]
           return dxbc_refused(__LINE__);   // (a buffer's size is bufinfo's)
         const uint32_t mode = (token >> 11) & 3;
-        if (mode > 2) return dxbc_refused(__LINE__);
+        if (mode > 2) [[unlikely]] return dxbc_refused(__LINE__);
         ins.op = kImgSize;
         ins.control = static_cast<uint8_t>(mode);
         ins.uav = static_cast<uint16_t>(resource.index[0]);
@@ -2273,7 +2273,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         ins.src_count = 1;
         if (resource.components == 2)
           for (uint32_t k = 0; k < 4; ++k) ins.tex_swizzle[k] = resource.swizzle[k];
-        if (!p.at_end()) return status::kInvalidParameter;
+        if (!p.at_end()) [[unlikely]] return status::kInvalidParameter;
         if ((s = emit(ins)) != status::kSuccess) return s;
         continue;
       }
@@ -2286,26 +2286,26 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         ins.src_count = 1;
         if (resource.components == 2)
           for (uint32_t k = 0; k < 4; ++k) ins.tex_swizzle[k] = resource.swizzle[k];
-        if (!p.at_end()) return status::kInvalidParameter;
+        if (!p.at_end()) [[unlikely]] return status::kInvalidParameter;
         if ((s = emit(ins)) != status::kSuccess) return s;
         continue;
       }
       uint32_t unit = resource.index[0];
       if (v51) {
-        if (resource.type != kOpResource || resource.dims != 2 || resource.index[0] >= 8 || texture_register[resource.index[0]] < 0 || resource.index[1] != static_cast<uint32_t>(texture_register[resource.index[0]]))
+        if (resource.type != kOpResource || resource.dims != 2 || resource.index[0] >= 8 || texture_register[resource.index[0]] < 0 || resource.index[1] != static_cast<uint32_t>(texture_register[resource.index[0]])) [[unlikely]]
           return dxbc_refused(__LINE__);
         unit = resource.index[1];
-      } else if (resource.type != kOpResource || resource.dims != 1) {
+      } else if (resource.type != kOpResource || resource.dims != 1) [[unlikely]] {
         return dxbc_refused(__LINE__);
       }
-      if (resource.type != kOpResource || unit >= graphics::kMaxTextureUnits || (opcode == 72 && sampler.type != kOpSampler)) return dxbc_refused(__LINE__);
+      if (resource.type != kOpResource || unit >= graphics::kMaxTextureUnits || (opcode == 72 && sampler.type != kOpSampler)) [[unlikely]] return dxbc_refused(__LINE__);
       if (opcode == 72) {   // (sample_l: the unit of the texture and sampler pair)
         uint32_t sampler_reg = 0;
         if ((s = sampler_number(sampler, &sampler_reg)) != status::kSuccess || (s = pair_unit(unit, sampler_reg, &unit)) != status::kSuccess) return s;
       }
-      if (opcode == 45 && (program->texture_kind_[unit] == graphics::TextureKind::TextureCube || program->texture_kind_[unit] == graphics::TextureKind::TextureCubeArray)) return dxbc_refused(__LINE__);   // (a cube has no Load)
+      if (opcode == 45 && (program->texture_kind_[unit] == graphics::TextureKind::TextureCube || program->texture_kind_[unit] == graphics::TextureKind::TextureCubeArray)) [[unlikely]] return dxbc_refused(__LINE__);   // (a cube has no Load)
       const bool multisampled = graphics::is_multisampled_kind(program->texture_kind_[unit]);
-      if ((opcode == 46 || opcode == 111 || opcode == 110) != multisampled && (opcode == 46 || opcode == 111 || opcode == 110 || opcode == 45 || opcode == 72)) return dxbc_refused(__LINE__);   // (ld_ms, sampleinfo and samplepos go with a multisampled texture, and ld and sample_l do not)
+      if ((opcode == 46 || opcode == 111 || opcode == 110) != multisampled && (opcode == 46 || opcode == 111 || opcode == 110 || opcode == 45 || opcode == 72)) [[unlikely]] return dxbc_refused(__LINE__);   // (ld_ms, sampleinfo and samplepos go with a multisampled texture, and ld and sample_l do not)
       ins.op = opcode == 45 ? kTexFetch : opcode == 46 ? kTexFetchMs : opcode == 111 ? kTexSamples : opcode == 110 ? kSamplePos : opcode == 72 ? kTexLod : kTexSize;
       if (opcode == 111 || opcode == 110) {
         // sampleinfo: the sample count of the texture bound (an unsigned result when the instruction says so; `stride` the count it was declared with, 0 when it declared none);
@@ -2314,7 +2314,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         ins.stride = program->texture_samples_[unit];
         ins.vector = opcode == 111 && ((token >> 11) & 1) != 0;
         s = to_dst(d, &ins.dst);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         ins.src_count = 0;
         if (opcode == 110) {
           if ((s = to_src(address, &ins.src[0])) != status::kSuccess) return s;
@@ -2327,25 +2327,25 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           for (uint32_t k = 0; k < 4; ++k) ins.tex_swizzle[k] = resource.swizzle[k];
         program->uses_textures_ = true;
         program->uses_texel_access_ = true;
-        if (!p.at_end()) return status::kInvalidParameter;
+        if (!p.at_end()) [[unlikely]] return status::kInvalidParameter;
         s = emit(ins);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         continue;
       }
       if (opcode == 61) {
         const uint32_t mode = (token >> 11) & 3;
-        if (mode > 2) return dxbc_refused(__LINE__);
+        if (mode > 2) [[unlikely]] return dxbc_refused(__LINE__);
         ins.control = static_cast<uint8_t>(mode);
       }
       s = to_dst(d, &ins.dst);
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
       s = to_src(address, &ins.src[0]);
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
       ins.src[1].type = kSampler, ins.src[1].number = static_cast<uint16_t>(unit);
       ins.src_count = 2;
       if (opcode == 72 || opcode == 46) {
         s = to_src(lod, &ins.src[2]);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         ins.src_count = 3;
       }
       if (resource.components == 2)
@@ -2367,7 +2367,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         if (exchange && (s = read_operand(p, &compare)) != status::kSuccess) return s;
         if ((s = read_operand(p, &value)) != status::kSuccess) return s;
       }
-      if (uav.type != kOpUav || uav.dims != 1 || uav.index[0] >= graphics::kMaxStorageImages || !program->image_mask_.test(uav.index[0])) return dxbc_refused(__LINE__);
+      if (uav.type != kOpUav || uav.dims != 1 || uav.index[0] >= graphics::kMaxStorageImages || !program->image_mask_.test(uav.index[0])) [[unlikely]] return dxbc_refused(__LINE__);
       ins.uav = static_cast<uint16_t>(uav.index[0]);
       if (load) {
         ins.op = kImgLoad;
@@ -2412,21 +2412,21 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       }
       const bool group_shared = uav.type == kOpTgsm;
       const bool read_only_view = uav.type == kOpResource && load;   // (t#: a load only)
-      if (!compute && !pixel && !vertex && !geometry && !hull && !domain && !read_only_view) return dxbc_refused(__LINE__);
-      if (!compute && uav.type == kOpTgsm) return dxbc_refused(__LINE__);       // (group-shared memory is a compute shader's)
-      if ((uav.type != kOpUav && !group_shared && !read_only_view) || uav.dims != 1 || uav.index[0] >= (group_shared ? graphics::kMaxSharedMemories : read_only_view ? graphics::kMaxSrvBuffers : graphics::kMaxUavBuffers))
+      if (!compute && !pixel && !vertex && !geometry && !hull && !domain && !read_only_view) [[unlikely]] return dxbc_refused(__LINE__);
+      if (!compute && uav.type == kOpTgsm) [[unlikely]] return dxbc_refused(__LINE__);       // (group-shared memory is a compute shader's)
+      if ((uav.type != kOpUav && !group_shared && !read_only_view) || uav.dims != 1 || uav.index[0] >= (group_shared ? graphics::kMaxSharedMemories : read_only_view ? graphics::kMaxSrvBuffers : graphics::kMaxUavBuffers)) [[unlikely]]
         return dxbc_refused(__LINE__);
       const uint32_t slot = group_shared ? graphics::kMaxStorageBuffers + uav.index[0] : read_only_view ? graphics::kMaxUavBuffers + uav.index[0] : uav.index[0];
       const D3d9Program::BufferKind kind = program->uav_kind_[slot];
-      if (kind == D3d9Program::BufferKind::None || ((load || store) && structured != (kind == D3d9Program::BufferKind::Structured))) return dxbc_refused(__LINE__);   // (an atomic works on either kind)
+      if (kind == D3d9Program::BufferKind::None || ((load || store) && structured != (kind == D3d9Program::BufferKind::Structured))) [[unlikely]] return dxbc_refused(__LINE__);   // (an atomic works on either kind)
       ins.uav = static_cast<uint16_t>(slot);
       ins.stride = program->uav_stride_[slot];
       if (load) {
         ins.op = kBufLoad;
         s = to_dst(d, &ins.dst);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         s = to_src(address, &ins.src[0]);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         if (structured && (s = to_src(offset, &ins.src[1])) != status::kSuccess) return s;
         ins.src_count = structured ? 2 : 1;
         for (uint32_t k = 0; k < 4; ++k) ins.tex_swizzle[k] = uav.swizzle[k];
@@ -2434,7 +2434,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         ins.op = kBufStore;
         ins.dst.mask = uav.mask;
         s = to_src(address, &ins.src[0]);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         if (structured && (s = to_src(offset, &ins.src[1])) != status::kSuccess) return s;
         if ((s = to_src(value, &ins.src[2])) != status::kSuccess) return s;
         ins.src_count = 3;
@@ -2447,14 +2447,14 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         ins.op = immediate ? kBufImmAtomic : kBufAtomic;
         if (immediate && (s = to_dst(d, &ins.dst)) != status::kSuccess) return s;
         s = to_src(address, &ins.src[0]);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         if ((s = to_src(value, &ins.src[1])) != status::kSuccess) return s;
         if (exchange && (s = to_src(compare, &ins.src[2])) != status::kSuccess) return s;
         ins.src_count = exchange ? 3 : 2;
       }
     } else if (opcode == kSample4 || opcode == 109 || opcode == 73 || opcode == 74 || opcode == 108 || opcode == 70 || opcode == 71 || opcode == 126 || opcode == 127 || opcode == 128) {   // (sample, gather4 and its variants, sample_d, sample_b, lod, sample_c, sample_c_lz)
       // (a vertex or compute shader has no derivatives: the lookups that take the level from them are refused there; gather4, sample_d and sample_c_lz are fine)
-      if ((vertex || compute) && (opcode == kSample4 || opcode == 74 || opcode == 108 || opcode == 70)) return dxbc_refused(__LINE__);
+      if ((vertex || compute) && (opcode == kSample4 || opcode == 74 || opcode == 108 || opcode == 70)) [[unlikely]] return dxbc_refused(__LINE__);
       Operand d, coordinate, resource, sampler, gather_offset;
       const bool gather_op = opcode == 109 || opcode == 126 || opcode == 127 || opcode == 128;
       if ((s = read_operand(p, &d)) != status::kSuccess || (s = read_operand(p, &coordinate)) != status::kSuccess) return s;
@@ -2464,44 +2464,44 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       if (v51) {
         // t[range][index]: the range's register, indexed from it
         if (resource.type != kOpResource || resource.dims != 2 || resource.index[0] >= 8 || texture_register[resource.index[0]] < 0 ||
-            resource.index[1] != static_cast<uint32_t>(texture_register[resource.index[0]]))
+            resource.index[1] != static_cast<uint32_t>(texture_register[resource.index[0]])) [[unlikely]]
           return dxbc_refused(__LINE__);
         unit = resource.index[1];
-      } else if (resource.type != kOpResource || resource.dims != 1) {
+      } else if (resource.type != kOpResource || resource.dims != 1) [[unlikely]] {
         return dxbc_refused(__LINE__);
       }
-      if (resource.type != kOpResource || unit >= graphics::kMaxTextureUnits || sampler.type != kOpSampler) return dxbc_refused(__LINE__);
+      if (resource.type != kOpResource || unit >= graphics::kMaxTextureUnits || sampler.type != kOpSampler) [[unlikely]] return dxbc_refused(__LINE__);
       {
         // (the unit of the texture and sampler pair: a texture sampled with two samplers is read through two units)
         uint32_t sampler_reg = 0;
         if ((s = sampler_number(sampler, &sampler_reg)) != status::kSuccess || (s = pair_unit(unit, sampler_reg, &unit)) != status::kSuccess) return s;
       }
       Operand extra[2];
-      if (opcode == 108 && program->texture_kind_[unit] != graphics::TextureKind::Texture2D) return dxbc_refused(__LINE__);
+      if (opcode == 108 && program->texture_kind_[unit] != graphics::TextureKind::Texture2D) [[unlikely]] return dxbc_refused(__LINE__);
       // (sample_c / sample_c_lz: of a 2D texture, an array of them (a one-dimensional texture or array is one of those) or a cube; with an offset in texels on all but a cube)
       if ((opcode == 70 || opcode == 71) && program->texture_kind_[unit] != graphics::TextureKind::Texture2D && program->texture_kind_[unit] != graphics::TextureKind::Texture2DArray &&
-          program->texture_kind_[unit] != graphics::TextureKind::TextureCube)
+          program->texture_kind_[unit] != graphics::TextureKind::TextureCube) [[unlikely]]
         return dxbc_refused(__LINE__);
-      if ((opcode == 70 || opcode == 71) && (sample_offset[0] || sample_offset[1]) && program->texture_kind_[unit] == graphics::TextureKind::TextureCube) return dxbc_refused(__LINE__);
+      if ((opcode == 70 || opcode == 71) && (sample_offset[0] || sample_offset[1]) && program->texture_kind_[unit] == graphics::TextureKind::TextureCube) [[unlikely]] return dxbc_refused(__LINE__);
       if (opcode == 70 || opcode == 71 || opcode == 126 || opcode == 128) {   // sample_c, gather4_c: the reference value
         if ((s = read_operand(p, &extra[0])) != status::kSuccess) return s;
       }
       if (opcode == 73 || opcode == 74) {   // sample_d: the two gradients, sample_b: the bias (2D textures only)
         for (uint32_t k = 0; k < (opcode == 73 ? 2u : 1u); ++k)
           if ((s = read_operand(p, &extra[k])) != status::kSuccess) return s;
-        if (program->texture_kind_[unit] != graphics::TextureKind::Texture2D) return dxbc_refused(__LINE__);
+        if (program->texture_kind_[unit] != graphics::TextureKind::Texture2D) [[unlikely]] return dxbc_refused(__LINE__);
       }
       ins.op = gather_op ? kTexGather : opcode == 73 ? kTexGrad : opcode == 74 ? kTexBias : opcode == 108 ? kTexQueryLod : (opcode == 70 || opcode == 71) ? kTexCompare : kTexLd;
       s = to_dst(d, &ins.dst);
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
       s = to_src(coordinate, &ins.src[0]);
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
       ins.src[1].type = kSampler, ins.src[1].number = static_cast<uint16_t>(unit);
       ins.src_count = 2;
       if (opcode == 73 || opcode == 74) {
         for (uint32_t k = 0; k < (opcode == 73 ? 2u : 1u); ++k) {
           s = to_src(extra[k], &ins.src[2 + k]);
-          if (s != status::kSuccess) return s;
+          if (s != status::kSuccess) [[unlikely]] return s;
         }
         ins.src_count = opcode == 73 ? 4 : 3;
         if (resource.components == 2)
@@ -2509,7 +2509,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         if (opcode == 74) program->uses_system_values_ = true;   // (the bias goes with the implicit derivatives: needs the quad)
       } else if (opcode == 70 || opcode == 71) {
         s = to_src(extra[0], &ins.src[2]);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         ins.src_count = 3;
         ins.control = opcode == 71 ? 1 : 0;   // (sample_c_lz: level zero)
         ins.texel_offset[0] = static_cast<int8_t>(sample_offset[0]), ins.texel_offset[1] = static_cast<int8_t>(sample_offset[1]);
@@ -2529,19 +2529,19 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         const graphics::TextureKind kind = program->texture_kind_[unit];
         const bool compare = opcode == 126 || opcode == 128, programmable = opcode == 127 || opcode == 128, offset_static = sample_offset[0] || sample_offset[1];
         const bool cube_kind = kind == graphics::TextureKind::TextureCube || kind == graphics::TextureKind::TextureCubeArray;
-        if ((kind != graphics::TextureKind::Texture2D && kind != graphics::TextureKind::Texture2DArray && !cube_kind) || resource.components != 2) return dxbc_refused(__LINE__);
-        if ((programmable || offset_static) && cube_kind) return dxbc_refused(__LINE__);
+        if ((kind != graphics::TextureKind::Texture2D && kind != graphics::TextureKind::Texture2DArray && !cube_kind) || resource.components != 2) [[unlikely]] return dxbc_refused(__LINE__);
+        if ((programmable || offset_static) && cube_kind) [[unlikely]] return dxbc_refused(__LINE__);
         const uint8_t channel = resource.swizzle[sampler.components == 2 ? sampler.swizzle[0] & 3 : 0];
         ins.control = static_cast<uint8_t>((compare ? 0 : channel) | (compare ? 4 : 0) | (programmable ? 8 : 0) | (offset_static ? 16 : 0));
         if (compare) program->compare_units_ |= 1u << unit;
         uint32_t next = 2;
         if (programmable) {
           s = to_src(gather_offset, &ins.src[next++]);
-          if (s != status::kSuccess) return s;
+          if (s != status::kSuccess) [[unlikely]] return s;
         }
         if (compare) {
           s = to_src(extra[0], &ins.src[next++]);
-          if (s != status::kSuccess) return s;
+          if (s != status::kSuccess) [[unlikely]] return s;
         }
         ins.src_count = static_cast<uint8_t>(next);
         ins.texel_offset[0] = static_cast<int8_t>(sample_offset[0]), ins.texel_offset[1] = static_cast<int8_t>(sample_offset[1]);
@@ -2553,27 +2553,27 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       const Alu* alu = nullptr;
       for (const Alu& a : kAlu)
         if (a.dxbc == opcode) alu = &a;
-      if (!alu) return dxbc_refused(__LINE__);
+      if (!alu) [[unlikely]] return dxbc_refused(__LINE__);
       Operand d;
       s = read_operand(p, &d);
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
       ins.op = alu->op;
       ins.vector = alu->vector;
       if (alu->op >= kDdx && alu->op <= kDdyCoarse) program->uses_system_values_ = true;   // (derivatives need the pixel's quad: the function that takes the FragmentContext)
       ins.mask_result = alu->op == kSeq || alu->op == kSne || alu->op == kSlt || alu->op == kSge;   // (all ones for true, as the integer instructions read them)
       s = to_dst(d, &ins.dst);
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
       ins.dst.saturate = ((token >> 13) & 1) != 0;
       for (uint32_t k = 0; k < alu->sources; ++k) {
         Operand o;
         s = read_operand(p, &o);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         s = to_src(o, &ins.src[k]);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
       }
       ins.src_count = alu->sources;
     }
-    if (!p.at_end()) return status::kInvalidParameter;
+    if (!p.at_end()) [[unlikely]] return status::kInvalidParameter;
     if (ins.feedback) {
       // (the lookups of textures report residency, and the loads of buffers and storage images - ld_raw_s, ld_structured_s, ld_uav_typed_s -; anything else with a status is
       // refused at the next instruction)
@@ -2585,18 +2585,18 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
     if (ins.op >= kTexFetch && ins.op <= kTexCompare && ins.op != kTexSamples && ins.op != kTexFetchMs && ins.src[1].type == kSampler && ins.src[1].number < 32 &&
         (one_d_units >> ins.src[1].number & 1)) {
       s = one_d_fix(ins);
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
       continue;
     }
     s = emit(ins);
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
   }
-  if (feedback_unchecked) return dxbc_refused(__LINE__);
-  if (open_ifs.count() || loops.count() || tail_block) return status::kInvalidParameter;
+  if (feedback_unchecked) [[unlikely]] return dxbc_refused(__LINE__);
+  if (open_ifs.count() || loops.count() || tail_block) [[unlikely]] return status::kInvalidParameter;
   {
     uint32_t total = 0;
     for (uint32_t size : cb_size) total += size;
-    if (total > kMaxConstantRegisters - constant_base) return dxbc_refused(__LINE__);
+    if (total > kMaxConstantRegisters - constant_base) [[unlikely]] return dxbc_refused(__LINE__);
     if (total) program->constant_registers_ = constant_base + total;
     program->color_outputs_ = color_outputs;
   }
@@ -2609,13 +2609,13 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       if (by_number) program->reads_rasterizer_ = true;
     }
   }
-  if (compute && (!thread_group_declared || program->code_.count() == 0)) return status::kInvalidParameter;
-  if (compute && program->keeps_group() && program->thread_group_[0] * program->thread_group_[1] * program->thread_group_[2] > graphics::kMaxBarrierThreads) return dxbc_refused(__LINE__);   // (a thread that waits keeps registers of its own)
-  if (geometry && (!geometry_input_declared || !geometry_output_declared || program->geometry_max_vertices_ == 0)) return status::kInvalidParameter;
+  if (compute && (!thread_group_declared || program->code_.count() == 0)) [[unlikely]] return status::kInvalidParameter;
+  if (compute && program->keeps_group() && program->thread_group_[0] * program->thread_group_[1] * program->thread_group_[2] > graphics::kMaxBarrierThreads) [[unlikely]] return dxbc_refused(__LINE__);   // (a thread that waits keeps registers of its own)
+  if (geometry && (!geometry_input_declared || !geometry_output_declared || program->geometry_max_vertices_ == 0)) [[unlikely]] return status::kInvalidParameter;
   if (geometry) {
     program->geometry_streams_ = streams_declared ? streams_declared : 1;
     // (several streams are lists of points)
-    if (program->geometry_streams_ > 1 && program->geometry_output_ != graphics::GeometryTopology::PointList) return dxbc_refused(__LINE__);
+    if (program->geometry_streams_ > 1 && program->geometry_output_ != graphics::GeometryTopology::PointList) [[unlikely]] return dxbc_refused(__LINE__);
     if (program->geometry_streams_ > 1) {
       // What an output register means depends on the stream of the emit it is written for: the next one after the instruction.
       uint32_t stream_after = 0;
@@ -2632,25 +2632,25 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
     }
   }
   if (patch_stage) {
-    if (!tess_domain_declared || input_points == 0) return status::kInvalidParameter;
-    if (hull && (output_points == 0 || phase == 0 || !tess_output_declared)) return status::kInvalidParameter;
+    if (!tess_domain_declared || input_points == 0) [[unlikely]] return status::kInvalidParameter;
+    if (hull && (output_points == 0 || phase == 0 || !tess_output_declared)) [[unlikely]] return status::kInvalidParameter;
     if (hull) {
       // (the factors, and the primitives the tessellator makes, go with the domain: lines come from isolines and triangles from the others, points from any)
       const bool isoline = program->tess_domain_ == graphics::TessDomain::Isoline;
       const uint32_t want = isoline ? 1 : program->tess_domain_ == graphics::TessDomain::Triangle ? 2 : 3;
-      if (factors_domain != want) return status::kInvalidParameter;
-      if ((program->tess_output_ == graphics::TessOutput::Line) != isoline && program->tess_output_ != graphics::TessOutput::Point) return status::kInvalidParameter;
+      if (factors_domain != want) [[unlikely]] return status::kInvalidParameter;
+      if ((program->tess_output_ == graphics::TessOutput::Line) != isoline && program->tess_output_ != graphics::TessOutput::Point) [[unlikely]] return status::kInvalidParameter;
       for (uint32_t k = 0; k < (isoline ? 2u : want == 2 ? 3u : 4u); ++k)
-        if (program->outer_factor_reg_[k] < 0) return status::kInvalidParameter;
+        if (program->outer_factor_reg_[k] < 0) [[unlikely]] return status::kInvalidParameter;
     }
     program->tess_input_points_ = input_points;
     program->tess_output_points_ = hull ? output_points : input_points;
     if (hull && !control_point_phase) {
       // No control point phase: the output control points are the input ones, register for register (what the compiler leaves of a control point function
       // that only returns its input). The two signatures then name the same registers the same way, and there are as many points out as in.
-      if (output_points != input_points) return dxbc_refused(__LINE__);
+      if (output_points != input_points) [[unlikely]] return dxbc_refused(__LINE__);
       for (uint32_t r = 0; r < kRegisters; ++r)
-        if (out_slot[r] != kSlotNone && out_slot[r] != in_slot[r]) return dxbc_refused(__LINE__);
+        if (out_slot[r] != kSlotNone && out_slot[r] != in_slot[r]) [[unlikely]] return dxbc_refused(__LINE__);
       program->hs_pass_through_ = true;
     }
   }
@@ -2658,7 +2658,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
     bool writes_position = false;
     for (const Instr& ins : program->code_.view())
       if (ins.dst.slot == kSlotPosition) writes_position = true;
-    if (!writes_position) return status::kInvalidParameter;
+    if (!writes_position) [[unlikely]] return status::kInvalidParameter;
   }
   // (a vertex shader that reads textures is given them through its context: the function with system values)
   if (vertex && program->uses_textures_) program->uses_system_values_ = true;

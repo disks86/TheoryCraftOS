@@ -125,10 +125,10 @@ struct HuffmanCode {
   // length tree - but nothing can then be decoded with it.
   bool build(ConstByteView lengths) {
     usable = false;
-    if (lengths.size() > kMaxMainSymbols) return false;
+    if (lengths.size() > kMaxMainSymbols) [[unlikely]] return false;
     for (uint16_t& c : count) c = 0;
     for (const uint8_t length : lengths) {
-      if (length > kMaxCodeLength) return false;
+      if (length > kMaxCodeLength) [[unlikely]] return false;
       ++count[length];
     }
     if (count[0] == lengths.size()) return true;
@@ -212,7 +212,7 @@ struct LzxDecoder::State {
 bool LzxDecoder::State::start(uint32_t window_bits) {
   window.clear();
   window_size = uint32_t{1} << window_bits;
-  if (!window.put_zeros(window_size)) return false;
+  if (!window.put_zeros(window_size)) [[unlikely]] return false;
   window_position = 0;
   main_symbols = kLiterals + position_slots(window_bits) * 8;
   produced = 0;
@@ -230,10 +230,10 @@ bool LzxDecoder::State::start(uint32_t window_bits) {
 bool LzxDecoder::State::read_lengths(BitReader& in, ByteView lengths, uint32_t count) {
   uint8_t pre[kPreSymbols];
   for (uint8_t& length : pre) length = static_cast<uint8_t>(in.read(4));
-  if (!pre_code.build(ConstByteView(pre))) return false;
+  if (!pre_code.build(ConstByteView(pre))) [[unlikely]] return false;
   for (uint32_t at = 0; at < count;) {
     uint32_t symbol;
-    if (!pre_code.decode(in, &symbol)) return false;
+    if (!pre_code.decode(in, &symbol)) [[unlikely]] return false;
     if (symbol <= 16) {
       lengths[at] = static_cast<uint8_t>((lengths[at] + 17 - symbol) % 17);
       ++at;
@@ -251,7 +251,7 @@ bool LzxDecoder::State::read_lengths(BitReader& in, ByteView lengths, uint32_t c
       value = static_cast<uint8_t>((lengths[at] + 17 - symbol) % 17);
     }
     ByteView target;
-    if (!lengths.try_subview(at, run, &target)) return false;
+    if (!lengths.try_subview(at, run, &target)) [[unlikely]] return false;
     target.fill(value);
     at += run;
   }
@@ -268,28 +268,28 @@ bool LzxDecoder::State::read_block_header(BitReader& in, ConstByteView input, ui
     case kAligned: {
       uint8_t aligned[kAlignedSymbols];
       for (uint8_t& length : aligned) length = static_cast<uint8_t>(in.read(3));
-      if (!aligned_code.build(ConstByteView(aligned))) return false;
+      if (!aligned_code.build(ConstByteView(aligned))) [[unlikely]] return false;
       [[fallthrough]];
     }
     case kVerbatim: {
       // The main tree comes in two parts, the literals and the matches, each with a pre-tree of its own.
       const ByteView main(main_lengths);
-      if (!read_lengths(in, main, kLiterals) || !read_lengths(in, main.subview(kLiterals), main_symbols - kLiterals)) return false;
-      if (!main_code.build(ConstByteView(main).first(main_symbols))) return false;
-      if (!read_lengths(in, ByteView(length_lengths), kLengthSymbols)) return false;
-      if (!length_code.build(ConstByteView(length_lengths).first(kLengthSymbols))) return false;
+      if (!read_lengths(in, main, kLiterals) || !read_lengths(in, main.subview(kLiterals), main_symbols - kLiterals)) [[unlikely]] return false;
+      if (!main_code.build(ConstByteView(main).first(main_symbols))) [[unlikely]] return false;
+      if (!read_lengths(in, ByteView(length_lengths), kLengthSymbols)) [[unlikely]] return false;
+      if (!length_code.build(ConstByteView(length_lengths).first(kLengthSymbols))) [[unlikely]] return false;
       break;
     }
     case kUncompressed: {
       in.skip_to_word();
-      if (in.overrun()) return false;
+      if (in.overrun()) [[unlikely]] return false;
       ConstByteView rest;
-      if (!input.try_subview(in.byte_position(), input.size() - in.byte_position(), &rest)) return false;
+      if (!input.try_subview(in.byte_position(), input.size() - in.byte_position(), &rest)) [[unlikely]] return false;
       ByteReader offsets(rest);
       r0 = offsets.le32();
       r1 = offsets.le32();
       r2 = offsets.le32();
-      if (!offsets.ok()) return false;
+      if (!offsets.ok()) [[unlikely]] return false;
       *raw_at = in.byte_position() + 12;
       *in_raw = true;
       break;
@@ -308,7 +308,7 @@ bool LzxDecoder::State::decode_symbols(BitReader& in, ByteView window_bytes, uin
   const uint32_t end = at + run;
   while (at < end) {
     uint32_t symbol;
-    if (!main_code.decode(in, &symbol)) return false;
+    if (!main_code.decode(in, &symbol)) [[unlikely]] return false;
     if (symbol < kLiterals) {
       window_bytes[at++] = static_cast<uint8_t>(symbol);
       continue;
@@ -317,7 +317,7 @@ bool LzxDecoder::State::decode_symbols(BitReader& in, ByteView window_bytes, uin
     uint32_t length = symbol & kPrimaryLengths;
     if (length == kPrimaryLengths) {
       uint32_t more;
-      if (!length_code.decode(in, &more)) return false;
+      if (!length_code.decode(in, &more)) [[unlikely]] return false;
       length += more;
     }
     length += kMinMatch;
@@ -340,7 +340,7 @@ bool LzxDecoder::State::decode_symbols(BitReader& in, ByteView window_bytes, uin
         // The low three bits of the offset have a Huffman code of their own.
         formatted += in.read(extra - 3) << 3;
         uint32_t low;
-        if (!aligned_code.decode(in, &low)) return false;
+        if (!aligned_code.decode(in, &low)) [[unlikely]] return false;
         formatted += low;
       } else {
         formatted += in.read(extra);
@@ -398,16 +398,16 @@ bool LzxDecoder::State::decode_frame(ConstByteView input, uint32_t out_size) {
         pad_pending = false;
         in_raw = false;
       }
-      if (!read_block_header(in, input, &raw_at, &in_raw)) return false;
+      if (!read_block_header(in, input, &raw_at, &in_raw)) [[unlikely]] return false;
     }
     const uint32_t run = block_remaining < todo ? block_remaining : todo;
     if (block_type == kUncompressed) {
       ConstByteView bytes;
-      if (!input.try_subview(raw_at, run, &bytes)) return false;
+      if (!input.try_subview(raw_at, run, &bytes)) [[unlikely]] return false;
       window_bytes.subview(position, run).copy_from(bytes);
       raw_at += run;
       position += run;
-    } else if (!decode_symbols(in, window_bytes, frame_start, &position, run)) {
+    } else if (!decode_symbols(in, window_bytes, frame_start, &position, run)) [[unlikely]] {
       return false;
     }
     block_remaining -= run;
@@ -447,7 +447,7 @@ bool LzxDecoder::reset(uint32_t window_bits) {
   }
   if (!state_) state_ = UniquePointer<State>::make(allocator_, allocator_);
   if (!state_) return false;
-  if (!state_->start(window_bits)) {
+  if (!state_->start(window_bits)) [[unlikely]] {
     state_.reset();
     return false;
   }
@@ -460,9 +460,9 @@ bool LzxDecoder::decode_block(ConstByteView in, uint32_t out_size, ByteBuffer* o
   if (s.failed || s.ended || out_size == 0 || out_size > kFrameSize) return false;
   s.failed = true;      // (until the frame is out)
   // Frames before the last are all 32768 bytes and the window is a multiple of that: a frame always fits before the window's end.
-  if (!s.decode_frame(in, out_size)) return false;
+  if (!s.decode_frame(in, out_size)) [[unlikely]] return false;
   const uint64_t start = out->size();
-  if (!out->append(s.window.view().subview(s.window_position, out_size))) return false;
+  if (!out->append(s.window.view().subview(s.window_position, out_size))) [[unlikely]] return false;
   if (s.translation_size != 0 && s.produced < kTranslationLimit) s.translate_calls(out->writable_view().subview(start));
   s.produced += out_size;
   s.window_position = (s.window_position + out_size) & (s.window_size - 1);

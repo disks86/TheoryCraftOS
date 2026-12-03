@@ -31,25 +31,25 @@ bool read_name(ConstByteView m, uint64_t offset, ArrayView<char> out, uint64_t* 
   bool jumped = false;
   for (;;) {
     uint8_t b;
-    if (!m.try_get(offset, &b)) return false;
+    if (!m.try_get(offset, &b)) [[unlikely]] return false;
     if ((b & 0xC0) == 0xC0) {  // compression pointer: the name continues elsewhere
       uint8_t low;
-      if (!m.try_get(offset + 1, &low)) return false;
+      if (!m.try_get(offset + 1, &low)) [[unlikely]] return false;
       if (!jumped) *next = offset + 2;
       jumped = true;
       offset = (uint64_t{static_cast<uint8_t>(b & 0x3F)} << 8) | low;
       if (++jumps > 64) return false;  // a pointer loop
     } else if (b == 0) {
       if (!jumped) *next = offset + 1;
-      if (written >= out.size()) return false;
+      if (written >= out.size()) [[unlikely]] return false;
       out[written] = '\0';
       return true;
     } else if (b & 0xC0) {
       return false;  // reserved label types
     } else {
       ConstByteView label;
-      if (!m.try_subview(offset + 1, b, &label)) return false;  // the label runs past the end
-      if (written + b + 2 > out.size()) return false;
+      if (!m.try_subview(offset + 1, b, &label)) [[unlikely]] return false;  // the label runs past the end
+      if (written + b + 2 > out.size()) [[unlikely]] return false;
     if (written) out[written++] = '.';
       for (uint8_t c : label) out[written++] = static_cast<char>(c);
       offset += 1 + b;
@@ -112,40 +112,40 @@ ParseResult parse_response(ConstByteView m, uint16_t id, StringView name, Answer
   const uint16_t questions = in.be16();
   const uint16_t answers = in.be16();
   in.skip(4);  // authority and additional record counts
-  if (!in.ok() || wire_id != id) return ParseResult::Invalid;
-  if (!(flags & 0x8000) || (flags & 0x7800)) return ParseResult::Invalid;  // not a response to a standard query
-  if (questions != 1) return ParseResult::Invalid;
+  if (!in.ok() || wire_id != id) [[unlikely]] return ParseResult::Invalid;
+  if (!(flags & 0x8000) || (flags & 0x7800)) [[unlikely]] return ParseResult::Invalid;  // not a response to a standard query
+  if (questions != 1) [[unlikely]] return ParseResult::Invalid;
 
   // The question must be the one we asked.
   char qname_storage[kMaxName + 1];
   const ArrayView<char> qname(qname_storage);
   uint64_t o = kHeaderSize;
-  if (!read_name(m, o, qname, &o)) return ParseResult::Invalid;
+  if (!read_name(m, o, qname, &o)) [[unlikely]] return ParseResult::Invalid;
   in.seek(o);
   const uint16_t qtype = in.be16(), qclass = in.be16();
-  if (!in.ok()) return ParseResult::Invalid;
-  if (!names_equal(StringView(qname.data()), name) || qtype != type_asked || qclass != kClassIn) return ParseResult::Invalid;
+  if (!in.ok()) [[unlikely]] return ParseResult::Invalid;
+  if (!names_equal(StringView(qname.data()), name) || qtype != type_asked || qclass != kClassIn) [[unlikely]] return ParseResult::Invalid;
   o = in.position();
 
-  if (flags & 0x0200) return ParseResult::Truncated;
+  if (flags & 0x0200) [[unlikely]] return ParseResult::Truncated;
   const uint8_t rcode = flags & 0x0F;
   if (rcode == 3) return ParseResult::NoSuchName;
-  if (rcode != 0) return ParseResult::ServerError;
+  if (rcode != 0) [[unlikely]] return ParseResult::ServerError;
 
   // Follow the CNAME chain from the name asked for to an A record.
   char target_storage[kMaxName + 1];
   const ArrayView<char> target(target_storage);
-  if (!copy_name(target, StringView(qname.data()))) return ParseResult::Invalid;
+  if (!copy_name(target, StringView(qname.data()))) [[unlikely]] return ParseResult::Invalid;
   uint32_t min_ttl = 0xFFFFFFFF;
   for (uint16_t i = 0; i < answers; ++i) {
     char owner_storage[kMaxName + 1];
-    if (!read_name(m, o, ArrayView<char>(owner_storage), &o)) return ParseResult::Invalid;
+    if (!read_name(m, o, ArrayView<char>(owner_storage), &o)) [[unlikely]] return ParseResult::Invalid;
     in.seek(o);
     const uint16_t type = in.be16(), klass = in.be16();
     const uint32_t ttl = in.be32();
     const uint16_t rdlength = in.be16();
     ConstByteView rdata = in.take(rdlength);  // the record data must lie inside the message
-    if (!in.ok()) return ParseResult::Invalid;
+    if (!in.ok()) [[unlikely]] return ParseResult::Invalid;
     if (klass == kClassIn && names_equal(StringView(owner_storage), StringView(target.data()))) {
       if (type == type_asked && ((type == kTypeA && rdlength == 4) || (type == kTypeAaaa && rdlength == 16))) {
         ByteReader address(rdata);
@@ -158,8 +158,8 @@ ParseResult parse_response(ConstByteView m, uint16_t id, StringView name, Answer
         uint64_t unused;
         char next_storage[kMaxName + 1];
         // The target name may use compression pointers into the whole message, so it is read from there.
-        if (!read_name(m, in.position() - rdlength, ArrayView<char>(next_storage), &unused)) return ParseResult::Invalid;
-        if (!copy_name(target, StringView(next_storage))) return ParseResult::Invalid;
+        if (!read_name(m, in.position() - rdlength, ArrayView<char>(next_storage), &unused)) [[unlikely]] return ParseResult::Invalid;
+        if (!copy_name(target, StringView(next_storage))) [[unlikely]] return ParseResult::Invalid;
         if (ttl < min_ttl) min_ttl = ttl;
       }
     }

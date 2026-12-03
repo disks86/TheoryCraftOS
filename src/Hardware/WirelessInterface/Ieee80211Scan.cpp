@@ -51,10 +51,10 @@ bool read_akms(ConstByteView body, bool wpa, Akm* akm) {
   const uint16_t pairwise = r.le16();
   r.skip(static_cast<uint64_t>(pairwise) * 4);
   const uint16_t akm_count = r.le16();
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
   for (uint16_t i = 0; i < akm_count; ++i) {
     ConstByteView suite = r.take(4);
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     const uint8_t s[4] = {suite[0], suite[1], suite[2], suite[3]};
     classify_akm(s, wpa, akm);
   }
@@ -89,7 +89,7 @@ bool wifi_parse_announcement(ConstByteView frame, uint8_t radio_channel, int32_t
   r.skip(8);                                                       // timestamp
   r.skip(2);                                                       // beacon interval
   const uint16_t capability = r.le16();
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
   (void)source;
 
   WifiNetwork n;
@@ -102,9 +102,9 @@ bool wifi_parse_announcement(ConstByteView frame, uint8_t radio_channel, int32_t
     const uint8_t id = r.u8();
     const uint8_t length = r.u8();
     ConstByteView body = r.take(length);
-    if (!r.ok()) return false;                                     // an element that runs past the frame: the frame is damaged
+    if (!r.ok()) [[unlikely]] return false;                                     // an element that runs past the frame: the frame is damaged
     if (id == kElementSsid) {
-      if (length > kMaxSsidLength) return false;
+      if (length > kMaxSsidLength) [[unlikely]] return false;
       bool all_zero = true;
       for (uint64_t i = 0; i < body.size(); ++i)
         if (body[i] != 0) all_zero = false;

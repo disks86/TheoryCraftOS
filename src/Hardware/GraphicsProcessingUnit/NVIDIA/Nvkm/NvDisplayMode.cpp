@@ -74,7 +74,7 @@ bool compute_head_raster(const DisplayTiming& t, HeadRaster* out) {
 }
 
 bool route_output(const DcbOutput& output, uint32_t sor_mask, uint32_t head_mask, uint32_t head_wanted, uint32_t clock_khz, OutputRoute* out) {
-  if (!out) return false;
+  if (!out) [[unlikely]] return false;
   if (output.type != DcbOutputType::Tmds && output.type != DcbOutputType::Dp && output.type != DcbOutputType::Lvds) return false;
   if (output.location != 0) return false;                      // an external encoder (PIOR) is not driven here
   const uint32_t sors = output.or_mask & sor_mask & 0xff;
@@ -504,21 +504,21 @@ DisplayStatus NvModeSetter::set_mode(const Request& request) {
   if (cls != DisplayClass::Gf119 && cls != DisplayClass::Gv100 && cls != DisplayClass::Tu102 && cls != DisplayClass::Ga102)
     return DisplayStatus::NotImplemented;
   HeadRaster raster;
-  if (!compute_head_raster(request.timing, &raster)) return DisplayStatus::BadArgument;
-  if (request.depth_bpp != 18 && request.depth_bpp != 24 && request.depth_bpp != 30) return DisplayStatus::BadArgument;
+  if (!compute_head_raster(request.timing, &raster)) [[unlikely]] return DisplayStatus::BadArgument;
+  if (request.depth_bpp != 18 && request.depth_bpp != 24 && request.depth_bpp != 30) [[unlikely]] return DisplayStatus::BadArgument;
   OutputRoute route;
   if (!route_output(request.output, engine_.sor_mask(), engine_.head_mask(), request.head, request.timing.clock_khz, &route)) return DisplayStatus::NoOutput;
   if (request.edp && route.dp) route.panel = true;
   if (!engine_.claimed()) {
     // (Volta+: the core channel and the window channel of the head's first window)
     const DisplayStatus s = engine_.claim(gv100() ? window_for_head(route.head) : 0);
-    if (s != DisplayStatus::Ok) return s;
+    if (s != DisplayStatus::Ok) [[unlikely]] return s;
   } else if (gv100() && engine_.claimed_window() != static_cast<int32_t>(window_for_head(route.head))) {
     return DisplayStatus::NotImplemented;   // (one window channel: another head would need its own)
   }
   const ScanoutSurface& s = request.surface;
   if (!s.valid() || !s.linear_32bpp() || (s.offset & 0xff) || (s.pitch_bytes & 0xff) || s.pitch_bytes > 0x3ff00 || s.width != request.timing.hdisplay ||
-      s.height != request.timing.vdisplay || uint64_t{s.width} * 4 > s.pitch_bytes)
+      s.height != request.timing.vdisplay || uint64_t{s.width} * 4 > s.pitch_bytes) [[unlikely]]
     return DisplayStatus::UnsupportedSurface;
 
   INvRegisters& r = engine_.registers();
@@ -539,7 +539,7 @@ DisplayStatus NvModeSetter::set_mode(const Request& request) {
   MethodList methods;
   ScanoutSurface surface = s;
   if (surface.context_dma == 0) surface.context_dma = NvDisplayEngine::vram_handle();
-  if (!gf119_mode_methods(engine_, route.head, raster, route, request.depth_bpp, request.timing.hsync_negative, request.timing.vsync_negative, surface, &methods))
+  if (!gf119_mode_methods(engine_, route.head, raster, route, request.depth_bpp, request.timing.hsync_negative, request.timing.vsync_negative, surface, &methods)) [[unlikely]]
     return DisplayStatus::BadArgument;
   route_ = route;
   raster_ = raster;
@@ -549,7 +549,7 @@ DisplayStatus NvModeSetter::set_mode(const Request& request) {
   const DisplayStatus status = engine_.core_update(methods);
   engine_.set_poller(nullptr);
   active_ = false;
-  if (status != DisplayStatus::Ok) return status;
+  if (status != DisplayStatus::Ok) [[unlikely]] return status;
   if (vpll_failed_) return DisplayStatus::NotLatched;
   // The armed state has to hold the new raster.
   const uint32_t h = route.head * m907d::kHeadStride;
@@ -563,14 +563,14 @@ DisplayStatus NvModeSetter::set_mode(const Request& request) {
 DisplayStatus NvModeSetter::set_mode_gv100(const Request& request, const HeadRaster& raster, const OutputRoute& route) {
   INvRegisters& r = engine_.registers();
   MethodList methods;
-  if (!gv100_mode_methods(engine_, route.head, raster, route, request.depth_bpp, request.timing.hsync_negative, request.timing.vsync_negative, &methods))
+  if (!gv100_mode_methods(engine_, route.head, raster, route, request.depth_bpp, request.timing.hsync_negative, request.timing.vsync_negative, &methods)) [[unlikely]]
     return DisplayStatus::BadArgument;
   ScanoutSurface surface = request.surface;
   if (surface.context_dma == 0) surface.context_dma = NvDisplayEngine::vram_handle();
   surface.point_in = 0;
   surface.size_in = surface.size_out = surface.height << 16 | (surface.width & 0xffff);
   MethodList window;
-  if (!gv100_window_methods(engine_, surface, &window)) return DisplayStatus::BadArgument;
+  if (!gv100_window_methods(engine_, surface, &window)) [[unlikely]] return DisplayStatus::BadArgument;
   route_ = route;
   raster_ = raster;
   depth_ = request.depth_bpp;
@@ -579,18 +579,18 @@ DisplayStatus NvModeSetter::set_mode_gv100(const Request& request, const HeadRas
   DisplayStatus status = engine_.core_update(methods);
   engine_.set_poller(nullptr);
   active_ = false;
-  if (status != DisplayStatus::Ok) return status;
+  if (status != DisplayStatus::Ok) [[unlikely]] return status;
   if (vpll_failed_) return DisplayStatus::NotLatched;
   const uint32_t h = route.head * mc37d::kHeadStride;
   if (r.read32(kGv100Armed + mc37d::kHeadRasterSize + h) != raster.raster_size() ||
       r.read32(kGv100Armed + mc37d::kHeadPixelClock + h) != raster.clock_khz * 1000)
     return DisplayStatus::NotLatched;
   status = engine_.window_update(window);
-  if (status != DisplayStatus::Ok) return status;
+  if (status != DisplayStatus::Ok) [[unlikely]] return status;
   MethodList point;
-  if (!point.add(mc37b::kPointOut, 0)) return DisplayStatus::BadArgument;
+  if (!point.add(mc37b::kPointOut, 0)) [[unlikely]] return DisplayStatus::BadArgument;
   status = engine_.window_immediate_update(point);
-  if (status != DisplayStatus::Ok) return status;
+  if (status != DisplayStatus::Ok) [[unlikely]] return status;
   const uint32_t w = window_for_head(route.head) * kWindowUserStride;
   if (r.read32(kGv100WindowArmed + w + mc37e::kIso) != surface.context_dma ||
       r.read32(kGv100WindowArmed + w + mc37e::kOffset) != static_cast<uint32_t>(surface.offset >> 8) ||
@@ -605,12 +605,12 @@ DisplayStatus NvModeSetter::disable_gv100(uint32_t head, uint32_t sor) {
   const int32_t window = engine_.claimed_window();
   if (window >= 0) {
     MethodList clear;
-    if (!clear.add(mc37e::kPresentControl, 0) || !clear.add(mc37e::kIso, 0)) return DisplayStatus::BadArgument;
+    if (!clear.add(mc37e::kPresentControl, 0) || !clear.add(mc37e::kIso, 0)) [[unlikely]] return DisplayStatus::BadArgument;
     const DisplayStatus s = engine_.window_update(clear);
-    if (s != DisplayStatus::Ok) return s;
+    if (s != DisplayStatus::Ok) [[unlikely]] return s;
   }
   MethodList methods;
-  if (!methods.add(mc37d::kSorControl + sor * mc37d::kSorStride, 0)) return DisplayStatus::BadArgument;
+  if (!methods.add(mc37d::kSorControl + sor * mc37d::kSorStride, 0)) [[unlikely]] return DisplayStatus::BadArgument;
   (void)head;
   disabling_ = true;
   active_ = true;
@@ -619,7 +619,7 @@ DisplayStatus NvModeSetter::disable_gv100(uint32_t head, uint32_t sor) {
   engine_.set_poller(nullptr);
   active_ = false;
   disabling_ = false;
-  if (status != DisplayStatus::Ok) return status;
+  if (status != DisplayStatus::Ok) [[unlikely]] return status;
   if (r.read32(kGv100Armed + mc37d::kSorControl + sor * mc37d::kSorStride) != 0) return DisplayStatus::NotLatched;
   if (window >= 0 && r.read32(kGv100WindowArmed + static_cast<uint32_t>(window) * kWindowUserStride + mc37e::kIso) != 0) return DisplayStatus::NotLatched;
   return DisplayStatus::Ok;
@@ -631,10 +631,10 @@ DisplayStatus NvModeSetter::disable(uint32_t head, uint32_t sor) {
   if (cls != DisplayClass::Gf119 && cls != DisplayClass::Gv100 && cls != DisplayClass::Tu102 && cls != DisplayClass::Ga102)
     return DisplayStatus::NotImplemented;
   if (!engine_.claimed()) return DisplayStatus::NotClaimed;
-  if (head >= NvDisplayEngine::kMaxHeads || !(engine_.head_mask() & (1u << head)) || sor >= NvDisplayEngine::kMaxSors) return DisplayStatus::BadArgument;
+  if (head >= NvDisplayEngine::kMaxHeads || !(engine_.head_mask() & (1u << head)) || sor >= NvDisplayEngine::kMaxSors) [[unlikely]] return DisplayStatus::BadArgument;
   if (gv100()) return disable_gv100(head, sor);
   MethodList methods;
-  if (!methods.add(m907d::kSorControl + sor * m907d::kSorStride, 0) || !methods.add(m907d::kHeadIso + head * m907d::kHeadStride, 0))
+  if (!methods.add(m907d::kSorControl + sor * m907d::kSorStride, 0) || !methods.add(m907d::kHeadIso + head * m907d::kHeadStride, 0)) [[unlikely]]
     return DisplayStatus::BadArgument;
   disabling_ = true;
   active_ = true;
@@ -643,7 +643,7 @@ DisplayStatus NvModeSetter::disable(uint32_t head, uint32_t sor) {
   engine_.set_poller(nullptr);
   active_ = false;
   disabling_ = false;
-  if (status != DisplayStatus::Ok) return status;
+  if (status != DisplayStatus::Ok) [[unlikely]] return status;
   INvRegisters& r = engine_.registers();
   if (r.read32(kGf119Armed + m907d::kSorControl + sor * m907d::kSorStride) != 0 || r.read32(kGf119Armed + m907d::kHeadIso + head * m907d::kHeadStride) != 0)
     return DisplayStatus::NotLatched;

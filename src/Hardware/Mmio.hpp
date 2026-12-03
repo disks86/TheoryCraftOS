@@ -67,13 +67,13 @@ class MmioRegion {
 
   // The part of the window from `offset`, `length` bytes long (must lie inside).
   MmioRegion subregion(uint64_t offset, uint64_t length) const {
-    if (length == 0 || offset > length_ || length > length_ - offset) bounds_violation("MmioRegion::subregion", offset + length, length_);
+    if (length == 0 || offset > length_ || length > length_ - offset) [[unlikely]] bounds_violation("MmioRegion::subregion", offset + length, length_);
     return MmioRegion(address_ + offset, length);
   }
 
  private:
   void check(uint64_t offset, uint64_t size) const {
-    if (offset > length_ || size > length_ - offset || ((address_ + offset) & (size - 1)) != 0) bounds_violation("MmioRegion", offset, length_);
+    if (offset > length_ || size > length_ - offset || ((address_ + offset) & (size - 1)) != 0) [[unlikely]] bounds_violation("MmioRegion", offset, length_);
   }
   template <class T>
   volatile T* ptr(uint64_t offset) const { return reinterpret_cast<volatile T*>(address_ + offset); }

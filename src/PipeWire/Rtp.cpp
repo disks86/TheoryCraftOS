@@ -34,7 +34,7 @@ bool parse_number(StringView text, uint64_t limit, uint64_t* out) {
   for (char ch : text) {
     if (ch < '0' || ch > '9') return false;
     const uint64_t digit = uint64_t(ch - '0');
-    if (v > (limit - digit) / 10) return false;      // (would pass the limit)
+    if (v > (limit - digit) / 10) [[unlikely]] return false;      // (would pass the limit)
     v = v * 10 + digit;
   }
   *out = v;
@@ -56,15 +56,15 @@ bool append_number(String* out, uint64_t v) { return out->append_uint(v); }
 
 bool append_address(String* out, network::Ipv4Address a) {
   for (int i = 0; i < 4; ++i) {
-    if (i && !out->append(".")) return false;
-    if (!out->append_uint(a.octets[i])) return false;
+    if (i && !out->append(".")) [[unlikely]] return false;
+    if (!out->append_uint(a.octets[i])) [[unlikely]] return false;
   }
   return true;
 }
 }  // namespace
 
 bool write_header(const Header& h, ByteView out) {
-  if (out.size() < kHeaderBytes) return false;
+  if (out.size() < kHeaderBytes) [[unlikely]] return false;
   ByteWriter w(out);
   w.u8(0x80);      // version 2
   w.u8(static_cast<uint8_t>((h.marker ? 0x80 : 0) | (h.payload_type & 0x7F)));
@@ -83,11 +83,11 @@ bool parse_packet(ConstByteView packet, Header* h, ConstByteView* payload) {
   if (!r.ok() || (first >> 6) != 2) return false;
   h->marker = (second & 0x80) != 0;
   h->payload_type = second & 0x7F;
-  if (!r.skip(uint64_t(first & 0x0F) * 4)) return false;      // (contributing sources)
+  if (!r.skip(uint64_t(first & 0x0F) * 4)) [[unlikely]] return false;      // (contributing sources)
   if (first & 0x10) {                                         // (a header extension: 16 bits of profile, 16 of length in words)
     r.be16();
     const uint16_t words = r.be16();
-    if (!r.ok() || !r.skip(uint64_t(words) * 4)) return false;
+    if (!r.ok() || !r.skip(uint64_t(words) * 4)) [[unlikely]] return false;
   }
   ConstByteView rest = r.rest();
   if (first & 0x20) {      // (padding: its last byte says how much)
@@ -132,7 +132,7 @@ bool make_sdp(const Session& s, uint64_t ntp_seconds, String* out) {
 }
 
 bool parse_sdp(StringView text, Session* out) {
-  if (text.size() > 8192) return false;
+  if (text.size() > 8192) [[unlikely]] return false;
   bool have_c = false, have_m = false, have_map = false, version = false;
   uint64_t rtpmap_type = 256;
   StringView rest = text;
@@ -152,17 +152,17 @@ bool parse_sdp(StringView text, Session* out) {
       word(&v);      // version
       if (word(&v) != StringView("IN") || word(&v) != StringView("IP4")) return false;
       uint64_t session = 0;
-      if (!out->user.assign(user) || !parse_number(id, ~uint64_t{0}, &session) || !parse_address(word(&v), &out->origin)) return false;
+      if (!out->user.assign(user) || !parse_number(id, ~uint64_t{0}, &session) || !parse_address(word(&v), &out->origin)) [[unlikely]] return false;
       out->session_id = session;
     } else if (kind == 's') {
-      if (!out->name.assign(value)) return false;
+      if (!out->name.assign(value)) [[unlikely]] return false;
     } else if (kind == 'c') {
       StringView v = value;
       if (word(&v) != StringView("IN") || word(&v) != StringView("IP4")) return false;
       StringView address = word(&v);
       const uint64_t slash = address.find('/');      // (a multicast address's TTL)
       if (slash != StringView::npos) address = address.first(slash);
-      if (!parse_address(address, &out->address)) return false;
+      if (!parse_address(address, &out->address)) [[unlikely]] return false;
       have_c = true;
     } else if (kind == 'm') {
       StringView v = value;
@@ -174,7 +174,7 @@ bool parse_sdp(StringView text, Session* out) {
       have_m = true;
     } else if (kind == 'a' && value.size() > 7 && value.first(7) == StringView("rtpmap:")) {
       StringView v = value.substr(7);
-      if (!parse_number(word(&v), 127, &rtpmap_type)) return false;
+      if (!parse_number(word(&v), 127, &rtpmap_type)) [[unlikely]] return false;
       StringView map = word(&v);
       const uint64_t a = map.find('/');
       if (a == StringView::npos) return false;
@@ -182,9 +182,9 @@ bool parse_sdp(StringView text, Session* out) {
       StringView after = map.substr(a + 1);
       const uint64_t b = after.find('/');
       uint64_t rate = 0, channels = 1;
-      if (!parse_number(b == StringView::npos ? after : after.first(b), 384000, &rate)) return false;
-      if (b != StringView::npos && !parse_number(after.substr(b + 1), 64, &channels)) return false;
-      if (!out->encoding.assign(encoding)) return false;
+      if (!parse_number(b == StringView::npos ? after : after.first(b), 384000, &rate)) [[unlikely]] return false;
+      if (b != StringView::npos && !parse_number(after.substr(b + 1), 64, &channels)) [[unlikely]] return false;
+      if (!out->encoding.assign(encoding)) [[unlikely]] return false;
       out->rate = static_cast<uint32_t>(rate);
       out->channels = static_cast<uint32_t>(channels);
       have_map = true;
@@ -202,7 +202,7 @@ bool parse_sdp(StringView text, Session* out) {
     bool known = false;
     for (const auto& s : kStatic)
       if (s.type == out->payload_type) {
-        if (!out->encoding.assign(s.encoding)) return false;
+        if (!out->encoding.assign(s.encoding)) [[unlikely]] return false;
         out->rate = s.rate;
         out->channels = s.channels;
         known = true;
@@ -229,7 +229,7 @@ bool parse_sap(ConstByteView packet, bool* deletion, uint16_t* message_hash, net
   if (flags & 0x03) return false;                      // (encrypted or compressed)
   *deletion = (flags & 0x04) != 0;
   *origin = network::Ipv4Address::read(r);
-  if (!r.ok() || !r.skip(uint64_t(auth_words) * 4)) return false;
+  if (!r.ok() || !r.skip(uint64_t(auth_words) * 4)) [[unlikely]] return false;
   ConstByteView rest = r.rest();
   // the payload type, unless the payload starts at once with the description (RFC 2974: then it is SDP)
   const StringView text(rest);

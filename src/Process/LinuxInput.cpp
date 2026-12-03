@@ -249,7 +249,7 @@ class InputDirectory final : public filesystem::IDirectory {
       if (!(mask_ & (1u << slot))) continue;
       *entry = DirectoryEntry();
       const bool event = i < kInputPadSlots;
-      if (!entry->name.assign(event ? StringView("event") : StringView("js")) || !entry->name.append_uint(slot)) return Status::OutOfMemory;
+      if (!entry->name.assign(event ? StringView("event") : StringView("js")) || !entry->name.append_uint(slot)) [[unlikely]] return Status::OutOfMemory;
       entry->type = filesystem::NodeType::File;
       entry->special = filesystem::SpecialNode::CharDevice;
       return Status::Ok;
@@ -508,11 +508,11 @@ uint64_t event_ioctl(Process& p, InputClient& c, uint32_t code, uint64_t argumen
   const Request r = decode(code);
   if (code == 0x5421) {      // FIONBIO (the VFS's, before the driver's)
     uint32_t value = 0;
-    if (!get_int(p, argument, &value)) return error(kEfault);
+    if (!get_int(p, argument, &value)) [[unlikely]] return error(kEfault);
     c.non_blocking = value != 0;
     return 0;
   }
-  if (c.revoked || c.gone) return error(kEnodev);
+  if (c.revoked || c.gone) [[unlikely]] return error(kEnodev);
   if (code == ioc(kRead, 'E', 0x01, 4)) return put_int(p, argument, 0x010001);      // EVIOCGVERSION
   if (code == ioc(kRead, 'E', 0x02, 8)) {                                             // EVIOCGID: bustype, vendor, product, version
     uint8_t id[8];
@@ -533,13 +533,13 @@ uint64_t event_ioctl(Process& p, InputClient& c, uint32_t code, uint64_t argumen
       c.grabbed = true;
       return 0;
     }
-    if (owner != c.id) return error(kEinval);
+    if (owner != c.id) [[unlikely]] return error(kEinval);
     owner = 0;
     c.grabbed = false;
     return 0;
   }
   if (code == ioc(kWrite, 'E', 0x91, 4)) {      // EVIOCREVOKE: this descriptor is done with the device
-    if (argument != 0) return error(kEinval);
+    if (argument != 0) [[unlikely]] return error(kEinval);
     release_grab(c);
     update_rumble(&p, c, true);
     c.revoked = true;
@@ -548,15 +548,15 @@ uint64_t event_ioctl(Process& p, InputClient& c, uint32_t code, uint64_t argumen
   }
   if (code == ioc(kWrite, 'E', 0xa0, 4)) {      // EVIOCSCLOCKID
     uint32_t clock = 0;
-    if (!get_int(p, argument, &clock)) return error(kEfault);
-    if (clock != 0 && clock != 1 && clock != 7) return error(kEinval);
+    if (!get_int(p, argument, &clock)) [[unlikely]] return error(kEfault);
+    if (clock != 0 && clock != 1 && clock != 7) [[unlikely]] return error(kEinval);
     if (clock != c.clock) { c.clock = clock; c.count = 0; }      // (Linux drops what was queued in the old clock)
     return 0;
   }
   if (code == ioc(kWrite, 'E', 0x80, kFfEffectBytes)) {      // EVIOCSFF: upload a rumble effect
-    if (!c.info.rumble) return error(kEnosys);
+    if (!c.info.rumble) [[unlikely]] return error(kEnosys);
     uint8_t raw[kFfEffectBytes];
-    if (!p.read_user(argument, ByteView(raw, sizeof raw))) return error(kEfault);
+    if (!p.read_user(argument, ByteView(raw, sizeof raw))) [[unlikely]] return error(kEfault);
     ByteReader in{ConstByteView(raw, sizeof raw)};
     const uint16_t type = in.le16();
     const int16_t id = int16_t(in.le16());
@@ -564,14 +564,14 @@ uint64_t event_ioctl(Process& p, InputClient& c, uint32_t code, uint64_t argumen
     const uint16_t length = in.le16(), delay = in.le16();
     in.skip(2);      // (padding before the union)
     const uint16_t strong = in.le16(), weak = in.le16();
-    if (!in.ok() || type != kFfRumble) return error(kEinval);
+    if (!in.ok() || type != kFfRumble) [[unlikely]] return error(kEinval);
     int32_t slot = id;
     if (id == -1) {
       slot = -1;
       for (uint32_t i = 0; i < kMaxEffects; ++i)
         if (!c.effects[i].used) { slot = int32_t(i); break; }
-      if (slot < 0) return error(kEnospc);
-    } else if (id < 0 || uint32_t(id) >= kMaxEffects || !c.effects[uint32_t(id)].used) {
+      if (slot < 0) [[unlikely]] return error(kEnospc);
+    } else if (id < 0 || uint32_t(id) >= kMaxEffects || !c.effects[uint32_t(id)].used) [[unlikely]] {
       return error(kEinval);
     }
     InputClient::Effect& e = c.effects[uint32_t(slot)];
@@ -582,7 +582,7 @@ uint64_t event_ioctl(Process& p, InputClient& c, uint32_t code, uint64_t argumen
     e.length_ms = length;
     e.delay_ms = delay;
     uint8_t written[2] = {uint8_t(slot), uint8_t(uint32_t(slot) >> 8)};
-    if (!p.write_user(argument + 2, ConstByteView(written, sizeof written))) {      // (the id goes back into the program's structure)
+    if (!p.write_user(argument + 2, ConstByteView(written, sizeof written))) [[unlikely]] {      // (the id goes back into the program's structure)
       if (!was_used) e = InputClient::Effect();
       return error(kEfault);
     }
@@ -590,14 +590,14 @@ uint64_t event_ioctl(Process& p, InputClient& c, uint32_t code, uint64_t argumen
     return 0;
   }
   if (code == ioc(kWrite, 'E', 0x81, 4)) {      // EVIOCRMFF (the id itself)
-    if (!c.info.rumble) return error(kEnosys);
+    if (!c.info.rumble) [[unlikely]] return error(kEnosys);
     const int64_t id = int64_t(int32_t(uint32_t(argument)));
-    if (id < 0 || uint64_t(id) >= kMaxEffects || !c.effects[uint64_t(id)].used) return error(kEinval);
+    if (id < 0 || uint64_t(id) >= kMaxEffects || !c.effects[uint64_t(id)].used) [[unlikely]] return error(kEinval);
     c.effects[uint64_t(id)] = InputClient::Effect();
     update_rumble(&p, c, false);
     return 0;
   }
-  if (r.type != 'E') return error(kEinval);
+  if (r.type != 'E') [[unlikely]] return error(kEinval);
   if (r.direction == kRead && r.number == 0x06) return put_string(p, argument, r.size, c.info.name.view());      // EVIOCGNAME(len)
   if (r.direction == kRead && r.number == 0x07) {                                                                // EVIOCGPHYS(len)
     FixedString<48> phys;
@@ -611,7 +611,7 @@ uint64_t event_ioctl(Process& p, InputClient& c, uint32_t code, uint64_t argumen
   }
   if (r.direction == kRead && r.number == 0x18) {      // EVIOCGKEY(len): the buttons down now (queued button events are dropped: the program has the state)
     InputPadState s;
-    if (!current_state(c, &s)) return error(kEnodev);
+    if (!current_state(c, &s)) [[unlikely]] return error(kEnodev);
     uint8_t bits[kKeyBitmapBytes] = {};
     uint32_t keys = 0;
     for (uint64_t i = 0; i < c.profile.keys.size(); ++i)
@@ -669,7 +669,7 @@ uint64_t event_ioctl(Process& p, InputClient& c, uint32_t code, uint64_t argumen
     for (const AxisMap& a : c.profile.axes) {
       if (a.code != axis) continue;
       InputPadState s;
-      if (!current_state(c, &s)) return error(kEnodev);
+      if (!current_state(c, &s)) [[unlikely]] return error(kEnodev);
       const AbsInfo info = abs_info(a.source);
       ByteWriter w{ByteView(raw, sizeof raw)};
       w.le32(uint32_t(axis_value(a.source, s)));
@@ -691,17 +691,17 @@ uint64_t joystick_ioctl(Process& p, InputClient& c, uint32_t code, uint64_t argu
   const Request r = decode(code);
   if (code == 0x5421) {      // FIONBIO
     uint32_t value = 0;
-    if (!get_int(p, argument, &value)) return error(kEfault);
+    if (!get_int(p, argument, &value)) [[unlikely]] return error(kEfault);
     c.non_blocking = value != 0;
     return 0;
   }
-  if (c.gone) return error(kEnodev);
+  if (c.gone) [[unlikely]] return error(kEnodev);
   if (code == ioc(kRead, 'j', 0x01, 4)) return put_int(p, argument, 0x020100);      // JSIOCGVERSION
   if (code == ioc(kRead, 'j', 0x11, 1) || code == ioc(kRead, 'j', 0x12, 1)) {       // JSIOCGAXES, JSIOCGBUTTONS
     const uint8_t n = uint8_t(r.number == 0x11 ? c.profile.axes.size() : c.profile.keys.size());
     return p.write_user(argument, ConstByteView(&n, 1)) ? 0 : error(kEfault);
   }
-  if (r.type != 'j' || r.direction != kRead) return error(kEinval);
+  if (r.type != 'j' || r.direction != kRead) [[unlikely]] return error(kEinval);
   if (r.number == 0x13) return put_string(p, argument, r.size, c.info.name.view());      // JSIOCGNAME(len)
   if (r.number == 0x32) {      // JSIOCGAXMAP: the ABS_* code of each axis (__u8[ABS_CNT])
     uint8_t map[0x40] = {};
@@ -759,15 +759,15 @@ int64_t input_open(Process& p, StringView virtual_path, uint64_t flags, bool clo
   ProcessFiles& files = p.files();
   if (!files.attached()) return -kEnoent;
   const uint64_t access = flags & kOAccMode;
-  if (access == kOAccMode) return -kEinval;
+  if (access == kOAccMode) [[unlikely]] return -kEinval;
   SharedPointer<OpenObject> object = SharedPointer<OpenObject>::make(files.allocator(), files.allocator());
-  if (!object || !object->path.assign(virtual_path)) return -kEnomem;
+  if (!object || !object->path.assign(virtual_path)) [[unlikely]] return -kEnomem;
   DescriptorKind kind = DescriptorKind::InputDevice;
   uint64_t token = 0;
   if (virtual_path == kDirectory) {
-    if (access != kORdOnly) return -kEisdir;
+    if (access != kORdOnly) [[unlikely]] return -kEisdir;
     object->directory = UniquePointer<filesystem::IDirectory>::make_as<InputDirectory>(files.allocator());
-    if (!object->directory) return -kEnomem;
+    if (!object->directory) [[unlikely]] return -kEnomem;
     object->readable = true;
     kind = DescriptorKind::Directory;
   } else {
@@ -777,10 +777,10 @@ int64_t input_open(Process& p, StringView virtual_path, uint64_t flags, bool clo
     if (!virtual_path.starts_with(kDirectory) || virtual_path.size() <= kDirectory.size() ||
         !parse_node(virtual_path.without_prefix(kDirectory.size() + 1), &node, &slot) || !slot_present(slot, &info))
       return -kEnoent;
-    if (must_be_directory) return -kEnotdir;
+    if (must_be_directory) [[unlikely]] return -kEnotdir;
     token = __atomic_add_fetch(&g_next_client, 1, __ATOMIC_RELAXED);
     object->input = UniquePointer<InputClient>::make(files.allocator(), node, slot, info, token);
-    if (!object->input) return -kEnomem;
+    if (!object->input) [[unlikely]] return -kEnomem;
     InputClient& c = *object->input;
     c.non_blocking = (flags & kONonBlock) != 0;
     {
@@ -800,7 +800,7 @@ int64_t input_open(Process& p, StringView virtual_path, uint64_t flags, bool clo
     object->writable = access != kORdOnly;
   }
   const int64_t fd = files.install(kind, object, token);
-  if (fd < 0) return -kEmfile;
+  if (fd < 0) [[unlikely]] return -kEmfile;
   files.set_close_on_exec(uint64_t(fd), cloexec);
   return fd;
 }
@@ -808,10 +808,10 @@ int64_t input_open(Process& p, StringView virtual_path, uint64_t flags, bool clo
 uint64_t input_read(Process& p, uint64_t fd, uint64_t buffer, uint64_t count) {
   OpenObject* object = nullptr;
   InputClient* client = client_of(p, fd, &object);
-  if (!client) return error(kEbadf);
-  if (!object->readable) return error(kEbadf);
+  if (!client) [[unlikely]] return error(kEbadf);
+  if (!object->readable) [[unlikely]] return error(kEbadf);
   const uint64_t size = client->kind == NodeKind::Event ? kEventBytes : kJsEventBytes;
-  if (count != 0 && count < size) return error(kEinval);
+  if (count != 0 && count < size) [[unlikely]] return error(kEinval);
   uint8_t chunk[64 * kEventBytes];
   const uint64_t room = count < sizeof chunk ? count : sizeof chunk;
   for (;;) {
@@ -820,7 +820,7 @@ uint64_t input_read(Process& p, uint64_t fd, uint64_t buffer, uint64_t count) {
     {
       kernel::ScopedMutex hold(client->mutex);
       refresh(p, *client);
-      if (client->gone || client->revoked) return error(kEnodev);
+      if (client->gone || client->revoked) [[unlikely]] return error(kEnodev);
       got = take_events(p, *client, ByteView(chunk, room));
       non_blocking = client->non_blocking;
     }
@@ -835,12 +835,12 @@ uint64_t input_read(Process& p, uint64_t fd, uint64_t buffer, uint64_t count) {
 uint64_t input_write(Process& p, uint64_t fd, uint64_t buffer, uint64_t count) {
   OpenObject* object = nullptr;
   InputClient* client = client_of(p, fd, &object);
-  if (!client) return error(kEbadf);
-  if (!object->writable) return error(kEbadf);
-  if (client->kind == NodeKind::Joystick) return error(kEinval);      // (joydev has no write)
-  if (count != 0 && count < kEventBytes) return error(kEinval);
+  if (!client) [[unlikely]] return error(kEbadf);
+  if (!object->writable) [[unlikely]] return error(kEbadf);
+  if (client->kind == NodeKind::Joystick) [[unlikely]] return error(kEinval);      // (joydev has no write)
+  if (count != 0 && count < kEventBytes) [[unlikely]] return error(kEinval);
   kernel::ScopedMutex hold(client->mutex);
-  if (client->gone || client->revoked) return error(kEnodev);
+  if (client->gone || client->revoked) [[unlikely]] return error(kEnodev);
   uint64_t done = 0;
   while (count - done >= kEventBytes) {
     uint8_t raw[kEventBytes];
@@ -871,7 +871,7 @@ uint64_t input_write(Process& p, uint64_t fd, uint64_t buffer, uint64_t count) {
 
 uint64_t input_ioctl(Process& p, uint64_t fd, uint64_t request, uint64_t argument) {
   InputClient* client = client_of(p, fd);
-  if (!client) return error(kEbadf);
+  if (!client) [[unlikely]] return error(kEbadf);
   kernel::ScopedMutex hold(client->mutex);
   refresh(p, *client);
   const uint32_t code = uint32_t(request);      // (the request is an unsigned int)

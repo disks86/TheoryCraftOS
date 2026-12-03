@@ -62,7 +62,7 @@ NATIVE(reference_surface) {
   (void)self; (void)args; (void)argc;
   String text(vm.allocator());
   for (const char* piece : kSurface)
-    if (!text.append(StringView(piece))) return vm.throw_error(script::ErrorKind::RangeError, "out of memory");
+    if (!text.append(StringView(piece))) [[unlikely]] return vm.throw_error(script::ErrorKind::RangeError, "out of memory");
   *result = str_value(vm, text.view());
   return true;
 }

@@ -140,7 +140,7 @@ void Ath10kPci::wake_target_cpu() {
 
 bool ath10k_ce_desc_read(ConstByteView ring, uint32_t index, Ath10kCeDesc* out) {
   ConstByteView bytes;
-  if (!ring.try_subview(uint64_t{index} * kCeDescSize, kCeDescSize, &bytes)) return false;
+  if (!ring.try_subview(uint64_t{index} * kCeDescSize, kCeDescSize, &bytes)) [[unlikely]] return false;
   dma_barrier();
   ByteReader in(bytes);
   out->addr = in.le32();
@@ -151,7 +151,7 @@ bool ath10k_ce_desc_read(ConstByteView ring, uint32_t index, Ath10kCeDesc* out) 
 
 bool ath10k_ce_desc_write(ByteView ring, uint32_t index, const Ath10kCeDesc& desc) {
   ByteView bytes;
-  if (!ring.try_subview(uint64_t{index} * kCeDescSize, kCeDescSize, &bytes)) return false;
+  if (!ring.try_subview(uint64_t{index} * kCeDescSize, kCeDescSize, &bytes)) [[unlikely]] return false;
   ByteWriter out(bytes);
   out.le32(desc.addr);
   out.le16(desc.nbytes);

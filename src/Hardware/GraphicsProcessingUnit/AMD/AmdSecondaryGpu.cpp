@@ -238,14 +238,14 @@ uint32_t Display::default_clock_10khz(uint32_t offset) {
 
 Status Display::start() {
   shutdown();
-  if (!in_.registers || !in_.clock || !in_.allocator || in_.aperture.size() < kApertureBytes) return fail(Status::NoAccess, status_name(Status::NoAccess));
+  if (!in_.registers || !in_.clock || !in_.allocator || in_.aperture.size() < kApertureBytes) [[unlikely]] return fail(Status::NoAccess, status_name(Status::NoAccess));
   allocators::IAllocator& allocator = *in_.allocator;
   IVcnRegisters& r = *in_.registers;
   vbios_ = UniquePointer<ByteBuffer>::make(allocator, allocator);
   host_ = UniquePointer<Host>::make(allocator, r, *in_.clock);
-  if (!vbios_ || !host_ || !vbios_->append(in_.vbios)) return fail(Status::NoAccess, "out of memory");
+  if (!vbios_ || !host_ || !vbios_->append(in_.vbios)) [[unlikely]] return fail(Status::NoAccess, "out of memory");
   bios_ = UniquePointer<AtomBios>::make(allocator, *host_, vbios_->view(), allocator);
-  if (!bios_ || !bios_->valid()) return fail(Status::NoBios, status_name(Status::NoBios));
+  if (!bios_ || !bios_->valid()) [[unlikely]] return fail(Status::NoBios, status_name(Status::NoBios));
 
   const bool dce12 = in_.engine == Engine::Dce12;
   // amdgpu_device_need_post (CIK and later): the video BIOS marks the end of its ASIC_Init in BIOS_SCRATCH_7 (on an ATOM firmware card at the address its
@@ -253,61 +253,61 @@ Status Display::start() {
   uint32_t scratch7 = AmdVbios::kBiosScratch7;
   if (dce12) {
     uint32_t start = 0;
-    if (!scratch_start(&start)) return fail(Status::NoBios, "not an ATOM firmware video BIOS (no firmware_info 3.x with the BIOS scratch registers)");
+    if (!scratch_start(&start)) [[unlikely]] return fail(Status::NoBios, "not an ATOM firmware video BIOS (no firmware_info 3.x with the BIOS scratch registers)");
     scratch7 = start + 7;
   }
   posted_ = false;
   if (!(r.read(scratch7) & AmdVbios::kAsicInitComplete)) {
     const AtomBios::Status post = bios_->asic_init();     // (amdgpu_atom_asic_init on DCE 12 too: amdgpu_device_asic_init for GC 9.0 - 9.4.0)
-    if (post != AtomBios::Status::Ok) return fail(Status::PostFailed, AtomBios::status_name(post));
+    if (post != AtomBios::Status::Ok) [[unlikely]] return fail(Status::PostFailed, AtomBios::status_name(post));
     posted_ = true;
   }
 
   if (dce12) {
     // gmc_v9_0 / mmhub_v1_0: where the POST put video memory, the apertures, the HDP and the display hub (amd_dce12::program_memory)
     map12_ = amd_dce12::read_memory_map(r);
-    if (!map12_.read) return fail(Status::NoMemoryMap, status_name(Status::NoMemoryMap));
+    if (!map12_.read) [[unlikely]] return fail(Status::NoMemoryMap, status_name(Status::NoMemoryMap));
     map_.read = true;
     map_.video_memory_bytes = map12_.video_memory_bytes;
     map_.gpu_base = map12_.gpu_base;
     map_.gpu_top = map12_.gpu_top + (16ull << 20);
-    if (map_.video_memory_bytes < kApertureBytes) return fail(Status::TooLittleMemory, status_name(Status::TooLittleMemory));
-    if (!amd_dce12::program_memory(r, map12_, map12_.gpu_base + kScratchOffset)) return fail(Status::MemoryController, status_name(Status::MemoryController));
+    if (map_.video_memory_bytes < kApertureBytes) [[unlikely]] return fail(Status::TooLittleMemory, status_name(Status::TooLittleMemory));
+    if (!amd_dce12::program_memory(r, map12_, map12_.gpu_base + kScratchOffset)) [[unlikely]] return fail(Status::MemoryController, status_name(Status::MemoryController));
     // read_pipe_fuses (Vega 20): the first pipe that is not fused off
     crtc_ = 0;
     if (in_.pipe_harvesting) {
       const uint32_t fuses = amd_dce12::pipe_fuses(r);
       while (crtc_ < amd_dce12::kMaxPipes && (fuses >> crtc_ & 1)) ++crtc_;
-      if (crtc_ >= amd_dce12::kMaxPipes) return fail(Status::NoPipe, status_name(Status::NoPipe));
+      if (crtc_ >= amd_dce12::kMaxPipes) [[unlikely]] return fail(Status::NoPipe, status_name(Status::NoPipe));
     }
   } else {
     // the memory controller: where the POST put video memory, the system aperture over it (gmc_v8_0_mc_program)
     map_ = amd_read_gmc8_memory_map(r);
-    if (!map_.read) return fail(Status::NoMemoryMap, status_name(Status::NoMemoryMap));
-    if (map_.video_memory_bytes < kApertureBytes) return fail(Status::TooLittleMemory, status_name(Status::TooLittleMemory));
+    if (!map_.read) [[unlikely]] return fail(Status::NoMemoryMap, status_name(Status::NoMemoryMap));
+    if (map_.video_memory_bytes < kApertureBytes) [[unlikely]] return fail(Status::TooLittleMemory, status_name(Status::TooLittleMemory));
     AmdGmc8GartPlan plan;
     plan.vram_start = map_.gpu_base;
     plan.vram_end = map_.gpu_base + map_.video_memory_bytes - 1;
     AmdGmc8 gmc(r, *in_.clock);
-    if (gmc.program_apertures(plan, map_.gpu_base + kScratchOffset, true) == AmdGmc8::Result::BadArgument) return fail(Status::MemoryController, status_name(Status::MemoryController));
+    if (gmc.program_apertures(plan, map_.gpu_base + kScratchOffset, true) == AmdGmc8::Result::BadArgument) [[unlikely]] return fail(Status::MemoryController, status_name(Status::MemoryController));
   }
 
   // the connectors, the display block, the monitors
   connector_count_ = AtomConnectors::parse(vbios_->view(), ArrayView<AtomConnectors::Connector>(connectors_, AtomConnectors::kMaxConnectors));
-  if (connector_count_ == 0) return fail(Status::NoConnectors, status_name(Status::NoConnectors));
+  if (connector_count_ == 0) [[unlikely]] return fail(Status::NoConnectors, status_name(Status::NoConnectors));
   if (dce12) init_display_block12();
   else init_display_block();
   for (uint32_t i = 0; i < connector_count_; ++i) read_monitor(i);
-  if (!pick_output()) return fail(last_, status_);
+  if (!pick_output()) [[unlikely]] return fail(last_, status_);
 
   // the surface and the mode
   const AtomConnectors::Connector& c = connectors_[driven_];
   const CrtcMode& m = modes_[current_].timing;
   bpc_ = monitor_bpc(c.type, true, dp_sink_, monitor_, m.pixel_clock_khz, false);
   if (dce12 && !AtomConnectors::uses_aux(c.type)) bpc_ = 8;     // (no deep colour on TMDS: the DTO resync is not ported)
-  if (!plane_surface(m)) return fail(Status::ModeSet, "the surface does not fit");
+  if (!plane_surface(m)) [[unlikely]] return fail(Status::ModeSet, "the surface does not fit");
   stage_ = dce12 ? program12(c, m) : program(c, m);
-  if (stage_ != ModeStage::Done) return fail(Status::ModeSet, status_name(Status::ModeSet));
+  if (stage_ != ModeStage::Done) [[unlikely]] return fail(Status::ModeSet, status_name(Status::ModeSet));
   running_ = true;
   last_ = Status::Ok;
   status_ = status_name(Status::Ok);
@@ -360,7 +360,7 @@ bool Display::read_monitor(uint32_t index) {
   }
   if (!ok || edid.size() < 128) return false;
   const ConstByteView bytes = edid.view().at_most(kEdidBytes);
-  if (!ArrayView<uint8_t>(edid_bytes_[index]).first(bytes.size()).copy_from(bytes)) return false;
+  if (!ArrayView<uint8_t>(edid_bytes_[index]).first(bytes.size()).copy_from(bytes)) [[unlikely]] return false;
   edid_sizes_[index] = static_cast<uint32_t>(bytes.size());
   return true;
 }
@@ -433,10 +433,10 @@ ModeStage Display::program(const AtomConnectors::Connector& c, const CrtcMode& m
   link_ = LinkTraining();
   uint8_t encoder_mode = 0;
   const uint8_t dig = AtomConnectors::dig_encoder(c);
-  if (!encoder_mode_of(c.type, &encoder_mode) || dig > 5 || mode.pixel_clock_khz == 0) return ModeStage::Unsupported;
+  if (!encoder_mode_of(c.type, &encoder_mode) || dig > 5 || mode.pixel_clock_khz == 0) [[unlikely]] return ModeStage::Unsupported;
   const bool dp = encoder_mode == AmdModeSet::kModeDp;
   uint8_t pll = AmdModeSet::pick_pll(encoder_mode, AtomConnectors::encoder_id(c), AtomConnectors::link_b(c));
-  if (pll == AmdModeSet::kPllInvalid) return ModeStage::Unsupported;
+  if (pll == AmdModeSet::kPllInvalid) [[unlikely]] return ModeStage::Unsupported;
   pll_ = pll;
   ModeSetOutput o = output_of(c, crtc_, encoder_mode, bpc_, pll);
   o.dual_link = encoder_mode == AmdModeSet::kModeDvi && mode.pixel_clock_khz > kTmdsSingleLinkKhz;
@@ -565,7 +565,7 @@ bool Display::scratch_start(uint32_t* scratch) {
   uint8_t frev = 0, crev = 0;
   if (!bios_->data_table_header(kFirmwareInfoTable, &size, &frev, &crev, &start) || frev != 3 || size < kFwiV3MinBytes) return false;
   ConstByteView word;
-  if (!vbios_->view().try_subview(uint64_t{start} + kFwiV3ScratchStart, 4, &word)) return false;
+  if (!vbios_->view().try_subview(uint64_t{start} + kFwiV3ScratchStart, 4, &word)) [[unlikely]] return false;
   const uint32_t value = word[0] | uint32_t{word[1]} << 8 | uint32_t{word[2]} << 16 | uint32_t{word[3]} << 24;
   if (value == 0 || value >= kMaxRegisterDword - 8) return false;
   *scratch = value;
@@ -615,7 +615,7 @@ bool Display::read_ddc12(const AtomConnectors::Connector& c, ByteBuffer* edid) {
   const AtomI2c::PinV21 pin = AtomI2c::lookup_v21(vbios_->view(), c.ddc_id);
   if (!pin.found || pin.shift != 0) return false;           // (the clock pad is bit 0 of its A register: DC_GPIO_DDCnCLK_A)
   const uint32_t line = amd_dce12::ddc_line_of(pin.a_register);
-  if (line >= amd_dce12::kMaxDdc) return false;
+  if (line >= amd_dce12::kMaxDdc) [[unlikely]] return false;
   AtomI2c::Bus bus = amd_dce12::ddc_bus(line);
   bus.hw_capable = (c.ddc_id & 0x80) != 0;                  // I2C_HW_CAP: the pad pair is switched to DDC mode first
   return AmdDdc(*in_.registers, *in_.clock, bus).read_edid(edid);
@@ -627,12 +627,12 @@ ModeStage Display::program12(const AtomConnectors::Connector& c, const CrtcMode&
   link_ = LinkTraining();
   uint8_t encoder_mode = 0;
   const uint8_t dig = AtomConnectors::dig_encoder(c);
-  if (!encoder_mode_of(c.type, &encoder_mode) || dig > 5 || mode.pixel_clock_khz == 0 || mode.interlaced || mode.double_scan || mode.pixel_clock_khz > 0xFFFFFFFFu / 10)
+  if (!encoder_mode_of(c.type, &encoder_mode) || dig > 5 || mode.pixel_clock_khz == 0 || mode.interlaced || mode.double_scan || mode.pixel_clock_khz > 0xFFFFFFFFu / 10) [[unlikely]]
     return ModeStage::Unsupported;
   const bool dp = encoder_mode == AmdModeSet::kModeDp;
   // the clock source (dce112 find_matching_pll / the DP clock source): DP DTO, else the combo PHY PLL of the transmitter (A..F: 20..25)
   const uint8_t pll = AmdModeSet::pick_pll(encoder_mode, AtomConnectors::encoder_id(c), AtomConnectors::link_b(c));
-  if (pll == AmdModeSet::kPllInvalid) return ModeStage::Unsupported;
+  if (pll == AmdModeSet::kPllInvalid) [[unlikely]] return ModeStage::Unsupported;
   pll_ = pll;
   const bool dual_link = encoder_mode == AmdModeSet::kModeDvi && mode.pixel_clock_khz > kTmdsSingleLinkKhz;
   amd_dce12::CommandTables tables(*bios_);
@@ -718,7 +718,7 @@ void Display::disable12(const AtomConnectors::Connector& c) {
 
 Status Display::set_mode(uint32_t index) {
   if (!running_ || driven_ < 0) return Status::NotRunning;
-  if (index >= mode_count_) return Status::BadIndex;
+  if (index >= mode_count_) [[unlikely]] return Status::BadIndex;
   const AtomConnectors::Connector& c = connectors_[driven_];
   const uint32_t old = current_;
   const auto apply = [&](uint32_t i) {
@@ -809,10 +809,10 @@ bool AmdSecondaryGpu::fail(const char* why) {
 }
 
 bool AmdSecondaryGpu::start_display(const amd_secondary::Display::Inputs& inputs) {
-  if (!context_.allocator) return fail("no allocator");
+  if (!context_.allocator) [[unlikely]] return fail("no allocator");
   display_ = UniquePointer<amd_secondary::Display>::make(*context_.allocator, inputs);
-  if (!display_) return fail("out of memory");
-  if (display_->start() != amd_secondary::Status::Ok) return fail(display_->status());
+  if (!display_) [[unlikely]] return fail("out of memory");
+  if (display_->start() != amd_secondary::Status::Ok) [[unlikely]] return fail(display_->status());
   set_video_memory_total(display_->memory_map().video_memory_bytes);
   order();
   show();
@@ -919,7 +919,7 @@ void AmdSecondaryGpu::present() {
 }
 
 bool AmdSecondaryGpu::pci_location(PciAddress* out) const {
-  if (!out) return false;
+  if (!out) [[unlikely]] return false;
   *out = context_.device.address;
   return true;
 }

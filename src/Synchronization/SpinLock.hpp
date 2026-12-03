@@ -44,7 +44,7 @@ class SpinLock {
     // Check for recursive locking attempt. locked_ and owner_core_ are also touched by other
     // cores, so read them atomically (plain reads would be a data race with their atomic ops).
     if (__atomic_load_n(&locked_, __ATOMIC_ACQUIRE) &&
-        __atomic_load_n(&owner_core_, __ATOMIC_ACQUIRE) == cpu_.current_core()) {
+        __atomic_load_n(&owner_core_, __ATOMIC_ACQUIRE) == cpu_.current_core()) [[unlikely]] {
       // Recursive lock attempt - this would deadlock!
       kernel::panic("Recursive spinlock attempt detected", nullptr);
     }
@@ -69,7 +69,7 @@ class SpinLock {
   void unlock() {
     const uint64_t flags = saved_flags_;
     // Verify that the unlocking core is the same one that locked it (atomic read).
-    if (__atomic_load_n(&owner_core_, __ATOMIC_ACQUIRE) != cpu_.current_core()) {
+    if (__atomic_load_n(&owner_core_, __ATOMIC_ACQUIRE) != cpu_.current_core()) [[unlikely]] {
       kernel::panic("Unlocking from wrong core", nullptr);
     }
     // Forget the owner BEFORE letting go: once the lock is free another core can take it and record itself as the owner, and clearing the field after

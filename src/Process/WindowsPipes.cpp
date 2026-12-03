@@ -65,7 +65,7 @@ struct PipeRef {
 bool pipe_reference(Process& p, uint64_t attributes, PipeRef* ref) {
   if (attributes == 0) return false;
   uint64_t name_at = 0, root = 0;
-  if (!p.read_user_u64(attributes + 16, &name_at)) return false;
+  if (!p.read_user_u64(attributes + 16, &name_at)) [[unlikely]] return false;
   p.read_user_u64(attributes + 8, &root);
   String text(p.files().allocator());
   if (name_at != 0 && read_unicode_string_argument(p, name_at, &text) != kSuccess) return false;
@@ -278,7 +278,7 @@ uint32_t nt_create_named_pipe_file(Process& p, const SyscallRequest& r) {
   if (!(options & 0x30)) server_token |= kAsyncIo;      // (not FILE_SYNCHRONOUS_IO_ALERT or _NONALERT: the calls are overlapped)
   if (options & 0x10) server_token |= kAlertIo;
   uint32_t status = give_pipe_handle(p, server_token, wants_inherit(p, r.args[2]), &handle);
-  if (status != kSuccess) { objects->release_pipe_end(c.id, 0); return status; }
+  if (status != kSuccess) [[unlikely]] { objects->release_pipe_end(c.id, 0); return status; }
   set_pipe_rights(p, handle, uint32_t(r.args[1]));
   if (!p.write_user_u64(r.args[0], handle)) { p.close_descriptor(handle / 4 - 1); return kAccessViolation; }
   put_io_status(p, status_block, kSuccess, 2);      // FILE_CREATED
@@ -473,7 +473,7 @@ uint32_t pipe_io(Process& p, uint64_t slot, bool write, uint64_t status_block, u
     });
     if (status == kTimeout) status = kPipeEmpty;
   }
-  if (status != kSuccess) {
+  if (status != kSuccess) [[unlikely]] {
     if (status_block != 0 && status != 0xC0) {
       put_io_status(p, status_block, status, status == kMoreData ? done : 0);      // (the part that was read)
     }

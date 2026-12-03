@@ -34,7 +34,7 @@ bool ws_base64(ConstByteView bytes, String* out) {
     const uint32_t b0 = bytes[i], b1 = i + 1 < bytes.size() ? bytes[i + 1] : 0, b2 = i + 2 < bytes.size() ? bytes[i + 2] : 0;
     const uint32_t v = (b0 << 16) | (b1 << 8) | b2;
     if (!out->push_back(kAlphabet[(v >> 18) & 63]) || !out->push_back(kAlphabet[(v >> 12) & 63]) || !out->push_back(i + 1 < bytes.size() ? kAlphabet[(v >> 6) & 63] : '=') ||
-        !out->push_back(i + 2 < bytes.size() ? kAlphabet[v & 63] : '='))
+        !out->push_back(i + 2 < bytes.size() ? kAlphabet[v & 63] : '=')) [[unlikely]]
       return false;
   }
   return true;
@@ -63,7 +63,7 @@ bool ws_utf8_valid(ConstByteView text) {
     else if (c >= 0xE0 && c <= 0xEF) { extra = 2; minimum = 0x800; cp = c & 0x0F; }
     else if (c >= 0xF0 && c <= 0xF4) { extra = 3; minimum = 0x10000; cp = c & 0x07; }
     else return false;
-    if (i + extra >= text.size()) return false;
+    if (i + extra >= text.size()) [[unlikely]] return false;
     for (uint32_t k = 1; k <= extra; ++k) {
       const uint8_t d = text[i + k];
       if ((d & 0xC0) != 0x80) return false;
@@ -108,9 +108,9 @@ bool WsReader::feed(ConstByteView data) {
   // drop what was processed: all of it is the usual case, a long processed prefix is copied away
   if (pos_ > 0 && (pos_ == in_.size() || pos_ >= (64u << 10))) {
     ByteBuffer rest(allocator_);
-    if (pos_ < in_.size() && !rest.append(in_.view().subview(pos_))) return false;
+    if (pos_ < in_.size() && !rest.append(in_.view().subview(pos_))) [[unlikely]] return false;
     in_.clear();
-    if (!in_.append(rest.view())) return false;
+    if (!in_.append(rest.view())) [[unlikely]] return false;
     pos_ = 0;
   }
   return in_.append(data);
@@ -125,29 +125,29 @@ WsEvent WsReader::next() {
     const uint8_t b0 = all[0], b1 = all[1];
     const bool fin = (b0 & 0x80) != 0, rsv1 = (b0 & 0x40) != 0, rsv2 = (b0 & 0x20) != 0, rsv3 = (b0 & 0x10) != 0;
     const uint8_t opcode = b0 & 0x0F;
-    if ((b1 & 0x80) != 0 || rsv2 || rsv3) return fail(kWsProtocolError);   // a server must not mask; reserved bits mean an extension nobody agreed to
+    if ((b1 & 0x80) != 0 || rsv2 || rsv3) [[unlikely]] return fail(kWsProtocolError);   // a server must not mask; reserved bits mean an extension nobody agreed to
     uint64_t length = b1 & 0x7F;
     uint64_t header = 2;
     if (length == 126) {
       if (all.size() < 4) return none;
       length = (uint64_t{all[2]} << 8) | all[3];
       header = 4;
-      if (length < 126) return fail(kWsProtocolError);   // (not the shortest form)
+      if (length < 126) [[unlikely]] return fail(kWsProtocolError);   // (not the shortest form)
     } else if (length == 127) {
       if (all.size() < 10) return none;
       length = 0;
       for (int i = 0; i < 8; ++i) length = (length << 8) | all[2 + i];
       header = 10;
-      if ((length >> 63) != 0 || length < 0x10000) return fail(kWsProtocolError);
+      if ((length >> 63) != 0 || length < 0x10000) [[unlikely]] return fail(kWsProtocolError);
     }
     const bool control = (opcode & 0x08) != 0;
     if (control) {
-      if (!fin || length > 125 || rsv1) return fail(kWsProtocolError);
-      if (opcode != 8 && opcode != 9 && opcode != 10) return fail(kWsProtocolError);
+      if (!fin || length > 125 || rsv1) [[unlikely]] return fail(kWsProtocolError);
+      if (opcode != 8 && opcode != 9 && opcode != 10) [[unlikely]] return fail(kWsProtocolError);
     } else {
-      if (opcode > 2) return fail(kWsProtocolError);
-      if (rsv1 && (!deflate_ || opcode == 0)) return fail(kWsProtocolError);
-      if (length > max_message_ || message_.size() + length > max_message_) return fail(kWsTooBig);
+      if (opcode > 2) [[unlikely]] return fail(kWsProtocolError);
+      if (rsv1 && (!deflate_ || opcode == 0)) [[unlikely]] return fail(kWsProtocolError);
+      if (length > max_message_ || message_.size() + length > max_message_) [[unlikely]] return fail(kWsTooBig);
     }
     if (all.size() < header + length) return none;
     const ConstByteView payload = all.subview(header, length);
@@ -162,12 +162,12 @@ WsEvent WsReader::next() {
       } else {
         e.kind = WsEvent::Kind::Close;
         e.code = kWsNoStatus;
-        if (payload.size() == 1) return fail(kWsProtocolError);
+        if (payload.size() == 1) [[unlikely]] return fail(kWsProtocolError);
         if (payload.size() >= 2) {
           e.code = static_cast<uint16_t>((payload[0] << 8) | payload[1]);
           e.payload = payload.subview(2);
-          if (!ws_close_code_valid(e.code)) return fail(kWsProtocolError);
-          if (!ws_utf8_valid(e.payload)) return fail(kWsInvalidPayload);
+          if (!ws_close_code_valid(e.code)) [[unlikely]] return fail(kWsProtocolError);
+          if (!ws_utf8_valid(e.payload)) [[unlikely]] return fail(kWsInvalidPayload);
         } else {
           e.payload = ConstByteView();
         }
@@ -177,15 +177,15 @@ WsEvent WsReader::next() {
     }
     // data
     if (opcode != 0) {
-      if (in_message_) return fail(kWsProtocolError);   // a new message while one is unfinished
+      if (in_message_) [[unlikely]] return fail(kWsProtocolError);   // a new message while one is unfinished
       in_message_ = true;
       message_text_ = opcode == 1;
       message_compressed_ = rsv1;
       message_.clear();
-    } else if (!in_message_) {
+    } else if (!in_message_) [[unlikely]] {
       return fail(kWsProtocolError);                    // a continuation with nothing to continue
     }
-    if (!message_.append(payload)) return fail(kWsInternalError);
+    if (!message_.append(payload)) [[unlikely]] return fail(kWsInternalError);
     if (!fin) continue;
     in_message_ = false;
     ConstByteView data = message_.view();
@@ -194,11 +194,11 @@ WsEvent WsReader::next() {
       ByteBuffer with_tail(allocator_);
       static const uint8_t kTail[4] = {0x00, 0x00, 0xFF, 0xFF};
       inflated_.clear();
-      if (!with_tail.append(data) || !with_tail.append(ConstByteView(kTail, 4))) return fail(kWsInternalError);
-      if (!media::inflate_message(with_tail.view(), &inflated_, max_message_)) return fail(inflated_.size() >= max_message_ ? kWsTooBig : kWsInvalidPayload);
+      if (!with_tail.append(data) || !with_tail.append(ConstByteView(kTail, 4))) [[unlikely]] return fail(kWsInternalError);
+      if (!media::inflate_message(with_tail.view(), &inflated_, max_message_)) [[unlikely]] return fail(inflated_.size() >= max_message_ ? kWsTooBig : kWsInvalidPayload);
       data = inflated_.view();
     }
-    if (message_text_ && !ws_utf8_valid(data)) return fail(kWsInvalidPayload);
+    if (message_text_ && !ws_utf8_valid(data)) [[unlikely]] return fail(kWsInvalidPayload);
     e.kind = WsEvent::Kind::Message;
     e.text = message_text_;
     e.payload = data;

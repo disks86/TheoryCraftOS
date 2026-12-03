@@ -125,7 +125,7 @@ UniquePointer<UsbCdcAcm> UsbCdcAcm::open_device(IUsbHostController& host, uint32
   if (!find_usb_acm_function(ConstByteView(config).at_most(length), &f)) return UniquePointer<UsbCdcAcm>();
   const uint16_t vendor = device.vendor_id, product = device.product_id;   // (copies: the descriptor is packed)
   UniquePointer<UsbCdcAcm> acm = UniquePointer<UsbCdcAcm>::make(allocator, host, port, f, allocator, vendor, product);
-  if (!acm || !acm->initialize()) return UniquePointer<UsbCdcAcm>();
+  if (!acm || !acm->initialize()) [[unlikely]] return UniquePointer<UsbCdcAcm>();
   return acm;
 }
 
@@ -148,12 +148,12 @@ void UsbCdcAcm::set_name(const char* name) {
 
 bool UsbCdcAcm::initialize() {
   if (ready_) return true;
-  if (!rx_.allocate(allocator_, kQueue) || !tx_.allocate(allocator_, kQueue)) return false;
+  if (!rx_.allocate(allocator_, kQueue) || !tx_.allocate(allocator_, kQueue)) [[unlikely]] return false;
   staging_ = allocate_dma_view<uint8_t>(allocator_, kStaging, 64);
   if (staging_.empty()) return false;
   if (!host_.set_configuration(port_, function_.configuration)) return false;
-  if (!host_.start_bulk_endpoint(port_, function_.out_endpoint, function_.out_max_packet)) return false;
-  if (!host_.start_bulk_in_stream(port_, function_.in_endpoint, function_.in_max_packet)) return false;   // (receiving without waiting)
+  if (!host_.start_bulk_endpoint(port_, function_.out_endpoint, function_.out_max_packet)) [[unlikely]] return false;
+  if (!host_.start_bulk_in_stream(port_, function_.in_endpoint, function_.in_max_packet)) [[unlikely]] return false;   // (receiving without waiting)
   if (function_.notify_endpoint)
     (void)host_.start_interrupt_in(port_, function_.notify_endpoint, function_.notify_max_packet, function_.notify_interval);   // (no lines without it: fine)
   ready_ = true;
@@ -170,7 +170,7 @@ bool UsbCdcAcm::control(uint8_t request, uint16_t value) {
 
 bool UsbCdcAcm::send_line_coding(const SerialConfig& config) {
   uint8_t coding[7];
-  if (!encode_line_coding(config, ByteView(coding))) return false;
+  if (!encode_line_coding(config, ByteView(coding))) [[unlikely]] return false;
   // (A device without line coding support - bit 1 of its capabilities clear - ignores it or stalls; neither stops the port working.)
   const bool ok = host_.control_out_data(port_, kClassInterfaceOut, kSetLineCoding, 0, function_.control_interface, ConstByteView(coding));
   return ok || !(function_.capabilities & 0x02);

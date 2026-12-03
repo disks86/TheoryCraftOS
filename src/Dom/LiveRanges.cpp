@@ -30,7 +30,7 @@ Optional<uint32_t> LiveRanges::add_range(Node* node, const void* owner) {
   if (!node || !owner) return {};
   uint32_t id = free_range_hint_;
   while (id < ranges_.count() && ranges_[id].owner) ++id;
-  if (id == ranges_.count() && !ranges_.push_back(LiveRange{})) return {};
+  if (id == ranges_.count() && !ranges_.push_back(LiveRange{})) [[unlikely]] return {};
   LiveRange& r = ranges_[id];
   r.start = r.end = node;
   r.start_offset = r.end_offset = 0;
@@ -45,7 +45,7 @@ Optional<uint32_t> LiveRanges::add_iterator(Node* root, const void* owner) {
   if (!root || !owner) return {};
   uint32_t id = free_iterator_hint_;
   while (id < iterators_.count() && iterators_[id].owner) ++id;
-  if (id == iterators_.count() && !iterators_.push_back(LiveIterator{})) return {};
+  if (id == iterators_.count() && !iterators_.push_back(LiveIterator{})) [[unlikely]] return {};
   LiveIterator& it = iterators_[id];
   it.root = it.reference = root;
   it.before = true;

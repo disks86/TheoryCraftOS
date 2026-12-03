@@ -189,7 +189,7 @@ bool read_scaling_list(BitReader& br, int size, uint8_t* raster, bool* use_defau
     vals[j] = next == 0 ? last : next;
     last = vals[j];
   }
-  if (br.error()) return false;
+  if (br.error()) [[unlikely]] return false;
   unzigzag_list(vals, size, raster);
   return true;
 }
@@ -251,7 +251,7 @@ bool ParameterSets::parse_sps(BitReader& br) {
         raw.present[i] = br.u(1) != 0;
         if (!raw.present[i]) continue;
         bool ok = i < 6 ? read_scaling_list(br, 16, raw.l4[i], &raw.use_default[i]) : read_scaling_list(br, 64, raw.l8[i - 6], &raw.use_default[i]);
-        if (!ok) return false;
+        if (!ok) [[unlikely]] return false;
       }
       resolve_scaling(raw, true, nullptr, nullptr, s.list4, s.list8);
     }
@@ -279,7 +279,7 @@ bool ParameterSets::parse_sps(BitReader& br) {
   s.frame_mbs_only = br.u(1) != 0;
   if (!s.frame_mbs_only) s.mbaff = br.u(1) != 0;
   s.direct_8x8_inference = br.u(1) != 0;
-  if (br.error() || s.max_num_ref_frames > 16) return false;
+  if (br.error() || s.max_num_ref_frames > 16) [[unlikely]] return false;
   s.mb_w = w;
   s.mb_h = hmap * (s.frame_mbs_only ? 1 : 2);
   if (w < 1 || s.mb_h < 1 || static_cast<int64_t>(w) * s.mb_h > kMaxMbs || w > 1024 || s.mb_h > 1024) return false;
@@ -381,7 +381,7 @@ bool ParameterSets::parse_pps(BitReader& br) {
   p.deblocking_control = br.u(1) != 0;
   p.constrained_intra_pred = br.u(1) != 0;
   p.redundant_pic_cnt_present = br.u(1) != 0;
-  if (br.error() || p.num_ref_idx_default[0] > kMaxRefs || p.num_ref_idx_default[1] > kMaxRefs) return false;
+  if (br.error() || p.num_ref_idx_default[0] > kMaxRefs || p.num_ref_idx_default[1] > kMaxRefs) [[unlikely]] return false;
   ScalingRaw raw = {};
   if (br.more_rbsp_data()) {
     p.transform_8x8 = br.u(1) != 0;
@@ -392,12 +392,12 @@ bool ParameterSets::parse_pps(BitReader& br) {
         raw.present[i] = br.u(1) != 0;
         if (!raw.present[i]) continue;
         bool ok = i < 6 ? read_scaling_list(br, 16, raw.l4[i], &raw.use_default[i]) : read_scaling_list(br, 64, raw.l8[i - 6], &raw.use_default[i]);
-        if (!ok) return false;
+        if (!ok) [[unlikely]] return false;
       }
     }
     p.chroma_qp_offset[1] = br.se();
   }
-  if (br.error()) return false;
+  if (br.error()) [[unlikely]] return false;
   // The final lists depend on the sequence parameter set; keep the raw ones until a picture starts.
   for (int i = 0; i < 6; ++i)
     for (int k = 0; k < 16; ++k) p.list4[i][k] = raw.use_default[i] ? 0 : raw.l4[i][k];
@@ -483,10 +483,10 @@ bool Core::configure(ConstByteView avcc) {
   for (int pass = 0; pass < 2; ++pass) {
     int count = pass == 0 ? n_sps : (pos < avcc.size() ? avcc[pos++] : 0);
     for (int i = 0; i < count; ++i) {
-      if (pos + 2 > avcc.size()) return false;
+      if (pos + 2 > avcc.size()) [[unlikely]] return false;
       const uint64_t len = (static_cast<uint64_t>(avcc[pos]) << 8) | avcc[pos + 1];
       pos += 2;
-      if (pos + len > avcc.size()) return false;
+      if (pos + len > avcc.size()) [[unlikely]] return false;
       if (!handle_nal(avcc.data() + pos, len, 0)) return false;
       pos += len;
     }
@@ -626,7 +626,7 @@ bool ParameterSets::parse_slice_header(BitReader& br, SliceHeader* sh) const {
       sh->num_ref_idx[0] = static_cast<int>(br.ue()) + 1;
       if (sh->type == kSliceB) sh->num_ref_idx[1] = static_cast<int>(br.ue()) + 1;
     }
-    if (sh->num_ref_idx[0] > kMaxRefs || sh->num_ref_idx[1] > kMaxRefs) return false;
+    if (sh->num_ref_idx[0] > kMaxRefs || sh->num_ref_idx[1] > kMaxRefs) [[unlikely]] return false;
   }
   if (sh->type != kSliceB) sh->num_ref_idx[1] = 0;
   if (sh->type == kSliceI) sh->num_ref_idx[0] = 0;
@@ -729,7 +729,7 @@ bool Core::allocate_pictures() {
     p.stride = s.mb_w * 16;
     p.cstride = s.mb_w * 8;
   }
-  if (!mbs_.alloc(allocator_, static_cast<uint64_t>(s.mb_w) * s.mb_h)) return false;
+  if (!mbs_.alloc(allocator_, static_cast<uint64_t>(s.mb_w) * s.mb_h)) [[unlikely]] return false;
   mb_w_ = s.mb_w;
   mb_h_ = s.mb_h;
   cur_ = nullptr;
@@ -754,7 +754,7 @@ bool Core::prepare_non_existing(void* context, PictureInfo* frame, const Picture
   Picture* p = static_cast<Picture*>(frame);   // every slot of the buffer is one of our pictures
   p->alias = false;
   p->has_key = false;
-  if (!core.alloc_picture(p)) return false;
+  if (!core.alloc_picture(p)) [[unlikely]] return false;
   const Picture* prev = static_cast<const Picture*>(previous);
   if (prev && prev != p && prev->has_memory) return core.copy_picture(p, *prev);
   if (prev != p) core.make_grey(p);
@@ -764,8 +764,8 @@ bool Core::prepare_non_existing(void* context, PictureInfo* frame, const Picture
 // The samples and motion of `from` (the same size: every picture has the sequence's size) into `to`. (Direct prediction reads a "non-existing" frame as intra
 // whatever its motion says.)
 bool Core::copy_picture(Picture* to, const Picture& from) {
-  if (!to->y.view().copy_from(from.y.view()) || !to->u.view().copy_from(from.u.view()) || !to->v.view().copy_from(from.v.view())) return false;
-  if (!to->motion.view().copy_from(from.motion.view())) return false;
+  if (!to->y.view().copy_from(from.y.view()) || !to->u.view().copy_from(from.u.view()) || !to->v.view().copy_from(from.v.view())) [[unlikely]] return false;
+  if (!to->motion.view().copy_from(from.motion.view())) [[unlikely]] return false;
   to->keyframe = from.keyframe;
   return true;
 }
@@ -797,7 +797,7 @@ bool Core::start_picture(const SliceHeader& sh, int64_t pts) {
     dpb_.bump_output(true);
     sp_ = &s;
     dpb_.set_sps(sp_);
-    if (!allocate_pictures()) {
+    if (!allocate_pictures()) [[unlikely]] {
       sp_ = nullptr;
       return false;
     }
@@ -828,7 +828,7 @@ bool Core::start_picture(const SliceHeader& sh, int64_t pts) {
   Picture* pic = static_cast<Picture*>(info);  // every slot of the buffer is one of our pictures
   pic->alias = false;
   const bool second = dpb_.second_field();
-  if (!second && !alloc_picture(pic)) {
+  if (!second && !alloc_picture(pic)) [[unlikely]] {
     dpb_.abort_picture();
     if (ext_) ext_no_memory_ = true;
     return false;
@@ -1150,7 +1150,7 @@ bool H264Decoder::receive(VideoFrame* frame) { return core_ && core_->receive(fr
 
 H264Decoder::ExternalStatus H264Decoder::decode_external(ConstByteView access_unit, const ExternalPicture& picture, VideoFrame* decoded, int* structure) {
   if (!core_) core_ = UniquePointer<h264::Core>::make(allocator_, allocator_);
-  if (!core_) return ExternalStatus::NoMemory;
+  if (!core_) [[unlikely]] return ExternalStatus::NoMemory;
   return core_->decode_external(access_unit, picture, decoded, structure);
 }
 

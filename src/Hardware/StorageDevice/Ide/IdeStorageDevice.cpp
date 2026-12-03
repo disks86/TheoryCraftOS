@@ -231,7 +231,7 @@ bool IdeStorageDevice::transfer(bool write, uint64_t lba, uint32_t blocks, ByteV
       if (!wait_data_ready()) return false;
       if (write) {
         for (int i = 0; i < 256; ++i) port.write16(out_stream.le16());
-        if (!out_stream.ok()) return false;
+        if (!out_stream.ok()) [[unlikely]] return false;
       } else {
         for (int i = 0; i < 256; ++i) {
           const uint16_t w = port.read16();

@@ -35,15 +35,15 @@ int64_t Memory::grow(uint32_t delta_pages) {
   const uint64_t old_pages = size / kPageSize;
   const uint64_t limit = has_max ? max_pages : kMaxPages;
   const uint64_t wanted = old_pages + delta_pages;
-  if (wanted > limit || wanted > kMaxPages) return -1;
+  if (wanted > limit || wanted > kMaxPages) [[unlikely]] return -1;
   if (delta_pages == 0) return static_cast<int64_t>(old_pages);
   if (store && store->memory_pages_in_use() + delta_pages > store->page_budget()) return -1;
   const uint64_t new_size = wanted * kPageSize;
   if (resize) {
-    if (!resize(*this, new_size)) return -1;
+    if (!resize(*this, new_size)) [[unlikely]] return -1;
   } else {
     uint8_t* fresh = static_cast<uint8_t*>(store->allocator().allocate(new_size));
-    if (!fresh) return -1;
+    if (!fresh) [[unlikely]] return -1;
     ArrayView<uint8_t> view(fresh, new_size);
     if (size) view.first(size).copy_from(ConstByteView(data, size));
     view.subview(size).fill(0);
@@ -58,8 +58,8 @@ int64_t Memory::grow(uint32_t delta_pages) {
 int64_t Table::grow(uint32_t delta, uint64_t init) {
   const uint64_t old_size = items.count();
   const uint64_t limit = has_max && max < kMaxTableElements ? max : kMaxTableElements;
-  if (old_size + delta > limit) return -1;
-  if (!items.reserve(old_size + delta)) return -1;
+  if (old_size + delta > limit) [[unlikely]] return -1;
+  if (!items.reserve(old_size + delta)) [[unlikely]] return -1;
   for (uint32_t i = 0; i < delta; ++i) items.push_back(init);
   return static_cast<int64_t>(old_size);
 }
@@ -137,9 +137,9 @@ const FuncSig* Store::intern_sig(const FuncSig& sig) {
   for (uint64_t i = 0; i < sigs_.count(); ++i)
     if (sigs_[i]->equals(sig)) return sigs_[i].get();
   UniquePointer<FuncSig> copy = UniquePointer<FuncSig>::make(allocator_, allocator_);
-  if (!copy || !copy->assign(sig)) return nullptr;
+  if (!copy || !copy->assign(sig)) [[unlikely]] return nullptr;
   const FuncSig* result = copy.get();
-  if (!sigs_.push_back(util::move(copy))) return nullptr;
+  if (!sigs_.push_back(util::move(copy))) [[unlikely]] return nullptr;
   return result;
 }
 
@@ -147,7 +147,7 @@ Memory* Store::new_memory(const MemType& type, bool (*resize)(Memory&, uint64_t)
   const uint64_t pages = type.limits.min;
   if (pages_in_use_ + pages > page_budget_) return nullptr;
   UniquePointer<Memory> m = UniquePointer<Memory>::make(allocator_);
-  if (!m) return nullptr;
+  if (!m) [[unlikely]] return nullptr;
   m->store = this;
   m->has_max = type.limits.has_max;
   m->max_pages = type.limits.has_max ? type.limits.max : kMaxPages;
@@ -156,7 +156,7 @@ Memory* Store::new_memory(const MemType& type, bool (*resize)(Memory&, uint64_t)
   m->resize = resize;
   const uint64_t bytes = pages * kPageSize;
   if (resize) {
-    if (!resize(*m, bytes)) {
+    if (!resize(*m, bytes)) [[unlikely]] {
       m->resize = nullptr;   // (nothing was allocated that the destructor would free)
       return nullptr;
     }
@@ -168,51 +168,51 @@ Memory* Store::new_memory(const MemType& type, bool (*resize)(Memory&, uint64_t)
   }
   pages_in_use_ += pages;
   Memory* result = m.get();
-  if (!memories_.push_back(util::move(m))) return nullptr;
+  if (!memories_.push_back(util::move(m))) [[unlikely]] return nullptr;
   return result;
 }
 
 Table* Store::new_table(const TableType& type, uint64_t init) {
-  if (type.limits.min > kMaxTableElements) return nullptr;
+  if (type.limits.min > kMaxTableElements) [[unlikely]] return nullptr;
   UniquePointer<Table> t = UniquePointer<Table>::make(allocator_, allocator_);
-  if (!t) return nullptr;
+  if (!t) [[unlikely]] return nullptr;
   t->elem = type.elem;
   t->has_max = type.limits.has_max;
   t->max = type.limits.has_max ? type.limits.max : kMaxTableSize;
-  if (!t->items.reserve(type.limits.min)) return nullptr;
+  if (!t->items.reserve(type.limits.min)) [[unlikely]] return nullptr;
   for (uint32_t i = 0; i < type.limits.min; ++i) t->items.push_back(init);
   Table* result = t.get();
-  if (!tables_.push_back(util::move(t))) return nullptr;
+  if (!tables_.push_back(util::move(t))) [[unlikely]] return nullptr;
   return result;
 }
 
 Global* Store::new_global(const GlobalType& type, const Slot& value) {
   UniquePointer<Global> g = UniquePointer<Global>::make(allocator_);
-  if (!g) return nullptr;
+  if (!g) [[unlikely]] return nullptr;
   g->type = type;
   g->value = value;
   Global* result = g.get();
-  if (!globals_.push_back(util::move(g))) return nullptr;
+  if (!globals_.push_back(util::move(g))) [[unlikely]] return nullptr;
   return result;
 }
 
 FuncInst* Store::new_host_function(const FuncSig* sig, uint32_t host_id, void* host) {
   UniquePointer<FuncInst> f = UniquePointer<FuncInst>::make(allocator_);
-  if (!f) return nullptr;
+  if (!f) [[unlikely]] return nullptr;
   f->sig = sig;
   f->host_id = host_id;
   f->host = host;
   FuncInst* result = f.get();
-  if (!funcs_.push_back(util::move(f))) return nullptr;
+  if (!funcs_.push_back(util::move(f))) [[unlikely]] return nullptr;
   return result;
 }
 
 Tag* Store::new_tag(const FuncSig* sig) {
   UniquePointer<Tag> t = UniquePointer<Tag>::make(allocator_);
-  if (!t) return nullptr;
+  if (!t) [[unlikely]] return nullptr;
   t->sig = sig;
   Tag* result = t.get();
-  if (!tags_.push_back(util::move(t))) return nullptr;
+  if (!tags_.push_back(util::move(t))) [[unlikely]] return nullptr;
   return result;
 }
 
@@ -223,11 +223,11 @@ constexpr uint64_t kMaxExceptions = 1u << 22;   // (exceptions that something re
 ExnObj* Store::new_exception(Tag* tag, const Slot* values, uint32_t count) {
   ExnObj* e;
   if (!free_exceptions_.count()) {
-    if (exceptions_.count() >= kMaxExceptions) return nullptr;
+    if (exceptions_.count() >= kMaxExceptions) [[unlikely]] return nullptr;
     UniquePointer<ExnObj> fresh = UniquePointer<ExnObj>::make(allocator_, allocator_);
-    if (!fresh) return nullptr;
+    if (!fresh) [[unlikely]] return nullptr;
     e = fresh.get();
-    if (!exceptions_.push_back(util::move(fresh))) return nullptr;
+    if (!exceptions_.push_back(util::move(fresh))) [[unlikely]] return nullptr;
   } else {
     e = free_exceptions_[free_exceptions_.count() - 1];
     free_exceptions_.remove_at(free_exceptions_.count() - 1);
@@ -237,7 +237,7 @@ ExnObj* Store::new_exception(Tag* tag, const Slot* values, uint32_t count) {
   e->referenced = false;
   e->values.clear();
   for (uint32_t i = 0; i < count; ++i)
-    if (!e->values.push_back(values[i])) return nullptr;
+    if (!e->values.push_back(values[i])) [[unlikely]] return nullptr;
   return e;
 }
 
@@ -361,7 +361,7 @@ bool Store::instantiate(const SharedPointer<Module>& module, ArrayView<const Ext
     return false;
   }
   UniquePointer<Instance> owned = UniquePointer<Instance>::make(allocator_, allocator_);
-  if (!owned) {
+  if (!owned) [[unlikely]] {
     error->assign(kTrapOutOfMemory);
     return false;
   }
@@ -439,7 +439,7 @@ bool Store::instantiate(const SharedPointer<Module>& module, ArrayView<const Ext
   // functions the module defines
   for (uint64_t i = 0; i < m.codes.count(); ++i) {
     UniquePointer<FuncInst> f = UniquePointer<FuncInst>::make(allocator_);
-    if (!f) {
+    if (!f) [[unlikely]] {
       error->assign(kTrapOutOfMemory);
       return false;
     }
@@ -448,7 +448,7 @@ bool Store::instantiate(const SharedPointer<Module>& module, ArrayView<const Ext
     f->instance = &inst;
     f->index = static_cast<uint32_t>(m.imported_funcs + i);
     FuncInst* raw = f.get();
-    if (!funcs_.push_back(util::move(f)) || !inst.funcs.push_back(raw)) {
+    if (!funcs_.push_back(util::move(f)) || !inst.funcs.push_back(raw)) [[unlikely]] {
       error->assign(kTrapOutOfMemory);
       return false;
     }
@@ -490,7 +490,7 @@ bool Store::instantiate(const SharedPointer<Module>& module, ArrayView<const Ext
   for (uint64_t i = 0; i < m.elems.count(); ++i) inst.dropped_elems.push_back(0);
   for (uint64_t i = 0; i < m.datas.count(); ++i) inst.dropped_datas.push_back(0);
   Instance* result = owned.get();
-  if (!instances_.push_back(util::move(owned))) {
+  if (!instances_.push_back(util::move(owned))) [[unlikely]] {
     error->assign(kTrapOutOfMemory);
     return false;
   }
@@ -568,7 +568,7 @@ uint64_t Store::jit_entries() const { return machine_ ? machine_->jit().entries(
 Status Store::invoke(FuncInst& function, const Slot* args, Slot* results, const char** trap) {
   if (!machine_) {
     machine_ = UniquePointer<Machine>::make(allocator_, *this);
-    if (!machine_) {
+    if (!machine_) [[unlikely]] {
       *trap = kTrapOutOfMemory;
       return Status::Trap;
     }
@@ -580,24 +580,24 @@ Status Store::invoke(FuncInst& function, const Slot* args, Slot* results, const 
 
 Status Machine::invoke(FuncInst& f, const Slot* args, Slot* results, const char** trap) {
   *trap = nullptr;
-  if (!prepare()) {
+  if (!prepare()) [[unlikely]] {
     *trap = kTrapOutOfMemory;
     return Status::Trap;
   }
-  if (host_depth_ >= kMaxHostDepth) {
+  if (host_depth_ >= kMaxHostDepth) [[unlikely]] {
     *trap = kTrapStack;
     return Status::Trap;
   }
   const uint32_t np = f.sig->nparams, nr = f.sig->nresults;
   Slot* base = sp_;
-  if (base + np + 1 > stack_ + kStackSlots) {
+  if (base + np + 1 > stack_ + kStackSlots) [[unlikely]] {
     *trap = kTrapStack;
     return Status::Trap;
   }
   for (uint32_t i = 0; i < np; ++i) base[i] = args[i];
   if (!f.code) {   // a host function called straight away
     SmallArray<Slot, 8> tmp(store_.allocator(), nr);
-    if (!tmp.ok()) {
+    if (!tmp.ok()) [[unlikely]] {
       *trap = kTrapOutOfMemory;
       return Status::Trap;
     }
@@ -607,7 +607,7 @@ Status Machine::invoke(FuncInst& f, const Slot* args, Slot* results, const char*
   }
   const uint32_t entry = depth_;
   const FuncCode* c = f.code;
-  if (depth_ >= kMaxFrames || base + c->nlocals + c->max_stack > stack_ + kStackSlots) {
+  if (depth_ >= kMaxFrames || base + c->nlocals + c->max_stack > stack_ + kStackSlots) [[unlikely]] {
     *trap = kTrapStack;
     return Status::Trap;
   }

@@ -42,9 +42,9 @@ bool AArch64Cpu::neon_three_different(uint32_t insn, Step* result) {
     *result = Step::Ok;
     return true;
   };
-  if (size == 3 || (size == 0 && saturating_long)) return bad();
+  if (size == 3 || (size == 0 && saturating_long)) [[unlikely]] return bad();
   if (narrowing_high) {      // the source elements are 2w bits wide, the result w
-    if (scalar) return bad();
+    if (scalar) [[unlikely]] return bad();
     const uint32_t w = 8u << size, n = 64 / w;
     const bool subtract = opc == 0x6;
     Vec narrowed;
@@ -57,7 +57,7 @@ bool AArch64Cpu::neon_three_different(uint32_t insn, Step* result) {
     else { r.lo = old.lo; r.hi = narrowed.lo; }
     return finish(r);
   }
-  if (u) return bad();
+  if (u) [[unlikely]] return bad();
   const uint32_t w = 8u << size, lw = 2 * w, n = scalar ? 1 : 64 / w;
   const Vec sa = scalar ? a : (q ? Vec{a.hi, 0} : Vec{a.lo, 0}), sb = scalar ? b : (q ? Vec{b.hi, 0} : Vec{b.lo, 0});
   for (uint32_t i = 0; i < n; ++i) {

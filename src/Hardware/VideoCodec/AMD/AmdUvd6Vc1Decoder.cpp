@@ -39,7 +39,7 @@ bool AmdUvd6Vc1Decoder::prepare() {
   cpu_.set_offload(this);
   // Simple and Main profile: the sequence header is the codec configuration (read with the offload in place, which is asked about the stream then). Advanced profile has
   // it in the stream.
-  if (!config_.codec_config.empty() && !cpu_.configure(config_.codec_config, config_.width, config_.height)) {
+  if (!config_.codec_config.empty() && !cpu_.configure(config_.codec_config, config_.width, config_.height)) [[unlikely]] {
     cpu_.set_offload(nullptr);
     engine_.memory->release_lease();
     leased_ = false;
@@ -55,11 +55,11 @@ void AmdUvd6Vc1Decoder::reset() {
 bool AmdUvd6Vc1Decoder::send_session_message(bool create) {
   if (engine_.ring->wedged()) return false;
   host_message_.clear();
-  if (!host_message_.put_zeros(amd_uvd6::kMessageFeedbackItBytes)) return false;
+  if (!host_message_.put_zeros(amd_uvd6::kMessageFeedbackItBytes)) [[unlikely]] return false;
   ByteView image = host_message_.writable_view();
   const bool built = create ? amd_uvd6::build_create_message(image, engine_.stream_handle, width_, height_, static_cast<uint32_t>(dpb_buffer_.bytes), amd_uvd6::kStreamTypeVc1)
                             : amd_uvd6::build_destroy_message(image, engine_.stream_handle);
-  if (!built) return false;
+  if (!built) [[unlikely]] return false;
   mmio_write_bytes(message_.cpu, 0, ConstByteView(image).first(amd_uvd6::message_bytes()));
   amd_uvd6::JobAddresses addresses;
   addresses.session_context = session_context_.gpu_address;
@@ -87,7 +87,7 @@ bool AmdUvd6Vc1Decoder::allocate_buffers() {
   const bool ok = memory.allocate(amd_uvd6::kMessageFeedbackItBytes, page, &message_) && memory.allocate(amd_uvd6::kSessionContextBytes, page, &session_context_) &&
                   memory.allocate(sizes_.dpb, page, &dpb_buffer_) && memory.allocate(amd_uvd6::bitstream_buffer_bytes(width_, height_), page, &bitstream_) &&
                   memory.allocate(layout_.bytes, page, &target_);
-  if (!ok) return false;
+  if (!ok) [[unlikely]] return false;
   // Everything the engine reads starts as zeros, as Mesa clears its buffers when it makes them.
   const AmdVcnWorkMemory::Piece* const pieces[] = {&message_, &session_context_, &dpb_buffer_, &bitstream_, &target_};
   for (const AmdVcnWorkMemory::Piece* piece : pieces) mmio_fill(piece->cpu, 0, piece->bytes, 0);
@@ -118,7 +118,7 @@ bool AmdUvd6Vc1Decoder::open_session(const vc1::SequenceHeader& seq) {
   sizes_ = amd_uvd6::vc1_buffer_sizes(width_, height_);
   layout_ = amd_vcn::target_layout(width_, height_);
   if (sizes_.dpb == 0 || layout_.bytes == 0) return false;
-  if (!allocate_buffers()) {
+  if (!allocate_buffers()) [[unlikely]] {
     engine_.memory->reset();
     return false;
   }
@@ -136,8 +136,8 @@ bool AmdUvd6Vc1Decoder::gather_bitstream(const vc1::OffloadPicture& picture) {
   for (const ConstByteView& unit : picture.units) {
     if (unit.empty()) return false;
     const bool coded = unit.size() >= 4 && unit[0] == 0 && unit[1] == 0 && unit[2] == 1;
-    if (first && !coded && picture.seq->profile == vc1::kAdvanced && !host_bits_.append(ConstByteView(kFrameStartCode))) return false;
-    if (!host_bits_.append(unit)) return false;
+    if (first && !coded && picture.seq->profile == vc1::kAdvanced && !host_bits_.append(ConstByteView(kFrameStartCode))) [[unlikely]] return false;
+    if (!host_bits_.append(unit)) [[unlikely]] return false;
     first = false;
   }
   const uint64_t size = host_bits_.size();
@@ -188,12 +188,12 @@ bool AmdUvd6Vc1Decoder::decode_picture(const vc1::OffloadPicture& picture) {
   buffers.context_bytes = 0;
   buffers.target = layout_;
   host_message_.clear();
-  if (!host_message_.put_zeros(amd_uvd6::kMessageFeedbackItBytes)) {
+  if (!host_message_.put_zeros(amd_uvd6::kMessageFeedbackItBytes)) [[unlikely]] {
     ++failed_;
     return false;
   }
   ByteView image = host_message_.writable_view();
-  if (!amd_uvd6::build_vc1_decode_message(image, engine_.stream_handle, ++picture_number_, picture, buffers) || !amd_uvd6::prepare_vc1_feedback(image)) {
+  if (!amd_uvd6::build_vc1_decode_message(image, engine_.stream_handle, ++picture_number_, picture, buffers) || !amd_uvd6::prepare_vc1_feedback(image)) [[unlikely]] {
     ++failed_;
     return false;
   }
@@ -217,12 +217,12 @@ bool AmdUvd6Vc1Decoder::decode_picture(const vc1::OffloadPicture& picture) {
 }
 
 SubmitResult AmdUvd6Vc1Decoder::submit(const VideoPacket& packet) {
-  if (!leased_) {
+  if (!leased_) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
   if (cpu_.ready()) return SubmitResult::Full;
-  if (!cpu_.decode(packet.data, packet.pts_us)) {
+  if (!cpu_.decode(packet.data, packet.pts_us)) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }

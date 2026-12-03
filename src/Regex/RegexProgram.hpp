@@ -189,11 +189,11 @@ class FixedVec {
   constexpr uint64_t size() const { return size_; }
   constexpr bool oom() const { return false; }
   constexpr T& operator[](uint64_t i) {
-    if (i >= size_) bounds_violation("FixedVec::operator[]", i, size_);
+    if (i >= size_) [[unlikely]] bounds_violation("FixedVec::operator[]", i, size_);
     return items_[i];
   }
   constexpr const T& operator[](uint64_t i) const {
-    if (i >= size_) bounds_violation("FixedVec::operator[]", i, size_);
+    if (i >= size_) [[unlikely]] bounds_violation("FixedVec::operator[]", i, size_);
     return items_[i];
   }
   constexpr bool push(const T& v) {
@@ -250,11 +250,11 @@ class HeapVec {
   uint64_t size() const { return size_; }
   bool oom() const { return oom_; }  // the last refused push was for want of memory, not the limit
   T& operator[](uint64_t i) {
-    if (i >= size_) bounds_violation("HeapVec::operator[]", i, size_);
+    if (i >= size_) [[unlikely]] bounds_violation("HeapVec::operator[]", i, size_);
     return items_[i];
   }
   const T& operator[](uint64_t i) const {
-    if (i >= size_) bounds_violation("HeapVec::operator[]", i, size_);
+    if (i >= size_) [[unlikely]] bounds_violation("HeapVec::operator[]", i, size_);
     return items_[i];
   }
   bool push(const T& v) { return insert(size_, v); }
@@ -278,7 +278,7 @@ class HeapVec {
     if (target > limit_) target = limit_;
     if (target <= capacity_) return false;
     T* fresh = static_cast<T*>(allocator_->allocate(target * sizeof(T)));
-    if (!fresh) {
+    if (!fresh) [[unlikely]] {
       oom_ = true;
       return false;
     }

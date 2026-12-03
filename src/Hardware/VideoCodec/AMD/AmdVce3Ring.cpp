@@ -115,12 +115,12 @@ bool AmdVce3Ring::test(uint32_t timeout_us) {
 }
 
 AmdVce3Ring::Result AmdVce3Ring::submit(ArrayView<const uint32_t> ib, uint32_t timeout_ms) {
-  if (wedged_) return Result::Wedged;
-  if (ib.empty() || ib.size() > kMaxIndirectBufferDwords || !memory_.ib.valid() || !memory_.fence.valid() || !memory_.ring.valid()) return Result::BadArgument;
-  if (memory_.ib.length() < kIndirectBufferBytes || memory_.fence.length() < kFenceBytes || memory_.ring.length() < AmdVce3::kRingBytes) return Result::BadArgument;
+  if (wedged_) [[unlikely]] return Result::Wedged;
+  if (ib.empty() || ib.size() > kMaxIndirectBufferDwords || !memory_.ib.valid() || !memory_.fence.valid() || !memory_.ring.valid()) [[unlikely]] return Result::BadArgument;
+  if (memory_.ib.length() < kIndirectBufferBytes || memory_.fence.length() < kFenceBytes || memory_.ring.length() < AmdVce3::kRingBytes) [[unlikely]] return Result::BadArgument;
   // amdgpu_ring_generic_pad_ib: the indirect buffer is padded with no-ops to the ring's alignment.
   const uint64_t padded = (ib.size() + kAlignDwords - 1) / kAlignDwords * kAlignDwords;
-  if (padded > kMaxIndirectBufferDwords) return Result::BadArgument;
+  if (padded > kMaxIndirectBufferDwords) [[unlikely]] return Result::BadArgument;
 
   // The indirect buffer: written whole before the ring points at it.
   for (uint32_t i = 0; i < ib.size(); ++i) memory_.ib.write32(uint64_t{i} * 4, ib[i]);
@@ -130,7 +130,7 @@ AmdVce3Ring::Result AmdVce3Ring::submit(ArrayView<const uint32_t> ib, uint32_t t
   const uint32_t sequence = sequence_;
   uint32_t commands[16];
   const uint32_t count = build_job_commands(memory_.ib_gpu_address, static_cast<uint32_t>(padded), memory_.fence_gpu_address, sequence, ArrayView<uint32_t>(commands));
-  if (count == 0) return Result::BadArgument;
+  if (count == 0) [[unlikely]] return Result::BadArgument;
   for (uint32_t i = 0; i < count; ++i) ring_write(commands[i]);
   commit();
 

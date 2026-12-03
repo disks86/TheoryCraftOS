@@ -57,7 +57,7 @@ bool IntelHevcVdencEncoder::prepare() {
   // B pictures: opt-in; Xe-LP and newer.
   ra_mode_ = config_.b_frames > 0;   // (every Gen12 platform from Xe-LP on)
   stream_.b_pictures = ra_mode_;
-  if (!yuv_[0].allocate({config_.width, config_.height, PixelFormat::I420}) || !yuv_[1].allocate({config_.width, config_.height, PixelFormat::I420})) return false;
+  if (!yuv_[0].allocate({config_.width, config_.height, PixelFormat::I420}) || !yuv_[1].allocate({config_.width, config_.height, PixelFormat::I420})) [[unlikely]] return false;
   if (!buffers_.lease()) return false;
   if (!buffers_.open(layout_.aligned_width, layout_.aligned_height)) {
     buffers_.release_lease();
@@ -122,7 +122,7 @@ bool IntelHevcVdencEncoder::build_batch(const Picture& pic, uint32_t* words) {
   // The headers: the parameter sets in front of an IDR picture, then the slice header.
   headers_.clear();
   uint32_t vps_bits = 0, sps_bits = 0, pps_bits = 0, slice_bits = 0;
-  if (pic.idr && (!write_hevc_vps(stream_, &headers_, &vps_bits) || !write_hevc_sps(stream_, &headers_, &sps_bits) || !write_hevc_pps(stream_, &headers_, &pps_bits))) return false;
+  if (pic.idr && (!write_hevc_vps(stream_, &headers_, &vps_bits) || !write_hevc_sps(stream_, &headers_, &sps_bits) || !write_hevc_pps(stream_, &headers_, &pps_bits))) [[unlikely]] return false;
   const uint64_t slice_at = headers_.size();
   HevcSliceHeader sh;
   sh.idr = pic.idr;
@@ -135,7 +135,7 @@ bool IntelHevcVdencEncoder::build_batch(const Picture& pic, uint32_t* words) {
     sh.positive_delta = pic.b ? pic.backward_poc - pic.poc : 0;
     sh.non_reference = pic.b;
   }
-  if (!write_hevc_slice_header(stream_, sh, &headers_, &slice_bits)) return false;
+  if (!write_hevc_slice_header(stream_, sh, &headers_, &slice_bits)) [[unlikely]] return false;
   const ConstByteView all = headers_.view();
   HevcHeaderInsert inserts[4];
   uint32_t count = 0;
@@ -157,9 +157,9 @@ bool IntelHevcVdencEncoder::build_batch(const Picture& pic, uint32_t* words) {
   DwordWriter w(buffers_.batch_words());
   intel_mfx::emit_mi_flush(w);
   emit_hevc_vdenc_picture(w, p, b, layout_);
-  if (!emit_hevc_vdenc_slice(w, p, layout_, ArrayView<const HevcHeaderInsert>(inserts, count))) return false;
+  if (!emit_hevc_vdenc_slice(w, p, layout_, ArrayView<const HevcHeaderInsert>(inserts, count))) [[unlikely]] return false;
   emit_hevc_vdenc_finish(w, b);
-  if (!w.ok()) return false;
+  if (!w.ok()) [[unlikely]] return false;
   *words = static_cast<uint32_t>(w.count());
   return true;
 }
@@ -172,12 +172,12 @@ bool IntelHevcVdencEncoder::encode_picture(const VideoFrameBuffer& source, const
   if (!buffers_.clear_scratch(kScratchStatus) || !build_batch(pic, &words) || !buffers_.run(ArrayView<const uint32_t>(buffers_.batch_words().data(), words))) return false;
 
   uint8_t size_bytes[4] = {};
-  if (!buffers_.read_scratch(kScratchStatus, ByteView(size_bytes, 4))) return false;
+  if (!buffers_.read_scratch(kScratchStatus, ByteView(size_bytes, 4))) [[unlikely]] return false;
   const uint32_t bytes = size_bytes[0] | (size_bytes[1] << 8) | (size_bytes[2] << 16) | (uint32_t{size_bytes[3]} << 24);
   if (bytes == 0 || bytes > bitstream_bytes_) return false;
   const uint32_t slot = (head_ + queued_) & 1u;
   out_[slot].clear();
-  if (!out_[slot].put_zeros(bytes) || !buffers_.read_scratch(kScratchBitstream, out_[slot].writable_view())) return false;
+  if (!out_[slot].put_zeros(bytes) || !buffers_.read_scratch(kScratchBitstream, out_[slot].writable_view())) [[unlikely]] return false;
   pts_[slot] = pts;
   key_[slot] = pic.idr;
   ++queued_;
@@ -193,7 +193,7 @@ bool IntelHevcVdencEncoder::encode_anchor(const VideoFrameBuffer& source, bool i
   pic.poc = idr ? 0 : poc;
   pic.recon_slot = idr ? 0 : 1 - anchor_slot_;
   pic.reference_poc = anchor_poc_;
-  if (!encode_picture(source, pic, pts)) return false;
+  if (!encode_picture(source, pic, pts)) [[unlikely]] return false;
   previous_anchor_slot_ = anchor_slot_;
   previous_anchor_poc_ = anchor_poc_;
   anchor_slot_ = pic.recon_slot;
@@ -215,16 +215,16 @@ bool IntelHevcVdencEncoder::encode_b(const VideoFrameBuffer& source, uint32_t po
 }
 
 SubmitResult IntelHevcVdencEncoder::submit(const VideoFrame& frame) {
-  if (!prepared_) {
+  if (!prepared_) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
   if (queued_ != 0) return SubmitResult::Full;
-  if (frame.format.width != config_.width || frame.format.height != config_.height || frame.format.pixel_format != config_.input) {
+  if (frame.format.width != config_.width || frame.format.height != config_.height || frame.format.pixel_format != config_.input) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
-  if (!buffers_.engine_ready() || !convert_frame(frame, yuv_[current_])) {
+  if (!buffers_.engine_ready() || !convert_frame(frame, yuv_[current_])) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
@@ -254,7 +254,7 @@ SubmitResult IntelHevcVdencEncoder::submit(const VideoFrame& frame) {
       has_held_ = false;
     }
   }
-  if (!ok) {
+  if (!ok) [[unlikely]] {
     queued_ = 0;
     ++stats_.errors;
     return SubmitResult::Invalid;

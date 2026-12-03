@@ -61,13 +61,13 @@ bool AArch64Cpu::neon_by_element(uint32_t insn, Step* result) {
 
   // --- FCMLA by element: U = 1, opc = 0 rot 1 ---
   if (u && (opc & 0x9) == 0x1) {
-    if (scalar || (size != 1 && size != 2)) return bad();
+    if (scalar || (size != 1 && size != 2)) [[unlikely]] return bad();
     const uint32_t w = 8u << size;
     const Format f = size == 1 ? Format::F16 : Format::F32;
-    if (size == 2 && (l || !q)) return bad();
+    if (size == 2 && (l || !q)) [[unlikely]] return bad();
     const Vec b = s_.v[rm_low | (m << 4)];
     const uint32_t pair = size == 1 ? (h << 1) | l : h, rot = (opc >> 1) & 3;
-    if (size == 1 && !q && pair > 1) return bad();
+    if (size == 1 && !q && pair > 1) [[unlikely]] return bad();
     const uint32_t pairs = (q ? 128 : 64) / (2 * w);
     const uint64_t re_b = lane(b, w, 2 * pair), im_b = lane(b, w, 2 * pair + 1);
     for (uint32_t p = 0; p < pairs; ++p) {
@@ -87,10 +87,10 @@ bool AArch64Cpu::neon_by_element(uint32_t insn, Step* result) {
 
   // --- FMLA, FMLS, FMUL, FMULX: half (size 00), single (10), double (11) ---
   if (opc == 0x1 || opc == 0x5 || opc == 0x9) {
-    if (size == 1 || (u && opc != 0x9)) return bad();
+    if (size == 1 || (u && opc != 0x9)) [[unlikely]] return bad();
     const uint32_t w = size == 0 ? 16 : size == 2 ? 32 : 64;
     const Format f = size == 0 ? Format::F16 : size == 2 ? Format::F32 : Format::F64;
-    if (w == 64 && (l || (!q && !scalar))) return bad();
+    if (w == 64 && (l || (!q && !scalar))) [[unlikely]] return bad();
     const Element e = element(w);
     const uint64_t y = lane(e.reg, w, e.index);
     const uint32_t n = scalar ? 1 : (q ? 128 : 64) / w;
@@ -114,7 +114,7 @@ bool AArch64Cpu::neon_by_element(uint32_t insn, Step* result) {
 
   // --- FMLAL, FMLSL, FMLAL2, FMLSL2: half products accumulated into single lanes ---
   if (size == 2 && ((!u && (opc == 0x0 || opc == 0x4)) || (u && (opc == 0x8 || opc == 0xC)))) {
-    if (scalar) return bad();
+    if (scalar) [[unlikely]] return bad();
     const Element e = element(16);
     const uint32_t n = q ? 4 : 2, base = u ? (q ? 4 : 2) : 0;
     const bool negative = opc == 0x4 || opc == 0xC;
@@ -129,7 +129,7 @@ bool AArch64Cpu::neon_by_element(uint32_t insn, Step* result) {
 
   // --- dot products: SDOT / UDOT (opc 1110, size 10), USDOT (U = 0, opc 1111, size 10), SUDOT (U = 0, opc 1111, size 00) ---
   if ((opc == 0xE && size == 2) || (opc == 0xF && !u && (size == 2 || size == 0))) {
-    if (scalar) return bad();
+    if (scalar) [[unlikely]] return bad();
     const uint32_t idx = (h << 1) | l;
     const Vec b = s_.v[rm_low | (m << 4)];
     const uint32_t n = q ? 4 : 2;
@@ -147,13 +147,13 @@ bool AArch64Cpu::neon_by_element(uint32_t insn, Step* result) {
   }
 
   // --- integer: half and single elements only ---
-  if (size != 1 && size != 2) return bad();
+  if (size != 1 && size != 2) [[unlikely]] return bad();
   const uint32_t w = 8u << size;
   const Element e = element(w);
   const uint64_t y = lane(e.reg, w, e.index);
   switch (opc) {
     case 0x0: case 0x4: case 0x8: {      // MLA (U = 1), MLS (U = 1), MUL (U = 0)
-      if (scalar || (opc == 0x8 ? u : !u)) return bad();
+      if (scalar || (opc == 0x8 ? u : !u)) [[unlikely]] return bad();
       const uint32_t n = (q ? 128 : 64) / w;
       for (uint32_t i = 0; i < n; ++i) {
         const uint64_t x = lane(a, w, i), o = lane(old, w, i), p = x * y;
@@ -162,7 +162,7 @@ bool AArch64Cpu::neon_by_element(uint32_t insn, Step* result) {
       return finish(r);
     }
     case 0x2: case 0x6: case 0xA: {      // SMLAL / UMLAL, SMLSL / UMLSL, SMULL / UMULL
-      if (scalar) return bad();
+      if (scalar) [[unlikely]] return bad();
       const uint32_t n = 64 / w, lw = 2 * w;
       const Vec source = q ? Vec{a.hi, 0} : Vec{a.lo, 0};
       for (uint32_t i = 0; i < n; ++i) {
@@ -174,7 +174,7 @@ bool AArch64Cpu::neon_by_element(uint32_t insn, Step* result) {
       return finish(r);
     }
     case 0x3: case 0x7: case 0xB: {      // SQDMLAL, SQDMLSL, SQDMULL
-      if (u) return bad();
+      if (u) [[unlikely]] return bad();
       const uint32_t n = scalar ? 1 : 64 / w, lw = 2 * w;
       const Vec source = scalar ? a : (q ? Vec{a.hi, 0} : Vec{a.lo, 0});
       for (uint32_t i = 0; i < n; ++i) {
@@ -190,9 +190,9 @@ bool AArch64Cpu::neon_by_element(uint32_t insn, Step* result) {
       return finish(r);
     }
     case 0xC: case 0xD: case 0xF: {      // SQDMULH (0xC), SQRDMULH (0xD) with U = 0; SQRDMLAH (0xD), SQRDMLSH (0xF) with U = 1
-      if ((opc == 0xC || !u) && opc == 0xF) return bad();
-      if (opc == 0xC && u) return bad();
-      if (opc == 0xF && !u) return bad();
+      if ((opc == 0xC || !u) && opc == 0xF) [[unlikely]] return bad();
+      if (opc == 0xC && u) [[unlikely]] return bad();
+      if (opc == 0xF && !u) [[unlikely]] return bad();
       const uint32_t n = scalar ? 1 : (q ? 128 : 64) / w;
       for (uint32_t i = 0; i < n; ++i) {
         const I128 product = static_cast<I128>(sext(lane(a, w, i), w) * sext(y, w)) * 2;

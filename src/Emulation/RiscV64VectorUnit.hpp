@@ -87,8 +87,8 @@ struct VectorUnit {
   template <class F>
   static Step binary_loop(VectorUnit& u, bool vv, uint64_t scalar, F&& f) {
     const uint32_t regs = u.regs_of(u.lmul_log);
-    if (!u.group_ok(u.vd, regs) || !u.group_ok(u.vs2, regs) || (vv && !u.group_ok(u.vs1, regs))) return u.undefined();
-    if (!u.vm && u.vd == 0) return u.undefined();
+    if (!u.group_ok(u.vd, regs) || !u.group_ok(u.vs2, regs) || (vv && !u.group_ok(u.vs1, regs))) [[unlikely]] return u.undefined();
+    if (!u.vm && u.vd == 0) [[unlikely]] return u.undefined();
     if (u.s.vstart >= u.vl) return u.ok();
     for (uint64_t i = u.s.vstart; i < u.vl; ++i) {
       if (!u.active(i)) {

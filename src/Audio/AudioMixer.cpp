@@ -79,9 +79,9 @@ bool AudioMixer::initialize() {
 
 SharedPointer<AudioStream> AudioMixer::open_stream(const StreamFormat& format, uint32_t ring_bytes) {
   kernel::ScopedMutex guard(mutex_);
-  if (streams_.count() >= kMaxStreams) return SharedPointer<AudioStream>();
+  if (streams_.count() >= kMaxStreams) [[unlikely]] return SharedPointer<AudioStream>();
   SharedPointer<AudioStream> stream = SharedPointer<AudioStream>::make(allocator_, allocator_, format);
-  if (!stream || !stream->allocate(ring_bytes) || !streams_.push_back(stream)) return SharedPointer<AudioStream>();
+  if (!stream || !stream->allocate(ring_bytes) || !streams_.push_back(stream)) [[unlikely]] return SharedPointer<AudioStream>();
   ++stats_.streams_opened;
   return stream;
 }
@@ -106,9 +106,9 @@ uint64_t AudioMixer::played_frames() {
 bool AudioMixer::snapshot_streams(List<SharedPointer<AudioStream>>* out) {
   out->clear();
   kernel::ScopedMutex guard(mutex_);
-  if (!out->reserve(streams_.count())) return false;
+  if (!out->reserve(streams_.count())) [[unlikely]] return false;
   for (SharedPointer<AudioStream>& stream : streams_)
-    if (!out->push_back(stream)) return false;
+    if (!out->push_back(stream)) [[unlikely]] return false;
   return true;
 }
 
@@ -182,7 +182,7 @@ bool AudioMixer::add_tap(SharedPointer<IAudioTap> tap) {
   kernel::ScopedMutex guard(mutex_);
   for (uint64_t i = taps_.count(); i > 0; --i)
     if (taps_[i - 1]->closed()) taps_.remove_at(i - 1);
-  if (taps_.count() >= kMaxTaps) return false;
+  if (taps_.count() >= kMaxTaps) [[unlikely]] return false;
   return taps_.push_back(util::move(tap));
 }
 

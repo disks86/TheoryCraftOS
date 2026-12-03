@@ -149,7 +149,7 @@ VirtioPciDevice::SharedMemoryRegion VirtioPciDevice::shared_memory(uint8_t id) c
 uint16_t VirtioPciDevice::queue_count() const { return common_.address ? common16(kNumQueues) : 0; }
 
 bool VirtioPciDevice::setup_queue(uint16_t index, Virtqueue* queue) {
-  if (!queue || index >= kMaxQueues) return false;
+  if (!queue || index >= kMaxQueues) [[unlikely]] return false;
   set_common16(kQueueSelect, index);
   const uint16_t size = common16(kQueueSize);
   if (size == 0 || !queue->init(allocator_, size)) return false;

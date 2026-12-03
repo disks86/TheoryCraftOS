@@ -86,7 +86,7 @@ uint64_t* IntelNpuPageTable::find_leaf(uint64_t vpu_addr) const {
 
 uint64_t* IntelNpuPageTable::leaf(uint64_t vpu_addr, bool create) {
   if (!create) return find_leaf(vpu_addr);
-  if (vpu_addr >= kAddressLimit || !ensure_root()) return nullptr;
+  if (vpu_addr >= kAddressLimit || !ensure_root()) [[unlikely]] return nullptr;
   ArrayView<uint64_t> table = root_;
   for (const uint32_t shift : kUpperShifts) {
     uint64_t* slot = &table[index_at(vpu_addr, shift)];
@@ -94,7 +94,7 @@ uint64_t* IntelNpuPageTable::leaf(uint64_t vpu_addr, bool create) {
       uint64_t bus = 0;
       ArrayView<uint64_t> child = new_table(&bus);
       if (child.empty()) return nullptr;
-      if (!pages_.put(bus, child)) {
+      if (!pages_.put(bus, child)) [[unlikely]] {
         release_view(allocator_, child);
         return nullptr;
       }
@@ -118,7 +118,7 @@ bool IntelNpuPageTable::lookup(uint64_t vpu_addr, uint64_t* entry) const {
 
 bool IntelNpuPageTable::map(uint64_t vpu_addr, uint64_t bus_addr, uint64_t size, MapFlags flags) {
   if (!range_ok(vpu_addr, size) || (bus_addr & (kPageSize - 1)) != 0 || bus_addr >= kBusLimit || size > kBusLimit - bus_addr) return false;
-  if (!ensure_root()) return false;
+  if (!ensure_root()) [[unlikely]] return false;
   uint64_t prot = kMapped;
   if (flags.llc_coherent) prot |= kLlcCoherent;
   if (flags.read_only) prot |= kReadOnly;

@@ -35,8 +35,8 @@ bool join_command_line(ArrayView<const StringView> arguments, String* out) {
   bool first = true;
   for (const StringView& argument : arguments) {
     const bool quote = argument.find(' ') != StringView::npos;
-    if (!first && !out->append(" ")) return false;
-    if ((quote && !out->append("\"")) || !out->append(argument) || (quote && !out->append("\""))) return false;
+    if (!first && !out->append(" ")) [[unlikely]] return false;
+    if ((quote && !out->append("\"")) || !out->append(argument) || (quote && !out->append("\""))) [[unlikely]] return false;
     first = false;
   }
   return true;
@@ -226,7 +226,7 @@ bool UserProgram::set_standard_handles(const uint64_t handles[3]) {
   const uint64_t parameters = ok ? read_u64(space_, peb + 0x20, &ok) : 0;
   if (!ok || parameters == 0) return false;
   for (uint32_t i = 0; i < 3; ++i) {
-    if (!write_u64(space_, parameters + 0x20 + 8 * i, handles[i])) return false;
+    if (!write_u64(space_, parameters + 0x20 + 8 * i, handles[i])) [[unlikely]] return false;
   }
   return true;
 }
@@ -322,7 +322,7 @@ bool read_linux_file(allocators::IAllocator& allocator, filesystem::IFileSystem&
 }  // namespace
 
 LoadStatus UserProgram::load(ConstByteView file, ArrayView<const StringView> arguments, ArrayView<const StringView> environment, ConstByteView random) {
-  if (process_) return LoadStatus::Malformed;      // already loaded
+  if (process_) [[unlikely]] return LoadStatus::Malformed;      // already loaded
   const exe::ExecutableKind kind = exe::identify_executable(file.at_most(exe::kIdentifyBytes));
   ProcessBinding binding;
   LoadedImage image;
@@ -333,8 +333,8 @@ LoadStatus UserProgram::load(ConstByteView file, ArrayView<const StringView> arg
   const StringView path = arguments.empty() ? StringView("") : arguments[0];
   if (kind == exe::ExecutableKind::Elf) {
     exe::ElfFile elf(allocator_);
-    if (!elf.parse(file)) return LoadStatus::Malformed;
-    if (!bind_executable(elf, &binding)) return LoadStatus::Unsupported;
+    if (!elf.parse(file)) [[unlikely]] return LoadStatus::Malformed;
+    if (!bind_executable(elf, &binding)) [[unlikely]] return LoadStatus::Unsupported;
     LoadStatus status = LoadStatus::Ok;
     if (elf.interpreter().empty()) {
       status = load_elf(elf, file, space_, &image);
@@ -347,7 +347,7 @@ LoadStatus UserProgram::load(ConstByteView file, ArrayView<const StringView> arg
         detail_.append(StringView(" was not found"));
         return LoadStatus::NeedsLibraries;
       }
-      if (!interpreter.parse(interpreter_file.view())) return LoadStatus::Malformed;
+      if (!interpreter.parse(interpreter_file.view())) [[unlikely]] return LoadStatus::Malformed;
       status = load_dynamic_elf(elf, file, interpreter, interpreter_file.view(), space_, &image);
     }
     if (status == LoadStatus::Ok) status = map_stack(space_, kDefaultStackBytes, &stack_top);
@@ -355,36 +355,36 @@ LoadStatus UserProgram::load(ConstByteView file, ArrayView<const StringView> arg
     if (status == LoadStatus::Ok && map_linux_vdso(space_, binding.arch, host_, &image.vdso_base) != LoadStatus::Ok) image.vdso_base = 0;
     if (status == LoadStatus::Ok) status = build_linux_stack(space_, stack_top, image, arguments, environment, path, random, &stack_pointer,
                                                                        binding.arch == UserArch::AArch64 ? StringView("aarch64") : binding.arch == UserArch::RiscV64 ? StringView("riscv64") : binding.arch == UserArch::LoongArch64 ? StringView("loongarch64") : StringView("x86_64"));
-    if (status != LoadStatus::Ok) return status;
-    if (!AddressSpace::round_up(image.end, &heap_start)) return LoadStatus::Malformed;
+    if (status != LoadStatus::Ok) [[unlikely]] return status;
+    if (!AddressSpace::round_up(image.end, &heap_start)) [[unlikely]] return LoadStatus::Malformed;
   } else if (kind == exe::ExecutableKind::Pe) {
     UniquePointer<exe::PeFile> headers = UniquePointer<exe::PeFile>::make(allocator_, allocator_);
-    if (!headers) return LoadStatus::OutOfMemory;
+    if (!headers) [[unlikely]] return LoadStatus::OutOfMemory;
     exe::PeFile& pe = *headers;
-    if (!pe.parse(file)) return LoadStatus::Malformed;
-    if (!bind_executable(pe, &binding)) return LoadStatus::Unsupported;
+    if (!pe.parse(file)) [[unlikely]] return LoadStatus::Malformed;
+    if (!bind_executable(pe, &binding)) [[unlikely]] return LoadStatus::Unsupported;
     const bool wow = binding.arch == UserArch::X86_32;      // a 32-bit program: everything it can point at is below 2 GiB
     if (wow) space_.set_top(AddressSpace::kUserTop32);
     describe_pe_image(pe, file.size(), image_information);
     if (!pe.imports().empty() && !libraries_) return LoadStatus::NeedsLibraries;      // nothing resolves imports: it would jump to address 0
     LoadStatus status = load_pe(pe, file, space_, &image, false);
-    if (status != LoadStatus::Ok) return status;
+    if (status != LoadStatus::Ok) [[unlikely]] return status;
     describe_image_pages(space_, pe, image.base);      // (the pages are an image, committed, whatever their access)
     const StringView program_file = path.empty() ? StringView("program.exe") : path.substr(path.rfind('\\') == StringView::npos ? 0 : path.rfind('\\') + 1);
     // The stack first: it has a fixed place below the top, which a 32-bit program's moved libraries (placed from the top down) must leave free.
     const uint64_t stack_bytes = wow ? kDefaultStackBytes32 : kDefaultStackBytes;
     status = map_stack(space_, stack_bytes, &stack_top);
-    if (status != LoadStatus::Ok) return status;
+    if (status != LoadStatus::Ok) [[unlikely]] return status;
     UniquePointer<ModuleSet> modules;
     if (libraries_) {
       modules = UniquePointer<ModuleSet>::make(allocator_, allocator_);
-      if (!modules) return LoadStatus::OutOfMemory;
+      if (!modules) [[unlikely]] return LoadStatus::OutOfMemory;
       status = load_windows_modules(space_, allocator_, pe, file, program_file, *libraries_, modules.get(), &detail_, !defer_loading_);
-      if (status != LoadStatus::Ok) return status;
+      if (status != LoadStatus::Ok) [[unlikely]] return status;
     }
     stack_pointer = windows_initial_stack_pointer(stack_top);
     String command_line(allocator_);
-    if (!command_line_.empty() ? !command_line.assign(command_line_.view()) : !join_command_line(arguments, &command_line)) return LoadStatus::OutOfMemory;
+    if (!command_line_.empty() ? !command_line.assign(command_line_.view()) : !join_command_line(arguments, &command_line)) [[unlikely]] return LoadStatus::OutOfMemory;
     WindowsStartupInput input;
     input.allocator = &allocator_;
     input.process_id = id_;
@@ -408,11 +408,11 @@ LoadStatus UserProgram::load(ConstByteView file, ArrayView<const StringView> arg
         entry.directory = m.directory.view();
         entry.private_layer = m.private_layer;
         (m.main ? &pe : m.pe)->directory(9, &entry.tls_rva, &entry.tls_size);      // IMAGE_DIRECTORY_ENTRY_TLS (the program's headers are the caller's)
-        if (!listed.push_back(entry)) return LoadStatus::OutOfMemory;
+        if (!listed.push_back(entry)) [[unlikely]] return LoadStatus::OutOfMemory;
       }
       for (uint64_t i = 0; i < modules->init_count(); ++i) {
         for (uint32_t j = 0; j < listed.count(); ++j) {
-          if (&modules->at(j) == &modules->init_at(i) && !init_order.push_back(j)) return LoadStatus::OutOfMemory;
+          if (&modules->at(j) == &modules->init_at(i) && !init_order.push_back(j)) [[unlikely]] return LoadStatus::OutOfMemory;
         }
       }
       input.modules = listed.view();
@@ -420,7 +420,7 @@ LoadStatus UserProgram::load(ConstByteView file, ArrayView<const StringView> arg
     }
     WindowsStartup startup;
     status = build_windows_startup(space_, pe, image, input, &startup);
-    if (status != LoadStatus::Ok) return status;
+    if (status != LoadStatus::Ok) [[unlikely]] return status;
     gs_base = startup.teb;
     if (wow) fs_base = startup.teb + kWindowsTeb32Offset;      // (the TEB a 32-bit program sees)
     argument = startup.peb;
@@ -432,7 +432,7 @@ LoadStatus UserProgram::load(ConstByteView file, ArrayView<const StringView> arg
       image.entry = thunk;
     }
     // A 32-bit program finds its two arguments on its stack, as a call leaves them.
-    if (wow && !windows_initial_stack_32(space_, stack_top, static_cast<uint32_t>(argument), static_cast<uint32_t>(argument2), &stack_pointer)) return LoadStatus::OutOfMemory;
+    if (wow && !windows_initial_stack_32(space_, stack_top, static_cast<uint32_t>(argument), static_cast<uint32_t>(argument2), &stack_pointer)) [[unlikely]] return LoadStatus::OutOfMemory;
     dispatcher = modules ? modules->export_address("ntdll.dll", "KiUserExceptionDispatcher") : 0;
     thread_thunk = modules ? modules->export_address("ntdll.dll", "TcosThreadStart") : 0;
     thread_support.peb = startup.peb;
@@ -452,7 +452,7 @@ LoadStatus UserProgram::load(ConstByteView file, ArrayView<const StringView> arg
     return LoadStatus::NotExecutable;
   }
   UniquePointer<Process> process = UniquePointer<Process>::make(allocator_, id_, binding, space_, host_);
-  if (!process) return LoadStatus::OutOfMemory;
+  if (!process) [[unlikely]] return LoadStatus::OutOfMemory;
   process->set_image_information(image_information);
   process->create_time = host_.realtime_ns() / 100 + 11644473600ull * 10000000ull;      // (FILETIME)
   process->attach_address_space(space_, heap_start);
@@ -486,11 +486,11 @@ bool UserProgram::fork_from(UserProgram& parent, const LinuxProcessState::ForkRe
   if (!binding.interface) return false;
   files_ = parent.files_;
   processor_count_ = parent.processor_count_;
-  if (!working_directory_.assign(parent.working_directory_.view()) || !executable_path_.assign(parent.executable_path_.view())) return false;
-  if (!space_.copy_from(parent.space_)) return false;
+  if (!working_directory_.assign(parent.working_directory_.view()) || !executable_path_.assign(parent.executable_path_.view())) [[unlikely]] return false;
+  if (!space_.copy_from(parent.space_)) [[unlikely]] return false;
   if (parent.image_.vdso_base && !refresh_linux_vdso_data(space_, parent.image_.vdso_base, host_)) return false;      // (this program's host's clock, not the parent's)
   UniquePointer<Process> process = UniquePointer<Process>::make(allocator_, id_, binding, space_, host_);
-  if (!process) return false;
+  if (!process) [[unlikely]] return false;
   process->set_image_information(from->image_information());
   process->create_time = host_.realtime_ns() / 100 + 11644473600ull * 10000000ull;
   process->attach_address_space(space_, from->heap_start());

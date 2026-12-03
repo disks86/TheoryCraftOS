@@ -34,16 +34,16 @@ enum class ReadResult : uint8_t { Ok, NotFound, TooLarge, Failed, NoMemory };
 // Reads "/firmware/<name>" whole.
 ReadResult read_firmware(filesystem::IFileSystem& file_system, allocators::IAllocator& allocator, const char* name, ByteBuffer* out) {
   String path(allocator);
-  if (!path.assign("/firmware/") || !path.append(StringView(name))) return ReadResult::NoMemory;
+  if (!path.assign("/firmware/") || !path.append(StringView(name))) [[unlikely]] return ReadResult::NoMemory;
   UniquePointer<filesystem::IFile> file;
   const filesystem::Status opened = file_system.open_file(StringView(path.c_str()), filesystem::OpenMode::Read, &file);
   if (opened == filesystem::Status::NotFound) return ReadResult::NotFound;
-  if (opened != filesystem::Status::Ok || !file) return ReadResult::Failed;
+  if (opened != filesystem::Status::Ok || !file) [[unlikely]] return ReadResult::Failed;
   const uint64_t size = file->size();
-  if (size == 0 || size > kMaxFirmwareBytes) return ReadResult::TooLarge;
-  if (!out->put_zeros(size)) return ReadResult::NoMemory;
+  if (size == 0 || size > kMaxFirmwareBytes) [[unlikely]] return ReadResult::TooLarge;
+  if (!out->put_zeros(size)) [[unlikely]] return ReadResult::NoMemory;
   uint64_t got = 0;
-  if (file->read(0, out->writable_view(), &got) != filesystem::Status::Ok || got != size) return ReadResult::Failed;
+  if (file->read(0, out->writable_view(), &got) != filesystem::Status::Ok || got != size) [[unlikely]] return ReadResult::Failed;
   return ReadResult::Ok;
 }
 }  // namespace
@@ -125,7 +125,7 @@ bool AmdVegaM::bring_up(const Inputs& in) {
 
   // The memory controller as the card's firmware left it.
   const AmdGmc8MemoryMap map = amd_read_gmc8_memory_map(*in.registers);
-  if (!map.read) return fail(Step::MemoryMap, "the memory controller's registers do not answer");
+  if (!map.read) [[unlikely]] return fail(Step::MemoryMap, "the memory controller's registers do not answer");
   gpu_base_ = map.gpu_base;
   cpu_base_ = in.aperture_physical;
   step_ = Step::MemoryMap;
@@ -145,13 +145,13 @@ bool AmdVegaM::bring_up(const Inputs& in) {
   for (const File& f : files) {
     const char* name = amd_gfx8_firmware_name(in.device_id, f.block);
     const ReadResult r = read_firmware(*in.file_system, allocator, name, f.data);
-    if (r != ReadResult::Ok) {
+    if (r != ReadResult::Ok) [[unlikely]] {
       String text(allocator);
       text.assign(name);
       text.append(r == ReadResult::NotFound ? " not found" : r == ReadResult::NoMemory ? ": out of memory" : r == ReadResult::TooLarge ? " has an unusable size" : " could not be read");
       return fail(Step::Firmware, text.c_str());
     }
-    if (!amd_gfx8_parse_firmware(f.data->view(), f.block, f.image)) {
+    if (!amd_gfx8_parse_firmware(f.data->view(), f.block, f.image)) [[unlikely]] {
       String text(allocator);
       text.assign(name);
       text.append(" is not a microcode file this driver understands");
@@ -163,26 +163,26 @@ bool AmdVegaM::bring_up(const Inputs& in) {
 
   // The block of video memory.
   gart_plan_ = amd_plan_gmc8_gart(map);
-  if (!gart_plan_.ok) return fail(Step::Memory, "no room in the GPU's address space for the GART");
+  if (!gart_plan_.ok) [[unlikely]] return fail(Step::Memory, "no room in the GPU's address space for the GART");
   AmdGfx8Compute::Config compute_config;
   layout_ = plan(ucode_layout.total_bytes, gart_plan_.table_bytes, compute_config.queues, align_up(align_up(in.max_framebuffer_bytes, kMiB) + in.output_framebuffer_bytes, kMiB) + align_up(in.draw_area_bytes, kMiB));
-  if (!layout_.ok) return fail(Step::Memory, "the block does not fit the part of video memory set aside for it");
-  if (kRegionOffset + layout_.total > in.aperture_bytes || kRegionOffset + layout_.total > map.video_memory_bytes) return fail(Step::Memory, "the memory BAR or video memory is too small");
-  if (!in.mapper->map_registers(in.aperture_physical + kRegionOffset, layout_.total, &block_)) return fail(Step::Memory, "the memory BAR cannot be mapped");
+  if (!layout_.ok) [[unlikely]] return fail(Step::Memory, "the block does not fit the part of video memory set aside for it");
+  if (kRegionOffset + layout_.total > in.aperture_bytes || kRegionOffset + layout_.total > map.video_memory_bytes) [[unlikely]] return fail(Step::Memory, "the memory BAR or video memory is too small");
+  if (!in.mapper->map_registers(in.aperture_physical + kRegionOffset, layout_.total, &block_)) [[unlikely]] return fail(Step::Memory, "the memory BAR cannot be mapped");
   block_gpu_ = map.gpu_base + kRegionOffset;
   step_ = Step::Memory;
   auto sub = [&](uint64_t offset, uint64_t bytes) { return block_.subregion(offset, bytes); };
 
   // The memory controller and the GART.
   gmc_ = UniquePointer<AmdGmc8>::make(allocator, *in.registers, *in.clock);
-  if (!gmc_) return fail(Step::Memory, "out of memory");
+  if (!gmc_) [[unlikely]] return fail(Step::Memory, "out of memory");
   AmdGmc8::Memory gmc_memory;
   gmc_memory.table_gpu_address = block_gpu_ + layout_.gart_table;
   gmc_memory.table = sub(layout_.gart_table, gart_plan_.table_bytes);
   gmc_memory.dummy_page_gpu_address = block_gpu_ + layout_.dummy_page;
   gmc_memory.scratch_page_gpu_address = block_gpu_ + layout_.scratch_page;
   const AmdGmc8::Result gmc_result = gmc_->start(gart_plan_, gmc_memory);
-  if (gmc_result == AmdGmc8::Result::BadArgument) return fail(Step::MemoryController, AmdGmc8::result_name(gmc_result));
+  if (gmc_result == AmdGmc8::Result::BadArgument) [[unlikely]] return fail(Step::MemoryController, AmdGmc8::result_name(gmc_result));
   step_ = Step::MemoryController;   // (a controller that was busy at the end of the start is carried on with, as the driver does)
 
   // The interrupt handler.
@@ -191,14 +191,14 @@ bool AmdVegaM::bring_up(const Inputs& in) {
   ih_config.msi = in.msi;
   ih_ = UniquePointer<AmdIh3>::make(allocator, *in.registers, *in.clock, ih_config);
   irq_ = UniquePointer<AmdIrq>::make(allocator, *in.registers);
-  if (!ih_) return fail(Step::MemoryController, "out of memory");
+  if (!ih_) [[unlikely]] return fail(Step::MemoryController, "out of memory");
   AmdIh3::Memory ih_memory;
   ih_memory.ring_gpu_address = block_gpu_ + layout_.ih;
   ih_memory.ring = sub(layout_.ih, kIhBytes);
   ih_memory.dummy_page_gpu_address = block_gpu_ + layout_.dummy_page;
   ih_memory.doorbells = in.doorbells;
   const AmdIh3::Result ih_result = ih_->start(ih_memory);
-  if (ih_result != AmdIh3::Result::Ok) return fail(Step::InterruptHandler, AmdIh3::result_name(ih_result));
+  if (ih_result != AmdIh3::Result::Ok) [[unlikely]] return fail(Step::InterruptHandler, AmdIh3::result_name(ih_result));
   step_ = Step::InterruptHandler;
 
   // The microcode, loaded by the SMC.
@@ -207,19 +207,19 @@ bool AmdVegaM::bring_up(const Inputs& in) {
   ucode_memory.gpu_address = block_gpu_ + layout_.smu;
   ucode_memory.block = sub(layout_.smu, layout_.smu_bytes);
   const AmdSmu7Ucode::Result loaded = loader.load(images, ucode_memory);
-  if (loaded != AmdSmu7Ucode::Result::Ok) return fail(Step::Microcode, AmdSmu7Ucode::result_name(loaded));
+  if (loaded != AmdSmu7Ucode::Result::Ok) [[unlikely]] return fail(Step::Microcode, AmdSmu7Ucode::result_name(loaded));
   step_ = Step::Microcode;
 
   // The graphics engine and its compute queues.
   compute_ = UniquePointer<AmdGfx8Compute>::make(allocator, *in.registers, *in.clock, compute_config);
   gfx_ = UniquePointer<AmdGfx8>::make(allocator, *in.registers, *in.clock);
-  if (!compute_ || !gfx_) return fail(Step::Microcode, "out of memory");
+  if (!compute_ || !gfx_) [[unlikely]] return fail(Step::Microcode, "out of memory");
   AmdGfx8Compute::Memory compute_memory;
   compute_memory.gpu_address = block_gpu_ + layout_.compute;
   compute_memory.block = sub(layout_.compute, AmdGfx8Compute::block_bytes(compute_config.queues));
   compute_memory.doorbells = in.doorbells;
   const AmdGfx8Compute::Result attached = compute_->attach(compute_memory);
-  if (attached != AmdGfx8Compute::Result::Ok) return fail(Step::GraphicsEngine, AmdGfx8Compute::result_name(attached));
+  if (attached != AmdGfx8Compute::Result::Ok) [[unlikely]] return fail(Step::GraphicsEngine, AmdGfx8Compute::result_name(attached));
   gfx_->attach_compute(compute_.get());
   AmdGfx8::Memory gfx_memory;
   gfx_memory.ring_gpu_address = block_gpu_ + layout_.gfx;
@@ -229,7 +229,7 @@ bool AmdVegaM::bring_up(const Inputs& in) {
   gfx_memory.csb_gpu_address = block_gpu_ + layout_.gfx + AmdGfx8::kRingBytes + 4096;
   gfx_memory.csb = sub(layout_.gfx + AmdGfx8::kRingBytes + 4096, 4096);
   const AmdGfx8::Result gfx_result = gfx_->start(gfx_memory);
-  if (gfx_result != AmdGfx8::Result::Ok) return fail(Step::GraphicsEngine, AmdGfx8::result_name(gfx_result));
+  if (gfx_result != AmdGfx8::Result::Ok) [[unlikely]] return fail(Step::GraphicsEngine, AmdGfx8::result_name(gfx_result));
   step_ = Step::GraphicsEngine;
 
   // The DMA engines.
@@ -237,13 +237,13 @@ bool AmdVegaM::bring_up(const Inputs& in) {
   sdma_config.burst_nop[0] = images.sdma0.feature_version >= 20;   // sdma_v3_0_init_microcode
   sdma_config.burst_nop[1] = images.sdma1.feature_version >= 20;
   sdma_ = UniquePointer<AmdSdma3>::make(allocator, *in.registers, *in.clock, sdma_config);
-  if (!sdma_) return fail(Step::GraphicsEngine, "out of memory");
+  if (!sdma_) [[unlikely]] return fail(Step::GraphicsEngine, "out of memory");
   AmdSdma3::Memory sdma_memory;
   sdma_memory.gpu_address = block_gpu_ + layout_.sdma;
   sdma_memory.block = sub(layout_.sdma, AmdSdma3::kInstances * AmdSdma3::kSlotBytes);
   sdma_memory.doorbells = in.doorbells;
   const AmdSdma3::Result sdma_result = sdma_->start(sdma_memory);
-  if (sdma_result != AmdSdma3::Result::Ok) return fail(Step::Sdma, AmdSdma3::result_name(sdma_result));
+  if (sdma_result != AmdSdma3::Result::Ok) [[unlikely]] return fail(Step::Sdma, AmdSdma3::result_name(sdma_result));
   // The interrupt sources, at the places the driver turns them on (ring init and late_init): the graphics ring's, the compute pipe's, the SDMA engines' and the memory controller's.
   gfx_->set_interrupts(true);
   gfx_->set_ecc_interrupts(true);   // (gfx_v8_0_late_init: priv reg, priv inst, ECC, SQ)
@@ -253,7 +253,7 @@ bool AmdVegaM::bring_up(const Inputs& in) {
   gmc_->set_fault_interrupts(true);
   // The display engine's: page flips of every controller (dce_v11_0_pageflip_interrupt_init) and the hot plug pins (dce_v11_0_hpd_init); vertical blank only on request.
   display_irq_ = UniquePointer<amd_dce11::Interrupts>::make(allocator, *in.registers);
-  if (!display_irq_) return fail(Step::Sdma, "out of memory");
+  if (!display_irq_) [[unlikely]] return fail(Step::Sdma, "out of memory");
   for (uint32_t crtc = 0; crtc < amd_dce11::kMaxCrtcs; ++crtc) display_irq_->set_pageflip(crtc, true);
   for (uint32_t pin = 0; pin < amd_dce11::Interrupts::kMaxHpd; ++pin)
     if (in.hpd_pins >> pin & 1) {
@@ -368,11 +368,11 @@ bool AmdVegaM::transfer(uint64_t system_address, uint64_t bytes, uint64_t offset
     const uint64_t pages = (in_page + length + kPageBytes - 1) / kPageBytes;
     uint64_t table[kTransferPages];
     for (uint64_t i = 0; i < pages; ++i) table[i] = (address - in_page) + i * kPageBytes;
-    if (!gmc_->map(0, ArrayView<const uint64_t>(table, pages), kAmdGmc8PteSystemPage)) return false;
+    if (!gmc_->map(0, ArrayView<const uint64_t>(table, pages), kAmdGmc8PteSystemPage)) [[unlikely]] return false;
     const uint64_t window = gmc_->gart_address(0) + in_page;
     amd_gmc8_flush_hdp(*inputs_.registers);
     const bool ok = to_video ? sdma_->copy(instance, window, video + done, length, timeout_us) : sdma_->copy(instance, video + done, window, length, timeout_us);
-    if (!ok) {
+    if (!ok) [[unlikely]] {
       if (!sdma_->wedged(instance)) gmc_->unmap(0, kTransferPages);   // (the engine did not take the copy: nothing can still be using the pages)
       return false;
     }
@@ -503,8 +503,8 @@ bool AmdVegaM::read_dpcd(const AtomConnectors::Connector& connector, Dpcd::Capab
   if (!session.bios.valid()) return false;
   power_up_panel(connector, session.host, session.bios);
   Dpcd::Capabilities caps;
-  if (!Dpcd::read_capabilities(session.aux, connector.type == AtomConnectors::Type::EmbeddedDisplayPort, &caps)) return false;
-  if (status && !Dpcd::read_link_status(session.aux, status)) return false;
+  if (!Dpcd::read_capabilities(session.aux, connector.type == AtomConnectors::Type::EmbeddedDisplayPort, &caps)) [[unlikely]] return false;
+  if (status && !Dpcd::read_link_status(session.aux, status)) [[unlikely]] return false;
   *capabilities = caps;
   return true;
 }
@@ -517,7 +517,7 @@ bool AmdVegaM::train_link(const AtomConnectors::Connector& connector, uint32_t p
   if (!session.bios.valid()) return false;
   power_up_panel(connector, session.host, session.bios);
   LinkTraining result;
-  if (!Dpcd::read_capabilities(session.aux, connector.type == AtomConnectors::Type::EmbeddedDisplayPort, &result.caps)) return false;
+  if (!Dpcd::read_capabilities(session.aux, connector.type == AtomConnectors::Type::EmbeddedDisplayPort, &result.caps)) [[unlikely]] return false;
   const DpLinkConfig config = DpLinkConfig::choose(result.caps, pixel_clock_khz, bpc * 3);
   const uint8_t panel_mode = panel_mode_of(connector, session.aux);
   const bool trained = train_with(session, connector, result.caps, config, pixel_clock_khz, bpc, pll, panel_mode, &result);
@@ -1040,7 +1040,7 @@ bool AmdVegaM::reset_card() {
     status_.assign(text.view());
     return false;
   }
-  if (!bring_up(in)) {
+  if (!bring_up(in)) [[unlikely]] {
     String text(*in.allocator);
     text.assign("after a card reset: ");
     text.append(StringView(status_.c_str()));

@@ -29,7 +29,7 @@ float word_float(uint32_t bits) { return __builtin_bit_cast(float, bits); }
 // A reader at `offset` of the blob.
 bool reader_at(ConstByteView blob, uint64_t offset, ByteReader* out) {
   ConstByteView rest;
-  if (offset > blob.size() || !blob.try_subview(offset, blob.size() - offset, &rest)) return false;
+  if (offset > blob.size() || !blob.try_subview(offset, blob.size() - offset, &rest)) [[unlikely]] return false;
   *out = ByteReader(rest);
   return true;
 }
@@ -70,8 +70,8 @@ NtStatus parse_blob(ConstByteView blob, RootSignatureDesc* out) {
   const uint32_t version = head.le32(), parameter_count = head.le32(), parameters_offset = head.le32(), sampler_count = head.le32(), samplers_offset = head.le32();
   const uint32_t flags = head.le32();
   // (1 is version 1.0, 2 is 1.1 - flags on ranges and root descriptors -, 3 is 1.2: 1.1 with D3D12_SAMPLER_FLAGS after each static sampler)
-  if (!head.ok() || version < 1 || version > 3) return status::kInvalidParameter;
-  if (parameter_count > kMaxRootParameters || sampler_count > kMaxStaticSamplers) return status::kInvalidParameter;
+  if (!head.ok() || version < 1 || version > 3) [[unlikely]] return status::kInvalidParameter;
+  if (parameter_count > kMaxRootParameters || sampler_count > kMaxStaticSamplers) [[unlikely]] return status::kInvalidParameter;
   const bool v11 = version >= 2;
   const uint64_t sampler_stride = version == 3 ? 56 : 52;
   out->flags = flags;
@@ -80,42 +80,42 @@ NtStatus parse_blob(ConstByteView blob, RootSignatureDesc* out) {
   uint32_t dwords = 0;
   for (uint32_t i = 0; i < parameter_count; ++i) {
     ByteReader at;
-    if (!reader_at(blob, uint64_t{parameters_offset} + uint64_t{i} * 12, &at)) return status::kInvalidParameter;
+    if (!reader_at(blob, uint64_t{parameters_offset} + uint64_t{i} * 12, &at)) [[unlikely]] return status::kInvalidParameter;
     const uint32_t type = at.le32(), visibility = at.le32(), payload = at.le32();
-    if (!at.ok() || type > 4 || visibility > 5) return status::kInvalidParameter;
+    if (!at.ok() || type > 4 || visibility > 5) [[unlikely]] return status::kInvalidParameter;
     RootParameter& param = out->parameters[i];
     param.type = static_cast<RootParameterType>(type);
     param.visibility = visibility;
     ByteReader body;
-    if (!reader_at(blob, payload, &body)) return status::kInvalidParameter;
+    if (!reader_at(blob, payload, &body)) [[unlikely]] return status::kInvalidParameter;
     if (param.type == RootParameterType::Table) {
       const uint32_t range_count = body.le32(), ranges_offset = body.le32();
-      if (!body.ok() || range_count == 0 || range_count > kMaxTableRanges) return status::kInvalidParameter;
+      if (!body.ok() || range_count == 0 || range_count > kMaxTableRanges) [[unlikely]] return status::kInvalidParameter;
       param.range_count = range_count;
       const uint32_t stride = v11 ? 24 : 20;
       uint64_t end = 0;
       bool sampler_seen = false, view_seen = false;
       for (uint32_t r = 0; r < range_count; ++r) {
         ByteReader range;
-        if (!reader_at(blob, uint64_t{ranges_offset} + uint64_t{r} * stride, &range)) return status::kInvalidParameter;
+        if (!reader_at(blob, uint64_t{ranges_offset} + uint64_t{r} * stride, &range)) [[unlikely]] return status::kInvalidParameter;
         const uint32_t range_type = range.le32(), count = range.le32(), base = range.le32(), space = range.le32();
         if (v11) range.le32();   // (flags)
         const uint32_t offset = range.le32();
-        if (!range.ok() || range_type > 3 || count == 0) return status::kInvalidParameter;
-        if (end == kUnboundedDescriptors) return status::kInvalidParameter;   // (an unbounded range is the last)
+        if (!range.ok() || range_type > 3 || count == 0) [[unlikely]] return status::kInvalidParameter;
+        if (end == kUnboundedDescriptors) [[unlikely]] return status::kInvalidParameter;   // (an unbounded range is the last)
         DescriptorRange& dr = param.ranges[r];
         dr.type = static_cast<RangeType>(range_type);
         dr.count = count;
         dr.base_register = base;
         dr.space = space;
         const uint64_t start = offset == 0xFFFFFFFFu ? end : offset;
-        if (start > kMaxHeapDescriptors * 256ull) return status::kInvalidParameter;
+        if (start > kMaxHeapDescriptors * 256ull) [[unlikely]] return status::kInvalidParameter;
         dr.offset = static_cast<uint32_t>(start);
         end = count == kUnboundedDescriptors ? kUnboundedDescriptors : start + count;
-        if (count != kUnboundedDescriptors && end > (1ull << 24)) return status::kInvalidParameter;
+        if (count != kUnboundedDescriptors && end > (1ull << 24)) [[unlikely]] return status::kInvalidParameter;
         (dr.type == RangeType::Sampler ? sampler_seen : view_seen) = true;
       }
-      if (sampler_seen && view_seen) return status::kInvalidParameter;   // (a table points into one heap)
+      if (sampler_seen && view_seen) [[unlikely]] return status::kInvalidParameter;   // (a table points into one heap)
       param.sampler_table = sampler_seen;
       param.table_size = end == kUnboundedDescriptors ? kUnboundedDescriptors : static_cast<uint32_t>(end);
       dwords += 1;
@@ -123,21 +123,21 @@ NtStatus parse_blob(ConstByteView blob, RootSignatureDesc* out) {
       param.shader_register = body.le32();
       param.space = body.le32();
       param.constant_count = body.le32();
-      if (!body.ok() || param.constant_count == 0 || param.constant_count > kMaxRootDwords) return status::kInvalidParameter;
+      if (!body.ok() || param.constant_count == 0 || param.constant_count > kMaxRootDwords) [[unlikely]] return status::kInvalidParameter;
       dwords += param.constant_count;
     } else {
       param.shader_register = body.le32();
       param.space = body.le32();
       if (v11) body.le32();   // (flags)
-      if (!body.ok()) return status::kInvalidParameter;
+      if (!body.ok()) [[unlikely]] return status::kInvalidParameter;
       dwords += 2;
     }
-    if (dwords > kMaxRootDwords) return status::kInvalidParameter;
+    if (dwords > kMaxRootDwords) [[unlikely]] return status::kInvalidParameter;
   }
   out->dwords = dwords;
   for (uint32_t i = 0; i < sampler_count; ++i) {
     ByteReader at;
-    if (!reader_at(blob, uint64_t{samplers_offset} + uint64_t{i} * sampler_stride, &at)) return status::kInvalidParameter;
+    if (!reader_at(blob, uint64_t{samplers_offset} + uint64_t{i} * sampler_stride, &at)) [[unlikely]] return status::kInvalidParameter;
     const uint32_t filter = at.le32(), address_u = at.le32(), address_v = at.le32();
     at.le32();   // (address w)
     const float bias = word_float(at.le32());
@@ -147,19 +147,19 @@ NtStatus parse_blob(ConstByteView blob, RootSignatureDesc* out) {
     const float min_lod = word_float(at.le32()), max_lod = word_float(at.le32());
     const uint32_t reg = at.le32(), space = at.le32(), visibility = at.le32();
     const uint32_t sampler_flags = version == 3 ? at.le32() : 0;   // (D3D12_SAMPLER_FLAGS: 1 integer border colour, 2 coordinates in texels)
-    if (!at.ok() || address_u < 1 || address_u > 5 || address_v < 1 || address_v > 5 || visibility > 5 || comparison > 8 || border > 4) return status::kInvalidParameter;
+    if (!at.ok() || address_u < 1 || address_u > 5 || address_v < 1 || address_v > 5 || visibility > 5 || comparison > 8 || border > 4) [[unlikely]] return status::kInvalidParameter;
     // (the flags: an integer border colour goes with its flag - D3D12_SAMPLER_FLAG_UINT_BORDER_COLOR - and the flag with it, as the serializer has them; coordinates in texels -
     // D3D12_SAMPLER_FLAG_NON_NORMALIZED_COORDINATES - need a device with kFeature2UnnormalizedCoordinates when a draw uses the sampler)
-    if ((sampler_flags & ~3u) || ((border >= 3) != ((sampler_flags & 1u) != 0))) return status::kInvalidParameter;
+    if ((sampler_flags & ~3u) || ((border >= 3) != ((sampler_flags & 1u) != 0))) [[unlikely]] return status::kInvalidParameter;
     StaticSampler& s = out->samplers[i];
-    if (!d3d12_filter(filter, &s.sampler)) return status::kInvalidParameter;
+    if (!d3d12_filter(filter, &s.sampler)) [[unlikely]] return status::kInvalidParameter;
     const bool anisotropic = (filter & 0x40u) != 0;
-    if (anisotropic && (anisotropy < 1 || anisotropy > graphics::kMaxAnisotropy)) return status::kInvalidParameter;   // (D3D12_MAX_MAXANISOTROPY)
+    if (anisotropic && (anisotropy < 1 || anisotropy > graphics::kMaxAnisotropy)) [[unlikely]] return status::kInvalidParameter;   // (D3D12_MAX_MAXANISOTROPY)
     if (sampler_flags & 2u) {
       // (a non-normalized sampler: min and mag filter alike, point mip filter, no anisotropy or comparison, clamp or border addressing, levels of detail 0 - the rules of Direct3D 12)
       const uint32_t reduction = (filter >> 7) & 3u;
       if (s.sampler.separate_mag || s.sampler.mip_filter != graphics::MipFilter::Nearest || anisotropic || reduction == 1 || (address_u != 3 && address_u != 4) || (address_v != 3 && address_v != 4) ||
-          min_lod != 0.0f || max_lod != 0.0f)
+          min_lod != 0.0f || max_lod != 0.0f) [[unlikely]]
         return status::kInvalidParameter;
       s.sampler.unnormalized = true;
     }
@@ -189,25 +189,25 @@ NtStatus parse_blob(ConstByteView blob, RootSignatureDesc* out) {
 }  // namespace
 
 NtStatus parse_root_signature(ConstByteView blob, RootSignatureDesc* out) {
-  if (blob.size() < 24 || blob.size() > kMaxRootSignatureBytes) return status::kInvalidParameter;
+  if (blob.size() < 24 || blob.size() > kMaxRootSignatureBytes) [[unlikely]] return status::kInvalidParameter;
   *out = RootSignatureDesc();
   ByteReader in(blob);
-  if (in.le32() == fourcc('D', 'X', 'B', 'C')) {
+  if (in.le32() == fourcc('D', 'X', 'B', 'C')) [[unlikely]] {
     // A DXBC container: 16 bytes of hash, a version, the size, the chunk count and offsets; the RTS0 chunk is the root signature.
     in.skip(16);
     in.le32();
     in.le32();
     const uint32_t chunks = in.le32();
-    if (!in.ok() || chunks > 32) return status::kInvalidParameter;
+    if (!in.ok() || chunks > 32) [[unlikely]] return status::kInvalidParameter;
     for (uint32_t c = 0; c < chunks; ++c) {
       const uint32_t offset = in.le32();
       ByteReader chunk;
-      if (!in.ok() || !reader_at(blob, offset, &chunk)) return status::kInvalidParameter;
+      if (!in.ok() || !reader_at(blob, offset, &chunk)) [[unlikely]] return status::kInvalidParameter;
       const uint32_t tag = chunk.le32(), size = chunk.le32();
-      if (!chunk.ok()) return status::kInvalidParameter;
+      if (!chunk.ok()) [[unlikely]] return status::kInvalidParameter;
       if (tag != fourcc('R', 'T', 'S', '0')) continue;
       ConstByteView body;
-      if (uint64_t{offset} + 8 > blob.size() || !blob.try_subview(uint64_t{offset} + 8, size, &body)) return status::kInvalidParameter;
+      if (uint64_t{offset} + 8 > blob.size() || !blob.try_subview(uint64_t{offset} + 8, size, &body)) [[unlikely]] return status::kInvalidParameter;
       return parse_blob(body, out);
     }
     return status::kInvalidParameter;

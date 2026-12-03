@@ -175,11 +175,11 @@ bool Catalog::serialize(ByteBuffer* out) const {
       const ColumnDef& column = table.columns[c];
       const uint8_t flags = static_cast<uint8_t>((column.not_null ? 1 : 0) | (column.primary_key ? 2 : 0) | (column.has_default ? 4 : 0));
       if (!put_string(out, column.name.view()) || !out->put8(static_cast<uint8_t>(column.type)) || !out->put8(flags)) return false;
-      if (column.has_default && !put_value(out, column.default_value)) return false;
+      if (column.has_default && !put_value(out, column.default_value)) [[unlikely]] return false;
     }
-    if (!put_u64(out, table.row_count())) return false;
+    if (!put_u64(out, table.row_count())) [[unlikely]] return false;
     for (uint64_t i = 0; i < table.cells.count(); ++i)
-      if (!put_value(out, table.cells[i])) return false;
+      if (!put_value(out, table.cells[i])) [[unlikely]] return false;
   }
   return out->put32(crc32(out->view()));
 }
@@ -191,43 +191,43 @@ DbStatus Catalog::load(ConstByteView data, DbError* error) {
     if (error) error->set(DbStatus::Protocol, why);
     return DbStatus::Protocol;
   };
-  if (data.size() < 16) return corrupt("the database file is too short");
+  if (data.size() < 16) [[unlikely]] return corrupt("the database file is too short");
   if (crc32(data.first(data.size() - 4)) != (static_cast<uint32_t>(data[data.size() - 4]) | static_cast<uint32_t>(data[data.size() - 3]) << 8 |
-                                              static_cast<uint32_t>(data[data.size() - 2]) << 16 | static_cast<uint32_t>(data[data.size() - 1]) << 24))
+                                              static_cast<uint32_t>(data[data.size() - 2]) << 16 | static_cast<uint32_t>(data[data.size() - 1]) << 24)) [[unlikely]]
     return corrupt("the database file does not match its checksum");
   Reader in(data.first(data.size() - 4));
   const StringView magic = in.bytes(4);
-  if (!in.ok() || !magic.equals("TCDB")) return corrupt("not a TheoryCraftOS database file");
-  if (in.u32() != kVersion) return corrupt("the database file is from a newer version");
+  if (!in.ok() || !magic.equals("TCDB")) [[unlikely]] return corrupt("not a TheoryCraftOS database file");
+  if (in.u32() != kVersion) [[unlikely]] return corrupt("the database file is from a newer version");
   const uint32_t table_count = in.u32();
   for (uint32_t t = 0; t < table_count; ++t) {
     const StringView name = in.string(kMaxName);
     const uint32_t column_count = in.u32();
-    if (!in.ok() || column_count == 0 || column_count > kMaxColumns || name.empty() || find(name)) return corrupt("the database file is damaged");
+    if (!in.ok() || column_count == 0 || column_count > kMaxColumns || name.empty() || find(name)) [[unlikely]] return corrupt("the database file is damaged");
     UniquePointer<Table> table = UniquePointer<Table>::make(allocator_, allocator_, name);
-    if (!table) return corrupt("out of memory");
+    if (!table) [[unlikely]] return corrupt("out of memory");
     for (uint32_t c = 0; c < column_count; ++c) {
       ColumnDef column(allocator_);
       column.name.assign(in.string(kMaxName));
       const uint8_t type = in.u8();
       const uint8_t flags = in.u8();
-      if (!in.ok() || type > static_cast<uint8_t>(DbType::Uuid)) return corrupt("the database file is damaged");
+      if (!in.ok() || type > static_cast<uint8_t>(DbType::Uuid)) [[unlikely]] return corrupt("the database file is damaged");
       column.type = static_cast<DbType>(type);
       column.not_null = flags & 1;
       column.primary_key = flags & 2;
       column.has_default = flags & 4;
-      if (column.has_default && !in.value(&column.default_value)) return corrupt("the database file is damaged");
-      if (!table->columns.push_back(util::move(column))) return corrupt("out of memory");
+      if (column.has_default && !in.value(&column.default_value)) [[unlikely]] return corrupt("the database file is damaged");
+      if (!table->columns.push_back(util::move(column))) [[unlikely]] return corrupt("out of memory");
     }
     const uint64_t rows = in.u64();
-    if (!in.ok() || rows > in.remaining() / column_count) return corrupt("the database file is damaged");
+    if (!in.ok() || rows > in.remaining() / column_count) [[unlikely]] return corrupt("the database file is damaged");
     for (uint64_t i = 0; i < rows * column_count; ++i) {
       Value v(allocator_);
-      if (!in.value(&v) || !table->cells.push_back(util::move(v))) return corrupt("the database file is damaged");
+      if (!in.value(&v) || !table->cells.push_back(util::move(v))) [[unlikely]] return corrupt("the database file is damaged");
     }
-    if (!add(util::move(table))) return corrupt("out of memory");
+    if (!add(util::move(table))) [[unlikely]] return corrupt("out of memory");
   }
-  if (in.remaining() != 0) return corrupt("the database file is damaged");
+  if (in.remaining() != 0) [[unlikely]] return corrupt("the database file is damaged");
   return DbStatus::Ok;
 }
 

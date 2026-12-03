@@ -33,7 +33,7 @@ constexpr uint32_t kMcfgHeaderSize = sizeof(AcpiTableHeader) + 8;  // 8 reserved
 
 bool EcamPcieBus::initialize() {
   const ConstByteView mcfg = acpi_.find("MCFG");
-  if (mcfg.size() < kMcfgHeaderSize + sizeof(McfgEntry)) return false;
+  if (mcfg.size() < kMcfgHeaderSize + sizeof(McfgEntry)) [[unlikely]] return false;
 
   ByteReader table(mcfg.dropped(kMcfgHeaderSize));  // the allocation structures follow the header
   while (table.remaining() >= sizeof(McfgEntry)) {

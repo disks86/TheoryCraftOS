@@ -52,24 +52,24 @@ bool NvBar::poll_clear(uint32_t offset, uint32_t mask) {
 }
 
 BarStatus NvBar::init(uint64_t bar1_bytes, uint64_t bar2_bytes, uint64_t keep_linear_bytes) {
-  if (chip_.family < Family::Fermi || chip_.family > Family::Ampere) return BarStatus::Unsupported;
-  if (ready_ || bar1_bytes < (1u << 20) || bar2_bytes < (1u << 20) || (bar1_bytes & (bar1_bytes - 1)) || (bar2_bytes & (bar2_bytes - 1)))
+  if (chip_.family < Family::Fermi || chip_.family > Family::Ampere) [[unlikely]] return BarStatus::Unsupported;
+  if (ready_ || bar1_bytes < (1u << 20) || bar2_bytes < (1u << 20) || (bar1_bytes & (bar1_bytes - 1)) || (bar2_bytes & (bar2_bytes - 1))) [[unlikely]]
     return BarStatus::BadSize;
   keep_linear_bytes = (keep_linear_bytes + 0xFFFF) & ~uint64_t{0xFFFF};
-  if (keep_linear_bytes >= bar1_bytes) return BarStatus::BadSize;
+  if (keep_linear_bytes >= bar1_bytes) [[unlikely]] return BarStatus::BadSize;
 
   bar2_inst_ = tables_.allocate(MemoryTarget::Vram, 0x1000, 0x1000);
   bar1_inst_ = tables_.allocate(MemoryTarget::Vram, 0x1000, 0x1000);
-  if (!bar1_inst_.valid() || !bar2_inst_.valid()) return BarStatus::NoMemory;
-  if (!bar2_.init(0, bar2_bytes, true) || !bar1_.init(keep_linear_bytes ? keep_linear_bytes : 0, bar1_bytes, true)) return BarStatus::NoMemory;
+  if (!bar1_inst_.valid() || !bar2_inst_.valid()) [[unlikely]] return BarStatus::NoMemory;
+  if (!bar2_.init(0, bar2_bytes, true) || !bar1_.init(keep_linear_bytes ? keep_linear_bytes : 0, bar1_bytes, true)) [[unlikely]] return BarStatus::NoMemory;
   if (keep_linear_bytes) {
     GpuMemory linear;
     linear.gpu_address = 0;
     linear.bytes = keep_linear_bytes;
     linear.target = MemoryTarget::Vram;
-    if (!bar1_.map(0, linear, 0, keep_linear_bytes)) return BarStatus::NoMemory;
+    if (!bar1_.map(0, linear, 0, keep_linear_bytes)) [[unlikely]] return BarStatus::NoMemory;
   }
-  if (!bar2_.join(bar2_inst_) || !bar1_.join(bar1_inst_)) return BarStatus::NoMemory;
+  if (!bar2_.join(bar2_inst_) || !bar1_.join(bar1_inst_)) [[unlikely]] return BarStatus::NoMemory;
   tables_.flush(bar2_inst_);
 
   const bool turing = chip_.family >= Family::Turing;

@@ -120,8 +120,8 @@ AttStatus AttClient::exchange_mtu(uint16_t link, uint16_t wanted) {
   if (wanted < kDefaultMtu) wanted = kDefaultMtu;
   const uint8_t pdu[3] = {kMtuRequest, static_cast<uint8_t>(wanted), static_cast<uint8_t>(wanted >> 8)};
   const AttStatus status = request(link, ConstByteView(pdu, 3), kMtuResponse);
-  if (status != AttStatus::Ok) return status;
-  if (response_size_ < 3) return AttStatus::Malformed;
+  if (status != AttStatus::Ok) [[unlikely]] return status;
+  if (response_size_ < 3) [[unlikely]] return AttStatus::Malformed;
   uint16_t server = static_cast<uint16_t>(response_[1] | (response_[2] << 8));
   if (server < kDefaultMtu) server = kDefaultMtu;
   State* s = state_for(link, true);
@@ -145,7 +145,7 @@ AttStatus AttClient::read(uint16_t link, uint16_t handle, ByteView out, uint32_t
       w.le16(static_cast<uint16_t>(have));
     }
     const AttStatus status = request(link, w.written(), blob == 0 ? kReadResponse : kReadBlobResponse);
-    if (status != AttStatus::Ok) {
+    if (status != AttStatus::Ok) [[unlikely]] {
       if (blob > 0 && status == AttStatus::Error && (error_code_ == kInvalidOffset || error_code_ == kAttributeNotLong)) break;      // (the value ended exactly at the end of the last blob)
       return status;
     }
@@ -159,7 +159,7 @@ AttStatus AttClient::read(uint16_t link, uint16_t handle, ByteView out, uint32_t
 }
 
 AttStatus AttClient::write(uint16_t link, uint16_t handle, ConstByteView value) {
-  if (value.size() > mtu(link) - 3u) return AttStatus::Malformed;
+  if (value.size() > mtu(link) - 3u) [[unlikely]] return AttStatus::Malformed;
   uint8_t pdu[att::kMaxMtu];
   ByteWriter w{ByteView(pdu)};
   w.u8(kWriteRequest);
@@ -169,7 +169,7 @@ AttStatus AttClient::write(uint16_t link, uint16_t handle, ConstByteView value) 
 }
 
 AttStatus AttClient::write_without_response(uint16_t link, uint16_t handle, ConstByteView value) {
-  if (value.size() > mtu(link) - 3u) return AttStatus::Malformed;
+  if (value.size() > mtu(link) - 3u) [[unlikely]] return AttStatus::Malformed;
   uint8_t pdu[att::kMaxMtu];
   ByteWriter w{ByteView(pdu)};
   w.u8(kWriteCommand);

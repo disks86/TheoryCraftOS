@@ -61,12 +61,12 @@ void MseHub::drop_source(uint32_t id) {
 
 MseHub::AddResult MseHub::add_buffer(uint32_t source, StringView type, uint32_t* buffer) {
   MseSource* s = find(source);
-  if (!s || s->state != MseSource::State::Open) return AddResult::InvalidState;
+  if (!s || s->state != MseSource::State::Open) [[unlikely]] return AddResult::InvalidState;
   MseFormat format;
-  if (!mse_type_supported(type, &format, nullptr)) return AddResult::NotSupported;
+  if (!mse_type_supported(type, &format, nullptr)) [[unlikely]] return AddResult::NotSupported;
   if (s->buffers.count() >= kMaxBuffersPerSource) return AddResult::Quota;
   auto b = UniquePointer<MseBuffer>::make(allocator_, allocator_, format, next_buffer_);
-  if (!b || !s->buffers.push_back(util::move(b))) return AddResult::Memory;
+  if (!b || !s->buffers.push_back(util::move(b))) [[unlikely]] return AddResult::Memory;
   *buffer = next_buffer_++;
   return AddResult::Ok;
 }
@@ -97,7 +97,7 @@ MseBuffer* MseHub::find_buffer(uint32_t buffer, MseSource** source) {
 
 bool MseHub::register_url(StringView url, uint32_t source) {
   auto u = UniquePointer<Url>::make(allocator_, allocator_);
-  if (!u) return false;
+  if (!u) [[unlikely]] return false;
   u->address.assign(url);
   u->source = source;
   return urls_.push_back(util::move(u));

@@ -102,7 +102,7 @@ class AmdVce3VideoEngine {
       return false;
     }
     MmioRegion block, rings;
-    if (!mapper.map_registers(region.physical, block_bytes, &block) || !mapper.map_registers(region.physical + block_bytes, kRingAreaBytes, &rings)) {
+    if (!mapper.map_registers(region.physical, block_bytes, &block) || !mapper.map_registers(region.physical + block_bytes, kRingAreaBytes, &rings)) [[unlikely]] {
       text_.assign("VCE memory not planned: the card's memory cannot be mapped");
       return false;
     }
@@ -120,7 +120,7 @@ class AmdVce3VideoEngine {
     ring_memory_.fence = rings.subregion(uint64_t{AmdVce3::kMaxRings} * AmdVce3::kRingBytes + AmdVce3Ring::kIndirectBufferBytes, AmdVce3Ring::kFenceBytes);
     ring_memory_.ring = memory_.ring[0];
     const uint64_t work_offset = block_bytes + kRingAreaBytes;
-    if (!work_.configure(&mapper, region.gpu_address + work_offset, region.physical + work_offset, region.bytes - work_offset)) {
+    if (!work_.configure(&mapper, region.gpu_address + work_offset, region.physical + work_offset, region.bytes - work_offset)) [[unlikely]] {
       text_.assign("VCE memory not planned: bad work memory");
       return false;
     }

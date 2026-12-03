@@ -96,7 +96,7 @@ void TextBox::changed() {
 bool TextBox::set_text(StringView text) {
   UiGuard lock(this);
   if (max_length_ && text.size() > max_length_) text = text.substr(0, max_length_);
-  if (!text_.assign(text)) return false;
+  if (!text_.assign(text)) [[unlikely]] return false;
   caret_ = anchor_ = static_cast<uint32_t>(text_.size());
   scroll_ = 0;
   changed();
@@ -130,7 +130,7 @@ bool TextBox::replace_selection(StringView with) {
   if (from == to && with.empty()) return false;
   String next(allocator());
   if (!next.reserve(text_.size() - (to - from) + with.size()) || !next.append(text_.view().first(from)) || !next.append(with) ||
-      !next.append(text_.view().without_prefix(to)))
+      !next.append(text_.view().without_prefix(to))) [[unlikely]]
     return false;
   text_ = util::move(next);
   caret_ = anchor_ = from + static_cast<uint32_t>(with.size());

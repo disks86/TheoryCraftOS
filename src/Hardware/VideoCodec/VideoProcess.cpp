@@ -423,7 +423,7 @@ bool check_plane(const VpPlane& p, SampleKind kind, uint8_t bits, bool half, uin
   }
   if (p.height > 1 && uint64_t{p.pitch} < uint64_t{p.step} * p.width) return false;   // (rows do not overlap)
   const uint64_t needed = uint64_t{need_h - 1} * p.pitch + uint64_t{need_w - 1} * p.step + extent;   // (32-bit factors: no overflow)
-  if (p.memory.size() < needed) return false;
+  if (p.memory.size() < needed) [[unlikely]] return false;
   out->memory = p.memory;
   out->pitch = p.pitch;
   out->step = p.step;
@@ -449,9 +449,9 @@ struct ImageAccess {
 };
 
 VpResult prepare_image(const VpImage& image, ImageAccess* out) {
-  if (static_cast<uint8_t>(image.format) > static_cast<uint8_t>(kVpLastFormat)) return VpResult::Invalid;
-  if (!vp_color_space_supported(image.format, image.color_space)) return VpResult::Unsupported;
-  if (image.width == 0 || image.height == 0) return VpResult::Invalid;
+  if (static_cast<uint8_t>(image.format) > static_cast<uint8_t>(kVpLastFormat)) [[unlikely]] return VpResult::Invalid;
+  if (!vp_color_space_supported(image.format, image.color_space)) [[unlikely]] return VpResult::Unsupported;
+  if (image.width == 0 || image.height == 0) [[unlikely]] return VpResult::Invalid;
   out->space = space_info(image.color_space);
   out->width = image.width;
   out->height = image.height;
@@ -466,30 +466,30 @@ VpResult prepare_image(const VpImage& image, ImageAccess* out) {
       const SampleKind kind = wide ? SampleKind::U16 : SampleKind::U8;
       const uint8_t bits = wide ? 16 : 8, shift = image.format == VpFormat::P010 ? 6 : 0;
       depth = image.format == VpFormat::Nv12 ? 8 : image.format == VpFormat::P010 ? 10 : 16;
-      if (!check_plane(image.plane[0], kind, bits, false, 1, image.width, image.height, shift, &out->plane[0], &channels)) return VpResult::Invalid;
-      if (!check_plane(image.plane[1], kind, bits, false, 2, (image.width + 1) / 2, (image.height + 1) / 2, shift, &out->plane[1], &chroma_channels)) return VpResult::Invalid;
+      if (!check_plane(image.plane[0], kind, bits, false, 1, image.width, image.height, shift, &out->plane[0], &channels)) [[unlikely]] return VpResult::Invalid;
+      if (!check_plane(image.plane[1], kind, bits, false, 2, (image.width + 1) / 2, (image.height + 1) / 2, shift, &out->plane[1], &chroma_channels)) [[unlikely]] return VpResult::Invalid;
       break;
     }
     case VpFormat::Bgra8:
     case VpFormat::Bgrx8:
     case VpFormat::Rgba8:
-      if (!check_plane(image.plane[0], SampleKind::U8, 8, false, 3, image.width, image.height, 0, &out->plane[0], &channels)) return VpResult::Invalid;
+      if (!check_plane(image.plane[0], SampleKind::U8, 8, false, 3, image.width, image.height, 0, &out->plane[0], &channels)) [[unlikely]] return VpResult::Invalid;
       out->has_alpha = channels == 4 && image.format != VpFormat::Bgrx8;
       break;
     case VpFormat::Rgb10a2:
       depth = 10;
-      if (!check_plane(image.plane[0], SampleKind::Packed1010102, 10, false, 3, image.width, image.height, 0, &out->plane[0], &channels)) return VpResult::Invalid;
+      if (!check_plane(image.plane[0], SampleKind::Packed1010102, 10, false, 3, image.width, image.height, 0, &out->plane[0], &channels)) [[unlikely]] return VpResult::Invalid;
       out->has_alpha = channels == 4;
       break;
     case VpFormat::Rgba16f:
-      if (!check_plane(image.plane[0], SampleKind::Half, 16, true, 3, image.width, image.height, 0, &out->plane[0], &channels)) return VpResult::Invalid;
+      if (!check_plane(image.plane[0], SampleKind::Half, 16, true, 3, image.width, image.height, 0, &out->plane[0], &channels)) [[unlikely]] return VpResult::Invalid;
       out->has_alpha = channels == 4;
       out->is_float = true;
       break;
     case VpFormat::P208:
       // (NV12 with chroma of the picture's height)
-      if (!check_plane(image.plane[0], SampleKind::U8, 8, false, 1, image.width, image.height, 0, &out->plane[0], &channels)) return VpResult::Invalid;
-      if (!check_plane(image.plane[1], SampleKind::U8, 8, false, 2, (image.width + 1) / 2, image.height, 0, &out->plane[1], &chroma_channels)) return VpResult::Invalid;
+      if (!check_plane(image.plane[0], SampleKind::U8, 8, false, 1, image.width, image.height, 0, &out->plane[0], &channels)) [[unlikely]] return VpResult::Invalid;
+      if (!check_plane(image.plane[1], SampleKind::U8, 8, false, 2, (image.width + 1) / 2, image.height, 0, &out->plane[1], &chroma_channels)) [[unlikely]] return VpResult::Invalid;
       out->ss_y = 0;
       break;
     case VpFormat::Ayuv:
@@ -505,7 +505,7 @@ VpResult prepare_image(const VpImage& image, ImageAccess* out) {
       const uint8_t bits = f == VpFormat::Y410 ? 10 : kind == SampleKind::U8 ? 8 : 16;
       const uint8_t shift = f == VpFormat::Y210 ? 6 : 0;
       depth = f == VpFormat::Ayuv || f == VpFormat::Yuy2 ? 8 : f == VpFormat::Y410 || f == VpFormat::Y210 ? 10 : 16;
-      if (!check_plane(image.plane[0], kind, bits, false, 4, pairs ? (image.width + 1) / 2 : image.width, image.height, shift, &out->plane[0], &channels))
+      if (!check_plane(image.plane[0], kind, bits, false, 4, pairs ? (image.width + 1) / 2 : image.width, image.height, shift, &out->plane[0], &channels)) [[unlikely]]
         return VpResult::Invalid;
       const VpPlane& p = image.plane[0];
       out->plane[1] = out->plane[0];
@@ -1052,7 +1052,7 @@ struct MetadataBits {
 
 // ST 2094-40's syntax (its Annex: the application's metadata in a T.35 message), the layout ffmpeg's ff_parse_itu_t_t35_to_dynamic_hdr10_plus reads.
 bool vp_parse_hdr10plus(ConstByteView data, VpHdr10Plus* out) {
-  if (!out) return false;
+  if (!out) [[unlikely]] return false;
   *out = VpHdr10Plus{};
   // (the T.35 header: United States, the provider and its oriented code of HDR10+, application 4)
   uint8_t head[6] = {};
@@ -1079,7 +1079,7 @@ bool vp_parse_hdr10plus(ConstByteView data, VpHdr10Plus* out) {
     for (uint32_t i = 0; i < rows * cols; ++i) b.read(4);
     return true;
   };
-  if (b.read(1) && !skip_luminance_table()) return false;   // (the targeted display's actual peak luminance: not used)
+  if (b.read(1) && !skip_luminance_table()) [[unlikely]] return false;   // (the targeted display's actual peak luminance: not used)
   for (uint32_t w = 0; w < m.windows; ++w) {
     uint32_t maxscl[3], average;
     for (uint32_t& v : maxscl) v = b.read(17);
@@ -1106,7 +1106,7 @@ bool vp_parse_hdr10plus(ConstByteView data, VpHdr10Plus* out) {
       m.fraction_bright_pixels = static_cast<float>(bright) / 1000.0f;
     }
   }
-  if (b.read(1) && !skip_luminance_table()) return false;   // (the mastering display's actual peak luminance: not used)
+  if (b.read(1) && !skip_luminance_table()) [[unlikely]] return false;   // (the mastering display's actual peak luminance: not used)
   for (uint32_t w = 0; w < m.windows; ++w) {
     const bool tone = b.read(1) != 0;
     uint32_t kx = 0, ky = 0, anchors = 0, anchor[15] = {};
@@ -1145,8 +1145,8 @@ uint32_t vp_histogram_components(VpFormat f) {
 VpResult vp_histogram(const VpImage& image, uint32_t width, uint32_t height, uint32_t components, ArrayView<uint32_t> out[4]) {
   ImageAccess img;
   const VpResult r = prepare_image(image, &img);
-  if (r != VpResult::Ok) return r;
-  if ((components & ~vp_histogram_components(image.format)) || width == 0 || height == 0 || width > image.width || height > image.height) return VpResult::Invalid;
+  if (r != VpResult::Ok) [[unlikely]] return r;
+  if ((components & ~vp_histogram_components(image.format)) || width == 0 || height == 0 || width > image.width || height > image.height) [[unlikely]] return VpResult::Invalid;
   // the depth of the codes (bin = code * bins >> depth)
   uint32_t depth = 8;
   switch (image.format) {
@@ -1157,7 +1157,7 @@ VpResult vp_histogram(const VpImage& image, uint32_t width, uint32_t height, uin
   for (uint32_t c = 0; c < 4; ++c) {
     if (!(components & (1u << c))) continue;
     const uint64_t bins = out[c].size();
-    if (bins == 0 || bins > kVpMaxHistogramBins) return VpResult::Invalid;
+    if (bins == 0 || bins > kVpMaxHistogramBins) [[unlikely]] return VpResult::Invalid;
     out[c].fill(0);
   }
   auto count = [&](uint32_t c, float code) {
@@ -1197,34 +1197,34 @@ VpResult vp_histogram(const VpImage& image, uint32_t width, uint32_t height, uin
 }
 
 VpResult video_process(const VpOutput& output, ArrayView<const VpStream> streams) {
-  if (!output.image) return VpResult::Invalid;
-  if (streams.size() > kVpMaxStreams) return VpResult::Unsupported;
+  if (!output.image) [[unlikely]] return VpResult::Invalid;
+  if (streams.size() > kVpMaxStreams) [[unlikely]] return VpResult::Unsupported;
   Context ctx;
   VpResult r = prepare_image(*output.image, &ctx.out);
-  if (r != VpResult::Ok) return r;
-  if (!rect_ordered(output.target)) return VpResult::Invalid;
+  if (r != VpResult::Ok) [[unlikely]] return r;
+  if (!rect_ordered(output.target)) [[unlikely]] return VpResult::Invalid;
   for (float v : output.background)
-    if (!(v >= 0.0f && v <= 1.0f)) return VpResult::Invalid;
-  if (static_cast<uint8_t>(output.alpha_fill) > static_cast<uint8_t>(VpAlphaFill::SourceStream)) return VpResult::Invalid;
-  if (output.alpha_fill == VpAlphaFill::SourceStream && output.alpha_fill_stream >= streams.size()) return VpResult::Invalid;
+    if (!(v >= 0.0f && v <= 1.0f)) [[unlikely]] return VpResult::Invalid;
+  if (static_cast<uint8_t>(output.alpha_fill) > static_cast<uint8_t>(VpAlphaFill::SourceStream)) [[unlikely]] return VpResult::Invalid;
+  if (output.alpha_fill == VpAlphaFill::SourceStream && output.alpha_fill_stream >= streams.size()) [[unlikely]] return VpResult::Invalid;
   ctx.target = intersect(output.target, VpRect{0, 0, static_cast<int32_t>(ctx.out.width < 0x7FFFFFFFu ? ctx.out.width : 0x7FFFFFFFu),
                                               static_cast<int32_t>(ctx.out.height < 0x7FFFFFFFu ? ctx.out.height : 0x7FFFFFFFu)});
 
-  if (!hdr_ok(output.hdr)) return VpResult::Invalid;
+  if (!hdr_ok(output.hdr)) [[unlikely]] return VpResult::Invalid;
   StreamState states[kVpMaxStreams];
   ScratchPlanes scratch[kVpMaxStreams][3];   // (the stages' pictures: given back when the call returns)
   for (uint32_t s = 0; s < streams.size(); ++s) {
     const VpStream& in = streams[s];
     StreamState& st = states[s];
-    if (!in.image) return VpResult::Invalid;
+    if (!in.image) [[unlikely]] return VpResult::Invalid;
     r = prepare_image(*in.image, &st.image);
-    if (r != VpResult::Ok) return r;
-    if (!stream_effects_ok(in)) return VpResult::Invalid;
+    if (r != VpResult::Ok) [[unlikely]] return r;
+    if (!stream_effects_ok(in)) [[unlikely]] return VpResult::Invalid;
     if (needs_stages(in) && !rect_empty(in.source) && !rect_empty(in.destination)) {
       uint32_t vw = 0, vh = 0;
       view_size(in.stereo, st.image.width, st.image.height, &vw, &vh);
       if (!rect_ordered(in.source) || in.source.left < 0 || in.source.top < 0 || static_cast<int64_t>(in.source.right) > static_cast<int64_t>(vw) ||
-          static_cast<int64_t>(in.source.bottom) > static_cast<int64_t>(vh))
+          static_cast<int64_t>(in.source.bottom) > static_cast<int64_t>(vh)) [[unlikely]]
         return VpResult::Invalid;
       // the frames before and after and an inverse telecine window: pictures like the current one
       auto like = [&](const VpImage* g) {
@@ -1235,9 +1235,9 @@ VpResult video_process(const VpOutput& output, ArrayView<const VpStream> streams
       const VpImage* given[2] = {in.past, in.future};
       for (int k = 0; k < 2; ++k) {
         if (!given[k]) continue;
-        if (!like(given[k])) return VpResult::Invalid;
+        if (!like(given[k])) [[unlikely]] return VpResult::Invalid;
         r = prepare_image(*given[k], &refs[k]);
-        if (r != VpResult::Ok) return r;
+        if (r != VpResult::Ok) [[unlikely]] return r;
       }
       frames.past = in.past ? &refs[0] : nullptr;
       frames.future = in.future ? &refs[1] : nullptr;
@@ -1246,14 +1246,14 @@ VpResult video_process(const VpOutput& output, ArrayView<const VpStream> streams
         bool known = false;
         for (uint32_t k = 0; k < frames.window_count; ++k) {
           if (!in.telecine[k]) continue;
-          if (!like(in.telecine[k])) return VpResult::Invalid;
+          if (!like(in.telecine[k])) [[unlikely]] return VpResult::Invalid;
           r = prepare_image(*in.telecine[k], &window[k]);
-          if (r != VpResult::Ok) return r;
+          if (r != VpResult::Ok) [[unlikely]] return r;
           frames.window[k] = &window[k];
           frames.given[k] = true;
           known = true;
         }
-        if (!known) return VpResult::Invalid;
+        if (!known) [[unlikely]] return VpResult::Invalid;
         for (uint32_t k = 0; k < frames.window_count; ++k) {   // (a frame not given: the nearest given one, the earlier of two as near)
           if (in.telecine[k]) continue;
           for (uint32_t d = 1; d < frames.window_count && !frames.window[k]; ++d) {
@@ -1269,13 +1269,13 @@ VpResult video_process(const VpOutput& output, ArrayView<const VpStream> streams
                           in.orientation == VpOrientation::Clockwise270 || in.orientation == VpOrientation::Clockwise270FlipHorizontal;
       const double ex = (turned ? dh : dw) / sw, ey = (turned ? dw : dh) / sh;
       r = run_stages(in, &st.image, frames, ex > ey ? ex : ey, output.allocator, scratch[s]);
-      if (r != VpResult::Ok) return r;
+      if (r != VpResult::Ok) [[unlikely]] return r;
     }
     if (!rect_ordered(in.source) || !rect_ordered(in.destination) || in.source.left < 0 || in.source.top < 0 ||
-        static_cast<int64_t>(in.source.right) > static_cast<int64_t>(st.image.width) || static_cast<int64_t>(in.source.bottom) > static_cast<int64_t>(st.image.height))
+        static_cast<int64_t>(in.source.right) > static_cast<int64_t>(st.image.width) || static_cast<int64_t>(in.source.bottom) > static_cast<int64_t>(st.image.height)) [[unlikely]]
       return VpResult::Invalid;
-    if (static_cast<uint8_t>(in.orientation) > static_cast<uint8_t>(VpOrientation::Clockwise270FlipHorizontal)) return VpResult::Invalid;
-    if (!(in.alpha >= 0.0f && in.alpha <= 1.0f)) return VpResult::Invalid;
+    if (static_cast<uint8_t>(in.orientation) > static_cast<uint8_t>(VpOrientation::Clockwise270FlipHorizontal)) [[unlikely]] return VpResult::Invalid;
+    if (!(in.alpha >= 0.0f && in.alpha <= 1.0f)) [[unlikely]] return VpResult::Invalid;
     StreamEffects fx;
     fx.brightness = in.brightness;
     fx.contrast = in.contrast;

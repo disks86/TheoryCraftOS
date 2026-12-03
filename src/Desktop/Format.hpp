@@ -56,11 +56,11 @@ inline bool format_message(String* out, StringView pattern, StringView first = S
     const char c = pattern[i];
     const char next = i + 1 < pattern.size() ? pattern[i + 1] : 0;
     if (c != '%' || (next != '%' && (next < '1' || next > '3'))) {
-      if (!out->push_back(c)) return false;
+      if (!out->push_back(c)) [[unlikely]] return false;
       continue;
     }
     ++i;
-    if (!(next == '%' ? out->push_back('%') : out->append(next == '1' ? first : next == '2' ? second : third))) return false;
+    if (!(next == '%' ? out->push_back('%') : out->append(next == '1' ? first : next == '2' ? second : third))) [[unlikely]] return false;
   }
   return true;
 }

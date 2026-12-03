@@ -119,7 +119,7 @@ void TagWriter::format_info(uint8_t encoding, const PropList& list) {
 // ---- TagReader -------------------------------------------------------------------------------------------------------------------------------------
 
 bool TagReader::take(uint64_t n, ConstByteView* out) {
-  if (!ok_ || n > data_.size() - position_) return fail();
+  if (!ok_ || n > data_.size() - position_) [[unlikely]] return fail();
   *out = data_.subview(position_, n);
   position_ += n;
   return true;
@@ -182,7 +182,7 @@ bool TagReader::string(StringView* out, bool* is_null) {
     if (is_null) *is_null = true;
     return true;
   }
-  if (b[0] != kTagString) return fail();
+  if (b[0] != kTagString) [[unlikely]] return fail();
   for (uint64_t i = position_; i < data_.size(); ++i)
     if (data_[i] == 0) {
       *out = StringView(data_.subview(position_, i - position_));
@@ -210,7 +210,7 @@ bool TagReader::channel_map(ChannelMap* out) {
   ConstByteView b;
   if (!expect(kTagChannelMap) || !take(1, &b)) return false;
   const uint8_t n = b[0];
-  if (n > kChannelsMax) return fail();
+  if (n > kChannelsMax) [[unlikely]] return fail();
   ConstByteView positions;
   if (!take(n, &positions)) return false;
   out->channels = n;
@@ -222,7 +222,7 @@ bool TagReader::cvolume(Cvolume* out) {
   ConstByteView b;
   if (!expect(kTagCvolume) || !take(1, &b)) return false;
   const uint8_t n = b[0];
-  if (n > kChannelsMax) return fail();
+  if (n > kChannelsMax) [[unlikely]] return fail();
   out->channels = n;
   for (uint8_t i = 0; i < n; ++i)
     if (!be32(&out->values[i])) return false;
@@ -239,14 +239,14 @@ bool TagReader::proplist(PropList* out) {
     bool is_null = false;
     if (!string(&key, &is_null)) return false;
     if (is_null) return true;
-    if (items >= kMaxPropListItems || key.empty()) return fail();
+    if (items >= kMaxPropListItems || key.empty()) [[unlikely]] return fail();
     uint32_t length = 0;
     ConstByteView value;
     if (!u32(&length) || !arbitrary(&value)) return false;
-    if (length != value.size() || length > kMaxPropValue) return fail();
+    if (length != value.size() || length > kMaxPropValue) [[unlikely]] return fail();
     // a text value carries its NUL; it is not kept
     if (!value.empty() && value[value.size() - 1] == 0) value = value.first(value.size() - 1);
-    if (!out->set(key, StringView(value))) return fail();
+    if (!out->set(key, StringView(value))) [[unlikely]] return fail();
   }
 }
 

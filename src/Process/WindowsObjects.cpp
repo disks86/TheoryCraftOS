@@ -169,7 +169,7 @@ uint32_t resolve_name(Process& p, ObjectManager& objects, uint64_t attributes, b
   uint32_t size = 0;
   if (name_at == 0) {
     if (root != 0) return kNameInvalid;
-    if (!creating) return objpath::kStatusPathSyntaxBad;
+    if (!creating) [[unlikely]] return objpath::kStatusPathSyntaxBad;
     out->anonymous = true;
     return kSuccess;
   }
@@ -761,7 +761,7 @@ uint32_t duplicate_from_other(Process& p, const SyscallRequest& r, uint64_t targ
   op.address = r.args[1];
   op.suspended = (options & 1) != 0;
   const uint32_t status = p.runtime()->remote_operation(pid, op);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   if (!(options & 2) && caller_reduced(p) && is_object_kind(DescriptorKind(op.type))) {      // a thread that impersonates is held to the descriptor of the object
     KindAccess a;
     if (kind_access(DescriptorKind(op.type), &a) && (mapped_access(DescriptorKind(op.type), uint32_t(desired_access)) & a.valid & op.protect)) {
@@ -814,7 +814,7 @@ uint32_t duplicate_between_others(Process& p, const SyscallRequest& r, uint64_t 
   put.suspended = (options & 4) ? false : (attributes & 2) != 0;
   put.object = take.object;
   const uint32_t status = p.runtime()->remote_operation(target_pid, put);
-  if (status != kSuccess) { drop_take(); return status; }
+  if (status != kSuccess) [[unlikely]] { drop_take(); return status; }
   if (target_at != 0 && !p.write_user_u64(target_at, put.address)) return kAccessViolation;
   return kSuccess;
 }
@@ -852,7 +852,7 @@ uint32_t duplicate_to_other(Process& p, const SyscallRequest& r, uint64_t target
   op.suspended = (options & 4) ? p.files().inheritable(slot) : (attributes & 2) != 0;
   if (shared) descriptor_token_add(kind, token); else if (pipe) pipe_token_add(token); else objects->add_ref(id);
   const uint32_t status = p.runtime()->remote_operation(pid, op);
-  if (status != kSuccess) { if (shared) descriptor_token_release(kind, token); else if (pipe) pipe_token_release(token); else objects->release(id); return status; }
+  if (status != kSuccess) [[unlikely]] { if (shared) descriptor_token_release(kind, token); else if (pipe) pipe_token_release(token); else objects->release(id); return status; }
   if (target_at != 0 && !p.write_user_u64(target_at, op.address)) return kAccessViolation;      // (the copy stays, as the handle was already made)
   if (options & 1) p.close_descriptor(slot);      // DUPLICATE_CLOSE_SOURCE
   return kSuccess;
@@ -1048,7 +1048,7 @@ uint32_t nt_set_timer(Process& p, const SyscallRequest& r) {
   const uint64_t due = objects->sync().now_ns() + delay_ns;
   bool was = false;
   const uint32_t status = objects->set_timer(id, due, uint64_t(period_ms) * 1000000ull, p.runtime() ? p.runtime()->current_thread_id() : p.id(), r.args[2], r.args[3], &was);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   if (previous_at != 0) { const uint8_t v = was ? 1 : 0; if (!p.write_user(previous_at, ConstByteView(&v, 1))) return kAccessViolation; }
   return kSuccess;
 }
@@ -1058,7 +1058,7 @@ uint32_t nt_cancel_timer(Process& p, const SyscallRequest& r) {
   if (!objects || !id) return objects ? bad_object_status(p, r.args[0]) : kNotImplemented;
   bool was = false;
   const uint32_t status = objects->cancel_timer(id, &was);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   if (r.args[1] != 0) { const uint8_t v = was ? 1 : 0; if (!p.write_user(r.args[1], ConstByteView(&v, 1))) return kAccessViolation; }
   return kSuccess;
 }
@@ -1074,7 +1074,7 @@ uint32_t nt_query_timer(Process& p, const SyscallRequest& r) {
   uint64_t remaining = 0;
   bool signaled = false;
   const uint32_t status = objects->query_timer(id, &remaining, &signaled);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   uint8_t out[16] = {};
   const uint64_t units = remaining / 100;
   for (uint32_t i = 0; i < 8; ++i) out[i] = uint8_t(units >> (8 * i));
@@ -1272,7 +1272,7 @@ uint32_t nt_create_debug_object(Process& p, const SyscallRequest& r) {
   const uint32_t flags = uint32_t(r.args[3]);
   if (flags & ~uint32_t{1}) return kInvalidParameter;
   const uint32_t status = create_object(p, r, ObjectKind::DebugObject, false, false, 0, 0);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   uint64_t handle = 0, slot = 0;
   if (p.read_user_u64(r.args[0], &handle) && slot_of(handle, &slot)) debug_note_created(uint32_t(p.files().token(slot)), flags);
   return status;
@@ -1570,7 +1570,7 @@ uint32_t nt_map_view_of_section(Process& p, const SyscallRequest& r) {
   } else {
     status = map_view_in(p, id, offset, &base, &view, view_page);
   }
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   if (!remote) {
     char file[40];
     if (objects->section_file_name(id, file)) p.note_view_file(base, file);
@@ -1653,7 +1653,7 @@ uint32_t map_section_handle(Process& p, uint64_t handle, uint64_t offset, uint64
   if (offset >= info.size || bytes > info.size - offset) return kInvalidParameter;      // (the bits have to fit in the section)
   uint64_t base = 0, view = inside + bytes;
   const uint32_t status = map_view_in(p, id, page_offset, &base, &view, kPageReadWrite);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   *view_base = base;
   *address = base + inside;
   return kSuccess;

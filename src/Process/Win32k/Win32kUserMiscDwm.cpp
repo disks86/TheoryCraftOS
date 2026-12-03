@@ -141,7 +141,7 @@ uint64_t svc_lock_screen_updates(Call& c) {
   DwmState* s = st();
   if (!s) return 0;
   if (c.arg_bool(0)) { ++s->screen_locks; return 1; }
-  if (s->screen_locks == 0) return c.fail(kErrorInvalidParameter);
+  if (s->screen_locks == 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
   --s->screen_locks;
   return 1;
 }
@@ -164,14 +164,14 @@ uint64_t svc_kernel_shutdown(Call&) {
 // NtUserSetWindowCompositionAttribute(hwnd, WINCOMPATTRDATA*) / NtUserGetWindowCompositionAttribute(hwnd, WINCOMPATTRDATA*): {DWORD attrib; PVOID data; SIZE_T size}.
 struct CompositionAttribute { uint32_t attrib, pad; uint64_t data, size; };
 bool read_attribute(Call& c, CompositionAttribute* a) {
-  if (!c.read_struct(c.arg(1), a)) return false;
+  if (!c.read_struct(c.arg(1), a)) [[unlikely]] return false;
   return a->attrib != 0 && a->attrib < kMaxCompositionAttribute && a->size <= kMaxPropSize;
 }
 uint64_t svc_set_composition_attribute(Call& c) {
   DwmState* s = st();
   CompositionAttribute a;
   if (!s) return 0;
-  if (!read_attribute(c, &a)) return c.fail(kErrorInvalidParameter);
+  if (!read_attribute(c, &a)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   const uint64_t status = set_prop(c, *s, c.arg32(0), kCompositionAttributeBase + a.attrib, a.data, uint32_t(a.size));
   if (status == kStatusSuccess) return 1;
   return c.fail(status == kStatusInvalidWindowHandle ? kErrorInvalidWindowHandle : status == kStatusAccessDenied ? kErrorAccessDenied : kErrorInvalidParameter);
@@ -180,7 +180,7 @@ uint64_t svc_get_composition_attribute(Call& c) {
   DwmState* s = st();
   CompositionAttribute a;
   if (!s) return 0;
-  if (!read_attribute(c, &a)) return c.fail(kErrorInvalidParameter);
+  if (!read_attribute(c, &a)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   const uint64_t status = get_prop(c, *s, c.arg32(0), kCompositionAttributeBase + a.attrib, a.data, uint32_t(a.size));
   if (status == kStatusSuccess) return 1;
   return c.fail(status == kStatusInvalidWindowHandle ? kErrorInvalidWindowHandle : kErrorInvalidParameter);

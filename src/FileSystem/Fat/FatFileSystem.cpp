@@ -133,7 +133,7 @@ class FatFileSystem::File final : public IFile {
     *transferred = 0;
     uint32_t first = 0, size = 0;
     Status s = load(&first, &size);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     if (offset >= size || buffer.empty()) return Status::Ok;
     uint64_t remaining = size - offset;
     if (remaining > buffer.size()) remaining = buffer.size();
@@ -145,7 +145,7 @@ class FatFileSystem::File final : public IFile {
       if (chunk > remaining) chunk = remaining;
       s = fs_.seek_cluster(first, (offset + done) / cluster_bytes, &cursor_);
       if (s == Status::Ok) s = fs_.read_bytes(fs_.cluster_offset(cursor_.cluster) + within, buffer.subview(done, chunk));
-      if (s != Status::Ok) {
+      if (s != Status::Ok) [[unlikely]] {
         *transferred = done;
         return s;
       }
@@ -158,20 +158,20 @@ class FatFileSystem::File final : public IFile {
   Status write(uint64_t offset, ConstByteView data, uint64_t* transferred) override {
     kernel::ScopedRecursiveMutex lock(fs_.mutex_);
     *transferred = 0;
-    if (!writable_) return Status::ReadOnly;
+    if (!writable_) [[unlikely]] return Status::ReadOnly;
     Status s = fs_.writable();
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     if (data.empty()) return Status::Ok;
     uint32_t first = 0, size = 0;
     s = load(&first, &size);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     const uint64_t end = offset + data.size();
-    if (end > 0xFFFFFFFFull || end < offset) return Status::NoSpace;
+    if (end > 0xFFFFFFFFull || end < offset) [[unlikely]] return Status::NoSpace;
     if (end > size) {  // grow first (zeros fill any gap), then the data goes over it
       s = fs_.resize_chain(&first, size, static_cast<uint32_t>(end));
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       s = fs_.update_entry(entry_offset_, first, static_cast<uint32_t>(end));
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
     }
     const uint32_t cluster_bytes = fs_.cluster_bytes_;
     uint64_t done = 0;
@@ -181,7 +181,7 @@ class FatFileSystem::File final : public IFile {
       if (chunk > data.size() - done) chunk = data.size() - done;
       s = fs_.seek_cluster(first, (offset + done) / cluster_bytes, &cursor_);
       if (s == Status::Ok) s = fs_.write_bytes(fs_.cluster_offset(cursor_.cluster) + within, data.subview(done, chunk));
-      if (s != Status::Ok) {
+      if (s != Status::Ok) [[unlikely]] {
         *transferred = done;
         return s;
       }
@@ -192,16 +192,16 @@ class FatFileSystem::File final : public IFile {
   }
   Status resize(uint64_t new_size) override {
     kernel::ScopedRecursiveMutex lock(fs_.mutex_);
-    if (!writable_) return Status::ReadOnly;
+    if (!writable_) [[unlikely]] return Status::ReadOnly;
     Status s = fs_.writable();
-    if (s != Status::Ok) return s;
-    if (new_size > 0xFFFFFFFFull) return Status::NoSpace;
+    if (s != Status::Ok) [[unlikely]] return s;
+    if (new_size > 0xFFFFFFFFull) [[unlikely]] return Status::NoSpace;
     uint32_t first = 0, size = 0;
     s = load(&first, &size);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     if (new_size == size) return Status::Ok;
     s = fs_.resize_chain(&first, size, static_cast<uint32_t>(new_size));
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     return fs_.update_entry(entry_offset_, first, static_cast<uint32_t>(new_size));
   }
   Status flush() override {
@@ -213,7 +213,7 @@ class FatFileSystem::File final : public IFile {
   Status load(uint32_t* first, uint32_t* size) const {
     uint8_t raw[32];
     const Status s = fs_.read_bytes(entry_offset_, ByteView(raw, 32));
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     *first = le16(raw + 26);
     if (fs_.kind_ == Kind::Fat32) *first |= uint32_t{le16(raw + 20)} << 16;
     *size = le32(raw + 28);
@@ -252,9 +252,9 @@ class FatFileSystem::Directory final : public IDirectory {
 Status FatFileSystem::mount(allocators::IAllocator& allocator, hardware::IStorageDevice& device, uint64_t first_block,
                             UniquePointer<IFileSystem>* result) {
   UniquePointer<IFileSystem> fs = UniquePointer<IFileSystem>::make_as<FatFileSystem>(allocator, allocator, device, first_block);
-  if (!fs) return Status::OutOfMemory;
+  if (!fs) [[unlikely]] return Status::OutOfMemory;
   const Status s = static_cast<FatFileSystem*>(fs.get())->init();
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   *result = util::move(fs);
   return Status::Ok;
 }
@@ -267,14 +267,14 @@ FatFileSystem::~FatFileSystem() { release_view(allocator_, block_); }
 Status FatFileSystem::init() {
   const hardware::StorageInfo storage = device_.info();
   block_size_ = storage.block_size;
-  if (block_size_ == 0 || (block_size_ & (block_size_ - 1)) != 0 || first_block_ >= storage.block_count) return Status::InvalidArgument;
+  if (block_size_ == 0 || (block_size_ & (block_size_ - 1)) != 0 || first_block_ >= storage.block_count) [[unlikely]] return Status::InvalidArgument;
   block_ = allocate_view<uint8_t>(allocator_, block_size_);
-  if (block_.empty()) return Status::OutOfMemory;
+  if (block_.empty()) [[unlikely]] return Status::OutOfMemory;
 
   uint8_t boot[512];
   Status s = read_bytes(0, ByteView(boot));
-  if (s != Status::Ok) return s;
-  if (boot[510] != 0x55 || boot[511] != 0xAA) return Status::Corrupt;
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (boot[510] != 0x55 || boot[511] != 0xAA) [[unlikely]] return Status::Corrupt;
 
   bytes_per_sector_ = le16(boot + 11);
   sectors_per_cluster_ = boot[13];
@@ -287,11 +287,11 @@ Status FatFileSystem::init() {
   const bool fat32_layout = fat_sectors == 0;
   if (fat32_layout) fat_sectors = le32(boot + 36);
 
-  if (bytes_per_sector_ < 512 || bytes_per_sector_ > 4096 || (bytes_per_sector_ & (bytes_per_sector_ - 1)) != 0) return Status::Corrupt;
-  if (sectors_per_cluster_ == 0 || (sectors_per_cluster_ & (sectors_per_cluster_ - 1)) != 0) return Status::Corrupt;
-  if (reserved == 0 || fats == 0 || fat_sectors == 0 || total == 0) return Status::Corrupt;
+  if (bytes_per_sector_ < 512 || bytes_per_sector_ > 4096 || (bytes_per_sector_ & (bytes_per_sector_ - 1)) != 0) [[unlikely]] return Status::Corrupt;
+  if (sectors_per_cluster_ == 0 || (sectors_per_cluster_ & (sectors_per_cluster_ - 1)) != 0) [[unlikely]] return Status::Corrupt;
+  if (reserved == 0 || fats == 0 || fat_sectors == 0 || total == 0) [[unlikely]] return Status::Corrupt;
   cluster_bytes_ = bytes_per_sector_ * sectors_per_cluster_;
-  if (cluster_bytes_ > 1u << 20) return Status::Corrupt;
+  if (cluster_bytes_ > 1u << 20) [[unlikely]] return Status::Corrupt;
 
   fat_start_ = reserved;
   fat_count_ = fats;
@@ -302,18 +302,18 @@ Status FatFileSystem::init() {
   root_dir_start_ = reserved + fats * fat_sectors;
   const uint32_t root_sectors = (root_entries_ * 32 + bytes_per_sector_ - 1) / bytes_per_sector_;
   data_start_ = root_dir_start_ + root_sectors;
-  if (data_start_ >= total) return Status::Corrupt;
+  if (data_start_ >= total) [[unlikely]] return Status::Corrupt;
   cluster_count_ = (total - data_start_) / sectors_per_cluster_;
   kind_ = cluster_count_ < 4085 ? Kind::Fat12 : cluster_count_ < 65525 ? Kind::Fat16 : Kind::Fat32;
 
   // The sizes decide the type, the boot sector's layout must agree with it.
-  if ((kind_ == Kind::Fat32) != fat32_layout) return Status::Corrupt;
+  if ((kind_ == Kind::Fat32) != fat32_layout) [[unlikely]] return Status::Corrupt;
   const uint8_t* label = boot + (fat32_layout ? 71 : 43);
   if (fat32_layout) {
-    if (le16(boot + 42) != 0) return Status::Unsupported;  // a newer FAT32 version
+    if (le16(boot + 42) != 0) [[unlikely]] return Status::Unsupported;  // a newer FAT32 version
     root_cluster_ = le32(boot + 44);
-    if (root_entries_ != 0 || root_cluster_ < 2 || root_cluster_ >= cluster_count_ + 2) return Status::Corrupt;
-  } else if (root_entries_ == 0) {
+    if (root_entries_ != 0 || root_cluster_ < 2 || root_cluster_ >= cluster_count_ + 2) [[unlikely]] return Status::Corrupt;
+  } else if (root_entries_ == 0) [[unlikely]] {
     return Status::Corrupt;
   }
   FixedString<kMaxNameLength + 1> text;
@@ -344,14 +344,14 @@ Status FatFileSystem::read_bytes(uint64_t offset, ByteView out) {
     const uint64_t left = out.size() - done;
     if (within == 0 && left >= block_size_) {  // whole blocks straight into the caller's buffer
       const uint64_t bytes = left / block_size_ * block_size_;
-      if (!device_.read(block, out.subview(done, bytes))) return Status::IoError;
+      if (!device_.read(block, out.subview(done, bytes))) [[unlikely]] return Status::IoError;
       done += bytes;
       absolute += bytes;
       continue;
     }
     if (block_number_ != block) {
       block_number_ = ~uint64_t{0};
-      if (!device_.read(block, block_)) return Status::IoError;
+      if (!device_.read(block, block_)) [[unlikely]] return Status::IoError;
       block_number_ = block;
     }
     uint64_t take = block_size_ - within;
@@ -365,22 +365,22 @@ Status FatFileSystem::read_bytes(uint64_t offset, ByteView out) {
 
 // The raw FAT entry for `cluster`.
 Status FatFileSystem::get_fat(uint32_t cluster, uint32_t* value) {
-  if (cluster >= cluster_count_ + 2) return Status::Corrupt;
+  if (cluster >= cluster_count_ + 2) [[unlikely]] return Status::Corrupt;
   uint8_t raw[4] = {};
   const uint64_t fat = uint64_t{fat_start_} * bytes_per_sector_;
   Status s;
   if (kind_ == Kind::Fat12) {
     s = read_bytes(fat + cluster + cluster / 2, ByteView(raw, 2));
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     *value = le16(raw);
     *value = (cluster & 1) ? *value >> 4 : *value & 0xFFF;
   } else if (kind_ == Kind::Fat16) {
     s = read_bytes(fat + uint64_t{cluster} * 2, ByteView(raw, 2));
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     *value = le16(raw);
   } else {
     s = read_bytes(fat + uint64_t{cluster} * 4, ByteView(raw, 4));
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     *value = le32(raw) & 0x0FFFFFFF;
   }
   return Status::Ok;
@@ -388,7 +388,7 @@ Status FatFileSystem::get_fat(uint32_t cluster, uint32_t* value) {
 
 // Stores `value` as the entry for `cluster` in every copy of the FAT.
 Status FatFileSystem::set_fat(uint32_t cluster, uint32_t value) {
-  if (cluster < 2 || cluster >= cluster_count_ + 2) return Status::Corrupt;
+  if (cluster < 2 || cluster >= cluster_count_ + 2) [[unlikely]] return Status::Corrupt;
   for (uint32_t copy = 0; copy < fat_count_; ++copy) {
     const uint64_t fat = (uint64_t{fat_start_} + uint64_t{copy} * fat_sectors_) * bytes_per_sector_;
     uint8_t raw[4] = {};
@@ -396,7 +396,7 @@ Status FatFileSystem::set_fat(uint32_t cluster, uint32_t value) {
     if (kind_ == Kind::Fat12) {
       const uint64_t at = fat + cluster + cluster / 2;
       s = read_bytes(at, ByteView(raw, 2));
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       uint32_t word = le16(raw);
       word = (cluster & 1) ? (word & 0x000F) | ((value & 0xFFF) << 4) : (word & 0xF000) | (value & 0xFFF);
       raw[0] = static_cast<uint8_t>(word);
@@ -409,12 +409,12 @@ Status FatFileSystem::set_fat(uint32_t cluster, uint32_t value) {
     } else {
       const uint64_t at = fat + uint64_t{cluster} * 4;
       s = read_bytes(at, ByteView(raw, 4));
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       const uint32_t word = (le32(raw) & 0xF0000000u) | (value & 0x0FFFFFFF);  // the top four bits are reserved: kept
       for (int i = 0; i < 4; ++i) raw[i] = static_cast<uint8_t>(word >> (8 * i));
       s = write_bytes(at, ConstByteView(raw, 4));
     }
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   }
   return Status::Ok;
 }
@@ -422,7 +422,7 @@ Status FatFileSystem::set_fat(uint32_t cluster, uint32_t value) {
 // The next cluster of a chain: *end is true for an end-of-chain mark. A free,
 // bad or out-of-range link is Corrupt.
 Status FatFileSystem::next_cluster(uint32_t cluster, uint32_t* next, bool* end) {
-  if (cluster < 2 || cluster >= cluster_count_ + 2) return Status::Corrupt;
+  if (cluster < 2 || cluster >= cluster_count_ + 2) [[unlikely]] return Status::Corrupt;
   uint32_t value = 0;
   const Status s = get_fat(cluster, &value);
   if (s != Status::Ok) return s;
@@ -562,8 +562,8 @@ Status FatFileSystem::next_node(Position* position, Node* node) {
     node->cluster = le16(raw + 26);
     if (kind_ == Kind::Fat32) node->cluster |= uint32_t{le16(raw + 20)} << 16;
     // A directory must have clusters; a file with data must too.
-    if (node->cluster == 0 && (node->entry.type == NodeType::Directory || node->entry.size != 0)) return Status::Corrupt;
-    if (node->cluster != 0 && (node->cluster < 2 || node->cluster >= cluster_count_ + 2)) return Status::Corrupt;
+    if (node->cluster == 0 && (node->entry.type == NodeType::Directory || node->entry.size != 0)) [[unlikely]] return Status::Corrupt;
+    if (node->cluster != 0 && (node->cluster < 2 || node->cluster >= cluster_count_ + 2)) [[unlikely]] return Status::Corrupt;
     return Status::Ok;
   }
 }
@@ -579,15 +579,15 @@ Status FatFileSystem::find(const Node& directory, StringView name, Node* found) 
 }
 
 Status FatFileSystem::resolve(StringView path, Node* node) {
-  if (block_.empty()) return Status::InvalidArgument;
+  if (block_.empty()) [[unlikely]] return Status::InvalidArgument;
   Node current;
   current.entry.type = NodeType::Directory;
   current.cluster = kind_ == Kind::Fat32 ? root_cluster_ : 0;
   StringView rest = path, component;
   while (next_component(&rest, &component)) {
     if (is_dot(component)) continue;
-    if (component.equals("..") || component.size() > kMaxNameLength) return Status::InvalidPath;
-    if (current.entry.type != NodeType::Directory) return Status::NotADirectory;
+    if (component.equals("..") || component.size() > kMaxNameLength) [[unlikely]] return Status::InvalidPath;
+    if (current.entry.type != NodeType::Directory) [[unlikely]] return Status::NotADirectory;
     Node child;
     const Status s = find(current, component, &child);
     if (s != Status::Ok) return s;
@@ -600,7 +600,7 @@ Status FatFileSystem::resolve(StringView path, Node* node) {
 Status FatFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IFile>* file) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   const bool write = mode != OpenMode::Read;
-  if (write && read_only_) return Status::ReadOnly;
+  if (write && read_only_) [[unlikely]] return Status::ReadOnly;
   Node node;
   Status s = resolve(path, &node);
   if (s == Status::NotFound && (mode == OpenMode::CreateOrOpen || mode == OpenMode::CreateTruncate)) {
@@ -613,8 +613,8 @@ Status FatFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IF
   } else if (s != Status::Ok) {
     return s;
   } else {
-    if (node.entry.type == NodeType::Directory) return Status::IsADirectory;
-    if (write && node.entry.read_only) return Status::ReadOnly;
+    if (node.entry.type == NodeType::Directory) [[unlikely]] return Status::IsADirectory;
+    if (write && node.entry.read_only) [[unlikely]] return Status::ReadOnly;
     if (mode == OpenMode::CreateTruncate && node.entry.size != 0) {
       uint32_t first = node.cluster;
       s = resize_chain(&first, static_cast<uint32_t>(node.entry.size), 0);
@@ -626,7 +626,7 @@ Status FatFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IF
     }
   }
   UniquePointer<IFile> handle = UniquePointer<IFile>::make_as<File>(allocator_, *this, node, write);
-  if (!handle) return Status::OutOfMemory;
+  if (!handle) [[unlikely]] return Status::OutOfMemory;
   *file = util::move(handle);
   return Status::Ok;
 }
@@ -636,9 +636,9 @@ Status FatFileSystem::open_directory(StringView path, UniquePointer<IDirectory>*
   Node node;
   const Status s = resolve(path, &node);
   if (s != Status::Ok) return s;
-  if (node.entry.type != NodeType::Directory) return Status::NotADirectory;
+  if (node.entry.type != NodeType::Directory) [[unlikely]] return Status::NotADirectory;
   UniquePointer<IDirectory> handle = UniquePointer<IDirectory>::make_as<Directory>(allocator_, *this, start_of(node));
-  if (!handle) return Status::OutOfMemory;
+  if (!handle) [[unlikely]] return Status::OutOfMemory;
   *directory = util::move(handle);
   return Status::Ok;
 }
@@ -719,14 +719,14 @@ constexpr uint8_t kDotDot11[11] = {'.', '.', ' ', ' ', ' ', ' ', ' ', ' ', ' ', 
 Status FatFileSystem::flush() {
   kernel::ScopedRecursiveMutex lock(mutex_);
   const Status s = barrier();
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   discard_.issue();   // (the FAT entries that freed them are on the medium now)
   return Status::Ok;
 }
 
 Status FatFileSystem::barrier() {
   if (read_only_) return Status::Ok;
-  if (!device_.flush()) return Status::IoError;
+  if (!device_.flush()) [[unlikely]] return Status::IoError;
   freed_count_ = 0;   // (the frees are durable: those clusters may be used again)
   return Status::Ok;
 }
@@ -764,7 +764,7 @@ Status FatFileSystem::send_discards() {
   kernel::ScopedRecursiveMutex lock(mutex_);
   if (!discard_.has_committed()) return Status::Ok;
   const Status s = barrier();   // (what freed them must be on the medium first)
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   discard_.issue();
   return Status::Ok;
 }
@@ -777,10 +777,10 @@ void FatFileSystem::send_discards_if_due() {
 Status FatFileSystem::trim(StringView, uint64_t* discarded_bytes) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   *discarded_bytes = 0;
-  if (read_only_) return Status::ReadOnly;
-  if (!discard_.enabled()) return Status::Unsupported;
+  if (read_only_) [[unlikely]] return Status::ReadOnly;
+  if (!discard_.enabled()) [[unlikely]] return Status::Unsupported;
   const Status flushed = barrier();
-  if (flushed != Status::Ok) return flushed;
+  if (flushed != Status::Ok) [[unlikely]] return flushed;
   discard_.issue();
   uint32_t run_first = 0, run_length = 0;
   bool ok = true;
@@ -793,7 +793,7 @@ Status FatFileSystem::trim(StringView, uint64_t* discarded_bytes) {
   for (uint32_t c = 2; c < cluster_count_ + 2; ++c) {
     uint32_t value = 0;
     const Status s = get_fat(c, &value);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     if (value != 0) {
       end_run();
     } else if (run_length && c == run_first + run_length) {
@@ -809,7 +809,7 @@ Status FatFileSystem::trim(StringView, uint64_t* discarded_bytes) {
 }
 
 Status FatFileSystem::write_bytes(uint64_t offset, ConstByteView data) {
-  if (read_only_) return Status::ReadOnly;
+  if (read_only_) [[unlikely]] return Status::ReadOnly;
   uint64_t absolute = first_block_ * block_size_ + offset;
   uint64_t done = 0;
   while (done < data.size()) {
@@ -819,20 +819,20 @@ Status FatFileSystem::write_bytes(uint64_t offset, ConstByteView data) {
     if (within == 0 && left >= block_size_) {  // whole blocks straight from the caller's buffer
       const uint64_t bytes = left / block_size_ * block_size_;
       if (block_number_ != ~uint64_t{0} && block_number_ >= block && block_number_ < block + bytes / block_size_) block_number_ = ~uint64_t{0};
-      if (!device_.write(block, data.subview(done, bytes))) return Status::IoError;
+      if (!device_.write(block, data.subview(done, bytes))) [[unlikely]] return Status::IoError;
       done += bytes;
       absolute += bytes;
       continue;
     }
     if (block_number_ != block) {
       block_number_ = ~uint64_t{0};
-      if (!device_.read(block, block_)) return Status::IoError;
+      if (!device_.read(block, block_)) [[unlikely]] return Status::IoError;
       block_number_ = block;
     }
     uint64_t take = block_size_ - within;
     if (take > left) take = left;
     block_.subview(within, take).copy_from(data.subview(done, take));
-    if (!device_.write(block, ConstByteView(block_))) {
+    if (!device_.write(block, ConstByteView(block_))) [[unlikely]] {
       block_number_ = ~uint64_t{0};
       return Status::IoError;
     }
@@ -869,7 +869,7 @@ Status FatFileSystem::zero_cluster(uint32_t cluster) {
   for (uint32_t done = 0; done < cluster_bytes_;) {
     const uint32_t n = cluster_bytes_ - done < sizeof zeros ? cluster_bytes_ - done : static_cast<uint32_t>(sizeof zeros);
     const Status s = write_bytes(base + done, ConstByteView(zeros, n));
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     done += n;
   }
   return Status::Ok;
@@ -877,14 +877,14 @@ Status FatFileSystem::zero_cluster(uint32_t cluster) {
 
 Status FatFileSystem::allocate_cluster(uint32_t* result, uint32_t link_from) {
   Status s = writable();
-  if (s != Status::Ok) return s;
-  if (free_known_ && free_clusters_ == 0) return Status::NoSpace;
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (free_known_ && free_clusters_ == 0) [[unlikely]] return Status::NoSpace;
   uint32_t c = alloc_hint_ < 2 || alloc_hint_ >= cluster_count_ + 2 ? 2 : alloc_hint_;
   bool skipped = false;   // (free clusters passed over because their free is not durable yet)
   for (uint32_t tried = 0; tried < cluster_count_; ++tried) {
     uint32_t value = 0;
     s = get_fat(c, &value);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     uint32_t run_end = 0;
     if (value == 0 && freed_recently(c, &run_end)) {
       skipped = true;
@@ -897,10 +897,10 @@ Status FatFileSystem::allocate_cluster(uint32_t* result, uint32_t link_from) {
     } else if (value == 0) {
       discard_.reused_bytes(first_block_ * block_size_ + cluster_offset(c), cluster_bytes_, block_size_);
       s = set_fat(c, end_mark());
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       s = zero_cluster(c);
       if (s == Status::Ok && link_from != 0) s = set_fat(link_from, c);
-      if (s != Status::Ok) {
+      if (s != Status::Ok) [[unlikely]] {
         set_fat(c, 0);
         return s;
       }
@@ -911,10 +911,10 @@ Status FatFileSystem::allocate_cluster(uint32_t* result, uint32_t link_from) {
     }
     c = c + 1 >= cluster_count_ + 2 ? 2 : c + 1;
   }
-  if (!skipped) return Status::NoSpace;
+  if (!skipped) [[unlikely]] return Status::NoSpace;
   // Only recently freed clusters are left: make the frees durable, then they can be used.
   s = barrier();
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   return allocate_cluster(result, link_from);
 }
 
@@ -936,7 +936,7 @@ Status FatFileSystem::free_chain(uint32_t first) {
     bool end = false;
     const Status link = next_cluster(c, &next, &end);
     const Status s = set_fat(c, 0);
-    if (s != Status::Ok) {
+    if (s != Status::Ok) [[unlikely]] {
       end_run();
       return s;
     }
@@ -958,7 +958,7 @@ Status FatFileSystem::free_chain(uint32_t first) {
 }
 
 Status FatFileSystem::seek_cluster(uint32_t first, uint64_t index, ChainCursor* cursor) {
-  if (first < 2) return Status::Corrupt;
+  if (first < 2) [[unlikely]] return Status::Corrupt;
   if (cursor->first != first || cursor->epoch != epoch_ || cursor->cluster == 0 || cursor->index > index) {
     cursor->first = first;
     cursor->epoch = epoch_;
@@ -970,7 +970,7 @@ Status FatFileSystem::seek_cluster(uint32_t first, uint64_t index, ChainCursor* 
     bool end = false;
     const Status s = next_cluster(cursor->cluster, &next, &end);
     if (s != Status::Ok) return s;
-    if (end) return Status::Corrupt;  // the chain is shorter than the file says
+    if (end) [[unlikely]] return Status::Corrupt;  // the chain is shorter than the file says
     cursor->cluster = next;
     ++cursor->index;
   }
@@ -980,12 +980,12 @@ Status FatFileSystem::seek_cluster(uint32_t first, uint64_t index, ChainCursor* 
 Status FatFileSystem::truncate_chain(uint32_t first, uint64_t keep) {
   ChainCursor cursor;
   Status s = seek_cluster(first, keep - 1, &cursor);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   uint32_t next = 0;
   bool end = false;
   s = next_cluster(cursor.cluster, &next, &end);
   s = set_fat(cursor.cluster, end_mark());
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   ++epoch_;
   return end ? Status::Ok : free_chain(next);
 }
@@ -998,7 +998,7 @@ Status FatFileSystem::write_chain(uint32_t first, uint64_t offset, const uint8_t
     uint64_t chunk = cluster_bytes_ - within;
     if (chunk > length - done) chunk = length - done;
     Status s = seek_cluster(first, (offset + done) / cluster_bytes_, cursor);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     const uint64_t base = cluster_offset(cursor->cluster) + within;
     if (data) {
       s = write_bytes(base, ConstByteView(data + done, chunk));
@@ -1009,7 +1009,7 @@ Status FatFileSystem::write_chain(uint32_t first, uint64_t offset, const uint8_t
         part += n;
       }
     }
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     done += chunk;
   }
   return Status::Ok;
@@ -1037,15 +1037,15 @@ Status FatFileSystem::resize_chain(uint32_t* first, uint32_t old_size, uint32_t 
     // The part of the last cluster past the old end may hold stale bytes: they must read as zeros.
     const uint64_t tail_end = have * cb < new_size ? have * cb : new_size;
     s = write_chain(*first, old_size, nullptr, tail_end - old_size, &cursor);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     s = seek_cluster(*first, have - 1, &cursor);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     last = cursor.cluster;
   }
   for (uint64_t n = have; n < need; ++n) {
     uint32_t c = 0;
     s = allocate_cluster(&c, last);
-    if (s != Status::Ok) {  // give back what this call added
+    if (s != Status::Ok) [[unlikely]] {  // give back what this call added
       if (have == 0) {
         if (*first != 0) free_chain(*first);
         *first = original_first;
@@ -1083,14 +1083,14 @@ Status FatFileSystem::update_entry(uint64_t short_offset, uint32_t first, uint32
 Status FatFileSystem::set_metadata(StringView path, const MetadataChange& change) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Status s = writable();
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Node node;
   s = resolve(path, &node);
-  if (s != Status::Ok) return s;
-  if (node.slots == 0 || node.short_offset == 0) return Status::Unsupported;      // (the root folder has no entry of its own)
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (node.slots == 0 || node.short_offset == 0) [[unlikely]] return Status::Unsupported;      // (the root folder has no entry of its own)
   uint8_t raw[32];
   s = read_bytes(node.short_offset, ByteView(raw, 32));
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (change.set_read_only) raw[11] = change.read_only ? static_cast<uint8_t>(raw[11] | kAttrReadOnly) : static_cast<uint8_t>(raw[11] & ~kAttrReadOnly);
   if (change.set_modified) {
     const FatStamp stamp = fat_stamp_of(change.modified);
@@ -1111,7 +1111,7 @@ Status FatFileSystem::touch_directory(const Node& directory) {
   if (!stamp.known || directory.short_offset == 0 || directory.entry.type != NodeType::Directory) return Status::Ok;
   uint8_t raw[32];
   Status s = read_bytes(directory.short_offset, ByteView(raw, 32));
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   put16(raw + 18, stamp.date);
   put16(raw + 22, stamp.time);
   put16(raw + 24, stamp.date);
@@ -1124,7 +1124,7 @@ Status FatFileSystem::find_slots(const Node& directory, uint32_t needed, uint64_
   auto consider = [&](uint64_t offset, bool* done) -> Status {
     uint8_t first = 0;
     const Status s = read_bytes(offset, ByteView(&first, 1));
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     if (first == 0x00 || first == 0xE5) {
       offsets[run++] = offset;
       if (run == needed) *done = true;
@@ -1186,14 +1186,14 @@ Status FatFileSystem::make_entry(const Node& parent, StringView name, uint8_t at
                                  Node* created) {
   Status s = writable();
   if (s != Status::Ok) return s;
-  if (parent.entry.type != NodeType::Directory) return Status::NotADirectory;
-  if (!valid_name(name)) return Status::InvalidPath;
+  if (parent.entry.type != NodeType::Directory) [[unlikely]] return Status::NotADirectory;
+  if (!valid_name(name)) [[unlikely]] return Status::InvalidPath;
   uint32_t cps[kMaxNameLength + 1], n = 0;
-  if (!decode_utf8(name, cps, kMaxNameLength, &n) || n == 0) return Status::InvalidPath;
+  if (!decode_utf8(name, cps, kMaxNameLength, &n) || n == 0) [[unlikely]] return Status::InvalidPath;
   uint16_t units[kMaxNameLength + 2];
   uint32_t unit_count = 0;
   for (uint32_t i = 0; i < n; ++i) {
-    if (forbidden_char(cps[i])) return Status::InvalidPath;
+    if (forbidden_char(cps[i])) [[unlikely]] return Status::InvalidPath;
     if (cps[i] >= 0x10000) {
       units[unit_count++] = static_cast<uint16_t>(0xD800 + ((cps[i] - 0x10000) >> 10));
       units[unit_count++] = static_cast<uint16_t>(0xDC00 + ((cps[i] - 0x10000) & 0x3FF));
@@ -1201,7 +1201,7 @@ Status FatFileSystem::make_entry(const Node& parent, StringView name, uint8_t at
       units[unit_count++] = static_cast<uint16_t>(cps[i]);
     }
   }
-  if (unit_count > 255 || cps[n - 1] == ' ' || cps[n - 1] == '.') return Status::InvalidPath;
+  if (unit_count > 255 || cps[n - 1] == ' ' || cps[n - 1] == '.') [[unlikely]] return Status::InvalidPath;
 
   Node existing;
   s = find(parent, name, &existing);
@@ -1253,7 +1253,7 @@ Status FatFileSystem::make_entry(const Node& parent, StringView name, uint8_t at
       char digits[12];
       uint32_t d = 0;
       for (uint32_t v = number; v; v /= 10) digits[d++] = static_cast<char>('0' + v % 10);
-      if (d + 1 > 7) return Status::NoSpace;
+      if (d + 1 > 7) [[unlikely]] return Status::NoSpace;
       uint32_t keep = base_length < 8 - (d + 1) ? base_length : 8 - (d + 1);
       __builtin_memset(name11, ' ', 8);
       __builtin_memcpy(name11, base, keep);
@@ -1328,7 +1328,7 @@ Status FatFileSystem::delete_slots(const Node& node) {
 
 Status FatFileSystem::split(StringView path, Node* parent, StringView* leaf) {
   StringView parent_path;
-  if (!split_parent(path, &parent_path, leaf)) return Status::InvalidPath;
+  if (!split_parent(path, &parent_path, leaf)) [[unlikely]] return Status::InvalidPath;
   const Status s = resolve(parent_path, parent);
   if (s != Status::Ok) return s;
   return parent->entry.type == NodeType::Directory ? Status::Ok : Status::NotADirectory;
@@ -1343,19 +1343,19 @@ bool FatFileSystem::is_open(uint64_t short_offset) const {
 Status FatFileSystem::create_directory(StringView path) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Status s = writable();
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Node parent;
   StringView leaf;
   s = split(path, &parent, &leaf);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Node existing;
   s = find(parent, leaf, &existing);
   if (s == Status::Ok) return Status::AlreadyExists;
   if (s != Status::NotFound) return s;
-  if (!valid_name(leaf)) return Status::InvalidPath;
+  if (!valid_name(leaf)) [[unlikely]] return Status::InvalidPath;
   uint32_t cluster = 0;
   s = allocate_cluster(&cluster, 0);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   const bool root_parent = parent.cluster == 0 || (kind_ == Kind::Fat32 && parent.cluster == root_cluster_);
   const uint32_t parent_cluster = root_parent ? 0 : parent.cluster;
   for (int which = 0; which < 2 && s == Status::Ok; ++which) {
@@ -1381,13 +1381,13 @@ Status FatFileSystem::create_directory(StringView path) {
 Status FatFileSystem::remove(StringView path) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Status s = writable();
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Node node;
   s = resolve(path, &node);
-  if (s != Status::Ok) return s;
-  if (node.slots == 0) return Status::InvalidPath;  // the root
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (node.slots == 0) [[unlikely]] return Status::InvalidPath;  // the root
   if (is_open(node.short_offset)) return Status::Busy;
-  if (node.entry.read_only) return Status::ReadOnly;
+  if (node.entry.read_only) [[unlikely]] return Status::ReadOnly;
   if (node.entry.type == NodeType::Directory) {
     Position p = start_of(node);
     Node child;
@@ -1398,29 +1398,29 @@ Status FatFileSystem::remove(StringView path) {
   Node parent;
   StringView leaf;
   s = split(path, &parent, &leaf);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   s = delete_slots(node);  // the entry first: a crash then leaks clusters instead of leaving an entry that points at free ones
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   s = touch_directory(parent);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   return node.cluster >= 2 ? free_chain(node.cluster) : Status::Ok;
 }
 
 Status FatFileSystem::rename(StringView from, StringView to) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Status s = writable();
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Node source;
   s = resolve(from, &source);
-  if (s != Status::Ok) return s;
-  if (source.slots == 0) return Status::InvalidPath;
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (source.slots == 0) [[unlikely]] return Status::InvalidPath;
   // (a file that is open can be renamed - a rename is asked for through an open file, and whether the others who have it open allow it is for the caller
   // to say: the open files follow the entry below)
   Node target_parent;
   StringView leaf;
   s = split(to, &target_parent, &leaf);
-  if (s != Status::Ok) return s;
-  if (source.entry.type == NodeType::Directory && strictly_inside(from, to)) return Status::InvalidArgument;
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (source.entry.type == NodeType::Directory && strictly_inside(from, to)) [[unlikely]] return Status::InvalidArgument;
   Node clash;
   s = find(target_parent, leaf, &clash);
   if (s == Status::Ok) {
@@ -1430,28 +1430,28 @@ Status FatFileSystem::rename(StringView from, StringView to) {
   }
   uint8_t old_raw[32];
   s = read_bytes(source.short_offset, ByteView(old_raw, 32));
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Node created;
   s = make_entry(target_parent, leaf, old_raw[11], source.cluster, static_cast<uint32_t>(source.entry.size), source.short_offset, &created);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   uint8_t new_raw[32];  // keep the time stamps
   s = read_bytes(created.short_offset, ByteView(new_raw, 32));
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   __builtin_memcpy(new_raw + 13, old_raw + 13, 7);
   __builtin_memcpy(new_raw + 22, old_raw + 22, 4);
   s = write_bytes(created.short_offset, ConstByteView(new_raw, 32));
   if (s == Status::Ok) s = barrier();   // (the new name is on the medium before the old one goes: a cut leaves one of them, or both)
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   for (File* open = open_files_; open; open = open->next_open())
     if (open->entry_offset() == source.short_offset) open->entry_moved(created.short_offset);
   Node source_parent;
   StringView source_leaf;
   s = split(from, &source_parent, &source_leaf);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   s = delete_slots(source);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   s = touch_directory(source_parent);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (source.entry.type == NodeType::Directory && source.cluster >= 2) {  // ".." follows the directory to its new parent
     const bool root_parent = target_parent.cluster == 0 || (kind_ == Kind::Fat32 && target_parent.cluster == root_cluster_);
     const uint32_t parent_cluster = root_parent ? 0 : target_parent.cluster;
@@ -1459,7 +1459,7 @@ Status FatFileSystem::rename(StringView from, StringView to) {
     field[0] = static_cast<uint8_t>(parent_cluster >> 16);
     field[1] = static_cast<uint8_t>(parent_cluster >> 24);
     s = write_bytes(cluster_offset(source.cluster) + 32 + 20, ConstByteView(field, kind_ == Kind::Fat32 ? 2 : 0));
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     field[0] = static_cast<uint8_t>(parent_cluster);
     field[1] = static_cast<uint8_t>(parent_cluster >> 8);
     s = write_bytes(cluster_offset(source.cluster) + 32 + 26, ConstByteView(field, 2));

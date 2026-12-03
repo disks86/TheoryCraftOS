@@ -204,7 +204,7 @@ bool Machine::reset_privates() {
     LRef l;
     l.p = priv_ + g.slot;
     l.t = g.type;
-    if (!in.store(l, r)) return false;
+    if (!in.store(l, r)) [[unlikely]] return false;
   }
   top_ = 0;
   return true;
@@ -225,7 +225,7 @@ bool Machine::init_shared(uint32_t* shared) {
     LRef l;
     l.p = shared + g.slot;
     l.t = g.type;
-    if (!in.store(l, r)) return false;
+    if (!in.store(l, r)) [[unlikely]] return false;
   }
   top_ = 0;
   return true;
@@ -239,7 +239,7 @@ bool Interp::fail(const char* why) {
 }
 
 uint32_t* Interp::alloc(uint32_t n) {
-  if (n > m.arena_size_ - m.top_) {
+  if (n > m.arena_size_ - m.top_) [[unlikely]] {
     fail("shader ran out of stack");
     return nullptr;
   }
@@ -251,7 +251,7 @@ uint32_t* Interp::alloc(uint32_t n) {
 
 bool Interp::new_value(const Type& t, Ref* out, uint32_t** writable) {
   uint32_t* p = alloc(slots(t));
-  if (!p) return false;
+  if (!p) [[unlikely]] return false;
   out->p = p;
   out->t = t;
   *writable = p;
@@ -331,7 +331,7 @@ bool Interp::binary(Op op, const Ref& a, const Ref& b, Ref* out) {
   const Type &ta = a.t, &tb = b.t;
   const bool cmp = is_compare(op);
   if (ta.base == Base::Struct || ta.array || tb.array || tb.base == Base::Struct) {
-    if (op != Op::Eq && op != Op::Ne) return fail("operator on a structure or array");
+    if (op != Op::Eq && op != Op::Ne) [[unlikely]] return fail("operator on a structure or array");
     const uint32_t n = slots(ta);
     bool eq = n == slots(tb);
     for (uint32_t i = 0; eq && i < n; ++i) eq = a.p[i] == b.p[i];
@@ -348,7 +348,7 @@ bool Interp::binary(Op op, const Ref& a, const Ref& b, Ref* out) {
     Ref fa, fb;
     if (!convert_to(a, Base::Float, &fa) || !convert_to(b, Base::Float, &fb)) return false;
     if (ta.cols > 1 && tb.cols == 1) {   // mat * vec
-      if (tb.rows != ta.cols) return fail("matrix and vector sizes do not match");
+      if (tb.rows != ta.cols) [[unlikely]] return fail("matrix and vector sizes do not match");
       if (!new_value(make_type(Base::Float, ta.rows), out, &w)) return false;
       for (uint32_t r = 0; r < ta.rows; ++r) {
         float s = 0;
@@ -358,7 +358,7 @@ bool Interp::binary(Op op, const Ref& a, const Ref& b, Ref* out) {
       return true;
     }
     if (ta.cols == 1 && tb.cols > 1) {   // vec * mat
-      if (ta.rows != tb.rows) return fail("vector and matrix sizes do not match");
+      if (ta.rows != tb.rows) [[unlikely]] return fail("vector and matrix sizes do not match");
       if (!new_value(make_type(Base::Float, tb.cols), out, &w)) return false;
       for (uint32_t c = 0; c < tb.cols; ++c) {
         float s = 0;
@@ -367,7 +367,7 @@ bool Interp::binary(Op op, const Ref& a, const Ref& b, Ref* out) {
       }
       return true;
     }
-    if (ta.cols != tb.rows) return fail("matrix sizes do not match");
+    if (ta.cols != tb.rows) [[unlikely]] return fail("matrix sizes do not match");
     if (!new_value(make_type(Base::Float, ta.rows, tb.cols), out, &w)) return false;
     for (uint32_t c = 0; c < tb.cols; ++c)
       for (uint32_t r = 0; r < ta.rows; ++r) {
@@ -380,7 +380,7 @@ bool Interp::binary(Op op, const Ref& a, const Ref& b, Ref* out) {
   // component-wise, with a scalar broadcast
   Type shape = ta;
   if (na == 1 && nb != 1) shape = tb;
-  else if (na != 1 && nb != 1 && (na != nb || ta.cols != tb.cols)) return fail("operand sizes do not match");
+  else if (na != 1 && nb != 1 && (na != nb || ta.cols != tb.cols)) [[unlikely]] return fail("operand sizes do not match");
   const uint32_t n = count_of(shape);
   const bool glsl_whole = cmp && (op == Op::Eq || op == Op::Ne) && mod.language != Language::Wgsl && n > 1;
   Type rt = shape;
@@ -415,7 +415,7 @@ bool Interp::construct_long_array(const Node& node, Ref* out) {
   if (!eval(mod.kids[static_cast<uint64_t>(node.first)], &first)) return false;
   Type ct = node.type;
   if (ct.base == Base::Void) {      // (WGSL array(a, b, ...): the element type is the first argument's)
-    if (ct.array != 0xFFFFFFFFu || first.t.array) return fail("array of arrays needs a type");
+    if (ct.array != 0xFFFFFFFFu || first.t.array) [[unlikely]] return fail("array of arrays needs a type");
     ct = first.t;
     ct.array = static_cast<uint32_t>(node.count);
   }
@@ -429,7 +429,7 @@ bool Interp::construct_long_array(const Node& node, Ref* out) {
     LRef l;
     l.p = w + static_cast<uint64_t>(i) * es;
     l.t = et;
-    if (!store(l, arg)) return false;
+    if (!store(l, arg)) [[unlikely]] return false;
   }
   return true;
 }
@@ -445,18 +445,18 @@ bool Interp::construct(const Type& t, const Ref* args, uint32_t n, Ref* out) {
       LRef l;
       l.p = w + i * es;
       l.t = et;
-      if (!store(l, args[i])) return false;
+      if (!store(l, args[i])) [[unlikely]] return false;
     }
     return true;
   }
   if (t.base == Base::Struct) {
     const StructDef* sd = mod.struct_of(t);
-    if (!sd) return fail("unknown structure");
+    if (!sd) [[unlikely]] return fail("unknown structure");
     for (uint32_t i = 0; i < n && i < sd->fields.count(); ++i) {
       LRef l;
       l.p = w + sd->fields[i].offset;
       l.t = sd->fields[i].type;
-      if (!store(l, args[i])) return false;
+      if (!store(l, args[i])) [[unlikely]] return false;
     }
     return true;
   }
@@ -516,16 +516,16 @@ bool Interp::read_swizzle(const Node& node, uint32_t* idx, uint32_t* n) const {
 }
 
 static bool name_is(const Module& mod, const Node& node, StringView name) {
-  if (static_cast<uint64_t>(node.c) != name.size()) return false;
+  if (static_cast<uint64_t>(node.c) != name.size()) [[unlikely]] return false;
   for (int32_t i = 0; i < node.c; ++i)
     if (static_cast<char>(mod.consts[static_cast<uint64_t>(node.b + i)]) != name[static_cast<uint64_t>(i)]) return false;
   return true;
 }
 
 bool Interp::field_of(const Ref& base, const Node& node, Ref* out) {
-  if (base.t.base == Base::Struct && base.t.array == 0) {
+  if (base.t.base == Base::Struct && base.t.array == 0) [[unlikely]] {
     const StructDef* sd = mod.struct_of(base.t);
-    if (!sd) return fail("unknown structure");
+    if (!sd) [[unlikely]] return fail("unknown structure");
     for (uint64_t i = 0; i < sd->fields.count(); ++i)
       if (name_is(mod, node, sd->fields[i].name.view())) {
         out->p = base.p + sd->fields[i].offset;
@@ -535,10 +535,10 @@ bool Interp::field_of(const Ref& base, const Node& node, Ref* out) {
     return fail("no such field");
   }
   uint32_t idx[4], n;
-  if (!read_swizzle(node, idx, &n) || base.t.array) return fail("bad field or swizzle");
+  if (!read_swizzle(node, idx, &n) || base.t.array) [[unlikely]] return fail("bad field or swizzle");
   const uint32_t have = count_of(base.t);
   for (uint32_t i = 0; i < n; ++i)
-    if (idx[i] >= have) return fail("swizzle out of range");
+    if (idx[i] >= have) [[unlikely]] return fail("swizzle out of range");
   Type rt = base.t;
   rt.cols = 1;
   rt.rows = static_cast<uint8_t>(n);
@@ -570,7 +570,7 @@ bool Interp::lvalue(int32_t id, LRef* out) {
     case NodeKind::Global: {
       const Global& g = *mod.globals[static_cast<uint64_t>(node.ival)];
       uint32_t* region = g.shared ? m.shared_ : m.priv_;
-      if (!region) return fail("no storage for a global");
+      if (!region) [[unlikely]] return fail("no storage for a global");
       out->p = region + g.slot;
       out->t = g.type;
       out->n = 0;
@@ -610,7 +610,7 @@ bool Interp::lvalue(int32_t id, LRef* out) {
       // (the first index of a per-vertex array of arrays: that vertex's whole array, kept inside the global)
       if ((node.flags & 0x80) && node.type.array && base.t.array) {
         const uint32_t inner = node.type.array;
-        if (inner > count) return fail("bad array of arrays");
+        if (inner > count) [[unlikely]] return fail("bad array of arrays");
         if (i > count - inner) i = count - inner;
         et.array = inner;
       }
@@ -633,10 +633,10 @@ bool Interp::lvalue(int32_t id, LRef* out) {
         return true;
       }
       uint32_t idx[4], n;
-      if (!read_swizzle(node, idx, &n)) return fail("bad swizzle");
+      if (!read_swizzle(node, idx, &n)) [[unlikely]] return fail("bad swizzle");
       if (base.n) {      // a swizzle of a swizzle (v.xzy.z): the components of the inner one it names
         for (uint32_t i = 0; i < n; ++i) {
-          if (idx[i] >= base.n) return fail("bad swizzle");
+          if (idx[i] >= base.n) [[unlikely]] return fail("bad swizzle");
           idx[i] = base.swz[idx[i]];
         }
       }
@@ -656,7 +656,7 @@ bool Interp::lvalue(int32_t id, LRef* out) {
 }
 
 bool Interp::eval(int32_t id, Ref* out) {
-  if (id < 0) return fail("missing expression");
+  if (id < 0) [[unlikely]] return fail("missing expression");
   const Node& node = mod.nodes[static_cast<uint64_t>(id)];
   switch (node.kind) {
     case NodeKind::Const:
@@ -669,7 +669,7 @@ bool Interp::eval(int32_t id, Ref* out) {
     }
     case NodeKind::Local: {
       const Machine::Var& v = m.vars_[m.var_base_ + static_cast<uint32_t>(node.ival)];
-      if (!v.p) return fail("variable not initialised");
+      if (!v.p) [[unlikely]] return fail("variable not initialised");
       out->p = v.p;
       out->t = v.t;
       return true;
@@ -677,7 +677,7 @@ bool Interp::eval(int32_t id, Ref* out) {
     case NodeKind::Global: {
       const Global& g = *mod.globals[static_cast<uint64_t>(node.ival)];
       const uint32_t* region = g.shared ? m.shared_ : m.priv_;
-      if (!region) return fail("no storage for a global");
+      if (!region) [[unlikely]] return fail("no storage for a global");
       out->p = region + g.slot;
       out->t = g.type;
       return true;
@@ -767,7 +767,7 @@ bool Interp::eval(int32_t id, Ref* out) {
         et = make_type(base.t.base, base.t.rows);
         es = base.t.rows;
         count = base.t.cols;
-      } else if (base.t.base == Base::Struct) {
+      } else if (base.t.base == Base::Struct) [[unlikely]] {
         return fail("cannot index a structure");
       } else {
         et = make_type(base.t.base);
@@ -778,7 +778,7 @@ bool Interp::eval(int32_t id, Ref* out) {
       if (i >= count) i = count ? count - 1 : 0;
       if ((node.flags & 0x80) && node.type.array && base.t.array) {      // (see lvalue)
         const uint32_t inner = node.type.array;
-        if (inner > count) return fail("bad array of arrays");
+        if (inner > count) [[unlikely]] return fail("bad array of arrays");
         if (i > count - inner) i = count - inner;
         et.array = inner;
       }
@@ -800,7 +800,7 @@ bool Interp::eval(int32_t id, Ref* out) {
     case NodeKind::Construct: {
       if (node.type.array && node.count > 16) return construct_long_array(node, out);
       Ref args[16];
-      if (node.count > 16) return fail("too many constructor arguments");
+      if (node.count > 16) [[unlikely]] return fail("too many constructor arguments");
       for (int32_t i = 0; i < node.count; ++i)
         if (!eval(mod.kids[static_cast<uint64_t>(node.first + i)], &args[i])) return false;
       Type ct = node.type;
@@ -808,7 +808,7 @@ bool Interp::eval(int32_t id, Ref* out) {
         if (ct.array == 0xFFFFFFFFu) {
           ct = args[0].t;
           ct.array = static_cast<uint32_t>(node.count);
-          if (args[0].t.array) return fail("array of arrays needs a type");
+          if (args[0].t.array) [[unlikely]] return fail("array of arrays needs a type");
         } else {
           Base b = args[0].t.base;
           for (int32_t i = 1; i < node.count; ++i) b = (b == Base::Float || args[i].t.base == Base::Float) ? Base::Float : (b == Base::Uint || args[i].t.base == Base::Uint ? Base::Uint : b);
@@ -841,21 +841,21 @@ bool Interp::eval(int32_t id, Ref* out) {
 // --- Interp: calls ----------------------------------------------------------------------------------------------------------------------------------------
 
 bool Interp::push_frame(int32_t node) {
-  if (m.frame_top_ >= Machine::kMaxFrames) return fail("shader nesting too deep");
+  if (m.frame_top_ >= Machine::kMaxFrames) [[unlikely]] return fail("shader nesting too deep");
   m.frames_[m.frame_top_++] = Machine::Frame{node, 0, 0, m.top_, 0};
   return true;
 }
 
 bool Interp::call_user(int32_t fi, const Node& node, Ref* out) {
-  if (fi < 0 || static_cast<uint64_t>(fi) >= mod.functions.count()) return fail("unknown function");
+  if (fi < 0 || static_cast<uint64_t>(fi) >= mod.functions.count()) [[unlikely]] return fail("unknown function");
   const Function& F = *mod.functions[static_cast<uint64_t>(fi)];
-  if (F.body < 0) return fail("function has no body");
-  if (static_cast<uint64_t>(node.count) != F.params.count()) return fail("wrong number of arguments");
-  if (m.depth_ > 64) return fail("function calls nested too deep");
+  if (F.body < 0) [[unlikely]] return fail("function has no body");
+  if (static_cast<uint64_t>(node.count) != F.params.count()) [[unlikely]] return fail("wrong number of arguments");
+  if (m.depth_ > 64) [[unlikely]] return fail("function calls nested too deep");
   const uint32_t np = static_cast<uint32_t>(F.params.count());
   Ref vals[16];
   LRef places[16];
-  if (np > 16) return fail("too many parameters");
+  if (np > 16) [[unlikely]] return fail("too many parameters");
   for (uint32_t i = 0; i < np; ++i) {
     const int32_t arg = mod.kids[static_cast<uint64_t>(node.first) + i];
     if (F.params[i].dir == 0) {
@@ -870,7 +870,7 @@ bool Interp::call_user(int32_t fi, const Node& node, Ref* out) {
   uint32_t* retp = alloc(slots(rt));
   if (!retp && slots(rt)) return false;
   const uint32_t mark = m.top_;
-  if (m.var_top_ + F.locals > Machine::kMaxVars) return fail("too many shader variables");
+  if (m.var_top_ + F.locals > Machine::kMaxVars) [[unlikely]] return fail("too many shader variables");
   const uint32_t new_base = m.var_top_;
   m.var_top_ += F.locals;
   for (uint32_t i = 0; i < F.locals; ++i) m.vars_[new_base + i] = Machine::Var{nullptr, Type()};
@@ -927,7 +927,7 @@ bool Interp::call_builtin(const Node& node, Ref* out) {
   const BuiltinFn fn = static_cast<BuiltinFn>(node.ival);
   Ref args[12];
   uint32_t* places[12] = {};
-  if (node.count > 12) return fail("too many arguments");
+  if (node.count > 12) [[unlikely]] return fail("too many arguments");
   for (int32_t i = 0; i < node.count; ++i) {
     const int32_t arg = mod.kids[static_cast<uint64_t>(node.first + i)];
     const bool pointer = (i == 0 && fn >= BuiltinFn::AtomicLoad && fn <= BuiltinFn::AtomicCompareExchange) || (fn == BuiltinFn::Modf && i == 1) ||
@@ -949,7 +949,7 @@ bool Interp::call_builtin(const Node& node, Ref* out) {
 // --- Interp: textures -------------------------------------------------------------------------------------------------------------------------------------
 
 bool Interp::tex_call(const Node& node, Ref* out) {
-  if (!m.host_) return fail("no texture host");
+  if (!m.host_) [[unlikely]] return fail("no texture host");
   const TexOp op = static_cast<TexOp>(node.op);
   Ref kid[9];
   bool have[9];
@@ -960,7 +960,7 @@ bool Interp::tex_call(const Node& node, Ref* out) {
     if (!eval(arg, &kid[i])) return false;
     have[i] = true;
   }
-  if (!have[0]) return fail("texture call without a texture");
+  if (!have[0]) [[unlikely]] return fail("texture call without a texture");
   const Type tt = kid[0].t;
   SampleRequest rq;
   rq.texture = kid[0].p[0];
@@ -999,7 +999,7 @@ bool Interp::tex_call(const Node& node, Ref* out) {
     for (uint32_t i = 0; i < rt.rows; ++i) w[i] = raw[i];
     return true;
   }
-  if (!have[2]) return fail("texture call without coordinates");
+  if (!have[2]) [[unlikely]] return fail("texture call without coordinates");
   const Ref& co = kid[2];
   if (op == TexOp::Fetch || op == TexOp::Store) {
     rq.mode = op == TexOp::Store ? SampleMode::Store : SampleMode::Fetch;
@@ -1018,7 +1018,7 @@ bool Interp::tex_call(const Node& node, Ref* out) {
     }
     if (have[7]) for (uint32_t i = 0; i < 3 && i < count_of(kid[7].t); ++i) rq.offset[i] = icomp(kid[7], i);
     if (op == TexOp::Store) {
-      if (!have[5]) return fail("textureStore needs a value");
+      if (!have[5]) [[unlikely]] return fail("textureStore needs a value");
       for (uint32_t i = 0; i < 4 && i < count_of(kid[5].t); ++i) rq.value[i] = kid[5].t.base == tt.texel || tt.texel != Base::Float ? kid[5].p[i] : kid[5].p[i];
       uint32_t ignored[4];
       m.host_->sample(rq, ignored);
@@ -1124,7 +1124,7 @@ bool Interp::unwind(bool is_continue) {
   uint32_t lowest = m.top_;
   while (m.frame_top_ > 0) {
     const Machine::Frame& f = m.frames_[m.frame_top_ - 1];
-    if (f.node < 0) return fail("break or continue outside a loop");
+    if (f.node < 0) [[unlikely]] return fail("break or continue outside a loop");
     const Node& n = mod.nodes[static_cast<uint64_t>(f.node)];
     const bool loop = n.kind == NodeKind::For || n.kind == NodeKind::While || n.kind == NodeKind::DoWhile || n.kind == NodeKind::Loop;
     if (loop || (!is_continue && n.kind == NodeKind::Switch)) {
@@ -1182,7 +1182,7 @@ Machine::Status Interp::exec_step(uint32_t base) {
       if (t.base != Base::Void) {
         const uint32_t n = slots(t);
         uint32_t* p = alloc(n);
-        if (!p && n) return S::Failed;
+        if (!p && n) [[unlikely]] return S::Failed;
         if (node.a >= 0) {
           Ref r;
           if (!eval(node.a, &r)) return m.discarded_ ? S::Discarded : S::Failed;
@@ -1225,14 +1225,14 @@ Machine::Status Interp::exec_step(uint32_t base) {
             for (uint32_t i = 0; i < F.params.count(); ++i)
               if (!eval(mod.kids[static_cast<uint64_t>(e.first) + i], &vals[i])) return m.discarded_ ? S::Discarded : S::Failed;
             uint32_t* retp = alloc(slots(F.ret));
-            if (!retp && slots(F.ret)) return S::Failed;
+            if (!retp && slots(F.ret)) [[unlikely]] return S::Failed;
             if (m.var_top_ + F.locals > Machine::kMaxVars || m.frame_top_ + 2 > Machine::kMaxFrames) return fail("shader nesting too deep"), S::Failed;
             const uint32_t new_base = m.var_top_;
             for (uint32_t i = 0; i < F.locals; ++i) m.vars_[new_base + i] = Machine::Var{nullptr, Type()};
             for (uint32_t i = 0; i < F.params.count(); ++i) {
               const Type pt = F.params[i].type;
               uint32_t* p = alloc(slots(pt));
-              if (!p && slots(pt)) return S::Failed;
+              if (!p && slots(pt)) [[unlikely]] return S::Failed;
               LRef l;
               l.p = p;
               l.t = pt;
@@ -1355,7 +1355,7 @@ Machine::Status Interp::exec_step(uint32_t base) {
           if (cs.ival == 1) def = i;
           for (int32_t j = 0; j < cs.count; ++j) {
             Ref cv;
-            if (!eval(mod.kids[static_cast<uint64_t>(cs.first + j)], &cv)) return S::Failed;
+            if (!eval(mod.kids[static_cast<uint64_t>(cs.first + j)], &cv)) [[unlikely]] return S::Failed;
             if (convert_scalar(cv.p[0], cv.t.base, sel.t.base) == v) {
               found = i;
               break;
@@ -1428,7 +1428,7 @@ Machine::Status Interp::exec_step(uint32_t base) {
 Machine::Status Interp::run(uint32_t base) {
   using S = Machine::Status;
   while (m.frame_top_ > base + 1) {
-    if (++m.steps_ > m.limit_) {
+    if (++m.steps_ > m.limit_) [[unlikely]] {
       fail("shader ran too long");
       return S::Failed;
     }
@@ -1442,7 +1442,7 @@ Machine::Status Machine::start(int32_t index, ArrayView<const uint32_t* const> a
   failure_ = nullptr;
   discarded_ = false;
   result_ = nullptr;
-  if (!valid_ || index < 0 || static_cast<uint64_t>(index) >= module_.functions.count()) return Status::Failed;
+  if (!valid_ || index < 0 || static_cast<uint64_t>(index) >= module_.functions.count()) [[unlikely]] return Status::Failed;
   const Function& F = *module_.functions[static_cast<uint64_t>(index)];
   Interp in(*this);
   top_ = 0;
@@ -1452,17 +1452,17 @@ Machine::Status Machine::start(int32_t index, ArrayView<const uint32_t* const> a
   depth_ = 0;
   steps_ = 0;
   site_ = 0;
-  if (F.locals > kMaxVars) return Status::Failed;
+  if (F.locals > kMaxVars) [[unlikely]] return Status::Failed;
   var_top_ = F.locals;
   for (uint32_t i = 0; i < F.locals; ++i) vars_[i] = Var{nullptr, Type()};
   const Type rt = F.ret;
   uint32_t* retp = in.alloc(module_.slots_of(rt));
-  if (!retp) return Status::Failed;
+  if (!retp) [[unlikely]] return Status::Failed;
   const uint32_t np = static_cast<uint32_t>(F.params.count());
   for (uint32_t i = 0; i < np; ++i) {
     const Type pt = F.params[i].type;
     uint32_t* p = in.alloc(module_.slots_of(pt));
-    if (!p && module_.slots_of(pt)) return Status::Failed;
+    if (!p && module_.slots_of(pt)) [[unlikely]] return Status::Failed;
     if (i < args.size() && args[i]) {
       const uint32_t n = module_.slots_of(pt);
       for (uint32_t j = 0; j < n; ++j) p[j] = args[i][j];
@@ -1473,7 +1473,7 @@ Machine::Status Machine::start(int32_t index, ArrayView<const uint32_t* const> a
   result_ = retp;
   frames_[0] = Frame{-1, -1, index, top_, static_cast<uint32_t>(retp - arena_)};
   frame_top_ = 1;
-  if (F.body >= 0 && !in.push_frame(F.body)) return Status::Failed;
+  if (F.body >= 0 && !in.push_frame(F.body)) [[unlikely]] return Status::Failed;
   return resume();
 }
 

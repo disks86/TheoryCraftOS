@@ -127,7 +127,7 @@ bool CubeRenderer::create_buffer(uint32_t flags, uint64_t size, Handle* out) {
 // Fills an allocation (its old contents are not needed) with the bytes.
 bool CubeRenderer::write(Handle allocation, ConstByteView bytes) {
   LockResult r;
-  if (!status::ok(kernel_.lock(pid_, allocation, kLockDiscard, 0, &r))) return false;
+  if (!status::ok(kernel_.lock(pid_, allocation, kLockDiscard, 0, &r))) [[unlikely]] return false;
   const bool ok = r.data.copy_from(bytes);
   kernel_.unlock(pid_, allocation);
   return ok;
@@ -139,7 +139,7 @@ bool CubeRenderer::create_pipeline(bool textured, Handle* pipeline) {
   if (api_ == CubeApi::Vulkan) return create_spirv_pipeline(textured, pipeline);
   Handle vs = kNullHandle, fs = kNullHandle;
   if (!status::ok(kernel_.create_shader(pid_, state_->device, {textured ? ShaderKind::TexturedVertex : ShaderKind::ColoredVertex, graphics::ShaderStage::Vertex, {}}, &vs)) ||
-      !status::ok(kernel_.create_shader(pid_, state_->device, {textured ? ShaderKind::TexturedFragment : ShaderKind::ColoredFragment, graphics::ShaderStage::Fragment, {}}, &fs)))
+      !status::ok(kernel_.create_shader(pid_, state_->device, {textured ? ShaderKind::TexturedFragment : ShaderKind::ColoredFragment, graphics::ShaderStage::Fragment, {}}, &fs))) [[unlikely]]
     return false;
   graphics::GraphicsPipelineDesc d;
   if (textured) graphics::describe_textured_pipeline(&d);
@@ -297,7 +297,7 @@ bool CubeRenderer::open(uint32_t adapter_index, uint32_t width, uint32_t height,
 // Brings the color target to the CPU and copies it into the picture.
 bool CubeRenderer::read_back() {
   LockResult r;
-  if (!status::ok(kernel_.lock(pid_, state_->color, kLockReadOnly, 0, &r))) return false;
+  if (!status::ok(kernel_.lock(pid_, state_->color, kLockReadOnly, 0, &r))) [[unlikely]] return false;
   bool ok = r.pitch >= uint64_t{width_} * 4;
   for (uint32_t y = 0; ok && y < height_; ++y) {
     ByteView row;
@@ -331,7 +331,7 @@ bool CubeRenderer::render(float angle, bool textured, CubeFrameTimes* times, boo
   w.push_constants(bytes_of(constants));
   w.draw_indexed(graphics::kCubeIndices);
   w.end_pass();
-  if (!w.ok()) return false;
+  if (!w.ok()) [[unlikely]] return false;
 
   const Handle list[kListSize] = {s.color, s.depth, use_logo ? s.textured_vertices : s.colored_vertices, s.indices, s.logo};
   const uint64_t start = now_us();
@@ -349,7 +349,7 @@ bool CubeRenderer::render(float angle, bool textured, CubeFrameTimes* times, boo
 bool CubeRenderer::acquire_target(graphics::IGraphicsDevice** device, graphics::IImage** image) {
   if (!state_ || !shareable_ || target_lent_) return false;
   AcquiredImage lent;
-  if (!status::ok(kernel_.acquire_image(pid_, state_->color, &lent))) return false;
+  if (!status::ok(kernel_.acquire_image(pid_, state_->color, &lent))) [[unlikely]] return false;
   *device = lent.device;
   *image = lent.image;
   target_lent_ = true;

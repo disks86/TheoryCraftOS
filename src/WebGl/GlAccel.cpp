@@ -129,7 +129,7 @@ AccelImage* GlContext::hw_image(Image& im, AccelFormat format, const char** why)
     return nullptr;
   }
   const uint32_t handle = layers ? acc->create_image_layers(im.w, im.h, im.d, format) : acc->create_image(im.w, im.h, format, 1);
-  if (!handle) {
+  if (!handle) [[unlikely]] {
     *why = "the device refused an image";
     return nullptr;
   }
@@ -166,7 +166,7 @@ bool GlContext::hw_current(Image& im, AccelImage& copy) {
   if (copy.layers > 1) {      // (a depth array: a layer at a time)
     if (im.px.size() != bytes * copy.layers) return false;
     for (uint32_t k = 0; k < copy.layers; ++k)
-      if (!copy.owner->write_image_layer(copy.handle, k, im.px.view().subview(k * bytes, bytes))) return false;
+      if (!copy.owner->write_image_layer(copy.handle, k, im.px.view().subview(k * bytes, bytes))) [[unlikely]] return false;
   } else if (im.px.size() != bytes || !copy.owner->write_image(copy.handle, 0, im.px.view())) {
     return false;
   }
@@ -1066,9 +1066,9 @@ bool GlContext::hw_read_depth() {
   ddepth_->touched();
   if (store == Store::Depth) return hw_owner_->read_depth(hw_target_, px);
   ByteBuffer depth(a_);
-  if (!depth.put_zeros(texels * 4)) return false;
+  if (!depth.put_zeros(texels * 4)) [[unlikely]] return false;
   ByteView d = depth.writable_view();
-  if (!hw_owner_->read_depth(hw_target_, d)) return false;
+  if (!hw_owner_->read_depth(hw_target_, d)) [[unlikely]] return false;
   for (uint64_t i = 0; i < texels; ++i) px.subview(i * 8, 4).copy_from(depth.view().subview(i * 4, 4));
   return true;
 }
@@ -1229,10 +1229,10 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc) {
     // (a clamped colour is saturated in the shader: built with clamping on, see hw_draw)
     TgsiLink tl{l.vs_slot, l.fs_slot, l.count, l.clamp};
     tl.flat = l.flat;
-    if (!links.push_back(tl)) return false;
+    if (!links.push_back(tl)) [[unlikely]] return false;
   }
   UniquePointer<TgsiProgram> t = UniquePointer<TgsiProgram>::make(a_, a_);
-  if (!t) return false;
+  if (!t) [[unlikely]] return false;
   const AccelLimits al = acc.limits();
   TgsiLimits limits;
   limits.const_rows = al.const_rows;
@@ -1244,7 +1244,7 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc) {
   TgsiStages stages;
   List<TgsiOutput> outputs(a_);
   for (const ProgramObj::Output& o : p.outputs)
-    if (!outputs.push_back(TgsiOutput{o.slot, o.location})) return false;
+    if (!outputs.push_back(TgsiOutput{o.slot, o.location})) [[unlikely]] return false;
   stages.outputs = outputs.view();
   stages.gs = p.extra[kStageGeometry] ? p.extra[kStageGeometry]->module.get() : nullptr;
   stages.tcs = p.extra[kStageTessControl] ? p.extra[kStageTessControl]->module.get() : nullptr;

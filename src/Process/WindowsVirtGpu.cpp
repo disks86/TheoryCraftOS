@@ -121,7 +121,7 @@ uint32_t map(Process& p, graphics::virtgpu::Session& session, uint64_t offset, u
 bool install_virtgpu_service(allocators::IAllocator& allocator) {
   if (g_state.opens) return true;
   void* memory = allocator.allocate_aligned(sizeof(List<Open>), alignof(List<Open>));
-  if (!memory) return false;
+  if (!memory) [[unlikely]] return false;
   g_state.allocator = &allocator;
   g_state.opens = new (memory) List<Open>(allocator);
   return true;

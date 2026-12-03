@@ -30,9 +30,9 @@ constexpr uint32_t UOI_FLAGS = 1, UOI_NAME = 2, UOI_TYPE = 3, UOI_USER_SID = 4, 
 bool attributes_name(Call& call, uint64_t address, WideString* name, uint64_t* root) {
   if (address == 0) return false;
   uint64_t name_ptr = 0;
-  if (!call.read_u64(address + 8, root) || !call.read_u64(address + 16, &name_ptr)) return false;
+  if (!call.read_u64(address + 8, root) || !call.read_u64(address + 16, &name_ptr)) [[unlikely]] return false;
   WideString full(S().alloc);
-  if (name_ptr != 0 && !call.read_unicode_string(name_ptr, &full)) return false;
+  if (name_ptr != 0 && !call.read_unicode_string(name_ptr, &full)) [[unlikely]] return false;
   uint64_t start = 0;
   for (uint64_t i = 0; i < full.size(); ++i) if (full[i] == u'\\') start = i + 1;
   for (uint64_t i = start; i < full.size(); ++i) name->append(full[i]);
@@ -72,13 +72,13 @@ uint64_t nt_create_window_station(Call& call) {
   State& s = S();
   WideString name(s.alloc);
   uint64_t root = 0;
-  if (!attributes_name(call, call.arg(0), &name, &root)) return call.fail(kErrorInvalidParameter);
+  if (!attributes_name(call, call.arg(0), &name, &root)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   default_desktop();
   if (name.empty()) {
     // No name: Windows makes one up from a logon session id ("Service-0x0-3e7$"); here from the first number no station has (Chromium's sandbox makes
     // its renderers' station this way).
     for (uint32_t number = 0x1000; name.empty() || find_station(name.view()); ++number) {
-      if (number == 0) return call.fail(kErrorNotEnoughMemory);      // (every number taken)
+      if (number == 0) [[unlikely]] return call.fail(kErrorNotEnoughMemory);      // (every number taken)
       char text[24] = "Service-0x0-";
       uint32_t at = 12;
       for (int shift = 28; shift >= 0; shift -= 4)
@@ -86,13 +86,13 @@ uint64_t nt_create_window_station(Call& call) {
       text[at++] = '$';
       text[at] = 0;
       name.clear();
-      if (!name.append_ascii(text)) return call.fail(kErrorNotEnoughMemory);
+      if (!name.append_ascii(text)) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
     }
   }
   WinSta* st = find_station(name.view());
   if (!st) {
     st = s.stations.create(s.alloc);
-    if (!st) return call.fail(kErrorNotEnoughMemory);
+    if (!st) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
     st->name.append(name.view());
   } else {
     call.set_last_error(kErrorAlreadyExists);
@@ -103,7 +103,7 @@ uint64_t nt_create_window_station(Call& call) {
 uint64_t nt_open_window_station(Call& call) {
   WideString name(S().alloc);
   uint64_t root = 0;
-  if (!attributes_name(call, call.arg(0), &name, &root)) return call.fail(kErrorInvalidParameter);
+  if (!attributes_name(call, call.arg(0), &name, &root)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   default_desktop();
   WinSta* st = find_station(name.view());
   if (!st) return call.fail(kErrorFileNotFound);
@@ -113,8 +113,8 @@ uint64_t nt_open_window_station(Call& call) {
 uint64_t nt_close_window_station(Call& call) {
   State& s = S();
   ObjHandle* h = s.object_handles.find(call.arg32(0));
-  if (!h || h->pid != call.pid() || !h->station || h->desktop) return call.fail(kErrorInvalidHandle);
-  if (process_info(call.pid()).winsta == h->handle) return call.fail(kErrorAccessDenied);
+  if (!h || h->pid != call.pid() || !h->station || h->desktop) [[unlikely]] return call.fail(kErrorInvalidHandle);
+  if (process_info(call.pid()).winsta == h->handle) [[unlikely]] return call.fail(kErrorAccessDenied);
   if (h->station->refs) --h->station->refs;
   s.object_handles.destroy(h);
   return 1;
@@ -126,7 +126,7 @@ uint64_t nt_get_process_window_station(Call& call) {
 uint64_t nt_set_process_window_station(Call& call) {
   State& s = S();
   ObjHandle* h = s.object_handles.find(call.arg32(0));
-  if (!h || h->pid != call.pid() || !h->station || h->desktop) return call.fail(kErrorInvalidHandle);
+  if (!h || h->pid != call.pid() || !h->station || h->desktop) [[unlikely]] return call.fail(kErrorInvalidHandle);
   process_info(call.pid()).winsta = h->handle;
   return 1;
 }
@@ -147,15 +147,15 @@ uint64_t nt_create_desktop_ex(Call& call) {
   State& s = S();
   WideString name(s.alloc);
   uint64_t root = 0;
-  if (!attributes_name(call, call.arg(0), &name, &root) || name.empty()) return call.fail(kErrorInvalidParameter);
+  if (!attributes_name(call, call.arg(0), &name, &root) || name.empty()) [[unlikely]] return call.fail(kErrorInvalidParameter);
   WinSta* st = station_for(call, root);
-  if (!st) return call.fail(kErrorInvalidParameter);
+  if (!st) [[unlikely]] return call.fail(kErrorInvalidParameter);
   Desktop* d = find_desktop(st, name.view());
   if (d) {
     call.set_last_error(kErrorAlreadyExists);
   } else {
     d = s.desktops.create(s.alloc);
-    if (!d) return call.fail(kErrorNotEnoughMemory);
+    if (!d) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
     d->name.append(name.view());
     d->station = st;
     auto make = [&](Class* cls, bool visible) -> Window* {
@@ -170,7 +170,7 @@ uint64_t nt_create_desktop_ex(Call& call) {
     };
     d->root = make(s.desktop_class, true);
     d->message_root = make(s.message_class, false);
-    if (!d->root || !d->message_root) return call.fail(kErrorNotEnoughMemory);
+    if (!d->root || !d->message_root) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
     link_window(d->message_root, d->root, nullptr, true);
   }
   const uint32_t h = new_handle(call, st, d);
@@ -179,7 +179,7 @@ uint64_t nt_create_desktop_ex(Call& call) {
 uint64_t nt_open_desktop(Call& call) {
   WideString name(S().alloc);
   uint64_t root = 0;
-  if (!attributes_name(call, call.arg(0), &name, &root)) return call.fail(kErrorInvalidParameter);
+  if (!attributes_name(call, call.arg(0), &name, &root)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   WinSta* st = station_for(call, root);
   if (!st) return call.fail(kErrorFileNotFound);
   Desktop* d = find_desktop(st, name.view());
@@ -197,7 +197,7 @@ uint64_t nt_open_input_desktop(Call& call) {
 uint64_t nt_close_desktop(Call& call) {
   State& s = S();
   ObjHandle* h = s.object_handles.find(call.arg32(0));
-  if (!h || h->pid != call.pid() || !h->desktop) return call.fail(kErrorInvalidHandle);
+  if (!h || h->pid != call.pid() || !h->desktop) [[unlikely]] return call.fail(kErrorInvalidHandle);
   for (const ThreadDesktop& t : s.thread_desktops) if (t.handle == h->handle && t.thread == thread_of(call)) return call.fail(kErrorBusy);
   if (h->desktop->refs) --h->desktop->refs;
   if (h->station && h->station->refs) --h->station->refs;
@@ -207,7 +207,7 @@ uint64_t nt_close_desktop(Call& call) {
 uint64_t nt_switch_desktop(Call& call) {
   State& s = S();
   ObjHandle* h = s.object_handles.find(call.arg32(0));
-  if (!h || !h->desktop) return call.fail(kErrorInvalidHandle);
+  if (!h || !h->desktop) [[unlikely]] return call.fail(kErrorInvalidHandle);
   default_desktop();
   if (s.initial_desktop == nullptr) s.initial_desktop = s.input_desktop;
   s.input_desktop = h->desktop;
@@ -229,7 +229,7 @@ uint64_t nt_get_thread_desktop(Call& call) {
   if (!d) {
     bool known = false;
     for (Queue& q : s.queues) if (uint32_t(q.thread) == tid) known = true;
-    if (!known && (uint64_t{tid} & 0xFFFFF) != call.pid()) return call.fail(kErrorInvalidParameter);
+    if (!known && (uint64_t{tid} & 0xFFFFF) != call.pid()) [[unlikely]] return call.fail(kErrorInvalidParameter);
     default_desktop();
     d = s.initial_desktop ? s.initial_desktop : s.input_desktop;
   }
@@ -240,7 +240,7 @@ uint64_t nt_get_thread_desktop(Call& call) {
 uint64_t nt_set_thread_desktop(Call& call) {
   State& s = S();
   ObjHandle* h = s.object_handles.find(call.arg32(0));
-  if (!h || h->pid != call.pid() || !h->desktop) return call.fail(kErrorInvalidHandle);
+  if (!h || h->pid != call.pid() || !h->desktop) [[unlikely]] return call.fail(kErrorInvalidHandle);
   const uint64_t tid = thread_of(call);
   for (Window& w : s.windows.items()) if (w.thread == tid && w.parent) return call.fail(kErrorBusy);
   for (Hook& k : s.hooks.items()) if (k.thread == tid) return call.fail(kErrorBusy);
@@ -280,7 +280,7 @@ uint64_t nt_build_name_list(Call& call) {
 uint64_t nt_get_object_information(Call& call) {
   State& s = S();
   ObjHandle* h = s.object_handles.find(call.arg32(0));
-  if (!h || h->pid != call.pid()) return call.fail(kErrorInvalidHandle);
+  if (!h || h->pid != call.pid()) [[unlikely]] return call.fail(kErrorInvalidHandle);
   const uint32_t index = call.arg32(1), len = call.arg32(3);
   uint8_t raw[64] = {};
   uint32_t size = 0;
@@ -312,10 +312,10 @@ uint64_t nt_get_object_information(Call& call) {
 uint64_t nt_set_object_information(Call& call) {
   State& s = S();
   ObjHandle* h = s.object_handles.find(call.arg32(0));
-  if (!h || h->pid != call.pid()) return call.fail(kErrorInvalidHandle);
-  if (call.arg32(1) != UOI_FLAGS || call.arg32(3) < 12) return call.fail(kErrorInvalidParameter);
+  if (!h || h->pid != call.pid()) [[unlikely]] return call.fail(kErrorInvalidHandle);
+  if (call.arg32(1) != UOI_FLAGS || call.arg32(3) < 12) [[unlikely]] return call.fail(kErrorInvalidParameter);
   uint32_t flags = 0;
-  if (!call.read_u32(call.arg(2) + 8, &flags)) return call.fail(kErrorNoaccess);
+  if (!call.read_u32(call.arg(2) + 8, &flags)) [[unlikely]] return call.fail(kErrorNoaccess);
   h->flags = flags;
   return 1;
 }

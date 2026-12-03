@@ -59,7 +59,7 @@ NATIVE(rtc_op) {
   const Value data = arg_at(args, argc, 4);
   if (!data.is_nullish()) {
     ArrayView<uint8_t> view;
-    if (!script::typed_array_bytes(data, &view)) return vm.throw_error(ErrorKind::TypeError, "The data of an RTC operation must be a Uint8Array");
+    if (!script::typed_array_bytes(data, &view)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "The data of an RTC operation must be a Uint8Array");
     bytes = ConstByteView(view.data(), view.size());
   }
   if (!vm.to_number(arg_at(args, argc, 5), &n1) || !vm.to_number(arg_at(args, argc, 6), &n2)) return false;

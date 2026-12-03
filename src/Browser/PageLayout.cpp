@@ -227,7 +227,7 @@ bool PageLayout::build(const HtmlDocument& doc, uint32_t columns) {
       i = end;
     }
   }
-  if (b.failed()) {
+  if (b.failed()) [[unlikely]] {
     clear();
     return false;
   }

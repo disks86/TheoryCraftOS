@@ -302,8 +302,8 @@ bool TlsSocket::read_records() {
     {
       const uint32_t length = static_cast<uint32_t>(rx_[3] << 8 | rx_[4]);
       if (rx_[1] != 3 || (rx_[2] > 3)) { fail(TlsError::Protocol, kAlertProtocolVersion); return false; }
-      if (length > kMaxRecordPayload) { fail(TlsError::BadRecord, kAlertOverflow); return false; }
-      if (tls13_ && read_.active() && length > kMaxPlaintext + 256) { fail(TlsError::BadRecord, kAlertOverflow); return false; }
+      if (length > kMaxRecordPayload) [[unlikely]] { fail(TlsError::BadRecord, kAlertOverflow); return false; }
+      if (tls13_ && read_.active() && length > kMaxPlaintext + 256) [[unlikely]] { fail(TlsError::BadRecord, kAlertOverflow); return false; }
       while (rx_length_ < kRecordHeader + length) {
         const uint32_t n = inner_->receive(ByteView(rx_ + rx_length_, kRecordHeader + length - rx_length_));
         if (n == 0) goto no_more;

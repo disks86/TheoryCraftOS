@@ -131,9 +131,9 @@ void put_sample(ByteView pcm, uint64_t at, float v) {
 bool EchoCancelLoop::Ring::size(uint64_t capacity) {
   data.clear();
   head = count = 0;
-  if (!data.reserve(capacity)) return false;
+  if (!data.reserve(capacity)) [[unlikely]] return false;
   for (uint64_t i = 0; i < capacity; ++i)
-    if (!data.push_back(0.0f)) return false;
+    if (!data.push_back(0.0f)) [[unlikely]] return false;
   return true;
 }
 

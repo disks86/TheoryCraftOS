@@ -60,12 +60,12 @@ uint32_t read_filters(Process& p, uint64_t address, CommonDialogRequest* request
     String name(request->start_path.allocator()), extensions(request->start_path.allocator());
     uint64_t units = 0;
     uint32_t status = read_wide_string(p, at, &name, &units);
-    if (status != kSuccess) return status;
+    if (status != kSuccess) [[unlikely]] return status;
     if (units == 0) return kSuccess;
     at += 2 * (units + 1);
     used += units + 1;
     status = read_wide_string(p, at, &extensions, &units);
-    if (status != kSuccess) return status;
+    if (status != kSuccess) [[unlikely]] return status;
     at += 2 * (units + 1);
     used += units + 1;
     if (used > kMaxUnits) return kInvalidParameter;
@@ -88,9 +88,9 @@ bool host_path_of_dos(Process& p, StringView dos, String* host) {
 bool dos_path_of_host(Process& p, StringView host, String* dos) {
   String virtual_path(dos->allocator());
   if (!p.files().virtual_path_of_host(host, &virtual_path)) return false;
-  if (!dos->assign("C:")) return false;
+  if (!dos->assign("C:")) [[unlikely]] return false;
   if (virtual_path.view().equals("/")) return dos->append("\\");
-  for (char c : virtual_path.view()) if (!dos->push_back(c == '/' ? '\\' : c)) return false;
+  for (char c : virtual_path.view()) if (!dos->push_back(c == '/' ? '\\' : c)) [[unlikely]] return false;
   return true;
 }
 
@@ -114,13 +114,13 @@ uint32_t nt_tcos_common_dialog(Process& p, const SyscallRequest& r) {
   request.color = swap_red_blue(u32(16));
   String text(allocator);
   uint32_t status = read_wide_string(p, u64(32), &text);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   request.title.assign(text.view().size() <= request.title.capacity() ? text.view() : text.view().first(request.title.capacity()));
   status = read_wide_string(p, u64(40), &text);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   if (!host_path_of_dos(p, text.view(), &request.start_path)) request.start_path.clear();
   status = read_filters(p, u64(48), &request);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   if (request.filter_index >= request.filter_count) request.filter_index = 0;
 
   CommonDialogReply reply(allocator);

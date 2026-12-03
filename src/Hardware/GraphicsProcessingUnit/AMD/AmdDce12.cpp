@@ -202,7 +202,7 @@ uint32_t Pipe::grph_enable(uint32_t crtc) { return crtc < kMaxPipes ? dce(mmDCP0
 uint32_t Pipe::crtc_blank_control(uint32_t crtc) { return crtc < kMaxPipes ? dce(mmCRTC0_CRTC_BLANK_CONTROL_BASE_IDX, mmCRTC0_CRTC_BLANK_CONTROL) + kCrtc[crtc] : 0; }
 
 bool Pipe::set_blank(uint32_t crtc, bool blank) {
-  if (crtc >= kMaxPipes) return false;
+  if (crtc >= kMaxPipes) [[unlikely]] return false;
   const uint32_t off = kCrtc[crtc];
   r_.write(dce(mmCRTC0_CRTC_DOUBLE_BUFFER_CONTROL_BASE_IDX, mmCRTC0_CRTC_DOUBLE_BUFFER_CONTROL) + off, set_field(0, CRTC0_CRTC_DOUBLE_BUFFER_CONTROL__CRTC_BLANK_DATA_DOUBLE_BUFFER_EN_MASK, 1));
   r_.write(dce(mmCRTC0_CRTC_BLANK_CONTROL_BASE_IDX, mmCRTC0_CRTC_BLANK_CONTROL) + off, blank ? set_field(0, CRTC0_CRTC_BLANK_CONTROL__CRTC_BLANK_DATA_EN_MASK, 1) : 0);
@@ -210,13 +210,13 @@ bool Pipe::set_blank(uint32_t crtc, bool blank) {
 }
 
 bool Pipe::blanked(uint32_t crtc) {
-  if (crtc >= kMaxPipes) return false;
+  if (crtc >= kMaxPipes) [[unlikely]] return false;
   const uint32_t v = r_.read(dce(mmCRTC0_CRTC_BLANK_CONTROL_BASE_IDX, mmCRTC0_CRTC_BLANK_CONTROL) + kCrtc[crtc]);
   return get_field(v, CRTC0_CRTC_BLANK_CONTROL__CRTC_BLANK_DATA_EN_MASK) == 1 && get_field(v, CRTC0_CRTC_BLANK_CONTROL__CRTC_CURRENT_BLANK_STATE_MASK) == 1;
 }
 
 bool Pipe::prepare_enable(uint32_t crtc) {
-  if (crtc >= kMaxPipes) return false;
+  if (crtc >= kMaxPipes) [[unlikely]] return false;
   const uint32_t mode = dce(mmCRTC0_CRTC_MASTER_UPDATE_MODE_BASE_IDX, mmCRTC0_CRTC_MASTER_UPDATE_MODE) + kCrtc[crtc], lock = dce(mmCRTC0_CRTC_MASTER_UPDATE_LOCK_BASE_IDX, mmCRTC0_CRTC_MASTER_UPDATE_LOCK) + kCrtc[crtc];
   r_.write(mode, set_field(r_.read(mode), CRTC0_CRTC_MASTER_UPDATE_MODE__MASTER_UPDATE_MODE_MASK, 0));
   r_.write(lock, set_field(r_.read(lock), CRTC0_CRTC_MASTER_UPDATE_LOCK__UNDERFLOW_UPDATE_LOCK_MASK, 0));
@@ -240,7 +240,7 @@ bool Pipe::advanced_request(uint32_t crtc, const CrtcMode& m) {
 }
 
 bool Pipe::disable_vga(uint32_t crtc) {
-  if (crtc >= kMaxPipes) return false;
+  if (crtc >= kMaxPipes) [[unlikely]] return false;
   const uint32_t reg = dce(1, kVga[crtc]);
   uint32_t v = r_.read(reg);
   v = set_field(v, D1VGA_CONTROL__D1VGA_MODE_ENABLE_MASK, 0);
@@ -252,7 +252,7 @@ bool Pipe::disable_vga(uint32_t crtc) {
 }
 
 bool Pipe::program_fmt(uint32_t crtc, uint32_t bpc) {
-  if (crtc >= kMaxPipes) return false;
+  if (crtc >= kMaxPipes) [[unlikely]] return false;
   uint32_t v = 0;
   if (bpc == 6 || bpc == 8 || bpc == 10) {
     v = set_field(v, FMT0_FMT_BIT_DEPTH_CONTROL__FMT_TRUNCATE_EN_MASK, 1);
@@ -322,7 +322,7 @@ bool Pipe::set_surface(uint32_t crtc, const amd_dce11::ScanoutSurface& s) {
 }
 
 bool Pipe::disable_surface(uint32_t crtc) {
-  if (crtc >= kMaxPipes) return false;
+  if (crtc >= kMaxPipes) [[unlikely]] return false;
   const uint32_t reg = dce(mmDCP0_GRPH_ENABLE_BASE_IDX, mmDCP0_GRPH_ENABLE) + kDcp[crtc];
   r_.write(reg, set_field(r_.read(reg), DCP0_GRPH_ENABLE__GRPH_ENABLE_MASK, 0));
   return true;
@@ -333,7 +333,7 @@ bool Pipe::flip_pending(uint32_t crtc) {
 }
 
 bool Pipe::allocate_dmif(uint32_t crtc, const CrtcMode& m, uint32_t timeout_us) {
-  if (crtc >= kMaxPipes) return false;
+  if (crtc >= kMaxPipes) [[unlikely]] return false;
   const uint32_t reg = dce(2, kDmifBuffer[crtc]);
   const uint32_t control = r_.read(reg);
   if (get_field(control, PIPE0_DMIF_BUFFER_CONTROL__DMIF_BUFFERS_ALLOCATED_MASK) == 2) return true;
@@ -350,7 +350,7 @@ bool Pipe::allocate_dmif(uint32_t crtc, const CrtcMode& m, uint32_t timeout_us) 
 }
 
 bool Pipe::free_dmif(uint32_t crtc, uint32_t timeout_us) {
-  if (crtc >= kMaxPipes) return false;
+  if (crtc >= kMaxPipes) [[unlikely]] return false;
   const uint32_t reg = dce(2, kDmifBuffer[crtc]);
   const uint32_t control = r_.read(reg);
   if (get_field(control, PIPE0_DMIF_BUFFER_CONTROL__DMIF_BUFFERS_ALLOCATED_MASK) == 0) return true;
@@ -362,7 +362,7 @@ bool Pipe::free_dmif(uint32_t crtc, uint32_t timeout_us) {
 }
 
 bool Pipe::safe_watermarks(uint32_t crtc) {
-  if (crtc >= kMaxPipes) return false;
+  if (crtc >= kMaxPipes) [[unlikely]] return false;
   const uint32_t off = kDmif[crtc];
   const uint32_t mask = dce(mmDMIF_PG0_DPG_WATERMARK_MASK_CONTROL_BASE_IDX, mmDMIF_PG0_DPG_WATERMARK_MASK_CONTROL) + off;
   auto update = [&](uint32_t reg, uint32_t field_mask, uint32_t value) { r_.write(reg, set_field(r_.read(reg), field_mask, value)); };
@@ -401,7 +401,7 @@ bool Pipe::safe_watermarks(uint32_t crtc) {
 }
 
 bool Pipe::connect(uint32_t dig, uint32_t crtc, bool on) {
-  if (dig >= kMaxDigs || crtc >= kMaxPipes) return false;
+  if (dig >= kMaxDigs || crtc >= kMaxPipes) [[unlikely]] return false;
   const uint32_t fe = dce(mmDIG0_DIG_FE_CNTL_BASE_IDX, mmDIG0_DIG_FE_CNTL) + kDig[dig], be = dce(mmDIG0_DIG_BE_CNTL_BASE_IDX, mmDIG0_DIG_BE_CNTL) + kDig[dig];
   if (on) r_.write(fe, set_field(r_.read(fe), DIG0_DIG_FE_CNTL__DIG_SOURCE_SELECT_MASK, crtc));
   const uint32_t v = r_.read(be);
@@ -412,14 +412,14 @@ bool Pipe::connect(uint32_t dig, uint32_t crtc, bool on) {
 }
 
 bool Pipe::set_hpd_select(uint32_t dig, uint32_t hpd_source) {
-  if (dig >= kMaxDigs) return false;
+  if (dig >= kMaxDigs) [[unlikely]] return false;
   const uint32_t be = dce(mmDIG0_DIG_BE_CNTL_BASE_IDX, mmDIG0_DIG_BE_CNTL) + kDig[dig];
   r_.write(be, set_field(r_.read(be), DIG0_DIG_BE_CNTL__DIG_HPD_SELECT_MASK, hpd_source));
   return true;
 }
 
 bool Pipe::hpd_enable(uint32_t pin, bool enable) {
-  if (pin >= kMaxHpd) return false;
+  if (pin >= kMaxHpd) [[unlikely]] return false;
   const uint32_t reg = dce(mmHPD0_DC_HPD_CONTROL_BASE_IDX, mmHPD0_DC_HPD_CONTROL) + kHpd[pin];
   r_.write(reg, set_field(r_.read(reg), HPD0_DC_HPD_CONTROL__DC_HPD_EN_MASK, enable ? 1 : 0));
   return true;

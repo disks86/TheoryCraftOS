@@ -109,7 +109,7 @@ bool AArch64Cpu::crypto(uint32_t insn, Step* result) {
 
   if ((insn & 0xFFFE0C00u) == 0x4E280800u) {      // AES single round
     const uint32_t opcode = bits_of(insn, 16, 12);
-    if (opcode < 4 || opcode > 7) return bad();
+    if (opcode < 4 || opcode > 7) [[unlikely]] return bad();
     uint64_t lo = n.lo, hi = n.hi;
     if (opcode <= 5) {      // AESE, AESD: AddRoundKey, then (Inv)SubBytes and (Inv)ShiftRows
       lo ^= d.lo;
@@ -289,7 +289,7 @@ bool AArch64Cpu::crypto(uint32_t insn, Step* result) {
         default: return bad();
       }
     }
-    if ((insn & 0xFFFFF000u) == 0xCEC08000u) {      // SHA512SU0, SM4E
+    if ((insn & 0xFFFFF000u) == 0xCEC08000u) [[unlikely]] {      // SHA512SU0, SM4E
       const uint32_t op = bits_of(insn, 11, 10);
       if (op == 0) {
         Vec v;
@@ -310,7 +310,7 @@ bool AArch64Cpu::crypto(uint32_t insn, Step* result) {
     }
     return false;
   }
-  if ((insn & 0xBF20FC00u) == 0x0E20E000u) {      // PMULL, PMULL2
+  if ((insn & 0xBF20FC00u) == 0x0E20E000u) [[unlikely]] {      // PMULL, PMULL2
     const uint32_t size = bits_of(insn, 23, 22);
     const bool upper = (insn >> 30) & 1;
     if (size == 0) {      // 8 x 8 -> 16 bits

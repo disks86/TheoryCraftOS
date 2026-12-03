@@ -66,11 +66,11 @@ class WideString {
   explicit WideString(allocators::IAllocator& allocator) : chars_(allocator) {}
   bool append(char16_t c) { return chars_.push_back(c); }
   bool append(ArrayView<const char16_t> text) {
-    for (char16_t c : text) if (!chars_.push_back(c)) return false;
+    for (char16_t c : text) if (!chars_.push_back(c)) [[unlikely]] return false;
     return true;
   }
   bool append_ascii(const char* text) {
-    for (; *text; ++text) if (!chars_.push_back(char16_t(uint8_t(*text)))) return false;
+    for (; *text; ++text) if (!chars_.push_back(char16_t(uint8_t(*text)))) [[unlikely]] return false;
     return true;
   }
   void clear() { chars_.clear(); }

@@ -726,7 +726,7 @@ bool emit_hevc_vdenc_slice(DwordWriter& w, const HevcEncodePicture& p, const Hev
 
   // --- The headers go in front of the slice data the engine writes.
   for (uint64_t i = 0; i < headers.size(); ++i) {
-    if ((headers[i].bits + 7) / 32 + 1 > kMaxPakInsertDwords) return false;
+    if ((headers[i].bits + 7) / 32 + 1 > kMaxPakInsertDwords) [[unlikely]] return false;
     pak_insert(w, headers[i], i + 1 == headers.size());
   }
 

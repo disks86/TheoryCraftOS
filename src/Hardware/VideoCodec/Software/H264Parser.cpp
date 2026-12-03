@@ -62,17 +62,17 @@ bool H264StreamParser::configure(ConstByteView avcc) {
   for (int pass = 0; pass < 2; ++pass) {
     const int count = pass == 0 ? n_sps : (pos < avcc.size() ? avcc[pos++] : 0);
     for (int i = 0; i < count; ++i) {
-      if (pos + 2 > avcc.size()) return false;
+      if (pos + 2 > avcc.size()) [[unlikely]] return false;
       const uint64_t len = (static_cast<uint64_t>(avcc[pos]) << 8) | avcc[pos + 1];
       pos += 2;
-      if (len > avcc.size() - pos) return false;
+      if (len > avcc.size() - pos) [[unlikely]] return false;
       List<H264Slice> none(allocator_);
       // A parameter set in an avcC record is a NAL unit behind its own two-byte length, whatever length size the stream's NAL units use.
       const int stream_length_size = nal_length_size_;
       nal_length_size_ = 2;
       const bool parsed = parse(avcc.subview(pos - 2, len + 2), &none);   // a parameter set: stored, no slices
       nal_length_size_ = stream_length_size;
-      if (!parsed) return false;
+      if (!parsed) [[unlikely]] return false;
       pos += len;
     }
   }
@@ -81,7 +81,7 @@ bool H264StreamParser::configure(ConstByteView avcc) {
 
 bool H264StreamParser::parse(ConstByteView access_unit, List<H264Slice>* slices) {
   slices->clear();
-  if (!ensure_state()) return false;
+  if (!ensure_state()) [[unlikely]] return false;
   bool any = false, oom = false;
   const uint8_t* base = access_unit.data();
   h264::for_each_nal(access_unit, nal_length_size_, [&](const uint8_t* nal, uint64_t size) {

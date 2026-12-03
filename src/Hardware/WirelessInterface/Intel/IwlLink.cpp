@@ -175,9 +175,9 @@ bool IwlStationLink::prepare(const IwlFirmware& firmware, const IwlNvmData& nvm,
     return false;
   }
   // the transmit queue and the access point as a station served by it
-  if (!queue_.init(error)) return false;
+  if (!queue_.init(error)) [[unlikely]] return false;
   queue_.share_byte_counts_of(transport_.command_queue());
-  if (!queue_.start_secondary(error)) return false;
+  if (!queue_.start_secondary(error)) [[unlikely]] return false;
   IwlStationSpec spec;
   fill_station(&spec);
   if (!send_station(spec, error)) return false;
@@ -299,7 +299,7 @@ bool IwlStationLink::enqueue(ConstByteView header, ConstByteView body, uint16_t 
 }
 
 bool IwlStationLink::transmit(ConstByteView frame) {
-  if (frame.size() < 24) return false;
+  if (frame.size() < 24) [[unlikely]] return false;
   const uint16_t control = static_cast<uint16_t>(frame[0] | (frame[1] << 8));
   const bool association_request = (control & 0x00FC) == 0x0000;      // management, subtype association request
   const bool is_data = (control & 0x000C) == 0x0008;
@@ -310,7 +310,7 @@ bool IwlStationLink::transmit(ConstByteView frame) {
     header[1] |= 0x40;
     uint8_t body[2048];
     const ConstByteView rest = frame.subview(24);
-    if (rest.size() + 8 > sizeof body) return false;
+    if (rest.size() + 8 > sizeof body) [[unlikely]] return false;
     const uint64_t pn = ++pn_;
     body[0] = static_cast<uint8_t>(pn); body[1] = static_cast<uint8_t>(pn >> 8); body[2] = 0; body[3] = 0x20;
     body[4] = static_cast<uint8_t>(pn >> 16); body[5] = static_cast<uint8_t>(pn >> 24); body[6] = static_cast<uint8_t>(pn >> 32); body[7] = static_cast<uint8_t>(pn >> 40);

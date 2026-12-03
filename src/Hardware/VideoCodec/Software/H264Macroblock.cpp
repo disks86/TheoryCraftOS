@@ -384,7 +384,7 @@ bool Core::decode_slice_cavlc(BitReader& br, int addr) {
     }
     mb_field_ = pair_field;
     setup_mb(addr);
-    if (!decode_mb_cavlc(br)) return false;
+    if (!decode_mb_cavlc(br)) [[unlikely]] return false;
     ++addr;
     if (!br.more_rbsp_data() || br.error()) break;
   }
@@ -431,12 +431,12 @@ bool Core::decode_slice_cabac(int addr) {
         pair_field = cabac_mb_field() != 0;
         set_mb_field(pair_field);
       }
-      if (!decode_mb_cabac()) return false;
+      if (!decode_mb_cabac()) [[unlikely]] return false;
     }
     ++addr;
     if (mbaff_ && is_top) continue;   // (no end_of_slice_flag after the top macroblock of a pair)
     if (cabac_terminate()) break;
-    if (cbr_->error()) return false;
+    if (cbr_->error()) [[unlikely]] return false;
   }
   return true;
 }
@@ -541,7 +541,7 @@ bool Core::decode_mb_cavlc(BitReader& br) {
   set_inter_defaults();
   MbCtx* m = cm_;
   const uint32_t t0 = br.ue();
-  if (br.error()) return false;
+  if (br.error()) [[unlikely]] return false;
   int itype = -1;  // intra mb_type 0..25, or -1 for inter
   if (sh_.type == kSliceI) {
     if (t0 > 25) return false;
@@ -557,7 +557,7 @@ bool Core::decode_mb_cavlc(BitReader& br) {
   if (itype >= 0) {
     if (itype == 25) {
       mb_type_ = kPcm;
-      if (!read_pcm(&br)) return false;
+      if (!read_pcm(&br)) [[unlikely]] return false;
       m->pcm = 1;
       m->cbp = 0x2f;
       m->cbf_dc = 7;
@@ -601,9 +601,9 @@ bool Core::decode_mb_cavlc(BitReader& br) {
     }
   } else {
     mb_type_ = kInter;
-    if (!parse_inter_cavlc_type(br, static_cast<int>(t0), &no_sub_lt8)) return false;
+    if (!parse_inter_cavlc_type(br, static_cast<int>(t0), &no_sub_lt8)) [[unlikely]] return false;
   }
-  if (br.error()) return false;
+  if (br.error()) [[unlikely]] return false;
   if (mb_type_ != kI16) {
     const uint32_t code = br.ue();
     if (code > (mono_ ? 15u : 47u)) return false;
@@ -621,7 +621,7 @@ bool Core::decode_mb_cavlc(BitReader& br) {
     qp_ = (qp_ + dqp + 52) % 52;
     prev_qp_delta_nz_ = dqp != 0;
     update_qp();
-    if (!read_residual_cavlc(br)) return false;
+    if (!read_residual_cavlc(br)) [[unlikely]] return false;
   } else {
     prev_qp_delta_nz_ = 0;
   }
@@ -1198,7 +1198,7 @@ bool Core::finish_inter_parse(BitReader* br, int part_mode, const int* preds, co
       add_rect(bx, by, w, h);
     }
   }
-  if (br && br->error()) return false;
+  if (br && br->error()) [[unlikely]] return false;
   return true;
 }
 
@@ -1245,7 +1245,7 @@ int Core::cavlc_residual(BitReader& br, int nc, int max_coeff, int* lvl) {
   const int sym = ct.decode(br);
   if (sym < 0) return -1;
   const int total = sym >> 2, t1 = sym & 3;
-  if (total > max_coeff) return -1;
+  if (total > max_coeff) [[unlikely]] return -1;
   if (total == 0) return 0;
   int level[16];
   int suffix_len = (total > 10 && t1 < 3) ? 1 : 0;
@@ -1257,7 +1257,7 @@ int Core::cavlc_residual(BitReader& br, int nc, int max_coeff, int* lvl) {
     int prefix = 0;
     while (prefix < 32 && !br.bit()) {
       ++prefix;
-      if (br.error()) return -1;
+      if (br.error()) [[unlikely]] return -1;
     }
     if (prefix > 25) return -1;
     int code = imin(15, prefix) << suffix_len;
@@ -1278,7 +1278,7 @@ int Core::cavlc_residual(BitReader& br, int nc, int max_coeff, int* lvl) {
     zeros_left = tz.decode(br);
     if (zeros_left < 0) return -1;
   }
-  if (total + zeros_left > max_coeff) return -1;
+  if (total + zeros_left > max_coeff) [[unlikely]] return -1;
   int run[16];
   for (int i = 0; i < total - 1; ++i) {
     if (zeros_left > 0) {
@@ -1294,7 +1294,7 @@ int Core::cavlc_residual(BitReader& br, int nc, int max_coeff, int* lvl) {
   int pos = -1;
   for (int i = total - 1; i >= 0; --i) {
     pos += run[i] + 1;
-    if (pos >= max_coeff) return -1;
+    if (pos >= max_coeff) [[unlikely]] return -1;
     lvl[pos] = level[i];
   }
   return total;

@@ -140,7 +140,7 @@ bool GlyphBitmap::allocate(uint32_t w, uint32_t h) {
 bool rasterize_outline(const Outline& outline, uint32_t units_per_em, Fixed size, uint32_t subpixel, allocators::IAllocator& allocator,
                        GlyphBitmap* out) {
   out->left = out->top = 0;
-  if (!out->allocate(0, 0)) return false;
+  if (!out->allocate(0, 0)) [[unlikely]] return false;
   const uint64_t count = outline.points.count();
   if (count < 3 || units_per_em == 0 || size <= 0) return true;  // nothing to draw
 
@@ -167,7 +167,7 @@ bool rasterize_outline(const Outline& outline, uint32_t units_per_em, Fixed size
 
   const uint32_t width = static_cast<uint32_t>(w), height = static_cast<uint32_t>(h);
   ArrayView<float> cells = allocate_view<float>(allocator, uint64_t{width + 2} * height);
-  if (cells.empty()) return false;
+  if (cells.empty()) [[unlikely]] return false;
   cells.fill(0.0f);
   Accumulator acc(cells, width, height);
 

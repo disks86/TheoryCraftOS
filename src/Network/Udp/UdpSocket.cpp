@@ -44,7 +44,7 @@ bool UdpSocket::send_from(Ipv4Address source, Ipv4Address address, uint16_t port
   out.be16(static_cast<uint16_t>(8 + data.size()));
   out.be16(0);  // checksum: the IP layer fills it in
   out.bytes(data);
-  if (!out.ok()) return false;
+  if (!out.ok()) [[unlikely]] return false;
   return ip_.send_ip_from(source, address, kProtocolUdp, out.written(), link_broadcast);
 }
 
@@ -79,7 +79,7 @@ bool UdpSocket::send_to_ip(const IpAddress& address, uint16_t port, ConstByteVie
   out.be16(static_cast<uint16_t>(8 + data.size()));
   out.be16(0);
   out.bytes(data);
-  if (!out.ok()) return false;
+  if (!out.ok()) [[unlikely]] return false;
   return ip_.send_ip_to(address, kProtocolUdp, out.written());
 }
 

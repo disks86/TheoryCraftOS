@@ -182,7 +182,7 @@ bool usb_configuration_without_driver(ConstByteView configuration) {
 }
 
 bool read_usb_configuration(IUsbHostController& host, uint32_t port, uint8_t index, ByteView buffer, ConstByteView* out) {
-  if (buffer.size() < kConfigurationHeader || !out) return false;
+  if (buffer.size() < kConfigurationHeader || !out) [[unlikely]] return false;
   const uint16_t value = static_cast<uint16_t>((uint16_t{kUsbDescriptorConfiguration} << 8) | index);
   if (!host.control_in(port, 0x80, kRequestGetDescriptor, value, 0, buffer.first(kConfigurationHeader))) return false;
   UsbConfigurationInfo info;
@@ -190,7 +190,7 @@ bool read_usb_configuration(IUsbHostController& host, uint32_t port, uint8_t ind
   const uint64_t want = info.total_length < buffer.size() ? info.total_length : buffer.size();
   if (!host.control_in(port, 0x80, kRequestGetDescriptor, value, 0, buffer.first(want))) return false;
   // What came must still be a configuration descriptor (a device may answer the second request differently).
-  if (!parse_usb_configuration(ConstByteView(buffer).first(want), &info)) return false;
+  if (!parse_usb_configuration(ConstByteView(buffer).first(want), &info)) [[unlikely]] return false;
   *out = ConstByteView(buffer).first(want);
   return true;
 }
@@ -219,7 +219,7 @@ bool UsbTransferAssembler::push(ConstByteView piece, uint16_t max_packet) {
     if (last) discarding_ = false;
     return false;
   }
-  if (piece.size() > storage_.size() - size_) {                 // the transfer is bigger than anything this device should send
+  if (piece.size() > storage_.size() - size_) [[unlikely]] {                 // the transfer is bigger than anything this device should send
     ++overflows_;
     size_ = 0;
     discarding_ = !last;

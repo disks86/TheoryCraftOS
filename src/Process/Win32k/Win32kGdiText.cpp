@@ -277,7 +277,7 @@ namespace {
 constexpr uint32_t kMaxChars = 1u << 16;
 
 bool read_text(Call& c, uint64_t address, uint32_t count, WideString* out) {
-  if (count > kMaxChars) return false;
+  if (count > kMaxChars) [[unlikely]] return false;
   return count == 0 || c.read_wide(address, count, out);
 }
 
@@ -291,7 +291,7 @@ uint64_t NtGdiExtTextOutW(Call& c) {
   Rect rect;
   const bool has_rect = c.arg(4) != 0;
   if (has_rect && !c.read_struct(c.arg(4), &rect)) return 0;
-  if ((flags & 6) && !has_rect) return c.fail(kErrorInvalidParameter);
+  if ((flags & 6) && !has_rect) [[unlikely]] return c.fail(kErrorInvalidParameter);
   WideString text(*alloc());
   if (!read_text(c, c.arg(5), count, &text)) return 0;
   List<int32_t> dx(*alloc());
@@ -389,8 +389,8 @@ uint64_t NtGdiGetTextFaceW(Call& c) {
 // first/last with an optional explicit character list (then `last` is the count).
 bool char_list(Call& c, uint32_t first, uint32_t last, uint64_t chars, List<char32_t>* out) {
   if (chars != 0) {
-    if (last > kMaxChars) return false;
-    for (uint32_t i = 0; i < last; ++i) { uint16_t v = 0; if (!c.read_u16(chars + uint64_t{i} * 2, &v)) return false; out->push_back(v); }
+    if (last > kMaxChars) [[unlikely]] return false;
+    for (uint32_t i = 0; i < last; ++i) { uint16_t v = 0; if (!c.read_u16(chars + uint64_t{i} * 2, &v)) [[unlikely]] return false; out->push_back(v); }
     return true;
   }
   if (last < first || last - first >= kMaxChars) return false;
@@ -543,8 +543,8 @@ bool glyph_picture(const FontSpec& fs, char32_t ch, GlyphPicture* out) {
     out->advance = gl.advance;
     if (gl.width <= 0 || gl.height <= 0 || gl.width > 4096 || gl.height > 4096) return true;      // (no ink: a blank)
     const uint64_t n = uint64_t(gl.width) * uint32_t(gl.height);
-    if (gl.coverage.size() < n) return false;
-    for (uint64_t i = 0; i < n; ++i) if (!out->coverage.push_back(gl.coverage[i])) return false;
+    if (gl.coverage.size() < n) [[unlikely]] return false;
+    for (uint64_t i = 0; i < n; ++i) if (!out->coverage.push_back(gl.coverage[i])) [[unlikely]] return false;
     out->left = gl.left; out->top = gl.top; out->width = gl.width; out->height = gl.height;
     return true;
   }
@@ -558,7 +558,7 @@ bool glyph_picture(const FontSpec& fs, char32_t ch, GlyphPicture* out) {
   out->left = x0; out->top = fs.ascent - y0; out->width = x1 - x0 + 1; out->height = y1 - y0 + 1;
   for (int32_t py = y0; py <= y1; ++py)
     for (int32_t px = x0; px <= x1; ++px)
-      if (!out->coverage.push_back(builtin_pixel(ch, fs, px, py) ? 255 : 0)) return false;
+      if (!out->coverage.push_back(builtin_pixel(ch, fs, px, py) ? 255 : 0)) [[unlikely]] return false;
   return true;
 }
 

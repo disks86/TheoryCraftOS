@@ -78,7 +78,7 @@ bool is_big(ArrayKind kind) { return kind == ArrayKind::BigInt64 || kind == Arra
 bool bigint_bits(Vm& vm, const Value& v, uint64_t* bits) {
   bool negative;
   StringView digits;
-  if (!vm.bigint_parts(v, &negative, &digits)) {
+  if (!vm.bigint_parts(v, &negative, &digits)) [[unlikely]] {
     String message(vm.allocator());
     message.append("Cannot convert a value to a BigInt");
     return vm.throw_error(ErrorKind::TypeError, message.view());
@@ -252,7 +252,7 @@ HostClass::Set typed_hook_set(Vm& vm, JsObject* o, JsString* key, const Value& v
     for (uint64_t n = 0; n < k.size() && numeric; ++n) numeric = (k[n] >= '0' && k[n] <= '9') || (n == 0 && k[n] == '-') || (n > 0 && k[n] == '.');
     return numeric && k.size() > (k[0] == '-' ? 1u : 0u) ? HostClass::Set::Handled : HostClass::Set::NotHandled;
   }
-  if (!typed_array_put(vm, o, i, value)) return HostClass::Set::Threw;
+  if (!typed_array_put(vm, o, i, value)) [[unlikely]] return HostClass::Set::Threw;
   return HostClass::Set::Handled;
 }
 
@@ -319,9 +319,9 @@ bool construct(Vm& vm, ArrayKind kind, const Value* args, uint32_t argc, Value* 
     double offset = 0, count = -1;
     if (argc > 1 && !args[1].is_undefined() && !vm.to_number(args[1], &offset)) return false;
     if (argc > 2 && !args[2].is_undefined() && !vm.to_number(args[2], &count)) return false;
-    if (!(offset >= 0) || offset > static_cast<double>(total)) return vm.throw_error(ErrorKind::RangeError, "Start offset is outside the bounds of the buffer");
+    if (!(offset >= 0) || offset > static_cast<double>(total)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Start offset is outside the bounds of the buffer");
     const uint64_t off = static_cast<uint64_t>(offset);
-    if (off % size != 0) {
+    if (off % size != 0) [[unlikely]] {
       String m(vm.allocator());
       m.append("start offset of ");
       m.append(kNames[static_cast<uint32_t>(kind)]);
@@ -335,7 +335,7 @@ bool construct(Vm& vm, ArrayKind kind, const Value* args, uint32_t argc, Value* 
       return true;
     }
     if (count < 0) {
-      if ((total - off) % size != 0) {
+      if ((total - off) % size != 0) [[unlikely]] {
         String m(vm.allocator());
         m.append("byte length of ");
         m.append(kNames[static_cast<uint32_t>(kind)]);
@@ -346,7 +346,7 @@ bool construct(Vm& vm, ArrayKind kind, const Value* args, uint32_t argc, Value* 
       length = (total - off) / size;
     } else {
       length = static_cast<uint64_t>(count);
-      if (off + length * size > total) return vm.throw_error(ErrorKind::RangeError, "Invalid typed array length");
+      if (off + length * size > total) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Invalid typed array length");
     }
     *result = Value::make_object(new_view(vm, kind, buffer, static_cast<uint32_t>(off), static_cast<uint32_t>(length)));
     return true;
@@ -372,7 +372,7 @@ bool construct(Vm& vm, ArrayKind kind, const Value* args, uint32_t argc, Value* 
     } else {
       n = live_length(source);
     }
-    if (n * size > static_cast<double>(kMaxBytes)) return vm.throw_error(ErrorKind::RangeError, "Invalid typed array length");
+    if (n * size > static_cast<double>(kMaxBytes)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Invalid typed array length");
     JsObject* buffer = new_buffer_object(vm, new_zeroed_cell(vm, static_cast<uint64_t>(n) * size));
     JsObject* view = new_view(vm, kind, buffer, 0, static_cast<uint32_t>(n));
     *result = Value::make_object(view);
@@ -390,7 +390,7 @@ bool construct(Vm& vm, ArrayKind kind, const Value* args, uint32_t argc, Value* 
   double n = 0;
   if (!first.is_undefined() && !vm.to_number(first, &n)) return false;
   if (n != n) n = 0;
-  if (!(n >= 0) || n * size > static_cast<double>(kMaxBytes)) return vm.throw_error(ErrorKind::RangeError, "Invalid typed array length");
+  if (!(n >= 0) || n * size > static_cast<double>(kMaxBytes)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Invalid typed array length");
   JsObject* buffer = new_buffer_object(vm, new_zeroed_cell(vm, static_cast<uint64_t>(n) * size));
   *result = Value::make_object(new_view(vm, kind, buffer, 0, static_cast<uint32_t>(n)));
   return true;
@@ -433,7 +433,7 @@ NATIVE(array_buffer_constructor) {
   double n = 0;
   if (argc > 0 && !args[0].is_undefined() && !vm.to_number(args[0], &n)) return false;
   if (n != n) n = 0;
-  if (!(n >= 0) || n > static_cast<double>(kMaxBytes)) return vm.throw_error(ErrorKind::RangeError, "Array buffer allocation failed");
+  if (!(n >= 0) || n > static_cast<double>(kMaxBytes)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Array buffer allocation failed");
   bool resizable = false;
   double max = 0;
   if (argc > 1 && args[1].is_object()) {   // new ArrayBuffer(length, { maxByteLength })
@@ -442,8 +442,8 @@ NATIVE(array_buffer_constructor) {
     if (!m.is_undefined()) {
       if (!vm.to_number(m, &max)) return false;
       if (max != max) max = 0;
-      if (!(max >= 0) || max > static_cast<double>(kMaxBytes)) return vm.throw_error(ErrorKind::RangeError, "Invalid array buffer max length");
-      if (n > max) return vm.throw_error(ErrorKind::RangeError, "Invalid array buffer max length");
+      if (!(max >= 0) || max > static_cast<double>(kMaxBytes)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Invalid array buffer max length");
+      if (n > max) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Invalid array buffer max length");
       resizable = true;
     }
   }
@@ -456,13 +456,13 @@ NATIVE(array_buffer_constructor) {
 }
 
 NATIVE(array_buffer_resize) {
-  if (!is_buffer(self) || !buffer_resizable(self.as_object())) return vm.throw_error(ErrorKind::TypeError, "Method ArrayBuffer.prototype.resize called on incompatible receiver #<ArrayBuffer>");
+  if (!is_buffer(self) || !buffer_resizable(self.as_object())) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Method ArrayBuffer.prototype.resize called on incompatible receiver #<ArrayBuffer>");
   JsObject* b = self.as_object();
-  if (buffer_detached(b)) return vm.throw_error(ErrorKind::TypeError, "Cannot perform ArrayBuffer.prototype.resize on a detached ArrayBuffer");
+  if (buffer_detached(b)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Cannot perform ArrayBuffer.prototype.resize on a detached ArrayBuffer");
   double n = 0;
   if (argc > 0 && !vm.to_number(args[0], &n)) return false;
   if (n != n) n = 0;
-  if (!(n >= 0) || n > static_cast<double>(buffer_max(b))) return vm.throw_error(ErrorKind::RangeError, "ArrayBuffer.prototype.resize: Invalid length parameter");
+  if (!(n >= 0) || n > static_cast<double>(buffer_max(b))) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "ArrayBuffer.prototype.resize: Invalid length parameter");
   JsString* cell = cell_of(b);
   const uint32_t from = cell->length, to = static_cast<uint32_t>(n);
   if (to < from) {   // (what is cut off is gone: growing again gives zeros)
@@ -476,19 +476,19 @@ NATIVE(array_buffer_resize) {
 
 // buffer.transfer(newLength) and transferToFixedLength(newLength): the bytes move to a new buffer and this one is detached.
 bool transfer_buffer(Vm& vm, const Value& self, const Value* args, uint32_t argc, Value* result, bool fixed) {
-  if (!is_buffer(self)) return vm.throw_error(ErrorKind::TypeError, "Method ArrayBuffer.prototype.transfer called on incompatible receiver");
+  if (!is_buffer(self)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Method ArrayBuffer.prototype.transfer called on incompatible receiver");
   JsObject* b = self.as_object();
-  if (b->length == 1) return vm.throw_error(ErrorKind::TypeError, "Cannot perform ArrayBuffer.prototype.transfer on a WebAssembly.Memory buffer");
-  if (buffer_detached(b)) return vm.throw_error(ErrorKind::TypeError, "Cannot perform ArrayBuffer.prototype.transfer on a detached ArrayBuffer");
+  if (b->length == 1) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Cannot perform ArrayBuffer.prototype.transfer on a WebAssembly.Memory buffer");
+  if (buffer_detached(b)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Cannot perform ArrayBuffer.prototype.transfer on a detached ArrayBuffer");
   JsString* cell = cell_of(b);
   double n = cell->length;
   if (argc > 0 && !args[0].is_undefined()) {
     if (!vm.to_number(args[0], &n)) return false;
     if (n != n) n = 0;
-    if (!(n >= 0) || n > static_cast<double>(kMaxBytes)) return vm.throw_error(ErrorKind::RangeError, "Invalid array buffer length");
+    if (!(n >= 0) || n > static_cast<double>(kMaxBytes)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Invalid array buffer length");
   }
   const bool keep_resizable = buffer_resizable(b) && !fixed;
-  if (keep_resizable && n > static_cast<double>(buffer_max(b))) return vm.throw_error(ErrorKind::RangeError, "Invalid array buffer length");
+  if (keep_resizable && n > static_cast<double>(buffer_max(b))) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Invalid array buffer length");
   const uint64_t length = static_cast<uint64_t>(n);
   JsObject* fresh = keep_resizable ? new_resizable_buffer(vm, length, buffer_max(b)) : new_buffer_object(vm, new_zeroed_cell(vm, length));
   const uint64_t copy = length < cell->length ? length : cell->length;
@@ -517,7 +517,7 @@ NATIVE(array_buffer_is_view) {
 
 // buffer.slice(begin, end)
 NATIVE(array_buffer_slice) {
-  if (!is_buffer(self)) return vm.throw_error(ErrorKind::TypeError, "Method ArrayBuffer.prototype.slice called on incompatible receiver");
+  if (!is_buffer(self)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Method ArrayBuffer.prototype.slice called on incompatible receiver");
   JsString* cell = cell_of(self.as_object());
   double from = 0, to = cell->length;
   if (argc > 0 && !args[0].is_undefined() && !vm.to_number(args[0], &from)) return false;
@@ -537,7 +537,7 @@ NATIVE(array_buffer_slice) {
 // --- TypedArray.prototype: what needs the bytes -----------------------------------------------------------------------------
 
 bool typed_self(Vm& vm, const Value& self, JsObject** out) {
-  if (!is_typed_array(self)) return vm.throw_error(ErrorKind::TypeError, "this is not a typed array.");
+  if (!is_typed_array(self)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "this is not a typed array.");
   *out = self.as_object();
   return true;
 }
@@ -551,7 +551,7 @@ NATIVE(typed_set) {
   const Value source = arg_at(args, argc, 0);
   double offset = 0;
   if (argc > 1 && !args[1].is_undefined() && !vm.to_number(args[1], &offset)) return false;
-  if (!(offset >= 0)) return vm.throw_error(ErrorKind::RangeError, "offset is out of bounds");
+  if (!(offset >= 0)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "offset is out of bounds");
   double n = 0;
   if (is_typed_array(source)) {
     n = live_length(source.as_object());
@@ -560,7 +560,7 @@ NATIVE(typed_set) {
     if (!vm.get(source, vm.length_name(), &len) || !vm.to_number(len, &n)) return false;
     if (!(n >= 0)) n = 0;
   }
-  if (offset + n > live_length(o)) return vm.throw_error(ErrorKind::RangeError, "offset is out of bounds");
+  if (offset + n > live_length(o)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "offset is out of bounds");
   const uint32_t start = static_cast<uint32_t>(offset), count = static_cast<uint32_t>(n);
   if (is_typed_array(source)) {   // (the source may overlap: it is read first)
     List<Value> values(vm.allocator());
@@ -651,7 +651,7 @@ struct ViewParts {
 bool view_parts(Vm& vm, const Value& self, ViewParts* parts) {
   Value flag, buffer, offset, length;
   if (!self.is_object() || !vm.get_plain(self.as_object(), vm.intern("__dataview"), &flag) || !vm.get_plain(self.as_object(), vm.intern("buffer"), &buffer) ||
-      !vm.get_plain(self.as_object(), vm.intern("byteOffset"), &offset) || !vm.get_plain(self.as_object(), vm.intern("byteLength"), &length) || !is_buffer(buffer))
+      !vm.get_plain(self.as_object(), vm.intern("byteOffset"), &offset) || !vm.get_plain(self.as_object(), vm.intern("byteLength"), &length) || !is_buffer(buffer)) [[unlikely]]
     return vm.throw_error(ErrorKind::TypeError, "Receiver is not a DataView");
   parts->cell = cell_of(buffer.as_object());
   parts->offset = static_cast<uint64_t>(offset.u.number);
@@ -662,14 +662,14 @@ bool view_parts(Vm& vm, const Value& self, ViewParts* parts) {
 NATIVE(data_view_constructor) {
   (void)self;
   const Value buffer = arg_at(args, argc, 0);
-  if (!is_buffer(buffer)) return vm.throw_error(ErrorKind::TypeError, "First argument to DataView constructor must be an ArrayBuffer");
+  if (!is_buffer(buffer)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "First argument to DataView constructor must be an ArrayBuffer");
   const uint64_t total = cell_of(buffer.as_object())->length;
   double offset = 0, length = -1;
   if (argc > 1 && !args[1].is_undefined() && !vm.to_number(args[1], &offset)) return false;
   if (argc > 2 && !args[2].is_undefined() && !vm.to_number(args[2], &length)) return false;
-  if (!(offset >= 0) || offset > static_cast<double>(total)) return vm.throw_error(ErrorKind::RangeError, "Start offset is outside the bounds of the buffer");
+  if (!(offset >= 0) || offset > static_cast<double>(total)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Start offset is outside the bounds of the buffer");
   if (length < 0) length = static_cast<double>(total) - offset;
-  if (offset + length > static_cast<double>(total)) return vm.throw_error(ErrorKind::RangeError, "Invalid DataView length");
+  if (offset + length > static_cast<double>(total)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Invalid DataView length");
   Value proto;
   vm.get_named(Value::make_object(vm.global()), "__data_view_proto", &proto);
   JsObject* v = vm.new_object(proto.is_object() ? proto.as_object() : nullptr);
@@ -688,7 +688,7 @@ bool data_view_access(Vm& vm, const Value& self, const Value* args, uint32_t arg
   if (!vm.to_number(arg_at(args, argc, 0), &at)) return false;
   if (at != at) at = 0;
   const uint32_t size = size_of(kind);
-  if (!(at >= 0) || at + size > static_cast<double>(parts.length)) return vm.throw_error(ErrorKind::RangeError, "Offset is outside the bounds of the DataView");
+  if (!(at >= 0) || at + size > static_cast<double>(parts.length)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Offset is outside the bounds of the DataView");
   uint8_t* p = data_of(parts.cell) + parts.offset + static_cast<uint64_t>(at);
   if (writing) {
     if (!store_value(vm, kind, p, arg_at(args, argc, 1), Vm::to_boolean(arg_at(args, argc, 2)))) return false;

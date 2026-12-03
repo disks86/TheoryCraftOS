@@ -516,7 +516,7 @@ bool AppManager::ask_remove() {
 bool AppManager::ask_ignore_checksum(Job job, StringView id, StringView name) {
   UiGuard lock(this);
   if (!manager() || ask_.showing()) return false;
-  if (!remove_name_.assign(id)) return false;
+  if (!remove_name_.assign(id)) [[unlikely]] return false;
   remove_platform_ = AppPlatform::Windows;
   question_ = Question::IgnoreChecksum;
   asked_job_ = job;

@@ -38,7 +38,7 @@ constexpr uint16_t kFirstContinuedFolder = 0xFFFD;      // the folder numbers of
 // Reads `count` bytes at `offset` of the source into `out` (replacing what it holds). False if the source does not have them.
 bool read_at(IZipSource& source, uint64_t offset, uint64_t count, ByteBuffer* out) {
   out->clear();
-  if (offset > source.size() || count > source.size() - offset) return false;
+  if (offset > source.size() || count > source.size() - offset) [[unlikely]] return false;
   return out->put_zeros(count) && source.read(offset, out->writable_view());
 }
 
@@ -75,7 +75,7 @@ class FolderStream {
       const uint64_t in_block = offset - block_start_;
       const uint64_t left = current_.size() - in_block;
       const uint64_t count = size < left ? size : left;
-      if (!sink.write(current_.subview(in_block, count))) return false;
+      if (!sink.write(current_.subview(in_block, count))) [[unlikely]] return false;
       offset += count;
       size -= count;
     }
@@ -174,7 +174,7 @@ bool CabinetReader::open() {
   data_reserve_ = 0;
 
   ByteBuffer block(allocator_);
-  if (!read_at(source_, 0, kHeaderSize, &block)) return false;
+  if (!read_at(source_, 0, kHeaderSize, &block)) [[unlikely]] return false;
   ByteReader header(block.view());
   if (header.le32() != kSignature) return false;
   header.skip(4 + 4 + 4);      // reserved, the cabinet's size (a signed cabinet is longer than it says), reserved
@@ -182,24 +182,24 @@ bool CabinetReader::open() {
   header.skip(4 + 2);          // reserved, the format's version
   const uint64_t folder_count = header.le16(), file_count = header.le16();
   const uint16_t flags = header.le16();
-  if (!header.ok()) return false;
+  if (!header.ok()) [[unlikely]] return false;
   if ((flags & (kFlagPrevious | kFlagNext)) != 0) return false;      // one of a set of cabinets
   if (file_count > kMaxEntries || (file_count != 0 && folder_count == 0)) return false;
 
   // The sizes of the areas the cabinet's maker reserved (a signature lives in the header's), then the header's area itself.
   uint64_t folders_offset = kHeaderSize, folder_reserve = 0;
   if ((flags & kFlagReserve) != 0) {
-    if (!read_at(source_, kHeaderSize, kReserveSizes, &block)) return false;
+    if (!read_at(source_, kHeaderSize, kReserveSizes, &block)) [[unlikely]] return false;
     ByteReader reserve(block.view());
     const uint64_t header_reserve = reserve.le16();
     folder_reserve = reserve.u8();
     data_reserve_ = reserve.u8();
-    if (!reserve.ok()) return false;
+    if (!reserve.ok()) [[unlikely]] return false;
     folders_offset = kHeaderSize + kReserveSizes + header_reserve;
   }
 
   const uint64_t folder_size = kFolderSize + folder_reserve;
-  if (!read_at(source_, folders_offset, folder_count * folder_size, &block) || !folders_.reserve(folder_count)) return false;
+  if (!read_at(source_, folders_offset, folder_count * folder_size, &block) || !folders_.reserve(folder_count)) [[unlikely]] return false;
   ByteReader folders(block.view());
   for (uint64_t i = 0; i < folder_count; ++i) {
     Folder folder;
@@ -207,18 +207,18 @@ bool CabinetReader::open() {
     folder.blocks = folders.le16();
     const uint16_t compression = folders.le16();
     folders.skip(folder_reserve);
-    if (!folders.ok()) return false;
+    if (!folders.ok()) [[unlikely]] return false;
     folder.method = compression & 0x000F;
     folder.window_bits = (compression >> 8) & 0x1F;
     if (folder.method != kStored && folder.method != kMszip && folder.method != kLzx) return false;
     if (folder.method == kLzx && (folder.window_bits < LzxDecoder::kMinWindowBits || folder.window_bits > LzxDecoder::kMaxWindowBits)) return false;
-    if (folder.data_offset > source_.size() || !folders_.push_back(folder)) return false;
+    if (folder.data_offset > source_.size() || !folders_.push_back(folder)) [[unlikely]] return false;
   }
 
   // The files: a fixed part and a name that ends in a zero byte, one after another.
-  if (files_offset > source_.size()) return false;
+  if (files_offset > source_.size()) [[unlikely]] return false;
   const uint64_t available = source_.size() - files_offset, most = file_count * (kFileSize + kMaxName + 1);
-  if (!read_at(source_, files_offset, available < most ? available : most, &block) || !entries_.reserve(file_count)) return false;
+  if (!read_at(source_, files_offset, available < most ? available : most, &block) || !entries_.reserve(file_count)) [[unlikely]] return false;
   ByteReader files(block.view());
   for (uint64_t i = 0; i < file_count; ++i) {
     CabinetEntry entry(allocator_);
@@ -228,7 +228,7 @@ bool CabinetReader::open() {
     entry.date = files.le16();
     entry.time = files.le16();
     entry.attributes = files.le16();
-    if (!files.ok()) return false;
+    if (!files.ok()) [[unlikely]] return false;
     uint64_t length = 0;
     uint8_t byte = 0;
     while (files.peek_u8(length, &byte) && byte != 0 && length <= kMaxName) ++length;
@@ -237,7 +237,7 @@ bool CabinetReader::open() {
     files.skip(1);
     if (entry.folder >= kFirstContinuedFolder || entry.folder >= folder_count) return false;
     ++folders_[entry.folder].count;
-    if (!entry.name.assign(StringView(name)) || !entries_.push_back(util::move(entry))) return false;
+    if (!entry.name.assign(StringView(name)) || !entries_.push_back(util::move(entry))) [[unlikely]] return false;
   }
 
   // The files of each folder, in the order the cabinet lists them - which has to be the order they lie in, without overlap: they are decoded in one pass.
@@ -247,9 +247,9 @@ bool CabinetReader::open() {
     first += folder.count;
     folder.count = 0;
   }
-  if (!order_.reserve(file_count)) return false;
+  if (!order_.reserve(file_count)) [[unlikely]] return false;
   for (uint64_t i = 0; i < file_count; ++i)
-    if (!order_.push_back(0)) return false;
+    if (!order_.push_back(0)) [[unlikely]] return false;
   for (uint32_t i = 0; i < file_count; ++i) {
     Folder& folder = folders_[entries_[i].folder];
     order_[folder.first + folder.count++] = i;
@@ -285,7 +285,7 @@ bool CabinetReader::open() {
     const uint64_t limit = uint64_t{folder.blocks} * kBlockSize;
     for (const uint32_t index : files) {
       const CabinetEntry& entry = entries_[index];
-      if (entry.folder_offset > limit || entry.size > limit - entry.folder_offset) return false;
+      if (entry.folder_offset > limit || entry.size > limit - entry.folder_offset) [[unlikely]] return false;
       const bool same = entry.folder_offset == start && entry.folder_offset + entry.size == end && index != files[0];
       if (entry.folder_offset < end && !same) return false;
       start = entry.folder_offset;

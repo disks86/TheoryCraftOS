@@ -64,14 +64,14 @@ class DwarfsFileSystem::File final : public IFile {
 
   // Where each chunk starts in the file (and the size at the end), for finding the chunk of an offset.
   Status load() {
-    if (!starts_.reserve(uint64_t(last_ - first_) + 1) || !starts_.push_back(0)) return Status::OutOfMemory;
+    if (!starts_.reserve(uint64_t(last_ - first_) + 1) || !starts_.push_back(0)) [[unlikely]] return Status::OutOfMemory;
     uint64_t total = 0;
     for (uint32_t c = first_; c < last_; ++c) {
       uint64_t length = 0;
-      if (const Status s = fs_.chunk_length(fs_.meta_.chunks[c], &length); s != Status::Ok) return s;
-      if (length > ~uint64_t{0} - total) return Status::Corrupt;
+      if (const Status s = fs_.chunk_length(fs_.meta_.chunks[c], &length); s != Status::Ok) [[unlikely]] return s;
+      if (length > ~uint64_t{0} - total) [[unlikely]] return Status::Corrupt;
       total += length;
-      if (!starts_.push_back(total)) return Status::OutOfMemory;
+      if (!starts_.push_back(total)) [[unlikely]] return Status::OutOfMemory;
     }
     return Status::Ok;
   }
@@ -99,7 +99,7 @@ class DwarfsFileSystem::File final : public IFile {
       const ByteView part = buffer.subview(done, n);
       if (fs_.is_hole(chunk)) {
         part.fill(0);
-      } else if (const Status s = fs_.read_block(chunk.block, uint64_t(chunk.offset) + within, part); s != Status::Ok) {
+      } else if (const Status s = fs_.read_block(chunk.block, uint64_t(chunk.offset) + within, part); s != Status::Ok) [[unlikely]] {
         return s;
       }
       done += n;
@@ -144,7 +144,7 @@ DwarfsFileSystem::DwarfsFileSystem(allocators::IAllocator& allocator, UniquePoin
     : allocator_(allocator), source_(util::move(source)), offset_(offset), meta_(allocator), blocks_(allocator), cache_(allocator) {}
 
 bool DwarfsFileSystem::looks_like_dwarfs(ConstByteView head) {
-  if (head.size() < 8) return false;
+  if (head.size() < 8) [[unlikely]] return false;
   const char magic[6] = {'D', 'W', 'A', 'R', 'F', 'S'};
   for (int i = 0; i < 6; ++i)
     if (head[i] != uint8_t(magic[i])) return false;
@@ -152,31 +152,31 @@ bool DwarfsFileSystem::looks_like_dwarfs(ConstByteView head) {
 }
 
 Status DwarfsFileSystem::mount(allocators::IAllocator& allocator, UniquePointer<IFile> source, uint64_t offset, UniquePointer<DwarfsFileSystem>* result) {
-  if (!source) return Status::InvalidArgument;
+  if (!source) [[unlikely]] return Status::InvalidArgument;
   UniquePointer<DwarfsFileSystem> fs = UniquePointer<DwarfsFileSystem>::make(allocator, allocator, util::move(source), offset);
-  if (!fs) return Status::OutOfMemory;
-  if (const Status s = fs->load(); s != Status::Ok) return s;
+  if (!fs) [[unlikely]] return Status::OutOfMemory;
+  if (const Status s = fs->load(); s != Status::Ok) [[unlikely]] return s;
   *result = util::move(fs);
   return Status::Ok;
 }
 
 Status DwarfsFileSystem::read_raw(uint64_t position, ByteView out) const {
-  if (position > image_size_ || out.size() > image_size_ - position) return Status::Corrupt;
+  if (position > image_size_ || out.size() > image_size_ - position) [[unlikely]] return Status::Corrupt;
   uint64_t done = 0;
   while (done < out.size()) {
     uint64_t got = 0;
     const Status s = source_->read(offset_ + position + done, out.subview(done), &got);
-    if (s != Status::Ok) return s;
-    if (got == 0) return Status::IoError;
+    if (s != Status::Ok) [[unlikely]] return s;
+    if (got == 0) [[unlikely]] return Status::IoError;
     done += got;
   }
   return Status::Ok;
 }
 
 Status DwarfsFileSystem::read_header(uint64_t position, Section* section) const {
-  if (position > image_size_ || image_size_ - position < kHeaderSize) return Status::Corrupt;
+  if (position > image_size_ || image_size_ - position < kHeaderSize) [[unlikely]] return Status::Corrupt;
   uint8_t raw[kHeaderSize];
-  if (const Status s = read_raw(position, ByteView(raw)); s != Status::Ok) return s;
+  if (const Status s = read_raw(position, ByteView(raw)); s != Status::Ok) [[unlikely]] return s;
   const ConstByteView h(raw);
   if (!looks_like_dwarfs(h)) {
     // A format this reader does not know: older (2.0 and 2.1 had another section header) or newer.
@@ -188,7 +188,7 @@ Status DwarfsFileSystem::read_header(uint64_t position, Section* section) const 
   section->type = static_cast<uint16_t>(le_at(h, 0x34, 2));
   section->compression = static_cast<uint16_t>(le_at(h, 0x36, 2));
   section->length = le_at(h, 0x38, 8);
-  if (section->length > image_size_ - position - kHeaderSize) return Status::Corrupt;
+  if (section->length > image_size_ - position - kHeaderSize) [[unlikely]] return Status::Corrupt;
   return Status::Ok;
 }
 
@@ -197,25 +197,25 @@ Status DwarfsFileSystem::section_data(const Section& section, uint64_t max_outpu
   // The checked part: the last 16 bytes of the header and the data.
   const uint64_t checked = kHeaderSize - kCheckedFrom + section.length;
   ByteBuffer raw(allocator_);
-  if (!raw.put_zeros(checked)) return Status::OutOfMemory;
-  if (const Status s = read_raw(section.position + kCheckedFrom, raw.writable_view()); s != Status::Ok) return s;
-  if (media::xxh3_64(raw.view()) != section.checksum) return Status::Corrupt;
+  if (!raw.put_zeros(checked)) [[unlikely]] return Status::OutOfMemory;
+  if (const Status s = read_raw(section.position + kCheckedFrom, raw.writable_view()); s != Status::Ok) [[unlikely]] return s;
+  if (media::xxh3_64(raw.view()) != section.checksum) [[unlikely]] return Status::Corrupt;
   const ConstByteView in = raw.view().subview(kHeaderSize - kCheckedFrom);
   bool ok = false;
   switch (section.compression) {
     case kNone:
-      if (in.size() > max_output) return Status::Corrupt;
+      if (in.size() > max_output) [[unlikely]] return Status::Corrupt;
       ok = out->append(in);
-      if (!ok) return Status::OutOfMemory;
+      if (!ok) [[unlikely]] return Status::OutOfMemory;
       break;
     case kLzma: ok = media::xz_decompress(in, out, max_output); break;
     case kZstd: ok = media::zstd_decompress(in, out, max_output); break;
     case kLz4:
     case kLz4Hc: {
       // The decompressed size (32 bits) and a raw LZ4 block.
-      if (in.size() < 4) return Status::Corrupt;
+      if (in.size() < 4) [[unlikely]] return Status::Corrupt;
       const uint64_t size = le_at(in, 0, 4);
-      if (size > max_output) return Status::Corrupt;
+      if (size > max_output) [[unlikely]] return Status::Corrupt;
       ok = media::lz4_block_decompress(in.subview(4), out, size) && out->size() == size;
       break;
     }
@@ -226,7 +226,7 @@ Status DwarfsFileSystem::section_data(const Section& section, uint64_t max_outpu
 
 Status DwarfsFileSystem::load() {
   const uint64_t file_size = source_->size();
-  if (offset_ > file_size) return Status::Corrupt;
+  if (offset_ > file_size) [[unlikely]] return Status::Corrupt;
   image_size_ = file_size - offset_;
 
   // The sections, one after the other to the end of the file.
@@ -234,26 +234,26 @@ Status DwarfsFileSystem::load() {
   bool have_schema = false, have_metadata = false;
   for (uint64_t position = 0; position < image_size_;) {
     Section section;
-    if (const Status s = read_header(position, &section); s != Status::Ok) return s;
+    if (const Status s = read_header(position, &section); s != Status::Ok) [[unlikely]] return s;
     if (section.type == kBlock) {
-      if (blocks_.count() >= 0xFFFFFFFFu) return Status::Corrupt;
-      if (!blocks_.push_back(section)) return Status::OutOfMemory;
+      if (blocks_.count() >= 0xFFFFFFFFu) [[unlikely]] return Status::Corrupt;
+      if (!blocks_.push_back(section)) [[unlikely]] return Status::OutOfMemory;
     } else if (section.type == kSchema || section.type == kMetadata) {
       bool& have = section.type == kSchema ? have_schema : have_metadata;
-      if (have) return Status::Corrupt;
+      if (have) [[unlikely]] return Status::Corrupt;
       have = true;
       (section.type == kSchema ? schema : metadata) = section;
     }
     position += kHeaderSize + section.length;
   }
-  if (!have_schema || !have_metadata) return Status::Corrupt;
+  if (!have_schema || !have_metadata) [[unlikely]] return Status::Corrupt;
 
   {
     ByteBuffer schema_bytes(allocator_), metadata_bytes(allocator_);
-    if (const Status s = section_data(schema, kMaxSchema, &schema_bytes); s != Status::Ok) return s;
-    if (const Status s = section_data(metadata, kMaxMetadata, &metadata_bytes); s != Status::Ok) return s;
+    if (const Status s = section_data(schema, kMaxSchema, &schema_bytes); s != Status::Ok) [[unlikely]] return s;
+    if (const Status s = section_data(metadata, kMaxMetadata, &metadata_bytes); s != Status::Ok) [[unlikely]] return s;
     if (const Status s = decode_metadata(allocator_, schema_bytes.view(), metadata_bytes.view(), static_cast<uint32_t>(blocks_.count()), &meta_);
-        s != Status::Ok)
+        s != Status::Ok) [[unlikely]]
       return s;
   }
 
@@ -262,7 +262,7 @@ Status DwarfsFileSystem::load() {
   if (entries > kMaxCacheEntries) entries = kMaxCacheEntries;
   for (uint64_t i = 0; i < entries; ++i) {
     UniquePointer<CacheEntry> entry = UniquePointer<CacheEntry>::make(allocator_, allocator_);
-    if (!entry || !cache_.push_back(util::move(entry))) return Status::OutOfMemory;
+    if (!entry || !cache_.push_back(util::move(entry))) [[unlikely]] return Status::OutOfMemory;
   }
   return Status::Ok;
 }
@@ -277,23 +277,23 @@ FileSystemInfo DwarfsFileSystem::info() const {
 }
 
 Status DwarfsFileSystem::read_block(uint32_t block, uint64_t offset, ByteView out) const {
-  if (block >= blocks_.count()) return Status::Corrupt;
+  if (block >= blocks_.count()) [[unlikely]] return Status::Corrupt;
   {
     kernel::ScopedMutex lock(cache_mutex_);
     for (UniquePointer<CacheEntry>& entry : cache_.view()) {
       if (entry->block != block) continue;
       const ConstByteView data = entry->data.view();
-      if (offset > data.size() || out.size() > data.size() - offset) return Status::Corrupt;
+      if (offset > data.size() || out.size() > data.size() - offset) [[unlikely]] return Status::Corrupt;
       entry->stamp = ++clock_;
       out.copy_from(data.subview(offset, out.size()));
       return Status::Ok;
     }
   }
   UniquePointer<CacheEntry> fresh = UniquePointer<CacheEntry>::make(allocator_, allocator_);
-  if (!fresh) return Status::OutOfMemory;
-  if (const Status s = section_data(blocks_[block], meta_.block_size, &fresh->data); s != Status::Ok) return s;
+  if (!fresh) [[unlikely]] return Status::OutOfMemory;
+  if (const Status s = section_data(blocks_[block], meta_.block_size, &fresh->data); s != Status::Ok) [[unlikely]] return s;
   const ConstByteView data = fresh->data.view();
-  if (offset > data.size() || out.size() > data.size() - offset) return Status::Corrupt;
+  if (offset > data.size() || out.size() > data.size() - offset) [[unlikely]] return Status::Corrupt;
   out.copy_from(data.subview(offset, out.size()));
   fresh->block = block;
 
@@ -323,11 +323,11 @@ DwarfsFileSystem::Kind DwarfsFileSystem::kind(uint32_t inode) const {
 }
 
 Status DwarfsFileSystem::file_chunks(uint32_t inode, uint32_t* first, uint32_t* last) const {
-  if (kind(inode) != Kind::File) return Status::InvalidArgument;
+  if (kind(inode) != Kind::File) [[unlikely]] return Status::InvalidArgument;
   const uint64_t k = uint64_t(inode) - meta_.directory_count - meta_.link_count;
   uint64_t index = k;
   if (k >= meta_.unique_files) index = uint64_t(meta_.shared_files[k - meta_.unique_files]) + meta_.unique_files;
-  if (index + 1 >= meta_.chunk_table.count()) return Status::Corrupt;
+  if (index + 1 >= meta_.chunk_table.count()) [[unlikely]] return Status::Corrupt;
   *first = meta_.chunk_table[index];
   *last = meta_.chunk_table[index + 1];
   return Status::Ok;
@@ -340,7 +340,7 @@ Status DwarfsFileSystem::chunk_length(const Chunk& chunk, uint64_t* length) cons
   }
   // A hole: size * block size + offset, or (offset = block size - 1) an index into the large holes.
   if (chunk.offset == meta_.block_size - 1) {
-    if (chunk.size >= meta_.large_holes.count()) return Status::Corrupt;
+    if (chunk.size >= meta_.large_holes.count()) [[unlikely]] return Status::Corrupt;
     *length = meta_.large_holes[chunk.size];
   } else {
     *length = uint64_t(chunk.size) * meta_.block_size + chunk.offset;
@@ -350,12 +350,12 @@ Status DwarfsFileSystem::chunk_length(const Chunk& chunk, uint64_t* length) cons
 
 Status DwarfsFileSystem::file_size(uint32_t inode, uint64_t* size) const {
   uint32_t first, last;
-  if (const Status s = file_chunks(inode, &first, &last); s != Status::Ok) return s;
+  if (const Status s = file_chunks(inode, &first, &last); s != Status::Ok) [[unlikely]] return s;
   uint64_t total = 0;
   for (uint32_t c = first; c < last; ++c) {
     uint64_t length = 0;
-    if (const Status s = chunk_length(meta_.chunks[c], &length); s != Status::Ok) return s;
-    if (length > ~uint64_t{0} - total) return Status::Corrupt;
+    if (const Status s = chunk_length(meta_.chunks[c], &length); s != Status::Ok) [[unlikely]] return s;
+    if (length > ~uint64_t{0} - total) [[unlikely]] return Status::Corrupt;
     total += length;
   }
   *size = total;
@@ -363,19 +363,19 @@ Status DwarfsFileSystem::file_size(uint32_t inode, uint64_t* size) const {
 }
 
 Status DwarfsFileSystem::entry_name(uint32_t entry, ByteBuffer* out) const {
-  if (entry == 0 || entry >= meta_.entries.count()) return Status::Corrupt;      // (entry 0 is the root, which has no name)
-  if (!meta_.names.get(meta_.entries[entry].name, out)) return Status::Corrupt;
-  if (out->size() > kMaxNameLength) return Status::Corrupt;
+  if (entry == 0 || entry >= meta_.entries.count()) [[unlikely]] return Status::Corrupt;      // (entry 0 is the root, which has no name)
+  if (!meta_.names.get(meta_.entries[entry].name, out)) [[unlikely]] return Status::Corrupt;
+  if (out->size() > kMaxNameLength) [[unlikely]] return Status::Corrupt;
   // A name is one path component: no '/' or NUL in it, and not "." or ".." (which would lead a walk back up the tree).
   const StringView name = as_text(out->view());
-  if (name.equals(".") || name.equals("..")) return Status::Corrupt;
+  if (name.equals(".") || name.equals("..")) [[unlikely]] return Status::Corrupt;
   for (const char c : name)
-    if (c == '/' || c == '\0') return Status::Corrupt;
+    if (c == '/' || c == '\0') [[unlikely]] return Status::Corrupt;
   return Status::Ok;
 }
 
 Status DwarfsFileSystem::lookup(const Node& directory, StringView name, Node* found) const {
-  if (kind(directory.inode) != Kind::Directory) return Status::NotADirectory;
+  if (kind(directory.inode) != Kind::Directory) [[unlikely]] return Status::NotADirectory;
   // The entries of a directory are sorted by name (as bytes).
   uint64_t low = meta_.directories[directory.inode], high = meta_.directories[uint64_t(directory.inode) + 1];
   ByteBuffer text(allocator_);
@@ -394,17 +394,17 @@ Status DwarfsFileSystem::lookup(const Node& directory, StringView name, Node* fo
 }
 
 Status DwarfsFileSystem::read_target(const Node& link, String* target) const {
-  if (kind(link.inode) != Kind::Link) return Status::InvalidArgument;
+  if (kind(link.inode) != Kind::Link) [[unlikely]] return Status::InvalidArgument;
   const uint32_t index = meta_.symlink_table[link.inode - meta_.directory_count];
   ByteBuffer text(allocator_);
-  if (!meta_.links.get(index, &text)) return Status::Corrupt;
-  if (text.size() == 0 || text.size() > kMaxTarget) return Status::Corrupt;
-  if (!target->assign(as_text(text.view()))) return Status::OutOfMemory;
+  if (!meta_.links.get(index, &text)) [[unlikely]] return Status::Corrupt;
+  if (text.size() == 0 || text.size() > kMaxTarget) [[unlikely]] return Status::Corrupt;
+  if (!target->assign(as_text(text.view()))) [[unlikely]] return Status::OutOfMemory;
   if (meta_.backslash_links) {
     String converted(allocator_);
     for (char c : target->view())
-      if (!converted.push_back(c == '\\' ? '/' : c)) return Status::OutOfMemory;
-    if (!target->assign(converted.view())) return Status::OutOfMemory;
+      if (!converted.push_back(c == '\\' ? '/' : c)) [[unlikely]] return Status::OutOfMemory;
+    if (!target->assign(converted.view())) [[unlikely]] return Status::OutOfMemory;
   }
   return Status::Ok;
 }
@@ -429,7 +429,7 @@ Status DwarfsFileSystem::resolve_exit(StringView path, bool follow_last, String*
 }
 
 Status DwarfsFileSystem::fill_entry(const Node& node, StringView name, StringView parent_path, DirectoryEntry* entry) const {
-  if (name.size() > kMaxNameLength) return Status::Corrupt;
+  if (name.size() > kMaxNameLength) [[unlikely]] return Status::Corrupt;
   *entry = DirectoryEntry();
   entry->name.assign(name);
   entry->read_only = true;
@@ -460,7 +460,7 @@ Status DwarfsFileSystem::fill_entry(const Node& node, StringView name, StringVie
       entry->is_symlink = true;
       entry->type = NodeType::File;
       String path(allocator_);
-      if (!path.assign(parent_path) || !path.push_back('/') || !path.append(name)) return Status::OutOfMemory;
+      if (!path.assign(parent_path) || !path.push_back('/') || !path.append(name)) [[unlikely]] return Status::OutOfMemory;
       Node target;
       if (resolve(path.view(), true, &target) == Status::Ok) {
         const Kind k = kind(target.inode);
@@ -490,14 +490,14 @@ Status DwarfsFileSystem::open_file(StringView path, OpenMode mode, UniquePointer
   const Status s = resolve(path, true, &node);
   if (s != Status::Ok) return s == Status::NotFound && mode != OpenMode::Read && mode != OpenMode::ReadWrite ? Status::ReadOnly : s;
   const Kind k = kind(node.inode);
-  if (k == Kind::Directory) return Status::IsADirectory;
-  if (mode != OpenMode::Read) return Status::ReadOnly;
+  if (k == Kind::Directory) [[unlikely]] return Status::IsADirectory;
+  if (mode != OpenMode::Read) [[unlikely]] return Status::ReadOnly;
   uint32_t first = 0, last = 0;      // (a device, FIFO or socket reads as an empty file)
   if (k == Kind::File) {
     if (const Status c = file_chunks(node.inode, &first, &last); c != Status::Ok) return c;
   }
   UniquePointer<File> opened = UniquePointer<File>::make(allocator_, *this, first, last);
-  if (!opened) return Status::OutOfMemory;
+  if (!opened) [[unlikely]] return Status::OutOfMemory;
   if (const Status l = opened->load(); l != Status::Ok) return l;
   *file = util::move(opened);
   return Status::Ok;
@@ -506,10 +506,10 @@ Status DwarfsFileSystem::open_file(StringView path, OpenMode mode, UniquePointer
 Status DwarfsFileSystem::open_directory(StringView path, UniquePointer<IDirectory>* directory) {
   Node node;
   if (const Status s = resolve(path, true, &node); s != Status::Ok) return s;
-  if (kind(node.inode) != Kind::Directory) return Status::NotADirectory;
+  if (kind(node.inode) != Kind::Directory) [[unlikely]] return Status::NotADirectory;
   UniquePointer<Directory> opened =
       UniquePointer<Directory>::make(allocator_, *this, meta_.directories[node.inode], meta_.directories[uint64_t(node.inode) + 1]);
-  if (!opened || !opened->set_path(path)) return Status::OutOfMemory;
+  if (!opened || !opened->set_path(path)) [[unlikely]] return Status::OutOfMemory;
   *directory = util::move(opened);
   return Status::Ok;
 }
@@ -517,8 +517,8 @@ Status DwarfsFileSystem::open_directory(StringView path, UniquePointer<IDirector
 Status DwarfsFileSystem::read_symbolic_link(StringView path, String* target, bool* target_is_directory) {
   Node node;
   if (const Status s = resolve(path, false, &node); s != Status::Ok) return s;
-  if (kind(node.inode) != Kind::Link) return Status::InvalidArgument;
-  if (const Status s = read_target(node, target); s != Status::Ok) return s;
+  if (kind(node.inode) != Kind::Link) [[unlikely]] return Status::InvalidArgument;
+  if (const Status s = read_target(node, target); s != Status::Ok) [[unlikely]] return s;
   Node pointed;
   *target_is_directory = resolve(path, true, &pointed) == Status::Ok && kind(pointed.inode) == Kind::Directory;
   return Status::Ok;

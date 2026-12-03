@@ -289,7 +289,7 @@ bool HidpHost::read_records(IBluetoothClassicRemote& classic, Device& device) {
   sdp::Element list;
   ConstByteView map;
   if (!sdp::find_in_records(answer.view(), sdp::kAttributeHidDescriptorList, &list) || !sdp::hid_report_descriptor(list, &map) || map.size() > kMaxMap) return false;
-  if (!device.descriptor.append(map)) return false;
+  if (!device.descriptor.append(map)) [[unlikely]] return false;
   if (sdp.search_attributes(classic.acl_handle(), sdp::kServiceClassPnp, answer) == SdpResult::Ok) {
     sdp::Element value;
     uint32_t number = 0;
@@ -353,7 +353,7 @@ bool HidpHost::attach(IBluetoothRemote& remote) {
     if (!d) { slot = &d; break; }
   if (!slot) return false;
   UniquePointer<Device> device = UniquePointer<Device>::make(allocator_, *this, allocator_);
-  if (!device) return false;
+  if (!device) [[unlikely]] return false;
   Device& d = *device;
   d.remote_id = remote.id();
   d.acl = classic->acl_handle();
@@ -367,8 +367,8 @@ bool HidpHost::attach(IBluetoothRemote& remote) {
   d.map = UniquePointer<hid::ReportMap>::make(allocator_);
   d.link = UniquePointer<HidpReportLink>::make(allocator_);
   if (!d.map || !d.link) return false;
-  if (!read_records(*classic, d)) return false;                      // (no HID record: not a HID device, or its record cannot be read)
-  if (!hid::parse_report_map(d.descriptor.view(), d.map.get())) return false;
+  if (!read_records(*classic, d)) [[unlikely]] return false;                      // (no HID record: not a HID device, or its record cannot be read)
+  if (!hid::parse_report_map(d.descriptor.view(), d.map.get())) [[unlikely]] return false;
   for (uint32_t i = 0; i < d.map->report_count; ++i) d.numbered = d.numbered || d.map->reports[i].id != 0;
   d.pad = game_controllers_ && is_bluetooth_gamepad(d.identity, d.descriptor.view());
   if (!d.pad && !plan_input(d)) return false;                                 // (neither a pad nor keys or a pointer: nothing to serve)

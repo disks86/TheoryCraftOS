@@ -30,8 +30,8 @@ constexpr int64_t kDefaultLiveDelayUs = 6000000;
 
 bool type_string(const DashRepresentation& rep, String* out) {
   if (rep.mime_type.empty()) return false;
-  if (!out->assign(rep.mime_type.view())) return false;
-  if (!rep.codecs.empty() && (!out->append("; codecs=\"") || !out->append(rep.codecs.view()) || !out->push_back('"'))) return false;
+  if (!out->assign(rep.mime_type.view())) [[unlikely]] return false;
+  if (!rep.codecs.empty() && (!out->append("; codecs=\"") || !out->append(rep.codecs.view()) || !out->push_back('"'))) [[unlikely]] return false;
   return true;
 }
 
@@ -130,14 +130,14 @@ bool DashClient::start(StringView manifest_url, ConstByteView mpd) {
   manifest_url_.assign(manifest_url);
   manifest_ = UniquePointer<DashManifest>::make(allocator_, allocator_);
   started_ms_ = last_refresh_ms_ = fetcher_->now_ms();
-  if (!manifest_ || !parse_mpd(allocator_, StringView(mpd), manifest_url, manifest_.get())) return fail(4);
+  if (!manifest_ || !parse_mpd(allocator_, StringView(mpd), manifest_url, manifest_.get())) [[unlikely]] return fail(4);
   const DashManifest& m = *manifest_;
   const DashPeriod& first = *m.periods[0];
   uint32_t made = 0;
   static const char* const kKinds[2] = {"video", "audio"};
   for (const char* kind : kKinds) {
     auto stream = UniquePointer<Stream>::make(allocator_, allocator_);
-    if (!stream) return fail(3);
+    if (!stream) [[unlikely]] return fail(3);
     stream->kind.assign(kind);
     const DashAdaptationSet* set = set_of(first, *stream);
     if (!set) continue;
@@ -151,10 +151,10 @@ bool DashClient::start(StringView manifest_url, ConstByteView mpd) {
     uint32_t buffer = 0;
     if (!rep || !type_string(*rep, &type) || hub_.add_buffer(source_, type.view(), &buffer) != MseHub::AddResult::Ok) continue;
     stream->buffer = buffer;
-    if (!streams_.push_back(util::move(stream))) return fail(3);
+    if (!streams_.push_back(util::move(stream))) [[unlikely]] return fail(3);
     ++made;
   }
-  if (made == 0) return fail(4);
+  if (made == 0) [[unlikely]] return fail(4);
   if (!m.dynamic && m.duration_us >= 0) hub_.set_duration(source_, static_cast<double>(m.duration_us) / 1e6);
   if (m.dynamic) {
     // playback starts a little behind the live edge
@@ -200,14 +200,14 @@ DashSegments* DashClient::segments_for(Stream& s, uint64_t period_index, const D
     break;
   }
   auto fresh = UniquePointer<CachedSegments>::make(allocator_, allocator_);
-  if (!fresh) return nullptr;
+  if (!fresh) [[unlikely]] return nullptr;
   fresh->period = period_index;
   fresh->rep = &rep;
   fresh->built_edge = edge;
   if (!dash_segments(allocator_, m, p, period_end(p, period_index), rep, edge, fetcher_, &fresh->segments)) return nullptr;
   CachedSegments* raw = fresh.get();
   if (s.cache.count() >= 12) s.cache.remove_at(0);
-  if (!s.cache.push_back(util::move(fresh))) return nullptr;
+  if (!s.cache.push_back(util::move(fresh))) [[unlikely]] return nullptr;
   return &raw->segments;
 }
 

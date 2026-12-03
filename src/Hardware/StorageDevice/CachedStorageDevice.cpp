@@ -61,7 +61,7 @@ bool CachedStorageDevice::attach(UniquePointer<IStorageDevice>& device, const bl
   const StorageInfo info = device->info();
   if (info.kind == StorageKind::Optical || info.block_count == 0) return false;
   inner_ = util::move(device);
-  if (!cache_.initialize(backend_, config)) {
+  if (!cache_.initialize(backend_, config)) [[unlikely]] {
     device = util::move(inner_);
     return false;
   }
@@ -127,7 +127,7 @@ void CachedStorageDevice::shutdown() {
 
 bool CachedStorageDevice::eject() {
   // What the cache holds goes to the device first; the device's own eject then flushes its cache (or lets off one that cannot).
-  if (!gone() && !cache_.write_back_all()) return false;
+  if (!gone() && !cache_.write_back_all()) [[unlikely]] return false;
   if (!inner_->eject()) return false;
   stop_flusher();
   cache_.drop_all();

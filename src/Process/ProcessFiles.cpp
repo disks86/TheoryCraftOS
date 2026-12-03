@@ -106,7 +106,7 @@ class Cleaner {
 
 PathResult resolve_path(PathStyle style, StringView cwd, StringView path, String* out) {
   if (path.empty()) return PathResult::Empty;
-  if (path.size() > kMaxPath) return PathResult::TooLong;
+  if (path.size() > kMaxPath) [[unlikely]] return PathResult::TooLong;
   const bool windows = style == PathStyle::Windows;
   Cleaner cleaner(out);
   bool absolute = false;
@@ -121,7 +121,7 @@ PathResult resolve_path(PathStyle style, StringView cwd, StringView path, String
       path = path.without_prefix(2);
       absolute = !path.empty() && (path[0] == '\\' || path[0] == '/');
       if (path.empty()) return out->assign(cwd) ? PathResult::Ok : PathResult::TooLong;      // "C:" alone is the current directory
-    } else if (prefixed) {
+    } else if (prefixed) [[unlikely]] {
       return PathResult::Invalid;      // "\\??\\" must be followed by a drive
     } else {
       absolute = path[0] == '\\' || path[0] == '/';
@@ -165,7 +165,7 @@ bool ProcessFiles::fold_case(String* path, uint64_t prefix_size) const {
   DirectoryEntry probe;
   if (fs_->stat(path->view(), &probe) != Status::NotFound) return true;      // there as written (or an error that spelling will not cure)
   String result(*allocator_);
-  if (!result.assign(path->view().first(prefix_size))) return false;
+  if (!result.assign(path->view().first(prefix_size))) [[unlikely]] return false;
   uint64_t at = prefix_size;
   const StringView whole = path->view();
   while (at < whole.size()) {
@@ -176,24 +176,24 @@ bool ProcessFiles::fold_case(String* path, uint64_t prefix_size) const {
     at = end;
     if (name.empty()) continue;
     String candidate(*allocator_);
-    if (!candidate.assign(result.view()) || !candidate.push_back('/') || !candidate.append(name)) return false;
+    if (!candidate.assign(result.view()) || !candidate.push_back('/') || !candidate.append(name)) [[unlikely]] return false;
     if (fs_->stat(candidate.view(), &probe) != Status::NotFound) { result.assign(candidate.view()); continue; }
     String directory_path(*allocator_);
-    if (!directory_path.assign(result.empty() ? StringView("/") : result.view())) return false;
+    if (!directory_path.assign(result.empty() ? StringView("/") : result.view())) [[unlikely]] return false;
     UniquePointer<filesystem::IDirectory> directory;
     bool found = false;
     if (fs_->open_directory(directory_path.view(), &directory) == Status::Ok) {
       DirectoryEntry entry;
       while (directory->next(&entry) == Status::Ok) {
         if (!equal_ignoring_case(entry.name.view(), name)) continue;
-        if (!result.push_back('/') || !result.append(entry.name.view())) return false;
+        if (!result.push_back('/') || !result.append(entry.name.view())) [[unlikely]] return false;
         found = true;
         break;
       }
     }
     if (!found) {      // nothing of that name: the rest stays as written
-      if (!result.push_back('/') || !result.append(name)) return false;
-      if (at < whole.size() && !result.append(whole.substr(at, whole.size() - at))) return false;
+      if (!result.push_back('/') || !result.append(name)) [[unlikely]] return false;
+      if (at < whole.size() && !result.append(whole.substr(at, whole.size() - at))) [[unlikely]] return false;
       break;
     }
   }
@@ -204,7 +204,7 @@ namespace {
 // The rest of `virtual_path` after `mount` ("" for the mount itself, "/x" below it), or false if it is not in there.
 bool under_mount(StringView virtual_path, const char* mount, StringView* rest, bool any_case = false) {
   const StringView root(mount);
-  if (virtual_path.size() < root.size()) return false;
+  if (virtual_path.size() < root.size()) [[unlikely]] return false;
   if (any_case) {      // (Windows names: letters of either case)
     if (!equal_ignoring_case(virtual_path.first(root.size()), root)) return false;
   } else if (virtual_path.first(root.size()) != root) {
@@ -228,7 +228,7 @@ bool ProcessFiles::host_path(StringView virtual_path, String* out) const {
       return out->assign(desktop_root) && out->append(desktop_rest) && fold_case(out, desktop_root.size());
     }
     const StringView windows_root(filesystem::layout::kWindows);
-    if (!out->assign(windows_root) || !out->append(mount_rest)) return false;
+    if (!out->assign(windows_root) || !out->append(mount_rest)) [[unlikely]] return false;
     return fold_case(out, windows_root.size());
   }
   if (style_ == PathStyle::Windows && root_prefix_ == StringView(filesystem::layout::kWindows) &&
@@ -238,9 +238,9 @@ bool ProcessFiles::host_path(StringView virtual_path, String* out) const {
   }
   if (style_ == PathStyle::Posix && under_mount(virtual_path, filesystem::layout::kLinuxDesktopDrive, &mount_rest))      // /mnt/desktop: the user's files
     return out->assign(StringView(filesystem::layout::kDesktop)) && out->append(mount_rest);
-  if (!out->assign(root_prefix_)) return false;
+  if (!out->assign(root_prefix_)) [[unlikely]] return false;
   if (virtual_path == StringView("/")) return true;
-  if (!out->append(virtual_path)) return false;
+  if (!out->append(virtual_path)) [[unlikely]] return false;
   return style_ != PathStyle::Windows || fold_case(out, root_prefix_.size());
 }
 
@@ -248,13 +248,13 @@ bool ProcessFiles::canonical_path(StringView virtual_path, String* out, uint32_t
   String host(*allocator_);
   if (!host_path(virtual_path, &host)) return false;
   const StringView whole = host.view();
-  if (whole.size() < root_prefix_.size()) return false;
+  if (whole.size() < root_prefix_.size()) [[unlikely]] return false;
   // a path in a mount (/mnt/c, /mnt/desktop, C:\Users\Public\Desktop) is not under the root: it is named as it was asked for (host_path matched its
   // names' case already)
   if (!equal_ignoring_case(whole.first(root_prefix_.size()), root_prefix_) || (whole.size() > root_prefix_.size() && whole[root_prefix_.size()] != '/'))
     return out->assign(virtual_path);
   String walked(*allocator_);
-  if (!walked.assign(root_prefix_)) return false;
+  if (!walked.assign(root_prefix_)) [[unlikely]] return false;
   uint64_t at = root_prefix_.size();
   while (at < whole.size()) {
     if (whole[at] == '/') { ++at; continue; }
@@ -264,14 +264,14 @@ bool ProcessFiles::canonical_path(StringView virtual_path, String* out, uint32_t
     uint64_t after = end;
     while (after < whole.size() && whole[after] == '/') ++after;
     String next(*allocator_);
-    if (!next.assign(walked.view()) || !next.push_back('/') || !next.append(name)) return false;
+    if (!next.assign(walked.view()) || !next.push_back('/') || !next.append(name)) [[unlikely]] return false;
     if (after < whole.size() && depth < 8) {      // a directory above the last name that is a link: carry on from what it points at
       String target(*allocator_);
       bool to_directory = false;
       if (fs_->read_symbolic_link(next.view(), &target, &to_directory) == Status::Ok && !target.empty()) {
         String joined(*allocator_);
-        if (target[0] != '/') { if (!joined.assign(walked.view()) || !joined.push_back('/')) return false; }
-        if (!joined.append(target.view()) || !joined.push_back('/') || !joined.append(whole.substr(after, whole.size() - after))) return false;
+        if (target[0] != '/') { if (!joined.assign(walked.view()) || !joined.push_back('/')) [[unlikely]] return false; }
+        if (!joined.append(target.view()) || !joined.push_back('/') || !joined.append(whole.substr(after, whole.size() - after))) [[unlikely]] return false;
         String clean(*allocator_);      // (".." and "." in the target)
         uint64_t k = 0;
         while (k < joined.size()) {
@@ -282,11 +282,11 @@ bool ProcessFiles::canonical_path(StringView virtual_path, String* out, uint32_t
           k = e;
           if (part.empty() || part == StringView(".")) continue;
           if (part == StringView("..")) { const uint64_t cut = clean.view().rfind('/'); if (cut != StringView::npos) clean.assign(clean.view().first(cut)); continue; }
-          if (!clean.push_back('/') || !clean.append(part)) return false;
+          if (!clean.push_back('/') || !clean.append(part)) [[unlikely]] return false;
         }
         if (clean.size() < root_prefix_.size() || !equal_ignoring_case(clean.view().first(root_prefix_.size()), root_prefix_)) return false;
         String inside(*allocator_);
-        if (!inside.assign(clean.view().without_prefix(root_prefix_.size()))) return false;
+        if (!inside.assign(clean.view().without_prefix(root_prefix_.size()))) [[unlikely]] return false;
         if (inside.empty()) inside.push_back('/');
         return canonical_path(inside.view(), out, depth + 1);
       }
@@ -406,7 +406,7 @@ uint32_t ProcessFiles::inherit_for_fork(const ProcessFiles& parent, void (*copy_
 }
 
 bool ProcessFiles::set_executable(StringView virtual_path) {
-  if (virtual_path.size() > kMaxPath) return false;
+  if (virtual_path.size() > kMaxPath) [[unlikely]] return false;
   for (uint64_t i = 0; i < virtual_path.size(); ++i) executable_[i] = virtual_path[i];
   executable_size_ = virtual_path.size();
   return true;
@@ -415,7 +415,7 @@ bool ProcessFiles::set_executable(StringView virtual_path) {
 Status ProcessFiles::read_link(StringView virtual_path, String* target) const {
   if (!fs_) return Status::NotFound;
   String path(*allocator_);
-  if (!host_path(virtual_path, &path)) return Status::OutOfMemory;
+  if (!host_path(virtual_path, &path)) [[unlikely]] return Status::OutOfMemory;
   bool to_directory = false;
   return fs_->read_symbolic_link(path.view(), target, &to_directory);
 }
@@ -424,7 +424,7 @@ Status ProcessFiles::canonical(StringView virtual_path, String* out) const {
   if (!allocator_) return Status::NotFound;
   constexpr uint32_t kMaxLinks = 40;      // (Linux's limit)
   String current(*allocator_);
-  if (resolve_path(style_, "/", virtual_path, &current) != PathResult::Ok) return Status::InvalidPath;
+  if (resolve_path(style_, "/", virtual_path, &current) != PathResult::Ok) [[unlikely]] return Status::InvalidPath;
   for (uint32_t links = 0;;) {
     // The first component that is a link, if any: everything before it is free of links, so the target can be joined to it and cleaned by name.
     String walked(*allocator_), target(*allocator_);
@@ -437,17 +437,17 @@ Status ProcessFiles::canonical(StringView virtual_path, String* out) const {
       uint64_t end = at;
       while (end < whole.size() && whole[end] != '/') ++end;
       const uint64_t before = walked.size();
-      if (!walked.push_back('/') || !walked.append(whole.substr(at, end - at))) return Status::OutOfMemory;
+      if (!walked.push_back('/') || !walked.append(whole.substr(at, end - at))) [[unlikely]] return Status::OutOfMemory;
       if (read_link(walked.view(), &target) == Status::Ok && !target.empty()) {
         if (++links > kMaxLinks) return Status::TooManyLinks;
         walked.truncate(before);
         String joined(*allocator_);
-        if (target[0] != '/' && !joined.append(walked.empty() ? StringView("/") : walked.view())) return Status::OutOfMemory;
-        if (target[0] != '/' && !walked.empty() && !joined.push_back('/')) return Status::OutOfMemory;
-        if (!joined.append(target.view()) || !joined.push_back('/') || !joined.append(whole.substr(end))) return Status::OutOfMemory;
+        if (target[0] != '/' && !joined.append(walked.empty() ? StringView("/") : walked.view())) [[unlikely]] return Status::OutOfMemory;
+        if (target[0] != '/' && !walked.empty() && !joined.push_back('/')) [[unlikely]] return Status::OutOfMemory;
+        if (!joined.append(target.view()) || !joined.push_back('/') || !joined.append(whole.substr(end))) [[unlikely]] return Status::OutOfMemory;
         String next(*allocator_);
-        if (resolve_path(style_, "/", joined.view(), &next) != PathResult::Ok) return Status::InvalidPath;
-        if (!current.assign(next.view())) return Status::OutOfMemory;
+        if (resolve_path(style_, "/", joined.view(), &next) != PathResult::Ok) [[unlikely]] return Status::InvalidPath;
+        if (!current.assign(next.view())) [[unlikely]] return Status::OutOfMemory;
         replaced = true;
         break;
       }
@@ -548,11 +548,11 @@ Status ProcessFiles::open(StringView virtual_path, const OpenFlags& flags, uint3
   if (created) *created = false;
   if (!fs_) return Status::NotFound;
   String path(*allocator_);
-  if (!host_path(virtual_path, &path)) return Status::OutOfMemory;
+  if (!host_path(virtual_path, &path)) [[unlikely]] return Status::OutOfMemory;
   const int64_t target = free_slot(0);
-  if (target < 0) return Status::OutOfMemory;      // the caller reports "too many open files"
+  if (target < 0) [[unlikely]] return Status::OutOfMemory;      // the caller reports "too many open files"
   SharedPointer<OpenObject> object = SharedPointer<OpenObject>::make(*allocator_, *allocator_);
-  if (!object || !object->path.assign(virtual_path)) return Status::OutOfMemory;
+  if (!object || !object->path.assign(virtual_path)) [[unlikely]] return Status::OutOfMemory;
 
   DirectoryEntry info;
   Status status = fs_->stat(path.view(), &info);
@@ -560,13 +560,13 @@ Status ProcessFiles::open(StringView virtual_path, const OpenFlags& flags, uint3
   if (!exists && status != Status::NotFound) return status;
   if (exists && flags.create && flags.exclusive) return Status::AlreadyExists;
   if (exists && info.type == NodeType::Directory) {
-    if (flags.write || flags.truncate || flags.must_not_be_directory) return Status::IsADirectory;
+    if (flags.write || flags.truncate || flags.must_not_be_directory) [[unlikely]] return Status::IsADirectory;
     status = fs_->open_directory(path.view(), &object->directory);
     if (status != Status::Ok) return status;
     object->readable = true;
     slots_[target].kind = DescriptorKind::Directory;
   } else {
-    if (exists && flags.must_be_directory) return Status::NotADirectory;
+    if (exists && flags.must_be_directory) [[unlikely]] return Status::NotADirectory;
     if (!exists && !flags.create) return Status::NotFound;
     if (!exists && flags.must_be_directory) {
       status = fs_->create_directory(path.view());      // a directory is created by asking for one
@@ -583,7 +583,7 @@ Status ProcessFiles::open(StringView virtual_path, const OpenFlags& flags, uint3
       status = fs_->open_file(path.view(), mode, &object->file);
       if (status != Status::Ok) return status;
       if (!exists && created) *created = true;
-      if (exists && flags.truncate && object->file->resize(0) != Status::Ok) return Status::IoError;      // (truncated through the open file: the file system refuses to re-create a file that is open elsewhere)
+      if (exists && flags.truncate && object->file->resize(0) != Status::Ok) [[unlikely]] return Status::IoError;      // (truncated through the open file: the file system refuses to re-create a file that is open elsewhere)
       object->readable = flags.read;
       object->writable = flags.write;
       object->append = flags.append;
@@ -626,9 +626,9 @@ Status ProcessFiles::open_link(StringView virtual_path, uint32_t* slot) {
   const Status status = stat_link(virtual_path, &entry);
   if (status != Status::Ok) return status;
   const int64_t target = free_slot(0);
-  if (target < 0) return Status::OutOfMemory;
+  if (target < 0) [[unlikely]] return Status::OutOfMemory;
   SharedPointer<OpenObject> object = SharedPointer<OpenObject>::make(*allocator_, *allocator_);
-  if (!object || !object->path.assign(virtual_path)) return Status::OutOfMemory;
+  if (!object || !object->path.assign(virtual_path)) [[unlikely]] return Status::OutOfMemory;
   object->is_link = true;
   object->no_data_access = true;
   slots_[target].kind = DescriptorKind::File;
@@ -700,8 +700,8 @@ Status ProcessFiles::change_directory(StringView virtual_path) {
   DirectoryEntry entry;
   const Status status = stat(virtual_path, &entry);
   if (status != Status::Ok) return status;
-  if (entry.type != NodeType::Directory) return Status::NotADirectory;
-  if (virtual_path.size() > kMaxPath) return Status::InvalidPath;
+  if (entry.type != NodeType::Directory) [[unlikely]] return Status::NotADirectory;
+  if (virtual_path.size() > kMaxPath) [[unlikely]] return Status::InvalidPath;
   for (uint64_t i = 0; i < virtual_path.size(); ++i) cwd_[i] = virtual_path[i];
   cwd_size_ = virtual_path.size();
   return Status::Ok;
@@ -709,21 +709,21 @@ Status ProcessFiles::change_directory(StringView virtual_path) {
 
 Status ProcessFiles::read(OpenObject& object, uint64_t offset, ByteView out, uint64_t* got) {
   *got = 0;
-  if (!object.file) return Status::IsADirectory;
-  if (!object.readable) return Status::AccessDenied;
+  if (!object.file) [[unlikely]] return Status::IsADirectory;
+  if (!object.readable) [[unlikely]] return Status::AccessDenied;
   return object.file->read(offset, out, got);
 }
 
 Status ProcessFiles::write(OpenObject& object, uint64_t offset, ConstByteView data, uint64_t* done) {
   *done = 0;
-  if (!object.file) return Status::IsADirectory;
-  if (!object.writable) return Status::AccessDenied;
+  if (!object.file) [[unlikely]] return Status::IsADirectory;
+  if (!object.writable) [[unlikely]] return Status::AccessDenied;
   return object.file->write(object.append ? object.file->size() : offset, data, done);
 }
 
 Status ProcessFiles::resize(OpenObject& object, uint64_t size) {
-  if (!object.file) return Status::IsADirectory;
-  if (!object.writable) return Status::AccessDenied;
+  if (!object.file) [[unlikely]] return Status::IsADirectory;
+  if (!object.writable) [[unlikely]] return Status::AccessDenied;
   return object.file->resize(size);
 }
 
@@ -744,7 +744,7 @@ void ProcessFiles::rewind(OpenObject& object) {
 }
 
 Status ProcessFiles::next_entry(OpenObject& object, DirectoryEntry* entry) {
-  if (!object.directory) return Status::NotADirectory;
+  if (!object.directory) [[unlikely]] return Status::NotADirectory;
   if (object.has_pending) {
     *entry = object.pending;
     object.has_pending = false;

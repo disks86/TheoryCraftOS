@@ -102,7 +102,7 @@ bool MatchRule::set(StringView key, StringView value) {
 }
 
 bool MatchRule::parse(StringView text) {
-  if (text.size() > kMaxRuleBytes) return false;
+  if (text.size() > kMaxRuleBytes) [[unlikely]] return false;
   String value(allocator_);
   uint64_t i = 0;
   const uint64_t n = text.size();
@@ -120,7 +120,7 @@ bool MatchRule::parse(StringView text) {
       const char c = text[i];
       if (quoted) {
         if (c == '\'') quoted = false;
-        else if (!value.push_back(c)) return false;
+        else if (!value.push_back(c)) [[unlikely]] return false;
         ++i;
         continue;
       }
@@ -131,11 +131,11 @@ bool MatchRule::parse(StringView text) {
         continue;
       }
       if (c == '\\' && i + 1 < n && text[i + 1] == '\'') {
-        if (!value.push_back('\'')) return false;
+        if (!value.push_back('\'')) [[unlikely]] return false;
         i += 2;
         continue;
       }
-      if (!value.push_back(c)) return false;
+      if (!value.push_back(c)) [[unlikely]] return false;
       ++i;
     }
     if (quoted || key.empty() || !set(key, value.view())) return false;

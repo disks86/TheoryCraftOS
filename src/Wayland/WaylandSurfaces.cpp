@@ -177,10 +177,10 @@ bool Server::drawable_pixels(const BufferInfo& b, List<uint32_t>* tight, ArrayVi
   // The last row's padding lies past the pool's end: a copy of the rows without their padding (rare: clients allocate whole rows).
   const uint64_t width = uint64_t(b.width), height = uint64_t(b.height);
   tight->clear();
-  if (!tight->reserve(width * height)) return false;
+  if (!tight->reserve(width * height)) [[unlikely]] return false;
   for (uint64_t y = 0; y < height; ++y)
     for (uint64_t x = 0; x < width; ++x)
-      if (!tight->push_back((*pixels)[y * *pitch + x])) return false;
+      if (!tight->push_back((*pixels)[y * *pitch + x])) [[unlikely]] return false;
   *pixels = tight->view();
   *pitch = uint32_t(width);
   return true;
@@ -240,7 +240,7 @@ Server::Change* Server::change_of(uint32_t window) {
   }
   Change c;
   c.window = window;
-  if (!changes_.push_back(c)) {
+  if (!changes_.push_back(c)) [[unlikely]] {
     changes_overflow_ = true;
     return nullptr;
   }

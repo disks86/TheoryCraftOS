@@ -263,12 +263,12 @@ uint64_t svc_get_keyboard_layout_list(Call& c) {
   KeyboardState* s = kb();
   const int32_t size = c.argi(0);
   if (!s) return 0;
-  if (size < 0) return c.fail(kErrorInvalidParameter);
+  if (size < 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
   if (size == 0 || c.arg(1) == 0) return s->loaded.count();
   uint64_t n = 0;
   for (uint32_t l : s->loaded.view()) {
     if (n >= uint32_t(size)) break;
-    if (!c.write_u64(c.arg(1) + n * 8, l)) return c.fail(kErrorNoAccess);
+    if (!c.write_u64(c.arg(1) + n * 8, l)) [[unlikely]] return c.fail(kErrorNoAccess);
     ++n;
   }
   return n;
@@ -304,7 +304,7 @@ uint64_t svc_activate_keyboard_layout(Call& c) {
   const uint32_t previous = t->layout ? t->layout : kUsLayout;
   if (hkl == 0 || hkl == 1) {      // HKL_PREV / HKL_NEXT: there is one layout
     hkl = s->loaded.count() ? s->loaded[0] : kUsLayout;
-  } else if (!is_loaded(*s, hkl)) {
+  } else if (!is_loaded(*s, hkl)) [[unlikely]] {
     return c.fail(kErrorInvalidKeyboardHandle);
   }
   t->layout = hkl;
@@ -318,9 +318,9 @@ uint64_t svc_load_keyboard_layout_ex(Call& c) {
   uint32_t klid = c.arg32(4);
   if (c.arg(3) != 0) {
     WideString text(*c.allocator());
-    if (!c.read_unicode_string(c.arg(3), &text)) return c.fail(kErrorNoAccess);
+    if (!c.read_unicode_string(c.arg(3), &text)) [[unlikely]] return c.fail(kErrorNoAccess);
     klid = 0;
-    if (text.size() == 0 || text.size() > 8) return c.fail(kErrorInvalidParameter);
+    if (text.size() == 0 || text.size() > 8) [[unlikely]] return c.fail(kErrorInvalidParameter);
     for (char16_t ch : text.view()) {
       uint32_t d;
       if (ch >= '0' && ch <= '9') d = ch - '0'; else if (ch >= 'a' && ch <= 'f') d = ch - 'a' + 10; else if (ch >= 'A' && ch <= 'F') d = ch - 'A' + 10; else return c.fail(kErrorInvalidParameter);
@@ -340,9 +340,9 @@ uint64_t svc_unload_keyboard_layout(Call& c) {
   KeyboardState* s = kb();
   const uint32_t hkl = c.arg32(0);
   if (!s) return 0;
-  if (!is_loaded(*s, hkl)) return c.fail(kErrorInvalidKeyboardHandle);
-  if (s->loaded.count() <= 1) return c.fail(kErrorInvalidParameter);      // the last layout stays
-  if (hkl == layout_of(c)) return c.fail(kErrorInvalidParameter);
+  if (!is_loaded(*s, hkl)) [[unlikely]] return c.fail(kErrorInvalidKeyboardHandle);
+  if (s->loaded.count() <= 1) [[unlikely]] return c.fail(kErrorInvalidParameter);      // the last layout stays
+  if (hkl == layout_of(c)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   for (uint64_t i = 0; i < s->loaded.count(); ++i) if (s->loaded[i] == hkl) { s->loaded.remove_at(i); break; }
   return 1;
 }
@@ -367,7 +367,7 @@ uint64_t svc_to_unicode_ex(Call& c) {
   const int32_t size = c.argi(4);
   if (c.arg(2) == 0) return 0;
   uint8_t state[256];
-  if (!c.read(c.arg(2), ByteView(state, 256))) return c.fail(kErrorNoAccess);
+  if (!c.read(c.arg(2), ByteView(state, 256))) [[unlikely]] return c.fail(kErrorNoAccess);
   if (size < 0 || vk > 255) return 0;
   if (scan & 0x8000) return 0;      // a key release makes no character
   const bool shift = (state[kVkShift] & 0x80) != 0, ctrl = (state[kVkControl] & 0x80) != 0, alt = (state[kVkMenu] & 0x80) != 0, caps = (state[kVkCapital] & 1) != 0;
@@ -399,7 +399,7 @@ uint64_t svc_get_key_name_text(Call& c) {
   const uint32_t room = uint32_t(size) - 1;
   const uint32_t n = text.size() < room ? uint32_t(text.size()) : room;
   const int32_t written = c.write_wide(c.arg(1), text.view().first(n), uint32_t(size));
-  if (written < 0) return c.fail(kErrorNoAccess);
+  if (written < 0) [[unlikely]] return c.fail(kErrorNoAccess);
   return uint32_t(written);
 }
 
@@ -413,7 +413,7 @@ uint64_t svc_create_input_context(Call& c) {
   ImeState* s = ime();
   if (!s) return 0;
   uint32_t handle = 0;
-  if (thread_ime_disabled(*s, c.pid(), c.tid())) return c.fail(kErrorAccessDenied);
+  if (thread_ime_disabled(*s, c.pid(), c.tid())) [[unlikely]] return c.fail(kErrorAccessDenied);
   InputContext* ctx = s->contexts.create(&handle, c.pid(), c.tid());
   if (!ctx) return c.fail(kErrorNoMoreUserHandles);
   ctx->client_ptr = c.arg(0);
@@ -423,8 +423,8 @@ uint64_t svc_create_input_context(Call& c) {
 uint64_t svc_destroy_input_context(Call& c) {
   ImeState* s = ime();
   InputContext* ctx = s && (c.arg(0) >> 32) == 0 ? s->contexts.find(c.arg32(0)) : nullptr;
-  if (!ctx) return c.fail(kErrorInvalidHandle);
-  if (ctx->pid != c.pid()) return c.fail(kErrorAccessDenied);
+  if (!ctx) [[unlikely]] return c.fail(kErrorInvalidHandle);
+  if (ctx->pid != c.pid()) [[unlikely]] return c.fail(kErrorAccessDenied);
   const uint32_t handle = c.arg32(0);
   for (uint64_t i = 0; i < s->associations.count();) { if (s->associations[i].context == handle) s->associations.remove_at(i); else ++i; }
   s->contexts.destroy(handle);
@@ -434,7 +434,7 @@ uint64_t svc_destroy_input_context(Call& c) {
 uint64_t svc_update_input_context(Call& c) {
   ImeState* s = ime();
   InputContext* ctx = s && (c.arg(0) >> 32) == 0 ? s->contexts.find(c.arg32(0)) : nullptr;
-  if (!ctx) return c.fail(kErrorInvalidHandle);
+  if (!ctx) [[unlikely]] return c.fail(kErrorInvalidHandle);
   switch (c.arg32(1)) {
     case 0: ctx->client_ptr = c.arg(2); return 1;      // NtUserInputContextClientPtr
     case 1: ctx->tid = c.arg(2); return 1;             // NtUserInputContextThreadId
@@ -445,7 +445,7 @@ uint64_t svc_update_input_context(Call& c) {
 uint64_t svc_query_input_context(Call& c) {
   ImeState* s = ime();
   InputContext* ctx = s && (c.arg(0) >> 32) == 0 ? s->contexts.find(c.arg32(0)) : nullptr;
-  if (!ctx) return c.fail(kErrorInvalidHandle);
+  if (!ctx) [[unlikely]] return c.fail(kErrorInvalidHandle);
   switch (c.arg32(1)) {
     case 0: return ctx->client_ptr;
     case 1: return ctx->tid;
@@ -478,7 +478,7 @@ uint64_t svc_get_app_ime_level(Call& c) {
   ImeState* s = ime();
   const uint32_t hwnd = c.arg32(0);
   if (!s) return 0;
-  if (!user::is_window(hwnd)) return c.fail(kErrorInvalidWindowHandle);
+  if (!user::is_window(hwnd)) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
   for (const ImeLevel& l : s->levels.view()) if (l.hwnd == hwnd) return l.level;
   return 0;
 }
@@ -487,7 +487,7 @@ uint64_t svc_set_app_ime_level(Call& c) {
   ImeState* s = ime();
   const uint32_t hwnd = c.arg32(0), level = c.arg32(1);
   if (!s) return 0;
-  if (!user::is_window(hwnd)) return c.fail(kErrorInvalidWindowHandle);
+  if (!user::is_window(hwnd)) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
   for (ImeLevel& l : s->levels.view()) if (l.hwnd == hwnd) { l.level = level; return 1; }
   return s->levels.push_back(ImeLevel{hwnd, level}) ? 1 : c.fail(kErrorNotEnoughMemory);
 }
@@ -496,13 +496,13 @@ uint64_t svc_set_app_ime_level(Call& c) {
 // BOOL NtUserGetImeInfoEx(IMEINFOEX*, IMEINFOEXCLASS): 0 = by the layout in the structure, 1 = by the IME file name in it.
 uint64_t svc_get_ime_info_ex(Call& c) {
   ImeState* s = ime();
-  if (!s || c.arg(0) == 0) return c.fail(kErrorInvalidParameter);
+  if (!s || c.arg(0) == 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
   uint8_t request[kImeInfoExSize];
-  if (!c.read(c.arg(0), ByteView(request, kImeInfoExSize))) return c.fail(kErrorNoAccess);
+  if (!c.read(c.arg(0), ByteView(request, kImeInfoExSize))) [[unlikely]] return c.fail(kErrorNoAccess);
   uint64_t hkl = 0;
   for (int i = 7; i >= 0; --i) hkl = hkl << 8 | request[i];
   const uint32_t by = c.arg32(1);
-  if (by > 1) return c.fail(kErrorInvalidParameter);
+  if (by > 1) [[unlikely]] return c.fail(kErrorInvalidParameter);
   for (const ImeInfo& info : s->infos.view()) {
     bool match = false;
     if (by == 0) {
@@ -527,12 +527,12 @@ uint64_t svc_get_ime_info_ex(Call& c) {
 uint64_t svc_set_ime_info_ex(Call& c) {
   ImeState* s = ime();
   KeyboardState* k = kb();
-  if (!s || !k || c.arg(0) == 0) return c.fail(kErrorInvalidParameter);
+  if (!s || !k || c.arg(0) == 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
   ImeInfo info{};
-  if (!c.read(c.arg(0), ByteView(info.bytes, kImeInfoExSize))) return c.fail(kErrorNoAccess);
+  if (!c.read(c.arg(0), ByteView(info.bytes, kImeInfoExSize))) [[unlikely]] return c.fail(kErrorNoAccess);
   for (int i = 7; i >= 0; --i) info.hkl = info.hkl << 8 | info.bytes[i];
   const uint32_t hkl = uint32_t(info.hkl);
-  if (info.hkl != hkl || (!is_loaded(*k, hkl) && (hkl >> 28) != 0xE)) return c.fail(kErrorInvalidKeyboardHandle);
+  if (info.hkl != hkl || (!is_loaded(*k, hkl) && (hkl >> 28) != 0xE)) [[unlikely]] return c.fail(kErrorInvalidKeyboardHandle);
   for (ImeInfo& have : s->infos.view()) if (have.hkl == info.hkl) { have = info; return 1; }
   return s->infos.push_back(info) ? 1 : c.fail(kErrorNotEnoughMemory);
 }
@@ -543,7 +543,7 @@ uint64_t svc_get_ime_hot_key(Call& c) {
   if (!s) return 0;
   for (const ImeHotKey& h : s->hotkeys.view()) {
     if (h.id != c.arg32(0)) continue;
-    if ((c.arg(1) && !c.write_u32(c.arg(1), h.modifiers)) || (c.arg(2) && !c.write_u32(c.arg(2), h.vk)) || (c.arg(3) && !c.write_u64(c.arg(3), h.hkl))) return c.fail(kErrorNoAccess);
+    if ((c.arg(1) && !c.write_u32(c.arg(1), h.modifiers)) || (c.arg(2) && !c.write_u32(c.arg(2), h.vk)) || (c.arg(3) && !c.write_u64(c.arg(3), h.hkl))) [[unlikely]] return c.fail(kErrorNoAccess);
     return 1;
   }
   return 0;
@@ -555,14 +555,14 @@ uint64_t svc_set_ime_hot_key(Call& c) {
   if (!s) return 0;
   const uint32_t id = c.arg32(0), action = c.arg32(4);
   if (action == 2) { s->hotkeys.clear(); return 1; }
-  if (action > 1) return c.fail(kErrorInvalidParameter);
+  if (action > 1) [[unlikely]] return c.fail(kErrorInvalidParameter);
   for (uint64_t i = 0; i < s->hotkeys.count(); ++i) {
     if (s->hotkeys[i].id != id) continue;
     if (action == 1) { s->hotkeys.remove_at(i); return 1; }
     s->hotkeys[i] = ImeHotKey{id, c.arg32(1), c.arg32(2), c.arg32(3)};
     return 1;
   }
-  if (action == 1) return c.fail(kErrorInvalidParameter);
+  if (action == 1) [[unlikely]] return c.fail(kErrorInvalidParameter);
   return s->hotkeys.push_back(ImeHotKey{id, c.arg32(1), c.arg32(2), c.arg32(3)}) ? 1 : c.fail(kErrorNotEnoughMemory);
 }
 
@@ -580,11 +580,11 @@ uint64_t svc_build_himc_list(Call& c) {
     if (tid != 0xFFFFFFFFu && ctx->tid != (tid ? tid : c.tid())) continue;
     ++matching;
     if (written < count && c.arg(2) != 0) {
-      if (!c.write_u64(c.arg(2) + uint64_t{written} * 8, h)) return c.fail(kErrorNoAccess);
+      if (!c.write_u64(c.arg(2) + uint64_t{written} * 8, h)) [[unlikely]] return c.fail(kErrorNoAccess);
       ++written;
     }
   }
-  if (c.arg(3) && !c.write_u32(c.arg(3), matching)) return c.fail(kErrorNoAccess);
+  if (c.arg(3) && !c.write_u32(c.arg(3), matching)) [[unlikely]] return c.fail(kErrorNoAccess);
   return written;
 }
 
@@ -593,7 +593,7 @@ uint64_t svc_notify_ime_status(Call& c) {
   ImeState* s = ime();
   const uint32_t hwnd = c.arg32(0);
   if (!s) return 0;
-  if (!user::is_window(hwnd)) return c.fail(kErrorInvalidWindowHandle);
+  if (!user::is_window(hwnd)) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
   for (ImeWindowStatus& w : s->statuses.view()) if (w.hwnd == hwnd) { w.open = c.arg32(1) != 0; w.conversion = c.arg32(2); return 1; }
   return s->statuses.push_back(ImeWindowStatus{hwnd, c.arg32(1) != 0, c.arg32(2)}) ? 1 : c.fail(kErrorNotEnoughMemory);
 }
@@ -605,10 +605,10 @@ uint64_t svc_disable_thread_ime(Call& c) {
   const uint32_t tid = c.arg32(0);
   if (tid != 0 && tid != 0xFFFFFFFFu && tid != c.tid()) {
     ThreadRecord* t = find_thread_record(tid);
-    if (t && t->pid != c.pid()) return c.fail(kErrorAccessDenied);
+    if (t && t->pid != c.pid()) [[unlikely]] return c.fail(kErrorAccessDenied);
   }
   const uint64_t target = tid == 0 ? c.tid() : tid;
-  if (!thread_ime_disabled(*s, c.pid(), target) && !s->disabled.push_back(DisabledImeThread{c.pid(), target})) return c.fail(kErrorNotEnoughMemory);
+  if (!thread_ime_disabled(*s, c.pid(), target) && !s->disabled.push_back(DisabledImeThread{c.pid(), target})) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   List<uint32_t> all(*c.allocator());
   s->contexts.handles(&all);
   for (uint32_t h : all.view()) {
@@ -627,7 +627,7 @@ uint64_t svc_update_per_user_imm(Call&) { return 1; }
 
 // BOOL NtUserSetImeOwnerWindow(HWND, BOOL): the window an IME window belongs to; nothing is shown, so only the handle is checked.
 uint64_t svc_set_ime_owner_window(Call& c) {
-  if (!user::is_window(c.arg32(0))) return c.fail(kErrorInvalidWindowHandle);
+  if (!user::is_window(c.arg32(0))) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
   return 1;
 }
 
@@ -637,7 +637,7 @@ uint64_t svc_set_thread_layout_handles(Call& c) {
   const uint32_t hkl = c.arg32(0);
   ThreadRecord* t = thread_record(c.tid(), c.pid());
   if (!k || !t) return 0;
-  if (!is_loaded(*k, hkl)) return c.fail(kErrorInvalidKeyboardHandle);
+  if (!is_loaded(*k, hkl)) [[unlikely]] return c.fail(kErrorInvalidKeyboardHandle);
   t->layout = hkl;
   return 1;
 }

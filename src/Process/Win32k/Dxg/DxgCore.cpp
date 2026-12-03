@@ -80,7 +80,7 @@ bool put64(Call& call, uint64_t address, uint64_t offset, uint64_t value) {
 }
 
 bool read_u32_array(Call& call, uint64_t address, uint32_t count, List<uint32_t>* out) {
-  if (!out->reserve(count)) return false;
+  if (!out->reserve(count)) [[unlikely]] return false;
   for (uint32_t i = 0; i < count; ++i) {
     uint32_t v = 0;
     const uint64_t at = field_address(address, uint64_t{i} * 4);
@@ -90,7 +90,7 @@ bool read_u32_array(Call& call, uint64_t address, uint32_t count, List<uint32_t>
 }
 
 bool read_u64_array(Call& call, uint64_t address, uint32_t count, List<uint64_t>* out) {
-  if (!out->reserve(count)) return false;
+  if (!out->reserve(count)) [[unlikely]] return false;
   for (uint32_t i = 0; i < count; ++i) {
     uint64_t v = 0;
     const uint64_t at = field_address(address, uint64_t{i} * 8);
@@ -100,7 +100,7 @@ bool read_u64_array(Call& call, uint64_t address, uint32_t count, List<uint64_t>
 }
 
 bool read_blob(Call& call, uint64_t address, uint32_t size, ByteBuffer* out, uint32_t limit) {
-  if (size > limit) return false;
+  if (size > limit) [[unlikely]] return false;
   out->clear();
   if (size == 0) return true;
   // (read straight into the buffer: every byte of it is the process's, so it is not zeroed first)
@@ -190,7 +190,7 @@ SharedPointer<ProcessState> state_for(Call& call, dxgk::Kernel* kernel, uint32_t
     return SharedPointer<ProcessState>();
   }
   SharedPointer<ProcessState> state = SharedPointer<ProcessState>::make(r->allocator, r->allocator, call.pid(), kernel);
-  if (!state || !r->states.push_back(state)) {
+  if (!state || !r->states.push_back(state)) [[unlikely]] {
     kernel->close_process(call.pid());
     *status = kStatusNoMemory;
     return SharedPointer<ProcessState>();
@@ -403,7 +403,7 @@ bool map_user_region(Call& call, uint64_t size, uint64_t* base) {
   uint64_t at = 0;
   // (a 32-bit program's at the lowest free place, as its own allocations: see vm_alloc)
   if (space->is_32bit() ? !space->find_free_windows32(rounded, false, &at) : !space->find_free(rounded, call.process().mmap_cursor(), &at)) return false;
-  if (!space->map(at, rounded, kProtRead | kProtWrite)) return false;
+  if (!space->map(at, rounded, kProtRead | kProtWrite)) [[unlikely]] return false;
   *base = at;
   return true;
 }
@@ -415,7 +415,7 @@ class BlockView final : public SharedMemory {
  public:
   static BlockView* make(allocators::IAllocator& allocator, dxgk::CpuBacking* block) {
     void* memory = allocator.allocate_aligned(sizeof(BlockView), alignof(BlockView));
-    if (!memory) return nullptr;
+    if (!memory) [[unlikely]] return nullptr;
     block->retain();
     return new (memory) BlockView(allocator, block);
   }
@@ -446,10 +446,10 @@ bool map_user_view(allocators::IAllocator& allocator, Call& call, dxgk::CpuBacki
   uint64_t at = 0;
   if (space->is_32bit() ? !space->find_free_windows32(rounded, false, &at) : !space->find_free(rounded, call.process().mmap_cursor(), &at)) return false;
   BlockView* view = BlockView::make(allocator, block);
-  if (!view) return false;
+  if (!view) [[unlikely]] return false;
   const bool mapped = space->map_shared(at, rounded, kProtRead | kProtWrite, block->storage() + offset, view);
   view->release();   // (the mapping holds its own use)
-  if (!mapped) return false;
+  if (!mapped) [[unlikely]] return false;
   *base = at;
   return true;
 }

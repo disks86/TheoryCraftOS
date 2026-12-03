@@ -125,7 +125,7 @@ bool emit_draw(Pm4Writer& w, const DrawState& s) {
       return false;
   }
   for (uint32_t k = 0; k < pi.ps_inputs; ++k)
-    if (s.ps_param[k] >= kMaxInterpolants) return false;
+    if (s.ps_param[k] >= kMaxInterpolants) [[unlikely]] return false;
 
   // the caches that may hold what the shaders and their buffers were before: instructions, scalar data (constants, descriptors), vector data
   w.acquire_mem(kCoherShIcacheActionEna | kCoherShKcacheActionEna | kCoherTcl1ActionEna | kCoherTcActionEna);

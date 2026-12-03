@@ -112,29 +112,29 @@ IntelNpuFirmware IntelNpuFirmware::parse(ConstByteView file, IntelNpuIp ip, uint
   const uint32_t ro_size = in.le32();
   if (!in.ok()) return fail(IntelNpuFirmwareError::TooSmall);
 
-  if (header_version != kHeaderVersion) return fail(IntelNpuFirmwareError::HeaderVersion);
+  if (header_version != kHeaderVersion) [[unlikely]] return fail(IntelNpuFirmwareError::HeaderVersion);
   const IntelNpuMemoryMap map = IntelNpuMemoryMap::for_ip(ip);
 
   const uint64_t bp_size = kPageSize;
-  if (!map.runtime.contains(boot_params_addr, bp_size)) return fail(IntelNpuFirmwareError::BootParamsAddress);
+  if (!map.runtime.contains(boot_params_addr, bp_size)) [[unlikely]] return fail(IntelNpuFirmwareError::BootParamsAddress);
 
   const uint64_t ver_size = page_align_up(version_size);
-  if (ver_size != kPageSize) return fail(IntelNpuFirmwareError::VersionSize);
-  if (!map.runtime.contains(version_addr, ver_size)) return fail(IntelNpuFirmwareError::VersionAddress);
+  if (ver_size != kPageSize) [[unlikely]] return fail(IntelNpuFirmwareError::VersionSize);
+  if (!map.runtime.contains(version_addr, ver_size)) [[unlikely]] return fail(IntelNpuFirmwareError::VersionAddress);
 
   // ivpu computes this in 64 bits from unsigned 32-bit fields and would wrap; a runtime too small for the two pages is an error here.
-  if (runtime_size_field < bp_size + ver_size) return fail(IntelNpuFirmwareError::RuntimeSize);
+  if (runtime_size_field < bp_size + ver_size) [[unlikely]] return fail(IntelNpuFirmwareError::RuntimeSize);
   const uint64_t runtime_addr = image_load_address;
   const uint64_t runtime_size = runtime_size_field - bp_size - ver_size;
-  if (!map.runtime.contains(runtime_addr, runtime_size)) return fail(IntelNpuFirmwareError::RuntimeAddress);
-  if (kFileImageOffset + uint64_t{image_size} > file.size()) return fail(IntelNpuFirmwareError::ImageSize);
-  if (!page_aligned(runtime_addr) || !page_aligned(runtime_size)) return fail(IntelNpuFirmwareError::RuntimeSize);
-  if (runtime_size < image_size) return fail(IntelNpuFirmwareError::ImageSize);
-  if (!map.runtime.contains(image_load_address, image_size)) return fail(IntelNpuFirmwareError::ImageAddress);
+  if (!map.runtime.contains(runtime_addr, runtime_size)) [[unlikely]] return fail(IntelNpuFirmwareError::RuntimeAddress);
+  if (kFileImageOffset + uint64_t{image_size} > file.size()) [[unlikely]] return fail(IntelNpuFirmwareError::ImageSize);
+  if (!page_aligned(runtime_addr) || !page_aligned(runtime_size)) [[unlikely]] return fail(IntelNpuFirmwareError::RuntimeSize);
+  if (runtime_size < image_size) [[unlikely]] return fail(IntelNpuFirmwareError::ImageSize);
+  if (!map.runtime.contains(image_load_address, image_size)) [[unlikely]] return fail(IntelNpuFirmwareError::ImageAddress);
 
   const IntelNpuAddressRange image_range = {image_load_address, image_load_address + image_size};
-  if (!image_range.contains(entry_point, kPageSize)) return fail(IntelNpuFirmwareError::EntryPoint);
-  if (shave_nn_size > kShaveNnMaxSize) return fail(IntelNpuFirmwareError::ShaveSize);
+  if (!image_range.contains(entry_point, kPageSize)) [[unlikely]] return fail(IntelNpuFirmwareError::EntryPoint);
+  if (shave_nn_size > kShaveNnMaxSize) [[unlikely]] return fail(IntelNpuFirmwareError::ShaveSize);
 
   fw.version = file.subview(kHeaderSize, kVersionHeaderSize).first(255);
   for (uint64_t i = 0; i < fw.version.size(); ++i)
@@ -142,8 +142,8 @@ IntelNpuFirmware IntelNpuFirmware::parse(ConstByteView file, IntelNpuIp ip, uint
 
   for (uint32_t i = 0; i < kApiVersions; ++i) fw.api_version[i] = api[i];
   const uint32_t boot_api = fw.api_version[kBootApiIndex], jsm_api = fw.api_version[kJsmApiIndex];
-  if (api_major(boot_api) < kMinApiMajor) return fail(IntelNpuFirmwareError::BootApiVersion);
-  if (api_major(jsm_api) < kMinApiMajor) return fail(IntelNpuFirmwareError::JsmApiVersion);
+  if (api_major(boot_api) < kMinApiMajor) [[unlikely]] return fail(IntelNpuFirmwareError::BootApiVersion);
+  if (api_major(jsm_api) < kMinApiMajor) [[unlikely]] return fail(IntelNpuFirmwareError::JsmApiVersion);
 
   fw.boot_params_addr = boot_params_addr;
   fw.boot_params_size = bp_size;
@@ -164,7 +164,7 @@ IntelNpuFirmware IntelNpuFirmware::parse(ConstByteView file, IntelNpuIp ip, uint
   else fw.sched_mode = kIntelNpuSchedHw;
   parse_preemption(fw, preempt1, preempt1_max, preempt2, preempt2_max);
 
-  if (ro_start && !image_range.contains(ro_start, ro_size)) return fail(IntelNpuFirmwareError::ReadOnlySection);
+  if (ro_start && !image_range.contains(ro_start, ro_size)) [[unlikely]] return fail(IntelNpuFirmwareError::ReadOnlySection);
   fw.read_only_addr = ro_start;
   fw.read_only_size = ro_size;
   fw.error = IntelNpuFirmwareError::None;
@@ -249,7 +249,7 @@ IntelNpuBootParamsError IntelNpuBoot::update_warm(ByteView page, uint64_t reside
 
 bool IntelNpuBoot::load_image(ByteView runtime, const IntelNpuFirmware& fw) {
   if (!fw.valid() || runtime.size() != fw.runtime_size || fw.image.size() != fw.image_size) return false;
-  if (fw.image_load_offset > runtime.size() || fw.image_size > runtime.size() - fw.image_load_offset) return false;
+  if (fw.image_load_offset > runtime.size() || fw.image_size > runtime.size() - fw.image_load_offset) [[unlikely]] return false;
   runtime.fill(0);
   return runtime.subview(fw.image_load_offset, fw.image_size).copy_from(fw.image);
 }

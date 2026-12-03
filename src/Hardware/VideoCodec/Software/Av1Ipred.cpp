@@ -585,7 +585,7 @@ void cfl_ac_impl(ArrayView<int16_t> ac, PixelView ypx, int w_pad, int h_pad, int
 bool cfl_ac(PixelLayout layout, ArrayView<int16_t> ac, PixelView y, int w_pad, int h_pad, int cw, int ch) {
     if (cw < 4 || ch < 4 || cw > 32 || ch > 32 || (cw & (cw - 1)) || (ch & (ch - 1))) return false;
     if (w_pad < 0 || h_pad < 0 || w_pad * 4 >= cw || h_pad * 4 >= ch) return false;
-    if (ac.size() < static_cast<uint64_t>(cw) * static_cast<uint64_t>(ch)) return false;
+    if (ac.size() < static_cast<uint64_t>(cw) * static_cast<uint64_t>(ch)) [[unlikely]] return false;
     switch (layout) {
         case PIXEL_LAYOUT_I420: cfl_ac_impl(ac, y, w_pad, h_pad, cw, ch, 1, 1); return true;
         case PIXEL_LAYOUT_I422: cfl_ac_impl(ac, y, w_pad, h_pad, cw, ch, 1, 0); return true;
@@ -596,7 +596,7 @@ bool cfl_ac(PixelLayout layout, ArrayView<int16_t> ac, PixelView y, int w_pad, i
 
 bool cfl_pred(IntraPredMode mode, PixelView dst, const IntraEdge& edge, int width, int height, ArrayView<const int16_t> ac, int alpha,
               int bitdepth_max) {
-    if (ac.size() < static_cast<uint64_t>(width) * static_cast<uint64_t>(height)) return false;
+    if (ac.size() < static_cast<uint64_t>(width) * static_cast<uint64_t>(height)) [[unlikely]] return false;
     int dc;
     switch (mode) {
         case DC_PRED: dc = static_cast<int>(dc_gen(edge, width, height)); break;
@@ -627,7 +627,7 @@ bool pal_idx_finish(ArrayView<uint8_t> dst, ArrayView<const uint8_t> src, int bw
     if (!valid_block(bw) || !valid_block(bh) || w < 4 || w > bw || (w & 3) || h < 4 || h > bh || (h & 3)) return false;
     const uint64_t dst_w = static_cast<uint64_t>(w) / 2;
     const uint64_t dst_bw = static_cast<uint64_t>(bw) / 2;
-    if (src.size() < static_cast<uint64_t>(bw) * static_cast<uint64_t>(bh) || dst.size() < dst_bw * static_cast<uint64_t>(bh)) return false;
+    if (src.size() < static_cast<uint64_t>(bw) * static_cast<uint64_t>(bh) || dst.size() < dst_bw * static_cast<uint64_t>(bh)) [[unlikely]] return false;
 
     for (int y = 0; y < h; y++) {
         const uint64_t srow = static_cast<uint64_t>(y) * static_cast<uint64_t>(bw);

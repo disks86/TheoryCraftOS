@@ -210,7 +210,7 @@ void PageRasterizer::release_buffers() {
 
 bool PageRasterizer::draw(const Request& r) {
   if (!r.width || !r.height || uint64_t{r.width} * r.height > (uint64_t{1} << 24)) return false;
-  if (!ensure_buffers(r.width, r.height)) return false;
+  if (!ensure_buffers(r.width, r.height)) [[unlikely]] return false;
   const Rect2D whole{0, 0, r.width, r.height};
   Rect2D area = whole;
   const bool full = !drawn_any_ || r.version != drawn_version_ || r.scroll_y != drawn_scroll_ || r.all_nodes;

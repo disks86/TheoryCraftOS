@@ -54,7 +54,7 @@ bool put_ipv4(ByteBuffer& out, const network::Ipv4Address& address) {
   const uint32_t v = address.value();
   for (uint32_t i = 0; i < 4; ++i) {
     if (i != 0 && !out.put8('.')) return false;
-    if (!put_number(out, (v >> (24 - 8 * i)) & 0xFF)) return false;
+    if (!put_number(out, (v >> (24 - 8 * i)) & 0xFF)) [[unlikely]] return false;
   }
   return true;
 }
@@ -78,7 +78,7 @@ bool put_ipv6(ByteBuffer& out, const network::Ipv6Address& address) {
 // resolv.conf as the network configuration has it now: the DNS server of each interface that has one, IPv4 ones first. With no network (or no server)
 // the file names none, and a C library then asks the machine itself, where nobody answers.
 bool resolver_configuration(ByteBuffer& out) {
-  if (!put(out, StringView(kMarker))) return false;
+  if (!put(out, StringView(kMarker))) [[unlikely]] return false;
   SocketManager* sockets = system_sockets();
   uint32_t servers = 0;
   if (sockets) {
@@ -177,7 +177,7 @@ bool read_whole(filesystem::IFileSystem& fs, StringView host_path, uint64_t limi
   if (fs.open_file(host_path, OpenMode::Read, &file) != Status::Ok || !file) return false;
   const uint64_t size = file->size() < limit ? file->size() : limit;
   out->clear();
-  if (!out->put_zeros(size)) return false;
+  if (!out->put_zeros(size)) [[unlikely]] return false;
   uint64_t got = 0;
   if (size != 0 && (file->read(0, out->writable_view(), &got) != Status::Ok || got != size)) return false;
   return true;

@@ -239,7 +239,7 @@ AmdGmc8::Result AmdGmc8::start(const AmdGmc8GartPlan& plan, const Memory& memory
   if (!plan.ok || !memory.table.valid() || memory.table.length() < plan.table_bytes || (memory.table_gpu_address & (kAmdGmc8PageBytes - 1)) != 0 ||
       (memory.table.address() & (kAmdGmc8PageBytes - 1)) != 0 || memory.table_gpu_address > kAmdGmc8McMask || (memory.dummy_page_gpu_address & (kAmdGmc8PageBytes - 1)) != 0 ||
       memory.dummy_page_gpu_address > kAmdGmc8McMask || (memory.scratch_page_gpu_address & (kAmdGmc8PageBytes - 1)) != 0 || memory.scratch_page_gpu_address > kAmdGmc8McMask ||
-      config_.block_size < 9 || config_.vm_size_gb == 0 || config_.fragment_size > 0xFF)
+      config_.block_size < 9 || config_.vm_size_gb == 0 || config_.fragment_size > 0xFF) [[unlikely]]
     return Result::BadArgument;
   plan_ = plan;
   memory_ = memory;
@@ -255,7 +255,7 @@ AmdGmc8::Result AmdGmc8::start(const AmdGmc8GartPlan& plan, const Memory& memory
 }
 
 AmdGmc8::Result AmdGmc8::program_apertures(const AmdGmc8GartPlan& plan, uint64_t scratch_page_gpu_address, bool lock_out_vga, uint32_t timeout_us) {
-  if (plan.vram_end <= plan.vram_start || plan.vram_end > kAmdGmc8McMask || (scratch_page_gpu_address & (kAmdGmc8PageBytes - 1)) != 0 || scratch_page_gpu_address > kAmdGmc8McMask)
+  if (plan.vram_end <= plan.vram_start || plan.vram_end > kAmdGmc8McMask || (scratch_page_gpu_address & (kAmdGmc8PageBytes - 1)) != 0 || scratch_page_gpu_address > kAmdGmc8McMask) [[unlikely]]
     return Result::BadArgument;
   plan_ = plan;
   memory_ = Memory();

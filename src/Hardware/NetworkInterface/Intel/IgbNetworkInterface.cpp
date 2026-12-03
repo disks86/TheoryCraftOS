@@ -195,9 +195,9 @@ bool IgbNetworkInterface::initialize() {
 
   MacAddress before{};
   const bool had_mac = read_mac(regs(), &before);
-  if (!reset()) return false;
+  if (!reset()) [[unlikely]] return false;
   if (!read_mac(regs(), &mac_)) {
-    if (!had_mac) return false;
+    if (!had_mac) [[unlikely]] return false;
     mac_ = before;
     write_mac(regs(), mac_);
   }
@@ -214,11 +214,11 @@ bool IgbNetworkInterface::initialize() {
   regs().write32(kMrqc, 0);
   queues_ = igb_receive_queues(model_->kind);
   for (uint32_t q = 0; q < queues_; ++q)
-    if (!start_receive_queue(q)) return false;
+    if (!start_receive_queue(q)) [[unlikely]] return false;
   rx_turn_ = 0;
 
   for (uint32_t q = 0; q < queues_; ++q)
-    if (!start_transmit_queue(q)) return false;
+    if (!start_transmit_queue(q)) [[unlikely]] return false;
 
   regs().set_bits32(kRxcsum, kRxcsumIp | kRxcsumTcpUdp);
   receive_control_ = kRctlEnable | kRctlBroadcast | kRctlStripCrc;
@@ -378,7 +378,7 @@ bool IgbNetworkInterface::enable_interrupts(NetworkWake wake, void* context) {
   if (interrupts_enabled()) return true;
   if (model_->kind != IgbKind::I82575 && enable_msix(wake, context)) return true;
   if (model_->kind != IgbKind::I82575) regs().write32(kIvar0, kIvarQueue0ToVector0);
-  if (!interrupts_.enable(*device_, wake, context)) return false;
+  if (!interrupts_.enable(*device_, wake, context)) [[unlikely]] return false;
   write_throttle();
   return true;
 }
@@ -480,7 +480,7 @@ bool IgbNetworkInterface::send(ConstByteView frame, TransmitChecksum checksum, u
     const ByteView buffer = tx_buffer(queue, slot).first(piece);
     buffer.copy_from(frame.subview(offset, piece));
     if (n == 0) {
-      if (segment && !prepare_tso_headers(buffer, layout)) return false;  // (cannot fail: the layout was checked)
+      if (segment && !prepare_tso_headers(buffer, layout)) [[unlikely]] return false;  // (cannot fail: the layout was checked)
       if (!hardware && checksum.requested() && !finish_transmit_checksum(buffer.first(frame.size()), checksum)) {
         ++stats_.send_failures;
         return false;

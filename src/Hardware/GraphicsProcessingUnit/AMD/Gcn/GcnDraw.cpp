@@ -31,23 +31,23 @@ struct Region {
 };
 
 bool fill(List<uint32_t>& list, uint64_t count) {
-  if (!list.reserve(count)) return false;
+  if (!list.reserve(count)) [[unlikely]] return false;
   for (uint64_t i = 0; i < count; ++i)
-    if (!list.push_back(0u)) return false;
+    if (!list.push_back(0u)) [[unlikely]] return false;
   return true;
 }
 
 bool fill_f(List<float>& list, uint64_t count) {
-  if (!list.reserve(count)) return false;
+  if (!list.reserve(count)) [[unlikely]] return false;
   for (uint64_t i = 0; i < count; ++i)
-    if (!list.push_back(0.0f)) return false;
+    if (!list.push_back(0.0f)) [[unlikely]] return false;
   return true;
 }
 
 bool fill_bytes(List<uint8_t>& list, uint64_t count) {
-  if (!list.reserve(count)) return false;
+  if (!list.reserve(count)) [[unlikely]] return false;
   for (uint64_t i = 0; i < count; ++i)
-    if (!list.push_back(uint8_t{0})) return false;
+    if (!list.push_back(uint8_t{0})) [[unlikely]] return false;
   return true;
 }
 
@@ -300,29 +300,29 @@ DrawStatus draw(allocators::IAllocator& allocator, const DrawCall& call, Framebu
   DrawStats local;
   DrawStats& st = stats ? *stats : local;
   st = DrawStats();
-  if (!target.valid() || call.vertex_info.fragment || !call.pixel_info.fragment || call.vertex_code.size() == 0 || call.pixel_code.size() == 0) return DrawStatus::BadInput;
-  if (call.indices.size() % 3 != 0 || call.vertex_stride == 0 || call.vertex_stride > 16383 || (call.vertex_stride & 3) != 0 || call.vertex_data.size() == 0) return DrawStatus::BadInput;
-  if (call.vertex_info.const_rows > call.vertex_constants.size() / 4 || call.pixel_info.const_rows > call.pixel_constants.size() / 4) return DrawStatus::BadInput;
-  if (call.indices.size() > 0x10000000u) return DrawStatus::BadInput;
+  if (!target.valid() || call.vertex_info.fragment || !call.pixel_info.fragment || call.vertex_code.size() == 0 || call.pixel_code.size() == 0) [[unlikely]] return DrawStatus::BadInput;
+  if (call.indices.size() % 3 != 0 || call.vertex_stride == 0 || call.vertex_stride > 16383 || (call.vertex_stride & 3) != 0 || call.vertex_data.size() == 0) [[unlikely]] return DrawStatus::BadInput;
+  if (call.vertex_info.const_rows > call.vertex_constants.size() / 4 || call.pixel_info.const_rows > call.pixel_constants.size() / 4) [[unlikely]] return DrawStatus::BadInput;
+  if (call.indices.size() > 0x10000000u) [[unlikely]] return DrawStatus::BadInput;
   const uint64_t vertex_count = static_cast<uint64_t>(call.vertex_data.size()) * 4 / call.vertex_stride;
   for (const uint32_t index : call.indices)
-    if (index >= vertex_count) return DrawStatus::BadInput;
+    if (index >= vertex_count) [[unlikely]] return DrawStatus::BadInput;
   for (uint32_t a = 0; a < abi::kMaxAttributes; ++a) {
     const VertexAttribute& at = call.attributes[a];
     if (!(call.vertex_info.attributes_used >> a & 1)) continue;
-    if (at.components < 1 || at.components > 4 || at.offset > call.vertex_stride || call.vertex_stride - at.offset < at.components * 4u) return DrawStatus::BadInput;
+    if (at.components < 1 || at.components > 4 || at.offset > call.vertex_stride || call.vertex_stride - at.offset < at.components * 4u) [[unlikely]] return DrawStatus::BadInput;
   }
 
   const BlendState& bl = call.blend;
   const DepthStencilState& ds = call.depth_stencil;
   const bool depth_used = ds.depth_test || ds.depth_write || ds.stencil_test || ds.depth_bounds;
-  if (bl.uses_second_source() && call.pixel_info.color_outputs < 2) return DrawStatus::BadInput;           // (dual source factors need the shader's second colour)
-  if (!factor_ok(bl.color_src) || !factor_ok(bl.color_dst) || !factor_ok(bl.alpha_src) || !factor_ok(bl.alpha_dst) || bl.color_op > 4 || bl.alpha_op > 4 || (bl.write_mask & ~0xFu) != 0)
+  if (bl.uses_second_source() && call.pixel_info.color_outputs < 2) [[unlikely]] return DrawStatus::BadInput;           // (dual source factors need the shader's second colour)
+  if (!factor_ok(bl.color_src) || !factor_ok(bl.color_dst) || !factor_ok(bl.alpha_src) || !factor_ok(bl.alpha_dst) || bl.color_op > 4 || bl.alpha_op > 4 || (bl.write_mask & ~0xFu) != 0) [[unlikely]]
     return DrawStatus::BadInput;
   const StencilFace& bk = ds.back;
-  if (ds.depth_func > 7 || ds.stencil_func > 7 || ds.fail_op > 9 || ds.zpass_op > 9 || ds.zfail_op > 9 || bk.func > 7 || bk.fail_op > 9 || bk.zpass_op > 9 || bk.zfail_op > 9) return DrawStatus::BadInput;
-  if (!(ds.bounds_min == ds.bounds_min) || !(ds.bounds_max == ds.bounds_max)) return DrawStatus::BadInput;
-  if (depth_used && (!call.depth || !call.depth->valid() || call.depth->width() != target.width() || call.depth->height() != target.height())) return DrawStatus::BadInput;
+  if (ds.depth_func > 7 || ds.stencil_func > 7 || ds.fail_op > 9 || ds.zpass_op > 9 || ds.zfail_op > 9 || bk.func > 7 || bk.fail_op > 9 || bk.zpass_op > 9 || bk.zfail_op > 9) [[unlikely]] return DrawStatus::BadInput;
+  if (!(ds.bounds_min == ds.bounds_min) || !(ds.bounds_max == ds.bounds_max)) [[unlikely]] return DrawStatus::BadInput;
+  if (depth_used && (!call.depth || !call.depth->valid() || call.depth->width() != target.width() || call.depth->height() != target.height())) [[unlikely]] return DrawStatus::BadInput;
 
   Machine m(allocator);
   m.blend_ = &call.blend;
@@ -335,7 +335,7 @@ DrawStatus draw(allocators::IAllocator& allocator, const DrawCall& call, Framebu
   m.table_.base = kTableAddr;
   m.vertices_.base = kVertexBufferAddr;
   if (!fill(m.vertex_const_.words, call.vertex_constants.size()) || !fill(m.pixel_const_.words, call.pixel_constants.size()) || !fill(m.table_.words, abi::kTableBytes / 4) ||
-      !fill(m.vertices_.words, call.vertex_data.size()))
+      !fill(m.vertices_.words, call.vertex_data.size())) [[unlikely]]
     return DrawStatus::OutOfMemory;
   for (uint64_t i = 0; i < call.vertex_constants.size(); ++i) {
     union { float f; uint32_t u; } c;
@@ -370,7 +370,7 @@ DrawStatus draw(allocators::IAllocator& allocator, const DrawCall& call, Framebu
   m.slots_ = static_cast<uint32_t>(call.indices.size());
   m.param_count_ = call.vertex_info.param_exports;
   if (m.slots_ == 0) return DrawStatus::Ok;
-  if (!fill_f(m.positions_, static_cast<uint64_t>(m.slots_) * 4) || !fill_f(m.params_, static_cast<uint64_t>(m.slots_) * m.param_count_ * 4)) return DrawStatus::OutOfMemory;
+  if (!fill_f(m.positions_, static_cast<uint64_t>(m.slots_) * 4) || !fill_f(m.params_, static_cast<uint64_t>(m.slots_) * m.param_count_ * 4)) [[unlikely]] return DrawStatus::OutOfMemory;
 
   // the vertex shader
   Wave w;
@@ -383,7 +383,7 @@ DrawStatus draw(allocators::IAllocator& allocator, const DrawCall& call, Framebu
     w.sgpr[3] = 0;
     for (uint32_t l = 0; l < lanes; ++l) w.vgpr[0][l] = call.indices[base + l];
     m.batch_base_ = base;
-    if (w.run(call.vertex_code, m) != Status::Done) return DrawStatus::ShaderFault;
+    if (w.run(call.vertex_code, m) != Status::Done) [[unlikely]] return DrawStatus::ShaderFault;
     ++st.vertex_waves;
   }
 
@@ -512,10 +512,10 @@ DrawStatus draw(allocators::IAllocator& allocator, const DrawCall& call, Framebu
         pi[pending] = q1 / sum;
         pj[pending] = q2 / sum;
         pz[pending] = z;
-        if (++pending == kWaveSize && !flush()) return DrawStatus::ShaderFault;
+        if (++pending == kWaveSize && !flush()) [[unlikely]] return DrawStatus::ShaderFault;
       }
     }
-    if (!flush()) return DrawStatus::ShaderFault;
+    if (!flush()) [[unlikely]] return DrawStatus::ShaderFault;
   }
   return DrawStatus::Ok;
 }

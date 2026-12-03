@@ -152,7 +152,7 @@ SmbusStatus read_range(ISmbusController& smbus, uint8_t address, uint8_t first, 
   for (uint16_t i = 0; i < count; ++i) {
     uint8_t value = 0;
     const SmbusStatus status = smbus.read_byte_data(address, static_cast<uint8_t>(first + i), &value);
-    if (status != SmbusStatus::Ok) return status;
+    if (status != SmbusStatus::Ok) [[unlikely]] return status;
     store(image, static_cast<uint16_t>(base + first + i), value);
   }
   return SmbusStatus::Ok;
@@ -198,10 +198,10 @@ class HubReader {
   SmbusStatus read(uint16_t offset, uint8_t count, SpdImage* image) {
     for (uint16_t i = 0; i < count; ++i) {
       const uint16_t at = static_cast<uint16_t>(offset + i);
-      if (!select(static_cast<uint8_t>(at / 128))) return SmbusStatus::Failed;
+      if (!select(static_cast<uint8_t>(at / 128))) [[unlikely]] return SmbusStatus::Failed;
       uint8_t value = 0;
       const SmbusStatus status = smbus_.read_byte_data(address_, static_cast<uint8_t>(kHubNvmWindow | (at & 0x7F)), &value);
-      if (status != SmbusStatus::Ok) return status;
+      if (status != SmbusStatus::Ok) [[unlikely]] return status;
       store(image, at, value);
     }
     return SmbusStatus::Ok;
@@ -239,23 +239,23 @@ bool spd_decode(ConstByteView spd, SpdModule* out) {
 
 SmbusStatus spd_read(ISmbusController& smbus, uint8_t slot, SpdImage* image) {
   *image = SpdImage();
-  if (slot > 7) return SmbusStatus::BadArgument;
+  if (slot > 7) [[unlikely]] return SmbusStatus::BadArgument;
   const uint8_t address = static_cast<uint8_t>(kSpdAddress + slot);
 
   uint8_t mr0 = 0, mr1 = 0;
   SmbusStatus status = smbus.read_byte_data(address, kHubMr0, &mr0);
-  if (status != SmbusStatus::Ok) return status;
+  if (status != SmbusStatus::Ok) [[unlikely]] return status;
   status = smbus.read_byte_data(address, kHubMr1, &mr1);
-  if (status != SmbusStatus::Ok) return status;
+  if (status != SmbusStatus::Ok) [[unlikely]] return status;
 
   if (mr0 == 0x51 && mr1 == 0x18) {   // an SPD5118 hub's device type
     uint8_t mode = 0;
     status = smbus.read_byte_data(address, kHubLegacyMode, &mode);
-    if (status != SmbusStatus::Ok) return status;
-    if (mode & kHubTwoByteAddressing) return SmbusStatus::Failed;   // left in I3C-style 2-byte addressing: byte-data reads cannot reach the EEPROM
+    if (status != SmbusStatus::Ok) [[unlikely]] return status;
+    if (mode & kHubTwoByteAddressing) [[unlikely]] return SmbusStatus::Failed;   // left in I3C-style 2-byte addressing: byte-data reads cannot reach the EEPROM
     HubReader hub(smbus, address, mode);
     status = hub.read(0, 22, image);
-    if (status != SmbusStatus::Ok) return status;
+    if (status != SmbusStatus::Ok) [[unlikely]] return status;
     (void)hub.read(234, 2, image);   // organisation (page 1) and maker (page 4): best effort, a write-protected hub keeps its page
     (void)hub.read(512, 2, image);
     return SmbusStatus::Ok;
@@ -264,12 +264,12 @@ SmbusStatus spd_read(ISmbusController& smbus, uint8_t slot, SpdImage* image) {
   // An EEPROM: byte 2 is the memory type. A DDR4 module may have been left on page 1 (bytes 256..511), where byte 2 is not the type.
   uint8_t type = 0;
   status = smbus.read_byte_data(address, 2, &type);
-  if (status != SmbusStatus::Ok) return status;
+  if (status != SmbusStatus::Ok) [[unlikely]] return status;
   uint8_t original_page = 0;
   if (type != kTypeDdr3 && type != kTypeDdr4) {
     if (ee1004_page(smbus, &original_page) == SmbusStatus::Ok && original_page == 1 && ee1004_select(smbus, 0)) {
       status = smbus.read_byte_data(address, 2, &type);
-      if (status != SmbusStatus::Ok) {
+      if (status != SmbusStatus::Ok) [[unlikely]] {
         ee1004_select(smbus, 1);
         return status;
       }

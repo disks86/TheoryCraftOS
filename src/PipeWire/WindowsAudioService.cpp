@@ -79,12 +79,12 @@ WindowsAudioService::Owner* WindowsAudioService::owner_locked(uint64_t pid, bool
     if (o->pid == pid) return o.get();
   if (!create) return nullptr;
   UniquePointer<Owner> o = UniquePointer<Owner>::make(allocator_, allocator_);
-  if (!o) return nullptr;
+  if (!o) [[unlikely]] return nullptr;
   o->pid = pid;
   o->client = graph_.add_client(Origin::Windows, pid, "tcos-winmm", "tcos-winmm");
   if (!o->client) return nullptr;
   Owner* raw = o.get();
-  if (!owners_.push_back(util::move(o))) {
+  if (!owners_.push_back(util::move(o))) [[unlikely]] {
     graph_.remove_client(raw->client);
     return nullptr;
   }
@@ -226,7 +226,7 @@ uint32_t WindowsAudioService::volume_node(uint64_t pid, uint32_t stream, uint32_
 uint32_t WindowsAudioService::set_volume(uint64_t pid, uint32_t stream, uint32_t left, uint32_t right) {
   uint32_t node = 0;
   const uint32_t st = volume_node(pid, stream, &node);
-  if (st != kSuccess) return st;
+  if (st != kSuccess) [[unlikely]] return st;
   if (left > 0xFFFF) left = 0xFFFF;
   if (right > 0xFFFF) right = 0xFFFF;
   float volume = 1.0f;
@@ -241,7 +241,7 @@ uint32_t WindowsAudioService::get_volume(uint64_t pid, uint32_t stream, uint32_t
   *mute = false;
   uint32_t node = 0;
   const uint32_t st = volume_node(pid, stream, &node);
-  if (st != kSuccess) return st;
+  if (st != kSuccess) [[unlikely]] return st;
   float l = 1.0f, r = 1.0f;
   if (!graph_.get_balance(node, &l, &r, mute)) return kInvalidHandle;
   if (l > 1.0f) l = 1.0f;
@@ -254,7 +254,7 @@ uint32_t WindowsAudioService::get_volume(uint64_t pid, uint32_t stream, uint32_t
 uint32_t WindowsAudioService::set_mute(uint64_t pid, uint32_t stream, bool mute) {
   uint32_t node = 0;
   const uint32_t st = volume_node(pid, stream, &node);
-  if (st != kSuccess) return st;
+  if (st != kSuccess) [[unlikely]] return st;
   float volume = 1.0f;
   bool was = false;
   if (!graph_.get_volume(node, &volume, &was)) return kInvalidHandle;
@@ -389,7 +389,7 @@ uint32_t WindowsAudioService::call(process::Process& p, const process::SyscallRe
       uint32_t left = 0, right = 0;
       bool mute = false;
       const uint32_t st = get_volume(pid, stream, &left, &right, &mute);
-      if (st != kSuccess) return st;
+      if (st != kSuccess) [[unlikely]] return st;
       return put(6, mute ? 1 : 0) && put(7, left | uint64_t{right} << 16) ? kSuccess : kAccessViolation;
     }
     case kSetMute: return set_mute(pid, stream, a[2] != 0);

@@ -36,7 +36,7 @@ constexpr IwlPciDevice kDevices[] = {
 // appends text; false if it does not fit (the terminating zero included)
 bool put(char* out, uint32_t capacity, uint32_t* at, const char* text) {
   for (uint32_t i = 0; text[i]; ++i) {
-    if (*at + 1 >= capacity) return false;
+    if (*at + 1 >= capacity) [[unlikely]] return false;
     out[(*at)++] = text[i];
   }
   out[*at] = 0;
@@ -70,7 +70,7 @@ bool iwl_firmware_file_name(const char* prefix, uint32_t api, char* out, uint32_
   if (capacity == 0) return false;
   out[0] = 0;
   uint32_t at = 0;
-  if (!put(out, capacity, &at, prefix) || !put(out, capacity, &at, "-")) return false;
+  if (!put(out, capacity, &at, prefix) || !put(out, capacity, &at, "-")) [[unlikely]] return false;
   char digits[12];
   uint32_t n = 0;
   do { digits[n++] = static_cast<char>('0' + api % 10); api /= 10; } while (api != 0 && n < 11);

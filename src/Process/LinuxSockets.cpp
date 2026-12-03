@@ -86,17 +86,17 @@ struct Sock {
 // The socket behind a descriptor. 0, or -errno.
 int64_t socket_of(Process& p, uint64_t fd, Sock* out) {
   const DescriptorKind kind = p.files().kind(fd);
-  if (kind == DescriptorKind::Closed) return -kEbadf;
+  if (kind == DescriptorKind::Closed) [[unlikely]] return -kEbadf;
   if (kind != DescriptorKind::UnixSocket) return -kEnotsock;
   out->m = system_unix_sockets();
-  if (!out->m) return -kEbadf;
+  if (!out->m) [[unlikely]] return -kEbadf;
   out->id = uint32_t(p.files().token(fd));
   return 0;
 }
 
 bool read_u32(Process& p, uint64_t at, uint32_t* out) {
   uint8_t b[4];
-  if (!p.read_user(at, ByteView(b, 4))) return false;
+  if (!p.read_user(at, ByteView(b, 4))) [[unlikely]] return false;
   *out = uint32_t(b[0]) | uint32_t(b[1]) << 8 | uint32_t(b[2]) << 16 | uint32_t(b[3]) << 24;
   return true;
 }
@@ -138,10 +138,10 @@ int64_t run_blocking(Process& p, const Sock& s, bool sending, bool dont_wait, Op
 
 // Reads the program's sockaddr_un (`length` bytes at `address`). *unspecified (when given) says it was AF_UNSPEC (connect(): dissolve a datagram association).
 int64_t read_name(Process& p, uint64_t address, uint64_t length, UnixName* name, bool* unspecified = nullptr) {
-  if (length > kSockaddrUnSize || length < 2) return -kEinval;
-  if (address == 0) return -kEfault;
+  if (length > kSockaddrUnSize || length < 2) [[unlikely]] return -kEinval;
+  if (address == 0) [[unlikely]] return -kEfault;
   uint8_t bytes[kSockaddrUnSize];
-  if (!p.read_user(address, ByteView(bytes, length))) return -kEfault;
+  if (!p.read_user(address, ByteView(bytes, length))) [[unlikely]] return -kEfault;
   const UnixAddressResult r = parse_unix_address(ConstByteView(bytes, length), name);
   if (r == UnixAddressResult::WrongFamily && unspecified && bytes[0] == 0 && bytes[1] == 0) { *unspecified = true; return 0; }
   return r == UnixAddressResult::Ok ? 0 : -kEinval;
@@ -155,7 +155,7 @@ int64_t host_of(Process& p, const UnixName& name, String* host) {
   if (!files.attached()) return -kEnoent;
   String virtual_path(files.allocator());
   const PathResult r = files.resolve(name.text(), &virtual_path);
-  if (r == PathResult::TooLong) return -kEnametoolong;
+  if (r == PathResult::TooLong) [[unlikely]] return -kEnametoolong;
   if (r != PathResult::Ok) return -kEnoent;
   return files.host_path_of(virtual_path.view(), host) ? 0 : -kEnomem;
 }
@@ -173,17 +173,17 @@ int64_t require_file(Process& p, StringView host) {
 int64_t write_name(Process& p, uint64_t address, uint64_t length_at, const UnixName& name) {
   if (address == 0 || length_at == 0) return 0;
   uint32_t capacity = 0;
-  if (!read_u32(p, length_at, &capacity)) return -kEfault;
-  if (int32_t(capacity) < 0) return -kEinval;
+  if (!read_u32(p, length_at, &capacity)) [[unlikely]] return -kEfault;
+  if (int32_t(capacity) < 0) [[unlikely]] return -kEinval;
   uint8_t bytes[kSockaddrUnSize + 1];
   const uint32_t n = write_unix_address(ByteView(bytes, capacity < sizeof(bytes) ? capacity : sizeof(bytes)), name);
-  if (n != 0 && !p.write_user(address, ConstByteView(bytes, n))) return -kEfault;
+  if (n != 0 && !p.write_user(address, ConstByteView(bytes, n))) [[unlikely]] return -kEfault;
   return p.write_user_u32(length_at, unix_address_size(name)) ? 0 : -kEfault;
 }
 
 uint64_t give_fd(Process& p, UnixSocketManager& m, uint32_t id, bool close_on_exec, bool non_blocking) {
   const int64_t slot = p.files().open_token(DescriptorKind::UnixSocket, id);
-  if (slot < 0) { m.release(id); return error(kEmfile); }
+  if (slot < 0) [[unlikely]] { m.release(id); return error(kEmfile); }
   p.files().set_close_on_exec(uint64_t(slot), close_on_exec);
   if (non_blocking) { Hold hold(m); m.set_non_blocking_locked(id, true); }
   return uint64_t(slot);
@@ -196,14 +196,14 @@ int64_t read_iovecs(Process& p, uint64_t iov, uint64_t count, ByteBuffer* raw, u
   *total = 0;
   if (count > kIovMax) return -kEmsgsize;
   if (count == 0) return 0;
-  if (iov == 0) return -kEfault;
-  if (!raw->put_zeros(count * 16)) return -kEnomem;
-  if (!p.read_user(iov, raw->writable_view())) return -kEfault;
+  if (iov == 0) [[unlikely]] return -kEfault;
+  if (!raw->put_zeros(count * 16)) [[unlikely]] return -kEnomem;
+  if (!p.read_user(iov, raw->writable_view())) [[unlikely]] return -kEfault;
   ByteReader in(raw->view());
   for (uint64_t i = 0; i < count; ++i) {
     in.le64();
     const uint64_t length = in.le64();
-    if (length > kMaxIoBytes - *total) return -kEinval;
+    if (length > kMaxIoBytes - *total) [[unlikely]] return -kEinval;
     *total += length;
   }
   return 0;
@@ -219,7 +219,7 @@ bool walk_iovecs(Process& p, ConstByteView raw, uint64_t from, ByteView data, bo
     const uint64_t take = length - from < data.size() - done ? length - from : data.size() - done;
     if (base > ~uint64_t{0} - from) return false;
     const bool ok = gather ? p.read_user(base + from, data.subview(done, take)) : p.write_user(base + from, ConstByteView(data.subview(done, take)));
-    if (!ok) return false;
+    if (!ok) [[unlikely]] return false;
     done += take;
     from = 0;
   }
@@ -238,15 +238,15 @@ int64_t send_core(Process& p, const Sock& s, ConstByteView iovs, uint64_t total,
   UnixType type = UnixType::Stream;
   {
     Hold hold(*s.m);
-    if (!s.m->type_locked(s.id, &type)) return -kEbadf;
+    if (!s.m->type_locked(s.id, &type)) [[unlikely]] return -kEbadf;
   }
   String host(s.m->allocator());
   UnixSocketManager::Destination destination;
   if (to) {
-    if (const int64_t r = host_of(p, *to, &host); r < 0) return r;
+    if (const int64_t r = host_of(p, *to, &host); r < 0) [[unlikely]] return r;
     if (to->kind == UnixName::Kind::Path && type == UnixType::Datagram)
-      if (const int64_t r = require_file(p, host.view()); r < 0) return r;
-    if (to->kind == UnixName::Kind::Unnamed) return -kEinval;
+      if (const int64_t r = require_file(p, host.view()); r < 0) [[unlikely]] return r;
+    if (to->kind == UnixName::Kind::Unnamed) [[unlikely]] return -kEinval;
     destination.name = to;
     destination.host_path = host.view();
   }
@@ -255,15 +255,15 @@ int64_t send_core(Process& p, const Sock& s, ConstByteView iovs, uint64_t total,
   ByteBuffer staging(s.m->allocator());
   if (type != UnixType::Stream) {
     if (total > UnixSocketManager::kBufferBytes) return -kEmsgsize;
-    if (!staging.put_zeros(total)) return -kEnomem;
-    if (!walk_iovecs(p, iovs, 0, staging.writable_view(), true)) return -kEfault;
+    if (!staging.put_zeros(total)) [[unlikely]] return -kEnomem;
+    if (!walk_iovecs(p, iovs, 0, staging.writable_view(), true)) [[unlikely]] return -kEfault;
     uint32_t sent = 0;
     const int64_t r = run_blocking(p, s, true, dont_wait, [&] {
       return s.m->send_locked(s.id, staging.view(), to ? &destination : nullptr, pid, rights, &sent);
     });
     return r < 0 ? r : int64_t(sent);
   }
-  if (to) {      // (a stream socket cannot be given an address: EISCONN if connected, EOPNOTSUPP if not)
+  if (to) [[unlikely]] {      // (a stream socket cannot be given an address: EISCONN if connected, EOPNOTSUPP if not)
     uint32_t sent = 0;
     Hold hold(*s.m);
     return errno_of(s.m->send_locked(s.id, ConstByteView(), &destination, pid, rights, &sent));
@@ -308,18 +308,18 @@ int64_t receive_core(Process& p, const Sock& s, ConstByteView iovs, uint64_t tot
   UnixType type = UnixType::Stream;
   {
     Hold hold(*s.m);
-    if (!s.m->type_locked(s.id, &type)) return -kEbadf;
+    if (!s.m->type_locked(s.id, &type)) [[unlikely]] return -kEbadf;
   }
   out->message = type != UnixType::Stream;
   const bool peek = (flags & kMsgPeek) != 0, dont_wait = (flags & kMsgDontwait) != 0;
   const bool wait_all = (flags & kMsgWaitall) && !peek && type == UnixType::Stream;
   ByteBuffer staging(s.m->allocator());
   const uint64_t first_size = total < UnixSocketManager::kBufferBytes ? total : UnixSocketManager::kBufferBytes;
-  if (!staging.put_zeros(first_size)) return -kEnomem;
+  if (!staging.put_zeros(first_size)) [[unlikely]] return -kEnomem;
   UnixSocketManager::Received received;
   int64_t r = run_blocking(p, s, false, dont_wait, [&] { return s.m->receive_locked(s.id, staging.writable_view(), peek, &received, rights); });
   if (r < 0) return r;
-  if (received.got && !walk_iovecs(p, iovs, 0, staging.writable_view().first(received.got), false)) return -kEfault;
+  if (received.got && !walk_iovecs(p, iovs, 0, staging.writable_view().first(received.got), false)) [[unlikely]] return -kEfault;
   out->got = received.got;
   out->message_size = received.message_size;
   out->from = received.from;
@@ -329,7 +329,7 @@ int64_t receive_core(Process& p, const Sock& s, ConstByteView iovs, uint64_t tot
     const uint64_t want = total - out->got < UnixSocketManager::kBufferBytes ? total - out->got : UnixSocketManager::kBufferBytes;
     r = run_blocking(p, s, false, dont_wait, [&] { return s.m->receive_locked(s.id, staging.writable_view().first(want), false, &received, rights); });
     if (r < 0) break;      // (what came so far is the answer)
-    if (received.got && !walk_iovecs(p, iovs, out->got, staging.writable_view().first(received.got), false)) return -kEfault;
+    if (received.got && !walk_iovecs(p, iovs, out->got, staging.writable_view().first(received.got), false)) [[unlikely]] return -kEfault;
     out->got += received.got;
     ended = received.end_of_file;
   }
@@ -358,34 +358,34 @@ uint32_t install_rights(Process& p, UnixSocketManager& m, Queue<UnixInFlight>& r
 // accepted and not needed (the receiver is told the sender's real process id anyway). 0, or -errno.
 int64_t collect_rights(Process& p, UnixSocketManager& m, uint64_t control, uint64_t length, Queue<UnixInFlight>* rights) {
   if (length == 0) return 0;
-  if (control == 0) return -kEfault;
-  if (length > 64 * 1024) return -kEinval;
+  if (control == 0) [[unlikely]] return -kEfault;
+  if (length > 64 * 1024) [[unlikely]] return -kEinval;
   ByteBuffer raw(m.allocator());
-  if (!raw.put_zeros(length)) return -kEnomem;
-  if (!p.read_user(control, raw.writable_view())) return -kEfault;
+  if (!raw.put_zeros(length)) [[unlikely]] return -kEnomem;
+  if (!p.read_user(control, raw.writable_view())) [[unlikely]] return -kEfault;
   uint64_t at = 0;
   while (length - at >= kCmsgHeader) {
     ByteReader header(raw.view().subview(at, kCmsgHeader));
     const uint64_t cmsg_length = header.le64();
     const uint32_t level = header.le32(), type = header.le32();
-    if (cmsg_length < kCmsgHeader || cmsg_length > length - at) return -kEinval;
-    if (level != kSolSocket) return -kEinval;
+    if (cmsg_length < kCmsgHeader || cmsg_length > length - at) [[unlikely]] return -kEinval;
+    if (level != kSolSocket) [[unlikely]] return -kEinval;
     const ConstByteView data = raw.view().subview(at + kCmsgHeader, cmsg_length - kCmsgHeader);
     if (type == kScmRights) {
       ByteReader fds(data);
       while (fds.remaining() >= 4) {
         const uint64_t fd = fds.le32();
         const DescriptorKind kind = p.files().kind(fd);
-        if (kind == DescriptorKind::Closed || fd >= ProcessFiles::kMaxDescriptors) return -kEbadf;
+        if (kind == DescriptorKind::Closed || fd >= ProcessFiles::kMaxDescriptors) [[unlikely]] return -kEbadf;
         if (rights->count() >= UnixSocketManager::kMaxRights) return -kEtoomanyrefs;
         UnixInFlight entry;
         entry.kind = kind;
         entry.object = p.files().shared_object(fd);
         entry.token = p.files().token(fd);
-        if (!rights->enqueue(static_cast<UnixInFlight&&>(entry))) return -kEnomem;
+        if (!rights->enqueue(static_cast<UnixInFlight&&>(entry))) [[unlikely]] return -kEnomem;
         descriptor_token_add(kind, rights->back()->token);
       }
-    } else if (type != kScmCredentials) {
+    } else if (type != kScmCredentials) [[unlikely]] {
       return -kEinval;
     }
     const uint64_t step = align8(cmsg_length);
@@ -426,7 +426,7 @@ uint64_t do_sendmsg(Process& p, uint64_t fd, uint64_t message, uint64_t flags) {
   Sock s;
   if (const int64_t r = socket_of(p, fd, &s); r < 0) return error(-r);
   Msghdr m;
-  if (!read_msghdr(p, message, &m)) return error(kEfault);
+  if (!read_msghdr(p, message, &m)) [[unlikely]] return error(kEfault);
   ByteBuffer raw(s.m->allocator());
   uint64_t total = 0;
   if (const int64_t r = read_iovecs(p, m.iov, m.iov_count, &raw, &total); r < 0) return error(-r);
@@ -462,7 +462,7 @@ uint64_t do_recvmsg(Process& p, uint64_t fd, uint64_t message, uint64_t flags, u
   Sock s;
   if (const int64_t r = socket_of(p, fd, &s); r < 0) return error(-r);
   Msghdr m;
-  if (!read_msghdr(p, message, &m)) return error(kEfault);
+  if (!read_msghdr(p, message, &m)) [[unlikely]] return error(kEfault);
   ByteBuffer raw(s.m->allocator());
   uint64_t total = 0;
   if (const int64_t r = read_iovecs(p, m.iov, m.iov_count, &raw, &total); r < 0) return error(-r);
@@ -504,16 +504,16 @@ uint64_t do_recvmsg(Process& p, uint64_t fd, uint64_t message, uint64_t flags, u
     }
   }
   if (cut) out_flags |= kMsgCtrunc;
-  if (control.size() != 0 && !p.write_user(m.control, control.view())) return error(kEfault);
+  if (control.size() != 0 && !p.write_user(m.control, control.view())) [[unlikely]] return error(kEfault);
   // msg_namelen, msg_controllen and msg_flags as they came out.
   uint32_t name_length = 0;
   if (m.name != 0) {
     uint8_t bytes[kSockaddrUnSize + 1];
     const uint32_t n = write_unix_address(ByteView(bytes, m.name_length < sizeof(bytes) ? m.name_length : sizeof(bytes)), got.from);
-    if (n && !p.write_user(m.name, ConstByteView(bytes, n))) return error(kEfault);
+    if (n && !p.write_user(m.name, ConstByteView(bytes, n))) [[unlikely]] return error(kEfault);
     name_length = got.message ? unix_address_size(got.from) : 0;
   }
-  if (!p.write_user_u32(message + 8, name_length) || !p.write_user_u64(message + 40, control.size()) || !p.write_user_u32(message + 48, out_flags))
+  if (!p.write_user_u32(message + 8, name_length) || !p.write_user_u64(message + 40, control.size()) || !p.write_user_u32(message + 48, out_flags)) [[unlikely]]
     return error(kEfault);
   const uint64_t result = (flags & kMsgTrunc) && got.message ? got.message_size : got.got;
   if (got_out) *got_out = uint32_t(result);
@@ -693,15 +693,15 @@ allocators::IAllocator* call_allocator(Process& p) {
 }
 
 uint64_t do_poll(Process& p, uint64_t fds, uint64_t count, uint64_t timeout_ns) {
-  if (count > kMaxPollFds) return error(kEinval);
+  if (count > kMaxPollFds) [[unlikely]] return error(kEinval);
   allocators::IAllocator* allocator = call_allocator(p);
-  if (!allocator) return error(kEnomem);
+  if (!allocator) [[unlikely]] return error(kEnomem);
   ByteBuffer raw(*allocator);
-  if (count && !raw.put_zeros(count * 8)) return error(kEnomem);
-  if (count && !p.read_user(fds, raw.writable_view())) return error(kEfault);
+  if (count && !raw.put_zeros(count * 8)) [[unlikely]] return error(kEnomem);
+  if (count && !p.read_user(fds, raw.writable_view())) [[unlikely]] return error(kEfault);
   // Each pollfd: int fd, short events, short revents.
   List<Watched> watched(*allocator);
-  if (!watched.reserve(count)) return error(kEnomem);
+  if (!watched.reserve(count)) [[unlikely]] return error(kEnomem);
   for (uint64_t i = 0; i < count; ++i) {
     ByteReader in(raw.view().subview(i * 8, 8));
     const int32_t fd = int32_t(in.le32());
@@ -721,7 +721,7 @@ uint64_t do_poll(Process& p, uint64_t fds, uint64_t count, uint64_t timeout_ns) 
     return ready;
   });
   if (r < 0) return error(-r);
-  if (count && !p.write_user(fds, raw.view())) return error(kEfault);
+  if (count && !p.write_user(fds, raw.view())) [[unlikely]] return error(kEfault);
   return uint64_t(r);
 }
 
@@ -733,42 +733,42 @@ uint64_t sys_socket(Process& p, uint64_t domain, uint64_t type, uint64_t protoco
   if (domain == 2 || domain == 10) return inet_socket(p, domain, type, protocol);      // AF_INET, AF_INET6 (LinuxInetSockets.cpp)
   if (domain == 17) return packet_socket(p, type, protocol);                                // AF_PACKET (LinuxPacket.cpp)
   if (domain == 16) return netlink_socket(p, type, protocol);                               // AF_NETLINK (LinuxNetlink.cpp)
-  if (domain != kAfUnix) return error(kEafnosupport);
+  if (domain != kAfUnix) [[unlikely]] return error(kEafnosupport);
   const uint64_t base = type & 0xF, extra = type & ~uint64_t{0xF};
-  if (extra & ~(kSockNonBlock | kSockCloexec)) return error(kEinval);
+  if (extra & ~(kSockNonBlock | kSockCloexec)) [[unlikely]] return error(kEinval);
   UnixType t;
   if (base == 1) t = UnixType::Stream;
   else if (base == 2 || base == 3) t = UnixType::Datagram;      // (SOCK_RAW is SOCK_DGRAM for AF_UNIX, as on Linux)
   else if (base == 5) t = UnixType::SeqPacket;
   else return error(kEsocktnosupport);
-  if (protocol != 0 && protocol != kAfUnix) return error(kEprotonosupport);
+  if (protocol != 0 && protocol != kAfUnix) [[unlikely]] return error(kEprotonosupport);
   UnixSocketManager* m = system_unix_sockets();
-  if (!m) return error(kEnomem);
+  if (!m) [[unlikely]] return error(kEnomem);
   uint32_t id = 0;
   if (const UnixStatus st = m->create(t, p.id(), &id); st != UnixStatus::Ok) return result_of(st);
   return give_fd(p, *m, id, extra & kSockCloexec, extra & kSockNonBlock);
 }
 
 uint64_t sys_socketpair(Process& p, uint64_t domain, uint64_t type, uint64_t protocol, uint64_t pair) {
-  if (domain != kAfUnix) return error(kEafnosupport);
+  if (domain != kAfUnix) [[unlikely]] return error(kEafnosupport);
   const uint64_t base = type & 0xF, extra = type & ~uint64_t{0xF};
-  if (extra & ~(kSockNonBlock | kSockCloexec)) return error(kEinval);
+  if (extra & ~(kSockNonBlock | kSockCloexec)) [[unlikely]] return error(kEinval);
   UnixType t;
   if (base == 1) t = UnixType::Stream;
   else if (base == 2 || base == 3) t = UnixType::Datagram;
   else if (base == 5) t = UnixType::SeqPacket;
   else return error(kEsocktnosupport);
-  if (protocol != 0 && protocol != kAfUnix) return error(kEprotonosupport);
-  if (pair == 0) return error(kEfault);
+  if (protocol != 0 && protocol != kAfUnix) [[unlikely]] return error(kEprotonosupport);
+  if (pair == 0) [[unlikely]] return error(kEfault);
   UnixSocketManager* m = system_unix_sockets();
-  if (!m) return error(kEnomem);
+  if (!m) [[unlikely]] return error(kEnomem);
   uint32_t a = 0, b = 0;
   if (const UnixStatus st = m->create_pair(t, p.id(), &a, &b); st != UnixStatus::Ok) return result_of(st);
   const uint64_t fa = give_fd(p, *m, a, extra & kSockCloexec, extra & kSockNonBlock);
   if (int64_t(fa) < 0) { m->release(b); return fa; }
   const uint64_t fb = give_fd(p, *m, b, extra & kSockCloexec, extra & kSockNonBlock);
   if (int64_t(fb) < 0) { p.close_descriptor(fa); return fb; }
-  if (!p.write_user_u32(pair, uint32_t(fa)) || !p.write_user_u32(pair + 4, uint32_t(fb))) {
+  if (!p.write_user_u32(pair, uint32_t(fa)) || !p.write_user_u32(pair + 4, uint32_t(fb))) [[unlikely]] {
     p.close_descriptor(fa);
     p.close_descriptor(fb);
     return error(kEfault);
@@ -780,10 +780,10 @@ uint64_t sys_socketpair(Process& p, uint64_t domain, uint64_t type, uint64_t pro
 // the other way), so that it can be passed with SCM_RIGHTS like any socket - what Wayland's clipboard and drag and drop hand around. O_CLOEXEC and
 // O_NONBLOCK are SOCK_CLOEXEC and SOCK_NONBLOCK's values; O_DIRECT (packet mode) is refused. (fstat says S_IFIFO, as for a named pipe.)
 uint64_t sys_pipe2(Process& p, uint64_t fds, uint64_t flags) {
-  if (flags & ~(kSockNonBlock | kSockCloexec)) return error(kEinval);
-  if (fds == 0) return error(kEfault);
+  if (flags & ~(kSockNonBlock | kSockCloexec)) [[unlikely]] return error(kEinval);
+  if (fds == 0) [[unlikely]] return error(kEfault);
   UnixSocketManager* m = system_unix_sockets();
-  if (!m) return error(kEnomem);
+  if (!m) [[unlikely]] return error(kEnomem);
   uint32_t a = 0, b = 0;
   if (const UnixStatus st = m->create_pair(UnixType::Stream, p.id(), &a, &b); st != UnixStatus::Ok) return result_of(st);
   {
@@ -797,7 +797,7 @@ uint64_t sys_pipe2(Process& p, uint64_t fds, uint64_t flags) {
   if (int64_t(fr) < 0) { m->release(b); return fr; }
   const uint64_t fw = give_fd(p, *m, b, flags & kSockCloexec, flags & kSockNonBlock);
   if (int64_t(fw) < 0) { p.close_descriptor(fr); return fw; }
-  if (!p.write_user_u32(fds, uint32_t(fr)) || !p.write_user_u32(fds + 4, uint32_t(fw))) {
+  if (!p.write_user_u32(fds, uint32_t(fr)) || !p.write_user_u32(fds + 4, uint32_t(fw))) [[unlikely]] {
     p.close_descriptor(fr);
     p.close_descriptor(fw);
     return error(kEfault);
@@ -812,26 +812,26 @@ uint64_t sys_bind(Process& p, uint64_t fd, uint64_t address, uint64_t length) {
   if (netlink_descriptor(p, fd, &netlink, &netlink_non_blocking)) return netlink_bind(p, netlink, address, length);
   if (packet_descriptor(p, fd, &netlink, &netlink_non_blocking)) return packet_bind(p, netlink, address, length);
   Sock s;
-  if (const int64_t r = socket_of(p, fd, &s); r < 0) return error(-r);
+  if (const int64_t r = socket_of(p, fd, &s); r < 0) [[unlikely]] return error(-r);
   UnixName name;
-  if (const int64_t r = read_name(p, address, length, &name); r < 0) return error(-r);
+  if (const int64_t r = read_name(p, address, length, &name); r < 0) [[unlikely]] return error(-r);
   String host(s.m->allocator());
-  if (const int64_t r = host_of(p, name, &host); r < 0) return error(-r);
+  if (const int64_t r = host_of(p, name, &host); r < 0) [[unlikely]] return error(-r);
   filesystem::IFileSystem* fs = p.files().file_system();
   if (name.kind == UnixName::Kind::Path) {
     {
       Hold hold(*s.m);
       UnixName current;
-      if (s.m->local_name_locked(s.id, &current) && current.kind != UnixName::Kind::Unnamed) return error(kEinval);      // (already bound)
+      if (s.m->local_name_locked(s.id, &current) && current.kind != UnixName::Kind::Unnamed) [[unlikely]] return error(kEinval);      // (already bound)
     }
     if (!fs) return error(kEnoent);
     filesystem::DirectoryEntry entry;
     const filesystem::Status there = fs->stat(host.view(), &entry);
-    if (there == filesystem::Status::Ok) return error(kEaddrinuse);
-    if (there != filesystem::Status::NotFound) return errno_of_status(there);
+    if (there == filesystem::Status::Ok) [[unlikely]] return error(kEaddrinuse);
+    if (there != filesystem::Status::NotFound) [[unlikely]] return errno_of_status(there);
     UniquePointer<filesystem::IFile> file;      // the socket's file: made empty, kept after the socket is closed
     const filesystem::Status made = fs->open_file(host.view(), filesystem::OpenMode::CreateOrOpen, &file);
-    if (made != filesystem::Status::Ok) return errno_of_status(made);
+    if (made != filesystem::Status::Ok) [[unlikely]] return errno_of_status(made);
   }
   UnixStatus st;
   {
@@ -847,7 +847,7 @@ uint64_t sys_connect(Process& p, uint64_t fd, uint64_t address, uint64_t length)
   uint64_t netlink = 0;
   bool netlink_non_blocking = false;
   if (netlink_descriptor(p, fd, &netlink, &netlink_non_blocking)) return netlink_connect(p, netlink, address, length);
-  if (packet_descriptor(p, fd, &netlink, &netlink_non_blocking)) return error(kEopnotsupp);
+  if (packet_descriptor(p, fd, &netlink, &netlink_non_blocking)) [[unlikely]] return error(kEopnotsupp);
   Sock s;
   if (const int64_t r = socket_of(p, fd, &s); r < 0) return error(-r);
   UnixName name;
@@ -857,7 +857,7 @@ uint64_t sys_connect(Process& p, uint64_t fd, uint64_t address, uint64_t length)
     Hold hold(*s.m);
     return result_of(s.m->connect_locked(s.id, UnixName(), StringView(), p.id(), true));
   }
-  if (name.kind == UnixName::Kind::Unnamed) return error(kEinval);
+  if (name.kind == UnixName::Kind::Unnamed) [[unlikely]] return error(kEinval);
   String host(s.m->allocator());
   if (const int64_t r = host_of(p, name, &host); r < 0) return error(-r);
   if (name.kind == UnixName::Kind::Path)
@@ -871,9 +871,9 @@ uint64_t sys_listen(Process& p, uint64_t fd, uint64_t backlog) {
   if (is_inet_descriptor(p, fd)) return inet_listen(p, fd, backlog);
   uint64_t netlink = 0;
   bool netlink_non_blocking = false;
-  if (netlink_descriptor(p, fd, &netlink, &netlink_non_blocking) || packet_descriptor(p, fd, &netlink, &netlink_non_blocking)) return error(kEopnotsupp);
+  if (netlink_descriptor(p, fd, &netlink, &netlink_non_blocking) || packet_descriptor(p, fd, &netlink, &netlink_non_blocking)) [[unlikely]] return error(kEopnotsupp);
   Sock s;
-  if (const int64_t r = socket_of(p, fd, &s); r < 0) return error(-r);
+  if (const int64_t r = socket_of(p, fd, &s); r < 0) [[unlikely]] return error(-r);
   const int32_t asked = int32_t(backlog);
   Hold hold(*s.m);
   return result_of(s.m->listen_locked(s.id, asked < 0 ? UnixSocketManager::kMaxBacklog : uint32_t(asked)));
@@ -883,14 +883,14 @@ uint64_t sys_accept4(Process& p, uint64_t fd, uint64_t address, uint64_t length_
   if (is_inet_descriptor(p, fd)) return inet_accept4(p, fd, address, length_at, flags);
   uint64_t netlink = 0;
   bool netlink_non_blocking = false;
-  if (netlink_descriptor(p, fd, &netlink, &netlink_non_blocking) || packet_descriptor(p, fd, &netlink, &netlink_non_blocking)) return error(kEopnotsupp);
-  if (flags & ~(kSockNonBlock | kSockCloexec)) return error(kEinval);
+  if (netlink_descriptor(p, fd, &netlink, &netlink_non_blocking) || packet_descriptor(p, fd, &netlink, &netlink_non_blocking)) [[unlikely]] return error(kEopnotsupp);
+  if (flags & ~(kSockNonBlock | kSockCloexec)) [[unlikely]] return error(kEinval);
   Sock s;
   if (const int64_t r = socket_of(p, fd, &s); r < 0) return error(-r);
   if (address != 0) {
     uint32_t capacity = 0;
-    if (length_at == 0 || !read_u32(p, length_at, &capacity)) return error(kEfault);
-    if (int32_t(capacity) < 0) return error(kEinval);
+    if (length_at == 0 || !read_u32(p, length_at, &capacity)) [[unlikely]] return error(kEfault);
+    if (int32_t(capacity) < 0) [[unlikely]] return error(kEinval);
   }
   uint32_t accepted = 0;
   const int64_t r = run_blocking(p, s, false, false, [&] { return s.m->accept_locked(s.id, &accepted); });
@@ -936,8 +936,8 @@ uint64_t sys_recvfrom(Process& p, uint64_t fd, uint64_t buffer, uint64_t length,
   if (length > kMaxIoBytes) length = kMaxIoBytes;
   if (address != 0) {
     uint32_t capacity = 0;
-    if (length_at == 0 || !read_u32(p, length_at, &capacity)) return error(kEfault);
-    if (int32_t(capacity) < 0) return error(kEinval);
+    if (length_at == 0 || !read_u32(p, length_at, &capacity)) [[unlikely]] return error(kEfault);
+    if (int32_t(capacity) < 0) [[unlikely]] return error(kEinval);
   }
   uint8_t iov[16];
   single_iovec(iov, buffer, length);
@@ -946,7 +946,7 @@ uint64_t sys_recvfrom(Process& p, uint64_t fd, uint64_t buffer, uint64_t length,
   if (r < 0) return error(-r);
   if (got.message)
     if (const int64_t w = write_name(p, address, length_at, got.from); w < 0) return error(-w);
-  if (!got.message && address != 0 && !p.write_user_u32(length_at, 0)) return error(kEfault);      // (a stream reports no address)
+  if (!got.message && address != 0 && !p.write_user_u32(length_at, 0)) [[unlikely]] return error(kEfault);      // (a stream reports no address)
   return (flags & kMsgTrunc) && got.message ? got.message_size : got.got;
 }
 
@@ -982,10 +982,10 @@ uint64_t sys_shutdown(Process& p, uint64_t fd, uint64_t how) {
   if (is_inet_descriptor(p, fd)) return inet_shutdown(p, fd, how);
   uint64_t netlink = 0;
   bool netlink_non_blocking = false;
-  if (netlink_descriptor(p, fd, &netlink, &netlink_non_blocking) || packet_descriptor(p, fd, &netlink, &netlink_non_blocking)) return error(kEopnotsupp);
+  if (netlink_descriptor(p, fd, &netlink, &netlink_non_blocking) || packet_descriptor(p, fd, &netlink, &netlink_non_blocking)) [[unlikely]] return error(kEopnotsupp);
   Sock s;
-  if (const int64_t r = socket_of(p, fd, &s); r < 0) return error(-r);
-  if (how > 2) return error(kEinval);
+  if (const int64_t r = socket_of(p, fd, &s); r < 0) [[unlikely]] return error(-r);
+  if (how > 2) [[unlikely]] return error(kEinval);
   Hold hold(*s.m);
   return result_of(s.m->shutdown_locked(s.id, how != 1, how != 0));
 }
@@ -997,12 +997,12 @@ uint64_t sys_getsockname(Process& p, uint64_t fd, uint64_t address, uint64_t len
   if (netlink_descriptor(p, fd, &netlink, &netlink_non_blocking)) return netlink_getsockname(p, netlink, address, length_at, false);
   if (packet_descriptor(p, fd, &netlink, &netlink_non_blocking)) return packet_getsockname(p, netlink, address, length_at);
   Sock s;
-  if (const int64_t r = socket_of(p, fd, &s); r < 0) return error(-r);
-  if (address == 0 || length_at == 0) return error(kEfault);
+  if (const int64_t r = socket_of(p, fd, &s); r < 0) [[unlikely]] return error(-r);
+  if (address == 0 || length_at == 0) [[unlikely]] return error(kEfault);
   UnixName name;
   {
     Hold hold(*s.m);
-    if (!s.m->local_name_locked(s.id, &name)) return error(kEbadf);
+    if (!s.m->local_name_locked(s.id, &name)) [[unlikely]] return error(kEbadf);
   }
   const int64_t w = write_name(p, address, length_at, name);
   return w < 0 ? error(-w) : 0;
@@ -1013,14 +1013,14 @@ uint64_t sys_getpeername(Process& p, uint64_t fd, uint64_t address, uint64_t len
   uint64_t netlink = 0;
   bool netlink_non_blocking = false;
   if (netlink_descriptor(p, fd, &netlink, &netlink_non_blocking)) return netlink_getsockname(p, netlink, address, length_at, true);
-  if (packet_descriptor(p, fd, &netlink, &netlink_non_blocking)) return error(kEopnotsupp);
+  if (packet_descriptor(p, fd, &netlink, &netlink_non_blocking)) [[unlikely]] return error(kEopnotsupp);
   Sock s;
-  if (const int64_t r = socket_of(p, fd, &s); r < 0) return error(-r);
-  if (address == 0 || length_at == 0) return error(kEfault);
+  if (const int64_t r = socket_of(p, fd, &s); r < 0) [[unlikely]] return error(-r);
+  if (address == 0 || length_at == 0) [[unlikely]] return error(kEfault);
   UnixName name;
   {
     Hold hold(*s.m);
-    if (!s.m->peer_name_locked(s.id, &name)) return error(kEnotconn);
+    if (!s.m->peer_name_locked(s.id, &name)) [[unlikely]] return error(kEnotconn);
   }
   const int64_t w = write_name(p, address, length_at, name);
   return w < 0 ? error(-w) : 0;
@@ -1040,14 +1040,14 @@ uint64_t sys_setsockopt(Process& p, uint64_t fd, uint64_t level, uint64_t name, 
   if (netlink_descriptor(p, fd, &netlink, &netlink_non_blocking)) return netlink_setsockopt(p, netlink, level, name, value, length);
   if (packet_descriptor(p, fd, &netlink, &netlink_non_blocking)) return packet_setsockopt(p, netlink, level, name, value, length);
   Sock s;
-  if (const int64_t r = socket_of(p, fd, &s); r < 0) return error(-r);
-  if (level != kSolSocket) return error(kEopnotsupp);
-  if (int32_t(length) < 0) return error(kEinval);
+  if (const int64_t r = socket_of(p, fd, &s); r < 0) [[unlikely]] return error(-r);
+  if (level != kSolSocket) [[unlikely]] return error(kEopnotsupp);
+  if (int32_t(length) < 0) [[unlikely]] return error(kEinval);
   switch (name) {
     case kSoPassCred: {
       uint32_t on = 0;
-      if (length < 4) return error(kEinval);
-      if (!read_u32(p, value, &on)) return error(kEfault);
+      if (length < 4) [[unlikely]] return error(kEinval);
+      if (!read_u32(p, value, &on)) [[unlikely]] return error(kEfault);
       Hold hold(*s.m);
       s.m->set_pass_credentials_locked(s.id, on != 0);
       return 0;
@@ -1056,10 +1056,10 @@ uint64_t sys_setsockopt(Process& p, uint64_t fd, uint64_t level, uint64_t name, 
     case kSoSndTimeo:
     case kSoRcvTimeoNew:
     case kSoSndTimeoNew: {      // struct timeval (or the 64-bit __kernel_sock_timeval: the same layout on 64-bit)
-      if (length < 16) return error(kEinval);
+      if (length < 16) [[unlikely]] return error(kEinval);
       uint64_t seconds = 0, micros = 0;
-      if (!p.read_user_u64(value, &seconds) || !p.read_user_u64(value + 8, &micros)) return error(kEfault);
-      if (int64_t(seconds) < 0 || micros >= 1000000) return error(kEinval);      // (Linux: EDOM; EINVAL is what programs test for)
+      if (!p.read_user_u64(value, &seconds) || !p.read_user_u64(value + 8, &micros)) [[unlikely]] return error(kEfault);
+      if (int64_t(seconds) < 0 || micros >= 1000000) [[unlikely]] return error(kEinval);      // (Linux: EDOM; EINVAL is what programs test for)
       const uint64_t kMaxSeconds = ~uint64_t{0} / 1000000000u - 1;
       const uint64_t ns = seconds > kMaxSeconds ? ~uint64_t{0} : seconds * 1000000000u + micros * 1000u;
       Hold hold(*s.m);
@@ -1080,18 +1080,18 @@ uint64_t sys_getsockopt(Process& p, uint64_t fd, uint64_t level, uint64_t name, 
   if (netlink_descriptor(p, fd, &netlink, &netlink_non_blocking)) return netlink_getsockopt(p, netlink, level, name, value, length_at);
   if (packet_descriptor(p, fd, &netlink, &netlink_non_blocking)) return packet_getsockopt(p, netlink, level, name, value, length_at);
   Sock s;
-  if (const int64_t r = socket_of(p, fd, &s); r < 0) return error(-r);
-  if (level != kSolSocket) return error(kEopnotsupp);
+  if (const int64_t r = socket_of(p, fd, &s); r < 0) [[unlikely]] return error(-r);
+  if (level != kSolSocket) [[unlikely]] return error(kEopnotsupp);
   uint32_t capacity = 0;
-  if (length_at == 0 || !read_u32(p, length_at, &capacity)) return error(kEfault);
-  if (int32_t(capacity) < 0) return error(kEinval);
+  if (length_at == 0 || !read_u32(p, length_at, &capacity)) [[unlikely]] return error(kEfault);
+  if (int32_t(capacity) < 0) [[unlikely]] return error(kEinval);
   uint8_t out[16] = {};
   uint32_t size = 4;
   ByteWriter w{ByteView(out)};
   {
     Hold hold(*s.m);
     UnixType type = UnixType::Stream;
-    if (!s.m->type_locked(s.id, &type)) return error(kEbadf);
+    if (!s.m->type_locked(s.id, &type)) [[unlikely]] return error(kEbadf);
     switch (name) {
       case kSoType: w.le32(uint32_t(type)); break;
       case kSoDomain: w.le32(kAfUnix); break;
@@ -1123,7 +1123,7 @@ uint64_t sys_getsockopt(Process& p, uint64_t fd, uint64_t level, uint64_t name, 
     }
   }
   const uint32_t n = capacity < size ? capacity : size;
-  if (n && !p.write_user(value, ConstByteView(out, n))) return error(kEfault);
+  if (n && !p.write_user(value, ConstByteView(out, n))) [[unlikely]] return error(kEfault);
   return p.write_user_u32(length_at, n) ? 0 : error(kEfault);
 }
 
@@ -1133,8 +1133,8 @@ uint64_t sys_ppoll(Process& p, uint64_t fds, uint64_t count, uint64_t timespec) 
   uint64_t timeout = ~uint64_t{0};
   if (timespec != 0) {
     uint64_t seconds = 0, nanos = 0;
-    if (!p.read_user_u64(timespec, &seconds) || !p.read_user_u64(timespec + 8, &nanos)) return error(kEfault);
-    if (int64_t(seconds) < 0 || nanos >= 1000000000u) return error(kEinval);
+    if (!p.read_user_u64(timespec, &seconds) || !p.read_user_u64(timespec + 8, &nanos)) [[unlikely]] return error(kEfault);
+    if (int64_t(seconds) < 0 || nanos >= 1000000000u) [[unlikely]] return error(kEinval);
     const uint64_t kMaxSeconds = ~uint64_t{0} / 1000000000u - 1;
     timeout = seconds > kMaxSeconds ? ~uint64_t{0} - 1 : seconds * 1000000000u + nanos;
   }
@@ -1143,13 +1143,13 @@ uint64_t sys_ppoll(Process& p, uint64_t fds, uint64_t count, uint64_t timespec) 
 
 uint64_t sys_select(Process& p, uint64_t count, uint64_t read_set, uint64_t write_set, uint64_t except_set, uint64_t time, bool nanoseconds) {
   constexpr uint64_t kFdSetBits = 1024;
-  if (int64_t(count) < 0 || count > kFdSetBits) return error(kEinval);
+  if (int64_t(count) < 0 || count > kFdSetBits) [[unlikely]] return error(kEinval);
   uint64_t timeout = ~uint64_t{0};
   if (time != 0) {
     uint64_t seconds = 0, fraction = 0;
-    if (!p.read_user_u64(time, &seconds) || !p.read_user_u64(time + 8, &fraction)) return error(kEfault);
+    if (!p.read_user_u64(time, &seconds) || !p.read_user_u64(time + 8, &fraction)) [[unlikely]] return error(kEfault);
     const uint64_t unit = nanoseconds ? 1u : 1000u, limit = nanoseconds ? 1000000000u : 1000000u;
-    if (int64_t(seconds) < 0 || fraction >= limit) return error(kEinval);
+    if (int64_t(seconds) < 0 || fraction >= limit) [[unlikely]] return error(kEinval);
     const uint64_t kMaxSeconds = ~uint64_t{0} / 1000000000u - 1;
     timeout = seconds > kMaxSeconds ? ~uint64_t{0} - 1 : seconds * 1000000000u + fraction * unit;
   }
@@ -1157,15 +1157,15 @@ uint64_t sys_select(Process& p, uint64_t count, uint64_t read_set, uint64_t writ
   uint8_t in_sets[3][kFdSetBits / 8] = {}, out_sets[3][kFdSetBits / 8] = {};
   const uint64_t sets[3] = {read_set, write_set, except_set};
   for (uint32_t k = 0; k < 3; ++k)
-    if (sets[k] && bytes && !p.read_user(sets[k], ByteView(in_sets[k], bytes))) return error(kEfault);
+    if (sets[k] && bytes && !p.read_user(sets[k], ByteView(in_sets[k], bytes))) [[unlikely]] return error(kEfault);
   for (uint64_t fd = 0; fd < count; ++fd) {
     const bool asked = ((in_sets[0][fd / 8] | in_sets[1][fd / 8] | in_sets[2][fd / 8]) >> (fd % 8)) & 1;
-    if (asked && p.files().kind(fd) == DescriptorKind::Closed) return error(kEbadf);
+    if (asked && p.files().kind(fd) == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
   }
   allocators::IAllocator* allocator = call_allocator(p);
-  if (!allocator) return error(kEnomem);
+  if (!allocator) [[unlikely]] return error(kEnomem);
   List<Watched> watched(*allocator);
-  if (!watched.reserve(count)) return error(kEnomem);
+  if (!watched.reserve(count)) [[unlikely]] return error(kEnomem);
   for (uint64_t fd = 0; fd < count; ++fd) watched.push_back(watch(p, fd));
   const int64_t r = wait_ready(p, timeout, [&](UnixSocketManager* m, uint64_t* due) {
     int64_t ready = 0;
@@ -1181,10 +1181,10 @@ uint64_t sys_select(Process& p, uint64_t count, uint64_t read_set, uint64_t writ
     }
     return ready;
   });
-  if (r < 0) return error(-r);
+  if (r < 0) [[unlikely]] return error(-r);
   if (r == 0) for (uint32_t k = 0; k < 3; ++k) for (uint64_t i = 0; i < bytes; ++i) out_sets[k][i] = 0;
   for (uint32_t k = 0; k < 3; ++k)
-    if (sets[k] && bytes && !p.write_user(sets[k], ConstByteView(out_sets[k], bytes))) return error(kEfault);
+    if (sets[k] && bytes && !p.write_user(sets[k], ConstByteView(out_sets[k], bytes))) [[unlikely]] return error(kEfault);
   return uint64_t(r);
 }
 
@@ -1192,9 +1192,9 @@ uint64_t sys_select(Process& p, uint64_t count, uint64_t read_set, uint64_t writ
 // EFD_CLOEXEC and EFD_NONBLOCK are O_CLOEXEC and O_NONBLOCK; EFD_SEMAPHORE makes a read take one.
 uint64_t sys_eventfd2(Process& p, uint64_t initial, uint64_t flags) {
   constexpr uint64_t kEfdSemaphore = 1;
-  if (flags & ~(kSockNonBlock | kSockCloexec | kEfdSemaphore)) return error(kEinval);
+  if (flags & ~(kSockNonBlock | kSockCloexec | kEfdSemaphore)) [[unlikely]] return error(kEinval);
   UnixSocketManager* m = system_unix_sockets();
-  if (!m) return error(kEnomem);
+  if (!m) [[unlikely]] return error(kEnomem);
   uint32_t id = 0;
   if (const UnixStatus st = m->create_event(p.id(), uint32_t(initial), flags & kEfdSemaphore, &id); st != UnixStatus::Ok) return result_of(st);
   return give_fd(p, *m, id, flags & kSockCloexec, flags & kSockNonBlock);
@@ -1212,7 +1212,7 @@ int64_t special_of(Process& p, uint64_t fd, UnixType wanted, Sock* s) {
   if (const int64_t r = socket_of(p, fd, s); r < 0) return r == -kEnotsock ? -kEinval : r;
   Hold hold(*s->m);
   UnixType type;
-  if (!s->m->type_locked(s->id, &type)) return -kEbadf;
+  if (!s->m->type_locked(s->id, &type)) [[unlikely]] return -kEbadf;
   return type == wanted ? 0 : -kEinval;
 }
 
@@ -1226,8 +1226,8 @@ UnixType type_of(const Sock& s) {
 // A timespec of the program's: 0, or -errno (EFAULT, EINVAL for a negative or >= 1 s nanosecond part). Seconds past 2^64 ns saturate.
 int64_t read_timespec(Process& p, uint64_t at, uint64_t* ns) {
   uint64_t seconds = 0, nanos = 0;
-  if (!p.read_user_u64(at, &seconds) || !p.read_user_u64(at + 8, &nanos)) return -kEfault;
-  if (int64_t(seconds) < 0 || nanos >= kNsPerSecond) return -kEinval;
+  if (!p.read_user_u64(at, &seconds) || !p.read_user_u64(at + 8, &nanos)) [[unlikely]] return -kEfault;
+  if (int64_t(seconds) < 0 || nanos >= kNsPerSecond) [[unlikely]] return -kEinval;
   *ns = seconds >= (kNever - nanos) / kNsPerSecond ? kNever - 1 : seconds * kNsPerSecond + nanos;
   return 0;
 }
@@ -1249,7 +1249,7 @@ bool write_itimerspec(Process& p, uint64_t at, const Sock& s) {
 
 // A timer's read: the expirations since the last read (8 bytes), waiting until there is one.
 uint64_t timer_read(Process& p, const Sock& s, uint64_t buffer, uint64_t count) {
-  if (count < 8) return error(kEinval);
+  if (count < 8) [[unlikely]] return error(kEinval);
   bool non_blocking = false;
   {
     Hold hold(*s.m);
@@ -1288,10 +1288,10 @@ constexpr uint32_t kEpollReported = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x40 | 0x80 |
 }  // namespace
 
 uint64_t sys_timerfd_create(Process& p, uint64_t clock, uint64_t flags) {
-  if (flags & ~(kSockNonBlock | kSockCloexec)) return error(kEinval);
-  if (clock != 0 && clock != 1 && clock != 7 && clock != 8 && clock != 9) return error(kEinval);
+  if (flags & ~(kSockNonBlock | kSockCloexec)) [[unlikely]] return error(kEinval);
+  if (clock != 0 && clock != 1 && clock != 7 && clock != 8 && clock != 9) [[unlikely]] return error(kEinval);
   UnixSocketManager* m = system_unix_sockets();
-  if (!m) return error(kEnomem);
+  if (!m) [[unlikely]] return error(kEnomem);
   uint32_t id = 0;
   if (const UnixStatus st = m->create_timer(p.id(), uint32_t(clock), &id); st != UnixStatus::Ok) return result_of(st);
   return give_fd(p, *m, id, flags & kSockCloexec, flags & kSockNonBlock);
@@ -1301,13 +1301,13 @@ uint64_t sys_timerfd_create(Process& p, uint64_t clock, uint64_t flags) {
 // wall clock is never set here). A value of 0 disarms.
 uint64_t sys_timerfd_settime(Process& p, uint64_t fd, uint64_t flags, uint64_t value, uint64_t old) {
   Sock s;
-  if (const int64_t r = special_of(p, fd, UnixType::Timer, &s); r < 0) return error(-r);
-  if (flags & ~uint64_t{3}) return error(kEinval);
-  if (value == 0) return error(kEfault);
+  if (const int64_t r = special_of(p, fd, UnixType::Timer, &s); r < 0) [[unlikely]] return error(-r);
+  if (flags & ~uint64_t{3}) [[unlikely]] return error(kEinval);
+  if (value == 0) [[unlikely]] return error(kEfault);
   uint64_t interval = 0, first = 0;
-  if (const int64_t r = read_timespec(p, value, &interval); r < 0) return error(-r);
-  if (const int64_t r = read_timespec(p, value + 16, &first); r < 0) return error(-r);
-  if (old && !write_itimerspec(p, old, s)) return error(kEfault);
+  if (const int64_t r = read_timespec(p, value, &interval); r < 0) [[unlikely]] return error(-r);
+  if (const int64_t r = read_timespec(p, value + 16, &first); r < 0) [[unlikely]] return error(-r);
+  if (old && !write_itimerspec(p, old, s)) [[unlikely]] return error(kEfault);
   Hold hold(*s.m);
   uint32_t clock = 0;
   uint64_t d = 0, i = 0;
@@ -1326,27 +1326,27 @@ uint64_t sys_timerfd_settime(Process& p, uint64_t fd, uint64_t flags, uint64_t v
 
 uint64_t sys_timerfd_gettime(Process& p, uint64_t fd, uint64_t current) {
   Sock s;
-  if (const int64_t r = special_of(p, fd, UnixType::Timer, &s); r < 0) return error(-r);
+  if (const int64_t r = special_of(p, fd, UnixType::Timer, &s); r < 0) [[unlikely]] return error(-r);
   return write_itimerspec(p, current, s) ? 0 : error(kEfault);
 }
 
 // signalfd4(fd, mask, size, flags) / signalfd(fd, mask, size): no signal is routed to it (signals are not delivered to descriptors here), so it is never
 // readable; a program's loop can still hold it. With fd != -1 the mask of that one is "changed".
 uint64_t sys_signalfd4(Process& p, uint64_t fd, uint64_t mask, uint64_t size, uint64_t flags) {
-  if (flags & ~(kSockNonBlock | kSockCloexec)) return error(kEinval);
-  if (size != 8) return error(kEinval);
+  if (flags & ~(kSockNonBlock | kSockCloexec)) [[unlikely]] return error(kEinval);
+  if (size != 8) [[unlikely]] return error(kEinval);
   uint64_t bits = 0;
-  if (!p.read_user_u64(mask, &bits)) return error(kEfault);
+  if (!p.read_user_u64(mask, &bits)) [[unlikely]] return error(kEfault);
   bits &= ~((uint64_t{1} << 8) | (uint64_t{1} << 18));      // (SIGKILL and SIGSTOP are never read this way)
   if (int32_t(fd) != -1) {      // an existing one: its set is replaced
     Sock s;
-    if (const int64_t r = special_of(p, fd, UnixType::Signal, &s); r < 0) return error(-r);
+    if (const int64_t r = special_of(p, fd, UnixType::Signal, &s); r < 0) [[unlikely]] return error(-r);
     Hold hold(*s.m);
     s.m->set_signal_mask_locked(s.id, bits);
     return fd;
   }
   UnixSocketManager* m = system_unix_sockets();
-  if (!m) return error(kEnomem);
+  if (!m) [[unlikely]] return error(kEnomem);
   uint32_t id = 0;
   if (const UnixStatus st = m->create_signal(p.id(), &id); st != UnixStatus::Ok) return result_of(st);
   {
@@ -1357,9 +1357,9 @@ uint64_t sys_signalfd4(Process& p, uint64_t fd, uint64_t mask, uint64_t size, ui
 }
 
 uint64_t sys_epoll_create1(Process& p, uint64_t flags) {
-  if (flags & ~kSockCloexec) return error(kEinval);
+  if (flags & ~kSockCloexec) [[unlikely]] return error(kEinval);
   UnixSocketManager* m = system_unix_sockets();
-  if (!m) return error(kEnomem);
+  if (!m) [[unlikely]] return error(kEnomem);
   uint32_t id = 0;
   if (const UnixStatus st = m->create_epoll(p.id(), &id); st != UnixStatus::Ok) return result_of(st);
   return give_fd(p, *m, id, flags & kSockCloexec, false);
@@ -1370,28 +1370,28 @@ uint64_t sys_epoll_create1(Process& p, uint64_t flags) {
 uint64_t sys_epoll_ctl(Process& p, uint64_t epfd, uint64_t op, uint64_t fd, uint64_t event) {
   Sock s;
   if (const int64_t r = special_of(p, epfd, UnixType::Epoll, &s); r < 0) return error(-r);
-  if (op < 1 || op > 3) return error(kEinval);
-  if (int64_t(fd) < 0 || fd > 0x7FFFFFFF) return error(kEbadf);
+  if (op < 1 || op > 3) [[unlikely]] return error(kEinval);
+  if (int64_t(fd) < 0 || fd > 0x7FFFFFFF) [[unlikely]] return error(kEbadf);
   UnixEpollEntry entry = identity(p, int32_t(fd));
-  if (entry.kind == DescriptorKind::Closed) return error(kEbadf);
-  if (entry.kind == DescriptorKind::Directory) return error(kEperm);
+  if (entry.kind == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
+  if (entry.kind == DescriptorKind::Directory) [[unlikely]] return error(kEperm);
   if (entry.kind == DescriptorKind::File) {      // (a file of the render node's, a sync_file or dma-buf, can be waited for; a /sys attribute too, as kernfs polls)
     const OpenObject* object = p.files().object(fd);
-    if (!object || !object->virtual_file) return error(kEperm);
+    if (!object || !object->virtual_file) [[unlikely]] return error(kEperm);
   }
-  if (fd == epfd) return error(kEinval);
+  if (fd == epfd) [[unlikely]] return error(kEinval);
   if (op != 2) {
-    if (event == 0) return error(kEfault);
+    if (event == 0) [[unlikely]] return error(kEfault);
     uint32_t events = 0;
     uint64_t data = 0;
-    if (!read_u32(p, event, &events) || !p.read_user_u64(event + epoll_data_offset(p), &data)) return error(kEfault);
-    if ((events & kEpollExclusive) && op == 3) return error(kEinval);
+    if (!read_u32(p, event, &events) || !p.read_user_u64(event + epoll_data_offset(p), &data)) [[unlikely]] return error(kEfault);
+    if ((events & kEpollExclusive) && op == 3) [[unlikely]] return error(kEinval);
     entry.events = events & ~(kEpollExclusive | kEpollWakeUp);
     entry.data = data;
   }
   Hold hold(*s.m);
   List<UnixEpollEntry>* list = s.m->epoll_interest_locked(s.id);
-  if (!list) return error(kEbadf);
+  if (!list) [[unlikely]] return error(kEbadf);
   uint64_t found = list->count();
   for (uint64_t i = 0; i < list->count(); ++i) {
     const UnixEpollEntry& e = (*list)[i];
@@ -1399,8 +1399,8 @@ uint64_t sys_epoll_ctl(Process& p, uint64_t epfd, uint64_t op, uint64_t fd, uint
   }
   if (op == 1) {
     if (found != list->count()) return error(kEexist);
-    if (list->count() >= UnixSocketManager::kMaxEpollEntries) return error(kEnospc);
-    if (!list->push_back(entry)) return error(kEnomem);
+    if (list->count() >= UnixSocketManager::kMaxEpollEntries) [[unlikely]] return error(kEnospc);
+    if (!list->push_back(entry)) [[unlikely]] return error(kEnomem);
   } else if (found == list->count()) {
     return error(kEnoent);
   } else if (op == 2) {
@@ -1419,9 +1419,9 @@ namespace {
 uint64_t do_epoll_wait(Process& p, uint64_t epfd, uint64_t events, uint64_t max_events, uint64_t timeout_ns) {
   Sock s;
   if (const int64_t r = special_of(p, epfd, UnixType::Epoll, &s); r < 0) return error(-r);
-  if (int32_t(max_events) <= 0 || max_events > 0x7FFFFFFF / 16) return error(kEinval);
+  if (int32_t(max_events) <= 0 || max_events > 0x7FFFFFFF / 16) [[unlikely]] return error(kEinval);
   allocators::IAllocator* allocator = call_allocator(p);
-  if (!allocator) return error(kEnomem);
+  if (!allocator) [[unlikely]] return error(kEnomem);
   struct Snap {
     UnixEpollEntry entry;
     Watched watched;
@@ -1434,9 +1434,9 @@ uint64_t do_epoll_wait(Process& p, uint64_t epfd, uint64_t events, uint64_t max_
     {
       Hold hold(*s.m);
       List<UnixEpollEntry>* list = s.m->epoll_interest_locked(s.id);
-      if (!list) return error(kEbadf);
+      if (!list) [[unlikely]] return error(kEbadf);
       changes = s.m->epoll_changes_locked(s.id);
-      if (!snap.reserve(list->count())) return error(kEnomem);
+      if (!snap.reserve(list->count())) [[unlikely]] return error(kEnomem);
       for (const UnixEpollEntry& e : list->view()) snap.push_back(Snap{e, Watched{}});
     }
     // (outside the lock: the descriptor table)
@@ -1492,7 +1492,7 @@ uint64_t do_epoll_wait(Process& p, uint64_t epfd, uint64_t events, uint64_t max_
     if (r == kLookAgain) continue;      // (the list changed: look again)
     if (r < 0) return error(-r);
     if (r == 0) return 0;
-    if (!p.write_user(events, out.view())) return error(kEfault);
+    if (!p.write_user(events, out.view())) [[unlikely]] return error(kEfault);
     return uint64_t(r);
   }
 }
@@ -1520,7 +1520,7 @@ bool is_event(const Sock& s) {
 }
 
 uint64_t event_read(Process& p, const Sock& s, uint64_t buffer, uint64_t count) {
-  if (count < 8) return error(kEinval);
+  if (count < 8) [[unlikely]] return error(kEinval);
   uint64_t value = 0;
   const int64_t r = run_blocking(p, s, false, false, [&] { return s.m->event_take_locked(s.id, &value); });
   if (r < 0) return error(-r);
@@ -1530,12 +1530,12 @@ uint64_t event_read(Process& p, const Sock& s, uint64_t buffer, uint64_t count) 
 }
 
 uint64_t event_write(Process& p, const Sock& s, uint64_t buffer, uint64_t count) {
-  if (count < 8) return error(kEinval);
+  if (count < 8) [[unlikely]] return error(kEinval);
   uint8_t bytes[8];
-  if (!p.read_user(buffer, ByteView(bytes, 8))) return error(kEfault);
+  if (!p.read_user(buffer, ByteView(bytes, 8))) [[unlikely]] return error(kEfault);
   uint64_t value = 0;
   for (uint32_t i = 0; i < 8; ++i) value |= uint64_t(bytes[i]) << (8 * i);
-  if (value == ~uint64_t{0}) return error(kEinval);
+  if (value == ~uint64_t{0}) [[unlikely]] return error(kEinval);
   const int64_t r = run_blocking(p, s, true, false, [&] { return s.m->event_add_locked(s.id, value); });
   return r < 0 ? error(-r) : 8;
 }
@@ -1552,11 +1552,11 @@ constexpr uint64_t kFifoChunk = UnixSocketManager::kFifoBytes;
 uint64_t fifo_read(Process& p, const Sock& s, uint64_t buffer, uint64_t count) {
   if (count == 0) return 0;
   ByteBuffer chunk(s.m->allocator());
-  if (!chunk.put_zeros(count < kFifoChunk ? count : kFifoChunk)) return error(kEnomem);
+  if (!chunk.put_zeros(count < kFifoChunk ? count : kFifoChunk)) [[unlikely]] return error(kEnomem);
   uint32_t got = 0;
   const int64_t r = run_blocking(p, s, false, false, [&] { return s.m->fifo_read_locked(s.id, chunk.writable_view(), &got); });
   if (r < 0) return error(-r);
-  if (got != 0 && !p.write_user(buffer, chunk.view().first(got))) return error(kEfault);      // (the bytes are gone if the buffer is bad, as on Linux)
+  if (got != 0 && !p.write_user(buffer, chunk.view().first(got))) [[unlikely]] return error(kEfault);      // (the bytes are gone if the buffer is bad, as on Linux)
   return got;
 }
 
@@ -1595,7 +1595,7 @@ uint64_t fifo_write(Process& p, const Sock& s, uint64_t buffer, uint64_t count) 
 
 uint64_t fifo_open(Process& p, StringView host_path, bool reading, bool writing, bool non_blocking, bool close_on_exec) {
   UnixSocketManager* m = system_unix_sockets();
-  if (!m) return error(kEnomem);
+  if (!m) [[unlikely]] return error(kEnomem);
   uint32_t end = 0;
   {
     Hold hold(*m);
@@ -1609,7 +1609,7 @@ uint64_t fifo_open(Process& p, StringView host_path, bool reading, bool writing,
     }
   }
   const int64_t slot = p.files().open_token(DescriptorKind::UnixSocket, end);
-  if (slot < 0) {
+  if (slot < 0) [[unlikely]] {
     m->release(end);
     return error(kEmfile);
   }
@@ -1635,7 +1635,7 @@ bool is_pipe_descriptor(Process& p, uint64_t fd) {
 
 uint64_t open_linked(Process& p, UnixType type, uint64_t link, uint32_t mode, bool close_on_exec, bool non_blocking) {
   UnixSocketManager* m = system_unix_sockets();
-  if (!m) return error(kEnomem);
+  if (!m) [[unlikely]] return error(kEnomem);
   uint32_t id = 0;
   if (const UnixStatus st = m->create_linked(type, p.id(), link, mode, &id); st != UnixStatus::Ok) return result_of(st);
   return give_fd(p, *m, id, close_on_exec, non_blocking);
@@ -1643,10 +1643,10 @@ uint64_t open_linked(Process& p, UnixType type, uint64_t link, uint32_t mode, bo
 
 int64_t linked_of(Process& p, uint64_t fd, UnixType wanted, uint64_t* link, uint32_t* mode, bool* non_blocking) {
   Sock s;
-  if (socket_of(p, fd, &s) < 0) return -kEbadf;
+  if (socket_of(p, fd, &s) < 0) [[unlikely]] return -kEbadf;
   Hold hold(*s.m);
   UnixType type;
-  if (!s.m->linked_locked(s.id, &type, link, mode) || type != wanted) return -kEbadf;
+  if (!s.m->linked_locked(s.id, &type, link, mode) || type != wanted) [[unlikely]] return -kEbadf;
   if (non_blocking) *non_blocking = s.m->non_blocking_locked(s.id);
   return 0;
 }
@@ -1667,7 +1667,7 @@ uint64_t socket_read(Process& p, uint64_t fd, uint64_t buffer, uint64_t count) {
         uint64_t link = 0;
         uint32_t mode = 0;
         bool non_blocking = false;
-        if (linked_of(p, fd, UnixType::Inotify, &link, &mode, &non_blocking) != 0) return error(kEbadf);
+        if (linked_of(p, fd, UnixType::Inotify, &link, &mode, &non_blocking) != 0) [[unlikely]] return error(kEbadf);
         return inotify_read(p, link, buffer, count, non_blocking);
       }
       case UnixType::Event: return event_read(p, s, buffer, count);
@@ -1695,7 +1695,7 @@ uint64_t socket_write(Process& p, uint64_t fd, uint64_t buffer, uint64_t count) 
     const UnixType type = type_of(s);
     if (type == UnixType::Event) return event_write(p, s, buffer, count);
     if (type == UnixType::FifoEnd) return fifo_write(p, s, buffer, count);
-    if (!unix_type_is_socket(type) && type != UnixType::Netlink && type != UnixType::Packet) return error(kEinval);
+    if (!unix_type_is_socket(type) && type != UnixType::Netlink && type != UnixType::Packet) [[unlikely]] return error(kEinval);
   }
   return sys_sendto(p, fd, buffer, count, 0, 0, 0);
 }
@@ -1707,23 +1707,23 @@ uint64_t socket_vector_io(Process& p, uint64_t fd, uint64_t iov, uint64_t count,
   if (netlink_descriptor(p, fd, &netlink, &netlink_non_blocking)) return netlink_vector_io(p, netlink, netlink_non_blocking, iov, count, write);
   if (packet_descriptor(p, fd, &netlink, &netlink_non_blocking)) return packet_vector_io(p, netlink, netlink_non_blocking, iov, count, write);
   Sock s;
-  if (const int64_t r = socket_of(p, fd, &s); r < 0) return error(-r);
+  if (const int64_t r = socket_of(p, fd, &s); r < 0) [[unlikely]] return error(-r);
   ByteBuffer raw(s.m->allocator());
   uint64_t total = 0;
-  if (const int64_t r = read_iovecs(p, iov, count, &raw, &total); r < 0) return error(r == -kEmsgsize ? kEinval : -r);
+  if (const int64_t r = read_iovecs(p, iov, count, &raw, &total); r < 0) [[unlikely]] return error(r == -kEmsgsize ? kEinval : -r);
   if (type_of(s) == UnixType::FifoEnd) {
     // A pipe. readv: one read (what is there, up to the pipe's size) spread over the pieces. writev: a small one (up to PIPE_BUF) gathered and written whole,
     // a bigger one piece by piece, stopping at a short one.
     if (!write || total <= UnixSocketManager::kPipeAtomic) {
       const uint64_t want = total < kFifoChunk ? total : kFifoChunk;
       ByteBuffer joined(s.m->allocator());
-      if (!joined.put_zeros(want)) return error(kEnomem);
+      if (!joined.put_zeros(want)) [[unlikely]] return error(kEnomem);
       ByteReader in(raw.view());
       uint64_t got = 0;
       if (write) {
         for (uint64_t i = 0, at = 0; i < count; ++i) {
           const uint64_t base = in.le64(), length = in.le64();
-          if (length && !p.read_user(base, joined.writable_view().subview(at, length))) return error(kEfault);
+          if (length && !p.read_user(base, joined.writable_view().subview(at, length))) [[unlikely]] return error(kEfault);
           at += length;
         }
         const int64_t r = fifo_write_view(p, s, joined.view());
@@ -1731,7 +1731,7 @@ uint64_t socket_vector_io(Process& p, uint64_t fd, uint64_t iov, uint64_t count,
       }
       uint32_t read = 0;
       const int64_t r = want == 0 ? 0 : run_blocking(p, s, false, false, [&] { return s.m->fifo_read_locked(s.id, joined.writable_view(), &read); });
-      if (r < 0) return error(-r);
+      if (r < 0) [[unlikely]] return error(-r);
       for (uint64_t i = 0; i < count && got < read; ++i) {
         const uint64_t base = in.le64(), length = in.le64();
         const uint64_t n = length < read - got ? length : read - got;
@@ -1773,7 +1773,7 @@ uint64_t socket_ioctl(Process& p, uint64_t fd, uint64_t request, uint64_t argume
     if (request == 0x541B) return packet_pending(p, netlink, argument);
   }
   Sock s;
-  if (const int64_t r = socket_of(p, fd, &s); r < 0) return error(-r);
+  if (const int64_t r = socket_of(p, fd, &s); r < 0) [[unlikely]] return error(-r);
   constexpr uint64_t kFionread = 0x541B, kFionbio = 0x5421, kSiocoutq = 0x5411;
   switch (request) {
     case kFionread: {
@@ -1787,7 +1787,7 @@ uint64_t socket_ioctl(Process& p, uint64_t fd, uint64_t request, uint64_t argume
     case kSiocoutq: return p.write_user_u32(argument, 0) ? 0 : error(kEfault);      // (sent bytes are in the peer's queue at once)
     case kFionbio: {
       uint32_t on = 0;
-      if (!read_u32(p, argument, &on)) return error(kEfault);
+      if (!read_u32(p, argument, &on)) [[unlikely]] return error(kEfault);
       Hold hold(*s.m);
       s.m->set_non_blocking_locked(s.id, on != 0);
       return 0;

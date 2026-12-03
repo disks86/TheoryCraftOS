@@ -38,7 +38,7 @@ bool MonitorMap::add_box(uint32_t id, const hardware::MonitorRect& rect, StringV
   box.rect = rect;
   box.primary = primary;
   box.name.assign(name);
-  if (!boxes_.push_back(util::move(box))) return false;
+  if (!boxes_.push_back(util::move(box))) [[unlikely]] return false;
   invalidate();
   return true;
 }

@@ -125,14 +125,14 @@ bool AcpiUcsiTransport::initialize() {
     // function 0: which functions there are (bit n: function n). Read and write are needed.
     kernel::ScopedRecursiveMutex guard(vm_.mutex());
     acpi::Value r;
-    if (!dsm(kDsmFunctionQuery, &r)) return fail();
+    if (!dsm(kDsmFunctionQuery, &r)) [[unlikely]] return fail();
     uint64_t mask = 0;
     if (r.kind == acpi::ValueKind::Integer) mask = r.integer;
     else if (r.kind == acpi::ValueKind::Buffer && r.bytes && r.length >= 1) mask = r.bytes[0];
     const uint64_t needed = (1u << kDsmFunctionWrite) | (1u << kDsmFunctionRead);
-    if ((mask & needed) != needed) return fail();
+    if ((mask & needed) != needed) [[unlikely]] return fail();
   }
-  if (!read_version(&version_)) return fail();
+  if (!read_version(&version_)) [[unlikely]] return fail();
   // UCSI 2.0 grew MESSAGE IN to 256 bytes (MESSAGE OUT moves to 0x110); a mailbox too small for that keeps the 1.x layout.
   if (version_ >= ucsi::kVersion2_0 && length_ >= ucsi::kMailboxBytesV2) {
     capacity_ = ucsi::kMessageBytesV2;
@@ -166,13 +166,13 @@ bool AcpiUcsiTransport::read_cci(uint32_t* cci) {
 }
 
 bool AcpiUcsiTransport::read_message_in(ByteView out) {
-  if (out.size() > capacity_) return false;
+  if (out.size() > capacity_) [[unlikely]] return false;
   kernel::ScopedRecursiveMutex guard(vm_.mutex());   // (every access to the mailbox, and so to the host's memory mapping, under the interpreter's lock)
   return read_bytes(ucsi::kOffsetMessageIn, out);
 }
 
 bool AcpiUcsiTransport::write_message_out(ConstByteView data) {
-  if (data.size() > capacity_) return false;
+  if (data.size() > capacity_) [[unlikely]] return false;
   kernel::ScopedRecursiveMutex guard(vm_.mutex());
   return write_bytes(message_out_, data);      // (handed over with the next CONTROL)
 }

@@ -56,17 +56,17 @@ bool fixed_size(char c, uint32_t* size) {
 
 bool complete_type_at(StringView sig, uint64_t at, uint64_t* end, uint32_t arrays, uint32_t structs) {
   char c = 0;
-  if (!sig.try_get(at, &c)) return false;
+  if (!sig.try_get(at, &c)) [[unlikely]] return false;
   if (is_basic_type(c) || c == 'v') {
     *end = at + 1;
     return true;
   }
   if (c == 'a') {
-    if (arrays + 1 > kMaxSignatureDepth) return false;
+    if (arrays + 1 > kMaxSignatureDepth) [[unlikely]] return false;
     char next = 0;
-    if (!sig.try_get(at + 1, &next)) return false;
+    if (!sig.try_get(at + 1, &next)) [[unlikely]] return false;
     if (next == '{') {
-      if (structs + 1 > kMaxSignatureDepth) return false;
+      if (structs + 1 > kMaxSignatureDepth) [[unlikely]] return false;
       char key = 0;
       if (!sig.try_get(at + 2, &key) || !is_basic_type(key)) return false;
       uint64_t value_end = 0;
@@ -79,12 +79,12 @@ bool complete_type_at(StringView sig, uint64_t at, uint64_t* end, uint32_t array
     return complete_type_at(sig, at + 1, end, arrays + 1, structs);
   }
   if (c == '(') {
-    if (structs + 1 > kMaxSignatureDepth) return false;
+    if (structs + 1 > kMaxSignatureDepth) [[unlikely]] return false;
     uint64_t p = at + 1;
     uint32_t members = 0;
     for (;;) {
       char m = 0;
-      if (!sig.try_get(p, &m)) return false;
+      if (!sig.try_get(p, &m)) [[unlikely]] return false;
       if (m == ')') break;
       if (!complete_type_at(sig, p, &p, arrays, structs + 1)) return false;
       ++members;
@@ -99,7 +99,7 @@ bool complete_type_at(StringView sig, uint64_t at, uint64_t* end, uint32_t array
 // Checks (and steps over) the one value of the complete type at sig[at]; *end: the position after that type in the signature.
 bool validate_value(Reader& r, StringView sig, uint64_t at, uint64_t* end, uint32_t depth, uint32_t fds) {
   char c = 0;
-  if (!sig.try_get(at, &c)) return false;
+  if (!sig.try_get(at, &c)) [[unlikely]] return false;
   *end = at + 1;
   switch (c) {
     case 'y': { uint8_t v; return r.u8(&v); }
@@ -112,14 +112,14 @@ bool validate_value(Reader& r, StringView sig, uint64_t at, uint64_t* end, uint3
     case 'o': { StringView v; return r.object_path(&v); }
     case 'g': { StringView v; return r.signature(&v); }
     case 'v': {
-      if (depth + 1 > kMaxValueDepth) return false;
+      if (depth + 1 > kMaxValueDepth) [[unlikely]] return false;
       StringView inner;
       if (!r.signature(&inner) || !single_complete_type(inner)) return false;
       uint64_t inner_end = 0;
       return validate_value(r, inner, 0, &inner_end, depth + 1, fds);
     }
     case 'a': {
-      if (depth + 1 > kMaxValueDepth) return false;
+      if (depth + 1 > kMaxValueDepth) [[unlikely]] return false;
       uint64_t array_type_end = 0;      // (the whole array type: a "{...}" element is only a type after its 'a')
       if (!complete_type(sig, at, &array_type_end)) return false;
       *end = array_type_end;
@@ -133,7 +133,7 @@ bool validate_value(Reader& r, StringView sig, uint64_t at, uint64_t* end, uint3
       }
       while (r.position() < array_end) {
         uint64_t ignored = 0;
-        if (!validate_value(r, sig, at + 1, &ignored, depth + 1, fds)) return false;
+        if (!validate_value(r, sig, at + 1, &ignored, depth + 1, fds)) [[unlikely]] return false;
       }
       return r.position() == array_end;
     }
@@ -141,14 +141,14 @@ bool validate_value(Reader& r, StringView sig, uint64_t at, uint64_t* end, uint3
       if (depth + 1 > kMaxValueDepth || !r.align(8)) return false;
       uint64_t p = at + 1;
       while (sig[p] != ')')
-        if (!validate_value(r, sig, p, &p, depth + 1, fds)) return false;
+        if (!validate_value(r, sig, p, &p, depth + 1, fds)) [[unlikely]] return false;
       *end = p + 1;
       return true;
     }
     case '{': {
       if (depth + 1 > kMaxValueDepth || !r.align(8)) return false;
       uint64_t p = at + 1;
-      if (!validate_value(r, sig, p, &p, depth + 1, fds) || !validate_value(r, sig, p, &p, depth + 1, fds)) return false;
+      if (!validate_value(r, sig, p, &p, depth + 1, fds) || !validate_value(r, sig, p, &p, depth + 1, fds)) [[unlikely]] return false;
       *end = p + 1;      // (the '}')
       return true;
     }
@@ -251,7 +251,7 @@ bool single_complete_type(StringView signature) {
 // --- Reader
 
 bool Reader::take(uint64_t count, ConstByteView* out) {
-  if (failed_ || count > data_.size() - position_) return fail();
+  if (failed_ || count > data_.size() - position_) [[unlikely]] return fail();
   *out = data_.subview(position_, count);
   position_ += count;
   return true;
@@ -268,7 +268,7 @@ bool Reader::align(uint32_t alignment) {
   ConstByteView pad;
   if (!take(padding, &pad)) return false;
   for (uint8_t b : pad)
-    if (b != 0) return fail();
+    if (b != 0) [[unlikely]] return fail();
   return true;
 }
 
@@ -306,8 +306,8 @@ bool Reader::u64(uint64_t* out) {
 
 bool Reader::boolean(bool* out) {
   uint32_t v = 0;
-  if (!u32(&v)) return false;
-  if (v > 1) return fail();
+  if (!u32(&v)) [[unlikely]] return false;
+  if (v > 1) [[unlikely]] return fail();
   *out = v == 1;
   return true;
 }
@@ -316,16 +316,16 @@ bool Reader::string(StringView* out) {
   uint32_t length = 0;
   ConstByteView bytes, nul;
   if (!u32(&length) || !take(length, &bytes) || !take(1, &nul)) return false;
-  if (nul[0] != 0 || !valid_utf8(bytes)) return fail();
+  if (nul[0] != 0 || !valid_utf8(bytes)) [[unlikely]] return fail();
   for (uint8_t b : bytes)
-    if (b == 0) return fail();
+    if (b == 0) [[unlikely]] return fail();
   *out = StringView(bytes);
   return true;
 }
 
 bool Reader::object_path(StringView* out) {
   if (!string(out)) return false;
-  if (!valid_object_path(*out)) return fail();
+  if (!valid_object_path(*out)) [[unlikely]] return fail();
   return true;
 }
 
@@ -334,14 +334,14 @@ bool Reader::signature(StringView* out) {
   ConstByteView bytes, nul;
   if (!u8(&length) || !take(length, &bytes) || !take(1, &nul)) return false;
   *out = StringView(bytes);
-  if (nul[0] != 0 || !valid_signature(*out)) return fail();
+  if (nul[0] != 0 || !valid_signature(*out)) [[unlikely]] return fail();
   return true;
 }
 
 bool Reader::begin_array(uint32_t element_alignment, uint64_t* end) {
   uint32_t length = 0;
   if (!u32(&length) || !align(element_alignment)) return false;
-  if (length > kMaxArrayBytes || length > data_.size() - position_) return fail();
+  if (length > kMaxArrayBytes || length > data_.size() - position_) [[unlikely]] return fail();
   *end = position_ + length;
   return true;
 }
@@ -410,7 +410,7 @@ bool validate_body(ConstByteView body, StringView signature, bool big_endian, ui
   Reader r(body, big_endian);
   uint64_t p = 0;
   while (p < signature.size())
-    if (!validate_value(r, signature, p, &p, 0, unix_fds)) return false;
+    if (!validate_value(r, signature, p, &p, 0, unix_fds)) [[unlikely]] return false;
   return r.at_end() && !r.failed();
 }
 

@@ -396,7 +396,7 @@ Control* Window::offer_drop(int32_t x, int32_t y, StringView text, const Control
     if (!c->effectively_enabled()) break;   // behind a modal window, say
     const Point o = c->window_origin();
     if (!c->accepts_drop(text, x - o.x, y - o.y, source)) continue;
-    if (!drop_text_.assign(text)) return nullptr;
+    if (!drop_text_.assign(text)) [[unlikely]] return nullptr;
     drop_target_ = c;
     drop_source_ = source;
     drop_point_ = {x - o.x, y - o.y};
@@ -417,7 +417,7 @@ bool Window::outside_drag_at(int32_t x, int32_t y, StringView text, StringView l
   UiGuard lock(this);
   if (drag_source_ || text.empty()) return false;
   if (!outside_drag_ || !drag_text_.view().equals(text) || !drag_label_.view().equals(label)) {
-    if (!drag_text_.assign(text) || !drag_label_.assign(label)) {
+    if (!drag_text_.assign(text) || !drag_label_.assign(label)) [[unlikely]] {
       outside_drag_end();
       return false;
     }

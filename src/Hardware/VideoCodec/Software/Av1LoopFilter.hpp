@@ -93,7 +93,7 @@ struct LevelView {
   int component = 0;
   uint8_t at(int dx, int dy) const {
     const int64_t index = (origin + static_cast<int64_t>(dy) * stride + dx) * 4 + component;
-    if (index < 0) bounds_violation("LevelView::at", 0, levels.size());
+    if (index < 0) [[unlikely]] bounds_violation("LevelView::at", 0, levels.size());
     return levels[static_cast<uint64_t>(index)];
   }
 };

@@ -71,7 +71,7 @@ bool apple_gmux_parse_resources(ConstByteView crs, AppleGmuxResource* out) {
     if ((tag & 0x80) == 0) {
       const uint8_t type = static_cast<uint8_t>((tag >> 3) & 0x0F);
       ConstByteView body = in.take(tag & 0x07);
-      if (!in.ok()) return false;
+      if (!in.ok()) [[unlikely]] return false;
       if (type == kSmallEnd) break;
       ByteReader b(body);
       if (type == kSmallIoPort && body.size() >= 7) {
@@ -89,7 +89,7 @@ bool apple_gmux_parse_resources(ConstByteView crs, AppleGmuxResource* out) {
       const uint8_t type = static_cast<uint8_t>(tag & 0x7F);
       const uint16_t length = in.le16();
       ConstByteView body = in.take(length);
-      if (!in.ok()) return false;
+      if (!in.ok()) [[unlikely]] return false;
       if (type == kLargeMemory32Fixed && body.size() >= 9) {
         ByteReader b(body);
         b.skip(1);
@@ -305,8 +305,8 @@ bool AppleGmux::active_ddc(GpuMuxTarget* out) { return read_switch(kSwitchDdc, 1
 bool AppleGmux::active_external(GpuMuxTarget* out) { return read_switch(kSwitchGetExternal, 2, out); }
 
 bool AppleGmux::switch_to(GpuMuxTarget target) {
-  if (!write_switch(kSwitchDdc, target, 1, 2)) return false;
-  if (!write_switch(kSwitchDisplay, target, 2, 3)) return false;
+  if (!write_switch(kSwitchDdc, target, 1, 2)) [[unlikely]] return false;
+  if (!write_switch(kSwitchDisplay, target, 2, 3)) [[unlikely]] return false;
   return !external_switchable_ || write_switch(kSwitchExternal, target, 2, 3);
 }
 

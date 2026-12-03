@@ -198,9 +198,9 @@ bool DxvaMpeg2Decoder::to_nv12(const mpeg2::Picture& picture) {
   const uint64_t w = format.width, h = format.height, cw = w / 2, ch = h / 2;
   const ConstByteView y(picture.plane[0].data(), picture.plane[0].size()), u(picture.plane[1].data(), picture.plane[1].size()),
       v(picture.plane[2].data(), picture.plane[2].size());
-  if (y.size() < w * h || u.size() < cw * ch || v.size() < cw * ch) return false;
+  if (y.size() < w * h || u.size() < cw * ch || v.size() < cw * ch) [[unlikely]] return false;
   ByteView luma = out_.plane(0), chroma = out_.plane(1);
-  if (!luma.first(w * h).copy_from(y.first(w * h))) return false;
+  if (!luma.first(w * h).copy_from(y.first(w * h))) [[unlikely]] return false;
   for (uint64_t row = 0; row < ch; ++row) {
     ByteView line = chroma.subview(row * format.plane_stride(1), 2 * cw);
     const ConstByteView cb = u.subview(row * cw, cw), cr = v.subview(row * cw, cw);
@@ -216,58 +216,58 @@ DxvaResult DxvaMpeg2Decoder::decode(const DxvaPicture& picture, DxvaDecodedPictu
   out->detail = nullptr;
   out->frame = VideoFrame();
   PictureParametersMpeg2 pp;
-  if (picture.picture_parameters.size() < sizeof(PictureParametersMpeg2) || !dxva::read_mpeg2_picture_parameters(picture.picture_parameters, &pp))
+  if (picture.picture_parameters.size() < sizeof(PictureParametersMpeg2) || !dxva::read_mpeg2_picture_parameters(picture.picture_parameters, &pp)) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "the picture parameters are missing or shorter than DXVA_PictureParameters");
-  if (picture.slice_control.empty() || picture.bitstream.empty()) return refuse(out, DxvaResult::Invalid, "no slice control or bitstream buffer");
+  if (picture.slice_control.empty() || picture.bitstream.empty()) [[unlikely]] return refuse(out, DxvaResult::Invalid, "no slice control or bitstream buffer");
   out->surface = pp.wDecodedPictureIndex;
 
   // --- what the picture is
   const bool mpeg1 = pp.wBitstreamPCEelements == 0;
-  if (mpeg1 && config_.profile != DxvaProfile::Mpeg2and1Vld) return refuse(out, DxvaResult::Invalid, "picture_structure 0 in wBitstreamPCEelements (MPEG-1 needs the MPEG2and1 profile)");
-  if (pp.bChromaFormat != 1) return refuse(out, DxvaResult::Invalid, "bChromaFormat is not 4:2:0");
-  if (pp.bBPPminus1 != 7 || pp.bMacroblockWidthMinus1 != 15 || pp.bMacroblockHeightMinus1 != 15 || pp.bBlockWidthMinus1 != 7 || pp.bBlockHeightMinus1 != 7)
+  if (mpeg1 && config_.profile != DxvaProfile::Mpeg2and1Vld) [[unlikely]] return refuse(out, DxvaResult::Invalid, "picture_structure 0 in wBitstreamPCEelements (MPEG-1 needs the MPEG2and1 profile)");
+  if (pp.bChromaFormat != 1) [[unlikely]] return refuse(out, DxvaResult::Invalid, "bChromaFormat is not 4:2:0");
+  if (pp.bBPPminus1 != 7 || pp.bMacroblockWidthMinus1 != 15 || pp.bMacroblockHeightMinus1 != 15 || pp.bBlockWidthMinus1 != 7 || pp.bBlockHeightMinus1 != 7) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "macroblock, block or sample sizes other than MPEG-2's");
-  if (pp.bBidirectionalAveragingMode != 0 || pp.bPicOBMC != 0 || pp.bPic4MVallowed != 0 || pp.bMV_RPS != 0 || pp.bPicBinPB != 0)
+  if (pp.bBidirectionalAveragingMode != 0 || pp.bPicOBMC != 0 || pp.bPic4MVallowed != 0 || pp.bMV_RPS != 0 || pp.bPicBinPB != 0) [[unlikely]]
     return refuse(out, DxvaResult::Unsupported, "H.263 prediction modes (averaging mode, OBMC, 4MV, reference selection, PB frames)");
-  if (pp.bPicScanFixed != 1 || pp.bPicScanMethod > 1) return refuse(out, DxvaResult::Unsupported, "a scan other than the zigzag and alternate scans");
+  if (pp.bPicScanFixed != 1 || pp.bPicScanMethod > 1) [[unlikely]] return refuse(out, DxvaResult::Unsupported, "a scan other than the zigzag and alternate scans");
   const int structure = pp.bPicStructure;
-  if (structure < mpeg2::kTopField || structure > mpeg2::kFramePicture) return refuse(out, DxvaResult::Invalid, "bPicStructure is not 1, 2 or 3");
+  if (structure < mpeg2::kTopField || structure > mpeg2::kFramePicture) [[unlikely]] return refuse(out, DxvaResult::Invalid, "bPicStructure is not 1, 2 or 3");
   const bool field = structure != mpeg2::kFramePicture;
-  if (pp.bSecondField > 1 || (pp.bSecondField && !field)) return refuse(out, DxvaResult::Invalid, "bSecondField on a frame picture");
-  if (pp.bPicIntra > 1 || pp.bPicBackwardPrediction > 1 || (pp.bPicIntra && pp.bPicBackwardPrediction)) return refuse(out, DxvaResult::Invalid, "bPicIntra / bPicBackwardPrediction");
+  if (pp.bSecondField > 1 || (pp.bSecondField && !field)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "bSecondField on a frame picture");
+  if (pp.bPicIntra > 1 || pp.bPicBackwardPrediction > 1 || (pp.bPicIntra && pp.bPicBackwardPrediction)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "bPicIntra / bPicBackwardPrediction");
   const int type = pp.bPicIntra ? mpeg2::kPictureI : pp.bPicBackwardPrediction ? mpeg2::kPictureB : mpeg2::kPictureP;
   const uint32_t f = pp.wBitstreamFcodes;
   if (mpeg1) {
-    if (field) return refuse(out, DxvaResult::Invalid, "an MPEG-1 picture that is a field");
-    if (pp.bPicScanMethod != 0) return refuse(out, DxvaResult::Invalid, "an MPEG-1 picture with the alternate scan");
+    if (field) [[unlikely]] return refuse(out, DxvaResult::Invalid, "an MPEG-1 picture that is a field");
+    if (pp.bPicScanMethod != 0) [[unlikely]] return refuse(out, DxvaResult::Invalid, "an MPEG-1 picture with the alternate scan");
     const uint32_t fwd = (f >> 12) & 15, bwd = (f >> 4) & 15;
-    if (type != mpeg2::kPictureI && (fwd < 1 || fwd > 7 || ((f >> 8) & 15) != fwd)) return refuse(out, DxvaResult::Invalid, "an MPEG-1 forward_f_code outside 1..7");
-    if (type == mpeg2::kPictureB && (bwd < 1 || bwd > 7 || (f & 15) != bwd)) return refuse(out, DxvaResult::Invalid, "an MPEG-1 backward_f_code outside 1..7");
+    if (type != mpeg2::kPictureI && (fwd < 1 || fwd > 7 || ((f >> 8) & 15) != fwd)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "an MPEG-1 forward_f_code outside 1..7");
+    if (type == mpeg2::kPictureB && (bwd < 1 || bwd > 7 || (f & 15) != bwd)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "an MPEG-1 backward_f_code outside 1..7");
   } else {
-    if (static_cast<int>((pp.wBitstreamPCEelements >> 12) & 3) != structure) return refuse(out, DxvaResult::Invalid, "the picture_structure of wBitstreamPCEelements is not bPicStructure");
-    if ((pp.wBitstreamPCEelements & 7) != 0) return refuse(out, DxvaResult::Invalid, "reserved bits of wBitstreamPCEelements are set");
-    if (((pp.wBitstreamPCEelements & dxva::kMpeg2PceAlternateScan) != 0) != (pp.bPicScanMethod == 1)) return refuse(out, DxvaResult::Invalid, "bPicScanMethod is not the alternate_scan of the picture");
+    if (static_cast<int>((pp.wBitstreamPCEelements >> 12) & 3) != structure) [[unlikely]] return refuse(out, DxvaResult::Invalid, "the picture_structure of wBitstreamPCEelements is not bPicStructure");
+    if ((pp.wBitstreamPCEelements & 7) != 0) [[unlikely]] return refuse(out, DxvaResult::Invalid, "reserved bits of wBitstreamPCEelements are set");
+    if (((pp.wBitstreamPCEelements & dxva::kMpeg2PceAlternateScan) != 0) != (pp.bPicScanMethod == 1)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "bPicScanMethod is not the alternate_scan of the picture");
     for (int shift = 0; shift < 16; shift += 4) {
       const uint32_t code = (f >> shift) & 15;
-      if (code == 0 || (code > 9 && code != 15)) return refuse(out, DxvaResult::Invalid, "an f_code outside 1..9 (or 15)");
+      if (code == 0 || (code > 9 && code != 15)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "an f_code outside 1..9 (or 15)");
     }
   }
   const uint32_t mb_width = uint32_t{pp.wPicWidthInMBminus1} + 1, frame_mb_height = (uint32_t{pp.wPicHeightInMBminus1} + 1) << (field ? 1 : 0);
   if (mb_width > static_cast<uint32_t>(mpeg2::kMaxMbWidth) || frame_mb_height > static_cast<uint32_t>(mpeg2::kMaxMbHeight) || (mpeg1 && mb_width * 16 - 15 > 4095) ||
-      mb_width * 16 > (config_.width + 15) / 16 * 16 || frame_mb_height * 16 > (config_.height + 31) / 32 * 32)
+      mb_width * 16 > (config_.width + 15) / 16 * 16 || frame_mb_height * 16 > (config_.height + 31) / 32 * 32) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "the picture is larger than the decoder's surfaces");
 
   // --- the surfaces
   uint32_t key = 0, forward_key = 0, backward_key = 0;
   // (The current picture is kept under DxvaPicture::output_key when there is one; its index is then not looked up.)
-  if (!dxva::output_surface_key(picture, config_.surfaces, pp.wDecodedPictureIndex, &key)) return refuse(out, DxvaResult::Invalid, "wDecodedPictureIndex is out of range");
+  if (!dxva::output_surface_key(picture, config_.surfaces, pp.wDecodedPictureIndex, &key)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "wDecodedPictureIndex is out of range");
   // (A predicted second field of a frame whose first field is intra may have no other reference than that first field - the stream starts with such a frame, or
   // after a seek - and then names none: 0xFFFF.)
   const bool own_frame_only = type == mpeg2::kPictureP && pp.bSecondField && pp.wForwardRefPictureIndex == kNoIndex;
   const bool needs_forward = type != mpeg2::kPictureI && !own_frame_only, needs_backward = type == mpeg2::kPictureB;
-  if (needs_forward && !dxva::surface_key(picture, config_.surfaces, pp.wForwardRefPictureIndex, &forward_key))
+  if (needs_forward && !dxva::surface_key(picture, config_.surfaces, pp.wForwardRefPictureIndex, &forward_key)) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "wForwardRefPictureIndex is out of range");
-  if (needs_backward && !dxva::surface_key(picture, config_.surfaces, pp.wBackwardRefPictureIndex, &backward_key))
+  if (needs_backward && !dxva::surface_key(picture, config_.surfaces, pp.wBackwardRefPictureIndex, &backward_key)) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "wBackwardRefPictureIndex is out of range");
 
   // --- the matrices (validated before any is taken)
@@ -278,13 +278,13 @@ DxvaResult DxvaMpeg2Decoder::decode(const DxvaPicture& picture, DxvaDecodedPictu
   }
   if (!picture.quantization_matrix.empty()) {
     QmatrixMpeg2 qm;
-    if (picture.quantization_matrix.size() < sizeof(QmatrixMpeg2) || !dxva::read_mpeg2_qmatrix(picture.quantization_matrix, &qm))
+    if (picture.quantization_matrix.size() < sizeof(QmatrixMpeg2) || !dxva::read_mpeg2_qmatrix(picture.quantization_matrix, &qm)) [[unlikely]]
       return refuse(out, DxvaResult::Invalid, "the quantization matrix buffer is shorter than DXVA_QmatrixData");
     for (int m = 0; m < 4; ++m) {
-      if (qm.bNewQmatrix[m] > 1) return refuse(out, DxvaResult::Invalid, "bNewQmatrix is not 0 or 1");
+      if (qm.bNewQmatrix[m] > 1) [[unlikely]] return refuse(out, DxvaResult::Invalid, "bNewQmatrix is not 0 or 1");
       if (!qm.bNewQmatrix[m]) continue;
       for (uint16_t v : qm.Qmatrix[m])
-        if (v < 1 || v > 255) return refuse(out, DxvaResult::Invalid, "a quantiser matrix entry outside 1..255");
+        if (v < 1 || v > 255) [[unlikely]] return refuse(out, DxvaResult::Invalid, "a quantiser matrix entry outside 1..255");
     }
     // (4:2:0 pictures use the luma matrices for chroma too: 6.3.11)
     for (int i = 0; i < 64; ++i) {
@@ -294,21 +294,21 @@ DxvaResult DxvaMpeg2Decoder::decode(const DxvaPicture& picture, DxvaDecodedPictu
   }
 
   // --- the slices
-  if (picture.slice_control.size() % sizeof(SliceInfoMpeg2) != 0) return refuse(out, DxvaResult::Invalid, "the slice control buffer is not a whole number of DXVA_SliceInfo");
+  if (picture.slice_control.size() % sizeof(SliceInfoMpeg2) != 0) [[unlikely]] return refuse(out, DxvaResult::Invalid, "the slice control buffer is not a whole number of DXVA_SliceInfo");
   const uint64_t slice_count = picture.slice_control.size() / sizeof(SliceInfoMpeg2);
-  if (slice_count > kMaxSlices) return refuse(out, DxvaResult::Invalid, "too many slices");
+  if (slice_count > kMaxSlices) [[unlikely]] return refuse(out, DxvaResult::Invalid, "too many slices");
   slices_.clear();
   ByteReader sr(picture.slice_control);
   for (uint64_t i = 0; i < slice_count; ++i) {
     SliceInfoMpeg2 si;
-    if (!dxva::read_mpeg2_slice_info(sr, &si)) return refuse(out, DxvaResult::Invalid, "the slice control buffer is truncated");
-    if (si.wBadSliceChopping != 0) return refuse(out, DxvaResult::Unsupported, "a slice split over several bitstream buffers (wBadSliceChopping)");
-    if (si.bStartCodeBitOffset != 0) return refuse(out, DxvaResult::Unsupported, "a slice whose start code is not at the first bit of its data");
+    if (!dxva::read_mpeg2_slice_info(sr, &si)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "the slice control buffer is truncated");
+    if (si.wBadSliceChopping != 0) [[unlikely]] return refuse(out, DxvaResult::Unsupported, "a slice split over several bitstream buffers (wBadSliceChopping)");
+    if (si.bStartCodeBitOffset != 0) [[unlikely]] return refuse(out, DxvaResult::Unsupported, "a slice whose start code is not at the first bit of its data");
     const uint64_t bytes = (uint64_t{si.dwSliceBitsInBuffer} + 7) / 8;
     ConstByteView data;
-    if (bytes < 5 || !picture.bitstream.try_subview(si.dwSliceDataLocation, bytes, &data)) return refuse(out, DxvaResult::Invalid, "a slice outside the bitstream buffer");
-    if (data[0] != 0 || data[1] != 0 || data[2] != 1 || data[3] < 0x01 || data[3] > 0xAF) return refuse(out, DxvaResult::Invalid, "a slice that does not begin with a slice start code");
-    if (!slices_.push_back(data)) return refuse(out, DxvaResult::Invalid, "out of memory");
+    if (bytes < 5 || !picture.bitstream.try_subview(si.dwSliceDataLocation, bytes, &data)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "a slice outside the bitstream buffer");
+    if (data[0] != 0 || data[1] != 0 || data[2] != 1 || data[3] < 0x01 || data[3] > 0xAF) [[unlikely]] return refuse(out, DxvaResult::Invalid, "a slice that does not begin with a slice start code");
+    if (!slices_.push_back(data)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "out of memory");
   }
 
   // --- the pictures: the references (missing ones leave their prediction out), and where this one goes
@@ -335,7 +335,7 @@ DxvaResult DxvaMpeg2Decoder::decode(const DxvaPicture& picture, DxvaDecodedPictu
   const bool into_reference = !second_field && ((needs_forward && forward_key == key) || (needs_backward && backward_key == key));
   bool fresh = false;
   Mpeg2Surface* target = surfaces_.claim(key, ArrayView<const uint32_t>(keep, keep_count), &fresh);
-  if (!target) return refuse(out, DxvaResult::Invalid, "no surface entry is free");
+  if (!target) [[unlikely]] return refuse(out, DxvaResult::Invalid, "no surface entry is free");
   mpeg2::Core::ExternalPicture ext;
   ext.forward = needs_forward ? reference(forward_key) : nullptr;
   ext.backward = needs_backward ? reference(backward_key) : nullptr;
@@ -343,13 +343,13 @@ DxvaResult DxvaMpeg2Decoder::decode(const DxvaPicture& picture, DxvaDecodedPictu
   ext.target = into_reference ? &scratch_ : &target->picture;
   if (!second_field) target->decoded = false;
 
-  if (!build_headers(pp, mpeg1, type, mb_width, frame_mb_height, intra, non_intra)) return refuse(out, DxvaResult::Invalid, "out of memory");
+  if (!build_headers(pp, mpeg1, type, mb_width, frame_mb_height, intra, non_intra)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "out of memory");
   const mpeg2::Core::ExternalStatus status = core_.decode_external(headers_.view(), slices_.view(), ext);
-  if (status != mpeg2::Core::ExternalStatus::Decoded) {
+  if (status != mpeg2::Core::ExternalStatus::Decoded) [[unlikely]] {
     target->decoded = false;
     target->open_field = 0;
-    if (status == mpeg2::Core::ExternalStatus::NoSlices) return refuse(out, DxvaResult::Invalid, "no slice of the picture could be decoded");
-    if (status == mpeg2::Core::ExternalStatus::NoMemory) return refuse(out, DxvaResult::Invalid, "out of memory");
+    if (status == mpeg2::Core::ExternalStatus::NoSlices) [[unlikely]] return refuse(out, DxvaResult::Invalid, "no slice of the picture could be decoded");
+    if (status == mpeg2::Core::ExternalStatus::NoMemory) [[unlikely]] return refuse(out, DxvaResult::Invalid, "out of memory");
     return refuse(out, DxvaResult::Invalid, "the picture parameters describe no decodable picture");
   }
   if (into_reference) {
@@ -357,7 +357,7 @@ DxvaResult DxvaMpeg2Decoder::decode(const DxvaPicture& picture, DxvaDecodedPictu
     mpeg2::Picture& p = target->picture;
     const uint64_t w = static_cast<uint64_t>(scratch_.width), h = static_cast<uint64_t>(scratch_.height);
     if (p.width != scratch_.width || p.height != scratch_.height || !p.plane[0].data()) {
-      if (!p.plane[0].alloc(allocator_, w * h) || !p.plane[1].alloc(allocator_, w / 2 * (h / 2)) || !p.plane[2].alloc(allocator_, w / 2 * (h / 2))) {
+      if (!p.plane[0].alloc(allocator_, w * h) || !p.plane[1].alloc(allocator_, w / 2 * (h / 2)) || !p.plane[2].alloc(allocator_, w / 2 * (h / 2))) [[unlikely]] {
         target->decoded = false;
         return refuse(out, DxvaResult::Invalid, "out of memory");
       }
@@ -368,7 +368,7 @@ DxvaResult DxvaMpeg2Decoder::decode(const DxvaPicture& picture, DxvaDecodedPictu
     }
     for (int c = 0; c < 3; ++c) {
       ByteView dst(p.plane[c].data(), p.plane[c].size());
-      if (!dst.copy_from(ConstByteView(scratch_.plane[c].data(), scratch_.plane[c].size()))) {
+      if (!dst.copy_from(ConstByteView(scratch_.plane[c].data(), scratch_.plane[c].size()))) [[unlikely]] {
         target->decoded = false;
         return refuse(out, DxvaResult::Invalid, "out of memory");
       }
@@ -382,7 +382,7 @@ DxvaResult DxvaMpeg2Decoder::decode(const DxvaPicture& picture, DxvaDecodedPictu
     intra_[i] = intra[i];
     non_intra_[i] = non_intra[i];
   }
-  if (!to_nv12(target->picture)) return refuse(out, DxvaResult::Invalid, "out of memory");
+  if (!to_nv12(target->picture)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "out of memory");
   out->frame = out_.frame();
   out->frame.limited_range = true;
   out->frame.keyframe = type == mpeg2::kPictureI;

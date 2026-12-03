@@ -51,11 +51,11 @@ void AmdUvd6Mpeg2Decoder::reset() {
 bool AmdUvd6Mpeg2Decoder::send_session_message(bool create) {
   if (engine_.ring->wedged()) return false;
   host_message_.clear();
-  if (!host_message_.put_zeros(amd_uvd6::kMessageFeedbackItBytes)) return false;
+  if (!host_message_.put_zeros(amd_uvd6::kMessageFeedbackItBytes)) [[unlikely]] return false;
   ByteView image = host_message_.writable_view();
   const bool built = create ? amd_uvd6::build_create_message(image, engine_.stream_handle, width_, height_, static_cast<uint32_t>(dpb_buffer_.bytes), amd_uvd6::kStreamTypeMpeg2)
                             : amd_uvd6::build_destroy_message(image, engine_.stream_handle);
-  if (!built) return false;
+  if (!built) [[unlikely]] return false;
   mmio_write_bytes(message_.cpu, 0, ConstByteView(image).first(amd_uvd6::message_bytes()));
   amd_uvd6::JobAddresses addresses;
   addresses.session_context = session_context_.gpu_address;
@@ -84,7 +84,7 @@ bool AmdUvd6Mpeg2Decoder::allocate_buffers() {
   const bool ok = memory.allocate(amd_uvd6::kMessageFeedbackItBytes, page, &message_) && memory.allocate(amd_uvd6::kSessionContextBytes, page, &session_context_) &&
                   memory.allocate(sizes_.dpb, page, &dpb_buffer_) && memory.allocate(amd_uvd6::bitstream_buffer_bytes(width_, height_), page, &bitstream_) &&
                   memory.allocate(layout_.bytes, page, &target_);
-  if (!ok) return false;
+  if (!ok) [[unlikely]] return false;
   // Everything the engine reads starts as zeros, as Mesa clears its buffers when it makes them.
   const AmdVcnWorkMemory::Piece* const pieces[] = {&message_, &session_context_, &dpb_buffer_, &bitstream_, &target_};
   for (const AmdVcnWorkMemory::Piece* piece : pieces) mmio_fill(piece->cpu, 0, piece->bytes, 0);
@@ -115,7 +115,7 @@ bool AmdUvd6Mpeg2Decoder::open_session(const mpeg2::SequenceHeader& seq) {
   sizes_ = amd_uvd6::mpeg2_buffer_sizes(width_, height_);
   layout_ = amd_vcn::target_layout(width_, height_);
   if (sizes_.dpb == 0 || layout_.bytes == 0) return false;
-  if (!allocate_buffers()) {
+  if (!allocate_buffers()) [[unlikely]] {
     engine_.memory->reset();
     return false;
   }
@@ -206,12 +206,12 @@ bool AmdUvd6Mpeg2Decoder::decode_picture(const mpeg2::OffloadPicture& picture) {
   buffers.context_bytes = 0;   // (no context buffer for MPEG-2)
   buffers.target = layout_;
   host_message_.clear();
-  if (!host_message_.put_zeros(amd_uvd6::kMessageFeedbackItBytes)) {
+  if (!host_message_.put_zeros(amd_uvd6::kMessageFeedbackItBytes)) [[unlikely]] {
     ++failed_;
     return false;
   }
   ByteView image = host_message_.writable_view();
-  if (!amd_uvd6::build_mpeg2_decode_message(image, engine_.stream_handle, pictures.current, picture, pictures, buffers) || !amd_uvd6::prepare_mpeg2_feedback(image)) {
+  if (!amd_uvd6::build_mpeg2_decode_message(image, engine_.stream_handle, pictures.current, picture, pictures, buffers) || !amd_uvd6::prepare_mpeg2_feedback(image)) [[unlikely]] {
     ++failed_;
     return false;
   }
@@ -238,12 +238,12 @@ bool AmdUvd6Mpeg2Decoder::decode_picture(const mpeg2::OffloadPicture& picture) {
 }
 
 SubmitResult AmdUvd6Mpeg2Decoder::submit(const VideoPacket& packet) {
-  if (!leased_) {
+  if (!leased_) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
   if (cpu_.ready()) return SubmitResult::Full;
-  if (!cpu_.decode(packet.data, packet.pts_us)) {
+  if (!cpu_.decode(packet.data, packet.pts_us)) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }

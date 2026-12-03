@@ -32,7 +32,7 @@ bool FileBluetoothBonds::load(ByteBuffer& out) {
   const uint64_t size = file->size();
   if (size == 0 || size > kMaxBondFile) return false;
   out.clear();
-  if (!out.put_zeros(size)) return false;
+  if (!out.put_zeros(size)) [[unlikely]] return false;
   uint64_t got = 0;
   if (file->read(0, out.writable_view(), &got) != filesystem::Status::Ok || got != size) {
     out.clear();

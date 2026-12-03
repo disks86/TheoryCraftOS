@@ -160,7 +160,7 @@ class NfsFileSystem::File final : public IFile {
   Status write(uint64_t offset, ConstByteView data, uint64_t* transferred) override {
     kernel::ScopedRecursiveMutex lock(fs_.mutex_);
     *transferred = 0;
-    if (!writable_) return Status::ReadOnly;
+    if (!writable_) [[unlikely]] return Status::ReadOnly;
     uint64_t done = 0;
     while (done < data.size()) {
       const uint32_t count = static_cast<uint32_t>(data.size() - done < server_->write_size ? data.size() - done : server_->write_size);
@@ -171,7 +171,7 @@ class NfsFileSystem::File final : public IFile {
       w.u32(count);
       w.u32(2);   // FILE_SYNC: on the server's disk before the answer
       w.opaque(data.subview(done, count));
-      if (!w.ok()) return Status::OutOfMemory;
+      if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
       Status s = fs_.nfs_call(*server_, kWrite, args.view(), &reply);
       uint32_t wrote = 0;
       if (s == Status::Ok) {
@@ -185,7 +185,7 @@ class NfsFileSystem::File final : public IFile {
           if (!r.ok() || wrote == 0 || wrote > count) s = Status::Network;
         }
       }
-      if (s != Status::Ok) {
+      if (s != Status::Ok) [[unlikely]] {
         *transferred = done;
         return s;
       }
@@ -197,15 +197,15 @@ class NfsFileSystem::File final : public IFile {
   }
   Status resize(uint64_t new_size) override {
     kernel::ScopedRecursiveMutex lock(fs_.mutex_);
-    if (!writable_) return Status::ReadOnly;
+    if (!writable_) [[unlikely]] return Status::ReadOnly;
     ByteBuffer args(fs_.allocator_), reply(fs_.allocator_);
     XdrWriter w(&args);
     put_handle(w, handle_.bytes, handle_.length);
     write_sattr(w, false, 0, true, new_size);
     w.boolean(false);   // no guard
-    if (!w.ok()) return Status::OutOfMemory;
+    if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
     Status s = fs_.nfs_call(*server_, kSetattr, args.view(), &reply);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     XdrReader r(reply.view());
     const uint32_t status = r.u32();
     if (status != 0) return map_status(status);
@@ -258,9 +258,9 @@ class NfsFileSystem::Directory final : public IDirectory {
     w.fixed(ConstByteView(verifier_, 8));
     w.u32(8192);    // how many bytes of names
     w.u32(32768);   // and of everything
-    if (!w.ok()) return Status::OutOfMemory;
+    if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
     Status s = fs_.nfs_call(*server_, kReaddirplus, args.view(), &reply);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     XdrReader r(reply.view());
     const uint32_t status = r.u32();
     Fattr dir;
@@ -282,7 +282,7 @@ class NfsFileSystem::Directory final : public IDirectory {
       e.type = has_attributes && a.type == 2 ? NodeType::Directory : NodeType::File;
       e.size = e.type == NodeType::File && has_attributes ? a.size : 0;
       e.read_only = has_attributes && (a.mode & 0222) == 0;
-      if (!batch_.push_back(e)) return Status::OutOfMemory;
+      if (!batch_.push_back(e)) [[unlikely]] return Status::OutOfMemory;
     }
     eof_ = r.boolean();
     if (!r.ok()) return Status::Network;
@@ -388,7 +388,7 @@ Status NfsFileSystem::port_of(Server& server, uint32_t program, uint32_t version
   SharedPointer<ITcpSocket> socket;
   INetworkStack* stack = nullptr;
   Status s = network_.connect(server.name.view(), server.port, 10000, &socket, &stack);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   RpcClient rpc(*stack, util::move(socket), allocator_);
   ByteBuffer args(allocator_), reply(allocator_);
   XdrWriter w(&args);
@@ -397,11 +397,11 @@ Status NfsFileSystem::port_of(Server& server, uint32_t program, uint32_t version
   w.u32(6);   // TCP
   w.u32(0);
   s = rpc.call(kPortmapper, 2, 3, args.view(), RpcAuth(), &reply);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   XdrReader r(reply.view());
   const uint32_t found = r.u32();
   if (!r.ok()) return Status::Network;
-  if (found == 0 || found > 65535) return Status::Unsupported;   // not offered by this server
+  if (found == 0 || found > 65535) [[unlikely]] return Status::Unsupported;   // not offered by this server
   *port = static_cast<uint16_t>(found);
   return Status::Ok;
 }
@@ -413,13 +413,13 @@ Status NfsFileSystem::connect_service(Server& server, uint32_t program, uint32_t
     port = 2049;
     s = Status::Ok;
   }
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   SharedPointer<ITcpSocket> socket;
   INetworkStack* stack = nullptr;
   s = network_.connect(server.name.view(), port, 10000, &socket, &stack);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   UniquePointer<RpcClient> rpc = UniquePointer<RpcClient>::make(allocator_, *stack, util::move(socket), allocator_);
-  if (!rpc) return Status::OutOfMemory;
+  if (!rpc) [[unlikely]] return Status::OutOfMemory;
   *out = util::move(rpc);
   return Status::Ok;
 }
@@ -428,17 +428,17 @@ Status NfsFileSystem::ensure_exports(Server& server) {
   if (server.exports_loaded) return Status::Ok;
   UniquePointer<RpcClient> mountd;
   Status s = connect_service(server, kMountd, 3, &mountd);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   ByteBuffer reply(allocator_);
   s = mountd->call(kMountd, 3, 5 /* EXPORT */, ConstByteView(), sys_auth(server.uid, server.gid), &reply);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   XdrReader r(reply.view());
   server.exports.clear();
   while (r.ok() && r.boolean()) {
     String path(allocator_);
     path.assign(r.string(1024));
     while (r.ok() && r.boolean()) r.string(256);   // the groups it is exported to
-    if (r.ok() && !path.empty() && !server.exports.push_back(util::move(path))) return Status::OutOfMemory;
+    if (r.ok() && !path.empty() && !server.exports.push_back(util::move(path))) [[unlikely]] return Status::OutOfMemory;
   }
   if (!r.ok()) {
     server.exports.clear();
@@ -451,13 +451,13 @@ Status NfsFileSystem::ensure_exports(Server& server) {
 Status NfsFileSystem::list_exports(StringView host, List<String>* paths) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   SharedPointer<Server> server = find_server(host, true);
-  if (!server) return Status::OutOfMemory;
+  if (!server) [[unlikely]] return Status::OutOfMemory;
   server->exports_loaded = false;   // (asked again: they change)
   const Status s = ensure_exports(*server);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   for (const String& e : server->exports.view()) {
     String copy(allocator_);
-    if (!copy.assign(e.view()) || !paths->push_back(util::move(copy))) return Status::OutOfMemory;
+    if (!copy.assign(e.view()) || !paths->push_back(util::move(copy))) [[unlikely]] return Status::OutOfMemory;
   }
   return Status::Ok;
 }
@@ -471,12 +471,12 @@ Status NfsFileSystem::mount(Server& server, StringView export_path, uint32_t* in
     }
   UniquePointer<RpcClient> mountd;
   Status s = connect_service(server, kMountd, 3, &mountd);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   ByteBuffer args(allocator_), reply(allocator_);
   XdrWriter w(&args);
   w.string(export_path);
   s = mountd->call(kMountd, 3, 1 /* MNT */, args.view(), sys_auth(server.uid, server.gid), &reply);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   XdrReader r(reply.view());
   const uint32_t status = r.u32();
   if (!r.ok()) return Status::Network;
@@ -487,7 +487,7 @@ Status NfsFileSystem::mount(Server& server, StringView export_path, uint32_t* in
   m.path.assign(export_path);
   m.root.length = static_cast<uint32_t>(handle.size());
   __builtin_memcpy(m.root.bytes, handle.data(), handle.size());
-  if (!server.mounts.push_back(util::move(m))) return Status::OutOfMemory;
+  if (!server.mounts.push_back(util::move(m))) [[unlikely]] return Status::OutOfMemory;
   *index = static_cast<uint32_t>(server.mounts.count() - 1);
   // How much the server likes to move at a time.
   ByteBuffer info_args(allocator_), info_reply(allocator_);
@@ -517,7 +517,7 @@ Status NfsFileSystem::nfs_call(Server& server, uint32_t procedure, ConstByteView
   for (int attempt = 0; attempt < 2; ++attempt) {
     if (!server.rpc || !server.rpc->alive()) {
       const Status s = connect_service(server, kNfs, 3, &server.rpc);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
     }
     results->clear();
     const Status s = server.rpc->call(kNfs, 3, procedure, args, sys_auth(server.uid, server.gid), results);
@@ -535,7 +535,7 @@ Status NfsFileSystem::lookup(Server& server, const FileHandle& dir, StringView n
   XdrWriter w(&args);
   put_handle(w, dir.bytes, dir.length);
   w.string(name);
-  if (!w.ok()) return Status::OutOfMemory;
+  if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
   Status s = nfs_call(server, kLookup, args.view(), &reply);
   if (s != Status::Ok) return s;
   XdrReader r(reply.view());
@@ -560,7 +560,7 @@ Status NfsFileSystem::getattr(Server& server, const FileHandle& handle, Attribut
   ByteBuffer args(allocator_), reply(allocator_);
   XdrWriter w(&args);
   put_handle(w, handle.bytes, handle.length);
-  if (!w.ok()) return Status::OutOfMemory;
+  if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
   Status s = nfs_call(server, kGetattr, args.view(), &reply);
   if (s != Status::Ok) return s;
   XdrReader r(reply.view());
@@ -605,10 +605,10 @@ bool NfsFileSystem::parse(StringView path, Parsed* out) const {
     if (is_dot(component)) continue;
     if (component.equals("..") || component.size() > 255) return false;
     if (depth == 0) {
-      if (!out->server.assign(component)) return false;
+      if (!out->server.assign(component)) [[unlikely]] return false;
     } else {
       String part(allocator_);
-      if (!part.assign(component) || !out->parts.push_back(util::move(part))) return false;
+      if (!part.assign(component) || !out->parts.push_back(util::move(part))) [[unlikely]] return false;
     }
     ++depth;
   }
@@ -623,7 +623,7 @@ Status NfsFileSystem::resolve(const Parsed& where, bool want_attributes, Located
     return Status::Ok;
   }
   out->server = find_server(where.server.view(), true);
-  if (!out->server) return Status::OutOfMemory;
+  if (!out->server) [[unlikely]] return Status::OutOfMemory;
   Server& server = *out->server;
   if (where.parts.count() == 0) {
     out->depth = 1;
@@ -636,10 +636,10 @@ Status NfsFileSystem::resolve(const Parsed& where, bool want_attributes, Located
   // The longest prefix of the path that is an export.
   for (int64_t k = n; k >= 0; --k) {
     String prefix(allocator_);
-    if (!prefix.push_back('/')) return Status::OutOfMemory;
+    if (!prefix.push_back('/')) [[unlikely]] return Status::OutOfMemory;
     for (int64_t i = 0; i < k; ++i) {
-      if (i > 0 && !prefix.push_back('/')) return Status::OutOfMemory;
-      if (!prefix.append(where.parts[static_cast<uint64_t>(i)].view())) return Status::OutOfMemory;
+      if (i > 0 && !prefix.push_back('/')) [[unlikely]] return Status::OutOfMemory;
+      if (!prefix.append(where.parts[static_cast<uint64_t>(i)].view())) [[unlikely]] return Status::OutOfMemory;
     }
     bool is_export = false;
     for (const String& e : server.exports.view()) {
@@ -659,7 +659,7 @@ Status NfsFileSystem::resolve(const Parsed& where, bool want_attributes, Located
   // Not in an export: a folder on the way to some.
   String prefix(allocator_);
   for (uint32_t i = 0; i < n; ++i)
-    if (!prefix.push_back('/') || !prefix.append(where.parts[i].view())) return Status::OutOfMemory;
+    if (!prefix.push_back('/') || !prefix.append(where.parts[i].view())) [[unlikely]] return Status::OutOfMemory;
   for (const String& e : server.exports.view())
     if (e.view().starts_with(prefix.view()) && e.size() > prefix.size() && e.view()[prefix.size()] == '/') {
       out->in_export = false;
@@ -674,15 +674,15 @@ Status NfsFileSystem::resolve(const Parsed& where, bool want_attributes, Located
 Status NfsFileSystem::open_directory(StringView path, UniquePointer<IDirectory>* directory) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed where(allocator_);
-  if (!parse(path, &where)) return Status::InvalidPath;
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
   Located at(allocator_);
   Status s = resolve(where, true, &at);
   if (s != Status::Ok) return s;
   if (at.depth == 0) {
     UniquePointer<ListDirectory> list = UniquePointer<ListDirectory>::make(allocator_, allocator_);
-    if (!list) return Status::OutOfMemory;
+    if (!list) [[unlikely]] return Status::OutOfMemory;
     for (const SharedPointer<Server>& v : servers_.view())
-      if (!list->add(v->host.view())) return Status::OutOfMemory;
+      if (!list->add(v->host.view())) [[unlikely]] return Status::OutOfMemory;
     *directory = UniquePointer<IDirectory>(util::move(list));
     return Status::Ok;
   }
@@ -693,7 +693,7 @@ Status NfsFileSystem::open_directory(StringView path, UniquePointer<IDirectory>*
       if (s != Status::Ok) return s;
     }
     UniquePointer<ListDirectory> list = UniquePointer<ListDirectory>::make(allocator_, allocator_);
-    if (!list) return Status::OutOfMemory;
+    if (!list) [[unlikely]] return Status::OutOfMemory;
     for (const String& e : at.server->exports.view()) {
       if (!e.view().starts_with(prefix) || e.size() <= prefix.size()) continue;
       StringView rest = e.view().substr(prefix.size());
@@ -701,14 +701,14 @@ Status NfsFileSystem::open_directory(StringView path, UniquePointer<IDirectory>*
       rest = rest.substr(1);
       const uint64_t slash = rest.find('/');
       const StringView name = slash == StringView::npos ? rest : rest.first(slash);
-      if (!name.empty() && !list->add(name)) return Status::OutOfMemory;
+      if (!name.empty() && !list->add(name)) [[unlikely]] return Status::OutOfMemory;
     }
     *directory = UniquePointer<IDirectory>(util::move(list));
     return Status::Ok;
   }
-  if (!at.attributes.directory()) return Status::NotADirectory;
+  if (!at.attributes.directory()) [[unlikely]] return Status::NotADirectory;
   UniquePointer<IDirectory> handle = UniquePointer<IDirectory>::make_as<Directory>(allocator_, *this, at.server, at.handle);
-  if (!handle) return Status::OutOfMemory;
+  if (!handle) [[unlikely]] return Status::OutOfMemory;
   *directory = util::move(handle);
   return Status::Ok;
 }
@@ -716,7 +716,7 @@ Status NfsFileSystem::open_directory(StringView path, UniquePointer<IDirectory>*
 Status NfsFileSystem::stat(StringView path, DirectoryEntry* entry) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed where(allocator_);
-  if (!parse(path, &where)) return Status::InvalidPath;
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
   Located at(allocator_);
   const Status s = resolve(where, true, &at);
   if (s != Status::Ok) return s;
@@ -746,9 +746,9 @@ Status NfsFileSystem::create_in(Server& server, const FileHandle& dir, StringVie
     w.u32(exclusive ? 1 : 0);   // GUARDED fails if the name has appeared meanwhile; UNCHECKED does not
     write_sattr(w, true, 0644, false, 0);
   }
-  if (!w.ok()) return Status::OutOfMemory;
+  if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
   Status s = nfs_call(server, directory ? kMkdir : kCreate, args.view(), &reply);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   XdrReader r(reply.view());
   const uint32_t status = r.u32();
   if (status != 0) return map_status(status);
@@ -768,7 +768,7 @@ Status NfsFileSystem::create_in(Server& server, const FileHandle& dir, StringVie
 Status NfsFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IFile>* file) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed where(allocator_);
-  if (!parse(path, &where)) return Status::InvalidPath;
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
   Located at(allocator_);
   Status s = resolve(where, true, &at);
   const bool write = mode != OpenMode::Read;
@@ -784,8 +784,8 @@ Status NfsFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IF
     Located in(allocator_);
     s = resolve(parent, true, &in);
     if (s != Status::Ok) return s;
-    if (!in.in_export) return Status::Unsupported;   // (no files among the export paths)
-    if (!in.attributes.directory()) return Status::NotADirectory;
+    if (!in.in_export) [[unlikely]] return Status::Unsupported;   // (no files among the export paths)
+    if (!in.attributes.directory()) [[unlikely]] return Status::NotADirectory;
     FileHandle created;
     s = create_in(*in.server, in.handle, where.parts[where.parts.count() - 1].view(), false, true, &created);
     if (s != Status::Ok) return s;
@@ -798,15 +798,15 @@ Status NfsFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IF
     at.attributes.type = 1;
     s = Status::Ok;
   } else if (s == Status::Ok) {
-    if (at.depth < 2 || !at.in_export) return Status::IsADirectory;
-    if (at.attributes.directory()) return Status::IsADirectory;
+    if (at.depth < 2 || !at.in_export) [[unlikely]] return Status::IsADirectory;
+    if (at.attributes.directory()) [[unlikely]] return Status::IsADirectory;
     if (mode == OpenMode::CreateTruncate && at.attributes.size != 0) {
       ByteBuffer args(allocator_), reply(allocator_);
       XdrWriter w(&args);
       put_handle(w, at.handle.bytes, at.handle.length);
       write_sattr(w, false, 0, true, 0);
       w.boolean(false);
-      if (!w.ok()) return Status::OutOfMemory;
+      if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
       s = nfs_call(*at.server, kSetattr, args.view(), &reply);
       if (s == Status::Ok) {
         XdrReader r(reply.view());
@@ -818,7 +818,7 @@ Status NfsFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IF
   }
   if (s != Status::Ok) return s;
   UniquePointer<IFile> handle = UniquePointer<IFile>::make_as<File>(allocator_, *this, at.server, at.handle, at.attributes.size, write);
-  if (!handle) return Status::OutOfMemory;
+  if (!handle) [[unlikely]] return Status::OutOfMemory;
   *file = util::move(handle);
   return Status::Ok;
 }
@@ -826,7 +826,7 @@ Status NfsFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IF
 Status NfsFileSystem::create_directory(StringView path) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed where(allocator_);
-  if (!parse(path, &where)) return Status::InvalidPath;
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
   if (where.parts.count() == 0) return where.server.empty() ? Status::AlreadyExists : Status::Unsupported;
   Located existing(allocator_);
   Status s = resolve(where, true, &existing);
@@ -842,7 +842,7 @@ Status NfsFileSystem::create_directory(StringView path) {
   Located in(allocator_);
   s = resolve(parent, true, &in);
   if (s != Status::Ok) return s;
-  if (!in.in_export) return Status::Unsupported;
+  if (!in.in_export) [[unlikely]] return Status::Unsupported;
   FileHandle created;
   return create_in(*in.server, in.handle, where.parts[where.parts.count() - 1].view(), true, true, &created);
 }
@@ -850,12 +850,12 @@ Status NfsFileSystem::create_directory(StringView path) {
 Status NfsFileSystem::remove(StringView path) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed where(allocator_);
-  if (!parse(path, &where)) return Status::InvalidPath;
-  if (where.parts.count() == 0) return Status::Unsupported;
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
+  if (where.parts.count() == 0) [[unlikely]] return Status::Unsupported;
   Located target(allocator_);
   Status s = resolve(where, true, &target);
   if (s != Status::Ok) return s;
-  if (!target.in_export) return Status::Unsupported;
+  if (!target.in_export) [[unlikely]] return Status::Unsupported;
   Parsed parent(allocator_);
   parent.server.assign(where.server.view());
   for (uint64_t i = 0; i + 1 < where.parts.count(); ++i) {
@@ -866,12 +866,12 @@ Status NfsFileSystem::remove(StringView path) {
   Located in(allocator_);
   s = resolve(parent, true, &in);
   if (s != Status::Ok) return s;
-  if (!in.in_export) return Status::Unsupported;   // (the root of an export is not removed from here)
+  if (!in.in_export) [[unlikely]] return Status::Unsupported;   // (the root of an export is not removed from here)
   ByteBuffer args(allocator_), reply(allocator_);
   XdrWriter w(&args);
   put_handle(w, in.handle.bytes, in.handle.length);
   w.string(where.parts[where.parts.count() - 1].view());
-  if (!w.ok()) return Status::OutOfMemory;
+  if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
   s = nfs_call(*in.server, target.attributes.directory() ? kRmdir : kRemove, args.view(), &reply);
   if (s != Status::Ok) return s;
   XdrReader r(reply.view());
@@ -881,9 +881,9 @@ Status NfsFileSystem::remove(StringView path) {
 Status NfsFileSystem::rename(StringView from, StringView to) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed source(allocator_), target(allocator_);
-  if (!parse(from, &source) || !parse(to, &target)) return Status::InvalidPath;
-  if (source.parts.count() == 0 || target.parts.count() == 0) return Status::Unsupported;
-  if (!source.server.view().equals_ignore_case(target.server.view())) return Status::Unsupported;
+  if (!parse(from, &source) || !parse(to, &target)) [[unlikely]] return Status::InvalidPath;
+  if (source.parts.count() == 0 || target.parts.count() == 0) [[unlikely]] return Status::Unsupported;
+  if (!source.server.view().equals_ignore_case(target.server.view())) [[unlikely]] return Status::Unsupported;
   Located existing(allocator_);
   Status s = resolve(target, true, &existing);
   if (s == Status::Ok) return Status::AlreadyExists;   // (NFS would replace it)
@@ -907,14 +907,14 @@ Status NfsFileSystem::rename(StringView from, StringView to) {
   if (s != Status::Ok) return s;
   s = resolve(target_parent, true, &to_dir);
   if (s != Status::Ok) return s;
-  if (!from_dir.in_export || !to_dir.in_export || from_dir.mount != to_dir.mount) return Status::Unsupported;   // between exports is a copy
+  if (!from_dir.in_export || !to_dir.in_export || from_dir.mount != to_dir.mount) [[unlikely]] return Status::Unsupported;   // between exports is a copy
   ByteBuffer args(allocator_), reply(allocator_);
   XdrWriter w(&args);
   put_handle(w, from_dir.handle.bytes, from_dir.handle.length);
   w.string(source.parts[source.parts.count() - 1].view());
   put_handle(w, to_dir.handle.bytes, to_dir.handle.length);
   w.string(target.parts[target.parts.count() - 1].view());
-  if (!w.ok()) return Status::OutOfMemory;
+  if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
   s = nfs_call(*from_dir.server, kRename, args.view(), &reply);
   if (s != Status::Ok) return s;
   XdrReader r(reply.view());

@@ -51,7 +51,7 @@ constexpr int8_t kDquant[4] = {-1, -2, 1, 2};
 
 // A lookup table indexed by the next `max_bits` bits: (symbol << 5) | length, 0 for a bit pattern that starts no code.
 bool make_lut(allocators::IAllocator& a, Mem<uint16_t>* lut, ArrayView<const uint16_t> codes, ArrayView<const uint8_t> bits, int max_bits) {
-  if (!lut->alloc(a, uint64_t{1} << max_bits)) return false;
+  if (!lut->alloc(a, uint64_t{1} << max_bits)) [[unlikely]] return false;
   ArrayView<uint16_t> table(lut->data(), lut->size());
   for (uint64_t sym = 0; sym < codes.size() && sym < bits.size(); ++sym) {
     const int len = bits[sym];
@@ -207,7 +207,7 @@ void Core::reset() {
 // ---- packets and planes ---------------------------------------------------------------------------------------------------------------
 
 bool Core::decode(ConstByteView data, int64_t pts_us) {
-  if (!build_vlcs()) return false;
+  if (!build_vlcs()) [[unlikely]] return false;
   placeholder_expected_ = awaiting_time_ != nullptr;
   if (awaiting_time_) {
     awaiting_time_->pts = pts_us;
@@ -271,7 +271,7 @@ bool Core::decode_mpeg4(ConstByteView data, int64_t pts) {
 
 bool Core::decode_vop(ConstByteView body, int64_t pts) {
   VopHeader h;
-  if (!parse_vop_header(body, vol_, &h)) return false;
+  if (!parse_vop_header(body, vol_, &h)) [[unlikely]] return false;
   // A packed bitstream's placeholder (not coded, after a packet with two planes) stands for the B plane already decoded: its time is not the stream's.
   if (!h.coded && placeholder_expected_) return true;
   // The plane's time and the distances of direct mode, as FFmpeg computes them (decode_vop_header); the times move on even for a plane that is not coded.
@@ -328,7 +328,7 @@ bool Core::decode_vop(ConstByteView body, int64_t pts) {
   }
   if (need_intra_ && p.type != kPictureI) return true;
   pic_ = p;
-  if (h.type == VopType::S && !setup_sprite(h)) return false;
+  if (h.type == VopType::S && !setup_sprite(h)) [[unlikely]] return false;
   if (!begin_picture(pts)) return false;
   BitReader br(body);
   br.skip(static_cast<int>(h.header_bits));
@@ -339,8 +339,8 @@ bool Core::decode_vop(ConstByteView body, int64_t pts) {
 
 bool Core::decode_h263(ConstByteView data, int64_t pts) {
   ShortHeader h;
-  if (!parse_short_header(data, have_h263_ ? &h263_ : nullptr, &h)) return false;
-  if (!configure(static_cast<int>(h.width), static_cast<int>(h.height))) return false;
+  if (!parse_short_header(data, have_h263_ ? &h263_ : nullptr, &h)) [[unlikely]] return false;
+  if (!configure(static_cast<int>(h.width), static_cast<int>(h.height))) [[unlikely]] return false;
   h263_ = h;
   have_h263_ = true;
   if (!short_header_) {
@@ -404,8 +404,8 @@ bool Core::decode_h263(ConstByteView data, int64_t pts) {
 
 Core::ExternalStatus Core::decode_external(const Vol& vol, const VopHeader* given, ConstByteView body, const ExternalPicture& picture, VopHeader* parsed) {
   *parsed = VopHeader();
-  if (!picture.target || !build_vlcs()) return ExternalStatus::NoMemory;
-  if (!configure(static_cast<int>(vol.width), static_cast<int>(vol.height))) return ExternalStatus::BadHeader;
+  if (!picture.target || !build_vlcs()) [[unlikely]] return ExternalStatus::NoMemory;
+  if (!configure(static_cast<int>(vol.width), static_cast<int>(vol.height))) [[unlikely]] return ExternalStatus::BadHeader;
   vol_ = vol;
   for (int i = 0; i < 64; ++i) {
     intra_matrix_[kZigzag[i]] = vol.intra_matrix[i];
@@ -417,14 +417,14 @@ Core::ExternalStatus Core::decode_external(const Vol& vol, const VopHeader* give
   VopHeader h;
   if (given) {
     h = *given;
-    if (h.header_bits > body.size() * 8) return ExternalStatus::BadHeader;
-  } else if (!parse_vop_header(body, vol_, &h)) {
+    if (h.header_bits > body.size() * 8) [[unlikely]] return ExternalStatus::BadHeader;
+  } else if (!parse_vop_header(body, vol_, &h)) [[unlikely]] {
     return ExternalStatus::BadHeader;
   }
   *parsed = h;
-  if (h.type == VopType::S && !vol_.gmc) return ExternalStatus::BadHeader;
+  if (h.type == VopType::S && !vol_.gmc) [[unlikely]] return ExternalStatus::BadHeader;
   if (!h.coded) return ExternalStatus::NotCoded;
-  if (h.quant < 1 || h.quant > 31 || h.fcode_forward < 1 || h.fcode_forward > 7 || h.fcode_backward < 1 || h.fcode_backward > 7) return ExternalStatus::BadHeader;
+  if (h.quant < 1 || h.quant > 31 || h.fcode_forward < 1 || h.fcode_forward > 7 || h.fcode_backward < 1 || h.fcode_backward > 7) [[unlikely]] return ExternalStatus::BadHeader;
   PlaneParams p;
   p.type = h.type == VopType::S ? kPictureP : static_cast<int>(h.type);
   p.quant = h.quant;
@@ -436,13 +436,13 @@ Core::ExternalStatus Core::decode_external(const Vol& vol, const VopHeader* give
   p.top_field_first = h.top_field_first;
   anchor_[0] = anchor_[1] = nullptr;
   if (p.type == kPictureP) {
-    if (!picture.forward) return ExternalStatus::BadHeader;
+    if (!picture.forward) [[unlikely]] return ExternalStatus::BadHeader;
     anchor_[1] = picture.forward;
   } else if (p.type == kPictureB) {
-    if (!picture.forward || !picture.backward) return ExternalStatus::BadHeader;
+    if (!picture.forward || !picture.backward) [[unlikely]] return ExternalStatus::BadHeader;
     // (the distances: 0 < TRB < TRD, as a decoder that derives them from the plane times has them)
-    if (picture.pp_time <= 0 || picture.pb_time <= 0 || picture.pb_time >= picture.pp_time || picture.pp_time > 0xFFFF) return ExternalStatus::BadHeader;
-    if (vol_.interlaced && (picture.pb_field_time <= 0 || picture.pb_field_time >= picture.pp_field_time || picture.pp_field_time > 0xFFFF)) return ExternalStatus::BadHeader;
+    if (picture.pp_time <= 0 || picture.pb_time <= 0 || picture.pb_time >= picture.pp_time || picture.pp_time > 0xFFFF) [[unlikely]] return ExternalStatus::BadHeader;
+    if (vol_.interlaced && (picture.pb_field_time <= 0 || picture.pb_field_time >= picture.pp_field_time || picture.pp_field_time > 0xFFFF)) [[unlikely]] return ExternalStatus::BadHeader;
     anchor_[0] = picture.forward;
     anchor_[1] = picture.backward;
     pp_time_ = picture.pp_time;
@@ -472,13 +472,13 @@ Core::ExternalStatus Core::decode_external(const Vol& vol, const VopHeader* give
 
 Core::ExternalStatus Core::decode_external_short(ConstByteView data, const ExternalPicture& picture, ShortHeader* parsed) {
   *parsed = ShortHeader();
-  if (!picture.target || !build_vlcs()) return ExternalStatus::NoMemory;
+  if (!picture.target || !build_vlcs()) [[unlikely]] return ExternalStatus::NoMemory;
   ShortHeader h;
-  if (!parse_short_header(data, nullptr, &h)) return ExternalStatus::BadHeader;
+  if (!parse_short_header(data, nullptr, &h)) [[unlikely]] return ExternalStatus::BadHeader;
   *parsed = h;
   // (the short video header of MPEG-4 is H.263's baseline: none of its optional modes)
-  if (h.plus || h.long_vectors || h.advanced_prediction || h.pb || h.b_picture) return ExternalStatus::BadHeader;
-  if (!configure(static_cast<int>(h.width), static_cast<int>(h.height))) return ExternalStatus::BadHeader;
+  if (h.plus || h.long_vectors || h.advanced_prediction || h.pb || h.b_picture) [[unlikely]] return ExternalStatus::BadHeader;
+  if (!configure(static_cast<int>(h.width), static_cast<int>(h.height))) [[unlikely]] return ExternalStatus::BadHeader;
   short_header_ = true;
   have_vol_ = false;
   h263_ = h;
@@ -491,7 +491,7 @@ Core::ExternalStatus Core::decode_external_short(ConstByteView data, const Exter
   p.continuous_presence = h.continuous_presence;
   anchor_[0] = anchor_[1] = nullptr;
   if (p.type == kPictureP) {
-    if (!picture.forward) return ExternalStatus::BadHeader;
+    if (!picture.forward) [[unlikely]] return ExternalStatus::BadHeader;
     anchor_[1] = picture.forward;
   }
   pic_ = p;
@@ -549,13 +549,13 @@ bool Core::configure(int width, int height) {
 bool Core::size_planes(int width, int height) {
   if (width <= 0 || height <= 0) return false;
   const int mb_w = (width + 15) / 16, mb_h = (height + 15) / 16;
-  if (mb_w > kMaxMbWidth || mb_h > kMaxMbHeight) return false;
+  if (mb_w > kMaxMbWidth || mb_h > kMaxMbHeight) [[unlikely]] return false;
   if (width == width_ && height == height_ && mb_count_ > 0) return true;
   const uint64_t count = static_cast<uint64_t>(mb_w) * static_cast<uint64_t>(mb_h);
   if (!mb_packet_.alloc(allocator_, count) || !mb_intra_.alloc(allocator_, count) || !mb_qscale_.alloc(allocator_, count) || !dc_[0].alloc(allocator_, count * 4) ||
       !dc_[1].alloc(allocator_, count) || !dc_[2].alloc(allocator_, count) || !ac_[0].alloc(allocator_, count * 4 * 16) || !ac_[1].alloc(allocator_, count * 16) ||
       !ac_[2].alloc(allocator_, count * 16) || !partition_.alloc(allocator_, count) ||
-      !bvec_.alloc(allocator_, count)) {
+      !bvec_.alloc(allocator_, count)) [[unlikely]] {
     mb_count_ = 0;
     width_ = height_ = 0;
     return false;
@@ -575,7 +575,7 @@ bool Core::begin_picture(int64_t pts) {
   if (p->width != w || p->height != h || p->mbs.size() != static_cast<uint64_t>(mb_count_)) {
     p->width = p->height = 0;
     if (!p->plane[0].alloc(allocator_, static_cast<uint64_t>(w) * h) || !p->plane[1].alloc(allocator_, static_cast<uint64_t>(w / 2) * (h / 2)) ||
-        !p->plane[2].alloc(allocator_, static_cast<uint64_t>(w / 2) * (h / 2)) || !p->mbs.alloc(allocator_, static_cast<uint64_t>(mb_count_)))
+        !p->plane[2].alloc(allocator_, static_cast<uint64_t>(w / 2) * (h / 2)) || !p->mbs.alloc(allocator_, static_cast<uint64_t>(mb_count_))) [[unlikely]]
       return false;
     p->width = w;
     p->height = h;
@@ -595,7 +595,7 @@ bool Core::begin_picture(int64_t pts) {
     if (b->width != w || b->height != h || b->mbs.size() != static_cast<uint64_t>(mb_count_)) {
       b->width = b->height = 0;
       if (!b->plane[0].alloc(allocator_, static_cast<uint64_t>(w) * h) || !b->plane[1].alloc(allocator_, static_cast<uint64_t>(w / 2) * (h / 2)) ||
-          !b->plane[2].alloc(allocator_, static_cast<uint64_t>(w / 2) * (h / 2)) || !b->mbs.alloc(allocator_, static_cast<uint64_t>(mb_count_)))
+          !b->plane[2].alloc(allocator_, static_cast<uint64_t>(w / 2) * (h / 2)) || !b->mbs.alloc(allocator_, static_cast<uint64_t>(mb_count_))) [[unlikely]]
         return false;
       b->width = w;
       b->height = h;
@@ -703,7 +703,7 @@ bool Core::video_packet_header(BitReader& br, int* mb_index) {
     if (pic_.type != kPictureI) br.skip(3);
     if (pic_.type == kPictureB) br.skip(3);
   }
-  if (br.error()) return false;
+  if (br.error()) [[unlikely]] return false;
   *mb_index = mb_num;
   return true;
 }
@@ -918,7 +918,7 @@ bool Core::partitioned_packet(BitReader& br, int start, int* count) {
         cbpc = read_vlc(br, lut_inter_mcbpc_, kMcbpcLen);
         if (cbpc < 0) return false;
         if (cbpc != kStuffingInter) break;
-        if (br.error()) return false;
+        if (br.error()) [[unlikely]] return false;
       }
       if (!m.skipped) {
         m.cbpc = static_cast<uint8_t>(cbpc & 3);
@@ -935,7 +935,7 @@ bool Core::partitioned_packet(BitReader& br, int start, int* count) {
           } else if ((cbpc & 16) == 0) {
             int px, py, mx, my;
             predict_motion(0, &px, &py);
-            if (!read_motion(br, px, pic_.fcode_forward, &mx) || !read_motion(br, py, pic_.fcode_forward, &my)) return false;
+            if (!read_motion(br, px, pic_.fcode_forward, &mx) || !read_motion(br, py, pic_.fcode_forward, &my)) [[unlikely]] return false;
             for (auto& v : info.mv) {
               v[0] = static_cast<int16_t>(mx);
               v[1] = static_cast<int16_t>(my);
@@ -945,7 +945,7 @@ bool Core::partitioned_packet(BitReader& br, int start, int* count) {
             for (int i = 0; i < 4; ++i) {
               int px, py, mx, my;
               predict_motion(i, &px, &py);
-              if (!read_motion(br, px, pic_.fcode_forward, &mx) || !read_motion(br, py, pic_.fcode_forward, &my)) return false;
+              if (!read_motion(br, px, pic_.fcode_forward, &mx) || !read_motion(br, py, pic_.fcode_forward, &my)) [[unlikely]] return false;
               info.mv[i][0] = static_cast<int16_t>(mx);
               info.mv[i][1] = static_cast<int16_t>(my);
             }
@@ -953,7 +953,7 @@ bool Core::partitioned_packet(BitReader& br, int start, int* count) {
         }
       }
     }
-    if (br.error()) return false;
+    if (br.error()) [[unlikely]] return false;
     // (The neighbours of the next macroblocks: in this packet, intra or not.)
     mb_packet_[static_cast<uint64_t>(index)] = packet_start_;
     mb_intra_[static_cast<uint64_t>(index)] = m.intra ? 1 : 0;
@@ -992,7 +992,7 @@ bool Core::partitioned_packet(BitReader& br, int start, int* count) {
       if (m.dquant) qscale_ = clamp_int(qscale_ + kDquant[br.get(2)], 1, 31);
       m.qscale = static_cast<uint8_t>(qscale_);
     }
-    if (br.error()) return false;
+    if (br.error()) [[unlikely]] return false;
   }
   // Partition 3: the texture, macroblock by macroblock.
   for (int k = 0; k < n; ++k) {
@@ -1161,7 +1161,7 @@ bool Core::setup_sprite(const VopHeader& h) {
       if (mag(offset[0][i] + delta[i][0] * (w + 16)) >= kMax || mag(offset[0][i] + delta[i][1] * (hh + 16)) >= kMax ||
           mag(offset[0][i] + delta[i][0] * (w + 16) + delta[i][1] * (hh + 16)) >= kMax || mag(delta[i][0] * (w + 16)) >= kMax || mag(delta[i][1] * (hh + 16)) >= kMax ||
           mag(sd0) >= kMax || mag(sd1) >= kMax || mag(offset[0][i] + sd0 * (w + 16)) >= kMax || mag(offset[0][i] + sd1 * (hh + 16)) >= kMax ||
-          mag(offset[0][i] + sd0 * (w + 16) + sd1 * (hh + 16)) >= kMax)
+          mag(offset[0][i] + sd0 * (w + 16) + sd1 * (hh + 16)) >= kMax) [[unlikely]]
         return false;
     }
   }
@@ -1479,7 +1479,7 @@ bool Core::macroblock_mpeg4(BitReader& br, Mb& mb) {
           if (!(mb.dir & (1 << d))) continue;
           if (!field) {
             int mx, my;
-            if (!read_motion(br, last_mv_[d][0][0], fcode[d], &mx) || !read_motion(br, last_mv_[d][0][1], fcode[d], &my)) return false;
+            if (!read_motion(br, last_mv_[d][0][0], fcode[d], &mx) || !read_motion(br, last_mv_[d][0][1], fcode[d], &my)) [[unlikely]] return false;
             mb.mv[d][0][0] = mx;
             mb.mv[d][0][1] = my;
             last_mv_[d][0][0] = last_mv_[d][1][0] = mx;
@@ -1487,7 +1487,7 @@ bool Core::macroblock_mpeg4(BitReader& br, Mb& mb) {
           } else {
             for (int i = 0; i < 2; ++i) {
               int mx, my;
-              if (!read_motion(br, last_mv_[d][i][0], fcode[d], &mx) || !read_motion(br, last_mv_[d][i][1] / 2, fcode[d], &my)) return false;
+              if (!read_motion(br, last_mv_[d][i][0], fcode[d], &mx) || !read_motion(br, last_mv_[d][i][1] / 2, fcode[d], &my)) [[unlikely]] return false;
               mb.mv[d][i][0] = mx;
               mb.mv[d][i][1] = my;
               last_mv_[d][i][0] = mx;
@@ -1499,7 +1499,7 @@ bool Core::macroblock_mpeg4(BitReader& br, Mb& mb) {
     }
     if (direct) {
       int mx = 0, my = 0;
-      if (!modb1 && (!read_motion(br, 0, 1, &mx) || !read_motion(br, 0, 1, &my))) return false;
+      if (!modb1 && (!read_motion(br, 0, 1, &mx) || !read_motion(br, 0, 1, &my))) [[unlikely]] return false;
       set_direct(mb, mx, my);
     }
     mb.cbp = cbp;
@@ -1522,7 +1522,7 @@ bool Core::macroblock_mpeg4(BitReader& br, Mb& mb) {
       cbpc = read_vlc(br, lut_inter_mcbpc_, kMcbpcLen);
       if (cbpc < 0) return false;
       if (cbpc != kStuffingInter) break;
-      if (br.error()) return false;
+      if (br.error()) [[unlikely]] return false;
     }
     mb.intra = (cbpc & 4) != 0;
     if (!mb.intra) {
@@ -1544,18 +1544,18 @@ bool Core::macroblock_mpeg4(BitReader& br, Mb& mb) {
           mb.field_select[0][1] = br.bit();
           predict_motion(0, &px, &py);
           for (int i = 0; i < 2; ++i) {
-            if (!read_motion(br, px, pic_.fcode_forward, &mb.mv[0][i][0]) || !read_motion(br, py / 2, pic_.fcode_forward, &mb.mv[0][i][1])) return false;
+            if (!read_motion(br, px, pic_.fcode_forward, &mb.mv[0][i][0]) || !read_motion(br, py / 2, pic_.fcode_forward, &mb.mv[0][i][1])) [[unlikely]] return false;
           }
         } else {
           predict_motion(0, &px, &py);
-          if (!read_motion(br, px, pic_.fcode_forward, &mb.mv[0][0][0]) || !read_motion(br, py, pic_.fcode_forward, &mb.mv[0][0][1])) return false;
+          if (!read_motion(br, px, pic_.fcode_forward, &mb.mv[0][0][0]) || !read_motion(br, py, pic_.fcode_forward, &mb.mv[0][0][1])) [[unlikely]] return false;
         }
       } else {
         mb.mv_type = kMv8x8;
         for (int i = 0; i < 4; ++i) {
           int px, py;
           predict_motion(i, &px, &py);
-          if (!read_motion(br, px, pic_.fcode_forward, &mb.mv[0][i][0]) || !read_motion(br, py, pic_.fcode_forward, &mb.mv[0][i][1])) return false;
+          if (!read_motion(br, px, pic_.fcode_forward, &mb.mv[0][i][0]) || !read_motion(br, py, pic_.fcode_forward, &mb.mv[0][i][1])) [[unlikely]] return false;
           info.mv[i][0] = static_cast<int16_t>(mb.mv[0][i][0]);
           info.mv[i][1] = static_cast<int16_t>(mb.mv[0][i][1]);
         }
@@ -1661,7 +1661,7 @@ bool Core::macroblock_h263(BitReader& br, Mb& mb) {
       cbpc = read_vlc(br, lut_inter_mcbpc_, kMcbpcLen);
       if (cbpc < 0) return false;
       if (cbpc != kStuffingInter) break;
-      if (br.error()) return false;
+      if (br.error()) [[unlikely]] return false;
     }
     if ((cbpc & 16) && !pic_.obmc) return false;   // INTER4V needs advanced prediction (Annex F)
   } else {

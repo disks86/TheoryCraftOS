@@ -368,7 +368,7 @@ bool DesktopBridge::window_info(uint32_t window, desktop::WindowsWindowInfo* out
     else if (c < 0x800) { bytes[n++] = static_cast<char>(0xC0 | c >> 6); bytes[n++] = static_cast<char>(0x80 | (c & 0x3F)); }
     else if (c < 0x10000) { bytes[n++] = static_cast<char>(0xE0 | c >> 12); bytes[n++] = static_cast<char>(0x80 | (c >> 6 & 0x3F)); bytes[n++] = static_cast<char>(0x80 | (c & 0x3F)); }
     else { bytes[n++] = static_cast<char>(0xF0 | c >> 18); bytes[n++] = static_cast<char>(0x80 | (c >> 12 & 0x3F)); bytes[n++] = static_cast<char>(0x80 | (c >> 6 & 0x3F)); bytes[n++] = static_cast<char>(0x80 | (c & 0x3F)); }
-    if (!title->append(StringView(bytes, n))) return false;
+    if (!title->append(StringView(bytes, n))) [[unlikely]] return false;
   }
   return true;
 }
@@ -404,11 +404,11 @@ namespace {
 // A layered window with SetLayeredWindowAttributes is painted as usual; it is drawn from a copy whose every pixel has its alpha: 0 for the colour key, else the
 // constant alpha. False: no memory (the window is then drawn as it is).
 bool attributed_copy(ArrayView<uint32_t> pixels, const user::SurfaceBlendInfo& blend, List<uint32_t>* out) {
-  if (!out->reserve(pixels.size())) return false;
+  if (!out->reserve(pixels.size())) [[unlikely]] return false;
   for (uint32_t p : pixels) {
     const uint32_t rgb = p & 0x00FFFFFFu;
     const uint32_t a = (blend.keyed && rgb == blend.key) ? 0 : blend.alpha;
-    if (!out->push_back(rgb | (a << 24))) return false;
+    if (!out->push_back(rgb | (a << 24))) [[unlikely]] return false;
   }
   return true;
 }
@@ -605,7 +605,7 @@ bool DesktopBridge::desktop_drag(uint32_t window, int32_t x, int32_t y, StringVi
     const char16_t c = char16_t(in.le16());
     if (c == 0 || !drop_names_->append(c)) return false;      // (a NUL would end the name early)
   }
-  if (!drop_names_->append(char16_t(0)) || !drop_names_->append(char16_t(0))) return false;
+  if (!drop_names_->append(char16_t(0)) || !drop_names_->append(char16_t(0))) [[unlikely]] return false;
   int32_t px_x = 0, px_y = 0;
   up_point(x, y, &px_x, &px_y);
   if (!user::drop_target(window, px_x, px_y, &drop_target_)) return false;

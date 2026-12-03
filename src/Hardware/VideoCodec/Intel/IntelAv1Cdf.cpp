@@ -35,7 +35,7 @@ bool build_default_cdf_context(uint32_t index, ByteView out) {
     uint32_t left = e.total, line = e.start_line;
     while (left > 0) {
       const uint32_t n = left < e.entries_per_line ? left : e.entries_per_line;
-      if (uint64_t{line} * 64 + uint64_t{n} * 2 > out.size()) return false;
+      if (uint64_t{line} * 64 + uint64_t{n} * 2 > out.size()) [[unlikely]] return false;
       for (uint32_t i = 0; i < n; ++i) {
         const uint16_t v = source[i];
         out[uint64_t{line} * 64 + uint64_t{i} * 2] = static_cast<uint8_t>(v);

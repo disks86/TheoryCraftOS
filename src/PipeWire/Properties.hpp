@@ -47,9 +47,9 @@ class Properties {
   bool set(StringView key, StringView value) {
     for (Property& p : items_.view())
       if (p.key == key) return p.value.assign(value);
-    if (items_.count() >= kMaxItems) return false;
+    if (items_.count() >= kMaxItems) [[unlikely]] return false;
     Property p(allocator_);
-    if (!p.key.assign(key) || !p.value.assign(value)) return false;
+    if (!p.key.assign(key) || !p.value.assign(value)) [[unlikely]] return false;
     return items_.push_back(static_cast<Property&&>(p));
   }
   bool set_uint(StringView key, uint64_t value) {

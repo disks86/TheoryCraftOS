@@ -93,13 +93,13 @@ class RamFileSystem::File final : public IFile {
   Status write(uint64_t offset, ConstByteView data, uint64_t* transferred) override {
     kernel::ScopedRecursiveMutex lock(fs_.mutex_);
     *transferred = 0;
-    if (!writable_) return Status::ReadOnly;
+    if (!writable_) [[unlikely]] return Status::ReadOnly;
     if (data.empty()) return Status::Ok;
-    if (data.size() > ~uint64_t{0} - offset) return Status::InvalidArgument;
+    if (data.size() > ~uint64_t{0} - offset) [[unlikely]] return Status::InvalidArgument;
     const uint64_t end = offset + data.size();
     if (end > content_->size) {
       const Status grown = fs_.set_size(*content_, end);  // zero-fills the gap
-      if (grown != Status::Ok) return grown;
+      if (grown != Status::Ok) [[unlikely]] return grown;
     }
     __builtin_memmove(content_->data + offset, data.data(), data.size());
     touch_time(&content_->modified);
@@ -108,7 +108,7 @@ class RamFileSystem::File final : public IFile {
   }
   Status resize(uint64_t new_size) override {
     kernel::ScopedRecursiveMutex lock(fs_.mutex_);
-    if (!writable_) return Status::ReadOnly;
+    if (!writable_) [[unlikely]] return Status::ReadOnly;
     const Status s = fs_.set_size(*content_, new_size);
     if (s == Status::Ok) touch_time(&content_->modified);
     return s;
@@ -188,7 +188,7 @@ Status RamFileSystem::follow_symlink(const Node& link, Node* from, Node** node, 
 }
 
 Status RamFileSystem::resolve(StringView path, Node** node, uint32_t* hops) {
-  if (!root_) return Status::OutOfMemory;
+  if (!root_) [[unlikely]] return Status::OutOfMemory;
   return resolve_from(root_.get(), path, node, hops);
 }
 
@@ -198,7 +198,7 @@ Status RamFileSystem::resolve_from(Node* start, StringView path, Node** node, ui
   while (next_component(&rest, &component)) {
     if (is_dot(component)) continue;
     if (component.equals("..")) {
-      if (!allow_dotdot) return Status::InvalidPath;
+      if (!allow_dotdot) [[unlikely]] return Status::InvalidPath;
       if (current->parent) current = current->parent;      // a relative symbolic link's target climbing back up; at the root it stays put
       continue;
     }
@@ -208,7 +208,7 @@ Status RamFileSystem::resolve_from(Node* start, StringView path, Node** node, ui
       if (followed != Status::Ok) return followed;
       current = target;
     }
-    if (current->type != NodeType::Directory) return Status::NotADirectory;
+    if (current->type != NodeType::Directory) [[unlikely]] return Status::NotADirectory;
     const uint64_t at = find_child(*current, component);
     if (at == StringView::npos) return Status::NotFound;
     current = current->children[at].get();
@@ -225,21 +225,21 @@ Status RamFileSystem::resolve_from(Node* start, StringView path, Node** node, ui
 
 Status RamFileSystem::resolve_parent(StringView path, Node** parent, StringView* leaf) {
   StringView parent_path;
-  if (!split_parent(path, &parent_path, leaf)) return Status::InvalidPath;  // the root has no parent
-  if (!valid_name(*leaf)) return Status::InvalidPath;
+  if (!split_parent(path, &parent_path, leaf)) [[unlikely]] return Status::InvalidPath;  // the root has no parent
+  if (!valid_name(*leaf)) [[unlikely]] return Status::InvalidPath;
   Node* directory = nullptr;
   const Status found = resolve(parent_path, &directory);
   if (found != Status::Ok) return found;
-  if (directory->type != NodeType::Directory) return Status::NotADirectory;
+  if (directory->type != NodeType::Directory) [[unlikely]] return Status::NotADirectory;
   *parent = directory;
   return Status::Ok;
 }
 
 Status RamFileSystem::add_child(Node& parent, StringView name, NodeType type, Node** created) {
   UniquePointer<Node> node = UniquePointer<Node>::make(allocator_, allocator_, &parent, name, type);
-  if (!node) return Status::OutOfMemory;
+  if (!node) [[unlikely]] return Status::OutOfMemory;
   Node* raw = node.get();
-  if (!parent.children.push_back(util::move(node))) return Status::OutOfMemory;
+  if (!parent.children.push_back(util::move(node))) [[unlikely]] return Status::OutOfMemory;
   touch_time(&parent.modified);
   *created = raw;
   return Status::Ok;
@@ -248,13 +248,13 @@ Status RamFileSystem::add_child(Node& parent, StringView name, NodeType type, No
 // Sets a file's length, zero-filling anything new, within the size limit.
 Status RamFileSystem::set_size(Content& content, uint64_t new_size) {
   if (new_size > content.size) {
-    if (limit_ && new_size - content.size > limit_ - used_) return Status::NoSpace;
+    if (limit_ && new_size - content.size > limit_ - used_) [[unlikely]] return Status::NoSpace;
     if (new_size > content.capacity) {
       uint64_t capacity = content.capacity ? content.capacity * 2 : 64;
       if (capacity < new_size) capacity = new_size;
       if (limit_ && capacity > limit_) capacity = new_size > limit_ ? new_size : limit_;
       uint8_t* fresh = static_cast<uint8_t*>(allocator_.allocate(capacity));
-      if (!fresh) return Status::OutOfMemory;
+      if (!fresh) [[unlikely]] return Status::OutOfMemory;
       if (content.size) __builtin_memcpy(fresh, content.data, content.size);
       allocator_.deallocate(content.data);
       content.data = fresh;
@@ -276,7 +276,7 @@ Status RamFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IF
     const Status found = resolve(path, &node);
     if (found != Status::Ok) return found;
     if (node->type != NodeType::File) return node->type == NodeType::Directory ? Status::IsADirectory : Status::NotFound;
-    if (mode == OpenMode::ReadWrite && node->content->read_only) return Status::ReadOnly;
+    if (mode == OpenMode::ReadWrite && node->content->read_only) [[unlikely]] return Status::ReadOnly;
   } else {
     Node* parent = nullptr;
     StringView leaf;
@@ -287,7 +287,7 @@ Status RamFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IF
       const Status added = add_child(*parent, leaf, NodeType::File, &node);
       if (added != Status::Ok) return added;
       node->content = SharedPointer<Content>::make(allocator_, allocator_);
-      if (!node->content) { parent->children.remove_at(parent->children.count() - 1); return Status::OutOfMemory; }
+      if (!node->content) [[unlikely]] { parent->children.remove_at(parent->children.count() - 1); return Status::OutOfMemory; }
       node->content->created = node->content->modified = unix_time_now();
       node->content->id = (uint64_t{1} << 62) | ++next_file_id_;
       node->content->links = 1;
@@ -298,8 +298,8 @@ Status RamFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IF
         const Status followed = follow_symlink(*node, parent, &node, &hops);
         if (followed != Status::Ok) return followed;
       }
-      if (node->type != NodeType::File) return Status::IsADirectory;
-      if (node->content->read_only) return Status::ReadOnly;
+      if (node->type != NodeType::File) [[unlikely]] return Status::IsADirectory;
+      if (node->content->read_only) [[unlikely]] return Status::ReadOnly;
       if (mode == OpenMode::CreateTruncate) {
         if (node->content->open_count) return Status::Busy;
         set_size(*node->content, 0);
@@ -307,7 +307,7 @@ Status RamFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IF
     }
   }
   UniquePointer<IFile> handle = UniquePointer<IFile>::make_as<File>(allocator_, *this, node->content, mode != OpenMode::Read);
-  if (!handle) return Status::OutOfMemory;
+  if (!handle) [[unlikely]] return Status::OutOfMemory;
   *file = util::move(handle);
   return Status::Ok;
 }
@@ -317,9 +317,9 @@ Status RamFileSystem::open_directory(StringView path, UniquePointer<IDirectory>*
   Node* node = nullptr;
   const Status found = resolve(path, &node);
   if (found != Status::Ok) return found;
-  if (node->type != NodeType::Directory) return Status::NotADirectory;
+  if (node->type != NodeType::Directory) [[unlikely]] return Status::NotADirectory;
   UniquePointer<IDirectory> handle = UniquePointer<IDirectory>::make_as<Directory>(allocator_, *this, *node);
-  if (!handle) return Status::OutOfMemory;
+  if (!handle) [[unlikely]] return Status::OutOfMemory;
   *directory = util::move(handle);
   return Status::Ok;
 }
@@ -338,7 +338,7 @@ Status RamFileSystem::set_metadata(StringView path, const MetadataChange& change
   Node* node = nullptr;
   const Status found = resolve(path, &node);
   if (found != Status::Ok) return found;
-  if (node->type != NodeType::File) return Status::Unsupported;      // directories and symbolic links keep none of this
+  if (node->type != NodeType::File) [[unlikely]] return Status::Unsupported;      // directories and symbolic links keep none of this
   if (change.set_read_only) node->content->read_only = change.read_only;
   if (change.set_modified) node->content->modified = change.modified;
   if (change.set_created) node->content->created = change.created;
@@ -390,8 +390,8 @@ Status RamFileSystem::rename(StringView from, StringView to) {
   if (find_child(*to_parent, to_leaf) != StringView::npos)
     return from_parent == to_parent && from_leaf.equals(to_leaf) ? Status::Ok : Status::AlreadyExists;
   for (const Node* up = to_parent; up; up = up->parent)
-    if (up == node) return Status::InvalidArgument;  // into itself
-  if (!to_parent->children.reserve(to_parent->children.count() + 1)) return Status::OutOfMemory;
+    if (up == node) [[unlikely]] return Status::InvalidArgument;  // into itself
+  if (!to_parent->children.reserve(to_parent->children.count() + 1)) [[unlikely]] return Status::OutOfMemory;
   UniquePointer<Node> moved = util::move(from_parent->children[at]);
   from_parent->children.remove_at(at);
   node->name.assign(to_leaf);
@@ -407,7 +407,7 @@ Status RamFileSystem::create_hard_link(StringView existing, StringView link) {
   Node* target = nullptr;
   Status found = resolve(existing, &target);
   if (found != Status::Ok) return found;
-  if (target->type != NodeType::File) return Status::IsADirectory;      // only files can be hard-linked, as on a real file system
+  if (target->type != NodeType::File) [[unlikely]] return Status::IsADirectory;      // only files can be hard-linked, as on a real file system
   Node* parent = nullptr;
   StringView leaf;
   found = resolve_parent(link, &parent, &leaf);
@@ -427,12 +427,12 @@ Status RamFileSystem::create_symbolic_link(StringView link, StringView target, b
   StringView leaf;
   const Status found = resolve_parent(link, &parent, &leaf);
   if (found != Status::Ok) return found;
-  if (target.empty() || target.size() > 4096) return Status::InvalidPath;
+  if (target.empty() || target.size() > 4096) [[unlikely]] return Status::InvalidPath;
   if (find_child(*parent, leaf) != StringView::npos) return Status::AlreadyExists;
   Node* created = nullptr;
   const Status added = add_child(*parent, leaf, NodeType::Symlink, &created);
-  if (added != Status::Ok) return added;
-  if (!created->target.assign(target)) { parent->children.remove_at(parent->children.count() - 1); return Status::OutOfMemory; }
+  if (added != Status::Ok) [[unlikely]] return added;
+  if (!created->target.assign(target)) [[unlikely]] { parent->children.remove_at(parent->children.count() - 1); return Status::OutOfMemory; }
   created->target_is_directory = target_is_directory;
   return Status::Ok;
 }
@@ -446,8 +446,8 @@ Status RamFileSystem::read_symbolic_link(StringView path, String* target, bool* 
   const uint64_t at = find_child(*parent, leaf);
   if (at == StringView::npos) return Status::NotFound;
   Node& node = *parent->children[at];
-  if (node.type != NodeType::Symlink) return Status::InvalidArgument;
-  if (!target->assign(node.target.view())) return Status::OutOfMemory;
+  if (node.type != NodeType::Symlink) [[unlikely]] return Status::InvalidArgument;
+  if (!target->assign(node.target.view())) [[unlikely]] return Status::OutOfMemory;
   *target_is_directory = node.target_is_directory;
   return Status::Ok;
 }

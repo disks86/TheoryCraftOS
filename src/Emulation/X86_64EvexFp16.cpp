@@ -75,7 +75,7 @@ const uint32_t kEvexFp16OpCount = sizeof(kEvexFp16Ops) / sizeof(kEvexFp16Ops[0])
 X86_64Cpu::Step X86_64Cpu::evex_fp16(GuestMemory& m, const EvexOp& def) {
   const bool conj = (def.sub & 1) != 0, accumulate = (def.sub & 2) != 0, scalar = (def.sub & 4) != 0;
   const uint32_t reg = ev_.reg, vvvv = ev_.vvvv;
-  if (reg == vvvv || (!ev_.memory && reg == ev_.rm)) return fail(6);
+  if (reg == vvvv || (!ev_.memory && reg == ev_.rm)) [[unlikely]] return fail(6);
   const uint32_t vl = scalar ? 128 : ev_.vl;
   Env env;
   env.mode = ev_.er ? static_cast<Rounding>(ev_.rc) : static_cast<Rounding>((s_.mxcsr >> 13) & 3);
@@ -84,12 +84,12 @@ X86_64Cpu::Step X86_64Cpu::evex_fp16(GuestMemory& m, const EvexOp& def) {
   if (scalar) {
     if (ev_.memory) {
       uint64_t v;
-      if (!load(m, memory_address(), 4, &v)) return Step::Fault;
+      if (!load(m, memory_address(), 4, &v)) [[unlikely]] return Step::Fault;
       b.q[0] = v;
     } else {
       b = get_vec(ev_.rm);
     }
-  } else if (!ev_read_rm(m, &b, 32, true, true)) {
+  } else if (!ev_read_rm(m, &b, 32, true, true)) [[unlikely]] {
     return Step::Fault;
   }
   Vec result = scalar ? a : Vec();

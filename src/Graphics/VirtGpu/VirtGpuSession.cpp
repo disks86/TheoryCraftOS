@@ -77,7 +77,7 @@ bool Buffer::map_now() {
   if (!host_blob() || !(blob_flags_ & TCOS_VIRTGPU_BLOB_FLAG_USE_MAPPABLE)) return false;
   uint64_t physical = 0;
   uint32_t info = 0;
-  if (!host_.map_blob(context_, resource_, size_, &physical, &info)) return false;
+  if (!host_.map_blob(context_, resource_, size_, &physical, &info)) [[unlikely]] return false;
   host_physical_ = physical;
   map_info_ = info;
   storage_ = reinterpret_cast<uint8_t*>(physical);   // (the kernel maps physical memory 1:1: the window's pages are at their own addresses)
@@ -195,13 +195,13 @@ int32_t Session::ioctl(process::IUserMemory& memory, uint32_t request, uint64_t 
       else if (nr < TCOS_DRM_COMMAND_BASE || (nr >= 0xA0 && nr <= 0xD2)) which = Which::Denied;   // core calls a render node may not make (Linux: EACCES)
       break;
   }
-  if (which == Which::None) return fail(kEinval);
-  if (which == Which::Denied) return fail(kEacces);
-  if (which == Which::NoSyncobj) return fail(kEopnotsupp);
+  if (which == Which::None) [[unlikely]] return fail(kEinval);
+  if (which == Which::Denied) [[unlikely]] return fail(kEacces);
+  if (which == Which::NoSyncobj) [[unlikely]] return fail(kEopnotsupp);
 
   alignas(8) uint8_t data[64] = {};
   const uint32_t copy = user_size < call.size ? user_size : call.size;
-  if (call.in && copy && !memory.read(argument, ByteView(data, copy))) return fail(kEfault);
+  if (call.in && copy && !memory.read(argument, ByteView(data, copy))) [[unlikely]] return fail(kEfault);
   int32_t r = 0;
   switch (which) {
     case Which::Version: {
@@ -520,52 +520,52 @@ int32_t Session::ioctl(process::IUserMemory& memory, uint32_t request, uint64_t 
     default: break;
   }
   if (which == Which::Execbuffer) return r;   // (it reads and writes its own structure)
-  if (r == 0 && call.out && copy && !memory.write(argument, ConstByteView(data, copy))) return fail(kEfault);
+  if (r == 0 && call.out && copy && !memory.write(argument, ConstByteView(data, copy))) [[unlikely]] return fail(kEfault);
   return r;
 }
 
 int32_t Session::execbuffer(process::IUserMemory& memory, uint64_t argument, ISessionFiles* files) {
   TcosVirtgpuExecbuffer e{};
-  if (!memory.read(argument, bytes_of(e))) return fail(kEfault);
-  if (!host_.has_3d()) return fail(kEnosys);
-  if (e.flags & ~TCOS_VIRTGPU_EXECBUF_FLAGS) return fail(kEinval);
+  if (!memory.read(argument, bytes_of(e))) [[unlikely]] return fail(kEfault);
+  if (!host_.has_3d()) [[unlikely]] return fail(kEnosys);
+  if (e.flags & ~TCOS_VIRTGPU_EXECBUF_FLAGS) [[unlikely]] return fail(kEinval);
   uint32_t ring = ~0u;
   if (e.flags & TCOS_VIRTGPU_EXECBUF_RING_IDX) {
     lock_.lock();
     const uint32_t rings = num_rings_;
     lock_.unlock();
-    if (e.ring_idx >= rings || rings == 0) return fail(kEinval);
+    if (e.ring_idx >= rings || rings == 0) [[unlikely]] return fail(kEinval);
     ring = e.ring_idx;
   }
-  if (e.num_in_syncobjs || e.num_out_syncobjs) return fail(kEinval);   // (no sync objects exist: DRM_CAP_SYNCOBJ is 0)
-  if ((e.flags & (TCOS_VIRTGPU_EXECBUF_FENCE_FD_IN | TCOS_VIRTGPU_EXECBUF_FENCE_FD_OUT)) && !files) return fail(kEopnotsupp);
+  if (e.num_in_syncobjs || e.num_out_syncobjs) [[unlikely]] return fail(kEinval);   // (no sync objects exist: DRM_CAP_SYNCOBJ is 0)
+  if ((e.flags & (TCOS_VIRTGPU_EXECBUF_FENCE_FD_IN | TCOS_VIRTGPU_EXECBUF_FENCE_FD_OUT)) && !files) [[unlikely]] return fail(kEopnotsupp);
   const uint32_t context = ensure_context();
-  if (!context) return fail(kEnodev);
+  if (!context) [[unlikely]] return fail(kEnodev);
   // The in fence: work on the same ring is ordered by the host already; anything else is waited for here (dma_fence_wait).
   if (e.flags & TCOS_VIRTGPU_EXECBUF_FENCE_FD_IN) {
     FenceRef in;
-    if (!files->fence_of_fd(e.fence_fd, &in)) return fail(kEinval);
+    if (!files->fence_of_fd(e.fence_fd, &in)) [[unlikely]] return fail(kEinval);
     if (!(in.context == context && in.ring == ring && ring != ~0u) && in.fence) host_.wait_fence(in.fence, ~uint64_t{0});
   }
   // The buffers it names (each gets the submission's fence).
   constexpr uint32_t kMaxBuffers = 4096;
-  if (e.num_bo_handles > kMaxBuffers) return fail(kEinval);
+  if (e.num_bo_handles > kMaxBuffers) [[unlikely]] return fail(kEinval);
   ByteBuffer handle_bytes(allocator_);
   if (e.num_bo_handles) {
-    if (!handle_bytes.put_zeros(uint64_t{e.num_bo_handles} * 4)) return fail(kEnomem);
-    if (!memory.read(e.bo_handles, handle_bytes.writable_view())) return fail(kEfault);
+    if (!handle_bytes.put_zeros(uint64_t{e.num_bo_handles} * 4)) [[unlikely]] return fail(kEnomem);
+    if (!memory.read(e.bo_handles, handle_bytes.writable_view())) [[unlikely]] return fail(kEfault);
   }
   ByteReader handle_reader(handle_bytes.view());
   for (uint32_t i = 0; i < e.num_bo_handles; ++i)
     if (!buffer(handle_reader.le32())) return fail(kEnoent);
-  if (e.size > host_.max_submit_bytes() || (e.size & 3)) return fail(kEinval);
+  if (e.size > host_.max_submit_bytes() || (e.size & 3)) [[unlikely]] return fail(kEinval);
   ByteBuffer commands(allocator_);
   if (e.size) {
-    if (!commands.put_zeros(e.size)) return fail(kEnomem);
-    if (!memory.read(e.command, commands.writable_view())) return fail(kEfault);
+    if (!commands.put_zeros(e.size)) [[unlikely]] return fail(kEnomem);
+    if (!memory.read(e.command, commands.writable_view())) [[unlikely]] return fail(kEfault);
   }
   const uint64_t fence = host_.submit(context, commands.view(), ring);
-  if (!fence) return fail(kEnodev);
+  if (!fence) [[unlikely]] return fail(kEnodev);
   ByteReader again(handle_bytes.view());
   for (uint32_t i = 0; i < e.num_bo_handles; ++i)
     if (const BufferRef b = buffer(again.le32())) b->set_fence(fence);
@@ -582,9 +582,9 @@ int32_t Session::execbuffer(process::IUserMemory& memory, uint64_t argument, ISe
   }
   if (e.flags & TCOS_VIRTGPU_EXECBUF_FENCE_FD_OUT) {
     const int32_t fd = files->make_fence_fd(FenceRef{fence, ring, context}, true);
-    if (fd < 0) return fd;
+    if (fd < 0) [[unlikely]] return fd;
     e.fence_fd = fd;
-    if (!memory.write(argument, bytes_of(e))) return fail(kEfault);
+    if (!memory.write(argument, bytes_of(e))) [[unlikely]] return fail(kEfault);
   }
   return 0;
 }

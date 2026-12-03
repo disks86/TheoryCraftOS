@@ -91,7 +91,7 @@ bool utf16be_to_utf8(ConstByteView in, String* out) {
     else if (c < 0x800) { bytes[0] = char(0xC0 | c >> 6); bytes[1] = char(0x80 | (c & 0x3F)); n = 2; }
     else if (c < 0x10000) { bytes[0] = char(0xE0 | c >> 12); bytes[1] = char(0x80 | ((c >> 6) & 0x3F)); bytes[2] = char(0x80 | (c & 0x3F)); n = 3; }
     else { bytes[0] = char(0xF0 | c >> 18); bytes[1] = char(0x80 | ((c >> 12) & 0x3F)); bytes[2] = char(0x80 | ((c >> 6) & 0x3F)); bytes[3] = char(0x80 | (c & 0x3F)); n = 4; }
-    if (!out->append(StringView(bytes, n))) return false;
+    if (!out->append(StringView(bytes, n))) [[unlikely]] return false;
   }
   return true;
 }
@@ -116,12 +116,12 @@ class IsoFileSystem::File final : public IFile {
 
   Status load() {
     if (node_.kind != Kind::File) return Status::Ok;
-    if (node_.interleaved || node_.sparse) return Status::Unsupported;
+    if (node_.interleaved || node_.sparse) [[unlikely]] return Status::Unsupported;
     if (node_.multi_extent) {
-      if (const Status s = collect_extents(); s != Status::Ok) return s;
+      if (const Status s = collect_extents(); s != Status::Ok) [[unlikely]] return s;
     } else {
       const uint64_t stored = node_.zisofs ? node_.stored : node_.size;
-      if (const Status s = add_extent(node_.extent, stored); s != Status::Ok) return s;
+      if (const Status s = add_extent(node_.extent, stored); s != Status::Ok) [[unlikely]] return s;
     }
     if (node_.zisofs) return load_zisofs();
     return Status::Ok;
@@ -146,9 +146,9 @@ class IsoFileSystem::File final : public IFile {
  private:
   Status add_extent(uint64_t block, uint64_t bytes) {
     if (bytes == 0) return Status::Ok;      // (mkisofs gives an empty file the next free block, which may be past the end)
-    if (block > fs_.size_ / fs_.block_size_) return Status::Corrupt;
+    if (block > fs_.size_ / fs_.block_size_) [[unlikely]] return Status::Corrupt;
     const uint64_t position = block * fs_.block_size_;
-    if (bytes > fs_.size_ - position) return Status::Corrupt;
+    if (bytes > fs_.size_ - position) [[unlikely]] return Status::Corrupt;
     Extent extent;
     extent.position = position;
     extent.size = bytes;
@@ -161,20 +161,20 @@ class IsoFileSystem::File final : public IFile {
     uint8_t record[255];
     for (uint32_t guard = 0; guard < 100000 && at < node_.directory_end; ++guard) {
       uint8_t length = 0;
-      if (const Status s = fs_.read_raw(at, ByteView(&length, 1)); s != Status::Ok) return s;
+      if (const Status s = fs_.read_raw(at, ByteView(&length, 1)); s != Status::Ok) [[unlikely]] return s;
       if (length == 0) {      // the rest of this sector is padding
         at = (at / kSector + 1) * kSector;
         continue;
       }
-      if (length < 34 || at % kSector + length > kSector) return Status::Corrupt;
-      if (const Status s = fs_.read_raw(at, ByteView(record).first(length)); s != Status::Ok) return s;
+      if (length < 34 || at % kSector + length > kSector) [[unlikely]] return Status::Corrupt;
+      if (const Status s = fs_.read_raw(at, ByteView(record).first(length)); s != Status::Ok) [[unlikely]] return s;
       const ConstByteView r = ConstByteView(record).first(length);
       const uint64_t bytes = le32_at(r, 10);
-      if (const Status s = add_extent(le32_at(r, 2), bytes); s != Status::Ok) return s;
+      if (const Status s = add_extent(le32_at(r, 2), bytes); s != Status::Ok) [[unlikely]] return s;
       total += bytes;
       at += length;
       if (!(r[25] & kFlagMultiExtent)) {
-        if (!node_.zisofs && total != node_.size) return Status::Corrupt;
+        if (!node_.zisofs && total != node_.size) [[unlikely]] return Status::Corrupt;
         return Status::Ok;
       }
     }
@@ -189,7 +189,7 @@ class IsoFileSystem::File final : public IFile {
       const uint64_t at = offset + done;
       if (at < base + extent.size) {
         const uint64_t within = at - base, n = extent.size - within < out.size() - done ? extent.size - within : out.size() - done;
-        if (const Status s = fs_.read_raw(extent.position + within, out.subview(done, n)); s != Status::Ok) return s;
+        if (const Status s = fs_.read_raw(extent.position + within, out.subview(done, n)); s != Status::Ok) [[unlikely]] return s;
         done += n;
       }
       base += extent.size;
@@ -207,22 +207,22 @@ class IsoFileSystem::File final : public IFile {
   // (a block whose start and end are the same is zeros).
   Status load_zisofs() {
     uint8_t header[16];
-    if (stored_size() < sizeof(header)) return Status::Corrupt;
-    if (const Status s = read_stored(0, ByteView(header)); s != Status::Ok) return s;
+    if (stored_size() < sizeof(header)) [[unlikely]] return Status::Corrupt;
+    if (const Status s = read_stored(0, ByteView(header)); s != Status::Ok) [[unlikely]] return s;
     const ConstByteView h(header);
-    if (!h.first(8).equals(ConstByteView(kZisofsMagic))) return Status::Corrupt;
+    if (!h.first(8).equals(ConstByteView(kZisofsMagic))) [[unlikely]] return Status::Corrupt;
     const uint32_t size = le32_at(h, 8), header_size = uint32_t(h[12]) * 4, log2 = h[13];
-    if (log2 < 15 || log2 > 17 || header_size < 16 || size != node_.size) return Status::Corrupt;
+    if (log2 < 15 || log2 > 17 || header_size < 16 || size != node_.size) [[unlikely]] return Status::Corrupt;
     block_bytes_ = 1u << log2;
     const uint64_t blocks = (uint64_t(size) + block_bytes_ - 1) / block_bytes_;
     ByteBuffer table(fs_.allocator_);
-    if ((blocks + 1) * 4 > stored_size() - header_size || !table.put_zeros((blocks + 1) * 4)) return Status::Corrupt;
-    if (const Status s = read_stored(header_size, table.writable_view()); s != Status::Ok) return s;
+    if ((blocks + 1) * 4 > stored_size() - header_size || !table.put_zeros((blocks + 1) * 4)) [[unlikely]] return Status::Corrupt;
+    if (const Status s = read_stored(header_size, table.writable_view()); s != Status::Ok) [[unlikely]] return s;
     uint32_t previous = 0;
     for (uint64_t i = 0; i <= blocks; ++i) {
       const uint32_t p = le32_at(table.view(), i * 4);
-      if (p < previous || p > stored_size() || (i == 0 && p < header_size + (blocks + 1) * 4)) return Status::Corrupt;
-      if (!pointers_.push_back(p)) return Status::OutOfMemory;
+      if (p < previous || p > stored_size() || (i == 0 && p < header_size + (blocks + 1) * 4)) [[unlikely]] return Status::Corrupt;
+      if (!pointers_.push_back(p)) [[unlikely]] return Status::OutOfMemory;
       previous = p;
     }
     return Status::Ok;
@@ -234,7 +234,7 @@ class IsoFileSystem::File final : public IFile {
       const uint64_t at = offset + done, index = at / block_bytes_, within = at % block_bytes_;
       const uint64_t block_size = node_.size - index * block_bytes_ < block_bytes_ ? node_.size - index * block_bytes_ : block_bytes_;
       const uint64_t n = block_size - within < out.size() - done ? block_size - within : out.size() - done;
-      if (index + 1 >= pointers_.count()) return Status::Corrupt;
+      if (index + 1 >= pointers_.count()) [[unlikely]] return Status::Corrupt;
       const uint32_t start = pointers_.view()[index], end = pointers_.view()[index + 1];
       if (start == end) {
         out.subview(done, n).fill(0);
@@ -243,10 +243,10 @@ class IsoFileSystem::File final : public IFile {
         if (cached_ != index) {
           cached_ = ~uint64_t{0};
           ByteBuffer packed(fs_.allocator_);
-          if (!packed.put_zeros(end - start)) return Status::OutOfMemory;
-          if (const Status s = read_stored(start, packed.writable_view()); s != Status::Ok) return s;
+          if (!packed.put_zeros(end - start)) [[unlikely]] return Status::OutOfMemory;
+          if (const Status s = read_stored(start, packed.writable_view()); s != Status::Ok) [[unlikely]] return s;
           block_.clear();
-          if (!media::inflate(packed.view(), &block_, block_bytes_) || block_.size() != block_size) return Status::Corrupt;
+          if (!media::inflate(packed.view(), &block_, block_bytes_) || block_.size() != block_size) [[unlikely]] return Status::Corrupt;
           cached_ = index;
         }
         out.subview(done, n).copy_from(block_.view().subview(within, n));
@@ -271,7 +271,7 @@ class IsoFileSystem::Directory final : public IDirectory {
   Directory(const IsoFileSystem& fs) : fs_(fs), records_(fs.allocator_), path_(fs.allocator_), previous_(fs.allocator_) {}
   Status open(const Node& node, StringView path) {
     node_ = node;
-    if (!path_.assign(path)) return Status::OutOfMemory;
+    if (!path_.assign(path)) [[unlikely]] return Status::OutOfMemory;
     return fs_.read_directory(node, &records_);
   }
 
@@ -290,7 +290,7 @@ class IsoFileSystem::Directory final : public IDirectory {
       at_ += length;
       const bool continuation = previous_multi_ && name.view().equals(previous_.view());      // (a later extent of a multi-extent file)
       previous_multi_ = (records_.view()[here + 25] & kFlagMultiExtent) != 0;
-      if (!previous_.assign(name.view())) return Status::OutOfMemory;
+      if (!previous_.assign(name.view())) [[unlikely]] return Status::OutOfMemory;
       if (skip || continuation) continue;
       if (node.multi_extent) {
         // Its size: every extent's.
@@ -307,7 +307,7 @@ class IsoFileSystem::Directory final : public IDirectory {
       if (const Status s = fs_.fill_entry(node, name.view(), entry); s != Status::Ok) return s;
       if (node.kind == Kind::Symlink) {
         String full(fs_.allocator_);
-        if (!full.assign(path_.view()) || !full.push_back('/') || !full.append(name.view())) return Status::OutOfMemory;
+        if (!full.assign(path_.view()) || !full.push_back('/') || !full.append(name.view())) [[unlikely]] return Status::OutOfMemory;
         Node target;
         entry->type = NodeType::File;
         if (fs_.resolve(full.view(), true, &target) == Status::Ok) {
@@ -339,28 +339,28 @@ IsoFileSystem::IsoFileSystem(allocators::IAllocator& allocator, UniquePointer<IF
 bool IsoFileSystem::looks_like_iso(IFile& file, uint64_t offset) {
   uint8_t id[6];
   uint64_t got = 0;
-  if (offset > file.size() || file.size() - offset < kDescriptorsStart + kSector) return false;
+  if (offset > file.size() || file.size() - offset < kDescriptorsStart + kSector) [[unlikely]] return false;
   if (file.read(offset + kDescriptorsStart, ByteView(id), &got) != Status::Ok || got != sizeof(id)) return false;
   return id[1] == 'C' && id[2] == 'D' && id[3] == '0' && id[4] == '0' && id[5] == '1';
 }
 
 Status IsoFileSystem::mount(allocators::IAllocator& allocator, UniquePointer<IFile> source, uint64_t offset, UniquePointer<IsoFileSystem>* result) {
-  if (!source) return Status::InvalidArgument;
+  if (!source) [[unlikely]] return Status::InvalidArgument;
   UniquePointer<IsoFileSystem> fs = UniquePointer<IsoFileSystem>::make(allocator, allocator, util::move(source), offset);
-  if (!fs) return Status::OutOfMemory;
-  if (const Status s = fs->load(); s != Status::Ok) return s;
+  if (!fs) [[unlikely]] return Status::OutOfMemory;
+  if (const Status s = fs->load(); s != Status::Ok) [[unlikely]] return s;
   *result = util::move(fs);
   return Status::Ok;
 }
 
 Status IsoFileSystem::read_raw(uint64_t position, ByteView out) const {
-  if (position > size_ || out.size() > size_ - position) return Status::Corrupt;
+  if (position > size_ || out.size() > size_ - position) [[unlikely]] return Status::Corrupt;
   uint64_t done = 0;
   while (done < out.size()) {
     uint64_t got = 0;
     const Status s = source_->read(offset_ + position + done, out.subview(done), &got);
-    if (s != Status::Ok) return s;
-    if (got == 0) return Status::IoError;
+    if (s != Status::Ok) [[unlikely]] return s;
+    if (got == 0) [[unlikely]] return Status::IoError;
     done += got;
   }
   return Status::Ok;
@@ -368,7 +368,7 @@ Status IsoFileSystem::read_raw(uint64_t position, ByteView out) const {
 
 Status IsoFileSystem::load() {
   const uint64_t file_size = source_->size();
-  if (offset_ > file_size) return Status::Corrupt;
+  if (offset_ > file_size) [[unlikely]] return Status::Corrupt;
   size_ = file_size - offset_;
   uint8_t descriptor[kSector];
   uint8_t primary_root[34] = {}, joliet_root[34] = {};
@@ -378,7 +378,7 @@ Status IsoFileSystem::load() {
     const uint64_t at = kDescriptorsStart + i * kSector;
     if (const Status s = read_raw(at, ByteView(descriptor)); s != Status::Ok) return i == 0 ? Status::Corrupt : s;
     const ConstByteView d(descriptor);
-    if (d[1] != 'C' || d[2] != 'D' || d[3] != '0' || d[4] != '0' || d[5] != '1') return Status::Corrupt;
+    if (d[1] != 'C' || d[2] != 'D' || d[3] != '0' || d[4] != '0' || d[5] != '1') [[unlikely]] return Status::Corrupt;
     const uint8_t type = d[0];
     if (type == 255) break;
     if (type == 1 && !primary) {
@@ -393,8 +393,8 @@ Status IsoFileSystem::load() {
       ByteView(joliet_root).copy_from(d.subview(156, 34));
     }
   }
-  if (!primary) return Status::Corrupt;
-  if (block_size_ != 512 && block_size_ != 1024 && block_size_ != 2048) return Status::Corrupt;
+  if (!primary) [[unlikely]] return Status::Corrupt;
+  if (block_size_ != 512 && block_size_ != 1024 && block_size_ != 2048) [[unlikely]] return Status::Corrupt;
 
   auto root_from = [&](const uint8_t (&record)[34], uint64_t record_at, Node* node) {
     const ConstByteView r(record);
@@ -407,14 +407,14 @@ Status IsoFileSystem::load() {
     node->mtime = record_time(r.subview(18, 7));
     return node->extent <= size_ / block_size_ && node->size <= size_ - node->extent * block_size_;
   };
-  if (!root_from(primary_root, primary_at + 156, &root_)) return Status::Corrupt;
+  if (!root_from(primary_root, primary_at + 156, &root_)) [[unlikely]] return Status::Corrupt;
 
   // Rock Ridge: an SP entry first in the System Use area of the root's "." record.
   uint8_t first[255];
   uint8_t length = 0;
-  if (const Status s = read_raw(root_.extent * block_size_, ByteView(&length, 1)); s != Status::Ok) return s;
+  if (const Status s = read_raw(root_.extent * block_size_, ByteView(&length, 1)); s != Status::Ok) [[unlikely]] return s;
   if (length >= 34) {
-    if (const Status s = read_raw(root_.extent * block_size_, ByteView(first).first(length)); s != Status::Ok) return s;
+    if (const Status s = read_raw(root_.extent * block_size_, ByteView(first).first(length)); s != Status::Ok) [[unlikely]] return s;
     const ConstByteView r = ConstByteView(first).first(length);
     const uint32_t name_length = r[32], area = 33 + name_length + (name_length % 2 == 0 ? 1 : 0);
     if (area + 7 <= length && r[area] == 'S' && r[area + 1] == 'P' && r[area + 2] >= 7 && r[area + 4] == 0xBE && r[area + 5] == 0xEF) {
@@ -444,10 +444,10 @@ FileSystemInfo IsoFileSystem::info() const {
 
 Status IsoFileSystem::read_directory(const Node& directory, ByteBuffer* out) const {
   out->clear();
-  if (directory.size > kMaxDirectoryBytes || directory.extent > size_ / block_size_) return Status::Corrupt;
+  if (directory.size > kMaxDirectoryBytes || directory.extent > size_ / block_size_) [[unlikely]] return Status::Corrupt;
   const uint64_t at = directory.extent * block_size_;
-  if (directory.size > size_ - at) return Status::Corrupt;
-  if (!out->put_zeros(directory.size)) return Status::OutOfMemory;
+  if (directory.size > size_ - at) [[unlikely]] return Status::Corrupt;
+  if (!out->put_zeros(directory.size)) [[unlikely]] return Status::OutOfMemory;
   return read_raw(at, out->writable_view());
 }
 
@@ -472,26 +472,26 @@ Status IsoFileSystem::parse_susp(ConstByteView area, Susp* susp, uint32_t depth)
       if (length >= 44) susp->serial = le32_at(e, 36);
     } else if (a == 'N' && b == 'M' && length >= 5) {
       if (e[4] & 0x06) continue;      // "." or ".."
-      if (!susp->name.append(StringView(e.subview(5)))) return Status::OutOfMemory;
+      if (!susp->name.append(StringView(e.subview(5)))) [[unlikely]] return Status::OutOfMemory;
       susp->has_name = true;
     } else if (a == 'S' && b == 'L' && length >= 5) {
       susp->is_link = true;
       for (uint64_t c = 5; c + 2 <= length;) {
         const uint8_t flags = e[c], size = e[c + 1];
-        if (c + 2 + size > length) return Status::Corrupt;
+        if (c + 2 + size > length) [[unlikely]] return Status::Corrupt;
         const StringView content(e.subview(c + 2, size));
         c += 2 + size;
         const bool root = flags & 0x08;
-        if (!root && !susp->link_continues && !susp->target.empty() && !susp->target.view().equals("/") && !susp->target.push_back('/')) return Status::OutOfMemory;
+        if (!root && !susp->link_continues && !susp->target.empty() && !susp->target.view().equals("/") && !susp->target.push_back('/')) [[unlikely]] return Status::OutOfMemory;
         bool ok = true;
         if (root) ok = susp->target.assign("/");
         else if (flags & 0x02) ok = susp->target.append(".");
         else if (flags & 0x04) ok = susp->target.append("..");
         else ok = susp->target.append(content);
-        if (!ok) return Status::OutOfMemory;
+        if (!ok) [[unlikely]] return Status::OutOfMemory;
         susp->link_continues = (flags & 0x01) != 0;
       }
-      if (susp->target.size() > 4096) return Status::Corrupt;
+      if (susp->target.size() > 4096) [[unlikely]] return Status::Corrupt;
     } else if (a == 'T' && b == 'F' && length >= 5) {
       const uint8_t flags = e[4];
       const uint64_t step = (flags & 0x80) ? 17 : 7;
@@ -521,22 +521,22 @@ Status IsoFileSystem::parse_susp(ConstByteView area, Susp* susp, uint32_t depth)
     }
   }
   if (!continuation) return Status::Ok;
-  if (depth >= kMaxContinuations || continuation_length > kMaxContinuation || continuation_offset >= block_size_ || continuation_block > size_ / block_size_)
+  if (depth >= kMaxContinuations || continuation_length > kMaxContinuation || continuation_offset >= block_size_ || continuation_block > size_ / block_size_) [[unlikely]]
     return Status::Corrupt;
   ByteBuffer more(allocator_);
-  if (!more.put_zeros(continuation_length)) return Status::OutOfMemory;
-  if (const Status s = read_raw(continuation_block * block_size_ + continuation_offset, more.writable_view()); s != Status::Ok) return s;
+  if (!more.put_zeros(continuation_length)) [[unlikely]] return Status::OutOfMemory;
+  if (const Status s = read_raw(continuation_block * block_size_ + continuation_offset, more.writable_view()); s != Status::Ok) [[unlikely]] return s;
   return parse_susp(more.view(), susp, depth + 1);
 }
 
 Status IsoFileSystem::parse_record(ConstByteView records, uint64_t at, uint64_t base, uint64_t directory_end, Node* node, String* name, bool* skip) const {
   *skip = false;
-  if (at >= records.size()) return Status::Corrupt;
+  if (at >= records.size()) [[unlikely]] return Status::Corrupt;
   const uint8_t length = records[at];
-  if (length < 34 || at + length > records.size() || at % kSector + length > kSector) return Status::Corrupt;
+  if (length < 34 || at + length > records.size() || at % kSector + length > kSector) [[unlikely]] return Status::Corrupt;
   const ConstByteView r = records.subview(at, length);
   const uint8_t name_length = r[32];
-  if (33u + name_length > length) return Status::Corrupt;
+  if (33u + name_length > length) [[unlikely]] return Status::Corrupt;
   const ConstByteView identifier = r.subview(33, name_length);
   *node = Node();
   node->record = base + at;
@@ -553,15 +553,15 @@ Status IsoFileSystem::parse_record(ConstByteView records, uint64_t at, uint64_t 
     return name->assign(identifier[0] ? StringView("..") : StringView(".")) ? Status::Ok : Status::OutOfMemory;
   }
   if (tree_ == Tree::Joliet) {
-    if (!utf16be_to_utf8(identifier, name)) return Status::OutOfMemory;
+    if (!utf16be_to_utf8(identifier, name)) [[unlikely]] return Status::OutOfMemory;
     if (node->kind == Kind::File) {
       String trimmed(allocator_);
-      if (!trimmed.assign(without_version(name->view()))) return Status::OutOfMemory;
+      if (!trimmed.assign(without_version(name->view()))) [[unlikely]] return Status::OutOfMemory;
       *name = util::move(trimmed);
     }
   } else {
     const StringView plain(identifier);
-    if (!name->assign(node->kind == Kind::File ? without_version(plain) : plain)) return Status::OutOfMemory;
+    if (!name->assign(node->kind == Kind::File ? without_version(plain) : plain)) [[unlikely]] return Status::OutOfMemory;
     if (tree_ == Tree::Plain) {
       for (uint64_t i = 0; i < name->size(); ++i) {
         const char c = (*name)[i];
@@ -573,7 +573,7 @@ Status IsoFileSystem::parse_record(ConstByteView records, uint64_t at, uint64_t 
     const uint64_t area = 33 + name_length + (name_length % 2 == 0 ? 1 : 0) + susp_skip_;
     Susp susp(allocator_);
     if (area < length) {
-      if (const Status s = parse_susp(r.subview(area), &susp, 0); s != Status::Ok) return s;
+      if (const Status s = parse_susp(r.subview(area), &susp, 0); s != Status::Ok) [[unlikely]] return s;
     }
     if (susp.has_name) *name = util::move(susp.name);
     if (susp.relocated) *skip = true;
@@ -588,9 +588,9 @@ Status IsoFileSystem::parse_record(ConstByteView records, uint64_t at, uint64_t 
     if (susp.mtime) node->mtime = susp.mtime;
     node->sparse = susp.sparse || susp.zisofs_unknown;
     if (susp.has_child) {      // a folder mkisofs moved (deeper than 8 levels): its records are at the child link
-      if (susp.child > size_ / block_size_) return Status::Corrupt;
+      if (susp.child > size_ / block_size_) [[unlikely]] return Status::Corrupt;
       uint8_t dot[34];
-      if (const Status s = read_raw(susp.child * block_size_, ByteView(dot)); s != Status::Ok) return s;
+      if (const Status s = read_raw(susp.child * block_size_, ByteView(dot)); s != Status::Ok) [[unlikely]] return s;
       node->kind = Kind::Directory;
       node->extent = susp.child;
       node->size = le32_at(ConstByteView(dot), 10);
@@ -603,16 +603,16 @@ Status IsoFileSystem::parse_record(ConstByteView records, uint64_t at, uint64_t 
       node->size = susp.zisofs_size;
     }
   }
-  if (name->empty() || name->size() > kMaxNameLength || name->view().contains('/')) return Status::Corrupt;
+  if (name->empty() || name->size() > kMaxNameLength || name->view().contains('/')) [[unlikely]] return Status::Corrupt;
   return Status::Ok;
 }
 
 Status IsoFileSystem::record_susp(uint64_t record, Susp* susp) const {
   uint8_t bytes[255];
   uint8_t length = 0;
-  if (const Status s = read_raw(record, ByteView(&length, 1)); s != Status::Ok) return s;
-  if (length < 34 || record % kSector + length > kSector) return Status::Corrupt;
-  if (const Status s = read_raw(record, ByteView(bytes).first(length)); s != Status::Ok) return s;
+  if (const Status s = read_raw(record, ByteView(&length, 1)); s != Status::Ok) [[unlikely]] return s;
+  if (length < 34 || record % kSector + length > kSector) [[unlikely]] return Status::Corrupt;
+  if (const Status s = read_raw(record, ByteView(bytes).first(length)); s != Status::Ok) [[unlikely]] return s;
   const ConstByteView r = ConstByteView(bytes).first(length);
   const uint64_t area = 33 + r[32] + (r[32] % 2 == 0 ? 1 : 0) + susp_skip_;
   if (area >= length) return Status::Ok;
@@ -621,8 +621,8 @@ Status IsoFileSystem::record_susp(uint64_t record, Susp* susp) const {
 
 Status IsoFileSystem::read_target(const Node& link, String* target) const {
   Susp susp(allocator_);
-  if (const Status s = record_susp(link.record, &susp); s != Status::Ok) return s;
-  if (!susp.is_link) return Status::Corrupt;
+  if (const Status s = record_susp(link.record, &susp); s != Status::Ok) [[unlikely]] return s;
+  if (!susp.is_link) [[unlikely]] return Status::Corrupt;
   return target->assign(susp.target.view()) ? Status::Ok : Status::OutOfMemory;
 }
 
@@ -705,10 +705,10 @@ Status IsoFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IF
   Node node;
   const Status s = resolve(path, true, &node);
   if (s != Status::Ok) return s == Status::NotFound && mode != OpenMode::Read && mode != OpenMode::ReadWrite ? Status::ReadOnly : s;
-  if (node.kind == Kind::Directory) return Status::IsADirectory;
-  if (mode != OpenMode::Read) return Status::ReadOnly;
+  if (node.kind == Kind::Directory) [[unlikely]] return Status::IsADirectory;
+  if (mode != OpenMode::Read) [[unlikely]] return Status::ReadOnly;
   UniquePointer<File> opened = UniquePointer<File>::make(allocator_, *this, node);
-  if (!opened) return Status::OutOfMemory;
+  if (!opened) [[unlikely]] return Status::OutOfMemory;
   if (const Status l = opened->load(); l != Status::Ok) return l;
   *file = util::move(opened);
   return Status::Ok;
@@ -717,9 +717,9 @@ Status IsoFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IF
 Status IsoFileSystem::open_directory(StringView path, UniquePointer<IDirectory>* directory) {
   Node node;
   if (const Status s = resolve(path, true, &node); s != Status::Ok) return s;
-  if (node.kind != Kind::Directory) return Status::NotADirectory;
+  if (node.kind != Kind::Directory) [[unlikely]] return Status::NotADirectory;
   UniquePointer<Directory> opened = UniquePointer<Directory>::make(allocator_, *this);
-  if (!opened) return Status::OutOfMemory;
+  if (!opened) [[unlikely]] return Status::OutOfMemory;
   if (const Status s = opened->open(node, path); s != Status::Ok) return s;
   *directory = util::move(opened);
   return Status::Ok;
@@ -728,8 +728,8 @@ Status IsoFileSystem::open_directory(StringView path, UniquePointer<IDirectory>*
 Status IsoFileSystem::read_symbolic_link(StringView path, String* target, bool* target_is_directory) {
   Node node;
   if (const Status s = resolve(path, false, &node); s != Status::Ok) return s;
-  if (node.kind != Kind::Symlink) return Status::InvalidArgument;
-  if (const Status s = read_target(node, target); s != Status::Ok) return s;
+  if (node.kind != Kind::Symlink) [[unlikely]] return Status::InvalidArgument;
+  if (const Status s = read_target(node, target); s != Status::Ok) [[unlikely]] return s;
   Node pointed;
   *target_is_directory = resolve(path, true, &pointed) == Status::Ok && pointed.kind == Kind::Directory;
   return Status::Ok;

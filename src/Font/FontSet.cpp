@@ -148,9 +148,9 @@ bool render_console_glyph(uint32_t codepoint, Fixed size, allocators::IAllocator
   const int32_t h = fixed_round(size) < 1 ? 1 : fixed_round(size);
   const int32_t w = fixed_round(size / 2) < 1 ? 1 : fixed_round(size / 2);
   if (h > static_cast<int32_t>(kMaxGlyphDimension) || w > static_cast<int32_t>(kMaxGlyphDimension)) return out->allocate(0, 0);
-  if (!out->allocate(static_cast<uint32_t>(w), static_cast<uint32_t>(h))) return false;
+  if (!out->allocate(static_cast<uint32_t>(w), static_cast<uint32_t>(h))) [[unlikely]] return false;
   ArrayView<uint32_t> acc = allocate_view<uint32_t>(allocator, uint64_t{static_cast<uint32_t>(w)} * static_cast<uint32_t>(h));
-  if (acc.empty()) return false;
+  if (acc.empty()) [[unlikely]] return false;
   acc.fill(0);
   const ConstByteView rows = hardware::Font8x16::glyph(static_cast<char>(codepoint < 0x80 ? codepoint : '?'));
   for (int32_t sy = 0; sy < 16 && static_cast<uint64_t>(sy) < rows.size(); ++sy) {
@@ -188,7 +188,7 @@ bool render_tofu(Fixed size, GlyphBitmap* out) {
   if (h < 5) h = 5;
   const int32_t t = fixed_round(size / 16) < 1 ? 1 : fixed_round(size / 16);
   if (w > static_cast<int32_t>(kMaxGlyphDimension) || h > static_cast<int32_t>(kMaxGlyphDimension)) return out->allocate(0, 0);
-  if (!out->allocate(static_cast<uint32_t>(w), static_cast<uint32_t>(h))) return false;
+  if (!out->allocate(static_cast<uint32_t>(w), static_cast<uint32_t>(h))) [[unlikely]] return false;
   const ByteView pixels = out->writable_pixels();
   for (int32_t y = 0; y < h; ++y)
     for (int32_t x = 0; x < w; ++x)
@@ -240,7 +240,7 @@ bool parse_unicode_range(StringView css, List<CodepointRange>* out) {
     CodepointRange range;
     range.first = first;
     range.last = last;
-    if (!out->push_back(range)) return false;
+    if (!out->push_back(range)) [[unlikely]] return false;
   }
 }
 
@@ -253,7 +253,7 @@ FontSet::FontSet(allocators::IAllocator& allocator, GlyphCacheLimits cache_limit
 
 bool FontSet::add_face(UniquePointer<Face>&& face) {
   if (!face || faces_.count() >= kMaxFaces) return false;
-  if (!faces_.push_back(static_cast<UniquePointer<Face>&&>(face))) return false;
+  if (!faces_.push_back(static_cast<UniquePointer<Face>&&>(face))) [[unlikely]] return false;
   ++generation_;
   return true;
 }
@@ -285,18 +285,18 @@ bool FontSet::add_bundled_fonts() {
 bool FontSet::add_web_font(const WebFontDescriptor& d, ConstByteView data, uint32_t* face_id) {
   if (d.family.empty() || faces_.count() >= kMaxFaces || web_font_bytes_ >= kMaxWebFontBytes) return false;
   UniquePointer<LoadedFont> loaded = UniquePointer<LoadedFont>::make(allocator_, allocator_);
-  if (!loaded) return false;
+  if (!loaded) [[unlikely]] return false;
   const uint64_t room = kMaxWebFontBytes - web_font_bytes_;
   if (!font_to_sfnt(data, &loaded->storage, room < kMaxSingleFontBytes ? room : kMaxSingleFontBytes)) return false;
   if (!loaded->font.parse(loaded->storage.view())) return false;
   UniquePointer<Face> face = UniquePointer<Face>::make(allocator_, allocator_);
-  if (!face || !face->family.assign(d.family)) return false;
+  if (!face || !face->family.assign(d.family)) [[unlikely]] return false;
   const FaceMetrics& fm = loaded->font.metrics();
   face->weight = d.weight ? d.weight : fm.weight;
   face->style = d.style_from_file ? (fm.italic ? FontStyle::Italic : FontStyle::Normal) : d.style;
   face->stretch = d.stretch ? d.stretch : fm.stretch;
   for (const CodepointRange& r : d.ranges)
-    if (!face->ranges.push_back(r)) return false;
+    if (!face->ranges.push_back(r)) [[unlikely]] return false;
   web_font_bytes_ += loaded->storage.size();
   face->loaded = static_cast<UniquePointer<LoadedFont>&&>(loaded);
   const uint32_t id = static_cast<uint32_t>(faces_.count());

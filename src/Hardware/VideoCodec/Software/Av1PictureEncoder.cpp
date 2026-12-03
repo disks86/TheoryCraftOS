@@ -759,18 +759,18 @@ bool FrameEncoder::make_headers(const Av1EncPicture& pic, const Av1EncPostEncode
   ByteBuffer obus(allocator_);
   HeaderBits b(allocator_);
   write_sequence_payload(pic.seq, b);
-  if (!b.ok() || !append_obu(&obus, OBU_SEQ_HDR, b.bytes())) return false;
+  if (!b.ok() || !append_obu(&obus, OBU_SEQ_HDR, b.bytes())) [[unlikely]] return false;
   b.clear();
   write_frame_header_payload(pic, post, b);
   b.trailing();
-  if (!b.ok() || !append_obu(&obus, OBU_FRAME_HDR, b.bytes())) return false;
+  if (!b.ok() || !append_obu(&obus, OBU_FRAME_HDR, b.bytes())) [[unlikely]] return false;
   ObuParser parser(allocator_);
   ConstByteView rest = obus.view();
   bool have_frame = false;
   while (!rest.empty()) {
     uint64_t used = 0;
     ObuEvent ev;
-    if (!parser.parse_obu(rest, used, ev)) return false;
+    if (!parser.parse_obu(rest, used, ev)) [[unlikely]] return false;
     rest = rest.subview(used);
     if (ev.kind == ObuEventKind::SequenceHeader) {
       // the slots as the program's decoder holds them: what the frame header reads of them is their size, order hint and type
@@ -843,15 +843,15 @@ bool FrameEncoder::init_frame_context(const Av1EncPicture& pic) {
     if (!f.mvs || !f.mvs->allocate(hdr.width[0], hdr.height)) return false;
     for (int i = 0; i < 7; ++i) f.refpoc[i] = f.refp[i]->hdr.frame_offset;
     const MotionVectorStore* ref_stores[7] = {};
-    if (!f.rf.init_frame(seq, hdr, ArrayView<const uint8_t>(f.refpoc), f.mvs.get(), ArrayView<const MotionVectorStore* const>(ref_stores))) return false;
+    if (!f.rf.init_frame(seq, hdr, ArrayView<const uint8_t>(f.refpoc), f.mvs.get(), ArrayView<const MotionVectorStore* const>(ref_stores))) [[unlikely]] return false;
   }
   f.cur_segmap.reset();
   f.prev_segmap.reset();
-  if (!f.a.reset(static_cast<uint64_t>(f.sb128w) * hdr.tiling.rows)) return false;
+  if (!f.a.reset(static_cast<uint64_t>(f.sb128w) * hdr.tiling.rows)) [[unlikely]] return false;
   for (BlockContext& c : f.a.view()) reset_block_context(c, is_key_or_intra(hdr));
   const uint64_t edge_size = static_cast<uint64_t>(f.sbh) * static_cast<uint64_t>(f.sb128w) * 128;
   for (int p = 0; p < 3; ++p)
-    if (!f.ipred_edge[p].reset(edge_size)) return false;
+    if (!f.ipred_edge[p].reset(edge_size)) [[unlikely]] return false;
   init_quant_tables(seq, hdr, hdr.quant.yac, f.dq);
   for (int i = 0; i < N_RECT_TX_SIZES; ++i)
     for (int pl = 0; pl < 3; ++pl) f.qm[i][pl] = ArrayView<const uint8_t>();
@@ -864,34 +864,34 @@ Av1EncResult FrameEncoder::setup(const Av1EncPicture& pic, const EncPlanes16& so
   const Av1EncSequence& seq = pic.seq;
   // the frame description
   if (seq.width < 16 || seq.height < 16 || seq.width > 8192 || seq.height > 8192 || (seq.width & 1) || (seq.height & 1) ||
-      (seq.bit_depth != 8 && seq.bit_depth != 10) || seq.order_hint_bits < 1 || seq.order_hint_bits > 8)
+      (seq.bit_depth != 8 && seq.bit_depth != 10) || seq.order_hint_bits < 1 || seq.order_hint_bits > 8) [[unlikely]]
     return Av1EncResult::PictureControlNotSupported;
   if (static_cast<unsigned>(pic.type) > 3 || pic.base_q_idx == 0 || pic.tx_mode == Av1EncTxMode::Only4x4 || static_cast<unsigned>(pic.tx_mode) > 2 ||
-      static_cast<unsigned>(pic.filter) > 4 || static_cast<unsigned>(pic.precision) > 2)
+      static_cast<unsigned>(pic.filter) > 4 || static_cast<unsigned>(pic.precision) > 2) [[unlikely]]
     return Av1EncResult::PictureControlNotSupported;
   const int8_t deltas[5] = {pic.delta_q_y_dc, pic.delta_q_u_dc, pic.delta_q_u_ac, pic.delta_q_v_dc, pic.delta_q_v_ac};
   for (int8_t d : deltas)
-    if (d < -64 || d > 63) return Av1EncResult::PictureControlNotSupported;
+    if (d < -64 || d > 63) [[unlikely]] return Av1EncResult::PictureControlNotSupported;
   // (separate_uv_delta_q is 0 in the sequence header: V's deltas are U's)
-  if (pic.delta_q_v_dc != pic.delta_q_u_dc || pic.delta_q_v_ac != pic.delta_q_u_ac) return Av1EncResult::PictureControlNotSupported;
+  if (pic.delta_q_v_dc != pic.delta_q_u_dc || pic.delta_q_v_ac != pic.delta_q_u_ac) [[unlikely]] return Av1EncResult::PictureControlNotSupported;
   const Av1EncLoopFilter& lf = pic.loop_filter;
   for (uint8_t l : lf.level)
-    if (l > 63) return Av1EncResult::PictureControlNotSupported;
-  if (lf.sharpness > 7) return Av1EncResult::PictureControlNotSupported;
+    if (l > 63) [[unlikely]] return Av1EncResult::PictureControlNotSupported;
+  if (lf.sharpness > 7) [[unlikely]] return Av1EncResult::PictureControlNotSupported;
   for (int8_t d : lf.ref_deltas)
-    if (d < -63 || d > 63) return Av1EncResult::PictureControlNotSupported;
+    if (d < -63 || d > 63) [[unlikely]] return Av1EncResult::PictureControlNotSupported;
   for (int8_t d : lf.mode_deltas)
-    if (d < -63 || d > 63) return Av1EncResult::PictureControlNotSupported;
+    if (d < -63 || d > 63) [[unlikely]] return Av1EncResult::PictureControlNotSupported;
   if (seq.enable_cdef) {
     const Av1EncCdef& c = pic.cdef;
-    if (c.damping_minus3 > 3 || c.bits > 3) return Av1EncResult::PictureControlNotSupported;
+    if (c.damping_minus3 > 3 || c.bits > 3) [[unlikely]] return Av1EncResult::PictureControlNotSupported;
     for (int i = 0; i < (1 << c.bits); ++i)
-      if (c.y_pri[i] > 15 || c.uv_pri[i] > 15 || c.y_sec[i] > 3 || c.uv_sec[i] > 3) return Av1EncResult::PictureControlNotSupported;
+      if (c.y_pri[i] > 15 || c.uv_pri[i] > 15 || c.y_sec[i] > 3 || c.uv_sec[i] > 3) [[unlikely]] return Av1EncResult::PictureControlNotSupported;
   }
   const bool key = pic.type == Av1EncFrameType::Key, sw = pic.type == Av1EncFrameType::Switch;
-  if ((key || sw) && pic.refresh_frame_flags != 0xFF) return Av1EncResult::PictureControlNotSupported;
-  if (pic.type == Av1EncFrameType::IntraOnly && pic.refresh_frame_flags == 0xFF) return Av1EncResult::PictureControlNotSupported;
-  if (!source.fits() || source.width != seq.width || source.height != seq.height) return Av1EncResult::PictureControlNotSupported;
+  if ((key || sw) && pic.refresh_frame_flags != 0xFF) [[unlikely]] return Av1EncResult::PictureControlNotSupported;
+  if (pic.type == Av1EncFrameType::IntraOnly && pic.refresh_frame_flags == 0xFF) [[unlikely]] return Av1EncResult::PictureControlNotSupported;
+  if (!source.fits() || source.width != seq.width || source.height != seq.height) [[unlikely]] return Av1EncResult::PictureControlNotSupported;
   inter_frame_ = !is_intra_type(pic.type);
   // the references
   for (SharedPointer<Picture>& p : slot_pic_) p.reset();
@@ -902,7 +902,7 @@ Av1EncResult FrameEncoder::setup(const Av1EncPicture& pic, const EncPlanes16& so
     if (!s.picture.fits() || s.picture.width != seq.width || s.picture.height != seq.height) {
       if (inter_frame_) {
         for (uint8_t idx : pic.ref_frame_idx)
-          if (idx == i) return Av1EncResult::InvalidReferences;
+          if (idx == i) [[unlikely]] return Av1EncResult::InvalidReferences;
       }
       continue;
     }
@@ -910,21 +910,21 @@ Av1EncResult FrameEncoder::setup(const Av1EncPicture& pic, const EncPlanes16& so
   if (inter_frame_)
     for (uint8_t idx : pic.ref_frame_idx)
       if (idx > 7 || !pic.slots[idx].valid || !pic.slots[idx].picture.fits() || pic.slots[idx].picture.width != seq.width ||
-          pic.slots[idx].picture.height != seq.height || static_cast<unsigned>(pic.slots[idx].frame_type) > 3)
+          pic.slots[idx].picture.height != seq.height || static_cast<unsigned>(pic.slots[idx].frame_type) > 3) [[unlikely]]
         return Av1EncResult::InvalidReferences;
   // the tiles and the values the header will carry
   Av1EncPostEncode pe;
   pe.tiles = pic.tiles;
-  if (!Av1PictureEncoder::tile_layout(seq.width, seq.height, &pe.tiles)) return Av1EncResult::SubregionLayoutNotSupported;
+  if (!Av1PictureEncoder::tile_layout(seq.width, seq.height, &pe.tiles)) [[unlikely]] return Av1EncResult::SubregionLayoutNotSupported;
   const uint32_t sbs = ((seq.width + 63) >> 6) * ((seq.height + 63) >> 6);
-  if (!pic.qp_map.empty() && pic.qp_map.size() != sbs) return Av1EncResult::PictureControlNotSupported;
+  if (!pic.qp_map.empty() && pic.qp_map.size() != sbs) [[unlikely]] return Av1EncResult::PictureControlNotSupported;
   pe.base_q_idx = pic.base_q_idx;
   pe.delta_q_present = !pic.qp_map.empty();
   pe.delta_q_res = 0;
   pe.primary_ref_frame = kAv1PrimaryRefNone;
   for (int i = 0; i < 7; ++i) pe.ref_frame_idx[i] = inter_frame_ ? pic.ref_frame_idx[i] : 0;
   *post = pe;
-  if (!make_headers(pic, pe)) return Av1EncResult::PictureControlNotSupported;
+  if (!make_headers(pic, pe)) [[unlikely]] return Av1EncResult::PictureControlNotSupported;
 
   // the slot pictures
   const int bpc = seq.bit_depth;
@@ -932,7 +932,7 @@ Av1EncResult FrameEncoder::setup(const Av1EncPicture& pic, const EncPlanes16& so
     const Av1EncReference& s = pic.slots[i];
     if (!s.valid || !s.picture.fits() || s.picture.width != seq.width || s.picture.height != seq.height) continue;
     SharedPointer<Picture> p = SharedPointer<Picture>::make(allocator_, allocator_);
-    if (!p || !p->allocate(PIXEL_LAYOUT_I420, bpc, static_cast<int>(seq.width), static_cast<int>(seq.height))) return Av1EncResult::NoMemory;
+    if (!p || !p->allocate(PIXEL_LAYOUT_I420, bpc, static_cast<int>(seq.width), static_cast<int>(seq.height))) [[unlikely]] return Av1EncResult::NoMemory;
     const ArrayView<const uint16_t> src[3] = {s.picture.y, s.picture.u, s.picture.v};
     for (int pl = 0; pl < 3; ++pl) {
       const int w = p->plane_width(pl), h = p->plane_height(pl);
@@ -952,11 +952,11 @@ Av1EncResult FrameEncoder::setup(const Av1EncPicture& pic, const EncPlanes16& so
     slot_pic_[i] = p;
     refs_[i].pic = p;
   }
-  if (!init_frame_context(pic)) return Av1EncResult::NoMemory;
+  if (!init_frame_context(pic)) [[unlikely]] return Av1EncResult::NoMemory;
 
   // the source at the 8x8 size of the frame (edges repeated)
   src_ = SharedPointer<Picture>::make(allocator_, allocator_);
-  if (!src_ || !src_->allocate(PIXEL_LAYOUT_I420, bpc, f_.bw * 4, f_.bh * 4)) return Av1EncResult::NoMemory;
+  if (!src_ || !src_->allocate(PIXEL_LAYOUT_I420, bpc, f_.bw * 4, f_.bh * 4)) [[unlikely]] return Av1EncResult::NoMemory;
   {
     const ArrayView<const uint16_t> src[3] = {source.y, source.u, source.v};
     for (int pl = 0; pl < 3; ++pl) {
@@ -973,7 +973,7 @@ Av1EncResult FrameEncoder::setup(const Av1EncPicture& pic, const EncPlanes16& so
   // per superblock quantizers
   sb_cols_ = static_cast<int>((seq.width + 63) >> 6);
   sb_rows_ = static_cast<int>((seq.height + 63) >> 6);
-  if (!sb_qidx_.reset(static_cast<uint64_t>(sb_cols_) * static_cast<uint64_t>(sb_rows_))) return Av1EncResult::NoMemory;
+  if (!sb_qidx_.reset(static_cast<uint64_t>(sb_cols_) * static_cast<uint64_t>(sb_rows_))) [[unlikely]] return Av1EncResult::NoMemory;
   for (uint64_t i = 0; i < sb_qidx_.size(); ++i) {
     int q = pic.base_q_idx;
     if (!pic.qp_map.empty()) q = pic.qp_map_absolute ? pic.qp_map[i] : pic.base_q_idx + pic.qp_map[i];
@@ -993,20 +993,20 @@ Av1EncResult FrameEncoder::setup(const Av1EncPicture& pic, const EncPlanes16& so
     const int shift = bpc - 8;
     me_cols_ = static_cast<int>((seq.width + 15) / 16);
     me_rows_ = static_cast<int>((seq.height + 15) / 16);
-    if (!luma8_.reset(luma)) return Av1EncResult::NoMemory;
+    if (!luma8_.reset(luma)) [[unlikely]] return Av1EncResult::NoMemory;
     for (uint64_t i = 0; i < luma; ++i) luma8_[i] = static_cast<uint8_t>(source.y[i] >> shift);
     bool done[8] = {};
     for (uint8_t idx : pic.ref_frame_idx) done[idx] = true;
     for (int s = 0; s < 8; ++s) {
       if (!done[s]) continue;
       ByteBuffer ref8(allocator_);
-      if (!ref8.put_zeros(luma)) return Av1EncResult::NoMemory;
+      if (!ref8.put_zeros(luma)) [[unlikely]] return Av1EncResult::NoMemory;
       ByteView rv = ref8.writable_view();
       for (uint64_t i = 0; i < luma; ++i) rv[i] = static_cast<uint8_t>(pic.slots[s].picture.y[i] >> shift);
-      if (!me_[s].reset(static_cast<uint64_t>(me_cols_) * static_cast<uint64_t>(me_rows_))) return Av1EncResult::NoMemory;
+      if (!me_[s].reset(static_cast<uint64_t>(me_cols_) * static_cast<uint64_t>(me_rows_))) [[unlikely]] return Av1EncResult::NoMemory;
       const LumaPlane cur{ConstByteView(luma8_.view()), static_cast<int>(seq.width), static_cast<int>(seq.height), static_cast<int>(seq.width)};
       const LumaPlane ref{ref8.view(), static_cast<int>(seq.width), static_cast<int>(seq.height), static_cast<int>(seq.width)};
-      if (!estimate_motion(cur, ref, 16, ArrayView<const MotionVector>(), me_[s].view())) return Av1EncResult::NoMemory;
+      if (!estimate_motion(cur, ref, 16, ArrayView<const MotionVector>(), me_[s].view())) [[unlikely]] return Av1EncResult::NoMemory;
     }
   }
   if (!bases_.empty() || bases_.reset(5 * 4)) {
@@ -1016,9 +1016,9 @@ Av1EncResult FrameEncoder::setup(const Av1EncPicture& pic, const EncPlanes16& so
   for (int i = 0; i < 5; ++i)
     if (!snaps_[i]) {
       snaps_[i] = UniquePointer<Snapshot>::make(allocator_, allocator_);
-      if (!snaps_[i]) return Av1EncResult::NoMemory;
+      if (!snaps_[i]) [[unlikely]] return Av1EncResult::NoMemory;
       const int n = i == 0 ? 8 : 128 >> i;   // (by BlockLevel: BL_64X64 is 1)
-      if (!snaps_[i]->pixels.reset(static_cast<uint64_t>(n) * n * 3 / 2) || !snaps_[i]->mvs.reset(static_cast<uint64_t>(n / 4) * (n / 4)))
+      if (!snaps_[i]->pixels.reset(static_cast<uint64_t>(n) * n * 3 / 2) || !snaps_[i]->mvs.reset(static_cast<uint64_t>(n / 4) * (n / 4))) [[unlikely]]
         return Av1EncResult::NoMemory;
     }
   return Av1EncResult::Ok;
@@ -1161,7 +1161,7 @@ bool FrameEncoder::encode_sb(BlockLevel bl, const EdgeNode& node, uint64_t* cost
       s.sym(pc, n_parts, PARTITION_NONE);
       if (!s.ok) return false;
       uint64_t c = 0;
-      if (!encode_b(bl, bs_none, node.o, &c)) return false;
+      if (!encode_b(bl, bs_none, node.o, &c)) [[unlikely]] return false;
       *cost = c + ((s.bits * lambda()) >> 8);
       bp = PARTITION_NONE;
     } else {
@@ -2096,7 +2096,7 @@ bool FrameEncoder::encode_tile(int tile_row, int tile_col) {
       sb_delta_pending_ = true;
       sb_cdef_coded_ = false;
       uint64_t c = 0;
-      if (!encode_sb(BL_64X64, root, &c)) return false;
+      if (!encode_sb(BL_64X64, root, &c)) [[unlikely]] return false;
       if (t.bx & 16) t.a++;
     }
     core_.backup_ipred_edge(t);
@@ -2140,7 +2140,7 @@ bool FrameEncoder::code_tiles(ArrayView<const int8_t> cdef_choice, ByteBuffer* d
     Av1EncTile tile;
     tile.offset = at;
     tile.size = data->size() - at;
-    if (!tiles->push_back(tile)) return false;
+    if (!tiles->push_back(tile)) [[unlikely]] return false;
     start = end;
   }
   return true;
@@ -2148,7 +2148,7 @@ bool FrameEncoder::code_tiles(ArrayView<const int8_t> cdef_choice, ByteBuffer* d
 
 bool FrameEncoder::decode(ConstByteView data, ArrayView<const Av1EncTile> tiles, RefSlot* state) {
   OwnedArray<TileData> td(allocator_);
-  if (!td.reset(tiles.size())) return false;
+  if (!td.reset(tiles.size())) [[unlikely]] return false;
   for (uint64_t i = 0; i < tiles.size(); ++i) {
     td[i].data = data.subview(tiles[i].offset, tiles[i].size);
     td[i].tile_row = static_cast<uint16_t>(i / hdr_.tiling.cols);
@@ -2162,7 +2162,7 @@ bool FrameEncoder::choose_cdef(ArrayView<int8_t> choice) {
   const int n = 1 << hdr_.cdef.n_bits;
   OwnedArray<uint64_t> best(allocator_);
   OwnedArray<int8_t> trial(allocator_);
-  if (!best.reset(choice.size()) || !trial.reset(choice.size())) return false;
+  if (!best.reset(choice.size()) || !trial.reset(choice.size())) [[unlikely]] return false;
   for (uint64_t& b : best.view()) b = ~uint64_t{0};
   for (int j = 0; j < n; ++j) {
     trial.view().fill(static_cast<int8_t>(j));
@@ -2199,22 +2199,22 @@ Av1EncResult FrameEncoder::encode(const Av1EncPicture& pic, const EncPlanes16& s
   pic_ = &pic;
   stats_ = EncStatistics();
   drift_ = 0;
-  if (!recon.fits() || recon.width != pic.seq.width || recon.height != pic.seq.height) return Av1EncResult::PictureControlNotSupported;
+  if (!recon.fits() || recon.width != pic.seq.width || recon.height != pic.seq.height) [[unlikely]] return Av1EncResult::PictureControlNotSupported;
   const Av1EncResult r = setup(pic, source, post);
-  if (r != Av1EncResult::Ok) return r;
+  if (r != Av1EncResult::Ok) [[unlikely]] return r;
   log_.clear();
   tile_log_end_.clear();
   for (int tr = 0; tr < hdr_.tiling.rows; ++tr)
     for (int tc = 0; tc < hdr_.tiling.cols; ++tc) {
-      if (!encode_tile(tr, tc)) return Av1EncResult::PictureControlNotSupported;
-      if (!tile_log_end_.push_back(log_.count())) return Av1EncResult::NoMemory;
+      if (!encode_tile(tr, tc)) [[unlikely]] return Av1EncResult::PictureControlNotSupported;
+      if (!tile_log_end_.push_back(log_.count())) [[unlikely]] return Av1EncResult::NoMemory;
     }
   // the CDEF strength index of every 64x64 block
-  if (!cdef_choice_.reset(static_cast<uint64_t>(sb_cols_) * static_cast<uint64_t>(sb_rows_))) return Av1EncResult::NoMemory;
-  if (cdef_active_ && hdr_.cdef.n_bits > 0 && !choose_cdef(cdef_choice_.view())) return Av1EncResult::NoMemory;
-  if (!code_tiles(ArrayView<const int8_t>(cdef_choice_.view()), &tile_bytes_, &tile_list_)) return Av1EncResult::NoMemory;
+  if (!cdef_choice_.reset(static_cast<uint64_t>(sb_cols_) * static_cast<uint64_t>(sb_rows_))) [[unlikely]] return Av1EncResult::NoMemory;
+  if (cdef_active_ && hdr_.cdef.n_bits > 0 && !choose_cdef(cdef_choice_.view())) [[unlikely]] return Av1EncResult::NoMemory;
+  if (!code_tiles(ArrayView<const int8_t>(cdef_choice_.view()), &tile_bytes_, &tile_list_)) [[unlikely]] return Av1EncResult::NoMemory;
   RefSlot st;
-  if (!decode(tile_bytes_.view(), tile_list_.view(), &st) || !st.pic) return Av1EncResult::PictureControlNotSupported;
+  if (!decode(tile_bytes_.view(), tile_list_.view(), &st) || !st.pic) [[unlikely]] return Av1EncResult::PictureControlNotSupported;
   // (without in-loop filters the decoder's picture is the encoder's own: a difference is an encoder bug, counted for the tests)
   const bool filters_off = !hdr_.loopfilter.level_y[0] && !hdr_.loopfilter.level_y[1] && !cdef_active_;
   const ArrayView<uint16_t> rp[3] = {recon.y, recon.u, recon.v};
@@ -2230,12 +2230,12 @@ Av1EncResult FrameEncoder::encode(const Av1EncPicture& pic, const EncPlanes16& s
       }
   }
   const uint64_t base = out->size();
-  if (!out->append(tile_bytes_.view())) return Av1EncResult::NoMemory;
+  if (!out->append(tile_bytes_.view())) [[unlikely]] return Av1EncResult::NoMemory;
   tiles->clear();
   for (const Av1EncTile& tl : tile_list_.view()) {
     Av1EncTile o = tl;
     o.offset += base;
-    if (!tiles->push_back(o)) return Av1EncResult::NoMemory;
+    if (!tiles->push_back(o)) [[unlikely]] return Av1EncResult::NoMemory;
   }
   if (stats) *stats = stats_;
   return Av1EncResult::Ok;
@@ -2300,10 +2300,10 @@ bool Av1PictureEncoder::tile_layout(uint32_t width, uint32_t height, Av1EncTiles
 
 Av1EncResult Av1PictureEncoder::encode(const Av1EncPicture& picture, const EncPlanes16& source, const EncWritablePlanes16& reconstruction, ByteBuffer* out,
                                        List<Av1EncTile>* tiles, Av1EncPostEncode* post, EncStatistics* statistics) {
-  if (!out || !tiles || !post) return Av1EncResult::PictureControlNotSupported;
+  if (!out || !tiles || !post) [[unlikely]] return Av1EncResult::PictureControlNotSupported;
   if (!core_) {
     core_ = UniquePointer<av1::FrameEncoder>::make(allocator_, allocator_);
-    if (!core_) return Av1EncResult::NoMemory;
+    if (!core_) [[unlikely]] return Av1EncResult::NoMemory;
   }
   return core_->encode(picture, source, reconstruction, out, tiles, post, statistics);
 }
@@ -2326,14 +2326,14 @@ bool Av1PictureEncoder::write_frame_obu(const Av1EncPicture& picture, const Av1E
   b.byte_align();
   if (count > 1) b.bit(0);   // tile_start_and_end_present_flag
   b.byte_align();
-  if (!b.ok()) return false;
+  if (!b.ok()) [[unlikely]] return false;
   ByteBuffer payload(out->allocator());
-  if (!payload.append(b.bytes())) return false;
+  if (!payload.append(b.bytes())) [[unlikely]] return false;
   for (uint64_t i = 0; i < count; ++i) {
     ConstByteView tile;
     if (!tile_data.try_subview(tiles[i].offset, tiles[i].size, &tile) || tile.empty()) return false;
     if (i + 1 < count && !payload.put32(static_cast<uint32_t>(tile.size() - 1))) return false;
-    if (!payload.append(tile)) return false;
+    if (!payload.append(tile)) [[unlikely]] return false;
   }
   return av1::append_obu(out, av1::OBU_FRAME, payload.view());
 }

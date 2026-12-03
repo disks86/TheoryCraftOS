@@ -38,7 +38,7 @@ inline int header(ConstByteView d, uint32_t* id, uint64_t* size, bool* unknown, 
   const uint8_t first = d[id_length];
   uint32_t size_length = 1;
   while (size_length <= 8 && !(first & (0x80 >> (size_length - 1)))) ++size_length;
-  if (size_length > 8) return -1;
+  if (size_length > 8) [[unlikely]] return -1;
   if (d.size() < id_length + size_length) return 0;
   uint64_t v = first & (0xFFu >> size_length);
   bool all_ones = v == (0xFFu >> size_length);

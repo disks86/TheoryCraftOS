@@ -95,7 +95,7 @@ using half::single_to_half;
 
 X86_64Cpu::Step X86_64Cpu::step_vex(GuestMemory& m, uint8_t first) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
-  if (d_.operand16 || d_.rep || d_.repne || d_.rex_present) return fail(6);      // (a VEX prefix after a legacy prefix or REX is invalid)
+  if (d_.operand16 || d_.rep || d_.repne || d_.rex_present) [[unlikely]] return fail(6);      // (a VEX prefix after a legacy prefix or REX is invalid)
   const uint8_t b1 = next_u8();
   uint32_t pp, map;
   bool wide;
@@ -119,19 +119,19 @@ X86_64Cpu::Step X86_64Cpu::step_vex(GuestMemory& m, uint8_t first) {
     wide = (b2 >> 2) & 1;
     pp = b2 & 3;
   }
-  if (first == 0x8F && (pp != 0 || map < 8)) return fail(6);
+  if (first == 0x8F && (pp != 0 || map < 8)) [[unlikely]] return fail(6);
   d_.operand16 = pp == 1;
   d_.rep = pp == 2;
   d_.repne = pp == 3;
   const uint8_t op = next_u8();
-  if (d_.truncated) return bad_decode();
+  if (d_.truncated) [[unlikely]] return bad_decode();
   vex_.active = true;
   vex_.wide = wide;
   vex_.vvvv = vvvv;
   switch (map) {
     case 1: {
       if (op == 0x77) {      // vzeroupper, vzeroall
-        if (!finish_decode()) return bad_decode();
+        if (!finish_decode()) [[unlikely]] return bad_decode();
         for (uint32_t i = 0; i < 16; ++i) {
           s_.ymm_high[i] = Xmm();
           if (wide) s_.xmm[i] = Xmm();
@@ -140,15 +140,15 @@ X86_64Cpu::Step X86_64Cpu::step_vex(GuestMemory& m, uint8_t first) {
         return Step::Ok;
       }
       if (op == 0xAE) {      // vldmxcsr m32 (/2), vstmxcsr m32 (/3): VEX.LZ.0F.WIG AE, no other form
-        if (!decode_modrm() || !finish_decode()) return bad_decode();
+        if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
         const uint32_t kind = d_.reg & 7;
-        if (pp != 0 || wide || vvvv != 0 || d_.mod == 3 || (kind != 2 && kind != 3)) return fail(6);
+        if (pp != 0 || wide || vvvv != 0 || d_.mod == 3 || (kind != 2 && kind != 3)) [[unlikely]] return fail(6);
         if (kind == 2) {
           uint64_t v = 0;
-          if (!load(m, memory_address(), 4, &v)) return Step::Fault;
-          if (v & ~uint64_t{0xFFFF}) return fail(13);      // reserved bits
+          if (!load(m, memory_address(), 4, &v)) [[unlikely]] return Step::Fault;
+          if (v & ~uint64_t{0xFFFF}) [[unlikely]] return fail(13);      // reserved bits
           s_.mxcsr = static_cast<uint32_t>(v);
-        } else if (!store(m, memory_address(), 4, s_.mxcsr)) {
+        } else if (!store(m, memory_address(), 4, s_.mxcsr)) [[unlikely]] {
           return Step::Fault;
         }
         s_.rip += d_.position;
@@ -159,11 +159,11 @@ X86_64Cpu::Step X86_64Cpu::step_vex(GuestMemory& m, uint8_t first) {
     }
     case 2: return vex_map2(m, op, d_.rex_w, vvvv);
     case 7: {      // urdmsr r64, imm32 (F2) and uwrmsr imm32, r64 (F3): VEX.128.W0.MAP7 F8 /0
-      if (op != 0xF8 || (pp != 2 && pp != 3) || d_.rex_w || wide || vvvv != 0) return fail(6);
-      if (!decode_modrm()) return bad_decode();
+      if (op != 0xF8 || (pp != 2 && pp != 3) || d_.rex_w || wide || vvvv != 0) [[unlikely]] return fail(6);
+      if (!decode_modrm()) [[unlikely]] return bad_decode();
       const uint32_t index = static_cast<uint32_t>(next_imm(4, false));
-      if (!finish_decode()) return bad_decode();
-      if (d_.mod != 3 || (d_.reg & 7) != 0) return fail(6);
+      if (!finish_decode()) [[unlikely]] return bad_decode();
+      if (d_.mod != 3 || (d_.reg & 7) != 0) [[unlikely]] return fail(6);
       return user_msr_instruction(pp == 2, true, index);
     }
     case 8: case 9: case 10: return first == 0x8F ? xop_instruction(m, map, op, vvvv) : fail(6);
@@ -188,7 +188,7 @@ bool X86_64Cpu::read_y(GuestMemory& m, uint32_t bytes, Xmm out[2]) {
 X86_64Cpu::Step X86_64Cpu::vex_simd(GuestMemory& m, uint8_t op, uint32_t, bool wide, uint32_t vvvv) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
   const uint32_t pp = d_.operand16 ? 1 : d_.rep ? 2 : d_.repne ? 3 : 0;
-  if (d_.position >= d_.available) return bad_decode();
+  if (d_.position >= d_.available) [[unlikely]] return bad_decode();
   const uint8_t modrm = d_.bytes[d_.position];
   const uint32_t mod = modrm >> 6;
   const uint32_t reg = ((modrm >> 3) & 7) | (d_.rex_r ? 8 : 0), rm_real = (modrm & 7) | (d_.rex_b ? 8 : 0);
@@ -197,8 +197,8 @@ X86_64Cpu::Step X86_64Cpu::vex_simd(GuestMemory& m, uint8_t op, uint32_t, bool w
 
   // --- instructions that do not fit the half-by-half scheme
   if (op == 0x50 || op == 0xD7) {      // movmskps/pd, pmovmskb: a mask of the sign bits of both halves
-    if (!decode_modrm() || !finish_decode()) return bad_decode();
-    if (d_.mod != 3) return fail(6);
+    if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
+    if (d_.mod != 3) [[unlikely]] return fail(6);
     const Xmm lo = s_.xmm[d_.rm], hi = s_.ymm_high[d_.rm & 15];
     const uint32_t width = op == 0xD7 ? 8 : (pp2 == 1 ? 64 : 32);
     auto mask_of = [&](const Xmm& x) { uint32_t r = 0; for (uint32_t i = 0; i < 128 / width; ++i) r |= static_cast<uint32_t>((lane_get(x.lo, x.hi, width, i) >> (width - 1)) & 1) << i; return r; };
@@ -209,7 +209,7 @@ X86_64Cpu::Step X86_64Cpu::vex_simd(GuestMemory& m, uint8_t op, uint32_t, bool w
     return Step::Ok;
   }
   if (op == 0x71 || op == 0x72 || op == 0x73) {      // shifts by an immediate: the destination is VEX.vvvv, the source the r/m register
-    if (mod != 3 || pp2 != 1) return fail(6);
+    if (mod != 3 || pp2 != 1) [[unlikely]] return fail(6);
     Xmm src[2] = {s_.xmm[rm_real], s_.ymm_high[rm_real]}, out[2];
     const uint32_t start = d_.position;
     const uint64_t start_rip = s_.rip;
@@ -230,15 +230,15 @@ X86_64Cpu::Step X86_64Cpu::vex_simd(GuestMemory& m, uint8_t op, uint32_t, bool w
     return Step::Ok;
   }
   if ((op == 0x5A && pp2 <= 1) || (op == 0xE6) || (op == 0x5B && false)) {      // conversions that change the width: vcvtps2pd, vcvtpd2ps, vcvtdq2pd, vcvt(t)pd2dq
-    if (op == 0xE6 && pp2 == 0) return fail(6);
-    if (!decode_modrm() || !finish_decode()) return bad_decode();
+    if (op == 0xE6 && pp2 == 0) [[unlikely]] return fail(6);
+    if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
     Env env;
     env.mode = static_cast<Rounding>((s_.mxcsr >> 13) & 3);
     env.daz = (s_.mxcsr & 0x40) != 0;
     env.ftz = (s_.mxcsr & 0x8000) != 0;
     Xmm in[2];
     const bool widening = (op == 0x5A && pp2 == 0) || (op == 0xE6 && pp2 == 2);      // 128-bit source, up to 256-bit result
-    if (!read_y(m, widening ? 16 : (wide ? 32 : 16), in)) return Step::Fault;
+    if (!read_y(m, widening ? 16 : (wide ? 32 : 16), in)) [[unlikely]] return Step::Fault;
     Xmm out[2];
     if (widening) {
       const uint32_t n = wide ? 4 : 2;
@@ -265,10 +265,10 @@ X86_64Cpu::Step X86_64Cpu::vex_simd(GuestMemory& m, uint8_t op, uint32_t, bool w
     return Step::Ok;
   }
   uint32_t flags = classify_map1(op, pp2, mod);
-  if (flags == kUnsupported) return fail(6);
+  if (flags == kUnsupported) [[unlikely]] return fail(6);
 
   if (op == 0x11 && (pp2 >= 2) && mod == 3) {      // vmovss/vmovsd xmm1(r/m), xmm2(vvvv), xmm3(reg): the low element of reg, the rest from vvvv
-    if (!decode_modrm() || !finish_decode()) return bad_decode();
+    if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
     Xmm r = s_.xmm[vvvv];
     if (pp2 == 2) lane_set(&r.lo, &r.hi, 32, 0, lane_get(s_.xmm[d_.reg].lo, s_.xmm[d_.reg].hi, 32, 0));
     else r.lo = s_.xmm[d_.reg].lo;
@@ -509,8 +509,8 @@ X86_64Cpu::Step X86_64Cpu::vex_map2(GuestMemory& m, uint8_t op, bool wide_w, uin
   if ((op >= 0xDB && op <= 0xDF) || op == 0xCF || op == 0xCB || op == 0xCC || op == 0xCD || op == 0xDA) return crypto_map(m, 2, op, wide_w, vvvv);
   if (op == 0xB0 || op == 0xB1) return vex_ne_convert(m, op, wide_w, vvvv);
   if ((op >= 0x50 && op <= 0x53) || op == 0xB4 || op == 0xB5 || op == 0xD2 || op == 0xD3 || (op == 0x72 && pp == 2)) return vex_via_evex(m, 2, op, wide_w, vvvv);
-  if (pp != 1) return fail(6);
-  if (!decode_modrm() || !finish_decode()) return bad_decode();
+  if (pp != 1) [[unlikely]] return fail(6);
+  if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
   const uint32_t reg = d_.reg;
   const uint32_t halves = wide ? 2 : 1;
   const Xmm a[2] = {s_.xmm[vvvv], s_.ymm_high[vvvv]};
@@ -522,7 +522,7 @@ X86_64Cpu::Step X86_64Cpu::vex_map2(GuestMemory& m, uint8_t op, bool wide_w, uin
     return Step::Ok;
   };
   auto per_lane = [&](auto fn) -> Step {
-    if (!read_y(m, wide ? 32 : 16, b)) return Step::Fault;
+    if (!read_y(m, wide ? 32 : 16, b)) [[unlikely]] return Step::Fault;
     for (uint32_t h = 0; h < halves; ++h) out[h] = fn(a[h], b[h]);
     return finish_dest();
   };
@@ -562,7 +562,7 @@ X86_64Cpu::Step X86_64Cpu::vex_map2(GuestMemory& m, uint8_t op, bool wide_w, uin
       return r;
     });
     case 0x0E: case 0x0F: {      // vtestps / vtestpd
-      if (!read_y(m, wide ? 32 : 16, b)) return Step::Fault;
+      if (!read_y(m, wide ? 32 : 16, b)) [[unlikely]] return Step::Fault;
       const Xmm x[2] = {s_.xmm[reg], s_.ymm_high[reg]};
       const uint32_t w = op == 0x0E ? 32 : 64;
       bool zf = true, cf = true;
@@ -577,7 +577,7 @@ X86_64Cpu::Step X86_64Cpu::vex_map2(GuestMemory& m, uint8_t op, bool wide_w, uin
       return Step::Ok;
     }
     case 0x17: {      // vptest
-      if (!read_y(m, wide ? 32 : 16, b)) return Step::Fault;
+      if (!read_y(m, wide ? 32 : 16, b)) [[unlikely]] return Step::Fault;
       const Xmm x[2] = {s_.xmm[reg], s_.ymm_high[reg]};
       uint64_t both = 0, notx = 0;
       for (uint32_t h = 0; h < halves; ++h) { both |= (x[h].lo & b[h].lo) | (x[h].hi & b[h].hi); notx |= (~x[h].lo & b[h].lo) | (~x[h].hi & b[h].hi); }
@@ -586,7 +586,7 @@ X86_64Cpu::Step X86_64Cpu::vex_map2(GuestMemory& m, uint8_t op, bool wide_w, uin
       return Step::Ok;
     }
     case 0x16: case 0x36: {      // vpermps, vpermd: the index is the first source, the table the r/m operand (a whole ymm)
-      if (!read_y(m, 32, b)) return Step::Fault;
+      if (!read_y(m, 32, b)) [[unlikely]] return Step::Fault;
       for (uint32_t h = 0; h < 2; ++h)
         for (uint32_t i = 0; i < 4; ++i) {
           const uint32_t k = static_cast<uint32_t>(el(a[h], 32, i)) & 7;
@@ -596,7 +596,7 @@ X86_64Cpu::Step X86_64Cpu::vex_map2(GuestMemory& m, uint8_t op, bool wide_w, uin
     }
     case 0x13: {      // vcvtph2ps: 4 or 8 halves to singles
       Xmm src[2];
-      if (!read_y(m, wide ? 16 : 8, src)) return Step::Fault;
+      if (!read_y(m, wide ? 16 : 8, src)) [[unlikely]] return Step::Fault;
       for (uint32_t i = 0; i < (wide ? 8u : 4u); ++i) {
         const uint16_t h = static_cast<uint16_t>(el(src[0], 16, i));
         if ((h & 0x7C00) == 0x7C00 && (h & 0x3FF) && !(h & 0x200)) s_.mxcsr |= kInvalid;      // a signaling NaN
@@ -609,7 +609,7 @@ X86_64Cpu::Step X86_64Cpu::vex_map2(GuestMemory& m, uint8_t op, bool wide_w, uin
       return per_lane([w](const Xmm&, const Xmm& y) { return abs_of(y, w); });
     }
     case 0x41: {      // phminposuw: 128-bit only
-      if (wide) return fail(6);
+      if (wide) [[unlikely]] return fail(6);
       return per_lane([](const Xmm&, const Xmm& y) { return phminposuw(y); });
     }
     case 0x28: return per_lane([](const Xmm& x, const Xmm& y) { Xmm r; for (uint32_t i = 0; i < 2; ++i) put_el(&r, 64, i, static_cast<uint64_t>(sx(el(x, 32, 2 * i), 32) * sx(el(y, 32, 2 * i), 32))); return r; });
@@ -631,10 +631,10 @@ X86_64Cpu::Step X86_64Cpu::vex_map2(GuestMemory& m, uint8_t op, bool wide_w, uin
     case 0x18: case 0x19: case 0x1A: case 0x58: case 0x59: case 0x5A: case 0x78: case 0x79: {      // broadcasts from memory or the low element of a register
       const uint32_t bits = (op == 0x18 || op == 0x58) ? 32 : (op == 0x19 || op == 0x59) ? 64 : op == 0x78 ? 8 : op == 0x79 ? 16 : 128;
       Xmm src[2];
-      if (!read_y(m, bits / 8 < 8 ? 8 : bits / 8, src)) return Step::Fault;
+      if (!read_y(m, bits / 8 < 8 ? 8 : bits / 8, src)) [[unlikely]] return Step::Fault;
       if (d_.mod != 3 && bits < 64) {      // a memory broadcast of a small element reads only that element
         uint64_t v;
-        if (!load(m, memory_address(), bits / 8, &v)) return Step::Fault;
+        if (!load(m, memory_address(), bits / 8, &v)) [[unlikely]] return Step::Fault;
         src[0] = Xmm();
         src[0].lo = v;
       }
@@ -651,7 +651,7 @@ X86_64Cpu::Step X86_64Cpu::vex_map2(GuestMemory& m, uint8_t op, bool wide_w, uin
       const bool is_signed = op < 0x30;
       const uint32_t n = (wide ? 256 : 128) / to[kind];
       Xmm src[2];
-      if (!read_y(m, (n * from[kind] + 7) / 8 < 8 ? 8 : (n * from[kind] + 7) / 8, src)) return Step::Fault;
+      if (!read_y(m, (n * from[kind] + 7) / 8 < 8 ? 8 : (n * from[kind] + 7) / 8, src)) [[unlikely]] return Step::Fault;
       for (uint32_t i = 0; i < n; ++i) {
         const uint64_t v = el(src[0], from[kind], i);
         put_el(&out[i / (128 / to[kind])], to[kind], i % (128 / to[kind]), is_signed ? static_cast<uint64_t>(sx(v, from[kind])) : v);
@@ -659,13 +659,13 @@ X86_64Cpu::Step X86_64Cpu::vex_map2(GuestMemory& m, uint8_t op, bool wide_w, uin
       return finish_dest();
     }
     case 0x2A: {      // vmovntdqa
-      if (d_.mod == 3) return fail(6);
-      if (!read_y(m, wide ? 32 : 16, b)) return Step::Fault;
+      if (d_.mod == 3) [[unlikely]] return fail(6);
+      if (!read_y(m, wide ? 32 : 16, b)) [[unlikely]] return Step::Fault;
       out[0] = b[0]; out[1] = b[1];
       return finish_dest();
     }
     case 0x2C: case 0x2D: case 0x2E: case 0x2F: case 0x8C: case 0x8E: {      // masked moves: elements whose mask sign bit is clear are neither read nor written
-      if (d_.mod == 3) return fail(6);
+      if (d_.mod == 3) [[unlikely]] return fail(6);
       const uint32_t w = (op <= 0x2F) ? ((op & 1) ? 64 : 32) : (wide_w ? 64 : 32);
       const bool store_form = op == 0x2E || op == 0x2F || op == 0x8E;
       const uint64_t base = memory_address();
@@ -676,8 +676,8 @@ X86_64Cpu::Step X86_64Cpu::vex_map2(GuestMemory& m, uint8_t op, bool wide_w, uin
         for (uint32_t i = 0; i < 128 / w; ++i) {
           if (!((el(mask[h], w, i) >> (w - 1)) & 1)) continue;
           const uint64_t addr = base + (h * 128 + i * w) / 8;
-          if (store_form) { if (!store(m, addr, w / 8, el(data[h], w, i))) return Step::Fault; }
-          else { uint64_t v; if (!load(m, addr, w / 8, &v)) return Step::Fault; put_el(&loaded[h], w, i, v); }
+          if (store_form) { if (!store(m, addr, w / 8, el(data[h], w, i))) [[unlikely]] return Step::Fault; }
+          else { uint64_t v; if (!load(m, addr, w / 8, &v)) [[unlikely]] return Step::Fault; put_el(&loaded[h], w, i, v); }
         }
       if (store_form) { s_.rip += d_.position; return Step::Ok; }
       out[0] = loaded[0]; out[1] = loaded[1];
@@ -695,12 +695,12 @@ X86_64Cpu::Step X86_64Cpu::vex_map3(GuestMemory& m, uint8_t op, bool wide_w, uin
   const uint32_t pp = d_.operand16 ? 1 : d_.rep ? 2 : d_.repne ? 3 : 0;
   if (op == 0xF0) return vex_bmi(m, 3, op, wide_w, vvvv);
   if (op == 0x44 || op == 0xDF || op == 0xCE || op == 0xCF || op == 0xDE) return crypto_map(m, 3, op, wide_w, vvvv);
-  if (pp != 1) return fail(6);
+  if (pp != 1) [[unlikely]] return fail(6);
   if ((op >= 0x5C && op <= 0x5F) || (op >= 0x68 && op <= 0x6F) || (op >= 0x78 && op <= 0x7F)) return fma4_instruction(m, op, wide_w, vvvv);
   if (op == 0x48 || op == 0x49) return vpermil2_instruction(m, op, wide_w, vvvv);
-  if (!decode_modrm()) return bad_decode();
+  if (!decode_modrm()) [[unlikely]] return bad_decode();
   const uint32_t imm = static_cast<uint32_t>(next_imm(1, false));
-  if (!finish_decode()) return bad_decode();
+  if (!finish_decode()) [[unlikely]] return bad_decode();
   const uint32_t reg = d_.reg;
   const uint32_t halves = wide ? 2 : 1;
   const Xmm a[2] = {s_.xmm[vvvv], s_.ymm_high[vvvv]};
@@ -717,17 +717,17 @@ X86_64Cpu::Step X86_64Cpu::vex_map3(GuestMemory& m, uint8_t op, bool wide_w, uin
   };
   switch (op) {
     case 0x00: case 0x01: {      // vpermq, vpermpd: four qwords selected by the immediate (from the r/m operand)
-      if (!read_y(m, 32, b)) return Step::Fault;
+      if (!read_y(m, 32, b)) [[unlikely]] return Step::Fault;
       for (uint32_t i = 0; i < 4; ++i) { const uint32_t k = (imm >> (2 * i)) & 3; put_el(&out[i / 2], 64, i % 2, el(b[k / 2], 64, k % 2)); }
       return finish_dest();
     }
     case 0x02: {      // vpblendd
-      if (!read_y(m, wide ? 32 : 16, b)) return Step::Fault;
+      if (!read_y(m, wide ? 32 : 16, b)) [[unlikely]] return Step::Fault;
       for (uint32_t h = 0; h < halves; ++h) for (uint32_t i = 0; i < 4; ++i) put_el(&out[h], 32, i, ((imm >> (h * 4 + i)) & 1) ? el(b[h], 32, i) : el(a[h], 32, i));
       return finish_dest();
     }
     case 0x04: case 0x05: {      // vpermilps / vpermilpd by immediate (from the r/m operand)
-      if (!read_y(m, wide ? 32 : 16, b)) return Step::Fault;
+      if (!read_y(m, wide ? 32 : 16, b)) [[unlikely]] return Step::Fault;
       for (uint32_t h = 0; h < halves; ++h) {
         if (op == 0x04) for (uint32_t i = 0; i < 4; ++i) put_el(&out[h], 32, i, el(b[h], 32, (imm >> (2 * i)) & 3));
         else for (uint32_t i = 0; i < 2; ++i) put_el(&out[h], 64, i, el(b[h], 64, (imm >> (h * 2 + i)) & 1));
@@ -735,7 +735,7 @@ X86_64Cpu::Step X86_64Cpu::vex_map3(GuestMemory& m, uint8_t op, bool wide_w, uin
       return finish_dest();
     }
     case 0x06: case 0x46: {      // vperm2f128, vperm2i128
-      if (!read_y(m, 32, b)) return Step::Fault;
+      if (!read_y(m, 32, b)) [[unlikely]] return Step::Fault;
       const Xmm pool[4] = {a[0], a[1], b[0], b[1]};
       for (uint32_t h = 0; h < 2; ++h) {
         const uint32_t sel = (imm >> (4 * h)) & 15;
@@ -747,7 +747,7 @@ X86_64Cpu::Step X86_64Cpu::vex_map3(GuestMemory& m, uint8_t op, bool wide_w, uin
       const bool scalar = op >= 0x0A, dbl = (op & 1);
       const Format f = dbl ? Format::F64 : Format::F32;
       const uint32_t w = dbl ? 64 : 32;
-      if (!read_y(m, scalar ? 8 : (wide ? 32 : 16), b)) return Step::Fault;
+      if (!read_y(m, scalar ? 8 : (wide ? 32 : 16), b)) [[unlikely]] return Step::Fault;
       Rounding mode = (imm & 4) ? env.mode : static_cast<Rounding>(imm & 3);
       Env e2;
       e2.mode = env.mode;
@@ -768,24 +768,24 @@ X86_64Cpu::Step X86_64Cpu::vex_map3(GuestMemory& m, uint8_t op, bool wide_w, uin
       return Step::Ok;
     }
     case 0x0C: case 0x0D: {      // vblendps, vblendpd
-      if (!read_y(m, wide ? 32 : 16, b)) return Step::Fault;
+      if (!read_y(m, wide ? 32 : 16, b)) [[unlikely]] return Step::Fault;
       const uint32_t w = op == 0x0C ? 32 : 64, n = 128 / w;
       for (uint32_t h = 0; h < halves; ++h) for (uint32_t i = 0; i < n; ++i) put_el(&out[h], w, i, ((imm >> (h * n + i)) & 1) ? el(b[h], w, i) : el(a[h], w, i));
       return finish_dest();
     }
     case 0x0E: {      // vpblendw
-      if (!read_y(m, wide ? 32 : 16, b)) return Step::Fault;
+      if (!read_y(m, wide ? 32 : 16, b)) [[unlikely]] return Step::Fault;
       for (uint32_t h = 0; h < halves; ++h) for (uint32_t i = 0; i < 8; ++i) put_el(&out[h], 16, i, ((imm >> i) & 1) ? el(b[h], 16, i) : el(a[h], 16, i));
       return finish_dest();
     }
     case 0x0F: {      // vpalignr
-      if (!read_y(m, wide ? 32 : 16, b)) return Step::Fault;
+      if (!read_y(m, wide ? 32 : 16, b)) [[unlikely]] return Step::Fault;
       for (uint32_t h = 0; h < halves; ++h) out[h] = alignr(a[h], b[h], imm);
       return finish_dest();
     }
     case 0x18: case 0x38: {      // vinsertf128, vinserti128
       Xmm src[2];
-      if (!read_y(m, 16, src)) return Step::Fault;
+      if (!read_y(m, 16, src)) [[unlikely]] return Step::Fault;
       out[0] = (imm & 1) ? a[0] : src[0];
       out[1] = (imm & 1) ? src[0] : a[1];
       return finish_dest();
@@ -797,7 +797,7 @@ X86_64Cpu::Step X86_64Cpu::vex_map3(GuestMemory& m, uint8_t op, bool wide_w, uin
         s_.ymm_high[d_.rm & 15] = Xmm();
       } else {
         const uint64_t addr = memory_address();
-        if (!store(m, addr, 8, piece.lo) || !store(m, addr + 8, 8, piece.hi)) return Step::Fault;
+        if (!store(m, addr, 8, piece.lo) || !store(m, addr + 8, 8, piece.hi)) [[unlikely]] return Step::Fault;
       }
       s_.rip += d_.position;
       return Step::Ok;
@@ -819,7 +819,7 @@ X86_64Cpu::Step X86_64Cpu::vex_map3(GuestMemory& m, uint8_t op, bool wide_w, uin
         s_.ymm_high[d_.rm & 15] = Xmm();
       } else {
         const uint64_t addr = memory_address();
-        if (!store(m, addr, 8, half_values.lo) || (wide && !store(m, addr + 8, 8, half_values.hi))) return Step::Fault;
+        if (!store(m, addr, 8, half_values.lo) || (wide && !store(m, addr + 8, 8, half_values.hi))) [[unlikely]] return Step::Fault;
       }
       s_.rip += d_.position;
       return Step::Ok;
@@ -829,14 +829,14 @@ X86_64Cpu::Step X86_64Cpu::vex_map3(GuestMemory& m, uint8_t op, bool wide_w, uin
       const uint32_t bytes = op == 0x14 ? 1 : op == 0x15 ? 2 : (op == 0x16 && wide_w) ? 8 : 4;
       const uint64_t v = lane_get(x.lo, x.hi, bytes * 8, imm & (16 / bytes - 1));
       if (d_.mod == 3) set_reg(d_.rm, bytes == 8 ? 8 : 4, v);
-      else if (!store(m, memory_address(), bytes, v)) return Step::Fault;
+      else if (!store(m, memory_address(), bytes, v)) [[unlikely]] return Step::Fault;
       s_.rip += d_.position;
       return Step::Ok;
     }
     case 0x20: case 0x22: {      // vpinsrb, vpinsrd/q
       const uint32_t bytes = op == 0x20 ? 1 : wide_w ? 8 : 4;
       uint64_t v;
-      if (!read_rm(m, bytes == 8 ? 8 : (bytes == 1 ? 1 : 4), &v)) return Step::Fault;
+      if (!read_rm(m, bytes == 8 ? 8 : (bytes == 1 ? 1 : 4), &v)) [[unlikely]] return Step::Fault;
       out[0] = a[0];
       put_el(&out[0], bytes * 8, imm & (16 / bytes - 1), v);
       s_.xmm[reg] = out[0]; s_.ymm_high[reg] = Xmm();
@@ -847,7 +847,7 @@ X86_64Cpu::Step X86_64Cpu::vex_map3(GuestMemory& m, uint8_t op, bool wide_w, uin
       Xmm src[2];
       uint32_t from = (imm >> 6) & 3;
       if (d_.mod == 3) { src[0] = s_.xmm[d_.rm]; }
-      else { uint64_t v; if (!load(m, memory_address(), 4, &v)) return Step::Fault; src[0] = Xmm(); src[0].lo = v; from = 0; }
+      else { uint64_t v; if (!load(m, memory_address(), 4, &v)) [[unlikely]] return Step::Fault; src[0] = Xmm(); src[0].lo = v; from = 0; }
       out[0] = a[0];
       put_el(&out[0], 32, (imm >> 4) & 3, el(src[0], 32, from));
       for (uint32_t i = 0; i < 4; ++i) if ((imm >> i) & 1) put_el(&out[0], 32, i, 0);
@@ -856,8 +856,8 @@ X86_64Cpu::Step X86_64Cpu::vex_map3(GuestMemory& m, uint8_t op, bool wide_w, uin
       return Step::Ok;
     }
     case 0x40: case 0x41: {      // dpps, dppd: products selected by imm8[7:4], summed, and copied to the elements selected by imm8[3:0] (the others become zero)
-      if (op == 0x41 && wide) return fail(6);
-      if (!read_y(m, wide ? 32 : 16, b)) return Step::Fault;
+      if (op == 0x41 && wide) [[unlikely]] return fail(6);
+      if (!read_y(m, wide ? 32 : 16, b)) [[unlikely]] return Step::Fault;
       const bool is_double = op == 0x41;
       const Format f = is_double ? Format::F64 : Format::F32;
       const uint32_t w = is_double ? 64 : 32, n = 128 / w;
@@ -888,13 +888,13 @@ X86_64Cpu::Step X86_64Cpu::vex_map3(GuestMemory& m, uint8_t op, bool wide_w, uin
       return finish_dest();
     }
     case 0x42: {      // mpsadbw
-      if (!read_y(m, wide ? 32 : 16, b)) return Step::Fault;
+      if (!read_y(m, wide ? 32 : 16, b)) [[unlikely]] return Step::Fault;
       for (uint32_t h = 0; h < halves; ++h) out[h] = mpsadbw(a[h], b[h], imm >> (3 * h));
       return finish_dest();
     }
     case 0x60: case 0x61: case 0x62: case 0x63: {      // pcmpestrm, pcmpestri, pcmpistrm, pcmpistri
-      if (wide) return fail(6);
-      if (!read_y(m, 16, b)) return Step::Fault;
+      if (wide) [[unlikely]] return fail(6);
+      if (!read_y(m, 16, b)) [[unlikely]] return Step::Fault;
       const Xmm first = s_.xmm[reg];
       const uint32_t w = (imm & 1) ? 16 : 8, n = 128 / w;
       uint32_t la, lb;
@@ -932,7 +932,7 @@ X86_64Cpu::Step X86_64Cpu::vex_map3(GuestMemory& m, uint8_t op, bool wide_w, uin
       return Step::Ok;
     }
     case 0x4A: case 0x4B: case 0x4C: {      // vblendvps, vblendvpd, vpblendvb: the selector is the register in imm8[7:4]
-      if (!read_y(m, wide ? 32 : 16, b)) return Step::Fault;
+      if (!read_y(m, wide ? 32 : 16, b)) [[unlikely]] return Step::Fault;
       const uint32_t sel = imm >> 4;
       const Xmm mask[2] = {s_.xmm[sel], s_.ymm_high[sel]};
       const uint32_t w = op == 0x4A ? 32 : op == 0x4B ? 64 : 8;
@@ -950,14 +950,14 @@ X86_64Cpu::Step X86_64Cpu::vex_map3(GuestMemory& m, uint8_t op, bool wide_w, uin
 
 X86_64Cpu::Step X86_64Cpu::legacy_sse_map(GuestMemory& m, uint32_t map, uint8_t op) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
-  if (!d_.operand16) return fail(6);
-  if (d_.position >= d_.available) return bad_decode();
+  if (!d_.operand16) [[unlikely]] return fail(6);
+  if (d_.position >= d_.available) [[unlikely]] return bad_decode();
   const uint32_t modrm = d_.bytes[d_.position];
   const uint32_t reg = ((modrm >> 3) & 7) | (d_.rex_r ? 8 : 0);
   if (map == 2 && (op == 0x10 || op == 0x14 || op == 0x15)) {      // pblendvb, blendvps, blendvpd: the selector is xmm0
-    if (!decode_modrm() || !finish_decode()) return bad_decode();
+    if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
     Xmm src;
-    if (!read_xmm_rm(m, &src)) return Step::Fault;
+    if (!read_xmm_rm(m, &src)) [[unlikely]] return Step::Fault;
     const Xmm mask = s_.xmm[0], dst = s_.xmm[reg];
     Xmm out;
     const uint32_t w = op == 0x10 ? 8 : op == 0x14 ? 32 : 64;
@@ -969,7 +969,7 @@ X86_64Cpu::Step X86_64Cpu::legacy_sse_map(GuestMemory& m, uint32_t map, uint8_t 
   bool allowed;
   if (map == 2) allowed = op <= 0x0B || (op >= 0x1C && op <= 0x1E) || op == 0x17 || (op >= 0x20 && op <= 0x25) || (op >= 0x28 && op <= 0x2B) || (op >= 0x30 && op <= 0x35) || (op >= 0x37 && op <= 0x41) || (op >= 0xDB && op <= 0xDF) || op == 0xCF;
   else allowed = (op >= 0x08 && op <= 0x0F) || (op >= 0x14 && op <= 0x17) || (op >= 0x20 && op <= 0x22) || (op >= 0x40 && op <= 0x42) || (op >= 0x60 && op <= 0x63) || op == 0x44 || op == 0xDF || op == 0xCE || op == 0xCF;
-  if (!allowed) return fail(6);
+  if (!allowed) [[unlikely]] return fail(6);
   YmmHigh saved_high[16];
   for (uint32_t i = 0; i < 16; ++i) saved_high[i] = s_.ymm_high[i];
   const Step r = map == 2 ? vex_map2(m, op, d_.rex_w, reg) : vex_map3(m, op, d_.rex_w, reg);
@@ -980,10 +980,10 @@ X86_64Cpu::Step X86_64Cpu::legacy_sse_map(GuestMemory& m, uint32_t map, uint8_t 
 // crc32 (F2 0F 38 F0 / F1): CRC-32C of the source folded into the low 32 bits of the destination
 X86_64Cpu::Step X86_64Cpu::crc32_instruction(GuestMemory& m, uint8_t op) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
-  if (!decode_modrm() || !finish_decode()) return bad_decode();
+  if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
   const uint32_t bytes = op == 0xF0 ? 1 : d_.rex_w ? 8 : d_.operand16 ? 2 : 4;
   uint64_t v;
-  if (!read_rm(m, bytes, &v)) return Step::Fault;
+  if (!read_rm(m, bytes, &v)) [[unlikely]] return Step::Fault;
   const uint32_t crc = crc32c_step(static_cast<uint32_t>(s_.r[d_.reg]), v, bytes);
   set_reg(d_.reg, d_.rex_w ? 8 : 4, crc);
   s_.rip += d_.position;
@@ -994,8 +994,8 @@ X86_64Cpu::Step X86_64Cpu::crc32_instruction(GuestMemory& m, uint8_t op) {
 
 X86_64Cpu::Step X86_64Cpu::vex_fma(GuestMemory& m, uint8_t op, bool wide_w, uint32_t vvvv) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
-  if (!d_.operand16) return fail(6);
-  if (!decode_modrm() || !finish_decode()) return bad_decode();
+  if (!d_.operand16) [[unlikely]] return fail(6);
+  if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
   const uint32_t order = op >> 4;      // 9: 132, A: 213, B: 231
   const uint32_t low = op & 15;
   const bool scalar = low == 9 || low == 0xB || low == 0xD || low == 0xF;
@@ -1003,7 +1003,7 @@ X86_64Cpu::Step X86_64Cpu::vex_fma(GuestMemory& m, uint8_t op, bool wide_w, uint
   const Format f = wide_w ? Format::F64 : Format::F32;
   const uint32_t w = wide_w ? 64 : 32;
   Xmm c[2];
-  if (!read_y(m, scalar ? w / 8 : (wide ? 32 : 16), c)) return Step::Fault;
+  if (!read_y(m, scalar ? w / 8 : (wide ? 32 : 16), c)) [[unlikely]] return Step::Fault;
   const Xmm da[2] = {s_.xmm[d_.reg], s_.ymm_high[d_.reg]}, vb[2] = {s_.xmm[vvvv], s_.ymm_high[vvvv]};
   Xmm out[2] = {da[0], da[1]};
   Env env;
@@ -1053,10 +1053,10 @@ X86_64Cpu::Step X86_64Cpu::vex_fma(GuestMemory& m, uint8_t op, bool wide_w, uint
 
 X86_64Cpu::Step X86_64Cpu::vex_gather(GuestMemory& m, uint8_t op, bool wide_w, uint32_t vvvv) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
-  if (!d_.operand16) return fail(6);
+  if (!d_.operand16) [[unlikely]] return fail(6);
   // the memory operand has a vector index (VSIB)
   const uint8_t modrm = next_u8();
-  if ((modrm >> 6) == 3 || (modrm & 7) != 4) return fail(6);
+  if ((modrm >> 6) == 3 || (modrm & 7) != 4) [[unlikely]] return fail(6);
   const uint32_t mod = modrm >> 6;
   const uint32_t reg = ((modrm >> 3) & 7) | (d_.rex_r ? 8 : 0);
   const uint8_t sib = next_u8();
@@ -1065,7 +1065,7 @@ X86_64Cpu::Step X86_64Cpu::vex_gather(GuestMemory& m, uint8_t op, bool wide_w, u
   int64_t disp = 0;
   if (mod == 1) disp = sx(next_u8(), 8);
   else if (mod == 2 || no_base) disp = sx(next_imm(4, false), 32);
-  if (d_.truncated) return bad_decode();
+  if (d_.truncated) [[unlikely]] return bad_decode();
   const uint64_t base = (no_base ? 0 : s_.r[base_reg]) + static_cast<uint64_t>(disp);
   const bool wide = vex_.wide;
   const uint32_t elem_bits = wide_w ? 64 : 32, index_bits = (op == 0x90 || op == 0x92) ? 32 : 64;
@@ -1081,7 +1081,7 @@ X86_64Cpu::Step X86_64Cpu::vex_gather(GuestMemory& m, uint8_t op, bool wide_w, u
     take[i] = (lane_get(mk.lo, mk.hi, elem_bits, (eb % 128) / elem_bits) >> (elem_bits - 1)) & 1;
     if (!take[i]) continue;
     const uint64_t addr = base + (static_cast<uint64_t>(sx(index_value, index_bits)) << scale);
-    if (!load(m, addr, elem_bits / 8, &gathered[i])) return Step::Fault;
+    if (!load(m, addr, elem_bits / 8, &gathered[i])) [[unlikely]] return Step::Fault;
   }
   for (uint32_t i = 0; i < n; ++i) {
     const uint32_t eb = i * elem_bits;
@@ -1102,14 +1102,14 @@ X86_64Cpu::Step X86_64Cpu::vex_gather(GuestMemory& m, uint8_t op, bool wide_w, u
 X86_64Cpu::Step X86_64Cpu::vex_bmi(GuestMemory& m, int map, uint8_t op, bool wide_w, uint32_t vvvv) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
   const uint32_t pp = d_.operand16 ? 1 : d_.rep ? 2 : d_.repne ? 3 : 0;
-  if (!decode_modrm()) return bad_decode();
+  if (!decode_modrm()) [[unlikely]] return bad_decode();
   uint32_t imm = 0;
   if (map == 3) imm = static_cast<uint32_t>(next_imm(1, false));
-  if (!finish_decode()) return bad_decode();
+  if (!finish_decode()) [[unlikely]] return bad_decode();
   const uint32_t size = wide_w ? 8 : 4, bits = size * 8;
   const uint64_t mask = size == 8 ? ~uint64_t{0} : 0xFFFFFFFFu;
   uint64_t src = 0;
-  if (!read_rm(m, size, &src)) return Step::Fault;
+  if (!read_rm(m, size, &src)) [[unlikely]] return Step::Fault;
   const uint64_t v = s_.r[vvvv] & mask;
   auto flags_zs = [&](uint64_t r, bool carry) {
     uint8_t low = static_cast<uint8_t>(r);
@@ -1118,16 +1118,16 @@ X86_64Cpu::Step X86_64Cpu::vex_bmi(GuestMemory& m, int map, uint8_t op, bool wid
   };
   auto done = [&](uint32_t dest, uint64_t r) { set_reg(dest, size, r); s_.rip += d_.position; return Step::Ok; };
   if (map == 3) {      // rorx
-    if (op != 0xF0 || pp != 3) return fail(6);
+    if (op != 0xF0 || pp != 3) [[unlikely]] return fail(6);
     const uint32_t n = imm & (bits - 1);
     return done(d_.reg, n ? ((src >> n) | (src << (bits - n))) & mask : src);
   }
   switch (op) {
     case 0xF2:      // andn
-      if (pp != 0) return fail(6);
+      if (pp != 0) [[unlikely]] return fail(6);
       { const uint64_t r = ~v & src & mask; flags_zs(r, false); return done(d_.reg, r); }
     case 0xF3: {      // blsr, blsmsk, blsi
-      if (pp != 0) return fail(6);
+      if (pp != 0) [[unlikely]] return fail(6);
       const uint32_t kind = d_.reg & 7;
       uint64_t r;
       bool carry;
@@ -1155,7 +1155,7 @@ X86_64Cpu::Step X86_64Cpu::vex_bmi(GuestMemory& m, int map, uint8_t op, bool wid
       return fail(6);
     }
     case 0xF6: {      // mulx: reg = high half, vvvv = low half of rdx * src
-      if (pp != 3) return fail(6);
+      if (pp != 3) [[unlikely]] return fail(6);
       const uint64_t rdx = s_.r[2] & mask;
       uint64_t hi, lo;
       if (size == 8) multiply_unsigned(rdx, src, &hi, &lo);
@@ -1236,13 +1236,13 @@ X86_64Cpu::Step X86_64Cpu::xsave_family(GuestMemory& m, uint32_t kind) {
       }
     }
     if (features & 0x20) for (uint32_t k = 0; k < 8; ++k) put64(at[1] + 8 * k, s_.k[k]);
-    if (!m.write(address, ConstByteView(image, bytes))) return fail(14, address, 2);
+    if (!m.write(address, ConstByteView(image, bytes))) [[unlikely]] return fail(14, address, 2);
     if (in_use & 0x20000)
-      if (!m.write(address + at[4], ConstByteView(tiles_.config, sizeof(tiles_.config)))) return fail(14, address + at[4], 2);
+      if (!m.write(address + at[4], ConstByteView(tiles_.config, sizeof(tiles_.config)))) [[unlikely]] return fail(14, address + at[4], 2);
     if (in_use & 0x80000) {
       uint8_t apx[128];
       for (uint32_t i = 0; i < 16; ++i) for (uint32_t b = 0; b < 8; ++b) apx[8 * i + b] = static_cast<uint8_t>(s_.r[16 + i] >> (8 * b));
-      if (!m.write(address + at[6], ConstByteView(apx, sizeof(apx)))) return fail(14, address + at[6], 2);
+      if (!m.write(address + at[6], ConstByteView(apx, sizeof(apx)))) [[unlikely]] return fail(14, address + at[6], 2);
     }
     if (in_use & kLwpBit) {      // (a layout of this emulator's own)
       uint8_t area[128] = {};
@@ -1250,21 +1250,21 @@ X86_64Cpu::Step X86_64Cpu::xsave_family(GuestMemory& m, uint32_t kind) {
       put(0, lwp_.cb, 8); put(8, lwp_.buffer_base, 8); put(16, lwp_.missed, 8); put(24, lwp_.buffer_size, 4); put(28, lwp_.flags, 4); put(32, lwp_.threshold, 4);
       put(36, lwp_.random_bits, 4); put(40, lwp_.head, 4); put(44, lwp_.filters, 4); put(48, lwp_.base_ip, 8); put(56, lwp_.limit_ip, 8);
       for (uint32_t id = 1; id <= 6; ++id) { put(64 + 8 * (id - 1), static_cast<uint32_t>(lwp_.counter[id]), 4); put(68 + 8 * (id - 1), static_cast<uint32_t>(lwp_.interval[id]), 4); }
-      if (!m.write(address + at[7], ConstByteView(area, sizeof(area)))) return fail(14, address + at[7], 2);
+      if (!m.write(address + at[7], ConstByteView(area, sizeof(area)))) [[unlikely]] return fail(14, address + at[7], 2);
     }
     if (in_use & 0x40000)
       for (uint32_t t = 0; t < 8; ++t)
-        if (!m.write(address + at[5] + 1024 * t, ConstByteView(tiles_.data[t], 1024))) return fail(14, address + at[5] + 1024 * t, 2);
+        if (!m.write(address + at[5] + 1024 * t, ConstByteView(tiles_.data[t], 1024))) [[unlikely]] return fail(14, address + at[5] + 1024 * t, 2);
     return Step::Ok;
   }
   // xrstor: components not marked present in the header are put in their initial state
-  if (!m.read(address, ByteView(image, 576))) return fail(14, address, 0);
+  if (!m.read(address, ByteView(image, 576))) [[unlikely]] return fail(14, address, 0);
   const uint64_t bv = get64(512), comp = get64(520);
   const bool compacted = (comp >> 63) & 1;
   uint32_t at[8];
   offsets(compacted, compacted ? comp : features, at);
   const uint64_t bytes = compacted ? legacy_end : (features & 0xE0) ? 2688 : (features & 4) ? 832 : 576;
-  if (bytes > 576 && !m.read(address + 576, ByteView(image + 576, bytes - 576))) return fail(14, address + 576, 0);
+  if (bytes > 576 && !m.read(address + 576, ByteView(image + 576, bytes - 576))) [[unlikely]] return fail(14, address + 576, 0);
   if (features & 1) {
     if (!(bv & 1)) { ByteView(image, 32).fill(0); image[0] = 0x7F; image[1] = 0x03; ByteView(image + 32, 128).fill(0); }
     if (!(bv & 2)) { ByteView(image + 160, 256).fill(0); }
@@ -1274,15 +1274,15 @@ X86_64Cpu::Step X86_64Cpu::xsave_family(GuestMemory& m, uint32_t kind) {
     uint8_t tile_config[64] = {};
     const bool new_config = features & 0x20000;
     if (new_config && (bv & 0x20000)) {
-      if (!m.read(address + at[4], ByteView(tile_config, sizeof(tile_config)))) return fail(14, address + at[4], 0);
-      if (!tile_config_valid(ConstByteView(tile_config, sizeof(tile_config)))) return fail(13);
+      if (!m.read(address + at[4], ByteView(tile_config, sizeof(tile_config)))) [[unlikely]] return fail(14, address + at[4], 0);
+      if (!tile_config_valid(ConstByteView(tile_config, sizeof(tile_config)))) [[unlikely]] return fail(13);
     }
-    if ((features & 0x40000) && (bv & 0x40000) && !(new_config ? tile_config[0] != 0 : tiles_configured())) return fail(13);      // tile data needs a configuration
+    if ((features & 0x40000) && (bv & 0x40000) && !(new_config ? tile_config[0] != 0 : tiles_configured())) [[unlikely]] return fail(13);      // tile data needs a configuration
     if (new_config) tile_config_load(ConstByteView(tile_config, sizeof(tile_config)));
     if (features & 0x40000) {
       if ((bv & 0x40000) && tiles_configured()) {
         for (uint32_t t = 0; t < 8; ++t)
-          if (!m.read(address + at[5] + 1024 * t, ByteView(tiles_.data[t], 1024))) return fail(14, address + at[5] + 1024 * t, 0);
+          if (!m.read(address + at[5] + 1024 * t, ByteView(tiles_.data[t], 1024))) [[unlikely]] return fail(14, address + at[5] + 1024 * t, 0);
       } else {
         for (auto& tile : tiles_.data) ByteView(tile, sizeof(tile)).fill(0);
       }
@@ -1292,13 +1292,13 @@ X86_64Cpu::Step X86_64Cpu::xsave_family(GuestMemory& m, uint32_t kind) {
     Lwp restored;
     if (bv & kLwpBit) {
       uint8_t area[128];
-      if (!m.read(address + at[7], ByteView(area, sizeof(area)))) return fail(14, address + at[7], 0);
+      if (!m.read(address + at[7], ByteView(area, sizeof(area)))) [[unlikely]] return fail(14, address + at[7], 0);
       auto get = [&](uint32_t at_byte, uint32_t n) { uint64_t v = 0; for (uint32_t b = 0; b < n; ++b) v |= uint64_t{area[at_byte + b]} << (8 * b); return v; };
       restored.cb = get(0, 8); restored.buffer_base = get(8, 8); restored.missed = get(16, 8); restored.buffer_size = static_cast<uint32_t>(get(24, 4)); restored.flags = static_cast<uint32_t>(get(28, 4));
       restored.threshold = static_cast<uint32_t>(get(32, 4)); restored.random_bits = static_cast<uint32_t>(get(36, 4)); restored.head = static_cast<uint32_t>(get(40, 4));
       restored.filters = static_cast<uint32_t>(get(44, 4)); restored.base_ip = get(48, 8); restored.limit_ip = get(56, 8);
       for (uint32_t id = 1; id <= 6; ++id) { restored.counter[id] = static_cast<int32_t>(get(64 + 8 * (id - 1), 4)); restored.interval[id] = static_cast<int32_t>(get(68 + 8 * (id - 1), 4)); }
-      if (restored.cb != 0 && (restored.buffer_size % 32 != 0 || restored.buffer_size < 32 * 32 || restored.head >= restored.buffer_size || (restored.flags & ~0xE000007Eu))) return fail(13);
+      if (restored.cb != 0 && (restored.buffer_size % 32 != 0 || restored.buffer_size < 32 * 32 || restored.head >= restored.buffer_size || (restored.flags & ~0xE000007Eu))) [[unlikely]] return fail(13);
       if (restored.cb == 0) restored = Lwp();
     }
     lwp_ = restored;
@@ -1309,7 +1309,7 @@ X86_64Cpu::Step X86_64Cpu::xsave_family(GuestMemory& m, uint32_t kind) {
     for (uint32_t i = 0; i < 16; ++i) s_.r[16 + i] = 0;
     if (bv & 0x80000) {
       uint8_t apx[128];
-      if (!m.read(address + at[6], ByteView(apx, sizeof(apx)))) return fail(14, address + at[6], 0);
+      if (!m.read(address + at[6], ByteView(apx, sizeof(apx)))) [[unlikely]] return fail(14, address + at[6], 0);
       for (uint32_t i = 0; i < 16; ++i) { uint64_t v = 0; for (uint32_t b = 0; b < 8; ++b) v |= uint64_t{apx[8 * i + b]} << (8 * b); s_.r[16 + i] = v; }
     }
   }

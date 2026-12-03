@@ -322,7 +322,7 @@ bool CookieJar::store(StringView set_cookie, const WebUrl& url, uint64_t now_ms,
     cookie.order = next_order_++;
   }
   cookie.accessed = now_ms;
-  if (!cookies_.push_back(util::move(cookie))) return false;
+  if (!cookies_.push_back(util::move(cookie))) [[unlikely]] return false;
   bump();
   enforce_limits(host);
   return true;
@@ -382,7 +382,7 @@ bool CookieJar::restore(Cookie&& cookie) {
   kernel::ScopedMutex lock(mutex_);
   if (cookies_.count() >= kMaxCookies) return false;
   if (cookie.order >= next_order_) next_order_ = cookie.order + 1;
-  if (!cookies_.push_back(util::move(cookie))) return false;
+  if (!cookies_.push_back(util::move(cookie))) [[unlikely]] return false;
   bump();
   return true;
 }

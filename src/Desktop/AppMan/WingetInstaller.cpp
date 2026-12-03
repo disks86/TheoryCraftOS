@@ -46,7 +46,7 @@ bool equals_folded(StringView a, StringView b) { return compare_folded(a, b) == 
 bool append_hex(String* out, ConstByteView bytes) {
   static constexpr char kHex[] = "0123456789abcdef";
   for (const uint8_t byte : bytes)
-    if (!out->push_back(kHex[byte >> 4]) || !out->push_back(kHex[byte & 15])) return false;
+    if (!out->push_back(kHex[byte >> 4]) || !out->push_back(kHex[byte & 15])) [[unlikely]] return false;
   return true;
 }
 
@@ -91,7 +91,7 @@ bool safe_name(StringView text, String* out) {
   if (text.size() > 100) text = text.first(100);
   for (const char c : text) {
     const bool bad = static_cast<uint8_t>(c) < 0x20 || c == 0x7F || c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|';
-    if (!out->push_back(bad ? '_' : c)) return false;
+    if (!out->push_back(bad ? '_' : c)) [[unlikely]] return false;
   }
   while (!out->empty() && ((*out)[out->size() - 1] == '.' || (*out)[out->size() - 1] == ' ')) out->truncate(out->size() - 1);
   if (out->view().starts_with('.')) out->clear();
@@ -117,7 +117,7 @@ bool windows_path(StringView system_path, String* out) {
   const StringView root(filesystem::layout::kWindows);
   if (!system_path.starts_with(root) || !out->assign("C:")) return false;
   for (const char c : system_path.substr(root.size()))
-    if (!out->push_back(c == '/' ? '\\' : c)) return false;
+    if (!out->push_back(c == '/' ? '\\' : c)) [[unlikely]] return false;
   return true;
 }
 
@@ -320,8 +320,8 @@ bool WingetInstaller::safe_member_path(StringView raw, String* out) {
     if (part.equals(".") || part.equals("..") || part.size() > 255 || part.ends_with('.') || part.ends_with(' ')) return false;
     for (const char c : part)
       if (static_cast<uint8_t>(c) < 0x20 || c == 0x7F || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') return false;
-    if (!out->empty() && !out->push_back('/')) return false;
-    if (!out->append(part)) return false;
+    if (!out->empty() && !out->push_back('/')) [[unlikely]] return false;
+    if (!out->append(part)) [[unlikely]] return false;
   }
   return !out->empty();
 }
@@ -370,36 +370,36 @@ bool WingetInstaller::parse_manifest(allocators::IAllocator& allocator, StringVi
   manifest->installers.clear();
   YamlNode root(allocator);
   if (!parse_yaml(allocator, yaml, &root) || root.kind != YamlNode::Kind::Map) return false;
-  if (!manifest->id.assign(root.text("PackageIdentifier")) || !manifest->name.assign(root.text("PackageName")) || !manifest->version.assign(root.text("PackageVersion")))
+  if (!manifest->id.assign(root.text("PackageIdentifier")) || !manifest->name.assign(root.text("PackageName")) || !manifest->version.assign(root.text("PackageVersion"))) [[unlikely]]
     return false;
   manifest->command.clear();
   const YamlNode* commands = root.find("Commands");
   if (commands && commands->kind == YamlNode::Kind::Sequence && commands->children.count() > 0 && commands->children.view()[0]->kind == YamlNode::Kind::Scalar &&
-      !manifest->command.assign(commands->children.view()[0]->value.view()))
+      !manifest->command.assign(commands->children.view()[0]->value.view())) [[unlikely]]
     return false;
   const YamlNode* installers = root.find("Installers");
   if (manifest->id.empty() || !installers || installers->kind != YamlNode::Kind::Sequence) return false;
   for (const UniquePointer<YamlNode>& item : installers->children.view()) {
     if (item->kind != YamlNode::Kind::Map) continue;
     UniquePointer<WingetInstallerEntry> entry = UniquePointer<WingetInstallerEntry>::make(allocator, allocator);
-    if (!entry) return false;
+    if (!entry) [[unlikely]] return false;
     // What an installer does not say for itself, the manifest says for all of them.
     auto own_or_shared = [&](StringView key) { return item->find(key) ? item->text(key) : root.text(key); };
     if (!entry->architecture.assign(item->text("Architecture")) || !entry->type.assign(own_or_shared("InstallerType")) ||
         !entry->nested_type.assign(own_or_shared("NestedInstallerType")) || !entry->url.assign(item->text("InstallerUrl")) ||
-        !entry->sha256.assign(item->text("InstallerSha256")))
+        !entry->sha256.assign(item->text("InstallerSha256"))) [[unlikely]]
       return false;
     const YamlNode* switches = item->find("InstallerSwitches");
     if (!switches) switches = root.find("InstallerSwitches");
     if (switches && switches->kind == YamlNode::Kind::Map) {
       const StringView silent = !switches->text("Silent").empty() ? switches->text("Silent") : switches->text("SilentWithProgress");
-      if (!entry->silent.assign(silent) || !entry->custom.assign(switches->text("Custom"))) return false;
+      if (!entry->silent.assign(silent) || !entry->custom.assign(switches->text("Custom"))) [[unlikely]] return false;
     }
     const YamlNode* apps = item->find("AppsAndFeaturesEntries");
     if (!apps) apps = root.find("AppsAndFeaturesEntries");
     const YamlNode* app = apps && apps->kind == YamlNode::Kind::Sequence && apps->children.count() > 0 ? apps->children.view()[0].get() : nullptr;
     const StringView product_code = !own_or_shared("ProductCode").empty() ? own_or_shared("ProductCode") : app ? app->text("ProductCode") : StringView();
-    if (!entry->product_code.assign(product_code) || (app && !entry->display_name.assign(app->text("DisplayName")))) return false;
+    if (!entry->product_code.assign(product_code) || (app && !entry->display_name.assign(app->text("DisplayName")))) [[unlikely]] return false;
     const YamlNode* codes = item->find("InstallerSuccessCodes");
     if (!codes) codes = root.find("InstallerSuccessCodes");
     if (codes && codes->kind == YamlNode::Kind::Sequence) {
@@ -407,7 +407,7 @@ bool WingetInstaller::parse_manifest(allocators::IAllocator& allocator, StringVi
         uint64_t value = 0;
         bool number = code->kind == YamlNode::Kind::Scalar && !code->value.empty() && code->value.size() <= 10;
         for (const char c : code->value.view()) number = number && c >= '0' && c <= '9', value = value * 10 + static_cast<uint64_t>(c - '0');
-        if (number && value <= 0xFFFFFFFFull && entry->success_codes.count() < 64 && !entry->success_codes.push_back(static_cast<uint32_t>(value))) return false;
+        if (number && value <= 0xFFFFFFFFull && entry->success_codes.count() < 64 && !entry->success_codes.push_back(static_cast<uint32_t>(value))) [[unlikely]] return false;
       }
     }
     const YamlNode* nested = item->find("NestedInstallerFiles");
@@ -416,11 +416,11 @@ bool WingetInstaller::parse_manifest(allocators::IAllocator& allocator, StringVi
       for (const UniquePointer<YamlNode>& file : nested->children.view()) {
         if (file->kind != YamlNode::Kind::Map || entry->nested.count() >= kMaxShortcuts) continue;
         UniquePointer<WingetNestedFile> one = UniquePointer<WingetNestedFile>::make(allocator, allocator);
-        if (!one || !one->path.assign(file->text("RelativeFilePath")) || !one->alias.assign(file->text("PortableCommandAlias")) || !entry->nested.push_back(util::move(one)))
+        if (!one || !one->path.assign(file->text("RelativeFilePath")) || !one->alias.assign(file->text("PortableCommandAlias")) || !entry->nested.push_back(util::move(one))) [[unlikely]]
           return false;
       }
     }
-    if (!manifest->installers.push_back(util::move(entry))) return false;
+    if (!manifest->installers.push_back(util::move(entry))) [[unlikely]] return false;
   }
   return true;
 }
@@ -471,7 +471,7 @@ bool WingetInstaller::split_command_line(allocators::IAllocator& allocator, Stri
     if (text.starts_with('"')) {
       const uint64_t close = text.find('"', 1);
       if (close == StringView::npos) return false;
-      if (!program->assign(text.substr(1, close - 1))) return false;
+      if (!program->assign(text.substr(1, close - 1))) [[unlikely]] return false;
       text = text.substr(close + 1);
     } else {
       // Up to the first ".exe" that ends a word, else the first word.
@@ -479,7 +479,7 @@ bool WingetInstaller::split_command_line(allocators::IAllocator& allocator, Stri
       for (uint64_t i = 0; i + 4 <= text.size() && end == StringView::npos; ++i)
         if (equals_folded(text.substr(i, 4), ".exe") && (i + 4 == text.size() || text[i + 4] == ' ' || text[i + 4] == '\t')) end = i + 4;
       if (end == StringView::npos) end = text.find(' ') == StringView::npos ? text.size() : text.find(' ');
-      if (!program->assign(text.first(end))) return false;
+      if (!program->assign(text.first(end))) [[unlikely]] return false;
       text = text.substr(end);
     }
     if (program->empty()) return false;
@@ -490,7 +490,7 @@ bool WingetInstaller::split_command_line(allocators::IAllocator& allocator, Stri
   for (uint64_t i = 0; i <= text.size(); ++i) {
     const char c = i < text.size() ? text[i] : ' ';
     if (i < text.size() && c == '\\' && i + 1 < text.size() && text[i + 1] == '"') {
-      if (!word.push_back('"')) return false;
+      if (!word.push_back('"')) [[unlikely]] return false;
       in_word = true;
       ++i;
     } else if (i < text.size() && c == '"') {
@@ -504,7 +504,7 @@ bool WingetInstaller::split_command_line(allocators::IAllocator& allocator, Stri
       word.clear();
       in_word = false;
     } else {
-      if (!word.push_back(c)) return false;
+      if (!word.push_back(c)) [[unlikely]] return false;
       in_word = true;
     }
   }
@@ -611,9 +611,9 @@ bool WingetInstaller::list_installed(List<WingetInstalled>* apps) const {
     const StringView id = folder.first(folder.size() - kFolderSuffix.size());
     WingetInstalled app(allocator_);
     if (!read_record(id, &app, nullptr)) continue;
-    if (!app.id.assign(id)) return false;      // (the folder is the identifier, whatever the record says)
-    if (app.name.empty() && !app.name.assign(id)) return false;
-    if (!apps->push_back(util::move(app))) return false;
+    if (!app.id.assign(id)) [[unlikely]] return false;      // (the folder is the identifier, whatever the record says)
+    if (app.name.empty() && !app.name.assign(id)) [[unlikely]] return false;
+    if (!apps->push_back(util::move(app))) [[unlikely]] return false;
   }
   // The ones a setup program installed.
   UniquePointer<filesystem::IDirectory> records;
@@ -628,9 +628,9 @@ bool WingetInstaller::list_installed(List<WingetInstalled>* apps) const {
       bool listed = false;
       for (const WingetInstalled& other : static_cast<const List<WingetInstalled>*>(apps)->view()) listed |= equals_folded(other.id.view(), id);
       if (listed) continue;
-      if (!app.id.assign(id)) return false;
-      if (app.name.empty() && !app.name.assign(id)) return false;
-      if (!apps->push_back(util::move(app))) return false;
+      if (!app.id.assign(id)) [[unlikely]] return false;
+      if (app.name.empty() && !app.name.assign(id)) [[unlikely]] return false;
+      if (!apps->push_back(util::move(app))) [[unlikely]] return false;
     }
   }
   ArrayView<WingetInstalled> list = apps->view();
@@ -645,11 +645,11 @@ bool WingetInstaller::list_installed(List<WingetInstalled>* apps) const {
 
 Result WingetInstaller::resolve(const WingetPackage& package, WingetManifest* manifest, String* detail) {
   detail->clear();
-  if (!valid_package_id(package.id.view())) return Result::InvalidName;
+  if (!valid_package_id(package.id.view())) [[unlikely]] return Result::InvalidName;
   // 1. The version list, which must be the one the index names.
   String address(allocator_), packed(allocator_), list(allocator_);
   if (!address.assign(kWingetCache) || !address.append("packages/") || !append_escaped(&address, package.id.view(), false) || !address.push_back('/') ||
-      !append_hex(&address, ConstByteView(package.hash).first(4)) || !address.append("/versionData.mszyml"))
+      !append_hex(&address, ConstByteView(package.hash).first(4)) || !address.append("/versionData.mszyml")) [[unlikely]]
     return Result::OutOfMemory;
   if (!network_.fetch(address.view(), kMaxVersionDataBytes, &packed) || packed.empty()) {
     detail->assign(address.view());
@@ -668,7 +668,7 @@ Result WingetInstaller::resolve(const WingetPackage& package, WingetManifest* ma
   }
   // 2. The manifest, which must be the one the version list names.
   String yaml(allocator_);
-  if (!address.assign(kWingetCache) || !append_escaped(&address, path.view(), true)) return Result::OutOfMemory;
+  if (!address.assign(kWingetCache) || !append_escaped(&address, path.view(), true)) [[unlikely]] return Result::OutOfMemory;
   if (!network_.fetch(address.view(), kMaxManifestBytes, &yaml) || yaml.empty()) {
     detail->assign(address.view());
     return Result::NoManifest;
@@ -681,8 +681,8 @@ Result WingetInstaller::resolve(const WingetPackage& package, WingetManifest* ma
     detail->assign("its manifest could not be read");
     return Result::NoManifest;
   }
-  if (manifest->version.empty() && !manifest->version.assign(version.view())) return Result::OutOfMemory;
-  if (manifest->name.empty() && !manifest->name.assign(package.name.view())) return Result::OutOfMemory;
+  if (manifest->version.empty() && !manifest->version.assign(version.view())) [[unlikely]] return Result::OutOfMemory;
+  if (manifest->name.empty() && !manifest->name.assign(package.name.view())) [[unlikely]] return Result::OutOfMemory;
   return Result::Ok;
 }
 
@@ -698,7 +698,7 @@ Result WingetInstaller::install(const WingetPackage& package, Progress* progress
   const uint32_t can_run = setup_ ? uint32_t{kSetup} : 0u;
   const uint32_t kinds = was_native ? uint32_t{kNative} : was_setup ? can_run : kNative | can_run;
   const WingetInstallerEntry* entry = choose_installer(manifest, kinds, detail);
-  if (!entry) return Result::NotSupported;
+  if (!entry) [[unlikely]] return Result::NotSupported;
   if (is_native(*entry)) return place(manifest, *entry, was_native, ignore_checksum, progress, detail);
   return is_msi(*entry) ? place_msi(manifest, *entry, ignore_checksum, progress, detail) : place_setup(manifest, *entry, ignore_checksum, progress, detail);
 }
@@ -742,9 +742,9 @@ Result WingetInstaller::place(const WingetManifest& manifest, const WingetInstal
   const StringView id = manifest.id.view();
   const bool archive = equals_folded(entry.type.view(), "zip");
   String folder(allocator_), part(allocator_);
-  if (!folder_of(id, &folder)) return Result::InvalidName;
-  if (!join(&part, folder.view(), "/download.part")) return Result::OutOfMemory;
-  if (!make_folders(files_, folder.view())) {
+  if (!folder_of(id, &folder)) [[unlikely]] return Result::InvalidName;
+  if (!join(&part, folder.view(), "/download.part")) [[unlikely]] return Result::OutOfMemory;
+  if (!make_folders(files_, folder.view())) [[unlikely]] {
     detail->assign(folder.view());
     return Result::FileError;
   }
@@ -815,18 +815,18 @@ Result WingetInstaller::place(const WingetManifest& manifest, const WingetInstal
     (void)remove_tree(files_, allocator_, folder.view());
     return result;
   };
-  if (!clear_folder(folder.view(), "download.part")) {
+  if (!clear_folder(folder.view(), "download.part")) [[unlikely]] {
     detail->assign(folder.view());
     return fail(Result::FileError);
   }
   if (archive) {
     const Result unpacked = unpack(part.view(), folder.view(), detail);
     (void)files_.remove(part.view());
-    if (unpacked != Result::Ok) return fail(unpacked);
+    if (unpacked != Result::Ok) [[unlikely]] return fail(unpacked);
   } else {
     String program(allocator_);
-    if (!join(&program, folder.view(), "/", programs.view()[0]->path.view())) return fail(Result::OutOfMemory);
-    if (files_.rename(part.view(), program.view()) != Status::Ok) {
+    if (!join(&program, folder.view(), "/", programs.view()[0]->path.view())) [[unlikely]] return fail(Result::OutOfMemory);
+    if (files_.rename(part.view(), program.view()) != Status::Ok) [[unlikely]] {
       detail->assign(program.view());
       return fail(Result::FileError);
     }
@@ -835,43 +835,43 @@ Result WingetInstaller::place(const WingetManifest& manifest, const WingetInstal
   // The shortcuts (of the programs that are Windows programs), and the record.
   String record(allocator_);
   if (!join(&record, "PackageIdentifier: ", id, "\nPackageName: ", manifest.name.view()) || !record.append("\nPackageVersion: ") || !record.append(manifest.version.view()) ||
-      !record.append("\nInstallerUrl: ") || !record.append(entry.url.view()) || !record.push_back('\n'))
+      !record.append("\nInstallerUrl: ") || !record.append(entry.url.view()) || !record.push_back('\n')) [[unlikely]]
     return fail(Result::OutOfMemory);
-  if (!make_folders(files_, filesystem::layout::kWindowsStartMenuPrograms)) {
+  if (!make_folders(files_, filesystem::layout::kWindowsStartMenuPrograms)) [[unlikely]] {
     detail->assign(filesystem::layout::kWindowsStartMenuPrograms);
     return fail(Result::FileError);
   }
   for (const UniquePointer<Program>& program : programs.view()) {
     String path(allocator_), target(allocator_), directory(allocator_), link(allocator_), name(allocator_);
-    if (!join(&path, folder.view(), "/", program->path.view())) return fail(Result::OutOfMemory);
+    if (!join(&path, folder.view(), "/", program->path.view())) [[unlikely]] return fail(Result::OutOfMemory);
     if (!is_for_this_processor(path.view())) {
-      if (programs.count() == 1) {
+      if (programs.count() == 1) [[unlikely]] {
         detail->assign("the program its manifest names is not in the archive, or is not a Windows program for this computer's processor");
         return fail(Result::NotAnAppImage);
       }
       continue;
     }
-    if (program->label.empty() && !program->label.assign(stem_of(leaf_of(program->path.view())))) return fail(Result::OutOfMemory);
+    if (program->label.empty() && !program->label.assign(stem_of(leaf_of(program->path.view())))) [[unlikely]] return fail(Result::OutOfMemory);
     // A shortcut of that name that is someone else's stays theirs: this one says whose it is.
-    if (!join(&name, program->label.view(), ".lnk") || !join(&link, filesystem::layout::kWindowsStartMenuPrograms, "/", name.view())) return fail(Result::OutOfMemory);
+    if (!join(&name, program->label.view(), ".lnk") || !join(&link, filesystem::layout::kWindowsStartMenuPrograms, "/", name.view())) [[unlikely]] return fail(Result::OutOfMemory);
     bool taken = exists(files_, link.view());
     for (const String& mine : shortcuts.view()) taken |= equals_folded(mine.view(), name.view());
     if (taken) {
       String owner(allocator_);
-      if (!safe_name(id, &owner) || !join(&name, program->label.view(), " (", owner.view(), ").lnk") || !join(&link, filesystem::layout::kWindowsStartMenuPrograms, "/", name.view()))
+      if (!safe_name(id, &owner) || !join(&name, program->label.view(), " (", owner.view(), ").lnk") || !join(&link, filesystem::layout::kWindowsStartMenuPrograms, "/", name.view())) [[unlikely]]
         return fail(Result::OutOfMemory);
     }
     ByteBuffer bytes(allocator_);
     if (!windows_path(path.view(), &target) || !windows_path(parent_of(path.view()), &directory) || !write_shell_link(target.view(), directory.view(), &bytes) ||
-        !write_bytes(files_, link.view(), bytes.view())) {
+        !write_bytes(files_, link.view(), bytes.view())) [[unlikely]] {
       detail->assign(link.view());
       return fail(Result::FileError);
     }
-    if (!record.append("Shortcut: ") || !record.append(name.view()) || !record.push_back('\n') || !shortcuts.push_back(util::move(name))) return fail(Result::OutOfMemory);
+    if (!record.append("Shortcut: ") || !record.append(name.view()) || !record.push_back('\n') || !shortcuts.push_back(util::move(name))) [[unlikely]] return fail(Result::OutOfMemory);
   }
   String record_path(allocator_);
-  if (!join(&record_path, folder.view(), "/", kRecordName)) return fail(Result::OutOfMemory);
-  if (!write_text_file(files_, record_path.view(), record.view())) {
+  if (!join(&record_path, folder.view(), "/", kRecordName)) [[unlikely]] return fail(Result::OutOfMemory);
+  if (!write_text_file(files_, record_path.view(), record.view())) [[unlikely]] {
     detail->assign(record_path.view());
     return fail(Result::FileError);
   }
@@ -881,7 +881,7 @@ Result WingetInstaller::place(const WingetManifest& manifest, const WingetInstal
 // Every file of the archive at `archive`, into `folder`.
 Result WingetInstaller::unpack(StringView archive, StringView folder, String* detail) {
   UniquePointer<filesystem::IFile> file;
-  if (files_.open_file(archive, filesystem::OpenMode::Read, &file) != Status::Ok) {
+  if (files_.open_file(archive, filesystem::OpenMode::Read, &file) != Status::Ok) [[unlikely]] {
     detail->assign(archive);
     return Result::FileError;
   }
@@ -898,9 +898,9 @@ Result WingetInstaller::unpack(StringView archive, StringView folder, String* de
       detail->assign("the archive holds a file with a name that is not safe to unpack");
       return Result::NotAnAppImage;
     }
-    if (!join(&path, folder, "/", relative.view())) return Result::OutOfMemory;
+    if (!join(&path, folder, "/", relative.view())) [[unlikely]] return Result::OutOfMemory;
     if (entry.directory()) {
-      if (!make_folders(files_, path.view())) {
+      if (!make_folders(files_, path.view())) [[unlikely]] {
         detail->assign(path.view());
         return Result::FileError;
       }
@@ -916,7 +916,7 @@ Result WingetInstaller::unpack(StringView archive, StringView folder, String* de
       (void)(detail->assign("the archive is damaged, or there is not enough memory to unpack it: ") && detail->append(relative.view()));
       return Result::NotAnAppImage;
     }
-    if (!make_folders(files_, parent_of(path.view())) || !write_bytes(files_, path.view(), bytes.view())) {
+    if (!make_folders(files_, parent_of(path.view())) || !write_bytes(files_, path.view(), bytes.view())) [[unlikely]] {
       detail->assign(path.view());
       return Result::FileError;
     }
@@ -926,7 +926,7 @@ Result WingetInstaller::unpack(StringView archive, StringView folder, String* de
 
 Result WingetInstaller::remove(StringView id, String* detail) {
   detail->clear();
-  if (!valid_package_id(id)) return Result::InvalidName;
+  if (!valid_package_id(id)) [[unlikely]] return Result::InvalidName;
   WingetInstalled app(allocator_);
   List<String> shortcuts(allocator_);
   String folder(allocator_);
@@ -934,9 +934,9 @@ Result WingetInstaller::remove(StringView id, String* detail) {
     SetupRecord record(allocator_);
     return read_setup_record(id, &app, &record) ? remove_setup(id, record, detail) : Result::NotInstalled;
   }
-  if (!folder_of(id, &folder)) return Result::OutOfMemory;
+  if (!folder_of(id, &folder)) [[unlikely]] return Result::OutOfMemory;
   remove_shortcuts(shortcuts);
-  if (!remove_tree(files_, allocator_, folder.view())) {
+  if (!remove_tree(files_, allocator_, folder.view())) [[unlikely]] {
     detail->assign(folder.view());
     return Result::FileError;
   }
@@ -981,25 +981,25 @@ bool WingetInstaller::log_tail(StringView path, String* out) const {
   }
   for (const char c : rest) {
     const char shown = c == '\n' ? '|' : (c >= 0x20 && c < 0x7F) ? c : c == '\r' ? '\0' : ' ';
-    if (shown != '\0' && !out->push_back(shown)) return false;
+    if (shown != '\0' && !out->push_back(shown)) [[unlikely]] return false;
   }
   return true;
 }
 
 // A package that comes as a setup program: downloaded, checked, run, and what it registered remembered.
 Result WingetInstaller::place_setup(const WingetManifest& manifest, const WingetInstallerEntry& entry, bool ignore_checksum, Progress* progress, String* detail) {
-  if (!setup_) return Result::NotSupported;
+  if (!setup_) [[unlikely]] return Result::NotSupported;
   const StringView id = manifest.id.view();
   String folder(allocator_), version(allocator_), name(allocator_), program(allocator_), record_path(allocator_);
-  if (!setup_record_path(id, &record_path)) return Result::InvalidName;
-  if (!safe_name(manifest.version.view(), &version)) return Result::OutOfMemory;
+  if (!setup_record_path(id, &record_path)) [[unlikely]] return Result::InvalidName;
+  if (!safe_name(manifest.version.view(), &version)) [[unlikely]] return Result::OutOfMemory;
   StringView leaf = entry.url.view();
   const uint64_t query = leaf.find('?');
   if (query != StringView::npos) leaf = leaf.first(query);
-  if (!safe_name(leaf_of(leaf), &name) || (name.empty() && !name.assign("setup"))) return Result::OutOfMemory;
-  if ((name.size() < 4 || !equals_folded(name.view().substr(name.size() - 4), ".exe")) && !name.append(".exe")) return Result::OutOfMemory;
-  if (!join(&folder, filesystem::layout::kWindowsWingetTemp, "/", id, ".") || !folder.append(version.view()) || !join(&program, folder.view(), "/", name.view())) return Result::OutOfMemory;
-  if (!make_folders(files_, folder.view())) {
+  if (!safe_name(leaf_of(leaf), &name) || (name.empty() && !name.assign("setup"))) [[unlikely]] return Result::OutOfMemory;
+  if ((name.size() < 4 || !equals_folded(name.view().substr(name.size() - 4), ".exe")) && !name.append(".exe")) [[unlikely]] return Result::OutOfMemory;
+  if (!join(&folder, filesystem::layout::kWindowsWingetTemp, "/", id, ".") || !folder.append(version.view()) || !join(&program, folder.view(), "/", name.view())) [[unlikely]] return Result::OutOfMemory;
+  if (!make_folders(files_, folder.view())) [[unlikely]] {
     detail->assign(folder.view());
     return Result::FileError;
   }
@@ -1113,18 +1113,18 @@ Result WingetInstaller::place_setup(const WingetManifest& manifest, const Winget
 // A package that is a Windows Installer package: downloaded, checked, and installed by this system from its description. The package is kept (as
 // Windows keeps it) because removing the product is running the same package the other way.
 Result WingetInstaller::place_msi(const WingetManifest& manifest, const WingetInstallerEntry& entry, bool ignore_checksum, Progress* progress, String* detail) {
-  if (!setup_) return Result::NotSupported;
+  if (!setup_) [[unlikely]] return Result::NotSupported;
   const StringView id = manifest.id.view();
   String folder(allocator_), version(allocator_), name(allocator_), package(allocator_), record_path(allocator_);
-  if (!setup_record_path(id, &record_path)) return Result::InvalidName;
-  if (!safe_name(manifest.version.view(), &version)) return Result::OutOfMemory;
+  if (!setup_record_path(id, &record_path)) [[unlikely]] return Result::InvalidName;
+  if (!safe_name(manifest.version.view(), &version)) [[unlikely]] return Result::OutOfMemory;
   StringView leaf = entry.url.view();
   const uint64_t query = leaf.find('?');
   if (query != StringView::npos) leaf = leaf.first(query);
-  if (!safe_name(leaf_of(leaf), &name) || (name.empty() && !name.assign("package"))) return Result::OutOfMemory;
-  if ((name.size() < 4 || !equals_folded(name.view().substr(name.size() - 4), ".msi")) && !name.append(".msi")) return Result::OutOfMemory;
-  if (!join(&folder, filesystem::layout::kWindowsWingetTemp, "/", id, ".") || !folder.append(version.view()) || !join(&package, folder.view(), "/", name.view())) return Result::OutOfMemory;
-  if (!make_folders(files_, folder.view())) {
+  if (!safe_name(leaf_of(leaf), &name) || (name.empty() && !name.assign("package"))) [[unlikely]] return Result::OutOfMemory;
+  if ((name.size() < 4 || !equals_folded(name.view().substr(name.size() - 4), ".msi")) && !name.append(".msi")) [[unlikely]] return Result::OutOfMemory;
+  if (!join(&folder, filesystem::layout::kWindowsWingetTemp, "/", id, ".") || !folder.append(version.view()) || !join(&package, folder.view(), "/", name.view())) [[unlikely]] return Result::OutOfMemory;
+  if (!make_folders(files_, folder.view())) [[unlikely]] {
     detail->assign(folder.view());
     return Result::FileError;
   }
@@ -1160,11 +1160,11 @@ Result WingetInstaller::place_msi(const WingetManifest& manifest, const WingetIn
   const bool* cancel = progress ? &progress->cancel : nullptr;
   MsiHost host(allocator_, files_, *setup_, cancel);
   String code(allocator_), windows_package(allocator_), notes(allocator_);
-  if (!windows_path(package.view(), &windows_package)) return (Result::OutOfMemory);
+  if (!windows_path(package.view(), &windows_package)) [[unlikely]] return (Result::OutOfMemory);
   // (in a function of its own: the package's file is closed again before anything is done with the file itself)
   auto run_package = [&]() -> Result {
     UniquePointer<filesystem::IFile> file;
-    if (files_.open_file(package.view(), filesystem::OpenMode::Read, &file) != Status::Ok) {
+    if (files_.open_file(package.view(), filesystem::OpenMode::Read, &file) != Status::Ok) [[unlikely]] {
       detail->assign(package.view());
       return (Result::FileError);
     }
@@ -1176,7 +1176,7 @@ Result WingetInstaller::place_msi(const WingetManifest& manifest, const WingetIn
     }
     const msi::Table* own = database.table("Property");
     const uint32_t code_row = own ? own->find("Property", "ProductCode") : msi::kNoColumn;
-    if (code_row != msi::kNoColumn && !code.assign(own->text(code_row, "Value"))) return (Result::OutOfMemory);
+    if (code_row != msi::kNoColumn && !code.assign(own->text(code_row, "Value"))) [[unlikely]] return (Result::OutOfMemory);
 
     // An older version that is another product goes first (its package says how), as "being upgraded": what it keeps for the new one stays.
     WingetInstalled old(allocator_);
@@ -1211,7 +1211,7 @@ Result WingetInstaller::place_msi(const WingetManifest& manifest, const WingetIn
       return (result_of(outcome));
     }
     for (const String& note : installer.notes())
-      if (!notes.append("Note: ") || !notes.append(note.view()) || !notes.push_back('\n')) return (Result::OutOfMemory);
+      if (!notes.append("Note: ") || !notes.append(note.view()) || !notes.push_back('\n')) [[unlikely]] return (Result::OutOfMemory);
     return Result::Ok;
   };
   const Result ran = run_package();
@@ -1243,18 +1243,18 @@ Result WingetInstaller::place_msi(const WingetManifest& manifest, const WingetIn
 
 // Runs the kept package at `package` the other way: the product it installed is removed. `upgrading`: the product code of the version that replaces it.
 Result WingetInstaller::run_msi_removal(StringView package, StringView upgrading, String* detail) {
-  if (!setup_) {
+  if (!setup_) [[unlikely]] {
     detail->assign("its package cannot be run here");
     return Result::NotSupported;
   }
   UniquePointer<filesystem::IFile> file;
-  if (files_.open_file(package, filesystem::OpenMode::Read, &file) != Status::Ok) {
+  if (files_.open_file(package, filesystem::OpenMode::Read, &file) != Status::Ok) [[unlikely]] {
     detail->assign(package);
     return Result::FileError;
   }
   FileZipSource source(*file);
   msi::Database database(allocator_, source);
-  if (!database.open()) {
+  if (!database.open()) [[unlikely]] {
     detail->assign("the package that was kept to remove it with cannot be read");
     return Result::SetupFailed;
   }
@@ -1262,7 +1262,7 @@ Result WingetInstaller::run_msi_removal(StringView package, StringView upgrading
   msi::Installer installer(allocator_, files_, host, database);
   msi::Options options;
   String windows_package(allocator_);
-  if (!windows_path(package, &windows_package)) return Result::OutOfMemory;
+  if (!windows_path(package, &windows_package)) [[unlikely]] return Result::OutOfMemory;
   options.remove = true;
   options.package_path = windows_package.view();
   options.upgrading_product = upgrading;
@@ -1272,7 +1272,7 @@ Result WingetInstaller::run_msi_removal(StringView package, StringView upgrading
 // Runs the uninstaller the setup program registered, then forgets the package.
 Result WingetInstaller::remove_setup(StringView id, const SetupRecord& record, String* detail) {
   String record_path(allocator_), windows_program(allocator_), program(allocator_);
-  if (!setup_record_path(id, &record_path)) return Result::InvalidName;
+  if (!setup_record_path(id, &record_path)) [[unlikely]] return Result::InvalidName;
   if (equals_folded(record.type.view(), "msi") && !record.package.empty()) {
     // A Windows Installer package: the kept package removes the product. (One that is gone was removed some other way: the product is forgotten.)
     if (exists(files_, record.package.view())) {
@@ -1280,7 +1280,7 @@ Result WingetInstaller::remove_setup(StringView id, const SetupRecord& record, S
       if (removed != Result::Ok) return removed;
       (void)files_.remove(record.package.view());
     }
-    if (files_.remove(record_path.view()) != Status::Ok) {
+    if (files_.remove(record_path.view()) != Status::Ok) [[unlikely]] {
       detail->assign(record_path.view());
       return Result::FileError;
     }
@@ -1290,7 +1290,7 @@ Result WingetInstaller::remove_setup(StringView id, const SetupRecord& record, S
     detail->assign("remove it with its own means, then choose Remove again");
     // (asked a second time, the package is forgotten: there is nothing else this program can do)
     String marker(allocator_);
-    if (!join(&marker, record_path.view(), ".asked")) return Result::OutOfMemory;
+    if (!join(&marker, record_path.view(), ".asked")) [[unlikely]] return Result::OutOfMemory;
     if (exists(files_, marker.view())) {
       detail->clear();
       (void)files_.remove(marker.view());
@@ -1299,41 +1299,41 @@ Result WingetInstaller::remove_setup(StringView id, const SetupRecord& record, S
     (void)write_text_file(files_, marker.view(), "asked\n");
     return Result::NoUninstaller;
   }
-  if (!setup_) {
+  if (!setup_) [[unlikely]] {
     detail->assign("its uninstaller cannot be run here");
     return Result::NotSupported;
   }
   List<String> words(allocator_), more(allocator_);
   if (!split_command_line(allocator_, record.uninstall.view(), &windows_program, &words) ||
-      !split_command_line(allocator_, record.quiet ? StringView() : silent_uninstall_switches(record.type.view()), nullptr, &more))
+      !split_command_line(allocator_, record.quiet ? StringView() : silent_uninstall_switches(record.type.view()), nullptr, &more)) [[unlikely]]
     return Result::OutOfMemory;
-  if (!windows_path_to_system(windows_program.view(), &program)) {
+  if (!windows_path_to_system(windows_program.view(), &program)) [[unlikely]] {
     (void)(detail->assign("its uninstaller is not a program on this computer's disk: ") && detail->append(windows_program.view()));
     return Result::SetupFailed;
   }
   if (!exists(files_, program.view())) {      // (it was uninstalled some other way: nothing is left to do but forget it)
     return files_.remove(record_path.view()) == Status::Ok ? Result::Ok : Result::FileError;
   }
-  if (!setup_program_runs(program.view(), record.type.view())) {
+  if (!setup_program_runs(program.view(), record.type.view())) [[unlikely]] {
     detail->assign("its uninstaller is a 32-bit program of a kind that cannot be run here yet (or one for another processor)");
     return Result::NotSupported;
   }
   List<StringView> arguments(allocator_);
   for (const String& word : static_cast<const List<String>&>(words).view())
-    if (!arguments.push_back(word.view())) return Result::OutOfMemory;
+    if (!arguments.push_back(word.view())) [[unlikely]] return Result::OutOfMemory;
   for (const String& word : static_cast<const List<String>&>(more).view())
-    if (!arguments.push_back(word.view())) return Result::OutOfMemory;
+    if (!arguments.push_back(word.view())) [[unlikely]] return Result::OutOfMemory;
   uint32_t code = 0;
   String message(allocator_);
-  if (!setup_->run(program.view(), static_cast<const List<StringView>&>(arguments).view(), nullptr, &code, &message)) {
+  if (!setup_->run(program.view(), static_cast<const List<StringView>&>(arguments).view(), nullptr, &code, &message)) [[unlikely]] {
     (void)(detail->assign("the uninstaller: ") && detail->append(message.view()));
     return Result::SetupFailed;
   }
-  if (code != 0) {
+  if (code != 0) [[unlikely]] {
     (void)(detail->assign("the uninstaller ended with code ") && detail->append_uint(code));
     return Result::SetupFailed;
   }
-  if (files_.remove(record_path.view()) != Status::Ok) {
+  if (files_.remove(record_path.view()) != Status::Ok) [[unlikely]] {
     detail->assign(record_path.view());
     return Result::FileError;
   }

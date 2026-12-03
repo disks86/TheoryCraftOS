@@ -201,7 +201,7 @@ bool UsbPrinter::submit(ConstByteView job, const char*) {
   kernel::ScopedMutex guard(mutex_);
   if (!started_ || !present() || count_ >= kQueueDepth || job.empty()) return false;
   UniquePointer<Job> entry = UniquePointer<Job>::make(allocator_, allocator_);
-  if (!entry || !entry->data.append(job)) return false;
+  if (!entry || !entry->data.append(job)) [[unlikely]] return false;
   queue_[(head_ + count_) % kQueueDepth] = util::move(entry);
   ++count_;
   return true;
@@ -316,7 +316,7 @@ bool UsbPrinter::read_status_locked(UsbPrinterStatus* status) {
 bool UsbPrinter::request_report() {
   kernel::ScopedMutex guard(mutex_);
   UsbPrinterStatus st;
-  if (!read_status_locked(&st)) return false;
+  if (!read_status_locked(&st)) [[unlikely]] return false;
   report_ = PrinterReport();
   if (st.paper_empty) report_.errors = static_cast<uint16_t>(report_.errors | kErrorNoPaper);
   if (!st.selected) report_.errors = static_cast<uint16_t>(report_.errors | kErrorOffline);

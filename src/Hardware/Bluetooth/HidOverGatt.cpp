@@ -252,7 +252,7 @@ bool HidOverGatt::attach_pad(IBluetoothRemote& remote, Record& record, ConstByte
   const int service = db.find_service(Uuid::from16(kHidService));
   SharedPointer<GattPadLink> link = SharedPointer<GattPadLink>::make(allocator_);
   SharedPointer<HidPadChannel> channel = SharedPointer<HidPadChannel>::make(allocator_);
-  if (!link || !channel) return false;
+  if (!link || !channel) [[unlikely]] return false;
   int route_characteristic[kMaxReports] = {};
   uint32_t routes = 0;
   for (uint32_t c = 0; c < db.characteristic_count; ++c) {
@@ -278,7 +278,7 @@ bool HidOverGatt::attach_pad(IBluetoothRemote& remote, Record& record, ConstByte
   if (routes == 0) return false;
   channel->attach(link.get());
   UniquePointer<IGameController> pad = make_bluetooth_gamepad(allocator_, channel, identity, descriptor);
-  if (!pad) {
+  if (!pad) [[unlikely]] {
     channel->detach();
     return false;
   }
@@ -355,7 +355,7 @@ bool HidOverGatt::attach_reports(IBluetoothRemote& remote, Record& record) {
   uint32_t length = 0;
   if (remote.read(map_index, ByteView(descriptor), &length) != AttStatus::Ok || length == 0) return false;
   UniquePointer<hid::ReportMap> map = UniquePointer<hid::ReportMap>::make(allocator_);
-  if (!map || !hid::parse_report_map(ConstByteView(descriptor, length), map.get())) return false;
+  if (!map || !hid::parse_report_map(ConstByteView(descriptor, length), map.get())) [[unlikely]] return false;
   if (attach_pad(remote, record, ConstByteView(descriptor, length), *map)) return true;
   if (record.channel) return false;      // (a pad that could not be served is not a keyboard either)
 

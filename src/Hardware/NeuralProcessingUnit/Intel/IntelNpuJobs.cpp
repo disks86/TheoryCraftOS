@@ -33,7 +33,7 @@ bool IntelNpuCommandQueue::init(ByteView memory, uint64_t vpu_addr, uint32_t fla
   entry_count_ = 0;
   if (memory.size() < kHeaderSize + 2 * kEntrySize || (vpu_addr & 63) != 0) return false;
   const uint64_t entries = (memory.size() - kHeaderSize) / kEntrySize;
-  if (entries > UINT32_MAX) return false;
+  if (entries > UINT32_MAX) [[unlikely]] return false;
   memory_ = memory;
   vpu_addr_ = vpu_addr;
   snoop_ = snoop;
@@ -82,7 +82,7 @@ uint32_t IntelNpuCommandQueue::pending() {
 IntelNpuCommandQueue::PushResult IntelNpuCommandQueue::push(const IntelNpuJob& job) {
   if (!ready()) return PushResult::NotReady;
   const uint32_t head = read_head();
-  if (head >= entry_count_) return PushResult::Corrupt;  // the NPU is the only writer of head: a value outside the queue means it is not behaving
+  if (head >= entry_count_) [[unlikely]] return PushResult::Corrupt;  // the NPU is the only writer of head: a value outside the queue means it is not behaving
   const uint32_t next = (tail_ + 1) % entry_count_;
   if (next == head) return PushResult::Full;
 
@@ -144,7 +144,7 @@ IntelNpuIpcStatus IntelNpuQueueManager::call(IntelNpuJsmMessage request) {
 
 IntelNpuQueueStatus IntelNpuQueueManager::register_queue(IntelNpuRegisteredQueue& q, const IntelNpuCommandQueue& jobq, uint32_t process_id) {
   if (q.doorbell != 0) return IntelNpuQueueStatus::Ok;  // already registered
-  if (!jobq.ready() || q.ssid < kFirstUserSsid) return IntelNpuQueueStatus::Invalid;
+  if (!jobq.ready() || q.ssid < kFirstUserSsid) [[unlikely]] return IntelNpuQueueStatus::Invalid;
   if (q.hardware_scheduler) {
     q.last_ipc_status = call(IntelNpuJsm::hws_create_cmdq(q.ssid, q.ssid, q.cmdq_id, process_id, IntelNpuJsm::kEngineCompute, jobq.vpu_address(),
                                                           static_cast<uint32_t>(jobq.size())));
@@ -192,8 +192,8 @@ bool IntelNpuJobTracker::begin(uint32_t ssid, uint32_t cmdq_id, uint32_t* job_id
     const uint32_t slot = (start + tried) % kSlotsPerContext;
     const uint32_t id = base | slot;
     if (jobs_.contains(id)) continue;
-    if (!jobs_.put(id, Tracked{ssid, cmdq_id, false, 0, IntelNpuJobOutcome::Unknown})) return false;
-    if (!cursors_.put(ssid, (slot + 1) % kSlotsPerContext)) { jobs_.remove(id); return false; }
+    if (!jobs_.put(id, Tracked{ssid, cmdq_id, false, 0, IntelNpuJobOutcome::Unknown})) [[unlikely]] return false;
+    if (!cursors_.put(ssid, (slot + 1) % kSlotsPerContext)) [[unlikely]] { jobs_.remove(id); return false; }
     *job_id = id;
     return true;
   }

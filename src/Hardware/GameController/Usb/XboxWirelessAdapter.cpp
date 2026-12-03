@@ -176,9 +176,9 @@ bool XboxWirelessAdapter::write_fce32(uint32_t offset, uint32_t value) {
 bool XboxWirelessAdapter::bulk_out(uint8_t endpoint, ConstByteView packet) {
   // The host controller wants a writable buffer: the packet is copied into the scratch buffer unless it is already there.
   ByteView buffer = scratch_.writable_view();
-  if (packet.size() > buffer.size()) return false;
+  if (packet.size() > buffer.size()) [[unlikely]] return false;
   ByteView data = buffer.first(packet.size());
-  if (packet.data() != data.data() && !data.copy_from(packet)) return false;
+  if (packet.data() != data.data() && !data.copy_from(packet)) [[unlikely]] return false;
   uint32_t transferred = 0;
   return host_.bulk_transfer(port_, endpoint, data, &transferred) && transferred == packet.size();
 }
@@ -216,14 +216,14 @@ bool XboxWirelessAdapter::write_beacon() {
   uint8_t body[64], frame[128], block[160], burst[192];
   const uint32_t body_length = encode_beacon_body(channel_, pairing_, ByteView(body));
   const uint32_t frame_length = encode_management(kSubtypeBeacon, kBroadcast, address_, beacon_sequence_++, ConstByteView(body).first(body_length), ByteView(frame));
-  if (!body_length || !frame_length) return false;
+  if (!body_length || !frame_length) [[unlikely]] return false;
   // The beacon memory holds the TXWI and the frame, the frame padded to a whole word.
   const uint32_t block_length = mt::kTxwiBytes + round_up4(frame_length);
   if (block_length > sizeof(block)) return false;
   ByteView all(block);
   all.first(block_length).fill(0);
   if (encode_txwi(0xFF, frame_length, false, all.first(mt::kTxwiBytes)) != mt::kTxwiBytes) return false;
-  if (!all.subview(mt::kTxwiBytes, frame_length).copy_from(ConstByteView(frame).first(frame_length))) return false;
+  if (!all.subview(mt::kTxwiBytes, frame_length).copy_from(ConstByteView(frame).first(frame_length))) [[unlikely]] return false;
   const uint32_t n = encode_burst_write(mt::kBeaconBase, ConstByteView(block).first(block_length), ByteView(burst));
   return n && mcu_command(mt::kCmdBurstWrite, ConstByteView(burst).first(n));
 }
@@ -231,7 +231,7 @@ bool XboxWirelessAdapter::write_beacon() {
 XboxWirelessStatus XboxWirelessAdapter::find_endpoints() {
   uint8_t config[512];
   uint16_t length = 0;
-  if (!host_.configuration_descriptor(port_, ByteView(config), &length)) return XboxWirelessStatus::UsbError;
+  if (!host_.configuration_descriptor(port_, ByteView(config), &length)) [[unlikely]] return XboxWirelessStatus::UsbError;
   UsbDescriptorWalker walker(ConstByteView(config).at_most(length));
   ConstByteView d;
   UsbConfigurationInfo info;
@@ -281,17 +281,17 @@ XboxWirelessStatus XboxWirelessAdapter::find_endpoints() {
 XboxWirelessStatus XboxWirelessAdapter::load_firmware(ConstByteView file) {
   Mt76UsbFirmware firmware;
   const char* error = nullptr;
-  if (!firmware.parse(file, &error)) return XboxWirelessStatus::FirmwareInvalid;
+  if (!firmware.parse(file, &error)) [[unlikely]] return XboxWirelessStatus::FirmwareInvalid;
   uint32_t com = 0;
-  if (!read32(mt::kMcuComReg0, &com)) return XboxWirelessStatus::UsbError;
+  if (!read32(mt::kMcuComReg0, &com)) [[unlikely]] return XboxWirelessStatus::UsbError;
   if (com & 1) {                                          // (left running by an earlier start: reset it)
-    if (!host_.control_out(port_, mt::kTypeVendorOut, mt::kVendDevMode, mt::kDevModeReset, 0)) return XboxWirelessStatus::UsbError;
+    if (!host_.control_out(port_, mt::kTypeVendorOut, mt::kVendDevMode, mt::kDevModeReset, 0)) [[unlikely]] return XboxWirelessStatus::UsbError;
     if (kernel::running()) kernel::sleep_us(10000);
   }
   if (!write_cfg32(mt::kUsbU3DmaCfg, mt::kUsbDmaCfgValue) || !write32(mt::kFcePseCtrl, 0x01) || !write32(mt::kTxCpuFromFceBasePtr, mt::kFceBasePtrValue) ||
-      !write32(mt::kTxCpuFromFceMaxCount, 0x01) || !write32(mt::kFcePdmaGlobalConf, mt::kFcePdmaValue) || !write32(mt::kFceSkipFs, mt::kFceSkipFsValue))
+      !write32(mt::kTxCpuFromFceMaxCount, 0x01) || !write32(mt::kFcePdmaGlobalConf, mt::kFcePdmaValue) || !write32(mt::kFceSkipFs, mt::kFceSkipFsValue)) [[unlikely]]
     return XboxWirelessStatus::UsbError;
-  if (!host_.start_bulk_endpoint(port_, command_out_, command_out_max_)) return XboxWirelessStatus::UsbError;
+  if (!host_.start_bulk_endpoint(port_, command_out_, command_out_max_)) [[unlikely]] return XboxWirelessStatus::UsbError;
 
   auto upload = [&](ConstByteView part, uint32_t base) {
     for (uint64_t offset = 0; offset < part.size();) {
@@ -308,26 +308,26 @@ XboxWirelessStatus XboxWirelessAdapter::load_firmware(ConstByteView file) {
     }
     return true;
   };
-  if (!upload(firmware.ilm(), mt::kIlmOffset) || !upload(firmware.dlm(), mt::kDlmOffset)) return XboxWirelessStatus::UsbError;
-  if (!host_.control_out(port_, mt::kTypeVendorOut, mt::kVendDevMode, mt::kDevModeLoadIvb, 0)) return XboxWirelessStatus::UsbError;
+  if (!upload(firmware.ilm(), mt::kIlmOffset) || !upload(firmware.dlm(), mt::kDlmOffset)) [[unlikely]] return XboxWirelessStatus::UsbError;
+  if (!host_.control_out(port_, mt::kTypeVendorOut, mt::kVendDevMode, mt::kDevModeLoadIvb, 0)) [[unlikely]] return XboxWirelessStatus::UsbError;
   bool started = false;
   for (uint32_t i = 0; i < kMcuStartPolls && !started; ++i) {
-    if (!read32(mt::kMcuComReg0, &com)) return XboxWirelessStatus::UsbError;
+    if (!read32(mt::kMcuComReg0, &com)) [[unlikely]] return XboxWirelessStatus::UsbError;
     started = (com & 1) != 0;
     if (!started && kernel::running()) kernel::sleep_us(kMcuStartPollUs);
   }
   if (!started) return XboxWirelessStatus::FirmwareNotStarted;
-  if (!write32(mt::kMcuComReg0, com | 0x02) || !write32(mt::kFcePseCtrl, 0x01)) return XboxWirelessStatus::UsbError;
+  if (!write32(mt::kMcuComReg0, com | 0x02) || !write32(mt::kFcePseCtrl, 0x01)) [[unlikely]] return XboxWirelessStatus::UsbError;
   return XboxWirelessStatus::Ok;
 }
 
 // The radio, after xow's Dongle start-up as far as it is understood: receive queues, radio on, the adapter's own address as MAC and BSSID,
 // the quietest channel, the beacon and its timer, the light on. The MCU's answers to commands are not waited for (xow does not either).
 XboxWirelessStatus XboxWirelessAdapter::start_radio() {
-  if (data_out_ != command_out_ && !host_.start_bulk_endpoint(port_, data_out_, data_out_max_)) return XboxWirelessStatus::UsbError;
+  if (data_out_ != command_out_ && !host_.start_bulk_endpoint(port_, data_out_, data_out_max_)) [[unlikely]] return XboxWirelessStatus::UsbError;
   for (uint32_t i = 0; i < in_count_; ++i)
-    if (!host_.start_bulk_in_stream(port_, in_endpoints_[i], in_max_[i])) return XboxWirelessStatus::UsbUnsupported;
-  if (!mcu_u32_pair(mt::kCmdFunSetOp, mt::kFunQSelect, 1) || !mcu_u32_pair(mt::kCmdPowerSavingOp, mt::kRadioOn, 0)) return XboxWirelessStatus::UsbError;
+    if (!host_.start_bulk_in_stream(port_, in_endpoints_[i], in_max_[i])) [[unlikely]] return XboxWirelessStatus::UsbUnsupported;
+  if (!mcu_u32_pair(mt::kCmdFunSetOp, mt::kFunQSelect, 1) || !mcu_u32_pair(mt::kCmdPowerSavingOp, mt::kRadioOn, 0)) [[unlikely]] return XboxWirelessStatus::UsbError;
 
   // The address burned into the adapter (EEPROM bytes 4..9); a locally administered one if it reads as nonsense. UNCERTAIN: xow reads it
   // through the eFuse registers, this through MT_VEND_READ_EEPROM as mt76u does for its EEPROM type.
@@ -338,7 +338,7 @@ XboxWirelessStatus XboxWirelessAdapter::start_radio() {
   const uint8_t* a = address_.bytes;
   const uint32_t low = uint32_t{a[0]} | uint32_t{a[1]} << 8 | uint32_t{a[2]} << 16 | uint32_t{a[3]} << 24, high = uint32_t{a[4]} | uint32_t{a[5]} << 8;
   if (!write32(mt::kMacAddrDw0, low) || !write32(mt::kMacAddrDw1, high) || !write32(mt::kMacBssidDw0, low) || !write32(mt::kMacBssidDw1, high) ||
-      !write32(mt::kMacSysCtrl, mt::kMacSysCtrlEnable))
+      !write32(mt::kMacSysCtrl, mt::kMacSysCtrlEnable)) [[unlikely]]
     return XboxWirelessStatus::UsbError;
 
   // Each candidate channel is listened to for a moment; the busy and idle counters clear when read.
@@ -348,17 +348,17 @@ XboxWirelessStatus XboxWirelessAdapter::start_radio() {
     uint8_t payload[8];
     uint32_t busy = 0, idle = 0;
     const uint32_t n = encode_switch_channel(candidate, ByteView(payload));
-    if (!n || !mcu_command(mt::kCmdSwitchChannelOp, ConstByteView(payload).first(n)) || !read32(mt::kChBusy, &busy) || !read32(mt::kChIdle, &idle))
+    if (!n || !mcu_command(mt::kCmdSwitchChannelOp, ConstByteView(payload).first(n)) || !read32(mt::kChBusy, &busy) || !read32(mt::kChIdle, &idle)) [[unlikely]]
       return XboxWirelessStatus::UsbError;
     if (kernel::running() && channel_dwell_us_) kernel::sleep_us(channel_dwell_us_);
-    if (!read32(mt::kChBusy, &busy) || !read32(mt::kChIdle, &idle)) return XboxWirelessStatus::UsbError;
+    if (!read32(mt::kChBusy, &busy) || !read32(mt::kChIdle, &idle)) [[unlikely]] return XboxWirelessStatus::UsbError;
     samples[count++] = ChannelSample{candidate, busy, idle};
   }
   channel_ = choose_channel(ArrayView<const ChannelSample>(samples).first(count));
   uint8_t payload[8];
   const uint32_t n = encode_switch_channel(channel_, ByteView(payload));
-  if (!n || !mcu_command(mt::kCmdSwitchChannelOp, ConstByteView(payload).first(n))) return XboxWirelessStatus::UsbError;
-  if (!write_beacon() || !write32(mt::kBeaconTimeCfg, (uint32_t{mt::kBeaconIntervalTu} << 4) | mt::kBeaconTimeEnable) || !set_led(mt::kLedOn))
+  if (!n || !mcu_command(mt::kCmdSwitchChannelOp, ConstByteView(payload).first(n))) [[unlikely]] return XboxWirelessStatus::UsbError;
+  if (!write_beacon() || !write32(mt::kBeaconTimeCfg, (uint32_t{mt::kBeaconIntervalTu} << 4) | mt::kBeaconTimeEnable) || !set_led(mt::kLedOn)) [[unlikely]]
     return XboxWirelessStatus::UsbError;
   return XboxWirelessStatus::Ok;
 }
@@ -374,16 +374,16 @@ XboxWirelessStatus XboxWirelessAdapter::start_locked(IWifiFirmwareSource& source
   const char*& said = detail ? *detail : unused;
   said = nullptr;
   if (running_) return XboxWirelessStatus::Ok;
-  if (gone()) return XboxWirelessStatus::UsbError;
+  if (gone()) [[unlikely]] return XboxWirelessStatus::UsbError;
   UsbDeviceDescriptor device;
-  if (!host_.device_descriptor(port_, &device)) return XboxWirelessStatus::UsbError;
+  if (!host_.device_descriptor(port_, &device)) [[unlikely]] return XboxWirelessStatus::UsbError;
   const uint16_t vendor = device.vendor_id, product = device.product_id;   // (copies: the descriptor is packed)
   if (!is_xbox_wireless_adapter(vendor, product)) return XboxWirelessStatus::NotAdapter;
   scratch_.clear();
-  if (!scratch_.put_zeros(kScratchBytes)) return XboxWirelessStatus::NoMemory;
+  if (!scratch_.put_zeros(kScratchBytes)) [[unlikely]] return XboxWirelessStatus::NoMemory;
   XboxWirelessStatus status = find_endpoints();
   if (status != XboxWirelessStatus::Ok) return status;
-  if (!host_.set_configuration(port_, configuration_)) return XboxWirelessStatus::UsbError;
+  if (!host_.set_configuration(port_, configuration_)) [[unlikely]] return XboxWirelessStatus::UsbError;
 
   uint32_t names = 0;
   const char* const* name = xbox_wireless_firmware_names(product, &names);

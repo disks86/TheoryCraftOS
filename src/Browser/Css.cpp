@@ -1968,7 +1968,7 @@ bool parse_font_family_list(StringView value, List<FontFamily>* out) {
       if (words == 1 && generic_family(item, &family.generic)) family.name = StringView();
       else family.name = item;
     }
-    if (out && !out->push_back(family)) return false;
+    if (out && !out->push_back(family)) [[unlikely]] return false;
   }
   return count > 0;
 }
@@ -2133,7 +2133,7 @@ bool parse_shadow_list(StringView value, const EvalContext& ctx, const ColorCont
   while (next_comma_part(value, &at, &item)) {
     Shadow s;
     if (count++ >= kMaxShadows || !parse_one_shadow(item, ctx, colors, text_shadow, &s)) return false;
-    if (out && !out->push_back(s)) return false;
+    if (out && !out->push_back(s)) [[unlikely]] return false;
   }
   return count > 0;
 }
@@ -2522,7 +2522,7 @@ bool parse_transform_list(StringView value, const EvalContext& ctx, List<Transfo
   while (next_part(value, &at, &part)) {
     TransformOp op;
     if (count++ >= kMaxTransformOps || !parse_transform_function(part, ctx, &op)) return false;
-    if (out && !out->push_back(op)) return false;
+    if (out && !out->push_back(op)) [[unlikely]] return false;
   }
   return count > 0;
 }
@@ -2641,7 +2641,7 @@ bool parse_filter_list(StringView value, const EvalContext& ctx, const ColorCont
       }
       if (!found) return false;
     }
-    if (out && !out->push_back(f)) return false;
+    if (out && !out->push_back(f)) [[unlikely]] return false;
   }
   return count > 0;
 }
@@ -5443,7 +5443,7 @@ bool StyleSheet::background_layers(const Style& style, List<BackgroundLayer>* ou
     if (list_item(text(style.background_clip), i, &item)) parse_bg_box(item, true, &layer.clip);
     if (list_item(text(style.background_origin), i, &item)) parse_bg_box(item, false, &layer.origin);
     if (list_item(text(style.background_attachment), i, &item)) parse_bg_attachment(item, &layer.attachment);
-    if (!out->push_back(layer)) return false;
+    if (!out->push_back(layer)) [[unlikely]] return false;
   }
   return true;
 }
@@ -5451,9 +5451,9 @@ bool StyleSheet::background_layers(const Style& style, List<BackgroundLayer>* ou
 bool StyleSheet::transform_ops(const Style& style, List<TransformOp>* out) const {
   const EvalContext ctx = eval_for(style, viewport_w_, viewport_h_);
   TransformOp op;
-  if (!style.translate.empty() && parse_translate_property(text(style.translate), ctx, &op) && !out->push_back(op)) return false;
-  if (!style.rotate.empty() && parse_rotate_property(text(style.rotate), ctx, &op) && !out->push_back(op)) return false;
-  if (!style.scale.empty() && parse_scale_property(text(style.scale), ctx, &op) && !out->push_back(op)) return false;
+  if (!style.translate.empty() && parse_translate_property(text(style.translate), ctx, &op) && !out->push_back(op)) [[unlikely]] return false;
+  if (!style.rotate.empty() && parse_rotate_property(text(style.rotate), ctx, &op) && !out->push_back(op)) [[unlikely]] return false;
+  if (!style.scale.empty() && parse_scale_property(text(style.scale), ctx, &op) && !out->push_back(op)) [[unlikely]] return false;
   if (!style.transform_value.empty() && !parse_transform_list(text(style.transform_value), ctx, out)) return false;
   return true;
 }
@@ -5485,7 +5485,7 @@ bool StyleSheet::transitions(const Style& style, List<Transition>* out) const {
     if (list_item(text(style.transition_timing), i, &item)) parse_timing_function(item, ctx, &t.timing);
     if (list_item(text(style.transition_behavior), i, &item)) t.allow_discrete = eq(item, "allow-discrete");
     if (t.duration_ms < 0) t.duration_ms = 0;
-    if (!out->push_back(t)) return false;
+    if (!out->push_back(t)) [[unlikely]] return false;
   }
   return true;
 }
@@ -5514,7 +5514,7 @@ bool StyleSheet::animations(const Style& style, List<Animation>* out) const {
       a.fill = eq(item, "forwards") ? Animation::Forwards : eq(item, "backwards") ? Animation::Backwards : eq(item, "both") ? Animation::Both : Animation::FillNone;
     if (list_item(text(style.animation_play_state), i, &item)) a.paused = eq(item, "paused");
     if (a.duration_ms < 0) a.duration_ms = 0;
-    if (!out->push_back(a)) return false;
+    if (!out->push_back(a)) [[unlikely]] return false;
   }
   return true;
 }
@@ -5553,9 +5553,9 @@ bool StyleSheet::parse(StringView css, const MediaEnvironment& env) {
     if (css[i] == '/' && i + 1 < css.size() && css[i + 1] == '*') {
       const uint64_t end = css.find("*/", i + 2);
       i = end == StringView::npos ? css.size() : end + 2;
-      if (!clean.push_back(' ')) return false;
+      if (!clean.push_back(' ')) [[unlikely]] return false;
     } else {
-      if (!clean.push_back(css[i++])) return false;
+      if (!clean.push_back(css[i++])) [[unlikely]] return false;
     }
   }
   uint64_t at = 0;
@@ -5778,9 +5778,9 @@ bool StyleSheet::parse_rule_nested(StringView prelude, StringView body, uint32_t
     if (i < body.size() && body[i] == '{') {
       const uint64_t block_at = i + 1;
       const StringView inner = take_block(body, &i);
-      if (!nested.push_back(start) || !nested.push_back(piece.size()) || !nested.push_back(block_at) || !nested.push_back(inner.size())) return false;
+      if (!nested.push_back(start) || !nested.push_back(piece.size()) || !nested.push_back(block_at) || !nested.push_back(inner.size())) [[unlikely]] return false;
     } else {
-      if (!declarations.append(piece) || !declarations.push_back(';')) return false;
+      if (!declarations.append(piece) || !declarations.push_back(';')) [[unlikely]] return false;
       if (i < body.size()) ++i;
     }
   }
@@ -5816,14 +5816,14 @@ bool StyleSheet::parse_rule_flat(StringView prelude, StringView body) {
   StringView selector;
   while (next_comma_part(prelude, &at, &selector)) {
     String scoped(allocator_);
-    if (!scoped.assign(selector)) return false;
+    if (!scoped.assign(selector)) [[unlikely]] return false;
     for (uint32_t level = scope_depth_; level > 0; --level) {
       String next(allocator_);
       if (!scope_selector(scoped.view(), span_text(scope_root_[level - 1]), span_text(scope_limit_[level - 1]), &next)) return false;
       scoped = util::move(next);
     }
-    if (!text.empty() && !text.push_back(',')) return false;
-    if (!text.append(scoped.view())) return false;
+    if (!text.empty() && !text.push_back(',')) [[unlikely]] return false;
+    if (!text.append(scoped.view())) [[unlikely]] return false;
   }
   selectors_.parse(text.view(), rule, &added);
   return true;
@@ -6287,7 +6287,7 @@ bool StyleSheet::parse_font_face(StringView body) {
   face.first_range = static_cast<uint32_t>(unicode_ranges_.count());
   face.range_count = static_cast<uint32_t>(ranges.count());
   for (uint64_t i = 0; i < ranges.count(); ++i)
-    if (!unicode_ranges_.push_back(ranges[i])) return false;
+    if (!unicode_ranges_.push_back(ranges[i])) [[unlikely]] return false;
   return font_faces_.push_back(face);
 }
 
@@ -6364,7 +6364,7 @@ bool StyleSheet::parse_keyframes(StringView prelude, StringView body) {
     }
   }
   for (uint64_t k = 0; k < found.count(); ++k)
-    if (!stops_.push_back(found[k])) return false;
+    if (!stops_.push_back(found[k])) [[unlikely]] return false;
   rule.stop_count = static_cast<uint32_t>(found.count());
   return keyframes_.push_back(rule);
 }

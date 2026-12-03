@@ -167,7 +167,7 @@ LoongArch64Cpu::Step LoongArch64Cpu::floating(uint32_t insn) {
 
   if (op17 >= 0x200 && op17 < 0x228) {      // two operands: fadd .. fcopysign, each for single (1) and double (2)
     const uint32_t kind = (op17 - 0x200) >> 2, size = op17 & 3;
-    if (size != 1 && size != 2) return undefined();
+    if (size != 1 && size != 2) [[unlikely]] return undefined();
     const Format f = size == 1 ? Format::F32 : Format::F64;
     const uint64_t mask = size == 1 ? 0xFFFFFFFFu : ~uint64_t{0};
     const uint64_t x = s_.f[rj] & mask, y = s_.f[rk] & mask;
@@ -196,7 +196,7 @@ LoongArch64Cpu::Step LoongArch64Cpu::floating(uint32_t insn) {
         return Step::Ok;
       }
     }
-    if (!fp_finish(env)) return Step::Fault;
+    if (!fp_finish(env)) [[unlikely]] return Step::Fault;
     if (size == 1) write_single(rd, r);
     else s_.f[rd] = r;
     return Step::Ok;
@@ -204,7 +204,7 @@ LoongArch64Cpu::Step LoongArch64Cpu::floating(uint32_t insn) {
 
   if (op22 >= 0x4501 && op22 <= 0x451A) {      // one operand: fabs, fneg, flogb, fclass, fsqrt, frecip, frsqrt
     const uint32_t kind = (op22 - 0x4500) >> 2, size = op22 & 3;
-    if (size != 1 && size != 2) return undefined();
+    if (size != 1 && size != 2) [[unlikely]] return undefined();
     const Format f = size == 1 ? Format::F32 : Format::F64;
     const uint64_t x = size == 1 ? s_.f[rj] & 0xFFFFFFFFu : s_.f[rj];
     const uint64_t one = static_cast<uint64_t>(layout(f).bias()) << layout(f).fraction;
@@ -218,7 +218,7 @@ LoongArch64Cpu::Step LoongArch64Cpu::floating(uint32_t insn) {
       case 5: r = softfloat::div(f, one, x, env); break;
       default: r = softfloat::div(f, one, softfloat::sqrt(f, x, env), env); break;      // (two roundings, as the processors this follows do it)
     }
-    if (kind >= 2 && !fp_finish(env, kind == 2 ? 1 : 0)) return Step::Fault;      // (flogb's result is exact)
+    if (kind >= 2 && !fp_finish(env, kind == 2 ? 1 : 0)) [[unlikely]] return Step::Fault;      // (flogb's result is exact)
     if (size == 1) write_single(rd, r);
     else s_.f[rd] = r;
     return Step::Ok;
@@ -235,25 +235,25 @@ LoongArch64Cpu::Step LoongArch64Cpu::floating(uint32_t insn) {
     case 0x452F: set_r(rd, static_cast<uint64_t>(sext(s_.f[rj] >> 32, 32))); return Step::Ok;          // movfrh2gr.s
     case 0x4530: case 0x4532: {      // movgr2fcsr, movfcsr2gr: fcsr0, or one of its three parts (1 the enables, 2 the cause and flags, 3 the rounding mode)
       const uint32_t which = (op22 == 0x4530 ? rd : rj);
-      if (which > 3) return undefined();
+      if (which > 3) [[unlikely]] return undefined();
       const uint32_t part = which == 0 ? kFcsrBits : which == 1 ? 0x1Fu : which == 2 ? 0x1F1F0000u : 0x300u;
       if (op22 == 0x4530) s_.fcsr = (s_.fcsr & ~part) | (static_cast<uint32_t>(s_.r[rj]) & part);
       else set_r(rd, s_.fcsr & part);
       return Step::Ok;
     }
-    case 0x4534: if (rd > 7) return undefined(); s_.fcc[rd] = s_.f[rj] & 1; return Step::Ok;           // movfr2cf
-    case 0x4535: if (rj > 7) return undefined(); s_.f[rd] = s_.fcc[rj]; return Step::Ok;               // movcf2fr
-    case 0x4536: if (rd > 7) return undefined(); s_.fcc[rd] = s_.r[rj] & 1; return Step::Ok;           // movgr2cf
-    case 0x4537: if (rj > 7) return undefined(); set_r(rd, s_.fcc[rj]); return Step::Ok;               // movcf2gr
+    case 0x4534: if (rd > 7) [[unlikely]] return undefined(); s_.fcc[rd] = s_.f[rj] & 1; return Step::Ok;           // movfr2cf
+    case 0x4535: if (rj > 7) [[unlikely]] return undefined(); s_.f[rd] = s_.fcc[rj]; return Step::Ok;               // movcf2fr
+    case 0x4536: if (rd > 7) [[unlikely]] return undefined(); s_.fcc[rd] = s_.r[rj] & 1; return Step::Ok;           // movgr2cf
+    case 0x4537: if (rj > 7) [[unlikely]] return undefined(); set_r(rd, s_.fcc[rj]); return Step::Ok;               // movcf2gr
     case 0x4646: {      // fcvt.s.d
       const uint64_t r = convert(Format::F64, Format::F32, s_.f[rj], env);
-      if (!fp_finish(env)) return Step::Fault;
+      if (!fp_finish(env)) [[unlikely]] return Step::Fault;
       write_single(rd, r);
       return Step::Ok;
     }
     case 0x4649: {      // fcvt.d.s
       const uint64_t r = convert(Format::F32, Format::F64, s_.f[rj] & 0xFFFFFFFFu, env);
-      if (!fp_finish(env)) return Step::Fault;
+      if (!fp_finish(env)) [[unlikely]] return Step::Fault;
       s_.f[rd] = r;
       return Step::Ok;
     }
@@ -261,7 +261,7 @@ LoongArch64Cpu::Step LoongArch64Cpu::floating(uint32_t insn) {
       const bool to_double = op22 >= 0x4748, from_long = (op22 & 2) != 0;
       const int64_t value = from_long ? static_cast<int64_t>(s_.f[rj]) : sext(s_.f[rj], 32);
       const uint64_t r = from_int(to_double ? Format::F64 : Format::F32, value, env);
-      if (!fp_finish(env)) return Step::Fault;
+      if (!fp_finish(env)) [[unlikely]] return Step::Fault;
       if (to_double) s_.f[rd] = r;
       else write_single(rd, r);
       return Step::Ok;
@@ -269,7 +269,7 @@ LoongArch64Cpu::Step LoongArch64Cpu::floating(uint32_t insn) {
     case 0x4791: case 0x4792: {      // frint: to an integral value, in the rounding mode
       const Format f = op22 == 0x4791 ? Format::F32 : Format::F64;
       const uint64_t r = round_to_integral(f, f == Format::F32 ? s_.f[rj] & 0xFFFFFFFFu : s_.f[rj], env.mode, true, env);
-      if (!fp_finish(env)) return Step::Fault;
+      if (!fp_finish(env)) [[unlikely]] return Step::Fault;
       s_.f[rd] = r;      // (a single with a zero upper half)
       return Step::Ok;
     }
@@ -278,14 +278,14 @@ LoongArch64Cpu::Step LoongArch64Cpu::floating(uint32_t insn) {
 
   if (op22 >= 0x4681 && op22 <= 0x46CA) {      // ftintrm, ftintrp, ftintrz, ftintrne, ftint: to a word or a long, from a single or a double
     const uint32_t group = (op22 - 0x4680) >> 4, low = op22 & 0xF;
-    if (low != 1 && low != 2 && low != 9 && low != 0xA) return undefined();
+    if (low != 1 && low != 2 && low != 9 && low != 0xA) [[unlikely]] return undefined();
     const bool to_long = low >= 8;
     const Format f = (low & 3) == 1 ? Format::F32 : Format::F64;
     const Rounding mode = group == 0 ? Rounding::Down : group == 1 ? Rounding::Up : group == 2 ? Rounding::TowardZero : group == 3 ? Rounding::NearestEven : env.mode;
     const uint64_t x = f == Format::F32 ? s_.f[rj] & 0xFFFFFFFFu : s_.f[rj];
     // (out of range saturates, a NaN gives zero; both are invalid operations)
     const uint64_t r = to_integer_saturating(f, x, mode, to_long ? 64 : 32, false, 0, env);
-    if (!fp_finish(env)) return Step::Fault;
+    if (!fp_finish(env)) [[unlikely]] return Step::Fault;
     // (the upper half of a word result is not defined; it is the sign's copies here, which is what most of the conversions give under qemu too)
     s_.f[rd] = to_long ? r : static_cast<uint64_t>(sext(r, 32));
     return Step::Ok;
@@ -300,7 +300,7 @@ LoongArch64Cpu::Step LoongArch64Cpu::floating_fused(uint32_t insn) {
 
   if (op12 >= 0x081 && op12 <= 0x08E) {      // fmadd, fmsub, fnmadd, fnmsub: fj * fk + fa, with fa or the whole negated
     const uint32_t kind = (op12 - 0x080) >> 2, size = op12 & 3;
-    if (size != 1 && size != 2) return undefined();
+    if (size != 1 && size != 2) [[unlikely]] return undefined();
     const Format f = size == 1 ? Format::F32 : Format::F64;
     const uint64_t mask = size == 1 ? 0xFFFFFFFFu : ~uint64_t{0};
     const uint64_t x = s_.f[rj] & mask, y = s_.f[rk] & mask;
@@ -312,22 +312,22 @@ LoongArch64Cpu::Step LoongArch64Cpu::floating_fused(uint32_t insn) {
     const bool x_infinite = magnitude(f, x) == huge, y_infinite = magnitude(f, y) == huge;
     if (is_nan(f, z) && (z & layout(f).quiet()) && ((x_infinite && magnitude(f, y) == 0) || (y_infinite && magnitude(f, x) == 0))) r = z;
     if ((kind & 2) && !is_nan(f, r)) r = negate(f, r);
-    if (!fp_finish(env)) return Step::Fault;
+    if (!fp_finish(env)) [[unlikely]] return Step::Fault;
     if (size == 1) write_single(rd, r);
     else s_.f[rd] = r;
     return Step::Ok;
   }
   if (op12 == 0x0C1 || op12 == 0x0C2) {      // fcmp: the condition says which of less, equal, unordered and "less or greater" make it true, and whether a quiet NaN is an invalid operation
     const uint32_t condition = ra;
-    if (rd > 7) return undefined();
+    if (rd > 7) [[unlikely]] return undefined();
     const uint32_t what = condition >> 1;
-    if (what > 8 && what != 10 && what != 12) return undefined();
+    if (what > 8 && what != 10 && what != 12) [[unlikely]] return undefined();
     const Format f = op12 == 0x0C1 ? Format::F32 : Format::F64;
     const uint64_t mask = f == Format::F32 ? 0xFFFFFFFFu : ~uint64_t{0};
     const Order order = compare(f, s_.f[rj] & mask, s_.f[rk] & mask, (condition & 1) != 0, env);
     const bool result = ((what & 1) && order == Order::Less) || ((what & 2) && order == Order::Equal) || ((what & 4) && order == Order::Unordered) ||
                         ((what & 8) && (order == Order::Less || order == Order::Greater));
-    if (!fp_finish(env)) return Step::Fault;
+    if (!fp_finish(env)) [[unlikely]] return Step::Fault;
     s_.fcc[rd] = result;
     return Step::Ok;
   }

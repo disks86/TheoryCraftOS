@@ -141,12 +141,12 @@ bool parse_timings(StringView line, VttCue* cue) {
   auto skip = [&line]() { while (!line.empty() && (line[0] == ' ' || line[0] == '\t')) line = line.without_prefix(1); };
   skip();
   double start, end;
-  if (!parse_timestamp_prefix(&line, &start)) return false;
+  if (!parse_timestamp_prefix(&line, &start)) [[unlikely]] return false;
   skip();
   if (!line.starts_with("-->")) return false;
   line = line.without_prefix(3);
   skip();
-  if (!parse_timestamp_prefix(&line, &end)) return false;
+  if (!parse_timestamp_prefix(&line, &end)) [[unlikely]] return false;
   cue->start = start;
   cue->end = end;
   apply_vtt_settings(line, cue);
@@ -245,20 +245,20 @@ bool walk_cue_text(allocators::IAllocator& allocator, StringView s, TextVisitor&
       uint32_t cp;
       uint64_t length;
       if (take_reference(s.substr(i), &cp, &length)) {
-        if (!append_utf8(&buffer, cp)) return false;
+        if (!append_utf8(&buffer, cp)) [[unlikely]] return false;
         i += length;
       } else {
-        if (!buffer.push_back('&')) return false;
+        if (!buffer.push_back('&')) [[unlikely]] return false;
         ++i;
       }
       continue;
     }
     if (c != '<') {
-      if (!buffer.push_back(c)) return false;
+      if (!buffer.push_back(c)) [[unlikely]] return false;
       ++i;
       continue;
     }
-    if (!flush()) return false;
+    if (!flush()) [[unlikely]] return false;
     uint64_t close = s.find('>', i + 1);
     const bool terminated = close != StringView::npos;
     if (!terminated) close = n;
@@ -306,14 +306,14 @@ bool walk_cue_text(allocators::IAllocator& allocator, StringView s, TextVisitor&
         pending_space = !annotation.empty();
         continue;
       }
-      if (pending_space && !annotation.push_back(' ')) return false;
+      if (pending_space && !annotation.push_back(' ')) [[unlikely]] return false;
       pending_space = false;
-      if (!annotation.push_back(a)) return false;
+      if (!annotation.push_back(a)) [[unlikely]] return false;
     }
     stack[depth++] = tag;
     if (!v.open(tag, classes, annotation.view())) return false;
   }
-  if (!flush()) return false;
+  if (!flush()) [[unlikely]] return false;
   while (depth > 0)
     if (!v.close(stack[--depth])) return false;
   return true;
@@ -344,14 +344,14 @@ struct HtmlVisitor final : TextVisitor {
   explicit HtmlVisitor(String* o) : out(o) {}
   bool open(Tag tag, StringView classes, StringView annotation) override {
     const bool span = tag == Tag::C || tag == Tag::V || tag == Tag::Lang;
-    if (!out->push_back('<') || !out->append(span ? "span" : tag_name(tag))) return false;
-    if (tag == Tag::V && (!out->append(" title=\"") || !append_escaped(out, annotation, true) || !out->push_back('"'))) return false;
-    if (tag == Tag::Lang && (!out->append(" lang=\"") || !append_escaped(out, annotation, true) || !out->push_back('"'))) return false;
+    if (!out->push_back('<') || !out->append(span ? "span" : tag_name(tag))) [[unlikely]] return false;
+    if (tag == Tag::V && (!out->append(" title=\"") || !append_escaped(out, annotation, true) || !out->push_back('"'))) [[unlikely]] return false;
+    if (tag == Tag::Lang && (!out->append(" lang=\"") || !append_escaped(out, annotation, true) || !out->push_back('"'))) [[unlikely]] return false;
     if (!classes.empty()) {
-      if (!out->append(" class=\"")) return false;
+      if (!out->append(" class=\"")) [[unlikely]] return false;
       for (char ch : classes)
         if (ch == '.' ? !out->push_back(' ') : !append_escaped(out, StringView(&ch, 1), true)) return false;
-      if (!out->push_back('"')) return false;
+      if (!out->push_back('"')) [[unlikely]] return false;
     }
     return out->push_back('>');
   }
@@ -361,7 +361,7 @@ struct HtmlVisitor final : TextVisitor {
   }
   bool text(StringView decoded) override { return append_escaped(out, decoded, false); }
   bool timestamp(double seconds) override {
-    if (!out->append("<span data-timestamp=\"")) return false;
+    if (!out->append("<span data-timestamp=\"")) [[unlikely]] return false;
     append_seconds(out, seconds);
     return out->append("\"></span>");
   }
@@ -431,7 +431,7 @@ struct RunVisitor final : TextVisitor {
   }
   bool text(StringView decoded) override {
     auto run = UniquePointer<Run>::make(allocator, allocator);
-    if (!run || !run->text.assign(decoded)) return false;
+    if (!run || !run->text.assign(decoded)) [[unlikely]] return false;
     run->style = stack[depth];
     return runs->push_back(util::move(run));
   }
@@ -495,7 +495,7 @@ class Wrapper {
       s = s.substr(e);
       if (space) {
         if (!line_ || line_->cells == 0) continue;   // (no spaces at the start of a line)
-        if (!spaces_.append(token)) return false;
+        if (!spaces_.append(token)) [[unlikely]] return false;
         spaces_style_ = r.style;
         continue;
       }
@@ -510,30 +510,30 @@ class Wrapper {
   bool ensure_line() {
     if (line_) return true;
     auto l = UniquePointer<Line>::make(allocator_, allocator_);
-    if (!l) return false;
+    if (!l) [[unlikely]] return false;
     line_ = l.get();
     return lines_->push_back(util::move(l));
   }
   bool end_line() {
-    if (!ensure_line()) return false;
+    if (!ensure_line()) [[unlikely]] return false;
     line_ = nullptr;
     spaces_.clear();
     return true;
   }
   bool add(StringView text, const Style& style) {
-    if (!ensure_line()) return false;
+    if (!ensure_line()) [[unlikely]] return false;
     const uint32_t cells = cell_count(text);
     if (!line_->pieces.empty()) {
       Piece& last = *line_->pieces[line_->pieces.count() - 1];
       if (same_style(last.style, style)) {
-        if (!last.text.append(text)) return false;
+        if (!last.text.append(text)) [[unlikely]] return false;
         last.cells += cells;
         line_->cells += cells;
         return true;
       }
     }
     auto p = UniquePointer<Piece>::make(allocator_, allocator_);
-    if (!p || !p->text.assign(text)) return false;
+    if (!p || !p->text.assign(text)) [[unlikely]] return false;
     p->style = style;
     p->cells = cells;
     line_->cells += cells;
@@ -586,7 +586,7 @@ VttAlign effective_align(VttAlign a) { return a == VttAlign::Start ? VttAlign::L
 bool add_op(allocators::IAllocator& allocator, List<UniquePointer<VttDrawOp>>* out, int32_t x, int32_t y, uint32_t w, uint32_t h, const Style& style, StringView text) {
   if (out->count() >= kMaxOps) return true;
   auto op = UniquePointer<VttDrawOp>::make(allocator, allocator);
-  if (!op || !op->text.assign(text)) return false;
+  if (!op || !op->text.assign(text)) [[unlikely]] return false;
   op->x = x;
   op->y = y;
   op->width = w;
@@ -792,15 +792,15 @@ bool parse_webvtt(allocators::IAllocator& allocator, StringView text, VttFile* o
   // the byte order mark, and one kind of line ending
   if (text.starts_with("\xEF\xBB\xBF")) text = text.without_prefix(3);
   String norm(allocator);
-  if (!norm.reserve(text.size())) return false;
+  if (!norm.reserve(text.size())) [[unlikely]] return false;
   for (uint64_t i = 0; i < text.size(); ++i) {
     const char c = text[i];
     if (c == '\0') {   // (U+FFFD for a NUL)
-      if (!norm.append("\xEF\xBF\xBD")) return false;
+      if (!norm.append("\xEF\xBF\xBD")) [[unlikely]] return false;
     } else if (c == '\r') {
       if (i + 1 < text.size() && text[i + 1] == '\n') ++i;
-      if (!norm.push_back('\n')) return false;
-    } else if (!norm.push_back(c)) {
+      if (!norm.push_back('\n')) [[unlikely]] return false;
+    } else if (!norm.push_back(c)) [[unlikely]] {
       return false;
     }
   }
@@ -861,21 +861,21 @@ bool parse_webvtt(allocators::IAllocator& allocator, StringView text, VttFile* o
           if (!seen_cue && buffer.view().equals("STYLE")) style = true;
           else if (!seen_cue && buffer.view().equals("REGION")) region = true;
         }
-        if (!buffer.empty() && !buffer.push_back('\n')) return false;
-        if (!buffer.append(line)) return false;
+        if (!buffer.empty() && !buffer.push_back('\n')) [[unlikely]] return false;
+        if (!buffer.append(line)) [[unlikely]] return false;
       }
       previous = pos;
       if (eof) break;
     }
     if (cue) {
-      if (!cue->text.assign(buffer.view()) || !out->cues.push_back(util::move(cue))) return false;
+      if (!cue->text.assign(buffer.view()) || !out->cues.push_back(util::move(cue))) [[unlikely]] return false;
     } else if (style) {
       String css(allocator);
       const StringView b = buffer.view();
-      if (!css.assign(b.without_prefix(6)) || !out->styles.push_back(util::move(css))) return false;
+      if (!css.assign(b.without_prefix(6)) || !out->styles.push_back(util::move(css))) [[unlikely]] return false;
     } else if (region) {
       auto r = UniquePointer<VttRegion>::make(allocator, allocator);
-      if (!r) return false;
+      if (!r) [[unlikely]] return false;
       apply_region_settings(buffer.view().without_prefix(7), r.get());
       if (!r->id.empty()) {
         for (uint64_t i = 0; i < out->regions.count(); ++i)
@@ -883,7 +883,7 @@ bool parse_webvtt(allocators::IAllocator& allocator, StringView text, VttFile* o
             out->regions.remove_at(i);
             break;
           }
-        if (!out->regions.push_back(util::move(r))) return false;
+        if (!out->regions.push_back(util::move(r))) [[unlikely]] return false;
       }
     }
   }
@@ -913,7 +913,7 @@ bool layout_vtt_cues(allocators::IAllocator& allocator, ArrayView<const VttCue* 
   List<UniquePointer<Prepared>> prepared(allocator);
   for (const VttCue* cue : cues) {
     auto p = UniquePointer<Prepared>::make(allocator, allocator);
-    if (!p) return false;
+    if (!p) [[unlikely]] return false;
     p->cue = cue;
     List<UniquePointer<Run>> runs(allocator);
     RunVisitor visitor(allocator, &runs);
@@ -933,7 +933,7 @@ bool layout_vtt_cues(allocators::IAllocator& allocator, ArrayView<const VttCue* 
     bool any = false;
     for (const auto& l : p->lines.view()) any |= l->cells != 0;
     if (!any) continue;
-    if (!prepared.push_back(util::move(p))) return false;
+    if (!prepared.push_back(util::move(p))) [[unlikely]] return false;
   }
 
   // regions first: each takes the cues in it, rolled up from the bottom
@@ -947,7 +947,7 @@ bool layout_vtt_cues(allocators::IAllocator& allocator, ArrayView<const VttCue* 
     for (const auto& d : done.view()) seen |= d.view().equals(head.region.id.view());
     if (seen) continue;
     String id(allocator);
-    if (!id.assign(head.region.id.view()) || !done.push_back(util::move(id))) return false;
+    if (!id.assign(head.region.id.view()) || !done.push_back(util::move(id))) [[unlikely]] return false;
     const VttRegion& region = head.region;
     const int32_t rw = static_cast<int32_t>(static_cast<double>(W) * region.width / 100.0);
     const int32_t rh = static_cast<int32_t>(region.lines) * line_h;
@@ -965,16 +965,16 @@ bool layout_vtt_cues(allocators::IAllocator& allocator, ArrayView<const VttCue* 
       const VttCue& c = *prepared[j]->cue;
       if (!(c.has_region && c.region.id.view().equals(region.id.view()) && c.vertical == VttVertical::Horizontal && c.snap_to_lines && c.line_auto && c.size >= 100)) continue;
       for (const auto& l : prepared[j]->lines.view())
-        if (!rows.push_back(Row{l.get(), c.align})) return false;
+        if (!rows.push_back(Row{l.get(), c.align})) [[unlikely]] return false;
     }
     uint64_t skip = rows.count() > region.lines ? rows.count() - region.lines : 0;
     int32_t y = ry + rh - static_cast<int32_t>((rows.count() - skip) * kVttCellHeight);
     for (uint64_t j = skip; j < rows.count(); ++j) {
-      if (!emit_line(allocator, *rows[j].line, rx, y, rw, rows[j].align, out)) return false;
+      if (!emit_line(allocator, *rows[j].line, rx, y, rw, rows[j].align, out)) [[unlikely]] return false;
       y += line_h;
     }
     const Rect box = {rx, ry + rh - static_cast<int32_t>((rows.count() - skip) * kVttCellHeight), rw, static_cast<int32_t>((rows.count() - skip) * kVttCellHeight)};
-    if (!placed.push_back(box)) return false;
+    if (!placed.push_back(box)) [[unlikely]] return false;
     // (those cues are done)
     for (uint64_t j = 0; j < prepared.count(); ++j) {
       const VttCue& c = *prepared[j]->cue;
@@ -1022,9 +1022,9 @@ bool layout_vtt_cues(allocators::IAllocator& allocator, ArrayView<const VttCue* 
         top = cue->line_align == VttLineAlign::Start ? y : cue->line_align == VttLineAlign::Center ? y - bh / 2 : y - bh;
       }
       top = clamp_i(top, 0, H - bh);
-      if (!placed.push_back(Rect{left, top, bw, bh})) return false;
+      if (!placed.push_back(Rect{left, top, bw, bh})) [[unlikely]] return false;
       for (uint32_t i = 0; i < line_count; ++i)
-        if (!emit_line(allocator, *pr->lines[i], left, top + static_cast<int32_t>(i) * line_h, bw, cue->align, out)) return false;
+        if (!emit_line(allocator, *pr->lines[i], left, top + static_cast<int32_t>(i) * line_h, bw, cue->align, out)) [[unlikely]] return false;
       continue;
     }
     // vertical: lines are columns, the first at the right (growing left) or the left (growing right)
@@ -1048,7 +1048,7 @@ bool layout_vtt_cues(allocators::IAllocator& allocator, ArrayView<const VttCue* 
     left = clamp_i(left, 0, W - bw);
     for (uint32_t i = 0; i < line_count; ++i) {
       const int32_t column = rl ? left + bw - static_cast<int32_t>(i + 1) * line_h : left + static_cast<int32_t>(i) * line_h;
-      if (!emit_column(allocator, *pr->lines[i], column, top, bh, cue->align, out)) return false;
+      if (!emit_column(allocator, *pr->lines[i], column, top, bh, cue->align, out)) [[unlikely]] return false;
     }
   }
   return true;

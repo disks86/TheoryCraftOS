@@ -52,7 +52,7 @@ class StringView {
 
   // Checked access: an index at or past the end stops the OS.
   constexpr char operator[](uint64_t index) const {
-    if (index >= size_) bounds_violation("StringView::operator[]", index, size_);
+    if (index >= size_) [[unlikely]] bounds_violation("StringView::operator[]", index, size_);
     return data_[index];
   }
   bool try_get(uint64_t index, char* out) const {
@@ -184,7 +184,7 @@ class StringView {
 
   // Copies the text into `out` followed by a NUL. False (nothing written) if it does not fit.
   bool copy_to(ArrayView<char> out) const {
-    if (size_ >= out.size()) return false;
+    if (size_ >= out.size()) [[unlikely]] return false;
     if (size_) out.first(size_).copy_from(chars());
     out[size_] = '\0';
     return true;

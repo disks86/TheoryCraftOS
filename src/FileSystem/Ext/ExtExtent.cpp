@@ -34,11 +34,11 @@ struct NodeHeader {
 };
 
 Status read_header(ConstByteView node, uint32_t capacity, NodeHeader* header) {
-  if (node.size() < kExtentHeader || rd16(node, 0) != kExtentMagic) return Status::Corrupt;
+  if (node.size() < kExtentHeader || rd16(node, 0) != kExtentMagic) [[unlikely]] return Status::Corrupt;
   header->entries = rd16(node, 2);
   header->max = rd16(node, 4);
   header->depth = rd16(node, 6);
-  if (header->max > capacity || header->entries > header->max || kExtentHeader + uint64_t{header->max} * kExtentEntry > node.size()) return Status::Corrupt;
+  if (header->max > capacity || header->entries > header->max || kExtentHeader + uint64_t{header->max} * kExtentEntry > node.size()) [[unlikely]] return Status::Corrupt;
   return Status::Ok;
 }
 
@@ -87,7 +87,7 @@ Status ExtFileSystem::ext_lookup(const Inode& inode, uint64_t block, Extent* fou
     NodeHeader header;
     Status s = read_header(node, level == 0 ? kExtentRootMax : ext_node_capacity(), &header);
     if (s != Status::Ok) return s;
-    if (level == 0 ? header.depth > kExtentMaxDepth : header.depth != expected) return Status::Corrupt;
+    if (level == 0 ? header.depth > kExtentMaxDepth : header.depth != expected) [[unlikely]] return Status::Corrupt;
     int64_t chosen = -1;
     for (uint32_t i = 0; i < header.entries; ++i) {
       const uint64_t start = rd32(node, kExtentHeader + i * kExtentEntry);
@@ -108,7 +108,7 @@ Status ExtFileSystem::ext_lookup(const Inode& inode, uint64_t block, Extent* fou
           unwritten = true;
         }
         const uint64_t first = rd32(node, at), start = rd32(node, at + 8) | (uint64_t{rd16(node, at + 6)} << 32);
-        if (length == 0 || start == 0 || start >= blocks_count_ || length > blocks_count_ - start) return Status::Corrupt;
+        if (length == 0 || start == 0 || start >= blocks_count_ || length > blocks_count_ - start) [[unlikely]] return Status::Corrupt;
         if (block < first + length) {
           found->block = first;
           found->start = start;
@@ -118,16 +118,16 @@ Status ExtFileSystem::ext_lookup(const Inode& inode, uint64_t block, Extent* fou
           return Status::Ok;
         }
       }
-      if (*hole_end <= block) return Status::Corrupt;  // (entries out of order)
+      if (*hole_end <= block) [[unlikely]] return Status::Corrupt;  // (entries out of order)
       return Status::Ok;
     }
     if (chosen < 0) {  // before the first entry
-      if (*hole_end == kNoLimit || *hole_end <= block) return Status::Corrupt;
+      if (*hole_end == kNoLimit || *hole_end <= block) [[unlikely]] return Status::Corrupt;
       return Status::Ok;
     }
     const uint64_t child = index_child(node, static_cast<uint32_t>(chosen));
-    if (child == 0 || child >= blocks_count_) return Status::Corrupt;
-    if (buffer.size() == 0 && !buffer.put_zeros(block_size_)) return Status::OutOfMemory;
+    if (child == 0 || child >= blocks_count_) [[unlikely]] return Status::Corrupt;
+    if (buffer.size() == 0 && !buffer.put_zeros(block_size_)) [[unlikely]] return Status::OutOfMemory;
     s = read_block(child, buffer.writable_view());
     if (s != Status::Ok) return s;
     node = buffer.view();
@@ -159,8 +159,8 @@ Status ExtFileSystem::ext_map_run(const Inode& inode, uint64_t first, uint64_t m
 Status ExtFileSystem::ext_load_node(const Inode& inode, ConstByteView node, uint32_t expected_depth, ExtentList* extents, BlockList* nodes) {
   NodeHeader header;
   Status s = read_header(node, expected_depth == kUnknownDepth ? kExtentRootMax : ext_node_capacity(), &header);
-  if (s != Status::Ok) return s;
-  if (expected_depth == kUnknownDepth ? header.depth > kExtentMaxDepth : header.depth != expected_depth) return Status::Corrupt;
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (expected_depth == kUnknownDepth ? header.depth > kExtentMaxDepth : header.depth != expected_depth) [[unlikely]] return Status::Corrupt;
   if (header.depth == 0) {
     for (uint32_t i = 0; i < header.entries; ++i) {
       const uint32_t at = kExtentHeader + i * kExtentEntry;
@@ -173,25 +173,25 @@ Status ExtFileSystem::ext_load_node(const Inode& inode, ConstByteView node, uint
       extent.block = rd32(node, at);
       extent.length = length;
       extent.start = rd32(node, at + 8) | (uint64_t{rd16(node, at + 6)} << 32);
-      if (length == 0 || extent.start == 0 || extent.start >= blocks_count_ || length > blocks_count_ - extent.start) return Status::Corrupt;
+      if (length == 0 || extent.start == 0 || extent.start >= blocks_count_ || length > blocks_count_ - extent.start) [[unlikely]] return Status::Corrupt;
       if (extents->count() > 0) {
         const Extent& last = (*extents)[extents->count() - 1];
-        if (extent.block < last.block + last.length) return Status::Corrupt;  // out of order or overlapping
+        if (extent.block < last.block + last.length) [[unlikely]] return Status::Corrupt;  // out of order or overlapping
       }
-      if (extents->count() >= kMaxExtents || !extents->push_back(extent)) return Status::Corrupt;
+      if (extents->count() >= kMaxExtents || !extents->push_back(extent)) [[unlikely]] return Status::Corrupt;
     }
     return Status::Ok;
   }
   ByteBuffer child_node(allocator_);
-  if (!child_node.put_zeros(block_size_)) return Status::OutOfMemory;
+  if (!child_node.put_zeros(block_size_)) [[unlikely]] return Status::OutOfMemory;
   for (uint32_t i = 0; i < header.entries; ++i) {
     const uint64_t child = index_child(node, i);
-    if (child == 0 || child >= blocks_count_) return Status::Corrupt;
-    if (!nodes->push_back(child)) return Status::OutOfMemory;
+    if (child == 0 || child >= blocks_count_) [[unlikely]] return Status::Corrupt;
+    if (!nodes->push_back(child)) [[unlikely]] return Status::OutOfMemory;
     s = read_block(child, child_node.writable_view());
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     s = ext_load_node(inode, child_node.view(), header.depth - 1, extents, nodes);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   }
   return Status::Ok;
 }
@@ -210,8 +210,8 @@ Status ExtFileSystem::ext_store(Inode* inode, const ExtentList& extents, BlockLi
   while (nodes->count() < needed) {
     uint64_t block = 0;
     const Status s = alloc_one(*inode, extents.count() > 0 ? extents[0].start : 0, &block);
-    if (s != Status::Ok) return s;
-    if (!nodes->push_back(block)) {
+    if (s != Status::Ok) [[unlikely]] return s;
+    if (!nodes->push_back(block)) [[unlikely]] {
       free_blocks(block, 1);
       return Status::OutOfMemory;
     }
@@ -246,7 +246,7 @@ Status ExtFileSystem::ext_store(Inode* inode, const ExtentList& extents, BlockLi
     for (uint32_t i = 0; i < extents.count(); ++i) put_extent(root, i, extents[i]);
   } else {
     ByteBuffer block(allocator_);
-    if (!block.put_zeros(block_size_)) return Status::OutOfMemory;
+    if (!block.put_zeros(block_size_)) [[unlikely]] return Status::OutOfMemory;
     List<uint64_t> level_blocks(allocator_), level_first(allocator_);  // the nodes of the level just written, and the first file block under each
     uint64_t used = 0;
     // the leaves
@@ -259,8 +259,8 @@ Status ExtFileSystem::ext_store(Inode* inode, const ExtentList& extents, BlockLi
       for (uint64_t i = from; i < to; ++i) put_extent(block.writable_view(), static_cast<uint32_t>(i - from), extents[i]);
       extent_checksum_set(*inode, block.writable_view());
       Status s = write_block(where, block.view());
-      if (s != Status::Ok) return s;
-      if (!level_blocks.push_back(where) || !level_first.push_back(extents[from].block)) return Status::OutOfMemory;
+      if (s != Status::Ok) [[unlikely]] return s;
+      if (!level_blocks.push_back(where) || !level_first.push_back(extents[from].block)) [[unlikely]] return Status::OutOfMemory;
     }
     // the index levels (the topmost goes into the inode)
     for (uint32_t level = 1; level < depth; ++level) {
@@ -274,13 +274,13 @@ Status ExtFileSystem::ext_store(Inode* inode, const ExtentList& extents, BlockLi
         for (uint64_t i = from; i < to; ++i) put_index(block.writable_view(), static_cast<uint32_t>(i - from), level_first[i], level_blocks[i]);
         extent_checksum_set(*inode, block.writable_view());
         Status s = write_block(where, block.view());
-        if (s != Status::Ok) return s;
-        if (!next_blocks.push_back(where) || !next_first.push_back(level_first[from])) return Status::OutOfMemory;
+        if (s != Status::Ok) [[unlikely]] return s;
+        if (!next_blocks.push_back(where) || !next_first.push_back(level_first[from])) [[unlikely]] return Status::OutOfMemory;
       }
       level_blocks.clear();
       level_first.clear();
       for (uint64_t i = 0; i < next_blocks.count(); ++i) {
-        if (!level_blocks.push_back(next_blocks[i]) || !level_first.push_back(next_first[i])) return Status::OutOfMemory;
+        if (!level_blocks.push_back(next_blocks[i]) || !level_first.push_back(next_first[i])) [[unlikely]] return Status::OutOfMemory;
       }
     }
     root.fill(0);
@@ -290,7 +290,7 @@ Status ExtFileSystem::ext_store(Inode* inode, const ExtentList& extents, BlockLi
   // blocks the smaller tree does not need
   for (uint64_t i = needed; i < nodes->count(); ++i) {
     const Status s = queue_free(inode, (*nodes)[i]);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   }
   while (nodes->count() > needed) nodes->remove_at(nodes->count() - 1);
   return Status::Ok;
@@ -310,7 +310,7 @@ Status ExtFileSystem::ext_map_range(Inode* inode, uint64_t first, uint32_t count
     const Status s = ext_lookup(*inode, first + i, &extent, &mapped, &hole_end);
     if (s != Status::Ok) return s;
     if (!mapped && create) break;
-    if (mapped && extent.unwritten && create) return Status::Unsupported;  // (writing into preallocated space would need the extent split and converted)
+    if (mapped && extent.unwritten && create) [[unlikely]] return Status::Unsupported;  // (writing into preallocated space would need the extent split and converted)
     const uint64_t position = first + i;
     const uint64_t available = mapped ? extent.block + extent.length - position : hole_end - position;
     const uint32_t run = static_cast<uint32_t>(available < count - i ? available : count - i);
@@ -324,7 +324,7 @@ Status ExtFileSystem::ext_map_range(Inode* inode, uint64_t first, uint32_t count
   ExtentList list(allocator_);
   BlockList nodes(allocator_);
   Status s = ext_load(*inode, &list, &nodes);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   const uint32_t capacity = ext_node_capacity();
   Status result = Status::Ok;
   bool changed = false;
@@ -432,14 +432,14 @@ Status ExtFileSystem::ext_free_from(Inode* inode, uint64_t keep) {
   ExtentList list(allocator_);
   BlockList nodes(allocator_);
   Status s = ext_load(*inode, &list, &nodes);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   bool changed = false;
   while (list.count() > 0) {
     Extent& last = list[list.count() - 1];
     if (last.block >= keep) {
       for (uint64_t k = 0; k < last.length; ++k) {
         s = queue_free(inode, last.start + k);
-        if (s != Status::Ok) return s;
+        if (s != Status::Ok) [[unlikely]] return s;
       }
       list.remove_at(list.count() - 1);
       changed = true;
@@ -449,7 +449,7 @@ Status ExtFileSystem::ext_free_from(Inode* inode, uint64_t keep) {
       const uint32_t kept = static_cast<uint32_t>(keep - last.block);
       for (uint64_t k = kept; k < last.length; ++k) {
         s = queue_free(inode, last.start + k);
-        if (s != Status::Ok) return s;
+        if (s != Status::Ok) [[unlikely]] return s;
       }
       last.length = kept;
       changed = true;

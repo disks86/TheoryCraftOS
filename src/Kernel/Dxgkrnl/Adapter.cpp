@@ -84,7 +84,7 @@ const char* text_pointer(ByteView text) { return reinterpret_cast<const char*>(t
 // back first, and the destination's device object is marked stale. The caller has checked the rectangles.
 NtStatus copy_subresources_cpu(VidMm& mm, Allocation& dst, uint32_t dst_level, uint32_t dst_layer, uint32_t dx, uint32_t dy, Allocation& src, uint32_t src_level, uint32_t src_layer, uint32_t sx,
                                uint32_t sy, uint32_t w, uint32_t h, uint32_t layers) {
-  if (!mm.read_back(src) || !mm.read_back(dst)) return status::kInvalidDeviceState;
+  if (!mm.read_back(src) || !mm.read_back(dst)) [[unlikely]] return status::kInvalidDeviceState;
   const Format f = src.desc().format;
   const uint32_t unit = is_compressed(f) ? 4 : 1;
   const uint64_t row_bytes = image_row_bytes(f, w), dst_pitch = image_row_bytes(f, graphics::mip_extent(dst.desc().width, dst_level)),
@@ -95,14 +95,14 @@ NtStatus copy_subresources_cpu(VidMm& mm, Allocation& dst, uint32_t dst_level, u
   for (uint32_t k = 0; k < layers; ++k) {
     const uint32_t layer = layers_down ? layers - 1 - k : k;
     uint64_t dst_at = 0, src_at = 0, bytes = 0;
-    if (!dst.subresource_range(dst_level, dst_layer + layer, &dst_at, &bytes) || !src.subresource_range(src_level, src_layer + layer, &src_at, &bytes)) return status::kInvalidParameter;
+    if (!dst.subresource_range(dst_level, dst_layer + layer, &dst_at, &bytes) || !src.subresource_range(src_level, src_layer + layer, &src_at, &bytes)) [[unlikely]] return status::kInvalidParameter;
     const bool bottom_up = same && dst_layer == src_layer && dy > sy;       // (overlapping rows: copy the ones that would be overwritten last)
     for (uint32_t i = 0; i < rows; ++i) {
       const uint32_t row = bottom_up ? rows - 1 - i : i;
       ByteView to;
       ConstByteView from;
       if (!dst.writable_backing().try_subview(dst_at + uint64_t{dy / unit + row} * dst_pitch + image_row_bytes(f, dx), row_bytes, &to) ||
-          !src.backing().try_subview(src_at + uint64_t{sy / unit + row} * src_pitch + image_row_bytes(f, sx), row_bytes, &from))
+          !src.backing().try_subview(src_at + uint64_t{sy / unit + row} * src_pitch + image_row_bytes(f, sx), row_bytes, &from)) [[unlikely]]
         return status::kInvalidParameter;
       to.copy_from(from);
     }
@@ -135,24 +135,24 @@ bool generate_levels_cpu(Allocation& a) {
           const uint32_t y0 = 2 * y < sh ? 2 * y : sh - 1, y1 = 2 * y + 1 < sh ? 2 * y + 1 : sh - 1, x0 = 2 * x < sw ? 2 * x : sw - 1, x1 = 2 * x + 1 < sw ? 2 * x + 1 : sw - 1;
           const uint64_t at[4] = {uint64_t{y0} * sw + x0, uint64_t{y0} * sw + x1, uint64_t{y1} * sw + x0, uint64_t{y1} * sw + x1};
           ByteView out;
-          if (!a.writable_backing().try_subview(to_at + (uint64_t{y} * dw + x) * bpp, bpp, &out)) return false;
+          if (!a.writable_backing().try_subview(to_at + (uint64_t{y} * dw + x) * bpp, bpp, &out)) [[unlikely]] return false;
           if (wide) {
             graphics::Vec4 sum = {0, 0, 0, 0};
             for (uint32_t k = 0; k < taps; ++k) {
               ConstByteView texel;
-              if (!a.backing().try_subview((k < 4 ? from_a : from_b) + at[k % 4] * bpp, bpp, &texel)) return false;
+              if (!a.backing().try_subview((k < 4 ? from_a : from_b) + at[k % 4] * bpp, bpp, &texel)) [[unlikely]] return false;
               ByteReader in(texel);
               sum = sum + graphics::decode_wide_pixel(wide_format, in);
             }
             ByteWriter w(out);
             graphics::encode_wide_pixel(wide_format, sum * (1.0f / static_cast<float>(taps)), w);
-            if (!w.ok()) return false;
+            if (!w.ok()) [[unlikely]] return false;
             continue;
           }
           uint32_t sum[4] = {};
           for (uint32_t k = 0; k < taps; ++k) {
             ConstByteView texel;
-            if (!a.backing().try_subview((k < 4 ? from_a : from_b) + at[k % 4] * bpp, bpp, &texel)) return false;
+            if (!a.backing().try_subview((k < 4 ? from_a : from_b) + at[k % 4] * bpp, bpp, &texel)) [[unlikely]] return false;
             for (uint32_t c = 0; c < 4; ++c) sum[c] += texel[c];
           }
           for (uint32_t c = 0; c < 4; ++c) out[c] = static_cast<uint8_t>((sum[c] + taps / 2) / taps);
@@ -430,7 +430,7 @@ class Adapter::StreamRunner {
     NtStatus s = write_back_targets();
     if (s == status::kSuccess) s = write_back_images();
     if (s == status::kSuccess) s = flush_keeping_state();
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
     resume_position_ = pass_position_;
     resume_commands_ = pass_commands_;
     replay_cursor_ = pass_cursors_.pipelines, replay_decoder_cursor_ = pass_cursors_.decoders;
@@ -445,7 +445,7 @@ class Adapter::StreamRunner {
   NtStatus ensure_cb() {
     if (cb_) return status::kSuccess;
     cb_ = adapter_.device_.create_command_buffer();
-    if (!cb_) return status::kNoMemory;
+    if (!cb_) [[unlikely]] return status::kNoMemory;
     // (the GPU may go on with it after submit: everything here reaches the memory of allocations through VidMm, which maps buffers and reads and writes images
     // through the device after every flush - ICommandBuffer::defer_completion)
     cb_->defer_completion(true);
@@ -510,11 +510,11 @@ class Adapter::StreamRunner {
   // constants go again with the next one). What a mirror or a write-back needs the device's contents for, in the middle of a stream.
   NtStatus flush_keeping_state() {
     NtStatus s = flush();
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
     constants_sent_ = false;
     if (!compute_) return status::kSuccess;
     s = ensure_cb();
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
     cb_->bind_compute_pipeline(compute_->pipeline());
     return status::kSuccess;
   }
@@ -562,7 +562,7 @@ class Adapter::StreamRunner {
   // The stream's last command buffer, its queries that are still to be written and the copies that wait for them, to the adapter: counted when something needs them.
   bool keep_results() {
     UniquePointer<PendingResults> r = UniquePointer<PendingResults>::make(adapter_.allocator_, adapter_.allocator_);
-    if (!r) return false;
+    if (!r) [[unlikely]] return false;
     r->cb = cb_;
     const auto keep = [&](const Allocation* a) {
       const uint64_t slot = slot_of(a);
@@ -635,7 +635,7 @@ class Adapter::StreamRunner {
       if ((read >> u & 1) || (texture_bound_[u] && !drawn_in_pass(u))) continue;
       const graphics::TextureView& v = texture_view_[source];
       const NtStatus s = lower_texture(u, texture_alloc_[source], texture_sampler_[source], graphics::TextureView{v.kind, v.base_level, v.level_count, v.first_layer, v.layer_count});
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
     }
     return status::kSuccess;
   }
@@ -644,7 +644,7 @@ class Adapter::StreamRunner {
     const bool views = (adapter_.caps_.features2 & graphics::kFeature2MipmappedLayers) != 0;
     for (uint32_t u = 0; u < graphics::kMaxTextureUnits; ++u) {
       if (!(mask >> u & 1)) continue;
-      if (!texture_bound_[u]) return refuse(__LINE__);
+      if (!texture_bound_[u]) [[unlikely]] return refuse(__LINE__);
       const Allocation* a = texture_alloc_[u];
       const graphics::TextureKind declared = p.texture_kind(u);
       graphics::TextureView view = texture_view_[u];
@@ -652,17 +652,17 @@ class Adapter::StreamRunner {
         // (a multisampled image to a Texture2DMS or Texture2DMSArray unit: its view of one layer or of several - kFeature3MultisampleArrays -, a depth buffer's samples with
         // kFeature3MultisampleDepthLoads)
         const uint32_t features3 = adapter_.caps_.features3;
-        if (!graphics::is_multisampled_kind(declared) || !(features3 & graphics::kFeature3MultisampleLoads)) return refuse(__LINE__);
-        if (a->is_depth() && !(features3 & graphics::kFeature3MultisampleDepthLoads)) return refuse(__LINE__);
+        if (!graphics::is_multisampled_kind(declared) || !(features3 & graphics::kFeature3MultisampleLoads)) [[unlikely]] return refuse(__LINE__);
+        if (a->is_depth() && !(features3 & graphics::kFeature3MultisampleDepthLoads)) [[unlikely]] return refuse(__LINE__);
         view.kind = declared;
-        if (!graphics::texture_view_fits(a->texture_kind(), a->layers(), 1, view)) return refuse(__LINE__);
+        if (!graphics::texture_view_fits(a->texture_kind(), a->layers(), 1, view)) [[unlikely]] return refuse(__LINE__);
         if (!(features3 & graphics::kFeature3MultisampleArrays)) {
-          if (a->layers() != 1) return refuse(__LINE__);
+          if (a->layers() != 1) [[unlikely]] return refuse(__LINE__);
           continue;   // (bound whole)
         }
         if (!exec_ || device_view_kind_[u] == declared) continue;
         const NtStatus s = ensure_cb();
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         cb_->bind_texture_view(u, a->image(), texture_sampler_[u], view);
         device_view_kind_[u] = declared;
         continue;
@@ -677,7 +677,7 @@ class Adapter::StreamRunner {
       }
       if (!exec_ || !views || device_view_kind_[u] == declared) continue;
       const NtStatus s = ensure_cb();
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
       cb_->bind_texture_view(u, a->image(), texture_sampler_[u], view);
       device_view_kind_[u] = declared;
     }
@@ -771,7 +771,7 @@ class Adapter::StreamRunner {
     Allocation* a = alloc(index);
     const uint64_t bytes = uint64_t{query_values(kind)} * 8;
     if (!a || !a->is_query_result() || offset % 8 || bytes > a->desc().size || offset > a->desc().size - bytes) return kBad;
-    if (!exec_ && collected_uses_ && !note_use(a)) return status::kNoMemory;   // (a query writes it: a use, for the deferred copies)
+    if (!exec_ && collected_uses_ && !note_use(a)) [[unlikely]] return status::kNoMemory;   // (a query writes it: a use, for the deferred copies)
     if (exec_ && accumulate && a->results_pending()) adapter_.complete_pending_results(*a, offset, bytes);   // (it adds to what is there: that has to be there)
     // (no two open queries write the same bytes)
     for (const StreamQuery& q : queries_.view())
@@ -786,8 +786,8 @@ class Adapter::StreamRunner {
     q.accumulate = accumulate;
     if (!exec_) return queries_.push_back(q) ? status::kSuccess : status::kNoMemory;
     const NtStatus s = ensure_cb();   // (before the query is in the list: ensure_cb begins segments of those already open)
-    if (s != status::kSuccess) return s;
-    if (!queries_.push_back(q)) return status::kNoMemory;
+    if (s != status::kSuccess) [[unlikely]] return s;
+    if (!queries_.push_back(q)) [[unlikely]] return status::kNoMemory;
     begin_segment(queries_[queries_.count() - 1]);
     return status::kSuccess;
   }
@@ -906,7 +906,7 @@ class Adapter::StreamRunner {
     if (s == status::kSuccess && depth) s = resident(*depth);
     for (uint32_t n = 0; n < extra_count && s == status::kSuccess; ++n) s = resident(*extras[n]);
     if (s == status::kSuccess) s = ensure_cb();
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
     graphics::RenderPassBegin pass;
     pass.color = color->image();
     pass.depth = depth ? depth->image() : nullptr;
@@ -944,7 +944,7 @@ class Adapter::StreamRunner {
       bound_compute_ = true;
       if (exec_) {
         const NtStatus s = ensure_cb();
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         cb_->bind_compute_pipeline(compute_->pipeline());
       }
       return status::kSuccess;
@@ -953,7 +953,7 @@ class Adapter::StreamRunner {
     bound_compute_ = false;
     if (exec_) {
       const NtStatus s = ensure_cb();
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
       cb_->bind_pipeline(pipeline_->pipeline());
     }
     return status::kSuccess;
@@ -998,22 +998,22 @@ class Adapter::StreamRunner {
   // ResolveRegion's copy of samples: a region of a multisampled image (colour, or depth with its stencil) into another of its format, samples and size kind (one level, one layer).
   NtStatus copy_samples(ByteReader& p, uint32_t to_index, uint32_t from_index) {
     const uint32_t sx = p.le32(), sy = p.le32(), w = p.le32(), h = p.le32(), dx = p.le32(), dy = p.le32();
-    if (!exact(p) || in_pass_ || !(adapter_.caps_.features2 & graphics::kFeature2SampleCopies)) return refuse(__LINE__);
+    if (!exact(p) || in_pass_ || !(adapter_.caps_.features2 & graphics::kFeature2SampleCopies)) [[unlikely]] return refuse(__LINE__);
     Allocation* to = alloc(to_index);
     Allocation* from = alloc(from_index);
-    if (!to || !from || to == from || !to->is_image() || !from->is_image() || to->is_staging() || from->is_staging() || !use(to, state::kResolveDest) || !use(from, state::kResolveSource)) return refuse(__LINE__);
+    if (!to || !from || to == from || !to->is_image() || !from->is_image() || to->is_staging() || from->is_staging() || !use(to, state::kResolveDest) || !use(from, state::kResolveSource)) [[unlikely]] return refuse(__LINE__);
     if (to->desc().format != from->desc().format || to->desc().samples != from->desc().samples || from->desc().samples < 2 || to->mip_levels() != 1 || from->mip_levels() != 1 ||
-        to->layers() != 1 || from->layers() != 1)
+        to->layers() != 1 || from->layers() != 1) [[unlikely]]
       return refuse(__LINE__);
     if (w == 0 || h == 0 || sx > from->desc().width || w > from->desc().width - sx || sy > from->desc().height || h > from->desc().height - sy || dx > to->desc().width ||
-        w > to->desc().width - dx || dy > to->desc().height || h > to->desc().height - dy)
+        w > to->desc().width - dx || dy > to->desc().height || h > to->desc().height - dy) [[unlikely]]
       return refuse(__LINE__);
     unbind_textures_of(to);
     if (!exec_) return status::kSuccess;
     NtStatus s = resident(*to);
     if (s == status::kSuccess) s = resident(*from);
     if (s == status::kSuccess) s = ensure_cb();
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
     cb_->copy_samples(to->image(), from->image(), {static_cast<int32_t>(sx), static_cast<int32_t>(sy), w, h}, dx, dy);
     mm_.note_gpu_write(*to);
     return status::kSuccess;
@@ -1035,7 +1035,7 @@ class Adapter::StreamRunner {
       so_alloc_[slot] = nullptr;
       if (!exec_) return status::kSuccess;
       const NtStatus s = ensure_cb();
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
       cb_->bind_stream_output(slot, nullptr, 0);
       return status::kSuccess;
     }
@@ -1048,7 +1048,7 @@ class Adapter::StreamRunner {
     if (!exec_) return status::kSuccess;
     NtStatus s = resident(*a);
     if (s == status::kSuccess) s = ensure_cb();
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
     cb_->bind_stream_output(slot, a->buffer(), append ? graphics::kStreamOutputAppend : offset, end == kStreamOutputNoEnd ? graphics::kStreamOutputNoEnd : end);
     return status::kSuccess;
   }
@@ -1066,7 +1066,7 @@ class Adapter::StreamRunner {
     if (!exec_) return status::kSuccess;
     NtStatus s = resident(*a);
     if (s == status::kSuccess) s = ensure_cb();
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
     cb_->bind_storage_buffer(slot, a->buffer(), offset, size);
     return status::kSuccess;
   }
@@ -1085,11 +1085,11 @@ class Adapter::StreamRunner {
       skip_draw_ = false;
       return status::kSuccess;
     }
-    if (!images_fit(*compute_)) return refuse(__LINE__);   // (the storage images it declares: bound, and of what it declared)
-    if (both_planes(compute_->texture_mask())) return refuse(__LINE__);   // (a depth buffer's two planes at once)
+    if (!images_fit(*compute_)) [[unlikely]] return refuse(__LINE__);   // (the storage images it declares: bound, and of what it declared)
+    if (both_planes(compute_->texture_mask())) [[unlikely]] return refuse(__LINE__);   // (a depth buffer's two planes at once)
     if (x == 0 || y == 0 || z == 0 || !exec_) return status::kSuccess;
     const NtStatus s = ensure_cb();
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
     align_planes(compute_->texture_mask(), graphics::kMaxTextureUnits);
     cb_->dispatch(x, y, z);
     for (uint32_t slot = 0; slot < graphics::kMaxStorageBuffers; ++slot)
@@ -1109,7 +1109,7 @@ class Adapter::StreamRunner {
       vertex_offset_[slot] = 0;
       if (!exec_ || !(adapter_.caps_.features3 & graphics::kFeature3NullVertexBuffers)) return status::kSuccess;
       const NtStatus s = ensure_cb();
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
       cb_->bind_vertex_buffer_slot(slot, nullptr, 0);
       return status::kSuccess;
     }
@@ -1120,7 +1120,7 @@ class Adapter::StreamRunner {
     if (!exec_) return status::kSuccess;
     NtStatus s = resident(*a);
     if (s == status::kSuccess) s = ensure_cb();
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
     cb_->bind_vertex_buffer_slot(slot, a->buffer(), offset);
     return status::kSuccess;
   }
@@ -1137,7 +1137,7 @@ class Adapter::StreamRunner {
     if (!exec_) return status::kSuccess;
     NtStatus s = resident(*a);
     if (s == status::kSuccess) s = ensure_cb();
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
     cb_->bind_index_buffer(a->buffer(), type == 1 ? graphics::IndexType::Uint32 : graphics::IndexType::Uint16, offset);
     return status::kSuccess;
   }
@@ -1151,7 +1151,7 @@ class Adapter::StreamRunner {
     alignas(16) uint8_t block[graphics::kMaxPushConstantBytes];   // (the device reads vec4s: an aligned copy, of the bytes pushed)
     if (!ByteView(block, sizeof(block)).first(count).copy_from(data)) return kBad;
     const NtStatus s = ensure_cb();
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
     cb_->push_constants(block, count);
     return status::kSuccess;
   }
@@ -1170,8 +1170,8 @@ class Adapter::StreamRunner {
     if (has_view && p.ok() && !p.at_end()) {
       anisotropy = p.le32(), custom = p.le32();
       for (float& c : border_rgba) c = bits_float(p.le32());
-      if (!p.ok() || anisotropy < 1 || anisotropy > graphics::kMaxAnisotropy || custom > 1) return refuse(__LINE__);
-      if (!(adapter_.caps_.features2 & graphics::kFeature2SamplerState)) return refuse(__LINE__);
+      if (!p.ok() || anisotropy < 1 || anisotropy > graphics::kMaxAnisotropy || custom > 1) [[unlikely]] return refuse(__LINE__);
+      if (!(adapter_.caps_.features2 & graphics::kFeature2SamplerState)) [[unlikely]] return refuse(__LINE__);
     }
     graphics::AddressMode mode_u, mode_v;
     graphics::BorderColor border, no_border;
@@ -1179,28 +1179,28 @@ class Adapter::StreamRunner {
     bool stencil = false;
     graphics::SamplerDesc sampler;
     if (!exact(p) || unit >= adapter_.caps_.max_texture_units || !decode_filter_word(filter, &sampler) || !decode_address_word(au, &mode_u, &border) || !decode_address_word(av, &mode_v, &no_border) ||
-        mip > 2 || !decode_texture_view_word(view, &compare, &stencil))
+        mip > 2 || !decode_texture_view_word(view, &compare, &stencil)) [[unlikely]]
       return refuse(__LINE__);
     // (a filter of magnification of its own, a minimum or maximum, coordinates in texels: the device's kFeature2SeparateFilters, kFeature2SamplerReductions, kFeature2UnnormalizedCoordinates)
     const uint32_t needs = graphics::sampler_features2(sampler);
-    if ((adapter_.caps_.features2 & needs) != needs) return refuse(__LINE__);
+    if ((adapter_.caps_.features2 & needs) != needs) [[unlikely]] return refuse(__LINE__);
     if (!(adapter_.caps_.features & graphics::kFeatureAddressModes)) mode_u = base_address_mode(mode_u), mode_v = base_address_mode(mode_v);   // (the device has wrap and clamp alone)
-    if (!finite_within(bias, 100.0f) || !finite_within(min_lod, 100.0f) || !finite_within(max_lod, 1000.0f)) return refuse(__LINE__);
+    if (!finite_within(bias, 100.0f) || !finite_within(min_lod, 100.0f) || !finite_within(max_lod, 1000.0f)) [[unlikely]] return refuse(__LINE__);
     Allocation* a = alloc(index);
-    if (!a || !a->is_image() || !(a->desc().flags & kAllocTexture) || a->is_staging() || !use(a, state::kPixelShaderResource | state::kNonPixelShaderResource)) return refuse(__LINE__);
-    if (stencil && !(a->is_depth() && a->desc().format == Format::D24S8)) return refuse(__LINE__);   // (the stencil plane of a depth buffer that has one)
+    if (!a || !a->is_image() || !(a->desc().flags & kAllocTexture) || a->is_staging() || !use(a, state::kPixelShaderResource | state::kNonPixelShaderResource)) [[unlikely]] return refuse(__LINE__);
+    if (stencil && !(a->is_depth() && a->desc().format == Format::D24S8)) [[unlikely]] return refuse(__LINE__);   // (the stencil plane of a depth buffer that has one)
     // (the view: levels and layers the image has - all of them without one, or on a device that has no views)
     const bool views = (adapter_.caps_.features2 & graphics::kFeature2MipmappedLayers) != 0;
     if (level_count == 0 && base_level < a->mip_levels()) level_count = a->mip_levels() - base_level;
     if (layer_count == 0 && first_layer < a->layers()) layer_count = a->layers() - first_layer;
-    if (base_level >= a->mip_levels() || level_count > a->mip_levels() - base_level || first_layer >= a->layers() || layer_count > a->layers() - first_layer) return refuse(__LINE__);
-    if (a->texture_kind() == graphics::TextureKind::Texture3D && (first_layer != 0 || layer_count != a->layers())) return refuse(__LINE__);   // (a volume's view has all its slices)
-    if (!views && (base_level != 0 || level_count != a->mip_levels() || first_layer != 0 || layer_count != a->layers())) return refuse(__LINE__);
+    if (base_level >= a->mip_levels() || level_count > a->mip_levels() - base_level || first_layer >= a->layers() || layer_count > a->layers() - first_layer) [[unlikely]] return refuse(__LINE__);
+    if (a->texture_kind() == graphics::TextureKind::Texture3D && (first_layer != 0 || layer_count != a->layers())) [[unlikely]] return refuse(__LINE__);   // (a volume's view has all its slices)
+    if (!views && (base_level != 0 || level_count != a->mip_levels() || first_layer != 0 || layer_count != a->layers())) [[unlikely]] return refuse(__LINE__);
     texture_bound_[unit] = true;
     texture_alloc_[unit] = a;
     texture_stencil_[unit] = stencil;
     texture_view_[unit] = graphics::TextureView{a->texture_kind(), base_level, level_count, first_layer, layer_count};
-    if (in_pass_ && drawn_in_pass(unit)) {   // (a pass may not sample what it draws into; other levels and layers of its targets it may)
+    if (in_pass_ && drawn_in_pass(unit)) [[unlikely]] {   // (a pass may not sample what it draws into; other levels and layers of its targets it may)
       texture_bound_[unit] = false;
       return refuse(__LINE__);
     }
@@ -1220,7 +1220,7 @@ class Adapter::StreamRunner {
     if (!exec_) return status::kSuccess;
     NtStatus s = resident(*a);
     if (s == status::kSuccess) s = ensure_cb();
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
     if (views) {
       // (the image's own kind; a draw or dispatch binds it again of the kind its shader declares when that is another: fit_textures)
       graphics::TextureView whole = texture_view_[unit];
@@ -1281,30 +1281,30 @@ class Adapter::StreamRunner {
   NtStatus set_depth_bounds(ByteReader& p) {
     const uint32_t enable = p.le32();
     const float min = bits_float(p.le32()), max = bits_float(p.le32());
-    if (!exact(p) || enable > 1 || !(min >= 0.0f && min <= 1.0f) || !(max >= 0.0f && max <= 1.0f)) return refuse(__LINE__);   // (NaN fails both)
-    if (!(adapter_.caps_.features2 & graphics::kFeature2DepthBounds)) return refuse(__LINE__);
+    if (!exact(p) || enable > 1 || !(min >= 0.0f && min <= 1.0f) || !(max >= 0.0f && max <= 1.0f)) [[unlikely]] return refuse(__LINE__);   // (NaN fails both)
+    if (!(adapter_.caps_.features2 & graphics::kFeature2DepthBounds)) [[unlikely]] return refuse(__LINE__);
     raster_.depth_bounds = enable != 0, raster_.depth_min = min, raster_.depth_max = max;
     raster_used_ = true, raster_sent_ = false;
     return status::kSuccess;
   }
   NtStatus set_sample_positions(ByteReader& p) {
     const uint32_t samples = p.le32(), pixels = p.le32();
-    if (!p.ok() || !(adapter_.caps_.features2 & graphics::kFeature2SamplePositions)) return refuse(__LINE__);
+    if (!p.ok() || !(adapter_.caps_.features2 & graphics::kFeature2SamplePositions)) [[unlikely]] return refuse(__LINE__);
     RasterState next = raster_;
     if (pixels == 0) {
-      if (!exact(p) || samples != 0) return refuse(__LINE__);
+      if (!exact(p) || samples != 0) [[unlikely]] return refuse(__LINE__);
       next.samples = next.pixels = 0;
     } else {
       // (1, 2, 4, 8 or 16 samples - a count the adapter has, or one -, one pixel or a quad of four, at most 16 positions)
-      if ((pixels != 1 && pixels != 4) || (samples != 1 && samples != 2 && samples != 4 && samples != 8 && samples != 16) || samples * pixels > graphics::kMaxSamplePositions) return refuse(__LINE__);
-      if (samples > 1 && !(adapter_.caps_.sample_counts >> samples & 1)) return refuse(__LINE__);
+      if ((pixels != 1 && pixels != 4) || (samples != 1 && samples != 2 && samples != 4 && samples != 8 && samples != 16) || samples * pixels > graphics::kMaxSamplePositions) [[unlikely]] return refuse(__LINE__);
+      if (samples > 1 && !(adapter_.caps_.sample_counts >> samples & 1)) [[unlikely]] return refuse(__LINE__);
       for (uint32_t k = 0; k < samples * pixels; ++k) {
         const uint32_t w = p.le32();
         const int8_t x = static_cast<int8_t>(w & 0xFF), y = static_cast<int8_t>(w >> 8 & 0xFF);
-        if (!p.ok() || (w >> 16) != 0 || x < -8 || x > 7 || y < -8 || y > 7) return refuse(__LINE__);
+        if (!p.ok() || (w >> 16) != 0 || x < -8 || x > 7 || y < -8 || y > 7) [[unlikely]] return refuse(__LINE__);
         next.positions[k] = {x, y};
       }
-      if (!exact(p)) return refuse(__LINE__);
+      if (!exact(p)) [[unlikely]] return refuse(__LINE__);
       next.samples = samples, next.pixels = pixels;
     }
     raster_ = next;
@@ -1313,8 +1313,8 @@ class Adapter::StreamRunner {
   }
   NtStatus set_view_instance(ByteReader& p) {
     const uint32_t view = p.le32(), viewport = p.le32(), layer = p.le32();
-    if (!exact(p) || view >= kMaxViewInstances || viewport >= graphics::kMaxViewports || layer >= 2048) return refuse(__LINE__);
-    if (!(adapter_.caps_.features2 & graphics::kFeature2ViewInstancing)) return refuse(__LINE__);
+    if (!exact(p) || view >= kMaxViewInstances || viewport >= graphics::kMaxViewports || layer >= 2048) [[unlikely]] return refuse(__LINE__);
+    if (!(adapter_.caps_.features2 & graphics::kFeature2ViewInstancing)) [[unlikely]] return refuse(__LINE__);
     raster_.view = view, raster_.viewport_offset = viewport, raster_.layer_offset = layer;
     raster_used_ = true, raster_sent_ = false;
     return status::kSuccess;
@@ -1322,14 +1322,14 @@ class Adapter::StreamRunner {
   NtStatus set_shading_rate(ByteReader& p) {
     const uint32_t rate = p.le32(), primitive = p.le32(), image = p.le32(), index = p.le32();
     const uint32_t last = static_cast<uint32_t>(graphics::ShadingRateCombiner::Sum);
-    if (!exact(p) || !graphics::valid_shading_rate(rate) || primitive > last || image > last) return refuse(__LINE__);
-    if (!(adapter_.caps_.features2 & graphics::kFeature2ShadingRate)) return refuse(__LINE__);
+    if (!exact(p) || !graphics::valid_shading_rate(rate) || primitive > last || image > last) [[unlikely]] return refuse(__LINE__);
+    if (!(adapter_.caps_.features2 & graphics::kFeature2ShadingRate)) [[unlikely]] return refuse(__LINE__);
     Allocation* a = nullptr;
     if (index != kNoAllocation) {
       // (an R8_UINT texture of one level, one layer and one sample, which no shader of the draws writes: D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE)
       a = alloc(index);
       if (!a || !a->is_image() || a->is_staging() || a->is_depth() || a->desc().format != Format::R8Uint || a->desc().samples > 1 || a->mip_levels() != 1 || a->layers() != 1 ||
-          !use(a, state::kShadingRateSource))
+          !use(a, state::kShadingRateSource)) [[unlikely]]
         return refuse(__LINE__);
     }
     raster_.rate = rate;
@@ -1344,7 +1344,7 @@ class Adapter::StreamRunner {
     if (!raster_used_ || raster_sent_) return status::kSuccess;
     if (raster_.rate_image) {
       const NtStatus s = resident(*raster_.rate_image);
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
     }
     const uint32_t features2 = adapter_.caps_.features2;
     if (features2 & graphics::kFeature2DepthBounds) cb_->set_depth_bounds(raster_.depth_bounds, raster_.depth_min, raster_.depth_max);
@@ -1372,10 +1372,10 @@ class Adapter::StreamRunner {
         return kBad;
     }
     if (!exact(p) || count == 0) return kBad;
-    if (count > 1 && !(adapter_.caps_.features2 & graphics::kFeature2Viewports)) return refuse(__LINE__);
+    if (count > 1 && !(adapter_.caps_.features2 & graphics::kFeature2Viewports)) [[unlikely]] return refuse(__LINE__);
     if (!exec_) return status::kSuccess;
     const NtStatus s = ensure_cb();
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
     if (count == 1) cb_->set_viewport(list[0]);
     else cb_->set_viewports(ArrayView<const graphics::Viewport>(list, count));
     return status::kSuccess;
@@ -1393,10 +1393,10 @@ class Adapter::StreamRunner {
       list[count++] = {x, y, w, h};
     }
     if (!exact(p) || count == 0) return kBad;
-    if (count > 1 && !(adapter_.caps_.features2 & graphics::kFeature2Viewports)) return refuse(__LINE__);
+    if (count > 1 && !(adapter_.caps_.features2 & graphics::kFeature2Viewports)) [[unlikely]] return refuse(__LINE__);
     if (!exec_) return status::kSuccess;
     const NtStatus s = ensure_cb();
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
     if (count == 1) cb_->set_scissor(list[0]);
     else cb_->set_scissors(ArrayView<const graphics::Rect2D>(list, count));
     return status::kSuccess;
@@ -1425,16 +1425,16 @@ class Adapter::StreamRunner {
       instance_count = p.le32();
       first_instance = p.le32();
     }
-    if (!exact(p) || !in_pass_ || !pipeline_) return refuse(__LINE__);
-    if (instanced && (!(adapter_.caps_.features & graphics::kFeatureInstancing) || instance_count == 0 || instance_count > (1u << 20))) return refuse(__LINE__);
-    if (topology_ >= Topology::LineList && topology_ <= Topology::PointList && !(adapter_.caps_.features & graphics::kFeatureLines)) return refuse(__LINE__);
+    if (!exact(p) || !in_pass_ || !pipeline_) [[unlikely]] return refuse(__LINE__);
+    if (instanced && (!(adapter_.caps_.features & graphics::kFeatureInstancing) || instance_count == 0 || instance_count > (1u << 20))) [[unlikely]] return refuse(__LINE__);
+    if (topology_ >= Topology::LineList && topology_ <= Topology::PointList && !(adapter_.caps_.features & graphics::kFeatureLines)) [[unlikely]] return refuse(__LINE__);
     // Patches go with a hull and a domain shader that take that many control points, and those shaders go with patches (and with no geometry shader).
-    if (is_patch_list(topology_) != pipeline_->has_tessellation()) return refuse(__LINE__);
+    if (is_patch_list(topology_) != pipeline_->has_tessellation()) [[unlikely]] return refuse(__LINE__);
     if (pipeline_->has_stream_output())   // (every buffer the declaration writes needs a target)
       for (uint32_t b = 0; b < graphics::kMaxStreamOutputBuffers; ++b)
-        if ((pipeline_->stream_output_buffers() >> b & 1) && !so_bound_[b]) return refuse(__LINE__);
-    if (is_adjacency(topology_) && !pipeline_->has_geometry()) return refuse(__LINE__);   // (only a geometry shader takes the neighbours)
-    if (pipeline_->has_tessellation() && (patch_points(topology_) != pipeline_->tess_input_points() || pipeline_->has_geometry())) return refuse(__LINE__);
+        if ((pipeline_->stream_output_buffers() >> b & 1) && !so_bound_[b]) [[unlikely]] return refuse(__LINE__);
+    if (is_adjacency(topology_) && !pipeline_->has_geometry()) [[unlikely]] return refuse(__LINE__);   // (only a geometry shader takes the neighbours)
+    if (pipeline_->has_tessellation() && (patch_points(topology_) != pipeline_->tess_input_points() || pipeline_->has_geometry())) [[unlikely]] return refuse(__LINE__);
     if (const NtStatus filled = fill_unread_units(*pipeline_)) return filled;
     {   // (bound, and of the kinds the shaders declare: the units they read, all below the count where they do not say which)
       const uint32_t below = pipeline_->texture_count() >= 32 ? ~0u : (1u << pipeline_->texture_count()) - 1;
@@ -1444,23 +1444,23 @@ class Adapter::StreamRunner {
       skip_draw_ = false;
       return status::kSuccess;
     }
-    if (both_planes(pipeline_->declared_units())) return refuse(__LINE__);   // (a depth buffer's two planes at once, read by the shaders)
-    if (pipeline_->color_target_count() > pass_target_count_) return refuse(__LINE__);
+    if (both_planes(pipeline_->declared_units())) [[unlikely]] return refuse(__LINE__);   // (a depth buffer's two planes at once, read by the shaders)
+    if (pipeline_->color_target_count() > pass_target_count_) [[unlikely]] return refuse(__LINE__);
     if (pipeline_->storage_mask().any())   // (most pipelines read none: not 256 slots looked at for every draw)
       for (uint32_t slot = 0; slot < graphics::kMaxStorageBuffers; ++slot)
-        if (pipeline_->storage_mask().test(slot) && !uav_bound_[slot]) return refuse(__LINE__);   // (a buffer the shaders read must be bound)
-    if (!images_fit(*pipeline_)) return refuse(__LINE__);   // (the storage images the shaders declare)
+        if (pipeline_->storage_mask().test(slot) && !uav_bound_[slot]) [[unlikely]] return refuse(__LINE__);   // (a buffer the shaders read must be bound)
+    if (!images_fit(*pipeline_)) [[unlikely]] return refuse(__LINE__);   // (the storage images the shaders declare)
     if (pipeline_->blends()) {   // (an integer target takes no blending)
-      if (is_integer(pass_color_->desc().format)) return refuse(__LINE__);
+      if (is_integer(pass_color_->desc().format)) [[unlikely]] return refuse(__LINE__);
       for (uint32_t n = 0; n + 1 < pass_target_count_; ++n)
-        if (pass_extra_[n] && is_integer(pass_extra_[n]->desc().format)) return refuse(__LINE__);
+        if (pass_extra_[n] && is_integer(pass_extra_[n]->desc().format)) [[unlikely]] return refuse(__LINE__);
     }
     if (pipeline_->has_geometry()) {   // (the geometry shader takes the primitives the draw makes)
       const graphics::GeometryPrimitive made = topology_ == Topology::LineListAdjacency ? graphics::GeometryPrimitive::LineAdjacency
                                                : topology_ == Topology::TriangleListAdjacency ? graphics::GeometryPrimitive::TriangleAdjacency
                                                : topology_ == Topology::LineList || topology_ == Topology::LineStrip ? graphics::GeometryPrimitive::Line
                                                : topology_ == Topology::PointList ? graphics::GeometryPrimitive::Point : graphics::GeometryPrimitive::Triangle;
-      if (made != pipeline_->geometry_input()) return refuse(__LINE__);
+      if (made != pipeline_->geometry_input()) [[unlikely]] return refuse(__LINE__);
     }
     const bool vertices = pipeline_->attribute_count() > 0;
     // Every vertex buffer the attributes read is bound (or the slot reads zeros: kFeature3NullVertexBuffers), and the vertices the draw reads (per vertex) and the instances
@@ -1469,7 +1469,7 @@ class Adapter::StreamRunner {
     for (uint32_t slot = 0; slot < graphics::kMaxVertexBuffers; ++slot) {
       if (!(pipeline_->vertex_slots() >> slot & 1)) continue;
       if (!vertex_[slot]) {
-        if (!null_slots) return refuse(__LINE__);
+        if (!null_slots) [[unlikely]] return refuse(__LINE__);
         continue;
       }
       const uint64_t stride = pipeline_->slot_stride(slot), extent = pipeline_->slot_extent(slot);
@@ -1477,17 +1477,17 @@ class Adapter::StreamRunner {
         // (the last element an instance reads: the attributes that step slowest stop soonest; one that never steps reads first_instance)
         const uint32_t rate = pipeline_->slot_step_rate(slot);
         const uint64_t last = uint64_t{first_instance} + (rate ? (instance_count - 1) / rate : 0);
-        if (vertex_offset_[slot] + last * stride + extent > vertex_[slot]->desc().size) return refuse(__LINE__);
+        if (vertex_offset_[slot] + last * stride + extent > vertex_[slot]->desc().size) [[unlikely]] return refuse(__LINE__);
       }
       if (!indexed && (pipeline_->per_vertex_slots() >> slot & 1) && count) {
         const uint64_t last = uint64_t{first} + count - 1;   // (times a stride of at most 2048: < 2^44)
-        if (vertex_offset_[slot] + last * stride + extent > vertex_[slot]->desc().size) return refuse(__LINE__);
+        if (vertex_offset_[slot] + last * stride + extent > vertex_[slot]->desc().size) [[unlikely]] return refuse(__LINE__);
       }
     }
     if (indexed) {
-      if (!index_) return refuse(__LINE__);
+      if (!index_) [[unlikely]] return refuse(__LINE__);
       const uint64_t end = uint64_t{first} + count;   // (< 2^33, times a 4-byte index < 2^35)
-      if (index_offset_ + end * index_bytes_ > index_->desc().size) return refuse(__LINE__);
+      if (index_offset_ + end * index_bytes_ > index_->desc().size) [[unlikely]] return refuse(__LINE__);
     }
     if (count == 0) return status::kSuccess;
     if (!exec_) return status::kSuccess;
@@ -1514,24 +1514,24 @@ class Adapter::StreamRunner {
           if (raw > high) high = raw;
           any = true;
         }
-        if (!in.ok()) return refuse(__LINE__);
+        if (!in.ok()) [[unlikely]] return refuse(__LINE__);
         known.allocation = index_->id(), known.version = index_->version(), known.offset = start, known.count = count;
         known.index_bytes = static_cast<uint8_t>(index_bytes_), known.cut = cut;
         known.low = low, known.high = high, known.any = any, known.valid = cacheable;
       }
       int64_t highest = -1;
       if (known.any) {
-        if (int64_t{known.low} + vertex_offset < 0) return refuse(__LINE__);
+        if (int64_t{known.low} + vertex_offset < 0) [[unlikely]] return refuse(__LINE__);
         highest = int64_t{known.high} + vertex_offset;
       }
       for (uint32_t slot = 0; slot < graphics::kMaxVertexBuffers; ++slot)
         if ((pipeline_->per_vertex_slots() >> slot & 1) && vertex_[slot] && highest >= 0 &&
-            vertex_offset_[slot] + static_cast<uint64_t>(highest) * pipeline_->slot_stride(slot) + pipeline_->slot_extent(slot) > vertex_[slot]->desc().size)
+            vertex_offset_[slot] + static_cast<uint64_t>(highest) * pipeline_->slot_stride(slot) + pipeline_->slot_extent(slot) > vertex_[slot]->desc().size) [[unlikely]]
           return refuse(__LINE__);
     }
     NtStatus s = ensure_cb();
     if (s == status::kSuccess) s = apply_raster();
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
     align_planes(pipeline_->declared_units(), pipeline_->texture_count());
     if (topology_ == Topology::TriangleStrip || topology_ == Topology::TriangleFan || topology_ == Topology::LineStrip) {
       const NtStatus expanded = draw_expanded(indexed, count, first, vertex_offset, instance_count, first_instance);
@@ -1606,7 +1606,7 @@ class Adapter::StreamRunner {
           continue;
         }
         if (emitted + 2 > kMaxExpandedIndices) return kBad;
-        if (!out.put32(run[0]) || !out.put32(v)) return status::kNoMemory;
+        if (!out.put32(run[0]) || !out.put32(v)) [[unlikely]] return status::kNoMemory;
         emitted += 2;
         run[0] = v;
         continue;
@@ -1627,7 +1627,7 @@ class Adapter::StreamRunner {
       }
       ++strip_triangle_;
       if (emitted + 3 > kMaxExpandedIndices) return kBad;
-      if (!out.put32(a) || !out.put32(b) || !out.put32(c)) return status::kNoMemory;
+      if (!out.put32(a) || !out.put32(b) || !out.put32(c)) [[unlikely]] return status::kNoMemory;
       emitted += 3;
     }
     strip_triangle_ = 0;
@@ -1637,13 +1637,13 @@ class Adapter::StreamRunner {
       if (q.open) q.vertex_adjust += more;
     if (emitted == 0) return status::kSuccess;
     graphics::IBuffer* buffer = adapter_.device_.create_buffer(out.size(), graphics::kBufferIndex);
-    if (!buffer) return status::kNoMemory;
-    if (!transient_.push_back(buffer)) {
+    if (!buffer) [[unlikely]] return status::kNoMemory;
+    if (!transient_.push_back(buffer)) [[unlikely]] {
       adapter_.device_.destroy_buffer(buffer);
       return status::kNoMemory;
     }
     ByteView mapped = buffer->map();
-    if (mapped.size() < out.size()) return status::kNoMemory;
+    if (mapped.size() < out.size()) [[unlikely]] return status::kNoMemory;
     mapped.first(out.size()).copy_from(out.view());
     buffer->unmap();
     set_device_topology(lines ? graphics::PrimitiveTopology::LineList : graphics::PrimitiveTopology::TriangleList);
@@ -1698,10 +1698,10 @@ class Adapter::StreamRunner {
     if (dst != src && df == sf && !is_compressed(sf) && device_kept(dst) && device_kept(src)) {
       NtStatus s = resident(*dst);
       if (s == status::kSuccess) s = resident(*src);
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
       if (dst->image() && src->image() && dst->image()->copies_from(*src->image())) {
         s = ensure_cb();
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         for (uint32_t k = 0; k < layers; ++k)
           cb_->copy_image(dst->image(), dst_level, dst_layer + k, dx, dy, src->image(), src_level, src_layer + k, {static_cast<int32_t>(sx), static_cast<int32_t>(sy), w, h});
         mm_.note_gpu_write(*dst);
@@ -1737,9 +1737,9 @@ class Adapter::StreamRunner {
     NtStatus s = flush();
     if (s == status::kSuccess) s = resident(*dst);
     if (s == status::kSuccess) s = resident(*src);
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
     for (uint32_t k = 0; k < layers; ++k)
-      if (!dst->image()->copy_subresource(*src->image(), dst_level, dst_layer + k, src_level, src_layer + k, planes)) return status::kInvalidDeviceState;
+      if (!dst->image()->copy_subresource(*src->image(), dst_level, dst_layer + k, src_level, src_layer + k, planes)) [[unlikely]] return status::kInvalidDeviceState;
     mm_.note_gpu_write(*dst);
     unbind_textures_of(dst);
     return status::kSuccess;
@@ -1760,19 +1760,19 @@ class Adapter::StreamRunner {
     if (!exec_) return status::kSuccess;
     NtStatus s = flush();
     if (s == status::kSuccess) s = resident(*image);
-    if (s != status::kSuccess) return s;
-    if (!mm_.read_back(*buffer)) return status::kInvalidDeviceState;
+    if (s != status::kSuccess) [[unlikely]] return s;
+    if (!mm_.read_back(*buffer)) [[unlikely]] return status::kInvalidDeviceState;
     // (the whole plane of the subresource: read, changed in the rectangle - or copied out of it -, written back)
     const uint64_t count = uint64_t{level_w} * level_h;
     PlaneScratch scratch(adapter_.allocator_, stencil_plane ? 0 : count, stencil_plane ? count : 0);
-    if (scratch.depth.size() + scratch.stencil.size() != count) return status::kNoMemory;
+    if (scratch.depth.size() + scratch.stencil.size() != count) [[unlikely]] return status::kNoMemory;
     graphics::IImage* device_image = image->image();
-    if (!device_image->read_depth_subresource(level, layer, scratch.depth, scratch.stencil)) return status::kInvalidDeviceState;
+    if (!device_image->read_depth_subresource(level, layer, scratch.depth, scratch.stencil)) [[unlikely]] return status::kInvalidDeviceState;
     const bool to_image = direction == 0;
     ByteView bytes = buffer->writable_backing();
     for (uint32_t row = 0; row < h; ++row) {
       ByteView line;
-      if (!bytes.try_subview(uint64_t{boff} + uint64_t{pitch} * row, uint64_t{w} * texel, &line)) return status::kInvalidDeviceState;
+      if (!bytes.try_subview(uint64_t{boff} + uint64_t{pitch} * row, uint64_t{w} * texel, &line)) [[unlikely]] return status::kInvalidDeviceState;
       for (uint32_t i = 0; i < w; ++i) {
         const uint64_t at = uint64_t{y + row} * level_w + x + i;
         ByteView cell = line.subview(uint64_t{i} * texel, texel);
@@ -1797,7 +1797,7 @@ class Adapter::StreamRunner {
       }
     }
     if (to_image) {
-      if (!device_image->write_depth_subresource(level, layer, scratch.depth, scratch.stencil)) return status::kInvalidDeviceState;
+      if (!device_image->write_depth_subresource(level, layer, scratch.depth, scratch.stencil)) [[unlikely]] return status::kInvalidDeviceState;
       mm_.note_gpu_write(*image);
       unbind_textures_of(image);
     } else {
@@ -1857,17 +1857,17 @@ class Adapter::StreamRunner {
     if (dst_backing_only && src_backing_current) {
       ByteView to;
       ConstByteView from;
-      if (!dst->writable_backing().try_subview(doff, bytes, &to) || !src->backing().try_subview(soff, bytes, &from)) return device_state_failure(__LINE__);
+      if (!dst->writable_backing().try_subview(doff, bytes, &to) || !src->backing().try_subview(soff, bytes, &from)) [[unlikely]] return device_state_failure(__LINE__);
       to.copy_from(from);
       mm_.note_cpu_write(*dst);
       return status::kSuccess;
     }
     NtStatus s = flush();
-    if (s != status::kSuccess) return s;   // (flush gives its own reason)
-    if (!mm_.read_back(*src) || !mm_.read_back(*dst)) return device_state_failure(__LINE__);
+    if (s != status::kSuccess) [[unlikely]] return s;   // (flush gives its own reason)
+    if (!mm_.read_back(*src) || !mm_.read_back(*dst)) [[unlikely]] return device_state_failure(__LINE__);
     ByteView to;
     ConstByteView from;
-    if (!dst->writable_backing().try_subview(doff, bytes, &to) || !src->backing().try_subview(soff, bytes, &from)) return device_state_failure(__LINE__);
+    if (!dst->writable_backing().try_subview(doff, bytes, &to) || !src->backing().try_subview(soff, bytes, &from)) [[unlikely]] return device_state_failure(__LINE__);
     to.copy_from(from);
     mm_.note_cpu_write(*dst);
     return status::kSuccess;
@@ -1885,8 +1885,8 @@ class Adapter::StreamRunner {
       return kBad;
     if (!exec_) return status::kSuccess;
     NtStatus s = flush();
-    if (s != status::kSuccess) return s;
-    if (!mm_.copy_tiles(*reserved, first, count, *buffer, offset, direction == 1)) return status::kInvalidDeviceState;
+    if (s != status::kSuccess) [[unlikely]] return s;
+    if (!mm_.copy_tiles(*reserved, first, count, *buffer, offset, direction == 1)) [[unlikely]] return status::kInvalidDeviceState;
     if (direction == 0) unbind_textures_of(reserved);
     return status::kSuccess;
   }
@@ -1894,17 +1894,17 @@ class Adapter::StreamRunner {
   NtStatus copy_buffer_image(ByteReader& p) {
     const uint32_t direction = p.le32(), ii = p.le32(), level = p.le32(), layer = p.le32(), x = p.le32(), y = p.le32(), w = p.le32(), h = p.le32(), bi = p.le32(), boff = p.le32(), pitch = p.le32();
     const uint32_t narrow_word = p.at_end() ? 0 : p.le32();      // (the optional twelfth word)
-    if (!exact(p) || in_pass_ || direction > 1 || w == 0 || h == 0 || narrow_word > static_cast<uint32_t>(NarrowLayout::R1)) return refuse(__LINE__);
+    if (!exact(p) || in_pass_ || direction > 1 || w == 0 || h == 0 || narrow_word > static_cast<uint32_t>(NarrowLayout::R1)) [[unlikely]] return refuse(__LINE__);
     const NarrowLayout narrow = static_cast<NarrowLayout>(narrow_word);
     Allocation* image = alloc(ii);
     Allocation* buffer = alloc(bi);
-    if (!image || !image->is_image() || image->desc().samples != 1 || !copyable_buffer(buffer)) return refuse(__LINE__);
-    if (!use(image, direction == 0 ? state::kCopyDest : state::kCopySource) || !use(buffer, direction == 0 ? state::kCopySource : state::kCopyDest)) return refuse(__LINE__);
+    if (!image || !image->is_image() || image->desc().samples != 1 || !copyable_buffer(buffer)) [[unlikely]] return refuse(__LINE__);
+    if (!use(image, direction == 0 ? state::kCopyDest : state::kCopySource) || !use(buffer, direction == 0 ? state::kCopySource : state::kCopyDest)) [[unlikely]] return refuse(__LINE__);
     // (a depth buffer: a plane in one of the depth layouts, by the device; the depth layouts are a depth buffer's)
     if (image->is_depth()) return copy_depth_buffer_image(direction, image, level, layer, x, y, w, h, buffer, boff, pitch, narrow);
-    if (is_depth_layout(narrow)) return refuse(__LINE__);
+    if (is_depth_layout(narrow)) [[unlikely]] return refuse(__LINE__);
     // (a layer of a level: an array's slice or a volume's slice at that level)
-    if (level >= image->mip_levels() || layer >= image->level_layers(level)) return refuse(__LINE__);
+    if (level >= image->mip_levels() || layer >= image->level_layers(level)) [[unlikely]] return refuse(__LINE__);
     const uint32_t level_w = graphics::mip_extent(image->desc().width, level);
     const uint32_t level_h = graphics::mip_extent(image->desc().height, level);
     // (a block-compressed image is copied in whole blocks: the rectangle starts on a block and ends on one or at the level's edge; its rows are rows of blocks)
@@ -1913,21 +1913,21 @@ class Adapter::StreamRunner {
     // (the level's blocks cover its texels rounded up to whole blocks: a 2 x 2 or 1 x 1 level of a compressed image is one block, which a copy may write whole -
     // Direct3D's LockRect and CopyTextureRegion of such a level take the 4 x 4 block)
     const uint64_t padded_w = (uint64_t{level_w} + unit - 1) / unit * unit, padded_h = (uint64_t{level_h} + unit - 1) / unit * unit;
-    if (uint64_t{x} + w > padded_w || uint64_t{y} + h > padded_h || x % unit || y % unit || ((x + w) % unit && x + w != level_w) || ((y + h) % unit && y + h != level_h)) return refuse(__LINE__);
+    if (uint64_t{x} + w > padded_w || uint64_t{y} + h > padded_h || x % unit || y % unit || ((x + w) % unit && x + w != level_w) || ((y + h) % unit && y + h != level_h)) [[unlikely]] return refuse(__LINE__);
     // (a narrow buffer: of an 8-bit four-channel image, or of A16B16G16R16)
     if (narrow == NarrowLayout::R1) {
-      if (format != Format::R8Unorm && format != Format::A8B8G8R8 && format != Format::X8B8G8R8) return refuse(__LINE__);
+      if (format != Format::R8Unorm && format != Format::A8B8G8R8 && format != Format::X8B8G8R8) [[unlikely]] return refuse(__LINE__);
     } else if (narrow != NarrowLayout::None) {
       const bool eight = narrow == NarrowLayout::R8 || narrow == NarrowLayout::R8G8;
-      if (eight ? (format != Format::A8B8G8R8 && format != Format::X8B8G8R8) : (format != Format::A16B16G16R16 && format != Format::A16B16G16R16Sint)) return refuse(__LINE__);
+      if (eight ? (format != Format::A8B8G8R8 && format != Format::X8B8G8R8) : (format != Format::A16B16G16R16 && format != Format::A16B16G16R16Sint)) [[unlikely]] return refuse(__LINE__);
     }
     const uint64_t row_bytes = image_row_bytes(format, w), level_row_bytes = image_row_bytes(format, level_w), x_bytes = image_row_bytes(format, x);
     const uint64_t buffer_row_bytes = narrow == NarrowLayout::None ? row_bytes : narrow == NarrowLayout::R1 ? (uint64_t{w} + 7) / 8 : uint64_t{w} * narrow_pixel_bytes(narrow);
     const uint32_t rows = image_rows(format, h), first_row = y / unit;
-    if (pitch < buffer_row_bytes) return refuse(__LINE__);
-    if (uint64_t{boff} + uint64_t{pitch} * (rows - 1) + buffer_row_bytes > buffer->desc().size) return refuse(__LINE__);
+    if (pitch < buffer_row_bytes) [[unlikely]] return refuse(__LINE__);
+    if (uint64_t{boff} + uint64_t{pitch} * (rows - 1) + buffer_row_bytes > buffer->desc().size) [[unlikely]] return refuse(__LINE__);
     uint64_t level_offset = 0, level_bytes = 0;
-    if (!image->subresource_range(level, layer, &level_offset, &level_bytes)) return refuse(__LINE__);
+    if (!image->subresource_range(level, layer, &level_offset, &level_bytes)) [[unlikely]] return refuse(__LINE__);
     if (!exec_) return status::kSuccess;
     // What was recorded runs first when it could see the copy: it uses the image, whose new contents go to the device when the image is next used, before the
     // recorded commands run; or the newest of either is the GPU's, or to come from it. A buffer's bytes into an image that nothing recorded uses - a program
@@ -1936,9 +1936,9 @@ class Adapter::StreamRunner {
     const bool buffer_current = !buffer->gpu_newer() && !buffer->reserved();
     if (!(direction == 0 && image_apart && buffer_current)) {
       NtStatus s = flush();
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
     }
-    if (!mm_.read_back(*image) || !mm_.read_back(*buffer)) return status::kInvalidDeviceState;
+    if (!mm_.read_back(*image) || !mm_.read_back(*buffer)) [[unlikely]] return status::kInvalidDeviceState;
     bool changed = narrow != NarrowLayout::None;   // (a narrow buffer's rows are converted, not compared)
     for (uint32_t row = 0; row < rows; ++row) {
       const uint64_t image_at = level_offset + uint64_t{first_row + row} * level_row_bytes + x_bytes;
@@ -1947,16 +1947,16 @@ class Adapter::StreamRunner {
       ConstByteView from;
       if (narrow != NarrowLayout::None) {
         ByteView image_row, buffer_row;
-        if (!image->writable_backing().try_subview(image_at, row_bytes, &image_row) || !buffer->writable_backing().try_subview(buffer_at, buffer_row_bytes, &buffer_row))
+        if (!image->writable_backing().try_subview(image_at, row_bytes, &image_row) || !buffer->writable_backing().try_subview(buffer_at, buffer_row_bytes, &buffer_row)) [[unlikely]]
           return status::kInvalidDeviceState;
         if (narrow == NarrowLayout::R1) copy_bit_row(direction == 0, w, format == Format::R8Unorm ? 1u : 4u, image_row, buffer_row);
         else copy_narrow_row(direction == 0, narrow, w, image_row, buffer_row, format == Format::A16B16G16R16Sint);
         continue;
       }
       if (direction == 0) {
-        if (!image->writable_backing().try_subview(image_at, row_bytes, &to) || !buffer->backing().try_subview(buffer_at, row_bytes, &from)) return status::kInvalidDeviceState;
+        if (!image->writable_backing().try_subview(image_at, row_bytes, &to) || !buffer->backing().try_subview(buffer_at, row_bytes, &from)) [[unlikely]] return status::kInvalidDeviceState;
       } else {
-        if (!buffer->writable_backing().try_subview(buffer_at, row_bytes, &to) || !image->backing().try_subview(image_at, row_bytes, &from)) return status::kInvalidDeviceState;
+        if (!buffer->writable_backing().try_subview(buffer_at, row_bytes, &to) || !image->backing().try_subview(image_at, row_bytes, &from)) [[unlikely]] return status::kInvalidDeviceState;
       }
       // (a program that writes a texture anew with what it holds already - every layer of an array at each update, say - leaves it as it is: nothing goes to the device)
       if (direction == 0 && !changed && __builtin_memcmp(to.data(), from.data(), row_bytes) != 0) changed = true;
@@ -2020,17 +2020,17 @@ class Adapter::StreamRunner {
   // (`field` 1 / 2: only the lines of the top / bottom field - a decoded field picture; the image keeps its other lines)
   static bool write_video_plane(VidMm& mm, Allocation& image, const uint8_t* plane, uint32_t stride, uint32_t width, uint32_t height, uint32_t channels, bool sixteen,
                                 uint32_t field = 0) {
-    if (!plane) return false;
+    if (!plane) [[unlikely]] return false;
     const uint32_t w = width < image.desc().width ? width : image.desc().width, h = height < image.desc().height ? height : image.desc().height;
     const uint32_t sample = sixteen ? 2 : 1, pixel = 4 * sample;
     const uint64_t pitch = image_row_bytes(image.desc().format, image.desc().width);
-    if (!mm.read_back(image)) return false;
+    if (!mm.read_back(image)) [[unlikely]] return false;
     // (the decoder's plane as a view of what it says: stride bytes a row, h rows)
     if (uint64_t{w} * channels * sample > stride) return false;
     const ConstByteView source(plane, uint64_t{stride} * (h - 1) + uint64_t{w} * channels * sample);
     for (uint32_t y = field ? field - 1 : 0; y < h; y += field ? 2 : 1) {
       ByteView row;
-      if (!image.writable_backing().try_subview(pitch * y, uint64_t{w} * pixel, &row)) return false;
+      if (!image.writable_backing().try_subview(pitch * y, uint64_t{w} * pixel, &row)) [[unlikely]] return false;
       const ConstByteView from = source.subview(uint64_t{stride} * y, uint64_t{w} * channels * sample);
       for (uint32_t x = 0; x < w; ++x) {
         ByteView to = row.subview(uint64_t{x} * pixel, pixel);
@@ -2051,11 +2051,11 @@ class Adapter::StreamRunner {
     const uint64_t bytes = row_bytes < pitch ? row_bytes : pitch;
     const uint32_t h = height < image.desc().height ? height : image.desc().height;
     if (h == 0) return true;
-    if (!mm.read_back(image)) return false;
+    if (!mm.read_back(image)) [[unlikely]] return false;
     const ConstByteView source(plane, uint64_t{stride} * (h - 1) + row_bytes);
     for (uint32_t y = 0; y < h; ++y) {
       ByteView row;
-      if (!image.writable_backing().try_subview(pitch * y, bytes, &row)) return false;
+      if (!image.writable_backing().try_subview(pitch * y, bytes, &row)) [[unlikely]] return false;
       row.copy_from(source.subview(uint64_t{stride} * y, bytes));
     }
     mm.note_cpu_write(image);
@@ -2084,7 +2084,7 @@ class Adapter::StreamRunner {
     const Handle handle = p.le32();
     const uint32_t bi = p.le32(), pp_off = p.le32(), pp_bytes = p.le32(), qm_off = p.le32(), qm_bytes = p.le32(), sc_off = p.le32(), sc_bytes = p.le32();
     const uint32_t si = p.le32(), bs_off = p.le32(), bs_bytes = p.le32(), li = p.le32(), ci = p.le32(), qi = p.le32(), q_off = p.le32(), output_keyed = p.le32(), key_count = p.le32();
-    if (!p.ok() || in_pass_ || key_count > kMaxVideoDecodeSurfaces || output_keyed > 1) return refuse(__LINE__);
+    if (!p.ok() || in_pass_ || key_count > kMaxVideoDecodeSurfaces || output_keyed > 1) [[unlikely]] return refuse(__LINE__);
     uint32_t key_index[kMaxVideoDecodeSurfaces];
     for (uint32_t i = 0; i < key_count; ++i) key_index[i] = p.le32();
     // the optional parts: a conversion of the decoded picture into another surface, its histograms
@@ -2102,15 +2102,15 @@ class Adapter::StreamRunner {
         return refuse(__LINE__);
       }
     }
-    if (!exact(p)) return refuse(__LINE__);
+    if (!exact(p)) [[unlikely]] return refuse(__LINE__);
     SharedPointer<VideoDecoderObject> decoder;
     if (exec_) {
-      if (replay_decoder_cursor_ >= replay_decoders_.size()) return refuse(__LINE__);
+      if (replay_decoder_cursor_ >= replay_decoders_.size()) [[unlikely]] return refuse(__LINE__);
       decoder = replay_decoders_[replay_decoder_cursor_++];
     } else {
       decoder = lookup_->find_video_decoder(handle);
-      if (!decoder) return status::kInvalidHandle;
-      if (!collected_decoders_ || !collected_decoders_->push_back(decoder)) return status::kNoMemory;
+      if (!decoder) [[unlikely]] return status::kInvalidHandle;
+      if (!collected_decoders_ || !collected_decoders_->push_back(decoder)) [[unlikely]] return status::kNoMemory;
     }
     const VideoDecoderDesc& desc = decoder->desc();
     Allocation* buffer = alloc(bi);
@@ -2119,11 +2119,11 @@ class Adapter::StreamRunner {
     const bool packed = hardware::dxva_surface_packed(surface);
     Allocation* luma = alloc(li);
     Allocation* chroma = packed ? nullptr : alloc(ci);
-    if (packed && ci != kNoAllocation) return refuse(__LINE__);
+    if (packed && ci != kNoAllocation) [[unlikely]] return refuse(__LINE__);
     Allocation* status_buffer = qi == kNoAllocation ? nullptr : alloc(qi);
-    if (!copyable_buffer(buffer) || !copyable_buffer(bitstream) || (qi != kNoAllocation && !copyable_buffer(status_buffer, true))) return refuse(__LINE__);
+    if (!copyable_buffer(buffer) || !copyable_buffer(bitstream) || (qi != kNoAllocation && !copyable_buffer(status_buffer, true))) [[unlikely]] return refuse(__LINE__);
     if (uint64_t{pp_off} + pp_bytes > buffer->desc().size || uint64_t{qm_off} + qm_bytes > buffer->desc().size || uint64_t{sc_off} + sc_bytes > buffer->desc().size ||
-        uint64_t{bs_off} + bs_bytes > bitstream->desc().size || (status_buffer && uint64_t{q_off} + sizeof(VideoDecodeStatus) > status_buffer->desc().size))
+        uint64_t{bs_off} + bs_bytes > bitstream->desc().size || (status_buffer && uint64_t{q_off} + sizeof(VideoDecodeStatus) > status_buffer->desc().size)) [[unlikely]]
       return refuse(__LINE__);
     // (the images the surface format is kept in: 8-bit samples in A8B8G8R8 / X8B8G8R8 pixels, 16-bit in A16B16G16R16, Y410 in A2B10G10R10)
     using S = hardware::DxvaSurfaceFormat;
@@ -2135,46 +2135,46 @@ class Adapter::StreamRunner {
     };
     const bool pairs = surface == S::Yuy2 || surface == S::Y210 || surface == S::Y216;
     if (packed) {
-      if (!plane_ok(luma, pairs ? (desc.width + 1) / 2 : desc.width, desc.height)) return refuse(__LINE__);
-    } else if (!plane_ok(luma, desc.width, desc.height) || !plane_ok(chroma, (desc.width + 1) / 2, (desc.height + 1) / 2) || luma == chroma) {
+      if (!plane_ok(luma, pairs ? (desc.width + 1) / 2 : desc.width, desc.height)) [[unlikely]] return refuse(__LINE__);
+    } else if (!plane_ok(luma, desc.width, desc.height) || !plane_ok(chroma, (desc.width + 1) / 2, (desc.height + 1) / 2) || luma == chroma) [[unlikely]] {
       return refuse(__LINE__);
     }
-    if (!use(luma, state::kVideoDecodeWrite) || (chroma && !use(chroma, state::kVideoDecodeWrite)) || !use(buffer, state::kVideoDecodeRead) || !use(bitstream, state::kVideoDecodeRead))
+    if (!use(luma, state::kVideoDecodeWrite) || (chroma && !use(chroma, state::kVideoDecodeWrite)) || !use(buffer, state::kVideoDecodeRead) || !use(bitstream, state::kVideoDecodeRead)) [[unlikely]]
       return refuse(__LINE__);
     for (uint32_t i = 0; i < key_count; ++i)
-      if (key_index[i] != kNoAllocation && !alloc(key_index[i])) return refuse(__LINE__);
+      if (key_index[i] != kNoAllocation && !alloc(key_index[i])) [[unlikely]] return refuse(__LINE__);
     const hardware::VpFormat decoded_format = vp_format_of_surface(surface);
     Allocation* conv0 = nullptr;
     Allocation* conv1 = nullptr;
     hardware::VpFormat conv_format = hardware::VpFormat::Nv12;
     if (convert) {
       if (cv[0] > static_cast<uint32_t>(hardware::kVpLastFormat) || cv[5] == 0 || cv[6] == 0 || cv[5] > 16384 || cv[6] > 16384 ||
-          !hardware::vp_color_space_supported(decoded_format, cv[2]))
+          !hardware::vp_color_space_supported(decoded_format, cv[2])) [[unlikely]]
         return refuse(__LINE__);
       conv_format = static_cast<hardware::VpFormat>(cv[0]);
       conv0 = alloc(cv[3]);
       conv1 = hardware::vp_plane_count(conv_format) == 2 ? alloc(cv[4]) : nullptr;
       hardware::VpImage probe;
-      if (!video_image_of(conv_format, cv[1], conv0, conv1, &probe) || !hardware::vp_color_space_supported(conv_format, cv[1])) return refuse(__LINE__);
-      if (conv0 == luma || conv0 == chroma || (conv1 && (conv1 == luma || conv1 == chroma))) return refuse(__LINE__);   // (the reference is not its own output)
-      if (!use(conv0, state::kVideoDecodeWrite) || (conv1 && !use(conv1, state::kVideoDecodeWrite))) return refuse(__LINE__);
+      if (!video_image_of(conv_format, cv[1], conv0, conv1, &probe) || !hardware::vp_color_space_supported(conv_format, cv[1])) [[unlikely]] return refuse(__LINE__);
+      if (conv0 == luma || conv0 == chroma || (conv1 && (conv1 == luma || conv1 == chroma))) [[unlikely]] return refuse(__LINE__);   // (the reference is not its own output)
+      if (!use(conv0, state::kVideoDecodeWrite) || (conv1 && !use(conv1, state::kVideoDecodeWrite))) [[unlikely]] return refuse(__LINE__);
     }
     Allocation* histogram_buffers[4] = {};
     if (histogram) {
       const uint32_t components = hg[0], bins = hg[1];
-      if ((components & ~hardware::vp_histogram_components(decoded_format)) || bins == 0 || bins > 65536 || hg[2] != 32) return refuse(__LINE__);
+      if ((components & ~hardware::vp_histogram_components(decoded_format)) || bins == 0 || bins > 65536 || hg[2] != 32) [[unlikely]] return refuse(__LINE__);
       for (uint32_t c = 0; c < 4; ++c) {
         const uint32_t bi_c = hg[3 + 2 * c], off = hg[4 + 2 * c];
         if (!(components & (1u << c)) || bi_c == kNoAllocation) continue;
         Allocation* b = alloc(bi_c);
-        if (!copyable_buffer(b) || !buffer_range(b, off, uint64_t{bins} * 4) || !use(b, state::kVideoDecodeWrite)) return refuse(__LINE__);
+        if (!copyable_buffer(b) || !buffer_range(b, off, uint64_t{bins} * 4) || !use(b, state::kVideoDecodeWrite)) [[unlikely]] return refuse(__LINE__);
         histogram_buffers[c] = b;
       }
     }
     if (!exec_) return status::kSuccess;
     NtStatus s = flush();
-    if (s != status::kSuccess) return s;
-    if (!mm_.read_back(*buffer) || !mm_.read_back(*bitstream)) return status::kInvalidDeviceState;
+    if (s != status::kSuccess) [[unlikely]] return s;
+    if (!mm_.read_back(*buffer) || !mm_.read_back(*bitstream)) [[unlikely]] return status::kInvalidDeviceState;
     // (a key is the allocation's number: the same allocation from picture to picture, whatever index the program gives it)
     uint32_t keys[kMaxVideoDecodeSurfaces];
     for (uint32_t i = 0; i < key_count; ++i) keys[i] = key_index[i] == kNoAllocation ? 0xFFFFFFFFu : static_cast<uint32_t>(alloc(key_index[i])->id());
@@ -2200,16 +2200,16 @@ class Adapter::StreamRunner {
         written = sixteen == (surface != S::Nv12) && write_video_plane(mm_, *luma, f.plane[0], f.stride[0], f.format.width, f.format.height, 1, sixteen, field) &&
                   write_video_plane(mm_, *chroma, f.plane[1], f.stride[1], f.format.chroma_width(), f.format.chroma_height(), 2, sixteen, field);
       }
-      if (!written) return status::kInvalidDeviceState;
+      if (!written) [[unlikely]] return status::kInvalidDeviceState;
       unbind_textures_of(luma);
       if (chroma) unbind_textures_of(chroma);
       if (convert || histogram) {
         hardware::VpImage picture;
-        if (!video_image_of(decoded_format, convert ? cv[2] : video_default_space(decoded_format), luma, chroma, &picture)) return status::kInvalidDeviceState;
+        if (!video_image_of(decoded_format, convert ? cv[2] : video_default_space(decoded_format), luma, chroma, &picture)) [[unlikely]] return status::kInvalidDeviceState;
         if (convert) {
-          if (!mm_.read_back(*conv0) || (conv1 && !mm_.read_back(*conv1))) return status::kInvalidDeviceState;
+          if (!mm_.read_back(*conv0) || (conv1 && !mm_.read_back(*conv1))) [[unlikely]] return status::kInvalidDeviceState;
           hardware::VpImage target;
-          if (!video_image_of(conv_format, cv[1], conv0, conv1, &target)) return status::kInvalidDeviceState;
+          if (!video_image_of(conv_format, cv[1], conv0, conv1, &target)) [[unlikely]] return status::kInvalidDeviceState;
           hardware::VpOutput output;
           output.image = &target;
           output.target = {0, 0, static_cast<int32_t>(cv[5]), static_cast<int32_t>(cv[6])};
@@ -2248,7 +2248,7 @@ class Adapter::StreamRunner {
           }
           for (ArrayView<uint32_t>& v : counts)
             if (!v.empty()) release_view(adapter_.allocator_, v);
-          if (!ok) return status::kNoMemory;
+          if (!ok) [[unlikely]] return status::kNoMemory;
         }
       }
       ++decoder->pictures;
@@ -2259,9 +2259,9 @@ class Adapter::StreamRunner {
       record.macroblocks_affected = ~uint64_t{0};
     }
     if (status_buffer) {
-      if (!mm_.read_back(*status_buffer)) return status::kInvalidDeviceState;
+      if (!mm_.read_back(*status_buffer)) [[unlikely]] return status::kInvalidDeviceState;
       ByteView to;
-      if (!status_buffer->writable_backing().try_subview(q_off, sizeof record, &to)) return status::kInvalidDeviceState;
+      if (!status_buffer->writable_backing().try_subview(q_off, sizeof record, &to)) [[unlikely]] return status::kInvalidDeviceState;
       ByteWriter w(to);
       w.le64(record.status);
       w.le64(record.macroblocks_affected);
@@ -2347,7 +2347,7 @@ class Adapter::StreamRunner {
     const uint32_t fill = p.le32();
     output.alpha_fill_stream = p.le32();
     const uint32_t o0 = p.le32(), o1 = p.le32(), count = p.le32();
-    if (!p.ok() || in_pass_ || out_format > static_cast<uint32_t>(hardware::kVpLastFormat) || fill > static_cast<uint32_t>(hardware::VpAlphaFill::SourceStream) || count > kMaxVideoProcessStreams)
+    if (!p.ok() || in_pass_ || out_format > static_cast<uint32_t>(hardware::kVpLastFormat) || fill > static_cast<uint32_t>(hardware::VpAlphaFill::SourceStream) || count > kMaxVideoProcessStreams) [[unlikely]]
       return refuse(__LINE__);
     output.alpha_fill = static_cast<hardware::VpAlphaFill>(fill);
     struct StreamWords { uint32_t w[kVideoProcessStreamWords]; } words[kMaxVideoProcessStreams];
@@ -2360,7 +2360,7 @@ class Adapter::StreamRunner {
     bool extended2 = false;
     if (extended) {
       const uint32_t magic = p.le32();
-      if (magic != kVideoProcessExtension && magic != kVideoProcessExtension2) return refuse(__LINE__);
+      if (magic != kVideoProcessExtension && magic != kVideoProcessExtension2) [[unlikely]] return refuse(__LINE__);
       extended2 = magic == kVideoProcessExtension2;
       output.hdr.max_mastering = bits_float(p.le32());
       output.hdr.min_mastering = bits_float(p.le32());
@@ -2372,27 +2372,27 @@ class Adapter::StreamRunner {
           for (uint32_t& w : ext2[s].w) w = p.le32();
       }
     }
-    if (!exact(p)) return refuse(__LINE__);
+    if (!exact(p)) [[unlikely]] return refuse(__LINE__);
     output.allocator = &adapter_.allocator_;
     const hardware::VpFormat ofmt = static_cast<hardware::VpFormat>(out_format);
     Allocation* out0 = alloc(o0);
     Allocation* out1 = hardware::vp_plane_count(ofmt) == 2 ? alloc(o1) : nullptr;
     hardware::VpImage out_image;
-    if (!video_image_of(ofmt, out_space, out0, out1, &out_image)) return refuse(__LINE__);
-    if (!use(out0, state::kVideoProcessWrite) || (out1 && !use(out1, state::kVideoProcessWrite))) return refuse(__LINE__);
+    if (!video_image_of(ofmt, out_space, out0, out1, &out_image)) [[unlikely]] return refuse(__LINE__);
+    if (!use(out0, state::kVideoProcessWrite) || (out1 && !use(out1, state::kVideoProcessWrite))) [[unlikely]] return refuse(__LINE__);
     hardware::VpImage images[kMaxVideoProcessStreams], references[2 * kMaxVideoProcessStreams], windows[hardware::kVpMaxTelecineFrames * kMaxVideoProcessStreams];
     hardware::VpStream streams[kMaxVideoProcessStreams];
     constexpr uint32_t kInputsPerStream = 6 + 2 * hardware::kVpMaxTelecineFrames;
     Allocation* inputs[kInputsPerStream * kMaxVideoProcessStreams] = {};
     for (uint32_t s = 0; s < count; ++s) {
       const uint32_t* w = words[s].w;
-      if (w[0] > static_cast<uint32_t>(hardware::kVpLastFormat) || w[10] > static_cast<uint32_t>(hardware::VpOrientation::Clockwise270FlipHorizontal)) return refuse(__LINE__);
+      if (w[0] > static_cast<uint32_t>(hardware::kVpLastFormat) || w[10] > static_cast<uint32_t>(hardware::VpOrientation::Clockwise270FlipHorizontal)) [[unlikely]] return refuse(__LINE__);
       const hardware::VpFormat f = static_cast<hardware::VpFormat>(w[0]);
       Allocation* a0 = alloc(w[13]);
       Allocation* a1 = hardware::vp_plane_count(f) == 2 ? alloc(w[14]) : nullptr;
-      if (!video_image_of(f, w[1], a0, a1, &images[s])) return refuse(__LINE__);
-      if (a0 == out0 || a0 == out1 || (a1 && (a1 == out0 || a1 == out1))) return refuse(__LINE__);      // (a stream is not its own output)
-      if (!use(a0, state::kVideoProcessRead) || (a1 && !use(a1, state::kVideoProcessRead))) return refuse(__LINE__);
+      if (!video_image_of(f, w[1], a0, a1, &images[s])) [[unlikely]] return refuse(__LINE__);
+      if (a0 == out0 || a0 == out1 || (a1 && (a1 == out0 || a1 == out1))) [[unlikely]] return refuse(__LINE__);      // (a stream is not its own output)
+      if (!use(a0, state::kVideoProcessRead) || (a1 && !use(a1, state::kVideoProcessRead))) [[unlikely]] return refuse(__LINE__);
       inputs[kInputsPerStream * s] = a0;
       inputs[kInputsPerStream * s + 1] = a1;
       streams[s].image = &images[s];
@@ -2405,7 +2405,7 @@ class Adapter::StreamRunner {
       const uint32_t* e = ext[s].w;
       hardware::VpStream& st = streams[s];
       if (e[0] > static_cast<uint32_t>(hardware::VpFieldOrder::BottomFieldFirst) || e[1] > 1 || e[2] > static_cast<uint32_t>(hardware::VpDeinterlace::MotionCompensated) ||
-          e[7] > static_cast<uint32_t>(hardware::VpStereoFormat::MonoOffset) || e[8] > 1 || e[9] > 1 || e[18] > 1)
+          e[7] > static_cast<uint32_t>(hardware::VpStereoFormat::MonoOffset) || e[8] > 1 || e[9] > 1 || e[18] > 1) [[unlikely]]
         return refuse(__LINE__);
       st.field_order = static_cast<hardware::VpFieldOrder>(e[0]);
       st.field = static_cast<uint8_t>(e[1]);
@@ -2416,9 +2416,9 @@ class Adapter::StreamRunner {
         Allocation* r0 = alloc(i0);
         Allocation* r1 = hardware::vp_plane_count(f) == 2 ? alloc(i1) : nullptr;
         hardware::VpImage& ri = references[2 * s + k];
-        if (!video_image_of(f, w[1], r0, r1, &ri) || ri.width != images[s].width || ri.height != images[s].height) return refuse(__LINE__);
-        if (r0 == out0 || r0 == out1 || (r1 && (r1 == out0 || r1 == out1))) return refuse(__LINE__);
-        if (!use(r0, state::kVideoProcessRead) || (r1 && !use(r1, state::kVideoProcessRead))) return refuse(__LINE__);
+        if (!video_image_of(f, w[1], r0, r1, &ri) || ri.width != images[s].width || ri.height != images[s].height) [[unlikely]] return refuse(__LINE__);
+        if (r0 == out0 || r0 == out1 || (r1 && (r1 == out0 || r1 == out1))) [[unlikely]] return refuse(__LINE__);
+        if (!use(r0, state::kVideoProcessRead) || (r1 && !use(r1, state::kVideoProcessRead))) [[unlikely]] return refuse(__LINE__);
         inputs[kInputsPerStream * s + 2 + 2 * k] = r0;
         inputs[kInputsPerStream * s + 3 + 2 * k] = r1;
         (k ? st.future : st.past) = &ri;
@@ -2445,7 +2445,7 @@ class Adapter::StreamRunner {
       // the second part: frame rate conversion, inverse telecine, the stereo adjustment, automatic processing, HDR10+ metadata
       const uint32_t* x = ext2[s].w;
       if (x[0] > static_cast<uint32_t>(hardware::VpTemporal::InverseTelecine) || x[2] > 255 || x[3] > 255 || x[4] > 255 || x[5] > hardware::kVpMaxTelecineFrames ||
-          x[24] > hardware::kVpHdr10PlusMaxBytes)
+          x[24] > hardware::kVpHdr10PlusMaxBytes) [[unlikely]]
         return refuse(__LINE__);
       st.temporal = static_cast<hardware::VpTemporal>(x[0]);
       st.blend = bits_float(x[1]);
@@ -2458,9 +2458,9 @@ class Adapter::StreamRunner {
         Allocation* r0 = alloc(i0);
         Allocation* r1 = hardware::vp_plane_count(f) == 2 ? alloc(i1) : nullptr;
         hardware::VpImage& wi = windows[hardware::kVpMaxTelecineFrames * s + k];
-        if (!video_image_of(f, w[1], r0, r1, &wi) || wi.width != images[s].width || wi.height != images[s].height) return refuse(__LINE__);
-        if (r0 == out0 || r0 == out1 || (r1 && (r1 == out0 || r1 == out1))) return refuse(__LINE__);
-        if (!use(r0, state::kVideoProcessRead) || (r1 && !use(r1, state::kVideoProcessRead))) return refuse(__LINE__);
+        if (!video_image_of(f, w[1], r0, r1, &wi) || wi.width != images[s].width || wi.height != images[s].height) [[unlikely]] return refuse(__LINE__);
+        if (r0 == out0 || r0 == out1 || (r1 && (r1 == out0 || r1 == out1))) [[unlikely]] return refuse(__LINE__);
+        if (!use(r0, state::kVideoProcessRead) || (r1 && !use(r1, state::kVideoProcessRead))) [[unlikely]] return refuse(__LINE__);
         inputs[kInputsPerStream * s + 6 + 2 * k] = r0;
         inputs[kInputsPerStream * s + 7 + 2 * k] = r1;
         st.telecine[k] = &wi;
@@ -2474,12 +2474,12 @@ class Adapter::StreamRunner {
     }
     if (!exec_) return status::kSuccess;
     NtStatus st = flush();
-    if (st != status::kSuccess) return st;
+    if (st != status::kSuccess) [[unlikely]] return st;
     for (Allocation* a : inputs)
-      if (a && !mm_.read_back(*a)) return status::kInvalidDeviceState;
-    if (!mm_.read_back(*out0) || (out1 && !mm_.read_back(*out1))) return status::kInvalidDeviceState;
+      if (a && !mm_.read_back(*a)) [[unlikely]] return status::kInvalidDeviceState;
+    if (!mm_.read_back(*out0) || (out1 && !mm_.read_back(*out1))) [[unlikely]] return status::kInvalidDeviceState;
     // (the backings were read back above: the views of them are current; the output's are written)
-    if (!video_image_of(ofmt, out_space, out0, out1, &out_image)) return status::kInvalidDeviceState;
+    if (!video_image_of(ofmt, out_space, out0, out1, &out_image)) [[unlikely]] return status::kInvalidDeviceState;
     output.image = &out_image;
     if (hardware::video_process(output, ArrayView<const hardware::VpStream>(streams, count)) == hardware::VpResult::Ok) {
       mm_.note_cpu_write(*out0);
@@ -2514,22 +2514,22 @@ class Adapter::StreamRunner {
 
   NtStatus estimate_motion_packet(ByteReader& p) {
     const uint32_t block = p.le32(), width = p.le32(), height = p.le32(), ci = p.le32(), ri = p.le32(), hi = p.le32(), h_off = p.le32(), mi = p.le32(), m_off = p.le32();
-    if (!exact(p) || in_pass_ || (block != 8 && block != 16) || width == 0 || height == 0 || width > 16384 || height > 16384) return refuse(__LINE__);
+    if (!exact(p) || in_pass_ || (block != 8 && block != 16) || width == 0 || height == 0 || width > 16384 || height > 16384) [[unlikely]] return refuse(__LINE__);
     Allocation* cur = alloc(ci);
     Allocation* ref = alloc(ri);
     Allocation* hint = hi == kNoAllocation ? nullptr : alloc(hi);
     Allocation* heap = alloc(mi);
-    if (!plane_image(cur) || !plane_image(ref) || cur->desc().width < width || cur->desc().height < height || ref->desc().width < width || ref->desc().height < height)
+    if (!plane_image(cur) || !plane_image(ref) || cur->desc().width < width || cur->desc().height < height || ref->desc().width < width || ref->desc().height < height) [[unlikely]]
       return refuse(__LINE__);
     const uint64_t need = motion_vector_heap_bytes(width, height, block);
-    if (!buffer_range(heap, m_off, need) || (hi != kNoAllocation && (!buffer_range(hint, h_off, need) || hint == heap))) return refuse(__LINE__);
-    if (!use(cur, state::kVideoEncodeRead) || !use(ref, state::kVideoEncodeRead)) return refuse(__LINE__);
+    if (!buffer_range(heap, m_off, need) || (hi != kNoAllocation && (!buffer_range(hint, h_off, need) || hint == heap))) [[unlikely]] return refuse(__LINE__);
+    if (!use(cur, state::kVideoEncodeRead) || !use(ref, state::kVideoEncodeRead)) [[unlikely]] return refuse(__LINE__);
     if (!exec_) return status::kSuccess;
     NtStatus s = flush();
-    if (s != status::kSuccess) return s;
-    if (!mm_.read_back(*cur) || !mm_.read_back(*ref) || !mm_.read_back(*heap) || (hint && !mm_.read_back(*hint))) return status::kInvalidDeviceState;
+    if (s != status::kSuccess) [[unlikely]] return s;
+    if (!mm_.read_back(*cur) || !mm_.read_back(*ref) || !mm_.read_back(*heap) || (hint && !mm_.read_back(*hint))) [[unlikely]] return status::kInvalidDeviceState;
     const ConstByteView hints = hint ? hint->backing().subview(h_off, need) : ConstByteView();
-    if (!run_motion_estimation(adapter_.allocator_, read_view(cur), read_view(ref), width, height, block, hints, heap->writable_backing().subview(m_off, need)))
+    if (!run_motion_estimation(adapter_.allocator_, read_view(cur), read_view(ref), width, height, block, hints, heap->writable_backing().subview(m_off, need))) [[unlikely]]
       return status::kNoMemory;
     mm_.note_cpu_write(*heap);
     return status::kSuccess;
@@ -2537,17 +2537,17 @@ class Adapter::StreamRunner {
 
   NtStatus resolve_motion_vectors_packet(ByteReader& p) {
     const uint32_t mi = p.le32(), m_off = p.le32(), width = p.le32(), height = p.le32(), ii = p.le32(), x = p.le32(), y = p.le32();
-    if (!exact(p) || in_pass_ || width == 0 || height == 0 || width > 16384 || height > 16384) return refuse(__LINE__);
+    if (!exact(p) || in_pass_ || width == 0 || height == 0 || width > 16384 || height > 16384) [[unlikely]] return refuse(__LINE__);
     Allocation* heap = alloc(mi);
     Allocation* image = alloc(ii);
     if (!buffer_range(heap, m_off, kMotionVectorHeapHeader) || !image || !image->is_image() || image->desc().kind != graphics::TextureKind::Texture2D || image->mip_levels() != 1 ||
-        image->layers() != 1 || image->desc().samples != 1 || (image->desc().format != Format::A16B16G16R16Sint && image->desc().format != Format::R16G16Sint))
+        image->layers() != 1 || image->desc().samples != 1 || (image->desc().format != Format::A16B16G16R16Sint && image->desc().format != Format::R16G16Sint)) [[unlikely]]
       return refuse(__LINE__);
-    if (!use(image, state::kVideoEncodeWrite)) return refuse(__LINE__);
+    if (!use(image, state::kVideoEncodeWrite)) [[unlikely]] return refuse(__LINE__);
     if (!exec_) return status::kSuccess;
     NtStatus s = flush();
     if (s != status::kSuccess) return s;
-    if (!mm_.read_back(*heap) || !mm_.read_back(*image)) return status::kInvalidDeviceState;
+    if (!mm_.read_back(*heap) || !mm_.read_back(*image)) [[unlikely]] return status::kInvalidDeviceState;
     VideoWritablePlaneImage out = {image->writable_backing(), image_row_bytes(image->desc().format, image->desc().width), image->desc().width, image->desc().height};
     // (a heap that does not hold vectors of that size, or that do not fit at (x, y), leaves the image as it was)
     if (resolve_motion_vectors(heap->backing().subview(m_off, heap->desc().size - m_off), width, height, out, x, y, pixel_bytes(image->desc().format))) {
@@ -2560,10 +2560,10 @@ class Adapter::StreamRunner {
   NtStatus encode_frame_packet(ByteReader& p) {
     const uint32_t ai = p.le32(), a_off = p.le32(), a_bytes = p.le32(), hi = p.le32(), h_off = p.le32(), il = p.le32(), ic = p.le32(), rl = p.le32(), rc = p.le32();
     const uint32_t bi = p.le32(), b_off = p.le32(), mi = p.le32(), m_off = p.le32(), count = p.le32();
-    if (!p.ok() || in_pass_ || count > kVideoEncodeMaxReferences) return refuse(__LINE__);
+    if (!p.ok() || in_pass_ || count > kVideoEncodeMaxReferences) [[unlikely]] return refuse(__LINE__);
     uint32_t ref_index[2 * kVideoEncodeMaxReferences];
     for (uint32_t i = 0; i < 2 * count; ++i) ref_index[i] = p.le32();
-    if (!exact(p)) return refuse(__LINE__);
+    if (!exact(p)) [[unlikely]] return refuse(__LINE__);
     Allocation* args = alloc(ai);
     Allocation* heap = hi == kNoAllocation ? nullptr : alloc(hi);
     Allocation* in_l = alloc(il);
@@ -2573,27 +2573,27 @@ class Adapter::StreamRunner {
     Allocation* bits = alloc(bi);
     Allocation* meta = alloc(mi);
     if (!buffer_range(args, a_off, a_bytes) || (hi != kNoAllocation && !buffer_range(heap, h_off, kVideoEncodeHeapBytes)) || !buffer_range(bits, b_off, ~uint64_t{0}) ||
-        !buffer_range(meta, m_off, ~uint64_t{0}))
+        !buffer_range(meta, m_off, ~uint64_t{0})) [[unlikely]]
       return refuse(__LINE__);
-    if (!encode_plane_image(in_l) || !encode_plane_image(in_c) || in_l == in_c || (rl == kNoAllocation) != (rc == kNoAllocation) || (rec_l && (!encode_plane_image(rec_l) || !encode_plane_image(rec_c) || rec_l == rec_c)))
+    if (!encode_plane_image(in_l) || !encode_plane_image(in_c) || in_l == in_c || (rl == kNoAllocation) != (rc == kNoAllocation) || (rec_l && (!encode_plane_image(rec_l) || !encode_plane_image(rec_c) || rec_l == rec_c))) [[unlikely]]
       return refuse(__LINE__);
-    if (bits == meta || (rec_l && (rec_l == in_l || rec_l == in_c || rec_c == in_l || rec_c == in_c))) return refuse(__LINE__);
+    if (bits == meta || (rec_l && (rec_l == in_l || rec_l == in_c || rec_c == in_l || rec_c == in_c))) [[unlikely]] return refuse(__LINE__);
     if (!use(in_l, state::kVideoEncodeRead) || !use(in_c, state::kVideoEncodeRead) || !use(bits, state::kVideoEncodeWrite) || !use(meta, state::kVideoEncodeWrite) ||
-        (rec_l && (!use(rec_l, state::kVideoEncodeWrite) || !use(rec_c, state::kVideoEncodeWrite))))
+        (rec_l && (!use(rec_l, state::kVideoEncodeWrite) || !use(rec_c, state::kVideoEncodeWrite)))) [[unlikely]]
       return refuse(__LINE__);
     Allocation* refs[2 * kVideoEncodeMaxReferences] = {};
     for (uint32_t i = 0; i < 2 * count; ++i) {
       refs[i] = alloc(ref_index[i]);
       // (a reference may be the reconstruction's own texture - a program passes its whole buffer of pictures -: the references are read before the reconstruction is written)
-      if (!encode_plane_image(refs[i]) || !use(refs[i], state::kVideoEncodeRead)) return refuse(__LINE__);
+      if (!encode_plane_image(refs[i]) || !use(refs[i], state::kVideoEncodeRead)) [[unlikely]] return refuse(__LINE__);
     }
     if (!exec_) return status::kSuccess;
     NtStatus s = flush();
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
     for (Allocation* a : {args, heap, in_l, in_c, rec_l, rec_c, bits, meta})
-      if (a && !mm_.read_back(*a)) return status::kInvalidDeviceState;
+      if (a && !mm_.read_back(*a)) [[unlikely]] return status::kInvalidDeviceState;
     for (uint32_t i = 0; i < 2 * count; ++i)
-      if (!mm_.read_back(*refs[i])) return status::kInvalidDeviceState;
+      if (!mm_.read_back(*refs[i])) [[unlikely]] return status::kInvalidDeviceState;
     VideoPictureImages references[kVideoEncodeMaxReferences];
     for (uint32_t i = 0; i < count; ++i) references[i] = {read_view(refs[2 * i]), read_view(refs[2 * i + 1])};
     VideoEncodeJob job;
@@ -2612,7 +2612,7 @@ class Adapter::StreamRunner {
     if (rec_l) job.reconstruction_key = rec_l->id();
     job.bitstream = bits->writable_backing().subview(b_off, bits->desc().size - b_off);
     job.metadata = meta->writable_backing().subview(m_off, meta->desc().size - m_off);
-    if (!run_video_encode(adapter_.allocator_, job)) return status::kNoMemory;
+    if (!run_video_encode(adapter_.allocator_, job)) [[unlikely]] return status::kNoMemory;
     for (Allocation* a : {heap, bits, meta, rec_l, rec_c})
       if (a) mm_.note_cpu_write(*a);
     if (rec_l) {
@@ -2632,19 +2632,19 @@ class Adapter::StreamRunner {
       si = p.le32();
       s_off = p.le32();
     }
-    if (!exact(p) || in_pass_) return refuse(__LINE__);
+    if (!exact(p) || in_pass_) [[unlikely]] return refuse(__LINE__);
     Allocation* meta = alloc(mi);
     Allocation* out = alloc(oi);
     Allocation* fpsnr = fi == kNoAllocation ? nullptr : alloc(fi);
     Allocation* spsnr = si == kNoAllocation ? nullptr : alloc(si);
-    if (!buffer_range(meta, m_off, ~uint64_t{0}) || !buffer_range(out, o_off, ~uint64_t{0}) || meta == out || !use(out, state::kVideoEncodeWrite)) return refuse(__LINE__);
+    if (!buffer_range(meta, m_off, ~uint64_t{0}) || !buffer_range(out, o_off, ~uint64_t{0}) || meta == out || !use(out, state::kVideoEncodeWrite)) [[unlikely]] return refuse(__LINE__);
     if ((fi != kNoAllocation && (!buffer_range(fpsnr, f_off, ~uint64_t{0}) || fpsnr == meta || fpsnr == out || !use(fpsnr, state::kVideoEncodeWrite))) ||
-        (si != kNoAllocation && (!buffer_range(spsnr, s_off, ~uint64_t{0}) || spsnr == meta || spsnr == out || !use(spsnr, state::kVideoEncodeWrite))))
+        (si != kNoAllocation && (!buffer_range(spsnr, s_off, ~uint64_t{0}) || spsnr == meta || spsnr == out || !use(spsnr, state::kVideoEncodeWrite)))) [[unlikely]]
       return refuse(__LINE__);
     if (!exec_) return status::kSuccess;
     NtStatus s = flush();
     if (s != status::kSuccess) return s;
-    if (!mm_.read_back(*meta) || !mm_.read_back(*out) || (fpsnr && !mm_.read_back(*fpsnr)) || (spsnr && spsnr != fpsnr && !mm_.read_back(*spsnr))) return status::kInvalidDeviceState;
+    if (!mm_.read_back(*meta) || !mm_.read_back(*out) || (fpsnr && !mm_.read_back(*fpsnr)) || (spsnr && spsnr != fpsnr && !mm_.read_back(*spsnr))) [[unlikely]] return status::kInvalidDeviceState;
     // (an output buffer too small for what is to be written is left as it was; the two PSNR records may share a buffer at different offsets)
     const ByteView fview = fpsnr ? fpsnr->writable_backing().subview(f_off, fpsnr->desc().size - f_off) : ByteView();
     const ByteView sview = spsnr ? spsnr->writable_backing().subview(s_off, spsnr->desc().size - s_off) : ByteView();
@@ -2666,8 +2666,8 @@ class Adapter::StreamRunner {
     if (!(adapter_.caps_.features2 & graphics::kFeature2MipmappedLayers) && (a->layers() != 1 || is_wide(a->desc().format))) return kBad;
     if (!exec_) return status::kSuccess;
     NtStatus s = flush();
-    if (s != status::kSuccess) return s;
-    if (!mm_.read_back(*a) || !generate_levels_cpu(*a)) return status::kInvalidDeviceState;
+    if (s != status::kSuccess) [[unlikely]] return s;
+    if (!mm_.read_back(*a) || !generate_levels_cpu(*a)) [[unlikely]] return status::kInvalidDeviceState;
     mm_.note_cpu_write(*a);
     unbind_textures_of(a);
     return status::kSuccess;
@@ -2701,14 +2701,14 @@ class Adapter::StreamRunner {
     const uint64_t slot = slot_of(a);
     if (slot == ~uint64_t{0}) return nullptr;
     while (use_places_.count() < allocations_.size())
-      if (!use_places_.push_back(0)) return nullptr;
+      if (!use_places_.push_back(0)) [[unlikely]] return nullptr;
     return &use_places_[slot];
   }
   bool ensure_shadow() {
     if (shadow_.count() == allocations_.size()) return true;
     shadow_.clear();
     for (const SharedPointer<Allocation>& a : allocations_)
-      if (!shadow_.push_back(a->state())) return false;
+      if (!shadow_.push_back(a->state())) [[unlikely]] return false;
     return true;
   }
   uint32_t state_of(const Allocation* a) {
@@ -2733,7 +2733,7 @@ class Adapter::StreamRunner {
         (*collected_uses_)[*place - 1].last_command = command_index_;
         return true;
       }
-      if (!collected_uses_->push_back(AllocationUse{a, command_index_})) return false;
+      if (!collected_uses_->push_back(AllocationUse{a, command_index_})) [[unlikely]] return false;
       *place = static_cast<uint32_t>(collected_uses_->count());
       return true;
     }
@@ -2752,7 +2752,7 @@ class Adapter::StreamRunner {
         if (u.last_command < command) u.last_command = command;
         return true;
       }
-      if (!collected_uses_->push_back(AllocationUse{a, command})) return false;
+      if (!collected_uses_->push_back(AllocationUse{a, command})) [[unlikely]] return false;
       *place = static_cast<uint32_t>(collected_uses_->count());
       return true;
     }
@@ -2780,10 +2780,10 @@ class Adapter::StreamRunner {
 
   NtStatus set_root_signature(ByteReader& p) {
     const Handle handle = p.le32();
-    if (!exact(p)) return refuse(__LINE__);
+    if (!exact(p)) [[unlikely]] return refuse(__LINE__);
     SharedPointer<RootSignatureObject> found;
     if (exec_) {
-      if (replay_signature_cursor_ >= replay_signatures_.size()) return refuse(__LINE__);
+      if (replay_signature_cursor_ >= replay_signatures_.size()) [[unlikely]] return refuse(__LINE__);
       found = replay_signatures_[replay_signature_cursor_++];
     } else {
       found = lookup_->find_root_signature(handle);
@@ -2796,24 +2796,24 @@ class Adapter::StreamRunner {
 
   NtStatus set_descriptor_heaps(ByteReader& p) {
     const uint32_t count = p.le32();
-    if (!p.ok() || count == 0 || count > 2) return refuse(__LINE__);
+    if (!p.ok() || count == 0 || count > 2) [[unlikely]] return refuse(__LINE__);
     SharedPointer<DescriptorHeapObject> views, samplers;
     for (uint32_t i = 0; i < count; ++i) {
       const Handle handle = p.le32();
-      if (!p.ok()) return refuse(__LINE__);
+      if (!p.ok()) [[unlikely]] return refuse(__LINE__);
       SharedPointer<DescriptorHeapObject> found;
       if (exec_) {
-        if (replay_heap_cursor_ >= replay_heaps_.size()) return refuse(__LINE__);
+        if (replay_heap_cursor_ >= replay_heaps_.size()) [[unlikely]] return refuse(__LINE__);
         found = replay_heaps_[replay_heap_cursor_++];
       } else {
         found = lookup_->find_descriptor_heap(handle);
         if (!found || !collected_heaps_->push_back(found)) return found ? status::kNoMemory : status::kInvalidHandle;
       }
       SharedPointer<DescriptorHeapObject>& slot = found->type() == DescriptorHeapType::Sampler ? samplers : views;
-      if (slot) return refuse(__LINE__);   // (two of a kind)
+      if (slot) [[unlikely]] return refuse(__LINE__);   // (two of a kind)
       slot = found;
     }
-    if (!exact(p)) return refuse(__LINE__);
+    if (!exact(p)) [[unlikely]] return refuse(__LINE__);
     view_heap_ = views;
     sampler_heap_ = samplers;
     return status::kSuccess;
@@ -2828,27 +2828,27 @@ class Adapter::StreamRunner {
   NtStatus set_root_constants(ByteReader& p) {
     const uint32_t index = p.le32(), first = p.le32(), count = p.le32();
     const RootParameter* rp = parameter(index, RootParameterType::Constants);
-    if (!p.ok() || !rp || count == 0 || first > rp->constant_count || count > rp->constant_count - first) return refuse(__LINE__);
+    if (!p.ok() || !rp || count == 0 || first > rp->constant_count || count > rp->constant_count - first) [[unlikely]] return refuse(__LINE__);
     RootArgument& arg = arguments_[index];
     for (uint32_t i = 0; i < count; ++i) arg.values[first + i] = p.le32();
-    if (!exact(p)) return refuse(__LINE__);
+    if (!exact(p)) [[unlikely]] return refuse(__LINE__);
     arg.set = true;
     return status::kSuccess;
   }
 
   NtStatus set_root_descriptor(ByteReader& p) {
     const uint32_t index = p.le32(), allocation = p.le32(), offset = p.le32();
-    if (!exact(p) || !signature_ || index >= signature_->desc.parameter_count) return refuse(__LINE__);
+    if (!exact(p) || !signature_ || index >= signature_->desc.parameter_count) [[unlikely]] return refuse(__LINE__);
     const RootParameter& rp = signature_->desc.parameters[index];
     Allocation* a = alloc(allocation);
-    if (!a || offset % 4 || offset >= a->desc().size) return refuse(__LINE__);
+    if (!a || offset % 4 || offset >= a->desc().size) [[unlikely]] return refuse(__LINE__);
     if (rp.type == RootParameterType::Cbv) {
-      if (!a->is_buffer() || a->is_query_result() || !use(a, state::kVertexAndConstantBuffer)) return refuse(__LINE__);
+      if (!a->is_buffer() || a->is_query_result() || !use(a, state::kVertexAndConstantBuffer)) [[unlikely]] return refuse(__LINE__);
     } else if (rp.type == RootParameterType::Uav) {
-      if (!(a->desc().flags & kAllocUnorderedAccess) || !use(a, state::kUnorderedAccess)) return refuse(__LINE__);
+      if (!(a->desc().flags & kAllocUnorderedAccess) || !use(a, state::kUnorderedAccess)) [[unlikely]] return refuse(__LINE__);
       invalidate_bindings();   // (a buffer the next draw binds)
     } else if (rp.type == RootParameterType::Srv) {
-      if (!(a->desc().flags & kAllocUnorderedAccess) || !use(a, state::kNonPixelShaderResource)) return refuse(__LINE__);   // (a buffer: a storage buffer the shader only reads)
+      if (!(a->desc().flags & kAllocUnorderedAccess) || !use(a, state::kNonPixelShaderResource)) [[unlikely]] return refuse(__LINE__);   // (a buffer: a storage buffer the shader only reads)
       invalidate_bindings();
     } else {
       return refuse(__LINE__);
@@ -2862,10 +2862,10 @@ class Adapter::StreamRunner {
   NtStatus set_root_table(ByteReader& p) {
     const uint32_t index = p.le32(), first = p.le32();
     const RootParameter* rp = parameter(index, RootParameterType::Table);
-    if (!exact(p) || !rp) return refuse(__LINE__);
+    if (!exact(p) || !rp) [[unlikely]] return refuse(__LINE__);
     const DescriptorHeapObject* heap = rp->sampler_table ? sampler_heap_.get() : view_heap_.get();
-    if (!heap || first >= heap->count()) return refuse(__LINE__);
-    if (rp->table_size != kUnboundedDescriptors && rp->table_size > heap->count() - first) return refuse(__LINE__);
+    if (!heap || first >= heap->count()) [[unlikely]] return refuse(__LINE__);
+    if (rp->table_size != kUnboundedDescriptors && rp->table_size > heap->count() - first) [[unlikely]] return refuse(__LINE__);
     arguments_[index].set = true;
     arguments_[index].first = first;
     // (the mirrors the table's views show are brought up to date here, outside a pass, where what the GPU drew into their sources can be read back: a draw in a pass
@@ -2882,7 +2882,7 @@ class Adapter::StreamRunner {
     const bool read_back = may_flush && mm_.mirror_needs_read_back(*a);
     if (read_back) {
       const NtStatus s = flush_keeping_state();
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
     }
     return mm_.refresh_mirror(*a, read_back) ? status::kSuccess : status::kInvalidDeviceState;
   }
@@ -2901,7 +2901,7 @@ class Adapter::StreamRunner {
         const Descriptor& d = view_heap_->at(at, exec_);
         if (d.kind == DescriptorKind::UavTexture) {   // (an unordered access view of a plane: its mirror starts with what the plane has)
           const NtStatus s = refresh_mirror(d.allocation.get(), true);
-          if (s != status::kSuccess) return s;
+          if (s != status::kSuccess) [[unlikely]] return s;
           continue;
         }
         if (d.kind != DescriptorKind::Srv) continue;
@@ -2913,7 +2913,7 @@ class Adapter::StreamRunner {
         } else if (reg < graphics::kMaxTextureUnits && (bound_compute_ ? (reads->texture_mask() >> reg & 1) != 0 : reg < reads->texture_count())) {
           s = refresh_mirror(view_image(d, reads->texture_kind(static_cast<uint32_t>(reg))), true);
         }
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
       }
     }
     return status::kSuccess;
@@ -2927,10 +2927,10 @@ class Adapter::StreamRunner {
       if (!target) continue;
       if (!flushed) {
         const NtStatus s = flush_keeping_state();
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         flushed = true;
       }
-      if (!mm_.write_back_mirror(*target)) return status::kInvalidDeviceState;
+      if (!mm_.write_back_mirror(*target)) [[unlikely]] return status::kInvalidDeviceState;
     }
     return status::kSuccess;
   }
@@ -2944,10 +2944,10 @@ class Adapter::StreamRunner {
       if (!a) continue;
       if (!flushed) {
         const NtStatus s = flush_keeping_state();
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         flushed = true;
       }
-      if (!mm_.write_back_mirror(*a)) return status::kInvalidDeviceState;
+      if (!mm_.write_back_mirror(*a)) [[unlikely]] return status::kInvalidDeviceState;
     }
     return status::kSuccess;
   }
@@ -2991,21 +2991,21 @@ class Adapter::StreamRunner {
     const uint32_t slot = p.le32(), index = p.le32(), level = p.le32(), first = p.le32(), count = p.le32();
     const uint32_t view_format = p.ok() && !p.at_end() ? p.le32() : 0;   // (the view's format: 0 the allocation's own)
     const uint32_t features2 = adapter_.caps_.features2;
-    if (!exact(p) || slot >= graphics::kMaxStorageImages || !(features2 & graphics::kFeature2StorageImages) || (in_pass_ && !(features2 & graphics::kFeature2StorageImagesInDraws))) return refuse(__LINE__);
+    if (!exact(p) || slot >= graphics::kMaxStorageImages || !(features2 & graphics::kFeature2StorageImages) || (in_pass_ && !(features2 & graphics::kFeature2StorageImagesInDraws))) [[unlikely]] return refuse(__LINE__);
     if (index == kNoAllocation) {
       image_bound_[slot] = false;
       texel_bound_[slot] = false;
       image_alloc_[slot] = nullptr;
       if (!exec_) return status::kSuccess;
       const NtStatus s = ensure_cb();
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
       cb_->bind_storage_image(slot, nullptr, graphics::StorageImageView());
       return status::kSuccess;
     }
     Allocation* a = alloc(index);
     graphics::Format view = graphics::Format::Undefined;
     if (!a || !a->is_image() || !(a->desc().flags & kAllocStorageImage) || level >= a->mip_levels() || count == 0 || first >= a->level_layers(level) || count > a->level_layers(level) - first ||
-        !is_known_format(view_format) || !storage_view_format(a->desc().format, static_cast<Format>(view_format), &view) || !use(a, state::kUnorderedAccess))
+        !is_known_format(view_format) || !storage_view_format(a->desc().format, static_cast<Format>(view_format), &view) || !use(a, state::kUnorderedAccess)) [[unlikely]]
       return refuse(__LINE__);
     image_bound_[slot] = true;
     texel_bound_[slot] = false;
@@ -3017,7 +3017,7 @@ class Adapter::StreamRunner {
     NtStatus s = refresh_mirror(a, !in_pass_);
     if (s == status::kSuccess) s = resident(*a);
     if (s == status::kSuccess) s = ensure_cb();
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
     cb_->bind_storage_image(slot, a->image(), image_view_[slot]);
     return status::kSuccess;
   }
@@ -3026,14 +3026,14 @@ class Adapter::StreamRunner {
   NtStatus bind_texel_buffer(ByteReader& p) {
     const uint32_t slot = p.le32(), index = p.le32(), first = p.le32(), count = p.le32(), format_word = p.le32();
     const uint32_t features2 = adapter_.caps_.features2;
-    if (!exact(p) || slot >= graphics::kMaxImageSlots || !(features2 & graphics::kFeature2TexelBuffers) || (in_pass_ && !(features2 & graphics::kFeature2StorageImagesInDraws))) return refuse(__LINE__);
+    if (!exact(p) || slot >= graphics::kMaxImageSlots || !(features2 & graphics::kFeature2TexelBuffers) || (in_pass_ && !(features2 & graphics::kFeature2StorageImagesInDraws))) [[unlikely]] return refuse(__LINE__);
     const bool writable = slot < graphics::kMaxStorageImages;
     if (index == kNoAllocation) {
       image_bound_[slot] = texel_bound_[slot] = false;
       image_alloc_[slot] = nullptr;
       if (!exec_) return status::kSuccess;
       const NtStatus s = ensure_cb();
-      if (s != status::kSuccess) return s;
+      if (s != status::kSuccess) [[unlikely]] return s;
       cb_->bind_storage_texel_buffer(slot, nullptr, graphics::TexelBufferView());
       return status::kSuccess;
     }
@@ -3042,7 +3042,7 @@ class Adapter::StreamRunner {
     const uint64_t bytes = graphics::texel_bytes(format);
     // (a format the slot takes, and elements that lie in the buffer: first * bytes + count * bytes within its size, worked out so that nothing wraps)
     if (!a || !a->is_buffer() || !(a->desc().flags & kAllocUnorderedAccess) || !graphics::texel_format_valid(format) || (writable && !graphics::texel_format_storable(format)) || count == 0 ||
-        uint64_t{first} > a->desc().size / bytes || uint64_t{count} > a->desc().size / bytes - first || !use(a, writable ? state::kUnorderedAccess : state::kNonPixelShaderResource | state::kPixelShaderResource))
+        uint64_t{first} > a->desc().size / bytes || uint64_t{count} > a->desc().size / bytes - first || !use(a, writable ? state::kUnorderedAccess : state::kNonPixelShaderResource | state::kPixelShaderResource)) [[unlikely]]
       return refuse(__LINE__);
     image_bound_[slot] = texel_bound_[slot] = true;
     image_alloc_[slot] = a;
@@ -3050,7 +3050,7 @@ class Adapter::StreamRunner {
     if (!exec_) return status::kSuccess;
     NtStatus s = resident(*a);
     if (s == status::kSuccess) s = ensure_cb();
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
     cb_->bind_storage_texel_buffer(slot, a->buffer(), graphics::TexelBufferView{uint64_t{first} * bytes, count, format});
     return status::kSuccess;
   }
@@ -3065,7 +3065,7 @@ class Adapter::StreamRunner {
   NtStatus lower_texel_buffer(uint32_t slot, Allocation* a, uint64_t offset, uint64_t size, uint32_t format) {
     uint32_t index = 0;
     const uint32_t bytes = graphics::texel_bytes(static_cast<graphics::TexelFormat>(format));
-    if (!a || !index_of(a, &index) || bytes == 0 || offset % bytes || size % bytes || offset / bytes > 0xFFFFFFFFu || size / bytes > 0xFFFFFFFFu) return refuse(__LINE__);
+    if (!a || !index_of(a, &index) || bytes == 0 || offset % bytes || size % bytes || offset / bytes > 0xFFFFFFFFu || size / bytes > 0xFFFFFFFFu) [[unlikely]] return refuse(__LINE__);
     WordPacket packet;
     for (uint32_t w : {slot, index, static_cast<uint32_t>(offset / bytes), static_cast<uint32_t>(size / bytes), format}) packet.put32(w);
     ByteReader reader(packet.view());
@@ -3074,7 +3074,7 @@ class Adapter::StreamRunner {
 
   NtStatus lower_uav_image(uint32_t slot, Allocation* a, const graphics::StorageImageView& v, uint32_t view_format) {
     uint32_t index = 0;
-    if (!a || !index_of(a, &index)) return refuse(__LINE__);
+    if (!a || !index_of(a, &index)) [[unlikely]] return refuse(__LINE__);
     WordPacket packet;
     for (uint32_t w : {slot, index, v.level, v.first_layer, v.layer_count, view_format}) packet.put32(w);
     ByteReader reader(packet.view());
@@ -3090,41 +3090,41 @@ class Adapter::StreamRunner {
 
   NtStatus resource_barrier(ByteReader& p) {
     const uint32_t count = p.le32();
-    if (!p.ok() || count == 0) return refuse(__LINE__);
+    if (!p.ok() || count == 0) [[unlikely]] return refuse(__LINE__);
     for (uint32_t i = 0; i < count; ++i) {
       const uint32_t type = p.le32(), index = p.le32(), before = p.le32(), after = p.le32(), flags = p.le32();
-      if (!p.ok() || type > 2 || flags > 2) return refuse(__LINE__);
+      if (!p.ok() || type > 2 || flags > 2) [[unlikely]] return refuse(__LINE__);
       Allocation* a = index == kNoAllocation ? nullptr : alloc(index);
-      if (index != kNoAllocation && !a) return refuse(__LINE__);
+      if (index != kNoAllocation && !a) [[unlikely]] return refuse(__LINE__);
       if (type == 2) {
         // An aliasing barrier: `index` is the allocation going out of use and the "before" word the index of the one coming into use (either may be kNoAllocation: nothing to do), both placed in
         // one heap. What the GPU holds for the first goes to the heap's memory and the second is uploaded from it.
         Allocation* incoming = before == kNoAllocation ? nullptr : alloc(before);
-        if (before != kNoAllocation && !incoming) return refuse(__LINE__);
+        if (before != kNoAllocation && !incoming) [[unlikely]] return refuse(__LINE__);
         if (!a || !incoming) continue;
-        if (in_pass_ || !a->placed() || a->heap().get() != incoming->heap().get() || a == incoming) return refuse(__LINE__);
+        if (in_pass_ || !a->placed() || a->heap().get() != incoming->heap().get() || a == incoming) [[unlikely]] return refuse(__LINE__);
         if (exec_) {
           NtStatus s = flush();   // (what was recorded runs first)
           if (s == status::kSuccess && !mm_.switch_alias(*a, *incoming)) s = status::kInvalidDeviceState;
-          if (s != status::kSuccess) return s;
+          if (s != status::kSuccess) [[unlikely]] return s;
         }
         continue;
       }
       if (exec_) continue;   // (the rest was checked when the stream was queued)
       if (type != 0) {
         // (an unordered access barrier: for an allocation that is in that state; the devices order a dispatch's writes themselves. An aliasing barrier: nothing to do.)
-        if (type == 1 && a && a->state_tracked() && !(state_of(a) & state::kUnorderedAccess)) return refuse(__LINE__);
+        if (type == 1 && a && a->state_tracked() && !(state_of(a) & state::kUnorderedAccess)) [[unlikely]] return refuse(__LINE__);
         continue;
       }
-      if (!a || ((before | after) & ~kStateMask) || before == after) return refuse(__LINE__);
-      if ((after & state::kWrite) && (after & (after - 1))) return refuse(__LINE__);   // (a state that writes stands alone)
+      if (!a || ((before | after) & ~kStateMask) || before == after) [[unlikely]] return refuse(__LINE__);
+      if ((after & state::kWrite) && (after & (after - 1))) [[unlikely]] return refuse(__LINE__);   // (a state that writes stands alone)
       if (!a->state_tracked()) continue;
       if (flags == 1) {
-        if (state_of(a) != before) return refuse(__LINE__);
+        if (state_of(a) != before) [[unlikely]] return refuse(__LINE__);
         continue;   // (a split barrier begins: the change is made at its end)
       }
-      if (state_of(a) != before) return refuse(__LINE__);
-      if (!ensure_shadow()) return status::kNoMemory;
+      if (state_of(a) != before) [[unlikely]] return refuse(__LINE__);
+      if (!ensure_shadow()) [[unlikely]] return status::kNoMemory;
       const uint64_t slot = slot_of(a);
       if (slot < shadow_.count()) shadow_[slot] = after;
     }
@@ -3219,10 +3219,10 @@ class Adapter::StreamRunner {
       const RootParameter& rp = sig.parameters[i];
       const RootArgument& arg = arguments_[i];
       if (rp.type == RootParameterType::Constants) {
-        if (rp.space != 0 || rp.shader_register != 0) return refuse(__LINE__);   // (one constant buffer)
-        if (!arg.set) return refuse(__LINE__);
+        if (rp.space != 0 || rp.shader_register != 0) [[unlikely]] return refuse(__LINE__);   // (one constant buffer)
+        if (!arg.set) [[unlikely]] return refuse(__LINE__);
         const uint32_t bytes = (rp.constant_count * 4 + 15) / 16 * 16;
-        if (constants_found || bytes > adapter_.caps_.max_push_constant_bytes) return refuse(__LINE__);
+        if (constants_found || bytes > adapter_.caps_.max_push_constant_bytes) [[unlikely]] return refuse(__LINE__);
         constants_found = true;
         block_bytes = bytes;
         if (exec_) {
@@ -3232,41 +3232,41 @@ class Adapter::StreamRunner {
           constants = ConstByteView(block, block_bytes);
         }
       } else if (rp.type == RootParameterType::Cbv) {
-        if (rp.space != 0 || rp.shader_register != 0 || constants_found || !arg.set) return refuse(__LINE__);
+        if (rp.space != 0 || rp.shader_register != 0 || constants_found || !arg.set) [[unlikely]] return refuse(__LINE__);
         constants_found = true;
         const uint64_t avail = arg.allocation->desc().size - arg.offset;
         block_bytes = static_cast<uint32_t>(avail < constants_limit ? avail / 16 * 16 : constants_limit);
-        if (block_bytes == 0 || block_bytes > sizeof block) return refuse(__LINE__);
-        if (exec_ && !ConstByteView(arg.allocation->backing()).try_subview(arg.offset, block_bytes, &constants)) return refuse(__LINE__);
+        if (block_bytes == 0 || block_bytes > sizeof block) [[unlikely]] return refuse(__LINE__);
+        if (exec_ && !ConstByteView(arg.allocation->backing()).try_subview(arg.offset, block_bytes, &constants)) [[unlikely]] return refuse(__LINE__);
       } else if (constants_only) {
         continue;
       } else if (rp.type == RootParameterType::Uav) {
-        if (rp.space != 0 || !arg.set || rp.shader_register >= graphics::kMaxUavBuffers) return refuse(__LINE__);
+        if (rp.space != 0 || !arg.set || rp.shader_register >= graphics::kMaxUavBuffers) [[unlikely]] return refuse(__LINE__);
         const NtStatus s = lower_uav(rp.shader_register, arg.allocation, arg.offset, arg.allocation->desc().size - arg.offset);
         if (s != status::kSuccess) return s;
       } else if (rp.type == RootParameterType::Srv) {
-        if (rp.space != 0 || !arg.set || rp.shader_register >= graphics::kMaxSrvBuffers) return refuse(__LINE__);
+        if (rp.space != 0 || !arg.set || rp.shader_register >= graphics::kMaxSrvBuffers) [[unlikely]] return refuse(__LINE__);
         const NtStatus s = lower_uav(graphics::kMaxUavBuffers + rp.shader_register, arg.allocation, arg.offset, arg.allocation->desc().size - arg.offset);
         if (s != status::kSuccess) return s;
       } else if (rp.type == RootParameterType::Table && !rp.sampler_table) {
-        if (!arg.set || !view_heap_) return refuse(__LINE__);
+        if (!arg.set || !view_heap_) [[unlikely]] return refuse(__LINE__);
         for (uint32_t r = 0; r < rp.range_count; ++r) {
           const DescriptorRange& range = rp.ranges[r];
-          if (range.space != 0) return refuse(__LINE__);
+          if (range.space != 0) [[unlikely]] return refuse(__LINE__);
           const uint64_t available = view_heap_->count() - arg.first;
           const uint64_t count = range.count == kUnboundedDescriptors ? (available > range.offset ? available - range.offset : 0) : range.count;
           for (uint64_t k = 0; k < count; ++k) {
             const uint64_t at = uint64_t{arg.first} + range.offset + k;
-            if (at >= view_heap_->count()) return refuse(__LINE__);
+            if (at >= view_heap_->count()) [[unlikely]] return refuse(__LINE__);
             const Descriptor& d = view_heap_->at(at, exec_);
             const uint32_t reg = range.base_register + static_cast<uint32_t>(k);
             if (d.kind == DescriptorKind::None) continue;   // (a descriptor that was never written: not used by a shader that is right)
             const PipelineObject* reads = compute ? compute_ : pipeline_;
             if (range.type == RangeType::Srv && d.kind == DescriptorKind::Srv && d.allocation->is_buffer()) {
-              if (reg >= graphics::kMaxSrvBuffers) return refuse(__LINE__);
+              if (reg >= graphics::kMaxSrvBuffers) [[unlikely]] return refuse(__LINE__);
               // (a typed view where a shader declares t<reg> a typed buffer; the bytes of a buffer where it declares a raw or structured one)
               if (reads && reg < graphics::kMaxTexelBufferViews && reads->image_mask().test(graphics::kTexelBufferSlotBase + reg)) {
-                if (!d.texel_format) return refuse(__LINE__);
+                if (!d.texel_format) [[unlikely]] return refuse(__LINE__);
                 const NtStatus s = lower_texel_buffer(graphics::kTexelBufferSlotBase + reg, d.allocation.get(), d.offset, d.size, d.texel_format);
                 if (s != status::kSuccess) return s;
                 continue;
@@ -3274,7 +3274,7 @@ class Adapter::StreamRunner {
               const NtStatus s = lower_uav(graphics::kMaxUavBuffers + reg, d.allocation.get(), d.offset, d.size);
               if (s != status::kSuccess) return s;
             } else if (range.type == RangeType::Srv && d.kind == DescriptorKind::Srv) {
-              if (reg >= adapter_.caps_.max_texture_units) return refuse(__LINE__);
+              if (reg >= adapter_.caps_.max_texture_units) [[unlikely]] return refuse(__LINE__);
               // (t<reg> goes to every unit the shaders read it through - its own, and those of its pairs with other samplers -, each with the sampler of its pair; a unit a
               // pair of another texture has is that pair's. Each shows the descriptor's levels and layers, and its plane of a depth buffer)
               for (uint32_t unit = 0; unit < adapter_.caps_.max_texture_units; ++unit) {
@@ -3288,17 +3288,17 @@ class Adapter::StreamRunner {
                 if (s != status::kSuccess) return s;
               }
             } else if (range.type == RangeType::Uav && d.kind == DescriptorKind::Uav) {
-              if (reg >= graphics::kMaxUavBuffers) return refuse(__LINE__);
+              if (reg >= graphics::kMaxUavBuffers) [[unlikely]] return refuse(__LINE__);
               // (a typed view where a shader declares u<reg> a typed buffer, the bytes where it declares a raw or structured one; and the view's counter where a shader counts with it)
               if (reads && reg < graphics::kMaxStorageImages && reads->image_mask().test(reg)) {
-                if (!d.texel_format) return refuse(__LINE__);
+                if (!d.texel_format) [[unlikely]] return refuse(__LINE__);
                 const NtStatus s = lower_texel_buffer(reg, d.allocation.get(), d.offset, d.size, d.texel_format);
                 if (s != status::kSuccess) return s;
                 continue;
               }
               NtStatus s = lower_uav(reg, d.allocation.get(), d.offset, d.size);
               if (s == status::kSuccess && reads && reads->storage_mask().test(graphics::kCounterSlotBase + reg)) {
-                if (!d.counter) return refuse(__LINE__);   // (imm_atomic_alloc / consume on a view without a counter)
+                if (!d.counter) [[unlikely]] return refuse(__LINE__);   // (imm_atomic_alloc / consume on a view without a counter)
                 s = lower_uav(graphics::kCounterSlotBase + reg, d.counter.get(), d.counter_offset, 4);
               }
               if (s != status::kSuccess) return s;
@@ -3308,15 +3308,15 @@ class Adapter::StreamRunner {
               const NtStatus s = lower_uav_image(reg, d.allocation.get(), d.image, d.view_format);
               if (s != status::kSuccess) return s;
             } else if (range.type == RangeType::Cbv && d.kind == DescriptorKind::Cbv) {
-              if (reg != 0 || constants_found) return refuse(__LINE__);
+              if (reg != 0 || constants_found) [[unlikely]] return refuse(__LINE__);
               constants_found = true;
               bindings_table_constants_ = true;   // (constants a table names: read with the table at every draw)
               block_bytes = static_cast<uint32_t>(d.size < constants_limit ? d.size / 16 * 16 : constants_limit);
-              if (block_bytes == 0 || block_bytes > sizeof block || !use(d.allocation.get(), state::kVertexAndConstantBuffer)) return refuse(__LINE__);
-              if (exec_ && !ConstByteView(d.allocation->backing()).try_subview(d.offset, block_bytes, &constants)) return refuse(__LINE__);
-            } else if (d.kind != DescriptorKind::Srv && d.kind != DescriptorKind::Uav && d.kind != DescriptorKind::Cbv && d.kind != DescriptorKind::UavTexture) {
+              if (block_bytes == 0 || block_bytes > sizeof block || !use(d.allocation.get(), state::kVertexAndConstantBuffer)) [[unlikely]] return refuse(__LINE__);
+              if (exec_ && !ConstByteView(d.allocation->backing()).try_subview(d.offset, block_bytes, &constants)) [[unlikely]] return refuse(__LINE__);
+            } else if (d.kind != DescriptorKind::Srv && d.kind != DescriptorKind::Uav && d.kind != DescriptorKind::Cbv && d.kind != DescriptorKind::UavTexture) [[unlikely]] {
               return refuse(__LINE__);
-            } else if ((range.type == RangeType::Srv) != (d.kind == DescriptorKind::Srv) || (range.type == RangeType::Uav) != (d.kind == DescriptorKind::Uav || d.kind == DescriptorKind::UavTexture)) {
+            } else if ((range.type == RangeType::Srv) != (d.kind == DescriptorKind::Srv) || (range.type == RangeType::Uav) != (d.kind == DescriptorKind::Uav || d.kind == DescriptorKind::UavTexture)) [[unlikely]] {
               return refuse(__LINE__);   // (a descriptor of another kind than its range)
             }
           }
@@ -3351,7 +3351,7 @@ class Adapter::StreamRunner {
 
   NtStatus lower_texture(uint32_t unit, const Allocation* a, const graphics::SamplerDesc& sampler, const graphics::TextureView& view) {
     uint32_t index = 0;
-    if (!a || !index_of(a, &index)) return refuse(__LINE__);   // (the allocation is in the list or the draw is refused)
+    if (!a || !index_of(a, &index)) [[unlikely]] return refuse(__LINE__);   // (the allocation is in the list or the draw is refused)
     WordPacket packet;
     // (a descriptor's filters on a device that has no magnification filter of its own: the one filter, linear where either is - what such a device can come nearest with)
     graphics::SamplerDesc lowered = sampler;
@@ -3382,7 +3382,7 @@ class Adapter::StreamRunner {
 
   NtStatus lower_uav(uint32_t slot, Allocation* a, uint64_t offset, uint64_t size) {
     uint32_t index = 0;
-    if (!a || !index_of(a, &index) || offset > 0xFFFFFFFFu || size > 0xFFFFFFFFu) return refuse(__LINE__);
+    if (!a || !index_of(a, &index) || offset > 0xFFFFFFFFu || size > 0xFFFFFFFFu) [[unlikely]] return refuse(__LINE__);
     WordPacket packet;
     for (uint32_t w : {slot, index, static_cast<uint32_t>(offset), static_cast<uint32_t>(size)}) packet.put32(w);
     ByteReader reader(packet.view());
@@ -3621,7 +3621,7 @@ bool Adapter::store_query_results(VidMm& mm, ArrayView<StreamQuery> queries) {
     q.written = true;
     const uint32_t values = StreamRunner::query_values(q.kind);
     ByteView where;
-    if (!q.allocation->writable_backing().try_subview(q.offset, uint64_t{values} * 8, &where)) return false;
+    if (!q.allocation->writable_backing().try_subview(q.offset, uint64_t{values} * 8, &where)) [[unlikely]] return false;
     const bool predicate = q.kind == static_cast<uint32_t>(graphics::QueryKind::OcclusionPredicate) || q.kind == static_cast<uint32_t>(graphics::QueryKind::TimestampDisjoint);
     // (the vertices and vertex shader runs of strips and fans, as Direct3D counts them)
     auto adjust = [&](uint32_t k) {
@@ -3652,7 +3652,7 @@ bool Adapter::apply_deferred_copies(VidMm& mm, ArrayView<const DeferredCopy> cop
   for (const DeferredCopy& c : copies) {
     ByteView to;
     ConstByteView from;
-    if (!c.dst->writable_backing().try_subview(c.doff, c.bytes, &to) || !c.src->backing().try_subview(c.soff, c.bytes, &from)) return false;
+    if (!c.dst->writable_backing().try_subview(c.doff, c.bytes, &to) || !c.src->backing().try_subview(c.soff, c.bytes, &from)) [[unlikely]] return false;
     to.copy_from(from);
     mm.note_cpu_write(*c.dst);
   }
@@ -3714,7 +3714,7 @@ Adapter::~Adapter() {
 
 NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObject>* out) {
   SharedPointer<ShaderObject> shader = SharedPointer<ShaderObject>::make(allocator_, allocator_, device_);
-  if (!shader) return status::kNoMemory;
+  if (!shader) [[unlikely]] return status::kNoMemory;
   graphics::ShaderModuleDesc md;
   NtStatus no_functions = status::kSuccess;   // why a D3d9Bytecode shader has no native function, if it has none
   switch (desc.kind) {
@@ -3723,11 +3723,11 @@ NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObje
     case ShaderKind::TexturedVertex: md = graphics::textured_vertex_shader(); break;
     case ShaderKind::TexturedFragment: md = graphics::textured_fragment_shader(); break;
     case ShaderKind::Tgsi: {
-      if (desc.code.empty() || desc.code.size() > kMaxShaderBytes) return status::kInvalidParameter;
+      if (desc.code.empty() || desc.code.size() > kMaxShaderBytes) [[unlikely]] return status::kInvalidParameter;
       for (uint8_t b : desc.code)
-        if (b == 0) return status::kInvalidParameter;
+        if (b == 0) [[unlikely]] return status::kInvalidParameter;
       shader->text_ = allocate_view<uint8_t>(allocator_, desc.code.size() + 1);
-      if (shader->text_.empty()) return status::kNoMemory;
+      if (shader->text_.empty()) [[unlikely]] return status::kNoMemory;
       shader->text_.copy_from(desc.code);
       shader->text_[desc.code.size()] = 0;
       md.stage = desc.stage;
@@ -3735,9 +3735,9 @@ NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObje
       break;
     }
     case ShaderKind::D3d9Tokens: {
-      if (desc.code.empty() || desc.code.size() > kMaxShaderBytes || desc.code.size() % 4) return status::kInvalidParameter;
+      if (desc.code.empty() || desc.code.size() > kMaxShaderBytes || desc.code.size() % 4) [[unlikely]] return status::kInvalidParameter;
       shader->tokens_ = allocate_view<uint32_t>(allocator_, desc.code.size() / 4);
-      if (shader->tokens_.empty()) return status::kNoMemory;
+      if (shader->tokens_.empty()) [[unlikely]] return status::kNoMemory;
       ByteReader in(desc.code);
       for (uint32_t& token : shader->tokens_) token = in.le32();
       md.stage = desc.stage;
@@ -3749,14 +3749,14 @@ NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObje
     case ShaderKind::Dxbc: {
       UniquePointer<D3d9Program> program;
       const NtStatus s = desc.kind == ShaderKind::Dxbc ? D3d9Program::compile_dxbc(allocator_, desc.code, &program, desc.constant_base) : D3d9Program::compile(allocator_, desc.code, &program);
-      if (s != status::kSuccess) return pipeline_refused(s, desc.kind == ShaderKind::Dxbc && s == status::kNotSupported ? kDxbcLineBase + dxbc_refused_line() : __LINE__);   // (the program's code: D3d9Dxbc says where)
-      if (program->constant_bytes() > caps_.max_push_constant_bytes) return pipeline_refused(status::kNotSupported, __LINE__);
-      if (program->attributes_used() > caps_.max_vertex_attributes) return pipeline_refused(status::kNotSupported, __LINE__);      // (a vertex input the device does not have)
-      if (program->texture_unit_mask() >> caps_.max_texture_units) return pipeline_refused(status::kNotSupported, __LINE__);      // (a texture unit the device does not have)
-      if (program->stage() == graphics::ShaderStage::Fragment && program->color_output_count() > caps_.max_color_targets) return pipeline_refused(status::kNotSupported, __LINE__);
-      if (program->required_features() & ~caps_.features) return pipeline_refused(status::kNotSupported, __LINE__);   // (system values, texel access: the device must have them)   // (more constants than this device is given)
-      if (program->required_features2() & ~caps_.features2) return pipeline_refused(status::kNotSupported, __LINE__);   // (storage images, the layer output)
-      if (program->required_features3() & ~caps_.features3) return pipeline_refused(status::kNotSupported, __LINE__);
+      if (s != status::kSuccess) [[unlikely]] return pipeline_refused(s, desc.kind == ShaderKind::Dxbc && s == status::kNotSupported ? kDxbcLineBase + dxbc_refused_line() : __LINE__);   // (the program's code: D3d9Dxbc says where)
+      if (program->constant_bytes() > caps_.max_push_constant_bytes) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+      if (program->attributes_used() > caps_.max_vertex_attributes) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);      // (a vertex input the device does not have)
+      if (program->texture_unit_mask() >> caps_.max_texture_units) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);      // (a texture unit the device does not have)
+      if (program->stage() == graphics::ShaderStage::Fragment && program->color_output_count() > caps_.max_color_targets) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+      if (program->required_features() & ~caps_.features) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);   // (system values, texel access: the device must have them)   // (more constants than this device is given)
+      if (program->required_features2() & ~caps_.features2) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);   // (storage images, the layer output)
+      if (program->required_features3() & ~caps_.features3) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
       // A GPU device (virgl) takes the shader as TGSI text; the others run it through the interpreter's native function. Both are given: each device uses what it understands.
       // A shader the text cannot say (see D3d9Tgsi.cpp) is still fine for the interpreter.
       const graphics::ShaderStage stage = program->stage();
@@ -3766,7 +3766,7 @@ NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObje
       if (t == status::kSuccess) {
         md.sampler_constants = program->compare_units() != 0 || program->reads_rasterizer();   // (its comparisons read the bound samplers' from the constants, and the rasterizer's samples)
         shader->text_ = allocate_view<uint8_t>(allocator_, text.size() + 1);
-        if (shader->text_.empty()) return status::kNoMemory;
+        if (shader->text_.empty()) [[unlikely]] return status::kNoMemory;
         for (uint64_t i = 0; i < text.size(); ++i) shader->text_[i] = static_cast<uint8_t>(text[i]);
         shader->text_[text.size()] = 0;
         md.tgsi = text_pointer(shader->text_);
@@ -3791,7 +3791,7 @@ NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObje
         }
         if (have_svga) {
           shader->tokens_ = allocate_view<uint32_t>(allocator_, svga.count());
-          if (shader->tokens_.empty()) return status::kNoMemory;
+          if (shader->tokens_.empty()) [[unlikely]] return status::kNoMemory;
           for (uint64_t i = 0; i < svga.count(); ++i) shader->tokens_[i] = svga[i];
           md.d3d9_tokens = shader->tokens_.data();
           md.d3d9_token_count = static_cast<uint32_t>(shader->tokens_.size());
@@ -3855,12 +3855,12 @@ NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObje
 }
 
 NtStatus Adapter::create_compute_pipeline(const SharedPointer<ShaderObject>& shader, SharedPointer<PipelineObject>* out) {
-  if (!shader || shader->stage() != graphics::ShaderStage::Compute) return status::kInvalidParameter;
-  if (!(caps_.features & graphics::kFeatureCompute)) return status::kNotSupported;
+  if (!shader || shader->stage() != graphics::ShaderStage::Compute) [[unlikely]] return status::kInvalidParameter;
+  if (!(caps_.features & graphics::kFeatureCompute)) [[unlikely]] return status::kNotSupported;
   SharedPointer<PipelineObject> pipeline = SharedPointer<PipelineObject>::make(allocator_, device_);
-  if (!pipeline) return status::kNoMemory;
+  if (!pipeline) [[unlikely]] return status::kNoMemory;
   pipeline->pipeline_ = device_.create_compute_pipeline(shader->module());
-  if (!pipeline->pipeline_) return status::kNotSupported;
+  if (!pipeline->pipeline_) [[unlikely]] return status::kNotSupported;
   pipeline->compute_ = true;
   for (uint32_t k = 0; k < 3; ++k) pipeline->thread_group_[k] = shader->thread_group_[k];
   pipeline->storage_mask_ = shader->storage_mask_;
@@ -3880,11 +3880,11 @@ NtStatus Adapter::create_compute_pipeline(const SharedPointer<ShaderObject>& sha
 
 NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<ShaderObject>& vertex, const SharedPointer<ShaderObject>& fragment, SharedPointer<PipelineObject>* out,
                                   const SharedPointer<ShaderObject>& geometry, const SharedPointer<ShaderObject>& hull, const SharedPointer<ShaderObject>& domain) {
-  if (!vertex || !fragment || vertex->stage() != graphics::ShaderStage::Vertex || fragment->stage() != graphics::ShaderStage::Fragment) return pipeline_refused(status::kInvalidParameter, __LINE__);
-  if (d.vertex_stride > kMaxVertexStride || d.attribute_count > caps_.max_vertex_attributes || d.varying_count > caps_.max_varyings)
+  if (!vertex || !fragment || vertex->stage() != graphics::ShaderStage::Vertex || fragment->stage() != graphics::ShaderStage::Fragment) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
+  if (d.vertex_stride > kMaxVertexStride || d.attribute_count > caps_.max_vertex_attributes || d.varying_count > caps_.max_varyings) [[unlikely]]
     return pipeline_refused(status::kInvalidParameter, __LINE__);
   for (uint32_t s = 1; s < graphics::kMaxVertexBuffers; ++s)
-    if (d.slot_strides[s] > kMaxVertexStride) return pipeline_refused(status::kInvalidParameter, __LINE__);
+    if (d.slot_strides[s] > kMaxVertexStride) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
   // The pipeline has the texture units its shaders read, when they say which (DXBC), up to the highest of them: a description may count more (a root signature
   // with a table of textures for shaders that sample none of them) or fewer (Direct3D 11's narrow table of t0 .. t7 for shaders that read t12 too, a sampler's
   // pair unit above the table), and a device takes no units for a pixel shader that samples nothing. (Units below the highest that no shader reads are bound at
@@ -3896,19 +3896,19 @@ NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<Sha
   if (knows_textures) {
     const uint32_t read = vertex->texture_mask_ | fragment->texture_mask_ | (geometry ? geometry->texture_mask_ : 0u) | (hull ? hull->texture_mask_ : 0u) | (domain ? domain->texture_mask_ : 0u);
     texture_count = read ? 32u - static_cast<uint32_t>(__builtin_clz(read)) : 0u;
-    if (texture_count > caps_.max_texture_units) return pipeline_refused(status::kNotSupported, __LINE__);
-  } else if (texture_count > caps_.max_texture_units) {
+    if (texture_count > caps_.max_texture_units) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+  } else if (texture_count > caps_.max_texture_units) [[unlikely]] {
     return pipeline_refused(status::kInvalidParameter, __LINE__);
   }
   uint32_t vertex_slots = 0, instance_slots = 0, slot_rates[graphics::kMaxVertexBuffers] = {}, slot_extents[graphics::kMaxVertexBuffers] = {};
   for (uint32_t i = 0; i < d.attribute_count; ++i) {
     const graphics::VertexAttribute& a = d.attributes[i];
-    if (a.location >= caps_.max_vertex_attributes || a.slot >= caps_.max_vertex_buffers || static_cast<uint32_t>(a.format) >= graphics::kVertexFormatCount) return pipeline_refused(status::kInvalidParameter, __LINE__);
-    if (static_cast<uint32_t>(a.format) > static_cast<uint32_t>(graphics::VertexFormat::Float4) && !(caps_.features & graphics::kFeatureVertexFormats)) return pipeline_refused(status::kNotSupported, __LINE__);
+    if (a.location >= caps_.max_vertex_attributes || a.slot >= caps_.max_vertex_buffers || static_cast<uint32_t>(a.format) >= graphics::kVertexFormatCount) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
+    if (static_cast<uint32_t>(a.format) > static_cast<uint32_t>(graphics::VertexFormat::Float4) && !(caps_.features & graphics::kFeatureVertexFormats)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
     const uint32_t stride = a.slot == 0 ? d.vertex_stride : d.slot_strides[a.slot];
     // (an attribute lies within its element; at stride 0 - every vertex reading the same element, kFeature3ZeroStride - within the largest one)
     const uint32_t room = stride ? stride : (caps_.features3 & graphics::kFeature3ZeroStride) ? kMaxVertexStride : 0;
-    if (room == 0 || a.offset > room || graphics::vertex_format_bytes(a.format) > room - a.offset) return pipeline_refused(status::kInvalidParameter, __LINE__);
+    if (room == 0 || a.offset > room || graphics::vertex_format_bytes(a.format) > room - a.offset) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
     const uint32_t end = a.offset + graphics::vertex_format_bytes(a.format);
     if (end > slot_extents[a.slot]) slot_extents[a.slot] = end;
     (a.per_instance ? instance_slots : vertex_slots) |= 1u << a.slot;
@@ -3916,78 +3916,78 @@ NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<Sha
   }
   const graphics::StencilState& st = d.stencil;
   if (static_cast<uint32_t>(d.cull_mode) > 2 || static_cast<uint32_t>(d.front_face) > 1 || static_cast<uint32_t>(st.compare) > 7 || static_cast<uint32_t>(st.fail_op) > 7 ||
-      static_cast<uint32_t>(st.depth_fail_op) > 7 || static_cast<uint32_t>(st.pass_op) > 7)
+      static_cast<uint32_t>(st.depth_fail_op) > 7 || static_cast<uint32_t>(st.pass_op) > 7) [[unlikely]]
     return pipeline_refused(status::kInvalidParameter, __LINE__);
-  if (st.enable && !caps_.stencil) return pipeline_refused(status::kNotSupported, __LINE__);
+  if (st.enable && !caps_.stencil) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
   // The state beyond the base interface, for the devices that have it.
   const graphics::BlendState& bs = d.blend;
   constexpr uint32_t kLastFactor = graphics::kBlendFactorCount - 1;
   if (static_cast<uint32_t>(d.depth_compare) > 7 || static_cast<uint32_t>(bs.src_color) > kLastFactor || static_cast<uint32_t>(bs.dst_color) > kLastFactor ||
       static_cast<uint32_t>(bs.src_alpha) > kLastFactor || static_cast<uint32_t>(bs.dst_alpha) > kLastFactor || static_cast<uint32_t>(bs.color_op) > 4 ||
-      static_cast<uint32_t>(bs.alpha_op) > 4 || bs.write_mask > 0xF)
+      static_cast<uint32_t>(bs.alpha_op) > 4 || bs.write_mask > 0xF) [[unlikely]]
     return pipeline_refused(status::kInvalidParameter, __LINE__);
   for (const graphics::BlendState& t : d.target_blend)
     if (static_cast<uint32_t>(t.src_color) > kLastFactor || static_cast<uint32_t>(t.dst_color) > kLastFactor || static_cast<uint32_t>(t.src_alpha) > kLastFactor ||
-        static_cast<uint32_t>(t.dst_alpha) > kLastFactor || static_cast<uint32_t>(t.color_op) > 4 || static_cast<uint32_t>(t.alpha_op) > 4 || t.write_mask > 0xF)
+        static_cast<uint32_t>(t.dst_alpha) > kLastFactor || static_cast<uint32_t>(t.color_op) > 4 || static_cast<uint32_t>(t.alpha_op) > 4 || t.write_mask > 0xF) [[unlikely]]
       return pipeline_refused(status::kInvalidParameter, __LINE__);
   // (the constant factors: a device that has them, DeviceInfo::blend_constant)
   bool constant_factors = bs.custom && bs.uses_constant();
   if (d.independent_blend)
     for (const graphics::BlendState& t : d.target_blend) constant_factors = constant_factors || (t.custom && t.uses_constant());
-  if (constant_factors && !caps_.blend_constant) return pipeline_refused(status::kNotSupported, __LINE__);
+  if (constant_factors && !caps_.blend_constant) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
   // (dual-source blending: the Src1 factors of target 0 - a pipeline of one colour target, Direct3D's rule -; logic operations; the rasterizer state of Direct3D 10)
   bool dual_source = bs.custom && bs.uses_dual_source();
   if (d.independent_blend)
     for (const graphics::BlendState& t : d.target_blend) dual_source = dual_source || (t.custom && t.uses_dual_source());
-  if (dual_source && !(caps_.features2 & graphics::kFeature2DualSourceBlend)) return pipeline_refused(status::kNotSupported, __LINE__);
-  if (dual_source && d.color_target_count != 1) return pipeline_refused(status::kInvalidParameter, __LINE__);
-  if (static_cast<uint32_t>(d.logic_op) >= graphics::kLogicOpCount || static_cast<uint32_t>(d.fill_mode) > 1) return pipeline_refused(status::kInvalidParameter, __LINE__);
-  if (d.logic_op_enable && !(caps_.features2 & graphics::kFeature2LogicOps)) return pipeline_refused(status::kNotSupported, __LINE__);
+  if (dual_source && !(caps_.features2 & graphics::kFeature2DualSourceBlend)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+  if (dual_source && d.color_target_count != 1) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
+  if (static_cast<uint32_t>(d.logic_op) >= graphics::kLogicOpCount || static_cast<uint32_t>(d.fill_mode) > 1) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
+  if (d.logic_op_enable && !(caps_.features2 & graphics::kFeature2LogicOps)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
   const graphics::StencilState& back = d.back_stencil;
-  if (static_cast<uint32_t>(back.compare) > 7 || static_cast<uint32_t>(back.fail_op) > 7 || static_cast<uint32_t>(back.depth_fail_op) > 7 || static_cast<uint32_t>(back.pass_op) > 7) return pipeline_refused(status::kInvalidParameter, __LINE__);
+  if (static_cast<uint32_t>(back.compare) > 7 || static_cast<uint32_t>(back.fail_op) > 7 || static_cast<uint32_t>(back.depth_fail_op) > 7 || static_cast<uint32_t>(back.pass_op) > 7) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
   const graphics::DepthBias& bias = d.depth_bias;
-  if ((bias.unorm_bits != 0 && bias.unorm_bits != 16 && bias.unorm_bits != 24) || bias.constant != bias.constant || bias.slope != bias.slope || bias.clamp != bias.clamp) return pipeline_refused(status::kInvalidParameter, __LINE__);
+  if ((bias.unorm_bits != 0 && bias.unorm_bits != 16 && bias.unorm_bits != 24) || bias.constant != bias.constant || bias.slope != bias.slope || bias.clamp != bias.clamp) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
   const bool raster_state = d.fill_mode != graphics::FillMode::Solid || bias.enabled() || !d.depth_clip || d.separate_back_stencil;
-  if (raster_state && !(caps_.features2 & graphics::kFeature2RasterizerState)) return pipeline_refused(status::kNotSupported, __LINE__);
-  if (d.independent_blend && !(caps_.features & graphics::kFeatureIndependentBlend)) return pipeline_refused(status::kNotSupported, __LINE__);
-  if ((d.multisample || d.alpha_to_coverage) && !(caps_.features & graphics::kFeatureMultisample)) return pipeline_refused(status::kNotSupported, __LINE__);
-  if (d.alpha_to_coverage && !d.multisample) return pipeline_refused(status::kInvalidParameter, __LINE__);
-  if (d.conservative && !(caps_.features2 & graphics::kFeature2ConservativeRaster)) return pipeline_refused(status::kNotSupported, __LINE__);
-  if (d.line_mode != graphics::LineMode::Aliased && !(caps_.features2 & graphics::kFeature2LineModes)) return pipeline_refused(status::kNotSupported, __LINE__);
+  if (raster_state && !(caps_.features2 & graphics::kFeature2RasterizerState)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+  if (d.independent_blend && !(caps_.features & graphics::kFeatureIndependentBlend)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+  if ((d.multisample || d.alpha_to_coverage) && !(caps_.features & graphics::kFeatureMultisample)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+  if (d.alpha_to_coverage && !d.multisample) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
+  if (d.conservative && !(caps_.features2 & graphics::kFeature2ConservativeRaster)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+  if (d.line_mode != graphics::LineMode::Aliased && !(caps_.features2 & graphics::kFeature2LineModes)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
   // (a forced sample count: 1, 2, 4, 8 or 16 on a device that has them; above 1 without depth, stencil, per-sample coverage or alpha to coverage - Direct3D's target-independent rasterization)
-  if (d.forced_samples > 16 || (d.forced_samples & (d.forced_samples - 1)) != 0) return pipeline_refused(status::kInvalidParameter, __LINE__);
-  if (d.forced_samples && !(caps_.features3 & graphics::kFeature3ForcedSampleCount)) return pipeline_refused(status::kNotSupported, __LINE__);
-  if (d.forced_samples > 1 && (d.depth_test || d.depth_write || st.enable || d.multisample || d.alpha_to_coverage)) return pipeline_refused(status::kInvalidParameter, __LINE__);
+  if (d.forced_samples > 16 || (d.forced_samples & (d.forced_samples - 1)) != 0) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
+  if (d.forced_samples && !(caps_.features3 & graphics::kFeature3ForcedSampleCount)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+  if (d.forced_samples > 1 && (d.depth_test || d.depth_write || st.enable || d.multisample || d.alpha_to_coverage)) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
   if (hull || domain) {
-    if (!hull || !domain || hull->stage() != graphics::ShaderStage::Hull || domain->stage() != graphics::ShaderStage::Domain || hull->tess_output_points() != domain->tess_input_points() || hull->tess_domain() != domain->tess_domain()) return pipeline_refused(status::kInvalidParameter, __LINE__);
-    if (!(caps_.features & graphics::kFeatureTessellation)) return pipeline_refused(status::kNotSupported, __LINE__);
-    if (geometry) return pipeline_refused(status::kNotSupported, __LINE__);   // (a geometry shader after the tessellator is not made)
+    if (!hull || !domain || hull->stage() != graphics::ShaderStage::Hull || domain->stage() != graphics::ShaderStage::Domain || hull->tess_output_points() != domain->tess_input_points() || hull->tess_domain() != domain->tess_domain()) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
+    if (!(caps_.features & graphics::kFeatureTessellation)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+    if (geometry) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);   // (a geometry shader after the tessellator is not made)
   }
   if (d.stream_output_count) {
     // (stream output takes the outputs of the geometry shader, or the domain shader, or the vertex shader; the entries name streams the geometry shader has (the others have one), outputs and
     // components that exist, and a buffer takes only one stream; each buffer's record is as long as its entries need, in whole words)
-    if (!(caps_.features & graphics::kFeatureStreamOutput)) return pipeline_refused(status::kNotSupported, __LINE__);
-    if (d.stream_output_count > graphics::kMaxStreamOutputEntries || d.rasterized_stream < -1 || d.rasterized_stream >= static_cast<int32_t>(graphics::kMaxGeometryStreams) || (!geometry && d.rasterized_stream > 0)) return pipeline_refused(status::kInvalidParameter, __LINE__);
+    if (!(caps_.features & graphics::kFeatureStreamOutput)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+    if (d.stream_output_count > graphics::kMaxStreamOutputEntries || d.rasterized_stream < -1 || d.rasterized_stream >= static_cast<int32_t>(graphics::kMaxGeometryStreams) || (!geometry && d.rasterized_stream > 0)) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
     const uint32_t stream_count = geometry ? geometry->geometry_streams() : 1;
     int32_t stream_of_buffer[graphics::kMaxStreamOutputBuffers] = {-1, -1, -1, -1};
     uint32_t bytes[graphics::kMaxStreamOutputBuffers] = {};
     for (uint32_t e = 0; e < d.stream_output_count; ++e) {
       const graphics::StreamOutputEntry& entry = d.stream_output[e];
-      if (entry.stream >= stream_count || entry.output > graphics::kMaxVaryings || entry.component_count == 0 || entry.start_component + entry.component_count > 4 || entry.buffer >= graphics::kMaxStreamOutputBuffers)
+      if (entry.stream >= stream_count || entry.output > graphics::kMaxVaryings || entry.component_count == 0 || entry.start_component + entry.component_count > 4 || entry.buffer >= graphics::kMaxStreamOutputBuffers) [[unlikely]]
         return pipeline_refused(status::kInvalidParameter, __LINE__);
-      if (stream_of_buffer[entry.buffer] >= 0 && stream_of_buffer[entry.buffer] != entry.stream) return pipeline_refused(status::kInvalidParameter, __LINE__);
+      if (stream_of_buffer[entry.buffer] >= 0 && stream_of_buffer[entry.buffer] != entry.stream) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
       stream_of_buffer[entry.buffer] = entry.stream;
       bytes[entry.buffer] += 4u * entry.component_count;
     }
     for (uint32_t b = 0; b < graphics::kMaxStreamOutputBuffers; ++b)
-      if (stream_of_buffer[b] >= 0 && (d.stream_output_stride[b] < bytes[b] || d.stream_output_stride[b] % 4 || d.stream_output_stride[b] > 2048)) return pipeline_refused(status::kInvalidParameter, __LINE__);
+      if (stream_of_buffer[b] >= 0 && (d.stream_output_stride[b] < bytes[b] || d.stream_output_stride[b] % 4 || d.stream_output_stride[b] > 2048)) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
   }
   if (geometry && (geometry->stage() != graphics::ShaderStage::Geometry || !(caps_.features & graphics::kFeatureGeometryShaders))) return geometry && geometry->stage() != graphics::ShaderStage::Geometry ? status::kInvalidParameter : status::kNotSupported;
-  if ((bs.custom || d.depth_compare != graphics::CompareOp::LessEqual) && !(caps_.features & graphics::kFeatureBlendState)) return pipeline_refused(status::kNotSupported, __LINE__);
+  if ((bs.custom || d.depth_compare != graphics::CompareOp::LessEqual) && !(caps_.features & graphics::kFeatureBlendState)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
   for (uint32_t i = 0; i < d.attribute_count; ++i)
-    if (d.attributes[i].per_instance && !(caps_.features & graphics::kFeatureInstancing)) return pipeline_refused(status::kNotSupported, __LINE__);
-  if (d.color_target_count == 0 || d.color_target_count > caps_.max_color_targets) return pipeline_refused(status::kInvalidParameter, __LINE__);
-  if (d.color_target_count > 1 && !(caps_.features & graphics::kFeatureMultipleTargets)) return pipeline_refused(status::kNotSupported, __LINE__);
+    if (d.attributes[i].per_instance && !(caps_.features & graphics::kFeatureInstancing)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+  if (d.color_target_count == 0 || d.color_target_count > caps_.max_color_targets) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
+  if (d.color_target_count > 1 && !(caps_.features & graphics::kFeatureMultipleTargets)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
 
   graphics::GraphicsPipelineDesc pd;
   pd.vertex_shader = vertex->module();
@@ -4035,9 +4035,9 @@ NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<Sha
   pd.line_mode = d.line_mode;
 
   SharedPointer<PipelineObject> pipeline = SharedPointer<PipelineObject>::make(allocator_, device_);
-  if (!pipeline) return status::kNoMemory;
+  if (!pipeline) [[unlikely]] return status::kNoMemory;
   pipeline->pipeline_ = device_.create_graphics_pipeline(pd);
-  if (!pipeline->pipeline_) return pipeline_refused(status::kNotSupported, __LINE__);
+  if (!pipeline->pipeline_) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
   pipeline->vertex_ = vertex;
   pipeline->fragment_ = fragment;
   pipeline->geometry_ = geometry;
@@ -4063,10 +4063,10 @@ NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<Sha
     const ShaderObject* sampler = nullptr;   // ... and the first that samples through it
     for (const ShaderObject* stage : {vertex.get(), fragment.get(), geometry.get(), hull.get(), domain.get()}) {
       if (!stage || !((stage->texture_mask_ >> u) & 1)) continue;
-      if (reader && (reader->texture_kind(u) != stage->texture_kind(u) || reader->unit_texture_[u] != stage->unit_texture_[u])) return pipeline_refused(status::kNotSupported, __LINE__);
+      if (reader && (reader->texture_kind(u) != stage->texture_kind(u) || reader->unit_texture_[u] != stage->unit_texture_[u])) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
       if (!reader) reader = stage;
       if (!((stage->sampled_mask_ >> u) & 1)) continue;
-      if (sampler && sampler->unit_sampler_[u] != stage->unit_sampler_[u]) return pipeline_refused(status::kNotSupported, __LINE__);
+      if (sampler && sampler->unit_sampler_[u] != stage->unit_sampler_[u]) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
       if (!sampler) sampler = stage;
     }
     const ShaderObject& kind_of = reader ? *reader : *fragment;
@@ -4083,7 +4083,7 @@ NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<Sha
     if (!stage) continue;
     for (uint32_t u = 0; u < graphics::kMaxImageSlots; ++u) {
       if (!stage->image_mask_.test(u)) continue;
-      if (pipeline->image_mask_.test(u) && (pipeline->image_dims_[u] != stage->image_dims_[u] || pipeline->image_returns_[u] != stage->image_returns_[u])) return pipeline_refused(status::kInvalidParameter, __LINE__);
+      if (pipeline->image_mask_.test(u) && (pipeline->image_dims_[u] != stage->image_dims_[u] || pipeline->image_returns_[u] != stage->image_returns_[u])) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
       pipeline->image_mask_.set(u);
       pipeline->image_dims_[u] = stage->image_dims_[u], pipeline->image_returns_[u] = stage->image_returns_[u];
     }
@@ -4107,14 +4107,14 @@ int32_t entity_priority_of(ContextPriority p) { return p == ContextPriority::Hig
 void set_scheduler_clock(uint64_t (*clock_ns)()) { g_scheduler_clock = clock_ns; }
 
 NtStatus Adapter::create_context(const SharedPointer<DeviceObject>& device, ContextPriority priority, SharedPointer<ContextObject>* out, ProcessId owner) {
-  if (static_cast<uint32_t>(priority) > 2) return status::kInvalidParameter;
+  if (static_cast<uint32_t>(priority) > 2) [[unlikely]] return status::kInvalidParameter;
   SharedPointer<ContextObject> context = SharedPointer<ContextObject>::make(allocator_, allocator_, device, priority);
-  if (!context) return status::kNoMemory;
+  if (!context) [[unlikely]] return status::kNoMemory;
   context->owner = owner ? owner : gpusched::kSystemClient;
   context->entity = scheduler_->add_entity(context->owner, scheduler_now());
-  if (!context->entity) return status::kNoMemory;
+  if (!context->entity) [[unlikely]] return status::kNoMemory;
   scheduler_->set_entity_priority(context->entity, entity_priority_of(priority));
-  if (!contexts_.push_back(context)) {
+  if (!contexts_.push_back(context)) [[unlikely]] {
     scheduler_->remove_entity(context->entity, scheduler_now());
     return status::kNoMemory;
   }
@@ -4173,7 +4173,7 @@ NtStatus Adapter::queue(ContextObject& context, UniquePointer<Submission> submis
   const uint64_t bytes = submission->commands.size();
   if (!queue_room(context, bytes)) return status::kGraphicsTryAgainLater;
   Submission* queued = submission.get();
-  if (!context.queue.push_back(util::move(submission))) return status::kNoMemory;
+  if (!context.queue.push_back(util::move(submission))) [[unlikely]] return status::kNoMemory;
   context.queued_bytes += bytes;
   queued->queued = true;
   for (SharedPointer<Allocation>& a : queued->allocations.view()) a->use_queued(&context);
@@ -4182,25 +4182,25 @@ NtStatus Adapter::queue(ContextObject& context, UniquePointer<Submission> submis
 
 NtStatus Adapter::queue_render(ContextObject& context, ConstByteView commands, ArrayView<const SharedPointer<Allocation>> allocations, IPipelineLookup& pipelines) {
   if (context.lost) return status::kDeviceRemoved;
-  if (commands.empty() || commands.size() > kMaxCommandBytes || commands.size() % 4) return status::kInvalidParameter;
+  if (commands.empty() || commands.size() > kMaxCommandBytes || commands.size() % 4) [[unlikely]] return status::kInvalidParameter;
   UniquePointer<Submission> s = UniquePointer<Submission>::make(allocator_, allocator_);
-  if (!s || !s->commands.append(commands)) return status::kNoMemory;
+  if (!s || !s->commands.append(commands)) [[unlikely]] return status::kNoMemory;
   return queue_render(context, util::move(s), allocations, pipelines);
 }
 
 NtStatus Adapter::queue_render(ContextObject& context, UniquePointer<Submission> s, ArrayView<const SharedPointer<Allocation>> allocations, IPipelineLookup& pipelines) {
   if (context.lost) return status::kDeviceRemoved;
-  if (!s || s->commands.size() == 0 || s->commands.size() > kMaxCommandBytes || s->commands.size() % 4) return status::kInvalidParameter;
+  if (!s || s->commands.size() == 0 || s->commands.size() > kMaxCommandBytes || s->commands.size() % 4) [[unlikely]] return status::kInvalidParameter;
   for (const SharedPointer<Allocation>& a : allocations)
-    if (!a) return status::kInvalidParameter;
+    if (!a) [[unlikely]] return status::kInvalidParameter;
   s->kind = SubmissionKind::Render;
   for (const SharedPointer<Allocation>& a : allocations)
-    if (!s->allocations.push_back(a)) return status::kNoMemory;
+    if (!s->allocations.push_back(a)) [[unlikely]] return status::kNoMemory;
   StreamRunner runner(*this, s->commands.view(), ArrayView<const SharedPointer<Allocation>>(s->allocations.view().data(), s->allocations.count()));
   runner.collect_decoders(&s->decoders);
   runner.collect_last_uses(&s->last_uses);
   const NtStatus v = runner.validate(pipelines, s->pipelines, s->signatures, s->heaps);
-  if (v != status::kSuccess) return v;
+  if (v != status::kSuccess) [[unlikely]] return v;
   // (a heap with descriptor writes queued behind another context's streams: those run first, or this stream could run ahead of the writes)
   for (SharedPointer<DescriptorHeapObject>& h : s->heaps.view())
     if (h->queued_writes() && h->write_queue() != &context) (void)pump_for_heap(*h);
@@ -4215,13 +4215,13 @@ ContextObject* Adapter::sole_user(const Allocation& a) const {
 }
 
 NtStatus Adapter::queue_write(ContextObject& context, const SharedPointer<Allocation>& a, uint64_t offset, ConstByteView bytes) {
-  if (!a || !a->is_buffer()) return status::kInvalidParameter;
+  if (!a || !a->is_buffer()) [[unlikely]] return status::kInvalidParameter;
   const uint64_t size = a->backing().size();
-  if (offset > size || bytes.size() > size - offset) return status::kInvalidParameter;
+  if (offset > size || bytes.size() > size - offset) [[unlikely]] return status::kInvalidParameter;
   UniquePointer<Submission> s = UniquePointer<Submission>::make(allocator_, allocator_);
-  if (!s || !s->commands.append(bytes)) return status::kNoMemory;
+  if (!s || !s->commands.append(bytes)) [[unlikely]] return status::kNoMemory;
   s->value = offset;
-  if (!s->allocations.push_back(a)) return status::kNoMemory;
+  if (!s->allocations.push_back(a)) [[unlikely]] return status::kNoMemory;
   s->kind = SubmissionKind::Write;   // (from here on the submission owes the allocation a write_done)
   a->write_queued(&context);
   return queue(context, util::move(s));
@@ -4280,10 +4280,10 @@ bool Adapter::pump_for_heap(const DescriptorHeapObject& heap) {
 UniquePointer<Submission> Adapter::new_descriptor_batch() { return UniquePointer<Submission>::make(allocator_, allocator_); }
 
 NtStatus Adapter::queue_descriptors(ContextObject& context, const SharedPointer<DescriptorHeapObject>& heap, UniquePointer<Submission>& batch) {
-  if (!heap || !batch) return status::kInvalidParameter;
+  if (!heap || !batch) [[unlikely]] return status::kInvalidParameter;
   if (context.lost) return status::kDeviceRemoved;
   if (!queue_room(context, 0)) return status::kGraphicsTryAgainLater;
-  if (!batch->heaps.push_back(heap)) return status::kNoMemory;
+  if (!batch->heaps.push_back(heap)) [[unlikely]] return status::kNoMemory;
   batch->kind = SubmissionKind::Descriptors;   // (from here on the submission owes the heap a write_done)
   heap->write_queued(&context);
   const NtStatus st = queue(context, util::move(batch));   // (it has room: only the list's growth can fail, and the submission goes with it)
@@ -4297,9 +4297,9 @@ void Adapter::execute_descriptors(Submission& s) {
 }
 
 NtStatus Adapter::queue_signal(ContextObject& context, const SharedPointer<SyncObject>& sync, uint64_t value) {
-  if (!sync) return status::kInvalidHandle;
+  if (!sync) [[unlikely]] return status::kInvalidHandle;
   UniquePointer<Submission> s = UniquePointer<Submission>::make(allocator_, allocator_);
-  if (!s) return status::kNoMemory;
+  if (!s) [[unlikely]] return status::kNoMemory;
   s->kind = SubmissionKind::Signal;
   s->sync = sync;
   s->value = value;
@@ -4307,9 +4307,9 @@ NtStatus Adapter::queue_signal(ContextObject& context, const SharedPointer<SyncO
 }
 
 NtStatus Adapter::queue_wait(ContextObject& context, const SharedPointer<SyncObject>& sync, uint64_t value) {
-  if (!sync) return status::kInvalidHandle;
+  if (!sync) [[unlikely]] return status::kInvalidHandle;
   UniquePointer<Submission> s = UniquePointer<Submission>::make(allocator_, allocator_);
-  if (!s) return status::kNoMemory;
+  if (!s) [[unlikely]] return status::kNoMemory;
   s->kind = SubmissionKind::Wait;
   s->sync = sync;
   s->value = value;
@@ -4317,26 +4317,26 @@ NtStatus Adapter::queue_wait(ContextObject& context, const SharedPointer<SyncObj
 }
 
 NtStatus Adapter::queue_present(ContextObject& context, const PresentArgs& args, const SharedPointer<Allocation>& source, const SharedPointer<Allocation>& destination) {
-  if (!source || !source->is_image() || source->is_depth() || source->is_staging()) return status::kInvalidParameter;
+  if (!source || !source->is_image() || source->is_depth() || source->is_staging()) [[unlikely]] return status::kInvalidParameter;
   PresentArgs a = args;
   if (a.source_rect.width == 0 || a.source_rect.height == 0) a.source_rect = {0, 0, source->desc().width, source->desc().height};
   if (destination) {
     const AllocationDesc& sd = source->desc();
     const AllocationDesc& dd = destination->desc();
-    if (!destination->is_image() || destination->is_depth() || !(dd.flags & kAllocPresent) || dd.format != sd.format || source->mip_levels() != 1 || destination->mip_levels() != 1)
+    if (!destination->is_image() || destination->is_depth() || !(dd.flags & kAllocPresent) || dd.format != sd.format || source->mip_levels() != 1 || destination->mip_levels() != 1) [[unlikely]]
       return status::kInvalidParameter;
-    if (a.source_rect.x < 0 || a.source_rect.y < 0 || a.dest_x < 0 || a.dest_y < 0) return status::kInvalidParameter;
+    if (a.source_rect.x < 0 || a.source_rect.y < 0 || a.dest_x < 0 || a.dest_y < 0) [[unlikely]] return status::kInvalidParameter;
     const graphics::Rect2D r = a.source_rect;
-    if (uint64_t{static_cast<uint32_t>(r.x)} + r.width > sd.width || uint64_t{static_cast<uint32_t>(r.y)} + r.height > sd.height) return status::kInvalidParameter;
-    if (uint64_t{static_cast<uint32_t>(a.dest_x)} + r.width > dd.width || uint64_t{static_cast<uint32_t>(a.dest_y)} + r.height > dd.height) return status::kInvalidParameter;
-  } else if (!(source->desc().flags & kAllocPresent)) {
+    if (uint64_t{static_cast<uint32_t>(r.x)} + r.width > sd.width || uint64_t{static_cast<uint32_t>(r.y)} + r.height > sd.height) [[unlikely]] return status::kInvalidParameter;
+    if (uint64_t{static_cast<uint32_t>(a.dest_x)} + r.width > dd.width || uint64_t{static_cast<uint32_t>(a.dest_y)} + r.height > dd.height) [[unlikely]] return status::kInvalidParameter;
+  } else if (!(source->desc().flags & kAllocPresent)) [[unlikely]] {
     return status::kInvalidParameter;
   }
   UniquePointer<Submission> s = UniquePointer<Submission>::make(allocator_, allocator_);
-  if (!s) return status::kNoMemory;
+  if (!s) [[unlikely]] return status::kNoMemory;
   s->kind = SubmissionKind::Present;
   s->present = a;
-  if (!s->allocations.push_back(source) || (destination && !s->allocations.push_back(destination))) return status::kNoMemory;
+  if (!s->allocations.push_back(source) || (destination && !s->allocations.push_back(destination))) [[unlikely]] return status::kNoMemory;
   return queue(context, util::move(s));
 }
 
@@ -4390,9 +4390,9 @@ NtStatus Adapter::run_stream(ContextObject& context, bool* more) {
     if (r->context == &context) running = r.get();
   if (!running) {
     UniquePointer<RunningStream> made = UniquePointer<RunningStream>::make(allocator_, *this, context, *context.queue[0]);
-    if (!made) return status::kNoMemory;
+    if (!made) [[unlikely]] return status::kNoMemory;
     running = made.get();
-    if (!running_.push_back(util::move(made))) return status::kNoMemory;   // (the runner's destructor lets the allocations go)
+    if (!running_.push_back(util::move(made))) [[unlikely]] return status::kNoMemory;   // (the runner's destructor lets the allocations go)
   }
   const NtStatus st = running->runner.step(more);
   if (!*more) drop_running(context);   // (before the submission goes: the runner reads its lists)

@@ -27,7 +27,7 @@ int32_t Accordion::add_section(StringView title, Control* body, int32_t body_hei
   if (!body) return -1;
   if (body_height <= 0) body_height = body->preferred_size().height > 0 ? body->preferred_size().height : kDefaultBodyHeight;
   String name(allocator());
-  if (!name.assign(title) || !titles_.push_back(util::move(name))) return -1;
+  if (!name.assign(title) || !titles_.push_back(util::move(name))) [[unlikely]] return -1;
   const bool first = titles_.count() == 1;
   if (!bodies_.push_back(body) || !heights_.push_back(body_height) || !open_.push_back(first ? 1 : 0) || !add(body)) {
     // Undo whatever of the parallel lists was already extended.

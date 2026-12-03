@@ -47,7 +47,7 @@ void RpcClient::fail() {
 Status RpcClient::send_record(ConstByteView data) {
   ByteBuffer framed(allocator_);
   const uint32_t header = 0x80000000u | static_cast<uint32_t>(data.size());   // one fragment, the last
-  if (!framed.put8(header >> 24) || !framed.put8(header >> 16) || !framed.put8(header >> 8) || !framed.put8(header) || !framed.append(data)) return Status::OutOfMemory;
+  if (!framed.put8(header >> 24) || !framed.put8(header >> 16) || !framed.put8(header >> 8) || !framed.put8(header) || !framed.append(data)) [[unlikely]] return Status::OutOfMemory;
   ConstByteView rest = framed.view();
   while (!rest.empty()) {
     if (socket_->failed() || stack_.now_ms() > deadline_ms_) {
@@ -97,7 +97,7 @@ Status RpcClient::receive_record(ByteBuffer* record) {
       return Status::Network;
     }
     const uint64_t at = record->size();
-    if (!record->put_zeros(length)) return Status::OutOfMemory;
+    if (!record->put_zeros(length)) [[unlikely]] return Status::OutOfMemory;
     if (length) {
       s = receive_exact(record->writable_view().data() + at, length);
       if (s != Status::Ok) return s;
@@ -127,7 +127,7 @@ Status RpcClient::call(uint32_t program, uint32_t version, uint32_t procedure, C
       b.u32(auth.uid);
       b.u32(auth.gid);
       b.u32(0);
-      if (!b.ok()) return Status::OutOfMemory;
+      if (!b.ok()) [[unlikely]] return Status::OutOfMemory;
       w.u32(1);
       w.opaque(body.view());
     } else {
@@ -136,14 +136,14 @@ Status RpcClient::call(uint32_t program, uint32_t version, uint32_t procedure, C
     }
     w.u32(0);   // verifier: AUTH_NONE
     w.u32(0);
-    if (!w.ok() || !request.append(args)) return Status::OutOfMemory;
+    if (!w.ok() || !request.append(args)) [[unlikely]] return Status::OutOfMemory;
   }
   Status s = send_record(request.view());
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   ByteBuffer record(allocator_);
   for (;;) {
     s = receive_record(&record);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     XdrReader r(record.view());
     const uint32_t reply_xid = r.u32(), type = r.u32();
     if (!r.ok() || type != 1) {
@@ -162,13 +162,13 @@ Status RpcClient::call(uint32_t program, uint32_t version, uint32_t procedure, C
       fail();
       return Status::Network;
     }
-    if (accept == 2) {   // PROG_MISMATCH: lowest and highest version
+    if (accept == 2) [[unlikely]] {   // PROG_MISMATCH: lowest and highest version
       low_ = r.u32();
       high_ = r.u32();
       return Status::Unsupported;
     }
-    if (accept == 1 || accept == 3) return Status::Unsupported;   // PROG_UNAVAIL, PROC_UNAVAIL
-    if (accept != 0) return Status::IoError;                       // GARBAGE_ARGS, SYSTEM_ERR
+    if (accept == 1 || accept == 3) [[unlikely]] return Status::Unsupported;   // PROG_UNAVAIL, PROC_UNAVAIL
+    if (accept != 0) [[unlikely]] return Status::IoError;                       // GARBAGE_ARGS, SYSTEM_ERR
     const uint64_t at = record.size() - r.remaining();
     return results->append(record.view().subview(at)) ? Status::Ok : Status::OutOfMemory;
   }

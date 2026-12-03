@@ -542,7 +542,7 @@ class Tessellator {
     partitioning_ = partitioning;
     const Factor detail = edge_factor(detail_factor);
     const uint32_t per_line = detail.points;
-    if (density * per_line > points_.size()) return false;
+    if (density * per_line > points_.size()) [[unlikely]] return false;
     for (uint32_t line = 0; line < density; ++line)
       for (uint32_t p = 0; p < per_line; ++p) add_point(place(detail, p), static_cast<float>(line) / static_cast<float>(density));
     if (failed_) return false;

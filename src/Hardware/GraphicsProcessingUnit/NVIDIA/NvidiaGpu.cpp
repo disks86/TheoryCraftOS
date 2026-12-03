@@ -32,7 +32,7 @@ const char* NvidiaGpu::name() const {
 }
 
 bool NvidiaGpu::initialize() {
-  if (!UefiGopGpu::initialize()) return false;
+  if (!UefiGopGpu::initialize()) [[unlikely]] return false;
   if (context_.allocator && context_.registers) {
     native_ = UniquePointer<nv::NvidiaNative>::make(*context_.allocator, context_, *context_.allocator);
     if (native_ && !native_->start()) native_ = UniquePointer<nv::NvidiaNative>();

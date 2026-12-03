@@ -168,7 +168,7 @@ class DescriptorHeapObject {
   uint64_t count() const { return descriptors_.count(); }
   bool resize(uint32_t count) {
     for (uint32_t i = 0; i < count; ++i)
-      if (!descriptors_.push_back(Descriptor{}) || !running_.push_back(Descriptor{})) return false;
+      if (!descriptors_.push_back(Descriptor{}) || !running_.push_back(Descriptor{})) [[unlikely]] return false;
     return true;
   }
   // The heap has two faces. A stream is checked, when it is queued, against the descriptors as the program has written them so far (`latest`); when it runs

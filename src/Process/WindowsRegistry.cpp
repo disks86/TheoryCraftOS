@@ -112,7 +112,7 @@ uint32_t read_attributes(Process& p, uint64_t attributes, uint32_t* base, String
   if (root != 0 && !key_of(p, root, base)) return kInvalidHandle;
   if (name_at == 0) return kSuccess;
   const uint32_t status = read_unicode_string_argument(p, name_at, path);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   if (root == 0 && !path->view().starts_with('\\') && !path->empty()) return kRegPathSyntax;      // without a parent key the name has to be a full path
   if (root != 0 && path->view().starts_with('\\')) return kRegPathSyntax;
   return kSuccess;
@@ -371,7 +371,7 @@ uint32_t nt_enumerate_value_key(Process& p, const SyscallRequest& r) {
   ByteBuffer record(p.files().allocator());
   uint32_t fixed = 0;
   const uint32_t status = value_record(p, *k->values[index], info_class, record, &fixed);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   return deliver(p, r.args[3], length, result, record, fixed);
 }
 
@@ -384,7 +384,7 @@ uint32_t nt_query_value_key(Process& p, const SyscallRequest& r) {
   const uint32_t info_class = static_cast<uint32_t>(r.args[2]), length = static_cast<uint32_t>(length_arg);
   if (info_class > 4) return kInvalidParameter;
   String name(p.files().allocator());
-  if (r.args[1] != 0) { const uint32_t s = read_unicode_string_argument(p, r.args[1], &name); if (s != kSuccess) return s; }
+  if (r.args[1] != 0) { const uint32_t s = read_unicode_string_argument(p, r.args[1], &name); if (s != kSuccess) [[unlikely]] return s; }
   Guard guard;
   RegistryTree* t = tree(p);
   if (!t) return kNoMemory;
@@ -396,7 +396,7 @@ uint32_t nt_query_value_key(Process& p, const SyscallRequest& r) {
   ByteBuffer record(p.files().allocator());
   uint32_t fixed = 0;
   const uint32_t status = value_record(p, *v, info_class, record, &fixed);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   return deliver(p, r.args[3], length, result, record, fixed);
 }
 
@@ -409,7 +409,7 @@ uint32_t nt_set_value_key(Process& p, const SyscallRequest& r) {
   size &= 0xFFFFFFFFu;
   if (size > kRegMaxValueBytes) return kInvalidParameter;
   String name(p.files().allocator());
-  if (r.args[1] != 0) { const uint32_t s = read_unicode_string_argument(p, r.args[1], &name); if (s != kSuccess) return s; }
+  if (r.args[1] != 0) { const uint32_t s = read_unicode_string_argument(p, r.args[1], &name); if (s != kSuccess) [[unlikely]] return s; }
   ByteBuffer data(p.files().allocator());
   if (size != 0) {
     if (!data.put_zeros(size)) return kNoMemory;
@@ -453,7 +453,7 @@ uint32_t nt_delete_value_key(Process& p, const SyscallRequest& r) {
   uint32_t id = 0;
   if (!key_of(p, r.args[0], &id)) return kInvalidHandle;
   String name(p.files().allocator());
-  if (r.args[1] != 0) { const uint32_t s = read_unicode_string_argument(p, r.args[1], &name); if (s != kSuccess) return s; }
+  if (r.args[1] != 0) { const uint32_t s = read_unicode_string_argument(p, r.args[1], &name); if (s != kSuccess) [[unlikely]] return s; }
   uint32_t status;
   {
     Guard guard;
@@ -510,7 +510,7 @@ uint32_t read_file_by_attributes(Process& p, uint64_t attributes, ByteBuffer* ou
   for (int i = 0; i < 8; ++i) name_at |= uint64_t{raw[16 + i]} << (8 * i);
   if (name_at == 0) return kInvalidParameter;
   uint32_t status = read_unicode_string_argument(p, name_at, &name);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   if (p.files().resolve(name.view(), &virtual_path) != PathResult::Ok) return 0xC0000033u;      // STATUS_OBJECT_NAME_INVALID
   OpenFlags flags;
   flags.read = true;
@@ -556,7 +556,7 @@ uint32_t nt_rename_key(Process& p, const SyscallRequest& r) {
   if (r.args[1] == 0) return kAccessViolation;
   String name(p.files().allocator());
   uint32_t status = read_unicode_string_argument(p, r.args[1], &name);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   String old_name(p.files().allocator());
   {
     Guard guard;
@@ -610,7 +610,7 @@ uint32_t nt_query_multiple_value_key(Process& p, const SyscallRequest& r) {
       if (!data.append(v->data.view()) || !meta.put32(static_cast<uint32_t>(v->data.size())) || !meta.put32(static_cast<uint32_t>(offset)) || !meta.put32(v->type)) status = kNoMemory;
     }
   }
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   if (required_at != 0 && !p.write_user_u32(required_at, static_cast<uint32_t>(data.size()))) return kAccessViolation;
   for (uint32_t i = 0; i < count; ++i) {      // the entries tell where each value goes, also when the buffer is too small for them
     uint8_t out[12];
@@ -709,7 +709,7 @@ uint32_t save_to_handle(Process& p, uint64_t key_handle, uint64_t file_handle) {
   if (!file->writable) return kAccessDenied;
   ByteBuffer image(p.files().allocator());
   const uint32_t status = save_image(p, id, &image);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   uint64_t done = 0;
   if (p.files().resize(*file, 0) != filesystem::Status::Ok || p.files().write(*file, 0, image.view(), &done) != filesystem::Status::Ok || done != image.size()) return 0xC0000185u;
   return kSuccess;
@@ -745,7 +745,7 @@ uint32_t nt_restore_key(Process& p, const SyscallRequest& r) {
   if ((r.args[2] & 0xFFFFFFFFu & ~0xFu) != 0) return kInvalidParameter;
   ByteBuffer image(p.files().allocator());
   uint32_t status = read_all(p, *file, &image);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   status = restore_image(p, id, image, (r.args[2] & 8) != 0);
   if (status == kSuccess) { notify_key_changed(p, id, false, kNotifyName | kNotifyLastSet); notify_key_changed(p, id, true, kNotifyLastSet); }
   return status;
@@ -759,7 +759,7 @@ uint32_t nt_replace_key(Process& p, const SyscallRequest& r) {
   if (!caller_privilege_enabled(p, kSeRestorePrivilege)) return kPrivilegeNotHeld;
   ByteBuffer image(p.files().allocator());
   uint32_t status = read_file_by_attributes(p, r.args[0], &image, nullptr);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   if (!RegistryTree::valid_image(image.view())) return kInvalidParameter;
   if (r.args[2] != 0) {
     uint8_t raw[32];
@@ -769,12 +769,12 @@ uint32_t nt_replace_key(Process& p, const SyscallRequest& r) {
     String name(p.files().allocator()), virtual_path(p.files().allocator());
     if (name_at == 0) return kInvalidParameter;
     status = read_unicode_string_argument(p, name_at, &name);
-    if (status != kSuccess) return status;
+    if (status != kSuccess) [[unlikely]] return status;
     if (p.files().resolve(name.view(), &virtual_path) != PathResult::Ok) return 0xC0000033u;
     ByteBuffer old(p.files().allocator());
     status = save_image(p, id, &old);
     if (status == kSuccess) status = write_file_at(p, virtual_path.view(), old.view());
-    if (status != kSuccess) return status;
+    if (status != kSuccess) [[unlikely]] return status;
   }
   status = restore_image(p, id, image, true);
   if (status == kSuccess) notify_key_changed(p, id, false, kNotifyName | kNotifyLastSet);
@@ -789,11 +789,11 @@ uint32_t load_hive(Process& p, uint64_t target_attributes, uint64_t source_attri
   bool inherit = false;
   String path(p.files().allocator());
   uint32_t status = read_attributes(p, target_attributes, &base, &path, &inherit);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   ByteBuffer image(p.files().allocator());
   String file_path(p.files().allocator());
   status = read_file_by_attributes(p, source_attributes, &image, &file_path);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   if (!RegistryTree::valid_image(image.view())) return kInvalidParameter;
   uint32_t id = 0;
   bool created = false;
@@ -805,15 +805,15 @@ uint32_t load_hive(Process& p, uint64_t target_attributes, uint64_t source_attri
   if (cut == StringView::npos) return kInvalidParameter;
   uint32_t parent = 0;
   status = t->resolve(base, path.view().first(cut), false, now_filetime(p), &parent, &created);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   String parent_name(p.files().allocator());
   t->full_name(parent, &parent_name);
   if (!RegistryTree::names_equal(parent_name.view(), "\\REGISTRY\\MACHINE") && !RegistryTree::names_equal(parent_name.view(), "\\REGISTRY\\USER")) return kInvalidParameter;
   status = t->resolve(base, path.view(), true, now_filetime(p), &id, &created);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   if (!created) return kObjectNameCollision;
   status = t->restore(id, image.view(), true, now_filetime(p));
-  if (status != kSuccess) { t->delete_tree(id); return status; }
+  if (status != kSuccess) [[unlikely]] { t->delete_tree(id); return status; }
   RegKey* k = t->key(id);
   k->loaded_hive = true;
   k->hive_file.assign(file_path.view());
@@ -831,7 +831,7 @@ uint32_t nt_unload_key(Process& p, const SyscallRequest& r) {
   bool inherit = false;
   String path(p.files().allocator());
   uint32_t status = read_attributes(p, r.args[0], &base, &path, &inherit);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   ByteBuffer image(p.files().allocator());
   String file(p.files().allocator());
   {
@@ -841,14 +841,14 @@ uint32_t nt_unload_key(Process& p, const SyscallRequest& r) {
     uint32_t id = 0;
     bool created = false;
     status = t->resolve(base, path.view(), false, now_filetime(p), &id, &created);
-    if (status != kSuccess) return status;
+    if (status != kSuccess) [[unlikely]] return status;
     const RegKey* k = t->key(id);
     if (!k || !k->loaded_hive) return kInvalidParameter;
     if (t->has_open_handles(id)) return kAccessDenied;
     file.assign(k->hive_file.view());
     if (!t->save(id, &image)) return kNoMemory;
     status = t->delete_tree(id);
-    if (status != kSuccess) return status;
+    if (status != kSuccess) [[unlikely]] return status;
   }
   if (!file.empty()) status = write_file_at(p, file.view(), image.view());
   return status;
@@ -976,7 +976,7 @@ bool list_uninstall_entries(allocators::IAllocator& allocator, List<UniquePointe
   String path(allocator);
   static constexpr StringView kSoftware[] = {"\\REGISTRY\\MACHINE\\SOFTWARE", "\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node"};
   for (const StringView software : kSoftware) {
-    if (!path.assign(software) || !path.append(kUninstall) || !append_uninstall_keys(t, path.view(), allocator, out)) return false;
+    if (!path.assign(software) || !path.append(kUninstall) || !append_uninstall_keys(t, path.view(), allocator, out)) [[unlikely]] return false;
   }
   // Each user's own.
   uint32_t users = 0;
@@ -1082,7 +1082,7 @@ bool registry_save(bool only_if_changed) {
     if (only_if_changed && changes == g_saved_changes) return true;
     if (!g_tree->save_persistent(&image)) return false;
   }
-  if (!write_saved_registry(*g_store, image.view())) return false;
+  if (!write_saved_registry(*g_store, image.view())) [[unlikely]] return false;
   g_saved_changes = changes;
   return true;
 }

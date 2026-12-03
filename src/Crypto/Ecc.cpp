@@ -67,10 +67,10 @@ struct Curve {
   bool init(const CurveParams& params) {
     uint8_t buf[48];
     uint32_t n = hex_bytes(params.p, buf);
-    if (!f.init(ConstByteView(buf, n))) return false;
+    if (!f.init(ConstByteView(buf, n))) [[unlikely]] return false;
     size = n;
     n = hex_bytes(params.n, buf);
-    if (!order.init(ConstByteView(buf, n))) return false;
+    if (!order.init(ConstByteView(buf, n))) [[unlikely]] return false;
     Num t;
     n = hex_bytes(params.b, buf);
     f.load(ConstByteView(buf, n), &t);
@@ -275,7 +275,7 @@ Curve g_p256, g_p384;
 
 const Curve* curve_for(EcCurve c) {
   Curve& cv = c == EcCurve::P256 ? g_p256 : g_p384;
-  if (!cv.ready && !cv.init(c == EcCurve::P256 ? kP256 : kP384)) return nullptr;
+  if (!cv.ready && !cv.init(c == EcCurve::P256 ? kP256 : kP384)) [[unlikely]] return nullptr;
   return &cv;
 }
 
@@ -362,7 +362,7 @@ bool ecdsa_verify(EcCurve curve, ConstByteView public_point, const uint8_t* dige
   c->order.from_mont(u1, &u1);
   c->order.from_mont(u2, &u2);
   uint8_t k1[48], k2[48];
-  if (!c->order.store(u1, ByteView(k1, c->size)) || !c->order.store(u2, ByteView(k2, c->size))) return false;
+  if (!c->order.store(u1, ByteView(k1, c->size)) || !c->order.store(u2, ByteView(k2, c->size))) [[unlikely]] return false;
   Point a, b, sum;
   c->mul_public(c->g, ConstByteView(k1, c->size), &a);
   c->mul_public(q, ConstByteView(k2, c->size), &b);

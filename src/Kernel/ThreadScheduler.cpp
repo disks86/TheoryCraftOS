@@ -963,7 +963,7 @@ void build_initial_frame(Thread* t, uint32_t stack_bytes) {
 
 Thread* make_thread(ThreadFunction fn, void* argument, const char* name, int32_t core, int8_t kind, uint32_t stack_bytes, int32_t io_device) {
   void* memory = g.allocator->allocate(sizeof(Thread));
-  if (!memory) return nullptr;
+  if (!memory) [[unlikely]] return nullptr;
   Thread* t = new (memory) Thread();
   t->stack = static_cast<uint8_t*>(g.allocator->allocate_aligned(stack_bytes, 16));
   if (!t->stack) {
@@ -989,7 +989,7 @@ Thread* make_thread(ThreadFunction fn, void* argument, const char* name, int32_t
 // A thread object for the context already running on this core (no stack of its own).
 Thread* adopt_context(const char* name, bool idle, int32_t core) {
   void* memory = g.allocator->allocate(sizeof(Thread));
-  if (!memory) return nullptr;
+  if (!memory) [[unlikely]] return nullptr;
   Thread* t = new (memory) Thread();
   t->name = name;
   t->is_idle = idle;
@@ -1406,7 +1406,7 @@ bool set_core_numa_node(uint32_t core, uint32_t node) {
 }
 
 bool set_numa_distance(uint32_t from, uint32_t to, uint8_t distance) {
-  if (from >= scheduling::NumaDistances::kMaxNodes || to >= scheduling::NumaDistances::kMaxNodes) return false;
+  if (from >= scheduling::NumaDistances::kMaxNodes || to >= scheduling::NumaDistances::kMaxNodes) [[unlikely]] return false;
   __atomic_store_n(&g.numa.distance[from][to], distance, __ATOMIC_RELEASE);
   return true;
 }
@@ -1546,7 +1546,7 @@ bool start(hardware::ICentralProcessingUnit& cpu, allocators::IAllocator& alloca
 #else
   const bool controller_ok = stimer::available();   // the tick needs only the SBI timer extension
 #endif
-  if (!controller_ok) {
+  if (!controller_ok) [[unlikely]] {
     interrupts_restore_firmware();
     irq_restore(flags);
     return false;
@@ -1624,7 +1624,7 @@ Thread* spawn(ThreadFunction fn, void* argument, const char* name, int32_t core,
   if (!g.running || !fn) return nullptr;
   reap_zombies_impl();
   Thread* t = make_thread(fn, argument, name, core, preferred_kind, stack_bytes, io_device);
-  if (!t) return nullptr;
+  if (!t) [[unlikely]] return nullptr;
   t->id = __atomic_fetch_add(&g.next_id, 1, __ATOMIC_RELAXED);
   const uint64_t flags = lock_irq(&t->wake_lock);
   set_state(t, ThreadState::Ready);
@@ -1638,7 +1638,7 @@ void yield() {
   // Giving up the core with interrupts masked means the caller holds a spinlock
   // (or is in an interrupt-off section): another thread would then run inside
   // that critical section. That is always a bug, so stop at once.
-  if (!irq_enabled()) panic("yield or blocking wait with interrupts disabled (a spinlock held?)", nullptr);
+  if (!irq_enabled()) [[unlikely]] panic("yield or blocking wait with interrupts disabled (a spinlock held?)", nullptr);
 #if defined(__x86_64__)
   __asm__ volatile("int %0" ::"i"(kVectorYield) : "memory");
 #elif defined(__aarch64__)
@@ -1686,7 +1686,7 @@ void exit_thread() {
 }
 
 bool join(Thread* t, uint64_t timeout_us) {
-  if (!t) return false;
+  if (!t) [[unlikely]] return false;
   // Once the scheduler has been stopped no thread runs any more, so none can finish: waiting for one would never end.
   if (!g.running) return false;
   const uint64_t deadline = timeout_us ? hardware::read_tsc() + timeout_us * g.tsc_per_us : 0;
@@ -1699,7 +1699,7 @@ bool join(Thread* t, uint64_t timeout_us) {
     uint64_t remaining = 0;
     if (deadline) {
       const int64_t left = static_cast<int64_t>(deadline - hardware::read_tsc());
-      if (left <= 0) {
+      if (left <= 0) [[unlikely]] {
         detail::unlock_list(&t->joiners, flags);
         return false;
       }

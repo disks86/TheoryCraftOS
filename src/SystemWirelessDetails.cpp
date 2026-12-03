@@ -76,7 +76,7 @@ uint32_t SystemWirelessDetails::networks(uint32_t id, desktop::WirelessNetworkIn
 
 desktop::WirelessResult SystemWirelessDetails::connect(uint32_t id, StringView ssid, StringView passphrase) {
   hardware::IWirelessInterface* r = radio(id);
-  if (!r) return desktop::WirelessResult::Failed;
+  if (!r) [[unlikely]] return desktop::WirelessResult::Failed;
   return static_cast<desktop::WirelessResult>(r->connect(ssid, passphrase));
 }
 

@@ -337,7 +337,7 @@ bool iwl_parse_tx_response(ConstByteView payload, IwlTxResponse* out) {
   r.skip(2);
   r.skip(static_cast<uint64_t>(frames - 1) * 4);
   t.next_index = r.le32() & 0xFFF;
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
   *out = t;
   return true;
 }
@@ -517,7 +517,7 @@ bool iwl_parse_rx_mpdu(const IwlRxPacket& packet, IwlRxFrame* out) {
   r.skip(4 + 8);                                   // gp2, tsf / phy data 0 and 1
   if (!r.ok() || r.position() != kRxDescriptorBytes) return false;
   ConstByteView rest = r.rest();
-  if (mpdu_len > rest.size()) return false;
+  if (mpdu_len > rest.size()) [[unlikely]] return false;
   // a frame the hardware padded: two bytes after the 802.11 header, not part of the frame as we see it; management frames come without
   (void)flags2;
   out->frame = rest.subview(0, mpdu_len);

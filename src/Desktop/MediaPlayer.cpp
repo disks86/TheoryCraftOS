@@ -301,7 +301,7 @@ void MediaPlayer::on_previous_menu(void* self, Control&) { static_cast<MediaPlay
 bool MediaPlayer::play_path(StringView path) {
   // (every message names the file as the file explorer shows it, says why it cannot be played, and what can be done where something can)
   String name(allocator()), full(allocator());
-  if (!name.assign(name_of(path)) || !full.assign(path)) return false;
+  if (!name.assign(name_of(path)) || !full.assign(path)) [[unlikely]] return false;
   if (!fs_) {
     notify_file("\"%1\" could not be opened because no disk is ready.", name.view());
     return false;

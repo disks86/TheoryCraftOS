@@ -58,22 +58,22 @@ RiscV64Cpu::Step RiscV64Cpu::floating(GuestMemory& m, uint32_t insn) {
   const uint32_t opcode = insn & 0x7F, rd = field(insn, 11, 7), funct3 = field(insn, 14, 12), rs1 = field(insn, 19, 15), rs2 = field(insn, 24, 20), fmt = field(insn, 26, 25), funct5 = insn >> 27;
 
   if (opcode == 0x07) {      // flh, flw, fld
-    if (funct3 != 1 && funct3 != 2 && funct3 != 3) return undefined();
+    if (funct3 != 1 && funct3 != 2 && funct3 != 3) [[unlikely]] return undefined();
     uint64_t v;
-    if (!load(m, s_.x[rs1] + static_cast<uint64_t>(sext(insn >> 20, 12)), funct3 == 1 ? 2 : funct3 == 2 ? 4 : 8, &v)) return Step::Fault;
+    if (!load(m, s_.x[rs1] + static_cast<uint64_t>(sext(insn >> 20, 12)), funct3 == 1 ? 2 : funct3 == 2 ? 4 : 8, &v)) [[unlikely]] return Step::Fault;
     if (funct3 == 1) write_half(rd, v);
     else if (funct3 == 2) write_single(rd, v);
     else s_.f[rd] = v;
     return Step::Ok;
   }
   if (opcode == 0x27) {      // fsh, fsw, fsd
-    if (funct3 != 1 && funct3 != 2 && funct3 != 3) return undefined();
+    if (funct3 != 1 && funct3 != 2 && funct3 != 3) [[unlikely]] return undefined();
     const int64_t off = sext(((insn >> 25) << 5) | rd, 12);
     const uint64_t address = s_.x[rs1] + static_cast<uint64_t>(off);
-    if (!store(m, address, funct3 == 1 ? 2 : funct3 == 2 ? 4 : 8, s_.f[rs2])) return Step::Fault;
+    if (!store(m, address, funct3 == 1 ? 2 : funct3 == 2 ? 4 : 8, s_.f[rs2])) [[unlikely]] return Step::Fault;
     return Step::Ok;
   }
-  if (fmt == 3) return undefined();
+  if (fmt == 3) [[unlikely]] return undefined();
   const Format f = fmt == 0 ? Format::F32 : fmt == 1 ? Format::F64 : Format::F16;
   auto read = [&](uint32_t r) { return f == Format::F32 ? read_single(r) : f == Format::F16 ? read_half(r) : s_.f[r]; };
   auto write = [&](uint64_t bits) {
@@ -86,7 +86,7 @@ RiscV64Cpu::Step RiscV64Cpu::floating(GuestMemory& m, uint32_t insn) {
   env.tininess_after = true;
 
   if (opcode >= 0x43 && opcode <= 0x4F) {      // fmadd, fmsub, fnmsub, fnmadd
-    if (!rounding_mode(funct3, &env.mode)) return undefined();
+    if (!rounding_mode(funct3, &env.mode)) [[unlikely]] return undefined();
     const uint32_t rs3 = funct5;
     uint64_t x = read(rs1), y = read(rs2), z = read(rs3);
     if (opcode == 0x47 || opcode == 0x4F) z = negate(f, z);      // fmsub, fnmadd: - c
@@ -98,7 +98,7 @@ RiscV64Cpu::Step RiscV64Cpu::floating(GuestMemory& m, uint32_t insn) {
 
   switch (funct5) {
     case 0: case 1: case 2: case 3: {      // fadd, fsub, fmul, fdiv
-      if (!rounding_mode(funct3, &env.mode)) return undefined();
+      if (!rounding_mode(funct3, &env.mode)) [[unlikely]] return undefined();
       const uint64_t x = read(rs1), y = read(rs2);
       uint64_t r;
       switch (funct5) {
@@ -112,20 +112,20 @@ RiscV64Cpu::Step RiscV64Cpu::floating(GuestMemory& m, uint32_t insn) {
       return Step::Ok;
     }
     case 0x0B: {      // fsqrt
-      if (rs2 != 0 || !rounding_mode(funct3, &env.mode)) return undefined();
+      if (rs2 != 0 || !rounding_mode(funct3, &env.mode)) [[unlikely]] return undefined();
       write(canonical(f, sqrt(f, read(rs1), env)));
       fp_finish(env);
       return Step::Ok;
     }
     case 4: {      // fsgnj, fsgnjn, fsgnjx
-      if (funct3 > 2) return undefined();
+      if (funct3 > 2) [[unlikely]] return undefined();
       const uint64_t x = read(rs1), y = read(rs2), sign = sign_bit_of(f);
       const uint64_t s = funct3 == 0 ? (y & sign) : funct3 == 1 ? (~y & sign) : ((x ^ y) & sign);
       write((x & ~sign) | s);
       return Step::Ok;
     }
     case 5: {      // fmin, fmax, and Zfa's fminm, fmaxm (a NaN operand gives the canonical NaN)
-      if (funct3 > 3) return undefined();
+      if (funct3 > 3) [[unlikely]] return undefined();
       const uint64_t x = read(rs1), y = read(rs2);
       uint64_t r = minmax(f, x, y, funct3 & 1, env);
       if (funct3 >= 2 && (is_nan(f, x) || is_nan(f, y))) r = canonical_nan(f);
@@ -134,7 +134,7 @@ RiscV64Cpu::Step RiscV64Cpu::floating(GuestMemory& m, uint32_t insn) {
       return Step::Ok;
     }
     case 8: {      // fcvt between the formats (rs2 names the source), fround / froundnx (Zfa), and the BFloat16 conversions of Zfbfmin
-      if (!rounding_mode(funct3, &env.mode)) return undefined();
+      if (!rounding_mode(funct3, &env.mode)) [[unlikely]] return undefined();
       if (rs2 == 4 || rs2 == 5) {      // fround, froundnx: round to an integral value in the same format
         const uint64_t x = read(rs1);
         if (is_nan(f, x)) { if (!(x & (f == Format::F32 ? 0x400000u : f == Format::F64 ? 0x8000000000000ull : 0x200u))) env.flags |= kInvalid; write(canonical_nan(f)); }
@@ -155,14 +155,14 @@ RiscV64Cpu::Step RiscV64Cpu::floating(GuestMemory& m, uint32_t insn) {
         return Step::Ok;
       }
       if (rs2 == 0) from = Format::F32; else if (rs2 == 1) from = Format::F64; else if (rs2 == 2) from = Format::F16; else return undefined();
-      if (from == f) return undefined();
+      if (from == f) [[unlikely]] return undefined();
       const uint64_t source = from == Format::F32 ? read_single(rs1) : from == Format::F16 ? read_half(rs1) : s_.f[rs1];
       write(canonical(f, convert(from, f, source, env)));
       fp_finish(env);
       return Step::Ok;
     }
     case 0x14: {      // feq, flt, fle
-      if (funct3 > 5 || funct3 == 3) return undefined();
+      if (funct3 > 5 || funct3 == 3) [[unlikely]] return undefined();
       const uint64_t x = read(rs1), y = read(rs2);
       const Order order = compare(f, x, y, funct3 == 0 || funct3 == 1, env);      // (feq, fleq and fltq are quiet comparisons)
       bool result;
@@ -198,7 +198,7 @@ RiscV64Cpu::Step RiscV64Cpu::floating(GuestMemory& m, uint32_t insn) {
         fp_finish(env);
         return Step::Ok;
       }
-      if (rs2 > 3 || !rounding_mode(funct3, &env.mode)) return undefined();
+      if (rs2 > 3 || !rounding_mode(funct3, &env.mode)) [[unlikely]] return undefined();
       const bool is_unsigned = rs2 & 1, is_long = rs2 >= 2;
       const uint32_t bits = is_long ? 64 : 32;
       const uint64_t x = read(rs1);
@@ -215,7 +215,7 @@ RiscV64Cpu::Step RiscV64Cpu::floating(GuestMemory& m, uint32_t insn) {
       return Step::Ok;
     }
     case 0x1A: {      // fcvt.s.w, fcvt.s.wu, fcvt.s.l, fcvt.s.lu (and .d)
-      if (rs2 > 3 || !rounding_mode(funct3, &env.mode)) return undefined();
+      if (rs2 > 3 || !rounding_mode(funct3, &env.mode)) [[unlikely]] return undefined();
       const bool is_unsigned = rs2 & 1, is_long = rs2 >= 2;
       uint64_t v = s_.x[rs1];
       bool negative = false;
@@ -229,7 +229,7 @@ RiscV64Cpu::Step RiscV64Cpu::floating(GuestMemory& m, uint32_t insn) {
       return Step::Ok;
     }
     case 0x1C: {      // fmv.x.w / fmv.x.d, fclass
-      if (rs2 != 0) return undefined();
+      if (rs2 != 0) [[unlikely]] return undefined();
       if (funct3 == 0) {
         if (rd != 0) s_.x[rd] = f == Format::F32 ? static_cast<uint64_t>(sext(s_.f[rs1], 32)) : f == Format::F16 ? static_cast<uint64_t>(sext(s_.f[rs1], 16)) : s_.f[rs1];
       } else if (funct3 == 1) {
@@ -240,7 +240,7 @@ RiscV64Cpu::Step RiscV64Cpu::floating(GuestMemory& m, uint32_t insn) {
       return Step::Ok;
     }
     case 0x1E: {      // fmv.w.x / fmv.d.x / fmv.h.x, and Zfa's fli
-      if (funct3 != 0) return undefined();
+      if (funct3 != 0) [[unlikely]] return undefined();
       if (rs2 == 1) {      // fli: one of 32 constants, named by rs1
         static const uint64_t kFli[30] = {0xbff0000000000000ull, 0x0000000000000000ull, 0x3ef0000000000000ull, 0x3f00000000000000ull, 0x3f70000000000000ull, 0x3f80000000000000ull, 0x3fb0000000000000ull, 0x3fc0000000000000ull, 0x3fd0000000000000ull, 0x3fd4000000000000ull, 0x3fd8000000000000ull, 0x3fdc000000000000ull, 0x3fe0000000000000ull, 0x3fe4000000000000ull, 0x3fe8000000000000ull, 0x3fec000000000000ull, 0x3ff0000000000000ull, 0x3ff4000000000000ull, 0x3ff8000000000000ull, 0x3ffc000000000000ull, 0x4000000000000000ull, 0x4004000000000000ull, 0x4008000000000000ull, 0x4010000000000000ull, 0x4020000000000000ull, 0x4030000000000000ull, 0x4060000000000000ull, 0x4070000000000000ull, 0x40e0000000000000ull, 0x40f0000000000000ull};      // (binary64 patterns; converting them is exact in every format)
         uint64_t bits;
@@ -254,7 +254,7 @@ RiscV64Cpu::Step RiscV64Cpu::floating(GuestMemory& m, uint32_t insn) {
         write(bits);
         return Step::Ok;
       }
-      if (rs2 != 0) return undefined();
+      if (rs2 != 0) [[unlikely]] return undefined();
       if (f == Format::F32) write_single(rd, s_.x[rs1]);
       else if (f == Format::F16) write_half(rd, s_.x[rs1]);
       else s_.f[rd] = s_.x[rs1];

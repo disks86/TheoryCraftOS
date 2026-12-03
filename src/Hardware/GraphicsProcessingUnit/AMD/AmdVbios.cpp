@@ -96,7 +96,7 @@ bool AmdVbios::read_from_vram(IVcnRegisters& registers, IRegisterMapper& mapper,
   if (!(registers.read(kBiosScratch7) & kAsicInitComplete)) return false;   // the card needs a POST: nothing is there
   if (bar0_physical == 0 || bar0_bytes < kVramBiosBytes) return false;     // FB BAR not enabled
   MmioRegion region;
-  if (!mapper.map_registers(bar0_physical, kVramBiosBytes, &region)) return false;
+  if (!mapper.map_registers(bar0_physical, kVramBiosBytes, &region)) [[unlikely]] return false;
   ByteBuffer copy(allocator);
   for (uint64_t at = 0; at < kVramBiosBytes; at += 4)
     if (!copy.put32(region.read32(at))) return false;
@@ -107,7 +107,7 @@ bool AmdVbios::read_from_vram(IVcnRegisters& registers, IRegisterMapper& mapper,
 
 bool AmdVbios::read_from_legacy_shadow(IRegisterMapper& mapper, allocators::IAllocator& allocator, uint16_t vendor_id, uint16_t device_id, ByteBuffer* out) {
   MmioRegion region;
-  if (!mapper.map_registers(kLegacyShadowBase, kLegacyShadowBytes, &region)) return false;
+  if (!mapper.map_registers(kLegacyShadowBase, kLegacyShadowBytes, &region)) [[unlikely]] return false;
   ByteBuffer copy(allocator);
   for (uint64_t at = 0; at < kLegacyShadowBytes; at += 4)
     if (!copy.put32(region.read32(at))) return false;
@@ -148,7 +148,7 @@ bool AmdVbios::read_from_rom_bar(IPciBus& pci, PciAddress function, IRegisterMap
   const uint64_t window_bytes = (~uint64_t{sized} + 1) & 0xFFFFFFFFull;
   if (window_bytes == 0 || window_bytes > kMaxRomWindowBytes) return false;
   MmioRegion region;
-  if (!mapper.map_registers(base, window_bytes, &region)) return false;
+  if (!mapper.map_registers(base, window_bytes, &region)) [[unlikely]] return false;
   pci.write32(function, kRomAddressRegister, static_cast<uint32_t>(base) | kRomEnable);   // pci_enable_rom
   ByteBuffer copy(allocator);
   bool copied = true;
@@ -177,7 +177,7 @@ bool AmdVbios::read_from_rom_registers(IVcnRegisters& registers, allocators::IAl
   // the header: AMD_VBIOS_SIGNATURE_END + 1 bytes
   ByteBuffer header(allocator);
   const uint32_t header_bytes = kSignatureOffset + sizeof(kVbiosSignature) + 1;
-  if (!read(header_bytes, &header)) return false;
+  if (!read(header_bytes, &header)) [[unlikely]] return false;
   const ConstByteView h = header.view();
   if (h[0] != 0x55 || h[1] != 0xAA) return false;
   if (!h.subview(kSignatureOffset, sizeof(kSignatureBytes)).equals(ConstByteView(kSignatureBytes, sizeof(kSignatureBytes)))) return false;
@@ -185,7 +185,7 @@ bool AmdVbios::read_from_rom_registers(IVcnRegisters& registers, allocators::IAl
   const uint32_t aligned = (length + 3) & ~3u;
   if (aligned < 0x4A || aligned > kMaxImageBytes) return false;
   ByteBuffer image(allocator);
-  if (!read(aligned, &image)) return false;
+  if (!read(aligned, &image)) [[unlikely]] return false;
   if (!is_atom_bios(image.view())) return false;
   out->clear();
   return out->append(image.view());
@@ -237,7 +237,7 @@ bool AmdVbios::read_from_atrm(acpi::AmlInterpreter& aml, PciAddress function, al
   }
   if (!method) return false;
   ByteBuffer image(allocator);
-  if (!image.put_zeros(kAtrmBiosBytes)) return false;
+  if (!image.put_zeros(kAtrmBiosBytes)) [[unlikely]] return false;
   const ByteView bytes = image.writable_view();
   for (uint32_t page = 0; page < kAtrmBiosBytes / kAtrmBiosPage; ++page) {
     acpi::Value arguments[2];

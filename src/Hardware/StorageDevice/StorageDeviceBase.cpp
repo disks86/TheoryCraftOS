@@ -48,7 +48,7 @@ bool StorageDeviceBase::run(bool write, uint64_t lba, ByteView into, ConstByteVi
     const uint64_t chunk_bytes = uint64_t{n} * info_.block_size;
     const ByteView dma = bounce_.first(chunk_bytes);
     if (write) dma.copy_from(from.subview(done, chunk_bytes));
-    if (!transfer(write, lba, n, dma)) {
+    if (!transfer(write, lba, n, dma)) [[unlikely]] {
       ++stats_.errors;
       return false;
     }

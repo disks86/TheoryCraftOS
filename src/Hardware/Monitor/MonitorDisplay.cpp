@@ -84,7 +84,7 @@ bool MonitorDisplay::update(const MonitorLayout& layout, const ScanoutPlacement*
   if (n == 0) return false;
   uint32_t* maps = map_words ? static_cast<uint32_t*>(allocator_.allocate(map_words * sizeof(uint32_t))) : nullptr;
   uint32_t* row = static_cast<uint32_t*>(allocator_.allocate(uint64_t{widest} * sizeof(uint32_t)));
-  if ((map_words && !maps) || !row) {
+  if ((map_words && !maps) || !row) [[unlikely]] {
     if (maps) allocator_.deallocate(maps);
     if (row) allocator_.deallocate(row);
     return false;

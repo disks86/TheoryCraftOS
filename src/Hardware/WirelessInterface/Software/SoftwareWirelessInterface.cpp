@@ -130,7 +130,7 @@ uint32_t SoftwareWirelessInterface::scan_results(ArrayView<WifiNetwork> out) con
 }
 
 WifiResult SoftwareWirelessInterface::connect(StringView ssid, StringView passphrase) {
-  if (ssid.empty() || ssid.size() > kMaxSsidLength) return WifiResult::InvalidArgument;
+  if (ssid.empty() || ssid.size() > kMaxSsidLength) [[unlikely]] return WifiResult::InvalidArgument;
   kernel::ScopedMutex guard(mutex_);
   if (status_.state == WifiState::Connecting || status_.state == WifiState::Scanning) return WifiResult::Busy;
   const AccessPoint* found = nullptr;
@@ -147,7 +147,7 @@ WifiResult SoftwareWirelessInterface::connect(StringView ssid, StringView passph
     if (wpa && (passphrase.size() < kMinPassphraseLength || passphrase.size() > kMaxPassphraseLength)) result = WifiResult::BadPassphrase;
     else if (!passphrase.equals(StringView(found->passphrase, __builtin_strlen(found->passphrase)))) result = WifiResult::BadPassphrase;
   }
-  if (result != WifiResult::Ok) {
+  if (result != WifiResult::Ok) [[unlikely]] {
     status_.last_result = result;
     return result;
   }

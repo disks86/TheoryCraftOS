@@ -35,15 +35,15 @@ inline bool parse_socket_address(ConstByteView bytes, network::IpAddress* addres
   ByteReader in(bytes);
   const uint16_t family = in.le16();
   const uint16_t net_port = in.be16();
-  if (!in.ok()) return false;
+  if (!in.ok()) [[unlikely]] return false;
   if (family == kWinAfInet) {
     const uint32_t v4 = in.be32();
-    if (!in.ok() || bytes.size() < kSockaddrInSize) return false;
+    if (!in.ok() || bytes.size() < kSockaddrInSize) [[unlikely]] return false;
     *address = network::IpAddress(network::Ipv4Address::from_value(v4));
   } else if (family == kWinAfInet6) {
     network::Ipv6Address v6;
     in.skip(4);
-    if (!in.read_into(ByteView(v6.bytes)) || bytes.size() < kSockaddrIn6Size) return false;
+    if (!in.read_into(ByteView(v6.bytes)) || bytes.size() < kSockaddrIn6Size) [[unlikely]] return false;
     *address = network::IpAddress(v6);
   } else {
     return false;

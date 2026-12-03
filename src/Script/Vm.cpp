@@ -148,9 +148,9 @@ Vm::~Vm() {
 
 FunctionCode* Vm::new_code() {
   void* mem = allocator_.allocate(sizeof(FunctionCode));
-  if (!mem) return nullptr;
+  if (!mem) [[unlikely]] return nullptr;
   FunctionCode* code = new (mem) FunctionCode(allocator_);
-  if (!codes_.push_back(code)) {
+  if (!codes_.push_back(code)) [[unlikely]] {
     code->~FunctionCode();
     allocator_.deallocate(mem);
     return nullptr;
@@ -392,7 +392,7 @@ const uint16_t* Vm::string_wide(JsString* s) {
   if (string_kind(s) != 2) return nullptr;
   if (s->wide) return s->wide;
   uint16_t* w = static_cast<uint16_t*>(allocator_.allocate(sizeof(uint16_t) * (uint64_t{s->units} + 1)));
-  if (!w) {
+  if (!w) [[unlikely]] {
     halt("out of memory");
     return nullptr;
   }
@@ -791,7 +791,7 @@ bool Vm::bigint_parts(const Value& v, bool* negative, StringView* digits) {
 // An operator with a BigInt in it: the library in script (Stdlib.cpp) does the work.
 bool Vm::bigint_operation(const char* op, const Value& a, const Value& b, Value* out) {
   Value fn;
-  if (!get_named(Value::make_object(global_), "__bigint_op", &fn) || !is_callable(fn)) return throw_error(ErrorKind::TypeError, "BigInt is not available");
+  if (!get_named(Value::make_object(global_), "__bigint_op", &fn) || !is_callable(fn)) [[unlikely]] return throw_error(ErrorKind::TypeError, "BigInt is not available");
   const Value call_args[3] = {Value::make_string(intern(op)), a, b};
   return call(fn, Value(), call_args, 3, out);
 }
@@ -807,7 +807,7 @@ JsObject* Vm::new_proxy(JsObject* target, const Value& handler) {
 }
 
 bool Vm::proxy_parts(JsObject* proxy, const char* operation, JsObject** target, Value* handler) {
-  if (!proxy->target) {
+  if (!proxy->target) [[unlikely]] {
     String message(allocator_);
     message.append("Cannot perform '");
     message.append(operation);
@@ -828,7 +828,7 @@ bool Vm::proxy_trap(JsObject* proxy, const char* name, JsObject** target, Value*
     *trap = Value();
     return true;
   }
-  if (!is_callable(*trap)) {
+  if (!is_callable(*trap)) [[unlikely]] {
     String message(allocator_);
     message.append("proxy trap '");
     message.append(name);
@@ -886,7 +886,7 @@ bool Vm::ordinary_descriptor(JsObject* o, JsString* key, PropDesc* out) {
 }
 
 bool Vm::to_descriptor(const Value& v, PropDesc* out) {
-  if (!v.is_object()) return throw_error(ErrorKind::TypeError, "Property description must be an object");
+  if (!v.is_object()) [[unlikely]] return throw_error(ErrorKind::TypeError, "Property description must be an object");
   *out = PropDesc();
   JsObject* d = v.as_object();
   Value x;
@@ -896,15 +896,15 @@ bool Vm::to_descriptor(const Value& v, PropDesc* out) {
   if (has_property(d, intern("writable"))) { if (!get_named(v, "writable", &x)) return false; out->has_writable = true; out->writable = to_boolean(x); }
   if (has_property(d, intern("get"))) {
     if (!get_named(v, "get", &out->getter)) return false;
-    if (!out->getter.is_undefined() && !is_callable(out->getter)) return throw_error(ErrorKind::TypeError, "Getter must be a function");
+    if (!out->getter.is_undefined() && !is_callable(out->getter)) [[unlikely]] return throw_error(ErrorKind::TypeError, "Getter must be a function");
     out->has_get = true;
   }
   if (has_property(d, intern("set"))) {
     if (!get_named(v, "set", &out->setter)) return false;
-    if (!out->setter.is_undefined() && !is_callable(out->setter)) return throw_error(ErrorKind::TypeError, "Setter must be a function");
+    if (!out->setter.is_undefined() && !is_callable(out->setter)) [[unlikely]] return throw_error(ErrorKind::TypeError, "Setter must be a function");
     out->has_set = true;
   }
-  if (out->accessor() && out->data()) return throw_error(ErrorKind::TypeError, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute");
+  if (out->accessor() && out->data()) [[unlikely]] return throw_error(ErrorKind::TypeError, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute");
   return true;
 }
 
@@ -966,14 +966,14 @@ bool Vm::proxy_get_own_property(JsObject* proxy, JsString* key, bool* present, P
   const Value call_args[2] = {Value::make_object(target), Value::make_string(key)};
   Value r;
   if (!call(trap, handler, call_args, 2, &r)) return false;
-  if (!r.is_object() && !r.is_undefined()) return proxy_fail("getOwnPropertyDescriptor", "trap returned neither object nor undefined for property", key);
+  if (!r.is_object() && !r.is_undefined()) [[unlikely]] return proxy_fail("getOwnPropertyDescriptor", "trap returned neither object nor undefined for property", key);
   PropDesc target_desc;
   bool has_target = false;
   if (!get_own_descriptor(target, key, &has_target, &target_desc)) return false;
   bool extensible = true;
   if (!is_extensible_op(target, &extensible)) return false;
   if (r.is_undefined()) {
-    if (has_target && (!target_desc.configurable || !extensible)) return proxy_fail("getOwnPropertyDescriptor", has_target && !target_desc.configurable ? "trap returned undefined for non-configurable property" : "trap returned undefined for a property of a non-extensible target", key);
+    if (has_target && (!target_desc.configurable || !extensible)) [[unlikely]] return proxy_fail("getOwnPropertyDescriptor", has_target && !target_desc.configurable ? "trap returned undefined for non-configurable property" : "trap returned undefined for a property of a non-extensible target", key);
     *present = false;
     return true;
   }
@@ -987,10 +987,10 @@ bool Vm::proxy_get_own_property(JsObject* proxy, JsString* key, bool* present, P
   } else {
     result.has_get = result.has_set = true;
   }
-  if (!compatible_descriptor(extensible, result, has_target, target_desc)) return proxy_fail("getOwnPropertyDescriptor", "trap returned a descriptor that is incompatible with the target's for property", key);
+  if (!compatible_descriptor(extensible, result, has_target, target_desc)) [[unlikely]] return proxy_fail("getOwnPropertyDescriptor", "trap returned a descriptor that is incompatible with the target's for property", key);
   if (!result.configurable) {
-    if (!has_target || target_desc.configurable) return proxy_fail("getOwnPropertyDescriptor", "trap reported non-configurability for a property that is configurable or missing in the target:", key);
-    if (result.has_writable && !result.writable && target_desc.writable) return proxy_fail("getOwnPropertyDescriptor", "trap reported non-writable for a property that is writable in the target:", key);
+    if (!has_target || target_desc.configurable) [[unlikely]] return proxy_fail("getOwnPropertyDescriptor", "trap reported non-configurability for a property that is configurable or missing in the target:", key);
+    if (result.has_writable && !result.writable && target_desc.writable) [[unlikely]] return proxy_fail("getOwnPropertyDescriptor", "trap reported non-writable for a property that is writable in the target:", key);
   }
   *present = true;
   *out = result;
@@ -1019,12 +1019,12 @@ bool Vm::proxy_define_property(JsObject* proxy, JsString* key, const PropDesc& d
   if (!get_own_descriptor(target, key, &has_target, &target_desc) || !is_extensible_op(target, &extensible)) return false;
   const bool setting_non_configurable = desc.has_configurable && !desc.configurable;
   if (!has_target) {
-    if (!extensible) return proxy_fail("defineProperty", "trap returned truish for adding property to a non-extensible target:", key);
-    if (setting_non_configurable) return proxy_fail("defineProperty", "trap returned truish for defining non-configurable property which is missing in the target:", key);
+    if (!extensible) [[unlikely]] return proxy_fail("defineProperty", "trap returned truish for adding property to a non-extensible target:", key);
+    if (setting_non_configurable) [[unlikely]] return proxy_fail("defineProperty", "trap returned truish for defining non-configurable property which is missing in the target:", key);
   } else {
-    if (!compatible_descriptor(extensible, desc, true, target_desc)) return proxy_fail("defineProperty", "trap returned truish for adding a property that is incompatible with the existing property in the target:", key);
-    if (setting_non_configurable && target_desc.configurable) return proxy_fail("defineProperty", "trap returned truish for defining non-configurable property which is configurable in the target:", key);
-    if (target_desc.data() && !target_desc.configurable && target_desc.writable && desc.has_writable && !desc.writable)
+    if (!compatible_descriptor(extensible, desc, true, target_desc)) [[unlikely]] return proxy_fail("defineProperty", "trap returned truish for adding a property that is incompatible with the existing property in the target:", key);
+    if (setting_non_configurable && target_desc.configurable) [[unlikely]] return proxy_fail("defineProperty", "trap returned truish for defining non-configurable property which is configurable in the target:", key);
+    if (target_desc.data() && !target_desc.configurable && target_desc.writable && desc.has_writable && !desc.writable) [[unlikely]]
       return proxy_fail("defineProperty", "trap returned truish for defining non-configurable property which cannot be non-writable:", key);
   }
   *ok = true;
@@ -1039,14 +1039,14 @@ bool Vm::proxy_get_prototype(JsObject* proxy, JsObject** out) {
   const Value call_args[1] = {Value::make_object(target)};
   Value r;
   if (!call(trap, handler, call_args, 1, &r)) return false;
-  if (!r.is_object() && !r.is_null()) return proxy_fail("getPrototypeOf", "trap returned neither object nor null", nullptr);
+  if (!r.is_object() && !r.is_null()) [[unlikely]] return proxy_fail("getPrototypeOf", "trap returned neither object nor null", nullptr);
   JsObject* result = r.is_object() ? r.as_object() : nullptr;
   bool extensible = true;
   if (!is_extensible_op(target, &extensible)) return false;
   if (!extensible) {
     JsObject* actual = nullptr;
     if (!get_prototype_op(target, &actual)) return false;
-    if (actual != result) return proxy_fail("getPrototypeOf", "proxy target is non-extensible but the trap did not return its actual prototype", nullptr);
+    if (actual != result) [[unlikely]] return proxy_fail("getPrototypeOf", "proxy target is non-extensible but the trap did not return its actual prototype", nullptr);
   }
   *out = result;
   return true;
@@ -1074,7 +1074,7 @@ bool Vm::proxy_set_prototype(JsObject* proxy, JsObject* proto, bool* ok, JsObjec
   if (!extensible) {
     JsObject* actual = nullptr;
     if (!get_prototype_op(target, &actual)) return false;
-    if (actual != proto) return proxy_fail("setPrototypeOf", "trap returned truish for setting a new prototype on the non-extensible proxy target", nullptr);
+    if (actual != proto) [[unlikely]] return proxy_fail("setPrototypeOf", "trap returned truish for setting a new prototype on the non-extensible proxy target", nullptr);
   }
   *ok = true;
   return true;
@@ -1091,7 +1091,7 @@ bool Vm::proxy_is_extensible(JsObject* proxy, bool* out) {
   const bool answer = to_boolean(r);
   bool actual = true;
   if (!is_extensible_op(target, &actual)) return false;
-  if (answer != actual) return proxy_fail("isExtensible", "trap result does not reflect extensibility of the proxy target", nullptr);
+  if (answer != actual) [[unlikely]] return proxy_fail("isExtensible", "trap result does not reflect extensibility of the proxy target", nullptr);
   *out = answer;
   return true;
 }
@@ -1111,7 +1111,7 @@ bool Vm::proxy_prevent_extensions(JsObject* proxy, bool* ok, JsObject** forward)
   if (to_boolean(r)) {
     bool extensible = true;
     if (!is_extensible_op(target, &extensible)) return false;
-    if (extensible) return proxy_fail("preventExtensions", "trap returned truish but the proxy target is extensible", nullptr);
+    if (extensible) [[unlikely]] return proxy_fail("preventExtensions", "trap returned truish but the proxy target is extensible", nullptr);
   }
   *ok = to_boolean(r);
   return true;
@@ -1128,8 +1128,8 @@ bool Vm::proxy_get(JsObject* proxy, JsString* key, const Value& receiver, Value*
   bool present = false;
   if (!get_own_descriptor(target, key, &present, &d)) return false;
   if (present && !d.configurable) {
-    if (d.data() && !d.writable && !same_value_of(*this, *out, d.value)) return proxy_fail("get", "trap returned a different value for a read-only, non-configurable data property:", key);
-    if (d.accessor() && d.getter.is_undefined() && !out->is_undefined()) return proxy_fail("get", "trap returned a value for a non-configurable accessor property without a getter:", key);
+    if (d.data() && !d.writable && !same_value_of(*this, *out, d.value)) [[unlikely]] return proxy_fail("get", "trap returned a different value for a read-only, non-configurable data property:", key);
+    if (d.accessor() && d.getter.is_undefined() && !out->is_undefined()) [[unlikely]] return proxy_fail("get", "trap returned a value for a non-configurable accessor property without a getter:", key);
   }
   return true;
 }
@@ -1147,8 +1147,8 @@ bool Vm::proxy_set(JsObject* proxy, JsString* key, const Value& value, const Val
   bool present = false;
   if (!get_own_descriptor(target, key, &present, &d)) return false;
   if (present && !d.configurable) {
-    if (d.data() && !d.writable && !same_value_of(*this, value, d.value)) return proxy_fail("set", "trap returned truish for a read-only, non-configurable data property with a different value:", key);
-    if (d.accessor() && d.setter.is_undefined()) return proxy_fail("set", "trap returned truish for a non-configurable accessor property without a setter:", key);
+    if (d.data() && !d.writable && !same_value_of(*this, value, d.value)) [[unlikely]] return proxy_fail("set", "trap returned truish for a read-only, non-configurable data property with a different value:", key);
+    if (d.accessor() && d.setter.is_undefined()) [[unlikely]] return proxy_fail("set", "trap returned truish for a non-configurable accessor property without a setter:", key);
   }
   return true;
 }
@@ -1172,8 +1172,8 @@ bool Vm::proxy_has(JsObject* proxy, JsString* key, bool* out) {
     if (present) {
       bool extensible = true;
       if (!is_extensible_op(target, &extensible)) return false;
-      if (!d.configurable) return proxy_fail("has", "trap returned falsish for a non-configurable property of the target:", key);
-      if (!extensible) return proxy_fail("has", "trap returned falsish for a property of a non-extensible target:", key);
+      if (!d.configurable) [[unlikely]] return proxy_fail("has", "trap returned falsish for a non-configurable property of the target:", key);
+      if (!extensible) [[unlikely]] return proxy_fail("has", "trap returned falsish for a property of a non-extensible target:", key);
     }
   }
   return true;
@@ -1198,8 +1198,8 @@ bool Vm::proxy_delete(JsObject* proxy, JsString* key, bool* out) {
     if (present) {
       bool extensible = true;
       if (!is_extensible_op(target, &extensible)) return false;
-      if (!d.configurable) return proxy_fail("deleteProperty", "trap returned truish for a non-configurable property of the target:", key);
-      if (!extensible) return proxy_fail("deleteProperty", "trap returned truish for a property of a non-extensible target:", key);
+      if (!d.configurable) [[unlikely]] return proxy_fail("deleteProperty", "trap returned truish for a non-configurable property of the target:", key);
+      if (!extensible) [[unlikely]] return proxy_fail("deleteProperty", "trap returned truish for a property of a non-extensible target:", key);
     }
   }
   return true;
@@ -1314,7 +1314,7 @@ bool Vm::proxy_call(JsObject* proxy, const Value& this_value, const Value* args,
   if (construct) {
     const Value call_args[3] = {Value::make_object(target), Value::make_object(list), Value::make_object(proxy)};
     if (!call(trap, handler, call_args, 3, result)) return false;
-    if (!result->is_object()) return throw_error(ErrorKind::TypeError, "proxy [[Construct]] must return an object");
+    if (!result->is_object()) [[unlikely]] return throw_error(ErrorKind::TypeError, "proxy [[Construct]] must return an object");
     return true;
   }
   const Value call_args[3] = {Value::make_object(target), this_value, Value::make_object(list)};
@@ -1865,14 +1865,14 @@ bool Vm::array_index(const Value& key, uint32_t* index) const {
 
 bool Vm::array_push(JsObject* a, const Value& v) {
   if (a->okind != ObjKind::Array) return false;
-  if (!ensure_items(a, a->length + 1)) return false;
+  if (!ensure_items(a, a->length + 1)) [[unlikely]] return false;
   barrier(a);
   a->items[a->length++] = v;
   return true;
 }
 
 bool Vm::array_push_bound(JsObject* b, const Value& v) {
-  if (!ensure_items(b, b->length + 1)) return false;
+  if (!ensure_items(b, b->length + 1)) [[unlikely]] return false;
   barrier(b);
   b->items[b->length++] = v;
   return true;
@@ -1881,7 +1881,7 @@ bool Vm::array_push_bound(JsObject* b, const Value& v) {
 bool Vm::array_set_length(JsObject* a, uint32_t length) {
   if (length > a->length) {
     if (length > a->length + (1u << 24)) return false;
-    if (!ensure_items(a, length)) return false;
+    if (!ensure_items(a, length)) [[unlikely]] return false;
     for (uint32_t i = a->length; i < length; ++i) a->items[i] = Value::make_hole();
   }
   a->length = length;
@@ -2140,7 +2140,7 @@ bool Vm::get_member(const Value& base, const Value& key, Value* out) {
     *out = i < string_length(s) ? Value::make_string(string_part(s, i, i + 1)) : Value();
     return true;
   }
-  if (base.is_nullish()) {
+  if (base.is_nullish()) [[unlikely]] {
     JsString* k = nullptr;
     String message(allocator_);
     message.append("Cannot read properties of ");
@@ -2158,7 +2158,7 @@ bool Vm::get_member(const Value& base, const Value& key, Value* out) {
 }
 
 bool Vm::put_ex(const Value& base, JsString* key, const Value& value, bool strict) {
-  if (base.is_nullish()) {
+  if (base.is_nullish()) [[unlikely]] {
     String message(allocator_);
     message.append("Cannot set properties of ");
     message.append(base.is_null() ? "null" : "undefined");
@@ -2176,7 +2176,7 @@ bool Vm::put_ex(const Value& base, JsString* key, const Value& value, bool stric
     message.append(after);
     return throw_error(ErrorKind::TypeError, message.view());
   };
-  if (!base.is_object()) return refuse("Cannot create property '", "' on a primitive value");
+  if (!base.is_object()) [[unlikely]] return refuse("Cannot create property '", "' on a primitive value");
   JsObject* o = base.as_object();
   if (o->okind == ObjKind::Proxy) return proxy_set(o, key, value, base, strict);
   if (o->host && o->host->set) {
@@ -2190,16 +2190,16 @@ bool Vm::put_ex(const Value& base, JsString* key, const Value& value, bool stric
   if (o->okind == ObjKind::Array && key == length_) {   // a length must be a whole number below 2^32
     double d = 0;
     if (!to_number(value, &d)) return false;
-    if (!(d >= 0 && d < 4294967296.0 && d == static_cast<double>(static_cast<uint32_t>(d)))) return throw_error(ErrorKind::RangeError, "Invalid array length");
+    if (!(d >= 0 && d < 4294967296.0 && d == static_cast<double>(static_cast<uint32_t>(d)))) [[unlikely]] return throw_error(ErrorKind::RangeError, "Invalid array length");
   }
-  if (o->frozen) return refuse("Cannot assign to read only property '", "' of object");
+  if (o->frozen) [[unlikely]] return refuse("Cannot assign to read only property '", "' of object");
   const int64_t at = find_prop(o, key);
-  if (at < 0 && (key == name_ || key == length_) && (o->okind == ObjKind::Function || o->okind == ObjKind::Native || o->okind == ObjKind::Bound))
+  if (at < 0 && (key == name_ || key == length_) && (o->okind == ObjKind::Function || o->okind == ObjKind::Native || o->okind == ObjKind::Bound)) [[unlikely]]
     return refuse("Cannot assign to read only property '", "' of function");
   if (at >= 0) {
     if (o->props[at].flags & kAccessor) {
       const Value pair = o->props[at].value;
-      if (strict && !(pair.is_object() && pair.as_object()->length >= 2 && is_callable(pair.as_object()->items[1]))) return refuse("Cannot set property ", " of #<Object> which has only a getter");
+      if (strict && !(pair.is_object() && pair.as_object()->length >= 2 && is_callable(pair.as_object()->items[1]))) [[unlikely]] return refuse("Cannot set property ", " of #<Object> which has only a getter");
       return call_setter(pair, base, value);
     }
     if (o->props[at].flags & kWritable) {
@@ -2219,13 +2219,13 @@ bool Vm::put_ex(const Value& base, JsString* key, const Value& value, bool stric
     if (up < 0) continue;
     if (p->props[up].flags & kAccessor) {
       const Value pair = p->props[up].value;
-      if (strict && !(pair.is_object() && pair.as_object()->length >= 2 && is_callable(pair.as_object()->items[1]))) return refuse("Cannot set property ", " of #<Object> which has only a getter");
+      if (strict && !(pair.is_object() && pair.as_object()->length >= 2 && is_callable(pair.as_object()->items[1]))) [[unlikely]] return refuse("Cannot set property ", " of #<Object> which has only a getter");
       return call_setter(pair, base, value);
     }
-    if (!(p->props[up].flags & kWritable) && !p->host) return refuse("Cannot assign to read only property '", "' of object");
+    if (!(p->props[up].flags & kWritable) && !p->host) [[unlikely]] return refuse("Cannot assign to read only property '", "' of object");
     break;
   }
-  if (o->non_extensible || o->sealed) return refuse("Cannot add property ", ", object is not extensible");
+  if (o->non_extensible || o->sealed) [[unlikely]] return refuse("Cannot add property ", ", object is not extensible");
   define(o, key, value);
   return true;
 }
@@ -2557,7 +2557,7 @@ bool Vm::to_primitive_hint(const Value& v, int hint, Value* out) {
     const Value hint_text = Value::make_string(new_string(hint == 0 ? "default" : hint == 1 ? "string" : "number"));
     Value result;
     if (!call(exotic, v, &hint_text, 1, &result)) return false;
-    if (result.is_object()) return throw_error(ErrorKind::TypeError, "Cannot convert object to primitive value");
+    if (result.is_object()) [[unlikely]] return throw_error(ErrorKind::TypeError, "Cannot convert object to primitive value");
     *out = result;
     return true;
   }
@@ -2583,7 +2583,7 @@ bool Vm::to_string(const Value& v, JsString** out) {
     case Tag::Null: *out = null_text_; return true;
     case Tag::Boolean: *out = v.u.boolean ? true_text_ : false_text_; return true;
     case Tag::String:
-      if (v.as_string()->symbol) return throw_error(ErrorKind::TypeError, "Cannot convert a Symbol value to a string");
+      if (v.as_string()->symbol) [[unlikely]] return throw_error(ErrorKind::TypeError, "Cannot convert a Symbol value to a string");
       *out = v.as_string();
       return true;
     case Tag::Number: {
@@ -2617,7 +2617,7 @@ bool Vm::to_number(const Value& v, double* out) {
     case Tag::Number: *out = v.u.number; return true;
     case Tag::String: {
       double d;
-      if (v.as_string()->symbol) return throw_error(ErrorKind::TypeError, "Cannot convert a Symbol value to a number");
+      if (v.as_string()->symbol) [[unlikely]] return throw_error(ErrorKind::TypeError, "Cannot convert a Symbol value to a number");
       if (!string_to_number(v.as_string()->view(), &d)) d = __builtin_nan("");
       *out = d;
       return true;
@@ -2933,7 +2933,7 @@ bool Vm::instance_of(const Value& v, const Value& ctor, bool* out) {
       return true;
     }
   }
-  if (!is_callable(ctor)) return throw_error(ErrorKind::TypeError, "Right-hand side of 'instanceof' is not callable");
+  if (!is_callable(ctor)) [[unlikely]] return throw_error(ErrorKind::TypeError, "Right-hand side of 'instanceof' is not callable");
   JsObject* c = ctor.as_object();
   while (c->okind == ObjKind::Bound && c->target) c = c->target;
   Value proto;
@@ -2950,7 +2950,7 @@ bool Vm::instance_of(const Value& v, const Value& ctor, bool* out) {
 }
 
 bool Vm::has_in(const Value& key, const Value& object, bool* out) {
-  if (!object.is_object()) return throw_error(ErrorKind::TypeError, "Cannot use 'in' operator to search for a key in a non-object");
+  if (!object.is_object()) [[unlikely]] return throw_error(ErrorKind::TypeError, "Cannot use 'in' operator to search for a key in a non-object");
   JsString* k;
   if (!to_property_key(key, &k)) return false;
   *out = has_property(object.as_object(), k);
@@ -3133,7 +3133,7 @@ bool Vm::make_iterator(const Value& v, bool for_in, Value* out) {
       return true;
     }
   }
-  if (!(it->bound_this.is_string() || (it->bound_this.is_object() && it->bound_this.as_object()->okind == ObjKind::Array))) {
+  if (!(it->bound_this.is_string() || (it->bound_this.is_object() && it->bound_this.as_object()->okind == ObjKind::Array))) [[unlikely]] {
     String message(allocator_);
     describe(v, &message, 1);
     message.append(" is not iterable");
@@ -3262,7 +3262,7 @@ bool Vm::spread_into(JsObject* array, const Value& iterable) {
 // --- Calls and the interpreter -----------------------------------------------------------------------------------
 
 bool Vm::push(const Value& v) {
-  if (sp_ >= kStackValues) return throw_error(ErrorKind::RangeError, "Maximum call stack size exceeded");
+  if (sp_ >= kStackValues) [[unlikely]] return throw_error(ErrorKind::RangeError, "Maximum call stack size exceeded");
   stack_[sp_++] = v;
   return true;
 }
@@ -3287,10 +3287,10 @@ bool Vm::lookup_global(JsString* name, Value* out) {
 }
 
 bool Vm::push_frame(JsObject* fn, const Value& this_value, const Value* args, uint32_t argc, uint32_t base, bool construct, const Value& construct_this) {
-  if (frames_.count() >= kMaxFrames) return throw_error(ErrorKind::RangeError, "Maximum call stack size exceeded");
+  if (frames_.count() >= kMaxFrames) [[unlikely]] return throw_error(ErrorKind::RangeError, "Maximum call stack size exceeded");
   FunctionCode* code = fn->code;
   Env* env = new_env(code->slot_count, fn->env);
-  if (!env) return throw_error(ErrorKind::RangeError, "out of memory");
+  if (!env) [[unlikely]] return throw_error(ErrorKind::RangeError, "out of memory");
   Value* slots = env->slots();
   for (uint32_t i = 0; i < code->param_count; ++i) {
     if (code->has_rest && i + 1 == code->param_count) {
@@ -3331,7 +3331,7 @@ bool Vm::push_frame(JsObject* fn, const Value& this_value, const Value* args, ui
   f.new_target = pending_frame_new_target_;
   pending_frame_new_target_ = Value();
   f.coroutine = nullptr;
-  if (!frames_.push_back(f)) return throw_error(ErrorKind::RangeError, "out of memory");
+  if (!frames_.push_back(f)) [[unlikely]] return throw_error(ErrorKind::RangeError, "out of memory");
   return true;
 }
 
@@ -3395,7 +3395,7 @@ bool Vm::call_value(const Value& function, const Value& this_value, const Value*
     if (total == 0) return proxy_call(fn.as_object(), self, nullptr, 0, result, construct);
     return proxy_call(fn.as_object(), self, all, total, result, construct);
   }
-  if (!is_callable(fn)) {
+  if (!is_callable(fn)) [[unlikely]] {
     String message(allocator_);
     describe(fn, &message, 1);
     message.append(construct ? " is not a constructor" : " is not a function");
@@ -3404,14 +3404,14 @@ bool Vm::call_value(const Value& function, const Value& this_value, const Value*
   JsObject* f = fn.as_object();
   const uint32_t base = sp_;
   // The function, `this` and arguments go on the stack: that is where the collector finds them.
-  if (sp_ + total + 3 >= kStackValues) return throw_error(ErrorKind::RangeError, "Maximum call stack size exceeded");
+  if (sp_ + total + 3 >= kStackValues) [[unlikely]] return throw_error(ErrorKind::RangeError, "Maximum call stack size exceeded");
   stack_[sp_++] = fn;
   stack_[sp_++] = self;
   for (uint32_t i = 0; i < total; ++i) stack_[sp_++] = all[i];
   const Value* a = &stack_[base + 2];
   Value this_for_call = self;
   Value created;
-  if (construct && f->okind == ObjKind::Native && !f->constructs && find_prop(f, prototype_) < 0) {   // a built-in method (Math.abs, an exported WebAssembly function) is not a constructor
+  if (construct && f->okind == ObjKind::Native && !f->constructs && find_prop(f, prototype_) < 0) [[unlikely]] {   // a built-in method (Math.abs, an exported WebAssembly function) is not a constructor
     sp_ = base;
     return throw_error(ErrorKind::TypeError, "function is not a constructor");
   }
@@ -3428,7 +3428,7 @@ bool Vm::call_value(const Value& function, const Value& this_value, const Value*
     this_for_call = created;
   }
   if (f->okind == ObjKind::Native) {
-    if (native_depth_ > 150) {
+    if (native_depth_ > 150) [[unlikely]] {
       sp_ = base;
       return throw_error(ErrorKind::RangeError, "Maximum call stack size exceeded");
     }
@@ -3445,7 +3445,7 @@ bool Vm::call_value(const Value& function, const Value& this_value, const Value*
     *result = construct && !r.is_object() ? created : r;
     return true;
   }
-  if (construct && (f->code->is_arrow || f->code->is_async || f->code->is_generator)) {
+  if (construct && (f->code->is_arrow || f->code->is_async || f->code->is_generator)) [[unlikely]] {
     sp_ = base;
     return throw_error(ErrorKind::TypeError, "function is not a constructor");
   }
@@ -4350,12 +4350,12 @@ Vm::Coroutine* Vm::coroutine_of(JsObject* co) const { return co && co->okind == 
 
 bool Vm::start_async(JsObject* function, const Value& this_value, const Value* args, uint32_t argc, uint32_t base, Value* result) {
   (void)base;
-  if (sp_ + 4 >= kStackValues) return throw_error(ErrorKind::RangeError, "Maximum call stack size exceeded");
+  if (sp_ + 4 >= kStackValues) [[unlikely]] return throw_error(ErrorKind::RangeError, "Maximum call stack size exceeded");
   JsObject* promise = new_promise();
   stack_[sp_++] = Value::make_object(promise);   // (kept reachable)
   void* mem = allocator_.allocate(sizeof(Coroutine));
   JsObject* co = new_object(nullptr);
-  if (!mem || co == sentinel_) {
+  if (!mem || co == sentinel_) [[unlikely]] {
     if (mem) allocator_.deallocate(mem);
     return throw_error(ErrorKind::RangeError, "out of memory");
   }
@@ -4364,7 +4364,7 @@ bool Vm::start_async(JsObject* function, const Value& this_value, const Value* a
   state->promise = promise;
   co->host_data = state;
   stack_[sp_++] = Value::make_object(co);
-  if (async_depth_ >= 100) return throw_error(ErrorKind::RangeError, "Maximum call stack size exceeded");
+  if (async_depth_ >= 100) [[unlikely]] return throw_error(ErrorKind::RangeError, "Maximum call stack size exceeded");
   if (!push_frame(function, this_value, args, argc, sp_, false, Value())) return false;
   frames_[frames_.count() - 1].coroutine = co;
   if (!run_coroutine(co, true, false, Value())) return false;
@@ -4446,10 +4446,10 @@ bool Vm::is_generator_object(const Value& v) {
 // Calling a generator function: the frame is made and run up to the first thing it does (see the start of a generator in the compiler), then the generator
 // object - the coroutine itself - is the result.
 bool Vm::start_generator(JsObject* function, const Value& this_value, const Value* args, uint32_t argc, Value* result) {
-  if (sp_ + 4 >= kStackValues) return throw_error(ErrorKind::RangeError, "Maximum call stack size exceeded");
+  if (sp_ + 4 >= kStackValues) [[unlikely]] return throw_error(ErrorKind::RangeError, "Maximum call stack size exceeded");
   void* mem = allocator_.allocate(sizeof(Coroutine));
   JsObject* co = new_object(nullptr);
-  if (!mem || co == sentinel_) {
+  if (!mem || co == sentinel_) [[unlikely]] {
     if (mem) allocator_.deallocate(mem);
     return throw_error(ErrorKind::RangeError, "out of memory");
   }
@@ -4460,7 +4460,7 @@ bool Vm::start_generator(JsObject* function, const Value& this_value, const Valu
   stack_[sp_++] = Value::make_object(co);   // (kept reachable)
   Value proto;
   if (get(Value::make_object(function), prototype_, &proto) && proto.is_object()) co->proto = proto.as_object();
-  if (async_depth_ >= 100) return throw_error(ErrorKind::RangeError, "Maximum call stack size exceeded");
+  if (async_depth_ >= 100) [[unlikely]] return throw_error(ErrorKind::RangeError, "Maximum call stack size exceeded");
   if (!push_frame(function, this_value, args, argc, sp_, false, Value())) return false;
   frames_[frames_.count() - 1].coroutine = co;
   Value ignored;
@@ -4476,7 +4476,7 @@ bool Vm::run_generator(JsObject* co, bool start, int mode, const Value& input, V
   *value = Value();
   if (!s) return true;
   if (!start) {
-    if (frames_.count() >= kMaxFrames || sp_ + s->stack.count() + 4 >= kStackValues || async_depth_ >= 100) return throw_error(ErrorKind::RangeError, "Maximum call stack size exceeded");
+    if (frames_.count() >= kMaxFrames || sp_ + s->stack.count() + 4 >= kStackValues || async_depth_ >= 100) [[unlikely]] return throw_error(ErrorKind::RangeError, "Maximum call stack size exceeded");
     const uint32_t base = sp_;
     Frame f;
     f.code = s->code;
@@ -4542,12 +4542,12 @@ bool Vm::is_generator_return(const Value& v) {
 }
 
 bool Vm::generator_resume(const Value& generator, int mode, const Value& input, Value* result) {
-  if (!is_generator_object(generator)) return throw_error(ErrorKind::TypeError, "next method called on incompatible receiver");
+  if (!is_generator_object(generator)) [[unlikely]] return throw_error(ErrorKind::TypeError, "next method called on incompatible receiver");
   JsObject* co = generator.as_object();
   Coroutine* s = coroutine_of(co);
   Value value;
   bool done = false;
-  if (s->running) return throw_error(ErrorKind::TypeError, "Generator is already running");
+  if (s->running) [[unlikely]] return throw_error(ErrorKind::TypeError, "Generator is already running");
   const bool started = s->code != nullptr && !s->done;
   if (s->done || (mode == 2 && !started)) {
     s->done = true;

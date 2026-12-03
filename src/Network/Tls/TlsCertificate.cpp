@@ -39,18 +39,18 @@ bool check_server_certificate(allocators::IAllocator& allocator, const TlsConfig
   }
   const uint32_t list_length = r.u24();
   Reader list(r.take(list_length));
-  if (!r.done()) return refuse(CertStatus::Malformed, kAlertDecode, TlsError::Protocol);
+  if (!r.done()) [[unlikely]] return refuse(CertStatus::Malformed, kAlertDecode, TlsError::Protocol);
   ConstByteView certs[10];
   uint32_t count = 0;
   while (list.n > 0) {
     const uint32_t cl = list.u24();
     const ConstByteView cert = list.take(cl);
     if (tls13) list.take(list.u16());
-    if (!list.ok || cl == 0) return refuse(CertStatus::Malformed, kAlertDecode, TlsError::Protocol);
-    if (count == 10) return refuse(CertStatus::ChainTooLong, kAlertBadCertificate, TlsError::Certificate);
+    if (!list.ok || cl == 0) [[unlikely]] return refuse(CertStatus::Malformed, kAlertDecode, TlsError::Protocol);
+    if (count == 10) [[unlikely]] return refuse(CertStatus::ChainTooLong, kAlertBadCertificate, TlsError::Certificate);
     certs[count++] = cert;
   }
-  if (count == 0) return refuse(CertStatus::NoCertificates, tls13 ? kAlertCertificateUnknown : kAlertHandshakeFailure, TlsError::Certificate);
+  if (count == 0) [[unlikely]] return refuse(CertStatus::NoCertificates, tls13 ? kAlertCertificateUnknown : kAlertHandshakeFailure, TlsError::Certificate);
   Certificate leaf;
   if (config.verify_certificates) {
     TrustStore empty(allocator);
@@ -62,7 +62,7 @@ bool check_server_certificate(allocators::IAllocator& allocator, const TlsConfig
       o.has_ipv6 = true;
       ByteView(o.ipv6).copy_from(ConstByteView(config.server_ipv6.bytes));
     }
-    if (!o.hostname && o.ipv4 == 0 && !o.has_ipv6 && !config.skip_hostname_check)   // nothing to check the certificate against: refuse rather than trust any host
+    if (!o.hostname && o.ipv4 == 0 && !o.has_ipv6 && !config.skip_hostname_check) [[unlikely]]   // nothing to check the certificate against: refuse rather than trust any host
       return refuse(CertStatus::HostnameMismatch, kAlertBadCertificate, TlsError::Certificate);
     if (config.skip_hostname_check) {
       o.hostname = nullptr;
@@ -81,13 +81,13 @@ bool check_server_certificate(allocators::IAllocator& allocator, const TlsConfig
                                                                                        : kAlertBadCertificate,
                     TlsError::Certificate);
     }
-  } else if (parse_certificate(certs[0], &leaf) != CertStatus::Ok) {
+  } else if (parse_certificate(certs[0], &leaf) != CertStatus::Ok) [[unlikely]] {
     return refuse(CertStatus::Malformed, kAlertBadCertificate, TlsError::Certificate);
   }
   // the key must suit the connection
-  if (leaf.key_type == KeyType::Unsupported || (leaf.has_key_usage && !(leaf.key_usage & Certificate::kDigitalSignature)))
+  if (leaf.key_type == KeyType::Unsupported || (leaf.has_key_usage && !(leaf.key_usage & Certificate::kDigitalSignature))) [[unlikely]]
     return refuse(CertStatus::UnsupportedAlgorithm, kAlertUnsupportedCertificate, TlsError::Certificate);
-  if (!tls13 && ((suite_auth == SuiteAuth::Rsa) != (leaf.key_type == KeyType::Rsa))) return refuse(CertStatus::UnsupportedAlgorithm, kAlertUnsupportedCertificate, TlsError::Certificate);
+  if (!tls13 && ((suite_auth == SuiteAuth::Rsa) != (leaf.key_type == KeyType::Rsa))) [[unlikely]] return refuse(CertStatus::UnsupportedAlgorithm, kAlertUnsupportedCertificate, TlsError::Certificate);
   leaf_der->clear();
   if (!leaf_der->append(certs[0])) return refuse(CertStatus::Ok, kAlertInternal, TlsError::Internal);
   problem->status = CertStatus::Ok;

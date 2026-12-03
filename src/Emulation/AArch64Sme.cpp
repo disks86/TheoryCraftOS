@@ -40,18 +40,18 @@ AArch64Cpu::Step AArch64Cpu::sme(GuestMemory& m, uint32_t insn) {
     uint32_t zt;
     bool nontemporal;
     if (!strided) {
-      if (four && ((insn >> 1) & 1)) return undefined();
+      if (four && ((insn >> 1) & 1)) [[unlikely]] return undefined();
       zt = four ? (bits_of(insn, 4, 2) << 2) : (bits_of(insn, 4, 1) << 1);
       nontemporal = insn & 1;
     } else {
-      if (four && ((insn >> 2) & 1)) return undefined();
+      if (four && ((insn >> 2) & 1)) [[unlikely]] return undefined();
       zt = (((insn >> 4) & 1) << 4) | (four ? bits_of(insn, 1, 0) : bits_of(insn, 2, 0));
       nontemporal = (insn >> 3) & 1;
     }
     (void)nontemporal;
     uint64_t address = reg_sp(rn, true);
     if (immediate) {
-      if ((insn >> 20) & 1) return undefined();
+      if ((insn >> 20) & 1) [[unlikely]] return undefined();
       address += static_cast<uint64_t>(sext(bits_of(insn, 19, 16), 4) * static_cast<int64_t>(nreg) * kVectorBytes);
     } else {
       address += reg(bits_of(insn, 20, 16), true) << esz;      // (Rm = 31 is the zero register)
@@ -66,10 +66,10 @@ AArch64Cpu::Step AArch64Cpu::sme(GuestMemory& m, uint32_t insn) {
         if (!active(gp, i, esz)) continue;
         const uint64_t where = base + (static_cast<uint64_t>(i) << esz);
         if (store) {
-          if (!this->store(m, where, 1u << esz, get(s_.v[regs[k]], esz, i))) return Step::Fault;
+          if (!this->store(m, where, 1u << esz, get(s_.v[regs[k]], esz, i))) [[unlikely]] return Step::Fault;
         } else {
           uint64_t v;
-          if (!this->load(m, where, 1u << esz, &v)) return Step::Fault;
+          if (!this->load(m, where, 1u << esz, &v)) [[unlikely]] return Step::Fault;
           put(&data[k], esz, i, v);
         }
       }
@@ -79,22 +79,22 @@ AArch64Cpu::Step AArch64Cpu::sme(GuestMemory& m, uint32_t insn) {
     return Step::Ok;
   }
   if ((insn & 0xFFFFFC1Fu) == 0xE11F8000u || (insn & 0xFFFFFC1Fu) == 0xE13F8000u) {      // LDR / STR ZT0, [Xn]: the 64 byte lookup table
-    if (!s_.za_enabled) return undefined();
+    if (!s_.za_enabled) [[unlikely]] return undefined();
     const uint64_t address = reg_sp(bits_of(insn, 9, 5), true);
     const bool store = (insn >> 21) & 1;
     for (uint32_t i = 0; i < 8; ++i) {
-      if (store) { if (!this->store(m, address + 8ull * i, 8, s_.zt0[i])) return Step::Fault; }
-      else if (!this->load(m, address + 8ull * i, 8, &s_.zt0[i])) return Step::Fault;
+      if (store) { if (!this->store(m, address + 8ull * i, 8, s_.zt0[i])) [[unlikely]] return Step::Fault; }
+      else if (!this->load(m, address + 8ull * i, 8, &s_.zt0[i])) [[unlikely]] return Step::Fault;
     }
     return Step::Ok;
   }
   if (insn == 0xC0480001u) {      // ZERO {ZT0}
-    if (!s_.za_enabled) return undefined();
+    if (!s_.za_enabled) [[unlikely]] return undefined();
     for (uint64_t& w : s_.zt0) w = 0;
     return Step::Ok;
   }
   if ((insn & 0xFFFFCFE0u) == 0xC04F03E0u) {      // MOVT ZT0[#off, MUL VL], Zt: a vector into 16 bytes of ZT0
-    if (!s_.za_enabled) return undefined();
+    if (!s_.za_enabled) [[unlikely]] return undefined();
     const uint32_t index = 2 * bits_of(insn, 13, 12);
     if (index == 0) for (uint64_t& w : s_.zt0) w = 0;      // (without an offset the whole table is written, the rest zero)
     s_.zt0[index] = s_.v[insn & 31].lo;
@@ -102,17 +102,17 @@ AArch64Cpu::Step AArch64Cpu::sme(GuestMemory& m, uint32_t insn) {
     return Step::Ok;
   }
   if ((insn & 0xFFFF8FE0u) == 0xC04C03E0u || (insn & 0xFFFF8FE0u) == 0xC04E03E0u) {      // MOVT Xt, ZT0[#off] / MOVT ZT0[#off], Xt
-    if (!s_.za_enabled) return undefined();
+    if (!s_.za_enabled) [[unlikely]] return undefined();
     const uint32_t index = bits_of(insn, 14, 12), rt = insn & 31;
     if ((insn >> 17) & 1) s_.zt0[index] = reg(rt, true);
     else set_reg(rt, s_.zt0[index], true);
     return Step::Ok;
   }
-  if (!s_.streaming && (insn >> 24) != 0xE1) return undefined();      // (only LDR / STR of ZA work outside streaming mode)
+  if (!s_.streaming && (insn >> 24) != 0xE1) [[unlikely]] return undefined();      // (only LDR / STR of ZA work outside streaming mode)
   const uint32_t top = insn >> 24, size = bits_of(insn, 23, 22), rn = bits_of(insn, 9, 5), zd = insn & 31;
   const uint32_t pg = bits_of(insn, 12, 10), rs = bits_of(insn, 14, 13);
   const bool vertical = (insn >> 15) & 1;
-  if (!s_.za_enabled) return undefined();
+  if (!s_.za_enabled) [[unlikely]] return undefined();
   if (top == 0xC1) return sme2(m, insn);
 
   // slice moves and loads / stores of tile slices
@@ -143,22 +143,22 @@ AArch64Cpu::Step AArch64Cpu::sme(GuestMemory& m, uint32_t insn) {
   }
   if (top == 0xC0 && ((insn >> 23) & 1) && !((insn >> 21) & 1) && !((insn >> 10) & 3) && (bits_of(insn, 19, 18) == 3 || bits_of(insn, 19, 17) == 5) && bits_of(insn, 13, 12) != 3) {      // LUTI2 / LUTI4: expand table indices from a vector through ZT0
     const bool luti2 = bits_of(insn, 19, 18) == 3, single = (insn >> 22) & 1, strided = (insn >> 20) & 1, x2 = !single && ((insn >> 14) & 1), x4 = !single && !x2 && ((insn >> 15) & 1);
-    if (!single && !x2 && !x4) return undefined();
-    if ((single && strided) || (!luti2 && ((insn >> 17) & 1) == 0)) return undefined();
+    if (!single && !x2 && !x4) [[unlikely]] return undefined();
+    if ((single && strided) || (!luti2 && ((insn >> 17) & 1) == 0)) [[unlikely]] return undefined();
     const uint32_t esz = bits_of(insn, 13, 12), nreg = single ? 1 : x2 ? 2 : 4;
-    if (!luti2 && esz == 0 && x4) return undefined();
+    if (!luti2 && esz == 0 && x4) [[unlikely]] return undefined();
     const uint32_t first_bit = single ? 14 : x2 ? 15 : 16;
     const uint32_t width = single ? (luti2 ? (esz == 0 ? 2 : 3) : (esz == 0 ? 1 : 2)) : x2 ? (luti2 ? 3 : 2) : (luti2 ? 2 : 1);
     const uint32_t top_bit = luti2 ? 17 : 16;
-    if (first_bit + width <= top_bit && bits_of(insn, top_bit, first_bit + width) != 0) return undefined();      // (bits above the index are reserved)
+    if (first_bit + width <= top_bit && bits_of(insn, top_bit, first_bit + width) != 0) [[unlikely]] return undefined();      // (bits above the index are reserved)
     const uint32_t imm = bits_of(insn, first_bit + width - 1, first_bit);
     const uint32_t ibits = luti2 ? 2 : 4, elements = element_count(esz), rn = bits_of(insn, 9, 5);
     uint32_t zd;
     if (single) zd = insn & 31;
     else if (!strided) zd = x2 ? (bits_of(insn, 4, 1) << 1) : (bits_of(insn, 4, 2) << 2);
     else zd = (((insn >> 4) & 1) << 4) | (x2 ? bits_of(insn, 2, 0) : bits_of(insn, 1, 0));
-    if (!single && !strided && ((x2 && (insn & 1)) || (x4 && (insn & 3)))) return undefined();
-    if (strided && ((x2 && ((insn >> 3) & 1)) || (x4 && ((insn >> 2) & 1)))) return undefined();
+    if (!single && !strided && ((x2 && (insn & 1)) || (x4 && (insn & 3)))) [[unlikely]] return undefined();
+    if (strided && ((x2 && ((insn >> 3) & 1)) || (x4 && ((insn >> 2) & 1)))) [[unlikely]] return undefined();
     const uint32_t stride = strided ? (x2 ? 8 : 4) : 1;
     Vec result[4];
     for (uint32_t r = 0; r < nreg; ++r) {
@@ -181,11 +181,11 @@ AArch64Cpu::Step AArch64Cpu::sme(GuestMemory& m, uint32_t insn) {
       zt = four ? (bits_of(insn, 4, 2) << 2) : (bits_of(insn, 4, 1) << 1);
       field = bits_of(insn, 9 - zeroing, 5);
       if (array) field = bits_of(insn, 7, 5);
-      if ((!four && (insn & 1)) || (four && (insn & 3))) return undefined();
+      if ((!four && (insn & 1)) || (four && (insn & 3))) [[unlikely]] return undefined();
     } else {
       zt = four ? (bits_of(insn, 9, 7) << 2) : (bits_of(insn, 9, 6) << 1);
       field = array ? bits_of(insn, 2, 0) : bits_of(insn, 2, 0);
-      if ((insn & 0x18) || (!four && ((insn >> 5) & 1)) || (four && ((insn >> 5) & 3))) return undefined();
+      if ((insn & 0x18) || (!four && ((insn >> 5) & 1)) || (four && ((insn >> 5) & 3))) [[unlikely]] return undefined();
     }
     if (array) {      // ZA.D[Wv, #off, VGx2 / VGx4]
       const uint32_t stride = 16 / nreg, first = (rv + field) % stride;      // (the vectors of a group are spread over the array, stride apart)
@@ -198,7 +198,7 @@ AArch64Cpu::Step AArch64Cpu::sme(GuestMemory& m, uint32_t insn) {
     const uint32_t esz = size;
     const uint32_t offsets = slice_count(esz) / nreg ? slice_count(esz) / nreg : 1;
     const uint32_t tile = field / offsets, off = (field % offsets) * nreg;
-    if (tile >= tile_count(esz)) return undefined();
+    if (tile >= tile_count(esz)) [[unlikely]] return undefined();
     for (uint32_t r = 0; r < nreg; ++r) {
       const uint32_t k = (rv - rv % nreg + off + r) % slice_count(esz);
       if (to_vector) {
@@ -210,7 +210,7 @@ AArch64Cpu::Step AArch64Cpu::sme(GuestMemory& m, uint32_t insn) {
     }
     return Step::Ok;
   }
-  if (top == 0xC0) {
+  if (top == 0xC0) [[unlikely]] {
     if ((insn & 0xFFFFFF00u) == 0xC0080000u) {      // ZERO {tiles}: a mask of the 64-bit tiles
       for (uint32_t t = 0; t < 8; ++t)
         if ((insn >> t) & 1) { s_.za[t] = Vec{}; s_.za[t + 8] = Vec{}; }
@@ -227,14 +227,14 @@ AArch64Cpu::Step AArch64Cpu::sme(GuestMemory& m, uint32_t insn) {
       if (esz == 4 && (insn & 0x10) && !to_vector) {}      // (bit 4 is reserved for the vector-to-tile form too)
       const uint32_t k = (static_cast<uint32_t>(reg(12 + rs, false)) + imm) % slice_count(esz);
       if (movaz) {
-        if (bits_of(insn, 12, 10) != 0) return undefined();
+        if (bits_of(insn, 12, 10) != 0) [[unlikely]] return undefined();
         s_.v[zd] = slice_get(esz, tile, vertical, k);
         if (esz == 4) s_.za[tile] = Vec{};
         else for (uint32_t i = 0; i < slice_count(esz); ++i) slice_set_element(esz, tile, vertical, k, i, 0);
         return Step::Ok;
       }
       if (to_vector) {
-        if ((insn >> 9) & 1) return undefined();
+        if ((insn >> 9) & 1) [[unlikely]] return undefined();
         const Vec slice = slice_get(esz, tile, vertical, k);
         const uint16_t gp = s_.p[pg];
         if (esz == 4) { if (active(gp, 0, 4)) s_.v[zd] = slice; return Step::Ok; }
@@ -252,7 +252,7 @@ AArch64Cpu::Step AArch64Cpu::sme(GuestMemory& m, uint32_t insn) {
     if ((bits_of(insn, 23, 17) == 0x48 || bits_of(insn, 23, 17) == 0x68) && !((insn >> 3) & (size == 3 ? 0 : 0))) {      // ADDHA / ADDVA
       const bool wide = size == 3, vert = (insn >> 16) & 1;
       const uint32_t esz = wide ? 3 : 2, tile = insn & (wide ? 7 : 3), n = slice_count(esz);
-      if (!wide && (insn & 4)) return undefined();
+      if (!wide && (insn & 4)) [[unlikely]] return undefined();
       const uint16_t pn = s_.p[bits_of(insn, 12, 10)], pm = s_.p[bits_of(insn, 15, 13)];
       const Vec src = s_.v[rn];
       for (uint32_t i = 0; i < n; ++i)
@@ -270,20 +270,20 @@ AArch64Cpu::Step AArch64Cpu::sme(GuestMemory& m, uint32_t insn) {
     const bool store = (insn >> 21) & 1;
     const uint32_t rm = bits_of(insn, 20, 16);
     if (top == 0xE1 && size == 0) {      // LDR / STR ZA[Wv, #imm], [Xn, #imm, MUL VL]
-      if (bits_of(insn, 15, 15) != 0 || bits_of(insn, 12, 10) != 0 || bits_of(insn, 20, 16) != 0 || (insn & 0x10)) return undefined();
+      if (bits_of(insn, 15, 15) != 0 || bits_of(insn, 12, 10) != 0 || bits_of(insn, 20, 16) != 0 || (insn & 0x10)) [[unlikely]] return undefined();
       const uint32_t imm = insn & 15, row = (static_cast<uint32_t>(reg(12 + rs, false)) + imm) % 16;
       const uint64_t address = reg_sp(rn, true) + static_cast<uint64_t>(imm) * kVectorBytes;
       if (store) return store_vec(m, address, kVectorBytes, s_.za[row]) ? Step::Ok : Step::Fault;
       Vec v;
-      if (!load_vec(m, address, kVectorBytes, &v)) return Step::Fault;
+      if (!load_vec(m, address, kVectorBytes, &v)) [[unlikely]] return Step::Fault;
       s_.za[row] = v;
       return Step::Ok;
     }
     const uint32_t esz = top == 0xE1 ? (size == 3 ? 4 : 99) : size;
-    if (esz == 99) return undefined();
+    if (esz == 99) [[unlikely]] return undefined();
     const uint32_t index_bits = esz == 4 ? 0 : 4 - esz;
     const uint32_t fields = bits_of(insn, 3, 0), tile = fields >> index_bits, imm = fields & ((1u << index_bits) - 1);
-    if (insn & 0x10) return undefined();
+    if (insn & 0x10) [[unlikely]] return undefined();
     const uint32_t k = (static_cast<uint32_t>(reg(12 + rs, false)) + imm) % slice_count(esz);
     const uint64_t address = reg_sp(rn, true) + (reg(rm, true) << esz);
     const uint16_t gp = s_.p[pg];
@@ -291,7 +291,7 @@ AArch64Cpu::Step AArch64Cpu::sme(GuestMemory& m, uint32_t insn) {
     if (esz == 4) {
       if (store) return active(gp, 0, 4) ? (store_vec(m, address, 16, s_.za[tile]) ? Step::Ok : Step::Fault) : Step::Ok;
       Vec v;
-      if (active(gp, 0, 4) && !load_vec(m, address, 16, &v)) return Step::Fault;
+      if (active(gp, 0, 4) && !load_vec(m, address, 16, &v)) [[unlikely]] return Step::Fault;
       s_.za[tile] = v;
       return Step::Ok;
     }
@@ -299,10 +299,10 @@ AArch64Cpu::Step AArch64Cpu::sme(GuestMemory& m, uint32_t insn) {
     for (uint32_t i = 0; i < slice_count(esz); ++i) {
       const bool on = active(gp, i, esz);
       if (store) {
-        if (on && !this->store(m, address + static_cast<uint64_t>(i) * bytes, bytes, get(slice, esz, i))) return Step::Fault;
+        if (on && !this->store(m, address + static_cast<uint64_t>(i) * bytes, bytes, get(slice, esz, i))) [[unlikely]] return Step::Fault;
       } else {
         uint64_t v = 0;
-        if (on && !this->load(m, address + static_cast<uint64_t>(i) * bytes, bytes, &v)) return Step::Fault;
+        if (on && !this->load(m, address + static_cast<uint64_t>(i) * bytes, bytes, &v)) [[unlikely]] return Step::Fault;
         put(&slice, esz, i, v);
       }
     }
@@ -426,9 +426,9 @@ AArch64Cpu::Step AArch64Cpu::sme(GuestMemory& m, uint32_t insn) {
     if ((top == 0xA0 || top == 0xA1) && bits_of(insn, 23, 22) >= 2 && !((insn >> 20) & 1) == false) {}
     if (top == 0xA0 || top == 0xA1) {      // SMOPA .. USMOPS: signed / unsigned integer outer products accumulating into 32-bit (bytes, or halfwords when bit 3 is set) or 64-bit (halfwords) tiles
       const bool wide = size == 3, n_unsigned = top == 0xA1, m_unsigned = (b3 && !wide) ? n_unsigned : ((insn >> 21) & 1);      // (the two-way halfword form has one signedness for both)
-      if (size < 2) return undefined();
+      if (size < 2) [[unlikely]] return undefined();
       const uint32_t group = wide ? 4 : (b3 ? 2 : 4), src_esz = (wide || b3) ? 1 : 0;
-      if (wide && b3) return undefined();
+      if (wide && b3) [[unlikely]] return undefined();
       const uint32_t esz = wide ? 3 : 2, n = slice_count(esz), tile = insn & (wide ? 7 : 3), sw = element_bits(src_esz);
       for (uint32_t i = 0; i < n; ++i)
         for (uint32_t j = 0; j < n; ++j) {

@@ -80,7 +80,7 @@ uint32_t give(Session& s, Call& call, SharedPointer<KeyedMutexState> state, uint
   uint32_t id = 0;
   if (global) {
     id = add_global_keyed_mutex(s.pid(), state);
-    if (!id) {
+    if (!id) [[unlikely]] {
       for (uint64_t i = 0; i < ps.keyed_mutexes.count(); ++i)
         if (ps.keyed_mutexes[i].handle == handle) { ps.keyed_mutexes.remove_at(i); break; }
       return status::kNoMemory;
@@ -100,9 +100,9 @@ uint32_t give(Session& s, Call& call, SharedPointer<KeyedMutexState> state, uint
 // D3DKMT_CREATEKEYEDMUTEX { InitialValue @0; hSharedHandle @8 (out); hKeyedMutex @12 (out) }
 uint32_t create_keyed_mutex(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, 16)) return load_failure(arg);
+  if (!b.load(call, arg, 16)) [[unlikely]] return load_failure(arg);
   SharedPointer<KeyedMutexState> state = make_state(s, call, b.u64(0));
-  if (!state) return status::kNoMemory;
+  if (!state) [[unlikely]] return status::kNoMemory;
   Locked g(s);
   return give(s, call, util::move(state), arg, 12, true, 8);
 }
@@ -111,13 +111,13 @@ uint32_t create_keyed_mutex(Session& s, Call& call, uint64_t arg) {
 // (bit 0 NtSecuritySharing: shared with its resource's NT handle, no global share handle) }
 uint32_t create_keyed_mutex2(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, 32)) return load_failure(arg);
+  if (!b.load(call, arg, 32)) [[unlikely]] return load_failure(arg);
   const uint64_t data = b.u64(16);
   const uint32_t size = b.u32(24), flags = b.u32(28);
   if (flags & ~uint32_t{1}) return kStatusInvalidParameter;
   if (size > kMaxPrivateData || (size && !data)) return kStatusInvalidParameter;
   SharedPointer<KeyedMutexState> state = make_state(s, call, b.u64(0));
-  if (!state) return status::kNoMemory;
+  if (!state) [[unlikely]] return status::kNoMemory;
   if (!read_blob(call, data, size, &state->runtime_data)) return kStatusAccessViolation;
   state->nt_shareable = (flags & 1) != 0;
   Locked g(s);
@@ -128,7 +128,7 @@ uint32_t create_keyed_mutex2(Session& s, Call& call, uint64_t arg) {
 // D3DKMT_DESTROYKEYEDMUTEX { hKeyedMutex @0 }. A holder that destroys its handle abandons the mutex.
 uint32_t destroy_keyed_mutex(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, 4)) return load_failure(arg);
+  if (!b.load(call, arg, 4)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle handle = b.u32(0);
   SharedPointer<KeyedMutexState> gone;
   uint32_t global = 0;
@@ -143,7 +143,7 @@ uint32_t destroy_keyed_mutex(Session& s, Call& call, uint64_t arg) {
         break;
       }
   }
-  if (!gone) return status::kInvalidHandle;
+  if (!gone) [[unlikely]] return status::kInvalidHandle;
   abandon_if_held(*gone, s.pid(), handle);
   if (global) remove_global_keyed_mutex(global);
   return status::kSuccess;
@@ -160,11 +160,11 @@ uint32_t give_runtime_data(Call& call, const KeyedMutexState& m, uint64_t data, 
 // D3DKMT_OPENKEYEDMUTEX { hSharedHandle @0; hKeyedMutex @4 (out) } and D3DKMT_OPENKEYEDMUTEX2 { ... pPrivateRuntimeData @8; PrivateRuntimeDataSize @16 }
 uint32_t open_global(Session& s, Call& call, uint64_t arg, bool two) {
   UserBlock b;
-  if (!b.load(call, arg, two ? 24 : 8)) return load_failure(arg);
+  if (!b.load(call, arg, two ? 24 : 8)) [[unlikely]] return load_failure(arg);
   const uint32_t id = b.u32(0);
   if (id == 0) return kStatusInvalidParameter;
   SharedPointer<KeyedMutexState> state = find_global_keyed_mutex(id);
-  if (!state) return status::kInvalidHandle;
+  if (!state) [[unlikely]] return status::kInvalidHandle;
   if (two) {
     if (const uint32_t st = give_runtime_data(call, *state, b.u64(8), b.u32(16))) return st;
     if (!put32(call, arg, 16, static_cast<uint32_t>(state->runtime_data.size()))) return kStatusAccessViolation;
@@ -192,7 +192,7 @@ uint32_t timeout_of(Call& call, uint64_t pointer, uint64_t* out_ns) {
 // D3DKMT_ACQUIREKEYEDMUTEX { hKeyedMutex @0; Key @8; pTimeout @16; FenceValue @24 (out) } and ...2 { ... pPrivateRuntimeData @32; PrivateRuntimeDataSize @40 }
 uint32_t acquire(Session& s, Call& call, uint64_t arg, bool two) {
   UserBlock b;
-  if (!b.load(call, arg, two ? 48 : 32)) return load_failure(arg);
+  if (!b.load(call, arg, two ? 48 : 32)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle handle = b.u32(0);
   const uint64_t key = b.u64(8);
   const uint64_t data = two ? b.u64(32) : 0;
@@ -204,7 +204,7 @@ uint32_t acquire(Session& s, Call& call, uint64_t arg, bool two) {
     Locked g(s);
     m = keyed_mutex_of(s.state(), handle);
   }
-  if (!m) return status::kInvalidHandle;
+  if (!m) [[unlikely]] return status::kInvalidHandle;
   Process& p = call.process();
   const uint64_t started = p.host().monotonic_ns();
   uint64_t nap = 20000;      // 20 us, doubling up to 1 ms
@@ -263,7 +263,7 @@ uint32_t acquire_keyed_mutex2(Session& s, Call& call, uint64_t arg) { return acq
 // D3DKMT_RELEASEKEYEDMUTEX { hKeyedMutex @0; Key @8; FenceValue @16 } and ...2 { ... pPrivateRuntimeData @24; PrivateRuntimeDataSize @32 }. Only its holder releases it.
 uint32_t release(Session& s, Call& call, uint64_t arg, bool two) {
   UserBlock b;
-  if (!b.load(call, arg, two ? 40 : 24)) return load_failure(arg);
+  if (!b.load(call, arg, two ? 40 : 24)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle handle = b.u32(0);
   const uint64_t key = b.u64(8), fence = b.u64(16);
   const uint64_t data = two ? b.u64(24) : 0;
@@ -276,12 +276,12 @@ uint32_t release(Session& s, Call& call, uint64_t arg, bool two) {
     Locked g(s);
     m = keyed_mutex_of(s.state(), handle);
   }
-  if (!m) return status::kInvalidHandle;
+  if (!m) [[unlikely]] return status::kInvalidHandle;
   kernel::ScopedMutex g(m->lock);
   if (!m->held || m->owner_pid != s.pid() || m->owner_handle != handle) return kStatusInvalidDeviceState;
   if (two) {
     m->release_data.clear();
-    if (!m->release_data.append(given.view())) return status::kNoMemory;
+    if (!m->release_data.append(given.view())) [[unlikely]] return status::kNoMemory;
   }
   m->key = key;
   m->fence_value = fence;

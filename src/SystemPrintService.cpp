@@ -61,8 +61,8 @@ bool SystemPrintService::printer(uint32_t index, PrinterListing* out) {
 }
 
 bool SystemPrintService::settings_for(const PrinterInfo& info, const PrintOptions& options, const char* job_name, JobSettings* out, String* error) {
-  if (!info.supports(PrinterLanguage::Pcl)) return fail(error, "This printer does not understand PCL.");
-  if (info.paper_sizes && !info.supports(options.paper)) return fail(error, "This printer does not have that paper size.");
+  if (!info.supports(PrinterLanguage::Pcl)) [[unlikely]] return fail(error, "This printer does not understand PCL.");
+  if (info.paper_sizes && !info.supports(options.paper)) [[unlikely]] return fail(error, "This printer does not have that paper size.");
   *out = JobSettings();
   out->name = job_name;
   out->language = PrinterLanguage::Pcl;
@@ -75,38 +75,38 @@ bool SystemPrintService::settings_for(const PrinterInfo& info, const PrintOption
 }
 
 bool SystemPrintService::deliver(const SharedPointer<IPrinter>& printer, PrintJob& job, const char* job_name, String* error) {
-  if (!job.finish() || job.failed()) return fail(error, "The job could not be built.");
-  if (!printer->present()) return fail(error, "The printer is not connected.");
-  if (!printer->submit(job.bytes(), job_name)) return fail(error, "The printer's queue is full.");
+  if (!job.finish() || job.failed()) [[unlikely]] return fail(error, "The job could not be built.");
+  if (!printer->present()) [[unlikely]] return fail(error, "The printer is not connected.");
+  if (!printer->submit(job.bytes(), job_name)) [[unlikely]] return fail(error, "The printer's queue is full.");
   return true;
 }
 
 bool SystemPrintService::print_text(uint32_t index, StringView text, StringView job_name, const PrintOptions& options, String* error) {
   SharedPointer<IPrinter> printer = printers_.share(index);
-  if (!printer) return fail(error, "There is no such printer.");
+  if (!printer) [[unlikely]] return fail(error, "There is no such printer.");
   char name[64];
   copy_name(job_name, name);
   JobSettings settings;
   if (!settings_for(printer->info(), options, name, &settings, error)) return false;
   PrintJob job(allocator_, printer->info(), settings);
-  if (!job.begin()) return fail(error, "This printer cannot print with those settings.");
-  if (!job.add_text(text, options.first_page, options.last_page)) return fail(error, "The text could not be turned into a job.");
-  if (job.pages() == 0) return fail(error, "There are no pages in that range.");
+  if (!job.begin()) [[unlikely]] return fail(error, "This printer cannot print with those settings.");
+  if (!job.add_text(text, options.first_page, options.last_page)) [[unlikely]] return fail(error, "The text could not be turned into a job.");
+  if (job.pages() == 0) [[unlikely]] return fail(error, "There are no pages in that range.");
   return deliver(printer, job, name, error);
 }
 
 bool SystemPrintService::print_picture(uint32_t index, const graphics::Surface& picture, StringView job_name, const PrintOptions& options, String* error) {
   SharedPointer<IPrinter> printer = printers_.share(index);
-  if (!printer) return fail(error, "There is no such printer.");
+  if (!printer) [[unlikely]] return fail(error, "There is no such printer.");
   char name[64];
   copy_name(job_name, name);
   JobSettings settings;
   if (!settings_for(printer->info(), options, name, &settings, error)) return false;
   PrintJob job(allocator_, printer->info(), settings);
-  if (!job.begin()) return fail(error, "This printer cannot print with those settings.");
+  if (!job.begin()) [[unlikely]] return fail(error, "This printer cannot print with those settings.");
   PageBitmap page(allocator_);
-  if (!page.create(job.page_width(), job.page_height())) return fail(error, "There is not enough memory for the page.");
-  if (!render_surface(picture, &page, options.fit, options.halftone, allocator_)) return fail(error, "The picture could not be turned into dots.");
-  if (!job.add_page(page)) return fail(error, "The page could not be turned into a job.");
+  if (!page.create(job.page_width(), job.page_height())) [[unlikely]] return fail(error, "There is not enough memory for the page.");
+  if (!render_surface(picture, &page, options.fit, options.halftone, allocator_)) [[unlikely]] return fail(error, "The picture could not be turned into dots.");
+  if (!job.add_page(page)) [[unlikely]] return fail(error, "The page could not be turned into a job.");
   return deliver(printer, job, name, error);
 }

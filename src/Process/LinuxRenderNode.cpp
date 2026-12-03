@@ -74,7 +74,7 @@ bool append_hex(Text& out, uint64_t value, uint32_t digits, bool upper) {
   } while (value != 0 && n < sizeof(chars));
   while (n < digits && n < sizeof(chars)) chars[n++] = '0';
   while (n > 0)
-    if (!out.push_back(chars[--n])) return false;
+    if (!out.push_back(chars[--n])) [[unlikely]] return false;
   return true;
 }
 
@@ -179,8 +179,8 @@ bool path_of(N id, const RenderNodePci* p, String* out) {
   for (uint32_t i = 0; i < n; ++i) {
     Name name;
     if (!name_of(rows[i], p, &name)) return false;
-    if (i != 0 && !out->push_back('/')) return false;
-    if (!out->append(name.view())) return false;
+    if (i != 0 && !out->push_back('/')) [[unlikely]] return false;
+    if (!out->append(name.view())) [[unlikely]] return false;
   }
   return true;
 }
@@ -233,7 +233,7 @@ int64_t lookup(StringView path, bool follow_last, N* out) {
       if (++hops > 40) return -kEloop;
       at = row(at).target;
     }
-    if (row(at).type != Type::Directory) return -kEnotdir;
+    if (row(at).type != Type::Directory) [[unlikely]] return -kEnotdir;
     N child;
     if (!child_named(at, component, p, &child)) return -kEnoent;
     at = child;
@@ -316,7 +316,7 @@ class TreeDirectory final : public filesystem::IDirectory {
       Name name;
       if (!name_of(r.id, pci(), &name)) continue;
       *entry = DirectoryEntry();
-      if (!entry->name.assign(name.view())) return Status::OutOfMemory;
+      if (!entry->name.assign(name.view())) [[unlikely]] return Status::OutOfMemory;
       entry->type = r.type == Type::Directory ? NodeType::Directory : NodeType::File;
       entry->is_symlink = r.type == Type::Link;
       if (r.type == Type::Device) entry->special = filesystem::SpecialNode::CharDevice;
@@ -344,7 +344,7 @@ class VirtualFile : public filesystem::IFile {
   uint64_t size() const override { return size_; }
   Status read(uint64_t offset, ByteView buffer, uint64_t* transferred) override {
     *transferred = 0;
-    if (kind_ != Kind::Attribute) return Status::InvalidArgument;   // (a dma-buf and a sync_file have no read: EINVAL)
+    if (kind_ != Kind::Attribute) [[unlikely]] return Status::InvalidArgument;   // (a dma-buf and a sync_file have no read: EINVAL)
     const ConstByteView all = contents_.view();
     if (offset >= all.size()) return Status::Ok;
     const uint64_t n = all.size() - offset < buffer.size() ? all.size() - offset : buffer.size();
@@ -470,13 +470,13 @@ int64_t install_file(Process& p, UniquePointer<File> file, StringView path, bool
   ProcessFiles& files = p.files();
   allocators::IAllocator& allocator = object_allocator(files);
   SharedPointer<OpenObject> object = SharedPointer<OpenObject>::make(allocator, allocator);
-  if (!object || !file || !object->path.assign(path)) return -kEnomem;
+  if (!object || !file || !object->path.assign(path)) [[unlikely]] return -kEnomem;
   object->virtual_file = file.get();
   object->file = util::move(file);
   object->readable = readable;
   object->writable = writable;
   const int64_t fd = files.install(DescriptorKind::File, object, 0);
-  if (fd < 0) return -kEmfile;
+  if (fd < 0) [[unlikely]] return -kEmfile;
   files.set_close_on_exec(uint64_t(fd), cloexec);
   return fd;
 }
@@ -484,7 +484,7 @@ int64_t install_file(Process& p, UniquePointer<File> file, StringView path, bool
 int64_t install_fences(Process& p, IVirtGpuHost& host, const FenceRef* fences, uint32_t count, StringView name, bool cloexec) {
   allocators::IAllocator& allocator = object_allocator(p.files());
   UniquePointer<FenceFile> file = UniquePointer<FenceFile>::make(allocator, allocator, host);
-  if (!file) return -kEnomem;
+  if (!file) [[unlikely]] return -kEnomem;
   for (uint32_t i = 0; i < count && i < FenceFile::kMaxFences; ++i) file->fences[file->count++] = fences[i];
   for (uint64_t i = 0; i < name.size() && i + 1 < sizeof(file->name); ++i) file->name[i] = name[i];
   return install_file(p, util::move(file), StringView("anon_inode:sync_file"), true, false, cloexec);
@@ -578,13 +578,13 @@ constexpr uint32_t kSyncIocSetDeadline = 0x40103E05u;  // _IOW('>', 5, struct sy
 
 uint64_t sync_merge(Process& p, FenceFile& self, uint64_t argument) {
   uint8_t data[48];
-  if (!p.read_user(argument, ByteView(data, sizeof(data)))) return error(kEfault);
+  if (!p.read_user(argument, ByteView(data, sizeof(data)))) [[unlikely]] return error(kEfault);
   ByteReader reader{ConstByteView(data, sizeof(data))};
   reader.skip(32);
   const int32_t fd2 = int32_t(reader.le32());
   reader.skip(4);   // (fence: written)
   const uint32_t flags = reader.le32(), pad = reader.le32();
-  if (flags || pad) return error(kEinval);
+  if (flags || pad) [[unlikely]] return error(kEinval);
   SharedPointer<OpenObject> other = fd2 < 0 ? SharedPointer<OpenObject>() : p.files().shared_object(uint64_t(fd2));
   FenceFile* second = fence_file(other);
   if (!second) return error(kEnoent);
@@ -595,7 +595,7 @@ uint64_t sync_merge(Process& p, FenceFile& self, uint64_t argument) {
     FenceRef pending[FenceFile::kMaxFences];
     const uint32_t n = pending_fences(*f, pending);
     for (uint32_t i = 0; i < n; ++i)
-      if (!fold(merged, &count, pending[i])) return error(kEnomem);
+      if (!fold(merged, &count, pending[i])) [[unlikely]] return error(kEnomem);
   }
   if (count == 0) merged[count++] = FenceRef{};   // (everything has signaled: the stub)
   char name[32] = {};      // (the name, cut at its terminator or at 31 characters)
@@ -603,9 +603,9 @@ uint64_t sync_merge(Process& p, FenceFile& self, uint64_t argument) {
   uint32_t name_length = 0;
   while (name[name_length]) ++name_length;
   const int64_t fd = install_fences(p, self.host(), merged, count, StringView(name, name_length), true);
-  if (fd < 0) return error(-fd);
+  if (fd < 0) [[unlikely]] return error(-fd);
   put_le32(data + 36, uint32_t(int32_t(fd)));
-  if (!p.write_user(argument, ConstByteView(data, sizeof(data)))) {
+  if (!p.write_user(argument, ConstByteView(data, sizeof(data)))) [[unlikely]] {
     p.files().close(uint64_t(fd));
     return error(kEfault);
   }
@@ -614,18 +614,18 @@ uint64_t sync_merge(Process& p, FenceFile& self, uint64_t argument) {
 
 uint64_t sync_file_info(Process& p, FenceFile& self, uint64_t argument) {
   uint8_t info[56];
-  if (!p.read_user(argument, ByteView(info, sizeof(info)))) return error(kEfault);
+  if (!p.read_user(argument, ByteView(info, sizeof(info)))) [[unlikely]] return error(kEfault);
   ByteReader reader{ConstByteView(info, sizeof(info))};
   reader.skip(36);   // name, status
   const uint32_t flags = reader.le32(), asked = reader.le32(), pad = reader.le32();
   const uint64_t array = reader.le64();
-  if (flags || pad) return error(kEinval);
+  if (flags || pad) [[unlikely]] return error(kEinval);
   const bool all = self.look(p.host().monotonic_ns());
   kernel::ScopedMutex hold(self.lock);
   const uint32_t n = self.count;
   int32_t status = all ? 1 : 0;
   if (asked != 0) {
-    if (asked < n) return error(kEinval);
+    if (asked < n) [[unlikely]] return error(kEinval);
     // struct sync_fence_info: obj_name[32], driver_name[32], status, flags, timestamp_ns
     uint8_t entries[FenceFile::kMaxFences * 80] = {};
     status = 1;
@@ -640,7 +640,7 @@ uint64_t sync_file_info(Process& p, FenceFile& self, uint64_t argument) {
       put_le64(e + 72, done ? self.signaled_at[i] : 0);
       if (!done) status = 0;
     }
-    if (!p.write_user(array, ConstByteView(entries, uint64_t{n} * 80))) return error(kEfault);
+    if (!p.write_user(array, ConstByteView(entries, uint64_t{n} * 80))) [[unlikely]] return error(kEfault);
   }
   // The name: the one MERGE gave, else "<driver>-<timeline><context>-<seqno>" of its (first) fence.
   FixedString<64> name;
@@ -666,10 +666,10 @@ uint64_t sync_ioctl(Process& p, FenceFile& self, uint32_t request, uint64_t argu
     case kSyncIocFileInfo: return sync_file_info(p, self, argument);
     case kSyncIocSetDeadline: {
       uint8_t raw[16];
-      if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) return error(kEfault);
+      if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
       ByteReader reader{ConstByteView(raw, sizeof(raw))};
       reader.skip(8);
-      if (reader.le64() != 0) return error(kEinval);
+      if (reader.le64() != 0) [[unlikely]] return error(kEinval);
       return 0;   // (a hint; virtio-gpu's fences take no deadline)
     }
     default: return error(kEnotty);
@@ -689,9 +689,9 @@ uint64_t dmabuf_ioctl(Process& p, BufferFile& self, uint32_t request, uint64_t a
   switch (request) {
     case kDmaBufIoctlSync: {
       uint64_t flags = 0;
-      if (!p.read_user_u64(argument, &flags)) return error(kEfault);
-      if (flags & ~(kDmaBufSyncRead | kDmaBufSyncWrite | kDmaBufSyncEnd)) return error(kEinval);
-      if ((flags & (kDmaBufSyncRead | kDmaBufSyncWrite)) == 0) return error(kEinval);
+      if (!p.read_user_u64(argument, &flags)) [[unlikely]] return error(kEfault);
+      if (flags & ~(kDmaBufSyncRead | kDmaBufSyncWrite | kDmaBufSyncEnd)) [[unlikely]] return error(kEinval);
+      if ((flags & (kDmaBufSyncRead | kDmaBufSyncWrite)) == 0) [[unlikely]] return error(kEinval);
       return 0;   // (the memory is the same for the CPU and the device: nothing to copy or flush; virtio-gpu's begin/end_cpu_access do nothing either)
     }
     case kDmaBufSetNameA:
@@ -701,9 +701,9 @@ uint64_t dmabuf_ioctl(Process& p, BufferFile& self, uint32_t request, uint64_t a
       uint32_t length = 0;
       for (;; ++length) {
         uint8_t c = 0;
-        if (!p.read_user(argument + length, ByteView(&c, 1))) return error(kEfault);
+        if (!p.read_user(argument + length, ByteView(&c, 1))) [[unlikely]] return error(kEfault);
         if (c == 0) break;
-        if (length + 1 >= sizeof(name)) return error(kEinval);
+        if (length + 1 >= sizeof(name)) [[unlikely]] return error(kEinval);
         name[length] = char(c);
       }
       kernel::ScopedMutex hold(self.lock);
@@ -712,20 +712,20 @@ uint64_t dmabuf_ioctl(Process& p, BufferFile& self, uint32_t request, uint64_t a
     }
     case kDmaBufExportSyncFile: {
       uint8_t raw[8];
-      if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) return error(kEfault);
+      if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
       ByteReader reader{ConstByteView(raw, sizeof(raw))};
       const uint32_t flags = reader.le32();
-      if (flags & ~uint32_t(kDmaBufSyncRead | kDmaBufSyncWrite)) return error(kEinval);
-      if ((flags & (kDmaBufSyncRead | kDmaBufSyncWrite)) == 0) return error(kEinval);
+      if (flags & ~uint32_t(kDmaBufSyncRead | kDmaBufSyncWrite)) [[unlikely]] return error(kEinval);
+      if ((flags & (kDmaBufSyncRead | kDmaBufSyncWrite)) == 0) [[unlikely]] return error(kEinval);
       // The buffer's fences (one: the last work that used it, which is a write as virtio-gpu adds it); the stub if it is idle.
       const BufferRef& b = self.buffer();
       const uint64_t last = b->fence();
       FenceRef fence{};
       if (last && !b->idle()) fence = FenceRef{last, FenceFile::kUnknownRing, 0};
       const int64_t fd = install_fences(p, b->host(), &fence, 1, StringView(), true);
-      if (fd < 0) return error(-fd);
+      if (fd < 0) [[unlikely]] return error(-fd);
       put_le32(raw + 4, uint32_t(int32_t(fd)));
-      if (!p.write_user(argument, ConstByteView(raw, sizeof(raw)))) {
+      if (!p.write_user(argument, ConstByteView(raw, sizeof(raw)))) [[unlikely]] {
         p.files().close(uint64_t(fd));
         return error(kEfault);
       }
@@ -733,15 +733,15 @@ uint64_t dmabuf_ioctl(Process& p, BufferFile& self, uint32_t request, uint64_t a
     }
     case kDmaBufImportSyncFile: {
       uint8_t raw[8];
-      if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) return error(kEfault);
+      if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
       ByteReader reader{ConstByteView(raw, sizeof(raw))};
       const uint32_t flags = reader.le32();
       const int32_t fd = int32_t(reader.le32());
-      if (flags & ~uint32_t(kDmaBufSyncRead | kDmaBufSyncWrite)) return error(kEinval);
-      if ((flags & (kDmaBufSyncRead | kDmaBufSyncWrite)) == 0) return error(kEinval);
+      if (flags & ~uint32_t(kDmaBufSyncRead | kDmaBufSyncWrite)) [[unlikely]] return error(kEinval);
+      if ((flags & (kDmaBufSyncRead | kDmaBufSyncWrite)) == 0) [[unlikely]] return error(kEinval);
       SharedPointer<OpenObject> object = fd < 0 ? SharedPointer<OpenObject>() : p.files().shared_object(uint64_t(fd));
       FenceFile* f = fence_file(object);
-      if (!f || &f->host() != &self.buffer()->host()) return error(kEinval);
+      if (!f || &f->host() != &self.buffer()->host()) [[unlikely]] return error(kEinval);
       // The buffer keeps one fence: the latest of its own and the imported ones stays, and the others are waited for now, so that whoever waits for the
       // buffer afterwards has waited for all of them.
       FenceRef pending[FenceFile::kMaxFences];
@@ -765,7 +765,7 @@ uint64_t dmabuf_ioctl(Process& p, BufferFile& self, uint32_t request, uint64_t a
 
 uint64_t node_read(Process& p, OpenObject& object, uint64_t buffer, uint64_t count) {
   RenderNodeClient& c = *object.render;
-  if (!object.readable) return error(kEbadf);
+  if (!object.readable) [[unlikely]] return error(kEbadf);
   constexpr uint64_t kEventBytes = 8, kChunk = 64 * kEventBytes;
   uint8_t chunk[kChunk];
   const uint64_t room = count < kChunk ? count : kChunk;
@@ -774,7 +774,7 @@ uint64_t node_read(Process& p, OpenObject& object, uint64_t buffer, uint64_t cou
       kernel::ScopedMutex hold(c.read_lock);
       if (room >= kEventBytes && c.session.event_ready()) {
         // (the program's buffer is looked at first: an event taken is not put back, so one that cannot be written must not be taken)
-        if (!p.read_user(buffer, ByteView(chunk, room)) || !p.write_user(buffer, ConstByteView(chunk, room))) return error(kEfault);
+        if (!p.read_user(buffer, ByteView(chunk, room)) || !p.write_user(buffer, ConstByteView(chunk, room))) [[unlikely]] return error(kEfault);
         const uint32_t got = c.session.take_events(ByteView(chunk, room));
         if (got != 0) return p.write_user(buffer, ConstByteView(chunk, got)) ? got : error(kEfault);
       } else if (room < kEventBytes && c.session.event_ready()) {
@@ -791,13 +791,13 @@ uint64_t node_read(Process& p, OpenObject& object, uint64_t buffer, uint64_t cou
 uint64_t place(Process& p, AddressSpace& space, uint64_t address, uint64_t size, uint64_t prot, uint64_t flags, uint8_t* storage, SharedMemory* owner, MemoryCache cache) {
   uint64_t where = 0;
   if (flags & kMapFixed) {
-    if (address % kPage != 0) return error(kEinval);
-    if (!space.unmap(address, size)) return error(kEnomem);
+    if (address % kPage != 0) [[unlikely]] return error(kEinval);
+    if (!space.unmap(address, size)) [[unlikely]] return error(kEnomem);
     where = address;
-  } else if (!space.find_free(size, address ? address : p.mmap_cursor(), &where)) {
+  } else if (!space.find_free(size, address ? address : p.mmap_cursor(), &where)) [[unlikely]] {
     return error(kEnomem);
   }
-  if (!space.map_shared(where, size, uint8_t(prot), storage, owner, cache)) return error(kEnomem);
+  if (!space.map_shared(where, size, uint8_t(prot), storage, owner, cache)) [[unlikely]] return error(kEnomem);
   if (!(flags & kMapFixed) && !address) p.set_mmap_cursor(where + size);
   return where;
 }
@@ -820,7 +820,7 @@ int64_t render_node_link(StringView virtual_path, String* target) {
   N id;
   const int64_t r = lookup(virtual_path, false, &id);
   if (r <= 0) return r;
-  if (row(id).type != Type::Link) return -kEinval;
+  if (row(id).type != Type::Link) [[unlikely]] return -kEinval;
   // The way from the link's folder to its target: up to where the two paths part, then down.
   N from[kMaxDepth], to[kMaxDepth];
   const uint32_t a = chain(row(id).parent, from), b = chain(row(id).target, to);
@@ -829,10 +829,10 @@ int64_t render_node_link(StringView virtual_path, String* target) {
   while (common < a && common + 1 < b && from[common] == to[common]) ++common;
   target->clear();
   for (uint32_t i = common; i < a; ++i)
-    if (!target->append("../")) return -kEnomem;
+    if (!target->append("../")) [[unlikely]] return -kEnomem;
   for (uint32_t i = common; i < b; ++i) {
     Name name;
-    if (!name_of(to[i], pci(), &name) || (i != common && !target->push_back('/')) || !target->append(name.view())) return -kEnomem;
+    if (!name_of(to[i], pci(), &name) || (i != common && !target->push_back('/')) || !target->append(name.view())) [[unlikely]] return -kEnomem;
   }
   return 1;
 }
@@ -851,19 +851,19 @@ int64_t render_node_open(Process& p, StringView virtual_path, uint64_t flags, bo
   if (!files.attached()) return -kEnoent;
   const Row& node = row(id);
   if (node.type == Type::Link) return -kEloop;   // (O_NOFOLLOW on a link)
-  if (must_be_directory && node.type != Type::Directory) return -kEnotdir;
+  if (must_be_directory && node.type != Type::Directory) [[unlikely]] return -kEnotdir;
   const uint64_t access = flags & kOAccMode;
   allocators::IAllocator& allocator = object_allocator(files);
   String canonical(files.allocator());
-  if (!path_of(id, pci(), &canonical)) return -kEnomem;
+  if (!path_of(id, pci(), &canonical)) [[unlikely]] return -kEnomem;
   SharedPointer<OpenObject> object = SharedPointer<OpenObject>::make(allocator, allocator);
-  if (!object || !object->path.assign(canonical.view())) return -kEnomem;
+  if (!object || !object->path.assign(canonical.view())) [[unlikely]] return -kEnomem;
   DescriptorKind kind = DescriptorKind::File;
   switch (node.type) {
     case Type::Directory: {
-      if (access != kORdOnly) return -kEisdir;
+      if (access != kORdOnly) [[unlikely]] return -kEisdir;
       object->directory = UniquePointer<filesystem::IDirectory>::make_as<TreeDirectory>(allocator, id);
-      if (!object->directory) return -kEnomem;
+      if (!object->directory) [[unlikely]] return -kEnomem;
       object->readable = true;
       kind = DescriptorKind::Directory;
       break;
@@ -872,19 +872,19 @@ int64_t render_node_open(Process& p, StringView virtual_path, uint64_t flags, bo
     case Type::Config: {
       // (the attributes are read-only here: an attribute a driver can be told something through, uevent, takes nothing either: EACCES, as Linux
       // answers an open for writing of an attribute without a store method)
-      if (access != kORdOnly) return -kEacces;
+      if (access != kORdOnly) [[unlikely]] return -kEacces;
       const RenderNodePci* info = pci();
       if (!info) return -kEnoent;
       UniquePointer<AttributeFile> file = UniquePointer<AttributeFile>::make(allocator, allocator);
-      if (!file) return -kEnomem;
+      if (!file) [[unlikely]] return -kEnomem;
       if (node.type == Type::Config) {
         // An unprivileged reader sees the first 64 bytes (the standard header), as pci_read_config gives them; the system's own user all 256.
         const uint64_t visible = p.linux_state().effective_user == 0 ? sizeof(info->config) : 64;
-        if (!file->contents().append(ConstByteView(info->config, visible))) return -kEnomem;
+        if (!file->contents().append(ConstByteView(info->config, visible))) [[unlikely]] return -kEnomem;
         file->set_size(sizeof(info->config));
       } else {
         String text(files.allocator());
-        if (!attribute_text(id, *info, &text) || !file->contents().append(text.view().bytes())) return -kEnomem;
+        if (!attribute_text(id, *info, &text) || !file->contents().append(text.view().bytes())) [[unlikely]] return -kEnomem;
         file->set_size(kPage);
       }
       object->virtual_file = file.get();
@@ -896,7 +896,7 @@ int64_t render_node_open(Process& p, StringView virtual_path, uint64_t flags, bo
       IVirtGpuHost* device = host();
       if (!device) return -kEnoent;
       object->render = UniquePointer<RenderNodeClient>::make(allocator, *device, allocator);
-      if (!object->render) return -kEnomem;
+      if (!object->render) [[unlikely]] return -kEnomem;
       object->render->non_blocking = (flags & kONonBlock) != 0;
       object->readable = access != kOWrite;
       object->writable = access != kORdOnly;
@@ -906,7 +906,7 @@ int64_t render_node_open(Process& p, StringView virtual_path, uint64_t flags, bo
     case Type::Link: return -kEloop;
   }
   const int64_t fd = files.install(kind, object, 0);
-  if (fd < 0) return -kEmfile;
+  if (fd < 0) [[unlikely]] return -kEmfile;
   files.set_close_on_exec(uint64_t(fd), cloexec);
   return fd;
 }

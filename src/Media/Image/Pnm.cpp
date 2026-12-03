@@ -106,7 +106,7 @@ bool decode_pnm(ConstByteView data, Image* out) {
   if (!ascii) {
     if (kind != '7') ++r.at;  // exactly one whitespace byte follows the header
     const uint64_t row = bits ? (uint64_t{width} + 7) / 8 : uint64_t{width} * depth * bytes_per_sample;
-    if (r.at + row * height > data.size()) {
+    if (r.at + row * height > data.size()) [[unlikely]] {
       out->clear();
       return false;
     }

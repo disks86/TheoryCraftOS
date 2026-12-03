@@ -120,7 +120,7 @@ bool stun_begin(ByteBuffer* out, uint16_t type, const uint8_t transaction[12]) {
 }
 
 bool stun_attribute(ByteBuffer* out, uint16_t type, ConstByteView value) {
-  if (value.size() > 0xFFFF || !put_be16(out, type) || !put_be16(out, static_cast<uint32_t>(value.size())) || !out->append(value)) return false;
+  if (value.size() > 0xFFFF || !put_be16(out, type) || !put_be16(out, static_cast<uint32_t>(value.size())) || !out->append(value)) [[unlikely]] return false;
   return out->put_zeros(padded(value.size()) - value.size());
 }
 
@@ -141,7 +141,7 @@ bool stun_error_attribute(ByteBuffer* out, uint16_t code, StringView reason) {
 }
 
 bool stun_finish(ByteBuffer* out, ConstByteView key, bool fingerprint) {
-  if (out->size() < kStunHeader) return false;
+  if (out->size() < kStunHeader) [[unlikely]] return false;
   if (!key.empty()) {
     set_length(out->writable_view(), out->size() - kStunHeader + 24);
     uint8_t mac[20];

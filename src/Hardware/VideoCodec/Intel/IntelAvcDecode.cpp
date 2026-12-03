@@ -84,22 +84,22 @@ bool make_avc_slice(const AvcPicture& picture, const h264::Pps& pps, const H264S
 
 AvcBatchError build_avc_decode_batch(const AvcPictureJob& job, ArrayView<uint32_t> out, uint64_t* dwords) {
   *dwords = 0;
-  if (!job.sets || !job.sps || !job.pps || job.slices.empty() || job.bitstream_address == 0 || job.buffers.current_picture == 0) return AvcBatchError::BadInput;
+  if (!job.sets || !job.sps || !job.pps || job.slices.empty() || job.bitstream_address == 0 || job.buffers.current_picture == 0) [[unlikely]] return AvcBatchError::BadInput;
   const uint64_t au_size = job.access_unit.size();
   for (const H264Slice& s : job.slices) {
-    if (s.nal_offset > au_size || s.nal_size > au_size - s.nal_offset || s.nal_size > UINT32_MAX || s.nal_offset > UINT32_MAX) return AvcBatchError::BadInput;
+    if (s.nal_offset > au_size || s.nal_size > au_size - s.nal_offset || s.nal_size > UINT32_MAX || s.nal_offset > UINT32_MAX) [[unlikely]] return AvcBatchError::BadInput;
   }
   AvcPicture picture;
-  if (!make_avc_picture(*job.sps, *job.pps, job.slices[0].header, &picture)) return AvcBatchError::Unsupported;
+  if (!make_avc_picture(*job.sps, *job.pps, job.slices[0].header, &picture)) [[unlikely]] return AvcBatchError::Unsupported;
   Nv12TiledLayout layout;
-  if (!nv12_tiled_layout(picture.width_in_mbs * 16, picture.height_in_mbs * 16, &layout)) return AvcBatchError::BadInput;
+  if (!nv12_tiled_layout(picture.width_in_mbs * 16, picture.height_in_mbs * 16, &layout)) [[unlikely]] return AvcBatchError::BadInput;
 
   AvcBuffers buffers = job.buffers;
   uint32_t used_frames = 0;
   for (uint32_t i = 0; i < kMaxAvcReferenceFrames; ++i) {
     const AvcFrameStore& f = job.frames[i];
     if (!f.used) continue;
-    if (f.picture == 0 || f.direct_mv == 0) return AvcBatchError::BadInput;  // a reference the engine cannot read would hang it
+    if (f.picture == 0 || f.direct_mv == 0) [[unlikely]] return AvcBatchError::BadInput;  // a reference the engine cannot read would hang it
     ++used_frames;
     buffers.reference_pictures[i] = f.picture;
     buffers.direct_mv_references[i] = f.direct_mv;
@@ -145,21 +145,21 @@ AvcBatchError build_avc_decode_batch(const AvcPictureJob& job, ArrayView<uint32_
     const H264Slice& slice = job.slices[i];
     const H264Slice* next = i + 1 < count ? &job.slices[i + 1] : nullptr;
     AvcSlice s;
-    if (!make_avc_slice(picture, *job.pps, slice, next, &s)) return AvcBatchError::BadInput;
+    if (!make_avc_slice(picture, *job.pps, slice, next, &s)) [[unlikely]] return AvcBatchError::BadInput;
     const h264::SliceHeader& h = slice.header;
     emit_avc_directmode_state(w, buffers);
     if (slice_has_refs(h)) {
-      if (used_frames == 0 || !job.ref_list0) return AvcBatchError::BadInput;
+      if (used_frames == 0 || !job.ref_list0) [[unlikely]] return AvcBatchError::BadInput;
       for (uint32_t list = 0; list < (h.type == h264::kSliceB ? 2u : 1u); ++list) {
         const uint8_t(*lists)[kMaxAvcRefIdx] = list == 0 ? job.ref_list0 : job.ref_list1;
-        if (!lists) return AvcBatchError::BadInput;
+        if (!lists) [[unlikely]] return AvcBatchError::BadInput;
         uint8_t entries[kMaxAvcRefIdx];
         const uint32_t n = list == 0 ? s.num_ref_idx_l0 : s.num_ref_idx_l1;
         for (uint32_t k = 0; k < kMaxAvcRefIdx; ++k) {
           entries[k] = 0xFF;
           if (k >= n) continue;
           const uint8_t idx = lists[i][k];
-          if (idx >= kMaxAvcReferenceFrames || !job.frames[idx].used) return AvcBatchError::BadInput;
+          if (idx >= kMaxAvcReferenceFrames || !job.frames[idx].used) [[unlikely]] return AvcBatchError::BadInput;
           entries[k] = avc_ref_idx_entry(idx, job.frames[idx].long_term);
         }
         emit_avc_ref_idx_state(w, list, entries);

@@ -444,27 +444,27 @@ X86_64Cpu::Step X86_64Cpu::string_instruction(GuestMemory& m, uint8_t opcode) {
     uint64_t a = 0, b = 0;
     switch (opcode & 0xFE) {
       case 0xA4:      // movs
-        if (!load(m, s_.r[6] + segment_base, size, &a) || !store(m, s_.r[7], size, a)) return Step::Fault;
+        if (!load(m, s_.r[6] + segment_base, size, &a) || !store(m, s_.r[7], size, a)) [[unlikely]] return Step::Fault;
         s_.r[6] += delta;
         s_.r[7] += delta;
         break;
       case 0xAA:      // stos
-        if (!store(m, s_.r[7], size, s_.r[0])) return Step::Fault;
+        if (!store(m, s_.r[7], size, s_.r[0])) [[unlikely]] return Step::Fault;
         s_.r[7] += delta;
         break;
       case 0xAC:      // lods
-        if (!load(m, s_.r[6] + segment_base, size, &a)) return Step::Fault;
+        if (!load(m, s_.r[6] + segment_base, size, &a)) [[unlikely]] return Step::Fault;
         set_reg(0, size, a);
         s_.r[6] += delta;
         break;
       case 0xA6:      // cmps
-        if (!load(m, s_.r[6] + segment_base, size, &a) || !load(m, s_.r[7], size, &b)) return Step::Fault;
+        if (!load(m, s_.r[6] + segment_base, size, &a) || !load(m, s_.r[7], size, &b)) [[unlikely]] return Step::Fault;
         alu(7, a, b, size);
         s_.r[6] += delta;
         s_.r[7] += delta;
         break;
       default:      // 0xAE scas
-        if (!load(m, s_.r[7], size, &b)) return Step::Fault;
+        if (!load(m, s_.r[7], size, &b)) [[unlikely]] return Step::Fault;
         alu(7, s_.r[0], b, size);
         s_.r[7] += delta;
         break;
@@ -491,10 +491,10 @@ X86_64Cpu::Step X86_64Cpu::step(GuestMemory& m) {
   d_ = Decoded();
   vex_ = VexState();
   d_.available = static_cast<uint32_t>(m.fetchable(s_.rip, 15));
-  if (d_.available == 0) return fail(14, s_.rip);
+  if (d_.available == 0) [[unlikely]] return fail(14, s_.rip);
   {
     uint8_t* const bytes = d_.bytes;
-    if (!m.fetch(s_.rip, ByteView(bytes, d_.available))) return fail(14, s_.rip);
+    if (!m.fetch(s_.rip, ByteView(bytes, d_.available))) [[unlikely]] return fail(14, s_.rip);
   }
   // prefixes
   uint8_t op = 0;
@@ -515,7 +515,7 @@ X86_64Cpu::Step X86_64Cpu::step(GuestMemory& m) {
   }
   if (op == 0xD5) {      // REX2 (Intel APX): M0 R4 X4 B4 W R3 X3 B3, then an opcode of the one-byte map or (M0) the 0F map
     const uint8_t payload = next_u8();
-    if (d_.truncated) return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available);
+    if (d_.truncated) [[unlikely]] return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available);
     d_.rex2 = true;
     d_.rex_present = true;
     d_.rex_r4 = payload & 0x40;
@@ -527,15 +527,15 @@ X86_64Cpu::Step X86_64Cpu::step(GuestMemory& m) {
     d_.rex_b = payload & 1;
     if (payload & 0x80) return step_0f(m);
     op = next_u8();
-    if (d_.truncated) return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available);
+    if (d_.truncated) [[unlikely]] return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available);
     if (op == 0xA1) {      // jmpabs imm64 (REX2 with no payload bits)
-      if (payload != 0) return fail(6);
+      if (payload != 0) [[unlikely]] return fail(6);
       const uint64_t target = next_imm(8, false);
-      if (d_.truncated) return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available);
+      if (d_.truncated) [[unlikely]] return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available);
       s_.rip = target;
       return Step::Ok;
     }
-    if ((op & 0xF0) == 0x40 || op == 0xC4 || op == 0xC5 || op == 0x62 || op == 0xD5 || op == 0x0F || op == 0x66 || op == 0x67 || op == 0xF2 || op == 0xF3 || op == 0xF0 || op == 0x64 || op == 0x65 || op == 0x2E || op == 0x36 || op == 0x3E || op == 0x26) return fail(6);
+    if ((op & 0xF0) == 0x40 || op == 0xC4 || op == 0xC5 || op == 0x62 || op == 0xD5 || op == 0x0F || op == 0x66 || op == 0x67 || op == 0xF2 || op == 0xF3 || op == 0xF0 || op == 0x64 || op == 0x65 || op == 0x2E || op == 0x36 || op == 0x3E || op == 0x26) [[unlikely]] return fail(6);
   } else if ((op & 0xF0) == 0x40) {
     d_.rex_present = true;
     d_.rex_w = op & 8;
@@ -544,7 +544,7 @@ X86_64Cpu::Step X86_64Cpu::step(GuestMemory& m) {
     d_.rex_b = op & 1;
     op = next_u8();
   }
-  if (d_.truncated) return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available);
+  if (d_.truncated) [[unlikely]] return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available);
   return step_op(m, op);
 }
 
@@ -569,25 +569,25 @@ X86_64Cpu::Step X86_64Cpu::step_op(GuestMemory& m, uint8_t op) {
     uint64_t a = 0, b = 0;
     if (form >= 4) {      // AL/eAX, imm
       b = next_imm(size == 8 ? 4 : size, true);
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       a = get_reg(0, size);
       const uint64_t r = alu(kind, a, b, size);
       if (kind != 7) set_reg(0, size, r);
       advance();
       return Step::Ok;
     }
-    if (!decode_modrm() || !finish_decode()) return bad_decode();
+    if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
     if (form < 2) {      // r/m, reg
-      if (!read_rm(m, size, &a)) return Step::Fault;
+      if (!read_rm(m, size, &a)) [[unlikely]] return Step::Fault;
       b = get_reg(d_.reg, size);
       const uint64_t flags_before = s_.rflags;
       const uint64_t r = alu(kind, a, b, size);
-      if (kind != 7 && !write_rm(m, size, r)) {
+      if (kind != 7 && !write_rm(m, size, r)) [[unlikely]] {
         s_.rflags = flags_before;      // (an instruction that faults changes nothing)
         return Step::Fault;
       }
     } else {             // reg, r/m
-      if (!read_rm(m, size, &b)) return Step::Fault;
+      if (!read_rm(m, size, &b)) [[unlikely]] return Step::Fault;
       a = get_reg(d_.reg, size);
       const uint64_t r = alu(kind, a, b, size);
       if (kind != 7) set_reg(d_.reg, size, r);
@@ -598,41 +598,41 @@ X86_64Cpu::Step X86_64Cpu::step_op(GuestMemory& m, uint8_t op) {
 
   switch (op) {
     case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57: {      // push r64
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       const uint64_t v = s_.r[(op & 7) | d_.ext_b()];
-      if (!push(m, v)) return Step::Fault;
+      if (!push(m, v)) [[unlikely]] return Step::Fault;
       advance();
       return Step::Ok;
     }
     case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F: {      // pop r64
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       uint64_t v = 0;
-      if (!pop(m, &v)) return Step::Fault;
+      if (!pop(m, &v)) [[unlikely]] return Step::Fault;
       s_.r[(op & 7) | d_.ext_b()] = v;
       advance();
       return Step::Ok;
     }
     case 0x63: {      // movsxd
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       uint64_t v = 0;
-      if (!read_rm(m, 4, &v)) return Step::Fault;
+      if (!read_rm(m, 4, &v)) [[unlikely]] return Step::Fault;
       set_reg(d_.reg, osize, osize == 8 ? static_cast<uint64_t>(sign_extend(v, 4)) : v);
       advance();
       return Step::Ok;
     }
     case 0x68: case 0x6A: {      // push imm
       const uint64_t v = op == 0x68 ? next_imm(4, true) : next_imm(1, true);
-      if (!finish_decode()) return bad_decode();
-      if (!push(m, v)) return Step::Fault;
+      if (!finish_decode()) [[unlikely]] return bad_decode();
+      if (!push(m, v)) [[unlikely]] return Step::Fault;
       advance();
       return Step::Ok;
     }
     case 0x69: case 0x6B: {      // imul reg, r/m, imm
-      if (!decode_modrm()) return bad_decode();
+      if (!decode_modrm()) [[unlikely]] return bad_decode();
       const uint64_t imm = op == 0x69 ? next_imm(osize == 2 ? 2 : 4, true) : next_imm(1, true);
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       uint64_t v = 0;
-      if (!read_rm(m, osize, &v)) return Step::Fault;
+      if (!read_rm(m, osize, &v)) [[unlikely]] return Step::Fault;
       uint64_t hi = 0, lo = 0;
       multiply_signed(sign_extend(v, osize), sign_extend(imm, osize), &hi, &lo);
       const int64_t full = static_cast<int64_t>(lo);
@@ -646,22 +646,22 @@ X86_64Cpu::Step X86_64Cpu::step_op(GuestMemory& m, uint8_t op) {
     case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x77:
     case 0x78: case 0x79: case 0x7A: case 0x7B: case 0x7C: case 0x7D: case 0x7E: case 0x7F: {      // jcc rel8
       const uint64_t rel = next_imm(1, true);
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       advance();
       if (condition(op & 15)) s_.rip += rel;
       return Step::Ok;
     }
     case 0x80: case 0x81: case 0x83: {      // group 1: r/m, imm
       const uint32_t size = op == 0x80 ? 1 : osize;
-      if (!decode_modrm()) return bad_decode();
+      if (!decode_modrm()) [[unlikely]] return bad_decode();
       const uint64_t imm = op == 0x81 ? next_imm(size == 2 ? 2 : 4, true) : next_imm(1, true);
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       uint64_t a = 0;
-      if (!read_rm(m, size, &a)) return Step::Fault;
+      if (!read_rm(m, size, &a)) [[unlikely]] return Step::Fault;
       const uint32_t kind = d_.reg & 7;
       const uint64_t flags_before = s_.rflags;
       const uint64_t r = alu(kind, a, imm, size);
-      if (kind != 7 && !write_rm(m, size, r)) {
+      if (kind != 7 && !write_rm(m, size, r)) [[unlikely]] {
         s_.rflags = flags_before;
         return Step::Fault;
       }
@@ -670,54 +670,54 @@ X86_64Cpu::Step X86_64Cpu::step_op(GuestMemory& m, uint8_t op) {
     }
     case 0x84: case 0x85: {      // test
       const uint32_t size = op == 0x84 ? 1 : osize;
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       uint64_t a = 0;
-      if (!read_rm(m, size, &a)) return Step::Fault;
+      if (!read_rm(m, size, &a)) [[unlikely]] return Step::Fault;
       set_logic_flags(a & get_reg(d_.reg, size), size);
       advance();
       return Step::Ok;
     }
     case 0x86: case 0x87: {      // xchg r/m, reg
       const uint32_t size = op == 0x86 ? 1 : osize;
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       uint64_t a = 0;
-      if (!read_rm(m, size, &a)) return Step::Fault;
+      if (!read_rm(m, size, &a)) [[unlikely]] return Step::Fault;
       const uint64_t b = get_reg(d_.reg, size);
-      if (!write_rm(m, size, b)) return Step::Fault;
+      if (!write_rm(m, size, b)) [[unlikely]] return Step::Fault;
       set_reg(d_.reg, size, a);
       advance();
       return Step::Ok;
     }
     case 0x88: case 0x89: {      // mov r/m, reg
       const uint32_t size = op == 0x88 ? 1 : osize;
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
-      if (!write_rm(m, size, get_reg(d_.reg, size))) return Step::Fault;
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
+      if (!write_rm(m, size, get_reg(d_.reg, size))) [[unlikely]] return Step::Fault;
       advance();
       return Step::Ok;
     }
     case 0x8A: case 0x8B: {      // mov reg, r/m
       const uint32_t size = op == 0x8A ? 1 : osize;
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       uint64_t v = 0;
-      if (!read_rm(m, size, &v)) return Step::Fault;
+      if (!read_rm(m, size, &v)) [[unlikely]] return Step::Fault;
       set_reg(d_.reg, size, v);
       advance();
       return Step::Ok;
     }
     case 0x8C: case 0x8E: return segment_move(m, op);      // mov r/m16, Sreg and mov Sreg, r/m16
     case 0x8D: {      // lea
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
-      if (d_.mod == 3) return fail(6);
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
+      if (d_.mod == 3) [[unlikely]] return fail(6);
       set_reg(d_.reg, osize, d_.ea);
       advance();
       return Step::Ok;
     }
     case 0x8F: {      // pop r/m
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       uint64_t v = 0;
       const uint64_t before = s_.r[4];
-      if (!pop(m, &v)) return Step::Fault;
-      if (!write_rm(m, 8, v)) {
+      if (!pop(m, &v)) [[unlikely]] return Step::Fault;
+      if (!write_rm(m, 8, v)) [[unlikely]] {
         s_.r[4] = before;
         return Step::Fault;
       }
@@ -725,7 +725,7 @@ X86_64Cpu::Step X86_64Cpu::step_op(GuestMemory& m, uint8_t op) {
       return Step::Ok;
     }
     case 0x90:      // nop, pause (F3 90)
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       if (d_.rex_b) {      // xchg r8, rax
         const uint64_t t = s_.r[0];
         s_.r[0] = s_.r[8];
@@ -734,7 +734,7 @@ X86_64Cpu::Step X86_64Cpu::step_op(GuestMemory& m, uint8_t op) {
       advance();
       return Step::Ok;
     case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97: {      // xchg rax, r
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       const uint32_t r = (op & 7) | d_.ext_b();
       const uint64_t a = get_reg(0, osize), b = get_reg(r, osize);
       set_reg(0, osize, b);
@@ -743,43 +743,43 @@ X86_64Cpu::Step X86_64Cpu::step_op(GuestMemory& m, uint8_t op) {
       return Step::Ok;
     }
     case 0x98:      // cbw / cwde / cdqe
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       if (osize == 8) s_.r[0] = static_cast<uint64_t>(sign_extend(s_.r[0], 4));
       else if (osize == 4) s_.r[0] = static_cast<uint64_t>(sign_extend(s_.r[0], 2)) & 0xFFFFFFFFu;
       else set_reg(0, 2, static_cast<uint64_t>(sign_extend(s_.r[0], 1)));
       advance();
       return Step::Ok;
     case 0x99: {      // cwd / cdq / cqo
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       const bool negative = (get_reg(0, osize) & sign_of(osize)) != 0;
       set_reg(2, osize, negative ? mask_of(osize) : 0);
       advance();
       return Step::Ok;
     }
     case 0x9C: {      // pushfq
-      if (!finish_decode()) return bad_decode();
-      if (!push(m, s_.rflags & 0x3F7FD7)) return Step::Fault;
+      if (!finish_decode()) [[unlikely]] return bad_decode();
+      if (!push(m, s_.rflags & 0x3F7FD7)) [[unlikely]] return Step::Fault;
       advance();
       return Step::Ok;
     }
     case 0xC8: {      // enter imm16, imm8
       const uint64_t allocation = next_imm(2, false);
       const uint32_t level = static_cast<uint32_t>(next_imm(1, false)) & 31;
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       uint64_t sp = s_.r[4] - 8;
-      if (!store(m, sp, 8, s_.r[5])) return Step::Fault;
+      if (!store(m, sp, 8, s_.r[5])) [[unlikely]] return Step::Fault;
       const uint64_t frame = sp;
       uint64_t bp = s_.r[5];
       for (uint32_t i = 1; i < level; ++i) {      // copy the enclosing frames' pointers
         bp -= 8;
         uint64_t v = 0;
-        if (!load(m, bp, 8, &v)) return Step::Fault;
+        if (!load(m, bp, 8, &v)) [[unlikely]] return Step::Fault;
         sp -= 8;
-        if (!store(m, sp, 8, v)) return Step::Fault;
+        if (!store(m, sp, 8, v)) [[unlikely]] return Step::Fault;
       }
       if (level > 0) {
         sp -= 8;
-        if (!store(m, sp, 8, frame)) return Step::Fault;
+        if (!store(m, sp, 8, frame)) [[unlikely]] return Step::Fault;
       }
       s_.r[5] = frame;
       s_.r[4] = sp - allocation;
@@ -787,17 +787,17 @@ X86_64Cpu::Step X86_64Cpu::step_op(GuestMemory& m, uint8_t op) {
       return Step::Ok;
     }
     case 0xD7: {      // xlat: AL = [RBX + AL]
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       const uint64_t base = d_.segment == 1 ? s_.fs_base : d_.segment == 2 ? s_.gs_base : 0;
       uint64_t v = 0;
-      if (!load(m, base + (d_.address32 ? (s_.r[3] & 0xFFFFFFFFu) : s_.r[3]) + (s_.r[0] & 0xFF), 1, &v)) return Step::Fault;
+      if (!load(m, base + (d_.address32 ? (s_.r[3] & 0xFFFFFFFFu) : s_.r[3]) + (s_.r[0] & 0xFF), 1, &v)) [[unlikely]] return Step::Fault;
       set_reg(0, 1, v);
       advance();
       return Step::Ok;
     }
     case 0xE0: case 0xE1: case 0xE2: {      // loopne, loope, loop: decrement RCX (ECX with an address-size prefix) and branch while it is not zero (and ZF agrees)
       const int64_t displacement = static_cast<int64_t>(next_imm(1, true));
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       uint64_t counter = d_.address32 ? (s_.r[1] & 0xFFFFFFFFu) : s_.r[1];
       counter = d_.address32 ? ((counter - 1) & 0xFFFFFFFFu) : counter - 1;
       s_.r[1] = counter;      // (the 32-bit form clears the upper half)
@@ -807,7 +807,7 @@ X86_64Cpu::Step X86_64Cpu::step_op(GuestMemory& m, uint8_t op) {
       return Step::Ok;
     }
     case 0x9E: case 0x9F: {      // sahf, lahf
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       constexpr uint64_t kLow = kCarry | kParity | kAdjust | kZero | kSign;
       if (op == 0x9E) s_.rflags = (s_.rflags & ~kLow) | ((s_.r[0] >> 8) & kLow) | 2;
       else s_.r[0] = (s_.r[0] & ~uint64_t{0xFF00}) | (((s_.rflags & kLow) | 2) << 8);
@@ -815,9 +815,9 @@ X86_64Cpu::Step X86_64Cpu::step_op(GuestMemory& m, uint8_t op) {
       return Step::Ok;
     }
     case 0x9D: {      // popfq: only the flags a user program may change
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       uint64_t v = 0;
-      if (!pop(m, &v)) return Step::Fault;
+      if (!pop(m, &v)) [[unlikely]] return Step::Fault;
       constexpr uint64_t kUser = kCarry | kParity | kAdjust | kZero | kSign | kDirection | kOverflow;
       s_.rflags = (s_.rflags & ~kUser) | (v & kUser) | 2;
       advance();
@@ -825,57 +825,57 @@ X86_64Cpu::Step X86_64Cpu::step_op(GuestMemory& m, uint8_t op) {
     }
     case 0xA0: case 0xA1: case 0xA2: case 0xA3: {      // mov al/eax, moffs
       const uint64_t address = next_imm(d_.address32 ? 4 : 8, false);
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       const uint32_t size = (op & 1) ? osize : 1;
       const uint64_t base = d_.segment == 1 ? s_.fs_base : d_.segment == 2 ? s_.gs_base : 0;
       uint64_t v = 0;
       if (op < 0xA2) {
-        if (!load(m, address + base, size, &v)) return Step::Fault;
+        if (!load(m, address + base, size, &v)) [[unlikely]] return Step::Fault;
         set_reg(0, size, v);
-      } else if (!store(m, address + base, size, get_reg(0, size))) {
+      } else if (!store(m, address + base, size, get_reg(0, size))) [[unlikely]] {
         return Step::Fault;
       }
       advance();
       return Step::Ok;
     }
     case 0xA4: case 0xA5: case 0xA6: case 0xA7: case 0xAA: case 0xAB: case 0xAC: case 0xAD: case 0xAE: case 0xAF:
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       return string_instruction(m, op);
     case 0xA8: case 0xA9: {      // test al/eax, imm
       const uint32_t size = op == 0xA8 ? 1 : osize;
       const uint64_t imm = next_imm(size == 8 ? 4 : size, true);
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       set_logic_flags(get_reg(0, size) & imm, size);
       advance();
       return Step::Ok;
     }
     case 0xB0: case 0xB1: case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB6: case 0xB7: {      // mov r8, imm8
       const uint64_t v = next_imm(1, false);
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       set_reg((op & 7) | d_.ext_b(), 1, v);
       advance();
       return Step::Ok;
     }
     case 0xB8: case 0xB9: case 0xBA: case 0xBB: case 0xBC: case 0xBD: case 0xBE: case 0xBF: {      // mov r, imm
       const uint64_t v = next_imm(osize, false);
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       set_reg((op & 7) | d_.ext_b(), osize, v);
       advance();
       return Step::Ok;
     }
     case 0xC0: case 0xC1: case 0xD0: case 0xD1: case 0xD2: case 0xD3: {      // group 2: shifts and rotates
       const uint32_t size = (op & 1) ? osize : 1;
-      if (!decode_modrm()) return bad_decode();
+      if (!decode_modrm()) [[unlikely]] return bad_decode();
       uint32_t count = 1;
       if (op < 0xD0) count = static_cast<uint32_t>(next_imm(1, false));
       else if (op >= 0xD2) count = static_cast<uint32_t>(s_.r[1] & 0xFF);
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       const uint32_t kind = d_.reg & 7;
       uint64_t v = 0;
-      if (!read_rm(m, size, &v)) return Step::Fault;
+      if (!read_rm(m, size, &v)) [[unlikely]] return Step::Fault;
       const uint64_t flags_before = s_.rflags;
       const uint64_t r = shift(kind, v, count, size);
-      if (!write_rm(m, size, r)) {
+      if (!write_rm(m, size, r)) [[unlikely]] {
         s_.rflags = flags_before;
         return Step::Fault;
       }
@@ -884,10 +884,10 @@ X86_64Cpu::Step X86_64Cpu::step_op(GuestMemory& m, uint8_t op) {
     }
     case 0xC2: case 0xC3: {      // ret
       const uint64_t extra = op == 0xC2 ? next_imm(2, false) : 0;
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       uint64_t target = 0;
-      if (!pop(m, &target)) return Step::Fault;
-      if (cet_.enabled && !cet_check_return(m, target)) {
+      if (!pop(m, &target)) [[unlikely]] return Step::Fault;
+      if (cet_.enabled && !cet_check_return(m, target)) [[unlikely]] {
         s_.r[4] -= 8;
         return Step::Fault;
       }
@@ -897,32 +897,32 @@ X86_64Cpu::Step X86_64Cpu::step_op(GuestMemory& m, uint8_t op) {
     }
     case 0xC6: case 0xC7: {      // mov r/m, imm; xabort (C6 F8 ib) and xbegin (C7 F8 rel32)
       const uint32_t size = op == 0xC6 ? 1 : osize;
-      if (!decode_modrm()) return bad_decode();
+      if (!decode_modrm()) [[unlikely]] return bad_decode();
       if (d_.mod == 3 && (d_.reg & 7) == 7 && (d_.rm & 7) == 0) {
         // Transactions always abort: a processor may abort any transaction at any time, and code has to have its fallback path.
         if (op == 0xC6) {
           next_imm(1, false);      // xabort outside a transaction does nothing
-          if (!finish_decode()) return bad_decode();
+          if (!finish_decode()) [[unlikely]] return bad_decode();
           advance();
           return Step::Ok;
         }
         const uint64_t displacement = next_imm(4, true);
-        if (!finish_decode()) return bad_decode();
+        if (!finish_decode()) [[unlikely]] return bad_decode();
         s_.r[0] = 0;      // EAX: no abort reason, and not retryable
         s_.rip += d_.position + displacement;
         return Step::Ok;
       }
       const uint64_t imm = next_imm(size == 8 ? 4 : size, true);
-      if (!finish_decode()) return bad_decode();
-      if ((d_.reg & 7) != 0) return fail(6);
-      if (!write_rm(m, size, imm)) return Step::Fault;
+      if (!finish_decode()) [[unlikely]] return bad_decode();
+      if ((d_.reg & 7) != 0) [[unlikely]] return fail(6);
+      if (!write_rm(m, size, imm)) [[unlikely]] return Step::Fault;
       advance();
       return Step::Ok;
     }
     case 0xC9: {      // leave
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       uint64_t v = 0;
-      if (!load(m, s_.r[5], 8, &v)) return Step::Fault;
+      if (!load(m, s_.r[5], 8, &v)) [[unlikely]] return Step::Fault;
       s_.r[4] = s_.r[5] + 8;
       s_.r[5] = v;
       advance();
@@ -934,26 +934,26 @@ X86_64Cpu::Step X86_64Cpu::step_op(GuestMemory& m, uint8_t op) {
     case 0xCF: return interrupt_return(m);
     case 0xCD: {      // int n: there is no interrupt table to deliver it through; int3 is a breakpoint, anything else a general-protection fault
       const uint64_t n = next_imm(1, false);
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       return fail(n == 3 ? 3 : 13);
     }
     case 0xF1: return fail(1);      // int1 (icebp): a debug exception
     case 0xE3: {      // jrcxz
       const uint64_t rel = next_imm(1, true);
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       advance();
       if ((d_.address32 ? (s_.r[1] & 0xFFFFFFFFu) : s_.r[1]) == 0) s_.rip += rel;
       return Step::Ok;
     }
     case 0xE8: case 0xE9: case 0xEB: {      // call / jmp relative
       const uint64_t rel = op == 0xEB ? next_imm(1, true) : next_imm(4, true);
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       advance();
-      if (op == 0xE8 && !push(m, s_.rip)) {
+      if (op == 0xE8 && !push(m, s_.rip)) [[unlikely]] {
         s_.rip = instruction_start_;
         return Step::Fault;
       }
-      if (op == 0xE8 && cet_.enabled && !cet_push(m, s_.rip)) {
+      if (op == 0xE8 && cet_.enabled && !cet_push(m, s_.rip)) [[unlikely]] {
         s_.r[4] += 8;
         s_.rip = instruction_start_;
         return Step::Fault;
@@ -962,16 +962,16 @@ X86_64Cpu::Step X86_64Cpu::step_op(GuestMemory& m, uint8_t op) {
       return Step::Ok;
     }
     case 0x9B:      // fwait
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       advance();
       return Step::Ok;
     case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
-      if (d_.apx_high()) return fail(6);
+      if (d_.apx_high()) [[unlikely]] return fail(6);
       return step_x87(m, op);
     case 0xF4:      // hlt is privileged
       return fail(13);
     case 0xF5: case 0xF8: case 0xF9: case 0xFC: case 0xFD:      // cmc clc stc cld std
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       if (op == 0xF5) s_.rflags ^= kCarry;
       else if (op == 0xF8) s_.rflags &= ~kCarry;
       else if (op == 0xF9) s_.rflags |= kCarry;
@@ -991,20 +991,20 @@ X86_64Cpu::Step X86_64Cpu::step_group_f(GuestMemory& m, uint8_t op) {
   const uint32_t osize = static_cast<uint32_t>(operand_size());
   const uint32_t size = (op & 1) ? osize : 1;
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
-  if (!decode_modrm()) return bad_decode();
+  if (!decode_modrm()) [[unlikely]] return bad_decode();
   const uint32_t kind = d_.reg & 7;
   uint64_t imm = 0;
   if (op < 0xF8 && kind < 2) imm = next_imm(size == 8 ? 4 : size, true);
-  if (!finish_decode()) return bad_decode();
+  if (!finish_decode()) [[unlikely]] return bad_decode();
   uint64_t v = 0;
   if (op == 0xFF && (kind == 2 || kind == 4)) {      // call / jmp r/m64
-    if (!read_rm(m, 8, &v)) return Step::Fault;
+    if (!read_rm(m, 8, &v)) [[unlikely]] return Step::Fault;
     s_.rip += d_.position;
-    if (kind == 2 && !push(m, s_.rip)) {
+    if (kind == 2 && !push(m, s_.rip)) [[unlikely]] {
       s_.rip = instruction_start_;
       return Step::Fault;
     }
-    if (kind == 2 && cet_.enabled && !cet_push(m, s_.rip)) {
+    if (kind == 2 && cet_.enabled && !cet_push(m, s_.rip)) [[unlikely]] {
       s_.r[4] += 8;
       s_.rip = instruction_start_;
       return Step::Fault;
@@ -1014,18 +1014,18 @@ X86_64Cpu::Step X86_64Cpu::step_group_f(GuestMemory& m, uint8_t op) {
   }
   if (op == 0xFF && (kind == 3 || kind == 5)) return far_branch(m, kind == 3);
   if (op == 0xFF && kind == 6) {      // push r/m64
-    if (!read_rm(m, 8, &v) || !push(m, v)) return Step::Fault;
+    if (!read_rm(m, 8, &v) || !push(m, v)) [[unlikely]] return Step::Fault;
     s_.rip += d_.position;
     return Step::Ok;
   }
-  if (!read_rm(m, size, &v)) return Step::Fault;
+  if (!read_rm(m, size, &v)) [[unlikely]] return Step::Fault;
   if (op >= 0xFE) {      // inc, dec: keep CF
-    if (kind > 1) return fail(6);
+    if (kind > 1) [[unlikely]] return fail(6);
     const uint64_t flags_before = s_.rflags;
     const uint64_t carry = s_.rflags & kCarry;
     const uint64_t r = alu(kind == 0 ? 0 : 5, v, 1, size);
     s_.rflags = (s_.rflags & ~kCarry) | carry;
-    if (!write_rm(m, size, r)) {
+    if (!write_rm(m, size, r)) [[unlikely]] {
       s_.rflags = flags_before;
       return Step::Fault;
     }
@@ -1037,12 +1037,12 @@ X86_64Cpu::Step X86_64Cpu::step_group_f(GuestMemory& m, uint8_t op) {
       set_logic_flags(v & imm, size);
       break;
     case 2:
-      if (!write_rm(m, size, ~v)) return Step::Fault;
+      if (!write_rm(m, size, ~v)) [[unlikely]] return Step::Fault;
       break;
     case 3: {
       const uint64_t flags_before = s_.rflags;
       const uint64_t r = alu(5, 0, v, size);
-      if (!write_rm(m, size, r)) {
+      if (!write_rm(m, size, r)) [[unlikely]] {
         s_.rflags = flags_before;
         return Step::Fault;
       }
@@ -1084,7 +1084,7 @@ X86_64Cpu::Step X86_64Cpu::step_group_f(GuestMemory& m, uint8_t op) {
       uint64_t q = 0, r = 0;
       const uint64_t hi = size == 1 ? (s_.r[0] >> 8) & 0xFF : get_reg(2, size);
       const uint64_t lo = get_reg(0, size);
-      if (!divide(kind == 7, size, hi, lo, v, &q, &r)) return fail(0);
+      if (!divide(kind == 7, size, hi, lo, v, &q, &r)) [[unlikely]] return fail(0);
       if (size == 1) {
         set_reg(0, 2, (r << 8) | q);
       } else {
@@ -1106,12 +1106,12 @@ X86_64Cpu::Step X86_64Cpu::step_0f_op(GuestMemory& m, uint8_t op) {
   const uint32_t osize = static_cast<uint32_t>(operand_size());
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
   auto advance = [&]() { s_.rip += d_.position; };
-  if (d_.truncated) return bad_decode();
+  if (d_.truncated) [[unlikely]] return bad_decode();
   if (d_.apx_high()) {      // only the instructions that work on general registers may name R16..R31
     const bool general = (op >= 0x40 && op <= 0x4F) || (op >= 0x90 && op <= 0x9F) || (op >= 0xC8 && op <= 0xCF) || op == 0x38 || op == 0x1F || (op >= 0x18 && op <= 0x1E) || op == 0xA3 ||
                          op == 0xAB || op == 0xB3 || op == 0xBB || op == 0xBA || op == 0xA4 || op == 0xA5 || op == 0xAC || op == 0xAD || op == 0xAF || op == 0xB0 || op == 0xB1 ||
                          op == 0xB6 || op == 0xB7 || op == 0xBE || op == 0xBF || op == 0xC0 || op == 0xC1 || op == 0xBC || op == 0xBD || op == 0xB8 || op == 0xC3 || op == 0xC7 || op == 0xAE;
-    if (!general) return fail(6);
+    if (!general) [[unlikely]] return fail(6);
   }
 
   switch (op) {
@@ -1120,8 +1120,8 @@ X86_64Cpu::Step X86_64Cpu::step_0f_op(GuestMemory& m, uint8_t op) {
     case 0xC3: return movnti(m);
     case 0x38: {      // 0F 38 F0 / F1: movbe
       const uint8_t second = next_u8();
-      if (d_.apx_high() && second != 0xF0 && second != 0xF1 && second != 0xF6 && second != 0xF8 && second != 0xF9 && second != 0xFC) return fail(6);
-      if (d_.truncated) return bad_decode();
+      if (d_.apx_high() && second != 0xF0 && second != 0xF1 && second != 0xF6 && second != 0xF8 && second != 0xF9 && second != 0xFC) [[unlikely]] return fail(6);
+      if (d_.truncated) [[unlikely]] return bad_decode();
       if ((second == 0xF0 || second == 0xF1) && d_.repne) return crc32_instruction(m, second);
       if (second == 0xF6 && (d_.operand16 || d_.rep) && !d_.repne) return adx_instruction(m, d_.rep);
       if (second == 0xF6 && !d_.operand16 && !d_.rep && !d_.repne) return wrss_instruction(m, false);
@@ -1132,14 +1132,14 @@ X86_64Cpu::Step X86_64Cpu::step_0f_op(GuestMemory& m, uint8_t op) {
       if (!d_.operand16 && !d_.rep && !d_.repne && second >= 0xC8 && second <= 0xCD) return crypto_map(m, 2, second, false, 0);      // the SHA extensions
       if (mmx_ssse3_opcode(2, second)) return mmx_ssse3(m, 2, second);
       if (second != 0xF0 && second != 0xF1) return legacy_sse_map(m, 2, second);
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
-      if (d_.mod == 3) return fail(6);
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
+      if (d_.mod == 3) [[unlikely]] return fail(6);
       auto swap = [&](uint64_t v) { uint64_t out = 0; for (uint32_t i = 0; i < osize; ++i) out = (out << 8) | ((v >> (8 * i)) & 0xFF); return out; };
       if (second == 0xF0) {
         uint64_t v;
-        if (!load(m, memory_address(), osize, &v)) return Step::Fault;
+        if (!load(m, memory_address(), osize, &v)) [[unlikely]] return Step::Fault;
         set_reg(d_.reg, osize, swap(v));
-      } else if (!store(m, memory_address(), osize, swap(get_reg(d_.reg, osize)))) {
+      } else if (!store(m, memory_address(), osize, swap(get_reg(d_.reg, osize)))) [[unlikely]] {
         return Step::Fault;
       }
       advance();
@@ -1147,24 +1147,24 @@ X86_64Cpu::Step X86_64Cpu::step_0f_op(GuestMemory& m, uint8_t op) {
     }
     case 0x3A: {      // 0F 3A: SSSE3 / SSE4 instructions with an immediate
       const uint8_t second = next_u8();
-      if (d_.apx_high()) return fail(6);
-      if (d_.truncated) return bad_decode();
+      if (d_.apx_high()) [[unlikely]] return fail(6);
+      if (d_.truncated) [[unlikely]] return bad_decode();
       if (!d_.operand16 && !d_.rep && !d_.repne && second == 0xCC) return crypto_map(m, 3, second, false, 0);      // sha1rnds4
       if (mmx_ssse3_opcode(3, second)) return mmx_ssse3(m, 3, second);
       return legacy_sse_map(m, 3, second);
     }
     case 0xA0: case 0xA8: {      // push fs / push gs: the selector
-      if (!finish_decode()) return bad_decode();
-      if (!push(m, selector_[op == 0xA0 ? 4 : 5])) return Step::Fault;
+      if (!finish_decode()) [[unlikely]] return bad_decode();
+      if (!push(m, selector_[op == 0xA0 ? 4 : 5])) [[unlikely]] return Step::Fault;
       advance();
       return Step::Ok;
     }
     case 0xA1: case 0xA9: {      // pop fs / pop gs: the selector is kept (the base is not reloaded from a descriptor table)
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       const uint64_t before = s_.r[4];
       uint64_t v = 0;
-      if (!pop(m, &v)) return Step::Fault;
-      if (!load_selector(op == 0xA1 ? 4 : 5, static_cast<uint16_t>(v))) {
+      if (!pop(m, &v)) [[unlikely]] return Step::Fault;
+      if (!load_selector(op == 0xA1 ? 4 : 5, static_cast<uint16_t>(v))) [[unlikely]] {
         s_.r[4] = before;
         return fail(13);
       }
@@ -1173,7 +1173,7 @@ X86_64Cpu::Step X86_64Cpu::step_0f_op(GuestMemory& m, uint8_t op) {
     }
     case 0xB2: case 0xB4: case 0xB5: return far_pointer_load(m, op);      // lss, lfs, lgs
     case 0x05:      // syscall
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       s_.rip += d_.position;
       s_.r[1] = s_.rip;
       s_.r[11] = s_.rflags;
@@ -1181,18 +1181,18 @@ X86_64Cpu::Step X86_64Cpu::step_0f_op(GuestMemory& m, uint8_t op) {
     case 0x0B:      // ud2
       return fail(6);
     case 0x0D: case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:      // prefetch, multi-byte nop
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       if (op == 0x1E && d_.rep && d_.mod == 3 && (d_.reg & 7) == 1) return rdssp_instruction();      // rdsspd / rdsspq
       advance();
       return Step::Ok;
     case 0x31:      // rdtsc: the instruction count stands in for a clock
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       s_.r[0] = (retired_ * 4) & 0xFFFFFFFFu;
       s_.r[2] = ((retired_ * 4) >> 32) & 0xFFFFFFFFu;
       advance();
       return Step::Ok;
     case 0xA2: {      // cpuid: a plain x86-64 baseline
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       const uint32_t leaf = static_cast<uint32_t>(s_.r[0]);
       uint32_t a = 0, b = 0, c = 0, dx = 0;
       if (leaf == 0) {
@@ -1262,9 +1262,9 @@ X86_64Cpu::Step X86_64Cpu::step_0f_op(GuestMemory& m, uint8_t op) {
     }
     case 0x40: case 0x41: case 0x42: case 0x43: case 0x44: case 0x45: case 0x46: case 0x47:
     case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F: {      // cmovcc
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       uint64_t v = 0;
-      if (!read_rm(m, osize, &v)) return Step::Fault;
+      if (!read_rm(m, osize, &v)) [[unlikely]] return Step::Fault;
       if (condition(op & 15)) set_reg(d_.reg, osize, v);
       else if (osize == 4) set_reg(d_.reg, 4, get_reg(d_.reg, 4));      // (a 32-bit cmov clears the upper half either way)
       advance();
@@ -1273,32 +1273,32 @@ X86_64Cpu::Step X86_64Cpu::step_0f_op(GuestMemory& m, uint8_t op) {
     case 0x80: case 0x81: case 0x82: case 0x83: case 0x84: case 0x85: case 0x86: case 0x87:
     case 0x88: case 0x89: case 0x8A: case 0x8B: case 0x8C: case 0x8D: case 0x8E: case 0x8F: {      // jcc rel32
       const uint64_t rel = next_imm(4, true);
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       advance();
       if (condition(op & 15)) s_.rip += rel;
       return Step::Ok;
     }
     case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97:
     case 0x98: case 0x99: case 0x9A: case 0x9B: case 0x9C: case 0x9D: case 0x9E: case 0x9F: {      // setcc
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
-      if (!write_rm(m, 1, condition(op & 15) ? 1 : 0)) return Step::Fault;
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
+      if (!write_rm(m, 1, condition(op & 15) ? 1 : 0)) [[unlikely]] return Step::Fault;
       advance();
       return Step::Ok;
     }
     case 0xA3: case 0xAB: case 0xB3: case 0xBB: case 0xBA: {      // bt, bts, btr, btc (register or immediate bit number)
-      if (!decode_modrm()) return bad_decode();
+      if (!decode_modrm()) [[unlikely]] return bad_decode();
       uint64_t bit;
       uint32_t kind;
       if (op == 0xBA) {
         bit = next_imm(1, false);
         kind = d_.reg & 7;
-        if (kind < 4) return fail(6);
+        if (kind < 4) [[unlikely]] return fail(6);
         kind -= 4;
       } else {
         bit = get_reg(d_.reg, osize);
         kind = op == 0xA3 ? 0 : op == 0xAB ? 1 : op == 0xB3 ? 2 : 3;
       }
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       const uint32_t bits = osize * 8;
       uint64_t address_bump = 0;
       if (d_.mod != 3 && op != 0xBA) address_bump = static_cast<uint64_t>(sign_extend(bit, osize) >> (osize == 8 ? 6 : osize == 4 ? 5 : 4)) * osize;
@@ -1306,28 +1306,28 @@ X86_64Cpu::Step X86_64Cpu::step_0f_op(GuestMemory& m, uint8_t op) {
       const uint64_t saved_ea = d_.ea;
       d_.ea += address_bump;
       const bool ok = read_rm(m, osize, &v);
-      if (!ok) return Step::Fault;
+      if (!ok) [[unlikely]] return Step::Fault;
       const uint32_t n = static_cast<uint32_t>(bit % bits);
       const bool set = (v >> n) & 1;
       s_.rflags = (s_.rflags & ~kCarry) | (set ? kCarry : 0);
       if (kind != 0) {
         v = kind == 1 ? v | (uint64_t{1} << n) : kind == 2 ? v & ~(uint64_t{1} << n) : v ^ (uint64_t{1} << n);
-        if (!write_rm(m, osize, v)) return Step::Fault;
+        if (!write_rm(m, osize, v)) [[unlikely]] return Step::Fault;
       }
       d_.ea = saved_ea;
       advance();
       return Step::Ok;
     }
     case 0xA4: case 0xA5: case 0xAC: case 0xAD: {      // shld, shrd
-      if (!decode_modrm()) return bad_decode();
+      if (!decode_modrm()) [[unlikely]] return bad_decode();
       uint32_t count = 0;
       if (op == 0xA4 || op == 0xAC) count = static_cast<uint32_t>(next_imm(1, false));
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       if (op == 0xA5 || op == 0xAD) count = static_cast<uint32_t>(s_.r[1] & 0xFF);
       const uint32_t bits = osize * 8;
       count &= osize == 8 ? 63 : 31;
       uint64_t dst = 0;
-      if (!read_rm(m, osize, &dst)) return Step::Fault;
+      if (!read_rm(m, osize, &dst)) [[unlikely]] return Step::Fault;
       if (count == 0 || count > bits) {
         advance();
         return Step::Ok;
@@ -1344,14 +1344,14 @@ X86_64Cpu::Step X86_64Cpu::step_0f_op(GuestMemory& m, uint8_t op) {
       }
       s_.rflags = (s_.rflags & ~(kCarry | kOverflow | kAdjust)) | (carry ? kCarry : 0) | (((r ^ dst) & sign_of(osize)) ? kOverflow : 0);
       set_result_flags(r, osize);
-      if (!write_rm(m, osize, r)) return Step::Fault;
+      if (!write_rm(m, osize, r)) [[unlikely]] return Step::Fault;
       advance();
       return Step::Ok;
     }
     case 0xAF: {      // imul reg, r/m
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       uint64_t v = 0;
-      if (!read_rm(m, osize, &v)) return Step::Fault;
+      if (!read_rm(m, osize, &v)) [[unlikely]] return Step::Fault;
       uint64_t hi = 0, lo = 0;
       multiply_signed(sign_extend(get_reg(d_.reg, osize), osize), sign_extend(v, osize), &hi, &lo);
       const int64_t low = static_cast<int64_t>(lo);
@@ -1364,12 +1364,12 @@ X86_64Cpu::Step X86_64Cpu::step_0f_op(GuestMemory& m, uint8_t op) {
     }
     case 0xB0: case 0xB1: {      // cmpxchg
       const uint32_t size = op == 0xB0 ? 1 : osize;
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       uint64_t dst = 0;
-      if (!read_rm(m, size, &dst)) return Step::Fault;
+      if (!read_rm(m, size, &dst)) [[unlikely]] return Step::Fault;
       alu(7, get_reg(0, size), dst, size);
       if (s_.rflags & kZero) {
-        if (!write_rm(m, size, get_reg(d_.reg, size))) return Step::Fault;
+        if (!write_rm(m, size, get_reg(d_.reg, size))) [[unlikely]] return Step::Fault;
       } else {
         set_reg(0, size, dst);
       }
@@ -1378,30 +1378,30 @@ X86_64Cpu::Step X86_64Cpu::step_0f_op(GuestMemory& m, uint8_t op) {
     }
     case 0xC0: case 0xC1: {      // xadd
       const uint32_t size = op == 0xC0 ? 1 : osize;
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       uint64_t dst = 0;
-      if (!read_rm(m, size, &dst)) return Step::Fault;
+      if (!read_rm(m, size, &dst)) [[unlikely]] return Step::Fault;
       const uint64_t sum = alu(0, dst, get_reg(d_.reg, size), size);
       set_reg(d_.reg, size, dst);
-      if (!write_rm(m, size, sum)) return Step::Fault;
+      if (!write_rm(m, size, sum)) [[unlikely]] return Step::Fault;
       advance();
       return Step::Ok;
     }
     case 0xB6: case 0xB7: case 0xBE: case 0xBF: {      // movzx, movsx
       const uint32_t from = (op & 1) ? 2 : 1;
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       uint64_t v = 0;
-      if (!read_rm(m, from, &v)) return Step::Fault;
+      if (!read_rm(m, from, &v)) [[unlikely]] return Step::Fault;
       if (op >= 0xBE) v = static_cast<uint64_t>(sign_extend(v, from));
       set_reg(d_.reg, osize, v);
       advance();
       return Step::Ok;
     }
     case 0xB8: case 0xBC: case 0xBD: {      // popcnt (F3), bsf / tzcnt (F3), bsr / lzcnt (F3)
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
-      if (op == 0xB8 && !d_.rep) return fail(6);
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
+      if (op == 0xB8 && !d_.rep) [[unlikely]] return fail(6);
       uint64_t v = 0;
-      if (!read_rm(m, osize, &v)) return Step::Fault;
+      if (!read_rm(m, osize, &v)) [[unlikely]] return Step::Fault;
       const uint32_t bits = osize * 8;
       v &= mask_of(osize);
       if (op == 0xB8) {
@@ -1435,7 +1435,7 @@ X86_64Cpu::Step X86_64Cpu::step_0f_op(GuestMemory& m, uint8_t op) {
       return Step::Ok;
     }
     case 0xC8: case 0xC9: case 0xCA: case 0xCB: case 0xCC: case 0xCD: case 0xCE: case 0xCF: {      // bswap
-      if (!finish_decode()) return bad_decode();
+      if (!finish_decode()) [[unlikely]] return bad_decode();
       const uint32_t r = (op & 7) | d_.ext_b();
       uint64_t v = get_reg(r, osize), out = 0;
       for (uint32_t i = 0; i < osize; ++i) out = (out << 8) | ((v >> (8 * i)) & 0xFF);
@@ -1444,44 +1444,44 @@ X86_64Cpu::Step X86_64Cpu::step_0f_op(GuestMemory& m, uint8_t op) {
       return Step::Ok;
     }
     case 0xAE: {      // fences, ldmxcsr / stmxcsr
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       const uint32_t kind = d_.reg & 7;
       if (d_.mod == 3) {
         if (kind < 4 && d_.rep) return fsgsbase_instruction(m);
         if (kind == 5 && d_.rep) return incssp_instruction(m);      // incsspd / incsspq
-        if (kind < 5) return fail(6);
+        if (kind < 5) [[unlikely]] return fail(6);
       } else if (kind == 0 || kind == 1) {      // fxsave, fxrstor (the 16-byte alignment is not enforced)
         uint8_t image[512];
         if (kind == 0) {
           save_fpu_image(image);
-          if (!m.write(memory_address(), ConstByteView(image, 512))) return fail(14, memory_address(), 2);
+          if (!m.write(memory_address(), ConstByteView(image, 512))) [[unlikely]] return fail(14, memory_address(), 2);
         } else {
-          if (!m.read(memory_address(), ByteView(image, 512))) return fail(14, memory_address(), 0);
+          if (!m.read(memory_address(), ByteView(image, 512))) [[unlikely]] return fail(14, memory_address(), 0);
           load_fpu_image(image);
         }
       } else if (kind == 2) {
         uint64_t v = 0;
-        if (!load(m, memory_address(), 4, &v)) return Step::Fault;
-        if (v & ~uint64_t{0xFFFF}) return fail(13);      // reserved bits
+        if (!load(m, memory_address(), 4, &v)) [[unlikely]] return Step::Fault;
+        if (v & ~uint64_t{0xFFFF}) [[unlikely]] return fail(13);      // reserved bits
         s_.mxcsr = static_cast<uint32_t>(v);
       } else if (kind == 3) {
-        if (!store(m, memory_address(), 4, s_.mxcsr)) return Step::Fault;
+        if (!store(m, memory_address(), 4, s_.mxcsr)) [[unlikely]] return Step::Fault;
       } else if (kind == 4 || kind == 5) {      // xsave, xrstor
         const Step r = xsave_family(m, kind);
         if (r != Step::Ok) return r;
-      } else if (kind == 6 && d_.rep) {      // clrssbsy: supervisor shadow stacks only, which do not exist here
+      } else if (kind == 6 && d_.rep) [[unlikely]] {      // clrssbsy: supervisor shadow stacks only, which do not exist here
         return fail(6);
       } else if (kind == 6 && !d_.operand16) {      // xsaveopt (66 0F AE /6 is clwb, a no-op below)
         const Step r = xsave_family(m, 6);
         if (r != Step::Ok) return r;
-      } else if (kind != 6 && kind != 7) {
+      } else if (kind != 6 && kind != 7) [[unlikely]] {
         return fail(6);
       }
       advance();
       return Step::Ok;
     }
     default:
-      if (d_.apx_high()) return fail(6);
+      if (d_.apx_high()) [[unlikely]] return fail(6);
       return step_sse(m, op);
   }
 }
@@ -1641,7 +1641,7 @@ X86_64Cpu::Step X86_64Cpu::step_sse(GuestMemory& m, uint8_t op) {
 
   switch (op) {
     case 0x10: case 0x11: {      // movups / movupd / movss / movsd
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       Xmm& reg = s_.xmm[d_.reg];
       if (pf3 || pf2) {
         const uint32_t size = pf3 ? 4 : 8;
@@ -1651,41 +1651,41 @@ X86_64Cpu::Step X86_64Cpu::step_sse(GuestMemory& m, uint8_t op) {
             v = size == 4 ? s_.xmm[d_.rm].lo & 0xFFFFFFFFu : s_.xmm[d_.rm].lo;
             reg.lo = size == 4 ? (reg.lo & ~uint64_t{0xFFFFFFFFu}) | v : v;
           } else {
-            if (!load(m, memory_address(), size, &v)) return Step::Fault;
+            if (!load(m, memory_address(), size, &v)) [[unlikely]] return Step::Fault;
             reg.lo = v;
             reg.hi = 0;
           }
         } else if (d_.mod == 3) {
           Xmm& dst = s_.xmm[d_.rm];
           dst.lo = size == 4 ? (dst.lo & ~uint64_t{0xFFFFFFFFu}) | (reg.lo & 0xFFFFFFFFu) : reg.lo;
-        } else if (!store(m, memory_address(), size, reg.lo)) {
+        } else if (!store(m, memory_address(), size, reg.lo)) [[unlikely]] {
           return Step::Fault;
         }
       } else if (op == 0x10) {
         Xmm v;
-        if (!read_xmm_rm(m, &v)) return Step::Fault;
+        if (!read_xmm_rm(m, &v)) [[unlikely]] return Step::Fault;
         reg = v;
-      } else if (!write_xmm_rm(m, reg)) {
+      } else if (!write_xmm_rm(m, reg)) [[unlikely]] {
         return Step::Fault;
       }
       advance();
       return Step::Ok;
     }
     case 0x12: case 0x13: case 0x16: case 0x17: {      // movlps / movhps (movhlps / movlhps between registers)
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       Xmm& reg = s_.xmm[d_.reg];
       const bool high = op >= 0x16;
       if ((op == 0x12 || op == 0x16) && (pf2 || pf3)) {      // SSE3: movddup (F2 12), movsldup (F3 12), movshdup (F3 16)
-        if (op == 0x16 && pf2) return fail(6);
+        if (op == 0x16 && pf2) [[unlikely]] return fail(6);
         Xmm v;
         if (pf2) {
           uint64_t q;
           if (d_.mod == 3) q = s_.xmm[d_.rm].lo;
-          else if (!load(m, memory_address(), 8, &q)) return Step::Fault;
+          else if (!load(m, memory_address(), 8, &q)) [[unlikely]] return Step::Fault;
           v.lo = v.hi = q;
         } else {
           Xmm src;
-          if (!read_xmm_rm(m, &src)) return Step::Fault;
+          if (!read_xmm_rm(m, &src)) [[unlikely]] return Step::Fault;
           const uint32_t first = op == 0x12 ? 0 : 1;      // the even or the odd dwords, each doubled
           lane_set(&v.lo, &v.hi, 32, 0, lane_get(src.lo, src.hi, 32, first));
           lane_set(&v.lo, &v.hi, 32, 1, lane_get(src.lo, src.hi, 32, first));
@@ -1702,80 +1702,80 @@ X86_64Cpu::Step X86_64Cpu::step_sse(GuestMemory& m, uint8_t op) {
           else reg.lo = s_.xmm[d_.rm].hi;
         } else {
           uint64_t v = 0;
-          if (!load(m, memory_address(), 8, &v)) return Step::Fault;
+          if (!load(m, memory_address(), 8, &v)) [[unlikely]] return Step::Fault;
           (high ? reg.hi : reg.lo) = v;
         }
       } else {
-        if (d_.mod == 3) return fail(6);
-        if (!store(m, memory_address(), 8, high ? reg.hi : reg.lo)) return Step::Fault;
+        if (d_.mod == 3) [[unlikely]] return fail(6);
+        if (!store(m, memory_address(), 8, high ? reg.hi : reg.lo)) [[unlikely]] return Step::Fault;
       }
       advance();
       return Step::Ok;
     }
     case 0xF0: {      // lddqu (F2): an unaligned 16-byte load
-      if (!pf2) return fail(6);
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
-      if (d_.mod == 3) return fail(6);
+      if (!pf2) [[unlikely]] return fail(6);
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
+      if (d_.mod == 3) [[unlikely]] return fail(6);
       Xmm v;
-      if (!read_xmm_rm(m, &v)) return Step::Fault;
+      if (!read_xmm_rm(m, &v)) [[unlikely]] return Step::Fault;
       s_.xmm[d_.reg] = v;
       advance();
       return Step::Ok;
     }
     case 0x28: case 0x29: case 0x6F: case 0x7F: {      // movaps / movapd / movdqa / movdqu
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
-      if (op == 0x6F && !p66 && !pf3) return fail(6);      // (the MMX form)
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
+      if (op == 0x6F && !p66 && !pf3) [[unlikely]] return fail(6);      // (the MMX form)
       if (op == 0x28 || op == 0x6F) {
         Xmm v;
-        if (!read_xmm_rm(m, &v)) return Step::Fault;
+        if (!read_xmm_rm(m, &v)) [[unlikely]] return Step::Fault;
         s_.xmm[d_.reg] = v;
-      } else if (!write_xmm_rm(m, s_.xmm[d_.reg])) {
+      } else if (!write_xmm_rm(m, s_.xmm[d_.reg])) [[unlikely]] {
         return Step::Fault;
       }
       advance();
       return Step::Ok;
     }
     case 0x6E: {      // movd / movq xmm, r/m
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
-      if (!p66) return fail(6);
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
+      if (!p66) [[unlikely]] return fail(6);
       uint64_t v = 0;
-      if (!read_rm(m, d_.rex_w ? 8 : 4, &v)) return Step::Fault;
+      if (!read_rm(m, d_.rex_w ? 8 : 4, &v)) [[unlikely]] return Step::Fault;
       s_.xmm[d_.reg].lo = v;
       s_.xmm[d_.reg].hi = 0;
       advance();
       return Step::Ok;
     }
     case 0x7E: {      // movd / movq r/m, xmm; F3: movq xmm, xmm/m64
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       if (pf3) {
         uint64_t v = 0;
         if (d_.mod == 3) v = s_.xmm[d_.rm].lo;
-        else if (!load(m, memory_address(), 8, &v)) return Step::Fault;
+        else if (!load(m, memory_address(), 8, &v)) [[unlikely]] return Step::Fault;
         s_.xmm[d_.reg].lo = v;
         s_.xmm[d_.reg].hi = 0;
       } else {
-        if (!p66) return fail(6);
+        if (!p66) [[unlikely]] return fail(6);
         const uint32_t size = d_.rex_w ? 8 : 4;
-        if (!write_rm(m, size, s_.xmm[d_.reg].lo & mask_of(size))) return Step::Fault;
+        if (!write_rm(m, size, s_.xmm[d_.reg].lo & mask_of(size))) [[unlikely]] return Step::Fault;
       }
       advance();
       return Step::Ok;
     }
     case 0xD6: {      // movq xmm/m64, xmm
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
-      if (!p66) return fail(6);
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
+      if (!p66) [[unlikely]] return fail(6);
       if (d_.mod == 3) {
         s_.xmm[d_.rm].lo = s_.xmm[d_.reg].lo;
         s_.xmm[d_.rm].hi = 0;
-      } else if (!store(m, memory_address(), 8, s_.xmm[d_.reg].lo)) {
+      } else if (!store(m, memory_address(), 8, s_.xmm[d_.reg].lo)) [[unlikely]] {
         return Step::Fault;
       }
       advance();
       return Step::Ok;
     }
     case 0xD7: {      // pmovmskb
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
-      if (!p66 || d_.mod != 3) return fail(6);
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
+      if (!p66 || d_.mod != 3) [[unlikely]] return fail(6);
       uint32_t mask = 0;
       for (uint32_t i = 0; i < 16; ++i) mask |= static_cast<uint32_t>((lane_get(s_.xmm[d_.rm].lo, s_.xmm[d_.rm].hi, 8, i) >> 7) & 1) << i;
       set_reg(d_.reg, 4, mask);
@@ -1783,12 +1783,12 @@ X86_64Cpu::Step X86_64Cpu::step_sse(GuestMemory& m, uint8_t op) {
       return Step::Ok;
     }
     case 0x70: {      // pshufd (66), pshuflw (F2), pshufhw (F3)
-      if (!decode_modrm()) return bad_decode();
+      if (!decode_modrm()) [[unlikely]] return bad_decode();
       const uint8_t order = static_cast<uint8_t>(next_imm(1, false));
-      if (!finish_decode()) return bad_decode();
-      if (!p66 && !pf2 && !pf3) return fail(6);      // (the MMX form)
+      if (!finish_decode()) [[unlikely]] return bad_decode();
+      if (!p66 && !pf2 && !pf3) [[unlikely]] return fail(6);      // (the MMX form)
       Xmm src;
-      if (!read_xmm_rm(m, &src)) return Step::Fault;
+      if (!read_xmm_rm(m, &src)) [[unlikely]] return Step::Fault;
       Xmm out = src;
       if (p66) {
         for (uint32_t i = 0; i < 4; ++i) lane_set(&out.lo, &out.hi, 32, i, lane_get(src.lo, src.hi, 32, (order >> (2 * i)) & 3));
@@ -1801,31 +1801,31 @@ X86_64Cpu::Step X86_64Cpu::step_sse(GuestMemory& m, uint8_t op) {
       return Step::Ok;
     }
     case 0xC5: {      // pextrw r32, xmm, imm8
-      if (!decode_modrm()) return bad_decode();
+      if (!decode_modrm()) [[unlikely]] return bad_decode();
       const uint32_t index = static_cast<uint32_t>(next_imm(1, false)) & 7;
-      if (!finish_decode()) return bad_decode();
-      if (!p66 || d_.mod != 3) return fail(6);
+      if (!finish_decode()) [[unlikely]] return bad_decode();
+      if (!p66 || d_.mod != 3) [[unlikely]] return fail(6);
       set_reg(d_.reg, 4, lane_get(s_.xmm[d_.rm].lo, s_.xmm[d_.rm].hi, 16, index));
       advance();
       return Step::Ok;
     }
     case 0xC4: {      // pinsrw xmm, r32/m16, imm8
-      if (!decode_modrm()) return bad_decode();
+      if (!decode_modrm()) [[unlikely]] return bad_decode();
       const uint32_t index = static_cast<uint32_t>(next_imm(1, false)) & 7;
-      if (!finish_decode()) return bad_decode();
-      if (!p66) return fail(6);
+      if (!finish_decode()) [[unlikely]] return bad_decode();
+      if (!p66) [[unlikely]] return fail(6);
       uint64_t v = 0;
-      if (!read_rm(m, 2, &v)) return Step::Fault;
+      if (!read_rm(m, 2, &v)) [[unlikely]] return Step::Fault;
       Xmm& x = s_.xmm[d_.reg];
       lane_set(&x.lo, &x.hi, 16, index, v & 0xFFFF);
       advance();
       return Step::Ok;
     }
     case 0x71: case 0x72: case 0x73: {      // shifts by immediate: psrlw/psraw/psllw, psrld/psrad/pslld, psrlq/psrldq/psllq/pslldq
-      if (!decode_modrm()) return bad_decode();
+      if (!decode_modrm()) [[unlikely]] return bad_decode();
       const uint32_t count = static_cast<uint32_t>(next_imm(1, false));
-      if (!finish_decode()) return bad_decode();
-      if (!p66 || d_.mod != 3) return fail(6);
+      if (!finish_decode()) [[unlikely]] return bad_decode();
+      if (!p66 || d_.mod != 3) [[unlikely]] return fail(6);
       const uint32_t kind = d_.reg & 7;
       Xmm& x = s_.xmm[d_.rm];
       if (op == 0x73 && (kind == 3 || kind == 7)) {      // whole-register byte shifts
@@ -1839,12 +1839,12 @@ X86_64Cpu::Step X86_64Cpu::step_sse(GuestMemory& m, uint8_t op) {
       } else {
         const uint32_t width = op == 0x71 ? 16 : op == 0x72 ? 32 : 64;
         const bool left = kind == 6, arithmetic = kind == 4;
-        if (kind != 2 && kind != 4 && kind != 6) return fail(6);
+        if (kind != 2 && kind != 4 && kind != 6) [[unlikely]] return fail(6);
         for (uint32_t i = 0; i < 128 / width; ++i) {
           const uint64_t v = lane_get(x.lo, x.hi, width, i);
           uint64_t r;
           if (arithmetic) {
-            if (width == 64) return fail(6);
+            if (width == 64) [[unlikely]] return fail(6);
             r = static_cast<uint64_t>(sign_extend(v, width / 8) >> (count > width - 1 ? width - 1 : count)) & ((uint64_t{1} << width) - 1);
           } else if (count >= width) {
             r = 0;
@@ -1862,12 +1862,12 @@ X86_64Cpu::Step X86_64Cpu::step_sse(GuestMemory& m, uint8_t op) {
   }
 
   // The remaining opcodes take xmm, xmm/m128 and work on the whole register (66 prefix) or just as bits.
-  if (!decode_modrm() || !finish_decode()) return bad_decode();
+  if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
   Xmm src;
   Xmm& dst = s_.xmm[d_.reg];
-  if (!sse_integer_valid(op)) return fail(6);
-  if (!read_xmm_rm(m, &src)) return Step::Fault;
-  if (!sse_integer_core(op, dst, src)) return fail(6);
+  if (!sse_integer_valid(op)) [[unlikely]] return fail(6);
+  if (!read_xmm_rm(m, &src)) [[unlikely]] return Step::Fault;
+  if (!sse_integer_core(op, dst, src)) [[unlikely]] return fail(6);
   advance();
   return Step::Ok;
 }
@@ -1912,10 +1912,10 @@ X86_64Cpu::Step X86_64Cpu::step_float(GuestMemory& m, uint8_t op, bool* handled)
 
   switch (op) {
     case 0x52: case 0x53: {      // rsqrtps / rsqrtss, rcpps / rcpss: the reciprocal (square root), here the correctly rounded value; no exception flags, denormal inputs are zeros and tiny results are zero
-      if (p66 || pf2) return fail(6);
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (p66 || pf2) [[unlikely]] return fail(6);
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       Xmm src;
-      if (!source(&src)) return Step::Fault;
+      if (!source(&src)) [[unlikely]] return Step::Fault;
       Xmm& dst = s_.xmm[d_.reg];
       const uint32_t count = scalar ? 1 : lanes;
       for (uint32_t i = 0; i < count; ++i) {
@@ -1945,9 +1945,9 @@ X86_64Cpu::Step X86_64Cpu::step_float(GuestMemory& m, uint8_t op, bool* handled)
       return done();
     }
     case 0x51: case 0x58: case 0x59: case 0x5C: case 0x5D: case 0x5E: case 0x5F: {      // sqrt add mul sub min div max
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       Xmm src;
-      if (!source(&src)) return Step::Fault;
+      if (!source(&src)) [[unlikely]] return Step::Fault;
       Xmm& dst = s_.xmm[d_.reg];
       const uint32_t count = scalar ? 1 : lanes;
       for (uint32_t i = 0; i < count; ++i) {
@@ -1971,25 +1971,25 @@ X86_64Cpu::Step X86_64Cpu::step_float(GuestMemory& m, uint8_t op, bool* handled)
       return done();
     }
     case 0x5A: {      // cvtps2pd (none), cvtpd2ps (66), cvtss2sd (F3), cvtsd2ss (F2)
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       Xmm& dst = s_.xmm[d_.reg];
       if (scalar) {
         const Format from = pf3 ? Format::F32 : Format::F64, to = pf3 ? Format::F64 : Format::F32;
         uint64_t v = 0;
-        if (!read_scalar(m, pf3 ? 4 : 8, &v)) return Step::Fault;
+        if (!read_scalar(m, pf3 ? 4 : 8, &v)) [[unlikely]] return Step::Fault;
         const uint64_t r = convert(from, to, v, env);
         if (pf3) dst.lo = r;
         else dst.lo = (dst.lo & ~uint64_t{0xFFFFFFFFu}) | r;
       } else if (p66) {      // two doubles -> two floats in the low half
         Xmm src;
-        if (!read_xmm_rm(m, &src)) return Step::Fault;
+        if (!read_xmm_rm(m, &src)) [[unlikely]] return Step::Fault;
         Xmm out;
         lane_set(&out.lo, &out.hi, 32, 0, convert(Format::F64, Format::F32, src.lo, env));
         lane_set(&out.lo, &out.hi, 32, 1, convert(Format::F64, Format::F32, src.hi, env));
         dst = out;
       } else {      // two floats -> two doubles
         uint64_t v = 0;
-        if (!read_scalar(m, 8, &v)) return Step::Fault;
+        if (!read_scalar(m, 8, &v)) [[unlikely]] return Step::Fault;
         Xmm out;
         out.lo = convert(Format::F32, Format::F64, v & 0xFFFFFFFFu, env);
         out.hi = convert(Format::F32, Format::F64, v >> 32, env);
@@ -1998,9 +1998,9 @@ X86_64Cpu::Step X86_64Cpu::step_float(GuestMemory& m, uint8_t op, bool* handled)
       return done();
     }
     case 0x5B: {      // cvtdq2ps (none), cvtps2dq (66), cvttps2dq (F3)
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       Xmm src;
-      if (!read_xmm_rm(m, &src)) return Step::Fault;
+      if (!read_xmm_rm(m, &src)) [[unlikely]] return Step::Fault;
       Xmm out;
       for (uint32_t i = 0; i < 4; ++i) {
         const uint64_t v = lane_get(src.lo, src.hi, 32, i);
@@ -2012,17 +2012,17 @@ X86_64Cpu::Step X86_64Cpu::step_float(GuestMemory& m, uint8_t op, bool* handled)
       return done();
     }
     case 0xE6: {      // cvtdq2pd (F3), cvtpd2dq (F2), cvttpd2dq (66)
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
-      if (!pf3 && !pf2 && !p66) return fail(6);
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
+      if (!pf3 && !pf2 && !p66) [[unlikely]] return fail(6);
       Xmm out;
       if (pf3) {
         uint64_t v = 0;
-        if (!read_scalar(m, 8, &v)) return Step::Fault;
+        if (!read_scalar(m, 8, &v)) [[unlikely]] return Step::Fault;
         out.lo = from_int(Format::F64, sign_extend(v & 0xFFFFFFFFu, 4), env);
         out.hi = from_int(Format::F64, sign_extend(v >> 32, 4), env);
       } else {
         Xmm src;
-        if (!read_xmm_rm(m, &src)) return Step::Fault;
+        if (!read_xmm_rm(m, &src)) [[unlikely]] return Step::Fault;
         lane_set(&out.lo, &out.hi, 32, 0, static_cast<uint64_t>(to_int(Format::F64, src.lo, 32, p66, env)));
         lane_set(&out.lo, &out.hi, 32, 1, static_cast<uint64_t>(to_int(Format::F64, src.hi, 32, p66, env)));
       }
@@ -2031,11 +2031,11 @@ X86_64Cpu::Step X86_64Cpu::step_float(GuestMemory& m, uint8_t op, bool* handled)
       return done();
     }
     case 0x2A: {      // cvtsi2ss / cvtsi2sd
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
-      if (!scalar) return fail(6);
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
+      if (!scalar) [[unlikely]] return fail(6);
       const uint32_t size = d_.rex_w ? 8 : 4;
       uint64_t v = 0;
-      if (!read_rm(m, size, &v)) return Step::Fault;
+      if (!read_rm(m, size, &v)) [[unlikely]] return Step::Fault;
       const uint64_t r = from_int(fmt, sign_extend(v, size), env);
       Xmm& dst = s_.xmm[d_.reg];
       dst.lo = dbl ? r : (dst.lo & ~uint64_t{0xFFFFFFFFu}) | r;
@@ -2043,10 +2043,10 @@ X86_64Cpu::Step X86_64Cpu::step_float(GuestMemory& m, uint8_t op, bool* handled)
       return done();
     }
     case 0x2C: case 0x2D: {      // cvttss2si / cvttsd2si (2C), cvtss2si / cvtsd2si (2D)
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
-      if (!scalar) return fail(6);
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
+      if (!scalar) [[unlikely]] return fail(6);
       uint64_t v = 0;
-      if (!read_scalar(m, bytes, &v)) return Step::Fault;
+      if (!read_scalar(m, bytes, &v)) [[unlikely]] return Step::Fault;
       const uint32_t size = d_.rex_w ? 8 : 4;
       const int64_t r = to_int(fmt, v, size * 8, op == 0x2C, env);
       set_reg(d_.reg, size, static_cast<uint64_t>(r));
@@ -2054,10 +2054,10 @@ X86_64Cpu::Step X86_64Cpu::step_float(GuestMemory& m, uint8_t op, bool* handled)
       return done();
     }
     case 0x2E: case 0x2F: {      // ucomiss / ucomisd, comiss / comisd
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
       const Format f2 = p66 ? Format::F64 : Format::F32;
       uint64_t v = 0;
-      if (!read_scalar(m, p66 ? 8 : 4, &v)) return Step::Fault;
+      if (!read_scalar(m, p66 ? 8 : 4, &v)) [[unlikely]] return Step::Fault;
       const uint64_t a = s_.xmm[d_.reg].lo & mask_of(p66 ? 8 : 4);
       const Order order = compare(f2, a, v, op == 0x2F, env);
       uint64_t flags = 0;
@@ -2071,12 +2071,12 @@ X86_64Cpu::Step X86_64Cpu::step_float(GuestMemory& m, uint8_t op, bool* handled)
       return done();
     }
     case 0xC2: {      // cmpps / cmppd / cmpss / cmpsd
-      if (!decode_modrm()) return bad_decode();
+      if (!decode_modrm()) [[unlikely]] return bad_decode();
       const uint32_t predicate = static_cast<uint32_t>(next_imm(1, false));
-      if (!finish_decode()) return bad_decode();
-      if (predicate > 7) return fail(6);
+      if (!finish_decode()) [[unlikely]] return bad_decode();
+      if (predicate > 7) [[unlikely]] return fail(6);
       Xmm src;
-      if (!source(&src)) return Step::Fault;
+      if (!source(&src)) [[unlikely]] return Step::Fault;
       Xmm& dst = s_.xmm[d_.reg];
       const uint32_t count = scalar ? 1 : lanes;
       for (uint32_t i = 0; i < count; ++i) {
@@ -2099,10 +2099,10 @@ X86_64Cpu::Step X86_64Cpu::step_float(GuestMemory& m, uint8_t op, bool* handled)
       return done();
     }
     case 0x14: case 0x15: {      // unpcklps/pd, unpckhps/pd
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
-      if (pf3 || pf2) return fail(6);
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
+      if (pf3 || pf2) [[unlikely]] return fail(6);
       Xmm src;
-      if (!read_xmm_rm(m, &src)) return Step::Fault;
+      if (!read_xmm_rm(m, &src)) [[unlikely]] return Step::Fault;
       Xmm& dst = s_.xmm[d_.reg];
       Xmm out;
       const uint32_t w = p66 ? 64 : 32, n = 128 / w;
@@ -2115,12 +2115,12 @@ X86_64Cpu::Step X86_64Cpu::step_float(GuestMemory& m, uint8_t op, bool* handled)
       return done();
     }
     case 0xC6: {      // shufps / shufpd
-      if (!decode_modrm()) return bad_decode();
+      if (!decode_modrm()) [[unlikely]] return bad_decode();
       const uint32_t order = static_cast<uint32_t>(next_imm(1, false));
-      if (!finish_decode()) return bad_decode();
-      if (pf3 || pf2) return fail(6);
+      if (!finish_decode()) [[unlikely]] return bad_decode();
+      if (pf3 || pf2) [[unlikely]] return fail(6);
       Xmm src;
-      if (!read_xmm_rm(m, &src)) return Step::Fault;
+      if (!read_xmm_rm(m, &src)) [[unlikely]] return Step::Fault;
       Xmm& dst = s_.xmm[d_.reg];
       Xmm out;
       if (p66) {
@@ -2136,8 +2136,8 @@ X86_64Cpu::Step X86_64Cpu::step_float(GuestMemory& m, uint8_t op, bool* handled)
       return done();
     }
     case 0x50: {      // movmskps / movmskpd
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
-      if (d_.mod != 3 || pf3 || pf2) return fail(6);
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
+      if (d_.mod != 3 || pf3 || pf2) [[unlikely]] return fail(6);
       const Xmm& x = s_.xmm[d_.rm];
       uint32_t mask = 0;
       const uint32_t w = p66 ? 64 : 32;
@@ -2146,27 +2146,27 @@ X86_64Cpu::Step X86_64Cpu::step_float(GuestMemory& m, uint8_t op, bool* handled)
       return done();
     }
     case 0x2B: case 0xE7: {      // movntps/pd, movntdq: plain stores; SSE4a movntss / movntsd (F3 / F2 0F 2B) store a scalar
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
-      if (d_.mod == 3) return fail(6);
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
+      if (d_.mod == 3) [[unlikely]] return fail(6);
       if (op == 0x2B && (pf3 || pf2)) {
-        if (!store(m, memory_address(), pf3 ? 4 : 8, pf3 ? s_.xmm[d_.reg].lo & 0xFFFFFFFFu : s_.xmm[d_.reg].lo)) return Step::Fault;
+        if (!store(m, memory_address(), pf3 ? 4 : 8, pf3 ? s_.xmm[d_.reg].lo & 0xFFFFFFFFu : s_.xmm[d_.reg].lo)) [[unlikely]] return Step::Fault;
         return done();
       }
-      if (pf3 || pf2) return fail(6);
-      if (!write_xmm_rm(m, s_.xmm[d_.reg])) return Step::Fault;
+      if (pf3 || pf2) [[unlikely]] return fail(6);
+      if (!write_xmm_rm(m, s_.xmm[d_.reg])) [[unlikely]] return Step::Fault;
       return done();
     }
     case 0x78: case 0x79:      // SSE4a: extrq (66), insertq (F2)
-      if (!(p66 != pf2) || pf3) return fail(6);
+      if (!(p66 != pf2) || pf3) [[unlikely]] return fail(6);
       return sse4a_bitfield(m, op);
     case 0x7C: case 0x7D: case 0xD0: {      // SSE3: haddps/pd, hsubps/pd, addsubps/pd (F2: single, 66: double)
-      if (!decode_modrm() || !finish_decode()) return bad_decode();
-      if (pf3 || (!p66 && !pf2)) return fail(6);
+      if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
+      if (pf3 || (!p66 && !pf2)) [[unlikely]] return fail(6);
       const bool is_double = p66;
       const Format f = is_double ? Format::F64 : Format::F32;
       const uint32_t w = is_double ? 64 : 32, n = 128 / w;
       Xmm src;
-      if (!read_xmm_rm(m, &src)) return Step::Fault;
+      if (!read_xmm_rm(m, &src)) [[unlikely]] return Step::Fault;
       const Xmm dst = s_.xmm[d_.reg];
       Xmm out;
       for (uint32_t i = 0; i < n; ++i) {
@@ -2266,7 +2266,7 @@ bool X86_64Cpu::set_x86_context(const process::X86Context& context) {
 
 UniquePointer<IGuestCpu> X86_64Cpu::clone_for_thread(allocators::IAllocator& allocator, uint64_t stack_pointer, bool set_tls, uint64_t tls) const {
   UniquePointer<X86_64Cpu> copy = UniquePointer<X86_64Cpu>::make(allocator, *this);
-  if (!copy) return UniquePointer<IGuestCpu>();
+  if (!copy) [[unlikely]] return UniquePointer<IGuestCpu>();
   copy->s_.r[0] = 0;
   if (stack_pointer) copy->s_.r[4] = stack_pointer;
   if (set_tls) copy->s_.fs_base = tls;
@@ -2316,16 +2316,16 @@ StopReason X86_64Cpu::run(GuestMemory& memory, uint64_t max_instructions) {
       if (result != IX86Jit::Result::NotRun) {
         retired_ += retired;
         done += retired;
-        if (result == IX86Jit::Result::Faulted) return StopReason::Fault;
+        if (result == IX86Jit::Result::Faulted) [[unlikely]] return StopReason::Fault;
         if (retired != 0) continue;
       }
     }
     dme_count_ = 0;
     const Step step_result = step(memory);
-    if (step_result == Step::Fault) return StopReason::Fault;
+    if (step_result == Step::Fault) [[unlikely]] return StopReason::Fault;
     ++retired_;
     ++done;
-    if (lwp_.cb != 0 && (lwp_.flags & 0x7C) && !lwp_retire(memory, instruction_start_)) return StopReason::Fault;
+    if (lwp_.cb != 0 && (lwp_.flags & 0x7C) && !lwp_retire(memory, instruction_start_)) [[unlikely]] return StopReason::Fault;
     if (step_result == Step::Syscall) return StopReason::Syscall;
   }
   return StopReason::Budget;

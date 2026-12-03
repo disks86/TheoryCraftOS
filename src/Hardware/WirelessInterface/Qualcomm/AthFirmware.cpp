@@ -30,10 +30,10 @@ uint64_t align4(uint64_t n) { return (n + 3) & ~uint64_t{3}; }
 // The body after the magic (its NUL included, padded to 4 bytes), or false if the file does not begin with it.
 bool skip_magic(ConstByteView file, StringView magic, ConstByteView* body) {
   const uint64_t with_nul = magic.size() + 1;
-  if (file.size() < with_nul) return false;
+  if (file.size() < with_nul) [[unlikely]] return false;
   if (!file.first(magic.size()).equals(magic.bytes()) || file[magic.size()] != 0) return false;
   const uint64_t padded = align4(with_nul);
-  if (file.size() < padded) return false;
+  if (file.size() < padded) [[unlikely]] return false;
   *body = file.subview(padded);
   return true;
 }
@@ -47,7 +47,7 @@ Step next_ie(ConstByteView* rest, bool strict, uint32_t* id, ConstByteView* data
   *id = in.le32();
   const uint32_t length = in.le32();
   const uint64_t left = in.remaining();
-  if (strict ? align4(length) > left : length > left) return Step::Bad;
+  if (strict ? align4(length) > left : length > left) [[unlikely]] return Step::Bad;
   *data = rest->subview(kIeHeader, length);
   const uint64_t step = align4(length);
   *rest = step >= left ? ConstByteView() : rest->subview(kIeHeader + step);
@@ -106,7 +106,7 @@ AthBoardFind find_in_entry(ConstByteView entry, StringView name, ConstByteView* 
   for (;;) {
     const Step step = next_ie(&rest, true, &id, &value);
     if (step == Step::End) return AthBoardFind::NotFound;
-    if (step == Step::Bad) return AthBoardFind::Invalid;
+    if (step == Step::Bad) [[unlikely]] return AthBoardFind::Invalid;
     if (id == kAthBoardSubIeName) {
       if (value.equals(name.bytes())) matched = true;
     } else if (id == kAthBoardSubIeData && matched) {
@@ -131,15 +131,15 @@ const char* ath_parse_name(AthParse result) {
 
 AthParse ath10k_parse_firmware(ConstByteView file, Ath10kFirmwareFile* out) {
   *out = Ath10kFirmwareFile{};
-  if (file.size() < 4) return AthParse::Truncated;
+  if (file.size() < 4) [[unlikely]] return AthParse::Truncated;
   ConstByteView rest;
-  if (!skip_magic(file, kAth10kFirmwareMagic, &rest)) return AthParse::BadMagic;
+  if (!skip_magic(file, kAth10kFirmwareMagic, &rest)) [[unlikely]] return AthParse::BadMagic;
   uint32_t id = 0;
   ConstByteView data;
   for (;;) {
     const Step step = next_ie(&rest, false, &id, &data);
     if (step == Step::End) break;
-    if (step == Step::Bad) return AthParse::BadLength;
+    if (step == Step::Bad) [[unlikely]] return AthParse::BadLength;
     switch (static_cast<Ath10kFwIe>(id)) {
       case Ath10kFwIe::FwVersion: {
         // the driver keeps up to 31 characters; a longer version is skipped, as there
@@ -179,15 +179,15 @@ AthParse ath10k_parse_firmware(ConstByteView file, Ath10kFirmwareFile* out) {
 
 AthParse ath_parse_qcom_firmware(ConstByteView file, StringView magic, AthQcomFirmwareFile* out) {
   *out = AthQcomFirmwareFile{};
-  if (file.size() < 4) return AthParse::Truncated;
+  if (file.size() < 4) [[unlikely]] return AthParse::Truncated;
   ConstByteView rest;
-  if (!skip_magic(file, magic, &rest)) return AthParse::BadMagic;
+  if (!skip_magic(file, magic, &rest)) [[unlikely]] return AthParse::BadMagic;
   uint32_t id = 0;
   ConstByteView data;
   for (;;) {
     const Step step = next_ie(&rest, false, &id, &data);
     if (step == Step::End) break;
-    if (step == Step::Bad) return AthParse::BadLength;
+    if (step == Step::Bad) [[unlikely]] return AthParse::BadLength;
     switch (static_cast<AthQcomFwIe>(id)) {
       case AthQcomFwIe::Timestamp:
         if (data.size() == 4) out->timestamp = le32_of(data);
@@ -210,13 +210,13 @@ bool ath_is_elf32(ConstByteView image) {
 
 AthBoardFind ath_board_find(ConstByteView file, StringView magic, uint32_t ie_type, StringView name, ConstByteView* data) {
   ConstByteView rest;
-  if (!skip_magic(file, magic, &rest)) return AthBoardFind::Invalid;
+  if (!skip_magic(file, magic, &rest)) [[unlikely]] return AthBoardFind::Invalid;
   uint32_t id = 0;
   ConstByteView entry;
   for (;;) {
     const Step step = next_ie(&rest, true, &id, &entry);
     if (step == Step::End) return AthBoardFind::NotFound;
-    if (step == Step::Bad) return AthBoardFind::Invalid;
+    if (step == Step::Bad) [[unlikely]] return AthBoardFind::Invalid;
     if (id != ie_type) continue;
     const AthBoardFind found = find_in_entry(entry, name, data);
     if (found != AthBoardFind::NotFound) return found;   // found, or a damaged entry: the driver gives up there
@@ -225,7 +225,7 @@ AthBoardFind ath_board_find(ConstByteView file, StringView magic, uint32_t ie_ty
 
 bool ath_board_for_each(ConstByteView file, StringView magic, AthBoardVisitor visit, void* context) {
   ConstByteView rest;
-  if (!skip_magic(file, magic, &rest)) return false;
+  if (!skip_magic(file, magic, &rest)) [[unlikely]] return false;
   uint32_t id = 0;
   ConstByteView entry;
   for (;;) {

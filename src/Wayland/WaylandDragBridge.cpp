@@ -158,7 +158,7 @@ bool Server::start_program_drop() {
   program_drop_.x = pointer_x_;
   program_drop_.y = pointer_y_;
   if (read_already) {      // what the drag over the desktop read is the drop
-    if (!program_drop_.text.assign(g.text.view())) {
+    if (!program_drop_.text.assign(g.text.view())) [[unlikely]] {
       reset_program_drop();
       return false;
     }
@@ -249,7 +249,7 @@ bool Server::program_drag(String* text, int32_t* x, int32_t* y) {
   kernel::ScopedMutex lock(mutex_);
   const ProgramDrag& g = program_drag_;
   if (g.job == 0 || !g.over || !g.read || g.text.empty() || !drag_.active || drag_.client != g.client || drag_.source != g.source) return false;
-  if (!text->assign(g.text.view())) return false;
+  if (!text->assign(g.text.view())) [[unlikely]] return false;
   *x = g.x;
   *y = g.y;
   return true;

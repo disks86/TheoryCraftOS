@@ -62,7 +62,7 @@ bool AmdVce3Encoder::prepare() {
   slots_ = amd_vce3::cpb_slot_count(config_.width, config_.height, p.level);
   if (slots_ < 2) return false;   // a P picture needs its reference and a place of its own
   bitstream_bytes_ = config_.width * config_.height * 2 > kMinBitstreamBytes ? config_.width * config_.height * 2 : kMinBitstreamBytes;
-  if (!yuv_.allocate({config_.width, config_.height, PixelFormat::I420})) return false;
+  if (!yuv_.allocate({config_.width, config_.height, PixelFormat::I420})) [[unlikely]] return false;
   if (!engine_.memory->try_lease()) return false;   // the engine serves one session at a time
   leased_ = true;
 
@@ -71,7 +71,7 @@ bool AmdVce3Encoder::prepare() {
   const uint64_t page = AmdVcnWorkMemory::kPage;
   const uint64_t input_bytes = uint64_t{layout_.frame_bytes};
   if (!memory.allocate(input_bytes, page, &input_) || !memory.allocate(amd_vce3::cpb_bytes(config_.width, config_.height, p.level), page, &cpb_) ||
-      !memory.allocate(bitstream_bytes_, page, &bitstream_) || !memory.allocate(amd_vce3::kFeedbackBytes, page, &feedback_)) {
+      !memory.allocate(bitstream_bytes_, page, &bitstream_) || !memory.allocate(amd_vce3::kFeedbackBytes, page, &feedback_)) [[unlikely]] {
     memory.reset();
     return false;
   }
@@ -138,20 +138,20 @@ void AmdVce3Encoder::pack_input(const VideoFrameBuffer& i420) {
 }
 
 SubmitResult AmdVce3Encoder::submit(const VideoFrame& frame) {
-  if (!leased_ || !input_.valid()) {
+  if (!leased_ || !input_.valid()) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
   if (pending_) return SubmitResult::Full;
-  if (frame.format.width != config_.width || frame.format.height != config_.height || frame.format.pixel_format != config_.input) {
+  if (frame.format.width != config_.width || frame.format.height != config_.height || frame.format.pixel_format != config_.input) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
-  if (engine_.ring->wedged() || !convert_frame(frame, yuv_)) {
+  if (engine_.ring->wedged() || !convert_frame(frame, yuv_)) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
-  if (!open_ && !open_session()) {
+  if (!open_ && !open_session()) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
@@ -189,7 +189,7 @@ SubmitResult AmdVce3Encoder::submit(const VideoFrame& frame) {
   uint32_t storage[kMaxTaskDwords];
   amd_vce3::TaskWriter w{ArrayView<uint32_t>(storage)};
   amd_vce3::write_encode(w, setup_, layout_, task, engine_.stream_handle);
-  if (!run(w, ArrayView<uint32_t>(storage))) {
+  if (!run(w, ArrayView<uint32_t>(storage))) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
@@ -200,12 +200,12 @@ SubmitResult AmdVce3Encoder::submit(const VideoFrame& frame) {
   mmio_read_bytes(feedback_.cpu, 0, ByteView(bytes));
   for (uint32_t i = 0; i < amd_vce3::kFeedbackBytes / 4; ++i) feedback[i] = bytes[i * 4] | (bytes[i * 4 + 1] << 8) | (bytes[i * 4 + 2] << 16) | (uint32_t{bytes[i * 4 + 3]} << 24);
   const amd_vce3::Feedback f = amd_vce3::read_feedback(ArrayView<const uint32_t>(feedback));
-  if (!f.has_bitstream || f.bytes == 0 || f.bytes > bitstream_bytes_) {
+  if (!f.has_bitstream || f.bytes == 0 || f.bytes > bitstream_bytes_) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
   out_.clear();
-  if (!out_.put_zeros(f.bytes)) {
+  if (!out_.put_zeros(f.bytes)) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }

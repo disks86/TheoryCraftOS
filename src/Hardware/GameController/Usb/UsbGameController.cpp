@@ -154,7 +154,7 @@ UniquePointer<UsbGameController> UsbGameController::open(IUsbHostController& hos
   UsbGameControllerProbe probe;
   if (!probe_usb_game_controller(host, port, &probe)) return UniquePointer<UsbGameController>();
   UniquePointer<UsbGameController> controller = UniquePointer<UsbGameController>::make(allocator, host, port, probe);
-  if (!controller || !controller->initialize()) return UniquePointer<UsbGameController>();
+  if (!controller || !controller->initialize()) [[unlikely]] return UniquePointer<UsbGameController>();
   return controller;
 }
 
@@ -182,7 +182,7 @@ bool UsbGameController::initialize() {
     uint8_t descriptor[kMaxReportDescriptor];
     const ConstByteView report = read_report_descriptor(host_, port_, probe_, ByteView(descriptor));
     hid::ReportMap map;
-    if (report.empty() || !hid::parse_report_map(report, &map)) return false;
+    if (report.empty() || !hid::parse_report_map(report, &map)) [[unlikely]] return false;
     const hid::InputReport* r = hid::find_gamepad_report(map);
     if (!r || !hid_.init(*r)) return false;
     hid_report_id_ = r->id;
@@ -194,7 +194,7 @@ bool UsbGameController::initialize() {
   if (probe_.out_endpoint)
     out_ready_ = host_.start_interrupt_out(port_, probe_.out_endpoint, probe_.out_max_packet, probe_.out_interval);
   if (probe_.protocol == gamepad::Protocol::XboxOne && !out_ready_) return false;   // (it would never say anything)
-  if (!host_.start_interrupt_in(port_, probe_.in_endpoint, probe_.in_max_packet, probe_.in_interval)) return false;
+  if (!host_.start_interrupt_in(port_, probe_.in_endpoint, probe_.in_max_packet, probe_.in_interval)) [[unlikely]] return false;
 
   uint8_t message[64];
   switch (probe_.protocol) {

@@ -42,14 +42,14 @@ filesystem::Status FileStream::open(allocators::IAllocator& allocator, filesyste
   if (s != filesystem::Status::Ok) return s;
   UniquePointer<IAsyncStream> opened =
       UniquePointer<IAsyncStream>::make_as<FileStream>(allocator, util::move(file), mode != filesystem::OpenMode::Read);
-  if (!opened) return filesystem::Status::OutOfMemory;
+  if (!opened) [[unlikely]] return filesystem::Status::OutOfMemory;
   *result = util::move(opened);
   return filesystem::Status::Ok;
 }
 
 StreamStatus FileStream::read(ByteView buffer, uint64_t* count) {
   *count = 0;
-  if (const StreamStatus s = check(); s != StreamStatus::Ok) return s;
+  if (const StreamStatus s = check(); s != StreamStatus::Ok) [[unlikely]] return s;
   if (buffer.empty()) return StreamStatus::Ok;
   uint64_t got = 0;
   const StreamStatus s = from_file_status(file_->read(position_, buffer, &got));
@@ -59,8 +59,8 @@ StreamStatus FileStream::read(ByteView buffer, uint64_t* count) {
 }
 
 StreamStatus FileStream::write(ConstByteView data) {
-  if (const StreamStatus s = check(); s != StreamStatus::Ok) return s;
-  if (!writable_) return StreamStatus::ReadOnly;
+  if (const StreamStatus s = check(); s != StreamStatus::Ok) [[unlikely]] return s;
+  if (!writable_) [[unlikely]] return StreamStatus::ReadOnly;
   if (data.empty()) return StreamStatus::Ok;
   uint64_t put = 0;
   const StreamStatus s = from_file_status(file_->write(position_, data, &put));
@@ -69,7 +69,7 @@ StreamStatus FileStream::write(ConstByteView data) {
 }
 
 StreamStatus FileStream::flush() {
-  if (const StreamStatus s = check(); s != StreamStatus::Ok) return s;
+  if (const StreamStatus s = check(); s != StreamStatus::Ok) [[unlikely]] return s;
   return from_file_status(file_->flush());
 }
 
@@ -83,19 +83,19 @@ StreamStatus FileStream::close() {
 }
 
 StreamStatus FileStream::length(uint64_t* length) const {
-  if (const StreamStatus s = check(); s != StreamStatus::Ok) return s;
+  if (const StreamStatus s = check(); s != StreamStatus::Ok) [[unlikely]] return s;
   *length = file_->size();
   return StreamStatus::Ok;
 }
 
 StreamStatus FileStream::position(uint64_t* position) const {
-  if (const StreamStatus s = check(); s != StreamStatus::Ok) return s;
+  if (const StreamStatus s = check(); s != StreamStatus::Ok) [[unlikely]] return s;
   *position = position_;
   return StreamStatus::Ok;
 }
 
 StreamStatus FileStream::seek(int64_t offset, SeekOrigin origin, uint64_t* new_position) {
-  if (const StreamStatus s = check(); s != StreamStatus::Ok) return s;
+  if (const StreamStatus s = check(); s != StreamStatus::Ok) [[unlikely]] return s;
   uint64_t target = 0;
   const StreamStatus s = resolve_seek(offset, origin, position_, file_->size(), &target);
   if (s != StreamStatus::Ok) return s;
@@ -105,8 +105,8 @@ StreamStatus FileStream::seek(int64_t offset, SeekOrigin origin, uint64_t* new_p
 }
 
 StreamStatus FileStream::set_length(uint64_t length) {
-  if (const StreamStatus s = check(); s != StreamStatus::Ok) return s;
-  if (!writable_) return StreamStatus::ReadOnly;
+  if (const StreamStatus s = check(); s != StreamStatus::Ok) [[unlikely]] return s;
+  if (!writable_) [[unlikely]] return StreamStatus::ReadOnly;
   return from_file_status(file_->resize(length));
 }
 

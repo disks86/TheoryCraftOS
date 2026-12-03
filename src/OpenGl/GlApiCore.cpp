@@ -183,7 +183,7 @@ bool GlApi::read_client(UserPtr at, ByteView out) {
   if (at.address >= kListAddressBase) {
     const uint64_t offset = at.address - kListAddressBase;
     ConstByteView from;
-    if (!list_client_.try_subview(offset, out.size(), &from)) return false;
+    if (!list_client_.try_subview(offset, out.size(), &from)) [[unlikely]] return false;
     out.copy_from(from);
     return true;
   }
@@ -234,9 +234,9 @@ bool GlApi::write_string(UserPtr at, int32_t capacity, UserPtr length_out, Strin
   if (capacity <= 0) n = 0;
   else if (n > static_cast<uint64_t>(capacity) - 1) n = static_cast<uint64_t>(capacity) - 1;
   if (capacity > 0 && !at.null()) {
-    if (!write_client(at, ConstByteView(reinterpret_cast<const uint8_t*>(text.data()), n))) return false;
+    if (!write_client(at, ConstByteView(reinterpret_cast<const uint8_t*>(text.data()), n))) [[unlikely]] return false;
     const uint8_t zero = 0;
-    if (!write_client(at.plus(n), ConstByteView(&zero, 1))) return false;
+    if (!write_client(at.plus(n), ConstByteView(&zero, 1))) [[unlikely]] return false;
   }
   if (!length_out.null()) {
     const int32_t written = static_cast<int32_t>(n);
@@ -386,10 +386,10 @@ bool GlApi::list_record(uint32_t op, ConstByteView command) {
   const uint64_t offset = list.client.size();
   if (address != 0 && bytes != 0) {
     if (bytes > (256ull << 20) || !list.client.put_zeros(bytes)) { error(GL_OUT_OF_MEMORY); return false; }
-    if (!read_client(UserPtr{address}, list.client.writable_view().subview(offset, bytes))) { error(GL_INVALID_VALUE); return false; }
+    if (!read_client(UserPtr{address}, list.client.writable_view().subview(offset, bytes))) [[unlikely]] { error(GL_INVALID_VALUE); return false; }
   }
   uint64_t start = list.commands.size();
-  if (!list.commands.append(command)) { error(GL_OUT_OF_MEMORY); return false; }
+  if (!list.commands.append(command)) [[unlikely]] { error(GL_OUT_OF_MEMORY); return false; }
   if (address != 0) {
     const uint64_t replay = kListAddressBase + offset;
     ByteView w = list.commands.writable_view().subview(start + uint64_t{pointer_word} * 4, 8);

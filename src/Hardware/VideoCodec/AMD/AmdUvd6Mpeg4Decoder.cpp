@@ -59,12 +59,12 @@ void AmdUvd6Mpeg4Decoder::reset() {
 bool AmdUvd6Mpeg4Decoder::send_session_message(bool create) {
   if (engine_.ring->wedged()) return false;
   host_message_.clear();
-  if (!host_message_.put_zeros(amd_uvd6::kMessageFeedbackItBytes)) return false;
+  if (!host_message_.put_zeros(amd_uvd6::kMessageFeedbackItBytes)) [[unlikely]] return false;
   ByteView image = host_message_.writable_view();
   const uint32_t width16 = (width_ + 15) / 16 * 16, height16 = (height_ + 15) / 16 * 16;
   const bool built = create ? amd_uvd6::build_create_message(image, engine_.stream_handle, width16, height16, static_cast<uint32_t>(dpb_buffer_.bytes), amd_uvd6::kStreamTypeMpeg4)
                             : amd_uvd6::build_destroy_message(image, engine_.stream_handle);
-  if (!built) return false;
+  if (!built) [[unlikely]] return false;
   mmio_write_bytes(message_.cpu, 0, ConstByteView(image).first(amd_uvd6::message_bytes()));
   amd_uvd6::JobAddresses addresses;
   addresses.session_context = session_context_.gpu_address;
@@ -94,7 +94,7 @@ bool AmdUvd6Mpeg4Decoder::allocate_buffers() {
   const bool ok = memory.allocate(amd_uvd6::kMessageFeedbackItBytes, page, &message_) && memory.allocate(amd_uvd6::kSessionContextBytes, page, &session_context_) &&
                   memory.allocate(sizes_.dpb, page, &dpb_buffer_) && memory.allocate(amd_uvd6::bitstream_buffer_bytes((width_ + 15) / 16 * 16, (height_ + 15) / 16 * 16), page, &bitstream_) &&
                   memory.allocate(layout_.bytes, page, &target_);
-  if (!ok) return false;
+  if (!ok) [[unlikely]] return false;
   // Everything the engine reads starts as zeros, as Mesa clears its buffers when it makes them.
   const AmdVcnWorkMemory::Piece* const pieces[] = {&message_, &session_context_, &dpb_buffer_, &bitstream_, &target_};
   for (const AmdVcnWorkMemory::Piece* piece : pieces) mmio_fill(piece->cpu, 0, piece->bytes, 0);
@@ -124,7 +124,7 @@ bool AmdUvd6Mpeg4Decoder::open_session(const mpeg4::Vol& vol) {
   sizes_ = amd_uvd6::mpeg4_buffer_sizes(width_, height_);
   layout_ = amd_vcn::target_layout(width16, height16);
   if (sizes_.dpb == 0 || layout_.bytes == 0) return false;
-  if (!allocate_buffers()) {
+  if (!allocate_buffers()) [[unlikely]] {
     engine_.memory->reset();
     return false;
   }
@@ -154,7 +154,7 @@ void AmdUvd6Mpeg4Decoder::read_back(Slot* slot) {
 }
 
 bool AmdUvd6Mpeg4Decoder::decode_plane(const VideoPacket& packet, const mpeg4::Vop& vop, Slot* slot) {
-  if (!slot->buffer.allocate({width_, height_, PixelFormat::I420})) return false;
+  if (!slot->buffer.allocate({width_, height_, PixelFormat::I420})) [[unlikely]] return false;
   // The job numbers: an intra plane names the latest job (as Mesa does), a predicted one the newest anchor, a B plane the two anchors.
   amd_uvd6::Mpeg2Pictures pictures;
   pictures.current = picture_number_ + 1;
@@ -178,16 +178,16 @@ bool AmdUvd6Mpeg4Decoder::decode_plane(const VideoPacket& packet, const mpeg4::V
   if (packet.data.empty() || !host_bits_.append(packet.data)) return false;
   const uint64_t size = host_bits_.size();
   if (size > bitstream_.bytes - kBitstreamAlignment) return false;   // (a picture the buffer cannot hold)
-  if (!host_bits_.put_zeros((size + kBitstreamAlignment - 1) / kBitstreamAlignment * kBitstreamAlignment - size)) return false;
+  if (!host_bits_.put_zeros((size + kBitstreamAlignment - 1) / kBitstreamAlignment * kBitstreamAlignment - size)) [[unlikely]] return false;
   amd_uvd6::DecodeBuffers buffers;
   buffers.bitstream_bytes = static_cast<uint32_t>(host_bits_.size());
   buffers.dpb_bytes = dpb_buffer_.bytes;
   buffers.context_bytes = 0;   // (no context buffer for MPEG-4)
   buffers.target = layout_;
   host_message_.clear();
-  if (!host_message_.put_zeros(amd_uvd6::kMessageFeedbackItBytes)) return false;
+  if (!host_message_.put_zeros(amd_uvd6::kMessageFeedbackItBytes)) [[unlikely]] return false;
   ByteView image = host_message_.writable_view();
-  if (!amd_uvd6::build_mpeg4_decode_message(image, engine_.stream_handle, pictures.current, vol_, pictures, buffers) || !amd_uvd6::prepare_mpeg4_feedback(image)) return false;
+  if (!amd_uvd6::build_mpeg4_decode_message(image, engine_.stream_handle, pictures.current, vol_, pictures, buffers) || !amd_uvd6::prepare_mpeg4_feedback(image)) [[unlikely]] return false;
   mmio_write_bytes(bitstream_.cpu, 0, host_bits_.view());
   mmio_write_bytes(message_.cpu, 0, ConstByteView(image));
   amd_uvd6::JobAddresses addresses;
@@ -212,19 +212,19 @@ bool AmdUvd6Mpeg4Decoder::decode_plane(const VideoPacket& packet, const mpeg4::V
 }
 
 SubmitResult AmdUvd6Mpeg4Decoder::submit(const VideoPacket& packet) {
-  if (!leased_ || engine_.ring->wedged()) {
+  if (!leased_ || engine_.ring->wedged()) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
   if (ready_ >= 0) return SubmitResult::Full;
   mpeg4::Packet parsed;
-  if (!mpeg4::parse_packet(packet.data, have_vol_ ? &vol_ : nullptr, &parsed) || parsed.vop_count > 1 || (parsed.vop_count == 1 && !parsed.vop.coded)) {
+  if (!mpeg4::parse_packet(packet.data, have_vol_ ? &vol_ : nullptr, &parsed) || parsed.vop_count > 1 || (parsed.vop_count == 1 && !parsed.vop.coded)) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
   if (parsed.has_vol) {
     // A layer header: the first one, or a repeat. A different size needs reset() first.
-    if (open_ && (parsed.vol.width != width_ || parsed.vol.height != height_)) {
+    if (open_ && (parsed.vol.width != width_ || parsed.vol.height != height_)) [[unlikely]] {
       ++stats_.errors;
       return SubmitResult::Invalid;
     }
@@ -234,12 +234,12 @@ SubmitResult AmdUvd6Mpeg4Decoder::submit(const VideoPacket& packet) {
   ++stats_.packets;
   stats_.bytes += packet.data.size();
   if (parsed.vop_count == 0) return SubmitResult::Accepted;   // (only headers)
-  if (!open_ && !open_session(vol_)) {
+  if (!open_ && !open_session(vol_)) [[unlikely]] {
     ++failed_;
     return SubmitResult::Invalid;
   }
   const int target = free_slot();
-  if (!decode_plane(packet, parsed.vop, &slots_[target])) {
+  if (!decode_plane(packet, parsed.vop, &slots_[target])) [[unlikely]] {
     ++failed_;
     return SubmitResult::Invalid;
   }

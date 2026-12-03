@@ -74,7 +74,7 @@ class ByteReader {
   }
   // Moves to an absolute position inside the data.
   bool seek(uint64_t position) {
-    if (position > data_.size()) {
+    if (position > data_.size()) [[unlikely]] {
       failed_ = true;
       return false;
     }

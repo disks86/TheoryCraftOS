@@ -64,10 +64,10 @@ int compare_ignore_case(StringView a, StringView b) {
 bool append_latin1(String* out, ConstByteView bytes) {
   for (const uint8_t b : bytes) {
     if (b < 0x80) {
-      if (!out->push_back(static_cast<char>(b))) return false;
+      if (!out->push_back(static_cast<char>(b))) [[unlikely]] return false;
     } else {
       const char two[2] = {static_cast<char>(0xC0 | (b >> 6)), static_cast<char>(0x80 | (b & 0x3F))};
-      if (!out->append(StringView(two, 2))) return false;
+      if (!out->append(StringView(two, 2))) [[unlikely]] return false;
     }
   }
   return true;
@@ -103,7 +103,7 @@ bool append_components(String* path, StringView rest, uint64_t floor) {
       path->truncate(slash == StringView::npos || slash < floor ? floor : slash);
       continue;
     }
-    if (!path->push_back('/') || !path->append(part)) return false;
+    if (!path->push_back('/') || !path->append(part)) [[unlikely]] return false;
   }
   return true;
 }
@@ -121,7 +121,7 @@ StringView file_name_of(StringView path) {
 
 // Puts one word on a command line for the shell (Desktop/Shell.cpp: blanks separate, quotes group, no other escapes).
 bool append_shell_word(String* line, StringView word) {
-  if (!line->empty() && !line->push_back(' ')) return false;
+  if (!line->empty() && !line->push_back(' ')) [[unlikely]] return false;
   bool blank = word.empty(), dquote = false, squote = false;
   for (const char c : word) {
     if (c == ' ' || c == '\t') blank = true;
@@ -132,14 +132,14 @@ bool append_shell_word(String* line, StringView word) {
   // A quoted run ends at its own quote character, so a word holding one kind is quoted with the other; a word with both switches kinds
   // where needed ('x'"'y" reads back as x'y).
   char quote = dquote ? '\'' : '"';
-  if (!line->push_back(quote)) return false;
+  if (!line->push_back(quote)) [[unlikely]] return false;
   for (const char c : word) {
     if (c == quote) {
-      if (!line->push_back(quote)) return false;     // close this run
+      if (!line->push_back(quote)) [[unlikely]] return false;     // close this run
       quote = quote == '"' ? '\'' : '"';
-      if (!line->push_back(quote)) return false;     // and open one of the other kind
+      if (!line->push_back(quote)) [[unlikely]] return false;     // and open one of the other kind
     }
-    if (!line->push_back(c)) return false;
+    if (!line->push_back(c)) [[unlikely]] return false;
   }
   return line->push_back(quote);
 }
@@ -162,7 +162,7 @@ bool same_bytes(ConstByteView a, const uint8_t (&b)[16]) {
 bool read_link_string(ByteReader& in, bool unicode, String* out) {
   const uint16_t count = in.le16();
   const ConstByteView chars = in.take(uint64_t{count} * (unicode ? 2 : 1));
-  if (!in.ok()) return false;
+  if (!in.ok()) [[unlikely]] return false;
   out->clear();
   return unicode ? util::append_utf8_from_utf16le(out, chars) : append_latin1(out, chars);
 }
@@ -213,7 +213,7 @@ bool id_list_path(ConstByteView list, String* out) {
     if (cb == 0) return have_drive;
     if (cb < 3) return false;
     const ConstByteView body = in.take(cb - 2);
-    if (!in.ok()) return false;
+    if (!in.ok()) [[unlikely]] return false;
     const ConstByteView item = list.subview(in.position() - cb, cb);
     const uint8_t type = body[0];
     if (type == 0x1F) {                       // a virtual folder: only This PC leads to drives
@@ -223,11 +223,11 @@ bool id_list_path(ConstByteView list, String* out) {
       uint8_t letter = 0, colon = 0;
       if (have_drive || !body.try_get(1, &letter) || !body.try_get(2, &colon) || colon != ':') return false;
       const char text[3] = {static_cast<char>(letter), ':', '\\'};
-      if (!out->assign(StringView(text, 3))) return false;
+      if (!out->assign(StringView(text, 3))) [[unlikely]] return false;
       have_drive = true;
     } else if ((type & 0x70) == 0x30) {       // a folder or a file
       if (!have_drive || !file_item_name(item, &name)) return false;
-      if ((!out->view().ends_with('\\') && !out->push_back('\\')) || !out->append(name.view())) return false;
+      if ((!out->view().ends_with('\\') && !out->push_back('\\')) || !out->append(name.view())) [[unlikely]] return false;
     } else {
       return false;
     }
@@ -247,7 +247,7 @@ bool unescape_value(StringView value, String* out) {
       const char e = value[++i];
       c = e == 's' ? ' ' : e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e;
     }
-    if (!out->push_back(c)) return false;
+    if (!out->push_back(c)) [[unlikely]] return false;
   }
   return true;
 }
@@ -279,8 +279,8 @@ bool split_exec(StringView exec, String* program, String* arguments) {
       if (quoted) {
         if (c == '"') { quoted = false; continue; }
         if (c == '\\' && i + 1 < exec.size()) {
-          if (!word.push_back(exec[++i])) return false;
-        } else if (!word.push_back(c)) {
+          if (!word.push_back(exec[++i])) [[unlikely]] return false;
+        } else if (!word.push_back(c)) [[unlikely]] {
           return false;
         }
         only_codes = false;
@@ -293,21 +293,21 @@ bool split_exec(StringView exec, String* program, String* arguments) {
         const char code = exec[++i];
         any = true;
         if (code == '%') {
-          if (!word.push_back('%')) return false;
+          if (!word.push_back('%')) [[unlikely]] return false;
           only_codes = false;
         }
         continue;                                // %f %F %u %U %i %c %k ... : nothing is opened from the menu
       }
-      if (!word.push_back(c)) return false;
+      if (!word.push_back(c)) [[unlikely]] return false;
       only_codes = false;
       any = true;
     }
     if (quoted) return false;
     if (!any || (only_codes && word.empty())) continue;
     if (!have_program) {
-      if (!program->assign(word.view())) return false;
+      if (!program->assign(word.view())) [[unlikely]] return false;
       have_program = true;
-    } else if (!append_shell_word(arguments, word.view())) {
+    } else if (!append_shell_word(arguments, word.view())) [[unlikely]] {
       return false;
     }
   }
@@ -351,8 +351,8 @@ bool run_batch_with_cmd(IFileSystem& fs, InstalledApp* app, StringView link_argu
   String cmd(app->program.allocator()), batch(app->program.allocator());
   if (!cmd.assign(filesystem::layout::kWindowsSystem32) || !cmd.append("/cmd.exe") || !is_program_file(fs, cmd.view())) return false;
   if (!filesystem::layout::windows_view_of(app->program.view(), &batch)) return false;
-  if (!app->arguments.assign("/c") || !append_shell_word(&app->arguments, batch.view())) return false;
-  if (!trim(link_arguments).empty() && (!app->arguments.push_back(' ') || !app->arguments.append(link_arguments))) return false;
+  if (!app->arguments.assign("/c") || !append_shell_word(&app->arguments, batch.view())) [[unlikely]] return false;
+  if (!trim(link_arguments).empty() && (!app->arguments.push_back(' ') || !app->arguments.append(link_arguments))) [[unlikely]] return false;
   return app->program.assign(cmd.view());
 }
 
@@ -464,7 +464,7 @@ StringView app_platform_name(AppPlatform platform) { return platform == AppPlatf
 
 bool installed_app_command_line(const InstalledApp& app, String* out) {
   out->clear();
-  if (!append_shell_word(out, app.program.view())) return false;
+  if (!append_shell_word(out, app.program.view())) [[unlikely]] return false;
   return app.arguments.empty() || (out->push_back(' ') && out->append(app.arguments.view()));
 }
 
@@ -481,15 +481,15 @@ bool installed_app_arguments(const InstalledApp& app, List<String>* out) {
       const char c = text[i];
       if (quote) {
         if (c == quote) quote = 0;
-        else if (!word.push_back(c)) return false;
+        else if (!word.push_back(c)) [[unlikely]] return false;
         continue;
       }
       if (c == ' ' || c == '\t') break;
       if (c == '"' || c == '\'') { quote = c; continue; }
-      if (!word.push_back(c)) return false;
+      if (!word.push_back(c)) [[unlikely]] return false;
     }
     if (quote) return false;
-    if (!out->push_back(static_cast<String&&>(word))) return false;
+    if (!out->push_back(static_cast<String&&>(word))) [[unlikely]] return false;
   }
   return true;
 }
@@ -508,13 +508,13 @@ bool parse_shell_link(ConstByteView data, ShellLinkInfo* out) {
   if (in.le32() != 0x4C || !same_bytes(in.take(16), kShellLinkClsid)) return false;
   const uint32_t flags = in.le32();
   in.skip(4 + 24 + 4 + 4 + 4 + 2 + 10);     // attributes, three times, size, icon index, show command, hot key, reserved
-  if (!in.ok()) return false;
+  if (!in.ok()) [[unlikely]] return false;
   String from_list(out->target.allocator());
   bool have_list_path = false;
   if (flags & kHasIdList) {
     const uint16_t size = in.le16();
     const ConstByteView list = in.take(size);
-    if (!in.ok()) return false;
+    if (!in.ok()) [[unlikely]] return false;
     have_list_path = id_list_path(list, &from_list);
   }
   if (flags & kHasLinkInfo) {
@@ -535,20 +535,20 @@ bool parse_shell_link(ConstByteView data, ShellLinkInfo* out) {
       base_at_unicode = header.le32();
       suffix_at_unicode = header.le32();
     }
-    if (!header.ok()) return false;
+    if (!header.ok()) [[unlikely]] return false;
     if (info_flags & 1) {                    // VolumeIDAndLocalBasePath
       String& t = out->target;
       if (base_at_unicode && base_at_unicode < size) {
-        if (!util::append_utf8_from_utf16le(&t, until_nul16(info.subview(base_at_unicode)))) return false;
-        if (suffix_at_unicode && suffix_at_unicode < size && !util::append_utf8_from_utf16le(&t, until_nul16(info.subview(suffix_at_unicode)))) return false;
+        if (!util::append_utf8_from_utf16le(&t, until_nul16(info.subview(base_at_unicode)))) [[unlikely]] return false;
+        if (suffix_at_unicode && suffix_at_unicode < size && !util::append_utf8_from_utf16le(&t, until_nul16(info.subview(suffix_at_unicode)))) [[unlikely]] return false;
       } else if (base_at && base_at < size) {
-        if (!append_latin1(&t, until_nul(info.subview(base_at)))) return false;
-        if (suffix_at && suffix_at < size && !append_latin1(&t, until_nul(info.subview(suffix_at)))) return false;
+        if (!append_latin1(&t, until_nul(info.subview(base_at)))) [[unlikely]] return false;
+        if (suffix_at && suffix_at < size && !append_latin1(&t, until_nul(info.subview(suffix_at)))) [[unlikely]] return false;
       }
     }
     in.seek(start + size);
   }
-  if (out->target.empty() && have_list_path && !out->target.assign(from_list.view())) return false;
+  if (out->target.empty() && have_list_path && !out->target.assign(from_list.view())) [[unlikely]] return false;
   const bool unicode = (flags & kIsUnicode) != 0;
   String ignored(out->target.allocator());
   if ((flags & kHasName) && !read_link_string(in, unicode, &ignored)) return false;
@@ -617,10 +617,10 @@ bool parse_desktop_entry(StringView text, DesktopEntryInfo* out) {
     const StringView key = trim(line.first(equals));
     if (!unescape_value(trim(line.substr(equals + 1)), &value)) return false;
     if (key.equals("Type")) out->application = value.equals("Application");
-    else if (key.equals("Name")) { if (!out->name.assign(value.view())) return false; }
-    else if (key.equals("Exec")) { if (!exec.assign(value.view())) return false; have_exec = true; }
-    else if (key.equals("TryExec")) { if (!out->try_exec.assign(value.view())) return false; }
-    else if (key.equals("Path")) { if (!out->path.assign(value.view())) return false; }
+    else if (key.equals("Name")) { if (!out->name.assign(value.view())) [[unlikely]] return false; }
+    else if (key.equals("Exec")) { if (!exec.assign(value.view())) [[unlikely]] return false; have_exec = true; }
+    else if (key.equals("TryExec")) { if (!out->try_exec.assign(value.view())) [[unlikely]] return false; }
+    else if (key.equals("Path")) { if (!out->path.assign(value.view())) [[unlikely]] return false; }
     else if (key.equals("NoDisplay") || key.equals("Hidden")) { if (is_true(value.view())) out->hidden = true; }
   }
   if (!found_group) return false;
@@ -642,9 +642,9 @@ bool windows_path_to_system(StringView windows_path, String* out) {
     bool known = false;
     for (const auto& v : kVariables) {
       if (starts_with_ignore_case(path, v.variable)) {
-        if (!out->assign(filesystem::layout::kWindows)) return false;
+        if (!out->assign(filesystem::layout::kWindows)) [[unlikely]] return false;
         const StringView value(v.value);
-        if (!append_components(out, value.substr(2), out->size())) return false;
+        if (!append_components(out, value.substr(2), out->size())) [[unlikely]] return false;
         rest = path.substr(StringView(v.variable).size());
         if (!rest.empty() && rest[0] != '\\' && rest[0] != '/') return false;
         known = true;
@@ -654,7 +654,7 @@ bool windows_path_to_system(StringView windows_path, String* out) {
     if (!known) return false;
   } else {
     if (path.size() < 3 || lower(path[0]) != 'c' || path[1] != ':' || (path[2] != '\\' && path[2] != '/')) return false;
-    if (!out->assign(filesystem::layout::kWindows)) return false;
+    if (!out->assign(filesystem::layout::kWindows)) [[unlikely]] return false;
     rest = path.substr(3);
   }
   return append_components(out, rest, StringView(filesystem::layout::kWindows).size());
@@ -662,7 +662,7 @@ bool windows_path_to_system(StringView windows_path, String* out) {
 
 bool linux_path_to_system(StringView linux_path, String* out) {
   if (linux_path.empty() || linux_path[0] != '/') return false;
-  if (!out->assign(filesystem::layout::kLinux)) return false;
+  if (!out->assign(filesystem::layout::kLinux)) [[unlikely]] return false;
   return append_components(out, linux_path.substr(1), out->size());
 }
 

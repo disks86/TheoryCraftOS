@@ -47,7 +47,7 @@ uint32_t open_index(Session& s, uint32_t index, dxgk::Handle* handle) {
   AdapterRecord rec;
   rec.handle = *handle;
   rec.index = index;
-  if (!s.state().adapters.push_back(rec)) {
+  if (!s.state().adapters.push_back(rec)) [[unlikely]] {
     s.kernel().close_adapter(s.pid(), *handle);
     return status::kNoMemory;
   }
@@ -79,7 +79,7 @@ void device_name(uint32_t n, WideString* out) {
 
 uint32_t open_from_luid(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_open_from_luid)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_open_from_luid)) [[unlikely]] return load_failure(arg);
   dxgk::Luid luid;
   luid.low = b.u32(0);
   luid.high = b.i32(4);
@@ -101,7 +101,7 @@ uint32_t open_from_luid(Session& s, Call& call, uint64_t arg) {
 
 uint32_t open_from_device_name(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_open_from_device_name)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_open_from_device_name)) [[unlikely]] return load_failure(arg);
   const uint64_t name_address = b.u64(0);
   if (name_address == 0) return kStatusInvalidParameter;
   WideString name(s.allocator());
@@ -127,7 +127,7 @@ uint32_t open_from_device_name(Session& s, Call& call, uint64_t arg) {
 
 uint32_t close_adapter(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_handle)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_handle)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle h = b.u32(0);
   if (h == 0) return kStatusInvalidParameter;
   Locked g(s);
@@ -177,7 +177,7 @@ uint32_t enum_into(Session& s, Call& call, uint64_t address, uint32_t count) {
 
 uint32_t enum_adapters(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_enum_adapters)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_enum_adapters)) [[unlikely]] return load_failure(arg);
   Locked g(s);
   const uint32_t count = s.kernel().adapter_count();
   if (count > kMaxAdaptersPerCall) return status::kBufferTooSmall;
@@ -190,7 +190,7 @@ uint32_t enum_adapters(Session& s, Call& call, uint64_t arg) {
 // EnumAdapters2 and EnumAdapters3 differ in a filter in front; `array_offset` is where the pointer is, `count_offset` the count.
 uint32_t enum_adapters_ptr(Session& s, Call& call, uint64_t arg, uint64_t size, uint64_t count_offset, uint64_t array_offset) {
   UserBlock b;
-  if (!b.load(call, arg, size)) return load_failure(arg);
+  if (!b.load(call, arg, size)) [[unlikely]] return load_failure(arg);
   const uint32_t capacity = b.u32(count_offset);
   const uint64_t array = b.u64(array_offset);
   Locked g(s);
@@ -209,7 +209,7 @@ uint32_t enum_adapters2(Session& s, Call& call, uint64_t arg) { return enum_adap
 
 uint32_t dxgk_enum_adapters3(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_enum_adapters3)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_enum_adapters3)) [[unlikely]] return load_failure(arg);
   if (b.u64(0) & ~uint64_t{3}) return kStatusInvalidParameter;      // IncludeComputeOnly, IncludeDisplayOnly: the only filter bits (every adapter here is both, so both filters match)
   return enum_adapters_ptr(s, call, arg, sizeof_enum_adapters3, 8, 16);
 }
@@ -226,7 +226,7 @@ constexpr uint32_t kDriverVersionWddm13 = 1300;
 
 uint32_t query_adapter_info(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_query_adapter_info)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_query_adapter_info)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle handle = b.u32(0);
   const uint32_t type = b.u32(4);
   const uint64_t data = b.u64(8);
@@ -234,9 +234,9 @@ uint32_t query_adapter_info(Session& s, Call& call, uint64_t arg) {
   if (handle == 0) return kStatusInvalidParameter;
   Locked g(s);
   uint32_t index = 0;
-  if (!adapter_index(s, handle, &index)) return status::kInvalidHandle;
+  if (!adapter_index(s, handle, &index)) [[unlikely]] return status::kInvalidHandle;
   dxgk::Adapter* adapter = s.kernel().adapter(index);
-  if (!adapter) return status::kInvalidHandle;
+  if (!adapter) [[unlikely]] return status::kInvalidHandle;
   if (data == 0 || size == 0) return kStatusInvalidParameter;
   ByteBuffer out(s.allocator());
   uint32_t needed = 0;
@@ -266,7 +266,7 @@ uint32_t query_adapter_info(Session& s, Call& call, uint64_t arg) {
       dxgk::VideoMemoryInfo local, shared;
       uint32_t st = s.kernel().query_video_memory_info(s.pid(), handle, dxgk::MemorySegmentGroup::Local, &local);
       if (st == status::kSuccess) st = s.kernel().query_video_memory_info(s.pid(), handle, dxgk::MemorySegmentGroup::NonLocal, &shared);
-      if (st != status::kSuccess) return st;
+      if (st != status::kSuccess) [[unlikely]] return st;
       for (uint64_t v : {local.budget, uint64_t{0}, shared.budget}) {
         out.put32(static_cast<uint32_t>(v));
         out.put32(static_cast<uint32_t>(v >> 32));
@@ -277,7 +277,7 @@ uint32_t query_adapter_info(Session& s, Call& call, uint64_t arg) {
       // What the user-mode driver of this kernel asks for: the adapter's capabilities (DxgAbi.hpp, "adapter caps").
       dxgk::AdapterCaps caps;
       const uint32_t st = s.kernel().query_adapter_caps(s.pid(), handle, &caps);
-      if (st != status::kSuccess) return st;
+      if (st != status::kSuccess) [[unlikely]] return st;
       const uint32_t flags = (caps.accelerated ? 1u : 0u) | (caps.stencil ? 2u : 0u) | (caps.mipmaps ? 4u : 0u) | (caps.textures ? 8u : 0u) | (caps.programmable_vertex ? 16u : 0u) |
                              (caps.programmable_pixel ? 32u : 0u) | (caps.blend_constant ? 64u : 0u);
       for (uint32_t w : {caps.max_texture_dimension, caps.max_vertex_attributes, caps.max_varyings, caps.max_texture_units, caps.max_push_constant_bytes, caps.max_vertex_stride, flags, caps.features})
@@ -318,7 +318,7 @@ uint32_t query_adapter_info(Session& s, Call& call, uint64_t arg) {
 
 uint32_t query_video_memory_info(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_query_video_memory_info)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_query_video_memory_info)) [[unlikely]] return load_failure(arg);
   const uint64_t process = b.u64(0);
   const dxgk::Handle handle = b.u32(8);
   const uint32_t group = b.u32(12);
@@ -326,7 +326,7 @@ uint32_t query_video_memory_info(Session& s, Call& call, uint64_t arg) {
   if (process != 0 && process != ~uint64_t{0}) return kStatusNotSupported;      // (other processes: the handle would have to be resolved by the object manager)
   dxgk::VideoMemoryInfo info;
   const uint32_t st = s.kernel().query_video_memory_info(s.pid(), handle, group == 0 ? dxgk::MemorySegmentGroup::Local : dxgk::MemorySegmentGroup::NonLocal, &info);
-  if (st != status::kSuccess) return st;
+  if (st != status::kSuccess) [[unlikely]] return st;
   if (!put64(call, arg, 16, info.budget) || !put64(call, arg, 24, info.current_usage) || !put64(call, arg, 32, info.current_reservation) ||
       !put64(call, arg, 40, info.available_for_reservation))
     return kStatusAccessViolation;
@@ -337,19 +337,19 @@ uint32_t query_video_memory_info(Session& s, Call& call, uint64_t arg) {
 
 uint32_t create_device(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_create_device)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_create_device)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle adapter = b.u32(0);      // (the union with the legacy pointer: the handle is its low half)
   if (adapter == 0) return kStatusInvalidParameter;
   Locked g(s);
   uint32_t index = 0;
-  if (!adapter_index(s, adapter, &index)) return status::kInvalidHandle;
+  if (!adapter_index(s, adapter, &index)) [[unlikely]] return status::kInvalidHandle;
   dxgk::Handle device = 0;
   uint32_t st = s.kernel().create_device(s.pid(), adapter, &device);
-  if (st != status::kSuccess) return st;
+  if (st != status::kSuccess) [[unlikely]] return st;
   DeviceRecord rec;
   rec.handle = device;
   rec.adapter_index = index;
-  if (!s.state().devices.push_back(rec)) {
+  if (!s.state().devices.push_back(rec)) [[unlikely]] {
     s.kernel().destroy_device(s.pid(), device);
     return status::kNoMemory;
   }
@@ -367,7 +367,7 @@ uint32_t create_device(Session& s, Call& call, uint64_t arg) {
 
 uint32_t destroy_device(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_handle)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_handle)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(0);
   if (device == 0) return kStatusInvalidParameter;
   Locked g(s);
@@ -381,13 +381,13 @@ constexpr uint32_t kExecActive = 1, kExecHung = 3, kExecOutOfMemory = 5, kExecPa
 
 uint32_t get_device_state(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_get_device_state)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_get_device_state)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(0);
   const uint32_t type = b.u32(4);
   if (device == 0) return kStatusInvalidParameter;
   dxgk::DeviceState state;
   const uint32_t st = s.kernel().get_device_state(s.pid(), device, &state);
-  if (st != status::kSuccess) return st;
+  if (st != status::kSuccess) [[unlikely]] return st;
   uint32_t value = 0;
   switch (type) {
     case kStateExecution:
@@ -414,7 +414,7 @@ constexpr uint32_t kRefreshHz = 60;
 
 uint32_t get_display_mode_list(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_get_display_mode_list)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_get_display_mode_list)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle adapter = b.u32(0);
   const uint32_t source = b.u32(4);
   const uint64_t list = b.u64(8);
@@ -422,7 +422,7 @@ uint32_t get_display_mode_list(Session& s, Call& call, uint64_t arg) {
   if (adapter == 0 || source != 0) return kStatusInvalidParameter;
   uint32_t count = 0;
   uint32_t st = s.kernel().display_mode_count(s.pid(), adapter, &count);
-  if (st != status::kSuccess) return st;
+  if (st != status::kSuccess) [[unlikely]] return st;
   if (list == 0) return put32(call, arg, 16, count) ? status::kSuccess : kStatusAccessViolation;
   if (capacity < count) {
     put32(call, arg, 16, count);
@@ -431,7 +431,7 @@ uint32_t get_display_mode_list(Session& s, Call& call, uint64_t arg) {
   for (uint32_t i = 0; i < count; ++i) {
     dxgk::DisplayModeInfo m;
     st = s.kernel().display_mode(s.pid(), adapter, i, &m);
-    if (st != status::kSuccess) return st;
+    if (st != status::kSuccess) [[unlikely]] return st;
     // D3DKMT_DISPLAYMODE: Width, Height, Format, IntegerRefreshRate, ScanLineOrdering (progressive), DisplayOrientation (identity), DisplayFixedOutput, Flags.
     const uint32_t words[8] = {m.width, m.height, kFormatA8R8G8B8, kRefreshHz, 1, 1, 0, 0};
     const uint64_t entry = element_address(list, i, sizeof_display_mode);
@@ -443,21 +443,21 @@ uint32_t get_display_mode_list(Session& s, Call& call, uint64_t arg) {
 
 uint32_t set_display_mode(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_set_display_mode)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_set_display_mode)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(0);
   const dxgk::Handle primary = b.u32(4);
   if (device == 0 || primary == 0) return kStatusInvalidParameter;
   Locked g(s);
   DeviceRecord* rec = s.state().find_device(device);
-  if (!rec) return status::kInvalidHandle;
+  if (!rec) [[unlikely]] return status::kInvalidHandle;
   dxgk::AllocationInfo info;
   uint32_t st = s.kernel().query_allocation(s.pid(), primary, &info);
-  if (st != status::kSuccess) return st;
+  if (st != status::kSuccess) [[unlikely]] return st;
   if (!(info.desc.flags & dxgk::kAllocPresent)) return kStatusInvalidParameter;
   // The display takes the mode of the primary allocation's size. The adapter handle the device was made from may be closed by now: use a handle of our own.
   dxgk::Handle adapter = 0;
   st = s.kernel().open_adapter_from_index(s.pid(), rec->adapter_index, &adapter);
-  if (st != status::kSuccess) return st;
+  if (st != status::kSuccess) [[unlikely]] return st;
   uint32_t count = 0;
   st = s.kernel().display_mode_count(s.pid(), adapter, &count);
   if (st == status::kSuccess) {
@@ -476,7 +476,7 @@ uint32_t set_display_mode(Session& s, Call& call, uint64_t arg) {
 
 uint32_t wait_for_vertical_blank(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_wait_vblank)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_wait_vblank)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle adapter = b.u32(0);
   const dxgk::Handle device = b.u32(4);
   if ((adapter == 0 && device == 0) || b.u32(8) != 0) return kStatusInvalidParameter;
@@ -504,15 +504,15 @@ uint32_t wait_for_vertical_blank(Session& s, Call& call, uint64_t arg) {
 // mode's height.
 uint32_t get_scan_line(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_get_scan_line)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_get_scan_line)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle adapter = b.u32(0);
   if (adapter == 0 || b.u32(4) != 0) return kStatusInvalidParameter;
   uint32_t index = 0;
   uint32_t st = s.kernel().current_display_mode(s.pid(), adapter, &index);
-  if (st != status::kSuccess) return st;
+  if (st != status::kSuccess) [[unlikely]] return st;
   dxgk::DisplayModeInfo m;
   st = s.kernel().display_mode(s.pid(), adapter, index, &m);
-  if (st != status::kSuccess) return st;
+  if (st != status::kSuccess) [[unlikely]] return st;
   constexpr uint64_t kFrameNs = 1000000000ull / kRefreshHz;
   const uint64_t lines = uint64_t{m.height} + (m.height / 20 ? m.height / 20 : 1);
   const uint64_t line = (call.process().host().monotonic_ns() % kFrameNs) * lines / kFrameNs;
@@ -523,13 +523,13 @@ uint32_t get_scan_line(Session& s, Call& call, uint64_t arg) {
 
 uint32_t set_queued_limit(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_set_queued_limit)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_set_queued_limit)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(0);
   const uint32_t type = b.u32(4);
   if (device == 0) return kStatusInvalidParameter;
   Locked g(s);
   DeviceRecord* rec = s.state().find_device(device);
-  if (!rec) return status::kInvalidHandle;
+  if (!rec) [[unlikely]] return status::kInvalidHandle;
   if (type == 1) {      // D3DKMT_SET_QUEUEDLIMIT_PRESENT
     const uint32_t limit = b.u32(8);
     if (limit == 0 || limit > 16) return kStatusInvalidParameter;
@@ -542,7 +542,7 @@ uint32_t set_queued_limit(Session& s, Call& call, uint64_t arg) {
 
 uint32_t wait_for_idle(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_handle)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_handle)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(0);
   if (device == 0) return kStatusInvalidParameter;
   Process& p = call.process();
@@ -550,7 +550,7 @@ uint32_t wait_for_idle(Session& s, Call& call, uint64_t arg) {
     bool idle = true;
     {
       Locked g(s);
-      if (!s.state().find_device(device)) return status::kInvalidHandle;
+      if (!s.state().find_device(device)) [[unlikely]] return status::kInvalidHandle;
       for (ContextRecord& c : s.state().contexts.view()) {
         if (c.device != device) continue;
         bool done = true;
@@ -571,7 +571,7 @@ uint32_t wait_for_idle(Session& s, Call& call, uint64_t arg) {
 
 uint32_t trim_process_commitment(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_trim_process_commitment)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_trim_process_commitment)) [[unlikely]] return load_failure(arg);
   const uint64_t process = b.u64(0);
   if (process != 0 && process != ~uint64_t{0}) return kStatusNotSupported;
   Locked g(s);
@@ -587,14 +587,14 @@ uint32_t trim_process_commitment(Session& s, Call& call, uint64_t arg) {
 
 uint32_t set_vidpn_source_owner(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_set_vidpn_source_owner)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_set_vidpn_source_owner)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(0);
   const uint64_t types_ptr = b.u64(8), sources_ptr = b.u64(16);
   const uint32_t count = b.u32(24);
   if (device == 0 || count > 1) return kStatusInvalidParameter;      // (one source per adapter)
   Locked g(s);
   DeviceRecord* rec = s.state().find_device(device);
-  if (!rec) return status::kInvalidHandle;
+  if (!rec) [[unlikely]] return status::kInvalidHandle;
   if (count == 0) {
     // No list: the device gives up everything it owns.
     release_source_owner(s.pid(), device);
@@ -609,18 +609,18 @@ uint32_t set_vidpn_source_owner(Session& s, Call& call, uint64_t arg) {
 
 uint32_t check_vidpn_exclusive_ownership(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_check_vidpn_exclusive_ownership)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_check_vidpn_exclusive_ownership)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle adapter = b.u32(0);
   if (adapter == 0 || b.u32(4) != 0) return kStatusInvalidParameter;
   Locked g(s);
   uint32_t index = 0;
-  if (!adapter_index(s, adapter, &index)) return status::kInvalidHandle;
+  if (!adapter_index(s, adapter, &index)) [[unlikely]] return status::kInvalidHandle;
   return source_is_exclusive(index) ? kStatusPresentOccluded : status::kSuccess;
 }
 
 uint32_t evict(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_evict)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_evict)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(0);
   const uint32_t count = b.u32(4);
   const uint64_t list = b.u64(8);
@@ -628,10 +628,10 @@ uint32_t evict(Session& s, Call& call, uint64_t arg) {
   List<dxgk::Handle> handles(s.allocator());
   if (!read_u32_array(call, list, count, &handles)) return kStatusAccessViolation;
   Locked g(s);
-  if (!s.state().find_device(device)) return status::kInvalidHandle;
+  if (!s.state().find_device(device)) [[unlikely]] return status::kInvalidHandle;
   for (dxgk::Handle h : handles.view()) {
     AllocationRecord* rec = s.state().find_allocation(h);
-    if (!rec || rec->device != device) return status::kInvalidHandle;
+    if (!rec || rec->device != device) [[unlikely]] return status::kInvalidHandle;
   }
   return s.kernel().evict(s.pid(), device, ArrayView<const dxgk::Handle>(handles.view()));
 }

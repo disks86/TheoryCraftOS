@@ -53,14 +53,14 @@ bool fail(String* message, StringView text) {
 // The program file, whole.
 bool read_program(filesystem::IFileSystem& files, StringView path, ByteBuffer* out, String* message) {
   UniquePointer<filesystem::IFile> file;
-  if (files.open_file(path, filesystem::OpenMode::Read, &file) != filesystem::Status::Ok) return fail(message, "cannot open the program");
+  if (files.open_file(path, filesystem::OpenMode::Read, &file) != filesystem::Status::Ok) [[unlikely]] return fail(message, "cannot open the program");
   const uint64_t size = file->size();
-  if (size == 0 || size > kMaxProgramBytes) return fail(message, "the program file is empty or too big");
-  if (!out->put_zeros(size)) return fail(message, "not enough memory to load the program");
+  if (size == 0 || size > kMaxProgramBytes) [[unlikely]] return fail(message, "the program file is empty or too big");
+  if (!out->put_zeros(size)) [[unlikely]] return fail(message, "not enough memory to load the program");
   ByteView bytes = out->writable_view();
   for (uint64_t done = 0; done < size;) {
     uint64_t got = 0;
-    if (file->read(done, bytes.subview(done, size - done < (1u << 20) ? size - done : (1u << 20)), &got) != filesystem::Status::Ok || got == 0) return fail(message, "cannot read the program");
+    if (file->read(done, bytes.subview(done, size - done < (1u << 20) ? size - done : (1u << 20)), &got) != filesystem::Status::Ok || got == 0) [[unlikely]] return fail(message, "cannot read the program");
     done += got;
   }
   return true;

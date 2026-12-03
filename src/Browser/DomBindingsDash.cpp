@@ -45,7 +45,7 @@ NATIVE(dash_info) {
   if (!client || !client->manifest()) return true;
   JsObject* o = vm.new_plain();
   JsObject* streams = vm.new_array();
-  if (!o || !streams) return oom(vm);
+  if (!o || !streams) [[unlikely]] return oom(vm);
   const media::DashManifest& m = *client->manifest();
   vm.define_named(o, "dynamic", bool_value(m.dynamic));
   vm.define_named(o, "duration", num_value(m.duration_us >= 0 ? static_cast<double>(m.duration_us) / 1e6 : -1));
@@ -59,7 +59,7 @@ NATIVE(dash_info) {
   for (uint32_t s = 0; s < client->stream_count(); ++s) {
     JsObject* st = vm.new_plain();
     JsObject* qualities = vm.new_array();
-    if (!st || !qualities) return oom(vm);
+    if (!st || !qualities) [[unlikely]] return oom(vm);
     vm.define_named(st, "kind", str_value(vm, client->stream_kind(s)));
     vm.define_named(st, "auto", bool_value(client->auto_switch(s)));
     vm.define_named(st, "quality", num_value(client->current_quality(s)));
@@ -68,16 +68,16 @@ NATIVE(dash_info) {
       media::DashClient::QualityInfo info(vm.allocator());
       if (!client->quality_info(s, q, &info)) continue;
       JsObject* qo = vm.new_plain();
-      if (!qo) return oom(vm);
+      if (!qo) [[unlikely]] return oom(vm);
       vm.define_named(qo, "id", str_value(vm, info.id.view()));
       vm.define_named(qo, "bandwidth", num_value(static_cast<double>(info.bandwidth)));
       vm.define_named(qo, "width", num_value(info.width));
       vm.define_named(qo, "height", num_value(info.height));
       vm.define_named(qo, "codecs", str_value(vm, info.codecs.view()));
-      if (!vm.array_push(qualities, Value::make_object(qo))) return oom(vm);
+      if (!vm.array_push(qualities, Value::make_object(qo))) [[unlikely]] return oom(vm);
     }
     vm.define_named(st, "qualities", Value::make_object(qualities));
-    if (!vm.array_push(streams, Value::make_object(st))) return oom(vm);
+    if (!vm.array_push(streams, Value::make_object(st))) [[unlikely]] return oom(vm);
   }
   vm.define_named(o, "streams", Value::make_object(streams));
   *result = Value::make_object(o);

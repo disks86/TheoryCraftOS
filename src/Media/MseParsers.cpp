@@ -78,7 +78,7 @@ class Mp4Parser final : public IMseParser {
   explicit Mp4Parser(allocators::IAllocator& allocator) : allocator_(allocator), pending_(allocator), tracks_(allocator), next_dts_(allocator) {}
 
   bool append(ConstByteView bytes, IMseSink& sink) override {
-    if (!pending_.append(bytes)) return false;
+    if (!pending_.append(bytes)) [[unlikely]] return false;
     const bool ok = process(sink);
     // drop what was consumed
     if (consumed_ > 0) {
@@ -118,7 +118,7 @@ class Mp4Parser final : public IMseParser {
       if (size < header || size > kMaxBox) return false;
       if (data.size() < size) return true;   // the rest is on its way
       if (type == fourcc("moov")) {
-        if (!parse_moov(data.subview(header, size - header), sink)) return false;
+        if (!parse_moov(data.subview(header, size - header), sink)) [[unlikely]] return false;
         consumed_ += size;
       } else if (type == fourcc("moof")) {
         // the media data follows: both are needed
@@ -138,7 +138,7 @@ class Mp4Parser final : public IMseParser {
         if (next_type != fourcc("mdat") || next_size < next_header || next_size > kMaxBox) return false;
         if (after.size() < next_size) return true;
         if (!tracks_ready_) return false;   // media before the initialization segment
-        if (!parse_moof(data.first(size + next_size), size, size + next_header, sink)) return false;
+        if (!parse_moof(data.first(size + next_size), size, size + next_header, sink)) [[unlikely]] return false;
         consumed_ += size + next_size;
       } else {
         consumed_ += size;   // ftyp, styp, sidx, emsg, free, an mdat that no moof asked for ...
@@ -149,7 +149,7 @@ class Mp4Parser final : public IMseParser {
   // --- the initialization segment
   bool parse_moov(ConstByteView body, IMseSink& sink) {
     auto init = UniquePointer<MseInit>::make(allocator_, allocator_);
-    if (!init) return false;
+    if (!init) [[unlikely]] return false;
     uint32_t movie_timescale = 0;
     uint64_t movie_duration = 0;
     uint64_t fragment_duration = 0;
@@ -189,7 +189,7 @@ class Mp4Parser final : public IMseParser {
             d.duration = t.be32();
             d.size = t.be32();
             d.flags = t.be32();
-            if (t.ok() && !defaults.push_back(d)) return false;
+            if (t.ok() && !defaults.push_back(d)) [[unlikely]] return false;
           } else if (inner.type == fourcc("mehd")) {
             const uint8_t version = t.u8();
             t.skip(3);
@@ -210,7 +210,7 @@ class Mp4Parser final : public IMseParser {
         info.default_size = d.size;
         info.default_flags = d.flags;
       }
-      if (init->tracks.count() < 8 && !init->tracks.push_back(info)) return false;
+      if (init->tracks.count() < 8 && !init->tracks.push_back(info)) [[unlikely]] return false;
     }
     if (init->tracks.count() == 0) return false;
     const uint64_t shown = have_fragment_duration ? fragment_duration : movie_duration;
@@ -219,7 +219,7 @@ class Mp4Parser final : public IMseParser {
     tracks_.clear();
     next_dts_.clear();
     for (const MseTrackInfo& t : init->tracks.view()) {
-      if (!tracks_.push_back(t) || !next_dts_.push_back(int64_t{0})) return false;
+      if (!tracks_.push_back(t) || !next_dts_.push_back(int64_t{0})) [[unlikely]] return false;
     }
     tracks_ready_ = true;
     return sink.init_segment(util::move(init));
@@ -243,7 +243,7 @@ class Mp4Parser final : public IMseParser {
         t.skip(8 + 8 + 36);
         tkhd_width = t.be32() >> 16;
         tkhd_height = t.be32() >> 16;
-        if (!t.ok()) return false;
+        if (!t.ok()) [[unlikely]] return false;
       } else if (box.type == fourcc("mdia")) {
         ByteReader m(box.body);
         BoxRef inner;
@@ -254,7 +254,7 @@ class Mp4Parser final : public IMseParser {
             d.skip(3);
             d.skip(version == 1 ? 16 : 8);
             info->timescale = d.be32();
-            if (!d.ok()) return false;
+            if (!d.ok()) [[unlikely]] return false;
           } else if (inner.type == fourcc("hdlr")) {
             ByteReader d(inner.body);
             d.skip(8);
@@ -326,7 +326,7 @@ class Mp4Parser final : public IMseParser {
         first_child += version == 1 ? 16 : version == 2 ? 36 : 0;
       }
     }
-    if (first_child > body.size()) return false;
+    if (first_child > body.size()) [[unlikely]] return false;
     ConstByteView sinf;
     uint64_t sinf_at = 0;
     {
@@ -344,13 +344,13 @@ class Mp4Parser final : public IMseParser {
     }
     if (sinf.empty()) return false;
     uint32_t original = 0;
-    if (!parse_sinf(sinf, &info->protection, &original)) return false;
+    if (!parse_sinf(sinf, &info->protection, &original)) [[unlikely]] return false;
     info->codec = original;
     // the entry again: header, the body up to the 'sinf', what follows it
     const uint64_t new_entry = entry_size - sinf_size_;
     if (!put32(out, static_cast<uint32_t>(16 + new_entry)) || !out->append(stsd.subview(4, 4)) || !out->append(stsd.subview(8, 4)) || !put32(out, 1)) return false;
     if (!put32(out, static_cast<uint32_t>(new_entry)) || !put32(out, original)) return false;
-    if (!out->append(body.first(sinf_at)) || !out->append(body.subview(sinf_at + sinf_size_))) return false;
+    if (!out->append(body.first(sinf_at)) || !out->append(body.subview(sinf_at + sinf_size_))) [[unlikely]] return false;
     return true;
   }
 
@@ -367,7 +367,7 @@ class Mp4Parser final : public IMseParser {
       } else if (box.type == fourcc("schm")) {
         b.skip(4);
         const uint32_t scheme = b.be32();
-        if (!b.ok()) return false;
+        if (!b.ok()) [[unlikely]] return false;
         p->scheme = scheme == fourcc("cenc") ? MseScheme::Cenc : scheme == fourcc("cens") ? MseScheme::Cens : scheme == fourcc("cbc1") ? MseScheme::Cbc1 : scheme == fourcc("cbcs") ? MseScheme::Cbcs : MseScheme::None;
         if (p->scheme == MseScheme::None) return false;   // (a protection scheme this machine does not know)
       } else if (box.type == fourcc("schi")) {
@@ -413,12 +413,12 @@ class Mp4Parser final : public IMseParser {
       ByteReader scan(moof.body);
       ByteBuffer pssh(allocator_);
       while (next_box(scan, &box))
-        if (box.type == fourcc("pssh") && !pssh.append(box.whole)) return false;
+        if (box.type == fourcc("pssh") && !pssh.append(box.whole)) [[unlikely]] return false;
       if (pssh.size() > 0) sink.protection_data(pssh.view());
     }
     while (next_box(inside, &box)) {
       if (box.type != fourcc("traf")) continue;
-      if (!parse_traf(box.body, whole, data_start, &previous_end, first_traf, sink)) return false;
+      if (!parse_traf(box.body, whole, data_start, &previous_end, first_traf, sink)) [[unlikely]] return false;
       first_traf = false;
     }
     return true;
@@ -468,7 +468,7 @@ class Mp4Parser final : public IMseParser {
       if (flags & 0x8) { default_duration = t.be32(); have_duration = true; }
       if (flags & 0x10) { default_size = t.be32(); have_size = true; }
       if (flags & 0x20) { default_flags = t.be32(); have_flags = true; }
-      if (!t.ok()) return false;
+      if (!t.ok()) [[unlikely]] return false;
     }
     uint32_t track_index = 0;
     bool known = false;
@@ -546,14 +546,14 @@ class Mp4Parser final : public IMseParser {
         Run run;
         run.count = g.be32();
         run.index = g.be32();
-        if (!g.ok() || !runs.push_back(run)) return false;
+        if (!g.ok() || !runs.push_back(run)) [[unlikely]] return false;
       }
     }
     if (protected_track && !senc.empty()) {
       const uint32_t vf = senc_reader.be32();
       senc_subsamples = (vf & 2) != 0;
       senc_samples = senc_reader.be32();
-      if (!senc_reader.ok()) return false;
+      if (!senc_reader.ok()) [[unlikely]] return false;
       // Some muxers (FFmpeg's, for one) write the entries of the fragments before this one in front of its own: the box then has more entries than the
       // fragment has samples, and the last ones are the ones that are meant.
       uint64_t total = 0;
@@ -572,7 +572,7 @@ class Mp4Parser final : public IMseParser {
             senc_reader.skip(uint64_t{subsamples} * 6);
           }
         }
-        if (!senc_reader.ok()) return false;
+        if (!senc_reader.ok()) [[unlikely]] return false;
         senc_samples = static_cast<uint32_t>(total);
       }
     }
@@ -688,7 +688,7 @@ class Mp4Parser final : public IMseParser {
       const uint8_t version = t.u8();
       const uint32_t trun_flags = t.be16() << 8 | t.u8();
       const uint32_t count = t.be32();
-      if (!t.ok()) return false;
+      if (!t.ok()) [[unlikely]] return false;
       int64_t data_offset = 0;
       bool have_offset = false;
       if (trun_flags & 0x1) {
@@ -701,7 +701,7 @@ class Mp4Parser final : public IMseParser {
         first_flags = t.be32();
         have_first_flags = true;
       }
-      if (!t.ok()) return false;
+      if (!t.ok()) [[unlikely]] return false;
       const uint64_t per_sample = 4u * (((trun_flags & 0x100) != 0) + ((trun_flags & 0x200) != 0) + ((trun_flags & 0x400) != 0) + ((trun_flags & 0x800) != 0));
       if (count > (1u << 22) || (per_sample && uint64_t{count} > t.remaining() / per_sample)) return false;
       int64_t position = have_offset ? static_cast<int64_t>(base_offset) + data_offset : static_cast<int64_t>(cursor);
@@ -712,7 +712,7 @@ class Mp4Parser final : public IMseParser {
         if (i == 0 && have_first_flags) sample_flags = first_flags;
         int64_t cto = 0;
         if (trun_flags & 0x800) cto = version == 0 ? int64_t{t.be32()} : int64_t{static_cast<int32_t>(t.be32())};
-        if (!t.ok()) return false;
+        if (!t.ok()) [[unlikely]] return false;
         if (position < static_cast<int64_t>(data_start) || static_cast<uint64_t>(position) > whole.size() || size > whole.size() - static_cast<uint64_t>(position)) return false;
         const int64_t pts_ticks = dts_ticks + cto;
         const int64_t dts_us = ticks_to_us(dts_ticks, info.timescale);
@@ -762,7 +762,7 @@ class WebmParser final : public IMseParser {
   explicit WebmParser(allocators::IAllocator& allocator) : allocator_(allocator), pending_(allocator), scratch_(allocator), tracks_(allocator) {}
 
   bool append(ConstByteView bytes, IMseSink& sink) override {
-    if (!pending_.append(bytes)) return false;
+    if (!pending_.append(bytes)) [[unlikely]] return false;
     const bool ok = process(sink);
     if (consumed_ > 0) {
       ByteView all = pending_.writable_view();
@@ -872,17 +872,17 @@ class WebmParser final : public IMseParser {
   static bool vpx_entry(ByteBuffer* out, const char* type, uint32_t width, uint32_t height) {
     const uint32_t entry = 8 + 78 + 8 + 12;
     const uint8_t vpcc[12] = {1, 0, 0, 0, 0, 10, 0x82, 2, 2, 2, 0, 0};   // version 1, profile 0, level 1.0, 8 bit 4:2:0, unspecified colour, no init data
-    if (!put_u32(out, 16 + entry) || !out->append(ConstByteView(reinterpret_cast<const uint8_t*>("stsd"), 4)) || !put_u32(out, 0) || !put_u32(out, 1)) return false;
-    if (!put_u32(out, entry) || !out->append(ConstByteView(reinterpret_cast<const uint8_t*>(type), 4)) || !out->put_zeros(6)) return false;
+    if (!put_u32(out, 16 + entry) || !out->append(ConstByteView(reinterpret_cast<const uint8_t*>("stsd"), 4)) || !put_u32(out, 0) || !put_u32(out, 1)) [[unlikely]] return false;
+    if (!put_u32(out, entry) || !out->append(ConstByteView(reinterpret_cast<const uint8_t*>(type), 4)) || !out->put_zeros(6)) [[unlikely]] return false;
     const uint8_t head[] = {0, 1};   // data reference index
-    if (!out->append(ConstByteView(head, 2)) || !out->put_zeros(16)) return false;
+    if (!out->append(ConstByteView(head, 2)) || !out->put_zeros(16)) [[unlikely]] return false;
     const uint8_t size[] = {static_cast<uint8_t>(width >> 8), static_cast<uint8_t>(width), static_cast<uint8_t>(height >> 8), static_cast<uint8_t>(height)};
-    if (!out->append(ConstByteView(size, 4)) || !put_u32(out, 0x00480000) || !put_u32(out, 0x00480000) || !put_u32(out, 0)) return false;
+    if (!out->append(ConstByteView(size, 4)) || !put_u32(out, 0x00480000) || !put_u32(out, 0x00480000) || !put_u32(out, 0)) [[unlikely]] return false;
     const uint8_t frames[] = {0, 1};
-    if (!out->append(ConstByteView(frames, 2)) || !out->put_zeros(32)) return false;
+    if (!out->append(ConstByteView(frames, 2)) || !out->put_zeros(32)) [[unlikely]] return false;
     const uint8_t depth[] = {0, 0x18, 0xFF, 0xFF};
-    if (!out->append(ConstByteView(depth, 4))) return false;
-    if (!put_u32(out, 20) || !out->append(ConstByteView(reinterpret_cast<const uint8_t*>("vpcC"), 4)) || !out->append(ConstByteView(vpcc, 12))) return false;
+    if (!out->append(ConstByteView(depth, 4))) [[unlikely]] return false;
+    if (!put_u32(out, 20) || !out->append(ConstByteView(reinterpret_cast<const uint8_t*>("vpcC"), 4)) || !out->append(ConstByteView(vpcc, 12))) [[unlikely]] return false;
     return true;
   }
 
@@ -891,23 +891,23 @@ class WebmParser final : public IMseParser {
     static const uint8_t minimal[4] = {0x81, 0, 0, 0};   // version 1, profile 0, level 0: the configuration comes with the stream
     if (record.size() < 4 || record.size() > 4096) record = ConstByteView(minimal, 4);
     const uint32_t entry = 8 + 78 + 8 + static_cast<uint32_t>(record.size());
-    if (!put_u32(out, 16 + entry) || !out->append(ConstByteView(reinterpret_cast<const uint8_t*>("stsd"), 4)) || !put_u32(out, 0) || !put_u32(out, 1)) return false;
-    if (!put_u32(out, entry) || !out->append(ConstByteView(reinterpret_cast<const uint8_t*>("av01"), 4)) || !out->put_zeros(6)) return false;
+    if (!put_u32(out, 16 + entry) || !out->append(ConstByteView(reinterpret_cast<const uint8_t*>("stsd"), 4)) || !put_u32(out, 0) || !put_u32(out, 1)) [[unlikely]] return false;
+    if (!put_u32(out, entry) || !out->append(ConstByteView(reinterpret_cast<const uint8_t*>("av01"), 4)) || !out->put_zeros(6)) [[unlikely]] return false;
     const uint8_t head[] = {0, 1};   // data reference index
-    if (!out->append(ConstByteView(head, 2)) || !out->put_zeros(16)) return false;
+    if (!out->append(ConstByteView(head, 2)) || !out->put_zeros(16)) [[unlikely]] return false;
     const uint8_t size[] = {static_cast<uint8_t>(width >> 8), static_cast<uint8_t>(width), static_cast<uint8_t>(height >> 8), static_cast<uint8_t>(height)};
-    if (!out->append(ConstByteView(size, 4)) || !put_u32(out, 0x00480000) || !put_u32(out, 0x00480000) || !put_u32(out, 0)) return false;
+    if (!out->append(ConstByteView(size, 4)) || !put_u32(out, 0x00480000) || !put_u32(out, 0x00480000) || !put_u32(out, 0)) [[unlikely]] return false;
     const uint8_t frames[] = {0, 1};
-    if (!out->append(ConstByteView(frames, 2)) || !out->put_zeros(32)) return false;
+    if (!out->append(ConstByteView(frames, 2)) || !out->put_zeros(32)) [[unlikely]] return false;
     const uint8_t depth[] = {0, 0x18, 0xFF, 0xFF};
-    if (!out->append(ConstByteView(depth, 4))) return false;
-    if (!put_u32(out, 8 + static_cast<uint32_t>(record.size())) || !out->append(ConstByteView(reinterpret_cast<const uint8_t*>("av1C"), 4)) || !out->append(record)) return false;
+    if (!out->append(ConstByteView(depth, 4))) [[unlikely]] return false;
+    if (!put_u32(out, 8 + static_cast<uint32_t>(record.size())) || !out->append(ConstByteView(reinterpret_cast<const uint8_t*>("av1C"), 4)) || !out->append(record)) [[unlikely]] return false;
     return true;
   }
 
   bool parse_tracks(ConstByteView body, IMseSink& sink) {
     auto init = UniquePointer<MseInit>::make(allocator_, allocator_);
-    if (!init) return false;
+    if (!init) [[unlikely]] return false;
     tracks_.clear();
     for (UniquePointer<Waiting>& w : waiting_)
       if (w) w->valid = false;
@@ -917,7 +917,7 @@ class WebmParser final : public IMseParser {
       uint64_t size;
       bool unknown;
       if (ebml_header(body.subview(at), &id, &size, &unknown, &length) != 1 || unknown || size > body.size() - at - length) return false;
-      if (id == kIdTrackEntry && !parse_entry(body.subview(at + length, size), init.get())) return false;
+      if (id == kIdTrackEntry && !parse_entry(body.subview(at + length, size), init.get())) [[unlikely]] return false;
       at += length + size;
     }
     if (init->tracks.count() == 0) return false;   // (nothing in it that can be played)
@@ -1030,7 +1030,7 @@ class WebmParser final : public IMseParser {
       else if (id == kIdCodecPrivate) priv = v;
       else if (id == kIdDefaultDuration) track.default_duration_us = static_cast<int64_t>(ebml_uint(v) / 1000);
       else if (id == kIdContentEncodings) {
-        if (!parse_encodings(v, &encoding)) return false;
+        if (!parse_encodings(v, &encoding)) [[unlikely]] return false;
       }
       else if (id == kIdVideo || id == kIdAudio) {
         uint64_t p = 0;
@@ -1086,7 +1086,7 @@ class WebmParser final : public IMseParser {
       if (opus && priv.size() < 19) {   // (no 'OpusHead': one is made, the way the standard's defaults say)
         ByteBuffer head(allocator_);
         const uint8_t bytes[] = {'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, static_cast<uint8_t>(channels), 0x38, 0x01, 0x80, 0xBB, 0, 0, 0, 0, 0};
-        if (!head.append(ConstByteView(bytes, sizeof bytes)) || !init->entries.append(head.view())) return false;
+        if (!head.append(ConstByteView(bytes, sizeof bytes)) || !init->entries.append(head.view())) [[unlikely]] return false;
         info.entry_size = head.size();
       } else {
         if (priv.empty() || !init->entries.append(priv)) return false;
@@ -1108,7 +1108,7 @@ class WebmParser final : public IMseParser {
     for (uint32_t i = 0; i < encoding.strip_size; ++i) track.strip[i] = encoding.strip[i];
     if (info.id == 0 || init->tracks.count() >= 8) return false;
     track.kind = info.kind;
-    if (!tracks_.push_back(track) || !init->tracks.push_back(info)) return false;
+    if (!tracks_.push_back(track) || !init->tracks.push_back(info)) [[unlikely]] return false;
     return true;
   }
 
@@ -1140,7 +1140,7 @@ class WebmParser final : public IMseParser {
     if (!ebml_vint(r, &number)) return false;
     const int16_t relative = static_cast<int16_t>(r.be16());
     const uint8_t flags = r.u8();
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     uint32_t track_index = 0;
     bool found = false;
     for (uint32_t i = 0; i < tracks_.count(); ++i)
@@ -1185,7 +1185,7 @@ class WebmParser final : public IMseParser {
           sizes[i] = static_cast<uint64_t>(size);
         }
       }
-      if (!r.ok()) return false;
+      if (!r.ok()) [[unlikely]] return false;
       const uint64_t rest = r.remaining();
       if (lacing == 2) {   // fixed size
         if (rest % count != 0) return false;
@@ -1199,7 +1199,7 @@ class WebmParser final : public IMseParser {
       sizes[count - 1] = rest - used;
       for (uint32_t i = 0; i < count; ++i) {
         frames[i] = r.take(sizes[i]);
-        if (!r.ok()) return false;
+        if (!r.ok()) [[unlikely]] return false;
       }
     }
     // when it is: the cluster's time and the block's, in ticks of the timecode scale
@@ -1220,7 +1220,7 @@ class WebmParser final : public IMseParser {
         if (!unprotect(track, &data, &crypto, &protection)) return false;
       } else if (track.compression == 1) {   // header stripping: the bytes every frame began with are put back
         scratch_.clear();
-        if (!scratch_.append(ConstByteView(track.strip, track.strip_size)) || !scratch_.append(data)) return false;
+        if (!scratch_.append(ConstByteView(track.strip, track.strip_size)) || !scratch_.append(data)) [[unlikely]] return false;
         data = scratch_.view();
       } else if (track.compression == 2) {
         scratch_.clear();
@@ -1270,7 +1270,7 @@ class WebmParser final : public IMseParser {
     p->protect = protection != nullptr;
     if (protection) {
       p->crypto = *protection;
-      if (!p->subsamples.append(protection->subsamples)) return false;
+      if (!p->subsamples.append(protection->subsamples)) [[unlikely]] return false;
     }
     return p->data.append(data);
   }
@@ -1281,7 +1281,7 @@ class WebmParser final : public IMseParser {
   bool unprotect(const Track& track, ConstByteView* data, MseSampleCrypto* crypto, const MseSampleCrypto** protection) {
     ByteReader r(*data);
     const uint8_t signal = r.u8();
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     if (!(signal & 1)) {   // in the clear
       *data = r.rest();
       return true;
@@ -1294,7 +1294,7 @@ class WebmParser final : public IMseParser {
       partitions = r.u8();
       for (uint32_t i = 0; i < partitions; ++i) offsets[i] = r.be32();
     }
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     const ConstByteView payload = r.rest();
     crypto->scheme = MseScheme::Cenc;
     for (uint32_t i = 0; i < 16; ++i) crypto->kid[i] = track.kid[i];
@@ -1317,18 +1317,18 @@ class WebmParser final : public IMseParser {
           if (i == partitions) {   // the last partition is clear: a subsample with nothing encrypted
             while (clear > 0) {
               const uint64_t part = clear > 0xFFFF ? 0xFFFF : clear;
-              if (!put_subsample(&scratch_, part, 0)) return false;
+              if (!put_subsample(&scratch_, part, 0)) [[unlikely]] return false;
               clear -= part;
               ++count;
             }
           }
         } else {
           while (clear > 0xFFFF) {
-            if (!put_subsample(&scratch_, 0xFFFF, 0)) return false;
+            if (!put_subsample(&scratch_, 0xFFFF, 0)) [[unlikely]] return false;
             clear -= 0xFFFF;
             ++count;
           }
-          if (!put_subsample(&scratch_, clear, length)) return false;
+          if (!put_subsample(&scratch_, clear, length)) [[unlikely]] return false;
           ++count;
         }
         clear_run = !clear_run;
@@ -1366,7 +1366,7 @@ class FramedAudioParser : public IMseParser {
   FramedAudioParser(allocators::IAllocator& allocator, uint32_t codec) : allocator_(allocator), pending_(allocator), codec_(codec) {}
 
   bool append(ConstByteView bytes, IMseSink& sink) override {
-    if (!pending_.append(bytes)) return false;
+    if (!pending_.append(bytes)) [[unlikely]] return false;
     bool ok = true;
     uint64_t at = 0;
     for (;;) {
@@ -1391,7 +1391,7 @@ class FramedAudioParser : public IMseParser {
     const uint64_t left = all.size() - at;
     if (left) all.first(left).copy_from(all.subview(at));
     pending_.truncate(left);
-    if (left > kMaxWaiting) return false;
+    if (left > kMaxWaiting) [[unlikely]] return false;
     return ok;
   }
   void reset() override {
@@ -1419,7 +1419,7 @@ class FramedAudioParser : public IMseParser {
         epoch_samples_ = 0;
       }
       auto init = UniquePointer<MseInit>::make(allocator_, allocator_);
-      if (!init) return false;
+      if (!init) [[unlikely]] return false;
       MseTrackInfo info;
       info.id = 1;
       info.container = kContainerRaw;
@@ -1428,8 +1428,8 @@ class FramedAudioParser : public IMseParser {
       info.timescale = f.sample_rate;
       info.channels = f.channels;
       info.sample_rate = f.sample_rate;
-      if (!init->tracks.push_back(info)) return false;
-      if (!sink.init_segment(util::move(init))) return false;
+      if (!init->tracks.push_back(info)) [[unlikely]] return false;
+      if (!sink.init_segment(util::move(init))) [[unlikely]] return false;
       announced_ = true;
       rate_ = f.sample_rate;
       channels_ = f.channels;

@@ -270,10 +270,10 @@ bool RtsxHost::switch_clock(uint32_t hz) {
   uint32_t card = initial ? 30 : hz / 1000000;
   if (card == 0) card = 1;
   uint32_t clk = initial ? card : card * 2;
-  if (!write_register(kSdCfg1, kSdClkDivideMask, initial ? kSdClkDivide128 : kSdClkDivide0)) return false;
+  if (!write_register(kSdCfg1, kSdClkDivideMask, initial ? kSdClkDivide128 : kSdClkDivide0)) [[unlikely]] return false;
   if (clk <= 2) return false;
   uint32_t n = clk - 2;
-  if (n > kMaxDivN) return false;
+  if (n > kMaxDivN) [[unlikely]] return false;
   uint32_t mcu = 125 / clk + 3;
   if (mcu > 15) mcu = 15;
   uint32_t div = 1;
@@ -293,7 +293,7 @@ bool RtsxHost::switch_clock(uint32_t hz) {
   write(kSsCtl1, kSscRstb, kSscRstb);
   if (!send(2000)) return false;
   delay_us(130);
-  if (!write_register(kClkCtl, kClkLowFreq, 0)) return false;
+  if (!write_register(kClkCtl, kClkLowFreq, 0)) [[unlikely]] return false;
   clock_hz_ = hz;
   return true;
 }
@@ -478,7 +478,7 @@ bool RtsxHost::write_blocks(SdCommand& c, uint32_t block_size, uint32_t blocks, 
   if (!send_card_command(c)) return false;                    // the write command first, with its response; then the data
   const uint32_t bytes = blocks * 512;
   if (blocks == 1) {
-    if (!write_ping_pong(data.data(), bytes)) return false;
+    if (!write_ping_pong(data.data(), bytes)) [[unlikely]] return false;
     begin();
     write(kSdBlockCntL, 0xFF, 1);
     write(kSdBlockCntH, 0xFF, 0);

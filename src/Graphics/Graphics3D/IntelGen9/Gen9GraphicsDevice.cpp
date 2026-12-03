@@ -336,7 +336,7 @@ bool Gen9GraphicsDevice::allocate_region(uint64_t bytes, GpuBuffer* buffer, uint
     memory_.free(buffer->cpu);
     return false;
   }
-  if (!engine_.map_buffer(*buffer, *address)) {
+  if (!engine_.map_buffer(*buffer, *address)) [[unlikely]] {
     addresses_.give(*address, rounded);
     memory_.free(buffer->cpu);
     return false;
@@ -356,7 +356,7 @@ void Gen9GraphicsDevice::free_region(const GpuBuffer& buffer, uint32_t address) 
 IBuffer* Gen9GraphicsDevice::create_buffer(uint64_t size, uint32_t usage) {
   (void)usage;
   Gen9Buffer* buffer = make<Gen9Buffer>(allocator_, size);
-  if (buffer && !allocate_region(size, &buffer->buffer_, &buffer->address_)) {
+  if (buffer && !allocate_region(size, &buffer->buffer_, &buffer->address_)) [[unlikely]] {
     destroy(allocator_, buffer);
     return nullptr;
   }
@@ -381,7 +381,7 @@ IImage* Gen9GraphicsDevice::create_image(const ImageDesc& desc) {
   if (desc.mip_levels == 0 || desc.mip_levels > kMaxMipLevels || desc.mip_levels > mip_level_limit(desc.extent)) return nullptr;
   if (desc.mip_levels > 1 && (depth || desc.usage != kImageSampled)) return nullptr;
   Gen9Image* image = make<Gen9Image>(allocator_, desc);
-  if (!image) return nullptr;
+  if (!image) [[unlikely]] return nullptr;
   // A depth buffer is Y-tiled (rows of tiles of 128 bytes by 32 rows) and opaque to us; a colour image is Y-tiled too, but the CPU addresses it (the memory controller does not
   // swizzle bit 6 on Gen9), and may have a mip chain.
   if (!depth && !hardware::intel_gt::gen9_3d::mip_layout(w, h, desc.mip_levels, /*tiled=*/true, &image->layout_)) {
@@ -390,7 +390,7 @@ IImage* Gen9GraphicsDevice::create_image(const ImageDesc& desc) {
   }
   image->pitch_ = depth ? DepthBuffer::pitch_for(w) : image->layout_.pitch;
   const uint64_t bytes = depth ? DepthBuffer::bytes_for(w, h) : image->layout_.bytes();
-  if (!allocate_region(bytes, &image->buffer_, &image->address_)) {
+  if (!allocate_region(bytes, &image->buffer_, &image->address_)) [[unlikely]] {
     destroy(allocator_, image);
     return nullptr;
   }
@@ -403,7 +403,7 @@ IImage* Gen9GraphicsDevice::create_image(const ImageDesc& desc) {
   }
   if (desc.stencil) {
     // The stencil plane is W-tiled and opaque too; all zeros is a stencil of zero in any layout.
-    if (!allocate_region(StencilBuffer::bytes_for(w, h), &image->stencil_buffer_memory_, &image->stencil_address_)) {
+    if (!allocate_region(StencilBuffer::bytes_for(w, h), &image->stencil_buffer_memory_, &image->stencil_address_)) [[unlikely]] {
       free_region(image->buffer_, image->address_);
       destroy(allocator_, image);
       return nullptr;
@@ -445,7 +445,7 @@ IPipeline* Gen9GraphicsDevice::create_graphics_pipeline(const GraphicsPipelineDe
   // The coloured pair (a float3 position and a float4 colour) or the textured pair (a float3 position and a float2 texture coordinate, one texture).
   const bool textured = vs->program() == EuProgram::TexturedVertex && fs->program() == EuProgram::TexturedFragment;
   const bool colored = vs->program() == EuProgram::ColoredVertex && fs->program() == EuProgram::ColoredFragment;
-  if (!textured && !colored) return nullptr;
+  if (!textured && !colored) [[unlikely]] return nullptr;
   if (desc.texture_count != (textured ? 1u : 0u)) return nullptr;
   if (desc.attribute_count != 2 || desc.varying_count != 1 || desc.vertex_stride == 0 || desc.vertex_stride > 2048) return nullptr;
   int32_t position = -1, color = -1;
@@ -497,7 +497,7 @@ bool Gen9GraphicsDevice::run_draw(const DrawRecord& d, const DrawState& base_sta
   float vx = 0, vy = 0, vw = static_cast<float>(target.width), vh = static_cast<float>(target.height);
   if (d.viewport.width != 0 || d.viewport.height != 0) {
     vx = d.viewport.x, vy = d.viewport.y, vw = d.viewport.width, vh = d.viewport.height;
-    if (!(vx >= 0 && vx <= kMaxDimension && vy >= 0 && vy <= kMaxDimension && vw > 0 && vw <= kMaxDimension && vh > 0 && vh <= kMaxDimension)) return false;
+    if (!(vx >= 0 && vx <= kMaxDimension && vy >= 0 && vy <= kMaxDimension && vw > 0 && vw <= kMaxDimension && vh > 0 && vh <= kMaxDimension)) [[unlikely]] return false;
   }
   DrawState state = base_state;
   state.blend = pd.alpha_blend ? Blend::SourceOver : Blend::None;
@@ -530,7 +530,7 @@ bool Gen9GraphicsDevice::run_draw(const DrawRecord& d, const DrawState& base_sta
   }
   const float min_depth = d.viewport.width != 0 || d.viewport.height != 0 ? d.viewport.min_depth : 0.0f;
   const float max_depth = d.viewport.width != 0 || d.viewport.height != 0 ? d.viewport.max_depth : 1.0f;
-  if (!(min_depth >= 0.0f && max_depth <= 1.0f && min_depth <= max_depth)) return false;
+  if (!(min_depth >= 0.0f && max_depth <= 1.0f && min_depth <= max_depth)) [[unlikely]] return false;
   Rect clip = {static_cast<int32_t>(vx + 0.5f), static_cast<int32_t>(vy + 0.5f), static_cast<int32_t>(vx + vw + 0.5f), static_cast<int32_t>(vy + vh + 0.5f)};
   if (d.has_scissor) {
     const int64_t x1 = d.scissor.x + int64_t{d.scissor.width}, y1 = d.scissor.y + int64_t{d.scissor.height};
@@ -580,14 +580,14 @@ bool Gen9GraphicsDevice::run_draw(const DrawRecord& d, const DrawState& base_sta
       int64_t index = d.first + t + k;
       if (d.indexed) {
         const uint64_t at = d.index_offset + uint64_t{d.first + t + k} * index_size;
-        if (at > indices.size() || index_size > indices.size() - at) return false;
+        if (at > indices.size() || index_size > indices.size() - at) [[unlikely]] return false;
         index = indices[at] | (indices[at + 1] << 8);
         if (index_size == 4) index |= (static_cast<int64_t>(indices[at + 2]) << 16) | (static_cast<int64_t>(indices[at + 3]) << 24);
         index += d.vertex_adjust;
         if (index < 0) return false;
       }
       const uint64_t base = d.vertex_offset + static_cast<uint64_t>(index) * pd.vertex_stride;
-      if (base > vertices.size() || attribute_end > vertices.size() - base) return false;
+      if (base > vertices.size() || attribute_end > vertices.size() - base) [[unlikely]] return false;
       if (vertex_function) {
         // The vertex shader function, with the attributes it reads by location (unset components are 0, 0, 0, 1).
         Vec4 attributes[kBaseVertexAttributes];
@@ -712,7 +712,7 @@ bool Gen9GraphicsDevice::run_pass(const RenderPassBegin& pass, const List<DrawRe
 }
 
 bool Gen9GraphicsDevice::submit(ICommandBuffer* commands) {
-  if (!commands) return false;
+  if (!commands) [[unlikely]] return false;
   const CommandRecorder& recorder = *static_cast<CommandRecorder*>(commands);
   List<DrawRecord> draws(allocator_);
   DrawRecord current;
@@ -741,7 +741,7 @@ bool Gen9GraphicsDevice::submit(ICommandBuffer* commands) {
         break;
       }
       case RecordedCommand::Type::PushConstants: {
-        if (cmd.constants_size > kMaxPushedConstantBytes || cmd.constants_offset > pool.size() || cmd.constants_size > pool.size() - cmd.constants_offset) return false;
+        if (cmd.constants_size > kMaxPushedConstantBytes || cmd.constants_offset > pool.size() || cmd.constants_size > pool.size() - cmd.constants_offset) [[unlikely]] return false;
         for (uint32_t b = 0; b < cmd.constants_size; ++b) current.constants[b] = pool[cmd.constants_offset + b];
         current.constants_size = cmd.constants_size;
         break;
@@ -758,7 +758,7 @@ bool Gen9GraphicsDevice::submit(ICommandBuffer* commands) {
         d.count = cmd.count;
         d.first = cmd.first;
         d.vertex_adjust = cmd.vertex_offset;
-        if (!draws.push_back(d)) return false;
+        if (!draws.push_back(d)) [[unlikely]] return false;
         break;
       }
       case RecordedCommand::Type::Resolve:
@@ -789,7 +789,7 @@ bool Gen9GraphicsDevice::present(IImage* image) {
   // The image is tiled: its rows are gathered into a linear copy for the display.
   const uint32_t w = img->extent().width, h = img->extent().height;
   ArrayView<uint32_t> linear = allocate_view<uint32_t>(allocator_, uint64_t{w} * h);
-  if (linear.empty()) return false;
+  if (linear.empty()) [[unlikely]] return false;
   const bool read = img->read_pixels(linear);
   if (read) {
     display_->blit(0, 0, w, h, linear.data(), w);

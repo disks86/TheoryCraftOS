@@ -101,9 +101,9 @@ DbStatus PostgresConnection::broken(DbStatus status, StringView text) {
 DbStatus PostgresConnection::send_pending() {
   const stream::StreamStatus s = stream_->write(out_.view());
   out_.clear();
-  if (s != stream::StreamStatus::Ok) return broken(from_stream(s), "the connection to the server broke while sending");
+  if (s != stream::StreamStatus::Ok) [[unlikely]] return broken(from_stream(s), "the connection to the server broke while sending");
   const stream::StreamStatus f = stream_->flush();
-  if (f != stream::StreamStatus::Ok) return broken(from_stream(f), "the connection to the server broke while sending");
+  if (f != stream::StreamStatus::Ok) [[unlikely]] return broken(from_stream(f), "the connection to the server broke while sending");
   return DbStatus::Ok;
 }
 
@@ -115,11 +115,11 @@ DbStatus PostgresConnection::read_message(char* type) {
                   s == stream::StreamStatus::TimedOut ? "the server did not answer in time" : "the server closed the connection");
   }
   const uint32_t length = (uint32_t{header[1]} << 24) | (uint32_t{header[2]} << 16) | (uint32_t{header[3]} << 8) | header[4];
-  if (length < 4) return broken(DbStatus::Protocol, "the server sent a message with an impossible length");
+  if (length < 4) [[unlikely]] return broken(DbStatus::Protocol, "the server sent a message with an impossible length");
   const uint64_t body = length - 4;
   // A row can be as big as the whole result may be; anything else is small.
   const uint64_t limit = (header[0] == 'D' ? max_result_bytes_ : 0) + kMaxControlMessage;
-  if (body > limit) return broken(DbStatus::TooLarge, "the server sent a message larger than the limit");
+  if (body > limit) [[unlikely]] return broken(DbStatus::TooLarge, "the server sent a message larger than the limit");
   body_.clear();
   if (body) {
     uint64_t done = 0;
@@ -130,7 +130,7 @@ DbStatus PostgresConnection::read_message(char* type) {
       if (s != stream::StreamStatus::Ok) {
         return broken(s == stream::StreamStatus::TimedOut ? DbStatus::Timeout : DbStatus::ConnectionLost, "the server stopped in the middle of a message");
       }
-      if (!body_.append(ConstByteView(chunk, want))) return broken(DbStatus::OutOfMemory, "out of memory");
+      if (!body_.append(ConstByteView(chunk, want))) [[unlikely]] return broken(DbStatus::OutOfMemory, "out of memory");
       done += want;
     }
   }
@@ -163,13 +163,13 @@ DbStatus PostgresConnection::collect(UniquePointer<IResultSet>* result) {
   for (;;) {
     char type;
     const DbStatus s = read_message(&type);
-    if (s != DbStatus::Ok) return s;
+    if (s != DbStatus::Ok) [[unlikely]] return s;
     MessageReader r(body_.view());
     switch (type) {
       case 'T': {   // RowDescription
         const uint32_t count = r.get16();
         current = UniquePointer<TextResultSet>::make(allocator_, allocator_);
-        if (!current) return broken(DbStatus::OutOfMemory, "out of memory");
+        if (!current) [[unlikely]] return broken(DbStatus::OutOfMemory, "out of memory");
         for (uint32_t i = 0; i < count && r.ok(); ++i) {
           const StringView name = r.get_cstring();
           r.get32();   // table
@@ -178,27 +178,27 @@ DbStatus PostgresConnection::collect(UniquePointer<IResultSet>* result) {
           r.get16();   // size
           r.get32();   // modifier
           r.get16();   // format
-          if (!r.ok() || !current->add_column(name, db_type_for_oid(oid))) return broken(DbStatus::Protocol, "a bad row description from the server");
+          if (!r.ok() || !current->add_column(name, db_type_for_oid(oid))) [[unlikely]] return broken(DbStatus::Protocol, "a bad row description from the server");
         }
-        if (!r.ok()) return broken(DbStatus::Protocol, "a bad row description from the server");
+        if (!r.ok()) [[unlikely]] return broken(DbStatus::Protocol, "a bad row description from the server");
         break;
       }
       case 'D': {   // DataRow
         if (!current || too_large || server_error) break;
         const uint32_t count = r.get16();
-        if (!r.ok() || count != current->column_count() || !current->begin_row()) return broken(DbStatus::Protocol, "a row that does not match its description");
+        if (!r.ok() || count != current->column_count() || !current->begin_row()) [[unlikely]] return broken(DbStatus::Protocol, "a row that does not match its description");
         for (uint32_t i = 0; i < count; ++i) {
           const int32_t length = r.get_i32();
-          if (!r.ok()) return broken(DbStatus::Protocol, "a truncated row");
+          if (!r.ok()) [[unlikely]] return broken(DbStatus::Protocol, "a truncated row");
           bool ok;
           if (length < 0) {
             ok = current->add_null();
           } else {
             const ConstByteView v = r.get_bytes(static_cast<uint64_t>(length));
-            if (!r.ok()) return broken(DbStatus::Protocol, "a truncated row");
+            if (!r.ok()) [[unlikely]] return broken(DbStatus::Protocol, "a truncated row");
             ok = current->add_cell(StringView(v));
           }
-          if (!ok) return broken(DbStatus::OutOfMemory, "out of memory");
+          if (!ok) [[unlikely]] return broken(DbStatus::OutOfMemory, "out of memory");
         }
         if (current->bytes_used() > max_result_bytes_) {   // too much: keep reading (to stay in step with the server) and keep nothing
           too_large = true;
@@ -209,11 +209,11 @@ DbStatus PostgresConnection::collect(UniquePointer<IResultSet>* result) {
       }
       case 'C': {   // CommandComplete
         const StringView tag = r.get_cstring();
-        if (!r.ok()) return broken(DbStatus::Protocol, "a bad command tag from the server");
+        if (!r.ok()) [[unlikely]] return broken(DbStatus::Protocol, "a bad command tag from the server");
         if (!too_large && !server_error) {
           if (!current) {
             current = UniquePointer<TextResultSet>::make(allocator_, allocator_);
-            if (!current) return broken(DbStatus::OutOfMemory, "out of memory");
+            if (!current) [[unlikely]] return broken(DbStatus::OutOfMemory, "out of memory");
           }
           current->set_command(tag, tag_count(tag));
           finished = util::move(current);
@@ -224,7 +224,7 @@ DbStatus PostgresConnection::collect(UniquePointer<IResultSet>* result) {
       case 'I': {   // EmptyQueryResponse
         if (!too_large && !server_error) {
           finished = UniquePointer<TextResultSet>::make(allocator_, allocator_);
-          if (!finished) return broken(DbStatus::OutOfMemory, "out of memory");
+          if (!finished) [[unlikely]] return broken(DbStatus::OutOfMemory, "out of memory");
         }
         break;
       }
@@ -243,7 +243,7 @@ DbStatus PostgresConnection::collect(UniquePointer<IResultSet>* result) {
       case 'Z':   // ReadyForQuery: the answer is complete
         tx_status_ = body_.size() ? static_cast<char>(body_.view()[0]) : 'I';
         if (server_error) return DbStatus::Server;
-        if (too_large) {
+        if (too_large) [[unlikely]] {
           error_.set(DbStatus::TooLarge, "the answer is larger than the connection's limit");
           return DbStatus::TooLarge;
         }
@@ -272,13 +272,13 @@ DbStatus PostgresConnection::encode_parameter(const DbParam& p, String* text, bo
     case DbParam::Kind::Real: return append_double(text, p.real) ? DbStatus::Ok : DbStatus::OutOfMemory;
     case DbParam::Kind::Text:
       for (uint64_t i = 0; i < p.text.size(); ++i)
-        if (p.text[i] == 0) return DbStatus::InvalidArgument;   // PostgreSQL text cannot hold a zero byte
+        if (p.text[i] == 0) [[unlikely]] return DbStatus::InvalidArgument;   // PostgreSQL text cannot hold a zero byte
       return text->append(p.text) ? DbStatus::Ok : DbStatus::OutOfMemory;
     case DbParam::Kind::Bytes: {   // the hex form of bytea
       static const char kHex[] = "0123456789abcdef";
-      if (!text->append("\\x")) return DbStatus::OutOfMemory;
+      if (!text->append("\\x")) [[unlikely]] return DbStatus::OutOfMemory;
       for (uint64_t i = 0; i < p.bytes.size(); ++i)
-        if (!text->push_back(kHex[p.bytes[i] >> 4]) || !text->push_back(kHex[p.bytes[i] & 15])) return DbStatus::OutOfMemory;
+        if (!text->push_back(kHex[p.bytes[i] >> 4]) || !text->push_back(kHex[p.bytes[i] & 15])) [[unlikely]] return DbStatus::OutOfMemory;
       return DbStatus::Ok;
     }
   }
@@ -293,18 +293,18 @@ DbStatus PostgresConnection::execute(StringView sql, ArrayView<const DbParam> pa
   }
   error_.clear();
   for (uint64_t i = 0; i < sql.size(); ++i) {
-    if (sql[i] == 0) {
+    if (sql[i] == 0) [[unlikely]] {
       error_.set(DbStatus::InvalidArgument, "SQL text cannot hold a zero byte");
       return DbStatus::InvalidArgument;
     }
   }
   String text(allocator_);
   uint32_t markers = 0;
-  if (!translate_placeholders(sql, PlaceholderStyle::Numbered, &text, &markers)) {
+  if (!translate_placeholders(sql, PlaceholderStyle::Numbered, &text, &markers)) [[unlikely]] {
     error_.set(DbStatus::OutOfMemory, "out of memory");
     return DbStatus::OutOfMemory;
   }
-  if (markers != params.size()) {
+  if (markers != params.size()) [[unlikely]] {
     String why(allocator_);
     why.append("the SQL has ");
     why.append_uint(markers);
@@ -336,7 +336,7 @@ DbStatus PostgresConnection::execute(StringView sql, ArrayView<const DbParam> pa
     for (uint64_t i = 0; i < params.size(); ++i) {
       bool is_null;
       const DbStatus e = encode_parameter(params[i], &value, &is_null);
-      if (e != DbStatus::Ok) {
+      if (e != DbStatus::Ok) [[unlikely]] {
         out_.clear();
         error_.set(e, e == DbStatus::InvalidArgument ? "a text value cannot hold a zero byte" : "out of memory");
         return e;
@@ -361,14 +361,14 @@ DbStatus PostgresConnection::execute(StringView sql, ArrayView<const DbParam> pa
     w.begin('S');   // Sync
     w.end();
   }
-  if (!w.ok()) {
+  if (!w.ok()) [[unlikely]] {
     out_.clear();
     error_.set(DbStatus::OutOfMemory, "out of memory");
     return DbStatus::OutOfMemory;
   }
   stream_->set_read_timeout(query_timeout_ms_);
   DbStatus s = send_pending();
-  if (s != DbStatus::Ok) return s;
+  if (s != DbStatus::Ok) [[unlikely]] return s;
   return collect(result);
 }
 
@@ -388,10 +388,10 @@ DbStatus PostgresConnection::startup(const ConnectionOptions& options, crypto::I
   pair("application_name", options.application_name.empty() ? StringView("TheoryCraftOS") : options.application_name.view());
   w.put8(0);
   w.end();
-  if (!w.ok()) return broken(DbStatus::OutOfMemory, "out of memory");
+  if (!w.ok()) [[unlikely]] return broken(DbStatus::OutOfMemory, "out of memory");
   stream_->set_read_timeout(options.connect_timeout_ms);
   DbStatus s = send_pending();
-  if (s != DbStatus::Ok) return s;
+  if (s != DbStatus::Ok) [[unlikely]] return s;
   return authenticate(options, random);
 }
 
@@ -401,7 +401,7 @@ DbStatus PostgresConnection::authenticate(const ConnectionOptions& options, cryp
   for (;;) {
     char type;
     DbStatus s = read_message(&type);
-    if (s != DbStatus::Ok) return s;
+    if (s != DbStatus::Ok) [[unlikely]] return s;
     MessageReader r(body_.view());
     if (type == 'E') {
       read_error_fields(body_.view());
@@ -423,25 +423,25 @@ DbStatus PostgresConnection::authenticate(const ConnectionOptions& options, cryp
       tx_status_ = body_.size() ? static_cast<char>(body_.view()[0]) : 'I';
       return DbStatus::Ok;
     }
-    if (type != 'R') return broken(DbStatus::Protocol, "the server sent something unexpected while logging in");
+    if (type != 'R') [[unlikely]] return broken(DbStatus::Protocol, "the server sent something unexpected while logging in");
 
     const uint32_t code = r.get32();
-    if (!r.ok()) return broken(DbStatus::Protocol, "a bad authentication message");
+    if (!r.ok()) [[unlikely]] return broken(DbStatus::Protocol, "a bad authentication message");
     out_.clear();
     MessageWriter w(out_);
     switch (code) {
       case 0: continue;   // AuthenticationOk
       case 3:             // clear text
-        if (options.password.empty()) return broken(DbStatus::AuthFailed, "the server asks for a password and none was given");
+        if (options.password.empty()) [[unlikely]] return broken(DbStatus::AuthFailed, "the server asks for a password and none was given");
         w.begin('p');
         w.put_cstring(options.password.view());
         w.end();
         break;
       case 5: {           // MD5
         const ConstByteView salt = r.get_bytes(4);
-        if (!r.ok()) return broken(DbStatus::Protocol, "a bad authentication message");
-        if (options.password.empty()) return broken(DbStatus::AuthFailed, "the server asks for a password and none was given");
-        if (!md5_password(options.user.view(), options.password.view(), salt, &scratch)) return broken(DbStatus::OutOfMemory, "out of memory");
+        if (!r.ok()) [[unlikely]] return broken(DbStatus::Protocol, "a bad authentication message");
+        if (options.password.empty()) [[unlikely]] return broken(DbStatus::AuthFailed, "the server asks for a password and none was given");
+        if (!md5_password(options.user.view(), options.password.view(), salt, &scratch)) [[unlikely]] return broken(DbStatus::OutOfMemory, "out of memory");
         w.begin('p');
         w.put_cstring(scratch.view());
         w.end();
@@ -454,13 +454,13 @@ DbStatus PostgresConnection::authenticate(const ConnectionOptions& options, cryp
           if (!r.ok() || mechanism.empty()) break;
           if (mechanism.equals("SCRAM-SHA-256")) scram_available = true;
         }
-        if (!scram_available) return broken(DbStatus::NotSupported, "the server offers no password mechanism this client has (SCRAM-SHA-256)");
-        if (options.password.empty()) return broken(DbStatus::AuthFailed, "the server asks for a password and none was given");
-        if (!random) return broken(DbStatus::NotSupported, "SCRAM-SHA-256 needs a source of random numbers");
+        if (!scram_available) [[unlikely]] return broken(DbStatus::NotSupported, "the server offers no password mechanism this client has (SCRAM-SHA-256)");
+        if (options.password.empty()) [[unlikely]] return broken(DbStatus::AuthFailed, "the server asks for a password and none was given");
+        if (!random) [[unlikely]] return broken(DbStatus::NotSupported, "SCRAM-SHA-256 needs a source of random numbers");
         uint8_t raw[18];
-        if (!random->fill(ByteView(raw, sizeof raw))) return broken(DbStatus::NotSupported, "no random numbers are available");
+        if (!random->fill(ByteView(raw, sizeof raw))) [[unlikely]] return broken(DbStatus::NotSupported, "no random numbers are available");
         String nonce(allocator_), first(allocator_);
-        if (!append_base64(&nonce, ConstByteView(raw, sizeof raw)) || !scram.start(StringView(), options.password.view(), nonce.view(), &first))
+        if (!append_base64(&nonce, ConstByteView(raw, sizeof raw)) || !scram.start(StringView(), options.password.view(), nonce.view(), &first)) [[unlikely]]
           return broken(DbStatus::OutOfMemory, "out of memory");
         w.begin('p');   // SASLInitialResponse: the mechanism, then the length and the bytes of the first message
         w.put_cstring("SCRAM-SHA-256");
@@ -471,14 +471,14 @@ DbStatus PostgresConnection::authenticate(const ConnectionOptions& options, cryp
       }
       case 11: {          // SASLContinue
         String final_message(allocator_);
-        if (!scram.handle_server_first(StringView(r.rest()), &final_message)) return broken(DbStatus::AuthFailed, "the server's SCRAM reply is not valid");
+        if (!scram.handle_server_first(StringView(r.rest()), &final_message)) [[unlikely]] return broken(DbStatus::AuthFailed, "the server's SCRAM reply is not valid");
         w.begin('p');
         w.put_bytes(final_message.view().bytes());
         w.end();
         break;
       }
       case 12:            // SASLFinal: the server proves it knew the password too
-        if (!scram.verify_server_final(StringView(r.rest()))) return broken(DbStatus::AuthFailed, "the server could not prove that it knows the password");
+        if (!scram.verify_server_final(StringView(r.rest()))) [[unlikely]] return broken(DbStatus::AuthFailed, "the server could not prove that it knows the password");
         continue;
       default: {
         String why(allocator_);
@@ -488,21 +488,21 @@ DbStatus PostgresConnection::authenticate(const ConnectionOptions& options, cryp
         return broken(DbStatus::NotSupported, why.view());
       }
     }
-    if (!w.ok()) return broken(DbStatus::OutOfMemory, "out of memory");
+    if (!w.ok()) [[unlikely]] return broken(DbStatus::OutOfMemory, "out of memory");
     s = send_pending();
-    if (s != DbStatus::Ok) return s;
+    if (s != DbStatus::Ok) [[unlikely]] return s;
   }
 }
 
 DbStatus PostgresConnection::login(allocators::IAllocator& allocator, const ConnectionOptions& options, UniquePointer<stream::IStream> stream, bool encrypted,
                                    crypto::IRandom* random, UniquePointer<IConnection>* connection, DbError* error) {
   UniquePointer<PostgresConnection> c = UniquePointer<PostgresConnection>::make(allocator, allocator, options, util::move(stream), encrypted);
-  if (!c) {
+  if (!c) [[unlikely]] {
     if (error) error->set(DbStatus::OutOfMemory, "out of memory");
     return DbStatus::OutOfMemory;
   }
   const DbStatus s = c->startup(options, random);
-  if (s != DbStatus::Ok) {
+  if (s != DbStatus::Ok) [[unlikely]] {
     if (error) {
       error->clear();
       error->status = c->error_.status;

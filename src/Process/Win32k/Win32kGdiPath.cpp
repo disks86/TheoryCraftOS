@@ -81,12 +81,12 @@ bool path_flatten(const Path& path, List<Point>* pts, List<uint32_t>* counts, Li
     if (t == kPtMoveTo) {
       finish(false);
       cur = path.points[i];
-      if (!pts->push_back(cur)) return false;
+      if (!pts->push_back(cur)) [[unlikely]] return false;
       ++i;
       if (path.types[i - 1] & kPtCloseFigure) finish(true);
     } else if (t == kPtLineTo) {
       cur = path.points[i];
-      if (!pts->push_back(cur)) return false;
+      if (!pts->push_back(cur)) [[unlikely]] return false;
       if (path.types[i] & kPtCloseFigure) finish(true);
       ++i;
     } else if (t == kPtBezierTo && i + 2 < path.points.count()) {
@@ -131,7 +131,7 @@ uint64_t NtGdiBeginPath(Call& c) {
 uint64_t NtGdiEndPath(Call& c) {
   Dc* dc = dc_arg(c, c.arg32(0));
   if (!dc) return 0;
-  if (!dc->path.recording) return c.fail(kErrorCannotComplete);
+  if (!dc->path.recording) [[unlikely]] return c.fail(kErrorCannotComplete);
   dc->path.recording = false;
   dc->path.valid = true;
   dc->path.figure_open = false;
@@ -148,7 +148,7 @@ uint64_t NtGdiAbortPath(Call& c) {
 uint64_t NtGdiCloseFigure(Call& c) {
   Dc* dc = dc_arg(c, c.arg32(0));
   if (!dc) return 0;
-  if (!dc->path.recording) return c.fail(kErrorCannotComplete);
+  if (!dc->path.recording) [[unlikely]] return c.fail(kErrorCannotComplete);
   path_close(*dc);
   return 1;
 }
@@ -208,7 +208,7 @@ uint64_t NtGdiSelectClipPath(Call& c) {
   Dc* dc = finished_path_dc(c);
   const int32_t mode = c.argi(1);
   if (!dc) return 0;
-  if (mode < 1 || mode > 5) return c.fail(kErrorInvalidParameter);
+  if (mode < 1 || mode > 5) [[unlikely]] return c.fail(kErrorInvalidParameter);
   allocators::IAllocator& al = *alloc();
   List<Rect> region(al), result(al), whole(al);
   if (!path_region(*dc, &region)) return 0;
@@ -249,7 +249,7 @@ uint64_t NtGdiFlattenPath(Call& c) {
 uint64_t NtGdiWidenPath(Call& c) {
   Dc* dc = finished_path_dc(c);
   if (!dc) return 0;
-  if (pen_is_null(*dc)) return c.fail(kErrorCannotComplete);
+  if (pen_is_null(*dc)) [[unlikely]] return c.fail(kErrorCannotComplete);
   Flat f(*alloc());
   if (!path_flatten(dc->path, &f.pts, &f.counts, &f.closed)) return 0;
   List<Rect> region(*alloc()), piece(*alloc()), merged(*alloc());

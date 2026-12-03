@@ -87,7 +87,7 @@ class GraftFileSystem::GraftDirectory final : public IDirectory {
     if (s != Status::Ok || !entry->is_symlink) return s;
     String full(owner_.allocator_);
     DirectoryEntry target;
-    if (!full.assign(path_.view()) || !full.push_back('/') || !full.append(entry->name.view())) return Status::OutOfMemory;
+    if (!full.assign(path_.view()) || !full.push_back('/') || !full.append(entry->name.view())) [[unlikely]] return Status::OutOfMemory;
     if (owner_.stat(full.view(), &target) == Status::Ok) {
       entry->type = target.type;
       entry->size = target.size;
@@ -116,7 +116,7 @@ bool GraftFileSystem::set_mount_point(StringView at) {
 bool GraftFileSystem::set_link_root(StringView root) {
   uint64_t after = 0;
   if (at_.empty() || !root.starts_with('/') || !starts_with_parts(at_.view(), root, &after)) return false;
-  if (!link_root_.assign(root.equals("/") ? StringView() : root)) return false;
+  if (!link_root_.assign(root.equals("/") ? StringView() : root)) [[unlikely]] return false;
   const StringView inside = at_.view().substr(after);
   return mount_world_.assign(inside.empty() ? StringView("/") : inside);
 }
@@ -125,7 +125,7 @@ namespace {
 
 // Removes ".", ".." (never above "/") and repeated slashes from an absolute path, without looking at links.
 bool clean_path(StringView path, String* out) {
-  if (!out->assign("")) return false;
+  if (!out->assign("")) [[unlikely]] return false;
   for (uint64_t pos = 0;;) {
     const StringView part = next_part(path, &pos);
     if (part.empty()) break;
@@ -134,7 +134,7 @@ bool clean_path(StringView path, String* out) {
       out->truncate(slash == StringView::npos ? 0 : slash);
       continue;
     }
-    if (!out->push_back('/') || !out->append(part)) return false;
+    if (!out->push_back('/') || !out->append(part)) [[unlikely]] return false;
   }
   return out->empty() ? out->assign("/") : true;
 }
@@ -152,12 +152,12 @@ Status GraftFileSystem::route(StringView path, bool follow_last, String* storage
     // Where it goes on, in the process's world.
     String world(allocator_), cleaned(allocator_), next(allocator_);
     if (exit.view().starts_with('/')) {
-      if (!world.assign(exit.view())) return Status::OutOfMemory;
+      if (!world.assign(exit.view())) [[unlikely]] return Status::OutOfMemory;
     } else {
-      if (!world.assign(mount_world_.view()) || !world.push_back('/') || !world.append(exit.view())) return Status::OutOfMemory;      // ("../x" from the mount point)
+      if (!world.assign(mount_world_.view()) || !world.push_back('/') || !world.append(exit.view())) [[unlikely]] return Status::OutOfMemory;      // ("../x" from the mount point)
     }
-    if (!clean_path(world.view(), &cleaned) || !next.assign(link_root_.view())) return Status::OutOfMemory;
-    if ((!cleaned.view().equals("/") || next.empty()) && !next.append(cleaned.view())) return Status::OutOfMemory;
+    if (!clean_path(world.view(), &cleaned) || !next.assign(link_root_.view())) [[unlikely]] return Status::OutOfMemory;
+    if ((!cleaned.view().equals("/") || next.empty()) && !next.append(cleaned.view())) [[unlikely]] return Status::OutOfMemory;
     *storage = util::move(next);
     *out = storage->view();
   }
@@ -213,9 +213,9 @@ Status GraftFileSystem::open_directory(StringView path, UniquePointer<IDirectory
     UniquePointer<IDirectory> inner;
     if (const Status s = graft_.open_directory(rest, &inner); s != Status::Ok) return s;
     String copy(allocator_);
-    if (!copy.assign(routed_)) return Status::OutOfMemory;
+    if (!copy.assign(routed_)) [[unlikely]] return Status::OutOfMemory;
     UniquePointer<GraftDirectory> listing = UniquePointer<GraftDirectory>::make(allocator_, *this, util::move(inner), util::move(copy));
-    if (!listing) return Status::OutOfMemory;
+    if (!listing) [[unlikely]] return Status::OutOfMemory;
     *directory = util::move(listing);
     return Status::Ok;
   }
@@ -223,7 +223,7 @@ Status GraftFileSystem::open_directory(StringView path, UniquePointer<IDirectory
   UniquePointer<IDirectory> base;
   if (const Status s = base_.open_directory(routed_, &base); s != Status::Ok) return s;
   UniquePointer<ParentDirectory> listing = UniquePointer<ParentDirectory>::make(allocator_, *this, util::move(base));
-  if (!listing) return Status::OutOfMemory;
+  if (!listing) [[unlikely]] return Status::OutOfMemory;
   *directory = util::move(listing);
   return Status::Ok;
 }
@@ -280,8 +280,8 @@ Status GraftFileSystem::remove(StringView path) {
 Status GraftFileSystem::rename(StringView from, StringView to) {
   String from_storage(allocator_), to_storage(allocator_);
   StringView from_path, to_path;
-  if (const Status s = route(from, false, &from_storage, &from_path); s != Status::Ok) return s;
-  if (const Status s = route(to, false, &to_storage, &to_path); s != Status::Ok) return s;
+  if (const Status s = route(from, false, &from_storage, &from_path); s != Status::Ok) [[unlikely]] return s;
+  if (const Status s = route(to, false, &to_storage, &to_path); s != Status::Ok) [[unlikely]] return s;
   StringView from_rest, to_rest;
   const Where a = where(from_path, &from_rest), b = where(to_path, &to_rest);
   if (a == Where::Base && b == Where::Base) return base_.rename(from_path, to_path);
@@ -314,8 +314,8 @@ Status GraftFileSystem::create_special(StringView path, SpecialNode kind) {
 Status GraftFileSystem::create_hard_link(StringView existing, StringView link) {
   String a_storage(allocator_), b_storage(allocator_);
   StringView a_path, b_path;
-  if (const Status s = route(existing, true, &a_storage, &a_path); s != Status::Ok) return s;
-  if (const Status s = route(link, false, &b_storage, &b_path); s != Status::Ok) return s;
+  if (const Status s = route(existing, true, &a_storage, &a_path); s != Status::Ok) [[unlikely]] return s;
+  if (const Status s = route(link, false, &b_storage, &b_path); s != Status::Ok) [[unlikely]] return s;
   StringView a_rest, b_rest;
   const Where a = where(a_path, &a_rest), b = where(b_path, &b_rest);
   if (a == Where::Base && b == Where::Base) return base_.create_hard_link(a_path, b_path);

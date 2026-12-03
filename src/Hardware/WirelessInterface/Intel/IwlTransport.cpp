@@ -48,7 +48,7 @@ bool IwlTransport::start(const IwlFirmware& firmware, IwlImage image, uint32_t t
     *error = "the card does not answer";
     return false;
   }
-  if (!device_.prepare_card_hw()) {
+  if (!device_.prepare_card_hw()) [[unlikely]] {
     *error = "the hardware is not ready (another owner?)";
     return false;
   }
@@ -66,7 +66,7 @@ bool IwlTransport::start(const IwlFirmware& firmware, IwlImage image, uint32_t t
     return false;
   }
   configure_nic(firmware.phy_config());
-  if (!rx_.init(integrated_, error) || !tx_.init(error)) {
+  if (!rx_.init(integrated_, error) || !tx_.init(error)) [[unlikely]] {
     stop();
     return false;
   }
@@ -98,7 +98,7 @@ bool IwlTransport::start(const IwlFirmware& firmware, IwlImage image, uint32_t t
     stop();
     return false;
   }
-  if (!tx_.start(error)) {
+  if (!tx_.start(error)) [[unlikely]] {
     stop();
     return false;
   }

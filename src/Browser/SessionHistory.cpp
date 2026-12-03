@@ -37,10 +37,10 @@ void SessionHistory::trim() {
 bool SessionHistory::navigate(StringView address, uint32_t document) {
   while (static_cast<int64_t>(entries_.count()) > index_ + 1) entries_.remove_at(entries_.count() - 1);
   Entry e(allocator_);
-  if (!e.address.assign(address)) return false;
+  if (!e.address.assign(address)) [[unlikely]] return false;
   e.document = document;
   stamp(e, false);
-  if (!entries_.push_back(util::move(e))) return false;
+  if (!entries_.push_back(util::move(e))) [[unlikely]] return false;
   ++index_;
   trim();
   return true;
@@ -91,11 +91,11 @@ bool SessionHistory::push_state(StringView address, StringView state, bool has_s
   }
   while (static_cast<int64_t>(entries_.count()) > index_ + 1) entries_.remove_at(entries_.count() - 1);
   Entry e(allocator_);
-  if (!e.address.assign(address) || !e.state.assign(state)) return false;
+  if (!e.address.assign(address) || !e.state.assign(state)) [[unlikely]] return false;
   e.has_state = has_state;
   e.document = document;
   stamp(e, false);
-  if (!entries_.push_back(util::move(e))) return false;
+  if (!entries_.push_back(util::move(e))) [[unlikely]] return false;
   ++index_;
   trim();
   return true;

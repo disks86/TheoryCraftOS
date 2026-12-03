@@ -117,7 +117,7 @@ AArch64Cpu::Step AArch64Cpu::floating_point(uint32_t insn) {
   Format f = Format::F32;
 
   if ((insn >> 24) & 1) {      // 3 sources: FMADD FMSUB FNMADD FNMSUB
-    if ((insn >> 31) || (insn >> 29 & 1) || !format_of(ftype, &f)) return undefined();
+    if ((insn >> 31) || (insn >> 29 & 1) || !format_of(ftype, &f)) [[unlikely]] return undefined();
     const uint32_t ra = bits_of(insn, 14, 10);
     const bool o1 = (insn >> 21) & 1, o0 = (insn >> 15) & 1;
     uint64_t a = fp_read(rn, f), b = fp_read(rm, f), c = fp_read(ra, f);
@@ -130,11 +130,11 @@ AArch64Cpu::Step AArch64Cpu::floating_point(uint32_t insn) {
     return Step::Ok;
   }
 
-  if (!((insn >> 21) & 1)) {      // fixed-point conversions
+  if (!((insn >> 21) & 1)) [[unlikely]] {      // fixed-point conversions
     const uint32_t opcode = bits_of(insn, 18, 16), rmode = bits_of(insn, 20, 19);
     const bool sf = insn >> 31;
     const uint32_t fbits = 64 - bits_of(insn, 15, 10);
-    if (!format_of(ftype, &f) || (!sf && bits_of(insn, 15, 10) < 32)) return undefined();
+    if (!format_of(ftype, &f) || (!sf && bits_of(insn, 15, 10) < 32)) [[unlikely]] return undefined();
     if (rmode == 0 && (opcode == 2 || opcode == 3)) {      // SCVTF, UCVTF
       uint64_t v = rn == 31 ? 0 : s_.x[rn];
       bool negative = false;
@@ -169,7 +169,7 @@ AArch64Cpu::Step AArch64Cpu::floating_point(uint32_t insn) {
         else s_.v[rd].hi = reg(rn, true);
         return Step::Ok;
       }
-      if (rmode != 0 || !((ftype == 0 && !sf) || (ftype == 1 && sf) || ftype == 3)) return undefined();
+      if (rmode != 0 || !((ftype == 0 && !sf) || (ftype == 1 && sf) || ftype == 3)) [[unlikely]] return undefined();
       if (opcode == 6) {
         set_reg(rd, ftype == 0 ? s_.v[rn].lo & 0xFFFFFFFFu : ftype == 3 ? s_.v[rn].lo & 0xFFFF : s_.v[rn].lo, sf);
       } else {
@@ -178,7 +178,7 @@ AArch64Cpu::Step AArch64Cpu::floating_point(uint32_t insn) {
       }
       return Step::Ok;
     }
-    if (!format_of(ftype, &f)) return undefined();
+    if (!format_of(ftype, &f)) [[unlikely]] return undefined();
     if (rmode == 0 && (opcode == 2 || opcode == 3)) {      // SCVTF, UCVTF
       uint64_t v = reg(rn, sf);
       bool negative = false;
@@ -207,20 +207,20 @@ AArch64Cpu::Step AArch64Cpu::floating_point(uint32_t insn) {
     return Step::Ok;
   }
 
-  if ((insn >> 31) || ((insn >> 29) & 1) || !format_of(ftype, &f)) return undefined();
+  if ((insn >> 31) || ((insn >> 29) & 1) || !format_of(ftype, &f)) [[unlikely]] return undefined();
   if (bits_of(insn, 14, 10) == 0x10) {      // 1 source
     const uint32_t opcode = bits_of(insn, 20, 15);
     const uint64_t a = fp_read(rn, f);
     uint64_t r;
     if (opcode == 6) {      // BFCVT Hd, Sn (FEAT_BF16; the type field says 01)
-      if (ftype != 1) return undefined();
+      if (ftype != 1) [[unlikely]] return undefined();
       const uint64_t source = s_.v[rn].lo & 0xFFFFFFFFu;
       fp_write(rd, Format::BF16, fp_default_nan_fix(Format::BF16, convert(Format::F32, Format::BF16, source, env)));
       fp_finish(env);
       return Step::Ok;
     }
     if (opcode >= 16 && opcode <= 19) {      // FRINT32Z, FRINT32X, FRINT64Z, FRINT64X (FEAT_FRINTTS)
-      if (f != Format::F32 && f != Format::F64) return undefined();
+      if (f != Format::F32 && f != Format::F64) [[unlikely]] return undefined();
       const uint32_t width = opcode < 18 ? 32 : 64;
       const bool exact = opcode & 1;
       Env local = env;
@@ -252,7 +252,7 @@ AArch64Cpu::Step AArch64Cpu::floating_point(uint32_t insn) {
       case 3: r = fp_default_nan_fix(f, sqrt(f, a, env)); break;
       case 4: case 5: case 7: {      // FCVT between half, single and double
         const Format to = opcode == 4 ? Format::F32 : opcode == 5 ? Format::F64 : Format::F16;
-        if (to == f) return undefined();
+        if (to == f) [[unlikely]] return undefined();
         r = fp_default_nan_fix(to, convert(f, to, a, env));
         fp_write(rd, to, r);
         fp_finish(env);
@@ -272,7 +272,7 @@ AArch64Cpu::Step AArch64Cpu::floating_point(uint32_t insn) {
     return Step::Ok;
   }
   if (bits_of(insn, 13, 10) == 8) {      // FCMP, FCMPE
-    if (bits_of(insn, 15, 14) != 0 || (insn & 7) != 0) return undefined();
+    if (bits_of(insn, 15, 14) != 0 || (insn & 7) != 0) [[unlikely]] return undefined();
     const bool zero = (insn >> 3) & 1, signaling = (insn >> 4) & 1;
     const uint64_t a = fp_read(rn, f), b = zero ? 0 : fp_read(rm, f);
     const Order o = compare(f, a, b, signaling, env);
@@ -281,7 +281,7 @@ AArch64Cpu::Step AArch64Cpu::floating_point(uint32_t insn) {
     return Step::Ok;
   }
   if (bits_of(insn, 12, 10) == 4) {      // FMOV immediate
-    if (bits_of(insn, 9, 5) != 0) return undefined();
+    if (bits_of(insn, 9, 5) != 0) [[unlikely]] return undefined();
     const uint32_t imm = bits_of(insn, 20, 13);
     const uint64_t sign = imm >> 7, b6 = (imm >> 6) & 1, hi2 = (imm >> 4) & 3, lo4 = imm & 15;
     uint64_t bits;

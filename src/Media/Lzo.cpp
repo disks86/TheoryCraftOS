@@ -42,7 +42,7 @@ class LzoDecoder {
     Next next = Next::Token;
     uint32_t t = 0;
     uint8_t first;
-    if (!in_.try_get(0, &first)) return false;
+    if (!in_.try_get(0, &first)) [[unlikely]] return false;
     if (first > 17) {
       ip_ = 1;
       t = first - 17u;
@@ -110,7 +110,7 @@ class LzoDecoder {
  private:
   [[nodiscard]] bool byte(uint32_t* value) {
     uint8_t b;
-    if (!in_.try_get(ip_, &b)) return false;
+    if (!in_.try_get(ip_, &b)) [[unlikely]] return false;
     ++ip_;
     *value = b;
     return true;
@@ -129,7 +129,7 @@ class LzoDecoder {
   }
   [[nodiscard]] bool literals(uint64_t count) {
     ConstByteView run;
-    if (!in_.try_subview(ip_, count, &run) || count > limit_ - out_->size() || !out_->append(run)) return false;
+    if (!in_.try_subview(ip_, count, &run) || count > limit_ - out_->size() || !out_->append(run)) [[unlikely]] return false;
     ip_ += count;
     return true;
   }

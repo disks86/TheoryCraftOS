@@ -69,11 +69,11 @@ bool append_name_string(String* out, ConstByteView raw, bool utf16) {
   if (utf16) {
     for (uint64_t i = 0; i + 1 < raw.size() && chars < kMaxChars; i += 2, ++chars) {
       const uint32_t u = (uint32_t{raw[i]} << 8) | raw[i + 1];
-      if (!out->push_back(u >= 0x20 && u < 0x7F ? static_cast<char>(u) : '?')) return false;
+      if (!out->push_back(u >= 0x20 && u < 0x7F ? static_cast<char>(u) : '?')) [[unlikely]] return false;
     }
   } else {
     for (uint64_t i = 0; i < raw.size() && chars < kMaxChars; ++i, ++chars)
-      if (!out->push_back(raw[i] >= 0x20 && raw[i] < 0x7F ? static_cast<char>(raw[i]) : '?')) return false;
+      if (!out->push_back(raw[i] >= 0x20 && raw[i] < 0x7F ? static_cast<char>(raw[i]) : '?')) [[unlikely]] return false;
   }
   return true;
 }
@@ -106,7 +106,7 @@ bool TrueTypeFont::parse(ConstByteView sfnt, uint32_t face_index) {
 
   ByteReader r(sfnt);
   uint32_t version = r.be32();
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
   if (version == tag('t', 't', 'c', 'f')) {
     r.be32();  // collection version
     const uint32_t count = r.be32();
@@ -115,7 +115,7 @@ bool TrueTypeFont::parse(ConstByteView sfnt, uint32_t face_index) {
     const uint32_t offset = r.be32();
     if (!r.ok() || !r.seek(offset)) return false;
     version = r.be32();
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
   } else if (face_index != 0) {
     return false;
   }
@@ -128,7 +128,7 @@ bool TrueTypeFont::parse(ConstByteView sfnt, uint32_t face_index) {
     r.be32();  // checksum
     const uint32_t offset = r.be32();
     const uint32_t length = r.be32();
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     ConstByteView data;
     if (!sfnt.try_subview(offset, length, &data)) return false;  // a table that runs past the file is corrupt
     tables_[table_count_].tag = t;
@@ -181,7 +181,7 @@ bool TrueTypeFont::parse_cmap(ConstByteView cmap) {
   ByteReader r(cmap);
   r.be16();  // version
   const uint32_t count = r.be16();
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
   // Prefer the full Unicode table (format 12), keep the BMP table (format 4) as a second choice.
   int rank4 = -1, rank12 = -1;
   cmap4_ = ConstByteView();
@@ -190,7 +190,7 @@ bool TrueTypeFont::parse_cmap(ConstByteView cmap) {
     const uint32_t platform = r.be16();
     const uint32_t encoding = r.be16();
     const uint32_t offset = r.be32();
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     ConstByteView sub = cmap.dropped(offset > cmap.size() ? cmap.size() : offset);
     bool ok = true;
     const uint32_t format = be16_at(sub, 0, &ok);
@@ -213,7 +213,7 @@ bool TrueTypeFont::parse_kern(ConstByteView kern) {
   ByteReader r(kern);
   if (r.be16() != 0) return false;  // Apple's 32-bit version is not handled
   const uint32_t n = r.be16();
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
   uint64_t pos = 4;
   for (uint32_t i = 0; i < n && kern_count_ < kMaxKernTables; ++i) {
     bool ok = true;
@@ -440,7 +440,7 @@ bool TrueTypeFont::append_glyph(uint32_t glyph, uint32_t depth, uint32_t* budget
   ByteReader r(data);
   const int32_t contours = static_cast<int16_t>(r.be16());
   r.skip(8);  // bounding box
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
   return contours >= 0 ? append_simple(r, contours, out) : append_composite(r, depth, budget, out);
 }
 
@@ -462,7 +462,7 @@ bool TrueTypeFont::append_simple(ByteReader& r, int32_t contours, Outline* out) 
   ByteBuffer flags(allocator_);
   while (flags.size() < total) {
     const uint8_t f = r.u8();
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     if (!flags.put8(f)) return false;
     if (f & 8) {
       uint32_t repeat = r.u8();
@@ -471,12 +471,12 @@ bool TrueTypeFont::append_simple(ByteReader& r, int32_t contours, Outline* out) 
         if (!flags.put8(f)) return false;
     }
   }
-  if (!out->points.reserve(base + total)) return false;
+  if (!out->points.reserve(base + total)) [[unlikely]] return false;
   const ConstByteView fl = flags.view();
   for (uint64_t i = 0; i < total; ++i) {
     OutlinePoint p;
     p.on_curve = (fl[i] & 1) != 0;
-    if (!out->points.push_back(p)) return false;
+    if (!out->points.push_back(p)) [[unlikely]] return false;
   }
   int64_t v = 0;
   for (uint64_t i = 0; i < total; ++i) {
@@ -487,7 +487,7 @@ bool TrueTypeFont::append_simple(ByteReader& r, int32_t contours, Outline* out) 
     } else if (!(f & 16)) {
       v += static_cast<int16_t>(r.be16());
     }
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     out->points[base + i].x = clamp_coordinate(v);
   }
   v = 0;
@@ -499,7 +499,7 @@ bool TrueTypeFont::append_simple(ByteReader& r, int32_t contours, Outline* out) 
     } else if (!(f & 32)) {
       v += static_cast<int16_t>(r.be16());
     }
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     out->points[base + i].y = clamp_coordinate(v);
   }
   return true;
@@ -510,7 +510,7 @@ bool TrueTypeFont::append_composite(ByteReader& r, uint32_t depth, uint32_t* bud
   do {
     flags = r.be16();
     const uint32_t component = r.be16();
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     int32_t arg1, arg2;
     if (flags & 1) {  // ARG_1_AND_2_ARE_WORDS
       const uint32_t a = r.be16(), b = r.be16();
@@ -537,7 +537,7 @@ bool TrueTypeFont::append_composite(ByteReader& r, uint32_t depth, uint32_t* bud
     --*budget;
 
     const uint64_t start = out->points.count();
-    if (!append_glyph(component, depth + 1, budget, out)) return false;
+    if (!append_glyph(component, depth + 1, budget, out)) [[unlikely]] return false;
     const uint64_t end = out->points.count();
 
     const bool identity = m00 == 0x4000 && m01 == 0 && m10 == 0 && m11 == 0x4000;

@@ -257,10 +257,10 @@ AmdSdma3::Result AmdSdma3::start(const Memory& memory, uint32_t timeout_us) {
   running_ = false;
   const uint64_t needed = kInstances * kSlotBytes;
   if (!memory.block.valid() || memory.block.length() < needed || (memory.gpu_address & 4095) != 0 || (memory.block.address() & 4095) != 0 ||
-      memory.gpu_address > kAddressMask - needed || !memory.doorbells.valid())
+      memory.gpu_address > kAddressMask - needed || !memory.doorbells.valid()) [[unlikely]]
     return Result::BadArgument;
   for (uint32_t i = 0; i < kInstances; ++i)
-    if (config_.doorbell[i] > 0x1FFFFF || memory.doorbells.length() < (uint64_t{config_.doorbell[i]} + 1) * 4) return Result::BadArgument;
+    if (config_.doorbell[i] > 0x1FFFFF || memory.doorbells.length() < (uint64_t{config_.doorbell[i]} + 1) * 4) [[unlikely]] return Result::BadArgument;
   memory_ = memory;
   for (uint32_t i = 0; i < kInstances; ++i) {
     State& s = state_[i];
@@ -276,7 +276,7 @@ AmdSdma3::Result AmdSdma3::start(const Memory& memory, uint32_t timeout_us) {
   ctx_switch_enable(false);
   enable(false);
   // start the gfx rings and rlc compute queues
-  if (!gfx_resume(timeout_us)) return Result::RingTestFailed;
+  if (!gfx_resume(timeout_us)) [[unlikely]] return Result::RingTestFailed;
   running_ = true;
   return Result::Ok;
 }
@@ -291,7 +291,7 @@ void AmdSdma3::set_trap_interrupts(bool enable) {
 }
 
 AmdSdma3::Result AmdSdma3::recover(uint32_t timeout_us) {
-  if (!memory_.block.valid()) return Result::BadArgument;   // never started
+  if (!memory_.block.valid()) [[unlikely]] return Result::BadArgument;   // never started
   ++recoveries_;
   const uint32_t srbm_soft_reset = SRBM_SOFT_RESET__SOFT_RESET_SDMA_MASK | SRBM_SOFT_RESET__SOFT_RESET_SDMA1_MASK;   // (sdma_v3_0_check_soft_reset sets both when either is busy)
   // sdma_v3_0_pre_soft_reset

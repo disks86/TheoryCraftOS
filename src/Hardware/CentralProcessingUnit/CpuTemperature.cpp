@@ -50,7 +50,7 @@ int32_t intel_temperature() {
 }
 
 int32_t amd_temperature(const IPciBus* pci) {
-  if (!pci) return -1;
+  if (!pci) [[unlikely]] return -1;
   const PciAddress host_bridge{0, 0, 0};
   if ((pci->read32(host_bridge, 0) & 0xFFFF) != 0x1022 && (pci->read32(host_bridge, 0) & 0xFFFF) != 0x1D94) return -1;   // AMD / Hygon
   const AmdSmnReader reader = __atomic_load_n(&g_smn_reader, __ATOMIC_ACQUIRE);

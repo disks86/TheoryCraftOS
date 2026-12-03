@@ -420,7 +420,7 @@ bool ServiceWorkerHub::ensure_running(Worker& w) {
     stop_worker(*oldest);
   }
   auto runtime = UniquePointer<Runtime>::make(allocator_, *this, w.id);
-  if (!runtime) return false;
+  if (!runtime) [[unlikely]] return false;
   MediaEnvironment media;
   runtime->page = UniquePointer<Page>::make(allocator_, allocator_, *runtime, w.script_url.view(), media, true);
   if (!runtime->page) return false;
@@ -463,7 +463,7 @@ void ServiceWorkerHub::drain(Worker& w) {
 
 // install / activate: the event is dispatched and the worker given time to settle its waitUntil() promises.
 bool ServiceWorkerHub::dispatch_lifecycle(Worker& w, const char* type, String* message) {
-  if (!ensure_running(w)) {
+  if (!ensure_running(w)) [[unlikely]] {
     message->assign(w.message.empty() ? StringView("The service worker could not be started.") : w.message.view());
     return false;
   }
@@ -492,7 +492,7 @@ bool ServiceWorkerHub::dispatch_lifecycle(Worker& w, const char* type, String* m
 
 // An event with an argument (message, sync ...): dispatched, waited for, the outcome ignored.
 bool ServiceWorkerHub::dispatch_extendable(Worker& w, const char* type, StringView arg_json) {
-  if (!ensure_running(w)) return false;
+  if (!ensure_running(w)) [[unlikely]] return false;
   Running running(w);
   w.token = next_token_++;
   w.done = false;
@@ -556,7 +556,7 @@ bool ServiceWorkerHub::new_worker(Registration& r, String&& source, const List<I
       else ++i;
   }
   auto made = UniquePointer<Worker>::make(allocator_, allocator_);
-  if (!made) return false;
+  if (!made) [[unlikely]] return false;
   made->id = next_worker_++;
   made->registration = r.id;
   made->script_url.assign(r.script_url.view());
@@ -1899,7 +1899,7 @@ ServiceWorkerHub::Intercept ServiceWorkerHub::intercept(uint32_t client, const F
   }
   FetchAnswer answer = util::move(w->answer);
   if (w->runtime) drain(*w);   // (waitUntil work: a cache updated after the answer went out)
-  if (answer.kind == 2) {
+  if (answer.kind == 2) [[unlikely]] {
     response->error.assign("Failed to fetch");
     return Intercept::Failed;
   }
@@ -1909,7 +1909,7 @@ ServiceWorkerHub::Intercept ServiceWorkerHub::intercept(uint32_t client, const F
   if (redirect_status && header_value(answer.headers.view(), "location", &location) && options.redirect == FetchOptions::Redirect::Follow && !answer.type.view().equals("opaqueredirect")) {
     WebUrl base(allocator_), next(allocator_);
     String next_text(allocator_);
-    if (!parse_url(allocator_, options.url, &base) || !WebUrl::parse(allocator_, location, &base, &next)) {
+    if (!parse_url(allocator_, options.url, &base) || !WebUrl::parse(allocator_, location, &base, &next)) [[unlikely]] {
       response->error.assign("Failed to fetch");
       return Intercept::Failed;
     }
@@ -1921,7 +1921,7 @@ ServiceWorkerHub::Intercept ServiceWorkerHub::intercept(uint32_t client, const F
       follow.method = "GET";
       follow.body = ConstByteView();
     }
-    if (follow.max_redirects == 0) {
+    if (follow.max_redirects == 0) [[unlikely]] {
       response->error.assign("Failed to fetch");
       return Intercept::Failed;
     }
@@ -1931,7 +1931,7 @@ ServiceWorkerHub::Intercept ServiceWorkerHub::intercept(uint32_t client, const F
       if (again == Intercept::Responded) response->redirected = true;
       return again;
     }
-    if (!host_->http_request(follow, response)) return Intercept::Failed;
+    if (!host_->http_request(follow, response)) [[unlikely]] return Intercept::Failed;
     response->redirected = true;
     return Intercept::Responded;
   }
@@ -2139,7 +2139,7 @@ bool ServiceWorkerHub::restore(SavedRegistration&& saved) {
   Lock lock(*this);
   if (registrations_.count() >= kMaxRegistrations) return false;
   auto made = UniquePointer<Registration>::make(allocator_, allocator_);
-  if (!made) return false;
+  if (!made) [[unlikely]] return false;
   made->id = next_registration_++;
   made->origin = util::move(saved.origin);
   made->scope = util::move(saved.scope);

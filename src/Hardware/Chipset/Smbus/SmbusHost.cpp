@@ -103,13 +103,13 @@ SmbusStatus SmbusHost::execute(const Request& request) {
   }
   if (status & kStatusDeviceError) return SmbusStatus::NoDevice;
   if (status & kStatusBusError) return SmbusStatus::Collision;
-  if (status & kStatusFailed) return SmbusStatus::Failed;
+  if (status & kStatusFailed) [[unlikely]] return SmbusStatus::Failed;
   return SmbusStatus::Ok;
 }
 
 SmbusStatus SmbusHost::run(const Request& request, uint8_t* data0, uint8_t* data1, ArrayView<uint8_t> block, uint8_t* block_length) {
   if (!ports_) return SmbusStatus::NoController;
-  if (request.address > 0x7F) return SmbusStatus::BadArgument;
+  if (request.address > 0x7F) [[unlikely]] return SmbusStatus::BadArgument;
   const SmbusStatus claimed = claim();
   if (claimed != SmbusStatus::Ok) return claimed;
 
@@ -165,7 +165,7 @@ SmbusStatus SmbusHost::read_word_data(uint8_t address, uint8_t command, uint16_t
 }
 
 SmbusStatus SmbusHost::read_block_data(uint8_t address, uint8_t command, ArrayView<uint8_t> out, uint8_t* length) {
-  if (!length) return SmbusStatus::BadArgument;
+  if (!length) [[unlikely]] return SmbusStatus::BadArgument;
   *length = 0;
   return run({address, true, command, kProtocolBlockData, 0, 0}, nullptr, nullptr, out, length);
 }

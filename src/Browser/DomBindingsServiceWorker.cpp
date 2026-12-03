@@ -131,7 +131,7 @@ NATIVE(cache_write) {
   double index;
   const Value entry = arg_at(args, argc, 2);
   if (!arg_text(vm, arg_at(args, argc, 0), &name) || !vm.to_number(arg_at(args, argc, 1), &index)) return false;
-  if (!entry.is_object()) return vm.throw_error(ErrorKind::TypeError, "A cache entry is needed");
+  if (!entry.is_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "A cache entry is needed");
   CacheStore::Entry e(vm.allocator());
   double status = 200;
   Value redirected;
@@ -405,7 +405,7 @@ NATIVE(pu_state) {
 bool scope_of(Vm& vm, ServiceWorkerHub** hub, uint32_t* worker) {
   *worker = impl(vm).host.service_worker_id();
   *hub = impl(vm).host.service_workers();
-  if (*worker == 0 || !*hub) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (*worker == 0 || !*hub) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   return true;
 }
 

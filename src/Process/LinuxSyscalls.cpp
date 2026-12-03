@@ -243,7 +243,7 @@ bool valid_protection(uint64_t prot) { return (prot & ~uint64_t{kProtRead | kPro
 // brk(addr): moves the program break within the heap region right after the image. Like Linux, a request it cannot meet returns the unchanged break.
 uint64_t do_brk(Process& process, uint64_t request) {
   AddressSpace* space = process.address_space();
-  if (!space) return error(kEnomem);
+  if (!space) [[unlikely]] return error(kEnomem);
   const uint64_t start = process.heap_start(), current = process.heap_break();
   if (request < start) return current;      // includes 0: "where is it?"
   uint64_t old_end = 0, new_end = 0;
@@ -264,18 +264,18 @@ uint64_t do_brk(Process& process, uint64_t request) {
 // are zero. A shared mapping that is only read is the same copy (what another process writes to the file later is not seen); a shared mapping for
 // writing is not supported (ENODEV), as before.
 uint64_t map_file_copy(Process& process, AddressSpace& space, OpenObject& object, uint64_t address, uint64_t size, uint64_t prot, uint64_t flags, uint64_t offset) {
-  if (!object.file) return error(kEnodev);      // (a directory, a link opened itself)
-  if (!object.readable || object.no_data_access) return error(kEacces);
-  if ((flags & kMapShared) && (prot & kProtWrite)) return error(kEnodev);
+  if (!object.file) [[unlikely]] return error(kEnodev);      // (a directory, a link opened itself)
+  if (!object.readable || object.no_data_access) [[unlikely]] return error(kEacces);
+  if ((flags & kMapShared) && (prot & kProtWrite)) [[unlikely]] return error(kEnodev);
   uint64_t where = 0;
   if (flags & kMapFixed) {
-    if (address % AddressSpace::kPageSize != 0) return error(kEinval);
-    if (!space.unmap(address, size)) return error(kEnomem);
+    if (address % AddressSpace::kPageSize != 0) [[unlikely]] return error(kEinval);
+    if (!space.unmap(address, size)) [[unlikely]] return error(kEnomem);
     where = address;
-  } else if (!space.find_free(size, address ? address : process.mmap_cursor(), &where)) {
+  } else if (!space.find_free(size, address ? address : process.mmap_cursor(), &where)) [[unlikely]] {
     return error(kEnomem);
   }
-  if (!space.map(where, size, uint8_t(prot))) return error(kEnomem);
+  if (!space.map(where, size, uint8_t(prot))) [[unlikely]] return error(kEnomem);
   {      // (told apart from anonymous memory: madvise(MADV_DONTNEED) must not turn a file's pages into zeros)
     PageAttributes attributes;
     attributes.type = PageAttributes::Mapped;
@@ -290,7 +290,7 @@ uint64_t map_file_copy(Process& process, AddressSpace& space, OpenObject& object
     const uint64_t want = copy - done < sizeof(chunk) ? copy - done : sizeof(chunk);
     uint64_t got = 0;
     if (object.file->read(offset + done, ByteView(chunk, want), &got) != filesystem::Status::Ok || got == 0 ||
-        !space.write_privileged(where + done, ConstByteView(chunk, got))) {
+        !space.write_privileged(where + done, ConstByteView(chunk, got))) [[unlikely]] {
       space.unmap(where, size);
       return error(kEnomem);
     }
@@ -306,18 +306,18 @@ uint64_t map_packet_rings(Process& process, AddressSpace& space, uint64_t addres
   BlockRef blocks[2];
   uint64_t sizes[2] = {};
   const uint32_t count = linuxabi::packet_rings(link, blocks, sizes);
-  if (count == 0 || offset != 0 || size != sizes[0] + sizes[1]) return error(kEinval);
+  if (count == 0 || offset != 0 || size != sizes[0] + sizes[1]) [[unlikely]] return error(kEinval);
   uint64_t where = 0;
   if (flags & kMapFixed) {
-    if (address % AddressSpace::kPageSize != 0) return error(kEinval);
-    if (!space.unmap(address, size)) return error(kEnomem);
+    if (address % AddressSpace::kPageSize != 0) [[unlikely]] return error(kEinval);
+    if (!space.unmap(address, size)) [[unlikely]] return error(kEnomem);
     where = address;
-  } else if (!space.find_free(size, address ? address : process.mmap_cursor(), &where)) {
+  } else if (!space.find_free(size, address ? address : process.mmap_cursor(), &where)) [[unlikely]] {
     return error(kEnomem);
   }
   uint64_t done = 0;
   for (uint32_t i = 0; i < count; ++i) {      // (each mapping holds its block from here on)
-    if (!space.map_shared(where + done, sizes[i], uint8_t(prot), blocks[i].get()->storage(), blocks[i].get())) {
+    if (!space.map_shared(where + done, sizes[i], uint8_t(prot), blocks[i].get()->storage(), blocks[i].get())) [[unlikely]] {
       if (done != 0) (void)space.unmap(where, done);
       return error(kEnomem);
     }
@@ -331,30 +331,30 @@ uint64_t map_memory_file(Process& process, AddressSpace& space, uint64_t address
   if (uint64_t link = 0; linuxabi::packet_descriptor(process, fd, &link)) return map_packet_rings(process, space, address, size, prot, flags, link, offset);
   if (uint64_t mapped = 0; linuxabi::render_node_map(process, space, address, size, prot, flags, fd, offset, &mapped)) return mapped;      // (a buffer object: LinuxRenderNode.hpp)
   OpenObject* object = process.files().object(fd);
-  if (!object) return error(kEbadf);
-  if (offset % AddressSpace::kPageSize != 0) return error(kEinval);
+  if (!object) [[unlikely]] return error(kEbadf);
+  if (offset % AddressSpace::kPageSize != 0) [[unlikely]] return error(kEinval);
   if (!object->memory && !object->gpu_buffer) return map_file_copy(process, space, *object, address, size, prot, flags, offset);
   const bool shared_write = (flags & kMapShared) && (prot & kProtWrite);
   BlockRef block;
   if (object->gpu_buffer) {      // a GPU image: the CPU's copy of it (DxgBufferFile.hpp); a dmabuf is mapped for writing whatever its descriptor allows, as on Linux
     block = object->gpu_buffer->map_block(shared_write);
-    if (!block) return error(kEnodev);
+    if (!block) [[unlikely]] return error(kEnodev);
   } else {
-    if (!object->readable || (shared_write && !object->writable)) return error(kEacces);
-    if (shared_write && (object->memory->seals() & (MemoryFile::kSealWrite | MemoryFile::kSealFutureWrite))) return error(kEperm);
+    if (!object->readable || (shared_write && !object->writable)) [[unlikely]] return error(kEacces);
+    if (shared_write && (object->memory->seals() & (MemoryFile::kSealWrite | MemoryFile::kSealFutureWrite))) [[unlikely]] return error(kEperm);
     uint64_t file_size = 0;
     block = object->memory->block(&file_size);
   }
-  if (!block || offset >= block.get()->capacity() || size > block.get()->capacity() - offset) return error(kEnxio);
+  if (!block || offset >= block.get()->capacity() || size > block.get()->capacity() - offset) [[unlikely]] return error(kEnxio);
   uint64_t where = 0;
   if (flags & kMapFixed) {
-    if (address % AddressSpace::kPageSize != 0) return error(kEinval);
-    if (!space.unmap(address, size)) return error(kEnomem);
+    if (address % AddressSpace::kPageSize != 0) [[unlikely]] return error(kEinval);
+    if (!space.unmap(address, size)) [[unlikely]] return error(kEnomem);
     where = address;
-  } else if (!space.find_free(size, address ? address : process.mmap_cursor(), &where)) {
+  } else if (!space.find_free(size, address ? address : process.mmap_cursor(), &where)) [[unlikely]] {
     return error(kEnomem);
   }
-  if (!space.map_shared(where, size, uint8_t(prot), block.get()->storage() + offset, block.get())) return error(kEnomem);
+  if (!space.map_shared(where, size, uint8_t(prot), block.get()->storage() + offset, block.get())) [[unlikely]] return error(kEnomem);
   if (flags & kMapPrivate) {      // (written pages get copies of their own: AddressSpace::keeps_private_copies)
     PageAttributes attributes;
     attributes.type = PageAttributes::Mapped;
@@ -373,29 +373,29 @@ constexpr uint64_t kMaxSharedAnonymous = 64ull << 20;
 uint64_t map_shared_anonymous(Process& process, AddressSpace& space, uint64_t address, uint64_t size, uint64_t prot, uint64_t flags) {
   uint64_t where = 0;
   if (flags & kMapFixed) {
-    if (address % AddressSpace::kPageSize != 0) return error(kEinval);
+    if (address % AddressSpace::kPageSize != 0) [[unlikely]] return error(kEinval);
     where = address;
-  } else if (!space.find_free(size, address ? address : process.mmap_cursor(), &where)) {
+  } else if (!space.find_free(size, address ? address : process.mmap_cursor(), &where)) [[unlikely]] {
     return error(kEnomem);
   }
   BlockRef block(MemoryBlock::make(space.allocator(), size));
-  if (!block) return error(kEnomem);
-  if ((flags & kMapFixed) && !space.unmap(where, size)) return error(kEnomem);
-  if (!space.map_shared(where, size, uint8_t(prot), block.get()->storage(), block.get())) return error(kEnomem);      // (the mapping holds the block from here on)
+  if (!block) [[unlikely]] return error(kEnomem);
+  if ((flags & kMapFixed) && !space.unmap(where, size)) [[unlikely]] return error(kEnomem);
+  if (!space.map_shared(where, size, uint8_t(prot), block.get()->storage(), block.get())) [[unlikely]] return error(kEnomem);      // (the mapping holds the block from here on)
   if (!(flags & kMapFixed) && !address) process.set_mmap_cursor(where + size);
   return where;
 }
 
 uint64_t do_mmap(Process& process, uint64_t address, uint64_t length, uint64_t prot, uint64_t flags, uint64_t fd, uint64_t offset) {
   AddressSpace* space = process.address_space();
-  if (!space) return error(kEnomem);
+  if (!space) [[unlikely]] return error(kEnomem);
   uint64_t size = 0;
-  if (length == 0 || !AddressSpace::round_up(length, &size) || !valid_protection(prot)) return error(kEinval);
-  if (flags & ~(kMapShared | kMapPrivate | kMapFixed | kMapAnonymous | kMapFixedNoreplace | kMapOtherAccepted)) return error(kEinval);
-  if (((flags & kMapShared) != 0) == ((flags & kMapPrivate) != 0)) return error(kEinval);      // exactly one of the two
+  if (length == 0 || !AddressSpace::round_up(length, &size) || !valid_protection(prot)) [[unlikely]] return error(kEinval);
+  if (flags & ~(kMapShared | kMapPrivate | kMapFixed | kMapAnonymous | kMapFixedNoreplace | kMapOtherAccepted)) [[unlikely]] return error(kEinval);
+  if (((flags & kMapShared) != 0) == ((flags & kMapPrivate) != 0)) [[unlikely]] return error(kEinval);      // exactly one of the two
   if (flags & kMapFixedNoreplace) {
     uint64_t free_at = 0;
-    if (address % AddressSpace::kPageSize != 0) return error(kEinval);
+    if (address % AddressSpace::kPageSize != 0) [[unlikely]] return error(kEinval);
     if (!space->find_free(size, address, &free_at) || free_at != address) return error(kEexist);
     flags = (flags & ~kMapFixedNoreplace) | kMapFixed;
   }
@@ -403,27 +403,27 @@ uint64_t do_mmap(Process& process, uint64_t address, uint64_t length, uint64_t p
   if ((flags & kMapShared) && size <= kMaxSharedAnonymous) return map_shared_anonymous(process, *space, address, size, prot, flags);
   uint64_t where = 0;
   if (flags & kMapFixed) {
-    if (address % AddressSpace::kPageSize != 0) return error(kEinval);
-    if (!space->unmap(address, size) || !space->map(address, size, uint8_t(prot))) return error(kEnomem);
+    if (address % AddressSpace::kPageSize != 0) [[unlikely]] return error(kEinval);
+    if (!space->unmap(address, size) || !space->map(address, size, uint8_t(prot))) [[unlikely]] return error(kEnomem);
     return address;
   }
-  if (!space->find_free(size, address ? address : process.mmap_cursor(), &where)) return error(kEnomem);
-  if (!space->map(where, size, uint8_t(prot))) return error(kEnomem);
+  if (!space->find_free(size, address ? address : process.mmap_cursor(), &where)) [[unlikely]] return error(kEnomem);
+  if (!space->map(where, size, uint8_t(prot))) [[unlikely]] return error(kEnomem);
   if (!address) process.set_mmap_cursor(where + size);
   return where;
 }
 
 uint64_t do_munmap(Process& process, uint64_t address, uint64_t length) {
   AddressSpace* space = process.address_space();
-  if (!space) return error(kEnomem);
-  if (length == 0 || address % AddressSpace::kPageSize != 0) return error(kEinval);
+  if (!space) [[unlikely]] return error(kEnomem);
+  if (length == 0 || address % AddressSpace::kPageSize != 0) [[unlikely]] return error(kEinval);
   return space->unmap(address, length) ? 0 : error(kEinval);
 }
 
 uint64_t do_mprotect(Process& process, uint64_t address, uint64_t length, uint64_t prot) {
   AddressSpace* space = process.address_space();
-  if (!space) return error(kEnomem);
-  if (address % AddressSpace::kPageSize != 0 || !valid_protection(prot)) return error(kEinval);
+  if (!space) [[unlikely]] return error(kEnomem);
+  if (address % AddressSpace::kPageSize != 0 || !valid_protection(prot)) [[unlikely]] return error(kEinval);
   if (length == 0) return 0;
   return space->protect(address, length, uint8_t(prot)) ? 0 : error(kEnomem);      // part of the range is not mapped
 }
@@ -434,28 +434,28 @@ uint64_t do_mprotect(Process& process, uint64_t address, uint64_t length, uint64
 uint64_t do_mremap(Process& process, uint64_t old_address, uint64_t old_length, uint64_t new_length, uint64_t flags) {
   constexpr uint64_t kMayMove = 1;
   AddressSpace* space = process.address_space();
-  if (!space) return error(kEnomem);
+  if (!space) [[unlikely]] return error(kEnomem);
   uint64_t old_size = 0, new_size = 0;
-  if (flags & ~kMayMove) return error(kEinval);
-  if (old_address % AddressSpace::kPageSize != 0 || old_length == 0 || new_length == 0) return error(kEinval);
-  if (!AddressSpace::round_up(old_length, &old_size) || !AddressSpace::round_up(new_length, &new_size)) return error(kEinval);
-  if (old_address >= AddressSpace::kUserTop || old_size > AddressSpace::kUserTop - old_address || !space->check(old_address, old_size, 0)) return error(kEfault);
+  if (flags & ~kMayMove) [[unlikely]] return error(kEinval);
+  if (old_address % AddressSpace::kPageSize != 0 || old_length == 0 || new_length == 0) [[unlikely]] return error(kEinval);
+  if (!AddressSpace::round_up(old_length, &old_size) || !AddressSpace::round_up(new_length, &new_size)) [[unlikely]] return error(kEinval);
+  if (old_address >= AddressSpace::kUserTop || old_size > AddressSpace::kUserTop - old_address || !space->check(old_address, old_size, 0)) [[unlikely]] return error(kEfault);
   if (new_size == old_size) return old_address;
   if (new_size < old_size) return space->unmap(old_address + new_size, old_size - new_size) ? old_address : error(kEnomem);
-  if (space->is_shared(old_address) || space->is_shared(old_address + old_size - AddressSpace::kPageSize)) return error(kEnomem);
+  if (space->is_shared(old_address) || space->is_shared(old_address + old_size - AddressSpace::kPageSize)) [[unlikely]] return error(kEnomem);
   uint8_t protection = 0;
   PageAttributes attributes;
-  if (!space->protection_at(old_address + old_size - AddressSpace::kPageSize, &protection) || !space->attributes_at(old_address, &attributes)) return error(kEfault);
+  if (!space->protection_at(old_address + old_size - AddressSpace::kPageSize, &protection) || !space->attributes_at(old_address, &attributes)) [[unlikely]] return error(kEfault);
   const uint64_t extra = new_size - old_size, old_end = old_address + old_size;
   uint64_t free_at = 0;
   if (space->find_free(extra, old_end, &free_at) && free_at == old_end) {      // room right behind it
-    if (!space->map(old_end, extra, protection)) return error(kEnomem);
+    if (!space->map(old_end, extra, protection)) [[unlikely]] return error(kEnomem);
     if (attributes.type != PageAttributes::Private) space->set_attributes(old_end, extra, attributes);
     return old_address;
   }
-  if (!(flags & kMayMove)) return error(kEnomem);
+  if (!(flags & kMayMove)) [[unlikely]] return error(kEnomem);
   uint64_t where = 0;
-  if (!space->find_free(new_size, process.mmap_cursor(), &where) || !space->map(where, new_size, protection)) return error(kEnomem);
+  if (!space->find_free(new_size, process.mmap_cursor(), &where) || !space->map(where, new_size, protection)) [[unlikely]] return error(kEnomem);
   // The regions of the old mapping keep their permissions at the new place; the pages that have memory are copied (the others read as zeros at both).
   bool ok = true;
   for (uint64_t i = space->region_index(old_address);; ++i) {
@@ -471,7 +471,7 @@ uint64_t do_mremap(Process& process, uint64_t old_address, uint64_t old_length, 
     uint8_t* copy = space->materialize(where + (page - old_address));
     ok = copy && ByteView(copy, AddressSpace::kPageSize).copy_from(ConstByteView(memory, AddressSpace::kPageSize));
   });
-  if (!ok) {
+  if (!ok) [[unlikely]] {
     space->unmap(where, new_size);
     return error(kEnomem);
   }
@@ -483,17 +483,17 @@ uint64_t do_mremap(Process& process, uint64_t old_address, uint64_t old_length, 
 // Is [address, address + length) a range of whole mapped pages (what msync, mlock and mincore want)? 0, or the error.
 uint64_t check_mapped(Process& process, uint64_t address, uint64_t length, uint64_t* size) {
   AddressSpace* space = process.address_space();
-  if (!space) return error(kEnomem);
-  if (address % AddressSpace::kPageSize != 0 || !AddressSpace::round_up(length, size)) return error(kEinval);
+  if (!space) [[unlikely]] return error(kEnomem);
+  if (address % AddressSpace::kPageSize != 0 || !AddressSpace::round_up(length, size)) [[unlikely]] return error(kEinval);
   if (*size == 0) return 0;
-  if (address >= AddressSpace::kUserTop || *size > AddressSpace::kUserTop - address || !space->check(address, *size, 0)) return error(kEnomem);
+  if (address >= AddressSpace::kUserTop || *size > AddressSpace::kUserTop - address || !space->check(address, *size, 0)) [[unlikely]] return error(kEnomem);
   return 0;
 }
 
 // msync: a view of shared memory is written back to where it came from (nothing to do for a file in memory); private copies of a file are not the file's.
 uint64_t do_msync(Process& process, uint64_t address, uint64_t length, uint64_t flags) {
   constexpr uint64_t kAsync = 1, kInvalidate = 2, kSync = 4;
-  if ((flags & ~(kAsync | kInvalidate | kSync)) || ((flags & kAsync) && (flags & kSync))) return error(kEinval);
+  if ((flags & ~(kAsync | kInvalidate | kSync)) || ((flags & kAsync) && (flags & kSync))) [[unlikely]] return error(kEinval);
   uint64_t size = 0;
   if (const uint64_t r = check_mapped(process, address, length, &size); r != 0) return r;
   if (size != 0)
@@ -510,7 +510,7 @@ uint64_t do_mincore(Process& process, uint64_t address, uint64_t length, uint64_
   for (uint64_t page = 0, pages = size / AddressSpace::kPageSize; page < pages;) {
     const uint64_t n = pages - page < sizeof(chunk) ? pages - page : sizeof(chunk);
     for (uint64_t i = 0; i < n; ++i) chunk[i] = space.page_memory(address + (page + i) * AddressSpace::kPageSize) ? 1 : 0;
-    if (!process.write_user(vector + page, ConstByteView(chunk, n))) return error(kEfault);
+    if (!process.write_user(vector + page, ConstByteView(chunk, n))) [[unlikely]] return error(kEfault);
     page += n;
   }
   return 0;
@@ -523,9 +523,9 @@ uint64_t do_madvise(Process& process, uint64_t address, uint64_t length, uint64_
 // process_madvise(pidfd, struct iovec*, count, advice, flags): madvise for each range, in a process named by a descriptor. Only in the caller's own.
 uint64_t process_madvise(Process& process, uint64_t pidfd, uint64_t vectors, uint64_t count, uint64_t advice, uint64_t flags) {
   uint64_t pid = 0;
-  if (!linuxabi::pidfd_process(process, pidfd, &pid)) return error(kEbadf);
-  if (flags != 0 || count > 1024) return error(kEinval);
-  if (pid != process.id()) return error(kEperm);
+  if (!linuxabi::pidfd_process(process, pidfd, &pid)) [[unlikely]] return error(kEbadf);
+  if (flags != 0 || count > 1024) [[unlikely]] return error(kEinval);
+  if (pid != process.id()) [[unlikely]] return error(kEperm);
   uint64_t done = 0;
   for (uint64_t i = 0; i < count; ++i) {
     uint64_t base = 0, length = 0;
@@ -562,7 +562,7 @@ uint64_t do_arch_prctl(Process& process, uint64_t code, uint64_t address) {
   switch (code) {
     case kArchSetFs:
     case kArchSetGs:
-      if (address >= AddressSpace::kUserTop) return error(kEinval);      // must be a user address (this also keeps it canonical)
+      if (address >= AddressSpace::kUserTop) [[unlikely]] return error(kEinval);      // must be a user address (this also keeps it canonical)
       if (code == kArchSetFs) process.set_fs_base(address);
       else process.set_gs_base(address);
       return 0;
@@ -659,8 +659,8 @@ class LinuxSyscalls final : public ISyscallInterface {
       case Call::Membarrier: return linuxabi::sys_membarrier(process, a[0], a[1]);
       case Call::GetRobustList: return linuxabi::sys_get_robust_list(process, a[0], a[1], a[2]);
       case Call::ClockGetres: {      // every clock counts in nanoseconds (libdbus asks, for its timeouts)
-        if (a[0] > 11) return error(kEinval);
-        if (a[1] && (!process.write_user_u64(a[1], 0) || !process.write_user_u64(a[1] + 8, 1))) return error(kEfault);
+        if (a[0] > 11) [[unlikely]] return error(kEinval);
+        if (a[1] && (!process.write_user_u64(a[1], 0) || !process.write_user_u64(a[1] + 8, 1))) [[unlikely]] return error(kEfault);
         return 0;
       }
       case Call::SetTidAddress: return linuxabi::sys_set_tid_address(process, a[0]);
@@ -771,7 +771,7 @@ class LinuxSyscalls final : public ISyscallInterface {
       case Call::ProcessMadvise: return process_madvise(process, a[0], a[1], a[2], a[3], a[4]);
       case Call::ProcessMrelease: {      // process_mrelease(pidfd, flags): frees the memory of a process that is being killed; none ever is at this point
         uint64_t pid = 0;
-        if (!linuxabi::pidfd_process(process, a[0], &pid)) return error(kEbadf);
+        if (!linuxabi::pidfd_process(process, a[0], &pid)) [[unlikely]] return error(kEbadf);
         return error(kEinval);
       }
       case Call::MqOpen: return linuxabi::sys_mq_open(process, a[0], a[1], a[2], a[3]);
@@ -843,7 +843,7 @@ class LinuxSyscalls final : public ISyscallInterface {
       case Call::Gettimeofday: return do_gettimeofday(process, a[0]);
       case Call::Time: {      // time(tloc): the seconds since 1970, also stored at tloc when it is not null (x86-64 only: the generic table has no time)
         const uint64_t seconds = process.host().realtime_ns() / 1000000000u;
-        if (a[0] != 0 && !process.write_user_u64(a[0], seconds)) return error(kEfault);
+        if (a[0] != 0 && !process.write_user_u64(a[0], seconds)) [[unlikely]] return error(kEfault);
         return seconds;
       }
       case Call::Getppid: return process.parent_id();
@@ -911,17 +911,17 @@ class LinuxSyscalls final : public ISyscallInterface {
     else if (clock == 2 || clock == 3) ns = linuxabi::cpu_time_ns(process, clock == 3);      // CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID
     else if (clock == 11) ns = process.host().realtime_ns() + 37ull * 1000000000u;          // CLOCK_TAI: 37 leap seconds ahead of UTC
     else return error(kEinval);
-    if (!process.write_user_u64(address, ns / 1000000000u) || !process.write_user_u64(address + 8, ns % 1000000000u)) return error(kEfault);
+    if (!process.write_user_u64(address, ns / 1000000000u) || !process.write_user_u64(address + 8, ns % 1000000000u)) [[unlikely]] return error(kEfault);
     return 0;
   }
 
   static uint64_t nanosleep(Process& process, uint64_t request, uint64_t remaining) {
     uint64_t seconds = 0, nanos = 0;
-    if (!process.read_user_u64(request, &seconds) || !process.read_user_u64(request + 8, &nanos)) return error(kEfault);
-    if (int64_t(seconds) < 0 || nanos >= 1000000000u) return error(kEinval);
+    if (!process.read_user_u64(request, &seconds) || !process.read_user_u64(request + 8, &nanos)) [[unlikely]] return error(kEfault);
+    if (int64_t(seconds) < 0 || nanos >= 1000000000u) [[unlikely]] return error(kEinval);
     const uint64_t kMaxSeconds = (~uint64_t{0} - 999999999u) / 1000000000u;
     const uint64_t left = sleep_or_signal(process, seconds > kMaxSeconds ? ~uint64_t{0} : seconds * 1000000000u + nanos);
-    if (remaining && (!process.write_user_u64(remaining, left / 1000000000u) || !process.write_user_u64(remaining + 8, left % 1000000000u))) return error(kEfault);
+    if (remaining && (!process.write_user_u64(remaining, left / 1000000000u) || !process.write_user_u64(remaining + 8, left % 1000000000u))) [[unlikely]] return error(kEfault);
     return left ? error(kEintr) : 0;
   }
 
@@ -945,11 +945,11 @@ class LinuxSyscalls final : public ISyscallInterface {
   // Sleeps are never interrupted, so the time left is never written.
   static uint64_t clock_nanosleep(Process& process, uint64_t clock, uint64_t flags, uint64_t request) {
     constexpr uint64_t kTimerAbstime = 1;
-    if (clock != 0 && clock != 1 && clock != 4 && clock != 7) return error(kEinval);      // REALTIME, MONOTONIC, MONOTONIC_RAW, BOOTTIME
-    if (flags & ~kTimerAbstime) return error(kEinval);
+    if (clock != 0 && clock != 1 && clock != 4 && clock != 7) [[unlikely]] return error(kEinval);      // REALTIME, MONOTONIC, MONOTONIC_RAW, BOOTTIME
+    if (flags & ~kTimerAbstime) [[unlikely]] return error(kEinval);
     uint64_t seconds = 0, nanos = 0;
-    if (!process.read_user_u64(request, &seconds) || !process.read_user_u64(request + 8, &nanos)) return error(kEfault);
-    if (int64_t(seconds) < 0 || nanos >= 1000000000u) return error(kEinval);
+    if (!process.read_user_u64(request, &seconds) || !process.read_user_u64(request + 8, &nanos)) [[unlikely]] return error(kEfault);
+    if (int64_t(seconds) < 0 || nanos >= 1000000000u) [[unlikely]] return error(kEinval);
     const uint64_t kMaxSeconds = (~uint64_t{0} - 999999999u) / 1000000000u;
     uint64_t ns = seconds > kMaxSeconds ? ~uint64_t{0} : seconds * 1000000000u + nanos;
     if (flags & kTimerAbstime) {

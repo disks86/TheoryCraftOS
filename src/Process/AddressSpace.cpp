@@ -119,12 +119,12 @@ bool AddressSpace::map(uint64_t address, uint64_t size, uint8_t protection) {
   uint64_t rounded = 0;
   if (size == 0 || address % kPageSize != 0 || !round_up(size, &rounded)) return false;
   if (address >= top_ || rounded > top_ - address) return false;
-  if (rounded > max_bytes_ || mapped_bytes_ > max_bytes_ - rounded) return false;
+  if (rounded > max_bytes_ || mapped_bytes_ > max_bytes_ - rounded) [[unlikely]] return false;
   const uint64_t index = first_ending_after(address);
   if (index < regions_.count() && regions_[index]->base < address + rounded) return false;      // overlaps the region after
   if (overlaps_reserved(address, address + rounded)) return false;
   UniquePointer<Region> region = UniquePointer<Region>::make(allocator_, allocator_, retired_);
-  if (!region) return false;
+  if (!region) [[unlikely]] return false;
   region->base = address;
   region->size = rounded;
   region->protection = protection;
@@ -141,12 +141,12 @@ bool AddressSpace::map_shared(uint64_t address, uint64_t size, uint8_t protectio
   uint64_t rounded = 0;
   if (!storage || !owner || size == 0 || address % kPageSize != 0 || !round_up(size, &rounded)) return false;
   if (address >= top_ || rounded > top_ - address) return false;
-  if (rounded > max_bytes_ || mapped_bytes_ > max_bytes_ - rounded) return false;
+  if (rounded > max_bytes_ || mapped_bytes_ > max_bytes_ - rounded) [[unlikely]] return false;
   const uint64_t index = first_ending_after(address);
   if (index < regions_.count() && regions_[index]->base < address + rounded) return false;
   if (overlaps_reserved(address, address + rounded)) return false;
   UniquePointer<Region> region = UniquePointer<Region>::make(allocator_, allocator_, retired_);
-  if (!region) return false;
+  if (!region) [[unlikely]] return false;
   region->base = address;
   region->size = rounded;
   region->protection = protection;
@@ -170,7 +170,7 @@ bool AddressSpace::copy_from(const AddressSpace& source) {
   for (uint64_t i = 0; i < source.regions_.count(); ++i) {
     const Region& from = *source.regions_[i];
     const bool mapped = from.shared ? map_shared(from.base, from.size, from.protection, from.storage, from.shared, from.cache) : map(from.base, from.size, from.protection);
-    if (!mapped) return false;
+    if (!mapped) [[unlikely]] return false;
     Region& made = *regions_[regions_.count() - 1];      // (the regions come in address order: the new one is the last)
     made.allocation = from.allocation;
     made.attributes = from.attributes;
@@ -248,7 +248,7 @@ uint8_t* AddressSpace::materialize(uint64_t page) {
   if (r.shared) return r.storage + (page - r.base);
   if (uint8_t* have = pages_.get(page)) return have;
   uint8_t* memory = static_cast<uint8_t*>(allocator_.allocate_aligned(kPageSize, kPageSize));
-  if (!memory) return nullptr;
+  if (!memory) [[unlikely]] return nullptr;
   ByteView(memory, kPageSize).fill(0);
   if (!pages_.set(page, memory)) {
     allocator_.deallocate(memory);
@@ -280,7 +280,7 @@ bool AddressSpace::split_at(uint64_t address) {
   Region& r = *regions_[i];
   const uint64_t offset = address - r.base;
   UniquePointer<Region> tail = UniquePointer<Region>::make(allocator_, allocator_, retired_);
-  if (!tail) return false;
+  if (!tail) [[unlikely]] return false;
   tail->base = address;
   tail->size = r.size - offset;
   tail->protection = r.protection;
@@ -321,7 +321,7 @@ void AddressSpace::coalesce(uint64_t first, uint64_t last) {
 
 bool AddressSpace::unmap(uint64_t address, uint64_t size) {
   uint64_t end = 0;
-  if (!prepare_range(address, size, &end)) return false;
+  if (!prepare_range(address, size, &end)) [[unlikely]] return false;
   if (!split_at(address) || !split_at(end)) return false;
   const uint64_t first = first_ending_after(address);
   while (first < regions_.count() && regions_[first]->base < end) remove_region(first);
@@ -414,7 +414,7 @@ bool AddressSpace::privatize(uint64_t page) {
   i = first_ending_after(page);
   Region& r = *regions_[i];
   uint8_t* copy = static_cast<uint8_t*>(allocator_.allocate_aligned(kPageSize, kPageSize));
-  if (!copy) return false;
+  if (!copy) [[unlikely]] return false;
   if (!ByteView(copy, kPageSize).copy_from(ConstByteView(r.storage, kPageSize)) || !pages_.set(page, copy)) { allocator_.deallocate(copy); return false; }
   shared_bytes_ -= kPageSize;
   r.release();
@@ -429,7 +429,7 @@ bool AddressSpace::join_allocation(uint64_t address, uint64_t size, uint64_t wit
   if (target >= regions_.count() || regions_[target]->base > with) return false;
   const uint64_t id = regions_[target]->allocation;
   uint64_t end = 0;
-  if (!prepare_range(address, size, &end)) return false;
+  if (!prepare_range(address, size, &end)) [[unlikely]] return false;
   for (uint64_t i = first_ending_after(address); i < regions_.count() && regions_[i]->base < end; ++i) regions_[i]->allocation = id;
   return true;
 }
@@ -634,7 +634,7 @@ bool AddressSpace::copy_out(uint64_t address, ByteView out) const {
     const uint64_t offset = at - r.base;
     const uint64_t n = out.size() - done < r.size - offset ? out.size() - done : r.size - offset;
     if (r.shared) {
-      if (!out.subview(done, n).copy_from(ConstByteView(r.storage + offset, n))) return false;
+      if (!out.subview(done, n).copy_from(ConstByteView(r.storage + offset, n))) [[unlikely]] return false;
       done += n;
       continue;
     }
@@ -643,7 +643,7 @@ bool AddressSpace::copy_out(uint64_t address, ByteView out) const {
       const uint64_t piece = n - moved < kPageSize - within ? n - moved : kPageSize - within;
       const ByteView target = out.subview(done + moved, piece);
       if (const uint8_t* memory = pages_.get(page)) {
-        if (!target.copy_from(ConstByteView(memory + within, piece))) return false;
+        if (!target.copy_from(ConstByteView(memory + within, piece))) [[unlikely]] return false;
       } else {
         target.fill(0);
       }
@@ -667,7 +667,7 @@ bool AddressSpace::copy_in(uint64_t address, ConstByteView data) {
       continue;
     }
     if (regions_[i]->shared) {
-      if (!ByteView(regions_[i]->storage + offset, n).copy_from(data.subview(done, n))) return false;
+      if (!ByteView(regions_[i]->storage + offset, n).copy_from(data.subview(done, n))) [[unlikely]] return false;
       done += n;
       continue;
     }
@@ -681,7 +681,7 @@ bool AddressSpace::copy_in(uint64_t address, ConstByteView data) {
         for (uint8_t b : source) if (b) { zero = false; break; }
         if (!zero && !(memory = materialize(page))) return false;
       }
-      if (memory && !ByteView(memory + within, piece).copy_from(source)) return false;
+      if (memory && !ByteView(memory + within, piece).copy_from(source)) [[unlikely]] return false;
       moved += piece;
     }
     done += n;

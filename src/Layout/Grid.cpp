@@ -217,9 +217,9 @@ bool parse_track_list(allocators::IAllocator& a, const SizeEnv& env, StringView 
       StringView word;
       while (next_word(inner, &k, &word)) {
         LineName line(a);
-        if (!line.name.assign(word)) return false;
+        if (!line.name.assign(word)) [[unlikely]] return false;
         line.line = static_cast<uint32_t>(out->tracks.count());
-        if (!out->names.push_back(util::move(line))) return false;
+        if (!out->names.push_back(util::move(line))) [[unlikely]] return false;
       }
       continue;
     }
@@ -259,7 +259,7 @@ bool parse_track_list(allocators::IAllocator& a, const SizeEnv& env, StringView 
         if (comma == StringView::npos) return false;
         if (!parse_breadth(env, inner.first(comma), &def.min) || !parse_breadth(env, inner.substr(comma + 1), &def.max)) return false;
         if (def.min.kind == TrackSize::Flex) def.min = TrackSize();
-        if (!out->tracks.push_back(def)) return false;
+        if (!out->tracks.push_back(def)) [[unlikely]] return false;
         continue;
       }
       if (function.equals_ignore_case("fit-content")) {
@@ -267,14 +267,14 @@ bool parse_track_list(allocators::IAllocator& a, const SizeEnv& env, StringView 
         if (!parse_breadth(env, inner, &limit) || (limit.kind != TrackSize::Fixed && limit.kind != TrackSize::Auto)) return false;
         def.max.kind = limit.kind == TrackSize::Fixed ? TrackSize::FitContent : TrackSize::Auto;
         def.max.length = limit.length;
-        if (!out->tracks.push_back(def)) return false;
+        if (!out->tracks.push_back(def)) [[unlikely]] return false;
         continue;
       }
       // calc(), min(), max(), clamp(), var() ...: a length
       TrackSize size;
       if (!parse_breadth(env, part, &size)) return false;
       def.min = def.max = size;
-      if (!out->tracks.push_back(def)) return false;
+      if (!out->tracks.push_back(def)) [[unlikely]] return false;
       continue;
     }
     TrackSize size;
@@ -284,7 +284,7 @@ bool parse_track_list(allocators::IAllocator& a, const SizeEnv& env, StringView 
     } else {
       def.min = def.max = size;
     }
-    if (!out->tracks.push_back(def)) return false;
+    if (!out->tracks.push_back(def)) [[unlikely]] return false;
   }
   return true;
 }
@@ -341,7 +341,7 @@ bool parse_areas(allocators::IAllocator& a, StringView text, AreaGrid* out) {
         ++n;
         if (pass == 1) {
           String name(a);
-          if (!name.assign(word.starts_with('.') ? StringView() : word) || !out->cells.push_back(util::move(name))) return false;
+          if (!name.assign(word.starts_with('.') ? StringView() : word) || !out->cells.push_back(util::move(name))) [[unlikely]] return false;
         }
       }
       if (pass == 0) {
@@ -349,7 +349,7 @@ bool parse_areas(allocators::IAllocator& a, StringView text, AreaGrid* out) {
       } else {
         for (; n < columns; ++n) {
           String name(a);
-          if (!out->cells.push_back(util::move(name))) return false;
+          if (!out->cells.push_back(util::move(name))) [[unlikely]] return false;
         }
       }
     }
@@ -432,18 +432,18 @@ struct Occupancy {
     if (new_minors < minors) new_minors = minors;
     if (new_minors == minors) {
       for (uint64_t i = static_cast<uint64_t>(majors) * minors; i < static_cast<uint64_t>(new_majors) * new_minors; ++i)
-        if (!cells.push_back(0)) return false;
+        if (!cells.push_back(0)) [[unlikely]] return false;
       majors = new_majors;
       return true;
     }
     List<uint8_t> fresh(allocator);
     for (uint32_t m = 0; m < new_majors; ++m) {
       for (uint32_t n = 0; n < new_minors; ++n)
-        if (!fresh.push_back(m < majors && n < minors ? cells[static_cast<uint64_t>(m) * minors + n] : 0)) return false;
+        if (!fresh.push_back(m < majors && n < minors ? cells[static_cast<uint64_t>(m) * minors + n] : 0)) [[unlikely]] return false;
     }
     cells.clear();
     for (uint64_t i = 0; i < fresh.count(); ++i)
-      if (!cells.push_back(fresh[i])) return false;
+      if (!cells.push_back(fresh[i])) [[unlikely]] return false;
     majors = new_majors;
     minors = new_minors;
     return true;
@@ -457,7 +457,7 @@ struct Occupancy {
   bool mark(int32_t major, int32_t major_span, int32_t minor, int32_t minor_span) {
     if (major < 0 || minor < 0) return true;
     const uint32_t need_majors = static_cast<uint32_t>(major + major_span), need_minors = static_cast<uint32_t>(minor + minor_span);
-    if ((need_majors > majors || need_minors > minors) && !resize(need_majors, need_minors)) return false;
+    if ((need_majors > majors || need_minors > minors) && !resize(need_majors, need_minors)) [[unlikely]] return false;
     for (int32_t m = major; m < major + major_span && m < static_cast<int32_t>(majors); ++m)
       for (int32_t n = minor; n < minor + minor_span && n < static_cast<int32_t>(minors); ++n) cells[static_cast<uint64_t>(m) * minors + static_cast<uint64_t>(n)] = 1;
     return true;
@@ -543,7 +543,7 @@ struct GridLayout {
       if (items_.count() >= kMaxItems) break;
       GridItem item;
       item.box = cid;
-      if (!items_.push_back(item)) return false;
+      if (!items_.push_back(item)) [[unlikely]] return false;
     }
     // order-modified document order: a stable sort by `order`
     for (uint64_t i = 1; i < items_.count(); ++i) {
@@ -765,7 +765,7 @@ struct GridLayout {
       if (!it.definite[major] || it.definite[minor]) continue;
       const int32_t maj = it.pos[major];
       while (static_cast<int32_t>(row_cursor.count()) <= maj && row_cursor.count() < static_cast<uint64_t>(kMaxTracks) + 1)
-        if (!row_cursor.push_back(0)) return false;
+        if (!row_cursor.push_back(0)) [[unlikely]] return false;
       int32_t m = dense_ || maj >= static_cast<int32_t>(row_cursor.count()) ? 0 : row_cursor[static_cast<uint64_t>(maj)];
       while (m + it.span[minor] <= minors && occ_.overlaps(maj, it.span[major], m, it.span[minor])) ++m;
       if (m + it.span[minor] > kMaxTracks) m = kMaxTracks - it.span[minor];
@@ -773,7 +773,7 @@ struct GridLayout {
       it.definite[minor] = true;
       if (m + it.span[minor] > minors) {
         minors = m + it.span[minor];
-        if (!occ_.resize(occ_.majors, static_cast<uint32_t>(minors))) return false;
+        if (!occ_.resize(occ_.majors, static_cast<uint32_t>(minors))) [[unlikely]] return false;
       }
       if (!dense_ && maj < static_cast<int32_t>(row_cursor.count())) row_cursor[static_cast<uint64_t>(maj)] = m + it.span[minor];
       if (!occ_.mark(maj, it.span[major], m, it.span[minor])) return false;
@@ -848,7 +848,7 @@ struct GridLayout {
         if (index < 0) index += auto_n;
         t.def = d.auto_list.tracks[static_cast<uint64_t>(index)];
       }
-      if (!d.tracks.push_back(t)) return false;
+      if (!d.tracks.push_back(t)) [[unlikely]] return false;
     }
     for (uint64_t i = 0; i < items_.count(); ++i) {
       const GridItem& it = items_[i];
@@ -936,13 +936,13 @@ struct GridLayout {
     const uint64_t n = scratch_idx_.count();
     scratch_out_.clear();
     for (uint64_t i = 0; i < n; ++i)
-      if (!scratch_out_.push_back(LayoutUnit())) return false;
+      if (!scratch_out_.push_back(LayoutUnit())) [[unlikely]] return false;
     if (n == 0 || space <= LayoutUnit()) return true;
     LayoutUnit remaining = space;
     if (capped) {
       List<uint8_t> frozen(a_);
       for (uint64_t i = 0; i < n; ++i)
-        if (!frozen.push_back(scratch_room_[i] <= LayoutUnit() ? 1 : 0)) return false;
+        if (!frozen.push_back(scratch_room_[i] <= LayoutUnit() ? 1 : 0)) [[unlikely]] return false;
       for (uint64_t round = 0; round <= n && remaining > LayoutUnit(); ++round) {
         uint64_t active = 0;
         for (uint64_t i = 0; i < n; ++i) active += frozen[i] ? 0 : 1;
@@ -1013,9 +1013,9 @@ struct GridLayout {
       for (int32_t t = it.pos[axis]; t < it.pos[axis] + span; ++t) {
         const Track& track = d.tracks[static_cast<uint64_t>(t)];
         if (!step_affects(step, track)) continue;
-        if (!scratch_idx_.push_back(static_cast<uint32_t>(t))) return false;
+        if (!scratch_idx_.push_back(static_cast<uint32_t>(t))) [[unlikely]] return false;
         // (a base size may grow up to the growth limit; growth limits have no limit)
-        if (!scratch_room_.push_back(limits || track.limit.is_max() ? kInfinite : max(track.limit - track.base, LayoutUnit()))) return false;
+        if (!scratch_room_.push_back(limits || track.limit.is_max() ? kInfinite : max(track.limit - track.base, LayoutUnit()))) [[unlikely]] return false;
       }
       if (scratch_idx_.count() == 0) continue;
       const LayoutUnit space = it.contrib[axis][kind] - span_sum(axis, it.pos[axis], span, limits);
@@ -1145,7 +1145,7 @@ struct GridLayout {
         for (uint64_t i = 0; i < d.tracks.count(); ++i) {
           const Track& t = d.tracks[i];
           if (t.collapsed || t.limit <= t.base) continue;
-          if (!scratch_idx_.push_back(static_cast<uint32_t>(i)) || !scratch_room_.push_back(t.limit - t.base)) return false;
+          if (!scratch_idx_.push_back(static_cast<uint32_t>(i)) || !scratch_room_.push_back(t.limit - t.base)) [[unlikely]] return false;
         }
         if (scratch_idx_.count() > 0) {
           // (what the limits leave over stays free: it must not go on beyond them)
@@ -1334,7 +1334,7 @@ struct GridLayout {
     AxisData& rows = ax(1);
     List<LayoutUnit> row_ascent(a_);
     for (uint64_t i = 0; i < rows.tracks.count(); ++i)
-      if (!row_ascent.push_back(LayoutUnit())) return false;
+      if (!row_ascent.push_back(LayoutUnit())) [[unlikely]] return false;
     for (uint64_t k = 0; k < items_.count(); ++k)
       if (items_[k].baseline) row_ascent[static_cast<uint64_t>(items_[k].pos[1])] = max(row_ascent[static_cast<uint64_t>(items_[k].pos[1])], items_[k].ascent);
     for (uint64_t k = 0; k < items_.count(); ++k) {

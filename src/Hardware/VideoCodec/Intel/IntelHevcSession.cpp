@@ -38,7 +38,7 @@ bool stored_offset(ConstByteView nal, uint64_t target, uint32_t* out) {
       continue;
     }
     if (unescaped == target) {
-      if (i > UINT32_MAX) return false;
+      if (i > UINT32_MAX) [[unlikely]] return false;
       *out = static_cast<uint32_t>(i);
       return true;
     }
@@ -92,7 +92,7 @@ IntelHevcDecoder::~IntelHevcDecoder() = default;
 bool IntelHevcDecoder::prepare() {
   if (!buffers_.lease()) return false;
   cpu_.set_offload(this);
-  if (!config_.codec_config.empty() && !cpu_.configure(config_.codec_config)) {
+  if (!config_.codec_config.empty() && !cpu_.configure(config_.codec_config)) [[unlikely]] {
     cpu_.set_offload(nullptr);
     buffers_.release_lease();
     return false;
@@ -221,7 +221,7 @@ bool IntelHevcDecoder::build_slices(const h265::OffloadPicture& picture, const F
     j.header_bytes = header_bytes;
     j.data_offset = static_cast<uint32_t>(host_bits_.size());
     j.data_size = static_cast<uint32_t>(nal.size());
-    if (!host_bits_.append(nal) || !jobs_.push_back(j)) return false;
+    if (!host_bits_.append(nal) || !jobs_.push_back(j)) [[unlikely]] return false;
   }
   for (uint64_t k = 0; k < n; ++k) {
     HevcSlice& j = jobs_[k];
@@ -244,15 +244,15 @@ bool IntelHevcDecoder::fail(const h265::OffloadPicture& picture, bool grey) {
 
 bool IntelHevcDecoder::decode_picture(const h265::OffloadPicture& picture) {
   using namespace intel_mfx;
-  if (!picture.sps || !picture.pps || !buffers_.engine_ready()) return fail(picture, false);
+  if (!picture.sps || !picture.pps || !buffers_.engine_ready()) [[unlikely]] return fail(picture, false);
   const h265::Sps& sps = *picture.sps;
   const h265::Pps& pps = *picture.pps;
   const uint32_t width = static_cast<uint32_t>(sps.width), height = static_cast<uint32_t>(sps.height);
   if (!buffers_.is_open() || buffers_.width() != width || buffers_.height() != height) {
-    if (!buffers_.open(width, height)) return fail(picture, false);
+    if (!buffers_.open(width, height)) [[unlikely]] return fail(picture, false);
   }
   FrameStore store;
-  if (!build_frame_store(picture, &store)) return fail(picture, false);
+  if (!build_frame_store(picture, &store)) [[unlikely]] return fail(picture, false);
 
   // The buffers: this picture, the pictures in the frame store with the motion vectors they left, and the engine's line and column buffers.
   HevcBuffers b;
@@ -263,26 +263,26 @@ bool IntelHevcDecoder::decode_picture(const h265::OffloadPicture& picture) {
     *out = address;
     return true;
   };
-  if (!buffers_.surface(picture.slot, &address)) return fail(picture, false);
+  if (!buffers_.surface(picture.slot, &address)) [[unlikely]] return fail(picture, false);
   b.current_picture = address;
   b.gen11 = buffers_.gen11();
-  if (!buffers_.picture_buffer(picture.slot, sizes.motion_vector ? sizes.motion_vector : 1, &address)) return fail(picture, false);
+  if (!buffers_.picture_buffer(picture.slot, sizes.motion_vector ? sizes.motion_vector : 1, &address)) [[unlikely]] return fail(picture, false);
   b.motion_vector_current = address;
   for (uint32_t f = 0; f < store.count; ++f) {
     const int slot = picture.refs[store.ref[f]].slot;
-    if (!buffers_.surface(slot, &address)) return fail(picture, false);
+    if (!buffers_.surface(slot, &address)) [[unlikely]] return fail(picture, false);
     b.reference_pictures[f] = address;
-    if (!buffers_.picture_buffer(slot, sizes.motion_vector ? sizes.motion_vector : 1, &address)) return fail(picture, false);
+    if (!buffers_.picture_buffer(slot, sizes.motion_vector ? sizes.motion_vector : 1, &address)) [[unlikely]] return fail(picture, false);
     b.motion_vector_references[f] = address;
   }
   if (!place(0, sizes.deblocking_line, &b.deblocking_line) || !place(1, sizes.deblocking_tile_line, &b.deblocking_tile_line) ||
       !place(2, sizes.deblocking_tile_column, &b.deblocking_tile_column) || !place(3, sizes.metadata_line, &b.metadata_line) ||
       !place(4, sizes.metadata_tile_line, &b.metadata_tile_line) || !place(5, sizes.metadata_tile_column, &b.metadata_tile_column) || !place(6, sizes.sao_line, &b.sao_line) ||
-      !place(7, sizes.sao_tile_line, &b.sao_tile_line) || !place(8, sizes.sao_tile_column, &b.sao_tile_column))
+      !place(7, sizes.sao_tile_line, &b.sao_tile_line) || !place(8, sizes.sao_tile_column, &b.sao_tile_column)) [[unlikely]]
     return fail(picture, false);
 
-  if (!build_slices(picture, store)) return fail(picture, true);
-  if (!host_bits_.put_zeros(kBitstreamPadding) || !buffers_.upload_bitstream(host_bits_.view(), &address)) return fail(picture, false);
+  if (!build_slices(picture, store)) [[unlikely]] return fail(picture, true);
+  if (!host_bits_.put_zeros(kBitstreamPadding) || !buffers_.upload_bitstream(host_bits_.view(), &address)) [[unlikely]] return fail(picture, false);
   b.bitstream = address;
   b.bitstream_bytes = host_bits_.size();
 
@@ -375,22 +375,22 @@ bool IntelHevcDecoder::decode_picture(const h265::OffloadPicture& picture) {
       ++next;
     }
     emit_batch_end(w);
-    if (!w.ok() || !buffers_.run(ArrayView<const uint32_t>(buffers_.batch_words().data(), w.count()))) return fail(picture, true);
+    if (!w.ok() || !buffers_.run(ArrayView<const uint32_t>(buffers_.batch_words().data(), w.count()))) [[unlikely]] return fail(picture, true);
   }
   if (!buffers_.read_back(picture.slot, picture.plane[0], static_cast<uint32_t>(picture.stride[0]), picture.plane[1], static_cast<uint32_t>(picture.stride[1]), picture.plane[2],
-                          static_cast<uint32_t>(picture.stride[2]), 0, 1))
+                          static_cast<uint32_t>(picture.stride[2]), 0, 1)) [[unlikely]]
     return fail(picture, false);
   ++decoded_;
   return true;
 }
 
 SubmitResult IntelHevcDecoder::submit(const VideoPacket& packet) {
-  if (!buffers_.leased()) {
+  if (!buffers_.leased()) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
   if (cpu_.ready()) return SubmitResult::Full;
-  if (!cpu_.decode(packet.data, packet.pts_us)) {
+  if (!cpu_.decode(packet.data, packet.pts_us)) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }

@@ -77,7 +77,7 @@ bool TcpCoalescer::parse(ConstByteView frame, const hardware::ReceivedFrame& che
   if ((flags & ~kPsh) != kAck) return false;                                           // only ACK, maybe PSH
   if (!checks.transport_checksum_good) {
     const ConstByteView segment = packet.dropped(ip_header);
-    if (checksum_finish(checksum_add(pseudo_header_sum(source, destination, kProtocolTcp, static_cast<uint32_t>(segment.size())), segment)) != 0)
+    if (checksum_finish(checksum_add(pseudo_header_sum(source, destination, kProtocolTcp, static_cast<uint32_t>(segment.size())), segment)) != 0) [[unlikely]]
       return false;
   }
   *out = Segment{packet, ether_type == kEtherTypeIpv6, ip_header, header, sequence, acknowledgement, flags, packet.dropped(ip_header + header)};
@@ -86,7 +86,7 @@ bool TcpCoalescer::parse(ConstByteView frame, const hardware::ReceivedFrame& che
 
 bool TcpCoalescer::joins(const Segment& s) const {
   if (closed_ || s.ipv6 != ipv6_ || s.tcp_header != tcp_header_ || s.sequence != next_sequence_ || s.payload.size() > piece_size_) return false;
-  if (s.payload.size() > storage_.size() - length_) return false;
+  if (s.payload.size() > storage_.size() - length_) [[unlikely]] return false;
   const ConstByteView run = held();
   if (ipv6_) {
     // the same version, traffic class and flow label (bytes 0-3), next header and hop limit (6-7), addresses (8-39)
@@ -111,7 +111,7 @@ bool TcpCoalescer::joins(const Segment& s) const {
 bool TcpCoalescer::offer(ConstByteView frame, const hardware::ReceivedFrame& checks) {
   if (storage_.empty()) return false;
   Segment s;
-  if (!parse(frame, checks, &s)) return false;
+  if (!parse(frame, checks, &s)) [[unlikely]] return false;
   if (!holding()) {
     if ((s.flags & kPsh) || s.ip.size() > storage_.size()) return false;  // (a run of one PSH segment is just the segment)
     storage_.first(s.ip.size()).copy_from(s.ip);

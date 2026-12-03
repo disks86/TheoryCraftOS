@@ -92,7 +92,7 @@ uint32_t bmi_encode_lz_data(ByteView out, ConstByteView data) {
 }
 
 bool bmi_decode_target_info(ConstByteView answer, BmiTargetInfo* out) {
-  if (answer.size() < 12) return false;
+  if (answer.size() < 12) [[unlikely]] return false;
   ByteReader in(answer);
   (void)in.le32();          // the count of bytes that follow (the driver does not check it on PCIe)
   out->version = in.le32();
@@ -101,17 +101,17 @@ bool bmi_decode_target_info(ConstByteView answer, BmiTargetInfo* out) {
 }
 
 bool bmi_decode_word(ConstByteView answer, uint32_t* out) {
-  if (answer.size() < 4) return false;
+  if (answer.size() < 4) [[unlikely]] return false;
   ByteReader in(answer);
   *out = in.le32();
   return in.ok();
 }
 
 BmiResult Ath10kBmi::send(uint32_t length, ByteView answer, uint32_t* received) {
-  if (length == 0) return BmiResult::Invalid;
+  if (length == 0) [[unlikely]] return BmiResult::Invalid;
   uint32_t got = 0;
   ++messages_;
-  if (!transport_.exchange(ConstByteView(command_).first(length), answer, &got)) return BmiResult::Transport;
+  if (!transport_.exchange(ConstByteView(command_).first(length), answer, &got)) [[unlikely]] return BmiResult::Transport;
   if (received) *received = got;
   return BmiResult::Ok;
 }
@@ -121,7 +121,7 @@ BmiResult Ath10kBmi::get_target_info(BmiTargetInfo* out) {
   uint8_t answer[12];
   uint32_t got = 0;
   const BmiResult r = send(bmi_encode_get_target_info(ByteView(command_)), ByteView(answer), &got);
-  if (r != BmiResult::Ok) return r;
+  if (r != BmiResult::Ok) [[unlikely]] return r;
   return bmi_decode_target_info(ConstByteView(answer).first(got < 12 ? got : 12), out) ? BmiResult::Ok : BmiResult::BadAnswer;
 }
 
@@ -132,8 +132,8 @@ BmiResult Ath10kBmi::read_memory(uint32_t address, ByteView out) {
     const uint32_t chunk = static_cast<uint32_t>(out.size() - done < kBmiMaxDataSize ? out.size() - done : kBmiMaxDataSize);
     uint32_t got = 0;
     const BmiResult r = send(bmi_encode_read_memory(ByteView(command_), address + static_cast<uint32_t>(done), chunk), out.subview(done, chunk), &got);
-    if (r != BmiResult::Ok) return r;
-    if (got < chunk) return BmiResult::BadAnswer;
+    if (r != BmiResult::Ok) [[unlikely]] return r;
+    if (got < chunk) [[unlikely]] return BmiResult::BadAnswer;
     done += chunk;
   }
   return BmiResult::Ok;
@@ -141,13 +141,13 @@ BmiResult Ath10kBmi::read_memory(uint32_t address, ByteView out) {
 
 BmiResult Ath10kBmi::write_memory(uint32_t address, ConstByteView data) {
   if (done_sent_) return BmiResult::NotAllowed;
-  if (data.size() > 0xFFFFFFFFull - address) return BmiResult::Invalid;
+  if (data.size() > 0xFFFFFFFFull - address) [[unlikely]] return BmiResult::Invalid;
   uint64_t done = 0;
   while (done < data.size()) {
     const uint64_t left = data.size() - done;
     const uint32_t chunk = static_cast<uint32_t>(left < kBmiWriteChunk ? left : kBmiWriteChunk);
     const BmiResult r = send(bmi_encode_write_memory(ByteView(command_), address + static_cast<uint32_t>(done), data.subview(done, chunk)), ByteView(), nullptr);
-    if (r != BmiResult::Ok) return r;
+    if (r != BmiResult::Ok) [[unlikely]] return r;
     done += chunk;
   }
   return BmiResult::Ok;
@@ -156,7 +156,7 @@ BmiResult Ath10kBmi::write_memory(uint32_t address, ConstByteView data) {
 BmiResult Ath10kBmi::read32(uint32_t address, uint32_t* value) {
   uint8_t word[4];
   const BmiResult r = read_memory(address, ByteView(word));
-  if (r != BmiResult::Ok) return r;
+  if (r != BmiResult::Ok) [[unlikely]] return r;
   return bmi_decode_word(ConstByteView(word), value) ? BmiResult::Ok : BmiResult::BadAnswer;
 }
 
@@ -170,8 +170,8 @@ BmiResult Ath10kBmi::execute(uint32_t address, uint32_t param, uint32_t* result)
   uint8_t answer[4];
   uint32_t got = 0;
   const BmiResult r = send(bmi_encode_execute(ByteView(command_), address, param), ByteView(answer), &got);
-  if (r != BmiResult::Ok) return r;
-  if (got < 4) return BmiResult::BadAnswer;
+  if (r != BmiResult::Ok) [[unlikely]] return r;
+  if (got < 4) [[unlikely]] return BmiResult::BadAnswer;
   return bmi_decode_word(ConstByteView(answer), result) ? BmiResult::Ok : BmiResult::BadAnswer;
 }
 
@@ -180,8 +180,8 @@ BmiResult Ath10kBmi::read_soc_register(uint32_t address, uint32_t* value) {
   uint8_t answer[4];
   uint32_t got = 0;
   const BmiResult r = send(bmi_encode_read_soc_register(ByteView(command_), address), ByteView(answer), &got);
-  if (r != BmiResult::Ok) return r;
-  if (got < 4) return BmiResult::BadAnswer;
+  if (r != BmiResult::Ok) [[unlikely]] return r;
+  if (got < 4) [[unlikely]] return BmiResult::BadAnswer;
   return bmi_decode_word(ConstByteView(answer), value) ? BmiResult::Ok : BmiResult::BadAnswer;
 }
 
@@ -197,13 +197,13 @@ BmiResult Ath10kBmi::lz_stream_start(uint32_t address) {
 
 BmiResult Ath10kBmi::lz_data(ConstByteView data) {
   if (done_sent_) return BmiResult::NotAllowed;
-  if (data.size() & 3) return BmiResult::Invalid;
+  if (data.size() & 3) [[unlikely]] return BmiResult::Invalid;
   uint64_t done = 0;
   while (done < data.size()) {
     const uint64_t left = data.size() - done;
     const uint32_t chunk = static_cast<uint32_t>(left < kBmiLzChunk ? left : kBmiLzChunk);
     const BmiResult r = send(bmi_encode_lz_data(ByteView(command_), data.subview(done, chunk)), ByteView(), nullptr);
-    if (r != BmiResult::Ok) return r;
+    if (r != BmiResult::Ok) [[unlikely]] return r;
     done += chunk;
   }
   return BmiResult::Ok;
@@ -212,16 +212,16 @@ BmiResult Ath10kBmi::lz_data(ConstByteView data) {
 BmiResult Ath10kBmi::fast_download(uint32_t address, ConstByteView data) {
   const uint64_t head = data.size() & ~uint64_t{3};
   BmiResult r = lz_stream_start(address);
-  if (r != BmiResult::Ok) return r;
+  if (r != BmiResult::Ok) [[unlikely]] return r;
   if (head) {
     r = lz_data(data.first(head));
-    if (r != BmiResult::Ok) return r;
+    if (r != BmiResult::Ok) [[unlikely]] return r;
   }
   if (head < data.size()) {
     uint8_t trailer[4] = {};
     ByteView(trailer).copy_from(data.subview(head));
     r = lz_data(ConstByteView(trailer));
-    if (r != BmiResult::Ok) return r;
+    if (r != BmiResult::Ok) [[unlikely]] return r;
   }
   return lz_stream_start(0);
 }
@@ -253,7 +253,7 @@ bool Ath10kPciBmi::init() {
     return false;
   }
   // host_ce_config_wlan[0] and [1] (the answer ring is smaller than the driver's 512 entries: BMI has one answer outstanding)
-  if (!tx_.init(kBmiTxCe, 16, kBmiMaxDataSize, 0) || !rx_.init(kBmiRxCe, 0, kAnswerBytes, 16)) {
+  if (!tx_.init(kBmiTxCe, 16, kBmiMaxDataSize, 0) || !rx_.init(kBmiRxCe, 0, kAnswerBytes, 16)) [[unlikely]] {
     release();
     return false;
   }
@@ -265,7 +265,7 @@ bool Ath10kPciBmi::exchange(ConstByteView command, ByteView answer, uint32_t* re
   uint32_t request_address = 0, response_address = 0;
   if (command.empty() || command.size() > request_.size() || answer.size() > response_.size()) return false;
   if (!ath10k_dma_address32(request_, &request_address) || !ath10k_dma_address32(response_, &response_address)) return false;
-  if (!request_.copy_from(command)) return false;
+  if (!request_.copy_from(command)) [[unlikely]] return false;
   const bool wants_answer = !answer.empty();
   if (wants_answer) {
     response_.fill(0);
@@ -285,7 +285,7 @@ bool Ath10kPciBmi::exchange(ConstByteView command, ByteView answer, uint32_t* re
   if (!sent || !answered) return false;
   if (wants_answer) {
     const uint64_t take = length < answer.size() ? length : answer.size();
-    if (!answer.copy_from(ConstByteView(response_).first(take))) return false;
+    if (!answer.copy_from(ConstByteView(response_).first(take))) [[unlikely]] return false;
     *received = static_cast<uint32_t>(take);
   }
   return true;

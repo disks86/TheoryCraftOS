@@ -51,7 +51,7 @@ uint64_t control_get_alternate_modes(AltModeRecipient recipient, uint32_t connec
 
 bool decode_capability(ConstByteView data, uint16_t version, Capability* out) {
   *out = Capability();
-  if (data.size() < 8) return false;
+  if (data.size() < 8) [[unlikely]] return false;
   out->attributes = le32(data, 0);
   out->connectors = static_cast<uint8_t>(bit_field(data, 32, 7));
   out->features = version >= kVersion2_0 ? bit_field(data, 40, 24) : bit_field(data, 40, 8);
@@ -64,7 +64,7 @@ bool decode_capability(ConstByteView data, uint16_t version, Capability* out) {
 
 bool decode_connector_capability(ConstByteView data, UsbTypeCConnectorCaps* out) {
   *out = UsbTypeCConnectorCaps();
-  if (data.size() < 2) return false;
+  if (data.size() < 2) [[unlikely]] return false;
   const uint32_t mode = data[0], flags = data[1];
   out->dfp = mode & 0x01;
   out->ufp = mode & 0x02;
@@ -84,7 +84,7 @@ bool decode_connector_capability(ConstByteView data, UsbTypeCConnectorCaps* out)
 }
 
 bool decode_connector_status(ConstByteView data, uint16_t version, UsbTypeCConnector* out, uint16_t* change) {
-  if (data.size() < 9) return false;
+  if (data.size() < 9) [[unlikely]] return false;
   *change = static_cast<uint16_t>(bit_field(data, 0, 16));
   const uint32_t mode = bit_field(data, 16, 3);
   out->connected = bit_field(data, 19, 1) != 0;
@@ -259,7 +259,7 @@ uint32_t decode_alternate_modes(ConstByteView data, ArrayView<UsbAltMode> out) {
 
 bool decode_cable_property(ConstByteView data, UsbCable* out) {
   *out = UsbCable();
-  if (data.size() < 5) return false;
+  if (data.size() < 5) [[unlikely]] return false;
   const uint32_t speed = le16(data, 0), exponent = speed & 3, mantissa = speed >> 2;
   out->speed_mbps = exponent == 3 ? mantissa * 1000 : exponent == 2 ? mantissa : exponent == 1 ? mantissa / 1000 : mantissa / 1000000;
   out->current_ma = data[2] * 50u;
@@ -276,7 +276,7 @@ bool decode_cable_property(ConstByteView data, UsbCable* out) {
 }
 
 bool decode_error_status(ConstByteView data, uint16_t* error) {
-  if (data.size() < 2) return false;
+  if (data.size() < 2) [[unlikely]] return false;
   *error = static_cast<uint16_t>(le16(data, 0));
   return true;
 }

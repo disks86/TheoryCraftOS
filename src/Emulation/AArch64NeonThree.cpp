@@ -164,7 +164,7 @@ bool AArch64Cpu::neon_three_same(uint32_t insn, Step* result) {
     const uint32_t opc = bits_of(insn, 15, 11);
     if (opc < 0x18) {
       if (opc == 0x03) {      // AND, BIC, ORR, ORN, EOR, BSL, BIT, BIF: bitwise on the whole register
-        if (scalar) return bad();
+        if (scalar) [[unlikely]] return bad();
         const uint64_t da = a.lo, ha = a.hi, db = b.lo, hb = b.hi;
         auto bitwise = [&](uint64_t x, uint64_t y, uint64_t o) -> uint64_t {
           if (!u) return size == 0 ? (x & y) : size == 1 ? (x & ~y) : size == 2 ? (x | y) : (x | ~y);
@@ -179,16 +179,16 @@ bool AArch64Cpu::neon_three_same(uint32_t insn, Step* result) {
       if (scalar) {
         const bool any_size = opc == 0x01 || opc == 0x05 || opc == 0x09 || opc == 0x0B || opc == 0x16;
         const bool d_only = opc == 0x06 || opc == 0x07 || opc == 0x08 || opc == 0x0A || opc == 0x10 || opc == 0x11;
-        if (!any_size && !d_only) return bad();
-        if (d_only && size != 3) return bad();
-        if (opc == 0x16 && (size == 0 || size == 3)) return bad();
+        if (!any_size && !d_only) [[unlikely]] return bad();
+        if (d_only && size != 3) [[unlikely]] return bad();
+        if (opc == 0x16 && (size == 0 || size == 3)) [[unlikely]] return bad();
       } else {
-        if (size == 3 && !q && opc != 0x03) return bad();
+        if (size == 3 && !q && opc != 0x03) [[unlikely]] return bad();
         const bool no_d = opc == 0x00 || opc == 0x02 || opc == 0x04 || opc == 0x0C || opc == 0x0D || opc == 0x0E || opc == 0x0F || opc == 0x12 || opc == 0x13 || opc == 0x14 || opc == 0x15 || opc == 0x16;
-        if (size == 3 && no_d) return bad();
-        if (opc == 0x16 && size == 0) return bad();
-        if (opc == 0x13 && u && size != 0) return bad();
-        if (opc == 0x17 && u) return bad();
+        if (size == 3 && no_d) [[unlikely]] return bad();
+        if (opc == 0x16 && size == 0) [[unlikely]] return bad();
+        if (opc == 0x13 && u && size != 0) [[unlikely]] return bad();
+        if (opc == 0x17 && u) [[unlikely]] return bad();
       }
       const uint32_t n = scalar ? 1 : (q ? 128 : 64) / w;
       const bool pairwise = opc == 0x14 || opc == 0x15 || opc == 0x17;
@@ -212,9 +212,9 @@ bool AArch64Cpu::neon_three_same(uint32_t insn, Step* result) {
     const bool a_bit = (size >> 1) & 1, sz = size & 1;
     if (opc == 0x1B && a_bit) {      // FAMAX (U = 0), FAMIN (U = 1): FEAT_FAMINMAX
       const Format f = sz ? Format::F64 : Format::F32;
-      if (scalar) return bad();
+      if (scalar) [[unlikely]] return bad();
       const uint32_t w = sz ? 64 : 32, n = (q ? 128 : 64) / w;
-      if (sz && !q) return bad();
+      if (sz && !q) [[unlikely]] return bad();
       for (uint32_t i = 0; i < n; ++i) {
         const uint64_t x = lane(a, w, i), y = lane(b, w, i);
         const bool nan = is_nan(f, x) || is_nan(f, y);
@@ -224,10 +224,10 @@ bool AArch64Cpu::neon_three_same(uint32_t insn, Step* result) {
     }
     if (scalar) {
       const bool ok = (fop == 0x1B && !u && !a_bit) || (fop == 0x1C) || (fop == 0x1D && u) || (fop == 0x1F && !u) || (fop == 0x1A && u && a_bit);
-      if (!ok) return bad();
+      if (!ok) [[unlikely]] return bad();
     }
     if (fop == 0x1D && !u) {      // FMLAL / FMLSL (half to single, fused)
-      if (sz) return bad();
+      if (sz) [[unlikely]] return bad();
       const uint32_t n = q ? 4 : 2;
       for (uint32_t i = 0; i < n; ++i) {
         uint64_t x = lane(a, 16, i), y = lane(b, 16, i);
@@ -239,7 +239,7 @@ bool AArch64Cpu::neon_three_same(uint32_t insn, Step* result) {
       return finish(r);
     }
     if (fop == 0x19 && u) {      // FMLAL2 / FMLSL2
-      if (sz) return bad();
+      if (sz) [[unlikely]] return bad();
       const uint32_t n = q ? 4 : 2, base = q ? 4 : 2;
       for (uint32_t i = 0; i < n; ++i) {
         uint64_t x = lane(a, 16, base + i), y = lane(b, 16, base + i);
@@ -250,12 +250,12 @@ bool AArch64Cpu::neon_three_same(uint32_t insn, Step* result) {
       }
       return finish(r);
     }
-    if (fop == 0x19 && u) return bad();
+    if (fop == 0x19 && u) [[unlikely]] return bad();
     const Format f = sz ? Format::F64 : Format::F32;
     const uint32_t w = sz ? 64 : 32;
-    if (!scalar && sz && !q) return bad();
+    if (!scalar && sz && !q) [[unlikely]] return bad();
     const bool pairwise = u && (fop == 0x18 || (fop == 0x1A && !a_bit) || fop == 0x1E);
-    if (u && (fop == 0x19 || (fop == 0x1B && a_bit))) return bad();
+    if (u && (fop == 0x19 || (fop == 0x1B && a_bit))) [[unlikely]] return bad();
     const uint32_t n = scalar ? 1 : (q ? 128 : 64) / w;
     for (uint32_t i = 0; i < n; ++i) {
       uint64_t x, y;
@@ -270,7 +270,7 @@ bool AArch64Cpu::neon_three_same(uint32_t insn, Step* result) {
       }
       bool valid;
       const uint64_t out = fp_three_same_lane(fop, u, a_bit, f, x, y, lane(old, w, i), env, &valid);
-      if (!valid) return bad();
+      if (!valid) [[unlikely]] return bad();
       set_lane(&r, w, i, fop >= 0x1C && fop <= 0x1D ? out & ones(w) : fp_default_nan_fix(f, out) & ones(w));
     }
     return finish(r);
@@ -280,7 +280,7 @@ bool AArch64Cpu::neon_three_same(uint32_t insn, Step* result) {
     const uint32_t fop = 0x18 | bits_of(insn, 13, 11);
     const bool a_bit = (insn >> 23) & 1;
     if (fop == 0x1B && a_bit) {      // FAMAX (U = 0), FAMIN (U = 1) on halves
-      if (scalar) return bad();
+      if (scalar) [[unlikely]] return bad();
       const uint32_t n = (q ? 128 : 64) / 16;
       for (uint32_t i = 0; i < n; ++i) {
         const uint64_t x = lane(a, 16, i), y = lane(b, 16, i);
@@ -291,11 +291,11 @@ bool AArch64Cpu::neon_three_same(uint32_t insn, Step* result) {
     }
     if (scalar) {
       const bool ok = (fop == 0x1B && !u && !a_bit) || (fop == 0x1C) || (fop == 0x1D && u) || (fop == 0x1F && !u) || (fop == 0x1A && u && a_bit);
-      if (!ok) return bad();
+      if (!ok) [[unlikely]] return bad();
     }
     const bool pairwise = u && (fop == 0x18 || (fop == 0x1A && !a_bit) || fop == 0x1E);
-    if (u && fop == 0x19) return bad();
-    if (u && fop == 0x1B && a_bit) return bad();
+    if (u && fop == 0x19) [[unlikely]] return bad();
+    if (u && fop == 0x1B && a_bit) [[unlikely]] return bad();
     const uint32_t n = scalar ? 1 : (q ? 128 : 64) / 16;
     for (uint32_t i = 0; i < n; ++i) {
       uint64_t x, y;
@@ -310,7 +310,7 @@ bool AArch64Cpu::neon_three_same(uint32_t insn, Step* result) {
       }
       bool valid;
       const uint64_t out = fp_three_same_lane(fop, u, a_bit, Format::F16, x, y, lane(old, 16, i), env, &valid);
-      if (!valid) return bad();
+      if (!valid) [[unlikely]] return bad();
       set_lane(&r, 16, i, fop >= 0x1C && fop <= 0x1D ? out & 0xFFFF : fp_default_nan_fix(Format::F16, out) & 0xFFFF);
     }
     return finish(r);
@@ -319,7 +319,7 @@ bool AArch64Cpu::neon_three_same(uint32_t insn, Step* result) {
   // the "extra" group: bit 15 is set, the operation is in bits 14:11
   const uint32_t opc4 = bits_of(insn, 14, 11);
   if (scalar) {      // SQRDMLAH, SQRDMLSH on a half or a single
-    if (!u || opc4 > 1 || (size != 1 && size != 2)) return bad();
+    if (!u || opc4 > 1 || (size != 1 && size != 2)) [[unlikely]] return bad();
     const uint32_t w = 8u << size;
     const int64_t product = sext(lane(a, w, 0), w) * sext(lane(b, w, 0), w);
     I128 sum = (static_cast<I128>(sext(lane(old, w, 0), w)) << w) + (static_cast<I128>(product) * 2 * (opc4 ? -1 : 1)) + (static_cast<I128>(1) << (w - 1));
@@ -327,7 +327,7 @@ bool AArch64Cpu::neon_three_same(uint32_t insn, Step* result) {
     return finish(r);
   }
   if (u && opc4 <= 1) {      // SQRDMLAH, SQRDMLSH
-    if (size != 1 && size != 2) return bad();
+    if (size != 1 && size != 2) [[unlikely]] return bad();
     const uint32_t w = 8u << size, n = (q ? 128 : 64) / w;
     for (uint32_t i = 0; i < n; ++i) {
       const int64_t product = sext(lane(a, w, i), w) * sext(lane(b, w, i), w);
@@ -380,7 +380,7 @@ bool AArch64Cpu::neon_three_same(uint32_t insn, Step* result) {
   }
   if (u && (opc4 & 0xC) == 0x8) {      // FCMLA: opc4 = 10 rot
     const Format f = size == 1 ? Format::F16 : size == 2 ? Format::F32 : Format::F64;
-    if (size == 0 || (size == 3 && !q)) return bad();
+    if (size == 0 || (size == 3 && !q)) [[unlikely]] return bad();
     const uint32_t w = 8u << size, rot = opc4 & 3, pairs = (q ? 128 : 64) / (2 * w);
     for (uint32_t p = 0; p < pairs; ++p) {
       const uint64_t re_a = lane(a, w, 2 * p), im_a = lane(a, w, 2 * p + 1), re_b = lane(b, w, 2 * p), im_b = lane(b, w, 2 * p + 1);
@@ -399,7 +399,7 @@ bool AArch64Cpu::neon_three_same(uint32_t insn, Step* result) {
   }
   if (u && (opc4 & 0xD) == 0xC) {      // FCADD: opc4 = 11 rot 0
     const Format f = size == 1 ? Format::F16 : size == 2 ? Format::F32 : Format::F64;
-    if (size == 0 || (size == 3 && !q)) return bad();
+    if (size == 0 || (size == 3 && !q)) [[unlikely]] return bad();
     const uint32_t w = 8u << size, pairs = (q ? 128 : 64) / (2 * w);
     const bool rot270 = (opc4 >> 1) & 1;
     for (uint32_t p = 0; p < pairs; ++p) {

@@ -48,7 +48,7 @@ bool split_lines(StringView text, List<StringView>* lines) {
   while (start < text.size()) {
     uint64_t end = text.find('\n', start);
     if (end == npos) end = text.size();
-    if (!lines->push_back(text.substr(start, end - start))) return false;
+    if (!lines->push_back(text.substr(start, end - start))) [[unlikely]] return false;
     start = end + 1;
   }
   return true;
@@ -58,7 +58,7 @@ bool put_line(String* out, StringView line) { return out->append(line) && out->p
 
 bool append_escaped(String* out, char c) {
   const StringView special = "\\^$.*+?()[]{}|/";
-  if (special.contains(c) && !out->push_back('\\')) return false;
+  if (special.contains(c) && !out->push_back('\\')) [[unlikely]] return false;
   return out->push_back(c);
 }
 
@@ -87,7 +87,7 @@ struct Pattern {
     String body(allocator), full(allocator);
     if (fixed) {
       for (char c : posix)
-        if (!append_escaped(&body, c)) return false;
+        if (!append_escaped(&body, c)) [[unlikely]] return false;
     } else if (!translate_regex(posix, extended, &body)) {
       return false;
     }
@@ -232,10 +232,10 @@ bool sed_part(StringView script, uint64_t* i, char delimiter, String* out, bool 
     if (c == '\\' && *i + 1 < script.size()) {
       const char d = script[*i + 1];
       if (d == delimiter) {
-        if (!out->push_back(d)) return false;
+        if (!out->push_back(d)) [[unlikely]] return false;
       } else if (!regex_part && d == 'n') {
-        if (!out->push_back('\x01') || !out->push_back('n')) return false;      // (marked: a newline, unlike "\\" + "n")
-      } else if (!out->push_back('\\') || !out->push_back(d)) {
+        if (!out->push_back('\x01') || !out->push_back('n')) [[unlikely]] return false;      // (marked: a newline, unlike "\\" + "n")
+      } else if (!out->push_back('\\') || !out->push_back(d)) [[unlikely]] {
         return false;
       }
       *i += 2;
@@ -255,8 +255,8 @@ bool sed_part(StringView script, uint64_t* i, char delimiter, String* out, bool 
         }
         ++j;
       }
-      if (j >= script.size()) return false;
-      if (!out->append(script.substr(start, j + 1 - start))) return false;
+      if (j >= script.size()) [[unlikely]] return false;
+      if (!out->append(script.substr(start, j + 1 - start))) [[unlikely]] return false;
       *i = j + 1;
       continue;
     }
@@ -264,7 +264,7 @@ bool sed_part(StringView script, uint64_t* i, char delimiter, String* out, bool 
       ++*i;
       return true;
     }
-    if (!out->push_back(c)) return false;
+    if (!out->push_back(c)) [[unlikely]] return false;
     ++*i;
   }
   return false;
@@ -277,12 +277,12 @@ bool parse_sed(allocators::IAllocator& allocator, StringView script, bool extend
     while (i < script.size() && (script[i] == ' ' || script[i] == '\t' || script[i] == '\n' || script[i] == ';')) ++i;
     if (i >= script.size()) break;
     UniquePointer<SedCommand> cmd = UniquePointer<SedCommand>::make(allocator, allocator);
-    if (!cmd) return false;
+    if (!cmd) [[unlikely]] return false;
     // Address.
     if (is_digit(script[i])) {
       uint64_t j = i;
       while (j < script.size() && is_digit(script[j])) ++j;
-      if (!parse_count(script.substr(i, j - i), &cmd->line)) return false;
+      if (!parse_count(script.substr(i, j - i), &cmd->line)) [[unlikely]] return false;
       cmd->where = SedCommand::Where::Line;
       i = j;
     } else if (script[i] == '$') {
@@ -291,7 +291,7 @@ bool parse_sed(allocators::IAllocator& allocator, StringView script, bool extend
     } else if (script[i] == '/' || script[i] == '\\') {
       char delimiter = '/';
       if (script[i] == '\\') {
-        if (i + 1 >= script.size()) return false;
+        if (i + 1 >= script.size()) [[unlikely]] return false;
         delimiter = script[++i];
       }
       ++i;
@@ -303,10 +303,10 @@ bool parse_sed(allocators::IAllocator& allocator, StringView script, bool extend
       cmd->negate = true;
       ++i;
     }
-    if (i >= script.size()) return false;
+    if (i >= script.size()) [[unlikely]] return false;
     cmd->op = script[i++];
     if (cmd->op == 's' || cmd->op == 'y') {
-      if (i >= script.size()) return false;
+      if (i >= script.size()) [[unlikely]] return false;
       const char delimiter = script[i++];
       if (!sed_part(script, &i, delimiter, &part, cmd->op == 's')) return false;
       if (cmd->op == 's') {
@@ -323,15 +323,15 @@ bool parse_sed(allocators::IAllocator& allocator, StringView script, bool extend
           else if (f == ' ') continue;
           else return false;
         }
-        if (!cmd->pattern.compile(allocator, part.view(), extended, ignore)) return false;
+        if (!cmd->pattern.compile(allocator, part.view(), extended, ignore)) [[unlikely]] return false;
       } else {
-        if (!cmd->from.assign(part.view())) return false;
+        if (!cmd->from.assign(part.view())) [[unlikely]] return false;
         if (!sed_part(script, &i, delimiter, &cmd->to, false)) return false;
       }
     } else if (cmd->op != 'd' && cmd->op != 'p' && cmd->op != 'q') {
       return false;
     }
-    if (!commands->push_back(util::move(cmd))) return false;
+    if (!commands->push_back(util::move(cmd))) [[unlikely]] return false;
   }
   return true;
 }
@@ -341,27 +341,27 @@ bool sed_replacement(StringView replacement, StringView text, const regex::Match
   for (uint64_t i = 0; i < replacement.size(); ++i) {
     const char c = replacement[i];
     if (c == '\x01' && i + 1 < replacement.size() && replacement[i + 1] == 'n') {
-      if (!out->push_back('\n')) return false;
+      if (!out->push_back('\n')) [[unlikely]] return false;
       ++i;
       continue;
     }
     if (c == '&') {
-      if (!out->append(text.substr(m.begin(), m.length()))) return false;
+      if (!out->append(text.substr(m.begin(), m.length()))) [[unlikely]] return false;
       continue;
     }
     if (c == '\\' && i + 1 < replacement.size()) {
       const char d = replacement[++i];
       if (d >= '1' && d <= '9') {
         const uint32_t g = uint32_t(d - '0');
-        if (g < m.count && m.has(g) && !out->append(text.substr(m.begin(g), m.length(g)))) return false;
+        if (g < m.count && m.has(g) && !out->append(text.substr(m.begin(g), m.length(g)))) [[unlikely]] return false;
       } else if (d == 't') {
-        if (!out->push_back('\t')) return false;
-      } else if (!out->push_back(d)) {
+        if (!out->push_back('\t')) [[unlikely]] return false;
+      } else if (!out->push_back(d)) [[unlikely]] {
         return false;
       }
       continue;
     }
-    if (!out->push_back(c)) return false;
+    if (!out->push_back(c)) [[unlikely]] return false;
   }
   return true;
 }
@@ -483,7 +483,7 @@ bool tr_set(StringView spec, String* out) {
           else if (name.equals("blank")) in = ch == ' ' || ch == '\t';
           else if (name.equals("punct")) in = x > 32 && x < 127 && !lower && !upper && !digit;
           else return false;
-          if (in && !out->push_back(ch)) return false;
+          if (in && !out->push_back(ch)) [[unlikely]] return false;
         }
         i = close + 1;
         continue;
@@ -499,12 +499,12 @@ bool tr_set(StringView spec, String* out) {
       if (last == '\\' && i + 3 < spec.size()) { last = spec[i + 3]; step = 3; }
       if (uint8_t(last) >= uint8_t(c)) {
         for (uint32_t x = uint8_t(c); x <= uint8_t(last); ++x)
-          if (!out->push_back(char(x))) return false;
+          if (!out->push_back(char(x))) [[unlikely]] return false;
         i += step;
         continue;
       }
     }
-    if (!out->push_back(c)) return false;
+    if (!out->push_back(c)) [[unlikely]] return false;
   }
   return true;
 }
@@ -557,7 +557,7 @@ bool line_count(ArrayView<const StringView> args, int64_t* lines, int64_t* bytes
     StringView value;
     bool is_bytes = false;
     if (a.equals("-n") || a.equals("--lines") || a.equals("-c") || a.equals("--bytes")) {
-      if (i + 1 >= args.size()) return false;
+      if (i + 1 >= args.size()) [[unlikely]] return false;
       is_bytes = a.equals("-c") || a.equals("--bytes");
       value = args[++i];
     } else if (a.starts_with("--lines=")) {
@@ -577,7 +577,7 @@ bool line_count(ArrayView<const StringView> args, int64_t* lines, int64_t* bytes
     }
     if (value.starts_with('+')) *from_start = true;
     int64_t n = 0;
-    if (!parse_count(value, &n)) return false;
+    if (!parse_count(value, &n)) [[unlikely]] return false;
     if (is_bytes) *bytes = n < 0 ? -n : n;
     else *lines = n;
   }
@@ -735,16 +735,16 @@ bool parse_list(StringView list, bool (&wanted)[4097], bool* open_end, uint64_t*
     const uint64_t dash = part.find('-');
     uint64_t a = 1, b = 0;
     if (dash == npos) {
-      if (!part.parse_uint(&a)) return false;
+      if (!part.parse_uint(&a)) [[unlikely]] return false;
       b = a;
     } else {
-      if (dash > 0 && !part.first(dash).parse_uint(&a)) return false;
+      if (dash > 0 && !part.first(dash).parse_uint(&a)) [[unlikely]] return false;
       if (dash + 1 == part.size()) {
         *open_end = true;
         *open_from = a;
         continue;
       }
-      if (!part.substr(dash + 1).parse_uint(&b)) return false;
+      if (!part.substr(dash + 1).parse_uint(&b)) [[unlikely]] return false;
     }
     if (a == 0 || b > 4096) return false;
     for (uint64_t k = a; k <= b; ++k) wanted[k] = true;
@@ -923,14 +923,14 @@ bool translate_regex(StringView p, bool extended, String* out) {
     bool next_at_start = false;
     if (c == '[') {
       uint64_t j = i + 1;
-      if (!out->push_back('[')) return false;
+      if (!out->push_back('[')) [[unlikely]] return false;
       if (j < p.size() && p[j] == '^') {
-        if (!out->push_back('^')) return false;
+        if (!out->push_back('^')) [[unlikely]] return false;
         ++j;
       }
       bool first = true;
       for (;; ++j) {
-        if (j >= p.size()) return false;
+        if (j >= p.size()) [[unlikely]] return false;
         const char ch = p[j];
         if (ch == ']' && !first) break;
         first = false;
@@ -945,18 +945,18 @@ bool translate_regex(StringView p, bool extended, String* out) {
             if (ranges.empty() || !out->append(ranges)) return false;
           } else {
             for (char x : name)
-              if (!append_escaped(out, x)) return false;
+              if (!append_escaped(out, x)) [[unlikely]] return false;
           }
           j = close + 1;
           continue;
         }
-        if ((ch == '\\' || ch == ']' || ch == '[' || ch == '^') && !out->push_back('\\')) return false;
-        if (!out->push_back(ch)) return false;
+        if ((ch == '\\' || ch == ']' || ch == '[' || ch == '^') && !out->push_back('\\')) [[unlikely]] return false;
+        if (!out->push_back(ch)) [[unlikely]] return false;
       }
-      if (!out->push_back(']')) return false;
+      if (!out->push_back(']')) [[unlikely]] return false;
       i = j + 1;
     } else if (c == '\\') {
-      if (i + 1 >= p.size()) return false;
+      if (i + 1 >= p.size()) [[unlikely]] return false;
       const char d = p[i + 1];
       bool ok = true;
       if (!extended && (d == '(' || d == ')' || d == '{' || d == '}' || d == '|' || d == '+' || d == '?')) {
@@ -976,28 +976,28 @@ bool translate_regex(StringView p, bool extended, String* out) {
       if (!ok) return false;
       i += 2;
     } else if (!extended && (c == '(' || c == ')' || c == '{' || c == '}' || c == '|' || c == '+' || c == '?')) {
-      if (!out->push_back('\\') || !out->push_back(c)) return false;
+      if (!out->push_back('\\') || !out->push_back(c)) [[unlikely]] return false;
       ++i;
     } else if (c == '*' && (at_start || (extended && i == 0))) {
-      if (!out->append("\\*")) return false;
+      if (!out->append("\\*")) [[unlikely]] return false;
       ++i;
     } else if (c == '^') {
-      if (!(extended || at_start ? out->push_back('^') : out->append("\\^"))) return false;
+      if (!(extended || at_start ? out->push_back('^') : out->append("\\^"))) [[unlikely]] return false;
       next_at_start = true;
       ++i;
     } else if (c == '$') {
       const bool end = extended || i + 1 == p.size() || (p.substr(i + 1).starts_with("\\)") || p.substr(i + 1).starts_with("\\|"));
-      if (!(end ? out->push_back('$') : out->append("\\$"))) return false;
+      if (!(end ? out->push_back('$') : out->append("\\$"))) [[unlikely]] return false;
       ++i;
     } else if (c == ']' || c == '/') {
-      if (!out->push_back('\\') || !out->push_back(c)) return false;
+      if (!out->push_back('\\') || !out->push_back(c)) [[unlikely]] return false;
       ++i;
     } else if (extended && (c == '(' || c == '|')) {
-      if (!out->push_back(c)) return false;
+      if (!out->push_back(c)) [[unlikely]] return false;
       next_at_start = true;
       ++i;
     } else {
-      if (!out->push_back(c)) return false;
+      if (!out->push_back(c)) [[unlikely]] return false;
       ++i;
     }
     at_start = next_at_start;

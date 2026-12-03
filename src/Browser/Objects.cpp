@@ -442,7 +442,7 @@ bool PageObjects::register_blob(StringView url, ConstByteView bytes) {
   Lock lock(*this);
   if (blobs_.count() >= 256 || bytes.size() > kMaxBlobBytes - blob_bytes_) return false;
   auto entry = UniquePointer<BlobEntry>::make(allocator_, allocator_);
-  if (!entry || !entry->url.assign(url) || !entry->data.append(bytes) || !blobs_.push_back(util::move(entry))) return false;
+  if (!entry || !entry->url.assign(url) || !entry->data.append(bytes) || !blobs_.push_back(util::move(entry))) [[unlikely]] return false;
   blob_bytes_ += bytes.size();
   return true;
 }
@@ -473,7 +473,7 @@ int32_t PageObjects::load_image_url(IObjectEnvironment& env, StringView url, boo
   if (fetched_images_ >= kMaxImages * 2) return -1;
   ++fetched_images_;
   auto entry = UniquePointer<CachedImage>::make(allocator_, allocator_);
-  if (!entry) return -1;
+  if (!entry) [[unlikely]] return -1;
   entry->url.assign(url);
   ByteBuffer bytes(allocator_);
   bool got;
@@ -503,7 +503,7 @@ int32_t PageObjects::load_image_url(IObjectEnvironment& env, StringView url, boo
     }
   }
   const bool ok = entry->ok;
-  if (!cache_.push_back(util::move(entry))) return -1;
+  if (!cache_.push_back(util::move(entry))) [[unlikely]] return -1;
   *failed = !ok;
   return ok ? static_cast<int32_t>(cache_.count() - 1) : -1;
 }
@@ -738,7 +738,7 @@ PageObjects::VideoSlot* PageObjects::ensure_video(uint32_t serial) {
   if (VideoSlot* v = find_video(serial)) return v;
   if (videos_.count() >= kMaxVideos) return nullptr;
   auto fresh = UniquePointer<VideoSlot>::make(allocator_, allocator_);
-  if (!fresh || !videos_.push_back(util::move(fresh))) return nullptr;
+  if (!fresh || !videos_.push_back(util::move(fresh))) [[unlikely]] return nullptr;
   VideoSlot* slot = videos_[videos_.count() - 1].get();
   slot->serial = serial;
   return slot;
@@ -1552,7 +1552,7 @@ CanvasBitmap* PageObjects::canvas(uint32_t serial, uint32_t width, uint32_t heig
   if (canvas_pixels_ + uint64_t{width} * height > kMaxCanvasPixels) return nullptr;
   if (!s) {
     auto fresh = UniquePointer<CanvasSlot>::make(allocator_);
-    if (!fresh || !canvases_.push_back(util::move(fresh))) return nullptr;
+    if (!fresh || !canvases_.push_back(util::move(fresh))) [[unlikely]] return nullptr;
     s = canvases_[canvases_.count() - 1].get();
     s->serial = serial;
   }
@@ -1773,7 +1773,7 @@ void PageObjects::seek_slot(VideoSlot& v, int64_t microseconds) {
 bool PageObjects::video_play(uint32_t serial, bool audio, bool has_source) {
   Lock lock(*this);
   VideoSlot* v = ensure_video(serial);
-  if (!v) return false;
+  if (!v) [[unlikely]] return false;
   v->audio = audio;
   if (has_source) v->has_source = true;
   return play_slot(*v);

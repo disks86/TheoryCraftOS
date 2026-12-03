@@ -37,7 +37,7 @@ struct Lane {
 
   int32_t& operator[](int i) const {
     const int64_t index = base + static_cast<int64_t>(i) * stride;
-    if (index < 0) bounds_violation("Lane::operator[]", 0, v.size());
+    if (index < 0) [[unlikely]] bounds_violation("Lane::operator[]", 0, v.size());
     return v[static_cast<uint64_t>(index)];
   }
   // Every second element (dav1d's `stride << 1`).
@@ -1224,7 +1224,7 @@ uint32_t itx_coef_count(int tx) {
 
 bool inv_txfm_add(PixelView dst, ArrayView<int32_t> coef, int tx, int txtp, int eob, int bitdepth_max) {
   if (tx < 0 || tx >= N_RECT_TX_SIZES || eob < 0) return false;
-  if (coef.size() < itx_coef_count(tx)) return false;
+  if (coef.size() < itx_coef_count(tx)) [[unlikely]] return false;
   if (txtp == WHT_WHT) {
     if (tx != TX_4X4) return false;
     inv_txfm_add_wht_wht_4x4(dst, coef, bitdepth_max);

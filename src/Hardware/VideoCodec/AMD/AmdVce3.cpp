@@ -361,19 +361,19 @@ AmdVce3::Status AmdVce3::run_start(const Memory& memory) {
 }
 
 AmdVce3::Status AmdVce3::start(const AmdVcnFirmware& firmware, const Memory& memory, const Config& config) {
-  if (!firmware_usable(firmware)) return Status::BadFirmware;
+  if (!firmware_usable(firmware)) [[unlikely]] return Status::BadFirmware;
   if ((config.harvest_config & (kHarvestVce0 | kHarvestVce1)) == (kHarvestVce0 | kHarvestVce1)) return Status::NoEngine;   // vce_v3_0_early_init: -ENOENT
-  if (config.rings < 2 || config.rings > kMaxRings) return Status::BadMemory;
+  if (config.rings < 2 || config.rings > kMaxRings) [[unlikely]] return Status::BadMemory;
   auto fits = [](uint64_t gpu_address, const MmioRegion& window, uint64_t bytes) {
     return gpu_address != 0 && gpu_address % kPageSize == 0 && gpu_address <= UINT64_MAX - bytes && window.length() >= bytes && window.address() % 4 == 0;
   };
-  if (!fits(memory.block_gpu_address, memory.block, kBlockBytes)) return Status::BadMemory;
+  if (!fits(memory.block_gpu_address, memory.block, kBlockBytes)) [[unlikely]] return Status::BadMemory;
   for (uint32_t r = 0; r < config.rings; ++r) {
-    if (!fits(memory.ring_gpu_address[r], memory.ring[r], kRingBytes)) return Status::BadMemory;
+    if (!fits(memory.ring_gpu_address[r], memory.ring[r], kRingBytes)) [[unlikely]] return Status::BadMemory;
     // The ranges, as the GPU sees them, must not overlap: the engine writes to the block and to the rings.
-    if (memory.block_gpu_address < memory.ring_gpu_address[r] + kRingBytes && memory.ring_gpu_address[r] < memory.block_gpu_address + kBlockBytes) return Status::BadMemory;
+    if (memory.block_gpu_address < memory.ring_gpu_address[r] + kRingBytes && memory.ring_gpu_address[r] < memory.block_gpu_address + kBlockBytes) [[unlikely]] return Status::BadMemory;
     for (uint32_t q = 0; q < r; ++q)
-      if (memory.ring_gpu_address[q] < memory.ring_gpu_address[r] + kRingBytes && memory.ring_gpu_address[r] < memory.ring_gpu_address[q] + kRingBytes) return Status::BadMemory;
+      if (memory.ring_gpu_address[q] < memory.ring_gpu_address[r] + kRingBytes && memory.ring_gpu_address[r] < memory.ring_gpu_address[q] + kRingBytes) [[unlikely]] return Status::BadMemory;
   }
 
   // amdgpu_vce_resume: the microcode at the start of the block, everything after it cleared (the driver's buffer comes from the card's cleared memory).

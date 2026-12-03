@@ -166,7 +166,7 @@ class Translator {
   // A trapping float to integer conversion: the value (a double, or an f32 widened) must lie strictly between `low` and `high` (or at `low` when `low_inclusive`);
   // otherwise the region leaves at this instruction and the interpreter traps.
   Flow trunc_checked(uint32_t& h, uint32_t pc, bool from_f32, double low, bool low_inclusive, double high, bool to_i32) {
-    if (h < 1) return fail();
+    if (h < 1) [[unlikely]] return fail();
     const uint32_t v = from_f32 ? b_.unary(IrOp::F2D, S(h - 1)) : S(h - 1);
     const uint32_t ok = b_.binary(IrOp::And, b_.fsetcond(low_inclusive ? IrCond::Ge : IrCond::Gt, v, dconst(low)), b_.fsetcond(IrCond::Lt, v, dconst(high)));
     b_.branch_if(IrCond::Eq, ok, constant(0), trap_label(pc, h));
@@ -301,7 +301,7 @@ bool Translator::emit_branch(uint32_t target_pc, uint32_t dest_slot, uint32_t ar
   if (target_pc <= here) {   // a loop: now and then let the host see that the code is still running
     b_.emit(IrOp::Add, IrCond::Eq, counter_, counter_, constant(1), 0);
     const uint32_t stub = b_.new_label();
-    if (!stubs_.push_back(Stub{stub, target_pc, to + arity, kJitExitTick})) return false;
+    if (!stubs_.push_back(Stub{stub, target_pc, to + arity, kJitExitTick})) [[unlikely]] return false;
     b_.branch_if(IrCond::Geu, counter_, constant(kLoopBudget), stub);
   }
   b_.jump(label);
@@ -323,11 +323,11 @@ Translator::Flow Translator::emit_call(uint32_t pc, uint32_t& h, FuncInst* calle
   if (!indirect) sig = callee->sig;
   const uint32_t np = sig->nparams, nr = sig->nresults;
   const uint32_t popped = np + (indirect ? 1 : 0);
-  if (h < popped) return fail();
+  if (h < popped) [[unlikely]] return fail();
   const uint32_t first = h - popped;   // the first argument
   if (first + nr > code_.max_stack) return Flow::Stop;
   JitCallSite* site = owner_.new_call_site();
-  if (!site) return fail();
+  if (!site) [[unlikely]] return fail();
   site->machine = owner_.machine();
   site->callee = callee;
   site->table = table;
@@ -340,7 +340,7 @@ Translator::Flow Translator::emit_call(uint32_t pc, uint32_t& h, FuncInst* calle
   b_.branch_if(IrCond::Eq, r, constant(0), ok);
   b_.branch_if(IrCond::Eq, r, constant(1), trap_label(pc, h));   // (left to the interpreter: it does the same call, with the whole stack in the frame)
   const uint32_t fault = b_.new_label();
-  if (!stubs_.push_back(Stub{fault, pc + 1, first, kJitExitFault})) return fail();
+  if (!stubs_.push_back(Stub{fault, pc + 1, first, kJitExitFault})) [[unlikely]] return fail();
   b_.jump(fault);
   b_.place_label(ok);
   for (uint32_t i = 0; i < nr; ++i) b_.emit(IrOp::LoadState, IrCond::Eq, S(first + i), jit::kNoVReg, jit::kNoVReg, static_cast<int64_t>(uint64_t{16} * (code_.nlocals + first + i)));
@@ -387,14 +387,14 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
       if (in.a <= pc) {   // (only a loop's own `br` is backward, but be safe)
         b_.emit(IrOp::Add, IrCond::Eq, counter_, counter_, constant(1), 0);
         const uint32_t stub = b_.new_label();
-        if (!stubs_.push_back(Stub{stub, in.a, h, kJitExitTick})) return fail();
+        if (!stubs_.push_back(Stub{stub, in.a, h, kJitExitTick})) [[unlikely]] return fail();
         b_.branch_if(IrCond::Geu, counter_, constant(kLoopBudget), stub);
       }
       b_.jump(label);
       return Flow::Done;
     }
     case kOpJmpIfZero: {
-      if (!need(1)) return fail();
+      if (!need(1)) [[unlikely]] return fail();
       const uint32_t cond = mask32(S(h - 1));
       --h;
       const uint32_t label = request(in.a, h);
@@ -403,16 +403,16 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
       return Flow::Next;
     }
     case kOpBr: {
-      if (!emit_branch(in.a, static_cast<uint32_t>(in.b), static_cast<uint32_t>(in.b >> 32), h, pc)) return fail();
+      if (!emit_branch(in.a, static_cast<uint32_t>(in.b), static_cast<uint32_t>(in.b >> 32), h, pc)) [[unlikely]] return fail();
       return Flow::Done;
     }
     case kOpBrIf: {
-      if (!need(1)) return fail();
+      if (!need(1)) [[unlikely]] return fail();
       const uint32_t cond = mask32(S(h - 1));
       --h;
       const uint32_t skip = b_.new_label();
       b_.branch_if(IrCond::Eq, cond, constant(0), skip);
-      if (!emit_branch(in.a, static_cast<uint32_t>(in.b), static_cast<uint32_t>(in.b >> 32), h, pc)) return fail();
+      if (!emit_branch(in.a, static_cast<uint32_t>(in.b), static_cast<uint32_t>(in.b >> 32), h, pc)) [[unlikely]] return fail();
       b_.place_label(skip);
       return Flow::Next;
     }
@@ -428,7 +428,7 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
           skip = b_.new_label();
           b_.branch_if(IrCond::Ne, index, constant(i), skip);
         }
-        if (!emit_branch(t.pc, t.height, t.arity, h, pc)) return fail();
+        if (!emit_branch(t.pc, t.height, t.arity, h, pc)) [[unlikely]] return fail();
         if (!last) b_.place_label(skip);
       }
       return Flow::Done;
@@ -453,11 +453,11 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
 
     // --- parametric and variables
     case 0x1A:
-      if (!need(1)) return fail();
+      if (!need(1)) [[unlikely]] return fail();
       --h;
       return Flow::Next;
     case 0x1B: {
-      if (!need(3)) return fail();
+      if (!need(3)) [[unlikely]] return fail();
       const uint32_t cond = mask32(S(h - 1));
       const uint32_t keep = b_.new_label();
       b_.branch_if(IrCond::Ne, cond, constant(0), keep);
@@ -467,17 +467,17 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
       return Flow::Next;
     }
     case 0x20:
-      if (!push_room()) return fail();
+      if (!push_room()) [[unlikely]] return fail();
       b_.assign(S(h), L(in.a));
       ++h;
       return Flow::Next;
     case 0x21:
-      if (!need(1)) return fail();
+      if (!need(1)) [[unlikely]] return fail();
       b_.assign(L(in.a), S(h - 1));
       --h;
       return Flow::Next;
     case 0x22:
-      if (!need(1)) return fail();
+      if (!need(1)) [[unlikely]] return fail();
       b_.assign(L(in.a), S(h - 1));
       return Flow::Next;
     case 0x23: case 0x24: {
@@ -486,11 +486,11 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
       if (g->type.type == ValType::V128) return Flow::Stop;
       const uint32_t address = constant(reinterpret_cast<uintptr_t>(&g->value.lo));   // (a Global lives as long as the Store, and so do these blocks)
       if (in.op == 0x23) {
-        if (!push_room()) return fail();
+        if (!push_room()) [[unlikely]] return fail();
         b_.emit(IrOp::LoadPtr, IrCond::Eq, S(h), address, jit::kNoVReg, 0, IrMem::U64);
         ++h;
       } else {
-        if (!need(1)) return fail();
+        if (!need(1)) [[unlikely]] return fail();
         b_.store_ptr(IrMem::U64, address, 0, S(h - 1));
         --h;
       }
@@ -528,62 +528,62 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
 
     // --- constants
     case 0x41: case 0x42: case 0x43: case 0x44:
-      if (!push_room()) return fail();
+      if (!push_room()) [[unlikely]] return fail();
       b_.emit(IrOp::Const, IrCond::Eq, S(h), jit::kNoVReg, jit::kNoVReg, static_cast<int64_t>(in.b));
       ++h;
       return Flow::Next;
 
     // --- comparisons
     case 0x45:
-      if (!need(1)) return fail();
+      if (!need(1)) [[unlikely]] return fail();
       b_.emit(IrOp::SetCond, IrCond::Eq, S(h - 1), mask32(S(h - 1)), constant(0), 0);
       return Flow::Next;
-    case 0x46: if (!need(2)) return fail(); compare32(h, IrCond::Eq, false); return Flow::Next;
-    case 0x47: if (!need(2)) return fail(); compare32(h, IrCond::Ne, false); return Flow::Next;
-    case 0x48: if (!need(2)) return fail(); compare32(h, IrCond::Ltu, true); return Flow::Next;
-    case 0x49: if (!need(2)) return fail(); compare32(h, IrCond::Ltu, false); return Flow::Next;
-    case 0x4A: if (!need(2)) return fail(); compare32(h, IrCond::Gtu, true); return Flow::Next;
-    case 0x4B: if (!need(2)) return fail(); compare32(h, IrCond::Gtu, false); return Flow::Next;
-    case 0x4C: if (!need(2)) return fail(); compare32(h, IrCond::Leu, true); return Flow::Next;
-    case 0x4D: if (!need(2)) return fail(); compare32(h, IrCond::Leu, false); return Flow::Next;
-    case 0x4E: if (!need(2)) return fail(); compare32(h, IrCond::Geu, true); return Flow::Next;
-    case 0x4F: if (!need(2)) return fail(); compare32(h, IrCond::Geu, false); return Flow::Next;
+    case 0x46: if (!need(2)) [[unlikely]] return fail(); compare32(h, IrCond::Eq, false); return Flow::Next;
+    case 0x47: if (!need(2)) [[unlikely]] return fail(); compare32(h, IrCond::Ne, false); return Flow::Next;
+    case 0x48: if (!need(2)) [[unlikely]] return fail(); compare32(h, IrCond::Ltu, true); return Flow::Next;
+    case 0x49: if (!need(2)) [[unlikely]] return fail(); compare32(h, IrCond::Ltu, false); return Flow::Next;
+    case 0x4A: if (!need(2)) [[unlikely]] return fail(); compare32(h, IrCond::Gtu, true); return Flow::Next;
+    case 0x4B: if (!need(2)) [[unlikely]] return fail(); compare32(h, IrCond::Gtu, false); return Flow::Next;
+    case 0x4C: if (!need(2)) [[unlikely]] return fail(); compare32(h, IrCond::Leu, true); return Flow::Next;
+    case 0x4D: if (!need(2)) [[unlikely]] return fail(); compare32(h, IrCond::Leu, false); return Flow::Next;
+    case 0x4E: if (!need(2)) [[unlikely]] return fail(); compare32(h, IrCond::Geu, true); return Flow::Next;
+    case 0x4F: if (!need(2)) [[unlikely]] return fail(); compare32(h, IrCond::Geu, false); return Flow::Next;
     case 0x50:
-      if (!need(1)) return fail();
+      if (!need(1)) [[unlikely]] return fail();
       b_.emit(IrOp::SetCond, IrCond::Eq, S(h - 1), S(h - 1), constant(0), 0);
       return Flow::Next;
-    case 0x51: if (!need(2)) return fail(); compare64(h, IrCond::Eq); return Flow::Next;
-    case 0x52: if (!need(2)) return fail(); compare64(h, IrCond::Ne); return Flow::Next;
-    case 0x53: if (!need(2)) return fail(); compare64(h, IrCond::Lt); return Flow::Next;
-    case 0x54: if (!need(2)) return fail(); compare64(h, IrCond::Ltu); return Flow::Next;
-    case 0x55: if (!need(2)) return fail(); compare64(h, IrCond::Gt); return Flow::Next;
-    case 0x56: if (!need(2)) return fail(); compare64(h, IrCond::Gtu); return Flow::Next;
-    case 0x57: if (!need(2)) return fail(); compare64(h, IrCond::Le); return Flow::Next;
-    case 0x58: if (!need(2)) return fail(); compare64(h, IrCond::Leu); return Flow::Next;
-    case 0x59: if (!need(2)) return fail(); compare64(h, IrCond::Ge); return Flow::Next;
-    case 0x5A: if (!need(2)) return fail(); compare64(h, IrCond::Geu); return Flow::Next;
-    case 0x5B: if (!need(2)) return fail(); fcompare_f32(h, IrCond::Eq); return Flow::Next;
-    case 0x5C: if (!need(2)) return fail(); fcompare_f32(h, IrCond::Ne); return Flow::Next;
-    case 0x5D: if (!need(2)) return fail(); fcompare_f32(h, IrCond::Lt); return Flow::Next;
-    case 0x5E: if (!need(2)) return fail(); fcompare_f32(h, IrCond::Gt); return Flow::Next;
-    case 0x5F: if (!need(2)) return fail(); fcompare_f32(h, IrCond::Le); return Flow::Next;
-    case 0x60: if (!need(2)) return fail(); fcompare_f32(h, IrCond::Ge); return Flow::Next;
-    case 0x61: if (!need(2)) return fail(); fcompare(h, IrCond::Eq); return Flow::Next;
-    case 0x62: if (!need(2)) return fail(); fcompare(h, IrCond::Ne); return Flow::Next;
-    case 0x63: if (!need(2)) return fail(); fcompare(h, IrCond::Lt); return Flow::Next;
-    case 0x64: if (!need(2)) return fail(); fcompare(h, IrCond::Gt); return Flow::Next;
-    case 0x65: if (!need(2)) return fail(); fcompare(h, IrCond::Le); return Flow::Next;
-    case 0x66: if (!need(2)) return fail(); fcompare(h, IrCond::Ge); return Flow::Next;
+    case 0x51: if (!need(2)) [[unlikely]] return fail(); compare64(h, IrCond::Eq); return Flow::Next;
+    case 0x52: if (!need(2)) [[unlikely]] return fail(); compare64(h, IrCond::Ne); return Flow::Next;
+    case 0x53: if (!need(2)) [[unlikely]] return fail(); compare64(h, IrCond::Lt); return Flow::Next;
+    case 0x54: if (!need(2)) [[unlikely]] return fail(); compare64(h, IrCond::Ltu); return Flow::Next;
+    case 0x55: if (!need(2)) [[unlikely]] return fail(); compare64(h, IrCond::Gt); return Flow::Next;
+    case 0x56: if (!need(2)) [[unlikely]] return fail(); compare64(h, IrCond::Gtu); return Flow::Next;
+    case 0x57: if (!need(2)) [[unlikely]] return fail(); compare64(h, IrCond::Le); return Flow::Next;
+    case 0x58: if (!need(2)) [[unlikely]] return fail(); compare64(h, IrCond::Leu); return Flow::Next;
+    case 0x59: if (!need(2)) [[unlikely]] return fail(); compare64(h, IrCond::Ge); return Flow::Next;
+    case 0x5A: if (!need(2)) [[unlikely]] return fail(); compare64(h, IrCond::Geu); return Flow::Next;
+    case 0x5B: if (!need(2)) [[unlikely]] return fail(); fcompare_f32(h, IrCond::Eq); return Flow::Next;
+    case 0x5C: if (!need(2)) [[unlikely]] return fail(); fcompare_f32(h, IrCond::Ne); return Flow::Next;
+    case 0x5D: if (!need(2)) [[unlikely]] return fail(); fcompare_f32(h, IrCond::Lt); return Flow::Next;
+    case 0x5E: if (!need(2)) [[unlikely]] return fail(); fcompare_f32(h, IrCond::Gt); return Flow::Next;
+    case 0x5F: if (!need(2)) [[unlikely]] return fail(); fcompare_f32(h, IrCond::Le); return Flow::Next;
+    case 0x60: if (!need(2)) [[unlikely]] return fail(); fcompare_f32(h, IrCond::Ge); return Flow::Next;
+    case 0x61: if (!need(2)) [[unlikely]] return fail(); fcompare(h, IrCond::Eq); return Flow::Next;
+    case 0x62: if (!need(2)) [[unlikely]] return fail(); fcompare(h, IrCond::Ne); return Flow::Next;
+    case 0x63: if (!need(2)) [[unlikely]] return fail(); fcompare(h, IrCond::Lt); return Flow::Next;
+    case 0x64: if (!need(2)) [[unlikely]] return fail(); fcompare(h, IrCond::Gt); return Flow::Next;
+    case 0x65: if (!need(2)) [[unlikely]] return fail(); fcompare(h, IrCond::Le); return Flow::Next;
+    case 0x66: if (!need(2)) [[unlikely]] return fail(); fcompare(h, IrCond::Ge); return Flow::Next;
 
     // --- i32 arithmetic
-    case 0x67: if (!need(1)) return fail(); call1(h, h_clz32); return Flow::Next;
-    case 0x68: if (!need(1)) return fail(); call1(h, h_ctz32); return Flow::Next;
-    case 0x69: if (!need(1)) return fail(); call1(h, h_popcnt32); return Flow::Next;
-    case 0x6A: if (!need(2)) return fail(); binary_to_top(h, IrOp::Add, true); return Flow::Next;
-    case 0x6B: if (!need(2)) return fail(); binary_to_top(h, IrOp::Sub, true); return Flow::Next;
-    case 0x6C: if (!need(2)) return fail(); binary_to_top(h, IrOp::Mul, true); return Flow::Next;
+    case 0x67: if (!need(1)) [[unlikely]] return fail(); call1(h, h_clz32); return Flow::Next;
+    case 0x68: if (!need(1)) [[unlikely]] return fail(); call1(h, h_ctz32); return Flow::Next;
+    case 0x69: if (!need(1)) [[unlikely]] return fail(); call1(h, h_popcnt32); return Flow::Next;
+    case 0x6A: if (!need(2)) [[unlikely]] return fail(); binary_to_top(h, IrOp::Add, true); return Flow::Next;
+    case 0x6B: if (!need(2)) [[unlikely]] return fail(); binary_to_top(h, IrOp::Sub, true); return Flow::Next;
+    case 0x6C: if (!need(2)) [[unlikely]] return fail(); binary_to_top(h, IrOp::Mul, true); return Flow::Next;
     case 0x6D: case 0x6E: case 0x6F: case 0x70: {
-      if (!need(2)) return fail();
+      if (!need(2)) [[unlikely]] return fail();
       const uint32_t trap = trap_label(pc, h);
       const uint32_t divisor = mask32(S(h - 1));
       b_.branch_if(IrCond::Eq, divisor, constant(0), trap);
@@ -595,11 +595,11 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
       --h;
       return Flow::Next;
     }
-    case 0x71: if (!need(2)) return fail(); binary_to_top(h, IrOp::And, false); return Flow::Next;
-    case 0x72: if (!need(2)) return fail(); binary_to_top(h, IrOp::Or, false); return Flow::Next;
-    case 0x73: if (!need(2)) return fail(); binary_to_top(h, IrOp::Xor, false); return Flow::Next;
+    case 0x71: if (!need(2)) [[unlikely]] return fail(); binary_to_top(h, IrOp::And, false); return Flow::Next;
+    case 0x72: if (!need(2)) [[unlikely]] return fail(); binary_to_top(h, IrOp::Or, false); return Flow::Next;
+    case 0x73: if (!need(2)) [[unlikely]] return fail(); binary_to_top(h, IrOp::Xor, false); return Flow::Next;
     case 0x74: case 0x75: case 0x76: {
-      if (!need(2)) return fail();
+      if (!need(2)) [[unlikely]] return fail();
       const uint32_t count = b_.binary(IrOp::And, S(h - 1), constant(31));
       const uint32_t value = in.op == 0x75 ? sext32(S(h - 2)) : S(h - 2);
       b_.emit(in.op == 0x74 ? IrOp::Shl : in.op == 0x75 ? IrOp::Sar : IrOp::Shr, IrCond::Eq, S(h - 2), value, count, 0);
@@ -608,7 +608,7 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
       return Flow::Next;
     }
     case 0x77: case 0x78: {   // rotl / rotr: both halves shifted, the count 32 giving 0 for a zero extended value
-      if (!need(2)) return fail();
+      if (!need(2)) [[unlikely]] return fail();
       const uint32_t n = b_.binary(IrOp::And, S(h - 1), constant(31));
       const uint32_t other = b_.binary(IrOp::Sub, constant(32), n);
       const uint32_t x = S(h - 2);
@@ -621,14 +621,14 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
     }
 
     // --- i64 arithmetic
-    case 0x79: if (!need(1)) return fail(); call1(h, h_clz64); return Flow::Next;
-    case 0x7A: if (!need(1)) return fail(); call1(h, h_ctz64); return Flow::Next;
-    case 0x7B: if (!need(1)) return fail(); call1(h, h_popcnt64); return Flow::Next;
-    case 0x7C: if (!need(2)) return fail(); binary_to_top(h, IrOp::Add, false); return Flow::Next;
-    case 0x7D: if (!need(2)) return fail(); binary_to_top(h, IrOp::Sub, false); return Flow::Next;
-    case 0x7E: if (!need(2)) return fail(); binary_to_top(h, IrOp::Mul, false); return Flow::Next;
+    case 0x79: if (!need(1)) [[unlikely]] return fail(); call1(h, h_clz64); return Flow::Next;
+    case 0x7A: if (!need(1)) [[unlikely]] return fail(); call1(h, h_ctz64); return Flow::Next;
+    case 0x7B: if (!need(1)) [[unlikely]] return fail(); call1(h, h_popcnt64); return Flow::Next;
+    case 0x7C: if (!need(2)) [[unlikely]] return fail(); binary_to_top(h, IrOp::Add, false); return Flow::Next;
+    case 0x7D: if (!need(2)) [[unlikely]] return fail(); binary_to_top(h, IrOp::Sub, false); return Flow::Next;
+    case 0x7E: if (!need(2)) [[unlikely]] return fail(); binary_to_top(h, IrOp::Mul, false); return Flow::Next;
     case 0x7F: case 0x80: case 0x81: case 0x82: {
-      if (!need(2)) return fail();
+      if (!need(2)) [[unlikely]] return fail();
       const uint32_t trap = trap_label(pc, h);
       b_.branch_if(IrCond::Eq, S(h - 1), constant(0), trap);
       if (in.op == 0x7F) {   // INT64_MIN / -1 overflows
@@ -638,14 +638,14 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
       call2(h, in.op == 0x7F ? h_div_s64 : in.op == 0x80 ? h_div_u64 : in.op == 0x81 ? h_rem_s64 : h_rem_u64);
       return Flow::Next;
     }
-    case 0x83: if (!need(2)) return fail(); binary_to_top(h, IrOp::And, false); return Flow::Next;
-    case 0x84: if (!need(2)) return fail(); binary_to_top(h, IrOp::Or, false); return Flow::Next;
-    case 0x85: if (!need(2)) return fail(); binary_to_top(h, IrOp::Xor, false); return Flow::Next;
-    case 0x86: if (!need(2)) return fail(); binary_to_top(h, IrOp::Shl, false); return Flow::Next;   // (the IR takes the count modulo 64, as WebAssembly does)
-    case 0x87: if (!need(2)) return fail(); binary_to_top(h, IrOp::Sar, false); return Flow::Next;
-    case 0x88: if (!need(2)) return fail(); binary_to_top(h, IrOp::Shr, false); return Flow::Next;
+    case 0x83: if (!need(2)) [[unlikely]] return fail(); binary_to_top(h, IrOp::And, false); return Flow::Next;
+    case 0x84: if (!need(2)) [[unlikely]] return fail(); binary_to_top(h, IrOp::Or, false); return Flow::Next;
+    case 0x85: if (!need(2)) [[unlikely]] return fail(); binary_to_top(h, IrOp::Xor, false); return Flow::Next;
+    case 0x86: if (!need(2)) [[unlikely]] return fail(); binary_to_top(h, IrOp::Shl, false); return Flow::Next;   // (the IR takes the count modulo 64, as WebAssembly does)
+    case 0x87: if (!need(2)) [[unlikely]] return fail(); binary_to_top(h, IrOp::Sar, false); return Flow::Next;
+    case 0x88: if (!need(2)) [[unlikely]] return fail(); binary_to_top(h, IrOp::Shr, false); return Flow::Next;
     case 0x89: case 0x8A: {
-      if (!need(2)) return fail();
+      if (!need(2)) [[unlikely]] return fail();
       const uint32_t n = b_.binary(IrOp::And, S(h - 1), constant(63));
       const uint32_t other = b_.binary(IrOp::Sub, constant(64), n);   // (a count of 64 is taken as 0 by the IR, which turns a rotation by 0 into a | a)
       const uint32_t x = S(h - 2);
@@ -657,18 +657,18 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
     }
 
     // --- f32 (through helpers) and f64 (compiled)
-    case 0x8B: if (!need(1)) return fail(); b_.emit(IrOp::And, IrCond::Eq, S(h - 1), S(h - 1), constant(0x7FFFFFFFull), 0); return Flow::Next;
-    case 0x8C: if (!need(1)) return fail(); b_.emit(IrOp::Xor, IrCond::Eq, S(h - 1), S(h - 1), constant(0x80000000ull), 0); return Flow::Next;
-    case 0x92: if (!need(2)) return fail(); binary_f32(h, IrOp::FAdd); return Flow::Next;
-    case 0x93: if (!need(2)) return fail(); binary_f32(h, IrOp::FSub); return Flow::Next;
-    case 0x94: if (!need(2)) return fail(); binary_f32(h, IrOp::FMul); return Flow::Next;
-    case 0x95: if (!need(2)) return fail(); binary_f32(h, IrOp::FDiv); return Flow::Next;
-    case 0x99: if (!need(1)) return fail(); b_.emit(IrOp::And, IrCond::Eq, S(h - 1), S(h - 1), constant(0x7FFFFFFFFFFFFFFFull), 0); return Flow::Next;
-    case 0x9A: if (!need(1)) return fail(); b_.emit(IrOp::Xor, IrCond::Eq, S(h - 1), S(h - 1), constant(0x8000000000000000ull), 0); return Flow::Next;
-    case 0xA0: if (!need(2)) return fail(); binary_to_top(h, IrOp::FAdd, false); return Flow::Next;
-    case 0xA1: if (!need(2)) return fail(); binary_to_top(h, IrOp::FSub, false); return Flow::Next;
-    case 0xA2: if (!need(2)) return fail(); binary_to_top(h, IrOp::FMul, false); return Flow::Next;
-    case 0xA3: if (!need(2)) return fail(); binary_to_top(h, IrOp::FDiv, false); return Flow::Next;
+    case 0x8B: if (!need(1)) [[unlikely]] return fail(); b_.emit(IrOp::And, IrCond::Eq, S(h - 1), S(h - 1), constant(0x7FFFFFFFull), 0); return Flow::Next;
+    case 0x8C: if (!need(1)) [[unlikely]] return fail(); b_.emit(IrOp::Xor, IrCond::Eq, S(h - 1), S(h - 1), constant(0x80000000ull), 0); return Flow::Next;
+    case 0x92: if (!need(2)) [[unlikely]] return fail(); binary_f32(h, IrOp::FAdd); return Flow::Next;
+    case 0x93: if (!need(2)) [[unlikely]] return fail(); binary_f32(h, IrOp::FSub); return Flow::Next;
+    case 0x94: if (!need(2)) [[unlikely]] return fail(); binary_f32(h, IrOp::FMul); return Flow::Next;
+    case 0x95: if (!need(2)) [[unlikely]] return fail(); binary_f32(h, IrOp::FDiv); return Flow::Next;
+    case 0x99: if (!need(1)) [[unlikely]] return fail(); b_.emit(IrOp::And, IrCond::Eq, S(h - 1), S(h - 1), constant(0x7FFFFFFFFFFFFFFFull), 0); return Flow::Next;
+    case 0x9A: if (!need(1)) [[unlikely]] return fail(); b_.emit(IrOp::Xor, IrCond::Eq, S(h - 1), S(h - 1), constant(0x8000000000000000ull), 0); return Flow::Next;
+    case 0xA0: if (!need(2)) [[unlikely]] return fail(); binary_to_top(h, IrOp::FAdd, false); return Flow::Next;
+    case 0xA1: if (!need(2)) [[unlikely]] return fail(); binary_to_top(h, IrOp::FSub, false); return Flow::Next;
+    case 0xA2: if (!need(2)) [[unlikely]] return fail(); binary_to_top(h, IrOp::FMul, false); return Flow::Next;
+    case 0xA3: if (!need(2)) [[unlikely]] return fail(); binary_to_top(h, IrOp::FDiv, false); return Flow::Next;
 
     // --- the rest of f32 and f64 (helpers), conversions to integers
 #define F1(op, fn) case op: if (!need(1)) return fail(); call1(h, fn); return Flow::Next;
@@ -688,7 +688,7 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
     case 0xAE: return trunc_checked(h, pc, true, -9223372036854775808.0, true, 9223372036854775808.0, false);
     case 0xB0: return trunc_checked(h, pc, false, -9223372036854775808.0, true, 9223372036854775808.0, false);
     case 0xAF: case 0xB1: {   // i64.trunc_f32_u / f64_u: range checked here, the conversion (unsigned) by a helper
-      if (!need(1)) return fail();
+      if (!need(1)) [[unlikely]] return fail();
       const uint32_t v = in.op == 0xAF ? b_.unary(IrOp::F2D, S(h - 1)) : S(h - 1);
       const uint32_t ok = b_.binary(IrOp::And, b_.fsetcond(IrCond::Gt, v, dconst(-1.0)), b_.fsetcond(IrCond::Lt, v, dconst(18446744073709551616.0)));
       b_.branch_if(IrCond::Eq, ok, constant(0), trap_label(pc, h));
@@ -697,25 +697,25 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
     }
 
     // --- conversions
-    case 0xA7: if (!need(1)) return fail(); b_.emit(IrOp::And, IrCond::Eq, S(h - 1), S(h - 1), constant(kMask32), 0); return Flow::Next;   // i32.wrap_i64
-    case 0xAC: if (!need(1)) return fail(); b_.assign(S(h - 1), sext32(S(h - 1))); return Flow::Next;                                   // i64.extend_i32_s
+    case 0xA7: if (!need(1)) [[unlikely]] return fail(); b_.emit(IrOp::And, IrCond::Eq, S(h - 1), S(h - 1), constant(kMask32), 0); return Flow::Next;   // i32.wrap_i64
+    case 0xAC: if (!need(1)) [[unlikely]] return fail(); b_.assign(S(h - 1), sext32(S(h - 1))); return Flow::Next;                                   // i64.extend_i32_s
     case 0xAD: return need(1) ? Flow::Next : fail();                                                                                    // i64.extend_i32_u (already zero extended)
-    case 0xB2: if (!need(1)) return fail(); b_.emit(IrOp::D2F, IrCond::Eq, S(h - 1), b_.unary(IrOp::I2F, sext32(S(h - 1))), jit::kNoVReg, 0); return Flow::Next;
-    case 0xB3: if (!need(1)) return fail(); b_.emit(IrOp::D2F, IrCond::Eq, S(h - 1), b_.unary(IrOp::I2F, S(h - 1)), jit::kNoVReg, 0); return Flow::Next;
-    case 0xB4: if (!need(1)) return fail(); call1(h, h_f32_from_i64_s); return Flow::Next;
-    case 0xB5: if (!need(1)) return fail(); call1(h, h_f32_from_i64_u); return Flow::Next;
-    case 0xB6: if (!need(1)) return fail(); b_.emit(IrOp::D2F, IrCond::Eq, S(h - 1), S(h - 1), jit::kNoVReg, 0); return Flow::Next;
-    case 0xB7: if (!need(1)) return fail(); b_.emit(IrOp::I2F, IrCond::Eq, S(h - 1), sext32(S(h - 1)), jit::kNoVReg, 0); return Flow::Next;   // f64.convert_i32_s
-    case 0xB8: if (!need(1)) return fail(); b_.emit(IrOp::I2F, IrCond::Eq, S(h - 1), S(h - 1), jit::kNoVReg, 0); return Flow::Next;          // f64.convert_i32_u
-    case 0xB9: if (!need(1)) return fail(); b_.emit(IrOp::I2F, IrCond::Eq, S(h - 1), S(h - 1), jit::kNoVReg, 0); return Flow::Next;          // f64.convert_i64_s
-    case 0xBA: if (!need(1)) return fail(); call1(h, h_f64_from_i64_u); return Flow::Next;
-    case 0xBB: if (!need(1)) return fail(); b_.emit(IrOp::F2D, IrCond::Eq, S(h - 1), S(h - 1), jit::kNoVReg, 0); return Flow::Next;
+    case 0xB2: if (!need(1)) [[unlikely]] return fail(); b_.emit(IrOp::D2F, IrCond::Eq, S(h - 1), b_.unary(IrOp::I2F, sext32(S(h - 1))), jit::kNoVReg, 0); return Flow::Next;
+    case 0xB3: if (!need(1)) [[unlikely]] return fail(); b_.emit(IrOp::D2F, IrCond::Eq, S(h - 1), b_.unary(IrOp::I2F, S(h - 1)), jit::kNoVReg, 0); return Flow::Next;
+    case 0xB4: if (!need(1)) [[unlikely]] return fail(); call1(h, h_f32_from_i64_s); return Flow::Next;
+    case 0xB5: if (!need(1)) [[unlikely]] return fail(); call1(h, h_f32_from_i64_u); return Flow::Next;
+    case 0xB6: if (!need(1)) [[unlikely]] return fail(); b_.emit(IrOp::D2F, IrCond::Eq, S(h - 1), S(h - 1), jit::kNoVReg, 0); return Flow::Next;
+    case 0xB7: if (!need(1)) [[unlikely]] return fail(); b_.emit(IrOp::I2F, IrCond::Eq, S(h - 1), sext32(S(h - 1)), jit::kNoVReg, 0); return Flow::Next;   // f64.convert_i32_s
+    case 0xB8: if (!need(1)) [[unlikely]] return fail(); b_.emit(IrOp::I2F, IrCond::Eq, S(h - 1), S(h - 1), jit::kNoVReg, 0); return Flow::Next;          // f64.convert_i32_u
+    case 0xB9: if (!need(1)) [[unlikely]] return fail(); b_.emit(IrOp::I2F, IrCond::Eq, S(h - 1), S(h - 1), jit::kNoVReg, 0); return Flow::Next;          // f64.convert_i64_s
+    case 0xBA: if (!need(1)) [[unlikely]] return fail(); call1(h, h_f64_from_i64_u); return Flow::Next;
+    case 0xBB: if (!need(1)) [[unlikely]] return fail(); b_.emit(IrOp::F2D, IrCond::Eq, S(h - 1), S(h - 1), jit::kNoVReg, 0); return Flow::Next;
     case 0xBC: case 0xBD: case 0xBE: case 0xBF: return need(1) ? Flow::Next : fail();   // reinterpret: the bits are the value
-    case 0xC0: if (!need(1)) return fail(); b_.emit(IrOp::And, IrCond::Eq, S(h - 1), b_.binary(IrOp::Sar, b_.binary(IrOp::Shl, S(h - 1), constant(56)), constant(56)), constant(kMask32), 0); return Flow::Next;
-    case 0xC1: if (!need(1)) return fail(); b_.emit(IrOp::And, IrCond::Eq, S(h - 1), b_.binary(IrOp::Sar, b_.binary(IrOp::Shl, S(h - 1), constant(48)), constant(48)), constant(kMask32), 0); return Flow::Next;
-    case 0xC2: if (!need(1)) return fail(); b_.assign(S(h - 1), b_.binary(IrOp::Sar, b_.binary(IrOp::Shl, S(h - 1), constant(56)), constant(56))); return Flow::Next;
-    case 0xC3: if (!need(1)) return fail(); b_.assign(S(h - 1), b_.binary(IrOp::Sar, b_.binary(IrOp::Shl, S(h - 1), constant(48)), constant(48))); return Flow::Next;
-    case 0xC4: if (!need(1)) return fail(); b_.assign(S(h - 1), sext32(S(h - 1))); return Flow::Next;
+    case 0xC0: if (!need(1)) [[unlikely]] return fail(); b_.emit(IrOp::And, IrCond::Eq, S(h - 1), b_.binary(IrOp::Sar, b_.binary(IrOp::Shl, S(h - 1), constant(56)), constant(56)), constant(kMask32), 0); return Flow::Next;
+    case 0xC1: if (!need(1)) [[unlikely]] return fail(); b_.emit(IrOp::And, IrCond::Eq, S(h - 1), b_.binary(IrOp::Sar, b_.binary(IrOp::Shl, S(h - 1), constant(48)), constant(48)), constant(kMask32), 0); return Flow::Next;
+    case 0xC2: if (!need(1)) [[unlikely]] return fail(); b_.assign(S(h - 1), b_.binary(IrOp::Sar, b_.binary(IrOp::Shl, S(h - 1), constant(56)), constant(56))); return Flow::Next;
+    case 0xC3: if (!need(1)) [[unlikely]] return fail(); b_.assign(S(h - 1), b_.binary(IrOp::Sar, b_.binary(IrOp::Shl, S(h - 1), constant(48)), constant(48))); return Flow::Next;
+    case 0xC4: if (!need(1)) [[unlikely]] return fail(); b_.assign(S(h - 1), sext32(S(h - 1))); return Flow::Next;
     default: break;
   }
   return Flow::Stop;
@@ -725,7 +725,7 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
 bool Translator::emit_run(uint32_t pc, uint32_t height) {
   uint32_t h = height;
   for (;;) {
-    if (pc >= instrs_.size()) return false;
+    if (pc >= instrs_.size()) [[unlikely]] return false;
     if (state_[pc] & 1) {   // arrived at code that is translated already: that is a join, and it is a branch target with a label
       if (heights_[pc] != static_cast<int32_t>(h) || !labels_[pc]) return false;
       b_.jump(labels_[pc] - 1);
@@ -759,7 +759,7 @@ bool Translator::run() {
   const uint64_t n = instrs_.size();
   if (n == 0 || entry_pc_ >= n || entry_height_ > code_.max_stack) return false;
   const uint32_t values = code_.nlocals + code_.max_stack;
-  if (values > kMaxFrameValues) return false;
+  if (values > kMaxFrameValues) [[unlikely]] return false;
   heights_ = allocate_view<int32_t>(allocator_, n + 1);
   labels_ = allocate_view<uint32_t>(allocator_, n + 1);
   state_ = allocate_view<uint8_t>(allocator_, n + 1);
@@ -791,7 +791,7 @@ bool Translator::run() {
     const Pending p = work_[work_.count() - 1];
     work_.remove_at(work_.count() - 1);
     if (state_[p.pc] & 1) continue;
-    if (!emit_run(p.pc, p.height)) return false;
+    if (!emit_run(p.pc, p.height)) [[unlikely]] return false;
   }
   if (failed_) return false;
   for (uint64_t i = 0; i < stubs_.count(); ++i) {   // (emitting a stub adds none)
@@ -806,9 +806,9 @@ bool Translator::run() {
 
 JitCallSite* WasmJit::new_call_site() {
   UniquePointer<JitCallSite> site = UniquePointer<JitCallSite>::make(allocator_);
-  if (!site) return nullptr;
+  if (!site) [[unlikely]] return nullptr;
   JitCallSite* raw = site.get();
-  if (!sites_.push_back(util::move(site))) return nullptr;
+  if (!sites_.push_back(util::move(site))) [[unlikely]] return nullptr;
   return raw;
 }
 

@@ -52,7 +52,7 @@ int32_t TreeView::add_node(int32_t parent, StringView text, uint32_t tag, ItemIc
   node.icon = icon;
   node.depth = parent < 0 ? 0 : nodes_[static_cast<uint64_t>(parent)].depth + 1;
   const int32_t index = static_cast<int32_t>(nodes_.count());
-  if (!nodes_.push_back(util::move(node))) return -1;
+  if (!nodes_.push_back(util::move(node))) [[unlikely]] return -1;
   // Linked in as the last of its brothers and sisters.
   int32_t& first = parent < 0 ? first_root_ : nodes_[static_cast<uint64_t>(parent)].first_child;
   int32_t& last = parent < 0 ? last_root_ : nodes_[static_cast<uint64_t>(parent)].last_child;

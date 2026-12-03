@@ -45,14 +45,14 @@ bool program_name(SyscallAbi abi, StringView shell_path, String* out) {
   if (!inside(world_root(abi), shell_path, &rest) || rest.empty()) {
     rest = StringView();
     out->clear();
-    if (!out->append(windows ? "C:" : "")) return false;
+    if (!out->append(windows ? "C:" : "")) [[unlikely]] return false;
     return out->push_back(windows ? '\\' : '/') && out->append(base_name(shell_path));
   }
   out->clear();
   if (!windows) return out->assign(rest);
-  if (!out->assign("C:")) return false;
+  if (!out->assign("C:")) [[unlikely]] return false;
   for (char c : rest) {
-    if (!out->push_back(c == '/' ? '\\' : c)) return false;
+    if (!out->push_back(c == '/' ? '\\' : c)) [[unlikely]] return false;
   }
   return true;
 }

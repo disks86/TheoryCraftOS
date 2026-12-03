@@ -74,7 +74,7 @@ void DrbgRandom::update(ConstByteView provided) {
 
 bool DrbgRandom::initialize(ConstByteView personalization) {
   uint8_t seed[48 + 64];
-  if (personalization.size() > 64 || !entropy_.read(ByteView(seed, 48))) return false;
+  if (personalization.size() > 64 || !entropy_.read(ByteView(seed, 48))) [[unlikely]] return false;
   uint32_t n = 48;
   for (uint64_t i = 0; i < personalization.size(); ++i) seed[n++] = personalization[i];
   for (int i = 0; i < 32; ++i) {
@@ -92,7 +92,7 @@ bool DrbgRandom::fill(ByteView out) {
   if (!ready_) return false;
   if (since_reseed_ >= kReseedBytes) {
     uint8_t fresh[48];
-    if (!entropy_.read(ByteView(fresh, 48))) return false;
+    if (!entropy_.read(ByteView(fresh, 48))) [[unlikely]] return false;
     update(ConstByteView(fresh, 48));
     since_reseed_ = 0;
   }

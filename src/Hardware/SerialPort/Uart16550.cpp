@@ -56,7 +56,7 @@ bool Uart16550::initialize() {
   set_reg(kFifoControl, kFcrEnable | kFcrClearRx | kFcrClearTx);
   has_fifo_ = (reg(kIntId) & kIirFifoBits) == kIirFifoBits;
   if (!has_fifo_) set_reg(kFifoControl, 0);
-  if (!rx_.allocate(allocator_, kQueueBytes) || !tx_.allocate(allocator_, kQueueBytes)) {
+  if (!rx_.allocate(allocator_, kQueueBytes) || !tx_.allocate(allocator_, kQueueBytes)) [[unlikely]] {
     rx_.release(allocator_);
     tx_.release(allocator_);
     return false;

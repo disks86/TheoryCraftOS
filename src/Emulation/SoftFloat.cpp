@@ -176,7 +176,7 @@ uint64_t add_sub(const Fmt& f, uint64_t a, uint64_t b, bool subtract, Env& env) 
   if (is_nan(ua.cls) || is_nan(ub.cls)) return propagate_nan(f, a, ua.cls, b, ub.cls, env);
   const bool sb = ub.sign != subtract;      // the sign of b as an addend
   if (ua.cls == kInf || ub.cls == kInf) {
-    if (ua.cls == kInf && ub.cls == kInf && ua.sign != sb) return invalid(f, env);
+    if (ua.cls == kInf && ub.cls == kInf && ua.sign != sb) [[unlikely]] return invalid(f, env);
     return ua.cls == kInf ? f.inf(ua.sign) : f.inf(sb);
   }
   if (ua.cls == kZero && ub.cls == kZero) return f.zero(ua.sign == sb ? ua.sign : env.mode == Rounding::Down);
@@ -231,7 +231,7 @@ uint64_t mul(Format fm, uint64_t a, uint64_t b, Env& env) {
   if (is_nan(ua.cls) || is_nan(ub.cls)) return propagate_nan(f, a, ua.cls, b, ub.cls, env);
   const bool sign = ua.sign != ub.sign;
   if (ua.cls == kInf || ub.cls == kInf) {
-    if (ua.cls == kZero || ub.cls == kZero) return invalid(f, env);
+    if (ua.cls == kZero || ub.cls == kZero) [[unlikely]] return invalid(f, env);
     return f.inf(sign);
   }
   if (ua.cls == kZero || ub.cls == kZero) return f.zero(sign);
@@ -256,7 +256,7 @@ uint64_t div(Format fm, uint64_t a, uint64_t b, Env& env) {
   if (ua.cls == kInf) return ub.cls == kInf ? invalid(f, env) : f.inf(sign);
   if (ub.cls == kInf) return f.zero(sign);
   if (ub.cls == kZero) {
-    if (ua.cls == kZero) return invalid(f, env);
+    if (ua.cls == kZero) [[unlikely]] return invalid(f, env);
     env.flags |= kDivideByZero;
     return f.inf(sign);
   }
@@ -278,7 +278,7 @@ uint64_t sqrt(Format fm, uint64_t a, Env& env) {
   const Unpacked ua = unpack(f, a, env);
   if (is_nan(ua.cls)) return propagate_nan(f, a, ua.cls, a, ua.cls, env);
   if (ua.cls == kZero) return a;
-  if (ua.sign) return invalid(f, env);
+  if (ua.sign) [[unlikely]] return invalid(f, env);
   if (ua.cls == kInf) return a;
   uint64_t m = ua.sig >> 1;      // bit 62
   int32_t e = ua.exp;
@@ -524,7 +524,7 @@ uint64_t fused_multiply_add(Format fm, uint64_t a, uint64_t b, uint64_t c, Env& 
   const bool any_nan = is_nan(ua.cls) || is_nan(ub.cls) || is_nan(uc.cls);
   const bool product_invalid = (ua.cls == kInf && ub.cls == kZero) || (ua.cls == kZero && ub.cls == kInf);
   if (any_nan) {
-    if (env.arm && product_invalid && uc.cls == kQuietNan && !any_signaling) return invalid(f, env);
+    if (env.arm && product_invalid && uc.cls == kQuietNan && !any_signaling) [[unlikely]] return invalid(f, env);
     if (any_signaling) env.flags |= kInvalid;
     // AArch64 looks at the addend first, then the multiplicands; a signaling NaN beats a quiet one.
     const uint64_t vals[3] = {c, a, b};
@@ -534,11 +534,11 @@ uint64_t fused_multiply_add(Format fm, uint64_t a, uint64_t b, uint64_t c, Env& 
     for (int i = 0; i < 3; ++i)
       if (cls[i] == kQuietNan) return vals[i];
   }
-  if (product_invalid) return invalid(f, env);
+  if (product_invalid) [[unlikely]] return invalid(f, env);
   const bool sp = ua.sign != ub.sign;
   const bool product_inf = ua.cls == kInf || ub.cls == kInf;
   if (product_inf || uc.cls == kInf) {
-    if (product_inf && uc.cls == kInf && sp != uc.sign) return invalid(f, env);
+    if (product_inf && uc.cls == kInf && sp != uc.sign) [[unlikely]] return invalid(f, env);
     return product_inf ? f.inf(sp) : f.inf(uc.sign);
   }
   const bool product_zero = ua.cls == kZero || ub.cls == kZero;

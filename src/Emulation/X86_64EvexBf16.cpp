@@ -113,8 +113,8 @@ enum Op : uint8_t {
 X86_64Cpu::Step X86_64Cpu::evex_bf16(GuestMemory& m, const EvexOp& def) {
   const uint32_t op = def.sub & 0x1F;
   const bool unary = op == kSqrtOp || op == kGetExpOp || op == kRcpOp || op == kRsqrtOp || op == kRndOp || op == kReduceOp || op == kGetMantOp || op == kClassOp || op == kComisOp;
-  if (ev_.er || ev_.w) return fail(6);
-  if (unary && ev_.vvvv != 0) return fail(6);
+  if (ev_.er || ev_.w) [[unlikely]] return fail(6);
+  if (unary && ev_.vvvv != 0) [[unlikely]] return fail(6);
   const uint32_t reg = ev_.reg, vl = op == kComisOp ? 128 : ev_.vl, n = vl / 16;
   const uint32_t imm = ev_.imm & 0xFF;
   Env env = make_env();
@@ -122,7 +122,7 @@ X86_64Cpu::Step X86_64Cpu::evex_bf16(GuestMemory& m, const EvexOp& def) {
   if (op == kComisOp) {
     uint64_t v = 0;
     if (ev_.memory) {
-      if (!load(m, memory_address(), 2, &v)) return Step::Fault;
+      if (!load(m, memory_address(), 2, &v)) [[unlikely]] return Step::Fault;
     } else {
       v = element(get_vec(ev_.rm), 16, 0);
     }
@@ -136,7 +136,7 @@ X86_64Cpu::Step X86_64Cpu::evex_bf16(GuestMemory& m, const EvexOp& def) {
     s_.rip += d_.position;
     return Step::Ok;
   }
-  if (!ev_read_rm(m, &b, 16, true, false)) return Step::Fault;
+  if (!ev_read_rm(m, &b, 16, true, false)) [[unlikely]] return Step::Fault;
   const Vec a = get_vec(ev_.vvvv);
   const Vec dest = ev_.old_dest;
   Vec result;
@@ -326,12 +326,12 @@ uint64_t quieted(const Layout& l, uint64_t bits) { return bits | (uint64_t{1} <<
 
 X86_64Cpu::Step X86_64Cpu::evex_minmax(GuestMemory& m, const EvexOp& def) {
   if (def.kind == kComx) {
-    if (ev_.vvvv != 0) return fail(6);
+    if (ev_.vvvv != 0) [[unlikely]] return fail(6);
     const uint32_t bits = def.elem;
     const Layout l = layout_of(bits, false);
     uint64_t y = 0;
     if (ev_.memory) {
-      if (!load(m, memory_address(), bits / 8, &y)) return Step::Fault;
+      if (!load(m, memory_address(), bits / 8, &y)) [[unlikely]] return Step::Fault;
     } else {
       y = element(get_vec(ev_.rm), bits, 0);
     }
@@ -370,12 +370,12 @@ X86_64Cpu::Step X86_64Cpu::evex_minmax(GuestMemory& m, const EvexOp& def) {
   if (scalar) {
     if (ev_.memory) {
       uint64_t v = 0;
-      if (!load(m, memory_address(), bits / 8, &v)) return Step::Fault;
+      if (!load(m, memory_address(), bits / 8, &v)) [[unlikely]] return Step::Fault;
       b.q[0] = v;
     } else {
       b = get_vec(ev_.rm);
     }
-  } else if (!ev_read_rm(m, &b, bits, true, false)) {
+  } else if (!ev_read_rm(m, &b, bits, true, false)) [[unlikely]] {
     return Step::Fault;
   }
   const Vec a = get_vec(ev_.vvvv), dest = ev_.old_dest;
@@ -531,13 +531,13 @@ uint16_t hf8_to_fp16(uint32_t in) {
 X86_64Cpu::Step X86_64Cpu::evex_fp8(GuestMemory& m, const EvexOp& def) {
   const bool hf8 = def.sub & 1, saturate = def.sub & 2;
   const uint32_t form = def.sub >> 2, vl = ev_.vl, reg = ev_.reg;
-  if (ev_.er && form != 4) return fail(6);
+  if (ev_.er && form != 4) [[unlikely]] return fail(6);
   Vec b;
   const Vec a = get_vec(ev_.vvvv), old = ev_.old_dest;
   Vec result;
   auto to_fp8 = [&](uint32_t x, int bias) -> uint8_t { return hf8 ? fp16_to_hf8(x, saturate, bias) : fp16_to_bf8(x, saturate, bias); };
   if (form == 4) {      // vcvt2ps2phx
-    if (!ev_read_rm(m, &b, 32, true, false)) return Step::Fault;
+    if (!ev_read_rm(m, &b, 32, true, false)) [[unlikely]] return Step::Fault;
     Env env;
     env.mode = ev_.er ? static_cast<Rounding>(ev_.rc) : static_cast<Rounding>((s_.mxcsr >> 13) & 3);
     env.daz = s_.mxcsr & 0x40;
@@ -556,12 +556,12 @@ X86_64Cpu::Step X86_64Cpu::evex_fp8(GuestMemory& m, const EvexOp& def) {
     return Step::Ok;
   }
   if (form == 3) {      // vcvthf82ph: the source is half the destination width
-    if (ev_.vvvv != 0 || ev_.bcst) return fail(6);
+    if (ev_.vvvv != 0 || ev_.bcst) [[unlikely]] return fail(6);
     const uint32_t saved = ev_.vl;
     ev_.vl = vl / 2;
     const bool ok = ev_read_rm(m, &b, 8, false, false);
     ev_.vl = saved;
-    if (!ok) return Step::Fault;
+    if (!ok) [[unlikely]] return Step::Fault;
     for (uint32_t i = 0; i < vl / 16; ++i) {
       if (ev_.aaa != 0 && !ev_active(i)) set_element(result, 16, i, ev_.z ? 0 : element(old, 16, i));
       else set_element(result, 16, i, hf8_to_fp16(static_cast<uint32_t>(element(b, 8, i))));
@@ -570,9 +570,9 @@ X86_64Cpu::Step X86_64Cpu::evex_fp8(GuestMemory& m, const EvexOp& def) {
     s_.rip += d_.position;
     return Step::Ok;
   }
-  if (form != 1 && form != 0 && form != 2) return fail(6);
-  if (form == 0 && ev_.vvvv != 0) return fail(6);
-  if (!ev_read_rm(m, &b, 16, true, false)) return Step::Fault;
+  if (form != 1 && form != 0 && form != 2) [[unlikely]] return fail(6);
+  if (form == 0 && ev_.vvvv != 0) [[unlikely]] return fail(6);
+  if (!ev_read_rm(m, &b, 16, true, false)) [[unlikely]] return Step::Fault;
   const uint32_t bytes = form == 1 ? vl / 8 : vl / 16;
   for (uint32_t i = 0; i < bytes; ++i) {
     if (ev_.aaa != 0 && !ev_active(i)) {
@@ -596,9 +596,9 @@ X86_64Cpu::Step X86_64Cpu::evex_fp8(GuestMemory& m, const EvexOp& def) {
 X86_64Cpu::Step X86_64Cpu::evex_avx102(GuestMemory& m, const EvexOp& def) {
   const uint32_t reg = ev_.reg;
   if (def.kind == kDpPh) {
-    if (ev_.er || ev_.w) return fail(6);
+    if (ev_.er || ev_.w) [[unlikely]] return fail(6);
     Vec b;
-    if (!ev_read_rm(m, &b, 32, true, false)) return Step::Fault;
+    if (!ev_read_rm(m, &b, 32, true, false)) [[unlikely]] return Step::Fault;
     const Vec a = get_vec(ev_.vvvv), dest = ev_.old_dest;
     Vec result;
     Env env;
@@ -635,9 +635,9 @@ X86_64Cpu::Step X86_64Cpu::evex_avx102(GuestMemory& m, const EvexOp& def) {
     return Step::Ok;
   }
   if (def.kind == kMpsadbw) {
-    if (ev_.er || ev_.w) return fail(6);
+    if (ev_.er || ev_.w) [[unlikely]] return fail(6);
     Vec b;
-    if (!ev_read_rm(m, &b, 8, false, false)) return Step::Fault;
+    if (!ev_read_rm(m, &b, 8, false, false)) [[unlikely]] return Step::Fault;
     const Vec a = get_vec(ev_.vvvv), dest = ev_.old_dest;
     Vec result;
     for (uint32_t lane = 0; lane < ev_.vl / 128; ++lane) {
@@ -672,10 +672,10 @@ X86_64Cpu::Step X86_64Cpu::evex_avx102(GuestMemory& m, const EvexOp& def) {
   Env env;
   env.mode = truncate ? Rounding::TowardZero : bf16 ? Rounding::NearestEven : (ev_.er ? static_cast<Rounding>(ev_.rc) : static_cast<Rounding>((s_.mxcsr >> 13) & 3));
   if (to_gpr) {
-    if (ev_.vvvv != 0) return fail(6);
+    if (ev_.vvvv != 0) [[unlikely]] return fail(6);
     uint64_t v = 0;
     if (ev_.memory) {
-      if (!load(m, memory_address(), sw / 8, &v)) return Step::Fault;
+      if (!load(m, memory_address(), sw / 8, &v)) [[unlikely]] return Step::Fault;
     } else {
       v = element(get_vec(ev_.rm), sw, 0);
     }
@@ -686,7 +686,7 @@ X86_64Cpu::Step X86_64Cpu::evex_avx102(GuestMemory& m, const EvexOp& def) {
     s_.rip += d_.position;
     return Step::Ok;
   }
-  if (ev_.vvvv != 0) return fail(6);
+  if (ev_.vvvv != 0) [[unlikely]] return fail(6);
   const uint32_t wide = sw > dw ? sw : dw;
   const uint32_t n = ev_.vl / wide;
   const uint32_t saved_vl = ev_.vl;
@@ -694,7 +694,7 @@ X86_64Cpu::Step X86_64Cpu::evex_avx102(GuestMemory& m, const EvexOp& def) {
   ev_.vl = n * sw < 128 ? 128 : n * sw;
   const bool ok = ev_read_rm(m, &b, sw, true, false);
   ev_.vl = saved_vl;
-  if (!ok) return Step::Fault;
+  if (!ok) [[unlikely]] return Step::Fault;
   Vec result;
   for (uint32_t i = 0; i < n; ++i) {
     const uint64_t r = to_integer_saturating(f, element(b, sw, i), env.mode, int_bits, is_unsigned, 0, env);

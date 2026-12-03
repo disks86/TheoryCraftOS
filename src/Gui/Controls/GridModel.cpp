@@ -25,7 +25,7 @@ int32_t TextGridModel::add_row(const StringView* cells, uint32_t count) {
   const uint64_t before = cells_.count();
   for (uint32_t c = 0; c < columns_; ++c) {
     String cell(allocator_);
-    if ((c < count && !cell.assign(cells[c])) || !cells_.push_back(util::move(cell))) {
+    if ((c < count && !cell.assign(cells[c])) || !cells_.push_back(util::move(cell))) [[unlikely]] {
       while (cells_.count() > before) cells_.remove_at(cells_.count() - 1);  // undo the partial row
       return -1;
     }

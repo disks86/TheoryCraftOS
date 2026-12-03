@@ -138,7 +138,7 @@ class WaitUntilAwaiter : private Waiter {
   void await_suspend(std::coroutine_handle<P> self) {
     static_assert(__is_base_of(PromiseBase, P), "wait_until can only be awaited from a Task");
     executor_ = self.promise().executor;
-    if (!executor_) fatal("co_await outside an Executor");
+    if (!executor_) [[unlikely]] fatal("co_await outside an Executor");
     if (timeout_ms_ != kNoTimeout) deadline_us_ = executor_->now_us() + uint64_t{timeout_ms_} * 1000;
     handle = self;
     ready = &WaitUntilAwaiter::check;
@@ -173,7 +173,7 @@ class YieldAwaiter : private Waiter {
   template <class P>
   void await_suspend(std::coroutine_handle<P> self) {
     static_assert(__is_base_of(PromiseBase, P), "yield_now can only be awaited from a Task");
-    if (!self.promise().executor) fatal("co_await outside an Executor");
+    if (!self.promise().executor) [[unlikely]] fatal("co_await outside an Executor");
     handle = self;
     ready = [](Waiter*) { return true; };
     self.promise().executor->add_waiter(this);

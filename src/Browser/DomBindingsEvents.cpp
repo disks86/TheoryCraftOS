@@ -158,11 +158,11 @@ NATIVE(dispatch_event_native) {
   const Value event = arg_at(args, argc, 0);
   bool is_event = false;
   for (JsObject* p = event.is_object() ? event.as_object()->proto : nullptr; p && !is_event; p = p->proto) is_event = p == c.event_proto;
-  if (!is_event) return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
+  if (!is_event) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
   dom::Node* node = node_of(self);
   const bool window = !node && (self.is_nullish() || (self.is_object() && self.as_object() == vm.global()));
-  if (!node && !window && !self.is_object()) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
-  if (event_flag(vm, event.as_object(), "__dispatching") || event_flag(vm, event.as_object(), "__uninit"))
+  if (!node && !window && !self.is_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (event_flag(vm, event.as_object(), "__dispatching") || event_flag(vm, event.as_object(), "__uninit")) [[unlikely]]
     return throw_dom(vm, "InvalidStateError", "Failed to execute 'dispatchEvent' on 'EventTarget': The event is already being dispatched, or was not initialized.");
   vm.define_named(event.as_object(), "isTrusted", bool_value(false));
   bool prevented = false;
@@ -222,7 +222,7 @@ NATIVE(event_composed_path) {
 NATIVE(event_init) {   // initEvent(type, bubbles, cancelable) and initCustomEvent(type, bubbles, cancelable, detail)
   if (!self.is_object()) return true;
   JsObject* e = self.as_object();
-  if (argc == 0) return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'initEvent' on 'Event': 1 argument required, but only 0 present.");
+  if (argc == 0) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'initEvent' on 'Event': 1 argument required, but only 0 present.");
   if (event_flag(vm, e, "__dispatching")) return true;   // (an event that is on its way keeps what it has)
   String type(vm.allocator());
   if (!arg_text(vm, args[0], &type)) return false;
@@ -292,10 +292,10 @@ void fill_event(DomBindings::Impl& c, JsObject* e, StringView type, const EventI
 // new Event(type, init) and the like: `this` is the object the constructor call made.
 NATIVE(event_constructor) {
   DomBindings::Impl& c = impl(vm);
-  if (!self.is_object()) return vm.throw_error(ErrorKind::TypeError, "Failed to construct 'Event': Please use the 'new' operator.");
+  if (!self.is_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Failed to construct 'Event': Please use the 'new' operator.");
   JsObject* e = self.as_object();
   String type(vm.allocator());
-  if (argc == 0) return vm.throw_error(ErrorKind::TypeError, "Failed to construct 'Event': 1 argument required, but only 0 present.");
+  if (argc == 0) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Failed to construct 'Event': 1 argument required, but only 0 present.");
   if (!arg_text(vm, args[0], &type)) return false;
   EventInit init;
   init.bubbles = false;
@@ -692,7 +692,7 @@ bool dispatch_event(DomBindings::Impl& c, dom::Node* target, bool target_is_wind
 NATIVE(el_click) {
   DomBindings::Impl& c = impl(vm);
   dom::Node* node = node_of(self);
-  if (!node) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!node) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   if (dom::is_listed_control(node) && dom::is_disabled(node)) return true;   // (a disabled control is not clicked)
   EventInit init;
   if (c.owner.dispatch(node, "click", init)) c.owner.activate(node);

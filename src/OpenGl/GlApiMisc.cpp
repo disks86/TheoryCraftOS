@@ -1015,7 +1015,7 @@ bool GlApi::compat_value(StringView name, uint32_t element, float out[16], uint3
   if (base.starts_with("ModelViewMatrix")) return variants("ModelViewMatrix", mv) == 1;
   if (base.starts_with("ProjectionMatrix")) return variants("ProjectionMatrix", pr) == 1;
   if (base.starts_with("TextureMatrix")) {
-    if (index >= kMaxTexUnits) return false;
+    if (index >= kMaxTexUnits) [[unlikely]] return false;
     return variants("TextureMatrix", texture_stack_[index].entries[texture_stack_[index].top]) == 1;
   }
   if (base.equals("NormalMatrix") || base.equals("NormalScale")) {
@@ -1058,7 +1058,7 @@ bool GlApi::compat_value(StringView name, uint32_t element, float out[16], uint3
   if (base.equals("FrontMaterial")) return material_field(fx_.material[0]);
   if (base.equals("BackMaterial")) return material_field(fx_.material[1]);
   if (base.equals("LightSource")) {
-    if (index >= kMaxLights) return false;
+    if (index >= kMaxLights) [[unlikely]] return false;
     const Light& l = fx_.lights[index];
     if (field.equals("ambient")) return vec(l.ambient, 4);
     if (field.equals("diffuse")) return vec(l.diffuse, 4);
@@ -1092,7 +1092,7 @@ bool GlApi::compat_value(StringView name, uint32_t element, float out[16], uint3
     return field.equals("sceneColor") && vec(c, 4);
   }
   if (base.equals("FrontLightProduct") || base.equals("BackLightProduct")) {
-    if (index >= kMaxLights) return false;
+    if (index >= kMaxLights) [[unlikely]] return false;
     const Material& m = fx_.material[base.starts_with("Back") ? 1 : 0];
     const Light& l = fx_.lights[index];
     const float* a = nullptr;
@@ -1114,11 +1114,11 @@ bool GlApi::compat_value(StringView name, uint32_t element, float out[16], uint3
     return false;
   }
   if (base.equals("ClipPlane")) {
-    if (index >= kMaxClipPlanes) return false;
+    if (index >= kMaxClipPlanes) [[unlikely]] return false;
     const float c[4] = {static_cast<float>(fx_.clip_plane[index][0]), static_cast<float>(fx_.clip_plane[index][1]), static_cast<float>(fx_.clip_plane[index][2]), static_cast<float>(fx_.clip_plane[index][3])};
     return vec(c, 4);
   }
-  if (index >= kMaxTexUnits) return false;
+  if (index >= kMaxTexUnits) [[unlikely]] return false;
   const FixedState::Unit& u = fx_.units[index];
   if (base.equals("TextureEnvColor")) return vec(u.env.color, 4);
   static const char* const kPlanes = "STRQ";

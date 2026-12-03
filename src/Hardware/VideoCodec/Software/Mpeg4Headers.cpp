@@ -188,7 +188,7 @@ bool parse_vol(ConstByteView body, uint8_t profile_and_level, Vol* vol) {
     if (b.u(1)) return false;   // reduced_resolution_vop_enable
   }
   if (b.u(1)) return false;     // scalability
-  if (!b.ok()) return false;
+  if (!b.ok()) [[unlikely]] return false;
   *vol = v;
   return true;
 }
@@ -204,7 +204,7 @@ bool parse_vop(ConstByteView body, const Vol& vol, Vop* vop) {
   v.time_increment = b.u(vol.time_increment_bits);
   b.marker();
   v.coded = b.u(1) != 0;
-  if (!b.ok()) return false;
+  if (!b.ok()) [[unlikely]] return false;
   if (v.type == VopType::S) return false;   // (no sprites)
   *vop = v;
   return true;
@@ -221,7 +221,7 @@ bool parse_vop_full(ConstByteView body, const Vol& vol, VopHeader* header) {
   h.time_increment = b.u(vol.time_increment_bits);
   b.marker();
   h.coded = b.u(1) != 0;
-  if (!b.ok()) return false;
+  if (!b.ok()) [[unlikely]] return false;
   if (h.type == VopType::S && !vol.gmc && !vol.static_sprite) return false;
   if (vol.static_sprite && (h.type == VopType::P || h.type == VopType::B)) return false;   // (7.8.1: an I plane, the sprite, then S planes only)
   if (h.coded) {
@@ -276,7 +276,7 @@ bool parse_vop_full(ConstByteView body, const Vol& vol, VopHeader* header) {
           }
         }
         // (low latency sprites would have their pieces here.) next_start_code(): the S plane of a static sprite has nothing more.
-        if (!b.ok()) return false;
+        if (!b.ok()) [[unlikely]] return false;
         h.header_bits = b.position();
         *header = h;
         return true;
@@ -292,7 +292,7 @@ bool parse_vop_full(ConstByteView body, const Vol& vol, VopHeader* header) {
       h.fcode_backward = static_cast<uint8_t>(b.u(3));
       if (h.fcode_backward == 0) return false;
     }
-    if (!b.ok()) return false;
+    if (!b.ok()) [[unlikely]] return false;
   }
   h.header_bits = b.position();
   *header = h;
@@ -424,7 +424,7 @@ bool parse_short_header(ConstByteView data, const ShortHeader* previous, ShortHe
     h.first_mb = b.u(kMbaLength[k]);
     if (b.u(1) != 1) return false;
   }
-  if (!b.ok()) return false;
+  if (!b.ok()) [[unlikely]] return false;
   h.header_bits = b.position();
   *header = h;
   return true;
@@ -447,7 +447,7 @@ bool parse_packet(ConstByteView data, const Vol* current, Packet* packet) {
     const uint64_t begin = at + 4, end = next_start(begin);
     const ConstByteView body = data.subview(begin, end - begin);
     if (code == 0xB0) {
-      if (body.size() < 1) return false;
+      if (body.size() < 1) [[unlikely]] return false;
       profile_and_level = body[0];
     } else if (code >= 0x20 && code <= 0x2F) {
       Vol v;
@@ -458,7 +458,7 @@ bool parse_packet(ConstByteView data, const Vol* current, Packet* packet) {
     } else if (code == 0xB6) {
       if (!vol) return false;
       Vop vop;
-      if (!parse_vop(body, *vol, &vop)) return false;
+      if (!parse_vop(body, *vol, &vop)) [[unlikely]] return false;
       if (out.vop_count++ == 0) out.vop = vop;
     }
     at = end;

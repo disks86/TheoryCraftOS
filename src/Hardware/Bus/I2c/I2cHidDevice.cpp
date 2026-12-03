@@ -57,7 +57,7 @@ bool I2cHidDevice::reset() {
 
 bool I2cHidDevice::initialize() {
   uint8_t raw[kDescriptorBytes] = {};
-  if (!read_register(descriptor_register_, ByteView(raw, kDescriptorBytes))) return false;
+  if (!read_register(descriptor_register_, ByteView(raw, kDescriptorBytes))) [[unlikely]] return false;
   I2cHidDescriptor& d = descriptor_;
   d.length = le16(raw + 0);
   d.version = le16(raw + 2);
@@ -77,9 +77,9 @@ bool I2cHidDevice::initialize() {
     return false;
   if (!set_power(true)) return false;
   delay_us(1000);
-  if (!reset()) return false;
+  if (!reset()) [[unlikely]] return false;
   report_descriptor_.clear();
-  if (!report_descriptor_.put_zeros(d.report_descriptor_length)) return false;
+  if (!report_descriptor_.put_zeros(d.report_descriptor_length)) [[unlikely]] return false;
   return read_register(d.report_descriptor_register, report_descriptor_.writable_view());
 }
 
@@ -87,12 +87,12 @@ bool I2cHidDevice::read_input(ByteView out, uint32_t* length) {
   *length = 0;
   const uint32_t want = descriptor_.max_input_length;
   if (want < 2 || want > kMaxInput) return false;
-  if (!bus_.transfer(address_, ConstByteView(), ByteView(input_, want))) return false;
+  if (!bus_.transfer(address_, ConstByteView(), ByteView(input_, want))) [[unlikely]] return false;
   const uint32_t total = le16(input_);
   if (total == 0) return true;                          // the answer to a reset
   if (total < 2 || total > want) return false;
   const uint32_t n = total - 2;
-  if (n > out.size()) return false;
+  if (n > out.size()) [[unlikely]] return false;
   for (uint32_t i = 0; i < n; ++i) out[i] = input_[2 + i];
   *length = n;
   return true;

@@ -40,7 +40,7 @@ SharedPointer<UdpSocket> UdpManager::open(uint16_t port, IpFamilies families) {
     return SharedPointer<UdpSocket>();
   }
   SharedPointer<UdpSocket> socket = SharedPointer<UdpSocket>::make(allocator_, ip_, allocator_, port, families);
-  if (!socket || !sockets_.push_back(socket)) return SharedPointer<UdpSocket>();
+  if (!socket || !sockets_.push_back(socket)) [[unlikely]] return SharedPointer<UdpSocket>();
   SocketKey key;
   key.local_port = port;
   key.families = families;

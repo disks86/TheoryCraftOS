@@ -266,14 +266,14 @@ Server::Resource* Server::new_object(Client& c, uint32_t id, Iface iface, uint32
     post_error(c, parent, kErrorInvalidObject, "invalid new id");
     return nullptr;
   }
-  if (c.objects.count() >= kMaxObjects) {
+  if (c.objects.count() >= kMaxObjects) [[unlikely]] {
     post_error(c, kDisplayId, kErrorNoMemory, "too many objects");
     return nullptr;
   }
   Resource r;
   r.iface = iface;
   r.version = version;
-  if (!c.objects.put(id, r)) {
+  if (!c.objects.put(id, r)) [[unlikely]] {
     post_error(c, kDisplayId, kErrorNoMemory, "out of memory");
     return nullptr;
   }
@@ -289,7 +289,7 @@ Server::Resource* Server::new_server_object(Client& c, Iface iface, uint32_t ver
   r.iface = iface;
   r.version = version;
   const uint32_t made = c.next_server_id++;
-  if (!c.objects.put(made, r)) {
+  if (!c.objects.put(made, r)) [[unlikely]] {
     post_error(c, kDisplayId, kErrorNoMemory, "out of memory");
     return nullptr;
   }

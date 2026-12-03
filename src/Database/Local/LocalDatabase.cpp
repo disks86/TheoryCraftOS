@@ -112,7 +112,7 @@ String LocalDatabase::problem() const {
 DbStatus LocalDatabase::save_locked(DbError* error) {
   if (!files_ || !persistent_) return DbStatus::Ok;
   ByteBuffer bytes(allocator_);
-  if (!catalog_.serialize(&bytes)) return fail(error, DbStatus::OutOfMemory, "53200", "out of memory");
+  if (!catalog_.serialize(&bytes)) [[unlikely]] return fail(error, DbStatus::OutOfMemory, "53200", "out of memory");
   String temporary(allocator_);
   temporary.assign(path_.view());
   temporary.append(".tmp");
@@ -129,7 +129,7 @@ DbStatus LocalDatabase::save_locked(DbError* error) {
   {
     UniquePointer<filesystem::IFile> file;
     Status s = files_->open_file(temporary.view(), OpenMode::CreateTruncate, &file);
-    if (s != Status::Ok) return failed("could not write the database file", s);
+    if (s != Status::Ok) [[unlikely]] return failed("could not write the database file", s);
     uint64_t done = 0;
     while (done < bytes.size()) {
       uint64_t wrote = 0;
@@ -138,13 +138,13 @@ DbStatus LocalDatabase::save_locked(DbError* error) {
       done += wrote;
     }
     s = file->flush();
-    if (s != Status::Ok) return failed("could not write the database file", s);
+    if (s != Status::Ok) [[unlikely]] return failed("could not write the database file", s);
   }
   // The new file is complete; now it takes the place of the old one. (Should the power fail between the two steps, open() finds the .tmp file.)
   Status s = files_->remove(path_.view());
-  if (s != Status::Ok && s != Status::NotFound) return failed("could not replace the database file", s);
+  if (s != Status::Ok && s != Status::NotFound) [[unlikely]] return failed("could not replace the database file", s);
   s = files_->rename(temporary.view(), path_.view());
-  if (s != Status::Ok) return failed("could not replace the database file", s);
+  if (s != Status::Ok) [[unlikely]] return failed("could not replace the database file", s);
   files_->flush();
   write_failed_ = false;
   problem_.clear();
@@ -182,7 +182,7 @@ DbStatus LocalDatabase::open(DbError* error) {
       files_->rename(path_.view(), corrupt.view());
       note_problem("the database file was damaged and was set aside");
     }
-  } else if (status == Status::OutOfMemory) {
+  } else if (status == Status::OutOfMemory) [[unlikely]] {
     return fail(error, DbStatus::OutOfMemory, "53200", "out of memory");
   }
   if (!loaded && read_file(temporary.view(), &data, &status)) loaded = catalog_.load(data.view(), e) == DbStatus::Ok;
@@ -229,9 +229,9 @@ DbStatus LocalDatabase::execute(const void* session, StringView sql, ArrayView<c
   }
   kernel::ScopedMutex lock(mutex_);
   const bool writes = !is_read_only(sql);
-  if (writes && transaction_owner_ && transaction_owner_ != session) return locked_error(error);
+  if (writes && transaction_owner_ && transaction_owner_ != session) [[unlikely]] return locked_error(error);
   ByteBuffer before(allocator_);
-  if (writes && !catalog_.serialize(&before)) return fail(error, DbStatus::OutOfMemory, "53200", "out of memory");
+  if (writes && !catalog_.serialize(&before)) [[unlikely]] return fail(error, DbStatus::OutOfMemory, "53200", "out of memory");
   UniquePointer<TextResultSet> rows;
   bool changed = false;
   const DbStatus status = run_sql(catalog_, allocator_, sql, params, &rows, &changed, error);
@@ -249,9 +249,9 @@ DbStatus LocalDatabase::execute(const void* session, StringView sql, ArrayView<c
 
 DbStatus LocalDatabase::begin(const void* session, DbError* error) {
   kernel::ScopedMutex lock(mutex_);
-  if (transaction_owner_ == session) return fail(error, DbStatus::Server, "25001", "a transaction is already in progress");
-  if (transaction_owner_) return locked_error(error);
-  if (!catalog_.serialize(&transaction_)) return fail(error, DbStatus::OutOfMemory, "53200", "out of memory");
+  if (transaction_owner_ == session) [[unlikely]] return fail(error, DbStatus::Server, "25001", "a transaction is already in progress");
+  if (transaction_owner_) [[unlikely]] return locked_error(error);
+  if (!catalog_.serialize(&transaction_)) [[unlikely]] return fail(error, DbStatus::OutOfMemory, "53200", "out of memory");
   transaction_owner_ = session;
   return DbStatus::Ok;
 }
@@ -259,7 +259,7 @@ DbStatus LocalDatabase::begin(const void* session, DbError* error) {
 DbStatus LocalDatabase::commit(const void* session, DbError* error) {
   kernel::ScopedMutex lock(mutex_);
   if (transaction_owner_ != session) {
-    if (transaction_owner_) return locked_error(error);
+    if (transaction_owner_) [[unlikely]] return locked_error(error);
     return DbStatus::Ok;   // nothing to commit (PostgreSQL only warns)
   }
   DbError ignored(allocator_);
@@ -272,7 +272,7 @@ DbStatus LocalDatabase::commit(const void* session, DbError* error) {
 DbStatus LocalDatabase::rollback(const void* session, DbError* error) {
   kernel::ScopedMutex lock(mutex_);
   if (transaction_owner_ != session) {
-    if (transaction_owner_) return locked_error(error);
+    if (transaction_owner_) [[unlikely]] return locked_error(error);
     return DbStatus::Ok;
   }
   const DbStatus restored = restore_locked(transaction_.view());
@@ -302,7 +302,7 @@ DbStatus LocalConnection::execute(StringView sql, ArrayView<const DbParam> param
   error_.clear();
   UniquePointer<IResultSet> rows;
   const DbStatus status = database_.execute(this, sql, params, &rows, &error_);
-  if (status != DbStatus::Ok) return status;
+  if (status != DbStatus::Ok) [[unlikely]] return status;
   if (result) *result = util::move(rows);
   return DbStatus::Ok;
 }
@@ -321,7 +321,7 @@ LocalDatabase* LocalDriver::find_database(StringView name) const {
 
 DbStatus LocalDriver::connect(const ConnectionOptions& options, IDatabaseTransport&, UniquePointer<IConnection>* connection, DbError* error) {
   LocalDatabase* database = options.database.empty() ? (databases_.count() ? databases_[0].database : nullptr) : find_database(options.database.view());
-  if (!database) {
+  if (!database) [[unlikely]] {
     if (error) {
       error->set(DbStatus::InvalidArgument, "there is no such database in the system");
       error->detail.assign(options.database.view());
@@ -329,7 +329,7 @@ DbStatus LocalDriver::connect(const ConnectionOptions& options, IDatabaseTranspo
     return DbStatus::InvalidArgument;
   }
   *connection = UniquePointer<IConnection>(UniquePointer<LocalConnection>::make(allocator_, allocator_, *database));
-  if (!*connection) return fail(error, DbStatus::OutOfMemory, "53200", "out of memory");
+  if (!*connection) [[unlikely]] return fail(error, DbStatus::OutOfMemory, "53200", "out of memory");
   return DbStatus::Ok;
 }
 

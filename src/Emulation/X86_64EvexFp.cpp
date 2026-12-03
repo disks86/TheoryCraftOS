@@ -151,7 +151,7 @@ X86_64Cpu::Step X86_64Cpu::evex_fp(GuestMemory& m, const EvexOp& defn) {
     case kComi: {      // vucomiss / vcomiss and the double forms
       uint64_t v;
       if (memory) {
-        if (!load(m, memory_address(), elem / 8, &v)) return Step::Fault;
+        if (!load(m, memory_address(), elem / 8, &v)) [[unlikely]] return Step::Fault;
       } else {
         v = element(get_vec(rm_reg), elem, 0);
       }
@@ -174,12 +174,12 @@ X86_64Cpu::Step X86_64Cpu::evex_fp(GuestMemory& m, const EvexOp& defn) {
       if (scalar) {
         if (memory) {
           uint64_t v;
-          if (!load(m, memory_address(), elem / 8, &v)) return Step::Fault;
+          if (!load(m, memory_address(), elem / 8, &v)) [[unlikely]] return Step::Fault;
           b.q[0] = v;
         } else {
           b = get_vec(rm_reg);
         }
-      } else if (!ev_read_rm(m, &b, elem, true, true)) {
+      } else if (!ev_read_rm(m, &b, elem, true, true)) [[unlikely]] {
         return Step::Fault;
       }
       result = scalar ? a : Vec();
@@ -215,12 +215,12 @@ X86_64Cpu::Step X86_64Cpu::evex_fp(GuestMemory& m, const EvexOp& defn) {
       if (scalar) {
         if (memory) {
           uint64_t v;
-          if (!load(m, memory_address(), elem / 8, &v)) return Step::Fault;
+          if (!load(m, memory_address(), elem / 8, &v)) [[unlikely]] return Step::Fault;
           b.q[0] = v;
         } else {
           b = get_vec(rm_reg);
         }
-      } else if (!ev_read_rm(m, &b, elem, true, true)) {
+      } else if (!ev_read_rm(m, &b, elem, true, true)) [[unlikely]] {
         return Step::Fault;
       }
       const Vec dest = ev_.old_dest;
@@ -265,10 +265,10 @@ X86_64Cpu::Step X86_64Cpu::evex_fp(GuestMemory& m, const EvexOp& defn) {
       return commit();
     }
     case kFma4: {      // Xeon Phi 4FMAPS: dest += four products of the register group (vvvv & ~3 ..+3) with the four floats of the m128 operand, one fused multiply-add each
-      if (!memory || ev_.bcst || (!scalar && saved_vl != 512)) return fail(6);
+      if (!memory || ev_.bcst || (!scalar && saved_vl != 512)) [[unlikely]] return fail(6);
       uint64_t weights[4];
       for (uint32_t j = 0; j < 4; ++j) {
-        if (!load(m, memory_address() + 4 * j, 4, &weights[j])) return Step::Fault;
+        if (!load(m, memory_address() + 4 * j, 4, &weights[j])) [[unlikely]] return Step::Fault;
       }
       const bool negate_product = def->sub & 2;
       const uint64_t qb = quiet_bit_of(elem);
@@ -312,16 +312,16 @@ X86_64Cpu::Step X86_64Cpu::evex_fp(GuestMemory& m, const EvexOp& defn) {
       if (scalar) {
         if (memory) {
           uint64_t v;
-          if (!load(m, memory_address(), elem / 8, &v)) return Step::Fault;
+          if (!load(m, memory_address(), elem / 8, &v)) [[unlikely]] return Step::Fault;
           b.q[0] = v;
         } else {
           b = get_vec(rm_reg);
         }
-      } else if (!ev_read_rm(m, &b, elem, true, false)) {
+      } else if (!ev_read_rm(m, &b, elem, true, false)) [[unlikely]] {
         return Step::Fault;
       }
       const uint32_t pred = ev_.imm;
-      if (pred > 31) return fail(6);
+      if (pred > 31) [[unlikely]] return fail(6);
       uint64_t bits = 0;
       for (uint32_t i = 0; i < count; ++i) {
         if (aaa != 0 && !active(i)) continue;
@@ -358,12 +358,12 @@ X86_64Cpu::Step X86_64Cpu::evex_fp(GuestMemory& m, const EvexOp& defn) {
       if (scalar) {
         if (memory) {
           uint64_t v;
-          if (!load(m, memory_address(), elem / 8, &v)) return Step::Fault;
+          if (!load(m, memory_address(), elem / 8, &v)) [[unlikely]] return Step::Fault;
           b.q[0] = v;
         } else {
           b = get_vec(rm_reg);
         }
-      } else if (!ev_read_rm(m, &b, elem, true, true)) {
+      } else if (!ev_read_rm(m, &b, elem, true, true)) [[unlikely]] {
         return Step::Fault;
       }
       const uint32_t imm = ev_.imm, scale = imm >> 4;
@@ -422,7 +422,7 @@ X86_64Cpu::Step X86_64Cpu::evex_fp(GuestMemory& m, const EvexOp& defn) {
       const uint32_t n = vl / (sw > dw ? sw : dw);
       ev_.vl = n * sw;
       if (ev_.vl < 32) ev_.vl = 32;
-      if (!ev_read_rm(m, &b, sw, true, false)) {
+      if (!ev_read_rm(m, &b, sw, true, false)) [[unlikely]] {
         ev_.vl = saved_vl;
         return Step::Fault;
       }
@@ -446,7 +446,7 @@ X86_64Cpu::Step X86_64Cpu::evex_fp(GuestMemory& m, const EvexOp& defn) {
       const uint32_t src = def->sub & 7, dst = (def->sub >> 3) & 7;
       uint64_t v;
       if (memory) {
-        if (!load(m, memory_address(), type_bits(src) / 8, &v)) return Step::Fault;
+        if (!load(m, memory_address(), type_bits(src) / 8, &v)) [[unlikely]] return Step::Fault;
       } else {
         v = get_vec(rm_reg).q[0] & width_mask(type_bits(src));
       }
@@ -470,7 +470,7 @@ X86_64Cpu::Step X86_64Cpu::evex_fp(GuestMemory& m, const EvexOp& defn) {
       const bool truncate = def->sub & 0x40, is_unsigned = def->sub & 0x80;
       uint64_t v;
       if (memory) {
-        if (!load(m, memory_address(), type_bits(src) / 8, &v)) return Step::Fault;
+        if (!load(m, memory_address(), type_bits(src) / 8, &v)) [[unlikely]] return Step::Fault;
       } else {
         v = get_vec(rm_reg).q[0] & width_mask(type_bits(src));
       }
@@ -489,7 +489,7 @@ X86_64Cpu::Step X86_64Cpu::evex_fp(GuestMemory& m, const EvexOp& defn) {
       uint64_t v;
       const uint32_t src_bits = w ? 64 : 32;
       if (memory) {
-        if (!load(m, memory_address(), src_bits / 8, &v)) return Step::Fault;
+        if (!load(m, memory_address(), src_bits / 8, &v)) [[unlikely]] return Step::Fault;
       } else {
         v = get_reg(d_.rm, src_bits / 8);
       }
@@ -508,12 +508,12 @@ X86_64Cpu::Step X86_64Cpu::evex_fp(GuestMemory& m, const EvexOp& defn) {
       if (scalar) {
         if (memory) {
           uint64_t v;
-          if (!load(m, memory_address(), elem / 8, &v)) return Step::Fault;
+          if (!load(m, memory_address(), elem / 8, &v)) [[unlikely]] return Step::Fault;
           b.q[0] = v;
         } else {
           b = get_vec(rm_reg);
         }
-      } else if (!ev_read_rm(m, &b, elem, true, true)) {
+      } else if (!ev_read_rm(m, &b, elem, true, true)) [[unlikely]] {
         return Step::Fault;
       }
       const FloatFields f = fields_of(elem);

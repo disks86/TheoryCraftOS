@@ -34,9 +34,9 @@ class StringList {
   // Appends a copy; returns its index or -1 if memory ran out.
   int32_t add(StringView text) {
     void* memory = allocator_.allocate(sizeof(String));
-    if (!memory) return -1;
+    if (!memory) [[unlikely]] return -1;
     String* s = new (memory) String(allocator_);
-    if (!s->assign(text) || !items_.push_back(s)) {
+    if (!s->assign(text) || !items_.push_back(s)) [[unlikely]] {
       s->~String();
       allocator_.deallocate(memory);
       return -1;

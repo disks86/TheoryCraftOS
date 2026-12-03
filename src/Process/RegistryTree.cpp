@@ -406,25 +406,25 @@ bool RegistryTree::save_persistent(ByteBuffer* out) const {
 bool RegistryTree::check_node(ByteReader& in, uint32_t depth) {
   if (depth > kRegMaxDepth) return false;
   const uint32_t name_size = in.le32();
-  if (!in.ok() || name_size > in.remaining()) return false;
+  if (!in.ok() || name_size > in.remaining()) [[unlikely]] return false;
   const ConstByteView name = in.take(name_size);
   if (depth != 0 && !valid_key_name(StringView(reinterpret_cast<const char*>(name.data()), name.size()))) return false;
   in.le32();
   in.le64();
   const uint32_t values = in.le32();
-  if (!in.ok() || values > in.remaining() / 12) return false;
+  if (!in.ok() || values > in.remaining() / 12) [[unlikely]] return false;
   for (uint32_t i = 0; i < values; ++i) {
     const uint32_t value_name = in.le32();
-    if (!in.ok() || value_name > in.remaining()) return false;
+    if (!in.ok() || value_name > in.remaining()) [[unlikely]] return false;
     const ConstByteView text = in.take(value_name);
-    if (utf16_units(StringView(reinterpret_cast<const char*>(text.data()), text.size())) > kRegMaxValueNameChars) return false;
+    if (utf16_units(StringView(reinterpret_cast<const char*>(text.data()), text.size())) > kRegMaxValueNameChars) [[unlikely]] return false;
     in.le32();
     const uint32_t size = in.le32();
     if (!in.ok() || size > kRegMaxValueBytes || size > in.remaining()) return false;
     in.skip(size);
   }
   const uint32_t subkeys = in.le32();
-  if (!in.ok() || subkeys > in.remaining() / 24) return false;
+  if (!in.ok() || subkeys > in.remaining() / 24) [[unlikely]] return false;
   for (uint32_t i = 0; i < subkeys; ++i) if (!check_node(in, depth + 1)) return false;
   return in.ok();
 }

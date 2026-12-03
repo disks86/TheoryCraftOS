@@ -61,16 +61,16 @@ void signal_event(Process& p, uint32_t fd) {
 // events before it makes a system call, finds none (the page is zeros), and calls io_getevents.
 uint64_t sys_io_setup(Process& p, uint64_t count, uint64_t context_address) {
   uint64_t existing = 0;
-  if (!p.read_user_u64(context_address, &existing)) return error(kEfault);
-  if (existing != 0 || count == 0) return error(kEinval);
+  if (!p.read_user_u64(context_address, &existing)) [[unlikely]] return error(kEfault);
+  if (existing != 0 || count == 0) [[unlikely]] return error(kEinval);
   if (count > 0x10000) return error(kEagain);      // (more than the system gives all contexts together: /proc/sys/fs/aio-max-nr)
   LinuxProcessState::AioContext* slot = nullptr;
   for (LinuxProcessState::AioContext& context : p.linux_state().aio)
     if (context.id == 0) { slot = &context; break; }
   if (!slot) return error(kEagain);
   const uint64_t page = map_user_memory(p, kContextBytes);
-  if (page == 0) return error(12);
-  if (!p.write_user_u64(context_address, page)) {
+  if (page == 0) [[unlikely]] return error(12);
+  if (!p.write_user_u64(context_address, page)) [[unlikely]] {
     unmap_user_memory(p, page, kContextBytes);
     return error(kEfault);
   }
@@ -82,7 +82,7 @@ uint64_t sys_io_setup(Process& p, uint64_t count, uint64_t context_address) {
 
 uint64_t sys_io_destroy(Process& p, uint64_t id) {
   LinuxProcessState::AioContext* context = context_of(p, id);
-  if (!context) return error(kEinval);
+  if (!context) [[unlikely]] return error(kEinval);
   unmap_user_memory(p, context->id, kContextBytes);
   *context = LinuxProcessState::AioContext();
   return 0;
@@ -93,7 +93,7 @@ uint64_t sys_io_destroy(Process& p, uint64_t id) {
 uint64_t sys_io_submit(Process& p, uint64_t id, uint64_t count, uint64_t list) {
   constexpr uint32_t kRead = 0, kWrite = 1, kSync = 2, kDataSync = 3, kNothing = 6, kReadVector = 7, kWriteVector = 8;
   LinuxProcessState::AioContext* context = context_of(p, id);
-  if (!context || int64_t(count) < 0) return error(kEinval);
+  if (!context || int64_t(count) < 0) [[unlikely]] return error(kEinval);
   uint64_t done = 0;
   uint64_t failure = 0;
   for (; done < count; ++done) {
@@ -141,21 +141,21 @@ uint64_t sys_io_submit(Process& p, uint64_t id, uint64_t count, uint64_t list) {
 
 // io_cancel(context, struct iocb*, struct io_event*): nothing is ever in flight, so there is nothing to cancel.
 uint64_t sys_io_cancel(Process& p, uint64_t id, uint64_t request, uint64_t) {
-  if (!context_of(p, id)) return error(kEinval);
+  if (!context_of(p, id)) [[unlikely]] return error(kEinval);
   uint8_t probe[8];
-  if (!p.read_user(request, ByteView(probe, sizeof(probe)))) return error(kEfault);
+  if (!p.read_user(request, ByteView(probe, sizeof(probe)))) [[unlikely]] return error(kEfault);
   return error(kEagain);
 }
 
 // io_getevents(context, least, most, struct io_event* events, struct timespec* timeout): up to `most` results; with fewer than `least` there it waits
 // (another thread may submit) for as long as the timeout says. struct io_event: data, obj (the request's address), res, res2 (8 bytes each).
 uint64_t sys_io_getevents(Process& p, uint64_t id, uint64_t least, uint64_t most, uint64_t events, uint64_t timeout) {
-  if (!context_of(p, id) || int64_t(least) < 0 || int64_t(most) < 0 || least > most) return error(kEinval);
+  if (!context_of(p, id) || int64_t(least) < 0 || int64_t(most) < 0 || least > most) [[unlikely]] return error(kEinval);
   uint64_t wait_ns = ~uint64_t{0};
   if (timeout != 0) {
     uint64_t seconds = 0, nanoseconds = 0;
-    if (!p.read_user_u64(timeout, &seconds) || !p.read_user_u64(timeout + 8, &nanoseconds)) return error(kEfault);
-    if (int64_t(seconds) < 0 || nanoseconds >= 1000000000u) return error(kEinval);
+    if (!p.read_user_u64(timeout, &seconds) || !p.read_user_u64(timeout + 8, &nanoseconds)) [[unlikely]] return error(kEfault);
+    if (int64_t(seconds) < 0 || nanoseconds >= 1000000000u) [[unlikely]] return error(kEinval);
     wait_ns = seconds > (~uint64_t{0} - 999999999u) / 1000000000u ? ~uint64_t{0} - 1 : seconds * 1000000000u + nanoseconds;
   }
   const uint64_t started = p.host().monotonic_ns();

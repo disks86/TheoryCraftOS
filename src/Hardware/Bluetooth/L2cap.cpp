@@ -391,7 +391,7 @@ L2capChannel* L2cap::connect(uint16_t handle, uint16_t psm, IL2capChannelHandler
   const HciLink* link = controller_.link(handle);
   if (!link || link->le || !handler) return nullptr;
   L2capChannel* channel = allocate(handle);
-  if (!channel) return nullptr;
+  if (!channel) [[unlikely]] return nullptr;
   channel->psm = psm;
   channel->handler = handler;
   channel->we_connected = true;
@@ -406,7 +406,7 @@ L2capChannel* L2cap::connect(uint16_t handle, uint16_t psm, IL2capChannelHandler
 }
 
 HciResult L2cap::send(L2capChannel& channel, ConstByteView sdu) {
-  if (channel.state != L2capState::Open) return HciResult::Malformed;
+  if (channel.state != L2capState::Open) [[unlikely]] return HciResult::Malformed;
   if (sdu.size() > channel.mtu_out) return HciResult::NoRoom;
   return send_fixed(channel.handle, channel.remote_cid, sdu);
 }

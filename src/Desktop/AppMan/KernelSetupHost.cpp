@@ -79,7 +79,7 @@ bool KernelSetupHost::uninstall_entries(List<UniquePointer<UninstallEntry>>* ent
   for (const UniquePointer<process::windowsabi::RegistryUninstallEntry>& from : found.view()) {
     UniquePointer<UninstallEntry> entry = UniquePointer<UninstallEntry>::make(allocator_, allocator_);
     if (!entry || !entry->key.assign(from->key.view()) || !entry->name.assign(from->display_name.view()) || !entry->version.assign(from->display_version.view()) ||
-        !entry->command.assign(from->uninstall.view()) || !entry->quiet_command.assign(from->quiet_uninstall.view()) || !entries->push_back(util::move(entry)))
+        !entry->command.assign(from->uninstall.view()) || !entry->quiet_command.assign(from->quiet_uninstall.view()) || !entries->push_back(util::move(entry))) [[unlikely]]
       return false;
   }
   return true;

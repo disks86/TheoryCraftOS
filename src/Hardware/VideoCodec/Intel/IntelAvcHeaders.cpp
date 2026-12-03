@@ -154,9 +154,9 @@ bool write_avc_sps(const AvcStreamHeaders& s, ByteBuffer* out, uint32_t* bits) {
     b.put(0, 1);       // vui_parameters_present_flag
   }
   b.trailing();
-  if (!b.ok()) return false;
+  if (!b.ok()) [[unlikely]] return false;
   const uint64_t before = out->size();
-  if (!append_nal(out, 3, kNalSps, rbsp.view())) return false;
+  if (!append_nal(out, 3, kNalSps, rbsp.view())) [[unlikely]] return false;
   *bits = static_cast<uint32_t>((out->size() - before) * 8);
   return true;
 }
@@ -181,9 +181,9 @@ bool write_avc_pps(const AvcStreamHeaders& s, ByteBuffer* out, uint32_t* bits) {
   b.put(0, 1);         // constrained_intra_pred_flag
   b.put(0, 1);         // redundant_pic_cnt_present_flag
   b.trailing();
-  if (!b.ok()) return false;
+  if (!b.ok()) [[unlikely]] return false;
   const uint64_t before = out->size();
-  if (!append_nal(out, 3, kNalPps, rbsp.view())) return false;
+  if (!append_nal(out, 3, kNalPps, rbsp.view())) [[unlikely]] return false;
   *bits = static_cast<uint32_t>((out->size() - before) * 8);
   return true;
 }
@@ -222,7 +222,7 @@ bool write_avc_slice_header(const AvcStreamHeaders& s, const AvcSliceHeader& h, 
   }
   const uint64_t header_bits = b.bits();
   b.flush();
-  if (!b.ok()) return false;
+  if (!b.ok()) [[unlikely]] return false;
   *bits = static_cast<uint32_t>((out->size() - before - (header_bits + 7) / 8) * 8 + header_bits);
   return true;
 }

@@ -290,7 +290,7 @@ bool Process::block_read_console(ByteView out, uint64_t* got) {
 
 bool Process::read_user_u64(uint64_t address, uint64_t* out) {
   uint8_t raw[8];
-  if (!read_user(address, ByteView(raw, 8))) return false;
+  if (!read_user(address, ByteView(raw, 8))) [[unlikely]] return false;
   uint64_t value = 0;
   for (uint32_t i = 0; i < 8; ++i) value |= uint64_t{raw[i]} << (8 * i);
   *out = value;

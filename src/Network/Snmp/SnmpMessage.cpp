@@ -43,20 +43,20 @@ using namespace ber;
 
 bool encode_snmp_pdu(const SnmpMessage& m, allocators::IAllocator& allocator, ByteBuffer* out) {
   out->clear();
-  if (m.count > SnmpMessage::kMaxBinds) return false;
+  if (m.count > SnmpMessage::kMaxBinds) [[unlikely]] return false;
   const bool trap1 = m.pdu == SnmpPdu::TrapV1;
   ByteBuffer binds(allocator), pdu(allocator);
   for (uint32_t i = 0; i < m.count; ++i) {
     ByteBuffer one(allocator);
-    if (!put_oid(&one, m.binds[i].oid) || !put_value(&one, m.binds[i].value)) return false;
-    if (!put_tlv(&binds, 0x30, one.view())) return false;
+    if (!put_oid(&one, m.binds[i].oid) || !put_value(&one, m.binds[i].value)) [[unlikely]] return false;
+    if (!put_tlv(&binds, 0x30, one.view())) [[unlikely]] return false;
   }
   if (trap1) {  // enterprise, agent address, generic, specific, time stamp, bindings
     if (!put_oid(&pdu, m.trap1.enterprise) || !put_tlv(&pdu, 0x40, ConstByteView(m.trap1.agent_address, 4)) || !put_integer(&pdu, 0x02, m.trap1.generic) ||
-        !put_integer(&pdu, 0x02, m.trap1.specific) || !put_integer(&pdu, 0x43, m.trap1.timestamp) || !put_tlv(&pdu, 0x30, binds.view()))
+        !put_integer(&pdu, 0x02, m.trap1.specific) || !put_integer(&pdu, 0x43, m.trap1.timestamp) || !put_tlv(&pdu, 0x30, binds.view())) [[unlikely]]
       return false;
   } else if (!put_integer(&pdu, 0x02, m.request_id) || !put_integer(&pdu, 0x02, m.error_status) || !put_integer(&pdu, 0x02, m.error_index) ||
-             !put_tlv(&pdu, 0x30, binds.view())) {
+             !put_tlv(&pdu, 0x30, binds.view())) [[unlikely]] {
     return false;
   }
   return put_tlv(out, static_cast<uint8_t>(m.pdu), pdu.view());
@@ -66,11 +66,11 @@ bool encode_snmp(const SnmpMessage& m, allocators::IAllocator& allocator, ByteBu
   out->clear();
   if (m.version > 1) return false;
   ByteBuffer pdu(allocator), body(allocator);
-  if (!encode_snmp_pdu(m, allocator, &pdu)) return false;
+  if (!encode_snmp_pdu(m, allocator, &pdu)) [[unlikely]] return false;
   uint32_t community_length = 0;
   while (m.community[community_length] && community_length < sizeof m.community - 1) ++community_length;
   if (!put_integer(&body, 0x02, m.version) || !put_tlv(&body, 0x04, ConstByteView(reinterpret_cast<const uint8_t*>(m.community), community_length)) ||
-      !body.append(pdu.view()))
+      !body.append(pdu.view())) [[unlikely]]
     return false;
   return put_tlv(out, 0x30, body.view());
 }
@@ -103,7 +103,7 @@ bool decode_snmp_pdu(uint8_t tag, ConstByteView body, SnmpMessage* m) {
   Reader list{content};
   m->count = 0;
   while (!list.done()) {
-    if (m->count >= SnmpMessage::kMaxBinds) return false;
+    if (m->count >= SnmpMessage::kMaxBinds) [[unlikely]] return false;
     if (!list.tlv(&tag, &content) || tag != 0x30) return false;
     Reader bind{content};
     SnmpVarBind& b = m->binds[m->count];

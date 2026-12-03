@@ -50,9 +50,9 @@ void destroy_driver(GpuNode& node, allocators::IAllocator& allocator) {
 template <class T>
 T* build_driver(GpuNode& node, const GpuContext& context, allocators::IAllocator& allocator) {
   void* memory = allocator.allocate_aligned(sizeof(T), alignof(T) < 16 ? 16 : alignof(T));
-  if (!memory) return nullptr;
+  if (!memory) [[unlikely]] return nullptr;
   T* gpu = new (memory) T(context);
-  if (!gpu->initialize()) {
+  if (!gpu->initialize()) [[unlikely]] {
     gpu->shutdown();
     gpu->~T();
     allocator.deallocate(memory);

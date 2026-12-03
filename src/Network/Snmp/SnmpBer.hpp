@@ -116,7 +116,7 @@ inline bool read_int(ConstByteView c, int64_t* out, bool is_signed) {
   uint64_t v = (is_signed && (c[0] & 0x80)) ? ~uint64_t{0} : 0;
   uint64_t start = 0;
   if (!is_signed && c[0] == 0 && c.size() > 1) start = 1;  // a leading zero keeps an unsigned number positive
-  if (c.size() - start > 8) return false;
+  if (c.size() - start > 8) [[unlikely]] return false;
   for (uint64_t i = start; i < c.size(); ++i) v = (v << 8) | c[i];
   if (!is_signed && v > 0x7FFFFFFFFFFFFFFFull) v = 0x7FFFFFFFFFFFFFFFull;
   *out = static_cast<int64_t>(v);

@@ -561,14 +561,14 @@ AmdVcn1::Status AmdVcn1::start_spg_mode(const AmdVcnFirmware& firmware, const Me
 
 // amdgpu_vcn_resume (direct load): the microcode at the start of the block, zeros after it; then vcn_v1_0_start.
 AmdVcn1::Status AmdVcn1::start(const AmdVcnFirmware& firmware, const Memory& memory, const Config& config) {
-  if (!firmware.loaded() || firmware.header().ip_version_major != 1) return Status::BadFirmware;
+  if (!firmware.loaded() || firmware.header().ip_version_major != 1) [[unlikely]] return Status::BadFirmware;
   const uint64_t block = block_bytes(firmware);
   auto fits = [](uint64_t gpu_address, const MmioRegion& window, uint64_t bytes) {
     return gpu_address != 0 && gpu_address % kPageSize == 0 && gpu_address <= UINT64_MAX - bytes && window.length() >= bytes && window.address() % 4 == 0;
   };
-  if (!fits(memory.block_gpu_address, memory.block, block) || !fits(memory.rings_gpu_address, memory.rings, kRingsTotalBytes)) return Status::BadMemory;
+  if (!fits(memory.block_gpu_address, memory.block, block) || !fits(memory.rings_gpu_address, memory.rings, kRingsTotalBytes)) [[unlikely]] return Status::BadMemory;
   // The two ranges, as the GPU sees them, must not overlap: the engine writes to both.
-  if (memory.block_gpu_address < memory.rings_gpu_address + kRingsTotalBytes && memory.rings_gpu_address < memory.block_gpu_address + block) return Status::BadMemory;
+  if (memory.block_gpu_address < memory.rings_gpu_address + kRingsTotalBytes && memory.rings_gpu_address < memory.block_gpu_address + block) [[unlikely]] return Status::BadMemory;
 
   const ConstByteView ucode = firmware.ucode();
   uint64_t offset = 0;
@@ -586,7 +586,7 @@ AmdVcn1::Status AmdVcn1::start(const AmdVcnFirmware& firmware, const Memory& mem
 
   config_ = config;
   const Status status = start_spg_mode(firmware, memory);
-  if (status != Status::Ok) {
+  if (status != Status::Ok) [[unlikely]] {
     stop();   // the driver's hw_fini after a failed hw_init: engine back in reset, clocks and power gated again
     return status;
   }

@@ -172,8 +172,8 @@ AmdVcn1Plan amd_plan_vcn1_memory(const AmdRavenMemoryMap& map, uint16_t device_i
 bool amd_map_vcn1_plan(const AmdVcn1Plan& plan, IRegisterMapper& mapper, AmdVcn1::Memory* memory) {
   if (plan.result != AmdVcn1Plan::Result::Ok || !memory) return false;
   MmioRegion block, rings;
-  if (!mapper.map_registers(plan.block_physical, plan.block_bytes, &block)) return false;
-  if (!mapper.map_registers(plan.rings_physical, AmdVcn1::kRingsTotalBytes, &rings)) return false;
+  if (!mapper.map_registers(plan.block_physical, plan.block_bytes, &block)) [[unlikely]] return false;
+  if (!mapper.map_registers(plan.rings_physical, AmdVcn1::kRingsTotalBytes, &rings)) [[unlikely]] return false;
   memory->block_gpu_address = plan.block_gpu_address;
   memory->block = block;
   memory->rings_gpu_address = plan.rings_gpu_address;

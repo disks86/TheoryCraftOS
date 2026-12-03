@@ -122,7 +122,7 @@ Server::Gc* Server::gc_of(Client& c, uint32_t id, uint8_t major) {
 
 bool Server::setup(Client& c) {
   ConstByteView in = c.in.view();
-  if (in.size() < 12) return false;
+  if (in.size() < 12) [[unlikely]] return false;
   if (in[0] != 'B' && in[0] != 'l') {      // not an X client: nothing can be said to it in an order it reads
     c.closing = true;
     return false;
@@ -135,7 +135,7 @@ bool Server::setup(Client& c) {
   const uint16_t name_length = r.u16(), data_length = r.u16();
   r.skip(2);
   const uint64_t need = 12 + pad4(name_length) + pad4(data_length);
-  if (in.size() < need) return false;
+  if (in.size() < need) [[unlikely]] return false;
   c.setup_done = true;
   WireWriter w(c.out, c.big);
   if (major != 11) {

@@ -58,7 +58,7 @@ class RangeAllocator {
   // `bytes` (non-zero) at an address aligned to `alignment` (a power of two); empty if no free range fits or the tables are full.
   [[nodiscard]] Optional<uint64_t> allocate(uint64_t bytes, uint64_t alignment) {
     if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0) return {};
-    if (used_count_ >= Capacity) return {};
+    if (used_count_ >= Capacity) [[unlikely]] return {};
     for (uint32_t i = 0; i < free_count_; ++i) {
       const Range f = free_view()[i];
       if (f.start > ~uint64_t{0} - (alignment - 1)) continue;
@@ -124,7 +124,7 @@ class RangeAllocator {
     const Range before{f.start, start - f.start};
     const Range after{start + bytes, f.end() - (start + bytes)};
     if (before.bytes && after.bytes) {
-      if (free_count_ >= kFreeCapacity) return false;
+      if (free_count_ >= kFreeCapacity) [[unlikely]] return false;
       for (uint32_t i = free_count_; i > index + 1; --i) free_view()[i] = free_view()[i - 1];
       ++free_count_;
       free_view()[index] = before;
@@ -153,7 +153,7 @@ class RangeAllocator {
       free_view()[pos].start = r.start;
       free_view()[pos].bytes += r.bytes;
     } else {
-      if (free_count_ >= kFreeCapacity) return false;
+      if (free_count_ >= kFreeCapacity) [[unlikely]] return false;
       for (uint32_t i = free_count_; i > pos; --i) free_view()[i] = free_view()[i - 1];
       free_view()[pos] = r;
       ++free_count_;

@@ -142,7 +142,7 @@ bool webpush_decrypt(const uint8_t ua_private[32], ConstByteView ua_public, Cons
     uint8_t record[12], tag[kAeadTagSize];
     record_nonce(base, sequence++, record);
     ByteView(tag, kAeadTagSize).copy_from(records.subview(pos + data, kAeadTagSize));
-    if (!plain->append(records.subview(pos, data))) return false;
+    if (!plain->append(records.subview(pos, data))) [[unlikely]] return false;
     if (!gcm.open(record, ConstByteView(), plain->writable_view().subview(start, data), tag)) return false;
     uint64_t end = plain->size();   // (the padding: zeros after the delimiter, which is 1 and, in the last record, 2)
     while (end > start && plain->view()[end - 1] == 0) --end;
@@ -205,25 +205,25 @@ Vapid vapid_check(allocators::IAllocator& allocator, StringView authorization, S
   }
   ByteBuffer key(allocator), signature(allocator), header(allocator), payload(allocator);
   if (!base64url_decode(key_text, &key) || key.size() != application_server_key.size() || application_server_key.size() != kPoint ||
-      !equal_constant_time(key.view().data(), application_server_key.data(), kPoint))
+      !equal_constant_time(key.view().data(), application_server_key.data(), kPoint)) [[unlikely]]
     return Vapid::Invalid;
   const uint64_t dot1 = jwt.find('.');
   const uint64_t dot2 = dot1 == StringView::npos ? StringView::npos : jwt.find('.', dot1 + 1);
   if (dot2 == StringView::npos || !base64url_decode(jwt.first(dot1), &header) || !base64url_decode(jwt.substr(dot1 + 1, dot2 - dot1 - 1), &payload) ||
-      !base64url_decode(jwt.substr(dot2 + 1), &signature) || signature.size() != 64)
+      !base64url_decode(jwt.substr(dot2 + 1), &signature) || signature.size() != 64) [[unlikely]]
     return Vapid::Invalid;
   uint8_t digest[32];
   Hasher hasher(HashKind::Sha256);
   hasher.update(bytes_of_text(jwt.first(dot2)));   // (the signed text is the first two parts as sent)
   hasher.finish(digest);
-  if (!ecdsa_verify(EcCurve::P256, key.view(), digest, 32, signature.view().first(32), signature.view().subview(32, 32))) return Vapid::Invalid;
+  if (!ecdsa_verify(EcCurve::P256, key.view(), digest, 32, signature.view().first(32), signature.view().subview(32, 32))) [[unlikely]] return Vapid::Invalid;
   const StringView head = text_of_bytes(header.view()), claims = text_of_bytes(payload.view());
   StringView alg, aud, exp;
   uint64_t expiry = 0;
   if (!claim_text(head, "\"alg\"", &alg) || !alg.equals("ES256") || !claim_text(claims, "\"aud\"", &aud) || !aud.equals(audience) || !claim_text(claims, "\"exp\"", &exp) ||
-      !exp.parse_uint(&expiry))
+      !exp.parse_uint(&expiry)) [[unlikely]]
     return Vapid::Invalid;
-  if (now_s != 0 && (expiry <= now_s || expiry - now_s > 86400)) return Vapid::Invalid;
+  if (now_s != 0 && (expiry <= now_s || expiry - now_s > 86400)) [[unlikely]] return Vapid::Invalid;
   return Vapid::Ok;
 }
 

@@ -45,7 +45,7 @@ bool NtlmClient::negotiate(ByteBuffer* out) {
   const uint32_t flags = kUnicode | kRequestTarget | kSign | kNtlm | kAlwaysSign | kExtendedSecurity | kTargetInfo | k128 | k56;
   bool ok = negotiate_.append(ConstByteView(reinterpret_cast<const uint8_t*>("NTLMSSP"), 8)) && negotiate_.put32(1) && negotiate_.put32(flags);
   ok = ok && negotiate_.put_zeros(16);   // no domain, no workstation: their fields are empty and point at the end of the header
-  if (!ok) return false;
+  if (!ok) [[unlikely]] return false;
   negotiate_.patch32(20, 32);
   negotiate_.patch32(28, 32);
   return out->append(negotiate_.view());
@@ -53,12 +53,12 @@ bool NtlmClient::negotiate(ByteBuffer* out) {
 
 bool NtlmClient::ntowf_v2(allocators::IAllocator& allocator, const NtlmCredentials& credentials, uint8_t out[16]) {
   ByteBuffer password(allocator), identity(allocator);
-  if (!util::append_utf16le(&password, credentials.password)) return false;
+  if (!util::append_utf16le(&password, credentials.password)) [[unlikely]] return false;
   uint8_t hash[16];
   crypto::md4(password.view(), hash);
   String name(allocator);
   for (char c : credentials.user) name.push_back(upper(c));
-  if (!util::append_utf16le(&identity, name.view()) || !util::append_utf16le(&identity, credentials.domain)) return false;
+  if (!util::append_utf16le(&identity, name.view()) || !util::append_utf16le(&identity, credentials.domain)) [[unlikely]] return false;
   crypto::hmac(crypto::HashKind::Md5, ConstByteView(hash, 16), identity.view(), out);
   return true;
 }
@@ -72,7 +72,7 @@ bool NtlmClient::ntlm_v2_response(allocators::IAllocator& allocator, const uint8
   if (!ok) return false;
   // proof = HMAC-MD5(NTOWFv2, server challenge || blob)
   ByteBuffer input(allocator);
-  if (!input.append(ConstByteView(server_challenge, 8)) || !input.append(blob.view())) return false;
+  if (!input.append(ConstByteView(server_challenge, 8)) || !input.append(blob.view())) [[unlikely]] return false;
   uint8_t proof[16];
   crypto::hmac(crypto::HashKind::Md5, ConstByteView(ntowf, 16), input.view(), proof);
   crypto::hmac(crypto::HashKind::Md5, ConstByteView(ntowf, 16), ConstByteView(proof, 16), session_base_key);
@@ -90,7 +90,7 @@ bool NtlmClient::authenticate(ConstByteView challenge, const NtlmCredentials& cr
   const uint32_t info_length = le16(c + 40), info_offset = le32(c + 44);
   ConstByteView target_info;
   if (info_length) {
-    if (uint64_t{info_offset} + info_length > challenge.size()) return false;
+    if (uint64_t{info_offset} + info_length > challenge.size()) [[unlikely]] return false;
     target_info = challenge.subview(info_offset, info_length);
   }
   if (!(server_flags & kUnicode)) return false;   // OEM-only servers are not supported
@@ -103,7 +103,7 @@ bool NtlmClient::authenticate(ConstByteView challenge, const NtlmCredentials& cr
   bool flags_pair_seen = false;
   for (uint64_t at = 0; at + 4 <= target_info.size();) {
     const uint32_t id = le16(target_info.data() + at), length = le16(target_info.data() + at + 2);
-    if (at + 4 + length > target_info.size()) return false;
+    if (at + 4 + length > target_info.size()) [[unlikely]] return false;
     const uint8_t* value = target_info.data() + at + 4;
     if (id == kAvEol) break;
     if (id == kAvTimestamp && length == 8) {
@@ -113,17 +113,17 @@ bool NtlmClient::authenticate(ConstByteView challenge, const NtlmCredentials& cr
     if (id == kAvFlags && length == 4 && !credentials.anonymous()) {
       flags_pair_seen = true;
       if (!pairs.put16(id) || !pairs.put16(4) || !pairs.put32(le32(value) | 2)) return false;
-    } else if (!pairs.append(target_info.subview(at, 4 + length))) {
+    } else if (!pairs.append(target_info.subview(at, 4 + length))) [[unlikely]] {
       return false;
     }
     at += 4 + length;
   }
   if (have_time && !flags_pair_seen && !credentials.anonymous() && (!pairs.put16(kAvFlags) || !pairs.put16(4) || !pairs.put32(2))) return false;
-  if (!pairs.put_zeros(4)) return false;   // MsvAvEOL
+  if (!pairs.put_zeros(4)) [[unlikely]] return false;   // MsvAvEOL
 
   uint32_t flags = (server_flags & (kUnicode | kRequestTarget | kSign | kNtlm | kAlwaysSign | kExtendedSecurity | kTargetInfo | k128 | k56)) | kUnicode;
   ByteBuffer domain(allocator_), user(allocator_), host(allocator_), lm(allocator_), nt(allocator_);
-  if (!util::append_utf16le(&domain, credentials.domain) || !util::append_utf16le(&user, credentials.user) || !util::append_utf16le(&host, workstation)) return false;
+  if (!util::append_utf16le(&domain, credentials.domain) || !util::append_utf16le(&user, credentials.user) || !util::append_utf16le(&host, workstation)) [[unlikely]] return false;
   uint8_t base_key[16] = {};
   if (credentials.anonymous()) {
     flags |= kAnonymous;
@@ -133,13 +133,13 @@ bool NtlmClient::authenticate(ConstByteView challenge, const NtlmCredentials& cr
     if (!ntowf_v2(allocator_, credentials, ntowf) || !random.fill(ByteView(client_challenge, 8))) return false;
     if (!ntlm_v2_response(allocator_, ntowf, server_challenge, client_challenge, have_time ? server_time : now_filetime, pairs.view(), &nt, base_key)) return false;
     if (have_time) {
-      if (!lm.put_zeros(24)) return false;
+      if (!lm.put_zeros(24)) [[unlikely]] return false;
     } else {   // LMv2: HMAC-MD5(NTOWFv2, server challenge || client challenge) and the client challenge
       uint8_t both[16], mac[16];
       __builtin_memcpy(both, server_challenge, 8);
       __builtin_memcpy(both + 8, client_challenge, 8);
       crypto::hmac(crypto::HashKind::Md5, ConstByteView(ntowf, 16), ConstByteView(both, 16), mac);
-      if (!lm.append(ConstByteView(mac, 16)) || !lm.append(ConstByteView(client_challenge, 8))) return false;
+      if (!lm.append(ConstByteView(mac, 16)) || !lm.append(ConstByteView(client_challenge, 8))) [[unlikely]] return false;
     }
   }
 
@@ -155,13 +155,13 @@ bool NtlmClient::authenticate(ConstByteView challenge, const NtlmCredentials& cr
   put_field(&message, 0, offset + domain.size() + user.size() + host.size() + lm.size() + nt.size());
   ok = ok && message.put32(flags) && message.put_zeros(8) /* no version */ && message.put_zeros(16) /* the MIC, filled in below */;
   ok = ok && message.append(domain.view()) && message.append(user.view()) && message.append(host.view()) && message.append(lm.view()) && message.append(nt.view());
-  if (!ok) return false;
+  if (!ok) [[unlikely]] return false;
   if (!credentials.anonymous()) {
     __builtin_memcpy(session_key_, base_key, 16);   // (no key exchange: the session key is the base key)
     have_key_ = true;
     if (have_time) {   // MIC = HMAC-MD5(session key, negotiate || challenge || authenticate with a zero MIC)
       ByteBuffer all(allocator_);
-      if (!all.append(negotiate_.view()) || !all.append(challenge) || !all.append(message.view())) return false;
+      if (!all.append(negotiate_.view()) || !all.append(challenge) || !all.append(message.view())) [[unlikely]] return false;
       uint8_t mic[16];
       crypto::hmac(crypto::HashKind::Md5, ConstByteView(session_key_, 16), all.view(), mic);
       for (int i = 0; i < 16; ++i) message.patch8(72 + i, mic[i]);

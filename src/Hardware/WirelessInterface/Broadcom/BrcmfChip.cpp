@@ -113,7 +113,7 @@ WifiChipResult BrcmfChip::start(IWifiFirmwareSource& firmware) {
   sdio_shared_ = BrcmfSdioShared{};
 
   const WifiChipResult identified = identify();
-  if (identified != WifiChipResult::Ok) return identified;
+  if (identified != WifiChipResult::Ok) [[unlikely]] return identified;
   state_ = WifiChipState::Identified;
   return download(firmware);
 }
@@ -121,50 +121,50 @@ WifiChipResult BrcmfChip::start(IWifiFirmwareSource& firmware) {
 WifiChipResult BrcmfChip::identify() {
   backplane_ = nullptr;
   if (bus_type_ == BrcmfBusType::Pcie) {
-    if (!bus_.registers || !bus_.pci) return fail(WifiChipResult::NoRegisters, "no BAR0 or configuration space for the backplane window");
+    if (!bus_.registers || !bus_.pci) [[unlikely]] return fail(WifiChipResult::NoRegisters, "no BAR0 or configuration space for the backplane window");
     if (!pcie_) pcie_ = UniquePointer<BrcmfPcieBackplane>::make(allocator_, *bus_.registers, *bus_.pci, bus_.pci_device.address);
-    if (!pcie_) return fail(WifiChipResult::NoRegisters, "out of memory");
+    if (!pcie_) [[unlikely]] return fail(WifiChipResult::NoRegisters, "out of memory");
     pcie_->forget_window();
     backplane_ = pcie_.get();
   } else if (bus_type_ == BrcmfBusType::Sdio) {
-    if (!bus_.sdio) return fail(WifiChipResult::NoRegisters, "no SDIO function");
+    if (!bus_.sdio) [[unlikely]] return fail(WifiChipResult::NoRegisters, "no SDIO function");
     if (!sdio_) sdio_ = UniquePointer<BrcmfSdioBackplane>::make(allocator_, *bus_.sdio);
-    if (!sdio_) return fail(WifiChipResult::NoRegisters, "out of memory");
+    if (!sdio_) [[unlikely]] return fail(WifiChipResult::NoRegisters, "out of memory");
     sdio_->forget_window();
     backplane_ = sdio_.get();
-    if (!brcmf_sdio_enable_function(*bus_.sdio, brcmf_sdio::kFunction1Bit, kSdioEnableTimeoutUs)) return fail(WifiChipResult::NoResponse, "SDIO function 1 not ready");
-    if (!brcmf_sdio_request_alp(*bus_.sdio)) return fail(WifiChipResult::NoResponse, "no ALP clock (CHIPCLKCSR)");
+    if (!brcmf_sdio_enable_function(*bus_.sdio, brcmf_sdio::kFunction1Bit, kSdioEnableTimeoutUs)) [[unlikely]] return fail(WifiChipResult::NoResponse, "SDIO function 1 not ready");
+    if (!brcmf_sdio_request_alp(*bus_.sdio)) [[unlikely]] return fail(WifiChipResult::NoResponse, "no ALP clock (CHIPCLKCSR)");
   } else {
     return fail(WifiChipResult::Unsupported, "USB brcmfmac adapters are not supported");
   }
 
   uint32_t value = 0;
-  if (!backplane_->read32(kEnumBase + kCcChipId, &value)) return fail(WifiChipResult::NoResponse, "ChipID read failed");
-  if (value == 0 || value == 0xffffffff) return fail(WifiChipResult::NoResponse, "ChipID reads as all zeros or ones");
+  if (!backplane_->read32(kEnumBase + kCcChipId, &value)) [[unlikely]] return fail(WifiChipResult::NoResponse, "ChipID read failed");
+  if (value == 0 || value == 0xffffffff) [[unlikely]] return fail(WifiChipResult::NoResponse, "ChipID reads as all zeros or ones");
   chip_id_ = brcmf_decode_chip_id(value);
   identity_.chip_id = chip_id_.chip;
   identity_.revision = chip_id_.revision;
   brcmf_chip_name(chip_id_.chip, chip_id_.revision, chip_name_);
-  if (chip_id_.socitype != kSociAi) return fail(WifiChipResult::UnknownRevision, "not an AXI backplane chip (the Sonics BCM4329 is not supported)");
+  if (chip_id_.socitype != kSociAi) [[unlikely]] return fail(WifiChipResult::UnknownRevision, "not an AXI backplane chip (the Sonics BCM4329 is not supported)");
 
   uint32_t erom_address = 0;
-  if (!backplane_->read32(kEnumBase + kCcEromPtr, &erom_address)) return fail(WifiChipResult::NoResponse, "eromptr read failed");
-  if ((erom_address & 3) != 0 || erom_address > 0xffffffffu - kEromBytes) return fail(WifiChipResult::NoResponse, "eromptr is not a usable address");
+  if (!backplane_->read32(kEnumBase + kCcEromPtr, &erom_address)) [[unlikely]] return fail(WifiChipResult::NoResponse, "eromptr read failed");
+  if ((erom_address & 3) != 0 || erom_address > 0xffffffffu - kEromBytes) [[unlikely]] return fail(WifiChipResult::NoResponse, "eromptr is not a usable address");
   uint32_t count = 0;
   for (uint32_t& word : erom_) {
-    if (!backplane_->read32(erom_address + 4 * count, &word)) return fail(WifiChipResult::NoResponse, "enumeration ROM read failed");
+    if (!backplane_->read32(erom_address + 4 * count, &word)) [[unlikely]] return fail(WifiChipResult::NoResponse, "enumeration ROM read failed");
     ++count;
   }
   const BrcmfEromResult scanned = brcmf_erom_scan(ArrayView<const uint32_t>(erom_), cores_);
-  if (scanned != BrcmfEromResult::Ok) return fail(WifiChipResult::NoResponse, brcmf_erom_result_name(scanned));
+  if (scanned != BrcmfEromResult::Ok) [[unlikely]] return fail(WifiChipResult::NoResponse, brcmf_erom_result_name(scanned));
   const uint16_t bus_core = bus_type_ == BrcmfBusType::Pcie ? kCorePcie2 : kCoreSdioDev;
-  if (!brcmf_cores_usable(cores_, bus_core)) return fail(WifiChipResult::UnknownRevision, "the chip lacks chipcommon, an ARM core, its RAM or the bus core");
+  if (!brcmf_cores_usable(cores_, bus_core)) [[unlikely]] return fail(WifiChipResult::UnknownRevision, "the chip lacks chipcommon, an ARM core, its RAM or the bus core");
 
   // brcmf_chip_recognition's end: passive, the bus reset, passive again, then the RAM
-  if (!brcmf_set_passive(*backplane_, chip_id_, cores_)) return fail(WifiChipResult::NoResponse, "the ARM could not be halted");
+  if (!brcmf_set_passive(*backplane_, chip_id_, cores_)) [[unlikely]] return fail(WifiChipResult::NoResponse, "the ARM could not be halted");
   if (bus_type_ == BrcmfBusType::Pcie) {
-    if (!brcmf_pcie_reset_device(*pcie_, cores_)) return fail(WifiChipResult::NoResponse, "the watchdog reset failed");
-    if (!brcmf_set_passive(*backplane_, chip_id_, cores_)) return fail(WifiChipResult::NoResponse, "the ARM could not be halted after the reset");
+    if (!brcmf_pcie_reset_device(*pcie_, cores_)) [[unlikely]] return fail(WifiChipResult::NoResponse, "the watchdog reset failed");
+    if (!brcmf_set_passive(*backplane_, chip_id_, cores_)) [[unlikely]] return fail(WifiChipResult::NoResponse, "the ARM could not be halted after the reset");
   }
   switch (brcmf_read_ram_info(*backplane_, chip_id_, cores_, &ram_)) {
     case BrcmfRamResult::Ok: break;
@@ -188,16 +188,16 @@ bool BrcmfChip::load(IWifiFirmwareSource& firmware, const char* extension, ByteB
       return true;
     }
   }
-  if (!firmware.read(plain.c_str(), out)) return false;
+  if (!firmware.read(plain.c_str(), out)) [[unlikely]] return false;
   used = plain;
   return true;
 }
 
 WifiChipResult BrcmfChip::download(IWifiFirmwareSource& firmware) {
   const BrcmfFirmwareMapping* mapping = brcmf_find_firmware(bus_type_, chip_id_.chip, chip_id_.revision);
-  if (!mapping) return fail(WifiChipResult::UnknownRevision, "no firmware is known for this chip and revision");
+  if (!mapping) [[unlikely]] return fail(WifiChipResult::UnknownRevision, "no firmware is known for this chip and revision");
   BrcmfFileName plain;
-  if (!brcmf_file_name(StringView(mapping->base), StringView(kBrcmfExtensionCode), plain)) return fail(WifiChipResult::UnknownRevision, "firmware name too long");
+  if (!brcmf_file_name(StringView(mapping->base), StringView(kBrcmfExtensionCode), plain)) [[unlikely]] return fail(WifiChipResult::UnknownRevision, "firmware name too long");
   firmware_name_ = plain;
 
   ByteBuffer image(allocator_);
@@ -205,7 +205,7 @@ WifiChipResult BrcmfChip::download(IWifiFirmwareSource& firmware) {
     firmware_name_ = plain;
     return fail(WifiChipResult::FirmwareMissing, "firmware image not found");
   }
-  if (image.size() < 4 || image.size() > ram_.size) return fail(WifiChipResult::FirmwareInvalid, "firmware image is empty or larger than the chip's RAM");
+  if (image.size() < 4 || image.size() > ram_.size) [[unlikely]] return fail(WifiChipResult::FirmwareInvalid, "firmware image is empty or larger than the chip's RAM");
   (void)brcmf_image_version(image.view(), ArrayView<char>(identity_.firmware_version));
 
   // NVRAM: optional on PCIe (BRCMF_FW_REQF_OPTIONAL), required on SDIO
@@ -220,7 +220,7 @@ WifiChipResult BrcmfChip::download(IWifiFirmwareSource& firmware) {
     options.has_platform_mac = has_platform_mac_;
     for (int i = 0; i < 6; ++i) options.platform_mac[i] = platform_mac_[i];
     const BrcmfNvramResult stripped = brcmf_nvram_strip(text.view(), options, nvram);
-    if (stripped == BrcmfNvramResult::NoMemory) return fail(WifiChipResult::FirmwareInvalid, "out of memory for the NVRAM");
+    if (stripped == BrcmfNvramResult::NoMemory) [[unlikely]] return fail(WifiChipResult::FirmwareInvalid, "out of memory for the NVRAM");
     if (stripped == BrcmfNvramResult::Empty) nvram.clear();
   }
   if (nvram.size() == 0 && bus_type_ == BrcmfBusType::Sdio) return fail(WifiChipResult::FirmwareMissing, "NVRAM file not found (or empty)");
@@ -231,41 +231,41 @@ WifiChipResult BrcmfChip::download(IWifiFirmwareSource& firmware) {
 
   const bool seed = bus_type_ == BrcmfBusType::Pcie && wants_seed();
   BrcmfPcieLayout layout;
-  if (!brcmf_pcie_layout(ram_, static_cast<uint32_t>(image.size()), static_cast<uint32_t>(nvram.size()), seed, &layout))
+  if (!brcmf_pcie_layout(ram_, static_cast<uint32_t>(image.size()), static_cast<uint32_t>(nvram.size()), seed, &layout)) [[unlikely]]
     return fail(WifiChipResult::FirmwareInvalid, "firmware and NVRAM do not fit into the chip's RAM");
 
-  if (bus_type_ == BrcmfBusType::Sdio && !brcmf_sdio_request_ht(*bus_.sdio)) return fail(WifiChipResult::NoResponse, "no HT clock");
+  if (bus_type_ == BrcmfBusType::Sdio && !brcmf_sdio_request_ht(*bus_.sdio)) [[unlikely]] return fail(WifiChipResult::NoResponse, "no HT clock");
   // brcmf_pcie_enter_download_state: 43602 needs RAM banks 5 and 7 unprotected
   if (bus_type_ == BrcmfBusType::Pcie && chip_id_.chip == kChip43602) {
     const BrcmfCore* cr4 = cores_.find(kCoreArmCr4);
     if (!cr4 || !backplane_->write32(cr4->base + kCr4BankIdx, 5) || !backplane_->write32(cr4->base + kCr4BankPda, 0) ||
-        !backplane_->write32(cr4->base + kCr4BankIdx, 7) || !backplane_->write32(cr4->base + kCr4BankPda, 0))
+        !backplane_->write32(cr4->base + kCr4BankIdx, 7) || !backplane_->write32(cr4->base + kCr4BankPda, 0)) [[unlikely]]
       return fail(WifiChipResult::NoResponse, "43602 RAM banks could not be opened");
   }
   const ConstByteView code = image.view();
   const uint32_t reset_vector = uint32_t{code[0]} | uint32_t{code[1]} << 8 | uint32_t{code[2]} << 16 | uint32_t{code[3]} << 24;
-  if (!backplane_->write_block(layout.firmware, code)) return fail(WifiChipResult::NoResponse, "firmware download failed");
-  if (bus_type_ == BrcmfBusType::Pcie && !backplane_->write32(layout.shared_word, 0)) return fail(WifiChipResult::NoResponse, "RAM write failed");
+  if (!backplane_->write_block(layout.firmware, code)) [[unlikely]] return fail(WifiChipResult::NoResponse, "firmware download failed");
+  if (bus_type_ == BrcmfBusType::Pcie && !backplane_->write32(layout.shared_word, 0)) [[unlikely]] return fail(WifiChipResult::NoResponse, "RAM write failed");
   if (nvram.size()) {
-    if (!backplane_->write_block(layout.nvram, nvram.view())) return fail(WifiChipResult::NoResponse, "NVRAM download failed");
+    if (!backplane_->write_block(layout.nvram, nvram.view())) [[unlikely]] return fail(WifiChipResult::NoResponse, "NVRAM download failed");
     if (seed) {
       uint8_t footer[8];
       brcmf_pcie_seed_footer(footer);
       uint8_t random[brcmf_pcie::kRandomSeedLength];
       if (!fill_random(ByteView(random)) || !backplane_->write_block(layout.seed_footer, ConstByteView(footer)) ||
-          !backplane_->write_block(layout.seed, ConstByteView(random)))
+          !backplane_->write_block(layout.seed, ConstByteView(random))) [[unlikely]]
         return fail(WifiChipResult::NoResponse, "random seed download failed");
     }
   }
   uint32_t baseline = 0;
-  if (!backplane_->read32(layout.shared_word, &baseline)) return fail(WifiChipResult::NoResponse, "RAM read failed");
+  if (!backplane_->read32(layout.shared_word, &baseline)) [[unlikely]] return fail(WifiChipResult::NoResponse, "RAM read failed");
 
   // brcmf_pcie_exit_download_state: 43602's SOCRAM core is reset before the ARM runs
   if (bus_type_ == BrcmfBusType::Pcie && chip_id_.chip == kChip43602) {
     const BrcmfCore* socram = cores_.find(kCoreInternalMem);
-    if (socram && !brcmf_core_reset(*backplane_, *socram, 0, 0, 0)) return fail(WifiChipResult::NoResponse, "SOCRAM reset failed");
+    if (socram && !brcmf_core_reset(*backplane_, *socram, 0, 0, 0)) [[unlikely]] return fail(WifiChipResult::NoResponse, "SOCRAM reset failed");
   }
-  if (!brcmf_set_active(*backplane_, cores_, *this, reset_vector)) return fail(WifiChipResult::FirmwareRejected, "the ARM could not be started");
+  if (!brcmf_set_active(*backplane_, cores_, *this, reset_vector)) [[unlikely]] return fail(WifiChipResult::FirmwareRejected, "the ARM could not be started");
   return wait_for_firmware(baseline);
 }
 
@@ -274,18 +274,18 @@ WifiChipResult BrcmfChip::wait_for_firmware(uint32_t baseline) {
   uint32_t value = baseline;
   for (uint32_t waited = 0; waited < brcmf_pcie::kFirmwareUpTimeoutMs; waited += kPollMs) {
     delay_us(kPollMs * 1000);
-    if (!backplane_->read32(shared_word, &value)) return fail(WifiChipResult::NoResponse, "RAM read failed");
+    if (!backplane_->read32(shared_word, &value)) [[unlikely]] return fail(WifiChipResult::NoResponse, "RAM read failed");
     if (value != baseline && (bus_type_ == BrcmfBusType::Pcie || brcmf_sdio_shared_pointer_valid(value))) break;
   }
-  if (value == baseline) return fail(WifiChipResult::FirmwareRejected, "the firmware did not start (no shared structure)");
-  if (value < ram_.base || value - ram_.base >= ram_.size) return fail(WifiChipResult::FirmwareRejected, "the firmware's shared structure address is outside RAM");
+  if (value == baseline) [[unlikely]] return fail(WifiChipResult::FirmwareRejected, "the firmware did not start (no shared structure)");
+  if (value < ram_.base || value - ram_.base >= ram_.size) [[unlikely]] return fail(WifiChipResult::FirmwareRejected, "the firmware's shared structure address is outside RAM");
   shared_address_ = value;
 
   uint32_t console_addr = 0;
   if (bus_type_ == BrcmfBusType::Pcie) {
     uint8_t bytes[brcmf_pcie::kSharedBytes] = {};
-    if (value - ram_.base > ram_.size - sizeof bytes) return fail(WifiChipResult::FirmwareRejected, "the shared structure runs past the end of RAM");
-    if (!backplane_->read_block(value, ByteView(bytes))) return fail(WifiChipResult::NoResponse, "shared structure read failed");
+    if (value - ram_.base > ram_.size - sizeof bytes) [[unlikely]] return fail(WifiChipResult::FirmwareRejected, "the shared structure runs past the end of RAM");
+    if (!backplane_->read_block(value, ByteView(bytes))) [[unlikely]] return fail(WifiChipResult::NoResponse, "shared structure read failed");
     switch (brcmf_pcie_parse_shared(ConstByteView(bytes), value, ram_, &pcie_shared_)) {
       case BrcmfSharedResult::Ok: break;
       case BrcmfSharedResult::UnsupportedVersion: return fail(WifiChipResult::FirmwareRejected, "unsupported PCIe shared protocol version");
@@ -295,9 +295,9 @@ WifiChipResult BrcmfChip::wait_for_firmware(uint32_t baseline) {
     console_addr = pcie_shared_.console_addr;
   } else {
     uint8_t bytes[brcmf_sdio::kSharedBytes] = {};
-    if (value - ram_.base > ram_.size - sizeof bytes) return fail(WifiChipResult::FirmwareRejected, "the shared structure runs past the end of RAM");
-    if (!backplane_->read_block(value, ByteView(bytes))) return fail(WifiChipResult::NoResponse, "shared structure read failed");
-    if (!brcmf_sdio_parse_shared(ConstByteView(bytes), value, &sdio_shared_)) return fail(WifiChipResult::FirmwareRejected, "unsupported sdpcm_shared version");
+    if (value - ram_.base > ram_.size - sizeof bytes) [[unlikely]] return fail(WifiChipResult::FirmwareRejected, "the shared structure runs past the end of RAM");
+    if (!backplane_->read_block(value, ByteView(bytes))) [[unlikely]] return fail(WifiChipResult::NoResponse, "shared structure read failed");
+    if (!brcmf_sdio_parse_shared(ConstByteView(bytes), value, &sdio_shared_)) [[unlikely]] return fail(WifiChipResult::FirmwareRejected, "unsupported sdpcm_shared version");
     console_addr = sdio_shared_.console_addr;
   }
   read_console(console_addr);

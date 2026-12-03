@@ -248,7 +248,7 @@ bool NvVmm::init(uint64_t va_start, uint64_t va_limit, bool hub) {
   NvLockGuard guard(lock_);
   if (layout_.format == VmmFormat::None || root_.valid()) return false;
   const uint64_t max = uint64_t{1} << layout_.va_bits;
-  if (va_limit > max || va_start >= va_limit) return false;
+  if (va_limit > max || va_start >= va_limit) [[unlikely]] return false;
   root_ = memory_.allocate(MemoryTarget::Vram, layout_.dir[0].table_bytes(), 4096);
   if (!root_.valid()) return false;
   Table& t = ArrayView<Table>(tables_)[0];
@@ -319,7 +319,7 @@ Optional<uint32_t> NvVmm::table_for(uint8_t level, PageSize page, uint64_t va, b
   const bool pt = level == layout_.dir_levels;
   if (pt && layout_.format == VmmFormat::Nv50 && find(level, page == PageSize::Big ? PageSize::Small : PageSize::Big, base))
     return {};  // an NV50 PDE holds one page size only
-  if (table_count_ >= kMaxTables) return {};
+  if (table_count_ >= kMaxTables) [[unlikely]] return {};
   const VmmLevel& lv = pt ? (page == PageSize::Big ? layout_.big_pt : layout_.small_pt) : layout_.dir[level];
   GpuMemory m = memory_.allocate(MemoryTarget::Vram, lv.table_bytes(), 4096);
   if (!m.valid()) return {};
@@ -330,7 +330,7 @@ Optional<uint32_t> NvVmm::table_for(uint8_t level, PageSize page, uint64_t va, b
   t.base = base;
   t.memory = m;
   const bool linked = pt ? write_pt_pointer(va) : write_dir_entry(level - 1, va);
-  if (!linked) {
+  if (!linked) [[unlikely]] {
     memory_.release(t.memory);
     --table_count_;
     return {};
@@ -352,9 +352,9 @@ bool NvVmm::map(uint64_t va, const GpuMemory& memory, uint64_t offset, uint64_t 
   const uint64_t size = uint64_t{1} << (page == PageSize::Big ? layout_.big_shift : 12);
   if (va % size || offset % size || bytes % size || memory.gpu_address % size) return false;
   if (offset > memory.bytes || bytes > memory.bytes - offset) return false;
-  if (va > va_limit_ || bytes > va_limit_ - va) return false;
+  if (va > va_limit_ || bytes > va_limit_ - va) [[unlikely]] return false;
   for (uint64_t at = 0; at < bytes; at += size)
-    if (!map_locked(va + at, memory.gpu_address + offset + at, memory.target, page, flags, true)) return false;
+    if (!map_locked(va + at, memory.gpu_address + offset + at, memory.target, page, flags, true)) [[unlikely]] return false;
   return true;
 }
 
@@ -364,7 +364,7 @@ bool NvVmm::unmap(uint64_t va, uint64_t bytes, PageSize page) {
   const uint64_t size = uint64_t{1} << (page == PageSize::Big ? layout_.big_shift : 12);
   if (va % size || bytes % size || va > va_limit_ || bytes > va_limit_ - va) return false;
   for (uint64_t at = 0; at < bytes; at += size)
-    if (!map_locked(va + at, 0, MemoryTarget::Vram, page, MapFlags{}, false)) return false;
+    if (!map_locked(va + at, 0, MemoryTarget::Vram, page, MapFlags{}, false)) [[unlikely]] return false;
   return true;
 }
 
@@ -372,7 +372,7 @@ bool NvVmm::join(const GpuMemory& inst) {
   NvLockGuard guard(lock_);
   if (!root_.valid() || !inst.valid()) return false;
   if (layout_.format == VmmFormat::Nv50) {
-    if (joined_count_ >= kMaxJoined) return false;
+    if (joined_count_ >= kMaxJoined) [[unlikely]] return false;
     ArrayView<GpuMemory>{joined_}[joined_count_++] = inst;
     // Copy every PDE written so far (the PD itself is the master copy).
     const VmmLevel& lv = layout_.dir[0];

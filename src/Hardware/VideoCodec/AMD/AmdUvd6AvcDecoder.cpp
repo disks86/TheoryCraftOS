@@ -45,7 +45,7 @@ bool AmdUvd6AvcDecoder::prepare() {
   if (!engine_.ring || !engine_.memory || !engine_.memory->configured()) return false;
   if (!engine_.memory->try_lease()) return false;   // the engine serves one session at a time
   leased_ = true;
-  if (!(config_.codec_config.empty() || parser_.configure(config_.codec_config))) return false;
+  if (!(config_.codec_config.empty() || parser_.configure(config_.codec_config))) [[unlikely]] return false;
   if (config_.codec_config.empty()) return true;
   const h264::ParameterSets* sets = parser_.parameter_sets();
   if (!sets) return true;
@@ -60,12 +60,12 @@ bool AmdUvd6AvcDecoder::prepare() {
 bool AmdUvd6AvcDecoder::send_session_message(bool create) {
   if (engine_.ring->wedged()) return false;
   host_message_.clear();
-  if (!host_message_.put_zeros(amd_uvd6::kMessageFeedbackItBytes)) return false;
+  if (!host_message_.put_zeros(amd_uvd6::kMessageFeedbackItBytes)) [[unlikely]] return false;
   ByteView image = host_message_.writable_view();
   const bool built = create ? amd_uvd6::build_create_message(image, engine_.stream_handle, static_cast<uint32_t>(mb_w_) * 16, static_cast<uint32_t>(mb_h_) * 16,
                                                              static_cast<uint32_t>(dpb_buffer_.bytes))
                             : amd_uvd6::build_destroy_message(image, engine_.stream_handle);
-  if (!built) return false;
+  if (!built) [[unlikely]] return false;
   mmio_write_bytes(message_.cpu, 0, ConstByteView(image).first(amd_uvd6::message_bytes()));
   amd_uvd6::JobAddresses addresses;
   addresses.session_context = session_context_.gpu_address;
@@ -94,7 +94,7 @@ bool AmdUvd6AvcDecoder::allocate_buffers() {
                   memory.allocate(sizes_.context, page, &context_) && memory.allocate(sizes_.dpb, page, &dpb_buffer_) &&
                   memory.allocate(amd_uvd6::bitstream_buffer_bytes(static_cast<uint32_t>(mb_w_) * 16, static_cast<uint32_t>(mb_h_) * 16), page, &bitstream_) &&
                   memory.allocate(layout_.bytes, page, &target_);
-  if (!ok) return false;
+  if (!ok) [[unlikely]] return false;
   // Everything the engine reads starts as zeros, as Mesa clears its buffers when it makes them.
   const AmdVcnWorkMemory::Piece* const pieces[] = {&message_, &session_context_, &context_, &dpb_buffer_, &bitstream_, &target_};
   for (const AmdVcnWorkMemory::Piece* piece : pieces) mmio_fill(piece->cpu, 0, piece->bytes, 0);
@@ -106,7 +106,7 @@ bool AmdUvd6AvcDecoder::configure_stream(const h264::Sps& sps) {
   if (engine_.ring->wedged()) return false;
   if (sps.mb_w < 1 || sps.mb_h < 1 || sps.chroma_format_idc != 1 || sps.mbaff || !sps.frame_mbs_only || !supported_profile(sps.profile_idc)) return false;
   const uint64_t width = uint64_t{static_cast<uint32_t>(sps.mb_w)} * 16, height = uint64_t{static_cast<uint32_t>(sps.mb_h)} * 16;
-  if (width > amd_uvd6::kMaxWidth || height > amd_uvd6::kMaxHeight) return false;
+  if (width > amd_uvd6::kMaxWidth || height > amd_uvd6::kMaxHeight) [[unlikely]] return false;
   if (sps.crop_l < 0 || sps.crop_r < 0 || sps.crop_t < 0 || sps.crop_b < 0 || uint64_t(sps.crop_l) + uint64_t(sps.crop_r) >= width || uint64_t(sps.crop_t) + uint64_t(sps.crop_b) >= height) return false;
   mb_w_ = sps.mb_w;
   mb_h_ = sps.mb_h;
@@ -122,7 +122,7 @@ bool AmdUvd6AvcDecoder::configure_stream(const h264::Sps& sps) {
     infos_[i].has_memory = false;
     frames_[i].reset();
   }
-  if (!allocate_buffers()) {
+  if (!allocate_buffers()) [[unlikely]] {
     engine_.memory->reset();
     return false;
   }
@@ -146,12 +146,12 @@ void AmdUvd6AvcDecoder::paint_grey(int slot) {
 }
 
 SubmitResult AmdUvd6AvcDecoder::submit(const VideoPacket& packet) {
-  if (!leased_ || engine_.ring->wedged()) {
+  if (!leased_ || engine_.ring->wedged()) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
   if (dpb_.output_ready()) return SubmitResult::Full;
-  if (!parser_.parse(packet.data, &slices_)) {
+  if (!parser_.parse(packet.data, &slices_)) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
@@ -159,13 +159,13 @@ SubmitResult AmdUvd6AvcDecoder::submit(const VideoPacket& packet) {
   if (!all.empty()) {
     const H264Slice& first = all[0];
     const h264::Sps* sps = parser_.sps_for(first.header);
-    if (!sps) {
+    if (!sps) [[unlikely]] {
       ++stats_.errors;
       return SubmitResult::Invalid;
     }
     if (!configured_ || mb_w_ != sps->mb_w || mb_h_ != sps->mb_h) {
       // Nothing is decoded before the first IDR picture (an I picture will do), and a new picture size needs a new session: first let everything of the old size out.
-      if (!configured_ && !first.header.idr() && first.header.type != h264::kSliceI) {
+      if (!configured_ && !first.header.idr() && first.header.type != h264::kSliceI) [[unlikely]] {
         ++stats_.errors;
         return SubmitResult::Invalid;
       }
@@ -176,7 +176,7 @@ SubmitResult AmdUvd6AvcDecoder::submit(const VideoPacket& packet) {
       }
       dpb_.set_sps(sps);
       dpb_.clear_pictures();
-      if (!configure_stream(*sps)) {
+      if (!configure_stream(*sps)) [[unlikely]] {
         ++stats_.errors;
         return SubmitResult::Invalid;
       }
@@ -201,7 +201,7 @@ bool AmdUvd6AvcDecoder::gather_bitstream(ConstByteView packet, ArrayView<const H
   for (const H264Slice& slice : slices) {
     ConstByteView nal;
     if (!packet.try_subview(slice.nal_offset, slice.nal_size, &nal) || nal.empty()) return false;
-    if (!host_bits_.append(ConstByteView(kStartCode)) || !host_bits_.append(nal)) return false;
+    if (!host_bits_.append(ConstByteView(kStartCode)) || !host_bits_.append(nal)) [[unlikely]] return false;
   }
   const uint64_t size = host_bits_.size();
   if (size == 0 || size > bitstream_.bytes - kBitstreamAlignment) return false;   // (a picture the buffer cannot hold)
@@ -232,7 +232,7 @@ bool AmdUvd6AvcDecoder::decode_picture(ConstByteView packet, ArrayView<const H26
   dpb_.set_sps(sps);
   h264::PictureInfo* cur = dpb_.begin_picture(first.header, pts);
   if (!cur) { ++stats_.errors; return false; }
-  if (!ensure_frame(cur->slot)) {
+  if (!ensure_frame(cur->slot)) [[unlikely]] {
     dpb_.abort_picture();
     ++stats_.errors;
     return false;

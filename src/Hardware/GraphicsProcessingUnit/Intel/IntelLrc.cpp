@@ -73,7 +73,7 @@ bool lrc_init_gen9(ArrayView<uint32_t> state, uint32_t mmio_base, bool inhibit_r
   for (const Run& run : kRuns) {
     at += run.skip;
     // header + 2 dwords per register must fit in the page
-    if (at + 1 + uint64_t{run.count} * 2 > state.size()) return false;
+    if (at + 1 + uint64_t{run.count} * 2 > state.size()) [[unlikely]] return false;
     // gen9_rcs_offsets loads its third run (R_PWR_CLK_STATE) without the posted flag.
     const bool posted = !(render && run_index == 2);
     state[at++] = kMiLoadRegisterImmBase | (2u * run.count - 1u) | (posted ? kMiLriForcePosted : 0u);
@@ -114,7 +114,7 @@ constexpr uint32_t kGen12RingMiMode = 0x60 + 1, kGen12BbOffset = 0x70 + 1;   // 
 
 bool gen12_load(ArrayView<uint32_t> state, uint64_t* at, uint32_t skip, ArrayView<const uint16_t> offsets, uint32_t mmio_base) {
   *at += skip;
-  if (*at + 1 + uint64_t{offsets.size()} * 2 > state.size()) return false;
+  if (*at + 1 + uint64_t{offsets.size()} * 2 > state.size()) [[unlikely]] return false;
   state[(*at)++] = kMiLoadRegisterImmBase | (2u * static_cast<uint32_t>(offsets.size()) - 1u) | kMiLriForcePosted | kMiLriLrmCsMmio;
   for (const uint16_t offset : offsets) {
     state[*at] = mmio_base + offset;

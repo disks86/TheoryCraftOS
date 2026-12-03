@@ -79,56 +79,56 @@ void X86_64Cpu::tile_config_load(ConstByteView c) {
 X86_64Cpu::Step X86_64Cpu::amx_instruction(GuestMemory& m, uint8_t op, uint32_t vvvv) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
   const uint32_t pp = d_.operand16 ? 1 : d_.rep ? 2 : d_.repne ? 3 : 0;
-  if (!decode_modrm() || !finish_decode()) return bad_decode();
-  if (vex_.wide || d_.rex_w) return fail(6);      // VEX.L and VEX.W must be zero
+  if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
+  if (vex_.wide || d_.rex_w) [[unlikely]] return fail(6);      // VEX.L and VEX.W must be zero
   auto done = [&]() {
     s_.rip += d_.position;
     return Step::Ok;
   };
   const uint32_t modrm_raw = d_.bytes[d_.position - 1];      // (the last byte decoded is only the modrm when there is no SIB or displacement; used for the register forms only)
   if (op == 0x49) {
-    if (vvvv != 0) return fail(6);
+    if (vvvv != 0) [[unlikely]] return fail(6);
     if (pp == 0 && d_.mod == 3) {      // tilerelease
-      if (modrm_raw != 0xC0) return fail(6);
+      if (modrm_raw != 0xC0) [[unlikely]] return fail(6);
       tile_release();
       return done();
     }
     if (pp == 3) {      // tilezero tmm
-      if (d_.mod != 3 || d_.reg >= kTiles || !tiles_configured()) return fail(6);
+      if (d_.mod != 3 || d_.reg >= kTiles || !tiles_configured()) [[unlikely]] return fail(6);
       ByteView(tiles_.data[d_.reg], 1024).fill(0);
       tiles_.config[1] = 0;
       return done();
     }
-    if ((pp != 0 && pp != 1) || d_.mod == 3 || (d_.reg & 7) != 0 || d_.reg >= 8) return fail(6);
+    if ((pp != 0 && pp != 1) || d_.mod == 3 || (d_.reg & 7) != 0 || d_.reg >= 8) [[unlikely]] return fail(6);
     const uint64_t address = memory_address();
     if (pp == 0) {      // ldtilecfg [mem]
       uint8_t raw[64] = {};
-      if (!m.read(address, ByteView(raw, sizeof(raw)))) return fail(14, address, 0);
-      if (!tile_config_valid(ConstByteView(raw, sizeof(raw)))) return fail(13);
+      if (!m.read(address, ByteView(raw, sizeof(raw)))) [[unlikely]] return fail(14, address, 0);
+      if (!tile_config_valid(ConstByteView(raw, sizeof(raw)))) [[unlikely]] return fail(13);
       tile_config_load(ConstByteView(raw, sizeof(raw)));
     } else {      // sttilecfg [mem]
-      if (!m.write(address, ConstByteView(tiles_.config, sizeof(tiles_.config)))) return fail(14, address, 2);
+      if (!m.write(address, ConstByteView(tiles_.config, sizeof(tiles_.config)))) [[unlikely]] return fail(14, address, 2);
     }
     return done();
   }
   if (op == 0x4B) {
-    if (vvvv != 0 || d_.mod == 3 || !d_.sib_index || d_.reg >= kTiles || pp == 0) return fail(6);
+    if (vvvv != 0 || d_.mod == 3 || !d_.sib_index || d_.reg >= kTiles || pp == 0) [[unlikely]] return fail(6);
     const uint32_t t = d_.reg;
-    if (!tiles_configured() || tile_rows(t) == 0) return fail(6);
+    if (!tiles_configured() || tile_rows(t) == 0) [[unlikely]] return fail(6);
     const uint64_t base = memory_address() - d_.index_offset;
     const uint32_t rows = tile_rows(t), colsb = tile_colsb(t);
-    if (tiles_.config[1] >= rows) return fail(13);
+    if (tiles_.config[1] >= rows) [[unlikely]] return fail(13);
     for (uint32_t r = tiles_.config[1]; r < rows; ++r) {
       const uint64_t address = base + r * d_.index_offset;
       ByteView row(tiles_.data[t] + kRowBytes * r, kRowBytes);
       if (pp == 2) {      // tilestored
-        if (!m.write(address, ConstByteView(row.data(), colsb))) {
+        if (!m.write(address, ConstByteView(row.data(), colsb))) [[unlikely]] {
           tiles_.config[1] = static_cast<uint8_t>(r);
           return fail(14, address, 2);
         }
       } else {      // tileloadd, tileloaddt1
         uint8_t raw[kRowBytes] = {};
-        if (!m.read(address, ByteView(raw, colsb))) {
+        if (!m.read(address, ByteView(raw, colsb))) [[unlikely]] {
           tiles_.config[1] = static_cast<uint8_t>(r);
           return fail(14, address, 0);
         }
@@ -148,17 +148,17 @@ X86_64Cpu::Step X86_64Cpu::amx_instruction(GuestMemory& m, uint8_t op, uint32_t 
   else if (op == 0x6C && pp == 1) kind = 6;
   else if (op == 0x6C && pp == 0) kind = 7;
   else return fail(6);
-  if (d_.mod != 3 || d_.reg >= kTiles || d_.rm >= kTiles || vvvv >= kTiles) return fail(6);
-  if (d_.reg == d_.rm || d_.reg == vvvv || d_.rm == vvvv) return fail(6);
+  if (d_.mod != 3 || d_.reg >= kTiles || d_.rm >= kTiles || vvvv >= kTiles) [[unlikely]] return fail(6);
+  if (d_.reg == d_.rm || d_.reg == vvvv || d_.rm == vvvv) [[unlikely]] return fail(6);
   const Step r = amx_dot(kind, d_.reg, d_.rm, vvvv);
   if (r == Step::Ok) return done();
   return r;
 }
 
 X86_64Cpu::Step X86_64Cpu::amx_dot(uint32_t kind, uint32_t dst, uint32_t src1, uint32_t src2) {
-  if (!tiles_configured() || tile_rows(dst) == 0 || tile_rows(src1) == 0 || tile_rows(src2) == 0) return fail(6);
+  if (!tiles_configured() || tile_rows(dst) == 0 || tile_rows(src1) == 0 || tile_rows(src2) == 0) [[unlikely]] return fail(6);
   // C (dst) is M x N dwords, A (src1) is M x K groups of four bytes, B (src2) is K rows of N groups
-  if (tile_colsb(dst) != tile_colsb(src2) || tile_colsb(src1) != 4 * tile_rows(src2) || tile_rows(dst) != tile_rows(src1)) return fail(6);
+  if (tile_colsb(dst) != tile_colsb(src2) || tile_colsb(src1) != 4 * tile_rows(src2) || tile_rows(dst) != tile_rows(src1)) [[unlikely]] return fail(6);
   const uint32_t rows = tile_rows(dst), n_count = tile_colsb(dst) / 4, k_count = tile_colsb(src1) / 4;
   softfloat::Env env;      // round to nearest even, denormals flushed, MXCSR ignored, no exceptions
   env.daz = env.ftz = true;

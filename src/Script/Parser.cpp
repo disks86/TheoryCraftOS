@@ -90,7 +90,7 @@ class Parser {
     in_async_ = true;   // (top-level await)
     next();
     Node* body = arena_.make(NodeKind::Block, 1);
-    if (!body) return nullptr;
+    if (!body) [[unlikely]] return nullptr;
     Node** tail = &body->list;
     while (cur_.kind != T::Eof && !failed_) {
       Node* s = statement();
@@ -128,7 +128,7 @@ class Parser {
         else if (e.kind == ExportEntry::StarAs) value = deps_index(e.request);
         else {
           Node* index = make(NodeKind::Index);
-          if (!index) return nullptr;
+          if (!index) [[unlikely]] return nullptr;
           index->a = deps_index(e.request);
           index->b = new_string(e.local);
           value = index;
@@ -148,7 +148,7 @@ class Parser {
     *head_tail = rest;
     body->list = head;
     Node* fn = make(NodeKind::Function);
-    if (!fn) return nullptr;
+    if (!fn) [[unlikely]] return nullptr;
     fn->flags = kFlagAsync | kFlagStrict;   // (module code is strict)
     fn->a = body;
     Node** params = &fn->list;
@@ -169,7 +169,7 @@ class Parser {
   Node* program() {
     next();
     Node* block = arena_.make(NodeKind::Block, 1);
-    if (!block) return nullptr;
+    if (!block) [[unlikely]] return nullptr;
     Node** tail = &block->list;
     while (cur_.kind != T::Eof && !failed_) {
       Node* s = statement();
@@ -610,7 +610,7 @@ class Parser {
       if (w.equals("do")) return do_statement();
       if (w.equals("return")) return return_statement();
       if (w.equals("break") || w.equals("continue")) return jump_statement();
-      if (w.equals("throw")) return throw_statement();
+      if (w.equals("throw")) [[unlikely]] return throw_statement();
       if (w.equals("try")) return try_statement();
       if (w.equals("switch")) return switch_statement();
       if (w.equals("class")) return class_declaration();
@@ -626,7 +626,7 @@ class Parser {
         if (is(T::Colon)) {
           Node* n = make(NodeKind::Labeled);
           next();
-          if (!n) return nullptr;
+          if (!n) [[unlikely]] return nullptr;
           n->text = name;
           n->a = statement();
           return n->a ? n : nullptr;
@@ -635,7 +635,7 @@ class Parser {
       }
     }
     Node* n = make(NodeKind::ExprStmt);
-    if (!n) return nullptr;
+    if (!n) [[unlikely]] return nullptr;
     n->a = expression(false);
     if (!n->a) return nullptr;
     consume_semicolon();
@@ -646,7 +646,7 @@ class Parser {
   Node* deps_index(uint32_t request) {
     Node* index = make(NodeKind::Index);
     Node* number = make(NodeKind::Number);
-    if (!index || !number) return nullptr;
+    if (!index || !number) [[unlikely]] return nullptr;
     number->number = request;
     index->a = new_ident("__deps");
     index->b = number;
@@ -741,7 +741,7 @@ class Parser {
 
   Node* import_declaration() {
     Node* n = make(NodeKind::Import);
-    if (!n) return nullptr;
+    if (!n) [[unlikely]] return nullptr;
     next();   // `import`
     Node** tail = &n->list;
     auto add_spec = [&](StringView local, StringView imported, bool is_namespace) -> bool {
@@ -765,14 +765,14 @@ class Parser {
     }
     bool more = true;
     if (is(T::Ident) && !is(T::LBrace)) {   // the default import
-      if (reserved(cur_.text)) return null_fail("Unexpected token");
+      if (reserved(cur_.text)) [[unlikely]] return null_fail("Unexpected token");
       if (!add_spec(cur_.text, "default", false)) return nullptr;
       next();
       more = accept(T::Comma);
     }
     if (more) {
       if (accept(T::Star)) {
-        if (!accept_word("as") || !is(T::Ident) || reserved(cur_.text)) return null_fail("Unexpected token");
+        if (!accept_word("as") || !is(T::Ident) || reserved(cur_.text)) [[unlikely]] return null_fail("Unexpected token");
         if (!add_spec(cur_.text, StringView(), true)) return nullptr;
         next();
       } else if (accept(T::LBrace)) {
@@ -782,10 +782,10 @@ class Parser {
           if (!module_name(&imported)) return nullptr;
           local = imported;
           if (accept_word("as")) {
-            if (!is(T::Ident) || reserved(cur_.text)) return null_fail("Unexpected token");
+            if (!is(T::Ident) || reserved(cur_.text)) [[unlikely]] return null_fail("Unexpected token");
             local = cur_.text;
             next();
-          } else if (!word || reserved(imported)) {
+          } else if (!word || reserved(imported)) [[unlikely]] {
             return null_fail("Unexpected token");
           }
           if (!add_spec(local, imported, false)) return nullptr;
@@ -796,7 +796,7 @@ class Parser {
         return null_fail("Unexpected token");
       }
     }
-    if (!accept_word("from") || !module_specifier(&request)) return null_fail("Unexpected token");
+    if (!accept_word("from") || !module_specifier(&request)) [[unlikely]] return null_fail("Unexpected token");
     n->number = request;
     for (Node* d = n->list; d; d = d->next)
       if (d->a) note_import(request, d->a->text);
@@ -832,7 +832,7 @@ class Parser {
       const bool as = accept_word("as");
       if (as && !module_name(&name)) return nullptr;
       uint32_t request;
-      if (!accept_word("from") || !module_specifier(&request)) return null_fail("Unexpected token");
+      if (!accept_word("from") || !module_specifier(&request)) [[unlikely]] return null_fail("Unexpected token");
       add_export(as ? ExportEntry::StarAs : ExportEntry::Star, name, StringView(), request);
       consume_semicolon();
       return failed_ ? nullptr : no_statement();
@@ -928,7 +928,7 @@ class Parser {
     if (!value) return nullptr;
     Node* v = make(NodeKind::Var);
     Node* d = make(NodeKind::Declarator);
-    if (!v || !d) return nullptr;
+    if (!v || !d) [[unlikely]] return nullptr;
     v->var_kind = VarKind::Let;
     d->text = "*default*";
     d->a = value;
@@ -961,7 +961,7 @@ class Parser {
 
   Node* var_declaration(bool no_in) {
     Node* n = make(NodeKind::Var);
-    if (!n) return nullptr;
+    if (!n) [[unlikely]] return nullptr;
     n->var_kind = is_word("var") ? VarKind::Var : is_word("let") ? VarKind::Let : VarKind::Const;
     next();
     Node** tail = &n->list;
@@ -973,12 +973,12 @@ class Parser {
         if (accept(T::Assign)) {
           value = assignment(no_in);
           if (!value) return nullptr;
-        } else if (!(no_in && (is_word("of") || is_word("in")))) {
+        } else if (!(no_in && (is_word("of") || is_word("in")))) [[unlikely]] {
           return null_fail("Missing initializer in destructuring declaration");
         }
         if (!value) {   // for (const [k, v] of x): the loop gives a value to a name of its own, the pattern is unpacked in the body
           Node* d = make(NodeKind::Declarator);
-          if (!d) return nullptr;
+          if (!d) [[unlikely]] return nullptr;
           d->text = temp_name("%f");
           d->b = pattern;
           *tail = d;
@@ -993,9 +993,9 @@ class Parser {
         }
         continue;
       }
-      if (!is(T::Ident) || reserved(cur_.text)) return null_fail("Unexpected token");
+      if (!is(T::Ident) || reserved(cur_.text)) [[unlikely]] return null_fail("Unexpected token");
       Node* d = make(NodeKind::Declarator);
-      if (!d) return nullptr;
+      if (!d) [[unlikely]] return nullptr;
       d->text = cur_.text;
       next();
       if (accept(T::Assign)) {
@@ -1020,9 +1020,9 @@ class Parser {
   Node* function_declaration(bool is_async) {
     Node* f = function_rest(false, is_async);
     if (!f) return nullptr;
-    if (f->text.empty()) return null_fail("Function statements require a function name");
+    if (f->text.empty()) [[unlikely]] return null_fail("Function statements require a function name");
     Node* n = make(NodeKind::FunctionDecl);
-    if (!n) return nullptr;
+    if (!n) [[unlikely]] return nullptr;
     n->a = f;
     n->text = f->text;
     return n;
@@ -1066,10 +1066,10 @@ class Parser {
   Node* do_statement() {
     Node* n = make(NodeKind::DoWhile);
     next();
-    if (!n) return nullptr;
+    if (!n) [[unlikely]] return nullptr;
     n->d = statement();
     if (!n->d) return nullptr;
-    if (!accept_word("while") || !expect(T::LParen, "Unexpected token")) return null_fail("Unexpected token");
+    if (!accept_word("while") || !expect(T::LParen, "Unexpected token")) [[unlikely]] return null_fail("Unexpected token");
     n->a = expression(false);
     if (!n->a || !expect(T::RParen, "Unexpected token")) return nullptr;
     accept(T::Semi);
@@ -1099,7 +1099,7 @@ class Parser {
       if ((is_in || is_of) && ((init->kind == NodeKind::Var && init->list && !init->list->next && !init->list->a) || init->kind == NodeKind::Ident ||
                               init->kind == NodeKind::Member || init->kind == NodeKind::Index)) {
         Node* n = arena_.make(is_in ? NodeKind::ForIn : NodeKind::ForOf, line);
-        if (!n) return null_fail("Out of memory");
+        if (!n) [[unlikely]] return null_fail("Out of memory");
         next();
         n->a = init;
         n->b = is_of ? assignment(false) : expression(false);
@@ -1110,7 +1110,7 @@ class Parser {
           Node* source = make(NodeKind::Ident);
           Node* v = make(NodeKind::Var);
           Node* body = make(NodeKind::Block);
-          if (!source || !v || !body) return nullptr;
+          if (!source || !v || !body) [[unlikely]] return nullptr;
           source->text = init->list->text;
           Sink sink;
           if (!destructure(init->list->b, source, false, &sink)) return nullptr;
@@ -1125,7 +1125,7 @@ class Parser {
       }
     }
     Node* n = arena_.make(NodeKind::For, line);
-    if (!n) return null_fail("Out of memory");
+    if (!n) [[unlikely]] return null_fail("Out of memory");
     n->a = init;
     if (!expect(T::Semi, "Unexpected token")) return nullptr;
     if (!is(T::Semi)) {
@@ -1193,7 +1193,7 @@ class Parser {
       }
     } else {
       Node* assign = make(NodeKind::Assign);
-      if (!assign) return nullptr;
+      if (!assign) [[unlikely]] return nullptr;
       assign->op = Op::Assign;
       assign->a = target;
       assign->b = value;
@@ -1213,7 +1213,7 @@ class Parser {
   Node* return_statement() {
     Node* n = make(NodeKind::Return);
     next();
-    if (!n) return nullptr;
+    if (!n) [[unlikely]] return nullptr;
     if (!is(T::Semi) && !is(T::RBrace) && !is(T::Eof) && !cur_.newline_before) {
       n->a = expression(false);
       if (!n->a) return nullptr;
@@ -1225,7 +1225,7 @@ class Parser {
   Node* jump_statement() {
     Node* n = make(is_word("break") ? NodeKind::Break : NodeKind::Continue);
     next();
-    if (!n) return nullptr;
+    if (!n) [[unlikely]] return nullptr;
     if (is(T::Ident) && !cur_.newline_before && !reserved(cur_.text)) {
       n->text = cur_.text;
       next();
@@ -1237,8 +1237,8 @@ class Parser {
   Node* throw_statement() {
     Node* n = make(NodeKind::Throw);
     next();
-    if (!n) return nullptr;
-    if (cur_.newline_before) return null_fail("Illegal newline after throw");
+    if (!n) [[unlikely]] return nullptr;
+    if (cur_.newline_before) [[unlikely]] return null_fail("Illegal newline after throw");
     n->a = expression(false);
     if (!n->a) return nullptr;
     consume_semicolon();
@@ -1258,7 +1258,7 @@ class Parser {
         if (is(T::LBracket) || is(T::LBrace)) {
           pattern = is(T::LBracket) ? array_literal() : object_literal();
           if (!pattern) return nullptr;
-        } else if (!is(T::Ident) || reserved(cur_.text)) {
+        } else if (!is(T::Ident) || reserved(cur_.text)) [[unlikely]] {
           return null_fail("Unexpected token");
         }
         n->b = make(NodeKind::Ident);
@@ -1291,7 +1291,7 @@ class Parser {
       n->d = block();
       if (!n->d) return nullptr;
     }
-    if (!n->c && !n->d) return null_fail("Missing catch or finally after try");
+    if (!n->c && !n->d) [[unlikely]] return null_fail("Missing catch or finally after try");
     return n;
   }
 
@@ -1304,11 +1304,11 @@ class Parser {
     Node** tail = &n->list;
     while (!is(T::RBrace) && !is(T::Eof) && !failed_) {
       Node* c = make(NodeKind::Case);
-      if (!c) return nullptr;
+      if (!c) [[unlikely]] return nullptr;
       if (accept_word("case")) {
         c->a = expression(false);
         if (!c->a) return nullptr;
-      } else if (!accept_word("default")) {
+      } else if (!accept_word("default")) [[unlikely]] {
         return null_fail("Unexpected token");
       }
       if (!expect(T::Colon, "Unexpected token")) return nullptr;
@@ -1330,7 +1330,7 @@ class Parser {
   // After `function` (the keyword is the current token): [name] (params) { body }.
   Node* function_rest(bool expression, bool is_async = false) {
     Node* f = make(NodeKind::Function);
-    if (!f) return nullptr;
+    if (!f) [[unlikely]] return nullptr;
     const uint64_t start = is_async ? here_with_async() : here();
     if (is_async) f->flags |= kFlagAsync;
     next();   // `function`
@@ -1355,7 +1355,7 @@ class Parser {
     Node* body = make(NodeKind::Block);
     Node* ret = make(NodeKind::Return);
     Node* self = make(NodeKind::This);
-    if (!inner || !body || !ret || !self) return false;
+    if (!inner || !body || !ret || !self) [[unlikely]] return false;
     inner->flags = kFlagGenerator | kFlagExpression;
     inner->a = f->a;
     Node* apply = new_call(new_member(inner, "apply"), {self, new_ident("arguments")});
@@ -1385,7 +1385,7 @@ class Parser {
         return false;
       }
       Node* p = make(NodeKind::Ident);
-      if (!p) return false;
+      if (!p) [[unlikely]] return false;
       if (pattern) {
         p->text = temp_name("%p");
       } else {
@@ -1400,12 +1400,12 @@ class Parser {
       tail = &p->next;
       if (pattern) {
         Node* source = make(NodeKind::Ident);
-        if (!source) return false;
+        if (!source) [[unlikely]] return false;
         source->text = p->text;
         Sink sink;
         if (!destructure(pattern, source, false, &sink)) return false;
         Node* v = make(NodeKind::Var);
-        if (!v) return false;
+        if (!v) [[unlikely]] return false;
         v->var_kind = VarKind::Let;
         v->flags |= kFlagPrologue;
         v->list = sink.head;
@@ -1424,7 +1424,7 @@ class Parser {
   }
 
   Node* function_body(bool is_async = false, bool is_generator = false) {
-    if (!is(T::LBrace)) return null_fail("Unexpected token");
+    if (!is(T::LBrace)) [[unlikely]] return null_fail("Unexpected token");
     Node* prologue = pending_prologue_;
     pending_prologue_ = nullptr;
     const bool saved = in_function_, saved_async = in_async_, saved_generator = in_generator_, saved_async_generator = in_async_generator_, saved_check = check_this_;
@@ -1482,7 +1482,7 @@ class Parser {
 
   Node* arrow_function(bool from_parens, bool is_async = false) {
     Node* f = make(NodeKind::Function);
-    if (!f) return nullptr;
+    if (!f) [[unlikely]] return nullptr;
     const uint64_t start = is_async ? here_with_async() : here();
     f->flags |= kFlagArrow;
     if (is_async) f->flags |= kFlagAsync;
@@ -1490,7 +1490,7 @@ class Parser {
       if (!parameters(f)) return nullptr;
     } else {
       Node* p = make(NodeKind::Ident);
-      if (!p) return nullptr;
+      if (!p) [[unlikely]] return nullptr;
       p->text = cur_.text;
       next();
       f->list = p;
@@ -1516,7 +1516,7 @@ class Parser {
       if (f->a && prologue) {   // (parameters that are patterns: the expression becomes a block that unpacks them and returns the value)
         Node* block_node = make(NodeKind::Block);
         Node* ret = make(NodeKind::Return);
-        if (!block_node || !ret) return nullptr;
+        if (!block_node || !ret) [[unlikely]] return nullptr;
         ret->a = f->a;
         Node* last = prologue;
         while (last->next) last = last->next;
@@ -1535,7 +1535,7 @@ class Parser {
     Node* e = assignment(no_in);
     if (!e || !is(T::Comma)) return e;
     Node* seq = make(NodeKind::Sequence);
-    if (!seq) return nullptr;
+    if (!seq) [[unlikely]] return nullptr;
     seq->list = e;
     Node** tail = &e->next;
     while (accept(T::Comma)) {
@@ -1575,7 +1575,7 @@ class Parser {
     if (failed_) return nullptr;
     if (in_generator_ && is_word("yield")) {   // yield, yield value, yield* iterable
       Node* y = make(NodeKind::Unary);
-      if (!y) return nullptr;
+      if (!y) [[unlikely]] return nullptr;
       y->op = Op::Yield;
       next();
       if (accept(T::Star)) y->flags |= kFlagDelegate;
@@ -1622,9 +1622,9 @@ class Parser {
     if (!left) return nullptr;
     if (cur_.kind == T::AmpAmpAssign || cur_.kind == T::PipePipeAssign || cur_.kind == T::QQAssign) {   // a ||= b  is  a || (a = b)
       const Op logical = cur_.kind == T::AmpAmpAssign ? Op::And : cur_.kind == T::PipePipeAssign ? Op::Or : Op::Nullish;
-      if (left->kind != NodeKind::Ident && left->kind != NodeKind::Member && left->kind != NodeKind::Index) return null_fail("Invalid left-hand side in assignment");
+      if (left->kind != NodeKind::Ident && left->kind != NodeKind::Member && left->kind != NodeKind::Index) [[unlikely]] return null_fail("Invalid left-hand side in assignment");
       Node* node = make(NodeKind::Logical);
-      if (!node) return nullptr;
+      if (!node) [[unlikely]] return nullptr;
       next();
       node->flags |= kFlagLogicalAssign;
       node->op = logical;
@@ -1639,9 +1639,9 @@ class Parser {
         Node* value = assignment(no_in);
         return value ? destructuring_assignment(left, value) : nullptr;
       }
-      if (left->kind != NodeKind::Ident && left->kind != NodeKind::Member && left->kind != NodeKind::Index) return null_fail("Invalid left-hand side in assignment");
+      if (left->kind != NodeKind::Ident && left->kind != NodeKind::Member && left->kind != NodeKind::Index) [[unlikely]] return null_fail("Invalid left-hand side in assignment");
       Node* n = make(NodeKind::Assign);
-      if (!n) return nullptr;
+      if (!n) [[unlikely]] return nullptr;
       next();
       n->op = op;
       n->a = left;
@@ -1655,7 +1655,7 @@ class Parser {
     Node* test = binary(1, no_in);
     if (!test || !is(T::Question)) return test;
     Node* n = make(NodeKind::Conditional);
-    if (!n) return nullptr;
+    if (!n) [[unlikely]] return nullptr;
     next();
     n->a = test;
     n->b = assignment(false);
@@ -1705,13 +1705,13 @@ class Parser {
     Node* left = unary();
     if (!left) return nullptr;
     for (uint32_t chain = 0;; ++chain) {
-      if (chain > 2500) return null_fail("Expression too long");
+      if (chain > 2500) [[unlikely]] return null_fail("Expression too long");
       Op op;
       bool logical;
       const int precedence = binary_precedence(no_in, &op, &logical);
       if (precedence == 0 || precedence < min_precedence) return left;
       Node* n = make(logical ? NodeKind::Logical : NodeKind::Binary);
-      if (!n) return nullptr;
+      if (!n) [[unlikely]] return nullptr;
       next();
       n->op = op;
       n->a = left;
@@ -1742,20 +1742,20 @@ class Parser {
       case T::Inc:
       case T::Dec: {
         Node* n = make(NodeKind::Update);
-        if (!n) return nullptr;
+        if (!n) [[unlikely]] return nullptr;
         n->op = is(T::Inc) ? Op::Inc : Op::Dec;
         n->flags = kFlagPrefix;
         next();
         n->a = unary();
         if (!n->a) return nullptr;
-        if (n->a->kind != NodeKind::Ident && n->a->kind != NodeKind::Member && n->a->kind != NodeKind::Index) return null_fail("Invalid left-hand side expression in prefix operation");
+        if (n->a->kind != NodeKind::Ident && n->a->kind != NodeKind::Member && n->a->kind != NodeKind::Index) [[unlikely]] return null_fail("Invalid left-hand side expression in prefix operation");
         return n;
       }
       default: break;
     }
     if (op == Op::Await && in_async_generator_) {   // in an async generator `await x` is `yield __aw(x)`: the driver waits for x and resumes the generator
       Node* y = make(NodeKind::Unary);
-      if (!y) return nullptr;
+      if (!y) [[unlikely]] return nullptr;
       next();
       Node* operand = unary();
       if (!operand) return nullptr;
@@ -1765,7 +1765,7 @@ class Parser {
     }
     if (op != Op::None) {
       Node* n = make(NodeKind::Unary);
-      if (!n) return nullptr;
+      if (!n) [[unlikely]] return nullptr;
       next();
       n->op = op;
       n->a = unary();
@@ -1778,9 +1778,9 @@ class Parser {
     Node* e = call_or_member();
     if (!e) return nullptr;
     if ((is(T::Inc) || is(T::Dec)) && !cur_.newline_before) {
-      if (e->kind != NodeKind::Ident && e->kind != NodeKind::Member && e->kind != NodeKind::Index) return null_fail("Invalid left-hand side expression in postfix operation");
+      if (e->kind != NodeKind::Ident && e->kind != NodeKind::Member && e->kind != NodeKind::Index) [[unlikely]] return null_fail("Invalid left-hand side expression in postfix operation");
       Node* n = make(NodeKind::Update);
-      if (!n) return nullptr;
+      if (!n) [[unlikely]] return nullptr;
       n->op = is(T::Inc) ? Op::Inc : Op::Dec;
       next();
       n->a = e;
@@ -1834,7 +1834,7 @@ class Parser {
   Node* void_zero() {
     Node* u = make(NodeKind::Unary);
     Node* zero = make(NodeKind::Number);
-    if (!u || !zero) return nullptr;
+    if (!u || !zero) [[unlikely]] return nullptr;
     u->op = Op::Void;
     u->a = zero;
     return u;
@@ -1847,7 +1847,7 @@ class Parser {
     d->a = value;
     if (declare) {   // the pieces of a statement list
       Node* v = make(NodeKind::Var);
-      if (!v) return false;
+      if (!v) [[unlikely]] return false;
       v->var_kind = VarKind::Let;
       v->list = d;
       sink->push(v);
@@ -1865,7 +1865,7 @@ class Parser {
         return false;
       }
       Node* d = make(NodeKind::Declarator);
-      if (!d) return false;
+      if (!d) [[unlikely]] return false;
       d->text = target->text;
       d->a = value;
       sink->push(d);
@@ -1873,7 +1873,7 @@ class Parser {
     }
     Node* assign = make(NodeKind::Assign);
     Node* statement = make(NodeKind::ExprStmt);
-    if (!assign || !statement) return false;
+    if (!assign || !statement) [[unlikely]] return false;
     assign->op = Op::Assign;
     assign->a = target;
     assign->b = value;
@@ -1951,7 +1951,7 @@ class Parser {
         if (!call || !bind_temp(t, call, statements, sink)) return false;
         Node* keys = make(NodeKind::ArrayLit);   // the names taken so far, for a rest element
         Node** key_tail = &keys->list;
-        if (!keys) return false;
+        if (!keys) [[unlikely]] return false;
         for (Node* p = pattern->list; p; p = p->next) {
           if (p->kind == NodeKind::Spread) {
             Node* rest = new_call(new_ident("__rest"), {new_ident(t), keys});
@@ -1977,7 +1977,7 @@ class Parser {
           Node* target = p->a;
           if (p->c) {   // { name = default }
             Node* with_default = make(NodeKind::Assign);
-            if (!with_default) return false;
+            if (!with_default) [[unlikely]] return false;
             with_default->op = Op::Assign;
             with_default->a = p->a;
             with_default->b = p->c;
@@ -1998,7 +1998,7 @@ class Parser {
     Node* fn = make(NodeKind::Function);
     Node* body = make(NodeKind::Block);
     Node* param = make(NodeKind::Ident);
-    if (!fn || !body || !param) return nullptr;
+    if (!fn || !body || !param) [[unlikely]] return nullptr;
     const StringView whole = temp_name("%a");
     param->text = whole;
     Node* source = new_ident(whole);
@@ -2039,7 +2039,7 @@ class Parser {
   }
   Node* new_member(Node* object, StringView name) {
     Node* n = make(NodeKind::Member);
-    if (!n) return nullptr;
+    if (!n) [[unlikely]] return nullptr;
     n->a = object;
     n->text = name;
     return n;
@@ -2085,13 +2085,13 @@ class Parser {
   Node* class_declaration() {
     const uint64_t start = here();
     next();   // `class`
-    if (!is(T::Ident) || reserved(cur_.text)) return null_fail("Unexpected token");
+    if (!is(T::Ident) || reserved(cur_.text)) [[unlikely]] return null_fail("Unexpected token");
     const StringView name = cur_.text;
     Node* value = class_body(name, start);
     if (!value) return nullptr;
     Node* v = make(NodeKind::Var);
     Node* d = make(NodeKind::Declarator);
-    if (!v || !d) return nullptr;
+    if (!v || !d) [[unlikely]] return nullptr;
     v->var_kind = VarKind::Let;
     d->text = name;
     d->a = value;
@@ -2130,10 +2130,10 @@ class Parser {
       if (accept(T::Semi)) continue;
       const uint64_t member_start = here();
       void* mem = arena_.allocate(sizeof(ClassMember));
-      if (!mem) return null_fail("Out of memory");
+      if (!mem) [[unlikely]] return null_fail("Out of memory");
       ClassMember* m = new (mem) ClassMember();
       Node* holder = make(NodeKind::Property);   // (property_name() fills a Property node)
-      if (!holder) return nullptr;
+      if (!holder) [[unlikely]] return nullptr;
       bool word = false;
       bool async_method = false, generator_method = false;
       if (is_word("static")) {
@@ -2145,7 +2145,7 @@ class Parser {
       if (m->is_static && is(T::LBrace)) {   // static { ... }: runs when the class is made, with `this` the class
         class_static_ = true;
         Node* f = make(NodeKind::Function);
-        if (!f) return nullptr;
+        if (!f) [[unlikely]] return nullptr;
         f->flags |= kFlagExpression;
         f->a = function_body(false, false);
         class_static_ = saved_static;
@@ -2174,7 +2174,7 @@ class Parser {
       class_static_ = m->is_static;
       if (is(T::LParen)) {   // a method (or the constructor)
         Node* f = make(NodeKind::Function);
-        if (!f) return nullptr;
+        if (!f) [[unlikely]] return nullptr;
         f->text = m->computed ? StringView() : holder->text;
         if (async_method) f->flags |= kFlagAsync;
         if (generator_method) f->flags |= kFlagGenerator;
@@ -2244,7 +2244,7 @@ class Parser {
     if (class_start <= class_end && class_end <= src_.size()) ctor->source = src_.substr(class_start, class_end - class_start);   // (the class is its constructor: its text is the whole class)
     {   // a class constructor cannot be called without new
       Node* target = make(NodeKind::Ident);
-      if (!target) return nullptr;
+      if (!target) [[unlikely]] return nullptr;
       target->text = "new.target";
       Node* check = new_statement(new_call(new_ident("__class_check"), {target, new_string(cname)}));
       if (!check) return nullptr;
@@ -2257,7 +2257,7 @@ class Parser {
     for (ClassMember* m = first; m; m = m->next) {
       if (m->is_block || !m->is_field || m->is_static) continue;
       Node* self = make(NodeKind::This);
-      if (!self) return nullptr;
+      if (!self) [[unlikely]] return nullptr;
       Node* init = m->value ? m->value : make(NodeKind::Ident);
       if (init && !m->value) init->text = "undefined";
       Node* statement;
@@ -2267,7 +2267,7 @@ class Parser {
       } else {
         Node* target = make(m->computed ? NodeKind::Index : NodeKind::Member);
         Node* assign = make(NodeKind::Assign);
-        if (!target || !assign) return nullptr;
+        if (!target || !assign) [[unlikely]] return nullptr;
         target->a = self;
         if (m->computed) target->b = m->key;
         else target->text = m->key->text;
@@ -2298,7 +2298,7 @@ class Parser {
     // the function that builds the class
     Node* wrapper = make(NodeKind::Function);
     Node* body = make(NodeKind::Block);
-    if (!wrapper || !body) return nullptr;
+    if (!wrapper || !body) [[unlikely]] return nullptr;
     wrapper->flags |= kFlagExpression;
     wrapper->a = body;
     Node** out = &body->list;
@@ -2328,7 +2328,7 @@ class Parser {
         } else {
           Node* member = make(m->computed ? NodeKind::Index : NodeKind::Member);
           Node* assign = make(NodeKind::Assign);
-          if (!member || !assign) return nullptr;
+          if (!member || !assign) [[unlikely]] return nullptr;
           member->a = target;
           if (m->computed) member->b = m->key;
           else member->text = m->key->text;
@@ -2343,11 +2343,11 @@ class Parser {
       if (!add(new_statement(new_call(new_ident("__def"), {target, m->key, m->value, number_node(m->accessor)})))) return nullptr;
     }
     Node* ret = make(NodeKind::Return);
-    if (!ret) return nullptr;
+    if (!ret) [[unlikely]] return nullptr;
     ret->a = new_ident(cname);
     if (!add(ret)) return nullptr;
     Node* call = make(NodeKind::Call);
-    if (!call) return nullptr;
+    if (!call) [[unlikely]] return nullptr;
     call->a = wrapper;
     return call;
   }
@@ -2360,16 +2360,16 @@ class Parser {
 
   // super(...), super.name, super[expr]
   Node* super_expression() {
-    if (class_super_.empty() && object_super_.empty()) return null_fail("'super' keyword unexpected here");
+    if (class_super_.empty() && object_super_.empty()) [[unlikely]] return null_fail("'super' keyword unexpected here");
     next();   // `super`
     Node* self = make(NodeKind::This);
-    if (!self) return nullptr;
-    if (class_super_.empty()) {   // in a method of an object literal: super.name looks in the prototype of the object (the literal is wrapped in a function that names it, see object_literal)
+    if (!self) [[unlikely]] return nullptr;
+    if (class_super_.empty()) [[unlikely]] {   // in a method of an object literal: super.name looks in the prototype of the object (the literal is wrapped in a function that names it, see object_literal)
       object_super_used_ = true;
       Node* base = new_call(new_ident("__proto_of"), {new_ident(object_super_)});
       if (!base) return nullptr;
       if (accept(T::Dot)) {
-        if (!is(T::Ident)) return null_fail("Unexpected token");
+        if (!is(T::Ident)) [[unlikely]] return null_fail("Unexpected token");
         Node* m = new_member(base, cur_.text);
         if (!m) return nullptr;
         m->flags |= kFlagSuper;
@@ -2378,7 +2378,7 @@ class Parser {
       }
       if (accept(T::LBracket)) {
         Node* index = make(NodeKind::Index);
-        if (!index) return nullptr;
+        if (!index) [[unlikely]] return nullptr;
         index->a = base;
         index->b = expression(false);
         if (!index->b || !expect(T::RBracket, "Unexpected token")) return nullptr;
@@ -2389,13 +2389,13 @@ class Parser {
     }
     if (is(T::LParen)) {
       Node* call = make(NodeKind::Call);
-      if (!call) return nullptr;
+      if (!call) [[unlikely]] return nullptr;
       call->a = new_ident("__super_init");
       Node* parent = new_ident(class_super_);
       if (!call->a || !parent) return nullptr;
       parent->next = self;
       call->list = parent;
-      if (!is(T::LParen)) return null_fail("Unexpected token");
+      if (!is(T::LParen)) [[unlikely]] return null_fail("Unexpected token");
       Node* args = make(NodeKind::Call);   // (its argument list is read into a scratch call, then appended after `this`)
       if (!args || !arguments(args)) return nullptr;
       self->next = args->list;
@@ -2404,7 +2404,7 @@ class Parser {
     Node* base = class_static_ ? new_ident(class_super_) : new_member(new_ident(class_super_), "prototype");
     if (!base) return nullptr;
     if (accept(T::Dot)) {
-      if (!is(T::Ident)) return null_fail("Unexpected token");
+      if (!is(T::Ident)) [[unlikely]] return null_fail("Unexpected token");
       Node* m = new_member(base, cur_.text);
       if (!m) return nullptr;
       m->flags |= kFlagSuper;
@@ -2413,7 +2413,7 @@ class Parser {
     }
     if (accept(T::LBracket)) {
       Node* index = make(NodeKind::Index);
-      if (!index) return nullptr;
+      if (!index) [[unlikely]] return nullptr;
       index->a = base;
       index->b = expression(false);
       if (!index->b || !expect(T::RBracket, "Unexpected token")) return nullptr;
@@ -2439,7 +2439,7 @@ class Parser {
       else if (c == '/' && !in_class) break;
       ++at;
     }
-    if (at >= src_.size() || src_[at] != '/') return null_fail("Invalid regular expression: missing /");
+    if (at >= src_.size() || src_[at] != '/') [[unlikely]] return null_fail("Invalid regular expression: missing /");
     const StringView body = src_.substr(prev_end_ + 1, at - prev_end_ - 1);
     uint64_t end = at + 1;
     while (end < src_.size() && is_ident_part(src_[end])) ++end;
@@ -2448,7 +2448,7 @@ class Parser {
     Node* callee = make(NodeKind::Ident);
     Node* pattern = make(NodeKind::String);
     Node* options = make(NodeKind::String);
-    if (!n || !callee || !pattern || !options) return nullptr;
+    if (!n || !callee || !pattern || !options) [[unlikely]] return nullptr;
     callee->text = "RegExp";
     pattern->text = arena_.copy(body);
     options->text = arena_.copy(flags);
@@ -2472,7 +2472,7 @@ class Parser {
     Node* helper = make(NodeKind::Call);
     Node* helper_name = make(NodeKind::Ident);
     Node* call = make(NodeKind::Call);
-    if (!cooked || !raw || !helper || !helper_name || !call) return nullptr;
+    if (!cooked || !raw || !helper || !helper_name || !call) [[unlikely]] return nullptr;
     helper_name->text = "__template";
     Node** cooked_tail = &cooked->list;
     Node* expressions = nullptr;
@@ -2511,10 +2511,10 @@ class Parser {
       next();
       if (is(T::Dot)) {   // new.target
         next();
-        if (!is_word("target")) return null_fail("Unexpected token");
+        if (!is_word("target")) [[unlikely]] return null_fail("Unexpected token");
         next();
         Node* target = make(NodeKind::Ident);
-        if (!target) return nullptr;
+        if (!target) [[unlikely]] return nullptr;
         target->text = "new.target";
         return members(target, true);
       }
@@ -2522,7 +2522,7 @@ class Parser {
     }
     if (is_word("new")) {
       Node* n = make(NodeKind::New);
-      if (!n) return nullptr;
+      if (!n) [[unlikely]] return nullptr;
       next();
       // new X(args): the callee is a member expression without calls.
       Node* callee = is_word("new") ? call_or_member_no_call() : primary();
@@ -2547,14 +2547,14 @@ class Parser {
     Node* r = members_links(e, calls, &optional_seen);
     if (!r || !optional_seen) return r;
     Node* w = make(NodeKind::OptionalChain);
-    if (!w) return nullptr;
+    if (!w) [[unlikely]] return nullptr;
     w->a = r;
     return w;
   }
   Node* members_links(Node* e, bool calls, bool* optional_seen) {
     for (uint32_t chain = 0;; ++chain) {
       if (failed_) return nullptr;
-      if (chain > 2500) return null_fail("Expression too long");
+      if (chain > 2500) [[unlikely]] return null_fail("Expression too long");
       if (is(T::Dot) || is(T::QuestionDot)) {
         const bool optional = is(T::QuestionDot);
         if (optional) *optional_seen = true;
@@ -2562,7 +2562,7 @@ class Parser {
         if (optional && is(T::LParen)) {
           if (!calls) return e;
           Node* c = make(NodeKind::Call);
-          if (!c) return nullptr;
+          if (!c) [[unlikely]] return nullptr;
           c->a = e;
           c->flags |= kFlagOptional;
           if (!arguments(c)) return nullptr;
@@ -2572,7 +2572,7 @@ class Parser {
         if (optional && is(T::LBracket)) {
           next();
           Node* n = make(NodeKind::Index);
-          if (!n) return nullptr;
+          if (!n) [[unlikely]] return nullptr;
           n->a = e;
           n->flags |= kFlagOptional;
           n->b = expression(false);
@@ -2580,9 +2580,9 @@ class Parser {
           e = n;
           continue;
         }
-        if (!is(T::Ident)) return null_fail("Unexpected token");
+        if (!is(T::Ident)) [[unlikely]] return null_fail("Unexpected token");
         Node* n = make(NodeKind::Member);
-        if (!n) return nullptr;
+        if (!n) [[unlikely]] return nullptr;
         n->a = e;
         n->text = cur_.text;
         if (optional) n->flags |= kFlagOptional;
@@ -2590,7 +2590,7 @@ class Parser {
         e = n;
       } else if (is(T::LBracket)) {
         Node* n = make(NodeKind::Index);
-        if (!n) return nullptr;
+        if (!n) [[unlikely]] return nullptr;
         next();
         n->a = e;
         n->b = expression(false);
@@ -2598,7 +2598,7 @@ class Parser {
         e = n;
       } else if (is(T::LParen) && calls) {
         Node* c = make(NodeKind::Call);
-        if (!c) return nullptr;
+        if (!c) [[unlikely]] return nullptr;
         c->a = e;
         if (e->kind == NodeKind::Ident && e->text.equals("eval")) saw_eval_ = true;
         if (!arguments(c)) return nullptr;
@@ -2618,14 +2618,14 @@ class Parser {
       case T::Number: {
         if (cur_.bigint) {   // 10n  is  BigInt("10")
           Node* literal = make(NodeKind::String);
-          if (!literal) return nullptr;
+          if (!literal) [[unlikely]] return nullptr;
           literal->text = cur_.text;
           Node* call = new_call(new_ident("BigInt"), {literal});
           next();
           return call;
         }
         Node* n = make(NodeKind::Number);
-        if (!n) return nullptr;
+        if (!n) [[unlikely]] return nullptr;
         n->number = cur_.number;
         if (cur_.legacy_octal) n->flags |= kFlagLegacyOctal;
         next();
@@ -2633,7 +2633,7 @@ class Parser {
       }
       case T::String: {
         Node* n = make(NodeKind::String);
-        if (!n) return nullptr;
+        if (!n) [[unlikely]] return nullptr;
         n->text = cur_.text;
         if (cur_.legacy_octal) n->flags |= kFlagLegacyOctal;
         next();
@@ -2661,10 +2661,10 @@ class Parser {
     if (w.equals("super")) return super_expression();
     if (w.size() > 1 && w[0] == '#') {   // #name in object: the brand check; a private member is a property called "#name" (see class_define)
       Node* name = make(NodeKind::String);
-      if (!name) return nullptr;
+      if (!name) [[unlikely]] return nullptr;
       name->text = w;
       next();
-      if (!is_word("in")) return null_fail("Unexpected token");
+      if (!is_word("in")) [[unlikely]] return null_fail("Unexpected token");
       return name;
     }
     if (w.equals("async") && async_function_ahead()) {
@@ -2687,10 +2687,10 @@ class Parser {
       next();
       return n;
     }
-    if (w.equals("class")) return null_fail("Classes are not supported");
-    if (reserved(w)) return null_fail("Unexpected token");
+    if (w.equals("class")) [[unlikely]] return null_fail("Classes are not supported");
+    if (reserved(w)) [[unlikely]] return null_fail("Unexpected token");
     Node* n = make(NodeKind::Ident);
-    if (!n) return nullptr;
+    if (!n) [[unlikely]] return nullptr;
     n->text = w;
     next();
     return n;
@@ -2700,12 +2700,12 @@ class Parser {
   Node* import_expression() {
     next();   // `import`
     if (accept(T::Dot)) {
-      if (!is_word("meta")) return null_fail("Unexpected token");
-      if (!module_) return null_fail("Cannot use 'import.meta' outside a module");
+      if (!is_word("meta")) [[unlikely]] return null_fail("Unexpected token");
+      if (!module_) [[unlikely]] return null_fail("Cannot use 'import.meta' outside a module");
       next();
       return new_ident("import.meta");
     }
-    if (!is(T::LParen)) return null_fail("Unexpected token");
+    if (!is(T::LParen)) [[unlikely]] return null_fail("Unexpected token");
     next();
     Node* specifier = assignment(false);
     if (!specifier) return nullptr;
@@ -2723,7 +2723,7 @@ class Parser {
 
   Node* array_literal() {
     Node* n = make(NodeKind::ArrayLit);
-    if (!n) return nullptr;
+    if (!n) [[unlikely]] return nullptr;
     next();
     Node** tail = &n->list;
     while (!is(T::RBracket) && !is(T::Eof)) {
@@ -2806,7 +2806,7 @@ class Parser {
 
   Node* object_literal_body() {
     Node* n = make(NodeKind::ObjectLit);
-    if (!n) return nullptr;
+    if (!n) [[unlikely]] return nullptr;
     next();
     Node** tail = &n->list;
     while (!is(T::RBrace) && !is(T::Eof)) {
@@ -2836,7 +2836,7 @@ class Parser {
         }
         if (accessor) {
           Node* f = make(NodeKind::Function);
-          if (!f) return nullptr;
+          if (!f) [[unlikely]] return nullptr;
           f->text = p->text;
           if (!parameters(f)) return nullptr;
           f->a = function_body(false);
@@ -2849,7 +2849,7 @@ class Parser {
           if (!p->a) return nullptr;
         } else if (is(T::LParen)) {   // a method: name() { ... }
           Node* f = make(NodeKind::Function);
-          if (!f) return nullptr;
+          if (!f) [[unlikely]] return nullptr;
           f->text = p->text;
           if (method_async) f->flags |= kFlagAsync;
           if (generator) f->flags |= kFlagGenerator;
@@ -2862,7 +2862,7 @@ class Parser {
         } else if (word && !(p->flags & kFlagComputed) && !reserved(p->text)) {   // shorthand: { name }
           p->flags |= kFlagShorthand;
           Node* id = make(NodeKind::Ident);
-          if (!id) return nullptr;
+          if (!id) [[unlikely]] return nullptr;
           id->text = p->text;
           p->a = id;
           if (accept(T::Assign)) {   // { name = default }: only meaningful in a destructuring pattern
@@ -2883,7 +2883,7 @@ class Parser {
   // `...${expr}...`: pos_ is after the backtick. The result's list alternates a String node and an expression, starting and ending with a String.
   Node* template_literal(Node** raw_chunks = nullptr) {
     Node* n = make(NodeKind::Template);
-    if (!n) return nullptr;
+    if (!n) [[unlikely]] return nullptr;
     Node** tail = &n->list;
     Node** raw_tail = raw_chunks;
     for (;;) {
@@ -2892,7 +2892,7 @@ class Parser {
       bool invalid_escape = false;
       const uint64_t chunk_start = pos_;
       for (;;) {
-        if (at_end()) return null_fail("Unterminated template literal");
+        if (at_end()) [[unlikely]] return null_fail("Unterminated template literal");
         const char c = peek();
         if (c == '`') {
           ++pos_;
@@ -2919,14 +2919,14 @@ class Parser {
         }
       }
       Node* chunk = make(invalid_escape ? NodeKind::Ident : NodeKind::String);
-      if (!chunk) return nullptr;
+      if (!chunk) [[unlikely]] return nullptr;
       if (invalid_escape) chunk->text = "undefined";
       else chunk->text = arena_.copy(scratch_.view());
       *tail = chunk;
       tail = &chunk->next;
       if (raw_tail) {   // the text as it was written (line ends as \n)
         Node* raw_chunk = make(NodeKind::String);
-        if (!raw_chunk) return nullptr;
+        if (!raw_chunk) [[unlikely]] return nullptr;
         String raw_text(arena_.allocator());
         const uint64_t chunk_end = pos_ - (expression_follows ? 2 : 1);
         for (uint64_t i = chunk_start; i < chunk_end; ++i)
@@ -2939,7 +2939,7 @@ class Parser {
       next();   // the first token of the expression
       Node* e = expression(false);
       if (!e) return nullptr;
-      if (!is(T::RBrace)) return null_fail("Unexpected token in template literal");
+      if (!is(T::RBrace)) [[unlikely]] return null_fail("Unexpected token in template literal");
       // (the lexer is just after the "}": the string goes on from here)
       *tail = e;
       tail = &e->next;

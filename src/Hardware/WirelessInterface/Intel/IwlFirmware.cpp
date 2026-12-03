@@ -36,13 +36,13 @@ uint32_t le32(ConstByteView d, uint64_t at) {
 }  // namespace
 
 bool IwlFirmware::add_section(List<IwlSection>& list, ConstByteView tlv, bool secure, const char** error) {
-  if (tlv.size() < 4) { *error = "a section TLV is shorter than its offset"; return false; }
-  if (list.count() >= kMaxSections) { *error = "too many sections"; return false; }
+  if (tlv.size() < 4) [[unlikely]] { *error = "a section TLV is shorter than its offset"; return false; }
+  if (list.count() >= kMaxSections) [[unlikely]] { *error = "too many sections"; return false; }
   IwlSection s;
   s.device_offset = le32(tlv, 0);
   s.data = tlv.subview(4, tlv.size() - 4);
   s.secure = secure;
-  if (!list.push_back(s)) { *error = "out of memory"; return false; }
+  if (!list.push_back(s)) [[unlikely]] { *error = "out of memory"; return false; }
   return true;
 }
 
@@ -58,7 +58,7 @@ bool IwlFirmware::parse(ConstByteView d, const char** error) {
   scan_channels_ = 40;                                              // IWL_DEFAULT_SCAN_CHANNELS
   cpu_count_ = 1;
   image_loader_ = command_versions_ = ConstByteView();
-  if (d.size() < kHeaderBytes) { *error = "the file is shorter than its header"; return false; }
+  if (d.size() < kHeaderBytes) [[unlikely]] { *error = "the file is shorter than its header"; return false; }
   if (le32(d, 0) != 0 || le32(d, 4) != kMagic) { *error = "not a TLV firmware file"; return false; }
   for (uint32_t i = 0; i < 64; ++i) human_readable_[i] = d[8 + i] >= 32 && d[8 + i] < 127 ? static_cast<char>(d[8 + i]) : (d[8 + i] == 0 ? 0 : '?');
   human_readable_[64] = 0;
@@ -70,9 +70,9 @@ bool IwlFirmware::parse(ConstByteView d, const char** error) {
     const uint32_t type = le32(d, at), length = le32(d, at + 4);
     at += 8;
     const uint64_t remaining = d.size() - at;
-    if (length > remaining) { *error = "a TLV runs past the end of the file"; return false; }
+    if (length > remaining) [[unlikely]] { *error = "a TLV runs past the end of the file"; return false; }
     const uint64_t aligned = (static_cast<uint64_t>(length) + 3) & ~3ull;
-    if (aligned > remaining) { *error = "a TLV's padding runs past the end of the file"; return false; }
+    if (aligned > remaining) [[unlikely]] { *error = "a TLV's padding runs past the end of the file"; return false; }
     const ConstByteView body = d.subview(at, length);
     at += aligned;
     switch (type) {

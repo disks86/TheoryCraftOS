@@ -140,13 +140,13 @@ bool Device::setup_stage(shader::Module& m, List<uint32_t>* region, List<uint32_
   for (uint64_t gi = 0; gi < m.globals.count(); ++gi) {
     shader::Global& g = *m.globals[gi];
     if (!g.shared || g.binding < 0 || g.kind != GlobalKind::Buffer) continue;
-    if (g.group < 0 || g.group >= 8 || bind_groups_[g.group] == 0) return fail("a bind group is missing");
+    if (g.group < 0 || g.group >= 8 || bind_groups_[g.group] == 0) [[unlikely]] return fail("a bind group is missing");
     const BindGroup& bg = *groups_[bind_groups_[g.group] - 1];
     const BgEntry* e = nullptr;
     for (const BgEntry& x : bg.entries.view()) if (x.binding == static_cast<uint32_t>(g.binding)) e = &x;
-    if (!e || e->kind != 0) return fail("a binding is missing from the bind group");
+    if (!e || e->kind != 0) [[unlikely]] return fail("a binding is missing from the bind group");
     const Buffer* b = buf(e->id);
-    if (!b || b->destroyed) return fail("a bound buffer is destroyed");
+    if (!b || b->destroyed) [[unlikely]] return fail("a bound buffer is destroyed");
     uint64_t avail = b->data.size() > e->offset ? b->data.size() - e->offset : 0;
     if (e->size && e->size < avail) avail = e->size;
     uint32_t al, sz;
@@ -166,7 +166,7 @@ bool Device::setup_stage(shader::Module& m, List<uint32_t>* region, List<uint32_
     }
   }
   region->clear();
-  if (!region->reserve(m.shared_slots + 1)) return fail("out of memory");
+  if (!region->reserve(m.shared_slots + 1)) [[unlikely]] return fail("out of memory");
   for (uint32_t i = 0; i < m.shared_slots + 1; ++i) region->push_back(0);
   uint32_t* base = region->view().data();
   for (uint64_t gi = 0; gi < m.globals.count(); ++gi) {
@@ -176,7 +176,7 @@ bool Device::setup_stage(shader::Module& m, List<uint32_t>* region, List<uint32_
     const BindGroupLayout& layout = *bgls_[bg.layout - 1];
     const BgEntry* e = nullptr;
     for (const BgEntry& x : bg.entries.view()) if (x.binding == static_cast<uint32_t>(g.binding)) e = &x;
-    if (!e) return fail("a binding is missing from the bind group");
+    if (!e) [[unlikely]] return fail("a binding is missing from the bind group");
     if (g.kind == GlobalKind::Buffer) {
       uint64_t offset = e->offset;
       // dynamic offsets follow the layout's order
@@ -187,7 +187,7 @@ bool Device::setup_stage(shader::Module& m, List<uint32_t>* region, List<uint32_
       }
       const Buffer* b = buf(e->id);
       ConstByteView bytes = b->data.view();
-      if (offset > bytes.size()) return fail("buffer binding out of range");
+      if (offset > bytes.size()) [[unlikely]] return fail("buffer binding out of range");
       bytes = bytes.subview(offset);
       if (e->size && e->size < bytes.size()) bytes = bytes.subview(0, e->size);
       shader::load_layout(m, g.type, layout_for(g), bytes, 0, base + g.slot);
@@ -196,7 +196,7 @@ bool Device::setup_stage(shader::Module& m, List<uint32_t>* region, List<uint32_
       base[g.slot] = register_bound(nullptr, s);
     } else if (g.type.base == Base::Texture) {
       const TextureView* v = view(e->id);
-      if (!v) return fail("a bound texture view is missing");
+      if (!v) [[unlikely]] return fail("a bound texture view is missing");
       base[g.slot] = register_bound(v, nullptr);
     }
   }
@@ -230,8 +230,8 @@ bool Device::write_back(shader::Module& m, List<uint32_t>& region) {
 }
 
 bool Device::set_bind_group(uint32_t index, uint32_t group, ArrayView<const uint32_t> offsets) {
-  if (index >= 8) return fail("bind group index out of range");
-  if (group > groups_.count()) return fail("bad bind group");
+  if (index >= 8) [[unlikely]] return fail("bind group index out of range");
+  if (group > groups_.count()) [[unlikely]] return fail("bad bind group");
   bind_groups_[index] = group;
   dyn_start_[index] = static_cast<uint32_t>(dyn_all_.count());
   dyn_count_[index] = static_cast<uint32_t>(offsets.size());
@@ -242,7 +242,7 @@ bool Device::set_bind_group(uint32_t index, uint32_t group, ArrayView<const uint
 // --- Compute ---------------------------------------------------------------------------------------------------------------------------------------------
 
 bool Device::begin_compute_pass() {
-  if (pass_) return fail("a pass is already open");
+  if (pass_) [[unlikely]] return fail("a pass is already open");
   pass_ = 2;
   cur_pipeline_ = 0;
   for (auto& g : bind_groups_) g = 0;
@@ -279,7 +279,7 @@ struct IoSource {
 bool build_args(const shader::Module& m, const shader::Function& fn, IoSource& io, EntryArgs* out) {
   uint32_t total = 0;
   for (uint64_t i = 0; i < fn.params.count(); ++i) total += m.slots_of(fn.params[i].type);
-  if (!out->lanes.reserve(total + 1)) return false;
+  if (!out->lanes.reserve(total + 1)) [[unlikely]] return false;
   for (uint32_t i = 0; i < total + 1; ++i) out->lanes.push_back(0);
   uint32_t off = 0;
   List<uint32_t> offsets(out->lanes.count() ? m.allocator : m.allocator);
@@ -325,23 +325,23 @@ struct ComputeIo final : IoSource {
 
 bool Device::dispatch(uint32_t x, uint32_t y, uint32_t z) {
   using shader::Machine;
-  if (pass_ != 2) return fail("dispatch outside a compute pass");
-  if (!cur_pipeline_ || cur_pipeline_ > cps_.count()) return fail("no compute pipeline set");
+  if (pass_ != 2) [[unlikely]] return fail("dispatch outside a compute pass");
+  if (!cur_pipeline_ || cur_pipeline_ > cps_.count()) [[unlikely]] return fail("no compute pipeline set");
   ComputePipeline& cp = *cps_[cur_pipeline_ - 1];
   shader::Module& m = *cp.module;
   const shader::Function& fn = *m.functions[static_cast<uint64_t>(cp.fn)];
   if (x == 0 || y == 0 || z == 0) return true;
   const uint32_t wx = fn.wg_x, wy = fn.wg_y, wz = fn.wg_z;
   const uint64_t invocations = uint64_t{wx} * wy * wz;
-  if (invocations == 0 || invocations > 256) return fail("workgroup too large");
+  if (invocations == 0 || invocations > 256) [[unlikely]] return fail("workgroup too large");
   bound_.clear();
   List<uint32_t> region(a_);
-  if (!setup_stage(m, &region, nullptr)) return false;
+  if (!setup_stage(m, &region, nullptr)) [[unlikely]] return false;
   // workgroup variables are zeroed for every workgroup
   List<UniquePointer<Machine>> machines(a_);
   for (uint64_t i = 0; i < invocations; ++i) {
     UniquePointer<Machine> mc = UniquePointer<Machine>::make(a_, m, a_, 4096);
-    if (!mc || !mc->valid()) return fail("out of memory");
+    if (!mc || !mc->valid()) [[unlikely]] return fail("out of memory");
     mc->set_shared(region.view().data());
     mc->set_texture_host(this);
     machines.push_back(static_cast<UniquePointer<Machine>&&>(mc));
@@ -350,7 +350,7 @@ bool Device::dispatch(uint32_t x, uint32_t y, uint32_t z) {
   List<uint8_t> state(a_);
   bool ok = true;
   const uint64_t groups_total = uint64_t{x} * y * z;
-  if (groups_total > (1u << 20)) return fail("too many workgroups");
+  if (groups_total > (1u << 20)) [[unlikely]] return fail("too many workgroups");
   for (uint32_t gz = 0; gz < z && ok; ++gz)
     for (uint32_t gy = 0; gy < y && ok; ++gy)
       for (uint32_t gx = 0; gx < x && ok; ++gx) {
@@ -371,9 +371,9 @@ bool Device::dispatch(uint32_t x, uint32_t y, uint32_t z) {
           io.global[0] = gx * wx + lx; io.global[1] = gy * wy + ly; io.global[2] = gz * wz + lz;
           io.index = static_cast<uint32_t>(i);
           UniquePointer<EntryArgs> ea = UniquePointer<EntryArgs>::make(a_, a_);
-          if (!ea || !build_args(m, fn, io, ea.get())) return fail("out of memory");
+          if (!ea || !build_args(m, fn, io, ea.get())) [[unlikely]] return fail("out of memory");
           Machine& mc = *machines[i];
-          if (!mc.reset_privates()) return fail(mc.failure() ? mc.failure() : "shader initialisation failed");
+          if (!mc.reset_privates()) [[unlikely]] return fail(mc.failure() ? mc.failure() : "shader initialisation failed");
           const Machine::Status st = mc.start(cp.fn, ArrayView<const uint32_t* const>(ea->ptrs.view().data(), ea->ptrs.count()));
           state.push_back(static_cast<uint8_t>(st));
           if (st == Machine::Status::Failed) { ok = false; fail(mc.failure() ? mc.failure() : "shader failed"); break; }
@@ -426,10 +426,10 @@ void decode_vertex_attribute(uint8_t fmt, const uint8_t* p, uint32_t lanes[4], b
 uint32_t vertex_attribute_bytes(uint8_t fmt) { return vertex_size(fmt); }
 
 bool Device::begin_render_pass(const RenderPassDesc& d) {
-  if (pass_) return fail("a pass is already open");
+  if (pass_) [[unlikely]] return fail("a pass is already open");
   UniquePointer<Target> unused;
   pass_storage_ = UniquePointer<RenderPassDesc>::make(a_, a_);
-  if (!pass_storage_) return fail("out of memory");
+  if (!pass_storage_) [[unlikely]] return fail("out of memory");
   for (const ColorAttachment& c : d.colors.view()) pass_storage_->colors.push_back(c);
   pass_storage_->depth_view = d.depth_view; pass_storage_->depth_load = d.depth_load; pass_storage_->depth_store = d.depth_store; pass_storage_->depth_read_only = d.depth_read_only;
   pass_storage_->depth_clear = d.depth_clear; pass_storage_->stencil_load = d.stencil_load; pass_storage_->stencil_store = d.stencil_store;
@@ -451,7 +451,7 @@ bool Device::begin_render_pass(const RenderPassDesc& d) {
     Image* im;
     uint32_t layer;
     const FormatDesc* fd;
-    if (!v || !view_image_for_pass(*this, v, &im, &layer, &fd)) return fail("a colour attachment is gone");
+    if (!v || !view_image_for_pass(*this, v, &im, &layer, &fd)) [[unlikely]] return fail("a colour attachment is gone");
     if (c.load) continue;
     const webgl::FormatInfo* fi = im->info;
     for (uint32_t y = 0; y < im->h; ++y)
@@ -534,7 +534,7 @@ void Device::set_scissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
   have_scissor_ = true;
 }
 bool Device::set_vertex_buffer(uint32_t slot, uint32_t buffer, uint64_t offset, uint64_t size) {
-  if (slot >= 16) return fail("vertex buffer slot out of range");
+  if (slot >= 16) [[unlikely]] return fail("vertex buffer slot out of range");
   vbuf_[slot].buffer = buffer; vbuf_[slot].offset = offset; vbuf_[slot].size = size;
   return true;
 }
@@ -553,7 +553,7 @@ bool Device::end_occlusion() {
   return true;
 }
 bool Device::write_timestamp(uint32_t set, uint32_t index) {
-  if (!set || set > query_sets_.count() || index >= query_sets_[set - 1]->results.count()) return fail("bad query");
+  if (!set || set > query_sets_.count() || index >= query_sets_[set - 1]->results.count()) [[unlikely]] return fail("bad query");
   clock_ += 1000;
   query_sets_[set - 1]->results[index] = clock_;
   return true;
@@ -615,8 +615,8 @@ struct RenderSink final : gpu::IFragmentSink {
     io.f = &f; io.var = tmp; io.px = px; io.py = py; io.ss = static_cast<float>(t.ss);
     args.lanes.clear();
     args.ptrs.clear();
-    if (!build_args(mod, fn, io, &args)) return shader::Machine::Status::Failed;
-    if (!fm.reset_privates()) return shader::Machine::Status::Failed;
+    if (!build_args(mod, fn, io, &args)) [[unlikely]] return shader::Machine::Status::Failed;
+    if (!fm.reset_privates()) [[unlikely]] return shader::Machine::Status::Failed;
     return fm.start(rp.fs_fn, ArrayView<const uint32_t* const>(args.ptrs.view().data(), args.ptrs.count()));
   }
 
@@ -762,8 +762,8 @@ struct VertexIo final : IoSource {
 
 bool Device::draw_primitives(uint32_t count, uint32_t first, int32_t base_vertex, uint32_t instances, uint32_t first_instance, bool indexed, uint32_t) {
   using shader::Machine;
-  if (pass_ != 1 || !pass_storage_) return fail("draw outside a render pass");
-  if (!cur_pipeline_ || cur_pipeline_ > rps_.count()) return fail("no render pipeline set");
+  if (pass_ != 1 || !pass_storage_) [[unlikely]] return fail("draw outside a render pass");
+  if (!cur_pipeline_ || cur_pipeline_ > rps_.count()) [[unlikely]] return fail("no render pipeline set");
   RenderPipeline& rp = *rps_[cur_pipeline_ - 1];
   if (hw_pass_) {
     if (hw_draw(rp, count, first, base_vertex, instances, first_instance, indexed)) return true;
@@ -777,7 +777,7 @@ bool Device::draw_primitives(uint32_t count, uint32_t first, int32_t base_vertex
     const TextureView* v = view(pd.colors[i].view);
     if (!v) continue;
     Image* im;
-    if (!view_image_for_pass(*this, v, &im, &tg.layer[i], &tg.cfmt[i])) return fail("an attachment is gone");
+    if (!view_image_for_pass(*this, v, &im, &tg.layer[i], &tg.cfmt[i])) [[unlikely]] return fail("an attachment is gone");
     tg.color[i] = im;
     tg.count = i + 1;
     tg.w = im->w; tg.h = im->h; tg.ss = im->ss;
@@ -786,22 +786,22 @@ bool Device::draw_primitives(uint32_t count, uint32_t first, int32_t base_vertex
     const TextureView* v = view(pd.depth_view);
     if (v && view_image_for_pass(*this, v, &tg.ds, &tg.ds_layer, &tg.dfmt)) { if (!tg.w) { tg.w = tg.ds->w; tg.h = tg.ds->h; tg.ss = tg.ds->ss; } }
   }
-  if (!tg.w) return fail("a render pass needs an attachment");
+  if (!tg.w) [[unlikely]] return fail("a render pass needs an attachment");
   // pipeline state against the pass
   RenderSink* sinkp = nullptr;
   (void)sinkp;
   bound_.clear();
   List<uint32_t> vregion(a_), fregion(a_);
-  if (!setup_stage(*rp.vs, &vregion, nullptr)) return false;
-  if (rp.fs && !setup_stage(*rp.fs, &fregion, nullptr)) return false;
+  if (!setup_stage(*rp.vs, &vregion, nullptr)) [[unlikely]] return false;
+  if (rp.fs && !setup_stage(*rp.fs, &fregion, nullptr)) [[unlikely]] return false;
   Machine vm(*rp.vs, a_);
-  if (!vm.valid()) return fail("out of memory");
+  if (!vm.valid()) [[unlikely]] return fail("out of memory");
   vm.set_shared(vregion.view().data());
   vm.set_texture_host(this);
   UniquePointer<Machine> fm;
   if (rp.fs) {
     fm = UniquePointer<Machine>::make(a_, *rp.fs, a_);
-    if (!fm || !fm->valid()) return fail("out of memory");
+    if (!fm || !fm->valid()) [[unlikely]] return fail("out of memory");
     fm->set_shared(fregion.view().data());
     fm->set_texture_host(this);
   }
@@ -862,10 +862,10 @@ bool Device::draw_primitives(uint32_t count, uint32_t first, int32_t base_vertex
   uint32_t index_size = ibuf_format_ == 0 ? 2 : 4;
   if (indexed) {
     const Buffer* ib = buf(ibuf_.buffer);
-    if (!ib || ib->destroyed) return fail("no index buffer is set");
-    if (ibuf_.offset > ib->data.size()) return fail("index buffer range");
+    if (!ib || ib->destroyed) [[unlikely]] return fail("no index buffer is set");
+    if (ibuf_.offset > ib->data.size()) [[unlikely]] return fail("index buffer range");
     idx = ib->data.view().data() + ibuf_.offset;
-    if ((first + count) * uint64_t{index_size} > ib->data.size() - ibuf_.offset) return fail("indices out of the buffer");
+    if ((first + count) * uint64_t{index_size} > ib->data.size() - ibuf_.offset) [[unlikely]] return fail("indices out of the buffer");
   }
   const uint32_t restart = ibuf_format_ == 0 ? 0xFFFF : 0xFFFFFFFFu;
   const bool strip = rp.topology == 2 || rp.topology == 4;
@@ -967,9 +967,9 @@ bool Device::draw_primitives(uint32_t count, uint32_t first, int32_t base_vertex
         break;
       }
     }
-    if (!ok) return fail(vm.failure() ? vm.failure() : "vertex shader failed");
+    if (!ok) [[unlikely]] return fail(vm.failure() ? vm.failure() : "vertex shader failed");
   }
-  if (rp.fs && !write_back(*rp.fs, fregion)) return false;
+  if (rp.fs && !write_back(*rp.fs, fregion)) [[unlikely]] return false;
   return write_back(*rp.vs, vregion);
 }
 

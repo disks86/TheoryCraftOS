@@ -834,7 +834,7 @@ int Preprocessor::lex_define() {
   }
   const uint64_t newline = newline_length(pos_);
   if (newline) return lex_common_newline(newline);
-  if (c == '/' && pos_ + 1 >= text_.size()) {
+  if (c == '/' && pos_ + 1 >= text_.size()) [[unlikely]] {
     // No rule wants a final slash but the one that should never be reached.
     matched(1);
     error(location_, "Internal compiler error: Unexpected character: ", "/");
@@ -1530,14 +1530,14 @@ bool Preprocessor::parse_expression(ExpressionValue* out) {
   for (;;) {
     // An operand, after any number of prefixes.
     for (;;) {
-      if (expression_operators_.count() + expression_values_.count() >= kMaxExpressionDepth) {
+      if (expression_operators_.count() + expression_values_.count() >= kMaxExpressionDepth) [[unlikely]] {
         error(location_, "memory exhausted");
         aborted_ = true;
         return false;
       }
       const int token = peek();
       if (token == '!' || token == '~' || token == '-' || token == '+') {
-        if (!expression_operators_.push_back(static_cast<int16_t>(-token))) { fail_limit(); return false; }
+        if (!expression_operators_.push_back(static_cast<int16_t>(-token))) [[unlikely]] { fail_limit(); return false; }
         advance();
       } else if (token == '(') {
         if (!expression_operators_.push_back(static_cast<int16_t>('('))) { fail_limit(); return false; }
@@ -1559,7 +1559,7 @@ bool Preprocessor::parse_expression(ExpressionValue* out) {
       return false;
     }
     advance();
-    if (!expression_values_.push_back(operand)) { fail_limit(); return false; }
+    if (!expression_values_.push_back(operand)) [[unlikely]] { fail_limit(); return false; }
     // Operators and closing parentheses, until one is followed by an operand again.
     for (;;) {
       const int next = peek();
@@ -1571,7 +1571,7 @@ bool Preprocessor::parse_expression(ExpressionValue* out) {
           if (top == '(' || (top > 0 && binary_precedence(top) < precedence)) break;
           reduce_top_operator();
         }
-        if (!expression_operators_.push_back(static_cast<int16_t>(next))) { fail_limit(); return false; }
+        if (!expression_operators_.push_back(static_cast<int16_t>(next))) [[unlikely]] { fail_limit(); return false; }
         advance();
         break;
       }
@@ -1866,18 +1866,18 @@ int Preprocessor::evaluate_defined(uint32_t node, uint32_t* last) {
   };
   node = next_of(node);
   while (node && type_of_node(node) == kSpace) node = next_of(node);
-  if (!node) return fail();
+  if (!node) [[unlikely]] return fail();
   uint32_t argument;
   if (type_of_node(node) == kIdentifier || type_of_node(node) == kOther) {
     argument = node;
   } else if (type_of_node(node) == '(') {
     node = next_of(node);
     while (node && type_of_node(node) == kSpace) node = next_of(node);
-    if (!node || (type_of_node(node) != kIdentifier && type_of_node(node) != kOther)) return fail();
+    if (!node || (type_of_node(node) != kIdentifier && type_of_node(node) != kOther)) [[unlikely]] return fail();
     argument = node;
     node = next_of(node);
     while (node && type_of_node(node) == kSpace) node = next_of(node);
-    if (!node || type_of_node(node) != ')') return fail();
+    if (!node || type_of_node(node) != ')') [[unlikely]] return fail();
   } else {
     return fail();
   }
@@ -2319,9 +2319,9 @@ bool remove_line_continuations(StringView source, String* buffer, StringView* ou
       if (lf != npos && lf < search) lf = source.find('\n', search);
       const uint64_t newline = cr < lf ? cr : lf;
       if (newline != npos && (backslash == npos || newline < backslash)) {
-        if (!copy(shader, newline + 1)) return false;
+        if (!copy(shader, newline + 1)) [[unlikely]] return false;
         for (; collapsed; --collapsed)
-          if (!buffer->append(separator)) return false;
+          if (!buffer->append(separator)) [[unlikely]] return false;
         shader = skip_newline(source, newline);
         search = shader;
       }
@@ -2331,13 +2331,13 @@ bool remove_line_continuations(StringView source, String* buffer, StringView* ou
     const char next = search < source.size() ? source[search] : '\0';
     if (next == '\r' || next == '\n') {
       ++collapsed;
-      if (!copy(shader, backslash)) return false;
+      if (!copy(shader, backslash)) [[unlikely]] return false;
       shader = skip_newline(source, backslash + 1);
       search = shader;
     }
     backslash = source.find('\\', search);
   }
-  if (!copy(shader, source.size())) return false;
+  if (!copy(shader, source.size())) [[unlikely]] return false;
   *out = buffer->view();
   return true;
 }
@@ -2346,7 +2346,7 @@ bool Preprocessor::run(StringView source) {
   const uint64_t nul = source.find('\0');
   if (nul != StringView::npos) source = source.first(nul);
   work_limit_ = kBaseWork + source.size() * kWorkPerByte;
-  if (!nodes_.init() || !tokens_.init() || !macros_.init() || !active_.init() || !arguments_.init() || !buckets_.reserve(kMacroBuckets)) return false;
+  if (!nodes_.init() || !tokens_.init() || !macros_.init() || !active_.init() || !arguments_.init() || !buckets_.reserve(kMacroBuckets)) [[unlikely]] return false;
   for (uint32_t i = 0; i < kMacroBuckets; ++i) (void)buckets_.push_back(0);
   if (options_.disable_line_continuation) text_ = source;
   else if (!remove_line_continuations(source, &continued_, &text_)) return false;

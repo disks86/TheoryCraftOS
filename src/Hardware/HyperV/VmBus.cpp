@@ -179,7 +179,7 @@ VmBusChannel* VmBus::open(uint32_t offer_index) {
 
   const uint32_t ring_pages = VmBusChannel::kRingPages, pages = 2 * ring_pages;
   uint8_t* memory = static_cast<uint8_t*>(allocator_.allocate_dma(pages * kPage, kPage));
-  if (!memory) return nullptr;
+  if (!memory) [[unlikely]] return nullptr;
   __builtin_memset(memory, 0, pages * kPage);
 
   // The ring memory is shared with the host as a GPADL (a list of guest pages).

@@ -83,7 +83,7 @@ bool Sdp::add_session(StringView line) { return add_line(session, line, allocato
 SdpMedia* Sdp::add_media(StringView kind, uint16_t port, StringView protocol) {
   if (media.count() >= kSdpMaxMedia) return nullptr;
   UniquePointer<SdpMedia> m = UniquePointer<SdpMedia>::make(allocator_, allocator_);
-  if (!m || !m->kind.assign(kind) || !m->protocol.assign(protocol)) return nullptr;
+  if (!m || !m->kind.assign(kind) || !m->protocol.assign(protocol)) [[unlikely]] return nullptr;
   m->port = port;
   SdpMedia* raw = m.get();
   return media.push_back(util::move(m)) ? raw : nullptr;
@@ -112,7 +112,7 @@ bool Sdp::parse(StringView text) {
       while (fields.next_token(' ', &format)) {
         if (format.empty()) continue;
         String f(allocator_);
-        if (!f.assign(format) || !current->formats.push_back(util::move(f))) return false;
+        if (!f.assign(format) || !current->formats.push_back(util::move(f))) [[unlikely]] return false;
       }
       continue;
     }
@@ -123,18 +123,18 @@ bool Sdp::parse(StringView text) {
 
 bool Sdp::write(String* out) const {
   out->clear();
-  if (!out->append("v=0\r\n")) return false;
+  if (!out->append("v=0\r\n")) [[unlikely]] return false;
   for (const String& line : session) {
     if (line.view().starts_with("v=")) continue;
-    if (!out->append(line.view()) || !out->append("\r\n")) return false;
+    if (!out->append(line.view()) || !out->append("\r\n")) [[unlikely]] return false;
   }
   for (const UniquePointer<SdpMedia>& m : media) {
-    if (!out->append("m=") || !out->append(m->kind.view()) || !out->append(" ") || !out->append_uint(m->port) || !out->append(" ") || !out->append(m->protocol.view())) return false;
+    if (!out->append("m=") || !out->append(m->kind.view()) || !out->append(" ") || !out->append_uint(m->port) || !out->append(" ") || !out->append(m->protocol.view())) [[unlikely]] return false;
     for (const String& f : m->formats)
-      if (!out->append(" ") || !out->append(f.view())) return false;
-    if (!out->append("\r\n")) return false;
+      if (!out->append(" ") || !out->append(f.view())) [[unlikely]] return false;
+    if (!out->append("\r\n")) [[unlikely]] return false;
     for (const String& line : m->lines)
-      if (!out->append(line.view()) || !out->append("\r\n")) return false;
+      if (!out->append(line.view()) || !out->append("\r\n")) [[unlikely]] return false;
   }
   return out->size() <= kSdpMaxBytes;
 }
@@ -157,7 +157,7 @@ bool parse_candidate(StringView text, IceCandidateInfo* out) {
   out->port = static_cast<uint16_t>(n);
   out->related_port = 0;
   out->related_address.clear();
-  if (!out->foundation.assign(foundation) || !out->protocol.assign(protocol) || !out->address.assign(address) || !out->type.assign(type)) return false;
+  if (!out->foundation.assign(foundation) || !out->protocol.assign(protocol) || !out->address.assign(address) || !out->type.assign(type)) [[unlikely]] return false;
   while (text.next_token(' ', &word)) {   // raddr / rport / tcptype / generation ... : name value pairs
     if (!text.next_token(' ', &value)) break;
     if (word.equals("raddr")) out->related_address.assign(value);

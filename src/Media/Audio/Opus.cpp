@@ -342,7 +342,7 @@ int Decoder::decode_frame(ConstByteView data, int len, float* pcm, int frame_siz
 int Decoder::decode(ConstByteView packet, ArrayView<int16_t> out) {
   OpusPacketInfo info;
   if (packet.empty()) return -1;
-  if (!parse_opus_packet(packet, &info)) return -1;
+  if (!parse_opus_packet(packet, &info)) [[unlikely]] return -1;
   const int count = static_cast<int>(info.frame_count);
   const int capacity = static_cast<int>(out.size() / static_cast<uint64_t>(channels_));
   if (count * static_cast<int>(info.samples_per_frame) > capacity || count * static_cast<int>(info.samples_per_frame) > 5760) return -1;

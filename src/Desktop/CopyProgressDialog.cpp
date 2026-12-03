@@ -96,7 +96,7 @@ bool CopyProgressDialog::split_lines(StringView text, List<String>* out) {
     text = end == StringView::npos ? StringView() : text.without_prefix(end + 1);
     if (line.empty()) continue;
     String one(allocator());
-    if (!one.assign(line) || !out->push_back(util::move(one))) return false;
+    if (!one.assign(line) || !out->push_back(util::move(one))) [[unlikely]] return false;
   }
   return true;
 }

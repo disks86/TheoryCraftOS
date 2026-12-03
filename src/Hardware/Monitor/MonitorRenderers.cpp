@@ -67,7 +67,7 @@ bool MonitorRenderers::update(const MonitorLayout& layout, const ScanoutPlacemen
     if (!place || place->width == 0 || place->height == 0 || n >= graphics::MultiScaleRenderer2D::kMaxViews) return false;
     if (place->x > gpu_.width() || place->width > gpu_.width() - place->x || place->y > gpu_.height() || place->height > gpu_.height() - place->y) return false;
     UniquePointer<Output> out = UniquePointer<Output>::make(allocator_, allocator_);
-    if (!out) return false;
+    if (!out) [[unlikely]] return false;
     out->x = place->x;
     out->y = place->y;
     out->w = place->width;
@@ -78,7 +78,7 @@ bool MonitorRenderers::update(const MonitorLayout& layout, const ScanoutPlacemen
       if (!out->gpu || !out->gpu->valid()) return false;
       target = out->gpu.get();
     } else {      // on the CPU, presented into its place on the display
-      if (!out->pixels.reserve(uint64_t{place->width} * place->height)) return false;
+      if (!out->pixels.reserve(uint64_t{place->width} * place->height)) [[unlikely]] return false;
       for (uint64_t p = 0; p < uint64_t{place->width} * place->height; ++p) out->pixels.push_back(0xFF000000u);
       out->placed = UniquePointer<Placed>::make(allocator_, gpu_, place->x, place->y, place->width, place->height);
       graphics::Surface surface;
@@ -97,10 +97,10 @@ bool MonitorRenderers::update(const MonitorLayout& layout, const ScanoutPlacemen
     views[n++] = out->scaled.get();
     if (int64_t{s.rect.x} + s.rect.width > right) right = int64_t{s.rect.x} + s.rect.width;
     if (int64_t{s.rect.y} + s.rect.height > bottom) bottom = int64_t{s.rect.y} + s.rect.height;
-    if (!fresh.push_back(static_cast<UniquePointer<Output>&&>(out))) return false;
+    if (!fresh.push_back(static_cast<UniquePointer<Output>&&>(out))) [[unlikely]] return false;
   }
   if (n == 0 || right <= 0 || bottom <= 0 || right > 65535 || bottom > 65535) return false;
-  if (!outputs_.reserve(fresh.count())) return false;      // (so that moving the new outputs over cannot fail half way)
+  if (!outputs_.reserve(fresh.count())) [[unlikely]] return false;      // (so that moving the new outputs over cannot fail half way)
   if (!multi_.set_views(ArrayView<graphics::IRenderer2D* const>(views, n), graphics::Extent2D{uint32_t(right), uint32_t(bottom)})) return false;
   outputs_.clear();
   for (UniquePointer<Output>& out : fresh.view()) outputs_.push_back(static_cast<UniquePointer<Output>&&>(out));

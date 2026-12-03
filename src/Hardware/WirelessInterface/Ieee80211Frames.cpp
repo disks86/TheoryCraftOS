@@ -122,7 +122,7 @@ bool parse_management(ConstByteView frame, const uint8_t bssid[6], const uint8_t
     default:
       return false;
   }
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
   *out = m;
   return true;
 }

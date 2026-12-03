@@ -57,8 +57,8 @@ class UserBlock {
   // False if `size` is over the capacity or the memory is not readable.
   bool load(Call& call, uint64_t address, uint64_t size) {
     size_ = 0;
-    if (size > kCapacity) return false;
-    if (!call.read(address, ByteView(bytes_, size))) return false;
+    if (size > kCapacity) [[unlikely]] return false;
+    if (!call.read(address, ByteView(bytes_, size))) [[unlikely]] return false;
     size_ = size;
     return true;
   }
@@ -300,7 +300,7 @@ using ThunkFn = uint32_t (*)(Session&, Call&, uint64_t arg0);
 template <ThunkFn F>
 uint64_t thunk(Call& call) {
   Session s(call);
-  if (!s.ok()) return s.failure();
+  if (!s.ok()) [[unlikely]] return s.failure();
   return F(s, call, call.arg(0));
 }
 // Registers a service of this layer (unlocked: the Direct3D kernel has its own locks) and notes it as one of the D3DKMT services, which a Linux process may call through

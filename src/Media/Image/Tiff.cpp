@@ -55,7 +55,7 @@ bool value(const Reader& r, const Tag& t, uint32_t index, uint32_t* out) {
 bool lzw_decode(ConstByteView in, ByteBuffer* out, uint64_t limit, allocators::IAllocator& allocator) {
   struct Entry { uint16_t prefix; uint8_t byte; uint8_t first; uint16_t length; };
   Entry* table = static_cast<Entry*>(allocator.allocate(sizeof(Entry) * 4096));
-  if (!table) return false;
+  if (!table) [[unlikely]] return false;
   for (uint32_t i = 0; i < 256; ++i) table[i] = {0, static_cast<uint8_t>(i), static_cast<uint8_t>(i), 1};
   uint32_t next = 258, width = 9, previous = 0xFFFFFFFF;
   uint64_t bits = 0, nbits = 0, at = 0, produced = 0;
@@ -107,12 +107,12 @@ bool packbits_decode(ConstByteView in, ByteBuffer* out, uint64_t limit) {
     const int8_t n = static_cast<int8_t>(in[at++]);
     if (n >= 0) {
       const uint64_t count = uint64_t{static_cast<uint8_t>(n)} + 1;
-      if (at + count > in.size() || produced + count > limit || !out->append(in.subview(at, count))) return false;
+      if (at + count > in.size() || produced + count > limit || !out->append(in.subview(at, count))) [[unlikely]] return false;
       at += count;
       produced += count;
     } else if (n != -128) {
       const uint64_t count = uint64_t{1} + static_cast<uint8_t>(-n);
-      if (at >= in.size() || produced + count > limit) return false;
+      if (at >= in.size() || produced + count > limit) [[unlikely]] return false;
       for (uint64_t i = 0; i < count; ++i)
         if (!out->put8(in[at])) return false;
       ++at;
@@ -128,9 +128,9 @@ bool decode_tiff(ConstByteView data, Image* out) {
   if (data.size() < 16 || detect_image_format(data) != ImageFormat::Tiff) return false;
   Reader r{data, data[0] == 'M'};
   const uint64_t ifd = r.u32(4);
-  if (ifd + 2 > data.size()) return false;
+  if (ifd + 2 > data.size()) [[unlikely]] return false;
   const uint32_t entries = r.u16(ifd);
-  if (ifd + 2 + uint64_t{entries} * 12 > data.size()) return false;
+  if (ifd + 2 + uint64_t{entries} * 12 > data.size()) [[unlikely]] return false;
   enum { Width, Height, Bits, Compression, Photometric, StripOffsets, Spp, RowsPerStrip, StripCounts, Planar, Predictor, ColorMap, ExtraSamples, TileW, TileL,
          TileOffsets, TileCounts, SampleFormat, kTagCount };
   static const uint32_t kIds[kTagCount] = {256, 257, 258, 259, 262, 273, 277, 278, 279, 284, 317, 320, 338, 322, 323, 324, 325, 339};
@@ -143,7 +143,7 @@ bool decode_tiff(ConstByteView data, Image* out) {
       const uint64_t bytes = uint64_t{type_size(type)} * count;
       if (type_size(type) == 0 || count == 0) break;
       const uint64_t where = bytes <= 4 ? e + 8 : r.u32(e + 8);
-      if (where + bytes > data.size()) return false;
+      if (where + bytes > data.size()) [[unlikely]] return false;
       t[k] = {true, type, count, where};
     }
   }
@@ -173,7 +173,7 @@ bool decode_tiff(ConstByteView data, Image* out) {
   uint32_t extra_kind = 0;
   value(r, t[ExtraSamples], 0, &extra_kind);
   const bool alpha = spp > base && (t[ExtraSamples].present ? (extra_kind == 1 || extra_kind == 2) : false);
-  if (uint64_t{width} * height > Image::kMaxPixels) return false;
+  if (uint64_t{width} * height > Image::kMaxPixels) [[unlikely]] return false;
   const uint64_t sample_count = uint64_t{width} * height * spp;
 
   // Chunks: tiles if the file has them, else strips.
@@ -194,7 +194,7 @@ bool decode_tiff(ConstByteView data, Image* out) {
 
   allocators::IAllocator& allocator = out->allocator();
   ArrayView<uint16_t> samples = allocate_view<uint16_t>(allocator, sample_count);
-  if (samples.empty()) return false;
+  if (samples.empty()) [[unlikely]] return false;
   samples.fill(0);
   const uint64_t row_bytes = (uint64_t{chunk_w} * chunk_samples * bits + 7) / 8;
   const uint64_t chunk_bytes = row_bytes * chunk_h;
@@ -307,7 +307,7 @@ bool encode_tiff(const Image& image, ByteBuffer* out) {
   // Layout: header, strips, then the IFD (with its out-of-line values after it).
   bool ok = out->put8('I') && out->put8('I') && out->put16(42) && out->put32(0);  // the IFD offset is patched in
   uint32_t* strip_offsets = static_cast<uint32_t*>(allocator.allocate(sizeof(uint32_t) * strips * 2));
-  if (!strip_offsets) return false;
+  if (!strip_offsets) [[unlikely]] return false;
   uint32_t* strip_sizes = strip_offsets + strips;
   ByteBuffer raw(allocator), packed(allocator);
   for (uint32_t s = 0; ok && s < strips; ++s) {

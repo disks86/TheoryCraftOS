@@ -184,7 +184,7 @@ bool Installer::system_path(StringView windows_path, String* out) {
   if (windows_path.size() < 3 || fold(windows_path[0]) != 'c' || windows_path[1] != ':' || (windows_path[2] != '\\' && windows_path[2] != '/')) return false;
   StringView rest = windows_path.without_prefix(3), part;
   String clean(out->allocator());
-  if (!clean.assign("C:")) return false;
+  if (!clean.assign("C:")) [[unlikely]] return false;
   while (!rest.empty()) {
     uint64_t end = 0;
     while (end < rest.size() && rest[end] != '\\' && rest[end] != '/') ++end;
@@ -193,7 +193,7 @@ bool Installer::system_path(StringView windows_path, String* out) {
     if (part.empty()) continue;      // ("a\\b", a '\' at the end)
     if (!valid_name(part) || !clean.push_back('\\') || !clean.append(part)) return false;
   }
-  if (clean.size() == 2 && !clean.push_back('\\')) return false;
+  if (clean.size() == 2 && !clean.push_back('\\')) [[unlikely]] return false;
   return filesystem::layout::system_path_of_windows(clean.view(), out);
 }
 
@@ -221,7 +221,7 @@ bool Installer::set_property(StringView name, StringView value) {
 bool Installer::set_folder_property(StringView name, StringView system_folder, StringView more) {
   String path(allocator_), full(allocator_);
   if (!full.assign(system_folder) || !full.append(more) || !filesystem::layout::windows_view_of(full.view(), &path)) return false;
-  if (!path.view().ends_with('\\') && !path.push_back('\\')) return false;
+  if (!path.view().ends_with('\\') && !path.push_back('\\')) [[unlikely]] return false;
   String kept(allocator_);
   return set_property(name, path.view()) && kept.assign(path.view()) && system_folders_.push_back(util::move(kept));
 }
@@ -234,7 +234,7 @@ bool Installer::load_properties(const Options& options) {
   }
   // The folders. (A Windows process's user is "Default": Process/ProgramEnvironment.cpp.)
   String user(allocator_), start_menu(allocator_);
-  if (!user.assign(layout::kWindowsUsers) || !user.append("/Default") || !start_menu.assign(parent_of(layout::kWindowsStartMenuPrograms))) return false;
+  if (!user.assign(layout::kWindowsUsers) || !user.append("/Default") || !start_menu.assign(parent_of(layout::kWindowsStartMenuPrograms))) [[unlikely]] return false;
   const bool folders =
       set_property("ROOTDRIVE", "C:\\") && set_property("WindowsVolume", "C:\\") && set_folder_property("ProgramFiles64Folder", layout::kWindowsProgramFiles) &&
       set_folder_property("ProgramFilesFolder", layout::kWindowsProgramFilesX86) && set_folder_property("CommonFiles64Folder", layout::kWindowsProgramFiles, "/Common Files") &&
@@ -289,47 +289,47 @@ bool Installer::load_model() {
       const uint64_t colon = target.find(':');
       if (colon != StringView::npos) target = target.first(colon);
       if (!f || !f->key.assign(table->text(row, "Directory")) || !f->parent.assign(table->text(row, "Directory_Parent")) || !f->name.assign(long_name(target)) ||
-          !folders_.push_back(util::move(f)))
+          !folders_.push_back(util::move(f))) [[unlikely]]
         return false;
     }
   }
   if (const Table* table = database_.table("Feature")) {
     for (uint32_t row = 0; row < table->rows(); ++row) {
       UniquePointer<Feature> f = UniquePointer<Feature>::make(allocator_, allocator_);
-      if (!f || !f->key.assign(table->text(row, "Feature")) || !f->parent.assign(table->text(row, "Feature_Parent"))) return false;
+      if (!f || !f->key.assign(table->text(row, "Feature")) || !f->parent.assign(table->text(row, "Feature_Parent"))) [[unlikely]] return false;
       const int32_t level = table->integer(row, "Level");
       f->level = level == kNull ? 0 : level;
-      if (!features_.push_back(util::move(f))) return false;
+      if (!features_.push_back(util::move(f))) [[unlikely]] return false;
     }
   }
   if (const Table* table = database_.table("Component")) {
     for (uint32_t row = 0; row < table->rows(); ++row) {
       UniquePointer<Component> c = UniquePointer<Component>::make(allocator_, allocator_);
       if (!c || !c->key.assign(table->text(row, "Component")) || !c->folder.assign(table->text(row, "Directory_")) || !c->condition.assign(table->text(row, "Condition")) ||
-          !c->key_path.assign(table->text(row, "KeyPath")))
+          !c->key_path.assign(table->text(row, "KeyPath"))) [[unlikely]]
         return false;
       const int32_t attributes = table->integer(row, "Attributes");
       c->attributes = attributes == kNull ? 0 : attributes;
-      if (!components_.push_back(util::move(c))) return false;
+      if (!components_.push_back(util::move(c))) [[unlikely]] return false;
     }
   }
   if (const Table* table = database_.table("File")) {
-    if (table->rows() > kMaxFiles) return false;
+    if (table->rows() > kMaxFiles) [[unlikely]] return false;
     for (uint32_t row = 0; row < table->rows(); ++row) {
       UniquePointer<FileItem> f = UniquePointer<FileItem>::make(allocator_, allocator_);
-      if (!f || !f->key.assign(table->text(row, "File")) || !f->component.assign(table->text(row, "Component_")) || !f->name.assign(long_name(table->text(row, "FileName")))) return false;
+      if (!f || !f->key.assign(table->text(row, "File")) || !f->component.assign(table->text(row, "Component_")) || !f->name.assign(long_name(table->text(row, "FileName")))) [[unlikely]] return false;
       const int32_t size = table->integer(row, "FileSize"), sequence = table->integer(row, "Sequence"), attributes = table->integer(row, "Attributes");
       f->size = size == kNull ? 0 : static_cast<uint32_t>(size);
       f->sequence = sequence == kNull || sequence < 0 ? 0 : static_cast<uint32_t>(sequence);
       f->attributes = attributes == kNull ? 0 : attributes;
-      if (!file_items_.push_back(util::move(f))) return false;
+      if (!file_items_.push_back(util::move(f))) [[unlikely]] return false;
     }
   }
   // The files in the order of their keys (without regard to case, as a cabinet names them): a heap sort of their numbers.
   const uint64_t count = file_items_.count();
-  if (!files_by_key_.reserve(count)) return false;
+  if (!files_by_key_.reserve(count)) [[unlikely]] return false;
   for (uint32_t i = 0; i < count; ++i)
-    if (!files_by_key_.push_back(i)) return false;
+    if (!files_by_key_.push_back(i)) [[unlikely]] return false;
   ArrayView<uint32_t> order = files_by_key_.view();
   auto before = [&](uint32_t a, uint32_t b) { return compare_folded(file_items_[a]->key.view(), file_items_[b]->key.view()) < 0; };
   auto sift = [&](uint64_t root, uint64_t end) {
@@ -447,7 +447,7 @@ bool Installer::condition(StringView text) const {
 bool Installer::note(StringView what, StringView name) {
   if (notes_.count() >= kMaxNotes) return true;
   String line(allocator_);
-  if (!line.assign(what) || (!name.empty() && (!line.append(": ") || !line.append(name)))) return false;
+  if (!line.assign(what) || (!name.empty() && (!line.append(": ") || !line.append(name)))) [[unlikely]] return false;
   for (const String& known : static_cast<const List<String>&>(notes_).view())
     if (known.view().equals(line.view())) return true;
   return notes_.push_back(util::move(line));
@@ -558,7 +558,7 @@ Outcome Installer::run_action(StringView action) {
   for (const auto& known : kTableActions) {
     if (!action.equals(known.action)) continue;
     const Table* table = database_.table(known.table);
-    if (!remove_ && table && table->rows() > 0 && !note(known.what)) return Outcome::OutOfMemory;
+    if (!remove_ && table && table->rows() > 0 && !note(known.what)) [[unlikely]] return Outcome::OutOfMemory;
     return Outcome::Ok;
   }
   if (const Table* custom = database_.table("CustomAction")) {
@@ -598,11 +598,11 @@ Outcome Installer::app_search() {
         else if (unit < 0x800) ok = text.push_back(static_cast<char>(0xC0 | (unit >> 6))) && text.push_back(static_cast<char>(0x80 | (unit & 0x3F)));
         else ok = text.push_back(static_cast<char>(0xE0 | (unit >> 12))) && text.push_back(static_cast<char>(0x80 | ((unit >> 6) & 0x3F))) && text.push_back(static_cast<char>(0x80 | (unit & 0x3F)));
       }
-      if (!ok) return Outcome::OutOfMemory;
+      if (!ok) [[unlikely]] return Outcome::OutOfMemory;
     } else {
       continue;
     }
-    if (!set_property(name, text.view())) return Outcome::OutOfMemory;
+    if (!set_property(name, text.view())) [[unlikely]] return Outcome::OutOfMemory;
   }
   return Outcome::Ok;
 }
@@ -613,7 +613,7 @@ Outcome Installer::launch_conditions() {
   for (uint32_t row = 0; row < table->rows(); ++row) {
     if (condition(table->text(row, "Condition"))) continue;
     String message(allocator_);
-    if (!format(table->text(row, "Description"), &message)) return Outcome::OutOfMemory;
+    if (!format(table->text(row, "Description"), &message)) [[unlikely]] return Outcome::OutOfMemory;
     return fail(Outcome::Refused, "the package says: ", message.view());
   }
   return Outcome::Ok;
@@ -621,7 +621,7 @@ Outcome Installer::launch_conditions() {
 
 // Where every folder is, which features are chosen, and which components that brings.
 Outcome Installer::cost_finalize() {
-  if (!resolve_folders()) return fail(Outcome::Failed, "the package names a folder this system cannot make (outside drive C, or not a name)");
+  if (!resolve_folders()) [[unlikely]] return fail(Outcome::Failed, "the package names a folder this system cannot make (outside drive C, or not a name)");
   // A feature is chosen by its level (1 to INSTALLLEVEL; 0 is "never"), which a row of the Condition table changes when its condition holds;
   // ADDLOCAL names the chosen ones itself. A feature under one that is not chosen is not chosen.
   int64_t install_level = 1;
@@ -696,7 +696,7 @@ class FileSink final : public media::ICabinetSink {
     Wanted* w = find(entry);
     if (!w) return true;
     if (!w->size_matches) return false;
-    if (!make_folders(files_, parent_of(w->path.view())) || files_.open_file(w->path.view(), filesystem::OpenMode::CreateTruncate, &file_) != Status::Ok) return file_failed(*w);
+    if (!make_folders(files_, parent_of(w->path.view())) || files_.open_file(w->path.view(), filesystem::OpenMode::CreateTruncate, &file_) != Status::Ok) [[unlikely]] return file_failed(*w);
     current_ = w;
     offset_ = 0;
     *wanted = true;
@@ -730,15 +730,15 @@ class FileSink final : public media::ICabinetSink {
     ByteBuffer block(allocator_);
     if (!block.put_zeros(64 * 1024)) return false;
     if (files_.open_file(last_->path.view(), filesystem::OpenMode::Read, &from) != Status::Ok || !make_folders(files_, parent_of(w->path.view())) ||
-        files_.open_file(w->path.view(), filesystem::OpenMode::CreateTruncate, &to) != Status::Ok)
+        files_.open_file(w->path.view(), filesystem::OpenMode::CreateTruncate, &to) != Status::Ok) [[unlikely]]
       return file_failed(*w);
     for (uint64_t at = 0; at < w->size;) {
       const uint64_t piece = w->size - at < block.size() ? w->size - at : block.size();
       uint64_t got = 0;
-      if (from->read(at, block.writable_view().first(piece), &got) != Status::Ok || got != piece || !write_all(*to, at, block.view().first(piece))) return file_failed(*w);
+      if (from->read(at, block.writable_view().first(piece), &got) != Status::Ok || got != piece || !write_all(*to, at, block.view().first(piece))) [[unlikely]] return file_failed(*w);
       at += piece;
     }
-    if (to->flush() != Status::Ok) return file_failed(*w);
+    if (to->flush() != Status::Ok) [[unlikely]] return file_failed(*w);
     w->placed = true;
     return true;
   }
@@ -788,26 +788,26 @@ Outcome Installer::extract_cabinet(StringView cabinet, uint32_t first_sequence, 
     if (item->sequence < first_sequence || item->sequence > last_sequence || item->placed || !installing(item->component.view())) continue;
     FileSink::Wanted w(allocator_);
     String windows(allocator_);
-    if (!valid_name(item->name.view()) || !file_path(item->key.view(), &windows) || !system_path(windows.view(), &w.path))
+    if (!valid_name(item->name.view()) || !file_path(item->key.view(), &windows) || !system_path(windows.view(), &w.path)) [[unlikely]]
       return fail(Outcome::Failed, "the package names a file this system cannot hold: ", item->name.view());
-    if (item->size > kMaxFileBytes) return fail(Outcome::NotSupported, "it has a file larger than this system installs: ", item->name.view());
+    if (item->size > kMaxFileBytes) [[unlikely]] return fail(Outcome::NotSupported, "it has a file larger than this system installs: ", item->name.view());
     w.size = item->size;
-    if (!w.key.assign(item->key.view()) || !wanted.push_back(util::move(w))) return Outcome::OutOfMemory;
+    if (!w.key.assign(item->key.view()) || !wanted.push_back(util::move(w))) [[unlikely]] return Outcome::OutOfMemory;
   }
   if (wanted.count() == 0) return Outcome::Ok;
-  if (cabinet.empty()) return fail(Outcome::NotSupported, "its files are not inside the package but beside it, where a download has nothing");
-  if (!cabinet.starts_with('#')) return fail(Outcome::NotSupported, "its files are in a cabinet beside the package, which a download does not have: ", cabinet);
+  if (cabinet.empty()) [[unlikely]] return fail(Outcome::NotSupported, "its files are not inside the package but beside it, where a download has nothing");
+  if (!cabinet.starts_with('#')) [[unlikely]] return fail(Outcome::NotSupported, "its files are in a cabinet beside the package, which a download does not have: ", cabinet);
   media::CompoundStream stream(allocator_);
-  if (!database_.open_stream(cabinet.without_prefix(1), &stream)) return fail(Outcome::Failed, "the package is damaged: it does not hold its cabinet ", cabinet.without_prefix(1));
+  if (!database_.open_stream(cabinet.without_prefix(1), &stream)) [[unlikely]] return fail(Outcome::Failed, "the package is damaged: it does not hold its cabinet ", cabinet.without_prefix(1));
   media::CabinetReader reader(allocator_, stream);
   FileSink sink(allocator_, files_, wanted, cancel_);
-  if (!reader.open() || !reader.extract_all(sink)) {
+  if (!reader.open() || !reader.extract_all(sink)) [[unlikely]] {
     if (cancelled()) return Outcome::Cancelled;
-    if (sink.file_error) return fail(Outcome::FileError, "a file could not be written: ", sink.failed_path);
+    if (sink.file_error) [[unlikely]] return fail(Outcome::FileError, "a file could not be written: ", sink.failed_path);
     return fail(Outcome::Failed, "the package is damaged, or packed in a way this system cannot unpack: its cabinet ", cabinet.without_prefix(1));
   }
   for (const FileSink::Wanted& w : static_cast<const List<FileSink::Wanted>&>(wanted).view()) {
-    if (!w.placed) return fail(Outcome::Failed, "the package is damaged: its cabinet does not hold the file ", w.key.view());
+    if (!w.placed) [[unlikely]] return fail(Outcome::Failed, "the package is damaged: its cabinet does not hold the file ", w.key.view());
     const uint64_t index = file_index(w.key.view());
     if (index < file_items_.count()) file_items_[index]->placed = true;
   }
@@ -817,14 +817,14 @@ Outcome Installer::extract_cabinet(StringView cabinet, uint32_t first_sequence, 
 // InstallFiles: the Media table says which cabinet holds the files up to which sequence number.
 Outcome Installer::install_files() {
   if (remove_) return Outcome::Ok;
-  if (!costed_) return fail(Outcome::Failed, "the package is damaged: it installs files before it has worked out where they go");
+  if (!costed_) [[unlikely]] return fail(Outcome::Failed, "the package is damaged: it installs files before it has worked out where they go");
   for (const UniquePointer<FileItem>& item : file_items_.view())
-    if (installing(item->component.view()) && (static_cast<uint32_t>(item->attributes) & kFileNoncompressed) != 0)
+    if (installing(item->component.view()) && (static_cast<uint32_t>(item->attributes) & kFileNoncompressed) != 0) [[unlikely]]
       return fail(Outcome::NotSupported, "its files are not inside the package but beside it, where a download has nothing");
   const Table* media = database_.table("Media");
   if (!media) {
     for (const UniquePointer<FileItem>& item : file_items_.view())
-      if (installing(item->component.view())) return fail(Outcome::Failed, "the package is damaged: it has files and no list of where they are kept");
+      if (installing(item->component.view())) [[unlikely]] return fail(Outcome::Failed, "the package is damaged: it has files and no list of where they are kept");
     return Outcome::Ok;
   }
   // The disks in the order of their last sequence numbers.
@@ -832,18 +832,18 @@ Outcome Installer::install_files() {
   for (uint32_t row = 0; row < media->rows(); ++row) {
     uint64_t at = disks.count();
     while (at > 0 && media->integer(disks[at - 1], "LastSequence") > media->integer(row, "LastSequence")) --at;
-    if (!disks.insert(at, row)) return Outcome::OutOfMemory;
+    if (!disks.insert(at, row)) [[unlikely]] return Outcome::OutOfMemory;
   }
   uint32_t first = 0;
   for (const uint32_t row : static_cast<const List<uint32_t>&>(disks).view()) {
     const int32_t last = media->integer(row, "LastSequence");
     if (last == kNull || last < 0) continue;
     const Outcome outcome = extract_cabinet(media->text(row, "Cabinet"), first, static_cast<uint32_t>(last));
-    if (outcome != Outcome::Ok) return outcome;
+    if (outcome != Outcome::Ok) [[unlikely]] return outcome;
     first = static_cast<uint32_t>(last) + 1;
   }
   for (const UniquePointer<FileItem>& item : file_items_.view())
-    if (installing(item->component.view()) && !item->placed) return fail(Outcome::Failed, "the package is damaged: none of its cabinets holds the file ", item->name.view());
+    if (installing(item->component.view()) && !item->placed) [[unlikely]] return fail(Outcome::Failed, "the package is damaged: none of its cabinets holds the file ", item->name.view());
   return Outcome::Ok;
 }
 
@@ -855,7 +855,7 @@ Outcome Installer::create_folders() {
     const Folder* f = folder(table->text(row, "Directory_"));
     String path(allocator_);
     if (!f || !f->resolved || !system_path(f->path.view(), &path)) continue;
-    if (!make_folders(files_, path.view())) return fail(Outcome::FileError, "a folder could not be made: ", path.view());
+    if (!make_folders(files_, path.view())) [[unlikely]] return fail(Outcome::FileError, "a folder could not be made: ", path.view());
   }
   return Outcome::Ok;
 }
@@ -893,7 +893,7 @@ Outcome Installer::remove_files() {
       for (uint32_t guard = 0; guard < 100000 && listing->next(&entry) == Status::Ok; ++guard) {
         if (entry.type == filesystem::NodeType::Directory || !matches_wildcard(entry.name.view(), pattern)) continue;
         String full(allocator_);
-        if (!full.assign(path.view()) || !full.push_back('/') || !full.append(entry.name.view()) || !names.push_back(util::move(full))) return Outcome::OutOfMemory;
+        if (!full.assign(path.view()) || !full.push_back('/') || !full.append(entry.name.view()) || !names.push_back(util::move(full))) [[unlikely]] return Outcome::OutOfMemory;
       }
     }
     for (const String& name : static_cast<const List<String>&>(names).view()) (void)files_.remove(name.view());
@@ -963,7 +963,7 @@ Outcome Installer::write_registry() {
         if (digit == 16) break;
         pending = pending * 16 + digit;
         if (++digits == 2) {
-          if (!data.put8(static_cast<uint8_t>(pending))) return Outcome::OutOfMemory;
+          if (!data.put8(static_cast<uint8_t>(pending))) [[unlikely]] return Outcome::OutOfMemory;
           pending = 0, digits = 0;
         }
       }
@@ -974,26 +974,26 @@ Outcome Installer::write_registry() {
       int64_t number = 0;
       if (!parse_integer(text.without_prefix(1).trimmed(), &number)) number = 0;
       type = kRegDword;
-      if (!data.put32(static_cast<uint32_t>(number))) return Outcome::OutOfMemory;
+      if (!data.put32(static_cast<uint32_t>(number))) [[unlikely]] return Outcome::OutOfMemory;
     }
     if (type == kRegString || type == kRegExpandString) {
       // "[~]" separates the strings of a list (REG_MULTI_SZ), which ends with one more terminator.
       static constexpr StringView kSeparator = "[~]";
       if (!text.contains(kSeparator)) {
-        if (!util::append_utf16le(&data, text) || !data.put16(0)) return Outcome::OutOfMemory;
+        if (!util::append_utf16le(&data, text) || !data.put16(0)) [[unlikely]] return Outcome::OutOfMemory;
       } else {
         type = kRegMultiString;
         for (StringView rest = text;;) {
           const uint64_t at = rest.find(kSeparator);
           const StringView piece = at == StringView::npos ? rest : rest.first(at);
-          if (!piece.empty() && (!util::append_utf16le(&data, piece) || !data.put16(0))) return Outcome::OutOfMemory;
+          if (!piece.empty() && (!util::append_utf16le(&data, piece) || !data.put16(0))) [[unlikely]] return Outcome::OutOfMemory;
           if (at == StringView::npos) break;
           rest = rest.substr(at + kSeparator.size());
         }
-        if (!data.put16(0)) return Outcome::OutOfMemory;
+        if (!data.put16(0)) [[unlikely]] return Outcome::OutOfMemory;
       }
     }
-    if (!host_.registry_set(root, key.view(), name.view(), type, data.view())) return fail(Outcome::Failed, "a value could not be written to the registry: ", key.view());
+    if (!host_.registry_set(root, key.view(), name.view(), type, data.view())) [[unlikely]] return fail(Outcome::Failed, "a value could not be written to the registry: ", key.view());
   }
   return Outcome::Ok;
 }
@@ -1051,7 +1051,7 @@ Outcome Installer::create_shortcuts() {
     if (feature) {
       const Component* c = component(owner);
       if (!c || !file_path(c->key_path.view(), &target)) continue;
-    } else if (!format(raw, &target)) {
+    } else if (!format(raw, &target)) [[unlikely]] {
       return Outcome::OutOfMemory;
     }
     String checked(allocator_);
@@ -1059,15 +1059,15 @@ Outcome Installer::create_shortcuts() {
     // Started in the folder WkDir names (a folder of the package, or a property), else the target's own.
     const StringView wk = table->text(row, "WkDir");
     const Folder* f = folder(wk);
-    if (!working.assign(f && f->resolved ? f->path.view() : property(wk))) return Outcome::OutOfMemory;
+    if (!working.assign(f && f->resolved ? f->path.view() : property(wk))) [[unlikely]] return Outcome::OutOfMemory;
     if (working.empty()) {
       const uint64_t slash = target.view().rfind('\\');
       if (slash == StringView::npos || !working.assign(target.view().first(slash))) continue;
     }
     while (working.size() > 3 && working.view().ends_with('\\')) working.truncate(working.size() - 1);
-    if (!make_folders(files_, parent_of(link.view())) || !host_.write_shortcut(link.view(), target.view(), working.view()))
+    if (!make_folders(files_, parent_of(link.view())) || !host_.write_shortcut(link.view(), target.view(), working.view())) [[unlikely]]
       return fail(Outcome::FileError, "a shortcut could not be written: ", link.view());
-    if (!shortcuts_.push_back(util::move(link))) return Outcome::OutOfMemory;
+    if (!shortcuts_.push_back(util::move(link))) [[unlikely]] return Outcome::OutOfMemory;
   }
   return Outcome::Ok;
 }
@@ -1089,7 +1089,7 @@ Outcome Installer::register_product() {
   const StringView code = property("ProductCode");
   if (code.empty()) return Outcome::Ok;
   String key(allocator_), uninstall(allocator_);
-  if (!key.assign("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\") || !key.append(code) || !uninstall.assign("MsiExec.exe /X") || !uninstall.append(code)) return Outcome::OutOfMemory;
+  if (!key.assign("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\") || !key.append(code) || !uninstall.assign("MsiExec.exe /X") || !uninstall.append(code)) [[unlikely]] return Outcome::OutOfMemory;
   auto text = [&](StringView name, StringView value) {
     ByteBuffer data(allocator_);
     return value.empty() || (util::append_utf16le(&data, value) && data.put16(0) && host_.registry_set(RegistryRoot::LocalMachine, key.view(), name, kRegString, data.view()));
@@ -1116,13 +1116,13 @@ void Installer::unregister_product() {
 Outcome Installer::run_program(StringView action, StringView program, StringView arguments, StringView working_folder, bool ignore_result) {
   uint32_t code = 0;
   String message(allocator_);
-  if (!host_.run(program, arguments, working_folder, &code, &message)) {
+  if (!host_.run(program, arguments, working_folder, &code, &message)) [[unlikely]] {
     if (cancelled()) return Outcome::Cancelled;
     if (ignore_result) return note("a program of the package could not be run", action) ? Outcome::Ok : Outcome::OutOfMemory;
     (void)(detail_.assign("the program of its step ") && detail_.append(action) && detail_.append(" could not be run: ") && detail_.append(message.view()));
     return Outcome::Failed;
   }
-  if (code != 0 && !ignore_result) {
+  if (code != 0 && !ignore_result) [[unlikely]] {
     (void)(detail_.assign("the program of its step ") && detail_.append(action) && detail_.append(" ended with code ") && detail_.append_uint(code));
     return Outcome::Failed;
   }
@@ -1141,7 +1141,7 @@ Outcome Installer::custom_action(StringView action, uint32_t row) {
   const StringView source = table.text(row, "Source");
   if ((type & 0x400) != 0 && (type & 0x100) != 0) return Outcome::Ok;      // a rollback action
   String target(allocator_);
-  if (!format(table.text(row, "Target"), &target)) return Outcome::OutOfMemory;
+  if (!format(table.text(row, "Target"), &target)) [[unlikely]] return Outcome::OutOfMemory;
 
   if (kind == 3) {
     if (source_kind == 0x30) return set_property(source, target.view()) ? Outcome::Ok : Outcome::OutOfMemory;      // type 51: set a property
@@ -1149,17 +1149,17 @@ Outcome Installer::custom_action(StringView action, uint32_t row) {
       Folder* f = folder(source);
       if (!f) return Outcome::Ok;
       f->given = true;      // (from here on it is where the action put it, not where its parent is)
-      if (!set_property(source, target.view())) return Outcome::OutOfMemory;
-      if (costed_ && !resolve_folders()) return fail(Outcome::Failed, "the package places a folder where this system cannot make one: ", target.view());
+      if (!set_property(source, target.view())) [[unlikely]] return Outcome::OutOfMemory;
+      if (costed_ && !resolve_folders()) [[unlikely]] return fail(Outcome::Failed, "the package places a folder where this system cannot make one: ", target.view());
       return Outcome::Ok;
     }
-    if (source_kind == 0x10) {      // type 19: stop with a message (a number is a row of the Error table)
+    if (source_kind == 0x10) [[unlikely]] {      // type 19: stop with a message (a number is a row of the Error table)
       int64_t number = 0;
       String message(allocator_);
       const Table* errors = database_.table("Error");
       if (parse_integer(target.view().trimmed(), &number) && errors) {
         for (uint32_t e = 0; e < errors->rows(); ++e)
-          if (errors->integer(e, "Error") == number && !format(errors->text(e, "Message"), &message)) return Outcome::OutOfMemory;
+          if (errors->integer(e, "Error") == number && !format(errors->text(e, "Message"), &message)) [[unlikely]] return Outcome::OutOfMemory;
       }
       return fail(Outcome::Refused, "the package says: ", message.empty() ? target.view() : message.view());
     }
@@ -1172,16 +1172,16 @@ Outcome Installer::custom_action(StringView action, uint32_t row) {
       // Type 2: a program kept in the package. It is unpacked, run and deleted again.
       // (into the folder Windows Installer keeps its own files in, under a name made of the action's)
       String stream(allocator_), temp(allocator_);
-      if (!stream.assign("Binary.") || !stream.append(source) || !temp.assign(filesystem::layout::kWindowsInstallerCache) || !program.assign(temp.view()) || !program.append("/MSI"))
+      if (!stream.assign("Binary.") || !stream.append(source) || !temp.assign(filesystem::layout::kWindowsInstallerCache) || !program.assign(temp.view()) || !program.append("/MSI")) [[unlikely]]
         return Outcome::OutOfMemory;
       for (const char c : action)
-        if (!program.push_back((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ? c : '_')) return Outcome::OutOfMemory;
-      if (!program.append(".exe")) return Outcome::OutOfMemory;
+        if (!program.push_back((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ? c : '_')) [[unlikely]] return Outcome::OutOfMemory;
+      if (!program.append(".exe")) [[unlikely]] return Outcome::OutOfMemory;
       ByteBuffer bytes(allocator_);
-      if (!database_.read_stream(stream.view(), kMaxActionProgramBytes, &bytes)) return fail(Outcome::Failed, "the package is damaged: it does not hold the program of its step ", action);
+      if (!database_.read_stream(stream.view(), kMaxActionProgramBytes, &bytes)) [[unlikely]] return fail(Outcome::Failed, "the package is damaged: it does not hold the program of its step ", action);
       UniquePointer<filesystem::IFile> file;
       if (!make_folders(files_, temp.view()) || files_.open_file(program.view(), filesystem::OpenMode::CreateTruncate, &file) != Status::Ok || !write_all(*file, 0, bytes.view()) ||
-          file->flush() != Status::Ok)
+          file->flush() != Status::Ok) [[unlikely]]
         return fail(Outcome::FileError, "a file could not be written: ", program.view());
       file.reset();
       bytes.clear();
@@ -1224,7 +1224,7 @@ Outcome Installer::custom_action(StringView action, uint32_t row) {
       const Folder* f = folder(source);
       if (f && f->resolved && !system_path(f->path.view(), &working)) working.clear();
     }
-    if (!system_path(path, &program) || !exists(files_, program.view())) {
+    if (!system_path(path, &program) || !exists(files_, program.view())) [[unlikely]] {
       if (ignore_result || remove_) return note("a program of the package was not there to run", action) ? Outcome::Ok : Outcome::OutOfMemory;
       return fail(Outcome::Failed, "its step runs a program that is not on this computer's disk: ", action);
     }

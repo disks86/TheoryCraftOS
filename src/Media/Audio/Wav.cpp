@@ -64,7 +64,7 @@ bool decode_ima(ConstByteView data, uint32_t channels, uint32_t block, uint32_t 
   format.sample_rate = rate;
   format.channels = static_cast<uint8_t>(channels);
   format.type = audio::SampleType::S16;
-  if (!out->create(format, blocks * per_block)) return false;
+  if (!out->create(format, blocks * per_block)) [[unlikely]] return false;
   ArrayView<int16_t> samples = out->samples();
   for (uint64_t b = 0; b < blocks; ++b) {
     const uint8_t* in = data.data() + b * block;
@@ -100,7 +100,7 @@ bool decode_ms(ConstByteView data, uint32_t channels, uint32_t block, uint32_t r
   format.sample_rate = rate;
   format.channels = static_cast<uint8_t>(channels);
   format.type = audio::SampleType::S16;
-  if (!out->create(format, blocks * per_block)) return false;
+  if (!out->create(format, blocks * per_block)) [[unlikely]] return false;
   ArrayView<int16_t> samples = out->samples();
   for (uint64_t b = 0; b < blocks; ++b) {
     const uint8_t* in = data.data() + b * block;

@@ -288,7 +288,7 @@ uint64_t nt_set_focus(Call& call) {
   if (call.arg(0) != 0) {
     w = window_arg(call, 0);
     if (!w) return 0;
-    if (w->thread != q->thread) return call.fail(kErrorInvalidParameter);
+    if (w->thread != q->thread) [[unlikely]] return call.fail(kErrorInvalidParameter);
     if (!is_visible(w) || is_top_level(w) == false ? !is_visible(w) : !is_visible(w)) return 0;
     if (w->style & wn::WS_DISABLED) return 0;
     for (Window* a = w; a && a->parent; a = a->parent) if (a->style & wn::WS_DISABLED) return 0;
@@ -297,7 +297,7 @@ uint64_t nt_set_focus(Call& call) {
   Window* old = in.focus;
   if (old == w) return old ? old->handle : 0;
   Op* op = op_begin(call, notes_step);
-  if (!op) return call.fail(kErrorNotEnoughMemory);
+  if (!op) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   Notes notes(S().alloc);
   if (w && S().foreground_thread == 0) foreground_changes(q, notes);
   focus_changes(*q, w, notes);
@@ -314,14 +314,14 @@ uint64_t nt_set_active_window(Call& call) {
   if (call.arg(0) != 0) {
     w = window_arg(call, 0);
     if (!w) return 0;
-    if (w->thread != q->thread) return call.fail(kErrorInvalidParameter);
+    if (w->thread != q->thread) [[unlikely]] return call.fail(kErrorInvalidParameter);
     w = top_level_of(w);
     if (w->style & wn::WS_DISABLED) return 0;
   }
   InputState& in = *q->input_state;
   Window* old = in.active;
   Op* op = op_begin(call, notes_step);
-  if (!op) return call.fail(kErrorNotEnoughMemory);
+  if (!op) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   Notes notes(S().alloc);
   if (w && (S().foreground_thread == 0 || find_queue(S().foreground_thread) == nullptr)) foreground_changes(q, notes);
   activation_changes(*q, w, false, notes);
@@ -337,11 +337,11 @@ uint64_t nt_set_foreground_window(Call& call) {
   Window* w = window_arg(call, 0);
   if (!w) return 0;
   Window* top = top_level_of(w);
-  if (!top || !top->parent) return call.fail(kErrorInvalidParameter);      // (hidden ones too, as Windows)
+  if (!top || !top->parent) [[unlikely]] return call.fail(kErrorInvalidParameter);      // (hidden ones too, as Windows)
   Queue* q = find_queue(top->thread);
-  if (!q) return call.fail(kErrorInvalidThreadId);
+  if (!q) [[unlikely]] return call.fail(kErrorInvalidThreadId);
   Op* op = op_begin(call, notes_step);
-  if (!op) return call.fail(kErrorNotEnoughMemory);
+  if (!op) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   Notes notes(S().alloc);
   foreground_changes(q, notes);
   activation_changes(*q, top, false, notes);
@@ -358,13 +358,13 @@ uint64_t nt_set_capture(Call& call) {
   if (call.arg(0) != 0) {
     w = window_arg(call, 0);
     if (!w) return 0;
-    if (w->thread != q->thread) return call.fail(kErrorInvalidParameter);
+    if (w->thread != q->thread) [[unlikely]] return call.fail(kErrorInvalidParameter);
   }
   InputState& in = *q->input_state;
   Window* old = in.capture;
   in.capture = w;
   Op* op = op_begin(call, notes_step);
-  if (!op) return call.fail(kErrorNotEnoughMemory);
+  if (!op) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   if (old && old != w) add_note(*op, old->handle, wn::WM_CAPTURECHANGED, 0, w ? w->handle : 0);
   op->result = old ? old->handle : 0;
   return op_continue(call, *op);
@@ -392,7 +392,7 @@ uint64_t nt_attach_thread_input(Call& call) {
     if (uint32_t(q.thread) == call.arg32(0)) from = &q;
     if (uint32_t(q.thread) == call.arg32(1)) to = &q;
   }
-  if (!from || !to || from == to) return call.fail(kErrorInvalidParameter);
+  if (!from || !to || from == to) [[unlikely]] return call.fail(kErrorInvalidParameter);
   if (call.arg_bool(2)) {
     if (from->input_state == to->input_state) return 1;
     InputState* old = from->input_state;
@@ -400,9 +400,9 @@ uint64_t nt_attach_thread_input(Call& call) {
     ++to->input_state->refs;
     if (--old->refs == 0) s.input_states.erase(old);
   } else {
-    if (from->input_state != to->input_state) return call.fail(kErrorInvalidParameter, 0);
+    if (from->input_state != to->input_state) [[unlikely]] return call.fail(kErrorInvalidParameter, 0);
     InputState* fresh = s.input_states.emplace();
-    if (!fresh) return call.fail(kErrorNotEnoughMemory);
+    if (!fresh) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
     fresh->refs = 1;
     --from->input_state->refs;
     from->input_state = fresh;
@@ -438,11 +438,11 @@ uint64_t nt_get_thread_state(Call& call) {
 // BOOL NtUserGetGUIThreadInfo(DWORD thread, GUITHREADINFO*): cbSize 4, flags 4, then HWNDs active, focus, capture, menu owner, move/size, caret (8 each), rcCaret (16) = 72
 uint64_t nt_get_gui_thread_info(Call& call) {
   uint32_t size = 0;
-  if (!call.read_u32(call.arg(1), &size) || size != 72) return call.fail(kErrorInvalidParameter);
+  if (!call.read_u32(call.arg(1), &size) || size != 72) [[unlikely]] return call.fail(kErrorInvalidParameter);
   Queue* q = nullptr;
   if (call.arg32(0) == 0) q = foreground_queue();
   else for (Queue& x : S().queues) if (uint32_t(x.thread) == call.arg32(0)) { q = &x; break; }
-  if (!q) return call.fail(kErrorAccessDenied);
+  if (!q) [[unlikely]] return call.fail(kErrorAccessDenied);
   InputState& in = *q->input_state;
   uint8_t raw[72] = {};
   auto put32 = [&](uint32_t o, uint32_t v) { for (uint32_t i = 0; i < 4; ++i) raw[o + i] = uint8_t(v >> (8 * i)); };
@@ -491,7 +491,7 @@ uint64_t nt_set_keyboard_state(Call& call) {
   Queue* q = queue_of(call, true);
   if (!q) return 0;
   uint8_t raw[256];
-  if (!call.read(call.arg(0), ByteView(raw, 256))) return call.fail(kErrorNoaccess);
+  if (!call.read(call.arg(0), ByteView(raw, 256))) [[unlikely]] return call.fail(kErrorNoaccess);
   for (uint32_t i = 0; i < 256; ++i) q->input_state->key_state[i] = raw[i];
   return 1;
 }
@@ -513,8 +513,8 @@ uint64_t nt_clip_cursor(Call& call) {
   State& s = S();
   if (call.arg(0) == 0) { s.clip_cursor_set = 0; return 1; }
   Rect r;
-  if (!read_rect(call, call.arg(0), &r)) return call.fail(kErrorNoaccess);
-  if (rect_empty(r)) return call.fail(kErrorInvalidParameter);
+  if (!read_rect(call, call.arg(0), &r)) [[unlikely]] return call.fail(kErrorNoaccess);
+  if (rect_empty(r)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   s.clip_cursor = dpi_up(r, caller_scale(call));
   s.clip_cursor_set = 1;
   init_cursor();
@@ -549,14 +549,14 @@ uint64_t nt_register_hot_key(Call& call) {
   if (call.arg(0) != 0) {
     w = window_arg(call, 0);
     if (!w) return 0;
-    if (w->thread != q->thread) return call.fail(kErrorWindowOfOtherThread);
+    if (w->thread != q->thread) [[unlikely]] return call.fail(kErrorWindowOfOtherThread);
   }
   const uint32_t mods = call.arg32(2) & ~wn::MOD_NOREPEAT, vk = call.arg32(3);
   for (HotKey& h : s.hotkeys) {
-    if ((h.hwnd == (w ? w->handle : 0) && h.id == call.argi(1) && h.thread == q->thread) || (h.modifiers == mods && h.vk == vk)) return call.fail(kErrorHotkeyAlreadyRegistered);
+    if ((h.hwnd == (w ? w->handle : 0) && h.id == call.argi(1) && h.thread == q->thread) || (h.modifiers == mods && h.vk == vk)) [[unlikely]] return call.fail(kErrorHotkeyAlreadyRegistered);
   }
   HotKey* h = s.hotkeys.emplace();
-  if (!h) return call.fail(kErrorNotEnoughMemory);
+  if (!h) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   h->thread = q->thread;
   h->hwnd = w ? w->handle : 0;
   h->id = call.argi(1);
@@ -581,7 +581,7 @@ uint64_t nt_create_caret(Call& call) {
   Queue* q = queue_of(call, true);
   Window* w = window_arg(call, 0);
   if (!q || !w) return 0;
-  if (w->thread != q->thread) return call.fail(kErrorAccessDenied);
+  if (w->thread != q->thread) [[unlikely]] return call.fail(kErrorAccessDenied);
   InputState& in = *q->input_state;
   in.caret_window = w;
   in.caret_bitmap = call.arg(1);
@@ -596,7 +596,7 @@ uint64_t nt_destroy_caret(Call& call) {
   Queue* q = queue_of(call, true);
   if (!q) return 0;
   InputState& in = *q->input_state;
-  if (!in.caret_window) return call.fail(kErrorAccessDenied);
+  if (!in.caret_window) [[unlikely]] return call.fail(kErrorAccessDenied);
   in.caret_window = nullptr;
   in.caret_visible = false;
   return 1;
@@ -605,7 +605,7 @@ uint64_t nt_set_caret_pos(Call& call) {
   Queue* q = queue_of(call, true);
   if (!q) return 0;
   InputState& in = *q->input_state;
-  if (!in.caret_window) return call.fail(kErrorAccessDenied);
+  if (!in.caret_window) [[unlikely]] return call.fail(kErrorAccessDenied);
   in.caret_x = call.argi(0);
   in.caret_y = call.argi(1);
   return 1;
@@ -614,14 +614,14 @@ uint64_t nt_get_caret_pos(Call& call) {
   Queue* q = queue_of(call, true);
   if (!q) return 0;
   InputState& in = *q->input_state;
-  if (!in.caret_window) return call.fail(kErrorAccessDenied);
+  if (!in.caret_window) [[unlikely]] return call.fail(kErrorAccessDenied);
   return write_point(call, call.arg(0), Point{in.caret_x, in.caret_y}) ? 1 : call.fail(kErrorNoaccess);
 }
 uint64_t caret_visibility(Call& call, bool show) {
   Queue* q = queue_of(call, true);
   if (!q) return 0;
   InputState& in = *q->input_state;
-  if (!in.caret_window || (call.arg(0) != 0 && in.caret_window->handle != call.arg32(0))) return call.fail(kErrorAccessDenied);
+  if (!in.caret_window || (call.arg(0) != 0 && in.caret_window->handle != call.arg32(0))) [[unlikely]] return call.fail(kErrorAccessDenied);
   if (show) { if (in.caret_hide > 0) --in.caret_hide; } else ++in.caret_hide;
   in.caret_visible = in.caret_hide <= 0 && in.focus == in.caret_window;
   return 1;
@@ -630,7 +630,7 @@ uint64_t nt_show_caret(Call& call) { return caret_visibility(call, true); }
 uint64_t nt_hide_caret(Call& call) { return caret_visibility(call, false); }
 uint64_t nt_get_caret_blink_time(Call& call) { (void)call; return S().caret_blink_ms; }
 uint64_t nt_set_caret_blink_time(Call& call) {
-  if (call.arg32(0) == 0) return call.fail(kErrorInvalidParameter);
+  if (call.arg32(0) == 0) [[unlikely]] return call.fail(kErrorInvalidParameter);
   S().caret_blink_ms = call.arg32(0);
   return 1;
 }
@@ -651,7 +651,7 @@ uint32_t vk_from_scan(uint32_t scan) {
 
 uint64_t nt_send_input(Call& call) {
   const uint32_t count = call.arg32(0);
-  if (call.argi(2) != 40 || count == 0) return call.fail(kErrorInvalidParameter);
+  if (call.argi(2) != 40 || count == 0) [[unlikely]] return call.fail(kErrorInvalidParameter);
   struct FromSendInput { FromSendInput() { g_from_send_input = true; } ~FromSendInput() { g_from_send_input = false; } } from_send_input;
   uint32_t done = 0;
   for (uint32_t i = 0; i < count; ++i) {
@@ -1036,12 +1036,12 @@ uint64_t nt_track_mouse_event(Call& call) {
   Queue* q = queue_of(call, true);
   if (!q) return 0;
   uint8_t raw[24];
-  if (!call.read(call.arg(0), ByteView(raw, 24))) return call.fail(kErrorNoaccess);
+  if (!call.read(call.arg(0), ByteView(raw, 24))) [[unlikely]] return call.fail(kErrorNoaccess);
   auto u32 = [&](uint32_t o) { return uint32_t(raw[o]) | uint32_t(raw[o + 1]) << 8 | uint32_t(raw[o + 2]) << 16 | uint32_t(raw[o + 3]) << 24; };
-  if (u32(0) != 24) return call.fail(kErrorInvalidParameter);
+  if (u32(0) != 24) [[unlikely]] return call.fail(kErrorInvalidParameter);
   const uint32_t flags = u32(4), hwnd = u32(8);
   Window* w = find_window(hwnd);
-  if (!w) return call.fail(kErrorInvalidWindowHandle);
+  if (!w) [[unlikely]] return call.fail(kErrorInvalidWindowHandle);
   InputState& in = *q->input_state;
   if (flags & 0x80000000u) {      // TME_CANCEL
     if (in.track_hwnd == hwnd) { in.track_hwnd = 0; in.track_flags = 0; }

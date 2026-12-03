@@ -37,7 +37,7 @@ inline int abs_int(int v) { return v < 0 ? -v : v; }
 // Checks that a block derived index is inside an array of N entries (the mask arrays are indexed relative to the superblock).
 template <int N>
 inline int chk(int index) {
-  if (static_cast<unsigned>(index) >= static_cast<unsigned>(N)) bounds_violation("av1 loop filter mask index", static_cast<uint64_t>(static_cast<int64_t>(index)), N);
+  if (static_cast<unsigned>(index) >= static_cast<unsigned>(N)) [[unlikely]] bounds_violation("av1 loop filter mask index", static_cast<uint64_t>(static_cast<int64_t>(index)), N);
   return index;
 }
 
@@ -562,7 +562,7 @@ bool LoopFilterMasks::init(const SequenceHeader& seq, const FrameHeader& hdr) {
 
   if (!resize_view(allocator_, filters_, static_cast<uint64_t>(sb128w_) * static_cast<uint64_t>(sb128h_)) ||
       !resize_view(allocator_, level_, columns * rows * 4) || !resize_view(allocator_, above_y_, columns) ||
-      !resize_view(allocator_, above_uv_, columns) || !resize_view(allocator_, left_y_, rows) || !resize_view(allocator_, left_uv_, rows)) {
+      !resize_view(allocator_, above_uv_, columns) || !resize_view(allocator_, left_y_, rows) || !resize_view(allocator_, left_uv_, rows)) [[unlikely]] {
     release();
     return false;
   }

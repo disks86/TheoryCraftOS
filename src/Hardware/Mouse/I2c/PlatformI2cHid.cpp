@@ -97,7 +97,7 @@ PlatformI2cHid::Controller* PlatformI2cHid::controller_for(acpi::Node* node, con
   if (!integer_of(node, "_ADR", &adr)) { *outcome = Outcome::NoController; return nullptr; }
   const PciAddress address = {0, static_cast<uint8_t>((adr >> 16) & 0x1F), static_cast<uint8_t>(adr & 7)};
   UniquePointer<Controller> c = UniquePointer<Controller>::make(allocator_);
-  if (!c) { *outcome = Outcome::ControllerFailed; return nullptr; }
+  if (!c) [[unlikely]] { *outcome = Outcome::ControllerFailed; return nullptr; }
   DesignWareI2c::Config config;
   config.bus_hz = i2c.speed_hz >= 400000 ? 400000 : 100000;
   uint32_t sda = 0;
@@ -113,7 +113,7 @@ PlatformI2cHid::Controller* PlatformI2cHid::controller_for(acpi::Node* node, con
     return nullptr;
   }
   Controller* raw = c.get();
-  if (!controllers_.push_back(util::move(c))) { *outcome = Outcome::ControllerFailed; return nullptr; }
+  if (!controllers_.push_back(util::move(c))) [[unlikely]] { *outcome = Outcome::ControllerFailed; return nullptr; }
   return raw;
 }
 
@@ -130,14 +130,14 @@ IntelPchGpio* PlatformI2cHid::gpio_for(acpi::Node* node) {
   AcpiResources resources;
   if (!crs || !vm_.evaluate(crs, nullptr, 0, &v) || v.kind != acpi::ValueKind::Buffer || !parse_acpi_resources(ConstByteView(v.bytes, v.length), &resources)) return nullptr;
   UniquePointer<Gpio> g = UniquePointer<Gpio>::make(allocator_);
-  if (!g) return nullptr;
+  if (!g) [[unlikely]] return nullptr;
   g->node = node;
   MmioRegion bars[AcpiResources::kMaxMemory];
   for (uint32_t i = 0; i < resources.memory_count && i < AcpiResources::kMaxMemory; ++i)
     if (resources.memory[i].length != 0) mapper_.map_registers(resources.memory[i].base, resources.memory[i].length, &bars[i]);
-  if (!g->pads.attach(*layout, ArrayView<const MmioRegion>(bars, resources.memory_count < AcpiResources::kMaxMemory ? resources.memory_count : AcpiResources::kMaxMemory))) return nullptr;
+  if (!g->pads.attach(*layout, ArrayView<const MmioRegion>(bars, resources.memory_count < AcpiResources::kMaxMemory ? resources.memory_count : AcpiResources::kMaxMemory))) [[unlikely]] return nullptr;
   IntelPchGpio* raw = &g->pads;
-  if (!gpios_.push_back(util::move(g))) return nullptr;
+  if (!gpios_.push_back(util::move(g))) [[unlikely]] return nullptr;
   return raw;
 }
 

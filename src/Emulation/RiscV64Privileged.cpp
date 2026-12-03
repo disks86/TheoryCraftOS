@@ -392,16 +392,16 @@ StopReason RiscV64Cpu::run_system(uint64_t max_instructions) {
 RiscV64Cpu::Step RiscV64Cpu::sys_instruction(uint32_t insn) {
   const uint32_t rd = (insn >> 7) & 31, rs1 = (insn >> 15) & 31, rs2 = (insn >> 20) & 31, funct7 = insn >> 25;
   const bool vu_or_vs = sys_.v;
-  if (insn == 0x00000073) {      // ecall
+  if (insn == 0x00000073) [[unlikely]] {      // ecall
     trap_cause_ = sys_.priv == 0 ? 8 : sys_.priv == 1 ? (sys_.v ? 10 : 9) : 11;
     trap_tval_ = 0;
     trap_gva_ = sys_.v;
     s_.pc = instruction_start_;
     return Step::Fault;
   }
-  if (insn == 0x00100073) return sys_fail(3, 0);      // ebreak
+  if (insn == 0x00100073) [[unlikely]] return sys_fail(3, 0);      // ebreak
   if (insn == 0x30200073) {      // mret
-    if (sys_.priv < 3) return undefined();
+    if (sys_.priv < 3) [[unlikely]] return undefined();
     const uint8_t target = static_cast<uint8_t>((sys_.mstatus >> 11) & 3);
     uint64_t status = sys_.mstatus;
     status = (status & kMpie) ? (status | kMie) : (status & ~kMie);
@@ -417,8 +417,8 @@ RiscV64Cpu::Step RiscV64Cpu::sys_instruction(uint32_t insn) {
     return Step::Ok;
   }
   if (insn == 0x10200073) {      // sret
-    if (sys_.priv < 1) return undefined();
-    if (sys_.priv == 1 && !vu_or_vs && (sys_.mstatus & kTsr)) return undefined();
+    if (sys_.priv < 1) [[unlikely]] return undefined();
+    if (sys_.priv == 1 && !vu_or_vs && (sys_.mstatus & kTsr)) [[unlikely]] return undefined();
     if (vu_or_vs && (sys_.priv == 0 || (sys_.hstatus & (uint64_t{1} << 22)))) return virtual_instruction();
     if (vu_or_vs) {      // in the guest: its own sstatus (vsstatus) and sepc
       uint64_t status = sys_.vsstatus;
@@ -445,23 +445,23 @@ RiscV64Cpu::Step RiscV64Cpu::sys_instruction(uint32_t insn) {
     return Step::Ok;
   }
   if (insn == 0x10500073) {      // wfi
-    if (sys_.priv == 0 && !vu_or_vs) return undefined();
-    if (sys_.priv < 3 && (sys_.mstatus & kTw)) return undefined();
+    if (sys_.priv == 0 && !vu_or_vs) [[unlikely]] return undefined();
+    if (sys_.priv < 3 && (sys_.mstatus & kTw)) [[unlikely]] return undefined();
     if (sys_.priv == 0 && vu_or_vs) return virtual_instruction();
     if (vu_or_vs && (sys_.hstatus & (uint64_t{1} << 21))) return virtual_instruction();
     if ((pending_interrupts() & sys_.mie) == 0) bus_->idle((sys_.menvcfg & kEnvcfgStce) ? sys_.stimecmp : ~uint64_t{0});
     return Step::Ok;
   }
   if (rd == 0 && ((funct7 == 0x09) || (funct7 == 0x0B) || (funct7 == 0x0C && rs2 <= 1 && rs1 == 0))) {      // sfence.vma, sinval.vma, sfence.w.inval / sfence.inval.ir
-    if (sys_.priv == 0 && !vu_or_vs) return undefined();
-    if (sys_.priv == 1 && !vu_or_vs && (sys_.mstatus & kTvm) && funct7 != 0x0C) return undefined();
+    if (sys_.priv == 0 && !vu_or_vs) [[unlikely]] return undefined();
+    if (sys_.priv == 1 && !vu_or_vs && (sys_.mstatus & kTvm) && funct7 != 0x0C) [[unlikely]] return undefined();
     if (vu_or_vs && (sys_.priv == 0 || (sys_.hstatus & (uint64_t{1} << 20)))) return virtual_instruction();
     return Step::Ok;
   }
   if (rd == 0 && (funct7 == 0x11 || funct7 == 0x31 || funct7 == 0x13 || funct7 == 0x33)) {      // hfence.vvma, hfence.gvma (and the Svinval forms hinval.vvma, hinval.gvma)
     if (vu_or_vs) return virtual_instruction();
-    if (sys_.priv == 0) return undefined();
-    if (sys_.priv == 1 && (funct7 & 0x20) && (sys_.mstatus & kTvm)) return undefined();      // (hfence.gvma is under TVM)
+    if (sys_.priv == 0) [[unlikely]] return undefined();
+    if (sys_.priv == 1 && (funct7 & 0x20) && (sys_.mstatus & kTvm)) [[unlikely]] return undefined();      // (hfence.gvma is under TVM)
     return Step::Ok;
   }
   return undefined();
@@ -472,27 +472,27 @@ RiscV64Cpu::Step RiscV64Cpu::sys_hlv(uint32_t insn) {
   const uint32_t rd = (insn >> 7) & 31, rs1 = (insn >> 15) & 31, rs2 = (insn >> 20) & 31, funct7 = insn >> 25;
   const bool store = (funct7 & 1) != 0;
   const uint32_t op = funct7 >> 1;      // 0x18 b, 0x19 h, 0x1A w, 0x1B d
-  if (op < 0x18 || op > 0x1B) return undefined();
-  if (op == 0x1B && false) return undefined();
-  if (store && rd != 0) return undefined();
-  if (!store && op == 0x1B && rs2 > 0) return undefined();
-  if (!store && op == 0x18 && rs2 > 1) return undefined();
-  if (!store && op == 0x19 && rs2 != 0 && rs2 != 1 && rs2 != 3) return undefined();
-  if (!store && op == 0x1A && rs2 != 0 && rs2 != 1 && rs2 != 3) return undefined();
-  if (store && false) return undefined();
+  if (op < 0x18 || op > 0x1B) [[unlikely]] return undefined();
+  if (op == 0x1B && false) [[unlikely]] return undefined();
+  if (store && rd != 0) [[unlikely]] return undefined();
+  if (!store && op == 0x1B && rs2 > 0) [[unlikely]] return undefined();
+  if (!store && op == 0x18 && rs2 > 1) [[unlikely]] return undefined();
+  if (!store && op == 0x19 && rs2 != 0 && rs2 != 1 && rs2 != 3) [[unlikely]] return undefined();
+  if (!store && op == 0x1A && rs2 != 0 && rs2 != 1 && rs2 != 3) [[unlikely]] return undefined();
+  if (store && false) [[unlikely]] return undefined();
   if (sys_.v) return virtual_instruction();
-  if (sys_.priv == 0 && !(sys_.hstatus & (uint64_t{1} << 9))) return undefined();
+  if (sys_.priv == 0 && !(sys_.hstatus & (uint64_t{1} << 9))) [[unlikely]] return undefined();
   const uint32_t size = op == 0x18 ? 1 : op == 0x19 ? 2 : op == 0x1A ? 4 : 8;
   hlv_ = true;
   hlv_priv_ = (sys_.hstatus & (uint64_t{1} << 8)) ? 1 : 0;
   const uint64_t address = s_.x[rs1];
   if (store) {
-    if (!sys_write(address, size, s_.x[rs2])) return Step::Fault;
+    if (!sys_write(address, size, s_.x[rs2])) [[unlikely]] return Step::Fault;
     return Step::Ok;
   }
   uint64_t v = 0;
   const bool executable = rs2 == 3;      // hlvx: needs execute permission (and fails as a load does)
-  if (!sys_read(address, size, executable ? Access::Fetch : Access::Load, &v)) return Step::Fault;
+  if (!sys_read(address, size, executable ? Access::Fetch : Access::Load, &v)) [[unlikely]] return Step::Fault;
   const bool zero = rs2 == 1 || executable;
   if (!zero) v = static_cast<uint64_t>(static_cast<int64_t>(v << (64 - 8 * size)) >> (64 - 8 * size));
   if (rd != 0) s_.x[rd] = v;
@@ -741,34 +741,34 @@ bool RiscV64Cpu::sys_csr_write(uint32_t csr, uint64_t v) {
 RiscV64Cpu::Step RiscV64Cpu::sys_csr(uint32_t insn) {
   const uint32_t rd = (insn >> 7) & 31, funct3 = (insn >> 12) & 7, rs1 = (insn >> 15) & 31;
   uint32_t csr = insn >> 20;
-  if (funct3 == 4) return undefined();
+  if (funct3 == 4) [[unlikely]] return undefined();
   const bool immediate = funct3 >= 5;
   const uint64_t operand = immediate ? rs1 : s_.x[rs1];
   const uint32_t kind = funct3 & 3;      // 1 write, 2 set, 3 clear
   const bool writes = kind == 1 || rs1 != 0;
   const uint32_t level = (csr >> 8) & 3;
-  if (writes && (csr >> 10) == 3) return undefined();
+  if (writes && (csr >> 10) == 3) [[unlikely]] return undefined();
   // privilege: the hypervisor's CSRs are for M and HS mode; a guest asking for them, or a VU asking for supervisor ones, gets a virtual-instruction exception
   const bool hypervisor_csr = (csr >= 0x600 && csr <= 0x6FF) || (csr >= 0x200 && csr <= 0x2FF) || csr == 0xE12;
   if (hypervisor_csr) {
     if (sys_.v) return virtual_instruction();
-    if (sys_.priv < 1) return undefined();
-    if (sys_.priv == 1 && csr == 0x680 && (sys_.mstatus & kTvm)) return undefined();
-  } else if (sys_.priv < level) {
+    if (sys_.priv < 1) [[unlikely]] return undefined();
+    if (sys_.priv == 1 && csr == 0x680 && (sys_.mstatus & kTvm)) [[unlikely]] return undefined();
+  } else if (sys_.priv < level) [[unlikely]] {
     if (sys_.v && level == 1) return virtual_instruction();
     return undefined();
   }
   // counters
   if (csr >= 0xC00 && csr <= 0xC02) {
     const uint32_t b = csr - 0xC00;
-    if (sys_.priv < 3 && !((sys_.mcounteren >> b) & 1)) return undefined();
+    if (sys_.priv < 3 && !((sys_.mcounteren >> b) & 1)) [[unlikely]] return undefined();
     if (sys_.v && !((sys_.hcounteren >> b) & 1)) return virtual_instruction();
     if (sys_.priv == 0 && !((sys_.scounteren >> b) & 1)) return sys_.v ? virtual_instruction() : undefined();
   }
   // stimecmp: Sstc has to be on, and the guest's has its own
   if (csr == 0x14D) {
-    if (sys_.priv < 3 && !((sys_.mcounteren >> 1) & 1)) return undefined();
-    if (sys_.priv < 3 && !(sys_.menvcfg & kEnvcfgStce)) return undefined();
+    if (sys_.priv < 3 && !((sys_.mcounteren >> 1) & 1)) [[unlikely]] return undefined();
+    if (sys_.priv < 3 && !(sys_.menvcfg & kEnvcfgStce)) [[unlikely]] return undefined();
     if (sys_.v) {
       if (!(sys_.hcounteren & 2) || !(sys_.henvcfg & kEnvcfgStce)) return virtual_instruction();
     }
@@ -777,11 +777,11 @@ RiscV64Cpu::Step RiscV64Cpu::sys_csr(uint32_t insn) {
   if (sys_.v && csr >= 0x100 && csr <= 0x180 && (csr == 0x100 || csr == 0x104 || csr == 0x105 || (csr >= 0x140 && csr <= 0x144) || csr == 0x14D || csr == 0x180)) csr += 0x100;      // the guest's own copies
   uint64_t old = 0;
   const bool guest_sstatus = sys_.v && (insn >> 20) == 0x100;
-  if (!sys_csr_read(csr, &old)) return undefined();
+  if (!sys_csr_read(csr, &old)) [[unlikely]] return undefined();
   if (guest_sstatus) old &= kSstatusMask & ~kSd;      // (through sstatus the guest does not see the SXL field that vsstatus holds)
   if (writes) {
     const uint64_t v = kind == 1 ? operand : kind == 2 ? (old | operand) : (old & ~operand);
-    if (!sys_csr_write(csr, v)) return undefined();
+    if (!sys_csr_write(csr, v)) [[unlikely]] return undefined();
   }
   if (rd != 0) s_.x[rd] = old;
   return Step::Ok;

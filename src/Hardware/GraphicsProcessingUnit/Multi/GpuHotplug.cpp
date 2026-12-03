@@ -59,7 +59,7 @@ bool GpuHotplug::watch_node(uint32_t index, acpi::Node* node, GpuAcpiRole role) 
     const Watch& w = watches_[i];
     if (w.node == node && w.gpu == index && w.role == role) return true;   // (already)
   }
-  if (watch_count_ >= kMaxWatches) return false;
+  if (watch_count_ >= kMaxWatches) [[unlikely]] return false;
   watches_[watch_count_++] = Watch{node, index, role};
   watched_ |= bit(index);
   return true;
@@ -125,7 +125,7 @@ GpuOutputPollPolicy GpuHotplug::poll_policy() const {
 }
 
 bool GpuHotplug::add_listener(IGpuOutputListener* listener) {
-  if (!listener) return false;
+  if (!listener) [[unlikely]] return false;
   kernel::ScopedMutex g(listeners_lock_);
   IGpuOutputListener** free_slot = nullptr;
   for (IGpuOutputListener*& slot : listeners_) {

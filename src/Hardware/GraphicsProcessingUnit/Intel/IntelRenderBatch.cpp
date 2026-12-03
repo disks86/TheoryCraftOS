@@ -622,7 +622,7 @@ bool RenderBatch::fill(const DrawState& draw, const Rect& rect, const float rgba
   job.vertex_bytes = 3 * kVertexStride;
   job.vertex_offset = img.allocate(job.vertex_bytes, 64);
   const uint32_t blend = blend_state(img, job.blend, !depth_only && !mask_color), cc = cc_state(img), vp_cc = cc_viewport(img), vp_sf = sf_clip_viewport(img), scissor = img.allocate(8, 64);
-  if (!img.ok()) return false;
+  if (!img.ok()) [[unlikely]] return false;
   img.state(job.binding_table, 0, surface);
   uint32_t flat[kFlatKernelDwords];
   flat_kernel(ArrayView<uint32_t>(flat), rgba);
@@ -636,7 +636,7 @@ bool RenderBatch::fill(const DrawState& draw, const Rect& rect, const float rgba
     for (uint32_t k = 0; k < 8; ++k) img.state(job.vertex_offset, v * 8 + k, float_bits(values[k]));
   }
   emit_job(img, job, blend, cc, vp_cc, vp_sf, scissor);
-  if (!img.ok()) return false;
+  if (!img.ok()) [[unlikely]] return false;
   used_ = img.dwords_used();
   return true;
 }
@@ -674,7 +674,7 @@ bool RenderBatch::triangles(const DrawState& draw, ArrayView<const Vertex> verti
   job.vertex_bytes = job.vertex_count * kVertexStride;
   job.vertex_offset = img.allocate(job.vertex_bytes, 64);
   const uint32_t blend = blend_state(img, job.blend, true), cc = cc_state(img), vp_cc = cc_viewport(img), vp_sf = sf_clip_viewport(img), scissor = img.allocate(8, 64);
-  if (!img.ok()) return false;
+  if (!img.ok()) [[unlikely]] return false;
   img.state(job.binding_table, 0, surface);
   if (gouraud) {
     img.copy_state(kernel, gouraud_kernel());
@@ -689,7 +689,7 @@ bool RenderBatch::triangles(const DrawState& draw, ArrayView<const Vertex> verti
     for (uint32_t k = 0; k < 4; ++k) img.state(job.vertex_offset, v * 8 + 4 + k, float_bits(vertices[v].color[k]));
   }
   emit_job(img, job, blend, cc, vp_cc, vp_sf, scissor);
-  if (!img.ok()) return false;
+  if (!img.ok()) [[unlikely]] return false;
   used_ = img.dwords_used();
   return true;
 }
@@ -728,7 +728,7 @@ bool RenderBatch::textured_triangles(const DrawState& draw, ArrayView<const Vert
   job.vertex_bytes = job.vertex_count * kVertexStride;
   job.vertex_offset = img.allocate(job.vertex_bytes, 64);
   const uint32_t blend = blend_state(img, job.blend, true), cc = cc_state(img), vp_cc = cc_viewport(img), vp_sf = sf_clip_viewport(img), scissor = img.allocate(8, 64);
-  if (!img.ok()) return false;
+  if (!img.ok()) [[unlikely]] return false;
   img.state(job.binding_table, 0, target_state);
   img.state(job.binding_table, 1, texture_state);
   img.copy_state(kernel, copy_kernel());
@@ -739,7 +739,7 @@ bool RenderBatch::textured_triangles(const DrawState& draw, ArrayView<const Vert
     for (uint32_t k = 0; k < 4; ++k) img.state(job.vertex_offset, v * 8 + 4 + k, float_bits(vertices[v].color[k]));
   }
   emit_job(img, job, blend, cc, vp_cc, vp_sf, scissor);
-  if (!img.ok()) return false;
+  if (!img.ok()) [[unlikely]] return false;
   used_ = img.dwords_used();
   return true;
 }
@@ -752,7 +752,7 @@ bool RenderBatch::copy(const Surface& dst, const Surface& src, const Rect& src_r
   if (src_rect.x0 < 0 || src_rect.y0 < 0 || src_rect.x1 > static_cast<int32_t>(src.width) || src_rect.y1 > static_cast<int32_t>(src.height)) return false;
   const int32_t w = src_rect.x1 - src_rect.x0, h = src_rect.y1 - src_rect.y0;
   const int64_t dx1 = int64_t{dst_x} + w, dy1 = int64_t{dst_y} + h;
-  if (dst_x < -static_cast<int32_t>(kMaxSurfaceSize) || dst_y < -static_cast<int32_t>(kMaxSurfaceSize) || dx1 > kMaxSurfaceSize || dy1 > kMaxSurfaceSize) return false;
+  if (dst_x < -static_cast<int32_t>(kMaxSurfaceSize) || dst_y < -static_cast<int32_t>(kMaxSurfaceSize) || dx1 > kMaxSurfaceSize || dy1 > kMaxSurfaceSize) [[unlikely]] return false;
   Rect drawing = {dst_x, dst_y, static_cast<int32_t>(dx1), static_cast<int32_t>(dy1)};
   if (drawing.x0 < 0) drawing.x0 = 0;
   if (drawing.y0 < 0) drawing.y0 = 0;
@@ -775,7 +775,7 @@ bool RenderBatch::copy(const Surface& dst, const Surface& src, const Rect& src_r
   job.vertex_bytes = 3 * 12;
   job.vertex_offset = img.allocate(job.vertex_bytes, 64);
   const uint32_t blend = blend_state(img, job.blend, true), cc = cc_state(img), vp_cc = cc_viewport(img), vp_sf = sf_clip_viewport(img), scissor = img.allocate(8, 64);
-  if (!img.ok()) return false;
+  if (!img.ok()) [[unlikely]] return false;
   img.state(job.binding_table, 0, dst_state);
   img.state(job.binding_table, 1, src_state);
   img.copy_state(kernel, copy_kernel());
@@ -791,7 +791,7 @@ bool RenderBatch::copy(const Surface& dst, const Surface& src, const Rect& src_r
     img.state(job.vertex_offset, i * 3 + 2, float_bits(v[i]));
   }
   emit_job(img, job, blend, cc, vp_cc, vp_sf, scissor);
-  if (!img.ok()) return false;
+  if (!img.ok()) [[unlikely]] return false;
   used_ = img.dwords_used();
   return true;
 }

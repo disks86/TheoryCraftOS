@@ -27,7 +27,7 @@ class BluetoothProfileRegistry {
  public:
   static constexpr uint32_t kMaxProfiles = 8;
   bool add(IBluetoothProfile* profile) {
-    if (!profile) return false;
+    if (!profile) [[unlikely]] return false;
     for (IBluetoothProfile* p : profiles_)
       if (p == profile) return true;
     for (IBluetoothProfile*& p : profiles_) {

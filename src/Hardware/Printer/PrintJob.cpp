@@ -37,7 +37,7 @@ bool PrintJob::put_number(const char* before, uint32_t value, const char* after)
     digits[n++] = static_cast<char>('0' + value % 10);
     value /= 10;
   } while (value);
-  if (!put(before)) return false;
+  if (!put(before)) [[unlikely]] return false;
   while (n) {
     const char c = digits[--n];
     if (!out_.put8(static_cast<uint8_t>(c))) return false;
@@ -61,9 +61,9 @@ uint32_t PrintJob::page_height() const {
 
 bool PrintJob::begin() {
   if (begun_ || failed_) return false;
-  if (!printer_.supports(settings_.language) || !printer_.supports(settings_.paper)) return fail();
-  if (settings_.dpi != 300 && settings_.dpi != 600 && settings_.dpi != 1200) return fail();
-  if (settings_.dpi > printer_.max_dpi || settings_.copies == 0 || settings_.copies > 999) return fail();
+  if (!printer_.supports(settings_.language) || !printer_.supports(settings_.paper)) [[unlikely]] return fail();
+  if (settings_.dpi != 300 && settings_.dpi != 600 && settings_.dpi != 1200) [[unlikely]] return fail();
+  if (settings_.dpi > printer_.max_dpi || settings_.copies == 0 || settings_.copies > 999) [[unlikely]] return fail();
   begun_ = true;
   // The job name goes in quotes inside a PJL line: keep it printable and drop the quotes.
   char name[64];
@@ -96,16 +96,16 @@ bool PrintJob::page_header() {
 
 bool PrintJob::add_page(const PageBitmap& page) {
   if (!begun_ || finished_ || failed_) return false;
-  if (settings_.language != PrinterLanguage::Pcl) return fail();
-  if (page.width() == 0 || page.width() > page_width() || page.height() > page_height()) return fail();
-  if (!page_header()) return fail();
+  if (settings_.language != PrinterLanguage::Pcl) [[unlikely]] return fail();
+  if (page.width() == 0 || page.width() > page_width() || page.height() > page_height()) [[unlikely]] return fail();
+  if (!page_header()) [[unlikely]] return fail();
   bool ok = out_.put8(kEsc) && put_number("*t", settings_.dpi, "R");
   ok = ok && out_.put8(kEsc) && put("*p0X") && out_.put8(kEsc) && put("*p0Y");  // top left of the printable area
   ok = ok && out_.put8(kEsc) && put("*r1A") && out_.put8(kEsc) && put("*b2M");  // start raster graphics, PackBits rows
-  if (!ok) return fail();
+  if (!ok) [[unlikely]] return fail();
   const uint32_t stride = page.stride();
   ArrayView<uint8_t> packed = allocate_view<uint8_t>(allocator_, uint64_t{stride} + stride / 128 + 2);
-  if (packed.empty()) return fail();
+  if (packed.empty()) [[unlikely]] return fail();
   for (uint32_t y = 0; y < page.height() && ok; ++y) {
     const uint8_t* row = page.row(y);
     uint32_t used = stride;
@@ -119,7 +119,7 @@ bool PrintJob::add_page(const PageBitmap& page) {
   }
   release_view(allocator_, packed);
   ok = ok && out_.put8(kEsc) && put("*rB") && put("\f");  // end raster graphics, eject the page
-  if (!ok) return fail();
+  if (!ok) [[unlikely]] return fail();
   ++pages_;
   return true;
 }
@@ -128,15 +128,15 @@ bool PrintJob::add_page(const PageBitmap& page) {
 // printer prints. Only the pages from `first_page` to `last_page` (counted from 1; 0 for the last means to the end) are printed.
 bool PrintJob::add_text(StringView text, uint32_t first_page, uint32_t last_page) {
   if (!begun_ || finished_ || failed_) return false;
-  if (settings_.language != PrinterLanguage::Pcl) return fail();
+  if (settings_.language != PrinterLanguage::Pcl) [[unlikely]] return fail();
   const TextGeometry geometry = text_geometry(settings_.paper, settings_.landscape, printer_.unprintable_mm10);
-  if (!geometry.valid()) return fail();
+  if (!geometry.valid()) [[unlikely]] return fail();
   TextLayout layout(allocator_);
-  if (!layout.layout(text, geometry.columns, geometry.lines)) return fail();
+  if (!layout.layout(text, geometry.columns, geometry.lines)) [[unlikely]] return fail();
   if (first_page == 0) first_page = 1;
   if (last_page == 0 || last_page > layout.page_count()) last_page = layout.page_count();
   for (uint32_t page = first_page - 1; page < last_page; ++page) {
-    if (!page_header()) return fail();
+    if (!page_header()) [[unlikely]] return fail();
     // Latin-1 (Windows 19U), Courier-like fixed pitch at 10 cpi, 6 lpi, no top margin, LF as CR+LF.
     bool ok = out_.put8(kEsc) && put("(19U") && out_.put8(kEsc) && put("(s0p10h12v0s0b3T") && out_.put8(kEsc) && put("&l6D") && out_.put8(kEsc) &&
               put("&l0E") && out_.put8(kEsc) && put_number("&l", geometry.lines, "F") && out_.put8(kEsc) && put("&k2G") && out_.put8(kEsc) &&
@@ -146,7 +146,7 @@ bool PrintJob::add_text(StringView text, uint32_t first_page, uint32_t last_page
       ok = ok && out_.append(layout.line(page, line));
     }
     ok = ok && put("\f");
-    if (!ok) return fail();
+    if (!ok) [[unlikely]] return fail();
     ++pages_;
   }
   return true;
@@ -154,8 +154,8 @@ bool PrintJob::add_text(StringView text, uint32_t first_page, uint32_t last_page
 
 bool PrintJob::add_postscript(ConstByteView program) {
   if (!begun_ || finished_ || failed_) return false;
-  if (settings_.language != PrinterLanguage::PostScript) return fail();
-  if (!out_.append(program)) return fail();
+  if (settings_.language != PrinterLanguage::PostScript) [[unlikely]] return fail();
+  if (!out_.append(program)) [[unlikely]] return fail();
   ++pages_;  // (the program decides how many pages it prints; this counts programs)
   return true;
 }

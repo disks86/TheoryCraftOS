@@ -407,31 +407,31 @@ NtStatus VidMm::create(const AllocationDesc& requested, SharedPointer<Allocation
   // (kFeature2DepthCopies: what gathers its tiles into the device's image and back); its texels in the heaps floats, or 16-bit codes (tile_narrow DepthUnorm16: Direct3D's D16).
   const bool reserved_depth_buffer = reserved && (desc.flags & kAllocDepthStencil) && !(desc.flags & ~(kAllocDepthStencil | kAllocTexture));
   const bool reserved_texture = reserved && (((desc.flags & kAllocTexture) && !(desc.flags & ~(kAllocTexture | kAllocRenderTarget | kAllocStorageImage))) || reserved_depth_buffer);
-  if (reserved && (heap || requested.heap || (desc.flags & (kAllocQueryResult | kAllocConstantBuffer | kAllocHeap | kAllocShared))) ) return status::kInvalidParameter;
-  if (reserved && !reserved_texture && (!(desc.flags & (kAllocVertexBuffer | kAllocIndexBuffer | kAllocUnorderedAccess | kAllocStreamOutput)) || desc.size == 0 || desc.size % kTileBytes)) return status::kInvalidParameter;
-  if (desc.tile_narrow & ~(0xFFu | kTileStandardSwizzle)) return status::kInvalidParameter;
-  if ((desc.tile_narrow & kTileStandardSwizzle) && !reserved_texture) return status::kInvalidParameter;
+  if (reserved && (heap || requested.heap || (desc.flags & (kAllocQueryResult | kAllocConstantBuffer | kAllocHeap | kAllocShared))) ) [[unlikely]] return status::kInvalidParameter;
+  if (reserved && !reserved_texture && (!(desc.flags & (kAllocVertexBuffer | kAllocIndexBuffer | kAllocUnorderedAccess | kAllocStreamOutput)) || desc.size == 0 || desc.size % kTileBytes)) [[unlikely]] return status::kInvalidParameter;
+  if (desc.tile_narrow & ~(0xFFu | kTileStandardSwizzle)) [[unlikely]] return status::kInvalidParameter;
+  if ((desc.tile_narrow & kTileStandardSwizzle) && !reserved_texture) [[unlikely]] return status::kInvalidParameter;
   if (reserved_depth_buffer) {
     const uint32_t n = desc.tile_narrow & 0xFFu;
     if (desc.format != Format::D32Float || desc.samples != 1 || desc.kind == graphics::TextureKind::Texture3D || desc.kind == graphics::TextureKind::Texture2DMS ||
-        (desc.tile_narrow & kTileStandardSwizzle) || (n != 0 && n != static_cast<uint32_t>(NarrowLayout::DepthFloat32) && n != static_cast<uint32_t>(NarrowLayout::DepthUnorm16)))
+        (desc.tile_narrow & kTileStandardSwizzle) || (n != 0 && n != static_cast<uint32_t>(NarrowLayout::DepthFloat32) && n != static_cast<uint32_t>(NarrowLayout::DepthUnorm16))) [[unlikely]]
       return status::kInvalidParameter;
-    if (!(device_.info().features2 & graphics::kFeature2DepthCopies)) return status::kNotSupported;
+    if (!(device_.info().features2 & graphics::kFeature2DepthCopies)) [[unlikely]] return status::kNotSupported;
   } else if (desc.tile_narrow & 0xFFu) {
     // (a narrow layout: of an 8-bit four-channel image for R8 / R8G8, of a 16-bit one for R16 / R16G16 - what CopyBufferImage widens into)
     const uint32_t n = desc.tile_narrow & 0xFFu;
     const bool eight = n == static_cast<uint32_t>(NarrowLayout::R8) || n == static_cast<uint32_t>(NarrowLayout::R8G8);
     const bool sixteen = n == static_cast<uint32_t>(NarrowLayout::R16) || n == static_cast<uint32_t>(NarrowLayout::R16G16);
     if (!reserved_texture || (!eight && !sixteen) || (eight && desc.format != Format::A8B8G8R8 && desc.format != Format::X8B8G8R8) ||
-        (sixteen && desc.format != Format::A16B16G16R16 && desc.format != Format::A16B16G16R16Sint))
+        (sixteen && desc.format != Format::A16B16G16R16 && desc.format != Format::A16B16G16R16Sint)) [[unlikely]]
       return status::kInvalidParameter;
   }
   ReservedLayout tiles;
   if (reserved_texture && ((!dxgk::is_color(desc.format) && !dxgk::is_compressed(desc.format) && !reserved_depth_buffer) || desc.samples != 1 || desc.kind == graphics::TextureKind::Texture2DMS ||
-                           !reserved_layout(desc, &tiles) || tiles.total > 0xFFFFFFFFull))
+                           !reserved_layout(desc, &tiles) || tiles.total > 0xFFFFFFFFull)) [[unlikely]]
     return status::kInvalidParameter;
-  if (track_state && (requested.initial_state & ~kStateMask)) return status::kInvalidParameter;
-  if (desc.flags == 0 || (desc.flags & ~kKnownFlags)) return status::kInvalidParameter;
+  if (track_state && (requested.initial_state & ~kStateMask)) [[unlikely]] return status::kInvalidParameter;
+  if (desc.flags == 0 || (desc.flags & ~kKnownFlags)) [[unlikely]] return status::kInvalidParameter;
   const bool buffer = (desc.flags & (kAllocVertexBuffer | kAllocIndexBuffer | kAllocQueryResult | kAllocUnorderedAccess | kAllocStreamOutput | kAllocConstantBuffer | kAllocHeap)) != 0;
   // (a storage image: a sampled colour texture of one sample that is not sRGB or block-compressed, on a device with them; a cube's - or a cube array's - faces are an array to its
   // shaders on a device with kFeature2MipmappedLayers)
@@ -439,91 +439,91 @@ NtStatus VidMm::create(const AllocationDesc& requested, SharedPointer<Allocation
   const bool cube_kind = desc.kind == graphics::TextureKind::TextureCube || desc.kind == graphics::TextureKind::TextureCubeArray;
   if ((desc.flags & kAllocStorageImage) &&
       (buffer || !(desc.flags & kAllocTexture) || (desc.flags & ~(kAllocStorageImage | kAllocTexture | kAllocRenderTarget | kAllocShared)) || !dxgk::is_color(desc.format) || dxgk::is_srgb(desc.format) ||
-       desc.samples != 1))
+       desc.samples != 1)) [[unlikely]]
     return status::kInvalidParameter;
-  if ((desc.flags & kAllocStorageImage) && (!(device_.info().features2 & graphics::kFeature2StorageImages) || (cube_kind && !levels_anywhere))) return status::kNotSupported;
-  if (dxgk::is_single_channel(desc.format) && !(desc.flags & kAllocStaging) && !(device_.info().features2 & graphics::kFeature2SingleChannelFormats)) return status::kNotSupported;
-  if ((desc.flags & kAllocHeap) && ((desc.flags & ~kAllocShared) != kAllocHeap || heap || requested.heap)) return status::kInvalidParameter;      // (a heap may be shared: D3D12_HEAP_FLAG_SHARED)
-  if ((desc.flags & kAllocUnorderedAccess) && !(device_.info().features & graphics::kFeatureCompute)) return status::kNotSupported;
-  if ((desc.flags & kAllocStreamOutput) && !(device_.info().features & graphics::kFeatureStreamOutput)) return status::kNotSupported;
+  if ((desc.flags & kAllocStorageImage) && (!(device_.info().features2 & graphics::kFeature2StorageImages) || (cube_kind && !levels_anywhere))) [[unlikely]] return status::kNotSupported;
+  if (dxgk::is_single_channel(desc.format) && !(desc.flags & kAllocStaging) && !(device_.info().features2 & graphics::kFeature2SingleChannelFormats)) [[unlikely]] return status::kNotSupported;
+  if ((desc.flags & kAllocHeap) && ((desc.flags & ~kAllocShared) != kAllocHeap || heap || requested.heap)) [[unlikely]] return status::kInvalidParameter;      // (a heap may be shared: D3D12_HEAP_FLAG_SHARED)
+  if ((desc.flags & kAllocUnorderedAccess) && !(device_.info().features & graphics::kFeatureCompute)) [[unlikely]] return status::kNotSupported;
+  if ((desc.flags & kAllocStreamOutput) && !(device_.info().features & graphics::kFeatureStreamOutput)) [[unlikely]] return status::kNotSupported;
   uint64_t cpu_bytes = 0, device_bytes = 0;
   if (desc.flags & kAllocQueryResult) {
     // (results are written into system memory by the CPU: no device object)
-    if (desc.flags & ~(kAllocQueryResult | kAllocShared)) return status::kInvalidParameter;
-    if (!(device_.info().features & graphics::kFeatureOcclusionQueries)) return status::kNotSupported;
-    if (desc.size < 8 || desc.size > kMaxQueryResultBytes) return status::kInvalidParameter;
+    if (desc.flags & ~(kAllocQueryResult | kAllocShared)) [[unlikely]] return status::kInvalidParameter;
+    if (!(device_.info().features & graphics::kFeatureOcclusionQueries)) [[unlikely]] return status::kNotSupported;
+    if (desc.size < 8 || desc.size > kMaxQueryResultBytes) [[unlikely]] return status::kInvalidParameter;
     cpu_bytes = desc.size;
   } else if (desc.flags & kAllocHeap) {
-    if (desc.size < 256 || desc.size % 256 || desc.size > kMaxBufferBytes) return status::kInvalidParameter;
+    if (desc.size < 256 || desc.size % 256 || desc.size > kMaxBufferBytes) [[unlikely]] return status::kInvalidParameter;
     cpu_bytes = desc.size;
   } else if (desc.flags & kAllocConstantBuffer) {
     // (read by the CPU when a draw takes the constants: no device object)
-    if (desc.flags & ~(kAllocConstantBuffer | kAllocShared)) return status::kInvalidParameter;
-    if (desc.size < 16 || desc.size % 16 || desc.size > kMaxBufferBytes) return status::kInvalidParameter;
+    if (desc.flags & ~(kAllocConstantBuffer | kAllocShared)) [[unlikely]] return status::kInvalidParameter;
+    if (desc.size < 16 || desc.size % 16 || desc.size > kMaxBufferBytes) [[unlikely]] return status::kInvalidParameter;
     cpu_bytes = desc.size;
   } else if (buffer) {
-    if (desc.flags & (kAllocTexture | kAllocRenderTarget | kAllocDepthStencil | kAllocPresent | kAllocStaging)) return status::kInvalidParameter;
-    if (desc.size == 0 || desc.size > kMaxBufferBytes) return status::kInvalidParameter;
+    if (desc.flags & (kAllocTexture | kAllocRenderTarget | kAllocDepthStencil | kAllocPresent | kAllocStaging)) [[unlikely]] return status::kInvalidParameter;
+    if (desc.size == 0 || desc.size > kMaxBufferBytes) [[unlikely]] return status::kInvalidParameter;
     cpu_bytes = device_bytes = desc.size;
   } else {
-    if (desc.width == 0 || desc.height == 0 || desc.width > kMaxTextureDimension || desc.height > kMaxTextureDimension) return status::kInvalidParameter;
+    if (desc.width == 0 || desc.height == 0 || desc.width > kMaxTextureDimension || desc.height > kMaxTextureDimension) [[unlikely]] return status::kInvalidParameter;
     // (larger than the device's images can be: a size Direct3D allows that this adapter has not got)
-    if (!(desc.flags & kAllocStaging) && (desc.width > max_image_dimension() || desc.height > max_image_dimension())) return status::kNotSupported;
+    if (!(desc.flags & kAllocStaging) && (desc.width > max_image_dimension() || desc.height > max_image_dimension())) [[unlikely]] return status::kNotSupported;
     if (is_extra(desc.format) && !(desc.flags & kAllocStaging)) {
       // (the formats numbered from 64: what the device does with them, format_caps)
       const uint32_t caps = format_caps(desc.format);
       if (!(caps & graphics::kFormatSampled) || ((desc.flags & kAllocRenderTarget) && !(caps & graphics::kFormatRenderTarget)) || ((desc.flags & kAllocStorageImage) && !(caps & graphics::kFormatStorage)) ||
-          (desc.mip_levels > 1 && !(caps & graphics::kFormatMipmaps)) || (desc.samples > 1 && !(caps & graphics::kFormatMultisample)) || (desc.flags & kAllocPresent))
+          (desc.mip_levels > 1 && !(caps & graphics::kFormatMipmaps)) || (desc.samples > 1 && !(caps & graphics::kFormatMultisample)) || (desc.flags & kAllocPresent)) [[unlikely]]
         return status::kNotSupported;
     }
-    if (desc.mip_levels == 0 || desc.mip_levels > graphics::mip_level_limit({desc.width, desc.height})) return status::kInvalidParameter;
+    if (desc.mip_levels == 0 || desc.mip_levels > graphics::mip_level_limit({desc.width, desc.height})) [[unlikely]] return status::kInvalidParameter;
     const bool depth_flag = (desc.flags & kAllocDepthStencil) != 0;
-    if (depth_flag != dxgk::is_depth(desc.format)) return status::kInvalidParameter;
+    if (depth_flag != dxgk::is_depth(desc.format)) [[unlikely]] return status::kInvalidParameter;
     const bool compressed = dxgk::is_compressed(desc.format);
-    if (!depth_flag && !dxgk::is_color(desc.format) && !compressed) return status::kInvalidParameter;
+    if (!depth_flag && !dxgk::is_color(desc.format) && !compressed) [[unlikely]] return status::kInvalidParameter;
     // (block-compressed: sampled only - or staging memory - and of one sample)
-    if (compressed && ((desc.flags & ~(kAllocTexture | kAllocShared | kAllocStaging)) || ((desc.flags & kAllocStaging) != 0) == ((desc.flags & kAllocTexture) != 0) || desc.samples != 1))
+    if (compressed && ((desc.flags & ~(kAllocTexture | kAllocShared | kAllocStaging)) || ((desc.flags & kAllocStaging) != 0) == ((desc.flags & kAllocTexture) != 0) || desc.samples != 1)) [[unlikely]]
       return status::kInvalidParameter;
     if (desc.flags & kAllocStaging) {
-      if (desc.flags & ~(kAllocStaging | kAllocShared)) return status::kInvalidParameter;
-    } else if (!(desc.flags & (kAllocTexture | kAllocRenderTarget | kAllocDepthStencil | kAllocPresent))) {
+      if (desc.flags & ~(kAllocStaging | kAllocShared)) [[unlikely]] return status::kInvalidParameter;
+    } else if (!(desc.flags & (kAllocTexture | kAllocRenderTarget | kAllocDepthStencil | kAllocPresent))) [[unlikely]] {
       return status::kInvalidParameter;
     }
     // (a depth buffer, and one read as a texture too - kFeature2DepthTextures: shadow maps -, of one sample)
-    if (depth_flag && (desc.flags & ~(kAllocDepthStencil | kAllocShared | kAllocTexture))) return status::kInvalidParameter;
+    if (depth_flag && (desc.flags & ~(kAllocDepthStencil | kAllocShared | kAllocTexture))) [[unlikely]] return status::kInvalidParameter;
     if (depth_flag && (desc.flags & kAllocTexture)) {
       // (one of several samples: read through Texture2DMS units - kFeature3MultisampleDepthLoads)
-      if (desc.samples != 1 && !(device_.info().features3 & graphics::kFeature3MultisampleDepthLoads)) return status::kNotSupported;
-      if (!(device_.info().features2 & graphics::kFeature2DepthTextures)) return status::kNotSupported;
+      if (desc.samples != 1 && !(device_.info().features3 & graphics::kFeature3MultisampleDepthLoads)) [[unlikely]] return status::kNotSupported;
+      if (!(device_.info().features2 & graphics::kFeature2DepthTextures)) [[unlikely]] return status::kNotSupported;
     }
     if (dxgk::is_wide(desc.format)) {
       // (the wide formats: not presented; of several levels on a device with kFeature2MipmappedLayers)
-      if (desc.flags & kAllocPresent) return status::kInvalidParameter;
-      if (desc.mip_levels != 1 && !(desc.flags & kAllocStaging) && !levels_anywhere) return status::kNotSupported;
+      if (desc.flags & kAllocPresent) [[unlikely]] return status::kInvalidParameter;
+      if (desc.mip_levels != 1 && !(desc.flags & kAllocStaging) && !levels_anywhere) [[unlikely]] return status::kNotSupported;
       const uint32_t needed = dxgk::is_single_channel(desc.format) || is_extra(desc.format) ? 0u : dxgk::is_float(desc.format) ? graphics::kFeatureFloatFormats : dxgk::is_integer(desc.format) ? graphics::kFeatureIntegerFormats : (desc.format == Format::A16B16G16R16Snorm || desc.format == Format::A2B10G10R10) ? graphics::kFeatureSnormFormats : graphics::kFeatureUnorm16Formats;
-      if (!(desc.flags & kAllocStaging) && (device_.info().features & needed) != needed) return status::kNotSupported;
+      if (!(desc.flags & kAllocStaging) && (device_.info().features & needed) != needed) [[unlikely]] return status::kNotSupported;
     }
     if (dxgk::is_srgb(desc.format)) {
-      if (desc.flags & kAllocPresent) return status::kInvalidParameter;
-      if (!(desc.flags & kAllocStaging) && !(device_.info().features & graphics::kFeatureSrgbFormats)) return status::kNotSupported;
+      if (desc.flags & kAllocPresent) [[unlikely]] return status::kInvalidParameter;
+      if (!(desc.flags & kAllocStaging) && !(device_.info().features & graphics::kFeatureSrgbFormats)) [[unlikely]] return status::kNotSupported;
     }
     // (several levels: of a sampled 2D texture (maybe a storage image) or staging memory on any device; of a render target, a depth buffer, or a volume, an array or a cube, on a device
     // with kFeature2MipmappedLayers)
     if (desc.mip_levels > 1) {
-      if (desc.flags & kAllocPresent) return status::kInvalidParameter;
+      if (desc.flags & kAllocPresent) [[unlikely]] return status::kInvalidParameter;
       const bool plain = !(desc.flags & ~(kAllocTexture | kAllocShared | kAllocStorageImage)) && desc.kind == graphics::TextureKind::Texture2D;
-      if (!plain && !(desc.flags & kAllocStaging) && !levels_anywhere) return status::kNotSupported;
+      if (!plain && !(desc.flags & kAllocStaging) && !levels_anywhere) [[unlikely]] return status::kNotSupported;
     }
     if (desc.samples != 1) {
       // (a multisampled target: the device keeps the samples, the system keeps nothing. A colour target is a texture too where the device reads its samples - kFeature3MultisampleLoads;
       // a depth buffer with kFeature3MultisampleDepthLoads, above -; an array of them of up to kMaxTextureLayers layers on a device with kFeature3MultisampleArrays)
       const graphics::DeviceInfo info = device_.info();
-      if (!(info.features & graphics::kFeatureMultisample) || desc.samples >= 32 || !(info.sample_counts >> desc.samples & 1)) return status::kNotSupported;
+      if (!(info.features & graphics::kFeatureMultisample) || desc.samples >= 32 || !(info.sample_counts >> desc.samples & 1)) [[unlikely]] return status::kNotSupported;
       if ((depth_flag ? (desc.flags & ~(kAllocShared | kAllocTexture)) != kAllocDepthStencil : (desc.flags & ~(kAllocTexture | kAllocShared)) != kAllocRenderTarget) || desc.mip_levels != 1 ||
           (desc.kind != graphics::TextureKind::Texture2D && desc.kind != graphics::TextureKind::Texture2DArray) || desc.layers == 0 || desc.layers > graphics::kMaxTextureLayers ||
-          (desc.kind == graphics::TextureKind::Texture2D && desc.layers != 1) || dxgk::is_wide(desc.format))
+          (desc.kind == graphics::TextureKind::Texture2D && desc.layers != 1) || dxgk::is_wide(desc.format)) [[unlikely]]
         return status::kInvalidParameter;
-      if (desc.kind == graphics::TextureKind::Texture2DArray && (!(info.features3 & graphics::kFeature3MultisampleArrays) || !(info.features2 & graphics::kFeature2LayeredTargets))) return status::kNotSupported;
+      if (desc.kind == graphics::TextureKind::Texture2DArray && (!(info.features3 & graphics::kFeature3MultisampleArrays) || !(info.features2 & graphics::kFeature2LayeredTargets))) [[unlikely]] return status::kNotSupported;
       device_bytes = uint64_t{desc.width} * desc.height * desc.samples * desc.layers * (depth_flag ? (desc.format == Format::D24S8 ? 5 : 4) : 4);
       goto sized;
     }
@@ -532,18 +532,18 @@ NtStatus VidMm::create(const AllocationDesc& requested, SharedPointer<Allocation
       // staging memory; of any colour format but the block-compressed ones, which are sampled only; the wide ones the devices take as layers of Vec4s)
       const uint32_t colour_flags = kAllocTexture | kAllocShared | kAllocRenderTarget | kAllocStorageImage;
       const bool staging = (desc.flags & kAllocStaging) != 0;
-      if (desc.kind == graphics::TextureKind::Texture2DMS || static_cast<uint32_t>(desc.kind) > static_cast<uint32_t>(graphics::TextureKind::TextureCubeArray)) return status::kInvalidParameter;
+      if (desc.kind == graphics::TextureKind::Texture2DMS || static_cast<uint32_t>(desc.kind) > static_cast<uint32_t>(graphics::TextureKind::TextureCubeArray)) [[unlikely]] return status::kInvalidParameter;
       if (staging ? depth_flag
           : depth_flag ? (desc.flags & ~(kAllocDepthStencil | kAllocShared | kAllocTexture)) || desc.kind == graphics::TextureKind::Texture3D
-                       : (desc.flags & ~colour_flags) || !(desc.flags & kAllocTexture) || (compressed && (desc.flags & (kAllocRenderTarget | kAllocStorageImage))))
+                       : (desc.flags & ~colour_flags) || !(desc.flags & kAllocTexture) || (compressed && (desc.flags & (kAllocRenderTarget | kAllocStorageImage)))) [[unlikely]]
         return status::kInvalidParameter;
       if (desc.layers == 0 || desc.layers > graphics::kMaxTextureLayers || (desc.kind == graphics::TextureKind::TextureCube && desc.layers != 6) ||
-          (desc.kind == graphics::TextureKind::TextureCubeArray && desc.layers % 6 != 0) || (cube_kind && desc.width != desc.height))
+          (desc.kind == graphics::TextureKind::TextureCubeArray && desc.layers % 6 != 0) || (cube_kind && desc.width != desc.height)) [[unlikely]]
         return status::kInvalidParameter;
-      if (!staging && !(device_.info().features & graphics::kFeatureTextureKinds)) return status::kNotSupported;
-      if (!staging && desc.kind == graphics::TextureKind::TextureCubeArray && !levels_anywhere) return status::kNotSupported;
-      if ((desc.flags & (kAllocRenderTarget | kAllocDepthStencil)) && !(device_.info().features2 & graphics::kFeature2LayeredTargets)) return status::kNotSupported;
-    } else if (desc.layers != 1) {
+      if (!staging && !(device_.info().features & graphics::kFeatureTextureKinds)) [[unlikely]] return status::kNotSupported;
+      if (!staging && desc.kind == graphics::TextureKind::TextureCubeArray && !levels_anywhere) [[unlikely]] return status::kNotSupported;
+      if ((desc.flags & (kAllocRenderTarget | kAllocDepthStencil)) && !(device_.info().features2 & graphics::kFeature2LayeredTargets)) [[unlikely]] return status::kNotSupported;
+    } else if (desc.layers != 1) [[unlikely]] {
       return status::kInvalidParameter;
     }
     const uint64_t total = image_bytes(desc);
@@ -562,17 +562,17 @@ sized:
   const bool placed = requested.heap != 0;
   if (placed) {
     // (its backing is part of the heap's memory: what can be in a heap are the things whose contents are the backing)
-    if (!heap || !heap->is_heap() || &heap->manager() != this || (desc.flags & kAllocShared)) return status::kInvalidParameter;
-    if (desc.samples != 1 || (desc.flags & kAllocDepthStencil)) return status::kNotSupported;   // (these have no backing to share)
-    if (requested.heap_offset % 16 || requested.heap_offset > heap->desc().size || cpu_bytes == 0 || cpu_bytes > heap->desc().size - requested.heap_offset) return status::kInvalidParameter;
-  } else if (cpu_bytes > system_limit_ || system_bytes_ > system_limit_ - cpu_bytes) {
+    if (!heap || !heap->is_heap() || &heap->manager() != this || (desc.flags & kAllocShared)) [[unlikely]] return status::kInvalidParameter;
+    if (desc.samples != 1 || (desc.flags & kAllocDepthStencil)) [[unlikely]] return status::kNotSupported;   // (these have no backing to share)
+    if (requested.heap_offset % 16 || requested.heap_offset > heap->desc().size || cpu_bytes == 0 || cpu_bytes > heap->desc().size - requested.heap_offset) [[unlikely]] return status::kInvalidParameter;
+  } else if (cpu_bytes > system_limit_ || system_bytes_ > system_limit_ - cpu_bytes) [[unlikely]] {
     return status::kGraphicsNoVideoMemory;
   }
 
   SharedPointer<Allocation> a = SharedPointer<Allocation>::make(allocator_, *this, allocator_, desc, next_id_);
-  if (!a) return status::kNoMemory;
+  if (!a) [[unlikely]] return status::kNoMemory;
   if (placed) {
-    if (!heap->placed_.push_back(a.get())) return status::kNoMemory;
+    if (!heap->placed_.push_back(a.get())) [[unlikely]] return status::kNoMemory;
     a->heap_ = heap;
     a->heap_offset_ = requested.heap_offset;
     a->cpu_ = heap->cpu_.subview(requested.heap_offset, cpu_bytes);   // (shared, not owned)
@@ -580,17 +580,17 @@ sized:
   } else if (cpu_bytes >= CpuBacking::kPage) {
     // (a block of pages a process can be shown on a lock: CpuBacking)
     a->cpu_block_ = CpuBacking::make(allocator_, cpu_bytes);
-    if (!a->cpu_block_) return status::kNoMemory;
+    if (!a->cpu_block_) [[unlikely]] return status::kNoMemory;
     a->cpu_ = a->cpu_block_->bytes().first(cpu_bytes);
   } else if (cpu_bytes) {
     a->cpu_ = allocate_view<uint8_t>(allocator_, cpu_bytes, 16);
-    if (a->cpu_.empty()) return status::kNoMemory;
+    if (a->cpu_.empty()) [[unlikely]] return status::kNoMemory;
     a->cpu_.fill(0);
   }
   ++next_id_;
   if (reserved)
     for (uint64_t i = 0, count = reserved_texture ? tiles.total : desc.size / kTileBytes; i < count; ++i)
-      if (!a->tiles_.push_back(Allocation::TileBinding())) return status::kNoMemory;
+      if (!a->tiles_.push_back(Allocation::TileBinding())) [[unlikely]] return status::kNoMemory;
   a->reserved_ = reserved;
   a->state_tracked_ = track_state;
   a->state_ = track_state ? requested.initial_state : 0;
@@ -637,10 +637,10 @@ CpuBacking* CpuBacking::make(allocators::IAllocator& allocator, uint64_t bytes) 
   if (bytes == 0 || bytes > ~uint64_t{0} - (kPage - 1)) return nullptr;
   const uint64_t capacity = (bytes + kPage - 1) & ~(kPage - 1);
   uint8_t* storage = static_cast<uint8_t*>(allocator.allocate_aligned(capacity, kPage));
-  if (!storage) return nullptr;
+  if (!storage) [[unlikely]] return nullptr;
   ByteView(storage, capacity).fill(0);
   void* memory = allocator.allocate_aligned(sizeof(CpuBacking), alignof(CpuBacking));
-  if (!memory) {
+  if (!memory) [[unlikely]] {
     allocator.deallocate(storage);
     return nullptr;
   }
@@ -750,7 +750,7 @@ bool VidMm::move_depth_planes(Allocation& a, bool to_device) {
       if (!a.subresource_range(level, layer, &offset, &bytes) || !a.cpu_.try_subview(offset, bytes, &range) || !range.try_cast<float>(&depth)) return false;
       const bool ok = to_device ? a.image_->write_depth_subresource(level, layer, ArrayView<const float>(depth.data(), depth.size()), ArrayView<const uint8_t>())
                                 : a.image_->read_depth_subresource(level, layer, depth, ArrayView<uint8_t>());
-      if (!ok) return false;
+      if (!ok) [[unlikely]] return false;
     }
   return true;
 }
@@ -866,15 +866,15 @@ void VidMm::push_residency(Allocation& a) {
 }
 
 NtStatus VidMm::map_tiles(Allocation& reserved, uint32_t first, const SharedPointer<Allocation>& heap, uint64_t heap_offset, uint32_t count) {
-  if (!reserved.reserved_ || count == 0 || first > reserved.tiles_.count() || count > reserved.tiles_.count() - first) return status::kInvalidParameter;
-  if (heap && (!heap->is_heap() || &heap->manager() != this || heap_offset % kTileBytes || heap_offset > heap->desc().size || uint64_t{count} * kTileBytes > heap->desc().size - heap_offset))
+  if (!reserved.reserved_ || count == 0 || first > reserved.tiles_.count() || count > reserved.tiles_.count() - first) [[unlikely]] return status::kInvalidParameter;
+  if (heap && (!heap->is_heap() || &heap->manager() != this || heap_offset % kTileBytes || heap_offset > heap->desc().size || uint64_t{count} * kTileBytes > heap->desc().size - heap_offset)) [[unlikely]]
     return status::kInvalidParameter;
   // (what the GPU wrote through the old mapping goes to the old places first: the new mapping shows what is at the new ones)
-  if (reserved.gpu_newer_ && !read_back(reserved)) return status::kInvalidDeviceState;
+  if (reserved.gpu_newer_ && !read_back(reserved)) [[unlikely]] return status::kInvalidDeviceState;
   if (heap) {
     bool known = false;
     for (const Allocation* u : heap->tile_users_) known = known || u == &reserved;
-    if (!known && !heap->tile_users_.push_back(&reserved)) return status::kNoMemory;
+    if (!known && !heap->tile_users_.push_back(&reserved)) [[unlikely]] return status::kNoMemory;
   }
   List<SharedPointer<Allocation>> old_heaps(allocator_);   // (the other heaps tiles leave: few)
   for (uint32_t i = 0; i < count; ++i) {
@@ -882,7 +882,7 @@ NtStatus VidMm::map_tiles(Allocation& reserved, uint32_t first, const SharedPoin
     if (b.heap && b.heap != heap) {
       bool listed = false;
       for (const SharedPointer<Allocation>& o : old_heaps) listed = listed || o == b.heap;
-      if (!listed && !old_heaps.push_back(b.heap)) return status::kNoMemory;
+      if (!listed && !old_heaps.push_back(b.heap)) [[unlikely]] return status::kNoMemory;
     }
     b.heap = heap;
     b.offset = heap_offset + uint64_t{i} * kTileBytes;
@@ -895,8 +895,8 @@ NtStatus VidMm::map_tiles(Allocation& reserved, uint32_t first, const SharedPoin
 bool VidMm::copy_tiles(Allocation& reserved, uint32_t first, uint32_t count, Allocation& buffer, uint64_t offset, bool to_buffer) {
   if (!reserved.reserved_ || first > reserved.tiles_.count() || count > reserved.tiles_.count() - first || offset > buffer.cpu_.size() || uint64_t{count} * kTileBytes > buffer.cpu_.size() - offset)
     return false;
-  if (!read_back(buffer)) return false;
-  if (reserved.gpu_newer_ && !read_back(reserved)) return false;   // (its writes go into the heaps first)
+  if (!read_back(buffer)) [[unlikely]] return false;
+  if (reserved.gpu_newer_ && !read_back(reserved)) [[unlikely]] return false;   // (its writes go into the heaps first)
   for (uint32_t i = 0; i < count; ++i) {
     const Allocation::TileBinding& b = reserved.tiles_[first + i];
     if (b.heap) flush_heap_writers(*b.heap, &reserved);
@@ -946,7 +946,7 @@ bool VidMm::upload_contents(Allocation& a) {
     const bool ok = lo >= hi || mapped.subview(lo, hi - lo).copy_from(ConstByteView(a.cpu_).subview(lo, hi - lo));
     if (lo == 0 && hi == size) a.buffer_->unmap();
     else a.buffer_->unmap_range(lo, hi - lo);
-    if (!ok) return false;
+    if (!ok) [[unlikely]] return false;
     a.stale_none();
     return true;
   }
@@ -964,12 +964,12 @@ bool VidMm::upload_contents(Allocation& a) {
   // (every layer of every level, a 2D image of its own: IImage::write_subresource, or the _float form for the wide formats)
   const Format f = a.desc_.format;
   if (dxgk::is_compressed(f)) {
-    if (!upload_compressed(a)) return false;
+    if (!upload_compressed(a)) [[unlikely]] return false;
     a.stale_none();
     return true;
   }
   if (is_packed32(f)) {
-    if (!upload_packed32(a)) return false;
+    if (!upload_packed32(a)) [[unlikely]] return false;
     a.stale_none();
     return true;
   }
@@ -981,7 +981,7 @@ bool VidMm::upload_contents(Allocation& a) {
       uint64_t offset = 0, bytes = 0;
       if (!a.subresource_range(level, layer, &offset, &bytes)) return false;
       ConstByteView range;
-      if (!ConstByteView(a.cpu_).try_subview(offset, bytes, &range)) return false;
+      if (!ConstByteView(a.cpu_).try_subview(offset, bytes, &range)) [[unlikely]] return false;
       bool ok;
       if (wide) {
         ArrayView<graphics::Vec4> values;
@@ -989,7 +989,7 @@ bool VidMm::upload_contents(Allocation& a) {
         if (!scratch_.put_zeros(pixels * sizeof(graphics::Vec4)) || !scratch_.writable_view().try_cast<graphics::Vec4>(&values)) return false;
         ByteReader in(range);
         for (graphics::Vec4& c : values) c = graphics::decode_wide_pixel(device_format, in);
-        if (!in.ok()) return false;
+        if (!in.ok()) [[unlikely]] return false;
         ok = a.image_->write_subresource_float(level, layer, ArrayView<const graphics::Vec4>(values.data(), values.size()));
       } else {
         ArrayView<uint32_t> source;
@@ -997,7 +997,7 @@ bool VidMm::upload_contents(Allocation& a) {
         ArrayView<const uint32_t> words(source.data(), source.size());
         if (convert) {
           scratch_.clear();
-          if (!scratch_.put_zeros(bytes)) return false;
+          if (!scratch_.put_zeros(bytes)) [[unlikely]] return false;
           ArrayView<uint32_t> converted;
           if (!as_words(scratch_.writable_view(), &converted)) return false;
           for (uint64_t i = 0; i < converted.size(); ++i) converted[i] = to_logical(f, source[i]);
@@ -1030,7 +1030,7 @@ bool VidMm::upload_compressed(Allocation& a) {
       uint64_t offset = 0, bytes = 0;
       if (!a.subresource_range(level, layer, &offset, &bytes)) return false;
       ConstByteView blocks;
-      if (!ConstByteView(a.cpu_).try_subview(offset, bytes, &blocks)) return false;
+      if (!ConstByteView(a.cpu_).try_subview(offset, bytes, &blocks)) [[unlikely]] return false;
       const uint32_t w = graphics::mip_extent(a.desc_.width, level), h = graphics::mip_extent(a.desc_.height, level);
       bool ok;
       if (native) {
@@ -1104,13 +1104,13 @@ bool VidMm::upload_packed32(Allocation& a) {
       uint32_t count = 0;
       for (; lacks(level, layer + count, &offset, &bytes); ++count) {
         ConstByteView source;
-        if (!ConstByteView(a.cpu_).try_subview(offset, bytes, &source)) return false;
+        if (!ConstByteView(a.cpu_).try_subview(offset, bytes, &source)) [[unlikely]] return false;
         const uint64_t texels = bytes / texel, at = scratch_.size();
         ArrayView<uint32_t> pixels;
         if (!scratch_.put_zeros(texels * 4) || !as_words(scratch_.writable_view().subview(at, texels * 4), &pixels)) return false;
         ByteReader in(source);
         for (uint32_t& p : pixels) p = graphics::packed32_to_argb(gf, texel == 1 ? in.u8() : in.le16());
-        if (!in.ok()) return false;
+        if (!in.ok()) [[unlikely]] return false;
       }
       ArrayView<uint32_t> all;
       if (!as_words(scratch_.writable_view(), &all)) return false;
@@ -1135,14 +1135,14 @@ bool VidMm::read_back_packed32(Allocation& a) {
       scratch_.clear();
       ArrayView<uint32_t> pixels;
       if (!scratch_.put_zeros(count * 4) || !as_words(scratch_.writable_view(), &pixels)) return false;
-      if (!a.image_->read_subresource(level, layer, pixels)) return false;
+      if (!a.image_->read_subresource(level, layer, pixels)) [[unlikely]] return false;
       ByteWriter out(to);
       for (const uint32_t p : pixels) {
         const uint32_t v = graphics::packed32_from_argb(gf, p);
         if (texel == 1) out.u8(static_cast<uint8_t>(v));
         else out.le16(static_cast<uint16_t>(v));
       }
-      if (!out.ok()) return false;
+      if (!out.ok()) [[unlikely]] return false;
     }
   return true;
 }
@@ -1151,7 +1151,7 @@ bool VidMm::read_back_range(Allocation& a, uint64_t offset, uint64_t size) {
   // (a buffer the GPU wrote, of its own: that part of the device's contents into the backing - the rest stays the device's, and the allocation stays GPU-newer;
   // anything else: as read_back)
   if (!a.gpu_newer_ || !a.buffer_ || a.reserved_ || a.heap_) return read_back(a);
-  if (!a.buffer_->read_back()) return false;
+  if (!a.buffer_->read_back()) [[unlikely]] return false;
   ConstByteView mapped = a.buffer_->map();
   const uint64_t limit = a.cpu_.size() < mapped.size() ? a.cpu_.size() : mapped.size();
   if (offset > limit || size > limit - offset) return read_back(a);
@@ -1170,9 +1170,9 @@ bool VidMm::read_back(Allocation& a) {
   }
   if (a.buffer_) {
     // (a storage buffer a compute shader wrote: the device's contents come back into the backing)
-    if (!a.buffer_->read_back()) return false;
+    if (!a.buffer_->read_back()) [[unlikely]] return false;
     ConstByteView mapped = a.buffer_->map();
-    if (!a.cpu_.copy_from(mapped.first(a.cpu_.size() < mapped.size() ? a.cpu_.size() : mapped.size()))) return false;
+    if (!a.cpu_.copy_from(mapped.first(a.cpu_.size() < mapped.size() ? a.cpu_.size() : mapped.size()))) [[unlikely]] return false;
     if (a.reserved_) settle_tiles(a);
     a.gpu_newer_ = false;
     return true;
@@ -1191,7 +1191,7 @@ bool VidMm::read_back(Allocation& a) {
   // (every layer of every level - on a device without kFeature2MipmappedLayers, the levels above 0 of a storage image only, the only ones its shaders could have written)
   const Format f = a.desc_.format;
   if (is_packed32(f)) {
-    if (!read_back_packed32(a)) return false;
+    if (!read_back_packed32(a)) [[unlikely]] return false;
     a.gpu_newer_ = false;
     if (a.reserved_) settle_tiles(a);
     return true;
@@ -1210,23 +1210,23 @@ bool VidMm::read_back(Allocation& a) {
         ArrayView<graphics::Vec4> values;
         scratch_.clear();
         if (!scratch_.put_zeros(pixels * sizeof(graphics::Vec4)) || !scratch_.writable_view().try_cast<graphics::Vec4>(&values)) return false;
-        if (!a.image_->read_subresource_float(level, layer, values)) return false;
+        if (!a.image_->read_subresource_float(level, layer, values)) [[unlikely]] return false;
         ByteWriter out(range);
         for (const graphics::Vec4& c : values) graphics::encode_wide_pixel(device_format, c, out);
-        if (!out.ok()) return false;
+        if (!out.ok()) [[unlikely]] return false;
         continue;
       }
       ArrayView<uint32_t> backing;
       if (!as_words(range, &backing)) return false;
       if (is_plain_bgra(f)) {
-        if (!a.image_->read_subresource(level, layer, backing)) return false;
+        if (!a.image_->read_subresource(level, layer, backing)) [[unlikely]] return false;
         continue;
       }
       scratch_.clear();
-      if (!scratch_.put_zeros(backing.size() * 4)) return false;
+      if (!scratch_.put_zeros(backing.size() * 4)) [[unlikely]] return false;
       ArrayView<uint32_t> logical;
       if (!as_words(scratch_.writable_view(), &logical)) return false;
-      if (!a.image_->read_subresource(level, layer, logical)) return false;
+      if (!a.image_->read_subresource(level, layer, logical)) [[unlikely]] return false;
       for (uint64_t i = 0; i < backing.size(); ++i) backing[i] = from_logical(f, logical[i]);
     }
   }
@@ -1338,7 +1338,7 @@ uint64_t mirror_subresource_count(const Allocation& mirror) {
 }  // namespace
 
 NtStatus VidMm::set_mirror(Allocation& mirror, ArrayView<const SharedPointer<Allocation>> sources, uint32_t mode, uint32_t channels, ArrayView<const uint32_t> subresources) {
-  if (mode & ~(kMirrorInteger | kMirrorWriteBack) || channels > 0xF) return status::kInvalidParameter;
+  if (mode & ~(kMirrorInteger | kMirrorWriteBack) || channels > 0xF) [[unlikely]] return status::kInvalidParameter;
   if (sources.empty()) {
     mirror.mirror_sources_.clear();
     mirror.mirror_mode_ = mirror.mirror_channels_ = 0;
@@ -1352,22 +1352,22 @@ NtStatus VidMm::set_mirror(Allocation& mirror, ArrayView<const SharedPointer<All
   const bool array = m.kind == graphics::TextureKind::Texture2DArray || volume;
   // (the mirror's subresources in order, levels first (mirror_place); a mirror of several levels needs subresources of its sources)
   if (!mirror.is_image() || mirror.is_mirror() || mirror.placed() || mirror.reserved_ || !(m.flags & kAllocTexture) || m.mip_levels < 1 || m.samples != 1 || layout.family == 0 ||
-      (!array && m.kind != graphics::TextureKind::Texture2D) || sources.size() != mirror_subresource_count(mirror) || ((m.mip_levels > 1 || volume) && subresources.empty()))
+      (!array && m.kind != graphics::TextureKind::Texture2D) || sources.size() != mirror_subresource_count(mirror) || ((m.mip_levels > 1 || volume) && subresources.empty())) [[unlikely]]
     return status::kInvalidParameter;
   // (a mirror that writes back is a render target or a storage image - an array of them gives each layer to its source; one channel at least goes back)
-  if ((mode & kMirrorWriteBack) && (!(m.flags & (kAllocRenderTarget | kAllocStorageImage)) || channels == 0)) return status::kInvalidParameter;
+  if ((mode & kMirrorWriteBack) && (!(m.flags & (kAllocRenderTarget | kAllocStorageImage)) || channels == 0)) [[unlikely]] return status::kInvalidParameter;
   // (each source's subresource: level 0 of a 2D image, or - kFeature2MipmappedLayers - a level and layer of any image of one sample, of the mirror's size)
-  if (!subresources.empty() && (subresources.size() != sources.size() || !(device_.info().features2 & graphics::kFeature2MipmappedLayers))) return status::kInvalidParameter;
+  if (!subresources.empty() && (subresources.size() != sources.size() || !(device_.info().features2 & graphics::kFeature2MipmappedLayers))) [[unlikely]] return status::kInvalidParameter;
   for (uint64_t i = 0; i < sources.size(); ++i) {
     const SharedPointer<Allocation>& source = sources[i];
-    if (!source || &source->manager() != this || source.get() == &mirror || !source->is_image() || source->is_mirror()) return status::kInvalidParameter;
+    if (!source || &source->manager() != this || source.get() == &mirror || !source->is_image() || source->is_mirror()) [[unlikely]] return status::kInvalidParameter;
     const AllocationDesc& d = source->desc_;
     const uint32_t level = subresources.empty() ? 0 : subresources[i] & 0xFFFF, layer = subresources.empty() ? 0 : subresources[i] >> 16;
     uint32_t mirror_level = 0, mirror_layer = 0;
-    if (!mirror_place(mirror, i, &mirror_level, &mirror_layer)) return status::kInvalidParameter;
-    if (subresources.empty() ? (d.kind != graphics::TextureKind::Texture2D || d.mip_levels != 1) : (level >= d.mip_levels || layer >= source->level_layers(level))) return status::kInvalidParameter;
+    if (!mirror_place(mirror, i, &mirror_level, &mirror_layer)) [[unlikely]] return status::kInvalidParameter;
+    if (subresources.empty() ? (d.kind != graphics::TextureKind::Texture2D || d.mip_levels != 1) : (level >= d.mip_levels || layer >= source->level_layers(level))) [[unlikely]] return status::kInvalidParameter;
     if (d.samples != 1 || graphics::mip_extent(d.width, level) != graphics::mip_extent(m.width, mirror_level) || graphics::mip_extent(d.height, level) != graphics::mip_extent(m.height, mirror_level) ||
-        mirror_layout(d.format).family != layout.family)
+        mirror_layout(d.format).family != layout.family) [[unlikely]]
       return status::kInvalidParameter;
   }
   List<Allocation::MirrorSource> made(allocator_);
@@ -1375,12 +1375,12 @@ NtStatus VidMm::set_mirror(Allocation& mirror, ArrayView<const SharedPointer<All
     Allocation::MirrorSource ms;
     ms.source = sources[i];
     if (!subresources.empty()) ms.level = subresources[i] & 0xFFFF, ms.layer = subresources[i] >> 16;
-    if (!made.push_back(util::move(ms))) return status::kNoMemory;
+    if (!made.push_back(util::move(ms))) [[unlikely]] return status::kNoMemory;
   }
   mirror.mirror_sources_.clear();
   for (Allocation::MirrorSource& ms : made.view()) {
     ms.source->mirrored_ = true;
-    if (!mirror.mirror_sources_.push_back(util::move(ms))) {
+    if (!mirror.mirror_sources_.push_back(util::move(ms))) [[unlikely]] {
       mirror.mirror_sources_.clear();
       return status::kNoMemory;
     }
@@ -1418,13 +1418,13 @@ bool VidMm::refresh_mirror(Allocation& mirror, bool may_read_back, bool* stale) 
         if (stale) *stale = true;
         continue;
       }
-      if (!read_back(source)) return false;
+      if (!read_back(source)) [[unlikely]] return false;
     }
     ByteView to;
     ConstByteView from;
     uint64_t at = 0, bytes = 0;
     if (!source.subresource_range(ms.level, ms.layer, &at, &bytes) || bytes != layer_bytes) return false;
-    if (!mirror.cpu_.try_subview(mirror_at, layer_bytes, &to) || !ConstByteView(source.cpu_).try_subview(at, layer_bytes, &from) || !to.copy_from(from)) return false;
+    if (!mirror.cpu_.try_subview(mirror_at, layer_bytes, &to) || !ConstByteView(source.cpu_).try_subview(at, layer_bytes, &from) || !to.copy_from(from)) [[unlikely]] return false;
     if ((mirror.mirror_mode_ & kMirrorInteger) && layout.channels == 4)   // (a widened image's alpha as the integer view's one; a one- or two-channel image has no alpha)
       for (uint64_t at = 0; at < layer_bytes; at += pixel) set_integer_alpha(to.subview(at, pixel), layout.channel_bytes);
     ms.seen = source.version_;
@@ -1442,16 +1442,16 @@ bool VidMm::write_back_mirror(Allocation& mirror) {
   // (each subresource to its source: a mirror of one source has one)
   for (uint64_t layer = 0; layer < mirror.mirror_sources_.count(); ++layer) {
     Allocation& source = *mirror.mirror_sources_[layer].source;
-    if (!read_back(source)) return false;
+    if (!read_back(source)) [[unlikely]] return false;
     ByteView to;
     ConstByteView from;
     uint64_t at = 0, sub_bytes = 0, mirror_at = 0, bytes = 0;
     if (!mirror_subresource(mirror, layer, &mirror_at, &bytes)) return false;
     if (!source.subresource_range(mirror.mirror_sources_[layer].level, mirror.mirror_sources_[layer].layer, &at, &sub_bytes) || sub_bytes != bytes) return false;
-    if (!source.cpu_.try_subview(at, bytes, &to) || !ConstByteView(mirror.cpu_).try_subview(mirror_at, bytes, &from)) return false;
+    if (!source.cpu_.try_subview(at, bytes, &to) || !ConstByteView(mirror.cpu_).try_subview(mirror_at, bytes, &from)) [[unlikely]] return false;
     for (uint64_t at = 0; at < bytes; at += pixel)
       for (uint32_t c = 0; c < layout.channels; ++c)
-        if ((mirror.mirror_channels_ >> c & 1) && !to.subview(at + c * channel, channel).copy_from(from.subview(at + c * channel, channel))) return false;
+        if ((mirror.mirror_channels_ >> c & 1) && !to.subview(at + c * channel, channel).copy_from(from.subview(at + c * channel, channel))) [[unlikely]] return false;
     note_cpu_write(source);
     mirror.mirror_sources_[layer].seen = source.version_;   // (the mirror holds what it gave)
   }
@@ -1460,11 +1460,11 @@ bool VidMm::write_back_mirror(Allocation& mirror) {
 
 bool VidMm::switch_alias(Allocation& outgoing, Allocation& incoming) {
   if (!outgoing.heap_ || outgoing.heap_ != incoming.heap_) return false;
-  if (outgoing.gpu_newer_ && !read_back(outgoing)) return false;
+  if (outgoing.gpu_newer_ && !read_back(outgoing)) [[unlikely]] return false;
   // The memory holds the outgoing allocation's contents now; every allocation that shares any of it has a device object that does not.
   for (Allocation* other : outgoing.heap_->placed_)
     if (other != &outgoing && overlaps(outgoing, *other)) {
-      if (other->gpu_newer_ && !read_back(*other)) return false;   // (what the GPU wrote there before: kept where it does not overlap)
+      if (other->gpu_newer_ && !read_back(*other)) [[unlikely]] return false;   // (what the GPU wrote there before: kept where it does not overlap)
       other->stale_all(), other->cpu_written_ = true;
       ++other->version_;
     }
@@ -1514,24 +1514,24 @@ void VidMm::trim() {
 
 NtStatus VidMm::make_resident(Allocation& a) {
   a.last_use_ = ++clock_;
-  if (!a.can_be_resident()) return status::kInvalidParameter;
+  if (!a.can_be_resident()) [[unlikely]] return status::kInvalidParameter;
   if (a.resident()) {
-    if (a.device_stale_ && !upload(a)) return status::kInvalidDeviceState;
+    if (a.device_stale_ && !upload(a)) [[unlikely]] return status::kInvalidDeviceState;
     return status::kSuccess;
   }
-  if (!evict_for(a.device_bytes_, &a)) return status::kGraphicsNoVideoMemory;
+  if (!evict_for(a.device_bytes_, &a)) [[unlikely]] return status::kGraphicsNoVideoMemory;
   if (!create_device_object(a)) {
     // The device itself is out of room: give back everything that is not in use and try once more.
     trim();
-    if (!create_device_object(a)) return status::kGraphicsNoVideoMemory;
+    if (!create_device_object(a)) [[unlikely]] return status::kGraphicsNoVideoMemory;
   }
   resident_bytes_ += a.device_bytes_;
-  if (!resident_.push_back(&a)) {
+  if (!resident_.push_back(&a)) [[unlikely]] {
     release_device_object(a);
     return status::kNoMemory;
   }
   a.stale_all();
-  if (!upload(a)) {
+  if (!upload(a)) [[unlikely]] {
     evict(a);
     return status::kInvalidDeviceState;
   }

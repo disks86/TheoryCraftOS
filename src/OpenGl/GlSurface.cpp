@@ -28,9 +28,9 @@ GlSurface::GlSurface(allocators::IAllocator& a, const SurfaceConfig& config) : a
 bool GlSurface::allocate(uint32_t width, uint32_t height) {
   const webgl::FormatInfo* rgba = webgl::find_format(0x8058);
   const webgl::FormatInfo* ds = webgl::find_format(0x88F0);
-  if (!color_[0].allocate(rgba, width, height, 1)) return false;
-  if (config_.double_buffered && !color_[1].allocate(rgba, width, height, 1)) return false;
-  if ((config_.depth_bits || config_.stencil_bits) && !depth_.allocate(ds, width, height, 1)) return false;
+  if (!color_[0].allocate(rgba, width, height, 1)) [[unlikely]] return false;
+  if (config_.double_buffered && !color_[1].allocate(rgba, width, height, 1)) [[unlikely]] return false;
+  if ((config_.depth_bits || config_.stencil_bits) && !depth_.allocate(ds, width, height, 1)) [[unlikely]] return false;
   if (config_.depth_bits || config_.stencil_bits) {
     const uint32_t one[4] = {__builtin_bit_cast(uint32_t, 1.0f), 0, 0, 0};
     for (uint32_t y = 0; y < height; ++y) for (uint32_t x = 0; x < width; ++x) webgl::write_texel(depth_, x, y, 0, one);
@@ -38,7 +38,7 @@ bool GlSurface::allocate(uint32_t width, uint32_t height) {
   accum_.clear();
   if (config_.accum_bits) {
     const uint64_t floats = uint64_t{width} * height * 4;
-    if (!accum_.reserve(floats)) return false;
+    if (!accum_.reserve(floats)) [[unlikely]] return false;
     for (uint64_t i = 0; i < floats; ++i) accum_.push_back(0);
   }
   config_.width = width;

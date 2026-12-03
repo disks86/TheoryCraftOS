@@ -72,7 +72,7 @@ class Registry {
       free_.remove_at(free_.count() - 1);
     } else {
       if (slots_.count() >= 0xFFFF) return nullptr;
-      if (!slots_.push_back(Slot{nullptr, uint16_t(base_)})) return nullptr;
+      if (!slots_.push_back(Slot{nullptr, uint16_t(base_)})) [[unlikely]] return nullptr;
       index = slots_.count() - 1;
     }
     T* object = objects_.emplace(allocator_, static_cast<Args&&>(args)...);

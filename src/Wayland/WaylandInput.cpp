@@ -324,7 +324,7 @@ bool Server::touch(hardware::TouchPhase phase, uint32_t id, uint32_t window, int
       t.surface = s->id;
       t.origin_x = x - lx;
       t.origin_y = y - ly;
-      if (!touches_.push_back(t)) return false;
+      if (!touches_.push_back(t)) [[unlikely]] return false;
       const uint32_t serial = next_serial(), time = now(), surface = s->id;
       send_all(*c, 0, [&](Event& e) { e.u(serial).u(time).u(surface).i(static_cast<int32_t>(touch_id)).fixed(lx).fixed(ly); });      // down
     } else {
@@ -411,9 +411,9 @@ bool Server::cursor_picture(uint32_t handle, uint32_t* system_id, List<uint32_t>
   GpuImage* image = b.image();
   if (image) {
     const uint64_t count = uint64_t(b.width) * uint64_t(b.height);
-    if (!gpu_pixels.reserve(count)) return false;
+    if (!gpu_pixels.reserve(count)) [[unlikely]] return false;
     for (uint64_t i = 0; i < count; ++i) gpu_pixels.push_back(0);
-    if (!image->read({0, 0, static_cast<uint32_t>(b.width), static_cast<uint32_t>(b.height)}, gpu_pixels.view()))
+    if (!image->read({0, 0, static_cast<uint32_t>(b.width), static_cast<uint32_t>(b.height)}, gpu_pixels.view())) [[unlikely]]
       return false;
     pixels = gpu_pixels.view();
     row = uint64_t(b.width);

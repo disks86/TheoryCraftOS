@@ -40,7 +40,7 @@ bool MmioMapper::add(uint64_t physical, uint64_t length, MmioKind kind, bool kep
   a.writable = true;
   a.executable = false;
   a.cache = kind == MmioKind::FrameBuffer && tables_.enable_write_combining() ? kernel::CacheMode::WriteCombining : kernel::CacheMode::Uncached;
-  if (!(kept ? tables_.map_missing(start, end - start, a) : tables_.map(start, end - start, a))) return false;
+  if (!(kept ? tables_.map_missing(start, end - start, a) : tables_.map(start, end - start, a))) [[unlikely]] return false;
   mappings_[count_++] = Mapping{start, end, kind, kept, 1};
   *region = MmioRegion(physical, length);
   return true;

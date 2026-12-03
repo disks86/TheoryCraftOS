@@ -35,7 +35,7 @@ class ByteRing {
   bool reserve(uint32_t capacity) {
     if (storage_.data()) return capacity == storage_.size();
     uint8_t* memory = static_cast<uint8_t*>(allocator_.allocate(capacity));
-    if (!memory) return false;
+    if (!memory) [[unlikely]] return false;
     storage_ = ByteView(memory, capacity);
     return true;
   }

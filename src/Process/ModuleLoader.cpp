@@ -49,7 +49,7 @@ bool plain_library_name(StringView name, String* out) {
   if (slash != StringView::npos) name = name.without_prefix(slash + 1);
   if (slash2 != StringView::npos && name.rfind('/') != StringView::npos) name = name.without_prefix(name.rfind('/') + 1);
   if (name.empty() || name.size() > 100) return false;
-  for (char c : name) if (!out->push_back(lower(c))) return false;
+  for (char c : name) if (!out->push_back(lower(c))) [[unlikely]] return false;
   return out->view().rfind('.') != StringView::npos || out->append(".dll");
 }
 
@@ -112,8 +112,8 @@ bool windows_directory_of_library(StringView os_path, String* out) {
   const uint64_t slash = os_path.rfind('/');
   // The Windows world is the OS folder /Windows, drive C; a file elsewhere has no Windows folder.
   if (slash == StringView::npos || os_path.size() < 9 || !equals_ignore_case(os_path.first(9), "/Windows/")) return true;
-  if (!out->assign("C:\\")) return false;
-  for (char ch : os_path.substr(9, slash + 1 - 9)) if (!out->push_back(ch == '/' ? '\\' : ch)) return false;
+  if (!out->assign("C:\\")) [[unlikely]] return false;
+  for (char ch : os_path.substr(9, slash + 1 - 9)) if (!out->push_back(ch == '/' ? '\\' : ch)) [[unlikely]] return false;
   return true;
 }
 
@@ -216,7 +216,7 @@ bool FileLibraryProvider::read_text(StringView path, uint64_t limit, String* out
   const uint64_t size = file->size();
   if (size == 0 || size > limit) return false;
   ByteBuffer bytes(allocator_);
-  if (!bytes.put_zeros(size)) return false;
+  if (!bytes.put_zeros(size)) [[unlikely]] return false;
   for (uint64_t done = 0; done < size;) {
     uint64_t got = 0;
     if (file->read(done, bytes.writable_view().subview(done), &got) != filesystem::Status::Ok || got == 0) return false;
@@ -241,9 +241,9 @@ bool FileLibraryProvider::add_program(StringView path, ConstByteView image) {
     String directory(allocator_), manifest_path(allocator_), text(allocator_);
     bool found = false;
     for (int place = 0; place < 2 && !found; ++place) {
-      if (!directory.assign(folder) || !directory.push_back('/')) return false;
-      if (place == 1 && (!directory.append(assembly.view()) || !directory.push_back('/'))) return false;
-      if (!manifest_path.assign(directory.view()) || !manifest_path.append(assembly.view()) || !manifest_path.append(".manifest")) return false;
+      if (!directory.assign(folder) || !directory.push_back('/')) [[unlikely]] return false;
+      if (place == 1 && (!directory.append(assembly.view()) || !directory.push_back('/'))) [[unlikely]] return false;
+      if (!manifest_path.assign(directory.view()) || !manifest_path.append(assembly.view()) || !manifest_path.append(".manifest")) [[unlikely]] return false;
       found = read_text(manifest_path.view(), kMaxManifestBytes, &text);
     }
     if (!found) continue;
@@ -252,11 +252,11 @@ bool FileLibraryProvider::add_program(StringView path, ConstByteView image) {
     kernel::ScopedMutex hold(lock_);
     for (const String& name : files.view()) {
       Redirect redirect(allocator_);
-      if (!redirect.name.assign(name.view()) || !redirect.directory.assign(directory.view())) return false;
+      if (!redirect.name.assign(name.view()) || !redirect.directory.assign(directory.view())) [[unlikely]] return false;
       for (uint64_t i = 0; i < redirect.name.size(); ++i) redirect.name.set(i, lower(redirect.name[i]));
       bool have = false;
       for (const Redirect& r : redirects_.view()) have = have || r.name.view().equals(redirect.name.view());
-      if (!have && !redirects_.push_back(static_cast<Redirect&&>(redirect))) return false;
+      if (!have && !redirects_.push_back(static_cast<Redirect&&>(redirect))) [[unlikely]] return false;
     }
   }
   return true;
@@ -274,7 +274,7 @@ FileLibraryProvider::~FileLibraryProvider() {
 bool FileLibraryProvider::add_directory(StringView directory) {
   String copy(allocator_);
   if (directory.empty() || !copy.assign(directory)) return false;
-  if (copy.view()[copy.size() - 1] != '/' && !copy.push_back('/')) return false;
+  if (copy.view()[copy.size() - 1] != '/' && !copy.push_back('/')) [[unlikely]] return false;
   kernel::ScopedMutex hold(lock_);
   for (const String& have : directories_.view()) if (have.view().equals(copy.view())) return true;
   return directories_.push_back(static_cast<String&&>(copy));
@@ -334,7 +334,7 @@ bool FileLibraryProvider::load(StringView path, ConstByteView* image) {
   const uint64_t size = file->size();
   if (size == 0 || size > kMaxLibraryBytes) return false;
   void* memory = allocator_.allocate(sizeof(Entry));
-  if (!memory) return false;
+  if (!memory) [[unlikely]] return false;
   Entry* entry = new (memory) Entry(allocator_, path);
   if (entry->path.size() != path.size() || !entry->bytes.put_zeros(size)) { entry->~Entry(); allocator_.deallocate(entry); return false; }
   ByteView bytes = entry->bytes.writable_view();
@@ -444,18 +444,18 @@ bool apply_relocations(AddressSpace& space, const exe::PeFile& pe, uint64_t base
     uint8_t raw[8];
     if (r.rva >= pe.size_of_image() || pe.size_of_image() - r.rva < (r.type == exe::kPeRelocationDir64 ? 8u : 4u)) return false;
     if (r.type == exe::kPeRelocationDir64) {
-      if (!space.read_privileged(base + r.rva, ByteView(raw, 8))) return false;
+      if (!space.read_privileged(base + r.rva, ByteView(raw, 8))) [[unlikely]] return false;
       uint64_t v = 0;
       for (uint32_t i = 0; i < 8; ++i) v |= uint64_t{raw[i]} << (8 * i);
       v += delta;
       for (uint32_t i = 0; i < 8; ++i) raw[i] = static_cast<uint8_t>(v >> (8 * i));
-      if (!space.write_privileged(base + r.rva, ConstByteView(raw, 8))) return false;
+      if (!space.write_privileged(base + r.rva, ConstByteView(raw, 8))) [[unlikely]] return false;
     } else {
-      if (!space.read_privileged(base + r.rva, ByteView(raw, 4))) return false;
+      if (!space.read_privileged(base + r.rva, ByteView(raw, 4))) [[unlikely]] return false;
       uint32_t v = raw[0] | (uint32_t{raw[1]} << 8) | (uint32_t{raw[2]} << 16) | (uint32_t{raw[3]} << 24);
       v += static_cast<uint32_t>(delta);
       for (uint32_t i = 0; i < 4; ++i) raw[i] = static_cast<uint8_t>(v >> (8 * i));
-      if (!space.write_privileged(base + r.rva, ConstByteView(raw, 4))) return false;
+      if (!space.write_privileged(base + r.rva, ConstByteView(raw, 4))) [[unlikely]] return false;
     }
   }
   return true;
@@ -570,21 +570,21 @@ LoadStatus ensure_loaded(Context& c, StringView canonical, const Module* importe
     }
   }
   UniquePointer<Module> module = UniquePointer<Module>::make(c.allocator, c.allocator);
-  if (!module || !module->name.assign(canonical) || !module->file.assign(path.view()) || !windows_directory_of_library(path.view(), &module->directory)) return LoadStatus::OutOfMemory;
+  if (!module || !module->name.assign(canonical) || !module->file.assign(path.view()) || !windows_directory_of_library(path.view(), &module->directory)) [[unlikely]] return LoadStatus::OutOfMemory;
   module->system = is_system_library_path(path.view());
   module->private_layer = layer;
   const bool parsed_ok = module->owned.parse(file);
   const bool data_only_32bit = parsed_ok && !module->owned.is_pe32_plus() && module->owned.machine() == 0x14C && !pe_image_contains_code(module->owned);
   const bool right_kind = parsed_ok && (wow ? !module->owned.is_pe32_plus() && module->owned.machine() == exe::kPeMachineI386
                                             : module->owned.is_pe32_plus() && module->owned.machine() == exe::kPeMachineAmd64);
-  if (!parsed_ok || !(right_kind || (data_only_32bit && !wow)) || (!module->owned.is_dll() && !(c.allow_program && depth == 1))) {
+  if (!parsed_ok || !(right_kind || (data_only_32bit && !wow)) || (!module->owned.is_dll() && !(c.allow_program && depth == 1))) [[unlikely]] {
     say(c, canonical, wow ? " is not a 32-bit x86 DLL" : " is not a 64-bit x86 DLL");
     return LoadStatus::Malformed;
   }
   module->pe = &module->owned;
   const exe::PeFile& pe = module->owned;
   uint64_t size = 0;
-  if (!AddressSpace::round_up(pe.size_of_image(), &size) || size == 0) return LoadStatus::Malformed;
+  if (!AddressSpace::round_up(pe.size_of_image(), &size) || size == 0) [[unlikely]] return LoadStatus::Malformed;
 
   // The preferred base if nothing is there, else the next free place, with the relocations applied.
   uint64_t base = pe.image_base();
@@ -593,10 +593,10 @@ LoadStatus ensure_loaded(Context& c, StringView canonical, const Module* importe
   if (base == 0 || base % 0x10000 != 0 || !c.space.find_free(size, base, &base) || base != pe.image_base()) {
     uint64_t at = 0, hint = c.next_base;
     if (c.space.is_32bit()) {      // (a 32-bit program's moved library from the top down, as Windows places them: the middle of its 2 GiB stays free)
-      if (!c.space.find_free_windows32(size, true, &base)) { say(c, "no room for ", canonical); return LoadStatus::OutOfMemory; }
+      if (!c.space.find_free_windows32(size, true, &base)) [[unlikely]] { say(c, "no room for ", canonical); return LoadStatus::OutOfMemory; }
     } else {
       for (uint32_t attempt = 0;; ++attempt) {      // a free place that starts on a 64 KiB boundary (the holes between libraries do not)
-        if (attempt >= 256 || !c.space.find_free(size, hint, &at)) { say(c, "no room for ", canonical); return LoadStatus::OutOfMemory; }
+        if (attempt >= 256 || !c.space.find_free(size, hint, &at)) [[unlikely]] { say(c, "no room for ", canonical); return LoadStatus::OutOfMemory; }
         base = (at + 0xFFFF) & ~uint64_t{0xFFFF};
         if (base == at) break;
         hint = base;
@@ -606,7 +606,7 @@ LoadStatus ensure_loaded(Context& c, StringView canonical, const Module* importe
     relocate = true;
   }
   // A DLL linked with dynamic base (0x40) lists every address that has to change; one that lists none needs none. Without the flag, a missing list means it cannot move.
-  if (relocate && (!pe.relocations_ok() || (pe.relocations().count() == 0 && !(pe.dll_characteristics() & 0x40)))) {
+  if (relocate && (!pe.relocations_ok() || (pe.relocations().count() == 0 && !(pe.dll_characteristics() & 0x40)))) [[unlikely]] {
     say(c, canonical, " cannot be moved (it has no relocations)");
     return LoadStatus::Malformed;
   }
@@ -625,12 +625,12 @@ LoadStatus ensure_loaded(Context& c, StringView canonical, const Module* importe
     image.base = base;
     image.end = base + size;
     image.entry = pe.entry_rva() ? base + pe.entry_rva() : 0;
-  } else if (const LoadStatus status = map_pe_image(pe, file, c.space, base, false, &image); status != LoadStatus::Ok) {
+  } else if (const LoadStatus status = map_pe_image(pe, file, c.space, base, false, &image); status != LoadStatus::Ok) [[unlikely]] {
     say(c, canonical, " could not be mapped");
     return status;
   }
   LoadStatus status = LoadStatus::Ok;
-  if (!shared && !apply_relocations(c.space, pe, base, base - pe.image_base())) {      // (a shared image was relocated when it was made)
+  if (!shared && !apply_relocations(c.space, pe, base, base - pe.image_base())) [[unlikely]] {      // (a shared image was relocated when it was made)
     say(c, canonical, " has damaged relocations");
     return LoadStatus::Malformed;
   }
@@ -642,18 +642,18 @@ LoadStatus ensure_loaded(Context& c, StringView canonical, const Module* importe
   module->no_bind = !c.bind || !pe.is_dll() || !right_kind;      // (a program image loaded as a library is only mapped)
   module->entry = pe.is_dll() ? image.entry : 0;
   Module* raw = module.get();
-  if (!c.set.modules_.push_back(static_cast<UniquePointer<Module>&&>(module))) return LoadStatus::OutOfMemory;
+  if (!c.set.modules_.push_back(static_cast<UniquePointer<Module>&&>(module))) [[unlikely]] return LoadStatus::OutOfMemory;
   *result = raw;
 
   if (raw->no_bind) return LoadStatus::Ok;
   // Its own dependencies: imported libraries, and the libraries its forwarded exports name.
   String name(c.allocator);
   for (const exe::PeImport& imp : raw->pe->imports().view()) {
-    if (!note_own_runtime(c, imp.dll.view())) return LoadStatus::OutOfMemory;
+    if (!note_own_runtime(c, imp.dll.view())) [[unlikely]] return LoadStatus::OutOfMemory;
     if (!c.set.library_name(imp.dll.view(), &name)) continue;
     Module* dependency = nullptr;
     status = ensure_loaded(c, name.view(), raw, false, depth + 1, &dependency);
-    if (status != LoadStatus::Ok) return status;
+    if (status != LoadStatus::Ok) [[unlikely]] return status;
   }
   for (const exe::PeExport& e : raw->pe->exports().view()) {
     if (e.forwarder.empty()) continue;
@@ -661,7 +661,7 @@ LoadStatus ensure_loaded(Context& c, StringView canonical, const Module* importe
     if (dot == StringView::npos || !note_own_runtime(c, e.forwarder.view().first(dot)) || !c.set.library_name(e.forwarder.view().first(dot), &name)) continue;
     Module* dependency = nullptr;
     status = ensure_loaded(c, name.view(), raw, false, depth + 1, &dependency);
-    if (status != LoadStatus::Ok) return status;
+    if (status != LoadStatus::Ok) [[unlikely]] return status;
   }
   return LoadStatus::Ok;
 }
@@ -720,7 +720,7 @@ LoadStatus bind_imports(Context& c, Module& module) {
         address = resolve_export(c.set, *target, imp.name.view(), imp.by_ordinal, imp.ordinal, 0, c.allocator);
         bool listed = target == &module;
         for (const Module* d : module.import_deps.view()) listed = listed || d == target;
-        if (!listed && !module.import_deps.push_back(target)) return LoadStatus::OutOfMemory;
+        if (!listed && !module.import_deps.push_back(target)) [[unlikely]] return LoadStatus::OutOfMemory;
       }
     }
     if (address == 0) {
@@ -731,7 +731,7 @@ LoadStatus bind_imports(Context& c, Module& module) {
       }
       if (c.set.stub_base_ == 0) {
         uint64_t at = 0;
-        if (!c.space.find_free(kMaxStubs * kStubSize, kDllHint - (1ull << 32), &at) || !c.space.map(at, kMaxStubs * kStubSize, kProtRead | kProtExecute)) return LoadStatus::OutOfMemory;
+        if (!c.space.find_free(kMaxStubs * kStubSize, kDllHint - (1ull << 32), &at) || !c.space.map(at, kMaxStubs * kStubSize, kProtRead | kProtExecute)) [[unlikely]] return LoadStatus::OutOfMemory;
         static const uint8_t kTrap[kStubSize] = {0x0F, 0x0B, 0x0F, 0x0B, 0x0F, 0x0B, 0x0F, 0x0B};      // ud2: the processor reports it as an invalid instruction at the stub
         for (uint64_t i = 0; i < kMaxStubs; ++i) c.space.write_privileged(at + i * kStubSize, ConstByteView(kTrap, kStubSize));
         c.set.stub_base_ = at;
@@ -746,10 +746,10 @@ LoadStatus bind_imports(Context& c, Module& module) {
         described.append(imp.name.view());
       }
       address = c.set.stub_base_ + c.set.missing_.count() * kStubSize;
-      if (!c.set.missing_.push_back(static_cast<String&&>(described))) return LoadStatus::OutOfMemory;
+      if (!c.set.missing_.push_back(static_cast<String&&>(described))) [[unlikely]] return LoadStatus::OutOfMemory;
     }
     // (a slot of the table is as wide as a pointer of the program)
-    if (!(module.pe->is_pe32_plus() ? put_u64(c.space, module.base + imp.slot_rva, address) : put_u32(c.space, module.base + imp.slot_rva, address))) return LoadStatus::Malformed;
+    if (!(module.pe->is_pe32_plus() ? put_u64(c.space, module.base + imp.slot_rva, address) : put_u32(c.space, module.base + imp.slot_rva, address))) [[unlikely]] return LoadStatus::Malformed;
   }
   return LoadStatus::Ok;
 }
@@ -792,7 +792,7 @@ namespace {
 bool add_forward_dependency(Module& from, Module& to) {
   if (&from == &to || from.pinned || to.pinned || from.doomed || to.doomed) return true;
   for (Module* d : from.forward_deps.view()) if (d == &to) return true;
-  if (!from.forward_deps.push_back(&to)) return false;
+  if (!from.forward_deps.push_back(&to)) [[unlikely]] return false;
   ++to.refs;
   return true;
 }
@@ -909,28 +909,28 @@ LoadStatus load_windows_modules(AddressSpace& space, allocators::IAllocator& all
   (void)program_file;
   Context c{space, allocator, provider, *out, detail};
   UniquePointer<Module> main = UniquePointer<Module>::make(allocator, allocator);
-  if (!main || !main->name.assign(program_name)) return LoadStatus::OutOfMemory;
+  if (!main || !main->name.assign(program_name)) [[unlikely]] return LoadStatus::OutOfMemory;
   main->pe = &program;
   main->base = program.image_base();
   main->size = program.size_of_image();
   main->entry = program.image_base() + program.entry_rva();
   main->main = true;
   Module* main_raw = main.get();
-  if (!out->modules_.push_back(static_cast<UniquePointer<Module>&&>(main))) return LoadStatus::OutOfMemory;
+  if (!out->modules_.push_back(static_cast<UniquePointer<Module>&&>(main))) [[unlikely]] return LoadStatus::OutOfMemory;
 
   // Phase 1: everything that is imported, directly or not.
   String name(allocator);
   for (const exe::PeImport& imp : program.imports().view()) {
-    if (!note_own_runtime(c, imp.dll.view())) return LoadStatus::OutOfMemory;
+    if (!note_own_runtime(c, imp.dll.view())) [[unlikely]] return LoadStatus::OutOfMemory;
     if (!out->library_name(imp.dll.view(), &name)) continue;
     Module* dependency = nullptr;
     const LoadStatus status = ensure_loaded(c, name.view(), main_raw, false, 1, &dependency);
-    if (status != LoadStatus::Ok) return status;
+    if (status != LoadStatus::Ok) [[unlikely]] return status;
   }
   // Phase 2: bind.
   for (uint64_t i = bind_program ? 0 : 1; i < out->modules_.count(); ++i) {
     const LoadStatus status = bind_imports(c, *out->modules_[i]);
-    if (status != LoadStatus::Ok) { main_raw->pe = nullptr; return status; }
+    if (status != LoadStatus::Ok) [[unlikely]] { main_raw->pe = nullptr; return status; }
   }
   // Phase 3: the order the DLLs start in.
   order(c, *main_raw, 0);
@@ -947,7 +947,7 @@ class NoLibraries final : public ILibraryProvider {
 }  // namespace
 
 LoadStatus bind_program_imports(AddressSpace& space, allocators::IAllocator& allocator, const exe::PeFile& program, ModuleSet* set) {
-  if (set->modules_.count() == 0 || !set->modules_[0]->main) return LoadStatus::Malformed;
+  if (set->modules_.count() == 0 || !set->modules_[0]->main) [[unlikely]] return LoadStatus::Malformed;
   NoLibraries none;
   String detail(allocator);
   Context c{space, allocator, none, *set, &detail};

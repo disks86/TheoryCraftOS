@@ -106,14 +106,14 @@ bool AmdUvd6Ring::test(uint32_t timeout_us) {
 }
 
 AmdUvd6Ring::Result AmdUvd6Ring::submit(ArrayView<const Buffer> buffers, bool start_engine, uint32_t timeout_ms) {
-  if (wedged_) return Result::Wedged;
-  if (buffers.empty() || buffers.size() > kMaxBuffersPerJob || !memory_.ib.valid() || !memory_.fence.valid() || !memory_.ring.valid()) return Result::BadArgument;
-  if (memory_.ib.length() < kIndirectBufferBytes || memory_.fence.length() < kFenceBytes || memory_.ring.length() < AmdUvd6::kRingBytes) return Result::BadArgument;
+  if (wedged_) [[unlikely]] return Result::Wedged;
+  if (buffers.empty() || buffers.size() > kMaxBuffersPerJob || !memory_.ib.valid() || !memory_.fence.valid() || !memory_.ring.valid()) [[unlikely]] return Result::BadArgument;
+  if (memory_.ib.length() < kIndirectBufferBytes || memory_.fence.length() < kFenceBytes || memory_.ring.length() < AmdUvd6::kRingBytes) [[unlikely]] return Result::BadArgument;
 
   // The indirect buffer: written whole before the ring points at it.
   uint32_t words[kIndirectBufferBytes / 4];
   const uint32_t count = build_indirect_buffer(buffers, start_engine, ArrayView<uint32_t>(words));
-  if (count == 0) return Result::BadArgument;
+  if (count == 0) [[unlikely]] return Result::BadArgument;
   for (uint32_t i = 0; i < count; ++i) memory_.ib.write32(uint64_t{i} * 4, words[i]);
   memory_.fence.write32(0, 0);
 

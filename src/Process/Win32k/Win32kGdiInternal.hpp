@@ -251,7 +251,7 @@ Object* register_object(UniquePointer<Object>&& obj, uint8_t type, uint64_t pid,
 template <class T>
 T* make_object(uint8_t type, uint64_t pid, bool stock = false) {
   allocators::IAllocator* a = alloc();
-  if (!a) return nullptr;
+  if (!a) [[unlikely]] return nullptr;
   UniquePointer<Object> p = UniquePointer<Object>::template make_as<T>(*a, *a);
   if (!p) return nullptr;
   return static_cast<T*>(register_object(util::move(p), type, pid, stock));

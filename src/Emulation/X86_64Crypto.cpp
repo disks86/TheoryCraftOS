@@ -299,18 +299,18 @@ X86_64Cpu::Step X86_64Cpu::crypto_map(GuestMemory& m, uint32_t map, uint8_t op, 
   if (vex && map == 2 && op == 0xDA) return d_.rep || d_.repne ? sm4_instruction(m, vvvv) : sm3_instruction(m, 2, op, vvvv);
   if (vex && map == 3 && op == 0xDE) return sm3_instruction(m, 3, op, vvvv);
   const bool sha = (map == 2 && op >= 0xC8 && op <= 0xCD) || (map == 3 && op == 0xCC);
-  if (sha && vex) return fail(6);      // (the SHA-1 and SHA-256 instructions have no VEX form)
-  if (sha ? pp != 0 : pp != 1) return fail(6);
+  if (sha && vex) [[unlikely]] return fail(6);      // (the SHA-1 and SHA-256 instructions have no VEX form)
+  if (sha ? pp != 0 : pp != 1) [[unlikely]] return fail(6);
   const bool wide = vex_.wide && !sha;
-  if (!decode_modrm()) return bad_decode();
+  if (!decode_modrm()) [[unlikely]] return bad_decode();
   const bool has_imm = map == 3;
   const uint32_t imm = has_imm ? static_cast<uint32_t>(next_imm(1, false)) : 0;
-  if (!finish_decode()) return bad_decode();
+  if (!finish_decode()) [[unlikely]] return bad_decode();
   const uint32_t reg = d_.reg;
   const bool unary = (map == 2 && op == 0xDB) || (map == 3 && op == 0xDF);
-  if (unary && wide) return fail(6);      // aesimc and aeskeygenassist have no 256-bit form
+  if (unary && wide) [[unlikely]] return fail(6);      // aesimc and aeskeygenassist have no 256-bit form
   Xmm b[2];
-  if (!read_y(m, wide ? 32 : 16, b)) return Step::Fault;
+  if (!read_y(m, wide ? 32 : 16, b)) [[unlikely]] return Step::Fault;
   Xmm out[2];
   const uint32_t halves = wide ? 2 : 1;
   const Xmm a[2] = {s_.xmm[sha ? reg : vvvv], s_.ymm_high[(sha ? reg : vvvv) & 15]};
@@ -403,10 +403,10 @@ X86_64Cpu::Step X86_64Cpu::crypto_map(GuestMemory& m, uint32_t map, uint8_t op, 
 // VSHA512RNDS2 ymm1, ymm2, xmm3 (VEX.256.F2.0F38 CB), VSHA512MSG1 ymm1, xmm2 (CC), VSHA512MSG2 ymm1, ymm2 (CD)
 X86_64Cpu::Step X86_64Cpu::sha512_instruction(GuestMemory& m, uint8_t op, uint32_t vvvv) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
-  if (!d_.repne || !vex_.wide || d_.rex_w) return fail(6);
-  if (!decode_modrm() || !finish_decode()) return bad_decode();
+  if (!d_.repne || !vex_.wide || d_.rex_w) [[unlikely]] return fail(6);
+  if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
   Xmm b[2];
-  if (!read_y(m, op == 0xCD ? 32 : 16, b)) return Step::Fault;
+  if (!read_y(m, op == 0xCD ? 32 : 16, b)) [[unlikely]] return Step::Fault;
   uint64_t dest[4], src[4], out[4];
   qwords(s_.xmm[d_.reg], s_.ymm_high[d_.reg], dest);
   qwords(b[0], b[1], src);
@@ -442,11 +442,11 @@ X86_64Cpu::Step X86_64Cpu::sha512_instruction(GuestMemory& m, uint8_t op, uint32
 // VSM4KEY4 (VEX.F3.0F38 DA) and VSM4RNDS4 (VEX.F2.0F38 DA): xmm1/ymm1 = f(xmm2/ymm2, xmm3/ymm3/m), per 128-bit lane
 X86_64Cpu::Step X86_64Cpu::sm4_instruction(GuestMemory& m, uint32_t vvvv) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
-  if ((!d_.rep && !d_.repne) || d_.rex_w) return fail(6);
-  if (!decode_modrm() || !finish_decode()) return bad_decode();
+  if ((!d_.rep && !d_.repne) || d_.rex_w) [[unlikely]] return fail(6);
+  if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
   const bool wide = vex_.wide;
   Xmm b[2];
-  if (!read_y(m, wide ? 32 : 16, b)) return Step::Fault;
+  if (!read_y(m, wide ? 32 : 16, b)) [[unlikely]] return Step::Fault;
   const Xmm a[2] = {s_.xmm[vvvv], s_.ymm_high[vvvv & 15]};
   Xmm out[2];
   for (uint32_t h = 0; h < (wide ? 2u : 1u); ++h) out[h] = sm4_four_rounds(a[h], b[h], d_.rep);
@@ -462,12 +462,12 @@ X86_64Cpu::Step X86_64Cpu::sm3_instruction(GuestMemory& m, uint32_t map, uint8_t
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
   const bool rounds = map == 3;
   const bool second = d_.operand16;      // msg2 and rnds2 have the 66 prefix, msg1 has none
-  if (d_.rex_w || vex_.wide || d_.rep || d_.repne || (rounds && !second)) return fail(6);
-  if (!decode_modrm()) return bad_decode();
+  if (d_.rex_w || vex_.wide || d_.rep || d_.repne || (rounds && !second)) [[unlikely]] return fail(6);
+  if (!decode_modrm()) [[unlikely]] return bad_decode();
   const uint32_t imm = rounds ? static_cast<uint32_t>(next_imm(1, false)) : 0;
-  if (!finish_decode()) return bad_decode();
+  if (!finish_decode()) [[unlikely]] return bad_decode();
   Xmm b[2];
-  if (!read_y(m, 16, b)) return Step::Fault;
+  if (!read_y(m, 16, b)) [[unlikely]] return Step::Fault;
   const Xmm dest = s_.xmm[d_.reg];
   const Xmm a = s_.xmm[vvvv];
   Xmm out;

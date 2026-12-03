@@ -31,7 +31,7 @@ inline StreamStatus read_exactly(IStream& in, ByteView buffer) {
   while (done < buffer.size()) {
     uint64_t got = 0;
     const StreamStatus s = in.read(buffer.subview(done), &got);
-    if (s != StreamStatus::Ok) return s;
+    if (s != StreamStatus::Ok) [[unlikely]] return s;
     if (got == 0) return StreamStatus::EndOfStream;
     done += got;
   }

@@ -315,16 +315,16 @@ void Device::destroy_buffer(uint32_t id) {
 
 bool Device::write_buffer(uint32_t id, uint64_t offset, ConstByteView data) {
   Buffer* b = buf(id);
-  if (!b || b->destroyed) return fail("buffer is destroyed");
-  if (offset > b->data.size() || data.size() > b->data.size() - offset) return fail("write out of range");
+  if (!b || b->destroyed) [[unlikely]] return fail("buffer is destroyed");
+  if (offset > b->data.size() || data.size() > b->data.size() - offset) [[unlikely]] return fail("write out of range");
   if (data.size()) b->data.writable_view().subview(offset, data.size()).copy_from(data);
   return true;
 }
 
 bool Device::read_buffer(uint32_t id, uint64_t offset, ByteView out) {
   Buffer* b = buf(id);
-  if (!b || b->destroyed) return fail("buffer is destroyed");
-  if (offset > b->data.size() || out.size() > b->data.size() - offset) return fail("read out of range");
+  if (!b || b->destroyed) [[unlikely]] return fail("buffer is destroyed");
+  if (offset > b->data.size() || out.size() > b->data.size() - offset) [[unlikely]] return fail("read out of range");
   if (out.size()) out.copy_from(b->data.view().subview(offset, out.size()));
   return true;
 }
@@ -564,11 +564,11 @@ uint32_t Device::pipeline_layout_bgl(uint32_t pipeline, bool compute, uint32_t i
 
 bool Device::texture_copy(const ImageCopy& t, uint32_t w, uint32_t h, uint32_t d, Image** img, const FormatDesc** fd) {
   Texture* tx = texture_mut(t.texture);
-  if (!tx || tx->destroyed) return fail("texture is destroyed");
-  if (t.mip >= tx->mips.count()) return fail("mip level out of range");
+  if (!tx || tx->destroyed) [[unlikely]] return fail("texture is destroyed");
+  if (t.mip >= tx->mips.count()) [[unlikely]] return fail("mip level out of range");
   Image* im = tx->mips[t.mip].get();
-  if (im && im->ss > 1) return fail("a multisampled texture cannot be copied; resolve it first");
-  if (!im || uint64_t{t.x} + w > im->w || uint64_t{t.y} + h > im->h || uint64_t{t.z} + d > im->d) return fail("copy out of the texture");
+  if (im && im->ss > 1) [[unlikely]] return fail("a multisampled texture cannot be copied; resolve it first");
+  if (!im || uint64_t{t.x} + w > im->w || uint64_t{t.y} + h > im->h || uint64_t{t.z} + d > im->d) [[unlikely]] return fail("copy out of the texture");
   *img = im;
   *fd = tx->format;
   return true;
@@ -576,24 +576,24 @@ bool Device::texture_copy(const ImageCopy& t, uint32_t w, uint32_t h, uint32_t d
 
 bool Device::copy_buffer_to_buffer(uint32_t src, uint64_t so, uint32_t dst, uint64_t dof, uint64_t size) {
   Buffer *s = buf(src), *d = buf(dst);
-  if (!s || !d || s->destroyed || d->destroyed) return fail("buffer is destroyed");
-  if (so > s->data.size() || size > s->data.size() - so || dof > d->data.size() || size > d->data.size() - dof) return fail("copy out of range");
+  if (!s || !d || s->destroyed || d->destroyed) [[unlikely]] return fail("buffer is destroyed");
+  if (so > s->data.size() || size > s->data.size() - so || dof > d->data.size() || size > d->data.size() - dof) [[unlikely]] return fail("copy out of range");
   if (size) d->data.writable_view().subview(dof, size).copy_from(s->data.view().subview(so, size));
   return true;
 }
 
 bool Device::clear_buffer(uint32_t id, uint64_t offset, uint64_t size) {
   Buffer* b = buf(id);
-  if (!b || b->destroyed) return fail("buffer is destroyed");
-  if (offset > b->data.size()) return fail("clear out of range");
+  if (!b || b->destroyed) [[unlikely]] return fail("buffer is destroyed");
+  if (offset > b->data.size()) [[unlikely]] return fail("clear out of range");
   if (size == 0 || size > b->data.size() - offset) size = b->data.size() - offset;
   if (size) __builtin_memset(b->data.writable_view().data() + offset, 0, size);
   return true;
 }
 
 bool Device::block_copy_ok(const Image& img, const FormatDesc& fd, const ImageCopy& t, uint32_t w, uint32_t h) {
-  if (t.aspect != 0) return fail("a compressed texture has only the color aspect");
-  if (t.x % fd.bw || t.y % fd.bh || (w % fd.bw && t.x + w != img.w) || (h % fd.bh && t.y + h != img.h)) return fail("the copy is not aligned to the blocks of the format");
+  if (t.aspect != 0) [[unlikely]] return fail("a compressed texture has only the color aspect");
+  if (t.x % fd.bw || t.y % fd.bh || (w % fd.bw && t.x + w != img.w) || (h % fd.bh && t.y + h != img.h)) [[unlikely]] return fail("the copy is not aligned to the blocks of the format");
   return true;
 }
 
@@ -603,17 +603,17 @@ bool Device::write_blocks(const ImageCopy& dst, ConstByteView data, const Buffer
   if (!texture_copy(dst, w, h, d, &img, &fd) || !block_copy_ok(*img, *fd, dst, w, h)) return false;
   Texture* tx = texture_mut(dst.texture);
   const webgl::CompressedFormat* cf = webgl::find_compressed(fd->cgl);
-  if (!cf) return fail("unsupported format");
+  if (!cf) [[unlikely]] return fail("unsupported format");
   const uint32_t nbx = (w + fd->bw - 1) / fd->bw, nby = (h + fd->bh - 1) / fd->bh, mbx = (img->w + fd->bw - 1) / fd->bw, mby = (img->h + fd->bh - 1) / fd->bh;
   const uint64_t line = uint64_t{nbx} * fd->block_bytes;
   const uint64_t row = layout.bytes_per_row ? layout.bytes_per_row : line;
   const uint64_t rows = layout.rows_per_image ? layout.rows_per_image : nby;
-  if (row < line || rows < nby) return fail("the layout is smaller than the copy");
+  if (row < line || rows < nby) [[unlikely]] return fail("the layout is smaller than the copy");
   ByteView raw = tx->raw[dst.mip]->writable_view();
   for (uint32_t z = 0; z < d; ++z)
     for (uint32_t by = 0; by < nby; ++by) {
       const uint64_t at = layout.offset + (uint64_t{z} * rows + by) * row;
-      if (at > data.size() || line > data.size() - at) return fail("data too small");
+      if (at > data.size() || line > data.size() - at) [[unlikely]] return fail("data too small");
       const ConstByteView src = data.subview(at, line);
       webgl::decode_compressed(*cf, src, nbx * fd->bw, fd->bh, 1, img, dst.x, dst.y + by * fd->bh, dst.z + z);
       raw.subview(((uint64_t{dst.z + z} * mby + dst.y / fd->bh + by) * mbx + dst.x / fd->bw) * fd->block_bytes, line).copy_from(src);
@@ -630,13 +630,13 @@ bool Device::read_blocks(const ImageCopy& src, Buffer* dst, const BufferLayout& 
   const uint64_t line = uint64_t{nbx} * fd->block_bytes;
   const uint64_t row = layout.bytes_per_row ? layout.bytes_per_row : line;
   const uint64_t rows = layout.rows_per_image ? layout.rows_per_image : nby;
-  if (row < line || rows < nby) return fail("the layout is smaller than the copy");
+  if (row < line || rows < nby) [[unlikely]] return fail("the layout is smaller than the copy");
   ConstByteView raw = tx->raw[src.mip]->view();
   ByteView out = dst->data.writable_view();
   for (uint32_t z = 0; z < d; ++z)
     for (uint32_t by = 0; by < nby; ++by) {
       const uint64_t at = layout.offset + (uint64_t{z} * rows + by) * row;
-      if (at > out.size() || line > out.size() - at) return fail("buffer too small");
+      if (at > out.size() || line > out.size() - at) [[unlikely]] return fail("buffer too small");
       out.subview(at, line).copy_from(raw.subview(((uint64_t{src.z + z} * mby + src.y / fd->bh + by) * mbx + src.x / fd->bw) * fd->block_bytes, line));
     }
   return true;
@@ -648,13 +648,13 @@ bool Device::write_texture(const ImageCopy& dst, ConstByteView data, const Buffe
   if (!texture_copy(dst, w, h, d, &img, &fd)) return false;
   if (fd->block_bytes) return write_blocks(dst, data, layout, w, h, d);
   const uint32_t bpp = texel_copy_bytes(*fd, dst.aspect);
-  if (!bpp) return fail("this format cannot be written from memory");
+  if (!bpp) [[unlikely]] return fail("this format cannot be written from memory");
   const uint64_t row = layout.bytes_per_row ? layout.bytes_per_row : uint64_t{w} * bpp;
   const uint64_t rows = layout.rows_per_image ? layout.rows_per_image : h;
   for (uint32_t z = 0; z < d; ++z)
     for (uint32_t y = 0; y < h; ++y) {
       const uint64_t at = layout.offset + z * rows * row + y * row;
-      if (at + uint64_t{w} * bpp > data.size()) return fail("data too small");
+      if (at + uint64_t{w} * bpp > data.size()) [[unlikely]] return fail("data too small");
       for (uint32_t x = 0; x < w; ++x) write_decoded(*fd, data.data() + at + uint64_t{x} * bpp, dst.aspect, *img, dst.x + x, dst.y + y, dst.z + z);
     }
   return true;
@@ -662,7 +662,7 @@ bool Device::write_texture(const ImageCopy& dst, ConstByteView data, const Buffe
 
 bool Device::copy_buffer_to_texture(uint32_t id, const BufferLayout& layout, const ImageCopy& dst, uint32_t w, uint32_t h, uint32_t d) {
   Buffer* b = buf(id);
-  if (!b || b->destroyed) return fail("buffer is destroyed");
+  if (!b || b->destroyed) [[unlikely]] return fail("buffer is destroyed");
   return write_texture(dst, b->data.view(), layout, w, h, d);
 }
 
@@ -670,18 +670,18 @@ bool Device::copy_texture_to_buffer(const ImageCopy& src, uint32_t id, const Buf
   Buffer* b = buf(id);
   Image* img;
   const FormatDesc* fd;
-  if (!b || b->destroyed) return fail("buffer is destroyed");
+  if (!b || b->destroyed) [[unlikely]] return fail("buffer is destroyed");
   if (!texture_copy(src, w, h, d, &img, &fd)) return false;
   if (fd->block_bytes) return read_blocks(src, b, layout, w, h, d);
   const uint32_t bpp = texel_copy_bytes(*fd, src.aspect);
-  if (!bpp) return fail("this format cannot be read back");
+  if (!bpp) [[unlikely]] return fail("this format cannot be read back");
   const uint64_t row = layout.bytes_per_row ? layout.bytes_per_row : uint64_t{w} * bpp;
   const uint64_t rows = layout.rows_per_image ? layout.rows_per_image : h;
   uint8_t* base = b->data.writable_view().data();
   for (uint32_t z = 0; z < d; ++z)
     for (uint32_t y = 0; y < h; ++y) {
       const uint64_t at = layout.offset + z * rows * row + y * row;
-      if (at + uint64_t{w} * bpp > b->data.size()) return fail("buffer too small");
+      if (at + uint64_t{w} * bpp > b->data.size()) [[unlikely]] return fail("buffer too small");
       for (uint32_t x = 0; x < w; ++x) encode_texel(*fd, *img, src.x + x, src.y + y, src.z + z, src.aspect, base + at + uint64_t{x} * bpp);
     }
   return true;
@@ -691,7 +691,7 @@ bool Device::copy_texture_to_texture(const ImageCopy& src, const ImageCopy& dst,
   Image *si, *di;
   const FormatDesc *sf, *df;
   if (!texture_copy(src, w, h, d, &si, &sf) || !texture_copy(dst, w, h, d, &di, &df)) return false;
-  if (si->info != di->info || sf != df) return fail("formats differ");
+  if (si->info != di->info || sf != df) [[unlikely]] return fail("formats differ");
   if (sf->block_bytes) {
     if (!block_copy_ok(*si, *sf, src, w, h) || !block_copy_ok(*di, *df, dst, w, h)) return false;
     const Texture* st = texture(src.texture);
@@ -700,7 +700,7 @@ bool Device::copy_texture_to_texture(const ImageCopy& src, const ImageCopy& dst,
     const uint32_t sbx = (si->w + sf->bw - 1) / sf->bw, sby = (si->h + sf->bh - 1) / sf->bh, dbx = (di->w + sf->bw - 1) / sf->bw, dby = (di->h + sf->bh - 1) / sf->bh;
     const uint64_t line = uint64_t{nbx} * sf->block_bytes;
     const webgl::CompressedFormat* cf = webgl::find_compressed(sf->cgl);
-    if (!cf) return fail("unsupported format");
+    if (!cf) [[unlikely]] return fail("unsupported format");
     for (uint32_t z = 0; z < d; ++z)
       for (uint32_t by = 0; by < nby; ++by) {
         const ConstByteView from = st->raw[src.mip]->view().subview(((uint64_t{src.z + z} * sby + src.y / sf->bh + by) * sbx + src.x / sf->bw) * sf->block_bytes, line);
@@ -732,7 +732,7 @@ bool Device::copy_external(uint32_t texture, uint32_t mip, uint32_t x, uint32_t 
   Image* img;
   const FormatDesc* fd;
   if (!texture_copy(c, w, h, 1, &img, &fd)) return false;
-  if (rgba.size() < uint64_t{w} * h * 4) return fail("pixel data too small");
+  if (rgba.size() < uint64_t{w} * h * 4) [[unlikely]] return fail("pixel data too small");
   webgl::GlContext::Unpack up;
   up.flip_y = flip_y;
   up.premultiply = premultiply;

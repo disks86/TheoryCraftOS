@@ -71,7 +71,7 @@ struct ConnectionId {
   }
   bool operator!=(const ConnectionId& o) const { return !(*this == o); }
   bool set(ConstByteView v) {
-    if (v.size() > kMaxConnectionIdLength) return false;
+    if (v.size() > kMaxConnectionIdLength) [[unlikely]] return false;
     length = static_cast<uint8_t>(v.size());
     for (uint32_t i = 0; i < length; ++i) bytes[i] = v[i];
     return true;

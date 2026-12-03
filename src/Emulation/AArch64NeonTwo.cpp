@@ -58,7 +58,7 @@ bool AArch64Cpu::neon_two_register(uint32_t insn, Step* result) {
     // conversions between precisions
     if (!half && (opcode == 0x16 || opcode == 0x17)) {
       if (opcode == 0x17) {      // FCVTL
-        if (scalar || u) return bad();
+        if (scalar || u) [[unlikely]] return bad();
         const uint32_t src = sz ? 32 : 16, dst = sz ? 64 : 32;
         const Format from = sz ? Format::F32 : Format::F16, to = sz ? Format::F64 : Format::F32;
         const Vec source = q ? Vec{a.hi, 0} : Vec{a.lo, 0};
@@ -67,10 +67,10 @@ bool AArch64Cpu::neon_two_register(uint32_t insn, Step* result) {
       }
       // FCVTN (U = 0, size 0x), FCVTXN (U = 1, size 0x), BFCVTN (U = 0, size 10)
       const bool bfloat = !u && size == 2;
-      if (scalar && !(u && !a_bit)) return bad();      // only FCVTXN has a scalar form
-      if (a_bit && !bfloat) return bad();
-      if (size == 3) return bad();
-      if (bfloat && scalar) return bad();
+      if (scalar && !(u && !a_bit)) [[unlikely]] return bad();      // only FCVTXN has a scalar form
+      if (a_bit && !bfloat) [[unlikely]] return bad();
+      if (size == 3) [[unlikely]] return bad();
+      if (bfloat && scalar) [[unlikely]] return bad();
       const uint32_t dst = bfloat ? 16 : (sz ? 32 : 16), src = bfloat ? 32 : (sz ? 64 : 32);
       const Format from = bfloat ? Format::F32 : (sz ? Format::F64 : Format::F32), to = bfloat ? Format::BF16 : (sz ? Format::F32 : Format::F16);
       Vec narrowed;
@@ -93,8 +93,8 @@ bool AArch64Cpu::neon_two_register(uint32_t insn, Step* result) {
       else { r.lo = old.lo; r.hi = narrowed.lo; }
       return finish(r);
     }
-    if (!half && w == 0) return bad();
-    if (!scalar && !half && sz && !q) return bad();
+    if (!half && w == 0) [[unlikely]] return bad();
+    if (!scalar && !half && sz && !q) [[unlikely]] return bad();
     // opcode groups that exist only with the "a" bit set or clear
     uint32_t op = opcode;
     const uint32_t n = scalar ? 1 : (q ? 128 : 64) / w;
@@ -110,9 +110,9 @@ bool AArch64Cpu::neon_two_register(uint32_t insn, Step* result) {
       case 0x1F: valid = a_bit && (u ? !scalar : true); break;      // FSQRT (U = 1), FRECPX (scalar, U = 0)
       default: valid = false; break;
     }
-    if (!valid) return bad();
+    if (!valid) [[unlikely]] return bad();
     if (op == 0x1F && !u) {      // FRECPX (scalar)
-      if (!scalar) return bad();
+      if (!scalar) [[unlikely]] return bad();
       const FpShape s = shape_of(f);
       const uint64_t x = lane(a, w, 0);
       uint64_t out;
@@ -151,7 +151,7 @@ bool AArch64Cpu::neon_two_register(uint32_t insn, Step* result) {
         case 0x1A: case 0x1B: case 0x1C: {
           // FCVTNS/PS/NU/PU (0x1A), FCVTMS/ZS/MU/ZU (0x1B), FCVTAS/AU (0x1C, a = 0) and URECPE / URSQRTE (0x1C, a = 1: integer)
           if (op == 0x1C && a_bit) {      // URECPE, URSQRTE
-            if (half || sz || scalar) return bad();
+            if (half || sz || scalar) [[unlikely]] return bad();
             const uint32_t v = static_cast<uint32_t>(x);
             uint32_t res;
             if (!u) res = (v >> 31) ? (recip_estimate(v >> 23) & 0x1FF) << 23 : 0xFFFFFFFFu;
@@ -188,7 +188,7 @@ bool AArch64Cpu::neon_two_register(uint32_t insn, Step* result) {
         }
         case 0x1E: {
           const uint32_t width = (a_bit ? 64 : 32);
-          if (f != Format::F32 && f != Format::F64) return bad();
+          if (f != Format::F32 && f != Format::F64) [[unlikely]] return bad();
           out = frint_to_width(f, x, width, u ? env.mode : Rounding::TowardZero, u, env);
           nan_fix = false;
           break;
@@ -207,16 +207,16 @@ bool AArch64Cpu::neon_two_register(uint32_t insn, Step* result) {
   const uint32_t datasize = q ? 128 : 64;
   switch (opcode) {
     case 0x00: case 0x01: {      // REV64 / REV32 (U = 1) and REV16
-      if (scalar) return bad();
+      if (scalar) [[unlikely]] return bad();
       const uint32_t container = opcode == 0x01 ? 16 : (u ? 32 : 64);
-      if (opcode == 0x01 && u) return bad();
-      if (w >= container) return bad();
+      if (opcode == 0x01 && u) [[unlikely]] return bad();
+      if (w >= container) [[unlikely]] return bad();
       const uint32_t per = container / w, n = datasize / w;
       for (uint32_t i = 0; i < n; ++i) set_lane(&r, w, (i / per) * per + (per - 1 - i % per), lane(a, w, i));
       return finish(r);
     }
     case 0x02: case 0x06: {      // SADDLP / UADDLP, SADALP / UADALP
-      if (scalar || size == 3) return bad();
+      if (scalar || size == 3) [[unlikely]] return bad();
       const uint32_t n = datasize / (2 * w);
       for (uint32_t i = 0; i < n; ++i) {
         const I128 sum = u ? unsigned_of(lane(a, w, 2 * i), w) + unsigned_of(lane(a, w, 2 * i + 1), w) : signed_of(lane(a, w, 2 * i), w) + signed_of(lane(a, w, 2 * i + 1), w);
@@ -227,7 +227,7 @@ bool AArch64Cpu::neon_two_register(uint32_t insn, Step* result) {
       return finish(r);
     }
     case 0x03: {      // SUQADD / USQADD
-      if (!scalar && size == 3 && !q) return bad();
+      if (!scalar && size == 3 && !q) [[unlikely]] return bad();
       const uint32_t n = scalar ? 1 : datasize / w;
       for (uint32_t i = 0; i < n; ++i) {
         const uint64_t x = lane(a, w, i), o = lane(old, w, i);
@@ -236,7 +236,7 @@ bool AArch64Cpu::neon_two_register(uint32_t insn, Step* result) {
       return finish(r);
     }
     case 0x04: {      // CLS / CLZ
-      if (scalar || size == 3) return bad();
+      if (scalar || size == 3) [[unlikely]] return bad();
       const uint32_t n = datasize / w;
       for (uint32_t i = 0; i < n; ++i) {
         const uint64_t x = lane(a, w, i);
@@ -252,9 +252,9 @@ bool AArch64Cpu::neon_two_register(uint32_t insn, Step* result) {
       return finish(r);
     }
     case 0x05: {      // CNT, NOT, RBIT
-      if (scalar) return bad();
-      if (!u && size != 0) return bad();
-      if (u && size > 1) return bad();
+      if (scalar) [[unlikely]] return bad();
+      if (!u && size != 0) [[unlikely]] return bad();
+      if (u && size > 1) [[unlikely]] return bad();
       const uint32_t n = datasize / 8;
       for (uint32_t i = 0; i < n; ++i) {
         const uint64_t x = lane(a, 8, i);
@@ -267,7 +267,7 @@ bool AArch64Cpu::neon_two_register(uint32_t insn, Step* result) {
       return finish(r);
     }
     case 0x07: {      // SQABS / SQNEG
-      if (!scalar && size == 3 && !q) return bad();
+      if (!scalar && size == 3 && !q) [[unlikely]] return bad();
       const uint32_t n = scalar ? 1 : datasize / w;
       for (uint32_t i = 0; i < n; ++i) {
         const I128 v = signed_of(lane(a, w, i), w);
@@ -276,9 +276,9 @@ bool AArch64Cpu::neon_two_register(uint32_t insn, Step* result) {
       return finish(r);
     }
     case 0x08: case 0x09: case 0x0A: {      // CMGT / CMGE, CMEQ / CMLE, CMLT with zero
-      if (scalar && size != 3) return bad();
-      if (!scalar && size == 3 && !q) return bad();
-      if (opcode == 0x0A && u) return bad();
+      if (scalar && size != 3) [[unlikely]] return bad();
+      if (!scalar && size == 3 && !q) [[unlikely]] return bad();
+      if (opcode == 0x0A && u) [[unlikely]] return bad();
       const uint32_t n = scalar ? 1 : datasize / w;
       for (uint32_t i = 0; i < n; ++i) {
         const int64_t v = sext(lane(a, w, i), w);
@@ -291,8 +291,8 @@ bool AArch64Cpu::neon_two_register(uint32_t insn, Step* result) {
       return finish(r);
     }
     case 0x0B: {      // ABS / NEG
-      if (scalar && size != 3) return bad();
-      if (!scalar && size == 3 && !q) return bad();
+      if (scalar && size != 3) [[unlikely]] return bad();
+      if (!scalar && size == 3 && !q) [[unlikely]] return bad();
       const uint32_t n = scalar ? 1 : datasize / w;
       for (uint32_t i = 0; i < n; ++i) {
         const int64_t v = sext(lane(a, w, i), w);
@@ -302,8 +302,8 @@ bool AArch64Cpu::neon_two_register(uint32_t insn, Step* result) {
       return finish(r);
     }
     case 0x12: case 0x14: {      // XTN / SQXTUN and SQXTN / UQXTN
-      if (size == 3) return bad();
-      if (scalar && opcode == 0x12 && !u) return bad();      // there is no scalar XTN
+      if (size == 3) [[unlikely]] return bad();
+      if (scalar && opcode == 0x12 && !u) [[unlikely]] return bad();      // there is no scalar XTN
       Vec narrowed;
       const uint32_t n = scalar ? 1 : 64 / w;
       for (uint32_t i = 0; i < n; ++i) {
@@ -320,7 +320,7 @@ bool AArch64Cpu::neon_two_register(uint32_t insn, Step* result) {
       return finish(r);
     }
     case 0x13: {      // SHLL, SHLL2: shift left by the element size, widening
-      if (scalar || !u || size == 3) return bad();
+      if (scalar || !u || size == 3) [[unlikely]] return bad();
       const uint32_t n = 64 / w;
       const Vec source = q ? Vec{a.hi, 0} : Vec{a.lo, 0};
       for (uint32_t i = 0; i < n; ++i) set_lane(&r, 2 * w, i, (lane(source, w, i) << w) & ones(2 * w));

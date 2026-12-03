@@ -64,7 +64,7 @@ HostClass::Set location_set(Vm& vm, JsObject*, JsString* key, const Value& value
   const StringView k = key->view();
   if (!(IS("href") || IS("protocol") || IS("host") || IS("hostname") || IS("port") || IS("pathname") || IS("search") || IS("hash"))) return HostClass::Set::NotHandled;
   String text(vm.allocator());
-  if (!arg_text(vm, value, &text)) return HostClass::Set::Threw;
+  if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
   if (IS("href")) {
     String url(vm.allocator());
     resolve_url(vm, c, text.view(), &url);
@@ -217,10 +217,10 @@ bool state_impl(Vm& vm, const Value& self, const Value* args, uint32_t argc, boo
   bool has_state = !state.is_undefined();
   String json(vm.allocator());
   if (has_state) {
-    if (!vm.get_named(Value::make_object(vm.global()), "__serialize", &serialize) || !Vm::is_callable(serialize)) return vm.throw_error(ErrorKind::TypeError, "history state cannot be saved");
+    if (!vm.get_named(Value::make_object(vm.global()), "__serialize", &serialize) || !Vm::is_callable(serialize)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "history state cannot be saved");
     if (!vm.call(serialize, Value(), &state, 1, &text)) return false;
     if (!arg_text(vm, text, &json)) return false;
-    if (json.size() > (2u << 20)) return throw_dom(vm, "DataCloneError", "Failed to execute 'pushState' on 'History': The state object is too large.");
+    if (json.size() > (2u << 20)) [[unlikely]] return throw_dom(vm, "DataCloneError", "Failed to execute 'pushState' on 'History': The state object is too large.");
   }
   String resolved(vm.allocator());
   const Value url = arg_at(args, argc, 2);
@@ -229,9 +229,9 @@ bool state_impl(Vm& vm, const Value& self, const Value* args, uint32_t argc, boo
     if (!arg_text(vm, url, &target)) return false;
     WebUrl base(vm.allocator()), next(vm.allocator());
     if (WebUrl::parse(vm.allocator(), c.host.address(), nullptr, &base)) {
-      if (!WebUrl::parse(vm.allocator(), target.view(), &base, &next)) return throw_dom(vm, "SecurityError", "Failed to execute 'pushState' on 'History': A history state object with URL cannot be created.");
+      if (!WebUrl::parse(vm.allocator(), target.view(), &base, &next)) [[unlikely]] return throw_dom(vm, "SecurityError", "Failed to execute 'pushState' on 'History': A history state object with URL cannot be created.");
       const bool same_origin = base.is_file() ? (next.is_file() && base.path.equals(next.path.view())) : base.same_origin(next);
-      if (!same_origin || !next.username.equals(base.username.view()) || !next.password.equals(base.password.view()))
+      if (!same_origin || !next.username.equals(base.username.view()) || !next.password.equals(base.password.view())) [[unlikely]]
         return throw_dom(vm, "SecurityError", "Failed to execute 'pushState' on 'History': A history state object with a URL of another origin cannot be created.");
       next.serialize(&resolved);
     } else {
@@ -266,7 +266,7 @@ bool storage_put(Vm& vm, JsObject* o, StringView key, StringView value) {
   const bool had = a->get(key, &existing);
   if (had) old_copy.assign(existing);
   if (had && old_copy.view().equals(value)) return true;
-  if (!a->set(key, value)) return throw_dom(vm, "QuotaExceededError", "Failed to execute 'setItem' on 'Storage': Setting the value exceeded the quota.");
+  if (!a->set(key, value)) [[unlikely]] return throw_dom(vm, "QuotaExceededError", "Failed to execute 'setItem' on 'Storage': Setting the value exceeded the quota.");
   key_copy.assign(key);
   value_copy.assign(value);
   storage_notify(vm, o, &key_copy, had ? &old_copy : nullptr, &value_copy);
@@ -292,7 +292,7 @@ HostClass::Set storage_set(Vm& vm, JsObject* o, JsString* key, const Value& valu
   const StringView k = key->view();
   if (k.empty() || storage_method(k) || IS("length") || (k.size() > 1 && k[0] == '_' && k[1] == '_')) return HostClass::Set::NotHandled;
   String text(vm.allocator());
-  if (!arg_text(vm, value.is_undefined() ? str_value(vm, "undefined") : value, &text)) return HostClass::Set::Threw;
+  if (!arg_text(vm, value.is_undefined() ? str_value(vm, "undefined") : value, &text)) [[unlikely]] return HostClass::Set::Threw;
   return storage_put(vm, o, k, text.view()) ? HostClass::Set::Handled : HostClass::Set::Threw;
 }
 
@@ -339,7 +339,7 @@ NATIVE(storage_set_item) {
   JsObject* o = this_storage(vm, self);
   String key(vm.allocator()), value(vm.allocator());
   if (!o) return false;
-  if (argc < 2) {
+  if (argc < 2) [[unlikely]] {
     String message(vm.allocator());
     message.append("Failed to execute 'setItem' on 'Storage': 2 arguments required, but only ");
     message.append_uint(argc);
@@ -383,7 +383,7 @@ NATIVE(storage_key) {
 NATIVE(win_get_computed_style) {
   DomBindings::Impl& c = impl(vm);
   dom::Node* n = node_of(arg_at(args, argc, 0));
-  if (!n || !n->is_element()) return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.");
+  if (!n || !n->is_element()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.");
   uint32_t pseudo = 0;   // getComputedStyle(element, '::before')
   String which(vm.allocator());
   if (argc > 1 && !args[1].is_undefined() && !args[1].is_null() && arg_text(vm, args[1], &which)) {
@@ -396,7 +396,7 @@ NATIVE(win_get_computed_style) {
 }
 
 NATIVE(win_request_animation_frame) {
-  if (!Vm::is_callable(arg_at(args, argc, 0))) return vm.throw_error(ErrorKind::TypeError, "requestAnimationFrame needs a function");
+  if (!Vm::is_callable(arg_at(args, argc, 0))) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "requestAnimationFrame needs a function");
   const Value stamp = num_value(vm.clock_ms());
   *result = num_value(vm.add_timer(args[0], 16, -1, &stamp, 1));
   return true;
@@ -410,7 +410,7 @@ NATIVE(win_cancel_animation_frame) {
 }
 
 NATIVE(win_queue_microtask) {
-  if (!Vm::is_callable(arg_at(args, argc, 0))) return vm.throw_error(ErrorKind::TypeError, "queueMicrotask needs a function");
+  if (!Vm::is_callable(arg_at(args, argc, 0))) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "queueMicrotask needs a function");
   vm.enqueue_microtask(args[0]);
   return true;
 }
@@ -584,7 +584,7 @@ NATIVE(win_structured_clone) {
   const Value v = arg_at(args, argc, 0);
   Value stringify, parse;
   if (!vm.get_named(json, "stringify", &stringify) || !vm.call(stringify, json, &v, 1, &text)) return false;
-  if (text.is_undefined()) return throw_dom(vm, "DataCloneError", "The object could not be cloned.");
+  if (text.is_undefined()) [[unlikely]] return throw_dom(vm, "DataCloneError", "The object could not be cloned.");
   if (!vm.get_named(json, "parse", &parse)) return false;
   return vm.call(parse, json, &text, 1, result);
 }
@@ -600,7 +600,7 @@ NATIVE(win_btoa) {
   if (vm.string_kind(source) == 2) {   // text: each character is a byte (Latin-1); anything above 255 is an error
     const uint16_t* wide = vm.string_wide(source);
     for (uint32_t i = 0; wide && i < source->units; ++i) {
-      if (wide[i] > 255) return throw_dom(vm, "InvalidCharacterError", "The string to be encoded contains characters outside of the Latin1 range.");
+      if (wide[i] > 255) [[unlikely]] return throw_dom(vm, "InvalidCharacterError", "The string to be encoded contains characters outside of the Latin1 range.");
       text.push_back(static_cast<char>(wide[i]));
     }
   } else {
@@ -630,7 +630,7 @@ NATIVE(win_atob) {
   if (clean.size() % 4 == 0) {
     for (int k = 0; k < 2 && clean.size() && clean[clean.size() - 1] == '='; ++k) clean.truncate(clean.size() - 1);
   }
-  if (clean.size() % 4 == 1) return throw_dom(vm, "InvalidCharacterError", "The string to be decoded is not correctly encoded.");
+  if (clean.size() % 4 == 1) [[unlikely]] return throw_dom(vm, "InvalidCharacterError", "The string to be decoded is not correctly encoded.");
   text.assign(clean.view());
   uint32_t buffer = 0;
   int bits = 0;
@@ -639,7 +639,7 @@ NATIVE(win_atob) {
     int v = -1;
     for (int k = 0; k < 64 && v < 0; ++k)
       if (kBase64[k] == ch) v = k;
-    if (v < 0) return throw_dom(vm, "InvalidCharacterError", "The string to be decoded is not correctly encoded.");
+    if (v < 0) [[unlikely]] return throw_dom(vm, "InvalidCharacterError", "The string to be decoded is not correctly encoded.");
     buffer = (buffer << 6) | static_cast<uint32_t>(v);
     bits += 6;
     if (bits >= 8) {
@@ -657,7 +657,7 @@ bool throw_uri_error(Vm& vm, const char* message) {
   if (vm.get_named(Value::make_object(vm.global()), "URIError", &ctor) && Vm::is_callable(ctor)) {
     Value text = Value::make_string(vm.new_string(message));
     Value error;
-    if (vm.construct(ctor, &text, 1, &error)) return vm.throw_value(error);
+    if (vm.construct(ctor, &text, 1, &error)) [[unlikely]] return vm.throw_value(error);
     return false;
   }
   return vm.throw_error(ErrorKind::Error, message);
@@ -669,7 +669,7 @@ bool uri_encode(Vm& vm, const Value* args, uint32_t argc, Value* result, const c
   static const char kHex[] = "0123456789ABCDEF";
   for (uint64_t i = 0; i < text.size(); ++i) {
     const char ch = text[i];
-    if (static_cast<uint8_t>(ch) == 0xED && i + 1 < text.size() && static_cast<uint8_t>(text[i + 1]) >= 0xA0) return throw_uri_error(vm, "URI malformed");   // (a lone surrogate)
+    if (static_cast<uint8_t>(ch) == 0xED && i + 1 < text.size() && static_cast<uint8_t>(text[i + 1]) >= 0xA0) [[unlikely]] return throw_uri_error(vm, "URI malformed");   // (a lone surrogate)
     bool plain = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
     for (const char* p = keep; *p && !plain; ++p) plain = *p == ch;
     if (plain) {
@@ -695,7 +695,7 @@ bool uri_decode(Vm& vm, const Value* args, uint32_t argc, Value* result, const c
       out.push_back(text[i]);
       continue;
     }
-    if (i + 2 >= text.size() || hex(text[i + 1]) < 0 || hex(text[i + 2]) < 0) return throw_uri_error(vm, "URI malformed");
+    if (i + 2 >= text.size() || hex(text[i + 1]) < 0 || hex(text[i + 2]) < 0) [[unlikely]] return throw_uri_error(vm, "URI malformed");
     const char decoded = static_cast<char>(hex(text[i + 1]) * 16 + hex(text[i + 2]));
     bool keep = false;
     for (const char* p = keep_encoded; *p && !keep; ++p) keep = *p == decoded;
@@ -876,7 +876,7 @@ HostClass::Set window_set_property(Vm& vm, JsObject* o, JsString* key, const Val
   if (key->view().equals("location")) {
     DomBindings::Impl& c = impl(vm);
     String text(vm.allocator()), url(vm.allocator());
-    if (!arg_text(vm, value, &text)) return HostClass::Set::Threw;
+    if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
     resolve_url(vm, c, text.view(), &url);
     c.host.navigate(url.view(), false);
     return HostClass::Set::Handled;
@@ -1034,12 +1034,12 @@ NATIVE(make_node) {
   if (!d) return true;
   if (kind == 10) {   // a doctype: name, public identifier (data), system identifier
     dom::Node* t = d->owner->create_doctype(name.view(), data.view(), system.view());
-    if (!t) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+    if (!t) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
     *result = node_value(impl(vm), t);
     return true;
   }
   dom::Node* n = kind == 7 ? d->owner->create_comment(data.view()) : d->owner->create_text(data.view());
-  if (!n) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!n) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   n->dom_type = kind == 7 ? 7 : 4;
   n->name.assign(kind == 7 ? name.view() : StringView("#cdata-section"));
   *result = node_value(impl(vm), n);
@@ -1056,7 +1056,7 @@ NATIVE(set_attr_ns) {
   *result = Value();
   if (!n || !n->is_element()) return true;
   const dom::DomError e = dom::set_attribute(n, name.view(), value.view());
-  if (e != dom::DomError::None) return throw_dom_error(vm, e);
+  if (e != dom::DomError::None) [[unlikely]] return throw_dom_error(vm, e);
   for (uint64_t i = 0; i < n->attrs.count(); ++i) {
     String lowered(vm.allocator());
     for (char c : name.view()) lowered.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c);
@@ -1191,7 +1191,7 @@ NATIVE(pip_request) {
   dom::Node* n = node_of(arg_at(args, argc, 0));
   const int code = impl(vm).host.pip_request(n, &w, &h);
   JsObject* out = vm.new_array();
-  if (!out) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+  if (!out) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
   vm.array_push(out, num_value(code));
   vm.array_push(out, num_value(w));
   vm.array_push(out, num_value(h));

@@ -130,13 +130,13 @@ bool IntelVp9Decoder::run_frame(const vp9::OffloadFrame& frame, int current) {
   for (int i = 0; i < 7; ++i) pf.segment_tree_probs[i] = frame.seg.tree_probs[i];
   for (int i = 0; i < 3; ++i) pf.segment_pred_probs[i] = frame.seg.pred_probs[i];
   uint8_t previous[intel_vp9::kProbabilityBufferBytes], probabilities[intel_vp9::kProbabilityBufferBytes];
-  if (!buffers_.read_scratch(kProbabilityScratch, ByteView(previous, sizeof previous))) return false;
+  if (!buffers_.read_scratch(kProbabilityScratch, ByteView(previous, sizeof previous))) [[unlikely]] return false;
   contexts_.prepare(pf, ConstByteView(previous, sizeof previous), ByteView(probabilities, sizeof probabilities));
-  if (!buffers_.upload_scratch(kProbabilityScratch, ConstByteView(probabilities, sizeof probabilities))) return false;
+  if (!buffers_.upload_scratch(kProbabilityScratch, ConstByteView(probabilities, sizeof probabilities))) [[unlikely]] return false;
 
   // The frame itself, as it is (the compressed header and the tiles are the engine's to read).
   host_bits_.clear();
-  if (!host_bits_.append(frame.data) || !host_bits_.put_zeros(kBitstreamPadding) || !buffers_.upload_bitstream(host_bits_.view(), &address)) return false;
+  if (!host_bits_.append(frame.data) || !host_bits_.put_zeros(kBitstreamPadding) || !buffers_.upload_bitstream(host_bits_.view(), &address)) [[unlikely]] return false;
   b.bitstream = address;
   b.bitstream_bytes = host_bits_.size();
 
@@ -251,12 +251,12 @@ bool IntelVp9Decoder::decode_frame(const vp9::OffloadFrame& frame) {
 }
 
 SubmitResult IntelVp9Decoder::submit(const VideoPacket& packet) {
-  if (!buffers_.leased()) {
+  if (!buffers_.leased()) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
   if (cpu_.ready()) return SubmitResult::Full;
-  if (!cpu_.decode(packet.data, packet.pts_us)) {
+  if (!cpu_.decode(packet.data, packet.pts_us)) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }

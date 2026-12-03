@@ -48,7 +48,7 @@ bool BrcmfSdioBackplane::set_window(uint32_t address) {
 bool BrcmfSdioBackplane::read32(uint32_t address, uint32_t* value) {
   if ((address & 3) || !set_window(address)) return false;
   uint8_t bytes[4] = {};
-  if (!sdio_.read_block(kFunction1, (address & kOffsetMask) | kAccess24BFlag, ByteView(bytes))) return false;
+  if (!sdio_.read_block(kFunction1, (address & kOffsetMask) | kAccess24BFlag, ByteView(bytes))) [[unlikely]] return false;
   *value = uint32_t{bytes[0]} | uint32_t{bytes[1]} << 8 | uint32_t{bytes[2]} << 16 | uint32_t{bytes[3]} << 24;
   return true;
 }
@@ -60,7 +60,7 @@ bool BrcmfSdioBackplane::write32(uint32_t address, uint32_t value) {
 }
 
 bool BrcmfSdioBackplane::write_block(uint32_t address, ConstByteView data) {
-  if (data.size() > 0x100000000ull - address) return false;
+  if (data.size() > 0x100000000ull - address) [[unlikely]] return false;
   uint64_t done = 0;
   while (done < data.size()) {
     const uint32_t at = address + static_cast<uint32_t>(done);
@@ -69,14 +69,14 @@ bool BrcmfSdioBackplane::write_block(uint32_t address, ConstByteView data) {
     uint64_t chunk = kOffsetLimit - offset;     // up to the window's end
     if (chunk > kMaxTransfer) chunk = kMaxTransfer;
     if (chunk > data.size() - done) chunk = data.size() - done;
-    if (!sdio_.write_block(kFunction1, offset | kAccess24BFlag, data.subview(done, chunk))) return false;
+    if (!sdio_.write_block(kFunction1, offset | kAccess24BFlag, data.subview(done, chunk))) [[unlikely]] return false;
     done += chunk;
   }
   return true;
 }
 
 bool BrcmfSdioBackplane::read_block(uint32_t address, ByteView data) {
-  if (data.size() > 0x100000000ull - address) return false;
+  if (data.size() > 0x100000000ull - address) [[unlikely]] return false;
   uint64_t done = 0;
   while (done < data.size()) {
     const uint32_t at = address + static_cast<uint32_t>(done);
@@ -85,7 +85,7 @@ bool BrcmfSdioBackplane::read_block(uint32_t address, ByteView data) {
     uint64_t chunk = kOffsetLimit - offset;
     if (chunk > kMaxTransfer) chunk = kMaxTransfer;
     if (chunk > data.size() - done) chunk = data.size() - done;
-    if (!sdio_.read_block(kFunction1, offset | kAccess24BFlag, data.subview(done, chunk))) return false;
+    if (!sdio_.read_block(kFunction1, offset | kAccess24BFlag, data.subview(done, chunk))) [[unlikely]] return false;
     done += chunk;
   }
   return true;
@@ -136,7 +136,7 @@ bool brcmf_sdio_shared_pointer_valid(uint32_t value) { return value != 0 && ((~v
 
 bool brcmf_sdio_parse_shared(ConstByteView bytes, uint32_t address, BrcmfSdioShared* out) {
   *out = BrcmfSdioShared();
-  if (bytes.size() < kSharedBytes) return false;
+  if (bytes.size() < kSharedBytes) [[unlikely]] return false;
   ByteReader in(bytes);
   out->address = address;
   out->flags = in.le32();
@@ -145,7 +145,7 @@ bool brcmf_sdio_parse_shared(ConstByteView bytes, uint32_t address, BrcmfSdioSha
   (void)in.le32();    // assert_file_addr
   out->assert_line = in.le32();
   out->console_addr = in.le32();
-  if (!in.ok()) return false;
+  if (!in.ok()) [[unlikely]] return false;
   return (out->flags & kSharedVersionMask) <= kSharedVersion;
 }
 

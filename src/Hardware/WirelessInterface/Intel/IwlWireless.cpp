@@ -273,9 +273,9 @@ uint32_t IwlWirelessInterface::scan_results(ArrayView<WifiNetwork> out) const {
 
 WifiResult IwlWirelessInterface::connect(StringView ssid, StringView passphrase) {
   kernel::ScopedMutex guard(mutex_);
-  if (!started_) return WifiResult::Failed;
+  if (!started_) [[unlikely]] return WifiResult::Failed;
   pump();
-  if (ssid.size() == 0 || ssid.size() > kMaxSsidLength) return WifiResult::InvalidArgument;
+  if (ssid.size() == 0 || ssid.size() > kMaxSsidLength) [[unlikely]] return WifiResult::InvalidArgument;
   if (scan_pending_ || status_.state == WifiState::Connecting || status_.state == WifiState::Connected) return WifiResult::Busy;
   // the network, as the latest scan heard it (the strongest access point of that name)
   const WifiNetwork* target = nullptr;
@@ -293,22 +293,22 @@ WifiResult IwlWirelessInterface::connect(StringView ssid, StringView passphrase)
     return WifiResult::NoSuchNetwork;
   }
   const WifiNetwork network = *target;
-  if (network.security != WifiSecurity::Open && network.security != WifiSecurity::Wpa2) {
+  if (network.security != WifiSecurity::Open && network.security != WifiSecurity::Wpa2) [[unlikely]] {
     status_.last_result = WifiResult::Unsupported;
     return WifiResult::Unsupported;
   }
-  if (network.security == WifiSecurity::Wpa2 && (passphrase.size() < kMinPassphraseLength || passphrase.size() > kMaxPassphraseLength)) {
+  if (network.security == WifiSecurity::Wpa2 && (passphrase.size() < kMinPassphraseLength || passphrase.size() > kMaxPassphraseLength)) [[unlikely]] {
     status_.last_result = WifiResult::BadPassphrase;
     return WifiResult::BadPassphrase;
   }
   uint8_t snonce[wpa2::kNonceBytes];
-  if (!in_.random->fill(ByteView(snonce, sizeof snonce))) {
+  if (!in_.random->fill(ByteView(snonce, sizeof snonce))) [[unlikely]] {
     status_.last_result = WifiResult::Failed;
     return WifiResult::Failed;
   }
   IwlScanner* scanner = driver_.scanner();
   ConstByteView rsn;
-  if (network.security == WifiSecurity::Wpa2 && !scanner->rsn_element(network.bssid, &rsn)) {
+  if (network.security == WifiSecurity::Wpa2 && !scanner->rsn_element(network.bssid, &rsn)) [[unlikely]] {
     status_.last_result = WifiResult::Failed;               // the scan did not keep the access point's RSN element
     return WifiResult::Failed;
   }
@@ -323,7 +323,7 @@ WifiResult IwlWirelessInterface::connect(StringView ssid, StringView passphrase)
   uint8_t phy_elements[kWifiPhyElementsMax];
   const uint32_t phy_element_bytes = wifi_build_phy_elements(phy, ByteView(phy_elements, sizeof phy_elements));
   const char* error = nullptr;
-  if (!link_->prepare(driver_.firmware(), driver_.nvm(), network, &error, phy)) {
+  if (!link_->prepare(driver_.firmware(), driver_.nvm(), network, &error, phy)) [[unlikely]] {
     status_.last_result = WifiResult::Failed;
     return WifiResult::Failed;
   }
@@ -331,7 +331,7 @@ WifiResult IwlWirelessInterface::connect(StringView ssid, StringView passphrase)
   for (uint32_t i = 0; i < 6; ++i) address[i] = driver_.nvm().hw_address[i];
   association_->set_extra_elements(ConstByteView(phy_elements, phy_element_bytes));
   const WifiResult started = association_->start(network, rsn, passphrase, snonce, address);
-  if (started != WifiResult::Ok) {
+  if (started != WifiResult::Ok) [[unlikely]] {
     link_->teardown();
     status_.last_result = started;
     return started;

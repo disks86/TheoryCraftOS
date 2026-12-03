@@ -76,7 +76,7 @@ bool decode_frame(ConstByteView frame, bool l2_pad, Frame* out) {
     r.skip(2);
     if (l2_pad) r.skip(2);
   }
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
   f.body = r.rest();
   *out = f;
   return true;
@@ -178,7 +178,7 @@ bool decode_rx(ConstByteView packet, RxPacket* out) {
   const uint32_t length = r.le32() & mt::kInfoLengthMask;
   const ConstByteView body = r.take(length);
   const uint32_t fce = r.le32();
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
   const uint32_t port = (fce >> mt::kFcePortShift) & mt::kFcePortMask;
   const uint8_t event = static_cast<uint8_t>((fce >> mt::kFceEventShift) & mt::kFceEventMask);
   if (port == mt::kCpuRxPort) {
@@ -188,7 +188,7 @@ bool decode_rx(ConstByteView packet, RxPacket* out) {
       return true;
     }
     if (event == xbox_table::kEventClientLost) {
-      if (!body.try_get(0, &out->wcid)) return false;
+      if (!body.try_get(0, &out->wcid)) [[unlikely]] return false;
       out->kind = RxKind::ClientLost;
       return true;
     }
@@ -204,13 +204,13 @@ bool decode_rx(ConstByteView packet, RxPacket* out) {
   const uint32_t rxinfo = w.le32();
   const uint32_t control = w.le32();
   w.skip(mt::kRxwiBytes - 8);
-  if (!w.ok()) return false;
+  if (!w.ok()) [[unlikely]] return false;
   const uint32_t mpdu = (control >> mt::kRxwiMpduShift) & mt::kRxwiMpduMask;
   const bool l2_pad = (rxinfo & mt::kRxInfoL2Pad) != 0;
   const uint32_t padding = l2_pad ? 2 : 0;
-  if (mpdu > UINT32_MAX - padding) return false;
+  if (mpdu > UINT32_MAX - padding) [[unlikely]] return false;
   const ConstByteView frame = w.take(mpdu + padding);
-  if (!w.ok() || !decode_frame(frame, l2_pad, &out->frame)) return false;
+  if (!w.ok() || !decode_frame(frame, l2_pad, &out->frame)) [[unlikely]] return false;
   out->wcid = static_cast<uint8_t>(control & 0xFF);
   out->kind = RxKind::Frame;
   return true;

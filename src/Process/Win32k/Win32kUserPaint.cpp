@@ -246,7 +246,7 @@ uint64_t nt_get_dc_ex(Call& call) {
   }
   List<Rect> region(S().alloc);
   const bool use_region = (flags & (wn::DCX_EXCLUDERGN | wn::DCX_INTERSECTRGN)) != 0 && call.arg32(1) != 0;
-  if (use_region && !gdi::region_rects(call.arg32(1), &region)) return call.fail(kErrorInvalidHandle);
+  if (use_region && !gdi::region_rects(call.arg32(1), &region)) [[unlikely]] return call.fail(kErrorInvalidHandle);
   Window* target = w;
   if ((flags & wn::DCX_PARENTCLIP) && w->parent && w->parent->parent) target = w->parent;
   const uint32_t dc = create_window_dc(call, target, (flags & wn::DCX_WINDOW) != 0, children, siblings, use_region ? &region : nullptr, (flags & wn::DCX_EXCLUDERGN) != 0);
@@ -342,7 +342,7 @@ bool rects_from_args(Call& call, uint32_t rect_index, uint32_t rgn_index, List<R
   }
   if (call.arg(rect_index) != 0) {
     Rect r;
-    if (!read_rect(call, call.arg(rect_index), &r)) { call.set_last_error(kErrorInvalidParameter); return false; }
+    if (!read_rect(call, call.arg(rect_index), &r)) [[unlikely]] { call.set_last_error(kErrorInvalidParameter); return false; }
     if (!rect_empty(r)) out->push_back(r);
     return true;
   }
@@ -352,12 +352,12 @@ bool rects_from_args(Call& call, uint32_t rect_index, uint32_t rgn_index, List<R
 
 // BOOL NtUserInvalidateRect(HWND, const RECT*, BOOL erase)
 uint64_t invalidate_impl(Call& call, bool is_rgn, bool validate) {
-  if (call.arg(0) != 0 && !find_window(call.arg32(0))) return call.fail(kErrorInvalidWindowHandle);
+  if (call.arg(0) != 0 && !find_window(call.arg32(0))) [[unlikely]] return call.fail(kErrorInvalidWindowHandle);
   List<Rect> rects(S().alloc);
   bool whole = false;
   if (is_rgn) {
     if (call.arg(1) != 0) {
-      if (!gdi::region_rects(call.arg32(1), &rects)) return call.fail(kErrorInvalidHandle);
+      if (!gdi::region_rects(call.arg32(1), &rects)) [[unlikely]] return call.fail(kErrorInvalidHandle);
     } else whole = true;
   } else if (!rects_from_args(call, 1, kNoArg, &rects, &whole)) return 0;
   {      // (an unaware caller's 96-dpi units into device pixels)
@@ -428,7 +428,7 @@ uint64_t nt_get_update_rect(Call& call) {
   const bool nonempty = w->update.count() != 0;
   if (call.arg(1) != 0) {
     const Rect bounds = dpi_cover(nonempty ? region_bounds(w->update) : Rect(), caller_scale_for(call, w));
-    if (!write_rect(call, call.arg(1), bounds)) return call.fail(kErrorInvalidParameter);
+    if (!write_rect(call, call.arg(1), bounds)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   }
   if (call.arg_bool(2) && nonempty && w->erase_pending) {
     Op* op = op_begin(call, erase_done_step);
@@ -447,7 +447,7 @@ uint64_t nt_get_update_rect(Call& call) {
 uint64_t nt_get_update_rgn(Call& call) {
   Window* w = window_arg(call, 0);
   if (!w) return 0;
-  if (!gdi::is_region(call.arg32(1))) return call.fail(kErrorInvalidHandle);
+  if (!gdi::is_region(call.arg32(1))) [[unlikely]] return call.fail(kErrorInvalidHandle);
   {
     const uint32_t k = caller_scale_for(call, w);
     List<Rect> rects(S().alloc);
@@ -508,7 +508,7 @@ uint64_t begin_paint_step(Call& call, Op& op) {
   put32(raw, 8, op.a[3] == 1 && !erased ? 1 : 0);
   put32(raw, 12, uint32_t(bounds.left)); put32(raw, 16, uint32_t(bounds.top)); put32(raw, 20, uint32_t(bounds.right)); put32(raw, 24, uint32_t(bounds.bottom));
   validate_window(w, nullptr);
-  if (!call.write(op.a[1], ConstByteView(raw, 72))) {
+  if (!call.write(op.a[1], ConstByteView(raw, 72))) [[unlikely]] {
     gdi::delete_dc(uint32_t(op.a[2]));
     for (WinDc& d : S().dcs) if (d.dc == op.a[2]) { S().dcs.erase(&d); break; }
     return call.fail(kErrorInvalidParameter);
@@ -521,7 +521,7 @@ uint64_t nt_begin_paint(Call& call) {
   Window* w = window_arg(call, 0);
   if (!w) return 0;
   Op* op = op_begin(call, begin_paint_step);
-  if (!op) return call.fail(kErrorNotEnoughMemory);
+  if (!op) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   op->a[0] = w->handle;
   op->a[1] = call.arg(1);
   return op_continue(call, *op);
@@ -532,7 +532,7 @@ uint64_t nt_end_paint(Call& call) {
   Window* w = window_arg(call, 0);
   if (!w) return 0;
   uint64_t hdc = 0;
-  if (!call.read_u64(call.arg(1), &hdc)) return call.fail(kErrorInvalidParameter);
+  if (!call.read_u64(call.arg(1), &hdc)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   const uint32_t dc = uint32_t(hdc);
   for (WinDc& d : S().dcs) {
     if (d.dc != dc || d.hwnd != w->handle) continue;
@@ -599,10 +599,10 @@ uint64_t nt_redraw_window(Call& call) {
   List<Rect> rects(S().alloc);
   bool whole = false;
   if (call.arg(2) != 0) {
-    if (!gdi::region_rects(call.arg32(2), &rects)) return call.fail(kErrorInvalidHandle);
+    if (!gdi::region_rects(call.arg32(2), &rects)) [[unlikely]] return call.fail(kErrorInvalidHandle);
   } else if (call.arg(1) != 0) {
     Rect r;
-    if (!read_rect(call, call.arg(1), &r)) return call.fail(kErrorInvalidParameter);
+    if (!read_rect(call, call.arg(1), &r)) [[unlikely]] return call.fail(kErrorInvalidParameter);
     rects.push_back(r);
   } else whole = true;
   {
@@ -643,7 +643,7 @@ uint64_t nt_redraw_window(Call& call) {
   }
   if (flags & (wn::RDW_UPDATENOW | wn::RDW_ERASENOW)) {
     Op* op = op_begin(call, paint_all_step);
-    if (!op) return call.fail(kErrorNotEnoughMemory);
+    if (!op) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
     op->a[0] = w->handle;
     op->a[1] = flags;
     op->a[2] = 1;
@@ -657,7 +657,7 @@ uint64_t nt_update_window(Call& call) {
   Window* w = window_arg(call, 0);
   if (!w) return 0;
   Op* op = op_begin(call, paint_all_step);
-  if (!op) return call.fail(kErrorNotEnoughMemory);
+  if (!op) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   op->a[0] = w->handle;
   op->a[1] = wn::RDW_UPDATENOW | wn::RDW_ALLCHILDREN;      // (the window and its children that have something to paint)
   op->a[2] = 1;
@@ -697,11 +697,11 @@ uint64_t nt_set_scroll_info(Call& call) {
   if (!w) return 0;
   const uint32_t bar = call.arg32(1);
   uint8_t raw[28];
-  if (!call.read(call.arg(2), ByteView(raw, 28)) || get32(raw, 0) != 28) return call.fail(kErrorInvalidParameter);
-  if (bar > wn::SB_CTL) return call.fail(kErrorInvalidParameter);
+  if (!call.read(call.arg(2), ByteView(raw, 28)) || get32(raw, 0) != 28) [[unlikely]] return call.fail(kErrorInvalidParameter);
+  if (bar > wn::SB_CTL) [[unlikely]] return call.fail(kErrorInvalidParameter);
   const uint32_t mask = get32(raw, 4);
-  if (mask & ~0x101Fu & ~0x1000u) return call.fail(kErrorInvalidFlags);
-  if (bar == wn::SB_CTL) return call.fail(kErrorInvalidParameter);      // the state of a scroll bar control belongs to the control (user32's class)
+  if (mask & ~0x101Fu & ~0x1000u) [[unlikely]] return call.fail(kErrorInvalidFlags);
+  if (bar == wn::SB_CTL) [[unlikely]] return call.fail(kErrorInvalidParameter);      // the state of a scroll bar control belongs to the control (user32's class)
   ScrollBar& sb = w->scroll[bar];
   const int32_t old_pos = sb.pos;
   int32_t min = sb.min, max = sb.max;
@@ -710,7 +710,7 @@ uint64_t nt_set_scroll_info(Call& call) {
     min = int32_t(get32(raw, 8));
     max = int32_t(get32(raw, 12));
     if (max < min) max = min;
-    if (int64_t{max} - int64_t{min} > 0x7FFFFFFF) return call.fail(kErrorInvalidScrollbarRange);
+    if (int64_t{max} - int64_t{min} > 0x7FFFFFFF) [[unlikely]] return call.fail(kErrorInvalidScrollbarRange);
   }
   if (mask & wn::SIF_PAGE) {
     page = get32(raw, 16);
@@ -739,7 +739,7 @@ uint64_t nt_show_scroll_bar(Call& call) {
   if (!w) return 0;
   const uint32_t bar = call.arg32(1);
   const bool show = call.arg_bool(2);
-  if (bar > wn::SB_BOTH) return call.fail(kErrorInvalidParameter);
+  if (bar > wn::SB_BOTH) [[unlikely]] return call.fail(kErrorInvalidParameter);
   bool changed = false;
   if (bar == wn::SB_HORZ || bar == wn::SB_BOTH) { changed |= (((w->style & wn::WS_HSCROLL) != 0) != show); set_scroll_style(w, wn::SB_HORZ, show); }
   if (bar == wn::SB_VERT || bar == wn::SB_BOTH) { changed |= (((w->style & wn::WS_VSCROLL) != 0) != show); set_scroll_style(w, wn::SB_VERT, show); }
@@ -751,7 +751,7 @@ uint64_t nt_enable_scroll_bar(Call& call) {
   Window* w = window_arg(call, 0);
   if (!w) return 0;
   const uint32_t bar = call.arg32(1), flags = call.arg32(2);
-  if (bar > wn::SB_BOTH || flags > 3) return call.fail(kErrorInvalidParameter);
+  if (bar > wn::SB_BOTH || flags > 3) [[unlikely]] return call.fail(kErrorInvalidParameter);
   bool changed = false;
   for (uint32_t b = 0; b < 2; ++b) {
     if (!(bar == b || bar == wn::SB_BOTH)) continue;

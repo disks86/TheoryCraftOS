@@ -163,7 +163,7 @@ class SelectorSet::Reader {
 
   bool keep(StringView s, uint32_t* offset) {
     *offset = static_cast<uint32_t>(set_.pool_.size());
-    if (!set_.pool_.append(s)) {
+    if (!set_.pool_.append(s)) [[unlikely]] {
       oom_ = true;
       return false;
     }

@@ -24,7 +24,7 @@
 namespace wasm {
 
 bool FuncSig::init(uint32_t np, uint32_t nr) {
-  if (np > kMaxParams || nr > kMaxResults) return false;
+  if (np > kMaxParams || nr > kMaxResults) [[unlikely]] return false;
   allocator_.deallocate(storage_);
   storage_ = nullptr;
   params = ArrayView<ValType>();
@@ -44,7 +44,7 @@ bool FuncSig::init(uint32_t np, uint32_t nr) {
 }
 
 bool FuncSig::assign(const FuncSig& other) {
-  if (!init(other.nparams, other.nresults)) return false;
+  if (!init(other.nparams, other.nresults)) [[unlikely]] return false;
   for (uint32_t i = 0; i < nparams; ++i) params[i] = other.params[i];
   for (uint32_t i = 0; i < nresults; ++i) results[i] = other.results[i];
   return true;
@@ -304,14 +304,14 @@ class FuncCompiler {
   uint32_t here() const { return static_cast<uint32_t>(fc_.code.count()); }
 
   bool push(uint8_t t) {
-    if (vals_.count() >= (1u << 24)) return fail("operand stack too deep");
-    if (!vals_.push_back(t)) return fail("out of memory");
+    if (vals_.count() >= (1u << 24)) [[unlikely]] return fail("operand stack too deep");
+    if (!vals_.push_back(t)) [[unlikely]] return fail("out of memory");
     if (vals_.count() > max_height_) max_height_ = static_cast<uint32_t>(vals_.count());
     return true;
   }
   bool pop_any(uint8_t* out) {
     const Ctl& c = top();
-    if (vals_.count() == c.base()) {
+    if (vals_.count() == c.base()) [[unlikely]] {
       if (c.unreachable) {
         *out = kUnknown;
         return true;
@@ -325,13 +325,13 @@ class FuncCompiler {
   bool pop(uint8_t expect) {
     uint8_t got;
     if (!pop_any(&got)) return false;
-    if (got != expect && got != kUnknown && expect != kUnknown) return fail("type mismatch");
+    if (got != expect && got != kUnknown && expect != kUnknown) [[unlikely]] return fail("type mismatch");
     return true;
   }
   bool pop_ref() {
     uint8_t got;
     if (!pop_any(&got)) return false;
-    if (got != kUnknown && got != 0x70 && got != 0x6F && got != 0x69) return fail("type mismatch: reference expected");
+    if (got != kUnknown && got != 0x70 && got != 0x6F && got != 0x69) [[unlikely]] return fail("type mismatch: reference expected");
     return true;
   }
   bool pop_t(ValType t) { return pop(static_cast<uint8_t>(t)); }
@@ -384,7 +384,7 @@ class FuncCompiler {
   }
 
   bool push_ctl(CtlKind kind, const FuncSig* sig, bool has_single, ValType single) {
-    if (ctls_.count() >= kMaxDepth) return fail("blocks nested too deeply");
+    if (ctls_.count() >= kMaxDepth) [[unlikely]] return fail("blocks nested too deeply");
     Ctl c;
     c.kind = kind;
     c.sig = sig;
@@ -394,7 +394,7 @@ class FuncCompiler {
     c.handlers_before = static_cast<uint32_t>(fc_.handlers.count());
     c.dead = ctls_.count() > 0 && !live();
     c.loop_pc = here();
-    if (!ctls_.push_back(c)) return fail("out of memory");
+    if (!ctls_.push_back(c)) [[unlikely]] return fail("out of memory");
     return true;
   }
 
@@ -402,7 +402,7 @@ class FuncCompiler {
     *sig = nullptr;
     *has_single = false;
     uint8_t b;
-    if (!r_.peek(&b)) return fail("unexpected end");
+    if (!r_.peek(&b)) [[unlikely]] return fail("unexpected end");
     if (b == 0x40) {
       r_.u8();
       return true;
@@ -414,7 +414,7 @@ class FuncCompiler {
       return true;
     }
     const int64_t index = r_.s33();
-    if (!r_.ok()) return fail("malformed block type");
+    if (!r_.ok()) [[unlikely]] return fail("malformed block type");
     if (index < 0 || static_cast<uint64_t>(index) >= m_.types.count()) return fail("unknown type");
     *sig = m_.types[static_cast<uint64_t>(index)].get();
     return true;
@@ -422,7 +422,7 @@ class FuncCompiler {
 
   // Appends a branch to the label `depth` (0 is the innermost block): `op` is kOpBr or kOpBrIf (or a target in the br_table).
   bool label_info(uint32_t depth, Ctl** target) {
-    if (depth >= ctls_.count()) return fail("unknown label");
+    if (depth >= ctls_.count()) [[unlikely]] return fail("unknown label");
     *target = &ctls_[ctls_.count() - 1 - depth];
     return true;
   }
@@ -476,23 +476,23 @@ class FuncCompiler {
       mem = r_.u32();
     }
     *offset = r_.u32();
-    if (!r_.ok()) return fail("malformed memory argument");
-    if (mem >= m_.memories.count() || mem > 0xFFFF) return fail("unknown memory");
-    if (align > max_align) return fail("alignment must not be larger than natural");
+    if (!r_.ok()) [[unlikely]] return fail("malformed memory argument");
+    if (mem >= m_.memories.count() || mem > 0xFFFF) [[unlikely]] return fail("unknown memory");
+    if (align > max_align) [[unlikely]] return fail("alignment must not be larger than natural");
     *memidx = static_cast<uint16_t>(mem);
     return true;
   }
   bool memory_index(uint16_t* memidx) {
     const uint32_t mem = r_.u32();
-    if (!r_.ok()) return fail("malformed memory index");
-    if (mem >= m_.memories.count() || mem > 0xFFFF) return fail("unknown memory");
+    if (!r_.ok()) [[unlikely]] return fail("malformed memory index");
+    if (mem >= m_.memories.count() || mem > 0xFFFF) [[unlikely]] return fail("unknown memory");
     *memidx = static_cast<uint16_t>(mem);
     return true;
   }
   bool table_index(uint32_t* t) {
     *t = r_.u32();
-    if (!r_.ok()) return fail("malformed table index");
-    if (*t >= m_.tables.count()) return fail("unknown table");
+    if (!r_.ok()) [[unlikely]] return fail("malformed table index");
+    if (*t >= m_.tables.count()) [[unlikely]] return fail("unknown table");
     return true;
   }
 
@@ -508,19 +508,19 @@ class FuncCompiler {
   // Appends a catch clause to the chain whose ends are *first and *last.
   bool link_clause(const CatchClause& clause, uint32_t* first, uint32_t* last) {
     const uint32_t index = static_cast<uint32_t>(fc_.catches.count());
-    if (!fc_.catches.push_back(clause)) return fail("out of memory");
+    if (!fc_.catches.push_back(clause)) [[unlikely]] return fail("out of memory");
     if (*last != kNone) fc_.catches[*last].next = index;
     else *first = index;
     *last = index;
     return true;
   }
   bool use_legacy_eh() {
-    if (m_.new_eh) return fail("module uses a mix of legacy and new exception handling instructions");
+    if (m_.new_eh) [[unlikely]] return fail("module uses a mix of legacy and new exception handling instructions");
     m_.legacy_eh = true;
     return true;
   }
   bool use_new_eh() {
-    if (m_.legacy_eh) return fail("module uses a mix of legacy and new exception handling instructions");
+    if (m_.legacy_eh) [[unlikely]] return fail("module uses a mix of legacy and new exception handling instructions");
     m_.new_eh = true;
     return true;
   }
@@ -573,7 +573,7 @@ bool numeric_signature(uint8_t op, ValType* in1, ValType* in2, ValType* out, uin
 bool FuncCompiler::numeric(uint8_t op) {
   ValType a = ValType::I32, b = ValType::I32, out = ValType::I32;
   uint32_t nin;
-  if (!numeric_signature(op, &a, &b, &out, &nin)) return fail("illegal opcode");
+  if (!numeric_signature(op, &a, &b, &out, &nin)) [[unlikely]] return fail("illegal opcode");
   if (nin == 2 && !pop_t(b)) return false;
   if (!pop_t(a) || !push_t(out)) return false;
   return emit(op);
@@ -664,7 +664,7 @@ bool FuncCompiler::simd(uint32_t sub) {
       const uint32_t width = 1u << (sub >= 88 ? sub - 88 : sub - 84);
       if (!memarg(sub >= 88 ? sub - 88 : sub - 84, &mem, &offset)) return false;
       const uint8_t lane = r_.u8();
-      if (!r_.ok() || lane >= 16 / width) return fail("invalid lane index");
+      if (!r_.ok() || lane >= 16 / width) [[unlikely]] return fail("invalid lane index");
       if (!pop_t(V) || !pop_t(I)) return false;
       if (shape == Shape::LoadLane && !push_t(V)) return false;
       return emit(op, offset, lane, mem);
@@ -674,7 +674,7 @@ bool FuncCompiler::simd(uint32_t sub) {
       return emit(op, offset, 0, mem);
     case Shape::Const: {
       ConstByteView bytes = r_.take(16);
-      if (!r_.ok()) return fail("unexpected end");
+      if (!r_.ok()) [[unlikely]] return fail("unexpected end");
       uint64_t lo = 0, hi = 0;
       for (uint32_t i = 0; i < 8; ++i) {
         lo |= static_cast<uint64_t>(bytes[i]) << (8 * i);
@@ -685,10 +685,10 @@ bool FuncCompiler::simd(uint32_t sub) {
     }
     case Shape::Shuffle: {
       ConstByteView bytes = r_.take(16);
-      if (!r_.ok()) return fail("unexpected end");
+      if (!r_.ok()) [[unlikely]] return fail("unexpected end");
       uint64_t lo = 0, hi = 0;
       for (uint32_t i = 0; i < 8; ++i) {
-        if (bytes[i] >= 32 || bytes[8 + i] >= 32) return fail("invalid lane index");
+        if (bytes[i] >= 32 || bytes[8 + i] >= 32) [[unlikely]] return fail("invalid lane index");
         lo |= static_cast<uint64_t>(bytes[i]) << (8 * i);
         hi |= static_cast<uint64_t>(bytes[8 + i]) << (8 * i);
       }
@@ -708,7 +708,7 @@ bool FuncCompiler::simd(uint32_t sub) {
     case Shape::Extract_F32:
     case Shape::Extract_F64: {
       const uint8_t lane = r_.u8();
-      if (!r_.ok() || lane >= lanes) return fail("invalid lane index");
+      if (!r_.ok() || lane >= lanes) [[unlikely]] return fail("invalid lane index");
       const ValType t = shape == Shape::Extract_I32 ? I : (shape == Shape::Extract_I64 ? L : (shape == Shape::Extract_F32 ? F : D));
       if (!pop_t(V) || !push_t(t)) return false;
       return emit(op, lane);
@@ -718,7 +718,7 @@ bool FuncCompiler::simd(uint32_t sub) {
     case Shape::Replace_F32:
     case Shape::Replace_F64: {
       const uint8_t lane = r_.u8();
-      if (!r_.ok() || lane >= lanes) return fail("invalid lane index");
+      if (!r_.ok() || lane >= lanes) [[unlikely]] return fail("invalid lane index");
       const ValType t = shape == Shape::Replace_I32 ? I : (shape == Shape::Replace_I64 ? L : (shape == Shape::Replace_F32 ? F : D));
       if (!pop_t(t) || !pop_t(V) || !push_t(V)) return false;
       return emit(op, lane);
@@ -764,13 +764,13 @@ bool FuncCompiler::store(uint8_t op) {
 }
 
 bool FuncCompiler::call_target(uint32_t func, bool tail) {
-  if (func >= m_.func_types.count()) return fail("unknown function");
+  if (func >= m_.func_types.count()) [[unlikely]] return fail("unknown function");
   const FuncSig& sig = *m_.types[m_.func_types[func]];
   if (tail) {
     const FuncSig& mine = *m_.types[fc_.type_index];
-    if (sig.nresults != mine.nresults) return fail("type mismatch in return_call");
+    if (sig.nresults != mine.nresults) [[unlikely]] return fail("type mismatch in return_call");
     for (uint32_t i = 0; i < sig.nresults; ++i)
-      if (sig.results[i] != mine.results[i]) return fail("type mismatch in return_call");
+      if (sig.results[i] != mine.results[i]) [[unlikely]] return fail("type mismatch in return_call");
   }
   if (!pop_sig_params(sig)) return false;
   if (tail) {
@@ -783,17 +783,17 @@ bool FuncCompiler::call_target(uint32_t func, bool tail) {
 
 bool FuncCompiler::call_indirect(bool tail) {
   const uint32_t type = r_.u32();
-  if (!r_.ok()) return fail("malformed call_indirect");
+  if (!r_.ok()) [[unlikely]] return fail("malformed call_indirect");
   uint32_t table;
   if (!table_index(&table)) return false;
-  if (type >= m_.types.count()) return fail("unknown type");
-  if (m_.tables[table].elem != ValType::FuncRef) return fail("type mismatch: call_indirect needs a funcref table");
+  if (type >= m_.types.count()) [[unlikely]] return fail("unknown type");
+  if (m_.tables[table].elem != ValType::FuncRef) [[unlikely]] return fail("type mismatch: call_indirect needs a funcref table");
   const FuncSig& sig = *m_.types[type];
   if (tail) {
     const FuncSig& mine = *m_.types[fc_.type_index];
-    if (sig.nresults != mine.nresults) return fail("type mismatch in return_call_indirect");
+    if (sig.nresults != mine.nresults) [[unlikely]] return fail("type mismatch in return_call_indirect");
     for (uint32_t i = 0; i < sig.nresults; ++i)
-      if (sig.results[i] != mine.results[i]) return fail("type mismatch in return_call_indirect");
+      if (sig.results[i] != mine.results[i]) [[unlikely]] return fail("type mismatch in return_call_indirect");
   }
   if (!pop_t(ValType::I32) || !pop_sig_params(sig)) return false;
   if (tail) {
@@ -808,12 +808,12 @@ bool FuncCompiler::end_block() {
   // `end`: the values on the stack are exactly the block's results
   Ctl c = top();
   if (!pop_ctl_results(c)) return false;
-  if (vals_.count() != c.base()) return fail("type mismatch: values left on the stack at the end of a block");
+  if (vals_.count() != c.base()) [[unlikely]] return fail("type mismatch: values left on the stack at the end of a block");
   if (c.kind == CtlKind::Catch || c.kind == CtlKind::CatchAll) vals_.remove_at(vals_.count() - 1);   // (the exception under the block's values)
   if (c.kind == CtlKind::If) {   // an `if` without `else` passes its parameters through
-    if (c.nparams() != c.nresults()) return fail("type mismatch: if without else");
+    if (c.nparams() != c.nresults()) [[unlikely]] return fail("type mismatch: if without else");
     for (uint32_t i = 0; i < c.nparams(); ++i)
-      if (c.param(i) != c.result(i)) return fail("type mismatch: if without else");
+      if (c.param(i) != c.result(i)) [[unlikely]] return fail("type mismatch: if without else");
   }
   const bool dead = c.dead;
   ctls_.remove_at(ctls_.count() - 1);
@@ -826,7 +826,7 @@ bool FuncCompiler::end_block() {
   if (c.kind == CtlKind::Func) {
     Instr ret;
     ret.op = kOpReturn;
-    if (!fc_.code.push_back(ret)) return fail("out of memory");
+    if (!fc_.code.push_back(ret)) [[unlikely]] return fail("out of memory");
     return true;
   }
   return push_ctl_results(c);
@@ -836,10 +836,10 @@ bool FuncCompiler::end_block() {
 // the values of the exception, above one slot that holds the exception itself.
 bool FuncCompiler::legacy_catch(bool all) {
   Ctl& first = top();
-  if (first.kind != CtlKind::Try && first.kind != CtlKind::Catch) return fail("catch without try");
+  if (first.kind != CtlKind::Try && first.kind != CtlKind::Catch) [[unlikely]] return fail("catch without try");
   Ctl saved = first;
   if (!pop_ctl_results(saved)) return false;
-  if (vals_.count() != saved.base()) return fail("type mismatch: values left on the stack before catch");
+  if (vals_.count() != saved.base()) [[unlikely]] return fail("type mismatch: values left on the stack before catch");
   Ctl& t = top();
   if (!t.dead) {
     if (t.handler != kNone && fc_.handlers[t.handler].end == kNone) fc_.handlers[t.handler].end = here();
@@ -848,7 +848,7 @@ bool FuncCompiler::legacy_catch(bool all) {
       j.op = kOpJmp;
       j.a = t.patch_code;
       t.patch_code = here();
-      if (!fc_.code.push_back(j)) return fail("out of memory");
+      if (!fc_.code.push_back(j)) [[unlikely]] return fail("out of memory");
     }
   }
   truncate_to(vals_, t.height);
@@ -864,7 +864,7 @@ bool FuncCompiler::legacy_catch(bool all) {
     bt.pc = here();
     bt.height = fc_.nlocals + c.height;
     bt.arity = tag_sig ? tag_sig->nparams : 0;
-    if (!fc_.targets.push_back(bt)) return fail("out of memory");
+    if (!fc_.targets.push_back(bt)) [[unlikely]] return fail("out of memory");
     CatchClause cc;
     cc.kind = all ? CatchKind::LegacyCatchAll : CatchKind::LegacyCatch;
     cc.tag = all ? 0 : cur_tag_;
@@ -882,9 +882,9 @@ bool FuncCompiler::legacy_catch(bool all) {
 // or, for the function, to the caller.
 bool FuncCompiler::legacy_delegate() {
   const uint32_t depth = r_.u32();
-  if (!r_.ok()) return fail("malformed label");
-  if (top().kind != CtlKind::Try) return fail("delegate without try");
-  if (depth + 2 > ctls_.count()) return fail("unknown label");
+  if (!r_.ok()) [[unlikely]] return fail("malformed label");
+  if (top().kind != CtlKind::Try) [[unlikely]] return fail("delegate without try");
+  if (depth + 2 > ctls_.count()) [[unlikely]] return fail("unknown label");
   const Ctl target = ctls_[ctls_.count() - 2 - depth];
   Ctl& t = top();
   if (!t.dead && t.handler != kNone) {
@@ -902,7 +902,7 @@ bool FuncCompiler::legacy_delegate() {
 
 bool FuncCompiler::prefix_fc() {
   const uint32_t sub = r_.u32();
-  if (!r_.ok()) return fail("malformed opcode");
+  if (!r_.ok()) [[unlikely]] return fail("malformed opcode");
   constexpr ValType I = ValType::I32, L = ValType::I64, F = ValType::F32, D = ValType::F64;
   const uint16_t op = static_cast<uint16_t>(0x100 + sub);
   if (sub <= 7) {
@@ -916,18 +916,18 @@ bool FuncCompiler::prefix_fc() {
   switch (sub) {
     case 8: {   // memory.init
       const uint32_t data = r_.u32();
-      if (!r_.ok()) return fail("malformed opcode");
+      if (!r_.ok()) [[unlikely]] return fail("malformed opcode");
       if (!memory_index(&mem)) return false;
-      if (!has_datacount_) return fail("data count section required");
-      if (data >= datacount_) return fail("unknown data segment");
+      if (!has_datacount_) [[unlikely]] return fail("data count section required");
+      if (data >= datacount_) [[unlikely]] return fail("unknown data segment");
       if (!pop_t(I) || !pop_t(I) || !pop_t(I)) return false;
       return emit(op, data, 0, mem);
     }
     case 9: {   // data.drop
       const uint32_t data = r_.u32();
-      if (!r_.ok()) return fail("malformed opcode");
-      if (!has_datacount_) return fail("data count section required");
-      if (data >= datacount_) return fail("unknown data segment");
+      if (!r_.ok()) [[unlikely]] return fail("malformed opcode");
+      if (!has_datacount_) [[unlikely]] return fail("data count section required");
+      if (data >= datacount_) [[unlikely]] return fail("unknown data segment");
       return emit(op, data);
     }
     case 10:   // memory.copy
@@ -939,22 +939,22 @@ bool FuncCompiler::prefix_fc() {
       return emit(op, 0, 0, mem);
     case 12: {   // table.init
       const uint32_t elem = r_.u32();
-      if (!r_.ok()) return fail("malformed opcode");
+      if (!r_.ok()) [[unlikely]] return fail("malformed opcode");
       if (!table_index(&t1)) return false;
-      if (elem >= m_.elems.count()) return fail("unknown elem segment");
-      if (m_.elems[elem]->type != m_.tables[t1].elem) return fail("type mismatch: table.init");
+      if (elem >= m_.elems.count()) [[unlikely]] return fail("unknown elem segment");
+      if (m_.elems[elem]->type != m_.tables[t1].elem) [[unlikely]] return fail("type mismatch: table.init");
       if (!pop_t(I) || !pop_t(I) || !pop_t(I)) return false;
       return emit(op, elem, t1);
     }
     case 13: {   // elem.drop
       const uint32_t elem = r_.u32();
-      if (!r_.ok()) return fail("malformed opcode");
-      if (elem >= m_.elems.count()) return fail("unknown elem segment");
+      if (!r_.ok()) [[unlikely]] return fail("malformed opcode");
+      if (elem >= m_.elems.count()) [[unlikely]] return fail("unknown elem segment");
       return emit(op, elem);
     }
     case 14:   // table.copy
       if (!table_index(&t1) || !table_index(&t2)) return false;
-      if (m_.tables[t1].elem != m_.tables[t2].elem) return fail("type mismatch: table.copy");
+      if (m_.tables[t1].elem != m_.tables[t2].elem) [[unlikely]] return fail("type mismatch: table.copy");
       if (!pop_t(I) || !pop_t(I) || !pop_t(I)) return false;
       return emit(op, t1, t2);
     case 15:   // table.grow
@@ -984,7 +984,7 @@ bool FuncCompiler::one(uint8_t op) {
       const FuncSig* sig;
       bool has_single;
       ValType single = I;
-      if (!read_block_type(&sig, &has_single, &single)) return false;
+      if (!read_block_type(&sig, &has_single, &single)) [[unlikely]] return false;
       if (sig) {
         Ctl probe;
         probe.sig = sig;
@@ -997,7 +997,7 @@ bool FuncCompiler::one(uint8_t op) {
       const FuncSig* sig;
       bool has_single;
       ValType single = I;
-      if (!read_block_type(&sig, &has_single, &single)) return false;
+      if (!read_block_type(&sig, &has_single, &single)) [[unlikely]] return false;
       if (!pop_t(I)) return false;
       if (sig) {
         Ctl probe;
@@ -1013,10 +1013,10 @@ bool FuncCompiler::one(uint8_t op) {
     }
     case 0x05: {
       Ctl& c = top();
-      if (c.kind != CtlKind::If) return fail("else without if");
+      if (c.kind != CtlKind::If) [[unlikely]] return fail("else without if");
       Ctl saved = c;
       if (!pop_ctl_results(saved)) return false;
-      if (vals_.count() != saved.height) return fail("type mismatch: values left on the stack before else");
+      if (vals_.count() != saved.height) [[unlikely]] return fail("type mismatch: values left on the stack before else");
       Ctl& t = top();
       if (!t.dead) {
         if (!t.unreachable) {   // the true branch falls through to the end of the whole `if`
@@ -1024,7 +1024,7 @@ bool FuncCompiler::one(uint8_t op) {
           j.op = kOpJmp;
           j.a = t.patch_code;
           t.patch_code = here();
-          if (!fc_.code.push_back(j)) return fail("out of memory");
+          if (!fc_.code.push_back(j)) [[unlikely]] return fail("out of memory");
         }
         if (t.else_patch != kNone) fc_.code[t.else_patch].a = here();
         t.else_patch = kNone;
@@ -1039,7 +1039,7 @@ bool FuncCompiler::one(uint8_t op) {
       const FuncSig* sig;
       bool has_single;
       ValType single = I;
-      if (!read_block_type(&sig, &has_single, &single)) return false;
+      if (!read_block_type(&sig, &has_single, &single)) [[unlikely]] return false;
       if (sig) {
         Ctl probe;
         probe.sig = sig;
@@ -1051,7 +1051,7 @@ bool FuncCompiler::one(uint8_t op) {
       if (was_live) {
         Handler h;
         h.start = start;
-        if (!fc_.handlers.push_back(h)) return fail("out of memory");
+        if (!fc_.handlers.push_back(h)) [[unlikely]] return fail("out of memory");
         top().handler = static_cast<uint32_t>(fc_.handlers.count() - 1);
       }
       return push_ctl_params(top());
@@ -1059,8 +1059,8 @@ bool FuncCompiler::one(uint8_t op) {
     case 0x07: {   // catch
       if (!use_legacy_eh()) return false;
       const uint32_t tag = r_.u32();
-      if (!r_.ok()) return fail("malformed tag index");
-      if (tag >= m_.tags.count()) return fail("unknown tag");
+      if (!r_.ok()) [[unlikely]] return fail("malformed tag index");
+      if (tag >= m_.tags.count()) [[unlikely]] return fail("unknown tag");
       cur_tag_ = tag;
       return legacy_catch(false);
     }
@@ -1069,10 +1069,10 @@ bool FuncCompiler::one(uint8_t op) {
     case 0x09: {   // rethrow
       if (!use_legacy_eh()) return false;
       const uint32_t depth = r_.u32();
-      if (!r_.ok()) return fail("malformed label");
+      if (!r_.ok()) [[unlikely]] return fail("malformed label");
       Ctl* t;
       if (!label_info(depth, &t)) return false;
-      if (t->kind != CtlKind::Catch && t->kind != CtlKind::CatchAll) return fail("invalid rethrow label: not a catch block");
+      if (t->kind != CtlKind::Catch && t->kind != CtlKind::CatchAll) [[unlikely]] return fail("invalid rethrow label: not a catch block");
       if (live()) {
         if (!emit(0x09, fc_.nlocals + t->height)) return false;
         if (t->cur_clause != kNone) fc_.catches[t->cur_clause].keep = true;
@@ -1081,8 +1081,8 @@ bool FuncCompiler::one(uint8_t op) {
     }
     case 0x08: {   // throw
       const uint32_t tag = r_.u32();
-      if (!r_.ok()) return fail("malformed tag index");
-      if (tag >= m_.tags.count()) return fail("unknown tag");
+      if (!r_.ok()) [[unlikely]] return fail("malformed tag index");
+      if (tag >= m_.tags.count()) [[unlikely]] return fail("unknown tag");
       if (!pop_sig_params(*m_.types[m_.tags[tag]]) || !emit(0x08, tag)) return false;
       return mark_unreachable();
     }
@@ -1094,9 +1094,9 @@ bool FuncCompiler::one(uint8_t op) {
       const FuncSig* sig;
       bool has_single;
       ValType single = I;
-      if (!read_block_type(&sig, &has_single, &single)) return false;
+      if (!read_block_type(&sig, &has_single, &single)) [[unlikely]] return false;
       const uint32_t n = r_.u32();
-      if (!r_.ok() || n > kMaxLabels) return fail("malformed catch list");
+      if (!r_.ok() || n > kMaxLabels) [[unlikely]] return fail("malformed catch list");
       const bool was_live = live();
       uint32_t first_clause = kNone, last_clause = kNone;
       for (uint32_t i = 0; i < n; ++i) {
@@ -1104,21 +1104,21 @@ bool FuncCompiler::one(uint8_t op) {
         uint32_t tag = 0;
         if (kind <= 1) tag = r_.u32();
         const uint32_t depth = r_.u32();
-        if (!r_.ok() || kind > 3) return fail("malformed catch clause");
+        if (!r_.ok() || kind > 3) [[unlikely]] return fail("malformed catch clause");
         Ctl* t;
         if (!label_info(depth, &t)) return false;   // (the labels outside the try_table: its own is not among them)
         uint32_t want = 0;
         const FuncSig* tag_sig = nullptr;
         if (kind <= 1) {
-          if (tag >= m_.tags.count()) return fail("unknown tag");
+          if (tag >= m_.tags.count()) [[unlikely]] return fail("unknown tag");
           tag_sig = m_.types[m_.tags[tag]].get();
           want = tag_sig->nparams;
         }
         if (kind == 1 || kind == 3) ++want;
-        if (t->label_arity() != want) return fail("type mismatch: catch label");
+        if (t->label_arity() != want) [[unlikely]] return fail("type mismatch: catch label");
         for (uint32_t k = 0; tag_sig && k < tag_sig->nparams; ++k)
-          if (t->label_type(k) != tag_sig->params[k]) return fail("type mismatch: catch label");
-        if ((kind == 1 || kind == 3) && t->label_type(want - 1) != ValType::ExnRef) return fail("type mismatch: catch label");
+          if (t->label_type(k) != tag_sig->params[k]) [[unlikely]] return fail("type mismatch: catch label");
+        if ((kind == 1 || kind == 3) && t->label_type(want - 1) != ValType::ExnRef) [[unlikely]] return fail("type mismatch: catch label");
         if (was_live) {
           if (!add_table_target(depth)) return false;
           CatchClause cc;
@@ -1139,24 +1139,24 @@ bool FuncCompiler::one(uint8_t op) {
         Handler h;
         h.start = start;
         h.first = first_clause;
-        if (!fc_.handlers.push_back(h)) return fail("out of memory");
+        if (!fc_.handlers.push_back(h)) [[unlikely]] return fail("out of memory");
         top().handler = static_cast<uint32_t>(fc_.handlers.count() - 1);
       }
       return push_ctl_params(top());
     }
     case 0x0C: {
       const uint32_t depth = r_.u32();
-      if (!r_.ok()) return fail("malformed label");
+      if (!r_.ok()) [[unlikely]] return fail("malformed label");
       Ctl* t;
       if (!label_info(depth, &t)) return false;
       Ctl copy = *t;
       if (!pop_label(copy)) return false;
-      if (!emit_branch(kOpBr, depth)) return false;
+      if (!emit_branch(kOpBr, depth)) [[unlikely]] return false;
       return mark_unreachable();
     }
     case 0x0D: {
       const uint32_t depth = r_.u32();
-      if (!r_.ok()) return fail("malformed label");
+      if (!r_.ok()) [[unlikely]] return fail("malformed label");
       Ctl* t;
       if (!label_info(depth, &t)) return false;
       Ctl copy = *t;
@@ -1165,18 +1165,18 @@ bool FuncCompiler::one(uint8_t op) {
     }
     case 0x0E: {
       const uint32_t count = r_.u32();
-      if (!r_.ok() || count > kMaxLabels) return fail("malformed br_table");
+      if (!r_.ok() || count > kMaxLabels) [[unlikely]] return fail("malformed br_table");
       if (!pop_t(I)) return false;
       const uint32_t first = static_cast<uint32_t>(fc_.targets.count());
       uint32_t arity = 0;
       for (uint32_t i = 0; i <= count; ++i) {
         const uint32_t depth = r_.u32();
-        if (!r_.ok()) return fail("malformed br_table");
+        if (!r_.ok()) [[unlikely]] return fail("malformed br_table");
         Ctl* t;
         if (!label_info(depth, &t)) return false;
         Ctl copy = *t;
         if (i == 0) arity = copy.label_arity();
-        else if (copy.label_arity() != arity) return fail("type mismatch: br_table targets have different arities");
+        else if (copy.label_arity() != arity) [[unlikely]] return fail("type mismatch: br_table targets have different arities");
         if (i < count) {
           if (!pop_label(copy) || !push_label(copy)) return false;
         } else if (!pop_label(copy)) {
@@ -1196,13 +1196,13 @@ bool FuncCompiler::one(uint8_t op) {
     }
     case 0x10: {
       const uint32_t f = r_.u32();
-      if (!r_.ok()) return fail("malformed function index");
+      if (!r_.ok()) [[unlikely]] return fail("malformed function index");
       return call_target(f, false);
     }
     case 0x11: return call_indirect(false);
     case 0x12: {
       const uint32_t f = r_.u32();
-      if (!r_.ok()) return fail("malformed function index");
+      if (!r_.ok()) [[unlikely]] return fail("malformed function index");
       return call_target(f, true);
     }
     case 0x13: return call_indirect(true);
@@ -1215,28 +1215,28 @@ bool FuncCompiler::one(uint8_t op) {
       uint8_t want = kUnknown;
       if (op == 0x1C) {
         const uint32_t n = r_.u32();
-        if (!r_.ok() || n != 1) return fail("invalid result arity");
+        if (!r_.ok() || n != 1) [[unlikely]] return fail("invalid result arity");
         const uint8_t t = r_.u8();
-        if (!valid_val_type(t)) return fail("invalid value type");
+        if (!valid_val_type(t)) [[unlikely]] return fail("invalid value type");
         want = t;
       }
       if (!pop_t(I)) return false;
       uint8_t a, b;
       if (!pop_any(&a) || !pop_any(&b)) return false;
       if (op == 0x1B) {
-        if ((a == 0x70 || a == 0x6F || a == 0x69 || b == 0x70 || b == 0x6F || b == 0x69)) return fail("type mismatch: select needs a type for references");
-        if (a != b && a != kUnknown && b != kUnknown) return fail("type mismatch in select");
+        if ((a == 0x70 || a == 0x6F || a == 0x69 || b == 0x70 || b == 0x6F || b == 0x69)) [[unlikely]] return fail("type mismatch: select needs a type for references");
+        if (a != b && a != kUnknown && b != kUnknown) [[unlikely]] return fail("type mismatch in select");
         return push(a == kUnknown ? b : a) && emit(0x1B);
       }
-      if ((a != want && a != kUnknown) || (b != want && b != kUnknown)) return fail("type mismatch in select");
+      if ((a != want && a != kUnknown) || (b != want && b != kUnknown)) [[unlikely]] return fail("type mismatch in select");
       return push(want) && emit(0x1B);
     }
     case 0x20:
     case 0x21:
     case 0x22: {
       const uint32_t idx = r_.u32();
-      if (!r_.ok()) return fail("malformed local index");
-      if (idx >= locals_.count()) return fail("unknown local");
+      if (!r_.ok()) [[unlikely]] return fail("malformed local index");
+      if (idx >= locals_.count()) [[unlikely]] return fail("unknown local");
       const ValType t = locals_[idx];
       if (op == 0x20) {
         if (!push_t(t)) return false;
@@ -1250,13 +1250,13 @@ bool FuncCompiler::one(uint8_t op) {
     case 0x23:
     case 0x24: {
       const uint32_t idx = r_.u32();
-      if (!r_.ok()) return fail("malformed global index");
-      if (idx >= m_.globals.count()) return fail("unknown global");
+      if (!r_.ok()) [[unlikely]] return fail("malformed global index");
+      if (idx >= m_.globals.count()) [[unlikely]] return fail("unknown global");
       const GlobalType g = m_.globals[idx];
       if (op == 0x23) {
         if (!push_t(g.type)) return false;
       } else {
-        if (!g.mut) return fail("global is immutable");
+        if (!g.mut) [[unlikely]] return fail("global is immutable");
         if (!pop_t(g.type)) return false;
       }
       return emit(op, idx);
@@ -1281,42 +1281,42 @@ bool FuncCompiler::one(uint8_t op) {
     }
     case 0x41: {
       const int32_t v = r_.s32();
-      if (!r_.ok()) return fail("malformed constant");
+      if (!r_.ok()) [[unlikely]] return fail("malformed constant");
       return push_t(I) && emit(op, 0, static_cast<uint32_t>(v));
     }
     case 0x42: {
       const int64_t v = r_.s64();
-      if (!r_.ok()) return fail("malformed constant");
+      if (!r_.ok()) [[unlikely]] return fail("malformed constant");
       return push_t(L) && emit(op, 0, static_cast<uint64_t>(v));
     }
     case 0x43: {
       const uint32_t v = r_.fixed32();
-      if (!r_.ok()) return fail("unexpected end");
+      if (!r_.ok()) [[unlikely]] return fail("unexpected end");
       return push_t(F) && emit(op, 0, v);
     }
     case 0x44: {
       const uint64_t v = r_.fixed64();
-      if (!r_.ok()) return fail("unexpected end");
+      if (!r_.ok()) [[unlikely]] return fail("unexpected end");
       return push_t(D) && emit(op, 0, v);
     }
     case 0xD0: {
       const uint8_t t = r_.u8();
-      if (!r_.ok() || (t != 0x70 && t != 0x6F && t != 0x69)) return fail("invalid reference type");
+      if (!r_.ok() || (t != 0x70 && t != 0x6F && t != 0x69)) [[unlikely]] return fail("invalid reference type");
       return push(t) && emit(0xD0);
     }
     case 0xD1:
       return pop_ref() && push_t(I) && emit(0xD1);
     case 0xD2: {
       const uint32_t f = r_.u32();
-      if (!r_.ok()) return fail("malformed function index");
-      if (f >= m_.func_types.count()) return fail("unknown function");
-      if (f >= declared_.count() || !declared_[f]) return fail("undeclared function reference");
+      if (!r_.ok()) [[unlikely]] return fail("malformed function index");
+      if (f >= m_.func_types.count()) [[unlikely]] return fail("unknown function");
+      if (f >= declared_.count() || !declared_[f]) [[unlikely]] return fail("undeclared function reference");
       return push_t(ValType::FuncRef) && emit(0xD2, f);
     }
     case 0xFC: return prefix_fc();
     case 0xFD: {
       const uint32_t sub = r_.u32();
-      if (!r_.ok()) return fail("malformed opcode");
+      if (!r_.ok()) [[unlikely]] return fail("malformed opcode");
       return simd(sub);
     }
   }
@@ -1331,26 +1331,26 @@ bool FuncCompiler::compile(const char** why) {
   fc_.nparams = sig.nparams;
   fc_.nresults = sig.nresults;
   for (uint32_t i = 0; i < sig.nparams; ++i)
-    if (!locals_.push_back(sig.params[i])) return fail("out of memory");
+    if (!locals_.push_back(sig.params[i])) [[unlikely]] return fail("out of memory");
   const uint32_t groups = r_.u32();
-  if (!r_.ok()) return fail("malformed locals");
+  if (!r_.ok()) [[unlikely]] return fail("malformed locals");
   uint64_t total = sig.nparams;
   for (uint32_t g = 0; g < groups; ++g) {
     const uint32_t n = r_.u32();
     const uint8_t t = r_.u8();
-    if (!r_.ok()) return fail("malformed locals");
-    if (!valid_val_type(t)) return fail("invalid value type");
+    if (!r_.ok()) [[unlikely]] return fail("malformed locals");
+    if (!valid_val_type(t)) [[unlikely]] return fail("invalid value type");
     total += n;
-    if (total > kMaxLocals) return fail("too many locals");
+    if (total > kMaxLocals) [[unlikely]] return fail("too many locals");
     for (uint32_t i = 0; i < n; ++i)
-      if (!locals_.push_back(static_cast<ValType>(t))) return fail("out of memory");
+      if (!locals_.push_back(static_cast<ValType>(t))) [[unlikely]] return fail("out of memory");
   }
   fc_.nlocals = static_cast<uint32_t>(total);
 
   Ctl func;
   func.kind = CtlKind::Func;
   func.sig = &sig;
-  if (!ctls_.push_back(func)) return fail("out of memory");
+  if (!ctls_.push_back(func)) [[unlikely]] return fail("out of memory");
 
   while (ctls_.count() > 0) {
     if (r_.at_end()) {
@@ -1363,7 +1363,7 @@ bool FuncCompiler::compile(const char** why) {
       *why = why_;
       return false;
     }
-    if (!r_.ok()) {
+    if (!r_.ok()) [[unlikely]] {
       *why = r_.why() ? r_.why() : "unexpected end of function body";
       return false;
     }
@@ -1407,42 +1407,42 @@ class Decoder {
 
   bool val_type(Reader& r, ValType* out) {
     const uint8_t b = r.u8();
-    if (!r.ok()) return fail(r, "unexpected end");
-    if (!valid_val_type(b)) return fail(r, "invalid value type");
+    if (!r.ok()) [[unlikely]] return fail(r, "unexpected end");
+    if (!valid_val_type(b)) [[unlikely]] return fail(r, "invalid value type");
     *out = static_cast<ValType>(b);
     return true;
   }
   bool ref_type(Reader& r, ValType* out) {
     if (!val_type(r, out)) return false;
-    if (!is_ref_type(*out)) return fail(r, "malformed reference type");
+    if (!is_ref_type(*out)) [[unlikely]] return fail(r, "malformed reference type");
     return true;
   }
   bool limits(Reader& r, Limits* out, uint32_t cap, bool memory) {
     const uint8_t flag = r.u8();
-    if (!r.ok()) return fail(r, "unexpected end");
-    if (flag > (memory ? 3 : 1)) return fail(r, memory ? "invalid memory limits flags" : "invalid table limits flags");
+    if (!r.ok()) [[unlikely]] return fail(r, "unexpected end");
+    if (flag > (memory ? 3 : 1)) [[unlikely]] return fail(r, memory ? "invalid memory limits flags" : "invalid table limits flags");
     out->has_max = flag & 1;
     out->shared = flag & 2;
     out->min = r.u32();
     if (out->has_max) out->max = r.u32();
-    if (!r.ok()) return fail(r, "malformed limits");
-    if (out->shared && !out->has_max) return fail(r, "shared memory must have a maximum");
-    if (out->min > cap) return fail(r, memory ? "memory size must be at most 65536 pages (4GiB)" : "table size too large");
-    if (out->has_max && (out->max > cap || out->max < out->min)) return fail(r, "size minimum must not be greater than maximum");
+    if (!r.ok()) [[unlikely]] return fail(r, "malformed limits");
+    if (out->shared && !out->has_max) [[unlikely]] return fail(r, "shared memory must have a maximum");
+    if (out->min > cap) [[unlikely]] return fail(r, memory ? "memory size must be at most 65536 pages (4GiB)" : "table size too large");
+    if (out->has_max && (out->max > cap || out->max < out->min)) [[unlikely]] return fail(r, "size minimum must not be greater than maximum");
     return true;
   }
   bool name(Reader& r, String* out) {
     const uint32_t n = r.u32();
     ConstByteView s = r.take(n);
-    if (!r.ok()) return fail(r, "unexpected end");
-    if (!valid_utf8(s)) return fail(r, "malformed UTF-8 encoding");
+    if (!r.ok()) [[unlikely]] return fail(r, "unexpected end");
+    if (!valid_utf8(s)) [[unlikely]] return fail(r, "malformed UTF-8 encoding");
     out->assign(StringView(reinterpret_cast<const char*>(s.data()), s.size()));
     return true;
   }
   bool global_type(Reader& r, GlobalType* g) {
     if (!val_type(r, &g->type)) return false;
     const uint8_t mut = r.u8();
-    if (!r.ok() || mut > 1) return fail(r, "malformed mutability");
+    if (!r.ok() || mut > 1) [[unlikely]] return fail(r, "malformed mutability");
     g->mut = mut == 1;
     return true;
   }
@@ -1466,13 +1466,13 @@ bool Decoder::const_expr(Reader& r, ValType expected, ConstExpr* out, uint32_t g
   List<uint8_t> stack(m_.allocator());
   for (;;) {
     const uint8_t op = r.u8();
-    if (!r.ok()) return fail(r, "unexpected end");
+    if (!r.ok()) [[unlikely]] return fail(r, "unexpected end");
     ConstOp c;
     uint8_t pops = 0;
     uint8_t pushes = 0;
     switch (op) {
       case 0x0B: {
-        if (stack.count() != 1 || stack[0] != static_cast<uint8_t>(expected)) return fail(r, "type mismatch in constant expression");
+        if (stack.count() != 1 || stack[0] != static_cast<uint8_t>(expected)) [[unlikely]] return fail(r, "type mismatch in constant expression");
         out->type = expected;
         return true;
       }
@@ -1481,9 +1481,9 @@ bool Decoder::const_expr(Reader& r, ValType expected, ConstExpr* out, uint32_t g
       case 0x43: c.op = ConstOpKind::F32Const; c.a = r.fixed32(); pushes = 0x7D; break;
       case 0x44: c.op = ConstOpKind::F64Const; c.a = r.fixed64(); pushes = 0x7C; break;
       case 0xFD: {
-        if (r.u32() != 12) return fail(r, "constant expression required");
+        if (r.u32() != 12) [[unlikely]] return fail(r, "constant expression required");
         ConstByteView b = r.take(16);
-        if (!r.ok()) return fail(r, "unexpected end");
+        if (!r.ok()) [[unlikely]] return fail(r, "unexpected end");
         for (uint32_t i = 0; i < 8; ++i) {
           c.a |= static_cast<uint64_t>(b[i]) << (8 * i);
           c.b |= static_cast<uint64_t>(b[8 + i]) << (8 * i);
@@ -1494,9 +1494,9 @@ bool Decoder::const_expr(Reader& r, ValType expected, ConstExpr* out, uint32_t g
       }
       case 0x23: {
         const uint32_t idx = r.u32();
-        if (!r.ok()) return fail(r, "malformed global index");
-        if (idx >= globals_visible || idx >= m_.globals.count()) return fail(r, "unknown global");
-        if (m_.globals[idx].mut) return fail(r, "constant expression required");
+        if (!r.ok()) [[unlikely]] return fail(r, "malformed global index");
+        if (idx >= globals_visible || idx >= m_.globals.count()) [[unlikely]] return fail(r, "unknown global");
+        if (m_.globals[idx].mut) [[unlikely]] return fail(r, "constant expression required");
         c.op = ConstOpKind::GlobalGet;
         c.a = idx;
         pushes = static_cast<uint8_t>(m_.globals[idx].type);
@@ -1504,15 +1504,15 @@ bool Decoder::const_expr(Reader& r, ValType expected, ConstExpr* out, uint32_t g
       }
       case 0xD0: {
         const uint8_t t = r.u8();
-        if (!r.ok() || (t != 0x70 && t != 0x6F && t != 0x69)) return fail(r, "invalid reference type");
+        if (!r.ok() || (t != 0x70 && t != 0x6F && t != 0x69)) [[unlikely]] return fail(r, "invalid reference type");
         c.op = ConstOpKind::RefNull;
         pushes = t;
         break;
       }
       case 0xD2: {
         const uint32_t f = r.u32();
-        if (!r.ok()) return fail(r, "malformed function index");
-        if (f >= m_.func_types.count()) return fail(r, "unknown function");
+        if (!r.ok()) [[unlikely]] return fail(r, "malformed function index");
+        if (f >= m_.func_types.count()) [[unlikely]] return fail(r, "unknown function");
         if (f < declared_.count()) declared_[f] = 1;
         c.op = ConstOpKind::RefFunc;
         c.a = f;
@@ -1527,79 +1527,79 @@ bool Decoder::const_expr(Reader& r, ValType expected, ConstExpr* out, uint32_t g
       case 0x7E: c.op = ConstOpKind::I64Mul; pops = 0x7E; pushes = 0x7E; break;
       default: return fail(r, "constant expression required");
     }
-    if (!r.ok()) return fail(r, "malformed constant");
+    if (!r.ok()) [[unlikely]] return fail(r, "malformed constant");
     if (pops) {
-      if (stack.count() < 2 || stack[stack.count() - 1] != pops || stack[stack.count() - 2] != pops) return fail(r, "type mismatch in constant expression");
+      if (stack.count() < 2 || stack[stack.count() - 1] != pops || stack[stack.count() - 2] != pops) [[unlikely]] return fail(r, "type mismatch in constant expression");
       stack.remove_at(stack.count() - 1);
       stack.remove_at(stack.count() - 1);
     }
-    if (!stack.push_back(pushes) || !out->ops.push_back(c)) return fail_msg("out of memory");
-    if (stack.count() > 16) return fail(r, "constant expression too deep");
+    if (!stack.push_back(pushes) || !out->ops.push_back(c)) [[unlikely]] return fail_msg("out of memory");
+    if (stack.count() > 16) [[unlikely]] return fail(r, "constant expression too deep");
   }
 }
 
 bool Decoder::section_type(Reader& r) {
   const uint32_t n = r.u32();
-  if (!r.ok() || n > kMaxTypes) return fail(r, "malformed type section");
+  if (!r.ok() || n > kMaxTypes) [[unlikely]] return fail(r, "malformed type section");
   for (uint32_t i = 0; i < n; ++i) {
-    if (r.u8() != 0x60 || !r.ok()) return fail(r, "malformed function type");
+    if (r.u8() != 0x60 || !r.ok()) [[unlikely]] return fail(r, "malformed function type");
     UniquePointer<FuncSig> sig = UniquePointer<FuncSig>::make(m_.allocator(), m_.allocator());
-    if (!sig) return fail_msg("out of memory");
+    if (!sig) [[unlikely]] return fail_msg("out of memory");
     List<uint8_t> types(m_.allocator());   // (the parameters, then the results: the counts are known only after both lists)
     const uint32_t np = r.u32();
-    if (!r.ok()) return fail(r, "malformed function type");
-    if (np > kMaxParams) return fail(r, "param count exceeds the internal limit of 1000");
+    if (!r.ok()) [[unlikely]] return fail(r, "malformed function type");
+    if (np > kMaxParams) [[unlikely]] return fail(r, "param count exceeds the internal limit of 1000");
     for (uint32_t k = 0; k < np; ++k) {
       ValType t = ValType::I32;
       if (!val_type(r, &t) || !types.push_back(static_cast<uint8_t>(t))) return false;
     }
     const uint32_t nr = r.u32();
-    if (!r.ok()) return fail(r, "malformed function type");
-    if (nr > kMaxResults) return fail(r, "return count exceeds the internal limit of 1000");
+    if (!r.ok()) [[unlikely]] return fail(r, "malformed function type");
+    if (nr > kMaxResults) [[unlikely]] return fail(r, "return count exceeds the internal limit of 1000");
     for (uint32_t k = 0; k < nr; ++k) {
       ValType t = ValType::I32;
       if (!val_type(r, &t) || !types.push_back(static_cast<uint8_t>(t))) return false;
     }
-    if (!sig->init(np, nr)) return fail_msg("out of memory");
+    if (!sig->init(np, nr)) [[unlikely]] return fail_msg("out of memory");
     for (uint32_t k = 0; k < np; ++k) sig->params[k] = static_cast<ValType>(types[k]);
     for (uint32_t k = 0; k < nr; ++k) sig->results[k] = static_cast<ValType>(types[np + k]);
-    if (!m_.types.push_back(util::move(sig))) return fail_msg("out of memory");
+    if (!m_.types.push_back(util::move(sig))) [[unlikely]] return fail_msg("out of memory");
   }
   return true;
 }
 
 bool Decoder::section_import(Reader& r) {
   const uint32_t n = r.u32();
-  if (!r.ok() || n > kMaxEntries) return fail(r, "malformed import section");
+  if (!r.ok() || n > kMaxEntries) [[unlikely]] return fail(r, "malformed import section");
   for (uint32_t i = 0; i < n; ++i) {
     UniquePointer<Import> imp = UniquePointer<Import>::make(m_.allocator(), m_.allocator());
-    if (!imp) return fail_msg("out of memory");
+    if (!imp) [[unlikely]] return fail_msg("out of memory");
     if (!name(r, &imp->module) || !name(r, &imp->name)) return false;
     const uint8_t kind = r.u8();
-    if (!r.ok() || kind > 4) return fail(r, "malformed import kind");
+    if (!r.ok() || kind > 4) [[unlikely]] return fail(r, "malformed import kind");
     imp->kind = static_cast<ExternKind>(kind);
     switch (imp->kind) {
       case ExternKind::Func: {
         imp->type_index = r.u32();
-        if (!r.ok()) return fail(r, "malformed import");
-        if (imp->type_index >= m_.types.count()) return fail(r, "unknown type");
-        if (m_.func_types.count() >= kMaxFunctions || !m_.func_types.push_back(imp->type_index)) return fail_msg("too many functions");
+        if (!r.ok()) [[unlikely]] return fail(r, "malformed import");
+        if (imp->type_index >= m_.types.count()) [[unlikely]] return fail(r, "unknown type");
+        if (m_.func_types.count() >= kMaxFunctions || !m_.func_types.push_back(imp->type_index)) [[unlikely]] return fail_msg("too many functions");
         ++m_.imported_funcs;
         break;
       }
       case ExternKind::Table:
         if (!ref_type(r, &imp->table.elem) || !limits(r, &imp->table.limits, kMaxTableSize, false)) return false;
-        if (!m_.tables.push_back(imp->table)) return fail_msg("out of memory");
+        if (!m_.tables.push_back(imp->table)) [[unlikely]] return fail_msg("out of memory");
         ++m_.imported_tables;
         break;
       case ExternKind::Memory:
         if (!limits(r, &imp->memory.limits, kMaxPages, true)) return false;
-        if (!m_.memories.push_back(imp->memory)) return fail_msg("out of memory");
+        if (!m_.memories.push_back(imp->memory)) [[unlikely]] return fail_msg("out of memory");
         ++m_.imported_memories;
         break;
       case ExternKind::Global:
         if (!global_type(r, &imp->global)) return false;
-        if (!m_.globals.push_back(imp->global)) return fail_msg("out of memory");
+        if (!m_.globals.push_back(imp->global)) [[unlikely]] return fail_msg("out of memory");
         ++m_.imported_globals;
         break;
       case ExternKind::Tag:
@@ -1607,19 +1607,19 @@ bool Decoder::section_import(Reader& r) {
         ++m_.imported_tags;
         break;
     }
-    if (!m_.imports.push_back(util::move(imp))) return fail_msg("out of memory");
+    if (!m_.imports.push_back(util::move(imp))) [[unlikely]] return fail_msg("out of memory");
   }
   return true;
 }
 
 bool Decoder::section_function(Reader& r) {
   const uint32_t n = r.u32();
-  if (!r.ok() || n > kMaxFunctions) return fail(r, "malformed function section");
+  if (!r.ok() || n > kMaxFunctions) [[unlikely]] return fail(r, "malformed function section");
   for (uint32_t i = 0; i < n; ++i) {
     const uint32_t t = r.u32();
-    if (!r.ok()) return fail(r, "malformed function section");
-    if (t >= m_.types.count()) return fail(r, "unknown type");
-    if (m_.func_types.count() >= kMaxFunctions || !m_.func_types.push_back(t)) return fail_msg("too many functions");
+    if (!r.ok()) [[unlikely]] return fail(r, "malformed function section");
+    if (t >= m_.types.count()) [[unlikely]] return fail(r, "unknown type");
+    if (m_.func_types.count() >= kMaxFunctions || !m_.func_types.push_back(t)) [[unlikely]] return fail_msg("too many functions");
   }
   declared_funcs_ = n;
   return true;
@@ -1627,39 +1627,39 @@ bool Decoder::section_function(Reader& r) {
 
 bool Decoder::section_table(Reader& r) {
   const uint32_t n = r.u32();
-  if (!r.ok() || n > kMaxEntries) return fail(r, "malformed table section");
+  if (!r.ok() || n > kMaxEntries) [[unlikely]] return fail(r, "malformed table section");
   for (uint32_t i = 0; i < n; ++i) {
     TableType t;
     if (!ref_type(r, &t.elem) || !limits(r, &t.limits, kMaxTableSize, false)) return false;
-    if (!m_.tables.push_back(t)) return fail_msg("out of memory");
+    if (!m_.tables.push_back(t)) [[unlikely]] return fail_msg("out of memory");
   }
   return true;
 }
 
 bool Decoder::section_memory(Reader& r) {
   const uint32_t n = r.u32();
-  if (!r.ok() || n > kMaxEntries) return fail(r, "malformed memory section");
+  if (!r.ok() || n > kMaxEntries) [[unlikely]] return fail(r, "malformed memory section");
   for (uint32_t i = 0; i < n; ++i) {
     MemType t;
     if (!limits(r, &t.limits, kMaxPages, true)) return false;
-    if (!m_.memories.push_back(t)) return fail_msg("out of memory");
+    if (!m_.memories.push_back(t)) [[unlikely]] return fail_msg("out of memory");
   }
   return true;
 }
 
 // The type of a tag: an attribute byte (always 0) and a function type with no results.
 bool Decoder::tag_type(Reader& r, uint32_t* type) {
-  if (r.u8() != 0 || !r.ok()) return fail(r, "malformed tag attribute");
+  if (r.u8() != 0 || !r.ok()) [[unlikely]] return fail(r, "malformed tag attribute");
   *type = r.u32();
-  if (!r.ok()) return fail(r, "malformed tag type");
-  if (*type >= m_.types.count()) return fail(r, "unknown type");
-  if (m_.types[*type]->nresults != 0) return fail(r, "tag type must not have results");
+  if (!r.ok()) [[unlikely]] return fail(r, "malformed tag type");
+  if (*type >= m_.types.count()) [[unlikely]] return fail(r, "unknown type");
+  if (m_.types[*type]->nresults != 0) [[unlikely]] return fail(r, "tag type must not have results");
   return true;
 }
 
 bool Decoder::section_tag(Reader& r) {
   const uint32_t n = r.u32();
-  if (!r.ok() || n > kMaxEntries) return fail(r, "malformed tag section");
+  if (!r.ok() || n > kMaxEntries) [[unlikely]] return fail(r, "malformed tag section");
   for (uint32_t i = 0; i < n; ++i) {
     uint32_t type;
     if (!tag_type(r, &type) || !m_.tags.push_back(type)) return false;
@@ -1669,28 +1669,28 @@ bool Decoder::section_tag(Reader& r) {
 
 bool Decoder::section_global(Reader& r) {
   const uint32_t n = r.u32();
-  if (!r.ok() || n > kMaxEntries) return fail(r, "malformed global section");
+  if (!r.ok() || n > kMaxEntries) [[unlikely]] return fail(r, "malformed global section");
   for (uint32_t i = 0; i < n; ++i) {
     UniquePointer<GlobalDef> g = UniquePointer<GlobalDef>::make(m_.allocator(), m_.allocator());
-    if (!g) return fail_msg("out of memory");
+    if (!g) [[unlikely]] return fail_msg("out of memory");
     if (!global_type(r, &g->type)) return false;
     // (a global's initializer may read the globals before it)
     if (!const_expr(r, g->type.type, &g->init, static_cast<uint32_t>(m_.globals.count()))) return false;
-    if (!m_.globals.push_back(g->type) || !m_.global_defs.push_back(util::move(g))) return fail_msg("out of memory");
+    if (!m_.globals.push_back(g->type) || !m_.global_defs.push_back(util::move(g))) [[unlikely]] return fail_msg("out of memory");
   }
   return true;
 }
 
 bool Decoder::section_export(Reader& r) {
   const uint32_t n = r.u32();
-  if (!r.ok() || n > kMaxEntries) return fail(r, "malformed export section");
+  if (!r.ok() || n > kMaxEntries) [[unlikely]] return fail(r, "malformed export section");
   for (uint32_t i = 0; i < n; ++i) {
     UniquePointer<Export> e = UniquePointer<Export>::make(m_.allocator(), m_.allocator());
-    if (!e) return fail_msg("out of memory");
+    if (!e) [[unlikely]] return fail_msg("out of memory");
     if (!name(r, &e->name)) return false;
     const uint8_t kind = r.u8();
     e->index = r.u32();
-    if (!r.ok() || kind > 4) return fail(r, "malformed export");
+    if (!r.ok() || kind > 4) [[unlikely]] return fail(r, "malformed export");
     e->kind = static_cast<ExternKind>(kind);
     uint64_t limit = 0;
     switch (e->kind) {
@@ -1700,63 +1700,63 @@ bool Decoder::section_export(Reader& r) {
       case ExternKind::Global: limit = m_.globals.count(); break;
       case ExternKind::Tag: limit = m_.tags.count(); break;
     }
-    if (e->index >= limit) return fail(r, "unknown export index");
+    if (e->index >= limit) [[unlikely]] return fail(r, "unknown export index");
     for (uint64_t k = 0; k < m_.exports.count(); ++k)
-      if (m_.exports[k]->name.view().equals(e->name.view())) return fail(r, "duplicate export name");
+      if (m_.exports[k]->name.view().equals(e->name.view())) [[unlikely]] return fail(r, "duplicate export name");
     if (e->kind == ExternKind::Func && e->index < declared_.count()) declared_[e->index] = 1;
-    if (!m_.exports.push_back(util::move(e))) return fail_msg("out of memory");
+    if (!m_.exports.push_back(util::move(e))) [[unlikely]] return fail_msg("out of memory");
   }
   return true;
 }
 
 bool Decoder::section_start(Reader& r) {
   m_.start = r.u32();
-  if (!r.ok()) return fail(r, "malformed start section");
-  if (m_.start >= m_.func_types.count()) return fail(r, "unknown function");
+  if (!r.ok()) [[unlikely]] return fail(r, "malformed start section");
+  if (m_.start >= m_.func_types.count()) [[unlikely]] return fail(r, "unknown function");
   const FuncSig& sig = *m_.types[m_.func_types[m_.start]];
-  if (sig.nparams != 0 || sig.nresults != 0) return fail(r, "start function must have type [] -> []");
+  if (sig.nparams != 0 || sig.nresults != 0) [[unlikely]] return fail(r, "start function must have type [] -> []");
   m_.has_start = true;
   return true;
 }
 
 bool Decoder::section_element(Reader& r) {
   const uint32_t n = r.u32();
-  if (!r.ok() || n > kMaxEntries) return fail(r, "malformed element section");
+  if (!r.ok() || n > kMaxEntries) [[unlikely]] return fail(r, "malformed element section");
   for (uint32_t i = 0; i < n; ++i) {
     UniquePointer<ElemSegment> seg = UniquePointer<ElemSegment>::make(m_.allocator(), m_.allocator());
-    if (!seg) return fail_msg("out of memory");
+    if (!seg) [[unlikely]] return fail_msg("out of memory");
     const uint32_t flags = r.u32();
-    if (!r.ok() || flags > 7) return fail(r, "malformed element segment flags");
+    if (!r.ok() || flags > 7) [[unlikely]] return fail(r, "malformed element segment flags");
     const bool passive_or_decl = flags & 1;
     const bool explicit_table = flags & 2;
     const bool exprs = flags & 4;
     seg->mode = !passive_or_decl ? SegmentMode::Active : (explicit_table ? SegmentMode::Declarative : SegmentMode::Passive);
     if (seg->mode == SegmentMode::Active) {
       seg->table = explicit_table ? r.u32() : 0;
-      if (!r.ok()) return fail(r, "malformed element segment");
-      if (seg->table >= m_.tables.count()) return fail(r, "unknown table");
+      if (!r.ok()) [[unlikely]] return fail(r, "malformed element segment");
+      if (seg->table >= m_.tables.count()) [[unlikely]] return fail(r, "unknown table");
       if (!const_expr(r, ValType::I32, &seg->offset, static_cast<uint32_t>(m_.globals.count()))) return false;
     }
     seg->type = ValType::FuncRef;
     if (passive_or_decl || explicit_table) {
       if (exprs) {
         if (!ref_type(r, &seg->type)) return false;
-      } else if (r.u8() != 0 || !r.ok()) {
+      } else if (r.u8() != 0 || !r.ok()) [[unlikely]] {
         return fail(r, "malformed element kind");
       }
     }
-    if (seg->mode == SegmentMode::Active && seg->type != m_.tables[seg->table].elem) return fail(r, "type mismatch: element segment and table");
+    if (seg->mode == SegmentMode::Active && seg->type != m_.tables[seg->table].elem) [[unlikely]] return fail(r, "type mismatch: element segment and table");
     const uint32_t count = r.u32();
-    if (!r.ok() || count > kMaxEntries) return fail(r, "malformed element segment");
+    if (!r.ok() || count > kMaxEntries) [[unlikely]] return fail(r, "malformed element segment");
     for (uint32_t k = 0; k < count; ++k) {
       UniquePointer<ConstExpr> e = UniquePointer<ConstExpr>::make(m_.allocator(), m_.allocator());
-      if (!e) return fail_msg("out of memory");
+      if (!e) [[unlikely]] return fail_msg("out of memory");
       if (exprs) {
         if (!const_expr(r, seg->type, e.get(), static_cast<uint32_t>(m_.globals.count()))) return false;
       } else {
         const uint32_t f = r.u32();
-        if (!r.ok()) return fail(r, "malformed function index");
-        if (f >= m_.func_types.count()) return fail(r, "unknown function");
+        if (!r.ok()) [[unlikely]] return fail(r, "malformed function index");
+        if (f >= m_.func_types.count()) [[unlikely]] return fail(r, "unknown function");
         if (f < declared_.count()) declared_[f] = 1;
         ConstOp c;
         c.op = ConstOpKind::RefFunc;
@@ -1764,30 +1764,30 @@ bool Decoder::section_element(Reader& r) {
         e->ops.push_back(c);
         e->type = ValType::FuncRef;
       }
-      if (!seg->items.push_back(util::move(e))) return fail_msg("out of memory");
+      if (!seg->items.push_back(util::move(e))) [[unlikely]] return fail_msg("out of memory");
     }
-    if (!m_.elems.push_back(util::move(seg))) return fail_msg("out of memory");
+    if (!m_.elems.push_back(util::move(seg))) [[unlikely]] return fail_msg("out of memory");
   }
   return true;
 }
 
 bool Decoder::section_code(Reader& r) {
   const uint32_t n = r.u32();
-  if (!r.ok()) return fail(r, "malformed code section");
-  if (n != declared_funcs_) return fail(r, "function and code section have inconsistent lengths");
+  if (!r.ok()) [[unlikely]] return fail(r, "malformed code section");
+  if (n != declared_funcs_) [[unlikely]] return fail(r, "function and code section have inconsistent lengths");
   saw_code_ = true;
   for (uint32_t i = 0; i < n; ++i) {
     const uint32_t size = r.u32();
-    if (!r.ok()) return fail(r, "malformed code section");
+    if (!r.ok()) [[unlikely]] return fail(r, "malformed code section");
     ConstByteView body = r.take(size);
-    if (!r.ok()) return fail(r, "unexpected end of section or function");
+    if (!r.ok()) [[unlikely]] return fail(r, "unexpected end of section or function");
     Reader br(body, r.position() - size);
     UniquePointer<FuncCode> fc = UniquePointer<FuncCode>::make(m_.allocator(), m_.allocator());
-    if (!fc) return fail_msg("out of memory");
+    if (!fc) [[unlikely]] return fail_msg("out of memory");
     fc->type_index = m_.func_types[m_.imported_funcs + i];
     FuncCompiler compiler(m_, *fc, br, declared_, has_datacount_, datacount_, m_.allocator());
     const char* why = nullptr;
-    if (!compiler.compile(&why)) {
+    if (!compiler.compile(&why)) [[unlikely]] {
       error_->assign("function ");
       error_->append_uint(m_.imported_funcs + i);
       error_->append(": ");
@@ -1796,32 +1796,32 @@ bool Decoder::section_code(Reader& r) {
       error_->append_uint(br.position());
       return false;
     }
-    if (!m_.codes.push_back(util::move(fc))) return fail_msg("out of memory");
+    if (!m_.codes.push_back(util::move(fc))) [[unlikely]] return fail_msg("out of memory");
   }
   return true;
 }
 
 bool Decoder::section_data(Reader& r) {
   const uint32_t n = r.u32();
-  if (!r.ok() || n > kMaxEntries) return fail(r, "malformed data section");
-  if (has_datacount_ && n != datacount_) return fail(r, "data count and data section have inconsistent lengths");
+  if (!r.ok() || n > kMaxEntries) [[unlikely]] return fail(r, "malformed data section");
+  if (has_datacount_ && n != datacount_) [[unlikely]] return fail(r, "data count and data section have inconsistent lengths");
   for (uint32_t i = 0; i < n; ++i) {
     UniquePointer<DataSegment> seg = UniquePointer<DataSegment>::make(m_.allocator(), m_.allocator());
-    if (!seg) return fail_msg("out of memory");
+    if (!seg) [[unlikely]] return fail_msg("out of memory");
     const uint32_t flags = r.u32();
-    if (!r.ok() || flags > 2) return fail(r, "malformed data segment flags");
+    if (!r.ok() || flags > 2) [[unlikely]] return fail(r, "malformed data segment flags");
     seg->mode = flags == 1 ? SegmentMode::Passive : SegmentMode::Active;
     if (seg->mode == SegmentMode::Active) {
       seg->memory = flags == 2 ? r.u32() : 0;
-      if (!r.ok()) return fail(r, "malformed data segment");
-      if (seg->memory >= m_.memories.count()) return fail(r, "unknown memory");
+      if (!r.ok()) [[unlikely]] return fail(r, "malformed data segment");
+      if (seg->memory >= m_.memories.count()) [[unlikely]] return fail(r, "unknown memory");
       if (!const_expr(r, ValType::I32, &seg->offset, static_cast<uint32_t>(m_.globals.count()))) return false;
     }
     const uint32_t size = r.u32();
     ConstByteView bytes = r.take(size);
-    if (!r.ok()) return fail(r, "unexpected end of section or function");
-    if (!seg->bytes.append(bytes)) return fail_msg("out of memory");
-    if (!m_.datas.push_back(util::move(seg))) return fail_msg("out of memory");
+    if (!r.ok()) [[unlikely]] return fail(r, "unexpected end of section or function");
+    if (!seg->bytes.append(bytes)) [[unlikely]] return fail_msg("out of memory");
+    if (!m_.datas.push_back(util::move(seg))) [[unlikely]] return fail_msg("out of memory");
   }
   return true;
 }
@@ -1830,29 +1830,29 @@ bool Decoder::run() {
   Reader top(bytes_, 0);
   const uint32_t magic = top.fixed32();
   const uint32_t version = top.fixed32();
-  if (!top.ok()) return fail_msg("expected magic word 00 61 73 6d");
-  if (magic != 0x6D736100u) return fail_msg("expected magic word 00 61 73 6d");
-  if (version != 1) return fail_msg("expected version 01 00 00 00");
+  if (!top.ok()) [[unlikely]] return fail_msg("expected magic word 00 61 73 6d");
+  if (magic != 0x6D736100u) [[unlikely]] return fail_msg("expected magic word 00 61 73 6d");
+  if (version != 1) [[unlikely]] return fail_msg("expected version 01 00 00 00");
   static const uint8_t kRank[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 11, 6};   // by section id; the data count section (12) comes between element (9) and code (10), the tag section (13) between memory (5) and global (6)
   int last_rank = 0;
   while (!top.at_end()) {
     const uint8_t id = top.u8();
     const uint32_t size = top.u32();
-    if (!top.ok()) return fail(top, "malformed section header");
-    if (size > top.remaining()) return fail(top, "unexpected end of section or function");
+    if (!top.ok()) [[unlikely]] return fail(top, "malformed section header");
+    if (size > top.remaining()) [[unlikely]] return fail(top, "unexpected end of section or function");
     const uint64_t start = top.position();
     ConstByteView body = top.take(size);
     Reader r(body, start);
     if (id == 0) {
       UniquePointer<CustomSection> c = UniquePointer<CustomSection>::make(m_.allocator(), m_.allocator());
-      if (!c) return fail_msg("out of memory");
+      if (!c) [[unlikely]] return fail_msg("out of memory");
       if (!name(r, &c->name)) return false;
       c->bytes.append(ConstByteView(body.data() + (r.position() - start), body.size() - (r.position() - start)));
       m_.customs.push_back(util::move(c));
       continue;
     }
-    if (id > 13) return fail(top, "malformed section id");
-    if (kRank[id] <= last_rank) return fail(top, "unexpected content after last section or sections out of order");
+    if (id > 13) [[unlikely]] return fail(top, "malformed section id");
+    if (kRank[id] <= last_rank) [[unlikely]] return fail(top, "unexpected content after last section or sections out of order");
     last_rank = kRank[id];
     // (the functions ref.func may name are marked by the sections that declare them: globals, exports, elements)
     if (id >= 6) {
@@ -1874,16 +1874,16 @@ bool Decoder::run() {
       case 11: ok = section_data(r); break;
       case 12:
         datacount_ = r.u32();
-        if (!r.ok()) return fail(r, "malformed data count section");
+        if (!r.ok()) [[unlikely]] return fail(r, "malformed data count section");
         has_datacount_ = true;
         break;
     }
     if (!ok) return false;
-    if (!r.ok()) return fail(r, "unexpected end of section or function");
-    if (!r.at_end()) return fail(r, "section size mismatch");
+    if (!r.ok()) [[unlikely]] return fail(r, "unexpected end of section or function");
+    if (!r.at_end()) [[unlikely]] return fail(r, "section size mismatch");
   }
-  if (declared_funcs_ > 0 && !saw_code_) return fail_msg("function and code section have inconsistent lengths");
-  if (has_datacount_ && m_.datas.count() != datacount_) return fail_msg("data count and data section have inconsistent lengths");
+  if (declared_funcs_ > 0 && !saw_code_) [[unlikely]] return fail_msg("function and code section have inconsistent lengths");
+  if (has_datacount_ && m_.datas.count() != datacount_) [[unlikely]] return fail_msg("data count and data section have inconsistent lengths");
   return true;
 }
 

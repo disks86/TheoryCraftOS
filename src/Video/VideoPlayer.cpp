@@ -97,7 +97,7 @@ OpenResult VideoPlayer::finish_avi() {
   if (!decoder_) return OpenResult::NoDecoder;
   // (Streams whose pictures come out in another order than their packets - B pictures - are read as a sequence.)
   // (So are those with predicted pictures, which need the pictures before them.)
-  if ((info.codec == VideoCodec::H264 || info.codec == VideoCodec::Mpeg4 || info.codec == VideoCodec::H263) && !seq_build_avi()) {
+  if ((info.codec == VideoCodec::H264 || info.codec == VideoCodec::Mpeg4 || info.codec == VideoCodec::H263) && !seq_build_avi()) [[unlikely]] {
     release();
     return OpenResult::OutOfMemory;
   }
@@ -143,7 +143,7 @@ bool VideoPlayer::decode_frame(uint32_t index) {
     packet_.clear();
     if (!packet_.append(y4m_head_.view()) || !packet_.put_tag("FRAM") || !packet_.put16('E' | ('\n' << 8))) return false;
     const uint64_t at = packet_.size();
-    if (!packet_.put_zeros(y4m_frame_bytes_)) return false;
+    if (!packet_.put_zeros(y4m_frame_bytes_)) [[unlikely]] return false;
     if (source_->read(y4m_first_ + uint64_t{index} * y4m_step_, ByteView(packet_.writable_view().data() + at, y4m_frame_bytes_)) != y4m_frame_bytes_) return false;
     if (!media::decode_y4m(packet_.view(), &y4m_frame_) || y4m_frame_.frame_count() != 1) return false;
     ArrayView<uint32_t> pixels = y4m_frame_.frame(0);
@@ -194,7 +194,7 @@ bool VideoPlayer::show_decoded(const VideoFrame& frame) {
   const VideoFormat& f = frame.format;
   kernel::ScopedMutex picture(picture_mutex_);   // (the pixels change: copy_picture() waits for the whole picture)
   if (f.width != width_ || f.height != height_ || !display_.valid() || display_.format().width != f.width || display_.format().height != f.height) {
-    if (!display_.allocate({f.width, f.height, PixelFormat::Bgra8888})) return false;
+    if (!display_.allocate({f.width, f.height, PixelFormat::Bgra8888})) [[unlikely]] return false;
     width_ = f.width;
     height_ = f.height;
     surface_.pixels = ArrayView<uint32_t>(reinterpret_cast<uint32_t*>(display_.plane(0).data()), uint64_t{f.width} * f.height);
@@ -295,10 +295,10 @@ bool VideoPlayer::seq_build_avi() {
   if (n == 0) return false;
   for (uint32_t i = 0; i < n; ++i) {
     if (!seq_dec_of_rank_.push_back(i) || !seq_rank_of_dec_.push_back(i) || !seq_times_.push_back(file_.frame_time_us(i)) ||
-        !seq_sync_.push_back(file_.keyframe_at_or_before(i) == i ? 1 : 0))
+        !seq_sync_.push_back(file_.keyframe_at_or_before(i) == i ? 1 : 0)) [[unlikely]]
       return false;
   }
-  if (!seq_times_.push_back(file_.frame_time_us(n))) return false;
+  if (!seq_times_.push_back(file_.frame_time_us(n))) [[unlikely]] return false;
   seq_source_ = SeqSource::Avi;
   return true;
 }
@@ -310,12 +310,12 @@ bool VideoPlayer::seq_build_mp4(const media::Mp4Track& track) {
   List<int64_t> cts(allocator_);
   List<uint32_t> scratch(allocator_);
   if (!cts.reserve(n) || !scratch.reserve(n) || !seq_dec_of_rank_.reserve(n) || !seq_rank_of_dec_.reserve(n) || !seq_sync_.reserve(n) ||
-      !seq_times_.reserve(n + 1))
+      !seq_times_.reserve(n + 1)) [[unlikely]]
     return false;
   for (uint32_t i = 0; i < n; ++i) {
     const int64_t t = track.dts[i] + (track.cts_offsets.empty() ? 0 : track.cts_offsets[i]);
     if (!cts.push_back(t) || !seq_dec_of_rank_.push_back(i) || !scratch.push_back(i) || !seq_rank_of_dec_.push_back(0) ||
-        !seq_sync_.push_back(track.sync.empty() || track.sync[i] ? 1 : 0))
+        !seq_sync_.push_back(track.sync.empty() || track.sync[i] ? 1 : 0)) [[unlikely]]
       return false;
   }
   // Stable merge sort of the decode indices by composition time.
@@ -343,14 +343,14 @@ bool VideoPlayer::seq_build_mp4(const media::Mp4Track& track) {
     int64_t t = (cts[d] - track.skip) * 1000000 / scale;
     if (t < previous) t = previous;
     previous = t;
-    if (!seq_times_.push_back(t)) return false;
+    if (!seq_times_.push_back(t)) [[unlikely]] return false;
   }
   int64_t last = n >= 2 ? (track.dts[n - 1] - track.dts[n - 2]) * 1000000 / scale : 33333;
   if (last <= 0) last = 33333;
   int64_t end = seq_times_[n - 1] + last;
   if (track.play_duration >= 0 && track.play_duration * 1000000 / scale < end && track.play_duration * 1000000 / scale > seq_times_[n - 1])
     end = track.play_duration * 1000000 / scale;
-  if (!seq_times_.push_back(end)) return false;
+  if (!seq_times_.push_back(end)) [[unlikely]] return false;
   seq_source_ = SeqSource::Mp4;
   mp4_track_ = &track;
   return true;
@@ -360,7 +360,7 @@ bool VideoPlayer::seq_build_mp4(const media::Mp4Track& track) {
 bool VideoPlayer::seq_build_webm(const media::WebmTrack& track) {
   const uint32_t n = static_cast<uint32_t>(track.samples.count());
   if (n == 0) return false;
-  if (!seq_dec_of_rank_.reserve(n) || !seq_rank_of_dec_.reserve(n) || !seq_sync_.reserve(n) || !seq_times_.reserve(n + 1)) return false;
+  if (!seq_dec_of_rank_.reserve(n) || !seq_rank_of_dec_.reserve(n) || !seq_sync_.reserve(n) || !seq_times_.reserve(n + 1)) [[unlikely]] return false;
   webm_origin_us_ = track.samples[0].pts_us;
   int64_t previous = 0;
   for (uint32_t i = 0; i < n; ++i) {
@@ -368,10 +368,10 @@ bool VideoPlayer::seq_build_webm(const media::WebmTrack& track) {
     int64_t t = s.pts_us - webm_origin_us_;
     if (t < previous) t = previous;
     previous = t;
-    if (!seq_dec_of_rank_.push_back(i) || !seq_rank_of_dec_.push_back(i) || !seq_sync_.push_back(s.keyframe ? 1 : 0) || !seq_times_.push_back(t)) return false;
+    if (!seq_dec_of_rank_.push_back(i) || !seq_rank_of_dec_.push_back(i) || !seq_sync_.push_back(s.keyframe ? 1 : 0) || !seq_times_.push_back(t)) [[unlikely]] return false;
   }
   const media::WebmSample& last = track.samples[n - 1];
-  if (!seq_times_.push_back(previous + (last.duration_us ? last.duration_us : 33333))) return false;
+  if (!seq_times_.push_back(previous + (last.duration_us ? last.duration_us : 33333))) [[unlikely]] return false;
   if (!seq_sync_[0]) seq_sync_[0] = 1;   // (decoding has to begin somewhere)
   seq_source_ = SeqSource::Webm;
   webm_track_ = &track;
@@ -443,15 +443,15 @@ bool VideoPlayer::seq_show(uint32_t target) {
 OpenResult VideoPlayer::open_images() {
   {
     kernel::ScopedMutex picture(picture_mutex_);
-    if (images_.empty() || !display_.allocate({images_.width(), images_.height(), PixelFormat::Bgra8888})) return OpenResult::OutOfMemory;
+    if (images_.empty() || !display_.allocate({images_.width(), images_.height(), PixelFormat::Bgra8888})) [[unlikely]] return OpenResult::OutOfMemory;
   }
   int64_t at = 0;
   for (uint32_t i = 0; i < images_.frame_count(); ++i) {
-    if (!frame_starts_.push_back(at)) return OpenResult::OutOfMemory;
+    if (!frame_starts_.push_back(at)) [[unlikely]] return OpenResult::OutOfMemory;
     const uint32_t delay = images_.delay_ms(i);
     at += int64_t{delay ? delay : 1} * 1000;
   }
-  if (!frame_starts_.push_back(at)) return OpenResult::OutOfMemory;
+  if (!frame_starts_.push_back(at)) [[unlikely]] return OpenResult::OutOfMemory;
   image_mode_ = true;
   width_ = images_.width();
   height_ = images_.height();
@@ -461,7 +461,7 @@ OpenResult VideoPlayer::open_images() {
   surface_.pitch = width_;
   duration_us_ = at;
   current_frame_ = 0;
-  if (!decode_frame(0)) return OpenResult::OutOfMemory;
+  if (!decode_frame(0)) [[unlikely]] return OpenResult::OutOfMemory;
   have_picture_ = true;
   state_ = VideoState::Stopped;
   publish_clock();
@@ -482,8 +482,8 @@ OpenResult VideoPlayer::open_media(ConstByteView data) {
   kernel::ScopedMutex guard(mutex_);
   release();
   // GIF, APNG and Y4M are videos; any other picture format opens as a video of one frame.
-  if (format == media::VideoFileFormat::Unknown && media::detect_image_format(data) == media::ImageFormat::Unknown) return OpenResult::Unsupported;  // (GIF, APNG, animated WebP and Y4M are videos)
-  if (!(format == media::VideoFileFormat::Y4m ? media::decode_y4m(data, &images_) : media::decode_image(data, &images_))) return OpenResult::Unsupported;
+  if (format == media::VideoFileFormat::Unknown && media::detect_image_format(data) == media::ImageFormat::Unknown) [[unlikely]] return OpenResult::Unsupported;  // (GIF, APNG, animated WebP and Y4M are videos)
+  if (!(format == media::VideoFileFormat::Y4m ? media::decode_y4m(data, &images_) : media::decode_image(data, &images_))) [[unlikely]] return OpenResult::Unsupported;
   const OpenResult result = open_images();
   if (result != OpenResult::Ok) release();
   return result;
@@ -511,10 +511,10 @@ OpenResult VideoPlayer::open_media(media::IByteSource& source) {
   // The rest are decoded up front: the file is read whole, decoded, and let go. (Only pictures, though: anything else is not read at all.)
   uint8_t more[64] = {};
   const uint64_t more_got = source.read(0, ByteView(more));
-  if (format == media::VideoFileFormat::Unknown && media::detect_image_format(ConstByteView(more, more_got)) == media::ImageFormat::Unknown) return OpenResult::Unsupported;
-  if (source.size() == 0 || source.size() > kMaxInMemoryBytes) return OpenResult::Unsupported;
+  if (format == media::VideoFileFormat::Unknown && media::detect_image_format(ConstByteView(more, more_got)) == media::ImageFormat::Unknown) [[unlikely]] return OpenResult::Unsupported;
+  if (source.size() == 0 || source.size() > kMaxInMemoryBytes) [[unlikely]] return OpenResult::Unsupported;
   ByteView whole = allocate_view<uint8_t>(allocator_, source.size());
-  if (whole.empty()) return OpenResult::OutOfMemory;
+  if (whole.empty()) [[unlikely]] return OpenResult::OutOfMemory;
   OpenResult result = OpenResult::Unsupported;
   if (source.read(0, whole) == whole.size()) result = open_media(ConstByteView(whole));
   release_view(allocator_, whole);
@@ -569,7 +569,7 @@ bool VideoPlayer::open_y4m_stream(media::IByteSource& source, OpenResult* result
   const uint64_t ch = chroma == C420 ? (height + 1) / 2 : height;
   const uint64_t data_bytes = chroma == Mono ? width * height : width * height + 2 * cw * ch;
   const uint64_t first = end + 1, step = 6 + data_bytes;
-  if (source.size() < first + step) return false;
+  if (source.size() < first + step) [[unlikely]] return false;
   const uint64_t frames = (source.size() - first) / step;
   // Every frame must begin with a plain "FRAME" line: look at the second and the last.
   const uint64_t probes[3] = {0, 1, frames - 1};
@@ -580,7 +580,7 @@ bool VideoPlayer::open_y4m_stream(media::IByteSource& source, OpenResult* result
   }
   kernel::ScopedMutex guard(mutex_);
   release();
-  if (!y4m_head_.append(ConstByteView(line, end + 1))) return false;
+  if (!y4m_head_.append(ConstByteView(line, end + 1))) [[unlikely]] return false;
   y4m_first_ = first + 6;   // (frames are read from their data, behind the "FRAME" line: stepping by `step`)
   y4m_frame_bytes_ = data_bytes;
   y4m_step_ = step;
@@ -623,10 +623,10 @@ bool VideoPlayer::open_y4m_stream(media::IByteSource& source, OpenResult* result
 OpenResult VideoPlayer::open_mp4(media::IByteSource& source) {
   kernel::ScopedMutex guard(mutex_);
   release();
-  if (!mp4_->open(source)) return OpenResult::Unsupported;
+  if (!mp4_->open(source)) [[unlikely]] return OpenResult::Unsupported;
   source_ = &source;
   const media::Mp4Track* track = mp4_->find(media::Mp4TrackKind::Video);
-  if (!track) {
+  if (!track) [[unlikely]] {
     release();
     return OpenResult::Unsupported;
   }
@@ -648,7 +648,7 @@ OpenResult VideoPlayer::open_mp4(media::IByteSource& source) {
   config.height = track->height;
   config.output = PixelFormat::Bgra8888;
   codec_config_.clear();
-  if (!codec_config_.append(track->config)) {
+  if (!codec_config_.append(track->config)) [[unlikely]] {
     release();
     return OpenResult::OutOfMemory;
   }
@@ -658,7 +658,7 @@ OpenResult VideoPlayer::open_mp4(media::IByteSource& source) {
     release();
     return OpenResult::NoDecoder;
   }
-  if (!seq_build_mp4(*track)) {
+  if (!seq_build_mp4(*track)) [[unlikely]] {
     release();
     return OpenResult::OutOfMemory;
   }
@@ -686,7 +686,7 @@ OpenResult VideoPlayer::open_mp4(media::IByteSource& source) {
 OpenResult VideoPlayer::open_webm(media::IByteSource& source) {
   kernel::ScopedMutex guard(mutex_);
   release();
-  if (!webm_.open(source)) return OpenResult::Unsupported;
+  if (!webm_.open(source)) [[unlikely]] return OpenResult::Unsupported;
   source_ = &source;
   const media::WebmTrack* track = webm_.find(media::WebmTrackKind::Video);
   if (!track) {   // (a sound only, or a picture that cannot be read: the caller may try it as sound)
@@ -706,7 +706,7 @@ OpenResult VideoPlayer::open_webm(media::IByteSource& source) {
     release();
     return OpenResult::NoDecoder;
   }
-  if (!seq_build_webm(*track)) {
+  if (!seq_build_webm(*track)) [[unlikely]] {
     release();
     return OpenResult::OutOfMemory;
   }
@@ -806,25 +806,25 @@ bool VideoPlayer::continue_media(media::IByteSource& source, int64_t shift_us) {
     next->clear();
     return false;
   };
-  if (!next->open(source)) return refuse();
+  if (!next->open(source)) [[unlikely]] return refuse();
   const media::Mp4Track* track = next->find(media::Mp4TrackKind::Video);
   const media::Mp4Track& old = *mp4_track_;
   if (!track || track->sample_count == 0 || track->timescale == 0 || track->codec != old.codec || track->width != old.width || track->height != old.height ||
-      track->config.size() != old.config.size() || !track->config.equals(old.config))
+      track->config.size() != old.config.size() || !track->config.equals(old.config)) [[unlikely]]
     return refuse();
-  if (!(track->sync.empty() || track->sync[0])) return refuse();
+  if (!(track->sync.empty() || track->sync[0])) [[unlikely]] return refuse();
   // The display position (of the old file) the new file's first sample is: the one with its time.
   const int64_t first_us = (track->dts[0] + (track->cts_offsets.empty() ? 0 : track->cts_offsets[0]) - track->skip) * 1000000 / track->timescale + shift_us;
   const uint32_t old_count = static_cast<uint32_t>(seq_dec_of_rank_.count());
   uint32_t rank = frame_at_time(first_us + 2);   // (the times were rounded down to microseconds, each file's by itself)
-  if (rank >= old_count || seq_times_[rank] > first_us + 2 || seq_times_[rank] < first_us - 2) return refuse();
+  if (rank >= old_count || seq_times_[rank] > first_us + 2 || seq_times_[rank] < first_us - 2) [[unlikely]] return refuse();
   const uint32_t decode = seq_dec_of_rank_[rank];
   // It is a sync sample there, with nothing before it shown after it and nothing after it shown before it; and the samples from it on are the new file's.
-  if (!seq_sync_[decode] || rank != decode || seq_fed_ < decode || seq_next_rank_ < rank || current_frame_ < rank) return refuse();
+  if (!seq_sync_[decode] || rank != decode || seq_fed_ < decode || seq_next_rank_ < rank || current_frame_ < rank) [[unlikely]] return refuse();
   const uint32_t kept = old_count - decode;
-  if (track->sample_count < kept) return refuse();
+  if (track->sample_count < kept) [[unlikely]] return refuse();
   for (uint32_t i = decode; i < old_count; ++i)
-    if (seq_rank_of_dec_[i] < rank || old.sizes[i] != track->sizes[i - decode]) return refuse();
+    if (seq_rank_of_dec_[i] < rank || old.sizes[i] != track->sizes[i - decode]) [[unlikely]] return refuse();
   const uint32_t fed = seq_fed_ - decode, next_rank = seq_next_rank_ - rank, current = current_frame_ - rank;
   const bool one_to_one = seq_one_to_one_, flushed = seq_flushed_;
   seq_clear();

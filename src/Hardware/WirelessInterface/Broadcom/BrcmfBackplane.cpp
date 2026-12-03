@@ -293,7 +293,7 @@ bool ensure_up(IBrcmfBackplane& bp, const BrcmfCore& core) {
 
 // brcmf_chip_sysmem_ramsize
 bool sysmem_ramsize(IBrcmfBackplane& bp, const BrcmfCore& sysmem, uint32_t* size) {
-  if (!ensure_up(bp, sysmem)) return false;
+  if (!ensure_up(bp, sysmem)) [[unlikely]] return false;
   uint32_t info = 0;
   if (!core_read(bp, sysmem, kSocramCoreInfo, &info)) return false;
   const uint32_t banks = (info & kSrciSrnbMask) >> kSrciSrnbShift;
@@ -311,7 +311,7 @@ bool sysmem_ramsize(IBrcmfBackplane& bp, const BrcmfCore& sysmem, uint32_t* size
 
 // brcmf_chip_socram_ramsize
 bool socram_ramsize(IBrcmfBackplane& bp, const BrcmfChipId& id, const BrcmfCore& socram, uint32_t* size, uint32_t* srsize) {
-  if (!ensure_up(bp, socram)) return false;
+  if (!ensure_up(bp, socram)) [[unlikely]] return false;
   uint32_t info = 0;
   if (!core_read(bp, socram, kSocramCoreInfo, &info)) return false;
   uint64_t total = 0, retained = 0;
@@ -348,15 +348,15 @@ bool socram_ramsize(IBrcmfBackplane& bp, const BrcmfChipId& id, const BrcmfCore&
 BrcmfRamResult brcmf_read_ram_info(IBrcmfBackplane& bp, const BrcmfChipId& id, const BrcmfCoreList& cores, BrcmfRamInfo* out) {
   *out = BrcmfRamInfo();
   if (const BrcmfCore* cr4 = cores.find(kCoreArmCr4)) {
-    if (!tcm_ramsize(bp, *cr4, &out->size)) return BrcmfRamResult::BusError;
+    if (!tcm_ramsize(bp, *cr4, &out->size)) [[unlikely]] return BrcmfRamResult::BusError;
     out->base = brcmf_tcm_rambase(id.chip, id.revision);
     if (out->base == kBrcmfInvalidRambase) return BrcmfRamResult::UnknownBase;
   } else if (const BrcmfCore* sysmem = cores.find(kCoreSysMem)) {
-    if (!sysmem_ramsize(bp, *sysmem, &out->size)) return BrcmfRamResult::BusError;
+    if (!sysmem_ramsize(bp, *sysmem, &out->size)) [[unlikely]] return BrcmfRamResult::BusError;
     out->base = brcmf_tcm_rambase(id.chip, id.revision);
     if (out->base == kBrcmfInvalidRambase) return BrcmfRamResult::UnknownBase;
   } else if (const BrcmfCore* socram = cores.find(kCoreInternalMem)) {
-    if (!socram_ramsize(bp, id, *socram, &out->size, &out->save_restore_size)) return BrcmfRamResult::BusError;
+    if (!socram_ramsize(bp, id, *socram, &out->size, &out->save_restore_size)) [[unlikely]] return BrcmfRamResult::BusError;
     out->base = 0;
   } else {
     return BrcmfRamResult::NoMemoryCore;

@@ -40,7 +40,7 @@ bool detile_nv12_to_i420(ConstByteView tiled, const Nv12TiledLayout& layout, uin
       uint32_t n = 16 - (sx & 15);
       if (n > width - x) n = width - x;
       const ByteView dst = y_plane.subview(uint64_t{row} * width + x, n);
-      if (!dst.copy_from(tiled.subview(y_tile_offset(layout.pitch, sx, top + row), n))) return false;
+      if (!dst.copy_from(tiled.subview(y_tile_offset(layout.pitch, sx, top + row), n))) [[unlikely]] return false;
       x += n;
     }
   }
@@ -72,7 +72,7 @@ bool detile_nv12_to_planes(ConstByteView tiled, const Nv12TiledLayout& layout, u
     for (uint32_t x = 0; x < width;) {
       uint32_t n = 16 - (x & 15);
       if (n > width - x) n = width - x;
-      if (!y.subview(uint64_t{row} * y_stride + x, n).copy_from(tiled.subview(y_tile_offset(layout.pitch, x, row), n))) return false;
+      if (!y.subview(uint64_t{row} * y_stride + x, n).copy_from(tiled.subview(y_tile_offset(layout.pitch, x, row), n))) [[unlikely]] return false;
       x += n;
     }
   }

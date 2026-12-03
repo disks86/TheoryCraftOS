@@ -34,7 +34,7 @@ bool SystemPrinters::adopt(SharedPointer<IPrinter> printer, bool usb, bool repor
   event.id = entry.id;
   event.printer = util::move(printer);
   kernel::ScopedMutex guard(mutex_);
-  if (!printers_.push_back(util::move(entry))) return false;
+  if (!printers_.push_back(util::move(entry))) [[unlikely]] return false;
   if (report) pending_.push_back(util::move(event));
   return true;
 }

@@ -232,19 +232,19 @@ uint64_t nt_create_window_ex(Call& call) {
   State& s = S();
   Queue* q = queue_of(call, true);
   Desktop* desktop = thread_desktop(call);
-  if (!q || !desktop || !desktop->root) return call.fail(kErrorNotEnoughMemory);
+  if (!q || !desktop || !desktop->root) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   WideString name(s.alloc), title(s.alloc);
   uint32_t atom = 0;
-  if (!read_class_name(call, call.arg(1), &name, &atom)) return call.fail(kErrorCannotFindWndClass);
+  if (!read_class_name(call, call.arg(1), &name, &atom)) [[unlikely]] return call.fail(kErrorCannotFindWndClass);
   if (call.arg(3) != 0) {
     uint16_t length = 0;
     uint64_t buffer = 0;
-    if (!call.read_u16(call.arg(3), &length) || !call.read_u64(call.arg(3) + 8, &buffer)) return call.fail(kErrorInvalidParameter);
-    if (length != 0 && !call.read_wide(buffer, length / 2, &title)) return call.fail(kErrorInvalidParameter);
+    if (!call.read_u16(call.arg(3), &length) || !call.read_u64(call.arg(3) + 8, &buffer)) [[unlikely]] return call.fail(kErrorInvalidParameter);
+    if (length != 0 && !call.read_wide(buffer, length / 2, &title)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   }
   Class* cls = find_class(call, atom, name.view(), call.arg(11), true);
   if (!cls) cls = find_class(call, atom, name.view(), call.arg(14), true);
-  if (!cls) return call.fail(kErrorCannotFindWndClass);
+  if (!cls) [[unlikely]] return call.fail(kErrorCannotFindWndClass);
   uint32_t style = call.arg32(4), ex_style = call.arg32(0);
   Window* parent = nullptr;
   Window* owner = nullptr;
@@ -252,11 +252,11 @@ uint64_t nt_create_window_ex(Call& call) {
   if (parent_arg == uint64_t(int64_t(-3)) || uint32_t(parent_arg) == kHwndMessage) parent = desktop->message_root;
   else if (parent_arg != 0) {
     parent = find_window(uint32_t(parent_arg));
-    if (!parent) return call.fail(kErrorInvalidWindowHandle);
-    if (parent->destroy_stage == 2) return call.fail(kErrorInvalidParameter);      // (a window past WM_NCDESTROY takes no new children)
+    if (!parent) [[unlikely]] return call.fail(kErrorInvalidWindowHandle);
+    if (parent->destroy_stage == 2) [[unlikely]] return call.fail(kErrorInvalidParameter);      // (a window past WM_NCDESTROY takes no new children)
   }
   const bool as_child = (style & wn::WS_CHILD) && !(style & wn::WS_POPUP);      // (WS_POPUP wins over WS_CHILD: it is owned, not a child)
-  if (as_child && !parent) return call.fail(uint32_t(kErrorTlwWithWsChild));
+  if (as_child && !parent) [[unlikely]] return call.fail(uint32_t(kErrorTlwWithWsChild));
   if (!as_child && parent && parent != desktop->message_root) {
     owner = parent;
     auto pure_child = [](const Window* x) { return (x->style & (wn::WS_CHILD | wn::WS_POPUP)) == wn::WS_CHILD; };      // (WS_POPUP makes a window an owner even with WS_CHILD)
@@ -267,7 +267,7 @@ uint64_t nt_create_window_ex(Call& call) {
   }
   if (!parent) parent = desktop->root;
   Window* w = s.windows.create(s.alloc);
-  if (!w) return call.fail(kErrorNotEnoughMemory);
+  if (!w) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   w->cls = cls;
   ++cls->windows;
   w->desktop = desktop;
@@ -339,7 +339,7 @@ uint64_t nt_create_window_ex(Call& call) {
   compute_nc(w, &client);
   w->client = client;
   Op* op = op_begin(call, create_step);
-  if (!op) { destroy_window_tree(w); return call.fail(kErrorNotEnoughMemory); }
+  if (!op) [[unlikely]] { destroy_window_tree(w); return call.fail(kErrorNotEnoughMemory); }
   op->a[0] = w->handle;
   op->a[1] = call.arg(12);
   if ((style & wn::WS_THICKFRAME) || !(style & (wn::WS_POPUP | wn::WS_CHILD))) op->phase = 20;
@@ -420,11 +420,11 @@ uint64_t nt_destroy_window(Call& call) {
   Window* w = window_arg(call, 0);
   if (!w) return 0;
   Queue* q = queue_of(call, true);
-  if (!w->parent || w->desktop->root == w) return call.fail(kErrorAccessDenied);
-  if (w->thread != q->thread) return call.fail(kErrorAccessDenied);
-  if (w->destroying || w->destroy_stage) return call.fail(kErrorInvalidWindowHandle);
+  if (!w->parent || w->desktop->root == w) [[unlikely]] return call.fail(kErrorAccessDenied);
+  if (w->thread != q->thread) [[unlikely]] return call.fail(kErrorAccessDenied);
+  if (w->destroying || w->destroy_stage) [[unlikely]] return call.fail(kErrorInvalidWindowHandle);
   Op* op = op_begin(call, destroy_step);
-  if (!op) return call.fail(kErrorNotEnoughMemory);
+  if (!op) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   op->a[0] = w->handle;
   return op_continue(call, *op);
 }
@@ -468,25 +468,25 @@ uint64_t nt_set_parent(Call& call) {
   Window* w = window_arg(call, 0);
   if (!w) return 0;
   Desktop* desktop = w->desktop;
-  if (w == desktop->root || w == desktop->message_root || !w->parent) return call.fail(kErrorAccessDenied);
-  if (w->destroy_stage == 2) return call.fail(kErrorInvalidParameter);      // (past WM_NCDESTROY the window is not put back into a tree)
+  if (w == desktop->root || w == desktop->message_root || !w->parent) [[unlikely]] return call.fail(kErrorAccessDenied);
+  if (w->destroy_stage == 2) [[unlikely]] return call.fail(kErrorInvalidParameter);      // (past WM_NCDESTROY the window is not put back into a tree)
   Window* parent = nullptr;
   const uint64_t p = call.arg(1);
   if (p == 0) parent = desktop->root;
   else if (uint32_t(p) == kHwndMessage) parent = desktop->message_root;
   else {
     parent = find_window(uint32_t(p));
-    if (!parent) return call.fail(kErrorInvalidWindowHandle);
+    if (!parent) [[unlikely]] return call.fail(kErrorInvalidWindowHandle);
   }
   // (no cycles: the new parent must not be the window, one of its descendants, or a window owned by one of them)
   for (const Window* x = parent; x; x = x->owner ? x->owner : x->parent) {
-    if (x == w) return call.fail(kErrorInvalidParameter);
+    if (x == w) [[unlikely]] return call.fail(kErrorInvalidParameter);
     if (!x->owner && !x->parent) break;
   }
-  if (parent == w || is_child_of(w, parent)) return call.fail(kErrorInvalidParameter);
+  if (parent == w || is_child_of(w, parent)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   // (DPI hosting: a child of another awareness than the tree it goes into only with mixed hosting; a top-level again keeps its own)
   if ((w->style & wn::WS_CHILD) && parent->parent) {
-    if (!adopt_tree_awareness(w, parent, w->dpi_hosting == 1 || user_misc::dpi_hosting(call.tid()) == 1)) return call.fail(4317 /* ERROR_INVALID_OPERATION */);
+    if (!adopt_tree_awareness(w, parent, w->dpi_hosting == 1 || user_misc::dpi_hosting(call.tid()) == 1)) [[unlikely]] return call.fail(4317 /* ERROR_INVALID_OPERATION */);
   } else if (w->dpi_mixed) {
     drop_mixed_surface(w);
     w->dpi_mixed = false;
@@ -494,7 +494,7 @@ uint64_t nt_set_parent(Call& call) {
   Queue* q = queue_of(call, true);
   (void)q;
   Op* op = op_begin(call, set_parent_step);
-  if (!op) return call.fail(kErrorNotEnoughMemory);
+  if (!op) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   op->a[0] = w->handle;
   op->a[1] = parent->handle;
   return op_continue(call, *op);
@@ -540,15 +540,15 @@ uint64_t nt_find_window_ex(Call& call) {
   if (call.arg(1) != 0) {
     child = window_arg(call, 1);
     if (!child) return 0;
-    if (child->parent != parent) return call.fail(kErrorInvalidWindowHandle);
+    if (child->parent != parent) [[unlikely]] return call.fail(kErrorInvalidWindowHandle);
   }
   uint32_t atom = 0;
   WideString name(s.alloc);
   const bool have_class = call.arg(2) != 0;
   if (have_class) {
-    if (!read_class_name(call, call.arg(2), &name, &atom)) return call.fail(kErrorCannotFindWndClass);
+    if (!read_class_name(call, call.arg(2), &name, &atom)) [[unlikely]] return call.fail(kErrorCannotFindWndClass);
     if (atom == 0) atom = atom_find(name.view());
-    if (atom == 0) return call.fail(kErrorCannotFindWndClass);
+    if (atom == 0) [[unlikely]] return call.fail(kErrorCannotFindWndClass);
   }
   WideString title(s.alloc);
   bool have_title = false;
@@ -556,8 +556,8 @@ uint64_t nt_find_window_ex(Call& call) {
     have_title = true;
     uint16_t length = 0;
     uint64_t buffer = 0;
-    if (!call.read_u16(call.arg(3), &length) || !call.read_u64(call.arg(3) + 8, &buffer)) return call.fail(kErrorInvalidParameter);
-    if (length != 0 && !call.read_wide(buffer, length / 2, &title)) return call.fail(kErrorInvalidParameter);
+    if (!call.read_u16(call.arg(3), &length) || !call.read_u64(call.arg(3) + 8, &buffer)) [[unlikely]] return call.fail(kErrorInvalidParameter);
+    if (length != 0 && !call.read_wide(buffer, length / 2, &title)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   }
   for (Window* c = child ? child->next : parent->first_child; c; c = c->next) {
     if (have_class && (!c->cls || c->cls->atom != atom)) continue;
@@ -634,7 +634,7 @@ uint64_t nt_enable_window(Call& call) {
   if (enable == !was_disabled) return was_disabled;
   if (enable) w->style &= ~wn::WS_DISABLED; else w->style |= wn::WS_DISABLED;
   Op* op = op_begin(call, enable_step);
-  if (!op) return call.fail(kErrorNotEnoughMemory);
+  if (!op) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   op->a[0] = w->handle;
   op->a[1] = enable;
   op->a[2] = was_disabled;
@@ -646,7 +646,7 @@ uint64_t nt_enable_window(Call& call) {
 
 uint64_t window_get_long(Call& call, Window* w, int32_t offset, uint32_t size) {
   if (offset >= 0) {
-    if (uint64_t{uint32_t(offset)} + size > w->extra.count()) return call.fail(kErrorInvalidIndex);
+    if (uint64_t{uint32_t(offset)} + size > w->extra.count()) [[unlikely]] return call.fail(kErrorInvalidIndex);
     uint64_t v = 0;
     for (uint32_t i = 0; i < size; ++i) v |= uint64_t{w->extra[uint64_t(offset) + i]} << (8 * i);
     return v;
@@ -747,13 +747,13 @@ uint64_t set_window_long_impl(Call& call, uint32_t size) {
   uint64_t value = call.arg(2);
   if (size == 4) value &= 0xFFFFFFFFu;
   if (size == 2) value &= 0xFFFFu;
-  if (offset >= 0 && uint64_t{uint32_t(offset)} + size > w->extra.count()) return call.fail(kErrorInvalidIndex);
+  if (offset >= 0 && uint64_t{uint32_t(offset)} + size > w->extra.count()) [[unlikely]] return call.fail(kErrorInvalidIndex);
   if (offset < 0 && offset != wn::GWL_STYLE && offset != wn::GWL_EXSTYLE && offset != wn::GWL_ID && offset != wn::GWL_HINSTANCE && offset != wn::GWL_WNDPROC &&
-      offset != wn::GWL_USERDATA && offset != wn::GWL_HWNDPARENT) return call.fail(kErrorInvalidIndex);
-  if (w->pid != call.pid() && (offset == wn::GWL_WNDPROC || offset == wn::GWL_HINSTANCE || offset == wn::GWL_ID)) return call.fail(kErrorAccessDenied);
-  if (w == w->desktop->root) return call.fail(kErrorAccessDenied);
+      offset != wn::GWL_USERDATA && offset != wn::GWL_HWNDPARENT) [[unlikely]] return call.fail(kErrorInvalidIndex);
+  if (w->pid != call.pid() && (offset == wn::GWL_WNDPROC || offset == wn::GWL_HINSTANCE || offset == wn::GWL_ID)) [[unlikely]] return call.fail(kErrorAccessDenied);
+  if (w == w->desktop->root) [[unlikely]] return call.fail(kErrorAccessDenied);
   Op* op = op_begin(call, set_long_step);
-  if (!op) return call.fail(kErrorNotEnoughMemory);
+  if (!op) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   op->a[0] = w->handle;
   op->a[1] = uint64_t(uint32_t(offset));
   op->a[2] = value;
@@ -774,7 +774,7 @@ uint64_t nt_set_window_word(Call& call) { uint64_t r = set_window_long_impl(call
 uint64_t nt_set_window_fnid(Call& call) {
   Window* w = window_arg(call, 0);
   if (!w) return 0;
-  if (w->pid != call.pid()) return call.fail(kErrorAccessDenied);
+  if (w->pid != call.pid()) [[unlikely]] return call.fail(kErrorAccessDenied);
   w->fnid = call.arg32(1) & 0xFFFF;
   return 1;
 }
@@ -806,7 +806,7 @@ uint64_t nt_def_set_text(Call& call) {
   if (!w) return 0;
   if (call.arg(1) == 0) { w->text.clear(); return 1; }
   WideString text(S().alloc);
-  if (!call.read_unicode_string(call.arg(1), &text)) return call.fail(kErrorInvalidParameter);
+  if (!call.read_unicode_string(call.arg(1), &text)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   window_text_set(w, text.view());
   return 1;
 }
@@ -826,12 +826,12 @@ uint64_t nt_set_prop(Call& call) {
   Window* w = window_arg(call, 0);
   if (!w) return 0;
   uint32_t atom = 0;
-  if (!prop_key(call, call.arg(1), &atom, true)) return call.fail(kErrorInvalidParameter);
+  if (!prop_key(call, call.arg(1), &atom, true)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   for (Prop& p : w->props) if (p.atom == atom) { p.value = call.arg(2); return 1; }
   Prop p;
   p.atom = atom;
   p.value = call.arg(2);
-  if (!w->props.push_back(p)) return call.fail(kErrorNotEnoughMemory);
+  if (!w->props.push_back(p)) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   return 1;
 }
 uint64_t nt_get_prop(Call& call) {
@@ -897,7 +897,7 @@ uint64_t nt_query_window(Call& call) {
 uint64_t nt_set_layered_window_attributes(Call& call) {
   Window* w = window_arg(call, 0);
   if (!w) return 0;
-  if (!(w->ex_style & wn::WS_EX_LAYERED)) return call.fail(kErrorInvalidParameter);
+  if (!(w->ex_style & wn::WS_EX_LAYERED)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   w->layered_key = call.arg32(1);
   w->layered_alpha = uint8_t(call.arg(2));
   w->layered_flags = call.arg32(3) ? call.arg32(3) : 0x100u;      // (0x100: set, with neither LWA_COLORKEY nor LWA_ALPHA)
@@ -914,11 +914,11 @@ uint64_t nt_set_layered_window_attributes(Call& call) {
 uint64_t nt_update_layered_window(Call& call) {
   Window* w = window_arg(call, 0);
   if (!w) return 0;
-  if (!(w->ex_style & wn::WS_EX_LAYERED)) return call.fail(kErrorInvalidParameter);
+  if (!(w->ex_style & wn::WS_EX_LAYERED)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   const uint32_t flags = call.arg32(8);
-  if (flags & ~uint32_t{0x7}) return call.fail(kErrorInvalidParameter);      // ULW_COLORKEY 1, ULW_ALPHA 2, ULW_OPAQUE 4
+  if (flags & ~uint32_t{0x7}) [[unlikely]] return call.fail(kErrorInvalidParameter);      // ULW_COLORKEY 1, ULW_ALPHA 2, ULW_OPAQUE 4
   uint8_t blend[4] = {0, 0, 255, 0};      // BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat
-  if ((flags & 2) && (call.arg(7) == 0 || !call.read(call.arg(7), ByteView(blend, sizeof(blend))))) return call.fail(kErrorInvalidParameter);
+  if ((flags & 2) && (call.arg(7) == 0 || !call.read(call.arg(7), ByteView(blend, sizeof(blend))))) [[unlikely]] return call.fail(kErrorInvalidParameter);
   const bool per_pixel = (flags & 2) && (blend[3] & 1) && !(flags & 4);
   const uint8_t constant = ((flags & 2) && !(flags & 4)) ? blend[2] : 255;
   const bool keyed = (flags & 1) && !(flags & 4);
@@ -934,17 +934,17 @@ uint64_t nt_update_layered_window(Call& call) {
   };
   if (call.arg(3) != 0) {
     int32_t cx = 0, cy = 0;
-    if (!read_pair(call.arg(3), &cx, &cy) || cx <= 0 || cy <= 0) return call.fail(kErrorInvalidParameter);
+    if (!read_pair(call.arg(3), &cx, &cy) || cx <= 0 || cy <= 0) [[unlikely]] return call.fail(kErrorInvalidParameter);
     width = cx < width ? cx : width;
     height = cy < height ? cy : height;
   }
-  if (call.arg(5) != 0 && !read_pair(call.arg(5), &sx, &sy)) return call.fail(kErrorInvalidParameter);
+  if (call.arg(5) != 0 && !read_pair(call.arg(5), &sx, &sy)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   w->layered_alpha = constant;
   if (call.arg32(4) != 0) {
     if (!redirected(w)) return 1;      // (not shown on the desktop: nothing to put the picture on)
     if (w->surface == 0) sync_surface(w);
     if (w->surface == 0) return 1;
-    if (!gdi::copy_to_layered_surface(call, call.arg32(4), sx, sy, width, height, w->surface, 0, 0, per_pixel, constant, keyed, key)) return call.fail(kErrorInvalidParameter);
+    if (!gdi::copy_to_layered_surface(call, call.arg32(4), sx, sy, width, height, w->surface, 0, 0, per_pixel, constant, keyed, key)) [[unlikely]] return call.fail(kErrorInvalidParameter);
     const bool blended = per_pixel || constant < 255 || keyed;
     const bool changed = !w->layered_updated || w->layered_per_pixel != blended;
     w->layered_updated = true;
@@ -957,7 +957,7 @@ uint64_t nt_update_layered_window(Call& call) {
 uint64_t nt_get_layered_window_attributes(Call& call) {
   Window* w = window_arg(call, 0);
   if (!w) return 0;
-  if (!(w->ex_style & wn::WS_EX_LAYERED) || w->layered_flags == 0) return call.fail(kErrorInvalidParameter);
+  if (!(w->ex_style & wn::WS_EX_LAYERED) || w->layered_flags == 0) [[unlikely]] return call.fail(kErrorInvalidParameter);
   if (call.arg(1) != 0) call.write_u32(call.arg(1), w->layered_key);
   if (call.arg(2) != 0) { const uint8_t a = w->layered_alpha; call.write(call.arg(2), ConstByteView(&a, 1)); }
   if (call.arg(3) != 0) call.write_u32(call.arg(3), w->layered_flags);
@@ -998,8 +998,8 @@ uint64_t nt_call_hwnd(Call& call) {
   Window* w = find_window(call.arg32(0));
   if (code == kIsWindow) return w != nullptr;
   if (code == kGetFullWindowHandle) return w ? w->handle : 0;
-  if (!w) {
-    if (code == kIsCurrentProcessWindow || code == kIsCurrentThreadWindow || code == kIsWindowVisible || code == kIsWindowEnabled || code == kIsWindowUnicode) return call.fail(kErrorInvalidWindowHandle);
+  if (!w) [[unlikely]] {
+    if (code == kIsCurrentProcessWindow || code == kIsCurrentThreadWindow || code == kIsWindowVisible || code == kIsWindowEnabled || code == kIsWindowUnicode) [[unlikely]] return call.fail(kErrorInvalidWindowHandle);
     return call.fail(kErrorInvalidWindowHandle);
   }
   switch (code) {
@@ -1046,10 +1046,10 @@ enum CallHwndParam : uint32_t {
 uint64_t get_scroll_info(Call& call, Window* w, uint64_t params) {
   uint32_t bar = 0;
   uint64_t info = 0;
-  if (!call.read_u32(params, &bar) || !call.read_u64(params + 8, &info)) return call.fail(kErrorInvalidParameter);
+  if (!call.read_u32(params, &bar) || !call.read_u64(params + 8, &info)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   uint32_t size = 0, mask = 0;
-  if (!call.read_u32(info, &size) || !call.read_u32(info + 4, &mask) || size != 28) return call.fail(kErrorInvalidParameter);
-  if (bar > wn::SB_VERT) return call.fail(kErrorInvalidParameter);      // SB_CTL windows keep their own state
+  if (!call.read_u32(info, &size) || !call.read_u32(info + 4, &mask) || size != 28) [[unlikely]] return call.fail(kErrorInvalidParameter);
+  if (bar > wn::SB_VERT) [[unlikely]] return call.fail(kErrorInvalidParameter);      // SB_CTL windows keep their own state
   const ScrollBar& sb = w->scroll[bar];
   uint8_t raw[20] = {};
   if (mask & wn::SIF_RANGE) { put32(raw, 0, uint32_t(sb.min)); put32(raw, 4, uint32_t(sb.max)); }
@@ -1057,19 +1057,19 @@ uint64_t get_scroll_info(Call& call, Window* w, uint64_t params) {
   if (mask & wn::SIF_POS) put32(raw, 12, uint32_t(sb.pos));
   if (mask & wn::SIF_TRACKPOS) put32(raw, 16, uint32_t(sb.track_pos));
   uint8_t current[20];
-  if (!call.read(info + 8, ByteView(current, 20))) return call.fail(kErrorInvalidParameter);
+  if (!call.read(info + 8, ByteView(current, 20))) [[unlikely]] return call.fail(kErrorInvalidParameter);
   if (mask & wn::SIF_RANGE) for (int i = 0; i < 8; ++i) current[i] = raw[i];
   if (mask & wn::SIF_PAGE) for (int i = 8; i < 12; ++i) current[i] = raw[i];
   if (mask & wn::SIF_POS) for (int i = 12; i < 16; ++i) current[i] = raw[i];
   if (mask & wn::SIF_TRACKPOS) for (int i = 16; i < 20; ++i) current[i] = raw[i];
-  if (!call.write(info + 8, ConstByteView(current, 20))) return call.fail(kErrorInvalidParameter);
+  if (!call.write(info + 8, ConstByteView(current, 20))) [[unlikely]] return call.fail(kErrorInvalidParameter);
   // (a scroll bar that is not there reports FALSE, as Windows does for a missing WS_xSCROLL bar with no range)
   return 1;
 }
 
 uint64_t get_window_info(Call& call, Window* w, uint64_t address) {
   uint32_t size = 0;
-  if (!call.read_u32(address, &size)) return call.fail(kErrorInvalidParameter);      // (Windows ignores cbSize)
+  if (!call.read_u32(address, &size)) [[unlikely]] return call.fail(kErrorInvalidParameter);      // (Windows ignores cbSize)
   uint8_t raw[60] = {};
   put32(raw, 0, 60);
   const uint32_t k = caller_scale_for(call, w);      // (in the caller's coordinates)
@@ -1097,9 +1097,9 @@ uint64_t get_window_info(Call& call, Window* w, uint64_t address) {
 uint64_t map_window_points(Call& call, Window* from, uint64_t params) {
   uint64_t to_h = 0, points = 0;
   uint32_t count = 0;
-  if (!call.read_u64(params, &to_h) || !call.read_u64(params + 8, &points) || !call.read_u32(params + 16, &count)) return call.fail(kErrorInvalidParameter);
+  if (!call.read_u64(params, &to_h) || !call.read_u64(params + 8, &points) || !call.read_u32(params + 16, &count)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   Window* to = to_h ? find_window(uint32_t(to_h)) : nullptr;
-  if (to_h != 0 && !to) return call.fail(kErrorInvalidWindowHandle, 0);
+  if (to_h != 0 && !to) [[unlikely]] return call.fail(kErrorInvalidWindowHandle, 0);
   int32_t fx = 0, fy = 0, tx = 0, ty = 0;
   if (from && from != from->desktop->root) client_origin(from, &fx, &fy);
   if (to && to != to->desktop->root) client_origin(to, &tx, &ty);
@@ -1107,10 +1107,10 @@ uint64_t map_window_points(Call& call, Window* from, uint64_t params) {
   const uint32_t k = caller_scale(call);      // (the caller's points: an unaware one's 96-dpi units, through device pixels and back)
   for (uint32_t i = 0; i < count; ++i) {
     Point p;
-    if (!read_point(call, points + 8ull * i, &p)) return call.fail(kErrorInvalidParameter);
+    if (!read_point(call, points + 8ull * i, &p)) [[unlikely]] return call.fail(kErrorInvalidParameter);
     p.x = dpi_down(int32_t(uint32_t(dpi_up(p.x, k)) + uint32_t(dx)), k);
     p.y = dpi_down(int32_t(uint32_t(dpi_up(p.y, k)) + uint32_t(dy)), k);
-    if (!write_point(call, points + 8ull * i, p)) return call.fail(kErrorInvalidParameter);
+    if (!write_point(call, points + 8ull * i, p)) [[unlikely]] return call.fail(kErrorInvalidParameter);
   }
   return (uint64_t(uint16_t(dpi_down(dy, k))) << 16) | uint16_t(dpi_down(dx, k));
 }
@@ -1121,7 +1121,7 @@ uint64_t nt_call_hwnd_param(Call& call) {
   Window* w = find_window(call.arg32(0));
   // codes that take a window that may be absent
   if (code == kMapWindowPoints) {
-    if (call.arg(0) != 0 && !w) return call.fail(kErrorInvalidWindowHandle);
+    if (call.arg(0) != 0 && !w) [[unlikely]] return call.fail(kErrorInvalidWindowHandle);
     return map_window_points(call, w, param);
   }
   if (code == kIsChild) {
@@ -1130,11 +1130,11 @@ uint64_t nt_call_hwnd_param(Call& call) {
     for (Window* p = child; p && (p->style & wn::WS_CHILD) && p->parent; p = p->parent) if (p->parent == w) return 1;      // (only through child windows: the desktop is nobody's parent)
     return 0;
   }
-  if (!w) return call.fail(kErrorInvalidWindowHandle);
+  if (!w) [[unlikely]] return call.fail(kErrorInvalidWindowHandle);
   switch (code) {
     case kClientToScreen: case kScreenToClient: {
       Point p;
-      if (!read_point(call, param, &p)) return call.fail(kErrorInvalidParameter);
+      if (!read_point(call, param, &p)) [[unlikely]] return call.fail(kErrorInvalidParameter);
       int32_t ox, oy;
       if (w == w->desktop->root) ox = oy = 0; else client_origin(w, &ox, &oy);
       const uint32_t k = caller_scale_for(call, w);
@@ -1160,7 +1160,7 @@ uint64_t nt_call_hwnd_param(Call& call) {
     case kGetWindowWord: return window_get_long(call, w, int32_t(param), 2);
     case kGetWindowRect: case kGetClientRect: case kGetPresentRect: {
       uint64_t rect = 0;
-      if (!call.read_u64(param, &rect)) return call.fail(kErrorInvalidParameter);
+      if (!call.read_u64(param, &rect)) [[unlikely]] return call.fail(kErrorInvalidParameter);
       Rect r;
       const uint32_t k = caller_scale_for(call, w);      // (an unaware caller's client size is what its WM_SIZE said)
       if (code == kGetClientRect) {
@@ -1185,7 +1185,7 @@ uint64_t nt_call_hwnd_param(Call& call) {
     case kSetRawWindowPos: {
       Rect r;
       uint32_t flags = 0;
-      if (!read_rect(call, param, &r) || !call.read_u32(param + 16, &flags)) return call.fail(kErrorInvalidParameter);
+      if (!read_rect(call, param, &r) || !call.read_u32(param + 16, &flags)) [[unlikely]] return call.fail(kErrorInvalidParameter);
       w->bounds = dpi_up(r, caller_scale_for(call, w));
       compute_nc(w, &w->client);
       return 1;
@@ -1193,12 +1193,12 @@ uint64_t nt_call_hwnd_param(Call& call) {
     case kGetPrivateData: case kSetPrivateData: {
       uint32_t offset = 0, size = 0;
       uint64_t value = 0;
-      if (!call.read_u32(param, &offset) || !call.read_u32(param + 4, &size) || (size != 1 && size != 2 && size != 4 && size != 8) || offset + size > sizeof(w->private_data)) return call.fail(kErrorInvalidParameter);
+      if (!call.read_u32(param, &offset) || !call.read_u32(param + 4, &size) || (size != 1 && size != 2 && size != 4 && size != 8) || offset + size > sizeof(w->private_data)) [[unlikely]] return call.fail(kErrorInvalidParameter);
       uint8_t* bytes = reinterpret_cast<uint8_t*>(w->private_data);      // (the array of 64-bit words as bytes: always valid)
       uint64_t old = 0;
       for (uint32_t i = 0; i < size; ++i) old |= uint64_t{bytes[offset + i]} << (8 * i);
       if (code == kSetPrivateData) {
-        if (!call.read_u64(param + 8, &value)) return call.fail(kErrorInvalidParameter);
+        if (!call.read_u64(param + 8, &value)) [[unlikely]] return call.fail(kErrorInvalidParameter);
         for (uint32_t i = 0; i < size; ++i) bytes[offset + i] = uint8_t(value >> (8 * i));
       }
       return old;
@@ -1212,7 +1212,7 @@ uint64_t nt_call_hwnd_param(Call& call) {
 
 uint64_t destroy_window_op(Call& call, Window* w) {
   Op* op = op_begin(call, destroy_step);
-  if (!op) return call.fail(kErrorNotEnoughMemory);
+  if (!op) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   op->a[0] = w->handle;
   return op_continue(call, *op);
 }

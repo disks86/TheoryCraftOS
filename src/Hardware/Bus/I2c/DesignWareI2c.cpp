@@ -93,7 +93,7 @@ bool DesignWareI2c::transfer(uint16_t address, ConstByteView write, ByteView rea
   if (!disable()) return false;
   regs_.write32(kTar, address);
   regs_.write32(kIntrMask, 0);
-  if (!enable()) return false;
+  if (!enable()) [[unlikely]] return false;
   (void)regs_.read32(kClrIntr);
 
   const uint64_t total = write.size() + read.size();

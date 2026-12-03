@@ -25,7 +25,7 @@ namespace gui {
 int32_t ToolStrip::add_tool(StringView name, ToolIcon icon) {
   UiGuard lock(this);
   Tool tool{String(allocator()), icon};
-  if (!tool.name.assign(name) || !tools_.push_back(util::move(tool))) return -1;
+  if (!tool.name.assign(name) || !tools_.push_back(util::move(tool))) [[unlikely]] return -1;
   if (selected_ < 0) selected_ = 0;
   invalidate();
   return static_cast<int32_t>(tools_.count()) - 1;

@@ -667,7 +667,7 @@ AmdGfx8::Result AmdGfx8::start(const Memory& memory, uint32_t timeout_us) {
       (memory.ring_gpu_address & 0xFF) != 0 || (memory.writeback_gpu_address & 3) != 0 || config_.shader_engines == 0 || config_.sh_per_se == 0 ||
       config_.max_hw_contexts == 0 || config_.max_backends_per_se == 0 || config_.max_backends_per_se > 32 || config_.max_backends_per_se % config_.sh_per_se != 0 ||
       config_.shader_engines > 4 || config_.sh_per_se > 2 || config_.first_kfd_vmid == 0 || config_.first_kfd_vmid > kNumVmids ||
-      memory.csb.length() < kClearStateBytes || (memory.csb_gpu_address & 3) != 0)
+      memory.csb.length() < kClearStateBytes || (memory.csb_gpu_address & 3) != 0) [[unlikely]]
     return Result::BadArgument;
   memory_ = memory;
   running_ = false;
@@ -688,8 +688,8 @@ AmdGfx8::Result AmdGfx8::start(const Memory& memory, uint32_t timeout_us) {
   cp_resume_ring(memory);
   if (compute_) compute_->kcq_resume();
   // gfx_v8_0_cp_test_all_rings: graphics, then the KIQ and the compute queues
-  if (!test_ring(timeout_us)) return Result::RingTestFailed;
-  if (compute_ && compute_->test_rings(timeout_us) != AmdGfx8Compute::Result::Ok) return Result::ComputeFailed;
+  if (!test_ring(timeout_us)) [[unlikely]] return Result::RingTestFailed;
+  if (compute_ && compute_->test_rings(timeout_us) != AmdGfx8Compute::Result::Ok) [[unlikely]] return Result::ComputeFailed;
   gui_idle_interrupt(true);
   running_ = true;
   return Result::Ok;
@@ -730,7 +730,7 @@ void AmdGfx8::check_soft_reset(uint32_t* grbm_soft_reset, uint32_t* srbm_soft_re
 }
 
 AmdGfx8::Result AmdGfx8::recover(uint32_t timeout_us) {
-  if (!memory_.ring.valid()) return Result::BadArgument;   // never started
+  if (!memory_.ring.valid()) [[unlikely]] return Result::BadArgument;   // never started
   uint32_t grbm_soft_reset = 0, srbm_soft_reset = 0;
   check_soft_reset(&grbm_soft_reset, &srbm_soft_reset);
   const uint32_t command_processor_bits = GRBM_SOFT_RESET__SOFT_RESET_CP_MASK | GRBM_SOFT_RESET__SOFT_RESET_GFX_MASK | GRBM_SOFT_RESET__SOFT_RESET_CPF_MASK |
@@ -800,8 +800,8 @@ AmdGfx8::Result AmdGfx8::recover(uint32_t timeout_us) {
   if (graphics) cp_resume_ring(memory_);
   apply_interrupts();
   // gfx_v8_0_cp_test_all_rings, then the RLC
-  if (!test_ring(timeout_us)) return Result::RingTestFailed;
-  if (compute_ && compute_->attached() && compute_->test_rings(timeout_us) != AmdGfx8Compute::Result::Ok) return Result::ComputeFailed;
+  if (!test_ring(timeout_us)) [[unlikely]] return Result::RingTestFailed;
+  if (compute_ && compute_->attached() && compute_->test_rings(timeout_us) != AmdGfx8Compute::Result::Ok) [[unlikely]] return Result::ComputeFailed;
   gui_idle_interrupt(true);
   rlc_start();
   running_ = true;

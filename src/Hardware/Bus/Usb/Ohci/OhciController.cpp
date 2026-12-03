@@ -305,7 +305,7 @@ LegacyHostController::DeviceState* OhciController::state(uint32_t port) const {
 
 bool OhciController::open_control_pipe(uint32_t port) {
   Device& d = devices_[port];
-  if (!create_pipe(d, d.control, List::Control, 0, 8)) return false;
+  if (!create_pipe(d, d.control, List::Control, 0, 8)) [[unlikely]] return false;
   link_pipe(d.control);
   d.control.active = true;
   return true;
@@ -361,7 +361,7 @@ bool OhciController::start_bulk_endpoint(uint32_t port, uint8_t endpoint_address
   if (find_pipe(d, endpoint_address)) return true;
   for (Pipe& p : d.pipes) {
     if (p.active || p.ed) continue;
-    if (!create_pipe(d, p, List::Bulk, endpoint_address, max_packet)) return false;
+    if (!create_pipe(d, p, List::Bulk, endpoint_address, max_packet)) [[unlikely]] return false;
     link_pipe(p);
     p.active = true;
     return true;
@@ -423,7 +423,7 @@ bool OhciController::start_interrupt_in(uint32_t port, uint8_t endpoint_address,
   if (find_pipe(d, endpoint_address)) return true;
   for (Pipe& p : d.pipes) {
     if (p.active || p.ed) continue;
-    if (!create_pipe(d, p, List::Interrupt, endpoint_address, max_packet)) return false;
+    if (!create_pipe(d, p, List::Interrupt, endpoint_address, max_packet)) [[unlikely]] return false;
     p.buffer = low_allocate<uint8_t>(64, 16);
     if (p.buffer.empty()) {
       free_pipe(p);

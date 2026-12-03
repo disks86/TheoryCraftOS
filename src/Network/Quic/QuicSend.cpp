@@ -117,7 +117,7 @@ bool QuicConnection::build_packet(uint32_t space_index, uint8_t* buffer, uint32_
   w.be32(static_cast<uint32_t>(number));
   const uint32_t header_length = static_cast<uint32_t>(w.position());
   const uint32_t limit = capacity - kTagLength;   // frames must end before this
-  if (!w.ok() || header_length + 8 > limit) return false;
+  if (!w.ok() || header_length + 8 > limit) [[unlikely]] return false;
 
   SentPacket& rec = out->record;
   rec = SentPacket();
@@ -139,7 +139,7 @@ bool QuicConnection::build_packet(uint32_t space_index, uint8_t* buffer, uint32_
     uint64_t reason = close_reason_.size() < 100 ? close_reason_.size() : 100;
     write_varint(w, reason);
     w.bytes(close_reason_.view().first(reason).size() ? ConstByteView(reinterpret_cast<const uint8_t*>(close_reason_.data()), reason) : ConstByteView());
-    if (!w.ok()) return false;
+    if (!w.ok()) [[unlikely]] return false;
     close_sent_ = true;
     out->space = space_index;
     out->start = 0;

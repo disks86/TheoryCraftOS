@@ -142,17 +142,17 @@ IntelNpuDeviceError SystemNeuralProcessingUnit::start_intel_device(const IPciBus
   constexpr uint16_t kPciCommand = 0x04, kPciRevision = 0x08;
   constexpr uint32_t kMemorySpace = 1u << 1;
   constexpr uint8_t kIpBar = 0, kButtressBar = 4;
-  if (!intel_found_ || !mmio || intel_dev_ || !(pci.read32(intel_device_.address, kPciCommand) & kMemorySpace)) return IntelNpuDeviceError::BadState;
+  if (!intel_found_ || !mmio || intel_dev_ || !(pci.read32(intel_device_.address, kPciCommand) & kMemorySpace)) [[unlikely]] return IntelNpuDeviceError::BadState;
   const IntelNpuPlatform platform = intel_npu_platform(intel_device_.device_id);
   const uint64_t ip_base = pci.memory_bar(intel_device_.address, kIpBar);
   const uint64_t btrs_base = pci.memory_bar(intel_device_.address, kButtressBar);
   MmioRegion ip, btrs;
   if (ip_base == 0 || btrs_base == 0 || !mmio->map_registers(ip_base, IntelNpuHw::operational_window(platform.ip), &ip) ||
-      !mmio->map_registers(btrs_base, IntelNpuHw::kButtressWindow, &btrs))
+      !mmio->map_registers(btrs_base, IntelNpuHw::kButtressWindow, &btrs)) [[unlikely]]
     return IntelNpuDeviceError::Registers;
   intel_ip_regs_ = UniquePointer<MmioNpuRegisters>::make(allocator, ip);
   intel_btrs_regs_ = UniquePointer<MmioNpuRegisters>::make(allocator, btrs);
-  if (!intel_ip_regs_ || !intel_btrs_regs_) return IntelNpuDeviceError::Memory;
+  if (!intel_ip_regs_ || !intel_btrs_regs_) [[unlikely]] return IntelNpuDeviceError::Memory;
   IntelNpuDeviceConfig config;
   config.ip = intel_ip_regs_.get();
   config.buttress = intel_btrs_regs_.get();
@@ -162,10 +162,10 @@ IntelNpuDeviceError SystemNeuralProcessingUnit::start_intel_device(const IPciBus
   config.pci_bus = intel_device_.address.bus;
   config.snoop = false;   // flush shared memory: the NPU is not assumed to snoop the CPU caches
   UniquePointer<IntelNpuDevice> device = UniquePointer<IntelNpuDevice>::make(allocator, config);
-  if (!device) return IntelNpuDeviceError::Memory;
+  if (!device) [[unlikely]] return IntelNpuDeviceError::Memory;
   IntelNpuDeviceError error = device->load_firmware(firmware);
   if (error == IntelNpuDeviceError::None) error = device->start(system_time_us);
-  if (error != IntelNpuDeviceError::None) {
+  if (error != IntelNpuDeviceError::None) [[unlikely]] {
     description_.append("; firmware not started: ");
     description_.append(intel_npu_device_error_name(error));
     return error;   // the device (off again) is destroyed here, before the register wrappers it points at
@@ -188,26 +188,26 @@ AmdXdnaError SystemNeuralProcessingUnit::start_amd_device(const IPciBus& pci, IR
   const AmdXdnaIdentity id = amd_identity();
   if (!amd_found_ || !id.valid()) return AmdXdnaError::NoDevice;
   const uint32_t command = pci.read32(amd_device_.address, kPciCommand);
-  if (!mmio || amd_dev_ || !(command & kMemorySpace)) return AmdXdnaError::BadState;
+  if (!mmio || amd_dev_ || !(command & kMemorySpace)) [[unlikely]] return AmdXdnaError::BadState;
   const AmdXdnaLayout& layout = amd_xdna_layout(id.model);
   MmioRegion regions[6];
   map_amd_bars(pci, *mmio, amd_device_.address, layout, regions);
   AmdXdnaBars bars;
   for (uint8_t i = 0; i < 6; ++i) {
     if (layout.bar_window[i] == 0) continue;
-    if (!regions[i].valid()) return AmdXdnaError::Registers;
+    if (!regions[i].valid()) [[unlikely]] return AmdXdnaError::Registers;
     amd_regs_[i] = UniquePointer<MmioNpuRegisters>::make(allocator, regions[i]);
-    if (!amd_regs_[i]) return AmdXdnaError::NoMemory;
+    if (!amd_regs_[i]) [[unlikely]] return AmdXdnaError::NoMemory;
     bars.bar[i] = {amd_regs_[i].get(), regions[i].length()};
   }
   // The PSP reads the firmware from host memory (and the firmware later reaches host buffers): bus mastering on, as pci_set_master() in aie2_hw_start.
   // Writing the command register's low half also writes the status half, whose bits are write-one-to-clear: write zeros there.
   if (!(command & kBusMaster)) pci.write32(amd_device_.address, kPciCommand, (command & 0xFFFF) | kBusMaster);
   UniquePointer<AmdXdnaDevice> device = UniquePointer<AmdXdnaDevice>::make(allocator, layout, bars, clock);
-  if (!device) return AmdXdnaError::NoMemory;
+  if (!device) [[unlikely]] return AmdXdnaError::NoMemory;
   AmdXdnaError error = device->load_firmware(allocator, firmware, cert_firmware);
   if (error == AmdXdnaError::None) error = device->start();
-  if (error != AmdXdnaError::None) {
+  if (error != AmdXdnaError::None) [[unlikely]] {
     description_.append("; firmware not started: ");
     description_.append(amd_xdna_stage_name(device->failed_stage()));
     description_.append(", ");

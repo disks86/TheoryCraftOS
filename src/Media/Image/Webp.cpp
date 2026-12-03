@@ -101,7 +101,7 @@ bool build_code(const uint8_t* lengths, uint32_t alphabet, Code* c, uint16_t* st
   for (uint32_t len = 1; len <= kMaxCodeLength; ++len) {
     left <<= 1;
     left -= c->count[len];
-    if (left < 0) return false;
+    if (left < 0) [[unlikely]] return false;
   }
   if (left != 0) return false;
   uint16_t offsets[kMaxCodeLength + 2];
@@ -214,7 +214,7 @@ bool Decoder::read_code(uint32_t alphabet, Code* code, uint16_t* storage) {
     if (r_.read(1)) {
       const uint32_t length_bits = 2 + 2 * r_.read(3);
       max_symbol = 2 + r_.read(length_bits);
-      if (max_symbol > alphabet) return false;
+      if (max_symbol > alphabet) [[unlikely]] return false;
     }
     uint32_t symbol = 0, previous = 8;
     while (symbol < alphabet && max_symbol-- > 0) {
@@ -253,7 +253,7 @@ bool Decoder::decode_stream(uint32_t xsize, uint32_t ysize, bool main, ArrayView
     uint32_t top = 0;
     for (uint32_t v : meta) { const uint32_t g = (v >> 8) & 0xFFFF; if (g > top) top = g; }
     groups = top + 1;
-    if (!ok || groups > kMaxGroups) { release_view(allocator_, meta); return false; }
+    if (!ok || groups > kMaxGroups) [[unlikely]] { release_view(allocator_, meta); return false; }
   }
   const uint32_t cache_size = cache_bits ? 1u << cache_bits : 0;
   const uint32_t alphabets[kCodesPerGroup] = {256 + 24 + cache_size, 256, 256, 256, 40};
@@ -378,7 +378,7 @@ bool Decoder::inverse_transforms(ArrayView<uint32_t>* pixels, uint32_t height, u
       case ColorIndexing: {
         const uint32_t colors = static_cast<uint32_t>(t.data.size());
         ArrayView<uint32_t> wide = allocate_view<uint32_t>(allocator_, uint64_t{w} * height);
-        if (wide.empty()) return false;
+        if (wide.empty()) [[unlikely]] return false;
         const uint32_t packed_w = *width;
         const uint32_t per_byte = 1u << t.bits, bits_each = 8 >> t.bits, mask = (1u << bits_each) - 1;
         for (uint32_t y = 0; y < height; ++y)
@@ -416,14 +416,14 @@ bool Decoder::decode_body(uint32_t width, uint32_t height, ArrayView<uint32_t>* 
       t.data = allocate_view<uint32_t>(allocator_, uint64_t{bw} * bh);
       if (t.data.empty()) return false;
       ++transform_count_;
-      if (!decode_stream(bw, bh, false, t.data)) return false;
+      if (!decode_stream(bw, bh, false, t.data)) [[unlikely]] return false;
     } else if (t.type == ColorIndexing) {
       const uint32_t colors = r_.read(8) + 1;
       t.bits = colors <= 2 ? 3 : colors <= 4 ? 2 : colors <= 16 ? 1 : 0;
       t.data = allocate_view<uint32_t>(allocator_, colors);
       if (t.data.empty()) return false;
       ++transform_count_;
-      if (!decode_stream(colors, 1, false, t.data)) return false;
+      if (!decode_stream(colors, 1, false, t.data)) [[unlikely]] return false;
       for (uint32_t i = 1; i < colors; ++i) t.data[i] = add_pixels(t.data[i], t.data[i - 1]);
       xsize = div_round_up(xsize, t.bits);
     } else {
@@ -432,11 +432,11 @@ bool Decoder::decode_body(uint32_t width, uint32_t height, ArrayView<uint32_t>* 
   }
   if (r_.failed) return false;
   ArrayView<uint32_t> pixels = allocate_view<uint32_t>(allocator_, uint64_t{xsize} * height);
-  if (pixels.empty()) return false;
+  if (pixels.empty()) [[unlikely]] return false;
   bool ok = decode_stream(xsize, height, true, pixels);
   uint32_t w = xsize;
   ok = ok && inverse_transforms(&pixels, height, &w) && w == width;
-  if (!ok) {
+  if (!ok) [[unlikely]] {
     release_view(allocator_, pixels);
     return false;
   }
@@ -450,7 +450,7 @@ bool Decoder::decode(Image* out) {
   r_.read(1);  // alpha_is_used: only a hint; the pixels carry the alpha
   if (r_.read(3) != 0 || r_.failed || uint64_t{width} * height > Image::kMaxPixels) return false;
   ArrayView<uint32_t> pixels;
-  if (!decode_body(width, height, &pixels)) return false;
+  if (!decode_body(width, height, &pixels)) [[unlikely]] return false;
   bool ok = out->create(width, height, 1);
   bool alpha = false;
   if (ok) {
@@ -471,18 +471,18 @@ bool tag_is(ConstByteView d, uint64_t at, const char* tag) { return d[at] == sta
 
 namespace webp_internal {
 bool decode_alpha_plane(allocators::IAllocator& allocator, ConstByteView alph, uint32_t width, uint32_t height, uint8_t* alpha) {
-  if (alph.size() < 2) return false;
+  if (alph.size() < 2) [[unlikely]] return false;
   const uint32_t method = alph[0] & 3, filter = (alph[0] >> 2) & 3;
   const ConstByteView data = alph.subview(1, alph.size() - 1);
   const uint64_t count = uint64_t{width} * height;
   if (method == 0) {  // stored
-    if (data.size() < count) return false;
+    if (data.size() < count) [[unlikely]] return false;
     for (uint64_t i = 0; i < count; ++i) alpha[i] = data[i];
   } else if (method == 1) {  // a headerless lossless picture whose green channel is the alpha
     BitReader reader{data};
     Decoder decoder(allocator, reader);
     ArrayView<uint32_t> pixels;
-    if (!decoder.decode_body(width, height, &pixels)) return false;
+    if (!decoder.decode_body(width, height, &pixels)) [[unlikely]] return false;
     for (uint64_t i = 0; i < count; ++i) alpha[i] = static_cast<uint8_t>(pixels[i] >> 8);
     release_view(allocator, pixels);
   } else {
@@ -565,7 +565,7 @@ bool decode_animation(ConstByteView data, uint64_t canvas_w, uint64_t canvas_h, 
   if (frames == 0 || canvas_w == 0 || canvas_h == 0 || canvas_w * canvas_h * frames > Image::kMaxPixels || !out->create(static_cast<uint32_t>(canvas_w), static_cast<uint32_t>(canvas_h), frames)) return false;
   const uint32_t cw = static_cast<uint32_t>(canvas_w), ch = static_cast<uint32_t>(canvas_h);
   ArrayView<uint32_t> disposed = allocate_view<uint32_t>(allocator, uint64_t{cw} * ch);
-  if (disposed.empty()) {
+  if (disposed.empty()) [[unlikely]] {
     out->clear();
     return false;
   }
@@ -675,7 +675,7 @@ bool decode_webp(ConstByteView data, Image* out) {
     at = body + size + (size & 1);
   }
   if (animated) {
-    if (!decode_animation(data, canvas_w, canvas_h, loops, out)) {
+    if (!decode_animation(data, canvas_w, canvas_h, loops, out)) [[unlikely]] {
       out->clear();
       return false;
     }
@@ -888,7 +888,7 @@ bool encode_webp(const Image& image, ByteBuffer* out) {
   const uint32_t width = image.width(), height = image.height();
   const uint64_t count = uint64_t{width} * height;
   ArrayView<uint32_t> px = allocate_view<uint32_t>(allocator, count);
-  if (px.empty()) return false;
+  if (px.empty()) [[unlikely]] return false;
   bool has_alpha = false;
   for (uint64_t i = 0; i < count; ++i) {
     const uint32_t p = image.frame(0)[i], g = (p >> 8) & 255;
@@ -900,7 +900,7 @@ bool encode_webp(const Image& image, ByteBuffer* out) {
   constexpr uint32_t kHashBits = 16;
   int64_t* last = static_cast<int64_t*>(allocator.allocate(sizeof(int64_t) << kHashBits));
   Token* tokens = static_cast<Token*>(allocator.allocate(sizeof(Token) * count));
-  if (!last || !tokens) { allocator.deallocate(last); allocator.deallocate(tokens); release_view(allocator, px); return false; }
+  if (!last || !tokens) [[unlikely]] { allocator.deallocate(last); allocator.deallocate(tokens); release_view(allocator, px); return false; }
   for (uint32_t i = 0; i < (1u << kHashBits); ++i) last[i] = -1;
   uint64_t token_count = 0;
   auto match_length = [&](uint64_t pos, uint64_t dist) {

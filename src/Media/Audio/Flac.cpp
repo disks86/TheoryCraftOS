@@ -217,7 +217,7 @@ bool parse_frame_header(ConstByteView data, const StreamInfo& info, uint32_t max
   h->variable = r.read(1) != 0;
   const uint32_t block_code = r.read(4), rate_code = r.read(4), channel_code = r.read(4), size_code = r.read(3);
   r.read(1);
-  if (!read_utf8_number(r, &h->number)) return false;
+  if (!read_utf8_number(r, &h->number)) [[unlikely]] return false;
   uint32_t block = 0;
   if (block_code == 1) block = 192;
   else if (block_code >= 2 && block_code <= 5) block = 576u << (block_code - 2);
@@ -243,7 +243,7 @@ bool parse_frame_header(ConstByteView data, const StreamInfo& info, uint32_t max
 // Decodes the frame that starts at data[0] into `pcm` (appended as 16-bit samples, two channels at most). `store` holds
 // max_block * info.channels values. *bytes is the length of the frame.
 bool decode_frame(ConstByteView data, const StreamInfo& info, int64_t* store, uint32_t max_block, ByteBuffer* pcm, FrameHeader* h, uint64_t* bytes) {
-  if (!parse_frame_header(data, info, max_block, h)) return false;
+  if (!parse_frame_header(data, info, max_block, h)) [[unlikely]] return false;
   const uint32_t block = h->block, channel_code = h->channel_code, bits = h->bits;
   const uint32_t out_channels = info.channels > 1 ? 2 : 1;
   const uint32_t channels = channel_code < 8 ? channel_code + 1 : 2;
@@ -293,11 +293,11 @@ bool decode_flac(ConstByteView data, AudioData* out) {
   uint64_t at = 4;
   bool have_info = false, last = false;
   while (!last) {
-    if (at + 4 > data.size()) return false;
+    if (at + 4 > data.size()) [[unlikely]] return false;
     last = data[at] & 0x80;
     const uint32_t type = data[at] & 0x7F, length = (uint32_t{data[at + 1]} << 16) | (uint32_t{data[at + 2]} << 8) | data[at + 3];
     at += 4;
-    if (at + length > data.size()) return false;
+    if (at + length > data.size()) [[unlikely]] return false;
     if (type == 0) {
       if (length < 34) return false;
       BitReader r{data.subview(at, length)};
@@ -320,7 +320,7 @@ bool decode_flac(ConstByteView data, AudioData* out) {
   const uint32_t out_channels = info.channels > 1 ? 2 : 1;
   const uint32_t max_block = 65536;
   ArrayView<int64_t> store = allocate_view<int64_t>(allocator, uint64_t{max_block} * info.channels);
-  if (store.empty()) return false;
+  if (store.empty()) [[unlikely]] return false;
   bool ok = true;
   uint64_t frames_done = 0;
   while (ok && at + 6 < data.size()) {
@@ -336,7 +336,7 @@ bool decode_flac(ConstByteView data, AudioData* out) {
   format.sample_rate = info.rate;
   format.channels = static_cast<uint8_t>(out_channels);
   format.type = audio::SampleType::S16;
-  if (!out->create(format, frames_done)) return false;
+  if (!out->create(format, frames_done)) [[unlikely]] return false;
   __builtin_memcpy(out->samples().data(), pcm.view().data(), frames_done * out_channels * 2);
   return true;
 }
@@ -508,7 +508,7 @@ bool encode_flac(const AudioData& audio, ByteBuffer* out) {
   const uint64_t frames = audio.frame_count();
   constexpr uint32_t kBlock = 4096;
   ArrayView<int64_t> work = allocate_view<int64_t>(allocator, uint64_t{kBlock} * 5);
-  if (work.empty()) return false;
+  if (work.empty()) [[unlikely]] return false;
   int64_t* ch[4] = {work.data(), work.data() + kBlock, work.data() + 2 * kBlock, work.data() + 3 * kBlock};  // left, right, mid, side
   int64_t* scratch = work.data() + 4 * kBlock;
   ByteBuffer body(allocator);
@@ -626,15 +626,15 @@ class FlacStream final : public StreamingPcmSource {
     bool have_info = false, last = false;
     while (!last) {
       uint8_t h[4];
-      if (!read_exact(source_, at, ByteView(h))) return false;
+      if (!read_exact(source_, at, ByteView(h))) [[unlikely]] return false;
       last = h[0] & 0x80;
       const uint32_t type = h[0] & 0x7F, length = (uint32_t{h[1]} << 16) | (uint32_t{h[2]} << 8) | h[3];
       at += 4;
-      if (at + length > source_.size()) return false;
+      if (at + length > source_.size()) [[unlikely]] return false;
       if (type == 0) {
         if (length < 34) return false;
         uint8_t body[34];
-        if (!read_exact(source_, at, ByteView(body))) return false;
+        if (!read_exact(source_, at, ByteView(body))) [[unlikely]] return false;
         BitReader r{ConstByteView(body, 34), 0};
         info_.min_block = r.read(16);
         info_.max_block = r.read(16);
@@ -646,7 +646,7 @@ class FlacStream final : public StreamingPcmSource {
         info_.total = (uint64_t{r.read(4)} << 32) | r.read(32);
         have_info = true;
       } else if (type == 3 && length <= (1u << 20) && length % 18 == 0) {   // SEEKTABLE: 18 bytes a point
-        if (seek_table_.put_zeros(length) && !read_exact(source_, at, ByteView(seek_table_.writable_view().data(), length))) return false;
+        if (seek_table_.put_zeros(length) && !read_exact(source_, at, ByteView(seek_table_.writable_view().data(), length))) [[unlikely]] return false;
       }
       at += length;
     }
@@ -668,7 +668,7 @@ class FlacStream final : public StreamingPcmSource {
  protected:
   bool refill(uint64_t frame) override {
     if (frame < next_sample_ || frame - next_sample_ > (uint64_t{1} << 20)) {
-      if (!seek(frame)) return false;
+      if (!seek(frame)) [[unlikely]] return false;
     }
     uint64_t window_start = 0;
     bool have = false;
@@ -716,10 +716,10 @@ class FlacStream final : public StreamingPcmSource {
   // Decodes the frame at cur_ and appends it to pcm_.
   bool decode_frame_here(uint32_t* block) {
     const ConstByteView v = bytes_from(cur_);
-    if (v.size() < 6) return false;
+    if (v.size() < 6) [[unlikely]] return false;
     FrameHeader h;
     uint64_t bytes = 0;
-    if (!decode_frame(v, info_, store_.data(), max_block_, &pcm_, &h, &bytes)) return false;
+    if (!decode_frame(v, info_, store_.data(), max_block_, &pcm_, &h, &bytes)) [[unlikely]] return false;
     cur_ += bytes;
     next_sample_ += h.block;
     *block = h.block;
@@ -820,7 +820,7 @@ class FlacStream final : public StreamingPcmSource {
 
 UniquePointer<audio::IPcmSource> open_flac_stream(IByteSource& source, allocators::IAllocator& allocator) {
   UniquePointer<FlacStream> stream = UniquePointer<FlacStream>::make(allocator, source, allocator);
-  if (!stream || !stream->init()) return UniquePointer<audio::IPcmSource>();
+  if (!stream || !stream->init()) [[unlikely]] return UniquePointer<audio::IPcmSource>();
   return UniquePointer<audio::IPcmSource>(util::move(stream));
 }
 

@@ -269,7 +269,7 @@ void hkdf_extract(HashKind kind, ConstByteView salt, ConstByteView ikm, uint8_t*
 
 bool hkdf_expand(HashKind kind, ConstByteView prk, ConstByteView info, ByteView out) {
   const uint32_t size = hash_size(kind);
-  if (out.size() > 255ull * size) return false;
+  if (out.size() > 255ull * size) [[unlikely]] return false;
   uint8_t block[kMaxHashSize];
   uint32_t have = 0;
   uint8_t counter = 1;
@@ -278,7 +278,7 @@ bool hkdf_expand(HashKind kind, ConstByteView prk, ConstByteView info, ByteView 
     uint8_t message[kMaxHashSize + 256 + 1];
     uint32_t n = 0;
     for (uint32_t i = 0; i < have; ++i) message[n++] = block[i];
-    if (info.size() > 256) return false;
+    if (info.size() > 256) [[unlikely]] return false;
     for (uint64_t i = 0; i < info.size(); ++i) message[n++] = info[i];
     message[n++] = counter;
     hmac(kind, prk, ConstByteView(message, n), block);
@@ -587,7 +587,7 @@ bool kdf_hmac_sha256(ConstByteView key, ConstByteView label, ConstByteView conte
   if (out.size() == 0 || out.size() > 32) return false;
   // K(1) = HMAC(key, [1]_32 || label || 0x00 || context || [L]_32), L the output length in bits.
   uint8_t message[256];
-  if (label.size() + context.size() + 9 > sizeof message) return false;
+  if (label.size() + context.size() + 9 > sizeof message) [[unlikely]] return false;
   uint32_t n = 0;
   message[n++] = 0; message[n++] = 0; message[n++] = 0; message[n++] = 1;
   for (uint8_t b : label) message[n++] = b;

@@ -189,11 +189,11 @@ DxvaResult HevcDxvaDecoder::make_parameter_sets(const dxva::PicParamsHevc& pp, c
   const uint32_t props = pp.dwCodingSettingPicturePropertyFlags;
   auto flag = [](uint32_t word, int bit) { return ((word >> bit) & 1) != 0; };
   const int chroma_format = static_cast<int>(field(format, fmt::kChromaFormatIdc, 2));
-  if (flag(format, fmt::kSeparateColourPlane)) {
+  if (flag(format, fmt::kSeparateColourPlane)) [[unlikely]] {
     *why = "HEVC: separate colour planes (no HEVC profile has them)";
     return DxvaResult::Unsupported;
   }
-  if (!((info_.chroma_formats >> chroma_format) & 1) || !((surface_chroma(config_.surface) >> chroma_format) & 1)) {
+  if (!((info_.chroma_formats >> chroma_format) & 1) || !((surface_chroma(config_.surface) >> chroma_format) & 1)) [[unlikely]] {
     *why = info_.range_extension ? "HEVC: the picture's chroma format is not the one of the profile and its surface format"
                                  : "HEVC: the Main and Main 10 profiles decode 4:2:0 only (the range extension profiles take the other chroma formats)";
     return DxvaResult::Unsupported;
@@ -202,7 +202,7 @@ DxvaResult HevcDxvaDecoder::make_parameter_sets(const dxva::PicParamsHevc& pp, c
   // (a monochrome picture's chroma bit depth names nothing: its chroma is neutral, of the luma's depth)
   const int depth_chroma = chroma_format == 0 ? depth_luma : 8 + static_cast<int>(field(format, fmt::kBitDepthChromaMinus8, 3));
   const int max_depth = info_.max_depth < surface_depth(config_.surface) ? info_.max_depth : surface_depth(config_.surface);
-  if (depth_luma > max_depth || depth_chroma > max_depth) {
+  if (depth_luma > max_depth || depth_chroma > max_depth) [[unlikely]] {
     *why = config_.profile == DxvaProfile::HevcVldMain    ? "HEVC: the Main profile decodes 8-bit samples only"
            : config_.profile == DxvaProfile::HevcVldMain10 ? "HEVC: the Main 10 profile decodes up to 10-bit samples"
                                                             : "HEVC: the picture's samples are deeper than the profile or its surface format takes";
@@ -214,7 +214,7 @@ DxvaResult HevcDxvaDecoder::make_parameter_sets(const dxva::PicParamsHevc& pp, c
   s.max_sub_layers = 1;
   s.chroma_format_idc = chroma_format;
   s.log2_max_poc_lsb = 4 + static_cast<int>(field(format, fmt::kLog2MaxPocLsbMinus4, 4));
-  if (s.log2_max_poc_lsb > 16) return DxvaResult::Invalid;
+  if (s.log2_max_poc_lsb > 16) [[unlikely]] return DxvaResult::Invalid;
   s.log2_min_cb = pp.log2_min_luma_coding_block_size_minus3 + 3;
   s.log2_ctb = s.log2_min_cb + pp.log2_diff_max_min_luma_coding_block_size;
   s.log2_min_tb = pp.log2_min_transform_block_size_minus2 + 2;
@@ -222,11 +222,11 @@ DxvaResult HevcDxvaDecoder::make_parameter_sets(const dxva::PicParamsHevc& pp, c
   s.max_th_depth_inter = pp.max_transform_hierarchy_depth_inter;
   s.max_th_depth_intra = pp.max_transform_hierarchy_depth_intra;
   // (the limits of 7.4.3.2.1, as the core's SPS parser checks them)
-  if (s.log2_ctb < 4 || s.log2_ctb > 6 || s.log2_min_cb > s.log2_ctb || s.log2_min_tb >= s.log2_min_cb || s.log2_max_tb > 5 || s.log2_max_tb > s.log2_ctb) return DxvaResult::Invalid;
-  if (s.max_th_depth_inter > s.log2_ctb - s.log2_min_tb || s.max_th_depth_intra > s.log2_ctb - s.log2_min_tb) return DxvaResult::Invalid;
+  if (s.log2_ctb < 4 || s.log2_ctb > 6 || s.log2_min_cb > s.log2_ctb || s.log2_min_tb >= s.log2_min_cb || s.log2_max_tb > 5 || s.log2_max_tb > s.log2_ctb) [[unlikely]] return DxvaResult::Invalid;
+  if (s.max_th_depth_inter > s.log2_ctb - s.log2_min_tb || s.max_th_depth_intra > s.log2_ctb - s.log2_min_tb) [[unlikely]] return DxvaResult::Invalid;
   const uint32_t width = static_cast<uint32_t>(pp.PicWidthInMinCbsY) << s.log2_min_cb, height = static_cast<uint32_t>(pp.PicHeightInMinCbsY) << s.log2_min_cb;
-  if (width == 0 || height == 0 || width > 8192 || height > 8192) return DxvaResult::Invalid;
-  if (width > config_.width || height > config_.height) {
+  if (width == 0 || height == 0 || width > 8192 || height > 8192) [[unlikely]] return DxvaResult::Invalid;
+  if (width > config_.width || height > config_.height) [[unlikely]] {
     *why = "HEVC: the picture is larger than the decoder's surfaces";
     return DxvaResult::Invalid;
   }
@@ -244,10 +244,10 @@ DxvaResult HevcDxvaDecoder::make_parameter_sets(const dxva::PicParamsHevc& pp, c
     s.log2_min_pcm = static_cast<int>(field(tools, tool::kLog2MinPcmMinus3, 2)) + 3;
     s.log2_max_pcm = s.log2_min_pcm + static_cast<int>(field(tools, tool::kLog2DiffMaxMinPcm, 2));
     s.pcm_loop_filter_disabled = flag(tools, tool::kPcmLoopFilterDisabled);
-    if (s.pcm_bit_depth_luma > depth_luma || s.pcm_bit_depth_chroma > depth_chroma || s.log2_max_pcm > 5 || s.log2_min_pcm < s.log2_min_cb) return DxvaResult::Invalid;
+    if (s.pcm_bit_depth_luma > depth_luma || s.pcm_bit_depth_chroma > depth_chroma || s.log2_max_pcm > 5 || s.log2_min_pcm < s.log2_min_cb) [[unlikely]] return DxvaResult::Invalid;
   }
   // The sets themselves come with each picture; the slice headers only need how many there are to read their index.
-  if (pp.num_short_term_ref_pic_sets > 64 || pp.num_long_term_ref_pics_sps > 32) return DxvaResult::Invalid;
+  if (pp.num_short_term_ref_pic_sets > 64 || pp.num_long_term_ref_pics_sps > 32) [[unlikely]] return DxvaResult::Invalid;
   s.num_st_rps = pp.num_short_term_ref_pic_sets;
   s.long_term_ref_pics_present = flag(tools, tool::kLongTermRefPicsPresent);
   s.num_lt_sps = s.long_term_ref_pics_present ? pp.num_long_term_ref_pics_sps : 0;
@@ -257,7 +257,7 @@ DxvaResult HevcDxvaDecoder::make_parameter_sets(const dxva::PicParamsHevc& pp, c
   if (s.scaling_list_enabled) {
     dxva::QmatrixHevc q;
     ByteReader in(qm);
-    if (!in.read_into(bytes_of(q))) {
+    if (!in.read_into(bytes_of(q))) [[unlikely]] {
       *why = "HEVC: scaling lists are enabled but no (or a short) inverse quantization matrix buffer came";
       return DxvaResult::Invalid;
     }
@@ -265,7 +265,7 @@ DxvaResult HevcDxvaDecoder::make_parameter_sets(const dxva::PicParamsHevc& pp, c
     for (int m = 0; m < 6; ++m)
       for (int size = 0; size < 4; ++size)
         for (int i = 0; i < (size == 0 ? 16 : 64); ++i)
-          if (s.scaling.list[size][m][i] == 0 && (size < 3 || m == 0 || m == 3)) return DxvaResult::Invalid;   // (7.4.5: ScalingFactor is never 0)
+          if (s.scaling.list[size][m][i] == 0 && (size < 3 || m == 0 || m == 3)) [[unlikely]] return DxvaResult::Invalid;   // (7.4.5: ScalingFactor is never 0)
   }
   if (rext) {
     // the SPS range extension (7.3.2.2.2)
@@ -283,7 +283,7 @@ DxvaResult HevcDxvaDecoder::make_parameter_sets(const dxva::PicParamsHevc& pp, c
   s.ctb_size = 1 << s.log2_ctb;
   s.pic_w_ctb = (s.width + s.ctb_size - 1) >> s.log2_ctb;
   s.pic_h_ctb = (s.height + s.ctb_size - 1) >> s.log2_ctb;
-  if (static_cast<int64_t>(s.pic_w_ctb) * s.pic_h_ctb > h265::kMaxCtbs) return DxvaResult::Invalid;
+  if (static_cast<int64_t>(s.pic_w_ctb) * s.pic_h_ctb > h265::kMaxCtbs) [[unlikely]] return DxvaResult::Invalid;
   s.valid = true;
 
   h265::Pps p;
@@ -294,17 +294,17 @@ DxvaResult HevcDxvaDecoder::make_parameter_sets(const dxva::PicParamsHevc& pp, c
   p.num_extra_slice_header_bits = static_cast<int>(field(tools, tool::kNumExtraSliceHeaderBits, 3));
   p.sign_data_hiding = flag(tools, tool::kSignDataHiding);
   p.cabac_init_present = flag(tools, tool::kCabacInitPresent);
-  if (pp.num_ref_idx_l0_default_active_minus1 > 14 || pp.num_ref_idx_l1_default_active_minus1 > 14) return DxvaResult::Invalid;
+  if (pp.num_ref_idx_l0_default_active_minus1 > 14 || pp.num_ref_idx_l1_default_active_minus1 > 14) [[unlikely]] return DxvaResult::Invalid;
   p.num_ref_idx_default[0] = pp.num_ref_idx_l0_default_active_minus1 + 1;
   p.num_ref_idx_default[1] = pp.num_ref_idx_l1_default_active_minus1 + 1;
-  if (pp.init_qp_minus26 < -(26 + 6 * (depth_luma - 8)) || pp.init_qp_minus26 > 25) return DxvaResult::Invalid;   // (-(26 + QpBdOffsetY) .. 25)
+  if (pp.init_qp_minus26 < -(26 + 6 * (depth_luma - 8)) || pp.init_qp_minus26 > 25) [[unlikely]] return DxvaResult::Invalid;   // (-(26 + QpBdOffsetY) .. 25)
   p.init_qp = 26 + pp.init_qp_minus26;
   p.constrained_intra_pred = flag(props, pic::kConstrainedIntraPred);
   p.transform_skip = flag(props, pic::kTransformSkip);
   p.cu_qp_delta_enabled = flag(props, pic::kCuQpDelta);
   p.diff_cu_qp_delta_depth = p.cu_qp_delta_enabled ? pp.diff_cu_qp_delta_depth : 0;
-  if (p.diff_cu_qp_delta_depth > s.log2_ctb - s.log2_min_cb) return DxvaResult::Invalid;
-  if (pp.pps_cb_qp_offset < -12 || pp.pps_cb_qp_offset > 12 || pp.pps_cr_qp_offset < -12 || pp.pps_cr_qp_offset > 12) return DxvaResult::Invalid;
+  if (p.diff_cu_qp_delta_depth > s.log2_ctb - s.log2_min_cb) [[unlikely]] return DxvaResult::Invalid;
+  if (pp.pps_cb_qp_offset < -12 || pp.pps_cb_qp_offset > 12 || pp.pps_cr_qp_offset < -12 || pp.pps_cr_qp_offset > 12) [[unlikely]] return DxvaResult::Invalid;
   p.cb_qp_offset = pp.pps_cb_qp_offset;
   p.cr_qp_offset = pp.pps_cr_qp_offset;
   p.slice_chroma_qp_offsets_present = flag(props, pic::kSliceChromaQpOffsetsPresent);
@@ -316,7 +316,7 @@ DxvaResult HevcDxvaDecoder::make_parameter_sets(const dxva::PicParamsHevc& pp, c
   if (p.tiles_enabled) {
     p.num_tile_cols = pp.num_tile_columns_minus1 + 1;
     p.num_tile_rows = pp.num_tile_rows_minus1 + 1;
-    if (p.num_tile_cols > 20 || p.num_tile_rows > 22 || p.num_tile_cols > s.pic_w_ctb || p.num_tile_rows > s.pic_h_ctb) return DxvaResult::Invalid;
+    if (p.num_tile_cols > 20 || p.num_tile_rows > 22 || p.num_tile_cols > s.pic_w_ctb || p.num_tile_rows > s.pic_h_ctb) [[unlikely]] return DxvaResult::Invalid;
     p.uniform_spacing = flag(props, pic::kUniformSpacing);
     if (!p.uniform_spacing) {
       // Every column and row but the last as given; the last takes what is left, so the others must leave at least one.
@@ -325,52 +325,52 @@ DxvaResult HevcDxvaDecoder::make_parameter_sets(const dxva::PicParamsHevc& pp, c
         p.col_width_minus1[i] = pp.column_width_minus1[i];
         used += p.col_width_minus1[i] + 1;
       }
-      if (used >= s.pic_w_ctb) return DxvaResult::Invalid;
+      if (used >= s.pic_w_ctb) [[unlikely]] return DxvaResult::Invalid;
       used = 0;
       for (int i = 0; i < p.num_tile_rows - 1; ++i) {
         p.row_height_minus1[i] = pp.row_height_minus1[i];
         used += p.row_height_minus1[i] + 1;
       }
-      if (used >= s.pic_h_ctb) return DxvaResult::Invalid;
+      if (used >= s.pic_h_ctb) [[unlikely]] return DxvaResult::Invalid;
     }
     p.loop_filter_across_tiles = flag(props, pic::kLoopFilterAcrossTiles);
-  } else if (pp.num_tile_columns_minus1 != 0 || pp.num_tile_rows_minus1 != 0) {
+  } else if (pp.num_tile_columns_minus1 != 0 || pp.num_tile_rows_minus1 != 0) [[unlikely]] {
     return DxvaResult::Invalid;
   }
   p.loop_filter_across_slices = flag(props, pic::kLoopFilterAcrossSlices);
   p.deblocking_override_enabled = flag(props, pic::kDeblockingOverride);
   p.deblocking_disabled = flag(props, pic::kDeblockingDisabled);
   p.deblocking_control_present = p.deblocking_override_enabled || p.deblocking_disabled || pp.pps_beta_offset_div2 != 0 || pp.pps_tc_offset_div2 != 0;
-  if (pp.pps_beta_offset_div2 < -6 || pp.pps_beta_offset_div2 > 6 || pp.pps_tc_offset_div2 < -6 || pp.pps_tc_offset_div2 > 6) return DxvaResult::Invalid;
+  if (pp.pps_beta_offset_div2 < -6 || pp.pps_beta_offset_div2 > 6 || pp.pps_tc_offset_div2 < -6 || pp.pps_tc_offset_div2 > 6) [[unlikely]] return DxvaResult::Invalid;
   p.beta_offset_div2 = p.deblocking_disabled ? 0 : pp.pps_beta_offset_div2;
   p.tc_offset_div2 = p.deblocking_disabled ? 0 : pp.pps_tc_offset_div2;
   p.scaling.set_default();
   p.scaling_list_present = false;   // (the matrix buffer holds the lists in force: the SPS's above carries them)
   p.lists_modification_present = flag(props, pic::kListsModificationPresent);
   p.log2_parallel_merge_level = pp.log2_parallel_merge_level_minus2 + 2;
-  if (p.log2_parallel_merge_level > s.log2_ctb) return DxvaResult::Invalid;
+  if (p.log2_parallel_merge_level > s.log2_ctb) [[unlikely]] return DxvaResult::Invalid;
   p.slice_header_extension_present = flag(props, pic::kSliceHeaderExtensionPresent);
   if (rext) {
     // the PPS range extension (7.3.2.3.2)
     const uint32_t flags = rext->dwRangeExtensionFlags;
-    if (rext->log2_max_transform_skip_block_size_minus2 > 3) return DxvaResult::Invalid;
+    if (rext->log2_max_transform_skip_block_size_minus2 > 3) [[unlikely]] return DxvaResult::Invalid;
     p.log2_max_transform_skip = p.transform_skip ? rext->log2_max_transform_skip_block_size_minus2 + 2 : 2;
     p.cross_component_prediction = flag(flags, rx::kCrossComponentPrediction);
     p.chroma_qp_offset_list = flag(flags, rx::kChromaQpOffsetList);
     if (p.chroma_qp_offset_list) {
-      if (rext->chroma_qp_offset_list_len_minus1 > 5) return DxvaResult::Invalid;
+      if (rext->chroma_qp_offset_list_len_minus1 > 5) [[unlikely]] return DxvaResult::Invalid;
       p.diff_cu_chroma_qp_offset_depth = rext->diff_cu_chroma_qp_offset_depth;
       p.chroma_qp_offset_list_len = rext->chroma_qp_offset_list_len_minus1 + 1;
       for (int i = 0; i < p.chroma_qp_offset_list_len; ++i) {
         p.cb_qp_offset_list[i] = rext->cb_qp_offset_list[i];
         p.cr_qp_offset_list[i] = rext->cr_qp_offset_list[i];
-        if (p.cb_qp_offset_list[i] < -12 || p.cb_qp_offset_list[i] > 12 || p.cr_qp_offset_list[i] < -12 || p.cr_qp_offset_list[i] > 12) return DxvaResult::Invalid;
+        if (p.cb_qp_offset_list[i] < -12 || p.cb_qp_offset_list[i] > 12 || p.cr_qp_offset_list[i] < -12 || p.cr_qp_offset_list[i] > 12) [[unlikely]] return DxvaResult::Invalid;
       }
     }
     p.log2_sao_offset_scale_luma = rext->log2_sao_offset_scale_luma;
     p.log2_sao_offset_scale_chroma = rext->log2_sao_offset_scale_chroma;
     // (cross-component prediction only with 4:4:4, the chroma QP offset depth within the coding tree, the SAO offset scales within Max(0, BitDepth - 10))
-    if (!h265::Core::rext_ok(s, p)) return DxvaResult::Invalid;
+    if (!h265::Core::rext_ok(s, p)) [[unlikely]] return DxvaResult::Invalid;
   }
   p.valid = true;
   *sps_out = s;
@@ -456,7 +456,7 @@ bool HevcDxvaDecoder::output(const Picture& p, DxvaDecodedPicture* out) {
   f.limited_range = !p.full_range;
   if (dxva_surface_packed(surface)) {
     const uint64_t row_bytes = dxva_packed_row_bytes(surface, static_cast<uint32_t>(w));
-    if (!out_.put_zeros(row_bytes * h)) return false;
+    if (!out_.put_zeros(row_bytes * h)) [[unlikely]] return false;
     ByteWriter dst(out_.writable_view());
     for (uint64_t row = 0; row < h; ++row) {
       switch (surface) {
@@ -496,7 +496,7 @@ bool HevcDxvaDecoder::output(const Picture& p, DxvaDecodedPicture* out) {
         }
       }
     }
-    if (!dst.ok()) return false;
+    if (!dst.ok()) [[unlikely]] return false;
     f.format = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), PixelFormat::Bgra8888};
     f.plane[0] = out_.view().data();
     f.stride[0] = static_cast<uint32_t>(row_bytes);
@@ -508,7 +508,7 @@ bool HevcDxvaDecoder::output(const Picture& p, DxvaDecodedPicture* out) {
   const uint64_t cw = w / 2, ch = h / 2;
   const bool deep = surface != DxvaSurfaceFormat::Nv12;
   const uint64_t out_bytes = deep ? 2 : 1;
-  if (!out_.put_zeros((w * h + cw * ch * 2) * out_bytes)) return false;
+  if (!out_.put_zeros((w * h + cw * ch * 2) * out_bytes)) [[unlikely]] return false;
   ByteWriter dst(out_.writable_view());
   auto put = [&](uint32_t value, int depth) {
     if (deep) dst.le16(static_cast<uint16_t>(top(value, depth, 16)));
@@ -521,7 +521,7 @@ bool HevcDxvaDecoder::output(const Picture& p, DxvaDecodedPicture* out) {
       put(sample(1, x, row), depth_chroma);
       put(sample(2, x, row), depth_chroma);
     }
-  if (!dst.ok()) return false;
+  if (!dst.ok()) [[unlikely]] return false;
   f.format = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), deep ? PixelFormat::P010 : PixelFormat::Nv12};
   const ConstByteView all = out_.view();
   f.plane[0] = all.data();
@@ -539,8 +539,8 @@ DxvaResult HevcDxvaDecoder::decode(const DxvaPicture& picture, DxvaDecodedPictur
   {
     ByteReader in(picture.picture_parameters);
     if (info_.range_extension) {
-      if (!in.read_into(bytes_of(rext))) return refuse(out, DxvaResult::Invalid, "HEVC: the picture parameter buffer is shorter than DXVA_PicParams_HEVC_RangeExt");
-    } else if (!in.read_into(bytes_of(pp))) {
+      if (!in.read_into(bytes_of(rext))) [[unlikely]] return refuse(out, DxvaResult::Invalid, "HEVC: the picture parameter buffer is shorter than DXVA_PicParams_HEVC_RangeExt");
+    } else if (!in.read_into(bytes_of(pp))) [[unlikely]] {
       return refuse(out, DxvaResult::Invalid, "HEVC: the picture parameter buffer is shorter than DXVA_PicParams_HEVC");
     }
   }
@@ -548,13 +548,13 @@ DxvaResult HevcDxvaDecoder::decode(const DxvaPicture& picture, DxvaDecodedPictur
   h265::Sps sps;
   h265::Pps pps;
   const DxvaResult made = make_parameter_sets(pp, info_.range_extension ? &rext : nullptr, picture.quantization_matrix, &sps, &pps, &why);
-  if (made != DxvaResult::Ok) return refuse(out, made, why);
-  if (pp.wNumBitsForShortTermRPSInSlice > 16 * 2 * 16 * 32) return refuse(out, DxvaResult::Invalid, "HEVC: the slice header's reference picture set is too long");
+  if (made != DxvaResult::Ok) [[unlikely]] return refuse(out, made, why);
+  if (pp.wNumBitsForShortTermRPSInSlice > 16 * 2 * 16 * 32) [[unlikely]] return refuse(out, DxvaResult::Invalid, "HEVC: the slice header's reference picture set is too long");
 
   // The surfaces: the current picture and the references (RefPicList).
   const uint32_t cur_index = pp.CurrPic & 0x7F;
   uint32_t cur_key = 0;
-  if (!dxva::output_surface_key(picture, config_.surfaces, cur_index, &cur_key)) return refuse(out, DxvaResult::Invalid, "HEVC: CurrPic names no surface");
+  if (!dxva::output_surface_key(picture, config_.surfaces, cur_index, &cur_key)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "HEVC: CurrPic names no surface");
   uint32_t ref_key[15] = {};
   bool ref_present[15] = {};
   uint32_t keep[16];
@@ -562,7 +562,7 @@ DxvaResult HevcDxvaDecoder::decode(const DxvaPicture& picture, DxvaDecodedPictur
   keep[keep_count++] = cur_key;
   for (int i = 0; i < 15; ++i) {
     if (pp.RefPicList[i] == kNoEntry || (pp.RefPicList[i] & 0x7F) == 0x7F) continue;
-    if (!dxva::surface_key(picture, config_.surfaces, pp.RefPicList[i] & 0x7Fu, &ref_key[i])) return refuse(out, DxvaResult::Invalid, "HEVC: RefPicList names no surface");
+    if (!dxva::surface_key(picture, config_.surfaces, pp.RefPicList[i] & 0x7Fu, &ref_key[i])) [[unlikely]] return refuse(out, DxvaResult::Invalid, "HEVC: RefPicList names no surface");
     ref_present[i] = true;
     keep[keep_count++] = ref_key[i];
   }
@@ -574,19 +574,19 @@ DxvaResult HevcDxvaDecoder::decode(const DxvaPicture& picture, DxvaDecodedPictur
     for (int i = 0; i < 8; ++i) {
       const uint8_t e = lists[s][i];
       if (e == kNoEntry) continue;
-      if (e >= 15 || !ref_present[e]) return refuse(out, DxvaResult::Invalid, "HEVC: a reference picture set names an empty RefPicList entry");
+      if (e >= 15 || !ref_present[e]) [[unlikely]] return refuse(out, DxvaResult::Invalid, "HEVC: a reference picture set names an empty RefPicList entry");
       sets[s][set_count[s]++] = e;
     }
   const bool intra_only = set_count[0] + set_count[1] + set_count[2] == 0;
-  if (field(pp.dwCodingSettingPicturePropertyFlags, dxva::hevc_pic::kIdrPic, 1) && !intra_only)
+  if (field(pp.dwCodingSettingPicturePropertyFlags, dxva::hevc_pic::kIdrPic, 1) && !intra_only) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "HEVC: an IDR picture with references");
 
   // The slices must be inside the bitstream before anything changes.
   {
     constexpr uint64_t kControl = sizeof(dxva::SliceHevcShort);
-    if (picture.slice_control.empty() || picture.slice_control.size() % kControl != 0)
+    if (picture.slice_control.empty() || picture.slice_control.size() % kControl != 0) [[unlikely]]
       return refuse(out, DxvaResult::Invalid, "HEVC: the slice control buffer is not an array of DXVA_Slice_HEVC_Short");
-    if (picture.bitstream.empty()) return refuse(out, DxvaResult::Invalid, "HEVC: no bitstream buffer");
+    if (picture.bitstream.empty()) [[unlikely]] return refuse(out, DxvaResult::Invalid, "HEVC: no bitstream buffer");
   }
 
   core_->external_prepare(sps, pps);
@@ -610,7 +610,7 @@ DxvaResult HevcDxvaDecoder::decode(const DxvaPicture& picture, DxvaDecodedPictur
           // 8.3.3: a reference that is not there is a grey picture.
           missing = true;
           if (!grey_[entry]) grey_[entry] = UniquePointer<Picture>::make(allocator_);
-          if (!grey_[entry] || !core_->external_grey(grey_[entry].get(), pp.PicOrderCntValList[entry])) return refuse(out, DxvaResult::Invalid, "HEVC: out of memory");
+          if (!grey_[entry] || !core_->external_grey(grey_[entry].get(), pp.PicOrderCntValList[entry])) [[unlikely]] return refuse(out, DxvaResult::Invalid, "HEVC: out of memory");
           r = grey_[entry].get();
         }
         by_entry[entry] = r;
@@ -626,26 +626,26 @@ DxvaResult HevcDxvaDecoder::decode(const DxvaPicture& picture, DxvaDecodedPictur
 
   bool fresh = false;
   HevcSurface* target = surfaces_.claim(cur_key, ArrayView<const uint32_t>(keep, keep_count), &fresh);
-  if (!target) return refuse(out, DxvaResult::Invalid, "HEVC: no room for the surface");
+  if (!target) [[unlikely]] return refuse(out, DxvaResult::Invalid, "HEVC: no room for the surface");
   // A picture that refers to the one its own surface held is decoded into a spare picture, which takes the surface's place when it is done.
   UniquePointer<Picture>& into = self_reference ? spare_ : target->picture;
   if (!self_reference) target->valid = false;   // (overwritten from here on, whatever it held)
   if (!into) into = UniquePointer<Picture>::make(allocator_);
-  if (!into) return refuse(out, DxvaResult::Invalid, "HEVC: out of memory");
+  if (!into) [[unlikely]] return refuse(out, DxvaResult::Invalid, "HEVC: out of memory");
   e.target = into.get();
-  if (!core_->external_begin(e)) return refuse(out, DxvaResult::Invalid, "HEVC: the picture could not be set up");
+  if (!core_->external_begin(e)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "HEVC: the picture could not be set up");
   bool damaged = false;
-  if (!run_slices(picture, &damaged, &why)) {
+  if (!run_slices(picture, &damaged, &why)) [[unlikely]] {
     (void)core_->external_end();
     return refuse(out, DxvaResult::Invalid, why);
   }
-  if (!core_->external_end()) return refuse(out, DxvaResult::Invalid, "HEVC: no slice segment of the picture could be decoded");
+  if (!core_->external_end()) [[unlikely]] return refuse(out, DxvaResult::Invalid, "HEVC: no slice segment of the picture could be decoded");
   // The picture is kept (and given out) even when some of its slices were damaged: what was decoded is there, the rest is concealed as the core leaves it.
   if (self_reference) target->picture.swap(spare_);
   target->valid = true;
   out->surface = cur_index;
-  if (!output(*target->picture, out)) return refuse(out, DxvaResult::Invalid, "HEVC: out of memory");
-  if (damaged) {
+  if (!output(*target->picture, out)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "HEVC: out of memory");
+  if (damaged) [[unlikely]] {
     out->detail = "HEVC: a slice segment was damaged";
     return DxvaResult::Invalid;
   }
@@ -666,7 +666,7 @@ UniquePointer<IDxvaDecoder> create_dxva_hevc(allocators::IAllocator& allocator, 
   const HevcProfile* info = find_profile(config.profile);
   if (!info || !dxva_hevc_supports(config.profile, config.surface)) return {};
   UniquePointer<HevcDxvaDecoder> decoder = UniquePointer<HevcDxvaDecoder>::make(allocator, allocator, config, *info);
-  if (!decoder || !decoder->init()) return {};
+  if (!decoder || !decoder->init()) [[unlikely]] return {};
   return UniquePointer<IDxvaDecoder>(util::move(decoder));
 }
 

@@ -29,7 +29,7 @@ Error Regex::compile(StringView pattern, Flags flags) {
   HeapVec<NameEntry> names(*allocator_, kMaxGroups);
   Compiler<HeapVec<Inst>, HeapVec<Range>, HeapVec<NameEntry>> compiler(code, ranges, names);
   const Error e = compiler.compile(pattern, flags);
-  if (e != Error::None) {
+  if (e != Error::None) [[unlikely]] {
     valid_ = false;
     error_ = e;
     code_.truncate(0);
@@ -92,38 +92,38 @@ bool Regex::replace(StringView input, StringView replacement, bool all, String* 
     const Result r = search(input, &m, from, limits);
     if (r == Result::NoMatch) break;
     if (r != Result::Matched) return false;
-    if (!out->append(input.substr(copied, m.begin() - copied))) return false;
+    if (!out->append(input.substr(copied, m.begin() - copied))) [[unlikely]] return false;
     for (uint64_t i = 0; i < replacement.size(); ++i) {
       const char c = replacement[i];
       if (c != '$' || i + 1 >= replacement.size()) {
-        if (!out->push_back(c)) return false;
+        if (!out->push_back(c)) [[unlikely]] return false;
         continue;
       }
       const char n = replacement[i + 1];
       if (n == '$') {
-        if (!out->push_back('$')) return false;
+        if (!out->push_back('$')) [[unlikely]] return false;
         ++i;
       } else if (n == '&') {
-        if (!out->append(m.text(input, 0))) return false;
+        if (!out->append(m.text(input, 0))) [[unlikely]] return false;
         ++i;
       } else if (n >= '0' && n <= '9') {
         const uint32_t g = static_cast<uint32_t>(n - '0');
         if (g == 0 || g >= m.count) {
-          if (!out->push_back('$')) return false;  // not a group: left as written
+          if (!out->push_back('$')) [[unlikely]] return false;  // not a group: left as written
           continue;
         }
-        if (!out->append(m.text(input, g))) return false;
+        if (!out->append(m.text(input, g))) [[unlikely]] return false;
         ++i;
       } else if (n == '<') {
         const uint64_t close = replacement.find('>', i + 2);
         const int32_t g = close == StringView::npos ? -1 : group_index(replacement.substr(i + 2, close - i - 2));
         if (g < 0) {
-          if (!out->push_back('$')) return false;
+          if (!out->push_back('$')) [[unlikely]] return false;
           continue;
         }
-        if (!out->append(m.text(input, static_cast<uint32_t>(g)))) return false;
+        if (!out->append(m.text(input, static_cast<uint32_t>(g)))) [[unlikely]] return false;
         i = close;
-      } else if (!out->push_back('$')) {
+      } else if (!out->push_back('$')) [[unlikely]] {
         return false;
       }
     }

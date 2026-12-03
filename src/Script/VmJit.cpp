@@ -349,14 +349,14 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
   auto need = [&](uint32_t n) { return h >= n; };
   auto room = [&]() { return h < kMaxHeight; };
   switch (in.op) {
-    case Opc::PushUndef: if (!room()) return fail(); store_constant(h++, Tag::Undefined, 0); return Flow::Next;
-    case Opc::PushNull: if (!room()) return fail(); store_constant(h++, Tag::Null, 0); return Flow::Next;
-    case Opc::PushTrue: if (!room()) return fail(); store_constant(h++, Tag::Boolean, 1); return Flow::Next;
-    case Opc::PushFalse: if (!room()) return fail(); store_constant(h++, Tag::Boolean, 0); return Flow::Next;
-    case Opc::PushInt: if (!room()) return fail(); store_constant(h++, Tag::Number, bits_of(static_cast<double>(in.a))); return Flow::Next;
+    case Opc::PushUndef: if (!room()) [[unlikely]] return fail(); store_constant(h++, Tag::Undefined, 0); return Flow::Next;
+    case Opc::PushNull: if (!room()) [[unlikely]] return fail(); store_constant(h++, Tag::Null, 0); return Flow::Next;
+    case Opc::PushTrue: if (!room()) [[unlikely]] return fail(); store_constant(h++, Tag::Boolean, 1); return Flow::Next;
+    case Opc::PushFalse: if (!room()) [[unlikely]] return fail(); store_constant(h++, Tag::Boolean, 0); return Flow::Next;
+    case Opc::PushInt: if (!room()) [[unlikely]] return fail(); store_constant(h++, Tag::Number, bits_of(static_cast<double>(in.a))); return Flow::Next;
     case Opc::PushNum: case Opc::PushStr: {
-      if (!room()) return fail();
-      if (in.a < 0 || static_cast<uint64_t>(in.a) >= code_.constants.count()) return fail();
+      if (!room()) [[unlikely]] return fail();
+      if (in.a < 0 || static_cast<uint64_t>(in.a) >= code_.constants.count()) [[unlikely]] return fail();
       const Value& v = code_.constants[static_cast<uint32_t>(in.a)];
       uint64_t payload = 0;
       __builtin_memcpy(&payload, reinterpret_cast<const char*>(&v) + l_.value_payload, 8);   // (a constant is a number or an interned string: rooted by the code)
@@ -364,27 +364,27 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
       return Flow::Next;
     }
     case Opc::PushThis:
-      if (!room()) return fail();
+      if (!room()) [[unlikely]] return fail();
       copy_slot(h, kThisSlot);
       ++h;
       return Flow::Next;
-    case Opc::Pop: if (!need(1)) return fail(); --h; return Flow::Next;
-    case Opc::Dup: if (!need(1) || !room()) return fail(); copy_slot(h, h - 1); ++h; return Flow::Next;
+    case Opc::Pop: if (!need(1)) [[unlikely]] return fail(); --h; return Flow::Next;
+    case Opc::Dup: if (!need(1) || !room()) [[unlikely]] return fail(); copy_slot(h, h - 1); ++h; return Flow::Next;
     case Opc::Dup2:
-      if (!need(2) || h + 2 > kMaxHeight) return fail();
+      if (!need(2) || h + 2 > kMaxHeight) [[unlikely]] return fail();
       copy_slot(h, h - 2);
       copy_slot(h + 1, h - 1);
       h += 2;
       return Flow::Next;
     case Opc::DupX1:   // [a, b] -> [b, a, b]
-      if (!need(2) || !room()) return fail();
+      if (!need(2) || !room()) [[unlikely]] return fail();
       copy_slot(h, h - 1);
       copy_slot(h - 1, h - 2);
       copy_slot(h - 2, h);
       ++h;
       return Flow::Next;
     case Opc::DupX2:   // [a, b, c] -> [c, a, b, c]
-      if (!need(3) || !room()) return fail();
+      if (!need(3) || !room()) [[unlikely]] return fail();
       copy_slot(h, h - 1);
       copy_slot(h - 1, h - 2);
       copy_slot(h - 2, h - 3);
@@ -392,7 +392,7 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
       ++h;
       return Flow::Next;
     case Opc::Swap: {
-      if (!need(2)) return fail();
+      if (!need(2)) [[unlikely]] return fail();
       const uint32_t t0 = b_.load_state(off(h - 2)), p0 = b_.load_state(off(h - 2) + l_.value_payload);
       copy_slot(h - 2, h - 1);
       b_.store_state(off(h - 1), t0);
@@ -401,7 +401,7 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
     }
 
     case Opc::GetVar: {
-      if (!room()) return fail();
+      if (!room()) [[unlikely]] return fail();
       const uint32_t e = env_for(in.b);
       const uint64_t slot = l_.env_slots + uint64_t{16} * static_cast<uint32_t>(in.a);
       const uint32_t t = b_.load_ptr(IrMem::U64, e, static_cast<int64_t>(slot)), p = b_.load_ptr(IrMem::U64, e, static_cast<int64_t>(slot + l_.value_payload));
@@ -416,7 +416,7 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
       return Flow::Next;
     }
     case Opc::SetVar: {
-      if (!need(1)) return fail();
+      if (!need(1)) [[unlikely]] return fail();
       if (in.unused == kConstAssign) return Flow::Stop;
       const uint32_t e = env_for(in.b);
       const uint64_t slot = l_.env_slots + uint64_t{16} * static_cast<uint32_t>(in.a);
@@ -441,12 +441,12 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
     }
 
     case Opc::GetGlobal:
-      if (!room()) return fail();
+      if (!room()) [[unlikely]] return fail();
       call_checked(&VmJit::helper_get_global, h, pc);
       ++h;
       return Flow::Next;
     case Opc::GetProp: {
-      if (!need(1)) return fail();
+      if (!need(1)) [[unlikely]] return fail();
       const Value& name = code_.constants[static_cast<uint32_t>(in.a)];
       if (name.is_string() && name.as_string()->view().equals("length")) {   // array.length inline
         const Layout& l = l_;
@@ -467,37 +467,37 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
       return Flow::Next;
     }
     case Opc::SetProp:
-      if (!need(2)) return fail();
+      if (!need(2)) [[unlikely]] return fail();
       call_checked(&VmJit::helper_set_prop, h, pc);
       --h;
       return Flow::Next;
-    case Opc::GetElem: if (!need(2)) return fail(); get_elem(pc, h); return Flow::Next;
-    case Opc::SetElem: if (!need(3)) return fail(); set_elem(pc, h); return Flow::Next;
+    case Opc::GetElem: if (!need(2)) [[unlikely]] return fail(); get_elem(pc, h); return Flow::Next;
+    case Opc::SetElem: if (!need(3)) [[unlikely]] return fail(); set_elem(pc, h); return Flow::Next;
     case Opc::GetMethod:
-      if (!need(1) || !room()) return fail();
+      if (!need(1) || !room()) [[unlikely]] return fail();
       call_checked(&VmJit::helper_get_method, h, pc);
       ++h;
       return Flow::Next;
     case Opc::GetMethodElem:
-      if (!need(2)) return fail();
+      if (!need(2)) [[unlikely]] return fail();
       call_checked(&VmJit::helper_get_method_elem, h, pc);
       return Flow::Next;
 
     case Opc::Add: case Opc::Sub: case Opc::Mul: case Opc::Div: case Opc::Mod: case Opc::Pow: case Opc::BitAnd: case Opc::BitOr: case Opc::BitXor:
     case Opc::Shl: case Opc::Shr: case Opc::UShr: case Opc::Eq: case Opc::Ne: case Opc::StrictEq: case Opc::StrictNe: case Opc::Lt: case Opc::Gt:
     case Opc::Le: case Opc::Ge: case Opc::In: case Opc::InstanceOf:
-      if (!need(2)) return fail();
+      if (!need(2)) [[unlikely]] return fail();
       binary(in, pc, h);
       return Flow::Next;
 
     case Opc::Not: {
-      if (!need(1)) return fail();
+      if (!need(1)) [[unlikely]] return fail();
       const uint32_t t = truthiness(h - 1, h, pc);
       store_value(h - 1, c(tag_word(Tag::Boolean)), b_.binary(IrOp::Xor, t, c(1)));
       return Flow::Next;
     }
     case Opc::Neg: case Opc::Plus: case Opc::ToNumber: case Opc::BitNot: case Opc::Inc: case Opc::Dec: {
-      if (!need(1)) return fail();
+      if (!need(1)) [[unlikely]] return fail();
       const uint32_t slow = b_.new_label(), done = b_.new_label();
       b_.branch_if(IrCond::Ne, load_tag(h - 1), c(tag_word(Tag::Number)), slow);
       const uint32_t x = load_payload(h - 1);
@@ -514,40 +514,40 @@ Translator::Flow Translator::translate_one(const Instr& in, uint32_t pc, uint32_
       b_.place_label(done);
       return Flow::Next;
     }
-    case Opc::Void: if (!need(1)) return fail(); store_constant(h - 1, Tag::Undefined, 0); return Flow::Next;
+    case Opc::Void: if (!need(1)) [[unlikely]] return fail(); store_constant(h - 1, Tag::Undefined, 0); return Flow::Next;
     case Opc::ToStr: case Opc::Typeof:
-      if (!need(1)) return fail();
+      if (!need(1)) [[unlikely]] return fail();
       call_checked(&VmJit::helper_unary, h, pc);
       return Flow::Next;
 
     case Opc::Jump:
-      if (!emit_jump(static_cast<uint32_t>(in.a), h, pc)) return fail();
+      if (!emit_jump(static_cast<uint32_t>(in.a), h, pc)) [[unlikely]] return fail();
       return Flow::Done;
     case Opc::JumpIfFalse: case Opc::JumpIfTrue: {
-      if (!need(1)) return fail();
+      if (!need(1)) [[unlikely]] return fail();
       const uint32_t t = truthiness(h - 1, h, pc);
       --h;
       const uint32_t skip = b_.new_label();
       b_.branch_if(in.op == Opc::JumpIfFalse ? IrCond::Ne : IrCond::Eq, t, c(0), skip);
-      if (!emit_jump(static_cast<uint32_t>(in.a), h, pc)) return fail();
+      if (!emit_jump(static_cast<uint32_t>(in.a), h, pc)) [[unlikely]] return fail();
       b_.place_label(skip);
       return Flow::Next;
     }
     case Opc::JumpIfFalseKeep: case Opc::JumpIfTrueKeep: {   // the value stays when it jumps and is dropped when it does not
-      if (!need(1)) return fail();
+      if (!need(1)) [[unlikely]] return fail();
       const uint32_t t = truthiness(h - 1, h, pc);
       const uint32_t skip = b_.new_label();
       b_.branch_if(in.op == Opc::JumpIfFalseKeep ? IrCond::Ne : IrCond::Eq, t, c(0), skip);
-      if (!emit_jump(static_cast<uint32_t>(in.a), h, pc)) return fail();
+      if (!emit_jump(static_cast<uint32_t>(in.a), h, pc)) [[unlikely]] return fail();
       b_.place_label(skip);
       --h;
       return Flow::Next;
     }
     case Opc::JumpIfNotNullishKeep: {
-      if (!need(1)) return fail();
+      if (!need(1)) [[unlikely]] return fail();
       const uint32_t skip = b_.new_label();
       b_.branch_if(IrCond::Leu, load_tag(h - 1), c(tag_word(Tag::Null)), skip);   // (undefined or null: fall through, dropped)
-      if (!emit_jump(static_cast<uint32_t>(in.a), h, pc)) return fail();
+      if (!emit_jump(static_cast<uint32_t>(in.a), h, pc)) [[unlikely]] return fail();
       b_.place_label(skip);
       --h;
       return Flow::Next;

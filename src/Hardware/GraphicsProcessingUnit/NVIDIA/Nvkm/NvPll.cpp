@@ -188,7 +188,7 @@ NvPllError parse_pll_limits(const NvBios& bios, const Chip& chip, uint32_t cryst
   Rd rd{bios};
   NvPllTable t;
   pll_limits_table(rd, &t);
-  if (rd.bad) return NvPllError::Truncated;
+  if (rd.bad) [[unlikely]] return NvPllError::Truncated;
   const uint8_t ver = t.version;
   uint32_t reg = type;
   uint64_t data = 0;
@@ -197,7 +197,7 @@ NvPllError parse_pll_limits(const NvBios& bios, const Chip& chip, uint32_t cryst
   } else {
     data = pll_map(rd, chip, t, false, &type, &reg);
   }
-  if (rd.bad) return NvPllError::Truncated;
+  if (rd.bad) [[unlikely]] return NvPllError::Truncated;
   if (ver && !data) return NvPllError::NotFound;
 
   const NvBiosVersion version = bios_version(bios);
@@ -257,7 +257,7 @@ NvPllError parse_pll_limits(const NvBios& bios, const Chip& chip, uint32_t cryst
       break;
     case 0x30: {
       const uint64_t p = rd.r16(data + 1);
-      if (rd.bad) return NvPllError::Truncated;
+      if (rd.bad) [[unlikely]] return NvPllError::Truncated;
       info.vco1.min_freq = rd.r16(p + 0) * 1000u;
       info.vco1.max_freq = rd.r16(p + 2) * 1000u;
       info.vco2.min_freq = rd.r16(p + 4) * 1000u;
@@ -283,7 +283,7 @@ NvPllError parse_pll_limits(const NvBios& bios, const Chip& chip, uint32_t cryst
     case 0x40: {
       info.refclk = rd.r16(data + 9) * 1000u;
       const uint64_t p = rd.r16(data + 1);
-      if (rd.bad) return NvPllError::Truncated;
+      if (rd.bad) [[unlikely]] return NvPllError::Truncated;
       info.vco1.min_freq = rd.r16(p + 0) * 1000u;
       info.vco1.max_freq = rd.r16(p + 2) * 1000u;
       info.vco1.min_inputfreq = rd.r16(p + 4) * 1000u;
@@ -313,7 +313,7 @@ NvPllError parse_pll_limits(const NvBios& bios, const Chip& chip, uint32_t cryst
     default:
       return NvPllError::UnknownVersion;
   }
-  if (rd.bad) return NvPllError::Truncated;
+  if (rd.bad) [[unlikely]] return NvPllError::Truncated;
 
   if (!info.refclk) info.refclk = crystal_khz;   // (C51's VPLL override: not done, see the header)
 
@@ -322,7 +322,7 @@ NvPllError parse_pll_limits(const NvBios& bios, const Chip& chip, uint32_t cryst
     if (bios.bmp_offset() && bios.bmp_version() >= 0x0506) {
       info.vco1.max_freq = rd.r32(uint64_t{bios.bmp_offset()} + 67);
       info.vco1.min_freq = rd.r32(uint64_t{bios.bmp_offset()} + 71);
-      if (rd.bad) return NvPllError::Truncated;
+      if (rd.bad) [[unlikely]] return NvPllError::Truncated;
     } else {
       info.vco1.max_freq = 256000;
       info.vco1.min_freq = 128000;

@@ -75,7 +75,7 @@ bool render_surface(const graphics::Surface& src, PageBitmap* page, Fit fit, Hal
     dy = (ph - dh) / 2;
   }
   ArrayView<int16_t> err = allocate_view<int16_t>(allocator, uint64_t{2} * (pw + 2));
-  if (err.empty()) return false;
+  if (err.empty()) [[unlikely]] return false;
   err.fill(0);
   int16_t* cur = err.data() + 1;
   int16_t* next = err.data() + pw + 3;

@@ -27,7 +27,7 @@ constexpr uint64_t kMiB = 1ull << 20;
 }  // namespace
 
 bool AmdGpu::initialize() {
-  if (!UefiGopGpu::initialize()) return false;
+  if (!UefiGopGpu::initialize()) [[unlikely]] return false;
   prepare_native();
   engage();
   return true;

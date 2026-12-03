@@ -251,7 +251,7 @@ bool JpegEncoder::encode(const VideoFrame& frame, uint32_t quality) {
   const uint64_t block_count = uint64_t{mcus_x} * mcus_y * 6;
   ArrayView<int16_t> coefficients = allocate_view<int16_t>(allocator_, block_count * 64);
   Tables* tables = static_cast<Tables*>(allocator_.allocate(sizeof(Tables)));
-  if (coefficients.empty() || !tables) {
+  if (coefficients.empty() || !tables) [[unlikely]] {
     release_view(allocator_, coefficients);
     allocator_.deallocate(tables);
     return false;

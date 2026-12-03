@@ -59,8 +59,8 @@ void draw_scaled(Painter& painter, int32_t x, int32_t y, StringView text, int32_
 int32_t WordCloud::add_word(StringView text, uint64_t weight, uint32_t color) {
   UiGuard lock(this);
   if (color == 0) color = kPalette[static_cast<uint32_t>(words_.count()) % kPaletteSize];
-  if (!weights_.push_back(weight)) return -1;
-  if (!colors_.push_back(color)) {
+  if (!weights_.push_back(weight)) [[unlikely]] return -1;
+  if (!colors_.push_back(color)) [[unlikely]] {
     weights_.remove_at(weights_.count() - 1);
     return -1;
   }

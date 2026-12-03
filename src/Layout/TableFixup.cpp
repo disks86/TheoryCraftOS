@@ -444,9 +444,9 @@ bool resolve_collapsed_borders(BoxTree& tree, BoxId table_id) {
   if (R == 0 || C == 0 || R * C > 100000) return true;
   List<Edge> h(tree.allocator()), v(tree.allocator());   // h: (R+1) x C edges above rows; v: R x (C+1) edges left of columns
   for (uint64_t i = 0; i < (R + 1) * C; ++i)
-    if (!h.push_back(Edge())) return false;
+    if (!h.push_back(Edge())) [[unlikely]] return false;
   for (uint64_t i = 0; i < R * (C + 1); ++i)
-    if (!v.push_back(Edge())) return false;
+    if (!v.push_back(Edge())) [[unlikely]] return false;
   Box& table = tree.box(table_id);
   const Style table_style = table.style;
   for (uint64_t c = 0; c < C; ++c) {
@@ -601,21 +601,21 @@ bool wrap_captions(BoxTree& tree, BoxId table_id) {
     const BoxId cid = table.children[i];
     const Box& c = tree.box(cid);
     if (part_of(c) != Part::Caption) {
-      if (!keep.push_back(cid)) return false;
+      if (!keep.push_back(cid)) [[unlikely]] return false;
     } else if (c.style.caption_bottom || ts.caption_bottom) {
-      if (!below.push_back(cid)) return false;
+      if (!below.push_back(cid)) [[unlikely]] return false;
     } else {
-      if (!above.push_back(cid)) return false;
+      if (!above.push_back(cid)) [[unlikely]] return false;
     }
   }
   table.children.clear();
   for (uint64_t i = 0; i < keep.count(); ++i)
-    if (!table.children.push_back(keep[i])) return false;
+    if (!table.children.push_back(keep[i])) [[unlikely]] return false;
   for (uint64_t i = 0; i < above.count(); ++i)
-    if (!tree.append(wrapper_id, above[i])) return false;
-  if (!tree.append(wrapper_id, table_id)) return false;
+    if (!tree.append(wrapper_id, above[i])) [[unlikely]] return false;
+  if (!tree.append(wrapper_id, table_id)) [[unlikely]] return false;
   for (uint64_t i = 0; i < below.count(); ++i)
-    if (!tree.append(wrapper_id, below[i])) return false;
+    if (!tree.append(wrapper_id, below[i])) [[unlikely]] return false;
   Box& p = tree.box(parent_id);
   p.children[at] = wrapper_id;
   tree.box(wrapper_id).parent = parent_id;

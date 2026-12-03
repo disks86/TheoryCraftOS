@@ -64,7 +64,7 @@ bool Dot4Session::read_packet(Packet* p) {
       }
     }
     uint32_t moved = 0;
-    if (in_.size() > sizeof stream_ - stream_length_) return false;  // (cannot happen with the buffers the driver gives)
+    if (in_.size() > sizeof stream_ - stream_length_) [[unlikely]] return false;  // (cannot happen with the buffers the driver gives)
     if (!host_.bulk_transfer(port_, in_ep_, in_, &moved)) return false;
     if (moved == 0) {
       ++attempt;
@@ -121,13 +121,13 @@ void Dot4Session::absorb(const Packet& p) {
 
 bool Dot4Session::transact(uint8_t command, ConstByteView params) {
   uint8_t body[64];
-  if (params.size() + 1 > sizeof body) return false;
+  if (params.size() + 1 > sizeof body) [[unlikely]] return false;
   body[0] = command;
   for (uint64_t i = 0; i < params.size(); ++i) body[1 + i] = params[i];
-  if (!write_packet(kCommandSocket, kCommandSocket, 1, ConstByteView(body, params.size() + 1))) return false;
+  if (!write_packet(kCommandSocket, kCommandSocket, 1, ConstByteView(body, params.size() + 1))) [[unlikely]] return false;
   for (int guard = 0; guard < 16; ++guard) {
     Packet p;
-    if (!read_packet(&p)) return false;
+    if (!read_packet(&p)) [[unlikely]] return false;
     const uint8_t* payload = packet_ + kHeader;
     const uint32_t size = p.length - kHeader;
     if (p.psid == kCommandSocket && p.ssid == kCommandSocket && size >= 2 && payload[0] == (command | 0x80)) {
@@ -216,7 +216,7 @@ bool Dot4Session::send(ConstByteView data, uint64_t* sent) {
     }
     const uint64_t left = data.size() - *sent;
     const uint32_t n = left < limit ? static_cast<uint32_t>(left) : limit;
-    if (!write_packet(socket_, socket_, 0, data.subview(*sent, n))) return false;
+    if (!write_packet(socket_, socket_, 0, data.subview(*sent, n))) [[unlikely]] return false;
     --h2p_credit_;
     *sent += n;
     ++packets_sent_;

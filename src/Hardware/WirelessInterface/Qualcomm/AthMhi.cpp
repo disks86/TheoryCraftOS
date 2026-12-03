@@ -60,7 +60,7 @@ MhiResult AthMhi::locate_bhi() {
   const uint32_t offset = bar_.read32(kBhiOff);
   if (offset == 0xFFFFFFFFu) return MhiResult::Gone;
   // the block must lie inside the registers with all its words (up to the serial number)
-  if (offset >= register_length_ || register_length_ - offset <= kBhiSerialNumber || (offset & 3)) return MhiResult::BadOffset;
+  if (offset >= register_length_ || register_length_ - offset <= kBhiSerialNumber || (offset & 3)) [[unlikely]] return MhiResult::BadOffset;
   bhi_ = offset;
   return MhiResult::Ok;
 }
@@ -94,8 +94,8 @@ MhiResult AthMhi::wait_ready(uint32_t timeout_ms) {
 }
 
 MhiResult AthMhi::load_bhi(ConstByteView image, uint32_t session_id, uint32_t timeout_ms) {
-  if (!bhi_) return MhiResult::BadOffset;
-  if (image.empty() || image.size() > 0xFFFFFFFFull) return MhiResult::ImageError;
+  if (!bhi_) [[unlikely]] return MhiResult::BadOffset;
+  if (image.empty() || image.size() > 0xFFFFFFFFull) [[unlikely]] return MhiResult::ImageError;
   const uint64_t address = nic_dma_address(image);
   session_id &= kBhiTxDbSeqMask;
   if (session_id == 0) session_id = 1;     // MHI_RANDOM_U32_NONZERO
@@ -109,8 +109,8 @@ MhiResult AthMhi::load_bhi(ConstByteView image, uint32_t session_id, uint32_t ti
     if (raw == 0xFFFFFFFFu) return MhiResult::Gone;
     const uint32_t status = (raw & kBhiStatusMask) >> kBhiStatusShift;
     if (status == kBhiStatusSuccess) return MhiResult::Ok;
-    if (status == kBhiStatusError) return MhiResult::ImageError;
-    if (sys_error()) return MhiResult::ImageError;
+    if (status == kBhiStatusError) [[unlikely]] return MhiResult::ImageError;
+    if (sys_error()) [[unlikely]] return MhiResult::ImageError;
     if (waited >= timeout_ms) return MhiResult::Timeout;
     delay_us(kPollUs);
   }

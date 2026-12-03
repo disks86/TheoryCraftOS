@@ -163,10 +163,10 @@ SharedPointer<IDnsQuery> DnsResolver::start(StringView name, uint16_t type) {
   Ipv4Address literal4;
   Ipv6Address literal6;
   const bool is_v4 = parse_ipv4(name, &literal4), is_v6 = !is_v4 && parse_ipv6(name, &literal6);
-  if (!is_v4 && !is_v6 && !dns::encode_name(name, ByteView(scratch))) return SharedPointer<IDnsQuery>();  // not a valid host name
+  if (!is_v4 && !is_v6 && !dns::encode_name(name, ByteView(scratch))) [[unlikely]] return SharedPointer<IDnsQuery>();  // not a valid host name
 
   SharedPointer<Query> q = SharedPointer<Query>::make(allocator_);
-  if (!q) return SharedPointer<IDnsQuery>();
+  if (!q) [[unlikely]] return SharedPointer<IDnsQuery>();
   q->mutex = &stack_.mutex();
   q->type = type;
   if (is_v4 || is_v6) {  // an address needs no lookup (one of the other version has no address of this one)
@@ -182,9 +182,9 @@ SharedPointer<IDnsQuery> DnsResolver::start(StringView name, uint16_t type) {
     return SharedPointer<IDnsQuery>(q);
   }
 
-  if (!name.copy_to(ArrayView<char>(q->name))) return SharedPointer<IDnsQuery>();  // longer than any valid name
+  if (!name.copy_to(ArrayView<char>(q->name))) [[unlikely]] return SharedPointer<IDnsQuery>();  // longer than any valid name
   q->id = static_cast<uint16_t>(random());
-  if (!queries_.push_back(q)) return SharedPointer<IDnsQuery>();
+  if (!queries_.push_back(q)) [[unlikely]] return SharedPointer<IDnsQuery>();
   step(*q);  // send the first packet now rather than at the next poll
   return SharedPointer<IDnsQuery>(q);
 }

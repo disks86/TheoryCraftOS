@@ -124,7 +124,7 @@ bool mt_mcu_parse_event(ConstByteView received, MtMcuEvent* out) {
   out->ext_eid = r.u8();
   r.skip(2);
   out->s2d_index = r.u8();
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
   out->rx_bytes = rxd0 & kRxd0LengthMask;
   out->packet_type = static_cast<uint8_t>(rxd0 >> kRxd0PacketTypeShift);
   if (out->packet_type != kPacketTypeRxEvent) return false;

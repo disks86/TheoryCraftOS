@@ -89,7 +89,7 @@ struct FuncState {
     return at;
   }
   bool add_binding(const Binding& binding) {
-    if (!bindings.push_back(binding)) return false;
+    if (!bindings.push_back(binding)) [[unlikely]] return false;
     if (names_valid_) {
       if ((uint64_t{names_used_} + 1) * 2 > names_.count()) names_valid_ = false;   // (too full: made again, larger, when it is next asked)
       else link_name(bindings.count() - 1);
@@ -165,7 +165,7 @@ struct FuncState {
     names_used_ = 0;
     if (bindings.count() > static_cast<uint64_t>(INT32_MAX) || !names_.reserve(capacity)) return false;
     for (uint64_t i = 0; i < capacity; ++i)
-      if (!names_.push_back(NameSlot{})) return false;
+      if (!names_.push_back(NameSlot{})) [[unlikely]] return false;
     for (uint64_t i = 0; i < bindings.count(); ++i) link_name(i);
     names_valid_ = true;
     return true;
@@ -183,7 +183,7 @@ class Compiler {
     for (uint64_t f = 0; f < scope.frames.count(); ++f) {
       const EvalFrame& frame = scope.frames[f];
       void* mem = a.allocate(sizeof(FuncState));
-      if (!mem) return fail("Out of memory", 0);
+      if (!mem) [[unlikely]] return fail("Out of memory", 0);
       FuncState* fs = new (mem) FuncState(a);
       chain.push_back(fs);
       fs->arrow = frame.arrow;
@@ -222,7 +222,7 @@ class Compiler {
     whole_source_ = block->source;
     FuncState fs(vm_.allocator());
     fs.code = vm_.new_code();
-    if (!fs.code) return fail("Out of memory", 0);
+    if (!fs.code) [[unlikely]] return fail("Out of memory", 0);
     fs.code->library = library_;
     fs.code->strict = (block->flags & kFlagStrict) != 0 || has_use_strict(block->list);
     fs.is_program = true;
@@ -350,9 +350,9 @@ class Compiler {
         places.clear();
         fs.constants_indexed = 0;
         fs.constant_places_used = 0;
-        if (!places.reserve(capacity)) return false;
+        if (!places.reserve(capacity)) [[unlikely]] return false;
         for (uint64_t i = 0; i < capacity; ++i)
-          if (!places.push_back(0)) return false;
+          if (!places.push_back(0)) [[unlikely]] return false;
       }
       const uint64_t index = fs.constants_indexed++;
       if (!k[index].is_string()) continue;

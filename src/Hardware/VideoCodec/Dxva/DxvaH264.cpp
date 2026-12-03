@@ -160,7 +160,7 @@ struct SliceStart {
   uint32_t first_mb = 0, type = 0;
   if (!ue(&first_mb) || !ue(&type) || !ue(&out->pps_id) || out->pps_id > 255) return false;
   if (frame_mbs_only) return true;
-  if (frame_num_bits > limit || pos > limit - frame_num_bits) return false;
+  if (frame_num_bits > limit || pos > limit - frame_num_bits) [[unlikely]] return false;
   pos += frame_num_bits;   // frame_num
   uint32_t field = 0, bottom = 0;
   if (!bit(&field)) return false;
@@ -205,37 +205,37 @@ class DxvaH264Decoder final : public IDxvaDecoder {
   }
 
   DxvaResult decode_picture(const DxvaPicture& picture, DxvaDecodedPicture* out) {
-    if (picture.picture_parameters.size() < sizeof(PicParamsH264)) return refuse(out, DxvaResult::Invalid, "the picture parameters are shorter than DXVA_PicParams_H264");
+    if (picture.picture_parameters.size() < sizeof(PicParamsH264)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "the picture parameters are shorter than DXVA_PicParams_H264");
     PicParamsH264 pp;
-    if (!dxva::read_h264_picture_parameters(picture.picture_parameters, &pp)) return refuse(out, DxvaResult::Invalid, "the picture parameters cannot be read");
-    if (pp.CurrPic == dxva::kH264NoPicture) return refuse(out, DxvaResult::Invalid, "CurrPic names no surface");
+    if (!dxva::read_h264_picture_parameters(picture.picture_parameters, &pp)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "the picture parameters cannot be read");
+    if (pp.CurrPic == dxva::kH264NoPicture) [[unlikely]] return refuse(out, DxvaResult::Invalid, "CurrPic names no surface");
     const uint32_t index = dxva::h264_pic_index(pp.CurrPic);
     uint32_t key = 0;
-    if (!dxva::output_surface_key(picture, config_.surfaces, index, &key)) return refuse(out, DxvaResult::Invalid, "CurrPic is outside the surfaces");
+    if (!dxva::output_surface_key(picture, config_.surfaces, index, &key)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "CurrPic is outside the surfaces");
     out->surface = index;
 
     const uint16_t f = pp.wBitFields;
     const uint32_t chroma_format = (f >> dxva::kH264ChromaFormatShift) & 3;
-    if (chroma_format > 1 || pp.bit_depth_luma_minus8 != 0 || pp.bit_depth_chroma_minus8 != 0 || (f & dxva::kH264ResidualColourTransform))
+    if (chroma_format > 1 || pp.bit_depth_luma_minus8 != 0 || pp.bit_depth_chroma_minus8 != 0 || (f & dxva::kH264ResidualColourTransform)) [[unlikely]]
       return refuse(out, DxvaResult::Invalid, "not 8-bit 4:2:0 or monochrome, which the profile takes");
-    if (pp.ContinuationFlag != 1) return refuse(out, DxvaResult::Invalid, "ContinuationFlag is not 1");
-    if (pp.num_slice_groups_minus1 != 0) return refuse(out, DxvaResult::Unsupported, "flexible macroblock ordering (num_slice_groups_minus1 > 0)");
+    if (pp.ContinuationFlag != 1) [[unlikely]] return refuse(out, DxvaResult::Invalid, "ContinuationFlag is not 1");
+    if (pp.num_slice_groups_minus1 != 0) [[unlikely]] return refuse(out, DxvaResult::Unsupported, "flexible macroblock ordering (num_slice_groups_minus1 > 0)");
     if (pp.num_ref_frames > 16 || pp.log2_max_frame_num_minus4 > 12 || pp.pic_order_cnt_type > 2 || pp.log2_max_pic_order_cnt_lsb_minus4 > 12 ||
         pp.num_ref_idx_l0_active_minus1 > 31 || pp.num_ref_idx_l1_active_minus1 > 31 || pp.pic_init_qp_minus26 < -26 || pp.pic_init_qp_minus26 > 25 ||
         pp.pic_init_qs_minus26 < -26 || pp.pic_init_qs_minus26 > 25 || pp.chroma_qp_index_offset < -12 || pp.chroma_qp_index_offset > 12 ||
         pp.second_chroma_qp_index_offset < -12 || pp.second_chroma_qp_index_offset > 12 || ((f >> dxva::kH264WeightedBipredShift) & 3) == 3 ||
         pp.delta_pic_order_always_zero_flag > 1 || pp.direct_8x8_inference_flag > 1 || pp.entropy_coding_mode_flag > 1 || pp.pic_order_present_flag > 1 ||
-        pp.deblocking_filter_control_present_flag > 1 || pp.redundant_pic_cnt_present_flag > 1)
+        pp.deblocking_filter_control_present_flag > 1 || pp.redundant_pic_cnt_present_flag > 1) [[unlikely]]
       return refuse(out, DxvaResult::Invalid, "a picture parameter is out of its range");
     const bool frame_mbs_only = (f & dxva::kH264FrameMbsOnly) != 0;
     const bool field_pic = (f & dxva::kH264FieldPic) != 0, mbaff_frame = (f & dxva::kH264MbaffFrame) != 0;
-    if ((field_pic || mbaff_frame) && frame_mbs_only) return refuse(out, DxvaResult::Invalid, "a field picture or an MBAFF frame where frame_mbs_only_flag is 1");
-    if (field_pic && mbaff_frame) return refuse(out, DxvaResult::Invalid, "MbaffFrameFlag set for a field picture");
+    if ((field_pic || mbaff_frame) && frame_mbs_only) [[unlikely]] return refuse(out, DxvaResult::Invalid, "a field picture or an MBAFF frame where frame_mbs_only_flag is 1");
+    if (field_pic && mbaff_frame) [[unlikely]] return refuse(out, DxvaResult::Invalid, "MbaffFrameFlag set for a field picture");
     const uint32_t mb_w = uint32_t{pp.wFrameWidthInMbsMinus1} + 1, mb_h = uint32_t{pp.wFrameHeightInMbsMinus1} + 1;
-    if (!frame_mbs_only && (mb_h & 1)) return refuse(out, DxvaResult::Invalid, "the frame height is not a whole number of field macroblock pairs");
-    if (mb_w * 16 > (config_.width + 15) / 16 * 16 || mb_h * 16 > (config_.height + 15) / 16 * 16)
+    if (!frame_mbs_only && (mb_h & 1)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "the frame height is not a whole number of field macroblock pairs");
+    if (mb_w * 16 > (config_.width + 15) / 16 * 16 || mb_h * 16 > (config_.height + 15) / 16 * 16) [[unlikely]]
       return refuse(out, DxvaResult::Invalid, "the picture is larger than the decoder's surfaces");
-    if (mb_w > kMaxMbsPerSide || mb_h > kMaxMbsPerSide || mb_w * mb_h > kMaxMbs) return refuse(out, DxvaResult::Unsupported, "pictures larger than 4096x2304");
+    if (mb_w > kMaxMbsPerSide || mb_h > kMaxMbsPerSide || mb_w * mb_h > kMaxMbs) [[unlikely]] return refuse(out, DxvaResult::Unsupported, "pictures larger than 4096x2304");
     const uint32_t max_frame_num = 1u << (pp.log2_max_frame_num_minus4 + 4);
 
     // The program's decoded picture buffer.
@@ -247,11 +247,11 @@ class DxvaH264Decoder final : public IDxvaDecoder {
       if (entry == dxva::kH264NoPicture || used == 0) continue;
       H264Decoder::ExternalReference& r = refs[ref_count++];
       r.fields = static_cast<uint8_t>(used);   // (a field picture can use one field of a frame, the first field of its own frame among them)
-      if (!dxva::surface_key(picture, config_.surfaces, dxva::h264_pic_index(entry), &r.key)) return refuse(out, DxvaResult::Invalid, "a reference is outside the surfaces");
+      if (!dxva::surface_key(picture, config_.surfaces, dxva::h264_pic_index(entry), &r.key)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "a reference is outside the surfaces");
       r.long_term = dxva::h264_pic_flag(entry);
       r.non_existing = ((pp.NonExistingFrameFlags >> i) & 1) != 0;
       r.frame_num = pp.FrameNumList[i];
-      if (r.long_term ? r.frame_num > 15 : static_cast<uint32_t>(r.frame_num) >= max_frame_num)
+      if (r.long_term ? r.frame_num > 15 : static_cast<uint32_t>(r.frame_num) >= max_frame_num) [[unlikely]]
         return refuse(out, DxvaResult::Invalid, "a reference's FrameNumList entry is out of range");
       r.top_poc = pp.FieldOrderCntList[i][0];
       r.bottom_poc = pp.FieldOrderCntList[i][1];
@@ -261,55 +261,55 @@ class DxvaH264Decoder final : public IDxvaDecoder {
     QmatrixH264 qm;
     bool flat = true;
     if (!picture.quantization_matrix.empty()) {
-      if (!dxva::read_h264_qmatrix(picture.quantization_matrix, &qm)) return refuse(out, DxvaResult::Invalid, "the matrix buffer is shorter than DXVA_Qmatrix_H264");
+      if (!dxva::read_h264_qmatrix(picture.quantization_matrix, &qm)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "the matrix buffer is shorter than DXVA_Qmatrix_H264");
       for (const auto& list : qm.bScalingLists4x4)
         for (uint8_t v : list) {
-          if (v == 0) return refuse(out, DxvaResult::Invalid, "a scaling list entry is 0");
+          if (v == 0) [[unlikely]] return refuse(out, DxvaResult::Invalid, "a scaling list entry is 0");
           flat = flat && v == 16;
         }
       for (int l = 0; l < 2; ++l)
         for (uint8_t v : qm.bScalingLists8x8[l]) {
-          if (v == 0) return refuse(out, DxvaResult::Invalid, "a scaling list entry is 0");
+          if (v == 0) [[unlikely]] return refuse(out, DxvaResult::Invalid, "a scaling list entry is 0");
           if (f & dxva::kH264Transform8x8) flat = flat && v == 16;
         }
     }
 
     // The slices.
     const uint64_t slice_bytes = picture.slice_control.size();
-    if (slice_bytes == 0 || slice_bytes % sizeof(SliceH264Short) != 0 || slice_bytes / sizeof(SliceH264Short) > kMaxSlices)
+    if (slice_bytes == 0 || slice_bytes % sizeof(SliceH264Short) != 0 || slice_bytes / sizeof(SliceH264Short) > kMaxSlices) [[unlikely]]
       return refuse(out, DxvaResult::Invalid, "the slice control buffer is not a whole number of DXVA_Slice_H264_Short");
-    if (picture.bitstream.empty()) return refuse(out, DxvaResult::Invalid, "no bitstream");
+    if (picture.bitstream.empty()) [[unlikely]] return refuse(out, DxvaResult::Invalid, "no bitstream");
     au_.clear();
     ByteReader slices(picture.slice_control);
     int64_t pps_id = -1;
     while (!slices.at_end()) {
       SliceH264Short s;
-      if (!dxva::read_h264_slice(slices, &s)) return refuse(out, DxvaResult::Invalid, "the slice control buffer cannot be read");
-      if (s.wBadSliceChopping != 0) return refuse(out, DxvaResult::Unsupported, "slices chopped over several bitstream buffers");
-      if (s.BSNALunitDataLocation > picture.bitstream.size() || s.SliceBytesInBuffer > picture.bitstream.size() - s.BSNALunitDataLocation)
+      if (!dxva::read_h264_slice(slices, &s)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "the slice control buffer cannot be read");
+      if (s.wBadSliceChopping != 0) [[unlikely]] return refuse(out, DxvaResult::Unsupported, "slices chopped over several bitstream buffers");
+      if (s.BSNALunitDataLocation > picture.bitstream.size() || s.SliceBytesInBuffer > picture.bitstream.size() - s.BSNALunitDataLocation) [[unlikely]]
         return refuse(out, DxvaResult::Invalid, "a slice is outside the bitstream");
       ConstByteView data = picture.bitstream.subview(s.BSNALunitDataLocation, s.SliceBytesInBuffer);
       uint64_t start = 0;
       if (data.size() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1) start = 4;
       else if (data.size() >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1) start = 3;
       else return refuse(out, DxvaResult::Invalid, "a slice does not begin with a start code");
-      if (data.size() < start + 2) return refuse(out, DxvaResult::Invalid, "a slice is too short");
+      if (data.size() < start + 2) [[unlikely]] return refuse(out, DxvaResult::Invalid, "a slice is too short");
       const uint8_t header = data[start];
       const uint32_t type = header & 31;
-      if ((header & 0x80) || (type != 1 && type != 5)) return refuse(out, DxvaResult::Invalid, "a slice entry does not hold a coded slice NAL unit");
+      if ((header & 0x80) || (type != 1 && type != 5)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "a slice entry does not hold a coded slice NAL unit");
       // Emulation prevention keeps 00 00 01 out of a NAL unit: one found further on starts another, which must be a slice too (not, say, a parameter set).
       for (uint64_t k = start + 1; k + 3 < data.size(); ++k)
         if (data[k] == 0 && data[k + 1] == 0 && data[k + 2] == 1) {
           const uint32_t t = data[k + 3] & 31;
-          if (t != 1 && t != 5) return refuse(out, DxvaResult::Invalid, "a slice entry holds a NAL unit that is not a coded slice");
+          if (t != 1 && t != 5) [[unlikely]] return refuse(out, DxvaResult::Invalid, "a slice entry holds a NAL unit that is not a coded slice");
         }
       SliceStart ss;
-      if (!slice_start(data.subview(start + 1), pp.log2_max_frame_num_minus4 + 4u, frame_mbs_only, &ss)) return refuse(out, DxvaResult::Invalid, "a slice header cannot be read");
-      if (pps_id >= 0 && static_cast<uint32_t>(pps_id) != ss.pps_id) return refuse(out, DxvaResult::Invalid, "the slices name different picture parameter sets");
-      if (ss.field_pic != field_pic || (field_pic && ss.bottom_field != dxva::h264_pic_flag(pp.CurrPic)))
+      if (!slice_start(data.subview(start + 1), pp.log2_max_frame_num_minus4 + 4u, frame_mbs_only, &ss)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "a slice header cannot be read");
+      if (pps_id >= 0 && static_cast<uint32_t>(pps_id) != ss.pps_id) [[unlikely]] return refuse(out, DxvaResult::Invalid, "the slices name different picture parameter sets");
+      if (ss.field_pic != field_pic || (field_pic && ss.bottom_field != dxva::h264_pic_flag(pp.CurrPic))) [[unlikely]]
         return refuse(out, DxvaResult::Invalid, "a slice is of another picture structure than field_pic_flag and CurrPic say");
       pps_id = ss.pps_id;
-      if (!au_.append(data)) return refuse(out, DxvaResult::Invalid, "out of memory");
+      if (!au_.append(data)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "out of memory");
     }
 
     // The parameter sets, sent again only when they change.
@@ -357,7 +357,7 @@ class DxvaH264Decoder final : public IDxvaDecoder {
       w.bits(pp.direct_8x8_inference_flag, 1);
       w.bits(0, 1);     // frame_cropping_flag: the whole coded size
       w.bits(0, 1);     // vui_parameters_present_flag
-      if (!w.finish(0x67, sps_)) return refuse(out, DxvaResult::Invalid, "out of memory");
+      if (!w.finish(0x67, sps_)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "out of memory");
     }
     {
       NalWriter w;
@@ -379,11 +379,11 @@ class DxvaH264Decoder final : public IDxvaDecoder {
       w.bits((f & dxva::kH264Transform8x8) ? 1 : 0, 1);
       w.bits(0, 1);     // pic_scaling_matrix_present_flag: the lists are the sequence's
       w.se(pp.second_chroma_qp_index_offset);
-      if (!w.finish(0x68, pps_)) return refuse(out, DxvaResult::Invalid, "out of memory");
+      if (!w.finish(0x68, pps_)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "out of memory");
     }
     au_input_.clear();
     const bool new_sps = !same_bytes(sps_.view(), sent_sps_.view()), new_pps = new_sps || !same_bytes(pps_.view(), sent_pps_.view());
-    if ((new_sps && !au_input_.append(sps_.view())) || (new_pps && !au_input_.append(pps_.view())) || !au_input_.append(au_.view()))
+    if ((new_sps && !au_input_.append(sps_.view())) || (new_pps && !au_input_.append(pps_.view())) || !au_input_.append(au_.view())) [[unlikely]]
       return refuse(out, DxvaResult::Invalid, "out of memory");
 
     H264Decoder::ExternalPicture ext;
@@ -403,10 +403,10 @@ class DxvaH264Decoder final : public IDxvaDecoder {
       sent_pps_.clear();
       if (!sent_pps_.append(pps_.view())) sent_pps_.clear();
     }
-    if (status == H264Decoder::ExternalStatus::NotDecoded) return refuse(out, DxvaResult::Invalid, "no slice of the picture could be decoded");
-    if (status == H264Decoder::ExternalStatus::NoMemory) return refuse(out, DxvaResult::Invalid, "out of memory");
+    if (status == H264Decoder::ExternalStatus::NotDecoded) [[unlikely]] return refuse(out, DxvaResult::Invalid, "no slice of the picture could be decoded");
+    if (status == H264Decoder::ExternalStatus::NoMemory) [[unlikely]] return refuse(out, DxvaResult::Invalid, "out of memory");
     const VideoFormat format{decoded.format.width, decoded.format.height, PixelFormat::Nv12};
-    if (!out_.allocate(format) || !convert_frame(decoded, out_)) return refuse(out, DxvaResult::Invalid, "out of memory");
+    if (!out_.allocate(format) || !convert_frame(decoded, out_)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "out of memory");
     out->frame = out_.frame(0, decoded.keyframe);
     out->frame.limited_range = decoded.limited_range;
     out->field = static_cast<uint8_t>(structure == 3 ? 0 : structure);

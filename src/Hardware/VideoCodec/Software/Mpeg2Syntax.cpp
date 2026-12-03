@@ -55,7 +55,7 @@ namespace {
 namespace {
 // Builds a lookup table indexed by the next `max_bits` bits: (symbol << 5) | length, 0 for a bit pattern that is no code.
 bool make_lut(allocators::IAllocator& a, Mem<uint16_t>* lut, const uint16_t* codes, const uint8_t* bits, int count, int max_bits) {
-  if (!lut->alloc(a, uint64_t{1} << max_bits)) return false;
+  if (!lut->alloc(a, uint64_t{1} << max_bits)) [[unlikely]] return false;
   ArrayView<uint16_t> table(lut->data(), lut->size());
   for (int sym = 0; sym < count; ++sym) {
     const int len = bits[sym];
@@ -214,7 +214,7 @@ bool Core::parse_extension(BitReader& br) {
     br.skip(12 + 1 + 8);   // bit_rate_extension, marker, vbv_buffer_size_extension
     seq_.low_delay = br.bit() != 0;
     br.skip(2 + 5);        // frame_rate_extension_n, _d
-    if (br.error()) return false;
+    if (br.error()) [[unlikely]] return false;
     seq_.horizontal_size |= h_ext << 12;
     seq_.vertical_size |= v_ext << 12;
     if (seq_.chroma_format != 1 || seq_.horizontal_size > kMaxMbWidth * 16 || seq_.vertical_size > kMaxMbHeight * 16) return false;   // 4:2:0 only
@@ -307,7 +307,7 @@ bool Core::start_picture() {
     const int w = seq_.mb_width * 16, h = seq_.mb_height * 16;
     const bool fresh = !external_->second_field || p->width != w || p->height != h || !p->plane[0].data();
     if (p->width != w || p->height != h || !p->plane[0].data()) {
-      if (!p->plane[0].alloc(allocator_, uint64_t(w) * h) || !p->plane[1].alloc(allocator_, uint64_t(w / 2) * (h / 2)) || !p->plane[2].alloc(allocator_, uint64_t(w / 2) * (h / 2)))
+      if (!p->plane[0].alloc(allocator_, uint64_t(w) * h) || !p->plane[1].alloc(allocator_, uint64_t(w / 2) * (h / 2)) || !p->plane[2].alloc(allocator_, uint64_t(w / 2) * (h / 2))) [[unlikely]]
         return false;
       p->width = w;
       p->height = h;
@@ -377,7 +377,7 @@ bool Core::start_picture() {
     if (!p) return false;
     const int w = seq_.mb_width * 16, h = seq_.mb_height * 16;
     if (p->width != w || p->height != h || !p->plane[0].data()) {
-      if (!p->plane[0].alloc(allocator_, uint64_t(w) * h) || !p->plane[1].alloc(allocator_, uint64_t(w / 2) * (h / 2)) || !p->plane[2].alloc(allocator_, uint64_t(w / 2) * (h / 2)))
+      if (!p->plane[0].alloc(allocator_, uint64_t(w) * h) || !p->plane[1].alloc(allocator_, uint64_t(w / 2) * (h / 2)) || !p->plane[2].alloc(allocator_, uint64_t(w / 2) * (h / 2))) [[unlikely]]
         return false;
       p->width = w;
       p->height = h;
@@ -496,7 +496,7 @@ Core::ExternalStatus Core::decode_external(ConstByteView headers, ArrayView<cons
   have_picture_header_ = false;
   have_sequence_ = false;
   seq_ = SequenceHeader();
-  if (!build_vlcs()) return ExternalStatus::NoMemory;
+  if (!build_vlcs()) [[unlikely]] return ExternalStatus::NoMemory;
   external_ = &picture;
   const uint64_t n = headers.size();
   auto next_code = [&](uint64_t from) {

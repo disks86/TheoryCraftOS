@@ -341,7 +341,7 @@ bool Decoder::parse_tns(Bits& b, Channel* ch) {
     for (int f = 0; f < t.n_filt[w]; ++f) {
       t.length[w][f] = static_cast<uint8_t>(b.get(6 - 2 * (is8 ? 1 : 0)));
       t.order[w][f] = static_cast<uint8_t>(b.get(5 - 2 * (is8 ? 1 : 0)));
-      if (t.order[w][f] > max_order) return false;
+      if (t.order[w][f] > max_order) [[unlikely]] return false;
       if (!t.order[w][f]) continue;
       t.direction[w][f] = b.get1();
       const uint32_t compress = b.get1();
@@ -552,21 +552,21 @@ void Decoder::synthesize(Channel* ch, ChannelState* st, float* out) {
 bool Decoder::parse_channel(Bits& b, Channel* ch, const IcsInfo* common) {
   ch->global_gain = static_cast<uint8_t>(b.get(8));
   if (common) ch->ics = *common;
-  else if (!parse_ics_info(b, &ch->ics)) return false;
+  else if (!parse_ics_info(b, &ch->ics)) [[unlikely]] return false;
   for (uint8_t& t : ch->band_type) t = 0;
   ch->pulse = Pulse();
   ch->tns = Tns();
-  if (!parse_section_data(b, ch) || !parse_scalefactors(b, ch)) return false;
+  if (!parse_section_data(b, ch) || !parse_scalefactors(b, ch)) [[unlikely]] return false;
   if (b.get1()) {
     ch->pulse.present = true;
-    if (!parse_pulse(b, ch)) return false;
+    if (!parse_pulse(b, ch)) [[unlikely]] return false;
   }
   if (b.get1()) {
     ch->tns.present = true;
-    if (!parse_tns(b, ch)) return false;
+    if (!parse_tns(b, ch)) [[unlikely]] return false;
   }
   if (b.get1()) return false;  // gain control (SSR profile)
-  if (!parse_spectrum(b, ch)) return false;
+  if (!parse_spectrum(b, ch)) [[unlikely]] return false;
   dequantize(ch);
   return true;
 }
@@ -584,7 +584,7 @@ bool Decoder::decode_block(ConstByteView data, int16_t* pcm) {
       b.get(4);
       if (channel_index >= 16) return false;
       Channel& c = ch_[0];
-      if (!parse_channel(b, &c, nullptr)) return false;
+      if (!parse_channel(b, &c, nullptr)) [[unlikely]] return false;
       if (c.tns.present) apply_tns(&c);
       float tmp[1024];
       synthesize(&c, &states_[channel_index], chosen_channels == 0 ? out[0] : tmp);
@@ -597,7 +597,7 @@ bool Decoder::decode_block(ConstByteView data, int16_t* pcm) {
       int ms_present = 0;
       IcsInfo shared;
       if (common) {
-        if (!parse_ics_info(b, &shared)) return false;
+        if (!parse_ics_info(b, &shared)) [[unlikely]] return false;
         ms_present = static_cast<int>(b.get(2));
         if (ms_present == 3) return false;
         const int bands = shared.num_window_groups * shared.max_sfb;
@@ -605,7 +605,7 @@ bool Decoder::decode_block(ConstByteView data, int16_t* pcm) {
         if (ms_present == 1)
           for (int i = 0; i < bands; ++i) ms_used_[i] = b.get1();
       }
-      if (!parse_channel(b, &ch_[0], common ? &shared : nullptr) || !parse_channel(b, &ch_[1], common ? &shared : nullptr)) return false;
+      if (!parse_channel(b, &ch_[0], common ? &shared : nullptr) || !parse_channel(b, &ch_[1], common ? &shared : nullptr)) [[unlikely]] return false;
       if (common) {
         const IcsInfo& ics = ch_[0].ics;
         int window = 0;
@@ -761,7 +761,7 @@ bool decode_aac(ConstByteView data, AudioData* out) {
       continue;
     }
     if (rate == 0) {
-      if (!decoder.init(index)) return false;
+      if (!decoder.init(index)) [[unlikely]] return false;
       rate = decoder.sample_rate();
     } else if (aac::kSampleRates[index] != rate) {
       at += length;
@@ -779,7 +779,7 @@ bool decode_aac(ConstByteView data, AudioData* out) {
   format.sample_rate = rate;
   format.channels = static_cast<uint8_t>(channels);
   const uint64_t frames = pcm.size() / (channels * 2);
-  if (!out->create(format, frames)) return false;
+  if (!out->create(format, frames)) [[unlikely]] return false;
   __builtin_memcpy(out->samples().data(), pcm.view().data(), frames * channels * 2);
   return true;
 }
@@ -802,13 +802,13 @@ class AacStream final : public StreamingPcmSource {
     while (next_frame(at, &frame_at, &header, &length, &index)) {
       at = frame_at + length;
       if (rate_ == 0) {
-        if (!decoder_.init(index)) return false;
+        if (!decoder_.init(index)) [[unlikely]] return false;
         rate_ = decoder_.sample_rate();
         sampling_index_ = index;
       } else if (kSampleRates()[index] != rate_) {
         continue;
       }
-      if (counted % kIndexEvery == 0 && !index_.push_back(frame_at)) return false;
+      if (counted % kIndexEvery == 0 && !index_.push_back(frame_at)) [[unlikely]] return false;
       ++counted;
     }
     if (rate_ == 0 || counted == 0) return false;
@@ -816,7 +816,7 @@ class AacStream final : public StreamingPcmSource {
     cur_at_ = index_[0];
     cur_frame_ = 0;
     int16_t block[2048];
-    if (!decode_next(block)) return false;
+    if (!decode_next(block)) [[unlikely]] return false;
     channels_ = decoder_.channels();
     counted_ = counted;
     frames_ = counted * 1024;
@@ -833,12 +833,12 @@ class AacStream final : public StreamingPcmSource {
     if (k < cur_frame_ || k - cur_frame_ > 256) restart(k > kPrimeFrames ? k - kPrimeFrames : 0);
     int16_t block[2048];
     while (cur_frame_ < k)
-      if (!decode_next(block)) return false;
+      if (!decode_next(block)) [[unlikely]] return false;
     pcm_.clear();
     uint32_t got = 0;
     for (; got < 4 && cur_frame_ < counted_; ++got) {
       if (!decode_next(block)) break;
-      if (!pcm_.append(ConstByteView(reinterpret_cast<const uint8_t*>(block), uint64_t{1024} * channels_ * 2))) return false;
+      if (!pcm_.append(ConstByteView(reinterpret_cast<const uint8_t*>(block), uint64_t{1024} * channels_ * 2))) [[unlikely]] return false;
     }
     if (got == 0) return false;
     set_window(k * 1024, pcm_.view());
@@ -888,7 +888,7 @@ class AacStream final : public StreamingPcmSource {
       cur_at_ = at + length;
       if (aac::kSampleRates[index] != rate_) continue;
       const ConstByteView v = window_.from(at);
-      if (v.size() < length) return false;
+      if (v.size() < length) [[unlikely]] return false;
       if (!decoder_.decode_block(v.subview(header, length - header), block))
         for (int i = 0; i < 2048; ++i) block[i] = 0;
       ++cur_frame_;
@@ -910,7 +910,7 @@ class AacStream final : public StreamingPcmSource {
 
 UniquePointer<audio::IPcmSource> open_aac_stream(IByteSource& source, allocators::IAllocator& allocator) {
   UniquePointer<AacStream> stream = UniquePointer<AacStream>::make(allocator, source, allocator);
-  if (!stream || !stream->init()) return UniquePointer<audio::IPcmSource>();
+  if (!stream || !stream->init()) [[unlikely]] return UniquePointer<audio::IPcmSource>();
   return UniquePointer<audio::IPcmSource>(util::move(stream));
 }
 

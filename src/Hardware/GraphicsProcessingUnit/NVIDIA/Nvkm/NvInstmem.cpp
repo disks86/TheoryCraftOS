@@ -34,7 +34,7 @@ bool PraminWindow::place(uint64_t vram_address) {
 }
 
 bool PraminWindow::read32(uint64_t vram_address, uint32_t* value) {
-  if (!in_range(vram_address, 4)) return false;
+  if (!in_range(vram_address, 4)) [[unlikely]] return false;
   NvLockGuard guard(lock_);
   place(vram_address);
   *value = regs_.read32(kWindow + static_cast<uint32_t>(vram_address & (kWindowBytes - 1)));
@@ -42,7 +42,7 @@ bool PraminWindow::read32(uint64_t vram_address, uint32_t* value) {
 }
 
 bool PraminWindow::write32(uint64_t vram_address, uint32_t value) {
-  if (!in_range(vram_address, 4)) return false;
+  if (!in_range(vram_address, 4)) [[unlikely]] return false;
   NvLockGuard guard(lock_);
   place(vram_address);
   regs_.write32(kWindow + static_cast<uint32_t>(vram_address & (kWindowBytes - 1)), value);
@@ -50,7 +50,7 @@ bool PraminWindow::write32(uint64_t vram_address, uint32_t value) {
 }
 
 bool PraminWindow::fill32(uint64_t vram_address, uint64_t bytes, uint32_t value) {
-  if (!in_range(vram_address, bytes)) return false;
+  if (!in_range(vram_address, bytes)) [[unlikely]] return false;
   uint64_t at = vram_address;
   const uint64_t end = vram_address + bytes;
   while (at < end) {
@@ -118,7 +118,7 @@ Optional<uint64_t> NvInstmem::through_bar2(uint64_t vram_address) {
   piece.target = MemoryTarget::Vram;
   slots[victim].chunk = ~uint64_t{0};
   const uint64_t va = va_base_ + victim * kSlotBytes;
-  if (!bar_->bar2().map(va, piece, 0, kSlotBytes) || !bar_->bar2().flush()) return {};
+  if (!bar_->bar2().map(va, piece, 0, kSlotBytes) || !bar_->bar2().flush()) [[unlikely]] return {};
   slots[victim].chunk = chunk;
   ++remaps_;
   return va + (vram_address - chunk);

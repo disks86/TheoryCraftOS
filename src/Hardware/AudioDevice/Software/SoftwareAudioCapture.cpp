@@ -22,7 +22,7 @@ namespace hardware {
 
 bool SoftwareAudioCapture::start(allocators::IAllocator& allocator) {
   kernel::ScopedMutex guard(mutex_);
-  if (!ring_.allocate(allocator, kRingBytes)) return false;
+  if (!ring_.allocate(allocator, kRingBytes)) [[unlikely]] return false;
   last_us_ = clock_.now_us();
   fraction_ = 0;
   running_ = true;

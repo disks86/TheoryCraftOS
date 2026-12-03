@@ -49,10 +49,10 @@ bool unpack_name(ArrayView<const uint16_t> units, String* out, bool* table) {
   for (const uint16_t unit : *table ? units.subview(1) : units) {
     if (unit >= 0x3800 && unit < 0x4800) {
       const uint32_t packed = unit - 0x3800;
-      if (!append_code_point(out, name_character(packed & 0x3F)) || !append_code_point(out, name_character(packed >> 6))) return false;
+      if (!append_code_point(out, name_character(packed & 0x3F)) || !append_code_point(out, name_character(packed >> 6))) [[unlikely]] return false;
     } else if (unit >= 0x4800 && unit < 0x4840) {
-      if (!append_code_point(out, name_character(unit - 0x4800))) return false;
-    } else if (!append_code_point(out, unit)) {
+      if (!append_code_point(out, name_character(unit - 0x4800))) [[unlikely]] return false;
+    } else if (!append_code_point(out, unit)) [[unlikely]] {
       return false;
     }
   }
@@ -71,7 +71,7 @@ bool append_decoded(String* out, ConstByteView bytes, uint32_t code_page) {
       if (code_page != kCodePage1252 && code_page != 0) cp = 0xFFFD;
       else if (byte < 0xA0) cp = k1252[byte - 0x80] != 0 ? k1252[byte - 0x80] : 0xFFFD;
     }
-    if (!append_code_point(out, cp)) return false;
+    if (!append_code_point(out, cp)) [[unlikely]] return false;
   }
   return true;
 }
@@ -175,29 +175,29 @@ bool Database::open() {
 // and a count of uses for each string, whose bytes follow one another in "_StringData".
 bool Database::load_pool() {
   ByteBuffer pool(allocator_), data(allocator_);
-  if (!read_named("_StringPool", true, kMaxPoolBytes, &pool) || !read_named("_StringData", true, kMaxPoolBytes, &data) || pool.size() < 4) return false;
+  if (!read_named("_StringPool", true, kMaxPoolBytes, &pool) || !read_named("_StringData", true, kMaxPoolBytes, &data) || pool.size() < 4) [[unlikely]] return false;
   ByteReader in(pool.view());
   const uint32_t low = in.le16(), high = in.le16();
   const uint32_t code_page = low | ((high & 0x7FFF) << 16);
   string_bytes_ = (high & 0x8000) != 0 ? 3 : 2;
   pool_.clear();
   starts_.clear();
-  if (!starts_.push_back(0)) return false;      // (string 0 is "no string")
+  if (!starts_.push_back(0)) [[unlikely]] return false;      // (string 0 is "no string")
   uint64_t offset = 0;
   while (in.remaining() >= 4) {
     uint64_t length = in.le16();
     const uint32_t uses = in.le16();
-    if (!starts_.push_back(static_cast<uint32_t>(pool_.size()))) return false;
+    if (!starts_.push_back(static_cast<uint32_t>(pool_.size()))) [[unlikely]] return false;
     if (length == 0 && uses == 0) continue;      // (an unused number)
     if (length == 0) {      // a string of 64 KiB or more: its length is in the next pair
-      if (in.remaining() < 4) return false;
+      if (in.remaining() < 4) [[unlikely]] return false;
       const uint32_t length_low = in.le16(), length_high = in.le16();
       length = (uint64_t{length_high} << 16) + length_low;
     }
     ConstByteView bytes;
-    if (!data.view().try_subview(offset, length, &bytes)) return false;
+    if (!data.view().try_subview(offset, length, &bytes)) [[unlikely]] return false;
     offset += length;
-    if (!append_decoded(&pool_, bytes, code_page) || pool_.size() > kMaxPoolBytes) return false;
+    if (!append_decoded(&pool_, bytes, code_page) || pool_.size() > kMaxPoolBytes) [[unlikely]] return false;
   }
   return starts_.push_back(static_cast<uint32_t>(pool_.size()));
 }
@@ -205,21 +205,21 @@ bool Database::load_pool() {
 // "_Tables" lists the tables (a string number each); "_Columns" has a row for every column of every table: table, number, name, type.
 bool Database::load_tables() {
   ByteBuffer names(allocator_), columns(allocator_);
-  if (!read_named("_Tables", true, kMaxSchemaBytes, &names) || !read_named("_Columns", true, kMaxSchemaBytes, &columns)) return false;
+  if (!read_named("_Tables", true, kMaxSchemaBytes, &names) || !read_named("_Columns", true, kMaxSchemaBytes, &columns)) [[unlikely]] return false;
   const uint32_t sb = string_bytes_;
   const uint64_t table_count = names.size() / sb;
-  if (table_count > kMaxTables) return false;
+  if (table_count > kMaxTables) [[unlikely]] return false;
   // Which table a string number names (as its place in tables_ plus one; 0: none).
   List<uint32_t> owner(allocator_);
-  if (!owner.reserve(starts_.count())) return false;
+  if (!owner.reserve(starts_.count())) [[unlikely]] return false;
   for (uint64_t i = 0; i < starts_.count(); ++i)
-    if (!owner.push_back(0)) return false;
+    if (!owner.push_back(0)) [[unlikely]] return false;
   for (uint64_t i = 0; i < table_count; ++i) {
     const uint32_t id = cell_at(names.view(), i * sb, sb);
     UniquePointer<Table> table = UniquePointer<Table>::make(allocator_, allocator_, *this);
-    if (!table || !table->name_.assign(string(id))) return false;
+    if (!table || !table->name_.assign(string(id))) [[unlikely]] return false;
     if (id < owner.count() && owner[id] == 0) owner[id] = static_cast<uint32_t>(tables_.count() + 1);
-    if (!tables_.push_back(util::move(table))) return false;
+    if (!tables_.push_back(util::move(table))) [[unlikely]] return false;
   }
   const uint64_t row_bytes = uint64_t{sb} * 2 + 4, rows = columns.size() / row_bytes;
   for (uint64_t row = 0; row < rows; ++row) {
@@ -230,7 +230,7 @@ bool Database::load_tables() {
     if (table_id >= owner.count() || owner[table_id] == 0 || number == 0 || number > kMaxColumns) continue;
     Table& table = *tables_[owner[table_id] - 1];
     Table::Column column(allocator_);
-    if (!column.name.assign(string(name_id))) return false;
+    if (!column.name.assign(string(name_id))) [[unlikely]] return false;
     column.number = number;
     const bool binary = (type & ~uint32_t{kTypeNullable}) == (kTypeText | kTypeValid);      // (a stream: the cell only says whether there is one)
     column.text = (type & kTypeText) != 0 && !binary;
@@ -248,7 +248,7 @@ bool Database::load_tables() {
       row_width += column.width;
     }
     if (row_width == 0 || !stream_entry(table->name(), true)) continue;      // (a table without a stream has no rows)
-    if (!read_named(table->name(), true, kMaxTableBytes - total, &table->data_)) return false;
+    if (!read_named(table->name(), true, kMaxTableBytes - total, &table->data_)) [[unlikely]] return false;
     total += table->data_.size();
     table->rows_ = static_cast<uint32_t>(table->data_.size() / row_width);
   }
@@ -283,8 +283,8 @@ bool Database::load_summary() {
       if (end != StringView::npos) text = text.first(end);
       if (id == 7) {
         const uint64_t semicolon = text.find(';');
-        if (!platform_.assign((semicolon == StringView::npos ? text : text.first(semicolon)).trimmed())) return false;
-      } else if (!package_code_.assign(text.trimmed())) {
+        if (!platform_.assign((semicolon == StringView::npos ? text : text.first(semicolon)).trimmed())) [[unlikely]] return false;
+      } else if (!package_code_.assign(text.trimmed())) [[unlikely]] {
         return false;
       }
     } else if ((type == 3 || type == 2) && id == 15) {

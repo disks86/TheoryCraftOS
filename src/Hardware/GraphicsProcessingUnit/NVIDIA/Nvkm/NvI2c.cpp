@@ -60,7 +60,7 @@ I2cVariant i2c_variant_for(const Chip& chip) {
 }
 
 bool set_pad_mode(INvRegisters& regs, I2cVariant variant, uint8_t pad, PadMode mode) {
-  if (pad >= kMaxHybridPads) return false;
+  if (pad >= kMaxHybridPads) [[unlikely]] return false;
   uint32_t mode_reg, power_reg;
   switch (variant) {
     case I2cVariant::G94: case I2cVariant::Gf119: mode_reg = kG94PadMode; power_reg = kG94PadPower; break;
@@ -185,11 +185,11 @@ I2cStatus NvI2cBus::bit_read(bool* bit) {
 I2cStatus NvI2cBus::put_byte(uint8_t byte) {
   for (int i = 7; i >= 0; --i) {
     const I2cStatus s = bit_write((byte >> i) & 1);
-    if (s != I2cStatus::Ok) return s;
+    if (s != I2cStatus::Ok) [[unlikely]] return s;
   }
   bool nack = true;
   const I2cStatus s = bit_read(&nack);
-  if (s != I2cStatus::Ok) return s;
+  if (s != I2cStatus::Ok) [[unlikely]] return s;
   return nack ? I2cStatus::Nack : I2cStatus::Ok;
 }
 
@@ -198,7 +198,7 @@ I2cStatus NvI2cBus::get_byte(uint8_t* byte, bool last) {
   for (int i = 7; i >= 0; --i) {
     bool bit = false;
     const I2cStatus s = bit_read(&bit);
-    if (s != I2cStatus::Ok) return s;
+    if (s != I2cStatus::Ok) [[unlikely]] return s;
     value = static_cast<uint8_t>(value | (bit ? 1u << i : 0u));
   }
   *byte = value;

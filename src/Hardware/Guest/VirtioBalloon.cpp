@@ -40,7 +40,7 @@ void VirtioBalloon::write_actual() const {
 uint32_t VirtioBalloon::target_pages() const { return read_config32(kConfigNumPages); }
 
 bool VirtioBalloon::initialize() {
-  if (!transport_.initialize() || !transport_.setup_queue(0, &inflate_) || !transport_.setup_queue(1, &deflate_)) {
+  if (!transport_.initialize() || !transport_.setup_queue(0, &inflate_) || !transport_.setup_queue(1, &deflate_)) [[unlikely]] {
     shutdown();
     return false;
   }

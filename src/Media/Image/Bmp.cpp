@@ -77,7 +77,7 @@ bool decode_bmp(ConstByteView data, Image* out) {
     if (compression == 3 || compression == 6) {
       uint64_t at = 54;  // after a 40-byte header the masks follow it; in larger headers they are inside
       if (dib == 40) header_end += (compression == 6 ? 16 : 12);
-      if (at + 12 > data.size()) return false;
+      if (at + 12 > data.size()) [[unlikely]] return false;
       red.set(le32(data, at));
       green.set(le32(data, at + 4));
       blue.set(le32(data, at + 8));
@@ -99,14 +99,14 @@ bool decode_bmp(ConstByteView data, Image* out) {
     const uint32_t entry = dib == 12 ? 3 : 4;
     uint32_t count = colors_used ? colors_used : 1u << bpp;
     if (count > 256) count = 256;
-    if (header_end + uint64_t{count} * entry > data.size()) return false;
+    if (header_end + uint64_t{count} * entry > data.size()) [[unlikely]] return false;
     for (uint32_t i = 0; i < count; ++i) {
       const uint8_t* p = data.data() + header_end + uint64_t{i} * entry;
       palette[i] = 0xFF000000u | (uint32_t{p[2]} << 16) | (uint32_t{p[1]} << 8) | p[0];
     }
   }
-  if (pixel_offset > data.size()) return false;
-  if (!out->create(w, rows, 1)) return false;
+  if (pixel_offset > data.size()) [[unlikely]] return false;
+  if (!out->create(w, rows, 1)) [[unlikely]] return false;
   ArrayView<uint32_t> pixels = out->frame(0);
   auto row_of = [&](uint32_t y) { return top_down ? y : rows - 1 - y; };  // file row y to picture row
 
@@ -145,7 +145,7 @@ bool decode_bmp(ConstByteView data, Image* out) {
   }
 
   const uint64_t stride = ((uint64_t{w} * bpp + 31) / 32) * 4;
-  if (pixel_offset + stride * rows > data.size()) {
+  if (pixel_offset + stride * rows > data.size()) [[unlikely]] {
     out->clear();
     return false;
   }

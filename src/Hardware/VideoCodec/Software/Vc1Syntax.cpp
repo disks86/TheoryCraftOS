@@ -245,7 +245,7 @@ bool Core::setup_sequence() {
   const int mbw = (seq_.width + 15) >> 4, mbh = (seq_.height + 15) >> 4;
   seq_.mb_width = mbw;
   seq_.mb_height = mbh;
-  if (!build_vlcs()) return false;
+  if (!build_vlcs()) [[unlikely]] return false;
   if (mbw != mb_w_ || mbh != mb_h_ || qscale_.size() == 0) {
     const uint64_t mbs = static_cast<uint64_t>(mbw) * static_cast<uint64_t>(mbh);
     const uint64_t b8 = 4 * mbs;
@@ -257,7 +257,7 @@ bool Core::setup_sequence() {
               uvmv_.alloc(allocator_, mbs * 2) && uvmv_f_.alloc(allocator_, mbs) &&
               dc_[0].alloc(allocator_, b8) && dc_[1].alloc(allocator_, mbs) && dc_[2].alloc(allocator_, mbs) && ac_[0].alloc(allocator_, b8 * 16) &&
               ac_[1].alloc(allocator_, mbs * 16) && ac_[2].alloc(allocator_, mbs * 16) && coded_.alloc(allocator_, b8) && blocks_.alloc(allocator_, mbs * 6 * 64);
-    if (!ok) return false;
+    if (!ok) [[unlikely]] return false;
     mb_w_ = mbw;
     mb_h_ = mbh;
     mb_rows_ = mbh;
@@ -291,13 +291,13 @@ bool Core::configure(ConstByteView extradata, uint32_t width, uint32_t height) {
     seq_.width = static_cast<int>(width);
     seq_.height = static_cast<int>(height);
     BitReader br(extradata.first(4));
-    if (!parse_sequence_sm(br)) return false;
+    if (!parse_sequence_sm(br)) [[unlikely]] return false;
     have_seq_ = true;
     return setup_sequence();
   }
   // Advanced profile: units with start codes.
   Buf<uint8_t> scratch;
-  if (!scratch.alloc(allocator_, extradata.size() + 8)) return false;
+  if (!scratch.alloc(allocator_, extradata.size() + 8)) [[unlikely]] return false;
   bool any = false;
   uint64_t i = next_start_code(extradata, 0);
   while (i < extradata.size()) {
@@ -308,11 +308,11 @@ bool Core::configure(ConstByteView extradata, uint32_t width, uint32_t height) {
       const uint64_t n = unescape(unit, ByteView(scratch.data(), scratch.size()));
       BitReader br(ConstByteView(scratch.data(), n));
       if (code == kCodeSequence) {
-        if (!parse_sequence_adv(br)) return false;
+        if (!parse_sequence_adv(br)) [[unlikely]] return false;
         have_seq_ = true;
         any = true;
       } else if (code == kCodeEntryPoint) {
-        if (!parse_entry_point(br)) return false;
+        if (!parse_entry_point(br)) [[unlikely]] return false;
       }
     }
     i = end;
@@ -714,7 +714,7 @@ bool Core::parse_picture_header(BitReader& br, HeaderAt at) {
   // Which field this is: the top one is first when TFF is set.
   if (field_mode_) cur_field_ = h.tff == second_field_ ? 1 : 0;
   const int pqindex = static_cast<int>(br.get(5));
-  if (!pqindex) return false;
+  if (!pqindex) [[unlikely]] return false;
   h.pqindex = pqindex;
   h.pq = kPquantTable[(seq_.quantizer_mode == kQuantFrameImplicit ? 0 : 1) * 32 + pqindex];
   h.halfpq = pqindex < 9 ? br.bit() != 0 : false;
@@ -793,7 +793,7 @@ bool Core::parse_picture_header(BitReader& br, HeaderAt at) {
         init_lut(pic_.lumscale, pic_.lumshift, ic_last_, 1, true);
         ic_last_.use = true;
       }
-      if (!decode_bitplane(br, &plane_skip_, &pic_.skip_raw)) return false;
+      if (!decode_bitplane(br, &plane_skip_, &pic_.skip_raw)) [[unlikely]] return false;
       pic_.mbmodetab = static_cast<int>(br.get(2));
       pic_.imvtab = static_cast<int>(br.get(2));
       pic_.icbptab = static_cast<int>(br.get(3));
@@ -801,7 +801,7 @@ bool Core::parse_picture_header(BitReader& br, HeaderAt at) {
       if (pic_.fourmvswitch) pic_.fourmvbptab = static_cast<int>(br.get(2));
       pic_.quarter_sample = true;
       pic_.mspel = true;
-      if (seq_.dquant && !decode_dquant(br)) return false;
+      if (seq_.dquant && !decode_dquant(br)) [[unlikely]] return false;
       read_transform_info();
     } else {
       const int lowquant = pic_.pq > 12 ? 0 : 1;
@@ -861,14 +861,14 @@ bool Core::parse_picture_header(BitReader& br, HeaderAt at) {
         if (mixed) pic_.fourmvbptab = static_cast<int>(br.get(2));
       } else {
         if (mixed) {
-          if (!decode_bitplane(br, &plane_mvtype_, &pic_.mv_type_raw)) return false;
+          if (!decode_bitplane(br, &plane_mvtype_, &pic_.mv_type_raw)) [[unlikely]] return false;
         } else {
           pic_.mv_type_raw = false;
           plane_mvtype_.fill(0);
         }
-        if (!read_planes_and_tables()) return false;
+        if (!read_planes_and_tables()) [[unlikely]] return false;
       }
-      if (seq_.dquant && !decode_dquant(br)) return false;
+      if (seq_.dquant && !decode_dquant(br)) [[unlikely]] return false;
       read_transform_info();
     }
   } else if (type == kPictureB) {
@@ -893,8 +893,8 @@ bool Core::parse_picture_header(BitReader& br, HeaderAt at) {
       pic_.mv_mode = pic_.mv_mode2 = kMv1Mv;
       pic_.quarter_sample = true;
       pic_.mspel = true;
-      if (!decode_bitplane(br, &plane_direct_, &pic_.direct_raw)) return false;
-      if (!decode_bitplane(br, &plane_skip_, &pic_.skip_raw)) return false;
+      if (!decode_bitplane(br, &plane_direct_, &pic_.direct_raw)) [[unlikely]] return false;
+      if (!decode_bitplane(br, &plane_skip_, &pic_.skip_raw)) [[unlikely]] return false;
       pic_.mbmodetab = static_cast<int>(br.get(2));
       pic_.imvtab = static_cast<int>(br.get(2));
       pic_.icbptab = static_cast<int>(br.get(3));
@@ -906,7 +906,7 @@ bool Core::parse_picture_header(BitReader& br, HeaderAt at) {
       pic_.mv_mode = kMvPmodeTable2[lowquant * 4 + br.unary(1, 3)];
       pic_.quarter_sample = pic_.mv_mode == kMv1Mv || pic_.mv_mode == kMvMixed;
       pic_.mspel = pic_.mv_mode != kMv1MvHpelBilin;
-      if (!decode_bitplane(br, &plane_forward_, &pic_.forward_raw)) return false;
+      if (!decode_bitplane(br, &plane_forward_, &pic_.forward_raw)) [[unlikely]] return false;
       pic_.mbmodetab = static_cast<int>(br.get(3));
       pic_.imvtab = static_cast<int>(br.get(3));
       pic_.icbptab = static_cast<int>(br.get(3));
@@ -916,20 +916,20 @@ bool Core::parse_picture_header(BitReader& br, HeaderAt at) {
       pic_.mv_mode = br.bit() ? kMv1Mv : kMv1MvHpelBilin;
       pic_.quarter_sample = pic_.mv_mode == kMv1Mv;
       pic_.mspel = pic_.quarter_sample;
-      if (!decode_bitplane(br, &plane_direct_, &pic_.direct_raw)) return false;
-      if (!read_planes_and_tables()) return false;
+      if (!decode_bitplane(br, &plane_direct_, &pic_.direct_raw)) [[unlikely]] return false;
+      if (!read_planes_and_tables()) [[unlikely]] return false;
     }
-    if (seq_.dquant && !decode_dquant(br)) return false;
+    if (seq_.dquant && !decode_dquant(br)) [[unlikely]] return false;
     read_transform_info();
   } else if (adv) {   // I and BI of the Advanced profile
     // FIELDTX (interlaced frame pictures): which macroblocks have their luma blocks as fields.
     pic_.fieldtx_raw = false;
-    if (frame_interlace() && !decode_bitplane(br, &plane_fieldtx_, &pic_.fieldtx_raw)) return false;
-    if (!decode_bitplane(br, &plane_acpred_, &pic_.acpred_raw)) return false;
+    if (frame_interlace() && !decode_bitplane(br, &plane_fieldtx_, &pic_.fieldtx_raw)) [[unlikely]] return false;
+    if (!decode_bitplane(br, &plane_acpred_, &pic_.acpred_raw)) [[unlikely]] return false;
     pic_.condover = kCondOverNone;
     if (seq_.overlap && pic_.pq <= 8) {
       pic_.condover = br.decode012();
-      if (pic_.condover == kCondOverSelect && !decode_bitplane(br, &plane_overflags_, &pic_.overflags_raw)) return false;
+      if (pic_.condover == kCondOverSelect && !decode_bitplane(br, &plane_overflags_, &pic_.overflags_raw)) [[unlikely]] return false;
     }
   }
   pic_.c_ac_table_index = br.decode012();
@@ -940,7 +940,7 @@ bool Core::parse_picture_header(BitReader& br, HeaderAt at) {
     pic_.range_y <<= 1;
   }
   pic_.dc_table_index = br.bit();
-  if (adv && (type == kPictureI || type == kPictureBI) && seq_.dquant && !decode_dquant(br)) return false;
+  if (adv && (type == kPictureI || type == kPictureBI) && seq_.dquant && !decode_dquant(br)) [[unlikely]] return false;
   return !br.error();
 }
 
@@ -1025,7 +1025,7 @@ bool Core::start_picture() {
   if (p->width != static_cast<int>(w) || p->height != static_cast<int>(h) || p->plane[0].size() != w * h || p->direct_mv.size() != mbs * 2 || (fields && p->mb_flags.size() != mbs) ||
       (frame && p->direct_mv_bottom.size() != mbs * 2)) {
     if (!p->plane[0].alloc(allocator_, w * h) || !p->plane[1].alloc(allocator_, w * h / 4) || !p->plane[2].alloc(allocator_, w * h / 4) ||
-        !p->direct_mv.alloc(allocator_, mbs * 2) || (fields && !p->mb_flags.alloc(allocator_, mbs)) || (frame && !p->direct_mv_bottom.alloc(allocator_, mbs * 2)))
+        !p->direct_mv.alloc(allocator_, mbs * 2) || (fields && !p->mb_flags.alloc(allocator_, mbs)) || (frame && !p->direct_mv_bottom.alloc(allocator_, mbs * 2))) [[unlikely]]
       return false;
     p->width = static_cast<int>(w);
     p->height = static_cast<int>(h);
@@ -1053,7 +1053,7 @@ bool Core::start_picture() {
   for (int c = 0; c < 3; ++c) {
     if (!mapped) {
       p->out_plane[c].release();
-    } else if (p->out_plane[c].size() != p->plane[c].size() && !p->out_plane[c].alloc(allocator_, p->plane[c].size())) {
+    } else if (p->out_plane[c].size() != p->plane[c].size() && !p->out_plane[c].alloc(allocator_, p->plane[c].size())) [[unlikely]] {
       return false;
     }
   }
@@ -1089,11 +1089,11 @@ void Core::reset_picture_state() {
 
 bool Core::decode(ConstByteView data, int64_t pts) {
   pts_ = pts;
-  if (data.size() < 1) return false;
+  if (data.size() < 1) [[unlikely]] return false;
   // Units: start code delimited (Advanced profile), or one frame as it is.
   const bool coded = data.size() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1;
   Buf<uint8_t> scratch;
-  if (!scratch.alloc(allocator_, data.size() + 8)) return false;
+  if (!scratch.alloc(allocator_, data.size() + 8)) [[unlikely]] return false;
   bool have_frame = false;
   List<Part> parts(allocator_);
   List<ConstByteView> units(allocator_);
@@ -1111,7 +1111,7 @@ bool Core::decode(ConstByteView data, int64_t pts) {
     frame.data = seq_.profile == kAdvanced ? stash(data) : data;
     frame.raw = data;
     have_frame = true;
-    if (!parts.push_back(frame) || !units.push_back(data)) return false;
+    if (!parts.push_back(frame) || !units.push_back(data)) [[unlikely]] return false;
   } else {
     uint64_t i = 0;
     while (i < data.size()) {
@@ -1127,15 +1127,15 @@ bool Core::decode(ConstByteView data, int64_t pts) {
       ConstByteView whole = data.subview(start, end - start);
       if (code == kCodeSequence) {
         BitReader br(stash(unit));
-        if (!parse_sequence_adv(br)) return false;
+        if (!parse_sequence_adv(br)) [[unlikely]] return false;
         have_seq_ = true;
-        if (!setup_sequence()) return false;
+        if (!setup_sequence()) [[unlikely]] return false;
       } else if (code == kCodeEntryPoint) {
         BitReader br(stash(unit));
         const int w = seq_.width, h = seq_.height;
-        if (!parse_entry_point(br)) return false;
+        if (!parse_entry_point(br)) [[unlikely]] return false;
         if (seq_.width != w || seq_.height != h || !sequence_ok_) {
-          if (!setup_sequence()) return false;
+          if (!setup_sequence()) [[unlikely]] return false;
         }
       } else if (code == kCodeFrame || code == kCodeSlice || code == kCodeField) {
         // The frame, its slices and (field interlace) the second field, in order. A second frame is not this one's.
@@ -1150,7 +1150,7 @@ bool Core::decode(ConstByteView data, int64_t pts) {
         part.code = code;
         part.data = stash(unit);
         part.raw = whole;
-        if (!parts.push_back(part) || !units.push_back(whole)) return false;
+        if (!parts.push_back(part) || !units.push_back(whole)) [[unlikely]] return false;
       }
       i = end;
     }
@@ -1162,7 +1162,7 @@ bool Core::decode(ConstByteView data, int64_t pts) {
 bool Core::decode_frame(ArrayView<const Part> parts, ArrayView<const ConstByteView> raw_units) {
   BitReader br(parts[0].data);
   second_field_ = false;
-  if (!parse_picture_header(br, HeaderAt::Frame)) return false;
+  if (!parse_picture_header(br, HeaderAt::Frame)) [[unlikely]] return false;
   // (DXVA: the rounding control of a Simple or Main profile picture is the one the program says; it follows from pictures the decoder may not have seen)
   if (ext_ && ext_->rnd >= 0 && seq_.profile != kAdvanced) pic_.rnd = ext_->rnd & 1;
   // (DXVA: the caller says whether the picture is a frame or the first field of a field pair; the bitstream must agree)
@@ -1192,7 +1192,7 @@ bool Core::decode_frame(ArrayView<const Part> parts, ArrayView<const ConstByteVi
     }
   }
   prepare_range_scaling();
-  if (!start_picture()) return false;
+  if (!start_picture()) [[unlikely]] return false;
   if (pic_.type == kPictureI) need_intra_ = false;
   if (pic_.skipped) {
     // The picture repeats the one before it.
@@ -1201,7 +1201,7 @@ bool Core::decode_frame(ArrayView<const Part> parts, ArrayView<const ConstByteVi
   } else if (pic_.fcm == kFcmFieldInterlace && !offloaded_) {
     // Two field pictures; what describes the frame afterwards is its first field's header.
     const PictureHeader frame_header = pic_;
-    if (!decode_field_pair(br, parts, ext_ && ext_->part == ExternalPicture::Part::FirstField)) return false;
+    if (!decode_field_pair(br, parts, ext_ && ext_->part == ExternalPicture::Part::FirstField)) [[unlikely]] return false;
     pic_ = frame_header;
     field_mode_ = false;
     second_field_ = false;
@@ -1220,11 +1220,11 @@ bool Core::walk_progressive_slices(BitReader& br, ArrayView<const Part> parts) {
   unit_infos_.clear();
   UnitInfo first;
   first.mb_bit_offset = static_cast<uint32_t>(br.position());
-  if (!unit_infos_.push_back(first)) return false;
+  if (!unit_infos_.push_back(first)) [[unlikely]] return false;
   // The slices, in order (a field unit of a field pair that an engine decodes is the engine's).
   List<ConstByteView> slice_list(allocator_);
   for (const Part& p : parts)
-    if (p.code == kCodeSlice && !slice_list.push_back(p.data)) return false;
+    if (p.code == kCodeSlice && !slice_list.push_back(p.data)) [[unlikely]] return false;
   const ArrayView<ConstByteView> slices = slice_list.view();
   const int slice_count = static_cast<int>(slices.size());
   for (int s = 0; s <= slice_count; ++s) {
@@ -1234,12 +1234,12 @@ bool Core::walk_progressive_slices(BitReader& br, ArrayView<const Part> parts) {
       sbr = BitReader(slices[static_cast<uint64_t>(s - 1)]);
       start_row = static_cast<int>(sbr.get(9));
       if (sbr.bit()) {
-        if (!parse_picture_header(sbr, HeaderAt::Slice)) return false;
+        if (!parse_picture_header(sbr, HeaderAt::Slice)) [[unlikely]] return false;
       }
       UnitInfo info;
       info.start_row = start_row;
       info.mb_bit_offset = static_cast<uint32_t>(sbr.position());
-      if (!unit_infos_.push_back(info)) return false;
+      if (!unit_infos_.push_back(info)) [[unlikely]] return false;
     }
     if (offloaded_) continue;
     if (s < slice_count) {
@@ -1318,7 +1318,7 @@ bool Core::decode_field_pair(BitReader& br, ArrayView<const Part> parts, bool fi
     UnitInfo info;
     info.start_row = i == 0 ? 0 : address(i - 1);
     info.mb_bit_offset = static_cast<uint32_t>(rbr.position());
-    if (!unit_infos_.push_back(info)) return false;
+    if (!unit_infos_.push_back(info)) [[unlikely]] return false;
     int start = i == 0 ? 0 : address(i - 1) % rows;
     if (start < 0) start = 0;
     int end;
@@ -1378,7 +1378,7 @@ bool Core::decode_second_field_external(ArrayView<const Part> parts, const Pictu
     BitReader rbr(parts[i].data);
     int start = 0;
     if (i == 0) {
-      if (!parse_picture_header(rbr, HeaderAt::SecondField)) return false;
+      if (!parse_picture_header(rbr, HeaderAt::SecondField)) [[unlikely]] return false;
     } else {
       if (parts[i].code != kCodeSlice) return false;
       start = static_cast<int>(rbr.get(9)) - rows;
@@ -1388,7 +1388,7 @@ bool Core::decode_second_field_external(ArrayView<const Part> parts, const Pictu
     UnitInfo info;
     info.start_row = start + rows;
     info.mb_bit_offset = static_cast<uint32_t>(rbr.position());
-    if (!unit_infos_.push_back(info)) return false;
+    if (!unit_infos_.push_back(info)) [[unlikely]] return false;
     int end = address(i + 1) - rows;
     if (end > rows) end = rows;
     if (end <= start) continue;
@@ -1477,16 +1477,16 @@ Core::ExternalStatus Core::decode_external(const SequenceHeader& seq, ConstByteV
   pair_open_ = false;
   pair_target_ = nullptr;
   pic_ = PictureHeader();
-  if (!picture.target || data.empty()) return ExternalStatus::BadPicture;
-  if (second && !pair_ok) return ExternalStatus::Structure;
+  if (!picture.target || data.empty()) [[unlikely]] return ExternalStatus::BadPicture;
+  if (second && !pair_ok) [[unlikely]] return ExternalStatus::Structure;
   offload_ = nullptr;
   observer_ = nullptr;
   seq_ = seq;
   seq_.valid = true;
   have_seq_ = true;
-  if (!setup_sequence()) return ExternalStatus::BadSequence;
+  if (!setup_sequence()) [[unlikely]] return ExternalStatus::BadSequence;
   Buf<uint8_t> scratch;
-  if (!scratch.alloc(allocator_, data.size() + 8)) return ExternalStatus::NoMemory;
+  if (!scratch.alloc(allocator_, data.size() + 8)) [[unlikely]] return ExternalStatus::NoMemory;
   List<Part> parts(allocator_);
   List<ConstByteView> units(allocator_);
   bool have_frame = false;
@@ -1501,7 +1501,7 @@ Core::ExternalStatus Core::decode_external(const SequenceHeader& seq, ConstByteV
   // The unit that starts the picture: the frame's (0D), or a second field's (0C).
   const uint32_t first_code = second ? kCodeField : kCodeFrame;
   const bool coded = adv && data.size() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1;
-  if (second && !adv) return ExternalStatus::Structure;
+  if (second && !adv) [[unlikely]] return ExternalStatus::Structure;
   uint64_t i = 0;
   if (!coded) {
     // The first unit without its start code: up to the first start code (Advanced profile: its slices may follow behind theirs), or all of it.
@@ -1512,7 +1512,7 @@ Core::ExternalStatus Core::decode_external(const SequenceHeader& seq, ConstByteV
     frame.data = adv ? stash(whole) : whole;
     frame.raw = whole;
     have_frame = true;
-    if (!parts.push_back(frame) || !units.push_back(whole)) return ExternalStatus::NoMemory;
+    if (!parts.push_back(frame) || !units.push_back(whole)) [[unlikely]] return ExternalStatus::NoMemory;
     i = end;
   }
   while (i < data.size()) {
@@ -1529,8 +1529,8 @@ Core::ExternalStatus Core::decode_external(const SequenceHeader& seq, ConstByteV
     if (code == kCodeFrame || code == kCodeField || code == kCodeSlice) {
       if (code != kCodeSlice) {
         if (have_frame) break;   // (another frame or field: not this picture's)
-        if (code != first_code) return ExternalStatus::Structure;
-      } else if (!have_frame) {
+        if (code != first_code) [[unlikely]] return ExternalStatus::Structure;
+      } else if (!have_frame) [[unlikely]] {
         return ExternalStatus::BadPicture;
       }
       have_frame = true;
@@ -1538,12 +1538,12 @@ Core::ExternalStatus Core::decode_external(const SequenceHeader& seq, ConstByteV
       part.code = code;
       part.data = stash(unit);
       part.raw = whole;
-      if (!parts.push_back(part) || !units.push_back(whole)) return ExternalStatus::NoMemory;
+      if (!parts.push_back(part) || !units.push_back(whole)) [[unlikely]] return ExternalStatus::NoMemory;
     }
     // (sequence headers, entry points, end of sequence and user data: the parameters are `seq`)
     i = end;
   }
-  if (!have_frame) return ExternalStatus::BadPicture;
+  if (!have_frame) [[unlikely]] return ExternalStatus::BadPicture;
   ext_ = &picture;
   bool ok;
   if (second) {
@@ -1568,10 +1568,10 @@ Core::ExternalStatus Core::decode_external(const SequenceHeader& seq, ConstByteV
   anchor_[0] = anchor_[1] = nullptr;
   cur_ = nullptr;
   *header = pic_;
-  if (!ok) {
+  if (!ok) [[unlikely]] {
     const bool field = pic_.fcm == kFcmFieldInterlace;
-    if (!second && pic_.pqindex != 0 && field != (picture.part == PicturePart::FirstField)) return ExternalStatus::Structure;
-    if (!second && pic_.skipped && picture.part == PicturePart::FirstField) return ExternalStatus::Structure;
+    if (!second && pic_.pqindex != 0 && field != (picture.part == PicturePart::FirstField)) [[unlikely]] return ExternalStatus::Structure;
+    if (!second && pic_.skipped && picture.part == PicturePart::FirstField) [[unlikely]] return ExternalStatus::Structure;
     return ExternalStatus::BadPicture;
   }
   // The tables after the picture: a P picture's compensation of its forward reference (and the second field's of the first), kept with the pictures. A skipped

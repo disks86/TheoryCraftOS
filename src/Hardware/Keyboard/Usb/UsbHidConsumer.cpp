@@ -33,7 +33,7 @@ bool UsbHidConsumer::initialize() {
   const uint16_t want = interface_.report_descriptor_length < sizeof(descriptor) ? interface_.report_descriptor_length : sizeof(descriptor);
   if (!host_.control_in(port_, kClassInterfaceIn, kRequestGetDescriptor, uint16_t{kDescriptorReport} << 8, interface_.number, ByteView(descriptor).first(want))) return false;
   hid::ReportMap map;
-  if (!hid::parse_report_map(ConstByteView(descriptor).first(want), &map)) return false;
+  if (!hid::parse_report_map(ConstByteView(descriptor).first(want), &map)) [[unlikely]] return false;
   const hid::InputReport* report = map.find_application(0x0C, 1);
   if (!report || !decoder_.init(*report) || !decoder_.valid()) return false;
   report_id_ = report->id;

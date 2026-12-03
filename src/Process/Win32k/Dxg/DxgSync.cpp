@@ -49,16 +49,16 @@ constexpr uint32_t kFlagShared = 1u << 0, kFlagNtSecuritySharing = 1u << 1, kFla
 uint32_t create_sync(Session& s, Call& call, uint64_t arg, dxgk::Handle device, dxgk::SyncType type, uint64_t initial, uint64_t limit, uint64_t handle_offset, bool nt_shareable = false) {
   Locked g(s);
   ProcessState& ps = s.state();
-  if (!ps.find_device(device)) return status::kInvalidHandle;
+  if (!ps.find_device(device)) [[unlikely]] return status::kInvalidHandle;
   dxgk::Handle sync = 0;
   uint32_t st = s.kernel().create_sync(s.pid(), device, type, initial, limit, &sync);
-  if (st != status::kSuccess) return st;
+  if (st != status::kSuccess) [[unlikely]] return st;
   SyncRecord rec;
   rec.handle = sync;
   rec.device = device;
   rec.type = type;
   rec.nt_shareable = nt_shareable;
-  if (!ps.syncs.push_back(rec)) {
+  if (!ps.syncs.push_back(rec)) [[unlikely]] {
     s.kernel().destroy_sync(s.pid(), sync);
     return status::kNoMemory;
   }
@@ -72,7 +72,7 @@ uint32_t create_sync(Session& s, Call& call, uint64_t arg, dxgk::Handle device, 
 
 uint32_t create_synchronization_object(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_create_sync)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_create_sync)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(0);
   const uint32_t type = b.u32(4);
   if (device == 0) return kStatusInvalidParameter;
@@ -95,7 +95,7 @@ uint32_t create_synchronization_object(Session& s, Call& call, uint64_t arg) {
 
 uint32_t create_synchronization_object2(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_create_sync2)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_create_sync2)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(0);
   const uint32_t type = b.u32(8);
   const uint32_t flags = b.u32(12);
@@ -122,7 +122,7 @@ uint32_t create_synchronization_object2(Session& s, Call& call, uint64_t arg) {
 
 uint32_t destroy_synchronization_object(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_handle)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_handle)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle sync = b.u32(0);
   if (sync == 0) return kStatusInvalidParameter;
   Locked g(s);
@@ -145,7 +145,7 @@ bool read_handles_and_values(Session& s, Call& call, uint64_t handles_ptr, uint6
 
 uint32_t signal_from_cpu(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_signal_from_cpu)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_signal_from_cpu)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(0);
   const uint32_t count = b.u32(4);
   const uint64_t handles_ptr = b.u64(8), values_ptr = b.u64(16);
@@ -158,7 +158,7 @@ uint32_t signal_from_cpu(Session& s, Call& call, uint64_t arg) {
 
 uint32_t wait_from_cpu(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_wait_from_cpu)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_wait_from_cpu)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(0);
   const uint32_t count = b.u32(4);
   const uint64_t handles_ptr = b.u64(8), values_ptr = b.u64(16), event = b.u64(24);
@@ -188,7 +188,7 @@ bool sync_type(Session& s, dxgk::Handle handle, dxgk::SyncType* type) {
 uint32_t queue_objects(Session& s, dxgk::Handle context, const List<dxgk::Handle>& handles, const List<uint64_t>* values, uint64_t single_value, bool use_single, bool signal) {
   for (dxgk::Handle h : handles.view()) {
     dxgk::SyncType type;
-    if (!sync_type(s, h, &type)) return status::kInvalidHandle;
+    if (!sync_type(s, h, &type)) [[unlikely]] return status::kInvalidHandle;
     if (!values && !use_single && type == dxgk::SyncType::Fence) return kStatusInvalidParameter;      // (a fence needs the value the legacy interface has no field for)
   }
   uint32_t st = status::kSuccess;
@@ -201,7 +201,7 @@ uint32_t queue_objects(Session& s, dxgk::Handle context, const List<dxgk::Handle
 
 uint32_t gpu_inline(Session& s, Call& call, uint64_t arg, bool signal, bool with_value, uint64_t value_offset, uint64_t size) {
   UserBlock b;
-  if (!b.load(call, arg, size)) return load_failure(arg);
+  if (!b.load(call, arg, size)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle context = b.u32(0);
   const uint32_t count = b.u32(4);
   if (context == 0 || count == 0 || count > kMaxObjectsPerSync) return kStatusInvalidParameter;
@@ -216,7 +216,7 @@ uint32_t wait_object(Session& s, Call& call, uint64_t arg) { return gpu_inline(s
 // FromGpu: the handle array and the array of fence values are in the caller's memory.
 uint32_t gpu_arrays(Session& s, Call& call, uint64_t arg, bool signal) {
   UserBlock b;
-  if (!b.load(call, arg, sizeof_signal_from_gpu)) return load_failure(arg);
+  if (!b.load(call, arg, sizeof_signal_from_gpu)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle context = b.u32(0);
   const uint32_t count = b.u32(4);
   const uint64_t handles_ptr = b.u64(8), values_ptr = b.u64(16);

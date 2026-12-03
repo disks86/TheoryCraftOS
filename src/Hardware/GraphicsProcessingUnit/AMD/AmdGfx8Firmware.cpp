@@ -61,22 +61,22 @@ bool amd_gfx8_parse_firmware(ConstByteView file, AmdGfx8Block block, AmdGfx8Imag
   const uint32_t ucode_size = in.le32();
   const uint32_t array_offset = in.le32();
   in.le32();                                   // crc32
-  if (!in.ok()) return false;
+  if (!in.ok()) [[unlikely]] return false;
   // amdgpu_ucode_validate: the header says how big the file is, and the file is that big.
-  if (size_bytes > file.size() || size_bytes > kMaxFirmwareBytes) return false;
+  if (size_bytes > file.size() || size_bytes > kMaxFirmwareBytes) [[unlikely]] return false;
   const uint32_t major = header_version & 0xFFFF;
   if (major != (block == AmdGfx8Block::RlcG ? 2u : 1u)) return false;
   if (header_size < (is_cp_block(block) ? kGfxHeaderBytes : kCommonHeaderBytes) || header_size > size_bytes) return false;
   // The ucode array: whole dwords, inside the file, after the header.
   if (ucode_size == 0 || (ucode_size & 3) != 0 || array_offset < header_size || (array_offset & 3) != 0) return false;
-  if (array_offset > size_bytes || ucode_size > size_bytes - array_offset) return false;
+  if (array_offset > size_bytes || ucode_size > size_bytes - array_offset) [[unlikely]] return false;
 
   AmdGfx8Image result;
   result.version = ucode_version;
   if (block != AmdGfx8Block::RlcG) {
     in.seek(32);
     result.feature_version = in.le32();
-    if (!in.ok()) return false;
+    if (!in.ok()) [[unlikely]] return false;
   }
   result.ucode = file.subview(array_offset, ucode_size);
   if (block == AmdGfx8Block::CpMec || block == AmdGfx8Block::CpMec2) {
@@ -84,7 +84,7 @@ bool amd_gfx8_parse_firmware(ConstByteView file, AmdGfx8Block block, AmdGfx8Imag
     in.le32();   // ucode_feature_version
     const uint32_t jt_offset = in.le32();
     const uint32_t jt_size = in.le32();
-    if (!in.ok()) return false;
+    if (!in.ok()) [[unlikely]] return false;
     const uint32_t dwords = ucode_size / 4;
     if (jt_size == 0 || jt_offset > dwords || jt_size > dwords - jt_offset) return false;
     result.jump_table_offset_bytes = jt_offset * 4;

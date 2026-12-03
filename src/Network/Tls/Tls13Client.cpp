@@ -134,7 +134,7 @@ bool Tls13Client::make_share(uint16_t group, Share* share) {
 
 bool Tls13Client::start() {
   if (state_ != St::Idle) return false;
-  if (!config_.random || !config_.random->fill(ByteView(client_random_, 32)) || !make_share(kGroupX25519, &shares_[0])) return fail(TlsError::Internal, kAlertInternal);
+  if (!config_.random || !config_.random->fill(ByteView(client_random_, 32)) || !make_share(kGroupX25519, &shares_[0])) [[unlikely]] return fail(TlsError::Internal, kAlertInternal);
   share_count_ = 1;
   if (config_.sessions && config_.server_name && config_.server_name[0] && now_fn_)
     have_ticket_ = config_.sessions->take(config_.server_name, true, now_fn_(now_context_), &ticket_) && find_suite(ticket_.suite_id) != nullptr;
@@ -252,11 +252,11 @@ bool Tls13Client::build_client_hello(bool retry) {
   }
   extensions.end();
   patch24(w, length_at, static_cast<uint32_t>(w.position() - length_at - 3));
-  if (!w.ok()) return fail(TlsError::Internal, kAlertInternal);
+  if (!w.ok()) [[unlikely]] return fail(TlsError::Internal, kAlertInternal);
   if (binder_length) {   // it covers the message up to the binders list (2 bytes of length, 1 of binder length, the binder)
     uint8_t binder[kMaxHashSize];
     const uint64_t end = w.position();
-    if (!tls::psk_binder(find_suite(ticket_.suite_id)->hash, ConstByteView(ticket_.psk, ticket_.psk_length), ConstByteView(storage, end - binder_length - 3), binder)) return fail(TlsError::Internal, kAlertInternal);
+    if (!tls::psk_binder(find_suite(ticket_.suite_id)->hash, ConstByteView(ticket_.psk, ticket_.psk_length), ConstByteView(storage, end - binder_length - 3), binder)) [[unlikely]] return fail(TlsError::Internal, kAlertInternal);
     w.patch_bytes(end - binder_length, ConstByteView(binder, binder_length));
   }
   send(TlsLevel::Initial, w.written());
@@ -267,7 +267,7 @@ bool Tls13Client::build_client_hello(bool retry) {
 
 bool Tls13Client::receive(TlsLevel level, ConstByteView data) {
   if (state_ == St::Failed || state_ == St::Idle) return false;
-  if (!in_[static_cast<uint32_t>(level)].append(data)) return fail(TlsError::Internal, kAlertInternal);
+  if (!in_[static_cast<uint32_t>(level)].append(data)) [[unlikely]] return fail(TlsError::Internal, kAlertInternal);
   return process(level);
 }
 
@@ -279,7 +279,7 @@ bool Tls13Client::process(TlsLevel level) {
     ByteReader r(rest);
     const uint8_t type = r.u8();
     const uint32_t length = read24(r);
-    if (length > kMaxMessage) return fail(TlsError::Protocol, kAlertIllegalParameter);
+    if (length > kMaxMessage) [[unlikely]] return fail(TlsError::Protocol, kAlertIllegalParameter);
     if (rest.size() < 4 + length) break;
     const ConstByteView whole = rest.first(4 + length), body = rest.subview(4, length);
     // the message is read before the buffer changes (secrets that come out of it move the next messages to another level)
@@ -287,12 +287,12 @@ bool Tls13Client::process(TlsLevel level) {
     used += 4 + length;
     // key changes happen between messages: nothing may follow a ServerHello or a Finished at the same level
     if ((type == kHsServerHello && level == TlsLevel::Initial) || (type == kHsFinished && level == TlsLevel::Handshake)) {
-      if (in.size() != used) return fail(TlsError::Protocol, kAlertUnexpected);
+      if (in.size() != used) [[unlikely]] return fail(TlsError::Protocol, kAlertUnexpected);
     }
   }
   if (used > 0) {
     ByteBuffer rest(allocator_);
-    if (used < in.size() && !rest.append(in.view().subview(used))) return fail(TlsError::Internal, kAlertInternal);
+    if (used < in.size() && !rest.append(in.view().subview(used))) [[unlikely]] return fail(TlsError::Internal, kAlertInternal);
     in.clear();
     in.append(rest.view());
   }
@@ -347,7 +347,7 @@ bool Tls13Client::handle_message(TlsLevel level, uint8_t type, ConstByteView bod
         }
         return true;
       }
-      if (type == kHsKeyUpdate) return fail(TlsError::Protocol, kAlertUnexpected);       // QUIC has its own key update
+      if (type == kHsKeyUpdate) [[unlikely]] return fail(TlsError::Protocol, kAlertUnexpected);       // QUIC has its own key update
       break;
     default:
       break;
@@ -365,7 +365,7 @@ bool Tls13Client::on_server_hello(ConstByteView body, ConstByteView whole) {
   r.take(sid_length);
   const uint16_t suite_id = r.be16();
   const uint8_t compression = r.u8();
-  if (!r.ok() || sid_length != 0 || legacy_version != 0x0303 || compression != 0) return fail(TlsError::Protocol, kAlertIllegalParameter);
+  if (!r.ok() || sid_length != 0 || legacy_version != 0x0303 || compression != 0) [[unlikely]] return fail(TlsError::Protocol, kAlertIllegalParameter);
   uint16_t selected_version = 0, key_share_group = 0;
   ConstByteView key_share_data, cookie;
   bool have_key_share = false, have_psk = false;
@@ -373,12 +373,12 @@ bool Tls13Client::on_server_hello(ConstByteView body, ConstByteView whole) {
   if (r.remaining() > 0) {
     const uint16_t ext_length = r.be16();
     ByteReader e(r.take(ext_length));
-    if (!r.ok() || !r.at_end()) return fail(TlsError::Protocol, kAlertDecode);
+    if (!r.ok() || !r.at_end()) [[unlikely]] return fail(TlsError::Protocol, kAlertDecode);
     while (e.remaining() > 0) {
       const uint16_t type = e.be16();
       const uint16_t length = e.be16();
       ByteReader d(e.take(length));
-      if (!e.ok()) return fail(TlsError::Protocol, kAlertDecode);
+      if (!e.ok()) [[unlikely]] return fail(TlsError::Protocol, kAlertDecode);
       if (type == kExtVersions) {
         selected_version = d.be16();
       } else if (type == kExtKeyShare) {
@@ -397,20 +397,20 @@ bool Tls13Client::on_server_hello(ConstByteView body, ConstByteView whole) {
       } else {
         return fail(TlsError::Protocol, kAlertUnsupportedExtension);   // nothing else is allowed in a ServerHello
       }
-      if (!d.ok() || !d.at_end()) return fail(TlsError::Protocol, kAlertDecode);
+      if (!d.ok() || !d.at_end()) [[unlikely]] return fail(TlsError::Protocol, kAlertDecode);
     }
   }
   const CipherSuite* suite = find_suite(suite_id);
-  if (selected_version != 0x0304 || !suite || !suite->tls13) return fail(TlsError::Unsupported, kAlertProtocolVersion);
+  if (selected_version != 0x0304 || !suite || !suite->tls13) [[unlikely]] return fail(TlsError::Unsupported, kAlertProtocolVersion);
   const bool hello_retry = equal_constant_time(random.data(), kHelloRetryMagic, 32);
   if (hello_retry) {
-    if (!have_key_share || !key_share_data.empty()) return fail(TlsError::Protocol, kAlertIllegalParameter);
+    if (!have_key_share || !key_share_data.empty()) [[unlikely]] return fail(TlsError::Protocol, kAlertIllegalParameter);
     return on_hello_retry_request(whole, suite_id, key_share_group, cookie);
   }
   if (!have_key_share || share_count_ == 0) return fail(TlsError::Protocol, kAlertMissingExtension);
-  if (suite_ && suite_ != suite) return fail(TlsError::Protocol, kAlertIllegalParameter);   // (it must keep the choice it made in the HelloRetryRequest)
+  if (suite_ && suite_ != suite) [[unlikely]] return fail(TlsError::Protocol, kAlertIllegalParameter);   // (it must keep the choice it made in the HelloRetryRequest)
   if (have_psk) {   // the server took the ticket: it must be the one offered, and for a suite with the same hash
-    if (!psk_offered_ || psk_selected != 0 || find_suite(ticket_.suite_id)->hash != suite->hash) return fail(TlsError::Protocol, kAlertIllegalParameter);
+    if (!psk_offered_ || psk_selected != 0 || find_suite(ticket_.suite_id)->hash != suite->hash) [[unlikely]] return fail(TlsError::Protocol, kAlertIllegalParameter);
     psk_accepted_ = true;
   }
   suite_ = suite;
@@ -420,15 +420,15 @@ bool Tls13Client::on_server_hello(ConstByteView body, ConstByteView whole) {
   const Share* share = nullptr;
   for (uint32_t i = 0; i < share_count_; ++i)
     if (shares_[i].have && shares_[i].group == key_share_group) share = &shares_[i];
-  if (!share) return fail(TlsError::Protocol, kAlertIllegalParameter);
+  if (!share) [[unlikely]] return fail(TlsError::Protocol, kAlertIllegalParameter);
   uint8_t shared[48];
   uint32_t shared_length = 32;
   if (key_share_group == kGroupX25519) {
-    if (key_share_data.size() != 32 || !x25519_shared_secret(share->priv, key_share_data.data(), shared)) return fail(TlsError::Protocol, kAlertIllegalParameter);
+    if (key_share_data.size() != 32 || !x25519_shared_secret(share->priv, key_share_data.data(), shared)) [[unlikely]] return fail(TlsError::Protocol, kAlertIllegalParameter);
   } else {
     const EcCurve curve = curve_of(key_share_group);
     shared_length = ec_field_size(curve);
-    if (key_share_data.size() != ec_point_size(curve) || !ec_ecdh(curve, share->priv, key_share_data, shared)) return fail(TlsError::Protocol, kAlertIllegalParameter);
+    if (key_share_data.size() != ec_point_size(curve) || !ec_ecdh(curve, share->priv, key_share_data, shared)) [[unlikely]] return fail(TlsError::Protocol, kAlertIllegalParameter);
   }
   const bool ok = derive_handshake_secrets(ConstByteView(shared, shared_length));
   for (uint8_t& b : shared) b = 0;
@@ -438,9 +438,9 @@ bool Tls13Client::on_server_hello(ConstByteView body, ConstByteView whole) {
 }
 
 bool Tls13Client::on_hello_retry_request(ConstByteView whole, uint16_t suite_id, uint16_t group, ConstByteView cookie) {
-  if (retried_ || !group_supported(group) || cookie.size() > sizeof cookie_) return fail(TlsError::Protocol, kAlertIllegalParameter);
+  if (retried_ || !group_supported(group) || cookie.size() > sizeof cookie_) [[unlikely]] return fail(TlsError::Protocol, kAlertIllegalParameter);
   for (uint32_t i = 0; i < share_count_; ++i)
-    if (shares_[i].have && shares_[i].group == group) return fail(TlsError::Protocol, kAlertIllegalParameter);   // it would not ask for what we sent
+    if (shares_[i].have && shares_[i].group == group) [[unlikely]] return fail(TlsError::Protocol, kAlertIllegalParameter);   // it would not ask for what we sent
   suite_ = find_suite(suite_id);
   // the transcript so far (the ClientHello) is replaced by a message_hash message
   uint8_t digest[kMaxHashSize];
@@ -456,7 +456,7 @@ bool Tls13Client::on_hello_retry_request(ConstByteView whole, uint16_t suite_id,
   selected_group_ = group;
   cookie_length_ = static_cast<uint32_t>(cookie.size());
   for (uint32_t i = 0; i < cookie.size(); ++i) cookie_[i] = cookie[i];
-  if (!make_share(group, &shares_[share_count_++])) return fail(TlsError::Internal, kAlertInternal);
+  if (!make_share(group, &shares_[share_count_++])) [[unlikely]] return fail(TlsError::Internal, kAlertInternal);
   return build_client_hello(true);
 }
 
@@ -469,13 +469,13 @@ bool Tls13Client::derive_handshake_secrets(ConstByteView shared) {
   hash(h, ConstByteView(), empty);
   if (psk_accepted_) tls::early_secret(h, ConstByteView(ticket_.psk, ticket_.psk_length), early);
   else hkdf_extract(h, ConstByteView(), ConstByteView(zeros, hl), early);
-  if (!derive_secret(h, ConstByteView(early, hl), "derived", ConstByteView(empty, hl), derived)) return fail(TlsError::Internal, kAlertInternal);
+  if (!derive_secret(h, ConstByteView(early, hl), "derived", ConstByteView(empty, hl), derived)) [[unlikely]] return fail(TlsError::Internal, kAlertInternal);
   hkdf_extract(h, ConstByteView(derived, hl), shared, handshake_secret_);
   transcript_hash(th);
   const uint32_t hs = static_cast<uint32_t>(TlsLevel::Handshake);
   if (!derive_secret(h, ConstByteView(handshake_secret_, hl), "c hs traffic", ConstByteView(th, hl), client_secret_[hs]) ||
       !derive_secret(h, ConstByteView(handshake_secret_, hl), "s hs traffic", ConstByteView(th, hl), server_secret_[hs]) ||
-      !derive_secret(h, ConstByteView(handshake_secret_, hl), "derived", ConstByteView(empty, hl), derived))
+      !derive_secret(h, ConstByteView(handshake_secret_, hl), "derived", ConstByteView(empty, hl), derived)) [[unlikely]]
     return fail(TlsError::Internal, kAlertInternal);
   hkdf_extract(h, ConstByteView(derived, hl), ConstByteView(zeros, hl), master_secret_);
   have_secrets_[hs] = true;
@@ -488,18 +488,18 @@ bool Tls13Client::on_encrypted_extensions(ConstByteView body) {
   ByteReader r(body);
   const uint16_t length = r.be16();
   ByteReader e(r.take(length));
-  if (!r.ok() || !r.at_end()) return fail(TlsError::Protocol, kAlertDecode);
+  if (!r.ok() || !r.at_end()) [[unlikely]] return fail(TlsError::Protocol, kAlertDecode);
   bool have_parameters = false;
   while (e.remaining() > 0) {
     const uint16_t type = e.be16();
     const uint16_t l = e.be16();
     ByteReader d(e.take(l));
-    if (!e.ok()) return fail(TlsError::Protocol, kAlertDecode);
+    if (!e.ok()) [[unlikely]] return fail(TlsError::Protocol, kAlertDecode);
     if (type == kExtAlpn) {
       d.be16();
       const uint8_t pl = d.u8();
       const ConstByteView proto = d.take(pl);
-      if (!d.ok() || !d.at_end() || pl == 0 || pl >= sizeof alpn_selected_) return fail(TlsError::Protocol, kAlertIllegalParameter);
+      if (!d.ok() || !d.at_end() || pl == 0 || pl >= sizeof alpn_selected_) [[unlikely]] return fail(TlsError::Protocol, kAlertIllegalParameter);
       // it must be one that was offered
       bool offered = false;
       const StringView list = alpn_list_.view();
@@ -511,23 +511,23 @@ bool Tls13Client::on_encrypted_extensions(ConstByteView body) {
         offered = name.size() == pl && equal_constant_time(reinterpret_cast<const uint8_t*>(name.data()), proto.data(), pl);
         at = end + 1;
       }
-      if (!offered) return fail(TlsError::Protocol, kAlertIllegalParameter);
+      if (!offered) [[unlikely]] return fail(TlsError::Protocol, kAlertIllegalParameter);
       for (uint32_t i = 0; i < pl; ++i) alpn_selected_[i] = static_cast<char>(proto[i]);
       alpn_length_ = pl;
     } else if (type == kExtQuicParameters) {
       have_parameters = true;
       peer_parameters_.clear();
-      if (!peer_parameters_.append(d.rest())) return fail(TlsError::Internal, kAlertInternal);
+      if (!peer_parameters_.append(d.rest())) [[unlikely]] return fail(TlsError::Internal, kAlertInternal);
     }
   }
   if (quic_parameters_.size() > 0 && !have_parameters) return fail(TlsError::Protocol, kAlertMissingExtension);
-  if (!alpn_list_.empty() && alpn_length_ == 0) return fail(TlsError::Protocol, 120);   // no_application_protocol (QUIC requires ALPN)
+  if (!alpn_list_.empty() && alpn_length_ == 0) [[unlikely]] return fail(TlsError::Protocol, 120);   // no_application_protocol (QUIC requires ALPN)
   return true;
 }
 
 bool Tls13Client::on_certificate(ConstByteView body) {
   CertificateProblem problem;
-  if (!check_server_certificate(allocator_, config_, server_ipv4_, body, true, SuiteAuth::Any, &leaf_, &problem)) {
+  if (!check_server_certificate(allocator_, config_, server_ipv4_, body, true, SuiteAuth::Any, &leaf_, &problem)) [[unlikely]] {
     cert_status_ = problem.status;
     return fail(problem.error, problem.alert);
   }
@@ -540,7 +540,7 @@ bool Tls13Client::on_certificate_verify(ConstByteView body) {
   const uint16_t scheme = r.be16();
   const uint16_t sl = r.be16();
   const ConstByteView signature = r.take(sl);
-  if (!r.ok() || !r.at_end() || !saw_certificate_) return fail(TlsError::Protocol, kAlertDecode);
+  if (!r.ok() || !r.at_end() || !saw_certificate_) [[unlikely]] return fail(TlsError::Protocol, kAlertDecode);
   uint8_t content[64 + 34 + kMaxHashSize];
   uint32_t n = 0;
   for (int i = 0; i < 64; ++i) content[n++] = 0x20;
@@ -548,7 +548,7 @@ bool Tls13Client::on_certificate_verify(ConstByteView body) {
   content[n++] = 0;
   transcript_hash(content + n);
   n += hash_length_;
-  if (!verify_leaf_signature(leaf_.view(), scheme, ConstByteView(content, n), signature, true)) {
+  if (!verify_leaf_signature(leaf_.view(), scheme, ConstByteView(content, n), signature, true)) [[unlikely]] {
     cert_status_ = CertStatus::BadSignature;
     return fail(TlsError::Certificate, kAlertDecrypt);
   }
@@ -560,16 +560,16 @@ bool Tls13Client::on_finished(ConstByteView body, ConstByteView whole) {
   const uint32_t hl = hash_length_;
   uint8_t th[kMaxHashSize], key[kMaxHashSize], expected[kMaxHashSize];
   const uint32_t hs = static_cast<uint32_t>(TlsLevel::Handshake), ap = static_cast<uint32_t>(TlsLevel::Application);
-  if (body.size() != hl) return fail(TlsError::Protocol, kAlertDecode);
+  if (body.size() != hl) [[unlikely]] return fail(TlsError::Protocol, kAlertDecode);
   transcript_hash(th);
-  if (!hkdf_expand_label(h, ConstByteView(server_secret_[hs], hl), "finished", ConstByteView(), ByteView(key, hl))) return fail(TlsError::Internal, kAlertInternal);
+  if (!hkdf_expand_label(h, ConstByteView(server_secret_[hs], hl), "finished", ConstByteView(), ByteView(key, hl))) [[unlikely]] return fail(TlsError::Internal, kAlertInternal);
   hmac(h, ConstByteView(key, hl), ConstByteView(th, hl), expected);
-  if (!equal_constant_time(expected, body.data(), hl)) return fail(TlsError::Protocol, kAlertDecrypt);
+  if (!equal_constant_time(expected, body.data(), hl)) [[unlikely]] return fail(TlsError::Protocol, kAlertDecrypt);
   transcript_add(whole);
   // the application secrets cover everything up to the server's Finished
   transcript_hash(th);
   if (!derive_secret(h, ConstByteView(master_secret_, hl), "c ap traffic", ConstByteView(th, hl), client_secret_[ap]) ||
-      !derive_secret(h, ConstByteView(master_secret_, hl), "s ap traffic", ConstByteView(th, hl), server_secret_[ap]))
+      !derive_secret(h, ConstByteView(master_secret_, hl), "s ap traffic", ConstByteView(th, hl), server_secret_[ap])) [[unlikely]]
     return fail(TlsError::Internal, kAlertInternal);
   have_secrets_[ap] = true;
   // our flight, under the handshake keys: an empty Certificate if one was asked for, then Finished
@@ -579,7 +579,7 @@ bool Tls13Client::on_finished(ConstByteView body, ConstByteView whole) {
     if (state_ == St::Failed) return false;
   }
   transcript_hash(th);
-  if (!hkdf_expand_label(h, ConstByteView(client_secret_[hs], hl), "finished", ConstByteView(), ByteView(key, hl))) return fail(TlsError::Internal, kAlertInternal);
+  if (!hkdf_expand_label(h, ConstByteView(client_secret_[hs], hl), "finished", ConstByteView(), ByteView(key, hl))) [[unlikely]] return fail(TlsError::Internal, kAlertInternal);
   uint8_t finished[4 + kMaxHashSize] = {kHsFinished, 0, 0, static_cast<uint8_t>(hl)};
   hmac(h, ConstByteView(key, hl), ConstByteView(th, hl), finished + 4);
   send(TlsLevel::Handshake, ConstByteView(finished, 4 + hl));

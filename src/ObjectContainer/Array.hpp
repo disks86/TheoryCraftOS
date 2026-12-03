@@ -55,11 +55,11 @@ class Array final : public IObjectContainer<T> {
 
   // Checked access: an index at or above N stops the OS (bounds_violation).
   T& operator[](uint64_t index) {
-    if (index >= N) bounds_violation("Array::operator[]", index, N);
+    if (index >= N) [[unlikely]] bounds_violation("Array::operator[]", index, N);
     return items_[index];
   }
   const T& operator[](uint64_t index) const {
-    if (index >= N) bounds_violation("Array::operator[]", index, N);
+    if (index >= N) [[unlikely]] bounds_violation("Array::operator[]", index, N);
     return items_[index];
   }
   // Unchecked-by-stopping access: nullptr when the index is out of range.

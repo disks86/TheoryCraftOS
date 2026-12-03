@@ -50,15 +50,15 @@ IwlDriver::Outcome IwlDriver::fail(Outcome outcome, const char* message) {
 
 IwlDriver::Outcome IwlDriver::start(IPciBus& pci, const PciDeviceInfo& device, IRegisterMapper& mapper, IIwlFirmwareSource& firmware) {
   const IwlPciDevice* info = iwl_find_pci_device(device.vendor_id, device.device_id);
-  if (!info) return fail(Outcome::UnknownDevice, "");
+  if (!info) [[unlikely]] return fail(Outcome::UnknownDevice, "");
   // memory space and bus mastering (the card writes the receive rings); the status bits above the command register clear when written, so only the low half is kept
   const uint32_t command = pci.read32(device.address, kPciCommand) & 0xFFFF;
   pci.write32(device.address, kPciCommand, command | (1u << 1) | (1u << 2));
   const uint64_t base = pci.memory_bar(device.address, 0);
   MmioRegion region;
-  if (!base || !mapper.map_registers(base, kRegisterBytes, &region)) return fail(Outcome::BarUnmapped, "");
+  if (!base || !mapper.map_registers(base, kRegisterBytes, &region)) [[unlikely]] return fail(Outcome::BarUnmapped, "");
   mmio_registers_ = UniquePointer<MmioIwlRegisters>::make(allocator_, region);
-  if (!mmio_registers_) return fail(Outcome::StartFailed, "out of memory");
+  if (!mmio_registers_) [[unlikely]] return fail(Outcome::StartFailed, "out of memory");
   return start_device(*mmio_registers_, info->integrated, firmware);
 }
 
@@ -67,9 +67,9 @@ IwlDriver::Outcome IwlDriver::start_device(IIwlRegisters& registers, bool integr
   nvm_ = IwlNvmData();
   firmware_name_[0] = 0;
   IwlPcieDevice probe(registers);
-  if (!probe.present()) return fail(Outcome::StartFailed, "the card does not answer");
+  if (!probe.present()) [[unlikely]] return fail(Outcome::StartFailed, "the card does not answer");
   char prefix[48];
-  if (!iwl_firmware_prefix(probe.hw_rev(), probe.hw_rf_id(), prefix, sizeof prefix)) return fail(Outcome::UnsupportedHardware, "");
+  if (!iwl_firmware_prefix(probe.hw_rev(), probe.hw_rf_id(), prefix, sizeof prefix)) [[unlikely]] return fail(Outcome::UnsupportedHardware, "");
   // the newest file the folder has
   bool found = false;
   for (uint32_t api = kIwl9000FirmwareApiMax; api >= kIwl9000FirmwareApiMin && !found; --api) {
@@ -82,11 +82,11 @@ IwlDriver::Outcome IwlDriver::start_device(IIwlRegisters& registers, bool integr
   }
   if (!found) return fail(Outcome::FirmwareMissing, "");
   const char* error = nullptr;
-  if (!firmware_.parse(file_.view(), &error)) return fail(Outcome::FirmwareInvalid, error);
+  if (!firmware_.parse(file_.view(), &error)) [[unlikely]] return fail(Outcome::FirmwareInvalid, error);
   transport_ = UniquePointer<IwlTransport>::make(allocator_, registers, allocator_, integrated);
-  if (!transport_) return fail(Outcome::StartFailed, "out of memory");
-  if (!transport_->start(firmware_, IwlImage::Regular, kTimeoutUs, &error)) return fail(Outcome::StartFailed, error);
-  if (!iwl_run_unified_init(*transport_, firmware_, &nvm_, kTimeoutUs, &error)) return fail(Outcome::InitFailed, error);
+  if (!transport_) [[unlikely]] return fail(Outcome::StartFailed, "out of memory");
+  if (!transport_->start(firmware_, IwlImage::Regular, kTimeoutUs, &error)) [[unlikely]] return fail(Outcome::StartFailed, error);
+  if (!iwl_run_unified_init(*transport_, firmware_, &nvm_, kTimeoutUs, &error)) [[unlikely]] return fail(Outcome::InitFailed, error);
   outcome_ = Outcome::Started;
   message_ = "";
   return outcome_;
@@ -104,7 +104,7 @@ IwlScanner* IwlDriver::enable_scanning(const char** error) {
     *error = "out of memory";
     return nullptr;
   }
-  if (!scanner_->bring_up(firmware_, nvm_, error)) {
+  if (!scanner_->bring_up(firmware_, nvm_, error)) [[unlikely]] {
     scanner_ = UniquePointer<IwlScanner>();
     return nullptr;
   }

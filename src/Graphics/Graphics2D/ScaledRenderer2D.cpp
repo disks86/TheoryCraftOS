@@ -152,7 +152,7 @@ bool ScaledRenderer2D::enlarge(const MaskView& mask, const Rect2D& source_rect, 
   const uint32_t h = static_cast<uint32_t>(source_rect.height < mask.height - sy ? source_rect.height : mask.height - sy);
   if (w == 0 || h == 0 || ow == 0 || oh == 0 || ow > 8192 || oh > 8192) return false;      // (a glyph or a clip mask: never that big)
   scratch_.clear();
-  if (!scratch_.reserve(uint64_t{ow} * oh)) return false;
+  if (!scratch_.reserve(uint64_t{ow} * oh)) [[unlikely]] return false;
   for (uint64_t y = 0; y < oh; ++y) {
     uint64_t my = y * h / oh;
     if (my >= h) my = h - 1;
@@ -216,11 +216,11 @@ bool ScaledRenderer2D::read_frame(ArrayView<uint32_t> out) {
   if (identity()) return device_->read_frame(out);
   const Extent2D d = device_->extent(), l = extent();
   const uint64_t device_pixels = uint64_t{d.width} * d.height, pixels = uint64_t{l.width} * l.height;
-  if (out.size() < pixels) return false;
+  if (out.size() < pixels) [[unlikely]] return false;
   frame_.clear();
-  if (!frame_.reserve(device_pixels)) return false;
+  if (!frame_.reserve(device_pixels)) [[unlikely]] return false;
   for (uint64_t i = 0; i < device_pixels; ++i) frame_.push_back(0);
-  if (!device_->read_frame(frame_.view())) return false;
+  if (!device_->read_frame(frame_.view())) [[unlikely]] return false;
   for (uint64_t y = 0; y < l.height; ++y) {
     const uint64_t dy = static_cast<uint64_t>(units_to_device(static_cast<int32_t>(y), percent_));      // (its own units, from its origin)
     for (uint64_t x = 0; x < l.width; ++x) {

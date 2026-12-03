@@ -32,7 +32,7 @@ uint16_t le16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8
 // ---- a device -------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 bool IshHidDevice::add_client(II2cHidClient* client) {
-  if (!client) return false;
+  if (!client) [[unlikely]] return false;
   for (II2cHidClient*& slot : clients_)
     if (!slot) { slot = client; return true; }
   return false;
@@ -95,7 +95,7 @@ bool IshHid::enumerate(bool first) {
   if (!ok || !first) return ok;
   for (uint32_t i = 0; i < enum_count_; ++i) {
     UniquePointer<IshHidDevice> d = UniquePointer<IshHidDevice>::make(allocator_, *this, allocator_, info_[i].id, info_[i].device_class, info_[i].vendor, info_[i].product);
-    if (!d) return false;
+    if (!d) [[unlikely]] return false;
     const uint8_t id = static_cast<uint8_t>(info_[i].id);
     // the HID descriptor (not needed, but the firmware expects the sequence) and the report descriptor
     waiting_device_ = id;
@@ -165,7 +165,7 @@ bool IshHid::send_feature(uint32_t device_id, uint8_t report_id, ConstByteView r
   kernel::ScopedMutex guard(mutex_);
   ByteBuffer body(allocator_);
   if (report_id != 0 && !body.put8(report_id)) return false;
-  if (!body.append(report)) return false;
+  if (!body.append(report)) [[unlikely]] return false;
   return request(kSetFeatureReport, static_cast<uint8_t>(device_id), body.view());
 }
 

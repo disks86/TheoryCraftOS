@@ -43,10 +43,10 @@ bool unescape(StringView in, String* out) {
   out->clear();
   for (uint64_t i = 0; i < in.size(); ++i) {
     if (in[i] != '%') {
-      if (!out->push_back(in[i])) return false;
+      if (!out->push_back(in[i])) [[unlikely]] return false;
       continue;
     }
-    if (i + 2 >= in.size()) return false;   // (a % needs two hex digits after it)
+    if (i + 2 >= in.size()) [[unlikely]] return false;   // (a % needs two hex digits after it)
     const int hi = hex_value(in[i + 1]), lo = hex_value(in[i + 2]);
     if (hi < 0 || lo < 0 || !out->push_back(static_cast<char>(hi * 16 + lo))) return false;
     i += 2;
@@ -62,7 +62,7 @@ bool fail(DbError* error, const char* why) {
 
 bool parse_database_url(StringView url, ConnectionOptions* out, DbError* error) {
   const uint64_t scheme_end = url.find(StringView("://"));
-  if (scheme_end == StringView::npos || scheme_end == 0) return fail(error, "the URL needs a scheme (postgres://...)");
+  if (scheme_end == StringView::npos || scheme_end == 0) [[unlikely]] return fail(error, "the URL needs a scheme (postgres://...)");
   String scheme(out->allocator());
   for (uint64_t i = 0; i < scheme_end; ++i) scheme.push_back(lower(url[i]));
   out->driver.assign(scheme.view() == StringView("postgresql") ? StringView("postgres") : scheme.view());
@@ -88,20 +88,20 @@ bool parse_database_url(StringView url, ConnectionOptions* out, DbError* error) 
   }
   if (!user_info.empty()) {
     const uint64_t colon = user_info.find(':');
-    if (!unescape(colon == StringView::npos ? user_info : user_info.substr(0, colon), &out->user)) return fail(error, "bad escape in the user name");
-    if (colon != StringView::npos && !unescape(user_info.substr(colon + 1), &out->password)) return fail(error, "bad escape in the password");
+    if (!unescape(colon == StringView::npos ? user_info : user_info.substr(0, colon), &out->user)) [[unlikely]] return fail(error, "bad escape in the user name");
+    if (colon != StringView::npos && !unescape(user_info.substr(colon + 1), &out->password)) [[unlikely]] return fail(error, "bad escape in the password");
   }
   StringView host = host_port;
   const uint64_t colon = host_port.rfind(':');
   if (colon != StringView::npos) {
     host = host_port.substr(0, colon);
     int64_t port;
-    if (!parse_int64(host_port.substr(colon + 1), &port) || port < 1 || port > 65535) return fail(error, "the port must be a number from 1 to 65535");
+    if (!parse_int64(host_port.substr(colon + 1), &port) || port < 1 || port > 65535) [[unlikely]] return fail(error, "the port must be a number from 1 to 65535");
     out->port = static_cast<uint16_t>(port);
   }
-  if (host.empty()) return fail(error, "the URL needs a host");
+  if (host.empty()) [[unlikely]] return fail(error, "the URL needs a host");
   out->host.assign(host);
-  if (!unescape(path, &out->database)) return fail(error, "bad escape in the database name");
+  if (!unescape(path, &out->database)) [[unlikely]] return fail(error, "bad escape in the database name");
 
   // Options.
   uint64_t at_option = 0;
@@ -114,7 +114,7 @@ bool parse_database_url(StringView url, ConnectionOptions* out, DbError* error) 
     if (pair.empty()) continue;
     const uint64_t eq = pair.find('=');
     const StringView key = eq == StringView::npos ? pair : pair.substr(0, eq);
-    if (!unescape(eq == StringView::npos ? StringView() : pair.substr(eq + 1), &value)) return fail(error, "bad escape in an option");
+    if (!unescape(eq == StringView::npos ? StringView() : pair.substr(eq + 1), &value)) [[unlikely]] return fail(error, "bad escape in an option");
     if (equals_ignoring_case(key, "sslmode")) {
       const StringView v = value.view();
       if (equals_ignoring_case(v, "disable")) out->tls = TlsMode::Disable;
@@ -123,13 +123,13 @@ bool parse_database_url(StringView url, ConnectionOptions* out, DbError* error) 
       else return fail(error, "sslmode must be disable, allow, prefer, require, verify-ca or verify-full");
     } else if (equals_ignoring_case(key, "connect_timeout")) {
       int64_t seconds;
-      if (!parse_int64(value.view(), &seconds) || seconds < 0 || seconds > 3600) return fail(error, "connect_timeout is a number of seconds");
+      if (!parse_int64(value.view(), &seconds) || seconds < 0 || seconds > 3600) [[unlikely]] return fail(error, "connect_timeout is a number of seconds");
       out->connect_timeout_ms = seconds ? static_cast<uint32_t>(seconds) * 1000 : ConnectionOptions::kDefaultConnectTimeoutMs;
     } else if (equals_ignoring_case(key, "application_name")) {
       out->application_name.assign(value.view());
     } else if (equals_ignoring_case(key, "max_result_bytes")) {
       int64_t bytes;
-      if (!parse_int64(value.view(), &bytes) || bytes < 1024) return fail(error, "max_result_bytes is a number of bytes (at least 1024)");
+      if (!parse_int64(value.view(), &bytes) || bytes < 1024) [[unlikely]] return fail(error, "max_result_bytes is a number of bytes (at least 1024)");
       out->max_result_bytes = static_cast<uint64_t>(bytes);
     }
   }

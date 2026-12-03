@@ -218,7 +218,7 @@ uint32_t FairQueue::pick(uint32_t domains, uint64_t now_us) const {
       }
     }
   }
-  if (expired != kNone) return expired;
+  if (expired != kNone) [[unlikely]] return expired;
 
   for (uint32_t c = 0; c < kClassCount; ++c) {
     if (queued_class_[c] == 0) continue;
@@ -247,8 +247,8 @@ uint32_t FairQueue::pick(uint32_t domains, uint64_t now_us) const {
         }
       }
     }
-    if (eligible != kNone) return eligible;
-    if (earliest != kNone) return earliest;
+    if (eligible != kNone) [[unlikely]] return eligible;
+    if (earliest != kNone) [[unlikely]] return earliest;
     // Nothing of this class can go in the free domains: a lower class may use them (work conserving), except Idle (above).
   }
   return kNone;

@@ -67,7 +67,7 @@ bool Scanout::set_mode(uint32_t width, uint32_t height, ByteView* memory, uint32
   if (!ready_ || !display_.can_show(width, height)) return false;
   const uint32_t pitch = pitch_for(width);
   const uint64_t needed = uint64_t{pitch} * height;
-  if (needed > memory_.size()) return false;
+  if (needed > memory_.size()) [[unlikely]] return false;
   // The new mode starts black: clear the part it shows, and push that out of the caches before the engine reads it.
   ByteView shown = memory_.first(needed);
   for (uint8_t& b : shown) b = 0;

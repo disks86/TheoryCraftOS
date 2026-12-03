@@ -87,7 +87,7 @@ bool VideoWatcher::latest(uint64_t* sequence, List<uint32_t>* pixels, uint32_t* 
       *why = "Encoded video this computer cannot decode";
       return false;
     }
-    if (!decode_.decode(f.subtype, frame->pixels.view(), graph_.video_codecs(), &shown, &bgra, &failed)) {
+    if (!decode_.decode(f.subtype, frame->pixels.view(), graph_.video_codecs(), &shown, &bgra, &failed)) [[unlikely]] {
       if (failed) *why = "A picture that cannot be decoded";
       return false;
     }
@@ -102,11 +102,11 @@ bool VideoWatcher::latest(uint64_t* sequence, List<uint32_t>* pixels, uint32_t* 
     shown = to;
   }
   const uint64_t n = uint64_t{shown.width} * shown.height;
-  if (bgra.size() < n * 4 || !pixels->reserve(n)) return false;
+  if (bgra.size() < n * 4 || !pixels->reserve(n)) [[unlikely]] return false;
   pixels->clear();
   for (uint64_t i = 0; i < n; ++i) {
     const uint32_t a = shown.format == kSpaBGRx ? 0xFFu : bgra[4 * i + 3];
-    if (!pixels->push_back(a << 24 | uint32_t(bgra[4 * i + 2]) << 16 | uint32_t(bgra[4 * i + 1]) << 8 | bgra[4 * i])) return false;
+    if (!pixels->push_back(a << 24 | uint32_t(bgra[4 * i + 2]) << 16 | uint32_t(bgra[4 * i + 1]) << 8 | bgra[4 * i])) [[unlikely]] return false;
   }
   *width = shown.width;
   *height = shown.height;

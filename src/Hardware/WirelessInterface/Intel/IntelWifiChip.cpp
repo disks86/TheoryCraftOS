@@ -81,7 +81,7 @@ bool iwl_split_firmware_name(StringView name, IwlFirmwareName* prefix, uint32_t*
   if (dash == StringView::npos || dash + 1 >= stem.size()) return false;
   uint64_t at = dash + 1;
   if (stem[at] == 'c') ++at;
-  if (at >= stem.size() || stem.size() - at > 4) return false;
+  if (at >= stem.size() || stem.size() - at > 4) [[unlikely]] return false;
   uint32_t value = 0;
   for (; at < stem.size(); ++at) {
     const char c = stem[at];
@@ -133,9 +133,9 @@ WifiChipResult IntelWifiChip::start(IWifiFirmwareSource& source) {
   state_ = WifiChipState::Off;
   identity_ = WifiChipIdentity{};
   firmware_name_.clear();
-  if (!bus_.registers) return fail(WifiChipResult::NoRegisters, "no register window");
+  if (!bus_.registers) [[unlikely]] return fail(WifiChipResult::NoRegisters, "no register window");
   hw_rev_ = bus_.registers->read32(iwl_csr::kHwRev);
-  if (hw_rev_ == 0xFFFFFFFFu) return fail(WifiChipResult::NoResponse, "the card's registers read as all ones");
+  if (hw_rev_ == 0xFFFFFFFFu) [[unlikely]] return fail(WifiChipResult::NoResponse, "the card's registers read as all ones");
   rf_id_ = bus_.registers->read32(iwl_csr::kHwRfId);
   identity_.chip_id = iwl_mac_type(hw_rev_);
   identity_.revision = iwl_mac_step(hw_rev_);
@@ -143,7 +143,7 @@ WifiChipResult IntelWifiChip::start(IWifiFirmwareSource& source) {
 
   IwlFirmwareName prefix;
   IwlApiRange range{};
-  if (!firmware_prefix(&prefix, &range)) return fail(WifiChipResult::UnknownRevision, "no firmware name for this MAC and radio");
+  if (!firmware_prefix(&prefix, &range)) [[unlikely]] return fail(WifiChipResult::UnknownRevision, "no firmware name for this MAC and radio");
   bool found = false;
   for (uint32_t api = range.max; api + 1 > range.min && api != 0 && !found; --api) {
     // From API 100 on try "-c<api>" first, then the plain name linux-firmware keeps for some.
@@ -162,8 +162,8 @@ WifiChipResult IntelWifiChip::start(IWifiFirmwareSource& source) {
     return fail(WifiChipResult::FirmwareMissing, "no firmware file of a supported API version in /firmware");
   }
   const char* error = "";
-  if (!firmware_.parse(ConstByteView(file_.view()), &error)) return fail(WifiChipResult::FirmwareInvalid, error);
-  if (!firmware_.has_image(IwlImage::Regular)) return fail(WifiChipResult::FirmwareInvalid, "the firmware file has no runtime image");
+  if (!firmware_.parse(ConstByteView(file_.view()), &error)) [[unlikely]] return fail(WifiChipResult::FirmwareInvalid, error);
+  if (!firmware_.has_image(IwlImage::Regular)) [[unlikely]] return fail(WifiChipResult::FirmwareInvalid, "the firmware file has no runtime image");
   FixedString<48> version;
   if (firmware_.human_readable()[0] != 0) {
     const StringView text(firmware_.human_readable());

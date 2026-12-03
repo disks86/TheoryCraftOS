@@ -34,7 +34,7 @@ bool IntelRenderStack::initialize(hardware::IntelGpu& gpu) {
   config.engine = VcsDriver::Engine::Render;
   // Pages nothing maps now; the driver maps them in initialize(), so the video engine driver, which looks later, finds others.
   if (!find_unused_ggtt_range(hw.ggtt_table, VcsDriver::kRenderGgttPagesNeeded, kGuardPages, &config.ggtt_first_page)) return false;
-  if (!driver_.initialize(config)) return false;
+  if (!driver_.initialize(config)) [[unlikely]] return false;
   device_ = UniquePointer<Gen9GraphicsDevice>::make(allocator_, allocator_, driver_, memory_, display_);
   if (!device_ || !device_->initialize()) {
     device_ = UniquePointer<Gen9GraphicsDevice>();

@@ -84,7 +84,7 @@ bool device_is_ours(Call& c, uint64_t address, bool* given) {
   *given = address != 0;
   if (address == 0) return true;
   WideString name(*c.allocator());
-  if (!c.read_unicode_string(address, &name)) return false;
+  if (!c.read_unicode_string(address, &name)) [[unlikely]] return false;
   if (name.empty()) { *given = false; return true; }
   WideString ours(*c.allocator());
   ours.append_ascii(kAdapterName);
@@ -128,7 +128,7 @@ void write_devmode(uint8_t* out, uint32_t width, uint32_t height, uint32_t bpp) 
 
 uint64_t svc_enum_display_settings(Call& c) {
   bool given = false;
-  if (!device_is_ours(c, c.arg(0), &given)) return c.fail(c.arg(0) ? kErrorNoAccess : kErrorInvalidParameter);
+  if (!device_is_ours(c, c.arg(0), &given)) [[unlikely]] return c.fail(c.arg(0) ? kErrorNoAccess : kErrorInvalidParameter);
   const uint32_t mode = c.arg32(1);
   uint32_t width = 0, height = 0, bpp = 32;
   if (mode == kEnumCurrent) { width = gdi::screen_width(); height = gdi::screen_height(); bpp = g_monitor.bpp; }
@@ -317,10 +317,10 @@ uint64_t svc_display_config_get_device_info(Call& c) {
 
 // --- DPI
 uint64_t svc_get_dpi_for_monitor(Call& c) {
-  if (!is_monitor(c.arg32(0)) || (c.arg(0) >> 32) != 0) return c.fail(kErrorInvalidMonitorHandle);
-  if (c.arg32(1) > 2) return c.fail(kErrorInvalidParameter);
+  if (!is_monitor(c.arg32(0)) || (c.arg(0) >> 32) != 0) [[unlikely]] return c.fail(kErrorInvalidMonitorHandle);
+  if (c.arg32(1) > 2) [[unlikely]] return c.fail(kErrorInvalidParameter);
   const uint32_t dpi = dpi_for_monitor(c.arg32(0));
-  if (!c.write_u32(c.arg(2), dpi) || !c.write_u32(c.arg(3), dpi)) return c.fail(kErrorNoAccess);
+  if (!c.write_u32(c.arg(2), dpi) || !c.write_u32(c.arg(3), dpi)) [[unlikely]] return c.fail(kErrorNoAccess);
   return 1;
 }
 
@@ -350,19 +350,19 @@ uint64_t svc_get_process_dpi_awareness_context(Call& c) {
 
 uint64_t svc_set_process_dpi_awareness_context(Call& c) {
   const uint32_t context = c.arg32(0);
-  if (!valid_context(context)) return c.fail(kErrorInvalidParameter);
+  if (!valid_context(context)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   ProcessRecord* p = process_record(c.pid());
   if (!p) return 0;
-  if (p->dpi_context_set) return c.fail(kErrorAccessDenied);      // the awareness of a process is set once
+  if (p->dpi_context_set) [[unlikely]] return c.fail(kErrorAccessDenied);      // the awareness of a process is set once
   p->dpi_context = normalize_context(context & ~0x80000000u);
   p->dpi_context_set = true;
   return 1;
 }
 
 uint64_t svc_point_identity(Call& c) {
-  if (!user::is_window(c.arg32(0))) return c.fail(kErrorInvalidWindowHandle);
+  if (!user::is_window(c.arg32(0))) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
   int32_t pt[2];
-  if (!c.read_array(c.arg(1), pt, 2)) return c.fail(kErrorNoAccess);
+  if (!c.read_array(c.arg(1), pt, 2)) [[unlikely]] return c.fail(kErrorNoAccess);
       // (one monitor, and every thread sees the system DPI of that monitor: logical and physical coordinates are the same)
   return 1;
 }

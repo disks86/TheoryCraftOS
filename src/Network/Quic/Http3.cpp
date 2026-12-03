@@ -80,11 +80,11 @@ bool Http3Exchange::start(const IpAddress& address, uint16_t port, StringView se
     fail(Http3Error::Internal);
     return false;
   }
-  if (!append_varint(&request_head_, kFrameHeaders) || !append_varint(&request_head_, block.size()) || !request_head_.append(block.view())) {
+  if (!append_varint(&request_head_, kFrameHeaders) || !append_varint(&request_head_, block.size()) || !request_head_.append(block.view())) [[unlikely]] {
     fail(Http3Error::Internal);
     return false;
   }
-  if (!body.empty() && (!append_varint(&request_head_, kFrameData) || !append_varint(&request_head_, body.size()))) {
+  if (!body.empty() && (!append_varint(&request_head_, kFrameData) || !append_varint(&request_head_, body.size()))) [[unlikely]] {
     fail(Http3Error::Internal);
     return false;
   }
@@ -165,10 +165,10 @@ void Http3Exchange::set_up() {
   static const uint8_t kControl[] = {0x00, 0x04, 0x04, 0x01, 0x00, 0x07, 0x00};
   static const uint8_t kEncoder[] = {0x02}, kDecoder[] = {0x03};
   uint64_t id = 0;
-  if (!connection_.open_stream(false, &id) || connection_.write_stream(id, ConstByteView(kControl), false) != sizeof kControl) return h3_fail(kInternalError, Http3Error::Internal);
-  if (!connection_.open_stream(false, &id) || connection_.write_stream(id, ConstByteView(kEncoder), false) != 1) return h3_fail(kInternalError, Http3Error::Internal);
-  if (!connection_.open_stream(false, &id) || connection_.write_stream(id, ConstByteView(kDecoder), false) != 1) return h3_fail(kInternalError, Http3Error::Internal);
-  if (!connection_.open_stream(true, &request_stream_)) return h3_fail(kInternalError, Http3Error::Internal);
+  if (!connection_.open_stream(false, &id) || connection_.write_stream(id, ConstByteView(kControl), false) != sizeof kControl) [[unlikely]] return h3_fail(kInternalError, Http3Error::Internal);
+  if (!connection_.open_stream(false, &id) || connection_.write_stream(id, ConstByteView(kEncoder), false) != 1) [[unlikely]] return h3_fail(kInternalError, Http3Error::Internal);
+  if (!connection_.open_stream(false, &id) || connection_.write_stream(id, ConstByteView(kDecoder), false) != 1) [[unlikely]] return h3_fail(kInternalError, Http3Error::Internal);
+  if (!connection_.open_stream(true, &request_stream_)) [[unlikely]] return h3_fail(kInternalError, Http3Error::Internal);
 }
 
 bool Http3Exchange::flush_request() {
@@ -206,9 +206,9 @@ void Http3Exchange::service_peer_streams() {
       if (!read_varint(p.id, &p.partial, &type)) continue;
       p.type = static_cast<int64_t>(type);
       if (type == 0) {
-        if (control_seen_) return h3_fail(kStreamCreationError, Http3Error::Protocol);
+        if (control_seen_) [[unlikely]] return h3_fail(kStreamCreationError, Http3Error::Protocol);
         control_seen_ = true;
-      } else if (type == 1) {   // a push stream, though pushes were never allowed
+      } else if (type == 1) [[unlikely]] {   // a push stream, though pushes were never allowed
         return h3_fail(0x108, Http3Error::Protocol);
       } else if (type != 2 && type != 3) {
         connection_.stop_sending(p.id, kStreamCreationError);   // unknown types are not read
@@ -232,7 +232,7 @@ void Http3Exchange::read_control() {
     if (peers_[i].type == 0) id = peers_[i].id;
   uint8_t buffer[512];
   for (uint64_t n; (n = connection_.read_stream(id, ByteView(buffer, sizeof buffer))) > 0;) {
-    if (control_.size() + n > 64 * 1024) return h3_fail(kGeneralProtocolError, Http3Error::Protocol);
+    if (control_.size() + n > 64 * 1024) [[unlikely]] return h3_fail(kGeneralProtocolError, Http3Error::Protocol);
     control_.append(ConstByteView(buffer, n));
   }
   for (;;) {
@@ -245,23 +245,23 @@ void Http3Exchange::read_control() {
     if (!settings_seen_ && type != kFrameSettings) return h3_fail(kMissingSettings, Http3Error::Protocol);
     switch (type) {
       case kFrameSettings: {
-        if (settings_seen_) return h3_fail(kFrameUnexpected, Http3Error::Protocol);
+        if (settings_seen_) [[unlikely]] return h3_fail(kFrameUnexpected, Http3Error::Protocol);
         settings_seen_ = true;
         ByteReader s(payload);
         while (s.remaining() > 0) {
           quic::read_varint(s);   // identifier
           quic::read_varint(s);   // value
-          if (!s.ok()) return h3_fail(kFrameError, Http3Error::Protocol);
+          if (!s.ok()) [[unlikely]] return h3_fail(kFrameError, Http3Error::Protocol);
         }
         break;
       }
       case kFrameGoaway: {
         ByteReader g(payload);
         const uint64_t last = quic::read_varint(g);
-        if (!g.ok()) return h3_fail(kFrameError, Http3Error::Protocol);
+        if (!g.ok()) [[unlikely]] return h3_fail(kFrameError, Http3Error::Protocol);
         goaway_ = true;
         goaway_id_ = last;
-        if (last <= request_stream_ && !head_done_) return fail(Http3Error::Refused);
+        if (last <= request_stream_ && !head_done_) [[unlikely]] return fail(Http3Error::Refused);
         break;
       }
       case kFrameData:
@@ -356,10 +356,10 @@ void Http3Exchange::read_response() {
       if (!read_varint(request_stream_, &vlength_, &frame_left_)) break;
       switch (frame_type_) {
         case kFrameData:
-          if (!head_done_) return h3_fail(kFrameUnexpected, Http3Error::Protocol);
+          if (!head_done_) [[unlikely]] return h3_fail(kFrameUnexpected, Http3Error::Protocol);
           break;
         case kFrameHeaders:
-          if (frame_left_ > kMaxHeaderBytes) return fail(Http3Error::TooLarge);
+          if (frame_left_ > kMaxHeaderBytes) [[unlikely]] return fail(Http3Error::TooLarge);
           section_.clear();
           break;
         case kFrameCancelPush:
@@ -383,10 +383,10 @@ void Http3Exchange::read_response() {
     if (n == 0) break;
     frame_left_ -= n;
     if (frame_type_ == kFrameData) {
-      if (!body_.append(ConstByteView(buffer, n))) return fail(Http3Error::Internal);
+      if (!body_.append(ConstByteView(buffer, n))) [[unlikely]] return fail(Http3Error::Internal);
       body_total_ += n;
     } else if (frame_type_ == kFrameHeaders) {
-      if (!section_.append(ConstByteView(buffer, n))) return fail(Http3Error::Internal);
+      if (!section_.append(ConstByteView(buffer, n))) [[unlikely]] return fail(Http3Error::Internal);
     }
     if (frame_left_ == 0) end_frame();
   }
@@ -398,7 +398,7 @@ void Http3Exchange::poll() {
   // The connection may be gone (the server closed it right after the answer, say) while the answer is still waiting to be read: that is read first.
   const bool down = connection_.failed() || (connection_.closed() && !closed_);
   if (phase_ == Http3Phase::Connecting) {
-    if (down) return fail(Http3Error::Connection);
+    if (down) [[unlikely]] return fail(Http3Error::Connection);
     if (!connection_.established()) return;
     phase_ = Http3Phase::Requesting;
   }
@@ -412,7 +412,7 @@ void Http3Exchange::poll() {
     if (phase_ != Http3Phase::Requesting) return;
   }
   uint64_t code = 0;
-  if (connection_.stream_reset_by_peer(request_stream_, &code)) {
+  if (connection_.stream_reset_by_peer(request_stream_, &code)) [[unlikely]] {
     h3_code_ = code;
     return fail(code == kRequestRejected ? Http3Error::Refused : Http3Error::Reset);
   }
@@ -420,12 +420,12 @@ void Http3Exchange::poll() {
   if (phase_ != Http3Phase::Requesting) return;
   // finished: the stream ended exactly at a frame boundary
   if (connection_.stream_finished(request_stream_)) {
-    if (frame_ != Frame::Type || vtype_.got != 0 || !head_done_) return h3_fail(kFrameError, Http3Error::Protocol);
+    if (frame_ != Frame::Type || vtype_.got != 0 || !head_done_) [[unlikely]] return h3_fail(kFrameError, Http3Error::Protocol);
     return complete();
   }
-  if (down && connection_.readable(request_stream_) == 0) {   // nothing more will come
-    if (connection_.peer_close_was_application() && connection_.peer_close_code() == kRequestRejected) return fail(Http3Error::Refused);
-    if (goaway_ && !head_done_) return fail(Http3Error::Refused);
+  if (down && connection_.readable(request_stream_) == 0) [[unlikely]] {   // nothing more will come
+    if (connection_.peer_close_was_application() && connection_.peer_close_code() == kRequestRejected) [[unlikely]] return fail(Http3Error::Refused);
+    if (goaway_ && !head_done_) [[unlikely]] return fail(Http3Error::Refused);
     return fail(Http3Error::Connection);
   }
 }

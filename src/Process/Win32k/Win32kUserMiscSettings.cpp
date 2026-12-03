@@ -259,7 +259,7 @@ uint64_t spi(Call& c, uint32_t action, uint32_t ui, uint64_t pv, uint32_t dpi, b
   for (uint32_t i = 0; i < kSimpleCount; ++i) {
     const Simple& e = kSimple[i];
     if (e.get != 0 && action == e.get) {
-      if (pv == 0 || !c.write_u32(pv, uint32_t(s->values[i]))) return c.fail(kErrorNoAccess);
+      if (pv == 0 || !c.write_u32(pv, uint32_t(s->values[i]))) [[unlikely]] return c.fail(kErrorNoAccess);
       return 1;
     }
     if (action == e.set) {
@@ -267,7 +267,7 @@ uint64_t spi(Call& c, uint32_t action, uint32_t ui, uint64_t pv, uint32_t dpi, b
       if (e.kind == 'b') v = (e.pv ? uint32_t(pv) : ui) != 0 ? 1 : 0;
       if (e.kind == 'u') v = e.pv ? int64_t(uint32_t(pv)) : int64_t(ui);
       if (action == 0x20 && v == 0) v = 500;      // SetDoubleClickTime(0) selects the default
-      if (v < e.lo || v > e.hi) return c.fail(kErrorInvalidSpiValue);
+      if (v < e.lo || v > e.hi) [[unlikely]] return c.fail(kErrorInvalidSpiValue);
       if (action == 0x61 && pv != 0) c.write_u32(pv, uint32_t(s->values[i]));      // SPI_SETSCREENSAVERRUNNING returns the previous state
       s->values[i] = int32_t(v);
       return 1;
@@ -278,98 +278,98 @@ uint64_t spi(Call& c, uint32_t action, uint32_t ui, uint64_t pv, uint32_t dpi, b
     if (action != spec.get && action != spec.set) continue;
     uint8_t buf[kBlobMax];
     uint32_t size = 0;
-    if (pv == 0 || !c.read_u32(pv, &size)) return c.fail(kErrorNoAccess);
-    if (size != spec.size || (ui != 0 && ui != spec.size)) return c.fail(kErrorInvalidParameter);
+    if (pv == 0 || !c.read_u32(pv, &size)) [[unlikely]] return c.fail(kErrorNoAccess);
+    if (size != spec.size || (ui != 0 && ui != spec.size)) [[unlikely]] return c.fail(kErrorInvalidParameter);
     if (action == spec.get) return put_out(c, pv, s->blobs[b], spec.size) ? 1 : 0;
-    if (!c.read(pv, ByteView(buf, spec.size))) return c.fail(kErrorNoAccess);
+    if (!c.read(pv, ByteView(buf, spec.size))) [[unlikely]] return c.fail(kErrorNoAccess);
     for (uint32_t i = 0; i < spec.size; ++i) s->blobs[b][i] = buf[i];
     return 1;
   }
   switch (action) {
     case 0x03:      // SPI_GETMOUSE
-      if (pv == 0) return c.fail(kErrorNoAccess);
+      if (pv == 0) [[unlikely]] return c.fail(kErrorNoAccess);
       return c.write_array(pv, s->mouse, 3) ? 1 : c.fail(kErrorNoAccess);
     case 0x04: {    // SPI_SETMOUSE
       int32_t v[3];
-      if (pv == 0 || !c.read_array(pv, v, 3)) return c.fail(kErrorNoAccess);
+      if (pv == 0 || !c.read_array(pv, v, 3)) [[unlikely]] return c.fail(kErrorNoAccess);
       for (uint32_t i = 0; i < 3; ++i) s->mouse[i] = v[i];
       return 1;
     }
     case 0x0D:      // SPI_ICONHORIZONTALSPACING: set when pvParam is NULL, else get
     case 0x18: {    // SPI_ICONVERTICALSPACING
       int32_t& spacing = action == 0x0D ? s->metrics.icon_h_spacing : s->metrics.icon_v_spacing;
-      if (pv == 0) { if (ui < 32) return c.fail(kErrorInvalidSpiValue); spacing = int32_t(ui); return 1; }
+      if (pv == 0) { if (ui < 32) [[unlikely]] return c.fail(kErrorInvalidSpiValue); spacing = int32_t(ui); return 1; }
       return c.write_u32(pv, uint32_t(mul_div(spacing, dpi, 96))) ? 1 : c.fail(kErrorNoAccess);
     }
     case 0x14: {    // SPI_SETDESKWALLPAPER
       s->wallpaper.clear();
       if (pv != 0 && pv != ~uint64_t{0}) {
         WideString text(*c.allocator());
-        if (!c.read_wide_z(pv, 260, &text)) return c.fail(kErrorNoAccess);
+        if (!c.read_wide_z(pv, 260, &text)) [[unlikely]] return c.fail(kErrorNoAccess);
         s->wallpaper.append(text.view());
       }
       return 1;
     }
     case 0x73: {    // SPI_GETDESKWALLPAPER
-      if (pv == 0 || ui == 0) return c.fail(kErrorInvalidParameter);
+      if (pv == 0 || ui == 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
       if (s->wallpaper.size() + 1 > ui) return c.fail(kErrorInsufficientBuffer);
       return c.write_wide(pv, s->wallpaper.view(), ui) >= 0 ? 1 : c.fail(kErrorNoAccess);
     }
     case 0x1F: {    // SPI_GETICONTITLELOGFONT
-      if (ui != 0 && ui != kLogFontSize) return c.fail(kErrorInvalidParameter);
+      if (ui != 0 && ui != kLogFontSize) [[unlikely]] return c.fail(kErrorInvalidParameter);
       uint8_t lf[kLogFontSize];
       scaled_font(lf, s->metrics.icon_font, dpi);
       return pv != 0 && put_out(c, pv, lf, kLogFontSize) ? 1 : (pv == 0 ? c.fail(kErrorNoAccess) : 0);
     }
     case 0x22: {    // SPI_SETICONTITLELOGFONT
-      if (ui != 0 && ui != kLogFontSize) return c.fail(kErrorInvalidParameter);
+      if (ui != 0 && ui != kLogFontSize) [[unlikely]] return c.fail(kErrorInvalidParameter);
       uint8_t lf[kLogFontSize];
-      if (pv == 0 || !c.read(pv, ByteView(lf, kLogFontSize))) return c.fail(kErrorNoAccess);
+      if (pv == 0 || !c.read(pv, ByteView(lf, kLogFontSize))) [[unlikely]] return c.fail(kErrorNoAccess);
       for (uint32_t i = 0; i < kLogFontSize; ++i) s->metrics.icon_font[i] = lf[i];
       return 1;
     }
     case 0x29:      // SPI_GETNONCLIENTMETRICS
     case 0x2A: {    // SPI_SETNONCLIENTMETRICS
       uint32_t size = 0;
-      if (pv == 0 || !c.read_u32(pv, &size)) return c.fail(kErrorNoAccess);
+      if (pv == 0 || !c.read_u32(pv, &size)) [[unlikely]] return c.fail(kErrorNoAccess);
       const uint32_t old_size = kNcmSize - 4;      // (before Windows Vista: no iPaddedBorderWidth)
-      if ((size != kNcmSize && size != old_size) || (ui != 0 && ui != size)) return c.fail(kErrorInvalidParameter);
+      if ((size != kNcmSize && size != old_size) || (ui != 0 && ui != size)) [[unlikely]] return c.fail(kErrorInvalidParameter);
       uint8_t buf[kNcmSize] = {};
       if (action == 0x29) { write_ncm(buf, s->metrics, dpi); put32(buf, 0, size); return put_out(c, pv, buf, size) ? 1 : 0; }
-      if (!c.read(pv, ByteView(buf, size))) return c.fail(kErrorNoAccess);
+      if (!c.read(pv, ByteView(buf, size))) [[unlikely]] return c.fail(kErrorNoAccess);
       read_ncm(buf, &s->metrics);
       return 1;
     }
     case 0x2B:      // SPI_GETMINIMIZEDMETRICS
     case 0x2C: {    // SPI_SETMINIMIZEDMETRICS
       uint32_t size = 0;
-      if (pv == 0 || !c.read_u32(pv, &size)) return c.fail(kErrorNoAccess);
-      if (size != kMinimizedSize || (ui != 0 && ui != kMinimizedSize)) return c.fail(kErrorInvalidParameter);
+      if (pv == 0 || !c.read_u32(pv, &size)) [[unlikely]] return c.fail(kErrorNoAccess);
+      if (size != kMinimizedSize || (ui != 0 && ui != kMinimizedSize)) [[unlikely]] return c.fail(kErrorInvalidParameter);
       uint8_t buf[kMinimizedSize];
       if (action == 0x2B) {
         put32(buf, 0, kMinimizedSize);
         put32(buf, 4, uint32_t(s->metrics.min_width)); put32(buf, 8, uint32_t(s->metrics.min_h_gap)); put32(buf, 12, uint32_t(s->metrics.min_v_gap)); put32(buf, 16, uint32_t(s->metrics.min_arrange));
         return put_out(c, pv, buf, kMinimizedSize) ? 1 : 0;
       }
-      if (!c.read(pv, ByteView(buf, kMinimizedSize))) return c.fail(kErrorNoAccess);
+      if (!c.read(pv, ByteView(buf, kMinimizedSize))) [[unlikely]] return c.fail(kErrorNoAccess);
       s->metrics.min_width = int32_t(get32(buf, 4)); s->metrics.min_h_gap = int32_t(get32(buf, 8)); s->metrics.min_v_gap = int32_t(get32(buf, 12)); s->metrics.min_arrange = int32_t(get32(buf, 16));
       return 1;
     }
     case 0x2D:      // SPI_GETICONMETRICS
     case 0x2E: {    // SPI_SETICONMETRICS
       uint32_t size = 0;
-      if (pv == 0 || !c.read_u32(pv, &size)) return c.fail(kErrorNoAccess);
-      if (size != kIconMetricsSize || (ui != 0 && ui != kIconMetricsSize)) return c.fail(kErrorInvalidParameter);
+      if (pv == 0 || !c.read_u32(pv, &size)) [[unlikely]] return c.fail(kErrorNoAccess);
+      if (size != kIconMetricsSize || (ui != 0 && ui != kIconMetricsSize)) [[unlikely]] return c.fail(kErrorInvalidParameter);
       uint8_t buf[kIconMetricsSize];
       if (action == 0x2D) { write_icon_metrics(buf, s->metrics, dpi); return put_out(c, pv, buf, kIconMetricsSize) ? 1 : 0; }
-      if (!c.read(pv, ByteView(buf, kIconMetricsSize))) return c.fail(kErrorNoAccess);
+      if (!c.read(pv, ByteView(buf, kIconMetricsSize))) [[unlikely]] return c.fail(kErrorNoAccess);
       s->metrics.icon_h_spacing = int32_t(get32(buf, 4)); s->metrics.icon_v_spacing = int32_t(get32(buf, 8)); s->metrics.icon_title_wrap = int32_t(get32(buf, 12));
       for (uint32_t i = 0; i < kLogFontSize; ++i) s->metrics.icon_font[i] = buf[16 + i];
       return 1;
     }
     case 0x2F: {    // SPI_SETWORKAREA
       Rect r;
-      if (pv == 0 || !c.read_struct(pv, &r)) return c.fail(kErrorNoAccess);
+      if (pv == 0 || !c.read_struct(pv, &r)) [[unlikely]] return c.fail(kErrorNoAccess);
       const uint32_t k = user::caller_dpi_scale(c);
       auto u = [&](int32_t v) { return graphics::units_to_device(v, k); };
       r = {u(r.left), u(r.top), u(r.right), u(r.bottom)};
@@ -386,7 +386,7 @@ uint64_t spi(Call& c, uint32_t action, uint32_t ui, uint64_t pv, uint32_t dpi, b
     }
     case 0x5A: {    // SPI_SETDEFAULTINPUTLANG
       uint64_t hkl = 0;
-      if (pv == 0 || !c.read_u64(pv, &hkl)) return c.fail(kErrorNoAccess);
+      if (pv == 0 || !c.read_u64(pv, &hkl)) [[unlikely]] return c.fail(kErrorNoAccess);
       s->default_input_language = hkl;
       return 1;
     }
@@ -398,8 +398,8 @@ uint64_t svc_spi(Call& c) { return spi(c, c.arg32(0), c.arg32(1), c.arg(2), thre
 
 uint64_t svc_spi_for_dpi(Call& c) {
   const uint32_t action = c.arg32(0), dpi = c.arg32(4);
-  if (dpi == 0) return c.fail(kErrorInvalidParameter);
-  if (action != 0x1F && action != 0x29 && action != 0x2D) return c.fail(kErrorInvalidParameter);      // only the metrics that scale with the DPI
+  if (dpi == 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
+  if (action != 0x1F && action != 0x29 && action != 0x2D) [[unlikely]] return c.fail(kErrorInvalidParameter);      // only the metrics that scale with the DPI
   return spi(c, action, c.arg32(1), c.arg(2), dpi, true);
 }
 
@@ -407,11 +407,11 @@ uint64_t svc_set_sys_colors(Call& c) {
   SettingsState* s = st();
   const int32_t count = c.argi(0);
   if (!s) return 0;
-  if (count < 0 || count > 31) return c.fail(kErrorInvalidParameter);
+  if (count < 0 || count > 31) [[unlikely]] return c.fail(kErrorInvalidParameter);
   int32_t index[31];
   uint32_t value[31];
-  if (count > 0 && (!c.read_array(c.arg(1), index, uint32_t(count)) || !c.read_array(c.arg(2), value, uint32_t(count)))) return c.fail(kErrorNoAccess);
-  for (int32_t i = 0; i < count; ++i) if (index[i] < 0 || index[i] > 30) return c.fail(kErrorInvalidParameter);
+  if (count > 0 && (!c.read_array(c.arg(1), index, uint32_t(count)) || !c.read_array(c.arg(2), value, uint32_t(count)))) [[unlikely]] return c.fail(kErrorNoAccess);
+  for (int32_t i = 0; i < count; ++i) if (index[i] < 0 || index[i] > 30) [[unlikely]] return c.fail(kErrorInvalidParameter);
   for (int32_t i = 0; i < count; ++i) s->colors[index[i]] = value[i] & 0x00FFFFFF;
   return 1;
 }
@@ -420,7 +420,7 @@ uint64_t svc_get_double_click_time(Call&) { return uint32_t(setting_value(0x20))
 
 uint64_t svc_set_double_click_time(Call& c) {
   uint32_t ms = c.arg32(0);
-  if (ms > 5000) return c.fail(kErrorInvalidParameter);
+  if (ms > 5000) [[unlikely]] return c.fail(kErrorInvalidParameter);
   if (ms == 0) ms = 500;
   SettingsState* s = st();
   if (!s) return 0;

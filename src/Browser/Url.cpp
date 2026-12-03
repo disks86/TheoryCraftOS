@@ -59,7 +59,7 @@ bool clean_path(StringView path, String* out) {
     } else if (part.equals("..")) {
       const uint64_t slash = out->view().rfind('/');
       if (slash != StringView::npos) out->truncate(slash);
-    } else if (!out->push_back('/') || !out->append(part)) {
+    } else if (!out->push_back('/') || !out->append(part)) [[unlikely]] {
       return false;
     }
     i = end;

@@ -55,16 +55,16 @@ bool decode_mp4_audio(ConstByteView data, AudioData* out) {
   if (t->codec == mp4a && (t->object_type == 0x6B || t->object_type == 0x69)) {  // MPEG-1/2 audio: Layer III frames in the samples
     ByteBuffer stream(allocator);
     for (uint32_t i = 0; i < t->sample_count; ++i)
-      if (!stream.append(file.sample(*t, i))) return false;
+      if (!stream.append(file.sample(*t, i))) [[unlikely]] return false;
     AudioData whole(allocator);
-    if (!decode_mp3(stream.view(), &whole)) return false;
+    if (!decode_mp3(stream.view(), &whole)) [[unlikely]] return false;
     return trim_to_edit(whole, *t, out);
   }
   if (t->codec != mp4a || (t->object_type != 0x40 && t->object_type != 0x66 && t->object_type != 0x67 && t->object_type != 0x68)) return false;
   uint32_t aot, index, channel_config;
-  if (!parse_audio_specific_config(t->config, &aot, &index, &channel_config)) return false;  // AAC-LC only
+  if (!parse_audio_specific_config(t->config, &aot, &index, &channel_config)) [[unlikely]] return false;  // AAC-LC only
   AacDecoder decoder(allocator);
-  if (!decoder.init(index)) return false;
+  if (!decoder.init(index)) [[unlikely]] return false;
   ByteBuffer pcm(allocator);
   uint32_t channels = 0;
   int16_t block[2048];
@@ -74,7 +74,7 @@ bool decode_mp4_audio(ConstByteView data, AudioData* out) {
       for (int k = 0; k < 2048; ++k) block[k] = 0;  // a block that cannot be decoded is a gap
     }
     if (channels == 0) channels = decoder.channels();
-    if (!pcm.append(ConstByteView(reinterpret_cast<const uint8_t*>(block), uint64_t{1024} * channels * 2))) return false;
+    if (!pcm.append(ConstByteView(reinterpret_cast<const uint8_t*>(block), uint64_t{1024} * channels * 2))) [[unlikely]] return false;
   }
   // The edit list drops the encoder's priming samples and the padding at the end.
   const uint32_t rate = decoder.sample_rate();
@@ -115,7 +115,7 @@ class Mp4AudioStream final : public StreamingPcmSource {
     uint64_t total = 0;
     if (track_->object_type == 0x6B || track_->object_type == 0x69) {   // MPEG-1/2 audio: Layer III frames in the samples
       mp3_ = true;
-      if (!decode_window(0, track_->sample_count < 4 ? track_->sample_count : 4)) return false;
+      if (!decode_window(0, track_->sample_count < 4 ? track_->sample_count : 4)) [[unlikely]] return false;
       per_sample_ = sound_.frame_count() / (track_->sample_count < 4 ? track_->sample_count : 4);
       rate_ = sound_.format().sample_rate;
       channels_ = sound_.format().channels;
@@ -124,13 +124,13 @@ class Mp4AudioStream final : public StreamingPcmSource {
     } else {
       if (track_->object_type != 0x40 && track_->object_type != 0x66 && track_->object_type != 0x67 && track_->object_type != 0x68) return false;
       uint32_t aot, index, channel_config;
-      if (!parse_audio_specific_config(track_->config, &aot, &index, &channel_config)) return false;   // AAC-LC only
-      if (!decoder_.init(index)) return false;
+      if (!parse_audio_specific_config(track_->config, &aot, &index, &channel_config)) [[unlikely]] return false;   // AAC-LC only
+      if (!decoder_.init(index)) [[unlikely]] return false;
       rate_ = decoder_.sample_rate();
       per_sample_ = 1024;
       int16_t block[2048];
       packed_.clear();
-      if (!file_.read_sample(source_, *track_, 0, &packed_) || !decoder_.decode_block(packed_.view(), block)) return false;
+      if (!file_.read_sample(source_, *track_, 0, &packed_) || !decoder_.decode_block(packed_.view(), block)) [[unlikely]] return false;
       channels_ = decoder_.channels();
       total = uint64_t{track_->sample_count} * 1024;
       decoder_.reset();
@@ -160,7 +160,7 @@ class Mp4AudioStream final : public StreamingPcmSource {
     uint32_t from;
     if (mp3_) {
       from = static_cast<uint32_t>(k > kPrime ? k - kPrime : 0);
-      if (!decode_window(from, last)) return false;
+      if (!decode_window(from, last)) [[unlikely]] return false;
       pcm_.append(ConstByteView(reinterpret_cast<const uint8_t*>(sound_.samples().data()), sound_.samples().size() * 2));
     } else {
       // AAC: the transform needs the sample before; after a jump start two samples early (or at the beginning).
@@ -171,16 +171,16 @@ class Mp4AudioStream final : public StreamingPcmSource {
       int16_t block[2048];
       while (next_ < k) {
         packed_.clear();
-        if (!file_.read_sample(source_, *track_, static_cast<uint32_t>(next_), &packed_)) return false;
+        if (!file_.read_sample(source_, *track_, static_cast<uint32_t>(next_), &packed_)) [[unlikely]] return false;
         decoder_.decode_block(packed_.view(), block);   // (only to bring the decoder up to date)
         ++next_;
       }
       for (uint32_t i = static_cast<uint32_t>(k); i < last; ++i) {
         packed_.clear();
-        if (!file_.read_sample(source_, *track_, i, &packed_)) return false;
+        if (!file_.read_sample(source_, *track_, i, &packed_)) [[unlikely]] return false;
         if (!decoder_.decode_block(packed_.view(), block))
           for (int z = 0; z < 2048; ++z) block[z] = 0;   // a block that cannot be decoded is a gap
-        if (!pcm_.append(ConstByteView(reinterpret_cast<const uint8_t*>(block), uint64_t{1024} * channels_ * 2))) return false;
+        if (!pcm_.append(ConstByteView(reinterpret_cast<const uint8_t*>(block), uint64_t{1024} * channels_ * 2))) [[unlikely]] return false;
         ++next_;
       }
       from = static_cast<uint32_t>(k);
@@ -207,7 +207,7 @@ class Mp4AudioStream final : public StreamingPcmSource {
   bool decode_window(uint32_t from, uint32_t to) {
     packed_.clear();
     for (uint32_t i = from; i < to; ++i)
-      if (!file_.read_sample(source_, *track_, i, &packed_)) return false;
+      if (!file_.read_sample(source_, *track_, i, &packed_)) [[unlikely]] return false;
     return decode_mp3_frames(packed_.view(), &sound_) && sound_.frame_count() > 0;
   }
 
@@ -228,7 +228,7 @@ class Mp4AudioStream final : public StreamingPcmSource {
 
 UniquePointer<audio::IPcmSource> open_mp4_audio_stream(IByteSource& source, allocators::IAllocator& allocator) {
   UniquePointer<Mp4AudioStream> stream = UniquePointer<Mp4AudioStream>::make(allocator, source, allocator);
-  if (!stream || !stream->init()) return UniquePointer<audio::IPcmSource>();
+  if (!stream || !stream->init()) [[unlikely]] return UniquePointer<audio::IPcmSource>();
   return UniquePointer<audio::IPcmSource>(util::move(stream));
 }
 

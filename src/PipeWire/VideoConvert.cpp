@@ -799,9 +799,9 @@ void scale_rgba(ArrayView<const uint16_t> in, uint32_t sw, uint32_t sh, ArrayVie
 // A pivot frame of `pixels` pixels.
 bool pivot(List<uint16_t>* p, uint64_t pixels) {
   p->clear();
-  if (pixels > UINT64_MAX / 4 || !p->reserve(pixels * 4)) return false;
+  if (pixels > UINT64_MAX / 4 || !p->reserve(pixels * 4)) [[unlikely]] return false;
   for (uint64_t i = 0; i < pixels * 4; ++i)
-    if (!p->push_back(0)) return false;
+    if (!p->push_back(0)) [[unlikely]] return false;
   return true;
 }
 
@@ -811,7 +811,7 @@ bool can_convert_video(uint32_t from, uint32_t to) { return known(from) && known
 
 bool convert_video(const VideoFormat& from, ConstByteView in, const VideoFormat& to, ByteBuffer* out) {
   if (from.encoded() || to.encoded() || !from.valid() || !to.valid() || !can_convert_video(from.format, to.format)) return false;
-  if (in.size() < from.frame_bytes()) return false;
+  if (in.size() < from.frame_bytes()) [[unlikely]] return false;
   out->clear();
   const bool same_size = from.width == to.width && from.height == to.height;
   if (from.format == to.format && same_size) return out->append(in.first(from.frame_bytes()));
@@ -842,7 +842,7 @@ bool decode_video(ConstByteView frame, const VideoFormat& from, const VideoForma
   }
   VideoFormat picture;
   ConstByteView pixels;
-  if (!session.decode(from.subtype, frame, decoders, &picture, &pixels, failed)) return false;
+  if (!session.decode(from.subtype, frame, decoders, &picture, &pixels, failed)) [[unlikely]] return false;
   if (!convert_video(picture, pixels, to, out)) {      // (to its format and size)
     *failed = true;
     return false;

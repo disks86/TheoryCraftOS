@@ -99,8 +99,8 @@ NATIVE(decode_legacy) {
   ArrayView<uint8_t> bytes, state_bytes;
   dom::Encoding e;
   if (!vm.to_string(arg_at(args, argc, 0), &name)) return false;
-  if (!dom::find_encoding(name->view(), &e)) return vm.throw_error(ErrorKind::TypeError, "Unknown encoding");
-  if (!script::typed_array_bytes(arg_at(args, argc, 1), &bytes) || !script::typed_array_bytes(arg_at(args, argc, 4), &state_bytes) || state_bytes.size() < 48)
+  if (!dom::find_encoding(name->view(), &e)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Unknown encoding");
+  if (!script::typed_array_bytes(arg_at(args, argc, 1), &bytes) || !script::typed_array_bytes(arg_at(args, argc, 4), &state_bytes) || state_bytes.size() < 48) [[unlikely]]
     return vm.throw_error(ErrorKind::TypeError, "The provided value is not a byte array.");
   dom::DecoderState state;
   uint32_t* fields[11] = {&state.v[0], &state.v[1], &state.v[2], &state.v[3], &state.v[4], &state.v[5], &state.back[0], &state.back[1], &state.back[2], &state.back[3], &state.backs};
@@ -124,7 +124,7 @@ NATIVE(net_bytes_to_string) {
     *result = a;
     return true;
   }
-  if (!byte_array_bytes(a, &bytes)) return vm.throw_error(ErrorKind::TypeError, "The provided value is not a byte array.");
+  if (!byte_array_bytes(a, &bytes)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "The provided value is not a byte array.");
   *result = Value::make_string(vm.new_binary_string(bytes));   // (bytes: scripts see every byte as a character 0..255)
   return true;
 }
@@ -253,7 +253,7 @@ bool read_request(Vm& vm, const Value& opts, NetJob* job) {
   job->mode.assign("cors");
   job->credentials.assign("same-origin");
   job->redirect.assign("follow");
-  if (!opts.is_object()) return vm.throw_error(ErrorKind::TypeError, "request options are missing");
+  if (!opts.is_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "request options are missing");
   if (!opt_text(vm, opts, "method", &job->method) || !opt_text(vm, opts, "url", &job->url) || !opt_text(vm, opts, "headers", &job->headers) || !opt_text(vm, opts, "mode", &job->mode) ||
       !opt_text(vm, opts, "credentials", &job->credentials) || !opt_text(vm, opts, "redirect", &job->redirect))
     return false;
@@ -406,7 +406,7 @@ NATIVE(net_poll) {
 // script thread when the answer is there. Returns the timer id (clearTimeout cancels the callback). Without threads (the tests) the request is made as a
 // task of its own, after the script that asked.
 NATIVE(net_send) {
-  if (!arg_at(args, argc, 0).is_object() || !Vm::is_callable(arg_at(args, argc, 1))) return vm.throw_error(ErrorKind::TypeError, "request options and a callback are needed");
+  if (!arg_at(args, argc, 0).is_object() || !Vm::is_callable(arg_at(args, argc, 1))) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "request options and a callback are needed");
   DomBindings::Impl& c = impl(vm);
   if (!kernel::running()) {
     Value runner;
@@ -418,7 +418,7 @@ NATIVE(net_send) {
   Value poller;
   if (!vm.get_named(Value::make_object(vm.global()), "__net_poll", &poller)) return false;
   auto job = UniquePointer<NetJob>::make(vm.allocator(), vm.allocator());
-  if (!job) return vm.throw_error(ErrorKind::RangeError, "out of memory");
+  if (!job) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "out of memory");
   if (!read_request(vm, args[0], job.get())) return false;
   job->id = ++c.net_next_id;
   const Value task_args[2] = {num_value(job->id), args[1]};
@@ -432,7 +432,7 @@ NATIVE(net_send) {
       if (c.net_jobs[i]->state == NetJob::State::Done && !timer_alive(vm, c.net_jobs[i]->timer)) c.net_jobs.remove_at(i);
       else ++i;
     }
-    if (c.net_jobs.count() >= DomBindings::Impl::kMaxNetJobs || !c.net_jobs.push_back(util::move(job))) {
+    if (c.net_jobs.count() >= DomBindings::Impl::kMaxNetJobs || !c.net_jobs.push_back(util::move(job))) [[unlikely]] {
       vm.clear_timer(timer);
       return vm.throw_error(ErrorKind::RangeError, "too many requests at once");
     }
@@ -468,7 +468,7 @@ NATIVE(crypto_hash) {
   crypto::HashKind kind;
   ArrayView<uint8_t> data;
   if (!crypto_kind(vm, arg_at(args, argc, 0), &kind)) return false;
-  if (!typed_array_bytes(arg_at(args, argc, 1), &data)) return vm.throw_error(ErrorKind::TypeError, "The data must be an ArrayBuffer or a view of one");
+  if (!typed_array_bytes(arg_at(args, argc, 1), &data)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "The data must be an ArrayBuffer or a view of one");
   uint8_t out[crypto::kMaxHashSize];
   crypto::hash(kind, ConstByteView(data.data(), data.size()), out);
   *result = Value::make_object(make_byte_array(impl(vm), bytes_as_text(ConstByteView(out, crypto::hash_size(kind)))));
@@ -478,7 +478,7 @@ NATIVE(crypto_hmac) {
   crypto::HashKind kind;
   ArrayView<uint8_t> key, data;
   if (!crypto_kind(vm, arg_at(args, argc, 0), &kind)) return false;
-  if (!typed_array_bytes(arg_at(args, argc, 1), &key) || !typed_array_bytes(arg_at(args, argc, 2), &data)) return vm.throw_error(ErrorKind::TypeError, "The key and the data must be ArrayBuffers or views of one");
+  if (!typed_array_bytes(arg_at(args, argc, 1), &key) || !typed_array_bytes(arg_at(args, argc, 2), &data)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "The key and the data must be ArrayBuffers or views of one");
   uint8_t out[crypto::kMaxHashSize];
   crypto::hmac(kind, ConstByteView(key.data(), key.size()), ConstByteView(data.data(), data.size()), out);
   *result = Value::make_object(make_byte_array(impl(vm), bytes_as_text(ConstByteView(out, crypto::hash_size(kind)))));
@@ -511,7 +511,7 @@ NATIVE(ws_send) {
     ok = impl(vm).host.ws_send(static_cast<uint32_t>(id), true, text_as_bytes(text));
   } else {
     ArrayView<uint8_t> bytes;
-    if (!typed_array_bytes(data, &bytes)) return vm.throw_error(ErrorKind::TypeError, "WebSocket.send needs a string or binary data");
+    if (!typed_array_bytes(data, &bytes)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "WebSocket.send needs a string or binary data");
     ok = impl(vm).host.ws_send(static_cast<uint32_t>(id), false, ConstByteView(bytes.data(), bytes.size()));
   }
   *result = bool_value(ok);
@@ -757,11 +757,11 @@ HostClass::Set url_set(Vm& vm, JsObject* o, JsString* key, const Value& value) {
   WebUrl::Part part;
   if (!url_part(k, &part)) return HostClass::Set::NotHandled;
   String text(vm.allocator());
-  if (!arg_text(vm, value, &text)) return HostClass::Set::Threw;
+  if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
   WebUrl url(vm.allocator());
   if (!load_url(vm, o, &url)) return HostClass::Set::Handled;
   if (!url.set(part, text.view())) {
-    if (part == WebUrl::Part::Href) {
+    if (part == WebUrl::Part::Href) [[unlikely]] {
       vm.throw_error(ErrorKind::TypeError, "Failed to set the 'href' property on 'URL': Invalid URL");
       return HostClass::Set::Threw;
     }
@@ -775,7 +775,7 @@ HostClass::Set url_set(Vm& vm, JsObject* o, JsString* key, const Value& value) {
       url.get(WebUrl::Part::Search, &search);
       const Value arg = str_value(vm, search.view());
       Value ignored;
-      if (!vm.call(reset, sp, &arg, 1, &ignored)) return HostClass::Set::Threw;
+      if (!vm.call(reset, sp, &arg, 1, &ignored)) [[unlikely]] return HostClass::Set::Threw;
     }
   }
   return HostClass::Set::Handled;
@@ -806,11 +806,11 @@ bool parse_with_base(Vm& vm, const Value& input, const Value& base, WebUrl* out,
 }
 
 NATIVE(url_constructor) {
-  if (!self.is_object() || self.as_object() == vm.global() || self.as_object()->host) return vm.throw_error(ErrorKind::TypeError, "Failed to construct 'URL': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
-  if (argc == 0) return vm.throw_error(ErrorKind::TypeError, "Failed to construct 'URL': 1 argument required, but only 0 present.");
+  if (!self.is_object() || self.as_object() == vm.global() || self.as_object()->host) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Failed to construct 'URL': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+  if (argc == 0) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Failed to construct 'URL': 1 argument required, but only 0 present.");
   WebUrl url(vm.allocator());
   bool threw;
-  if (!parse_with_base(vm, args[0], arg_at(args, argc, 1), &url, &threw)) {
+  if (!parse_with_base(vm, args[0], arg_at(args, argc, 1), &url, &threw)) [[unlikely]] {
     if (threw) return false;
     return vm.throw_error(ErrorKind::TypeError, "Failed to construct 'URL': Invalid URL");
   }
@@ -832,7 +832,7 @@ NATIVE(url_can_parse) {
 
 NATIVE(url_to_string) {
   Value href;
-  if (!self.is_object() || self.as_object()->host != &kUrlClass || !vm.get_named(self, "href", &href)) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!self.is_object() || self.as_object()->host != &kUrlClass || !vm.get_named(self, "href", &href)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   *result = href;
   return true;
 }

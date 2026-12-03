@@ -71,7 +71,7 @@ class PcmFileStream final : public StreamingPcmSource {
       raw_ = allocate_view<uint8_t>(allocator_, uint64_t{kWindowFrames} * in_frame_);
       if (raw_.empty()) return false;
     }
-    if (!read_exact(source_, offset_ + frame * in_frame_, raw_.first(bytes))) return false;
+    if (!read_exact(source_, offset_ + frame * in_frame_, raw_.first(bytes))) [[unlikely]] return false;
     if (!pcm::convert(ConstByteView(raw_).first(bytes), encoding_, big_endian_, channels_, format_.sample_rate, &chunk_)) return false;
     set_window(frame, chunk_.bytes());
     return true;
@@ -105,7 +105,7 @@ class WaveBlockStream final : public StreamingPcmSource {
     block_ = le16(f + 12);
     if (block_ < 5 || block_ > 65536 || data_.size() < block_) return false;
     blocks_ = data_.size() / block_;
-    if (!decode_blocks(0, 1)) return false;
+    if (!decode_blocks(0, 1)) [[unlikely]] return false;
     per_block_ = chunk_.frame_count();
     format_.sample_rate = rate;
     format_.channels = static_cast<uint8_t>(chunk_.format().channels);
@@ -121,7 +121,7 @@ class WaveBlockStream final : public StreamingPcmSource {
     uint64_t count = kWindowFrames / per_block_;
     if (count == 0) count = 1;
     if (count > blocks_ - first_block) count = blocks_ - first_block;
-    if (!decode_blocks(first_block, count)) return false;
+    if (!decode_blocks(first_block, count)) [[unlikely]] return false;
     set_window(first_block * per_block_, chunk_.bytes());
     return true;
   }
@@ -136,9 +136,9 @@ class WaveBlockStream final : public StreamingPcmSource {
           wav_.put32(static_cast<uint32_t>(bytes))))
       return false;
     const uint64_t at = wav_.size();
-    if (!wav_.put_zeros(bytes)) return false;
+    if (!wav_.put_zeros(bytes)) [[unlikely]] return false;
     ByteView dest(wav_.writable_view().data() + at, bytes);
-    if (!read_exact(data_, first_block * block_, dest)) return false;
+    if (!read_exact(data_, first_block * block_, dest)) [[unlikely]] return false;
     return decode_wav(wav_.view(), &chunk_);
   }
 
@@ -157,7 +157,7 @@ struct WaveFormat {
 };
 
 bool parse_wave_format(ConstByteView fmt, WaveFormat* out) {
-  if (fmt.size() < 16) return false;
+  if (fmt.size() < 16) [[unlikely]] return false;
   const uint8_t* f = fmt.data();
   out->tag = le16(f);
   out->channels = le16(f + 2);
@@ -195,7 +195,7 @@ UniquePointer<audio::IPcmSource> make_wave_stream(IByteSource& data, ConstByteVi
     case 2:
     case 0x11: {
       UniquePointer<WaveBlockStream> blocks = UniquePointer<WaveBlockStream>::make(allocator, data, fmt, allocator);
-      if (!blocks || !blocks->init()) return UniquePointer<audio::IPcmSource>();
+      if (!blocks || !blocks->init()) [[unlikely]] return UniquePointer<audio::IPcmSource>();
       return UniquePointer<audio::IPcmSource>(util::move(blocks));
     }
     default: have = false; break;
@@ -245,16 +245,16 @@ UniquePointer<audio::IPcmSource> open_wav_stream(IByteSource& source, allocators
     if (__builtin_memcmp(chunk, "fmt ", 4) == 0) {
       if (length < 16 || length > 4096) return UniquePointer<audio::IPcmSource>();
       uint8_t buffer[4096];
-      if (!read_exact(source, body, ByteView(buffer, length))) return UniquePointer<audio::IPcmSource>();
+      if (!read_exact(source, body, ByteView(buffer, length))) [[unlikely]] return UniquePointer<audio::IPcmSource>();
       fmt.clear();
-      if (!fmt.append(ConstByteView(buffer, length))) return UniquePointer<audio::IPcmSource>();
+      if (!fmt.append(ConstByteView(buffer, length))) [[unlikely]] return UniquePointer<audio::IPcmSource>();
       have_format = true;
     } else if (__builtin_memcmp(chunk, "data", 4) == 0) {
       if (!have_format) return UniquePointer<audio::IPcmSource>();
       UniquePointer<RangedStream> holder = UniquePointer<RangedStream>::make(allocator, source, body, length);
-      if (!holder) return UniquePointer<audio::IPcmSource>();
+      if (!holder) [[unlikely]] return UniquePointer<audio::IPcmSource>();
       UniquePointer<audio::IPcmSource> stream = make_wave_stream(holder->range(), fmt.view(), allocator);
-      if (!stream) return UniquePointer<audio::IPcmSource>();
+      if (!stream) [[unlikely]] return UniquePointer<audio::IPcmSource>();
       holder->set(util::move(stream));
       return UniquePointer<audio::IPcmSource>(util::move(holder));
     }

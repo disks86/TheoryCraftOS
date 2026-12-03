@@ -37,7 +37,7 @@ constexpr uint32_t kRecordFlags = 64, kRecordDirectory = 72, kDirectoryUnits = 2
 
 // Writes `m` as a record into `out` (kRecordBytes, zeroed).
 [[nodiscard]] bool write_record(ByteView out, const LoadedModule& m, allocators::IAllocator& allocator) {
-  if (out.size() < kRecordBytes) return false;
+  if (out.size() < kRecordBytes) [[unlikely]] return false;
   const uint64_t values[3] = {m.base, m.size, m.entry};
   for (uint32_t v = 0; v < 3; ++v) for (uint32_t b = 0; b < 8; ++b) out[v * 8 + b] = uint8_t(values[v] >> (8 * b));
   for (uint32_t k = 0; k < sizeof(m.name); ++k) out[24 + k] = uint8_t(m.name[k]);
@@ -100,7 +100,7 @@ uint32_t nt_load_module(Process& p, const SyscallRequest& r) {
   }
   String path(p.files().allocator());
   uint32_t status = read_unicode_string_argument(p, r.args[0], &path);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   // A library named by its file name alone is the first loaded library of that name, if there is one (Windows matches loaded libraries by base name before it
   // searches); one named by a path is the library loaded from that file, if there is one, else that file is loaded as a library of its own - even when another
   // library of the same name is loaded (a program's own d3d9.dll that loads the one of System32 by its path gets that one, as on Windows).
@@ -181,7 +181,7 @@ uint32_t nt_load_module(Process& p, const SyscallRequest& r) {
   uint32_t count = 0;
   status = host->load_module(file->view(), canonical.view(), os_path.view(), loaded, capacity, &count, (flags & 1) == 0);
   if (status == 0xC000007Bu) status = 0xC00000BBu;      // a good image that this process cannot run (a 32-bit library): the caller may try the next file of its path
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   ByteView records = record_buffer.writable_view();
   uint64_t base = 0;
   bool written = true;
@@ -211,7 +211,7 @@ uint32_t nt_release_module(Process& p, const SyscallRequest& r) {
   LoadedModule* doomed = &doomed_list[0];
   uint32_t count = 0;
   const uint32_t status = host->release_module(r.args[0], doomed, capacity, &count);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   ByteView records = record_buffer.writable_view();
   bool written = true;
   for (uint32_t i = 0; i < count; ++i) written = write_record(records.subview(uint64_t{i} * kRecordBytes, kRecordBytes), doomed[i], p.files().allocator()) && written;

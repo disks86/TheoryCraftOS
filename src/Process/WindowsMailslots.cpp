@@ -129,7 +129,7 @@ uint32_t nt_create_mailslot_file(Process& p, const SyscallRequest& r) {
   const bool inherit = wants_inherit(p, r.args[2]);
   uint64_t handle = 0;
   const uint32_t status = give_mailslot_handle(p, make_token(c.id, false) | ((options & 0x30) == 0 ? kAsyncBit : 0), inherit, &handle);
-  if (status != kSuccess) { objects->release(c.id); return status; }
+  if (status != kSuccess) [[unlikely]] { objects->release(c.id); return status; }
   if (!p.write_user_u64(r.args[0], handle)) { p.close_descriptor(handle / 4 - 1); return kAccessViolation; }
   return kSuccess;
 }

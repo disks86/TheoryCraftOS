@@ -266,7 +266,7 @@ class Translator {
   Val new_aggregate(uint32_t id);
   int32_t last_use_of(uint32_t id) const { return id < last_use_.count() ? last_use_[id] : -1; }
   bool define(uint32_t id, const Val& v) {
-    if (id >= vals_.count()) return error(status::kInvalidParameter);
+    if (id >= vals_.count()) [[unlikely]] return error(status::kInvalidParameter);
     vals_[id] = v;
     return true;
   }
@@ -321,7 +321,7 @@ class Translator {
   // A lookup whose texture (args[1]) is an element of an array chosen by a variable: the lookup is made once for each element, behind a test of the index, into one result register.
   template <typename F>
   bool with_array(const Instruction& ins, F body) {
-    if (ins.arg_count < 2) return error(status::kNotSupported);
+    if (ins.arg_count < 2) [[unlikely]] return error(status::kNotSupported);
     const Val h = use(ins.args[1]);
     if (h.kind != VK::HandleVar) return body();
     const Resource& range = res_[0][h.b];
@@ -694,7 +694,7 @@ bool Translator::analyze(const Instruction& ins) {
       uint32_t slot = 0, bytes = 0;
       if (ins.arg_count == 2 && ins.result < ptr_ok_.count() && shared_slot(ins.operands[0], &slot, &bytes)) {
         uint64_t zero = 1;
-        if (!constant_int(ins.args[0], &zero) || zero != 0) return error(status::kNotSupported);
+        if (!constant_int(ins.args[0], &zero) || zero != 0) [[unlikely]] return error(status::kNotSupported);
         ptr_ok_[ins.result] = 1;
         note_use(ins.args[1], at);
         if (ins.result < alias_of_.count()) alias_of_[ins.result] = ins.args[1];   // (the pointer keeps its index alive)
@@ -717,7 +717,7 @@ bool Translator::analyze(const Instruction& ins) {
       }
       return error(status::kNotSupported);
     case Op::AtomicRmw: case Op::CmpXchg:   // (atomics on group-shared memory)
-      if (!is_shared_pointer(ins.operands[0])) return error(status::kNotSupported);
+      if (!is_shared_pointer(ins.operands[0])) [[unlikely]] return error(status::kNotSupported);
       note_use(ins.operands[0], at), note_use(ins.operands[1], at);
       if (ins.op == Op::CmpXchg) note_use(ins.operands[2], at);
       return true;
@@ -732,7 +732,7 @@ bool Translator::analyze(const Instruction& ins) {
 }
 
 bool Translator::phi_moves(uint32_t pred, uint32_t target) {
-  if (target >= f_.block_count) return error(status::kInvalidParameter);
+  if (target >= f_.block_count) [[unlikely]] return error(status::kInvalidParameter);
   const Block& blk = block_at(target);
   // The moves of one edge happen together: a value that is itself a phi of this block is read before any of them writes.
   struct Move {
@@ -754,7 +754,7 @@ bool Translator::phi_moves(uint32_t pred, uint32_t target) {
       } else {
         moves[count].from_id = incoming;
         moves[count].to = vals_[phi.result];
-        if (moves[count].to.kind != VK::Temp) return error(status::kInvalidParameter);
+        if (moves[count].to.kind != VK::Temp) [[unlikely]] return error(status::kInvalidParameter);
         moves[count].from = use(incoming);
         if (double_phi) {
           moves[count].to = word_index ? high_word(moves[count].to) : low_word(moves[count].to);
@@ -776,7 +776,7 @@ bool Translator::phi_moves(uint32_t pred, uint32_t target) {
     for (uint32_t a = 0; a < count; ++a) {
       if (moves[a].from.kind != VK::Temp) continue;
       uint32_t reg = 0, comp = 0;
-      if (!alloc_scalar(pos_ + static_cast<int32_t>(count), &reg, &comp)) return false;
+      if (!alloc_scalar(pos_ + static_cast<int32_t>(count), &reg, &comp)) [[unlikely]] return false;
       Val copy;
       copy.kind = VK::Temp, copy.a = reg, copy.b = comp;
       const uint32_t at = begin(54);
@@ -917,11 +917,11 @@ bool Translator::return_block(uint32_t b) {
 }
 
 bool Translator::visit_block(uint32_t b) {
-  if (b >= f_.block_count || ++steps_ > 200000) return error(status::kNotSupported);
-  if (visited_marks_[b]) return error(status::kNotSupported);
+  if (b >= f_.block_count || ++steps_ > 200000) [[unlikely]] return error(status::kNotSupported);
+  if (visited_marks_[b]) [[unlikely]] return error(status::kNotSupported);
   visited_marks_[b] = 1;
   const Block& blk = block_at(b);
-  if (blk.count == 0) return error(status::kInvalidParameter);
+  if (blk.count == 0) [[unlikely]] return error(status::kInvalidParameter);
   for (uint32_t i = 0; i + 1 < blk.count; ++i) {
     const Instruction& ins = instruction_at(blk.first + i);
     if (ins.op == Op::Phi) continue;
@@ -932,7 +932,7 @@ bool Translator::visit_block(uint32_t b) {
 }
 
 bool Translator::region(uint32_t start, uint32_t stop, uint32_t pred) {
-  if (++depth_ > 24) return error(status::kNotSupported);
+  if (++depth_ > 24) [[unlikely]] return error(status::kNotSupported);
   struct Leave {
     uint32_t& depth;
     ~Leave() { --depth; }
@@ -970,10 +970,10 @@ bool Translator::region(uint32_t start, uint32_t stop, uint32_t pred) {
   };
   uint32_t b = start;
   for (;;) {
-    if (b >= f_.block_count) return error(status::kInvalidParameter);
+    if (b >= f_.block_count) [[unlikely]] return error(status::kInvalidParameter);
     if (latch_of_[b] != kNone && !(loops_.count() && loops_[loops_.count() - 1].header == b)) {
       // a loop begins: the moves into its phis were made on the edge that came here
-      if (loops_.count() >= 4 || !loops_.push_back({b, latch_of_[b], loop_exit_of(b, latch_of_[b]), depth_, pos_})) return error(status::kNotSupported);
+      if (loops_.count() >= 4 || !loops_.push_back({b, latch_of_[b], loop_exit_of(b, latch_of_[b]), depth_, pos_})) [[unlikely]] return error(status::kNotSupported);
       simple(48);   // loop
       ++pos_;
     }
@@ -985,7 +985,7 @@ bool Translator::region(uint32_t start, uint32_t stop, uint32_t pred) {
     auto after_loop = [&](uint32_t exit, bool* done) {
       *done = false;
       if (exit == stop) return *done = true, true;
-      if (stop != kNone && exit > stop) return error(status::kNotSupported);
+      if (stop != kNone && exit > stop) [[unlikely]] return error(status::kNotSupported);
       b = exit;
       return true;
     };
@@ -1002,7 +1002,7 @@ bool Translator::region(uint32_t start, uint32_t stop, uint32_t pred) {
     if (t.op == Op::Br) {
       const uint32_t target = t.blocks[0];
       if (loop_i >= 0 && target == top().header) {   // the back edge
-        if (b != top().latch || depth_ != top().depth || !phi_moves(b, target)) return error(status::kNotSupported);
+        if (b != top().latch || depth_ != top().depth || !phi_moves(b, target)) [[unlikely]] return error(status::kNotSupported);
         uint32_t exit = kNone;
         bool done = false;
         if (!end_loop(&exit) || !after_loop(exit, &done)) return false;
@@ -1012,23 +1012,23 @@ bool Translator::region(uint32_t start, uint32_t stop, uint32_t pred) {
       if (target == stop && is_return_block(target)) return phi_moves(b, target);   // (the arm of an if that joins at the block that ends the function: the caller goes on there)
       if (is_return_block(target)) return inline_return(target, b);   // a jump to a block that ends the function (numbered anywhere)
       if (loop_i >= 0 && target > top().latch) {   // a break
-        if (top().exit != kNone && top().exit != target) return error(status::kNotSupported);
+        if (top().exit != kNone && top().exit != target) [[unlikely]] return error(status::kNotSupported);
         top().exit = target;
         if (!phi_moves(b, target)) return false;
         simple(2);   // break
         return true;
       }
-      if (target <= b) return error(status::kNotSupported);
+      if (target <= b) [[unlikely]] return error(status::kNotSupported);
       if (!phi_moves(b, target)) return false;
       if (target == stop) return true;
-      if (stop != kNone && target > stop) return error(status::kNotSupported);
+      if (stop != kNone && target > stop) [[unlikely]] return error(status::kNotSupported);
       b = target;
       continue;
     }
     if (t.op == Op::Switch) return switch_region(t, b, stop);
-    if (t.op != Op::CondBr) return error(status::kNotSupported);
+    if (t.op != Op::CondBr) [[unlikely]] return error(status::kNotSupported);
     const uint32_t tb = t.blocks[0], fb = t.blocks[1];
-    if (tb == fb) return error(status::kNotSupported);
+    if (tb == fb) [[unlikely]] return error(status::kNotSupported);
     // An if whose one way is the block that ends the function and whose other way is a block that jumps there (dxc's `if (c) { ... }` at the end of a program): that block is
     // the join - the arm, then the block once - rather than a copy of it in each way (a return in the middle of a compute shader is no TGSI, and the copies are wave operations
     // the lane model must take for one).
@@ -1047,7 +1047,7 @@ bool Translator::region(uint32_t start, uint32_t stop, uint32_t pred) {
     if (t_leaves != f_leaves || (t_leaves && is_return_block(tb) != is_return_block(fb))) {   // one way returns (a block that ends the function, or jumps to one, wherever it is numbered): the other is what follows
       const bool t_returns = t_leaves && f_leaves ? is_return_block(tb) : t_leaves;
       const uint32_t returns = t_returns ? tb : fb, goes_on = t_returns ? fb : tb;
-      if (goes_on <= b) return error(status::kNotSupported);
+      if (goes_on <= b) [[unlikely]] return error(status::kNotSupported);
       condition(t.operands[0], t_returns);
       if (is_return_block(returns)) {
         if (!inline_return(returns, b)) return false;
@@ -1057,7 +1057,7 @@ bool Translator::region(uint32_t start, uint32_t stop, uint32_t pred) {
       end_if();
       if (!phi_moves(b, goes_on)) return false;
       if (goes_on == stop) return true;
-      if (stop != kNone && goes_on > stop) return error(status::kNotSupported);
+      if (stop != kNone && goes_on > stop) [[unlikely]] return error(status::kNotSupported);
       b = goes_on;
       continue;
     }
@@ -1065,8 +1065,8 @@ bool Translator::region(uint32_t start, uint32_t stop, uint32_t pred) {
       const bool t_back = tb == top().header, f_back = fb == top().header, t_out = tb > top().latch, f_out = fb > top().latch;
       if (t_back || f_back) {   // the latch: one way back to the top, the other out
         const uint32_t other = t_back ? fb : tb;
-        if (t_back == f_back || b != top().latch || depth_ != top().depth || other <= top().latch) return error(status::kNotSupported);
-        if (top().exit != kNone && top().exit != other) return error(status::kNotSupported);
+        if (t_back == f_back || b != top().latch || depth_ != top().depth || other <= top().latch) [[unlikely]] return error(status::kNotSupported);
+        if (top().exit != kNone && top().exit != other) [[unlikely]] return error(status::kNotSupported);
         top().exit = other;
         condition(t.operands[0], t_back);
         if (!phi_moves(b, top().header)) return false;
@@ -1082,13 +1082,13 @@ bool Translator::region(uint32_t start, uint32_t stop, uint32_t pred) {
       }
       if (t_out && f_out) {   // both ways leave: one of them returns
         const bool t_returns = tb != top().exit && is_return_block(tb), f_returns = fb != top().exit && is_return_block(fb);
-        if (t_returns == f_returns) return error(status::kNotSupported);
+        if (t_returns == f_returns) [[unlikely]] return error(status::kNotSupported);
         const uint32_t returns = t_returns ? tb : fb, leaves = t_returns ? fb : tb;
         condition(t.operands[0], t_returns);
         if (!inline_return(returns, b)) return false;
         simple(18);   // else
         if (!phi_moves(b, leaves)) return false;
-        if (top().exit != kNone && top().exit != leaves) return error(status::kNotSupported);
+        if (top().exit != kNone && top().exit != leaves) [[unlikely]] return error(status::kNotSupported);
         top().exit = leaves;
         simple(2);    // break
         end_if();
@@ -1097,19 +1097,19 @@ bool Translator::region(uint32_t start, uint32_t stop, uint32_t pred) {
       if ((t_out && tb != top().exit && is_return_block(tb)) || (f_out && fb != top().exit && is_return_block(fb))) {   // one way returns, the other goes on in the loop
         const bool t_returns = t_out;
         const uint32_t returns = t_returns ? tb : fb, in = t_returns ? fb : tb;
-        if (in <= b) return error(status::kNotSupported);
+        if (in <= b) [[unlikely]] return error(status::kNotSupported);
         condition(t.operands[0], t_returns);
         if (!inline_return(returns, b)) return false;
         end_if();
         if (!phi_moves(b, in)) return false;
         if (in == stop) return true;
-        if (stop != kNone && in > stop) return error(status::kNotSupported);
+        if (stop != kNone && in > stop) [[unlikely]] return error(status::kNotSupported);
         b = in;
         continue;
       }
       if (t_out || f_out) {     // one way leaves the loop: a conditional break, then the loop goes on
         const uint32_t out = t_out ? tb : fb, in = t_out ? fb : tb;
-        if (in <= b || (top().exit != kNone && top().exit != out)) return error(status::kNotSupported);
+        if (in <= b || (top().exit != kNone && top().exit != out)) [[unlikely]] return error(status::kNotSupported);
         top().exit = out;
         condition(t.operands[0], t_out);
         if (!phi_moves(b, out)) return false;
@@ -1117,28 +1117,28 @@ bool Translator::region(uint32_t start, uint32_t stop, uint32_t pred) {
         end_if();
         if (!phi_moves(b, in)) return false;
         if (in == stop) return true;
-        if (stop != kNone && in > stop) return error(status::kNotSupported);
+        if (stop != kNone && in > stop) [[unlikely]] return error(status::kNotSupported);
         b = in;
         continue;
       }
     }
-    if (tb <= b || fb <= b) return error(status::kNotSupported);
+    if (tb <= b || fb <= b) [[unlikely]] return error(status::kNotSupported);
     const uint32_t merge = find_merge(tb, fb);
-    if (loop_i >= 0 && merge != kNone && merge > top().latch) return error(status::kNotSupported);
+    if (loop_i >= 0 && merge != kNone && merge > top().latch) [[unlikely]] return error(status::kNotSupported);
     condition(t.operands[0], true);
     if (!region(tb, merge, b)) return false;
     simple(18);   // else
     if (!region(fb, merge, b)) return false;
     end_if();
     if (merge == kNone || merge == stop) return true;
-    if (stop != kNone && merge > stop) return error(status::kNotSupported);
+    if (stop != kNone && merge > stop) [[unlikely]] return error(status::kNotSupported);
     b = merge;
   }
 }
 
 // A switch as a chain of tests: the targets in order of their first case, each with the values that lead to it (one test of equalities joined by or), the default last.
 bool Translator::switch_region(const Instruction& t, uint32_t b, uint32_t stop) {
-  if (loops_.count()) return error(status::kNotSupported);   // (breaks and continues of a loop mix with those of a switch)
+  if (loops_.count()) [[unlikely]] return error(status::kNotSupported);   // (breaks and continues of a loop mix with those of a switch)
   uint32_t targets[kMaxSuccessors], count = 0;
   targets[count++] = t.blocks[0];
   for (uint32_t k = 0; k < t.phi_count; ++k) {
@@ -1148,7 +1148,7 @@ bool Translator::switch_region(const Instruction& t, uint32_t b, uint32_t stop) 
     if (!seen && count < kMaxSuccessors) targets[count++] = bb;
   }
   for (uint32_t i = 0; i < count; ++i)
-    if (targets[i] <= b || targets[i] >= f_.block_count) return error(status::kNotSupported);
+    if (targets[i] <= b || targets[i] >= f_.block_count) [[unlikely]] return error(status::kNotSupported);
   const uint32_t merge = find_merge_of(targets, count);
   // (the default is the last arm: it has no test; a target the cases do not name is only the default)
   uint32_t order[kMaxSuccessors], tests = 0;
@@ -1166,14 +1166,14 @@ bool Translator::switch_region(const Instruction& t, uint32_t b, uint32_t stop) 
     } else {
       const Val value = use(t.operands[0]);
       uint32_t reg = 0, comp = 0;
-      if (!alloc_scalar(pos_ + 1, &reg, &comp)) return false;
+      if (!alloc_scalar(pos_ + 1, &reg, &comp)) [[unlikely]] return false;
       Val flag;
       flag.kind = VK::Temp, flag.a = reg, flag.b = comp;
       bool first = true;
       for (uint32_t k = 0; k < t.phi_count; ++k) {
         if (m_.phi_blocks[t.phi_first + k] != order[i]) continue;
         uint64_t number = 0;
-        if (!constant_int(m_.phi_values[t.phi_first + k], &number)) return error(status::kNotSupported);
+        if (!constant_int(m_.phi_values[t.phi_first + k], &number)) [[unlikely]] return error(status::kNotSupported);
         Val c;
         c.kind = VK::Imm, c.a = static_cast<uint32_t>(number);
         if (first) {
@@ -1183,7 +1183,7 @@ bool Translator::switch_region(const Instruction& t, uint32_t b, uint32_t stop) 
           finish(at);
         } else {
           uint32_t r2 = 0, c2 = 0;
-          if (!alloc_scalar(pos_ + 1, &r2, &c2)) return false;
+          if (!alloc_scalar(pos_ + 1, &r2, &c2)) [[unlikely]] return false;
           Val other;
           other.kind = VK::Temp, other.a = r2, other.b = c2;
           const uint32_t at = begin(32);
@@ -1213,7 +1213,7 @@ bool Translator::switch_region(const Instruction& t, uint32_t b, uint32_t stop) 
     --if_depth_;
   }
   if (merge == kNone || merge == stop) return true;
-  if (stop != kNone && merge > stop) return error(status::kNotSupported);
+  if (stop != kNone && merge > stop) [[unlikely]] return error(status::kNotSupported);
   // (the walk goes on at the join: the caller's loop does that when it is told, so this is the one place a region continues from inside a helper)
   return region(merge, stop, kNone);
 }
@@ -1258,13 +1258,13 @@ bool Translator::translate_one(const Instruction& ins) {
       Val v;
       const bool double_result = m_.is_float(ins.type) && m_.types[ins.type].width == 64;
       if (agg.kind == VK::Agg) {
-        if (ins.index > 4 || (ins.index == 4 && !agg.c)) return error(status::kNotSupported);
+        if (ins.index > 4 || (ins.index == 4 && !agg.c)) [[unlikely]] return error(status::kNotSupported);
         // (the status word of a lookup: its own register, which the feedback form wrote)
         if (ins.index == 4) v.kind = VK::Temp, v.a = agg.c - 1, v.b = 0;
         else v.kind = VK::Temp, v.a = agg.a, v.b = agg.b + ins.index;
       } else if (agg.kind == VK::CbAgg && (half_type(ins.type) || m_.is_int(ins.type, 16))) {
         // sixteen-bit elements are packed two to a word of the register: the half the index names, shifted down and masked (a half then widened)
-        if (ins.index >= 8) return error(status::kNotSupported);
+        if (ins.index >= 8) [[unlikely]] return error(status::kNotSupported);
         Val word;
         word.kind = VK::Cb, word.a = agg.a, word.b = agg.b, word.c = ins.index / 2;
         const Val r = new_scalar(ins.result);
@@ -1276,7 +1276,7 @@ bool Translator::translate_one(const Instruction& ins) {
         if (half_type(ins.type)) word_op1(131, r, r);
         return define(ins.result, r);
       } else if (agg.kind == VK::CbAgg) {
-        if (ins.index >= (double_result ? 2u : 4u)) return error(status::kNotSupported);
+        if (ins.index >= (double_result ? 2u : 4u)) [[unlikely]] return error(status::kNotSupported);
         v.kind = VK::Cb, v.a = agg.a, v.b = agg.b, v.c = double_result ? ins.index * 2 : ins.index, v.wide = double_result;
       } else {
         return error(status::kNotSupported);
@@ -1288,7 +1288,7 @@ bool Translator::translate_one(const Instruction& ins) {
       // (a pointer into group-shared memory: the memory and the index; any other pointer is refused only if it is used)
       uint32_t slot = 0, bytes = 0;
       if (!(ins.result < ptr_ok_.count() && ptr_ok_[ins.result])) return true;
-      if (!shared_slot(ins.operands[0], &slot, &bytes)) return error(status::kNotSupported);
+      if (!shared_slot(ins.operands[0], &slot, &bytes)) [[unlikely]] return error(status::kNotSupported);
       Val v;
       v.kind = VK::Ptr, v.a = slot, v.c = ins.args[1];
       shared_bytes_[slot] = bytes;
@@ -1368,7 +1368,7 @@ bool Translator::double_cast(const Instruction& ins, const Val& a) {
       case 6: opcode = 215; break;   // sitofp
       default: return error(status::kNotSupported);
     }
-    if (ins.code == 8 ? !float32(from) : !m_.is_int(from, 32)) return error(status::kNotSupported);
+    if (ins.code == 8 ? !float32(from) : !m_.is_int(from, 32)) [[unlikely]] return error(status::kNotSupported);
     const Val r = new_wide(ins.result);
     if (r.kind == VK::None) return false;
     const uint32_t at = begin(opcode);
@@ -1384,7 +1384,7 @@ bool Translator::double_cast(const Instruction& ins, const Val& a) {
     case 4: opcode = 213; break;   // fptosi
     default: return error(status::kNotSupported);
   }
-  if (ins.code == 7 ? !float32(ins.type) : !m_.is_int(ins.type, 32)) return error(status::kNotSupported);
+  if (ins.code == 7 ? !float32(ins.type) : !m_.is_int(ins.type, 32)) [[unlikely]] return error(status::kNotSupported);
   const Val r = new_scalar(ins.result);
   uint32_t scratch = 0;
   if (r.kind == VK::None || !alloc_reg(pos_, &scratch)) return false;
@@ -1707,7 +1707,7 @@ bool Translator::i64_cast(const Instruction& ins, const Val& a) {
       else word_op1(54, low_word(r), a), word_op1(54, high_word(r), a);
       return define(ins.result, r);
     }
-    if (m_.types[from].width != 32 && m_.types[from].width != 64) return error(status::kNotSupported);
+    if (m_.types[from].width != 32 && m_.types[from].width != 64) [[unlikely]] return error(status::kNotSupported);
     word_op1(54, low_word(r), a);
     if (ins.code == 2) word_op(42, high_word(r), a, thirty_one);
     else word_op1(54, high_word(r), zero);
@@ -1781,7 +1781,7 @@ bool Translator::i64_cast(const Instruction& ins, const Val& a) {
     }
     Val high = scratch_word(), low = scratch_word();
     uint32_t reg = 0;
-    if (!alloc_reg(pos_ + 1, &reg)) return false;
+    if (!alloc_reg(pos_ + 1, &reg)) [[unlikely]] return false;
     {
       const uint32_t at = begin(214);   // dtou: the high word (into x)
       dst_temp(reg, 1u);
@@ -1804,7 +1804,7 @@ bool Translator::i64_cast(const Instruction& ins, const Val& a) {
       finish(at);
     }
     uint32_t reg2 = 0;
-    if (!alloc_reg(pos_ + 1, &reg2)) return false;
+    if (!alloc_reg(pos_ + 1, &reg2)) [[unlikely]] return false;
     {
       const uint32_t at = begin(214);   // dtou: the low word
       dst_temp(reg2, 1u);
@@ -1826,7 +1826,7 @@ bool Translator::i64_cast(const Instruction& ins, const Val& a) {
       {
         const uint32_t at = begin(197);   // dlt: d < 0 into component x of a register
         uint32_t flag = 0;
-        if (!alloc_reg(pos_ + 1, &flag)) return false;
+        if (!alloc_reg(pos_ + 1, &flag)) [[unlikely]] return false;
         dst_temp(flag, 1u);
         src(d), src(zero_d);
         finish(at);
@@ -1874,8 +1874,8 @@ bool Translator::binop(const Instruction& ins) {
   const bool floating = m_.is_float(ins.type);
   if (floating && m_.types[ins.type].width == 64) return double_binop(ins, a, b);
   if (m_.is_int(ins.type, 64)) return i64_binop(ins, a, b);
-  if (!floating && !m_.is_int(ins.type, 32) && !m_.is_int(ins.type, 16) && !m_.is_int(ins.type, 1)) return error(status::kNotSupported);
-  if (floating && !float32(ins.type)) return error(status::kNotSupported);
+  if (!floating && !m_.is_int(ins.type, 32) && !m_.is_int(ins.type, 16) && !m_.is_int(ins.type, 1)) [[unlikely]] return error(status::kNotSupported);
+  if (floating && !float32(ins.type)) [[unlikely]] return error(status::kNotSupported);
   // (the signed operations of a 16-bit integer work on its sign-extended value)
   const bool narrow_signed = m_.is_int(ins.type, 16) && (ins.code == 4 || ins.code == 6 || ins.code == 9);
   if (narrow_signed) {
@@ -1915,7 +1915,7 @@ bool Translator::binop_words(const Instruction& ins, const Val& a, const Val& b)
         negative.a = static_cast<uint32_t>(0u - b.a);
       } else {
         uint32_t reg = 0, comp = 0;
-        if (!alloc_scalar(pos_, &reg, &comp)) return false;
+        if (!alloc_scalar(pos_, &reg, &comp)) [[unlikely]] return false;
         negative.kind = VK::Temp, negative.a = reg, negative.b = comp;
         const uint32_t at = begin(40);   // ineg
         dst_scalar(negative);
@@ -1965,7 +1965,7 @@ bool Translator::compare(const Instruction& ins) {
   const bool floating = m_.is_float(operand_type);
   if (floating && m_.types[operand_type].width == 64) return double_compare(ins, a, b);
   if (m_.is_int(operand_type, 64)) return i64_compare(ins, a, b);
-  if (floating ? !float32(operand_type) : !m_.is_int(operand_type, 32) && !m_.is_int(operand_type, 16) && !m_.is_int(operand_type, 1)) return error(status::kNotSupported);
+  if (floating ? !float32(operand_type) : !m_.is_int(operand_type, 32) && !m_.is_int(operand_type, 16) && !m_.is_int(operand_type, 1)) [[unlikely]] return error(status::kNotSupported);
   uint32_t opcode = 0;
   bool swap = false;
   if (floating) {
@@ -2074,7 +2074,7 @@ bool Translator::cast(const Instruction& ins) {
     default: return error(status::kNotSupported);
   }
   if ((ins.code >= 3 && ins.code <= 6) && ((m_.is_float(from) && !float32(from)) || (m_.is_float(ins.type) && !float32(ins.type)) ||
-                                         (m_.is_int(from) && !m_.is_int(from, 32) && !m_.is_int(from, 16)) || (m_.is_int(ins.type) && !m_.is_int(ins.type, 32) && !m_.is_int(ins.type, 16))))
+                                         (m_.is_int(from) && !m_.is_int(from, 32) && !m_.is_int(from, 16)) || (m_.is_int(ins.type) && !m_.is_int(ins.type, 32) && !m_.is_int(ins.type, 16)))) [[unlikely]]
     return error(status::kNotSupported);
   const Val r = new_scalar(ins.result, m_.is_int(ins.type, 1));
   if (r.kind == VK::None) return false;
@@ -2104,7 +2104,7 @@ bool Translator::cast(const Instruction& ins) {
 
 bool Translator::resource_of(uint32_t handle_id, uint32_t expected_class, Val* out) {
   const Val h = use(handle_id);
-  if (h.kind != VK::Handle || h.a != expected_class || h.b >= kMaxResources || !res_[h.a][h.b].present) return error(status::kNotSupported);
+  if (h.kind != VK::Handle || h.a != expected_class || h.b >= kMaxResources || !res_[h.a][h.b].present) [[unlikely]] return error(status::kNotSupported);
   *out = h;
   return true;
 }
@@ -2122,7 +2122,7 @@ bool Translator::pack(const uint32_t* ids, uint32_t count, uint32_t reg, bool) {
 
 bool Translator::unary(const Instruction& ins, uint32_t dxbc_opcode, uint32_t source_arg, uint32_t modifier, bool saturate) {
   const Val a = use(ins.args[source_arg]);
-  if (!float32(ins.type)) return error(status::kNotSupported);
+  if (!float32(ins.type)) [[unlikely]] return error(status::kNotSupported);
   const Val r = new_scalar(ins.result);
   if (r.kind == VK::None) return false;
   const uint32_t at = begin(dxbc_opcode, saturate ? 1u << 13 : 0u);
@@ -2135,7 +2135,7 @@ bool Translator::unary(const Instruction& ins, uint32_t dxbc_opcode, uint32_t so
 bool Translator::binary(const Instruction& ins, uint32_t dxbc_opcode, uint32_t first_arg) {
   if (m_.is_int(ins.type, 64) && (dxbc_opcode == 36 || dxbc_opcode == 37 || dxbc_opcode == 83 || dxbc_opcode == 84))   // (imax / imin / umax / umin of 64-bit integers)
     return i64_min_max(ins, use(ins.args[first_arg]), use(ins.args[first_arg + 1]), dxbc_opcode == 36 || dxbc_opcode == 37, dxbc_opcode == 36 || dxbc_opcode == 83);
-  if (!float32(ins.type) && !m_.is_int(ins.type, 32)) return error(status::kNotSupported);   // (doubles and the narrow types)
+  if (!float32(ins.type) && !m_.is_int(ins.type, 32)) [[unlikely]] return error(status::kNotSupported);   // (doubles and the narrow types)
   const Val a = use(ins.args[first_arg]), b = use(ins.args[first_arg + 1]);
   const Val r = new_scalar(ins.result);
   if (r.kind == VK::None) return false;
@@ -2148,10 +2148,10 @@ bool Translator::binary(const Instruction& ins, uint32_t dxbc_opcode, uint32_t f
 
 // The bit operations (Bfrev .. FirstbitSHi of one operand, Ibfe / Ubfe of three, Bfi of four): DXBC's of the same operands in the same order, on 32-bit integers.
 bool Translator::bits(const Instruction& ins, uint32_t dxbc_opcode, uint32_t operands) {
-  if (operands == 0 || operands > 4 || ins.arg_count < 1 + operands || !m_.is_int(ins.type, 32)) return error(status::kNotSupported);
+  if (operands == 0 || operands > 4 || ins.arg_count < 1 + operands || !m_.is_int(ins.type, 32)) [[unlikely]] return error(status::kNotSupported);
   Val v[4];
   for (uint32_t k = 0; k < operands; ++k) {
-    if (!m_.is_int(value_type(ins.args[1 + k]), 32)) return error(status::kNotSupported);   // (the 16- and 64-bit forms)
+    if (!m_.is_int(value_type(ins.args[1 + k]), 32)) [[unlikely]] return error(status::kNotSupported);   // (the 16- and 64-bit forms)
     v[k] = use(ins.args[1 + k]);
   }
   const Val r = new_scalar(ins.result);
@@ -2164,7 +2164,7 @@ bool Translator::bits(const Instruction& ins, uint32_t dxbc_opcode, uint32_t ope
 }
 
 bool Translator::ternary(const Instruction& ins, uint32_t dxbc_opcode, uint32_t first_arg) {
-  if (!float32(ins.type) && !m_.is_int(ins.type, 32)) return error(status::kNotSupported);
+  if (!float32(ins.type) && !m_.is_int(ins.type, 32)) [[unlikely]] return error(status::kNotSupported);
   const Val a = use(ins.args[first_arg]), b = use(ins.args[first_arg + 1]), c = use(ins.args[first_arg + 2]);
   const Val r = new_scalar(ins.result);
   if (r.kind == VK::None) return false;
@@ -2191,7 +2191,7 @@ bool Translator::sincos(const Instruction& ins, bool cosine) {
 bool Translator::trig(const Instruction& ins, uint32_t opcode) {
   const Val x = use(ins.args[1]);
   const Val r = new_scalar(ins.result);
-  if (r.kind == VK::None || !float32(ins.type)) return error(status::kNotSupported);
+  if (r.kind == VK::None || !float32(ins.type)) [[unlikely]] return error(status::kNotSupported);
   auto scratch = [&]() {
     Val v;
     v.kind = VK::Temp;
@@ -2254,7 +2254,7 @@ bool Translator::trig(const Instruction& ins, uint32_t opcode) {
 bool Translator::inverse_trig(const Instruction& ins, uint32_t opcode) {
   const Val x = use(ins.args[1]);
   const Val r = new_scalar(ins.result);
-  if (r.kind == VK::None || !float32(ins.type)) return error(status::kNotSupported);
+  if (r.kind == VK::None || !float32(ins.type)) [[unlikely]] return error(status::kNotSupported);
   auto scratch = [&]() {
     Val v;
     v.kind = VK::Temp;
@@ -2328,7 +2328,7 @@ bool Translator::inverse_trig(const Instruction& ins, uint32_t opcode) {
 bool Translator::classify(const Instruction& ins, uint32_t opcode) {
   const Val x = use(ins.args[1]);
   const Val r = new_scalar(ins.result, true);
-  if (r.kind == VK::None || !float32(value_type(ins.args[1]))) return error(status::kNotSupported);
+  if (r.kind == VK::None || !float32(value_type(ins.args[1]))) [[unlikely]] return error(status::kNotSupported);
   Val infinity;
   infinity.kind = VK::Imm, infinity.a = 0x7F800000u;
   const uint32_t at = begin(opcode == 8 ? 57 : opcode == 9 ? 24 : 49);   // ne x, x / eq |x|, inf / lt |x|, inf
@@ -2394,7 +2394,7 @@ bool Translator::signed_divide(const Instruction&, bool remainder, const Val& a,
 }
 
 bool Translator::dot(const Instruction& ins, uint32_t n) {
-  if (ins.arg_count != 1 + 2 * n) return error(status::kInvalidParameter);
+  if (ins.arg_count != 1 + 2 * n) [[unlikely]] return error(status::kInvalidParameter);
   const Val r = new_scalar(ins.result);
   if (r.kind == VK::None) return false;
   for (uint32_t k = 0; k < n; ++k) {
@@ -2416,11 +2416,11 @@ bool Translator::dot(const Instruction& ins, uint32_t n) {
 
 bool Translator::sample(const Instruction& ins, bool level) {
   Val srv, smp;
-  if (ins.arg_count < 11 || !resource_of(ins.args[1], 0, &srv) || !resource_of(ins.args[2], 3, &smp)) return error(status::kNotSupported);
+  if (ins.arg_count < 11 || !resource_of(ins.args[1], 0, &srv) || !resource_of(ins.args[2], 3, &smp)) [[unlikely]] return error(status::kNotSupported);
   for (uint32_t k = 7; k < 10; ++k) {   // offsets: none
     uint64_t v = 0;
     const Constant* c = constant(ins.args[k]);
-    if (!c || (c->kind != ConstantKind::Undef && !(constant_int(ins.args[k], &v) && v == 0))) return error(status::kNotSupported);
+    if (!c || (c->kind != ConstantKind::Undef && !(constant_int(ins.args[k], &v) && v == 0))) [[unlikely]] return error(status::kNotSupported);
   }
   const uint32_t t_reg = srv.c, s_reg = smp.c;
   const Val r = new_aggregate(ins.result);
@@ -2451,11 +2451,11 @@ bool Translator::sample(const Instruction& ins, bool level) {
 // SampleCmp / SampleCmpLevelZero of a 2D texture: the comparison filtered.
 bool Translator::sample_compare(const Instruction& ins, bool level_zero) {
   Val srv, smp;
-  if (ins.arg_count < 11 || !resource_of(ins.args[1], 0, &srv) || !resource_of(ins.args[2], 3, &smp)) return error(status::kNotSupported);
+  if (ins.arg_count < 11 || !resource_of(ins.args[1], 0, &srv) || !resource_of(ins.args[2], 3, &smp)) [[unlikely]] return error(status::kNotSupported);
   for (uint32_t k = 7; k < 10; ++k) {   // offsets: none
     uint64_t v = 0;
     const Constant* c = constant(ins.args[k]);
-    if (!c || (c->kind != ConstantKind::Undef && !(constant_int(ins.args[k], &v) && v == 0))) return error(status::kNotSupported);
+    if (!c || (c->kind != ConstantKind::Undef && !(constant_int(ins.args[k], &v) && v == 0))) [[unlikely]] return error(status::kNotSupported);
   }
   const Val r = new_aggregate(ins.result);   // (a ResRet: the comparison in every component)
   uint32_t scratch = 0;
@@ -2484,7 +2484,7 @@ bool Translator::sample_compare(const Instruction& ins, bool level_zero) {
 bool Translator::calculate_lod(const Instruction& ins) {
   Val srv, smp;
   uint64_t clamped = 0;
-  if (ins.arg_count < 7 || !resource_of(ins.args[1], 0, &srv) || !resource_of(ins.args[2], 3, &smp) || !constant_int(ins.args[6], &clamped)) return error(status::kNotSupported);
+  if (ins.arg_count < 7 || !resource_of(ins.args[1], 0, &srv) || !resource_of(ins.args[2], 3, &smp) || !constant_int(ins.args[6], &clamped)) [[unlikely]] return error(status::kNotSupported);
   const Val r = new_scalar(ins.result);
   uint32_t scratch = 0, result = 0;
   if (r.kind == VK::None || !alloc_reg(pos_, &scratch) || !alloc_reg(pos_, &result)) return false;
@@ -2510,11 +2510,11 @@ bool Translator::calculate_lod(const Instruction& ins) {
 // sample_b (a bias) and sample_d (two gradients) of a 2D texture.
 bool Translator::sample_bias_grad(const Instruction& ins, bool gradients) {
   Val srv, smp;
-  if (ins.arg_count < (gradients ? 17u : 12u) || !resource_of(ins.args[1], 0, &srv) || !resource_of(ins.args[2], 3, &smp)) return error(status::kNotSupported);
+  if (ins.arg_count < (gradients ? 17u : 12u) || !resource_of(ins.args[1], 0, &srv) || !resource_of(ins.args[2], 3, &smp)) [[unlikely]] return error(status::kNotSupported);
   for (uint32_t k = 7; k < 10; ++k) {   // offsets: none
     uint64_t v = 0;
     const Constant* c = constant(ins.args[k]);
-    if (!c || (c->kind != ConstantKind::Undef && !(constant_int(ins.args[k], &v) && v == 0))) return error(status::kNotSupported);
+    if (!c || (c->kind != ConstantKind::Undef && !(constant_int(ins.args[k], &v) && v == 0))) [[unlikely]] return error(status::kNotSupported);
   }
   const Val r = new_aggregate(ins.result);
   uint32_t scratch = 0, dx = 0, dy = 0;
@@ -2555,16 +2555,16 @@ bool Translator::sample_bias_grad(const Instruction& ins, bool gradients) {
 bool Translator::texture_gather(const Instruction& ins, bool compare) {
   Val srv, smp;
   uint64_t channel = 0;
-  if (ins.arg_count < (compare ? 11u : 10u) || !resource_of(ins.args[1], 0, &srv) || !resource_of(ins.args[2], 3, &smp) || !constant_int(ins.args[9], &channel) || channel > 3) return error(status::kNotSupported);
+  if (ins.arg_count < (compare ? 11u : 10u) || !resource_of(ins.args[1], 0, &srv) || !resource_of(ins.args[2], 3, &smp) || !constant_int(ins.args[9], &channel) || channel > 3) [[unlikely]] return error(status::kNotSupported);
   int32_t offset[2] = {0, 0};
   for (uint32_t k = 0; k < 2; ++k) {   // constant offsets, -8 .. 7 texels
     uint64_t v = 0;
     const Constant* c = constant(ins.args[7 + k]);
-    if (!c) return error(status::kNotSupported);
+    if (!c) [[unlikely]] return error(status::kNotSupported);
     if (c->kind != ConstantKind::Undef) {
-      if (!constant_int(ins.args[7 + k], &v)) return error(status::kNotSupported);
+      if (!constant_int(ins.args[7 + k], &v)) [[unlikely]] return error(status::kNotSupported);
       const int32_t value = static_cast<int32_t>(static_cast<uint32_t>(v));
-      if (value < -8 || value > 7) return error(status::kNotSupported);
+      if (value < -8 || value > 7) [[unlikely]] return error(status::kNotSupported);
       offset[k] = value;
     }
   }
@@ -2572,8 +2572,8 @@ bool Translator::texture_gather(const Instruction& ins, bool compare) {
   uint32_t scratch = 0;
   if (r.kind == VK::None || !alloc_reg(pos_, &scratch)) return false;
   const uint32_t kind = res_[0][srv.b].kind;   // (a cube takes a direction, an array the layer in the third component, a cube array the direction and the cube)
-  if (kind != 2 && kind != 5 && kind != 7 && kind != 9) return error(status::kNotSupported);
-  if ((offset[0] || offset[1]) && (kind == 5 || kind == 9)) return error(status::kNotSupported);
+  if (kind != 2 && kind != 5 && kind != 7 && kind != 9) [[unlikely]] return error(status::kNotSupported);
+  if ((offset[0] || offset[1]) && (kind == 5 || kind == 9)) [[unlikely]] return error(status::kNotSupported);
   if (!pack(ins.args + 3, kind == 2 ? 2 : kind == 9 ? 4 : 3, scratch, false)) return false;
   Val reference;
   if (compare) reference = use(ins.args[10]);
@@ -2595,14 +2595,14 @@ bool Translator::texture_gather(const Instruction& ins, bool compare) {
 bool Translator::texture_load(const Instruction& ins) {
   Val srv;
   if (ins.arg_count >= 9 && use(ins.args[1]).kind == VK::Handle && use(ins.args[1]).a == 1) return typed_uav_load(ins, ins.args + 3, 3);   // (a RWTexture: ld_uav_typed)
-  if (ins.arg_count < 9 || !resource_of(ins.args[1], 0, &srv)) return error(status::kNotSupported);
+  if (ins.arg_count < 9 || !resource_of(ins.args[1], 0, &srv)) [[unlikely]] return error(status::kNotSupported);
   const uint32_t kind = res_[0][srv.b].kind;
   if (kind == kKind2DMS || kind == kKind2DMSArray) {
     // (a multisampled texture: ld_ms of the coordinate - x y, and the layer of an array - and the sample, which mipLevelOrSampleCount is)
     for (uint32_t k = 6; k < 9; ++k) {
       uint64_t v = 0;
       const Constant* c = constant(ins.args[k]);
-      if (!c || (c->kind != ConstantKind::Undef && !(constant_int(ins.args[k], &v) && v == 0))) return error(status::kNotSupported);
+      if (!c || (c->kind != ConstantKind::Undef && !(constant_int(ins.args[k], &v) && v == 0))) [[unlikely]] return error(status::kNotSupported);
     }
     const Val r = new_aggregate(ins.result);
     uint32_t scratch = 0;
@@ -2622,7 +2622,7 @@ bool Translator::texture_load(const Instruction& ins) {
   for (uint32_t k = 6; k < 9; ++k) {
     uint64_t v = 0;
     const Constant* c = constant(ins.args[k]);
-    if (!c || (c->kind != ConstantKind::Undef && !(constant_int(ins.args[k], &v) && v == 0))) return error(status::kNotSupported);
+    if (!c || (c->kind != ConstantKind::Undef && !(constant_int(ins.args[k], &v) && v == 0))) [[unlikely]] return error(status::kNotSupported);
   }
   const Val r = new_aggregate(ins.result);
   uint32_t scratch = 0;
@@ -2651,7 +2651,7 @@ bool Translator::typed_uav_load(const Instruction& ins, const uint32_t* coords, 
   Val h;
   if (!resource_of(ins.args[1], 1, &h)) return false;
   const Resource& r = res_[1][h.b];
-  if (buffer_kind(r.kind) && r.kind != kKindTypedBuffer) return error(status::kNotSupported);
+  if (buffer_kind(r.kind) && r.kind != kKindTypedBuffer) [[unlikely]] return error(status::kNotSupported);
   const Val out = new_aggregate(ins.result);
   uint32_t scratch = 0;
   if (out.kind == VK::None || out.c || !alloc_reg(pos_, &scratch)) return out.c ? error(status::kNotSupported) : false;
@@ -2670,9 +2670,9 @@ bool Translator::typed_uav_store(const Instruction& ins, const uint32_t* coords,
   Val h;
   if (!resource_of(ins.args[1], 1, &h)) return false;
   const Resource& r = res_[1][h.b];
-  if (buffer_kind(r.kind) && r.kind != kKindTypedBuffer) return error(status::kNotSupported);
+  if (buffer_kind(r.kind) && r.kind != kKindTypedBuffer) [[unlikely]] return error(status::kNotSupported);
   uint32_t address = 0, value = 0;
-  if (!alloc_reg(pos_, &address) || !alloc_reg(pos_, &value)) return false;
+  if (!alloc_reg(pos_, &address) || !alloc_reg(pos_, &value)) [[unlikely]] return false;
   if (!pack(coords, count, address, true) || !pack(values, 4, value, false)) return false;
   const uint32_t at = begin(164);   // store_uav_typed u#.xyzw, address, value
   put(uav_token(0xF, true)), put(h.c);
@@ -2686,9 +2686,9 @@ bool Translator::typed_uav_store(const Instruction& ins, const uint32_t* coords,
 // second place -, bytes of a raw one) or of a texture at a level (resinfo_uint: width, height, depth or layers, levels; of a multisampled texture or array, whose one level is 0,
 // the sample count in the last place, sampleinfo_uint).
 bool Translator::get_dimensions(const Instruction& ins) {
-  if (ins.arg_count < 3) return error(status::kNotSupported);
+  if (ins.arg_count < 3) [[unlikely]] return error(status::kNotSupported);
   const Val h = use(ins.args[1]);
-  if (h.kind != VK::Handle || (h.a != 0 && h.a != 1) || h.b >= kMaxResources || !res_[h.a][h.b].present) return error(status::kNotSupported);
+  if (h.kind != VK::Handle || (h.a != 0 && h.a != 1) || h.b >= kMaxResources || !res_[h.a][h.b].present) [[unlikely]] return error(status::kNotSupported);
   const Resource& r = res_[h.a][h.b];
   const Val out = new_aggregate(ins.result);
   if (out.kind == VK::None) return false;
@@ -2710,7 +2710,7 @@ bool Translator::get_dimensions(const Instruction& ins) {
     return define(ins.result, out);
   }
   const bool multisampled = r.kind == kKind2DMS || r.kind == kKind2DMSArray;
-  if (h.a == 1 && multisampled) return error(status::kNotSupported);   // (DXIL has no multisampled unordered access views)
+  if (h.a == 1 && multisampled) [[unlikely]] return error(status::kNotSupported);   // (DXIL has no multisampled unordered access views)
   {
     const uint32_t at = begin(61, 2u << 11);   // resinfo_uint dst.xyzw, level, t# / u#
     dst_temp(out.a, 0xF);
@@ -2731,10 +2731,10 @@ bool Translator::get_dimensions(const Instruction& ins) {
 // AtomicCompareExchange: imm_atomic_cmp_exch of a raw or structured buffer (the byte address; the structure and the byte in it) or a typed view (the coordinate).
 bool Translator::atomic_compare_exchange(const Instruction& ins) {
   Val h;
-  if (ins.arg_count < 7 || !resource_of(ins.args[1], 1, &h)) return error(status::kNotSupported);
+  if (ins.arg_count < 7 || !resource_of(ins.args[1], 1, &h)) [[unlikely]] return error(status::kNotSupported);
   const Resource& r = res_[1][h.b];
   const bool structured = r.kind == kKindStructuredBuffer, raw = r.kind == kKindRawBuffer;
-  if (!m_.is_int(ins.type, 32)) return error(status::kNotSupported);   // (64-bit atomics are 6.6's)
+  if (!m_.is_int(ins.type, 32)) [[unlikely]] return error(status::kNotSupported);   // (64-bit atomics are 6.6's)
   const Val compare = use(ins.args[5]), value = use(ins.args[6]);
   const Val out = new_scalar(ins.result);
   uint32_t address = 0;
@@ -2783,46 +2783,46 @@ bool Translator::wave(const Instruction& ins, uint32_t opcode) {
     case kWaveAllBitCount: sub = kSubCountBits, sources = 1; break;
     case kWavePrefixBitCount: sub = kSubPrefixCountBits, sources = 1; break;
     case kQuadVote:
-      if (!constant_arg(2, &c1) || c1 > 1) return error(status::kNotSupported);
+      if (!constant_arg(2, &c1) || c1 > 1) [[unlikely]] return error(status::kNotSupported);
       sub = c1 ? kSubQuadAll : kSubQuadAny, sources = 1, mask_result = true;
       break;
     case kWaveActiveAllEqual:
-      if (!type_code(false, &type)) return error(status::kNotSupported);
+      if (!type_code(false, &type)) [[unlikely]] return error(status::kNotSupported);
       sub = kSubAllEqual, sources = 1, mask_result = true;
       break;
     case kWaveReadLaneAt: case kQuadReadLaneAt:
-      if (!type_code(false, &type)) return error(status::kNotSupported);
+      if (!type_code(false, &type)) [[unlikely]] return error(status::kNotSupported);
       sub = opcode == kWaveReadLaneAt ? kSubReadLaneAt : kSubQuadReadLaneAt, sources = 2;
       break;
     case kWaveReadLaneFirst:
-      if (!type_code(false, &type)) return error(status::kNotSupported);
+      if (!type_code(false, &type)) [[unlikely]] return error(status::kNotSupported);
       sub = kSubReadFirst, sources = 1;
       break;
     case kQuadOp:
-      if (!type_code(false, &type) || !constant_arg(2, &c1) || c1 > 2) return error(status::kNotSupported);
+      if (!type_code(false, &type) || !constant_arg(2, &c1) || c1 > 2) [[unlikely]] return error(status::kNotSupported);
       sub = kSubQuadReadAcross, sources = 1, op = static_cast<uint32_t>(c1) + 1;   // (across X: lane ^ 1, Y: ^ 2, the diagonal: ^ 3)
       break;
     case kWaveActiveOp: case kWavePrefixOp:
       // (op: 0 sum, 1 product, 2 min, 3 max; sop: 0 signed, 1 unsigned)
-      if (!constant_arg(2, &c1) || !constant_arg(3, &c2) || c1 > 3 || c2 > 1 || (opcode == kWavePrefixOp && c1 > 1)) return error(status::kNotSupported);
-      if (!type_code(c2 == 0, &type)) return error(status::kNotSupported);
+      if (!constant_arg(2, &c1) || !constant_arg(3, &c2) || c1 > 3 || c2 > 1 || (opcode == kWavePrefixOp && c1 > 1)) [[unlikely]] return error(status::kNotSupported);
+      if (!type_code(c2 == 0, &type)) [[unlikely]] return error(status::kNotSupported);
       sub = opcode == kWaveActiveOp ? kSubActive : kSubPrefix, sources = 1, op = static_cast<uint32_t>(c1);
       sign_extend = narrow_int && c2 == 0 && (c1 == 2 || c1 == 3);
       wrap = narrow_int;
       break;
     case kWaveActiveBit:
       // (op: 0 and, 1 or, 2 xor)
-      if (!constant_arg(2, &c1) || c1 > 2 || !type_code(false, &type)) return error(status::kNotSupported);
+      if (!constant_arg(2, &c1) || c1 > 2 || !type_code(false, &type)) [[unlikely]] return error(status::kNotSupported);
       sub = kSubActive, sources = 1, op = kWoAnd + static_cast<uint32_t>(c1);
       break;
     case kWaveMatch:
-      if (!type_code(false, &type)) return error(status::kNotSupported);
+      if (!type_code(false, &type)) [[unlikely]] return error(status::kNotSupported);
       sub = kSubMatch, sources = 1, aggregate = true;
       break;
     case kWaveMultiPrefixOp: {
       // (value, the mask's four words, op: 0 sum, 1 and, 2 or, 3 xor, 4 product; sop)
-      if (!constant_arg(6, &c1) || !constant_arg(7, &c2) || c1 > 4 || c2 > 1) return error(status::kNotSupported);
-      if (!type_code(c2 == 0, &type)) return error(status::kNotSupported);
+      if (!constant_arg(6, &c1) || !constant_arg(7, &c2) || c1 > 4 || c2 > 1) [[unlikely]] return error(status::kNotSupported);
+      if (!type_code(c2 == 0, &type)) [[unlikely]] return error(status::kNotSupported);
       static constexpr uint32_t kOps[5] = {kWoSum, kWoAnd, kWoOr, kWoXor, kWoProduct};
       sub = kSubMultiPrefix, sources = 2, op = kOps[c1];
       wrap = narrow_int;
@@ -2831,7 +2831,7 @@ bool Translator::wave(const Instruction& ins, uint32_t opcode) {
     case kWaveMultiPrefixBitCount: sub = kSubMultiPrefixCountBits, sources = 2; break;
     default: return error(status::kNotSupported);
   }
-  if (ins.arg_count < 1 + (sources ? 1 : 0)) return error(status::kInvalidParameter);
+  if (ins.arg_count < 1 + (sources ? 1 : 0)) [[unlikely]] return error(status::kInvalidParameter);
   Val value = sources ? use(ins.args[1]) : Val();
   if (sign_extend) {
     value = sign_extended_copy(value);
@@ -2842,9 +2842,9 @@ bool Translator::wave(const Instruction& ins, uint32_t opcode) {
   if (sources == 2) {
     if (opcode == kWaveMultiPrefixOp || opcode == kWaveMultiPrefixBitCount) {
       const uint32_t first = opcode == kWaveMultiPrefixOp ? 2 : 2;
-      if (ins.arg_count < first + 4) return error(status::kInvalidParameter);
+      if (ins.arg_count < first + 4) [[unlikely]] return error(status::kInvalidParameter);
       uint32_t reg = 0;
-      if (!alloc_reg(pos_, &reg)) return false;
+      if (!alloc_reg(pos_, &reg)) [[unlikely]] return false;
       if (!pack(&ins.args[first], 4, reg, true)) return false;
       second.kind = VK::Agg, second.a = reg;
     } else {
@@ -2885,7 +2885,7 @@ bool Translator::wave(const Instruction& ins, uint32_t opcode) {
 
 bool Translator::thread_value(const Instruction& ins, uint32_t type, bool dimension) {
   uint64_t axis = 0;
-  if (dimension && (ins.arg_count < 2 || !constant_int(ins.args[1], &axis) || axis > 2)) return error(status::kNotSupported);
+  if (dimension && (ins.arg_count < 2 || !constant_int(ins.args[1], &axis) || axis > 2)) [[unlikely]] return error(status::kNotSupported);
   Val v;
   v.kind = VK::Sys, v.a = type, v.b = static_cast<uint32_t>(axis);
   sys_used_[type == 32 ? 0 : type == 33 ? 1 : type == 34 ? 2 : 3] = true;
@@ -2901,7 +2901,7 @@ uint32_t uav_token(uint32_t mask, bool destination) {
 
 bool Translator::buffer_load(const Instruction& ins) {
   Val h;
-  if (ins.arg_count < 4) return error(status::kNotSupported);
+  if (ins.arg_count < 4) [[unlikely]] return error(status::kNotSupported);
   if (!resource_of(ins.args[1], use(ins.args[1]).a == 0 ? 0 : 1, &h)) return false;
   const bool view = h.a == 0;   // (a shader resource view: t# in place of u#)
   const Resource& r = res_[h.a][h.b];
@@ -2911,7 +2911,7 @@ bool Translator::buffer_load(const Instruction& ins) {
     const Val index = use(ins.args[2]);
     const Val out = new_aggregate(ins.result);
     if (out.kind == VK::None) return false;
-    if (out.c) return error(status::kNotSupported);
+    if (out.c) [[unlikely]] return error(status::kNotSupported);
     const uint32_t at = begin(45);   // ld dst, index.xxxx, t#
     dst_temp(out.a, 0xF);
     src(index);
@@ -2920,7 +2920,7 @@ bool Translator::buffer_load(const Instruction& ins) {
     return define(ins.result, out);
   }
   const bool structured = r.kind == 12;
-  if (!structured && r.kind != 11) return error(status::kNotSupported);
+  if (!structured && r.kind != 11) [[unlikely]] return error(status::kNotSupported);
   const Val index = use(ins.args[2]);
   const Val r_out = new_aggregate(ins.result);
   if (r_out.kind == VK::None) return false;
@@ -2947,15 +2947,15 @@ bool Translator::buffer_load(const Instruction& ins) {
 bool Translator::buffer_store(const Instruction& ins) {
   Val h;
   uint64_t mask = 0;
-  if (ins.arg_count < 9 || !resource_of(ins.args[1], 1, &h) || !constant_int(ins.args[8], &mask)) return error(status::kNotSupported);
+  if (ins.arg_count < 9 || !resource_of(ins.args[1], 1, &h) || !constant_int(ins.args[8], &mask)) [[unlikely]] return error(status::kNotSupported);
   const Resource& r = res_[1][h.b];
   if (r.kind == kKindTypedBuffer) return typed_uav_store(ins, ins.args + 2, 1, ins.args + 4);   // (a RWBuffer<>: store_uav_typed)
   const bool structured = r.kind == 12;
-  if (!structured && r.kind != 11) return error(status::kNotSupported);
+  if (!structured && r.kind != 11) [[unlikely]] return error(status::kNotSupported);
   mask &= 0xF;
   const Val index = use(ins.args[2]);
   uint32_t scratch = 0;
-  if (!alloc_reg(pos_, &scratch)) return false;
+  if (!alloc_reg(pos_, &scratch)) [[unlikely]] return false;
   // (the values of the components that are written, each in its own component of the register: a store writes the words of the mask in order)
   uint32_t words = 0;
   for (uint32_t k = 0; k < 4; ++k) {
@@ -2992,19 +2992,19 @@ bool Translator::buffer_store(const Instruction& ins) {
 bool Translator::atomic(const Instruction& ins) {
   Val h;
   uint64_t op = 0;
-  if (ins.arg_count < 7 || !resource_of(ins.args[1], 1, &h) || !constant_int(ins.args[2], &op)) return error(status::kNotSupported);
+  if (ins.arg_count < 7 || !resource_of(ins.args[1], 1, &h) || !constant_int(ins.args[2], &op)) [[unlikely]] return error(status::kNotSupported);
   const Resource& r = res_[1][h.b];
   const bool structured = r.kind == 12;
   static const uint32_t kImm[] = {180, 181, 182, 183, 187, 186, 189, 188, 184};   // add, and, or, xor, imin, imax, umin, umax, exchange
-  if (op >= sizeof kImm / sizeof kImm[0] || !m_.is_int(ins.type, 32)) return error(status::kNotSupported);
+  if (op >= sizeof kImm / sizeof kImm[0] || !m_.is_int(ins.type, 32)) [[unlikely]] return error(status::kNotSupported);
   const Val c0 = use(ins.args[3]), value = use(ins.args[6]);
   const Val r_out = new_scalar(ins.result);
   if (r_out.kind == VK::None) return false;
   uint32_t scratch = 0;
-  if (!alloc_reg(pos_, &scratch)) return false;
+  if (!alloc_reg(pos_, &scratch)) [[unlikely]] return false;
   if (!structured && r.kind != 11) {
     // (a typed view of a texture or a buffer: the coordinate)
-    if (buffer_kind(r.kind) && r.kind != kKindTypedBuffer) return error(status::kNotSupported);
+    if (buffer_kind(r.kind) && r.kind != kKindTypedBuffer) [[unlikely]] return error(status::kNotSupported);
     if (!pack(&ins.args[3], 3, scratch, true)) return false;
     const uint32_t at = begin(kImm[op]);
     dst_scalar(r_out);
@@ -3056,19 +3056,19 @@ bool Translator::shared_pointer(uint32_t id, Val* out) {
 // was the compare value}: a register with the old value in x and the flag (a mask) in y.
 bool Translator::shared_atomic(const Instruction& ins) {
   Val ptr;
-  if (!shared_pointer(ins.operands[0], &ptr)) return error(status::kInvalidParameter);
+  if (!shared_pointer(ins.operands[0], &ptr)) [[unlikely]] return error(status::kInvalidParameter);
   const bool exchange = ins.op == Op::CmpXchg;
   const uint32_t value_ty = value_type(ins.operands[1]);
-  if (!m_.is_int(value_ty, 32)) return error(status::kNotSupported);
+  if (!m_.is_int(value_ty, 32)) [[unlikely]] return error(status::kNotSupported);
   // (LLVM's operations: 0 xchg, 1 add, 2 sub, 3 and, 4 nand, 5 or, 6 xor, 7 max, 8 min, 9 umax, 10 umin; sub is an add of the negated value, nand has no DXBC form)
   static constexpr uint32_t kImm[11] = {184, 180, 180, 181, 0, 182, 183, 186, 187, 188, 189};
-  if (!exchange && (ins.code > 10 || !kImm[ins.code])) return error(status::kNotSupported);
+  if (!exchange && (ins.code > 10 || !kImm[ins.code])) [[unlikely]] return error(status::kNotSupported);
   Val address = shared_address(ptr);
   if (address.kind == VK::None) return false;
   Val out;
   if (exchange) {
     out.kind = VK::Agg;
-    if (!alloc_reg(last_use_of(ins.result), &out.a)) return false;
+    if (!alloc_reg(last_use_of(ins.result), &out.a)) [[unlikely]] return false;
   } else {
     out = new_scalar(ins.result);
     if (out.kind == VK::None) return false;
@@ -3120,7 +3120,7 @@ Val Translator::shared_address(const Val& ptr) {
 
 bool Translator::shared_access(const Instruction& ins, bool store) {
   Val ptr;
-  if (!shared_pointer(ins.operands[0], &ptr)) return error(status::kInvalidParameter);
+  if (!shared_pointer(ins.operands[0], &ptr)) [[unlikely]] return error(status::kInvalidParameter);
   // the byte address: 4 * the index
   Val address;
   const Constant* c = constant(ptr.c);
@@ -3128,7 +3128,7 @@ bool Translator::shared_access(const Instruction& ins, bool store) {
     address.kind = VK::Imm, address.a = static_cast<uint32_t>((c->kind == ConstantKind::Null ? 0 : c->bits) * 4);
   } else {
     uint32_t reg = 0, comp = 0;
-    if (!alloc_scalar(pos_, &reg, &comp)) return false;
+    if (!alloc_scalar(pos_, &reg, &comp)) [[unlikely]] return false;
     address.kind = VK::Temp, address.a = reg, address.b = comp;
     const Val index = use(ptr.c);
     Val two;
@@ -3163,22 +3163,22 @@ bool Translator::dx_call(const Instruction& ins) {
   bool is_dx = false;
   for (const Function& fn : m_.functions.view())
     if (fn.value == ins.operands[0]) is_dx = fn.name.view().starts_with(StringView("dx.op."));
-  if (!is_dx || !oc || !constant_int(ins.args[0], &opcode)) return error(status::kNotSupported);
+  if (!is_dx || !oc || !constant_int(ins.args[0], &opcode)) [[unlikely]] return error(status::kNotSupported);
   const bool has_value = ins.has_value;
   switch (opcode) {
     case kLoadInput: {
       uint64_t id = 0, row = 0, col = 0;
-      if (ins.arg_count < 4 || !constant_int(ins.args[1], &id) || !constant_int(ins.args[2], &row) || !constant_int(ins.args[3], &col) || id >= input_count_) return error(status::kNotSupported);
+      if (ins.arg_count < 4 || !constant_int(ins.args[1], &id) || !constant_int(ins.args[2], &row) || !constant_int(ins.args[3], &col) || id >= input_count_) [[unlikely]] return error(status::kNotSupported);
       const SigElement& e = inputs_[id];
       if (e.sysval == kSysvalSampleIndex || e.sysval == kSysvalCoverage || e.sysval == kSysvalInnerCoverage) {   // (a pixel shader's SV_SampleIndex, SV_Coverage, SV_InnerCoverage)
-        if (kind_ != 0 || row != 0 || col != 0) return error(status::kNotSupported);
+        if (kind_ != 0 || row != 0 || col != 0) [[unlikely]] return error(status::kNotSupported);
         Val v;
         v.kind = VK::Sys, v.a = e.sysval == kSysvalSampleIndex ? kOperandSampleIndex : e.sysval == kSysvalCoverage ? kOperandCoverage : kOperandInnerCoverage, v.b = 0;
         return define(ins.result, v);
       }
       if (e.sysval == kSysvalBarycentrics) {
         // (a pixel shader's SV_Barycentrics: no register; noperspective by its interpolation mode - 4, 5 and 7 are DXIL's noperspective ones)
-        if (kind_ != 0 || row != 0 || col > 2) return error(status::kNotSupported);
+        if (kind_ != 0 || row != 0 || col > 2) [[unlikely]] return error(status::kNotSupported);
         Val v;
         v.kind = VK::Sys, v.a = e.interp == 4 || e.interp == 5 || e.interp == 7 ? kOperandBarycentricsLinear : kOperandBarycentrics, v.b = static_cast<uint32_t>(col);
         return define(ins.result, v);
@@ -3187,17 +3187,17 @@ bool Translator::dx_call(const Instruction& ins) {
       while (first < 4 && !(e.mask >> first & 1)) ++first;
       Val v;
       v.kind = VK::Input, v.a = e.reg + static_cast<uint32_t>(row), v.b = first + static_cast<uint32_t>(col);
-      if (v.b >= 4 || v.a >= 16) return error(status::kInvalidParameter);
+      if (v.b >= 4 || v.a >= 16) [[unlikely]] return error(status::kInvalidParameter);
       if (kind_ == 2 || kind_ == 3 || kind_ == 4) {   // (a geometry or hull shader: the vertex of the primitive; a domain shader: the control point)
         uint64_t vertex = 0;
-        if (ins.arg_count < 5) return error(status::kNotSupported);
+        if (ins.arg_count < 5) [[unlikely]] return error(status::kNotSupported);
         if (kind_ == 3 && phase_ == 1 && !constant_int(ins.args[4], &vertex)) {
           // (the control point being made: v[vOutputControlPointID][register])
           const Val which = use(ins.args[4]);
-          if (which.kind != VK::Sys || which.a != 22) return error(status::kNotSupported);
+          if (which.kind != VK::Sys || which.a != 22) [[unlikely]] return error(status::kNotSupported);
           v.d = 3;
         } else {
-          if (!constant_int(ins.args[4], &vertex) || vertex >= (kind_ == 2 ? 6u : 32u)) return error(status::kNotSupported);
+          if (!constant_int(ins.args[4], &vertex) || vertex >= (kind_ == 2 ? 6u : 32u)) [[unlikely]] return error(status::kNotSupported);
           v.c = static_cast<uint32_t>(vertex) + 1;
           v.d = kind_ == 4 ? 1 : 0;   // (a hull shader's inputs are v[vertex][register], as a geometry shader's)
         }
@@ -3206,10 +3206,10 @@ bool Translator::dx_call(const Instruction& ins) {
     }
     case kStoreOutput: {
       uint64_t id = 0, row = 0, col = 0;
-      if (ins.arg_count < 5 || !constant_int(ins.args[1], &id) || !constant_int(ins.args[2], &row) || !constant_int(ins.args[3], &col) || id >= output_count_) return error(status::kNotSupported);
+      if (ins.arg_count < 5 || !constant_int(ins.args[1], &id) || !constant_int(ins.args[2], &row) || !constant_int(ins.args[3], &col) || id >= output_count_) [[unlikely]] return error(status::kNotSupported);
       const SigElement& e = outputs_[id];
       if (e.sysval == kSysvalCoverage) {   // (a pixel shader's SV_Coverage: mov oMask, value)
-        if (kind_ != 0 || row != 0 || col != 0) return error(status::kNotSupported);
+        if (kind_ != 0 || row != 0 || col != 0) [[unlikely]] return error(status::kNotSupported);
         const Val v = use(ins.args[4]);
         const uint32_t at = begin(54);
         put(1u | (kOperandOutputCoverage << 12));
@@ -3220,7 +3220,7 @@ bool Translator::dx_call(const Instruction& ins) {
       uint32_t first = 0;
       while (first < 4 && !(e.mask >> first & 1)) ++first;
       const uint32_t reg = e.reg + static_cast<uint32_t>(row), comp = first + static_cast<uint32_t>(col);
-      if (comp >= 4 || reg >= 16) return error(status::kInvalidParameter);
+      if (comp >= 4 || reg >= 16) [[unlikely]] return error(status::kInvalidParameter);
       const Val v = use(ins.args[4]);
       const uint32_t at = begin(54);
       put(2u | ((1u << comp) << 4) | (2u << 12) | (1u << 20));
@@ -3232,19 +3232,19 @@ bool Translator::dx_call(const Instruction& ins) {
     case kAttributeAtVertex: {   // (a pixel shader's nointerpolation input as vertex 0, 1 or 2 of the primitive made it: v[vertex][register])
       uint64_t id = 0, row = 0, col = 0, vertex = 0;
       if (kind_ != 0 || ins.arg_count < 5 || !constant_int(ins.args[1], &id) || !constant_int(ins.args[2], &row) || !constant_int(ins.args[3], &col) || !constant_int(ins.args[4], &vertex) ||
-          id >= input_count_ || vertex > 2)
+          id >= input_count_ || vertex > 2) [[unlikely]]
         return error(status::kNotSupported);
       const SigElement& e = inputs_[id];
-      if (e.sysval != 0) return error(status::kNotSupported);
+      if (e.sysval != 0) [[unlikely]] return error(status::kNotSupported);
       uint32_t first = 0;
       while (first < 4 && !(e.mask >> first & 1)) ++first;
       Val v;
       v.kind = VK::Input, v.a = e.reg + static_cast<uint32_t>(row), v.b = first + static_cast<uint32_t>(col), v.c = static_cast<uint32_t>(vertex) + 1;
-      if (v.b >= 4 || v.a >= 16) return error(status::kInvalidParameter);
+      if (v.b >= 4 || v.a >= 16) [[unlikely]] return error(status::kInvalidParameter);
       return define(ins.result, v);
     }
     case kViewId: {   // (SV_ViewID of any graphics stage)
-      if (kind_ == 5) return error(status::kNotSupported);
+      if (kind_ == 5) [[unlikely]] return error(status::kNotSupported);
       Val v;
       v.kind = VK::Sys, v.a = kOperandViewId, v.b = 0;
       return define(ins.result, v);
@@ -3307,7 +3307,7 @@ bool Translator::dx_call(const Instruction& ins) {
       return define(ins.result, agg);
     }
     case kLegacyF32ToF16: case kLegacyF16ToF32: {   // (f32tof16 / f16tof32: the half in the low 16 bits of a 32-bit integer, and back)
-      if (ins.arg_count < 2) return error(status::kNotSupported);
+      if (ins.arg_count < 2) [[unlikely]] return error(status::kNotSupported);
       const Val a = use(ins.args[1]);
       const Val r = new_scalar(ins.result);
       if (r.kind == VK::None) return false;
@@ -3355,11 +3355,11 @@ bool Translator::dx_call(const Instruction& ins) {
         v.kind = VK::HandleVar, v.a = 0, v.b = static_cast<uint32_t>(range), v.c = ins.args[3];
         return define(ins.result, v);
       }
-      if (ins.arg_count < 4 || !constant_int(ins.args[1], &cls) || !constant_int(ins.args[2], &range) || !constant_int(ins.args[3], &index) || cls > 3 || range >= kMaxResources || !res_[cls][range].present)
+      if (ins.arg_count < 4 || !constant_int(ins.args[1], &cls) || !constant_int(ins.args[2], &range) || !constant_int(ins.args[3], &index) || cls > 3 || range >= kMaxResources || !res_[cls][range].present) [[unlikely]]
         return error(status::kNotSupported);   // (a resource array indexed by a variable: only a small array of textures)
       // (the index is the register: the range's lower bound for a single resource)
       const Resource& range_info = res_[cls][range];
-      if (index < range_info.lower || (range_info.size != 0xFFFFFFFFu && index - range_info.lower >= range_info.size)) return error(status::kInvalidParameter);
+      if (index < range_info.lower || (range_info.size != 0xFFFFFFFFu && index - range_info.lower >= range_info.size)) [[unlikely]] return error(status::kInvalidParameter);
       Val v;
       v.kind = VK::Handle, v.a = static_cast<uint32_t>(cls), v.b = static_cast<uint32_t>(range), v.c = static_cast<uint32_t>(index);
       return define(ins.result, v);
@@ -3367,9 +3367,9 @@ bool Translator::dx_call(const Instruction& ins) {
     case kCBufferLoadLegacy: {
       Val h;
       uint64_t reg = 0;
-      if (ins.arg_count < 3 || !resource_of(ins.args[1], 2, &h) || !constant_int(ins.args[2], &reg)) return error(status::kNotSupported);
+      if (ins.arg_count < 3 || !resource_of(ins.args[1], 2, &h) || !constant_int(ins.args[2], &reg)) [[unlikely]] return error(status::kNotSupported);
       const Resource& cb = res_[2][h.b];
-      if (reg >= cb.bytes / 16) return error(status::kInvalidParameter);
+      if (reg >= cb.bytes / 16) [[unlikely]] return error(status::kInvalidParameter);
       Val v;
       v.kind = VK::CbAgg, v.a = h.c, v.b = static_cast<uint32_t>(reg);
       return define(ins.result, v);
@@ -3379,7 +3379,7 @@ bool Translator::dx_call(const Instruction& ins) {
     case kSampleBias: case kSampleGrad: return with_array(ins, [&] { return sample_bias_grad(ins, opcode == kSampleGrad); });
     case kTextureLoad: return with_array(ins, [&] { return texture_load(ins); });
     case kTextureStore:   // (TextureStore: handle, the coordinate's three, the four values, the mask)
-      if (ins.arg_count < 9) return error(status::kNotSupported);
+      if (ins.arg_count < 9) [[unlikely]] return error(status::kNotSupported);
       return typed_uav_store(ins, ins.args + 2, 3, ins.args + 5);
     case kGetDimensions: return get_dimensions(ins);
     case kAtomicCompareExchange: return atomic_compare_exchange(ins);
@@ -3388,10 +3388,10 @@ bool Translator::dx_call(const Instruction& ins) {
       Val h;
       int64_t step = 0;
       uint64_t raw_step = 0;
-      if (ins.arg_count < 3 || !resource_of(ins.args[1], 1, &h) || !constant_int(ins.args[2], &raw_step)) return error(status::kNotSupported);
+      if (ins.arg_count < 3 || !resource_of(ins.args[1], 1, &h) || !constant_int(ins.args[2], &raw_step)) [[unlikely]] return error(status::kNotSupported);
       step = static_cast<int8_t>(raw_step & 0xFF);
       const Resource& r = res_[1][h.b];
-      if (r.kind != kKindStructuredBuffer || !r.counter || (step != 1 && step != -1)) return error(status::kNotSupported);
+      if (r.kind != kKindStructuredBuffer || !r.counter || (step != 1 && step != -1)) [[unlikely]] return error(status::kNotSupported);
       const Val out = new_scalar(ins.result);
       if (out.kind == VK::None) return false;
       const uint32_t at = begin(step > 0 ? 178 : 179);
@@ -3414,11 +3414,11 @@ bool Translator::dx_call(const Instruction& ins) {
       // (Shader Model 6.2's loads and stores of raw and structured buffers: bufferLoad's and bufferStore's arguments, then a mask and the alignment - of 32-bit elements; the
       // 16- and 64-bit ones, whose elements are not words, are not taken)
       const uint32_t element = opcode == kRawBufferLoad ? 0 : ins.arg_count > 4 ? value_type(ins.args[4]) : 0;
-      if (opcode == kRawBufferStore ? !(float32(element) && !half_type(element)) && !m_.is_int(element, 32) : false) return error(status::kNotSupported);
+      if (opcode == kRawBufferStore ? !(float32(element) && !half_type(element)) && !m_.is_int(element, 32) : false) [[unlikely]] return error(status::kNotSupported);
       if (opcode == kRawBufferLoad) {
         const uint32_t ret = ins.type;   // (the ResRet: its first element's type)
         const uint32_t first = ret < m_.types.count() && m_.types[ret].kind == TypeKind::Struct && m_.types[ret].first < m_.type_refs.count() ? m_.type_refs[m_.types[ret].first] : 0;
-        if (!(float32(first) && !half_type(first)) && !m_.is_int(first, 32)) return error(status::kNotSupported);
+        if (!(float32(first) && !half_type(first)) && !m_.is_int(first, 32)) [[unlikely]] return error(status::kNotSupported);
         return buffer_load(ins);
       }
       return buffer_store(ins);
@@ -3426,14 +3426,14 @@ bool Translator::dx_call(const Instruction& ins) {
     case kAtomicBinOp: return atomic(ins);
     case kBarrier: {
       uint64_t mode = 0;
-      if (ins.arg_count < 2 || !constant_int(ins.args[1], &mode)) return error(status::kNotSupported);
+      if (ins.arg_count < 2 || !constant_int(ins.args[1], &mode)) [[unlikely]] return error(status::kNotSupported);
       // (DXIL: 1 sync the threads, 2 fence UAVs globally, 4 fence UAVs in the group, 8 fence group-shared memory; DXBC: 1 sync, 2 shared memory, 4 UAVs in the group, 8 UAVs globally)
       const uint32_t flags = (mode & 1 ? 1u : 0u) | (mode & 8 ? 2u : 0u) | (mode & 4 ? 4u : 0u) | (mode & 2 ? 8u : 0u);
       finish(begin(190, flags << 11));
       return true;
     }
     case 107: {   // outputControlPointID (a hull shader's control point function)
-      if (kind_ != 3 || phase_ != 1) return error(status::kNotSupported);
+      if (kind_ != 3 || phase_ != 1) [[unlikely]] return error(status::kNotSupported);
       Val v;
       v.kind = VK::Sys, v.a = 22, v.b = 0;
       output_control_point_used_ = true;
@@ -3441,12 +3441,12 @@ bool Translator::dx_call(const Instruction& ins) {
     }
     case 106: {   // storePatchConstant
       uint64_t id = 0, row = 0, col = 0;
-      if (kind_ != 3 || phase_ != 2 || ins.arg_count < 5 || !constant_int(ins.args[1], &id) || !constant_int(ins.args[2], &row) || !constant_int(ins.args[3], &col) || id >= pc_count_) return error(status::kNotSupported);
+      if (kind_ != 3 || phase_ != 2 || ins.arg_count < 5 || !constant_int(ins.args[1], &id) || !constant_int(ins.args[2], &row) || !constant_int(ins.args[3], &col) || id >= pc_count_) [[unlikely]] return error(status::kNotSupported);
       const PatchElement& e = pc_[id];
       // (a tessellation factor is read from the x of its register by the hull shader's users: dxc packs them into other components)
       const bool factor = e.kind == 25 || e.kind == 26;
       const uint32_t reg = e.start_row + static_cast<uint32_t>(row), comp = factor ? 0 : e.start_col + static_cast<uint32_t>(col);
-      if (reg >= graphics::kMaxPatchRegisters || comp >= 4) return error(status::kInvalidParameter);
+      if (reg >= graphics::kMaxPatchRegisters || comp >= 4) [[unlikely]] return error(status::kInvalidParameter);
       const Val v = use(ins.args[4]);
       const uint32_t at = begin(54);
       put(2u | ((1u << comp) << 4) | (2u << 12) | (1u << 20));
@@ -3457,18 +3457,18 @@ bool Translator::dx_call(const Instruction& ins) {
     }
     case 104: {   // loadPatchConstant (a domain shader)
       uint64_t id = 0, row = 0, col = 0;
-      if (kind_ != 4 || ins.arg_count < 4 || !constant_int(ins.args[1], &id) || !constant_int(ins.args[2], &row) || !constant_int(ins.args[3], &col) || id >= patch_count_) return error(status::kNotSupported);
+      if (kind_ != 4 || ins.arg_count < 4 || !constant_int(ins.args[1], &id) || !constant_int(ins.args[2], &row) || !constant_int(ins.args[3], &col) || id >= patch_count_) [[unlikely]] return error(status::kNotSupported);
       const SigElement& e = patch_[id];
       uint32_t first = 0;
       while (first < 4 && !(e.mask >> first & 1)) ++first;
       Val v;
       v.kind = VK::Input, v.d = 2, v.a = e.reg + static_cast<uint32_t>(row), v.b = first + static_cast<uint32_t>(col);
-      if (v.b >= 4 || v.a >= 32) return error(status::kInvalidParameter);
+      if (v.b >= 4 || v.a >= 32) [[unlikely]] return error(status::kInvalidParameter);
       return define(ins.result, v);
     }
     case 105: {   // domainLocation
       uint64_t axis = 0;
-      if (kind_ != 4 || ins.arg_count < 2 || !constant_int(ins.args[1], &axis) || axis > 2) return error(status::kNotSupported);
+      if (kind_ != 4 || ins.arg_count < 2 || !constant_int(ins.args[1], &axis) || axis > 2) [[unlikely]] return error(status::kNotSupported);
       Val v;
       v.kind = VK::Sys, v.a = 28, v.b = static_cast<uint32_t>(axis);
       domain_used_ = true;
@@ -3476,7 +3476,7 @@ bool Translator::dx_call(const Instruction& ins) {
     }
     case 97: case 98: {   // emitStream / cutStream
       uint64_t stream = ~uint64_t{0};
-      if (kind_ != 2 || ins.arg_count < 2 || !constant_int(ins.args[1], &stream) || stream >= graphics::kMaxGeometryStreams || !(gs_[2] >> stream & 1)) return error(status::kNotSupported);
+      if (kind_ != 2 || ins.arg_count < 2 || !constant_int(ins.args[1], &stream) || stream >= graphics::kMaxGeometryStreams || !(gs_[2] >> stream & 1)) [[unlikely]] return error(status::kNotSupported);
       if (gs_[2] == 1) {
         finish(begin(opcode == 97 ? 19 : 9));
       } else {
@@ -3490,9 +3490,9 @@ bool Translator::dx_call(const Instruction& ins) {
       // samplepos dst.xy, t# (of its standard pattern) or the rasterizer, sample: {x, y} in pixels from the centre
       Val srv;
       const bool texture = opcode == kTexture2DMSGetSamplePosition;
-      if (kind_ != 0 && !texture) return error(status::kNotSupported);
-      if (ins.arg_count < (texture ? 3u : 2u) || (texture && !resource_of(ins.args[1], 0, &srv))) return error(status::kNotSupported);
-      if (texture && res_[0][srv.b].kind != 3 && res_[0][srv.b].kind != 8) return error(status::kNotSupported);
+      if (kind_ != 0 && !texture) [[unlikely]] return error(status::kNotSupported);
+      if (ins.arg_count < (texture ? 3u : 2u) || (texture && !resource_of(ins.args[1], 0, &srv))) [[unlikely]] return error(status::kNotSupported);
+      if (texture && res_[0][srv.b].kind != 3 && res_[0][srv.b].kind != 8) [[unlikely]] return error(status::kNotSupported);
       const Val index = use(ins.args[texture ? 2 : 1]);
       const Val r = new_aggregate(ins.result);
       if (r.kind == VK::None) return false;
@@ -3505,7 +3505,7 @@ bool Translator::dx_call(const Instruction& ins) {
       return define(ins.result, r);
     }
     case kRenderTargetGetSampleCount: {   // (sampleinfo_uint dst, rasterizer.x)
-      if (kind_ != 0) return error(status::kNotSupported);
+      if (kind_ != 0) [[unlikely]] return error(status::kNotSupported);
       const Val r = new_scalar(ins.result);
       if (r.kind == VK::None) return false;
       const uint32_t at = begin(111u | (1u << 11));
@@ -3518,18 +3518,18 @@ bool Translator::dx_call(const Instruction& ins) {
       // eval_snapped / eval_sample_index / eval_centroid dst, v[register].component[, offset or sample]: an input at another point of the pixel
       uint64_t id = 0, row = 0, col = 0;
       const uint32_t want = opcode == kEvalSnapped ? 6 : opcode == kEvalSampleIndex ? 5 : 4;
-      if (kind_ != 0 || ins.arg_count < want || !constant_int(ins.args[1], &id) || !constant_int(ins.args[2], &row) || !constant_int(ins.args[3], &col) || id >= input_count_)
+      if (kind_ != 0 || ins.arg_count < want || !constant_int(ins.args[1], &id) || !constant_int(ins.args[2], &row) || !constant_int(ins.args[3], &col) || id >= input_count_) [[unlikely]]
         return error(status::kNotSupported);
       const SigElement& e = inputs_[id];
-      if (e.sysval != 0 || !float32(ins.type)) return error(status::kNotSupported);
+      if (e.sysval != 0 || !float32(ins.type)) [[unlikely]] return error(status::kNotSupported);
       uint32_t first = 0;
       while (first < 4 && !(e.mask >> first & 1)) ++first;
       Val input;
       input.kind = VK::Input, input.a = e.reg + static_cast<uint32_t>(row), input.b = first + static_cast<uint32_t>(col);
-      if (input.b >= 4 || input.a >= 16) return error(status::kInvalidParameter);
+      if (input.b >= 4 || input.a >= 16) [[unlikely]] return error(status::kInvalidParameter);
       uint32_t offset = 0;
       if (opcode == kEvalSnapped) {
-        if (!alloc_reg(pos_, &offset)) return false;
+        if (!alloc_reg(pos_, &offset)) [[unlikely]] return false;
         const uint32_t ids[2] = {ins.args[4], ins.args[5]};
         if (!pack(ids, 2, offset, true)) return false;
       }
@@ -3546,14 +3546,14 @@ bool Translator::dx_call(const Instruction& ins) {
       return define(ins.result, r);
     }
     case kSampleIndex: case kCoverage: case kInnerCoverage: {   // (a pixel shader's SV_SampleIndex, SV_Coverage, SV_InnerCoverage)
-      if (kind_ != 0) return error(status::kNotSupported);
+      if (kind_ != 0) [[unlikely]] return error(status::kNotSupported);
       Val v;
       v.kind = VK::Sys, v.a = opcode == kSampleIndex ? kOperandSampleIndex : opcode == kCoverage ? kOperandCoverage : kOperandInnerCoverage, v.b = 0;
       return define(ins.result, v);
     }
     case kCheckAccessFullyMapped: {
       // check_access_fully_mapped: all ones when the status says every texel the lookup read was mapped
-      if (ins.arg_count < 2) return error(status::kInvalidParameter);
+      if (ins.arg_count < 2) [[unlikely]] return error(status::kInvalidParameter);
       const Val st = use(ins.args[1]);
       const Val r = new_scalar(ins.result, true);
       if (r.kind == VK::None) return false;
@@ -3564,7 +3564,7 @@ bool Translator::dx_call(const Instruction& ins) {
       return define(ins.result, r);
     }
     case kDiscard: {
-      if (ins.arg_count < 2) return error(status::kInvalidParameter);
+      if (ins.arg_count < 2) [[unlikely]] return error(status::kInvalidParameter);
       const Val cond = use(ins.args[1]);
       const uint32_t at = begin(13, 1u << 18);   // discard_nz
       src(cond);
@@ -3581,10 +3581,10 @@ bool Translator::dx_call(const Instruction& ins) {
 
 NtStatus Translator::read_metadata() {
   const NamedMeta* entry_points = m_.find_named(StringView("dx.entryPoints"));
-  if (!entry_points || entry_points->count < 1) return status::kInvalidParameter;
+  if (!entry_points || entry_points->count < 1) [[unlikely]] return status::kInvalidParameter;
   const Meta* entry = meta_at(m_.meta_refs[entry_points->first]);
   const Meta* fn = operand_of(entry, 0);
-  if (!entry || !fn || fn->kind != MetaKind::Value) return status::kInvalidParameter;
+  if (!entry || !fn || fn->kind != MetaKind::Value) [[unlikely]] return status::kInvalidParameter;
   entry_value_ = fn->value;
   // resources: srvs, uavs, cbuffers, samplers
   const Meta* resources = operand_of(entry, 3);
@@ -3594,9 +3594,9 @@ NtStatus Translator::read_metadata() {
     for (uint32_t i = 0; i < list->count; ++i) {
       const Meta* node = operand_of(list, i);
       uint64_t id = 0, space = 0, lower = 0, size = 0, extra = 0;
-      if (!meta_int(operand_of(node, 0), &id) || !meta_int(operand_of(node, 3), &space) || !meta_int(operand_of(node, 4), &lower) || !meta_int(operand_of(node, 5), &size)) return status::kInvalidParameter;
+      if (!meta_int(operand_of(node, 0), &id) || !meta_int(operand_of(node, 3), &space) || !meta_int(operand_of(node, 4), &lower) || !meta_int(operand_of(node, 5), &size)) [[unlikely]] return status::kInvalidParameter;
       meta_int(operand_of(node, 6), &extra);
-      if (id >= kMaxResources || space != 0) return status::kNotSupported;
+      if (id >= kMaxResources || space != 0) [[unlikely]] return status::kNotSupported;
       Resource& r = res_[cls][id];
       // (a structured buffer's element size: the tag 1 of the node's tags, the last operand; a typed view's component type: tag 0)
       const Meta* tags = operand_of(node, cls == 1 ? 10 : cls == 0 ? 8 : 99);
@@ -3698,10 +3698,10 @@ NtStatus Translator::read_signature(ConstByteView chunk, SigElement* out, uint32
   ByteReader in(chunk);
   const uint32_t n = in.le32();
   in.le32();
-  if (!in.ok() || n > 16) return status::kNotSupported;
+  if (!in.ok() || n > 16) [[unlikely]] return status::kNotSupported;
   for (uint32_t i = 0; i < n; ++i) {
     ConstByteView entry = in.take(32);
-    if (!in.ok()) return status::kInvalidParameter;
+    if (!in.ok()) [[unlikely]] return status::kInvalidParameter;
     ByteReader e(entry);
     e.le32();   // stream
     e.le32();   // name
@@ -3712,7 +3712,7 @@ NtStatus Translator::read_signature(ConstByteView chunk, SigElement* out, uint32
     out[i].mask = e.u8();
     // (SV_Barycentrics, SV_SampleIndex, SV_Coverage and SV_InnerCoverage have no register)
     const bool unpacked = out[i].sysval == kSysvalBarycentrics || out[i].sysval == kSysvalSampleIndex || out[i].sysval == kSysvalCoverage || out[i].sysval == kSysvalInnerCoverage;
-    if (out[i].reg >= 16 && !(unpacked && out[i].reg == 0xFFFFFFFFu)) return status::kNotSupported;
+    if (out[i].reg >= 16 && !(unpacked && out[i].reg == 0xFFFFFFFFu)) [[unlikely]] return status::kNotSupported;
   }
   *count = n;
   return status::kSuccess;
@@ -3725,11 +3725,11 @@ NtStatus Translator::run(uint32_t program_kind, ConstByteView isg1, ConstByteVie
   phase_ = phase;
   NtStatus s = read_metadata();
   if (s != status::kSuccess) return s;
-  if ((phase == 2 ? pcf_value_ : entry_value_) != f_.value) return status::kNotSupported;
+  if ((phase == 2 ? pcf_value_ : entry_value_) != f_.value) [[unlikely]] return status::kNotSupported;
   if ((s = read_signature(isg1, inputs_, &input_count_)) != status::kSuccess || (s = read_signature(osg1, outputs_, &output_count_)) != status::kSuccess || (s = read_signature(psg1, patch_, &patch_count_)) != status::kSuccess) return s;
   // (interpolation modes were read by position before the counts were known)
   const uint64_t values = total_values();
-  if (values > (1u << 16) || f_.block_count == 0) return status::kInvalidParameter;
+  if (values > (1u << 16) || f_.block_count == 0) [[unlikely]] return status::kInvalidParameter;
   for (uint64_t i = 0; i < values; ++i) {
     Val v;
     if (const Constant* c = constant(static_cast<uint32_t>(i))) {
@@ -3744,12 +3744,12 @@ NtStatus Translator::run(uint32_t program_kind, ConstByteView isg1, ConstByteVie
       else if ((c->kind == ConstantKind::Null || c->kind == ConstantKind::Undef) && (m_.is_float(type) ? m_.types[type].width == 64 : m_.is_int(type, 64))) v.kind = VK::Imm, v.wide = true;
       else if (c->kind == ConstantKind::Null || c->kind == ConstantKind::Undef) v.kind = VK::Imm, v.a = 0;
     }
-    if (!vals_.push_back(v) || !last_use_.push_back(-1) || !alias_of_.push_back(kNone) || !unsupported_.push_back(0) || !ptr_ok_.push_back(0) || !status_wanted_.push_back(0))
+    if (!vals_.push_back(v) || !last_use_.push_back(-1) || !alias_of_.push_back(kNone) || !unsupported_.push_back(0) || !ptr_ok_.push_back(0) || !status_wanted_.push_back(0)) [[unlikely]]
       return status::kNoMemory;
   }
   // loops: the last block that jumps back to each block; where each value is defined
   for (uint32_t i = 0; i < f_.block_count; ++i)
-    if (!latch_of_.push_back(kNone)) return status::kNoMemory;
+    if (!latch_of_.push_back(kNone)) [[unlikely]] return status::kNoMemory;
   for (uint32_t x = 0; x < f_.block_count; ++x) {
     uint32_t next[kMaxSuccessors], count = 0;
     successors_of(x, next, &count);
@@ -3757,18 +3757,18 @@ NtStatus Translator::run(uint32_t program_kind, ConstByteView isg1, ConstByteVie
       if (next[k] <= x && next[k] < f_.block_count && !is_return_block(next[k]) && (latch_of_[next[k]] == kNone || latch_of_[next[k]] < x)) latch_of_[next[k]] = x;
   }
   for (uint64_t i = 0; i < values; ++i)
-    if (!def_pos_.push_back(-1)) return status::kNoMemory;
+    if (!def_pos_.push_back(-1)) [[unlikely]] return status::kNoMemory;
   // the first pass: what is used how long
   visited_marks_.clear();
   for (uint32_t i = 0; i < f_.block_count; ++i)
-    if (!visited_marks_.push_back(0)) return status::kNoMemory;
+    if (!visited_marks_.push_back(0)) [[unlikely]] return status::kNoMemory;
   dry_ = true;
   pos_ = 0, depth_ = 0, steps_ = 0, if_depth_ = 0;
   if (!region(0, kNone, kNone)) return status_ != status::kSuccess ? status_ : status::kNotSupported;
   for (uint64_t i = values; i-- > 0;)
     if (alias_of_[i] != kNone && alias_of_[i] < values && last_use_[i] > last_use_[alias_of_[i]]) last_use_[alias_of_[i]] = last_use_[i];
   for (uint64_t i = 0; i < values; ++i)
-    if (unsupported_[i] && last_use_[i] >= 0) return status::kNotSupported;
+    if (unsupported_[i] && last_use_[i] >= 0) [[unlikely]] return status::kNotSupported;
   // the second pass: the code
   for (uint32_t i = 0; i < f_.block_count; ++i) visited_marks_[i] = 0;
   dry_ = false;
@@ -3779,7 +3779,7 @@ NtStatus Translator::run(uint32_t program_kind, ConstByteView isg1, ConstByteVie
       const Instruction& phi = instruction_at(blk.first + i);
       if (phi.op != Op::Phi) break;
       const bool double_phi = wide_type(phi.type);
-      if (!double_phi && (m_.is_float(phi.type) ? !float32(phi.type) : !m_.is_int(phi.type, 32) && !m_.is_int(phi.type, 16) && !m_.is_int(phi.type, 1))) return status::kNotSupported;
+      if (!double_phi && (m_.is_float(phi.type) ? !float32(phi.type) : !m_.is_int(phi.type, 32) && !m_.is_int(phi.type, 16) && !m_.is_int(phi.type, 1))) [[unlikely]] return status::kNotSupported;
       uint32_t reg = 0, comp = 0;
       if (!(double_phi ? alloc_wide(last_use_of(phi.result), &reg, &comp) : alloc_scalar(last_use_of(phi.result), &reg, &comp))) return status_;
       Val v;
@@ -3812,27 +3812,27 @@ NtStatus Translator::run(uint32_t program_kind, ConstByteView isg1, ConstByteVie
   if (program_kind == 3) {
     // a phase of a hull shader: its declarations (the control point function: the inputs, the output control point number, the outputs; the patch constant function: the outputs), the
     // temporaries and the code
-    if (phase == 0) return status::kInvalidParameter;
+    if (phase == 0) [[unlikely]] return status::kInvalidParameter;
     const uint32_t points_in = hs_[0];
     if (phase == 1) {
       for (uint32_t i = 0; i < kMaxResources; ++i) {   // (the constant buffers of both functions)
         const Resource& r = res_[2][i];
         if (!r.present) continue;
-        if (r.bytes == 0 || r.bytes % 16 || r.lower >= 14) return status::kNotSupported;
+        if (r.bytes == 0 || r.bytes % 16 || r.lower >= 14) [[unlikely]] return status::kNotSupported;
         word(89u | (4u << 24)), word(2u | (1u << 2) | (0xE4u << 4) | (8u << 12) | (2u << 20)), word(r.lower), word(r.bytes / 16);
       }
       for (uint32_t i = 0; i < kMaxResources; ++i) {   // (the views of buffers of both functions)
         const Resource& r = res_[0][i];
         if (!r.present) continue;
-        if ((r.kind != 11 && r.kind != 12) || r.lower >= graphics::kMaxSrvBuffers) return status::kNotSupported;
+        if ((r.kind != 11 && r.kind != 12) || r.lower >= graphics::kMaxSrvBuffers) [[unlikely]] return status::kNotSupported;
         if (r.kind == 12) word(162u | (4u << 24)), word((7u << 12) | (1u << 20)), word(r.lower), word(r.stride);
         else word(161u | (3u << 24)), word((7u << 12) | (1u << 20)), word(r.lower);
       }
       for (uint32_t i = 0; i < kMaxResources; ++i) {   // (and the unordered access views of both)
         const Resource& r = res_[1][i];
-        if (r.present && !declare_uav(r, graphics::kMaxUavBuffers)) return status::kNotSupported;
+        if (r.present && !declare_uav(r, graphics::kMaxUavBuffers)) [[unlikely]] return status::kNotSupported;
       }
-      if (points_in < 1 || points_in > graphics::kMaxPatchControlPoints) return status::kNotSupported;
+      if (points_in < 1 || points_in > graphics::kMaxPatchControlPoints) [[unlikely]] return status::kNotSupported;
       for (uint32_t i = 0; i < input_count_; ++i) {
         const SigElement& e = inputs_[i];
         const uint32_t indexed = 2u | ((e.mask & 0xF) << 4) | (1u << 12) | (2u << 20);
@@ -3855,7 +3855,7 @@ NtStatus Translator::run(uint32_t program_kind, ConstByteView isg1, ConstByteVie
         const PatchElement& e = pc_[i];
         for (uint32_t r = 0; r < e.rows; ++r) {
           const uint32_t reg = e.start_row + r;
-          if (reg >= graphics::kMaxPatchRegisters) return status::kNotSupported;
+          if (reg >= graphics::kMaxPatchRegisters) [[unlikely]] return status::kNotSupported;
           uint32_t name = 0;
           if (e.kind == 25) name = domain_kind == 3 ? 11 + r : domain_kind == 2 ? 17 + r : domain_kind == 1 ? (r == 0 ? 22 : 21) : 0;   // SV_TessFactor
           else if (e.kind == 26) name = domain_kind == 3 ? 15 + r : domain_kind == 2 ? 20 : 0;                                              // SV_InsideTessFactor
@@ -3866,13 +3866,13 @@ NtStatus Translator::run(uint32_t program_kind, ConstByteView isg1, ConstByteVie
       }
     }
     word(104u | (2u << 24)), word(temps_);
-    if (!shex->append(decl.view()) || !shex->append(out_.view())) return status::kNoMemory;
+    if (!shex->append(decl.view()) || !shex->append(out_.view())) [[unlikely]] return status::kNoMemory;
     return status::kSuccess;
   }
   const bool pixel = program_kind == 0, vertex = program_kind == 1, compute = program_kind == 5, geometry = program_kind == 2, domain = program_kind == 4;
-  if (!pixel && !vertex && !compute && !geometry && !domain) return status::kNotSupported;
+  if (!pixel && !vertex && !compute && !geometry && !domain) [[unlikely]] return status::kNotSupported;
   if (domain) {
-    if (ds_[0] < 1 || ds_[0] > 3 || ds_[1] < 1 || ds_[1] > graphics::kMaxPatchControlPoints) return status::kNotSupported;
+    if (ds_[0] < 1 || ds_[0] > 3 || ds_[1] < 1 || ds_[1] > graphics::kMaxPatchControlPoints) [[unlikely]] return status::kNotSupported;
     word(147u | (ds_[1] << 11) | (1u << 24));   // dcl_input_control_point_count
     word(149u | (ds_[0] << 11) | (1u << 24));   // dcl_tessellator_domain
     if (domain_used_) word(95u | (2u << 24)), word(2u | (7u << 4) | (28u << 12));
@@ -3884,7 +3884,7 @@ NtStatus Translator::run(uint32_t program_kind, ConstByteView isg1, ConstByteVie
     // (D3D10_SB_PRIMITIVE: 1 point, 2 line, 3 triangle, 6 line with adjacency, 7 triangle with adjacency; the topologies: 1 point list, 3 line strip, 5 triangle strip)
     const uint32_t primitive = gs_[0];
     input_vertices = primitive == 1 ? 1 : primitive == 2 ? 2 : primitive == 3 ? 3 : primitive == 6 ? 4 : primitive == 7 ? 6 : 0;
-    if (!input_vertices || gs_[1] == 0 || gs_[1] > graphics::kMaxGeometryVertices || (gs_[3] != 1 && gs_[3] != 3 && gs_[3] != 5) || gs_[2] == 0 || gs_[2] > 15) return status::kNotSupported;
+    if (!input_vertices || gs_[1] == 0 || gs_[1] > graphics::kMaxGeometryVertices || (gs_[3] != 1 && gs_[3] != 3 && gs_[3] != 5) || gs_[2] == 0 || gs_[2] > 15) [[unlikely]] return status::kNotSupported;
     word(93u | (primitive << 11) | (1u << 24));
     word(92u | (gs_[3] << 11) | (1u << 24));
     word(94u | (2u << 24)), word(gs_[1]);
@@ -3894,12 +3894,12 @@ NtStatus Translator::run(uint32_t program_kind, ConstByteView isg1, ConstByteVie
       for (uint32_t k = 0; k < streams; ++k) word(143u | (3u << 24)), word((16u << 12) | (1u << 20)), word(k);
     }
     if (gs_[4] > 1) {
-      if (gs_[4] > 32) return status::kNotSupported;
+      if (gs_[4] > 32) [[unlikely]] return status::kNotSupported;
       word(206u | (2u << 24)), word(gs_[4]);
     }
   }
   if (compute) {
-    if (threads_[0] == 0 || threads_[1] == 0 || threads_[2] == 0) return status::kInvalidParameter;
+    if (threads_[0] == 0 || threads_[1] == 0 || threads_[2] == 0) [[unlikely]] return status::kInvalidParameter;
     word(155u | (4u << 24)), word(threads_[0]), word(threads_[1]), word(threads_[2]);
     static const uint32_t kSysTypes[4] = {32, 33, 34, 36};
     for (uint32_t k = 0; k < 4; ++k)
@@ -3908,24 +3908,24 @@ NtStatus Translator::run(uint32_t program_kind, ConstByteView isg1, ConstByteVie
       if (shared_used_[k]) word(159u | (4u << 24)), word((31u << 12) | (1u << 20)), word(k), word(shared_bytes_[k]);
     for (uint32_t i = 0; i < kMaxResources; ++i) {
       const Resource& r = res_[1][i];
-      if (r.present && !declare_uav(r, graphics::kMaxStorageBuffers)) return status::kNotSupported;
+      if (r.present && !declare_uav(r, graphics::kMaxStorageBuffers)) [[unlikely]] return status::kNotSupported;
     }
   } else if (pixel || vertex || geometry || domain) {
     // (a pixel, vertex, geometry or domain shader's unordered access views: buffers it writes; a pixel shader's may be rasterizer ordered)
     for (uint32_t i = 0; i < kMaxResources; ++i) {
       const Resource& r = res_[1][i];
-      if (r.present && r.rasterizer_ordered && !pixel) return status::kInvalidParameter;
-      if (r.present && !declare_uav(r, graphics::kMaxUavBuffers)) return status::kNotSupported;
+      if (r.present && r.rasterizer_ordered && !pixel) [[unlikely]] return status::kInvalidParameter;
+      if (r.present && !declare_uav(r, graphics::kMaxUavBuffers)) [[unlikely]] return status::kNotSupported;
     }
   } else {
     for (uint32_t i = 0; i < kMaxResources; ++i)
-      if (res_[1][i].present) return status::kNotSupported;   // (unordered access views of the other stages)
+      if (res_[1][i].present) [[unlikely]] return status::kNotSupported;   // (unordered access views of the other stages)
   }
   // constant buffers
   for (uint32_t i = 0; i < kMaxResources; ++i) {
     const Resource& r = res_[2][i];
     if (!r.present) continue;
-    if (r.bytes == 0 || r.bytes % 16 || r.lower >= 14) return status::kNotSupported;
+    if (r.bytes == 0 || r.bytes % 16 || r.lower >= 14) [[unlikely]] return status::kNotSupported;
     word(89u | (4u << 24)), word(2u | (1u << 2) | (0xE4u << 4) | (8u << 12) | (2u << 20)), word(r.lower), word(r.bytes / 16);
   }
   for (uint32_t i = 0; i < kMaxResources; ++i) {
@@ -3936,7 +3936,7 @@ NtStatus Translator::run(uint32_t program_kind, ConstByteView isg1, ConstByteVie
     const Resource& r = res_[0][i];
     if (!r.present) continue;
     if (r.kind == 11 || r.kind == 12) {   // (a raw or structured buffer view: a read-only storage buffer of a compute shader)
-      if (r.lower >= graphics::kMaxSrvBuffers) return status::kNotSupported;
+      if (r.lower >= graphics::kMaxSrvBuffers) [[unlikely]] return status::kNotSupported;
       if (r.kind == 12) word(162u | (4u << 24)), word((7u << 12) | (1u << 20)), word(r.lower), word(r.stride);
       else word(161u | (3u << 24)), word((7u << 12) | (1u << 20)), word(r.lower);
       continue;
@@ -3945,12 +3945,12 @@ NtStatus Translator::run(uint32_t program_kind, ConstByteView isg1, ConstByteVie
     // view of a buffer, Buffer<>: the read-only image slot after the u# ones; the return type is the view's component type)
     const uint32_t dimension = sm5_dimension(r.kind);
     if (dimension == 1) {
-      if (r.lower >= graphics::kMaxTexelBufferViews || (r.size != 1 && r.size != 0xFFFFFFFFu && r.size != 0)) return status::kNotSupported;
+      if (r.lower >= graphics::kMaxTexelBufferViews || (r.size != 1 && r.size != 0xFFFFFFFFu && r.size != 0)) [[unlikely]] return status::kNotSupported;
       word(88u | (1u << 11) | (4u << 24)), word(2u | (1u << 2) | (0xE4u << 4) | (7u << 12) | (1u << 20)), word(r.lower), word(return_type_word(r.element));
       continue;
     }
     const uint32_t elements = r.size != 0xFFFFFFFFu && r.size >= 1 && r.size <= 8 ? r.size : 1;   // (an array: every element is declared)
-    if (!dimension || r.lower >= graphics::kMaxTextureUnits || elements > graphics::kMaxTextureUnits - r.lower || ((dimension == 4 || dimension == 9) && r.samples > 32)) return status::kNotSupported;
+    if (!dimension || r.lower >= graphics::kMaxTextureUnits || elements > graphics::kMaxTextureUnits - r.lower || ((dimension == 4 || dimension == 9) && r.samples > 32)) [[unlikely]] return status::kNotSupported;
     const uint32_t samples = dimension == 4 || dimension == 9 ? r.samples << 16 : 0;
     for (uint32_t e = 0; e < elements; ++e)
       word(88u | (dimension << 11) | samples | (4u << 24)), word(2u | (1u << 2) | (0xE4u << 4) | (7u << 12) | (1u << 20)), word(r.lower + e), word(return_type_word(r.element));
@@ -3993,8 +3993,8 @@ NtStatus Translator::run(uint32_t program_kind, ConstByteView isg1, ConstByteVie
   word(104u | (2u << 24)), word(temps_);
   ByteBuffer& body = out_;
   const uint32_t total = 2 + static_cast<uint32_t>(decl.size() / 4 + body.size() / 4);
-  if (total > 0xFFFF) return status::kNotSupported;
-  if (!shex->put32((program_kind << 16) | (5u << 4)) || !shex->put32(total) || !shex->append(decl.view()) || !shex->append(body.view())) return status::kNoMemory;
+  if (total > 0xFFFF) [[unlikely]] return status::kNotSupported;
+  if (!shex->put32((program_kind << 16) | (5u << 4)) || !shex->put32(total) || !shex->append(decl.view()) || !shex->append(body.view())) [[unlikely]] return status::kNoMemory;
   return status::kSuccess;
 }
 
@@ -4010,7 +4010,7 @@ bool convert_signature(allocators::IAllocator& allocator, ConstByteView chunk, B
   const uint64_t table_at = 8 + uint64_t{n} * 32;
   for (uint32_t i = 0; i < n; ++i) {
     ConstByteView entry = in.take(32);
-    if (!in.ok()) return false;
+    if (!in.ok()) [[unlikely]] return false;
     ByteReader e(entry);
     const uint32_t stream = e.le32();
     const uint32_t name = e.le32();
@@ -4019,7 +4019,7 @@ bool convert_signature(allocators::IAllocator& allocator, ConstByteView chunk, B
     if (streams && (stream >= graphics::kMaxGeometryStreams || !out->put32(stream))) return false;
     if (!out->put32(name - static_cast<uint32_t>(uint64_t{n} * (streams ? 4 : 8))) || !out->put32(index) || !out->put32(sysval) || !out->put32(type) || !out->put32(reg) || !out->put32(masks)) return false;
   }
-  if (table_at > chunk.size()) return false;
+  if (table_at > chunk.size()) [[unlikely]] return false;
   (void)allocator;
   return out->append(chunk.subview(table_at));
 }
@@ -4027,19 +4027,19 @@ bool convert_signature(allocators::IAllocator& allocator, ConstByteView chunk, B
 }  // namespace
 
 NtStatus D3d9Program::compile_dxil(allocators::IAllocator& allocator, ConstByteView bytes, UniquePointer<D3d9Program>* out, uint32_t constant_base) {
-  if (bytes.size() < 32 || bytes.size() > (1u << 20)) return status::kInvalidParameter;
+  if (bytes.size() < 32 || bytes.size() > (1u << 20)) [[unlikely]] return status::kInvalidParameter;
   ByteReader head(bytes);
-  if (head.le32() != kFourDxbc) return status::kInvalidParameter;
+  if (head.le32() != kFourDxbc) [[unlikely]] return status::kInvalidParameter;
   head.skip(16);
   const uint32_t one = head.le32(), total = head.le32(), chunk_count = head.le32();
-  if (!head.ok() || one != 1 || total > bytes.size() || total < 32 || chunk_count == 0 || chunk_count > 32) return status::kInvalidParameter;
+  if (!head.ok() || one != 1 || total > bytes.size() || total < 32 || chunk_count == 0 || chunk_count > 32) [[unlikely]] return status::kInvalidParameter;
   ConstByteView program, isg1, osg1, psg1;
   for (uint32_t i = 0; i < chunk_count; ++i) {
     const uint32_t offset = head.le32();
-    if (!head.ok() || offset > total || total - offset < 8) return status::kInvalidParameter;
+    if (!head.ok() || offset > total || total - offset < 8) [[unlikely]] return status::kInvalidParameter;
     ByteReader c(bytes.subview(offset, total - offset));
     const uint32_t fourcc = c.le32(), size = c.le32();
-    if (!c.ok() || size > c.remaining()) return status::kInvalidParameter;
+    if (!c.ok() || size > c.remaining()) [[unlikely]] return status::kInvalidParameter;
     const ConstByteView data = c.take(size);
     if (fourcc == kFourDxil) program = data;
     else if (fourcc == kFourIsg1) isg1 = data;
@@ -4051,14 +4051,14 @@ NtStatus D3d9Program::compile_dxil(allocators::IAllocator& allocator, ConstByteV
   const uint32_t version = ph.le32(), words = ph.le32(), magic = ph.le32();
   ph.le32();
   const uint32_t bitcode_offset = ph.le32(), bitcode_size = ph.le32();
-  if (!ph.ok() || magic != kFourDxil || words * 4ull > program.size() + 8 || bitcode_offset < 16) return status::kInvalidParameter;
+  if (!ph.ok() || magic != kFourDxil || words * 4ull > program.size() + 8 || bitcode_offset < 16) [[unlikely]] return status::kInvalidParameter;
   ConstByteView bitcode;
-  if (!program.try_subview(8 + uint64_t{bitcode_offset}, bitcode_size, &bitcode)) return status::kInvalidParameter;
+  if (!program.try_subview(8 + uint64_t{bitcode_offset}, bitcode_size, &bitcode)) [[unlikely]] return status::kInvalidParameter;
   const uint32_t kind = version >> 16;
-  if (kind != 0 && kind != 1 && kind != 2 && kind != 3 && kind != 4 && kind != 5) return status::kNotSupported;
+  if (kind != 0 && kind != 1 && kind != 2 && kind != 3 && kind != 4 && kind != 5) [[unlikely]] return status::kNotSupported;
   dxil::Module module(allocator);
   NtStatus s = dxil::read_module(allocator, bitcode, &module);
-  if (s != status::kSuccess) return s;
+  if (s != status::kSuccess) [[unlikely]] return s;
   const dxil::Function* entry = nullptr;
   uint32_t bodies = 0;
   for (const dxil::Function& f : module.functions.view()) {
@@ -4083,23 +4083,23 @@ NtStatus D3d9Program::compile_dxil(allocators::IAllocator& allocator, ConstByteV
       if (f.value == entry_value) control = &f;
       if (f.value == patch_value) constant = &f;
     }
-    if (!control || !constant || control == constant) return status::kNotSupported;
+    if (!control || !constant || control == constant) [[unlikely]] return status::kNotSupported;
     Translator first(allocator, module, *control), second(allocator, module, *constant);
     ByteBuffer phase_one(allocator), phase_two(allocator);
     if ((s = first.run(kind, isg1, osg1, psg1, &phase_one, 1)) != status::kSuccess || (s = second.run(kind, isg1, osg1, psg1, &phase_two, 2)) != status::kSuccess) return s;
     const uint32_t* hs = first.hull_state();   // (control points in, out, domain, partitioning, output primitive, maximum factor)
-    if (hs[1] < 1 || hs[1] > graphics::kMaxPatchControlPoints || hs[2] < 1 || hs[2] > 3 || hs[3] < 1 || hs[3] > 4 || hs[4] < 1 || hs[4] > 4) return status::kNotSupported;
+    if (hs[1] < 1 || hs[1] > graphics::kMaxPatchControlPoints || hs[2] < 1 || hs[2] > 3 || hs[3] < 1 || hs[3] > 4 || hs[4] < 1 || hs[4] > 4) [[unlikely]] return status::kNotSupported;
     ByteBuffer body(allocator);
     bool ok = body.put32(113u | (1u << 24)) &&                               // hs_decls
               body.put32(147u | (hs[0] << 11) | (1u << 24)) && body.put32(148u | (hs[1] << 11) | (1u << 24)) && body.put32(149u | (hs[2] << 11) | (1u << 24)) &&
               body.put32(150u | (hs[3] << 11) | (1u << 24)) && body.put32(151u | (hs[4] << 11) | (1u << 24)) && body.put32(152u | (2u << 24)) && body.put32(hs[5]) &&
               body.put32(114u | (1u << 24)) && body.append(phase_one.view()) && body.put32(115u | (1u << 24)) && body.append(phase_two.view());
     const uint64_t words = 2 + body.size() / 4;
-    if (!ok || words > 0xFFFF || !shex.put32((3u << 16) | (5u << 4)) || !shex.put32(static_cast<uint32_t>(words)) || !shex.append(body.view())) return status::kNoMemory;
+    if (!ok || words > 0xFFFF || !shex.put32((3u << 16) | (5u << 4)) || !shex.put32(static_cast<uint32_t>(words)) || !shex.append(body.view())) [[unlikely]] return status::kNoMemory;
   } else {
     Translator translator(allocator, module, *entry);
     s = translator.run(kind, isg1, osg1, psg1, &shex);
-    if (s != status::kSuccess) return s;
+    if (s != status::kSuccess) [[unlikely]] return s;
   }
 #ifdef DXIL_TRACE
   {
@@ -4111,8 +4111,8 @@ NtStatus D3d9Program::compile_dxil(allocators::IAllocator& allocator, ConstByteV
 #endif
   // the container: the converted signatures and the program
   ByteBuffer in_sig(allocator), out_sig(allocator);
-  if (!isg1.empty() && !convert_signature(allocator, isg1, &in_sig)) return status::kInvalidParameter;
-  if (!osg1.empty() && !convert_signature(allocator, osg1, &out_sig, kind == 2)) return status::kInvalidParameter;
+  if (!isg1.empty() && !convert_signature(allocator, isg1, &in_sig)) [[unlikely]] return status::kInvalidParameter;
+  if (!osg1.empty() && !convert_signature(allocator, osg1, &out_sig, kind == 2)) [[unlikely]] return status::kInvalidParameter;
   struct Part {
     uint32_t fourcc;
     ConstByteView data;
@@ -4124,7 +4124,7 @@ NtStatus D3d9Program::compile_dxil(allocators::IAllocator& allocator, ConstByteV
   ByteBuffer container(allocator);
   uint64_t size = 32 + uint64_t{part_count} * 4;
   for (uint32_t i = 0; i < part_count; ++i) size += 8 + (parts[i].data.size() + 3) / 4 * 4;
-  if (size > 0xFFFFFF) return status::kNotSupported;
+  if (size > 0xFFFFFF) [[unlikely]] return status::kNotSupported;
   bool ok = container.put32(kFourDxbc) && container.put_zeros(16) && container.put32(1) && container.put32(static_cast<uint32_t>(size)) && container.put32(part_count);
   uint64_t at = 32 + uint64_t{part_count} * 4;
   for (uint32_t i = 0; i < part_count; ++i) {
@@ -4133,7 +4133,7 @@ NtStatus D3d9Program::compile_dxil(allocators::IAllocator& allocator, ConstByteV
   }
   for (uint32_t i = 0; i < part_count; ++i)
     ok = ok && container.put32(parts[i].fourcc) && container.put32(static_cast<uint32_t>(parts[i].data.size())) && container.append(parts[i].data) && container.put_zeros((4 - parts[i].data.size() % 4) % 4);
-  if (!ok) return status::kNoMemory;
+  if (!ok) [[unlikely]] return status::kNoMemory;
   return compile_dxbc(allocator, container.view(), out, constant_base);
 }
 

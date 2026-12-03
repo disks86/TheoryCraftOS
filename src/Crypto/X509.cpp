@@ -226,11 +226,11 @@ bool parse_extensions(ConstByteView content, Certificate* c) {
     if (!expect(&fields, kOid, &oid)) return false;
     bool critical = false;
     Tlv next;
-    if (!read_tlv(&fields, &next)) return false;
+    if (!read_tlv(&fields, &next)) [[unlikely]] return false;
     if (next.tag == kBoolean) {
       if (next.content.size() != 1) return false;
       critical = next.content[0] != 0;
-      if (!read_tlv(&fields, &next)) return false;
+      if (!read_tlv(&fields, &next)) [[unlikely]] return false;
     }
     if (next.tag != kOctetString || !fields.empty()) return false;
     value = next;
@@ -243,7 +243,7 @@ bool parse_extensions(ConstByteView content, Certificate* c) {
       Tlv f;
       bool have = false;
       if (!in.empty()) {
-        if (!read_tlv(&in, &f)) return false;
+        if (!read_tlv(&in, &f)) [[unlikely]] return false;
         have = true;
       }
       if (have && f.tag == kBoolean) {
@@ -251,7 +251,7 @@ bool parse_extensions(ConstByteView content, Certificate* c) {
         c->is_ca = f.content[0] != 0;
         have = false;
         if (!in.empty()) {
-          if (!read_tlv(&in, &f)) return false;
+          if (!read_tlv(&in, &f)) [[unlikely]] return false;
           have = true;
         }
       }
@@ -291,7 +291,7 @@ bool parse_extensions(ConstByteView content, Certificate* c) {
       ConstByteView in = s.content;
       while (!in.empty()) {
         Tlv f;
-        if (!read_tlv(&in, &f)) return false;
+        if (!read_tlv(&in, &f)) [[unlikely]] return false;
         if (f.tag == 0x80) c->authority_key_id = f.content;   // keyIdentifier [0]
       }
     } else if (oid_is(oid.content, kExtIssuerAlt) || oid_is(oid.content, kExtCrlDp) || oid_is(oid.content, kExtPolicies) || oid_is(oid.content, kExtFreshestCrl) ||
@@ -348,13 +348,13 @@ CertStatus parse_certificate(ConstByteView der, Certificate* out) {
   *out = Certificate();
   ConstByteView in = der;
   Tlv cert;
-  if (!expect(&in, kSequence, &cert) || !in.empty()) return CertStatus::Malformed;
+  if (!expect(&in, kSequence, &cert) || !in.empty()) [[unlikely]] return CertStatus::Malformed;
   out->der = cert.whole;
   ConstByteView body = cert.content;
   Tlv tbs, sig_alg, sig;
-  if (!expect(&body, kSequence, &tbs)) return CertStatus::Malformed;
-  if (!expect(&body, kSequence, &sig_alg)) return CertStatus::Malformed;
-  if (!expect(&body, kBitString, &sig) || !body.empty() || sig.content.size() < 1 || sig.content[0] != 0) return CertStatus::Malformed;
+  if (!expect(&body, kSequence, &tbs)) [[unlikely]] return CertStatus::Malformed;
+  if (!expect(&body, kSequence, &sig_alg)) [[unlikely]] return CertStatus::Malformed;
+  if (!expect(&body, kBitString, &sig) || !body.empty() || sig.content.size() < 1 || sig.content[0] != 0) [[unlikely]] return CertStatus::Malformed;
   out->tbs = tbs.whole;
   out->signature_algorithm = sig_alg.whole;
   out->signature = sig.content.subview(1);
@@ -362,47 +362,47 @@ CertStatus parse_certificate(ConstByteView der, Certificate* out) {
 
   ConstByteView t = tbs.content;
   Tlv field;
-  if (!read_tlv(&t, &field)) return CertStatus::Malformed;
+  if (!read_tlv(&t, &field)) [[unlikely]] return CertStatus::Malformed;
   uint32_t version = 1;
   if (field.tag == 0xa0) {   // [0] version
     ConstByteView v = field.content;
     Tlv vi;
-    if (!expect(&v, kInteger, &vi) || vi.content.size() != 1 || vi.content[0] > 2) return CertStatus::Malformed;
+    if (!expect(&v, kInteger, &vi) || vi.content.size() != 1 || vi.content[0] > 2) [[unlikely]] return CertStatus::Malformed;
     version = vi.content[0] + 1u;
-    if (!read_tlv(&t, &field)) return CertStatus::Malformed;
+    if (!read_tlv(&t, &field)) [[unlikely]] return CertStatus::Malformed;
   }
-  if (field.tag != kInteger || field.content.empty()) return CertStatus::Malformed;
+  if (field.tag != kInteger || field.content.empty()) [[unlikely]] return CertStatus::Malformed;
   out->serial = field.content;
   Tlv inner_alg;
-  if (!expect(&t, kSequence, &inner_alg) || !bytes_equal(inner_alg.whole, sig_alg.whole)) return CertStatus::Malformed;
+  if (!expect(&t, kSequence, &inner_alg) || !bytes_equal(inner_alg.whole, sig_alg.whole)) [[unlikely]] return CertStatus::Malformed;
   Tlv issuer, validity, subject, spki;
-  if (!expect(&t, kSequence, &issuer) || !expect(&t, kSequence, &validity) || !expect(&t, kSequence, &subject) || !expect(&t, kSequence, &spki)) return CertStatus::Malformed;
+  if (!expect(&t, kSequence, &issuer) || !expect(&t, kSequence, &validity) || !expect(&t, kSequence, &subject) || !expect(&t, kSequence, &spki)) [[unlikely]] return CertStatus::Malformed;
   out->issuer = issuer.whole;
   out->subject = subject.whole;
   ConstByteView vt = validity.content;
   Tlv nb, na;
-  if (!read_tlv(&vt, &nb) || !read_tlv(&vt, &na) || !vt.empty() || !parse_time(nb, &out->not_before) || !parse_time(na, &out->not_after)) return CertStatus::Malformed;
+  if (!read_tlv(&vt, &nb) || !read_tlv(&vt, &na) || !vt.empty() || !parse_time(nb, &out->not_before) || !parse_time(na, &out->not_after)) [[unlikely]] return CertStatus::Malformed;
 
   // SubjectPublicKeyInfo
   ConstByteView sp = spki.content;
   Tlv key_alg, key_bits;
-  if (!expect(&sp, kSequence, &key_alg) || !expect(&sp, kBitString, &key_bits) || !sp.empty() || key_bits.content.empty() || key_bits.content[0] != 0) return CertStatus::Malformed;
+  if (!expect(&sp, kSequence, &key_alg) || !expect(&sp, kBitString, &key_bits) || !sp.empty() || key_bits.content.empty() || key_bits.content[0] != 0) [[unlikely]] return CertStatus::Malformed;
   ConstByteView ka = key_alg.content;
   Tlv key_oid;
-  if (!expect(&ka, kOid, &key_oid)) return CertStatus::Malformed;
+  if (!expect(&ka, kOid, &key_oid)) [[unlikely]] return CertStatus::Malformed;
   const ConstByteView key = key_bits.content.subview(1);
   if (oid_is(key_oid.content, kOidRsaEncryption)) {
     ConstByteView k = key;
     Tlv seq, n, e;
-    if (!expect(&k, kSequence, &seq) || !k.empty()) return CertStatus::Malformed;
+    if (!expect(&k, kSequence, &seq) || !k.empty()) [[unlikely]] return CertStatus::Malformed;
     ConstByteView kb = seq.content;
-    if (!expect(&kb, kInteger, &n) || !expect(&kb, kInteger, &e) || !kb.empty() || n.content.empty() || e.content.empty()) return CertStatus::Malformed;
+    if (!expect(&kb, kInteger, &n) || !expect(&kb, kInteger, &e) || !kb.empty() || n.content.empty() || e.content.empty()) [[unlikely]] return CertStatus::Malformed;
     out->rsa_modulus = n.content;
     out->rsa_exponent = e.content;
     out->key_type = KeyType::Rsa;
   } else if (oid_is(key_oid.content, kOidEcPublicKey)) {
     Tlv curve;
-    if (!expect(&ka, kOid, &curve)) return CertStatus::Malformed;
+    if (!expect(&ka, kOid, &curve)) [[unlikely]] return CertStatus::Malformed;
     if (oid_is(curve.content, kOidP256) && key.size() == 65) out->key_type = KeyType::EcP256;
     else if (oid_is(curve.content, kOidP384) && key.size() == 97) out->key_type = KeyType::EcP384;
     out->ec_point = key;
@@ -411,11 +411,11 @@ CertStatus parse_certificate(ConstByteView der, Certificate* out) {
   // optional fields: issuerUniqueID [1], subjectUniqueID [2], extensions [3]
   while (!t.empty()) {
     Tlv f;
-    if (!read_tlv(&t, &f)) return CertStatus::Malformed;
+    if (!read_tlv(&t, &f)) [[unlikely]] return CertStatus::Malformed;
     if (f.tag == 0xa3) {
-      if (version != 3 || !t.empty()) return CertStatus::Malformed;
+      if (version != 3 || !t.empty()) [[unlikely]] return CertStatus::Malformed;
       if (!parse_extensions(f.content, out)) return CertStatus::UnknownCriticalExtension;
-    } else if (f.tag != 0x81 && f.tag != 0x82) {
+    } else if (f.tag != 0x81 && f.tag != 0x82) [[unlikely]] {
       return CertStatus::Malformed;
     }
   }
@@ -438,7 +438,7 @@ bool verify_digest_signature(const Certificate& signer, bool ecdsa, RsaPadding p
   if (ecdsa) {
     if (signer.key_type != KeyType::EcP256 && signer.key_type != KeyType::EcP384) return false;
     ConstByteView r, s;
-    if (!parse_ecdsa_signature(signature, &r, &s)) return false;
+    if (!parse_ecdsa_signature(signature, &r, &s)) [[unlikely]] return false;
     return ecdsa_verify(signer.key_type == KeyType::EcP256 ? EcCurve::P256 : EcCurve::P384, signer.ec_point, digest, hash_size(hash), r, s);
   }
   if (signer.key_type != KeyType::Rsa) return false;
@@ -446,12 +446,12 @@ bool verify_digest_signature(const Certificate& signer, bool ecdsa, RsaPadding p
 }
 
 CertStatus verify_signature(const Certificate& cert, const Certificate& issuer) {
-  if (cert.sig_alg == SignatureAlgorithm::Unknown || issuer.key_type == KeyType::Unsupported) return CertStatus::UnsupportedAlgorithm;
+  if (cert.sig_alg == SignatureAlgorithm::Unknown || issuer.key_type == KeyType::Unsupported) [[unlikely]] return CertStatus::UnsupportedAlgorithm;
   const HashKind hash = hash_of(cert.sig_alg);
   uint8_t digest[kMaxHashSize];
   crypto::hash(hash, cert.tbs, digest);
   const bool ecdsa = is_ecdsa(cert.sig_alg);
-  if (ecdsa != (issuer.key_type != KeyType::Rsa)) return CertStatus::BadSignature;
+  if (ecdsa != (issuer.key_type != KeyType::Rsa)) [[unlikely]] return CertStatus::BadSignature;
   return verify_digest_signature(issuer, ecdsa, is_pss(cert.sig_alg) ? RsaPadding::Pss : RsaPadding::Pkcs1V15, hash, digest, cert.signature) ? CertStatus::Ok : CertStatus::BadSignature;
 }
 
@@ -492,7 +492,7 @@ bool certificate_matches_host(const Certificate& cert, const char* name) {
   ConstByteView in = cert.san;
   while (!in.empty()) {
     Tlv g;
-    if (!read_tlv(&in, &g)) return false;
+    if (!read_tlv(&in, &g)) [[unlikely]] return false;
     if (g.tag == 0x82 && dns_match(g.content, name)) return true;   // dNSName
   }
   return false;
@@ -502,7 +502,7 @@ bool certificate_matches_ipv4(const Certificate& cert, uint32_t address) {
   ConstByteView in = cert.san;
   while (!in.empty()) {
     Tlv g;
-    if (!read_tlv(&in, &g)) return false;
+    if (!read_tlv(&in, &g)) [[unlikely]] return false;
     if (g.tag == 0x87 && g.content.size() == 4) {   // iPAddress
       const uint32_t v = static_cast<uint32_t>(g.content[0]) << 24 | static_cast<uint32_t>(g.content[1]) << 16 | static_cast<uint32_t>(g.content[2]) << 8 | g.content[3];
       if (v == address) return true;
@@ -515,7 +515,7 @@ bool certificate_matches_ipv6(const Certificate& cert, const uint8_t (&address)[
   ConstByteView in = cert.san;
   while (!in.empty()) {
     Tlv g;
-    if (!read_tlv(&in, &g)) return false;
+    if (!read_tlv(&in, &g)) [[unlikely]] return false;
     if (g.tag == 0x87 && g.content.size() == 16 && g.content.equals(ConstByteView(address))) return true;   // iPAddress, the 16-byte form (RFC 5280 4.2.1.6)
   }
   return false;
@@ -533,7 +533,7 @@ bool TrustStore::grow() {
   if (count_ < capacity_) return true;
   const uint32_t capacity = capacity_ ? capacity_ * 2 : 16;
   Entry* bigger = static_cast<Entry*>(allocator_.allocate(sizeof(Entry) * capacity));
-  if (!bigger) return false;
+  if (!bigger) [[unlikely]] return false;
   for (uint32_t i = 0; i < count_; ++i) bigger[i] = entries_[i];   // Entry is trivially copyable
   allocator_.deallocate(entries_);
   entries_ = bigger;
@@ -553,7 +553,7 @@ bool TrustStore::add(ConstByteView der) {
   Certificate c;
   if (parse_certificate(der, &c) == CertStatus::Malformed || !grow()) return false;
   uint8_t* copy = static_cast<uint8_t*>(allocator_.allocate(der.size()));
-  if (!copy) return false;
+  if (!copy) [[unlikely]] return false;
   for (uint64_t i = 0; i < der.size(); ++i) copy[i] = der[i];
   entries_[count_] = Entry{ConstByteView(copy, der.size()), true};
   ++count_;
@@ -580,7 +580,7 @@ int64_t base64_decode(const char* text, uint64_t length, uint8_t* out, uint64_t 
     have += 6;
     if (have >= 8) {
       have -= 8;
-      if (n >= capacity) return -1;
+      if (n >= capacity) [[unlikely]] return -1;
       out[n++] = static_cast<uint8_t>(bits >> have);
       bits &= (1u << have) - 1;
     }
@@ -660,7 +660,7 @@ CertStatus check_issuer(const Certificate& issuer, uint32_t below) {
 CertStatus verify_chain(const ConstByteView* certs, uint32_t count, const TrustStore& trust, const VerifyOptions& options, Certificate* leaf_out) {
   constexpr uint32_t kMaxChain = 12;
   if (count == 0) return CertStatus::NoCertificates;
-  if (count > kMaxChain) return CertStatus::ChainTooLong;
+  if (count > kMaxChain) [[unlikely]] return CertStatus::ChainTooLong;
   Certificate parsed[kMaxChain];
   for (uint32_t i = 0; i < count; ++i) {
     const CertStatus s = parse_certificate(certs[i], &parsed[i]);
@@ -671,14 +671,14 @@ CertStatus verify_chain(const ConstByteView* certs, uint32_t count, const TrustS
 
   // the leaf: usage, host name
   if (options.require_server_auth) {
-    if (leaf.has_ext_key_usage && !leaf.server_auth) return CertStatus::BadLeafUsage;
+    if (leaf.has_ext_key_usage && !leaf.server_auth) [[unlikely]] return CertStatus::BadLeafUsage;
   }
   if (options.hostname) {
-    if (!certificate_matches_host(leaf, options.hostname)) return CertStatus::HostnameMismatch;
+    if (!certificate_matches_host(leaf, options.hostname)) [[unlikely]] return CertStatus::HostnameMismatch;
   } else if (options.ipv4 != 0) {
-    if (!certificate_matches_ipv4(leaf, options.ipv4)) return CertStatus::HostnameMismatch;
+    if (!certificate_matches_ipv4(leaf, options.ipv4)) [[unlikely]] return CertStatus::HostnameMismatch;
   } else if (options.has_ipv6) {
-    if (!certificate_matches_ipv6(leaf, options.ipv6)) return CertStatus::HostnameMismatch;
+    if (!certificate_matches_ipv6(leaf, options.ipv6)) [[unlikely]] return CertStatus::HostnameMismatch;
   }
 
   // walk up: at each step the current certificate is either a trust anchor itself, or is signed by an anchor, or by a supplied intermediate
@@ -688,13 +688,13 @@ CertStatus verify_chain(const ConstByteView* certs, uint32_t count, const TrustS
   CertStatus failure = CertStatus::UntrustedRoot;
   for (uint32_t depth = 0; depth <= options.max_depth; ++depth) {
     CertStatus s = check_time(*current, options.now);
-    if (s != CertStatus::Ok) return s;
+    if (s != CertStatus::Ok) [[unlikely]] return s;
     s = check_key_strength(*current, options);
-    if (s != CertStatus::Ok) return s;
+    if (s != CertStatus::Ok) [[unlikely]] return s;
     // is the current certificate a trust anchor as it stands (identical DER)?
     for (uint32_t i = 0; i < trust.count(); ++i)
       if (bytes_equal(trust.at(i), current->der)) return CertStatus::Ok;
-    if (is_sha1(current->sig_alg) && !options.allow_sha1) return CertStatus::UnsupportedAlgorithm;
+    if (is_sha1(current->sig_alg) && !options.allow_sha1) [[unlikely]] return CertStatus::UnsupportedAlgorithm;
     // signed by an anchor?
     for (uint32_t i = 0; i < trust.count(); ++i) {
       Certificate anchor;
@@ -703,7 +703,7 @@ CertStatus verify_chain(const ConstByteView* certs, uint32_t count, const TrustS
       if (s != CertStatus::Ok) { failure = s; continue; }
       if (verify_signature(*current, anchor) != CertStatus::Ok) { failure = CertStatus::BadSignature; continue; }
       s = check_time(anchor, options.now);
-      if (s != CertStatus::Ok) return s;
+      if (s != CertStatus::Ok) [[unlikely]] return s;
       return CertStatus::Ok;
     }
     // or by one of the supplied intermediates

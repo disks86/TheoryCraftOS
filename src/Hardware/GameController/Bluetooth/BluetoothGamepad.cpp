@@ -72,7 +72,7 @@ class BluetoothGamepad final : public IGameController {
 
   // The HID decoder for Xbox and generic pads.
   bool set_report(const hid::InputReport& report) {
-    if (!hid_.init(report)) return false;
+    if (!hid_.init(report)) [[unlikely]] return false;
     hid_report_id_ = report.id;
     if (kind_ == Kind::Xbox) hid_.set_button_map(ArrayView<const uint32_t>(xbox::kBluetoothButtonMap));
     info_.capabilities |= hid_.capabilities();
@@ -165,7 +165,7 @@ class BluetoothGamepad final : public IGameController {
           if (data.empty() || data[0] != hid_report_id_) return false;
           data = data.dropped(1);
         }
-        if (!hid_.decode(data, &state_)) return false;
+        if (!hid_.decode(data, &state_)) [[unlikely]] return false;
         if (kind_ == Kind::Xbox) state_.battery_kind = gamepad::BatteryKind::Unknown;   // (the level is in the Battery service, not read here)
         return true;
       }
@@ -202,9 +202,9 @@ UniquePointer<IGameController> make_bluetooth_gamepad(allocators::IAllocator& al
   const Kind kind = kind_of(identity, has_report);
   if (kind == Kind::None) return UniquePointer<IGameController>();
   UniquePointer<BluetoothGamepad> pad = UniquePointer<BluetoothGamepad>::make(allocator, util::move(channel), kind, identity);
-  if (!pad) return UniquePointer<IGameController>();
+  if (!pad) [[unlikely]] return UniquePointer<IGameController>();
   if ((kind == Kind::Xbox || kind == Kind::Hid) && !pad->set_report(*report)) return UniquePointer<IGameController>();
-  if (!pad->initialize()) return UniquePointer<IGameController>();
+  if (!pad->initialize()) [[unlikely]] return UniquePointer<IGameController>();
   return UniquePointer<IGameController>(util::move(pad));
 }
 

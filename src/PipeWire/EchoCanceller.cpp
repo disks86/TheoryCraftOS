@@ -39,9 +39,9 @@ float finite_or_zero(float v) {
 template <class T>
 bool sized(List<T>& list, uint64_t count) {
   list.clear();
-  if (!list.reserve(count)) return false;
+  if (!list.reserve(count)) [[unlikely]] return false;
   for (uint64_t i = 0; i < count; ++i)
-    if (!list.push_back(T{})) return false;
+    if (!list.push_back(T{})) [[unlikely]] return false;
   return true;
 }
 

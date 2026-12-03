@@ -283,11 +283,11 @@ bool E1000eNetworkInterface::initialize() {
   MacAddress before{};
   const bool had_mac = read_mac(regs(), &before);
   wake_phy();
-  if (!reset()) return false;
+  if (!reset()) [[unlikely]] return false;
 
   // The station address: reloaded from the NVM by the reset; if it was not, the one the firmware had programmed.
   if (!read_mac(regs(), &mac_)) {
-    if (!had_mac) return false;
+    if (!had_mac) [[unlikely]] return false;
     mac_ = before;
     write_mac(regs(), mac_);
   }
@@ -309,7 +309,7 @@ bool E1000eNetworkInterface::initialize() {
   if (extended_rx_) regs().set_bits32(kRfctl, kRfctlExtended);
   regs().write32(kMrqc, 0);
   for (uint32_t q = 0; q < queues_; ++q)
-    if (!start_receive_queue(q)) return false;
+    if (!start_receive_queue(q)) [[unlikely]] return false;
   rx_turn_ = 0;
   tx_ring_ = allocate_dma_view<TransmitDescriptor>(allocator_, kTransmitDescriptors, 4096);
   tx_buffers_ = allocate_dma_view<uint8_t>(allocator_, uint64_t{kTransmitDescriptors} * kBufferSize, 4096);
@@ -399,7 +399,7 @@ bool E1000eNetworkInterface::enable_interrupts(NetworkWake wake, void* context) 
   if (!started_ || !wake) return false;
   if (interrupts_enabled()) return true;
   if (enable_msix(wake, context)) return true;
-  if (!interrupts_.enable(*device_, wake, context)) return false;
+  if (!interrupts_.enable(*device_, wake, context)) [[unlikely]] return false;
   write_throttle();
   return true;
 }
@@ -496,7 +496,7 @@ bool E1000eNetworkInterface::send(ConstByteView frame, TransmitChecksum checksum
     const ByteView buffer = tx_buffer(slot).first(piece);
     buffer.copy_from(frame.subview(offset, piece));
     if (n == 0) {
-      if (segment && !prepare_tso_headers(buffer, layout)) return false;  // (cannot fail: the layout was checked)
+      if (segment && !prepare_tso_headers(buffer, layout)) [[unlikely]] return false;  // (cannot fail: the layout was checked)
       if (!hardware && checksum.requested() && !finish_transmit_checksum(buffer.first(frame.size()), checksum)) {
         ++stats_.send_failures;
         return false;

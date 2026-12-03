@@ -171,7 +171,7 @@ bool AArch64Cpu::store_vec(GuestMemory& m, uint64_t address, uint32_t size, cons
 
 UniquePointer<IGuestCpu> AArch64Cpu::clone_for_thread(allocators::IAllocator& allocator, uint64_t stack_pointer, bool set_tls, uint64_t tls) const {
   UniquePointer<AArch64Cpu> copy = UniquePointer<AArch64Cpu>::make(allocator, *this);
-  if (!copy) return UniquePointer<IGuestCpu>();
+  if (!copy) [[unlikely]] return UniquePointer<IGuestCpu>();
   copy->s_.x[0] = 0;
   if (stack_pointer) copy->s_.sp = stack_pointer;
   if (set_tls) copy->s_.tpidr_el0 = tls;
@@ -276,9 +276,9 @@ AArch64Cpu::Step AArch64Cpu::data_immediate(uint32_t insn) {
       return Step::Ok;
     }
     case 3: {      // SMAX, UMAX, SMIN, UMIN with an 8-bit immediate (FEAT_CSSC)
-      if (bits_of(insn, 30, 29) != 0 || !((insn >> 22) & 1)) return undefined();
+      if (bits_of(insn, 30, 29) != 0 || !((insn >> 22) & 1)) [[unlikely]] return undefined();
       const uint32_t opc = bits_of(insn, 21, 18);
-      if (opc > 3) return undefined();
+      if (opc > 3) [[unlikely]] return undefined();
       const bool is_signed = !(opc & 1), is_max = !(opc & 2);
       const uint32_t imm8 = bits_of(insn, 17, 10);
       const uint32_t size = sf ? 64 : 32;
@@ -291,8 +291,8 @@ AArch64Cpu::Step AArch64Cpu::data_immediate(uint32_t insn) {
     case 4: {      // logical immediate
       const uint32_t opc = bits_of(insn, 30, 29);
       uint64_t wmask, tmask;
-      if (!sf && ((insn >> 22) & 1)) return undefined();
-      if (!decode_bitmasks((insn >> 22) & 1, bits_of(insn, 15, 10), bits_of(insn, 21, 16), true, sf ? 64 : 32, &wmask, &tmask)) return undefined();
+      if (!sf && ((insn >> 22) & 1)) [[unlikely]] return undefined();
+      if (!decode_bitmasks((insn >> 22) & 1, bits_of(insn, 15, 10), bits_of(insn, 21, 16), true, sf ? 64 : 32, &wmask, &tmask)) [[unlikely]] return undefined();
       const uint64_t a = reg(rn, sf);
       uint64_t r = opc == 1 ? a | wmask : opc == 2 ? a ^ wmask : a & wmask;
       if (opc == 3) {
@@ -305,7 +305,7 @@ AArch64Cpu::Step AArch64Cpu::data_immediate(uint32_t insn) {
     }
     case 5: {      // move wide
       const uint32_t opc = bits_of(insn, 30, 29), hw = bits_of(insn, 22, 21);
-      if (!sf && hw > 1) return undefined();
+      if (!sf && hw > 1) [[unlikely]] return undefined();
       const uint64_t imm = uint64_t{bits_of(insn, 20, 5)} << (16 * hw);
       if (opc == 0) set_reg(rd, ~imm, sf);
       else if (opc == 2) set_reg(rd, imm, sf);
@@ -316,10 +316,10 @@ AArch64Cpu::Step AArch64Cpu::data_immediate(uint32_t insn) {
     case 6: {      // bitfield
       const uint32_t opc = bits_of(insn, 30, 29), immr = bits_of(insn, 21, 16), imms = bits_of(insn, 15, 10);
       const bool n = (insn >> 22) & 1;
-      if (opc == 3 || n != sf) return undefined();
+      if (opc == 3 || n != sf) [[unlikely]] return undefined();
       uint64_t wmask, tmask;
       const uint32_t size = sf ? 64 : 32;
-      if (!decode_bitmasks(n, imms, immr, false, size, &wmask, &tmask)) return undefined();
+      if (!decode_bitmasks(n, imms, immr, false, size, &wmask, &tmask)) [[unlikely]] return undefined();
       const uint64_t src = reg(rn, sf);
       uint64_t dst = opc == 1 ? reg(rd, sf) : 0;
       uint64_t bot = (dst & ~wmask) | (rotate_right(src, immr, size) & wmask);
@@ -339,7 +339,7 @@ AArch64Cpu::Step AArch64Cpu::data_immediate(uint32_t insn) {
     }
     case 7: {      // extract
       const uint32_t imms = bits_of(insn, 15, 10), rm = bits_of(insn, 20, 16);
-      if (bits_of(insn, 30, 29) != 0 || ((insn >> 22) & 1) != (insn >> 31) || (!sf && imms >= 32)) return undefined();
+      if (bits_of(insn, 30, 29) != 0 || ((insn >> 22) & 1) != (insn >> 31) || (!sf && imms >= 32)) [[unlikely]] return undefined();
       const uint32_t size = sf ? 64 : 32;
       const uint64_t hi = reg(rn, sf), lo = reg(rm, sf);
       uint64_t r = imms == 0 ? lo : ((lo >> imms) | (hi << (size - imms))) & ones(size);
@@ -361,7 +361,7 @@ AArch64Cpu::Step AArch64Cpu::data_register(uint32_t insn) {
   if (bits_of(insn, 28, 24) == 0x0A) {      // logical, shifted register
     const uint32_t opc = bits_of(insn, 30, 29), shift = bits_of(insn, 23, 22), amount = bits_of(insn, 15, 10);
     const bool invert = (insn >> 21) & 1;
-    if (!sf && amount >= 32) return undefined();
+    if (!sf && amount >= 32) [[unlikely]] return undefined();
     uint64_t b = shift_value(reg(rm, sf), shift, amount, sf);
     if (invert) b = ~b & ones(size);
     const uint64_t a = reg(rn, sf);
@@ -375,14 +375,14 @@ AArch64Cpu::Step AArch64Cpu::data_register(uint32_t insn) {
     uint64_t b;
     uint64_t a;
     if ((insn >> 21) & 1) {      // extended
-      if (bits_of(insn, 23, 22) != 0) return undefined();
+      if (bits_of(insn, 23, 22) != 0) [[unlikely]] return undefined();
       const uint32_t amount = bits_of(insn, 12, 10);
-      if (amount > 4) return undefined();
+      if (amount > 4) [[unlikely]] return undefined();
       b = extend_value(reg(rm, true), bits_of(insn, 15, 13), amount);
       a = reg_sp(rn, sf);
     } else {
       const uint32_t shift = bits_of(insn, 23, 22), amount = bits_of(insn, 15, 10);
-      if (shift == 3 || (!sf && amount >= 32)) return undefined();
+      if (shift == 3 || (!sf && amount >= 32)) [[unlikely]] return undefined();
       b = shift_value(reg(rm, sf), shift, amount, sf);
       a = reg(rn, sf);
     }
@@ -393,7 +393,7 @@ AArch64Cpu::Step AArch64Cpu::data_register(uint32_t insn) {
   }
   switch (bits_of(insn, 28, 21)) {
     case 0xD0: {      // add/subtract with carry
-      if (bits_of(insn, 15, 10) != 0) return undefined();
+      if (bits_of(insn, 15, 10) != 0) [[unlikely]] return undefined();
       const bool sub = (insn >> 30) & 1, set = (insn >> 29) & 1;
       const uint64_t carry = (s_.nzcv & kC) ? 1 : 0;
       const uint64_t b = sub ? ~reg(rm, sf) : reg(rm, sf);
@@ -401,7 +401,7 @@ AArch64Cpu::Step AArch64Cpu::data_register(uint32_t insn) {
       return Step::Ok;
     }
     case 0xD2: {      // conditional compare
-      if (((insn >> 29) & 1) == 0 || (insn & 0x10) || (insn & 0x400)) return undefined();
+      if (((insn >> 29) & 1) == 0 || (insn & 0x10) || (insn & 0x400)) [[unlikely]] return undefined();
       const bool negative_op = !((insn >> 30) & 1);      // (op = 1 is CCMP, which subtracts; 0 is CCMN, which adds)
       const uint32_t cond = bits_of(insn, 15, 12), nzcv = insn & 15;
       if (condition(cond)) {
@@ -415,7 +415,7 @@ AArch64Cpu::Step AArch64Cpu::data_register(uint32_t insn) {
       return Step::Ok;
     }
     case 0xD4: {      // conditional select
-      if (((insn >> 29) & 1) || (insn & 0x800)) return undefined();
+      if (((insn >> 29) & 1) || (insn & 0x800)) [[unlikely]] return undefined();
       const bool op = (insn >> 30) & 1, o2 = (insn >> 10) & 1;
       uint64_t v;
       if (condition(bits_of(insn, 15, 12))) {
@@ -430,10 +430,10 @@ AArch64Cpu::Step AArch64Cpu::data_register(uint32_t insn) {
       return Step::Ok;
     }
     case 0xD6: {      // data processing, 1 or 2 sources
-      if ((insn >> 29) & 1) return undefined();
+      if ((insn >> 29) & 1) [[unlikely]] return undefined();
       const uint32_t opcode = bits_of(insn, 15, 10);
       if ((insn >> 30) & 1) {      // 1 source
-        if (rm != 0) return undefined();
+        if (rm != 0) [[unlikely]] return undefined();
         const uint64_t v = reg(rn, sf);
         uint64_t r = 0;
         switch (opcode) {
@@ -448,7 +448,7 @@ AArch64Cpu::Step AArch64Cpu::data_register(uint32_t insn) {
               for (uint32_t b = 0; b < 4; ++b) r |= ((v >> (i + 8 * b)) & 0xFF) << (i + 8 * (3 - b));
             break;
           case 3:      // REV (64-bit)
-            if (!sf) return undefined();
+            if (!sf) [[unlikely]] return undefined();
             for (uint32_t b = 0; b < 8; ++b) r |= ((v >> (8 * b)) & 0xFF) << (8 * (7 - b));
             break;
           case 4: r = count_leading_zeros(v, size); break;
@@ -494,7 +494,7 @@ AArch64Cpu::Step AArch64Cpu::data_register(uint32_t insn) {
         }
         case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: {      // CRC32B/H/W/X and CRC32CB/H/W/X
           const uint32_t width = 8u << (opcode & 3);
-          if ((width == 64) != sf) return undefined();
+          if ((width == 64) != sf) [[unlikely]] return undefined();
           const uint32_t polynomial = (opcode & 4) ? 0x82F63B78u : 0xEDB88320u;
           uint32_t crc = static_cast<uint32_t>(a);
           uint64_t data = b & ones(width);
@@ -528,14 +528,14 @@ AArch64Cpu::Step AArch64Cpu::data_register(uint32_t insn) {
   if (bits_of(insn, 28, 24) == 0x1B) {      // data processing, 3 sources
     const uint32_t op31 = bits_of(insn, 23, 21), ra = bits_of(insn, 14, 10);
     const bool o0 = (insn >> 15) & 1;
-    if (bits_of(insn, 30, 29) != 0) return undefined();
+    if (bits_of(insn, 30, 29) != 0) [[unlikely]] return undefined();
     const uint64_t a = reg(ra, sf);
     if (op31 == 0) {      // MADD, MSUB
       const uint64_t p = reg(rn, sf) * reg(rm, sf);
       set_reg(rd, o0 ? a - p : a + p, sf);
       return Step::Ok;
     }
-    if (!sf) return undefined();
+    if (!sf) [[unlikely]] return undefined();
     switch (op31) {
       case 1: {      // SMADDL, SMSUBL
         const int64_t p = sext(reg(rn, true), 32) * sext(reg(rm, true), 32);
@@ -548,7 +548,7 @@ AArch64Cpu::Step AArch64Cpu::data_register(uint32_t insn) {
         return Step::Ok;
       }
       case 2: case 6: {      // SMULH, UMULH
-        if (o0) return undefined();      // (Ra is should-be-one; hardware and qemu ignore it)
+        if (o0) [[unlikely]] return undefined();      // (Ra is should-be-one; hardware and qemu ignore it)
         uint64_t hi, lo;
         const uint64_t x = reg(rn, true), y = reg(rm, true);
         multiply_unsigned(x, y, &hi, &lo);
@@ -576,12 +576,12 @@ AArch64Cpu::Step AArch64Cpu::system_instruction(uint32_t insn) {
   }
   if ((insn & 0xFFFFF0FFu) == 0xD503407Fu) {      // SMSTART / SMSTOP (SM, ZA or both): CRm bit 0 is the new value, bits 2:1 select what changes
     const uint32_t crm = bits_of(insn, 11, 8), what = crm >> 1;
-    if (what == 0) return undefined();
+    if (what == 0) [[unlikely]] return undefined();
     set_streaming_state((crm & 1) != 0, (crm & 1) != 0, (what & 1) != 0, (what & 2) != 0);
     return Step::Ok;
   }
   const bool read = (insn & 0xFFF00000u) == 0xD5300000u, write = (insn & 0xFFF00000u) == 0xD5100000u;
-  if (!read && !write) {
+  if (!read && !write) [[unlikely]] {
     if ((insn & 0xFFF8F01Fu) == 0xD500401Fu) {      // MSR immediate (DAIFSet etc.): only SPSel/DAIF forms exist; ignore
       return Step::Ok;
     }
@@ -665,7 +665,7 @@ AArch64Cpu::Step AArch64Cpu::branch_system(GuestMemory& m, uint32_t insn) {
   }
   if ((insn & 0xFE1FFC1Fu) == 0xD61F0000u || (insn & 0xFFFFFC1Fu) == 0xD65F0000u || (insn & 0xFFFFFBFFu) == 0xD65F0BFFu) {      // BR, BLR, RET (and RETAA/RETAB)
     const uint32_t opc = bits_of(insn, 24, 21);
-    if (opc > 2) return undefined();
+    if (opc > 2) [[unlikely]] return undefined();
     if ((insn & 0xFFFFFBFFu) == 0xD65F0BFFu) {
       s_.pc = s_.x[30];
       return Step::Ok;
@@ -679,8 +679,8 @@ AArch64Cpu::Step AArch64Cpu::branch_system(GuestMemory& m, uint32_t insn) {
     s_.pc += 4;
     return Step::Syscall;
   }
-  if ((insn & 0xFFE0001Fu) == 0xD4200000u) return fail(3);      // BRK
-  if ((insn & 0xFFE0001Fu) == 0xD4400000u) return fail(13);      // HLT
+  if ((insn & 0xFFE0001Fu) == 0xD4200000u) [[unlikely]] return fail(3);      // BRK
+  if ((insn & 0xFFE0001Fu) == 0xD4400000u) [[unlikely]] return fail(13);      // HLT
   if ((insn & 0xFFC00000u) == 0xD5000000u) {
     const Step r = system_instruction(insn);
     if (r == Step::Ok) s_.pc += 4;
@@ -700,13 +700,13 @@ AArch64Cpu::Step AArch64Cpu::load_store_exclusive(GuestMemory& m, uint32_t insn)
     const uint32_t rt2 = bits_of(insn, 14, 10);
     if (!(insn >> 31)) {      // CASP, CASPA, CASPAL, CASPL: Xs:Xs+1 compared with memory, Xt:Xt+1 stored, the old value to Xs:Xs+1
       const bool wide_pair = (insn >> 30) & 1;
-      if ((rs & 1) || (rt & 1) || rt2 != 31) return undefined();
+      if ((rs & 1) || (rt & 1) || rt2 != 31) [[unlikely]] return undefined();
       const uint32_t half = wide_pair ? 8 : 4;
       uint64_t old_low, old_high;
-      if (!load(m, address, half, &old_low) || !load(m, address + half, half, &old_high)) return Step::Fault;
+      if (!load(m, address, half, &old_low) || !load(m, address + half, half, &old_high)) [[unlikely]] return Step::Fault;
       const uint64_t mask = ones(half * 8);
       if (old_low == (reg(rs, true) & mask) && old_high == (reg(rs + 1, true) & mask)) {
-        if (!store(m, address, half, reg(rt, true)) || !store(m, address + half, half, reg(rt + 1, true))) return Step::Fault;
+        if (!store(m, address, half, reg(rt, true)) || !store(m, address + half, half, reg(rt + 1, true))) [[unlikely]] return Step::Fault;
       }
       set_reg(rs, old_low, wide_pair);
       set_reg(rs + 1, old_high, wide_pair);
@@ -715,14 +715,14 @@ AArch64Cpu::Step AArch64Cpu::load_store_exclusive(GuestMemory& m, uint32_t insn)
     const uint32_t half = (insn >> 30) & 1 ? 8 : 4;
     if (load_bit) {      // LDXP, LDAXP
       uint64_t first, second;
-      if (!load(m, address, half, &first) || !load(m, address + half, half, &second)) return Step::Fault;
+      if (!load(m, address, half, &first) || !load(m, address + half, half, &second)) [[unlikely]] return Step::Fault;
       set_reg(rt, first, half == 8);
       set_reg(rt2, second, half == 8);
       exclusive_valid_ = true;
       exclusive_address_ = address;
     } else {      // STXP, STLXP
       if (exclusive_valid_ && exclusive_address_ == address) {
-        if (!store(m, address, half, reg(rt, true)) || !store(m, address + half, half, reg(rt2, true))) return Step::Fault;
+        if (!store(m, address, half, reg(rt, true)) || !store(m, address + half, half, reg(rt2, true))) [[unlikely]] return Step::Fault;
         set_reg(rs, 0, false);
       } else {
         set_reg(rs, 1, false);
@@ -733,32 +733,32 @@ AArch64Cpu::Step AArch64Cpu::load_store_exclusive(GuestMemory& m, uint32_t insn)
     return Step::Ok;
   }
   if (o2 && o1) {      // CAS, CASA, CASAL, CASL
-    if (bits_of(insn, 14, 10) != 31) return undefined();
+    if (bits_of(insn, 14, 10) != 31) [[unlikely]] return undefined();
     uint64_t old;
-    if (!load(m, address, size, &old)) return Step::Fault;
+    if (!load(m, address, size, &old)) [[unlikely]] return Step::Fault;
     const uint64_t mask = ones(size * 8);
-    if (old == (reg(rs, true) & mask) && !store(m, address, size, reg(rt, true) & mask)) return Step::Fault;
+    if (old == (reg(rs, true) & mask) && !store(m, address, size, reg(rt, true) & mask)) [[unlikely]] return Step::Fault;
     set_reg(rs, old, size == 8);
     return Step::Ok;
   }
   uint64_t v;
   if (o2) {      // LDAR, STLR (and the LORegion forms)
     if (load_bit) {
-      if (!load(m, address, size, &v)) return Step::Fault;
+      if (!load(m, address, size, &v)) [[unlikely]] return Step::Fault;
       set_reg(rt, v, true);
-    } else if (!store(m, address, size, reg(rt, true))) {
+    } else if (!store(m, address, size, reg(rt, true))) [[unlikely]] {
       return Step::Fault;
     }
     return Step::Ok;
   }
   if (load_bit) {      // LDXR, LDAXR
-    if (!load(m, address, size, &v)) return Step::Fault;
+    if (!load(m, address, size, &v)) [[unlikely]] return Step::Fault;
     set_reg(rt, v, true);
     exclusive_valid_ = true;
     exclusive_address_ = address;
   } else {      // STXR, STLXR: succeeds if this thread still holds the reservation
     if (exclusive_valid_ && exclusive_address_ == address) {
-      if (!store(m, address, size, reg(rt, true))) return Step::Fault;
+      if (!store(m, address, size, reg(rt, true))) [[unlikely]] return Step::Fault;
       set_reg(rs, 0, false);
     } else {
       set_reg(rs, 1, false);
@@ -775,7 +775,7 @@ AArch64Cpu::Step AArch64Cpu::atomic_memory(GuestMemory& m, uint32_t insn) {
   const uint64_t address = reg_sp(rn, true);
   const uint64_t mask = ones(size * 8);
   uint64_t old;
-  if (!load(m, address, size, &old)) return Step::Fault;
+  if (!load(m, address, size, &old)) [[unlikely]] return Step::Fault;
   if (o3 && opc == 4 && rs == 31) {      // LDAPR
     set_reg(rt, old, true);
     return Step::Ok;
@@ -783,7 +783,7 @@ AArch64Cpu::Step AArch64Cpu::atomic_memory(GuestMemory& m, uint32_t insn) {
   const uint64_t operand = reg(rs, true) & mask;
   uint64_t result;
   if (o3) {
-    if (opc != 0) return undefined();
+    if (opc != 0) [[unlikely]] return undefined();
     result = operand;      // SWP
   } else {
     switch (opc) {
@@ -797,7 +797,7 @@ AArch64Cpu::Step AArch64Cpu::atomic_memory(GuestMemory& m, uint32_t insn) {
       default: result = old < operand ? old : operand; break;
     }
   }
-  if (!store(m, address, size, result & mask)) return Step::Fault;
+  if (!store(m, address, size, result & mask)) [[unlikely]] return Step::Fault;
   set_reg(rt, old, size == 8);
   return Step::Ok;
 }
@@ -808,27 +808,27 @@ AArch64Cpu::Step AArch64Cpu::load_store_pair(GuestMemory& m, uint32_t insn) {
   const uint32_t mode = bits_of(insn, 24, 23);      // 0 no-allocate, 1 post, 2 offset, 3 pre
   uint32_t size;
   if (vector) {
-    if (opc == 3) return undefined();
+    if (opc == 3) [[unlikely]] return undefined();
     size = 4u << opc;
   } else {
-    if (opc == 3) return undefined();
+    if (opc == 3) [[unlikely]] return undefined();
     size = opc == 2 ? 8 : 4;
   }
   const int64_t offset = sext(bits_of(insn, 21, 15), 7) * static_cast<int64_t>(size);
   uint64_t address = reg_sp(rn, true);
   const uint64_t access = mode == 1 ? address : address + static_cast<uint64_t>(offset);
-  if (load_bit && rt == rt2 && !vector) return undefined();
+  if (load_bit && rt == rt2 && !vector) [[unlikely]] return undefined();
   if (load_bit) {
     if (vector) {
       Vec a, b;
-      if (!load_vec(m, access, size, &a) || !load_vec(m, access + size, size, &b)) return Step::Fault;
+      if (!load_vec(m, access, size, &a) || !load_vec(m, access + size, size, &b)) [[unlikely]] return Step::Fault;
       s_.v[rt] = a;
       s_.v[rt2] = b;
       if (size < 16) { s_.v[rt].hi = 0; s_.v[rt2].hi = 0; }
       if (size < 8) { s_.v[rt].lo &= 0xFFFFFFFFu; s_.v[rt2].lo &= 0xFFFFFFFFu; }
     } else {
       uint64_t a, b;
-      if (!load(m, access, size, &a) || !load(m, access + size, size, &b)) return Step::Fault;
+      if (!load(m, access, size, &a) || !load(m, access + size, size, &b)) [[unlikely]] return Step::Fault;
       if (opc == 1) {      // LDPSW
         a = static_cast<uint64_t>(sext(a, 32));
         b = static_cast<uint64_t>(sext(b, 32));
@@ -840,8 +840,8 @@ AArch64Cpu::Step AArch64Cpu::load_store_pair(GuestMemory& m, uint32_t insn) {
       }
     }
   } else if (vector) {
-    if (!store_vec(m, access, size, s_.v[rt]) || !store_vec(m, access + size, size, s_.v[rt2])) return Step::Fault;
-  } else if (!store(m, access, size, reg(rt, true)) || !store(m, access + size, size, reg(rt2, true))) {
+    if (!store_vec(m, access, size, s_.v[rt]) || !store_vec(m, access + size, size, s_.v[rt2])) [[unlikely]] return Step::Fault;
+  } else if (!store(m, access, size, reg(rt, true)) || !store(m, access + size, size, reg(rt2, true))) [[unlikely]] {
     return Step::Fault;
   }
   if (mode == 1 || mode == 3) set_reg_sp(rn, mode == 1 ? address + static_cast<uint64_t>(offset) : access, true);
@@ -866,37 +866,37 @@ AArch64Cpu::Step AArch64Cpu::load_store_register(GuestMemory& m, uint32_t insn) 
     else if (mode == 3) { address = base + static_cast<uint64_t>(imm); writeback = address; do_writeback = true; }
     else address = base + static_cast<uint64_t>(imm);      // LDUR / STUR / LDTR / STTR
   } else {      // register offset
-    if (bits_of(insn, 11, 10) != 2) return undefined();
+    if (bits_of(insn, 11, 10) != 2) [[unlikely]] return undefined();
     const uint32_t option = bits_of(insn, 15, 13);
-    if (!(option & 2)) return undefined();
+    if (!(option & 2)) [[unlikely]] return undefined();
     const uint64_t index = extend_value(reg(bits_of(insn, 20, 16), true), option, 0);
     address = reg_sp(rn, true) + (((insn >> 12) & 1) ? index << scale : index);
   }
   if (vector) {
     const uint32_t bytes = 1u << scale;
-    if (scale > 4 || (opc & 2 ? !(size == 0) : false)) return undefined();
+    if (scale > 4 || (opc & 2 ? !(size == 0) : false)) [[unlikely]] return undefined();
     if (opc & 1) {      // load
       Vec v;
-      if (!load_vec(m, address, bytes, &v)) return Step::Fault;
+      if (!load_vec(m, address, bytes, &v)) [[unlikely]] return Step::Fault;
       if (bytes < 16) v.hi = 0;
       if (bytes < 8) v.lo &= ones(bytes * 8);
       s_.v[rt] = v;
-    } else if (!store_vec(m, address, bytes, s_.v[rt])) {
+    } else if (!store_vec(m, address, bytes, s_.v[rt])) [[unlikely]] {
       return Step::Fault;
     }
   } else {
     const uint32_t bytes = 1u << size;
     if (opc == 0) {
-      if (!store(m, address, bytes, reg(rt, true))) return Step::Fault;
+      if (!store(m, address, bytes, reg(rt, true))) [[unlikely]] return Step::Fault;
     } else if (opc == 1) {
       uint64_t v;
-      if (!load(m, address, bytes, &v)) return Step::Fault;
+      if (!load(m, address, bytes, &v)) [[unlikely]] return Step::Fault;
       set_reg(rt, v, true);
     } else {      // sign-extending loads (opc 2: into X, 3: into W); size 3 is PRFM
       if (size == 3) return Step::Ok;
-      if (size == 2 && opc == 3) return undefined();
+      if (size == 2 && opc == 3) [[unlikely]] return undefined();
       uint64_t v;
-      if (!load(m, address, bytes, &v)) return Step::Fault;
+      if (!load(m, address, bytes, &v)) [[unlikely]] return Step::Fault;
       const uint64_t extended = static_cast<uint64_t>(sext(v, bytes * 8));
       set_reg(rt, extended, opc == 2);
     }
@@ -911,14 +911,14 @@ AArch64Cpu::Step AArch64Cpu::load_store_ordered(GuestMemory& m, uint32_t insn) {
   const bool vector = (insn >> 26) & 1;
   const uint64_t base = reg_sp(rn, true);
   uint32_t bytes = vector ? (opc >= 2 ? 16u : 1u << size) : 1u << size;
-  if (vector && opc >= 2 && size != 0) return undefined();
+  if (vector && opc >= 2 && size != 0) [[unlikely]] return undefined();
   uint64_t address = base;
   bool writeback = false;
   uint64_t new_base = 0;
   if (mode == (vector ? 2u : 0u)) {      // (the SIMD&FP forms have 10 in bits 11:10)
     address = base + static_cast<uint64_t>(sext(bits_of(insn, 20, 12), 9));
   } else if (mode == 2 && !vector) {      // LRCPC3: STLR with pre-decrement (opc 2), LDAPR with post-increment (opc 3); the immediate field is zero
-    if (bits_of(insn, 20, 12) != 0 || (opc != 2 && opc != 3) || vector || size < 2) return undefined();
+    if (bits_of(insn, 20, 12) != 0 || (opc != 2 && opc != 3) || vector || size < 2) [[unlikely]] return undefined();
     writeback = true;
     if (opc == 2) { address = base - bytes; new_base = address; }
     else new_base = base + bytes;
@@ -929,23 +929,23 @@ AArch64Cpu::Step AArch64Cpu::load_store_ordered(GuestMemory& m, uint32_t insn) {
     const bool is_load = opc & 1;
     if (is_load) {
       Vec v;
-      if (!load_vec(m, address, bytes, &v)) return Step::Fault;
+      if (!load_vec(m, address, bytes, &v)) [[unlikely]] return Step::Fault;
       if (bytes < 16) v.hi = 0;
       if (bytes < 8) v.lo &= ones(bytes * 8);
       s_.v[rt] = v;
-    } else if (!store_vec(m, address, bytes, s_.v[rt])) {
+    } else if (!store_vec(m, address, bytes, s_.v[rt])) [[unlikely]] {
       return Step::Fault;
     }
     return Step::Ok;
   }
   if (mode == 2 ? opc == 2 : opc == 0) {      // store
-    if (!store(m, address, bytes, reg(rt, true))) return Step::Fault;
+    if (!store(m, address, bytes, reg(rt, true))) [[unlikely]] return Step::Fault;
   } else {
     uint64_t v;
-    if (!load(m, address, bytes, &v)) return Step::Fault;
+    if (!load(m, address, bytes, &v)) [[unlikely]] return Step::Fault;
     bool sign = false, wide_dest = true;
     if (mode == 0 && opc >= 2) {
-      if (size == 3 || (size == 2 && opc == 3)) return undefined();
+      if (size == 3 || (size == 2 && opc == 3)) [[unlikely]] return undefined();
       sign = true;
       wide_dest = opc == 2;
     } else {
@@ -966,21 +966,21 @@ AArch64Cpu::Step AArch64Cpu::load_store(GuestMemory& m, uint32_t insn) {
       return ((insn >> 24) & 1) ? simd_load_store_single(m, insn) : simd_load_store_multiple(m, insn);
     case 3: {    // load register (literal), and the LRCPC2 / LRCPC3 unscaled and writeback forms (bits 25:24 = 01)
       if (bits_of(insn, 25, 24) == 1 && !((insn >> 21) & 1)) return load_store_ordered(m, insn);
-      if (bits_of(insn, 25, 24) != 0) return undefined();
+      if (bits_of(insn, 25, 24) != 0) [[unlikely]] return undefined();
       const uint32_t opc = insn >> 30, rt = insn & 31;
       const uint64_t address = s_.pc + static_cast<uint64_t>(sext(bits_of(insn, 23, 5), 19) * 4);
       if (vector) {
-        if (opc == 3) return undefined();
+        if (opc == 3) [[unlikely]] return undefined();
         const uint32_t bytes = 4u << opc;
         Vec v;
-        if (!load_vec(m, address, bytes, &v)) return Step::Fault;
+        if (!load_vec(m, address, bytes, &v)) [[unlikely]] return Step::Fault;
         if (bytes < 16) v.hi = 0;
         s_.v[rt] = v;
         return Step::Ok;
       }
       if (opc == 3) return Step::Ok;      // PRFM
       uint64_t v;
-      if (!load(m, address, opc == 1 ? 8 : 4, &v)) return Step::Fault;
+      if (!load(m, address, opc == 1 ? 8 : 4, &v)) [[unlikely]] return Step::Fault;
       set_reg(rt, opc == 2 ? static_cast<uint64_t>(sext(v, 32)) : v, opc != 0);
       return Step::Ok;
     }
@@ -988,7 +988,7 @@ AArch64Cpu::Step AArch64Cpu::load_store(GuestMemory& m, uint32_t insn) {
       return load_store_pair(m, insn);
     case 7:
       if (bits_of(insn, 25, 24) == 0 && !vector && ((insn >> 21) & 1) && bits_of(insn, 11, 10) == 0) return atomic_memory(m, insn);
-      if (bits_of(insn, 25, 24) > 1) return undefined();
+      if (bits_of(insn, 25, 24) > 1) [[unlikely]] return undefined();
       return load_store_register(m, insn);
     default:
       return undefined();
@@ -999,9 +999,9 @@ AArch64Cpu::Step AArch64Cpu::load_store(GuestMemory& m, uint32_t insn) {
 
 AArch64Cpu::Step AArch64Cpu::step(GuestMemory& m) {
   instruction_start_ = s_.pc;
-  if (s_.pc & 3) return fail(13, s_.pc);
+  if (s_.pc & 3) [[unlikely]] return fail(13, s_.pc);
   uint8_t raw[4];
-  if (!m.fetch(s_.pc, ByteView(raw, 4))) return fail(14, s_.pc);
+  if (!m.fetch(s_.pc, ByteView(raw, 4))) [[unlikely]] return fail(14, s_.pc);
   const uint32_t insn = uint32_t{raw[0]} | (uint32_t{raw[1]} << 8) | (uint32_t{raw[2]} << 16) | (uint32_t{raw[3]} << 24);
   Step result;
   switch (bits_of(insn, 28, 25)) {
@@ -1021,7 +1021,7 @@ AArch64Cpu::Step AArch64Cpu::step(GuestMemory& m) {
       result = sve(m, insn);
       break;
     case 0:              // 0000: SME (with bit 31 set; the rest is reserved)
-      if (!(insn >> 31)) return undefined();
+      if (!(insn >> 31)) [[unlikely]] return undefined();
       result = sme(m, insn);
       break;
     case 7: case 15:     // x111: scalar floating point and Advanced SIMD
@@ -1057,12 +1057,12 @@ StopReason AArch64Cpu::run(GuestMemory& memory, uint64_t max_instructions) {
       if (result != IAArch64Jit::Result::NotRun) {
         retired_ += retired;
         done += retired;
-        if (result == IAArch64Jit::Result::Faulted) return StopReason::Fault;
+        if (result == IAArch64Jit::Result::Faulted) [[unlikely]] return StopReason::Fault;
         if (retired != 0) continue;
       }
     }
     const Step r = step(memory);
-    if (r == Step::Fault) return StopReason::Fault;
+    if (r == Step::Fault) [[unlikely]] return StopReason::Fault;
     ++retired_;
     ++done;
     if (r == Step::Syscall) { s_.streaming = false; return StopReason::Syscall; }      // (a system call leaves streaming mode, as on Linux)
@@ -1072,7 +1072,7 @@ StopReason AArch64Cpu::run(GuestMemory& memory, uint64_t max_instructions) {
   // extra allowance is dropped, which the architecture allows at any time (the STXR then fails and the program retries).
   for (uint32_t extra = 0; exclusive_valid_ && extra < 64; ++extra) {
     const Step r = step(memory);
-    if (r == Step::Fault) return StopReason::Fault;
+    if (r == Step::Fault) [[unlikely]] return StopReason::Fault;
     ++retired_;
     if (r == Step::Syscall) return StopReason::Syscall;
   }

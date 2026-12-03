@@ -310,26 +310,26 @@ AmdXdnaError AmdXdnaHw::smu_exec(AmdXdnaSmuCommand command, uint32_t argument, u
   const AmdXdnaRegister cmd = layout_.smu[smu_index(AmdXdnaSmuReg::Cmd)], arg = layout_.smu[smu_index(AmdXdnaSmuReg::Arg)];
   const AmdXdnaRegister intr = layout_.smu[smu_index(AmdXdnaSmuReg::Intr)], resp = layout_.smu[smu_index(AmdXdnaSmuReg::Resp)];
   const AmdXdnaRegister outr = layout_.smu[smu_index(AmdXdnaSmuReg::Out)];
-  if (!cmd.present()) return AmdXdnaError::Registers;
+  if (!cmd.present()) [[unlikely]] return AmdXdnaError::Registers;
   if (!bars_.write32(resp, 0) || !bars_.write32(arg, argument) || !bars_.write32(cmd, static_cast<uint32_t>(command)) || !bars_.write32(intr, 0) ||
-      !bars_.write32(intr, 1))
+      !bars_.write32(intr, 1)) [[unlikely]]
     return AmdXdnaError::Registers;
   AmdXdnaDeadline deadline(clock_, kTimeoutUs);
   uint32_t value = 0;
   while (true) {
-    if (!bars_.read32(resp, &value)) return AmdXdnaError::Registers;
+    if (!bars_.read32(resp, &value)) [[unlikely]] return AmdXdnaError::Registers;
     if (value != 0) break;
     if (deadline.expired()) return AmdXdnaError::Timeout;
   }
   last_smu_response_ = value;
-  if (value != kSmuResultOk) return AmdXdnaError::SmuFailed;
-  if (out && !bars_.read32(outr, out)) return AmdXdnaError::Registers;
+  if (value != kSmuResultOk) [[unlikely]] return AmdXdnaError::SmuFailed;
+  if (out && !bars_.read32(outr, out)) [[unlikely]] return AmdXdnaError::Registers;
   return AmdXdnaError::None;
 }
 
 AmdXdnaError AmdXdnaHw::smu_init() {
   const AmdXdnaError off = smu_exec(AmdXdnaSmuCommand::PowerOff, 0, nullptr);
-  if (off != AmdXdnaError::None) return off;
+  if (off != AmdXdnaError::None) [[unlikely]] return off;
   return smu_exec(AmdXdnaSmuCommand::PowerOn, 0, nullptr);
 }
 
@@ -339,13 +339,13 @@ AmdXdnaError AmdXdnaHw::smu_set_clocks(uint32_t* npuclk_mhz, uint32_t* hclk_mhz)
   if (npuclk_mhz) {
     uint32_t actual = 0;
     const AmdXdnaError e = smu_exec(AmdXdnaSmuCommand::SetMpNpuClock, *npuclk_mhz, &actual);
-    if (e != AmdXdnaError::None) return e;
+    if (e != AmdXdnaError::None) [[unlikely]] return e;
     *npuclk_mhz = actual;
   }
   if (hclk_mhz) {
     uint32_t actual = 0;
     const AmdXdnaError e = smu_exec(AmdXdnaSmuCommand::SetHClock, *hclk_mhz, &actual);
-    if (e != AmdXdnaError::None) return e;
+    if (e != AmdXdnaError::None) [[unlikely]] return e;
     *hclk_mhz = actual;
   }
   return AmdXdnaError::None;
@@ -353,22 +353,22 @@ AmdXdnaError AmdXdnaHw::smu_set_clocks(uint32_t* npuclk_mhz, uint32_t* hclk_mhz)
 
 AmdXdnaError AmdXdnaHw::smu_set_dpm(uint32_t level) {
   const AmdXdnaError hard = smu_exec(AmdXdnaSmuCommand::SetHardDpmLevel, level, nullptr);
-  if (hard != AmdXdnaError::None) return hard;
+  if (hard != AmdXdnaError::None) [[unlikely]] return hard;
   return smu_exec(AmdXdnaSmuCommand::SetSoftDpmLevel, level, nullptr);
 }
 
 AmdXdnaError AmdXdnaHw::set_dpm_level(uint32_t level) {
   AmdXdnaDpmLevel entry;
-  if (!layout_.dpm.try_get(level, &entry)) return AmdXdnaError::BadArgument;
+  if (!layout_.dpm.try_get(level, &entry)) [[unlikely]] return AmdXdnaError::BadArgument;
   if (layout_.dpm_by_level) {
     const AmdXdnaError e = smu_set_dpm(level);
-    if (e != AmdXdnaError::None) return e;
+    if (e != AmdXdnaError::None) [[unlikely]] return e;
     npuclk_mhz_ = entry.npuclk_mhz;
     hclk_mhz_ = entry.hclk_mhz;
   } else {
     uint32_t npuclk = entry.npuclk_mhz, hclk = entry.hclk_mhz;
     const AmdXdnaError e = smu_set_clocks(&npuclk, &hclk);
-    if (e != AmdXdnaError::None) return e;
+    if (e != AmdXdnaError::None) [[unlikely]] return e;
     npuclk_mhz_ = npuclk;
     hclk_mhz_ = hclk;
   }
@@ -379,11 +379,11 @@ AmdXdnaError AmdXdnaHw::set_dpm_level(uint32_t level) {
 AmdXdnaError AmdXdnaHw::copy_image(allocators::IAllocator& allocator, ConstByteView image, uint32_t align, ArrayView<uint8_t>* buffer, uint32_t* size,
                                    uint64_t* bus) {
   // psp_alloc_fw_buf(): the buffer is the image rounded up to the alignment, at an aligned address. The PSP gets the rounded size in 24 bits.
-  if (image.empty() || image.size() > kPspSizeLimit - align) return AmdXdnaError::BadFirmware;
+  if (image.empty() || image.size() > kPspSizeLimit - align) [[unlikely]] return AmdXdnaError::BadFirmware;
   const uint64_t rounded = (image.size() + align - 1) & ~uint64_t{align - 1};
-  if (rounded >= kPspSizeLimit) return AmdXdnaError::BadFirmware;
+  if (rounded >= kPspSizeLimit) [[unlikely]] return AmdXdnaError::BadFirmware;
   ArrayView<uint8_t> memory = allocate_dma_view<uint8_t>(allocator, rounded, align);
-  if (memory.empty()) return AmdXdnaError::NoMemory;
+  if (memory.empty()) [[unlikely]] return AmdXdnaError::NoMemory;
   memory.copy_from(image);
   memory.subview(image.size()).fill(0);
   *buffer = memory;
@@ -393,8 +393,8 @@ AmdXdnaError AmdXdnaHw::copy_image(allocators::IAllocator& allocator, ConstByteV
 }
 
 AmdXdnaError AmdXdnaHw::load_firmware(allocators::IAllocator& allocator, ConstByteView firmware, ConstByteView cert_firmware) {
-  if (!layout_.valid() || !layout_.psp[psp_index(AmdXdnaPspReg::Cmd)].present()) return AmdXdnaError::BadState;  // a VF loads no firmware
-  if (layout_.cert_firmware && cert_firmware.empty()) return AmdXdnaError::BadFirmware;
+  if (!layout_.valid() || !layout_.psp[psp_index(AmdXdnaPspReg::Cmd)].present()) [[unlikely]] return AmdXdnaError::BadState;  // a VF loads no firmware
+  if (layout_.cert_firmware && cert_firmware.empty()) [[unlikely]] return AmdXdnaError::BadFirmware;
   release_buffers();
   allocator_ = &allocator;
   AmdXdnaError e = copy_image(allocator, firmware, kFirmwareAlign, &fw_buffer_, &fw_size_, &fw_bus_);
@@ -406,29 +406,29 @@ AmdXdnaError AmdXdnaHw::load_firmware(allocators::IAllocator& allocator, ConstBy
 AmdXdnaError AmdXdnaHw::psp_exec(AmdXdnaPspCommand command, uint32_t arg0, uint32_t arg1, uint32_t arg2) {
   const AmdXdnaRegister status = layout_.psp[psp_index(AmdXdnaPspReg::Status)], intr = layout_.psp[psp_index(AmdXdnaPspReg::Intr)];
   const AmdXdnaRegister resp = layout_.psp[psp_index(AmdXdnaPspReg::Resp)];
-  if (!status.present()) return AmdXdnaError::Registers;
-  if (arg2 >= kPspSizeLimit) return AmdXdnaError::BadArgument;  // it would run into the command byte
+  if (!status.present()) [[unlikely]] return AmdXdnaError::Registers;
+  if (arg2 >= kPspSizeLimit) [[unlikely]] return AmdXdnaError::BadArgument;  // it would run into the command byte
   uint32_t value = 0;
-  if (!bars_.read32(status, &value)) return AmdXdnaError::Registers;
+  if (!bars_.read32(status, &value)) [[unlikely]] return AmdXdnaError::Registers;
   if (!poll(status, kPspStatusReady, kPspStatusReady)) return AmdXdnaError::Timeout;
   const uint32_t cmd = static_cast<uint32_t>(command);
   const uint32_t in[4] = {cmd, arg0, arg1, (arg2 | (cmd << 24)) & layout_.psp_arg2_mask};
   for (uint8_t i = 0; i < 4; ++i)
-    if (!bars_.write32(layout_.psp[i], in[i])) return AmdXdnaError::Registers;
-  if (!bars_.write32(intr, 0) || !bars_.write32(intr, layout_.psp_notify)) return AmdXdnaError::Registers;
+    if (!bars_.write32(layout_.psp[i], in[i])) [[unlikely]] return AmdXdnaError::Registers;
+  if (!bars_.write32(intr, 0) || !bars_.write32(intr, layout_.psp_notify)) [[unlikely]] return AmdXdnaError::Registers;
   if (!poll(status, kPspStatusReady, kPspStatusReady)) return AmdXdnaError::Timeout;
-  if (!bars_.read32(resp, &value)) return AmdXdnaError::Registers;
+  if (!bars_.read32(resp, &value)) [[unlikely]] return AmdXdnaError::Registers;
   last_psp_response_ = value;
   return value == 0 ? AmdXdnaError::None : AmdXdnaError::PspFailed;
 }
 
 AmdXdnaError AmdXdnaHw::psp_start() {
-  if (fw_buffer_.empty()) return AmdXdnaError::BadState;
+  if (fw_buffer_.empty()) [[unlikely]] return AmdXdnaError::BadState;
   AmdXdnaError e = psp_exec(AmdXdnaPspCommand::Validate, static_cast<uint32_t>(fw_bus_), static_cast<uint32_t>(fw_bus_ >> 32), fw_size_);
-  if (e != AmdXdnaError::None) return e;
+  if (e != AmdXdnaError::None) [[unlikely]] return e;
   if (!cert_buffer_.empty()) {
     e = psp_exec(AmdXdnaPspCommand::ValidateCert, static_cast<uint32_t>(cert_bus_), static_cast<uint32_t>(cert_bus_ >> 32), cert_size_);
-    if (e != AmdXdnaError::None) return e;
+    if (e != AmdXdnaError::None) [[unlikely]] return e;
   }
   return psp_exec(AmdXdnaPspCommand::Start, kPspStartCopyFirmware, 0, 0);
 }

@@ -480,8 +480,8 @@ bool Calendar::ask_delete() {
   if (title.size() > kQuoted) {
     uint64_t cut = kQuoted;
     while (cut > 0 && (static_cast<uint8_t>(title[cut]) & 0xC0) == 0x80) --cut;   // (not in the middle of a character)
-    if (!name.assign(title.first(cut)) || !name.append("...")) return false;
-  } else if (!name.assign(title)) {
+    if (!name.assign(title.first(cut)) || !name.append("...")) [[unlikely]] return false;
+  } else if (!name.assign(title)) [[unlikely]] {
     return false;
   }
   pending_id_ = o->id;

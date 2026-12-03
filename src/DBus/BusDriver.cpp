@@ -205,9 +205,9 @@ struct BusDriverCall {
 
   void add_match(StringView text, bool remove) {
     UniquePointer<MatchRule> rule = UniquePointer<MatchRule>::make(a, a);
-    if (!rule) return error("org.freedesktop.DBus.Error.NoMemory", "Not enough memory");
-    if (!rule->parse(text)) return error("org.freedesktop.DBus.Error.MatchRuleInvalid", "Could not parse match rule");
-    if (remove) {
+    if (!rule) [[unlikely]] return error("org.freedesktop.DBus.Error.NoMemory", "Not enough memory");
+    if (!rule->parse(text)) [[unlikely]] return error("org.freedesktop.DBus.Error.MatchRuleInvalid", "Could not parse match rule");
+    if (remove) [[unlikely]] {
       for (uint64_t i = 0; i < from.matches.count(); ++i)
         if (from.matches[i]->same_as(*rule)) {
           if (from.matches[i]->eavesdrop && bus.eavesdrop_rules_) --bus.eavesdrop_rules_;
@@ -216,10 +216,10 @@ struct BusDriverCall {
         }
       return error("org.freedesktop.DBus.Error.MatchRuleNotFound", "The given match rule wasn't found and can't be removed");
     }
-    if (from.matches.count() >= Bus::kMaxMatchesPerConnection)
+    if (from.matches.count() >= Bus::kMaxMatchesPerConnection) [[unlikely]]
       return error("org.freedesktop.DBus.Error.LimitsExceeded", "Connection has too many match rules");
     const bool eavesdrop = rule->eavesdrop;
-    if (!from.matches.push_back(util::move(rule))) return error("org.freedesktop.DBus.Error.NoMemory", "Not enough memory");
+    if (!from.matches.push_back(util::move(rule))) [[unlikely]] return error("org.freedesktop.DBus.Error.NoMemory", "Not enough memory");
     if (eavesdrop) ++bus.eavesdrop_rules_;
     empty_reply();
   }
@@ -305,15 +305,15 @@ struct BusDriverCall {
       StringView text;
       if (!r.string(&text)) return;
       UniquePointer<MatchRule> rule = UniquePointer<MatchRule>::make(a, a);
-      if (!rule) return error("org.freedesktop.DBus.Error.NoMemory", "Not enough memory");
-      if (!rule->parse(text)) return error("org.freedesktop.DBus.Error.MatchRuleInvalid", "Could not parse match rule");
-      if (rules.count() >= Bus::kMaxMatchesPerConnection) return error("org.freedesktop.DBus.Error.LimitsExceeded", "Too many match rules");
-      if (!rules.push_back(util::move(rule))) return error("org.freedesktop.DBus.Error.NoMemory", "Not enough memory");
+      if (!rule) [[unlikely]] return error("org.freedesktop.DBus.Error.NoMemory", "Not enough memory");
+      if (!rule->parse(text)) [[unlikely]] return error("org.freedesktop.DBus.Error.MatchRuleInvalid", "Could not parse match rule");
+      if (rules.count() >= Bus::kMaxMatchesPerConnection) [[unlikely]] return error("org.freedesktop.DBus.Error.LimitsExceeded", "Too many match rules");
+      if (!rules.push_back(util::move(rule))) [[unlikely]] return error("org.freedesktop.DBus.Error.NoMemory", "Not enough memory");
     }
     uint32_t flags = 0;
     r.u32(&flags);
-    if (flags != 0) return error("org.freedesktop.DBus.Error.InvalidArgs", "BecomeMonitor does not support any flags yet");
-    if (bus.monitors_ >= Bus::kMaxMonitors) return error("org.freedesktop.DBus.Error.LimitsExceeded", "Too many monitors");
+    if (flags != 0) [[unlikely]] return error("org.freedesktop.DBus.Error.InvalidArgs", "BecomeMonitor does not support any flags yet");
+    if (bus.monitors_ >= Bus::kMaxMonitors) [[unlikely]] return error("org.freedesktop.DBus.Error.LimitsExceeded", "Too many monitors");
     empty_reply();
     // it stops being an ordinary connection: its names go, then its unique name (it may not send any more)
     bus.release_all_names(from, true);
@@ -381,7 +381,7 @@ struct BusDriverCall {
   }
 
   void bus_method(StringView member) {
-    if (member == "Hello") return error("org.freedesktop.DBus.Error.Failed", "Already handled an Hello message");
+    if (member == "Hello") [[unlikely]] return error("org.freedesktop.DBus.Error.Failed", "Already handled an Hello message");
     if (member == "RequestName") {
       if (!signature_is("su")) return;
       Args args(call);
@@ -389,7 +389,7 @@ struct BusDriverCall {
       const uint32_t flags = args.u();
       if (!name_for_ownership(name, "acquire")) return;
       const uint32_t result = bus.request_name(from.id, name, flags & 7);
-      if (result == 0) return error("org.freedesktop.DBus.Error.LimitsExceeded", "Connection owns too many names");
+      if (result == 0) [[unlikely]] return error("org.freedesktop.DBus.Error.LimitsExceeded", "Connection owns too many names");
       return reply("u", [&](Writer& w) { w.u32(result); });
     }
     if (member == "ReleaseName") {
@@ -415,15 +415,15 @@ struct BusDriverCall {
     }
     if (member == "UpdateActivationEnvironment") {
       if (!signature_is("a{ss}")) return;
-      if (bus.kind() == BusKind::System) return error("org.freedesktop.DBus.Error.AccessDenied", "Cannot change activation environment on a system bus.");
+      if (bus.kind() == BusKind::System) [[unlikely]] return error("org.freedesktop.DBus.Error.AccessDenied", "Cannot change activation environment on a system bus.");
       // a{ss}: (name, value) pairs, all checked before any is set (the body is valid: the bus checked it on the way in)
       for (int pass = 0; pass < 2; ++pass) {
         Reader r(call.body.view(), call.big_endian);
         uint64_t end = 0;
-        if (!r.begin_array(8, &end)) return error("org.freedesktop.DBus.Error.InvalidArgs", "Invalid arguments");
+        if (!r.begin_array(8, &end)) [[unlikely]] return error("org.freedesktop.DBus.Error.InvalidArgs", "Invalid arguments");
         while (r.position() < end) {
           StringView name, value;
-          if (!r.align(8) || !r.string(&name) || !r.string(&value)) return error("org.freedesktop.DBus.Error.InvalidArgs", "Invalid arguments");
+          if (!r.align(8) || !r.string(&name) || !r.string(&value)) [[unlikely]] return error("org.freedesktop.DBus.Error.InvalidArgs", "Invalid arguments");
           if (pass == 0) {
             if (name.empty() || name.contains('=')) return error2("org.freedesktop.DBus.Error.InvalidArgs", "Not an environment variable name: \"", name, "\"");
             continue;

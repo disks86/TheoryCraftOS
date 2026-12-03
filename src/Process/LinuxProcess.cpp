@@ -51,7 +51,7 @@ bool write_u32s(Process& p, uint64_t address, ArrayView<const uint32_t> values) 
 
 uint64_t sys_fork(Process& p, const ForkOptions& options) {
   IProcessRuntime* runtime = p.runtime();
-  if (!runtime || !runtime->supports_linux_fork()) return error(kEnosys);
+  if (!runtime || !runtime->supports_linux_fork()) [[unlikely]] return error(kEnosys);
   LinuxProcessState& state = p.linux_state();
   if (state.fork.pending) return error(kEagain);
   LinuxProcessState::Child* slot = nullptr;
@@ -60,7 +60,7 @@ uint64_t sys_fork(Process& p, const ForkOptions& options) {
   if (!slot) return error(kEagain);      // (as many children as the table holds have not been waited for)
   const uint64_t pid = runtime->allocate_process_id();
   if (pid == 0) return error(kEagain);
-  if (options.parent_tid_at != 0 && !p.write_user_u32(options.parent_tid_at, uint32_t(pid))) return error(kEfault);
+  if (options.parent_tid_at != 0 && !p.write_user_u32(options.parent_tid_at, uint32_t(pid))) [[unlikely]] return error(kEfault);
   *slot = LinuxProcessState::Child();
   slot->used = true;
   slot->pid = pid;
@@ -216,14 +216,14 @@ uint64_t wanted_child(uint64_t pid) { return int32_t(pid) > 0 ? uint32_t(pid) : 
 }  // namespace
 
 uint64_t sys_wait4(Process& p, uint64_t pid, uint64_t status_at, uint64_t options, uint64_t usage_at) {
-  if (options & ~(kWNoHang | kWUntraced | kWContinued | kWNoThread | kWAll | kWClone)) return error(kEinval);
+  if (options & ~(kWNoHang | kWUntraced | kWContinued | kWNoThread | kWAll | kWClone)) [[unlikely]] return error(kEinval);
   LinuxProcessState::Child child;
   const int64_t r = wait_for_child(p, wanted_child(pid), (options & kWNoHang) != 0, false, &child);
   if (r <= 0) return r < 0 ? error(-r) : 0;
   // The status word: the exit code in the second byte, or the signal that ended it in the low seven bits.
   const uint32_t status = child.signal ? (child.signal & 0x7F) : (child.code & 0xFF) << 8;
-  if (status_at != 0 && !p.write_user_u32(status_at, status)) return error(kEfault);
-  if (!write_zero_usage(p, usage_at)) return error(kEfault);
+  if (status_at != 0 && !p.write_user_u32(status_at, status)) [[unlikely]] return error(kEfault);
+  if (!write_zero_usage(p, usage_at)) [[unlikely]] return error(kEfault);
   return child.pid;
 }
 
@@ -234,14 +234,14 @@ uint64_t sys_waitid(Process& p, uint64_t id_type, uint64_t id, uint64_t info_at,
   if (id_type == kPPidfd) {      // a child named by a descriptor for it (pidfd_open); one opened with PIDFD_NONBLOCK answers EAGAIN where the call would wait
     uint64_t pid = 0;
     uint32_t mode = 0;
-    if (linked_of(p, id, UnixType::Pidfd, &pid, &mode, &descriptor_does_not_wait) != 0) return error(kEbadf);
+    if (linked_of(p, id, UnixType::Pidfd, &pid, &mode, &descriptor_does_not_wait) != 0) [[unlikely]] return error(kEbadf);
     id_type = kPPid;
     id = pid;
   }
   constexpr uint32_t kSigChld = 17, kCldExited = 1, kCldKilled = 2;
-  if ((options & ~(kWNoHang | kWUntraced | kWExited | kWContinued | kWNoWait | kWNoThread | kWAll | kWClone)) || !(options & (kWExited | kWUntraced | kWContinued))) return error(kEinval);
-  if (id_type != kPAll && id_type != kPPid && id_type != kPPgid) return error(kEinval);
-  if (id_type == kPPid && int32_t(id) <= 0) return error(kEinval);
+  if ((options & ~(kWNoHang | kWUntraced | kWExited | kWContinued | kWNoWait | kWNoThread | kWAll | kWClone)) || !(options & (kWExited | kWUntraced | kWContinued))) [[unlikely]] return error(kEinval);
+  if (id_type != kPAll && id_type != kPPid && id_type != kPPgid) [[unlikely]] return error(kEinval);
+  if (id_type == kPPid && int32_t(id) <= 0) [[unlikely]] return error(kEinval);
   uint8_t raw[128] = {};
   LinuxProcessState::Child child;
   int64_t r = 0;
@@ -251,7 +251,7 @@ uint64_t sys_waitid(Process& p, uint64_t id_type, uint64_t id, uint64_t info_at,
   } else {      // only stops and continues are asked for, and children neither stop nor continue here
     r = wait_for_child(p, id_type == kPPid ? uint32_t(id) : 0, true, true, &child);
     if (r > 0) r = 0;
-    if (r == 0 && !(options & kWNoHang)) return error(kEinval);
+    if (r == 0 && !(options & kWNoHang)) [[unlikely]] return error(kEinval);
   }
   if (r < 0) return error(-r);
   if (r > 0) {
@@ -264,8 +264,8 @@ uint64_t sys_waitid(Process& p, uint64_t id_type, uint64_t id, uint64_t info_at,
     writer.le32(0);
     writer.le32(child.signal ? child.signal : (child.code & 0xFF));
   }
-  if (info_at != 0 && !p.write_user(info_at, ConstByteView(raw, sizeof(raw)))) return error(kEfault);
-  if (!write_zero_usage(p, usage_at)) return error(kEfault);
+  if (info_at != 0 && !p.write_user(info_at, ConstByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
+  if (!write_zero_usage(p, usage_at)) [[unlikely]] return error(kEfault);
   return 0;
 }
 
@@ -283,11 +283,11 @@ uint64_t sys_id(Process& p, IdCall call, uint64_t a, uint64_t b, uint64_t c) {
     case IdCall::Getegid: return s.effective_group;
     // Every change is allowed (the program started as root, and nothing checks an id afterwards): the ids only read back as they were set.
     case IdCall::Setuid:
-      if (x == kKeep) return error(kEinval);
+      if (x == kKeep) [[unlikely]] return error(kEinval);
       s.real_user = s.effective_user = s.saved_user = s.file_user = x;
       return 0;
     case IdCall::Setgid:
-      if (x == kKeep) return error(kEinval);
+      if (x == kKeep) [[unlikely]] return error(kEinval);
       s.real_group = s.effective_group = s.saved_group = s.file_group = x;
       return 0;
     case IdCall::Setreuid:
@@ -334,18 +334,18 @@ uint64_t sys_id(Process& p, IdCall call, uint64_t a, uint64_t b, uint64_t c) {
 
 uint64_t sys_getgroups(Process& p, uint64_t size, uint64_t list) {
   const LinuxProcessState& s = p.linux_state();
-  if (int32_t(size) < 0) return error(kEinval);
+  if (int32_t(size) < 0) [[unlikely]] return error(kEinval);
   if (uint32_t(size) == 0) return s.group_count;
-  if (uint32_t(size) < s.group_count) return error(kEinval);
-  if (s.group_count != 0 && !write_u32s(p, list, ArrayView<const uint32_t>(s.groups, s.group_count))) return error(kEfault);
+  if (uint32_t(size) < s.group_count) [[unlikely]] return error(kEinval);
+  if (s.group_count != 0 && !write_u32s(p, list, ArrayView<const uint32_t>(s.groups, s.group_count))) [[unlikely]] return error(kEfault);
   return s.group_count;
 }
 
 uint64_t sys_setgroups(Process& p, uint64_t size, uint64_t list) {
   LinuxProcessState& s = p.linux_state();
-  if (size > LinuxProcessState::kMaxGroups) return error(kEinval);
+  if (size > LinuxProcessState::kMaxGroups) [[unlikely]] return error(kEinval);
   uint8_t raw[4 * LinuxProcessState::kMaxGroups];
-  if (size != 0 && !p.read_user(list, ByteView(raw, size * 4))) return error(kEfault);
+  if (size != 0 && !p.read_user(list, ByteView(raw, size * 4))) [[unlikely]] return error(kEfault);
   ByteReader reader{ConstByteView(raw, size * 4)};
   for (uint32_t i = 0; i < size; ++i) s.groups[i] = reader.le32();
   s.group_count = uint32_t(size);
@@ -361,7 +361,7 @@ uint64_t sys_getpgid(Process& p, uint64_t pid) {
 }
 
 uint64_t sys_setpgid(Process& p, uint64_t pid, uint64_t group) {
-  if (int32_t(group) < 0) return error(kEinval);
+  if (int32_t(group) < 0) [[unlikely]] return error(kEinval);
   if (is_self(p, pid)) {
     p.linux_state().process_group = uint32_t(group) ? uint32_t(group) : p.id();
     return 0;
@@ -428,7 +428,7 @@ uint64_t sys_capset(Process& p, uint64_t header, uint64_t data) {
   const uint32_t sets = capability_sets(p, header, &failure);
   if (sets == 0) return failure;
   uint8_t raw[24];
-  if (!p.read_user(data, ByteView(raw, sets * 12))) return error(kEfault);
+  if (!p.read_user(data, ByteView(raw, sets * 12))) [[unlikely]] return error(kEfault);
   return 0;      // (a program may give capabilities up; nothing here checks one afterwards)
 }
 
@@ -450,17 +450,17 @@ LinuxProcessState::Limit default_limit(uint32_t resource) {
 
 uint64_t sys_prlimit(Process& p, uint64_t pid, uint64_t resource, uint64_t new_limit, uint64_t old_limit) {
   if (!is_self(p, pid)) return find_child(p, uint32_t(pid)) ? error(kEperm) : error(kEsrch);
-  if (uint32_t(resource) >= LinuxProcessState::kLimits) return error(kEinval);
+  if (uint32_t(resource) >= LinuxProcessState::kLimits) [[unlikely]] return error(kEinval);
   LinuxProcessState::Limit& kept = p.linux_state().limits[uint32_t(resource)];
   const LinuxProcessState::Limit now = kept.set ? kept : default_limit(uint32_t(resource));
   LinuxProcessState::Limit next = now;
   if (new_limit != 0) {
-    if (!p.read_user_u64(new_limit, &next.current) || !p.read_user_u64(new_limit + 8, &next.maximum)) return error(kEfault);
-    if (next.current > next.maximum) return error(kEinval);
-    if (uint32_t(resource) == kLimitFiles && next.maximum > ProcessFiles::kMaxDescriptors) return error(kEperm);      // the table is that long
+    if (!p.read_user_u64(new_limit, &next.current) || !p.read_user_u64(new_limit + 8, &next.maximum)) [[unlikely]] return error(kEfault);
+    if (next.current > next.maximum) [[unlikely]] return error(kEinval);
+    if (uint32_t(resource) == kLimitFiles && next.maximum > ProcessFiles::kMaxDescriptors) [[unlikely]] return error(kEperm);      // the table is that long
     next.set = true;
   }
-  if (old_limit != 0 && (!p.write_user_u64(old_limit, now.current) || !p.write_user_u64(old_limit + 8, now.maximum))) return error(kEfault);
+  if (old_limit != 0 && (!p.write_user_u64(old_limit, now.current) || !p.write_user_u64(old_limit + 8, now.maximum))) [[unlikely]] return error(kEfault);
   if (new_limit != 0) kept = next;
   return 0;
 }
@@ -476,7 +476,7 @@ uint64_t cpu_time_ns(Process& p, bool thread) {
 uint64_t sys_getrusage(Process& p, uint64_t who, uint64_t usage) {
   constexpr int32_t kSelf = 0, kChildren = -1, kThread = 1;
   const int32_t which = int32_t(who);
-  if (which != kSelf && which != kChildren && which != kThread) return error(kEinval);
+  if (which != kSelf && which != kChildren && which != kThread) [[unlikely]] return error(kEinval);
   uint8_t raw[144] = {};
   if (which != kChildren) {
     ByteWriter writer{ByteView(raw, sizeof(raw))};
@@ -497,7 +497,7 @@ uint64_t sys_times(Process& p, uint64_t buffer) {
     uint8_t raw[32] = {};
     ByteWriter writer{ByteView(raw, sizeof(raw))};
     writer.le64(cpu_time_ns(p, false) / kTickNs);
-    if (!p.write_user(buffer, ConstByteView(raw, sizeof(raw)))) return error(kEfault);
+    if (!p.write_user(buffer, ConstByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
   }
   return (p.host().monotonic_ns() / kTickNs) & 0x7FFFFFFFFFFFFFFFull;
 }
@@ -522,13 +522,13 @@ uint64_t sys_sysinfo(Process& p, uint64_t info) {
 }
 
 uint64_t sys_getpriority(Process& p, uint64_t which, uint64_t who) {
-  if (which > 2) return error(kEinval);
+  if (which > 2) [[unlikely]] return error(kEinval);
   if (which == 0 && !is_self(p, who)) return find_child(p, uint32_t(who)) ? 20 : error(kEsrch);
   return uint64_t(20 - p.linux_state().nice);      // (the call answers 20 - nice, 1..40, so that it never looks like an error)
 }
 
 uint64_t sys_setpriority(Process& p, uint64_t which, uint64_t who, uint64_t priority) {
-  if (which > 2) return error(kEinval);
+  if (which > 2) [[unlikely]] return error(kEinval);
   if (which == 0 && !is_self(p, who)) return find_child(p, uint32_t(who)) ? 0 : error(kEsrch);
   const int32_t nice = int32_t(priority);
   p.linux_state().nice = nice < -20 ? -20 : nice > 19 ? 19 : nice;
@@ -556,26 +556,26 @@ uint64_t sys_sched(Process& p, SchedCall call, uint64_t a, uint64_t b, uint64_t 
     case SchedCall::PriorityMax:
     case SchedCall::PriorityMin: {
       const uint32_t policy = uint32_t(a);
-      if (policy > kDeadline || policy == 4) return error(kEinval);
+      if (policy > kDeadline || policy == 4) [[unlikely]] return error(kEinval);
       const bool realtime = policy == kFifo || policy == kRoundRobin;
       return !realtime ? 0 : call == SchedCall::PriorityMax ? 99 : 1;
     }
     case SchedCall::GetScheduler: return int32_t(a) < 0 ? error(kEinval) : known_thread(a) ? s.policy | (s.reset_on_fork ? kResetOnFork : 0) : error(kEsrch);
     case SchedCall::GetParam:
-      if (int32_t(a) < 0 || b == 0) return error(kEinval);
+      if (int32_t(a) < 0 || b == 0) [[unlikely]] return error(kEinval);
       if (!known_thread(a)) return error(kEsrch);
       return p.write_user_u32(b, s.realtime_priority) ? 0 : error(kEfault);
     case SchedCall::SetParam:
     case SchedCall::SetScheduler: {
       const uint64_t param = call == SchedCall::SetParam ? b : c;
-      if (int32_t(a) < 0 || param == 0) return error(kEinval);
+      if (int32_t(a) < 0 || param == 0) [[unlikely]] return error(kEinval);
       if (!known_thread(a)) return error(kEsrch);
       uint8_t raw[4];
-      if (!p.read_user(param, ByteView(raw, sizeof(raw)))) return error(kEfault);
+      if (!p.read_user(param, ByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
       ByteReader reader{ConstByteView(raw, sizeof(raw))};
       const uint32_t priority = reader.le32();
       const uint32_t policy = call == SchedCall::SetParam ? s.policy : uint32_t(b) & ~kResetOnFork;
-      if (!valid(policy, priority)) return error(kEinval);
+      if (!valid(policy, priority)) [[unlikely]] return error(kEinval);
       s.policy = policy;
       s.realtime_priority = priority;
       if (call == SchedCall::SetScheduler) s.reset_on_fork = (uint32_t(b) & kResetOnFork) != 0;
@@ -583,11 +583,11 @@ uint64_t sys_sched(Process& p, SchedCall call, uint64_t a, uint64_t b, uint64_t 
       return 0;
     }
     case SchedCall::RrInterval:      // a time slice of 100 ms, whatever the policy
-      if (int32_t(a) < 0) return error(kEinval);
+      if (int32_t(a) < 0) [[unlikely]] return error(kEinval);
       if (!known_thread(a)) return error(kEsrch);
       return p.write_user_u64(b, 0) && p.write_user_u64(b + 8, 100000000u) ? 0 : error(kEfault);
     case SchedCall::GetAttr: {      // (pid, attr, size, flags)
-      if (int32_t(a) < 0 || b == 0 || c < kAttrBytes || c > 4096 || d != 0) return error(kEinval);
+      if (int32_t(a) < 0 || b == 0 || c < kAttrBytes || c > 4096 || d != 0) [[unlikely]] return error(kEinval);
       if (!known_thread(a)) return error(kEsrch);
       uint8_t raw[kAttrBytes] = {};
       ByteWriter writer{ByteView(raw, sizeof(raw))};
@@ -599,17 +599,17 @@ uint64_t sys_sched(Process& p, SchedCall call, uint64_t a, uint64_t b, uint64_t 
       return p.write_user(b, ConstByteView(raw, sizeof(raw))) ? 0 : error(kEfault);
     }
     case SchedCall::SetAttr: {      // (pid, attr, flags)
-      if (int32_t(a) < 0 || b == 0 || c != 0) return error(kEinval);
+      if (int32_t(a) < 0 || b == 0 || c != 0) [[unlikely]] return error(kEinval);
       if (!known_thread(a)) return error(kEsrch);
       uint8_t raw[kAttrBytes];
-      if (!p.read_user(b, ByteView(raw, sizeof(raw)))) return error(kEfault);
+      if (!p.read_user(b, ByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
       ByteReader reader{ConstByteView(raw, sizeof(raw))};
       const uint32_t size = reader.le32(), policy = reader.le32();
       const uint64_t sched_flags = reader.le64();
       const int32_t nice = int32_t(reader.le32());
       const uint32_t priority = reader.le32();
-      if (size != 0 && size < kAttrBytes) return error(kEinval);
-      if (!valid(policy, priority) || policy == kDeadline) return error(kEinval);
+      if (size != 0 && size < kAttrBytes) [[unlikely]] return error(kEinval);
+      if (!valid(policy, priority) || policy == kDeadline) [[unlikely]] return error(kEinval);
       s.policy = policy;
       s.realtime_priority = priority;
       s.nice = nice < -20 ? -20 : nice > 19 ? 19 : nice;
@@ -622,16 +622,16 @@ uint64_t sys_sched(Process& p, SchedCall call, uint64_t a, uint64_t b, uint64_t 
 }
 
 uint64_t sys_sched_setaffinity(Process& p, uint64_t pid, uint64_t size, uint64_t mask_address) {
-  if (int32_t(pid) < 0) return error(kEinval);
+  if (int32_t(pid) < 0) [[unlikely]] return error(kEinval);
   uint8_t raw[8] = {};
   const uint64_t n = size < sizeof(raw) ? size : sizeof(raw);
-  if (n != 0 && !p.read_user(mask_address, ByteView(raw, n))) return error(kEfault);
+  if (n != 0 && !p.read_user(mask_address, ByteView(raw, n))) [[unlikely]] return error(kEfault);
   ByteReader reader{ConstByteView(raw, sizeof(raw))};
   uint64_t mask = reader.le64();
   IProcessRuntime* runtime = p.runtime();
   const uint32_t cpus = runtime ? runtime->processor_count() : 1;
   mask &= cpus >= 64 ? kInfinity : (uint64_t{1} << cpus) - 1;
-  if (mask == 0) return error(kEinval);      // no processor that exists
+  if (mask == 0) [[unlikely]] return error(kEinval);      // no processor that exists
   if (!runtime) return 0;
   const uint64_t thread = int32_t(pid) == 0 ? runtime->current_thread_id() : uint32_t(pid);
   if (int32_t(pid) != 0 && uint32_t(pid) != uint32_t(p.id())) {
@@ -646,8 +646,8 @@ uint64_t sys_sched_setaffinity(Process& p, uint64_t pid, uint64_t size, uint64_t
 
 uint64_t sys_getcpu(Process& p, uint64_t cpu, uint64_t node) {
   const uint32_t current = p.runtime() ? p.runtime()->current_processor() : 0;
-  if (cpu != 0 && !p.write_user_u32(cpu, current)) return error(kEfault);
-  if (node != 0 && !p.write_user_u32(node, 0)) return error(kEfault);
+  if (cpu != 0 && !p.write_user_u32(cpu, current)) [[unlikely]] return error(kEfault);
+  if (node != 0 && !p.write_user_u32(node, 0)) [[unlikely]] return error(kEfault);
   return 0;
 }
 
@@ -662,17 +662,17 @@ uint64_t sys_prctl(Process& p, UserArch arch, uint64_t option, uint64_t a, uint6
   LinuxProcessState& s = p.linux_state();
   auto store = [&](uint32_t value) { return p.write_user_u32(a, value) ? uint64_t{0} : error(kEfault); };
   switch (option) {
-    case 1: if (a > LinuxProcessState::kSignals) return error(kEinval); s.parent_death_signal = uint32_t(a); return 0;      // PR_SET_PDEATHSIG
+    case 1: if (a > LinuxProcessState::kSignals) [[unlikely]] return error(kEinval); s.parent_death_signal = uint32_t(a); return 0;      // PR_SET_PDEATHSIG
     case 2: return store(s.parent_death_signal);                                                                             // PR_GET_PDEATHSIG
     case 3: return s.dumpable;                                                                                               // PR_GET_DUMPABLE
-    case 4: if (a > 1) return error(kEinval); s.dumpable = uint32_t(a); return 0;                                           // PR_SET_DUMPABLE
+    case 4: if (a > 1) [[unlikely]] return error(kEinval); s.dumpable = uint32_t(a); return 0;                                           // PR_SET_DUMPABLE
     case 7: return s.keep_capabilities;                                                                                      // PR_GET_KEEPCAPS
-    case 8: if (a > 1) return error(kEinval); s.keep_capabilities = uint32_t(a); return 0;                                  // PR_SET_KEEPCAPS
+    case 8: if (a > 1) [[unlikely]] return error(kEinval); s.keep_capabilities = uint32_t(a); return 0;                                  // PR_SET_KEEPCAPS
     case 15: {      // PR_SET_NAME: up to 15 characters and a NUL
       char name[16] = {};
       for (uint32_t i = 0; i < 15; ++i) {
         uint8_t c = 0;
-        if (!p.read_user(a + i, ByteView(&c, 1))) return error(kEfault);
+        if (!p.read_user(a + i, ByteView(&c, 1))) [[unlikely]] return error(kEfault);
         if (c == 0) break;
         name[i] = char(c);
       }
@@ -702,7 +702,7 @@ uint64_t sys_prctl(Process& p, UserArch arch, uint64_t option, uint64_t a, uint6
     case 30: return s.timer_slack_ns;                         // PR_GET_TIMERSLACK
     case 36: s.child_subreaper = a ? 1 : 0; return 0;         // PR_SET_CHILD_SUBREAPER
     case 37: return store(s.child_subreaper);                 // PR_GET_CHILD_SUBREAPER
-    case 38: if (a != 1) return error(kEinval); s.no_new_privileges = 1; return 0;      // PR_SET_NO_NEW_PRIVS
+    case 38: if (a != 1) [[unlikely]] return error(kEinval); s.no_new_privileges = 1; return 0;      // PR_SET_NO_NEW_PRIVS
     case 39: return s.no_new_privileges;                      // PR_GET_NO_NEW_PRIVS
     case 41: s.thp_disable = a ? 1 : 0; return 0;             // PR_SET_THP_DISABLE
     case 42: return s.thp_disable;                            // PR_GET_THP_DISABLE
@@ -716,16 +716,16 @@ uint64_t sys_prctl(Process& p, UserArch arch, uint64_t option, uint64_t a, uint6
 
 uint64_t sys_membarrier(Process& p, uint64_t command, uint64_t flags) {
   constexpr uint64_t kQuery = 0, kGlobal = 1, kPrivateExpedited = 8, kRegisterPrivateExpedited = 16;
-  if (flags != 0) return error(kEinval);
+  if (flags != 0) [[unlikely]] return error(kEinval);
   if (command == kQuery) return kGlobal | kPrivateExpedited | kRegisterPrivateExpedited;
   if (command == kRegisterPrivateExpedited) return 0;
-  if (command != kGlobal && command != kPrivateExpedited) return error(kEinval);
+  if (command != kGlobal && command != kPrivateExpedited) [[unlikely]] return error(kEinval);
   if (p.runtime()) p.runtime()->flush_write_buffers();      // every core has passed a barrier when this returns
   return 0;
 }
 
 uint64_t sys_set_robust_list(Process& p, uint64_t head, uint64_t size) {
-  if (size != 24) return error(kEinval);      // sizeof(struct robust_list_head)
+  if (size != 24) [[unlikely]] return error(kEinval);      // sizeof(struct robust_list_head)
   LinuxProcessState::Thread& thread = thread_state(p);
   thread.robust_head = head;
   thread.robust_size = size;
@@ -733,7 +733,7 @@ uint64_t sys_set_robust_list(Process& p, uint64_t head, uint64_t size) {
 }
 
 uint64_t sys_get_robust_list(Process& p, uint64_t pid, uint64_t head_at, uint64_t size_at) {
-  if (int32_t(pid) < 0) return error(kEinval);
+  if (int32_t(pid) < 0) [[unlikely]] return error(kEinval);
   const LinuxProcessState::Thread* thread = nullptr;
   if (int32_t(pid) == 0) {
     thread = &thread_state(p);
@@ -777,7 +777,7 @@ bool pidfd_ready(Process& p, uint64_t pid) {
 // pidfd_open(pid, flags): PIDFD_NONBLOCK (O_NONBLOCK) is kept for waitid(P_PIDFD); a descriptor for a single thread (PIDFD_THREAD) is not to be had.
 uint64_t sys_pidfd_open(Process& p, uint64_t pid, uint64_t flags) {
   constexpr uint64_t kNonBlock = 0x800;
-  if ((flags & ~kNonBlock) != 0 || int32_t(pid) <= 0) return error(kEinval);
+  if ((flags & ~kNonBlock) != 0 || int32_t(pid) <= 0) [[unlikely]] return error(kEinval);
   if (!process_there(p, uint32_t(pid))) return error(kEsrch);
   return open_linked(p, UnixType::Pidfd, uint32_t(pid), 0, true, (flags & kNonBlock) != 0);      // (always close-on-exec)
 }
@@ -785,11 +785,11 @@ uint64_t sys_pidfd_open(Process& p, uint64_t pid, uint64_t flags) {
 // pidfd_send_signal(pidfd, signal, siginfo_t*, flags): kill() by descriptor. (A siginfo of the caller's making is not kept, as with rt_sigqueueinfo.)
 uint64_t sys_pidfd_send_signal(Process& p, uint64_t fd, uint64_t signal, uint64_t info, uint64_t flags) {
   uint64_t pid = 0;
-  if (!pidfd_process(p, fd, &pid)) return error(kEbadf);
-  if (flags != 0) return error(kEinval);
+  if (!pidfd_process(p, fd, &pid)) [[unlikely]] return error(kEbadf);
+  if (flags != 0) [[unlikely]] return error(kEinval);
   if (info != 0) {
     uint8_t probe[16];
-    if (!p.read_user(info, ByteView(probe, sizeof(probe)))) return error(kEfault);
+    if (!p.read_user(info, ByteView(probe, sizeof(probe)))) [[unlikely]] return error(kEfault);
   }
   return sys_kill(p, pid, signal);
 }
@@ -797,10 +797,10 @@ uint64_t sys_pidfd_send_signal(Process& p, uint64_t fd, uint64_t signal, uint64_
 // pidfd_getfd(pidfd, fd, flags): a copy of another process's descriptor. Only of the caller's own: nothing here may reach into another process.
 uint64_t sys_pidfd_getfd(Process& p, uint64_t fd, uint64_t target, uint64_t flags) {
   uint64_t pid = 0;
-  if (!pidfd_process(p, fd, &pid)) return error(kEbadf);
-  if (flags != 0) return error(kEinval);
+  if (!pidfd_process(p, fd, &pid)) [[unlikely]] return error(kEbadf);
+  if (flags != 0) [[unlikely]] return error(kEinval);
   if (pid != p.id()) return error(process_there(p, pid) ? kEperm : kEsrch);
-  if (p.files().kind(target) == DescriptorKind::Closed) return error(kEbadf);
+  if (p.files().kind(target) == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
   const uint64_t copy = sys_dup(p, target);
   if (int64_t(copy) >= 0) p.files().set_close_on_exec(copy, true);
   return copy;

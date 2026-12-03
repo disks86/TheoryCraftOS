@@ -106,7 +106,7 @@ int32_t ListView::add_column(StringView title, int32_t width, Align align) {
   UiGuard lock(this);
   if (model_.row_count() > 0) return -1;
   Column column{String(allocator()), width < kMinColumnWidth ? kMinColumnWidth : width, align};
-  if (!column.title.assign(title) || !columns_.push_back(util::move(column))) return -1;
+  if (!column.title.assign(title) || !columns_.push_back(util::move(column))) [[unlikely]] return -1;
   model_.set_column_count(static_cast<uint32_t>(columns_.count()));
   update_scroll_bars();
   invalidate();
@@ -132,7 +132,7 @@ int32_t ListView::add_item(const StringView* cells, uint32_t count, ItemIcon ico
   if (columns_.count() == 0) return -1;
   const int32_t row = model_.add_row(cells, count);
   if (row < 0) return -1;
-  if (!icons_.push_back(static_cast<uint8_t>(icon)) || !marks_.push_back(0)) {
+  if (!icons_.push_back(static_cast<uint8_t>(icon)) || !marks_.push_back(0)) [[unlikely]] {
     if (icons_.count() > static_cast<uint64_t>(row)) icons_.remove_at(icons_.count() - 1);
     model_.remove_row(static_cast<uint32_t>(row));
     return -1;
@@ -704,7 +704,7 @@ bool ListView::copy_selected_item() {
   String line(allocator()), cell(allocator());
   for (uint32_t c = 0; c < columns_.count(); ++c) {
     model_.cell_text(static_cast<uint32_t>(selected_), c, &cell);
-    if ((c > 0 && !line.push_back('\t')) || !line.append(cell.view())) return false;
+    if ((c > 0 && !line.push_back('\t')) || !line.append(cell.view())) [[unlikely]] return false;
   }
   return clipboard()->set_text(line.view());
 }

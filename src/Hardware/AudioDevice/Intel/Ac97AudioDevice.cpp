@@ -94,7 +94,7 @@ bool Ac97AudioDevice::initialize() {
   }
 
   // Reset the PCM-out box and point it at the descriptor list.
-  if (!reset_box(kPoBase)) {
+  if (!reset_box(kPoBase)) [[unlikely]] {
     shutdown();
     return false;
   }

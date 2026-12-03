@@ -216,7 +216,7 @@ struct PageFrameAllocator::Area {
     const uint32_t start = hint >= first && hint < first + count ? hint - first : 0;
     for (uint32_t i = 0; i < count; ++i) {
       const uint32_t f = place_in_chunk(first + (start + i) % count, n, align);
-      if (f != kNone) return f;
+      if (f != kNone) [[unlikely]] return f;
     }
     return kNone;
   }
@@ -260,7 +260,7 @@ struct PageFrameAllocator::Area {
         uint64_t expected = r;
         if (!cas(res, expected, r - (uint64_t{n} << 32))) continue;
         const uint32_t f = place_in_tree(t, n, align, __atomic_load_n(&s.hint[kind], __ATOMIC_RELAXED));
-        if (f != kNone) {
+        if (f != kNone) [[unlikely]] {
           __atomic_store_n(&s.hint[kind], f / kChunk, __ATOMIC_RELAXED);
           return f;
         }
@@ -281,7 +281,7 @@ struct PageFrameAllocator::Area {
       const uint32_t t = (spread + i) % trees;
       if (!take_accounting(t, n)) continue;
       const uint32_t f = place_in_tree(t, n, align, t * kTree);
-      if (f != kNone) return f;
+      if (f != kNone) [[unlikely]] return f;
       tree_add(t, n);
     }
     return kNone;
@@ -349,7 +349,7 @@ struct PageFrameAllocator::Area {
     if (n <= kChunk && align <= kChunk) {
       const uint32_t kind = n <= 64 && align <= 64 ? kSmall : kMedium;
       const uint32_t f = alloc_reserved(slot, kind, n, static_cast<uint32_t>(align));
-      if (f != kNone) return f;
+      if (f != kNone) [[unlikely]] return f;
     }
     return alloc_run(n, align);
   }
@@ -390,7 +390,7 @@ bool PageFrameAllocator::add_region(uint64_t base, uint64_t bytes, uint64_t extr
   const uint64_t first = (base + kFrame - 1) & ~(kFrame - 1);
   uint64_t last = (base + bytes) & ~(kFrame - 1);
   if (last <= first) return false;
-  if (first < kLowLimit && last > kLowLimit) return false;
+  if (first < kLowLimit && last > kLowLimit) [[unlikely]] return false;
   const uint64_t area_base = first & ~(kChunkBytes - 1);
   if ((last - area_base) / kFrame > UINT32_MAX - kChunk) last = area_base + uint64_t{UINT32_MAX - kChunk} * kFrame;   // (16 TiB per area)
 
@@ -407,7 +407,7 @@ bool PageFrameAllocator::add_region(uint64_t base, uint64_t bytes, uint64_t extr
   // Claim an entry first, so a full table fails before anything is written.
   uint32_t index = __atomic_load_n(&area_count_, __ATOMIC_ACQUIRE);
   do {
-    if (index >= kMaxAreas) return false;
+    if (index >= kMaxAreas) [[unlikely]] return false;
   } while (!cas(&area_count_, index, index + 1));
 
   for (uint64_t* w = place<uint64_t>(meta_start); w < place<uint64_t>(meta_start + meta); ++w) *w = 0;

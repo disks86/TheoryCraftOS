@@ -217,10 +217,10 @@ bool like_match(StringView s, StringView p) {
 
 bool append_hex(String* out, StringView bytes) {
   static const char kDigits[] = "0123456789abcdef";
-  if (!out->append("\\x")) return false;
+  if (!out->append("\\x")) [[unlikely]] return false;
   for (uint64_t i = 0; i < bytes.size(); ++i) {
     const uint8_t b = static_cast<uint8_t>(bytes[i]);
-    if (!out->push_back(kDigits[b >> 4]) || !out->push_back(kDigits[b & 15])) return false;
+    if (!out->push_back(kDigits[b >> 4]) || !out->push_back(kDigits[b & 15])) [[unlikely]] return false;
   }
   return true;
 }
@@ -330,14 +330,14 @@ class Exec {
   bool expect_punct(const char* p) { return accept_punct(p) || syntax(); }
   bool name(String* out) {
     if (tok_.kind != Tk::Ident && tok_.kind != Tk::Quoted) return syntax();
-    if (!out->assign(tok_.text)) return oom();
+    if (!out->assign(tok_.text)) [[unlikely]] return oom();
     advance();
     return true;
   }
 
   // --- Expressions: parsing
   int32_t add(Expr&& e) {
-    if (!pool_.push_back(util::move(e))) {
+    if (!pool_.push_back(util::move(e))) [[unlikely]] {
       oom();
       return -1;
     }
@@ -371,7 +371,7 @@ class Exec {
   bool unescape(StringView raw, String* out) {
     out->clear();
     for (uint64_t i = 0; i < raw.size(); ++i) {
-      if (!out->push_back(raw[i])) return oom();
+      if (!out->push_back(raw[i])) [[unlikely]] return oom();
       if (raw[i] == '\'' && i + 1 < raw.size() && raw[i + 1] == '\'') ++i;
     }
     return true;
@@ -404,7 +404,7 @@ class Exec {
   bool key_conflict(const Table& table, const Value* candidate, uint64_t skip_row, bool* conflict, String* detail);
   bool make_result(UniquePointer<TextResultSet>* out, TextResultSet** rs) {
     *out = UniquePointer<TextResultSet>::make(a_, a_);
-    if (!*out) return oom();
+    if (!*out) [[unlikely]] return oom();
     *rs = out->get();
     return true;
   }
@@ -670,7 +670,7 @@ bool Exec::bind(const Table* table) {
     Expr& e = pool_[i];
     if (e.op != Op::Column) continue;
     const int32_t column = table ? table->find_column(e.name.view()) : -1;
-    if (column < 0) return fail_name("42703", "column \"", e.name.view(), "\" does not exist");
+    if (column < 0) [[unlikely]] return fail_name("42703", "column \"", e.name.view(), "\" does not exist");
     e.column = static_cast<uint32_t>(column);
   }
   return true;
@@ -735,7 +735,7 @@ bool Exec::eval_arith(Op op, const Value& x, const Value& y, Value* out) {
       case Op::Mul: out->set_int(static_cast<int64_t>(ux * uy)); return true;
       default: break;
     }
-    if (ny.integer == 0) return fail("22012", "division by zero");
+    if (ny.integer == 0) [[unlikely]] return fail("22012", "division by zero");
     if (ny.integer == -1) {   // INT64_MIN / -1 does not fit
       out->set_int(op == Op::Div ? static_cast<int64_t>(0 - ux) : 0);
       return true;
@@ -751,19 +751,19 @@ bool Exec::eval_arith(Op op, const Value& x, const Value& y, Value* out) {
     case Op::Mul: out->set_real(dx * dy); return true;
     default: break;
   }
-  if (dy == 0) return fail("22012", "division by zero");
+  if (dy == 0) [[unlikely]] return fail("22012", "division by zero");
   if (op == Op::Div) {
     out->set_real(dx / dy);
     return true;
   }
   const double q = dx / dy;
-  if (q > 9.0e18 || q < -9.0e18) return fail("22003", "the remainder is out of range");
+  if (q > 9.0e18 || q < -9.0e18) [[unlikely]] return fail("22003", "the remainder is out of range");
   out->set_real(dx - static_cast<double>(static_cast<int64_t>(q)) * dy);
   return true;
 }
 
 bool Exec::eval_aggregate(const Ctx& ctx, const Expr& e, Value* out) {
-  if (!ctx.group) return fail("42803", "aggregate functions are only allowed in the list of a SELECT");
+  if (!ctx.group) [[unlikely]] return fail("42803", "aggregate functions are only allowed in the list of a SELECT");
   Ctx inner = ctx;
   inner.group = nullptr;
   int64_t count = 0;
@@ -784,7 +784,7 @@ bool Exec::eval_aggregate(const Ctx& ctx, const Expr& e, Value* out) {
     ++count;
     if (e.op == Op::Min || e.op == Op::Max) {
       if (best.is_null() || (e.op == Op::Min ? compare_values(v, best) < 0 : compare_values(v, best) > 0))
-        if (!best.copy_from(v)) return oom();
+        if (!best.copy_from(v)) [[unlikely]] return oom();
     } else if (e.op == Op::Sum || e.op == Op::Avg) {
       Value n(a_);
       if (!to_number(v, &n)) return false;
@@ -801,7 +801,7 @@ bool Exec::eval_aggregate(const Ctx& ctx, const Expr& e, Value* out) {
     case Op::Count: out->set_int(count); break;
     case Op::Min:
     case Op::Max:
-      if (!out->copy_from(best)) return oom();
+      if (!out->copy_from(best)) [[unlikely]] return oom();
       break;
     case Op::Sum:
       if (count == 0) out->set_null();
@@ -822,7 +822,7 @@ bool Exec::eval(const Ctx& ctx, int32_t i, Value* out) {
     case Op::Literal:
       return out->copy_from(e.literal) || oom();
     case Op::Column:
-      if (!ctx.table) return fail_name("42703", "column \"", e.name.view(), "\" cannot be used here");
+      if (!ctx.table) [[unlikely]] return fail_name("42703", "column \"", e.name.view(), "\" cannot be used here");
       if (!ctx.has_row) {
         out->set_null();
         return true;
@@ -889,7 +889,7 @@ bool Exec::eval(const Ctx& ctx, int32_t i, Value* out) {
         return true;
       }
       String s(a_), t(a_);
-      if (!to_text(x, &s) || !to_text(y, &t) || !s.append(t.view())) return oom();
+      if (!to_text(x, &s) || !to_text(y, &t) || !s.append(t.view())) [[unlikely]] return oom();
       return out->set_text(s.view()) || oom();
     }
     case Op::Eq: case Op::Ne: case Op::Lt: case Op::Le: case Op::Gt: case Op::Ge: {
@@ -997,7 +997,7 @@ bool Exec::coerce(Value* v, const ColumnDef& column) {
       if (v->kind == Value::Kind::Integer) {
         i = v->integer;
       } else if (v->kind == Value::Kind::Real) {
-        if (!(v->real > -9.2e18 && v->real < 9.2e18) || v->real != static_cast<double>(static_cast<int64_t>(v->real))) return bad();
+        if (!(v->real > -9.2e18 && v->real < 9.2e18) || v->real != static_cast<double>(static_cast<int64_t>(v->real))) [[unlikely]] return bad();
         i = static_cast<int64_t>(v->real);
       } else if (v->kind == Value::Kind::Text) {
         double d;
@@ -1010,7 +1010,7 @@ bool Exec::coerce(Value* v, const ColumnDef& column) {
             if (t.equals_ignore_case(w)) i = 1, found = true;
           for (const char* w : kFalse)
             if (t.equals_ignore_case(w)) i = 0, found = true;
-          if (!found) return bad();
+          if (!found) [[unlikely]] return bad();
         } else if (parse_int64(t, &i)) {
         } else if (parse_double(t, &d) && d > -9.2e18 && d < 9.2e18 && d == static_cast<double>(static_cast<int64_t>(d))) {
           i = static_cast<int64_t>(d);
@@ -1028,7 +1028,7 @@ bool Exec::coerce(Value* v, const ColumnDef& column) {
       double d;
       if (v->kind == Value::Kind::Real) return true;
       if (v->kind == Value::Kind::Integer) d = static_cast<double>(v->integer);
-      else if (v->kind != Value::Kind::Text || !parse_double(v->text.view().trimmed(), &d)) return bad();
+      else if (v->kind != Value::Kind::Text || !parse_double(v->text.view().trimmed(), &d)) [[unlikely]] return bad();
       v->set_real(d);
       return true;
     }
@@ -1082,7 +1082,7 @@ bool Exec::filter(Table* table, int32_t where, List<uint64_t>* rows) {
       if (!eval(ctx, where, &v)) return false;
       if (v.is_null() || !truthy(v)) continue;
     }
-    if (!rows->push_back(r)) return oom();
+    if (!rows->push_back(r)) [[unlikely]] return oom();
   }
   return true;
 }
@@ -1094,7 +1094,7 @@ bool Exec::eval_count(int32_t root, int64_t* out) {
   if (!eval(ctx, root, &v)) return false;
   if (v.is_null() || !to_number(v, &n)) return v.is_null() ? fail("2201W", "LIMIT and OFFSET must not be NULL") : false;
   const int64_t i = n.kind == Value::Kind::Integer ? n.integer : static_cast<int64_t>(n.real);
-  if (i < 0) return fail("2201W", "LIMIT and OFFSET must not be negative");
+  if (i < 0) [[unlikely]] return fail("2201W", "LIMIT and OFFSET must not be negative");
   *out = i;
   return true;
 }
@@ -1168,7 +1168,7 @@ bool Exec::statement(UniquePointer<TextResultSet>* out) {
     String table_name(a_);
     return name(&table_name) && describe(table_name.view(), out);
   }
-  if (kw("begin") || kw("commit") || kw("rollback") || kw("start") || kw("end")) return fail("25P01", "transactions are controlled through the connection");
+  if (kw("begin") || kw("commit") || kw("rollback") || kw("start") || kw("end")) [[unlikely]] return fail("25P01", "transactions are controlled through the connection");
   return syntax();
 }
 
@@ -1238,7 +1238,7 @@ bool Exec::create_table(UniquePointer<TextResultSet>* out) {
   String table_name(a_);
   if (!name(&table_name) || !expect_punct("(")) return false;
   UniquePointer<Table> table = UniquePointer<Table>::make(a_, a_, table_name.view());
-  if (!table) return oom();
+  if (!table) [[unlikely]] return oom();
   List<String> key_names(a_);
   for (;;) {
     if (kw("primary")) {   // PRIMARY KEY (a, b)
@@ -1253,7 +1253,7 @@ bool Exec::create_table(UniquePointer<TextResultSet>* out) {
     } else {
       ColumnDef column(a_);
       if (!name(&column.name)) return false;
-      if (table->find_column(column.name.view()) >= 0) return fail_name("42701", "column \"", column.name.view(), "\" is given twice");
+      if (table->find_column(column.name.view()) >= 0) [[unlikely]] return fail_name("42701", "column \"", column.name.view(), "\" is given twice");
       if (tok_.kind == Tk::Ident && !kw("primary") && !kw("not") && !kw("null") && !kw("default")) {
         struct Named { const char* name; DbType type; };
         static const Named kTypes[] = {
@@ -1264,7 +1264,7 @@ bool Exec::create_table(UniquePointer<TextResultSet>* out) {
         bool known = false;
         for (const Named& t : kTypes)
           if (tok_.text.equals_ignore_case(t.name)) column.type = t.type, known = true;
-        if (!known) return fail_name("42704", "type \"", tok_.text, "\" does not exist");
+        if (!known) [[unlikely]] return fail_name("42704", "type \"", tok_.text, "\" does not exist");
         advance();
         if (kw("precision") || kw("varying")) advance();
         if (accept_punct("(")) {   // (length) or (precision, scale): not used
@@ -1287,13 +1287,13 @@ bool Exec::create_table(UniquePointer<TextResultSet>* out) {
           Ctx ctx;
           if (!eval(ctx, root, &column.default_value) || !coerce(&column.default_value, column)) return false;
           column.has_default = true;
-        } else if (kw("unique") || kw("references") || kw("check") || kw("autoincrement")) {
+        } else if (kw("unique") || kw("references") || kw("check") || kw("autoincrement")) [[unlikely]] {
           return unsupported(tok_.text);
         } else {
           break;
         }
       }
-      if (!table->columns.push_back(util::move(column))) return oom();
+      if (!table->columns.push_back(util::move(column))) [[unlikely]] return oom();
     }
     if (!accept_punct(",")) break;
   }
@@ -1301,14 +1301,14 @@ bool Exec::create_table(UniquePointer<TextResultSet>* out) {
   if (table->columns.count() == 0) return syntax();
   for (uint64_t k = 0; k < key_names.count(); ++k) {
     const int32_t c = table->find_column(key_names[k].view());
-    if (c < 0) return fail_name("42703", "column \"", key_names[k].view(), "\" does not exist");
+    if (c < 0) [[unlikely]] return fail_name("42703", "column \"", key_names[k].view(), "\" does not exist");
     table->columns[c].primary_key = true;
   }
-  if (catalog_.find(table_name.view())) {
+  if (catalog_.find(table_name.view())) [[unlikely]] {
     if (if_not_exists) return tag_result(out, "CREATE TABLE", 0);
     return fail_name("42P07", "relation \"", table_name.view(), "\" already exists");
   }
-  if (!catalog_.add(util::move(table))) return oom();
+  if (!catalog_.add(util::move(table))) [[unlikely]] return oom();
   return tag_result(out, "CREATE TABLE", 0);
 }
 
@@ -1322,7 +1322,7 @@ bool Exec::drop_table(UniquePointer<TextResultSet>* out) {
   }
   String table_name(a_);
   if (!name(&table_name)) return false;
-  if (!catalog_.drop(table_name.view()) && !if_exists) return fail_name("42P01", "relation \"", table_name.view(), "\" does not exist");
+  if (!catalog_.drop(table_name.view()) && !if_exists) [[unlikely]] return fail_name("42P01", "relation \"", table_name.view(), "\" does not exist");
   return tag_result(out, "DROP TABLE", 0);
 }
 
@@ -1346,10 +1346,10 @@ bool Exec::insert(UniquePointer<TextResultSet>* out) {
       String column(a_);
       if (!name(&column)) return false;
       const int32_t c = table->find_column(column.view());
-      if (c < 0) return fail_name("42703", "column \"", column.view(), "\" does not exist");
+      if (c < 0) [[unlikely]] return fail_name("42703", "column \"", column.view(), "\" does not exist");
       for (uint64_t k = 0; k < targets.count(); ++k)
-        if (targets[k] == c) return fail_name("42701", "column \"", column.view(), "\" is given twice");
-      if (!targets.push_back(c)) return oom();
+        if (targets[k] == c) [[unlikely]] return fail_name("42701", "column \"", column.view(), "\" is given twice");
+      if (!targets.push_back(c)) [[unlikely]] return oom();
       if (!accept_punct(",")) break;
     }
     if (!expect_punct(")")) return false;
@@ -1369,11 +1369,11 @@ bool Exec::insert(UniquePointer<TextResultSet>* out) {
       if (!accept_punct(",")) break;
     }
     if (!expect_punct(")")) return false;
-    if (n != targets.count()) return fail("42601", n > targets.count() ? "INSERT has more expressions than target columns" : "INSERT has more target columns than expressions");
+    if (n != targets.count()) [[unlikely]] return fail("42601", n > targets.count() ? "INSERT has more expressions than target columns" : "INSERT has more target columns than expressions");
     ++tuples;
     if (!accept_punct(",")) break;
   }
-  if (!bind(nullptr)) return false;
+  if (!bind(nullptr)) [[unlikely]] return false;
   uint64_t inserted = 0;
   Ctx ctx;
   for (uint64_t t = 0; t < tuples; ++t) {
@@ -1381,8 +1381,8 @@ bool Exec::insert(UniquePointer<TextResultSet>* out) {
     for (uint64_t c = 0; c < cols; ++c) {
       Value v(a_);
       const ColumnDef& column = table->columns[c];
-      if (column.has_default && !v.copy_from(column.default_value)) return oom();
-      if (!row.push_back(util::move(v))) return oom();
+      if (column.has_default && !v.copy_from(column.default_value)) [[unlikely]] return oom();
+      if (!row.push_back(util::move(v))) [[unlikely]] return oom();
     }
     for (uint64_t k = 0; k < targets.count(); ++k) {
       Value v(a_);
@@ -1392,7 +1392,7 @@ bool Exec::insert(UniquePointer<TextResultSet>* out) {
     for (uint64_t c = 0; c < cols; ++c) {
       const ColumnDef& column = table->columns[c];
       if (!coerce(&row[c], column)) return false;
-      if (row[c].is_null() && (column.not_null || column.primary_key)) return fail_name("23502", "null value in column \"", column.name.view(), "\" violates the not-null constraint");
+      if (row[c].is_null() && (column.not_null || column.primary_key)) [[unlikely]] return fail_name("23502", "null value in column \"", column.name.view(), "\" violates the not-null constraint");
     }
     bool conflict = false;
     String detail(a_);
@@ -1405,14 +1405,14 @@ bool Exec::insert(UniquePointer<TextResultSet>* out) {
           bool same = true;
           for (uint64_t c = 0; c < cols && same; ++c)
             if (table->columns[c].primary_key) same = compare_values(table->at(r, c), row[c]) == 0;
-          if (!flags.push_back(same ? 1 : 0)) return oom();
+          if (!flags.push_back(same ? 1 : 0)) [[unlikely]] return oom();
         }
         table->erase_rows(flags);
       } else {
         return fail("23505", "duplicate key value violates a unique constraint", detail.view());
       }
     }
-    if (!table->add_row(row.view())) return oom();
+    if (!table->add_row(row.view())) [[unlikely]] return oom();
     ++inserted;
   }
   String tag(a_);
@@ -1423,7 +1423,7 @@ bool Exec::insert(UniquePointer<TextResultSet>* out) {
 
 bool Exec::select(UniquePointer<TextResultSet>* out) {
   advance();
-  if (kw("distinct")) return unsupported("DISTINCT");
+  if (kw("distinct")) [[unlikely]] return unsupported("DISTINCT");
   List<SelectItem> items(a_);
   for (;;) {
     SelectItem item(a_);
@@ -1439,7 +1439,7 @@ bool Exec::select(UniquePointer<TextResultSet>* out) {
         if (!name(&item.alias)) return false;
       }
     }
-    if (!items.push_back(util::move(item))) return oom();
+    if (!items.push_back(util::move(item))) [[unlikely]] return oom();
     if (!accept_punct(",")) break;
   }
   Table* table = nullptr;
@@ -1452,10 +1452,10 @@ bool Exec::select(UniquePointer<TextResultSet>* out) {
   List<SelectItem> expanded(a_);
   for (uint64_t k = 0; k < items.count(); ++k) {
     if (!items[k].star) {
-      if (!expanded.push_back(util::move(items[k]))) return oom();
+      if (!expanded.push_back(util::move(items[k]))) [[unlikely]] return oom();
       continue;
     }
-    if (!table) return fail("42601", "SELECT * needs a FROM clause");
+    if (!table) [[unlikely]] return fail("42601", "SELECT * needs a FROM clause");
     for (uint64_t c = 0; c < table->columns.count(); ++c) {
       Expr e(a_);
       e.op = Op::Column;
@@ -1470,7 +1470,7 @@ bool Exec::select(UniquePointer<TextResultSet>* out) {
     where = parse_expr();
     if (where < 0) return false;
   }
-  if (kw("group")) return unsupported("GROUP BY");
+  if (kw("group")) [[unlikely]] return unsupported("GROUP BY");
   List<OrderItem> order(a_);
   if (accept_kw("order")) {
     if (!expect_kw("by")) return false;
@@ -1478,7 +1478,7 @@ bool Exec::select(UniquePointer<TextResultSet>* out) {
       OrderItem o{-1, false};
       if (tok_.kind == Tk::Number) {   // ORDER BY 2: the second item of the list
         uint64_t n = 0;
-        if (!tok_.text.parse_uint(&n) || n == 0 || n > expanded.count()) return fail("42P10", "ORDER BY position is not in the select list");
+        if (!tok_.text.parse_uint(&n) || n == 0 || n > expanded.count()) [[unlikely]] return fail("42P10", "ORDER BY position is not in the select list");
         o.root = expanded[n - 1].root;
         advance();
       } else {
@@ -1496,7 +1496,7 @@ bool Exec::select(UniquePointer<TextResultSet>* out) {
       if (o.root < 0) return false;
       if (accept_kw("desc")) o.descending = true;
       else accept_kw("asc");
-      if (!order.push_back(o)) return oom();
+      if (!order.push_back(o)) [[unlikely]] return oom();
       if (!accept_punct(",")) break;
     }
   }
@@ -1514,7 +1514,7 @@ bool Exec::select(UniquePointer<TextResultSet>* out) {
     offset = parse_expr();
     if (offset < 0) return false;
   }
-  if (!bind(table)) return false;
+  if (!bind(table)) [[unlikely]] return false;
 
   bool aggregated = false;
   for (uint64_t k = 0; k < expanded.count(); ++k) aggregated = aggregated || has_aggregate(expanded[k].root);
@@ -1530,7 +1530,7 @@ bool Exec::select(UniquePointer<TextResultSet>* out) {
       if (!eval(ctx, where, &v)) return false;
       pass = !v.is_null() && truthy(v);
     }
-    if (pass && !matches.push_back(0)) return oom();
+    if (pass && !matches.push_back(0)) [[unlikely]] return oom();
   }
 
   const uint64_t item_count = expanded.count();
@@ -1544,14 +1544,14 @@ bool Exec::select(UniquePointer<TextResultSet>* out) {
     ctx.row = ctx.has_row ? matches[0] : 0;
     for (uint64_t k = 0; k < item_count; ++k) {
       Value v(a_);
-      if (!eval(ctx, expanded[k].root, &v) || !cells.push_back(util::move(v))) return failed_or_oom();
+      if (!eval(ctx, expanded[k].root, &v) || !cells.push_back(util::move(v))) [[unlikely]] return failed_or_oom();
     }
     out_rows = 1;
   } else {
     // Order: a sort of positions in `matches` by keys worked out once per row.
     List<uint64_t> positions(a_);
     for (uint64_t p = 0; p < matches.count(); ++p)
-      if (!positions.push_back(p)) return oom();
+      if (!positions.push_back(p)) [[unlikely]] return oom();
     if (order.count() > 0 && matches.count() > 1) {
       const uint64_t k = order.count();
       List<Value> keys(a_);
@@ -1560,7 +1560,7 @@ bool Exec::select(UniquePointer<TextResultSet>* out) {
         ctx.has_row = table != nullptr;
         for (uint64_t j = 0; j < k; ++j) {
           Value v(a_);
-          if (!eval(ctx, order[j].root, &v) || !keys.push_back(util::move(v))) return failed_or_oom();
+          if (!eval(ctx, order[j].root, &v) || !keys.push_back(util::move(v))) [[unlikely]] return failed_or_oom();
         }
       }
       auto before = [&](uint64_t x, uint64_t y) {   // does position x sort before position y?
@@ -1577,7 +1577,7 @@ bool Exec::select(UniquePointer<TextResultSet>* out) {
       };
       List<uint64_t> scratch(a_);
       for (uint64_t p = 0; p < positions.count(); ++p)
-        if (!scratch.push_back(0)) return oom();
+        if (!scratch.push_back(0)) [[unlikely]] return oom();
       const uint64_t n = positions.count();
       for (uint64_t width = 1; width < n; width *= 2) {   // a merge sort, which keeps equal rows in their order
         for (uint64_t lo = 0; lo < n; lo += 2 * width) {
@@ -1600,7 +1600,7 @@ bool Exec::select(UniquePointer<TextResultSet>* out) {
       ctx.has_row = table != nullptr;
       for (uint64_t k = 0; k < item_count; ++k) {
         Value v(a_);
-        if (!eval(ctx, expanded[k].root, &v) || !cells.push_back(util::move(v))) return failed_or_oom();
+        if (!eval(ctx, expanded[k].root, &v) || !cells.push_back(util::move(v))) [[unlikely]] return failed_or_oom();
       }
       ++out_rows;
     }
@@ -1621,10 +1621,10 @@ bool Exec::select(UniquePointer<TextResultSet>* out) {
     else if (e.op == Op::Column) column_name.assign(e.name.view());
     else if (is_aggregate(e.op)) column_name.assign(e.op == Op::Count ? "count" : e.op == Op::Sum ? "sum" : e.op == Op::Avg ? "avg" : e.op == Op::Min ? "min" : "max");
     else column_name.assign("?column?");
-    if (!types.push_back(type) || !rs->add_column(column_name.view(), type)) return oom();
+    if (!types.push_back(type) || !rs->add_column(column_name.view(), type)) [[unlikely]] return oom();
   }
   for (uint64_t r = 0; r < out_rows; ++r) {
-    if (!rs->begin_row()) return oom();
+    if (!rs->begin_row()) [[unlikely]] return oom();
     for (uint64_t k = 0; k < item_count; ++k)
       if (!render(rs, cells[r * item_count + k], types[k])) return false;
   }
@@ -1647,7 +1647,7 @@ bool Exec::update(UniquePointer<TextResultSet>* out) {
     String column(a_);
     if (!name(&column)) return false;
     const int32_t c = table->find_column(column.view());
-    if (c < 0) return fail_name("42703", "column \"", column.view(), "\" does not exist");
+    if (c < 0) [[unlikely]] return fail_name("42703", "column \"", column.view(), "\" does not exist");
     if (!(at_punct("=") || at_punct("=="))) return syntax();
     advance();
     const int32_t root = parse_expr();
@@ -1659,7 +1659,7 @@ bool Exec::update(UniquePointer<TextResultSet>* out) {
     where = parse_expr();
     if (where < 0) return false;
   }
-  if (!bind(table)) return false;
+  if (!bind(table)) [[unlikely]] return false;
   List<uint64_t> matches(a_);
   if (!filter(table, where, &matches)) return false;
   // New values are worked out from the old rows first, so that SET a = b, b = a swaps.
@@ -1672,14 +1672,14 @@ bool Exec::update(UniquePointer<TextResultSet>* out) {
     ctx.has_row = true;
     for (uint64_t c = 0; c < cols; ++c) {
       Value v(a_);
-      if (!v.copy_from(table->at(ctx.row, c)) || !fresh.push_back(util::move(v))) return oom();
+      if (!v.copy_from(table->at(ctx.row, c)) || !fresh.push_back(util::move(v))) [[unlikely]] return oom();
     }
     for (uint64_t k = 0; k < columns.count(); ++k) {
       Value v(a_);
       if (!eval(ctx, roots[k], &v)) return false;
       const ColumnDef& column = table->columns[columns[k]];
       if (!coerce(&v, column)) return false;
-      if (v.is_null() && (column.not_null || column.primary_key)) return fail_name("23502", "null value in column \"", column.name.view(), "\" violates the not-null constraint");
+      if (v.is_null() && (column.not_null || column.primary_key)) [[unlikely]] return fail_name("23502", "null value in column \"", column.name.view(), "\" violates the not-null constraint");
       fresh[m * cols + columns[k]] = util::move(v);
     }
   }
@@ -1690,7 +1690,7 @@ bool Exec::update(UniquePointer<TextResultSet>* out) {
       bool conflict = false;
       String detail(a_);
       if (!key_conflict(*table, &table->at(matches[m], 0), matches[m], &conflict, &detail)) return false;
-      if (conflict) return fail("23505", "duplicate key value violates a unique constraint", detail.view());
+      if (conflict) [[unlikely]] return fail("23505", "duplicate key value violates a unique constraint", detail.view());
     }
   }
   String tag(a_);
@@ -1711,12 +1711,12 @@ bool Exec::remove_rows(UniquePointer<TextResultSet>* out) {
     where = parse_expr();
     if (where < 0) return false;
   }
-  if (!bind(table)) return false;
+  if (!bind(table)) [[unlikely]] return false;
   List<uint64_t> matches(a_);
   if (!filter(table, where, &matches)) return false;
   List<uint8_t> flags(a_);
   for (uint64_t r = 0; r < table->row_count(); ++r)
-    if (!flags.push_back(0)) return oom();
+    if (!flags.push_back(0)) [[unlikely]] return oom();
   for (uint64_t m = 0; m < matches.count(); ++m) flags[matches[m]] = 1;
   table->erase_rows(flags);
   String tag(a_);
@@ -1743,7 +1743,7 @@ DbStatus run_sql(Catalog& catalog, IAllocator& allocator, StringView sql, ArrayV
     }
     if (t.kind == Tk::Param) ++markers;
   }
-  if (markers != params.size()) {
+  if (markers != params.size()) [[unlikely]] {
     String m(allocator);
     m.assign("the statement has ");
     m.append_uint(markers);
@@ -1769,7 +1769,7 @@ DbStatus run_sql(Catalog& catalog, IAllocator& allocator, StringView sql, ArrayV
   *changed = exec.changed;
   if (!*result) {
     *result = UniquePointer<TextResultSet>::make(allocator, allocator);
-    if (!*result) {
+    if (!*result) [[unlikely]] {
       error->set(DbStatus::OutOfMemory, "out of memory");
       return DbStatus::OutOfMemory;
     }

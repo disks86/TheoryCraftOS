@@ -49,7 +49,7 @@ TbNvmResult TbDmaPort::request(uint32_t in, uint32_t timeout_us) {
   using namespace tb_nvm;
   if (port_ == 0) return TbNvmResult::NoDmaPort;
   TbNvmResult r = write_dwords(kDmaPortCap + kMailIn, ArrayView<const uint32_t>(&in, 1), kTimeoutUs);
-  if (r != TbNvmResult::Ok) return r;
+  if (r != TbNvmResult::Ok) [[unlikely]] return r;
   bool done = false;
   for (uint32_t waited = 0; waited < timeout_us && !done; waited += 100) {
     uint32_t value = 0;
@@ -61,7 +61,7 @@ TbNvmResult TbDmaPort::request(uint32_t in, uint32_t timeout_us) {
   if (!done) return TbNvmResult::Timeout;
   uint32_t out = 0;
   r = read_dwords(kDmaPortCap + kMailOut, ArrayView<uint32_t>(&out, 1), kTimeoutUs);
-  if (r != TbNvmResult::Ok) return r;
+  if (r != TbNvmResult::Ok) [[unlikely]] return r;
   switch (out & kOutStatusMask) {
     case kStatusCompleted: return TbNvmResult::Ok;
     case kStatusErrAuth: return TbNvmResult::Auth;
@@ -72,21 +72,21 @@ TbNvmResult TbDmaPort::request(uint32_t in, uint32_t timeout_us) {
 
 TbNvmResult TbDmaPort::read_block(uint32_t dword_address, ArrayView<uint32_t> out) {
   using namespace tb_nvm;
-  if (out.size() == 0 || out.size() > kMailDataDwords || dword_address > kInAddressMask) return TbNvmResult::BadRequest;
+  if (out.size() == 0 || out.size() > kMailDataDwords || dword_address > kInAddressMask) [[unlikely]] return TbNvmResult::BadRequest;
   uint32_t in = kCmdFlashRead << kInCmdShift;
   if (out.size() < kMailDataDwords) in |= (static_cast<uint32_t>(out.size()) & kInDwordsMask) << kInDwordsShift;   // (16 is a zero field)
   in |= (dword_address & kInAddressMask) << kInAddressShift;
   in |= kInRequest;
   const TbNvmResult r = request(in, kTimeoutUs);
-  if (r != TbNvmResult::Ok) return r;
+  if (r != TbNvmResult::Ok) [[unlikely]] return r;
   return read_dwords(kDmaPortCap + kMailData, out, kTimeoutUs);
 }
 
 TbNvmResult TbDmaPort::write_block(uint32_t dword_address, ArrayView<const uint32_t> data) {
   using namespace tb_nvm;
-  if (data.size() == 0 || data.size() > kMailDataDwords || dword_address > kInAddressMask) return TbNvmResult::BadRequest;
+  if (data.size() == 0 || data.size() > kMailDataDwords || dword_address > kInAddressMask) [[unlikely]] return TbNvmResult::BadRequest;
   const TbNvmResult r = write_dwords(kDmaPortCap + kMailData, data, kTimeoutUs);   // the block into MAIL_DATA, then the command
-  if (r != TbNvmResult::Ok) return r;
+  if (r != TbNvmResult::Ok) [[unlikely]] return r;
   uint32_t in = kCmdFlashWrite << kInCmdShift;
   in |= ((static_cast<uint32_t>(data.size()) - 1) & kInDwordsMask) << kInDwordsShift;
   in |= (dword_address & kInAddressMask) << kInAddressShift;
@@ -108,14 +108,14 @@ TbNvmResult TbDmaPort::flash_read(uint32_t address, ByteView out) {
       r = read_block(address / 4, ArrayView<uint32_t>(block, dwords));
       if (r == TbNvmResult::Ok || r == TbNvmResult::BadRequest || r == TbNvmResult::NoDmaPort) break;
     }
-    if (r != TbNvmResult::Ok) return r;
+    if (r != TbNvmResult::Ok) [[unlikely]] return r;
     uint8_t bytes[kBlockBytes];
     for (uint32_t i = 0; i < dwords; ++i)
       for (uint32_t k = 0; k < 4; ++k) bytes[i * 4 + k] = static_cast<uint8_t>(block[i] >> (8 * k));   // (little endian words)
     const uint32_t take = nbytes - offset;
     for (uint32_t i = 0; i < take; ++i) out[done + i] = bytes[offset + i];
     done += take;
-    if (address > 0xFFFFFFFFu - take) return TbNvmResult::BadRequest;
+    if (address > 0xFFFFFFFFu - take) [[unlikely]] return TbNvmResult::BadRequest;
     address += take;
   }
   return TbNvmResult::Ok;
@@ -123,7 +123,7 @@ TbNvmResult TbDmaPort::flash_read(uint32_t address, ByteView out) {
 
 TbNvmResult TbDmaPort::flash_write(uint32_t address, ConstByteView data) {
   using namespace tb_nvm;
-  if ((address & 3) != 0 || (data.size() & 3) != 0) return TbNvmResult::BadRequest;
+  if ((address & 3) != 0 || (data.size() & 3) != 0) [[unlikely]] return TbNvmResult::BadRequest;
   uint64_t done = 0;
   while (done < data.size()) {
     const uint64_t left = data.size() - done;
@@ -136,9 +136,9 @@ TbNvmResult TbDmaPort::flash_write(uint32_t address, ConstByteView data) {
       if (r != TbNvmResult::Timeout) break;                    // (only a timeout is tried again; a refusal would be refused again)
     }
     if (r == TbNvmResult::Timeout) r = TbNvmResult::Failed;
-    if (r != TbNvmResult::Ok) return r;
+    if (r != TbNvmResult::Ok) [[unlikely]] return r;
     done += nbytes;
-    if (address > 0xFFFFFFFFu - nbytes) return TbNvmResult::BadRequest;
+    if (address > 0xFFFFFFFFu - nbytes) [[unlikely]] return TbNvmResult::BadRequest;
     address += nbytes;
   }
   return TbNvmResult::Ok;
@@ -165,13 +165,13 @@ uint32_t load_le32(ConstByteView image, uint64_t offset) {
 
 bool tb_nvm_validate_image(ConstByteView image, uint16_t device_id, bool safe_mode, uint32_t* data_start) {
   using namespace tb_nvm;
-  if (image.size() < kMinImage || image.size() > kMaxImage) return false;
+  if (image.size() < kMinImage || image.size() > kMaxImage) [[unlikely]] return false;
   // The first dword's low 24 bits point to the digital section; the section's device id and its size have to be inside the image.
   const uint32_t header = load_le32(image, 0) & 0xFFFFFF;
-  if (header > image.size() || image.size() - header <= kDeviceId + 2) return false;
+  if (header > image.size() || image.size() - header <= kDeviceId + 2) [[unlikely]] return false;
   if ((header & 0xFFF) != 0) return false;                                    // (4 KiB aligned)
   const uint32_t section_size = image[header] | (uint32_t{image[header + 1]} << 8);
-  if (section_size >= image.size()) return false;
+  if (section_size >= image.size()) [[unlikely]] return false;
   if (!safe_mode) {
     const uint32_t image_device = image[header + kDeviceId] | (uint32_t{image[header + kDeviceId + 1]} << 8);
     if (image_device != device_id) return false;                              // an image for another controller
@@ -184,12 +184,12 @@ TbNvmResult tb_nvm_read_version(TbDmaPort& port, TbNvmVersion* out) {
   using namespace tb_nvm;
   uint8_t word[4];
   TbNvmResult r = port.flash_read(kFlashSize, ByteView(word, sizeof word));
-  if (r != TbNvmResult::Ok) return r;
+  if (r != TbNvmResult::Ok) [[unlikely]] return r;
   const uint32_t size = word[0] | (uint32_t{word[1]} << 8);
   const uint32_t area = ((1024u * 1024u) << (size & 7)) / 8;
   const uint32_t active = area > kHeaderBytes ? (area - kHeaderBytes) / 2 : 0;
   r = port.flash_read(kVersion, ByteView(word, sizeof word));
-  if (r != TbNvmResult::Ok) return r;
+  if (r != TbNvmResult::Ok) [[unlikely]] return r;
   const uint32_t value = word[0] | (uint32_t{word[1]} << 8) | (uint32_t{word[2]} << 16) | (uint32_t{word[3]} << 24);
   out->major = static_cast<uint8_t>(value >> 16);
   out->minor = static_cast<uint8_t>(value >> 8);
@@ -199,9 +199,9 @@ TbNvmResult tb_nvm_read_version(TbDmaPort& port, TbNvmVersion* out) {
 
 TbNvmResult tb_nvm_update(TbDmaPort& port, ConstByteView image, uint16_t device_id, bool safe_mode) {
   uint32_t start = 0;
-  if (!tb_nvm_validate_image(image, device_id, safe_mode, &start)) return TbNvmResult::BadImage;
+  if (!tb_nvm_validate_image(image, device_id, safe_mode, &start)) [[unlikely]] return TbNvmResult::BadImage;
   const TbNvmResult written = port.flash_write(0, image.subview(start));
-  if (written != TbNvmResult::Ok) return written;
+  if (written != TbNvmResult::Ok) [[unlikely]] return written;
   // A timeout is what a controller that is restarting looks like: the update is on its way.
   const TbNvmResult auth = port.update_auth();
   return auth == TbNvmResult::Timeout ? TbNvmResult::Ok : auth;

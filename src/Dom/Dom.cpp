@@ -53,9 +53,9 @@ Document::~Document() {
 Node* Document::make(NodeType type, StringView name) {
   if (nodes_.count() >= kMaxNodes) return nullptr;
   void* mem = allocator_.allocate(sizeof(Node));
-  if (!mem) return nullptr;
+  if (!mem) [[unlikely]] return nullptr;
   Node* n = new (mem) Node(allocator_, type, this);
-  if (!nodes_.push_back(n)) {
+  if (!nodes_.push_back(n)) [[unlikely]] {
     n->~Node();
     allocator_.deallocate(mem);
     return nullptr;
@@ -82,7 +82,7 @@ Node* Document::create_comment(StringView data) {
 
 Node* Document::create_doctype(StringView name, StringView public_id, StringView system_id) {
   Node* n = create_comment(public_id);
-  if (!n) return nullptr;
+  if (!n) [[unlikely]] return nullptr;
   n->dom_type = 10;
   n->name.assign(name);
   n->qname.assign(system_id);
@@ -321,7 +321,7 @@ static DomError check_insertion(const Node* parent, const Node* node, const Node
 DomError check_insert(const Node* parent, const Node* child, const Node* reference) { return check_insertion(parent, child, reference, nullptr); }
 
 DomError insert_before(Node* parent, Node* child, Node* reference) {
-  if (const DomError e = check_insertion(parent, child, reference, nullptr); e != DomError::None) return e;
+  if (const DomError e = check_insertion(parent, child, reference, nullptr); e != DomError::None) [[unlikely]] return e;
   if (reference == child) reference = child->next;
   if (child->type == NodeType::Fragment) {
     MutationGroup group(parent->owner);
@@ -348,7 +348,7 @@ DomError remove_child(Node* parent, Node* child) {
 }
 
 DomError replace_child(Node* parent, Node* child, Node* old_child) {
-  if (const DomError e = check_insertion(parent, child, nullptr, old_child); e != DomError::None) return e;
+  if (const DomError e = check_insertion(parent, child, nullptr, old_child); e != DomError::None) [[unlikely]] return e;
   Node* reference = old_child->next == child ? child->next : old_child->next;
   // (the order of the standard: the new child leaves where it was, the old one goes, the new one comes in; an observer gets the last two as one record)
   if (child->type != NodeType::Fragment) unlink(child, false);
@@ -378,7 +378,7 @@ Node* clone_into(Document& doc, Node* node, bool deep) {
         copy->qname.assign(node->qname.view());
         for (uint64_t i = 0; i < node->attrs.count(); ++i) {
           if (set_attribute(copy, node->attrs[i].name.view(), node->attrs[i].value.view()) != DomError::None) return nullptr;
-          if (!node->attrs[i].ns.empty() && !copy->attrs[copy->attrs.count() - 1].ns.assign(node->attrs[i].ns.view())) return nullptr;
+          if (!node->attrs[i].ns.empty() && !copy->attrs[copy->attrs.count() - 1].ns.assign(node->attrs[i].ns.view())) [[unlikely]] return nullptr;
         }
       }
       if (copy && node->is_tag("template")) {
@@ -543,7 +543,7 @@ DomError set_attribute(Node* e, StringView name, StringView value) {
     String old(e->owner->allocator());
     old.assign(e->attrs[static_cast<uint64_t>(i)].value.view());
     const bool same = old.view().equals(value);
-    if (!e->attrs[static_cast<uint64_t>(i)].value.assign(value)) return DomError::OutOfMemory;
+    if (!e->attrs[static_cast<uint64_t>(i)].value.assign(value)) [[unlikely]] return DomError::OutOfMemory;
     record_attribute(e, name, &old);
     if (same) return DomError::None;   // (writing the value it already has changes nothing on screen: no new version, so no relayout)
   } else {
@@ -552,11 +552,11 @@ DomError set_attribute(Node* e, StringView name, StringView value) {
     // (names are lowercased only on elements of HTML: an svg keeps viewBox, also in a copy made with cloneNode)
     const bool keeps_case = e->ns_set && !e->ns.view().equals("http://www.w3.org/1999/xhtml");
     if (keeps_case) {
-      if (!a.name.assign(name)) return DomError::OutOfMemory;
+      if (!a.name.assign(name)) [[unlikely]] return DomError::OutOfMemory;
     } else {
       lowercase_into(name, &a.name);
     }
-    if (!a.value.assign(value) || !e->attrs.push_back(util::move(a))) return DomError::OutOfMemory;
+    if (!a.value.assign(value) || !e->attrs.push_back(util::move(a))) [[unlikely]] return DomError::OutOfMemory;
     record_attribute(e, name, nullptr);
   }
   touch_attribute(e, name);
@@ -610,7 +610,7 @@ DomError set_text_content(Node* node, StringView text) {
       node->owner->record(util::move(m));
     }
     const bool same = node->data.view().equals(text);
-    if (!node->data.assign(text)) return DomError::OutOfMemory;
+    if (!node->data.assign(text)) [[unlikely]] return DomError::OutOfMemory;
     if (!same) touch(node);
     return DomError::None;
   }
@@ -622,14 +622,14 @@ DomError set_text_content(Node* node, StringView text) {
   Node* t = nullptr;
   if (!text.empty()) {
     t = node->owner->create_text(text);
-    if (!t) return DomError::OutOfMemory;
+    if (!t) [[unlikely]] return DomError::OutOfMemory;
   }
   return replace_children(node, t);
 }
 
 DomError replace_children(Node* node, Node* child) {
   if (child) {
-    if (const DomError e = check_insertion(node, child, nullptr, nullptr); e != DomError::None) return e;
+    if (const DomError e = check_insertion(node, child, nullptr, nullptr); e != DomError::None) [[unlikely]] return e;
   }
   MutationGroup group(node->owner);
   while (node->first_child) unlink(node->first_child);

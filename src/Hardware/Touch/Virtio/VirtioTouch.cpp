@@ -21,7 +21,7 @@
 namespace hardware {
 
 bool VirtioTouch::initialize() {
-  if (!device_.initialize()) return false;
+  if (!device_.initialize()) [[unlikely]] return false;
   if (device_.kind() != VirtioInputKind::Touch) {
     device_.shutdown();
     return false;

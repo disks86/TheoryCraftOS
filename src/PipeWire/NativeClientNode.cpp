@@ -115,7 +115,7 @@ constexpr uint64_t kTickNs = 5000000;        // (without a clock: a tick is 5 ms
 // offset above is a multiple of the field's size, so a misaligned one is a bug, refused), and it is the only place the bytes become a typed field.
 template <class T>
 T* field_at(ByteView memory, uint64_t offset) {
-  if (memory.size() < sizeof(T) || offset > memory.size() - sizeof(T)) return nullptr;
+  if (memory.size() < sizeof(T) || offset > memory.size() - sizeof(T)) [[unlikely]] return nullptr;
   uint8_t* at = memory.data() + offset;
   if (reinterpret_cast<uintptr_t>(at) % sizeof(T) != 0) return nullptr;
   return reinterpret_cast<T*>(at);
@@ -263,7 +263,7 @@ bool fixate_object(const pod::Value& enum_format, ByteBuffer* out) {
   while (o.next(&key, &flags, &v)) {
     b.property(key, 0);
     if (v.type == pod::kChoice) {
-      if (v.body.size() < 16) return false;
+      if (v.body.size() < 16) [[unlikely]] return false;
       ByteReader h(v.body.first(16));
       h.le32();
       h.le32();
@@ -719,9 +719,9 @@ void NativeServer::create_client_node(Client& c, uint32_t new_id, const Properti
     send_error(c, new_id, c.message_seq, -res, why);
     send_remove_id(c, new_id);
   };
-  if (client_node(c, new_id) || resource(c, new_id)) return protocol_error(c, new_id, kEINVAL, "id in use");
+  if (client_node(c, new_id) || resource(c, new_id)) [[unlikely]] return protocol_error(c, new_id, kEINVAL, "id in use");
   UniquePointer<ClientNode> n = UniquePointer<ClientNode>::make(allocator_, allocator_);
-  if (!n) return refuse(kENOMEM, "out of memory");
+  if (!n) [[unlikely]] return refuse(kENOMEM, "out of memory");
   n->resource = new_id;
   n->props.copy_from(props);
   n->activation = maker_->make_memory(4096, "pipewire-activation");
@@ -729,7 +729,7 @@ void NativeServer::create_client_node(Client& c, uint32_t new_id, const Properti
   n->wake = maker_->make_event();
   n->done = maker_->make_event();
   if (!n->activation || !n->io || !n->wake || !n->done || n->activation->memory().size() < kActivationSize ||
-      n->io->memory().size() < 8u * kMaxPorts)
+      n->io->memory().size() < 8u * kMaxPorts) [[unlikely]]
     return refuse(kENOMEM, "no shared memory or eventfds");
   // the activation: not schedulable until the client marks it FINISHED; the server's protocol version; the position of a stopped clock
   ByteView a = n->activation->memory();
@@ -752,9 +752,9 @@ void NativeServer::create_client_node(Client& c, uint32_t new_id, const Properti
   store_double(a, kActPosition + kPosSegments + kSegmentRate, 1.0);
   store<int64_t>(a, kActPosition + kPosOffset, 0);
   Resource r{new_id, ObjectType::Node, false, 0, 6, 0, {}, true};
-  if (!add_resource(c, r)) return refuse(kENOMEM, "too many objects");
+  if (!add_resource(c, r)) [[unlikely]] return refuse(kENOMEM, "too many objects");
   ClientNode& node = *n;
-  if (!c.nodes.push_back(util::move(n))) {
+  if (!c.nodes.push_back(util::move(n))) [[unlikely]] {
     remove_resource(c, new_id);
     return refuse(kENOMEM, "out of memory");
   }
@@ -997,7 +997,7 @@ bool NativeServer::send_port_buffers(Client& c, ClientNode& n, ClientPort& p) {
         if (p.wanted_size > frame) frame = p.wanted_size;
       }
       if (frame == 0) frame = kPage;
-      if (frame > kMaxVideoData) return false;
+      if (frame > kMaxVideoData) [[unlikely]] return false;
       data = static_cast<uint32_t>(frame);
       break;
     }
@@ -1058,7 +1058,7 @@ bool NativeServer::send_port_buffers(Client& c, ClientNode& n, ClientPort& p) {
     p.data_offset = p.data_type == kDataMemId ? round_up(at, kPage) : round_up(at, 64);
     p.data_size = round_up(data, p.data_type == kDataMemId ? kPage : 64u);
     const uint64_t stride = uint64_t{p.data_offset} + uint64_t{p.data_size} * p.blocks;
-    if (stride > kMaxVideoData + uint64_t{kPage} * 8) return false;
+    if (stride > kMaxVideoData + uint64_t{kPage} * 8) [[unlikely]] return false;
     p.buffer_stride = round_up(static_cast<uint32_t>(stride), p.data_type == kDataMemId ? kPage : 64u);
   }
   const uint64_t total = uint64_t{p.n_buffers} * p.buffer_stride;
@@ -1071,7 +1071,7 @@ bool NativeServer::send_port_buffers(Client& c, ClientNode& n, ClientPort& p) {
   for (uint64_t i = 0; i < extra; ++i) {
     const uint32_t mem = new_mem_id(c);
     send_add_mem(c, mem, share ? share->fds[i] : p.gpu_images[i], share ? share->data_type : kDataDmaBuf, 1);
-    if (!p.share_mems.push_back(mem)) return false;
+    if (!p.share_mems.push_back(mem)) [[unlikely]] return false;
   }
   // the port's one link: mix 0 (its peer: the speakers, the microphone, a virtual sink, the MIDI bridge or the node itself)
   uint32_t peer = n.node;
@@ -1977,7 +1977,7 @@ bool NativeServer::fill_input(ClientNode& n, ClientPort& p) {
     case Media::Audio: {
       const uint32_t frame = n.frame();
       const uint64_t want = uint64_t{n.quantum} * frame;
-      if (want > maxsize) return false;
+      if (want > maxsize) [[unlikely]] return false;
       if (n.record) {
         got = n.record->read(data.first(want));
       }
@@ -2058,7 +2058,7 @@ bool NativeServer::fill_input(ClientNode& n, ClientPort& p) {
         pixels = p.converted.view();
       }
       if (v.encoded()) {
-        if (pixels.size() > maxsize) return false;
+        if (pixels.size() > maxsize) [[unlikely]] return false;
         data.first(pixels.size()).copy_from(pixels);
         got = static_cast<uint32_t>(pixels.size());
         p.video_seen = frame->sequence;
@@ -2067,7 +2067,7 @@ bool NativeServer::fill_input(ClientNode& n, ClientPort& p) {
       const uint32_t planes = v.planes();
       const uint32_t s0 = plane_stride(v, 0, p.wanted_stride);
       const bool separate = p.blocks >= planes && planes > 1;
-      if (!separate && planes_bytes(v, s0, 0, planes) > maxsize) return false;
+      if (!separate && planes_bytes(v, s0, 0, planes) > maxsize) [[unlikely]] return false;
       uint64_t at = 0;
       for (uint32_t i = 0; i < planes; ++i) {
         const VideoPlane pl = v.plane(i);
@@ -2319,8 +2319,8 @@ void NativeServer::create_adapter(Client& c, uint32_t new_id, uint32_t version, 
     send_error(c, new_id, c.message_seq, -res, why);
     send_remove_id(c, new_id);
   };
-  if (resource(c, new_id) || client_node(c, new_id)) return protocol_error(c, new_id, kEINVAL, "id in use");
-  if (props.get("factory.name") != StringView("support.null-audio-sink"))
+  if (resource(c, new_id) || client_node(c, new_id)) [[unlikely]] return protocol_error(c, new_id, kEINVAL, "id in use");
+  if (props.get("factory.name") != StringView("support.null-audio-sink")) [[unlikely]]
     return refuse(kENOTSUP, "the adapter makes support.null-audio-sink nodes only (no SPA plugins run in the kernel)");
   uint32_t channels = parse_uint(props.get("audio.channels"), 0);
   const StringView position = props.get("audio.position");
@@ -2333,18 +2333,18 @@ void NativeServer::create_adapter(Client& c, uint32_t new_id, uint32_t version, 
   uint32_t rate = parse_uint(props.get("audio.rate"), 48000);
   if (rate < kMinRate || rate > kMaxRate) rate = 48000;
   UniquePointer<VirtualSink> v = UniquePointer<VirtualSink>::make(allocator_);
-  if (!v) return refuse(kENOMEM, "out of memory");
+  if (!v) [[unlikely]] return refuse(kENOMEM, "out of memory");
   Properties node_props(allocator_);
   node_props.copy_from(props);
   if (!node_props.has("node.name")) node_props.set("node.name", "null-sink");
   const uint32_t node = graph_.create_virtual_node(c.graph_client, node_props, channels, rate);
-  if (!node) return refuse(kENOMEM, "no virtual sink could be made (too many, out of memory, or the graph has no clock)");
+  if (!node) [[unlikely]] return refuse(kENOMEM, "no virtual sink could be made (too many, out of memory, or the graph has no clock)");
   v->node = node;
   v->owner = c.handle;
   v->resource = new_id;
   v->linger = props.get("object.linger") == StringView("true") || props.get("object.linger") == StringView("1");
   Resource r{new_id, ObjectType::Node, false, node, version ? version : 3, 0, {}};
-  if (!add_resource(c, r) || !virtuals_.push_back(util::move(v))) {
+  if (!add_resource(c, r) || !virtuals_.push_back(util::move(v))) [[unlikely]] {
     graph_.destroy_node(node);
     return refuse(kENOMEM, "out of memory");
   }

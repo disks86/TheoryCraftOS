@@ -33,12 +33,12 @@ struct Box {
 
 // The box at `at` inside [at, limit): false if there is none that fits.
 bool read_box(ConstByteView d, uint64_t at, uint64_t limit, Box* box) {
-  if (at + 8 > limit) return false;
+  if (at + 8 > limit) [[unlikely]] return false;
   uint64_t size = be32(d, at);
   uint64_t header = 8;
   box->type = be32(d, at + 4);
   if (size == 1) {
-    if (at + 16 > limit) return false;
+    if (at + 16 > limit) [[unlikely]] return false;
     size = be64(d, at + 8);
     header = 16;
   } else if (size == 0) {
@@ -111,7 +111,7 @@ bool parse_stbl(allocators::IAllocator& allocator, ConstByteView d, uint64_t sta
     if (b.type == fourcc("stsd")) {
       if (b.body + 16 > b.end) return false;
       Box entry;
-      if (!read_box(d, b.body + 8, b.end, &entry)) return false;
+      if (!read_box(d, b.body + 8, b.end, &entry)) [[unlikely]] return false;
       t->codec = entry.type;
       if (t->kind == Mp4TrackKind::Audio && entry.body + 28 <= entry.end) {
         const uint32_t version = be16(d, entry.body + 8);
@@ -148,15 +148,15 @@ bool parse_stbl(allocators::IAllocator& allocator, ConstByteView d, uint64_t sta
   if (!stsz || !stsc || (!stco && !co64) || !stts) return false;
   const uint32_t fixed_size = be32(d, stsz + 4), count = be32(d, stsz + 8);
   if (count == 0 || count > (1u << 24)) return false;
-  if (fixed_size == 0 && stsz + 12 + uint64_t{count} * 4 > d.size()) return false;
+  if (fixed_size == 0 && stsz + 12 + uint64_t{count} * 4 > d.size()) [[unlikely]] return false;
   t->sample_count = count;
   if (!allocate(allocator, &t->offsets, count) || !allocate(allocator, &t->sizes, count) || !allocate(allocator, &t->dts, count) ||
-      !allocate(allocator, &t->sync, count))
+      !allocate(allocator, &t->sync, count)) [[unlikely]]
     return false;
   for (uint32_t i = 0; i < count; ++i) t->sizes[i] = fixed_size ? fixed_size : be32(d, stsz + 12 + uint64_t{i} * 4);
   // Offsets: chunks hold runs of samples.
   const uint32_t chunks = be32(d, stco ? stco + 4 : co64 + 4), runs = be32(d, stsc + 4);
-  if (stsc + 8 + uint64_t{runs} * 12 > d.size() || (stco ? stco : co64) + 8 + uint64_t{chunks} * (stco ? 4 : 8) > d.size()) return false;
+  if (stsc + 8 + uint64_t{runs} * 12 > d.size() || (stco ? stco : co64) + 8 + uint64_t{chunks} * (stco ? 4 : 8) > d.size()) [[unlikely]] return false;
   uint32_t sample = 0;
   for (uint32_t run = 0; run < runs && sample < count; ++run) {
     const uint32_t first = be32(d, stsc + 8 + run * 12), per = be32(d, stsc + 12 + run * 12);
@@ -172,7 +172,7 @@ bool parse_stbl(allocators::IAllocator& allocator, ConstByteView d, uint64_t sta
   if (sample != count) return false;
   // Decode times.
   const uint32_t entries = be32(d, stts + 4);
-  if (stts + 8 + uint64_t{entries} * 8 > d.size()) return false;
+  if (stts + 8 + uint64_t{entries} * 8 > d.size()) [[unlikely]] return false;
   uint32_t i = 0;
   int64_t time = 0;
   for (uint32_t e = 0; e < entries && i < count; ++e) {
@@ -185,7 +185,7 @@ bool parse_stbl(allocators::IAllocator& allocator, ConstByteView d, uint64_t sta
   for (; i < count; ++i) t->dts[i] = time;
   if (ctts) {
     const uint32_t n = be32(d, ctts + 4);
-    if (ctts + 8 + uint64_t{n} * 8 > d.size() || !allocate(allocator, &t->cts_offsets, count)) return false;
+    if (ctts + 8 + uint64_t{n} * 8 > d.size() || !allocate(allocator, &t->cts_offsets, count)) [[unlikely]] return false;
     uint32_t at = 0;
     for (uint32_t e = 0; e < n && at < count; ++e) {
       const uint32_t runlen = be32(d, ctts + 8 + e * 8);
@@ -195,7 +195,7 @@ bool parse_stbl(allocators::IAllocator& allocator, ConstByteView d, uint64_t sta
   }
   if (stss) {
     const uint32_t n = be32(d, stss + 4);
-    if (stss + 8 + uint64_t{n} * 4 > d.size()) return false;
+    if (stss + 8 + uint64_t{n} * 4 > d.size()) [[unlikely]] return false;
     for (uint32_t e = 0; e < n; ++e) {
       const uint32_t s = be32(d, stss + 8 + e * 4);
       if (s >= 1 && s <= count) t->sync[s - 1] = 1;
@@ -252,7 +252,7 @@ bool parse_trak(allocators::IAllocator& allocator, ConstByteView d, uint64_t sta
   }
   t->kind = handler == fourcc("soun") ? Mp4TrackKind::Audio : handler == fourcc("vide") ? Mp4TrackKind::Video : Mp4TrackKind::Other;
   if (t->kind == Mp4TrackKind::Other || !stbl_start || t->timescale == 0) return false;
-  if (!parse_stbl(allocator, d, stbl_start, stbl_end, t)) return false;
+  if (!parse_stbl(allocator, d, stbl_start, stbl_end, t)) [[unlikely]] return false;
   t->skip = media_time;
   t->play_duration = segment < 0 || movie_scale == 0 ? -1 : segment * t->timescale / movie_scale;  // (the edit list counts in movie units)
   return true;
@@ -260,7 +260,7 @@ bool parse_trak(allocators::IAllocator& allocator, ConstByteView d, uint64_t sta
 }  // namespace
 
 bool looks_like_mp4(ConstByteView d) {
-  if (d.size() < 12) return false;
+  if (d.size() < 12) [[unlikely]] return false;
   const uint32_t type = be32(d, 4);
   return type == fourcc("ftyp") || type == fourcc("moov") || type == fourcc("mdat") || type == fourcc("wide") || type == fourcc("free") || type == fourcc("skip");
 }
@@ -355,10 +355,10 @@ const Mp4Track* Mp4File::find(Mp4TrackKind kind) const {
 bool Mp4File::read_sample(IByteSource& source, const Mp4Track& t, uint32_t index, ByteBuffer* out) const {
   if (index >= t.sample_count) return false;
   const uint64_t off = t.offsets[index], size = t.sizes[index];
-  if (off > source.size() || size > source.size() - off) return false;
+  if (off > source.size() || size > source.size() - off) [[unlikely]] return false;
   if (size == 0) return true;
   const uint64_t at = out->size();
-  if (!out->put_zeros(size)) return false;
+  if (!out->put_zeros(size)) [[unlikely]] return false;
   return source.read(off, ByteView(out->writable_view().data() + at, size)) == size;
 }
 

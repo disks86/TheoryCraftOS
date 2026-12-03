@@ -103,7 +103,7 @@ bool protect_packet(const PacketKeys& keys, uint64_t packet_number, ByteView pac
   if (pn_length < 1 || pn_length > 4 || packet.size() < header_length + 16) return false;
   const uint64_t payload_length = packet.size() - header_length - 16;
   // header protection samples 16 bytes starting 4 bytes after the start of the packet number: the payload must reach that far
-  if (pn_offset + 4 + 16 > packet.size()) return false;
+  if (pn_offset + 4 + 16 > packet.size()) [[unlikely]] return false;
   keys.seal(packet_number, ConstByteView(packet.data(), header_length), packet.subview(header_length, payload_length), packet.data() + header_length + payload_length);
   uint8_t mask[5];
   keys.header_mask(packet.data() + pn_offset + 4, mask);
@@ -114,7 +114,7 @@ bool protect_packet(const PacketKeys& keys, uint64_t packet_number, ByteView pac
 }
 
 bool remove_header_protection(const PacketKeys& keys, ByteView packet, uint32_t pn_offset, bool long_header, uint32_t* pn_length, uint64_t* truncated) {
-  if (pn_offset + 4 + 16 > packet.size()) return false;
+  if (pn_offset + 4 + 16 > packet.size()) [[unlikely]] return false;
   uint8_t mask[5];
   keys.header_mask(packet.data() + pn_offset + 4, mask);
   packet[0] = static_cast<uint8_t>(packet[0] ^ (mask[0] & (long_header ? 0x0F : 0x1F)));
@@ -139,7 +139,7 @@ uint64_t expand_packet_number(int64_t largest, uint64_t truncated, uint32_t pn_l
 }
 
 bool decrypt_packet(const PacketKeys& keys, uint64_t packet_number, ByteView packet, uint32_t header_length) {
-  if (packet.size() < header_length + 16) return false;
+  if (packet.size() < header_length + 16) [[unlikely]] return false;
   const uint64_t payload_length = packet.size() - header_length - 16;
   return keys.open(packet_number, ConstByteView(packet.data(), header_length), packet.subview(header_length, payload_length), packet.data() + header_length + payload_length);
 }
@@ -160,7 +160,7 @@ bool retry_integrity_tag(ConstByteView odcid, ConstByteView retry, uint8_t tag[1
   // the associated data is the "retry pseudo-packet": the length and bytes of the original ID, then the Retry packet without its tag
   uint8_t storage[1 + 20 + 1500];
   ByteWriter w{ByteView(storage)};
-  if (odcid.size() > 20 || retry.size() > 1500) return false;
+  if (odcid.size() > 20 || retry.size() > 1500) [[unlikely]] return false;
   w.u8(static_cast<uint8_t>(odcid.size()));
   w.bytes(odcid);
   w.bytes(retry);

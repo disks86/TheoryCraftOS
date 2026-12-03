@@ -119,10 +119,10 @@ struct Inflater {
 
   // Copies `length` bytes from `distance` back in what this stream has written.
   bool copy(uint32_t length, uint32_t distance) {
-    if (distance > out->size() - out_start + history) return false;
+    if (distance > out->size() - out_start + history) [[unlikely]] return false;
     for (uint32_t i = 0; i < length; ++i) {
       const uint8_t byte = out->view()[out->size() - distance];
-      if (!put(byte)) return false;
+      if (!put(byte)) [[unlikely]] return false;
     }
     return true;
   }
@@ -132,7 +132,7 @@ struct Inflater {
       int symbol = decode(lengths);
       if (symbol < 0) return false;
       if (symbol < 256) {
-        if (!put(static_cast<uint8_t>(symbol))) return false;
+        if (!put(static_cast<uint8_t>(symbol))) [[unlikely]] return false;
       } else if (symbol == 256) {
         return true;
       } else {
@@ -150,12 +150,12 @@ struct Inflater {
   bool stored() {
     bit_buffer = 0;
     bit_count = 0;
-    if (position + 4 > in.size()) return false;
+    if (position + 4 > in.size()) [[unlikely]] return false;
     const uint32_t len = in[position] | (in[position + 1] << 8), inverse = in[position + 2] | (in[position + 3] << 8);
     position += 4;
     if (len != (~inverse & 0xFFFF) || position + len > in.size()) return false;
     for (uint32_t i = 0; i < len; ++i)
-      if (!put(in[position + i])) return false;
+      if (!put(in[position + i])) [[unlikely]] return false;
     position += len;
     return true;
   }
@@ -237,7 +237,7 @@ bool inflate(ConstByteView in, ByteBuffer* out, uint64_t max_output, bool raw, u
   } while (!last);
   if (!raw) {
     // The checksum follows, on a byte boundary.
-    if (z.position + 4 > in.size()) return false;
+    if (z.position + 4 > in.size()) [[unlikely]] return false;
     const uint32_t want = (uint32_t{in[z.position]} << 24) | (uint32_t{in[z.position + 1]} << 16) | (uint32_t{in[z.position + 2]} << 8) | in[z.position + 3];
     z.position += 4;
     if (adler32(out->view().subview(z.out_start)) != want) return false;
@@ -373,7 +373,7 @@ static bool deflate_once(ConstByteView in, ByteBuffer* out, uint32_t level, allo
     // One fixed-Huffman block with LZ77 matches found through hash chains.
     ArrayView<int32_t> head = allocate_view<int32_t>(allocator, kHashSize);
     ArrayView<int32_t> chain = allocate_view<int32_t>(allocator, in.size() ? in.size() : 1);
-    if (head.empty() || chain.empty()) {
+    if (head.empty() || chain.empty()) [[unlikely]] {
       release_view(allocator, head);
       release_view(allocator, chain);
       return false;

@@ -462,7 +462,7 @@ bool set_value(Node* n, StringView value, bool do_sanitize) {
     String s(n->owner->allocator());
     if (do_sanitize) sanitize(n, value, &s);
     else s.assign(value);
-    if (!n->data.assign(s.view())) return false;
+    if (!n->data.assign(s.view())) [[unlikely]] return false;
     n->form_state |= kFormValueDirty;
     n->caret = n->anchor = 0xFFFF;
     n->owner->touch();
@@ -471,7 +471,7 @@ bool set_value(Node* n, StringView value, bool do_sanitize) {
   if (n->is_tag("textarea")) {
     String s(n->owner->allocator());
     normalize_newlines(value, false, &s);
-    if (!n->data.assign(s.view())) return false;
+    if (!n->data.assign(s.view())) [[unlikely]] return false;
     n->form_state |= kFormValueDirty;
     n->caret = n->anchor = 0xFFFF;
     n->owner->touch();
@@ -571,7 +571,7 @@ bool form_entries(const Node* form, const Node* submitter, List<Entry>* out) {
           } else {
             e.content_type.assign("application/octet-stream");
           }
-          if (!out->push_back(util::move(e))) return false;
+          if (!out->push_back(util::move(e))) [[unlikely]] return false;
         }
         continue;
       }
@@ -680,10 +680,10 @@ bool encode_in(Encoding e, StringView text, String* bytes) {
     uint32_t n = 0;
     for (uint32_t v = bad; v > 0; v /= 10) digits[n++] = static_cast<char>('0' + v % 10);
     if (n == 0) digits[n++] = '0';
-    if (!bytes->append("&#")) return false;
+    if (!bytes->append("&#")) [[unlikely]] return false;
     while (n > 0)
-      if (!bytes->push_back(digits[--n])) return false;
-    if (!bytes->push_back(';')) return false;
+      if (!bytes->push_back(digits[--n])) [[unlikely]] return false;
+    if (!bytes->push_back(';')) [[unlikely]] return false;
   }
   encode_finish(e, &state, bytes);
   return true;
@@ -695,7 +695,7 @@ bool encode_urlencoded(const List<Entry>& entries, Encoding encoding, String* ou
   out->clear();
   String tmp(out->allocator()), raw(out->allocator());
   for (uint64_t i = 0; i < entries.count(); ++i) {
-    if (i > 0 && !out->push_back('&')) return false;
+    if (i > 0 && !out->push_back('&')) [[unlikely]] return false;
     tmp.clear();
     raw.clear();
     normalize_newlines(entries[i].name.view(), true, &tmp);
@@ -745,7 +745,7 @@ bool encode_multipart(const List<Entry>& entries, StringView boundary, String* o
       normalize_newlines(entries[i].value.view(), true, &tmp);
       out->append(tmp.view());
     }
-    if (!out->append("\r\n")) return false;
+    if (!out->append("\r\n")) [[unlikely]] return false;
   }
   out->append("--");
   out->append(boundary);
@@ -764,7 +764,7 @@ bool encode_plain(const List<Entry>& entries, String* out) {
     if (entries[i].file) tmp.assign(entries[i].filename.view());
     else normalize_newlines(entries[i].value.view(), true, &tmp);
     out->append(tmp.view());
-    if (!out->append("\r\n")) return false;
+    if (!out->append("\r\n")) [[unlikely]] return false;
   }
   return true;
 }

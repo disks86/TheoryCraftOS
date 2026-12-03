@@ -76,7 +76,7 @@ uint64_t errno_of_or_zero(Status status);
 // Reads a NUL-terminated string from the program. 0, or -errno.
 int64_t read_path(Process& p, uint64_t address, String* out) {
   out->clear();
-  if (address == 0) return -kEfault;
+  if (address == 0) [[unlikely]] return -kEfault;
   for (uint64_t at = address;;) {
     uint8_t chunk[64];
     uint64_t n = sizeof(chunk);
@@ -87,13 +87,13 @@ int64_t read_path(Process& p, uint64_t address, String* out) {
         ++n;
         if (chunk[n - 1] == 0) break;
       }
-      if (n == 0 || (n < sizeof(chunk) && chunk[n - 1] != 0)) return -kEfault;
+      if (n == 0 || (n < sizeof(chunk) && chunk[n - 1] != 0)) [[unlikely]] return -kEfault;
     }
     for (uint64_t i = 0; i < n; ++i) {
       if (chunk[i] == 0) return 0;
-      if (out->size() >= kMaxPath || !out->push_back(static_cast<char>(chunk[i]))) return -kEnametoolong;
+      if (out->size() >= kMaxPath || !out->push_back(static_cast<char>(chunk[i]))) [[unlikely]] return -kEnametoolong;
     }
-    if (at > ~uint64_t{0} - n) return -kEfault;
+    if (at > ~uint64_t{0} - n) [[unlikely]] return -kEfault;
     at += n;
   }
 }
@@ -127,7 +127,7 @@ int64_t resolve_raw(Process& p, uint64_t dirfd, uint64_t path_address, bool allo
     if (dirfd != kAtFdCwd) {
       OpenObject* dir = files.object(dirfd);
       if (!dir) return files.kind(dirfd) == DescriptorKind::Closed ? -kEbadf : -kEnotdir;
-      if (!dir->directory) return -kEnotdir;
+      if (!dir->directory) [[unlikely]] return -kEnotdir;
       base = dir->path.view();
     }
   }
@@ -171,7 +171,7 @@ bool proc_self_entry(Process& p, StringView path, StringView* what) {
 int64_t describe_descriptor(Process& p, uint64_t fd, String* out) {
   ProcessFiles& files = p.files();
   auto named = [&](const char* kind, uint64_t number) {
-    if (!out->assign(kind) || !out->append(":[") || !out->append_uint(number) || !out->push_back(']')) return -kEnomem;
+    if (!out->assign(kind) || !out->append(":[") || !out->append_uint(number) || !out->push_back(']')) [[unlikely]] return -kEnomem;
     return int64_t(0);
   };
   switch (files.kind(fd)) {
@@ -232,16 +232,16 @@ int64_t follow_proc_self(Process& p, String* virtual_path) {
     const Status s = files.canonical(files.executable(), &base);
     if (s != Status::Ok) return int64_t(errno_of(s));
   } else if (what.equals("cwd") || what.starts_with("cwd/")) {
-    if (!base.assign(files.cwd())) return -kEnomem;
+    if (!base.assign(files.cwd())) [[unlikely]] return -kEnomem;
     rest = what.without_prefix(3);
   } else if (what.equals("root") || what.starts_with("root/")) {
-    if (!base.assign("/")) return -kEnomem;
+    if (!base.assign("/")) [[unlikely]] return -kEnomem;
     rest = what.without_prefix(4);
   } else {
     return 0;
   }
   String joined(files.allocator());
-  if (!joined.assign(base.view()) || !joined.push_back('/') || !joined.append(rest)) return -kEnomem;
+  if (!joined.assign(base.view()) || !joined.push_back('/') || !joined.append(rest)) [[unlikely]] return -kEnomem;
   const PathResult r = files.resolve_from("/", joined.view(), virtual_path);
   return r == PathResult::Ok ? 0 : path_error(r);
 }
@@ -433,17 +433,17 @@ uint64_t sys_openat(Process& p, UserArch arch, uint64_t dirfd, uint64_t path, ui
   if (!files.attached()) return error(kEnoent);
   String virtual_path(files.allocator());
   const int64_t r = resolve_at(p, dirfd, path, false, &virtual_path);
-  if (r < 0) return error(-r);
+  if (r < 0) [[unlikely]] return error(-r);
   const bool cloexec = flags & kOCloexec;
   if (RenderNodeMeta node; const int64_t at = render_node_at(virtual_path.view(), false, &node)) {      // /dev/dri and /sys (LinuxRenderNode.hpp)
-    if (at < 0) return error(-at);
+    if (at < 0) [[unlikely]] return error(-at);
     if ((flags & kOCreat) && (flags & kOExcl)) return error(kEexist);
     const bool no_follow = flags & (arch == UserArch::AArch64 ? 0x8000u : 0x20000u);      // O_NOFOLLOW
     const int64_t fd = render_node_open(p, virtual_path.view(), flags, cloexec, flags & (arch == UserArch::AArch64 ? 0x4000u : 0x10000u), no_follow);
     return fd < 0 ? error(-fd) : uint64_t(fd);
   }
   if (InputNodeMeta input; const int64_t at = input_node_at(virtual_path.view(), &input, p.host().realtime_ns() / 1000000000ull)) {      // /dev/input (LinuxInput.hpp)
-    if (at < 0) return error(-at);
+    if (at < 0) [[unlikely]] return error(-at);
     if ((flags & kOCreat) && (flags & kOExcl)) return error(kEexist);
     const int64_t fd = input_open(p, virtual_path.view(), flags, cloexec, flags & (arch == UserArch::AArch64 ? 0x4000u : 0x10000u));
     return fd < 0 ? error(-fd) : uint64_t(fd);
@@ -451,7 +451,7 @@ uint64_t sys_openat(Process& p, UserArch arch, uint64_t dirfd, uint64_t path, ui
   const DescriptorKind device = files.device_at(virtual_path.view());
   if (device != DescriptorKind::Closed) {
     const int64_t fd = device == DescriptorKind::ConsoleOutput ? files.duplicate(1, 0) : files.open_device(device);
-    if (fd < 0) return error(kEmfile);
+    if (fd < 0) [[unlikely]] return error(kEmfile);
     files.set_close_on_exec(static_cast<uint64_t>(fd), cloexec);
     return static_cast<uint64_t>(fd);
   }
@@ -463,8 +463,8 @@ uint64_t sys_openat(Process& p, UserArch arch, uint64_t dirfd, uint64_t path, ui
     if (files.stat(virtual_path.view(), &entry) == Status::Ok && entry.type == NodeType::File && files.host_path_of(virtual_path.view(), &host) &&
         is_fifo_node(host.view(), entry)) {
       if ((flags & kOCreat) && (flags & kOExcl)) return error(kEexist);
-      if (flags & (arch == UserArch::AArch64 ? 0x4000u : 0x10000u)) return error(kEnotdir);
-      if (access == kOAccMode) return error(kEinval);
+      if (flags & (arch == UserArch::AArch64 ? 0x4000u : 0x10000u)) [[unlikely]] return error(kEnotdir);
+      if (access == kOAccMode) [[unlikely]] return error(kEinval);
       return fifo_open(p, host.view(), access != kOWrite, access != 0, (flags & kONonBlock) != 0, cloexec);
     }
   }
@@ -486,8 +486,8 @@ uint64_t sys_openat(Process& p, UserArch arch, uint64_t dirfd, uint64_t path, ui
   }
   uint32_t slot = 0;
   const Status status = files.open(virtual_path.view(), f, &slot);
-  if (status == Status::OutOfMemory && files.free_slot(0) < 0) return error(kEmfile);
-  if (status != Status::Ok) return errno_of(status);
+  if (status == Status::OutOfMemory && files.free_slot(0) < 0) [[unlikely]] return error(kEmfile);
+  if (status != Status::Ok) [[unlikely]] return errno_of(status);
   files.set_close_on_exec(slot, cloexec);
   if (watched && !was_there) entry_changed(p, virtual_path.view(), 1, false);
   else if (watched && f.truncate) entry_changed(p, virtual_path.view(), 3, false);
@@ -578,7 +578,7 @@ uint64_t write_to(Process& p, uint64_t fd, uint64_t buffer, uint64_t count, bool
     default: break;
   }
   OpenObject& object = *files.object(fd);
-  if (!object.writable) return error(kEbadf);
+  if (!object.writable) [[unlikely]] return error(kEbadf);
   uint64_t at = positional ? offset : object.position, done = 0;
   uint8_t chunk[kChunk];
   while (done < count) {
@@ -601,8 +601,8 @@ uint64_t write_to(Process& p, uint64_t fd, uint64_t buffer, uint64_t count, bool
 }
 
 uint64_t vector_io(Process& p, uint64_t fd, uint64_t iov, uint64_t count, bool write) {
-  if (count > kIovMax) return error(kEinval);
-  if (p.descriptor(fd) == DescriptorKind::Closed) return error(kEbadf);
+  if (count > kIovMax) [[unlikely]] return error(kEinval);
+  if (p.descriptor(fd) == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
   if (p.descriptor(fd) == DescriptorKind::UnixSocket || p.descriptor(fd) == DescriptorKind::Socket) return socket_vector_io(p, fd, iov, count, write);      // (one message is one readv(), not one per buffer)
   uint64_t total = 0;
   for (uint64_t i = 0; i < count; ++i) {
@@ -623,11 +623,11 @@ uint64_t vector_io(Process& p, uint64_t fd, uint64_t iov, uint64_t count, bool w
 uint64_t sys_read(Process& p, uint64_t fd, uint64_t buffer, uint64_t count) { return read_from(p, fd, buffer, count, false, 0); }
 uint64_t sys_write(Process& p, uint64_t fd, uint64_t buffer, uint64_t count) { return write_to(p, fd, buffer, count, false, 0); }
 uint64_t sys_pread(Process& p, uint64_t fd, uint64_t buffer, uint64_t count, uint64_t offset) {
-  if (int64_t(offset) < 0) return error(kEinval);
+  if (int64_t(offset) < 0) [[unlikely]] return error(kEinval);
   return read_from(p, fd, buffer, count, true, offset);
 }
 uint64_t sys_pwrite(Process& p, uint64_t fd, uint64_t buffer, uint64_t count, uint64_t offset) {
-  if (int64_t(offset) < 0) return error(kEinval);
+  if (int64_t(offset) < 0) [[unlikely]] return error(kEinval);
   return write_to(p, fd, buffer, count, true, offset);
 }
 uint64_t sys_readv(Process& p, uint64_t fd, uint64_t iov, uint64_t count) { return vector_io(p, fd, iov, count, false); }
@@ -636,22 +636,22 @@ uint64_t sys_writev(Process& p, uint64_t fd, uint64_t iov, uint64_t count) { ret
 uint64_t sys_lseek(Process& p, uint64_t fd, uint64_t offset, uint64_t whence) {
   ProcessFiles& files = p.files();
   const DescriptorKind kind = files.kind(fd);
-  if (kind == DescriptorKind::Closed) return error(kEbadf);
+  if (kind == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
   if (kind == DescriptorKind::Null || kind == DescriptorKind::Zero || kind == DescriptorKind::Random) return 0;
   if (uint64_t result = 0; render_node_seek(p, fd, int64_t(offset), whence, &result)) return result;      // (the render node, a dma-buf, a sync_file)
   if (kind != DescriptorKind::File && kind != DescriptorKind::Directory) return error(kEspipe);
   OpenObject& object = *files.object(fd);
   if (kind == DescriptorKind::Directory) {
-    if (whence > 1 || offset != 0) return error(kEinval);
+    if (whence > 1 || offset != 0) [[unlikely]] return error(kEinval);
     files.rewind(object);
     return 0;
   }
   int64_t base = 0;
   if (whence == 1) base = static_cast<int64_t>(object.position);
   else if (whence == 2) base = static_cast<int64_t>(files.size_of(object));
-  else if (whence != 0) return error(kEinval);
+  else if (whence != 0) [[unlikely]] return error(kEinval);
   const int64_t delta = static_cast<int64_t>(offset);
-  if ((delta > 0 && base > INT64_MAX - delta) || (delta < 0 && base < -delta)) return error(delta < 0 ? kEinval : kEfbig);
+  if ((delta > 0 && base > INT64_MAX - delta) || (delta < 0 && base < -delta)) [[unlikely]] return error(delta < 0 ? kEinval : kEfbig);
   object.position = static_cast<uint64_t>(base + delta);
   return object.position;
 }
@@ -673,7 +673,7 @@ uint64_t sys_statat(Process& p, UserArch arch, uint64_t dirfd, uint64_t path, ui
   String virtual_path(files.allocator());
   const bool no_follow = flags & kAtSymlinkNofollow;
   const int64_t r = no_follow ? resolve_raw(p, dirfd, path, false, &virtual_path) : resolve_at(p, dirfd, path, false, &virtual_path);
-  if (r < 0) return error(-r);
+  if (r < 0) [[unlikely]] return error(-r);
   if (RenderNodeMeta node; const int64_t at = render_node_at(virtual_path.view(), no_follow, &node))      // /dev/dri and /sys (LinuxRenderNode.hpp)
     return at < 0 ? error(-at) : write_stat(p, arch, render_meta(node), buffer);
   if (no_follow && link_meta(p, virtual_path.view(), &m)) return write_stat(p, arch, m, buffer);
@@ -684,7 +684,7 @@ uint64_t sys_statat(Process& p, UserArch arch, uint64_t dirfd, uint64_t path, ui
   if (device != DescriptorKind::Closed) return write_stat(p, arch, device_meta(kSIfChr | 0666, 3), buffer);
   DirectoryEntry entry;
   const Status status = files.stat(virtual_path.view(), &entry);
-  if (status != Status::Ok) return errno_of(status);
+  if (status != Status::Ok) [[unlikely]] return errno_of(status);
   Meta meta = meta_of(entry, virtual_path.view());
   mark_socket(p, virtual_path.view(), entry, &meta);
   return write_stat(p, arch, meta, buffer);
@@ -697,30 +697,30 @@ uint64_t sys_statx(Process& p, uint64_t dirfd, uint64_t path, uint64_t flags, ui
   uint8_t first = 1;
   if ((flags & kAtEmptyPath) && (path == 0 || (p.read_user(path, ByteView(&first, 1)) && first == 0))) {
     const int64_t r = meta_of_fd(p, dirfd, &m);
-    if (r < 0) return error(-r);
+    if (r < 0) [[unlikely]] return error(-r);
   } else {
     if (!files.attached()) return error(kEnoent);
     String virtual_path(files.allocator());
     const bool no_follow = flags & kAtSymlinkNofollow;
     const int64_t r = no_follow ? resolve_raw(p, dirfd, path, false, &virtual_path) : resolve_at(p, dirfd, path, false, &virtual_path);
-    if (r < 0) return error(-r);
+    if (r < 0) [[unlikely]] return error(-r);
     DirectoryEntry entry;
     const DescriptorKind device = files.device_at(virtual_path.view());
     if (RenderNodeMeta node; const int64_t at = render_node_at(virtual_path.view(), no_follow, &node)) {      // /dev/dri and /sys
-      if (at < 0) return error(-at);
+      if (at < 0) [[unlikely]] return error(-at);
       m = render_meta(node);
     } else if (no_follow && link_meta(p, virtual_path.view(), &m)) {
       // (a link: m is set)
     } else if (no_follow && follow_proc_self(p, &virtual_path) < 0) {
       return error(kEnoent);
     } else if (InputNodeMeta input; const int64_t at = input_node_at(virtual_path.view(), &input, p.host().realtime_ns() / 1000000000ull)) {
-      if (at < 0) return error(-at);
+      if (at < 0) [[unlikely]] return error(-at);
       m = input_meta(input);
     } else if (device != DescriptorKind::Closed) {
       m = device_meta(kSIfChr | 0666, 3);
     } else {
       const Status status = files.stat(virtual_path.view(), &entry);
-      if (status != Status::Ok) return errno_of(status);
+      if (status != Status::Ok) [[unlikely]] return errno_of(status);
       m = meta_of(entry, virtual_path.view());
       mark_socket(p, virtual_path.view(), entry, &m);
     }
@@ -749,7 +749,7 @@ bool fifo_listed(Process& p, const OpenObject& directory, const DirectoryEntry& 
   UnixSocketManager* m = system_unix_sockets();
   if (!m || !m->has_fifo_marks()) return false;
   String path(p.files().allocator()), host(p.files().allocator());
-  if (!path.assign(directory.path.view()) || (!path.view().ends_with('/') && !path.append("/")) || !path.append(entry.name.view())) return false;
+  if (!path.assign(directory.path.view()) || (!path.view().ends_with('/') && !path.append("/")) || !path.append(entry.name.view())) [[unlikely]] return false;
   return p.files().host_path_of(path.view(), &host) && is_fifo_node(host.view(), entry);
 }
 }  // namespace
@@ -759,8 +759,8 @@ namespace {
 // linux_dirent has no room for it there (ino 8, off 8, reclen 2, name) and keeps it in the record's last byte.
 uint64_t read_entries(Process& p, uint64_t fd, uint64_t buffer, uint64_t count, bool old_layout) {
   ProcessFiles& files = p.files();
-  if (files.kind(fd) == DescriptorKind::Closed) return error(kEbadf);
-  if (files.kind(fd) != DescriptorKind::Directory) return error(kEnotdir);
+  if (files.kind(fd) == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
+  if (files.kind(fd) != DescriptorKind::Directory) [[unlikely]] return error(kEnotdir);
   OpenObject& object = *files.object(fd);
   uint64_t used = 0;
   for (;;) {
@@ -774,7 +774,7 @@ uint64_t read_entries(Process& p, uint64_t fd, uint64_t buffer, uint64_t count, 
     if (length > count - used) {
       object.pending = entry;
       object.has_pending = true;
-      if (used == 0) return error(kEinval);      // not even one entry fits
+      if (used == 0) [[unlikely]] return error(kEinval);      // not even one entry fits
       break;
     }
     uint8_t record[512] = {};
@@ -811,7 +811,7 @@ uint64_t sys_mkdirat(Process& p, uint64_t dirfd, uint64_t path) {
   if (!files.attached()) return error(kEnoent);
   String virtual_path(files.allocator());
   const int64_t r = resolve_at(p, dirfd, path, false, &virtual_path);
-  if (r < 0) return error(-r);
+  if (r < 0) [[unlikely]] return error(-r);
   if (virtual_path.view() == StringView("/") || files.device_at(virtual_path.view()) != DescriptorKind::Closed) return error(kEexist);
   const Status made = files.make_directory(virtual_path.view());
   if (made == Status::Ok) entry_changed(p, virtual_path.view(), 1, true);
@@ -827,22 +827,22 @@ uint64_t sys_mknodat(Process& p, uint64_t dirfd, uint64_t path, uint64_t mode, u
   if (!files.attached()) return error(kEnoent);
   String virtual_path(files.allocator());
   const int64_t r = resolve_at(p, dirfd, path, false, &virtual_path);
-  if (r < 0) return error(-r);
+  if (r < 0) [[unlikely]] return error(-r);
   if (virtual_path.view() == StringView("/") || files.device_at(virtual_path.view()) != DescriptorKind::Closed) return error(kEexist);
   const uint32_t type = uint32_t(mode) & kSIfMt;
-  if (type != 0 && type != kSIfReg && type != kSIfIfo && type != kSIfSock && type != kSIfChr && type != kSIfBlk) return error(kEinval);
-  if (type == kSIfChr || type == kSIfBlk) return error(kEperm);
+  if (type != 0 && type != kSIfReg && type != kSIfIfo && type != kSIfSock && type != kSIfChr && type != kSIfBlk) [[unlikely]] return error(kEinval);
+  if (type == kSIfChr || type == kSIfBlk) [[unlikely]] return error(kEperm);
   DirectoryEntry entry;
   if (files.stat(virtual_path.view(), &entry) == Status::Ok) return error(kEexist);
   String host(files.allocator());
   filesystem::IFileSystem* fs = files.file_system();
-  if (!fs || !files.host_path_of(virtual_path.view(), &host)) return error(kEnomem);
+  if (!fs || !files.host_path_of(virtual_path.view(), &host)) [[unlikely]] return error(kEnomem);
   Status made;
   if (type == kSIfIfo) {
     made = make_fifo_node(*fs, host.view());
   } else if (type == kSIfSock) {
     made = fs->create_special(host.view(), filesystem::SpecialNode::Socket);
-    if (made == Status::Unsupported) return error(kEperm);
+    if (made == Status::Unsupported) [[unlikely]] return error(kEperm);
   } else {
     UniquePointer<filesystem::IFile> file;      // (a regular file: made empty)
     made = fs->open_file(host.view(), filesystem::OpenMode::CreateOrOpen, &file);
@@ -856,13 +856,13 @@ uint64_t sys_unlinkat(Process& p, uint64_t dirfd, uint64_t path, uint64_t flags)
   if (!files.attached()) return error(kEnoent);
   String virtual_path(files.allocator());
   const int64_t r = resolve_at(p, dirfd, path, false, &virtual_path);
-  if (r < 0) return error(-r);
+  if (r < 0) [[unlikely]] return error(-r);
   DirectoryEntry entry;
   const Status found = files.stat(virtual_path.view(), &entry);
-  if (found != Status::Ok) return errno_of(found);
+  if (found != Status::Ok) [[unlikely]] return errno_of(found);
   const bool directory = entry.type == NodeType::Directory;
-  if ((flags & kAtRemoveDir) && !directory) return error(kEnotdir);
-  if (!(flags & kAtRemoveDir) && directory) return error(kEisdir);
+  if ((flags & kAtRemoveDir) && !directory) [[unlikely]] return error(kEnotdir);
+  if (!(flags & kAtRemoveDir) && directory) [[unlikely]] return error(kEisdir);
   if (virtual_path.view() == StringView("/")) return error(kEbusy);
   const Status removed = files.remove(virtual_path.view());
   if (removed == Status::Ok) entry_changed(p, virtual_path.view(), 2, directory);
@@ -873,22 +873,22 @@ uint64_t sys_renameat(Process& p, uint64_t old_dirfd, uint64_t old_path, uint64_
   constexpr uint64_t kRenameNoreplace = 1;      // (RENAME_EXCHANGE 2 and RENAME_WHITEOUT 4 need what no file system here has: EINVAL, as Linux answers for one that cannot)
   ProcessFiles& files = p.files();
   if (!files.attached()) return error(kEnoent);
-  if (flags & ~kRenameNoreplace) return error(kEinval);
+  if (flags & ~kRenameNoreplace) [[unlikely]] return error(kEinval);
   String from(files.allocator()), to(files.allocator());
   int64_t r = resolve_at(p, old_dirfd, old_path, false, &from);
   if (r >= 0) r = resolve_at(p, new_dirfd, new_path, false, &to);
-  if (r < 0) return error(-r);
+  if (r < 0) [[unlikely]] return error(-r);
   DirectoryEntry source, target;
   const Status found = files.stat(from.view(), &source);
-  if (found != Status::Ok) return errno_of(found);
+  if (found != Status::Ok) [[unlikely]] return errno_of(found);
   if (from.view() == to.view()) return (flags & kRenameNoreplace) ? error(kEexist) : 0;
   // POSIX replaces an existing target (a file by a file, an empty directory by a directory).
   if (files.stat(to.view(), &target) == Status::Ok) {
     if (flags & kRenameNoreplace) return error(kEexist);
-    if (source.type == NodeType::Directory && target.type != NodeType::Directory) return error(kEnotdir);
-    if (source.type != NodeType::Directory && target.type == NodeType::Directory) return error(kEisdir);
+    if (source.type == NodeType::Directory && target.type != NodeType::Directory) [[unlikely]] return error(kEnotdir);
+    if (source.type != NodeType::Directory && target.type == NodeType::Directory) [[unlikely]] return error(kEisdir);
     const Status removed = files.remove(to.view());
-    if (removed != Status::Ok) return errno_of(removed);
+    if (removed != Status::Ok) [[unlikely]] return errno_of(removed);
   }
   const Status renamed = files.rename(from.view(), to.view());
   if (renamed == Status::Ok) entry_renamed(p, from.view(), to.view(), source.type == NodeType::Directory);
@@ -897,7 +897,7 @@ uint64_t sys_renameat(Process& p, uint64_t old_dirfd, uint64_t old_path, uint64_
 
 uint64_t sys_getcwd(Process& p, uint64_t buffer, uint64_t size) {
   const StringView cwd = p.files().cwd();
-  if (size < cwd.size() + 1) return error(kErange);
+  if (size < cwd.size() + 1) [[unlikely]] return error(kErange);
   uint8_t text[kMaxPath + 1];
   for (uint64_t i = 0; i < cwd.size(); ++i) text[i] = static_cast<uint8_t>(cwd[i]);
   text[cwd.size()] = 0;
@@ -909,14 +909,14 @@ uint64_t sys_chdir(Process& p, uint64_t path) {
   if (!files.attached()) return error(kEnoent);
   String virtual_path(files.allocator());
   const int64_t r = resolve_at(p, kAtFdCwd, path, false, &virtual_path);
-  if (r < 0) return error(-r);
+  if (r < 0) [[unlikely]] return error(-r);
   return errno_of_or_zero(files.change_directory(virtual_path.view()));
 }
 
 uint64_t sys_fchdir(Process& p, uint64_t fd) {
   ProcessFiles& files = p.files();
-  if (files.kind(fd) == DescriptorKind::Closed) return error(kEbadf);
-  if (files.kind(fd) != DescriptorKind::Directory) return error(kEnotdir);
+  if (files.kind(fd) == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
+  if (files.kind(fd) != DescriptorKind::Directory) [[unlikely]] return error(kEnotdir);
   String path(files.allocator());
   path.assign(files.object(fd)->path.view());
   return errno_of_or_zero(files.change_directory(path.view()));
@@ -927,9 +927,9 @@ uint64_t sys_faccessat(Process& p, uint64_t dirfd, uint64_t path, uint64_t mode)
   if (!files.attached()) return error(kEnoent);
   String virtual_path(files.allocator());
   const int64_t r = resolve_at(p, dirfd, path, false, &virtual_path);
-  if (r < 0) return error(-r);
+  if (r < 0) [[unlikely]] return error(-r);
   if (RenderNodeMeta node; const int64_t at = render_node_at(virtual_path.view(), false, &node)) {      // /dev/dri and /sys: by the node's permission bits
-    if (at < 0) return error(-at);
+    if (at < 0) [[unlikely]] return error(-at);
     const bool root = p.linux_state().effective_user == 0;
     const uint32_t bits = root ? 6u | ((node.mode & 0111) ? 1u : 0u) : node.mode & 7u;      // (the system's user may read and write anything, run what anyone may)
     return (mode & 7 & ~bits) ? error(kEacces) : 0;
@@ -938,23 +938,23 @@ uint64_t sys_faccessat(Process& p, uint64_t dirfd, uint64_t path, uint64_t mode)
   if (InputNodeMeta input; const int64_t at = input_node_at(virtual_path.view(), &input, 0)) return at < 0 ? error(-at) : 0;
   DirectoryEntry entry;
   const Status status = files.stat(virtual_path.view(), &entry);
-  if (status != Status::Ok) return errno_of(status);
-  if ((mode & 2) && entry.read_only) return error(kEacces);
+  if (status != Status::Ok) [[unlikely]] return errno_of(status);
+  if ((mode & 2) && entry.read_only) [[unlikely]] return error(kEacces);
   return 0;
 }
 
 uint64_t sys_truncate(Process& p, uint64_t path, uint64_t length) {
-  if (int64_t(length) < 0) return error(kEinval);
+  if (int64_t(length) < 0) [[unlikely]] return error(kEinval);
   ProcessFiles& files = p.files();
   if (!files.attached()) return error(kEnoent);
   String virtual_path(files.allocator());
   const int64_t r = resolve_at(p, kAtFdCwd, path, false, &virtual_path);
-  if (r < 0) return error(-r);
+  if (r < 0) [[unlikely]] return error(-r);
   OpenFlags f;
   f.write = true;
   uint32_t slot = 0;
   const Status opened = files.open(virtual_path.view(), f, &slot);
-  if (opened != Status::Ok) return errno_of(opened);
+  if (opened != Status::Ok) [[unlikely]] return errno_of(opened);
   const Status status = files.resize(*files.object(slot), length);
   files.close(slot);
   if (status == Status::Ok) entry_changed(p, virtual_path.view(), 3, false);
@@ -962,14 +962,14 @@ uint64_t sys_truncate(Process& p, uint64_t path, uint64_t length) {
 }
 
 uint64_t sys_ftruncate(Process& p, uint64_t fd, uint64_t length) {
-  if (int64_t(length) < 0) return error(kEinval);
+  if (int64_t(length) < 0) [[unlikely]] return error(kEinval);
   ProcessFiles& files = p.files();
-  if (files.kind(fd) == DescriptorKind::Closed) return error(kEbadf);
-  if (files.kind(fd) != DescriptorKind::File) return error(kEinval);
+  if (files.kind(fd) == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
+  if (files.kind(fd) != DescriptorKind::File) [[unlikely]] return error(kEinval);
   OpenObject& object = *files.object(fd);
-  if (!object.writable) return error(kEinval);
+  if (!object.writable) [[unlikely]] return error(kEinval);
   const Status status = files.resize(object, length);
-  if (object.memory && status == Status::AccessDenied) return error(kEperm);      // (a seal forbids it)
+  if (object.memory && status == Status::AccessDenied) [[unlikely]] return error(kEperm);      // (a seal forbids it)
   if (status == Status::Ok) descriptor_written(p, fd);
   return errno_of_or_zero(status);
 }
@@ -978,29 +978,29 @@ uint64_t sys_ftruncate(Process& p, uint64_t fd, uint64_t length) {
 // exec flags are refused).
 uint64_t sys_memfd_create(Process& p, uint64_t name, uint64_t flags) {
   constexpr uint64_t kCloexec = 1, kAllowSealing = 2, kNoexecSeal = 8, kExec = 0x10;
-  if (flags & ~(kCloexec | kAllowSealing | kNoexecSeal | kExec)) return error(kEinval);
+  if (flags & ~(kCloexec | kAllowSealing | kNoexecSeal | kExec)) [[unlikely]] return error(kEinval);
   char text[250] = {};
   uint64_t length = 0;
   for (; length < sizeof(text) - 1; ++length) {      // (the name is up to 249 bytes, as on Linux)
     uint8_t c = 0;
-    if (!p.read_user(name + length, ByteView(&c, 1))) return error(kEfault);
+    if (!p.read_user(name + length, ByteView(&c, 1))) [[unlikely]] return error(kEfault);
     if (c == 0) break;
     text[length] = static_cast<char>(c);
   }
-  if (length == sizeof(text) - 1) return error(kEinval);
+  if (length == sizeof(text) - 1) [[unlikely]] return error(kEinval);
   ProcessFiles& files = p.files();
   // the bytes outlive the process when they are passed on (SCM_RIGHTS): they come from the system's allocator when there is one
   ObjectManager* objects = system_objects();
   allocators::IAllocator& allocator = objects && objects->allocator() ? *objects->allocator() : files.allocator();
   SharedPointer<OpenObject> object = SharedPointer<OpenObject>::make(allocator, allocator);
-  if (!object) return error(kEnomem);
+  if (!object) [[unlikely]] return error(kEnomem);
   UniquePointer<MemoryFile> file = UniquePointer<MemoryFile>::make(allocator, allocator, (flags & kAllowSealing) != 0);
-  if (!file || !object->path.append("/memfd:") || !object->path.append(StringView(text, length))) return error(kEnomem);
+  if (!file || !object->path.append("/memfd:") || !object->path.append(StringView(text, length))) [[unlikely]] return error(kEnomem);
   object->memory = file.get();
   object->file = util::move(file);
   object->readable = object->writable = true;
   const int64_t fd = files.install(DescriptorKind::File, object, 0);
-  if (fd < 0) return error(kEmfile);
+  if (fd < 0) [[unlikely]] return error(kEmfile);
   files.set_close_on_exec(uint64_t(fd), (flags & kCloexec) != 0);
   return uint64_t(fd);
 }
@@ -1009,18 +1009,18 @@ uint64_t sys_memfd_create(Process& p, uint64_t name, uint64_t flags) {
 // writes the zeros itself).
 uint64_t sys_fallocate(Process& p, uint64_t fd, uint64_t mode, uint64_t offset, uint64_t length) {
   ProcessFiles& files = p.files();
-  if (files.kind(fd) == DescriptorKind::Closed) return error(kEbadf);
+  if (files.kind(fd) == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
   OpenObject* object = files.object(fd);
-  if (int64_t(offset) < 0 || int64_t(length) <= 0) return error(kEinval);
-  if (!object || !object->memory || mode != 0) return error(kEopnotsupp);
-  if (!object->writable) return error(kEbadf);
+  if (int64_t(offset) < 0 || int64_t(length) <= 0) [[unlikely]] return error(kEinval);
+  if (!object || !object->memory || mode != 0) [[unlikely]] return error(kEopnotsupp);
+  if (!object->writable) [[unlikely]] return error(kEbadf);
   const Status status = object->memory->allocate(offset, length);
   return status == Status::AccessDenied ? error(kEperm) : errno_of_or_zero(status);      // (a seal forbids growing)
 }
 
 uint64_t sys_fsync(Process& p, uint64_t fd) {
   ProcessFiles& files = p.files();
-  if (files.kind(fd) == DescriptorKind::Closed) return error(kEbadf);
+  if (files.kind(fd) == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
   if (files.kind(fd) != DescriptorKind::File) return 0;
   return errno_of_or_zero(files.flush(*files.object(fd)));
 }
@@ -1081,11 +1081,11 @@ uint64_t sys_statfs(Process& p, uint64_t path, uint64_t buffer) {
   if (!files.attached()) return error(kEnoent);
   String virtual_path(files.allocator());
   const int64_t r = resolve_at(p, kAtFdCwd, path, false, &virtual_path);
-  if (r < 0) return error(-r);
+  if (r < 0) [[unlikely]] return error(-r);
   if (files.device_at(virtual_path.view()) != DescriptorKind::Closed) return write_statfs(p, kMagicTmpfs, nullptr, buffer);      // (/dev)
   DirectoryEntry entry;
   const Status status = files.stat(virtual_path.view(), &entry);
-  if (status != Status::Ok) return errno_of(status);
+  if (status != Status::Ok) [[unlikely]] return errno_of(status);
   return statfs_of_path(p, virtual_path.view(), buffer);
 }
 
@@ -1112,38 +1112,38 @@ uint64_t sys_linkat(Process& p, uint64_t old_dirfd, uint64_t old_path, uint64_t 
   constexpr uint64_t kAtSymlinkFollow = 0x400;
   ProcessFiles& files = p.files();
   if (!files.attached()) return error(kEnoent);
-  if (flags & ~(kAtSymlinkFollow | kAtEmptyPath)) return error(kEinval);
+  if (flags & ~(kAtSymlinkFollow | kAtEmptyPath)) [[unlikely]] return error(kEinval);
   String from(files.allocator()), to(files.allocator());
   uint8_t first = 1;
   if ((flags & kAtEmptyPath) && p.read_user(old_path, ByteView(&first, 1)) && first == 0) {      // the file of the descriptor itself
-    if (files.kind(old_dirfd) == DescriptorKind::Closed) return error(kEbadf);
+    if (files.kind(old_dirfd) == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
     const OpenObject* object = files.object(old_dirfd);
-    if (files.kind(old_dirfd) == DescriptorKind::Directory) return error(kEperm);
-    if (files.kind(old_dirfd) != DescriptorKind::File || !object || object->anonymous() || object->path.empty()) return error(kExdev);
-    if (!from.assign(object->path.view())) return error(kEnomem);
+    if (files.kind(old_dirfd) == DescriptorKind::Directory) [[unlikely]] return error(kEperm);
+    if (files.kind(old_dirfd) != DescriptorKind::File || !object || object->anonymous() || object->path.empty()) [[unlikely]] return error(kExdev);
+    if (!from.assign(object->path.view())) [[unlikely]] return error(kEnomem);
   } else {
     const int64_t r = resolve_raw(p, old_dirfd, old_path, false, &from);
-    if (r < 0) return error(-r);
+    if (r < 0) [[unlikely]] return error(-r);
     String target(files.allocator());
     const int64_t proc = (flags & kAtSymlinkFollow) ? proc_self_link(p, from.view(), &target) : 0;      // (/proc/self/fd/<n>: how a program names a descriptor's file)
-    if (proc < 0) return error(-proc);
+    if (proc < 0) [[unlikely]] return error(-proc);
     if (proc > 0) {
-      if (target.empty() || target.view()[0] != '/') return error(kExdev);      // (a pipe, a socket: nothing a name can be made for)
-      if (!from.assign(target.view())) return error(kEnomem);
+      if (target.empty() || target.view()[0] != '/') [[unlikely]] return error(kExdev);      // (a pipe, a socket: nothing a name can be made for)
+      if (!from.assign(target.view())) [[unlikely]] return error(kEnomem);
     } else if (follow_proc_self(p, &from) < 0) {
       return error(kEnoent);
     }
   }
   const int64_t r = resolve_at(p, new_dirfd, new_path, false, &to);
-  if (r < 0) return error(-r);
-  if (files.device_at(from.view()) != DescriptorKind::Closed) return error(kExdev);
+  if (r < 0) [[unlikely]] return error(-r);
+  if (files.device_at(from.view()) != DescriptorKind::Closed) [[unlikely]] return error(kExdev);
   DirectoryEntry source, existing;
   const Status found = files.stat(from.view(), &source);
-  if (found != Status::Ok) return errno_of(found);
-  if (source.type == NodeType::Directory) return error(kEperm);
+  if (found != Status::Ok) [[unlikely]] return errno_of(found);
+  if (source.type == NodeType::Directory) [[unlikely]] return error(kEperm);
   if (files.stat(to.view(), &existing) == Status::Ok || files.stat_link(to.view(), &existing) == Status::Ok) return error(kEexist);
   const Status made = files.create_hard_link(from.view(), to.view());
-  if (made == Status::Unsupported) return error(kEperm);      // (what Linux answers on a file system without hard links; programs then copy or rename)
+  if (made == Status::Unsupported) [[unlikely]] return error(kEperm);      // (what Linux answers on a file system without hard links; programs then copy or rename)
   if (made == Status::Ok) entry_changed(p, to.view(), 1, false);
   return errno_of_or_zero(made);
 }
@@ -1151,9 +1151,9 @@ uint64_t sys_linkat(Process& p, uint64_t old_dirfd, uint64_t old_path, uint64_t 
 uint64_t sys_flock(Process& p, uint64_t fd, uint64_t operation) {
   constexpr uint64_t kLockSh = 1, kLockEx = 2, kLockNb = 4, kLockUn = 8;
   ProcessFiles& files = p.files();
-  if (files.kind(fd) == DescriptorKind::Closed) return error(kEbadf);
+  if (files.kind(fd) == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
   const uint64_t what = operation & ~kLockNb;
-  if (what != kLockSh && what != kLockEx && what != kLockUn) return error(kEinval);
+  if (what != kLockSh && what != kLockEx && what != kLockUn) [[unlikely]] return error(kEinval);
   // (Not held while it waits: an open file gives its locks up when its last descriptor is closed, which is told by nothing else holding it. Looked up again instead.)
   const OpenObject* const object = files.object(fd);
   ObjectManager* objects = system_objects();
@@ -1171,29 +1171,29 @@ uint64_t sys_flock(Process& p, uint64_t fd, uint64_t operation) {
     const ObjectManager::LockResult result = objects->lock_whole_locked(path.view(), object, what == kLockEx);
     sync.unlock();
     if (result == ObjectManager::LockResult::Granted) return 0;
-    if (result == ObjectManager::LockResult::Full) return error(kEnolck);
+    if (result == ObjectManager::LockResult::Full) [[unlikely]] return error(kEnolck);
     if (operation & kLockNb) return error(kEagain);
     if (p.exited() || (p.runtime() && p.runtime()->interrupted()) || p.signal_interrupts()) return error(kEintr);
     p.block_sleep(2000000);      // (looked at again every 2 ms: a lock that is waited for is rare, and the wait must end when the program is stopped)
-    if (files.object(fd) != object) return error(kEbadf);      // another thread closed the descriptor meanwhile
+    if (files.object(fd) != object) [[unlikely]] return error(kEbadf);      // another thread closed the descriptor meanwhile
   }
 }
 
 uint64_t sys_dup(Process& p, uint64_t fd) {
-  if (p.descriptor(fd) == DescriptorKind::Closed) return error(kEbadf);
+  if (p.descriptor(fd) == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
   const int64_t target = p.files().duplicate(fd, 0);
-  if (target < 0) return error(kEmfile);
+  if (target < 0) [[unlikely]] return error(kEmfile);
   descriptor_token_add(p.files().kind(fd), p.files().token(fd));      // (the copy holds a use of a shared object, like the original)
   return static_cast<uint64_t>(target);
 }
 
 uint64_t sys_dup3(Process& p, uint64_t old_fd, uint64_t new_fd, uint64_t flags) {
-  if (p.descriptor(old_fd) == DescriptorKind::Closed) return error(kEbadf);
-  if (new_fd >= ProcessFiles::kMaxDescriptors) return error(kEbadf);
+  if (p.descriptor(old_fd) == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
+  if (new_fd >= ProcessFiles::kMaxDescriptors) [[unlikely]] return error(kEbadf);
   if (flags == ~uint64_t{0}) {      // dup2: the same descriptor is simply returned
     if (old_fd == new_fd) return new_fd;
     flags = 0;
-  } else if (old_fd == new_fd || (flags & ~kOCloexec)) {
+  } else if (old_fd == new_fd || (flags & ~kOCloexec)) [[unlikely]] {
     return error(kEinval);
   }
   if (p.descriptor(new_fd) != DescriptorKind::Closed) p.close_descriptor(new_fd);      // (what was there goes, with its use of a shared object)
@@ -1212,27 +1212,27 @@ uint64_t record_lock(Process& p, uint64_t fd, uint64_t command, uint64_t argumen
   const bool ofd = command >= 36, get = command == 5 || command == 36, wait = command == 7 || command == 38;
   ProcessFiles& files = p.files();
   uint8_t raw[kFlockBytes];
-  if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) return error(kEfault);
+  if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
   ByteReader reader{ConstByteView(raw, sizeof(raw))};
   const uint16_t type = reader.le16(), whence = reader.le16();
   reader.skip(4);
   const int64_t start = int64_t(reader.le64()), length = int64_t(reader.le64());
   const uint32_t pid = reader.le32();
-  if (type > 2) return error(kEinval);
-  if (ofd && pid != 0) return error(kEinval);
+  if (type > 2) [[unlikely]] return error(kEinval);
+  if (ofd && pid != 0) [[unlikely]] return error(kEinval);
   const OpenObject* const object = files.object(fd);
   int64_t base = 0;
   if (whence == 1) base = object ? int64_t(object->position) : 0;
   else if (whence == 2) base = object ? int64_t(files.size_of(*object)) : 0;
-  else if (whence != 0) return error(kEinval);
-  if ((start > 0 && base > INT64_MAX - start) || (start < 0 && base < -start)) return error(start < 0 ? kEinval : kEoverflow);
+  else if (whence != 0) [[unlikely]] return error(kEinval);
+  if ((start > 0 && base > INT64_MAX - start) || (start < 0 && base < -start)) [[unlikely]] return error(start < 0 ? kEinval : kEoverflow);
   int64_t first = base + start, count = length;
   if (count < 0) {      // (a negative length: the bytes before the start)
-    if (count == INT64_MIN || first < -count) return error(kEinval);
+    if (count == INT64_MIN || first < -count) [[unlikely]] return error(kEinval);
     first += count;
     count = -count;
   }
-  if (count > 0 && first > INT64_MAX - (count - 1)) return error(kEoverflow);
+  if (count > 0 && first > INT64_MAX - (count - 1)) [[unlikely]] return error(kEoverflow);
   const uint64_t bytes = count == 0 ? ObjectManager::kWholeFile : uint64_t(count);      // (0: to the end of the file, however long it gets)
   auto answer_unlocked = [&]() {
     const uint8_t unlocked[2] = {2, 0};
@@ -1243,7 +1243,7 @@ uint64_t record_lock(Process& p, uint64_t fd, uint64_t command, uint64_t argumen
   // What has no name in the file system (a console, a pipe, a file in memory) can only be reached through this descriptor's open file: nobody else could hold a lock.
   const bool named = (files.kind(fd) == DescriptorKind::File || files.kind(fd) == DescriptorKind::Directory) && object && !object->anonymous() && !object->path.empty();
   if (!named || !objects || !files.host_path_of(object->path.view(), &path)) return get ? answer_unlocked() : 0;
-  if (!get && ((type == 0 && !object->readable) || (type == 1 && !object->writable))) return error(kEbadf);
+  if (!get && ((type == 0 && !object->readable) || (type == 1 && !object->writable))) [[unlikely]] return error(kEbadf);
   const void* const owner = ofd ? static_cast<const void*>(object) : static_cast<const void*>(&p.linux_state());
   const ObjectManager::RecordKind kind = type == 2 ? ObjectManager::RecordKind::Unlock : type == 1 ? ObjectManager::RecordKind::Exclusive : ObjectManager::RecordKind::Shared;
   ISystemSync& sync = objects->sync();
@@ -1266,24 +1266,24 @@ uint64_t record_lock(Process& p, uint64_t fd, uint64_t command, uint64_t argumen
       return p.write_user(argument, ConstByteView(out, sizeof(out))) ? 0 : error(kEfault);
     }
     if (result == ObjectManager::LockResult::Granted) return 0;
-    if (result == ObjectManager::LockResult::Full) return error(kEnolck);
+    if (result == ObjectManager::LockResult::Full) [[unlikely]] return error(kEnolck);
     if (!wait) return error(kEagain);
     if (p.exited() || (p.runtime() && p.runtime()->interrupted()) || p.signal_interrupts()) return error(kEintr);
     p.block_sleep(2000000);      // (looked at again every 2 ms, as flock does)
-    if (files.object(fd) != object) return error(kEbadf);      // another thread closed the descriptor meanwhile
+    if (files.object(fd) != object) [[unlikely]] return error(kEbadf);      // another thread closed the descriptor meanwhile
   }
 }
 }  // namespace
 
 uint64_t sys_fcntl(Process& p, uint64_t fd, uint64_t command, uint64_t argument) {
   ProcessFiles& files = p.files();
-  if (files.kind(fd) == DescriptorKind::Closed) return error(kEbadf);
+  if (files.kind(fd) == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
   switch (command) {
     case 0:        // F_DUPFD
     case 1030: {   // F_DUPFD_CLOEXEC
-      if (argument >= ProcessFiles::kMaxDescriptors) return error(kEinval);
+      if (argument >= ProcessFiles::kMaxDescriptors) [[unlikely]] return error(kEinval);
       const int64_t target = files.duplicate(fd, argument);
-      if (target < 0) return error(kEmfile);
+      if (target < 0) [[unlikely]] return error(kEmfile);
       descriptor_token_add(files.kind(fd), files.token(fd));
       files.set_close_on_exec(static_cast<uint64_t>(target), command == 1030);
       return static_cast<uint64_t>(target);
@@ -1310,15 +1310,15 @@ uint64_t sys_fcntl(Process& p, uint64_t fd, uint64_t command, uint64_t argument)
       return 0;
     case 1031:     // F_SETPIPE_SZ / F_GETPIPE_SZ: a pipe's buffer is always kFifoBytes
     case 1032:
-      if (!is_pipe_descriptor(p, fd)) return error(kEbadf);
-      if (command == 1031 && argument > UnixSocketManager::kFifoBytes) return error(kEperm);
+      if (!is_pipe_descriptor(p, fd)) [[unlikely]] return error(kEbadf);
+      if (command == 1031 && argument > UnixSocketManager::kFifoBytes) [[unlikely]] return error(kEperm);
       return UnixSocketManager::kFifoBytes;
     case 1033:     // F_ADD_SEALS / F_GET_SEALS: files in memory (memfd_create) only
     case 1034: {
       OpenObject* object = files.object(fd);
-      if (!object || !object->memory) return error(kEinval);
+      if (!object || !object->memory) [[unlikely]] return error(kEinval);
       if (command == 1034) return object->memory->seals();
-      if (!object->writable) return error(kEperm);
+      if (!object->writable) [[unlikely]] return error(kEperm);
       return object->memory->add_seals(uint32_t(argument)) ? 0 : error(kEperm);
     }
     case 5: case 6: case 7:          // F_GETLK, F_SETLK, F_SETLKW: record locks of the process
@@ -1342,7 +1342,7 @@ int64_t resolve_user_path(Process& p, uint64_t dirfd, uint64_t path, bool allow_
 uint64_t sys_readlinkat(Process& p, uint64_t dirfd, uint64_t path, uint64_t buffer, uint64_t size) {
   ProcessFiles& files = p.files();
   if (!files.attached()) return error(kEnoent);
-  if (int64_t(size) <= 0) return error(kEinval);
+  if (int64_t(size) <= 0) [[unlikely]] return error(kEinval);
   String virtual_path(files.allocator()), target(files.allocator());
   const int64_t r = resolve_raw(p, dirfd, path, false, &virtual_path);
   if (r < 0) return error(-r);
@@ -1364,7 +1364,7 @@ uint64_t sys_readlinkat(Process& p, uint64_t dirfd, uint64_t path, uint64_t buff
   }
   if (proc == 0 && !target.empty() && target.view()[0] == '/') {      // an absolute target is kept as a path of the OS's file system: the program sees its own tree's
     String inside(files.allocator());
-    if (files.virtual_path_of_host(target.view(), &inside) && !target.assign(inside.view())) return error(kEnomem);
+    if (files.virtual_path_of_host(target.view(), &inside) && !target.assign(inside.view())) [[unlikely]] return error(kEnomem);
   }
   // The target, cut to the buffer, without a terminating NUL (as readlink does).
   const uint64_t n = target.size() < size ? target.size() : size;
@@ -1386,15 +1386,15 @@ void put_le32(uint8_t* at, uint32_t v) {
 // TCOS_DXG_IOCTL_EXPORT: a descriptor (a File-kind object whose file is a DxgBufferFile) for an allocation's export.
 uint64_t dxg_export(Process& p, uint64_t argument) {
   uint8_t raw[16];
-  if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) return error(kEfault);
+  if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
   ByteReader reader{ConstByteView(raw, sizeof(raw))};
   const uint32_t allocation = reader.le32(), flags = reader.le32();
-  if (flags & ~uint32_t(TCOS_DXG_EXPORT_CLOEXEC)) return error(kEinval);
-  if (!g_dxg_export) return error(kEnodev);
+  if (flags & ~uint32_t(TCOS_DXG_EXPORT_CLOEXEC)) [[unlikely]] return error(kEinval);
+  if (!g_dxg_export) [[unlikely]] return error(kEnodev);
   SharedPointer<dxgk::ExportedAllocation> exported;
   uint64_t bytes = 0;
   uint32_t status = 0;
-  if (!g_dxg_export(p, allocation, &exported, &bytes, &status)) return error(kEnodev);
+  if (!g_dxg_export(p, allocation, &exported, &bytes, &status)) [[unlikely]] return error(kEnodev);
   int64_t fd = -1;
   if (exported) {
     // (the object outlives the process when it is passed on: it comes from the system's allocator when there is one, as a memfd's does)
@@ -1403,12 +1403,12 @@ uint64_t dxg_export(Process& p, uint64_t argument) {
     allocators::IAllocator& allocator = objects && objects->allocator() ? *objects->allocator() : files.allocator();
     SharedPointer<OpenObject> object = SharedPointer<OpenObject>::make(allocator, allocator);
     UniquePointer<DxgBufferFile> file = UniquePointer<DxgBufferFile>::make(allocator, allocator, util::move(exported), bytes);
-    if (!object || !file || !object->path.append("/dmabuf:dxg")) return error(kEnomem);
+    if (!object || !file || !object->path.append("/dmabuf:dxg")) [[unlikely]] return error(kEnomem);
     object->gpu_buffer = file.get();
     object->file = util::move(file);
     object->readable = true;
     fd = files.install(DescriptorKind::File, object, 0);
-    if (fd < 0) return error(kEmfile);
+    if (fd < 0) [[unlikely]] return error(kEmfile);
     files.set_close_on_exec(uint64_t(fd), (flags & TCOS_DXG_EXPORT_CLOEXEC) != 0);
   }
   uint8_t out[8];
@@ -1422,16 +1422,16 @@ uint64_t dxg_export(Process& p, uint64_t argument) {
 // TCOS_DXG_IOCTL_IMPORT: an allocation handle of the process for the image of a descriptor.
 uint64_t dxg_import(Process& p, uint64_t argument) {
   uint8_t raw[32];
-  if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) return error(kEfault);
+  if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
   ByteReader reader{ConstByteView(raw, sizeof(raw))};
   const uint32_t fd = reader.le32(), device = reader.le32();
-  if (p.descriptor(fd) != DescriptorKind::File) return error(kEbadf);
+  if (p.descriptor(fd) != DescriptorKind::File) [[unlikely]] return error(kEbadf);
   SharedPointer<OpenObject> object = p.files().shared_object(fd);      // (held: another thread may close the descriptor meanwhile)
-  if (!object || !object->gpu_buffer || !object->gpu_buffer->exported()) return error(kEbadf);
-  if (!g_dxg_import) return error(kEnodev);
+  if (!object || !object->gpu_buffer || !object->gpu_buffer->exported()) [[unlikely]] return error(kEbadf);
+  if (!g_dxg_import) [[unlikely]] return error(kEnodev);
   DxgImported imported;
   uint32_t status = 0;
-  if (!g_dxg_import(p, device, *object->gpu_buffer->exported(), &imported, &status)) return error(kEnodev);
+  if (!g_dxg_import(p, device, *object->gpu_buffer->exported(), &imported, &status)) [[unlikely]] return error(kEnodev);
   uint8_t out[24];
   put_le32(out, imported.allocation);
   put_le32(out + 4, status);
@@ -1444,14 +1444,14 @@ uint64_t dxg_import(Process& p, uint64_t argument) {
 // TCOS_DXG_IOCTL_EXPORT_SYNC: a descriptor (a File-kind object whose file is a DxgSyncFile) for a fence's export.
 uint64_t dxg_export_sync(Process& p, uint64_t argument) {
   uint8_t raw[16];
-  if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) return error(kEfault);
+  if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
   ByteReader reader{ConstByteView(raw, sizeof(raw))};
   const uint32_t sync = reader.le32(), flags = reader.le32();
-  if (flags & ~uint32_t(TCOS_DXG_EXPORT_CLOEXEC)) return error(kEinval);
-  if (!g_dxg_export_sync) return error(kEnodev);
+  if (flags & ~uint32_t(TCOS_DXG_EXPORT_CLOEXEC)) [[unlikely]] return error(kEinval);
+  if (!g_dxg_export_sync) [[unlikely]] return error(kEnodev);
   SharedPointer<dxgk::ExportedSync> exported;
   uint32_t status = 0;
-  if (!g_dxg_export_sync(p, sync, &exported, &status)) return error(kEnodev);
+  if (!g_dxg_export_sync(p, sync, &exported, &status)) [[unlikely]] return error(kEnodev);
   int64_t fd = -1;
   if (exported) {
     ProcessFiles& files = p.files();
@@ -1459,12 +1459,12 @@ uint64_t dxg_export_sync(Process& p, uint64_t argument) {
     allocators::IAllocator& allocator = objects && objects->allocator() ? *objects->allocator() : files.allocator();
     SharedPointer<OpenObject> object = SharedPointer<OpenObject>::make(allocator, allocator);
     UniquePointer<DxgSyncFile> file = UniquePointer<DxgSyncFile>::make(allocator, util::move(exported));
-    if (!object || !file || !object->path.append("/syncobj:dxg")) return error(kEnomem);
+    if (!object || !file || !object->path.append("/syncobj:dxg")) [[unlikely]] return error(kEnomem);
     object->gpu_sync = file.get();
     object->file = util::move(file);
     object->readable = true;
     fd = files.install(DescriptorKind::File, object, 0);
-    if (fd < 0) return error(kEmfile);
+    if (fd < 0) [[unlikely]] return error(kEmfile);
     files.set_close_on_exec(uint64_t(fd), (flags & TCOS_DXG_EXPORT_CLOEXEC) != 0);
   }
   uint8_t out[8];
@@ -1478,15 +1478,15 @@ uint64_t dxg_export_sync(Process& p, uint64_t argument) {
 // TCOS_DXG_IOCTL_IMPORT_SYNC: a sync object handle of the process for a fence's descriptor.
 uint64_t dxg_import_sync(Process& p, uint64_t argument) {
   uint8_t raw[16];
-  if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) return error(kEfault);
+  if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
   ByteReader reader{ConstByteView(raw, sizeof(raw))};
   const uint32_t fd = reader.le32(), device = reader.le32();
-  if (p.descriptor(fd) != DescriptorKind::File) return error(kEbadf);
+  if (p.descriptor(fd) != DescriptorKind::File) [[unlikely]] return error(kEbadf);
   SharedPointer<OpenObject> object = p.files().shared_object(fd);
-  if (!object || !object->gpu_sync || !object->gpu_sync->exported()) return error(kEbadf);
-  if (!g_dxg_import_sync) return error(kEnodev);
+  if (!object || !object->gpu_sync || !object->gpu_sync->exported()) [[unlikely]] return error(kEbadf);
+  if (!g_dxg_import_sync) [[unlikely]] return error(kEnodev);
   uint32_t sync = 0, status = 0;
-  if (!g_dxg_import_sync(p, device, *object->gpu_sync->exported(), &sync, &status)) return error(kEnodev);
+  if (!g_dxg_import_sync(p, device, *object->gpu_sync->exported(), &sync, &status)) [[unlikely]] return error(kEnodev);
   uint8_t out[8];
   put_le32(out, sync);
   put_le32(out + 4, status);
@@ -1501,7 +1501,7 @@ uint64_t dmabuf_ioctl(Process& p, uint64_t fd, uint64_t request, uint64_t argume
   SharedPointer<OpenObject> object = p.files().shared_object(fd);
   if (!object || !object->gpu_buffer || uint32_t(request) != kDmaBufIoctlSync) return error(kEnotty);
   uint8_t raw[8];
-  if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) return error(kEfault);
+  if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
   ByteReader reader{ConstByteView(raw, sizeof(raw))};
   switch (object->gpu_buffer->sync(reader.le64())) {
     case DxgBufferFile::SyncResult::Ok: return 0;
@@ -1528,7 +1528,7 @@ void set_dxg_buffer_handlers(DxgExportHandler export_handler, DxgImportHandler i
 // and ioctl on other descriptors, is ENOTTY.
 uint64_t sys_ioctl(Process& p, uint64_t fd, uint64_t request, uint64_t argument) {
   const DescriptorKind kind = p.descriptor(fd);
-  if (kind == DescriptorKind::Closed) return error(kEbadf);
+  if (kind == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
   if (kind == DescriptorKind::UnixSocket || kind == DescriptorKind::Socket) return socket_ioctl(p, fd, request, argument);      // (FIONREAD, FIONBIO: LinuxSockets.cpp)
   if (uint64_t result = 0; render_node_ioctl(p, fd, request, argument, &result)) return result;      // (the render node, its dma-bufs and sync_files: LinuxRenderNode.cpp)
   if (kind == DescriptorKind::File) return dmabuf_ioctl(p, fd, request, argument);
@@ -1542,10 +1542,10 @@ uint64_t sys_ioctl(Process& p, uint64_t fd, uint64_t request, uint64_t argument)
   if (code == TCOS_DXG_IOCTL_GL) {
     // TcosDxgGl: request (8), status (4), reserved (4)
     uint8_t raw[16];
-    if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) return error(kEfault);
+    if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
     ByteReader reader{ConstByteView(raw, sizeof(raw))};
     const uint64_t request = reader.le64();
-    if (!g_gl_handler) return error(kEnodev);
+    if (!g_gl_handler) [[unlikely]] return error(kEnodev);
     uint8_t out[4];
     put_le32(out, g_gl_handler(p, request));
     return p.write_user(argument + 8, ConstByteView(out, sizeof(out))) ? 0 : error(kEfault);
@@ -1553,14 +1553,14 @@ uint64_t sys_ioctl(Process& p, uint64_t fd, uint64_t request, uint64_t argument)
   if (code != TCOS_DXG_IOCTL_CALL) return error(kEnotty);
   // TcosDxgCall: service (4), status (4), params (8)
   uint8_t raw[16];
-  if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) return error(kEfault);
+  if (!p.read_user(argument, ByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
   ByteReader reader{ConstByteView(raw, sizeof(raw))};
   const uint32_t service = reader.le32();
   reader.skip(4);      // (status: written below)
   const uint64_t params = reader.le64();
-  if (!g_dxg_handler) return error(kEnodev);
+  if (!g_dxg_handler) [[unlikely]] return error(kEnodev);
   uint32_t status = 0;
-  if (!g_dxg_handler(p, service, params, &status)) return error(kEinval);
+  if (!g_dxg_handler(p, service, params, &status)) [[unlikely]] return error(kEinval);
   uint8_t out[4] = {uint8_t(status), uint8_t(status >> 8), uint8_t(status >> 16), uint8_t(status >> 24)};
   return p.write_user(argument + 4, ConstByteView(out, sizeof(out))) ? 0 : error(kEfault);
 }
@@ -1571,9 +1571,9 @@ uint64_t sys_symlinkat(Process& p, uint64_t target, uint64_t new_dirfd, uint64_t
   ProcessFiles& files = p.files();
   if (!files.attached()) return error(kEnoent);
   String text(files.allocator()), link(files.allocator()), host_link(files.allocator()), stored(files.allocator());
-  if (const int64_t r = read_path(p, target, &text); r < 0) return error(-r);
+  if (const int64_t r = read_path(p, target, &text); r < 0) [[unlikely]] return error(-r);
   if (text.empty()) return error(kEnoent);
-  if (const int64_t r = resolve_at(p, new_dirfd, link_path, false, &link); r < 0) return error(-r);
+  if (const int64_t r = resolve_at(p, new_dirfd, link_path, false, &link); r < 0) [[unlikely]] return error(-r);
   if (link.view() == StringView("/") || files.device_at(link.view()) != DescriptorKind::Closed) return error(kEexist);
   DirectoryEntry existing;
   if (files.stat(link.view(), &existing) == Status::Ok || files.stat_link(link.view(), &existing) == Status::Ok) return error(kEexist);
@@ -1590,13 +1590,13 @@ uint64_t sys_symlinkat(Process& p, uint64_t target, uint64_t new_dirfd, uint64_t
     to_directory = files.stat(pointed.view(), &entry) == Status::Ok && entry.type == NodeType::Directory;
   }
   if (text.view()[0] == '/') {
-    if (pointed.empty() || !files.host_path_of(pointed.view(), &stored)) return error(kEnametoolong);
-  } else if (!stored.assign(text.view())) {
+    if (pointed.empty() || !files.host_path_of(pointed.view(), &stored)) [[unlikely]] return error(kEnametoolong);
+  } else if (!stored.assign(text.view())) [[unlikely]] {
     return error(kEnomem);
   }
-  if (!files.host_path_of(link.view(), &host_link)) return error(kEnametoolong);
+  if (!files.host_path_of(link.view(), &host_link)) [[unlikely]] return error(kEnametoolong);
   const Status made = files.file_system()->create_symbolic_link(host_link.view(), stored.view(), to_directory);
-  if (made == Status::Unsupported) return error(kEperm);      // (what Linux answers on a file system without symbolic links, FAT for one)
+  if (made == Status::Unsupported) [[unlikely]] return error(kEperm);      // (what Linux answers on a file system without symbolic links, FAT for one)
   if (made == Status::Ok) entry_changed(p, link.view(), 1, false);
   return errno_of_or_zero(made);
 }
@@ -1605,27 +1605,27 @@ uint64_t sys_symlinkat(Process& p, uint64_t target, uint64_t new_dirfd, uint64_t
 // narrow what a path may reach; a program's paths never leave its tree here, and the known ones are taken as given.
 uint64_t sys_openat2(Process& p, UserArch arch, uint64_t dirfd, uint64_t path, uint64_t how, uint64_t size) {
   constexpr uint64_t kHowBytes = 24, kResolveKnown = 0x3F;
-  if (size < kHowBytes) return error(kEinval);
-  if (size > 4096) return error(kE2big);
+  if (size < kHowBytes) [[unlikely]] return error(kEinval);
+  if (size > 4096) [[unlikely]] return error(kE2big);
   uint8_t raw[kHowBytes];
-  if (!p.read_user(how, ByteView(raw, sizeof(raw)))) return error(kEfault);
+  if (!p.read_user(how, ByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
   for (uint64_t at = kHowBytes; at < size; ++at) {      // a newer, longer structure is fine as long as what this kernel does not know is zero
     uint8_t byte = 0;
-    if (!p.read_user(how + at, ByteView(&byte, 1))) return error(kEfault);
-    if (byte != 0) return error(kE2big);
+    if (!p.read_user(how + at, ByteView(&byte, 1))) [[unlikely]] return error(kEfault);
+    if (byte != 0) [[unlikely]] return error(kE2big);
   }
   ByteReader reader{ConstByteView(raw, sizeof(raw))};
   const uint64_t flags = reader.le64();
   reader.skip(8);      // (mode: files have no permission bits here)
   const uint64_t resolve = reader.le64();
-  if (resolve & ~kResolveKnown) return error(kEinval);
-  if (flags >> 32) return error(kEinval);
+  if (resolve & ~kResolveKnown) [[unlikely]] return error(kEinval);
+  if (flags >> 32) [[unlikely]] return error(kEinval);
   return sys_openat(p, arch, dirfd, path, flags);
 }
 
 uint64_t sys_close_range(Process& p, uint64_t first, uint64_t last, uint64_t flags) {
   constexpr uint64_t kUnshare = 2, kCloexec = 4;
-  if ((flags & ~(kUnshare | kCloexec)) || uint32_t(first) > uint32_t(last)) return error(kEinval);
+  if ((flags & ~(kUnshare | kCloexec)) || uint32_t(first) > uint32_t(last)) [[unlikely]] return error(kEinval);
   const uint64_t from = uint32_t(first);
   const uint64_t to = uint32_t(last) < ProcessFiles::kMaxDescriptors ? uint32_t(last) : ProcessFiles::kMaxDescriptors - 1;
   for (uint64_t fd = from; fd <= to; ++fd) {
@@ -1640,12 +1640,12 @@ uint64_t sys_close_range(Process& p, uint64_t first, uint64_t last, uint64_t fla
 // forms may say so) means the position, as readv / writev.
 uint64_t sys_vector_at(Process& p, uint64_t fd, uint64_t iov, uint64_t count, uint64_t offset, uint64_t flags, bool write, bool version2) {
   constexpr uint64_t kKnownFlags = 0x1F;      // RWF_HIPRI, DSYNC, SYNC, NOWAIT, APPEND: hints, or what a write here does anyway
-  if (flags & ~kKnownFlags) return error(kEopnotsupp);
+  if (flags & ~kKnownFlags) [[unlikely]] return error(kEopnotsupp);
   if (version2 && offset == ~uint64_t{0}) return vector_io(p, fd, iov, count, write);
-  if (int64_t(offset) < 0) return error(kEinval);
-  if (count > kIovMax) return error(kEinval);
+  if (int64_t(offset) < 0) [[unlikely]] return error(kEinval);
+  if (count > kIovMax) [[unlikely]] return error(kEinval);
   const DescriptorKind kind = p.descriptor(fd);
-  if (kind == DescriptorKind::Closed) return error(kEbadf);
+  if (kind == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
   if (kind == DescriptorKind::UnixSocket || kind == DescriptorKind::ConsoleInput || kind == DescriptorKind::ConsoleOutput || kind == DescriptorKind::ConsoleError) return error(kEspipe);
   uint64_t total = 0;
   for (uint64_t i = 0; i < count; ++i) {
@@ -1665,20 +1665,20 @@ uint64_t sys_vector_at(Process& p, uint64_t fd, uint64_t iov, uint64_t count, ui
 // pass through a page of the program's own memory that is mapped for the call, so that whatever write() can write to, this can.
 uint64_t sys_sendfile(Process& p, uint64_t out_fd, uint64_t in_fd, uint64_t offset_at, uint64_t count) {
   ProcessFiles& files = p.files();
-  if (files.kind(in_fd) == DescriptorKind::Closed || files.kind(out_fd) == DescriptorKind::Closed) return error(kEbadf);
+  if (files.kind(in_fd) == DescriptorKind::Closed || files.kind(out_fd) == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
   OpenObject* const in = files.object(in_fd);
-  if (files.kind(in_fd) != DescriptorKind::File || !in || !in->file) return error(kEinval);      // (what can be mapped: a regular file)
-  if (!in->readable) return error(kEbadf);
-  if (const OpenObject* out = files.object(out_fd); out && out->append) return error(kEinval);
+  if (files.kind(in_fd) != DescriptorKind::File || !in || !in->file) [[unlikely]] return error(kEinval);      // (what can be mapped: a regular file)
+  if (!in->readable) [[unlikely]] return error(kEbadf);
+  if (const OpenObject* out = files.object(out_fd); out && out->append) [[unlikely]] return error(kEinval);
   uint64_t position = in->position;
   if (offset_at != 0) {
-    if (!p.read_user_u64(offset_at, &position)) return error(kEfault);
-    if (int64_t(position) < 0) return error(kEinval);
+    if (!p.read_user_u64(offset_at, &position)) [[unlikely]] return error(kEfault);
+    if (int64_t(position) < 0) [[unlikely]] return error(kEinval);
   }
   if (count > kMaxIoBytes) count = kMaxIoBytes;
   constexpr uint64_t kWindow = 16 * 4096;
   const uint64_t scratch = map_user_memory(p, kWindow);
-  if (!scratch) return error(kEnomem);
+  if (!scratch) [[unlikely]] return error(kEnomem);
   uint64_t done = 0, failure = 0;
   uint8_t chunk[kChunk];
   while (done < count && !failure) {
@@ -1704,7 +1704,7 @@ uint64_t sys_sendfile(Process& p, uint64_t out_fd, uint64_t in_fd, uint64_t offs
   unmap_user_memory(p, scratch, kWindow);
   if (done == 0 && failure) return failure;
   if (offset_at != 0) {
-    if (!p.write_user_u64(offset_at, position)) return error(kEfault);
+    if (!p.write_user_u64(offset_at, position)) [[unlikely]] return error(kEfault);
   } else if (files.object(in_fd) == in) {
     in->position = position;
   }
@@ -1714,36 +1714,36 @@ uint64_t sys_sendfile(Process& p, uint64_t out_fd, uint64_t in_fd, uint64_t offs
 // copy_file_range(in, in_offset*, out, out_offset*, count, flags): both must be regular files; the bytes are copied in the kernel.
 uint64_t sys_copy_file_range(Process& p, uint64_t in_fd, uint64_t in_offset_at, uint64_t out_fd, uint64_t out_offset_at, uint64_t count, uint64_t flags) {
   ProcessFiles& files = p.files();
-  if (flags != 0) return error(kEinval);
-  if (files.kind(in_fd) == DescriptorKind::Closed || files.kind(out_fd) == DescriptorKind::Closed) return error(kEbadf);
+  if (flags != 0) [[unlikely]] return error(kEinval);
+  if (files.kind(in_fd) == DescriptorKind::Closed || files.kind(out_fd) == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
   OpenObject* const in = files.object(in_fd);
   OpenObject* const out = files.object(out_fd);
-  if (files.kind(in_fd) == DescriptorKind::Directory || files.kind(out_fd) == DescriptorKind::Directory) return error(kEisdir);
-  if (files.kind(in_fd) != DescriptorKind::File || files.kind(out_fd) != DescriptorKind::File || !in || !out || !in->file || !out->file) return error(kEinval);
-  if (!in->readable || !out->writable || out->append) return error(kEbadf);
+  if (files.kind(in_fd) == DescriptorKind::Directory || files.kind(out_fd) == DescriptorKind::Directory) [[unlikely]] return error(kEisdir);
+  if (files.kind(in_fd) != DescriptorKind::File || files.kind(out_fd) != DescriptorKind::File || !in || !out || !in->file || !out->file) [[unlikely]] return error(kEinval);
+  if (!in->readable || !out->writable || out->append) [[unlikely]] return error(kEbadf);
   uint64_t from = in->position, to = out->position;
-  if (in_offset_at != 0 && !p.read_user_u64(in_offset_at, &from)) return error(kEfault);
-  if (out_offset_at != 0 && !p.read_user_u64(out_offset_at, &to)) return error(kEfault);
-  if (int64_t(from) < 0 || int64_t(to) < 0) return error(kEinval);
+  if (in_offset_at != 0 && !p.read_user_u64(in_offset_at, &from)) [[unlikely]] return error(kEfault);
+  if (out_offset_at != 0 && !p.read_user_u64(out_offset_at, &to)) [[unlikely]] return error(kEfault);
+  if (int64_t(from) < 0 || int64_t(to) < 0) [[unlikely]] return error(kEinval);
   if (count > kMaxIoBytes) count = kMaxIoBytes;
-  if (count > uint64_t(INT64_MAX) - from || count > uint64_t(INT64_MAX) - to) return error(kEoverflow);
-  if (in == out && from < to + count && to < from + count) return error(kEinval);      // the two ranges of one file overlap
+  if (count > uint64_t(INT64_MAX) - from || count > uint64_t(INT64_MAX) - to) [[unlikely]] return error(kEoverflow);
+  if (in == out && from < to + count && to < from + count) [[unlikely]] return error(kEinval);      // the two ranges of one file overlap
   uint64_t done = 0;
   uint8_t chunk[kChunk];
   while (done < count) {
     const uint64_t want = count - done < sizeof(chunk) ? count - done : sizeof(chunk);
     uint64_t got = 0, wrote = 0;
     const Status read = files.read(*in, from + done, ByteView(chunk, want), &got);
-    if (read != Status::Ok) { if (done) break; return errno_of(read); }
+    if (read != Status::Ok) [[unlikely]] { if (done) break; return errno_of(read); }
     if (got == 0) break;
     const Status written = files.write(*out, to + done, ConstByteView(chunk, got), &wrote);
     done += wrote;
-    if (written != Status::Ok) { if (done) break; return errno_of(written); }
+    if (written != Status::Ok) [[unlikely]] { if (done) break; return errno_of(written); }
     if (wrote < got) break;
   }
-  if (in_offset_at != 0) { if (!p.write_user_u64(in_offset_at, from + done)) return error(kEfault); }
+  if (in_offset_at != 0) { if (!p.write_user_u64(in_offset_at, from + done)) [[unlikely]] return error(kEfault); }
   else in->position = from + done;
-  if (out_offset_at != 0) { if (!p.write_user_u64(out_offset_at, to + done)) return error(kEfault); }
+  if (out_offset_at != 0) { if (!p.write_user_u64(out_offset_at, to + done)) [[unlikely]] return error(kEfault); }
   else out->position = to + done;
   if (done != 0) descriptor_written(p, out_fd);
   return done;
@@ -1753,9 +1753,9 @@ uint64_t sys_copy_file_range(Process& p, uint64_t in_fd, uint64_t in_offset_at, 
 // descriptor is one they apply to.
 uint64_t sys_file_advice(Process& p, uint64_t fd, bool needs_file) {
   const DescriptorKind kind = p.descriptor(fd);
-  if (kind == DescriptorKind::Closed) return error(kEbadf);
+  if (kind == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
   if (needs_file && kind == DescriptorKind::UnixSocket) return error(kEspipe);
-  if (needs_file && kind != DescriptorKind::File && kind != DescriptorKind::Directory) return error(kEinval);
+  if (needs_file && kind != DescriptorKind::File && kind != DescriptorKind::Directory) [[unlikely]] return error(kEinval);
   return 0;
 }
 

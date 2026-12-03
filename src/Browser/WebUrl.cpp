@@ -140,7 +140,7 @@ bool decode_utf8(StringView text, List<uint32_t>* out) {
       if ((cont & 0xC0) != 0x80) return false;
       cp = (cp << 6) | (cont & 0x3Fu);
     }
-    if (!out->push_back(cp)) return false;
+    if (!out->push_back(cp)) [[unlikely]] return false;
     i += extra + 1;
   }
   return true;
@@ -520,9 +520,9 @@ uint16_t WebUrl::default_port() const {
 bool WebUrl::percent_decode(StringView text, String* out) {
   for (uint64_t i = 0; i < text.size(); ++i) {
     if (text[i] == '%' && i + 2 < text.size() && is_hex(text[i + 1]) && is_hex(text[i + 2])) {
-      if (!out->push_back(static_cast<char>(hex_value(text[i + 1]) * 16 + hex_value(text[i + 2])))) return false;
+      if (!out->push_back(static_cast<char>(hex_value(text[i + 1]) * 16 + hex_value(text[i + 2])))) [[unlikely]] return false;
       i += 2;
-    } else if (!out->push_back(text[i])) {
+    } else if (!out->push_back(text[i])) [[unlikely]] {
       return false;
     }
   }

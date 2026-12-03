@@ -22,7 +22,7 @@
 namespace hardware {
 
 bool VirtioRng::initialize() {
-  if (!transport_.initialize() || !transport_.setup_queue(0, &queue_)) {
+  if (!transport_.initialize() || !transport_.setup_queue(0, &queue_)) [[unlikely]] {
     shutdown();
     return false;
   }

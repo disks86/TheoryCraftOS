@@ -88,34 +88,34 @@ void WifiChipSlot::stop() {
 
 WifiChipResult WifiChipSlot::start(const DetectedWifiAdapter& adapter, const Inputs& inputs, IWifiFirmwareSource& firmware) {
   stop();
-  if (!adapter.model) return WifiChipResult::NoRegisters;
+  if (!adapter.model) [[unlikely]] return WifiChipResult::NoRegisters;
   WifiChipBus bus;
   switch (adapter.model->bus) {
     case WifiBus::Pci: {
-      if (!inputs.pci || !inputs.mapper) return WifiChipResult::NoRegisters;
+      if (!inputs.pci || !inputs.mapper) [[unlikely]] return WifiChipResult::NoRegisters;
       const WifiRegisterWindow window = wifi_pci_register_window(adapter.model->family);
       const uint64_t base = inputs.pci->memory_bar(adapter.pci.address, window.bar);
       MmioRegion region;
-      if (!base || !inputs.mapper->map_registers(base, window.bytes, &region)) return WifiChipResult::NoRegisters;
+      if (!base || !inputs.mapper->map_registers(base, window.bytes, &region)) [[unlikely]] return WifiChipResult::NoRegisters;
       registers_ = UniquePointer<MmioNicRegisters>::make(allocator_, region);
-      if (!registers_) return WifiChipResult::NoRegisters;
+      if (!registers_) [[unlikely]] return WifiChipResult::NoRegisters;
       bus.registers = registers_.get();
       bus.pci = inputs.pci;
       bus.pci_device = adapter.pci;
       break;
     }
     case WifiBus::Usb:
-      if (!inputs.usb) return WifiChipResult::NoRegisters;
+      if (!inputs.usb) [[unlikely]] return WifiChipResult::NoRegisters;
       bus.usb = inputs.usb->host_controller(adapter.usb_controller);
       bus.usb_port = adapter.usb_port;
-      if (!bus.usb) return WifiChipResult::NoRegisters;
+      if (!bus.usb) [[unlikely]] return WifiChipResult::NoRegisters;
       break;
     case WifiBus::Sdio:
       return WifiChipResult::NoRegisters;     // (no SDIO host driver yet)
   }
   // (making a chip touches nothing; a family without a chip driver leaves the device as it was)
   chip_ = make_wifi_chip(*adapter.model, bus, allocator_);
-  if (!chip_) {
+  if (!chip_) [[unlikely]] {
     registers_ = UniquePointer<MmioNicRegisters>();
     return WifiChipResult::Unsupported;
   }

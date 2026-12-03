@@ -210,7 +210,7 @@ class AmdUvd6VideoEngine final : public SoftwareVideoCodec {
     }
     note_ = "engine started, idle";
     rebuild_status();
-    if (!enable_decode(*registers_, clock, memory_.engine.ring, *mapper_, plan_.work_gpu_address, aperture_physical_ + plan_.work_offset, plan_.work_bytes)) return false;
+    if (!enable_decode(*registers_, clock, memory_.engine.ring, *mapper_, plan_.work_gpu_address, aperture_physical_ + plan_.work_offset, plan_.work_bytes)) [[unlikely]] return false;
     if (enable_hevc_decode()) enable_hevc10_decode();   // (H.264 works either way; ten bits is a test on top of the eight-bit one)
     if (engine_running()) enable_mpeg2_decode();
     if (engine_running() && enable_vc1_decode()) enable_vc1_interlaced_decode();

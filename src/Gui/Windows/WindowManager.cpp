@@ -190,7 +190,7 @@ void WindowManager::keep_inside(Frame* frame) {
 bool WindowManager::add_window(Frame* frame, bool modal) {
   UiGuard lock(this);
   if (!frame || frame->manager_) return false;
-  if (!order_.push_back(frame)) return false;
+  if (!order_.push_back(frame)) [[unlikely]] return false;
   if (!add(frame)) {
     order_.remove_at(order_.count() - 1);
     return false;

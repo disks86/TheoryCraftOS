@@ -207,7 +207,7 @@ void FileProperties::refuse(StringView text) {
 bool FileProperties::apply() {
   if (!pending()) return true;
   String wanted(allocator()), target(allocator()), message(allocator());
-  if (!wanted.assign(name_box_.text().trimmed())) return false;
+  if (!wanted.assign(name_box_.text().trimmed())) [[unlikely]] return false;
   if (wanted.view().find('/') != StringView::npos) {
     format_message(&message, "\"%1\" was not renamed because a name cannot contain a slash. Choose another name.", name_.view());
     refuse(message.view());
@@ -387,7 +387,7 @@ bool FileProperties::read_whole(StringView path, uint64_t size, ByteBuffer* out)
   for (uint64_t at = 0; at < size;) {
     uint64_t got = 0;
     if (file->read(at, ByteView(chunk, sizeof(chunk)), &got) != Status::Ok || got == 0) break;
-    if (!out->append(ConstByteView(chunk, got))) return false;
+    if (!out->append(ConstByteView(chunk, got))) [[unlikely]] return false;
     at += got;
   }
   return out->size() == size;

@@ -48,7 +48,7 @@ namespace {
 // One block and its 8-byte checksum trailer at `*offset`; moves the offset past both.
 RtwFirmwareStatus take_block(ConstByteView file, uint64_t* offset, uint32_t size, ConstByteView* block) {
   ConstByteView with_trailer;
-  if (size > UINT64_MAX - kRtw88ChecksumSize || !file.try_subview(*offset, size + uint64_t{kRtw88ChecksumSize}, &with_trailer)) return RtwFirmwareStatus::Truncated;
+  if (size > UINT64_MAX - kRtw88ChecksumSize || !file.try_subview(*offset, size + uint64_t{kRtw88ChecksumSize}, &with_trailer)) [[unlikely]] return RtwFirmwareStatus::Truncated;
   *block = with_trailer.first(size);
   const ConstByteView trailer = with_trailer.subview(size);
   const uint16_t stored = static_cast<uint16_t>(trailer[0] | trailer[1] << 8);
@@ -63,7 +63,7 @@ RtwFirmwareStatus rtw88_parse_firmware(ConstByteView file, bool legacy, uint16_t
   out->legacy = legacy;
   ByteReader reader(file);
   if (legacy) {
-    if (file.size() < kRtw88LegacyHeaderSize) return RtwFirmwareStatus::Truncated;
+    if (file.size() < kRtw88LegacyHeaderSize) [[unlikely]] return RtwFirmwareStatus::Truncated;
     out->signature = reader.le16();
     out->category = reader.u8();
     out->function = reader.u8();
@@ -75,17 +75,17 @@ RtwFirmwareStatus rtw88_parse_firmware(ConstByteView file, bool legacy, uint16_t
     out->hour = reader.u8();
     out->minute = reader.u8();
     const uint16_t size = reader.le16();
-    if (!reader.ok()) return RtwFirmwareStatus::Truncated;
-    if (expected_signature && (out->signature & 0xFFF0) != (expected_signature & 0xFFF0)) return RtwFirmwareStatus::BadSignature;
+    if (!reader.ok()) [[unlikely]] return RtwFirmwareStatus::Truncated;
+    if (expected_signature && (out->signature & 0xFFF0) != (expected_signature & 0xFFF0)) [[unlikely]] return RtwFirmwareStatus::BadSignature;
     out->body = file.subview(kRtw88LegacyHeaderSize);
-    if (size > out->body.size()) return RtwFirmwareStatus::Truncated;
+    if (size > out->body.size()) [[unlikely]] return RtwFirmwareStatus::Truncated;
     // Every legacy file in linux-firmware has exactly `size` bytes after the header.
-    if (size != out->body.size()) return RtwFirmwareStatus::SizeMismatch;
-    if (out->body.empty()) return RtwFirmwareStatus::SizeMismatch;
+    if (size != out->body.size()) [[unlikely]] return RtwFirmwareStatus::SizeMismatch;
+    if (out->body.empty()) [[unlikely]] return RtwFirmwareStatus::SizeMismatch;
     return RtwFirmwareStatus::Ok;
   }
 
-  if (file.size() < kRtw88HeaderSize) return RtwFirmwareStatus::Truncated;
+  if (file.size() < kRtw88HeaderSize) [[unlikely]] return RtwFirmwareStatus::Truncated;
   out->signature = reader.le16();
   out->category = reader.u8();
   out->function = reader.u8();
@@ -111,26 +111,26 @@ RtwFirmwareStatus rtw88_parse_firmware(ConstByteView file, bool legacy, uint16_t
   const uint32_t emem_size_field = reader.le32();
   out->emem_address = reader.le32();
   out->imem_address = reader.le32();
-  if (!reader.ok()) return RtwFirmwareStatus::Truncated;
-  if (expected_signature && out->signature != expected_signature) return RtwFirmwareStatus::BadSignature;
+  if (!reader.ok()) [[unlikely]] return RtwFirmwareStatus::Truncated;
+  if (expected_signature && out->signature != expected_signature) [[unlikely]] return RtwFirmwareStatus::BadSignature;
   const bool has_emem = (out->mem_usage & 0x10) != 0;
   const uint32_t emem_size = has_emem ? emem_size_field : 0;
 
   // check_firmware_size: header + each block + its checksum must be the file, exactly. (64-bit sums of 32-bit sizes cannot wrap.)
   const uint64_t expected = uint64_t{kRtw88HeaderSize} + dmem_size + kRtw88ChecksumSize + imem_size + kRtw88ChecksumSize +
                             (emem_size ? uint64_t{emem_size} + kRtw88ChecksumSize : 0);
-  if (expected > file.size()) return RtwFirmwareStatus::Truncated;
-  if (expected != file.size()) return RtwFirmwareStatus::SizeMismatch;
-  if (dmem_size == 0 || imem_size == 0) return RtwFirmwareStatus::SizeMismatch;
+  if (expected > file.size()) [[unlikely]] return RtwFirmwareStatus::Truncated;
+  if (expected != file.size()) [[unlikely]] return RtwFirmwareStatus::SizeMismatch;
+  if (dmem_size == 0 || imem_size == 0) [[unlikely]] return RtwFirmwareStatus::SizeMismatch;
 
   uint64_t offset = kRtw88HeaderSize;
   RtwFirmwareStatus status = take_block(file, &offset, dmem_size, &out->dmem);
-  if (status != RtwFirmwareStatus::Ok) return status;
+  if (status != RtwFirmwareStatus::Ok) [[unlikely]] return status;
   status = take_block(file, &offset, imem_size, &out->imem);
-  if (status != RtwFirmwareStatus::Ok) return status;
+  if (status != RtwFirmwareStatus::Ok) [[unlikely]] return status;
   if (emem_size) {
     status = take_block(file, &offset, emem_size, &out->emem);
-    if (status != RtwFirmwareStatus::Ok) return status;
+    if (status != RtwFirmwareStatus::Ok) [[unlikely]] return status;
   }
   return RtwFirmwareStatus::Ok;
 }
@@ -160,13 +160,13 @@ RtwFirmwareStatus rtw89_parse_firmware_image(ConstByteView data, Rtw89FirmwareIm
   ByteReader reader(data);
   uint32_t w[12] = {};
   for (uint32_t i = 0; i < 8; ++i) w[i] = reader.le32();
-  if (!reader.ok()) return RtwFirmwareStatus::Truncated;
+  if (!reader.ok()) [[unlikely]] return RtwFirmwareStatus::Truncated;
   out->header_version = static_cast<uint8_t>(bits(w[3], 31, 24));
-  if (out->header_version > 1) return RtwFirmwareStatus::BadLayout;
+  if (out->header_version > 1) [[unlikely]] return RtwFirmwareStatus::BadLayout;
   uint32_t fixed = 32;
   if (out->header_version == 1) {
     for (uint32_t i = 8; i < 12; ++i) w[i] = reader.le32();
-    if (!reader.ok()) return RtwFirmwareStatus::Truncated;
+    if (!reader.ok()) [[unlikely]] return RtwFirmwareStatus::Truncated;
     fixed = 48;
   }
   out->chip_id = static_cast<uint16_t>(bits(w[0], 31, 16));
@@ -183,24 +183,24 @@ RtwFirmwareStatus rtw89_parse_firmware_image(ConstByteView data, Rtw89FirmwareIm
   out->section_count = bits(w[6], 15, 8);
   out->dynamic_header = bits(w[7], 16, 16) != 0;
   out->command_version = static_cast<uint8_t>(bits(w[7], 31, 24));
-  if (out->section_count == 0 || out->section_count > kRtw89MaxSections) return RtwFirmwareStatus::BadLayout;
+  if (out->section_count == 0 || out->section_count > kRtw89MaxSections) [[unlikely]] return RtwFirmwareStatus::BadLayout;
 
   const uint64_t base = fixed + uint64_t{16} * out->section_count;
-  if (base > data.size()) return RtwFirmwareStatus::Truncated;
+  if (base > data.size()) [[unlikely]] return RtwFirmwareStatus::Truncated;
   uint64_t header_length = base;
   if (out->dynamic_header) {
     // The dynamic header (struct rtw89_fw_dynhdr_hdr) starts with its own length.
     ByteReader dynamic(data.subview(base));
     const uint32_t dynamic_length = dynamic.le32();
-    if (!dynamic.ok()) return RtwFirmwareStatus::Truncated;
+    if (!dynamic.ok()) [[unlikely]] return RtwFirmwareStatus::Truncated;
     header_length = base + dynamic_length;
   }
   if (out->header_version == 0) {
     // Version 0 also states the whole length in word 3 (bits 23:16); it has to agree.
     const uint32_t stated = bits(w[3], 23, 16);
-    if (stated != header_length) return RtwFirmwareStatus::BadLayout;
+    if (stated != header_length) [[unlikely]] return RtwFirmwareStatus::BadLayout;
   }
-  if (header_length > data.size()) return RtwFirmwareStatus::Truncated;
+  if (header_length > data.size()) [[unlikely]] return RtwFirmwareStatus::Truncated;
   out->header_length = static_cast<uint32_t>(header_length);
 
   // The section headers, then where the contents lie.
@@ -226,12 +226,12 @@ RtwFirmwareStatus rtw89_parse_firmware_image(ConstByteView data, Rtw89FirmwareIm
         signatures_min += uint64_t{s.mssc} * kRtw89SignatureLength;
       }
     }
-    if (length > data.size() - position) return RtwFirmwareStatus::Truncated;
+    if (length > data.size() - position) [[unlikely]] return RtwFirmwareStatus::Truncated;
     position += length;
   }
   const uint64_t trailing = data.size() - position;
-  if (trailing < signatures_min) return RtwFirmwareStatus::Truncated;
-  if (signatures_min == 0 && trailing != 0) return RtwFirmwareStatus::SizeMismatch;
+  if (trailing < signatures_min) [[unlikely]] return RtwFirmwareStatus::Truncated;
+  if (signatures_min == 0 && trailing != 0) [[unlikely]] return RtwFirmwareStatus::SizeMismatch;
   out->signature_bytes = static_cast<uint32_t>(trailing);
 
   // Hand out the views. With a key pool, the pool sits right after the first pooled security section and the remaining sections follow it.
@@ -246,7 +246,7 @@ RtwFirmwareStatus rtw89_parse_firmware_image(ConstByteView data, Rtw89FirmwareIm
     position += length;
     if (static_cast<int32_t>(i) == pool_after) {
       ConstByteView magic;
-      if (!data.try_subview(position, sizeof kPoolMagic, &magic) || !magic.equals(ConstByteView(kPoolMagic))) return RtwFirmwareStatus::BadLayout;
+      if (!data.try_subview(position, sizeof kPoolMagic, &magic) || !magic.equals(ConstByteView(kPoolMagic))) [[unlikely]] return RtwFirmwareStatus::BadLayout;
       position += trailing;
     }
   }
@@ -256,7 +256,7 @@ RtwFirmwareStatus rtw89_parse_firmware_image(ConstByteView data, Rtw89FirmwareIm
 RtwFirmwareStatus Rtw89FirmwareFile::parse(ConstByteView file) {
   *this = Rtw89FirmwareFile{};
   file_ = file;
-  if (file.empty()) return RtwFirmwareStatus::Truncated;
+  if (file.empty()) [[unlikely]] return RtwFirmwareStatus::Truncated;
   if (file[0] != kMfwSignature) {
     // An old single-firmware file.
     entries_[0] = Rtw89FirmwareEntry{0xFF, static_cast<uint8_t>(Rtw89FirmwareType::Normal), 0, file};
@@ -266,12 +266,12 @@ RtwFirmwareStatus Rtw89FirmwareFile::parse(ConstByteView file) {
     return status == RtwFirmwareStatus::BadLayout ? RtwFirmwareStatus::BadSignature : status;
   }
   multi_ = true;
-  if (file.size() < kMfwHeaderSize) return RtwFirmwareStatus::Truncated;
+  if (file.size() < kMfwHeaderSize) [[unlikely]] return RtwFirmwareStatus::Truncated;
   const uint32_t count = file[1];
-  if (count == 0 || count > kRtw89MaxEntries) return RtwFirmwareStatus::BadLayout;
+  if (count == 0 || count > kRtw89MaxEntries) [[unlikely]] return RtwFirmwareStatus::BadLayout;
   for (uint32_t i = 0; i < 4; ++i) container_version_[i] = file[4 + i];
   const uint64_t table_end = kMfwHeaderSize + uint64_t{kMfwInfoSize} * count;
-  if (table_end > file.size()) return RtwFirmwareStatus::Truncated;
+  if (table_end > file.size()) [[unlikely]] return RtwFirmwareStatus::Truncated;
 
   uint64_t end = table_end;
   for (uint32_t i = 0; i < count; ++i) {
@@ -283,13 +283,13 @@ RtwFirmwareStatus Rtw89FirmwareFile::parse(ConstByteView file) {
     info.skip(1);
     const uint32_t shift = info.le32();
     const uint32_t size = info.le32();
-    if (shift < table_end || size == 0) return RtwFirmwareStatus::BadLayout;
-    if (!file.try_subview(shift, size, &entry.data)) return RtwFirmwareStatus::Truncated;
+    if (shift < table_end || size == 0) [[unlikely]] return RtwFirmwareStatus::BadLayout;
+    if (!file.try_subview(shift, size, &entry.data)) [[unlikely]] return RtwFirmwareStatus::Truncated;
     if (uint64_t{shift} + size > end) end = uint64_t{shift} + size;
     if (header_parsed(entry.type)) {
       Rtw89FirmwareImage image;
       const RtwFirmwareStatus status = rtw89_parse_firmware_image(entry.data, &image);
-      if (status != RtwFirmwareStatus::Ok) return status;
+      if (status != RtwFirmwareStatus::Ok) [[unlikely]] return status;
     }
   }
   entry_count_ = count;
@@ -298,7 +298,7 @@ RtwFirmwareStatus Rtw89FirmwareFile::parse(ConstByteView file) {
     for (uint32_t j = i + 1; j < count; ++j) {
       const uint8_t* a = entries_[i].data.data();
       const uint8_t* b = entries_[j].data.data();
-      if (a < b + entries_[j].data.size() && b < a + entries_[i].data.size()) return RtwFirmwareStatus::BadLayout;
+      if (a < b + entries_[j].data.size() && b < a + entries_[i].data.size()) [[unlikely]] return RtwFirmwareStatus::BadLayout;
     }
 
   // rtw89_mfw_get_size takes the last entry's end; the largest end is the same on every real file and cannot point into a firmware.
@@ -308,8 +308,8 @@ RtwFirmwareStatus Rtw89FirmwareFile::parse(ConstByteView file) {
     ByteReader header(file.subview(offset));
     header.le32();
     const uint32_t size = header.le32();
-    if (!header.ok() || file.size() - offset < kElementHeaderSize) return RtwFirmwareStatus::Truncated;
-    if (size > file.size() - offset - kElementHeaderSize) return RtwFirmwareStatus::Truncated;
+    if (!header.ok() || file.size() - offset < kElementHeaderSize) [[unlikely]] return RtwFirmwareStatus::Truncated;
+    if (size > file.size() - offset - kElementHeaderSize) [[unlikely]] return RtwFirmwareStatus::Truncated;
     ++element_count_;
     offset = align_up(offset + kElementHeaderSize + size, kElementAlign);
   }
@@ -332,7 +332,7 @@ bool Rtw89FirmwareFile::element(uint32_t index, Rtw89FirmwareElement* out) const
     const uint32_t id = header.le32();
     const uint32_t size = header.le32();
     const uint32_t version = header.le32();
-    if (!header.ok() || file_.size() - offset < kElementHeaderSize || size > file_.size() - offset - kElementHeaderSize) return false;
+    if (!header.ok() || file_.size() - offset < kElementHeaderSize || size > file_.size() - offset - kElementHeaderSize) [[unlikely]] return false;
     if (i == index) {
       *out = Rtw89FirmwareElement{id, version, file_.subview(offset + kElementHeaderSize, size)};
       return true;

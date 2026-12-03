@@ -2598,7 +2598,7 @@ NtStatus TgsiEmitter::run(String* out) {
   geometry_ = p_.stage_ == graphics::ShaderStage::Geometry;
   hull_ = p_.stage_ == graphics::ShaderStage::Hull;
   domain_ = p_.stage_ == graphics::ShaderStage::Domain;
-  if (!assign_bindings()) return status::kNotSupported;   // (more buffers, images or views of buffers than the host binds in a stage)
+  if (!assign_bindings()) [[unlikely]] return status::kNotSupported;   // (more buffers, images or views of buffers than the host binds in a stage)
   for (const Instr& ins : p_.code_.view()) {
     if (ins.dst.type == kAddrTex) addr_used_ = true;
     if (ins.dst.type == kRastOut && ins.dst.slot == kSlotShadingRate) writes_rate_ = true;
@@ -2608,7 +2608,7 @@ NtStatus TgsiEmitter::run(String* out) {
       if (ins.src[k].type == kInput && ins.src[k].at_vertex && ins.src[k].slot >= 0 && ins.src[k].slot < 16) per_vertex_in_[ins.src[k].slot] = true;
     }
   }
-  if (writes_rate_ && (!shading_rates() || !(vertex_ || geometry_))) return status::kNotSupported;
+  if (writes_rate_ && (!shading_rates() || !(vertex_ || geometry_))) [[unlikely]] return status::kNotSupported;
 
   // A geometry shader's input positions, turned back to Direct3D's clip space (the vertex shader's text flips Y for the host).
   if (geometry_) {
@@ -2926,17 +2926,17 @@ NtStatus TgsiEmitter::run(String* out) {
     add_uint(body_, inst_++);
     add(body_, ": END\n");
   }
-  if (oom_) return status::kNoMemory;
-  if (unsupported_) return status::kNotSupported;
+  if (oom_) [[unlikely]] return status::kNoMemory;
+  if (unsupported_) [[unlikely]] return status::kNotSupported;
   assemble(out);
-  if (oom_) return status::kNoMemory;
-  if (unsupported_ || out->size() > kMaxOutput) return status::kNotSupported;
+  if (oom_) [[unlikely]] return status::kNoMemory;
+  if (unsupported_ || out->size() > kMaxOutput) [[unlikely]] return status::kNotSupported;
   return status::kSuccess;
 }
 
 NtStatus D3d9Program::emit_tgsi(String* out, uint32_t varyings, graphics::TgsiBindings* bindings, bool d3d_sample_order, uint32_t features2) const {
   // (Gallium's TGSI has no residency feedback or per-lookup clamp - virgl reports tiled resources tier 1 -; the Venus device's reader has SPARSE_BEGIN / SPARSE_END)
-  if (uses_feedback_ && !(features2 & graphics::kFeature2TileResidency)) return status::kNotSupported;
+  if (uses_feedback_ && !(features2 & graphics::kFeature2TileResidency)) [[unlikely]] return status::kNotSupported;
   TgsiEmitter emitter(*this, allocator_, varyings < graphics::kMaxVaryings ? varyings : graphics::kMaxVaryings);
   emitter.set_d3d_sample_order(d3d_sample_order);
   emitter.set_features2(features2);

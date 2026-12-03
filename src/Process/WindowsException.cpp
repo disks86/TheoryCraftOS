@@ -144,7 +144,7 @@ bool dispatch_exception32(Process& process, const X86Context& at, const Exceptio
   if (info.code == 0x80000003u && info.address == at.rip - 1) shown.rip = info.address;      // a breakpoint: on i386 the CONTEXT is at the INT3 too (a handler steps over it)
   write_context32(w, shown, kContextI386 | kContextControl | kContextInteger | kContextSegments | kContextFloatingPoint | kContextExtendedRegisters);
   if (!w.ok() || w.position() != sizeof(buffer)) return false;
-  if (!process.write_user(frame_at, ConstByteView(buffer))) return false;
+  if (!process.write_user(frame_at, ConstByteView(buffer))) [[unlikely]] return false;
   *entry = at;
   entry->gpr[X86Context::kRsp] = frame_at;
   entry->rip = dispatcher;
@@ -154,12 +154,12 @@ bool dispatch_exception32(Process& process, const X86Context& at, const Exceptio
 
 bool store_context32(Process& process, uint64_t address, const X86Context& at) {
   uint8_t buffer[kContextBytes32], full[kContextBytes32];
-  if (!process.read_user(address, ByteView(buffer))) return false;
+  if (!process.read_user(address, ByteView(buffer))) [[unlikely]] return false;
   const uint32_t flags = ByteReader{ConstByteView(buffer)}.le32();
   if ((flags & kContextI386) != kContextI386) return false;
   ByteWriter w{ByteView(full)};
   write_context32(w, at, flags);
-  if (!w.ok()) return false;
+  if (!w.ok()) [[unlikely]] return false;
   const ByteView out(buffer);
   const ConstByteView in(full);
   auto copy = [&](uint32_t offset, uint32_t bytes) { out.subview(offset, bytes).copy_from(in.subview(offset, bytes)); };
@@ -173,7 +173,7 @@ bool store_context32(Process& process, uint64_t address, const X86Context& at) {
 
 bool apply_context32(Process& process, uint64_t address, X86Context* context) {
   uint8_t buffer[kContextBytes32];
-  if (!process.read_user(address, ByteView(buffer))) return false;
+  if (!process.read_user(address, ByteView(buffer))) [[unlikely]] return false;
   const ConstByteView in(buffer);
   ByteReader r(in);
   const uint32_t flags = r.le32();
@@ -183,7 +183,7 @@ bool apply_context32(Process& process, uint64_t address, X86Context* context) {
     const uint32_t ebp = c.le32(), eip = c.le32();
     c.skip(4);
     const uint32_t eflags = c.le32(), esp = c.le32();
-    if (eip >= kUserLimit32 || esp >= kUserLimit32) return false;
+    if (eip >= kUserLimit32 || esp >= kUserLimit32) [[unlikely]] return false;
     context->gpr[X86Context::kRbp] = ebp;
     context->rip = eip;
     context->gpr[X86Context::kRsp] = esp;
@@ -290,7 +290,7 @@ bool dispatch_exception(Process& process, const X86Context& at, const ExceptionI
   w.le32(0);
   for (uint64_t value : info.information) w.le64(value);
   if (!w.ok() || w.position() != sizeof(buffer)) return false;
-  if (!process.write_user(frame_at, ConstByteView(buffer))) return false;
+  if (!process.write_user(frame_at, ConstByteView(buffer))) [[unlikely]] return false;
   *entry = at;
   entry->gpr[X86Context::kRcx] = record_at;
   entry->gpr[X86Context::kRdx] = context_at;
@@ -303,7 +303,7 @@ bool dispatch_exception(Process& process, const X86Context& at, const ExceptionI
 bool store_context(Process& process, uint64_t address, const X86Context& at) {
   if (process.arch() == UserArch::X86_32) return store_context32(process, address, at);
   uint8_t buffer[kContextBytes];
-  if (!process.read_user(address, ByteView(buffer))) return false;
+  if (!process.read_user(address, ByteView(buffer))) [[unlikely]] return false;
   uint32_t flags = uint32_t(buffer[0x30]) | uint32_t(buffer[0x31]) << 8 | uint32_t(buffer[0x32]) << 16 | uint32_t(buffer[0x33]) << 24;
   if ((flags & kContextAmd64) != kContextAmd64) return false;
   auto put = [&](uint32_t offset, uint64_t value, uint32_t bytes) { for (uint32_t i = 0; i < bytes; ++i) buffer[offset + i] = uint8_t(value >> (8 * i)); };
@@ -328,7 +328,7 @@ bool store_context(Process& process, uint64_t address, const X86Context& at) {
 bool apply_context(Process& process, uint64_t address, X86Context* context) {
   if (process.arch() == UserArch::X86_32) return apply_context32(process, address, context);
   uint8_t buffer[kContextBytes];
-  if (!process.read_user(address, ByteView(buffer))) return false;
+  if (!process.read_user(address, ByteView(buffer))) [[unlikely]] return false;
   ByteReader r{ConstByteView(buffer)};
   r.take(0x30);
   const uint32_t flags = r.le32();
@@ -342,7 +342,7 @@ bool apply_context(Process& process, uint64_t address, X86Context* context) {
   ConstByteView fpu = r.take(512);
   if (!r.ok() || (flags & kContextAmd64) != kContextAmd64) return false;
   if (flags & kContextControl) {
-    if (rip >= kUserLimit || gpr[X86Context::kRsp] >= kUserLimit) return false;
+    if (rip >= kUserLimit || gpr[X86Context::kRsp] >= kUserLimit) [[unlikely]] return false;
     context->rip = rip;
     context->gpr[X86Context::kRsp] = gpr[X86Context::kRsp];
     context->rflags = (uint64_t{eflags} & kFlagsUser) | 0x202;

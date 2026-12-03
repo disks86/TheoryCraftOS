@@ -108,7 +108,7 @@ void escaped_source(StringView source, String* out) {
 }
 
 bool make_regexp(Vm& vm, StringView source, StringView flags, Value* out) {
-  if (!valid_flags(flags)) {
+  if (!valid_flags(flags)) [[unlikely]] {
     String message(vm.allocator());
     message.append("Invalid flags supplied to RegExp constructor '");
     message.append(flags);
@@ -116,7 +116,7 @@ bool make_regexp(Vm& vm, StringView source, StringView flags, Value* out) {
     return vm.throw_error(ErrorKind::SyntaxError, message.view());
   }
   void* mem = vm.allocator().allocate(sizeof(Compiled));
-  if (!mem) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+  if (!mem) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
   Compiled* c = new (mem) Compiled(vm.allocator());
   regex::Flags f = regex::Flags::Utf8;
   for (uint64_t i = 0; i < flags.size(); ++i) {
@@ -138,7 +138,7 @@ bool make_regexp(Vm& vm, StringView source, StringView flags, Value* out) {
     compiled_source = split_source.view();
   }
   const regex::Error error = c->regex.compile(compiled_source, f);
-  if (error != regex::Error::None) {
+  if (error != regex::Error::None) [[unlikely]] {
     String message(vm.allocator());
     message.append("Invalid regular expression: /");
     message.append(source);
@@ -198,7 +198,7 @@ bool search_from(Vm& vm, Compiled* c, StringView s, uint64_t from, bool prefix_o
       if (astral[i] < from) t_from += 2;
     const regex::Result r = prefix_only ? c->regex.match_prefix(t.view(), m, t_from) : c->regex.search(t.view(), m, t_from);
     if (r == regex::Result::NoMatch) return true;
-    if (r != regex::Result::Matched) return limit_error(vm);
+    if (r != regex::Result::Matched) [[unlikely]] return limit_error(vm);
     auto back = [&](uint64_t at, bool end_side) -> uint64_t {
       uint64_t shift = 0;
       for (uint64_t i = 0; i < astral.count(); ++i) {
@@ -310,7 +310,7 @@ bool exec_once(Vm& vm, JsObject* re, JsString* s, regex::Match* m, bool* found) 
 }
 
 bool this_regexp(Vm& vm, const Value& self, JsObject** out) {
-  if (!compiled_of(self)) return vm.throw_error(ErrorKind::TypeError, "Receiver is not a RegExp");
+  if (!compiled_of(self)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Receiver is not a RegExp");
   *out = self.as_object();
   return true;
 }
@@ -480,7 +480,7 @@ bool regexp_match(Vm& vm, JsString* s, const Value& regexp, Value* result) {
 bool regexp_match_all(Vm& vm, JsString* s, const Value& regexp, Value* result) {
   JsObject* re = regexp.as_object();
   Compiled* c = static_cast<Compiled*>(re->host_data);
-  if (!c->global) return vm.throw_error(ErrorKind::TypeError, "String.prototype.matchAll called with a non-global RegExp argument");
+  if (!c->global) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "String.prototype.matchAll called with a non-global RegExp argument");
   JsObject* all = vm.new_array();
   regex::Match m;
   bool found;
@@ -511,7 +511,7 @@ bool regexp_search(Vm& vm, JsString* s, const Value& regexp, Value* result) {
 bool regexp_replace(Vm& vm, JsString* s, const Value& regexp, const Value& replacement, bool replace_all, Value* result) {
   JsObject* re = regexp.as_object();
   Compiled* c = static_cast<Compiled*>(re->host_data);
-  if (replace_all && !c->global) return vm.throw_error(ErrorKind::TypeError, "replaceAll must be called with a global RegExp");
+  if (replace_all && !c->global) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "replaceAll must be called with a global RegExp");
   const bool function = Vm::is_callable(replacement);
   JsString* fixed = nullptr;
   if (!function && !vm.to_string(replacement, &fixed)) return false;

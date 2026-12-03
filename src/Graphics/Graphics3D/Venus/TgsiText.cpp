@@ -339,7 +339,7 @@ bool Reader::header(StringView w) {
 
 bool Reader::property(Cursor& c) {
   NamedProperty np{};
-  if (!lookup(kProperties, c.word(), &np)) return fail("unknown PROPERTY");
+  if (!lookup(kProperties, c.word(), &np)) [[unlikely]] return fail("unknown PROPERTY");
   const uint32_t at = static_cast<uint32_t>(np.property);
   uint32_t value = 0;
   if (!c.number(&value)) {
@@ -350,7 +350,7 @@ bool Reader::property(Cursor& c) {
     else if (w == StringView("LOWER_LEFT") || w == StringView("INTEGER")) value = 1;
     else return fail("PROPERTY value not understood");
   }
-  if (!c.done()) return fail("text after the PROPERTY value");
+  if (!c.done()) [[unlikely]] return fail("text after the PROPERTY value");
   p_.property[at] = value;
   p_.has_property[at] = true;
   return true;
@@ -368,14 +368,14 @@ bool Reader::index(Cursor& c, Index* out) {
     c.seek(save);
   }
   NamedFile nf{};
-  if (!lookup(kFiles, c.word(), &nf)) return fail("bad register index");
+  if (!lookup(kFiles, c.word(), &nf)) [[unlikely]] return fail("bad register index");
   uint32_t reg = 0;
-  if (!c.take('[') || !c.number(&reg) || !c.take(']') || !c.take('.')) return fail("bad indirect register");
+  if (!c.take('[') || !c.number(&reg) || !c.take(']') || !c.take('.')) [[unlikely]] return fail("bad indirect register");
   const StringView comp = c.word();
-  if (comp.size() != 1) return fail("an indirect index takes one component");
+  if (comp.size() != 1) [[unlikely]] return fail("an indirect index takes one component");
   const char ch = comp[0];
   const int k = ch == 'x' ? 0 : ch == 'y' ? 1 : ch == 'z' ? 2 : ch == 'w' ? 3 : -1;
-  if (k < 0) return fail("bad indirect component");
+  if (k < 0) [[unlikely]] return fail("bad indirect component");
   out->indirect = true;
   out->file = nf.file;
   out->index = reg;
@@ -384,7 +384,7 @@ bool Reader::index(Cursor& c, Index* out) {
     const bool minus = c.take('-');
     if (!minus) c.take('+');
     uint32_t add = 0;
-    if (!c.number(&add)) return fail("bad index offset");
+    if (!c.number(&add)) [[unlikely]] return fail("bad index offset");
     out->value += minus ? -static_cast<int32_t>(add) : static_cast<int32_t>(add);
   }
   return true;
@@ -393,12 +393,12 @@ bool Reader::index(Cursor& c, Index* out) {
 bool Reader::swizzle(Cursor& c, Operand* o, bool destination) {
   if (!c.take('.')) return true;   // (none: .xyzw)
   const StringView w = c.word();
-  if (w.empty() || w.size() > 4) return fail("bad swizzle or mask");
+  if (w.empty() || w.size() > 4) [[unlikely]] return fail("bad swizzle or mask");
   uint8_t comps[4] = {};
   for (uint64_t i = 0; i < w.size(); ++i) {
     const char ch = w[i];
     const int k = ch == 'x' || ch == 'r' ? 0 : ch == 'y' || ch == 'g' ? 1 : ch == 'z' || ch == 'b' ? 2 : ch == 'w' || ch == 'a' ? 3 : -1;
-    if (k < 0) return fail("bad swizzle letter");
+    if (k < 0) [[unlikely]] return fail("bad swizzle letter");
     comps[i] = static_cast<uint8_t>(k);
   }
   if (destination) {
@@ -418,15 +418,15 @@ bool Reader::operand(Cursor& c, Operand* o, bool destination) {
     if (c.take('|')) o->absolute = true;
   }
   NamedFile nf{};
-  if (!lookup(kFiles, c.word(), &nf)) return fail("unknown register file");
+  if (!lookup(kFiles, c.word(), &nf)) [[unlikely]] return fail("unknown register file");
   o->file = nf.file;
-  if (!c.take('[')) return fail("a register needs an index");
+  if (!c.take('[')) [[unlikely]] return fail("a register needs an index");
   Index first;
-  if (!index(c, &first) || !c.take(']')) return fail("bad register index");
+  if (!index(c, &first) || !c.take(']')) [[unlikely]] return fail("bad register index");
   if (c.peek('[')) {
     c.take('[');
     Index second;
-    if (!index(c, &second) || !c.take(']')) return fail("bad second register index");
+    if (!index(c, &second) || !c.take(']')) [[unlikely]] return fail("bad second register index");
     o->two_dimensional = true;
     o->dimension = first;
     o->index = second;
@@ -435,11 +435,11 @@ bool Reader::operand(Cursor& c, Operand* o, bool destination) {
   }
   if (c.take('(')) {
     uint32_t array = 0;
-    if (!c.number(&array) || !c.take(')')) return fail("bad array number");
+    if (!c.number(&array) || !c.take(')')) [[unlikely]] return fail("bad array number");
     o->array = array;
   }
   if (!swizzle(c, o, destination)) return false;
-  if (o->absolute && !c.take('|')) return fail("an absolute value needs its closing |");
+  if (o->absolute && !c.take('|')) [[unlikely]] return fail("an absolute value needs its closing |");
   return true;
 }
 
@@ -447,37 +447,37 @@ bool Reader::declaration(Cursor& c) {
   Declaration d;
   d.line = line_;
   NamedFile nf{};
-  if (!lookup(kFiles, c.word(), &nf)) return fail("DCL of an unknown file");
+  if (!lookup(kFiles, c.word(), &nf)) [[unlikely]] return fail("DCL of an unknown file");
   d.file = nf.file;
-  if (!c.take('[')) return fail("DCL needs a range");
+  if (!c.take('[')) [[unlikely]] return fail("DCL needs a range");
   uint32_t a = 0, b = 0;
   if (c.take(']')) {   // FILE[][a..b]
     d.two_dimensional = true;
-    if (!c.take('[')) return fail("DCL FILE[] needs a range");
+    if (!c.take('[')) [[unlikely]] return fail("DCL FILE[] needs a range");
   } else {
-    if (!c.number(&a)) return fail("bad DCL range");
+    if (!c.number(&a)) [[unlikely]] return fail("bad DCL range");
     b = a;
     if (c.take('.')) {
-      if (!c.take('.') || !c.number(&b)) return fail("bad DCL range");
+      if (!c.take('.') || !c.number(&b)) [[unlikely]] return fail("bad DCL range");
     }
-    if (!c.take(']')) return fail("bad DCL range");
+    if (!c.take(']')) [[unlikely]] return fail("bad DCL range");
     if (c.peek('[')) {   // FILE[d][a..b]
       d.dimension = a;
-      if (!c.take('[')) return fail("bad DCL range");
+      if (!c.take('[')) [[unlikely]] return fail("bad DCL range");
     } else {
       d.first = a, d.last = b;
       goto after_range;
     }
   }
-  if (!c.number(&a)) return fail("bad DCL range");
+  if (!c.number(&a)) [[unlikely]] return fail("bad DCL range");
   b = a;
   if (c.take('.')) {
-    if (!c.take('.') || !c.number(&b)) return fail("bad DCL range");
+    if (!c.take('.') || !c.number(&b)) [[unlikely]] return fail("bad DCL range");
   }
-  if (!c.take(']')) return fail("bad DCL range");
+  if (!c.take(']')) [[unlikely]] return fail("bad DCL range");
   d.first = a, d.last = b;
 after_range:
-  if (d.last < d.first) return fail("DCL range ends before it starts");
+  if (d.last < d.first) [[unlikely]] return fail("DCL range ends before it starts");
   while (c.take(',')) {
     const StringView w = c.word();
     NamedSemantic sem{};
@@ -486,7 +486,7 @@ after_range:
     if (d.file != File::Sview && d.file != File::Image && lookup(kSemantics, w, &sem)) {
       d.semantic = sem.semantic;
       if (c.take('[')) {
-        if (!c.number(&d.semantic_index) || !c.take(']')) return fail("bad semantic index");
+        if (!c.number(&d.semantic_index) || !c.take(']')) [[unlikely]] return fail("bad semantic index");
       }
     } else if ((d.file == File::Sview || d.file == File::Image) && d.target == Target::None && lookup(kTargets, w, &tgt)) {
       d.target = tgt.target;
@@ -505,7 +505,7 @@ after_range:
     } else if (w == StringView("ATOMIC")) {
       d.atomic = true;
     } else if (w == StringView("ARRAY")) {
-      if (!c.take('(') || !c.number(&d.array) || !c.take(')')) return fail("bad ARRAY");
+      if (!c.take('(') || !c.number(&d.array) || !c.take(')')) [[unlikely]] return fail("bad ARRAY");
     } else if (w == StringView("CONSTANT")) {
       d.interpolation = Interpolation::Constant;
     } else if (w == StringView("LINEAR")) {
@@ -522,15 +522,15 @@ after_range:
       return fail("unknown DCL attribute");
     }
   }
-  if (!c.done()) return fail("text after the declaration");
-  if (!p_.declarations.push_back(d)) return fail("out of memory");
+  if (!c.done()) [[unlikely]] return fail("text after the declaration");
+  if (!p_.declarations.push_back(d)) [[unlikely]] return fail("out of memory");
   return true;
 }
 
 bool Reader::immediate(Cursor& c) {
   uint32_t n = 0;
-  if (!c.take('[') || !c.number(&n) || !c.take(']')) return fail("bad IMM");
-  if (n != p_.immediates.count()) return fail("immediates out of order");
+  if (!c.take('[') || !c.number(&n) || !c.take(']')) [[unlikely]] return fail("bad IMM");
+  if (n != p_.immediates.count()) [[unlikely]] return fail("immediates out of order");
   Immediate imm;
   const StringView type = c.word();
   if (type == StringView("FLT32")) imm.type = ImmType::Flt32;
@@ -538,27 +538,27 @@ bool Reader::immediate(Cursor& c) {
   else if (type == StringView("INT32")) imm.type = ImmType::Int32;
   else if (type == StringView("FLT64")) imm.type = ImmType::Flt64;
   else return fail("unknown immediate type");
-  if (!c.take('{')) return fail("an immediate needs {");
+  if (!c.take('{')) [[unlikely]] return fail("an immediate needs {");
   const uint32_t count = imm.type == ImmType::Flt64 ? 2 : 4;
   for (uint32_t i = 0; i < 4; ++i) {
-    if (i && !c.take(',')) {
+    if (i && !c.take(',')) [[unlikely]] {
       if (c.peek('}') && imm.type != ImmType::Flt64) break;   // (fewer values: the rest are zero)
       if (c.peek('}')) break;
       return fail("bad immediate list");
     }
-    if (i >= count) return fail("too many immediate values");
+    if (i >= count) [[unlikely]] return fail("too many immediate values");
     if (imm.type == ImmType::Flt32) {
-      if (!c.float_bits(&imm.bits[i])) return fail("bad float immediate");
-    } else if (imm.type == ImmType::Flt64) {
+      if (!c.float_bits(&imm.bits[i])) [[unlikely]] return fail("bad float immediate");
+    } else if (imm.type == ImmType::Flt64) [[unlikely]] {
       return fail("FLT64 immediates are not written by any producer of this system");
     } else {
       int64_t v = 0;
-      if (!c.signed_number(&v) || v < -2147483648ll || v > 4294967295ll) return fail("bad integer immediate");
+      if (!c.signed_number(&v) || v < -2147483648ll || v > 4294967295ll) [[unlikely]] return fail("bad integer immediate");
       imm.bits[i] = static_cast<uint32_t>(v);
     }
   }
-  if (!c.take('}') || !c.done()) return fail("bad immediate end");
-  if (!p_.immediates.push_back(imm)) return fail("out of memory");
+  if (!c.take('}') || !c.done()) [[unlikely]] return fail("bad immediate end");
+  if (!p_.immediates.push_back(imm)) [[unlikely]] return fail("out of memory");
   return true;
 }
 
@@ -575,13 +575,13 @@ bool Reader::instruction(Cursor& c) {
   uint32_t op = 0;
   for (; op < static_cast<uint32_t>(Op::kCount); ++op)
     if (StringView(kOps[op].name) == name) break;
-  if (op == static_cast<uint32_t>(Op::kCount)) return fail("unknown opcode");
+  if (op == static_cast<uint32_t>(Op::kCount)) [[unlikely]] return fail("unknown opcode");
   ins.op = static_cast<Op>(op);
   const OpInfo& info = kOps[op];
   uint32_t at = 0;   // operands read
   bool after_target = false;
   while (!c.done()) {
-    if (at && !c.take(',')) return fail("operands are separated by commas");
+    if (at && !c.take(',')) [[unlikely]] return fail("operands are separated by commas");
     // A target or format word, or an operand.
     const uint64_t save = c.position();
     const StringView w = c.word();
@@ -609,16 +609,16 @@ bool Reader::instruction(Cursor& c) {
       if (!operand(c, &ins.dst[ins.dst_count], true)) return false;
       ++ins.dst_count;
     } else {
-      if (ins.src_count >= 6) return fail("too many operands");
+      if (ins.src_count >= 6) [[unlikely]] return fail("too many operands");
       if (!operand(c, &ins.src[ins.src_count], false)) return false;
       ++ins.src_count;
       if (after_target) ++ins.offsets;
     }
     ++at;
   }
-  if (ins.dst_count != info.dsts) return fail("missing destination");
+  if (ins.dst_count != info.dsts) [[unlikely]] return fail("missing destination");
   if (ins.op == Op::End) ended_ = true;
-  if (!p_.instructions.push_back(ins)) return fail("out of memory");
+  if (!p_.instructions.push_back(ins)) [[unlikely]] return fail("out of memory");
   return true;
 }
 
@@ -637,7 +637,7 @@ bool Reader::run(StringView text) {
       if (end >= text.size()) break;
       continue;
     }
-    if (ended_) return fail("text after END");
+    if (ended_) [[unlikely]] return fail("text after END");
     // a label "n:"
     {
       const uint64_t save = c.position();
@@ -647,7 +647,7 @@ bool Reader::run(StringView text) {
     const uint64_t save = c.position();
     const StringView w = c.word();
     if (!have_header_) {
-      if (!header(w) || !c.done()) return fail("TGSI starts with VERT, FRAG, GEOM, TESS_CTRL, TESS_EVAL or COMP");
+      if (!header(w) || !c.done()) [[unlikely]] return fail("TGSI starts with VERT, FRAG, GEOM, TESS_CTRL, TESS_EVAL or COMP");
     } else if (w == StringView("PROPERTY")) {
       if (!property(c)) return false;
     } else if (w == StringView("DCL")) {
@@ -660,8 +660,8 @@ bool Reader::run(StringView text) {
     }
     if (nul || end >= text.size()) break;
   }
-  if (!have_header_) return fail("no TGSI header");
-  if (!ended_) return fail("no END");
+  if (!have_header_) [[unlikely]] return fail("no TGSI header");
+  if (!ended_) [[unlikely]] return fail("no END");
   return true;
 }
 
@@ -723,7 +723,7 @@ bool substitute_marks(StringView text, const MarkValues& v, ByteBuffer* out) {
     }
     if (kind == 0) {
       const char* name = image_format_name(index < kMarkImages ? v.image_format[index] : ImageFormat::None);
-      if (!out->append(ConstByteView(reinterpret_cast<const uint8_t*>(name), StringView(name).size()))) return false;   // (a string's bytes)
+      if (!out->append(ConstByteView(reinterpret_cast<const uint8_t*>(name), StringView(name).size()))) [[unlikely]] return false;   // (a string's bytes)
     } else {
       const uint32_t value = kind == 1 ? (index < kMarkImages ? v.image_first[index] : 0) : kind == 2 ? (index < kMarkImages ? v.image_count[index] : 0)
                              : kind == 3 ? (index < kMarkTexelViews ? v.texel_first[index] : 0) : (index < kMarkTexelViews ? v.texel_count[index] : 0);

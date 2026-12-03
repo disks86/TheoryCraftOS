@@ -47,7 +47,7 @@ constexpr uint32_t kFutexWaiters = 0x80000000u, kFutexTidMask = 0x3FFFFFFFu;    
 
 bool read_word(Process& p, uint64_t address, uint32_t* out) {
   uint8_t raw[4];
-  if (!p.read_user(address, ByteView(raw, sizeof(raw)))) return false;
+  if (!p.read_user(address, ByteView(raw, sizeof(raw)))) [[unlikely]] return false;
   ByteReader reader{ConstByteView(raw, sizeof(raw))};
   *out = reader.le32();
   return true;
@@ -60,8 +60,8 @@ uint64_t futex_deadline(Process& p, uint64_t timeout, bool realtime, uint64_t* d
   *deadline = ~uint64_t{0};
   if (!timeout) return 0;
   uint64_t seconds = 0, nanos = 0;
-  if (!p.read_user_u64(timeout, &seconds) || !p.read_user_u64(timeout + 8, &nanos)) return error(kEfault);
-  if (int64_t(seconds) < 0 || nanos >= 1000000000u) return error(kEinval);
+  if (!p.read_user_u64(timeout, &seconds) || !p.read_user_u64(timeout + 8, &nanos)) [[unlikely]] return error(kEfault);
+  if (int64_t(seconds) < 0 || nanos >= 1000000000u) [[unlikely]] return error(kEinval);
   const uint64_t now = p.host().monotonic_ns();
   const uint64_t max_seconds = (~uint64_t{0} - 999999999u) / 1000000000u;
   const uint64_t ns = seconds > max_seconds ? ~uint64_t{0} : seconds * 1000000000u + nanos;
@@ -75,27 +75,27 @@ uint64_t futex_lock_pi(Process& p, uint64_t address, bool try_only, uint64_t dea
   const uint32_t self = uint32_t(current_tid(p)) & kFutexTidMask;
   for (;;) {
     uint32_t seen = 0;
-    if (!p.compare_exchange_user32(address, 0, self, &seen)) return error(kEfault);
+    if (!p.compare_exchange_user32(address, 0, self, &seen)) [[unlikely]] return error(kEfault);
     if (seen == 0) return 0;
     const uint32_t owner = seen & kFutexTidMask;
-    if (owner == self) return error(kEdeadlk);
+    if (owner == self) [[unlikely]] return error(kEdeadlk);
     if (owner == 0) {      // (no owner, only the waiters bit, or the owner died: it is ours, the bits kept)
       uint32_t again = 0;
-      if (!p.compare_exchange_user32(address, seen, self | (seen & kFutexWaiters), &again)) return error(kEfault);
+      if (!p.compare_exchange_user32(address, seen, self | (seen & kFutexWaiters), &again)) [[unlikely]] return error(kEfault);
       if (again == seen) return 0;
       continue;
     }
     if (try_only) return error(kEagain);
-    if (!runtime) return error(kEnosys);
+    if (!runtime) [[unlikely]] return error(kEnosys);
     if (!(seen & kFutexWaiters)) {      // (the owner must come to the kernel to unlock now)
       uint32_t again = 0;
-      if (!p.compare_exchange_user32(address, seen, seen | kFutexWaiters, &again)) return error(kEfault);
+      if (!p.compare_exchange_user32(address, seen, seen | kFutexWaiters, &again)) [[unlikely]] return error(kEfault);
       if (again != seen) continue;
     }
     Process::LinuxThreadState::Waiter* w = nullptr;
     for (Process::LinuxThreadState::Waiter& candidate : p.linux_threads().waiters)
       if (!candidate.used) { w = &candidate; break; }
-    if (!w) return error(kEnomem);
+    if (!w) [[unlikely]] return error(kEnomem);
     w->used = true;
     w->woken = false;
     w->address = address;
@@ -123,11 +123,11 @@ uint64_t futex_unlock_pi(Process& p, uint64_t address) {
     if (w.used && !w.woken && w.address == address) ++waiting;
   for (;;) {
     uint8_t raw[4];
-    if (!p.read_user(address, ByteView(raw, 4))) return error(kEfault);
+    if (!p.read_user(address, ByteView(raw, 4))) [[unlikely]] return error(kEfault);
     const uint32_t seen = uint32_t{raw[0]} | (uint32_t{raw[1]} << 8) | (uint32_t{raw[2]} << 16) | (uint32_t{raw[3]} << 24);
-    if ((seen & kFutexTidMask) != self) return error(kEperm);
+    if ((seen & kFutexTidMask) != self) [[unlikely]] return error(kEperm);
     uint32_t again = 0;
-    if (!p.compare_exchange_user32(address, seen, waiting > 1 ? kFutexWaiters : 0, &again)) return error(kEfault);
+    if (!p.compare_exchange_user32(address, seen, waiting > 1 ? kFutexWaiters : 0, &again)) [[unlikely]] return error(kEfault);
     if (again == seen) break;
   }
   if (waiting) futex_wake(p, address, 1, ~0u);      // (it takes the lock itself, or waits again if another thread was quicker)
@@ -163,7 +163,7 @@ uint64_t sys_clone(Process& p, UserArch arch, const uint64_t* a) {
     // child's end (SIGCHLD), which nothing delivers. Anything that would share more than that (the descriptors, the handlers) or make a namespace is refused.
     constexpr uint64_t kCloneVfork = 0x4000;
     constexpr uint64_t kForkAllowed = 0xFF | kCloneVm | kCloneVfork | kCloneSettls | kCloneParentSettid | kCloneChildCleartid | kCloneChildSettid;
-    if (flags & ~kForkAllowed) return error(kEinval);
+    if (flags & ~kForkAllowed) [[unlikely]] return error(kEinval);
     ForkOptions options;
     options.stack = stack;
     options.set_tls = (flags & kCloneSettls) != 0;
@@ -173,9 +173,9 @@ uint64_t sys_clone(Process& p, UserArch arch, const uint64_t* a) {
     options.clear_child_tid = (flags & kCloneChildCleartid) ? child_tid : 0;
     return sys_fork(p, options);
   }
-  if (!runtime || !runtime->supports_linux_threads()) return error(kEnosys);
-  if ((flags & 0xFF) != 0) return error(kEinval);      // (an exit signal belongs to a process)
-  if ((flags & kCloneRequired) != kCloneRequired || (flags & ~(kCloneAllowed | 0xFF)) != 0) return error(kEnosys);
+  if (!runtime || !runtime->supports_linux_threads()) [[unlikely]] return error(kEnosys);
+  if ((flags & 0xFF) != 0) [[unlikely]] return error(kEinval);      // (an exit signal belongs to a process)
+  if ((flags & kCloneRequired) != kCloneRequired || (flags & ~(kCloneAllowed | 0xFF)) != 0) [[unlikely]] return error(kEnosys);
   Process::LinuxThreadState& state = p.linux_threads();
   if (state.clone.pending) return error(kEagain);
   Process::LinuxThreadState::Thread* slot = nullptr;
@@ -184,10 +184,10 @@ uint64_t sys_clone(Process& p, UserArch arch, const uint64_t* a) {
   if (!slot) return error(kEagain);
   const uint64_t tid = p.next_thread_id() & 0x7FFFFFFFu;
   if (flags & kCloneParentSettid) {
-    if (!p.write_user_u32(parent_tid, uint32_t(tid))) return error(kEfault);
+    if (!p.write_user_u32(parent_tid, uint32_t(tid))) [[unlikely]] return error(kEfault);
   }
   if (flags & kCloneChildSettid) {
-    if (!p.write_user_u32(child_tid, uint32_t(tid))) return error(kEfault);
+    if (!p.write_user_u32(child_tid, uint32_t(tid))) [[unlikely]] return error(kEfault);
   }
   slot->used = true;
   slot->tid = tid;
@@ -205,9 +205,9 @@ uint64_t sys_clone3(Process& p, UserArch arch, uint64_t arguments, uint64_t size
   // struct clone_args: flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls (the first version, 64 bytes), then set_tid,
   // set_tid_size, cgroup. Only what a thread library asks for: no pidfd, no exit signal (that is fork), no set_tid and no cgroup.
   constexpr uint64_t kVersion0 = 64, kLargest = 88;
-  if (size < kVersion0 || size > 4096) return error(kEinval);
+  if (size < kVersion0 || size > 4096) [[unlikely]] return error(kEinval);
   uint8_t raw[kLargest] = {};
-  if (!p.read_user(arguments, ByteView(raw, size < kLargest ? size : kLargest))) return error(kEfault);
+  if (!p.read_user(arguments, ByteView(raw, size < kLargest ? size : kLargest))) [[unlikely]] return error(kEfault);
   auto word = [&](uint32_t index) {
     uint64_t v = 0;
     for (uint32_t i = 0; i < 8; ++i) v |= uint64_t(raw[index * 8 + i]) << (8 * i);
@@ -215,18 +215,18 @@ uint64_t sys_clone3(Process& p, UserArch arch, uint64_t arguments, uint64_t size
   };
   const uint64_t flags = word(0), pidfd = word(1), child_tid = word(2), parent_tid = word(3), exit_signal = word(4), stack = word(5), stack_size = word(6), tls = word(7);
   (void)pidfd;      // (only read with CLONE_PIDFD, which is not supported; glibc fills it in anyway)
-  if (exit_signal > 64 || (flags & 0xFF) || (flags & 0x1000u)) return error(kEinval);      // (0x1000: CLONE_PIDFD)
-  if (exit_signal != 0 && (flags & kCloneThread)) return error(kEinval);      // (an exit signal belongs to a process: without CLONE_THREAD this is a fork)
-  if (size >= kLargest && (word(8) != 0 || word(9) != 0 || word(10) != 0)) return error(kEinval);
+  if (exit_signal > 64 || (flags & 0xFF) || (flags & 0x1000u)) [[unlikely]] return error(kEinval);      // (0x1000: CLONE_PIDFD)
+  if (exit_signal != 0 && (flags & kCloneThread)) [[unlikely]] return error(kEinval);      // (an exit signal belongs to a process: without CLONE_THREAD this is a fork)
+  if (size >= kLargest && (word(8) != 0 || word(9) != 0 || word(10) != 0)) [[unlikely]] return error(kEinval);
   if (size > kLargest) {      // (a newer structure: what this does not know must be zero)
     uint8_t rest[64];
     for (uint64_t at = kLargest; at < size; at += sizeof(rest)) {
       const uint64_t n = size - at < sizeof(rest) ? size - at : sizeof(rest);
-      if (!p.read_user(arguments + at, ByteView(rest, n))) return error(kEfault);
-      for (uint64_t i = 0; i < n; ++i) if (rest[i]) return error(kE2big);
+      if (!p.read_user(arguments + at, ByteView(rest, n))) [[unlikely]] return error(kEfault);
+      for (uint64_t i = 0; i < n; ++i) if (rest[i]) [[unlikely]] return error(kE2big);
     }
   }
-  if ((stack == 0) != (stack_size == 0) || (stack && stack_size > ~uint64_t{0} - stack)) return error(kEinval);
+  if ((stack == 0) != (stack_size == 0) || (stack && stack_size > ~uint64_t{0} - stack)) [[unlikely]] return error(kEinval);
   const uint64_t top = stack ? stack + stack_size : 0;      // (clone3 names the lowest address and the size; the thread starts at the top)
   const bool tls_last = arch == UserArch::X86_64 || arch == UserArch::LoongArch64;
   const uint64_t a[5] = {flags | exit_signal, top, parent_tid, tls_last ? child_tid : tls, tls_last ? tls : child_tid};
@@ -265,12 +265,12 @@ uint64_t sys_futex(Process& p, uint64_t address, uint64_t op, uint64_t value, ui
     case 1:      // FUTEX_WAKE
       return futex_wake(p, address, static_cast<uint32_t>(value) > 0x7FFFFFFFu ? 0 : static_cast<uint32_t>(value), ~0u);
     case 10:     // FUTEX_WAKE_BITSET
-      if (static_cast<uint32_t>(value3) == 0) return error(kEinval);
+      if (static_cast<uint32_t>(value3) == 0) [[unlikely]] return error(kEinval);
       return futex_wake(p, address, static_cast<uint32_t>(value) > 0x7FFFFFFFu ? 0 : static_cast<uint32_t>(value), static_cast<uint32_t>(value3));
     case 3: case 4: {      // FUTEX_REQUEUE, FUTEX_CMP_REQUEUE: wake `value`, move up to `timeout_or_count` more to address2
       uint8_t raw[4];
       if (command == 4) {
-        if (!p.read_user(address, ByteView(raw, 4))) return error(kEfault);
+        if (!p.read_user(address, ByteView(raw, 4))) [[unlikely]] return error(kEfault);
         const uint32_t current = uint32_t{raw[0]} | (uint32_t{raw[1]} << 8) | (uint32_t{raw[2]} << 16) | (uint32_t{raw[3]} << 24);
         if (current != static_cast<uint32_t>(value3)) return error(kEagain);
       }
@@ -285,13 +285,13 @@ uint64_t sys_futex(Process& p, uint64_t address, uint64_t op, uint64_t value, ui
     }
     case 5: {      // FUTEX_WAKE_OP: changes the word at address2, wakes `value` at address and, if the old word compares as asked, `timeout_or_count` at address2
       uint32_t old_word = 0;
-      if (!read_word(p, address2, &old_word)) return error(kEfault);
+      if (!read_word(p, address2, &old_word)) [[unlikely]] return error(kEfault);
       const uint32_t encoded = static_cast<uint32_t>(value3);
       const uint32_t operation = (encoded >> 28) & 7, comparison = (encoded >> 24) & 0xF;
       int32_t operand = static_cast<int32_t>((encoded >> 12) & 0xFFF) << 20 >> 20;
       const int32_t compared = static_cast<int32_t>(encoded & 0xFFF) << 20 >> 20;
       if (encoded & 0x80000000u) {      // FUTEX_OP_OPARG_SHIFT: the operand is a bit number
-        if (operand < 0 || operand > 31) return error(kEinval);
+        if (operand < 0 || operand > 31) [[unlikely]] return error(kEinval);
         operand = static_cast<int32_t>(uint32_t{1} << operand);
       }
       uint32_t new_word;
@@ -317,24 +317,24 @@ uint64_t sys_futex(Process& p, uint64_t address, uint64_t op, uint64_t value, ui
       uint8_t raw[4];
       ByteWriter writer{ByteView(raw, sizeof(raw))};
       writer.le32(new_word);
-      if (!p.write_user(address2, ConstByteView(raw, sizeof(raw)))) return error(kEfault);
+      if (!p.write_user(address2, ConstByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
       uint64_t woken = futex_wake(p, address, wake_count(value), ~0u);
       if (second) woken += futex_wake(p, address2, wake_count(timeout_or_count), ~0u);
       return woken;
     }
     case 0: case 9: {      // FUTEX_WAIT, FUTEX_WAIT_BITSET
-      if (!runtime) return error(kEnosys);
+      if (!runtime) [[unlikely]] return error(kEnosys);
       const uint32_t bitset = command == 9 ? static_cast<uint32_t>(value3) : ~0u;
-      if (bitset == 0) return error(kEinval);
+      if (bitset == 0) [[unlikely]] return error(kEinval);
       uint8_t raw[4];
-      if (!p.read_user(address, ByteView(raw, 4))) return error(kEfault);
+      if (!p.read_user(address, ByteView(raw, 4))) [[unlikely]] return error(kEfault);
       const uint32_t current = uint32_t{raw[0]} | (uint32_t{raw[1]} << 8) | (uint32_t{raw[2]} << 16) | (uint32_t{raw[3]} << 24);
       if (current != static_cast<uint32_t>(value)) return error(kEagain);
       uint64_t deadline = ~uint64_t{0};
       if (timeout_or_count) {
         uint64_t seconds = 0, nanos = 0;
-        if (!p.read_user_u64(timeout_or_count, &seconds) || !p.read_user_u64(timeout_or_count + 8, &nanos)) return error(kEfault);
-        if (int64_t(seconds) < 0 || nanos >= 1000000000u) return error(kEinval);
+        if (!p.read_user_u64(timeout_or_count, &seconds) || !p.read_user_u64(timeout_or_count + 8, &nanos)) [[unlikely]] return error(kEfault);
+        if (int64_t(seconds) < 0 || nanos >= 1000000000u) [[unlikely]] return error(kEinval);
         const uint64_t now = p.host().monotonic_ns();
         const uint64_t max_seconds = (~uint64_t{0} - 999999999u) / 1000000000u;
         const uint64_t ns = seconds > max_seconds ? ~uint64_t{0} : seconds * 1000000000u + nanos;
@@ -348,7 +348,7 @@ uint64_t sys_futex(Process& p, uint64_t address, uint64_t op, uint64_t value, ui
       Process::LinuxThreadState::Waiter* w = nullptr;
       for (Process::LinuxThreadState::Waiter& candidate : p.linux_threads().waiters)
         if (!candidate.used) { w = &candidate; break; }
-      if (!w) return error(kEnomem);
+      if (!w) [[unlikely]] return error(kEnomem);
       w->used = true;
       w->woken = false;
       w->address = address;
@@ -368,14 +368,14 @@ uint64_t sys_futex(Process& p, uint64_t address, uint64_t op, uint64_t value, ui
       return result;
     }
     case 6: case 13: case 8: {      // FUTEX_LOCK_PI (a CLOCK_REALTIME deadline), FUTEX_LOCK_PI2 (monotonic unless FUTEX_CLOCK_REALTIME), FUTEX_TRYLOCK_PI
-      if (address & 3) return error(kEinval);
+      if (address & 3) [[unlikely]] return error(kEinval);
       uint64_t deadline = ~uint64_t{0};
       if (command != 8)
         if (const uint64_t r = futex_deadline(p, timeout_or_count, command == 6 || realtime, &deadline); r) return r;
       return futex_lock_pi(p, address, command == 8, deadline);
     }
     case 7:      // FUTEX_UNLOCK_PI
-      if (address & 3) return error(kEinval);
+      if (address & 3) [[unlikely]] return error(kEinval);
       return futex_unlock_pi(p, address);
     default:
       return error(kEnosys);
@@ -395,22 +395,22 @@ bool futex2_flags_ok(uint64_t flags) { return (flags & kFutex2SizeMask) == kFute
 struct WaitvEntry { uint64_t value = 0, address = 0; };
 uint64_t read_waitv(Process& p, uint64_t at, WaitvEntry* out) {
   uint8_t raw[24];
-  if (!p.read_user(at, ByteView(raw, sizeof(raw)))) return error(kEfault);
+  if (!p.read_user(at, ByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
   ByteReader reader{ConstByteView(raw, sizeof(raw))};
   out->value = reader.le64();
   out->address = reader.le64();
   const uint32_t flags = reader.le32(), reserved = reader.le32();
-  if (!futex2_flags_ok(flags) || reserved != 0 || (out->value >> 32) != 0 || (out->address & 3) != 0) return error(kEinval);
+  if (!futex2_flags_ok(flags) || reserved != 0 || (out->value >> 32) != 0 || (out->address & 3) != 0) [[unlikely]] return error(kEinval);
   return 0;
 }
 
 // Waits until one of `count` words is woken (each must still hold its value when the wait begins): the index of one that was, or an error.
 uint64_t wait_on_words(Process& p, const WaitvEntry* entries, uint32_t count, uint32_t bitset, uint64_t deadline) {
   IProcessRuntime* runtime = p.runtime();
-  if (!runtime) return error(kEnosys);
+  if (!runtime) [[unlikely]] return error(kEnosys);
   for (uint32_t i = 0; i < count; ++i) {
     uint32_t current = 0;
-    if (!read_word(p, entries[i].address, &current)) return error(kEfault);
+    if (!read_word(p, entries[i].address, &current)) [[unlikely]] return error(kEfault);
     if (current != static_cast<uint32_t>(entries[i].value)) return error(kEagain);
   }
   // The waiters this thread takes are marked with its id (in `owner`) so that it finds and gives back exactly its own.
@@ -432,7 +432,7 @@ uint64_t wait_on_words(Process& p, const WaitvEntry* entries, uint32_t count, ui
     for (Process::LinuxThreadState::Waiter& w : threads.waiters)
       if (w.used && w.owner == self) w = Process::LinuxThreadState::Waiter();
   };
-  if (taken != count) {
+  if (taken != count) [[unlikely]] {
     give_back();
     return error(kEnomem);
   }
@@ -460,7 +460,7 @@ uint64_t wait_on_words(Process& p, const WaitvEntry* entries, uint32_t count, ui
 // futex_waitv(struct futex_waitv* waiters, count, flags, struct timespec* timeout, clock): the timeout is a time on the clock (CLOCK_REALTIME or MONOTONIC).
 uint64_t sys_futex_waitv(Process& p, uint64_t waiters, uint64_t count, uint64_t flags, uint64_t timeout, uint64_t clock) {
   constexpr uint32_t kMost = 128;
-  if (flags != 0 || count == 0 || count > kMost || (timeout != 0 && clock > 1)) return error(kEinval);
+  if (flags != 0 || count == 0 || count > kMost || (timeout != 0 && clock > 1)) [[unlikely]] return error(kEinval);
   WaitvEntry entries[kMost];
   for (uint32_t i = 0; i < count; ++i)
     if (const uint64_t r = read_waitv(p, waiters + uint64_t{i} * 24, &entries[i]); r != 0) return r;
@@ -471,13 +471,13 @@ uint64_t sys_futex_waitv(Process& p, uint64_t waiters, uint64_t count, uint64_t 
 
 // futex_wake(address, mask, count, flags)
 uint64_t sys_futex2_wake(Process& p, uint64_t address, uint64_t mask, uint64_t count, uint64_t flags) {
-  if (!futex2_flags_ok(flags) || static_cast<uint32_t>(mask) == 0 || (mask >> 32) != 0 || (address & 3) != 0 || static_cast<int32_t>(count) < 0) return error(kEinval);
+  if (!futex2_flags_ok(flags) || static_cast<uint32_t>(mask) == 0 || (mask >> 32) != 0 || (address & 3) != 0 || static_cast<int32_t>(count) < 0) [[unlikely]] return error(kEinval);
   return futex_wake(p, address, static_cast<uint32_t>(count), static_cast<uint32_t>(mask));
 }
 
 // futex_wait(address, value, mask, flags, struct timespec* timeout, clock)
 uint64_t sys_futex2_wait(Process& p, uint64_t address, uint64_t value, uint64_t mask, uint64_t flags, uint64_t timeout, uint64_t clock) {
-  if (!futex2_flags_ok(flags) || static_cast<uint32_t>(mask) == 0 || (mask >> 32) != 0 || (value >> 32) != 0 || (address & 3) != 0 || (timeout != 0 && clock > 1)) return error(kEinval);
+  if (!futex2_flags_ok(flags) || static_cast<uint32_t>(mask) == 0 || (mask >> 32) != 0 || (value >> 32) != 0 || (address & 3) != 0 || (timeout != 0 && clock > 1)) [[unlikely]] return error(kEinval);
   uint64_t deadline = ~uint64_t{0};
   if (const uint64_t r = futex_deadline(p, timeout, clock == 0, &deadline); r != 0) return r;
   WaitvEntry entry;
@@ -490,12 +490,12 @@ uint64_t sys_futex2_wait(Process& p, uint64_t address, uint64_t value, uint64_t 
 // futex_requeue(struct futex_waitv waiters[2], flags, wake, requeue): if the first word still holds its value, wakes `wake` of its waiters and moves up
 // to `requeue` more to the second word.
 uint64_t sys_futex2_requeue(Process& p, uint64_t waiters, uint64_t flags, uint64_t wake, uint64_t requeue) {
-  if (flags != 0 || static_cast<int32_t>(wake) < 0 || static_cast<int32_t>(requeue) < 0) return error(kEinval);
+  if (flags != 0 || static_cast<int32_t>(wake) < 0 || static_cast<int32_t>(requeue) < 0) [[unlikely]] return error(kEinval);
   WaitvEntry from, to;
   if (const uint64_t r = read_waitv(p, waiters, &from); r != 0) return r;
   if (const uint64_t r = read_waitv(p, waiters + 24, &to); r != 0) return r;
   uint32_t current = 0;
-  if (!read_word(p, from.address, &current)) return error(kEfault);
+  if (!read_word(p, from.address, &current)) [[unlikely]] return error(kEfault);
   if (current != static_cast<uint32_t>(from.value)) return error(kEagain);
   const uint64_t woken = futex_wake(p, from.address, static_cast<uint32_t>(wake), ~0u);
   uint64_t moved = 0;
@@ -507,13 +507,13 @@ uint64_t sys_futex2_requeue(Process& p, uint64_t waiters, uint64_t flags, uint64
 }
 
 uint64_t sys_sched_getaffinity(Process& p, uint64_t size, uint64_t mask_address) {
-  if (size < 8 || (size & 7) != 0) return error(kEinval);
+  if (size < 8 || (size & 7) != 0) [[unlikely]] return error(kEinval);
   const uint32_t cpus = p.runtime() ? p.runtime()->processor_count() : 1;
   const uint64_t mask = cpus >= 64 ? ~uint64_t{0} : (uint64_t{1} << cpus) - 1;
   uint8_t zeros[128] = {};
   const uint64_t n = size < sizeof(zeros) ? size : sizeof(zeros);
   for (uint32_t i = 0; i < 8; ++i) zeros[i] = uint8_t(mask >> (8 * i));
-  if (!p.write_user(mask_address, ConstByteView(zeros, n))) return error(kEfault);
+  if (!p.write_user(mask_address, ConstByteView(zeros, n))) [[unlikely]] return error(kEfault);
   return n;
 }
 

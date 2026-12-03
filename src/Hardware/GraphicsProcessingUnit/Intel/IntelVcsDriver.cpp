@@ -68,7 +68,7 @@ void memory_fence() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 bool AllocatorGpuMemory::allocate(uint64_t bytes, GpuBuffer* out) {
   if (bytes == 0 || (bytes & (kPageSize - 1))) return false;
   ByteView memory = allocate_dma_view<uint8_t>(allocator_, bytes, kPageSize);
-  if (memory.empty()) return false;
+  if (memory.empty()) [[unlikely]] return false;
   for (uint8_t& b : memory) b = 0;
   const uint64_t address = device_address_of(memory.data());
   if (address & (kPageSize - 1) || address > kGpuReach || bytes > kGpuReach - address) {
@@ -82,7 +82,7 @@ bool AllocatorGpuMemory::allocate(uint64_t bytes, GpuBuffer* out) {
 
 bool VcsDriver::PageSource::allocate_page(ArrayView<uint64_t>* entries, uint64_t* dma_address) {
   GpuBuffer b;
-  if (!memory_.allocate(kPageSize, &b)) return false;
+  if (!memory_.allocate(kPageSize, &b)) [[unlikely]] return false;
   ArrayView<uint64_t> view;
   if (b.dma & (kPageSize - 1) || b.cpu.size() != kPageSize || !b.cpu.try_cast<uint64_t>(&view)) {
     memory_.free(b.cpu);
@@ -100,7 +100,7 @@ void VcsDriver::PageSource::free_page(ArrayView<uint64_t> entries) {
 
 bool VcsDriver::allocate(uint64_t bytes, GpuBuffer* out) {
   GpuBuffer b;
-  if (!memory_.allocate(bytes, &b)) return false;
+  if (!memory_.allocate(bytes, &b)) [[unlikely]] return false;
   if (b.cpu.size() != bytes || (b.dma & (kPageSize - 1)) || b.dma > kGpuReach || bytes > kGpuReach - b.dma) {
     memory_.free(b.cpu);
     return false;
@@ -193,7 +193,7 @@ bool VcsDriver::initialize(const Config& config) {
   }
 
   if (!allocate(kPageSize, &scratch_) || !allocate(kRingBytes, &ring_) || !allocate(kPageSize, &status_) || !allocate(lrc_pages_ * kPageSize, &context_) ||
-      !allocate(kBatchBytes, &batch_)) {
+      !allocate(kBatchBytes, &batch_)) [[unlikely]] {
     fail_init();
     release_wells();
     return false;
@@ -223,9 +223,9 @@ bool VcsDriver::initialize(const Config& config) {
   if (!ok) { fail_init(); release_wells(); return false; }
 
   // The context's own address space, with the batch buffer in it.
-  if (!ppgtt_.initialize(config.generation == Generation::Gen12)) { fail_init(); release_wells(); return false; }
+  if (!ppgtt_.initialize(config.generation == Generation::Gen12)) [[unlikely]] { fail_init(); release_wells(); return false; }
   for (uint64_t i = 0; i < kBatchBytes / kPageSize; ++i)
-    if (!ppgtt_.map(kBatchGpuAddress + i * kPageSize, batch_.dma + i * kPageSize)) { fail_init(); release_wells(); return false; }
+    if (!ppgtt_.map(kBatchGpuAddress + i * kPageSize, batch_.dma + i * kPageSize)) [[unlikely]] { fail_init(); release_wells(); return false; }
 
   // The context image: registers, page directories, ring.
   const uint64_t directories[4] = {ppgtt_.page_directory_dma(0), ppgtt_.page_directory_dma(1), ppgtt_.page_directory_dma(2), ppgtt_.page_directory_dma(3)};
@@ -245,7 +245,7 @@ bool VcsDriver::initialize(const Config& config) {
 
   // From here the engine knows our status page.
   port_.configure(regs, engine_base(), status_dwords_, static_cast<uint32_t>(status_ggtt_), gen12 ? (config.xe_lpg || config.xe_hpg || config.xe2 ? ExeclistPort::Mode::ElsqXehp : ExeclistPort::Mode::Elsq) : gen11 ? ExeclistPort::Mode::Elsq11 : ExeclistPort::Mode::Elsp);
-  if (!port_.enable()) { fail_init(); release_wells(); return false; }
+  if (!port_.enable()) [[unlikely]] { fail_init(); release_wells(); return false; }
   release_wells();
   state_ = State::Ready;
   return true;
@@ -291,7 +291,7 @@ bool VcsDriver::map_buffer(const GpuBuffer& buffer, uint32_t gpu_address) {
     return false;
   const uint64_t pages = bytes / kPageSize;
   for (uint64_t i = 0; i < pages; ++i) {
-    if (!ppgtt_.map(gpu_address + i * kPageSize, buffer.dma + i * kPageSize)) {
+    if (!ppgtt_.map(gpu_address + i * kPageSize, buffer.dma + i * kPageSize)) [[unlikely]] {
       for (uint64_t k = 0; k < i; ++k) ppgtt_.unmap(gpu_address + k * kPageSize);
       return false;
     }

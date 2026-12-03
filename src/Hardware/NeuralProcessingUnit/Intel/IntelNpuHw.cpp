@@ -210,7 +210,7 @@ void IntelNpuHw::prepare_boot(bool snoop) {
 }
 
 IntelNpuResult IntelNpuHw::power_down() {
-  if (!platform_.valid() || platform_.buttress == IntelNpuButtress::Unknown) return IntelNpuResult::fail(IntelNpuStep::Info);
+  if (!platform_.valid() || platform_.buttress == IntelNpuButtress::Unknown) [[unlikely]] return IntelNpuResult::fail(IntelNpuStep::Info);
   IntelNpuResult result;
   if (!ip_reset()) result = IntelNpuResult::fail(IntelNpuStep::Reset);
   if (!work_point(false) && result.ok) result = IntelNpuResult::fail(IntelNpuStep::WorkPoint);
@@ -286,28 +286,28 @@ bool IntelNpuHw::top_noc_enable() {
 }
 
 IntelNpuResult IntelNpuHw::power_up() {
-  if (!info_.valid) return IntelNpuResult::fail(IntelNpuStep::Info);
+  if (!info_.valid) [[unlikely]] return IntelNpuResult::fail(IntelNpuStep::Info);
   IntelNpuResult result;
   result.d0i3_warning = !d0i3_disable();
-  if (!work_point(true)) return IntelNpuResult::fail(IntelNpuStep::WorkPoint);
-  if (!host_ss_configure()) return IntelNpuResult::fail(IntelNpuStep::HostSs);
+  if (!work_point(true)) [[unlikely]] return IntelNpuResult::fail(IntelNpuStep::WorkPoint);
+  if (!host_ss_configure()) [[unlikely]] return IntelNpuResult::fail(IntelNpuStep::HostSs);
   ip_.write32(kAonIdleGen, ip_.read32(kAonIdleGen) & ~kIdleGenEnable);
-  if (platform_.buttress != IntelNpuButtress::Mtl && !poll(btrs_, kLnlVpuStatus, kStatusClockOwnAck, kStatusClockOwnAck))
+  if (platform_.buttress != IntelNpuButtress::Mtl && !poll(btrs_, kLnlVpuStatus, kStatusClockOwnAck, kStatusClockOwnAck)) [[unlikely]]
     return IntelNpuResult::fail(IntelNpuStep::ClockAck);
-  if (!power_domain_enable()) return IntelNpuResult::fail(IntelNpuStep::PowerDomain);
-  if (!nocs_enable_host_ss()) return IntelNpuResult::fail(IntelNpuStep::Axi);
+  if (!power_domain_enable()) [[unlikely]] return IntelNpuResult::fail(IntelNpuStep::PowerDomain);
+  if (!nocs_enable_host_ss()) [[unlikely]] return IntelNpuResult::fail(IntelNpuStep::Axi);
   if (platform_.buttress == IntelNpuButtress::Lnl) {
     btrs_.write32(kLnlPortWeights, kPortWeights);
     btrs_.write32(kLnlPortWeightsAts, kPortWeightsAts);
   }
-  if (!top_noc_enable()) return IntelNpuResult::fail(IntelNpuStep::TopNoc);
+  if (!top_noc_enable()) [[unlikely]] return IntelNpuResult::fail(IntelNpuStep::TopNoc);
   return result;
 }
 
 IntelNpuResult IntelNpuHw::boot(uint64_t entry_point) {
   switch (platform_.ip) {
     case IntelNpuIp::Ip37xx: {
-      if (entry_point > 0xFFFFFFFFull << 9) return IntelNpuResult::fail(IntelNpuStep::CpuNoc);  // the register holds entry_point >> 9 in 32 bits
+      if (entry_point > 0xFFFFFFFFull << 9) [[unlikely]] return IntelNpuResult::fail(IntelNpuStep::CpuNoc);  // the register holds entry_point >> 9 in 32 bits
       uint32_t vec = ip_.read32(kLeonRtVec37) | kLeonRstRun0;
       vec &= ~kLeonRstVec;
       ip_.write32(kLeonRtVec37, vec);
@@ -325,10 +325,10 @@ IntelNpuResult IntelNpuHw::boot(uint64_t entry_point) {
     case IntelNpuIp::Ip60xx: {
       if (platform_.ip != IntelNpuIp::Ip60xx) {  // Nova Lake needs no CPU NoC request
         ip_.write32(kCpuNocQreqn40, ip_.read32(kCpuNocQreqn40) | kCpuNocTopMmio);
-        if (!(ip_.read32(kCpuNocQacceptn40) & kCpuNocTopMmio) || (ip_.read32(kCpuNocQdeny40) & kCpuNocTopMmio))
+        if (!(ip_.read32(kCpuNocQacceptn40) & kCpuNocTopMmio) || (ip_.read32(kCpuNocQdeny40) & kCpuNocTopMmio)) [[unlikely]]
           return IntelNpuResult::fail(IntelNpuStep::CpuNoc);
       }
-      if (entry_point > (0xFFFFFFFFFFFFFFFFull >> 3)) return IntelNpuResult::fail(IntelNpuStep::CpuNoc);
+      if (entry_point > (0xFFFFFFFFFFFFFFFFull >> 3)) [[unlikely]] return IntelNpuResult::fail(IntelNpuStep::CpuNoc);
       ip_.write64(kVerificationAddressLo, entry_point << 3);  // the entry point sits in bits 31:3 (and up) of the register pair
       ip_.write32(kVerificationAddressLo, ip_.read32(kVerificationAddressLo) | kLoadingDone);
       return {};

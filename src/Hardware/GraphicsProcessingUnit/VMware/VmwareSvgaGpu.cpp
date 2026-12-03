@@ -188,7 +188,7 @@ bool VmwareSvgaGpu::mode_info(uint32_t index, DisplayMode* out) const {
 
 bool VmwareSvgaGpu::set_mode(uint32_t index) {
   if (index >= mode_count_) return false;
-  if (!program(modes_[index].width, modes_[index].height)) return false;
+  if (!program(modes_[index].width, modes_[index].height)) [[unlikely]] return false;
   current_ = index;
   return true;
 }
@@ -225,7 +225,7 @@ uint32_t VmwareSvgaGpu::device_modes(uint32_t connector, MonitorMode* out, uint3
 bool VmwareSvgaGpu::set_display_mode(uint32_t connector, uint32_t w, uint32_t h) {
   if (connector != 0 || !mode_available(connector, w, h)) return false;
   if (w == width() && h == height()) return true;
-  if (!program(w, h)) {
+  if (!program(w, h)) [[unlikely]] {
     program(modes_[current_].width, modes_[current_].height);   // back to what was shown
     return false;
   }

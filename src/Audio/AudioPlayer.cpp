@@ -39,7 +39,7 @@ void AudioPlayer::change_state(PlayerState state, bool* notify) {
 }
 
 bool AudioPlayer::open(IPcmSource* source) {
-  if (!source) return false;
+  if (!source) [[unlikely]] return false;
   const StreamFormat format = source->format();
   if (!format.valid()) return false;
   bool notify = false;

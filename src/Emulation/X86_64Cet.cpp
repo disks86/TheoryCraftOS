@@ -76,14 +76,14 @@ bool X86_64Cpu::cet_check_far(GuestMemory& m, uint16_t selector, uint64_t addres
 // rstorssp (F3 0F 01 /5, m64): switch to the shadow stack whose restore token is at the operand. The token (the address 8 above the operand with bit 0 set for 64-bit mode) is replaced by a "previous
 // SSP" token holding the current pointer with bits 0 and 1 set, so saveprevssp can later turn it into a restore token for the stack being left. An invalid token is #CP, with the token put back.
 X86_64Cpu::Step X86_64Cpu::rstorssp_instruction(GuestMemory& m) {
-  if (!cet_.enabled) return fail(6);
+  if (!cet_.enabled) [[unlikely]] return fail(6);
   const uint64_t address = memory_address();
-  if (address % 8 != 0) return fail(13);
+  if (address % 8 != 0) [[unlikely]] return fail(13);
   uint64_t token = 0;
-  if (!load(m, address, 8, &token)) return Step::Fault;
+  if (!load(m, address, 8, &token)) [[unlikely]] return Step::Fault;
   const bool valid = (token & 1) && !(token & 2) && ((((token & ~uint64_t{1}) - 8) & ~uint64_t{7}) == address);
-  if (!store(m, address, 8, valid ? (cet_.ssp | 3) : token)) return Step::Fault;
-  if (!valid) return fail(kControlProtection, 0, kRstorssp);
+  if (!store(m, address, 8, valid ? (cet_.ssp | 3) : token)) [[unlikely]] return Step::Fault;
+  if (!valid) [[unlikely]] return fail(kControlProtection, 0, kRstorssp);
   cet_.ssp = address;
   s_.rflags &= ~(kZero | kParity | kAdjust | kOverflow | kSign | kCarry);
   if (token & 4) s_.rflags |= kCarry;      // (an alignment hole)
@@ -94,14 +94,14 @@ X86_64Cpu::Step X86_64Cpu::rstorssp_instruction(GuestMemory& m) {
 // saveprevssp (F3 0F 01 EA): pop the previous-SSP token that rstorssp left on the (new) shadow stack and write a restore token for the old one just below its top, so the old stack can be
 // switched back to.
 X86_64Cpu::Step X86_64Cpu::saveprevssp_instruction(GuestMemory& m) {
-  if (!cet_.enabled) return fail(6);
-  if (cet_.ssp % 8 != 0) return fail(13);
+  if (!cet_.enabled) [[unlikely]] return fail(6);
+  if (cet_.ssp % 8 != 0) [[unlikely]] return fail(13);
   uint64_t token = 0;
-  if (!load(m, cet_.ssp, 8, &token)) return Step::Fault;
-  if (s_.rflags & kCarry) return fail(13);      // (an alignment hole cannot occur in 64-bit mode)
-  if (!(token & 2)) return fail(13);
+  if (!load(m, cet_.ssp, 8, &token)) [[unlikely]] return Step::Fault;
+  if (s_.rflags & kCarry) [[unlikely]] return fail(13);      // (an alignment hole cannot occur in 64-bit mode)
+  if (!(token & 2)) [[unlikely]] return fail(13);
   const uint64_t old_ssp = token & ~uint64_t{3};
-  if (!store(m, old_ssp - 4, 4, 0) || !store(m, (old_ssp - 4) & ~uint64_t{7}, 8, old_ssp | 1)) return Step::Fault;
+  if (!store(m, old_ssp - 4, 4, 0) || !store(m, (old_ssp - 4) & ~uint64_t{7}, 8, old_ssp | 1)) [[unlikely]] return Step::Fault;
   cet_.ssp += 8;
   s_.rip += d_.position;
   return Step::Ok;
@@ -122,7 +122,7 @@ X86_64Cpu::Step X86_64Cpu::incssp_instruction(GuestMemory& m) {
     const uint64_t step = d_.rex_w ? 8 : 4;
     if (count != 0) {
       uint64_t unused = 0;
-      if (!load(m, cet_.ssp + (count - 1) * step, 8, &unused)) return Step::Fault;
+      if (!load(m, cet_.ssp + (count - 1) * step, 8, &unused)) [[unlikely]] return Step::Fault;
       cet_.ssp += count * step;
     }
   }
@@ -134,13 +134,13 @@ X86_64Cpu::Step X86_64Cpu::incssp_instruction(GuestMemory& m) {
 // writes user shadow stack memory from supervisor mode, so it is #GP(0) at CPL 3 (or #UD without shadow stacks).
 X86_64Cpu::Step X86_64Cpu::wrss_instruction(GuestMemory& m, bool user) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
-  if (!decode_modrm() || !finish_decode()) return bad_decode();
-  if (!cet_.enabled || (!user && !cet_.wrss) || d_.mod == 3) return fail(6);
-  if (user) return fail(13);
+  if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
+  if (!cet_.enabled || (!user && !cet_.wrss) || d_.mod == 3) [[unlikely]] return fail(6);
+  if (user) [[unlikely]] return fail(13);
   const uint32_t size = d_.rex_w ? 8 : 4;
   const uint64_t address = memory_address();
-  if (address % size != 0) return fail(13);
-  if (!store(m, address, size, get_reg(d_.reg, size))) return Step::Fault;
+  if (address % size != 0) [[unlikely]] return fail(13);
+  if (!store(m, address, size, get_reg(d_.reg, size))) [[unlikely]] return Step::Fault;
   s_.rip += d_.position;
   return Step::Ok;
 }
@@ -148,17 +148,17 @@ X86_64Cpu::Step X86_64Cpu::wrss_instruction(GuestMemory& m, bool user) {
 // enqcmd (F2 0F 38 F8) and enqcmds (F3 0F 38 F8): the destination address in the ModRM.reg register, the 64-byte command at the ModRM.rm memory operand.
 X86_64Cpu::Step X86_64Cpu::enqcmd_instruction(GuestMemory& m, bool supervisor) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
-  if (!decode_modrm() || !finish_decode()) return bad_decode();
+  if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
   if (d_.mod == 3) return d_.rex_w ? user_msr_instruction(supervisor, false, 0) : fail(6);      // urdmsr (F2) and uwrmsr (F3) share the opcode with enqcmd and enqcmds
-  if (supervisor || pasid_ < 0) return fail(13);
+  if (supervisor || pasid_ < 0) [[unlikely]] return fail(13);
   const uint64_t source = memory_address();
   const uint64_t destination = get_reg(d_.reg, d_.address32 ? 4 : 8);
-  if ((destination & 63) != 0) return fail(13);
+  if ((destination & 63) != 0) [[unlikely]] return fail(13);
   uint8_t command[64];
-  if (!m.read(source, ByteView(command, sizeof(command)))) return fail(14, source, 0);
+  if (!m.read(source, ByteView(command, sizeof(command)))) [[unlikely]] return fail(14, source, 0);
   const uint32_t first = static_cast<uint32_t>(pasid_) & 0xFFFFF;      // PASID in bits 19:0, the rest of the dword zero (the privilege bit is clear for enqcmd)
   for (uint32_t i = 0; i < 4; ++i) command[i] = static_cast<uint8_t>(first >> (8 * i));
-  if (!m.write(destination, ConstByteView(command, sizeof(command)))) return fail(14, destination, 2);
+  if (!m.write(destination, ConstByteView(command, sizeof(command)))) [[unlikely]] return fail(14, destination, 2);
   s_.rflags &= ~(kZero | kCarry | kParity | kAdjust | kSign | kOverflow);      // ZF = 0: accepted
   s_.rip += d_.position;
   return Step::Ok;
@@ -189,7 +189,7 @@ X86_64Cpu::Step X86_64Cpu::user_msr_instruction(bool write, bool use_immediate, 
   UserMsr* found = nullptr;
   for (UserMsr& entry : user_msrs_)
     if (entry.present && entry.index == index && index <= 0xFFFFFFFFu) found = &entry;
-  if (found == nullptr || (write && !found->writable)) return fail(13);
+  if (found == nullptr || (write && !found->writable)) [[unlikely]] return fail(13);
   if (write) found->value = get_reg(d_.rm, 8);
   else set_reg(d_.rm, 8, found->value);
   s_.rip += d_.position;

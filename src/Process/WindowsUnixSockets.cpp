@@ -35,7 +35,7 @@ struct Hold {
 
 bool read_u32(Process& p, uint64_t at, uint32_t* out) {
   uint8_t b[4];
-  if (!p.read_user(at, ByteView(b, 4))) return false;
+  if (!p.read_user(at, ByteView(b, 4))) [[unlikely]] return false;
   *out = uint32_t(b[0]) | uint32_t(b[1]) << 8 | uint32_t(b[2]) << 16 | uint32_t(b[3]) << 24;
   return true;
 }
@@ -166,9 +166,9 @@ uint32_t unix_bind_socket(Process& p, uint32_t id, uint64_t address, uint64_t le
   UnixSocketManager* m = system_unix_sockets();
   if (!m) return kInvalidHandle;
   UnixName name;
-  if (const uint32_t s = read_name(p, address, length, &name); s != kSuccess) return s;
+  if (const uint32_t s = read_name(p, address, length, &name); s != kSuccess) [[unlikely]] return s;
   String host(m->allocator());
-  if (const uint32_t s = host_of(p, name, &host); s != kSuccess) return s;
+  if (const uint32_t s = host_of(p, name, &host); s != kSuccess) [[unlikely]] return s;
   filesystem::IFileSystem* fs = p.files().file_system();
   if (name.kind == UnixName::Kind::Path) {
     {
@@ -198,10 +198,10 @@ uint32_t unix_connect_socket(Process& p, uint32_t id, uint64_t address, uint64_t
   UnixSocketManager* m = system_unix_sockets();
   if (!m) return kInvalidHandle;
   UnixName name;
-  if (const uint32_t s = read_name(p, address, length, &name); s != kSuccess) return s;
+  if (const uint32_t s = read_name(p, address, length, &name); s != kSuccess) [[unlikely]] return s;
   if (name.kind == UnixName::Kind::Unnamed) return kInvalidParameter;
   String host(m->allocator());
-  if (const uint32_t s = host_of(p, name, &host); s != kSuccess) return s;
+  if (const uint32_t s = host_of(p, name, &host); s != kSuccess) [[unlikely]] return s;
   if (name.kind == UnixName::Kind::Path) {
     filesystem::IFileSystem* fs = p.files().file_system();
     filesystem::DirectoryEntry entry;
@@ -253,8 +253,8 @@ uint32_t unix_send_socket(Process& p, uint32_t id, uint64_t buffer, uint32_t len
   String host(m->allocator());
   UnixSocketManager::Destination destination;
   if (to_at != 0) {
-    if (const uint32_t s = read_name(p, to_at, to_length, &to); s != kSuccess) return s;
-    if (const uint32_t s = host_of(p, to, &host); s != kSuccess) return s;
+    if (const uint32_t s = read_name(p, to_at, to_length, &to); s != kSuccess) [[unlikely]] return s;
+    if (const uint32_t s = host_of(p, to, &host); s != kSuccess) [[unlikely]] return s;
     destination.name = &to;
     destination.host_path = host.view();
   }
@@ -290,7 +290,7 @@ uint32_t unix_send_socket(Process& p, uint32_t id, uint64_t buffer, uint32_t len
     }
     if (done != 0) status = kSuccess;      // (part of it went: that is the answer)
   }
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   if (sent_at != 0 && !p.write_user_u32(sent_at, uint32_t(done))) return kAccessViolation;
   return kSuccess;
 }
@@ -357,7 +357,7 @@ uint32_t unix_socket_control(Process& p, uint32_t id, uint32_t operation, uint64
         if (!ok) return operation == 2 ? kInvalidHandle : 0xC0000238u;      // STATUS_NOT_CONNECTED
       }
       if (out == 0 || out_length < 2) return kInfoLengthMismatch;
-      if (const uint32_t w = write_name(p, out, out_length, 0, name); w != kSuccess) return w;
+      if (const uint32_t w = write_name(p, out, out_length, 0, name); w != kSuccess) [[unlikely]] return w;
       if (in != 0 && in_length == 4 && !p.write_user_u32(in, unix_address_size(name))) return kAccessViolation;
       return kSuccess;
     }

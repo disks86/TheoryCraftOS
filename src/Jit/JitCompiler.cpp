@@ -31,7 +31,7 @@ CompileResult JitCompiler::generate(IJitFrontend& frontend, uint64_t guest_pc, C
   IrBuilder builder(block);
   *guest_size = 0;
   if (!frontend.translate(guest_pc, builder, guest_size)) return CompileResult::Untranslatable;
-  if (builder.failed()) return CompileResult::OutOfMemory;
+  if (builder.failed()) [[unlikely]] return CompileResult::OutOfMemory;
   if (!validate(allocator_, block)) return CompileResult::Untranslatable;
   if (!backend_.compile(block, out)) return out.failed() ? CompileResult::OutOfMemory : CompileResult::BackendFailed;
   return CompileResult::Compiled;
@@ -46,7 +46,7 @@ CompileResult JitCompiler::compile(IJitFrontend& frontend, uint64_t guest_pc, ui
     return result;
   }
   CodeRegion region;
-  if (!memory_.allocate(code.size(), &region)) {
+  if (!memory_.allocate(code.size(), &region)) [[unlikely]] {
     __atomic_fetch_add(&failed_, 1, __ATOMIC_RELAXED);
     return CompileResult::OutOfMemory;
   }
@@ -58,7 +58,7 @@ CompileResult JitCompiler::compile(IJitFrontend& frontend, uint64_t guest_pc, ui
   // The block is built in memory from the allocator, like UniquePointer does (placement new into allocator memory is the one place a
   // RCU-retired object is created, since the cache, not an owner, ends its life).
   void* memory = allocator_.allocate(sizeof(CompiledBlock));
-  if (!memory) {
+  if (!memory) [[unlikely]] {
     memory_.release(region);
     __atomic_fetch_add(&failed_, 1, __ATOMIC_RELAXED);
     return CompileResult::OutOfMemory;

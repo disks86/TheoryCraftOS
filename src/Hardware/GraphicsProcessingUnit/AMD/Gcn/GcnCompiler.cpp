@@ -63,7 +63,7 @@ class Compiler {
   }
   bool alloc_sgpr(uint32_t count, uint32_t align, uint32_t* out) {
     sgpr_next_ = (sgpr_next_ + align - 1) / align * align;
-    if (sgpr_next_ + count > kSgprLimit) return fail("out of scalar registers");
+    if (sgpr_next_ + count > kSgprLimit) [[unlikely]] return fail("out of scalar registers");
     *out = sgpr_next_;
     sgpr_next_ += count;
     return true;
@@ -315,55 +315,55 @@ void Compiler::finish_dest(const TgsiInst& i) {
 // ---- analysis and prologue / epilogue -------------------------------------------------------------------------------------------------------------------------------
 
 bool Compiler::analyze() {
-  if (s_.temps > TgsiShader::kMaxTemps) return fail("too many temporaries");
+  if (s_.temps > TgsiShader::kMaxTemps) [[unlikely]] return fail("too many temporaries");
   uint32_t depth = 0;
   for (uint64_t n = 0; n < s_.instructions.count(); ++n) {
     const TgsiInst& i = s_.instructions[n];
     for (uint32_t k = 0; k < i.src_count; ++k) {
       const TgsiSrc& src = i.src[k];
       if (src.file == TgsiFile::In) {
-        if (src.index >= s_.inputs) return fail("an input that is not declared");
+        if (src.index >= s_.inputs) [[unlikely]] return fail("an input that is not declared");
         in_used_[src.index] = true;
       } else if (src.file == TgsiFile::Const) {
-        if (src.index >= TgsiShader::kMaxConsts) return fail("constant row out of range");
+        if (src.index >= TgsiShader::kMaxConsts) [[unlikely]] return fail("constant row out of range");
         const_used_[src.index] = true;
         if (static_cast<uint32_t>(src.index) + 1u > info_->const_rows) info_->const_rows = static_cast<uint32_t>(src.index) + 1u;
       } else if (src.file == TgsiFile::Temp) {
-        if (src.index >= s_.temps) return fail("a temporary that is not declared");
+        if (src.index >= s_.temps) [[unlikely]] return fail("a temporary that is not declared");
         temp_used_[src.index] = true;
-      } else if (src.file == TgsiFile::Imm && src.index >= s_.immediates.count()) {
+      } else if (src.file == TgsiFile::Imm && src.index >= s_.immediates.count()) [[unlikely]] {
         return fail("an immediate that is not declared");
       }
     }
-    if (i.dst.file == TgsiFile::Temp && i.dst.index >= s_.temps) return fail("a temporary that is not declared");
+    if (i.dst.file == TgsiFile::Temp && i.dst.index >= s_.temps) [[unlikely]] return fail("a temporary that is not declared");
     if (i.dst.file == TgsiFile::Temp) temp_used_[i.dst.index] = true;
-    if (i.dst.file == TgsiFile::Out && i.dst.index >= s_.outputs) return fail("an output that is not declared");
+    if (i.dst.file == TgsiFile::Out && i.dst.index >= s_.outputs) [[unlikely]] return fail("an output that is not declared");
     if (i.op == TgsiOp::Tex || i.op == TgsiOp::Txb || i.op == TgsiOp::Txl) {
-      if (!s_.fragment) return fail("texture sampling in a vertex shader");
-      if (i.sampler >= abi::kMaxSamplers) return fail("sampler index out of range");
+      if (!s_.fragment) [[unlikely]] return fail("texture sampling in a vertex shader");
+      if (i.sampler >= abi::kMaxSamplers) [[unlikely]] return fail("sampler index out of range");
       sampler_used_[i.sampler] = true;
     }
     if (i.op == TgsiOp::Kill || i.op == TgsiOp::KillIf) {
-      if (!s_.fragment) return fail("discard in a vertex shader");
+      if (!s_.fragment) [[unlikely]] return fail("discard in a vertex shader");
       uses_kill_ = true;
     }
     if (i.op == TgsiOp::If || i.op == TgsiOp::Uif) {
-      if (++depth > kMaxDepth) return fail("IF nested too deeply");
+      if (++depth > kMaxDepth) [[unlikely]] return fail("IF nested too deeply");
       if (depth > max_depth_) max_depth_ = depth;
     } else if (i.op == TgsiOp::EndIf) {
-      if (depth == 0) return fail("ENDIF without IF");
+      if (depth == 0) [[unlikely]] return fail("ENDIF without IF");
       --depth;
     }
   }
-  if (depth != 0) return fail("IF without ENDIF");
+  if (depth != 0) [[unlikely]] return fail("IF without ENDIF");
   if (s_.fragment) {
     for (uint32_t k = 0; k < s_.inputs; ++k)
       if (s_.input_semantic[k] == TgsiSemantic::Position || s_.input_semantic[k] == TgsiSemantic::Face) {
-        if (in_used_[k]) return fail("the fragment position and face are not supported");
+        if (in_used_[k]) [[unlikely]] return fail("the fragment position and face are not supported");
       }
   } else {
     for (uint32_t k = 0; k < s_.inputs; ++k)
-      if (in_used_[k] && k >= abi::kMaxAttributes) return fail("too many vertex attributes");
+      if (in_used_[k] && k >= abi::kMaxAttributes) [[unlikely]] return fail("too many vertex attributes");
   }
   return true;
 }
@@ -378,34 +378,34 @@ bool Compiler::prologue() {
     m0_source = prim_mask_sgpr_;
   }
   for (uint32_t r = 0; r < TgsiShader::kMaxConsts; ++r)
-    if (const_used_[r] && !alloc_sgpr(4, 4, &const_sgpr_[r])) return false;
+    if (const_used_[r] && !alloc_sgpr(4, 4, &const_sgpr_[r])) [[unlikely]] return false;
   if (!s_.fragment) {
     uint32_t used = 0, shared = 0;
     for (uint32_t k = 0; k < s_.inputs; ++k) used += in_used_[k] ? 1 : 0;
     shared_descriptors_ = used > kOwnAttributes;
-    if (shared_descriptors_ && !alloc_sgpr(4, 4, &shared)) return false;
+    if (shared_descriptors_ && !alloc_sgpr(4, 4, &shared)) [[unlikely]] return false;
     for (uint32_t k = 0; k < s_.inputs; ++k)
       if (in_used_[k]) {
         if (shared_descriptors_) vbuf_sgpr_[k] = shared;
-        else if (!alloc_sgpr(4, 4, &vbuf_sgpr_[k])) return false;
+        else if (!alloc_sgpr(4, 4, &vbuf_sgpr_[k])) [[unlikely]] return false;
         info_->attributes_used |= 1u << k;
       }
   } else {
     uint32_t used = 0, shared_image = 0, shared_sampler = 0;
     for (uint32_t k = 0; k < abi::kMaxSamplers; ++k) used += sampler_used_[k] ? 1 : 0;
     shared_descriptors_ = used > kOwnSamplers;
-    if (shared_descriptors_ && (!alloc_sgpr(8, 4, &shared_image) || !alloc_sgpr(4, 4, &shared_sampler))) return false;
+    if (shared_descriptors_ && (!alloc_sgpr(8, 4, &shared_image) || !alloc_sgpr(4, 4, &shared_sampler))) [[unlikely]] return false;
     for (uint32_t k = 0; k < abi::kMaxSamplers; ++k)
       if (sampler_used_[k]) {
         if (shared_descriptors_) image_sgpr_[k] = shared_image, sampler_sgpr_[k] = shared_sampler;
-        else if (!alloc_sgpr(8, 4, &image_sgpr_[k]) || !alloc_sgpr(4, 4, &sampler_sgpr_[k])) return false;
+        else if (!alloc_sgpr(8, 4, &image_sgpr_[k]) || !alloc_sgpr(4, 4, &sampler_sgpr_[k])) [[unlikely]] return false;
         info_->samplers_used |= 1u << k;
       }
-    if (uses_kill_ && !alloc_sgpr(2, 2, &live_)) return false;
+    if (uses_kill_ && !alloc_sgpr(2, 2, &live_)) [[unlikely]] return false;
   }
-  if (!alloc_sgpr(2, 2, &pair_a_) || !alloc_sgpr(2, 2, &pair_b_)) return false;
+  if (!alloc_sgpr(2, 2, &pair_a_) || !alloc_sgpr(2, 2, &pair_b_)) [[unlikely]] return false;
   for (uint32_t d = 0; d < max_depth_; ++d)
-    if (!alloc_sgpr(2, 2, &cf_pairs_[d][0]) || !alloc_sgpr(2, 2, &cf_pairs_[d][1])) return false;
+    if (!alloc_sgpr(2, 2, &cf_pairs_[d][0]) || !alloc_sgpr(2, 2, &cf_pairs_[d][1])) [[unlikely]] return false;
   // vector registers
   uint32_t at = s_.fragment ? 2 : 1;             // (v0, v1 hold the barycentric coordinates; v0 the vertex index)
   in_base_ = at;
@@ -419,7 +419,7 @@ bool Compiler::prologue() {
   scratch_base_ = at;
   at += kScratch;
   vgpr_total_ = at;
-  if (vgpr_total_ > 256) return fail("out of vector registers");
+  if (vgpr_total_ > 256) [[unlikely]] return fail("out of vector registers");
 
   // loads: the constants, the descriptors
   bool loaded = false;
@@ -462,7 +462,7 @@ bool Compiler::prologue() {
       input_attr_[k] = 0xFF;
       if (!in_used_[k]) continue;
       input_attr_[k] = attr;
-      if (attr >= 32) return fail("too many interpolated inputs");
+      if (attr >= 32) [[unlikely]] return fail("too many interpolated inputs");
       if (!any) {
         c_.sop1(Sop1::s_mov_b32, kCodeM0, sgpr(m0_source));
         any = true;
@@ -500,16 +500,16 @@ bool Compiler::epilogue() {
     for (uint32_t k = 0; k < s_.outputs; ++k) {
       if (s_.output_semantic[k] == TgsiSemantic::Color) {
         const uint32_t index = s_.output_semantic_index[k];
-        if (index >= abi::kMaxColorExports || color[index] >= 0) return fail("a colour output beyond COLOR[7], or declared twice");
+        if (index >= abi::kMaxColorExports || color[index] >= 0) [[unlikely]] return fail("a colour output beyond COLOR[7], or declared twice");
         color[index] = static_cast<int>(k);
         if (index + 1 > colors) colors = index + 1;
-      } else if (s_.output_semantic[k] == TgsiSemantic::Position) {
+      } else if (s_.output_semantic[k] == TgsiSemantic::Position) [[unlikely]] {
         return fail("depth output is not supported");
       }
     }
-    if (colors == 0) return fail("no colour output");
+    if (colors == 0) [[unlikely]] return fail("no colour output");
     for (uint32_t n = 0; n < colors; ++n) {
-      if (color[n] < 0) return fail(n == 0 ? "COLOR[1] without a COLOR[0] colour output" : "a colour output is missing between COLOR[0] and the highest");
+      if (color[n] < 0) [[unlikely]] return fail(n == 0 ? "COLOR[1] without a COLOR[0] colour output" : "a colour output is missing between COLOR[0] and the highest");
       list[count++] = {kExpMrt0 + n, out_reg(static_cast<uint32_t>(color[n]), 0)};
     }
     info_->color_outputs = colors;
@@ -519,15 +519,15 @@ bool Compiler::epilogue() {
     for (uint32_t k = 0; k < s_.outputs; ++k) info_->output_param[k] = 0xFF;
     for (uint32_t k = 0; k < s_.outputs; ++k) {
       if (s_.output_semantic[k] == TgsiSemantic::Position) {
-        if (position) return fail("two position outputs");
+        if (position) [[unlikely]] return fail("two position outputs");
         position = true;
         list[count++] = {kExpPos0, out_reg(k, 0)};
       }
     }
-    if (!position) return fail("no position output");
+    if (!position) [[unlikely]] return fail("no position output");
     for (uint32_t k = 0; k < s_.outputs; ++k) {
       if (s_.output_semantic[k] == TgsiSemantic::Position || s_.output_semantic[k] == TgsiSemantic::PointSize) continue;
-      if (param >= 32) return fail("too many parameter exports");
+      if (param >= 32) [[unlikely]] return fail("too many parameter exports");
       info_->output_param[k] = param;
       list[count++] = {kExpParam0 + param, out_reg(k, 0)};
       ++param;
@@ -548,7 +548,7 @@ bool Compiler::body() {
   for (uint64_t n = 0; n < s_.instructions.count() && !error_; ++n) {
     scratch_used_ = 0;
     if (!instruction(s_.instructions[n])) return false;
-    if (!c_.ok()) return fail("out of memory");
+    if (!c_.ok()) [[unlikely]] return fail("out of memory");
   }
   return error_ == nullptr;
 }
@@ -735,7 +735,7 @@ bool Compiler::tex(const TgsiInst& i) {
     op = Mimg::image_sample_b;
   }
   const bool cube = target == TgsiShader::kTargetCube || target == TgsiShader::kTargetCubeArray;
-  if (target == TgsiShader::kTargetCubeArray && (bias || lod)) return fail("a cube array takes TEX only (its layer is the fourth component, there is no room for a bias or lod)");
+  if (target == TgsiShader::kTargetCubeArray && (bias || lod)) [[unlikely]] return fail("a cube array takes TEX only (its layer is the fourth component, there is no room for a bias or lod)");
   if (cube) {
     // (the direction is copied to registers first: the cube instructions take no constants or literals; the registers base + 4 .. 7 are the result's, free until the sample)
     const uint32_t sc = at, tc = at + 1, face = at + 2;
@@ -817,7 +817,7 @@ bool Compiler::kill(const TgsiInst& i) {
 // IF / ELSE / ENDIF with the execution mask: the then lanes are those where the condition (the x component, not zero) holds; the else lanes the rest of those that were active
 bool Compiler::control(const TgsiInst& i) {
   if (i.op == TgsiOp::If || i.op == TgsiOp::Uif) {
-    if (depth_ >= kMaxDepth) return fail("IF nested too deeply");
+    if (depth_ >= kMaxDepth) [[unlikely]] return fail("IF nested too deeply");
     Branch& b = stack_[depth_];
     b.save = cf_pairs_[depth_][0];
     b.then = cf_pairs_[depth_][1];
@@ -832,10 +832,10 @@ bool Compiler::control(const TgsiInst& i) {
     ++depth_;
     return true;
   }
-  if (depth_ == 0) return fail("ELSE or ENDIF without IF");
+  if (depth_ == 0) [[unlikely]] return fail("ELSE or ENDIF without IF");
   Branch& b = stack_[depth_ - 1];
   if (i.op == TgsiOp::Else) {
-    if (b.has_else) return fail("two ELSE");
+    if (b.has_else) [[unlikely]] return fail("two ELSE");
     b.has_else = true;
     c_.patch_branch(b.if_branch, c_.size());                                           // no then lanes: here
     c_.sop2(Sop2::s_andn2_b64, kCodeExecLo, sgpr(b.save), sgpr(b.then));               // exec = the lanes that were active and not then

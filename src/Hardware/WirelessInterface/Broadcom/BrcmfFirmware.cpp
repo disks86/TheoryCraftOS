@@ -187,8 +187,8 @@ bool copy_entry(ConstByteView image, uint64_t i, ByteBuffer& out) {
   out.clear();
   if (image.size() < brcmf_nvram::kDevpathLength + 6) return true;    // too short: nothing for this device
   BrcmfFileName pci_path, pcie_path;
-  if (!pci_path.assign("=pci/") || !pci_path.append_uint(domain_nr) || !pci_path.push_back('/') || !pci_path.append_uint(bus_nr)) return false;
-  if (!pcie_path.assign("=pcie/") || !pcie_path.append_uint(domain_nr) || !pcie_path.push_back('/') || !pcie_path.append_uint(bus_nr)) return false;
+  if (!pci_path.assign("=pci/") || !pci_path.append_uint(domain_nr) || !pci_path.push_back('/') || !pci_path.append_uint(bus_nr)) [[unlikely]] return false;
+  if (!pcie_path.assign("=pcie/") || !pcie_path.append_uint(domain_nr) || !pcie_path.push_back('/') || !pcie_path.append_uint(bus_nr)) [[unlikely]] return false;
   bool found = false;
   uint8_t id = 0;
   uint64_t i = 0;
@@ -206,7 +206,7 @@ bool copy_entry(ConstByteView image, uint64_t i, ByteBuffer& out) {
     if (static_cast<int>(image[i]) - '0' == static_cast<int>(id) && byte_at(image, i + 1) == ':') {
       i += 2;
       if (image_prefix_at(image, i, "boardrev")) *boardrev_found = true;
-      if (!copy_entry(image, i, out)) return false;
+      if (!copy_entry(image, i, out)) [[unlikely]] return false;
     }
     i = skip_entry(image, i);
   }
@@ -217,7 +217,7 @@ bool copy_entry(ConstByteView image, uint64_t i, ByteBuffer& out) {
 [[nodiscard]] bool strip_multi_v2(ConstByteView image, uint16_t domain_nr, uint16_t bus_nr, bool* boardrev_found, ByteBuffer& out) {
   out.clear();
   BrcmfFileName prefix;
-  if (!prefix.assign("pcie/") || !prefix.append_uint(domain_nr) || !prefix.push_back('/') || !prefix.append_uint(bus_nr) || !prefix.push_back('/')) return false;
+  if (!prefix.assign("pcie/") || !prefix.append_uint(domain_nr) || !prefix.push_back('/') || !prefix.append_uint(bus_nr) || !prefix.push_back('/')) [[unlikely]] return false;
   const uint64_t length = prefix.size();
   // (Linux computes nvram_len - len unsigned; an image shorter than the prefix holds no entry for the device)
   if (image.size() <= length) return true;
@@ -226,7 +226,7 @@ bool copy_entry(ConstByteView image, uint64_t i, ByteBuffer& out) {
     if (image_prefix_at(image, i, prefix)) {
       i += length;
       if (image_prefix_at(image, i, "boardrev")) *boardrev_found = true;
-      if (!copy_entry(image, i, out)) return false;
+      if (!copy_entry(image, i, out)) [[unlikely]] return false;
     }
     i = skip_entry(image, i);
   }
@@ -285,7 +285,7 @@ bool brcmf_board_file_name(StringView path, StringView board_type, BrcmfFileName
 namespace {
 bool board_type_from(StringView first, StringView second, BrcmfFileName& out) {
   out.clear();
-  if (!out.assign(first) || (!second.empty() && (!out.push_back('-') || !out.append(second)))) {
+  if (!out.assign(first) || (!second.empty() && (!out.push_back('-') || !out.append(second)))) [[unlikely]] {
     out.clear();
     return false;
   }
@@ -328,7 +328,7 @@ void brcmf_chip_name(uint32_t chip, uint32_t revision, BrcmfChipName& out) {
 BrcmfNvramResult brcmf_nvram_strip(ConstByteView text, const BrcmfNvramOptions& options, ByteBuffer& out) {
   out.clear();
   NvramParser parser(text, options.has_platform_mac, out);
-  if (!parser.run()) {
+  if (!parser.run()) [[unlikely]] {
     out.clear();
     return BrcmfNvramResult::NoMemory;
   }
@@ -339,7 +339,7 @@ BrcmfNvramResult brcmf_nvram_strip(ConstByteView text, const BrcmfNvramOptions& 
     const bool ok = parser.multi_dev_v1 ? strip_multi_v1(out.view(), options.domain_nr, options.bus_nr, &boardrev_found, stripped)
                                         : strip_multi_v2(out.view(), options.domain_nr, options.bus_nr, &boardrev_found, stripped);
     out.clear();
-    if (!ok || !out.append(stripped.view())) {
+    if (!ok || !out.append(stripped.view())) [[unlikely]] {
       out.clear();
       return BrcmfNvramResult::NoMemory;
     }
@@ -347,7 +347,7 @@ BrcmfNvramResult brcmf_nvram_strip(ConstByteView text, const BrcmfNvramOptions& 
   if (out.size() == 0) return BrcmfNvramResult::Empty;
 
   // brcmf_fw_add_defaults
-  if (!boardrev_found && (!out.append(StringView(brcmf_nvram::kDefaultBoardrev).bytes()) || !out.put8(0))) {
+  if (!boardrev_found && (!out.append(StringView(brcmf_nvram::kDefaultBoardrev).bytes()) || !out.put8(0))) [[unlikely]] {
     out.clear();
     return BrcmfNvramResult::NoMemory;
   }
@@ -356,20 +356,20 @@ BrcmfNvramResult brcmf_nvram_strip(ConstByteView text, const BrcmfNvramOptions& 
     BrcmfFileName entry;
     bool ok = entry.assign("macaddr=");
     for (int i = 0; i < 6 && ok; ++i) ok = (i == 0 || entry.push_back(':')) && append_hex_byte(entry, options.platform_mac[i]);
-    if (!ok || !out.append(entry.view().bytes()) || !out.put8(0)) {
+    if (!ok || !out.append(entry.view().bytes()) || !out.put8(0)) [[unlikely]] {
       out.clear();
       return BrcmfNvramResult::NoMemory;
     }
   }
   // pad to roundup(len + 1, 4), then the length token
   const uint64_t padded = (out.size() + 1 + 3) & ~uint64_t{3};
-  if (!out.put_zeros(padded - out.size())) {
+  if (!out.put_zeros(padded - out.size())) [[unlikely]] {
     out.clear();
     return BrcmfNvramResult::NoMemory;
   }
   const uint32_t words = static_cast<uint32_t>(padded / 4);
   const uint32_t token = (~words << 16) | (words & 0xffff);
-  if (!out.put32(token)) {
+  if (!out.put32(token)) [[unlikely]] {
     out.clear();
     return BrcmfNvramResult::NoMemory;
   }

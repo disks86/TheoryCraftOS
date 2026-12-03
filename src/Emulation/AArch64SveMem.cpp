@@ -50,20 +50,20 @@ AArch64Cpu::Step AArch64Cpu::sve_memory(GuestMemory& m, uint32_t insn) {
     if ((t == 0x216 || t == 0x396) && (kind == 0 || kind == 2)) {      // 1000 0101 10 (LDR) and 1110 0101 10 (STR)
       const bool store = t == 0x396;
       const int64_t imm = sext((bits_of(insn, 21, 16) << 3) | bits_of(insn, 12, 10), 9);
-      if (kind == 0 && (insn & 0x10)) return undefined();
+      if (kind == 0 && (insn & 0x10)) [[unlikely]] return undefined();
       const uint64_t base = reg_sp(rn, true);
       if (kind == 2) {
         const uint64_t address = base + static_cast<uint64_t>(imm * static_cast<int64_t>(kVectorBytes));
         if (store) return store_vec(m, address, kVectorBytes, s_.v[rt]) ? Step::Ok : Step::Fault;
         Vec v;
-        if (!load_vec(m, address, kVectorBytes, &v)) return Step::Fault;
+        if (!load_vec(m, address, kVectorBytes, &v)) [[unlikely]] return Step::Fault;
         s_.v[rt] = v;
         return Step::Ok;
       }
       const uint64_t address = base + static_cast<uint64_t>(imm * static_cast<int64_t>(kVectorBytes / 8));
       if (store) return this->store(m, address, 2, s_.p[rt & 15]) ? Step::Ok : Step::Fault;
       uint64_t v;
-      if (!this->load(m, address, 2, &v)) return Step::Fault;
+      if (!this->load(m, address, 2, &v)) [[unlikely]] return Step::Fault;
       s_.p[rt & 15] = static_cast<uint16_t>(v);
       return Step::Ok;
     }
@@ -77,7 +77,7 @@ AArch64Cpu::Step AArch64Cpu::sve_memory(GuestMemory& m, uint32_t insn) {
       if (!active(gp, i, esz)) continue;
       uint64_t v;
       if (!load(m, address_of(i), 1u << msz, &v)) {
-        if (ff == 0 || (ff == 1 && first)) return Step::Fault;
+        if (ff == 0 || (ff == 1 && first)) [[unlikely]] return Step::Fault;
         s_.ffr = static_cast<uint16_t>(s_.ffr & ~(0xFFFFu << (i << esz)));
         break;
       }
@@ -89,7 +89,7 @@ AArch64Cpu::Step AArch64Cpu::sve_memory(GuestMemory& m, uint32_t insn) {
   auto store_elements = [&](uint16_t gp, uint32_t esz, uint32_t msz, const Vec& data, auto&& address_of) -> Step {
     for (uint32_t i = 0; i < element_count(esz); ++i) {
       if (!active(gp, i, esz)) continue;
-      if (!store(m, address_of(i), 1u << msz, get(data, esz, i) & ones(8u << msz))) return Step::Fault;
+      if (!store(m, address_of(i), 1u << msz, get(data, esz, i) & ones(8u << msz))) [[unlikely]] return Step::Fault;
     }
     return Step::Ok;
   };
@@ -110,7 +110,7 @@ AArch64Cpu::Step AArch64Cpu::sve_memory(GuestMemory& m, uint32_t insn) {
           address = base + static_cast<uint64_t>(imm4 * static_cast<int64_t>(elements) * (1 << t.msz));
           ff = ((insn >> 20) & 1) ? 2 : 0;
         } else {
-          if (kind == 2 && rm == 31) return undefined();
+          if (kind == 2 && rm == 31) [[unlikely]] return undefined();
           address = base + (reg(rm, true) << t.msz);
           ff = kind == 3 ? 1 : 0;
         }
@@ -122,34 +122,34 @@ AArch64Cpu::Step AArch64Cpu::sve_memory(GuestMemory& m, uint32_t insn) {
       }
       case 4: case 7: case 6: {      // LD2Q / LD3Q / LD4Q, then LDNT1, LD2, LD3, LD4
         if ((kind == 7 && ((insn >> 20) & 1) && opc == 0) || (kind == 4 && opc == 1)) {
-          if (msz_field == 0) return undefined();
+          if (msz_field == 0) [[unlikely]] return undefined();
           const uint32_t nreg = msz_field + 1;
           uint64_t address;
           if (kind == 7) address = base + static_cast<uint64_t>(imm4 * static_cast<int64_t>(nreg) * 16);
           else {
-            if (rm == 31) return undefined();
+            if (rm == 31) [[unlikely]] return undefined();
             address = base + (reg(rm, true) << 4);
           }
           Vec r[4];
           if (active(gp, 0, 4))
             for (uint32_t k = 0; k < nreg; ++k)
-              if (!load_vec(m, address + 16 * k, 16, &r[k])) return Step::Fault;
+              if (!load_vec(m, address + 16 * k, 16, &r[k])) [[unlikely]] return Step::Fault;
           for (uint32_t k = 0; k < nreg; ++k) s_.v[(rt + k) & 31] = r[k];
           return Step::Ok;
         }
-        if (kind == 4) return undefined();
+        if (kind == 4) [[unlikely]] return undefined();
         const uint32_t nreg = opc + 1, esz = msz_field;
-        if (kind == 7 && ((insn >> 20) & 1)) return undefined();
+        if (kind == 7 && ((insn >> 20) & 1)) [[unlikely]] return undefined();
         const uint32_t elements = element_count(esz);
         const uint64_t address = kind == 7 ? base + static_cast<uint64_t>(imm4 * static_cast<int64_t>(elements) * nreg * (1 << esz)) : base + (reg(rm, true) << esz);
-        if (kind == 6 && rm == 31) return undefined();
+        if (kind == 6 && rm == 31) [[unlikely]] return undefined();
         Vec r[4];
         const uint16_t g = gp;
         for (uint32_t i = 0; i < elements; ++i) {
           if (!active(g, i, esz)) continue;
           for (uint32_t k = 0; k < nreg; ++k) {
             uint64_t v;
-            if (!load(m, address + ((static_cast<uint64_t>(i) * nreg + k) << esz), 1u << esz, &v)) return Step::Fault;
+            if (!load(m, address + ((static_cast<uint64_t>(i) * nreg + k) << esz), 1u << esz, &v)) [[unlikely]] return Step::Fault;
             put(&r[k], esz, i, v);
           }
         }
@@ -157,16 +157,16 @@ AArch64Cpu::Step AArch64Cpu::sve_memory(GuestMemory& m, uint32_t insn) {
         return Step::Ok;
       }
       case 0: case 1: {      // LD1RQ, LD1RO
-        if (opc > 1) return undefined();
+        if (opc > 1) [[unlikely]] return undefined();
         const uint32_t esz = msz_field;
         const bool octword = opc == 1;
-        if (octword) return undefined();      // (LD1RO needs a vector length of at least 256 bits)
+        if (octword) [[unlikely]] return undefined();      // (LD1RO needs a vector length of at least 256 bits)
         uint64_t address;
         if (kind == 1) {
-          if ((insn >> 20) & 1) return undefined();
+          if ((insn >> 20) & 1) [[unlikely]] return undefined();
           address = base + static_cast<uint64_t>(imm4 * (octword ? 32 : 16));
         } else {
-          if (rm == 31) return undefined();
+          if (rm == 31) [[unlikely]] return undefined();
           address = base + (reg(rm, true) << esz);
         }
         Vec r;
@@ -186,14 +186,14 @@ AArch64Cpu::Step AArch64Cpu::sve_memory(GuestMemory& m, uint32_t insn) {
     switch (kind) {
       case 2: {      // ST1 (scalar plus scalar)
         const uint32_t esz = opc, msz = msz_field;
-        if (msz > esz || rm == 31) return undefined();
+        if (msz > esz || rm == 31) [[unlikely]] return undefined();
         const uint64_t address = base + (reg(rm, true) << msz);
         return store_elements(gp, esz, msz, data, [&](uint32_t i) { return address + (static_cast<uint64_t>(i) << msz); });
       }
       case 7: {      // ST1 (scalar plus immediate), STNT1 / ST2 / ST3 / ST4 (immediate)
         if (!((insn >> 20) & 1)) {
           const uint32_t esz = opc, msz = msz_field;
-          if (msz > esz) return undefined();
+          if (msz > esz) [[unlikely]] return undefined();
           const uint64_t address = base + static_cast<uint64_t>(imm4 * static_cast<int64_t>(element_count(esz)) * (1 << msz));
           return store_elements(gp, esz, msz, data, [&](uint32_t i) { return address + (static_cast<uint64_t>(i) << msz); });
         }
@@ -204,13 +204,13 @@ AArch64Cpu::Step AArch64Cpu::sve_memory(GuestMemory& m, uint32_t insn) {
         uint64_t address;
         if (kind == 7) address = base + static_cast<uint64_t>(imm4 * static_cast<int64_t>(elements) * nreg * (1 << esz));
         else {
-          if (rm == 31) return undefined();
+          if (rm == 31) [[unlikely]] return undefined();
           address = base + (reg(rm, true) << esz);
         }
         for (uint32_t i = 0; i < elements; ++i) {
           if (!active(gp, i, esz)) continue;
           for (uint32_t k = 0; k < nreg; ++k)
-            if (!store(m, address + ((static_cast<uint64_t>(i) * nreg + k) << esz), 1u << esz, get(s_.v[(rt + k) & 31], esz, i))) return Step::Fault;
+            if (!store(m, address + ((static_cast<uint64_t>(i) * nreg + k) << esz), 1u << esz, get(s_.v[(rt + k) & 31], esz, i))) [[unlikely]] return Step::Fault;
         }
         return Step::Ok;
       }
@@ -218,7 +218,7 @@ AArch64Cpu::Step AArch64Cpu::sve_memory(GuestMemory& m, uint32_t insn) {
         const uint32_t msz = msz_field;
         const bool wide32 = (insn >> 22) & 1, scaled = (insn >> 21) & 1, sxtw = kind == 6;
         const uint32_t esz = wide32 ? 2 : 3;
-        if (msz > esz || (scaled && msz == 0)) return undefined();
+        if (msz > esz || (scaled && msz == 0)) [[unlikely]] return undefined();
         const Vec offsets = s_.v[rm];
         return store_elements(gp, esz, msz, data, [&](uint32_t i) {
           const uint64_t o = get(offsets, esz, i) & 0xFFFFFFFFu;
@@ -230,12 +230,12 @@ AArch64Cpu::Step AArch64Cpu::sve_memory(GuestMemory& m, uint32_t insn) {
         const uint32_t msz = msz_field;
         if (!((insn >> 22) & 1)) {      // scalar plus 64-bit vector (bit 21: scaled)
           const bool scaled = (insn >> 21) & 1;
-          if (scaled && msz == 0) return undefined();
+          if (scaled && msz == 0) [[unlikely]] return undefined();
           const Vec offsets = s_.v[rm];
           return store_elements(gp, 3, msz, data, [&](uint32_t i) { return base + (scaled ? get(offsets, 3, i) << msz : get(offsets, 3, i)); });
         }
         const uint32_t esz = ((insn >> 21) & 1) ? 2 : 3;
-        if (msz > esz) return undefined();
+        if (msz > esz) [[unlikely]] return undefined();
         const Vec bases = s_.v[rn];
         const uint64_t imm = static_cast<uint64_t>(rm) << msz;
         return store_elements(gp, esz, msz, data, [&](uint32_t i) { return get(bases, esz, i) + imm; });
@@ -245,32 +245,32 @@ AArch64Cpu::Step AArch64Cpu::sve_memory(GuestMemory& m, uint32_t insn) {
         if (opc == 1 && msz == 0) {      // ST1Q {Zt.Q}, Pg, [Zn.D{, Xm}]
           if (active(gp, 0, 3)) {
             const uint64_t address = s_.v[rn].lo + reg(rm, true);
-            if (!store_vec(m, address, kVectorBytes, data)) return Step::Fault;
+            if (!store_vec(m, address, kVectorBytes, data)) [[unlikely]] return Step::Fault;
           }
           return Step::Ok;
         }
-        if (opc != 0 && opc != 2) return undefined();
+        if (opc != 0 && opc != 2) [[unlikely]] return undefined();
         const uint32_t esz = opc == 2 ? 2 : 3;
-        if (msz > esz) return undefined();
+        if (msz > esz) [[unlikely]] return undefined();
         const Vec bases = s_.v[rn];
         const uint64_t offset = reg(rm, true);
         return store_elements(gp, esz, msz, data, [&](uint32_t i) { return get(bases, esz, i) + offset; });
       }
       case 0: {      // ST2Q, ST3Q, ST4Q: one quadword per structure at this vector length
-        if ((insn >> 24) & 1) return undefined();
+        if ((insn >> 24) & 1) [[unlikely]] return undefined();
         const uint32_t nreg = bits_of(insn, 23, 22) + 1;
-        if (nreg < 2) return undefined();
+        if (nreg < 2) [[unlikely]] return undefined();
         uint64_t address;
         if (!((insn >> 21) & 1)) {
-          if ((insn >> 20) & 1) return undefined();
+          if ((insn >> 20) & 1) [[unlikely]] return undefined();
           address = base + static_cast<uint64_t>(imm4 * static_cast<int64_t>(nreg) * 16);
         } else {
-          if (rm == 31) return undefined();
+          if (rm == 31) [[unlikely]] return undefined();
           address = base + (reg(rm, true) << 4);
         }
         if (active(gp, 0, 4)) {
           for (uint32_t k = 0; k < nreg; ++k)
-            if (!store_vec(m, address + 16 * k, 16, s_.v[(rt + k) & 31])) return Step::Fault;
+            if (!store_vec(m, address + 16 * k, 16, s_.v[(rt + k) & 31])) [[unlikely]] return Step::Fault;
         }
         return Step::Ok;
       }
@@ -300,7 +300,7 @@ AArch64Cpu::Step AArch64Cpu::sve_memory(GuestMemory& m, uint32_t insn) {
   if (!b15) {      // scalar plus vector offsets with 32-bit extension (UXTW / SXTW)
     const bool sxtw = (insn >> 22) & 1, scaled = (insn >> 21) & 1, unsigned_load = b14, ff = b13;
     const uint32_t msz = msz_field;
-    if (msz > esz || (scaled && msz == 0) || (!unsigned_load && msz == esz)) return undefined();
+    if (msz > esz || (scaled && msz == 0) || (!unsigned_load && msz == esz)) [[unlikely]] return undefined();
     const Vec offsets = s_.v[rm];
     Vec r;
     const Step s = load_elements(gp, esz, msz, !unsigned_load, ff ? 1 : 0, [&](uint32_t i) {
@@ -323,7 +323,7 @@ AArch64Cpu::Step AArch64Cpu::sve_memory(GuestMemory& m, uint32_t insn) {
       for (uint32_t i = 0; i < element_count(t.esz); ++i) {
         if (!active(gp, i, t.esz)) continue;
         if (!fetched) {
-          if (!load(m, address, 1u << t.msz, &v)) return Step::Fault;
+          if (!load(m, address, 1u << t.msz, &v)) [[unlikely]] return Step::Fault;
           fetched = true;
         }
         put(&r, t.esz, i, extend(v, t.msz, t.esz, t.is_signed));
@@ -333,9 +333,9 @@ AArch64Cpu::Step AArch64Cpu::sve_memory(GuestMemory& m, uint32_t insn) {
     }
     // 64-bit space, bit 22 set: scalar plus 64-bit vector offsets
     const bool scaled = (insn >> 21) & 1, unsigned_load = b14, ff = b13;
-    if (!((insn >> 22) & 1)) return undefined();
+    if (!((insn >> 22) & 1)) [[unlikely]] return undefined();
     const uint32_t msz = msz_field;
-    if (msz > 3 || (scaled && msz == 0) || (!unsigned_load && msz == 3)) return undefined();
+    if (msz > 3 || (scaled && msz == 0) || (!unsigned_load && msz == 3)) [[unlikely]] return undefined();
     const Vec offsets = s_.v[rm];
     Vec r;
     const Step s = load_elements(gp, 3, msz, !unsigned_load, ff ? 1 : 0, [&](uint32_t i) { return base + (scaled ? get(offsets, 3, i) << msz : get(offsets, 3, i)); }, &r);
@@ -343,11 +343,11 @@ AArch64Cpu::Step AArch64Cpu::sve_memory(GuestMemory& m, uint32_t insn) {
     s_.v[rt] = r;
     return Step::Ok;
   }
-  if (d64 && opc >= 2) return undefined();
+  if (d64 && opc >= 2) [[unlikely]] return undefined();
   if (opc == 1) {      // vector base plus immediate
     const uint32_t msz = msz_field;
     const bool unsigned_load = b14, ff = b13;
-    if (msz > esz || (!unsigned_load && msz == esz)) return undefined();
+    if (msz > esz || (!unsigned_load && msz == esz)) [[unlikely]] return undefined();
     const Vec bases = s_.v[rn];
     const uint64_t imm = static_cast<uint64_t>(rm) << msz;
     Vec r;
@@ -359,15 +359,15 @@ AArch64Cpu::Step AArch64Cpu::sve_memory(GuestMemory& m, uint32_t insn) {
   // opc == 0: LD1Q or LDNT1 (vector plus scalar)
   if (d64 && msz_field == 0 && b13 && !b14) {      // LD1Q {Zt.Q}, Pg/Z, [Zn.D{, Xm}]
     Vec r;
-    if (active(gp, 0, 3) && !load_vec(m, s_.v[rn].lo + reg(rm, true), kVectorBytes, &r)) return Step::Fault;
+    if (active(gp, 0, 3) && !load_vec(m, s_.v[rn].lo + reg(rm, true), kVectorBytes, &r)) [[unlikely]] return Step::Fault;
     s_.v[rt] = r;
     return Step::Ok;
   }
   {
     const uint32_t msz = msz_field;
     const bool unsigned_load = d64 ? b14 : b13;
-    if (d64 ? b13 : b14) return undefined();
-    if (msz > esz || (!unsigned_load && msz == esz)) return undefined();
+    if (d64 ? b13 : b14) [[unlikely]] return undefined();
+    if (msz > esz || (!unsigned_load && msz == esz)) [[unlikely]] return undefined();
     const Vec bases = s_.v[rn];
     const uint64_t offset = reg(rm, true);
     Vec r;

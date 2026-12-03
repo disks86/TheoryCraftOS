@@ -31,11 +31,11 @@ ReadResult read_image(filesystem::IFileSystem& fs, StringView path, ByteBuffer* 
   UniquePointer<filesystem::IFile> file;
   const filesystem::Status opened = fs.open_file(path, filesystem::OpenMode::Read, &file);
   if (opened == filesystem::Status::NotFound) return ReadResult::Missing;
-  if (opened != filesystem::Status::Ok || !file) return ReadResult::Bad;
+  if (opened != filesystem::Status::Ok || !file) [[unlikely]] return ReadResult::Bad;
   const uint64_t size = file->size();
-  if (size == 0 || size > kRegistryStoreMaxBytes || !out->put_zeros(size)) return ReadResult::Bad;
+  if (size == 0 || size > kRegistryStoreMaxBytes || !out->put_zeros(size)) [[unlikely]] return ReadResult::Bad;
   uint64_t got = 0;
-  if (file->read(0, out->writable_view(), &got) != filesystem::Status::Ok || got != size || !RegistryTree::valid_image(out->view())) {
+  if (file->read(0, out->writable_view(), &got) != filesystem::Status::Ok || got != size || !RegistryTree::valid_image(out->view())) [[unlikely]] {
     out->clear();
     return ReadResult::Bad;
   }

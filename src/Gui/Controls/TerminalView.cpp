@@ -90,8 +90,8 @@ void TerminalView::clear() {
 bool TerminalView::text(String* out) const {
   out->clear();
   for (uint64_t i = 0; i < lines_.count(); ++i) {
-    if (i && !out->push_back('\n')) return false;
-    if (!out->append(lines_[i].view())) return false;
+    if (i && !out->push_back('\n')) [[unlikely]] return false;
+    if (!out->append(lines_[i].view())) [[unlikely]] return false;
   }
   return true;
 }

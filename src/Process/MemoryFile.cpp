@@ -26,10 +26,10 @@ using filesystem::Status;
 MemoryBlock* MemoryBlock::make(allocators::IAllocator& allocator, uint64_t capacity) {
   if (capacity == 0 || capacity % kPage != 0) return nullptr;
   uint8_t* storage = static_cast<uint8_t*>(allocator.allocate_aligned(capacity, kPage));
-  if (!storage) return nullptr;
+  if (!storage) [[unlikely]] return nullptr;
   ByteView(storage, capacity).fill(0);
   void* memory = allocator.allocate(sizeof(MemoryBlock));
-  if (!memory) {
+  if (!memory) [[unlikely]] {
     allocator.deallocate(storage);
     return nullptr;
   }
@@ -60,7 +60,7 @@ Status MemoryFile::read(uint64_t offset, ByteView buffer, uint64_t* transferred)
   *transferred = 0;
   if (offset >= size_ || buffer.size() == 0) return Status::Ok;
   const uint64_t n = buffer.size() < size_ - offset ? buffer.size() : size_ - offset;
-  if (!buffer.first(n).copy_from(block_->bytes().subview(offset, n))) return Status::IoError;
+  if (!buffer.first(n).copy_from(block_->bytes().subview(offset, n))) [[unlikely]] return Status::IoError;
   *transferred = n;
   return Status::Ok;
 }
@@ -69,26 +69,26 @@ Status MemoryFile::write(uint64_t offset, ConstByteView data, uint64_t* transfer
   kernel::ScopedMutex hold(lock_);
   *transferred = 0;
   if (data.size() == 0) return Status::Ok;
-  if (seals_ & (kSealWrite | kSealFutureWrite)) return Status::AccessDenied;
-  if (offset > kMaxSize || data.size() > kMaxSize - offset) return Status::NoSpace;
+  if (seals_ & (kSealWrite | kSealFutureWrite)) [[unlikely]] return Status::AccessDenied;
+  if (offset > kMaxSize || data.size() > kMaxSize - offset) [[unlikely]] return Status::NoSpace;
   const uint64_t end = offset + data.size();
   if (end > size_) {
-    if (seals_ & kSealGrow) return Status::AccessDenied;
+    if (seals_ & kSealGrow) [[unlikely]] return Status::AccessDenied;
     const Status grown = grow_locked(end);
-    if (grown != Status::Ok) return grown;
+    if (grown != Status::Ok) [[unlikely]] return grown;
   }
-  if (!block_->bytes().subview(offset, data.size()).copy_from(data)) return Status::IoError;
+  if (!block_->bytes().subview(offset, data.size()).copy_from(data)) [[unlikely]] return Status::IoError;
   *transferred = data.size();
   return Status::Ok;
 }
 
 // Makes the file new_size (> size_) bytes: in the block when it has room, else in a bigger one the contents move to.
 Status MemoryFile::grow_locked(uint64_t new_size) {
-  if (new_size > kMaxSize) return Status::NoSpace;
+  if (new_size > kMaxSize) [[unlikely]] return Status::NoSpace;
   if (!block_ || new_size > block_->capacity()) {
     uint64_t capacity = (new_size + MemoryBlock::kPage - 1) & ~(MemoryBlock::kPage - 1);
     MemoryBlock* bigger = MemoryBlock::make(allocator_, capacity);
-    if (!bigger) return Status::OutOfMemory;
+    if (!bigger) [[unlikely]] return Status::OutOfMemory;
     if (block_) {
       bigger->bytes().first(size_).copy_from(block_->bytes().first(size_));
       block_->release();
@@ -103,10 +103,10 @@ Status MemoryFile::resize(uint64_t new_size) {
   kernel::ScopedMutex hold(lock_);
   if (new_size == size_) return Status::Ok;
   if (new_size > size_) {
-    if (seals_ & kSealGrow) return Status::AccessDenied;
+    if (seals_ & kSealGrow) [[unlikely]] return Status::AccessDenied;
     return grow_locked(new_size);
   }
-  if (seals_ & kSealShrink) return Status::AccessDenied;
+  if (seals_ & kSealShrink) [[unlikely]] return Status::AccessDenied;
   block_->bytes().subview(new_size, size_ - new_size).fill(0);      // (what is cut off reads as zeros if the file grows again, as on Linux)
   size_ = new_size;
   return Status::Ok;
@@ -114,10 +114,10 @@ Status MemoryFile::resize(uint64_t new_size) {
 
 Status MemoryFile::allocate(uint64_t offset, uint64_t length) {
   kernel::ScopedMutex hold(lock_);
-  if (length == 0) return Status::InvalidArgument;
-  if (offset > kMaxSize || length > kMaxSize - offset) return Status::NoSpace;
+  if (length == 0) [[unlikely]] return Status::InvalidArgument;
+  if (offset > kMaxSize || length > kMaxSize - offset) [[unlikely]] return Status::NoSpace;
   if (offset + length <= size_) return Status::Ok;
-  if (seals_ & kSealGrow) return Status::AccessDenied;
+  if (seals_ & kSealGrow) [[unlikely]] return Status::AccessDenied;
   return grow_locked(offset + length);
 }
 

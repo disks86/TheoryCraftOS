@@ -40,7 +40,7 @@ bool put32(ByteBuffer& b, uint32_t v) {
 bool write_name(ByteBuffer& out, const char* name) {
   uint32_t i = 0;
   const uint32_t total = length_of(name);
-  if (total >= kMaxName) return false;
+  if (total >= kMaxName) [[unlikely]] return false;
   while (i < total) {
     uint32_t j = i;
     while (j < total && name[j] != '.') ++j;
@@ -79,10 +79,10 @@ bool read_name(ConstByteView m, uint64_t offset, char* out, uint64_t* next) {
     }
     if (len > 63 || pos + 1 + len > size) return false;
     if (n != 0) {
-      if (n + 1 >= kMaxName) return false;
+      if (n + 1 >= kMaxName) [[unlikely]] return false;
       out[n++] = '.';
     }
-    if (n + len >= kMaxName) return false;
+    if (n + len >= kMaxName) [[unlikely]] return false;
     for (uint32_t i = 0; i < len; ++i) out[n++] = static_cast<char>(p[pos + 1 + i]);
     pos += 1 + len;
   }
@@ -202,14 +202,14 @@ bool decode_message(ConstByteView data, Message* out) {
         r.address = Ipv4Address::make(p[rdata], p[rdata + 1], p[rdata + 2], p[rdata + 3]);
         break;
       case kTypePtr:
-        if (!read_name(data, rdata, r.target, &unused)) return false;
+        if (!read_name(data, rdata, r.target, &unused)) [[unlikely]] return false;
         break;
       case kTypeSrv:
         if (rdlength < 7) return false;
         r.priority = static_cast<uint16_t>(p[rdata] << 8 | p[rdata + 1]);
         r.weight = static_cast<uint16_t>(p[rdata + 2] << 8 | p[rdata + 3]);
         r.port = static_cast<uint16_t>(p[rdata + 4] << 8 | p[rdata + 5]);
-        if (!read_name(data, rdata + 6, r.target, &unused)) return false;
+        if (!read_name(data, rdata + 6, r.target, &unused)) [[unlikely]] return false;
         break;
       case kTypeTxt: {
         // validate the string lengths, keep what fits

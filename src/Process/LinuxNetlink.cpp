@@ -130,16 +130,16 @@ bool set_groups(LinuxIpcManager& ipc, Socket& socket, uint32_t groups) {
 
 // A struct sockaddr_nl a program handed in. 0, or -errno; *family is what it says it is.
 int64_t read_name(Process& p, uint64_t address, uint64_t length, uint16_t* family, uint32_t* port, uint32_t* groups) {
-  if (length < 2) return -kEinval;
+  if (length < 2) [[unlikely]] return -kEinval;
   uint8_t raw[kNameSize] = {};
   const uint64_t take = length < kNameSize ? length : kNameSize;
-  if (!p.read_user(address, ByteView(raw).first(take))) return -kEfault;
+  if (!p.read_user(address, ByteView(raw).first(take))) [[unlikely]] return -kEfault;
   ByteReader in{ConstByteView(raw)};
   *family = in.le16();
   in.skip(2);
   *port = in.le32();
   *groups = in.le32();
-  if (*family == kAfNetlink && length < kNameSize) return -kEinval;
+  if (*family == kAfNetlink && length < kNameSize) [[unlikely]] return -kEinval;
   return 0;
 }
 
@@ -152,19 +152,19 @@ int64_t write_name(Process& p, uint64_t address, uint64_t room, uint64_t length_
   w.le32(port);
   w.le32(groups);
   const uint64_t n = room < kNameSize ? room : kNameSize;
-  if (address != 0 && n != 0 && !p.write_user(address, ConstByteView(raw).first(n))) return -kEfault;
-  if (length_at != 0 && !p.write_user_u32(length_at, uint32_t(kNameSize))) return -kEfault;
+  if (address != 0 && n != 0 && !p.write_user(address, ConstByteView(raw).first(n))) [[unlikely]] return -kEfault;
+  if (length_at != 0 && !p.write_user_u32(length_at, uint32_t(kNameSize))) [[unlikely]] return -kEfault;
   return 0;
 }
 
 // Sends one datagram from the socket: to the kernel (answered at once), or to the socket of the same protocol that has the port. The count, or -errno.
 int64_t send_datagram(Process& p, uint64_t link, ConstByteView data, bool has_to, uint32_t to_port) {
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return -kEbadf;
+  if (!ipc) [[unlikely]] return -kEbadf;
   if (data.size() > kLargestMessage) return -kEmsgsize;
   Locked locked(ipc->sync());
   Socket* socket = socket_of(*ipc, link);
-  if (!socket) return -kEbadf;
+  if (!socket) [[unlikely]] return -kEbadf;
   bind_itself(*ipc, *socket, p.id());
   const uint32_t port = has_to ? to_port : socket->peer_port;
   if (port != 0) {
@@ -199,7 +199,7 @@ struct Received {
 // Takes (or with MSG_PEEK looks at) the first datagram of the socket's queue: up to `room` bytes of it into `out`. The count copied, or -errno.
 int64_t receive_datagram(Process& p, uint64_t link, bool non_blocking, uint64_t room, uint64_t flags, ByteBuffer* out, Received* got) {
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return -kEbadf;
+  if (!ipc) [[unlikely]] return -kEbadf;
   int64_t result = 0;
   uint64_t timeout = ~uint64_t{0};
   {
@@ -266,7 +266,7 @@ bool build_control(const Received& got, uint64_t capacity, ByteBuffer* out, bool
 
 bool read_u32(Process& p, uint64_t at, uint32_t* out) {
   uint8_t raw[4];
-  if (!p.read_user(at, ByteView(raw))) return false;
+  if (!p.read_user(at, ByteView(raw))) [[unlikely]] return false;
   ByteReader in{ConstByteView(raw)};
   *out = in.le32();
   return true;
@@ -466,11 +466,11 @@ bool interface_ioctl(Process& p, uint64_t request, uint64_t argument, uint64_t* 
 uint64_t netlink_socket(Process& p, uint64_t type, uint64_t protocol) {
   constexpr uint64_t kNonBlock = 0x800, kCloseOnExec = 0x80000;
   const uint64_t base = type & 0xF, extra = type & ~uint64_t{0xF};
-  if (extra & ~(kNonBlock | kCloseOnExec)) return error(kEinval);
-  if (base != 2 && base != 3) return error(kEsocktnosupport);      // SOCK_DGRAM and SOCK_RAW: the same thing here
-  if (protocol != netlink::kProtocolRoute && protocol != netlink::kProtocolUevent && protocol != netlink::kProtocolGeneric) return error(kEprotonosupport);
+  if (extra & ~(kNonBlock | kCloseOnExec)) [[unlikely]] return error(kEinval);
+  if (base != 2 && base != 3) [[unlikely]] return error(kEsocktnosupport);      // SOCK_DGRAM and SOCK_RAW: the same thing here
+  if (protocol != netlink::kProtocolRoute && protocol != netlink::kProtocolUevent && protocol != netlink::kProtocolGeneric) [[unlikely]] return error(kEprotonosupport);
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEnomem);
+  if (!ipc) [[unlikely]] return error(kEnomem);
   UnixSocketManager::set_link_release_hook(UnixType::Netlink, socket_gone);
   uint64_t link = 0;
   {
@@ -478,9 +478,9 @@ uint64_t netlink_socket(Process& p, uint64_t type, uint64_t protocol) {
     Socket* socket = nullptr;
     for (Socket& candidate : ipc->netlink_sockets)
       if (!candidate.used) { socket = &candidate; break; }
-    if (!socket) return error(kEmfile);
+    if (!socket) [[unlikely]] return error(kEmfile);
     UniquePointer<ByteBuffer> pending = UniquePointer<ByteBuffer>::make(ipc->allocator(), ipc->allocator());
-    if (!pending) return error(kEnomem);
+    if (!pending) [[unlikely]] return error(kEnomem);
     const uint16_t sequence = socket->sequence;
     *socket = Socket();
     socket->sequence = sequence;
@@ -506,19 +506,19 @@ bool netlink_descriptor(Process& p, uint64_t fd, uint64_t* link, bool* non_block
 uint64_t netlink_bind(Process& p, uint64_t link, uint64_t address, uint64_t length) {
   uint16_t family = 0;
   uint32_t port = 0, groups = 0;
-  if (const int64_t r = read_name(p, address, length, &family, &port, &groups); r < 0) return error(-r);
-  if (family != kAfNetlink) return error(kEinval);
+  if (const int64_t r = read_name(p, address, length, &family, &port, &groups); r < 0) [[unlikely]] return error(-r);
+  if (family != kAfNetlink) [[unlikely]] return error(kEinval);
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEbadf);
+  if (!ipc) [[unlikely]] return error(kEbadf);
   Locked locked(ipc->sync());
   Socket* socket = socket_of(*ipc, link);
-  if (!socket) return error(kEbadf);
+  if (!socket) [[unlikely]] return error(kEbadf);
   if (socket->bound) {
-    if (port != 0 && port != socket->port) return error(kEinval);      // (an address is for good)
+    if (port != 0 && port != socket->port) [[unlikely]] return error(kEinval);      // (an address is for good)
   } else if (port == 0) {
     bind_itself(*ipc, *socket, p.id());
   } else {
-    if (with_port(*ipc, socket->protocol, port)) return error(kEaddrinuse);
+    if (with_port(*ipc, socket->protocol, port)) [[unlikely]] return error(kEaddrinuse);
     socket->port = port;
     socket->bound = true;
   }
@@ -529,12 +529,12 @@ uint64_t netlink_connect(Process& p, uint64_t link, uint64_t address, uint64_t l
   uint16_t family = 0;
   uint32_t port = 0, groups = 0;
   if (const int64_t r = read_name(p, address, length, &family, &port, &groups); r < 0) return error(-r);
-  if (family != kAfNetlink && family != 0) return error(kEinval);
+  if (family != kAfNetlink && family != 0) [[unlikely]] return error(kEinval);
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEbadf);
+  if (!ipc) [[unlikely]] return error(kEbadf);
   Locked locked(ipc->sync());
   Socket* socket = socket_of(*ipc, link);
-  if (!socket) return error(kEbadf);
+  if (!socket) [[unlikely]] return error(kEbadf);
   if (family == 0) {      // AF_UNSPEC: back to the kernel
     socket->peer_port = 0;
     socket->peer_groups = 0;
@@ -548,19 +548,19 @@ uint64_t netlink_connect(Process& p, uint64_t link, uint64_t address, uint64_t l
 
 uint64_t netlink_sendto(Process& p, uint64_t link, uint64_t buffer, uint64_t length, uint64_t flags, uint64_t address, uint64_t address_length) {
   (void)flags;
-  if (length > kLargestMessage) return error(kEmsgsize);
+  if (length > kLargestMessage) [[unlikely]] return error(kEmsgsize);
   allocators::IAllocator* allocator = call_memory();
-  if (!allocator) return error(kEnomem);
+  if (!allocator) [[unlikely]] return error(kEnomem);
   uint16_t family = 0;
   uint32_t port = 0, groups = 0;
   const bool has_to = address != 0;
   if (has_to) {
     if (const int64_t r = read_name(p, address, address_length, &family, &port, &groups); r < 0) return error(-r);
-    if (family != kAfNetlink) return error(kEinval);
+    if (family != kAfNetlink) [[unlikely]] return error(kEinval);
   }
   ByteBuffer data(*allocator);
-  if (!data.put_zeros(length)) return error(kEnomem);
-  if (length != 0 && !p.read_user(buffer, data.writable_view())) return error(kEfault);
+  if (!data.put_zeros(length)) [[unlikely]] return error(kEnomem);
+  if (length != 0 && !p.read_user(buffer, data.writable_view())) [[unlikely]] return error(kEfault);
   const int64_t sent = send_datagram(p, link, data.view(), has_to, port);
   return sent < 0 ? error(-sent) : uint64_t(sent);
 }
@@ -570,7 +570,7 @@ uint64_t netlink_sendto(Process& p, uint64_t link, uint64_t buffer, uint64_t len
 uint64_t netlink_sendmsg(Process& p, uint64_t link, uint64_t message, uint64_t flags) {
   (void)flags;
   uint8_t raw[56];
-  if (!p.read_user(message, ByteView(raw))) return error(kEfault);
+  if (!p.read_user(message, ByteView(raw))) [[unlikely]] return error(kEfault);
   ByteReader in{ConstByteView(raw)};
   const uint64_t name = in.le64();
   const uint32_t name_length = in.le32();
@@ -581,10 +581,10 @@ uint64_t netlink_sendmsg(Process& p, uint64_t link, uint64_t message, uint64_t f
   const bool has_to = name != 0;
   if (has_to) {
     if (const int64_t r = read_name(p, name, name_length, &family, &port, &groups); r < 0) return error(-r);
-    if (family != kAfNetlink) return error(kEinval);
+    if (family != kAfNetlink) [[unlikely]] return error(kEinval);
   }
   allocators::IAllocator* allocator = call_memory();
-  if (!allocator) return error(kEnomem);
+  if (!allocator) [[unlikely]] return error(kEnomem);
   ByteBuffer data(*allocator);
   if (const int64_t r = gather_vectors(p, vectors, count, kLargestMessage, &data); r < 0) return error(-r);
   const int64_t sent = send_datagram(p, link, data.view(), has_to, port);      // (control messages: credentials a program may state; not looked at)
@@ -593,15 +593,15 @@ uint64_t netlink_sendmsg(Process& p, uint64_t link, uint64_t message, uint64_t f
 
 uint64_t netlink_recvfrom(Process& p, uint64_t link, bool non_blocking, uint64_t buffer, uint64_t length, uint64_t flags, uint64_t address, uint64_t length_at) {
   allocators::IAllocator* allocator = call_memory();
-  if (!allocator) return error(kEnomem);
+  if (!allocator) [[unlikely]] return error(kEnomem);
   if (length > kLargestMessage * 4) length = kLargestMessage * 4;
   uint32_t room = 0;
-  if (address != 0 && length_at != 0 && !read_u32(p, length_at, &room)) return error(kEfault);
+  if (address != 0 && length_at != 0 && !read_u32(p, length_at, &room)) [[unlikely]] return error(kEfault);
   ByteBuffer data(*allocator);
   Received got;
   const int64_t copied = receive_datagram(p, link, non_blocking, length, flags, &data, &got);
   if (copied < 0) return error(-copied);
-  if (copied != 0 && !p.write_user(buffer, data.view())) return error(kEfault);
+  if (copied != 0 && !p.write_user(buffer, data.view())) [[unlikely]] return error(kEfault);
   if (address != 0 && length_at != 0)
     if (const int64_t w = write_name(p, address, room, length_at, got.sender, got.group != 0 ? uint32_t{1} << ((got.group - 1) & 31) : 0); w < 0) return error(-w);
   return (flags & kMsgTrunc) ? got.whole : uint64_t(copied);      // (MSG_TRUNC asks for the datagram's real size)
@@ -609,7 +609,7 @@ uint64_t netlink_recvfrom(Process& p, uint64_t link, bool non_blocking, uint64_t
 
 uint64_t netlink_recvmsg(Process& p, uint64_t link, bool non_blocking, uint64_t message, uint64_t flags) {
   uint8_t raw[56];
-  if (!p.read_user(message, ByteView(raw))) return error(kEfault);
+  if (!p.read_user(message, ByteView(raw))) [[unlikely]] return error(kEfault);
   ByteReader in{ConstByteView(raw)};
   const uint64_t name = in.le64();
   const uint32_t name_room = in.le32();
@@ -618,51 +618,51 @@ uint64_t netlink_recvmsg(Process& p, uint64_t link, bool non_blocking, uint64_t 
   const int64_t room = vectors_room(p, vectors, count, kLargestMessage * 4);
   if (room < 0) return error(-room);
   allocators::IAllocator* allocator = call_memory();
-  if (!allocator) return error(kEnomem);
+  if (!allocator) [[unlikely]] return error(kEnomem);
   ByteBuffer data(*allocator), ancillary(*allocator);
   Received got;
   const int64_t copied = receive_datagram(p, link, non_blocking, uint64_t(room), flags, &data, &got);
   if (copied < 0) return error(-copied);
-  if (!scatter_vectors(p, vectors, count, data.view())) return error(kEfault);
+  if (!scatter_vectors(p, vectors, count, data.view())) [[unlikely]] return error(kEfault);
   if (name != 0)
     if (const int64_t w = write_name(p, name, name_room, message + 8, got.sender, got.group != 0 ? uint32_t{1} << ((got.group - 1) & 31) : 0); w < 0) return error(-w);
   uint32_t out_flags = got.whole > uint64_t(copied) ? uint32_t(kMsgTrunc) : 0;
   bool cut = false;
-  if (!build_control(got, control != 0 ? control_capacity : 0, &ancillary, &cut)) return error(kEnomem);
+  if (!build_control(got, control != 0 ? control_capacity : 0, &ancillary, &cut)) [[unlikely]] return error(kEnomem);
   if (cut) out_flags |= uint32_t(kMsgCtrunc);
-  if (ancillary.size() != 0 && !p.write_user(control, ancillary.view())) return error(kEfault);
-  if (!p.write_user_u64(message + 40, ancillary.size()) || !p.write_user_u32(message + 48, out_flags)) return error(kEfault);
+  if (ancillary.size() != 0 && !p.write_user(control, ancillary.view())) [[unlikely]] return error(kEfault);
+  if (!p.write_user_u64(message + 40, ancillary.size()) || !p.write_user_u32(message + 48, out_flags)) [[unlikely]] return error(kEfault);
   return (flags & kMsgTrunc) ? got.whole : uint64_t(copied);
 }
 
 uint64_t netlink_vector_io(Process& p, uint64_t link, bool non_blocking, uint64_t vectors, uint64_t count, bool write) {
   allocators::IAllocator* allocator = call_memory();
-  if (!allocator) return error(kEnomem);
+  if (!allocator) [[unlikely]] return error(kEnomem);
   ByteBuffer data(*allocator);
   if (write) {
-    if (const int64_t r = gather_vectors(p, vectors, count, kLargestMessage, &data); r < 0) return error(-r);
+    if (const int64_t r = gather_vectors(p, vectors, count, kLargestMessage, &data); r < 0) [[unlikely]] return error(-r);
     const int64_t sent = send_datagram(p, link, data.view(), false, 0);
     return sent < 0 ? error(-sent) : uint64_t(sent);
   }
   const int64_t room = vectors_room(p, vectors, count, kLargestMessage * 4);
-  if (room < 0) return error(-room);
+  if (room < 0) [[unlikely]] return error(-room);
   Received got;
   const int64_t copied = receive_datagram(p, link, non_blocking, uint64_t(room), 0, &data, &got);
-  if (copied < 0) return error(-copied);
+  if (copied < 0) [[unlikely]] return error(-copied);
   return scatter_vectors(p, vectors, count, data.view()) ? uint64_t(copied) : error(kEfault);
 }
 
 uint64_t netlink_getsockname(Process& p, uint64_t link, uint64_t address, uint64_t length_at, bool peer) {
   uint32_t room = 0;
-  if (!read_u32(p, length_at, &room)) return error(kEfault);
-  if (int32_t(room) < 0) return error(kEinval);
+  if (!read_u32(p, length_at, &room)) [[unlikely]] return error(kEfault);
+  if (int32_t(room) < 0) [[unlikely]] return error(kEinval);
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEbadf);
+  if (!ipc) [[unlikely]] return error(kEbadf);
   uint32_t port = 0, groups = 0;
   {
     Locked locked(ipc->sync());
     const Socket* socket = socket_of(*ipc, link);
-    if (!socket) return error(kEbadf);
+    if (!socket) [[unlikely]] return error(kEbadf);
     port = peer ? socket->peer_port : socket->port;
     groups = peer ? socket->peer_groups : socket->groups;
   }
@@ -679,28 +679,28 @@ constexpr uint64_t kAddMembership = 1, kDropMembership = 2, kPktInfo = 3, kBroad
 }  // namespace
 
 uint64_t netlink_setsockopt(Process& p, uint64_t link, uint64_t level, uint64_t name, uint64_t value, uint64_t length) {
-  if (int32_t(length) < 0) return error(kEinval);
+  if (int32_t(length) < 0) [[unlikely]] return error(kEinval);
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEbadf);
+  if (!ipc) [[unlikely]] return error(kEbadf);
   uint8_t raw[16] = {};
   const uint64_t take = length < sizeof(raw) ? length : sizeof(raw);
   const bool filter = level == kSolSocket && (name == kSoAttachFilter || name == kSoDetachFilter);
-  if (!filter && take != 0 && !p.read_user(value, ByteView(raw).first(take))) return error(kEfault);
+  if (!filter && take != 0 && !p.read_user(value, ByteView(raw).first(take))) [[unlikely]] return error(kEfault);
   ByteReader in{ConstByteView(raw)};
   const uint32_t number = in.le32();
   Locked locked(ipc->sync());
   Socket* socket = socket_of(*ipc, link);
-  if (!socket) return error(kEbadf);
+  if (!socket) [[unlikely]] return error(kEbadf);
   if (level == kSolSocket) {
     switch (name) {
-      case kSoSndBuf: case kSoSndBufForce: if (length < 4) return error(kEinval); socket->send_buffer = number > 0x3FFFFFFF ? 0x7FFFFFFE : (number < 2304 ? 4608 : number * 2); return 0;
-      case kSoRcvBuf: case kSoRcvBufForce: if (length < 4) return error(kEinval); socket->receive_buffer = number > 0x3FFFFFFF ? 0x7FFFFFFE : (number < 1152 ? 2304 : number * 2); return 0;
-      case kSoPassCred: if (length < 4) return error(kEinval); socket->pass_credentials = number != 0; return 0;
+      case kSoSndBuf: case kSoSndBufForce: if (length < 4) [[unlikely]] return error(kEinval); socket->send_buffer = number > 0x3FFFFFFF ? 0x7FFFFFFE : (number < 2304 ? 4608 : number * 2); return 0;
+      case kSoRcvBuf: case kSoRcvBufForce: if (length < 4) [[unlikely]] return error(kEinval); socket->receive_buffer = number > 0x3FFFFFFF ? 0x7FFFFFFE : (number < 1152 ? 2304 : number * 2); return 0;
+      case kSoPassCred: if (length < 4) [[unlikely]] return error(kEinval); socket->pass_credentials = number != 0; return 0;
       case kSoRcvTimeo: case kSoSndTimeo: case kSoRcvTimeoNew: case kSoSndTimeoNew: {      // struct timeval: seconds and microseconds (zero: for ever)
-        if (length < 16) return error(kEinval);
+        if (length < 16) [[unlikely]] return error(kEinval);
         ByteReader time{ConstByteView(raw)};
         const uint64_t seconds = time.le64(), micro = time.le64();
-        if (micro >= 1000000) return error(33 /* EDOM */);
+        if (micro >= 1000000) [[unlikely]] return error(33 /* EDOM */);
         const uint64_t ns = int64_t(seconds) < 0 ? 0 : (seconds > 9000000000ull ? ~uint64_t{0} : seconds * 1000000000ull + micro * 1000);
         (name == kSoRcvTimeo || name == kSoRcvTimeoNew ? socket->receive_timeout_ns : socket->send_timeout_ns) = ns == 0 ? ~uint64_t{0} : ns;
         return 0;
@@ -711,11 +711,11 @@ uint64_t netlink_setsockopt(Process& p, uint64_t link, uint64_t level, uint64_t 
       default: return error(kEnoprotoopt);
     }
   }
-  if (level != kSolNetlink) return error(kEnoprotoopt);
-  if (length < 4) return error(kEinval);
+  if (level != kSolNetlink) [[unlikely]] return error(kEnoprotoopt);
+  if (length < 4) [[unlikely]] return error(kEinval);
   switch (name) {
     case kAddMembership: case kDropMembership: {      // a group by its number (1..32 are the bits of nl_groups; a higher one there is nothing behind)
-      if (number == 0) return error(kEinval);
+      if (number == 0) [[unlikely]] return error(kEinval);
       if (number > 32) return name == kAddMembership ? error(kEinval) : 0;
       const uint32_t bit = uint32_t{1} << (number - 1);
       bind_itself(*ipc, *socket, p.id());
@@ -734,16 +734,16 @@ uint64_t netlink_setsockopt(Process& p, uint64_t link, uint64_t level, uint64_t 
 
 uint64_t netlink_getsockopt(Process& p, uint64_t link, uint64_t level, uint64_t name, uint64_t value, uint64_t length_at) {
   uint32_t room = 0;
-  if (!read_u32(p, length_at, &room)) return error(kEfault);
-  if (int32_t(room) < 0) return error(kEinval);
+  if (!read_u32(p, length_at, &room)) [[unlikely]] return error(kEfault);
+  if (int32_t(room) < 0) [[unlikely]] return error(kEinval);
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEbadf);
+  if (!ipc) [[unlikely]] return error(kEbadf);
   uint8_t raw[16] = {};
   ByteWriter w{ByteView(raw)};
   {
     Locked locked(ipc->sync());
     const Socket* socket = socket_of(*ipc, link);
-    if (!socket) return error(kEbadf);
+    if (!socket) [[unlikely]] return error(kEbadf);
     auto time = [&](uint64_t ns) {
       w.le64(ns == ~uint64_t{0} ? 0 : ns / 1000000000ull);
       w.le64(ns == ~uint64_t{0} ? 0 : ns % 1000000000ull / 1000);
@@ -773,24 +773,24 @@ uint64_t netlink_getsockopt(Process& p, uint64_t link, uint64_t level, uint64_t 
         case kGetStrictChk: w.le32(socket->strict_check ? 1 : 0); break;
         default: return error(kEnoprotoopt);
       }
-      if (room < 4) return error(kEinval);
+      if (room < 4) [[unlikely]] return error(kEinval);
     } else {
       return error(kEnoprotoopt);
     }
   }
   const uint64_t n = room < w.position() ? room : w.position();
-  if (n != 0 && !p.write_user(value, ConstByteView(raw).first(n))) return error(kEfault);
+  if (n != 0 && !p.write_user(value, ConstByteView(raw).first(n))) [[unlikely]] return error(kEfault);
   return p.write_user_u32(length_at, uint32_t(n)) ? 0 : error(kEfault);
 }
 
 uint64_t netlink_pending(Process& p, uint64_t link, uint64_t argument) {
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEbadf);
+  if (!ipc) [[unlikely]] return error(kEbadf);
   uint32_t size = 0;
   {
     Locked locked(ipc->sync());
     Socket* socket = socket_of(*ipc, link);
-    if (!socket) return error(kEbadf);
+    if (!socket) [[unlikely]] return error(kEbadf);
     collect_locked(*socket);
     if (socket->pending->size() >= netlink::kQueuedHead) {
       ByteReader in{socket->pending->view()};

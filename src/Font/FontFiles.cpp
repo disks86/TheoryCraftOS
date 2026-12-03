@@ -33,7 +33,7 @@ bool make_folders(allocators::IAllocator& allocator, filesystem::IFileSystem& fs
   String prefix(allocator);
   for (uint64_t i = 1; i <= path.size(); ++i) {
     if (i < path.size() && path[i] != '/') continue;
-    if (!prefix.assign(path.first(i))) return false;
+    if (!prefix.assign(path.first(i))) [[unlikely]] return false;
     filesystem::DirectoryEntry entry;
     if (fs.stat(prefix.view(), &entry) == filesystem::Status::Ok) {
       if (entry.type != filesystem::NodeType::Directory) return false;
@@ -49,7 +49,7 @@ bool make_folders(allocators::IAllocator& allocator, filesystem::IFileSystem& fs
 bool file_name(const BundledFontInfo& face, String* out) {
   out->clear();
   for (char c : StringView(face.family))
-    if (!out->push_back(c == ' ' ? '-' : c)) return false;
+    if (!out->push_back(c == ' ' ? '-' : c)) [[unlikely]] return false;
   const char* style = face.weight >= 700 ? (face.italic ? "-BoldItalic" : "-Bold") : (face.italic ? "-Italic" : "-Regular");
   return out->append(StringView(style)) && out->append(StringView(".ttf"));
 }

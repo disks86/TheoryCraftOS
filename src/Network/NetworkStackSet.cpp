@@ -30,7 +30,7 @@ void set_system_network_stacks(NetworkStackSet* stacks) { g_system_stacks = stac
 
 bool NetworkStackSet::add(hardware::INetworkInterface& nic) {
   UniquePointer<NetworkStack> stack = UniquePointer<NetworkStack>::make(allocator_, nic, clock_, allocator_);
-  if (!stack || !stack->initialize()) return false;
+  if (!stack || !stack->initialize()) [[unlikely]] return false;
   if (nic.wireless() || nic.link_comes_and_goes()) stack->set_dhcp_follows_link(true);       // the link of a Wi-Fi adapter is the connection: addresses come and go with it
   if (nic.direct_link()) stack->set_link_local_fallback(true);
   // A worker per receive queue, chained so that the interface's interrupt wakes them all.
@@ -39,12 +39,12 @@ bool NetworkStackSet::add(hardware::INetworkInterface& nic) {
   Worker* previous = nullptr;
   for (uint32_t q = 0; q < queues; ++q) {
     UniquePointer<Worker> worker = UniquePointer<Worker>::make(allocator_);
-    if (!worker) return false;
+    if (!worker) [[unlikely]] return false;
     worker->set = this;
     worker->stack = stack.get();
     worker->queue = q;
     Worker* raw = worker.get();
-    if (!workers_.push_back(util::move(worker))) return false;
+    if (!workers_.push_back(util::move(worker))) [[unlikely]] return false;
     if (previous) previous->next = raw;
     previous = raw;
   }
@@ -54,7 +54,7 @@ bool NetworkStackSet::add(hardware::INetworkInterface& nic) {
   hooks.progress = &NetworkStackSet::on_progress;
   hooks.context = control;
   stack->set_service_hooks(hooks);
-  if (!stacks_.push_back(util::move(stack))) return false;
+  if (!stacks_.push_back(util::move(stack))) [[unlikely]] return false;
   nic.enable_interrupts(&NetworkStackSet::on_interrupt, control);  // (an interface that cannot stays polled)
   return true;
 }
@@ -175,7 +175,7 @@ bool NetworkStackSet::resolve(StringView name, uint32_t timeout_ms, Ipv4Address*
     if (!stack.configuration().configured() || stack.configuration().dns.is_unspecified()) continue;
     SharedPointer<IDnsQuery> query = stack.dns().query(name);
     if (!query) return false;  // not a valid name (the same for every interface) or out of memory
-    if (!queries.push_back(query) || !owners.push_back(i)) return false;
+    if (!queries.push_back(query) || !owners.push_back(i)) [[unlikely]] return false;
   }
 
   const uint64_t deadline = clock_.now_ms() + timeout_ms;

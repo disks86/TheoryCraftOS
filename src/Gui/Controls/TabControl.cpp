@@ -26,7 +26,7 @@ int32_t TabControl::add_page(StringView title, Control* page) {
   UiGuard lock(this);
   if (!page) return -1;
   String name(allocator());
-  if (!name.assign(title) || !titles_.push_back(util::move(name))) return -1;
+  if (!name.assign(title) || !titles_.push_back(util::move(name))) [[unlikely]] return -1;
   if (!pages_.push_back(page) || !add(page)) {
     titles_.remove_at(titles_.count() - 1);
     if (pages_.count() > titles_.count()) pages_.remove_at(pages_.count() - 1);

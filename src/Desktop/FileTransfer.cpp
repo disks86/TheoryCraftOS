@@ -51,13 +51,13 @@ Status FileTransfer::measure_at(StringView path, uint32_t depth) {
     bytes_total_ += entry.size;
     return Status::Ok;
   }
-  if (depth > kMaxDepth) return Status::InvalidPath;
+  if (depth > kMaxDepth) [[unlikely]] return Status::InvalidPath;
   List<DirectoryEntry> children(allocator_);
   status = read_sorted_directory(fs_, path, &children);
   if (status != Status::Ok) return status;
   for (const DirectoryEntry& child : children) {
     String full(allocator_);
-    if (!join(&full, path, child.name.view())) return Status::OutOfMemory;
+    if (!join(&full, path, child.name.view())) [[unlikely]] return Status::OutOfMemory;
     status = measure_at(full.view(), depth + 1);
     if (status != Status::Ok) return status;
   }
@@ -75,7 +75,7 @@ Status FileTransfer::copy_at(StringView from, StringView to, uint32_t depth) {
   Status status = fs_.stat(from, &entry);
   if (status != Status::Ok) return status;
   if (entry.type == NodeType::Directory) {
-    if (depth > kMaxDepth) return Status::InvalidPath;
+    if (depth > kMaxDepth) [[unlikely]] return Status::InvalidPath;
     status = fs_.create_directory(to);
     if (status != Status::Ok) return status;
     List<DirectoryEntry> children(allocator_);
@@ -83,7 +83,7 @@ Status FileTransfer::copy_at(StringView from, StringView to, uint32_t depth) {
     if (status != Status::Ok) return status;
     for (const DirectoryEntry& child : children) {
       String a(allocator_), b(allocator_);
-      if (!join(&a, from, child.name.view()) || !join(&b, to, child.name.view())) return Status::OutOfMemory;
+      if (!join(&a, from, child.name.view()) || !join(&b, to, child.name.view())) [[unlikely]] return Status::OutOfMemory;
       status = copy_at(a.view(), b.view(), depth + 1);
       if (status != Status::Ok) return status;
     }
@@ -96,7 +96,7 @@ Status FileTransfer::copy_at(StringView from, StringView to, uint32_t depth) {
   status = fs_.open_file(to, OpenMode::CreateTruncate, &out);
   if (status != Status::Ok) return status;
   void* memory = allocator_.allocate(kChunk);
-  if (!memory) return Status::OutOfMemory;
+  if (!memory) [[unlikely]] return Status::OutOfMemory;
   uint8_t* buffer = static_cast<uint8_t*>(memory);
   uint64_t offset = 0;
   for (;;) {
@@ -125,13 +125,13 @@ Status FileTransfer::remove_tree(allocators::IAllocator& allocator, filesystem::
   Status status = fs.stat(path, &entry);
   if (status != Status::Ok) return status;
   if (entry.type == NodeType::Directory) {
-    if (depth > kMaxDepth) return Status::InvalidPath;
+    if (depth > kMaxDepth) [[unlikely]] return Status::InvalidPath;
     List<DirectoryEntry> children(allocator);
     status = read_sorted_directory(fs, path, &children);
     if (status != Status::Ok) return status;
     for (const DirectoryEntry& child : children) {
       String full(allocator);
-      if (!join(&full, path, child.name.view())) return Status::OutOfMemory;
+      if (!join(&full, path, child.name.view())) [[unlikely]] return Status::OutOfMemory;
       status = remove_tree(allocator, fs, full.view(), depth + 1);
       if (status != Status::Ok) return status;
     }

@@ -86,7 +86,7 @@ State* state() {
 
 Brush* stock_brush(uint32_t style, ColorRef color, int index) {
   Brush* b = make_object<Brush>(kObjBrush, 0, true);
-  if (!b) return nullptr;
+  if (!b) [[unlikely]] return nullptr;
   b->style = style;
   b->color = color;
   if (index == 18) b->dc_brush = true;
@@ -95,7 +95,7 @@ Brush* stock_brush(uint32_t style, ColorRef color, int index) {
 
 Pen* stock_pen(uint32_t style, ColorRef color, int index) {
   Pen* p = make_object<Pen>(kObjPen, 0, true);
-  if (!p) return nullptr;
+  if (!p) [[unlikely]] return nullptr;
   p->style = style;
   p->color = color;
   p->width = 1;
@@ -111,7 +111,7 @@ void copy_face(Font& f, const char* name) {
 
 Font* stock_font(const char* face, int32_t height, uint8_t pitch_family, uint32_t weight, uint8_t charset) {
   Font* f = make_object<Font>(kObjFont, 0, true);
-  if (!f) return nullptr;
+  if (!f) [[unlikely]] return nullptr;
   copy_face(*f, face);
   f->lf_height = height;
   f->height = uint32_t(iabs(height));
@@ -197,9 +197,9 @@ Object* register_object(UniquePointer<Object>&& obj, uint8_t type, uint64_t pid,
     index = st->free_list[st->free_list.count() - 1];
     st->free_list.remove_at(st->free_list.count() - 1);
   } else {
-    if (st->slots.count() >= kMaxHandles) return nullptr;
+    if (st->slots.count() >= kMaxHandles) [[unlikely]] return nullptr;
     index = uint32_t(st->slots.count());
-    if (!st->slots.push_back(Slot{})) return nullptr;
+    if (!st->slots.push_back(Slot{})) [[unlikely]] return nullptr;
   }
   Slot& slot = st->slots[index];
   const uint32_t gen = stock ? 1 : uint32_t(slot.gen) + 1;
@@ -309,7 +309,7 @@ bool allocate_dib_memory(Process& process, Bitmap& b, uint64_t bytes) {
   if (!st || bytes == 0) return false;
   uint64_t address = 0;
   if (st->dib_memory && st->dib_memory->allocate) {
-    if (!st->dib_memory->allocate(process, bytes, &address)) return false;
+    if (!st->dib_memory->allocate(process, bytes, &address)) [[unlikely]] return false;
   } else if (AddressSpace* space = process.address_space()) {
     uint64_t rounded = 0;
     if (!AddressSpace::round_up(bytes, &rounded) || (space->is_32bit() ? !space->find_free_windows32(rounded, false, &address) : !space->find_free(rounded, 0x20000000ull, &address)) || !space->map(address, rounded, kProtRead | kProtWrite)) return false;
@@ -469,13 +469,13 @@ WindowSurface* find_surface(uint32_t id) {
 bool make_surface_bitmap(State& st, WindowSurface& s, uint32_t width, uint32_t height) {
   if (width == 0 || height == 0 || width > 16384 || height > 16384) return false;
   UniquePointer<Bitmap> b = UniquePointer<Bitmap>::make(st.allocator, st.allocator);
-  if (!b) return false;
+  if (!b) [[unlikely]] return false;
   b->width = int32_t(width);
   b->height = int32_t(height);
   b->bpp = 32;
   b->stride = width * 4;
   b->window_surface = s.window;
-  if (!b->data.put_zeros(uint64_t{b->stride} * height)) return false;
+  if (!b->data.put_zeros(uint64_t{b->stride} * height)) [[unlikely]] return false;
   Surface v = surface_of(*b);
   for (int32_t y = 0; y < b->height; ++y) for (int32_t x = 0; x < b->width; ++x) v.put(x, y, kDesktopColor);
   s.bitmap = util::move(b);
@@ -701,7 +701,7 @@ uint32_t create_region(uint64_t pid, ArrayView<const Rect> rects) {
 bool region_rects(uint32_t region, List<Rect>* out) {
   Region* r = find_region(region);
   if (!r) return false;
-  for (const Rect& e : r->rects) if (!out->push_back(e)) return false;
+  for (const Rect& e : r->rects) if (!out->push_back(e)) [[unlikely]] return false;
   return true;
 }
 
@@ -735,7 +735,7 @@ bool bitmap_pixels(uint32_t bitmap, List<uint32_t>* out) {
     for (int32_t x = 0; x < b->width; ++x) {
       const ColorRef c = s.get(x, y);
       const uint32_t a = has_alpha ? (s.get_raw32(x, y) >> 24) : 0xFF;
-      if (!out->push_back(a << 24 | cr_r(c) << 16 | cr_g(c) << 8 | cr_b(c))) return false;
+      if (!out->push_back(a << 24 | cr_r(c) << 16 | cr_g(c) << 8 | cr_b(c))) [[unlikely]] return false;
     }
   }
   return true;

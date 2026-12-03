@@ -204,7 +204,7 @@ class SoftwareImage final : public IImage {
     if (color_.empty() || desc_.samples != 1 || !has(level, layer)) return false;
     const Surface s = surface(level, layer);
     const uint64_t count = uint64_t{s.width} * s.height;
-    if (out.size() < count) return false;
+    if (out.size() < count) [[unlikely]] return false;
     for (uint64_t i = 0; i < count; ++i) out[i] = s.decode(s.pixels[i]);
     return true;
   }
@@ -219,7 +219,7 @@ class SoftwareImage final : public IImage {
     if (hdr_.empty() || !has(level, layer)) return false;
     const Surface s = surface(level, layer);
     const uint64_t count = uint64_t{s.width} * s.height;
-    if (out.size() < count) return false;
+    if (out.size() < count) [[unlikely]] return false;
     for (uint64_t i = 0; i < count; ++i) out[i] = s.floats[i];
     return true;
   }
@@ -249,7 +249,7 @@ class SoftwareImage final : public IImage {
     if (color_.empty() || desc_.samples != 1 || !area.width || !area.height || pitch < area.width) return false;
     const Extent2D e = desc_.extent;
     if (uint64_t{static_cast<uint32_t>(area.x < 0 ? -1 : area.x)} + area.width > e.width || area.x < 0 || area.y < 0 || uint64_t{static_cast<uint32_t>(area.y)} + area.height > e.height) return false;
-    if (pixels.size() < uint64_t{area.height - 1} * pitch + area.width) return false;
+    if (pixels.size() < uint64_t{area.height - 1} * pitch + area.width) [[unlikely]] return false;
     const Surface s = surface(0);
     for (uint32_t j = 0; j < area.height; ++j)
       for (uint32_t i = 0; i < area.width; ++i) s.pixels[uint64_t{static_cast<uint32_t>(area.y) + j} * s.pitch + static_cast<uint32_t>(area.x) + i] = s.encode(pixels[uint64_t{j} * pitch + i]);
@@ -324,7 +324,7 @@ class SoftwareImage final : public IImage {
       return false;
     if (!depth_.empty()) {
       if ((planes & 2) && stencil_.empty()) return false;
-      if ((planes & 1) && !depth_layer(layer, level).copy_from(source.depth_layer(source_layer, source_level))) return false;
+      if ((planes & 1) && !depth_layer(layer, level).copy_from(source.depth_layer(source_layer, source_level))) [[unlikely]] return false;
       return !(planes & 2) || stencil_layer(layer, level).copy_from(source.stencil_layer(source_layer, source_level));
     }
     if (planes != 1) return false;
@@ -2784,7 +2784,7 @@ IShaderModule* SoftwareDevice::create_shader_module(const ShaderModuleDesc& desc
       if (axis == 0 || axis > kMaxThreadsPerGroup) return nullptr;
       threads *= axis;
     }
-    if (threads > kMaxThreadsPerGroup) return nullptr;
+    if (threads > kMaxThreadsPerGroup) [[unlikely]] return nullptr;
     return make<SoftwareShaderModule>(allocator_, desc);
   }
   if (desc.stage == ShaderStage::Vertex ? !(desc.vertex_function || desc.vertex_function_ex) : !(desc.fragment_function_ex || (!desc.fragment_function) != (!desc.textured_fragment_function))) return nullptr;   // (a fragment shader is one or the other)
@@ -2859,7 +2859,7 @@ void SoftwareDevice::destroy_command_buffer(ICommandBuffer* commands) {
 }
 
 bool SoftwareDevice::submit(ICommandBuffer* commands) {
-  if (!commands) return false;
+  if (!commands) [[unlikely]] return false;
   CommandRecorder& recorder = *static_cast<CommandRecorder*>(commands);
   DrawState s;
   const bool interrupted = clock_interrupted_;   // (what a disjoint query in these commands says, and then it is said)
@@ -2980,12 +2980,12 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
             return to_view.try_subview(dst, count, &a) && from_view.try_subview(src, count, &b) && a.copy_from(b);
           };
           if (from->format() == Format::D32Float) {
-            if (!copy(to->depth(), from->depth())) return false;
-            if (!to->stencil().empty() && !from->stencil().empty() && !copy(to->stencil(), from->stencil())) return false;
+            if (!copy(to->depth(), from->depth())) [[unlikely]] return false;
+            if (!to->stencil().empty() && !from->stencil().empty() && !copy(to->stencil(), from->stencil())) [[unlikely]] return false;
             continue;
           }
           const Surface out = to->surface(), in = from->surface();
-          if (!out.floats.empty() ? !copy(out.floats, in.floats) : !copy(out.pixels, in.pixels)) return false;
+          if (!out.floats.empty() ? !copy(out.floats, in.floats) : !copy(out.pixels, in.pixels)) [[unlikely]] return false;
         }
         break;
       }
@@ -3075,7 +3075,7 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
         compute = static_cast<const SoftwareComputePipeline*>(cmd.pipeline);
         break;
       case RecordedCommand::Type::BindStreamOutput: {
-        if (cmd.unit >= kMaxStreamOutputBuffers) return false;
+        if (cmd.unit >= kMaxStreamOutputBuffers) [[unlikely]] return false;
         remember_filled(stream_output[cmd.unit]);
         stream_output[cmd.unit] = {};
         if (cmd.buffer) {
@@ -3083,8 +3083,8 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
           const uint64_t start = cmd.offset == kStreamOutputAppend ? cmd.buffer->stream_output_filled() : cmd.offset;
           // (the writes stop at the binding's end: a primitive that does not fit before it closes the target, as one that does not fit in the buffer)
           const uint64_t end = cmd.end == kStreamOutputNoEnd || cmd.end > whole.size() ? whole.size() : cmd.end;
-          if (start > whole.size()) return false;
-          if (!whole.try_subview(start, end > start ? end - start : 0, &part)) return false;
+          if (start > whole.size()) [[unlikely]] return false;
+          if (!whole.try_subview(start, end > start ? end - start : 0, &part)) [[unlikely]] return false;
           stream_output[cmd.unit].view = part;
           stream_output[cmd.unit].buffer = cmd.buffer;
           stream_output[cmd.unit].base = start;
@@ -3095,7 +3095,7 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
       case RecordedCommand::Type::BindStorageImage: {
         SoftwareImage* image = static_cast<SoftwareImage*>(cmd.image);
         const StorageImageView& view = cmd.storage_view;
-        if (cmd.unit >= kMaxStorageImages) return false;
+        if (cmd.unit >= kMaxStorageImages) [[unlikely]] return false;
         if (image && (!(image->usage() & kImageStorage) || view.level >= image->mip_levels() || view.layer_count == 0 || view.first_layer >= image->level_layers(view.level) ||
                       view.layer_count > image->level_layers(view.level) - view.first_layer || !storage_view_compatible(image->format(), view.format)))
           return false;
@@ -3105,7 +3105,7 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
       case RecordedCommand::Type::BindStorageTexelBuffer: {
         // (a typed view of a buffer: a format the slot takes - the u# ones a format that can be stored -, and elements that lie in the buffer from an offset of whole elements)
         const TexelBufferView& view = cmd.texel_view;
-        if (cmd.unit >= kMaxImageSlots) return false;
+        if (cmd.unit >= kMaxImageSlots) [[unlikely]] return false;
         if (!cmd.buffer) {
           images.bind_texel_buffer(cmd.unit, ByteView(), TexelFormat::Undefined);
           break;
@@ -3113,14 +3113,14 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
         const uint32_t bytes = texel_bytes(view.format);
         if (!texel_format_valid(view.format) || (cmd.unit < kMaxStorageImages && !texel_format_storable(view.format)) || view.elements == 0 || view.offset % bytes) return false;
         ByteView part;
-        if (!cmd.buffer->map().try_subview(view.offset, uint64_t{view.elements} * bytes, &part)) return false;
+        if (!cmd.buffer->map().try_subview(view.offset, uint64_t{view.elements} * bytes, &part)) [[unlikely]] return false;
         images.bind_texel_buffer(cmd.unit, part, view.format, static_cast<SoftwareBuffer*>(cmd.buffer)->residency(), view.offset);
         break;
       }
       case RecordedCommand::Type::BindStorageBuffer: {
         if (cmd.unit >= kMaxStorageBuffers || !cmd.buffer) return false;   // (the bindings may change between draws)
         ByteView whole = cmd.buffer->map(), part;
-        if (!whole.try_subview(cmd.offset, cmd.count, &part)) return false;
+        if (!whole.try_subview(cmd.offset, cmd.count, &part)) [[unlikely]] return false;
         storage[cmd.unit] = part;
         images.bind_buffer_residency(cmd.unit, static_cast<SoftwareBuffer*>(cmd.buffer)->residency(), cmd.offset);
         break;
@@ -3128,9 +3128,9 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
       case RecordedCommand::Type::Dispatch: {
         if (in_pass || !compute) return false;
         const uint32_t gx = cmd.count, gy = cmd.first, gz = cmd.instance_count;
-        if (gx > kMaxDispatchGroups || gy > kMaxDispatchGroups || gz > kMaxDispatchGroups) return false;
+        if (gx > kMaxDispatchGroups || gy > kMaxDispatchGroups || gz > kMaxDispatchGroups) [[unlikely]] return false;
         const uint64_t threads_per_group = uint64_t{compute->group(0)} * compute->group(1) * compute->group(2);
-        if (uint64_t{gx} * gy * gz * threads_per_group > kMaxDispatchThreads) return false;
+        if (uint64_t{gx} * gy * gz * threads_per_group > kMaxDispatchThreads) [[unlikely]] return false;
         s.count(PipelineStatistic::CsInvocations, uint64_t{gx} * gy * gz * threads_per_group);
         ComputeContext context;
         for (uint32_t k = 0; k < kMaxStorageBuffers; ++k) context.buffers[k] = storage[k];
@@ -3161,7 +3161,7 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
         if (kind > static_cast<uint32_t>(QueryKind::PipelineStatistics) || cmd.unit >= kMaxOcclusionQueries) return false;
         for (const OpenQuery& q : open_queries.view())
           if (q.slot == cmd.unit) return false;   // (a slot is begun once)
-        if (!open_queries.push_back({cmd.unit, static_cast<QueryKind>(kind), cmd.count >> 8 & 3, counters})) return false;
+        if (!open_queries.push_back({cmd.unit, static_cast<QueryKind>(kind), cmd.count >> 8 & 3, counters})) [[unlikely]] return false;
         break;
       }
       case RecordedCommand::Type::EndQuery: {
@@ -3202,7 +3202,7 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
         s.pipeline = static_cast<const SoftwarePipeline*>(cmd.pipeline);
         break;
       case RecordedCommand::Type::BindVertexBuffer:
-        if (cmd.unit >= kMaxVertexBuffers) return false;
+        if (cmd.unit >= kMaxVertexBuffers) [[unlikely]] return false;
         vertex_buffers[cmd.unit] = cmd.buffer;
         vertex_offsets[cmd.unit] = cmd.offset;
         break;
@@ -3213,7 +3213,7 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
         break;
       case RecordedCommand::Type::PushConstants: {
         ConstByteView block;
-        if (!pool.try_subview(cmd.constants_offset, cmd.constants_size, &block)) return false;
+        if (!pool.try_subview(cmd.constants_offset, cmd.constants_size, &block)) [[unlikely]] return false;
         for (uint32_t k = 0; k < block.size(); ++k) s.constants_storage[k] = block[k];
         break;
       }
@@ -3257,7 +3257,7 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
         const uint32_t samples = cmd.count, pixels = cmd.first;
         if ((pixels != 1 && pixels != 4) || (samples != 1 && samples != 2 && samples != 4 && samples != 8 && samples != 16) || samples * pixels > kMaxSamplePositions) return false;
         ConstByteView bytes;
-        if (!pool.try_subview(cmd.constants_offset, uint64_t{samples} * pixels * 2, &bytes)) return false;
+        if (!pool.try_subview(cmd.constants_offset, uint64_t{samples} * pixels * 2, &bytes)) [[unlikely]] return false;
         for (uint32_t k = 0; k < samples * pixels; ++k) {
           const int8_t x = static_cast<int8_t>(bytes[2 * k]), y = static_cast<int8_t>(bytes[2 * k + 1]);
           if (x < -8 || x > 7 || y < -8 || y > 7) return false;
@@ -3330,7 +3330,7 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
         uint32_t slots_used = 0;
         for (uint32_t k = 0; k < pd.attribute_count; ++k) {
           const uint32_t slot = pd.attributes[k].slot;
-          if (slot >= kMaxVertexBuffers) return false;
+          if (slot >= kMaxVertexBuffers) [[unlikely]] return false;
           if (vertex_buffers[slot]) slots_used |= 1u << slot;
         }
         for (uint32_t slot = 0; slot < kMaxVertexBuffers; ++slot)

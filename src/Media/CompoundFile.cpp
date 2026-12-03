@@ -46,7 +46,7 @@ bool CompoundFile::next_in(const ByteBuffer& table, uint32_t sector, uint32_t* n
 // The first `sectors` sectors of the chain that starts at `first`.
 bool CompoundFile::build_chain(const ByteBuffer& table, uint32_t first, uint64_t sectors, List<uint32_t>* chain) const {
   chain->clear();
-  if (sectors > table.size() / 4 || !chain->reserve(sectors)) return false;      // (a chain longer than its table has a loop in it)
+  if (sectors > table.size() / 4 || !chain->reserve(sectors)) [[unlikely]] return false;      // (a chain longer than its table has a loop in it)
   uint32_t at = first;
   for (uint64_t i = 0; i < sectors; ++i) {
     uint32_t next = 0;
@@ -60,10 +60,10 @@ bool CompoundFile::build_chain(const ByteBuffer& table, uint32_t first, uint64_t
 bool CompoundFile::load_table(uint32_t first, uint64_t count, ByteBuffer* out) {
   List<uint32_t> chain(allocator_);
   const uint64_t sector_bytes = uint64_t{1} << sector_shift_;
-  if (count > kMaxTableSectors || !build_chain(fat_, first, count, &chain) || !out->put_zeros(count * sector_bytes)) return false;
+  if (count > kMaxTableSectors || !build_chain(fat_, first, count, &chain) || !out->put_zeros(count * sector_bytes)) [[unlikely]] return false;
   uint64_t at = 0;
   for (const uint32_t sector : static_cast<const List<uint32_t>&>(chain).view()) {
-    if (!read_sector(sector, 0, out->writable_view().subview(at, sector_bytes))) return false;
+    if (!read_sector(sector, 0, out->writable_view().subview(at, sector_bytes))) [[unlikely]] return false;
     at += sector_bytes;
   }
   return true;
@@ -74,7 +74,7 @@ bool CompoundFile::open() {
   fat_.clear();
   mini_fat_.clear();
   uint8_t raw[kHeaderBytes];
-  if (source_.size() < kHeaderBytes || !source_.read(0, ByteView(raw))) return false;
+  if (source_.size() < kHeaderBytes || !source_.read(0, ByteView(raw))) [[unlikely]] return false;
   ByteReader in{ConstByteView(raw)};
   for (const uint8_t byte : kSignature)
     if (in.u8() != byte) return false;
@@ -90,12 +90,12 @@ bool CompoundFile::open() {
   sector_shift_ = sector_shift;
   mini_cutoff_ = mini_cutoff;
   const uint64_t sector_bytes = uint64_t{1} << sector_shift_, per_sector = sector_bytes / 4;
-  if (source_.size() < sector_bytes) return false;
+  if (source_.size() < sector_bytes) [[unlikely]] return false;
   sector_count_ = (source_.size() - sector_bytes + sector_bytes - 1) >> sector_shift_;      // (a file may end inside its last sector)
   if (fat_sectors == 0 || fat_sectors > sector_count_ || fat_sectors > kMaxTableSectors / per_sector || mini_fat_sectors > sector_count_ || difat_sectors > sector_count_) return false;
 
   // The allocation table: its sectors are listed in the header (the first 109) and in the chain of DIFAT sectors.
-  if (!fat_.put_zeros(uint64_t{fat_sectors} * sector_bytes)) return false;
+  if (!fat_.put_zeros(uint64_t{fat_sectors} * sector_bytes)) [[unlikely]] return false;
   uint32_t loaded = 0;
   auto add_fat_sector = [&](uint32_t sector) {
     if (sector == kFreeSector || loaded == fat_sectors) return true;
@@ -106,9 +106,9 @@ bool CompoundFile::open() {
   for (uint32_t i = 0; i < 109; ++i)
     if (!add_fat_sector(in.le32())) return false;
   ByteBuffer block(allocator_);
-  if (!block.put_zeros(sector_bytes)) return false;
+  if (!block.put_zeros(sector_bytes)) [[unlikely]] return false;
   for (uint32_t i = 0; i < difat_sectors && loaded < fat_sectors && difat_sector != kEndOfChain && difat_sector != kFreeSector; ++i) {
-    if (!read_sector(difat_sector, 0, block.writable_view())) return false;
+    if (!read_sector(difat_sector, 0, block.writable_view())) [[unlikely]] return false;
     ByteReader list(block.view());
     for (uint64_t k = 0; k + 1 < per_sector; ++k)
       if (!add_fat_sector(list.le32())) return false;
@@ -162,13 +162,13 @@ bool CompoundFile::open() {
   root_.file_ = this;
   root_.mini_ = false;
   root_.size_ = root.size;
-  if (!build_chain(fat_, root.first_sector, (root.size + sector_bytes - 1) >> sector_shift_, &root_.chain_)) return false;
+  if (!build_chain(fat_, root.first_sector, (root.size + sector_bytes - 1) >> sector_shift_, &root_.chain_)) [[unlikely]] return false;
 
   // The root's children: a binary tree of siblings. Each entry is visited once, whatever the tree's links say.
   List<uint32_t> pending(allocator_);
   ByteBuffer seen(allocator_);
-  if (!seen.put_zeros(count)) return false;
-  if (root.child != kNoEntry && !pending.push_back(root.child)) return false;
+  if (!seen.put_zeros(count)) [[unlikely]] return false;
+  if (root.child != kNoEntry && !pending.push_back(root.child)) [[unlikely]] return false;
   while (pending.count() > 0) {
     const uint32_t index = pending[pending.count() - 1];
     pending.remove_at(pending.count() - 1);
@@ -177,9 +177,9 @@ bool CompoundFile::open() {
     Node node{};
     CompoundEntry entry;
     if (!node_at(index, &node, &entry)) return false;
-    if (node.type == kTypeStream && !entries_.push_back(entry)) return false;
-    if (node.left != kNoEntry && !pending.push_back(node.left)) return false;
-    if (node.right != kNoEntry && !pending.push_back(node.right)) return false;
+    if (node.type == kTypeStream && !entries_.push_back(entry)) [[unlikely]] return false;
+    if (node.left != kNoEntry && !pending.push_back(node.left)) [[unlikely]] return false;
+    if (node.right != kNoEntry && !pending.push_back(node.right)) [[unlikely]] return false;
   }
   return true;
 }
@@ -204,11 +204,11 @@ bool CompoundFile::open_stream(const CompoundEntry& entry, CompoundStream* strea
 }
 
 bool CompoundFile::read_stream(const CompoundEntry& entry, uint64_t max_size, ByteBuffer* out) {
-  if (entry.size > max_size) return false;
+  if (entry.size > max_size) [[unlikely]] return false;
   CompoundStream stream(allocator_);
   const uint64_t before = out->size();
   if (!open_stream(entry, &stream) || !out->put_zeros(entry.size)) return false;
-  if (!stream.read(0, out->writable_view().subview(before))) {
+  if (!stream.read(0, out->writable_view().subview(before))) [[unlikely]] {
     out->truncate(before);
     return false;
   }

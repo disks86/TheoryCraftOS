@@ -51,7 +51,7 @@ bool translate_placeholders(StringView sql, PlaceholderStyle style, String* out,
         }
         ++j;
       }
-      if (!copy(i, j)) return false;
+      if (!copy(i, j)) [[unlikely]] return false;
       i = j;
     } else if (c == '"') {
       uint64_t j = i + 1;
@@ -66,12 +66,12 @@ bool translate_placeholders(StringView sql, PlaceholderStyle style, String* out,
         }
         ++j;
       }
-      if (!copy(i, j)) return false;
+      if (!copy(i, j)) [[unlikely]] return false;
       i = j;
     } else if (c == '-' && i + 1 < n && sql[i + 1] == '-') {   // a comment to the end of the line
       uint64_t j = i;
       while (j < n && sql[j] != '\n') ++j;
-      if (!copy(i, j)) return false;
+      if (!copy(i, j)) [[unlikely]] return false;
       i = j;
     } else if (c == '/' && i + 1 < n && sql[i + 1] == '*') {   // a comment that may hold comments
       uint64_t j = i + 2;
@@ -87,7 +87,7 @@ bool translate_placeholders(StringView sql, PlaceholderStyle style, String* out,
           ++j;
         }
       }
-      if (!copy(i, j)) return false;
+      if (!copy(i, j)) [[unlikely]] return false;
       i = j;
     } else if (c == '$' && (i == 0 || !is_word(sql[i - 1]))) {   // $tag$ ... $tag$ (a $ and a digit is a numbered marker)
       uint64_t j = i + 1;
@@ -96,27 +96,27 @@ bool translate_placeholders(StringView sql, PlaceholderStyle style, String* out,
         const StringView tag = sql.substr(i, j + 1 - i);   // including both dollars
         uint64_t end = sql.find(tag, j + 1);
         end = end == StringView::npos ? n : end + tag.size();
-        if (!copy(i, end)) return false;
+        if (!copy(i, end)) [[unlikely]] return false;
         i = end;
       } else {
-        if (!out->push_back(c)) return false;
+        if (!out->push_back(c)) [[unlikely]] return false;
         ++i;
       }
     } else if (c == '?') {
       if (i + 1 < n && sql[i + 1] == '?') {   // ?? is one question mark
-        if (!out->push_back('?')) return false;
+        if (!out->push_back('?')) [[unlikely]] return false;
         i += 2;
         continue;
       }
       ++*count;
       if (style == PlaceholderStyle::Numbered) {
-        if (!out->push_back('$') || !out->append_uint(*count)) return false;
-      } else if (!out->push_back('?')) {
+        if (!out->push_back('$') || !out->append_uint(*count)) [[unlikely]] return false;
+      } else if (!out->push_back('?')) [[unlikely]] {
         return false;
       }
       ++i;
     } else {
-      if (!out->push_back(c)) return false;
+      if (!out->push_back(c)) [[unlikely]] return false;
       ++i;
     }
   }

@@ -52,7 +52,7 @@ bool blit_surface(Dc& dst, const Rect& drect, const Surface& src, const Rect& sr
   Surface s2 = src;
   ByteBuffer copy(*alloc());
   if (src.valid() && src.bytes.data() == p.surface().bytes.data()) {      // source and destination are the same pixels: read from a copy
-    if (!copy.append(ConstByteView(src.bytes))) return false;
+    if (!copy.append(ConstByteView(src.bytes))) [[unlikely]] return false;
     s2.bytes = copy.writable_view();
   }
   const bool mono_src = s2.bpp == 1 && s2.colors.size() >= 2;
@@ -153,7 +153,7 @@ uint64_t NtGdiBitBlt(Call& c) {
   Surface empty;
   if (rop_needs_source(rop)) {
     Source src;
-    if (c.arg32(5) == 0) return c.fail(kErrorInvalidHandle);
+    if (c.arg32(5) == 0) [[unlikely]] return c.fail(kErrorInvalidHandle);
     if (!source_dc(c, c.arg32(5), &src)) return 0;
     const Point ps = lp_to_dp(*src.dc, Point{xs, ys});
     sr = shifted(Rect{ps.x, ps.y, sat_add(ps.x, dr.right - dr.left), sat_add(ps.y, dr.bottom - dr.top)}, src.dc->origin_x, src.dc->origin_y);
@@ -221,7 +221,7 @@ uint64_t NtGdiStretchBlt(Call& c) {
   Surface empty;
   if (!rop_needs_source(rop)) return ret_bool(stretch_surface(*dst, dr, empty, Rect(), rop, dst->s.text_color, dst->s.bk_color));
   Source src;
-  if (c.arg32(5) == 0) return c.fail(kErrorInvalidHandle);
+  if (c.arg32(5) == 0) [[unlikely]] return c.fail(kErrorInvalidHandle);
   if (!source_dc(c, c.arg32(5), &src)) return 0;
   const Point sa = lp_to_dp(*src.dc, Point{c.argi(6), c.argi(7)}), sb = lp_to_dp(*src.dc, Point{sat_add(c.argi(6), c.argi(8)), sat_add(c.argi(7), c.argi(9))});
   const Rect sr = shifted(Rect{sa.x, sa.y, sb.x, sb.y}, src.dc->origin_x, src.dc->origin_y);
@@ -232,7 +232,7 @@ uint64_t NtGdiPatBlt(Call& c) {
   Dc* dc = dc_arg(c, c.arg32(0));
   const uint32_t rop = c.arg32(5);
   if (!dc) return 0;
-  if (rop_needs_source(rop)) return c.fail(kErrorInvalidParameter);
+  if (rop_needs_source(rop)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   Painter p(*dc);
   if (!p.ok()) return 1;
   PatternSource src;
@@ -265,7 +265,7 @@ uint64_t NtGdiMaskBlt(Call& c) {
   if (!dst) return 0;
   const uint32_t rop = c.arg32(11);
   Bitmap* mask_bm = c.arg32(8) ? find_bitmap(c.arg32(8)) : nullptr;
-  if (c.arg32(8) && (!mask_bm || mask_bm->bpp != 1)) return c.fail(kErrorInvalidParameter);
+  if (c.arg32(8) && (!mask_bm || mask_bm->bpp != 1)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   const Point da = lp_to_dp(*dst, Point{c.argi(1), c.argi(2)}), db = lp_to_dp(*dst, Point{sat_add(c.argi(1), c.argi(3)), sat_add(c.argi(2), c.argi(4))});
   const Rect dr{da.x, da.y, db.x, db.y};
   BlitParams bp;
@@ -279,7 +279,7 @@ uint64_t NtGdiMaskBlt(Call& c) {
   Surface none;
   if (!rop_needs_source(bp.rop) && !rop_needs_source(bp.rop_back)) return ret_bool(blit_surface(*dst, dr, none, Rect(), bp));
   Source src;
-  if (c.arg32(5) == 0) return c.fail(kErrorInvalidHandle);
+  if (c.arg32(5) == 0) [[unlikely]] return c.fail(kErrorInvalidHandle);
   if (!source_dc(c, c.arg32(5), &src)) return 0;
   const Point ps = lp_to_dp(*src.dc, Point{c.argi(6), c.argi(7)});
   const Rect sr = shifted(Rect{ps.x, ps.y, sat_add(ps.x, db.x - da.x), sat_add(ps.y, db.y - da.y)}, src.dc->origin_x, src.dc->origin_y);
@@ -303,10 +303,10 @@ uint64_t NtGdiAlphaBlend(Call& c) {
   Source src;
   if (!dst || !source_dc(c, c.arg32(5), &src)) return 0;
   const uint32_t fn = c.arg32(10);
-  if ((fn & 0xFF) != 0 || ((fn >> 24) & 0xFE) != 0) return c.fail(kErrorInvalidParameter);
+  if ((fn & 0xFF) != 0 || ((fn >> 24) & 0xFE) != 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
   const Point da = lp_to_dp(*dst, Point{c.argi(1), c.argi(2)}), db = lp_to_dp(*dst, Point{sat_add(c.argi(1), c.argi(3)), sat_add(c.argi(2), c.argi(4))});
   const Point sa = lp_to_dp(*src.dc, Point{c.argi(6), c.argi(7)}), sb = lp_to_dp(*src.dc, Point{sat_add(c.argi(6), c.argi(8)), sat_add(c.argi(7), c.argi(9))});
-  if (src.s.bpp != 32 && (fn >> 24 & 1)) return c.fail(kErrorInvalidParameter);
+  if (src.s.bpp != 32 && (fn >> 24 & 1)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   BlitParams bp;
   bp.mode = 1;
   bp.blend = fn;
@@ -323,7 +323,7 @@ ColorRef lerp_color(const Vertex& a, const Vertex& b, double t) {
 uint64_t NtGdiGradientFill(Call& c) {
   Dc* dc = dc_arg(c, c.arg32(0));
   const uint32_t nvert = c.arg32(2), ngrad = c.arg32(4), mode = c.arg32(5);
-  if (!dc || nvert == 0 || nvert > 65536 || ngrad == 0 || ngrad > 65536 || mode > 2) return c.fail(kErrorInvalidParameter);
+  if (!dc || nvert == 0 || nvert > 65536 || ngrad == 0 || ngrad > 65536 || mode > 2) [[unlikely]] return c.fail(kErrorInvalidParameter);
   List<Vertex> v(*alloc());
   for (uint32_t i = 0; i < nvert; ++i) {
     Vertex t;
@@ -334,7 +334,7 @@ uint64_t NtGdiGradientFill(Call& c) {
   for (uint32_t g = 0; g < ngrad; ++g) {
     uint32_t idx[3] = {};
     const uint32_t per = mode == 2 ? 3 : 2;
-    for (uint32_t k = 0; k < per; ++k) if (!c.read_u32(c.arg(3) + (uint64_t{g} * per + k) * 4, &idx[k]) || idx[k] >= nvert) return c.fail(kErrorInvalidParameter);
+    for (uint32_t k = 0; k < per; ++k) if (!c.read_u32(c.arg(3) + (uint64_t{g} * per + k) * 4, &idx[k]) || idx[k] >= nvert) [[unlikely]] return c.fail(kErrorInvalidParameter);
     if (!p.ok()) continue;
     if (mode < 2) {
       const Vertex &ul = v[idx[0]], &lr = v[idx[1]];
@@ -379,7 +379,7 @@ uint64_t NtGdiPlgBlt(Call& c) {
   const int32_t xs = c.argi(3), ys = c.argi(4), w = c.argi(5), h = c.argi(6);
   if (w <= 0 || h <= 0) return 0;
   Bitmap* mask_bm = c.arg32(7) ? find_bitmap(c.arg32(7)) : nullptr;
-  if (c.arg32(7) && (!mask_bm || mask_bm->bpp != 1)) return c.fail(kErrorInvalidParameter);
+  if (c.arg32(7) && (!mask_bm || mask_bm->bpp != 1)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   Surface mask;
   if (mask_bm) mask = surface_of(*mask_bm);
   const int32_t xm = c.argi(8), ym = c.argi(9);

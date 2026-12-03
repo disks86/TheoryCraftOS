@@ -258,9 +258,9 @@ bool read_system_smbios(efi::SystemTable* st) {
   uint64_t address = 0;
   uint32_t length = 0;
   SmbiosInfo info;
-  if (!parse_smbios_entry(physical_view(reinterpret_cast<uintptr_t>(entry), 0x20), &address, &length, &info.major, &info.minor)) return false;
+  if (!parse_smbios_entry(physical_view(reinterpret_cast<uintptr_t>(entry), 0x20), &address, &length, &info.major, &info.minor)) [[unlikely]] return false;
   if (length > kMaxTable) length = kMaxTable;
-  if (!parse_smbios_table(physical_view(address, length), &info)) return false;
+  if (!parse_smbios_table(physical_view(address, length), &info)) [[unlikely]] return false;
   g_info = info;
   __atomic_store_n(&g_ready, true, __ATOMIC_RELEASE);
   return true;

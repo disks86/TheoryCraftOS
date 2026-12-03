@@ -71,30 +71,30 @@ class ExtFileSystem::File final : public IFile {
     *transferred = 0;
     Inode inode;
     const Status s = fs_.read_inode(number_, &inode);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     return fs_.read_data(inode, offset, buffer, transferred);
   }
   Status write(uint64_t offset, ConstByteView data, uint64_t* transferred) override {
     kernel::ScopedRecursiveMutex lock(fs_.mutex_);
     *transferred = 0;
-    if (!writable_) return Status::ReadOnly;
+    if (!writable_) [[unlikely]] return Status::ReadOnly;
     Status s = fs_.begin_write();
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     Inode inode;
     s = fs_.read_inode(number_, &inode);
-    if (s != Status::Ok) return s;
-    if (!inode.is_regular()) return Status::Unsupported;
+    if (s != Status::Ok) [[unlikely]] return s;
+    if (!inode.is_regular()) [[unlikely]] return Status::Unsupported;
     return fs_.write_file_data(&inode, offset, data, transferred);
   }
   Status resize(uint64_t new_size) override {
     kernel::ScopedRecursiveMutex lock(fs_.mutex_);
-    if (!writable_) return Status::ReadOnly;
+    if (!writable_) [[unlikely]] return Status::ReadOnly;
     Status s = fs_.begin_write();
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     Inode inode;
     s = fs_.read_inode(number_, &inode);
-    if (s != Status::Ok) return s;
-    if (!inode.is_regular()) return Status::Unsupported;
+    if (s != Status::Ok) [[unlikely]] return s;
+    if (!inode.is_regular()) [[unlikely]] return Status::Unsupported;
     return fs_.resize_inode(&inode, new_size);
   }
   Status flush() override {
@@ -158,9 +158,9 @@ class ExtFileSystem::Directory final : public IDirectory {
 Status ExtFileSystem::mount(allocators::IAllocator& allocator, hardware::IStorageDevice& device, uint64_t first_block,
                             UniquePointer<IFileSystem>* result) {
   UniquePointer<IFileSystem> fs = UniquePointer<IFileSystem>::make_as<ExtFileSystem>(allocator, allocator, device, first_block);
-  if (!fs) return Status::OutOfMemory;
+  if (!fs) [[unlikely]] return Status::OutOfMemory;
   const Status s = static_cast<ExtFileSystem*>(fs.get())->init();
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   *result = move(fs);
   return Status::Ok;
 }
@@ -177,7 +177,7 @@ ExtFileSystem::~ExtFileSystem() {
 // Device access
 
 Status ExtFileSystem::read_bytes(uint64_t offset, ByteView out) {
-  if (offset > UINT64_MAX - first_block_ * device_block_size_) return Status::Corrupt;
+  if (offset > UINT64_MAX - first_block_ * device_block_size_) [[unlikely]] return Status::Corrupt;
   uint64_t absolute = first_block_ * device_block_size_ + offset;
   uint64_t done = 0;
   while (done < out.size()) {
@@ -186,14 +186,14 @@ Status ExtFileSystem::read_bytes(uint64_t offset, ByteView out) {
     const uint64_t left = out.size() - done;
     if (within == 0 && left >= device_block_size_) {  // whole blocks straight into the caller's buffer
       const uint64_t bytes = left / device_block_size_ * device_block_size_;
-      if (!device_.read(block, out.subview(done, bytes))) return Status::IoError;
+      if (!device_.read(block, out.subview(done, bytes))) [[unlikely]] return Status::IoError;
       done += bytes;
       absolute += bytes;
       continue;
     }
     if (block_number_ != block) {
       block_number_ = ~uint64_t{0};
-      if (!device_.read(block, block_)) return Status::IoError;
+      if (!device_.read(block, block_)) [[unlikely]] return Status::IoError;
       block_number_ = block;
     }
     uint64_t take = device_block_size_ - within;
@@ -206,8 +206,8 @@ Status ExtFileSystem::read_bytes(uint64_t offset, ByteView out) {
 }
 
 Status ExtFileSystem::write_bytes(uint64_t offset, ConstByteView data) {
-  if (!writable_) return Status::ReadOnly;
-  if (offset > UINT64_MAX - first_block_ * device_block_size_) return Status::Corrupt;
+  if (!writable_) [[unlikely]] return Status::ReadOnly;
+  if (offset > UINT64_MAX - first_block_ * device_block_size_) [[unlikely]] return Status::Corrupt;
   uint64_t absolute = first_block_ * device_block_size_ + offset;
   uint64_t done = 0;
   while (done < data.size()) {
@@ -217,20 +217,20 @@ Status ExtFileSystem::write_bytes(uint64_t offset, ConstByteView data) {
     if (within == 0 && left >= device_block_size_) {  // whole blocks straight from the caller's buffer
       const uint64_t bytes = left / device_block_size_ * device_block_size_;
       if (block_number_ != ~uint64_t{0} && block_number_ >= block && block_number_ < block + bytes / device_block_size_) block_number_ = ~uint64_t{0};
-      if (!device_.write(block, data.subview(done, bytes))) return Status::IoError;
+      if (!device_.write(block, data.subview(done, bytes))) [[unlikely]] return Status::IoError;
       done += bytes;
       absolute += bytes;
       continue;
     }
     if (block_number_ != block) {
       block_number_ = ~uint64_t{0};
-      if (!device_.read(block, block_)) return Status::IoError;
+      if (!device_.read(block, block_)) [[unlikely]] return Status::IoError;
       block_number_ = block;
     }
     uint64_t take = device_block_size_ - within;
     if (take > left) take = left;
     block_.subview(within, take).copy_from(data.subview(done, take));
-    if (!device_.write(block, ConstByteView(block_))) {
+    if (!device_.write(block, ConstByteView(block_))) [[unlikely]] {
       block_number_ = ~uint64_t{0};
       return Status::IoError;
     }
@@ -241,17 +241,17 @@ Status ExtFileSystem::write_bytes(uint64_t offset, ConstByteView data) {
 }
 
 Status ExtFileSystem::read_block(uint64_t block, ByteView out) {
-  if (block >= blocks_count_ || out.size() != block_size_) return Status::Corrupt;
+  if (block >= blocks_count_ || out.size() != block_size_) [[unlikely]] return Status::Corrupt;
   return read_bytes(block * block_size_, out);
 }
 
 Status ExtFileSystem::write_block(uint64_t block, ConstByteView data) {
-  if (block >= blocks_count_ || data.size() != block_size_) return Status::Corrupt;
+  if (block >= blocks_count_ || data.size() != block_size_) [[unlikely]] return Status::Corrupt;
   return write_bytes(block * block_size_, data);
 }
 
 Status ExtFileSystem::read_word(uint64_t block, uint64_t index, uint32_t* value) {
-  if (block >= blocks_count_ || index >= block_size_ / 4) return Status::Corrupt;
+  if (block >= blocks_count_ || index >= block_size_ / 4) [[unlikely]] return Status::Corrupt;
   uint8_t word[4];
   const Status s = read_bytes(block * block_size_ + index * 4, ByteView(word));
   if (s == Status::Ok) *value = le32(word);
@@ -259,7 +259,7 @@ Status ExtFileSystem::read_word(uint64_t block, uint64_t index, uint32_t* value)
 }
 
 Status ExtFileSystem::write_word(uint64_t block, uint64_t index, uint32_t value) {
-  if (block >= blocks_count_ || index >= block_size_ / 4) return Status::Corrupt;
+  if (block >= blocks_count_ || index >= block_size_ / 4) [[unlikely]] return Status::Corrupt;
   uint8_t word[4];
   wr32(ByteView(word), 0, value);
   return write_bytes(block * block_size_ + index * 4, ConstByteView(word));
@@ -271,12 +271,12 @@ Status ExtFileSystem::write_word(uint64_t block, uint64_t index, uint32_t value)
 Status ExtFileSystem::init() {
   const hardware::StorageInfo storage = device_.info();
   device_block_size_ = storage.block_size;
-  if (!power_of_two(device_block_size_) || first_block_ >= storage.block_count) return Status::InvalidArgument;
+  if (!power_of_two(device_block_size_) || first_block_ >= storage.block_count) [[unlikely]] return Status::InvalidArgument;
   block_ = allocate_view<uint8_t>(allocator_, device_block_size_);
-  if (block_.empty()) return Status::OutOfMemory;
+  if (block_.empty()) [[unlikely]] return Status::OutOfMemory;
 
   Status s = load_volume();
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   // A journal that still holds committed changes is replayed first (this needs a device that can be written).
   if ((incompat_ & kIncompatRecover) && !storage.read_only) {
     s = recover();
@@ -286,8 +286,8 @@ Status ExtFileSystem::init() {
   // The root must be a directory.
   Inode root;
   s = read_inode(kRootInode, &root);
-  if (s != Status::Ok) return s;
-  if (!root.is_directory() || root.links() == 0) return Status::Corrupt;
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (!root.is_directory() || root.links() == 0) [[unlikely]] return Status::Corrupt;
   return Status::Ok;
 }
 
@@ -301,16 +301,16 @@ Status ExtFileSystem::load_volume() {
   compat_ = incompat_ = ro_compat_ = 0;
   block_number_ = ~uint64_t{0};
 
-  if (!sb_.put_zeros(kSuperblockSize)) return Status::OutOfMemory;
+  if (!sb_.put_zeros(kSuperblockSize)) [[unlikely]] return Status::OutOfMemory;
   Status s = read_bytes(kSuperblockOffset, sb_.writable_view());
-  if (s != Status::Ok) return s;
-  if (sb16(kSbMagic) != kMagic) return Status::Corrupt;
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (sb16(kSbMagic) != kMagic) [[unlikely]] return Status::Corrupt;
 
   const uint32_t log_block_size = sb32(kSbLogBlockSize);
-  if (log_block_size > 6) return Status::Corrupt;
+  if (log_block_size > 6) [[unlikely]] return Status::Corrupt;
   block_size_ = 1024u << log_block_size;
   const uint32_t revision = sb32(kSbRevLevel);
-  if (revision > 1) return Status::Unsupported;
+  if (revision > 1) [[unlikely]] return Status::Unsupported;
   if (revision == 0) {
     first_inode_ = kOldFirstInode;
     inode_size_ = kOldInodeSize;
@@ -321,51 +321,51 @@ Status ExtFileSystem::load_volume() {
     incompat_ = sb32(kSbFeatureIncompat);
     ro_compat_ = sb32(kSbFeatureRoCompat);
   }
-  if (incompat_ & ~kReadableIncompat) return Status::Unsupported;
-  if (ro_compat_ & kRoBigalloc) return Status::Unsupported;
-  if (!power_of_two(inode_size_) || inode_size_ < kOldInodeSize || inode_size_ > kMaxInodeSize || inode_size_ > block_size_) return Status::Corrupt;
-  if (first_inode_ < kRootInode + 1) return Status::Corrupt;
+  if (incompat_ & ~kReadableIncompat) [[unlikely]] return Status::Unsupported;
+  if (ro_compat_ & kRoBigalloc) [[unlikely]] return Status::Unsupported;
+  if (!power_of_two(inode_size_) || inode_size_ < kOldInodeSize || inode_size_ > kMaxInodeSize || inode_size_ > block_size_) [[unlikely]] return Status::Corrupt;
+  if (first_inode_ < kRootInode + 1) [[unlikely]] return Status::Corrupt;
 
   blocks_count_ = sb32(kSbBlocksCount);
   if (incompat_ & kIncompat64Bit) blocks_count_ |= uint64_t{sb32(kSbBlocksCountHi)} << 32;
   metadata_csum_ = (ro_compat_ & kRoMetadataCsum) != 0;
   group_csum_ = metadata_csum_ || (ro_compat_ & kRoGdtCsum) != 0;
   if (metadata_csum_) {
-    if (sb_.view()[kSbChecksumType] != 1) return Status::Unsupported;  // (crc32c is the only kind there is)
+    if (sb_.view()[kSbChecksumType] != 1) [[unlikely]] return Status::Unsupported;  // (crc32c is the only kind there is)
     csum_seed_ = (incompat_ & kIncompatCsumSeed) ? sb32(kSbChecksumSeed) : crc32c(~0u, sb_.view().subview(kSbUuid, 16));
   }
   first_data_block_ = sb32(kSbFirstDataBlock);
   blocks_per_group_ = sb32(kSbBlocksPerGroup);
   inodes_per_group_ = sb32(kSbInodesPerGroup);
   inodes_count_ = sb32(kSbInodesCount);
-  if (first_data_block_ != (block_size_ == 1024 ? 1u : 0u)) return Status::Corrupt;
-  if (blocks_per_group_ == 0 || blocks_per_group_ > 8ull * block_size_ || inodes_per_group_ == 0 || inodes_per_group_ > 8ull * block_size_) return Status::Corrupt;
-  if (blocks_count_ <= first_data_block_ || blocks_count_ > UINT64_MAX / block_size_) return Status::Corrupt;
+  if (first_data_block_ != (block_size_ == 1024 ? 1u : 0u)) [[unlikely]] return Status::Corrupt;
+  if (blocks_per_group_ == 0 || blocks_per_group_ > 8ull * block_size_ || inodes_per_group_ == 0 || inodes_per_group_ > 8ull * block_size_) [[unlikely]] return Status::Corrupt;
+  if (blocks_count_ <= first_data_block_ || blocks_count_ > UINT64_MAX / block_size_) [[unlikely]] return Status::Corrupt;
   const uint64_t device_bytes = (storage.block_count - first_block_) * device_block_size_;
-  if (blocks_count_ * block_size_ > device_bytes) return Status::Corrupt;
+  if (blocks_count_ * block_size_ > device_bytes) [[unlikely]] return Status::Corrupt;
   const uint64_t groups = (blocks_count_ - first_data_block_ + blocks_per_group_ - 1) / blocks_per_group_;
-  if (groups == 0 || groups > kMaxGroups) return Status::Corrupt;
+  if (groups == 0 || groups > kMaxGroups) [[unlikely]] return Status::Corrupt;
   group_count_ = static_cast<uint32_t>(groups);
-  if (uint64_t{group_count_} * inodes_per_group_ != inodes_count_ || first_inode_ > inodes_count_) return Status::Corrupt;
+  if (uint64_t{group_count_} * inodes_per_group_ != inodes_count_ || first_inode_ > inodes_count_) [[unlikely]] return Status::Corrupt;
   itable_blocks_ = static_cast<uint32_t>((uint64_t{inodes_per_group_} * inode_size_ + block_size_ - 1) / block_size_);
 
   descriptor_size_ = 32;
   if (incompat_ & kIncompat64Bit) {
     descriptor_size_ = sb16(kSbDescSize);
-    if (!power_of_two(descriptor_size_) || descriptor_size_ < 64 || descriptor_size_ > 1024 || descriptor_size_ > block_size_) return Status::Corrupt;
+    if (!power_of_two(descriptor_size_) || descriptor_size_ < 64 || descriptor_size_ > 1024 || descriptor_size_ > block_size_) [[unlikely]] return Status::Corrupt;
   }
   gdt_start_ = first_data_block_ + 1;
   const uint64_t table_bytes = uint64_t{group_count_} * descriptor_size_;
-  if (table_bytes > kMaxGroupTable) return Status::Unsupported;
-  if (gdt_start_ + (table_bytes + block_size_ - 1) / block_size_ > blocks_count_) return Status::Corrupt;
-  if (!gd_.put_zeros(table_bytes)) return Status::OutOfMemory;
+  if (table_bytes > kMaxGroupTable) [[unlikely]] return Status::Unsupported;
+  if (gdt_start_ + (table_bytes + block_size_ - 1) / block_size_ > blocks_count_) [[unlikely]] return Status::Corrupt;
+  if (!gd_.put_zeros(table_bytes)) [[unlikely]] return Status::OutOfMemory;
   s = read_bytes(gdt_start_ * block_size_, gd_.writable_view());
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   for (uint32_t g = 0; g < group_count_; ++g) {
     const uint64_t table = gd_inode_table(g);
-    if (gd_block_bitmap(g) >= blocks_count_ || gd_inode_bitmap(g) >= blocks_count_ || table >= blocks_count_ || itable_blocks_ > blocks_count_ - table)
+    if (gd_block_bitmap(g) >= blocks_count_ || gd_inode_bitmap(g) >= blocks_count_ || table >= blocks_count_ || itable_blocks_ > blocks_count_ - table) [[unlikely]]
       return Status::Corrupt;
-    if (gd_free_blocks(g) > group_block_count(g) || gd_free_inodes(g) > inodes_per_group_) return Status::Corrupt;
+    if (gd_free_blocks(g) > group_block_count(g) || gd_free_inodes(g) > inodes_per_group_) [[unlikely]] return Status::Corrupt;
     free_blocks_ += gd_free_blocks(g);
     free_inodes_ += gd_free_inodes(g);
   }
@@ -497,12 +497,12 @@ Status ExtFileSystem::write_super() {
 }
 
 Status ExtFileSystem::begin_write() {
-  if (!writable_) return Status::ReadOnly;
+  if (!writable_) [[unlikely]] return Status::ReadOnly;
   if (dirty_set_) return Status::Ok;
   const uint16_t state = sb16(kSbState);
   wr16(sb_.writable_view(), kSbState, state & ~kStateValid);
   const Status s = write_super();
-  if (s != Status::Ok) {
+  if (s != Status::Ok) [[unlikely]] {
     wr16(sb_.writable_view(), kSbState, state);
     return s;
   }
@@ -511,11 +511,11 @@ Status ExtFileSystem::begin_write() {
 }
 
 Status ExtFileSystem::finish_write() {
-  if (!device_.flush()) return Status::IoError;
+  if (!device_.flush()) [[unlikely]] return Status::IoError;
   wr16(sb_.writable_view(), kSbState, sb16(kSbState) | kStateValid);
   const Status s = write_super();
-  if (s != Status::Ok) return s;
-  if (!device_.flush()) return Status::IoError;
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (!device_.flush()) [[unlikely]] return Status::IoError;
   dirty_set_ = false;
   return Status::Ok;
 }
@@ -524,7 +524,7 @@ Status ExtFileSystem::finish_write() {
 // Inodes
 
 Status ExtFileSystem::inode_offset(uint32_t number, uint64_t* offset) {
-  if (number == 0 || number > inodes_count_) return Status::Corrupt;
+  if (number == 0 || number > inodes_count_) [[unlikely]] return Status::Corrupt;
   const uint32_t index = number - 1;
   const uint32_t group = index / inodes_per_group_;
   *offset = gd_inode_table(group) * block_size_ + uint64_t{index % inodes_per_group_} * inode_size_;
@@ -534,7 +534,7 @@ Status ExtFileSystem::inode_offset(uint32_t number, uint64_t* offset) {
 Status ExtFileSystem::read_inode(uint32_t number, Inode* inode) {
   uint64_t offset = 0;
   Status s = inode_offset(number, &offset);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   inode->number = number;
   inode->length = inode_size_;
   return read_bytes(offset, inode->bytes());
@@ -557,7 +557,7 @@ void ExtFileSystem::inode_checksum_set(Inode* inode) const {
 Status ExtFileSystem::write_inode(const Inode& inode) {
   uint64_t offset = 0;
   const Status s = inode_offset(inode.number, &offset);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (!metadata_csum_) return write_bytes(offset, inode.bytes());
   Inode copy = inode;
   inode_checksum_set(&copy);
@@ -609,16 +609,16 @@ Status ExtFileSystem::bm_get(const Inode& inode, uint64_t index, uint64_t* block
   }
   uint64_t pointer = inode.block_pointer(11 + level);
   Status s = check_pointer(pointer);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   uint64_t divisor = level == 3 ? n * n : level == 2 ? n : 1;
   for (; level > 0 && pointer != 0; --level, divisor /= n) {
     uint32_t next = 0;
     s = read_word(pointer, index / divisor, &next);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     index %= divisor;
     pointer = next;
     s = check_pointer(pointer);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   }
   *block = pointer;
   return Status::Ok;
@@ -685,9 +685,9 @@ Status ExtFileSystem::read_data(const Inode& inode, uint64_t offset, ByteView ou
     if (block == 0) {
       out.subview(done, bytes).fill(0);
     } else {
-      if (run > blocks_count_ - block) return Status::Corrupt;
+      if (run > blocks_count_ - block) [[unlikely]] return Status::Corrupt;
       const Status r = read_bytes(block * block_size_ + within, out.subview(done, bytes));
-      if (r != Status::Ok) return r;
+      if (r != Status::Ok) [[unlikely]] return r;
     }
     done += bytes;
     *transferred = done;
@@ -700,12 +700,12 @@ Status ExtFileSystem::read_data(const Inode& inode, uint64_t offset, ByteView ou
 
 // Checks the entry at `offset` of a directory block and fills `entry`.
 Status ExtFileSystem::dir_parse(ConstByteView block, uint32_t offset, DirEntry* entry) const {
-  if (offset > block_size_ || block_size_ - offset < kDirHeader) return Status::Corrupt;
+  if (offset > block_size_ || block_size_ - offset < kDirHeader) [[unlikely]] return Status::Corrupt;
   uint32_t length = rd16(block, offset + 4);
   if (length == 0 || length == 65535) length = block_size_ == 65536 ? 65536 : length;
   else length = (length & 65532) | ((length & 3) << 16);
   const uint32_t name_length = rd8(block, offset + 6);
-  if (length < kDirHeader || (length & 3) != 0 || length > block_size_ - offset || kDirHeader + name_length > length) return Status::Corrupt;
+  if (length < kDirHeader || (length & 3) != 0 || length > block_size_ - offset || kDirHeader + name_length > length) [[unlikely]] return Status::Corrupt;
   entry->inode = rd32(block, offset);
   entry->offset = offset;
   entry->record_length = length;
@@ -717,7 +717,7 @@ Status ExtFileSystem::dir_parse(ConstByteView block, uint32_t offset, DirEntry* 
 // The next name of a directory, not counting "." and "..".
 Status ExtFileSystem::dir_next(const Inode& dir, Cursor* cursor, DirEntry* entry, FixedString<kMaxNameLength + 1>* name) {
   ByteBuffer block(allocator_);
-  if (!block.put_zeros(block_size_)) return Status::OutOfMemory;
+  if (!block.put_zeros(block_size_)) [[unlikely]] return Status::OutOfMemory;
   const uint64_t size = dir.size();
   bool loaded = false;
   uint64_t loaded_index = 0;
@@ -764,7 +764,7 @@ Status ExtFileSystem::dir_next(const Inode& dir, Cursor* cursor, DirEntry* entry
 // Finds `name` in a directory: the block index (within the directory) and the entry.
 Status ExtFileSystem::dir_find(const Inode& dir, StringView name, uint64_t* block_index, DirEntry* entry) {
   ByteBuffer block(allocator_);
-  if (!block.put_zeros(block_size_)) return Status::OutOfMemory;
+  if (!block.put_zeros(block_size_)) [[unlikely]] return Status::OutOfMemory;
   const uint64_t blocks = (dir.size() + block_size_ - 1) / block_size_;
   for (uint64_t index = 0; index < blocks; ++index) {
     uint64_t disk = 0, run = 0;
@@ -794,7 +794,7 @@ Status ExtFileSystem::dir_lookup(const Inode& dir, StringView name, uint32_t* nu
   DirEntry entry;
   const Status s = dir_find(dir, name, &index, &entry);
   if (s != Status::Ok) return s;
-  if (entry.inode > inodes_count_) return Status::Corrupt;
+  if (entry.inode > inodes_count_) [[unlikely]] return Status::Corrupt;
   *number = entry.inode;
   if (type) *type = entry.type;
   return Status::Ok;
@@ -803,7 +803,7 @@ Status ExtFileSystem::dir_lookup(const Inode& dir, StringView name, uint32_t* nu
 // A directory is empty when nothing but "." and ".." is left.
 Status ExtFileSystem::dir_empty(const Inode& dir, bool* empty) {
   ByteBuffer block(allocator_);
-  if (!block.put_zeros(block_size_)) return Status::OutOfMemory;
+  if (!block.put_zeros(block_size_)) [[unlikely]] return Status::OutOfMemory;
   const uint64_t blocks = (dir.size() + block_size_ - 1) / block_size_;
   *empty = true;
   for (uint64_t index = 0; index < blocks; ++index) {
@@ -849,7 +849,7 @@ Status ExtFileSystem::describe(const Inode& inode, StringView name, DirectoryEnt
   } else {
     return Status::NotFound;
   }
-  if (!result.name.assign(name)) return Status::InvalidPath;
+  if (!result.name.assign(name)) [[unlikely]] return Status::InvalidPath;
   result.read_only = inode_immutable(inode);
   result.modified = inode_time(inode, kInMtime, kInMtimeExtra);
   if (inode_size_ > kGoodOldInodeSize && rd16(inode.bytes(), kInExtraIsize) >= 24) result.created = inode_time(inode, kInCrtime, kInCrtimeExtra);
@@ -859,15 +859,15 @@ Status ExtFileSystem::describe(const Inode& inode, StringView name, DirectoryEnt
 
 // Walks `path` from the root.
 Status ExtFileSystem::resolve(StringView path, Resolved* result) {
-  if (block_.empty()) return Status::InvalidArgument;
+  if (block_.empty()) [[unlikely]] return Status::InvalidArgument;
   Resolved current;
   current.number = current.parent = kRootInode;
   current.directory = true;
   StringView rest = path, component;
   while (next_component(&rest, &component)) {
     if (is_dot(component)) continue;
-    if (component.equals("..") || component.size() > kMaxNameLength) return Status::InvalidPath;
-    if (!current.directory) return Status::NotADirectory;
+    if (component.equals("..") || component.size() > kMaxNameLength) [[unlikely]] return Status::InvalidPath;
+    if (!current.directory) [[unlikely]] return Status::NotADirectory;
     Inode dir;
     Status s = read_inode(current.number, &dir);
     if (s != Status::Ok) return s;
@@ -892,7 +892,7 @@ Status ExtFileSystem::resolve(StringView path, Resolved* result) {
 
 Status ExtFileSystem::split(StringView path, Resolved* parent, StringView* leaf) {
   StringView parent_path;
-  if (!split_parent(path, &parent_path, leaf)) return Status::InvalidPath;
+  if (!split_parent(path, &parent_path, leaf)) [[unlikely]] return Status::InvalidPath;
   const Status s = resolve(parent_path, parent);
   if (s != Status::Ok) return s;
   return parent->directory ? Status::Ok : Status::NotADirectory;
@@ -948,9 +948,9 @@ Status ExtFileSystem::open_directory(StringView path, UniquePointer<IDirectory>*
   Resolved r;
   Status s = resolve(path, &r);
   if (s != Status::Ok) return s;
-  if (!r.directory) return Status::NotADirectory;
+  if (!r.directory) [[unlikely]] return Status::NotADirectory;
   UniquePointer<IDirectory> handle = UniquePointer<IDirectory>::make_as<Directory>(allocator_, *this, r.number);
-  if (!handle) return Status::OutOfMemory;
+  if (!handle) [[unlikely]] return Status::OutOfMemory;
   *directory = move(handle);
   return Status::Ok;
 }
@@ -958,7 +958,7 @@ Status ExtFileSystem::open_directory(StringView path, UniquePointer<IDirectory>*
 Status ExtFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IFile>* file) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   const bool write = mode != OpenMode::Read;
-  if (write && !writable_) return Status::ReadOnly;
+  if (write && !writable_) [[unlikely]] return Status::ReadOnly;
   Resolved r;
   Status s = resolve(path, &r);
   uint32_t number = 0;
@@ -968,17 +968,17 @@ Status ExtFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IF
   } else if (s != Status::Ok) {
     return s;
   } else {
-    if (r.directory) return Status::IsADirectory;
+    if (r.directory) [[unlikely]] return Status::IsADirectory;
     number = r.number;
     Inode inode;
     s = read_inode(number, &inode);
     if (s != Status::Ok) return s;
-    if (write && inode_immutable(inode)) return Status::ReadOnly;
-    if (write && !inode.is_regular()) return Status::Unsupported;
-    if (inode.special() != SpecialNode::None) return Status::Unsupported;      // (a FIFO or device has no data to read: the layer above opens it as what it is)
+    if (write && inode_immutable(inode)) [[unlikely]] return Status::ReadOnly;
+    if (write && !inode.is_regular()) [[unlikely]] return Status::Unsupported;
+    if (inode.special() != SpecialNode::None) [[unlikely]] return Status::Unsupported;      // (a FIFO or device has no data to read: the layer above opens it as what it is)
   }
   UniquePointer<IFile> handle = UniquePointer<IFile>::make_as<File>(allocator_, *this, number, write);
-  if (!handle) return Status::OutOfMemory;
+  if (!handle) [[unlikely]] return Status::OutOfMemory;
   if (mode == OpenMode::CreateTruncate) {
     const Status t = handle->resize(0);
     if (t != Status::Ok) return t;
@@ -990,7 +990,7 @@ Status ExtFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IF
 Status ExtFileSystem::send_discards() {
   kernel::ScopedRecursiveMutex lock(mutex_);
   if (!discard_.has_committed()) return Status::Ok;
-  if (!device_.flush()) return Status::IoError;   // (what freed them must be on the medium first)
+  if (!device_.flush()) [[unlikely]] return Status::IoError;   // (what freed them must be on the medium first)
   discard_.issue();
   return Status::Ok;
 }
@@ -1003,18 +1003,18 @@ void ExtFileSystem::send_discards_if_due() {
 Status ExtFileSystem::trim(StringView, uint64_t* discarded_bytes) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   *discarded_bytes = 0;
-  if (!writable_) return Status::ReadOnly;
-  if (!discard_.enabled()) return Status::Unsupported;
+  if (!writable_) [[unlikely]] return Status::ReadOnly;
+  if (!discard_.enabled()) [[unlikely]] return Status::Unsupported;
   Status s = flush_frees();
-  if (s != Status::Ok) return s;
-  if (!device_.flush()) return Status::IoError;
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (!device_.flush()) [[unlikely]] return Status::IoError;
   discard_.issue();
   ByteBuffer bitmap(allocator_);
   bool ok = true;
   for (uint32_t group = 0; group < group_count_; ++group) {
     if (gd_free_blocks(group) == 0) continue;
     s = load_block_bitmap(group, &bitmap);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     const uint64_t count = group_block_count(group), first = group_first_block(group);
     for (uint64_t index = 0; index < count;) {
       if (bit_test(bitmap.view(), index)) {
@@ -1035,9 +1035,9 @@ Status ExtFileSystem::flush() {
   kernel::ScopedRecursiveMutex lock(mutex_);
   if (dirty_set_) {
     const Status s = finish_write();
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   }
-  if (!device_.flush()) return Status::IoError;
+  if (!device_.flush()) [[unlikely]] return Status::IoError;
   discard_.issue();   // (the bitmaps that freed them are on the medium now)
   return Status::Ok;
 }

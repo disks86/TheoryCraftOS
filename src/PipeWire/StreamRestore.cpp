@@ -42,7 +42,7 @@ bool FileStreamRestore::load(ByteBuffer& out) {
   const uint64_t size = file->size();
   if (size == 0 || size > kMaxFile) return false;
   out.clear();
-  if (!out.put_zeros(size)) return false;
+  if (!out.put_zeros(size)) [[unlikely]] return false;
   uint64_t got = 0;
   if (file->read(0, out.writable_view(), &got) != filesystem::Status::Ok || got != size) {
     out.clear();
@@ -80,7 +80,7 @@ bool StreamRestore::key_of(const Properties& props, bool record, String* out) {
       if (role == StringView(pair[0])) return out->append(pair[1]);
     for (char ch : role) {
       const char lower = ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch - 'A' + 'a') : ch;
-      if (!out->append(StringView(&lower, 1))) return false;
+      if (!out->append(StringView(&lower, 1))) [[unlikely]] return false;
     }
     return true;
   }
@@ -116,9 +116,9 @@ void StreamRestore::changed(uint64_t now_ns) {
 bool StreamRestore::store(StringView key, uint8_t channels, float left, float right, bool mute) {
   RestoreEntry* e = find_locked(key);
   if (!e) {
-    if (entries_.count() >= kMaxEntries) return false;
+    if (entries_.count() >= kMaxEntries) [[unlikely]] return false;
     UniquePointer<RestoreEntry> made = UniquePointer<RestoreEntry>::make(allocator_, allocator_);
-    if (!made || !made->name.assign(key) || !entries_.push_back(util::move(made))) return false;
+    if (!made || !made->name.assign(key) || !entries_.push_back(util::move(made))) [[unlikely]] return false;
     e = entries_[entries_.count() - 1].get();
   }
   if (channels == 1) {
@@ -248,9 +248,9 @@ bool StreamRestore::write(Mode mode, ArrayView<const RestoreEntry* const> entrie
     RestoreEntry* to = find_locked(e->name.view());
     if (!to) {
       if (mode == Mode::Replace) continue;      // (replace: only the ones there are)
-      if (entries_.count() >= kMaxEntries) return false;
+      if (entries_.count() >= kMaxEntries) [[unlikely]] return false;
       UniquePointer<RestoreEntry> made = UniquePointer<RestoreEntry>::make(allocator_, allocator_);
-      if (!made || !made->name.assign(e->name.view()) || !entries_.push_back(util::move(made))) return false;
+      if (!made || !made->name.assign(e->name.view()) || !entries_.push_back(util::move(made))) [[unlikely]] return false;
       to = entries_[entries_.count() - 1].get();
     }
     to->channels = e->channels;
@@ -259,7 +259,7 @@ bool StreamRestore::write(Mode mode, ArrayView<const RestoreEntry* const> entrie
       to->volumes[i] = e->volumes[i];
     }
     to->mute = e->mute;
-    if (!to->device.assign(e->device.view())) return false;
+    if (!to->device.assign(e->device.view())) [[unlikely]] return false;
   }
   changed(now_);
   if (apply_now) {
@@ -322,17 +322,17 @@ bool StreamRestore::deserialise(ConstByteView bytes) {
   if (!r.ok() || magic.size() != 4 || magic[0] != kMagic[0] || magic[1] != kMagic[1] || magic[2] != kMagic[2] || magic[3] != kMagic[3]) return false;
   if (r.le32() != kFormatVersion) return false;
   const uint32_t count = r.le32();
-  if (!r.ok() || count > kMaxEntries) return false;
+  if (!r.ok() || count > kMaxEntries) [[unlikely]] return false;
   List<UniquePointer<RestoreEntry>> read(allocator_);
   for (uint32_t k = 0; k < count; ++k) {
     UniquePointer<RestoreEntry> e = UniquePointer<RestoreEntry>::make(allocator_, allocator_);
-    if (!e) return false;
+    if (!e) [[unlikely]] return false;
     const uint16_t name_length = r.le16();
     if (!r.ok() || name_length == 0 || name_length > kMaxNameBytes) return false;
     const ConstByteView name = r.take(name_length);
     if (!r.ok() || name.size() != name_length || !e->name.assign(StringView(name))) return false;
     e->channels = r.u8();
-    if (!r.ok() || e->channels > RestoreEntry::kMaxChannels) return false;
+    if (!r.ok() || e->channels > RestoreEntry::kMaxChannels) [[unlikely]] return false;
     for (uint32_t i = 0; i < e->channels; ++i) {
       e->positions[i] = r.u8();
       e->volumes[i] = r.le32();
@@ -345,7 +345,7 @@ bool StreamRestore::deserialise(ConstByteView bytes) {
     if (!r.ok() || device.size() != device_length || !e->device.assign(StringView(device))) return false;
     for (const UniquePointer<RestoreEntry>& other : read.view())
       if (other->name.view() == e->name.view()) return false;      // (one entry a name)
-    if (!read.push_back(util::move(e))) return false;
+    if (!read.push_back(util::move(e))) [[unlikely]] return false;
   }
   if (!r.at_end()) return false;
   entries_.clear();

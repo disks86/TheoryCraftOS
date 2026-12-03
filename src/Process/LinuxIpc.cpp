@@ -106,11 +106,11 @@ Lookup look_up(Slot (&table)[N], uint32_t key, uint64_t flags, Hidden&& hidden, 
   if (key != 0) {
     for (Slot& slot : table) {
       if (!slot.used || slot.permission.key != key || hidden(slot)) continue;
-      if ((flags & kIpcCreate) && (flags & kIpcExclusive)) { *failure = error(kEexist); return Lookup::Failed; }
+      if ((flags & kIpcCreate) && (flags & kIpcExclusive)) [[unlikely]] { *failure = error(kEexist); return Lookup::Failed; }
       *out = &slot;
       return Lookup::Found;
     }
-    if (!(flags & kIpcCreate)) { *failure = error(kEnoent); return Lookup::Failed; }
+    if (!(flags & kIpcCreate)) [[unlikely]] { *failure = error(kEnoent); return Lookup::Failed; }
   }
   for (Slot& slot : table)
     if (!slot.used) { *out = &slot; return Lookup::Make; }
@@ -142,7 +142,7 @@ void write_permission(ByteWriter& writer, const LinuxIpcManager::Permission& per
 // IPC_SET: the owner and the permission bits from the structure the program hands in.
 bool read_permission(Process& p, uint64_t buffer, LinuxIpcManager::Permission* permission) {
   uint8_t raw[24];
-  if (!p.read_user(buffer, ByteView(raw, sizeof(raw)))) return false;
+  if (!p.read_user(buffer, ByteView(raw, sizeof(raw)))) [[unlikely]] return false;
   ByteReader reader{ConstByteView(raw, sizeof(raw))};
   reader.skip(4);
   permission->uid = reader.le32();
@@ -157,8 +157,8 @@ uint64_t read_timeout(Process& p, uint64_t address, uint64_t* out) {
   *out = ~uint64_t{0};
   if (address == 0) return 0;
   uint64_t seconds = 0, nanoseconds = 0;
-  if (!p.read_user_u64(address, &seconds) || !p.read_user_u64(address + 8, &nanoseconds)) return error(kEfault);
-  if (int64_t(seconds) < 0 || nanoseconds >= 1000000000u) return error(kEinval);
+  if (!p.read_user_u64(address, &seconds) || !p.read_user_u64(address + 8, &nanoseconds)) [[unlikely]] return error(kEfault);
+  if (int64_t(seconds) < 0 || nanoseconds >= 1000000000u) [[unlikely]] return error(kEinval);
   *out = seconds > (~uint64_t{0} - 999999999u) / 1000000000u ? ~uint64_t{0} - 1 : seconds * 1000000000u + nanoseconds;
   return 0;
 }
@@ -198,8 +198,8 @@ void write_segment(ByteWriter& writer, const LinuxIpcManager::Segment& segment) 
 
 uint64_t sys_shmget(Process& p, uint64_t key, uint64_t size, uint64_t flags) {
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEnosys);
-  if (flags & 04000) return error(kEinval);      // SHM_HUGETLB: there are no huge pages to give
+  if (!ipc) [[unlikely]] return error(kEnosys);
+  if (flags & 04000) [[unlikely]] return error(kEinval);      // SHM_HUGETLB: there are no huge pages to give
   Locked locked(ipc->sync());
   sweep_segments(*ipc);
   LinuxIpcManager::Segment* segment = nullptr;
@@ -207,14 +207,14 @@ uint64_t sys_shmget(Process& p, uint64_t key, uint64_t size, uint64_t flags) {
   switch (look_up(ipc->segments, uint32_t(key), flags, [](const LinuxIpcManager::Segment& s) { return s.removed; }, &segment, &failure)) {
     case Lookup::Failed: return failure;
     case Lookup::Found:
-      if (size > segment->size) return error(kEinval);
+      if (size > segment->size) [[unlikely]] return error(kEinval);
       return make_id(index_of(ipc->segments, segment), segment->permission);
     case Lookup::Make: break;
   }
   uint64_t rounded = 0;
-  if (size == 0 || size > LinuxIpcManager::kSegmentMax || !AddressSpace::round_up(size, &rounded)) return error(kEinval);
+  if (size == 0 || size > LinuxIpcManager::kSegmentMax || !AddressSpace::round_up(size, &rounded)) [[unlikely]] return error(kEinval);
   MemoryBlock* block = MemoryBlock::make(ipc->allocator(), rounded);
-  if (!block) return error(kEnomem);
+  if (!block) [[unlikely]] return error(kEnomem);
   start(segment->permission, uint32_t(key), flags);
   segment->used = true;
   segment->removed = false;
@@ -231,24 +231,24 @@ uint64_t sys_shmat(Process& p, uint64_t id, uint64_t address, uint64_t flags) {
   constexpr uint64_t kReadOnly = 010000, kRound = 020000, kRemap = 040000, kExecute = 0100000;
   LinuxIpcManager* ipc = system_linux_ipc();
   AddressSpace* space = p.address_space();
-  if (!ipc || !space) return error(kEnosys);
-  if (flags & ~(kReadOnly | kRound | kRemap | kExecute)) return error(kEinval);
+  if (!ipc || !space) [[unlikely]] return error(kEnosys);
+  if (flags & ~(kReadOnly | kRound | kRemap | kExecute)) [[unlikely]] return error(kEinval);
   Locked locked(ipc->sync());
   sweep_segments(*ipc);
   LinuxIpcManager::Segment* segment = by_id(ipc->segments, id);
-  if (!segment) return error(kEinval);
+  if (!segment) [[unlikely]] return error(kEinval);
   const uint64_t size = segment->block->capacity();
   LinuxProcessState::ShmAttach* record = nullptr;
   for (LinuxProcessState::ShmAttach& attach : p.linux_state().shm_attaches)
     if (attach.size == 0) { record = &attach; break; }
-  if (!record && !(flags & kRemap)) return error(kEmfile);
+  if (!record && !(flags & kRemap)) [[unlikely]] return error(kEmfile);
   uint64_t where = 0;
   if (address != 0) {
     if (flags & kRound) address &= ~(AddressSpace::kPageSize - 1);
-    if (address % AddressSpace::kPageSize != 0 || address >= AddressSpace::kUserTop || size > AddressSpace::kUserTop - address) return error(kEinval);
+    if (address % AddressSpace::kPageSize != 0 || address >= AddressSpace::kUserTop || size > AddressSpace::kUserTop - address) [[unlikely]] return error(kEinval);
     where = address;
     if (flags & kRemap) {
-      if (!space->unmap(where, size)) return error(kEinval);
+      if (!space->unmap(where, size)) [[unlikely]] return error(kEinval);
       // (what was attached there before is attached no longer)
       for (LinuxProcessState::ShmAttach& attach : p.linux_state().shm_attaches)
         if (attach.size != 0 && attach.address < where + size && where < attach.address + attach.size) attach = LinuxProcessState::ShmAttach();
@@ -256,18 +256,18 @@ uint64_t sys_shmat(Process& p, uint64_t id, uint64_t address, uint64_t flags) {
         record = nullptr;
         for (LinuxProcessState::ShmAttach& attach : p.linux_state().shm_attaches)
           if (attach.size == 0) { record = &attach; break; }
-        if (!record) return error(kEmfile);
+        if (!record) [[unlikely]] return error(kEmfile);
       }
     } else {
       uint64_t free_at = 0;
-      if (!space->find_free(size, where, &free_at) || free_at != where) return error(kEinval);
+      if (!space->find_free(size, where, &free_at) || free_at != where) [[unlikely]] return error(kEinval);
     }
   } else {
-    if (flags & kRemap) return error(kEinval);
-    if (!space->find_free(size, p.mmap_cursor(), &where)) return error(kEnomem);
+    if (flags & kRemap) [[unlikely]] return error(kEinval);
+    if (!space->find_free(size, p.mmap_cursor(), &where)) [[unlikely]] return error(kEnomem);
   }
   const uint8_t protection = uint8_t(kProtRead | ((flags & kReadOnly) ? 0 : kProtWrite) | ((flags & kExecute) ? kProtExecute : 0));
-  if (!space->map_shared(where, size, protection, segment->block->storage(), segment->block)) return error(kEnomem);      // (the mapping takes a use of the block)
+  if (!space->map_shared(where, size, protection, segment->block->storage(), segment->block)) [[unlikely]] return error(kEnomem);      // (the mapping takes a use of the block)
   if (address == 0) p.set_mmap_cursor(where + size);
   record->address = where;
   record->size = size;
@@ -280,14 +280,14 @@ uint64_t sys_shmat(Process& p, uint64_t id, uint64_t address, uint64_t flags) {
 uint64_t sys_shmdt(Process& p, uint64_t address) {
   LinuxIpcManager* ipc = system_linux_ipc();
   AddressSpace* space = p.address_space();
-  if (!ipc || !space) return error(kEnosys);
+  if (!ipc || !space) [[unlikely]] return error(kEnosys);
   Locked locked(ipc->sync());
   for (LinuxProcessState::ShmAttach& attach : p.linux_state().shm_attaches) {
     if (attach.size == 0 || attach.address != address) continue;
     const LinuxProcessState::ShmAttach was = attach;
     attach = LinuxProcessState::ShmAttach();
     uint8_t protection = 0;
-    if (!space->protection_at(was.address, &protection) || !space->unmap(was.address, was.size)) return error(kEinval);      // (the program had unmapped it itself)
+    if (!space->protection_at(was.address, &protection) || !space->unmap(was.address, was.size)) [[unlikely]] return error(kEinval);      // (the program had unmapped it itself)
     if (LinuxIpcManager::Segment* segment = by_id(ipc->segments, was.id)) {
       segment->detach_time = seconds_now(p);
       segment->last = uint32_t(p.id());
@@ -301,7 +301,7 @@ uint64_t sys_shmdt(Process& p, uint64_t address) {
 uint64_t sys_shmctl(Process& p, uint64_t id, uint64_t command, uint64_t buffer) {
   constexpr uint64_t kLock = 11, kUnlock = 12, kStat = 13, kInfo = 14, kStatAny = 15;
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEnosys);
+  if (!ipc) [[unlikely]] return error(kEnosys);
   command &= ~uint64_t{0x100};      // (IPC_64, which 32-bit programs set)
   Locked locked(ipc->sync());
   sweep_segments(*ipc);
@@ -329,27 +329,27 @@ uint64_t sys_shmctl(Process& p, uint64_t id, uint64_t command, uint64_t buffer) 
       writer.le64(pages);
       writer.zeros(24);
     }
-    if (!p.write_user(buffer, writer.written())) return error(kEfault);
+    if (!p.write_user(buffer, writer.written())) [[unlikely]] return error(kEfault);
     return highest;
   }
   LinuxIpcManager::Segment* segment = nullptr;
   if (command == kStat || command == kStatAny) {      // by its place in the table, for a program that lists them all
-    if (id >= LinuxIpcManager::kSegments || !ipc->segments[id].used) return error(kEinval);
+    if (id >= LinuxIpcManager::kSegments || !ipc->segments[id].used) [[unlikely]] return error(kEinval);
     segment = &ipc->segments[id];
   } else {
     segment = by_id(ipc->segments, id);
-    if (!segment) return error(kEinval);
+    if (!segment) [[unlikely]] return error(kEinval);
   }
   switch (command) {
     case kIpcStat: case kStat: case kStatAny: {
       uint8_t raw[112];
       ByteWriter writer{ByteView(raw, sizeof(raw))};
       write_segment(writer, *segment);
-      if (!writer.ok() || !p.write_user(buffer, writer.written())) return error(kEfault);
+      if (!writer.ok() || !p.write_user(buffer, writer.written())) [[unlikely]] return error(kEfault);
       return command == kIpcStat ? 0 : make_id(index_of(ipc->segments, segment), segment->permission);
     }
     case kIpcSet:
-      if (!read_permission(p, buffer, &segment->permission)) return error(kEfault);
+      if (!read_permission(p, buffer, &segment->permission)) [[unlikely]] return error(kEfault);
       segment->change_time = seconds_now(p);
       return 0;
     case kIpcRemove:
@@ -383,19 +383,19 @@ struct SemaphoreOperation {
 
 uint64_t sys_semget(Process& p, uint64_t key, uint64_t count, uint64_t flags) {
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEnosys);
-  if (int32_t(count) < 0 || uint32_t(count) > LinuxIpcManager::kSemsPerSet) return error(kEinval);
+  if (!ipc) [[unlikely]] return error(kEnosys);
+  if (int32_t(count) < 0 || uint32_t(count) > LinuxIpcManager::kSemsPerSet) [[unlikely]] return error(kEinval);
   Locked locked(ipc->sync());
   LinuxIpcManager::SemaphoreSet* set = nullptr;
   uint64_t failure = 0;
   switch (look_up(ipc->sets, uint32_t(key), flags, [](const LinuxIpcManager::SemaphoreSet&) { return false; }, &set, &failure)) {
     case Lookup::Failed: return failure;
     case Lookup::Found:
-      if (uint32_t(count) > set->count) return error(kEinval);
+      if (uint32_t(count) > set->count) [[unlikely]] return error(kEinval);
       return make_id(index_of(ipc->sets, set), set->permission);
     case Lookup::Make: break;
   }
-  if (uint32_t(count) == 0) return error(kEinval);
+  if (uint32_t(count) == 0) [[unlikely]] return error(kEinval);
   const LinuxIpcManager::Permission old = set->permission;
   *set = LinuxIpcManager::SemaphoreSet();
   set->permission = old;
@@ -408,13 +408,13 @@ uint64_t sys_semget(Process& p, uint64_t key, uint64_t count, uint64_t flags) {
 
 uint64_t sys_semtimedop(Process& p, uint64_t id, uint64_t operations, uint64_t count, uint64_t timeout) {
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEnosys);
-  if (count == 0) return error(kEinval);
-  if (count > LinuxIpcManager::kOperationsMax) return error(kE2big);
+  if (!ipc) [[unlikely]] return error(kEnosys);
+  if (count == 0) [[unlikely]] return error(kEinval);
+  if (count > LinuxIpcManager::kOperationsMax) [[unlikely]] return error(kE2big);
   SemaphoreOperation list[LinuxIpcManager::kOperationsMax];
   for (uint64_t i = 0; i < count; ++i) {      // struct sembuf: sem_num (unsigned short), sem_op (short), sem_flg (short)
     uint8_t raw[6];
-    if (!p.read_user(operations + i * 6, ByteView(raw, sizeof(raw)))) return error(kEfault);
+    if (!p.read_user(operations + i * 6, ByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
     ByteReader reader{ConstByteView(raw, sizeof(raw))};
     list[i].semaphore = reader.le16();
     list[i].change = int16_t(reader.le16());
@@ -515,7 +515,7 @@ uint64_t sys_semtimedop(Process& p, uint64_t id, uint64_t operations, uint64_t c
 uint64_t sys_semctl(Process& p, UserArch arch, uint64_t id, uint64_t semaphore, uint64_t command, uint64_t argument) {
   constexpr uint64_t kGetPid = 11, kGetValue = 12, kGetAll = 13, kGetWaitingMore = 14, kGetWaitingZero = 15, kSetValue = 16, kSetAll = 17, kStat = 18, kInfo = 19, kStatAny = 20;
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEnosys);
+  if (!ipc) [[unlikely]] return error(kEnosys);
   command &= ~uint64_t{0x100};
   Locked locked(ipc->sync());
   if (command == kIpcInfo || command == kInfo) {      // struct seminfo: ten ints
@@ -539,19 +539,19 @@ uint64_t sys_semctl(Process& p, UserArch arch, uint64_t id, uint64_t semaphore, 
     writer.le32(command == kInfo ? used_sets : 20);   // semusz (SEM_INFO: the sets in use)
     writer.le32(LinuxIpcManager::kSemaphoreMax);      // semvmx
     writer.le32(command == kInfo ? used_semaphores : LinuxIpcManager::kSemaphoreMax);      // semaem (SEM_INFO: the semaphores in use)
-    if (!p.write_user(argument, writer.written())) return error(kEfault);
+    if (!p.write_user(argument, writer.written())) [[unlikely]] return error(kEfault);
     return highest;
   }
   LinuxIpcManager::SemaphoreSet* set = nullptr;
   if (command == kStat || command == kStatAny) {
-    if (id >= LinuxIpcManager::kSemSets || !ipc->sets[id].used) return error(kEinval);
+    if (id >= LinuxIpcManager::kSemSets || !ipc->sets[id].used) [[unlikely]] return error(kEinval);
     set = &ipc->sets[id];
   } else {
     set = by_id(ipc->sets, id);
-    if (!set) return error(kEinval);
+    if (!set) [[unlikely]] return error(kEinval);
   }
   const bool one = command == kGetPid || command == kGetValue || command == kGetWaitingMore || command == kGetWaitingZero || command == kSetValue;
-  if (one && semaphore >= set->count) return error(kEinval);
+  if (one && semaphore >= set->count) [[unlikely]] return error(kEinval);
   switch (command) {
     case kIpcStat: case kStat: case kStatAny: {
       // struct semid64_ds: the permissions, sem_otime, sem_ctime, sem_nsems. x86-64 has an unused word after each of the two times; the other CPUs have none.
@@ -564,11 +564,11 @@ uint64_t sys_semctl(Process& p, UserArch arch, uint64_t id, uint64_t semaphore, 
       if (arch == UserArch::X86_64) writer.le64(0);
       writer.le64(set->count);
       writer.zeros(16);
-      if (!writer.ok() || !p.write_user(argument, writer.written())) return error(kEfault);
+      if (!writer.ok() || !p.write_user(argument, writer.written())) [[unlikely]] return error(kEfault);
       return command == kIpcStat ? 0 : make_id(index_of(ipc->sets, set), set->permission);
     }
     case kIpcSet:
-      if (!read_permission(p, argument, &set->permission)) return error(kEfault);
+      if (!read_permission(p, argument, &set->permission)) [[unlikely]] return error(kEfault);
       set->change_time = seconds_now(p);
       return 0;
     case kIpcRemove: {
@@ -591,7 +591,7 @@ uint64_t sys_semctl(Process& p, UserArch arch, uint64_t id, uint64_t semaphore, 
       return p.write_user(argument, writer.written()) ? 0 : error(kEfault);
     }
     case kSetValue: {
-      if (int32_t(argument) < 0 || uint32_t(argument) > LinuxIpcManager::kSemaphoreMax) return error(kErange);
+      if (int32_t(argument) < 0 || uint32_t(argument) > LinuxIpcManager::kSemaphoreMax) [[unlikely]] return error(kErange);
       set->value[semaphore] = uint16_t(argument);
       set->last[semaphore] = uint32_t(p.id());
       set->change_time = seconds_now(p);
@@ -601,12 +601,12 @@ uint64_t sys_semctl(Process& p, UserArch arch, uint64_t id, uint64_t semaphore, 
     }
     case kSetAll: {
       uint8_t raw[LinuxIpcManager::kSemsPerSet * 2];
-      if (!p.read_user(argument, ByteView(raw, uint64_t{set->count} * 2))) return error(kEfault);
+      if (!p.read_user(argument, ByteView(raw, uint64_t{set->count} * 2))) [[unlikely]] return error(kEfault);
       ByteReader reader{ConstByteView(raw, uint64_t{set->count} * 2)};
       uint16_t value[LinuxIpcManager::kSemsPerSet];
       for (uint32_t i = 0; i < set->count; ++i) {
         value[i] = reader.le16();
-        if (value[i] > LinuxIpcManager::kSemaphoreMax) return error(kErange);
+        if (value[i] > LinuxIpcManager::kSemaphoreMax) [[unlikely]] return error(kErange);
       }
       for (uint32_t i = 0; i < set->count; ++i) {
         set->value[i] = value[i];
@@ -693,7 +693,7 @@ void free_queue(LinuxIpcManager::Queue& queue) {
 
 uint64_t sys_msgget(Process& p, uint64_t key, uint64_t flags) {
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEnosys);
+  if (!ipc) [[unlikely]] return error(kEnosys);
   Locked locked(ipc->sync());
   LinuxIpcManager::Queue* queue = nullptr;
   uint64_t failure = 0;
@@ -703,7 +703,7 @@ uint64_t sys_msgget(Process& p, uint64_t key, uint64_t flags) {
     case Lookup::Make: break;
   }
   UniquePointer<ByteBuffer> data = UniquePointer<ByteBuffer>::make(ipc->allocator(), ipc->allocator());
-  if (!data) return error(kEnomem);
+  if (!data) [[unlikely]] return error(kEnomem);
   const LinuxIpcManager::Permission old = queue->permission;
   *queue = LinuxIpcManager::Queue();
   queue->permission = old;
@@ -717,14 +717,14 @@ uint64_t sys_msgget(Process& p, uint64_t key, uint64_t flags) {
 // msgsnd(id, struct msgbuf { long mtype; char mtext[size]; }*, size, flags)
 uint64_t sys_msgsnd(Process& p, uint64_t id, uint64_t message, uint64_t size, uint64_t flags) {
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEnosys);
-  if (size > LinuxIpcManager::kMessageMax) return error(kEinval);
+  if (!ipc) [[unlikely]] return error(kEnosys);
+  if (size > LinuxIpcManager::kMessageMax) [[unlikely]] return error(kEinval);
   ByteBuffer text(ipc->allocator());      // (the text, read before anything is locked)
-  if (!text.put_zeros(size)) return error(kEnomem);
+  if (!text.put_zeros(size)) [[unlikely]] return error(kEnomem);
   uint64_t type = 0;
-  if (!p.read_user_u64(message, &type)) return error(kEfault);
-  if (int64_t(type) <= 0) return error(kEinval);
-  if (size != 0 && !p.read_user(message + 8, text.writable_view())) return error(kEfault);
+  if (!p.read_user_u64(message, &type)) [[unlikely]] return error(kEfault);
+  if (int64_t(type) <= 0) [[unlikely]] return error(kEinval);
+  if (size != 0 && !p.read_user(message + 8, text.writable_view())) [[unlikely]] return error(kEfault);
   uint64_t result = 0;
   bool first = true;
   const uint32_t outcome = system_wait(p, ipc->sync(), ~uint64_t{0}, [&]() -> bool {
@@ -757,12 +757,12 @@ uint64_t sys_msgsnd(Process& p, uint64_t id, uint64_t message, uint64_t size, ui
 uint64_t sys_msgrcv(Process& p, uint64_t id, uint64_t message, uint64_t size, uint64_t type, uint64_t flags) {
   constexpr uint64_t kNoError = 010000, kExcept = 020000, kCopy = 040000;
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEnosys);
-  if (flags & kCopy) return error(kEnosys);      // (MSG_COPY is for checkpointing a process, which nothing here does)
-  if (int64_t(size) < 0) return error(kEinval);
+  if (!ipc) [[unlikely]] return error(kEnosys);
+  if (flags & kCopy) [[unlikely]] return error(kEnosys);      // (MSG_COPY is for checkpointing a process, which nothing here does)
+  if (int64_t(size) < 0) [[unlikely]] return error(kEinval);
   if ((flags & kExcept) && int64_t(type) <= 0) flags &= ~kExcept;
   ByteBuffer text(ipc->allocator());      // (what was taken, written to the program after the lock is let go)
-  if (!text.put_zeros(size < LinuxIpcManager::kMessageMax ? size : LinuxIpcManager::kMessageMax)) return error(kEnomem);
+  if (!text.put_zeros(size < LinuxIpcManager::kMessageMax ? size : LinuxIpcManager::kMessageMax)) [[unlikely]] return error(kEnomem);
   uint64_t result = 0, taken_type = 0, taken = 0;
   bool first = true;
   const uint32_t outcome = system_wait(p, ipc->sync(), ~uint64_t{0}, [&]() -> bool {
@@ -791,14 +791,14 @@ uint64_t sys_msgrcv(Process& p, uint64_t id, uint64_t message, uint64_t size, ui
   if (outcome != 0) return error(kEintr);
   if (int64_t(result) < 0) return result;
   // (the message is out of the queue by now: a buffer that cannot be written loses it, as on Linux)
-  if (!p.write_user_u64(message, taken_type) || (taken != 0 && !p.write_user(message + 8, text.view().first(taken)))) return error(kEfault);
+  if (!p.write_user_u64(message, taken_type) || (taken != 0 && !p.write_user(message + 8, text.view().first(taken)))) [[unlikely]] return error(kEfault);
   return result;
 }
 
 uint64_t sys_msgctl(Process& p, uint64_t id, uint64_t command, uint64_t buffer) {
   constexpr uint64_t kStat = 11, kInfo = 12, kStatAny = 13;
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEnosys);
+  if (!ipc) [[unlikely]] return error(kEnosys);
   command &= ~uint64_t{0x100};
   Locked locked(ipc->sync());
   if (command == kIpcInfo || command == kInfo) {      // struct msginfo: seven ints and a short
@@ -820,16 +820,16 @@ uint64_t sys_msgctl(Process& p, uint64_t id, uint64_t command, uint64_t buffer) 
     writer.le32(16);                                                              // msgssz
     writer.le32(command == kInfo ? bytes : LinuxIpcManager::kQueueBytes);         // msgtql (MSG_INFO: their bytes)
     writer.le16(0xFFFF);                                                          // msgseg
-    if (!p.write_user(buffer, ConstByteView(raw, sizeof(raw)))) return error(kEfault);
+    if (!p.write_user(buffer, ConstByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
     return highest;
   }
   LinuxIpcManager::Queue* queue = nullptr;
   if (command == kStat || command == kStatAny) {
-    if (id >= LinuxIpcManager::kQueues || !ipc->queues[id].used) return error(kEinval);
+    if (id >= LinuxIpcManager::kQueues || !ipc->queues[id].used) [[unlikely]] return error(kEinval);
     queue = &ipc->queues[id];
   } else {
     queue = by_id(ipc->queues, id);
-    if (!queue) return error(kEinval);
+    if (!queue) [[unlikely]] return error(kEinval);
   }
   switch (command) {
     case kIpcStat: case kStat: case kStatAny: {      // struct msqid64_ds
@@ -845,14 +845,14 @@ uint64_t sys_msgctl(Process& p, uint64_t id, uint64_t command, uint64_t buffer) 
       writer.le32(queue->last_sender);
       writer.le32(queue->last_receiver);
       writer.zeros(16);
-      if (!writer.ok() || !p.write_user(buffer, writer.written())) return error(kEfault);
+      if (!writer.ok() || !p.write_user(buffer, writer.written())) [[unlikely]] return error(kEfault);
       return command == kIpcStat ? 0 : make_id(index_of(ipc->queues, queue), queue->permission);
     }
     case kIpcSet: {
       uint64_t limit = 0;
-      if (!p.read_user_u64(buffer + 88, &limit)) return error(kEfault);
-      if (limit > 64 * LinuxIpcManager::kQueueBytes) return error(kEinval);
-      if (!read_permission(p, buffer, &queue->permission)) return error(kEfault);
+      if (!p.read_user_u64(buffer + 88, &limit)) [[unlikely]] return error(kEfault);
+      if (limit > 64 * LinuxIpcManager::kQueueBytes) [[unlikely]] return error(kEinval);
+      if (!read_permission(p, buffer, &queue->permission)) [[unlikely]] return error(kEfault);
       if (limit != 0) queue->limit = limit;
       queue->change_time = seconds_now(p);
       ipc->sync().notify_all();
@@ -922,13 +922,13 @@ void mq_descriptor_gone(uint64_t link, uint32_t) {
 uint64_t read_queue_name(Process& p, uint64_t address, char (&name)[LinuxIpcManager::kQueueNameBytes], uint32_t* size) {
   for (uint32_t i = 0; i < LinuxIpcManager::kQueueNameBytes; ++i) {
     uint8_t c = 0;
-    if (!p.read_user(address + i, ByteView(&c, 1))) return failure(kEfault2);
+    if (!p.read_user(address + i, ByteView(&c, 1))) [[unlikely]] return failure(kEfault2);
     if (c == 0) {
-      if (i == 0) return failure(kEinval2);
+      if (i == 0) [[unlikely]] return failure(kEinval2);
       *size = i;
       return 0;
     }
-    if (c == '/') return failure(kEinval2);
+    if (c == '/') [[unlikely]] return failure(kEinval2);
     name[i] = char(c);
   }
   return failure(kEnametoolong);
@@ -949,8 +949,8 @@ uint64_t read_deadline(Process& p, uint64_t address, uint64_t* wait_ns) {
   *wait_ns = ~uint64_t{0};
   if (address == 0) return 0;
   uint64_t seconds = 0, nanoseconds = 0;
-  if (!p.read_user_u64(address, &seconds) || !p.read_user_u64(address + 8, &nanoseconds)) return failure(kEfault2);
-  if (int64_t(seconds) < 0 || nanoseconds >= 1000000000u) return failure(kEinval2);
+  if (!p.read_user_u64(address, &seconds) || !p.read_user_u64(address + 8, &nanoseconds)) [[unlikely]] return failure(kEfault2);
+  if (int64_t(seconds) < 0 || nanoseconds >= 1000000000u) [[unlikely]] return failure(kEinval2);
   const uint64_t at = seconds > (~uint64_t{0} - 999999999u) / 1000000000u ? ~uint64_t{0} - 1 : seconds * 1000000000u + nanoseconds;
   const uint64_t now = p.host().realtime_ns();
   *wait_ns = at > now ? at - now : 0;
@@ -973,15 +973,15 @@ void mq_readiness_locked(uint64_t link, uint32_t mode, bool* readable, bool* wri
 uint64_t sys_mq_open(Process& p, uint64_t name_address, uint64_t flags, uint64_t mode, uint64_t attributes) {
   constexpr uint64_t kAccess = 3, kCreate = 0x40, kExclusive = 0x80, kNonBlock = 0x800, kCloseOnExec = 0x80000;
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return failure(kEnosys2);
-  if ((flags & kAccess) == 3) return failure(kEinval2);
+  if (!ipc) [[unlikely]] return failure(kEnosys2);
+  if ((flags & kAccess) == 3) [[unlikely]] return failure(kEinval2);
   char name[LinuxIpcManager::kQueueNameBytes] = {};
   uint32_t name_size = 0;
   if (const uint64_t r = read_queue_name(p, name_address, name, &name_size); r != 0) return r;
   uint64_t capacity = LinuxIpcManager::kNamedMessagesDefault, message_bytes = LinuxIpcManager::kNamedMessageBytesDefault;
   if ((flags & kCreate) && attributes != 0) {
-    if (!p.read_user_u64(attributes + 8, &capacity) || !p.read_user_u64(attributes + 16, &message_bytes)) return failure(kEfault2);
-    if (capacity == 0 || capacity > LinuxIpcManager::kNamedMessagesMax || message_bytes == 0 || message_bytes > LinuxIpcManager::kNamedMessageBytesMax) return failure(kEinval2);
+    if (!p.read_user_u64(attributes + 8, &capacity) || !p.read_user_u64(attributes + 16, &message_bytes)) [[unlikely]] return failure(kEfault2);
+    if (capacity == 0 || capacity > LinuxIpcManager::kNamedMessagesMax || message_bytes == 0 || message_bytes > LinuxIpcManager::kNamedMessageBytesMax) [[unlikely]] return failure(kEinval2);
   }
   UnixSocketManager::set_link_release_hook(UnixType::MessageQueue, mq_descriptor_gone);
   uint64_t link = 0;
@@ -994,9 +994,9 @@ uint64_t sys_mq_open(Process& p, uint64_t name_address, uint64_t flags, uint64_t
       if (!(flags & kCreate)) return failure(kEnoent2);
       for (LinuxIpcManager::NamedQueue& candidate : ipc->named)
         if (!candidate.used) { queue = &candidate; break; }
-      if (!queue) return failure(kEnospc2);
+      if (!queue) [[unlikely]] return failure(kEnospc2);
       UniquePointer<ByteBuffer> data = UniquePointer<ByteBuffer>::make(ipc->allocator(), ipc->allocator());
-      if (!data) return failure(kEnomem2);
+      if (!data) [[unlikely]] return failure(kEnomem2);
       const uint16_t sequence = queue->permission.sequence;
       *queue = LinuxIpcManager::NamedQueue();
       queue->permission.sequence = sequence;
@@ -1022,7 +1022,7 @@ uint64_t sys_mq_open(Process& p, uint64_t name_address, uint64_t flags, uint64_t
 
 uint64_t sys_mq_unlink(Process& p, uint64_t name_address) {
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return failure(kEnosys2);
+  if (!ipc) [[unlikely]] return failure(kEnosys2);
   char name[LinuxIpcManager::kQueueNameBytes] = {};
   uint32_t name_size = 0;
   if (const uint64_t r = read_queue_name(p, name_address, name, &name_size); r != 0) return r;
@@ -1036,16 +1036,16 @@ uint64_t sys_mq_unlink(Process& p, uint64_t name_address) {
 
 uint64_t sys_mq_timedsend(Process& p, uint64_t fd, uint64_t message, uint64_t size, uint64_t priority, uint64_t timeout) {
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return failure(kEnosys2);
+  if (!ipc) [[unlikely]] return failure(kEnosys2);
   uint64_t link = 0;
   uint32_t mode = 0;
   bool non_blocking = false;
-  if (linked_of(p, fd, UnixType::MessageQueue, &link, &mode, &non_blocking) < 0 || mode == 0) return failure(kEbadf);
-  if (uint32_t(priority) >= kPriorityMax) return failure(kEinval2);
-  if (size > LinuxIpcManager::kNamedMessageBytesMax) return failure(kEmsgsize);
+  if (linked_of(p, fd, UnixType::MessageQueue, &link, &mode, &non_blocking) < 0 || mode == 0) [[unlikely]] return failure(kEbadf);
+  if (uint32_t(priority) >= kPriorityMax) [[unlikely]] return failure(kEinval2);
+  if (size > LinuxIpcManager::kNamedMessageBytesMax) [[unlikely]] return failure(kEmsgsize);
   ByteBuffer text(ipc->allocator());
-  if (!text.put_zeros(size)) return failure(kEnomem2);
-  if (size != 0 && !p.read_user(message, text.writable_view())) return failure(kEfault2);
+  if (!text.put_zeros(size)) [[unlikely]] return failure(kEnomem2);
+  if (size != 0 && !p.read_user(message, text.writable_view())) [[unlikely]] return failure(kEfault2);
   uint64_t wait_ns = 0;
   if (const uint64_t r = read_deadline(p, timeout, &wait_ns); r != 0 && !non_blocking) return r;
   uint64_t result = 0;
@@ -1097,11 +1097,11 @@ uint64_t sys_mq_timedsend(Process& p, uint64_t fd, uint64_t message, uint64_t si
 
 uint64_t sys_mq_timedreceive(Process& p, uint64_t fd, uint64_t message, uint64_t size, uint64_t priority_address, uint64_t timeout) {
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return failure(kEnosys2);
+  if (!ipc) [[unlikely]] return failure(kEnosys2);
   uint64_t link = 0;
   uint32_t mode = 0;
   bool non_blocking = false;
-  if (linked_of(p, fd, UnixType::MessageQueue, &link, &mode, &non_blocking) < 0 || mode == 1) return failure(kEbadf);
+  if (linked_of(p, fd, UnixType::MessageQueue, &link, &mode, &non_blocking) < 0 || mode == 1) [[unlikely]] return failure(kEbadf);
   uint64_t wait_ns = 0;
   if (const uint64_t r = read_deadline(p, timeout, &wait_ns); r != 0 && !non_blocking) return r;
   ByteBuffer text(ipc->allocator());
@@ -1140,12 +1140,12 @@ uint64_t sys_mq_timedreceive(Process& p, uint64_t fd, uint64_t message, uint64_t
     return failure(outcome == 2 ? kEintr2 : non_blocking ? kEagain2 : kEtimedout);
   }
   if (int64_t(result) < 0) return result;
-  if (result != 0 && !p.write_user(message, text.view())) return failure(kEfault2);
+  if (result != 0 && !p.write_user(message, text.view())) [[unlikely]] return failure(kEfault2);
   if (priority_address != 0) {
     uint8_t raw[4];
     ByteWriter writer{ByteView(raw, sizeof(raw))};
     writer.le32(taken_priority);
-    if (!p.write_user(priority_address, ConstByteView(raw, sizeof(raw)))) return failure(kEfault2);
+    if (!p.write_user(priority_address, ConstByteView(raw, sizeof(raw)))) [[unlikely]] return failure(kEfault2);
   }
   return result;
 }
@@ -1153,25 +1153,25 @@ uint64_t sys_mq_timedreceive(Process& p, uint64_t fd, uint64_t message, uint64_t
 // mq_notify(fd, struct sigevent*): one process at a time may ask to be told, once, when a message comes to the empty queue. Null takes the request back.
 uint64_t sys_mq_notify(Process& p, uint64_t fd, uint64_t event) {
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return failure(kEnosys2);
+  if (!ipc) [[unlikely]] return failure(kEnosys2);
   uint64_t link = 0;
   uint32_t mode = 0;
-  if (linked_of(p, fd, UnixType::MessageQueue, &link, &mode) < 0) return failure(kEbadf);
+  if (linked_of(p, fd, UnixType::MessageQueue, &link, &mode) < 0) [[unlikely]] return failure(kEbadf);
   uint32_t signal = 0, notify = 0;
   if (event != 0) {
     uint8_t raw[16];
-    if (!p.read_user(event, ByteView(raw, sizeof(raw)))) return failure(kEfault2);
+    if (!p.read_user(event, ByteView(raw, sizeof(raw)))) [[unlikely]] return failure(kEfault2);
     ByteReader reader{ConstByteView(raw, sizeof(raw))};
     reader.skip(8);
     signal = reader.le32();
     notify = reader.le32();
     // (SIGEV_THREAD is done by the C library with a socket of a kind that is not here: it is refused, and the library reports that)
-    if (notify != 0 && notify != 1) return failure(kEinval2);
-    if (notify == 0 && (signal == 0 || signal > 64)) return failure(kEinval2);
+    if (notify != 0 && notify != 1) [[unlikely]] return failure(kEinval2);
+    if (notify == 0 && (signal == 0 || signal > 64)) [[unlikely]] return failure(kEinval2);
   }
   MqLocked locked(ipc->sync());
   LinuxIpcManager::NamedQueue* queue = mq_by_link(*ipc, link);
-  if (!queue) return failure(kEbadf);
+  if (!queue) [[unlikely]] return failure(kEbadf);
   if (event == 0) {
     if (queue->notify_process == p.id()) { queue->notify_process = 0; queue->notify_signal = 0; }
     return 0;
@@ -1185,15 +1185,15 @@ uint64_t sys_mq_notify(Process& p, uint64_t fd, uint64_t event) {
 uint64_t sys_mq_getsetattr(Process& p, uint64_t fd, uint64_t new_attributes, uint64_t old_attributes) {
   constexpr uint64_t kNonBlock = 0x800;
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return failure(kEnosys2);
+  if (!ipc) [[unlikely]] return failure(kEnosys2);
   uint64_t link = 0;
   uint32_t mode = 0;
   bool non_blocking = false;
-  if (linked_of(p, fd, UnixType::MessageQueue, &link, &mode, &non_blocking) < 0) return failure(kEbadf);
+  if (linked_of(p, fd, UnixType::MessageQueue, &link, &mode, &non_blocking) < 0) [[unlikely]] return failure(kEbadf);
   uint64_t new_flags = 0;
   if (new_attributes != 0) {
-    if (!p.read_user_u64(new_attributes, &new_flags)) return failure(kEfault2);
-    if (new_flags & ~kNonBlock) return failure(kEinval2);
+    if (!p.read_user_u64(new_attributes, &new_flags)) [[unlikely]] return failure(kEfault2);
+    if (new_flags & ~kNonBlock) [[unlikely]] return failure(kEinval2);
   }
   if (old_attributes != 0) {
     uint8_t raw[64] = {};
@@ -1201,13 +1201,13 @@ uint64_t sys_mq_getsetattr(Process& p, uint64_t fd, uint64_t new_attributes, uin
     {
       MqLocked locked(ipc->sync());
       const LinuxIpcManager::NamedQueue* queue = mq_by_link(*ipc, link);
-      if (!queue) return failure(kEbadf);
+      if (!queue) [[unlikely]] return failure(kEbadf);
       writer.le64(non_blocking ? kNonBlock : 0);
       writer.le64(queue->capacity);
       writer.le64(queue->message_bytes);
       writer.le64(queue->messages);
     }
-    if (!p.write_user(old_attributes, ConstByteView(raw, sizeof(raw)))) return failure(kEfault2);
+    if (!p.write_user(old_attributes, ConstByteView(raw, sizeof(raw)))) [[unlikely]] return failure(kEfault2);
   }
   if (new_attributes != 0) set_linked_non_blocking(p, fd, (new_flags & kNonBlock) != 0);
   return 0;

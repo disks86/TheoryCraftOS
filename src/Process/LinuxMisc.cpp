@@ -35,21 +35,21 @@ constexpr uint64_t kPage = AddressSpace::kPageSize;
 bool write_node_mask(Process& p, uint64_t address, uint64_t max_node, bool node_zero) {
   const uint64_t words = (max_node + 63) / 64;
   for (uint64_t i = 0; i < words; ++i)
-    if (!p.write_user_u64(address + i * 8, i == 0 && node_zero ? 1 : 0)) return false;
+    if (!p.write_user_u64(address + i * 8, i == 0 && node_zero ? 1 : 0)) [[unlikely]] return false;
   return true;
 }
 
 // A node mask a program hands in names only node 0 (or nothing): this machine has one.
 uint64_t check_node_mask(Process& p, uint64_t address, uint64_t max_node) {
   if (address == 0 || max_node == 0) return 0;
-  if (max_node > 64 * 1024) return error(kEinval);
+  if (max_node > 64 * 1024) [[unlikely]] return error(kEinval);
   const uint64_t words = (max_node + 63) / 64;
   for (uint64_t i = 0; i < words; ++i) {
     uint64_t word = 0;
-    if (!p.read_user_u64(address + i * 8, &word)) return error(kEfault);
+    if (!p.read_user_u64(address + i * 8, &word)) [[unlikely]] return error(kEfault);
     const uint64_t bits = i + 1 == words && (max_node % 64) != 0 ? max_node % 64 : 64;
     if (bits < 64) word &= (uint64_t{1} << bits) - 1;
-    if ((i == 0 ? word & ~uint64_t{1} : word) != 0) return error(kEinval);
+    if ((i == 0 ? word & ~uint64_t{1} : word) != 0) [[unlikely]] return error(kEinval);
   }
   return 0;
 }
@@ -66,38 +66,38 @@ bool policy_known(uint64_t mode) { return (mode & 0xFF) <= 6 && (mode & ~uint64_
 // get_mempolicy(int* mode, unsigned long* nodemask, maxnode, addr, flags)
 uint64_t sys_get_mempolicy(Process& p, uint64_t mode, uint64_t nodemask, uint64_t max_node, uint64_t address, uint64_t flags) {
   constexpr uint64_t kNode = 1, kAddress = 2, kMemsAllowed = 4;
-  if ((flags & ~(kNode | kAddress | kMemsAllowed)) != 0) return error(kEinval);
-  if ((flags & kMemsAllowed) && (flags & (kNode | kAddress))) return error(kEinval);
-  if (nodemask != 0 && max_node > 64 * 1024) return error(kEinval);
+  if ((flags & ~(kNode | kAddress | kMemsAllowed)) != 0) [[unlikely]] return error(kEinval);
+  if ((flags & kMemsAllowed) && (flags & (kNode | kAddress))) [[unlikely]] return error(kEinval);
+  if (nodemask != 0 && max_node > 64 * 1024) [[unlikely]] return error(kEinval);
   if (flags & kAddress) {      // (the policy, or with MPOL_F_NODE the node, of the memory at an address: it has to be the program's)
     uint8_t protection = 0;
-    if (!p.address_space() || !p.address_space()->protection_at(address, &protection)) return error(kEfault);
-  } else if (address != 0) {
+    if (!p.address_space() || !p.address_space()->protection_at(address, &protection)) [[unlikely]] return error(kEfault);
+  } else if (address != 0) [[unlikely]] {
     return error(kEinval);
   }
   if (mode != 0) {      // MPOL_DEFAULT, or node 0
     uint8_t raw[4] = {};
-    if (!p.write_user(mode, ConstByteView(raw, sizeof(raw)))) return error(kEfault);
+    if (!p.write_user(mode, ConstByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
   }
-  if (nodemask != 0 && !write_node_mask(p, nodemask, max_node, (flags & kMemsAllowed) != 0)) return error(kEfault);
+  if (nodemask != 0 && !write_node_mask(p, nodemask, max_node, (flags & kMemsAllowed) != 0)) [[unlikely]] return error(kEfault);
   return 0;
 }
 
 uint64_t sys_set_mempolicy(Process& p, uint64_t mode, uint64_t nodemask, uint64_t max_node) {
-  if (!policy_known(mode)) return error(kEinval);
+  if (!policy_known(mode)) [[unlikely]] return error(kEinval);
   return check_node_mask(p, nodemask, max_node);
 }
 
 // mbind(addr, len, mode, nodemask, maxnode, flags)
 uint64_t sys_mbind(Process& p, uint64_t address, uint64_t length, uint64_t mode, uint64_t nodemask, uint64_t max_node, uint64_t flags) {
-  if ((address & (kPage - 1)) != 0 || !policy_known(mode) || (flags & ~uint64_t{7}) != 0) return error(kEinval);
-  if (length > ~uint64_t{0} - address) return error(kEinval);
+  if ((address & (kPage - 1)) != 0 || !policy_known(mode) || (flags & ~uint64_t{7}) != 0) [[unlikely]] return error(kEinval);
+  if (length > ~uint64_t{0} - address) [[unlikely]] return error(kEinval);
   return check_node_mask(p, nodemask, max_node);
 }
 
 // set_mempolicy_home_node(start, len, home_node, flags)
 uint64_t sys_set_mempolicy_home_node(Process&, uint64_t address, uint64_t length, uint64_t node, uint64_t flags) {
-  if ((address & (kPage - 1)) != 0 || flags != 0 || node != 0 || length > ~uint64_t{0} - address) return error(kEinval);
+  if ((address & (kPage - 1)) != 0 || flags != 0 || node != 0 || length > ~uint64_t{0} - address) [[unlikely]] return error(kEinval);
   return 0;
 }
 
@@ -111,19 +111,19 @@ uint64_t sys_migrate_pages(Process& p, uint64_t pid, uint64_t max_node, uint64_t
 // move_pages(pid, count, void** pages, int* nodes, int* status, flags): each page's status is the node it is on (0), -EFAULT where there is no page, or
 // -ENODEV where it was asked to go to a node that is not there.
 uint64_t sys_move_pages(Process& p, uint64_t pid, uint64_t count, uint64_t pages, uint64_t nodes, uint64_t status, uint64_t flags) {
-  if ((flags & ~uint64_t{6}) != 0) return error(kEinval);      // MPOL_MF_MOVE, MPOL_MF_MOVE_ALL
+  if ((flags & ~uint64_t{6}) != 0) [[unlikely]] return error(kEinval);      // MPOL_MF_MOVE, MPOL_MF_MOVE_ALL
   if (pid != 0 && pid != p.id()) return not_this_process(p, pid);
-  if (count > (uint64_t{1} << 24)) return error(kEinval);
+  if (count > (uint64_t{1} << 24)) [[unlikely]] return error(kEinval);
   AddressSpace* space = p.address_space();
   for (uint64_t i = 0; i < count; ++i) {
     uint64_t page = 0;
-    if (!p.read_user_u64(pages + i * 8, &page)) return error(kEfault);
+    if (!p.read_user_u64(pages + i * 8, &page)) [[unlikely]] return error(kEfault);
     int32_t result = 0;
     uint8_t protection = 0;
     if (!space || !space->protection_at(page, &protection)) result = -static_cast<int32_t>(kEfault);
     if (nodes != 0) {
       uint8_t raw[4];
-      if (!p.read_user(nodes + i * 4, ByteView(raw, sizeof(raw)))) return error(kEfault);
+      if (!p.read_user(nodes + i * 4, ByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
       ByteReader reader{ConstByteView(raw, sizeof(raw))};
       if (reader.le32() != 0) result = -static_cast<int32_t>(kEnodev);
     }
@@ -131,7 +131,7 @@ uint64_t sys_move_pages(Process& p, uint64_t pid, uint64_t count, uint64_t pages
       uint8_t raw[4];
       ByteWriter writer{ByteView(raw, sizeof(raw))};
       writer.le32(static_cast<uint32_t>(result));
-      if (!p.write_user(status + i * 4, ConstByteView(raw, sizeof(raw)))) return error(kEfault);
+      if (!p.write_user(status + i * 4, ConstByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
     }
   }
   return 0;
@@ -140,7 +140,7 @@ uint64_t sys_move_pages(Process& p, uint64_t pid, uint64_t count, uint64_t pages
 // --- protection keys: the processors this runs on, as far as the programs are told, have none ------------------------------------------------------------
 
 uint64_t sys_pkey_alloc(Process&, uint64_t flags, uint64_t access) {
-  if (flags != 0 || (access & ~uint64_t{3}) != 0) return error(kEinval);
+  if (flags != 0 || (access & ~uint64_t{3}) != 0) [[unlikely]] return error(kEinval);
   return error(kEnospc);      // (what Linux answers on a processor without them)
 }
 
@@ -150,17 +150,17 @@ uint64_t sys_pkey_free(Process&, uint64_t) { return error(kEinval); }
 
 uint64_t sys_kcmp(Process& p, uint64_t pid1, uint64_t pid2, uint64_t type, uint64_t index1, uint64_t index2) {
   constexpr uint64_t kFile = 0, kSysvSem = 6, kEpollTfd = 7;
-  if (type > kEpollTfd) return error(kEinval);
+  if (type > kEpollTfd) [[unlikely]] return error(kEinval);
   if (pid1 != p.id()) return not_this_process(p, pid1);
   if (pid2 != p.id()) return not_this_process(p, pid2);
-  if (type == kEpollTfd) return error(kEinval);      // (a descriptor inside an epoll instance: not kept in a form that can be compared)
+  if (type == kEpollTfd) [[unlikely]] return error(kEinval);      // (a descriptor inside an epoll instance: not kept in a form that can be compared)
   if (type != kFile) {
     (void)kSysvSem;
     return 0;      // its own memory, descriptor table, file system state, signal handlers, I/O context and semaphore undo list: the same as its own
   }
   ProcessFiles& files = p.files();
   const DescriptorKind kind1 = files.kind(index1), kind2 = files.kind(index2);
-  if (kind1 == DescriptorKind::Closed || kind2 == DescriptorKind::Closed) return error(kEbadf);
+  if (kind1 == DescriptorKind::Closed || kind2 == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
   // Two descriptors are one open file when dup() made one from the other: then they share the object (a file) or the token (anything else).
   const OpenObject* object1 = files.object(index1);
   const OpenObject* object2 = files.object(index2);
@@ -177,7 +177,7 @@ uint64_t sys_kcmp(Process& p, uint64_t pid1, uint64_t pid2, uint64_t type, uint6
 
 uint64_t sys_process_vm(Process& p, uint64_t pid, uint64_t local, uint64_t local_count, uint64_t remote, uint64_t remote_count, uint64_t flags, bool write) {
   constexpr uint64_t kMostVectors = 1024;
-  if (flags != 0 || local_count > kMostVectors || remote_count > kMostVectors) return error(kEinval);
+  if (flags != 0 || local_count > kMostVectors || remote_count > kMostVectors) [[unlikely]] return error(kEinval);
   if (pid != p.id()) return not_this_process(p, pid);
   // Both lists are walked side by side; bytes go from the remote one to the local one (read) or the other way (write).
   struct Cursor { uint64_t list, count, index = 0, base = 0, left = 0; };
@@ -213,12 +213,12 @@ uint64_t sys_process_vm(Process& p, uint64_t pid, uint64_t local, uint64_t local
 // read through the block cache below the file systems), so none are: five zeros.
 
 uint64_t sys_cachestat(Process& p, uint64_t fd, uint64_t range, uint64_t out, uint64_t flags) {
-  if (flags != 0) return error(kEinval);
+  if (flags != 0) [[unlikely]] return error(kEinval);
   const DescriptorKind kind = p.files().kind(fd);
-  if (kind == DescriptorKind::Closed) return error(kEbadf);
-  if (kind != DescriptorKind::File) return error(kEbadf);
+  if (kind == DescriptorKind::Closed) [[unlikely]] return error(kEbadf);
+  if (kind != DescriptorKind::File) [[unlikely]] return error(kEbadf);
   uint64_t offset = 0, length = 0;
-  if (!p.read_user_u64(range, &offset) || !p.read_user_u64(range + 8, &length)) return error(kEfault);
+  if (!p.read_user_u64(range, &offset) || !p.read_user_u64(range + 8, &length)) [[unlikely]] return error(kEfault);
   uint8_t raw[40] = {};
   return p.write_user(out, ConstByteView(raw, sizeof(raw))) ? 0 : error(kEfault);
 }

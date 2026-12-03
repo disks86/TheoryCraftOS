@@ -66,7 +66,7 @@ bool Mpu401Output::initialize() {
   bool reset_ok = false;
   for (int attempt = 0; attempt < 2 && !reset_ok; ++attempt) reset_ok = write_command(kCommandReset) && expect_ack();
   if (!reset_ok) return false;
-  if (!write_command(kCommandUart)) return false;   // UART mode: bytes go out as they are written
+  if (!write_command(kCommandUart)) [[unlikely]] return false;   // UART mode: bytes go out as they are written
   expect_ack();   // (some interfaces do not answer in this state)
   present_ = true;
   return true;

@@ -552,7 +552,7 @@ bool GlContext::draw_through_stages(ProgramObj& p, uint32_t mode, int32_t count,
   if (p.has_extra() && !stages.begin()) { set_error(0x505); return false; }
   const uint32_t slots = p.vs_record_slots;
   List<uint32_t> records(a_);
-  if (!records.reserve(uint64_t{slots ? slots : 1} * 32)) { set_error(0x505); return false; }
+  if (!records.reserve(uint64_t{slots ? slots : 1} * 32)) [[unlikely]] { set_error(0x505); return false; }
   for (uint32_t i = 0; i < (slots ? slots : 1) * 32; ++i) records.push_back(0);
   bool ok = true;
   for (int32_t inst = 0; inst < instances && ok; ++inst) {
@@ -636,7 +636,7 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
     if (!eb) { set_error(INVALID_OPERATION); return false; }
     const uint32_t sz = index_type == 0x1401 ? 1 : (index_type == 0x1403 ? 2 : 4);
     if (index_offset % sz) { set_error(INVALID_OPERATION); return false; }
-    if (index_offset > eb->data.size() || uint64_t{static_cast<uint32_t>(count)} * sz > eb->data.size() - index_offset) { set_error(INVALID_OPERATION); return false; }
+    if (index_offset > eb->data.size() || uint64_t{static_cast<uint32_t>(count)} * sz > eb->data.size() - index_offset) [[unlikely]] { set_error(INVALID_OPERATION); return false; }
     idx = eb->data.view().data() + index_offset;
     const uint32_t fixed_restart = index_type == 0x1401 ? 0xFF : (index_type == 0x1403 ? 0xFFFF : 0xFFFFFFFFu);
     const bool restarts = !desktop.active || desktop.primitive_restart || desktop.primitive_restart_fixed;
@@ -673,7 +673,7 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
       const uint32_t esize = attrib_type_size(at.type) * at.size;
       const uint32_t stride = at.stride ? at.stride : esize;
       const uint64_t last = at.divisor ? (static_cast<uint64_t>(instances) - 1) / at.divisor + desktop.base_instance : max_index;
-      if (at.offset + last * stride + (at.type == 0x8368 || at.type == 0x8D9F ? 4 : esize) > b->data.size()) { set_error(INVALID_OPERATION); return false; }
+      if (at.offset + last * stride + (at.type == 0x8368 || at.type == 0x8D9F ? 4 : esize) > b->data.size()) [[unlikely]] { set_error(INVALID_OPERATION); return false; }
     }
   }
 
@@ -734,12 +734,12 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
   // (the same for the vertex stage)
   List<uint32_t> vinitial(a_);
   vm.reset_privates();
-  if (!vinitial.reserve(vmod.private_slots)) { set_error(0x505); return false; }
+  if (!vinitial.reserve(vmod.private_slots)) [[unlikely]] { set_error(0x505); return false; }
   for (uint32_t i = 0; i < vmod.private_slots; ++i) vinitial.push_back(vm.private_region()[i]);
 
   // Transform feedback and the primitive queries; with feedback on, the draw's primitives must be what glBeginTransformFeedback said (desktop GL: of the last stage).
   TfRecorder tf(*this, *p);
-  if (!tf.ok()) { set_error(0x505); return false; }
+  if (!tf.ok()) [[unlikely]] { set_error(0x505); return false; }
   if (tf_active_ && desktop.active) {
     const uint32_t made = p->tf_primitive != 0xFFFFFFFFu ? p->tf_primitive : (mode == 0 ? 0u : (mode <= 3 || mode == 0xA || mode == 0xB ? 1u : 4u));
     if (made != current_tf()->primitive) { set_error(INVALID_OPERATION); return false; }
@@ -753,7 +753,7 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
   struct Cached { int64_t key; gpu::RVertex v; };
   List<Cached> cache(a_);
   constexpr uint32_t kCache = 64;
-  if (!cache.reserve(kCache)) { set_error(0x505); return false; }
+  if (!cache.reserve(kCache)) [[unlikely]] { set_error(0x505); return false; }
   for (uint32_t i = 0; i < kCache; ++i) { Cached e; e.key = -1; cache.push_back(e); }
   uint32_t cur_instance = 0xFFFFFFFFu;
 

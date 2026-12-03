@@ -28,7 +28,7 @@ Scheduler::Scheduler(hardware::ICentralProcessingUnit& cpu, allocators::IAllocat
 }
 
 bool Scheduler::submit(TaskFunction fn, void* context, TaskQueue queue, int32_t io_device) {
-  if (!fn) return false;
+  if (!fn) [[unlikely]] return false;
   ScopedLock guard(lock_);
   return (queue == TaskQueue::HighPerformance ? high_ : efficiency_).enqueue(Task{fn, context, io_device});
 }

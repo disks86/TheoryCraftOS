@@ -200,7 +200,7 @@ uint64_t VirtioGpu::submit_async(uint32_t context, ConstByteView commands, uint3
 
 bool VirtioGpu::submit_virgl_unanswered(ConstByteView commands) {
   if (!ready_ || alone_ || (commands.size() & 3) || commands.size() > max_submit_bytes()) return false;
-  if (control_.size() < 2 + 2 * kAsyncSlots) return false;
+  if (control_.size() < 2 + 2 * kAsyncSlots) [[unlikely]] return false;
   if (!lock_for_command()) return false;
   struct Release {
     kernel::Mutex& mutex;
@@ -230,7 +230,7 @@ bool VirtioGpu::submit_virgl_unanswered(ConstByteView commands) {
   ByteWriter out(s.buffer.first(request_bytes));
   out.bytes(as_bytes(head));
   out.bytes(commands);
-  if (!out.ok()) return false;
+  if (!out.ok()) [[unlikely]] return false;
   s.fence = 0;   // (no fence: fence_signaled never looks for it)
   s.request_bytes = static_cast<uint32_t>(request_bytes);
   __atomic_store_n(&work_sent_, work_sent_ + 1, __ATOMIC_RELEASE);   // (a 3D command of the virgl context: see execute())
@@ -283,7 +283,7 @@ bool VirtioGpu::enable_interrupts() {
   io_device_ = kernel::register_io_device("virtio-gpu", static_cast<int32_t>(core));
   if (!kernel::set_device_interrupt_handler(kernel::kVectorVirtioGpu, io_device_, &VirtioGpu::on_interrupt, this))
     kernel::set_interrupt_handler(kernel::kVectorVirtioGpu, &VirtioGpu::on_interrupt, this);
-  if (!transport_->enable_msix(kernel::kVectorVirtioGpu, kernel::apic::this_apic_id(), 0)) {
+  if (!transport_->enable_msix(kernel::kVectorVirtioGpu, kernel::apic::this_apic_id(), 0)) [[unlikely]] {
     drop_interrupt_handler();
     return false;
   }
@@ -333,7 +333,7 @@ bool VirtioGpu::initialize() {
   if (!pci_ || !allocator_ || device_.vendor_id != kPciVendor || device_.device_id != kPciDeviceId) return false;
   transport_ = new (transport_storage_) VirtioPciDevice(*pci_, device_, *allocator_, st_);
   transport_->request_features(kFeatureVirgl | kFeatureEdid | kFeatureResourceBlob | kFeatureContextInit);
-  if (!transport_->initialize() || !transport_->setup_queue(0, &control_) || !transport_->start()) {
+  if (!transport_->initialize() || !transport_->setup_queue(0, &control_) || !transport_->start()) [[unlikely]] {
     transport_->shutdown();
     transport_ = nullptr;
     return false;
@@ -614,7 +614,7 @@ void VirtioGpu::release_screen() {
 
 bool VirtioGpu::create_screen(uint32_t width, uint32_t height) {
   ByteView memory = allocate_dma_view<uint8_t>(*allocator_, uint64_t{width} * height * 4, 4096);
-  if (memory.empty()) return false;
+  if (memory.empty()) [[unlikely]] return false;
   memory.fill(0);
   const uint32_t id = allocate_resource_id();
   ResourceCreate2d create{header(kCmdResourceCreate2d), id, kFormatB8G8R8X8Unorm, width, height};
@@ -684,7 +684,7 @@ bool VirtioGpu::set_mode(uint32_t index) {
   if (!ready_ || index >= kModeCount) return false;
   const uint32_t old_layout = layout_count_;
   layout_count_ = 0;   // a mode is a screen for one display
-  if (!create_screen(kModes[index].width, kModes[index].height)) {
+  if (!create_screen(kModes[index].width, kModes[index].height)) [[unlikely]] {
     layout_count_ = old_layout;
     return false;
   }
@@ -763,7 +763,7 @@ uint32_t VirtioGpu::device_modes(uint32_t connector, MonitorMode* out, uint32_t 
 bool VirtioGpu::refresh_connectors() {
   Output before[IMonitorSource::kMaxConnectors];
   for (uint32_t i = 0; i < IMonitorSource::kMaxConnectors; ++i) before[i] = outputs_[i];
-  if (!read_display_info()) return false;
+  if (!read_display_info()) [[unlikely]] return false;
   for (uint32_t i = 0; i < output_count_; ++i)
     if (before[i].enabled != outputs_[i].enabled) return true;   // (a size change of the host window is not a change of monitors)
   return false;

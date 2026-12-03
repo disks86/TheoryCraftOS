@@ -38,7 +38,7 @@ constexpr uint8_t kTestUnitReady = 0x00;
 }  // namespace
 
 bool VirtioScsiController::initialize() {
-  if (!transport_.initialize()) {
+  if (!transport_.initialize()) [[unlikely]] {
     transport_.shutdown();
     return false;
   }
@@ -55,7 +55,7 @@ bool VirtioScsiController::initialize() {
     transport_.shutdown();
     return false;
   }
-  if (!transport_.setup_queue(kControlQueue, &control_) || !transport_.setup_queue(kEventQueue, &event_)) {
+  if (!transport_.setup_queue(kControlQueue, &control_) || !transport_.setup_queue(kEventQueue, &event_)) [[unlikely]] {
     shutdown();
     return false;
   }
@@ -109,7 +109,7 @@ bool VirtioScsiController::initialize() {
   }
   pool_.reset(slot_count_);
   const bool interrupts = enable_interrupts();
-  if (!transport_.start()) {
+  if (!transport_.start()) [[unlikely]] {
     shutdown();
     return false;
   }

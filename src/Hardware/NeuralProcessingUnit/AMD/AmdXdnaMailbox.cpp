@@ -39,7 +39,7 @@ bool AmdXdnaMailbox::ring_write(const AmdXdnaRing& ring, uint32_t offset, uint32
 }
 
 AmdXdnaError AmdXdnaMailbox::start(const AmdXdnaChannelConfig& config) {
-  if (running_) return AmdXdnaError::BadState;
+  if (running_) [[unlikely]] return AmdXdnaError::BadState;
   for (Slot& s : slots_) s = Slot{};
   next_slot_ = 0;
   stray_ = 0;
@@ -47,16 +47,16 @@ AmdXdnaError AmdXdnaMailbox::start(const AmdXdnaChannelConfig& config) {
   // The driver trusts these (they come from signed firmware); here they must at least lie inside what is mapped, or the channel is not used.
   const AmdXdnaRing* rings[2] = {&config.x2i, &config.i2x};
   for (const AmdXdnaRing* r : rings) {
-    if (r->size < kMinRingSize || !aligned4(r->size) || !aligned4(r->start) || !bars_.contains(config.ring_bar, r->start, r->size))
+    if (r->size < kMinRingSize || !aligned4(r->size) || !aligned4(r->start) || !bars_.contains(config.ring_bar, r->start, r->size)) [[unlikely]]
       return AmdXdnaError::BadChannel;
-    if (!aligned4(r->head_reg) || !aligned4(r->tail_reg) || !bars_.contains(config.reg_bar, r->head_reg, 4) || !bars_.contains(config.reg_bar, r->tail_reg, 4))
+    if (!aligned4(r->head_reg) || !aligned4(r->tail_reg) || !bars_.contains(config.reg_bar, r->head_reg, 4) || !bars_.contains(config.reg_bar, r->tail_reg, 4)) [[unlikely]]
       return AmdXdnaError::BadChannel;
   }
-  if (overlaps(config.x2i.start, config.x2i.size, config.i2x.start, config.i2x.size)) return AmdXdnaError::BadChannel;
-  if (config.has_irq_reg && (!aligned4(config.irq_reg) || !bars_.contains(config.reg_bar, config.irq_reg, 4))) return AmdXdnaError::BadChannel;
+  if (overlaps(config.x2i.start, config.x2i.size, config.i2x.start, config.i2x.size)) [[unlikely]] return AmdXdnaError::BadChannel;
+  if (config.has_irq_reg && (!aligned4(config.irq_reg) || !bars_.contains(config.reg_bar, config.irq_reg, 4))) [[unlikely]] return AmdXdnaError::BadChannel;
   uint32_t tail = 0, head = 0;
-  if (!bars_.read32(config.reg_bar, config.x2i.tail_reg, &tail) || !bars_.read32(config.reg_bar, config.i2x.head_reg, &head)) return AmdXdnaError::BadChannel;
-  if (!aligned4(tail) || tail > config.x2i.size - 4 || !aligned4(head) || head > config.i2x.size) return AmdXdnaError::BadChannel;
+  if (!bars_.read32(config.reg_bar, config.x2i.tail_reg, &tail) || !bars_.read32(config.reg_bar, config.i2x.head_reg, &head)) [[unlikely]] return AmdXdnaError::BadChannel;
+  if (!aligned4(tail) || tail > config.x2i.size - 4 || !aligned4(head) || head > config.i2x.size) [[unlikely]] return AmdXdnaError::BadChannel;
   config_ = config;
   x2i_tail_ = tail;
   i2x_head_ = head;
@@ -104,11 +104,11 @@ AmdXdnaError AmdXdnaMailbox::write_message(const uint32_t (&header)[4], ConstByt
   uint32_t tail = x2i_tail_;
   while (true) {
     uint32_t head = 0;
-    if (!bars_.read32(config_.reg_bar, ring.head_reg, &head)) {
+    if (!bars_.read32(config_.reg_bar, ring.head_reg, &head)) [[unlikely]] {
       shut();
       return AmdXdnaError::ChannelBroken;
     }
-    if (!aligned4(head) || head > capacity) {  // the device's head can only be where a message ends, at most the capacity
+    if (!aligned4(head) || head > capacity) [[unlikely]] {  // the device's head can only be where a message ends, at most the capacity
       shut();
       return AmdXdnaError::ChannelBroken;
     }
@@ -117,7 +117,7 @@ AmdXdnaError AmdXdnaMailbox::write_message(const uint32_t (&header)[4], ConstByt
       if (length <= capacity - tail) {
         fits = true;
       } else if (length < head) {  // wrap: the tombstone tells the device to continue at 0
-        if (!ring_write(ring, tail, kTombstone)) {
+        if (!ring_write(ring, tail, kTombstone)) [[unlikely]] {
           shut();
           return AmdXdnaError::ChannelBroken;
         }
@@ -146,14 +146,14 @@ AmdXdnaError AmdXdnaMailbox::write_message(const uint32_t (&header)[4], ConstByt
 }
 
 AmdXdnaError AmdXdnaMailbox::send(uint32_t opcode, ConstByteView request, ByteView response, uint32_t* id) {
-  if (!running_) return AmdXdnaError::BadState;
-  if (broken_) return AmdXdnaError::ChannelBroken;
-  if (request.size() < 4 || !aligned4(request.size()) || !aligned4(response.size()) || request.size() > kBodySizeMask) return AmdXdnaError::BadMessage;
+  if (!running_) [[unlikely]] return AmdXdnaError::BadState;
+  if (broken_) [[unlikely]] return AmdXdnaError::ChannelBroken;
+  if (request.size() < 4 || !aligned4(request.size()) || !aligned4(response.size()) || request.size() > kBodySizeMask) [[unlikely]] return AmdXdnaError::BadMessage;
   // At most half the ring: then a message that does not fit before the end of an empty ring always fits before the device's head after the wrap. A
   // bigger one could wait forever (the driver allows up to the whole ring and then times out in that case).
-  if (kHeaderSize + request.size() > (config_.x2i.size - 4) / 2) return AmdXdnaError::BadMessage;
+  if (kHeaderSize + request.size() > (config_.x2i.size - 4) / 2) [[unlikely]] return AmdXdnaError::BadMessage;
   ByteReader first(request);
-  if (first.le32() == kTombstone) return AmdXdnaError::BadMessage;  // the device would take it for a wrap marker
+  if (first.le32() == kTombstone) [[unlikely]] return AmdXdnaError::BadMessage;  // the device would take it for a wrap marker
   Slot* slot = nullptr;
   uint32_t index = 0;
   for (uint32_t i = 0; i < kSlots && !slot; ++i) {
@@ -169,7 +169,7 @@ AmdXdnaError AmdXdnaMailbox::send(uint32_t opcode, ConstByteView request, ByteVi
   slot->busy = true;
   slot->response = response;
   const AmdXdnaError e = write_message(header, request);
-  if (e != AmdXdnaError::None) {
+  if (e != AmdXdnaError::None) [[unlikely]] {
     *slot = Slot{};
     return e;
   }
@@ -181,7 +181,7 @@ AmdXdnaError AmdXdnaMailbox::send(uint32_t opcode, ConstByteView request, ByteVi
 AmdXdnaMailbox::Read AmdXdnaMailbox::read_one() {
   const AmdXdnaRing& ring = config_.i2x;
   uint32_t tail = 0;
-  if (!bars_.read32(config_.reg_bar, ring.tail_reg, &tail) || tail > ring.size || !aligned4(tail)) return Read::Broken;
+  if (!bars_.read32(config_.reg_bar, ring.tail_reg, &tail) || tail > ring.size || !aligned4(tail)) [[unlikely]] return Read::Broken;
   uint32_t head = i2x_head_;
   if (head == tail) return Read::Empty;
   if (head == ring.size) {  // the last message ended at the very end
@@ -191,21 +191,21 @@ AmdXdnaMailbox::Read AmdXdnaMailbox::read_one() {
     if (head == tail) return Read::Empty;
   }
   uint32_t total = 0;
-  if (!ring_read(ring, head, &total)) return Read::Broken;
+  if (!ring_read(ring, head, &total)) [[unlikely]] return Read::Broken;
   if (total == kTombstone) {
-    if (head < tail) return Read::Broken;  // a wrap marker with unread messages after it
+    if (head < tail) [[unlikely]] return Read::Broken;  // a wrap marker with unread messages after it
     i2x_head_ = 0;
     bars_.write32(config_.reg_bar, ring.head_reg, 0);
     return Read::Consumed;
   }
-  if (total == 0 || !aligned4(total)) return Read::Broken;
+  if (total == 0 || !aligned4(total)) [[unlikely]] return Read::Broken;
   const uint64_t length = uint64_t{kHeaderSize} + total;
   const uint64_t room = ring.size - head;
   const uint64_t available = tail > head ? tail - head : room;
-  if (length > room || length > available) return Read::Broken;
+  if (length > room || length > available) [[unlikely]] return Read::Broken;
   uint32_t sz_ver = 0, id = 0, opcode = 0;
-  if (!ring_read(ring, head + 4, &sz_ver) || !ring_read(ring, head + 8, &id) || !ring_read(ring, head + 12, &opcode)) return Read::Broken;
-  if ((id & kIdMagicMask) != kIdMagic || (id & ~kIdMagicMask) >= kSlots) return Read::Broken;  // mailbox_get_resp: a bad id is a broken device
+  if (!ring_read(ring, head + 4, &sz_ver) || !ring_read(ring, head + 8, &id) || !ring_read(ring, head + 12, &opcode)) [[unlikely]] return Read::Broken;
+  if ((id & kIdMagicMask) != kIdMagic || (id & ~kIdMagicMask) >= kSlots) [[unlikely]] return Read::Broken;  // mailbox_get_resp: a bad id is a broken device
   Slot* slot = slot_for(id);
   if (!slot->busy || slot->done) {
     ++stray_;
@@ -216,7 +216,7 @@ AmdXdnaMailbox::Read AmdXdnaMailbox::read_one() {
     ByteWriter out(slot->response);
     for (uint32_t offset = 0; offset < total; offset += 4) {
       uint32_t word = 0;
-      if (!ring_read(ring, head + kHeaderSize + offset, &word)) return Read::Broken;
+      if (!ring_read(ring, head + kHeaderSize + offset, &word)) [[unlikely]] return Read::Broken;
       out.le32(word);
     }
     slot->done = true;
@@ -228,8 +228,8 @@ AmdXdnaMailbox::Read AmdXdnaMailbox::read_one() {
 }
 
 AmdXdnaError AmdXdnaMailbox::poll() {
-  if (!running_) return AmdXdnaError::BadState;
-  if (broken_) return AmdXdnaError::ChannelBroken;
+  if (!running_) [[unlikely]] return AmdXdnaError::BadState;
+  if (broken_) [[unlikely]] return AmdXdnaError::ChannelBroken;
   if (config_.has_irq_reg) bars_.write32(config_.reg_bar, config_.irq_reg, 0);
   // Every consumed message moves the head forward by at least a header, so a ring's worth of reads drains it; more means the device keeps writing.
   const uint32_t limit = config_.i2x.size / kHeaderSize + 2;
@@ -250,7 +250,7 @@ bool AmdXdnaMailbox::answered(uint32_t id) const {
 
 AmdXdnaError AmdXdnaMailbox::finish(uint32_t id) {
   Slot* slot = slot_for(id);
-  if (!slot || !slot->busy || !slot->done) return AmdXdnaError::BadState;
+  if (!slot || !slot->busy || !slot->done) [[unlikely]] return AmdXdnaError::BadState;
   const AmdXdnaError result = slot->result;
   *slot = Slot{};
   return result;
@@ -259,7 +259,7 @@ AmdXdnaError AmdXdnaMailbox::finish(uint32_t id) {
 AmdXdnaError AmdXdnaMailbox::call(uint32_t opcode, ConstByteView request, ByteView response) {
   uint32_t id = 0;
   AmdXdnaError e = send(opcode, request, response, &id);
-  if (e != AmdXdnaError::None) return e;
+  if (e != AmdXdnaError::None) [[unlikely]] return e;
   AmdXdnaDeadline deadline(clock_, kReplyTimeoutUs);
   while (true) {
     poll();

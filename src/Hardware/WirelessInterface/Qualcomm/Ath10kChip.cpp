@@ -108,7 +108,7 @@ WifiChipResult Ath10kChip::load_firmware(IWifiFirmwareSource& source) {
   }
   fw_ = Ath10kFirmwareFile{};
   firmware_file_.clear();
-  if (any_file) return fail(WifiChipResult::FirmwareInvalid, "no firmware-N.bin of the chip's folder is a valid ath10k firmware file");
+  if (any_file) [[unlikely]] return fail(WifiChipResult::FirmwareInvalid, "no firmware-N.bin of the chip's folder is a valid ath10k firmware file");
   return fail(WifiChipResult::FirmwareMissing, "no ath10k firmware-N.bin for this chip in /firmware");
 }
 
@@ -173,7 +173,7 @@ WifiChipResult Ath10kChip::download() {
   uint32_t board_address = 0;
   if (bmi_->read32(hi(kHiBoardData), &board_address) != BmiResult::Ok) return fail(WifiChipResult::Timeout, "BMI: reading hi_board_data failed");
   const uint64_t board_length = board_data_.size() < hw_params_->board_size ? board_data_.size() : hw_params_->board_size;
-  if (board_address == 0) return fail(WifiChipResult::FirmwareRejected, "the target reported no board data address");
+  if (board_address == 0) [[unlikely]] return fail(WifiChipResult::FirmwareRejected, "the target reported no board data address");
   if (bmi_->write_memory(board_address, board_data_.first(board_length)) != BmiResult::Ok || bmi_->write32(hi(kHiBoardDataInitialized), 1) != BmiResult::Ok)
     return fail(WifiChipResult::Timeout, "BMI: writing the board data failed");
 
@@ -183,7 +183,7 @@ WifiChipResult Ath10kChip::download() {
     uint32_t result = 0;
     if (bmi_->execute(hw_params_->patch_load_addr, hw_params_->otp_exe_param, &result) != BmiResult::Ok)
       return fail(WifiChipResult::Timeout, "BMI: running the OTP program did not answer");
-    if (result != 0 && !fw_.has_feature(kAth10kFeatureIgnoreOtpResult)) return fail(WifiChipResult::FirmwareRejected, "the OTP calibration failed");
+    if (result != 0 && !fw_.has_feature(kAth10kFeatureIgnoreOtpResult)) [[unlikely]] return fail(WifiChipResult::FirmwareRejected, "the OTP calibration failed");
   }
   if (fw_.has_feature(kAth10kFeatureSkipClockInit) && bmi_->write32(hi(kHiSkipClockInit), 1) != BmiResult::Ok)
     return fail(WifiChipResult::Timeout, "BMI: hi_skip_clock_init could not be written");
@@ -205,20 +205,20 @@ WifiChipResult Ath10kChip::start(IWifiFirmwareSource& firmware) {
   target_version_ = 0;
   board_ids_ = AthBoardIds{};
   fw_ = Ath10kFirmwareFile{};
-  if (!bus_.registers) return fail(WifiChipResult::NoRegisters, "no register window for the chip");
+  if (!bus_.registers) [[unlikely]] return fail(WifiChipResult::NoRegisters, "no register window for the chip");
   regs_ = ath10k_regs_for_device(model_.device_id);
-  if (!regs_) return fail(WifiChipResult::Unsupported, "ath10k: the QCA99X0/QCA9984/QCA9888 register map is not written");
+  if (!regs_) [[unlikely]] return fail(WifiChipResult::Unsupported, "ath10k: the QCA99X0/QCA9984/QCA9888 register map is not written");
   pci_ = UniquePointer<Ath10kPci>::make(allocator_, *bus_.registers, *regs_, ath10k_device_power_save(model_.device_id));
-  if (!pci_) return fail(WifiChipResult::NoResponse, "out of memory");
+  if (!pci_) [[unlikely]] return fail(WifiChipResult::NoResponse, "out of memory");
   state_ = WifiChipState::Off;
-  if (!pci_->wake()) return fail(WifiChipResult::NoResponse, "the SoC did not wake up (RTC_STATE)");
+  if (!pci_->wake()) [[unlikely]] return fail(WifiChipResult::NoResponse, "the SoC did not wake up (RTC_STATE)");
 
-  if (const WifiChipResult r = reset_chip(); r != WifiChipResult::Ok) return r;
+  if (const WifiChipResult r = reset_chip(); r != WifiChipResult::Ok) [[unlikely]] return r;
   const uint32_t chip_id = pci_->chip_id();
-  if (chip_id == 0xFFFFFFFFu) return fail(WifiChipResult::NoResponse, "SOC_CHIP_ID reads all ones");
+  if (chip_id == 0xFFFFFFFFu) [[unlikely]] return fail(WifiChipResult::NoResponse, "SOC_CHIP_ID reads all ones");
   identity_.chip_id = chip_id;
   identity_.revision = (chip_id & kSocChipIdRevMask) >> kSocChipIdRevShift;
-  if (!ath10k_chip_supported(model_.device_id, chip_id)) return fail(WifiChipResult::UnknownRevision, "this chip revision is not supported by ath10k");
+  if (!ath10k_chip_supported(model_.device_id, chip_id)) [[unlikely]] return fail(WifiChipResult::UnknownRevision, "this chip revision is not supported by ath10k");
   hw_params_ = ath10k_hw_params_from_chip_id(model_.device_id, chip_id);
   read_subsystem_ids();
   state_ = WifiChipState::Identified;
@@ -226,28 +226,28 @@ WifiChipResult Ath10kChip::start(IWifiFirmwareSource& firmware) {
 
   // BMI over copy engines 0 and 1
   transport_ = UniquePointer<Ath10kPciBmi>::make(allocator_, *pci_, allocator_);
-  if (!transport_ || !transport_->init()) return fail(WifiChipResult::NoResponse, "out of DMA memory for the BMI copy engines");
+  if (!transport_ || !transport_->init()) [[unlikely]] return fail(WifiChipResult::NoResponse, "out of DMA memory for the BMI copy engines");
   bmi_ = UniquePointer<Ath10kBmi>::make(allocator_, *transport_);
-  if (!bmi_) return fail(WifiChipResult::NoResponse, "out of memory");
+  if (!bmi_) [[unlikely]] return fail(WifiChipResult::NoResponse, "out of memory");
   pci_->wake_target_cpu();
   bmi_->start();
   BmiTargetInfo info;
   if (bmi_->get_target_info(&info) != BmiResult::Ok) return fail(WifiChipResult::Timeout, "BMI: GET_TARGET_INFO did not answer");
   target_version_ = info.version;
   hw_params_ = ath10k_find_hw_params(info.version, model_.device_id);
-  if (!hw_params_) return fail(WifiChipResult::UnknownRevision, "ath10k has no hardware parameters for this target version");
+  if (!hw_params_) [[unlikely]] return fail(WifiChipResult::UnknownRevision, "ath10k has no hardware parameters for this target version");
 
-  if (const WifiChipResult r = load_firmware(firmware); r != WifiChipResult::Ok) return r;
-  if (fw_.has_feature(kAth10kFeatureNonBmi)) return fail(WifiChipResult::FirmwareInvalid, "the firmware is for a chip without BMI");
-  if (!fw_.code_swap.empty()) return fail(WifiChipResult::Unsupported, "ath10k: firmware with a code swap image is not supported (use firmware-6.bin)");
+  if (const WifiChipResult r = load_firmware(firmware); r != WifiChipResult::Ok) [[unlikely]] return r;
+  if (fw_.has_feature(kAth10kFeatureNonBmi)) [[unlikely]] return fail(WifiChipResult::FirmwareInvalid, "the firmware is for a chip without BMI");
+  if (!fw_.code_swap.empty()) [[unlikely]] return fail(WifiChipResult::Unsupported, "ath10k: firmware with a code swap image is not supported (use firmware-6.bin)");
   identity_.firmware_version[0] = '\0';
   for (uint64_t i = 0; i < fw_.version.size() && i + 1 < sizeof identity_.firmware_version; ++i) {
     identity_.firmware_version[i] = fw_.version[i];
     identity_.firmware_version[i + 1] = '\0';
   }
-  if (const WifiChipResult r = query_otp_board_id(); r != WifiChipResult::Ok) return r;
-  if (const WifiChipResult r = load_board(firmware); r != WifiChipResult::Ok) return r;
-  if (const WifiChipResult r = download(); r != WifiChipResult::Ok) return r;
+  if (const WifiChipResult r = query_otp_board_id(); r != WifiChipResult::Ok) [[unlikely]] return r;
+  if (const WifiChipResult r = load_board(firmware); r != WifiChipResult::Ok) [[unlikely]] return r;
+  if (const WifiChipResult r = download(); r != WifiChipResult::Ok) [[unlikely]] return r;
   state_ = WifiChipState::FirmwareLoaded;
   return fail(WifiChipResult::Unsupported, "ath10k: firmware started (BMI done); HTC and WMI over the copy engines are not written");
 }

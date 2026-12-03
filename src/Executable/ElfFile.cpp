@@ -50,7 +50,7 @@ class ElfReader {
 
 // The NUL-terminated string at `offset` of a string table, appended to `out`; false if it runs off the end or `offset` is outside.
 bool read_name(ConstByteView table, uint64_t offset, String* out) {
-  if (offset >= table.size()) return false;
+  if (offset >= table.size()) [[unlikely]] return false;
   ConstByteView rest = table.subview(offset);
   uint64_t length = 0;
   while (length < rest.size() && rest[length] != 0) ++length;
@@ -60,7 +60,7 @@ bool read_name(ConstByteView table, uint64_t offset, String* out) {
 
 // A range [offset, offset + size) of the file, checked without adding the two.
 bool file_range(ConstByteView file, uint64_t offset, uint64_t size, ConstByteView* out) {
-  if (offset > file.size() || size > file.size() - offset) return false;
+  if (offset > file.size() || size > file.size() - offset) [[unlikely]] return false;
   *out = file.subview(offset, size);
   return true;
 }
@@ -153,7 +153,7 @@ bool ElfFile::parse_all(ConstByteView file) {
   const uint16_t shentsize = r.u16();
   uint64_t shnum = r.u16();
   uint64_t shstrndx = r.u16();
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
 
   // --- program headers
   if (phnum != 0) {
@@ -172,7 +172,7 @@ bool ElfFile::parse_all(ConstByteView file) {
       seg.mem_size = p.word();
       if (!wide) seg.flags = p.u32();
       seg.align = p.word();
-      if (!p.ok() || !segments_.push_back(seg)) return false;
+      if (!p.ok() || !segments_.push_back(seg)) [[unlikely]] return false;
     }
   }
 
@@ -186,13 +186,13 @@ bool ElfFile::parse_all(ConstByteView file) {
     f.u32(); f.u32(); f.word(); f.word(); f.word();
     const uint64_t extended_count = f.word();
     const uint32_t extended_link = f.u32();
-    if (!f.ok()) return false;
+    if (!f.ok()) [[unlikely]] return false;
     if (shnum == 0) shnum = extended_count;
     if (shstrndx == 0xFFFF) shstrndx = extended_link;
   } else {
     shnum = 0;
   }
-  if (shnum > kMaxEntries) return false;
+  if (shnum > kMaxEntries) [[unlikely]] return false;
 
   ConstByteView table;
   if (shnum != 0 && !file_range(file, shoff, shnum * shentsize, &table)) return false;
@@ -210,7 +210,7 @@ bool ElfFile::parse_all(ConstByteView file) {
     sec.info = s.u32();
     sec.addr_align = s.word();
     sec.entry_size = s.word();
-    if (!s.ok() || !name_offsets.push_back(name_offset) || !sections_.push_back(static_cast<ElfSection&&>(sec))) return false;
+    if (!s.ok() || !name_offsets.push_back(name_offset) || !sections_.push_back(static_cast<ElfSection&&>(sec))) [[unlikely]] return false;
   }
 
   // Section names; a name that is outside the table stays empty.
@@ -230,7 +230,7 @@ bool ElfFile::parse_all(ConstByteView file) {
     ConstByteView symbols, strings;
     if (entry_size < minimum || !section_data(file, sec, &symbols) || !section_data(file, sections_[sec.link], &strings)) return false;
     const uint64_t count = symbols.size() / entry_size;
-    if (count > kMaxSymbols - symbols_.count()) return false;
+    if (count > kMaxSymbols - symbols_.count()) [[unlikely]] return false;
     for (uint64_t k = 1; k < count; ++k) {      // symbol 0 is the null symbol
       ElfReader y(symbols.subview(k * entry_size, entry_size), enc == 2, wide);
       ElfSymbol sym(allocator_);
@@ -249,9 +249,9 @@ bool ElfFile::parse_all(ConstByteView file) {
         sym.section_index = y.u16();
       }
       sym.dynamic = sec.type == kShtDynsym;
-      if (!y.ok()) return false;
+      if (!y.ok()) [[unlikely]] return false;
       if (name_offset != 0) read_name(strings, name_offset, &sym.name);
-      if (!symbols_.push_back(static_cast<ElfSymbol&&>(sym))) return false;
+      if (!symbols_.push_back(static_cast<ElfSymbol&&>(sym))) [[unlikely]] return false;
     }
   }
 
@@ -261,7 +261,7 @@ bool ElfFile::parse_all(ConstByteView file) {
       ConstByteView text;
       if (file_range(file, seg.offset, seg.file_size, &text)) read_name(text, 0, &interpreter_);
     } else if (seg.type == kPtDynamic) {
-      if (!parse_dynamic(file, seg, r.big_endian(), wide)) return false;
+      if (!parse_dynamic(file, seg, r.big_endian(), wide)) [[unlikely]] return false;
     }
   }
   return true;
@@ -281,7 +281,7 @@ bool ElfFile::parse_dynamic(ConstByteView file, const ElfSegment& seg, bool big,
     const uint64_t tag = d.word(), value = d.word();
     if (!d.ok() || tag == kDtNull) break;
     switch (tag) {
-      case kDtNeeded: if (!needed.push_back(value)) return false; break;
+      case kDtNeeded: if (!needed.push_back(value)) [[unlikely]] return false; break;
       case kDtStrtab: strtab = value; have_strtab = true; break;
       case 10: strsz = value; break;      // DT_STRSZ
       case kDtSoname: soname = value; have_soname = true; break;
@@ -298,7 +298,7 @@ bool ElfFile::parse_dynamic(ConstByteView file, const ElfSegment& seg, bool big,
   if (!file_range(file, offset, strsz && strsz < available ? strsz : available, &strings)) return true;
   for (uint64_t n : needed.view()) {
     String name(allocator_);
-    if (read_name(strings, n, &name) && !needed_.push_back(static_cast<String&&>(name))) return false;
+    if (read_name(strings, n, &name) && !needed_.push_back(static_cast<String&&>(name))) [[unlikely]] return false;
   }
   if (have_soname) read_name(strings, soname, &soname_);
   if (have_runpath) read_name(strings, runpath, &run_path_);

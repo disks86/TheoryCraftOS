@@ -54,8 +54,8 @@ bool TcpStream::wait_step(uint64_t deadline_ms) {
 StreamStatus TcpStream::connect(network::INetworkStack& stack, allocators::IAllocator& allocator, const network::IpAddress& address,
                                 uint16_t port, uint32_t timeout_ms, UniquePointer<IAsyncStream>* result) {
   SharedPointer<network::ITcpSocket> socket = stack.tcp_open();
-  if (!socket) return StreamStatus::OutOfMemory;
-  if (!socket->connect_ip(address, port)) return StreamStatus::IoError;
+  if (!socket) [[unlikely]] return StreamStatus::OutOfMemory;
+  if (!socket->connect_ip(address, port)) [[unlikely]] return StreamStatus::IoError;
   const uint64_t deadline = timeout_ms == kInfiniteTimeout ? ~uint64_t{0} : stack.now_ms() + timeout_ms;
   while (!socket->is_connected()) {
     if (socket->failed() || socket->state() == TcpState::Closed) return StreamStatus::ConnectionLost;
@@ -67,7 +67,7 @@ StreamStatus TcpStream::connect(network::INetworkStack& stack, allocators::IAllo
     kernel::sleep_us(200);
   }
   UniquePointer<IAsyncStream> stream = UniquePointer<IAsyncStream>::make_as<TcpStream>(allocator, stack, util::move(socket));
-  if (!stream) return StreamStatus::OutOfMemory;
+  if (!stream) [[unlikely]] return StreamStatus::OutOfMemory;
   *result = util::move(stream);
   return StreamStatus::Ok;
 }
@@ -211,7 +211,7 @@ async::Task<StreamStatus> TcpStream::on_flush_async(async::CancellationToken tok
 
 StreamStatus TcpStream::read(ByteView buffer, uint64_t* count) {
   *count = 0;
-  if (const StreamStatus s = check(); s != StreamStatus::Ok) return s;
+  if (const StreamStatus s = check(); s != StreamStatus::Ok) [[unlikely]] return s;
   if (buffer.empty()) return StreamStatus::Ok;
   const uint64_t deadline = deadline_after(read_timeout_ms_);
   for (;;) {
@@ -227,7 +227,7 @@ StreamStatus TcpStream::read(ByteView buffer, uint64_t* count) {
 }
 
 StreamStatus TcpStream::write(ConstByteView data) {
-  if (const StreamStatus s = check(); s != StreamStatus::Ok) return s;
+  if (const StreamStatus s = check(); s != StreamStatus::Ok) [[unlikely]] return s;
   uint64_t deadline = deadline_after(write_timeout_ms_);
   while (!data.empty()) {
     if (socket_->failed() || !socket_->is_connected()) return StreamStatus::ConnectionLost;
@@ -243,7 +243,7 @@ StreamStatus TcpStream::write(ConstByteView data) {
 }
 
 StreamStatus TcpStream::flush() {
-  if (const StreamStatus s = check(); s != StreamStatus::Ok) return s;
+  if (const StreamStatus s = check(); s != StreamStatus::Ok) [[unlikely]] return s;
   uint64_t deadline = deadline_after(write_timeout_ms_);
   uint32_t pending = socket_->unsent_or_unacknowledged();
   while (pending) {
@@ -276,13 +276,13 @@ void TcpStream::abort() {
 }
 
 StreamStatus TcpStream::set_read_timeout(uint32_t milliseconds) {
-  if (const StreamStatus s = check(); s != StreamStatus::Ok) return s;
+  if (const StreamStatus s = check(); s != StreamStatus::Ok) [[unlikely]] return s;
   read_timeout_ms_ = milliseconds;
   return StreamStatus::Ok;
 }
 
 StreamStatus TcpStream::set_write_timeout(uint32_t milliseconds) {
-  if (const StreamStatus s = check(); s != StreamStatus::Ok) return s;
+  if (const StreamStatus s = check(); s != StreamStatus::Ok) [[unlikely]] return s;
   write_timeout_ms_ = milliseconds;
   return StreamStatus::Ok;
 }
@@ -308,7 +308,7 @@ void TcpListener::stop() {
 
 StreamStatus TcpListener::wrap(SharedPointer<network::ITcpSocket> accepted, UniquePointer<IAsyncStream>* result) {
   UniquePointer<IAsyncStream> stream = UniquePointer<IAsyncStream>::make_as<TcpStream>(allocator_, stack_, util::move(accepted));
-  if (!stream) return StreamStatus::OutOfMemory;
+  if (!stream) [[unlikely]] return StreamStatus::OutOfMemory;
   *result = util::move(stream);
   return StreamStatus::Ok;
 }

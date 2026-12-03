@@ -50,7 +50,7 @@ struct OggPage {
 // Reads the page header at `pos`. False at the end of the data or if there is no page there.
 bool read_page_header(IByteSource& source, uint64_t pos, OggPage* page) {
   uint8_t head[27];
-  if (pos > source.size() || source.size() - pos < 27 || !read_exact(source, pos, ByteView(head, 27))) return false;
+  if (pos > source.size() || source.size() - pos < 27 || !read_exact(source, pos, ByteView(head, 27))) [[unlikely]] return false;
   if (head[0] != 'O' || head[1] != 'g' || head[2] != 'g' || head[3] != 'S' || head[4] != 0) return false;
   page->offset = pos;
   page->flags = head[5];
@@ -59,7 +59,7 @@ bool read_page_header(IByteSource& source, uint64_t pos, OggPage* page) {
   page->serial = le32(head + 14);
   page->segments = head[26];
   page->header_size = 27u + page->segments;
-  if (page->segments && !read_exact(source, pos + 27, ByteView(page->lacing, page->segments))) return false;
+  if (page->segments && !read_exact(source, pos + 27, ByteView(page->lacing, page->segments))) [[unlikely]] return false;
   uint32_t body = 0;
   for (uint32_t i = 0; i < page->segments; i++) body += page->lacing[i];
   page->body_size = body;
@@ -73,7 +73,7 @@ struct OpusHeader {
 };
 
 bool parse_opus_head(ConstByteView p, OpusHeader* h) {
-  if (p.size() < 19) return false;
+  if (p.size() < 19) [[unlikely]] return false;
   static const char kMagic[9] = "OpusHead";
   for (int i = 0; i < 8; i++)
     if (p[i] != static_cast<uint8_t>(kMagic[i])) return false;
@@ -136,14 +136,14 @@ class OpusPageReader {
         continue;
       }
       if (header_packets_done < 2) {
-        if (!read_body(page)) return false;
+        if (!read_body(page)) [[unlikely]] return false;
         uint64_t at = 0;
         for (uint32_t s = 0; s < page.segments && header_packets_done < 2; s++) {
           const uint32_t len = page.lacing[s];
-          if (!partial_.append(body_.view().subview(at, len))) return false;
+          if (!partial_.append(body_.view().subview(at, len))) [[unlikely]] return false;
           at += len;
           if (len < 255) {
-            if (header_packets_done == 0 && !parse_opus_head(partial_.view(), &header_)) return false;
+            if (header_packets_done == 0 && !parse_opus_head(partial_.view(), &header_)) [[unlikely]] return false;
             ++header_packets_done;
             partial_.clear();
           }
@@ -153,7 +153,7 @@ class OpusPageReader {
         header_page.offset = pos;
         header_page.granule = page.granule;
         header_page.continued = (page.flags & 1) != 0;
-        if (!pages_.push_back(header_page)) return false;
+        if (!pages_.push_back(header_page)) [[unlikely]] return false;
         pos = next;
         if (page.flags & 4) return false;
         continue;
@@ -163,7 +163,7 @@ class OpusPageReader {
       info.granule = page.granule;
       info.continued = (page.flags & 1) != 0;
       info.start_pos = running_start_;
-      if (!pages_.push_back(info)) return false;
+      if (!pages_.push_back(info)) [[unlikely]] return false;
       if (page.granule >= 0) {
         running_start_ = static_cast<uint64_t>(page.granule);
         last_granule = page.granule;
@@ -201,16 +201,16 @@ class OpusPageReader {
   bool decode_next(ByteBuffer* pcm) {
     if (next_page_ >= pages_.count()) return false;
     OggPage page;
-    if (!read_page_header(source_, pages_[next_page_].offset, &page) || !read_body(page)) return false;
+    if (!read_page_header(source_, pages_[next_page_].offset, &page) || !read_body(page)) [[unlikely]] return false;
     ++next_page_;
     uint64_t at = 0;
     const uint64_t pcm_start = pcm->size();
     for (uint32_t s = 0; s < page.segments; s++) {
       const uint32_t len = page.lacing[s];
-      if (!partial_.append(body_.view().subview(at, len))) return false;
+      if (!partial_.append(body_.view().subview(at, len))) [[unlikely]] return false;
       at += len;
       if (len < 255) {
-        if (!decode_packet(partial_.view(), pcm)) {
+        if (!decode_packet(partial_.view(), pcm)) [[unlikely]] {
           partial_.clear();
           return false;
         }
@@ -226,7 +226,7 @@ class OpusPageReader {
   bool read_body(const OggPage& page) {
     body_.clear();
     if (page.body_size == 0) return true;
-    if (!body_.put_zeros(page.body_size)) return false;
+    if (!body_.put_zeros(page.body_size)) [[unlikely]] return false;
     return read_exact(source_, page.offset + page.header_size, body_.writable_view());
   }
 
@@ -288,7 +288,7 @@ class OpusStream final : public StreamingPcmSource {
       if (reader_.next_page() >= reader_.page_count()) return false;
       pcm_.clear();
       const uint64_t first = abs_pos_;
-      if (!reader_.decode_next(&pcm_)) return false;
+      if (!reader_.decode_next(&pcm_)) [[unlikely]] return false;
       const uint64_t frame_size = format_.frame_size();
       const uint64_t have = pcm_.size() / frame_size;
       abs_pos_ += have;
@@ -337,7 +337,7 @@ class OpusStream final : public StreamingPcmSource {
 
 UniquePointer<audio::IPcmSource> open_opus_stream(IByteSource& source, allocators::IAllocator& allocator) {
   UniquePointer<OpusStream> stream = UniquePointer<OpusStream>::make(allocator, source, allocator);
-  if (!stream || !stream->init()) return UniquePointer<audio::IPcmSource>();
+  if (!stream || !stream->init()) [[unlikely]] return UniquePointer<audio::IPcmSource>();
   return UniquePointer<audio::IPcmSource>(util::move(stream));
 }
 
@@ -361,7 +361,7 @@ bool decode_opus(ConstByteView data, AudioData* out) {
   audio::StreamFormat format;
   format.sample_rate = OpusDecoder::kSampleRate;
   format.channels = static_cast<uint8_t>(reader.channels());
-  if (!out->create(format, frames)) return false;
+  if (!out->create(format, frames)) [[unlikely]] return false;
   return out->samples().copy_from(pcm.view().subview(skip * frame_size, frames * frame_size).cast<const int16_t>());
 }
 

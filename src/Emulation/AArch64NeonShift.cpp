@@ -52,9 +52,9 @@ bool AArch64Cpu::neon_shift_immediate(uint32_t insn, Step* result) {
   switch (opc) {
     case 0x00: case 0x02: case 0x04: case 0x06: case 0x08: case 0x0A: case 0x0C: case 0x0E: {
       if (scalar && esize != 64) {
-        if (opc != 0x0C && opc != 0x0E) return bad();      // only the saturating left shifts have byte, half and single scalar forms
+        if (opc != 0x0C && opc != 0x0E) [[unlikely]] return bad();      // only the saturating left shifts have byte, half and single scalar forms
       }
-      if (esize == 64 && !q && !scalar) return bad();
+      if (esize == 64 && !q && !scalar) [[unlikely]] return bad();
       const uint32_t n = scalar ? 1 : (q ? 128 : 64) / esize;
       const uint32_t right = 2 * esize - immhb, left = immhb - esize;
       for (uint32_t i = 0; i < n; ++i) {
@@ -67,7 +67,7 @@ bool AArch64Cpu::neon_shift_immediate(uint32_t insn, Step* result) {
           case 0x04: out = static_cast<uint64_t>(shift_right(value, right, true)); break;
           case 0x06: out = o + static_cast<uint64_t>(shift_right(value, right, true)); break;
           case 0x08: {      // SRI
-            if (!u) return bad();
+            if (!u) [[unlikely]] return bad();
             const uint64_t keep = right >= esize ? 0 : (ones(esize) >> right);
             out = (o & ~keep) | ((x >> (right >= 64 ? 63 : right)) & keep);
             if (right >= esize) out = o;
@@ -81,7 +81,7 @@ bool AArch64Cpu::neon_shift_immediate(uint32_t insn, Step* result) {
             }
             break;
           case 0x0C:      // SQSHLU
-            if (!u) return bad();
+            if (!u) [[unlikely]] return bad();
             out = saturate_to_unsigned(value << left, esize, &sat);
             break;
           default:        // SQSHL, UQSHL
@@ -94,10 +94,10 @@ bool AArch64Cpu::neon_shift_immediate(uint32_t insn, Step* result) {
     }
     case 0x10: case 0x11: case 0x12: case 0x13: {      // the narrowing shifts
       if (hb == 3 || hb == 0 || (immh == 1 && false)) {
-        if (hb == 3) return bad();
+        if (hb == 3) [[unlikely]] return bad();
       }
       const uint32_t dst = esize;      // (immh decodes the destination element size here: 0001 -> 8 bits)
-      if (hb == 3) return bad();
+      if (hb == 3) [[unlikely]] return bad();
       const uint32_t n = scalar ? 1 : 64 / dst;
       const uint32_t shift = 2 * dst - immhb;
       Vec narrowed;
@@ -126,7 +126,7 @@ bool AArch64Cpu::neon_shift_immediate(uint32_t insn, Step* result) {
       return finish(r);
     }
     case 0x14: {      // SSHLL, USHLL (SXTL and UXTL are the shift-by-zero forms)
-      if (scalar || hb == 3) return bad();
+      if (scalar || hb == 3) [[unlikely]] return bad();
       const uint32_t n = 64 / esize, left = immhb - esize;
       for (uint32_t i = 0; i < n; ++i) {
         const uint64_t x = lane(q ? Vec{a.hi, 0} : Vec{a.lo, 0}, esize, i);
@@ -136,8 +136,8 @@ bool AArch64Cpu::neon_shift_immediate(uint32_t insn, Step* result) {
       return finish(r);
     }
     case 0x1C: case 0x1F: {      // SCVTF / UCVTF and FCVTZS / FCVTZU with fractional bits
-      if (hb == 0) return bad();
-      if (esize == 64 && !q && !scalar) return bad();
+      if (hb == 0) [[unlikely]] return bad();
+      if (esize == 64 && !q && !scalar) [[unlikely]] return bad();
       const Format f = esize == 64 ? Format::F64 : esize == 32 ? Format::F32 : Format::F16;
       const uint32_t n = scalar ? 1 : (q ? 128 : 64) / esize, fbits = 2 * esize - immhb;
       for (uint32_t i = 0; i < n; ++i) {

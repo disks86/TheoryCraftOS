@@ -66,7 +66,7 @@ bool HtmlDocument::add_object(uint8_t kind, uint32_t w, uint32_t h, uint32_t pct
 int32_t HtmlDocument::add_link(StringView target) {
   if (links_.count() >= kMaxRuns || pool_.size() + target.size() > kMaxText) return -1;
   LinkRef ref{static_cast<uint32_t>(pool_.size()), static_cast<uint32_t>(target.size())};
-  if (!pool_.append(target) || !links_.push_back(ref)) return -1;
+  if (!pool_.append(target) || !links_.push_back(ref)) [[unlikely]] return -1;
   return static_cast<int32_t>(links_.count() - 1);
 }
 

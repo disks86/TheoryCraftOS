@@ -303,14 +303,14 @@ bool run_video_encode_av1(allocators::IAllocator& allocator, const VideoEncodeJo
     if (nqp != sb_cols * sb_rows) return finish(kEncodeErrorPictureControl);
     ByteReader q(qp_bytes);
     for (uint32_t i = 0; i < nqp; ++i)
-      if (!qp_map.push_back(static_cast<int16_t>(q.le16()))) return false;
+      if (!qp_map.push_back(static_cast<int16_t>(q.le16()))) [[unlikely]] return false;
     pic.qp_map = qp_map.view();
     pic.qp_map_absolute = absolute;
   }
 
   // the pictures: the source, and the slots' textures (each once)
   Picture16 source(allocator), recon(allocator);
-  if (!source.make(seq.width, seq.height) || !recon.make(seq.width, seq.height)) return false;
+  if (!source.make(seq.width, seq.height) || !recon.make(seq.width, seq.height)) [[unlikely]] return false;
   source.read(job.input, depth);
   UniquePointer<Picture16> textures[8];
   uint32_t texture_index[8];
@@ -353,7 +353,7 @@ bool run_video_encode_av1(allocators::IAllocator& allocator, const VideoEncodeJo
     return q;
   };
   UniquePointer<hardware::Av1PictureEncoder> encoder = UniquePointer<hardware::Av1PictureEncoder>::make(allocator, allocator);
-  if (!encoder) return false;
+  if (!encoder) [[unlikely]] return false;
   ByteBuffer out(allocator);
   uint32_t index = 0;
   for (uint32_t attempt = 0;; ++attempt) {
@@ -389,12 +389,12 @@ bool run_video_encode_av1(allocators::IAllocator& allocator, const VideoEncodeJo
 }
 
 bool resolve_av1_encode_metadata(ConstByteView metadata, ByteView out) {
-  if (metadata.size() < kVideoEncodeMetadataHeader) return false;
+  if (metadata.size() < kVideoEncodeMetadataHeader) [[unlikely]] return false;
   const uint64_t count = ByteReader(metadata.subview(8 + 64, 8)).le64();
   const uint64_t tail = kVideoEncodeAv1TilesBytes + kVideoEncodeAv1PostEncodeBytes;
-  if (metadata.size() < kVideoEncodeMetadataHeader + tail || count > (metadata.size() - kVideoEncodeMetadataHeader - tail) / kVideoEncodeSubregionBytes) return false;
+  if (metadata.size() < kVideoEncodeMetadataHeader + tail || count > (metadata.size() - kVideoEncodeMetadataHeader - tail) / kVideoEncodeSubregionBytes) [[unlikely]] return false;
   const uint64_t bytes = kVideoEncodeOutputMetadataBytes + count * kVideoEncodeSubregionBytes + tail;
-  if (out.size() < bytes) return false;
+  if (out.size() < bytes) [[unlikely]] return false;
   out.subview(0, bytes).copy_from(metadata.subview(8, bytes));
   return true;
 }

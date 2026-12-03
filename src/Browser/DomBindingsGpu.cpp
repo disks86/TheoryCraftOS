@@ -178,7 +178,7 @@ bool pixels_of(Vm& vm, const Value& source, List<uint8_t>* out, uint32_t* w, uin
   if (!media_source_pixels(vm, source, &src)) return false;
   *w = src.width;
   *h = src.height;
-  if (!out->reserve(uint64_t{src.width} * src.height * 4)) return false;
+  if (!out->reserve(uint64_t{src.width} * src.height * 4)) [[unlikely]] return false;
   for (uint32_t y = 0; y < src.height; ++y)
     for (uint32_t x = 0; x < src.width; ++x) {
       const uint32_t p = src.pixels[uint64_t{y} * src.pitch + x];

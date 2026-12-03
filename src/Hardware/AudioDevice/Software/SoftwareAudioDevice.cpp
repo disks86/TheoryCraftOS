@@ -21,7 +21,7 @@
 namespace hardware {
 
 bool SoftwareAudioDevice::initialize() {
-  if (!ring_.allocate(allocator_, kRingBytes)) return false;
+  if (!ring_.allocate(allocator_, kRingBytes)) [[unlikely]] return false;
   last_us_ = clock_.now_us();
   fraction_ = 0;
   running_ = true;

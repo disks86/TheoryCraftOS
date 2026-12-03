@@ -96,7 +96,7 @@ class HciBluetoothAdapter::Remote final : public IBluetoothRemote, public IBluet
   AttStatus read_descriptor(uint16_t handle, ByteView out, uint32_t* length) override { return owner_.att_.read(link_, handle, out, length); }
   AttStatus write(int characteristic, ConstByteView value, bool with_response) override { return owner_.gatt_.write(link_, db_, characteristic, value, with_response); }
   AttStatus subscribe(int characteristic, bool indications, IBluetoothNotificationSink* sink) override {
-    if (characteristic < 0 || static_cast<uint32_t>(characteristic) >= db_.characteristic_count) return AttStatus::Malformed;
+    if (characteristic < 0 || static_cast<uint32_t>(characteristic) >= db_.characteristic_count) [[unlikely]] return AttStatus::Malformed;
     const uint16_t handle = db_.characteristics[characteristic].value_handle;
     if (!sink) {
       for (Route& r : routes_)
@@ -434,11 +434,11 @@ void HciBluetoothAdapter::advance() {
     }
     case Phase::Securing: {
       const HciLink* l = controller_.link(op_.link);
-      if (!l) return fail("the link was lost");
+      if (!l) [[unlikely]] return fail("the link was lost");
       const SmBond* bond = security_ ? bonds_.find(l->address, l->address_type) : nullptr;
       if (security_ && bond && bond->has_ltk) {
         if (security_->encrypt(op_.link) == SmResult::Ok) { op_.phase = Phase::Setup; return; }
-        if (!controller_.link(op_.link)) return fail("the link was lost");
+        if (!controller_.link(op_.link)) [[unlikely]] return fail("the link was lost");
         bonds_.remove(bond->address, bond->address_type);                       // (the device no longer honours the key)
       }
       if (security_ && op_.pair && !l->encrypted) {
@@ -451,14 +451,14 @@ void HciBluetoothAdapter::advance() {
       return;
     }
     case Phase::Pairing: {
-      if (!controller_.link(op_.link)) { security_->abort_pairing(); return fail("the link was lost"); }
+      if (!controller_.link(op_.link)) [[unlikely]] { security_->abort_pairing(); return fail("the link was lost"); }
       if (!op_.pairing_started) {
-        if (security_->start_pairing(op_.link) != SmResult::Ok) return fail("pairing could not start");
+        if (security_->start_pairing(op_.link) != SmResult::Ok) [[unlikely]] return fail("pairing could not start");
         op_.pairing_started = true;
         return;
       }
       SmResult result;
-      if (security_->pairing_finished(&result)) {
+      if (security_->pairing_finished(&result)) [[unlikely]] {
         if (result == SmResult::Ok) { op_.phase = Phase::Setup; return; }
         return fail(pairing_failure(security_->failure_reason()));
       }
@@ -476,11 +476,11 @@ void HciBluetoothAdapter::advance() {
 
 void HciBluetoothAdapter::setup_remote() {
   const HciLink* l = controller_.link(op_.link);
-  if (!l) return fail("the link was lost");
+  if (!l) [[unlikely]] return fail("the link was lost");
   UniquePointer<Remote>* slot = nullptr;
   for (UniquePointer<Remote>& r : remotes_)
     if (!r) { slot = &r; break; }
-  if (!slot) return fail("too many devices connected");
+  if (!slot) [[unlikely]] return fail("too many devices connected");
   BluetoothDeviceInfo info;
   if (const HciDevice* d = controller_.find_device(op_.address)) fill(*d, &info);
   info.address = op_.address;
@@ -490,9 +490,9 @@ void HciBluetoothAdapter::setup_remote() {
   const hci::BdAddr address = op_.address;
   if (!op_.classic) att_.exchange_mtu(link, 247);                           // (a device that does not answer keeps the default of 23)
   *slot = UniquePointer<Remote>::make(allocator_, *this, next_id_++, link, info);
-  if (!*slot) return fail("out of memory");
+  if (!*slot) [[unlikely]] return fail("out of memory");
   Remote& remote = **slot;
-  if (!op_.classic && gatt_.discover(link, &remote.db_) != AttStatus::Ok) {
+  if (!op_.classic && gatt_.discover(link, &remote.db_) != AttStatus::Ok) [[unlikely]] {
     slot->reset();
     return fail("the device's services could not be read");
   }
@@ -604,7 +604,7 @@ void HciBluetoothAdapter::advance_classic() {
     case Phase::Securing:
     case Phase::Pairing: {
       const HciLink* l = controller_.link(op_.link);
-      if (!l) return fail(op_.auth_done && op_.auth_status != 0 ? classic_failure(op_.auth_status) : "the link was lost");
+      if (!l) [[unlikely]] return fail(op_.auth_done && op_.auth_status != 0 ? classic_failure(op_.auth_status) : "the link was lost");
       if (!op_.name_asked) {
         op_.name_asked = true;
         const HciDevice* d = controller_.find_device(op_.address);
@@ -615,18 +615,18 @@ void HciBluetoothAdapter::advance_classic() {
         classic_pairing_ = ClassicPairing();
         return;
       }
-      if (++op_.ticks > kPairTicks) return fail(op_.encrypt_sent ? "the link could not be encrypted" : "pairing timed out");
+      if (++op_.ticks > kPairTicks) [[unlikely]] return fail(op_.encrypt_sent ? "the link could not be encrypted" : "pairing timed out");
       if (!op_.auth_sent) {
         op_.auth_sent = true;
         // A device that reconnected may already be authenticating the link itself: then the controller refuses ours and the encryption the device starts is waited for.
-        if (controller_.authenticate(op_.link) != HciResult::Ok && !op_.incoming) return fail("the controller refused to authenticate the link");
+        if (controller_.authenticate(op_.link) != HciResult::Ok && !op_.incoming) [[unlikely]] return fail("the controller refused to authenticate the link");
         return;
       }
       if (!op_.auth_done) return;
       if (op_.auth_status == 0) {
         if (!op_.encrypt_sent) {
           op_.encrypt_sent = true;
-          if (controller_.set_connection_encryption(op_.link, true) != HciResult::Ok) return fail("the link could not be encrypted");
+          if (controller_.set_connection_encryption(op_.link, true) != HciResult::Ok) [[unlikely]] return fail("the link could not be encrypted");
         }
         return;
       }

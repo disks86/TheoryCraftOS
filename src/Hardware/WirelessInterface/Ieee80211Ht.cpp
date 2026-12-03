@@ -53,7 +53,7 @@ bool wifi_parse_phy_elements(ConstByteView elements, WifiPhyCapabilities* out) {
     const uint8_t id = r.u8();
     const uint8_t length = r.u8();
     ConstByteView body = r.take(length);
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     if (id == kElementHtCapabilities && length >= 26) {
       ByteReader b(body);
       c.ht_cap_info = b.le16();
@@ -85,7 +85,7 @@ bool wifi_parse_phy_capabilities(ConstByteView frame, WifiPhyCapabilities* out) 
   const uint16_t control = r.le16();
   if (!r.ok() || !is_announcement(control)) return false;
   r.skip(24 - 2 + 8 + 2 + 2);                      // the rest of the header, timestamp, beacon interval, capability
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
   return wifi_parse_phy_elements(r.rest(), out);
 }
 

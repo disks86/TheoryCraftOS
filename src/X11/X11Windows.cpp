@@ -675,7 +675,7 @@ namespace {
 
 // A CARD32 of a format-32 property (little-endian units), false when there is none at that index.
 bool word_at(ConstByteView data, uint32_t index, uint32_t* out) {
-  if (data.size() / 4 <= index) return false;
+  if (data.size() / 4 <= index) [[unlikely]] return false;
   ByteReader in(data.subview(uint64_t{index} * 4, 4));
   *out = in.le32();
   return true;
@@ -842,13 +842,13 @@ void Server::ensure_picture(Window& top) {
 
 Server::Change* Server::change_of(uint32_t window) {
   for (Change& c : changes_.view()) if (c.window == window) return &c;
-  if (changes_.count() >= kMaxChanges) {
+  if (changes_.count() >= kMaxChanges) [[unlikely]] {
     changes_overflow_ = true;
     return nullptr;
   }
   Change c;
   c.window = window;
-  if (!changes_.push_back(c)) {
+  if (!changes_.push_back(c)) [[unlikely]] {
     changes_overflow_ = true;
     return nullptr;
   }
@@ -1458,7 +1458,7 @@ bool Server::cursor_picture(uint32_t handle, uint32_t* system_id, List<uint32_t>
   const Cursor& c = *r->cursor;
   *system_id = c.system_id;
   if (c.argb.count() == 0) return true;
-  if (!argb->reserve(c.argb.count())) return false;
+  if (!argb->reserve(c.argb.count())) [[unlikely]] return false;
   for (uint32_t px : c.argb.view()) argb->push_back(px);
   *width = c.width;
   *height = c.height;

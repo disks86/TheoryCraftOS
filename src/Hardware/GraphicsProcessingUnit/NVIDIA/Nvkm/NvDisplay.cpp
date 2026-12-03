@@ -161,20 +161,20 @@ DisplayStatus NvDisplayEngine::probe() {
   probed_ = false;
   if (class_ == DisplayClass::Gsp) return fail(DisplayStatus::NeedsGsp, nullptr);
   // (Chip::display_native covers Tesla..Turing, the chips whose boot display is taken over; GA102's display is driven only from scratch.)
-  if (class_ == DisplayClass::None || (class_ != DisplayClass::Ga102 && !chip_.display_native)) return fail(DisplayStatus::NotNative, nullptr);
+  if (class_ == DisplayClass::None || (class_ != DisplayClass::Ga102 && !chip_.display_native)) [[unlikely]] return fail(DisplayStatus::NotNative, nullptr);
   switch (class_) {
     case DisplayClass::Nv50: {
       heads_ = kNv50Heads;
       head_mask_ = (1u << kNv50Heads) - 1;
       const uint32_t present = r_.read32(kNv50SorPresent);
-      if (present == 0xffffffffu) return fail(DisplayStatus::NoHeads, "the display engine does not answer");
+      if (present == 0xffffffffu) [[unlikely]] return fail(DisplayStatus::NoHeads, "the display engine does not answer");
       sor_mask_ = (present >> 24) & 0xf;
       if (sor_mask_ == 0) sor_mask_ = 0x3;     // NV50 itself has two SORs and may not report them
       break;
     }
     case DisplayClass::Gf119: {
       const uint32_t count = r_.read32(kGf119HeadCount), present = r_.read32(kGf119Present);
-      if (count == 0xffffffffu || present == 0xffffffffu) return fail(DisplayStatus::NoHeads, "the display engine does not answer");
+      if (count == 0xffffffffu || present == 0xffffffffu) [[unlikely]] return fail(DisplayStatus::NoHeads, "the display engine does not answer");
       heads_ = count & 0xf;
       head_mask_ = present & 0xf;
       sor_mask_ = (present >> 8) & 0xff;
@@ -184,7 +184,7 @@ DisplayStatus NvDisplayEngine::probe() {
     case DisplayClass::Tu102:
     case DisplayClass::Ga102: {
       const uint32_t counts = r_.read32(kGv100Counts), present = r_.read32(kGv100Present);
-      if (counts == 0xffffffffu || present == 0xffffffffu) return fail(DisplayStatus::NoHeads, "the display engine does not answer");
+      if (counts == 0xffffffffu || present == 0xffffffffu) [[unlikely]] return fail(DisplayStatus::NoHeads, "the display engine does not answer");
       heads_ = counts & 0xf;
       head_mask_ = present & 0xff;
       sor_mask_ = (present >> 8) & 0xff;
@@ -196,7 +196,7 @@ DisplayStatus NvDisplayEngine::probe() {
   }
   if (heads_ > kMaxHeads) heads_ = kMaxHeads;
   head_mask_ &= (1u << kMaxHeads) - 1;
-  if (heads_ == 0 || head_mask_ == 0) return fail(DisplayStatus::NoHeads, nullptr);
+  if (heads_ == 0 || head_mask_ == 0) [[unlikely]] return fail(DisplayStatus::NoHeads, nullptr);
   probed_ = true;
   reason_ = "probed";
   return DisplayStatus::Ok;
@@ -415,7 +415,7 @@ DisplayStatus NvDisplayEngine::setup_instance() {
   if (!instance_.valid()) instance_ = memory_.allocate(MemoryTarget::Vram, kInstanceBytes, kInstanceBytes);
   if (!notifier_.valid()) notifier_ = memory_.allocate(MemoryTarget::Vram, kNotifierBytes, kNotifierBytes);
   if (!instance_.valid() || !notifier_.valid() || instance_.cpu.size() < kInstanceBytes || notifier_.cpu.size() < kNotifierBytes ||
-      (instance_.gpu_address & (kInstanceBytes - 1)) || (instance_.gpu_address >> 40) != 0)
+      (instance_.gpu_address & (kInstanceBytes - 1)) || (instance_.gpu_address >> 40) != 0) [[unlikely]]
     return fail(DisplayStatus::NoMemory, "no video memory for the display's instance memory or notifier");
   instance_.cpu.fill(0);
   notifier_.cpu.fill(0);
@@ -434,7 +434,7 @@ DisplayStatus NvDisplayEngine::start_core() {
   if (!core_.push.valid()) core_.push = memory_.allocate(MemoryTarget::Vram, kPushBytes, kPushBytes);
   if (!core_.push.valid()) core_.push = memory_.allocate(MemoryTarget::SystemCoherent, kPushBytes, kPushBytes);
   uint32_t target = 0;
-  if (!core_.push.valid() || core_.push.cpu.size() < kPushBytes || !push_target(core_.push, &target) || (core_.push.gpu_address >> 40) != 0)
+  if (!core_.push.valid() || core_.push.cpu.size() < kPushBytes || !push_target(core_.push, &target) || (core_.push.gpu_address >> 40) != 0) [[unlikely]]
     return fail(DisplayStatus::NoMemory, "no memory for the core channel's push buffer");
   core_.push.cpu.fill(0);
   memory_.flush(core_.push);
@@ -472,11 +472,11 @@ DisplayStatus NvDisplayEngine::start_core() {
 }
 
 DisplayStatus NvDisplayEngine::start_window(uint32_t window) {
-  if (window >= kMaxWindows || !(window_mask_ & (1u << window))) return fail(DisplayStatus::BadArgument, "no such window");
+  if (window >= kMaxWindows || !(window_mask_ & (1u << window))) [[unlikely]] return fail(DisplayStatus::BadArgument, "no such window");
   if (!window_.push.valid()) window_.push = memory_.allocate(MemoryTarget::Vram, kPushBytes, kPushBytes);
   if (!window_.push.valid()) window_.push = memory_.allocate(MemoryTarget::SystemCoherent, kPushBytes, kPushBytes);
   uint32_t target = 0;
-  if (!window_.push.valid() || window_.push.cpu.size() < kPushBytes || !push_target(window_.push, &target) || (window_.push.gpu_address >> 40) != 0)
+  if (!window_.push.valid() || window_.push.cpu.size() < kPushBytes || !push_target(window_.push, &target) || (window_.push.gpu_address >> 40) != 0) [[unlikely]]
     return fail(DisplayStatus::NoMemory, "no memory for the window channel's push buffer");
   window_.push.cpu.fill(0);
   memory_.flush(window_.push);
@@ -500,10 +500,10 @@ DisplayStatus NvDisplayEngine::start_window(uint32_t window) {
 // The window's immediate channel (gv100_disp_wimm: a DMA channel like the window's, without context DMAs: it names no memory).
 DisplayStatus NvDisplayEngine::start_window_immediate() {
   if (wimm_.up) return DisplayStatus::Ok;
-  if (pre_volta() || !window_.up) return fail(DisplayStatus::NotClaimed, "no window channel");
+  if (pre_volta() || !window_.up) [[unlikely]] return fail(DisplayStatus::NotClaimed, "no window channel");
   if (!wimm_.push.valid()) wimm_.push = memory_.allocate(MemoryTarget::Vram, kPushBytes, kPushBytes);
   uint32_t target = 0;
-  if (!wimm_.push.valid() || wimm_.push.cpu.size() < kPushBytes || !push_target(wimm_.push, &target) || (wimm_.push.gpu_address >> 40) != 0) {
+  if (!wimm_.push.valid() || wimm_.push.cpu.size() < kPushBytes || !push_target(wimm_.push, &target) || (wimm_.push.gpu_address >> 40) != 0) [[unlikely]] {
     if (wimm_.push.valid()) memory_.release(wimm_.push);
     wimm_.push = GpuMemory();
     return fail(DisplayStatus::NoMemory, "no memory for the window immediate channel's push buffer");
@@ -532,20 +532,20 @@ DisplayStatus NvDisplayEngine::start_window_immediate() {
 }
 
 DisplayStatus NvDisplayEngine::claim(uint32_t window) {
-  if (!probed_) return fail(DisplayStatus::NotClaimed, "claim before probe");
+  if (!probed_) [[unlikely]] return fail(DisplayStatus::NotClaimed, "claim before probe");
   if (claimed_) return DisplayStatus::Ok;
-  if (!pre_volta() && (window >= kMaxWindows || !(window_mask_ & (1u << window)))) return fail(DisplayStatus::BadArgument, "no such window");
+  if (!pre_volta() && (window >= kMaxWindows || !(window_mask_ & (1u << window)))) [[unlikely]] return fail(DisplayStatus::BadArgument, "no such window");
   write_capabilities();
   DisplayStatus s = take_from_vbios();
-  if (s != DisplayStatus::Ok) return s;
+  if (s != DisplayStatus::Ok) [[unlikely]] return s;
   s = setup_instance();
-  if (s != DisplayStatus::Ok) return s;
+  if (s != DisplayStatus::Ok) [[unlikely]] return s;
   // The context DMAs: the notifier page and all of VRAM, for the core channel (and the window channel on Volta+).
   const uint64_t vram = memory_.vram_bytes() ? memory_.vram_bytes() : (uint64_t{1} << 40);
   const uint64_t ntfy_start = notifier_.gpu_address, ntfy_limit = notifier_.gpu_address + notifier_.bytes - 1;
   bool ok = add_context_dma(0, kHandleNotifier, ntfy_start, ntfy_limit) && add_context_dma(0, kHandleVram, 0, vram - 1);
   if (ok && !pre_volta()) ok = add_context_dma(1 + window, kHandleNotifier, ntfy_start, ntfy_limit) && add_context_dma(1 + window, kHandleVram, 0, vram - 1);
-  if (!ok) return fail(DisplayStatus::NoMemory, "the display's instance memory is full");
+  if (!ok) [[unlikely]] return fail(DisplayStatus::NoMemory, "the display's instance memory is full");
   memory_.flush(instance_);
   // No interrupts: completion is polled (and the supervisor too, NvDisplayMode).
   if (class_ == DisplayClass::Nv50) {
@@ -559,10 +559,10 @@ DisplayStatus NvDisplayEngine::claim(uint32_t window) {
       if (head_mask_ & (1u << h)) r_.mask(kGf119UnderflowReport + h * 0x800, 0x111, 0x010);
   }
   s = start_core();
-  if (s != DisplayStatus::Ok) return s;
+  if (s != DisplayStatus::Ok) [[unlikely]] return s;
   if (!pre_volta()) {
     s = start_window(window);
-    if (s != DisplayStatus::Ok) {
+    if (s != DisplayStatus::Ok) [[unlikely]] {
       stop_channel(core_);
       return s;
     }
@@ -597,13 +597,13 @@ void NvDisplayEngine::shutdown() {
 // Writes `methods` into the push buffer and moves PUT; waits for GET to catch up. A batch that does not fit before the end of the buffer
 // starts at its beginning (a jump word, as nv50_dmac_wind).
 DisplayStatus NvDisplayEngine::submit(Channel& channel, const MethodList& methods) {
-  if (!channel.up) return fail(DisplayStatus::NotClaimed, nullptr);
-  if (methods.overflowed()) return fail(DisplayStatus::BadArgument, "too many methods in one batch");
+  if (!channel.up) [[unlikely]] return fail(DisplayStatus::NotClaimed, nullptr);
+  if (methods.overflowed()) [[unlikely]] return fail(DisplayStatus::BadArgument, "too many methods in one batch");
   const uint32_t total = static_cast<uint32_t>(channel.push.cpu.size() / 4);
   const uint32_t needed = methods.push_words();
-  if (needed + 1 >= total) return fail(DisplayStatus::BadArgument, "batch larger than the push buffer");
+  if (needed + 1 >= total) [[unlikely]] return fail(DisplayStatus::BadArgument, "batch larger than the push buffer");
   if (channel.cursor + needed + 1 > total) {
-    if (!store32(channel.push.cpu, uint64_t{channel.cursor} * 4, kPushJumpToStart)) return fail(DisplayStatus::BadArgument, nullptr);
+    if (!store32(channel.push.cpu, uint64_t{channel.cursor} * 4, kPushJumpToStart)) [[unlikely]] return fail(DisplayStatus::BadArgument, nullptr);
     memory_.flush(channel.push);
     channel.cursor = 0;
     r_.write32(channel.user + kUserPut, 0);
@@ -615,7 +615,7 @@ DisplayStatus NvDisplayEngine::submit(Channel& channel, const MethodList& method
     while (i + run < methods.size() && run < kPushCountMax && methods.method(i + run) == methods.method(i) + run * 4) ++run;
     bool ok = store32(channel.push.cpu, uint64_t{cursor++} * 4, (run << kPushCountShift) | methods.method(i));
     for (uint32_t j = 0; j < run && ok; ++j) ok = store32(channel.push.cpu, uint64_t{cursor++} * 4, methods.value(i + j));
-    if (!ok) return fail(DisplayStatus::BadArgument, nullptr);
+    if (!ok) [[unlikely]] return fail(DisplayStatus::BadArgument, nullptr);
     i += run;
   }
   memory_.flush(channel.push);
@@ -638,7 +638,7 @@ bool NvDisplayEngine::wait_notifier(uint32_t offset, bool c37) {
 
 // The notifier armed, the methods, UPDATE (core507d_update / core907d / corec37d_update / wndwc37e_update), and the wait for the notifier.
 DisplayStatus NvDisplayEngine::update(Channel& channel, const MethodList& methods, bool window) {
-  if (!channel.up) return fail(DisplayStatus::NotClaimed, nullptr);
+  if (!channel.up) [[unlikely]] return fail(DisplayStatus::NotClaimed, nullptr);
   const uint32_t offset = window ? kWindowNotifierOffset : kCoreNotifierOffset;
   for (uint32_t i = 0; i < 4; ++i) (void)store32(notifier_.cpu, offset + i * 4, 0);
   memory_.flush(notifier_);
@@ -660,36 +660,36 @@ DisplayStatus NvDisplayEngine::update(Channel& channel, const MethodList& method
   } else {
     ok = ok && list.add(mc37e::kUpdate, mc37e::kUpdateValue);
   }
-  if (!ok || methods.overflowed()) return fail(DisplayStatus::BadArgument, "too many methods in one update");
+  if (!ok || methods.overflowed()) [[unlikely]] return fail(DisplayStatus::BadArgument, "too many methods in one update");
   const DisplayStatus s = submit(channel, list);
-  if (s != DisplayStatus::Ok) return s;
+  if (s != DisplayStatus::Ok) [[unlikely]] return s;
   if (!wait_notifier(offset, !pre_volta())) return fail(DisplayStatus::NotifierTimeout, nullptr);
   return DisplayStatus::Ok;
 }
 
 DisplayStatus NvDisplayEngine::core_update(const MethodList& methods) {
-  if (!claimed_) return fail(DisplayStatus::NotClaimed, nullptr);
+  if (!claimed_) [[unlikely]] return fail(DisplayStatus::NotClaimed, nullptr);
   return update(core_, methods, false);
 }
 
 DisplayStatus NvDisplayEngine::core_send(const MethodList& methods) {
-  if (!claimed_) return fail(DisplayStatus::NotClaimed, nullptr);
+  if (!claimed_) [[unlikely]] return fail(DisplayStatus::NotClaimed, nullptr);
   return submit(core_, methods);
 }
 
 DisplayStatus NvDisplayEngine::window_update(const MethodList& methods) {
-  if (!claimed_ || pre_volta() || !window_.up) return fail(DisplayStatus::NotClaimed, nullptr);
+  if (!claimed_ || pre_volta() || !window_.up) [[unlikely]] return fail(DisplayStatus::NotClaimed, nullptr);
   return update(window_, methods, true);
 }
 
 DisplayStatus NvDisplayEngine::window_immediate_update(const MethodList& methods) {
-  if (!claimed_ || pre_volta()) return fail(DisplayStatus::NotClaimed, nullptr);
+  if (!claimed_ || pre_volta()) [[unlikely]] return fail(DisplayStatus::NotClaimed, nullptr);
   DisplayStatus s = start_window_immediate();
-  if (s != DisplayStatus::Ok) return s;
+  if (s != DisplayStatus::Ok) [[unlikely]] return s;
   MethodList list;
   bool ok = true;
   for (uint32_t i = 0; i < methods.size() && ok; ++i) ok = list.add(methods.method(i), methods.value(i));
-  if (!ok || methods.overflowed() || !list.add(mc37b::kUpdate, mc37b::kUpdateValue)) return fail(DisplayStatus::BadArgument, "too many methods in one update");
+  if (!ok || methods.overflowed() || !list.add(mc37b::kUpdate, mc37b::kUpdateValue)) [[unlikely]] return fail(DisplayStatus::BadArgument, "too many methods in one update");
   return submit(wimm_, list);
 }
 
@@ -723,17 +723,17 @@ void NvDisplayEngine::surface_methods(uint32_t head, const ScanoutSurface& s, Me
 }
 
 DisplayStatus NvDisplayEngine::set_surface(uint32_t head, const ScanoutSurface& surface) {
-  if (!claimed_) return fail(DisplayStatus::NotClaimed, nullptr);
-  if (head >= kMaxHeads || !(head_mask_ & (1u << head))) return fail(DisplayStatus::BadArgument, "no such head");
+  if (!claimed_) [[unlikely]] return fail(DisplayStatus::NotClaimed, nullptr);
+  if (head >= kMaxHeads || !(head_mask_ & (1u << head))) [[unlikely]] return fail(DisplayStatus::BadArgument, "no such head");
   const uint32_t pitch_unit = pre_volta() ? 256 : mc37e::kPlanarPitchUnit;
   const uint32_t pitch_max = pre_volta() ? 0x3ff00 : mc37e::kPlanarPitchMask * mc37e::kPlanarPitchUnit;
   if (!surface.valid() || !surface.linear_32bpp() || (surface.offset & 0xff) || (surface.offset >> 40) || (surface.pitch_bytes % pitch_unit) ||
-      surface.pitch_bytes > pitch_max || surface.width > 0x7fff || surface.height > 0x7fff || uint64_t{surface.width} * 4 > surface.pitch_bytes)
+      surface.pitch_bytes > pitch_max || surface.width > 0x7fff || surface.height > 0x7fff || uint64_t{surface.width} * 4 > surface.pitch_bytes) [[unlikely]]
     return fail(DisplayStatus::UnsupportedSurface, nullptr);
   ScanoutSurface before;
   uint32_t window = 0;
   const bool had_before = armed_surface(head, &before, &window);
-  if (!pre_volta() && (!had_before || window != window_.window || !window_.up))
+  if (!pre_volta() && (!had_before || window != window_.window || !window_.up)) [[unlikely]]
     return fail(DisplayStatus::NotImplemented, "the head's window is not the one this driver brought up");
   Channel& channel = pre_volta() ? core_ : window_;
   MethodList methods;
@@ -760,18 +760,18 @@ DisplayStatus NvDisplayEngine::set_surface(uint32_t head, const ScanoutSurface& 
 // NvNativeDisplay
 // ---------------------------------------------------------------------------------------------------------------------------------------
 bool NvNativeDisplay::engage_display(const NvFirmwareFramebuffer& firmware, ByteView* memory) {
-  if (!memory) return fail("bad argument");
+  if (!memory) [[unlikely]] return fail("bad argument");
   if (engaged_) {
     *memory = memory_view_;
     return true;
   }
-  if (firmware.width == 0 || firmware.height == 0 || firmware.pitch_bytes == 0 || uint64_t{firmware.width} * 4 > firmware.pitch_bytes)
+  if (firmware.width == 0 || firmware.height == 0 || firmware.pitch_bytes == 0 || uint64_t{firmware.width} * 4 > firmware.pitch_bytes) [[unlikely]]
     return fail("the firmware's mode is not a 32-bit one");
   const uint64_t picture = uint64_t{firmware.pitch_bytes} * firmware.height;
-  if (!firmware.pixels.empty() && firmware.pixels.size() < picture) return fail("the firmware's framebuffer is smaller than its mode");
+  if (!firmware.pixels.empty() && firmware.pixels.size() < picture) [[unlikely]] return fail("the firmware's framebuffer is smaller than its mode");
   DisplayStatus s = engine_.probe();
-  if (s != DisplayStatus::Ok) return fail(engine_.reason());
-  if (engine_.display_class() == DisplayClass::Ga102)   // (the boot display of an Ampere card: its GOP mode stays, no GSP is booted here)
+  if (s != DisplayStatus::Ok) [[unlikely]] return fail(engine_.reason());
+  if (engine_.display_class() == DisplayClass::Ga102)   // (the boot display of an Ampere card: its GOP mode stays, no GSP is booted here) [[unlikely]]
     return fail("the takeover is not done on GA102: its boot display stays the firmware's (no GSP is run; mode setting from scratch only)");
 
   // The heads that show the firmware's picture (several when it is cloned), all from the same surface.
@@ -790,13 +790,13 @@ bool NvNativeDisplay::engage_display(const NvFirmwareFramebuffer& firmware, Byte
     heads |= 1u << h;
     if (engine_.display_class() == DisplayClass::Gv100 || engine_.display_class() == DisplayClass::Tu102) break;   // one window channel
   }
-  if (heads == 0) return fail(display_status_text(DisplayStatus::NoFirmwareSurface));
+  if (heads == 0) [[unlikely]] return fail(display_status_text(DisplayStatus::NoFirmwareSurface));
 
   if (!framebuffer_.valid()) {
     const uint64_t bytes = (picture + 0xffff) & ~uint64_t{0xffff};
     framebuffer_ = memory_.allocate(MemoryTarget::Vram, bytes, 0x10000);
-    if (!framebuffer_.valid()) return fail("no video memory for the framebuffer");
-    if (framebuffer_.cpu.size() < picture || (framebuffer_.gpu_address & 0xff)) {
+    if (!framebuffer_.valid()) [[unlikely]] return fail("no video memory for the framebuffer");
+    if (framebuffer_.cpu.size() < picture || (framebuffer_.gpu_address & 0xff)) [[unlikely]] {
       release_framebuffer();
       return fail("the framebuffer in video memory is not visible to the CPU");
     }
@@ -806,7 +806,7 @@ bool NvNativeDisplay::engage_display(const NvFirmwareFramebuffer& firmware, Byte
   memory_.flush(framebuffer_);
 
   s = engine_.claim(window);
-  if (s != DisplayStatus::Ok) {
+  if (s != DisplayStatus::Ok) [[unlikely]] {
     release_framebuffer();
     return fail(engine_.reason());
   }
@@ -822,7 +822,7 @@ bool NvNativeDisplay::engage_display(const NvFirmwareFramebuffer& firmware, Byte
     if (s != DisplayStatus::Ok) break;
     switched |= 1u << h;
   }
-  if (s != DisplayStatus::Ok) {
+  if (s != DisplayStatus::Ok) [[unlikely]] {
     const char* why = engine_.reason();
     for (uint32_t h = 0; h < NvDisplayEngine::kMaxHeads; ++h)
       if (switched & (1u << h)) (void)engine_.set_surface(h, back);

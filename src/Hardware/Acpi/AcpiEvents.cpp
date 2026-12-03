@@ -223,7 +223,7 @@ bool AcpiEvents::enable_wake(acpi::Node* device) {
   if (!wake_source(device, &source) || !locate(source.gpe, &status, &enable, &bit)) return false;
   for (uint32_t i = 0; i < wake_count_; ++i)
     if (wake_[i].device == device) return true;
-  if (wake_count_ >= kMaxWake) return false;
+  if (wake_count_ >= kMaxWake) [[unlikely]] return false;
   acpi::Node* psw = vm_.find("_PSW", device);
   if (psw && vm_.parent(psw) == device) {
     acpi::Value on;
@@ -347,13 +347,13 @@ static bool ec_ports_of(const acpi::Value& crs, uint16_t* data, uint16_t* comman
   while (at < crs.length && found < 2) {
     const uint8_t tag = crs.bytes[at];
     if (tag & 0x80) {
-      if (at + 3 > crs.length) return false;
+      if (at + 3 > crs.length) [[unlikely]] return false;
       at += 3u + (crs.bytes[at + 1] | (uint32_t{crs.bytes[at + 2]} << 8));
       continue;
     }
     const uint32_t type = (tag >> 3) & 0xF, length = tag & 7;
     if (type == 0xF) break;
-    if (at + 1 + length > crs.length) return false;
+    if (at + 1 + length > crs.length) [[unlikely]] return false;
     if (type == 0x8 && length >= 7) ports[found++] = static_cast<uint16_t>(crs.bytes[at + 2] | (crs.bytes[at + 3] << 8));
     else if (type == 0x9 && length >= 3) ports[found++] = static_cast<uint16_t>(crs.bytes[at + 1] | (crs.bytes[at + 2] << 8));
     at += 1 + length;

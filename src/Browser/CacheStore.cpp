@@ -56,7 +56,7 @@ bool CacheStore::open(StringView origin, StringView name) {
   Origin* o = find_origin(origin, true);
   if (!o || o->caches.count() >= kMaxCaches) return false;
   auto made = UniquePointer<Cache>::make(allocator_, allocator_, name);
-  if (!made || !o->caches.push_back(util::move(made))) return false;
+  if (!made || !o->caches.push_back(util::move(made))) [[unlikely]] return false;
   ++version_;
   return true;
 }
@@ -128,7 +128,7 @@ bool CacheStore::write(StringView origin, StringView name, int64_t index, Entry&
     return false;
   }
   if (replace) c->entries[static_cast<uint64_t>(index)] = util::move(entry);
-  else if (!c->entries.push_back(util::move(entry))) return false;
+  else if (!c->entries.push_back(util::move(entry))) [[unlikely]] return false;
   ++version_;
   return true;
 }
@@ -183,7 +183,7 @@ bool CacheStore::restore(StringView origin, StringView name, Entry&& entry) {
   Cache* c = find_cache(origin, name);
   if (!c) {
     auto made = UniquePointer<Cache>::make(allocator_, allocator_, name);
-    if (!made || !o->caches.push_back(util::move(made))) return false;
+    if (!made || !o->caches.push_back(util::move(made))) [[unlikely]] return false;
     c = o->caches[o->caches.count() - 1].get();
   }
   return c->entries.push_back(util::move(entry));

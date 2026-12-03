@@ -36,7 +36,7 @@ inline int iabs(int v) { return v < 0 ? -v : v; }
 
 SharedPointer<Picture> make_picture(allocators::IAllocator& allocator, PixelLayout layout, int bpc, int width, int height) {
   SharedPointer<Picture> pic = SharedPointer<Picture>::make(allocator, allocator);
-  if (!pic || !pic->allocate(layout, bpc, width, height)) return SharedPointer<Picture>();
+  if (!pic || !pic->allocate(layout, bpc, width, height)) [[unlikely]] return SharedPointer<Picture>();
   return pic;
 }
 
@@ -152,7 +152,7 @@ bool Core::init_frame(const SequenceHeader* seq_in, const FrameHeader* hdr_in, A
   f.ss_hor = seq.layout != PIXEL_LAYOUT_I444;
   f.ss_ver = seq.layout == PIXEL_LAYOUT_I420;
   f.bitdepth_max = (1 << bpc) - 1;
-  if (!wedges_.ready() && !wedges_.init()) return false;
+  if (!wedges_.ready() && !wedges_.init()) [[unlikely]] return false;
   if (!t_) t_ = UniquePointer<TaskContext>::make(allocator_);
   if (!ts_) ts_ = UniquePointer<TileState>::make(allocator_);
   if (!t_ || !ts_) return false;
@@ -237,7 +237,7 @@ bool Core::init_frame(const SequenceHeader* seq_in, const FrameHeader* hdr_in, A
         ref_stores[i] = m ? m.get() : nullptr;
       }
     }
-    if (!f.rf.init_frame(seq, hdr, ArrayView<const uint8_t>(f.refpoc), f.mvs.get(), ArrayView<const MotionVectorStore* const>(ref_stores)))
+    if (!f.rf.init_frame(seq, hdr, ArrayView<const uint8_t>(f.refpoc), f.mvs.get(), ArrayView<const MotionVectorStore* const>(ref_stores))) [[unlikely]]
       return false;
   }
 
@@ -261,12 +261,12 @@ bool Core::init_frame(const SequenceHeader* seq_in, const FrameHeader* hdr_in, A
   }
 
   // contexts and per frame buffers
-  if (!f.a.reset(static_cast<uint64_t>(f.sb128w) * hdr.tiling.rows)) return false;
+  if (!f.a.reset(static_cast<uint64_t>(f.sb128w) * hdr.tiling.rows)) [[unlikely]] return false;
   for (BlockContext& c : f.a.view()) reset_block_context(c, is_key_or_intra(hdr));
   const uint64_t edge_size = static_cast<uint64_t>(f.sbh) * static_cast<uint64_t>(f.sb128w) * 128;
   for (int p = 0; p < (seq.layout == PIXEL_LAYOUT_I400 ? 1 : 3); p++)
-    if (!f.ipred_edge[p].reset(edge_size)) return false;
-  if (!f.lfm.init(seq, hdr)) return false;
+    if (!f.ipred_edge[p].reset(edge_size)) [[unlikely]] return false;
+  if (!f.lfm.init(seq, hdr)) [[unlikely]] return false;
 
   f.restore_planes = 0;
   for (int p = 0; p < 3; p++) {
@@ -278,7 +278,7 @@ bool Core::init_frame(const SequenceHeader* seq_in, const FrameHeader* hdr_in, A
     const int log2 = hdr.restoration.unit_size[p != 0];
     f.lr_rows[p] = lr_unit_count(ph, log2);
     f.lr_cols[p] = lr_unit_count(pw, log2);
-    if (!f.lr_units[p].reset(static_cast<uint64_t>(f.lr_rows[p]) * static_cast<uint64_t>(f.lr_cols[p]))) return false;
+    if (!f.lr_units[p].reset(static_cast<uint64_t>(f.lr_rows[p]) * static_cast<uint64_t>(f.lr_cols[p]))) [[unlikely]] return false;
   }
 
   // dequantizers
@@ -331,7 +331,7 @@ bool Core::decode_tiles(ArrayView<const TileData> tiles) {
   FrameContext& f = f_;
   const FrameHeader& hdr = *f.frame_hdr;
   const int cols = hdr.tiling.cols, rows = hdr.tiling.rows;
-  if (tiles.size() < static_cast<uint64_t>(cols) * static_cast<uint64_t>(rows)) return false;
+  if (tiles.size() < static_cast<uint64_t>(cols) * static_cast<uint64_t>(rows)) [[unlikely]] return false;
   TaskContext& t = *t_;
   TileState& ts = *ts_;
   t.f = &f;
@@ -339,8 +339,8 @@ bool Core::decode_tiles(ArrayView<const TileData> tiles) {
   for (int tile_row = 0; tile_row < rows; tile_row++) {
     for (int tile_col = 0; tile_col < cols; tile_col++) {
       const int idx = tile_row * cols + tile_col;
-      if (!setup_tile(ts, tile_row, tile_col, tiles[static_cast<uint64_t>(idx)].data)) return false;
-      if (!decode_tile(t, tile_row, tile_col)) return false;
+      if (!setup_tile(ts, tile_row, tile_col, tiles[static_cast<uint64_t>(idx)].data)) [[unlikely]] return false;
+      if (!decode_tile(t, tile_row, tile_col)) [[unlikely]] return false;
       if (idx == hdr.tiling.update && hdr.refresh_context) cdf_update(hdr, *f.out_cdf, ts.cdf);
     }
   }
@@ -422,7 +422,7 @@ bool Core::post_filter() {
   }
   if (lr) {
     SharedPointer<Picture> restored = make_picture(allocator_, seq.layout, bitdepth, hdr.width[0], hdr.height);
-    if (!restored) return false;
+    if (!restored) [[unlikely]] return false;
     for (int p = 0; p < planes; p++) restored->plane(p).plane.copy_from(final_pic.plane(p).plane);
     for (int p = 0; p < planes; p++)
       if ((f.restore_planes >> p) & 1)
@@ -513,7 +513,7 @@ bool Core::decode_frame() {
 
 bool Core::decode_frame_external(const SequenceHeader& seq, const FrameHeader& hdr, ArrayView<const TileData> tiles, ArrayView<const RefSlot> refs,
                                  RefSlot* state) {
-  if (!state) return false;
+  if (!state) [[unlikely]] return false;
   const bool ok = init_frame(&seq, &hdr, refs) && decode_tiles(tiles) && post_filter();
   if (ok) {
     const FrameHeader& done = f_.frame_hdr_store;
@@ -576,7 +576,7 @@ bool Core::decode_tile_list() {
     const TileList list = parser_.tile_list();
     if (!tile_list_geometry(*seq, *camera, list, &tile_w, &tile_h, &out_w, &out_h)) return false;
     SharedPointer<Picture> pic = make_picture(allocator_, seq->layout, 8 + 2 * seq->hbd, out_w, out_h);
-    if (!pic) return false;
+    if (!pic) [[unlikely]] return false;
     OffloadTileList o;
     o.seq = seq;
     o.camera = camera;
@@ -584,7 +584,7 @@ bool Core::decode_tile_list() {
     for (int p = 0; p < 3; ++p) o.plane[p] = pic->plane(p);
     o.width = out_w;
     o.height = out_h;
-    if (!offload_->decode_tile_list(o)) return false;
+    if (!offload_->decode_tile_list(o)) [[unlikely]] return false;
     pic->hdr = *camera;
     pic->hdr.width[0] = pic->hdr.width[1] = out_w;
     pic->hdr.height = out_h;
@@ -619,7 +619,7 @@ bool Core::run_tile_list(const SequenceHeader& seq, const FrameHeader& camera, A
   const int bpc = 8 + 2 * seq.hbd;
   const int last = camera.refidx[0];
   for (const TileListEntry& e : list.entries) {
-    if (e.anchor_frame_idx >= anchors.size()) return false;
+    if (e.anchor_frame_idx >= anchors.size()) [[unlikely]] return false;
     const SharedPointer<Picture>& a = anchors[e.anchor_frame_idx];
     if (!a || a->layout() != seq.layout || a->bpc() != bpc || a->width() != camera.width[0] || a->height() != camera.height) return false;
   }
@@ -636,8 +636,8 @@ bool Core::run_tile_list(const SequenceHeader& seq, const FrameHeader& camera, A
   for (int i = 0; i < REFS_PER_FRAME; ++i)
     if (!slots[hdr.refidx[i]].pic) slots[hdr.refidx[i]].pic = first;
   SharedPointer<Picture> out = make_picture(allocator_, seq.layout, bpc, static_cast<int>(out_w), static_cast<int>(out_h));
-  if (!out) return false;
-  if (!init_frame(&seq, &hdr, ArrayView<const RefSlot>(slots))) {
+  if (!out) [[unlikely]] return false;
+  if (!init_frame(&seq, &hdr, ArrayView<const RefSlot>(slots))) [[unlikely]] {
     finish_frame(false);
     return false;
   }
@@ -653,7 +653,7 @@ bool Core::run_tile_list(const SequenceHeader& seq, const FrameHeader& camera, A
     for (int i = 0; i < REFS_PER_FRAME; ++i)
       if (hdr.refidx[i] == last) f.refp[i] = anchor;
     for (BlockContext& c : f.a.view()) reset_block_context(c, false);
-    if (!setup_tile(ts, e.tile_row, e.tile_col, e.data) || !decode_tile(t, e.tile_row, e.tile_col)) {
+    if (!setup_tile(ts, e.tile_row, e.tile_col, e.data) || !decode_tile(t, e.tile_row, e.tile_col)) [[unlikely]] {
       finish_frame(false);
       return false;
     }

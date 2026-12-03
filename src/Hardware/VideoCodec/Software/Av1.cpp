@@ -31,7 +31,7 @@ bool run_obus(av1::Core& core, ConstByteView data) {
   while (!rest.empty()) {
     uint64_t used = 0;
     av1::ObuEvent event;
-    if (!parser.parse_obu(rest, used, event)) return false;
+    if (!parser.parse_obu(rest, used, event)) [[unlikely]] return false;
     if (used == 0 || used > rest.size()) return false;
     rest = rest.subview(used);
     switch (event.kind) {
@@ -42,10 +42,10 @@ bool run_obus(av1::Core& core, ConstByteView data) {
         if (!core.show_existing_frame(event.existing_frame_idx, event.refresh_all_refs)) return false;
         break;
       case av1::ObuEventKind::FrameReady:
-        if (!core.decode_frame()) return false;
+        if (!core.decode_frame()) [[unlikely]] return false;
         break;
       case av1::ObuEventKind::TileList:
-        if (!core.decode_tile_list()) return false;
+        if (!core.decode_tile_list()) [[unlikely]] return false;
         break;
       default:
         break;

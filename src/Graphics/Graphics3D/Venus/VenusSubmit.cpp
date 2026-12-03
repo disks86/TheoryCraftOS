@@ -37,7 +37,7 @@ ICommandBuffer* VenusDevice::create_command_buffer() {
   spare_lock_.unlock();
   if (spare) return spare;   // (begun and with nothing deferred: destroy_command_buffer left it as a new one is)
   void* memory = allocator_.allocate_aligned(sizeof(VenusCommands), alignof(VenusCommands));
-  if (!memory) return nullptr;
+  if (!memory) [[unlikely]] return nullptr;
   return new (memory) VenusCommands(*this, allocator_);
 }
 
@@ -527,7 +527,7 @@ VkBufferView Replay::buffer_view(VenusBuffer* b, uint64_t offset, uint64_t range
   ci.buffer = b->buffer(), ci.format = format, ci.offset = offset, ci.range = range;
   VkBufferView v = nullptr;
   if (vk_.CreateBufferView(d_.device(), &ci, nullptr, &v) != VK_SUCCESS) return nullptr;
-  if (!views_.push_back({v})) {
+  if (!views_.push_back({v})) [[unlikely]] {
     vk_.DestroyBufferView(d_.device(), v, nullptr);
     return nullptr;
   }
@@ -1921,7 +1921,7 @@ bool VenusDevice::finish_main(VkCommandBuffer cb, bool leave_running) {
 }
 
 bool VenusDevice::submit(ICommandBuffer* commands) {
-  if (!commands) return false;
+  if (!commands) [[unlikely]] return false;
   __atomic_store_n(&g_submit_failure_line, 0, __ATOMIC_RELAXED);
   Replay replay(*this, *static_cast<VenusCommands*>(commands));
   return replay.run();
@@ -1934,7 +1934,7 @@ VenusQueryReadback* VenusDevice::query_readback() {
   VenusQueryReadback*& readback = slots_[slot_].readback;
   if (readback) return readback;
   void* memory = allocator_.allocate_aligned(sizeof(VenusQueryReadback), alignof(VenusQueryReadback));
-  if (!memory) return nullptr;
+  if (!memory) [[unlikely]] return nullptr;
   readback = new (memory) VenusQueryReadback(allocator_);
   return readback;
 }

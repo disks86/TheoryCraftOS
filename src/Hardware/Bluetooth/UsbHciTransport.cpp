@@ -85,8 +85,8 @@ bool UsbHciTransport::start() {
   transmit_ = allocate_dma_view<uint8_t>(allocator_, kBuffer, 64);
   if (transmit_.empty()) return false;
   if (!host_.set_configuration(port_, interface_.configuration)) return false;
-  if (!host_.start_interrupt_in(port_, interface_.event_endpoint, interface_.event_max_packet, interface_.event_interval)) return false;
-  if (!host_.start_bulk_endpoint(port_, interface_.acl_out, interface_.acl_max_packet ? interface_.acl_max_packet : 64)) return false;
+  if (!host_.start_interrupt_in(port_, interface_.event_endpoint, interface_.event_max_packet, interface_.event_interval)) [[unlikely]] return false;
+  if (!host_.start_bulk_endpoint(port_, interface_.acl_out, interface_.acl_max_packet ? interface_.acl_max_packet : 64)) [[unlikely]] return false;
   acl_stream_ = host_.start_bulk_in_stream(port_, interface_.acl_in, interface_.acl_max_packet ? interface_.acl_max_packet : 64);
   return true;
 }
@@ -157,7 +157,7 @@ bool HciReassembler::push(ConstByteView piece) {
   if (piece.size() > storage_.size() - size_) {                // too much for a packet of this kind: start over with this piece
     ++dropped_;
     size_ = 0;
-    if (piece.size() > storage_.size()) return false;
+    if (piece.size() > storage_.size()) [[unlikely]] return false;
   }
   storage_.subview(size_, piece.size()).copy_from(piece);
   size_ += static_cast<uint32_t>(piece.size());

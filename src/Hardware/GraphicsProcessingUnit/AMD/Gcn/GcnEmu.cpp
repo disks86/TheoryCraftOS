@@ -219,7 +219,7 @@ Status Wave::exec_sop1(uint32_t w, uint32_t literal) {
   const Sop1 o = static_cast<Sop1>(op);
   const bool wide = o == Sop1::s_mov_b64 || o == Sop1::s_not_b64 || o == Sop1::s_and_saveexec_b64 || o == Sop1::s_or_saveexec_b64 || o == Sop1::s_xor_saveexec_b64 ||
                     o == Sop1::s_andn2_saveexec_b64 || o == Sop1::s_orn2_saveexec_b64 || o == Sop1::s_nand_saveexec_b64 || o == Sop1::s_wqm_b64;
-  if (wide ? !src64(code, literal, &a64) : !src32(code, literal, 0, &a)) return fail(Status::BadInstruction);
+  if (wide ? !src64(code, literal, &a64) : !src32(code, literal, 0, &a)) [[unlikely]] return fail(Status::BadInstruction);
   switch (o) {
     case Sop1::s_mov_b32: put_sdst(sdst, a); break;
     case Sop1::s_not_b32: put_sdst(sdst, ~a); scc = ~a != 0; break;
@@ -252,7 +252,7 @@ Status Wave::exec_sop2(uint32_t w, uint32_t literal) {
                     o == Sop2::s_nor_b64 || o == Sop2::s_cselect_b64;
   if (wide) {
     uint64_t a = 0, b = 0;
-    if (!src64(c0, literal, &a) || !src64(c1, literal, &b)) return fail(Status::BadInstruction);
+    if (!src64(c0, literal, &a) || !src64(c1, literal, &b)) [[unlikely]] return fail(Status::BadInstruction);
     uint64_t r = 0;
     switch (o) {
       case Sop2::s_and_b64: r = a & b; scc = r != 0; break;
@@ -268,7 +268,7 @@ Status Wave::exec_sop2(uint32_t w, uint32_t literal) {
     return Status::Running;
   }
   uint32_t a = 0, b = 0;
-  if (!src32(c0, literal, 0, &a) || !src32(c1, literal, 0, &b)) return fail(Status::BadInstruction);
+  if (!src32(c0, literal, 0, &a) || !src32(c1, literal, 0, &b)) [[unlikely]] return fail(Status::BadInstruction);
   uint32_t r = 0;
   switch (o) {
     case Sop2::s_add_u32: { const uint64_t s = uint64_t{a} + b; r = static_cast<uint32_t>(s); scc = (s >> 32) != 0; break; }
@@ -316,7 +316,7 @@ Status Wave::exec_sopk(uint32_t w) {
 Status Wave::exec_sopc(uint32_t w, uint32_t literal) {
   const uint32_t op = (w >> 16) & 0x7F;
   uint32_t a = 0, b = 0;
-  if (!src32(w & 0xFF, literal, 0, &a) || !src32((w >> 8) & 0xFF, literal, 0, &b)) return fail(Status::BadInstruction);
+  if (!src32(w & 0xFF, literal, 0, &a) || !src32((w >> 8) & 0xFF, literal, 0, &b)) [[unlikely]] return fail(Status::BadInstruction);
   const int32_t sa = static_cast<int32_t>(a), sb = static_cast<int32_t>(b);
   switch (static_cast<Sopc>(op)) {
     case Sopc::s_cmp_eq_i32: case Sopc::s_cmp_eq_u32: scc = a == b; break;
@@ -352,7 +352,7 @@ Status Wave::exec_sopp(uint32_t w) {
   }
   if (take) {
     const int64_t target = static_cast<int64_t>(pc) + 1 + simm;
-    if (target < 0) return fail(Status::BadBranch);
+    if (target < 0) [[unlikely]] return fail(Status::BadBranch);
     pc = static_cast<uint32_t>(target) - 1;          // (step adds the instruction's length)
   }
   return Status::Running;
@@ -387,7 +387,7 @@ Status Wave::exec_smem(uint32_t w0, uint32_t w1, IEnvironment& env) {
   }
   for (uint32_t i = 0; i < count; ++i) {
     uint32_t v = 0;
-    if (!env.load32(base + offset + i * 4, &v)) return fail(Status::MemoryFault);
+    if (!env.load32(base + offset + i * 4, &v)) [[unlikely]] return fail(Status::MemoryFault);
     sgpr[sdata + i] = v;
   }
   return Status::Running;
@@ -490,14 +490,14 @@ Status Wave::exec_valu(uint32_t w0, uint32_t w1, uint32_t literal) {
   // v_cndmask: the select mask is VCC (32 bit encodings) or the scalar pair named by the third source
   uint64_t select = vcc;
   if (kind == K2 && static_cast<Vop2>(op) == Vop2::v_cndmask_b32 && e64) {
-    if (!src64(code[2], literal, &select)) return fail(Status::BadInstruction);
+    if (!src64(code[2], literal, &select)) [[unlikely]] return fail(Status::BadInstruction);
   }
   // v_readfirstlane_b32: the first active lane's value into an SGPR
   if (kind == K1 && static_cast<Vop1>(op) == Vop1::v_readfirstlane_b32) {
     uint32_t lane = 0;
     while (lane < 64 && !(mask >> lane & 1)) ++lane;
     uint32_t v = 0;
-    if (lane < 64 && !isrc(0, lane, &v)) return fail(Status::BadInstruction);
+    if (lane < 64 && !isrc(0, lane, &v)) [[unlikely]] return fail(Status::BadInstruction);
     put_sdst(e64 ? sdst_code : ((w0 >> 17) & 0xFF), v);
     return Status::Running;
   }
@@ -510,15 +510,15 @@ Status Wave::exec_valu(uint32_t w0, uint32_t w1, uint32_t literal) {
       const uint32_t cop = op;
       if (cop == static_cast<uint32_t>(Vopc::v_cmp_class_f32)) {
         // (the first source is the number as it is, with the source modifiers of the VOP3 form applied to the pattern; the second the mask)
-        if (!isrc(0, lane, &ia) || !isrc(1, lane, &ib)) return fail(Status::BadInstruction);
+        if (!isrc(0, lane, &ia) || !isrc(1, lane, &ib)) [[unlikely]] return fail(Status::BadInstruction);
         if (abs & 1) ia &= 0x7FFFFFFFu;
         if (neg & 1) ia ^= 0x80000000u;
         if (float_class(ia, ib)) cmp_result |= 1ull << lane;
       } else if (cop >= static_cast<uint32_t>(Vopc::v_cmp_f_f32) && cop <= static_cast<uint32_t>(Vopc::v_cmp_tru_f32)) {
-        if (!fsrc(0, lane, &a) || !fsrc(1, lane, &b)) return fail(Status::BadInstruction);
+        if (!fsrc(0, lane, &a) || !fsrc(1, lane, &b)) [[unlikely]] return fail(Status::BadInstruction);
         if (compare_f(cop & 0xF, a, b)) cmp_result |= 1ull << lane;
       } else if (cop >= static_cast<uint32_t>(Vopc::v_cmp_f_i32) && cop <= static_cast<uint32_t>(Vopc::v_cmp_t_u32)) {
-        if (!isrc(0, lane, &ia) || !isrc(1, lane, &ib)) return fail(Status::BadInstruction);
+        if (!isrc(0, lane, &ia) || !isrc(1, lane, &ib)) [[unlikely]] return fail(Status::BadInstruction);
         const bool is_signed = cop < static_cast<uint32_t>(Vopc::v_cmp_f_u32);
         if (compare_i(cop & 7, is_signed ? static_cast<int64_t>(static_cast<int32_t>(ia)) : static_cast<int64_t>(ia), is_signed ? static_cast<int64_t>(static_cast<int32_t>(ib)) : static_cast<int64_t>(ib)))
           cmp_result |= 1ull << lane;
@@ -531,14 +531,14 @@ Status Wave::exec_valu(uint32_t w0, uint32_t w1, uint32_t literal) {
       const Vop1 o = static_cast<Vop1>(op);
       switch (o) {
         case Vop1::v_nop: continue;
-        case Vop1::v_mov_b32: if (!isrc(0, lane, &r)) return fail(Status::BadInstruction); break;
-        case Vop1::v_not_b32: if (!isrc(0, lane, &ia)) return fail(Status::BadInstruction); r = ~ia; break;
-        case Vop1::v_cvt_i32_f32: if (!fsrc(0, lane, &a)) return fail(Status::BadInstruction); r = static_cast<uint32_t>(to_i32(a)); break;
-        case Vop1::v_cvt_u32_f32: if (!fsrc(0, lane, &a)) return fail(Status::BadInstruction); r = to_u32(a); break;
-        case Vop1::v_cvt_f32_i32: if (!isrc(0, lane, &ia)) return fail(Status::BadInstruction); r = as_bits(static_cast<float>(static_cast<int32_t>(ia))); float_result = true; a = as_float(r); break;
-        case Vop1::v_cvt_f32_u32: if (!isrc(0, lane, &ia)) return fail(Status::BadInstruction); r = as_bits(static_cast<float>(ia)); float_result = true; a = as_float(r); break;
+        case Vop1::v_mov_b32: if (!isrc(0, lane, &r)) [[unlikely]] return fail(Status::BadInstruction); break;
+        case Vop1::v_not_b32: if (!isrc(0, lane, &ia)) [[unlikely]] return fail(Status::BadInstruction); r = ~ia; break;
+        case Vop1::v_cvt_i32_f32: if (!fsrc(0, lane, &a)) [[unlikely]] return fail(Status::BadInstruction); r = static_cast<uint32_t>(to_i32(a)); break;
+        case Vop1::v_cvt_u32_f32: if (!fsrc(0, lane, &a)) [[unlikely]] return fail(Status::BadInstruction); r = to_u32(a); break;
+        case Vop1::v_cvt_f32_i32: if (!isrc(0, lane, &ia)) [[unlikely]] return fail(Status::BadInstruction); r = as_bits(static_cast<float>(static_cast<int32_t>(ia))); float_result = true; a = as_float(r); break;
+        case Vop1::v_cvt_f32_u32: if (!isrc(0, lane, &ia)) [[unlikely]] return fail(Status::BadInstruction); r = as_bits(static_cast<float>(ia)); float_result = true; a = as_float(r); break;
         default: {
-          if (!fsrc(0, lane, &a)) return fail(Status::BadInstruction);
+          if (!fsrc(0, lane, &a)) [[unlikely]] return fail(Status::BadInstruction);
           float f = 0;
           switch (o) {
             case Vop1::v_fract_f32: f = fract_f(a); break;
@@ -563,7 +563,7 @@ Status Wave::exec_valu(uint32_t w0, uint32_t w1, uint32_t literal) {
       const Vop2 o = static_cast<Vop2>(op);
       switch (o) {
         case Vop2::v_cndmask_b32:
-          if (!isrc(0, lane, &ia) || !isrc(1, lane, &ib)) return fail(Status::BadInstruction);
+          if (!isrc(0, lane, &ia) || !isrc(1, lane, &ib)) [[unlikely]] return fail(Status::BadInstruction);
           // (the VOP3 form applies the source modifiers to the sign bit of the selected value)
           if (abs & 1) ia &= 0x7FFFFFFFu;
           if (abs & 2) ib &= 0x7FFFFFFFu;
@@ -573,7 +573,7 @@ Status Wave::exec_valu(uint32_t w0, uint32_t w1, uint32_t literal) {
           break;
         case Vop2::v_add_f32: case Vop2::v_sub_f32: case Vop2::v_subrev_f32: case Vop2::v_mul_f32: case Vop2::v_min_f32: case Vop2::v_max_f32: case Vop2::v_mac_f32:
         case Vop2::v_madmk_f32: case Vop2::v_madak_f32: {
-          if (!fsrc(0, lane, &a) || !fsrc(1, lane, &b)) return fail(Status::BadInstruction);
+          if (!fsrc(0, lane, &a) || !fsrc(1, lane, &b)) [[unlikely]] return fail(Status::BadInstruction);
           float f = 0;
           switch (o) {
             case Vop2::v_add_f32: f = a + b; break;
@@ -592,7 +592,7 @@ Status Wave::exec_valu(uint32_t w0, uint32_t w1, uint32_t literal) {
         }
         case Vop2::v_min_i32: case Vop2::v_max_i32: case Vop2::v_min_u32: case Vop2::v_max_u32: case Vop2::v_lshrrev_b32: case Vop2::v_ashrrev_i32: case Vop2::v_lshlrev_b32:
         case Vop2::v_and_b32: case Vop2::v_or_b32: case Vop2::v_xor_b32: case Vop2::v_mul_i32_i24: case Vop2::v_mul_u32_u24: {
-          if (!isrc(0, lane, &ia) || !isrc(1, lane, &ib)) return fail(Status::BadInstruction);
+          if (!isrc(0, lane, &ia) || !isrc(1, lane, &ib)) [[unlikely]] return fail(Status::BadInstruction);
           switch (o) {
             case Vop2::v_min_i32: r = static_cast<int32_t>(ia) < static_cast<int32_t>(ib) ? ia : ib; break;
             case Vop2::v_max_i32: r = static_cast<int32_t>(ia) > static_cast<int32_t>(ib) ? ia : ib; break;
@@ -610,7 +610,7 @@ Status Wave::exec_valu(uint32_t w0, uint32_t w1, uint32_t literal) {
           break;
         }
         case Vop2::v_add_u32: case Vop2::v_sub_u32: case Vop2::v_subrev_u32: {
-          if (!isrc(0, lane, &ia) || !isrc(1, lane, &ib)) return fail(Status::BadInstruction);
+          if (!isrc(0, lane, &ia) || !isrc(1, lane, &ib)) [[unlikely]] return fail(Status::BadInstruction);
           if (o == Vop2::v_add_u32) { const uint64_t s = uint64_t{ia} + ib; r = static_cast<uint32_t>(s); if (s >> 32) carry_out |= 1ull << lane; }
           else if (o == Vop2::v_sub_u32) { r = ia - ib; if (ib > ia) carry_out |= 1ull << lane; }
           else { r = ib - ia; if (ia > ib) carry_out |= 1ull << lane; }
@@ -622,7 +622,7 @@ Status Wave::exec_valu(uint32_t w0, uint32_t w1, uint32_t literal) {
       const Vop3 o = static_cast<Vop3>(op);
       switch (o) {
         case Vop3::v_mad_f32: case Vop3::v_fma_f32: case Vop3::v_min3_f32: case Vop3::v_max3_f32: case Vop3::v_med3_f32: {
-          if (!fsrc(0, lane, &a) || !fsrc(1, lane, &b) || !fsrc(2, lane, &c)) return fail(Status::BadInstruction);
+          if (!fsrc(0, lane, &a) || !fsrc(1, lane, &b) || !fsrc(2, lane, &c)) [[unlikely]] return fail(Status::BadInstruction);
           float f = 0;
           if (o == Vop3::v_mad_f32) f = a * b + c;
           else if (o == Vop3::v_fma_f32) f = static_cast<float>(static_cast<double>(a) * static_cast<double>(b) + static_cast<double>(c));
@@ -635,7 +635,7 @@ Status Wave::exec_valu(uint32_t w0, uint32_t w1, uint32_t literal) {
         }
         case Vop3::v_cubeid_f32: case Vop3::v_cubesc_f32: case Vop3::v_cubetc_f32: case Vop3::v_cubema_f32: {
           // the face of a direction (x, y, z), the coordinates on it and twice the major axis: the major axis is z if |z| >= |x|, |y|, else y if |y| >= |x|, else x (ties go the same way)
-          if (!fsrc(0, lane, &a) || !fsrc(1, lane, &b) || !fsrc(2, lane, &c)) return fail(Status::BadInstruction);
+          if (!fsrc(0, lane, &a) || !fsrc(1, lane, &b) || !fsrc(2, lane, &c)) [[unlikely]] return fail(Status::BadInstruction);
           const float ax = a < 0 ? -a : a, ay = b < 0 ? -b : b, az = c < 0 ? -c : c;
           uint32_t face;
           if (az >= ax && az >= ay) face = c < 0 ? 5 : 4;
@@ -656,12 +656,12 @@ Status Wave::exec_valu(uint32_t w0, uint32_t w1, uint32_t literal) {
           break;
         }
         case Vop3::v_cvt_pkrtz_f16_f32: {
-          if (!fsrc(0, lane, &a) || !fsrc(1, lane, &b)) return fail(Status::BadInstruction);
+          if (!fsrc(0, lane, &a) || !fsrc(1, lane, &b)) [[unlikely]] return fail(Status::BadInstruction);
           r = static_cast<uint32_t>(to_half_rtz(a)) | (static_cast<uint32_t>(to_half_rtz(b)) << 16);
           break;
         }
         case Vop3::v_bfe_u32: case Vop3::v_bfe_i32: {
-          if (!isrc(0, lane, &ia) || !isrc(1, lane, &ib) || !isrc(2, lane, &ic)) return fail(Status::BadInstruction);
+          if (!isrc(0, lane, &ia) || !isrc(1, lane, &ib) || !isrc(2, lane, &ic)) [[unlikely]] return fail(Status::BadInstruction);
           const uint32_t offset = ib & 31, width = ic & 31;
           if (width == 0) { r = 0; break; }
           if (o == Vop3::v_bfe_u32) r = (ia >> offset) & ((1u << width) - 1);
@@ -669,18 +669,18 @@ Status Wave::exec_valu(uint32_t w0, uint32_t w1, uint32_t literal) {
           break;
         }
         case Vop3::v_bfi_b32: {
-          if (!isrc(0, lane, &ia) || !isrc(1, lane, &ib) || !isrc(2, lane, &ic)) return fail(Status::BadInstruction);
+          if (!isrc(0, lane, &ia) || !isrc(1, lane, &ib) || !isrc(2, lane, &ic)) [[unlikely]] return fail(Status::BadInstruction);
           r = (ia & ib) | (~ia & ic);
           break;
         }
         case Vop3::v_mad_i32_i24: case Vop3::v_mad_u32_u24: {
-          if (!isrc(0, lane, &ia) || !isrc(1, lane, &ib) || !isrc(2, lane, &ic)) return fail(Status::BadInstruction);
+          if (!isrc(0, lane, &ia) || !isrc(1, lane, &ib) || !isrc(2, lane, &ic)) [[unlikely]] return fail(Status::BadInstruction);
           if (o == Vop3::v_mad_i32_i24) r = static_cast<uint32_t>(((static_cast<int32_t>(ia << 8)) >> 8) * ((static_cast<int32_t>(ib << 8)) >> 8)) + ic;
           else r = (ia & 0xFFFFFF) * (ib & 0xFFFFFF) + ic;
           break;
         }
         case Vop3::v_mul_lo_u32: case Vop3::v_mul_hi_u32: {   // (the low and the high half of the 64 bit product; VOP3 only on GFX8)
-          if (!isrc(0, lane, &ia) || !isrc(1, lane, &ib)) return fail(Status::BadInstruction);
+          if (!isrc(0, lane, &ia) || !isrc(1, lane, &ib)) [[unlikely]] return fail(Status::BadInstruction);
           const uint64_t product = uint64_t{ia} * ib;
           r = static_cast<uint32_t>(o == Vop3::v_mul_lo_u32 ? product : product >> 32);
           break;
@@ -759,7 +759,7 @@ Status Wave::exec_mubuf(uint32_t w0, uint32_t w1, IEnvironment& env) {
   const uint32_t op = (w0 >> 18) & 0x7F;
   const uint32_t vaddr = w1 & 0xFF, vdata = (w1 >> 8) & 0xFF, srsrc = ((w1 >> 16) & 0x1F) * 4, soffset_code = (w1 >> 24) & 0xFF;
   uint32_t soffset = 0;
-  if (!src32(soffset_code, 0, 0, &soffset)) return fail(Status::BadInstruction);
+  if (!src32(soffset_code, 0, 0, &soffset)) [[unlikely]] return fail(Status::BadInstruction);
   const BufferDesc d = decode_buffer(&sgpr[srsrc]);
   uint32_t count = 0;
   bool format = false, store = false;
@@ -789,7 +789,7 @@ Status Wave::exec_mubuf(uint32_t w0, uint32_t w1, IEnvironment& env) {
     const uint64_t address_offset = byte + soffset;
     // the range check (GCN3 ISA, "buffer range checking"): with a stride the index must be inside the buffer and the offset inside the record; without, the access inside the bytes
     const uint32_t element = format ? (d.data_format == 14 ? 16 : d.data_format == 13 ? 12 : d.data_format == 11 ? 8 : d.data_format == 4 ? 4 : d.data_format == 10 ? 4 : 0) : count * 4;
-    if (format && element == 0) return fail(Status::BadInstruction);
+    if (format && element == 0) [[unlikely]] return fail(Status::BadInstruction);
     bool out_of_range;
     if (d.stride != 0) out_of_range = index >= d.num_records || voffset + offset >= d.stride;
     else out_of_range = byte + (format ? 4 * count : element) > d.num_records;
@@ -800,13 +800,13 @@ Status Wave::exec_mubuf(uint32_t w0, uint32_t w1, IEnvironment& env) {
     const uint64_t address = d.base + address_offset;
     if (store) {
       for (uint32_t i = 0; i < count; ++i)
-        if (!env.store32(address + i * 4, vgpr[vdata + i][lane])) return fail(Status::MemoryFault);
+        if (!env.store32(address + i * 4, vgpr[vdata + i][lane])) [[unlikely]] return fail(Status::MemoryFault);
       continue;
     }
     if (!format) {
       for (uint32_t i = 0; i < count; ++i) {
         uint32_t v = 0;
-        if (!env.load32(address + i * 4, &v)) return fail(Status::MemoryFault);
+        if (!env.load32(address + i * 4, &v)) [[unlikely]] return fail(Status::MemoryFault);
         vgpr[vdata + i][lane] = v;
       }
       continue;
@@ -815,13 +815,13 @@ Status Wave::exec_mubuf(uint32_t w0, uint32_t w1, IEnvironment& env) {
     float comp[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     if (d.data_format == 10) {       // 8_8_8_8: unorm
       uint32_t v = 0;
-      if (!env.load32(address, &v)) return fail(Status::MemoryFault);
+      if (!env.load32(address, &v)) [[unlikely]] return fail(Status::MemoryFault);
       for (uint32_t i = 0; i < 4; ++i) comp[i] = static_cast<float>((v >> (8 * i)) & 0xFF) * (1.0f / 255.0f);
     } else {
       const uint32_t n = d.data_format == 14 ? 4 : d.data_format == 13 ? 3 : d.data_format == 11 ? 2 : 1;
       for (uint32_t i = 0; i < n && i < count; ++i) {
         uint32_t v = 0;
-        if (!env.load32(address + i * 4, &v)) return fail(Status::MemoryFault);
+        if (!env.load32(address + i * 4, &v)) [[unlikely]] return fail(Status::MemoryFault);
         comp[i] = as_float(v);
       }
     }
@@ -857,10 +857,10 @@ Status Wave::exec_mimg(uint32_t w0, uint32_t w1, IEnvironment& env) {
 
 Status Wave::step(ArrayView<const uint32_t> code, IEnvironment& env) {
   if (status != Status::Running) return status;
-  if (pc >= code.size()) return fail(Status::BadBranch);
+  if (pc >= code.size()) [[unlikely]] return fail(Status::BadBranch);
   const uint32_t w0 = code[pc];
   const uint32_t length = instruction_length(code.subview(pc));
-  if (length == 0 || pc + length > code.size()) return fail(Status::BadInstruction);
+  if (length == 0 || pc + length > code.size()) [[unlikely]] return fail(Status::BadInstruction);
   const uint32_t w1 = length > 1 ? code[pc + 1] : 0;
   Status s = Status::Running;
   if ((w0 & 0xFF800000u) == 0xBE800000u) s = exec_sop1(w0, w1);
@@ -881,7 +881,7 @@ Status Wave::step(ArrayView<const uint32_t> code, IEnvironment& env) {
 
 Status Wave::run(ArrayView<const uint32_t> code, IEnvironment& env, uint64_t max_steps) {
   while (status == Status::Running) {
-    if (steps >= max_steps) return fail(Status::StepLimit);
+    if (steps >= max_steps) [[unlikely]] return fail(Status::StepLimit);
     step(code, env);
   }
   return status;

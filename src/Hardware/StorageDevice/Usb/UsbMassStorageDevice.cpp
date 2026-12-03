@@ -112,7 +112,7 @@ void UsbMassStorageDevice::recover() {
 }
 
 UsbMassStorageDevice::Result UsbMassStorageDevice::command(ConstByteView cdb, ByteView data, bool data_in) {
-  if (cdb.size() > 16 || wire_.empty() || !present()) return Result::Error;
+  if (cdb.size() > 16 || wire_.empty() || !present()) [[unlikely]] return Result::Error;
   const ByteView cbw = wire_.subview(kCbwOffset, kCbwSize);
   const ByteView csw = wire_.subview(kCswOffset, kCswSize);
   const uint32_t tag = tag_++;
@@ -125,10 +125,10 @@ UsbMassStorageDevice::Result UsbMassStorageDevice::command(ConstByteView cdb, By
   command_block.u8(static_cast<uint8_t>(cdb.size()));
   command_block.bytes(cdb);
   command_block.zeros(16 - cdb.size());  // the CDB field is always 16 bytes
-  if (!command_block.ok()) return Result::Error;
+  if (!command_block.ok()) [[unlikely]] return Result::Error;
 
   uint32_t moved = 0;
-  if (!host_.bulk_transfer(port_, out_, cbw, &moved) || moved != kCbwSize) {
+  if (!host_.bulk_transfer(port_, out_, cbw, &moved) || moved != kCbwSize) [[unlikely]] {
     recover();
     return Result::Error;
   }
@@ -145,7 +145,7 @@ UsbMassStorageDevice::Result UsbMassStorageDevice::command(ConstByteView cdb, By
     host_.reset_bulk_endpoint(port_, in_);
     host_.control_out(port_, kEndpointOut, kClearFeature, kFeatureEndpointHalt, in_);
     csw.fill(0);
-    if (!host_.bulk_transfer(port_, in_, csw, &moved) || moved != kCswSize) {
+    if (!host_.bulk_transfer(port_, in_, csw, &moved) || moved != kCswSize) [[unlikely]] {
       recover();
       return Result::Error;
     }
@@ -155,7 +155,7 @@ UsbMassStorageDevice::Result UsbMassStorageDevice::command(ConstByteView cdb, By
   const uint32_t answered_tag = status.le32();
   status.skip(4);  // residue
   const uint8_t code = status.u8();
-  if (!status.ok() || signature != kCswSignature || answered_tag != tag || code == 2) {
+  if (!status.ok() || signature != kCswSignature || answered_tag != tag || code == 2) [[unlikely]] {
     recover();
     return Result::Error;
   }
@@ -196,7 +196,7 @@ bool UsbMassStorageDevice::initialize() {
   const uint8_t inquiry[6] = {scsi::kInquiry, 0, 0, 0, 36, 0};
   if (!run(ConstByteView(inquiry), data.first(36), true)) return false;
   scsi::InquiryInfo unit;
-  if (!scsi::parse_inquiry(data, &unit)) return false;
+  if (!scsi::parse_inquiry(data, &unit)) [[unlikely]] return false;
   if (unit.device_type != scsi::kDeviceTypeDisk && unit.device_type != scsi::kDeviceTypeOptical) return false;
   optical_ = unit.device_type == scsi::kDeviceTypeOptical;
   info_.kind = optical_ ? StorageKind::Optical : StorageKind::Disk;

@@ -65,7 +65,7 @@ bool Catalog::parse(StringView text) {
     StringView description = line.substr(colon + 3).trimmed();
     if (!valid_app_name(name)) continue;
     UniquePointer<CatalogEntry> entry = UniquePointer<CatalogEntry>::make(allocator_, allocator_);
-    if (!entry) return false;
+    if (!entry) [[unlikely]] return false;
     // Trailing tags: "#itsdesktopapp", "#itscliapp".
     while (true) {
       const uint64_t hash = description.rfind('#');
@@ -78,7 +78,7 @@ bool Catalog::parse(StringView text) {
       description = description.first(hash).trimmed();
       if (tag.empty()) break;
     }
-    if (!entry->name.assign(name) || !entry->description.assign(description) || !entries_.push_back(util::move(entry))) return false;
+    if (!entry->name.assign(name) || !entry->description.assign(description) || !entries_.push_back(util::move(entry))) [[unlikely]] return false;
   }
   // Sorted by name (the file is already, nearly always: an insertion sort is cheap then).
   ArrayView<UniquePointer<CatalogEntry>> list = entries_.view();
@@ -133,12 +133,12 @@ bool Catalog::search(StringView query, uint64_t limit, List<uint64_t>* indices, 
     ++*total;
     uint64_t at = 0;
     const int tier = query.empty() ? 0 : contains_folded(e.name.view(), query, &at) ? (at == 0 ? 0 : 1) : 2;
-    if (!tiers[tier].push_back(i)) return false;
+    if (!tiers[tier].push_back(i)) [[unlikely]] return false;
   }
   for (uint8_t tier = 0; tier < 3; ++tier)
     for (const uint64_t i : tiers[tier].view()) {
       if (indices->count() >= limit) return true;
-      if (!indices->push_back(i) || (tier_of && !tier_of->push_back(tier))) return false;
+      if (!indices->push_back(i) || (tier_of && !tier_of->push_back(tier))) [[unlikely]] return false;
     }
   return true;
 }

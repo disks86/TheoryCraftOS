@@ -51,7 +51,7 @@ bool PciMsix::enable(PciAddress function, const uint8_t* vectors, const uint32_t
   const uint64_t bar = bus_.memory_bar(function, static_cast<uint8_t>(table & 7));
   if (bar == 0) return false;
   MmioRegion region;
-  if (!mapper_.map_registers(bar + (table & ~7u), static_cast<uint64_t>(size) * kEntryBytes, &region)) return false;
+  if (!mapper_.map_registers(bar + (table & ~7u), static_cast<uint64_t>(size) * kEntryBytes, &region)) [[unlikely]] return false;
   // MSI-X on with the function masked while the table is written
   const uint32_t control = first >> 16;
   bus_.write32(function, cap, (first & 0xFFFF) | ((control | kEnable | kFunctionMask) << 16));

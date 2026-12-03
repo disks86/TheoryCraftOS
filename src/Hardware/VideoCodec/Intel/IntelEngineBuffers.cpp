@@ -63,8 +63,8 @@ bool IntelEngineBuffers::place(Block* block, uint64_t bytes) {
   bytes = round_up(bytes, kPage);
   const uint64_t at = round_up(next_address_, kAddressAlignment);
   if (bytes == 0 || at > kAddressLimit || bytes > kAddressLimit - at) return false;
-  if (!driver_.memory().allocate(bytes, &block->buffer)) return false;
-  if (!driver_.map_buffer(block->buffer, static_cast<uint32_t>(at))) {
+  if (!driver_.memory().allocate(bytes, &block->buffer)) [[unlikely]] return false;
+  if (!driver_.map_buffer(block->buffer, static_cast<uint32_t>(at))) [[unlikely]] {
     driver_.memory().free(block->buffer.cpu);
     block->buffer = intel_gt::GpuBuffer();
     return false;
@@ -151,7 +151,7 @@ bool IntelEngineBuffers::write_picture_buffer(int slot, uint64_t offset, ConstBy
 bool IntelEngineBuffers::clear_picture_buffer(int slot, uint64_t offset, uint64_t bytes) {
   if (!open_ || slot < 0 || slot >= static_cast<int>(kMaxSurfaces) || !aux_[slot].buffer.valid()) return false;
   ByteView part;
-  if (!aux_[slot].buffer.cpu.try_subview(offset, bytes, &part)) return false;
+  if (!aux_[slot].buffer.cpu.try_subview(offset, bytes, &part)) [[unlikely]] return false;
   part.fill(0);
   return true;
 }
@@ -160,7 +160,7 @@ bool IntelEngineBuffers::copy_picture_buffer(int from, uint64_t from_offset, int
   if (!open_ || from < 0 || to < 0 || from >= static_cast<int>(kMaxSurfaces) || to >= static_cast<int>(kMaxSurfaces)) return false;
   if (!aux_[from].buffer.valid() || !aux_[to].buffer.valid()) return false;
   ByteView source, target;
-  if (!aux_[from].buffer.cpu.try_subview(from_offset, bytes, &source) || !aux_[to].buffer.cpu.try_subview(to_offset, bytes, &target)) return false;
+  if (!aux_[from].buffer.cpu.try_subview(from_offset, bytes, &source) || !aux_[to].buffer.cpu.try_subview(to_offset, bytes, &target)) [[unlikely]] return false;
   if (from == to && from_offset < to_offset + bytes && to_offset < from_offset + bytes) return false;
   return target.copy_from(source);
 }
@@ -189,7 +189,7 @@ bool IntelEngineBuffers::upload_bitstream(ConstByteView bits, uint32_t* address)
     drop(&bitstream_);
     if (!place(&bitstream_, wanted)) return false;
   }
-  if (!bitstream_.buffer.cpu.first(bits.size()).copy_from(bits)) return false;
+  if (!bitstream_.buffer.cpu.first(bits.size()).copy_from(bits)) [[unlikely]] return false;
   *address = bitstream_.address;
   return true;
 }

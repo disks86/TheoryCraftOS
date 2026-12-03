@@ -40,7 +40,7 @@ LiveSynth::~LiveSynth() { stop(); }
 
 bool LiveSynth::start() {
   if (running_) return true;
-  if (!initialized_ && !(initialized_ = synth_.initialize())) return false;
+  if (!initialized_ && !(initialized_ = synth_.initialize())) [[unlikely]] return false;
   if (!player_.open(&source_) || !player_.play()) {
     player_.close();
     return false;

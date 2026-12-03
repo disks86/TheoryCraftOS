@@ -97,7 +97,7 @@ class AmdVcnWorkMemory {
     const uint64_t start = (used_ + alignment - 1) / alignment * alignment;
     if (start > bytes_ || rounded > bytes_ - start) return false;
     MmioRegion region;
-    if (!mapper_->map_registers(physical_base_ + start, rounded, &region)) return false;
+    if (!mapper_->map_registers(physical_base_ + start, rounded, &region)) [[unlikely]] return false;
     out->gpu_address = gpu_base_ + start;
     out->cpu = region;
     out->bytes = rounded;

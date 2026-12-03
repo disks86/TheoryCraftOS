@@ -28,7 +28,7 @@ constexpr uint32_t kRevisionFirst = 1, kRevisionUnknown = 10;  // AIE2_DEV_REVIS
 AmdXdnaError AmdXdnaMessages::exchange(AmdXdnaOpcode opcode, ConstByteView request, ByteView response) {
   last_status_ = 0;
   const AmdXdnaError e = mailbox_.call(static_cast<uint32_t>(opcode), request, response);
-  if (e != AmdXdnaError::None) return e;
+  if (e != AmdXdnaError::None) [[unlikely]] return e;
   ByteReader status(response);
   last_status_ = status.le32();  // every response starts with the status
   return last_status_ == 0 ? AmdXdnaError::None : AmdXdnaError::DeviceStatus;
@@ -65,7 +65,7 @@ AmdXdnaError AmdXdnaMessages::get_runtime_config(uint32_t type, uint64_t* value)
   ByteWriter w{ByteView(req)};
   w.le32(type);
   const AmdXdnaError e = exchange(AmdXdnaOpcode::GetRuntimeConfig, ConstByteView(req), ByteView(resp));
-  if (e != AmdXdnaError::None) return e;
+  if (e != AmdXdnaError::None) [[unlikely]] return e;
   ByteReader r{ConstByteView(resp)};
   r.skip(4);
   *value = r.le64();
@@ -75,7 +75,7 @@ AmdXdnaError AmdXdnaMessages::get_runtime_config(uint32_t type, uint64_t* value)
 AmdXdnaError AmdXdnaMessages::query_firmware_version(AmdXdnaFirmwareVersion* out) {
   uint8_t req[4] = {}, resp[kFirmwareVersionResponse] = {};
   const AmdXdnaError e = exchange(AmdXdnaOpcode::GetFirmwareVersion, ConstByteView(req), ByteView(resp));
-  if (e != AmdXdnaError::None) return e;
+  if (e != AmdXdnaError::None) [[unlikely]] return e;
   ByteReader r{ConstByteView(resp)};
   r.skip(4);
   out->major = r.le32();
@@ -88,7 +88,7 @@ AmdXdnaError AmdXdnaMessages::query_firmware_version(AmdXdnaFirmwareVersion* out
 AmdXdnaError AmdXdnaMessages::query_aie_version(uint16_t* major, uint16_t* minor) {
   uint8_t req[4] = {}, resp[kAieVersionResponse] = {};
   const AmdXdnaError e = exchange(AmdXdnaOpcode::QueryAieVersion, ConstByteView(req), ByteView(resp));
-  if (e != AmdXdnaError::None) return e;
+  if (e != AmdXdnaError::None) [[unlikely]] return e;
   ByteReader r{ConstByteView(resp)};
   r.skip(4);
   *major = r.le16();
@@ -99,7 +99,7 @@ AmdXdnaError AmdXdnaMessages::query_aie_version(uint16_t* major, uint16_t* minor
 AmdXdnaError AmdXdnaMessages::query_aie_tile_info(AmdXdnaTileInfo* out) {
   uint8_t req[4] = {}, resp[kTileInfoResponse] = {};
   const AmdXdnaError e = exchange(AmdXdnaOpcode::QueryAieTileInfo, ConstByteView(req), ByteView(resp));
-  if (e != AmdXdnaError::None) return e;
+  if (e != AmdXdnaError::None) [[unlikely]] return e;
   ByteReader r{ConstByteView(resp)};
   r.skip(4);
   AmdXdnaTileInfo t;
@@ -111,7 +111,7 @@ AmdXdnaError AmdXdnaMessages::query_aie_tile_info(AmdXdnaTileInfo* out) {
   t.core_locks = r.le16(); t.mem_locks = r.le16(); t.shim_locks = r.le16();
   t.core_events = r.le16(); t.mem_events = r.le16(); t.shim_events = r.le16();
   // The shape the rest of the driver relies on: rows of each kind fit in the array, and there is at least one column.
-  if (t.cols == 0 || t.rows == 0 || uint32_t{t.core_rows} + t.mem_rows + t.shim_rows > t.rows) return AmdXdnaError::BadResponse;
+  if (t.cols == 0 || t.rows == 0 || uint32_t{t.core_rows} + t.mem_rows + t.shim_rows > t.rows) [[unlikely]] return AmdXdnaError::BadResponse;
   *out = t;
   return AmdXdnaError::None;
 }
@@ -119,7 +119,7 @@ AmdXdnaError AmdXdnaMessages::query_aie_tile_info(AmdXdnaTileInfo* out) {
 AmdXdnaError AmdXdnaMessages::query_protocol_version(uint32_t* major, uint32_t* minor) {
   uint8_t req[4] = {}, resp[kProtocolVersionResponse] = {};
   const AmdXdnaError e = exchange(AmdXdnaOpcode::GetProtocolVersion, ConstByteView(req), ByteView(resp));
-  if (e != AmdXdnaError::None) return e;
+  if (e != AmdXdnaError::None) [[unlikely]] return e;
   ByteReader r{ConstByteView(resp)};
   r.skip(4);
   *major = r.le32();
@@ -130,13 +130,13 @@ AmdXdnaError AmdXdnaMessages::query_protocol_version(uint32_t* major, uint32_t* 
 AmdXdnaError AmdXdnaMessages::get_dev_revision(uint32_t* revision, uint32_t* raw_fuse) {
   uint8_t req[4] = {}, resp[kDevRevisionResponse] = {};
   const AmdXdnaError e = exchange(AmdXdnaOpcode::GetDevRevision, ConstByteView(req), ByteView(resp));
-  if (e != AmdXdnaError::None) return e;
+  if (e != AmdXdnaError::None) [[unlikely]] return e;
   ByteReader r{ConstByteView(resp)};
   r.skip(4);
   const uint32_t rev = r.le32();
   const uint32_t fuse = r.le32();
   if (raw_fuse) *raw_fuse = fuse;
-  if (rev < kRevisionFirst || rev >= kRevisionUnknown) return AmdXdnaError::BadResponse;
+  if (rev < kRevisionFirst || rev >= kRevisionUnknown) [[unlikely]] return AmdXdnaError::BadResponse;
   *revision = rev;
   return AmdXdnaError::None;
 }
@@ -153,7 +153,7 @@ AmdXdnaError AmdXdnaMessages::update_time_quota(uint32_t microseconds) {
 }
 
 AmdXdnaError AmdXdnaMessages::create_context(const AmdXdnaContextRequest& request, AmdXdnaContext* out) {
-  if (request.num_col == 0) return AmdXdnaError::BadArgument;
+  if (request.num_col == 0) [[unlikely]] return AmdXdnaError::BadArgument;
   uint8_t req[kCreateContextRequest] = {}, resp[kCreateContextResponse] = {};
   ByteWriter w{ByteView(req)};
   w.le32(1);  // aie_type
@@ -168,7 +168,7 @@ AmdXdnaError AmdXdnaMessages::create_context(const AmdXdnaContextRequest& reques
   w.le32(0);  // sec_comm_target_type
   w.le32(static_cast<uint32_t>(request.priority));
   const AmdXdnaError e = exchange(AmdXdnaOpcode::CreateContext, ConstByteView(req), ByteView(resp));
-  if (e != AmdXdnaError::None) return e;
+  if (e != AmdXdnaError::None) [[unlikely]] return e;
   ByteReader r{ConstByteView(resp)};
   r.skip(4);
   AmdXdnaContext c;
@@ -186,7 +186,7 @@ AmdXdnaError AmdXdnaMessages::create_context(const AmdXdnaContextRequest& reques
     }
   }
   // The driver rejects id -1 and uses the first pair; a context with no pair, or claiming more than fit in the answer, is malformed.
-  if (c.id == 0xFFFFFFFFu || c.queue_pairs == 0 || c.queue_pairs > AmdXdnaContext::kMaxQueuePairs) {
+  if (c.id == 0xFFFFFFFFu || c.queue_pairs == 0 || c.queue_pairs > AmdXdnaContext::kMaxQueuePairs) [[unlikely]] {
     destroy_context(c.id);
     return AmdXdnaError::BadResponse;
   }
@@ -202,7 +202,7 @@ AmdXdnaError AmdXdnaMessages::destroy_context(uint32_t context_id) {
 }
 
 AmdXdnaError AmdXdnaMessages::map_host_buffer(uint32_t context_id, uint64_t addr, uint64_t size, uint64_t chunk, bool add) {
-  if (chunk == 0 || size == 0 || size % chunk != 0 || addr > UINT64_MAX - size) return AmdXdnaError::BadArgument;
+  if (chunk == 0 || size == 0 || size % chunk != 0 || addr > UINT64_MAX - size) [[unlikely]] return AmdXdnaError::BadArgument;
   AmdXdnaOpcode opcode = add ? AmdXdnaOpcode::AddHostBuffer : AmdXdnaOpcode::MapHostBuffer;
   for (uint64_t done = 0; done < size; done += chunk) {
     uint8_t req[kMapHostBufferRequest] = {}, resp[4] = {};
@@ -211,7 +211,7 @@ AmdXdnaError AmdXdnaMessages::map_host_buffer(uint32_t context_id, uint64_t addr
     w.le64(addr + done);
     w.le64(chunk);
     const AmdXdnaError e = exchange(opcode, ConstByteView(req), ByteView(resp));
-    if (e != AmdXdnaError::None) return e;
+    if (e != AmdXdnaError::None) [[unlikely]] return e;
     opcode = AmdXdnaOpcode::AddHostBuffer;
   }
   return AmdXdnaError::None;

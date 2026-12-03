@@ -259,7 +259,7 @@ void Mt7921Ring::release() {
 bool Mt7921Ring::send(Mt7921Registers& regs, ConstByteView data, uint32_t tries, uint32_t step_us) {
   if (!valid() || receive_ || data.empty() || data.size() > buffer_bytes_) return false;
   ByteView buffer = buffers_.subview(static_cast<uint64_t>(head_) * buffer_bytes_, buffer_bytes_);
-  if (!buffer.copy_from(data)) return false;
+  if (!buffer.copy_from(data)) [[unlikely]] return false;
   set_word(head_, 0, static_cast<uint32_t>(bus_address(buffer.data())));
   set_word(head_, 2, 0);
   set_word(head_, 3, 0);

@@ -66,7 +66,7 @@ IntelVc1Decoder::~IntelVc1Decoder() = default;
 bool IntelVc1Decoder::prepare() {
   if (!buffers_.lease()) return false;
   cpu_.set_offload(this);
-  if (!config_.codec_config.empty() && !cpu_.configure(config_.codec_config, config_.width, config_.height)) {
+  if (!config_.codec_config.empty() && !cpu_.configure(config_.codec_config, config_.width, config_.height)) [[unlikely]] {
     cpu_.set_offload(nullptr);
     buffers_.release_lease();
     return false;
@@ -93,7 +93,7 @@ bool IntelVc1Decoder::build_bitplane(const vc1::OffloadPicture& picture, uint32_
   const uint32_t width = static_cast<uint32_t>(picture.seq->mb_width), height = static_cast<uint32_t>(picture.seq->mb_height);
   const uint32_t row_bytes = (width + 1) / 2;
   host_plane_.clear();
-  if (!host_plane_.put_zeros(uint64_t{row_bytes} * height)) return false;
+  if (!host_plane_.put_zeros(uint64_t{row_bytes} * height)) [[unlikely]] return false;
   ByteView out = host_plane_.writable_view();
   const vc1::PictureHeader& pic = *picture.pic;
   ArrayView<const uint8_t> planes[3];
@@ -112,7 +112,7 @@ bool IntelVc1Decoder::build_bitplane(const vc1::OffloadPicture& picture, uint32_
       uint32_t v = 0;
       for (uint32_t k = 0; k < 3; ++k) {
         uint8_t bit = 0;
-        if (!planes[k].empty() && !planes[k].try_get(uint64_t{y} * width + x, &bit)) return false;
+        if (!planes[k].empty() && !planes[k].try_get(uint64_t{y} * width + x, &bit)) [[unlikely]] return false;
         v |= uint32_t{bit & 1u} << k;
       }
       const uint64_t index = uint64_t{y} * row_bytes + x / 2;
@@ -203,7 +203,7 @@ bool IntelVc1Decoder::decode_picture(const vc1::OffloadPicture& picture) {
                               !picture.overflags_plane.empty();
   if (planes_present) {
     uint32_t address = 0;
-    if (!build_bitplane(picture, &address)) {
+    if (!build_bitplane(picture, &address)) [[unlikely]] {
       ++failed_;
       return false;
     }
@@ -244,7 +244,7 @@ bool IntelVc1Decoder::decode_picture(const vc1::OffloadPicture& picture) {
   }
   for (uint64_t k = 0; k < unit_count; ++k) jobs[k].next_row = k + 1 < unit_count ? jobs[k + 1].first_row : height_mbs;
   uint32_t bitstream = 0;
-  if (!host_bits_.put_zeros(kBitstreamPadding) || !buffers_.upload_bitstream(host_bits_.view(), &bitstream)) {
+  if (!host_bits_.put_zeros(kBitstreamPadding) || !buffers_.upload_bitstream(host_bits_.view(), &bitstream)) [[unlikely]] {
     ++failed_;
     return false;
   }
@@ -341,7 +341,7 @@ bool IntelVc1Decoder::decode_picture(const vc1::OffloadPicture& picture) {
   }
   picture_type_[picture.slot] = pic.type;
   if (!buffers_.read_back(picture.slot, picture.plane[0], static_cast<uint32_t>(picture.stride[0]), picture.plane[1], static_cast<uint32_t>(picture.stride[1]), picture.plane[2],
-                          static_cast<uint32_t>(picture.stride[2]), 0, 1)) {
+                          static_cast<uint32_t>(picture.stride[2]), 0, 1)) [[unlikely]] {
     ++failed_;
     return false;
   }
@@ -350,12 +350,12 @@ bool IntelVc1Decoder::decode_picture(const vc1::OffloadPicture& picture) {
 }
 
 SubmitResult IntelVc1Decoder::submit(const VideoPacket& packet) {
-  if (!buffers_.leased()) {
+  if (!buffers_.leased()) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
   if (cpu_.ready()) return SubmitResult::Full;
-  if (!cpu_.decode(packet.data, packet.pts_us)) {
+  if (!cpu_.decode(packet.data, packet.pts_us)) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }

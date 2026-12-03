@@ -88,7 +88,7 @@ bool ensure_system_objects(allocators::IAllocator& allocator) {
   if (process::system_objects()) return true;
   void* sync_memory = allocator.allocate(sizeof(ObjectSync));
   void* objects_memory = sync_memory ? allocator.allocate(sizeof(process::ObjectManager)) : nullptr;
-  if (!objects_memory) {
+  if (!objects_memory) [[unlikely]] {
     if (sync_memory) allocator.deallocate(sync_memory);
     return false;
   }

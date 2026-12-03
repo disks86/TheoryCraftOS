@@ -35,10 +35,10 @@ uint32_t le16(const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8; }
 bool read_bitmap_info(Call& c, uint64_t address, uint32_t usage, uint32_t max_info, DibInfo* out, const Dc* dc) {
   uint8_t h[124] = {};
   uint32_t size = 0;
-  if (!c.read_u32(address, &size)) return false;
+  if (!c.read_u32(address, &size)) [[unlikely]] return false;
   if (size != 12 && size != 40 && size != 52 && size != 56 && size != 108 && size != 124) return false;
   if (max_info != 0 && max_info < size) return false;
-  if (!c.read(address, ByteView(h, size))) return false;
+  if (!c.read(address, ByteView(h, size))) [[unlikely]] return false;
   out->header_size = size;
   uint32_t clr_entries_size = 4;
   if (size == 12) {
@@ -70,7 +70,7 @@ bool read_bitmap_info(Call& c, uint64_t address, uint32_t usage, uint32_t max_in
   if (out->compression == 1 && (bpp != 8 || !out->bottom_up)) return false;
   if (out->compression == 2 && (bpp != 4 || !out->bottom_up)) return false;
   if (out->compression == 3 && bpp != 16 && bpp != 32) return false;
-  if (dib_stride(uint32_t(out->width), bpp) * uint32_t(out->height) > kMaxDibBytes) return false;
+  if (dib_stride(uint32_t(out->width), bpp) * uint32_t(out->height) > kMaxDibBytes) [[unlikely]] return false;
   uint64_t table_at = address + size;
   uint32_t extra = 0;
   if (out->compression == 3) {
@@ -78,7 +78,7 @@ bool read_bitmap_info(Call& c, uint64_t address, uint32_t usage, uint32_t max_in
     else {
       uint8_t m[12];
       if (max_info != 0 && max_info < size + 12) return false;
-      if (!c.read(address + size, ByteView(m, 12))) return false;
+      if (!c.read(address + size, ByteView(m, 12))) [[unlikely]] return false;
       for (int i = 0; i < 3; ++i) out->masks[i] = le32(m + 4 * i);
       extra = 12;
       table_at += 12;
@@ -101,14 +101,14 @@ bool read_bitmap_info(Call& c, uint64_t address, uint32_t usage, uint32_t max_in
       Palette* pal = dc ? find_palette(dc->s.palette) : nullptr;
       for (uint32_t i = 0; i < count; ++i) {
         uint32_t idx = i;
-        if (usage == 1) { uint16_t w = 0; if (!c.read_u16(table_at + uint64_t{i} * 2, &w)) return false; idx = w; }
+        if (usage == 1) { uint16_t w = 0; if (!c.read_u16(table_at + uint64_t{i} * 2, &w)) [[unlikely]] return false; idx = w; }
         out->colors.push_back(pal && idx < pal->entries.count() ? pal->entries[idx] & 0xFFFFFF : 0);
       }
     } else {
       for (uint32_t i = 0; i < count; ++i) {
         uint8_t q[4] = {};
         if (max_info != 0 && uint64_t{size} + extra + uint64_t{i + 1} * clr_entries_size > max_info) { out->colors.push_back(0); continue; }
-        if (!c.read(table_at + uint64_t{i} * clr_entries_size, ByteView(q, clr_entries_size))) return false;
+        if (!c.read(table_at + uint64_t{i} * clr_entries_size, ByteView(q, clr_entries_size))) [[unlikely]] return false;
         out->colors.push_back(make_rgb(q[2], q[1], q[0]));
       }
     }
@@ -129,7 +129,7 @@ struct Decoded {
 
 bool rle_decode(const DibInfo& info, ConstByteView bits, Decoded* out) {
   const uint64_t stride = dib_stride(uint32_t(info.width), info.bpp);
-  if (!out->buf.put_zeros(stride * uint32_t(info.height))) return false;
+  if (!out->buf.put_zeros(stride * uint32_t(info.height))) [[unlikely]] return false;
   ByteView dst = out->buf.writable_view();
   const bool rle4 = info.compression == 2;
   auto set = [&](int64_t x, int64_t y, uint32_t v) {
@@ -167,7 +167,7 @@ bool decode(allocators::IAllocator& al, const DibInfo& info, ConstByteView bits,
     if (!rle_decode(info, bits, out)) return false;
   } else {
     const uint64_t need = stride * uint32_t(info.height);
-    if (bits.size() < need || !out->buf.append(bits.first(need))) return false;
+    if (bits.size() < need || !out->buf.append(bits.first(need))) [[unlikely]] return false;
   }
   for (uint32_t col : info.colors.view()) out->colors.push_back(col);
   out->s.bytes = out->buf.writable_view();
@@ -188,7 +188,7 @@ bool read_bits(Call& c, uint64_t address, const DibInfo& info, uint32_t max_bits
     if (size == 0) size = max_bits;
   }
   if (max_bits != 0 && size > max_bits) size = max_bits;
-  if (size > kMaxDibBytes || !out->put_zeros(size)) return false;
+  if (size > kMaxDibBytes || !out->put_zeros(size)) [[unlikely]] return false;
   return size == 0 || c.read(address, out->writable_view());
 }
 
@@ -196,7 +196,7 @@ bool read_bits(Call& c, uint64_t address, const DibInfo& info, uint32_t max_bits
 bool write_color_table(Call& c, uint64_t address, uint32_t header_size, ArrayView<const uint32_t> colors, uint32_t count) {
   for (uint32_t i = 0; i < count; ++i) {
     const uint32_t col = i < colors.size() ? colors[i] : 0;
-    if (!c.write_u32(address + header_size + uint64_t{i} * 4, cr_b(col) | cr_g(col) << 8 | cr_r(col) << 16)) return false;
+    if (!c.write_u32(address + header_size + uint64_t{i} * 4, cr_b(col) | cr_g(col) << 8 | cr_r(col) << 16)) [[unlikely]] return false;
   }
   return true;
 }
@@ -205,19 +205,19 @@ bool write_color_table(Call& c, uint64_t address, uint32_t header_size, ArrayVie
 
 bool decode_dib(const DibInfo& info, ConstByteView bits, List<uint32_t>* pixels) {
   allocators::IAllocator* al = alloc();
-  if (!al) return false;
+  if (!al) [[unlikely]] return false;
   Decoded d(*al);
-  if (!decode(*al, info, bits, &d)) return false;
-  for (int32_t y = 0; y < info.height; ++y) for (int32_t x = 0; x < info.width; ++x) if (!pixels->push_back(d.s.get(x, y))) return false;
+  if (!decode(*al, info, bits, &d)) [[unlikely]] return false;
+  for (int32_t y = 0; y < info.height; ++y) for (int32_t x = 0; x < info.width; ++x) if (!pixels->push_back(d.s.get(x, y))) [[unlikely]] return false;
   return true;
 }
 
 bool bitmap_from_dib(Call& c, Bitmap* b, const DibInfo& info, ConstByteView bits) {
   allocators::IAllocator* al = alloc();
   (void)c;
-  if (!al) return false;
+  if (!al) [[unlikely]] return false;
   Decoded d(*al);
-  if (!decode(*al, info, bits, &d)) return false;
+  if (!decode(*al, info, bits, &d)) [[unlikely]] return false;
   dib_sync_in(*b);
   Surface dst = surface_of(*b);
   for (int32_t y = 0; y < b->height && y < info.height; ++y) for (int32_t x = 0; x < b->width && x < info.width; ++x) dst.put(x, y, d.s.get(x, y));
@@ -232,15 +232,15 @@ uint64_t NtGdiCreateDIBSection(Call& c) {
   const uint32_t usage = c.arg32(4), header_size = c.arg32(5);
   const uint64_t bits_ptr = c.arg(8);
   const uint64_t section = c.arg(1), offset = c.arg32(2);
-  if (section != 0 && offset % 4 != 0) return c.fail(kErrorInvalidParameter);      // (the bits of a section begin on a DWORD)
-  if (usage > 2) return c.fail(kErrorInvalidParameter);
+  if (section != 0 && offset % 4 != 0) [[unlikely]] return c.fail(kErrorInvalidParameter);      // (the bits of a section begin on a DWORD)
+  if (usage > 2) [[unlikely]] return c.fail(kErrorInvalidParameter);
   DibInfo info(*alloc());
-  if (!read_bitmap_info(c, c.arg(3), usage, header_size, &info, c.arg32(0) ? find_dc(c.arg32(0)) : nullptr) || info.compression == 1 || info.compression == 2) return c.fail(kErrorInvalidParameter);
+  if (!read_bitmap_info(c, c.arg(3), usage, header_size, &info, c.arg32(0) ? find_dc(c.arg32(0)) : nullptr) || info.compression == 1 || info.compression == 2) [[unlikely]] return c.fail(kErrorInvalidParameter);
   const uint64_t bytes = dib_stride(uint32_t(info.width), info.bpp) * uint64_t(uint32_t(info.height));
   uint64_t view = 0, view_address = 0;
-  if (section != 0 && !map_section_for_dib(c.process(), section, offset, bytes, &view, &view_address)) return c.fail(kErrorInvalidParameter);      // (first: it lets go of the lock)
+  if (section != 0 && !map_section_for_dib(c.process(), section, offset, bytes, &view, &view_address)) [[unlikely]] return c.fail(kErrorInvalidParameter);      // (first: it lets go of the lock)
   Bitmap* b = make_object<Bitmap>(kObjBitmap, c.pid());
-  if (!b) {
+  if (!b) [[unlikely]] {
     if (view != 0) unmap_view_later(c.process(), view);
     return c.fail(kErrorNotEnoughMemory);
   }
@@ -256,16 +256,16 @@ uint64_t NtGdiCreateDIBSection(Call& c) {
   for (int i = 0; i < 3; ++i) b->masks[i] = info.masks[i];
   for (uint32_t col : info.colors.view()) b->colors.push_back(col);
   if (section != 0) use_dib_section_view(c.process(), *b, view, view_address);      // (the bitmap unmaps it from now on)
-  if (!b->data.put_zeros(bytes)) { destroy_object(b->handle); return c.fail(kErrorNotEnoughMemory); }
+  if (!b->data.put_zeros(bytes)) [[unlikely]] { destroy_object(b->handle); return c.fail(kErrorNotEnoughMemory); }
   if (section != 0) {      // the bits are the section's, as they are (the program may have drawn into it already, or share it with another)
     b->section_handle = section;
     b->section_offset = uint32_t(offset);
     dib_sync_in(*b);
   } else {
-    if (!allocate_dib_memory(c.process(), *b, bytes)) { destroy_object(b->handle); return c.fail(kErrorNotEnoughMemory); }
+    if (!allocate_dib_memory(c.process(), *b, bytes)) [[unlikely]] { destroy_object(b->handle); return c.fail(kErrorNotEnoughMemory); }
     dib_sync_out(*b);
   }
-  if (bits_ptr != 0 && !c.write_u64(bits_ptr, b->user_address)) { destroy_object(b->handle); return c.fail(kErrorInvalidParameter); }
+  if (bits_ptr != 0 && !c.write_u64(bits_ptr, b->user_address)) [[unlikely]] { destroy_object(b->handle); return c.fail(kErrorInvalidParameter); }
   return b->handle;
 }
 
@@ -274,15 +274,15 @@ uint64_t NtGdiCreateDIBitmapInternal(Call& c) {
   if (c.arg32(0) && !dc) return 0;
   const int32_t w = c.argi(1), h = c.argi(2);
   const uint32_t init = c.arg32(3), usage = c.arg32(6), max_info = c.arg32(7), max_bits = c.arg32(8);
-  if (w < 0 || h < 0) return c.fail(kErrorInvalidParameter);
+  if (w < 0 || h < 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
   uint32_t bpp = 32;
   if (dc && dc->memory) if (Bitmap* cur = find_bitmap(dc->bitmap)) bpp = cur->bpp;
   Bitmap* b = (w == 0 || h == 0) ? new_bitmap(c.pid(), 1, 1, 1) : new_bitmap(c.pid(), w, h, bpp);
-  if (!b) return c.fail(kErrorInvalidParameter);
+  if (!b) [[unlikely]] return c.fail(kErrorInvalidParameter);
   if ((init & 4) != 0 && c.arg(5) != 0 && c.arg(4) != 0) {
     DibInfo info(*alloc());
     ByteBuffer bits(*alloc());
-    if (!read_bitmap_info(c, c.arg(5), usage, max_info, &info, dc) || !read_bits(c, c.arg(4), info, max_bits, uint32_t(info.height), &bits) || !bitmap_from_dib(c, b, info, bits.view())) {
+    if (!read_bitmap_info(c, c.arg(5), usage, max_info, &info, dc) || !read_bits(c, c.arg(4), info, max_bits, uint32_t(info.height), &bits) || !bitmap_from_dib(c, b, info, bits.view())) [[unlikely]] {
       destroy_object(b->handle);
       return c.fail(kErrorInvalidParameter);
     }
@@ -293,13 +293,13 @@ uint64_t NtGdiCreateDIBitmapInternal(Call& c) {
 uint64_t NtGdiGetDIBitsInternal(Call& c) {
   Dc* dc = dc_arg(c, c.arg32(0));
   Bitmap* bm = static_cast<Bitmap*>(find_object(c.arg32(1), kObjBitmap));
-  if (!dc || !bm) return c.fail(kErrorInvalidHandle);
+  if (!dc || !bm) [[unlikely]] return c.fail(kErrorInvalidHandle);
   const uint32_t start = c.arg32(2), lines = c.arg32(3), usage = c.arg32(6), max_bits = c.arg32(7), max_info = c.arg32(8);
   const uint64_t bits = c.arg(4), info_at = c.arg(5);
   uint8_t hdr[40] = {};
   uint32_t hsize = 0;
-  if (info_at == 0 || !c.read_u32(info_at, &hsize) || hsize < 40 || hsize > 124 || !c.read(info_at, ByteView(hdr, 40))) return c.fail(kErrorInvalidParameter);
-  if (max_info != 0 && max_info < hsize) return c.fail(kErrorInvalidParameter);
+  if (info_at == 0 || !c.read_u32(info_at, &hsize) || hsize < 40 || hsize > 124 || !c.read(info_at, ByteView(hdr, 40))) [[unlikely]] return c.fail(kErrorInvalidParameter);
+  if (max_info != 0 && max_info < hsize) [[unlikely]] return c.fail(kErrorInvalidParameter);
   uint32_t req_bpp = le16(hdr + 14), req_comp = le32(hdr + 16);
   int32_t req_h = int32_t(le32(hdr + 8));
   dib_sync_in(*bm);
@@ -316,8 +316,8 @@ uint64_t NtGdiGetDIBitsInternal(Call& c) {
     if (req_bpp == 0 && bpp <= 8 && usage == 0) write_color_table(c, info_at, hsize, src.colors, 1u << bpp);
     return 1;
   }
-  if (req_bpp != 1 && req_bpp != 4 && req_bpp != 8 && req_bpp != 16 && req_bpp != 24 && req_bpp != 32) return c.fail(kErrorInvalidParameter);
-  if (req_comp > 3 || (req_comp == 3 && req_bpp != 16 && req_bpp != 32) || req_comp == 1 || req_comp == 2) return c.fail(kErrorInvalidParameter);
+  if (req_bpp != 1 && req_bpp != 4 && req_bpp != 8 && req_bpp != 16 && req_bpp != 24 && req_bpp != 32) [[unlikely]] return c.fail(kErrorInvalidParameter);
+  if (req_comp > 3 || (req_comp == 3 && req_bpp != 16 && req_bpp != 32) || req_comp == 1 || req_comp == 2) [[unlikely]] return c.fail(kErrorInvalidParameter);
   if (start >= uint32_t(bm->height)) return 0;
   uint32_t n = lines;
   if (n > uint32_t(bm->height) - start) n = uint32_t(bm->height) - start;
@@ -325,9 +325,9 @@ uint64_t NtGdiGetDIBitsInternal(Call& c) {
   const bool top_down = req_h < 0;
   const uint64_t stride = dib_stride(uint32_t(bm->width), req_bpp);
   const uint64_t total = stride * n;
-  if (total > kMaxDibBytes || (max_bits != 0 && total > max_bits)) return c.fail(kErrorInvalidParameter);
+  if (total > kMaxDibBytes || (max_bits != 0 && total > max_bits)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   Decoded out(*alloc());
-  if (!out.buf.put_zeros(total)) return c.fail(kErrorNotEnoughMemory);
+  if (!out.buf.put_zeros(total)) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   out.s.bytes = out.buf.writable_view();
   out.s.width = bm->width; out.s.height = int32_t(n); out.s.bpp = req_bpp; out.s.stride = uint32_t(stride); out.s.bottom_up = !top_down;
   if (req_bpp <= 8) {
@@ -384,7 +384,7 @@ static bool copy_rows32(Painter& p, Point dest, const DibInfo& info, const Surfa
       const uint64_t n = uint64_t(x1 - x0);
       ConstByteView from;
       ByteView to;
-      if (!ConstByteView(src.bytes).try_subview(src_row + uint64_t(xs + (x0 - left)) * 4, n * 4, &from) || !dst.bytes.try_subview(dst_row + uint64_t(x0) * 4, n * 4, &to)) return false;
+      if (!ConstByteView(src.bytes).try_subview(src_row + uint64_t(xs + (x0 - left)) * 4, n * 4, &from) || !dst.bytes.try_subview(dst_row + uint64_t(x0) * 4, n * 4, &to)) [[unlikely]] return false;
       for (uint64_t i = 0; i < n * 4; i += 4) {
         to[i] = from[i];
         to[i + 1] = from[i + 1];
@@ -403,14 +403,14 @@ uint64_t NtGdiSetDIBitsToDeviceInternal(Call& c) {
   const uint32_t start = c.arg32(7), lines = c.arg32(8), usage = c.arg32(11), max_bits = c.arg32(12), max_info = c.arg32(13);
   if (cx <= 0 || cy <= 0 || lines == 0) return 0;
   DibInfo info(*alloc());
-  if (!read_bitmap_info(c, c.arg(10), usage, max_info, &info, dc)) return c.fail(kErrorInvalidParameter);
+  if (!read_bitmap_info(c, c.arg(10), usage, max_info, &info, dc)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   const int32_t full_h = info.height;
   info.height = int32_t(lines > uint32_t(info.height) ? uint32_t(info.height) : lines);
   if (info.compression == 1 || info.compression == 2) info.height = full_h;
   ByteBuffer bits(*alloc());
-  if (c.arg(9) == 0 || !read_bits(c, c.arg(9), info, max_bits, uint32_t(info.height), &bits)) return c.fail(kErrorInvalidParameter);
+  if (c.arg(9) == 0 || !read_bits(c, c.arg(9), info, max_bits, uint32_t(info.height), &bits)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   Decoded d(*alloc());
-  if (!decode(*alloc(), info, bits.view(), &d)) return c.fail(kErrorInvalidParameter);
+  if (!decode(*alloc(), info, bits.view(), &d)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   Painter p(*dc);
   if (!p.ok()) return lines;
   const Point dest = lp_to_dp(*dc, Point{xd, yd});
@@ -438,10 +438,10 @@ uint64_t NtGdiStretchDIBitsInternal(Call& c) {
   if (ws == 0 || hs == 0 || wd == 0 || hd == 0) return 0;
   DibInfo info(*alloc());
   ByteBuffer bits(*alloc());
-  if (!read_bitmap_info(c, c.arg(10), usage, max_info, &info, dc) || c.arg(9) == 0 || !read_bits(c, c.arg(9), info, max_bits, uint32_t(info.height), &bits)) return c.fail(kErrorInvalidParameter);
+  if (!read_bitmap_info(c, c.arg(10), usage, max_info, &info, dc) || c.arg(9) == 0 || !read_bits(c, c.arg(9), info, max_bits, uint32_t(info.height), &bits)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   Decoded d(*alloc());
-  if (!decode(*alloc(), info, bits.view(), &d)) return c.fail(kErrorInvalidParameter);
-  if (ws < 0 || hs < 0) return c.fail(kErrorInvalidParameter);
+  if (!decode(*alloc(), info, bits.view(), &d)) [[unlikely]] return c.fail(kErrorInvalidParameter);
+  if (ws < 0 || hs < 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
   const int32_t top = d.s.bottom_up ? info.height - ys - hs : ys;      // the source rectangle in top-down rows
   const Rect src{xs, top, sat_add(xs, ws), sat_add(top, hs)};
   const Point a = lp_to_dp(*dc, Point{xd, yd}), b = lp_to_dp(*dc, Point{sat_add(xd, wd), sat_add(yd, hd)});
@@ -452,23 +452,23 @@ uint64_t NtGdiStretchDIBitsInternal(Call& c) {
 uint64_t NtGdiCreateDIBBrush(Call& c) {
   const uint32_t usage = c.arg32(1), size = c.arg32(2);
   const bool is_8x8 = c.arg_bool(3);
-  if (usage > 2 || size < 12) return c.fail(kErrorInvalidParameter);
+  if (usage > 2 || size < 12) [[unlikely]] return c.fail(kErrorInvalidParameter);
   DibInfo info(*alloc());
-  if (!read_bitmap_info(c, c.arg(0), usage, size, &info, nullptr)) return c.fail(kErrorInvalidParameter);
+  if (!read_bitmap_info(c, c.arg(0), usage, size, &info, nullptr)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   ByteBuffer bits(*alloc());
-  if (info.bits_offset >= size) return c.fail(kErrorInvalidParameter);
+  if (info.bits_offset >= size) [[unlikely]] return c.fail(kErrorInvalidParameter);
   const uint64_t avail = size - info.bits_offset;
-  if (!bits.put_zeros(avail) || !c.read(c.arg(0) + info.bits_offset, bits.writable_view())) return c.fail(kErrorInvalidParameter);
+  if (!bits.put_zeros(avail) || !c.read(c.arg(0) + info.bits_offset, bits.writable_view())) [[unlikely]] return c.fail(kErrorInvalidParameter);
   Decoded d(*alloc());
-  if (!decode(*alloc(), info, bits.view(), &d)) return c.fail(kErrorInvalidParameter);
+  if (!decode(*alloc(), info, bits.view(), &d)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   Brush* b = make_object<Brush>(kObjBrush, c.pid());
-  if (!b) return c.fail(kErrorNotEnoughMemory);
+  if (!b) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   b->style = is_8x8 ? 8 : 5;
   b->usage = usage;
   b->pw = info.width;
   b->ph = info.height;
   b->mono = false;
-  for (int32_t y = 0; y < info.height; ++y) for (int32_t x = 0; x < info.width; ++x) if (!b->pattern.push_back(d.s.get(x, y))) { destroy_object(b->handle); return c.fail(kErrorNotEnoughMemory); }
+  for (int32_t y = 0; y < info.height; ++y) for (int32_t x = 0; x < info.width; ++x) if (!b->pattern.push_back(d.s.get(x, y))) [[unlikely]] { destroy_object(b->handle); return c.fail(kErrorNotEnoughMemory); }
   return b->handle;
 }
 

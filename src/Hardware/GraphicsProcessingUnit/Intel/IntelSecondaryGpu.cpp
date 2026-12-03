@@ -163,7 +163,7 @@ bool Display::map_surface() {
   const intel_gt::Ggtt ggtt(in_.ggtt, kSurfaceGgtt / intel_gt::kPageSize, pages, intel_dg2::kGgttPteLm);
   if (!ggtt.valid()) return false;
   for (uint64_t i = 0; i < pages; ++i)
-    if (!ggtt.map(i, kSurfaceLmemOffset + i * intel_gt::kPageSize)) return false;
+    if (!ggtt.map(i, kSurfaceLmemOffset + i * intel_gt::kPageSize)) [[unlikely]] return false;
   intel_gt::ggtt_invalidate(*in_.registers);
   return true;
 }
@@ -198,13 +198,13 @@ intel_dg2::Stage Display::program(const Mode& mode) {
 
 Status Display::start() {
   shutdown();
-  if (!in_.allocator) return fail(Status::NoAccess, "no allocator");
-  if (in_.lmem.size() < kLmemViewBytes || in_.ggtt.length() < (kSurfaceGgtt + kSurfaceBytes) / intel_gt::kPageSize * 8)
+  if (!in_.allocator) [[unlikely]] return fail(Status::NoAccess, "no allocator");
+  if (in_.lmem.size() < kLmemViewBytes || in_.ggtt.length() < (kSurfaceGgtt + kSurfaceBytes) / intel_gt::kPageSize * 8) [[unlikely]]
     return fail(Status::TooLittleMemory, status_name(Status::TooLittleMemory));
   const uint32_t gu = in_.registers->read32(intel_dg2::kGuCntl);
-  if (gu == 0xFFFFFFFFu || !(gu & intel_dg2::kLmemInit)) return fail(Status::NoLocalMemory, status_name(Status::NoLocalMemory));
+  if (gu == 0xFFFFFFFFu || !(gu & intel_dg2::kLmemInit)) [[unlikely]] return fail(Status::NoLocalMemory, status_name(Status::NoLocalMemory));
   lmem_bytes_ = IntelGpuProbe::tile_bytes(in_.registers->read32(IntelGpuProbe::kTileAddrRange0));
-  if (!engine_.init()) return fail(Status::DisplayInit, engine_.why());
+  if (!engine_.init()) [[unlikely]] return fail(Status::DisplayInit, engine_.why());
 
   connector_count_ = 0;
   for (const PortInfo& p : kPorts) {
@@ -224,9 +224,9 @@ Status Display::start() {
       driven_ = static_cast<int32_t>(i);
     }
   }
-  if (driven_ < 0) return fail(any_edid ? Status::NoMode : Status::NoMonitor, status_name(any_edid ? Status::NoMode : Status::NoMonitor));
+  if (driven_ < 0) [[unlikely]] return fail(any_edid ? Status::NoMode : Status::NoMonitor, status_name(any_edid ? Status::NoMode : Status::NoMonitor));
   // (the AUX wells of the DisplayPort sinks not driven are left on: they are where the next look goes)
-  if (!map_surface()) {
+  if (!map_surface()) [[unlikely]] {
     driven_ = -1;
     return fail(Status::TooLittleMemory, "the GGTT window does not hold the surface's range");
   }
@@ -234,7 +234,7 @@ Status Display::start() {
   const Optional<uint32_t> first = choose_mode(ArrayView<const Mode>(modes_, mode_count_));
   current_ = first ? *first : 0;
   stage_ = program(modes_[current_]);
-  if (stage_ != intel_dg2::Stage::Done) {
+  if (stage_ != intel_dg2::Stage::Done) [[unlikely]] {
     driven_ = -1;
     mode_count_ = 0;
     return fail(Status::ModeSet, intel_dg2::stage_name(stage_));
@@ -246,7 +246,7 @@ Status Display::start() {
 
 Status Display::set_mode(uint32_t index) {
   if (!running_) return Status::NotRunning;
-  if (index >= mode_count_) return Status::BadIndex;
+  if (index >= mode_count_) [[unlikely]] return Status::BadIndex;
   if (index == current_) return Status::Ok;
   engine_.disable();
   pixels_ = ByteView();
@@ -310,13 +310,13 @@ bool IntelSecondaryGpu::refuse_platform(uint16_t device_id) {
 }
 
 bool IntelSecondaryGpu::start_display(const intel_secondary::Display::Inputs& inputs) {
-  if (!context_.allocator) return fail("no allocator");
-  if (!inputs.registers || !inputs.clock) return fail("no registers or clock");
+  if (!context_.allocator) [[unlikely]] return fail("no allocator");
+  if (!inputs.registers || !inputs.clock) [[unlikely]] return fail("no registers or clock");
   intel_secondary::Display::Inputs in = inputs;
   if (!in.allocator) in.allocator = context_.allocator;
   display_ = UniquePointer<intel_secondary::Display>::make(*context_.allocator, in);
-  if (!display_) return fail("out of memory");
-  if (display_->start() != intel_secondary::Status::Ok) return fail(display_->status());
+  if (!display_) [[unlikely]] return fail("out of memory");
+  if (display_->start() != intel_secondary::Status::Ok) [[unlikely]] return fail(display_->status());
   set_video_memory_total(display_->local_memory_bytes());
   order();
   show();
@@ -401,7 +401,7 @@ bool IntelSecondaryGpu::set_mode(uint32_t index) {
 }
 
 bool IntelSecondaryGpu::pci_location(PciAddress* out) const {
-  if (!out) return false;
+  if (!out) [[unlikely]] return false;
   *out = context_.device.address;
   return true;
 }

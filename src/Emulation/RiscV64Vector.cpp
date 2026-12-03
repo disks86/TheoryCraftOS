@@ -111,7 +111,7 @@ RiscV64Cpu::Step VectorUnit::configure() {
     avl = rs1 != 0 ? s.x[rs1] : (rd != 0 ? ~uint64_t{0} : 0);
     keep_vl = rs1 == 0 && rd == 0;
   } else {      // vsetvl
-    if ((insn >> 25) != 0x40) return undefined();
+    if ((insn >> 25) != 0x40) [[unlikely]] return undefined();
     requested = s.x[vs2];
     avl = rs1 != 0 ? s.x[rs1] : (rd != 0 ? ~uint64_t{0} : 0);
     keep_vl = rs1 == 0 && rd == 0;
@@ -156,26 +156,26 @@ RiscV64Cpu::Step VectorUnit::configure() {
 RiscV64Cpu::Step VectorUnit::memory_access() {
   const bool is_store = (insn & 0x7F) == 0x27;
   const uint32_t width = funct3, nf = (insn >> 29) + 1, mop = field(insn, 27, 26), lumop = vs2;
-  if ((insn >> 28) & 1) return undefined();      // mew: a 128-bit element
-  if (width != 0 && width < 5) return undefined();      // (the half-precision and quad-precision loads and stores)
+  if ((insn >> 28) & 1) [[unlikely]] return undefined();      // mew: a 128-bit element
+  if (width != 0 && width < 5) [[unlikely]] return undefined();      // (the half-precision and quad-precision loads and stores)
   const uint32_t mem_eew = width == 0 ? 1 : 2u << (width - 5);      // 5: 16 bits, 6: 32, 7: 64
   const uint64_t base = s.x[vs1];
   const uint32_t data = vd;      // vd for loads, vs3 for stores
 
   if (mop == 0 && lumop == 8) {      // vl<nr>re<eew>.v, vs<nr>r.v: whole registers
-    if (!vm) return undefined();
-    if (nf != 1 && nf != 2 && nf != 4 && nf != 8) return undefined();
-    if (is_store && width != 0) return undefined();
-    if (!group_ok(data, nf)) return undefined();
+    if (!vm) [[unlikely]] return undefined();
+    if (nf != 1 && nf != 2 && nf != 4 && nf != 8) [[unlikely]] return undefined();
+    if (is_store && width != 0) [[unlikely]] return undefined();
+    if (!group_ok(data, nf)) [[unlikely]] return undefined();
     for (uint64_t k = s.vstart; k < uint64_t{nf} * kVlenBytes; ++k) {
       if (is_store) {
-        if (!c.store(mem, base + k, 1, s.v[data * kVlenBytes + k])) {
+        if (!c.store(mem, base + k, 1, s.v[data * kVlenBytes + k])) [[unlikely]] {
           s.vstart = k;
           return Step::Fault;
         }
       } else {
         uint64_t b;
-        if (!c.load(mem, base + k, 1, &b)) {
+        if (!c.load(mem, base + k, 1, &b)) [[unlikely]] {
           s.vstart = k;
           return Step::Fault;
         }
@@ -185,20 +185,20 @@ RiscV64Cpu::Step VectorUnit::memory_access() {
     return ok();
   }
 
-  if (!prepare()) return undefined();
+  if (!prepare()) [[unlikely]] return undefined();
   if (mop == 0 && lumop == 0x0B) {      // vlm.v, vsm.v: ceil(vl / 8) bytes of a mask
-    if (width != 0 || nf != 1 || !vm) return undefined();
+    if (width != 0 || nf != 1 || !vm) [[unlikely]] return undefined();
     if (s.vstart >= vl) return ok();
     const uint64_t bytes = (vl + 7) / 8;
     for (uint64_t k = s.vstart; k < bytes; ++k) {
       if (is_store) {
-        if (!c.store(mem, base + k, 1, s.v[data * kVlenBytes + k])) {
+        if (!c.store(mem, base + k, 1, s.v[data * kVlenBytes + k])) [[unlikely]] {
           s.vstart = k;
           return Step::Fault;
         }
       } else {
         uint64_t b;
-        if (!c.load(mem, base + k, 1, &b)) {
+        if (!c.load(mem, base + k, 1, &b)) [[unlikely]] {
           s.vstart = k;
           return Step::Fault;
         }
@@ -213,19 +213,19 @@ RiscV64Cpu::Step VectorUnit::memory_access() {
 
   const bool indexed = mop == 1 || mop == 3, strided = mop == 2;
   const bool fault_only_first = mop == 0 && lumop == 0x10;
-  if (mop == 0 && lumop != 0 && !fault_only_first) return undefined();
-  if (fault_only_first && is_store) return undefined();
+  if (mop == 0 && lumop != 0 && !fault_only_first) [[unlikely]] return undefined();
+  if (fault_only_first && is_store) [[unlikely]] return undefined();
 
   // the data elements: EEW = the width for unit-stride and strided accesses, SEW for indexed ones (whose index EEW is the width)
   const uint32_t data_eew = indexed ? sew_bytes : mem_eew;
   int32_t data_emul, index_emul = 0;
-  if (!emul_for(data_eew, &data_emul)) return undefined();
+  if (!emul_for(data_eew, &data_emul)) [[unlikely]] return undefined();
   const uint32_t data_regs = regs_of(data_emul);
-  if (!group_ok(data, data_regs) || uint64_t{nf} * data_regs > 8 || data + nf * data_regs > 32) return undefined();
+  if (!group_ok(data, data_regs) || uint64_t{nf} * data_regs > 8 || data + nf * data_regs > 32) [[unlikely]] return undefined();
   if (indexed) {
-    if (!emul_for(mem_eew, &index_emul) || !group_ok(vs2, regs_of(index_emul))) return undefined();
+    if (!emul_for(mem_eew, &index_emul) || !group_ok(vs2, regs_of(index_emul))) [[unlikely]] return undefined();
   }
-  if (!vm && !is_store && data == 0) return undefined();      // a masked load cannot overwrite v0
+  if (!vm && !is_store && data == 0) [[unlikely]] return undefined();      // a masked load cannot overwrite v0
   const int64_t stride = strided ? static_cast<int64_t>(s.x[vs2]) : static_cast<int64_t>(uint64_t{nf} * data_eew);
 
   if (s.vstart >= vl) return ok();
@@ -244,13 +244,13 @@ RiscV64Cpu::Step VectorUnit::memory_access() {
       const uint64_t where = address + uint64_t{f} * data_eew;
       const uint32_t reg = data + f * data_regs;
       if (is_store) {
-        if (!c.store(mem, where, data_eew, get(reg, data_eew, i))) {
+        if (!c.store(mem, where, data_eew, get(reg, data_eew, i))) [[unlikely]] {
           s.vstart = i;
           return Step::Fault;
         }
       } else {
         uint64_t b;
-        if (!c.load(mem, where, data_eew, &b)) {
+        if (!c.load(mem, where, data_eew, &b)) [[unlikely]] {
           if (fault_only_first && i > 0) {      // the load stops short instead of trapping
             c.fault_ = GuestFault();
             c.s_.pc = c.instruction_start_;

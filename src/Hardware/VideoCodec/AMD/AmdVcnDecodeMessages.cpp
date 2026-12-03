@@ -89,7 +89,7 @@ bool build_common_decode(ByteView out, uint32_t total, uint32_t stream_handle, u
   const uint32_t dpb_message_offset = decode_offset + kDecode_sizeof;
   const uint32_t codec_offset = dynamic_dpb ? dpb_message_offset + kDynamicDpb_sizeof : kAvcOffset;
   if (out.size() < total || width == 0 || height == 0 || width > kMaxWidth || height > kMaxHeight) return false;
-  if (b.dpb_bytes > UINT32_MAX || b.context_bytes > UINT32_MAX || b.target.bytes > UINT32_MAX || b.bitstream_bytes > UINT32_MAX - 127) return false;
+  if (b.dpb_bytes > UINT32_MAX || b.context_bytes > UINT32_MAX || b.target.bytes > UINT32_MAX || b.bitstream_bytes > UINT32_MAX - 127) [[unlikely]] return false;
   Image m(out);
   m.zero(0, total);
   m.u32(kHeader_header_size, kHeaderBytes);
@@ -149,7 +149,7 @@ uint32_t hevc_decode_message_bytes() { return kAvcOffset + kHevc_sizeof; }
 
 bool build_create_message(ByteView out, uint32_t stream_handle, uint32_t width, uint32_t height, uint32_t stream_type) {
   const uint32_t total = create_message_bytes();
-  if (out.size() < total) return false;
+  if (out.size() < total) [[unlikely]] return false;
   Image m(out);
   m.zero(0, total);
   m.u32(kHeader_header_size, kHeaderBytes);
@@ -170,7 +170,7 @@ bool build_create_message(ByteView out, uint32_t stream_handle, uint32_t width, 
 }
 
 bool build_destroy_message(ByteView out, uint32_t stream_handle) {
-  if (out.size() < kHeaderBytes) return false;
+  if (out.size() < kHeaderBytes) [[unlikely]] return false;
   Image m(out);
   m.zero(0, kHeaderBytes);
   m.u32(kHeader_header_size, kHeaderBytes);
@@ -183,7 +183,7 @@ bool build_destroy_message(ByteView out, uint32_t stream_handle) {
 
 bool make_avc_picture_state(const h264::ParameterSets& sets, const h264::Sps& sps, const h264::Pps& pps, const h264::SliceHeader& first_slice, int32_t top_poc, int32_t bottom_poc,
                             ArrayView<const AvcReference> references, AvcPictureState* state) {
-  if (!state) return false;
+  if (!state) [[unlikely]] return false;
   const uint64_t width = uint64_t{static_cast<uint32_t>(sps.mb_w)} * kMacroblock, height = uint64_t{static_cast<uint32_t>(sps.mb_h)} * kMacroblock;
   if (sps.mb_w <= 0 || sps.mb_h <= 0 || width > kMaxWidth || height > kMaxHeight) return false;
   if (sps.chroma_format_idc != 1 || !sps.frame_mbs_only) return false;   // 4:2:0 progressive, what the parser accepts
@@ -292,7 +292,7 @@ bool build_avc_decode_message(ByteView out, uint32_t stream_handle, uint32_t fee
 }
 
 bool prepare_feedback_and_tables(ByteView buffer, const AvcPictureState& picture) {
-  if (buffer.size() < kMessageFeedbackItBytes) return false;
+  if (buffer.size() < kMessageFeedbackItBytes) [[unlikely]] return false;
   Image m(buffer);
   m.zero(kFeedbackOffset, kFeedbackBytes);
   m.u32(kFeedbackOffset + kFeedback_header_size, kFeedback_sizeof);
@@ -453,7 +453,7 @@ bool build_hevc_decode_message(ByteView out, uint32_t stream_handle, uint32_t fe
 }
 
 bool prepare_hevc_feedback_and_tables(ByteView buffer, const h265::Sps& sps, const h265::Pps& pps) {
-  if (buffer.size() < kMessageFeedbackItBytes) return false;
+  if (buffer.size() < kMessageFeedbackItBytes) [[unlikely]] return false;
   Image m(buffer);
   m.zero(kFeedbackOffset, kFeedbackBytes);
   m.u32(kFeedbackOffset + kFeedback_header_size, kFeedback_sizeof);
@@ -569,10 +569,10 @@ bool build_av1_decode_message(ByteView out, uint32_t stream_handle, uint32_t fee
   const av1::FrameHeader& hdr = *frame.hdr;
   if (seq.hbd != 0 || (seq.layout != av1::PIXEL_LAYOUT_I420 && seq.layout != av1::PIXEL_LAYOUT_I400)) return false;
   if (hdr.film_grain.present || hdr.super_res.enabled || hdr.width[0] != hdr.width[1] || hdr.width[0] <= 0 || hdr.height <= 0) return false;
-  if (frame.tiles.size() > 256 || frame.tiles.size() < uint64_t{hdr.tiling.cols} * hdr.tiling.rows) return false;
+  if (frame.tiles.size() > 256 || frame.tiles.size() < uint64_t{hdr.tiling.cols} * hdr.tiling.rows) [[unlikely]] return false;
   const uint32_t width = static_cast<uint32_t>(hdr.width[0]), height = static_cast<uint32_t>(hdr.height);
   const uint32_t total = av1_decode_message_bytes();
-  if (!build_common_decode(out, total, stream_handle, feedback_number, kStreamTypeAv1, kMessageAv1, kAv1_sizeof, width, height, b)) return false;
+  if (!build_common_decode(out, total, stream_handle, feedback_number, kStreamTypeAv1, kMessageAv1, kAv1_sizeof, width, height, b)) [[unlikely]] return false;
   Image m(out);
   // The decode message's picture fields that differ from H.264/H.265: the picture buffer is 64 aligned and the chroma plane has its own pitch.
   m.u32(kDecodeOffset + kDecode_db_pitch, static_cast<uint32_t>(align_up(width, 64)));
@@ -663,7 +663,7 @@ bool build_av1_decode_message(ByteView out, uint32_t stream_handle, uint32_t fee
   uint64_t tile_offset = 0;
   for (uint64_t i = 0; i < frame.tiles.size(); ++i) {
     const uint64_t size = frame.tiles[i].data.size();
-    if (tile_offset > UINT32_MAX || size > UINT32_MAX - tile_offset) return false;
+    if (tile_offset > UINT32_MAX || size > UINT32_MAX - tile_offset) [[unlikely]] return false;
     m.u32(a + kAv1_tile_info + static_cast<uint32_t>(i) * kAv1TileInfo_sizeof + kAv1TileInfo_offset, static_cast<uint32_t>(tile_offset));
     m.u32(a + kAv1_tile_info + static_cast<uint32_t>(i) * kAv1TileInfo_sizeof + kAv1TileInfo_size, static_cast<uint32_t>(size));
     tile_offset += size;
@@ -672,7 +672,7 @@ bool build_av1_decode_message(ByteView out, uint32_t stream_handle, uint32_t fee
 }
 
 bool prepare_av1_feedback_and_tables(ByteView buffer, const av1::FrameHeader& hdr) {
-  if (buffer.size() < av1_message_buffer_bytes()) return false;
+  if (buffer.size() < av1_message_buffer_bytes()) [[unlikely]] return false;
   Image m(buffer);
   m.zero(kFeedbackOffset, kFeedbackBytes);
   m.u32(kFeedbackOffset + kFeedback_header_size, kFeedback_sizeof);
@@ -737,7 +737,7 @@ bool build_vp9_decode_message(ByteView out, uint32_t stream_handle, uint32_t fee
   if (info.bit_depth != 8 || info.width <= 0 || info.height <= 0) return false;
   const uint32_t width = static_cast<uint32_t>(info.width), height = static_cast<uint32_t>(info.height);
   const uint32_t total = vp9_decode_message_bytes();
-  if (!build_common_decode(out, total, stream_handle, feedback_number, kStreamTypeVp9, kMessageVp9, kVp9_sizeof, width, height, b, /*dynamic_dpb=*/true)) return false;
+  if (!build_common_decode(out, total, stream_handle, feedback_number, kStreamTypeVp9, kMessageVp9, kVp9_sizeof, width, height, b, /*dynamic_dpb=*/true)) [[unlikely]] return false;
   Image m(out);
   const uint32_t decode_offset = kDecodeOffset + kIndex_sizeof;
   const uint32_t dpb_offset = decode_offset + kDecode_sizeof;
@@ -783,7 +783,7 @@ bool build_vp9_decode_message(ByteView out, uint32_t stream_handle, uint32_t fee
 }
 
 bool prepare_vp9_feedback_and_tables(ByteView buffer, const vp9::OffloadFrame& frame) {
-  if (buffer.size() < vp9_message_buffer_bytes()) return false;
+  if (buffer.size() < vp9_message_buffer_bytes()) [[unlikely]] return false;
   Image m(buffer);
   m.zero(kFeedbackOffset, kFeedbackBytes);
   m.u32(kFeedbackOffset + kFeedback_header_size, kFeedback_sizeof);
@@ -858,7 +858,7 @@ bool build_mpeg2_decode_message(ByteView out, uint32_t stream_handle, uint32_t f
 }
 
 bool prepare_mpeg2_feedback(ByteView buffer) {
-  if (buffer.size() < kMessageFeedbackItBytes) return false;
+  if (buffer.size() < kMessageFeedbackItBytes) [[unlikely]] return false;
   Image m(buffer);
   m.zero(kFeedbackOffset, kFeedbackBytes);
   m.u32(kFeedbackOffset + kFeedback_header_size, kFeedback_sizeof);
@@ -922,7 +922,7 @@ bool build_vc1_decode_message(ByteView out, uint32_t stream_handle, uint32_t fee
 }
 
 bool prepare_vc1_feedback(ByteView buffer) {
-  if (buffer.size() < kMessageFeedbackItBytes) return false;
+  if (buffer.size() < kMessageFeedbackItBytes) [[unlikely]] return false;
   Image m(buffer);
   m.zero(kFeedbackOffset, kFeedbackBytes);
   m.u32(kFeedbackOffset + kFeedback_header_size, kFeedback_sizeof);

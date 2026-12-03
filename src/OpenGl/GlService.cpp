@@ -47,25 +47,25 @@ SharedPointer<GlService::Process> GlService::process(uint64_t pid, bool create) 
   SharedPointer<Process> made = SharedPointer<Process>::make(a_, a_);
   if (!made) return made;
   made->pid = pid;
-  if (!processes_.push_back(made)) return SharedPointer<Process>();
+  if (!processes_.push_back(made)) [[unlikely]] return SharedPointer<Process>();
   return made;
 }
 
 GlStatus GlService::create_context(uint64_t pid, const ContextRequest& request, uint32_t* handle) {
   SharedPointer<Process> p = process(pid, true);
-  if (!p) return GlStatus::NoMemory;
+  if (!p) [[unlikely]] return GlStatus::NoMemory;
   kernel::ScopedMutex g(p->lock);
   SharedPointer<ShareGroup> group;
   if (request.share) {
     Context* other = p->find(request.share);
-    if (!other) return GlStatus::InvalidHandle;
+    if (!other) [[unlikely]] return GlStatus::InvalidHandle;
     group = other->group;
   } else {
     group = SharedPointer<ShareGroup>::make(a_, a_);
   }
-  if (!group) return GlStatus::NoMemory;
+  if (!group) [[unlikely]] return GlStatus::NoMemory;
   UniquePointer<Context> c = UniquePointer<Context>::make(a_);
-  if (!c) return GlStatus::NoMemory;
+  if (!c) [[unlikely]] return GlStatus::NoMemory;
   ContextConfig config;
   config.major = request.major;
   config.minor = request.minor;
@@ -78,19 +78,19 @@ GlStatus GlService::create_context(uint64_t pid, const ContextRequest& request, 
     config.minor = 0;
   }
   c->api = UniquePointer<GlApi>::make(a_, a_, *group, config);
-  if (!c->api) return GlStatus::NoMemory;
+  if (!c->api) [[unlikely]] return GlStatus::NoMemory;
   if (memory_budget_) c->api->set_memory_budget(memory_budget_);
   c->group = group;
   c->request = request;
   c->handle = p->next_handle++;
   *handle = c->handle;
-  if (!p->contexts.push_back(static_cast<UniquePointer<Context>&&>(c))) return GlStatus::NoMemory;
+  if (!p->contexts.push_back(static_cast<UniquePointer<Context>&&>(c))) [[unlikely]] return GlStatus::NoMemory;
   return GlStatus::Ok;
 }
 
 GlStatus GlService::delete_context(uint64_t pid, uint32_t handle) {
   SharedPointer<Process> p = process(pid, false);
-  if (!p) return GlStatus::InvalidHandle;
+  if (!p) [[unlikely]] return GlStatus::InvalidHandle;
   kernel::ScopedMutex g(p->lock);
   for (uint64_t i = 0; i < p->contexts.count(); ++i) {
     if (p->contexts[i] && p->contexts[i]->handle == handle) {
@@ -104,11 +104,11 @@ GlStatus GlService::delete_context(uint64_t pid, uint32_t handle) {
 
 GlStatus GlService::share_objects(uint64_t pid, uint32_t source, uint32_t context) {
   SharedPointer<Process> p = process(pid, false);
-  if (!p) return GlStatus::InvalidHandle;
+  if (!p) [[unlikely]] return GlStatus::InvalidHandle;
   kernel::ScopedMutex g(p->lock);
   Context* from = p->find(source);
   Context* to = p->find(context);
-  if (!from || !to) return GlStatus::InvalidHandle;
+  if (!from || !to) [[unlikely]] return GlStatus::InvalidHandle;
   if (from->group.get() == to->group.get()) return GlStatus::Ok;
   // The target keeps its state (it may even be current) and takes the source's objects.
   to->api->join_group(*from->group);
@@ -123,7 +123,7 @@ GlService::Surface* GlService::surface_for(Process& p, const SurfaceRequest& r) 
     return s;
   }
   UniquePointer<Surface> made = UniquePointer<Surface>::make(a_);
-  if (!made) return nullptr;
+  if (!made) [[unlikely]] return nullptr;
   SurfaceConfig config;
   config.width = r.width ? r.width : 1;
   config.height = r.height ? r.height : 1;
@@ -136,7 +136,7 @@ GlService::Surface* GlService::surface_for(Process& p, const SurfaceRequest& r) 
   if (!made->surface || !made->surface->valid()) return nullptr;
   made->window = r.window;
   Surface* result = made.get();
-  if (!p.surfaces.push_back(static_cast<UniquePointer<Surface>&&>(made))) return nullptr;
+  if (!p.surfaces.push_back(static_cast<UniquePointer<Surface>&&>(made))) [[unlikely]] return nullptr;
   return result;
 }
 
@@ -153,10 +153,10 @@ GlStatus GlService::make_current(uint64_t pid, uint64_t thread, uint32_t context
     return GlStatus::Ok;
   }
   Context* c = p->find(context);
-  if (!c) return GlStatus::InvalidHandle;
+  if (!c) [[unlikely]] return GlStatus::InvalidHandle;
   if (c->thread && c->thread != thread) return GlStatus::Busy;
   Surface* s = request.window ? surface_for(*p, request) : nullptr;
-  if (request.window && !s) return GlStatus::NoMemory;
+  if (request.window && !s) [[unlikely]] return GlStatus::NoMemory;
   if (old && old != c) {
     old->thread = 0;
     old->api->bind_surface(nullptr);
@@ -210,7 +210,7 @@ SharedPointer<graphics::ShownPicture> GlService::show_hardware(Process& p, GlSur
 GlStatus GlService::swap(uint64_t pid, uint64_t window, uint32_t width, uint32_t height, bool do_swap, PresentFunction present, void* present_context,
                          PresentPictureFunction present_picture) {
   SharedPointer<Process> p = process(pid, false);
-  if (!p) return GlStatus::InvalidHandle;
+  if (!p) [[unlikely]] return GlStatus::InvalidHandle;
   ByteBuffer rows(a_);
   uint32_t w = 0, h = 0;
   // The front buffer's pixels for `present`: top row first (GL keeps the bottom row first).
@@ -236,7 +236,7 @@ GlStatus GlService::swap(uint64_t pid, uint64_t window, uint32_t width, uint32_t
   {
     kernel::ScopedMutex g(p->lock);
     Surface* s = p->surface(window);
-    if (!s) return GlStatus::InvalidHandle;
+    if (!s) [[unlikely]] return GlStatus::InvalidHandle;
     // The frame stays on the device when the window can show it from there; else it comes into the surface's images (before they are shown or swapped).
     if (do_swap && present_picture && s->surface->double_buffered()) picture = show_hardware(*p, s->surface.get());
     if (!picture) sync_hardware(*p, s->surface.get());
@@ -252,7 +252,7 @@ GlStatus GlService::swap(uint64_t pid, uint64_t window, uint32_t width, uint32_t
       s->surface->set_front_shown(picture);
     } else {
       if (do_swap) s->surface->drop_shown();      // (the front is the CPU's frame: the picture of an earlier one is nobody's)
-      if (!front_rows(*s->surface)) return GlStatus::NoMemory;
+      if (!front_rows(*s->surface)) [[unlikely]] return GlStatus::NoMemory;
       resized(*s->surface);
     }
   }
@@ -262,7 +262,7 @@ GlStatus GlService::swap(uint64_t pid, uint64_t window, uint32_t width, uint32_t
     Surface* s = p->surface(window);
     if (!s) return GlStatus::Ok;
     // (a window that takes no picture: the frame through the CPU after all, read from the picture)
-    if (!taken && s->surface->shown() == picture && !front_rows(*s->surface)) return GlStatus::NoMemory;
+    if (!taken && s->surface->shown() == picture && !front_rows(*s->surface)) [[unlikely]] return GlStatus::NoMemory;
     if (!taken && s->surface->shown() == picture) s->surface->drop_shown();
     resized(*s->surface);
     if (taken) return GlStatus::Ok;
@@ -273,7 +273,7 @@ GlStatus GlService::swap(uint64_t pid, uint64_t window, uint32_t width, uint32_t
 
 GlStatus GlService::destroy_surface(uint64_t pid, uint64_t window) {
   SharedPointer<Process> p = process(pid, false);
-  if (!p) return GlStatus::InvalidHandle;
+  if (!p) [[unlikely]] return GlStatus::InvalidHandle;
   kernel::ScopedMutex g(p->lock);
   for (uint64_t i = 0; i < p->surfaces.count(); ++i) {
     if (!p->surfaces[i] || p->surfaces[i]->window != window) continue;
@@ -299,17 +299,17 @@ bool GlService::take_flushed(uint64_t pid, uint64_t window) {
 
 GlStatus GlService::read_front(uint64_t pid, uint64_t window, ByteView out, uint32_t pitch, uint32_t* width, uint32_t* height) {
   SharedPointer<Process> p = process(pid, false);
-  if (!p) return GlStatus::InvalidHandle;
+  if (!p) [[unlikely]] return GlStatus::InvalidHandle;
   kernel::ScopedMutex g(p->lock);
   Surface* s = p->surface(window);
-  if (!s) return GlStatus::InvalidHandle;
+  if (!s) [[unlikely]] return GlStatus::InvalidHandle;
   sync_hardware(*p, s->surface.get());
   s->surface->sync_front();
   const webgl::Image& front = s->surface->front();
   *width = front.w;
   *height = front.h;
   if (out.empty()) return GlStatus::Ok;
-  if (pitch < uint64_t{front.w} * 4 || out.size() / pitch < front.h) return GlStatus::InvalidParameter;
+  if (pitch < uint64_t{front.w} * 4 || out.size() / pitch < front.h) [[unlikely]] return GlStatus::InvalidParameter;
   const ConstByteView px = front.px.view();
   for (uint32_t y = 0; y < front.h; ++y) {
     // GL keeps the bottom row first.

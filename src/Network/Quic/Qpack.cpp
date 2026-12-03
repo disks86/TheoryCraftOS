@@ -244,7 +244,7 @@ bool read_string(ByteReader& r, uint32_t first_byte, uint32_t prefix_bits, uint6
   const ConstByteView bytes = r.take(length);
   out->clear();
   if (huffman) return huffman_decode(bytes, out, max_length);
-  if (length > max_length) return false;
+  if (length > max_length) [[unlikely]] return false;
   return out->append(StringView(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
 }
 
@@ -256,7 +256,7 @@ bool write_string(ByteBuffer* out, StringView text, uint8_t first_bits, uint32_t
 
 bool HeaderList::add(StringView name, StringView value) {
   Entry e{static_cast<uint32_t>(pool_.size()), static_cast<uint32_t>(name.size()), 0, static_cast<uint32_t>(value.size())};
-  if (!pool_.append(name)) return false;
+  if (!pool_.append(name)) [[unlikely]] return false;
   e.value_at = static_cast<uint32_t>(pool_.size());
   return pool_.append(value) && entries_.push_back(e);
 }
@@ -281,7 +281,7 @@ bool huffman_decode(ConstByteView in, String* out, uint64_t max_length) {
       if (child < 0) {
         const int symbol = -1 - child;
         if (symbol == 256 || out->size() >= max_length) return false;   // EOS inside the string
-        if (!out->push_back(static_cast<char>(symbol))) return false;
+        if (!out->push_back(static_cast<char>(symbol))) [[unlikely]] return false;
         node = 0;
         pending_bits = 0;
         all_ones = true;
@@ -333,11 +333,11 @@ bool qpack_encode(const HeaderList& fields, ByteBuffer* out) {
       }
     }
     if (full >= 0) {
-      if (!write_prefixed(out, 0xC0, 6, static_cast<uint64_t>(full))) return false;   // indexed, static table
+      if (!write_prefixed(out, 0xC0, 6, static_cast<uint64_t>(full))) [[unlikely]] return false;   // indexed, static table
     } else if (named >= 0) {
-      if (!write_prefixed(out, 0x50, 4, static_cast<uint64_t>(named)) || !write_string(out, value, 0x00, 7)) return false;   // literal, name from the static table
+      if (!write_prefixed(out, 0x50, 4, static_cast<uint64_t>(named)) || !write_string(out, value, 0x00, 7)) [[unlikely]] return false;   // literal, name from the static table
     } else {
-      if (!write_string(out, name, 0x20, 3) || !write_string(out, value, 0x00, 7)) return false;   // literal name
+      if (!write_string(out, name, 0x20, 3) || !write_string(out, value, 0x00, 7)) [[unlikely]] return false;   // literal name
     }
   }
   return true;
@@ -347,9 +347,9 @@ QpackResult qpack_decode(ConstByteView section, HeaderList* fields, uint64_t max
   ByteReader r(section);
   uint64_t required = 0, delta = 0;
   const uint8_t b0 = r.u8();
-  if (!r.ok() || !read_prefixed(r, b0, 8, &required)) return QpackResult::Malformed;
+  if (!r.ok() || !read_prefixed(r, b0, 8, &required)) [[unlikely]] return QpackResult::Malformed;
   const uint8_t b1 = r.u8();
-  if (!r.ok() || !read_prefixed(r, b1, 7, &delta)) return QpackResult::Malformed;
+  if (!r.ok() || !read_prefixed(r, b1, 7, &delta)) [[unlikely]] return QpackResult::Malformed;
   if (required != 0) return QpackResult::DynamicTable;
   uint64_t total = 0;
   String name(fields->allocator()), value(fields->allocator());
@@ -359,28 +359,28 @@ QpackResult qpack_decode(ConstByteView section, HeaderList* fields, uint64_t max
     value.clear();
     if (first & 0x80) {   // indexed field line
       uint64_t index = 0;
-      if (!read_prefixed(r, first, 6, &index)) return QpackResult::Malformed;
+      if (!read_prefixed(r, first, 6, &index)) [[unlikely]] return QpackResult::Malformed;
       if (!(first & 0x40)) return QpackResult::DynamicTable;
-      if (index >= 99) return QpackResult::Malformed;
-      if (!name.assign(kStaticTable[index].name) || !value.assign(kStaticTable[index].value)) return QpackResult::OutOfMemory;
+      if (index >= 99) [[unlikely]] return QpackResult::Malformed;
+      if (!name.assign(kStaticTable[index].name) || !value.assign(kStaticTable[index].value)) [[unlikely]] return QpackResult::OutOfMemory;
     } else if (first & 0x40) {   // literal field line with name reference
       uint64_t index = 0;
-      if (!read_prefixed(r, first, 4, &index)) return QpackResult::Malformed;
+      if (!read_prefixed(r, first, 4, &index)) [[unlikely]] return QpackResult::Malformed;
       if (!(first & 0x10)) return QpackResult::DynamicTable;
-      if (index >= 99) return QpackResult::Malformed;
-      if (!name.assign(kStaticTable[index].name)) return QpackResult::OutOfMemory;
+      if (index >= 99) [[unlikely]] return QpackResult::Malformed;
+      if (!name.assign(kStaticTable[index].name)) [[unlikely]] return QpackResult::OutOfMemory;
       const uint8_t v = r.u8();
-      if (!r.ok() || !read_string(r, v, 7, max_bytes, &value)) return QpackResult::Malformed;
+      if (!r.ok() || !read_string(r, v, 7, max_bytes, &value)) [[unlikely]] return QpackResult::Malformed;
     } else if (first & 0x20) {   // literal field line with literal name
-      if (!read_string(r, first, 3, max_bytes, &name)) return QpackResult::Malformed;
+      if (!read_string(r, first, 3, max_bytes, &name)) [[unlikely]] return QpackResult::Malformed;
       const uint8_t v = r.u8();
-      if (!r.ok() || !read_string(r, v, 7, max_bytes, &value)) return QpackResult::Malformed;
+      if (!r.ok() || !read_string(r, v, 7, max_bytes, &value)) [[unlikely]] return QpackResult::Malformed;
     } else {
       return QpackResult::DynamicTable;   // post-base forms
     }
     total += name.size() + value.size() + 32;
-    if (total > max_bytes) return QpackResult::TooLarge;
-    if (!fields->add(name.view(), value.view())) return QpackResult::OutOfMemory;
+    if (total > max_bytes) [[unlikely]] return QpackResult::TooLarge;
+    if (!fields->add(name.view(), value.view())) [[unlikely]] return QpackResult::OutOfMemory;
   }
   return r.ok() ? QpackResult::Ok : QpackResult::Malformed;
 }

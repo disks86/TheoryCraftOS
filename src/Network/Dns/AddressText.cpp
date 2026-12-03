@@ -37,7 +37,7 @@ bool parse_ipv4(StringView text, Ipv4Address* address) {
 }
 
 bool parse_ipv6(StringView text, Ipv6Address* address) {
-  if (text.size() < 2 || text.size() > 45) return false;  // ("::" to the longest form with an IPv4 tail)
+  if (text.size() < 2 || text.size() > 45) [[unlikely]] return false;  // ("::" to the longest form with an IPv4 tail)
   uint16_t groups[8] = {};
   uint32_t count = 0;
   int gap = -1;  // where "::" stands (the number of groups before it)

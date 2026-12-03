@@ -149,7 +149,7 @@ struct Falcon {
     mask(kFalconIrqDest, 0x00000003, 0);
     wr(kFalconIrqMaskClr, 0xffffffff);
     if (rep.engine_reset) {
-      if (!reset_eng() || !reset_eng()) return false;   // (disable, then enable: each pulses the engine reset)
+      if (!reset_eng() || !reset_eng()) [[unlikely]] return false;   // (disable, then enable: each pulses the engine reset)
     } else {
       mask(NvDevinit::kPmcEnable, NvDevinit::kPmcEnablePmu, 0);
       mask(NvDevinit::kPmcEnable, NvDevinit::kPmcEnablePmu, NvDevinit::kPmcEnablePmu);
@@ -256,7 +256,7 @@ bool pmu_post(const PostInputs& in, PostReport& report) {
     return true;
   }
 
-  if (!f.reset()) {
+  if (!f.reset()) [[unlikely]] {
     report.reason = "the PMU falcon did not come out of reset (memory scrubbing did not finish)";
     return false;
   }
@@ -318,21 +318,21 @@ NvPmuAppStatus find_pmu_app(const NvBios& bios, uint8_t type, NvPmuApp* out) {
   BitEntry p;
   if (!bios.bit_entry('p', &p) || p.version != 2 || p.length < 4) return NvPmuAppStatus::NoTable;
   uint32_t table = 0;
-  if (!bios.rd32(p.offset, &table)) return NvPmuAppStatus::Truncated;
+  if (!bios.rd32(p.offset, &table)) [[unlikely]] return NvPmuAppStatus::Truncated;
   if (!table) return NvPmuAppStatus::NoTable;
   uint8_t hdr = 0, len = 0, cnt = 0;
-  if (!bios.rd08(uint64_t{table} + 1, &hdr) || !bios.rd08(uint64_t{table} + 2, &len) || !bios.rd08(uint64_t{table} + 3, &cnt))
+  if (!bios.rd08(uint64_t{table} + 1, &hdr) || !bios.rd08(uint64_t{table} + 2, &len) || !bios.rd08(uint64_t{table} + 3, &cnt)) [[unlikely]]
     return NvPmuAppStatus::Truncated;
   // nvbios_pmuEp / nvbios_pmuRm
   for (uint32_t idx = 0; idx < cnt; ++idx) {
     const uint64_t entry = uint64_t{table} + hdr + uint64_t{idx} * len;
     uint8_t etype = 0;
     uint32_t data = 0;
-    if (!bios.rd08(entry, &etype) || !bios.rd32(entry + 2, &data)) return NvPmuAppStatus::Truncated;
+    if (!bios.rd08(entry, &etype) || !bios.rd32(entry + 2, &data)) [[unlikely]] return NvPmuAppStatus::Truncated;
     if (etype != type || !data) continue;
     uint32_t f[10] = {};   // the descriptor's words at +0x08 .. +0x2c
     for (uint32_t i = 0; i < 10; ++i)
-      if (!bios.rd32(uint64_t{data} + 0x08 + i * 4, &f[i])) return NvPmuAppStatus::Truncated;
+      if (!bios.rd32(uint64_t{data} + 0x08 + i * 4, &f[i])) [[unlikely]] return NvPmuAppStatus::Truncated;
     const uint32_t init = f[0], args = f[1], boot_base = f[2] /* +0x10 */, boot_start = f[4] /* +0x18 */, boot_end = f[5] /* +0x1c */,
                    code_size = f[6] /* +0x20 */, data_off = f[7] /* +0x24 */, data_pmu = f[8] /* +0x28 */, data_size = f[9] /* +0x2c */;
     NvPmuApp app;
@@ -352,7 +352,7 @@ NvPmuAppStatus find_pmu_app(const NvBios& bios, uint8_t type, NvPmuApp* out) {
     const uint64_t boot = uint64_t{data} + 0x30, code = boot + app.boot_size, dat = boot + data_off;
     if (boot_end < boot_start || !in_image(bios, boot, app.boot_size) || !in_image(bios, code, code_size) ||
         !in_image(bios, dat, data_size) || code > UINT32_MAX || dat > UINT32_MAX ||
-        uint64_t{boot_base} + boot_start > UINT32_MAX || uint64_t{app.boot_addr_pmu} + app.boot_size > UINT32_MAX)
+        uint64_t{boot_base} + boot_start > UINT32_MAX || uint64_t{app.boot_addr_pmu} + app.boot_size > UINT32_MAX) [[unlikely]]
       return NvPmuAppStatus::BadSections;
     *out = app;
     return NvPmuAppStatus::Found;

@@ -68,7 +68,7 @@ bool mt792x_firmware_names(uint32_t chip_id, const char** patch, const char** ra
 bool MtConnacPatch::parse(ConstByteView file, const char** error) {
   *this = MtConnacPatch();
   if (error) *error = nullptr;
-  if (file.size() < kHeaderBytes) return fail(error, "patch file shorter than its header");
+  if (file.size() < kHeaderBytes) [[unlikely]] return fail(error, "patch file shorter than its header");
   ByteReader header(file.first(kHeaderBytes));
   copy_text(header.take(16), ArrayView<char>(build_date_));
   copy_text(header.take(4), ArrayView<char>(platform_));
@@ -77,11 +77,11 @@ bool MtConnacPatch::parse(ConstByteView file, const char** error) {
   header.skip(2 + 2);                  // checksum, rsv0
   header.skip(4 + 4 + 4);              // desc.patch_ver, desc.subsys, desc.feature
   const uint32_t regions = header.be32();
-  if (!header.ok()) return fail(error, "patch header truncated");
-  if (regions == 0) return fail(error, "patch has no regions");
-  if (regions > kMaxSections) return fail(error, "patch has too many regions");
+  if (!header.ok()) [[unlikely]] return fail(error, "patch header truncated");
+  if (regions == 0) [[unlikely]] return fail(error, "patch has no regions");
+  if (regions > kMaxSections) [[unlikely]] return fail(error, "patch has too many regions");
   const uint64_t table_end = kHeaderBytes + static_cast<uint64_t>(regions) * kSectionBytes;
-  if (table_end > file.size()) return fail(error, "patch section table runs past the end of the file");
+  if (table_end > file.size()) [[unlikely]] return fail(error, "patch section table runs past the end of the file");
   for (uint32_t i = 0; i < regions; ++i) {
     ByteReader sec(file.subview(kHeaderBytes + static_cast<uint64_t>(i) * kSectionBytes, kSectionBytes));
     MtPatchSection& s = sections_[i];
@@ -91,11 +91,11 @@ bool MtConnacPatch::parse(ConstByteView file, const char** error) {
     s.address = sec.be32();
     s.length = sec.be32();
     s.sec_key_idx = sec.be32();
-    if (!sec.ok()) return fail(error, "patch section truncated");
-    if ((s.type & kSectionTypeMask) != kSectionTypeInfo) return fail(error, "patch section is not of the INFO type");
-    if (s.length == 0) return fail(error, "patch section is empty");
-    if (s.file_offset < table_end) return fail(error, "patch section data overlaps the header");
-    if (!file.try_subview(s.file_offset, s.length, &s.data)) return fail(error, "patch section data runs past the end of the file");
+    if (!sec.ok()) [[unlikely]] return fail(error, "patch section truncated");
+    if ((s.type & kSectionTypeMask) != kSectionTypeInfo) [[unlikely]] return fail(error, "patch section is not of the INFO type");
+    if (s.length == 0) [[unlikely]] return fail(error, "patch section is empty");
+    if (s.file_offset < table_end) [[unlikely]] return fail(error, "patch section data overlaps the header");
+    if (!file.try_subview(s.file_offset, s.length, &s.data)) [[unlikely]] return fail(error, "patch section data runs past the end of the file");
   }
   count_ = regions;
   return true;
@@ -125,7 +125,7 @@ bool MtRamRegion::downloaded() const { return (feature_set & MtConnacRam::kFeatu
 bool MtConnacRam::parse(ConstByteView file, const char** error) {
   *this = MtConnacRam();
   if (error) *error = nullptr;
-  if (file.size() < kTrailerBytes) return fail(error, "RAM code shorter than its trailer");
+  if (file.size() < kTrailerBytes) [[unlikely]] return fail(error, "RAM code shorter than its trailer");
   const uint64_t trailer_at = file.size() - kTrailerBytes;
   ByteReader trailer(file.subview(trailer_at));
   chip_id_ = trailer.u8();
@@ -137,11 +137,11 @@ bool MtConnacRam::parse(ConstByteView file, const char** error) {
   copy_text(trailer.take(10), ArrayView<char>(version_));
   copy_text(trailer.take(15), ArrayView<char>(build_date_));
   crc_ = trailer.le32();
-  if (!trailer.ok()) return fail(error, "RAM code trailer truncated");
-  if (regions == 0) return fail(error, "RAM code has no regions");
-  if (regions > kMaxRegions) return fail(error, "RAM code has too many regions");
+  if (!trailer.ok()) [[unlikely]] return fail(error, "RAM code trailer truncated");
+  if (regions == 0) [[unlikely]] return fail(error, "RAM code has no regions");
+  if (regions > kMaxRegions) [[unlikely]] return fail(error, "RAM code has too many regions");
   const uint64_t table_bytes = static_cast<uint64_t>(regions) * kRegionBytes;
-  if (table_bytes > trailer_at) return fail(error, "RAM code region table runs past the start of the file");
+  if (table_bytes > trailer_at) [[unlikely]] return fail(error, "RAM code region table runs past the start of the file");
   const uint64_t table_at = trailer_at - table_bytes;
   uint64_t offset = 0;
   for (uint32_t i = 0; i < regions; ++i) {
@@ -152,13 +152,13 @@ bool MtConnacRam::parse(ConstByteView file, const char** error) {
     r.length = reg.le32();
     r.feature_set = reg.u8();
     r.type = reg.u8();
-    if (!reg.ok()) return fail(error, "RAM code region truncated");
+    if (!reg.ok()) [[unlikely]] return fail(error, "RAM code region truncated");
     // the data of all regions (sent or not) lies in order before the table
-    if (r.length > table_at - offset) return fail(error, "RAM code region data runs into the region table");
+    if (r.length > table_at - offset) [[unlikely]] return fail(error, "RAM code region data runs into the region table");
     r.file_offset = static_cast<uint32_t>(offset);
     r.data = file.subview(offset, r.length);
     offset += r.length;
-    if (r.downloaded() && r.length == 0) return fail(error, "RAM code region is empty");
+    if (r.downloaded() && r.length == 0) [[unlikely]] return fail(error, "RAM code region is empty");
   }
   count_ = regions;
   return true;
@@ -195,11 +195,11 @@ bool Mt76UsbFirmware::parse(ConstByteView file, const char** error) {
   firmware_version_ = r.le16();
   r.skip(4);
   copy_text(r.take(16), ArrayView<char>(build_time_));
-  if (!r.ok()) return fail(error, "USB firmware shorter than its header");
+  if (!r.ok()) [[unlikely]] return fail(error, "USB firmware shorter than its header");
   // mt76x2u_mcu_load_firmware and mt7601u_load_firmware refuse a file whose size is not exactly header + ILM + DLM
   const uint64_t body = file.size() - kHeaderBytes;
-  if (ilm > body || dlm != body - ilm) return fail(error, "USB firmware size does not match its ILM and DLM lengths");
-  if (ilm <= kIvbBytes) return fail(error, "USB firmware ILM is too short");
+  if (ilm > body || dlm != body - ilm) [[unlikely]] return fail(error, "USB firmware size does not match its ILM and DLM lengths");
+  if (ilm <= kIvbBytes) [[unlikely]] return fail(error, "USB firmware ILM is too short");
   ilm_ = file.subview(kHeaderBytes, ilm);
   dlm_ = file.subview(kHeaderBytes + ilm, dlm);
   return true;

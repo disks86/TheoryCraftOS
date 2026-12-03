@@ -256,7 +256,7 @@ bool Core::decode_i_block(BitReader& br, int16_t* block, int n, bool coded, int 
     int last = 0, skip, value;
     const uint8_t* zz = ac_pred_ ? (!dir ? zz_8x8_[2] : zz_8x8_[3]) : zz_8x8_[1];
     for (int i = 1; !last; ++i) {
-      if (!decode_ac_coeff(br, &last, &skip, &value, codingset)) return false;
+      if (!decode_ac_coeff(br, &last, &skip, &value, codingset)) [[unlikely]] return false;
       i += skip;
       if (i > 63) break;
       block[zz[i]] = s16(value);
@@ -351,7 +351,7 @@ bool Core::decode_i_block_adv(BitReader& br, int16_t* block, int n, bool coded, 
     if (ac_pred_) zz = !use_pred && frame_interlace ? zzi_8x8_ : !dir ? zz_8x8_[2] : zz_8x8_[3];
     else zz = frame_interlace ? zzi_8x8_ : zz_8x8_[1];
     for (int i = 1; !last; ++i) {
-      if (!decode_ac_coeff(br, &last, &skip, &value, codingset)) return false;
+      if (!decode_ac_coeff(br, &last, &skip, &value, codingset)) [[unlikely]] return false;
       i += skip;
       if (i > 63) break;
       block[zz[i]] = s16(value);
@@ -458,7 +458,7 @@ bool Core::decode_intra_block(BitReader& br, int16_t* block, int n, bool coded, 
     // The scan: progressive, or interlaced (an interlaced frame picture with AC prediction: the progressive scans of the prediction direction).
     const uint8_t* zz = pic_.fcm == kFcmProgressive ? zz_8x8_[0] : (use_pred && pic_.fcm == kFcmFrameInterlace) ? (!dir ? zz_8x8_[2] : zz_8x8_[3]) : zzi_8x8_;
     for (int i = 1; !last; ++i) {
-      if (!decode_ac_coeff(br, &last, &skip, &value, codingset)) return false;
+      if (!decode_ac_coeff(br, &last, &skip, &value, codingset)) [[unlikely]] return false;
       i += skip;
       if (i > 63) break;
       block[zz[i]] = s16(value);
@@ -855,7 +855,7 @@ int Core::decode_p_block(BitReader& br, int16_t* block, int n, int mquant, int t
       int i = 0;
       last = 0;
       while (!last) {
-        if (!decode_ac_coeff(br, &last, &skip, &value, codingset2_)) return -1;
+        if (!decode_ac_coeff(br, &last, &skip, &value, codingset2_)) [[unlikely]] return -1;
         i += skip;
         if (i > 63) break;
         dequant(zz8[i++], value);
@@ -871,7 +871,7 @@ int Core::decode_p_block(BitReader& br, int16_t* block, int n, int mquant, int t
         int i = 0;
         const int off = (j & 1) * 4 + (j & 2) * 16;
         while (!last) {
-          if (!decode_ac_coeff(br, &last, &skip, &value, codingset2_)) return -1;
+          if (!decode_ac_coeff(br, &last, &skip, &value, codingset2_)) [[unlikely]] return -1;
           i += skip;
           if (i > 15) break;
           dequant(zz44[i++] + off, value);
@@ -887,7 +887,7 @@ int Core::decode_p_block(BitReader& br, int16_t* block, int n, int mquant, int t
         int i = 0;
         const int off = j * 32;
         while (!last) {
-          if (!decode_ac_coeff(br, &last, &skip, &value, codingset2_)) return -1;
+          if (!decode_ac_coeff(br, &last, &skip, &value, codingset2_)) [[unlikely]] return -1;
           i += skip;
           if (i > 31) break;
           dequant(zz84[i++] + off, value);
@@ -903,7 +903,7 @@ int Core::decode_p_block(BitReader& br, int16_t* block, int n, int mquant, int t
         int i = 0;
         const int off = j * 4;
         while (!last) {
-          if (!decode_ac_coeff(br, &last, &skip, &value, codingset2_)) return -1;
+          if (!decode_ac_coeff(br, &last, &skip, &value, codingset2_)) [[unlikely]] return -1;
           i += skip;
           if (i > 31) break;
           dequant(zz48[i++] + off, value);
@@ -1010,7 +1010,7 @@ bool Core::decode_i_mb(BitReader& br) {
     if (k < 4) val = coded_block_pred(k, val);
     cbp |= val << (5 - k);
     for (int i = 0; i < 64; ++i) cur_blk_[k][i] = 0;
-    if (!decode_i_block(br, cur_blk_[k], k, val != 0, k < 4 ? codingset_ : codingset2_)) return false;
+    if (!decode_i_block(br, cur_blk_[k], k, val != 0, k < 4 ? codingset_ : codingset2_)) [[unlikely]] return false;
     inv_trans_8x8(cur_blk_[k]);
     keep_intra_block(k, cur_blk_[k]);
   }
@@ -1031,7 +1031,7 @@ bool Core::decode_i_mb_adv(BitReader& br) {
   if (cbp < 0) return false;
   ac_pred_ = pic_.acpred_raw ? br.bit() != 0 : plane_acpred_[mb_pos] != 0;
   if (pic_.condover == kCondOverSelect && pic_.overflags_raw) plane_overflags_[mb_pos] = static_cast<uint8_t>(br.bit());
-  if (!decode_mquant(br, &mquant)) return false;
+  if (!decode_mquant(br, &mquant)) [[unlikely]] return false;
   qscale_[mb_pos] = static_cast<int8_t>(mquant);
   y_dc_scale_ = kDcScale[iabs(mquant)];
   for (int k = 0; k < 6; ++k) {
@@ -1041,7 +1041,7 @@ bool Core::decode_i_mb_adv(BitReader& br) {
     a_avail_ = !first_slice_line_ || k == 2 || k == 3;
     c_avail_ = mb_x_ != 0 || k == 1 || k == 3;
     for (int i = 0; i < 64; ++i) cur_blk_[k][i] = 0;
-    if (!decode_i_block_adv(br, cur_blk_[k], k, val != 0, k < 4 ? codingset_ : codingset2_, mquant)) return false;
+    if (!decode_i_block_adv(br, cur_blk_[k], k, val != 0, k < 4 ? codingset_ : codingset2_, mquant)) [[unlikely]] return false;
     inv_trans_8x8(cur_blk_[k]);
     keep_intra_block(k, cur_blk_[k]);
   }
@@ -1080,18 +1080,18 @@ bool Core::decode_p_mb(BitReader& br) {
   };
   if (!fourmv) {
     if (!skipped) {
-      if (!read_mvdata(br, &dmv_x, &dmv_y, &has_coeffs, &mb_intra_)) return false;
+      if (!read_mvdata(br, &dmv_x, &dmv_y, &has_coeffs, &mb_intra_)) [[unlikely]] return false;
       if (mb_intra_) cur_->direct_mv[mb_pos * 2] = cur_->direct_mv[mb_pos * 2 + 1] = 0;
       pred_mv(br, 0, dmv_x, dmv_y, true, pic_.range_x, pic_.range_y);
       if (mb_intra_ && !has_coeffs) {
-        if (!decode_mquant(br, &mquant)) return false;
+        if (!decode_mquant(br, &mquant)) [[unlikely]] return false;
         ac_pred_ = br.bit() != 0;
         cbp = 0;
       } else if (has_coeffs) {
         if (mb_intra_) ac_pred_ = br.bit() != 0;
         cbp = vlc_cbpcy_[pic_.cbptab].decode(br);
         if (cbp < 0) return false;
-        if (!decode_mquant(br, &mquant)) return false;
+        if (!decode_mquant(br, &mquant)) [[unlikely]] return false;
       } else {
         mquant = pic_.pq;
         cbp = 0;
@@ -1109,7 +1109,7 @@ bool Core::decode_p_mb(BitReader& br) {
         if (mb_intra_) {
           set_avail(i);
           for (int k = 0; k < 64; ++k) cur_blk_[i][k] = 0;
-          if (!decode_intra_block(br, cur_blk_[i], i, val != 0, mquant, i >= 4 ? codingset2_ : codingset_)) return false;
+          if (!decode_intra_block(br, cur_blk_[i], i, val != 0, mquant, i >= 4 ? codingset2_ : codingset_)) [[unlikely]] return false;
           inv_trans_8x8(cur_blk_[i]);
           keep_intra_block(i, cur_blk_[i]);
           block_cbp |= 0xFu << (i << 2);
@@ -1146,7 +1146,7 @@ bool Core::decode_p_mb(BitReader& br) {
         if (i < 4) {
           dmv_x = dmv_y = 0;
           bool coeffs = false;
-          if (val && !read_mvdata(br, &dmv_x, &dmv_y, &coeffs, &mb_intra_)) return false;
+          if (val && !read_mvdata(br, &dmv_x, &dmv_y, &coeffs, &mb_intra_)) [[unlikely]] return false;
           pred_mv(br, i, dmv_x, dmv_y, false, pic_.range_x, pic_.range_y);
           if (!mb_intra_) mc_4mv_luma(i, 0);
           intra_count += mb_intra_ ? 1 : 0;
@@ -1161,7 +1161,7 @@ bool Core::decode_p_mb(BitReader& br) {
         if (!coded_inter) coded_inter = !is_intra[i] && is_coded[i];
       }
       if (intra_count || coded_inter) {
-        if (!decode_mquant(br, &mquant)) return false;
+        if (!decode_mquant(br, &mquant)) [[unlikely]] return false;
         qscale_[mb_pos] = static_cast<int8_t>(mquant);
         bool intrapred = false;
         for (int i = 0; i < 6 && !intrapred; ++i) {
@@ -1179,7 +1179,7 @@ bool Core::decode_p_mb(BitReader& br) {
           if (is_intra[i]) {
             set_avail(i);
             for (int k = 0; k < 64; ++k) cur_blk_[i][k] = 0;
-            if (!decode_intra_block(br, cur_blk_[i], i, is_coded[i], mquant, i >= 4 ? codingset2_ : codingset_)) return false;
+            if (!decode_intra_block(br, cur_blk_[i], i, is_coded[i], mquant, i >= 4 ? codingset2_ : codingset_)) [[unlikely]] return false;
             inv_trans_8x8(cur_blk_[i]);
             keep_intra_block(i, cur_blk_[i]);
             block_cbp |= 0xFu << (i << 2);
@@ -1231,7 +1231,7 @@ bool Core::decode_b_mb(BitReader& br) {
   qscale_[mb_pos] = 0;
   if (!direct) {
     if (!skipped) {
-      if (!read_mvdata(br, &dmv_x[0], &dmv_y[0], &has_coeffs, &mb_intra_)) return false;
+      if (!read_mvdata(br, &dmv_x[0], &dmv_y[0], &has_coeffs, &mb_intra_)) [[unlikely]] return false;
       dmv_x[1] = dmv_x[0];
       dmv_y[1] = dmv_y[0];
     }
@@ -1257,7 +1257,7 @@ bool Core::decode_b_mb(BitReader& br) {
   if (direct) {
     cbp = vlc_cbpcy_[pic_.cbptab].decode(br);
     if (cbp < 0) return false;
-    if (!decode_mquant(br, &mquant)) return false;
+    if (!decode_mquant(br, &mquant)) [[unlikely]] return false;
     mb_intra_ = false;
     qscale_[mb_pos] = static_cast<int8_t>(mquant);
     if (!pic_.ttmbf) {
@@ -1274,7 +1274,7 @@ bool Core::decode_b_mb(BitReader& br) {
       return true;
     }
     if (mb_intra_ && !has_coeffs) {
-      if (!decode_mquant(br, &mquant)) return false;
+      if (!decode_mquant(br, &mquant)) [[unlikely]] return false;
       qscale_[mb_pos] = static_cast<int8_t>(mquant);
       ac_pred_ = br.bit() != 0;
       cbp = 0;
@@ -1282,7 +1282,7 @@ bool Core::decode_b_mb(BitReader& br) {
     } else {
       if (bmvtype == kBmvInterpolated) {
         bool dummy_intra = false;
-        if (!read_mvdata(br, &dmv_x[0], &dmv_y[0], &has_coeffs, &dummy_intra)) return false;
+        if (!read_mvdata(br, &dmv_x[0], &dmv_y[0], &has_coeffs, &dummy_intra)) [[unlikely]] return false;
         if (!has_coeffs) {   // an interpolated block without residual
           pred_b_mv(dmv_x, dmv_y, direct, bmvtype);
           b_mc(direct, bmvtype);
@@ -1294,7 +1294,7 @@ bool Core::decode_b_mb(BitReader& br) {
       if (mb_intra_) ac_pred_ = br.bit() != 0;
       cbp = vlc_cbpcy_[pic_.cbptab].decode(br);
       if (cbp < 0) return false;
-      if (!decode_mquant(br, &mquant)) return false;
+      if (!decode_mquant(br, &mquant)) [[unlikely]] return false;
       qscale_[mb_pos] = static_cast<int8_t>(mquant);
       if (!pic_.ttmbf && !mb_intra_ && has_coeffs) {
         ttmb = vlc_ttmb_[pic_.tt_index].decode(br);
@@ -1322,7 +1322,7 @@ bool Core::decode_b_mb(BitReader& br) {
         if (mb_x_) c_avail_ = flag(mb_pos - 1, i);
       }
       for (int k = 0; k < 64; ++k) cur_blk_[i][k] = 0;
-      if (!decode_intra_block(br, cur_blk_[i], i, val != 0, mquant, i >= 4 ? codingset2_ : codingset_)) return false;
+      if (!decode_intra_block(br, cur_blk_[i], i, val != 0, mquant, i >= 4 ? codingset2_ : codingset_)) [[unlikely]] return false;
       inv_trans_8x8(cur_blk_[i]);
       put_block_clamped(pv, offset, stride, cur_blk_[i], true);
     } else if (val) {
@@ -1648,7 +1648,7 @@ bool Core::decode_field_intra_mb(BitReader& br, int idx_mbmode, bool put_now) {
   cur_->direct_mv[fmb * 2] = cur_->direct_mv[fmb * 2 + 1] = 0;
   cur_->mb_flags[fmb] = 1;
   int mquant = pic_.pq;
-  if (!decode_mquant(br, &mquant)) return false;
+  if (!decode_mquant(br, &mquant)) [[unlikely]] return false;
   qscale_[mb_pos] = static_cast<int8_t>(mquant);
   y_dc_scale_ = kDcScale[iabs(mquant)];
   ac_pred_ = br.bit() != 0;
@@ -1674,7 +1674,7 @@ bool Core::decode_field_intra_mb(BitReader& br, int idx_mbmode, bool put_now) {
     }
     const int val = (cbp >> (5 - i)) & 1;
     for (int k = 0; k < 64; ++k) cur_blk_[i][k] = 0;
-    if (!decode_intra_block(br, cur_blk_[i], i, val != 0, mquant, i >= 4 ? codingset2_ : codingset_)) return false;
+    if (!decode_intra_block(br, cur_blk_[i], i, val != 0, mquant, i >= 4 ? codingset2_ : codingset_)) [[unlikely]] return false;
     inv_trans_8x8(cur_blk_[i]);
     if (put_now) {
       int plane, stride;
@@ -1694,7 +1694,7 @@ bool Core::decode_field_intra_mb(BitReader& br, int idx_mbmode, bool put_now) {
 // The residual of an inter macroblock of a field picture: MQUANT, TTMB and the coded blocks (`cbp`) added to the prediction.
 bool Core::decode_field_residual(BitReader& br, int cbp, int mquant, uint32_t* block_cbp, uint32_t* block_tt) {
   const uint64_t mb_pos = static_cast<uint64_t>(mb_y_) * static_cast<uint64_t>(mb_w_) + static_cast<uint64_t>(mb_x_);
-  if (cbp && !decode_mquant(br, &mquant)) return false;
+  if (cbp && !decode_mquant(br, &mquant)) [[unlikely]] return false;
   qscale_[mb_pos] = static_cast<int8_t>(mquant);
   int ttmb = pic_.ttfrm;
   if (!pic_.ttmbf && cbp) {
@@ -1733,7 +1733,7 @@ bool Core::decode_p_mb_field(BitReader& br) {
   bool has_coeffs;
   if (idx <= 5) {   // 1MV
     int dmv_x = 0, dmv_y = 0, pred_flag = 0;
-    if ((idx & 1) && !read_mvdata_interlaced(br, &dmv_x, &dmv_y, &pred_flag)) return false;
+    if ((idx & 1) && !read_mvdata_interlaced(br, &dmv_x, &dmv_y, &pred_flag)) [[unlikely]] return false;
     pred_mv_field(br, 0, dmv_x, dmv_y, true, pred_flag, 0);
     mc_1mv(0);
     has_coeffs = !(idx & 2);
@@ -1742,7 +1742,7 @@ bool Core::decode_p_mb_field(BitReader& br) {
     if (fourmvbp < 0) return false;
     for (int i = 0; i < 4; ++i) {
       int dmv_x = 0, dmv_y = 0, pred_flag = 0;
-      if ((fourmvbp & (8 >> i)) && !read_mvdata_interlaced(br, &dmv_x, &dmv_y, &pred_flag)) return false;
+      if ((fourmvbp & (8 >> i)) && !read_mvdata_interlaced(br, &dmv_x, &dmv_y, &pred_flag)) [[unlikely]] return false;
       pred_mv_field(br, i, dmv_x, dmv_y, false, pred_flag, 0);
       mc_4mv_luma(i, 0);
     }
@@ -1805,8 +1805,8 @@ bool Core::decode_b_mb_field(BitReader& br) {
       }
     }
     const int d = bmvtype_ == kBmvBackward ? 1 : 0;
-    if (bmvtype_ != kBmvDirect && (idx & 1) && !read_mvdata_interlaced(br, &dmv_x[d], &dmv_y[d], &pred_flag[d])) return false;
-    if (interpmvp && !read_mvdata_interlaced(br, &dmv_x[1], &dmv_y[1], &pred_flag[1])) return false;
+    if (bmvtype_ != kBmvDirect && (idx & 1) && !read_mvdata_interlaced(br, &dmv_x[d], &dmv_y[d], &pred_flag[d])) [[unlikely]] return false;
+    if (interpmvp && !read_mvdata_interlaced(br, &dmv_x[1], &dmv_y[1], &pred_flag[1])) [[unlikely]] return false;
     if (bmvtype_ == kBmvDirect) {
       dmv_x[0] = dmv_y[0] = dmv_x[1] = dmv_y[1] = 0;
       pred_flag[0] = 0;
@@ -1824,7 +1824,7 @@ bool Core::decode_b_mb_field(BitReader& br) {
     for (int i = 0; i < 4; ++i) {
       dmv_x[0] = dmv_y[0] = pred_flag[0] = 0;
       dmv_x[1] = dmv_y[1] = pred_flag[1] = 0;
-      if ((fourmvbp & (8 >> i)) && !read_mvdata_interlaced(br, &dmv_x[d], &dmv_y[d], &pred_flag[d])) return false;
+      if ((fourmvbp & (8 >> i)) && !read_mvdata_interlaced(br, &dmv_x[d], &dmv_y[d], &pred_flag[d])) [[unlikely]] return false;
       if (!pred_b_mv_field(i, dmv_x, dmv_y, false, pred_flag)) return false;
       mc_4mv_luma(i, d);
     }
@@ -2046,7 +2046,7 @@ bool Core::decode_frame_intra_mb(BitReader& br, bool put_now) {
   ac_pred_ = br.bit() != 0;
   plane_acpred_[mb_pos] = ac_pred_ ? 1 : 0;
   int mquant = pic_.pq;
-  if (!decode_mquant(br, &mquant)) return false;
+  if (!decode_mquant(br, &mquant)) [[unlikely]] return false;
   qscale_[mb_pos] = static_cast<int8_t>(mquant);
   y_dc_scale_ = kDcScale[iabs(mquant)];
   auto block_intra = [&](int bx, int by) { return ((intra_mask_[static_cast<uint64_t>(by >> 1) * static_cast<uint64_t>(mb_w_) + static_cast<uint64_t>(bx >> 1)] >> (((by & 1) << 1) | (bx & 1))) & 1) != 0; };
@@ -2063,7 +2063,7 @@ bool Core::decode_frame_intra_mb(BitReader& br, bool put_now) {
       if (mb_x_) c_avail_ = (intra_mask_[mb_pos - 1] >> i) & 1;
     }
     for (int k = 0; k < 64; ++k) cur_blk_[i][k] = 0;
-    if (!decode_intra_block(br, cur_blk_[i], i, ((cbp >> (5 - i)) & 1) != 0, mquant, i >= 4 ? codingset2_ : codingset_)) return false;
+    if (!decode_intra_block(br, cur_blk_[i], i, ((cbp >> (5 - i)) & 1) != 0, mquant, i >= 4 ? codingset2_ : codingset_)) [[unlikely]] return false;
     inv_trans_8x8(cur_blk_[i]);
     if (put_now) {
       int plane, stride;
@@ -2126,7 +2126,7 @@ bool Core::decode_p_mb_frame(BitReader& br) {
     if (type == kFr4Mv || type == kFr4MvField) {
       for (int i = 0; i < 4; ++i) {
         dmv_x = dmv_y = 0;
-        if ((mvbp & (8 >> i)) && !read_mvdata_interlaced(br, &dmv_x, &dmv_y, nullptr)) return false;
+        if ((mvbp & (8 >> i)) && !read_mvdata_interlaced(br, &dmv_x, &dmv_y, nullptr)) [[unlikely]] return false;
         pred_mv_frame(i, dmv_x, dmv_y, 0, 0);
         mc_4mv_luma_frame(i, 0, false);
       }
@@ -2134,18 +2134,18 @@ bool Core::decode_p_mb_frame(BitReader& br) {
     } else if (type == kFr2MvField) {
       for (int half = 0; half < 2; ++half) {
         dmv_x = dmv_y = 0;
-        if ((mvbp & (2 >> half)) && !read_mvdata_interlaced(br, &dmv_x, &dmv_y, nullptr)) return false;
+        if ((mvbp & (2 >> half)) && !read_mvdata_interlaced(br, &dmv_x, &dmv_y, nullptr)) [[unlikely]] return false;
         pred_mv_frame(2 * half, dmv_x, dmv_y, 2, 0);
         mc_4mv_luma_frame(2 * half, 0, false);
         mc_4mv_luma_frame(2 * half + 1, 0, false);
       }
       mc_4mv_chroma_frame(0, 0, false);
     } else {
-      if (mode[2] && !read_mvdata_interlaced(br, &dmv_x, &dmv_y, nullptr)) return false;
+      if (mode[2] && !read_mvdata_interlaced(br, &dmv_x, &dmv_y, nullptr)) [[unlikely]] return false;
       pred_mv_frame(0, dmv_x, dmv_y, 1, 0);
       mc_1mv(0);
     }
-    if (!decode_field_residual(br, cbp, pic_.pq, &block_cbp, &block_tt)) return false;
+    if (!decode_field_residual(br, cbp, pic_.pq, &block_cbp, &block_tt)) [[unlikely]] return false;
   }
   cbp_blocks_[mb_pos] = block_cbp;
   ttblk_[mb_pos] = block_tt;
@@ -2287,7 +2287,7 @@ bool Core::decode_b_mb_frame(BitReader& br) {
       // A field vector per field and direction: top forward, top backward, bottom forward, bottom backward.
       for (int i = 0; i < 4; ++i) {
         const int dir = (i == 1 || i == 3) ? 1 : 0;
-        if (!read_mv(((mvbp >> (3 - i)) & 1) != 0)) return false;
+        if (!read_mv(((mvbp >> (3 - i)) & 1) != 0)) [[unlikely]] return false;
         const int j = i > 1 ? 2 : 0;
         pred_mv_frame(j, dmv_x, dmv_y, 2, dir);
         mc_4mv_luma_frame(j, dir, dir != 0);
@@ -2296,18 +2296,18 @@ bool Core::decode_b_mb_frame(BitReader& br) {
       mc_4mv_chroma_frame(0, 0, false);
       mc_4mv_chroma_frame(1, 1, true);
     } else if (bmvtype == kBmvInterpolated) {
-      if (!read_mv((mvbp & 2) != 0)) return false;
+      if (!read_mv((mvbp & 2) != 0)) [[unlikely]] return false;
       pred_mv_frame(0, dmv_x, dmv_y, 1, 0);
       mc_1mv(0);
-      if (!read_mv((mvbp & 1) != 0)) return false;
+      if (!read_mv((mvbp & 1) != 0)) [[unlikely]] return false;
       pred_mv_frame(0, dmv_x, dmv_y, 1, 1);
       interp_mc();
     } else if (twomv) {
       const int dir = bmvtype == kBmvBackward ? 1 : 0;
       const int dir2 = mvsw ? dir ^ 1 : dir;
-      if (!read_mv((mvbp & 2) != 0)) return false;
+      if (!read_mv((mvbp & 2) != 0)) [[unlikely]] return false;
       pred_mv_frame(0, dmv_x, dmv_y, 2, dir);
-      if (!read_mv((mvbp & 1) != 0)) return false;
+      if (!read_mv((mvbp & 1) != 0)) [[unlikely]] return false;
       pred_mv_frame(2, dmv_x, dmv_y, 2, dir2);
       if (mvsw) {   // the top field predicts one way, the bottom field the other: each direction's vector for both fields
         for (int i = 0; i < 2; ++i) {
@@ -2327,7 +2327,7 @@ bool Core::decode_b_mb_frame(BitReader& br) {
       mc_4mv_chroma_frame(dir, dir2, false);
     } else {
       const int dir = bmvtype == kBmvBackward ? 1 : 0;
-      if (!read_mv(mode[2] != 0)) return false;
+      if (!read_mv(mode[2] != 0)) [[unlikely]] return false;
       pred_mv_frame(0, dmv_x, dmv_y, 1, dir);
       set_mv_type(1);
       pred_mv_frame(0, 0, 0, 2, dir ^ 1);
@@ -2335,7 +2335,7 @@ bool Core::decode_b_mb_frame(BitReader& br) {
       copy_mv(dir ^ 1, 1, 3);
       mc_1mv(dir);
     }
-    if (!decode_field_residual(br, cbp, pic_.pq, &block_cbp, &block_tt)) return false;
+    if (!decode_field_residual(br, cbp, pic_.pq, &block_cbp, &block_tt)) [[unlikely]] return false;
   }
   cbp_blocks_[mb_pos] = block_cbp;
   ttblk_[mb_pos] = block_tt;

@@ -76,17 +76,17 @@ AttStatus GattClient::discover(uint16_t link, GattDatabase* out) {
     w.le16(gatt::kPrimaryService);
     const AttStatus status = att_.request(link, w.written(), kReadByGroupTypeResponse);
     if (status == AttStatus::Error && att_.error_code() == kAttributeNotFound) break;
-    if (status != AttStatus::Ok) return status;
+    if (status != AttStatus::Ok) [[unlikely]] return status;
     ByteReader in(att_.response());
     in.skip(1);
     const uint8_t item = in.u8();
-    if (!in.ok() || (item != 6 && item != 20)) return AttStatus::Malformed;
+    if (!in.ok() || (item != 6 && item != 20)) [[unlikely]] return AttStatus::Malformed;
     uint32_t last_end = 0;
     while (in.remaining() >= item) {
       const uint16_t first = in.le16();
       const uint16_t last = in.le16();
       const ConstByteView uuid = in.take(item - 4);
-      if (first == 0 || last < first || first < start) return AttStatus::Malformed;      // (a handle that goes backwards would loop forever)
+      if (first == 0 || last < first || first < start) [[unlikely]] return AttStatus::Malformed;      // (a handle that goes backwards would loop forever)
       if (out->service_count < GattDatabase::kMaxServices) {
         GattService& s = out->services[out->service_count++];
         s.start = first;
@@ -97,7 +97,7 @@ AttStatus GattClient::discover(uint16_t link, GattDatabase* out) {
       }
       last_end = last;
     }
-    if (last_end == 0) return AttStatus::Malformed;
+    if (last_end == 0) [[unlikely]] return AttStatus::Malformed;
     start = last_end + 1;
   }
   // the characteristics of each service: Read By Type for the declarations
@@ -112,18 +112,18 @@ AttStatus GattClient::discover(uint16_t link, GattDatabase* out) {
       w.le16(gatt::kCharacteristic);
       const AttStatus status = att_.request(link, w.written(), kReadByTypeResponse);
       if (status == AttStatus::Error && att_.error_code() == kAttributeNotFound) break;
-      if (status != AttStatus::Ok) return status;
+      if (status != AttStatus::Ok) [[unlikely]] return status;
       ByteReader in(att_.response());
       in.skip(1);
       const uint8_t item = in.u8();
-      if (!in.ok() || (item != 7 && item != 21)) return AttStatus::Malformed;
+      if (!in.ok() || (item != 7 && item != 21)) [[unlikely]] return AttStatus::Malformed;
       uint32_t last_declaration = 0;
       while (in.remaining() >= item) {
         const uint16_t declaration = in.le16();
         const uint8_t properties = in.u8();
         const uint16_t value_handle = in.le16();
         const ConstByteView uuid = in.take(item - 5);
-        if (declaration < from || value_handle <= declaration) return AttStatus::Malformed;
+        if (declaration < from || value_handle <= declaration) [[unlikely]] return AttStatus::Malformed;
         if (out->characteristic_count < GattDatabase::kMaxCharacteristics) {
           GattCharacteristic& c = out->characteristics[out->characteristic_count++];
           c.declaration = declaration;
@@ -136,7 +136,7 @@ AttStatus GattClient::discover(uint16_t link, GattDatabase* out) {
         }
         last_declaration = declaration;
       }
-      if (last_declaration == 0) return AttStatus::Malformed;
+      if (last_declaration == 0) [[unlikely]] return AttStatus::Malformed;
       from = last_declaration + 1;
     }
   }
@@ -159,17 +159,17 @@ AttStatus GattClient::discover(uint16_t link, GattDatabase* out) {
       w.le16(c.end_handle);
       const AttStatus status = att_.request(link, w.written(), kFindInformationResponse);
       if (status == AttStatus::Error && att_.error_code() == kAttributeNotFound) break;
-      if (status != AttStatus::Ok) return status;
+      if (status != AttStatus::Ok) [[unlikely]] return status;
       ByteReader in(att_.response());
       in.skip(1);
       const uint8_t format = in.u8();
-      if (!in.ok() || (format != 1 && format != 2)) return AttStatus::Malformed;
+      if (!in.ok() || (format != 1 && format != 2)) [[unlikely]] return AttStatus::Malformed;
       const uint32_t uuid_size = format == 1 ? 2 : 16;
       uint32_t last = 0;
       while (in.remaining() >= 2 + uuid_size) {
         const uint16_t handle = in.le16();
         const ConstByteView uuid = in.take(uuid_size);
-        if (handle < from) return AttStatus::Malformed;
+        if (handle < from) [[unlikely]] return AttStatus::Malformed;
         if (out->descriptor_count < GattDatabase::kMaxDescriptors) {
           GattDescriptor& d = out->descriptors[out->descriptor_count++];
           d.handle = handle;
@@ -181,7 +181,7 @@ AttStatus GattClient::discover(uint16_t link, GattDatabase* out) {
         }
         last = handle;
       }
-      if (last == 0) return AttStatus::Malformed;
+      if (last == 0) [[unlikely]] return AttStatus::Malformed;
       from = last + 1;
     }
   }
@@ -189,21 +189,21 @@ AttStatus GattClient::discover(uint16_t link, GattDatabase* out) {
 }
 
 AttStatus GattClient::read(uint16_t link, const GattDatabase& db, int characteristic, ByteView out, uint32_t* length) {
-  if (characteristic < 0 || static_cast<uint32_t>(characteristic) >= db.characteristic_count) return AttStatus::Malformed;
+  if (characteristic < 0 || static_cast<uint32_t>(characteristic) >= db.characteristic_count) [[unlikely]] return AttStatus::Malformed;
   return att_.read(link, db.characteristics[characteristic].value_handle, out, length);
 }
 
 AttStatus GattClient::write(uint16_t link, const GattDatabase& db, int characteristic, ConstByteView value, bool with_response) {
-  if (characteristic < 0 || static_cast<uint32_t>(characteristic) >= db.characteristic_count) return AttStatus::Malformed;
+  if (characteristic < 0 || static_cast<uint32_t>(characteristic) >= db.characteristic_count) [[unlikely]] return AttStatus::Malformed;
   const uint16_t handle = db.characteristics[characteristic].value_handle;
   return with_response ? att_.write(link, handle, value) : att_.write_without_response(link, handle, value);
 }
 
 AttStatus GattClient::subscribe(uint16_t link, const GattDatabase& db, int characteristic, bool notifications, bool indications) {
-  if (characteristic < 0 || static_cast<uint32_t>(characteristic) >= db.characteristic_count) return AttStatus::Malformed;
+  if (characteristic < 0 || static_cast<uint32_t>(characteristic) >= db.characteristic_count) [[unlikely]] return AttStatus::Malformed;
   const GattCharacteristic& c = db.characteristics[characteristic];
-  if (c.cccd == 0) return AttStatus::Malformed;
-  if ((notifications && !(c.properties & gatt::kPropNotify)) || (indications && !(c.properties & gatt::kPropIndicate))) return AttStatus::Malformed;
+  if (c.cccd == 0) [[unlikely]] return AttStatus::Malformed;
+  if ((notifications && !(c.properties & gatt::kPropNotify)) || (indications && !(c.properties & gatt::kPropIndicate))) [[unlikely]] return AttStatus::Malformed;
   const uint8_t value[2] = {static_cast<uint8_t>((notifications ? 1 : 0) | (indications ? 2 : 0)), 0};
   return att_.write(link, c.cccd, ConstByteView(value, 2));
 }

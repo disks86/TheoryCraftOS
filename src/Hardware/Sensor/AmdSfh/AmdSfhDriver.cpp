@@ -195,9 +195,9 @@ AmdSfhDriver::Outcome AmdSfhDriver::start_v10(uint32_t active_status) {
   for (const L::SensorEntry& entry : L::kSensors) {
     if (!(mask & entry.v10_mask)) continue;             // (bits of sensors this driver does not know are ignored)
     UniquePointer<AmdSfhSensor> sensor = UniquePointer<AmdSfhSensor>::make(allocator_, *this, entry);
-    if (!sensor) return Outcome::OutOfMemory;
+    if (!sensor) [[unlikely]] return Outcome::OutOfMemory;
     sensor->dma_ = allocate_dma_view<uint32_t>(allocator_, L::kV10BufferWords, 64);
-    if (sensor->dma_.empty()) return Outcome::OutOfMemory;
+    if (sensor->dma_.empty()) [[unlikely]] return Outcome::OutOfMemory;
     for (uint32_t i = 0; i < L::kV10BufferWords; ++i) __atomic_store_n(&sensor->dma_[i], 0u, __ATOMIC_RELEASE);
     sensors_[count_++] = util::move(sensor);
     if (!enable(*sensors_[count_ - 1])) return Outcome::NoResponse;
@@ -208,9 +208,9 @@ AmdSfhDriver::Outcome AmdSfhDriver::start_v10(uint32_t active_status) {
 AmdSfhDriver::Outcome AmdSfhDriver::start_v11(IRegisterMapper& mapper) {
   const uint32_t base = registers_->read32(L::kSharedMemoryRegister);
   if (base == kAllOnes) return Outcome::NoResponse;
-  if (base == 0) return Outcome::SharedMemoryUnmapped;
+  if (base == 0) [[unlikely]] return Outcome::SharedMemoryUnmapped;
   const uint64_t physical = uint64_t{base} << L::kSharedMemoryShift;
-  if (!mapper.map_registers(physical, L::kSharedMemoryBytes, &shared_) || shared_.length() < L::kSharedMemoryBytes) {
+  if (!mapper.map_registers(physical, L::kSharedMemoryBytes, &shared_) || shared_.length() < L::kSharedMemoryBytes) [[unlikely]] {
     shared_ = MmioRegion();
     return Outcome::SharedMemoryUnmapped;
   }
@@ -225,7 +225,7 @@ AmdSfhDriver::Outcome AmdSfhDriver::start_v11(IRegisterMapper& mapper) {
   for (const L::SensorEntry& entry : L::kSensors) {
     if (!(list & entry.v11_mask)) continue;
     UniquePointer<AmdSfhSensor> sensor = UniquePointer<AmdSfhSensor>::make(allocator_, *this, entry);
-    if (!sensor) return Outcome::OutOfMemory;
+    if (!sensor) [[unlikely]] return Outcome::OutOfMemory;
     sensors_[count_++] = util::move(sensor);
     if (!enable(*sensors_[count_ - 1])) return Outcome::NoResponse;
   }

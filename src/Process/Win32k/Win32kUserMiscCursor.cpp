@@ -73,9 +73,9 @@ bool read_resource_name(Call& c, uint64_t address, WideString* text, bool* is_id
   if (address == 0) return true;
   uint16_t length = 0;
   uint64_t buffer = 0;
-  if (!c.read_u16(address, &length) || !c.read_u64(address + 8, &buffer)) return false;
+  if (!c.read_u16(address, &length) || !c.read_u64(address + 8, &buffer)) [[unlikely]] return false;
   if (length == 0) { *is_id = buffer != 0; *id = buffer; return true; }
-  if (length / 2 > kMaxNameChars) return false;
+  if (length / 2 > kMaxNameChars) [[unlikely]] return false;
   return c.read_wide(buffer, length / 2, text);
 }
 
@@ -109,31 +109,31 @@ void frame_size(const CursorIcon& icon, uint32_t step, uint32_t* w, uint32_t* h)
 uint64_t svc_set_cursor_icon_data(Call& c) {
   CursorState* s = st();
   CursorIcon* icon = s ? find_icon(*s, c.arg(0)) : nullptr;
-  if (!icon) return c.fail(kErrorInvalidCursorHandle);
+  if (!icon) [[unlikely]] return c.fail(kErrorInvalidCursorHandle);
   WideString module(*c.allocator()), name(*c.allocator());
   bool is_id = false, module_is_id = false;
   uint64_t id = 0, module_id = 0;
-  if (c.arg(1) != 0 && !read_resource_name(c, c.arg(1), &module, &module_is_id, &module_id)) return c.fail(kErrorNoAccess);
-  if (c.arg(2) != 0 && !read_resource_name(c, c.arg(2), &name, &is_id, &id)) return c.fail(kErrorNoAccess);
+  if (c.arg(1) != 0 && !read_resource_name(c, c.arg(1), &module, &module_is_id, &module_id)) [[unlikely]] return c.fail(kErrorNoAccess);
+  if (c.arg(2) != 0 && !read_resource_name(c, c.arg(2), &name, &is_id, &id)) [[unlikely]] return c.fail(kErrorNoAccess);
   uint8_t raw[48];
-  if (!c.read(c.arg(3), ByteView(raw, 48))) return c.fail(kErrorNoAccess);
+  if (!c.read(c.arg(3), ByteView(raw, 48))) [[unlikely]] return c.fail(kErrorNoAccess);
   const uint32_t flags = le32(raw, 0), steps = le32(raw, 4), frames = le32(raw, 8), delay = le32(raw, 12);
   const uint64_t frames_at = le64(raw, 16), seq_at = le64(raw, 24), rates_at = le64(raw, 32), rsrc = le64(raw, 40);
-  if (frames == 0 || frames > kMaxFrames || steps > kMaxSteps || (steps == 0 && frames != 1)) return c.fail(kErrorInvalidParameter);
+  if (frames == 0 || frames > kMaxFrames || steps > kMaxSteps || (steps == 0 && frames != 1)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   const uint32_t step_count = steps == 0 ? 1 : steps;
   List<Frame> new_frames(*c.allocator());
   for (uint32_t i = 0; i < frames; ++i) {
     uint8_t f[40];
-    if (!c.read(frames_at + uint64_t{i} * 40, ByteView(f, 40))) return c.fail(kErrorNoAccess);
+    if (!c.read(frames_at + uint64_t{i} * 40, ByteView(f, 40))) [[unlikely]] return c.fail(kErrorNoAccess);
     Frame frame;
     frame.width = le32(f, 0);
     frame.height = le32(f, 4);
     const uint64_t color = le64(f, 8), alpha = le64(f, 16), mask = le64(f, 24);
-    if (frame.width == 0 || frame.height == 0 || frame.width > 4096 || frame.height > 4096 || (color >> 32) || (alpha >> 32) || (mask >> 32)) return c.fail(kErrorInvalidParameter);
+    if (frame.width == 0 || frame.height == 0 || frame.width > 4096 || frame.height > 4096 || (color >> 32) || (alpha >> 32) || (mask >> 32)) [[unlikely]] return c.fail(kErrorInvalidParameter);
     frame.color = uint32_t(color);
     frame.alpha = uint32_t(alpha);
     frame.mask = uint32_t(mask);
-    if ((frame.mask == 0 && frame.color == 0) || (frame.color && !bitmap_ok(frame.color)) || (frame.alpha && !bitmap_ok(frame.alpha)) || (frame.mask && !bitmap_ok(frame.mask)))
+    if ((frame.mask == 0 && frame.color == 0) || (frame.color && !bitmap_ok(frame.color)) || (frame.alpha && !bitmap_ok(frame.alpha)) || (frame.mask && !bitmap_ok(frame.mask))) [[unlikely]]
       return c.fail(kErrorInvalidParameter);
     frame.hot_x = int32_t(le32(f, 32));
     frame.hot_y = int32_t(le32(f, 36));
@@ -143,15 +143,15 @@ uint64_t svc_set_cursor_icon_data(Call& c) {
   if (steps != 0 && seq_at != 0) {
     for (uint32_t i = 0; i < step_count; ++i) {
       uint32_t v = 0;
-      if (!c.read_u32(seq_at + uint64_t{i} * 4, &v)) return c.fail(kErrorNoAccess);
-      if (v >= frames) return c.fail(kErrorInvalidParameter);
+      if (!c.read_u32(seq_at + uint64_t{i} * 4, &v)) [[unlikely]] return c.fail(kErrorNoAccess);
+      if (v >= frames) [[unlikely]] return c.fail(kErrorInvalidParameter);
       seq.push_back(v);
     }
   }
   if (steps != 0 && rates_at != 0) {
     for (uint32_t i = 0; i < step_count; ++i) {
       uint32_t v = 0;
-      if (!c.read_u32(rates_at + uint64_t{i} * 4, &v)) return c.fail(kErrorNoAccess);
+      if (!c.read_u32(rates_at + uint64_t{i} * 4, &v)) [[unlikely]] return c.fail(kErrorNoAccess);
       rates.push_back(v);
     }
   }
@@ -180,8 +180,8 @@ uint64_t svc_find_existing(Call& c) {
   WideString module(*c.allocator()), name(*c.allocator());
   bool is_id = false, module_is_id = false;
   uint64_t id = 0, module_id = 0;
-  if (c.arg(0) != 0 && !read_resource_name(c, c.arg(0), &module, &module_is_id, &module_id)) return c.fail(kErrorNoAccess);
-  if (c.arg(1) != 0 && !read_resource_name(c, c.arg(1), &name, &is_id, &id)) return c.fail(kErrorNoAccess);
+  if (c.arg(0) != 0 && !read_resource_name(c, c.arg(0), &module, &module_is_id, &module_id)) [[unlikely]] return c.fail(kErrorNoAccess);
+  if (c.arg(1) != 0 && !read_resource_name(c, c.arg(1), &name, &is_id, &id)) [[unlikely]] return c.fail(kErrorNoAccess);
   // user32's LoadCursor / LoadIcon of a system image (no module, an integer name): rsrc 1 asks for the system cursor, 2 for the system icon of that number
   if (module.empty() && is_id && (c.arg(2) == 1 || c.arg(2) == 2) && id >= 32512 && id <= 32651) return c.arg(2) == 1 ? system_cursor(c.pid(), uint32_t(id)) : system_icon(c.pid(), uint32_t(id));
   List<uint32_t> all(*c.allocator());
@@ -199,8 +199,8 @@ uint64_t svc_find_existing(Call& c) {
 uint64_t svc_destroy_cursor(Call& c) {
   CursorState* s = st();
   CursorIcon* icon = s ? find_icon(*s, c.arg(0)) : nullptr;
-  if (!icon) return c.fail(kErrorInvalidCursorHandle);
-  if (icon->system) return c.fail(kErrorAccessDenied);      // a system cursor is never destroyed
+  if (!icon) [[unlikely]] return c.fail(kErrorInvalidCursorHandle);
+  if (icon->system) [[unlikely]] return c.fail(kErrorAccessDenied);      // a system cursor is never destroyed
   if ((icon->flags & kLrShared) && c.arg32(1) == 0) return 1;      // a shared resource stays (only a forced destroy removes it)
   const uint32_t handle = c.arg32(0);
   if (ThreadRecord* t = find_thread_record(c.tid())) if (t->cursor == handle) t->cursor = 0;
@@ -211,7 +211,7 @@ uint64_t svc_destroy_cursor(Call& c) {
 uint64_t svc_get_icon_info(Call& c) {
   CursorState* s = st();
   CursorIcon* icon = s ? find_icon(*s, c.arg(0)) : nullptr;
-  if (!icon || icon->frames.count() == 0) return c.fail(kErrorInvalidCursorHandle);
+  if (!icon || icon->frames.count() == 0) [[unlikely]] return c.fail(kErrorInvalidCursorHandle);
   const uint32_t index = icon->sequence.count() > 0 ? icon->sequence[0] : 0;
   const Frame frame = icon->frames[index < icon->frames.count() ? index : 0];
   const uint32_t mask_copy = copy_bitmap(c, frame.mask), color_copy = copy_bitmap(c, frame.color);
@@ -224,7 +224,7 @@ uint64_t svc_get_icon_info(Call& c) {
     info[16 + i] = uint8_t(mask_copy >> (8 * i));
     info[24 + i] = uint8_t(color_copy >> (8 * i));
   }
-  if (!c.write(c.arg(1), ConstByteView(info, 32))) return c.fail(kErrorNoAccess);
+  if (!c.write(c.arg(1), ConstByteView(info, 32))) [[unlikely]] return c.fail(kErrorNoAccess);
   auto put_name = [&](uint64_t us, const WideString& text, bool is_id, uint64_t id) -> bool {
     if (us == 0) return true;
     uint16_t capacity = 0;
@@ -234,12 +234,12 @@ uint64_t svc_get_icon_info(Call& c) {
     const int32_t n = c.write_wide(buffer, text.view(), capacity / 2, false);
     return n >= 0 && c.write_u16(us, uint16_t(n * 2));
   };
-  if (!put_name(c.arg(2), icon->module, false, 0) || !put_name(c.arg(3), icon->resource_name, icon->resource_is_id, icon->resource_id)) return c.fail(kErrorNoAccess);
+  if (!put_name(c.arg(2), icon->module, false, 0) || !put_name(c.arg(3), icon->resource_name, icon->resource_is_id, icon->resource_id)) [[unlikely]] return c.fail(kErrorNoAccess);
   if (c.arg(4) != 0) {
     int32_t w = 0, h = 0;
     uint32_t bpp = 1;
     if (frame.color) gdi::bitmap_info(frame.color, &w, &h, &bpp);
-    if (!c.write_u32(c.arg(4), bpp)) return c.fail(kErrorNoAccess);
+    if (!c.write_u32(c.arg(4), bpp)) [[unlikely]] return c.fail(kErrorNoAccess);
   }
   return 1;
 }
@@ -247,22 +247,22 @@ uint64_t svc_get_icon_info(Call& c) {
 uint64_t svc_get_icon_size(Call& c) {
   CursorState* s = st();
   CursorIcon* icon = s ? find_icon(*s, c.arg(0)) : nullptr;
-  if (!icon) return c.fail(kErrorInvalidCursorHandle);
+  if (!icon) [[unlikely]] return c.fail(kErrorInvalidCursorHandle);
   uint32_t w = 0, h = 0;
   frame_size(*icon, c.arg32(1), &w, &h);
-  if (!c.write_u32(c.arg(2), w) || !c.write_u32(c.arg(3), h)) return c.fail(kErrorNoAccess);
+  if (!c.write_u32(c.arg(2), w) || !c.write_u32(c.arg(3), h)) [[unlikely]] return c.fail(kErrorNoAccess);
   return 1;
 }
 
 uint64_t svc_get_cursor_frame_info(Call& c) {
   CursorState* s = st();
   CursorIcon* icon = s ? find_icon(*s, c.arg(0)) : nullptr;
-  if (!icon) return c.fail(kErrorInvalidCursorHandle);
+  if (!icon) [[unlikely]] return c.fail(kErrorInvalidCursorHandle);
   const uint32_t step = c.arg32(1);
   const uint32_t steps = icon->num_steps == 0 ? 1 : icon->num_steps;
-  if (step >= steps) return c.fail(kErrorInvalidParameter);
+  if (step >= steps) [[unlikely]] return c.fail(kErrorInvalidParameter);
   const uint32_t rate = icon->rates.count() > step ? icon->rates[step] : icon->delay;
-  if ((c.arg(2) != 0 && !c.write_u32(c.arg(2), rate)) || (c.arg(3) != 0 && !c.write_u32(c.arg(3), steps))) return c.fail(kErrorNoAccess);
+  if ((c.arg(2) != 0 && !c.write_u32(c.arg(2), rate)) || (c.arg(3) != 0 && !c.write_u32(c.arg(3), steps))) [[unlikely]] return c.fail(kErrorNoAccess);
   return c.arg(0);
 }
 
@@ -270,7 +270,7 @@ uint64_t svc_set_cursor(Call& c) {
   CursorState* s = st();
   if (!s) return 0;
   const uint64_t handle = c.arg(0);
-  if (handle != 0 && !find_icon(*s, handle)) return c.fail(kErrorInvalidCursorHandle);
+  if (handle != 0 && !find_icon(*s, handle)) [[unlikely]] return c.fail(kErrorInvalidCursorHandle);
   ThreadRecord* t = thread_record(c.tid(), c.pid());
   if (!t) return 0;
   const uint32_t previous = t->cursor;
@@ -296,9 +296,9 @@ Rect screen_rect() { return Rect{0, 0, int32_t(gdi::screen_width()), int32_t(gdi
 uint64_t svc_set_system_cursor(Call& c) {
   CursorState* s = st();
   CursorIcon* source = s ? find_icon(*s, c.arg(0)) : nullptr;
-  if (!source) return c.fail(kErrorInvalidCursorHandle);
+  if (!source) [[unlikely]] return c.fail(kErrorInvalidCursorHandle);
   const uint32_t id = c.arg32(1);
-  if (id < 32512 || id > 32651) return c.fail(kErrorInvalidParameter);
+  if (id < 32512 || id > 32651) [[unlikely]] return c.fail(kErrorInvalidParameter);
   const uint32_t target_handle = system_cursor(c.pid(), id);
   CursorIcon* target = s->icons.find(target_handle);
   if (!target) return 0;
@@ -322,8 +322,8 @@ uint64_t svc_get_cursor_info(Call& c) {
     SystemLock lock;
     CursorState* s = st();
     if (!s) return 0;
-    if (!c.read_u32(c.arg(0), &size)) return c.fail(kErrorNoAccess);
-    if (size != 24) return c.fail(kErrorInvalidParameter);
+    if (!c.read_u32(c.arg(0), &size)) [[unlikely]] return c.fail(kErrorNoAccess);
+    if (size != 24) [[unlikely]] return c.fail(kErrorInvalidParameter);
     flags = s->show_count >= 0 ? 1 : 0;
     ThreadRecord* t = find_thread_record(c.tid());
     cursor = t ? t->cursor : 0;
@@ -344,7 +344,7 @@ uint64_t svc_get_cursor_info(Call& c) {
     out[20 + i] = uint8_t(uint32_t(y) >> (8 * i));
   }
   SystemLock lock;
-  if (!c.write(c.arg(0), ConstByteView(out, 24))) return c.fail(kErrorNoAccess);
+  if (!c.write(c.arg(0), ConstByteView(out, 24))) [[unlikely]] return c.fail(kErrorNoAccess);
   return 1;
 }
 
@@ -353,7 +353,7 @@ uint64_t svc_get_cursor_pos(Call& c) {
   user::cursor_position(&x, &y);
   const int32_t pt[2] = {x, y};
   SystemLock lock;
-  if (!c.write_array(c.arg(0), pt, 2)) return c.fail(kErrorNoAccess);
+  if (!c.write_array(c.arg(0), pt, 2)) [[unlikely]] return c.fail(kErrorNoAccess);
   return 1;
 }
 
@@ -384,11 +384,11 @@ uint64_t svc_clip_cursor(Call& c) {
   if (c.arg(0) != 0) {
     SystemLock lock;
     Rect r;
-    if (!c.read_struct(c.arg(0), &r)) return c.fail(kErrorNoAccess);
+    if (!c.read_struct(c.arg(0), &r)) [[unlikely]] return c.fail(kErrorNoAccess);
     const Rect screen = screen_rect();
     clip = Rect{r.left < screen.left ? screen.left : r.left, r.top < screen.top ? screen.top : r.top, r.right > screen.right ? screen.right : r.right,
                 r.bottom > screen.bottom ? screen.bottom : r.bottom};
-    if (clip.left >= clip.right || clip.top >= clip.bottom) return c.fail(kErrorInvalidParameter);
+    if (clip.left >= clip.right || clip.top >= clip.bottom) [[unlikely]] return c.fail(kErrorInvalidParameter);
     set = true;
   }
   {
@@ -411,7 +411,7 @@ uint64_t svc_clip_cursor(Call& c) {
 uint64_t svc_get_clip_cursor(Call& c) {
   SystemLock lock;
   const Rect r = clip_now();
-  if (!c.write_struct(c.arg(0), r)) return c.fail(kErrorNoAccess);
+  if (!c.write_struct(c.arg(0), r)) [[unlikely]] return c.fail(kErrorNoAccess);
   return 1;
 }
 
@@ -509,7 +509,7 @@ bool cursor_picture(uint32_t cursor, uint32_t* system_id, List<uint32_t>* argb, 
       const bool transparent = has_mask && i < mask.count() && (mask[i] & 0xFFFFFF) != 0;
       px = transparent ? 0 : (color[i] | 0xFF000000u);
     }
-    if (!argb->push_back(px)) return false;
+    if (!argb->push_back(px)) [[unlikely]] return false;
   }
   *width = f.width;
   *height = f.height;

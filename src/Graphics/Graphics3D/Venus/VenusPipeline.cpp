@@ -56,14 +56,14 @@ bool VenusShaderModule::create() {
   if (!desc_.tgsi) return false;
   constant_rows_ = declared_constant_rows(desc_.tgsi);
   const StringView text(desc_.tgsi);
-  if (!text_.append(ConstByteView(reinterpret_cast<const uint8_t*>(text.data()), text.size()))) return false;   // (a string's bytes)
+  if (!text_.append(ConstByteView(reinterpret_cast<const uint8_t*>(text.data()), text.size()))) [[unlikely]] return false;   // (a string's bytes)
   desc_.tgsi = nullptr;   // (the caller's text may go; ours is text_)
   // A text with marks is read per variant (the marks become numbers and formats then); any other is read now, so that a module the device cannot run is refused
   // here, as the host refuses it on virgl.
   image_atomics_ = image_atomics_of(this->text());
   if (tgsi::has_marks(this->text())) return true;
   tgsi::ParseError error;
-  if (!tgsi::parse(this->text(), &program_, &error)) {
+  if (!tgsi::parse(this->text(), &program_, &error)) [[unlikely]] {
     VenusDevice::trace("TGSI refused", error.line, error.message.view());
     return false;
   }
@@ -74,9 +74,9 @@ IShaderModule* VenusDevice::create_shader_module(const ShaderModuleDesc& desc) {
   // (rasterizer ordered views: a pixel shader's, where the host has the pixel interlock)
   if (desc.rasterizer_ordered && (desc.stage != ShaderStage::Fragment || !(info().features3 & kFeature3RasterizerOrderedViews))) return nullptr;
   void* memory = allocator_.allocate_aligned(sizeof(VenusShaderModule), alignof(VenusShaderModule));
-  if (!memory) return nullptr;
+  if (!memory) [[unlikely]] return nullptr;
   VenusShaderModule* m = new (memory) VenusShaderModule(allocator_, desc);
-  if (!m->create()) {
+  if (!m->create()) [[unlikely]] {
     m->~VenusShaderModule();
     allocator_.deallocate(memory);
     return nullptr;
@@ -103,12 +103,12 @@ IPipeline* VenusDevice::create_graphics_pipeline(const GraphicsPipelineDesc& des
   if (!desc.hull_shader != !desc.domain_shader) return nullptr;
   if (desc.hull_shader && (desc.hull_shader->stage() != ShaderStage::Hull || desc.domain_shader->stage() != ShaderStage::Domain)) return nullptr;
   for (uint32_t i = 0; i < desc.attribute_count; ++i) {
-    if (desc.attributes[i].location >= kMaxVertexAttributes || desc.attributes[i].slot >= kMaxVertexBuffers) return nullptr;
+    if (desc.attributes[i].location >= kMaxVertexAttributes || desc.attributes[i].slot >= kMaxVertexBuffers) [[unlikely]] return nullptr;
     for (uint32_t j = 0; j < i; ++j)
       if (desc.attributes[j].location == desc.attributes[i].location) return nullptr;
   }
   void* memory = allocator_.allocate_aligned(sizeof(VenusPipeline), alignof(VenusPipeline));
-  if (!memory) return nullptr;
+  if (!memory) [[unlikely]] return nullptr;
   VenusPipeline* p = new (memory) VenusPipeline(*this, desc);
   // The variant of the usual shape is made now (B8G8R8A8 target, nothing integer bound): a pipeline whose shaders the device cannot run is refused here.
   VenusVariantKey key;
@@ -128,7 +128,7 @@ IPipeline* VenusDevice::create_graphics_pipeline(const GraphicsPipelineDesc& des
 IPipeline* VenusDevice::create_compute_pipeline(const IShaderModule* shader) {
   if (!shader || shader->stage() != ShaderStage::Compute) return nullptr;
   void* memory = allocator_.allocate_aligned(sizeof(VenusPipeline), alignof(VenusPipeline));
-  if (!memory) return nullptr;
+  if (!memory) [[unlikely]] return nullptr;
   VenusPipeline* p = new (memory) VenusPipeline(*this, static_cast<const VenusShaderModule*>(shader));
   if (!p->variant(VenusVariantKey())) {
     p->~VenusPipeline();
@@ -162,7 +162,7 @@ VenusPipeline::Variant* VenusPipeline::variant(const VenusVariantKey& key) {
   Variant* v = variants_.emplace();
   if (!v) return nullptr;
   v->key = key;
-  if (!make(*v)) {
+  if (!make(*v)) [[unlikely]] {
     // (kept without a pipeline: the same shape is not tried again)
     return nullptr;
   }
@@ -438,7 +438,7 @@ bool VenusPipeline::make(Variant& v) {
     uint32_t fill[kMaxStreamOutputBuffers] = {};
     for (uint32_t e = 0; e < desc_.stream_output_count && e < kMaxStreamOutputEntries; ++e) {
       const StreamOutputEntry& entry = desc_.stream_output[e];
-      if (entry.buffer >= kMaxStreamOutputBuffers) return false;
+      if (entry.buffer >= kMaxStreamOutputBuffers) [[unlikely]] return false;
       so[so_count].reg = stream_register(entry, info.limits.varyings);
       so[so_count].first = entry.start_component, so[so_count].count = entry.component_count;
       so[so_count].buffer = entry.buffer, so[so_count].stream = entry.stream;
@@ -652,7 +652,7 @@ bool VenusPipeline::make_graphics(Variant& v, const VkPipelineShaderStageCreateI
       if (binding_slot_[b] == a.slot && per_instance == a.per_instance && brate == rate) found = static_cast<int32_t>(b);
     }
     if (found < 0) {
-      if (binding_count >= kMaxVertexBuffers) return false;
+      if (binding_count >= kMaxVertexBuffers) [[unlikely]] return false;
       found = static_cast<int32_t>(binding_count);
       bindings[binding_count] = {binding_count, stride, a.per_instance ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
       binding_slot_[binding_count] = a.slot;

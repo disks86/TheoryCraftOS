@@ -729,12 +729,12 @@ T* Desktop::open_instance(T& first, List<UniquePointer<T>>& extras, void (Deskto
 
 TabFrame* Desktop::new_host() {
   UniquePointer<TabFrame> fresh = UniquePointer<TabFrame>::make(allocator_, allocator_);
-  if (!fresh) return nullptr;
+  if (!fresh) [[unlikely]] return nullptr;
   TabFrame* host = fresh.get();
   host->on_new_tab({&Desktop::on_new_tab, this});
   host->on_tab_torn_off({&Desktop::on_tab_torn_off, this});
   host->on_closed({&Desktop::on_extra_closed, this});
-  if (!hosts_.push_back(util::move(fresh))) return nullptr;
+  if (!hosts_.push_back(util::move(fresh))) [[unlikely]] return nullptr;
   return host;
 }
 

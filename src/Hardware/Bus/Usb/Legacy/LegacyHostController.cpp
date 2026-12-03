@@ -76,19 +76,19 @@ bool LegacyHostController::enumerate_device(uint32_t port, bool low_speed) {
   };
   uint8_t buffer[18];
   // The first 8 bytes of the device descriptor tell the real packet size of the default pipe.
-  if (!control_transfer(port, 0x80, 6, 0x0100, 0, ByteView(buffer).first(8), true)) return fail();
+  if (!control_transfer(port, 0x80, 6, 0x0100, 0, ByteView(buffer).first(8), true)) [[unlikely]] return fail();
   uint16_t max_packet = buffer[7];
   if (max_packet != 8 && max_packet != 16 && max_packet != 32 && max_packet != 64) max_packet = 8;
   update_control_pipe(port, 0, max_packet);
   d->max_packet0 = max_packet;
 
   const uint8_t address = static_cast<uint8_t>(port + 1);
-  if (!control_transfer(port, 0x00, 5, address, 0, ByteView(), false)) return fail();
+  if (!control_transfer(port, 0x00, 5, address, 0, ByteView(), false)) [[unlikely]] return fail();
   delay_us(10000);  // the device needs a moment to adopt its address
   update_control_pipe(port, address, max_packet);
   d->address = address;
 
-  if (!control_transfer(port, 0x80, 6, 0x0100, 0, ByteView(buffer).first(sizeof(UsbDeviceDescriptor)), true)) return fail();
+  if (!control_transfer(port, 0x80, 6, 0x0100, 0, ByteView(buffer).first(sizeof(UsbDeviceDescriptor)), true)) [[unlikely]] return fail();
   bytes_of(d->descriptor).copy_from(ConstByteView(buffer).first(sizeof(UsbDeviceDescriptor)));
   d->present = true;
 

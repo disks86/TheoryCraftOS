@@ -65,7 +65,7 @@ bool read(II2cBus& bus, ByteBuffer* out) {
     have_base = read_block(bus, 0, ByteView(base, kBlockBytes)) && block_ok(ConstByteView(base, kBlockBytes), true);
   if (!have_base) return false;
   out->clear();
-  if (!out->append(ConstByteView(base, kBlockBytes))) return false;
+  if (!out->append(ConstByteView(base, kBlockBytes))) [[unlikely]] return false;
   const uint32_t extensions = base[kExtensionCountAt] < kMaxExtensions ? base[kExtensionCountAt] : kMaxExtensions;
   uint32_t kept = 0;
   for (uint32_t block = 1; block <= extensions; ++block) {
@@ -74,7 +74,7 @@ bool read(II2cBus& bus, ByteBuffer* out) {
     for (uint32_t attempt = 0; attempt < kTries && !good; ++attempt)
       good = read_block(bus, block, ByteView(data, kBlockBytes)) && block_ok(ConstByteView(data, kBlockBytes), false);
     if (good) {
-      if (!out->append(ConstByteView(data, kBlockBytes))) return false;
+      if (!out->append(ConstByteView(data, kBlockBytes))) [[unlikely]] return false;
       ++kept;
     }
   }

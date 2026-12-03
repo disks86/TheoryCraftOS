@@ -265,7 +265,7 @@ class Vlc {
   bool build(allocators::IAllocator& a, const C* codes, const uint8_t* bits, int count, int lut_bits) {
     lut_bits_ = lut_bits;
     count_ = count;
-    if (!lut_.alloc(a, uint64_t{1} << lut_bits) || !codes_.alloc(a, static_cast<uint64_t>(count)) || !bits_.alloc(a, static_cast<uint64_t>(count))) return false;
+    if (!lut_.alloc(a, uint64_t{1} << lut_bits) || !codes_.alloc(a, static_cast<uint64_t>(count)) || !bits_.alloc(a, static_cast<uint64_t>(count))) [[unlikely]] return false;
     for (int sym = 0; sym < count; ++sym) {
       codes_[static_cast<uint64_t>(sym)] = static_cast<uint32_t>(codes[sym]);
       bits_[static_cast<uint64_t>(sym)] = bits[sym];

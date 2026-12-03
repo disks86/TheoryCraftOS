@@ -87,10 +87,10 @@ class Arena {
     size = (size + 15) & ~uint64_t{15};
     if (size == 0) size = 16;
     if (!head_ || head_->size - head_->used < size) {
-      if (total_ + size > limit_) return nullptr;
+      if (total_ + size > limit_) [[unlikely]] return nullptr;
       const uint64_t chunk = size > kChunk ? size : kChunk;
       Chunk* c = static_cast<Chunk*>(allocator_.allocate_aligned(sizeof(Chunk) + chunk, 16));
-      if (!c) return nullptr;
+      if (!c) [[unlikely]] return nullptr;
       c->next = head_;
       c->size = chunk;
       c->used = 0;
@@ -202,7 +202,7 @@ struct AmlInterpreter::Impl {
   // --- Making objects.
   Node* new_node(Arena& arena, Node* parent, const char* seg, NodeKind kind) {
     void* memory = arena.alloc(sizeof(Node));
-    if (!memory) {
+    if (!memory) [[unlikely]] {
       fail("out of memory");
       return nullptr;
     }
@@ -278,7 +278,7 @@ struct AmlInterpreter::Impl {
         return r;
       }
       case ValueKind::Package: {
-        if (level > 8) return fail("packages nested too deep");
+        if (level > 8) [[unlikely]] return fail("packages nested too deep");
         Value r;
         r.kind = ValueKind::Package;
         r.elements = new_values(arena, v.length);
@@ -911,7 +911,7 @@ struct AmlInterpreter::Impl {
       }
       return make_int(0);
     }
-    if (depth >= kMaxDepth) return fail("methods nested too deep");
+    if (depth >= kMaxDepth) [[unlikely]] return fail("methods nested too deep");
     if (!method->code) return make_int(0);
     ++depth;
     Frame callee;
@@ -931,7 +931,7 @@ struct AmlInterpreter::Impl {
     NamePath p;
     if (!read_name(f, &p)) return Value();
     Node* n = resolve(&f, f.scope, p);
-    if (!n) return fail("a name that is not defined");
+    if (!n) [[unlikely]] return fail("a name that is not defined");
     for (int i = 0; i < 8 && n->kind == NodeKind::Alias && n->target; ++i) n = n->target;
     if (n->kind == NodeKind::Method) {
       Value args[kMaxArguments];
@@ -1182,7 +1182,7 @@ Value AmlInterpreter::Impl::eval_buffer(Frame& f) {
   if (bad) return Value();
   const uint64_t size = eval_int(f);
   if (bad) return Value();
-  if (size > (1u << 20)) return fail("buffer too large");
+  if (size > (1u << 20)) [[unlikely]] return fail("buffer too large");
   Value r = make_buffer(*cur, static_cast<uint32_t>(size));
   if (bad) return Value();
   const uint64_t init = static_cast<uint64_t>(end - f.pc);
@@ -1198,14 +1198,14 @@ Value AmlInterpreter::Impl::eval_package(Frame& f, bool variable) {
   if (variable) count = eval_int(f);
   else count = byte(f);
   if (bad) return Value();
-  if (count > 4096) return fail("package too large");
+  if (count > 4096) [[unlikely]] return fail("package too large");
   Value r;
   r.kind = ValueKind::Package;
   r.elements = new_values(*cur, static_cast<uint32_t>(count));
   if (bad) return Value();
   r.length = static_cast<uint32_t>(count);
   for (uint32_t i = 0; f.pc < end && !bad; ++i) {
-    if (i >= count) return fail("a package has too many elements");
+    if (i >= count) [[unlikely]] return fail("a package has too many elements");
     if (starts_name(*f.pc)) {   // a name stands for the object, it is not read or called
       NamePath p;
       if (!read_name(f, &p)) return Value();
@@ -1254,7 +1254,7 @@ Value AmlInterpreter::Impl::binary(Frame& f, uint8_t op) {
     case 0x7E: r = ~(a | b); break;
     case 0x7F: r = a ^ b; break;
     case 0x85:
-      if (b == 0) return fail("a division by zero");
+      if (b == 0) [[unlikely]] return fail("a division by zero");
       r = a % b;
       break;
     default: return fail("unsupported operator");
@@ -1273,10 +1273,10 @@ Value AmlInterpreter::Impl::do_index(Frame& f) {
   const Value base = deref(src);
   Value r;
   if (base.kind == ValueKind::Package) {
-    if (index >= base.length) return fail("an index outside the package");
+    if (index >= base.length) [[unlikely]] return fail("an index outside the package");
     r = make_ref(&base.elements[index]);
   } else if (base.kind == ValueKind::Buffer || base.kind == ValueKind::String) {
-    if (index >= base.length) return fail("an index outside the buffer");
+    if (index >= base.length) [[unlikely]] return fail("an index outside the buffer");
     r.kind = ValueKind::BufferByte;
     r.bytes = base.bytes + index;
   } else {
@@ -1293,7 +1293,7 @@ Value AmlInterpreter::Impl::do_mid(Frame& f) {
   const uint64_t index = eval_int(f);
   const uint64_t length = eval_int(f);
   if (bad) return Value();
-  if (src.kind != ValueKind::String && src.kind != ValueKind::Buffer) return fail("Mid needs a string or buffer");
+  if (src.kind != ValueKind::String && src.kind != ValueKind::Buffer) [[unlikely]] return fail("Mid needs a string or buffer");
   uint64_t n = 0;
   if (index < src.length) n = src.length - index < length ? src.length - index : length;
   Value r = src.kind == ValueKind::String ? make_string(*cur, "", 0) : make_buffer(*cur, 0);
@@ -1354,7 +1354,7 @@ Value AmlInterpreter::Impl::ref_of(Frame& f) {
     NamePath p;
     if (!read_name(f, &p)) return Value();
     Node* n = resolve(&f, f.scope, p);
-    if (!n) return fail("RefOf a name that is not defined");
+    if (!n) [[unlikely]] return fail("RefOf a name that is not defined");
     if (n->kind == NodeKind::Name) {
       Value* slot = name_slot(n);
       return slot ? make_ref(slot) : Value();
@@ -1488,7 +1488,7 @@ Value AmlInterpreter::Impl::eval_ext(Frame& f) {
 
 Value AmlInterpreter::Impl::eval(Frame& f) {
   if (!tick()) return Value();
-  if (nesting >= kMaxNesting) return fail("expression nested too deep");
+  if (nesting >= kMaxNesting) [[unlikely]] return fail("expression nested too deep");
   ++nesting;
   const Value v = eval_one(f);
   --nesting;
@@ -1511,7 +1511,7 @@ Value AmlInterpreter::Impl::eval_one(Frame& f) {
     case 0x0D: {
       const uint8_t* start = f.pc;
       while (f.pc < f.end && *f.pc) ++f.pc;
-      if (f.pc >= f.end) return fail("an unterminated string");
+      if (f.pc >= f.end) [[unlikely]] return fail("an unterminated string");
       const uint32_t n = static_cast<uint32_t>(f.pc - start);
       ++f.pc;
       return make_string(*cur, reinterpret_cast<const char*>(start), n);
@@ -1553,7 +1553,7 @@ Value AmlInterpreter::Impl::eval_one(Frame& f) {
       const uint64_t a = eval_int(f);
       const uint64_t b = eval_int(f);
       if (bad) return Value();
-      if (b == 0) return fail("a division by zero");
+      if (b == 0) [[unlikely]] return fail("a division by zero");
       const Target remainder = parse_target(f);
       const Target quotient = parse_target(f);
       if (bad) return Value();
@@ -1752,7 +1752,7 @@ bool AmlInterpreter::Impl::load_fields(Frame& f, const uint8_t* end, Node* scope
         f.pc = buffer_end;
       } else {
         NamePath p;
-        if (!read_name(f, &p)) return false;
+        if (!read_name(f, &p)) [[unlikely]] return false;
       }
     } else if (is_lead_char(lead)) {
       char seg[4];
@@ -1810,7 +1810,7 @@ bool AmlInterpreter::Impl::load_block(Frame& f, Node* scope) {
       }
       case 0x08: {   // Name
         NamePath p;
-        if (!read_name(f, &p)) return false;
+        if (!read_name(f, &p)) [[unlikely]] return false;
         Node* n = define(f, scope, p, NodeKind::Name);
         if (!n) return false;
         const uint8_t* end = skip_data(f);
@@ -1835,7 +1835,7 @@ bool AmlInterpreter::Impl::load_block(Frame& f, Node* scope) {
       }
       case 0x06: {   // Alias (source, alias)
         NamePath source, alias;
-        if (!read_name(f, &source) || !read_name(f, &alias)) return false;
+        if (!read_name(f, &source) || !read_name(f, &alias)) [[unlikely]] return false;
         Node* n = define(f, scope, alias, NodeKind::Alias);
         if (!n) return false;
         n->target = resolve(&f, scope, source);
@@ -1843,7 +1843,7 @@ bool AmlInterpreter::Impl::load_block(Frame& f, Node* scope) {
       }
       case 0x15: {   // External
         NamePath p;
-        if (!read_name(f, &p)) return false;
+        if (!read_name(f, &p)) [[unlikely]] return false;
         byte(f);
         byte(f);
         break;
@@ -1894,7 +1894,7 @@ bool AmlInterpreter::Impl::load_block(Frame& f, Node* scope) {
         switch (ext) {
           case 0x01: case 0x02: {   // Mutex, Event
             NamePath p;
-            if (!read_name(f, &p)) return false;
+            if (!read_name(f, &p)) [[unlikely]] return false;
             if (ext == 0x01) byte(f);
             if (!define(f, scope, p, ext == 0x01 ? NodeKind::Mutex : NodeKind::Event)) return false;
             break;
@@ -1902,7 +1902,7 @@ bool AmlInterpreter::Impl::load_block(Frame& f, Node* scope) {
           case 0x13: f.scope = scope; f.method = nullptr; create_field_generic(f); break;
           case 0x80: {   // OperationRegion (name, space, offset, length)
             NamePath p;
-            if (!read_name(f, &p)) return false;
+            if (!read_name(f, &p)) [[unlikely]] return false;
             const uint8_t space = byte(f);
             f.scope = scope;
             const uint64_t offset = eval_int(f);

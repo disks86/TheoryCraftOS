@@ -51,7 +51,7 @@ const char* ce_status_name(CeStatus s) {
 
 CeStatus NvCopyEngine::check() const {
   if (needs_gsp_) return CeStatus::NeedsGsp;
-  if (class_ == 0) return CeStatus::Unsupported;
+  if (class_ == 0) [[unlikely]] return CeStatus::Unsupported;
   return CeStatus::Ok;
 }
 
@@ -65,7 +65,7 @@ static CeStatus from_fifo(FifoStatus s) {
 }
 
 CeStatus NvCopyEngine::bind() {
-  if (const CeStatus s = check(); s != CeStatus::Ok) return s;
+  if (const CeStatus s = check(); s != CeStatus::Ok) [[unlikely]] return s;
   PushBuilder push;
   push.method1(kSubchannel, ce::kSetObject, class_);
   const CeStatus s = from_fifo(channel_.submit(push.words()));
@@ -75,10 +75,10 @@ CeStatus NvCopyEngine::bind() {
 
 CeStatus NvCopyEngine::launch(uint64_t dst_va, uint64_t src_va, uint64_t bytes, bool fill, uint32_t value, uint64_t semaphore_va,
                               uint32_t payload) {
-  if (const CeStatus s = check(); s != CeStatus::Ok) return s;
-  if (!bound_) return CeStatus::BadArgument;
-  if (bytes == 0 || semaphore_va % 4 || dst_va > ~uint64_t{0} - bytes || (!fill && src_va > ~uint64_t{0} - bytes)) return CeStatus::BadArgument;
-  if (fill && (bytes % 4 || dst_va % 4)) return CeStatus::BadArgument;
+  if (const CeStatus s = check(); s != CeStatus::Ok) [[unlikely]] return s;
+  if (!bound_) [[unlikely]] return CeStatus::BadArgument;
+  if (bytes == 0 || semaphore_va % 4 || dst_va > ~uint64_t{0} - bytes || (!fill && src_va > ~uint64_t{0} - bytes)) [[unlikely]] return CeStatus::BadArgument;
+  if (fill && (bytes % 4 || dst_va % 4)) [[unlikely]] return CeStatus::BadArgument;
   uint64_t done = 0;
   while (done < bytes) {
     const uint64_t chunk = bytes - done < kMaxLine ? bytes - done : kMaxLine;
@@ -105,8 +105,8 @@ CeStatus NvCopyEngine::launch(uint64_t dst_va, uint64_t src_va, uint64_t bytes, 
       flags |= ce::kFlushEnable | ce::kSemaphoreReleaseOneWord;
     }
     push.method1(kSubchannel, ce::kLaunchDma, flags);
-    if (push.overflow()) return CeStatus::BadArgument;
-    if (const CeStatus s = from_fifo(channel_.submit(push.words())); s != CeStatus::Ok) return s;
+    if (push.overflow()) [[unlikely]] return CeStatus::BadArgument;
+    if (const CeStatus s = from_fifo(channel_.submit(push.words())); s != CeStatus::Ok) [[unlikely]] return s;
     done += chunk;
   }
   return CeStatus::Ok;
@@ -123,7 +123,7 @@ CeStatus NvCopyEngine::fill(uint64_t dst_va, uint64_t bytes, uint32_t value, uin
 CeStatus NvCopyEngine::wait(const GpuMemory& semaphore, uint64_t offset, uint32_t payload) {
   for (uint32_t i = 0; i <= timeouts_.fence_us; ++i) {
     uint32_t v = 0;
-    if (!memory_.read32(semaphore, offset, &v)) return CeStatus::BadArgument;
+    if (!memory_.read32(semaphore, offset, &v)) [[unlikely]] return CeStatus::BadArgument;
     if (v == payload) return CeStatus::Ok;
     channel_.pause_us(1);
   }

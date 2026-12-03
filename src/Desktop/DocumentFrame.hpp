@@ -164,7 +164,7 @@ class DocumentFrame : public gui::Frame {
     if (!path_.empty()) return out->assign(path_.view());
     filesystem::DirectoryEntry entry;
     const bool there = fs && fs->stat(folder, &entry) == filesystem::Status::Ok && entry.type == filesystem::NodeType::Directory;
-    if (!out->assign(there ? StringView(folder) : StringView("/"))) return false;
+    if (!out->assign(there ? StringView(folder) : StringView("/"))) [[unlikely]] return false;
     if (!saving) return true;
     return (there ? out->push_back('/') : true) && out->append(name_.view()) && out->append(extension);
   }

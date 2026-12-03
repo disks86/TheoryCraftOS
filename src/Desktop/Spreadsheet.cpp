@@ -39,7 +39,7 @@ bool normalize(StringView in, String* out) {
   while (to > from && in[to - 1] == ' ') --to;
   out->clear();
   if (from == to) return true;
-  if (in[from] != '/' && !out->push_back('/')) return false;
+  if (in[from] != '/' && !out->push_back('/')) [[unlikely]] return false;
   return out->append(in.substr(from, to - from));
 }
 
@@ -175,7 +175,7 @@ bool Spreadsheet::remember(List<Snapshot>* history) {
   if (!sheet_.save_csv(&now.csv)) return false;
   now.column = grid_.active_column();
   now.row = grid_.active_row();
-  if (!history->push_back(util::move(now))) return false;
+  if (!history->push_back(util::move(now))) [[unlikely]] return false;
   uint64_t bytes = 0;
   for (const Snapshot& s : history->view()) bytes += s.csv.size();
   while (history->count() > 1 && (history->count() > kMaxUndoSteps || bytes > kMaxUndoBytes)) {

@@ -64,7 +64,7 @@ struct Slice {
   // Same, but a request outside the slice stops the OS.
   Slice sub(uint64_t offset, uint64_t count) const {
     Slice result;
-    if (!try_sub(offset, count, &result)) bounds_violation("Slice::sub", offset + count, length);
+    if (!try_sub(offset, count, &result)) [[unlikely]] bounds_violation("Slice::sub", offset + count, length);
     return result;
   }
   // Everything after the first `count` elements.

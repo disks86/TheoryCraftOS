@@ -72,13 +72,13 @@ LaReg pool_reg(uint32_t index) {
 
 bool LoongArch64Backend::compile(const IrBlock& block, CodeBuffer& out) {
   RegisterAllocation alloc(allocator_);
-  if (!alloc.allocate(block, kPool, max_registers_)) return false;
+  if (!alloc.allocate(block, kPool, max_registers_)) [[unlikely]] return false;
   const uint64_t frame = (8ull * alloc.spill_slots() + 15) & ~15ull;   // sp stays 16-byte aligned
 
   LoongArch64Assembler as(out);
   List<Label> labels(allocator_);
   for (uint32_t i = 0; i < block.label_count; ++i) {
-    if (!labels.push_back(out.new_label())) return false;
+    if (!labels.push_back(out.new_label())) [[unlikely]] return false;
   }
   const Label epilogue = out.new_label();
 

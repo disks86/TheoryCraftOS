@@ -48,7 +48,7 @@ template <typename T>
 bool fill(List<T>* list, uint64_t count, T value) {
   list->clear();
   for (uint64_t i = 0; i < count; ++i)
-    if (!list->push_back(value)) return false;
+    if (!list->push_back(value)) [[unlikely]] return false;
   return true;
 }
 

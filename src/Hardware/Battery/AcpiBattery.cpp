@@ -41,13 +41,13 @@ bool controller_ports(const acpi::Value& crs, uint16_t* data, uint16_t* command)
   while (at < crs.length && found < 2) {
     const uint8_t tag = crs.bytes[at];
     if (tag & 0x80) {   // a large item: skip it
-      if (at + 3 > crs.length) return false;
+      if (at + 3 > crs.length) [[unlikely]] return false;
       at += 3u + (crs.bytes[at + 1] | (uint32_t{crs.bytes[at + 2]} << 8));
       continue;
     }
     const uint32_t type = (tag >> 3) & 0xF, length = tag & 7;
     if (type == 0xF) break;
-    if (at + 1 + length > crs.length) return false;
+    if (at + 1 + length > crs.length) [[unlikely]] return false;
     if (type == 0x8 && length >= 7) ports[found++] = static_cast<uint16_t>(crs.bytes[at + 2] | (crs.bytes[at + 3] << 8));      // IO: minimum base
     else if (type == 0x9 && length >= 3) ports[found++] = static_cast<uint16_t>(crs.bytes[at + 1] | (crs.bytes[at + 2] << 8));  // FixedIO
     at += 1 + length;

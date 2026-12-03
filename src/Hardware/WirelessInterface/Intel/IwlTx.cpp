@@ -187,7 +187,7 @@ int32_t IwlCommandQueue::enqueue(const IwlHostCommand& command, const char** err
   }
   const bool wide = command.group != 0;
   const uint32_t header = wide ? 8 : 4;
-  if (command.data.size() > kSlotBytes - header) {
+  if (command.data.size() > kSlotBytes - header) [[unlikely]] {
     *error = "the command is too large";
     return -1;
   }

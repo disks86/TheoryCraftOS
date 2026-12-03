@@ -206,7 +206,7 @@ int read_side_info(BitStream* bs, GranuleInfo* gr, const uint8_t* hdr) {
     scfsi <<= 4;
     ++gr;
   } while (--gr_count);
-  if (part_23_sum + bs->pos > bs->limit + main_data_begin * 8) return -1;
+  if (part_23_sum + bs->pos > bs->limit + main_data_begin * 8) [[unlikely]] return -1;
   return main_data_begin;
 }
 
@@ -1054,7 +1054,7 @@ bool decode_mp3(ConstByteView data, AudioData* out) {
     if (data[5] & 0x10) at += 10;
   }
   UniquePointer<Mp3Decoder> decoder = UniquePointer<Mp3Decoder>::make(allocator);
-  if (!decoder) return false;
+  if (!decoder) [[unlikely]] return false;
   ByteBuffer pcm(allocator);
   uint32_t rate = 0, channels = 0, samples_per_frame = 0;
   bool first = true, ok = true, lame = false;
@@ -1112,7 +1112,7 @@ bool decode_mp3_frames(ConstByteView data, AudioData* out) {
   out->clear();
   allocators::IAllocator& allocator = out->allocator();
   UniquePointer<Mp3Decoder> decoder = UniquePointer<Mp3Decoder>::make(allocator);
-  if (!decoder) return false;
+  if (!decoder) [[unlikely]] return false;
   ByteBuffer pcm(allocator);
   uint32_t rate = 0, channels = 0, spf = 0;
   int16_t frame_pcm[1152 * 2];
@@ -1172,7 +1172,7 @@ class Mp3Stream final : public StreamingPcmSource {
     uint32_t frame_size = 0;
     while (next_frame(at, &frame_at, &frame_size)) {
       const ConstByteView v = window_.from(frame_at);
-      if (v.size() < frame_size) return false;
+      if (v.size() < frame_size) [[unlikely]] return false;
       const uint8_t* h = v.data();
       at = frame_at + frame_size;
       const uint32_t hz = hdr_sample_rate_hz(h), ch = hdr_is_mono(h) ? 1 : 2;
@@ -1191,7 +1191,7 @@ class Mp3Stream final : public StreamingPcmSource {
         }
       }
       if (hz != rate_ || ch != channels_) continue;
-      if (counted % kIndexEvery == 0 && !index_.push_back(frame_at)) return false;
+      if (counted % kIndexEvery == 0 && !index_.push_back(frame_at)) [[unlikely]] return false;
       ++counted;
     }
     if (rate_ == 0 || counted == 0) return false;
@@ -1224,7 +1224,7 @@ class Mp3Stream final : public StreamingPcmSource {
       cur_at_ = index_[slot];
     }
     while (cur_frame_ < k) {   // (frames before the one wanted are decoded and dropped)
-      if (!decode_one(nullptr)) return false;
+      if (!decode_one(nullptr)) [[unlikely]] return false;
     }
     pcm_.clear();
     uint32_t got = 0;
@@ -1268,7 +1268,7 @@ class Mp3Stream final : public StreamingPcmSource {
     for (;;) {
       if (!next_frame(cur_at_, &at, &size)) return false;
       const ConstByteView v = window_.from(at);
-      if (v.size() < size) return false;
+      if (v.size() < size) [[unlikely]] return false;
       cur_at_ = at + size;
       if (hdr_sample_rate_hz(v.data()) != rate_ || (hdr_is_mono(v.data()) ? 1u : 2u) != channels_) continue;
       int16_t pcm[1152 * 2] = {};
@@ -1295,7 +1295,7 @@ class Mp3Stream final : public StreamingPcmSource {
 
 UniquePointer<audio::IPcmSource> open_mp3_stream(IByteSource& source, allocators::IAllocator& allocator) {
   UniquePointer<Mp3Stream> stream = UniquePointer<Mp3Stream>::make(allocator, source, allocator);
-  if (!stream || !stream->init()) return UniquePointer<audio::IPcmSource>();
+  if (!stream || !stream->init()) [[unlikely]] return UniquePointer<audio::IPcmSource>();
   return UniquePointer<audio::IPcmSource>(util::move(stream));
 }
 

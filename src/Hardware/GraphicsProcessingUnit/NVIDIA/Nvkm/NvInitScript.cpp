@@ -163,7 +163,7 @@ bool NvInitScript::r32(uint64_t at, uint32_t* out) {
 
 bool NvInitScript::delay(uint64_t us) {
   if (us > options_.max_delay_us) us = options_.max_delay_us;
-  if (us > options_.total_delay_us || result_.delay_us > options_.total_delay_us - us)
+  if (us > options_.total_delay_us || result_.delay_us > options_.total_delay_us - us) [[unlikely]]
     return fail(NvInitError::DelayBudget, offset_, "the script's delays exceed the run's budget");
   result_.delay_us += us;
   trace(NvInitAccess::Delay, 0, 0, static_cast<uint32_t>(us));
@@ -397,7 +397,7 @@ int NvInitScript::rdi2cr(uint8_t index, uint8_t address, uint8_t reg) {
   msgs[1].address = address;
   msgs[1].read = true;
   msgs[1].data = ByteView(in, 1);
-  if (!bus->transfer(ArrayView<II2cBus::Message>(msgs, 2))) {
+  if (!bus->transfer(ArrayView<II2cBus::Message>(msgs, 2))) [[unlikely]] {
     ++result_.i2c_failures;
     return -1;
   }
@@ -413,7 +413,7 @@ int NvInitScript::wri2cr(uint8_t index, uint8_t address, uint8_t reg, uint8_t va
   II2cBus::Message msg;
   msg.address = address;
   msg.data = ByteView(out, 2);
-  if (!bus->transfer(ArrayView<II2cBus::Message>(&msg, 1))) {
+  if (!bus->transfer(ArrayView<II2cBus::Message>(&msg, 1))) [[unlikely]] {
     ++result_.i2c_failures;
     return -1;
   }
@@ -1536,10 +1536,10 @@ struct NvInitOps {
 // --- Running -----------------------------------------------------------------------------------------------------------------------------
 
 bool NvInitScript::exec_loop() {
-  if (nested_ >= options_.max_depth) return fail(NvInitError::TooDeep, offset_, "scripts nested too deep (recursion?)");
+  if (nested_ >= options_.max_depth) [[unlikely]] return fail(NvInitError::TooDeep, offset_, "scripts nested too deep (recursion?)");
   ++nested_;
   while (offset_) {
-    if (result_.steps >= options_.step_budget) return fail(NvInitError::StepBudget, offset_, "step budget exhausted (a loop?)");
+    if (result_.steps >= options_.step_budget) [[unlikely]] return fail(NvInitError::StepBudget, offset_, "step budget exhausted (a loop?)");
     ++result_.steps;
     uint8_t op = 0;
     if (!r8(offset_, &op)) return false;
@@ -1550,20 +1550,20 @@ bool NvInitScript::exec_loop() {
 }
 
 bool NvInitScript::run(uint32_t offset) {
-  if (!result_.ok()) return false;
+  if (!result_.ok()) [[unlikely]] return false;
   offset_ = offset;
   execute_ = options_.execute ? 1 : 0;
   nested_ = 0;
   repeat_ = repend_ = 0;
   ramcfg_ = 0;
   head_ = options_.head;
-  if (offset == 0) return fail(NvInitError::NoTable, 0, "no script");
+  if (offset == 0) [[unlikely]] return fail(NvInitError::NoTable, 0, "no script");
   return exec_loop();
 }
 
 bool NvInitScript::post() {
   const uint32_t first = script_offset(0);
-  if (!first) return fail(NvInitError::NoTable, tables_.table, "the image has no init script table");
+  if (!first) [[unlikely]] return fail(NvInitError::NoTable, tables_.table, "the image has no init script table");
   for (uint32_t i = 0; i < kMaxScripts; ++i) {
     const uint32_t data = script_offset(i);
     if (!data) break;

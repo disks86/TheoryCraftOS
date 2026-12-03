@@ -119,11 +119,11 @@ struct SourceTraits {
 // shadow_fetch: makes sure `data` holds at least `upto` bytes, read in 4 KiB pieces. False if the source has no more.
 bool fetch(Reader& reader, ByteBuffer& data, uint64_t upto) {
   if (data.size() >= upto) return true;
-  if (upto > NvBiosShadow::kMaxImageBytes) return false;
+  if (upto > NvBiosShadow::kMaxImageBytes) [[unlikely]] return false;
   const uint64_t start = data.size();
   uint64_t limit = (upto + NvBiosShadow::kFetchGranule - 1) & ~uint64_t{NvBiosShadow::kFetchGranule - 1};
   if (limit > NvBiosShadow::kMaxImageBytes) limit = NvBiosShadow::kMaxImageBytes;
-  if (!data.put_zeros(limit - start)) return false;
+  if (!data.put_zeros(limit - start)) [[unlikely]] return false;
   const uint32_t got = reader.read(static_cast<uint32_t>(start), data.writable_view().subview(start, limit - start));
   data.truncate(start + (got < limit - start ? got : limit - start));
   return data.size() >= upto;

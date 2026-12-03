@@ -363,7 +363,7 @@ void on_user_tick(Frame* frame) {
 // SYSCALL from user mode (the stub made it look like an interrupt): the registers are in the frame.
 Frame* on_syscall(Frame* frame, void*) {
   UserThread* self = current_user_thread();
-  if (!self) panic("system call from a thread that is not a user program", frame);
+  if (!self) [[unlikely]] panic("system call from a thread that is not a user program", frame);
   Task* task = self->task;
   process::Process* process = task->program.process();
   irq_enable();      // the frame is saved: the call may take as long as it needs and be preempted
@@ -557,7 +557,7 @@ Frame* on_user_fault(Frame* frame) {
   // CR2 is read first, with interrupts still off: once they are on, a thread switch can bring another fault to this core, which changes CR2.
   const uint64_t page_fault_address = (frame->vector & 0xFF) == 14 ? read_cr2() : 0;
   Task* task = current_task();
-  if (!task) panic("fault in user mode on a thread that is not a user program", frame);
+  if (!task) [[unlikely]] panic("fault in user mode on a thread that is not a user program", frame);
   if ((kill_pending(task) || task->program.process()->exited()) && (frame->vector & 0xFF) == 14 && frame->rip == 0) {      // the end on_user_tick() arranged: not a fault of the program's
     if (!task->program.process()->exited()) task->killed = true;
     irq_enable();      // (the frame is of no more use: ending the program and the thread take locks, which may have to be waited for)
@@ -731,7 +731,7 @@ bool init(allocators::IAllocator& allocator) {
   if (!g.sync && !process::system_objects()) {      // (an emulated program may have made the system-wide objects already: both kinds of program share them)
     void* sync_memory = allocator.allocate(sizeof(SystemSync));
     void* objects_memory = sync_memory ? allocator.allocate(sizeof(process::ObjectManager)) : nullptr;
-    if (!objects_memory) { if (sync_memory) allocator.deallocate(sync_memory); return false; }
+    if (!objects_memory) [[unlikely]] { if (sync_memory) allocator.deallocate(sync_memory); return false; }
     g.sync = new (sync_memory) SystemSync();
     g.objects = new (objects_memory) process::ObjectManager(*g.sync);
     g.objects->set_allocator(&allocator);
@@ -784,7 +784,7 @@ bool init(allocators::IAllocator& allocator) {
   for (uint32_t core = 0; core < core_count() && core < 128; ++core) {
     CoreInfo info;
     if (!core_info(core, &info) || !info.online) continue;
-    if (g.range_count >= kMaxRanges) return false;
+    if (g.range_count >= kMaxRanges) [[unlikely]] return false;
     g.ranges[g.range_count++] = {core_page(core), kPageSize};
     loaders[core] = kernel::spawn(load_core, reinterpret_cast<void*>(static_cast<uint64_t>(core)), "usermode-init", static_cast<int32_t>(core));
     if (!loaders[core]) return false;
@@ -938,7 +938,7 @@ uint64_t Task::current_thread_id() {
 
 UserThread* Task::add_thread(const process::ThreadStart& start) {
   void* memory = allocator_.allocate(sizeof(UserThread));
-  if (!memory) return nullptr;
+  if (!memory) [[unlikely]] return nullptr;
   UserThread* t = new (memory) UserThread();
   t->task = this;
   t->core_mask = process_mask;
@@ -1364,7 +1364,7 @@ bool Task::start_fork(const Frame& frame, const process::LinuxProcessState::Fork
   reap_children(false);
   reap_orphans();
   void* memory = allocator_.allocate(sizeof(Child));
-  if (!memory) return false;
+  if (!memory) [[unlikely]] return false;
   Child* child = new (memory) Child();
   child->owner = &allocator_;
   auto discard = [&]() { child->~Child(); allocator_.deallocate(child); };
@@ -1385,7 +1385,7 @@ bool Task::start_fork(const Frame& frame, const process::LinuxProcessState::Fork
   first->start_context_set = true;
   child->task->parent_id = program.process()->id();
   child->task->process_mask = process_mask;
-  if (!child->task->start_first_thread()) { discard(); return false; }
+  if (!child->task->start_first_thread()) [[unlikely]] { discard(); return false; }
   child->started = true;
   child->next = children;
   children = child;

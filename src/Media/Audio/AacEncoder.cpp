@@ -446,7 +446,7 @@ bool Encoder::encode_block(ArrayView<const int16_t> pcm, ByteBuffer* out) {
   }
   w.put(7, 3);  // ID_END
   w.align();
-  if (!w.ok()) {
+  if (!w.ok()) [[unlikely]] {
     out->truncate(mark);
     return false;
   }
@@ -501,12 +501,12 @@ bool encode_aac(const AudioData& audio, uint32_t bitrate_bps, ByteBuffer* out) {
   // The ADTS headers (7 bytes per block) count against the bitrate.
   const uint64_t header_rate = uint64_t{7} * 8 * rate / 1024;
   if (bitrate_bps > 2 * header_rate) bitrate_bps -= static_cast<uint32_t>(header_rate);
-  if (!encoder.init(rate, channels, bitrate_bps)) return false;
+  if (!encoder.init(rate, channels, bitrate_bps)) [[unlikely]] return false;
   const uint64_t frames = audio.frame_count();
   // One block more than the audio fills, to carry the tail of the last overlap.
   const uint64_t blocks = (frames + 1024u - 1) / 1024u + 1;
   ArrayView<int16_t> block = allocate_view<int16_t>(allocator, uint64_t{1024u} * channels);
-  if (block.empty()) return false;
+  if (block.empty()) [[unlikely]] return false;
   ByteBuffer raw(allocator);
   const uint64_t mark = out->size();
   bool ok = true;

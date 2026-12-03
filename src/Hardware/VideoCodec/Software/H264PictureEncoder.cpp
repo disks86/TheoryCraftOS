@@ -730,7 +730,7 @@ bool PictureCoder::direct_allowed(int mbx, int mby, const DirectMotion& d) const
   for (int l = 0; l < 2; ++l)
     for (int b = 0; b < 4; ++b) {
       if (d.ref[l][b] < 0) continue;
-      if (static_cast<uint64_t>(d.ref[l][b]) >= pic_->list[l].size()) return false;
+      if (static_cast<uint64_t>(d.ref[l][b]) >= pic_->list[l].size()) [[unlikely]] return false;
       if (!vector_allowed(mbx, mby, l, d.ref[l][b], d.mv[l][b], (b & 1) * 8, (b >> 1) * 8, 8, 8)) return false;
     }
   return true;
@@ -1586,36 +1586,36 @@ H264EncResult PictureCoder::encode(const H264EncPicture& pic, const H264EncPlane
   if (mbw_ == 0 || mbh_ == 0 || mbw_ > 1024 || mbh_ > 1024 || pic.disable_deblocking_filter_idc > 2 || pic.log2_max_frame_num < 4 || pic.log2_max_frame_num > 16 ||
       (pic.pic_order_cnt_type != 0 && pic.pic_order_cnt_type != 2) || pic.log2_max_poc_lsb < 4 || pic.log2_max_poc_lsb > 16 || pic.qp > 51 ||
       static_cast<uint8_t>(pic.type) > 3 || pic.pic_parameter_set_id > 255 || pic.idr_pic_id > 65535 || static_cast<uint8_t>(pic.entropy) > 1 ||
-      static_cast<uint8_t>(pic.direct) > 2 || static_cast<uint8_t>(pic.hint_mode) > 2)
+      static_cast<uint8_t>(pic.direct) > 2 || static_cast<uint8_t>(pic.hint_mode) > 2) [[unlikely]]
     return H264EncResult::PictureControlNotSupported;
   const bool inter = pic.type == H264EncFrameType::P || pic.type == H264EncFrameType::B;
   if ((inter && pic.list[0].empty()) || (pic.type == H264EncFrameType::B && pic.list[1].empty()) || pic.list[0].size() > 16 || pic.list[1].size() > 16 ||
-      (!inter && (!pic.list[0].empty() || !pic.list[1].empty())) || (pic.type == H264EncFrameType::P && !pic.list[1].empty()))
+      (!inter && (!pic.list[0].empty() || !pic.list[1].empty())) || (pic.type == H264EncFrameType::P && !pic.list[1].empty())) [[unlikely]]
     return H264EncResult::PictureControlNotSupported;
-  if (pic.type == H264EncFrameType::B && pic.pic_order_cnt_type == 2) return H264EncResult::PictureControlNotSupported;   // (output order is decoding order there)
-  if (!pic.qp_map.empty() && pic.qp_map.size() != mbs) return H264EncResult::PictureControlNotSupported;
+  if (pic.type == H264EncFrameType::B && pic.pic_order_cnt_type == 2) [[unlikely]] return H264EncResult::PictureControlNotSupported;   // (output order is decoding order there)
+  if (!pic.qp_map.empty() && pic.qp_map.size() != mbs) [[unlikely]] return H264EncResult::PictureControlNotSupported;
   for (const int8_t q : pic.qp_map)
-    if (pic.qp_map_absolute ? (q < 0 || q > 51) : (q < -51 || q > 51)) return H264EncResult::PictureControlNotSupported;
+    if (pic.qp_map_absolute ? (q < 0 || q > 51) : (q < -51 || q > 51)) [[unlikely]] return H264EncResult::PictureControlNotSupported;
   for (const H264EncMarking& m : pic.marking)
-    if (m.operation > 6) return H264EncResult::PictureControlNotSupported;
+    if (m.operation > 6) [[unlikely]] return H264EncResult::PictureControlNotSupported;
   for (int l = 0; l < 2; ++l)
     for (const H264EncListModification& m : pic.modification[l])
-      if (m.idc > 3) return H264EncResult::PictureControlNotSupported;
-  if (pic.refresh && (pic.refresh_begin >= pic.refresh_end || pic.refresh_end > mbh_)) return H264EncResult::PictureControlNotSupported;
-  if ((!pic.unchanged.empty() && pic.unchanged.size() != mbs) || (!pic.hints.empty() && pic.hints.size() != mbs)) return H264EncResult::PictureControlNotSupported;
-  if ((!outputs.motion.empty() && outputs.motion.size() != mbs) || (!outputs.report.empty() && outputs.report.size() != mbs)) return H264EncResult::PictureControlNotSupported;
+      if (m.idc > 3) [[unlikely]] return H264EncResult::PictureControlNotSupported;
+  if (pic.refresh && (pic.refresh_begin >= pic.refresh_end || pic.refresh_end > mbh_)) [[unlikely]] return H264EncResult::PictureControlNotSupported;
+  if ((!pic.unchanged.empty() && pic.unchanged.size() != mbs) || (!pic.hints.empty() && pic.hints.size() != mbs)) [[unlikely]] return H264EncResult::PictureControlNotSupported;
+  if ((!outputs.motion.empty() && outputs.motion.size() != mbs) || (!outputs.report.empty() && outputs.report.size() != mbs)) [[unlikely]] return H264EncResult::PictureControlNotSupported;
   auto planes_fit = [&](uint64_t y, uint64_t u, uint64_t v, uint32_t w, uint32_t h) {
     return w == W && h == H && y >= uint64_t{W} * H && u >= uint64_t{W} * H / 4 && v >= uint64_t{W} * H / 4;
   };
-  if (!planes_fit(src.y.size(), src.u.size(), src.v.size(), src.width, src.height) || !planes_fit(rec.y.size(), rec.u.size(), rec.v.size(), rec.width, rec.height))
+  if (!planes_fit(src.y.size(), src.u.size(), src.v.size(), src.width, src.height) || !planes_fit(rec.y.size(), rec.u.size(), rec.v.size(), rec.width, rec.height)) [[unlikely]]
     return H264EncResult::InvalidReferences;
   for (int l = 0; l < 2; ++l)
     for (const H264EncReference& r : pic.list[l])
-      if (!planes_fit(r.picture.y.size(), r.picture.u.size(), r.picture.v.size(), r.picture.width, r.picture.height) || (!r.motion.empty() && r.motion.size() != mbs))
+      if (!planes_fit(r.picture.y.size(), r.picture.u.size(), r.picture.v.size(), r.picture.width, r.picture.height) || (!r.motion.empty() && r.motion.size() != mbs)) [[unlikely]]
         return H264EncResult::InvalidReferences;
   const bool by_bytes = pic.slice_mode == H264EncSliceMode::BytesPerSlice;
   const uint32_t count = H264PictureEncoder::slice_count(pic.slice_mode, pic.slice_value, mbw_, mbh_);
-  if (count == 0) return H264EncResult::SubregionLayoutNotSupported;
+  if (count == 0) [[unlikely]] return H264EncResult::SubregionLayoutNotSupported;
   starts_.clear();
   for (uint32_t s = 0; s <= count; ++s) {
     uint64_t start;
@@ -1625,12 +1625,12 @@ H264EncResult PictureCoder::encode(const H264EncPicture& pic, const H264EncPlane
       case H264EncSliceMode::SlicesPerFrame: start = uint64_t{s} * mbs / count; break;
       default: start = s == 0 ? 0 : mbs;
     }
-    if (!starts_.push_back(static_cast<uint32_t>(start < mbs ? start : mbs))) return H264EncResult::NoMemory;
+    if (!starts_.push_back(static_cast<uint32_t>(start < mbs ? start : mbs))) [[unlikely]] return H264EncResult::NoMemory;
   }
   mbs_.clear();
-  if (!mbs_.reserve(mbs)) return H264EncResult::NoMemory;
+  if (!mbs_.reserve(mbs)) [[unlikely]] return H264EncResult::NoMemory;
   for (uint64_t i = 0; i < mbs; ++i)
-    if (!mbs_.push_back(MbData())) return H264EncResult::NoMemory;
+    if (!mbs_.push_back(MbData())) [[unlikely]] return H264EncResult::NoMemory;
   src_ = src;
   rec_ = rec;
   outputs_ = outputs;
@@ -1671,7 +1671,7 @@ H264EncResult PictureCoder::encode(const H264EncPicture& pic, const H264EncPlane
     }
     finish_slice_data();
     if (cabac()) bins += cw_.bins();
-    if (!bw_.ok()) {
+    if (!bw_.ok()) [[unlikely]] {
       out->truncate(mark);
       return H264EncResult::NoMemory;
     }
@@ -1698,7 +1698,7 @@ H264EncResult PictureCoder::encode(const H264EncPicture& pic, const H264EncPlane
     slice.size = out->size() - slice.offset;
     slice.header_bits = 40 + header_bits + 8 * inserted_in_header;
     vcl_bytes += slice.size - 4;
-    if (!ok || !slices->push_back(slice)) {
+    if (!ok || !slices->push_back(slice)) [[unlikely]] {
       out->truncate(mark);
       return H264EncResult::NoMemory;
     }
@@ -1711,7 +1711,7 @@ H264EncResult PictureCoder::encode(const H264EncPicture& pic, const H264EncPlane
       const uint64_t words = (3 * bins - allowance + 95) / 96;
       static const uint8_t kZeroWord[3] = {0, 0, 3};
       for (uint64_t i = 0; i < words; ++i)
-        if (!out->append(ConstByteView(kZeroWord, 3))) {
+        if (!out->append(ConstByteView(kZeroWord, 3))) [[unlikely]] {
           out->truncate(mark);
           return H264EncResult::NoMemory;
         }
@@ -1754,7 +1754,7 @@ H264EncResult H264PictureEncoder::encode(const H264EncPicture& picture, const H2
                                          List<H264EncSlice>* slices, H264EncStatistics* statistics, const H264EncOutputs& outputs) {
   if (!core_) {
     core_ = UniquePointer<h264::PictureCoder>::make(allocator_, allocator_);
-    if (!core_) return H264EncResult::NoMemory;
+    if (!core_) [[unlikely]] return H264EncResult::NoMemory;
   }
   return core_->encode(picture, source, reconstruction, out, slices, statistics, outputs);
 }

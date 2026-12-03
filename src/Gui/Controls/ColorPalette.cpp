@@ -34,7 +34,7 @@ ColorPalette::ColorPalette(allocators::IAllocator& allocator) : Control(allocato
 bool ColorPalette::set_colors(const uint32_t* colors, uint32_t count) {
   UiGuard lock(this);
   List<uint32_t> next(allocator());
-  if (!next.reserve(count)) return false;
+  if (!next.reserve(count)) [[unlikely]] return false;
   for (uint32_t i = 0; i < count; ++i) next.push_back(colors[i] | 0xFF000000u);
   colors_.clear();
   for (uint32_t c : next) colors_.push_back(c);

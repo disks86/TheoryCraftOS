@@ -169,7 +169,7 @@ constexpr uint32_t kPoolSize = kWedge444Total + kWedge422Total + kWedge420Total 
 bool WedgeMasks::init() {
   if (ready_) return true;
   pool_.clear();
-  if (!pool_.put_zeros(kPoolSize)) return false;
+  if (!pool_.put_zeros(kPoolSize)) [[unlikely]] return false;
   const ByteView pool = pool_.writable_view();
 
   uint8_t master_storage[6][kMasterSize];

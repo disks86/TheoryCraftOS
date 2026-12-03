@@ -26,7 +26,7 @@ bool clipboard_to_png(allocators::IAllocator& allocator, kernel::Clipboard& clip
   uint32_t width = 0, height = 0;
   if (!clipboard.image_size(&width, &height)) return false;
   media::Image image(allocator);
-  if (!image.create(width, height)) return false;
+  if (!image.create(width, height)) [[unlikely]] return false;
   ArrayView<uint32_t> pixels = image.frame(0);
   if (!clipboard.get_image(pixels.data(), pixels.size())) return false;      // (it may have changed meanwhile: a different size does not fit)
   bool alpha = false;

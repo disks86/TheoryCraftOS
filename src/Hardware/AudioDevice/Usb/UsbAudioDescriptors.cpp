@@ -28,7 +28,7 @@ enum class Part : uint8_t { None, Control, Streaming };
 uint32_t le24(const uint8_t* p) { return p[0] | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16); }
 
 UacEntity* add_entity(UacDevice* out, uint8_t id, uint8_t kind) {
-  if (out->entity_count >= UacDevice::kMaxEntities) return nullptr;
+  if (out->entity_count >= UacDevice::kMaxEntities) [[unlikely]] return nullptr;
   UacEntity* e = &out->entities[out->entity_count++];
   *e = UacEntity();
   e->id = id;
@@ -109,10 +109,10 @@ void parse_entity(ConstByteView d, UacDevice* out) {
 
 // Does this UAC1 format descriptor's rate list contain 48 kHz?
 bool uac1_has_48k(ConstByteView d) {
-  if (d.size() < 8) return false;
+  if (d.size() < 8) [[unlikely]] return false;
   const uint32_t types = d[7];
   if (types == 0) return d.size() >= 14 && le24(&d[8]) <= 48000 && le24(&d[11]) >= 48000;   // continuous range
-  if (d.size() < 8 + types * 3) return false;
+  if (d.size() < 8 + types * 3) [[unlikely]] return false;
   for (uint32_t i = 0; i < types; ++i)
     if (le24(&d[8 + i * 3]) == 48000) return true;
   return false;

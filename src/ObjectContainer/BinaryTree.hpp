@@ -63,7 +63,7 @@ class BinaryTree final : public IObjectContainer<T> {
     }
     static_assert(container_support::kFitsAllocatorAlignment<Node>, "type is over-aligned for the allocator");
     void* memory = allocator_.allocate(sizeof(Node));
-    if (!memory) return InsertResult::OutOfMemory;
+    if (!memory) [[unlikely]] return InsertResult::OutOfMemory;
     Node* node = new (memory) Node{nullptr, nullptr, parent, 1, value};
     *link = node;
     ++size_;

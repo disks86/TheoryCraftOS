@@ -59,7 +59,7 @@ bool BreadcrumbBar::normalize(StringView in, String* out) {
     uint64_t slash = rest.find('/');
     const uint64_t length = slash == StringView::npos ? rest.size() : slash;
     if (length > 0) {
-      if (!out->push_back('/') || !out->append(rest.first(length))) return false;
+      if (!out->push_back('/') || !out->append(rest.first(length))) [[unlikely]] return false;
       any = true;
     }
     rest = slash == StringView::npos ? StringView() : rest.without_prefix(slash + 1);

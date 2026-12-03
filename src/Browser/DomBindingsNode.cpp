@@ -480,7 +480,7 @@ JsObject* style_collection_empty(DomBindings::Impl& c) {
 bool select(Vm& vm, dom::Node* root, StringView selector, bool all, List<dom::Node*>* found) {
   dom::SelectorSet set(vm.allocator());
   uint32_t added = 0;
-  if (!set.parse(selector, 0, &added, false)) {
+  if (!set.parse(selector, 0, &added, false)) [[unlikely]] {
     String message(vm.allocator());
     message.append("'");
     message.append(selector);
@@ -500,7 +500,7 @@ bool select(Vm& vm, dom::Node* root, StringView selector, bool all, List<dom::No
 dom::Node* nodes_to_fragment(Vm& vm, const Value* args, uint32_t argc) {
   dom::Document& doc = impl(vm).doc;
   dom::Node* fragment = doc.create_fragment();
-  if (!fragment) {
+  if (!fragment) [[unlikely]] {
     throw_dom_error(vm, dom::DomError::OutOfMemory);
     return nullptr;
   }
@@ -1141,7 +1141,7 @@ HostClass::Set node_set(Vm& vm, JsObject* o, JsString* key, const Value& value) 
     if (handled != HostClass::Set::NotHandled) return handled;
   }
   if (element && IS("innerText")) {   // the lines of the text become text nodes with <br> elements between them
-    if (!arg_text(vm, value, &text)) return HostClass::Set::Threw;
+    if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
     const StringView all = text.view();
     if (all.find('\n') == StringView::npos && all.find('\r') == StringView::npos) return done(dom::set_text_content(n, all));
     dom::DomError e = dom::set_text_content(n, StringView());
@@ -1163,21 +1163,21 @@ HostClass::Set node_set(Vm& vm, JsObject* o, JsString* key, const Value& value) 
   }
   if (IS("textContent") || (element && IS("outerText"))) {
     if (document) return HostClass::Set::Handled;
-    if (!arg_text(vm, value, &text)) return HostClass::Set::Threw;
+    if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
     if (n->is_text() || n->type == dom::NodeType::Comment) return replace_data(c, n, 0, utf16_length(n->data.view()), text.view()) ? HostClass::Set::Handled : HostClass::Set::Threw;
     return done(dom::set_text_content(n, text.view()));
   }
   if (IS("nodeValue") || ((n->is_text() || n->type == dom::NodeType::Comment) && IS("data"))) {
     if (n->is_text() || n->type == dom::NodeType::Comment) {
       if (value.is_undefined() && IS("data")) text.append("undefined");   // (data takes null as "", anything else as its string; nodeValue takes undefined as null)
-      else if (!arg_text(vm, value, &text)) return HostClass::Set::Threw;
+      else if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
       return replace_data(c, n, 0, utf16_length(n->data.view()), text.view()) ? HostClass::Set::Handled : HostClass::Set::Threw;
     }
     return HostClass::Set::Handled;
   }
   if (document) {
     if (IS("title")) {
-      if (!arg_text(vm, value, &text)) return HostClass::Set::Threw;
+      if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
       dom::Node* title = nullptr;
       for (dom::Node* d = n->first_child; d && !title; d = dom::next_in_tree(d, n))
         if (d->is_tag("title")) title = d;
@@ -1190,35 +1190,35 @@ HostClass::Set node_set(Vm& vm, JsObject* o, JsString* key, const Value& value) 
       return done(dom::set_text_content(title, text.view()));
     }
     if (IS("cookie")) {
-      if (!arg_text(vm, value, &text)) return HostClass::Set::Threw;
+      if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
       c.host.cookie_set(text.view());
       return HostClass::Set::Handled;
     }
     if (IS("location")) {
-      if (!arg_text(vm, value, &text)) return HostClass::Set::Threw;
+      if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
       c.host.navigate(text.view(), false);
       return HostClass::Set::Handled;
     }
     return HostClass::Set::NotHandled;
   }
   if (!element && n->shadow_host && IS("innerHTML")) {   // shadowRoot.innerHTML = ...
-    if (!arg_text(vm, value, &text)) return HostClass::Set::Threw;
+    if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
     return done(dom::set_inner_html(n, text.view()));
   }
   if (!element) return HostClass::Set::NotHandled;
   if (IS("slot")) {
-    if (!arg_text(vm, value, &text)) return HostClass::Set::Threw;
+    if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
     return done(dom::set_attribute(n, "slot", text.view()));
   }
   if (IS("innerHTML")) {
-    if (!arg_text(vm, value, &text)) return HostClass::Set::Threw;
+    if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
     return done(dom::set_inner_html(n, text.view()));
   }
   if (IS("outerHTML")) {
-    if (!arg_text(vm, value, &text)) return HostClass::Set::Threw;
+    if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
     dom::Node* parent = n->parent;
     if (!parent) return HostClass::Set::Handled;
-    if (parent->type == dom::NodeType::Document) {
+    if (parent->type == dom::NodeType::Document) [[unlikely]] {
       throw_dom(vm, "NoModificationAllowedError", "Failed to set the 'outerHTML' property on 'Element': This element's parent is of type '#document', which is not an element node.");
       return HostClass::Set::Threw;
     }
@@ -1227,13 +1227,13 @@ HostClass::Set node_set(Vm& vm, JsObject* o, JsString* key, const Value& value) 
     return done(dom::replace_child(parent, fragment, n));
   }
   if (element && IS("contentEditable")) {
-    if (!arg_string(vm, value, &text)) return HostClass::Set::Threw;
+    if (!arg_string(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
     const StringView v = text.view();
     if (v.equals_ignore_case("inherit")) {
       dom::remove_attribute(n, "contenteditable");
       return HostClass::Set::Handled;
     }
-    if (!v.equals_ignore_case("true") && !v.equals_ignore_case("false") && !v.equals_ignore_case("plaintext-only")) {
+    if (!v.equals_ignore_case("true") && !v.equals_ignore_case("false") && !v.equals_ignore_case("plaintext-only")) [[unlikely]] {
       throw_dom(vm, "SyntaxError", "The value provided is not one of 'true', 'false', 'plaintext-only', or 'inherit'.");
       return HostClass::Set::Threw;
     }
@@ -1241,14 +1241,14 @@ HostClass::Set node_set(Vm& vm, JsObject* o, JsString* key, const Value& value) 
   }
   if (element && (IS("draggable") || IS("spellcheck"))) return done(dom::set_attribute(n, IS("draggable") ? "draggable" : "spellcheck", Vm::to_boolean(value) ? "true" : "false"));
   if (IS("style")) {   // style = "..." sets the style attribute
-    if (!arg_text(vm, value, &text)) return HostClass::Set::Threw;
+    if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
     return done(dom::set_attribute(n, "style", text.view()));
   }
   if (IS("scrollTop") || IS("scrollLeft") || IS("offsetWidth") || IS("offsetHeight") || IS("classList") || IS("dataset") || IS("attributes") || IS("tagName") || IS("children") ||
       IS("parentNode") || IS("childNodes") || IS("nodeType") || IS("nodeName"))
     return HostClass::Set::Handled;   // (read-only or without effect here)
   if (IS("value") && n->is_tag("textarea")) {
-    if (!arg_text(vm, value, &text)) return HostClass::Set::Threw;
+    if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
     return done(dom::set_text_content(n, text.view()));
   }
   if ((IS("htmlFor") && n->is_tag("output")) || (IS("sandbox") && n->is_tag("iframe")) || (IS("disabled") && (n->is_tag("style") || n->is_tag("link")))) return HostClass::Set::NotHandled;
@@ -1258,7 +1258,7 @@ HostClass::Set node_set(Vm& vm, JsObject* o, JsString* key, const Value& value) 
       dom::remove_attribute(n, e->attribute);
       return HostClass::Set::Handled;
     }
-    if (!arg_string(vm, value, &text)) return HostClass::Set::Threw;
+    if (!arg_string(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
     return done(dom::set_attribute(n, e->attribute, text.view()));
   }
   if (const ReflectedAttribute* r = find_reflected(n, k)) {
@@ -1278,11 +1278,11 @@ HostClass::Set node_set(Vm& vm, JsObject* o, JsString* key, const Value& value) 
         }
         if (r->kind == Reflect::Int && !size_is_text(n, r->js)) {   // (a number: converted the way WebIDL converts to a long)
           double d = 0;
-          if (!vm.to_number(value, &d)) return HostClass::Set::Threw;
+          if (!vm.to_number(value, &d)) [[unlikely]] return HostClass::Set::Threw;
           if (d != d || d - d != 0) d = 0;   // (NaN and the infinities are 0)
           d = d < 0 ? -static_cast<double>(static_cast<uint64_t>(-d)) : static_cast<double>(static_cast<uint64_t>(d));
           const StringView js(r->js);
-          if ((js.equals("maxLength") || js.equals("minLength")) && d < 0) {
+          if ((js.equals("maxLength") || js.equals("minLength")) && d < 0) [[unlikely]] {
             throw_dom(vm, "IndexSizeError", "The value provided is negative.");
             return HostClass::Set::Threw;
           }
@@ -1294,7 +1294,7 @@ HostClass::Set node_set(Vm& vm, JsObject* o, JsString* key, const Value& value) 
           number.append_uint(static_cast<uint64_t>(d < 0 ? -d : d));
           return done(dom::set_attribute(n, r->attribute, number.view()));
         }
-        if (!arg_string(vm, value, &text)) return HostClass::Set::Threw;
+        if (!arg_string(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
         return done(dom::set_attribute(n, r->attribute, text.view()));
     }
   }
@@ -1322,11 +1322,11 @@ void adopt_moved(dom::Node* from, dom::Node* to, void* user) {
 bool adopt_node(Vm& vm, dom::Node** node, dom::Document& target) {
   dom::Node* n = *node;
   if (n->owner == &target) return true;
-  if (n->type == dom::NodeType::Document) return throw_dom(vm, "NotSupportedError", "A document cannot be adopted.");
-  if (n->shadow_host) return throw_dom(vm, "HierarchyRequestError", "A shadow root cannot be adopted.");
+  if (n->type == dom::NodeType::Document) [[unlikely]] return throw_dom(vm, "NotSupportedError", "A document cannot be adopted.");
+  if (n->shadow_host) [[unlikely]] return throw_dom(vm, "HierarchyRequestError", "A shadow root cannot be adopted.");
   dom::detach(n);
   dom::Node* copy = dom::adopt_into(target, n, adopt_moved, &vm);
-  if (!copy) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!copy) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   *node = copy;
   return true;
 }
@@ -1336,7 +1336,7 @@ NATIVE(node_append_child) {
   dom::Node* child = arg_node(vm, args, argc, 0);
   if (!parent || !child || !adopt_node(vm, &child, *parent->owner)) return false;
   const dom::DomError e = dom::append_child(parent, child);
-  if (e != dom::DomError::None) return throw_dom_error(vm, e);
+  if (e != dom::DomError::None) [[unlikely]] return throw_dom_error(vm, e);
   *result = args[0];
   return true;
 }
@@ -1348,11 +1348,11 @@ NATIVE(node_insert_before) {
   dom::Node* ref = nullptr;
   if (!arg_at(args, argc, 1).is_nullish()) {
     ref = node_of(args[1]);
-    if (!ref) return vm.throw_error(ErrorKind::TypeError, "parameter 2 is not of type 'Node'.");
+    if (!ref) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "parameter 2 is not of type 'Node'.");
   }
   if (!adopt_node(vm, &child, *parent->owner)) return false;
   const dom::DomError e = dom::insert_before(parent, child, ref);
-  if (e != dom::DomError::None) return throw_dom_error(vm, e);
+  if (e != dom::DomError::None) [[unlikely]] return throw_dom_error(vm, e);
   *result = args[0];
   return true;
 }
@@ -1362,7 +1362,7 @@ NATIVE(node_remove_child) {
   dom::Node* child = arg_node(vm, args, argc, 0);
   if (!parent || !child) return false;
   const dom::DomError e = dom::remove_child(parent, child);
-  if (e != dom::DomError::None) return throw_dom_error(vm, e);
+  if (e != dom::DomError::None) [[unlikely]] return throw_dom_error(vm, e);
   *result = args[0];
   return true;
 }
@@ -1373,7 +1373,7 @@ NATIVE(node_replace_child) {
   dom::Node* old_child = arg_node(vm, args, argc, 1);
   if (!parent || !child || !old_child || !adopt_node(vm, &child, *parent->owner)) return false;
   const dom::DomError e = dom::replace_child(parent, child, old_child);
-  if (e != dom::DomError::None) return throw_dom_error(vm, e);
+  if (e != dom::DomError::None) [[unlikely]] return throw_dom_error(vm, e);
   *result = args[1];
   return true;
 }
@@ -1381,9 +1381,9 @@ NATIVE(node_replace_child) {
 NATIVE(node_clone) {
   dom::Node* n = this_node(vm, self);
   if (!n) return false;
-  if (n->type == dom::NodeType::Document) return throw_dom(vm, "NotSupportedError", "A document cannot be cloned.");
+  if (n->type == dom::NodeType::Document) [[unlikely]] return throw_dom(vm, "NotSupportedError", "A document cannot be cloned.");
   dom::Node* copy = dom::clone_node(n, Vm::to_boolean(arg_at(args, argc, 0)));
-  if (!copy) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!copy) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   *result = node_value(impl(vm), copy);
   return true;
 }
@@ -1459,7 +1459,7 @@ NATIVE(node_normalize) {
         length += utf16_length(s->data.view());
         merged.append(s->data.view());
       }
-      if (dom::set_text_content(d, merged.view()) != dom::DomError::None) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+      if (dom::set_text_content(d, merged.view()) != dom::DomError::None) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
       while (plain_text(d->next)) dom::detach(d->next);
     }
     d = dom::next_in_tree(d, n);
@@ -1569,15 +1569,15 @@ NATIVE(node_remove) {
 
 NATIVE(text_split) {
   dom::Node* n = this_node(vm, self);
-  if (!n || !n->is_text()) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!n || !n->is_text()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   double at = 0;
   if (!vm.to_number(arg_at(args, argc, 0), &at)) return false;
-  if (at != at || at < 0 || at > static_cast<double>(utf16_length(n->data.view()))) return throw_dom(vm, "IndexSizeError", "The offset is larger than the node's length.");
+  if (at != at || at < 0 || at > static_cast<double>(utf16_length(n->data.view()))) [[unlikely]] return throw_dom(vm, "IndexSizeError", "The offset is larger than the node's length.");
   DomBindings::Impl& c = impl(vm);
   const uint64_t offset = static_cast<uint64_t>(at), length = utf16_length(n->data.view());
   const uint64_t i = utf16_to_byte(n->data.view(), offset);
   dom::Node* tail = n->owner->create_text(n->data.view().substr(i));
-  if (!tail) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!tail) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   tail->dom_type = n->dom_type;   // (a CDATA section splits into CDATA sections)
   if (n->dom_type) tail->name.assign(n->name.view());
   if (n->parent) {   // ("split a Text node": the new node goes in, the ranges after the cut move into it, then the text is cut)
@@ -1612,13 +1612,13 @@ NATIVE(el_set_attribute) {
   dom::Node* n = this_element(vm, self);
   String name(vm.allocator()), value(vm.allocator());
   if (!n) return false;
-  if (argc < 2) return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'setAttribute' on 'Element': 2 arguments required.");
+  if (argc < 2) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'setAttribute' on 'Element': 2 arguments required.");
   if (!arg_string(vm, args[0], &name) || !arg_string(vm, args[1], &value)) return false;   // (null is "null", undefined "undefined": WebIDL's DOMString)
   for (uint64_t i = 0; i < name.size(); ++i) {
     const char ch = name[i];
-    if (is_space(ch) || ch == '/' || ch == '=' || ch == '>' || ch == '"' || ch == '\'' || ch == '<') return throw_dom(vm, "InvalidCharacterError", "The attribute name is not valid.");
+    if (is_space(ch) || ch == '/' || ch == '=' || ch == '>' || ch == '"' || ch == '\'' || ch == '<') [[unlikely]] return throw_dom(vm, "InvalidCharacterError", "The attribute name is not valid.");
   }
-  if (name.empty()) return throw_dom(vm, "InvalidCharacterError", "The attribute name is not valid.");
+  if (name.empty()) [[unlikely]] return throw_dom(vm, "InvalidCharacterError", "The attribute name is not valid.");
   const DetailsWatch watch(impl(vm), n);
   const dom::DomError e = dom::set_attribute(n, name.view(), value.view());
   watch.changed();
@@ -1677,7 +1677,7 @@ bool query_impl(Vm& vm, const Value& self, const Value* args, uint32_t argc, Val
   dom::Node* n = this_node(vm, self);
   String selector(vm.allocator());
   if (!n) return false;
-  if (argc == 0) return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'querySelector': 1 argument required, but only 0 present.");
+  if (argc == 0) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'querySelector': 1 argument required, but only 0 present.");
   if (!arg_string(vm, args[0], &selector)) return false;   // (null and undefined are the selectors "null" and "undefined")
   List<dom::Node*> found(vm.allocator());
   if (!select(vm, n, selector.view(), all, &found)) return false;
@@ -1694,7 +1694,7 @@ NATIVE(el_matches) {
   if (!n || !arg_text(vm, arg_at(args, argc, 0), &selector)) return false;
   dom::SelectorSet set(vm.allocator());
   uint32_t added = 0;
-  if (!set.parse(selector.view(), 0, &added, false)) return throw_dom(vm, "SyntaxError", "The selector is not valid.");
+  if (!set.parse(selector.view(), 0, &added, false)) [[unlikely]] return throw_dom(vm, "SyntaxError", "The selector is not valid.");
   *result = bool_value(set.matches_any(n, n));
   return true;
 }
@@ -1705,7 +1705,7 @@ NATIVE(el_closest) {
   if (!n || !arg_text(vm, arg_at(args, argc, 0), &selector)) return false;
   dom::SelectorSet set(vm.allocator());
   uint32_t added = 0;
-  if (!set.parse(selector.view(), 0, &added, false)) return throw_dom(vm, "SyntaxError", "The selector is not valid.");
+  if (!set.parse(selector.view(), 0, &added, false)) [[unlikely]] return throw_dom(vm, "SyntaxError", "The selector is not valid.");
   for (dom::Node* p = n; p && p->is_element(); p = p->parent) {
     if (set.matches_any(p, n)) {
       *result = node_value(impl(vm), p);
@@ -1748,9 +1748,9 @@ NATIVE(el_insert_adjacent_html) {
   if (!n || !arg_text(vm, arg_at(args, argc, 0), &where) || !arg_text(vm, arg_at(args, argc, 1), &html)) return false;
   const StringView w = where.view();
   dom::Node* parent = w.equals_ignore_case("beforebegin") || w.equals_ignore_case("afterend") ? n->parent : n;
-  if (!parent) return throw_dom(vm, "NoModificationAllowedError", "The element has no parent.");
+  if (!parent) [[unlikely]] return throw_dom(vm, "NoModificationAllowedError", "The element has no parent.");
   dom::Node* f = dom::parse_fragment(*n->owner, html.view(), parent->name.view());
-  if (!f) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!f) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   dom::DomError e;
   if (w.equals_ignore_case("beforebegin")) e = dom::insert_before(parent, f, n);
   else if (w.equals_ignore_case("afterbegin")) e = dom::insert_before(n, f, n->first_child);
@@ -1772,7 +1772,7 @@ NATIVE(el_insert_adjacent_element) {
   else if (w.equals_ignore_case("beforeend")) err = dom::append_child(n, e);
   else if (w.equals_ignore_case("afterend") && n->parent) err = dom::insert_before(n->parent, e, n->next);
   else return throw_dom(vm, "SyntaxError", "The position is not valid.");
-  if (err != dom::DomError::None) return throw_dom_error(vm, err);
+  if (err != dom::DomError::None) [[unlikely]] return throw_dom_error(vm, err);
   *result = args[1];
   return true;
 }
@@ -1782,7 +1782,7 @@ NATIVE(el_insert_adjacent_text) {
   String where(vm.allocator()), text(vm.allocator());
   if (!n || !arg_text(vm, arg_at(args, argc, 0), &where) || !arg_text(vm, arg_at(args, argc, 1), &text)) return false;
   dom::Node* t = n->owner->create_text(text.view());
-  if (!t) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!t) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   const StringView w = where.view();
   dom::DomError err;
   if (w.equals_ignore_case("beforebegin") && n->parent) err = dom::insert_before(n->parent, t, n);
@@ -1906,9 +1906,9 @@ NATIVE(doc_create_element) {
   JsString* tag_text = nullptr;
   if (!d || !vm.to_string(arg_at(args, argc, 0), &tag_text)) return false;   // (null is "null" and undefined is "undefined": both are names)
   tag.assign(tag_text->view());
-  if (!valid_tag_name(tag.view())) return throw_dom(vm, "InvalidCharacterError", "The tag name provided is not a valid name.");
+  if (!valid_tag_name(tag.view())) [[unlikely]] return throw_dom(vm, "InvalidCharacterError", "The tag name provided is not a valid name.");
   dom::Node* e = d->owner->create_element(tag.view());
-  if (!e) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!e) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   *result = node_value(impl(vm), e);
   return true;
 }
@@ -1919,14 +1919,14 @@ NATIVE(doc_create_element_ns) {
   if (!d || !arg_text(vm, arg_at(args, argc, 0), &ns) || !arg_text(vm, arg_at(args, argc, 1), &qname)) return false;
   const uint64_t colon = qname.view().find(':');
   const StringView local = colon == StringView::npos ? qname.view() : qname.view().substr(colon + 1);
-  if (!valid_tag_name(local) || (colon != StringView::npos && !valid_tag_name(qname.view().substr(0, colon)))) return throw_dom(vm, "InvalidCharacterError", "The tag name provided is not a valid name.");
+  if (!valid_tag_name(local) || (colon != StringView::npos && !valid_tag_name(qname.view().substr(0, colon)))) [[unlikely]] return throw_dom(vm, "InvalidCharacterError", "The tag name provided is not a valid name.");
   const Value ns_arg = arg_at(args, argc, 0);
   const bool has_ns = !ns_arg.is_nullish() && !ns.empty();
-  if (colon != StringView::npos && !has_ns) return throw_dom(vm, "NamespaceError", "The qualified name has a prefix but the namespace is null.");
+  if (colon != StringView::npos && !has_ns) [[unlikely]] return throw_dom(vm, "NamespaceError", "The qualified name has a prefix but the namespace is null.");
   const StringView prefix = colon == StringView::npos ? StringView() : qname.view().substr(0, colon);
-  if (prefix.equals("xml") && !ns.view().equals("http://www.w3.org/XML/1998/namespace")) return throw_dom(vm, "NamespaceError", "The prefix 'xml' is reserved for the XML namespace.");
+  if (prefix.equals("xml") && !ns.view().equals("http://www.w3.org/XML/1998/namespace")) [[unlikely]] return throw_dom(vm, "NamespaceError", "The prefix 'xml' is reserved for the XML namespace.");
   dom::Node* e = d->owner->create_element(local);
-  if (!e) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!e) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   const bool html = has_ns && ns.view().equals("http://www.w3.org/1999/xhtml");
   const bool xml_doc = !d->owner->content_type.empty();
   if (!html || xml_doc || colon != StringView::npos) {   // (an element of HTML in a page of HTML is the same as one made by createElement)
@@ -1943,7 +1943,7 @@ NATIVE(doc_create_text) {
   String text(vm.allocator());
   if (!d || !arg_text(vm, arg_at(args, argc, 0), &text)) return false;
   dom::Node* t = d->owner->create_text(text.view());
-  if (!t) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!t) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   *result = node_value(impl(vm), t);
   return true;
 }
@@ -1953,7 +1953,7 @@ NATIVE(doc_create_comment) {
   String text(vm.allocator());
   if (!d || !arg_text(vm, arg_at(args, argc, 0), &text)) return false;
   dom::Node* t = d->owner->create_comment(text.view());
-  if (!t) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!t) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   *result = node_value(impl(vm), t);
   return true;
 }
@@ -1962,7 +1962,7 @@ NATIVE(doc_create_fragment) {
   dom::Node* d = this_node(vm, self);
   if (!d) return false;
   dom::Node* f = d->owner->create_fragment();
-  if (!f) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!f) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   *result = node_value(impl(vm), f);
   return true;
 }
@@ -1987,11 +1987,11 @@ NATIVE(doc_get_by_id) {
 NATIVE(doc_import_node) {
   dom::Node* n = arg_node(vm, args, argc, 0);
   if (!n) return false;
-  if (n->type == dom::NodeType::Document) return throw_dom(vm, "NotSupportedError", "A document cannot be imported.");
+  if (n->type == dom::NodeType::Document) [[unlikely]] return throw_dom(vm, "NotSupportedError", "A document cannot be imported.");
   dom::Node* target = this_node(vm, self);
   if (!target) return false;
   dom::Node* copy = dom::clone_into(*target->owner, n, Vm::to_boolean(arg_at(args, argc, 1)));
-  if (!copy) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!copy) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   *result = node_value(impl(vm), copy);
   return true;
 }
@@ -2000,7 +2000,7 @@ NATIVE(doc_adopt_node) {
   dom::Node* n = arg_node(vm, args, argc, 0);
   dom::Node* target = this_node(vm, self);
   if (!n || !target) return false;
-  if (n->type == dom::NodeType::Document) return throw_dom(vm, "NotSupportedError", "A document cannot be adopted.");
+  if (n->type == dom::NodeType::Document) [[unlikely]] return throw_dom(vm, "NotSupportedError", "A document cannot be adopted.");
   if (n->owner == target->owner) dom::detach(n);
   else if (!adopt_node(vm, &n, *target->owner)) return false;
   *result = args[0];
@@ -2029,7 +2029,7 @@ bool write_impl(Vm& vm, const Value* args, uint32_t argc, bool newline) {
   dom::Node* body = c.doc.body();
   if (!body) return true;
   dom::Node* f = dom::parse_fragment(c.doc, text.view(), "body");
-  if (!f) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!f) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   return dom::append_child(body, f) == dom::DomError::None ? true : throw_dom_error(vm, dom::DomError::HierarchyRequest);
 }
 NATIVE(doc_write) { return write_impl(vm, args, argc, false); }
@@ -2049,7 +2049,7 @@ NATIVE(illegal_constructor) { return vm.throw_error(ErrorKind::TypeError, "Illeg
 // ends up on the element that is in the document.
 NATIVE(html_element_constructor) {
   dom::Node* n = self.is_object() ? node_of(self) : nullptr;
-  if (!n || !n->is_element()) return vm.throw_error(ErrorKind::TypeError, "Illegal constructor");
+  if (!n || !n->is_element()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal constructor");
   *result = self;
   Value upgrading;
   if (vm.get_named(Value::make_object(vm.global()), "__upgrading", &upgrading) && upgrading.is_object() && upgrading.as_object()->proto == self.as_object()->proto) {
@@ -2064,7 +2064,7 @@ NATIVE(html_element_constructor) {
 
 // new EventTarget(): an object that has listeners and can be dispatched to (and the base of the script classes that are event targets).
 NATIVE(event_target_constructor) {
-  if (!self.is_object() || self.as_object() == vm.global() || node_of(self)) return vm.throw_error(ErrorKind::TypeError, "Failed to construct 'EventTarget': Please use the 'new' operator.");
+  if (!self.is_object() || self.as_object() == vm.global() || node_of(self)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Failed to construct 'EventTarget': Please use the 'new' operator.");
   *result = self;
   return true;
 }
@@ -2075,7 +2075,7 @@ NATIVE(text_constructor) {
   JsString* data = nullptr;
   if (argc > 0 && !args[0].is_undefined() && !vm.to_string(args[0], &data)) return false;
   dom::Node* t = c.doc.create_text(data ? data->view() : StringView());
-  if (!t) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!t) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   *result = node_value(c, t);
   return true;
 }
@@ -2084,14 +2084,14 @@ NATIVE(comment_constructor) {
   JsString* data = nullptr;
   if (argc > 0 && !args[0].is_undefined() && !vm.to_string(args[0], &data)) return false;
   dom::Node* t = c.doc.create_comment(data ? data->view() : StringView());
-  if (!t) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!t) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   *result = node_value(c, t);
   return true;
 }
 NATIVE(fragment_constructor) {
   DomBindings::Impl& c = impl(vm);
   dom::Node* f = c.doc.create_fragment();
-  if (!f) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!f) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   *result = node_value(c, f);
   return true;
 }
@@ -2099,7 +2099,7 @@ NATIVE(fragment_constructor) {
 NATIVE(image_constructor) {
   DomBindings::Impl& c = impl(vm);
   dom::Node* img = c.doc.create_element("img");
-  if (!img) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!img) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   if (argc > 0 && args[0].is_number()) {
     String n(vm.allocator());
     n.append_uint(static_cast<uint64_t>(args[0].u.number));
@@ -2117,7 +2117,7 @@ NATIVE(image_constructor) {
 NATIVE(audio_constructor) {
   DomBindings::Impl& c = impl(vm);
   dom::Node* audio = c.doc.create_element("audio");
-  if (!audio) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!audio) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   if (argc > 0 && !args[0].is_undefined()) {
     String src(vm.allocator());
     if (!arg_text(vm, args[0], &src)) return false;
@@ -2133,7 +2133,7 @@ NATIVE(dom_parser_parse) {
   String html(vm.allocator());
   if (!arg_text(vm, arg_at(args, argc, 0), &html)) return false;
   dom::Document* d = c.host.parse_document(html.view());
-  if (!d) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!d) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   *result = node_value(c, d->root());
   return true;
 }
@@ -2184,14 +2184,14 @@ const HostClass kNodeHostClass = {"Node", node_get_property, node_set_property, 
 // element.attachShadow({ mode })
 NATIVE(el_attach_shadow) {
   dom::Node* n = this_node(vm, self);
-  if (!n || !n->is_element()) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!n || !n->is_element()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   const Value init = arg_at(args, argc, 0);
   Value mode;
-  if (!init.is_object() || !vm.get_named(init, "mode", &mode) || !mode.is_string() || !(mode.as_string()->view().equals("open") || mode.as_string()->view().equals("closed")))
+  if (!init.is_object() || !vm.get_named(init, "mode", &mode) || !mode.is_string() || !(mode.as_string()->view().equals("open") || mode.as_string()->view().equals("closed"))) [[unlikely]]
     return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'attachShadow' on 'Element': The provided value is not a valid enum value of type ShadowRootMode.");
-  if (n->shadow) return throw_dom(vm, "InvalidStateError", "Failed to execute 'attachShadow' on 'Element': Shadow root cannot be created on a host which already hosts a shadow tree.");
+  if (n->shadow) [[unlikely]] return throw_dom(vm, "InvalidStateError", "Failed to execute 'attachShadow' on 'Element': Shadow root cannot be created on a host which already hosts a shadow tree.");
   dom::Node* root = n->owner->create_fragment();
-  if (!root) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!root) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   root->shadow_host = n;
   root->shadow_closed = mode.as_string()->view().equals("closed");
   n->shadow = root;
@@ -2202,7 +2202,7 @@ NATIVE(el_attach_shadow) {
 
 NATIVE(slot_assigned_nodes) {
   dom::Node* n = this_node(vm, self);
-  if (!n) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!n) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   List<dom::Node*> nodes(vm.allocator());
   dom::slot_assigned_nodes(n, &nodes);
   JsObject* out = vm.new_array(static_cast<uint32_t>(nodes.count()));
@@ -2213,7 +2213,7 @@ NATIVE(slot_assigned_nodes) {
 
 NATIVE(slot_assigned_elements) {
   dom::Node* n = this_node(vm, self);
-  if (!n) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!n) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   List<dom::Node*> nodes(vm.allocator());
   dom::slot_assigned_nodes(n, &nodes);
   JsObject* out = vm.new_array(static_cast<uint32_t>(nodes.count()));
@@ -2363,7 +2363,7 @@ NATIVE(set_animated_style) {
   (void)self;
   dom::Node* n = node_of(arg_at(args, argc, 0));
   String text(vm.allocator());
-  if (!n || !n->is_element() || !arg_text(vm, arg_at(args, argc, 1), &text)) return vm.throw_error(ErrorKind::TypeError, "__set_animated_style: not an element");
+  if (!n || !n->is_element() || !arg_text(vm, arg_at(args, argc, 1), &text)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "__set_animated_style: not an element");
   if (n->animated.view().equals(text.view())) {
     *result = Value();
     return true;
@@ -2503,7 +2503,7 @@ JsObject* construct_element(void* user, JsObject* proto) {
       const StringView tag = c.tag_protos->props[i].key->view();
       if (tag.find('-') == StringView::npos) continue;
       dom::Node* e = c.doc.create_element(tag);
-      if (!e) return nullptr;
+      if (!e) [[unlikely]] return nullptr;
       JsObject* w = c.owner.wrap(e);
       if (w) {
         c.vm.barrier(w);

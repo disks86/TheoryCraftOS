@@ -303,7 +303,7 @@ class IImage {
     if (count == 0 || pixels.size() % count) return false;
     const uint64_t each = pixels.size() / count;
     for (uint32_t i = 0; i < count; ++i)
-      if (!write_subresource(level, first_layer + i, pixels.subview(uint64_t{i} * each, each))) return false;
+      if (!write_subresource(level, first_layer + i, pixels.subview(uint64_t{i} * each, each))) [[unlikely]] return false;
     return true;
   }
   // The same from the texels as an image of a packed 32-bit format keeps them in memory (1 or 2 bytes each, little endian, rows top to bottom, a layer after

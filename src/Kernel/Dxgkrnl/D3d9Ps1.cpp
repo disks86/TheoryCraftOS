@@ -45,11 +45,11 @@ uint8_t reg_type_of(uint32_t token) { return static_cast<uint8_t>(((token >> 28)
 NtStatus D3d9Program::compile_ps1(allocators::IAllocator& allocator, ConstByteView bytes, UniquePointer<D3d9Program>* out) {
   using Instr = Instruction;
   UniquePointer<D3d9Program> program = UniquePointer<D3d9Program>::make(allocator, allocator);
-  if (!program) return status::kNoMemory;
+  if (!program) [[unlikely]] return status::kNoMemory;
   ByteReader in(bytes);
   const uint32_t version = in.le32();
   const uint32_t minor = version & 0xFF;
-  if ((version >> 16) != 0xFFFF || ((version >> 8) & 0xFF) != 1 || minor > 4) return status::kNotSupported;
+  if ((version >> 16) != 0xFFFF || ((version >> 8) & 0xFF) != 1 || minor > 4) [[unlikely]] return status::kNotSupported;
   program->stage_ = graphics::ShaderStage::Fragment;
   program->major_ = 1;
   program->minor_ = minor;
@@ -64,33 +64,33 @@ NtStatus D3d9Program::compile_ps1(allocators::IAllocator& allocator, ConstByteVi
         *number = d.number;
         return status::kSuccess;
       }
-    if (program->defs_.count() >= 256) return status::kNotSupported;
+    if (program->defs_.count() >= 256) [[unlikely]] return status::kNotSupported;
     *number = static_cast<uint16_t>(2000 + program->defs_.count());
     return program->defs_.push_back({*number, {value, value, value, value}}) ? status::kSuccess : status::kNoMemory;
   };
 
   auto read_src = [&](ByteReader& p, Instr::Src* s) -> NtStatus {
     const uint32_t t = p.le32();
-    if (!p.ok()) return status::kInvalidParameter;
+    if (!p.ok()) [[unlikely]] return status::kInvalidParameter;
     s->number = static_cast<uint16_t>(t & 0x7FF);
     for (uint32_t i = 0; i < 4; ++i) s->swizzle[i] = static_cast<uint8_t>((t >> (16 + 2 * i)) & 3);
     s->modifier = static_cast<uint8_t>((t >> 24) & 0xF);
-    if (s->modifier > kModX2Neg && s->modifier != kModDz && s->modifier != kModDw) return status::kNotSupported;
-    if ((t >> 13) & 1) return status::kNotSupported;   // relative addressing
+    if (s->modifier > kModX2Neg && s->modifier != kModDz && s->modifier != kModDw) [[unlikely]] return status::kNotSupported;
+    if ((t >> 13) & 1) [[unlikely]] return status::kNotSupported;   // relative addressing
     switch (reg_type_of(t)) {
       case kTemp:
-        if (s->number >= (v14 ? 6u : 2u)) return status::kInvalidParameter;
+        if (s->number >= (v14 ? 6u : 2u)) [[unlikely]] return status::kInvalidParameter;
         s->type = kTemp;
         return status::kSuccess;
       case kInput:
-        if (s->number >= 2) return status::kInvalidParameter;
+        if (s->number >= 2) [[unlikely]] return status::kInvalidParameter;
         s->type = kInput, s->slot = static_cast<int8_t>(s->number);
         return status::kSuccess;
       case kConst:
         s->type = kConst;
         return status::kSuccess;   // (checked against the defs at the end)
       case kAddrTex:   // t#
-        if (s->number >= 2) return status::kNotSupported;
+        if (s->number >= 2) [[unlikely]] return status::kNotSupported;
         if (texture_written[s->number]) {
           s->type = kTemp, s->number = static_cast<uint16_t>(kTextureTempBase + s->number);
         } else {
@@ -103,7 +103,7 @@ NtStatus D3d9Program::compile_ps1(allocators::IAllocator& allocator, ConstByteVi
 
   auto read_dst = [&](ByteReader& p, Instr::Dst* d, uint32_t* raw_type, uint32_t* raw_number) -> NtStatus {
     const uint32_t t = p.le32();
-    if (!p.ok()) return status::kInvalidParameter;
+    if (!p.ok()) [[unlikely]] return status::kInvalidParameter;
     d->number = static_cast<uint16_t>(t & 0x7FF);
     d->mask = static_cast<uint8_t>((t >> 16) & 0xF);
     d->saturate = (((t >> 20) & 0xF) & 1) != 0;
@@ -113,7 +113,7 @@ NtStatus D3d9Program::compile_ps1(allocators::IAllocator& allocator, ConstByteVi
     *raw_type = reg_type_of(t);
     *raw_number = t & 0x7FF;
     if (*raw_type == kTemp) {
-      if (d->number >= (v14 ? 6u : 2u)) return status::kInvalidParameter;
+      if (d->number >= (v14 ? 6u : 2u)) [[unlikely]] return status::kInvalidParameter;
       d->type = kTemp;
       return status::kSuccess;
     }
@@ -121,20 +121,20 @@ NtStatus D3d9Program::compile_ps1(allocators::IAllocator& allocator, ConstByteVi
   };
 
   auto emit = [&](Instr& ins) -> NtStatus {
-    if (program->code_.count() >= kMaxInstructions) return status::kNotSupported;
+    if (program->code_.count() >= kMaxInstructions) [[unlikely]] return status::kNotSupported;
     return program->code_.push_back(ins) ? status::kSuccess : status::kNoMemory;
   };
 
   while (!in.at_end() && !ended) {
     const uint32_t token = in.le32();
-    if (!in.ok()) return status::kInvalidParameter;
+    if (!in.ok()) [[unlikely]] return status::kInvalidParameter;
     if (token == 0x0000FFFF) {
       ended = true;
       break;
     }
     const uint16_t op = static_cast<uint16_t>(token & 0xFFFF);   // (bit 30 is coissue: the pair runs one after the other here)
     if (op == kComment) {
-      if (!in.skip(uint64_t{(token >> 16) & 0x7FFF} * 4)) return status::kInvalidParameter;
+      if (!in.skip(uint64_t{(token >> 16) & 0x7FFF} * 4)) [[unlikely]] return status::kInvalidParameter;
       continue;
     }
     if (op == kPhase) continue;
@@ -142,8 +142,8 @@ NtStatus D3d9Program::compile_ps1(allocators::IAllocator& allocator, ConstByteVi
       const uint32_t reg = in.le32();
       float v[4];
       for (float& f : v) f = __builtin_bit_cast(float, in.le32());
-      if (!in.ok() || reg_type_of(reg) != kConst) return status::kNotSupported;
-      if (program->defs_.count() >= 256 || !program->defs_.push_back({static_cast<uint16_t>(reg & 0x7FF), {v[0], v[1], v[2], v[3]}})) return status::kNoMemory;
+      if (!in.ok() || reg_type_of(reg) != kConst) [[unlikely]] return status::kNotSupported;
+      if (program->defs_.count() >= 256 || !program->defs_.push_back({static_cast<uint16_t>(reg & 0x7FF), {v[0], v[1], v[2], v[3]}})) [[unlikely]] return status::kNoMemory;
       continue;
     }
     if (op == kNop) continue;
@@ -161,12 +161,12 @@ NtStatus D3d9Program::compile_ps1(allocators::IAllocator& allocator, ConstByteVi
         for (const auto& a : kArith)
           if (a.op == op) sources = a.sources;
         s = read_dst(in, &ins.dst, &raw_type, &raw_number);
-        if (s != status::kSuccess) return s;
-        if (raw_type != kTemp) return status::kNotSupported;   // (the result goes to a temporary; r0 is the colour)
+        if (s != status::kSuccess) [[unlikely]] return s;
+        if (raw_type != kTemp) [[unlikely]] return status::kNotSupported;   // (the result goes to a temporary; r0 is the colour)
         for (uint32_t i = 0; i < sources; ++i) {
           s = read_src(in, &ins.src[i]);
-          if (s != status::kSuccess) return s;
-          if (ins.src[i].modifier == kModDz || ins.src[i].modifier == kModDw) return status::kNotSupported;
+          if (s != status::kSuccess) [[unlikely]] return s;
+          if (ins.src[i].modifier == kModDz || ins.src[i].modifier == kModDw) [[unlikely]] return status::kNotSupported;
         }
         ins.src_count = static_cast<uint8_t>(sources);
         if (op == kCndOp) {
@@ -176,37 +176,37 @@ NtStatus D3d9Program::compile_ps1(allocators::IAllocator& allocator, ConstByteVi
           compare.dst.type = kTemp, compare.dst.number = kScratchTemp;
           uint16_t half = 0;
           s = literal(0.5f, &half);
-          if (s != status::kSuccess) return s;
+          if (s != status::kSuccess) [[unlikely]] return s;
           compare.src[0].type = kConst, compare.src[0].number = half;
           compare.src[1] = ins.src[0];
           compare.src_count = 2;
           s = emit(compare);
-          if (s != status::kSuccess) return s;
+          if (s != status::kSuccess) [[unlikely]] return s;
           ins.op = kSelect;
           ins.src[0] = Instr::Src();
           ins.src[0].type = kTemp, ins.src[0].number = kScratchTemp;
           // (the select reads the mask; b and c are the original second and third sources)
         }
         s = emit(ins);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         break;
       }
       case kTexCoord: {   // 1.0 - 1.3 `texcoord tN`; 1.4 `texcrd rN, tM`
         s = read_dst(in, &ins.dst, &raw_type, &raw_number);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         uint16_t one = 0;
         s = literal(1.0f, &one);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         Instr copy;
         copy.op = kMov;
         Instr::Src coordinate;
         if (v14) {
-          if (raw_type != kTemp) return status::kNotSupported;
+          if (raw_type != kTemp) [[unlikely]] return status::kNotSupported;
           s = read_src(in, &coordinate);
-          if (s != status::kSuccess) return s;
+          if (s != status::kSuccess) [[unlikely]] return s;
           copy.dst = ins.dst;
         } else {
-          if (raw_type != kAddrTex || raw_number >= 2) return status::kNotSupported;
+          if (raw_type != kAddrTex || raw_number >= 2) [[unlikely]] return status::kNotSupported;
           coordinate.type = kAddrTex, coordinate.slot = static_cast<int8_t>(2 + raw_number);
           copy.dst.type = kTemp, copy.dst.number = static_cast<uint16_t>(kTextureTempBase + raw_number);
           texture_written[raw_number] = true;
@@ -215,7 +215,7 @@ NtStatus D3d9Program::compile_ps1(allocators::IAllocator& allocator, ConstByteVi
         copy.src[0] = coordinate;
         copy.src_count = 1;
         s = emit(copy);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         Instr w;   // (w is 1)
         w.op = kMov;
         w.dst = copy.dst;
@@ -223,12 +223,12 @@ NtStatus D3d9Program::compile_ps1(allocators::IAllocator& allocator, ConstByteVi
         w.src[0].type = kConst, w.src[0].number = one;
         w.src_count = 1;
         s = emit(w);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         break;
       }
       case kTexKillOp: {
         const uint32_t t = in.le32();
-        if (!in.ok()) return status::kInvalidParameter;
+        if (!in.ok()) [[unlikely]] return status::kInvalidParameter;
         const uint32_t type = reg_type_of(t), number = t & 0x7FF;
         if (type == kTemp && number < (v14 ? 6u : 2u)) {
           ins.src[0].type = kTemp, ins.src[0].number = static_cast<uint16_t>(number);
@@ -240,25 +240,25 @@ NtStatus D3d9Program::compile_ps1(allocators::IAllocator& allocator, ConstByteVi
         }
         ins.src_count = 1;
         s = emit(ins);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         break;
       }
       case kTexOp: {   // 1.0 - 1.3 `tex tN`; 1.4 `texld rN, tM`
         s = read_dst(in, &ins.dst, &raw_type, &raw_number);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         ins.op = kTexLd;
         uint32_t stage = 0;
         if (v14) {
-          if (raw_type != kTemp || raw_number >= graphics::kBaseTextureUnits) return status::kNotSupported;
+          if (raw_type != kTemp || raw_number >= graphics::kBaseTextureUnits) [[unlikely]] return status::kNotSupported;
           stage = raw_number;
           s = read_src(in, &ins.src[0]);
-          if (s != status::kSuccess) return s;
+          if (s != status::kSuccess) [[unlikely]] return s;
           if (ins.src[0].modifier == kModDz || ins.src[0].modifier == kModDw) {
             ins.control = 1;   // projective: the divisor is the last component of the swizzle
             ins.src[0].modifier = kModNone;
           }
         } else {
-          if (raw_type != kAddrTex || raw_number >= graphics::kBaseTextureUnits) return status::kNotSupported;
+          if (raw_type != kAddrTex || raw_number >= graphics::kBaseTextureUnits) [[unlikely]] return status::kNotSupported;
           stage = raw_number;
           ins.src[0].type = kAddrTex, ins.src[0].slot = static_cast<int8_t>(2 + stage);
           ins.dst.type = kTemp, ins.dst.number = static_cast<uint16_t>(kTextureTempBase + stage);
@@ -269,13 +269,13 @@ NtStatus D3d9Program::compile_ps1(allocators::IAllocator& allocator, ConstByteVi
         ins.src_count = 2;
         program->uses_textures_ = true;
         s = emit(ins);
-        if (s != status::kSuccess) return s;
+        if (s != status::kSuccess) [[unlikely]] return s;
         break;
       }
       default: return status::kNotSupported;
     }
   }
-  if (!ended) return status::kInvalidParameter;
+  if (!ended) [[unlikely]] return status::kInvalidParameter;
 
   // The constants read must exist; then the result.
   for (const Instr& ins : program->code_.view())
@@ -285,7 +285,7 @@ NtStatus D3d9Program::compile_ps1(allocators::IAllocator& allocator, ConstByteVi
       bool defined = src.number < kPushConstantRegisters;
       for (const Def& d : program->defs_.view())
         if (d.number == src.number) defined = true;
-      if (!defined) return status::kNotSupported;
+      if (!defined) [[unlikely]] return status::kNotSupported;
     }
   Instr result;
   result.op = kMov;
@@ -293,7 +293,7 @@ NtStatus D3d9Program::compile_ps1(allocators::IAllocator& allocator, ConstByteVi
   result.src[0].type = kTemp, result.src[0].number = 0;
   result.src_count = 1;
   const NtStatus s = emit(result);
-  if (s != status::kSuccess) return s;
+  if (s != status::kSuccess) [[unlikely]] return s;
   program->count_temps();
   *out = util::move(program);
   return status::kSuccess;

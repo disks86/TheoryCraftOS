@@ -239,7 +239,7 @@ extern "C" kernel::Frame* tcos_interrupt_dispatch(kernel::Frame* frame) {
   const kernel::HandlerSlot slot = kernel::g_handlers[vector];
   if (slot.handler) return slot.handler(frame, slot.context);
   if (vector < 32 && (frame->cs & 3) == 3 && kernel::g_user_fault_handler) return kernel::g_user_fault_handler(frame);      // a user program's fault is its own, not the kernel's
-  if (vector < 32) kernel::panic(kernel::exception_name(vector), frame);
+  if (vector < 32) [[unlikely]] kernel::panic(kernel::exception_name(vector), frame);
   // An interrupt nobody asked for (a stray firmware timer, spurious): acknowledge and go on.
   kernel::apic::acknowledge_stray(vector);
   return frame;

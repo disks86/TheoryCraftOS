@@ -37,9 +37,9 @@ uint32_t block_entries_offset(uint32_t block_size) { return align8(0x28 + 2 * (b
 // Replaces `remove` bytes at `at` with `insert`.
 bool splice(ByteBuffer* buffer, uint32_t at, uint32_t remove, ConstByteView insert, allocators::IAllocator& allocator) {
   ConstByteView view = buffer->view();
-  if (at > view.size() || remove > view.size() - at) return false;
+  if (at > view.size() || remove > view.size() - at) [[unlikely]] return false;
   ByteBuffer next(allocator);
-  if (!next.append(view.first(at)) || !next.append(insert) || !next.append(view.subview(at + remove))) return false;
+  if (!next.append(view.first(at)) || !next.append(insert) || !next.append(view.subview(at + remove))) [[unlikely]] return false;
   buffer->clear();
   return buffer->append(next.view());
 }
@@ -48,7 +48,7 @@ bool splice(ByteBuffer* buffer, uint32_t at, uint32_t remove, ConstByteView inse
 bool make_entry(ByteBuffer* out, uint64_t file_ref, ConstByteView key, bool has_child, uint64_t child, bool last) {
   const uint32_t length = align8(16 + static_cast<uint32_t>(key.size()) + (has_child ? 8 : 0));
   out->clear();
-  if (!out->put_zeros(length)) return false;
+  if (!out->put_zeros(length)) [[unlikely]] return false;
   ByteView e = out->writable_view();
   wr64(e, 0, file_ref);
   wr16(e, 8, length);
@@ -67,9 +67,9 @@ bool make_entry(ByteBuffer* out, uint64_t file_ref, ConstByteView key, bool has_
 Status NtfsFileSystem::touch_volume_flag(bool dirty) {
   Record record(allocator_);
   Status s = read_record(kRecVolume, &record);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Attr a;
-  if (attr_find(record, kAttrVolumeInformation, "", &a) != Status::Ok || a.nonresident || a.value_length < 12) return Status::Corrupt;
+  if (attr_find(record, kAttrVolumeInformation, "", &a) != Status::Ok || a.nonresident || a.value_length < 12) [[unlikely]] return Status::Corrupt;
   const uint32_t flags = rd16(record.bytes(), a.value_offset + 10);
   wr16(record.bytes(), a.value_offset + 10, dirty ? (flags | kVolumeDirty) : (flags & ~kVolumeDirty));
   return write_record(record);
@@ -77,10 +77,10 @@ Status NtfsFileSystem::touch_volume_flag(bool dirty) {
 
 // Called before anything changes: the volume is marked dirty until flush().
 Status NtfsFileSystem::begin_write() {
-  if (!writable_) return Status::ReadOnly;
+  if (!writable_) [[unlikely]] return Status::ReadOnly;
   if (!dirty_set_) {
     const Status s = touch_volume_flag(true);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     dirty_set_ = true;
   }
   return Status::Ok;
@@ -105,9 +105,9 @@ Status NtfsFileSystem::bitmap_scan(uint64_t from, uint64_t to, bool want_set, ui
     const uint64_t first_byte = bit / 8, last_byte = (to + 7) / 8;
     uint64_t n = last_byte - first_byte;
     if (n > buffer.size()) n = buffer.size();
-    if (first_byte + n > bitmap_size_) return Status::Corrupt;
+    if (first_byte + n > bitmap_size_) [[unlikely]] return Status::Corrupt;
     const Status s = read_runs(bitmap_runs_, first_byte, buffer.first(n));
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     for (uint64_t i = 0; i < n; ++i) {
       const uint8_t b = buffer[i];
       const uint64_t base = (first_byte + i) * 8;
@@ -135,7 +135,7 @@ Status NtfsFileSystem::bitmap_scan(uint64_t from, uint64_t to, bool want_set, ui
 // Marks clusters used or free. Changing a bit that already has the value (a double allocation or free) is Corrupt and changes nothing more.
 Status NtfsFileSystem::bitmap_update(uint64_t first, uint64_t count, bool used) {
   if (count == 0) return Status::Ok;
-  if (first >= cluster_count_ || count > cluster_count_ - first) return Status::Corrupt;
+  if (first >= cluster_count_ || count > cluster_count_ - first) [[unlikely]] return Status::Corrupt;
   const uint64_t volume = first_block_ * block_size_ + first * cluster_bytes_;   // (where the clusters are on the device)
   if (used) discard_.reused_bytes(volume, count * cluster_bytes_, block_size_);
   uint8_t storage[4096];
@@ -147,17 +147,17 @@ Status NtfsFileSystem::bitmap_update(uint64_t first, uint64_t count, bool used) 
     uint64_t chunk_end = (byte0 + buffer.size()) * 8;
     if (chunk_end > end) chunk_end = end;
     const uint64_t n = (chunk_end + 7) / 8 - byte0;
-    if (byte0 + n > bitmap_size_) return Status::Corrupt;
+    if (byte0 + n > bitmap_size_) [[unlikely]] return Status::Corrupt;
     Status s = read_runs(bitmap_runs_, byte0, buffer.first(n));
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     for (uint64_t b = pos; b < chunk_end; ++b) {
       uint8_t& cell = buffer[b / 8 - byte0];
       const uint8_t mask = static_cast<uint8_t>(1u << (b % 8));
-      if (((cell & mask) != 0) == used) return Status::Corrupt;
+      if (((cell & mask) != 0) == used) [[unlikely]] return Status::Corrupt;
       cell ^= mask;
     }
     s = write_runs(bitmap_runs_, byte0, ConstByteView(buffer).first(n));
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     pos = chunk_end;
   }
   if (free_known_) free_clusters_ = used ? free_clusters_ - count : free_clusters_ + count;
@@ -170,7 +170,7 @@ Status NtfsFileSystem::bitmap_update(uint64_t first, uint64_t count, bool used) 
 
 // Takes the first free run at or after `hint` (wrapping around once), at most `want` clusters long.
 Status NtfsFileSystem::allocate_run(uint64_t hint, uint64_t want, uint64_t* lcn, uint64_t* got) {
-  if (want == 0) return Status::InvalidArgument;
+  if (want == 0) [[unlikely]] return Status::InvalidArgument;
   if (hint >= cluster_count_) hint = 0;
   for (int pass = 0; pass < 2; ++pass) {
     const uint64_t from = pass == 0 ? hint : 0, to = pass == 0 ? cluster_count_ : hint;
@@ -241,7 +241,7 @@ Status NtfsFileSystem::extend_runs(RunList* runs, uint64_t extra, RunList* fresh
     run.vcn = vcn;
     run.length = got;
     run.lcn = lcn;
-    if (!fresh->push_back(run)) {
+    if (!fresh->push_back(run)) [[unlikely]] {
       bitmap_update(lcn, got, false);
       free_runs(*fresh);
       return Status::OutOfMemory;
@@ -254,7 +254,7 @@ Status NtfsFileSystem::extend_runs(RunList* runs, uint64_t extra, RunList* fresh
         merged = true;
       }
     }
-    if (!merged && !runs->push_back(run)) {
+    if (!merged && !runs->push_back(run)) [[unlikely]] {
       free_runs(*fresh);
       return Status::OutOfMemory;
     }
@@ -271,7 +271,7 @@ Status NtfsFileSystem::cut_runs(RunList* runs, uint64_t keep, RunList* freed) {
     Run& last = runs->operator[](runs->count() - 1);
     if (last.vcn + last.length <= keep) break;
     if (last.vcn >= keep) {
-      if (last.lcn != kHole && !freed->push_back(last)) return Status::OutOfMemory;
+      if (last.lcn != kHole && !freed->push_back(last)) [[unlikely]] return Status::OutOfMemory;
       runs->remove_at(runs->count() - 1);
       continue;
     }
@@ -281,7 +281,7 @@ Status NtfsFileSystem::cut_runs(RunList* runs, uint64_t keep, RunList* freed) {
       cut.vcn = keep;
       cut.length = last.length - kept;
       cut.lcn = last.lcn + kept;
-      if (!freed->push_back(cut)) return Status::OutOfMemory;
+      if (!freed->push_back(cut)) [[unlikely]] return Status::OutOfMemory;
     }
     last.length = kept;
     break;
@@ -296,17 +296,17 @@ Status NtfsFileSystem::cut_runs(RunList* runs, uint64_t keep, RunList* freed) {
 Status NtfsFileSystem::stream_store(Stream& stream) {
   Record record(allocator_);
   Status s = read_record(stream.record, &record);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Attr a;
   s = attr_find(record, stream.type, stream.name, &a);
   if (s != Status::Ok) return s == Status::NotFound ? Status::Corrupt : s;
-  if (!a.nonresident) return Status::Corrupt;
+  if (!a.nonresident) [[unlikely]] return Status::Corrupt;
   const uint32_t header = a.runs_offset - a.offset;
   ByteBuffer pairs(allocator_);
-  if (!encode_runs(stream.runs, &pairs)) return Status::OutOfMemory;
+  if (!encode_runs(stream.runs, &pairs)) [[unlikely]] return Status::OutOfMemory;
   const uint32_t length = align8(header + static_cast<uint32_t>(pairs.size()));
   ByteBuffer next(allocator_);
-  if (!next.append(record.bytes().subview(a.offset, header)) || !next.append(pairs.view()) || !next.put_zeros(length - header - pairs.size()))
+  if (!next.append(record.bytes().subview(a.offset, header)) || !next.append(pairs.view()) || !next.put_zeros(length - header - pairs.size())) [[unlikely]]
     return Status::OutOfMemory;
   ByteView n = next.writable_view();
   const uint64_t clusters = runs_end(stream.runs);
@@ -322,7 +322,7 @@ Status NtfsFileSystem::stream_store(Stream& stream) {
     wr64(n, 0x40, stored * cluster_bytes_);
   }
   s = attr_replace(record, a, next.view());
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   return write_record(record);
 }
 
@@ -330,37 +330,37 @@ Status NtfsFileSystem::stream_store(Stream& stream) {
 Status NtfsFileSystem::stream_convert(Stream& stream) {
   Record record(allocator_);
   Status s = read_record(stream.record, &record);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Attr a;
   s = attr_find(record, stream.type, stream.name, &a);
   if (s != Status::Ok) return s == Status::NotFound ? Status::Corrupt : s;
-  if (a.nonresident) return Status::Corrupt;
+  if (a.nonresident) [[unlikely]] return Status::Corrupt;
   const uint64_t clusters = (a.value_length + cluster_bytes_ - 1) / cluster_bytes_;
   RunList runs(allocator_), fresh(allocator_);
   if (clusters) {
     s = extend_runs(&runs, clusters, &fresh);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     ByteBuffer padded(allocator_);
-    if (!padded.append(record.bytes().subview(a.value_offset, a.value_length)) || !padded.put_zeros(clusters * cluster_bytes_ - a.value_length)) {
+    if (!padded.append(record.bytes().subview(a.value_offset, a.value_length)) || !padded.put_zeros(clusters * cluster_bytes_ - a.value_length)) [[unlikely]] {
       free_runs(fresh);
       return Status::OutOfMemory;
     }
     s = write_runs(runs, 0, padded.view());
-    if (s != Status::Ok) {
+    if (s != Status::Ok) [[unlikely]] {
       free_runs(fresh);
       return s;
     }
   }
   ByteBuffer pairs(allocator_);
   uint32_t name_length = a.name_length;
-  if (!encode_runs(runs, &pairs)) {
+  if (!encode_runs(runs, &pairs)) [[unlikely]] {
     free_runs(fresh);
     return Status::OutOfMemory;
   }
   const uint32_t header = align8(0x40 + 2 * name_length);
   const uint32_t length = align8(header + static_cast<uint32_t>(pairs.size()));
   ByteBuffer next(allocator_);
-  if (!next.put_zeros(header) || !next.append(pairs.view()) || !next.put_zeros(length - header - pairs.size())) {
+  if (!next.put_zeros(header) || !next.append(pairs.view()) || !next.put_zeros(length - header - pairs.size())) [[unlikely]] {
     free_runs(fresh);
     return Status::OutOfMemory;
   }
@@ -381,7 +381,7 @@ Status NtfsFileSystem::stream_convert(Stream& stream) {
   for (uint32_t i = 0; i < name_length; ++i) wr16(n, 0x40 + 2 * i, rd16(record.bytes(), a.name_offset + 2 * i));
   s = attr_replace(record, a, next.view());
   if (s == Status::Ok) s = write_record(record);
-  if (s != Status::Ok) {
+  if (s != Status::Ok) [[unlikely]] {
     free_runs(fresh);
     return s;
   }
@@ -394,17 +394,17 @@ Status NtfsFileSystem::stream_convert(Stream& stream) {
 // Sets the length of a stream: cutting it, or adding zeros (cheaply: past the initialized size reads as zeros; `initialize` writes them
 // out, which the metadata streams need).
 Status NtfsFileSystem::stream_resize(Stream& stream, uint64_t new_size, bool initialize) {
-  if (stream.flags & (kStreamCompressed | kStreamEncrypted)) return Status::Unsupported;
-  if (!stream.in_base) return Status::Unsupported;
+  if (stream.flags & (kStreamCompressed | kStreamEncrypted)) [[unlikely]] return Status::Unsupported;
+  if (!stream.in_base) [[unlikely]] return Status::Unsupported;
   if (stream.resident) {
     if (new_size == stream.size) return Status::Ok;
     Record record(allocator_);
     Status s = read_record(stream.record, &record);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     Attr a;
     s = attr_find(record, stream.type, stream.name, &a);
     if (s != Status::Ok) return s == Status::NotFound ? Status::Corrupt : s;
-    if (a.nonresident) return Status::Corrupt;
+    if (a.nonresident) [[unlikely]] return Status::Corrupt;
     s = new_size > 0xFFFFFF ? Status::NoSpace : resident_resize(record, a, static_cast<uint32_t>(new_size));
     if (s == Status::Ok) {
       s = write_record(record);
@@ -413,12 +413,12 @@ Status NtfsFileSystem::stream_resize(Stream& stream, uint64_t new_size, bool ini
     }
     if (s != Status::NoSpace || (stream.type != kAttrData && stream.type != kAttrBitmap)) return s;
     s = stream_convert(stream);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   }
   if (new_size == stream.size && !initialize) return Status::Ok;
   RunList saved(allocator_), fresh(allocator_), freed(allocator_);
   Status s = copy_runs(stream.runs, &saved);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   const uint64_t old_size = stream.size, old_initialized = stream.initialized, old_allocated = stream.allocated;
   const uint64_t have = runs_end(stream.runs), need = (new_size + cluster_bytes_ - 1) / cluster_bytes_;
   if (need > have) s = extend_runs(&stream.runs, need - have, &fresh);
@@ -430,7 +430,7 @@ Status NtfsFileSystem::stream_resize(Stream& stream, uint64_t new_size, bool ini
     stream.initialized = initialize ? new_size : (stream.initialized < new_size ? stream.initialized : new_size);
     s = stream_store(stream);
   }
-  if (s != Status::Ok) {
+  if (s != Status::Ok) [[unlikely]] {
     if (!fresh.view().empty()) free_runs(fresh);
     copy_runs(saved, &stream.runs);
     stream.size = old_size;
@@ -445,7 +445,7 @@ Status NtfsFileSystem::stream_resize(Stream& stream, uint64_t new_size, bool ini
 Status NtfsFileSystem::fill_holes(Stream& stream, uint64_t first_vcn, uint64_t last_vcn) {
   RunList saved(allocator_), fresh(allocator_);
   Status s = copy_runs(stream.runs, &saved);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   uint64_t vcn = first_vcn;
   while (s == Status::Ok && vcn <= last_vcn) {
     const Run* run = run_for(stream.runs, vcn);
@@ -531,17 +531,17 @@ Status NtfsFileSystem::fill_holes(Stream& stream, uint64_t first_vcn, uint64_t l
 
 // Writes inside the stream (callers grow it first).
 Status NtfsFileSystem::stream_write(Stream& stream, uint64_t offset, ConstByteView data) {
-  if (offset > stream.size || data.size() > stream.size - offset) return Status::InvalidArgument;
-  if (stream.flags & (kStreamCompressed | kStreamEncrypted)) return Status::Unsupported;
+  if (offset > stream.size || data.size() > stream.size - offset) [[unlikely]] return Status::InvalidArgument;
+  if (stream.flags & (kStreamCompressed | kStreamEncrypted)) [[unlikely]] return Status::Unsupported;
   if (data.empty()) return Status::Ok;
   if (stream.resident) {
     Record record(allocator_);
     Status s = read_record(stream.record, &record);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     Attr a;
     s = attr_find(record, stream.type, stream.name, &a);
     if (s != Status::Ok) return s == Status::NotFound ? Status::Corrupt : s;
-    if (a.nonresident || a.value_length != stream.size) return Status::Corrupt;
+    if (a.nonresident || a.value_length != stream.size) [[unlikely]] return Status::Corrupt;
     record.bytes().subview(a.value_offset + offset, data.size()).copy_from(data);
     return write_record(record);
   }
@@ -550,20 +550,20 @@ Status NtfsFileSystem::stream_write(Stream& stream, uint64_t offset, ConstByteVi
   bool holes = false;
   for (uint64_t vcn = offset / cluster_bytes_; vcn <= (end - 1) / cluster_bytes_;) {
     const Run* run = run_for(stream.runs, vcn);
-    if (!run) return Status::Corrupt;
+    if (!run) [[unlikely]] return Status::Corrupt;
     if (run->lcn == kHole) holes = true;
     vcn = run->vcn + run->length;
   }
   if (holes) {
     s = fill_holes(stream, offset / cluster_bytes_, (end - 1) / cluster_bytes_);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   }
   if (offset > stream.initialized) {  // what lies between the old end of the data and the new must read as zeros
     s = zero_runs(stream.runs, stream.initialized, offset);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   }
   s = write_runs(stream.runs, offset, data);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (end > stream.initialized) {
     stream.initialized = end;
     s = stream_store(stream);
@@ -577,17 +577,17 @@ Status NtfsFileSystem::stream_write(Stream& stream, uint64_t offset, ConstByteVi
 Status NtfsFileSystem::grow_mft() {
   Record mft(allocator_);
   Status s = read_record(kRecMft, &mft);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Stream data(allocator_);
   s = stream_open(mft, kAttrData, "", &data);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   uint64_t extra = uint64_t{64} * record_size_;
   extra = (extra + cluster_bytes_ - 1) / cluster_bytes_ * cluster_bytes_;
-  if (data.size > (uint64_t{1} << 32) * record_size_ - extra) return Status::NoSpace;
+  if (data.size > (uint64_t{1} << 32) * record_size_ - extra) [[unlikely]] return Status::NoSpace;
   s = stream_resize(data, data.size + extra, true);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   s = copy_runs(data.runs, &mft_runs_);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   mft_size_ = data.size;
   Stream bitmap(allocator_);
   s = stream_open_number(kRecMft, kAttrBitmap, "", &bitmap);
@@ -595,7 +595,7 @@ Status NtfsFileSystem::grow_mft() {
   const uint64_t needed = align8(static_cast<uint32_t>((mft_size_ / record_size_ + 7) / 8));
   if (bitmap.size < needed) {
     s = stream_resize(bitmap, needed, true);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   }
   epoch_++;
   return Status::Ok;
@@ -620,7 +620,7 @@ Status NtfsFileSystem::allocate_record(Record* out) {
         uint64_t got = 0;
         s = stream_read(bitmap, byte, buffer.first(buffer_size), &got);
         if (s != Status::Ok) return s;
-        if (got != buffer_size) return Status::Corrupt;
+        if (got != buffer_size) [[unlikely]] return Status::Corrupt;
       }
       uint8_t& cell = buffer[byte - buffer_start];
       const uint8_t mask = static_cast<uint8_t>(1u << (number % 8));
@@ -643,7 +643,7 @@ Status NtfsFileSystem::allocate_record(Record* out) {
 Status NtfsFileSystem::release_record(uint64_t number) {
   Record record(allocator_);
   Status s = read_record(number, &record, false);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   ByteView data = record.bytes();
   uint16_t sequence = static_cast<uint16_t>(rd16(data, 0x10) + 1);
   if (sequence == 0) sequence = 1;
@@ -651,15 +651,15 @@ Status NtfsFileSystem::release_record(uint64_t number) {
   wr16(data, 0x12, 0);
   wr16(data, 0x16, rd16(data, 0x16) & ~(kRecordInUse | kRecordDirectory));
   s = write_record(record);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Stream bitmap(allocator_);
   s = stream_open_number(kRecMft, kAttrBitmap, "", &bitmap);
   if (s != Status::Ok) return s == Status::NotFound ? Status::Corrupt : s;
   uint8_t cell = 0;
   uint64_t got = 0;
   s = stream_read(bitmap, number / 8, ByteView(&cell, 1), &got);
-  if (s != Status::Ok) return s;
-  if (got != 1) return Status::Corrupt;
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (got != 1) [[unlikely]] return Status::Corrupt;
   cell &= static_cast<uint8_t>(~(1u << (number % 8)));
   return stream_write(bitmap, number / 8, ConstByteView(&cell, 1));
 }
@@ -671,14 +671,14 @@ Status NtfsFileSystem::index_store(IndexCtx& ctx, IndexNode& node) {
   if (node.root) {
     Record record(allocator_);
     Status s = read_record(ctx.dir, &record);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     Attr a;
     s = attr_find(record, kAttrIndexRoot, "$I30", &a);
     if (s != Status::Ok) return s == Status::NotFound ? Status::Corrupt : s;
-    if (a.nonresident || a.value_length < 0x20) return Status::Corrupt;
+    if (a.nonresident || a.value_length < 0x20) [[unlikely]] return Status::Corrupt;
     const uint32_t length = 0x20 + static_cast<uint32_t>(node.entries.size());
     s = resident_resize(record, a, length);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     ByteView value = record.bytes().subview(a.value_offset, length);
     wr32(value, 0x10, 0x10);
     wr32(value, 0x14, 0x10 + static_cast<uint32_t>(node.entries.size()));
@@ -689,17 +689,17 @@ Status NtfsFileSystem::index_store(IndexCtx& ctx, IndexNode& node) {
   }
   ByteBuffer raw(allocator_);
   const Status s = build_block(ctx, node, &raw);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   return stream_write(ctx.alloc, node.vcn * ctx.vcn_unit, raw.view());
 }
 
 // The index block as it goes on the medium (entries, header, multi sector protection).
 Status NtfsFileSystem::build_block(IndexCtx& ctx, IndexNode& node, ByteBuffer* raw_out) {
   const uint32_t eo = block_entries_offset(ctx.block_size);
-  if (node.entries.size() > ctx.block_size - 0x18 - eo) return Status::NoSpace;
+  if (node.entries.size() > ctx.block_size - 0x18 - eo) [[unlikely]] return Status::NoSpace;
   ByteBuffer& raw = *raw_out;
   raw.clear();
-  if (!raw.put_zeros(ctx.block_size)) return Status::OutOfMemory;
+  if (!raw.put_zeros(ctx.block_size)) [[unlikely]] return Status::OutOfMemory;
   ByteView b = raw.writable_view();
   const uint32_t usa_count = ctx.block_size / kFixupUnit + 1;
   b[0] = 'I';
@@ -728,14 +728,14 @@ Status NtfsFileSystem::build_block(IndexCtx& ctx, IndexNode& node, ByteBuffer* r
 
 // Takes an index block (reusing a free one, else growing the allocation); its VCN is returned and its content is the caller's to write.
 Status NtfsFileSystem::index_new_block(IndexCtx& ctx, uint64_t* vcn) {
-  if (!ctx.has_alloc || !ctx.has_bitmap) return Status::Corrupt;
+  if (!ctx.has_alloc || !ctx.has_bitmap) [[unlikely]] return Status::Corrupt;
   Status s = Status::Ok;
   const uint64_t blocks = ctx.alloc.size / ctx.block_size;
   ByteBuffer bits(allocator_);
-  if (!bits.put_zeros(ctx.bitmap.size)) return Status::OutOfMemory;
+  if (!bits.put_zeros(ctx.bitmap.size)) [[unlikely]] return Status::OutOfMemory;
   uint64_t got = 0;
   s = stream_read(ctx.bitmap, 0, bits.writable_view(), &got);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   uint64_t index = blocks;
   for (uint64_t i = 0; i < blocks && i / 8 < bits.size(); ++i) {
     if (!((bits.view()[i / 8] >> (i % 8)) & 1)) {
@@ -745,28 +745,28 @@ Status NtfsFileSystem::index_new_block(IndexCtx& ctx, uint64_t* vcn) {
   }
   if (index == blocks) {
     s = stream_resize(ctx.alloc, ctx.alloc.size + ctx.block_size, true);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   }
   if (index / 8 >= ctx.bitmap.size) {
     s = stream_resize(ctx.bitmap, align8(static_cast<uint32_t>(index / 8 + 1)), true);
-    if (s != Status::Ok) return s;
-    if (!bits.put_zeros(ctx.bitmap.size - bits.size())) return Status::OutOfMemory;
+    if (s != Status::Ok) [[unlikely]] return s;
+    if (!bits.put_zeros(ctx.bitmap.size - bits.size())) [[unlikely]] return Status::OutOfMemory;
   }
   uint8_t cell = index / 8 < bits.size() ? bits.view()[index / 8] : 0;
   cell |= static_cast<uint8_t>(1u << (index % 8));
   s = stream_write(ctx.bitmap, index / 8, ConstByteView(&cell, 1));
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   *vcn = index * ctx.block_size / ctx.vcn_unit;
   return Status::Ok;
 }
 
 Status NtfsFileSystem::index_free_block(IndexCtx& ctx, uint64_t vcn) {
   const uint64_t index = vcn * ctx.vcn_unit / ctx.block_size;
-  if (!ctx.has_bitmap || index / 8 >= ctx.bitmap.size) return Status::Corrupt;
+  if (!ctx.has_bitmap || index / 8 >= ctx.bitmap.size) [[unlikely]] return Status::Corrupt;
   uint8_t cell = 0;
   uint64_t got = 0;
   Status s = stream_read(ctx.bitmap, index / 8, ByteView(&cell, 1), &got);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   cell &= static_cast<uint8_t>(~(1u << (index % 8)));
   return stream_write(ctx.bitmap, index / 8, ConstByteView(&cell, 1));
 }
@@ -775,14 +775,14 @@ Status NtfsFileSystem::index_free_block(IndexCtx& ctx, uint64_t vcn) {
 Status NtfsFileSystem::index_free_subtree(IndexCtx& ctx, uint64_t vcn) {
   IndexNode node(allocator_);
   Status s = index_load(ctx, false, vcn, &node);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   ConstByteView entries = node.entries.view();
   for (uint32_t at = 0;;) {
     Entry e;
-    if (!entry_at(entries, at, &e)) return Status::Corrupt;
+    if (!entry_at(entries, at, &e)) [[unlikely]] return Status::Corrupt;
     if (e.has_child()) {
       s = index_free_subtree(ctx, e.child);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
     }
     if (e.last()) break;
     at += e.length;
@@ -797,14 +797,14 @@ Status NtfsFileSystem::push_down_first(IndexCtx& ctx, IndexNode& root) {
   child.root = false;
   child.vcn = 0;
   child.large = root.large;
-  if (!child.entries.append(root.entries.view())) return Status::OutOfMemory;
+  if (!child.entries.append(root.entries.view())) [[unlikely]] return Status::OutOfMemory;
   ByteBuffer image(allocator_);
   Status s = build_block(ctx, child, &image);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   const uint64_t clusters = (ctx.block_size + cluster_bytes_ - 1) / cluster_bytes_;
   RunList runs(allocator_), fresh(allocator_);
   s = extend_runs(&runs, clusters, &fresh);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   s = write_runs(runs, 0, image.view());
   Record record(allocator_);
   if (s == Status::Ok) s = read_record(ctx.dir, &record);
@@ -856,15 +856,15 @@ Status NtfsFileSystem::push_down_first(IndexCtx& ctx, IndexNode& root) {
 Status NtfsFileSystem::push_down_root(IndexCtx& ctx, IndexNode& root) {
   if (!ctx.has_alloc) return push_down_first(ctx, root);
   Status s = index_new_block(ctx, &root.vcn);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   IndexNode child(allocator_), top(allocator_);
   child.root = false;
   child.vcn = root.vcn;
   child.large = root.large;
   child.capacity = ctx.block_size - 0x18 - block_entries_offset(ctx.block_size);
-  if (!child.entries.append(root.entries.view())) return Status::OutOfMemory;
+  if (!child.entries.append(root.entries.view())) [[unlikely]] return Status::OutOfMemory;
   ByteBuffer end(allocator_);
-  if (!make_entry(&end, 0, ConstByteView(), true, child.vcn, true) || !top.entries.append(end.view())) return Status::OutOfMemory;
+  if (!make_entry(&end, 0, ConstByteView(), true, child.vcn, true) || !top.entries.append(end.view())) [[unlikely]] return Status::OutOfMemory;
   top.root = true;
   top.large = true;
   if (child.entries.size() <= child.capacity) {
@@ -873,7 +873,7 @@ Status NtfsFileSystem::push_down_root(IndexCtx& ctx, IndexNode& root) {
     return s;
   }
   s = index_store(ctx, top);  // a block too small for what the root held: it is split under the new root
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Step step_storage[2];
   ArrayView<Step> steps(step_storage);
   steps[0].root = true;
@@ -885,21 +885,21 @@ Status NtfsFileSystem::push_down_root(IndexCtx& ctx, IndexNode& root) {
 
 // A block is full: the middle entry moves up into its parent and the entries before it go to a new block.
 Status NtfsFileSystem::split_node(IndexCtx& ctx, ArrayView<Step> steps, uint32_t level, IndexNode& node) {
-  if (level == 0 || node.root) return Status::Corrupt;
+  if (level == 0 || node.root) [[unlikely]] return Status::Corrupt;
   ConstByteView entries = node.entries.view();
   const uint32_t real = node_count(node) - 1;
-  if (real < 2) return Status::NoSpace;
+  if (real < 2) [[unlikely]] return Status::NoSpace;
   uint32_t terminator = 0;
   for (uint32_t i = 0, at = 0; i < real; ++i) {
     Entry e;
-    if (!entry_at(entries, at, &e)) return Status::Corrupt;
+    if (!entry_at(entries, at, &e)) [[unlikely]] return Status::Corrupt;
     at += e.length;
     terminator = at;
   }
   uint32_t m = 0, m_offset = 0;
   for (uint32_t i = 0, at = 0; i < real; ++i) {
     Entry e;
-    if (!entry_at(entries, at, &e)) return Status::Corrupt;
+    if (!entry_at(entries, at, &e)) [[unlikely]] return Status::Corrupt;
     if (i >= 1 && at + e.length / 2 >= terminator / 2) {
       m = i;
       m_offset = at;
@@ -916,24 +916,24 @@ Status NtfsFileSystem::split_node(IndexCtx& ctx, ArrayView<Step> steps, uint32_t
     m_offset = first.length;
   }
   Entry middle;
-  if (!entry_at(entries, m_offset, &middle) || middle.last()) return Status::Corrupt;
+  if (!entry_at(entries, m_offset, &middle) || middle.last()) [[unlikely]] return Status::Corrupt;
   ByteBuffer left(allocator_), end(allocator_), right(allocator_), promoted(allocator_);
-  if (!left.append(entries.first(m_offset)) || !right.append(entries.subview(m_offset + middle.length))) return Status::OutOfMemory;
-  if (!make_entry(&end, 0, ConstByteView(), middle.has_child(), middle.child, true) || !left.append(end.view())) return Status::OutOfMemory;
+  if (!left.append(entries.first(m_offset)) || !right.append(entries.subview(m_offset + middle.length))) [[unlikely]] return Status::OutOfMemory;
+  if (!make_entry(&end, 0, ConstByteView(), middle.has_child(), middle.child, true) || !left.append(end.view())) [[unlikely]] return Status::OutOfMemory;
   uint64_t left_vcn = 0;
   Status s = index_new_block(ctx, &left_vcn);
-  if (s != Status::Ok) return s;
-  if (!make_entry(&promoted, middle.file_ref, entries.subview(middle.offset + 16, middle.key_length), true, left_vcn, false)) return Status::OutOfMemory;
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (!make_entry(&promoted, middle.file_ref, entries.subview(middle.offset + 16, middle.key_length), true, left_vcn, false)) [[unlikely]] return Status::OutOfMemory;
   IndexNode low(allocator_);
   low.root = false;
   low.vcn = left_vcn;
   low.large = node.large;
-  if (!low.entries.append(left.view())) return Status::OutOfMemory;
+  if (!low.entries.append(left.view())) [[unlikely]] return Status::OutOfMemory;
   node.entries.clear();
-  if (!node.entries.append(right.view())) return Status::OutOfMemory;
+  if (!node.entries.append(right.view())) [[unlikely]] return Status::OutOfMemory;
   s = index_store(ctx, low);
   if (s == Status::Ok) s = index_store(ctx, node);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   return insert_at(ctx, steps, level - 1, promoted.view());
 }
 
@@ -952,11 +952,11 @@ Status NtfsFileSystem::place(IndexCtx& ctx, ArrayView<Step> steps, uint32_t leve
 Status NtfsFileSystem::insert_at(IndexCtx& ctx, ArrayView<Step> steps, uint32_t level, ConstByteView entry) {
   IndexNode node(allocator_);
   Status s = index_load(ctx, steps[level].root, steps[level].vcn, &node);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   uint32_t offset = 0;
   Entry e;
-  if (!node_offset(node, steps[level].ordinal, &offset, &e)) return Status::Corrupt;
-  if (!splice(&node.entries, offset, 0, entry, allocator_)) return Status::OutOfMemory;
+  if (!node_offset(node, steps[level].ordinal, &offset, &e)) [[unlikely]] return Status::Corrupt;
+  if (!splice(&node.entries, offset, 0, entry, allocator_)) [[unlikely]] return Status::OutOfMemory;
   return place(ctx, steps, level, node);
 }
 
@@ -977,7 +977,7 @@ Status NtfsFileSystem::index_insert(uint64_t dir, ConstByteView key, uint64_t fi
   if (s != Status::Ok) return s;
   if (found) return Status::AlreadyExists;
   ByteBuffer entry(allocator_);
-  if (!make_entry(&entry, file_ref, key, false, 0, false)) return Status::OutOfMemory;
+  if (!make_entry(&entry, file_ref, key, false, 0, false)) [[unlikely]] return Status::OutOfMemory;
   return insert_at(ctx, steps, depth - 1, entry.view());
 }
 
@@ -986,33 +986,33 @@ Status NtfsFileSystem::take_max(IndexCtx& ctx, bool root, uint64_t vcn, ByteBuff
   *found = false;
   IndexNode node(allocator_);
   Status s = index_load(ctx, root, vcn, &node);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   const uint32_t count = node_count(node);
   uint32_t end_offset = 0, last_offset = 0;
   Entry end_entry, last_entry;
-  if (!node_offset(node, count - 1, &end_offset, &end_entry)) return Status::Corrupt;
+  if (!node_offset(node, count - 1, &end_offset, &end_entry)) [[unlikely]] return Status::Corrupt;
   if (end_entry.has_child()) {
     s = take_max(ctx, false, end_entry.child, taken, found);
     if (s != Status::Ok || *found) return s;
   }
   if (count < 2) return Status::Ok;  // nothing in this node
-  if (!node_offset(node, count - 2, &last_offset, &last_entry)) return Status::Corrupt;
+  if (!node_offset(node, count - 2, &last_offset, &last_entry)) [[unlikely]] return Status::Corrupt;
   ConstByteView entries = node.entries.view();
-  if (!make_entry(taken, last_entry.file_ref, entries.subview(last_entry.offset + 16, last_entry.key_length), false, 0, false)) return Status::OutOfMemory;
+  if (!make_entry(taken, last_entry.file_ref, entries.subview(last_entry.offset + 16, last_entry.key_length), false, 0, false)) [[unlikely]] return Status::OutOfMemory;
   ByteBuffer replacement(allocator_);
   const bool freed_tail = end_entry.has_child() && last_entry.has_child();
-  if (end_entry.has_child() && !last_entry.has_child()) return Status::Corrupt;
+  if (end_entry.has_child() && !last_entry.has_child()) [[unlikely]] return Status::Corrupt;
   if (freed_tail) {  // the empty subtree at the end is dropped; the removed entry's own subtree takes its place
-    if (!make_entry(&replacement, 0, ConstByteView(), true, last_entry.child, true)) return Status::OutOfMemory;
+    if (!make_entry(&replacement, 0, ConstByteView(), true, last_entry.child, true)) [[unlikely]] return Status::OutOfMemory;
   }
   const uint32_t old_child = end_entry.child;
   const bool had_tail = end_entry.has_child();
-  if (!splice(&node.entries, last_offset, last_entry.length + (freed_tail ? end_entry.length : 0), replacement.view(), allocator_)) return Status::OutOfMemory;
+  if (!splice(&node.entries, last_offset, last_entry.length + (freed_tail ? end_entry.length : 0), replacement.view(), allocator_)) [[unlikely]] return Status::OutOfMemory;
   s = index_store(ctx, node);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (had_tail && freed_tail) {
     s = index_free_subtree(ctx, old_child);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   }
   *found = true;
   return Status::Ok;
@@ -1035,9 +1035,9 @@ Status NtfsFileSystem::index_remove(uint64_t dir, Units name) {
   if (s != Status::Ok) return s;
   uint32_t offset = 0;
   Entry entry;
-  if (!node_offset(node, steps[depth - 1].ordinal, &offset, &entry)) return Status::Corrupt;
+  if (!node_offset(node, steps[depth - 1].ordinal, &offset, &entry)) [[unlikely]] return Status::Corrupt;
   if (!entry.has_child()) {
-    if (!splice(&node.entries, offset, entry.length, ConstByteView(), allocator_)) return Status::OutOfMemory;
+    if (!splice(&node.entries, offset, entry.length, ConstByteView(), allocator_)) [[unlikely]] return Status::OutOfMemory;
     return index_store(ctx, node);
   }
   // An entry with a sub-node is replaced by the greatest entry of that sub-node.
@@ -1046,15 +1046,15 @@ Status NtfsFileSystem::index_remove(uint64_t dir, Units name) {
   s = take_max(ctx, false, entry.child, &taken, &got);
   if (s != Status::Ok) return s;
   if (!got) {  // nothing below: the entry and its empty subtree go
-    if (!splice(&node.entries, offset, entry.length, ConstByteView(), allocator_)) return Status::OutOfMemory;
+    if (!splice(&node.entries, offset, entry.length, ConstByteView(), allocator_)) [[unlikely]] return Status::OutOfMemory;
     s = index_store(ctx, node);
     if (s != Status::Ok) return s;
     return index_free_subtree(ctx, entry.child);
   }
   Entry bare;
-  if (!entry_at(taken.view(), 0, &bare)) return Status::Corrupt;
-  if (!make_entry(&replacement, bare.file_ref, taken.view().subview(16, bare.key_length), true, entry.child, false)) return Status::OutOfMemory;
-  if (!splice(&node.entries, offset, entry.length, replacement.view(), allocator_)) return Status::OutOfMemory;
+  if (!entry_at(taken.view(), 0, &bare)) [[unlikely]] return Status::Corrupt;
+  if (!make_entry(&replacement, bare.file_ref, taken.view().subview(16, bare.key_length), true, entry.child, false)) [[unlikely]] return Status::OutOfMemory;
+  if (!splice(&node.entries, offset, entry.length, replacement.view(), allocator_)) [[unlikely]] return Status::OutOfMemory;
   return place(ctx, steps, depth - 1, node);
 }
 
@@ -1077,7 +1077,7 @@ bool NtfsFileSystem::valid_new_name(StringView name) {
 Status NtfsFileSystem::build_file_name(const Record& parent, Units name, uint8_t ns, uint32_t flags, ByteBuffer* value) {
   const uint32_t units = static_cast<uint32_t>(name.size());
   value->clear();
-  if (!value->put_zeros(0x42 + 2 * units)) return Status::OutOfMemory;
+  if (!value->put_zeros(0x42 + 2 * units)) [[unlikely]] return Status::OutOfMemory;
   ByteView v = value->writable_view();
   wr64(v, 0, parent.number | (uint64_t{rd16(parent.bytes(), 0x10)} << 48));
   for (uint32_t i = 0; i < 4; ++i) wr64(v, 8 + 8 * i, stamp_now());
@@ -1092,20 +1092,20 @@ Status NtfsFileSystem::create_node(StringView path, bool directory, uint64_t* nu
   Resolved parent;
   StringView leaf;
   Status s = split(path, &parent, &leaf);
-  if (s != Status::Ok) return s;
-  if (!valid_new_name(leaf)) return Status::InvalidPath;
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (!valid_new_name(leaf)) [[unlikely]] return Status::InvalidPath;
   uint16_t buffer[kMaxNameLength];
   Units units;
-  if (!to_units(leaf, ArrayView<uint16_t>(buffer), &units)) return Status::InvalidPath;
+  if (!to_units(leaf, ArrayView<uint16_t>(buffer), &units)) [[unlikely]] return Status::InvalidPath;
   uint64_t existing = 0;
   s = lookup(parent.number, units, &existing, nullptr);
   if (s == Status::Ok) return Status::AlreadyExists;
   if (s != Status::NotFound) return s;
   s = begin_write();
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Record folder(allocator_);
   s = read_record(parent.number, &folder);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   uint32_t security = 0;
   Attr a;
   if (attr_find(folder, kAttrStandardInformation, "", &a) == Status::Ok && !a.nonresident && a.value_length >= 0x38)
@@ -1113,16 +1113,16 @@ Status NtfsFileSystem::create_node(StringView path, bool directory, uint64_t* nu
 
   Record record(allocator_);
   s = allocate_record(&record);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   epoch_++;
   ByteBuffer attr(allocator_), value(allocator_);
   uint32_t at = rd16(record.bytes(), 0x14);
   // $STANDARD_INFORMATION
-  if (!value.put_zeros(0x48)) return Status::OutOfMemory;
+  if (!value.put_zeros(0x48)) [[unlikely]] return Status::OutOfMemory;
   for (uint32_t i = 0; i < 4; ++i) wr64(value.writable_view(), 8 * i, stamp_now());
   wr32(value.writable_view(), 0x20, directory ? 0 : kFileArchive);
   wr32(value.writable_view(), 0x34, security);
-  if (!build_resident(kAttrStandardInformation, "", 0, take_attr_id(record), value.view(), false, &attr)) return Status::OutOfMemory;
+  if (!build_resident(kAttrStandardInformation, "", 0, take_attr_id(record), value.view(), false, &attr)) [[unlikely]] return Status::OutOfMemory;
   s = attr_insert(record, at, attr.view());
   at += static_cast<uint32_t>(attr.size());
   // $FILE_NAME
@@ -1163,19 +1163,19 @@ Status NtfsFileSystem::create_node(StringView path, bool directory, uint64_t* nu
     s = write_record(record);
   }
   if (s == Status::Ok) s = index_insert(parent.number, key.view(), record.number | (uint64_t{rd16(record.bytes(), 0x10)} << 48));
-  if (s != Status::Ok) {
+  if (s != Status::Ok) [[unlikely]] {
     release_record(record.number);
     return s;
   }
   s = touch_folder(parent.number);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   *number = record.number;
   return Status::Ok;
 }
 
 Status NtfsFileSystem::create_directory(StringView path) {
   kernel::ScopedRecursiveMutex lock(mutex_);
-  if (!writable_) return Status::ReadOnly;
+  if (!writable_) [[unlikely]] return Status::ReadOnly;
   uint64_t number = 0;
   return create_node(path, true, &number);
 }
@@ -1184,7 +1184,7 @@ Status NtfsFileSystem::create_directory(StringView path) {
 Status NtfsFileSystem::delete_file_record(uint64_t number) {
   Record record(allocator_);
   Status s = read_record(number, &record);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   RunList doomed(allocator_);
   List<uint64_t> extensions(allocator_);
   struct Collect {
@@ -1197,9 +1197,9 @@ Status NtfsFileSystem::delete_file_record(uint64_t number) {
         if (a.nonresident) {
           RunList part(fs.allocator_);
           const Status d = fs.decode_runs(r.bytes().subview(a.runs_offset, a.length - (a.runs_offset - a.offset)), 0, &part);
-          if (d != Status::Ok) return d;
+          if (d != Status::Ok) [[unlikely]] return d;
           for (const Run& run : part.view())
-            if (run.lcn != kHole && !out->push_back(run)) return Status::OutOfMemory;
+            if (run.lcn != kHole && !out->push_back(run)) [[unlikely]] return Status::OutOfMemory;
         }
         st = attr_next(r, &a);
       }
@@ -1207,50 +1207,50 @@ Status NtfsFileSystem::delete_file_record(uint64_t number) {
     }
   } collect{*this, &doomed};
   s = collect(record);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   ByteBuffer list(allocator_);
   if (load_attribute_list(record, &list) == Status::Ok) {
     ConstByteView data = list.view();
     for (uint32_t at = 0; data.size() - at >= 0x1A;) {
       const uint32_t length = rd16(data, at + 4);
-      if (length < 0x1A || (length & 7) != 0 || length > data.size() - at) return Status::Corrupt;
+      if (length < 0x1A || (length & 7) != 0 || length > data.size() - at) [[unlikely]] return Status::Corrupt;
       const uint64_t ref = rd64(data, at + 16) & kRefMask;
       bool known = ref == number;
       for (const uint64_t e : extensions.view()) known = known || e == ref;
       if (!known) {
-        if (!extensions.push_back(ref)) return Status::OutOfMemory;
+        if (!extensions.push_back(ref)) [[unlikely]] return Status::OutOfMemory;
         Record extension(allocator_);
         s = read_record(ref, &extension);
         if (s != Status::Ok) return s == Status::NotFound ? Status::Corrupt : s;
         s = collect(extension);
-        if (s != Status::Ok) return s;
+        if (s != Status::Ok) [[unlikely]] return s;
       }
       at += length;
     }
   }
   s = release_record(number);  // first the record, then what it owned: a crash in between leaks clusters, never shares them
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   for (const uint64_t e : extensions.view()) {
     s = release_record(e);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   }
   return free_runs(doomed);
 }
 
 Status NtfsFileSystem::remove(StringView path) {
   kernel::ScopedRecursiveMutex lock(mutex_);
-  if (!writable_) return Status::ReadOnly;
+  if (!writable_) [[unlikely]] return Status::ReadOnly;
   Resolved r;
   Status s = resolve(path, &r);
   if (s != Status::Ok) return s;
-  if (r.number == kRecRoot) return Status::InvalidPath;
+  if (r.number == kRecRoot) [[unlikely]] return Status::InvalidPath;
   if (is_open(r.number)) return Status::Busy;
   Record record(allocator_);
   s = read_record(r.number, &record);
   if (s != Status::Ok) return s;
   Attr a;
   if (attr_find(record, kAttrStandardInformation, "", &a) == Status::Ok && !a.nonresident && a.value_length >= 0x24 &&
-      (rd32(record.bytes(), a.value_offset + 0x20) & kFileReadOnly))
+      (rd32(record.bytes(), a.value_offset + 0x20) & kFileReadOnly)) [[unlikely]]
     return Status::ReadOnly;
   if (r.directory) {
     bool empty = false;
@@ -1278,7 +1278,7 @@ Status NtfsFileSystem::remove(StringView path) {
       info.parent = rd64(v, 0) & kRefMask;
       info.ns = v[0x41];
       info.units = v[0x40];
-      if (0x42u + 2u * info.units > n.value_length) return Status::Corrupt;
+      if (0x42u + 2u * info.units > n.value_length) [[unlikely]] return Status::Corrupt;
       ArrayView<uint16_t> chars(info.chars);
       for (uint32_t i = 0; i < info.units; ++i) chars[i] = rd16(v, 0x42 + 2 * i);
       const bool same = info.ns == r.name.ns && info.view().equals(r.name.view());
@@ -1287,7 +1287,7 @@ Status NtfsFileSystem::remove(StringView path) {
         Name entry;
         entry.offset = n.offset;
         entry.info = info;
-        if (!mine.push_back(entry)) return Status::OutOfMemory;
+        if (!mine.push_back(entry)) [[unlikely]] return Status::OutOfMemory;
       } else if (info.ns != kNameDos) {
         ++others;
       }
@@ -1297,7 +1297,7 @@ Status NtfsFileSystem::remove(StringView path) {
   if (it != Status::EndOfDirectory) return it;
   if (others != 0 && !r.directory) {  // another name remains (a hard link): only this link's names go, which needs a plain record
     ByteBuffer list(allocator_);
-    if (load_attribute_list(record, &list) == Status::Ok) return Status::Unsupported;
+    if (load_attribute_list(record, &list) == Status::Ok) [[unlikely]] return Status::Unsupported;
   }
   for (const Name& name : mine.view()) {
     s = index_remove(r.parent, name.info.view());
@@ -1318,30 +1318,30 @@ Status NtfsFileSystem::remove(StringView path) {
 
 Status NtfsFileSystem::rename(StringView from, StringView to) {
   kernel::ScopedRecursiveMutex lock(mutex_);
-  if (!writable_) return Status::ReadOnly;
+  if (!writable_) [[unlikely]] return Status::ReadOnly;
   Resolved src;
   Status s = resolve(from, &src);
   if (s != Status::Ok) return s;
-  if (src.number == kRecRoot) return Status::InvalidPath;
+  if (src.number == kRecRoot) [[unlikely]] return Status::InvalidPath;
   if (is_open(src.number)) return Status::Busy;
   Resolved target_parent;
   StringView leaf;
   s = split(to, &target_parent, &leaf);
   if (s != Status::Ok) return s;
-  if (!valid_new_name(leaf)) return Status::InvalidPath;
+  if (!valid_new_name(leaf)) [[unlikely]] return Status::InvalidPath;
   uint16_t buffer[kMaxNameLength];
   Units units;
-  if (!to_units(leaf, ArrayView<uint16_t>(buffer), &units)) return Status::InvalidPath;
+  if (!to_units(leaf, ArrayView<uint16_t>(buffer), &units)) [[unlikely]] return Status::InvalidPath;
   if (src.directory) {  // not into itself
     uint64_t up = target_parent.number;
     for (uint32_t hops = 0; hops < 4096; ++hops) {
-      if (up == src.number) return Status::InvalidArgument;
+      if (up == src.number) [[unlikely]] return Status::InvalidArgument;
       if (up == kRecRoot) break;
       Record record(allocator_);
       s = read_record(up, &record);
       if (s != Status::Ok) return s;
       Attr n;
-      if (attr_find(record, kAttrFileName, "", &n) != Status::Ok || n.nonresident || n.value_length < 8) return Status::Corrupt;
+      if (attr_find(record, kAttrFileName, "", &n) != Status::Ok || n.nonresident || n.value_length < 8) [[unlikely]] return Status::Corrupt;
       up = rd64(record.bytes(), n.value_offset) & kRefMask;
     }
   }
@@ -1356,7 +1356,7 @@ Status NtfsFileSystem::rename(StringView from, StringView to) {
   s = read_record(src.number, &record);
   if (s != Status::Ok) return s;
   ByteBuffer list(allocator_);
-  if (load_attribute_list(record, &list) == Status::Ok) return Status::Unsupported;
+  if (load_attribute_list(record, &list) == Status::Ok) [[unlikely]] return Status::Unsupported;
   s = begin_write();
   if (s != Status::Ok) return s;
   epoch_++;
@@ -1371,15 +1371,15 @@ Status NtfsFileSystem::rename(StringView from, StringView to) {
     if (n.type == kAttrFileName && !n.nonresident && n.value_length >= 0x42) {
       ConstByteView v = record.bytes().subview(n.value_offset, n.value_length);
       const uint32_t name_units = v[0x40];
-      if (0x42u + 2u * name_units > n.value_length) return Status::Corrupt;
+      if (0x42u + 2u * name_units > n.value_length) [[unlikely]] return Status::Corrupt;
       const uint64_t parent = rd64(v, 0) & kRefMask;
       const uint8_t ns = v[0x41];
       bool same = name_units == src.name.units && ns == src.name.ns;
       for (uint32_t i = 0; same && i < name_units; ++i) same = rd16(v, 0x42 + 2 * i) == src.name.view()[i];
       const bool twin = parent == src.parent && ((src.name.ns == kNameWin32 && ns == kNameDos) || (src.name.ns == kNameDos && ns == kNameWin32));
       if (parent == src.parent && (same || twin)) {
-        if (!offsets.push_back(n.offset)) return Status::OutOfMemory;
-        if (template_value.size() == 0 && !template_value.append(v.first(n.value_length))) return Status::OutOfMemory;
+        if (!offsets.push_back(n.offset)) [[unlikely]] return Status::OutOfMemory;
+        if (template_value.size() == 0 && !template_value.append(v.first(n.value_length))) [[unlikely]] return Status::OutOfMemory;
       } else if (ns != kNameDos) {
         ++others;
       }
@@ -1387,7 +1387,7 @@ Status NtfsFileSystem::rename(StringView from, StringView to) {
     it = attr_next(record, &n);
   }
   if (it != Status::EndOfDirectory) return it;
-  if (offsets.count() == 0) return Status::Corrupt;
+  if (offsets.count() == 0) [[unlikely]] return Status::Corrupt;
 
   // The old names leave the folder first; if the new one cannot go in, they are put back.
   const uint64_t reference = src.number | (uint64_t{rd16(record.bytes(), 0x10)} << 48);
@@ -1401,7 +1401,7 @@ Status NtfsFileSystem::rename(StringView from, StringView to) {
     ArrayView<uint16_t> chars(old_buffer);
     const uint32_t old_units = v[0x40];
     for (uint32_t i = 0; i < old_units; ++i) chars[i] = rd16(v, 0x42 + 2 * i);
-    if (!old_keys.put32(victim.value_length) || !old_keys.append(v)) return Status::OutOfMemory;
+    if (!old_keys.put32(victim.value_length) || !old_keys.append(v)) [[unlikely]] return Status::OutOfMemory;
     s = index_remove(src.parent, Units(chars).first(old_units));
     if (s != Status::Ok && s != Status::NotFound) return s;
   }
@@ -1456,7 +1456,7 @@ Status NtfsFileSystem::touch_folder(uint64_t number) {
   if (now == 0) return Status::Ok;
   Record record(allocator_);
   Status s = read_record(number, &record);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Attr a;
   if (attr_find(record, kAttrStandardInformation, "", &a) != Status::Ok || a.nonresident || a.value_length < 0x20) return Status::Ok;
   for (uint32_t k = 1; k <= 3; ++k) wr64(record.bytes(), a.value_offset + 8 * k, now);
@@ -1469,7 +1469,7 @@ Status NtfsFileSystem::sync_names(uint64_t number) {
   if (!writable_) return Status::Ok;
   Record record(allocator_);
   Status s = read_record(number, &record);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (rd16(record.bytes(), 0x16) & kRecordDirectory) return Status::Ok;
   uint32_t attributes = kFileArchive;
   Attr a;
@@ -1478,7 +1478,7 @@ Status NtfsFileSystem::sync_names(uint64_t number) {
   Stream data(allocator_);
   s = stream_open(record, kAttrData, "", &data);
   if (s == Status::NotFound) return Status::Ok;
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   uint8_t copy[0x18];  // allocated size, real size, flags
   wr64(ByteView(copy), 0, data.resident ? 0 : data.allocated);
   wr64(ByteView(copy), 8, data.size);
@@ -1496,13 +1496,13 @@ Status NtfsFileSystem::sync_names(uint64_t number) {
   while (it == Status::Ok) {
     if (n.type == kAttrFileName && !n.nonresident && n.value_length >= 0x42) {
       ByteView v = record.bytes().subview(n.value_offset, n.value_length);
-      if (0x42u + 2u * v[0x40] > n.value_length) return Status::Corrupt;
+      if (0x42u + 2u * v[0x40] > n.value_length) [[unlikely]] return Status::Corrupt;
       Name name;
       name.parent = rd64(v, 0) & kRefMask;
       name.units = v[0x40];
       ArrayView<uint16_t> name_chars(name.chars);
       for (uint32_t i = 0; i < name.units; ++i) name_chars[i] = rd16(v, 0x42 + 2 * i);
-      if (!names.push_back(name)) return Status::OutOfMemory;
+      if (!names.push_back(name)) [[unlikely]] return Status::OutOfMemory;
       if (!v.subview(0x28, 0x10).equals(ConstByteView(copy, 0x10)) || rd32(v, 0x38) != attributes) {
         v.subview(0x28, 0x10).copy_from(ConstByteView(copy, 0x10));
         wr32(v, 0x38, attributes);
@@ -1519,31 +1519,31 @@ Status NtfsFileSystem::sync_names(uint64_t number) {
   }
   if (changed) {
     s = write_record(record);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   }
   for (const Name& name : names.view()) {
     IndexCtx ctx(allocator_);
     s = index_open(name.parent, &ctx);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     Step step_storage[kMaxDepth];
   ArrayView<Step> steps(step_storage);
     uint32_t depth = 0;
     bool found = false;
     s = index_search(ctx, Units(name.chars, name.units), steps, &depth, &found);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     if (!found) continue;
     IndexNode node(allocator_);
     s = index_load(ctx, steps[depth - 1].root, steps[depth - 1].vcn, &node);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     uint32_t offset = 0;
     Entry entry;
-    if (!node_offset(node, steps[depth - 1].ordinal, &offset, &entry)) return Status::Corrupt;
+    if (!node_offset(node, steps[depth - 1].ordinal, &offset, &entry)) [[unlikely]] return Status::Corrupt;
     ByteView key = node.entries.writable_view().subview(entry.offset + 16, entry.key_length);
     if (key.subview(0x28, 0x10).equals(ConstByteView(copy, 0x10)) && rd32(key, 0x38) == attributes) continue;
     key.subview(0x28, 0x10).copy_from(ConstByteView(copy, 0x10));
     wr32(key, 0x38, attributes);
     s = index_store(ctx, node);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   }
   return Status::Ok;
 }

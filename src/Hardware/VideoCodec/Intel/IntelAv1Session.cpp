@@ -260,8 +260,8 @@ bool IntelAv1Decoder::run_frame(const av1::OffloadFrame& frame, int current) {
   }
   if (!copied) {
     host_cdf_.clear();
-    if (!host_cdf_.put_zeros(intel_av1::kCdfContextBytes) || !intel_av1::build_default_cdf_context(intel_av1::default_context_for(hdr.quant.yac), host_cdf_.writable_view())) return false;
-    if (!buffers_.write_picture_buffer(current, aux_.cdf_init, host_cdf_.view())) return false;
+    if (!host_cdf_.put_zeros(intel_av1::kCdfContextBytes) || !intel_av1::build_default_cdf_context(intel_av1::default_context_for(hdr.quant.yac), host_cdf_.writable_view())) [[unlikely]] return false;
+    if (!buffers_.write_picture_buffer(current, aux_.cdf_init, host_cdf_.view())) [[unlikely]] return false;
   }
 
   // The segmentation map: read from the primary reference's when the frame does not code its own, written when it does.
@@ -276,7 +276,7 @@ bool IntelAv1Decoder::run_frame(const av1::OffloadFrame& frame, int current) {
   }
   if (seg_writes) b.segment_write = uint64_t{cur_aux} + aux_.segment_id;
   // (a map the frame does not code is the primary reference's, which later frames then find in this frame's own buffer)
-  if (seg && !hdr.segmentation.update_map && seg_available && !buffers_.copy_picture_buffer(primary, aux_.segment_id, current, aux_.segment_id, aux_.segment_id_bytes)) return false;
+  if (seg && !hdr.segmentation.update_map && seg_available && !buffers_.copy_picture_buffer(primary, aux_.segment_id, current, aux_.segment_id, aux_.segment_id_bytes)) [[unlikely]] return false;
 
   // The collocated motion vectors: this frame's, and those of the references.
   b.motion_vector_current = uint64_t{cur_aux} + aux_.motion_vector;
@@ -293,9 +293,9 @@ bool IntelAv1Decoder::run_frame(const av1::OffloadFrame& frame, int current) {
     if (data.size() == 0 || data.size() > UINT32_MAX / 2 || host_bits_.size() > UINT32_MAX / 2) return false;
     tile_offset[t] = static_cast<uint32_t>(host_bits_.size());
     tile_size[t] = static_cast<uint32_t>(data.size());
-    if (!host_bits_.append(data)) return false;
+    if (!host_bits_.append(data)) [[unlikely]] return false;
   }
-  if (!host_bits_.put_zeros(kBitstreamPadding) || !buffers_.upload_bitstream(host_bits_.view(), &address)) return false;
+  if (!host_bits_.put_zeros(kBitstreamPadding) || !buffers_.upload_bitstream(host_bits_.view(), &address)) [[unlikely]] return false;
   const uint64_t bitstream = address, bitstream_bytes = host_bits_.size();
 
   // The frame state.
@@ -536,12 +536,12 @@ void IntelAv1Decoder::show_existing(unsigned idx, bool refresh_all) {
 }
 
 SubmitResult IntelAv1Decoder::submit(const VideoPacket& packet) {
-  if (!buffers_.leased()) {
+  if (!buffers_.leased()) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
   if (cpu_.ready()) return SubmitResult::Full;
-  if (!cpu_.decode(packet.data, packet.pts_us)) {
+  if (!cpu_.decode(packet.data, packet.pts_us)) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }

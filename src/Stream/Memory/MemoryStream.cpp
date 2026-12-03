@@ -49,11 +49,11 @@ void MemoryStream::reset() {
 }
 
 StreamStatus MemoryStream::reserve(uint64_t capacity) {
-  if (const StreamStatus s = check(); s != StreamStatus::Ok) return s;
+  if (const StreamStatus s = check(); s != StreamStatus::Ok) [[unlikely]] return s;
   if (capacity <= capacity_) return StreamStatus::Ok;
-  if (!allocator_) return StreamStatus::NoSpace;
+  if (!allocator_) [[unlikely]] return StreamStatus::NoSpace;
   uint8_t* fresh = static_cast<uint8_t*>(allocator_->allocate(capacity));
-  if (!fresh) return StreamStatus::OutOfMemory;
+  if (!fresh) [[unlikely]] return StreamStatus::OutOfMemory;
   if (length_) __builtin_memcpy(fresh, data_, length_);
   allocator_->deallocate(data_);
   data_ = fresh;
@@ -64,11 +64,11 @@ StreamStatus MemoryStream::reserve(uint64_t capacity) {
 StreamStatus MemoryStream::extend_to(uint64_t new_length) {
   if (new_length <= length_) return StreamStatus::Ok;
   if (new_length > capacity_) {
-    if (!allocator_) return StreamStatus::NoSpace;
+    if (!allocator_) [[unlikely]] return StreamStatus::NoSpace;
     uint64_t target = capacity_ ? capacity_ * 2 : 64;  // geometric growth
     if (target < capacity_ || target < new_length) target = new_length;
     const StreamStatus s = reserve(target);
-    if (s != StreamStatus::Ok) return s;
+    if (s != StreamStatus::Ok) [[unlikely]] return s;
   }
   __builtin_memset(data_ + length_, 0, new_length - length_);
   length_ = new_length;
@@ -77,7 +77,7 @@ StreamStatus MemoryStream::extend_to(uint64_t new_length) {
 
 StreamStatus MemoryStream::read(ByteView buffer, uint64_t* count) {
   *count = 0;
-  if (const StreamStatus s = check(); s != StreamStatus::Ok) return s;
+  if (const StreamStatus s = check(); s != StreamStatus::Ok) [[unlikely]] return s;
   if (position_ >= length_ || buffer.empty()) return StreamStatus::Ok;
   uint64_t n = length_ - position_;
   if (n > buffer.size()) n = buffer.size();
@@ -88,32 +88,32 @@ StreamStatus MemoryStream::read(ByteView buffer, uint64_t* count) {
 }
 
 StreamStatus MemoryStream::write(ConstByteView data) {
-  if (const StreamStatus s = check(); s != StreamStatus::Ok) return s;
-  if (!writable_) return StreamStatus::ReadOnly;
+  if (const StreamStatus s = check(); s != StreamStatus::Ok) [[unlikely]] return s;
+  if (!writable_) [[unlikely]] return StreamStatus::ReadOnly;
   if (data.empty()) return StreamStatus::Ok;
-  if (data.size() > ~uint64_t{0} - position_) return StreamStatus::InvalidArgument;
+  if (data.size() > ~uint64_t{0} - position_) [[unlikely]] return StreamStatus::InvalidArgument;
   const uint64_t end = position_ + data.size();
   StreamStatus s = extend_to(end);  // zero-fills any gap before position_ too
-  if (s != StreamStatus::Ok) return s;
+  if (s != StreamStatus::Ok) [[unlikely]] return s;
   __builtin_memmove(data_ + position_, data.data(), data.size());
   position_ = end;
   return StreamStatus::Ok;
 }
 
 StreamStatus MemoryStream::length(uint64_t* length) const {
-  if (const StreamStatus s = check(); s != StreamStatus::Ok) return s;
+  if (const StreamStatus s = check(); s != StreamStatus::Ok) [[unlikely]] return s;
   *length = length_;
   return StreamStatus::Ok;
 }
 
 StreamStatus MemoryStream::position(uint64_t* position) const {
-  if (const StreamStatus s = check(); s != StreamStatus::Ok) return s;
+  if (const StreamStatus s = check(); s != StreamStatus::Ok) [[unlikely]] return s;
   *position = position_;
   return StreamStatus::Ok;
 }
 
 StreamStatus MemoryStream::seek(int64_t offset, SeekOrigin origin, uint64_t* new_position) {
-  if (const StreamStatus s = check(); s != StreamStatus::Ok) return s;
+  if (const StreamStatus s = check(); s != StreamStatus::Ok) [[unlikely]] return s;
   uint64_t target = 0;
   const StreamStatus s = resolve_seek(offset, origin, position_, length_, &target);
   if (s != StreamStatus::Ok) return s;
@@ -123,8 +123,8 @@ StreamStatus MemoryStream::seek(int64_t offset, SeekOrigin origin, uint64_t* new
 }
 
 StreamStatus MemoryStream::set_length(uint64_t length) {
-  if (const StreamStatus s = check(); s != StreamStatus::Ok) return s;
-  if (!writable_) return StreamStatus::ReadOnly;
+  if (const StreamStatus s = check(); s != StreamStatus::Ok) [[unlikely]] return s;
+  if (!writable_) [[unlikely]] return StreamStatus::ReadOnly;
   if (length <= length_) {
     length_ = length;
     return StreamStatus::Ok;

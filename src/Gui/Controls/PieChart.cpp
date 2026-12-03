@@ -70,8 +70,8 @@ uint32_t lighten(uint32_t argb) {
 int32_t PieChart::add_slice(StringView label, uint64_t value, uint32_t color) {
   UiGuard lock(this);
   if (color == 0) color = kPalette[static_cast<uint32_t>(labels_.count()) % kPaletteSize];
-  if (!values_.push_back(value)) return -1;
-  if (!colors_.push_back(color)) {
+  if (!values_.push_back(value)) [[unlikely]] return -1;
+  if (!colors_.push_back(color)) [[unlikely]] {
     values_.remove_at(values_.count() - 1);
     return -1;
   }

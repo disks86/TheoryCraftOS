@@ -70,10 +70,10 @@ struct Mii {
 
 bool read_mii(Call& call, uint64_t address, Mii* out) {
   uint32_t size = 0;
-  if (!call.read_u32(address, &size)) { call.set_last_error(kErrorNoAccess); return false; }
+  if (!call.read_u32(address, &size)) [[unlikely]] { call.set_last_error(kErrorNoAccess); return false; }
   if (size != kMiiSize80 && size != kMiiSize72) { call.set_last_error(kErrorInvalidParameter); return false; }
   uint8_t raw[kMiiSize80] = {};
-  if (!call.read(address, ByteView(raw, size))) { call.set_last_error(kErrorNoAccess); return false; }
+  if (!call.read(address, ByteView(raw, size))) [[unlikely]] { call.set_last_error(kErrorNoAccess); return false; }
   auto u32 = [&](uint32_t o) { return uint32_t(raw[o]) | uint32_t(raw[o + 1]) << 8 | uint32_t(raw[o + 2]) << 16 | uint32_t(raw[o + 3]) << 24; };
   auto u64 = [&](uint32_t o) { return uint64_t(u32(o)) | uint64_t(u32(o + 4)) << 32; };
   out->size = size;
@@ -175,7 +175,7 @@ bool apply_mii(MenuState& s, Call& call, MenuItem& item, uint32_t menu_handle, c
 bool read_item_text(Call& call, const Mii& mii, uint64_t str, bool* have, WideString* out) {
   *have = false;
   if (str != 0) {
-    if (!call.read_unicode_string(str, out)) { call.set_last_error(kErrorNoAccess); return false; }
+    if (!call.read_unicode_string(str, out)) [[unlikely]] { call.set_last_error(kErrorNoAccess); return false; }
     *have = true;
     return true;
   }
@@ -183,7 +183,7 @@ bool read_item_text(Call& call, const Mii& mii, uint64_t str, bool* have, WideSt
   if (!wants) return true;
   *have = true;
   if (mii.type_data == 0) return true;
-  if (!call.read_wide_z(mii.type_data, kMaxItemText, out)) { call.set_last_error(kErrorNoAccess); return false; }
+  if (!call.read_wide_z(mii.type_data, kMaxItemText, out)) [[unlikely]] { call.set_last_error(kErrorNoAccess); return false; }
   return true;
 }
 
@@ -196,7 +196,7 @@ uint32_t new_menu(Call& call, bool popup) {
 }
 
 bool insert_item(MenuState& s, Menu& menu, uint64_t position, MenuItem** out) {
-  if (menu.items.count() >= kMaxItems) return false;
+  if (menu.items.count() >= kMaxItems) [[unlikely]] return false;
   MenuItem* item = menu.store.emplace(*system_allocator());
   if (!item) return false;
   if (!menu.items.insert(position, item)) { menu.store.erase(item); return false; }
@@ -243,7 +243,7 @@ uint64_t svc_create_popup_menu(Call& c) { return new_menu(c, true); }
 uint64_t svc_destroy_menu(Call& c) {
   MenuState* s = st();
   const uint32_t handle = c.arg32(0);
-  if (!s || !s->menus.find(handle)) return c.fail(kErrorInvalidMenuHandle);
+  if (!s || !s->menus.find(handle)) [[unlikely]] return c.fail(kErrorInvalidMenuHandle);
   destroy_menu_tree(*s, handle, 0);
   return 1;
 }
@@ -253,7 +253,7 @@ bool arg_handle_ok(Call& c, uint64_t value) { return (value >> 32) == 0 || (c.se
 uint64_t remove_or_delete(Call& c, bool destroy_submenu) {
   MenuState* s = st();
   uint32_t handle = c.arg32(0);
-  if (!s || !arg_handle_ok(c, c.arg(0)) || !s->menus.find(handle)) return c.fail(kErrorInvalidMenuHandle);
+  if (!s || !arg_handle_ok(c, c.arg(0)) || !s->menus.find(handle)) [[unlikely]] return c.fail(kErrorInvalidMenuHandle);
   uint32_t holder = handle;
   uint64_t index = 0;
   MenuItem* item = find_item(*s, &holder, c.arg32(1), c.arg32(2), &index);
@@ -292,7 +292,7 @@ uint64_t svc_enable_menu_item(Call& c) {
 uint64_t svc_hilite_menu_item(Call& c) {
   MenuState* s = st();
   if (!s) return 0;
-  if (!user::is_window(c.arg32(0))) return c.fail(kErrorInvalidWindowHandle);
+  if (!user::is_window(c.arg32(0))) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
   uint32_t holder = c.arg32(1);
   uint64_t index = 0;
   MenuItem* item = arg_handle_ok(c, c.arg(1)) ? find_item(*s, &holder, c.arg32(2), c.arg32(3), &index) : nullptr;
@@ -306,7 +306,7 @@ uint64_t svc_hilite_menu_item(Call& c) {
 uint64_t svc_set_menu_default_item(Call& c) {
   MenuState* s = st();
   Menu* menu = s && arg_handle_ok(c, c.arg(0)) ? s->menus.find(c.arg32(0)) : nullptr;
-  if (!menu) return c.fail(kErrorInvalidMenuHandle);
+  if (!menu) [[unlikely]] return c.fail(kErrorInvalidMenuHandle);
   MenuItem* target = nullptr;
   const uint32_t item = c.arg32(1);
   if (item != kNotFound) {
@@ -324,7 +324,7 @@ uint64_t svc_set_menu_default_item(Call& c) {
 uint64_t svc_set_menu_context_help_id(Call& c) {
   MenuState* s = st();
   Menu* menu = s && arg_handle_ok(c, c.arg(0)) ? s->menus.find(c.arg32(0)) : nullptr;
-  if (!menu) return c.fail(kErrorInvalidMenuHandle);
+  if (!menu) [[unlikely]] return c.fail(kErrorInvalidMenuHandle);
   menu->help_id = c.arg32(1);
   return 1;
 }
@@ -332,7 +332,7 @@ uint64_t svc_set_menu_context_help_id(Call& c) {
 uint64_t svc_set_menu_flag_rtol(Call& c) {
   MenuState* s = st();
   Menu* menu = s && arg_handle_ok(c, c.arg(0)) ? s->menus.find(c.arg32(0)) : nullptr;
-  if (!menu) return c.fail(kErrorInvalidMenuHandle);
+  if (!menu) [[unlikely]] return c.fail(kErrorInvalidMenuHandle);
   menu->right_to_left = true;
   return 1;
 }
@@ -341,15 +341,15 @@ uint64_t svc_set_menu_flag_rtol(Call& c) {
 uint64_t svc_thunked_menu_info(Call& c) {
   MenuState* s = st();
   uint8_t raw[kMenuInfoSize];
-  if (!c.read(c.arg(1), ByteView(raw, kMenuInfoSize))) return c.fail(kErrorNoAccess);
+  if (!c.read(c.arg(1), ByteView(raw, kMenuInfoSize))) [[unlikely]] return c.fail(kErrorNoAccess);
   auto u32 = [&](uint32_t o) { return uint32_t(raw[o]) | uint32_t(raw[o + 1]) << 8 | uint32_t(raw[o + 2]) << 16 | uint32_t(raw[o + 3]) << 24; };
-  if (u32(0) != kMenuInfoSize) return c.fail(kErrorInvalidParameter);
+  if (u32(0) != kMenuInfoSize) [[unlikely]] return c.fail(kErrorInvalidParameter);
   Menu* menu = s && arg_handle_ok(c, c.arg(0)) ? s->menus.find(c.arg32(0)) : nullptr;
-  if (!menu) return c.fail(kErrorInvalidMenuHandle);
+  if (!menu) [[unlikely]] return c.fail(kErrorInvalidMenuHandle);
   const uint32_t mask = u32(4), style = u32(8), max_height = u32(12), help = u32(24);
   const uint64_t brush = uint64_t(u32(16)) | uint64_t(u32(20)) << 32, data = uint64_t(u32(32)) | uint64_t(u32(36)) << 32;
-  if ((mask & ~(kMimMaxHeight | kMimBackground | kMimHelpId | kMimMenuData | kMimStyle | kMimApplyToSubmenus)) != 0) return c.fail(kErrorInvalidParameter);
-  if ((mask & kMimStyle) && (style & ~kMnsValid) != 0) return c.fail(kErrorInvalidParameter);
+  if ((mask & ~(kMimMaxHeight | kMimBackground | kMimHelpId | kMimMenuData | kMimStyle | kMimApplyToSubmenus)) != 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
+  if ((mask & kMimStyle) && (style & ~kMnsValid) != 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
   // The menu and, with MIM_APPLYTOSUBMENUS, every menu below it.
   List<uint32_t> todo(*system_allocator());
   todo.push_back(c.arg32(0));
@@ -374,7 +374,7 @@ uint64_t set_or_insert(Call& c, MenuState& s, uint32_t handle, uint32_t pos, uin
   Mii mii;
   if (!read_mii(c, info, &mii)) return 0;
   // MIIM_TYPE is the old way to give the type and string: it cannot be combined with the new ones, and a bitmap type is not set with MIIM_FTYPE or next to MIIM_BITMAP.
-  if (((mii.mask & kMiimType) && (mii.mask & (kMiimString | kMiimFtype | kMiimBitmap))) || (!(flags & kClassicCall) && (mii.mask & kMiimFtype) && (mii.type & kMftBitmap))) return c.fail(kErrorInvalidParameter);
+  if (((mii.mask & kMiimType) && (mii.mask & (kMiimString | kMiimFtype | kMiimBitmap))) || (!(flags & kClassicCall) && (mii.mask & kMiimFtype) && (mii.type & kMftBitmap))) [[unlikely]] return c.fail(kErrorInvalidParameter);
   WideString text(*c.allocator());
   bool have_text = false;
   if (!read_item_text(c, mii, str, &have_text, &text)) return 0;
@@ -395,7 +395,7 @@ uint64_t set_or_insert(Call& c, MenuState& s, uint32_t handle, uint32_t pos, uin
   // The system buttons of an MDI child (right-justified items with a magic bitmap) stay at the right end of a menu bar: an item appended goes before them.
   if (where == menu->items.count()) while (where > 0 && (menu->items[where - 1]->type & kMftRightJustify) && menu->items[where - 1]->bmp_item >= 1 && menu->items[where - 1]->bmp_item <= 6) --where;
   MenuItem* item = nullptr;
-  if (!insert_item(s, *menu, where, &item)) return c.fail(kErrorNotEnoughMemory);
+  if (!insert_item(s, *menu, where, &item)) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   if (!(mii.mask & (kMiimType | kMiimFtype | kMiimString))) item->type = kMftString;
   if (!apply_mii(s, c, *item, handle, mii, have_text ? &text : nullptr, classic)) {
     uint64_t at = 0;
@@ -409,7 +409,7 @@ uint64_t set_or_insert(Call& c, MenuState& s, uint32_t handle, uint32_t pos, uin
 uint64_t get_item_info(Call& c, MenuState& s, MenuItem& item, uint64_t address, bool ansi) {
   Mii mii;
   if (!read_mii(c, address, &mii)) return 0;
-  if ((mii.mask & kMiimType) && (mii.mask & (kMiimString | kMiimFtype | kMiimBitmap))) return c.fail(kErrorInvalidParameter);
+  if ((mii.mask & kMiimType) && (mii.mask & (kMiimString | kMiimFtype | kMiimBitmap))) [[unlikely]] return c.fail(kErrorInvalidParameter);
   bool ok = true;
   if (mii.mask & (kMiimType | kMiimFtype)) ok = ok && c.write_u32(address + 8, item.type);
   if (mii.mask & kMiimState) ok = ok && c.write_u32(address + 12, item.state);
@@ -441,7 +441,7 @@ uint64_t get_item_info(Call& c, MenuState& s, MenuItem& item, uint64_t address, 
       ok = ok && c.write_u32(address + 64, n);
     }
   }
-  if (!ok) return c.fail(kErrorNoAccess);
+  if (!ok) [[unlikely]] return c.fail(kErrorNoAccess);
   return 1;
 }
 
@@ -507,10 +507,10 @@ uint64_t svc_set_menu(Call& c) {
   MenuState* s = st();
   const uint32_t hwnd = c.arg32(0), menu = c.arg32(1);
   if (!s) return 0;
-  if (!user::is_window(hwnd)) return c.fail(kErrorInvalidWindowHandle);
+  if (!user::is_window(hwnd)) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
   if (menu != 0) {
     Menu* m = (c.arg(1) >> 32) == 0 ? s->menus.find(menu) : nullptr;
-    if (!m) return c.fail(kErrorInvalidMenuHandle);
+    if (!m) [[unlikely]] return c.fail(kErrorInvalidMenuHandle);
   }
   user::set_window_menu(hwnd, menu);
   for (uint64_t i = 0; i < s->bars.count(); ++i) {
@@ -524,7 +524,7 @@ uint64_t svc_set_menu(Call& c) {
 
 uint64_t svc_draw_menu_bar(Call& c) {
   const uint32_t hwnd = c.arg32(0);
-  if (!user::is_window(hwnd)) return c.fail(kErrorInvalidWindowHandle);
+  if (!user::is_window(hwnd)) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
   user::post_message(hwnd, kWmNcPaint, 1, 0);      // the frame (with the menu bar) is repainted
   return 1;
 }
@@ -556,7 +556,7 @@ uint64_t svc_get_system_menu(Call& c) {
   MenuState* s = st();
   const uint32_t hwnd = c.arg32(0);
   if (!s) return 0;
-  if (!user::is_window(hwnd)) return c.fail(kErrorInvalidWindowHandle);
+  if (!user::is_window(hwnd)) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
   if (c.arg_bool(1)) {      // revert to the default menu: the changed copy is destroyed
     for (uint64_t i = 0; i < s->system_menus.count(); ++i) {
       if (s->system_menus[i].hwnd != hwnd) continue;
@@ -573,8 +573,8 @@ uint64_t svc_set_system_menu(Call& c) {
   MenuState* s = st();
   const uint32_t hwnd = c.arg32(0), menu = c.arg32(1);
   if (!s) return 0;
-  if (!user::is_window(hwnd)) return c.fail(kErrorInvalidWindowHandle);
-  if (!s->menus.find(menu) || (c.arg(1) >> 32) != 0) return c.fail(kErrorInvalidMenuHandle);
+  if (!user::is_window(hwnd)) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
+  if (!s->menus.find(menu) || (c.arg(1) >> 32) != 0) [[unlikely]] return c.fail(kErrorInvalidMenuHandle);
   for (uint64_t i = 0; i < s->system_menus.count(); ++i) {
     if (s->system_menus[i].hwnd != hwnd) continue;
     const uint32_t old = s->system_menus[i].menu;

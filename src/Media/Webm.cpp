@@ -41,7 +41,7 @@ StringView text(ConstByteView v) { return StringView(reinterpret_cast<const char
 // The ticks of the timecode scale as microseconds; false if the product overflows.
 bool ticks_to_us(int64_t ticks, uint64_t scale_ns, int64_t* us) {
   int64_t product;
-  if (__builtin_mul_overflow(ticks, static_cast<int64_t>(scale_ns), &product)) return false;
+  if (__builtin_mul_overflow(ticks, static_cast<int64_t>(scale_ns), &product)) [[unlikely]] return false;
   *us = product / 1000;
   return true;
 }
@@ -88,7 +88,7 @@ struct WebmFile::Scan {
     const int r = ebml::header(ConstByteView(raw, got), &e->id, &e->size, &e->unknown, &length);
     if (r != 1) return r == 0 ? 0 : -1;
     e->payload = pos + length;
-    if (e->payload > limit) return -1;
+    if (e->payload > limit) [[unlikely]] return -1;
     e->truncated = false;
     if (e->unknown) {
       e->end = limit;
@@ -124,7 +124,7 @@ struct WebmFile::Scan {
   }
 
   bool parse_info(const Element& e) {
-    if (!read_body(e)) return false;
+    if (!read_body(e)) [[unlikely]] return false;
     const bool ok = children(body.view(), [&](uint32_t id, ConstByteView v) {
       if (id == ebml::kTimecodeScale) scale_ns = ebml::to_uint(v);
       else if (id == ebml::kDuration) duration_ticks = ebml::to_float(v);
@@ -138,7 +138,7 @@ struct WebmFile::Scan {
   }
 
   bool parse_tracks(const Element& e) {
-    if (!read_body(e)) return false;
+    if (!read_body(e)) [[unlikely]] return false;
     return children(body.view(), [&](uint32_t id, ConstByteView v) {
       if (id != ebml::kTrackEntry || file.count_ >= kMaxTracks) return true;
       UniquePointer<WebmTrack> track = UniquePointer<WebmTrack>::make(file.allocator_, file.allocator_);
@@ -294,19 +294,19 @@ struct WebmFile::Scan {
         if (!ebml::vint(r, &raw, &n)) return short_read;
         const int64_t bias = (int64_t{1} << (7 * n - 1)) - 1;
         const int64_t size = static_cast<int64_t>(b->sizes[i - 1]) + (static_cast<int64_t>(raw) - bias);
-        if (size < 0) return HeadResult::Bad;
+        if (size < 0) [[unlikely]] return HeadResult::Bad;
         b->sizes[i] = static_cast<uint64_t>(size);
       }
     }
     b->header_length = r.position();
-    if (b->header_length > block_size) return HeadResult::Bad;
+    if (b->header_length > block_size) [[unlikely]] return HeadResult::Bad;
     const uint64_t rest = block_size - b->header_length;
     if (lacing == 2) {   // fixed size
-      if (rest % b->count != 0) return HeadResult::Bad;
+      if (rest % b->count != 0) [[unlikely]] return HeadResult::Bad;
       for (uint32_t i = 0; i + 1 < b->count; ++i) b->sizes[i] = rest / b->count;
     }
     for (uint32_t i = 0; i + 1 < b->count; ++i) {
-      if (b->sizes[i] > rest - sizes_total) return HeadResult::Bad;
+      if (b->sizes[i] > rest - sizes_total) [[unlikely]] return HeadResult::Bad;
       sizes_total += b->sizes[i];
     }
     b->sizes[b->count - 1] = rest - sizes_total;
@@ -326,7 +326,7 @@ struct WebmFile::Scan {
     uint64_t want = size < 128 ? size : 128;
     for (;;) {
       head.clear();
-      if (!head.put_zeros(want)) return false;
+      if (!head.put_zeros(want)) [[unlikely]] return false;
       const uint64_t got = cache.read(pos, head.writable_view());
       if (got != want) return true;   // (the file ends inside the block)
       const HeadResult r = parse_block_header(head.view(), size, &info);
@@ -357,7 +357,7 @@ struct WebmFile::Scan {
       s.pts_us = pts_us + static_cast<int64_t>(i) * spacing_us;
       s.duration_us = spacing_us > 0 && spacing_us < 0xFFFFFFFFll ? static_cast<uint32_t>(spacing_us) : 0;
       s.keyframe = key_block && (t->kind == WebmTrackKind::Audio || i == 0);
-      if (!t->samples.push_back(s)) return false;
+      if (!t->samples.push_back(s)) [[unlikely]] return false;
       offset += frame;
     }
     return true;
@@ -429,7 +429,7 @@ struct WebmFile::Scan {
   bool run() {
     Element e;
     if (header(0, source.size(), &e) != 1 || e.id != ebml::kEbml || e.unknown || e.truncated) return false;
-    if (!read_body(e)) return false;
+    if (!read_body(e)) [[unlikely]] return false;
     ConstByteView doc;
     children(body.view(), [&](uint32_t id, ConstByteView v) {
       if (id == ebml::kDocType) doc = v;
@@ -455,7 +455,7 @@ struct WebmFile::Scan {
       if (c.id == ebml::kInfo) {
         if (!parse_info(c) && file.count_ == 0) return false;
       } else if (c.id == ebml::kTracks && file.count_ == 0) {
-        if (!parse_tracks(c)) return false;
+        if (!parse_tracks(c)) [[unlikely]] return false;
       }
       if (c.unknown) break;
       pos = c.end;
@@ -526,7 +526,7 @@ const WebmTrack* WebmFile::find(WebmTrackKind kind) const {
 bool WebmFile::read_sample(IByteSource& source, const WebmTrack& track, uint32_t index, ByteBuffer* out) const {
   if (index >= track.samples.count()) return false;
   const WebmSample& s = track.samples[index];
-  if (s.offset > source.size() || s.size > source.size() - s.offset) return false;
+  if (s.offset > source.size() || s.size > source.size() - s.offset) [[unlikely]] return false;
   const uint64_t start = out->size();
   if (track.compression == WebmCompression::Zlib) {
     ByteBuffer packed(allocator_);
@@ -538,9 +538,9 @@ bool WebmFile::read_sample(IByteSource& source, const WebmTrack& track, uint32_t
     return true;
   }
   if (track.compression == WebmCompression::Unsupported) return false;
-  if (track.compression == WebmCompression::HeaderStripping && !out->append(track.strip.view())) return false;
+  if (track.compression == WebmCompression::HeaderStripping && !out->append(track.strip.view())) [[unlikely]] return false;
   const uint64_t at = out->size();
-  if (!out->put_zeros(s.size)) {
+  if (!out->put_zeros(s.size)) [[unlikely]] {
     out->truncate(start);
     return false;
   }

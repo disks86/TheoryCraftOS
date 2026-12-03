@@ -62,12 +62,12 @@ Optional<int32_t> nv50_millicelsius(uint32_t raw, const ThermSensorCalibration& 
   milli += div_trunc(int64_t{cal.offset_num} * 1000, cal.offset_den);
   milli += (int64_t{cal.offset_constant} - 8) * 1000;
   if (milli < 0) milli = 0;   // (nouveau: negative temperatures are reserved for errors)
-  if (milli > int64_t{kMaxPlausibleCelsius} * 1000) return {};
+  if (milli > int64_t{kMaxPlausibleCelsius} * 1000) [[unlikely]] return {};
   return static_cast<int32_t>(milli);
 }
 
 Optional<int32_t> g84_millicelsius(uint32_t raw) {
-  if (raw > static_cast<uint32_t>(kMaxPlausibleCelsius)) return {};
+  if (raw > static_cast<uint32_t>(kMaxPlausibleCelsius)) [[unlikely]] return {};
   return static_cast<int32_t>(raw) * 1000;
 }
 
@@ -76,7 +76,7 @@ Optional<int32_t> gp100_millicelsius(uint32_t raw) {
   // bits 16:8 whole degrees, bits 7:3 thirty-seconds (nouveau keeps only the whole degrees: inttemp >> 8)
   const uint32_t fixed = raw & kGp100TempMask;
   const uint32_t milli = static_cast<uint32_t>(uint64_t{fixed} * 1000 / 256);
-  if (milli > static_cast<uint32_t>(kMaxPlausibleCelsius) * 1000) return {};
+  if (milli > static_cast<uint32_t>(kMaxPlausibleCelsius) * 1000) [[unlikely]] return {};
   return static_cast<int32_t>(milli);
 }
 
@@ -328,7 +328,7 @@ Optional<uint32_t> NvTherm::fan_rpm() {
 Optional<PwmState> NvTherm::pwm() {
   uint32_t divs = 0, duty = 0;
   bool routed = false;
-  if (!read_pwm_raw(&divs, &duty, &routed)) return {};
+  if (!read_pwm_raw(&divs, &duty, &routed)) [[unlikely]] return {};
   PwmState state;
   state.mode = manual_ ? PwmMode::Manual : PwmMode::Automatic;
   if (!routed) {

@@ -112,44 +112,44 @@ uint32_t share_objects(Session& s, Call& call, uint64_t) {
   uint32_t id = 0;
   if (resource_id(handle, &id)) {
     SharedPointer<SharedResource> shared = SharedPointer<SharedResource>::make(allocator, allocator);
-    if (!shared) return status::kNoMemory;
+    if (!shared) [[unlikely]] return status::kNoMemory;
     Locked g(s);
     ResourceRecord* r = s.state().find_resource(id);
-    if (!r) return status::kInvalidHandle;
+    if (!r) [[unlikely]] return status::kInvalidHandle;
     if (!r->nt_shareable || r->allocations.count() == 0) return kStatusInvalidParameter;
     if (count >= 2) {      // (the keyed mutex that orders its use)
       shared->keyed_mutex = keyed_mutex_of(s.state(), list[1]);
-      if (!shared->keyed_mutex) return status::kInvalidHandle;
+      if (!shared->keyed_mutex) [[unlikely]] return status::kInvalidHandle;
       if (!shared->keyed_mutex->nt_shareable) return kStatusInvalidParameter;
     }
     if (count == 3) {      // (and a fence)
       SyncRecord* sync = s.state().find_sync(list[2]);
-      if (!sync) return status::kInvalidHandle;
+      if (!sync) [[unlikely]] return status::kInvalidHandle;
       if (!sync->nt_shareable) return kStatusInvalidParameter;
       const uint32_t st = s.kernel().export_sync(s.pid(), list[2], &shared->sync);
-      if (st != status::kSuccess) return st;
+      if (st != status::kSuccess) [[unlikely]] return st;
     }
-    if (!shared->runtime_data.append(r->runtime_data.view()) || !shared->driver_data.append(r->driver_data.view())) return status::kNoMemory;
+    if (!shared->runtime_data.append(r->runtime_data.view()) || !shared->driver_data.append(r->driver_data.view())) [[unlikely]] return status::kNoMemory;
     for (uint64_t i = 0; i < r->allocations.count(); ++i) {
       SharedPointer<dxgk::ExportedAllocation> exported;
       const uint32_t st = s.kernel().export_shared_allocation(s.pid(), r->allocations[i], &exported);
-      if (st != status::kSuccess) return st;
+      if (st != status::kSuccess) [[unlikely]] return st;
       UniquePointer<ByteBuffer> data = UniquePointer<ByteBuffer>::make(allocator, allocator);
-      if (!data || (i < r->allocation_data.count() && !data->append(r->allocation_data[i]->view()))) return status::kNoMemory;
-      if (!shared->exports.push_back(util::move(exported)) || !shared->allocation_data.push_back(util::move(data))) return status::kNoMemory;
+      if (!data || (i < r->allocation_data.count() && !data->append(r->allocation_data[i]->view()))) [[unlikely]] return status::kNoMemory;
+      if (!shared->exports.push_back(util::move(exported)) || !shared->allocation_data.push_back(util::move(data))) [[unlikely]] return status::kNoMemory;
     }
     payload = util::move(shared);
     kind = ObjectKind::DxgSharedResource;
   } else {
     if (count != 1) return kStatusInvalidParameter;      // (a fence is shared alone)
     SharedPointer<SharedSync> shared = SharedPointer<SharedSync>::make(allocator);
-    if (!shared) return status::kNoMemory;
+    if (!shared) [[unlikely]] return status::kNoMemory;
     Locked g(s);
     SyncRecord* sync = s.state().find_sync(handle);
-    if (!sync) return status::kInvalidHandle;
+    if (!sync) [[unlikely]] return status::kInvalidHandle;
     if (!sync->nt_shareable) return kStatusInvalidParameter;
     const uint32_t st = s.kernel().export_sync(s.pid(), handle, &shared->sync);
-    if (st != status::kSuccess) return st;
+    if (st != status::kSuccess) [[unlikely]] return st;
     payload = util::move(shared);
     kind = ObjectKind::DxgSharedSync;
   }
@@ -162,14 +162,14 @@ uint32_t share_objects(Session& s, Call& call, uint64_t) {
 // TotalPrivateDriverDataSize @28; ResourcePrivateDriverDataSize @32; NumAllocations @36 }. With no buffer, the sizes alone.
 uint32_t query_resource_info_from_nt_handle(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, 40)) return load_failure(arg);
+  if (!b.load(call, arg, 40)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(0);
   const uint64_t nt = b.u64(8), runtime_ptr = b.u64(16);
   const uint32_t runtime_size = b.u32(24);
   if (device == 0 || nt == 0) return kStatusInvalidParameter;
   {
     Locked g(s);
-    if (!s.state().find_device(device)) return status::kInvalidHandle;
+    if (!s.state().find_device(device)) [[unlikely]] return status::kInvalidHandle;
   }
   SharedPointer<ObjectPayload> holder;
   SharedResource* r = nullptr;
@@ -191,7 +191,7 @@ uint32_t query_resource_info_from_nt_handle(Session& s, Call& call, uint64_t arg
 // pKeyedMutexPrivateRuntimeData), and so does a fence shared with them (on the device); 0 for what was not shared.
 uint32_t open_resource_from_nt_handle(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, 104)) return load_failure(arg);
+  if (!b.load(call, arg, 104)) [[unlikely]] return load_failure(arg);
   const dxgk::Handle device = b.u32(0);
   const uint64_t nt = b.u64(8);
   const uint32_t count = b.u32(16);
@@ -217,13 +217,13 @@ uint32_t open_resource_from_nt_handle(Session& s, Call& call, uint64_t arg) {
 
   Locked g(s);
   ProcessState& ps = s.state();
-  if (!ps.find_device(device)) return status::kInvalidHandle;
+  if (!ps.find_device(device)) [[unlikely]] return status::kInvalidHandle;
   if (ps.resources.count() >= kMaxResourcesPerProcess) return status::kInsufficientResources;
   UniquePointer<ResourceRecord> resource = UniquePointer<ResourceRecord>::make(s.allocator(), s.allocator());
-  if (!resource) return status::kNoMemory;
+  if (!resource) [[unlikely]] return status::kNoMemory;
   resource->device = device;
   resource->nt_shareable = true;      /* (an opened resource is shared on as its creator's is) */
-  if (!resource->runtime_data.append(shared->runtime_data.view()) || !resource->driver_data.append(shared->driver_data.view())) return status::kNoMemory;
+  if (!resource->runtime_data.append(shared->runtime_data.view()) || !resource->driver_data.append(shared->driver_data.view())) [[unlikely]] return status::kNoMemory;
   List<dxgk::Handle> opened(s.allocator());
   uint32_t st = status::kSuccess;
   for (uint32_t i = 0; i < count && st == status::kSuccess; ++i) {
@@ -304,7 +304,7 @@ uint32_t open_resource_from_nt_handle(Session& s, Call& call, uint64_t arg) {
 // (STATUS_INVALID_PARAMETER for a resource shared without one).
 uint32_t open_keyed_mutex_from_nt_handle(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, 32)) return load_failure(arg);
+  if (!b.load(call, arg, 32)) [[unlikely]] return load_failure(arg);
   const uint64_t nt = b.u64(0), data = b.u64(16);
   const uint32_t size = b.u32(24);
   if (nt == 0) return kStatusInvalidParameter;
@@ -338,7 +338,7 @@ uint32_t open_sync(Session& s, Call& call, uint64_t nt, dxgk::Handle device, uin
     if (ps.devices.count() == 0) return kStatusInvalidParameter;
     device = ps.devices[0].handle;
   }
-  if (!ps.find_device(device)) return status::kInvalidHandle;
+  if (!ps.find_device(device)) [[unlikely]] return status::kInvalidHandle;
   dxgk::Handle sync = 0;
   const uint32_t st = s.kernel().import_sync(s.pid(), device, *shared->sync, &sync);
   if (st != status::kSuccess) return st;
@@ -347,7 +347,7 @@ uint32_t open_sync(Session& s, Call& call, uint64_t nt, dxgk::Handle device, uin
   rec.device = device;
   rec.type = dxgk::SyncType::Fence;
   rec.nt_shareable = true;      /* (shared on as its creator's is) */
-  if (!ps.syncs.push_back(rec)) { s.kernel().destroy_sync(s.pid(), sync); return status::kNoMemory; }
+  if (!ps.syncs.push_back(rec)) [[unlikely]] { s.kernel().destroy_sync(s.pid(), sync); return status::kNoMemory; }
   if (!put32(call, arg, handle_offset, sync)) {
     s.kernel().destroy_sync(s.pid(), sync);
     ps.syncs.remove_at(ps.syncs.count() - 1);
@@ -359,7 +359,7 @@ uint32_t open_sync(Session& s, Call& call, uint64_t nt, dxgk::Handle device, uin
 // D3DKMT_OPENSYNCOBJECTFROMNTHANDLE { hNtHandle @0; hSyncObject @8 }
 uint32_t open_sync_object_from_nt_handle(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, 16)) return load_failure(arg);
+  if (!b.load(call, arg, 16)) [[unlikely]] return load_failure(arg);
   if (b.u64(0) == 0) return kStatusInvalidParameter;
   return open_sync(s, call, b.u64(0), 0, arg, 8);
 }
@@ -368,7 +368,7 @@ uint32_t open_sync_object_from_nt_handle(Session& s, Call& call, uint64_t arg) {
 // FenceValueGPUVirtualAddress @32; EngineAffinity @40 } }. The fences here are not monitored fences with a value in memory: both addresses come back 0.
 uint32_t open_sync_object_from_nt_handle2(Session& s, Call& call, uint64_t arg) {
   UserBlock b;
-  if (!b.load(call, arg, 88)) return load_failure(arg);
+  if (!b.load(call, arg, 88)) [[unlikely]] return load_failure(arg);
   const uint64_t nt = b.u64(0);
   const dxgk::Handle device = b.u32(8);
   if (nt == 0 || device == 0) return kStatusInvalidParameter;
@@ -383,7 +383,7 @@ uint32_t open_sync_object_from_nt_handle2(Session& s, Call& call, uint64_t arg) 
 // D3DKMT_OPENNTHANDLEFROMNAME / D3DKMT_OPENSYNCOBJECTNTHANDLEFROMNAME { dwDesiredAccess @0; pObjAttrib @8; hNtHandle @16 }
 uint32_t open_by_name(Call& call, uint64_t arg, ObjectKind kind) {
   UserBlock b;
-  if (!b.load(call, arg, 24)) return load_failure(arg);
+  if (!b.load(call, arg, 24)) [[unlikely]] return load_failure(arg);
   if (b.u64(8) == 0) return kStatusInvalidParameter;
   return windowsabi::open_payload_object(call.process(), kind, b.u64(8), b.u32(0), arg + 16);
 }

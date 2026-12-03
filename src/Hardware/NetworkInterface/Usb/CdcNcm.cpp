@@ -80,7 +80,7 @@ uint32_t build_ncm_ntb16(ByteView out, ConstByteView datagram, uint16_t sequence
 
 bool NcmNtbParser::add_used(uint32_t start, uint32_t length) {
   const ArrayView<Region> used(used_);
-  if (used_count_ >= used.size()) return false;
+  if (used_count_ >= used.size()) [[unlikely]] return false;
   used[used_count_++] = Region{start, length};
   return true;
 }

@@ -48,14 +48,14 @@ bool lzw_decode(ConstByteView data, uint64_t* at, uint32_t min_code_size, uint8_
   while (!finished) {
     while (have < code_size) {  // refill: read the next byte from the sub-block chain
       if (remaining == 0) {
-        if (pos >= data.size()) return false;
+        if (pos >= data.size()) [[unlikely]] return false;
         remaining = data[pos++];
         if (remaining == 0) {
           finished = true;
           break;
         }
       }
-      if (pos >= data.size()) return false;
+      if (pos >= data.size()) [[unlikely]] return false;
       bits |= static_cast<uint32_t>(data[pos++]) << have;
       have += 8;
       --remaining;
@@ -135,7 +135,7 @@ bool decode_gif(ConstByteView data, Image* out) {
   uint32_t global_count = 0;
   if (flags & 0x80) {
     global_count = 2u << (flags & 7);
-    if (at + 3 * uint64_t{global_count} > data.size()) return false;
+    if (at + 3 * uint64_t{global_count} > data.size()) [[unlikely]] return false;
     for (uint32_t i = 0; i < global_count; ++i)
       global_palette[i] = 0xFF000000u | (uint32_t{data[at + 3 * i]} << 16) | (uint32_t{data[at + 3 * i + 1]} << 8) | data[at + 3 * i + 2];
     at += 3 * uint64_t{global_count};
@@ -149,12 +149,12 @@ bool decode_gif(ConstByteView data, Image* out) {
       const uint8_t block = data[p++];
       if (block == 0x3B) break;
       if (block == 0x21) {
-        if (p >= data.size()) return false;
+        if (p >= data.size()) [[unlikely]] return false;
         ++p;
         while (p < data.size() && data[p] != 0) p += data[p] + 1;
         ++p;
       } else if (block == 0x2C) {
-        if (p + 9 > data.size()) return false;
+        if (p + 9 > data.size()) [[unlikely]] return false;
         const uint32_t local = data[p + 8];
         p += 9;
         if (local & 0x80) p += 3 * (2u << (local & 7));
@@ -172,7 +172,7 @@ bool decode_gif(ConstByteView data, Image* out) {
 
   ArrayView<uint8_t> indices = allocate_view<uint8_t>(allocator, uint64_t{width} * height);
   Lzw* lzw = static_cast<Lzw*>(allocator.allocate(sizeof(Lzw)));
-  if (indices.empty() || !lzw) {
+  if (indices.empty() || !lzw) [[unlikely]] {
     release_view(allocator, indices);
     allocator.deallocate(lzw);
     out->clear();
@@ -327,7 +327,7 @@ bool lzw_encode(ByteBuffer* out, const uint8_t* indices, uint64_t count, allocat
     int32_t code;
   };
   ArrayView<Entry> table = allocate_view<Entry>(allocator, 8192);
-  if (table.empty()) return false;
+  if (table.empty()) [[unlikely]] return false;
   auto reset = [&]() {
     for (Entry& e : table) e.code = -1;
   };
@@ -392,7 +392,7 @@ bool encode_gif(const Image& image, ByteBuffer* out) {
                               out->put8(3) && out->put8(1) && out->put16(image.loop_count()) && out->put8(0);
   ArrayView<uint8_t> indices = allocate_view<uint8_t>(allocator, uint64_t{w} * h);
   ArrayView<int32_t> errors = allocate_view<int32_t>(allocator, uint64_t{(w + 2)} * 2 * 3);  // two rows of error per channel
-  if (indices.empty() || errors.empty()) {
+  if (indices.empty() || errors.empty()) [[unlikely]] {
     release_view(allocator, indices);
     release_view(allocator, errors);
     return false;

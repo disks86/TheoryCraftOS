@@ -79,7 +79,7 @@ Op* op_begin(Call& call, OpStep step) {
   op->id = s.next_op++;
   op->thread = q->thread;
   op->step = step;
-  if (!q->ops.push_back(op->id)) { s.ops.erase(op); return nullptr; }
+  if (!q->ops.push_back(op->id)) [[unlikely]] { s.ops.erase(op); return nullptr; }
   return op;
 }
 
@@ -105,7 +105,7 @@ Upcall* upcall_to_self(Call& call, Op* op, uint32_t hwnd, uint32_t msg, uint64_t
   if (!q || !w) return nullptr;
   if (w->wndproc == 0) { op->first_result = 0; return nullptr; }      // a system window without a procedure: nothing to call
   Upcall* u = make_upcall(q->thread);
-  if (!u) return nullptr;
+  if (!u) [[unlikely]] return nullptr;
   u->kind = kUpcallWindowProc;
   u->proc = w->wndproc;
   u->flags = w->unicode ? 0 : UPF_WNDPROC_ANSI;
@@ -137,15 +137,15 @@ static bool marshal_to_payload(Call& sender, uint32_t msg, uint64_t wparam, uint
     case wn::WM_COPYDATA: {
       uint32_t cb = 0;
       uint64_t data = 0;
-      if (!sender.read_u32(lparam + 8, &cb) || !sender.read_u64(lparam + 16, &data)) { *fail = true; return false; }
-      if (cb > kMaxPayload - 24) { *fail = true; return false; }
+      if (!sender.read_u32(lparam + 8, &cb) || !sender.read_u64(lparam + 16, &data)) [[unlikely]] { *fail = true; return false; }
+      if (cb > kMaxPayload - 24) [[unlikely]] { *fail = true; return false; }
       uint8_t cds[24];
-      if (!sender.read(lparam, ByteView(cds, 24))) { *fail = true; return false; }
+      if (!sender.read(lparam, ByteView(cds, 24))) [[unlikely]] { *fail = true; return false; }
       for (uint32_t i = 0; i < 24; ++i) u->payload.push_back(cds[i]);
       uint8_t chunk[256];
       for (uint32_t done = 0; done < cb;) {
         const uint32_t n = cb - done < 256 ? cb - done : 256;
-        if (!sender.read(data + done, ByteView(chunk, n))) { *fail = true; return false; }
+        if (!sender.read(data + done, ByteView(chunk, n))) [[unlikely]] { *fail = true; return false; }
         for (uint32_t i = 0; i < n; ++i) u->payload.push_back(chunk[i]);
         done += n;
       }
@@ -158,7 +158,7 @@ static bool marshal_to_payload(Call& sender, uint32_t msg, uint64_t wparam, uint
       // a NUL-terminated string (wide or ANSI as the window is; the sender's width is the target's here): up to 2048 characters
       for (uint32_t i = 0; i < 2048; ++i) {
         uint16_t c = 0;
-        if (!sender.read_u16(lparam + 2ull * i, &c)) { *fail = true; return false; }
+        if (!sender.read_u16(lparam + 2ull * i, &c)) [[unlikely]] { *fail = true; return false; }
         u->payload.push_back(uint8_t(c));
         u->payload.push_back(uint8_t(c >> 8));
         if (c == 0) { u->flags |= UPF_PAYLOAD_LPARAM; return true; }
@@ -186,9 +186,9 @@ static bool marshal_to_payload(Call& sender, uint32_t msg, uint64_t wparam, uint
   uint8_t raw[112];
   if (msg == wn::WM_NCCALCSIZE && wparam) {
     uint64_t pos_ptr = 0;
-    if (!sender.read(lparam, ByteView(raw, 48)) || !sender.read_u64(lparam + 48, &pos_ptr) || !sender.read(pos_ptr, ByteView(raw + 56, 48))) { *fail = true; return false; }
+    if (!sender.read(lparam, ByteView(raw, 48)) || !sender.read_u64(lparam + 48, &pos_ptr) || !sender.read(pos_ptr, ByteView(raw + 56, 48))) [[unlikely]] { *fail = true; return false; }
     for (uint32_t i = 48; i < 56; ++i) raw[i] = 0;
-  } else if (!sender.read(lparam, ByteView(raw, size))) { *fail = true; return false; }
+  } else if (!sender.read(lparam, ByteView(raw, size))) [[unlikely]] { *fail = true; return false; }
   for (uint32_t i = 0; i < size; ++i) u->payload.push_back(raw[i]);
   u->fix_at = fix_at;
   u->fix_to = fix_to;
@@ -221,7 +221,7 @@ Upcall* send_proc_upcall(Call& call, Op* op, Window* w, uint32_t msg, uint64_t w
   if (!target) { call.set_last_error(kErrorInvalidThreadId); op->a[7] = 2; op->first_result = 0; return nullptr; }
   if (w->wndproc == 0) { op->first_result = 0; op->a[7] = 0; return nullptr; }
   Upcall* u = make_upcall(target->thread);
-  if (!u) return nullptr;
+  if (!u) [[unlikely]] return nullptr;
   u->kind = kUpcallWindowProc;
   u->proc = w->wndproc;
   u->flags = w->unicode ? 0 : UPF_WNDPROC_ANSI;
@@ -373,10 +373,10 @@ static uint32_t qs_for(uint32_t message) {
 }
 
 bool post_to_queue(Queue& q, const Msg& m) {
-  if (q.posted.count() >= kMaxPostedMessages) return false;
+  if (q.posted.count() >= kMaxPostedMessages) [[unlikely]] return false;
   Msg copy = m;
   copy.qs = qs_for(m.message);
-  if (!q.posted.push_back(copy)) return false;
+  if (!q.posted.push_back(copy)) [[unlikely]] return false;
   q.changed |= copy.qs;
   wake_all();
   return true;
@@ -463,9 +463,9 @@ static bool sync_only_message(uint32_t m) {
 static uint64_t nt_post_message(Call& call) {
   touch_time(call);
   const uint32_t msg = call.arg32(1);
-  if (sync_only_message(msg)) return call.fail(kErrorMessageSyncOnly);
+  if (sync_only_message(msg)) [[unlikely]] return call.fail(kErrorMessageSyncOnly);
   uint32_t error = 0;
-  if (!post_message_internal(&call, call.arg32(0), msg, call.arg(2), call.arg(3), &error)) return call.fail(error);
+  if (!post_message_internal(&call, call.arg32(0), msg, call.arg(2), call.arg(3), &error)) [[unlikely]] return call.fail(error);
   return 1;
 }
 
@@ -477,30 +477,30 @@ static uint64_t nt_post_thread_message(Call& call) {
     // a thread of the calling process that has not made a queue yet gets one (the message waits for it)
     const uint64_t tid = call.arg32(0);
     Process::ThreadRecord* t = (tid & 0xFFFFF) == call.pid() ? call.process().find_thread(tid) : nullptr;
-    if (!t || t->finished) return call.fail(kErrorInvalidThreadId);
+    if (!t || t->finished) [[unlikely]] return call.fail(kErrorInvalidThreadId);
     State& s = S();
     q = s.queues.emplace(s.alloc);
-    if (!q) return call.fail(kErrorNotEnoughMemory);
+    if (!q) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
     q->thread = tid;
     q->pid = call.pid();
     InputState* in = s.input_states.emplace();
     in->refs = 1;
     q->input_state = in;
   }
-  if (sync_only_message(call.arg32(1))) return call.fail(kErrorMessageSyncOnly);
+  if (sync_only_message(call.arg32(1))) [[unlikely]] return call.fail(kErrorMessageSyncOnly);
   Msg m;
   m.message = call.arg32(1);
   m.wparam = call.arg(2);
   m.lparam = call.arg(3);
   fill_msg_time(&m);
-  if (!post_to_queue(*q, m)) return call.fail(1816);
+  if (!post_to_queue(*q, m)) [[unlikely]] return call.fail(1816);
   return 1;
 }
 
 // BOOL NtUserPostQuitMessage(INT exit_code)
 static uint64_t nt_post_quit_message(Call& call) {
   Queue* q = queue_of(call, true);
-  if (!q) return call.fail(kErrorNotEnoughMemory);
+  if (!q) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   q->quit = true;
   q->quit_code = call.argi(0);
   q->changed |= wn::QS_POSTMESSAGE;
@@ -563,15 +563,15 @@ void kill_timers_of_thread(uint64_t thread) {
 static uint64_t set_timer_impl(Call& call, bool system) {
   touch_time(call);
   Queue* q = queue_of(call, true);
-  if (!q) return call.fail(kErrorNotEnoughMemory);
+  if (!q) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   const uint32_t hwnd = call.arg32(0);
   uint64_t id = call.arg(1);
   uint32_t elapse = call.arg32(2);
   Window* w = nullptr;
   if (hwnd != 0) {
     w = find_window(hwnd);
-    if (!w) return call.fail(kErrorInvalidWindowHandle);
-    if (w->thread != q->thread) return call.fail(kErrorAccessDenied);
+    if (!w) [[unlikely]] return call.fail(kErrorInvalidWindowHandle);
+    if (w->thread != q->thread) [[unlikely]] return call.fail(kErrorAccessDenied);
   }
   if (elapse < 10) elapse = 10;
   if (elapse > 0x7FFFFFFFu) elapse = 0x7FFFFFFFu;
@@ -584,7 +584,7 @@ static uint64_t set_timer_impl(Call& call, bool system) {
   }
   if (!t) {
     t = s.timers.emplace();
-    if (!t) return call.fail(kErrorNotEnoughMemory);
+    if (!t) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
     if (hwnd == 0) {
       uint64_t candidate = 0x100;
       for (bool clash = true; clash;) {
@@ -612,7 +612,7 @@ static uint64_t kill_timer_impl(Call& call, bool system) {
   const uint64_t id = call.arg(1);
   for (Timer& x : S().timers) {
     if (x.hwnd == hwnd && x.id == id && x.system == system) {
-      if (x.pid != call.pid()) return call.fail(kErrorAccessDenied);
+      if (x.pid != call.pid()) [[unlikely]] return call.fail(kErrorAccessDenied);
       S().timers.erase(&x);
       return 1;
     }
@@ -796,7 +796,7 @@ bool write_msg(Call& call, uint64_t address, const Msg& m) {
 
 bool read_msg(Call& call, uint64_t address, Msg* m) {
   uint8_t raw[48];
-  if (!call.read(address, ByteView(raw, 48))) return false;
+  if (!call.read(address, ByteView(raw, 48))) [[unlikely]] return false;
   auto get = [&](uint32_t o, uint32_t n) { uint64_t v = 0; for (uint32_t i = 0; i < n; ++i) v |= uint64_t{raw[o + i]} << (8 * i); return v; };
   m->hwnd = uint32_t(get(0, 8));
   m->message = uint32_t(get(8, 4));
@@ -838,11 +838,11 @@ uint64_t next_timer_event(void* context) { return earliest_timer(static_cast<Wai
 uint64_t nt_get_message(Call& call) {
   touch_time(call);
   Queue* q = queue_of(call, true);
-  if (!q) return call.fail(kErrorNotEnoughMemory, uint32_t(-1));
+  if (!q) [[unlikely]] return call.fail(kErrorNotEnoughMemory, uint32_t(-1));
   Filter f;
   if (!decode_filter(call, 1, 2, 3, 0, &f)) return uint32_t(-1);
   const uint8_t zeros[48] = {};
-  if (!call.write(call.arg(0), ConstByteView(zeros, 48))) return call.fail(998, uint32_t(-1));
+  if (!call.write(call.arg(0), ConstByteView(zeros, 48))) [[unlikely]] return call.fail(998, uint32_t(-1));
   WaitCtx ctx{&call, q, f, Msg(), 0, true};
   const bool ok = wait_loop(call, ~uint64_t{0}, [](void* c) -> bool {
     WaitCtx& x = *static_cast<WaitCtx*>(c);
@@ -855,7 +855,7 @@ uint64_t nt_get_message(Call& call) {
   if (!ok) return call.process().exited() ? 0 : call.fail(kErrorTimeout, uint32_t(-1));
   if (ctx.result < 0) return kDrainRetry;
   note_retrieved(*q, ctx.msg);
-  if (!write_msg(call, call.arg(0), ctx.msg)) return call.fail(998, uint32_t(-1));
+  if (!write_msg(call, call.arg(0), ctx.msg)) [[unlikely]] return call.fail(998, uint32_t(-1));
   return ctx.msg.message == wn::WM_QUIT ? 0 : 1;
 }
 
@@ -863,7 +863,7 @@ uint64_t nt_get_message(Call& call) {
 uint64_t nt_peek_message(Call& call) {
   touch_time(call);
   Queue* q = queue_of(call, true);
-  if (!q) return call.fail(kErrorNotEnoughMemory);
+  if (!q) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   const uint32_t flags = call.arg32(4);
   Filter f;
   if (!decode_filter(call, 1, 2, 3, flags, &f)) return 0;
@@ -873,7 +873,7 @@ uint64_t nt_peek_message(Call& call) {
   if (r < 0) return kDrainRetry;
   if (r == 0) return 0;
   if (flags & wn::PM_REMOVE) note_retrieved(*q, m);
-  if (!write_msg(call, call.arg(0), m)) return call.fail(998);
+  if (!write_msg(call, call.arg(0), m)) [[unlikely]] return call.fail(998);
   return 1;
 }
 
@@ -881,7 +881,7 @@ uint64_t nt_peek_message(Call& call) {
 uint64_t nt_wait_message(Call& call) {
   touch_time(call);
   Queue* q = queue_of(call, true);
-  if (!q) return call.fail(kErrorNotEnoughMemory);
+  if (!q) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   WaitCtx ctx{&call, q, Filter(), Msg(), 0, false};
   const bool ok = wait_loop(call, ~uint64_t{0}, [](void* c) -> bool {
     WaitCtx& x = *static_cast<WaitCtx*>(c);
@@ -902,12 +902,12 @@ uint64_t nt_wait_message(Call& call) {
 uint64_t nt_msg_wait(Call& call) {
   touch_time(call);
   Queue* q = queue_of(call, true);
-  if (!q) return call.fail(kErrorNotEnoughMemory, 0xFFFFFFFFu);
+  if (!q) [[unlikely]] return call.fail(kErrorNotEnoughMemory, 0xFFFFFFFFu);
   const uint32_t count = call.arg32(0);
   const uint32_t timeout = call.arg32(2);
   uint32_t mask = call.arg32(3);
   const uint32_t flags = call.arg32(4);      // MWMO_WAITALL 1, MWMO_ALERTABLE 2, MWMO_INPUTAVAILABLE 4
-  if (count > 63) return call.fail(kErrorInvalidParameter, 0xFFFFFFFFu);
+  if (count > 63) [[unlikely]] return call.fail(kErrorInvalidParameter, 0xFFFFFFFFu);
   if (mask == 0) mask = 0;      // no input wanted: only the timeout ends the wait
   WaitCtx ctx{&call, q, Filter(), Msg(), 0, false};
   struct Local { WaitCtx* c; uint32_t mask; bool available; } local{&ctx, mask, (flags & 4) != 0};
@@ -936,7 +936,7 @@ uint64_t nt_get_queue_status(Call& call) {
   if (!q) return 0;
   const uint32_t mask = call.arg32(0);
   if (mask & ~wn::QS_ALLINPUT & ~0u) {
-    if (mask & 0xFFFFF000u) return call.fail(kErrorInvalidFlags);
+    if (mask & 0xFFFFF000u) [[unlikely]] return call.fail(kErrorInvalidFlags);
   }
   const uint32_t current = qs_state(*q, &call);
   const uint32_t changed = q->changed;
@@ -1002,7 +1002,7 @@ static uint64_t nt_message_call(Call& call) {
       return def_window_proc_entry(call, hwnd, msg, wparam, lparam, ansi);
     case 0x2b1: case 0x2b3: {
       Queue* q = queue_of(call, true);
-      if (!q) return call.fail(kErrorNotEnoughMemory);
+      if (!q) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
       if (hwnd == kHwndBroadcast) {      // delivered like SendNotifyMessage to every top-level window (the senders do not wait here)
         Msg m;
         m.message = msg; m.wparam = wparam; m.lparam = lparam;
@@ -1012,9 +1012,9 @@ static uint64_t nt_message_call(Call& call) {
         for (uint32_t t : targets) post_message_internal(&call, t, msg, wparam, lparam, &m.time);
         return type == 0x2b3 ? 1 : 0;
       }
-      if (!find_window(hwnd)) return call.fail(kErrorInvalidWindowHandle);
+      if (!find_window(hwnd)) [[unlikely]] return call.fail(kErrorInvalidWindowHandle);
       Op* op = op_begin(call, send_step);
-      if (!op) return call.fail(kErrorNotEnoughMemory);
+      if (!op) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
       op->a[0] = hwnd; op->a[1] = msg; op->a[2] = wparam; op->a[3] = lparam; op->a[5] = type; op->a[6] = uint64_t{msg} << 32;
       if (type == 0x2b3) {
         uint32_t flags = 0, timeout = 0;
@@ -1028,18 +1028,18 @@ static uint64_t nt_message_call(Call& call) {
     }
     case 0x2b7: {      // SendNotifyMessage: same thread = SendMessage; other thread = posted to be handled as a sent message (the sender does not wait)
       Window* w = find_window(hwnd);
-      if (!w) return call.fail(kErrorInvalidWindowHandle);
+      if (!w) [[unlikely]] return call.fail(kErrorInvalidWindowHandle);
       Queue* q = queue_of(call, true);
       if (w->thread == q->thread) {
         Op* op = op_begin(call, send_step);
-        if (!op) return call.fail(kErrorNotEnoughMemory);
+        if (!op) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
         op->a[0] = hwnd; op->a[1] = msg; op->a[2] = wparam; op->a[3] = lparam; op->a[5] = 0x2b7;
         return op_continue(call, *op);
       }
       Queue* target = find_queue(w->thread);
-      if (!target) return call.fail(kErrorInvalidThreadId);
+      if (!target) [[unlikely]] return call.fail(kErrorInvalidThreadId);
       Upcall* u = make_upcall(target->thread);
-      if (!u) return call.fail(kErrorNotEnoughMemory);
+      if (!u) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
       u->kind = kUpcallWindowProc;
       u->proc = w->wndproc;
       u->flags = w->unicode ? 0 : UPF_WNDPROC_ANSI;
@@ -1047,7 +1047,7 @@ static uint64_t nt_message_call(Call& call) {
       u->abandoned = true;      // nobody waits for the result
       u->sender_thread = q->thread;
       u->sender_pid = q->pid;
-      if (w->pid != call.pid()) { bool fail = false; if (!marshal_to_payload(call, msg, wparam, lparam, u, &fail) && fail) { S().upcalls.erase(u); return call.fail(kErrorInvalidParameter); } }
+      if (w->pid != call.pid()) { bool fail = false; if (!marshal_to_payload(call, msg, wparam, lparam, u, &fail) && fail) [[unlikely]] { S().upcalls.erase(u); return call.fail(kErrorInvalidParameter); } }
       enqueue_upcall(*target, u);
       return 1;
     }
@@ -1061,7 +1061,7 @@ namespace {
 // BOOL NtUserReplyMessage(LRESULT result): answers the message being handled before the handler returns
 uint64_t nt_reply_message(Call& call) {
   Queue* q = queue_of(call, false);
-  if (!q) return call.fail(kErrorInvalidParameter);
+  if (!q) [[unlikely]] return call.fail(kErrorInvalidParameter);
   for (Upcall& u : S().upcalls) {
     if (u.thread == q->thread && u.state == Upcall::Delivered && u.sender_thread != 0 && !u.abandoned && u.op == 0 && u.out_addr != ~uint64_t{0}) {
       u.result = call.arg(0);
@@ -1097,8 +1097,8 @@ uint64_t nt_get_upcall(Call& call) {
   put(72, u->extra[2], 8);
   put(80, u->fix_at, 2);
   put(82, u->fix_to, 2);
-  if (!call.write(call.arg(0), ConstByteView(head, 88))) return call.fail(kErrorInvalidParameter);
-  if (u->payload.count() != 0 && !call.write(call.arg(0) + 88, ConstByteView(u->payload.view().data(), u->payload.count()))) return call.fail(kErrorInvalidParameter);
+  if (!call.write(call.arg(0), ConstByteView(head, 88))) [[unlikely]] return call.fail(kErrorInvalidParameter);
+  if (u->payload.count() != 0 && !call.write(call.arg(0) + 88, ConstByteView(u->payload.view().data(), u->payload.count()))) [[unlikely]] return call.fail(kErrorInvalidParameter);
   q->upcalls.remove_at(0);
   u->state = Upcall::Delivered;
   if (u->sender_thread != 0) ++q->in_send_depth;
@@ -1109,7 +1109,7 @@ uint64_t nt_get_upcall(Call& call) {
 uint64_t nt_upcall_done(Call& call) {
   Upcall* u = find_upcall(call.arg(0));
   Queue* q = queue_of(call, false);
-  if (!u || !q || u->thread != q->thread || (u->state != Upcall::Delivered && !(u->state == Upcall::Done && u->out_addr == ~uint64_t{0}))) return call.fail(kErrorInvalidParameter);
+  if (!u || !q || u->thread != q->thread || (u->state != Upcall::Delivered && !(u->state == Upcall::Done && u->out_addr == ~uint64_t{0}))) [[unlikely]] return call.fail(kErrorInvalidParameter);
   const bool replied = u->state == Upcall::Done;
   const uint32_t len = call.arg32(3);
   if (len != 0 && !replied && call.arg(2) != 0 && len <= kMaxPayload) {
@@ -1149,9 +1149,9 @@ uint64_t nt_upcall_done(Call& call) {
 // Continues the operation that made the last service answer kUpcallDue.
 uint64_t nt_resume(Call& call) {
   Queue* q = queue_of(call, false);
-  if (!q || q->ops.count() == 0) return call.fail(kErrorInvalidParameter);
+  if (!q || q->ops.count() == 0) [[unlikely]] return call.fail(kErrorInvalidParameter);
   Op* op = find_op(q->ops[q->ops.count() - 1]);
-  if (!op) return call.fail(kErrorInvalidParameter);
+  if (!op) [[unlikely]] return call.fail(kErrorInvalidParameter);
   return op_continue(call, *op);
 }
 
@@ -1168,7 +1168,7 @@ uint64_t dispatch_step(Call& call, Op& op) {
 uint64_t nt_dispatch_message(Call& call) {
   touch_time(call);
   Msg m;
-  if (!read_msg(call, call.arg(0), &m)) return call.fail(998);
+  if (!read_msg(call, call.arg(0), &m)) [[unlikely]] return call.fail(998);
   Queue* q = queue_of(call, true);
   if (!q) return 0;
   if ((m.message == wn::WM_TIMER || m.message == wn::WM_SYSTIMER) && m.lparam != 0) {
@@ -1189,7 +1189,7 @@ uint64_t nt_dispatch_message(Call& call) {
   }
   Window* w = find_window(m.hwnd);
   if (!w) return m.hwnd == 0 ? 0 : call.fail(kErrorInvalidWindowHandle);
-  if (w->thread != q->thread) return call.fail(kErrorInvalidParameter);
+  if (w->thread != q->thread) [[unlikely]] return call.fail(kErrorInvalidParameter);
   Op* op = op_begin(call, dispatch_step);
   if (!op) return 0;
   upcall_to_self(call, op, m.hwnd, m.message, m.wparam, m.lparam);

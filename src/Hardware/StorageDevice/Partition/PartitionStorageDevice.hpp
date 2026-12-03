@@ -50,27 +50,27 @@ class PartitionStorageDevice final : public IStorageDevice {
   StorageStatistics statistics() const override { return stats_; }
 
   bool read(uint64_t lba, ByteView buffer) override {
-    if (!in_range(lba, buffer.size()) || !parent_.read(first_ + lba, buffer)) return fail();
+    if (!in_range(lba, buffer.size()) || !parent_.read(first_ + lba, buffer)) [[unlikely]] return fail();
     ++stats_.reads;
     stats_.blocks_read += buffer.size() / block_size_;
     return true;
   }
   bool write(uint64_t lba, ConstByteView buffer) override {
-    if (!in_range(lba, buffer.size()) || !parent_.write(first_ + lba, buffer)) return fail();
+    if (!in_range(lba, buffer.size()) || !parent_.write(first_ + lba, buffer)) [[unlikely]] return fail();
     ++stats_.writes;
     stats_.blocks_written += buffer.size() / block_size_;
     return true;
   }
   bool flush() override { return parent_.flush(); }
   bool discard(uint64_t lba, uint64_t blocks) override {
-    if (blocks == 0 || lba > count_ || blocks > count_ - lba || !parent_.discard(first_ + lba, blocks)) return fail();
+    if (blocks == 0 || lba > count_ || blocks > count_ - lba || !parent_.discard(first_ + lba, blocks)) [[unlikely]] return fail();
     ++stats_.discards;
     stats_.blocks_discarded += blocks;
     return true;
   }
   void stop_interrupts() override { parent_.stop_interrupts(); }
   bool write_zeroes(uint64_t lba, uint64_t blocks) override {
-    if (blocks == 0 || lba > count_ || blocks > count_ - lba || !parent_.write_zeroes(first_ + lba, blocks)) return fail();
+    if (blocks == 0 || lba > count_ || blocks > count_ - lba || !parent_.write_zeroes(first_ + lba, blocks)) [[unlikely]] return fail();
     stats_.blocks_zeroed += blocks;
     return true;
   }

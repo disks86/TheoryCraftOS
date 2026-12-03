@@ -49,13 +49,13 @@ bool append_decoded(String* out, StringView text) {
     if (text[i] != '&') {
       uint64_t e = i;
       while (e < text.size() && text[e] != '&') ++e;
-      if (!out->append(text.substr(i, e - i))) return false;
+      if (!out->append(text.substr(i, e - i))) [[unlikely]] return false;
       i = e;
       continue;
     }
     const uint64_t semi = text.find(';', i);
     if (semi == StringView::npos || semi - i > 10) {
-      if (!out->push_back('&')) return false;
+      if (!out->push_back('&')) [[unlikely]] return false;
       ++i;
       continue;
     }
@@ -83,11 +83,11 @@ bool append_decoded(String* out, StringView text) {
       if (ok && v != 0) cp = static_cast<uint32_t>(v);
     }
     if (cp == 0) {
-      if (!out->push_back('&')) return false;
+      if (!out->push_back('&')) [[unlikely]] return false;
       ++i;
       continue;
     }
-    if (!append_utf8(out, cp)) return false;
+    if (!append_utf8(out, cp)) [[unlikely]] return false;
     i = semi + 1;
   }
   return true;
@@ -120,7 +120,7 @@ bool parse_int(StringView s, int64_t* out) {
     s = s.without_prefix(1);
   }
   uint64_t v;
-  if (!parse_uint(s, &v) || v > static_cast<uint64_t>(INT64_MAX)) return false;
+  if (!parse_uint(s, &v) || v > static_cast<uint64_t>(INT64_MAX)) [[unlikely]] return false;
   *out = neg ? -static_cast<int64_t>(v) : static_cast<int64_t>(v);
   return true;
 }
@@ -181,7 +181,7 @@ class XmlReader {
   XmlReader(allocators::IAllocator& a, StringView text) : allocator_(a), s_(text) {}
 
   UniquePointer<XmlNode> run() {
-    if (s_.size() > kMaxXmlBytes) return UniquePointer<XmlNode>();
+    if (s_.size() > kMaxXmlBytes) [[unlikely]] return UniquePointer<XmlNode>();
     UniquePointer<XmlNode> root;
     XmlNode* stack[kMaxXmlDepth];
     uint32_t depth = 0;
@@ -194,7 +194,7 @@ class XmlReader {
         const StringView text = s_.substr(i_, e - i_);
         i_ = e;
         if (depth > 0) {
-          if (!append_decoded(&stack[depth - 1]->text, text)) return UniquePointer<XmlNode>();
+          if (!append_decoded(&stack[depth - 1]->text, text)) [[unlikely]] return UniquePointer<XmlNode>();
         } else if (!text.trimmed().empty()) {
           return UniquePointer<XmlNode>();
         }
@@ -207,7 +207,7 @@ class XmlReader {
       } else if (s_.substr(i_).starts_with("<![CDATA[")) {
         const uint64_t e = s_.find("]]>", i_ + 9);
         if (e == StringView::npos || depth == 0) return UniquePointer<XmlNode>();
-        if (!stack[depth - 1]->text.append(s_.substr(i_ + 9, e - i_ - 9))) return UniquePointer<XmlNode>();
+        if (!stack[depth - 1]->text.append(s_.substr(i_ + 9, e - i_ - 9))) [[unlikely]] return UniquePointer<XmlNode>();
         i_ = e + 3;
       } else if (s_.substr(i_).starts_with("<?")) {
         const uint64_t e = s_.find("?>", i_ + 2);
@@ -236,16 +236,16 @@ class XmlReader {
           if (i_ < s_.size() && s_[i_] == '<' && !s_.substr(i_).starts_with("<!--") && !s_.substr(i_).starts_with("<?")) return UniquePointer<XmlNode>();
         }
       } else {
-        if (++nodes > kMaxXmlNodes || depth >= kMaxXmlDepth) return UniquePointer<XmlNode>();
+        if (++nodes > kMaxXmlNodes || depth >= kMaxXmlDepth) [[unlikely]] return UniquePointer<XmlNode>();
         auto node = UniquePointer<XmlNode>::make(allocator_, allocator_);
-        if (!node) return UniquePointer<XmlNode>();
+        if (!node) [[unlikely]] return UniquePointer<XmlNode>();
         bool empty = false;
-        if (!read_tag(node.get(), &empty)) return UniquePointer<XmlNode>();
+        if (!read_tag(node.get(), &empty)) [[unlikely]] return UniquePointer<XmlNode>();
         XmlNode* raw = node.get();
         if (depth == 0) {
           if (root) return UniquePointer<XmlNode>();
           root = util::move(node);
-        } else if (!stack[depth - 1]->children.push_back(util::move(node))) {
+        } else if (!stack[depth - 1]->children.push_back(util::move(node))) [[unlikely]] {
           return UniquePointer<XmlNode>();
         }
         if (!empty) stack[depth++] = raw;
@@ -264,11 +264,11 @@ class XmlReader {
     uint64_t e = i_;
     while (e < s_.size() && is_name_char(s_[e])) ++e;
     if (e == i_) return false;
-    if (!node->name.assign(local_name(s_.substr(i_, e - i_)))) return false;
+    if (!node->name.assign(local_name(s_.substr(i_, e - i_)))) [[unlikely]] return false;
     i_ = e;
     for (;;) {
       skip_space();
-      if (i_ >= s_.size()) return false;
+      if (i_ >= s_.size()) [[unlikely]] return false;
       if (s_[i_] == '>') {
         ++i_;
         *empty = false;
@@ -284,7 +284,7 @@ class XmlReader {
       while (n < s_.size() && is_name_char(s_[n])) ++n;
       if (n == i_) return false;
       auto attribute = UniquePointer<XmlAttribute>::make(allocator_, allocator_);
-      if (!attribute || !attribute->name.assign(local_name(s_.substr(i_, n - i_)))) return false;
+      if (!attribute || !attribute->name.assign(local_name(s_.substr(i_, n - i_)))) [[unlikely]] return false;
       i_ = n;
       skip_space();
       if (i_ >= s_.size() || s_[i_] != '=') return false;
@@ -294,9 +294,9 @@ class XmlReader {
       const char quote = s_[i_++];
       const uint64_t close = s_.find(quote, i_);
       if (close == StringView::npos) return false;
-      if (!append_decoded(&attribute->value, s_.substr(i_, close - i_))) return false;
+      if (!append_decoded(&attribute->value, s_.substr(i_, close - i_))) [[unlikely]] return false;
       i_ = close + 1;
-      if (!node->attributes.push_back(util::move(attribute))) return false;
+      if (!node->attributes.push_back(util::move(attribute))) [[unlikely]] return false;
     }
   }
 
@@ -445,10 +445,10 @@ bool resolve(allocators::IAllocator& a, StringView base, StringView reference, S
   }
   String merged(a);
   if (ref_path.starts_with('/')) {
-    if (!merged.assign(ref_path)) return false;
+    if (!merged.assign(ref_path)) [[unlikely]] return false;
   } else {
     const uint64_t slash = base_path.rfind('/');
-    if (!merged.assign(slash == StringView::npos ? StringView(authority.empty() ? "" : "/") : base_path.substr(0, slash + 1)) || !merged.append(ref_path)) return false;
+    if (!merged.assign(slash == StringView::npos ? StringView(authority.empty() ? "" : "/") : base_path.substr(0, slash + 1)) || !merged.append(ref_path)) [[unlikely]] return false;
   }
   // remove . and .. segments
   String clean(a);
@@ -467,17 +467,17 @@ bool resolve(allocators::IAllocator& a, StringView base, StringView reference, S
     } else if (seg.equals(".")) {
       if (e >= m.size()) trailing = true;
     } else if (e < m.size() || !seg.empty()) {
-      if (!segs.push_back(seg)) return false;
+      if (!segs.push_back(seg)) [[unlikely]] return false;
     }
     if (e >= m.size()) break;
     i = e + 1;
   }
-  if (absolute && !clean.push_back('/')) return false;
+  if (absolute && !clean.push_back('/')) [[unlikely]] return false;
   for (uint64_t k = 0; k < segs.count(); ++k) {
-    if (k > 0 && !clean.push_back('/')) return false;
-    if (!clean.append(segs[k])) return false;
+    if (k > 0 && !clean.push_back('/')) [[unlikely]] return false;
+    if (!clean.append(segs[k])) [[unlikely]] return false;
   }
-  if (trailing && segs.count() > 0 && !clean.push_back('/')) return false;
+  if (trailing && segs.count() > 0 && !clean.push_back('/')) [[unlikely]] return false;
   return out->assign(scheme) && out->append(authority) && out->append(clean.view()) && out->append(tail);
 }
 
@@ -558,7 +558,7 @@ bool parse_iso_duration(StringView s, int64_t* out) {
     while (n < s.size() && (is_digit(s[n]) || s[n] == '.')) ++n;
     if (n == 0 || n >= s.size()) return false;
     double v;
-    if (!parse_decimal(s.substr(0, n), &v)) return false;
+    if (!parse_decimal(s.substr(0, n), &v)) [[unlikely]] return false;
     const char unit = s[n];
     s = s.without_prefix(n + 1);
     double seconds;
@@ -648,7 +648,7 @@ bool parse_mpd(allocators::IAllocator& a, StringView mpd, StringView manifest_ur
   for (const auto& pn : root->children.view()) {
     if (!pn->name.view().equals("Period")) continue;
     auto period = UniquePointer<DashPeriod>::make(a, a);
-    if (!period) return false;
+    if (!period) [[unlikely]] return false;
     period->id.assign(pn->attribute("id"));
     period->start_us = parse_iso_duration(pn->attribute("start"), &us) ? us : previous_end;
     period->duration_us = parse_iso_duration(pn->attribute("duration"), &us) ? us : -1;
@@ -663,14 +663,14 @@ bool parse_mpd(allocators::IAllocator& a, StringView mpd, StringView manifest_ur
     for (const auto& an : pn->children.view()) {
       if (!an->name.view().equals("AdaptationSet")) continue;
       auto set = UniquePointer<DashAdaptationSet>::make(a, a);
-      if (!set) return false;
+      if (!set) [[unlikely]] return false;
       StringView type = an->attribute("contentType");
       StringView mime = an->attribute("mimeType");
       set->language.assign(an->attribute("lang"));
       for (const auto& cp : an->children.view()) {
         if (!cp->name.view().equals("ContentProtection")) continue;
         auto prot = UniquePointer<DashProtection>::make(a, a);
-        if (!prot) return false;
+        if (!prot) [[unlikely]] return false;
         for (char c : cp->attribute("schemeIdUri")) prot->scheme.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c);
         prot->default_kid.assign(cp->attribute("default_KID"));
         set->protection.push_back(util::move(prot));
@@ -682,9 +682,9 @@ bool parse_mpd(allocators::IAllocator& a, StringView mpd, StringView manifest_ur
         if (!rn->name.view().equals("Representation")) continue;
         chain.node[2] = rn.get();
         auto rep = UniquePointer<DashRepresentation>::make(a, a);
-        if (!rep) return false;
+        if (!rep) [[unlikely]] return false;
         // (the Period's BaseURL is in `period_base`; the chain adds the AdaptationSet's and the Representation's)
-        if (!read_representation(a, chain, period_base.view(), rep.get())) return false;
+        if (!read_representation(a, chain, period_base.view(), rep.get())) [[unlikely]] return false;
         if (type.empty()) {
           const StringView m = rep->mime_type.view();
           if (mime.empty() && !m.empty()) mime = m;
@@ -696,9 +696,9 @@ bool parse_mpd(allocators::IAllocator& a, StringView mpd, StringView manifest_ur
       }
       if (type.empty()) type = mime.starts_with("video") ? StringView("video") : mime.starts_with("audio") ? StringView("audio") : mime.starts_with("text") || mime.starts_with("application") ? StringView("text") : StringView();
       set->content_type.assign(type);
-      if (!period->sets.push_back(util::move(set))) return false;
+      if (!period->sets.push_back(util::move(set))) [[unlikely]] return false;
     }
-    if (!out->periods.push_back(util::move(period))) return false;
+    if (!out->periods.push_back(util::move(period))) [[unlikely]] return false;
   }
   return out->periods.count() != 0;
 }
@@ -711,7 +711,7 @@ bool dash_expand(StringView p, StringView id, uint64_t bandwidth, uint64_t numbe
     if (p[i] != '$') {
       uint64_t e = i;
       while (e < p.size() && p[e] != '$') ++e;
-      if (!out->append(p.substr(i, e - i))) return false;
+      if (!out->append(p.substr(i, e - i))) [[unlikely]] return false;
       i = e;
       continue;
     }
@@ -720,7 +720,7 @@ bool dash_expand(StringView p, StringView id, uint64_t bandwidth, uint64_t numbe
     StringView name = p.substr(i + 1, close - i - 1);
     i = close + 1;
     if (name.empty()) {
-      if (!out->push_back('$')) return false;
+      if (!out->push_back('$')) [[unlikely]] return false;
       continue;
     }
     uint64_t width = 1;
@@ -731,12 +731,12 @@ bool dash_expand(StringView p, StringView id, uint64_t bandwidth, uint64_t numbe
       if (f.size() < 3 || f[f.size() - 1] != 'd') return false;
       StringView digits = f.substr(1, f.size() - 2);
       if (digits.starts_with('0')) digits = digits.without_prefix(1);
-      if (!digits.empty() && !parse_uint(digits, &width)) return false;
+      if (!digits.empty() && !parse_uint(digits, &width)) [[unlikely]] return false;
       if (width > 20) return false;
     }
     uint64_t value;
     if (name.equals("RepresentationID")) {
-      if (!out->append(id)) return false;
+      if (!out->append(id)) [[unlikely]] return false;
       continue;
     } else if (name.equals("Number")) value = number;
     else if (name.equals("Bandwidth")) value = bandwidth;
@@ -745,8 +745,8 @@ bool dash_expand(StringView p, StringView id, uint64_t bandwidth, uint64_t numbe
     String digits(out->allocator());
     digits.append_uint(value);
     for (uint64_t k = digits.size(); k < width; ++k)
-      if (!out->push_back('0')) return false;
-    if (!out->append(digits.view())) return false;
+      if (!out->push_back('0')) [[unlikely]] return false;
+    if (!out->append(digits.view())) [[unlikely]] return false;
   }
   return true;
 }
@@ -790,14 +790,14 @@ bool parse_sidx(allocators::IAllocator& a, ConstByteView bytes, uint64_t anchor,
     const uint32_t ref = r.be32();
     const uint32_t duration = r.be32();
     const uint32_t sap = r.be32();
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     if (ref & 0x80000000u) continue;   // a reference to another index: not followed
     DashSidxEntry e;
     e.offset = offset;
     e.size = ref & 0x7FFFFFFFu;
     e.duration = duration;
     e.sap = (sap & 0x80000000u) != 0;
-    if (!out->push_back(e)) return false;
+    if (!out->push_back(e)) [[unlikely]] return false;
     offset += e.size;
   }
   return true;
@@ -825,13 +825,13 @@ bool timeline_segments(const List<DashTimelineEntry>& timeline, uint64_t timesca
       count = end_media > start_us ? static_cast<uint64_t>((end_media - start_us) * static_cast<int64_t>(timescale) / 1000000 / static_cast<int64_t>(span)) + 1 : 1;
     }
     for (uint64_t k = 0; k < count; ++k) {
-      if (out->count() >= kMaxSegments) return false;
+      if (out->count() >= kMaxSegments) [[unlikely]] return false;
       DashSegment s;
       s.number = number++;
       s.time = t;
       s.start_us = period_start_us + scale_us_signed(static_cast<int64_t>(t) - pto, timescale);
       s.duration_us = scale_us(e.duration, timescale);
-      if (!out->push_back(s)) return false;
+      if (!out->push_back(s)) [[unlikely]] return false;
       t += e.duration;
     }
   }
@@ -872,13 +872,13 @@ bool dash_segments(allocators::IAllocator& a, const DashManifest& m, const DashP
       for (;; ++n) {
         const int64_t start = period.start_us + static_cast<int64_t>(n) * seg_us;
         if (start >= last_end || (m.dynamic && start + seg_us > last_end)) break;
-        if (out->list.count() >= kMaxSegments) return false;
+        if (out->list.count() >= kMaxSegments) [[unlikely]] return false;
         DashSegment s;
         s.number = tp.start_number + n;
         s.time = n * tp.duration + static_cast<uint64_t>(tp.presentation_time_offset > 0 ? tp.presentation_time_offset : 0);
         s.start_us = start;
         s.duration_us = start + seg_us > last_end && !m.dynamic ? last_end - start : seg_us;
-        if (!out->list.push_back(s)) return false;
+        if (!out->list.push_back(s)) [[unlikely]] return false;
       }
     }
     return true;
@@ -906,7 +906,7 @@ bool dash_segments(allocators::IAllocator& a, const DashManifest& m, const DashP
         s.duration_us = scale_us(sl.duration, sl.timescale);
       }
       t = s.start_us + s.duration_us;
-      if (!out->list.push_back(s)) return false;
+      if (!out->list.push_back(s)) [[unlikely]] return false;
     }
     return true;
   }
@@ -923,7 +923,7 @@ bool dash_segments(allocators::IAllocator& a, const DashManifest& m, const DashP
     if (!source->fetch(rep.base_url.view(), sb.index_range, &index)) return false;
     uint64_t timescale, earliest;
     List<DashSidxEntry> entries(a);
-    if (!parse_sidx(a, index.view(), sb.index_range.last + 1, &timescale, &earliest, &entries)) return false;
+    if (!parse_sidx(a, index.view(), sb.index_range.last + 1, &timescale, &earliest, &entries)) [[unlikely]] return false;
     uint64_t t = earliest;
     for (const DashSidxEntry& e : entries.view()) {
       if (e.size == 0) continue;
@@ -935,7 +935,7 @@ bool dash_segments(allocators::IAllocator& a, const DashManifest& m, const DashP
       s.range.present = true;
       s.range.first = e.offset;
       s.range.last = e.offset + e.size - 1;
-      if (!out->list.push_back(s)) return false;
+      if (!out->list.push_back(s)) [[unlikely]] return false;
       t += e.duration;
     }
     return out->list.count() != 0;

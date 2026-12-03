@@ -209,11 +209,11 @@ bool KeyboardDecoder::decode(ConstByteView data, KeyboardState* out) const {
   *out = KeyboardState();
   if (!valid_) return false;
   if (has_modifiers_) {
-    if (uint64_t{modifiers_.bit_offset} + 8 > uint64_t{data.size()} * 8) return false;
+    if (uint64_t{modifiers_.bit_offset} + 8 > uint64_t{data.size()} * 8) [[unlikely]] return false;
     out->modifiers = static_cast<uint8_t>(extract_bits(data, modifiers_.bit_offset, 8, false));
   }
   if (has_array_) {
-    if (uint64_t{array_.bit_offset} + uint64_t{array_.bit_size} * array_.count > uint64_t{data.size()} * 8) return false;
+    if (uint64_t{array_.bit_offset} + uint64_t{array_.bit_size} * array_.count > uint64_t{data.size()} * 8) [[unlikely]] return false;
     for (uint32_t n = 0; n < array_.count; ++n) {
       const int32_t usage = extract_bits(data, array_.bit_offset + n * array_.bit_size, array_.bit_size, false);
       if (usage <= 3 || usage > 0xFF) continue;                          // none, or a rollover error
@@ -221,7 +221,7 @@ bool KeyboardDecoder::decode(ConstByteView data, KeyboardState* out) const {
     }
   }
   if (has_bitmap_) {
-    if (uint64_t{bitmap_.bit_offset} + bitmap_.count > uint64_t{data.size()} * 8) return false;
+    if (uint64_t{bitmap_.bit_offset} + bitmap_.count > uint64_t{data.size()} * 8) [[unlikely]] return false;
     for (uint32_t n = 0; n < bitmap_.count; ++n) {
       const uint32_t usage = bitmap_.usage_min + n;
       if (usage < 4 || usage > 0xDF) continue;

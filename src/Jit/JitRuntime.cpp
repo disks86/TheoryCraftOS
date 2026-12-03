@@ -51,7 +51,7 @@ UniquePointer<JitRuntime> JitRuntime::create(allocators::IAllocator& allocator, 
   if (!memory) memory = kernel_code_memory();
   if (!memory || !memory->can_execute()) return UniquePointer<JitRuntime>();
   UniquePointer<JitRuntime> runtime = UniquePointer<JitRuntime>::make(allocator, allocator, *memory, hot_threshold, cache_slots);
-  if (!runtime || !runtime->ok()) return UniquePointer<JitRuntime>();
+  if (!runtime || !runtime->ok()) [[unlikely]] return UniquePointer<JitRuntime>();
   return runtime;
 }
 

@@ -60,7 +60,7 @@ void add_mode(const DisplayTiming& t, ArrayView<EdidMode> out, uint32_t* count) 
 // Modes
 // ---------------------------------------------------------------------------------------------------------------------------------------
 bool decode_detailed_timing(ConstByteView d, DisplayTiming* out) {
-  if (!out || d.size() < 18) return false;
+  if (!out || d.size() < 18) [[unlikely]] return false;
   const uint32_t clock_10khz = d[0] | uint32_t{d[1]} << 8;
   if (clock_10khz == 0) return false;            // a monitor descriptor
   const uint32_t ha = d[2] | uint32_t(d[4] >> 4) << 8, hb = d[3] | uint32_t(d[4] & 0xf) << 8;
@@ -194,11 +194,11 @@ VramInfo Bar1LinearVram::heap_info(const VramInfo& vram, uint64_t linear) {
 BarStatus Bar1LinearVram::init() {
   if (bar_.ready()) return BarStatus::Ok;
   const uint64_t linear = linear_bytes_for(vram_);
-  if (!linear || window_.size() < linear) return BarStatus::BadSize;
+  if (!linear || window_.size() < linear) [[unlikely]] return BarStatus::BadSize;
   window_ = window_.first(linear);
-  if (!fb_.init(heap_info(vram_, linear))) return BarStatus::NoMemory;
+  if (!fb_.init(heap_info(vram_, linear))) [[unlikely]] return BarStatus::NoMemory;
   const BarStatus s = bar_.init(kBar1VirtualBytes, kBar2VirtualBytes, linear);
-  if (s != BarStatus::Ok) return s;
+  if (s != BarStatus::Ok) [[unlikely]] return s;
   if (!bar_.bar2().flush() || !bar_.bar1().flush()) {
     bar_.fini();
     return BarStatus::Timeout;
@@ -352,7 +352,7 @@ bool NvSecondaryDisplay::panel_modes() {
   ConstByteView edid = ConstByteView(panel_edid_).first(bytes);
   if (bytes < 128 && c < in_.connectors.size() && in_.connectors[c].edid_bytes >= 128)
     edid = ConstByteView(in_.connectors[c].edid).first(in_.connectors[c].edid_bytes);   // (an LVDS panel's EDID read at start, over DDC)
-  if (edid.size() < 128) {
+  if (edid.size() < 128) [[unlikely]] {
     no_edid_ = true;
     return false;
   }
@@ -378,7 +378,7 @@ bool find_panel_output(const BoardInfo& board, ArrayView<const NvidiaNative::Con
 
 bool NvSecondaryDisplay::allocate_surface(const EdidMode& mode, Surface* out) {
   const uint32_t pitch = static_cast<uint32_t>(align_up(uint64_t{mode.timing.hdisplay} * 4, 256));
-  if (pitch > kMaxPitch) return false;
+  if (pitch > kMaxPitch) [[unlikely]] return false;
   const uint64_t bytes = align_up(uint64_t{pitch} * mode.timing.vdisplay, kSurfaceAlign);
   Surface s;
   s.memory = memory_->allocate(MemoryTarget::Vram, bytes, kSurfaceAlign);
@@ -423,32 +423,32 @@ DisplayStatus NvSecondaryDisplay::start() {
   shutdown();
   panel_result_ = PanelLightStatus::ModeSet;          // (until something better is known)
   no_edid_ = false;
-  if (!in_.registers || !in_.board || !in_.allocator) return fail(DisplayStatus::BadArgument, "no registers, board tables or allocator");
+  if (!in_.registers || !in_.board || !in_.allocator) [[unlikely]] return fail(DisplayStatus::BadArgument, "no registers, board tables or allocator");
   Bar1Locks locks = in_.locks;
   if (!locks.complete()) locks = Bar1Locks{&kernel_locks_[0], &kernel_locks_[1], &kernel_locks_[2], &kernel_locks_[3], &kernel_locks_[4]};
   memory_ = UniquePointer<Bar1LinearVram>::make(*in_.allocator, *in_.registers, in_.chip, in_.vram, in_.bar1, locks, in_.memory_timeouts);
-  if (!memory_) return fail(DisplayStatus::NoMemory, "out of memory");
+  if (!memory_) [[unlikely]] return fail(DisplayStatus::NoMemory, "out of memory");
   engine_ = UniquePointer<NvDisplayEngine>::make(*in_.allocator, *in_.registers, *memory_, in_.chip, in_.timeouts);
-  if (!engine_) return fail(DisplayStatus::NoMemory, "out of memory");
+  if (!engine_) [[unlikely]] return fail(DisplayStatus::NoMemory, "out of memory");
   // Reads only up to the BAR set-up.
   const DisplayStatus probed = engine_->probe();
-  if (probed != DisplayStatus::Ok) {
+  if (probed != DisplayStatus::Ok) [[unlikely]] {
     shutdown();
     return fail(probed, nullptr);
   }
   const DisplayClass cls = engine_->display_class();
-  if (!sets_modes(cls)) {
+  if (!sets_modes(cls)) [[unlikely]] {
     shutdown();
     return fail(DisplayStatus::NotImplemented, refusal(cls));
   }
-  if (in_.panel ? !pick_panel() : !pick_output()) {
+  if (in_.panel ? !pick_panel() : !pick_output()) [[unlikely]] {
     panel_result_ = PanelLightStatus::NoPanel;
     shutdown();
     return fail(DisplayStatus::NoOutput, in_.panel ? "no built-in panel output (eDP or LVDS on a SOR) on this board"
                                                    : "no monitor on an output this driver drives (HDMI, DVI or DisplayPort with an EDID)");
   }
   const uint64_t linear = Bar1LinearVram::linear_bytes_for(in_.vram);
-  if (!linear || in_.bar1.size() < linear) {
+  if (!linear || in_.bar1.size() < linear) [[unlikely]] {
     shutdown();
     return fail(DisplayStatus::NoMemory, "too little VRAM or BAR1 for a scanout surface");
   }
@@ -459,13 +459,13 @@ DisplayStatus NvSecondaryDisplay::start() {
       if (r.has_aux()) own_aux_ = UniquePointer<NvAuxChannel>::make(*in_.allocator, *in_.registers, i2c_variant_for(in_.chip), r.aux);
       if (own_aux_ && own_aux_->valid()) aux_ = own_aux_.get();
     }
-    if (!aux_) {
+    if (!aux_) [[unlikely]] {
       shutdown();
       return fail(DisplayStatus::NoOutput, "the DisplayPort output has no AUX channel");
     }
   }
   // Writes from here on.
-  if (memory_->init() != BarStatus::Ok) {
+  if (memory_->init() != BarStatus::Ok) [[unlikely]] {
     shutdown();
     return fail(DisplayStatus::NoMemory, "BAR1 could not be set up");
   }
@@ -482,16 +482,16 @@ DisplayStatus NvSecondaryDisplay::start() {
                                         : output_.type == DcbOutputType::Lvds ? PanelPowerTimings::lvds() : PanelPowerTimings::edp();
       panel_power_ = UniquePointer<NvPanelPower>::make(*in_.allocator, *in_.registers, gpio, timings, in_.now_us);
     }
-    if (!panel_power_) {
+    if (!panel_power_) [[unlikely]] {
       shutdown();
       return fail(DisplayStatus::NoMemory, "out of memory");
     }
-    if (!panel_power_->power_on()) {
+    if (!panel_power_->power_on()) [[unlikely]] {
       panel_result_ = PanelLightStatus::PowerFailed;
       shutdown();
       return fail(DisplayStatus::NoOutput, "the panel's power line would not switch on");
     }
-    if (!panel_modes()) {
+    if (!panel_modes()) [[unlikely]] {
       panel_result_ = mode_count_ == 0 && no_edid_ ? PanelLightStatus::NoEdid : PanelLightStatus::NoMode;
       shutdown();
       return fail(DisplayStatus::NoOutput, "the panel sent no EDID with a mode this output carries");
@@ -535,11 +535,11 @@ DisplayStatus NvSecondaryDisplay::start() {
 }
 
 DisplayStatus NvSecondaryDisplay::set_mode(uint32_t index) {
-  if (!running_) return fail(DisplayStatus::NotClaimed, "not running");
-  if (index >= mode_count_) return DisplayStatus::BadArgument;
+  if (!running_) [[unlikely]] return fail(DisplayStatus::NotClaimed, "not running");
+  if (index >= mode_count_) [[unlikely]] return DisplayStatus::BadArgument;
   if (index == current_) return DisplayStatus::Ok;
   Surface next;
-  if (!allocate_surface(modes_[index], &next)) return fail(DisplayStatus::NoMemory, "no VRAM for the new mode's surface");
+  if (!allocate_surface(modes_[index], &next)) [[unlikely]] return fail(DisplayStatus::NoMemory, "no VRAM for the new mode's surface");
   const DisplayStatus s = program(modes_[index], next);
   if (s == DisplayStatus::Ok) {
     release_surface(surface_);
@@ -806,7 +806,7 @@ void NvidiaSecondaryGpu::present() {
 }
 
 bool NvidiaSecondaryGpu::pci_location(PciAddress* out) const {
-  if (!out) return false;
+  if (!out) [[unlikely]] return false;
   *out = context_.device.address;
   return true;
 }

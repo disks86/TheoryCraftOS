@@ -25,7 +25,7 @@ using hardware::kAudioFrameSize;
 bool AudioStream::allocate(uint32_t ring_bytes) {
   if (ring_bytes == 0 || ring_bytes % kAudioFrameSize != 0) return false;
   StreamFormat device;  // the defaults are the device's format
-  if (!converter_.configure(format_, device)) return false;
+  if (!converter_.configure(format_, device)) [[unlikely]] return false;
   release_view(allocator_, ring_);
   ring_ = allocate_view<uint8_t>(allocator_, ring_bytes, 16);
   read_ = queued_ = 0;

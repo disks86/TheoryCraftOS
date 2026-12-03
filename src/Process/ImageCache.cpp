@@ -80,7 +80,7 @@ bool relocate(const exe::PeFile& pe, ByteView image, uint64_t base) {
   if (!pe.relocations_ok()) return false;
   for (const exe::PeRelocation& r : pe.relocations().view()) {
     const uint64_t width = r.type == exe::kPeRelocationDir64 ? 8 : 4;
-    if (r.rva >= image.size() || image.size() - r.rva < width) return false;
+    if (r.rva >= image.size() || image.size() - r.rva < width) [[unlikely]] return false;
     uint64_t v = 0;
     for (uint32_t i = 0; i < width; ++i) v |= uint64_t{image[r.rva + i]} << (8 * i);
     v += delta;
@@ -88,7 +88,7 @@ bool relocate(const exe::PeFile& pe, ByteView image, uint64_t base) {
   }
   if (pe.dll_characteristics() & 0x40) {      // OptionalHeader.ImageBase (the loader does the same for an image it maps privately)
     const uint64_t nt = image[0x3C] | (uint64_t{image[0x3D]} << 8) | (uint64_t{image[0x3E]} << 16) | (uint64_t{image[0x3F]} << 24);
-    if (nt > image.size() || image.size() - nt < 56) return false;
+    if (nt > image.size() || image.size() - nt < 56) [[unlikely]] return false;
     for (uint32_t i = 0; i < 8; ++i) image[nt + 48 + i] = uint8_t(base >> (8 * i));
   }
   return true;
@@ -111,7 +111,7 @@ ImageCache::Image* ImageCache::acquire(const exe::PeFile& pe, ConstByteView file
   }
   // Not there: laid out now, outside the lock (a big library takes a while; two processes doing it at once make two, which is only wasteful).
   void* memory = allocator_.allocate(sizeof(Image));
-  if (!memory) return nullptr;
+  if (!memory) [[unlikely]] return nullptr;
   Image* image = new (memory) Image(*this);
   if (!place_pe_sections(pe, file, image_pages, image->sections_, Image::kMaxSections, &image->section_count_) ||
       !(image->storage_ = static_cast<uint8_t*>(allocator_.allocate_aligned(image_pages, kPage)))) {

@@ -145,7 +145,7 @@ bool QuicConnection::connect(const IpAddress& address, uint16_t port, StringView
   write_varint(w, kParamInitialScid);
   write_varint(w, scid_.length);
   w.bytes(scid_.view());
-  if (!w.ok()) {
+  if (!w.ok()) [[unlikely]] {
     error_ = QuicError::Internal;
     state_ = QuicState::Failed;
     return false;
@@ -200,12 +200,12 @@ void QuicConnection::advance_tls() {
     spaces_[level].crypto_send.write(out, ~uint64_t{0} >> 2);
     tls_->consume_output(static_cast<TlsLevel>(level), out.size());
   }
-  if (tls_->failed()) return fail(QuicError::Tls);
+  if (tls_->failed()) [[unlikely]] return fail(QuicError::Tls);
   if (tls_->has_secrets(TlsLevel::Handshake)) install_keys(TlsLevel::Handshake);
   if (tls_->has_secrets(TlsLevel::Application)) install_keys(TlsLevel::Application);
   if (!transport_parameters_applied_ && !tls_->peer_parameters().empty() && !apply_peer_parameters()) return;
   if (tls_->handshake_complete() && spaces_[2].keys_ready && state_ == QuicState::Connecting) {
-    if (!transport_parameters_applied_) return fail(QuicError::Protocol, kTransportParameterError);
+    if (!transport_parameters_applied_) [[unlikely]] return fail(QuicError::Protocol, kTransportParameterError);
     state_ = QuicState::Established;
   }
 }
@@ -217,7 +217,7 @@ bool QuicConnection::apply_peer_parameters() {
     const uint64_t id = read_varint(r);
     const uint64_t length = read_varint(r);
     ByteReader v(r.take(length));
-    if (!r.ok()) {
+    if (!r.ok()) [[unlikely]] {
       fail(QuicError::Protocol, kTransportParameterError);
       return false;
     }
@@ -303,7 +303,7 @@ bool QuicConnection::apply_peer_parameters() {
       }
       default: break;   // disable_active_migration, preferred_address, unknown ones
     }
-    if (!v.ok()) {
+    if (!v.ok()) [[unlikely]] {
       fail(QuicError::Protocol, kTransportParameterError);
       return false;
     }
@@ -534,7 +534,7 @@ void QuicConnection::on_retry(ConstByteView packet) {
   retry_token_.append(token);
   // new Initial keys from the new connection ID; what was sent in the first Initial packets goes out again
   Space& initial = spaces_[0];
-  if (!derive_initial_keys(dcid_.view(), &initial.send_keys, &initial.receive_keys)) return fail(QuicError::Internal);
+  if (!derive_initial_keys(dcid_.view(), &initial.send_keys, &initial.receive_keys)) [[unlikely]] return fail(QuicError::Internal);
   for (uint64_t i = 0; i < initial.sent.count(); ++i) {
     if (initial.sent[i].in_flight && bytes_in_flight_ >= initial.sent[i].size) bytes_in_flight_ -= initial.sent[i].size;
     requeue_frames(0, initial.sent[i]);
@@ -662,7 +662,7 @@ bool QuicConnection::process_payload(uint32_t space_index, ConstByteView payload
     }
     if (!r.ok()) break;
   }
-  if (!r.ok()) {
+  if (!r.ok()) [[unlikely]] {
     fail(QuicError::Protocol, kFrameEncodingError);
     return false;
   }

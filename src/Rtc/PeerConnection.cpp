@@ -350,7 +350,7 @@ bool PeerConnection::write_sdp(bool offer, String* sdp) const {
 
 bool PeerConnection::read_sdp(StringView text, bool offer, String* error) {
   Sdp d(allocator_);
-  if (!d.parse(text)) {
+  if (!d.parse(text)) [[unlikely]] {
     error->assign("InvalidAccessError: The session description could not be parsed");
     return false;
   }
@@ -494,7 +494,7 @@ bool PeerConnection::create_offer(String* sdp, String* error) {
     mlines_.push_back(util::move(ml));
   }
   local_setup_.assign("actpass");
-  if (!write_sdp(true, sdp)) {
+  if (!write_sdp(true, sdp)) [[unlikely]] {
     error->assign("OperationError: The offer could not be created");
     return false;
   }
@@ -515,7 +515,7 @@ bool PeerConnection::create_answer(String* sdp, String* error) {
     m->negotiated = static_cast<uint8_t>(m->stopped ? 3 : resolve_direction(m->desired, direction_of(m->remote_direction.view())));
     m->agreed = true;
   }
-  if (!write_sdp(false, sdp)) {
+  if (!write_sdp(false, sdp)) [[unlikely]] {
     error->assign("OperationError: The answer could not be created");
     return false;
   }
@@ -555,7 +555,7 @@ bool PeerConnection::set_local_description(StringView type, StringView sdp, Stri
     }
   } else {
     Sdp check(allocator_);
-    if (!check.parse(sdp)) {
+    if (!check.parse(sdp)) [[unlikely]] {
       error->assign("InvalidAccessError: The session description could not be parsed");
       return false;
     }
@@ -578,7 +578,7 @@ bool PeerConnection::set_local_description(StringView type, StringView sdp, Stri
     uint32_t n = 0;
     for (const String& s : stun_servers_)
       if (n < IceAgent::kMaxStunServers) servers[n++] = s.view();
-    if (!ice_.start_gathering(servers, n)) {
+    if (!ice_.start_gathering(servers, n)) [[unlikely]] {
       error->assign("OperationError: ICE gathering could not start");
       return false;
     }
@@ -610,7 +610,7 @@ bool PeerConnection::set_remote_description(StringView type, StringView sdp, Str
     error->assign("InvalidStateError: The description does not fit the signaling state");
     return false;
   }
-  if (!read_sdp(sdp, offer, error)) return false;
+  if (!read_sdp(sdp, offer, error)) [[unlikely]] return false;
   remote_ = UniquePointer<Description>::make(allocator_, allocator_);
   remote_->type.assign(type);
   remote_->sdp.assign(sdp);
@@ -668,7 +668,7 @@ bool PeerConnection::add_ice_candidate(StringView candidate, StringView mid, int
   }
   IceCandidateInfo info(allocator_);
   network::Ipv4Address address;
-  if (!parse_candidate(candidate, &info)) {
+  if (!parse_candidate(candidate, &info)) [[unlikely]] {
     error->assign("OperationError: The candidate could not be parsed");
     return false;
   }
@@ -773,16 +773,16 @@ bool PeerConnection::channel_send(uint32_t handle, bool binary, ConstByteView da
     error->assign("InvalidStateError: The data channel is not open");
     return false;
   }
-  if (data.size() > kMaxMessage) {
+  if (data.size() > kMaxMessage) [[unlikely]] {
     error->assign("TypeError: The message is larger than the maximum message size");
     return false;
   }
-  if (c->pending_bytes + data.size() > kMaxPendingBytes) {
+  if (c->pending_bytes + data.size() > kMaxPendingBytes) [[unlikely]] {
     error->assign("OperationError: The send queue is full");
     return false;
   }
   UniquePointer<Channel::Pending> p = UniquePointer<Channel::Pending>::make(allocator_, allocator_);
-  if (!p || !p->data.append(data)) {
+  if (!p || !p->data.append(data)) [[unlikely]] {
     error->assign("OperationError: Out of memory");
     return false;
   }
@@ -1313,7 +1313,7 @@ int32_t PeerConnection::add_transceiver(StringView kind, int direction, String* 
     return -1;
   }
   UniquePointer<Mline> ml = UniquePointer<Mline>::make(allocator_, allocator_);
-  if (!ml) {
+  if (!ml) [[unlikely]] {
     error->assign("OperationError: Out of memory");
     return -1;
   }

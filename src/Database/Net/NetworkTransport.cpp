@@ -35,14 +35,14 @@ DbStatus NetworkTransport::open(const Endpoint& endpoint, const TlsProbe* probe,
   *encrypted = false;
   SharedPointer<ITcpSocket> socket;
   INetworkStack* stack = nullptr;
-  if (network_.connect(endpoint.host, endpoint.port, endpoint.timeout_ms, &socket, &stack) != filesystem::Status::Ok || !socket || !stack)
+  if (network_.connect(endpoint.host, endpoint.port, endpoint.timeout_ms, &socket, &stack) != filesystem::Status::Ok || !socket || !stack) [[unlikely]]
     return fail(error, DbStatus::ConnectFailed, "the server could not be found or reached");
   const uint64_t deadline = stack->now_ms() + endpoint.timeout_ms;
 
   SharedPointer<ITcpSocket> line = socket;   // what the stream will use: the socket itself, or TLS on top of it
   const bool try_tls = probe && endpoint.tls != TlsMode::Disable && (has_tls_ || endpoint.tls == TlsMode::Require);
   if (try_tls) {
-    if (!has_tls_) {
+    if (!has_tls_) [[unlikely]] {
       socket->abort();
       return fail(error, DbStatus::TlsFailed, "TLS is required and this system has no TLS configuration");
     }
@@ -52,7 +52,7 @@ DbStatus NetworkTransport::open(const Endpoint& endpoint, const TlsProbe* probe,
       const uint32_t sent = socket->send(pending);
       pending = pending.subview(sent);
       if (!pending.empty()) {
-        if (socket->failed() || stack->now_ms() >= deadline) return fail(error, DbStatus::ConnectionLost, "the connection broke while asking for TLS");
+        if (socket->failed() || stack->now_ms() >= deadline) [[unlikely]] return fail(error, DbStatus::ConnectionLost, "the connection broke while asking for TLS");
         stack->poll();
         kernel::sleep_us(200);
       }
@@ -60,7 +60,7 @@ DbStatus NetworkTransport::open(const Endpoint& endpoint, const TlsProbe* probe,
     uint8_t answer = 0;
     for (;;) {
       if (socket->receive(ByteView(&answer, 1)) == 1) break;
-      if (socket->failed() || socket->peer_closed()) return fail(error, DbStatus::ConnectionLost, "the server closed the connection");
+      if (socket->failed() || socket->peer_closed()) [[unlikely]] return fail(error, DbStatus::ConnectionLost, "the server closed the connection");
       if (stack->now_ms() >= deadline) return fail(error, DbStatus::Timeout, "the server did not answer in time");
       stack->poll();
       kernel::sleep_us(200);
@@ -72,21 +72,21 @@ DbStatus NetworkTransport::open(const Endpoint& endpoint, const TlsProbe* probe,
       config.server_name = name.c_str();
       config.handshake_timeout_ms = endpoint.timeout_ms;
       line = SharedPointer<ITcpSocket>::make_as<network::TlsSocket>(allocator_, *stack, allocator_, config, socket);
-      if (!line) return fail(error, DbStatus::OutOfMemory, "out of memory");
+      if (!line) [[unlikely]] return fail(error, DbStatus::OutOfMemory, "out of memory");
       while (!line->is_connected()) {   // the handshake
-        if (line->failed() || line->state() == TcpState::Closed) return fail(error, DbStatus::TlsFailed, "the TLS handshake with the server failed");
-        if (stack->now_ms() >= deadline) return fail(error, DbStatus::TlsFailed, "the TLS handshake with the server took too long");
+        if (line->failed() || line->state() == TcpState::Closed) [[unlikely]] return fail(error, DbStatus::TlsFailed, "the TLS handshake with the server failed");
+        if (stack->now_ms() >= deadline) [[unlikely]] return fail(error, DbStatus::TlsFailed, "the TLS handshake with the server took too long");
         stack->poll();
         kernel::sleep_us(200);
       }
       *encrypted = true;
-    } else if (endpoint.tls == TlsMode::Require) {
+    } else if (endpoint.tls == TlsMode::Require) [[unlikely]] {
       socket->abort();
       return fail(error, DbStatus::TlsFailed, "the server does not do TLS and it is required");
     }
   }
   *stream = UniquePointer<stream::IStream>::make_as<stream::TcpStream>(allocator_, *stack, line);
-  if (!*stream) return fail(error, DbStatus::OutOfMemory, "out of memory");
+  if (!*stream) [[unlikely]] return fail(error, DbStatus::OutOfMemory, "out of memory");
   return DbStatus::Ok;
 }
 

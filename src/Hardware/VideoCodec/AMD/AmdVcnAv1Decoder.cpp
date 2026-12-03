@@ -49,11 +49,11 @@ bool AmdVcnAv1Decoder::prepare() {
 bool AmdVcnAv1Decoder::send_session_message(bool create) {
   if (engine_.ring->wedged()) return false;
   host_message_.clear();
-  if (!host_message_.put_zeros(amd_vcn::kMessageBufferBytes)) return false;
+  if (!host_message_.put_zeros(amd_vcn::kMessageBufferBytes)) [[unlikely]] return false;
   ByteView image = host_message_.writable_view();
   const bool built = create ? amd_vcn::build_create_message(image, engine_.stream_handle, max_width_, max_height_, amd_vcn::kStreamTypeAv1)
                             : amd_vcn::build_destroy_message(image, engine_.stream_handle);
-  if (!built) return false;
+  if (!built) [[unlikely]] return false;
   mmio_write_bytes(message_.cpu, 0, ConstByteView(image).first(create ? amd_vcn::create_message_bytes() : amd_vcn::destroy_message_bytes()));
   const AmdVcn1Ring::Buffer buffers[2] = {{amd_vcn::kCmdSessionContextBuffer, session_context_.gpu_address}, {amd_vcn::kCmdMsgBuffer, message_.gpu_address}};
   return engine_.ring->submit(ArrayView<const AmdVcn1Ring::Buffer>(buffers), /*start_engine=*/false, engine_.job_timeout_ms) == AmdVcn1Ring::Result::Ok;
@@ -79,7 +79,7 @@ bool AmdVcnAv1Decoder::allocate_buffers() {
                   memory.allocate(sizes_.context, page, &context_) && memory.allocate(sizes_.dpb, page, &dpb_buffer_) &&
                   memory.allocate(amd_vcn::bitstream_buffer_bytes(aligned8(static_cast<int>(max_width_)), aligned8(static_cast<int>(max_height_))), page, &bitstream_) &&
                   memory.allocate(layout_.bytes, page, &target_);
-  if (!ok) return false;
+  if (!ok) [[unlikely]] return false;
   // Everything the engine reads starts as zeros, as Mesa clears its buffers when it makes them; the context buffer then starts with the initial entropy contexts.
   const AmdVcnWorkMemory::Piece* const pieces[] = {&message_, &session_context_, &context_, &dpb_buffer_, &bitstream_, &target_};
   for (const AmdVcnWorkMemory::Piece* piece : pieces) mmio_fill(piece->cpu, 0, piece->bytes, 0);
@@ -121,7 +121,7 @@ bool AmdVcnAv1Decoder::open_session(const av1::SequenceHeader& seq) {
   sizes_ = amd_vcn::av1_buffer_sizes(max_width_, max_height_);
   layout_ = amd_vcn::target_layout(aligned8(seq.max_width), aligned8(seq.max_height));
   if (sizes_.dpb == 0 || layout_.bytes == 0) return false;
-  if (!allocate_buffers()) {
+  if (!allocate_buffers()) [[unlikely]] {
     engine_.memory->reset();
     return false;
   }
@@ -236,12 +236,12 @@ void AmdVcnAv1Decoder::reset() {
 }
 
 SubmitResult AmdVcnAv1Decoder::submit(const VideoPacket& packet) {
-  if (!leased_) {
+  if (!leased_) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
   if (cpu_.ready()) return SubmitResult::Full;
-  if (!cpu_.decode(packet.data, packet.pts_us)) {
+  if (!cpu_.decode(packet.data, packet.pts_us)) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }

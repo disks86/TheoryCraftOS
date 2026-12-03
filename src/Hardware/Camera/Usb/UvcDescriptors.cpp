@@ -32,7 +32,7 @@ uint32_t le32(const uint8_t* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | (st
 
 // The GUID of an uncompressed format: four characters, then the fixed tail of the "FourCC" GUIDs.
 bool uncompressed_kind(ConstByteView d, UvcFormatKind* kind) {
-  if (d.size() < 27) return false;
+  if (d.size() < 27) [[unlikely]] return false;
   static const uint8_t tail[12] = {0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71};
   for (int i = 0; i < 12; ++i)
     if (d[9 + i] != tail[i]) return false;
@@ -47,7 +47,7 @@ bool uncompressed_kind(ConstByteView d, UvcFormatKind* kind) {
 }
 
 bool parse_frame(ConstByteView d, UvcFrame* frame) {
-  if (d.size() < 26) return false;
+  if (d.size() < 26) [[unlikely]] return false;
   *frame = UvcFrame();
   frame->index = d[3];
   frame->width = static_cast<uint16_t>(d[5] | (d[6] << 8));
@@ -57,13 +57,13 @@ bool parse_frame(ConstByteView d, UvcFrame* frame) {
   const uint32_t type = d[25];
   if (frame->index == 0 || frame->width == 0 || frame->height == 0) return false;
   if (type == 0) {
-    if (d.size() < 38) return false;
+    if (d.size() < 38) [[unlikely]] return false;
     frame->interval_min = le32(&d[26]);
     frame->interval_max = le32(&d[30]);
     frame->interval_step = le32(&d[34]);
     return frame->interval_min != 0 && frame->interval_max >= frame->interval_min;
   }
-  if (d.size() < 26 + 4 * type) return false;
+  if (d.size() < 26 + 4 * type) [[unlikely]] return false;
   for (uint32_t i = 0; i < type && frame->interval_count < UvcFrame::kMaxIntervals; ++i) {
     const uint32_t interval = le32(&d[26 + 4 * i]);
     if (interval != 0) frame->intervals[frame->interval_count++] = interval;

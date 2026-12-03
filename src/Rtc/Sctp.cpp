@@ -234,7 +234,7 @@ bool SctpAssociation::send(uint16_t stream, uint32_t ppid, ConstByteView data, c
   while (offset < data.size()) {
     const uint64_t n = data.size() - offset < kDataPayload ? data.size() - offset : kDataPayload;
     UniquePointer<Out> c = UniquePointer<Out>::make(allocator_, allocator_);
-    if (!c || !c->data.append(data.subview(offset, n))) return false;
+    if (!c || !c->data.append(data.subview(offset, n))) [[unlikely]] return false;
     c->tsn = next_tsn_++;
     c->stream = stream;
     c->ssn = ssn;

@@ -469,7 +469,7 @@ void SoftwareRenderer2D::release_clip_entry(ClipEntry& e) {
 }
 
 bool SoftwareRenderer2D::push_clip_entry(const ClipEntry& entry) {
-  if (clip_depth_ >= kMaxClipDepth) {
+  if (clip_depth_ >= kMaxClipDepth) [[unlikely]] {
     ++clip_overflow_;
     update_clip();
     return false;
@@ -574,7 +574,7 @@ void SoftwareRenderer2D::pop_clip() {
 // ---- Layers ----------------------------------------------------------------------------------------------
 
 bool SoftwareRenderer2D::push_layer(const Rect2D& bounds, uint8_t opacity) {
-  if (layer_depth_ >= kMaxLayerDepth) {
+  if (layer_depth_ >= kMaxLayerDepth) [[unlikely]] {
     ++layer_overflow_;
     return false;
   }
@@ -681,7 +681,7 @@ bool SoftwareRenderer2D::begin_retained(uint64_t key, const Rect2D& bounds, cons
       }
     }
     const ArrayView<uint32_t> pixels = allocate_view<uint32_t>(*allocator_, uint64_t{bounds.width} * bounds.height);
-    if (pixels.empty()) return false;
+    if (pixels.empty()) [[unlikely]] return false;
     pixels.fill(0);
     e->key = key;
     e->surface.pixels = pixels;

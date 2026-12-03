@@ -75,7 +75,7 @@ inline bool append_utf8_from_utf16le(String* out, ConstByteView units) {
     else if (cp < 0x800) { bytes[0] = static_cast<char>(0xC0 | (cp >> 6)); bytes[1] = static_cast<char>(0x80 | (cp & 0x3F)); n = 2; }
     else if (cp < 0x10000) { bytes[0] = static_cast<char>(0xE0 | (cp >> 12)); bytes[1] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F)); bytes[2] = static_cast<char>(0x80 | (cp & 0x3F)); n = 3; }
     else { bytes[0] = static_cast<char>(0xF0 | (cp >> 18)); bytes[1] = static_cast<char>(0x80 | ((cp >> 12) & 0x3F)); bytes[2] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F)); bytes[3] = static_cast<char>(0x80 | (cp & 0x3F)); n = 4; }
-    if (!out->append(StringView(bytes, n))) return false;
+    if (!out->append(StringView(bytes, n))) [[unlikely]] return false;
   }
   return true;
 }

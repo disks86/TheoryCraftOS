@@ -141,7 +141,7 @@ bool FintekF718xx::write_mode_bits(uint32_t channel, uint8_t bits) {
 
 bool FintekF718xx::set_pwm_duty(uint32_t channel, uint8_t duty) {
   if (channel >= channel_count(MonitorChannel::Pwm)) return false;
-  if (!write_mode_bits(channel, kModeManualDuty)) return false;
+  if (!write_mode_bits(channel, kModeManualDuty)) [[unlikely]] return false;
   const uint8_t reg = static_cast<uint8_t>(kRegPwmDuty + 16 * channel);
   ports_.write(reg, duty);
   return ports_.read(reg) == duty;

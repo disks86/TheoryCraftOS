@@ -1512,7 +1512,7 @@ bool Page::fullscreen_request(dom::Node* element) {
   } else if (!env_.set_fullscreen(true)) {
     return false;
   }
-  if (!fullscreen_stack_.push_back(element->serial)) return false;
+  if (!fullscreen_stack_.push_back(element->serial)) [[unlikely]] return false;
   element->form_state |= dom::kFormFullscreen;
   doc_.touch();
   sync_fullscreen_media();
@@ -1644,7 +1644,7 @@ dom::Document* Page::parse_document(StringView html) {
   UniquePointer<dom::Document> d = UniquePointer<dom::Document>::make(allocator_, allocator_);
   if (!d || !dom::build_document(*d, html, nullptr)) return nullptr;
   dom::Document* raw = d.get();
-  if (!extra_documents_.push_back(util::move(d))) return nullptr;
+  if (!extra_documents_.push_back(util::move(d))) [[unlikely]] return nullptr;
   return raw;
 }
 
@@ -2497,7 +2497,7 @@ Page::Frame* Page::frame_record(uint32_t frame_serial) {
   for (uint64_t i = 0; i < frames_.count(); ++i)
     if (frames_[i]->serial == frame_serial) return frames_[i].get();
   auto fresh = UniquePointer<Frame>::make(allocator_, *this, frame_serial, allocator_);
-  if (!fresh || !frames_.push_back(util::move(fresh))) return nullptr;
+  if (!fresh || !frames_.push_back(util::move(fresh))) [[unlikely]] return nullptr;
   return frames_[frames_.count() - 1].get();
 }
 

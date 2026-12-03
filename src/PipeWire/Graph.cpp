@@ -131,14 +131,14 @@ GraphObject* Graph::find_locked(uint32_t id) {
 GraphObject* Graph::add_locked(ObjectType type, uint32_t client) {
   if (objects_.count() >= kMaxObjects || next_id_ == UINT32_MAX) return nullptr;
   UniquePointer<GraphObject> o = UniquePointer<GraphObject>::make(allocator_, allocator_);
-  if (!o) return nullptr;
+  if (!o) [[unlikely]] return nullptr;
   o->id = next_id_;
   o->object_serial = next_object_serial_;
   o->type = type;
   o->client = client;
   o->changed = ++serial_;
   GraphObject* raw = o.get();
-  if (!objects_.push_back(util::move(o))) return nullptr;
+  if (!objects_.push_back(util::move(o))) [[unlikely]] return nullptr;
   ++next_id_;
   ++next_object_serial_;
   raw->props.set_uint("object.id", raw->id);
@@ -500,7 +500,7 @@ bool Graph::video_producers(List<uint32_t>* out) {
   out->clear();
   kernel::ScopedMutex guard(mutex_);
   for (const UniquePointer<GraphObject>& o : objects_.view())
-    if (o->type == ObjectType::Node && o->role == NodeRole::VideoStream && o->direction_of_node == kDirectionOutput && o->video && !out->push_back(o->id))
+    if (o->type == ObjectType::Node && o->role == NodeRole::VideoStream && o->direction_of_node == kDirectionOutput && o->video && !out->push_back(o->id)) [[unlikely]]
       return false;
   return true;
 }
@@ -584,7 +584,7 @@ bool Graph::virtual_sinks(List<uint32_t>* out) {
   out->clear();
   kernel::ScopedMutex guard(mutex_);
   for (const UniquePointer<GraphObject>& o : objects_.view())
-    if (o->type == ObjectType::Node && o->role == NodeRole::Virtual && !o->virtual_source && !out->push_back(o->id)) return false;
+    if (o->type == ObjectType::Node && o->role == NodeRole::Virtual && !o->virtual_source && !out->push_back(o->id)) [[unlikely]] return false;
   return true;
 }
 
@@ -592,7 +592,7 @@ bool Graph::virtual_sources(List<uint32_t>* out) {
   out->clear();
   kernel::ScopedMutex guard(mutex_);
   for (const UniquePointer<GraphObject>& o : objects_.view())
-    if (o->type == ObjectType::Node && o->role == NodeRole::Virtual && o->virtual_source && !out->push_back(o->id)) return false;
+    if (o->type == ObjectType::Node && o->role == NodeRole::Virtual && o->virtual_source && !out->push_back(o->id)) [[unlikely]] return false;
   return true;
 }
 
@@ -657,9 +657,9 @@ uint64_t Graph::serial() {
 bool Graph::snapshot(List<GraphEntry>* out) {
   out->clear();
   kernel::ScopedMutex guard(mutex_);
-  if (!out->reserve(objects_.count())) return false;
+  if (!out->reserve(objects_.count())) [[unlikely]] return false;
   for (const UniquePointer<GraphObject>& o : objects_.view())
-    if (!out->push_back(GraphEntry{o->id, o->type, o->changed, o->role, o->virtual_source})) return false;
+    if (!out->push_back(GraphEntry{o->id, o->type, o->changed, o->role, o->virtual_source})) [[unlikely]] return false;
   return true;
 }
 

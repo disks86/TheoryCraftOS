@@ -125,7 +125,7 @@ bool make_default_blob(ByteBuffer& out, uint64_t token_id, bool elevated = false
   (void)admins_off; (void)system_off;
   h.size = at;
   out.clear();
-  if (!out.append(bytes_of(h)) || !out.append(tail.view())) return false;
+  if (!out.append(bytes_of(h)) || !out.append(tail.view())) [[unlikely]] return false;
   return out.size() == at;
 }
 
@@ -153,7 +153,7 @@ bool load_blob(uint32_t object, ByteBuffer& out) {
   const uint32_t size = objects->security_size(StringView(key, n));
   if (size == 0) return false;
   out.clear();
-  if (!out.put_zeros(size)) return false;
+  if (!out.put_zeros(size)) [[unlikely]] return false;
   return objects->security_get(StringView(key, n), out.writable_view()) == size;
 }
 bool store_blob(uint32_t object, ConstByteView blob) {
@@ -388,7 +388,7 @@ bool caller_may(Process& p, ConstByteView descriptor, uint32_t desired, const se
   ByteBuffer blob(*objects->allocator());
   if (!caller_token_blob(p, blob)) { *status = kAccessDenied; return false; }      // (no token can be had: nothing is allowed)
   security::TokenView token;
-  if (!token.parse(blob.view())) { *status = kAccessDenied; return false; }
+  if (!token.parse(blob.view())) [[unlikely]] { *status = kAccessDenied; return false; }
   const security::CheckResult r = security::access_check(descriptor, token, desired, mapping, backup_intent ? security::kBackupIntent : 0);
   *status = r.status;
   *granted = r.granted;

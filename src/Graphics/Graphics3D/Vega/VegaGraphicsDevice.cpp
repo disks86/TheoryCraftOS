@@ -315,12 +315,12 @@ IShaderModule* VegaGraphicsDevice::create_shader_module(const ShaderModuleDesc& 
   gcn::TgsiShader shader(allocator_);
   const char* error = nullptr;
   uint32_t line = 0;
-  if (!gcn::parse_tgsi(allocator_, StringView(desc.tgsi), &shader, &error, &line)) return nullptr;
+  if (!gcn::parse_tgsi(allocator_, StringView(desc.tgsi), &shader, &error, &line)) [[unlikely]] return nullptr;
   gcn::Code code(allocator_);
   gcn::ShaderInfo info;
   if (!gcn::compile_tgsi(shader, code, &info, &error) || !code.ok() || info.fragment != (desc.stage == ShaderStage::Fragment)) return nullptr;
   VegaModule* module = make<VegaModule>(allocator_, allocator_, desc.stage);
-  if (!module) return nullptr;
+  if (!module) [[unlikely]] return nullptr;
   module->info = info;
   const bool fragment = desc.stage == ShaderStage::Fragment;
   module->registers = fragment ? shader.inputs : shader.outputs;
@@ -329,7 +329,7 @@ IShaderModule* VegaGraphicsDevice::create_shader_module(const ShaderModuleDesc& 
     module->semantic_index[k] = fragment ? shader.input_semantic_index[k] : shader.output_semantic_index[k];
   }
   for (const uint32_t w : code.words())
-    if (!module->code().push_back(w)) {
+    if (!module->code().push_back(w)) [[unlikely]] {
       destroy(allocator_, module);
       return nullptr;
     }
@@ -368,7 +368,7 @@ IPipeline* VegaGraphicsDevice::create_graphics_pipeline(const GraphicsPipelineDe
     ps_param[attr] = static_cast<uint8_t>(param);
   }
   VegaPipeline* p = make<VegaPipeline>(allocator_, allocator_, desc);
-  if (!p) return nullptr;
+  if (!p) [[unlikely]] return nullptr;
   for (uint32_t k = 0; k < 16; ++k) p->ps_param[k] = ps_param[k];
   p->desc_.vertex_shader = p->desc_.fragment_shader = nullptr;   // (the code is copied: the modules may go first)
   for (const uint32_t w : vs->code()) p->vertex_code_.push_back(w);
@@ -393,7 +393,7 @@ bool VegaGraphicsDevice::run_draw(const DrawArgs& a) {
   const VegaPipeline& pipe = *a.pipeline;
   const GraphicsPipelineDesc& pd = pipe.desc_;
   Scratch& s = *scratch_;
-  if (a.count == 0 || a.count % 3 != 0) return fail("a draw that is not a list of triangles");
+  if (a.count == 0 || a.count % 3 != 0) [[unlikely]] return fail("a draw that is not a list of triangles");
   const uint32_t width = a.color->extent().width, height = a.color->extent().height;
 
   VegaDrawRequest r;
@@ -403,7 +403,7 @@ bool VegaGraphicsDevice::run_draw(const DrawArgs& a) {
   r.pixel_info = pipe.pixel_info;
   r.width = width;
   r.height = height;
-  if (pd.color_target_count > a.target_count) return fail("a pipeline of more colour targets than the pass has");
+  if (pd.color_target_count > a.target_count) [[unlikely]] return fail("a pipeline of more colour targets than the pass has");
   r.target_count = pd.color_target_count;
   r.device_clip_space = true;
   r.viewport = {true, a.viewport.x, a.viewport.y, a.viewport.width, a.viewport.height, a.viewport.min_depth, a.viewport.max_depth};
@@ -411,8 +411,8 @@ bool VegaGraphicsDevice::run_draw(const DrawArgs& a) {
   r.depth_stencil = pipe.depth_stencil;
   if (!a.depth) {   // (nothing to test against: every fragment passes, as on the software device)
     r.depth_stencil.depth_test = r.depth_stencil.depth_write = false;
-    if (pd.stencil.enable) return fail("a stencil test without a depth image");
-  } else if (pd.stencil.enable && a.depth->stencil().empty()) {
+    if (pd.stencil.enable) [[unlikely]] return fail("a stencil test without a depth image");
+  } else if (pd.stencil.enable && a.depth->stencil().empty()) [[unlikely]] {
     return fail("a stencil test without a stencil plane");
   }
   for (uint32_t k = 0; k < 16; ++k) r.ps_param[k] = pipe.ps_param[k];   // (linked by meaning when the pipeline was made)
@@ -429,16 +429,16 @@ bool VegaGraphicsDevice::run_draw(const DrawArgs& a) {
   for (uint32_t i = 0; i < pd.attribute_count; ++i) {
     const uint32_t slot = pd.attributes[i].slot;
     if (strides[slot]) continue;
-    if (!a.vertex_buffers[slot]) return fail("a vertex buffer slot the pipeline reads has no buffer");
+    if (!a.vertex_buffers[slot]) [[unlikely]] return fail("a vertex buffer slot the pipeline reads has no buffer");
     const ByteView mapped = a.vertex_buffers[slot]->map();
     ByteView region;
-    if (a.vertex_offsets[slot] > mapped.size() || !mapped.try_subview(a.vertex_offsets[slot], mapped.size() - a.vertex_offsets[slot], &region)) return fail("the vertex buffer offset is outside the buffer");
+    if (a.vertex_offsets[slot] > mapped.size() || !mapped.try_subview(a.vertex_offsets[slot], mapped.size() - a.vertex_offsets[slot], &region)) [[unlikely]] return fail("the vertex buffer offset is outside the buffer");
     streams[slot] = ConstByteView(region.data(), region.size());
     strides[slot] = slot == 0 ? pd.vertex_stride : pd.slot_strides[slot];
     const uint64_t records = region.size() / strides[slot];
     if (records < reachable) reachable = records;
   }
-  if (pd.attribute_count == 0) return fail("a pipeline without vertex attributes");
+  if (pd.attribute_count == 0) [[unlikely]] return fail("a pipeline without vertex attributes");
   uint64_t first_vertex = 0, vertex_records = 0;
   if (a.indexed) {
     const ByteView index_memory = a.index_buffer->map();
@@ -446,18 +446,18 @@ bool VegaGraphicsDevice::run_draw(const DrawArgs& a) {
     s.indices.clear();
     for (uint32_t n = 0; n < a.count; ++n) {
       const uint64_t at = a.index_offset + uint64_t{a.first + n} * index_size;
-      if (at > index_memory.size() || index_memory.size() - at < index_size) return fail("an index beyond the index buffer");
+      if (at > index_memory.size() || index_memory.size() - at < index_size) [[unlikely]] return fail("an index beyond the index buffer");
       uint32_t v = index_memory[at] | (uint32_t{index_memory[at + 1]} << 8);
       if (index_size == 4) v |= (uint32_t{index_memory[at + 2]} << 16) | (uint32_t{index_memory[at + 3]} << 24);
       const int64_t with_base = int64_t{v} + a.base_vertex;
-      if (with_base < 0 || static_cast<uint64_t>(with_base) >= reachable) return fail("an index beyond the vertex buffer");
+      if (with_base < 0 || static_cast<uint64_t>(with_base) >= reachable) [[unlikely]] return fail("an index beyond the vertex buffer");
       if (static_cast<uint64_t>(with_base) + 1 > vertex_records) vertex_records = static_cast<uint64_t>(with_base) + 1;
-      if (!s.indices.push_back(static_cast<uint32_t>(with_base))) return fail("out of memory");
+      if (!s.indices.push_back(static_cast<uint32_t>(with_base))) [[unlikely]] return fail("out of memory");
     }
     r.indices = ArrayView<const uint32_t>(s.indices.view().data(), s.indices.count());
   } else {
     first_vertex = a.first;
-    if (first_vertex > reachable || a.count > reachable - first_vertex) return fail("a draw beyond the vertex buffer");
+    if (first_vertex > reachable || a.count > reachable - first_vertex) [[unlikely]] return fail("a draw beyond the vertex buffer");
     vertex_records = a.count;
     r.vertex_count = a.count;
   }
@@ -465,9 +465,9 @@ bool VegaGraphicsDevice::run_draw(const DrawArgs& a) {
   uint32_t inputs = 0;
   for (uint32_t location = 0; location < gcn::abi::kMaxAttributes; ++location)
     if (pipe.vertex_info.attributes_used >> location & 1) inputs = location + 1;
-  if (inputs == 0) return fail("a vertex shader that reads no vertex input");
+  if (inputs == 0) [[unlikely]] return fail("a vertex shader that reads no vertex input");
   const uint32_t record_bytes = 16 * inputs;
-  if (vertex_records > (uint64_t{64} << 20) / record_bytes || !ensure(allocator_, &s.vertices, vertex_records * record_bytes)) return fail("out of memory");
+  if (vertex_records > (uint64_t{64} << 20) / record_bytes || !ensure(allocator_, &s.vertices, vertex_records * record_bytes)) [[unlikely]] return fail("out of memory");
   {
     ByteWriter w(s.vertices.first(vertex_records * record_bytes));
     for (uint64_t v = 0; v < vertex_records; ++v) {
@@ -484,20 +484,20 @@ bool VegaGraphicsDevice::run_draw(const DrawArgs& a) {
         w.le32(__builtin_bit_cast(uint32_t, value.w));
       }
     }
-    if (!w.ok()) return fail("out of memory");
+    if (!w.ok()) [[unlikely]] return fail("out of memory");
   }
   for (uint32_t location = 0; location < gcn::abi::kMaxAttributes; ++location) r.attributes[location] = {4, 16 * location};
   r.vertex_stride = record_bytes;
   ArrayView<uint32_t> vertex_words;
-  if (!s.vertices.first(vertex_records * record_bytes).try_cast<uint32_t>(&vertex_words)) return fail("the vertex memory is not aligned to words");
+  if (!s.vertices.first(vertex_records * record_bytes).try_cast<uint32_t>(&vertex_words)) [[unlikely]] return fail("the vertex memory is not aligned to words");
   r.vertex_data = ArrayView<const uint32_t>(vertex_words.data(), vertex_words.size());
 
   // the textures: 2D RGBA8, the rows as they are
   for (uint32_t u = 0; u < pd.texture_count; ++u) {
     const VegaImage* t = a.textures[u];
-    if (!t || t->color().empty() || !(t->usage() & kImageSampled)) return fail("a texture that is not bound");
+    if (!t || t->color().empty() || !(t->usage() & kImageSampled)) [[unlikely]] return fail("a texture that is not bound");
     const uint64_t count = t->color().size();
-    if (!ensure(allocator_, &s.texture[u], count * 4)) return fail("out of memory");
+    if (!ensure(allocator_, &s.texture[u], count * 4)) [[unlikely]] return fail("out of memory");
     ByteWriter w(s.texture[u].first(count * 4));
     for (uint32_t argb : t->color()) w.le32(((argb >> 16) & 0xFF) | (argb & 0xFF00) | ((argb & 0xFF) << 16) | (argb & 0xFF000000u));   // (RGBA in memory order)
     VegaTexture& vt = r.textures[u];
@@ -514,12 +514,12 @@ bool VegaGraphicsDevice::run_draw(const DrawArgs& a) {
 
   // the planes as the draw starts
   const uint64_t target_bytes = AmdVegaDraw::target_bytes(r), depth_bytes = AmdVegaDraw::depth_bytes(r), stencil_bytes = AmdVegaDraw::stencil_bytes(r), area = AmdVegaDraw::area_bytes(r);
-  if (target_bytes == 0 || area == 0 || area > area_bytes_ || area_offset_ % AmdVegaDraw::area_alignment(r) != 0) return fail("the draw does not fit the card's draw area");
-  if (!ensure(allocator_, &s.area, area) || !ensure(allocator_, &s.target, target_bytes) || !ensure(allocator_, &s.initial_target, target_bytes)) return fail("out of memory");
-  if (depth_bytes && (!ensure(allocator_, &s.depth, depth_bytes) || !ensure(allocator_, &s.initial_depth, depth_bytes))) return fail("out of memory");
-  if (stencil_bytes && (!ensure(allocator_, &s.stencil, stencil_bytes) || !ensure(allocator_, &s.initial_stencil, stencil_bytes))) return fail("out of memory");
+  if (target_bytes == 0 || area == 0 || area > area_bytes_ || area_offset_ % AmdVegaDraw::area_alignment(r) != 0) [[unlikely]] return fail("the draw does not fit the card's draw area");
+  if (!ensure(allocator_, &s.area, area) || !ensure(allocator_, &s.target, target_bytes) || !ensure(allocator_, &s.initial_target, target_bytes)) [[unlikely]] return fail("out of memory");
+  if (depth_bytes && (!ensure(allocator_, &s.depth, depth_bytes) || !ensure(allocator_, &s.initial_depth, depth_bytes))) [[unlikely]] return fail("out of memory");
+  if (stencil_bytes && (!ensure(allocator_, &s.stencil, stencil_bytes) || !ensure(allocator_, &s.initial_stencil, stencil_bytes))) [[unlikely]] return fail("out of memory");
   for (uint32_t n = 1; n < r.target_count; ++n) {
-    if (!ensure(allocator_, &s.extra_target[n - 1], target_bytes) || !ensure(allocator_, &s.initial_extra[n - 1], target_bytes)) return fail("out of memory");
+    if (!ensure(allocator_, &s.extra_target[n - 1], target_bytes) || !ensure(allocator_, &s.initial_extra[n - 1], target_bytes)) [[unlikely]] return fail("out of memory");
     s.initial_extra[n - 1].first(target_bytes).fill(0);
   }
   s.initial_target.first(target_bytes).fill(0);
@@ -550,7 +550,7 @@ bool VegaGraphicsDevice::run_draw(const DrawArgs& a) {
     extra_pixels[n - 1] = s.extra_target[n - 1].first(target_bytes);
   }
   if (!AmdVegaDraw::draw(card_, r, area_offset_, s.area.first(area), s.target.first(target_bytes), depth_bytes ? s.depth.first(depth_bytes) : ByteView(), stencil_bytes ? s.stencil.first(stencil_bytes) : ByteView(),
-                         ArrayView<ByteView>(extra_pixels, r.target_count - 1)))
+                         ArrayView<ByteView>(extra_pixels, r.target_count - 1))) [[unlikely]]
     return fail("the card did not run the draw");
   ++draws_;
 
@@ -574,8 +574,8 @@ bool VegaGraphicsDevice::run_draw(const DrawArgs& a) {
 }
 
 bool VegaGraphicsDevice::submit(ICommandBuffer* commands) {
-  if (!commands) return false;
-  if (!usable_) return fail("the card has no room for draws");
+  if (!commands) [[unlikely]] return false;
+  if (!usable_) [[unlikely]] return fail("the card has no room for draws");
   error_ = "";
   CommandRecorder& recorder = *static_cast<CommandRecorder*>(commands);
   DrawArgs a;
@@ -592,20 +592,20 @@ bool VegaGraphicsDevice::submit(ICommandBuffer* commands) {
       case RecordedCommand::Type::BeginRenderPass: {
         VegaImage* color = static_cast<VegaImage*>(cmd.pass.color);
         VegaImage* depth = static_cast<VegaImage*>(cmd.pass.depth);
-        if (in_pass || !color) return fail("a render pass this device cannot run");
-        if (!(color->usage() & kImageColorAttachment) || color->color().empty()) return fail("a render target that is not a colour attachment");
-        if (depth && (depth->depth().empty() || depth->extent().width != color->extent().width || depth->extent().height != color->extent().height)) return fail("a depth image that does not match the target");
+        if (in_pass || !color) [[unlikely]] return fail("a render pass this device cannot run");
+        if (!(color->usage() & kImageColorAttachment) || color->color().empty()) [[unlikely]] return fail("a render target that is not a colour attachment");
+        if (depth && (depth->depth().empty() || depth->extent().width != color->extent().width || depth->extent().height != color->extent().height)) [[unlikely]] return fail("a depth image that does not match the target");
         // (the other colour targets: colour attachments of the first one's size, each once, with no gap)
         a.target_count = 1;
         for (uint32_t n = 0; n + 1 < kMaxColorTargets; ++n) {
           VegaImage* extra = static_cast<VegaImage*>(cmd.pass.extra_colors[n]);
           a.extra_colors[n] = nullptr;
           if (!extra) continue;
-          if (n + 1 != a.target_count || n + 1 >= gcn::kMaxColorTargets) return fail("colour targets with a gap, or more than the card has");
-          if (!(extra->usage() & kImageColorAttachment) || extra->color().empty() || extra == color || extra->extent().width != color->extent().width || extra->extent().height != color->extent().height)
+          if (n + 1 != a.target_count || n + 1 >= gcn::kMaxColorTargets) [[unlikely]] return fail("colour targets with a gap, or more than the card has");
+          if (!(extra->usage() & kImageColorAttachment) || extra->color().empty() || extra == color || extra->extent().width != color->extent().width || extra->extent().height != color->extent().height) [[unlikely]]
             return fail("a colour target that does not match the first");
           for (uint32_t k = 0; k < n; ++k)
-            if (a.extra_colors[k] == extra) return fail("a colour target used twice");
+            if (a.extra_colors[k] == extra) [[unlikely]] return fail("a colour target used twice");
           a.extra_colors[n] = extra;
           a.target_count = n + 2;
           if (cmd.pass.clear_color) extra->color().fill(pack_color(cmd.pass.clear_color_value));
@@ -628,7 +628,7 @@ bool VegaGraphicsDevice::submit(ICommandBuffer* commands) {
         a.pipeline = static_cast<const VegaPipeline*>(cmd.pipeline);
         break;
       case RecordedCommand::Type::BindVertexBuffer:
-        if (cmd.unit >= kMaxVertexBuffers) return fail("a bad vertex buffer slot");
+        if (cmd.unit >= kMaxVertexBuffers) [[unlikely]] return fail("a bad vertex buffer slot");
         a.vertex_buffers[cmd.unit] = cmd.buffer;
         a.vertex_offsets[cmd.unit] = cmd.offset;
         break;
@@ -639,7 +639,7 @@ bool VegaGraphicsDevice::submit(ICommandBuffer* commands) {
         break;
       case RecordedCommand::Type::PushConstants: {
         ConstByteView block;
-        if (!pool.try_subview(cmd.constants_offset, cmd.constants_size, &block) || block.size() % 16 != 0) return fail("bad push constants");
+        if (!pool.try_subview(cmd.constants_offset, cmd.constants_size, &block) || block.size() % 16 != 0) [[unlikely]] return fail("bad push constants");
         ByteReader in(block);
         for (uint64_t k = 0; k < block.size() / 4; ++k) constants[k] = __builtin_bit_cast(float, in.le32());
         constant_rows = static_cast<uint32_t>(block.size() / 16);
@@ -647,7 +647,7 @@ bool VegaGraphicsDevice::submit(ICommandBuffer* commands) {
       }
       case RecordedCommand::Type::BindTexture: {
         VegaImage* image = static_cast<VegaImage*>(cmd.image);
-        if (cmd.unit >= gcn::abi::kMaxSamplers || !image) return fail("a bad texture binding");
+        if (cmd.unit >= gcn::abi::kMaxSamplers || !image) [[unlikely]] return fail("a bad texture binding");
         a.textures[cmd.unit] = image;
         a.samplers[cmd.unit] = cmd.sampler;
         break;
@@ -656,7 +656,7 @@ bool VegaGraphicsDevice::submit(ICommandBuffer* commands) {
         viewport = cmd.viewport;
         break;
       case RecordedCommand::Type::SetScissor: {
-        if (!in_pass) return fail("a scissor outside a pass");
+        if (!in_pass) [[unlikely]] return fail("a scissor outside a pass");
         const Extent2D e = a.color->extent();
         const int64_t x0 = cmd.scissor.x > 0 ? cmd.scissor.x : 0, y0 = cmd.scissor.y > 0 ? cmd.scissor.y : 0;
         int64_t x1 = int64_t{cmd.scissor.x} + cmd.scissor.width, y1 = int64_t{cmd.scissor.y} + cmd.scissor.height;
@@ -673,12 +673,12 @@ bool VegaGraphicsDevice::submit(ICommandBuffer* commands) {
         return fail("occlusion queries");
       case RecordedCommand::Type::Draw:
       case RecordedCommand::Type::DrawIndexed: {
-        if (!in_pass || !a.pipeline) return fail("a draw without a pass or a pipeline");
+        if (!in_pass || !a.pipeline) [[unlikely]] return fail("a draw without a pass or a pipeline");
         const bool indexed = cmd.type == RecordedCommand::Type::DrawIndexed;
-        if (indexed && !a.index_buffer) return fail("an indexed draw without indices");
-        if (topology != PrimitiveTopology::TriangleList) return fail("lines and points");
+        if (indexed && !a.index_buffer) [[unlikely]] return fail("an indexed draw without indices");
+        if (topology != PrimitiveTopology::TriangleList) [[unlikely]] return fail("lines and points");
         if (!(viewport.width > 0 && viewport.height > 0 && viewport.x >= -16384.0f && viewport.y >= -16384.0f && viewport.x + viewport.width <= 16384.0f && viewport.y + viewport.height <= 16384.0f &&
-              viewport.min_depth >= 0 && viewport.max_depth <= 1 && viewport.min_depth <= viewport.max_depth))
+              viewport.min_depth >= 0 && viewport.max_depth <= 1 && viewport.min_depth <= viewport.max_depth)) [[unlikely]]
           return fail("a viewport the card cannot take");
         a.viewport = viewport;
         a.indexed = indexed;

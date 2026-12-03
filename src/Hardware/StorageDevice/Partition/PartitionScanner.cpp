@@ -80,7 +80,7 @@ bool Scanner::scan(PartitionScheme* scheme) {
   if (info_.block_count == 0 || info_.block_size < 512) return true;
   block_ = allocate_view<uint8_t>(allocator_, info_.block_size);
   if (block_.empty()) return false;
-  if (!read_block(0)) return false;
+  if (!read_block(0)) [[unlikely]] return false;
   const uint8_t* mbr = block_.data();
   if (mbr[510] != 0x55 || mbr[511] != 0xAA || looks_like_boot_sector()) return true;
 
@@ -136,7 +136,7 @@ bool Scanner::scan_logical(uint64_t extended_start, uint64_t extended_count, uin
   const uint64_t extended_end = extended_start + extended_count;
   uint64_t ebr = extended_start;
   for (uint32_t hops = 0; hops < kMaxLogicalPartitions; ++hops) {
-    if (!read_block(ebr)) return false;
+    if (!read_block(ebr)) [[unlikely]] return false;
     const uint8_t* b = block_.data();
     if (b[510] != 0x55 || b[511] != 0xAA) return true;
     const uint8_t* first = b + 446;
@@ -172,7 +172,7 @@ Found Scanner::scan_gpt() {
 
 Found Scanner::try_gpt_header(uint64_t lba) {
   if (lba >= info_.block_count) return Found::No;
-  if (!read_block(lba)) return Found::Error;
+  if (!read_block(lba)) [[unlikely]] return Found::Error;
   const uint8_t* h = block_.data();
   if (__builtin_memcmp(h, "EFI PART", 8) != 0) return Found::No;
   const uint32_t header_size = le32(h + 12);
@@ -193,7 +193,7 @@ Found Scanner::try_gpt_header(uint64_t lba) {
   if (entries_lba >= info_.block_count || array_blocks > info_.block_count - entries_lba) return Found::No;
 
   ArrayView<uint8_t> array = allocate_view<uint8_t>(allocator_, array_blocks * info_.block_size);
-  if (array.empty()) return Found::Error;
+  if (array.empty()) [[unlikely]] return Found::Error;
   Found result = Found::No;
   if (!device_.read(entries_lba, array)) {
     result = Found::Error;

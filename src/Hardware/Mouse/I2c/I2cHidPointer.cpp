@@ -48,7 +48,7 @@ float absolute(float v) { return v < 0 ? -v : v; }
 bool I2cHidPointer::initialize() {
   ready_ = false;
   kind_ = Kind::None;
-  if (!device_.initialize() || !map_.parse(device_.report_descriptor())) return false;
+  if (!device_.initialize() || !map_.parse(device_.report_descriptor())) [[unlikely]] return false;
   const HidInputField* tip = nullptr;
   for (const HidInputField& f : map_.fields())
     if (f.usage_page == hid_usage::kPageDigitizer && f.usage == hid_usage::kTipSwitch && f.slot >= 0) { tip = &f; break; }
@@ -112,7 +112,7 @@ bool I2cHidPointer::pop(MouseEvent* out) {
 
 bool I2cHidPointer::add_client(II2cHidClient* client) {
   kernel::ScopedMutex guard(mutex_);
-  if (!client) return false;
+  if (!client) [[unlikely]] return false;
   for (II2cHidClient*& slot : clients_)
     if (!slot) { slot = client; return true; }
   return false;
@@ -156,7 +156,7 @@ bool I2cHidPointer::poll(MouseEvent* out) {
 
 bool I2cHidPointer::read_one() {
   uint32_t length = 0;
-  if (!device_.read_input(ByteView(buffer_, sizeof buffer_), &length)) return false;
+  if (!device_.read_input(ByteView(buffer_, sizeof buffer_), &length)) [[unlikely]] return false;
   failures_ = 0;
   if (length != 0) {
     process(ConstByteView(buffer_, length));

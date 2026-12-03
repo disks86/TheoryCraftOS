@@ -174,7 +174,7 @@ bool g_bridge_busy = false;
 
 // A CF_DIB (24 or 32 bits per pixel, uncompressed) as pixels 0xAARRGGBB; a picture without alpha gets full alpha.
 bool dib_to_pixels(ConstByteView dib, List<uint32_t>* pixels, uint32_t* width, uint32_t* height) {
-  if (dib.size() < 40) return false;
+  if (dib.size() < 40) [[unlikely]] return false;
   auto u32 = [&](uint64_t o) { return uint32_t(dib[o]) | uint32_t(dib[o + 1]) << 8 | uint32_t(dib[o + 2]) << 16 | uint32_t(dib[o + 3]) << 24; };
   const uint32_t header = u32(0), compression = u32(16), used = u32(32);
   const int32_t w = int32_t(u32(4)), h = int32_t(u32(8));
@@ -184,7 +184,7 @@ bool dib_to_pixels(ConstByteView dib, List<uint32_t>* pixels, uint32_t* width, u
   if (w > 16384 || rows > 16384) return false;
   uint64_t offset = header + (compression == 3 && header == 40 ? 12 : 0) + uint64_t{used} * 4;
   const uint64_t stride = ((uint64_t{uint32_t(w)} * bits + 31) / 32) * 4;
-  if (offset > dib.size() || stride * rows > dib.size() - offset) return false;
+  if (offset > dib.size() || stride * rows > dib.size() - offset) [[unlikely]] return false;
   bool any_alpha = false;
   for (uint32_t y = 0; y < rows; ++y) {
     const uint32_t row = h < 0 ? y : rows - 1 - y;
@@ -193,7 +193,7 @@ bool dib_to_pixels(ConstByteView dib, List<uint32_t>* pixels, uint32_t* width, u
       const uint8_t* p = &dib[at + uint64_t{x} * (bits / 8)];
       const uint32_t a = bits == 32 ? p[3] : 0xFF;
       any_alpha |= a != 0;
-      if (!pixels->push_back(a << 24 | uint32_t(p[2]) << 16 | uint32_t(p[1]) << 8 | p[0])) return false;
+      if (!pixels->push_back(a << 24 | uint32_t(p[2]) << 16 | uint32_t(p[1]) << 8 | p[0])) [[unlikely]] return false;
     }
   }
   if (!any_alpha) for (uint32_t& px : pixels->view()) px |= 0xFF000000u;
@@ -289,8 +289,8 @@ uint64_t svc_open(Call& c) {
   bridge_sync();
   const uint32_t hwnd = c.arg32(0);
   if (!s) return 0;
-  if (hwnd != 0 && !user::is_window(hwnd)) return c.fail(kErrorInvalidWindowHandle);
-  if (s->open_thread != 0 && s->open_thread != c.tid()) return c.fail(kErrorAccessDenied);
+  if (hwnd != 0 && !user::is_window(hwnd)) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
+  if (s->open_thread != 0 && s->open_thread != c.tid()) [[unlikely]] return c.fail(kErrorAccessDenied);
   if (s->open_thread == 0) s->sequence_at_open = s->sequence;
   s->open_thread = c.tid();
   s->open_pid = c.pid();
@@ -381,7 +381,7 @@ uint64_t svc_get_data(Call& c) {
   const uint32_t format = c.arg32(0);
   if (!opened_by(*s, c)) return c.fail(kErrorClipboardNotOpen);
   uint8_t params[32];
-  if (!c.read(c.arg(1), ByteView(params, 32))) return c.fail(kErrorNoAccess);
+  if (!c.read(c.arg(1), ByteView(params, 32))) [[unlikely]] return c.fail(kErrorNoAccess);
   uint64_t out_at = 0, capacity = 0;
   for (uint32_t i = 0; i < 8; ++i) { out_at |= uint64_t{params[i]} << (8 * i); capacity |= uint64_t{params[8 + i]} << (8 * i); }
   if (Format* f = find_format(*s, format)) {
@@ -396,9 +396,9 @@ uint64_t svc_get_data(Call& c) {
   uint64_t size_out = has ? data.size() : 0;
   if (has && out_at != 0) {
     const uint64_t n = capacity < data.size() ? capacity : data.size();
-    if (n != 0 && !c.write(out_at, data.view().first(n))) return c.fail(kErrorNoAccess);
+    if (n != 0 && !c.write(out_at, data.view().first(n))) [[unlikely]] return c.fail(kErrorNoAccess);
   }
-  if (!c.write_u64(c.arg(1) + 16, size_out) || !c.write_u32(c.arg(1) + 24, s->sequence)) return c.fail(kErrorNoAccess);
+  if (!c.write_u64(c.arg(1) + 16, size_out) || !c.write_u32(c.arg(1) + 24, s->sequence)) [[unlikely]] return c.fail(kErrorNoAccess);
   return has ? (handle ? handle : 1) : 0;
 }
 
@@ -439,7 +439,7 @@ uint64_t svc_set_viewer(Call& c) {
   ClipboardState* s = st();
   const uint32_t hwnd = c.arg32(0);
   if (!s) return 0;
-  if (!user::is_window(hwnd)) return c.fail(kErrorInvalidWindowHandle);
+  if (!user::is_window(hwnd)) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
   const uint32_t previous = s->viewer;
   s->viewer = hwnd;
   user::post_message(hwnd, kWmDrawClipboard, 0, 0);
@@ -450,7 +450,7 @@ uint64_t svc_change_chain(Call& c) {
   ClipboardState* s = st();
   const uint32_t hwnd = c.arg32(0), next = c.arg32(1);
   if (!s) return 0;
-  if (!user::is_window(hwnd)) return c.fail(kErrorInvalidWindowHandle);
+  if (!user::is_window(hwnd)) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
   if (s->viewer == hwnd) { s->viewer = next; return 1; }
   if (s->viewer != 0) user::post_message(s->viewer, kWmChangeCbChain, hwnd, next);      // the viewers pass it along the chain themselves
   return 1;
@@ -460,8 +460,8 @@ uint64_t svc_add_listener(Call& c) {
   ClipboardState* s = st();
   const uint32_t hwnd = c.arg32(0);
   if (!s) return 0;
-  if (!user::is_window(hwnd)) return c.fail(kErrorInvalidWindowHandle);
-  if (user::window_process(hwnd) != c.pid()) return c.fail(kErrorAccessDenied);
+  if (!user::is_window(hwnd)) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
+  if (user::window_process(hwnd) != c.pid()) [[unlikely]] return c.fail(kErrorAccessDenied);
   for (uint32_t w : s->listeners.view()) if (w == hwnd) return 1;
   return s->listeners.push_back(hwnd) ? 1 : c.fail(kErrorNotEnoughMemory);
 }
@@ -470,7 +470,7 @@ uint64_t svc_remove_listener(Call& c) {
   ClipboardState* s = st();
   const uint32_t hwnd = c.arg32(0);
   if (!s) return 0;
-  if (!user::is_window(hwnd)) return c.fail(kErrorInvalidWindowHandle);
+  if (!user::is_window(hwnd)) [[unlikely]] return c.fail(kErrorInvalidWindowHandle);
   for (uint64_t i = 0; i < s->listeners.count(); ++i) if (s->listeners[i] == hwnd) { s->listeners.remove_at(i); return 1; }
   return c.fail(kErrorInvalidParameter);
 }
@@ -481,10 +481,10 @@ uint64_t svc_get_updated_formats(Call& c) {
   if (!s) return 0;
   List<uint32_t> list(*c.allocator());
   available_formats(*s, &list);
-  if (c.arg(2) == 0) return c.fail(kErrorInvalidParameter);
-  if (!c.write_u32(c.arg(2), uint32_t(list.count()))) return c.fail(kErrorNoAccess);
+  if (c.arg(2) == 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
+  if (!c.write_u32(c.arg(2), uint32_t(list.count()))) [[unlikely]] return c.fail(kErrorNoAccess);
   if (c.arg(0) == 0 || c.arg32(1) < list.count()) return c.fail(kErrorInsufficientBuffer);
-  for (uint64_t i = 0; i < list.count(); ++i) if (!c.write_u32(c.arg(0) + i * 4, list[i])) return c.fail(kErrorNoAccess);
+  for (uint64_t i = 0; i < list.count(); ++i) if (!c.write_u32(c.arg(0) + i * 4, list[i])) [[unlikely]] return c.fail(kErrorNoAccess);
   return 1;
 }
 
@@ -493,13 +493,13 @@ uint64_t svc_get_priority_format(Call& c) {
   ClipboardState* s = st();
   const int32_t count = c.argi(1);
   if (!s) return 0;
-  if (count <= 0 || c.arg(0) == 0) return c.fail(kErrorInvalidParameter);
+  if (count <= 0 || c.arg(0) == 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
   List<uint32_t> list(*c.allocator());
   available_formats(*s, &list);
   if (list.count() == 0) return 0;
   for (int32_t i = 0; i < count; ++i) {
     uint32_t format = 0;
-    if (!c.read_u32(c.arg(0) + uint64_t(i) * 4, &format)) return c.fail(kErrorNoAccess);
+    if (!c.read_u32(c.arg(0) + uint64_t(i) * 4, &format)) [[unlikely]] return c.fail(kErrorNoAccess);
     if (is_available(*s, format)) return format;
   }
   return 0xFFFFFFFFu;
@@ -544,7 +544,7 @@ bool clipboard_set_unicode_text(ArrayView<const char16_t> text) {
   f->data.put16(0);
   f->has_data = true;
   f->handle = 0;
-  if (!s->formats.push_back(f)) { s->store.erase(f); return false; }
+  if (!s->formats.push_back(f)) [[unlikely]] { s->store.erase(f); return false; }
   s->owner_window = 0;
   ++s->sequence;
   notify_change(*s);

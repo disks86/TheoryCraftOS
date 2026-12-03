@@ -140,7 +140,7 @@ bool base64_decode(StringView text, ByteBuffer* out) {
     if (count >= 8) {
       count -= 8;
       const uint8_t byte = static_cast<uint8_t>((bits >> count) & 0xFF);
-      if (!out->append(ConstByteView(&byte, 1))) return false;
+      if (!out->append(ConstByteView(&byte, 1))) [[unlikely]] return false;
     }
   }
   return true;
@@ -220,9 +220,9 @@ bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, Cook
   };
 
   if (opt.url.starts_with("data:") || opt.url.starts_with("DATA:")) {
-    if (!opt.allow_data) return fail("Unsupported URL scheme");
+    if (!opt.allow_data) [[unlikely]] return fail("Unsupported URL scheme");
     String media(allocator);
-    if (!decode_data_url(allocator, opt.url, &media, &response->body)) return fail("Failed to parse data URL");
+    if (!decode_data_url(allocator, opt.url, &media, &response->body)) [[unlikely]] return fail("Failed to parse data URL");
     response->status = 200;
     response->reason.assign("OK");
     response->url.assign(opt.url);
@@ -233,8 +233,8 @@ bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, Cook
   }
 
   WebUrl target(allocator);
-  if (!WebUrl::parse(allocator, opt.url, nullptr, &target)) return fail("Failed to parse URL");
-  if (!target.scheme.equals("http") && !target.scheme.equals("https")) return fail("Unsupported URL scheme");
+  if (!WebUrl::parse(allocator, opt.url, nullptr, &target)) [[unlikely]] return fail("Failed to parse URL");
+  if (!target.scheme.equals("http") && !target.scheme.equals("https")) [[unlikely]] return fail("Unsupported URL scheme");
 
   WebUrl page(allocator);
   bool has_page = !opt.page_address.empty() && WebUrl::parse(allocator, opt.page_address, nullptr, &page) && page.is_special() && !page.is_file();
@@ -255,20 +255,20 @@ bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, Cook
     return !page.same_origin(u);
   };
 
-  if (has_page && page.scheme.equals("https") && target.scheme.equals("http") && !is_local_host(target.host.view()) && !unchecked) return fail("Mixed Content: the page is secure but the request is not");
+  if (has_page && page.scheme.equals("https") && target.scheme.equals("http") && !is_local_host(target.host.view()) && !unchecked) [[unlikely]] return fail("Mixed Content: the page is secure but the request is not");
 
   String method(allocator);
   for (const char c : opt.method) method.push_back(c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c);
   if (method.empty()) method.assign("GET");
   for (const char c : method.view())
-    if (!is_alpha(c)) return fail("Invalid method");
-  if (method.equals("CONNECT") || method.equals("TRACE") || method.equals("TRACK")) return fail("Forbidden method");
-  if ((method.equals("GET") || method.equals("HEAD")) && !opt.body.empty()) return fail("Request with GET/HEAD method cannot have body.");
+    if (!is_alpha(c)) [[unlikely]] return fail("Invalid method");
+  if (method.equals("CONNECT") || method.equals("TRACE") || method.equals("TRACK")) [[unlikely]] return fail("Forbidden method");
+  if ((method.equals("GET") || method.equals("HEAD")) && !opt.body.empty()) [[unlikely]] return fail("Request with GET/HEAD method cannot have body.");
 
   const bool cross = is_cross(target);
   const bool no_cors = opt.mode == FetchOptions::Mode::NoCors && cross;
-  if (cross && opt.mode == FetchOptions::Mode::SameOrigin) return fail("Failed to fetch: the request is cross-origin and the mode is same-origin");
-  if (no_cors && !simple_method(method.view())) return fail("Failed to fetch: no-cors requests may only use GET, HEAD or POST");
+  if (cross && opt.mode == FetchOptions::Mode::SameOrigin) [[unlikely]] return fail("Failed to fetch: the request is cross-origin and the mode is same-origin");
+  if (no_cors && !simple_method(method.view())) [[unlikely]] return fail("Failed to fetch: no-cors requests may only use GET, HEAD or POST");
 
   String user_headers(allocator), unsafe(allocator);
   sanitize_headers(allocator, opt.headers, no_cors, &user_headers, &unsafe);
@@ -295,21 +295,21 @@ bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, Cook
     preflight.headers = headers.view();
     preflight.timeout_ms = opt.timeout_ms;
     NetResponse answer(allocator);
-    if (!loader.exchange(preflight, &answer)) return fail(answer.error.empty() ? "Failed to fetch" : answer.error.c_str());
+    if (!loader.exchange(preflight, &answer)) [[unlikely]] return fail(answer.error.empty() ? "Failed to fetch" : answer.error.c_str());
     StringView allow_origin, allow_credentials, allow_methods, allow_headers;
     header_value(answer.headers.view(), "Access-Control-Allow-Origin", &allow_origin);
     header_value(answer.headers.view(), "Access-Control-Allow-Credentials", &allow_credentials);
     header_value(answer.headers.view(), "Access-Control-Allow-Methods", &allow_methods);
     header_value(answer.headers.view(), "Access-Control-Allow-Headers", &allow_headers);
-    if (answer.status < 200 || answer.status > 299) return fail("Response to preflight request doesn't pass access control check: it does not have HTTP ok status");
-    if (!(allow_origin.equals(page_origin.view()) || (allow_origin.equals("*") && !credentials_sent)))
+    if (answer.status < 200 || answer.status > 299) [[unlikely]] return fail("Response to preflight request doesn't pass access control check: it does not have HTTP ok status");
+    if (!(allow_origin.equals(page_origin.view()) || (allow_origin.equals("*") && !credentials_sent))) [[unlikely]]
       return fail("Response to preflight request doesn't pass access control check: no matching Access-Control-Allow-Origin header");
-    if (credentials_sent && !allow_credentials.equals("true")) return fail("Response to preflight request doesn't pass access control check: Access-Control-Allow-Credentials is not 'true'");
-    if (!simple_method(method.view()) && !list_has(allow_methods, method.view(), !credentials_sent, false))
+    if (credentials_sent && !allow_credentials.equals("true")) [[unlikely]] return fail("Response to preflight request doesn't pass access control check: Access-Control-Allow-Credentials is not 'true'");
+    if (!simple_method(method.view()) && !list_has(allow_methods, method.view(), !credentials_sent, false)) [[unlikely]]
       return fail("Response to preflight request doesn't pass access control check: the method is not allowed by Access-Control-Allow-Methods");
     StringView rest = unsafe.view(), name;
     while (rest.next_token(',', &name)) {
-      if (!list_has(allow_headers, name, !credentials_sent && !name.equals("authorization"), true))
+      if (!list_has(allow_headers, name, !credentials_sent && !name.equals("authorization"), true)) [[unlikely]]
         return fail("Response to preflight request doesn't pass access control check: a request header is not allowed by Access-Control-Allow-Headers");
     }
   }
@@ -387,7 +387,7 @@ bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, Cook
     request.body = keep_body ? body : ConstByteView();
     request.timeout_ms = opt.timeout_ms;
     NetResponse answer(allocator);
-    if (!loader.exchange(request, &answer)) return fail(answer.error.empty() ? "Failed to fetch" : answer.error.c_str());
+    if (!loader.exchange(request, &answer)) [[unlikely]] return fail(answer.error.empty() ? "Failed to fetch" : answer.error.c_str());
 
     if (send_cookies) {
       for_each_header(answer.headers.view(), [&](StringView name, StringView value) {
@@ -407,14 +407,14 @@ bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, Cook
     }
     StringView location;
     if (is_redirect_status(answer.status) && header_value(answer.headers.view(), "Location", &location) && !location.empty()) {
-      if (opt.redirect == FetchOptions::Redirect::Error) return fail("Failed to fetch: the request was redirected");
+      if (opt.redirect == FetchOptions::Redirect::Error) [[unlikely]] return fail("Failed to fetch: the request was redirected");
       if (opt.redirect == FetchOptions::Redirect::Follow) {
-        if (hop >= opt.max_redirects) return fail("Failed to fetch: too many redirects");
+        if (hop >= opt.max_redirects) [[unlikely]] return fail("Failed to fetch: too many redirects");
         WebUrl next(allocator);
-        if (!WebUrl::parse(allocator, location, &current, &next)) return fail("Failed to fetch: the redirect address is not valid");
-        if (!next.scheme.equals("http") && !next.scheme.equals("https")) return fail("Failed to fetch: the redirect is to an unsupported scheme");
-        if (current.scheme.equals("https") && next.scheme.equals("http") && !is_local_host(next.host.view())) return fail("Failed to fetch: redirect from https to http");
-        if (has_page && page.scheme.equals("https") && next.scheme.equals("http") && !is_local_host(next.host.view()) && !unchecked) return fail("Mixed Content: redirected to an insecure address");
+        if (!WebUrl::parse(allocator, location, &current, &next)) [[unlikely]] return fail("Failed to fetch: the redirect address is not valid");
+        if (!next.scheme.equals("http") && !next.scheme.equals("https")) [[unlikely]] return fail("Failed to fetch: the redirect is to an unsupported scheme");
+        if (current.scheme.equals("https") && next.scheme.equals("http") && !is_local_host(next.host.view())) [[unlikely]] return fail("Failed to fetch: redirect from https to http");
+        if (has_page && page.scheme.equals("https") && next.scheme.equals("http") && !is_local_host(next.host.view()) && !unchecked) [[unlikely]] return fail("Mixed Content: redirected to an insecure address");
         if (answer.status == 303 ? !method.equals("HEAD") : ((answer.status == 301 || answer.status == 302) && method.equals("POST"))) {
           method.assign("GET");
           keep_body = false;
@@ -442,10 +442,10 @@ bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, Cook
       StringView allow_origin, allow_credentials;
       header_value(answer.headers.view(), "Access-Control-Allow-Origin", &allow_origin);
       header_value(answer.headers.view(), "Access-Control-Allow-Credentials", &allow_credentials);
-      if (!(allow_origin.equals(page_origin.view()) || (allow_origin.equals("*") && !credentials_sent)))
+      if (!(allow_origin.equals(page_origin.view()) || (allow_origin.equals("*") && !credentials_sent))) [[unlikely]]
         return fail(allow_origin.empty() ? "Access to fetch has been blocked by CORS policy: no 'Access-Control-Allow-Origin' header is present on the requested resource"
                                          : "Access to fetch has been blocked by CORS policy: the 'Access-Control-Allow-Origin' header does not match the origin of the page");
-      if (credentials_sent && !allow_credentials.equals("true")) return fail("Access to fetch has been blocked by CORS policy: credentials mode is 'include' but 'Access-Control-Allow-Credentials' is not 'true'");
+      if (credentials_sent && !allow_credentials.equals("true")) [[unlikely]] return fail("Access to fetch has been blocked by CORS policy: credentials mode is 'include' but 'Access-Control-Allow-Credentials' is not 'true'");
       // only some headers are shown to the page
       StringView exposed;
       header_value(answer.headers.view(), "Access-Control-Expose-Headers", &exposed);
@@ -480,7 +480,7 @@ bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, Cook
     response->reason.assign(answer.reason.view());
     response->headers = static_cast<String&&>(visible);
     response->body.clear();
-    if (!response->body.append(answer.body.view())) return fail("out of memory");
+    if (!response->body.append(answer.body.view())) [[unlikely]] return fail("out of memory");
     current.serialize(&response->url, false);
     StringView clear;
     if (header_value(answer.headers.view(), "Clear-Site-Data", &clear) && (current.scheme.equals("https") || current.host.equals("localhost") || current.host.equals("127.0.0.1"))) {

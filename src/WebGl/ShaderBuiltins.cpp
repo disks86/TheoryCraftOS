@@ -197,7 +197,7 @@ bool map2(Interp& in, const Ref& a, const Ref& b, Ref* out, F f) {
   Ref fa, fb;
   Type t;
   if (!as_float(in, a, &fa) || !as_float(in, b, &fb)) return false;
-  if (!shape_of(fa, fb, &t)) return in.fail("argument sizes do not match");
+  if (!shape_of(fa, fb, &t)) [[unlikely]] return in.fail("argument sizes do not match");
   t.base = Base::Float;
   uint32_t* w;
   if (!in.new_value(t, out, &w)) return false;
@@ -211,7 +211,7 @@ bool map3(Interp& in, const Ref& a, const Ref& b, const Ref& c, Ref* out, F f) {
   Ref fa, fb, fc;
   Type t, t2;
   if (!as_float(in, a, &fa) || !as_float(in, b, &fb) || !as_float(in, c, &fc)) return false;
-  if (!shape_of(fa, fb, &t) || !shape_of(Ref{nullptr, t}, fc, &t2)) return in.fail("argument sizes do not match");
+  if (!shape_of(fa, fb, &t) || !shape_of(Ref{nullptr, t}, fc, &t2)) [[unlikely]] return in.fail("argument sizes do not match");
   t2.base = Base::Float;
   uint32_t* w;
   if (!in.new_value(t2, out, &w)) return false;
@@ -408,7 +408,7 @@ bool Interp::builtin(BuiltinFn fn, const Ref* a, uint32_t n, Ref* out, const Nod
       if (!need(3)) return false;
       if (a[2].t.base == Base::Bool) {   // select between x and y
         Type t;
-        if (!shape_of(a[0], a[1], &t)) return fail("mix sizes do not match");
+        if (!shape_of(a[0], a[1], &t)) [[unlikely]] return fail("mix sizes do not match");
         if (!new_value(t, out, &w)) return false;
         const uint32_t cn = count_of(a[2].t);
         for (uint32_t i = 0; i < count_of(t); ++i) w[i] = a[2].p[cn == 1 ? 0 : i] ? a[1].p[count_of(a[1].t) == 1 ? 0 : i] : a[0].p[count_of(a[0].t) == 1 ? 0 : i];
@@ -440,7 +440,7 @@ bool Interp::builtin(BuiltinFn fn, const Ref* a, uint32_t n, Ref* out, const Nod
         return map2(*this, a[0], a[1], out, [](float x, float y) { return x - y * ffloor(x / y); });
       }
       Type t;
-      if (!shape_of(a[0], a[1], &t)) return fail("argument sizes do not match");
+      if (!shape_of(a[0], a[1], &t)) [[unlikely]] return fail("argument sizes do not match");
       if (a[1].t.base == Base::Uint) t.base = Base::Uint;
       if (!new_value(t, out, &w)) return false;
       const bool sgn = t.base == Base::Int;
@@ -492,7 +492,7 @@ bool Interp::builtin(BuiltinFn fn, const Ref* a, uint32_t n, Ref* out, const Nod
     case BuiltinFn::Cross: {
       if (!need(2)) return false;
       Ref x, y;
-      if (!as_float(*this, a[0], &x) || !as_float(*this, a[1], &y) || count_of(x.t) < 3 || count_of(y.t) < 3) return fail("cross needs vec3");
+      if (!as_float(*this, a[0], &x) || !as_float(*this, a[1], &y) || count_of(x.t) < 3 || count_of(y.t) < 3) [[unlikely]] return fail("cross needs vec3");
       if (!new_value(make_type(Base::Float, 3), out, &w)) return false;
       const FloatCopy cx(x.p, 3), cy(y.p, 3);
       const float *p = cx.v, *q = cy.v;
@@ -566,13 +566,13 @@ bool Interp::builtin(BuiltinFn fn, const Ref* a, uint32_t n, Ref* out, const Nod
     case BuiltinFn::Determinant: {
       if (!need(1)) return false;
       Ref f;
-      if (!as_float(*this, a[0], &f) || f.t.cols != f.t.rows || f.t.cols < 2) return fail("determinant needs a square matrix");
+      if (!as_float(*this, a[0], &f) || f.t.cols != f.t.rows || f.t.cols < 2) [[unlikely]] return fail("determinant needs a square matrix");
       return scalar_result(*this, Base::Float, f2u(determinant_n(FloatCopy(f.p, count_of(f.t)).v, f.t.cols)), out);
     }
     case BuiltinFn::Inverse: {
       if (!need(1)) return false;
       Ref f;
-      if (!as_float(*this, a[0], &f) || f.t.cols != f.t.rows || f.t.cols < 2) return fail("inverse needs a square matrix");
+      if (!as_float(*this, a[0], &f) || f.t.cols != f.t.rows || f.t.cols < 2) [[unlikely]] return fail("inverse needs a square matrix");
       if (!new_value(f.t, out, &w)) return false;
       float tmp[16];
       invert_n(FloatCopy(f.p, count_of(f.t)).v, f.t.cols, tmp);
@@ -586,7 +586,7 @@ bool Interp::builtin(BuiltinFn fn, const Ref* a, uint32_t n, Ref* out, const Nod
       Op op = fn == BuiltinFn::LessThan ? Op::Lt : fn == BuiltinFn::LessThanEqual ? Op::Le : fn == BuiltinFn::GreaterThan ? Op::Gt : fn == BuiltinFn::GreaterThanEqual ? Op::Ge : fn == BuiltinFn::Equal ? Op::Eq : Op::Ne;
       // componentwise: the binary operator does that for WGSL; GLSL's Eq/Ne on vectors fold, so do it by hand
       Type t;
-      if (!shape_of(a[0], a[1], &t)) return fail("argument sizes do not match");
+      if (!shape_of(a[0], a[1], &t)) [[unlikely]] return fail("argument sizes do not match");
       t.base = Base::Bool;
       if (!new_value(t, out, &w)) return false;
       for (uint32_t i = 0; i < count_of(t); ++i) {
@@ -617,7 +617,7 @@ bool Interp::builtin(BuiltinFn fn, const Ref* a, uint32_t n, Ref* out, const Nod
     case BuiltinFn::Select: {   // select(f, t, cond)
       if (!need(3)) return false;
       Type t;
-      if (!shape_of(a[0], a[1], &t)) return fail("select sizes do not match");
+      if (!shape_of(a[0], a[1], &t)) [[unlikely]] return fail("select sizes do not match");
       if (!new_value(t, out, &w)) return false;
       const uint32_t cn = count_of(a[2].t);
       for (uint32_t i = 0; i < count_of(t); ++i) w[i] = a[2].p[cn == 1 ? 0 : i] ? a[1].p[count_of(a[1].t) == 1 ? 0 : i] : a[0].p[count_of(a[0].t) == 1 ? 0 : i];
@@ -766,7 +766,7 @@ bool Interp::builtin(BuiltinFn fn, const Ref* a, uint32_t n, Ref* out, const Nod
     case BuiltinFn::Barrier: case BuiltinFn::TextureBarrier: return true;
     // --- geometry shaders
     case BuiltinFn::EmitVertex: case BuiltinFn::EndPrimitive: case BuiltinFn::EmitStreamVertex: case BuiltinFn::EndStreamPrimitive: {
-      if (!m.stream_host_) return fail("EmitVertex() outside a geometry shader");
+      if (!m.stream_host_) [[unlikely]] return fail("EmitVertex() outside a geometry shader");
       const bool stream_form = fn == BuiltinFn::EmitStreamVertex || fn == BuiltinFn::EndStreamPrimitive;
       if (stream_form && !need(1)) return false;
       const uint32_t stream = stream_form ? a[0].p[0] : 0;
@@ -779,13 +779,13 @@ bool Interp::builtin(BuiltinFn fn, const Ref* a, uint32_t n, Ref* out, const Nod
       return scalar_result(*this, a[0].t.base, wr[0] ? wr[0][0] : 0, out);
     }
     case BuiltinFn::AtomicStore: {
-      if (!need(2) || !wr[0]) return fail("bad atomic");
+      if (!need(2) || !wr[0]) [[unlikely]] return fail("bad atomic");
       wr[0][0] = convert_scalar(a[1].p[0], a[1].t.base, a[0].t.base);
       return true;
     }
     case BuiltinFn::AtomicAdd: case BuiltinFn::AtomicSub: case BuiltinFn::AtomicMax: case BuiltinFn::AtomicMin: case BuiltinFn::AtomicAnd: case BuiltinFn::AtomicOr:
     case BuiltinFn::AtomicXor: case BuiltinFn::AtomicExchange: {
-      if (!need(2) || !wr[0]) return fail("bad atomic");
+      if (!need(2) || !wr[0]) [[unlikely]] return fail("bad atomic");
       const Base k = a[0].t.base;
       const uint32_t old = wr[0][0], v = convert_scalar(a[1].p[0], a[1].t.base, k);
       uint32_t nv = old;
@@ -803,7 +803,7 @@ bool Interp::builtin(BuiltinFn fn, const Ref* a, uint32_t n, Ref* out, const Nod
       return scalar_result(*this, k, old, out);
     }
     case BuiltinFn::AtomicCompareExchange: {   // returns the old value (the WGSL struct is not modelled)
-      if (!need(3) || !wr[0]) return fail("bad atomic");
+      if (!need(3) || !wr[0]) [[unlikely]] return fail("bad atomic");
       const uint32_t old = wr[0][0];
       if (old == a[1].p[0]) wr[0][0] = a[2].p[0];
       return scalar_result(*this, a[0].t.base, old, out);

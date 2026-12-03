@@ -150,13 +150,13 @@ WifiChipResult RtwChip::power_on() {
 }
 
 WifiChipResult RtwChip::read_efuse() {
-  if (info_->efuse_physical > sizeof physical_efuse_ || info_->efuse_logical > sizeof logical_efuse_) return fail(WifiChipResult::UnknownRevision, "eFuse larger than expected");
+  if (info_->efuse_physical > sizeof physical_efuse_ || info_->efuse_logical > sizeof logical_efuse_) [[unlikely]] return fail(WifiChipResult::UnknownRevision, "eFuse larger than expected");
   const ByteView physical = ByteView(physical_efuse_).first(info_->efuse_physical);
   const ByteView logical = ByteView(logical_efuse_).first(info_->efuse_logical);
   if (!rtw88_read_physical_efuse(*registers_, physical)) return fail(WifiChipResult::Timeout, "eFuse read failed");
-  if (!rtw88_efuse_logical_map(physical, info_->efuse_protect, logical)) return fail(WifiChipResult::NoResponse, "the eFuse map is damaged");
+  if (!rtw88_efuse_logical_map(physical, info_->efuse_protect, logical)) [[unlikely]] return fail(WifiChipResult::NoResponse, "the eFuse map is damaged");
   const uint16_t offset = model_.bus == WifiBus::Usb ? info_->mac_usb : model_.bus == WifiBus::Sdio ? info_->mac_sdio : info_->mac_pci;
-  if (offset == 0 || !rtw_efuse_mac_address(logical, offset, &mac_)) {
+  if (offset == 0 || !rtw_efuse_mac_address(logical, offset, &mac_)) [[unlikely]] {
     mac_ = MacAddress{};
     return fail(WifiChipResult::NoResponse, "the eFuse holds no MAC address");
   }
@@ -195,7 +195,7 @@ WifiChipResult RtwChip::download_legacy() {
   // The body, a 4 KiB page at a time, 32-bit little-endian words into the window.
   const ConstByteView body = parsed_.body;
   for (uint64_t start = 0, page = 0; start < body.size(); start += kFwPageLegacy, ++page) {
-    if (page > (kRomPageMask >> kRomPageShift)) return fail(WifiChipResult::FirmwareInvalid, "the firmware is larger than the download window");
+    if (page > (kRomPageMask >> kRomPageShift)) [[unlikely]] return fail(WifiChipResult::FirmwareInvalid, "the firmware is larger than the download window");
     const ConstByteView chunk = body.subview(start).at_most(kFwPageLegacy);
     uint32_t control = r.read32(kMcuFwCtrl) & ~kRomPageMask;
     control |= (static_cast<uint32_t>(page) << kRomPageShift) & kRomPageMask;
@@ -218,7 +218,7 @@ WifiChipResult RtwChip::download_legacy() {
     if (!reported) delay_us(1);
   }
   r.write8(kMcuFwCtrl, static_cast<uint8_t>(r.read8(kMcuFwCtrl) & ~kMcuFwDlEn));
-  if (!reported) return fail(WifiChipResult::FirmwareRejected, "the chip did not confirm the firmware download");
+  if (!reported) [[unlikely]] return fail(WifiChipResult::FirmwareRejected, "the chip did not confirm the firmware download");
 
   // Validate: say the download is done, restart the CPU and wait for it to report.
   uint32_t control = r.read32(kMcuFwCtrl);
@@ -236,33 +236,33 @@ WifiChipResult RtwChip::download_legacy() {
 
 WifiChipResult RtwChip::start(IWifiFirmwareSource& firmware) {
   reset_learnt();
-  if (!info_) return fail(WifiChipResult::UnknownRevision, "not an rtw88 chip");
-  if (!registers_) return fail(WifiChipResult::NoRegisters, "no register window");
+  if (!info_) [[unlikely]] return fail(WifiChipResult::UnknownRevision, "not an rtw88 chip");
+  if (!registers_) [[unlikely]] return fail(WifiChipResult::NoRegisters, "no register window");
 
   // rtw_chip_parameter_setup / rtw_chip_info_setup: the version register.
   const uint32_t version = registers_->read32(kSysCfg1);
-  if (version == 0xFFFFFFFFu) return fail(WifiChipResult::NoResponse, "the chip does not answer");
+  if (version == 0xFFFFFFFFu) [[unlikely]] return fail(WifiChipResult::NoResponse, "the chip does not answer");
   identity_.chip_id = info_->number;
   identity_.revision = (version >> 12) & 0xF;
   two_streams_ = (version & (1u << 27)) != 0;
   state_ = WifiChipState::Identified;
   message_ = "identified";
 
-  if (!info_->power_on) return fail(WifiChipResult::Unsupported, "no power-on sequence for this chip yet");
+  if (!info_->power_on) [[unlikely]] return fail(WifiChipResult::Unsupported, "no power-on sequence for this chip yet");
   WifiChipResult result = power_on();
-  if (result != WifiChipResult::Ok) return result;
+  if (result != WifiChipResult::Ok) [[unlikely]] return result;
   result = read_efuse();
-  if (result != WifiChipResult::Ok) return result;
+  if (result != WifiChipResult::Ok) [[unlikely]] return result;
 
   if (!firmware_name_[0]) return fail(WifiChipResult::FirmwareMissing, "no firmware file named for this chip");
   if (!firmware.read(firmware_name_, firmware_)) return fail(WifiChipResult::FirmwareMissing, "firmware file not found");
-  if (rtw88_parse_firmware(firmware_.view(), info_->wcpu_8051, info_->firmware_signature, &parsed_) != RtwFirmwareStatus::Ok)
+  if (rtw88_parse_firmware(firmware_.view(), info_->wcpu_8051, info_->firmware_signature, &parsed_) != RtwFirmwareStatus::Ok) [[unlikely]]
     return fail(WifiChipResult::FirmwareInvalid, "the firmware file is not valid for this chip");
   set_version(parsed_.version, parsed_.sub_version, parsed_.sub_index, -1);
 
-  if (!info_->wcpu_8051) return fail(WifiChipResult::Unsupported, "firmware checked; its reserved-page/DDMA download is not written yet");
+  if (!info_->wcpu_8051) [[unlikely]] return fail(WifiChipResult::Unsupported, "firmware checked; its reserved-page/DDMA download is not written yet");
   result = download_legacy();
-  if (result != WifiChipResult::Ok) return result;
+  if (result != WifiChipResult::Ok) [[unlikely]] return result;
   state_ = WifiChipState::FirmwareLoaded;
   return fail(WifiChipResult::Unsupported, "firmware running; H2C commands are not written yet");
 }
@@ -280,11 +280,11 @@ void RtwChip::stop() {
 
 WifiChipResult Rtw89Chip::start(IWifiFirmwareSource& firmware) {
   reset_learnt();
-  if (!info_) return fail(WifiChipResult::UnknownRevision, "not an rtw89 chip");
-  if (!registers_) return fail(WifiChipResult::NoRegisters, "no register window");
+  if (!info_) [[unlikely]] return fail(WifiChipResult::UnknownRevision, "not an rtw89 chip");
+  if (!registers_) [[unlikely]] return fail(WifiChipResult::NoRegisters, "no register window");
   // rtw89_read_chip_ver: R_AX_SYS_CFG1, the cut in bits 15:12.
   const uint32_t version = registers_->read32(kSysCfg1);
-  if (version == 0xFFFFFFFFu) return fail(WifiChipResult::NoResponse, "the chip does not answer");
+  if (version == 0xFFFFFFFFu) [[unlikely]] return fail(WifiChipResult::NoResponse, "the chip does not answer");
   identity_.chip_id = info_->number;
   identity_.revision = (version >> 12) & 0xF;
   state_ = WifiChipState::Identified;
@@ -330,9 +330,9 @@ WifiChipResult Rtw89Chip::start(IWifiFirmwareSource& firmware) {
       why = "the firmware files have no firmware for this chip cut";
     }
   }
-  if (!entry) return fail(missing, why);
-  if (rtw89_parse_firmware_image(entry->data, &image_) != RtwFirmwareStatus::Ok) return fail(WifiChipResult::FirmwareInvalid, "the firmware image is not valid");
-  if (image_.chip_id != info_->number) return fail(WifiChipResult::FirmwareInvalid, "the firmware is for another chip");
+  if (!entry) [[unlikely]] return fail(missing, why);
+  if (rtw89_parse_firmware_image(entry->data, &image_) != RtwFirmwareStatus::Ok) [[unlikely]] return fail(WifiChipResult::FirmwareInvalid, "the firmware image is not valid");
+  if (image_.chip_id != info_->number) [[unlikely]] return fail(WifiChipResult::FirmwareInvalid, "the firmware is for another chip");
   set_version(image_.major, image_.minor, image_.sub_version, image_.sub_index);
   return fail(WifiChipResult::Unsupported, "firmware checked; rtw89 power-on and firmware download are not written yet");
 }

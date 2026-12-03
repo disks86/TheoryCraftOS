@@ -379,7 +379,7 @@ bool box_pass_columns(ArrayView<const uint8_t> src, ArrayView<uint8_t> dst, int3
 bool blur_plane(AlphaMask& plane, AlphaMask& scratch, const int32_t sizes[3]) {
   allocators::IAllocator& a = plane.allocator();
   ArrayView<int32_t> sums = allocate_view<int32_t>(a, static_cast<uint32_t>(plane.width()));
-  if (sums.empty()) return false;
+  if (sums.empty()) [[unlikely]] return false;
   bool ok = true;
   for (int i = 0; i < 3 && ok; ++i) {
     const int32_t r = (sizes[i] - 1) / 2;

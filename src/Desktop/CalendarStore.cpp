@@ -228,7 +228,7 @@ bool CalendarStore::update(uint32_t id, int64_t start, uint32_t minutes, uint32_
   Event* e = find(id);
   if (!e || !valid(start, minutes, remind_before, title, recurrence)) return false;
   String copy(allocator_);
-  if (!copy.assign(title)) return false;
+  if (!copy.assign(title)) [[unlikely]] return false;
   // The exceptions are for days the rule gave: they stay while the rule gives the same days.
   const bool same_days = day_of(start) == e->first_day() && recurrence.kind == e->recurrence.kind && recurrence.on == e->recurrence.on && recurrence.every == e->recurrence.every;
   if (connection_.begin() != DbStatus::Ok) return false;
@@ -320,7 +320,7 @@ bool CalendarStore::change_occurrence(uint32_t id, int64_t original_day, int64_t
     existing->minutes = minutes;
     existing->last_notified = -1;
     existing->title.assign(title);
-  } else if (!exceptions_.push_back(static_cast<Exception&&>(x))) {
+  } else if (!exceptions_.push_back(static_cast<Exception&&>(x))) [[unlikely]] {
     const DbParam which[] = {DbParam::from_int(id), DbParam::from_int(original_day)};
     run("DELETE FROM calendar_exceptions WHERE event_id = ? AND original_day = ?", ArrayView<const DbParam>(which, 2));
     return false;
@@ -344,7 +344,7 @@ bool CalendarStore::cancel_occurrence(uint32_t id, int64_t original_day) {
   if (!x.title.assign(e->title.view()) || !save_exception(x)) return false;
   if (existing) {
     existing->cancelled = true;
-  } else if (!exceptions_.push_back(static_cast<Exception&&>(x))) {
+  } else if (!exceptions_.push_back(static_cast<Exception&&>(x))) [[unlikely]] {
     const DbParam which[] = {DbParam::from_int(id), DbParam::from_int(original_day)};
     run("DELETE FROM calendar_exceptions WHERE event_id = ? AND original_day = ?", ArrayView<const DbParam>(which, 2));
     return false;

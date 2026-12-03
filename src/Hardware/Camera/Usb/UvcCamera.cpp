@@ -341,7 +341,7 @@ bool UvcCamera::start_mode(uint32_t index) {
     }
   }
 
-  if (!host_.start_iso_endpoint(port_, alt->endpoint, alt->max_packet, alt->interval)) {
+  if (!host_.start_iso_endpoint(port_, alt->endpoint, alt->max_packet, alt->interval)) [[unlikely]] {
     release_buffers();
     return false;
   }

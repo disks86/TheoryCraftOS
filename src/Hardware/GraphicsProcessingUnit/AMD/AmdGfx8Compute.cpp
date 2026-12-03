@@ -97,16 +97,16 @@ AmdGfx8Compute::Result AmdGfx8Compute::attach(const Memory& memory) {
   ready_ = false;
   const Config& c = config_;
   if (c.queues == 0 || c.queues > kMaxQueues || c.kiq_me < 1 || c.kiq_me > 2 || c.kiq_pipe > 3 || c.kiq_queue > 7 || c.compute_me < 1 || c.compute_me > 2 || c.compute_pipe > 3 ||
-      (c.kiq_me == c.compute_me && c.kiq_pipe == c.compute_pipe))
+      (c.kiq_me == c.compute_me && c.kiq_pipe == c.compute_pipe)) [[unlikely]]
     return Result::BadArgument;
   const uint64_t needed = block_bytes(c.queues);
   if (!memory.block.valid() || memory.block.length() < needed || (memory.gpu_address & (kGpuPageSize - 1)) != 0 || (memory.block.address() & (kGpuPageSize - 1)) != 0 ||
-      memory.gpu_address > UINT64_MAX - needed)
+      memory.gpu_address > UINT64_MAX - needed) [[unlikely]]
     return Result::BadArgument;
   // Doorbell indices are dword indices into the BAR; the register fields hold 20 bits of them.
   const uint32_t last_doorbell = c.first_compute_doorbell + c.queues - 1;
   if (c.kiq_doorbell > 0xFFFFF || c.first_compute_doorbell > 0xFFFFF - kMaxQueues || !memory.doorbells.valid() ||
-      memory.doorbells.length() < (uint64_t{(c.kiq_doorbell > last_doorbell ? c.kiq_doorbell : last_doorbell)} + 1) * 4)
+      memory.doorbells.length() < (uint64_t{(c.kiq_doorbell > last_doorbell ? c.kiq_doorbell : last_doorbell)} + 1) * 4) [[unlikely]]
     return Result::BadArgument;
   memory_ = memory;
   for (uint32_t slot = 0; slot <= c.queues; ++slot) {
@@ -407,10 +407,10 @@ bool AmdGfx8Compute::test_ring(Queue& q, uint32_t timeout_us) {
 
 AmdGfx8Compute::Result AmdGfx8Compute::test_rings(uint32_t timeout_us) {
   failed_queue_ = -1;
-  if (!attached_) return Result::BadArgument;
+  if (!attached_) [[unlikely]] return Result::BadArgument;
   for (uint32_t slot = 0; slot <= config_.queues; ++slot) {
     if (!test_ring(queues_[slot], timeout_us) && failed_queue_ < 0) failed_queue_ = static_cast<int>(slot);
-    if (slot == 0 && failed_queue_ == 0) return Result::RingTestFailed;   // the compute queues are mapped by the KIQ: nothing to try without it
+    if (slot == 0 && failed_queue_ == 0) [[unlikely]] return Result::RingTestFailed;   // the compute queues are mapped by the KIQ: nothing to try without it
   }
   ready_ = failed_queue_ < 0;
   return failed_queue_ < 0 ? Result::Ok : Result::RingTestFailed;

@@ -47,7 +47,7 @@ DbStatus DatabaseManager::connect(StringView url, UniquePointer<IConnection>* co
   ConnectionOptions options(allocator_);
   DbError local(allocator_);
   DbError* e = error ? error : &local;
-  if (!parse_database_url(url, &options, e)) return DbStatus::InvalidArgument;
+  if (!parse_database_url(url, &options, e)) [[unlikely]] return DbStatus::InvalidArgument;
   return connect(options, connection, e);
 }
 
@@ -63,7 +63,7 @@ DbStatus DatabaseManager::connect(const ConnectionOptions& options, UniquePointe
   }
   connection->reset();
   if (!transport_) {
-    if (driver->needs_transport()) {
+    if (driver->needs_transport()) [[unlikely]] {
       e->set(DbStatus::ConnectFailed, "no network is available to connect through");
       return DbStatus::ConnectFailed;
     }

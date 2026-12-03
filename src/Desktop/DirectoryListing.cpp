@@ -78,7 +78,7 @@ bool describe_entry_type(const DirectoryEntry& entry, String* out) {
   for (const auto& type : kTypes)
     if (name_has_extension(name, type.extensions)) return out->assign(type.name);
   for (uint64_t i = dot + 1; i < name.size() && i < dot + 6; ++i)
-    if (!out->push_back(upper(name[i]))) return false;
+    if (!out->push_back(upper(name[i]))) [[unlikely]] return false;
   return out->append(" File");
 }
 

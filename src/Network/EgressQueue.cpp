@@ -135,7 +135,7 @@ bool EgressQueue::enqueue(uint32_t flow_number, Kind kind, ConstByteView frame, 
     return false;
   }
   buffer->clear();
-  if (!buffer->append(frame)) {
+  if (!buffer->append(frame)) [[unlikely]] {
     free_slot(slot);
     return false;
   }
@@ -269,7 +269,7 @@ bool EgressQueue::codel_says_drop(Flow& flow, uint64_t sojourn_ms, uint64_t now_
 // Marks an ECN-capable IPv4 or IPv6 packet "congestion experienced" in place (IPv4's header checksum redone). False for one that is not
 // ECN-capable (or not IP).
 bool EgressQueue::mark_congestion(ByteView frame) {
-  if (frame.size() < 14 + 20) return false;
+  if (frame.size() < 14 + 20) [[unlikely]] return false;
   const uint16_t ether_type = static_cast<uint16_t>(frame[12] << 8 | frame[13]);
   if (ether_type == kEtherTypeIpv4) {
     if ((frame[14] >> 4) != 4 || (frame[15] & 3) == kEcnNotEct) return false;

@@ -91,7 +91,7 @@ bool rtcp_walk(ConstByteView data, F&& visit) {
   while (at < data.size()) {
     if (data.size() - at < 4 || (data[at] >> 6) != 2) return false;
     const uint64_t length = (uint64_t{load_be16(data, at + 2)} + 1) * 4;
-    if (length > data.size() - at) return false;
+    if (length > data.size() - at) [[unlikely]] return false;
     RtcpPacket p;
     p.type = data[at + 1];
     p.count_or_format = data[at] & 31;

@@ -173,7 +173,7 @@ UasStorageDevice::Result UasStorageDevice::finish(uint32_t t) {
     if (progress) continue;
     const uint64_t now = storage_now_us();
     if (!g.pending[kStatus] && g.pending[kData] && now - status_at > kDataAfterStatusUs) {
-      if (!host_.cancel_bulk(port_, g.tokens[kData])) {
+      if (!host_.cancel_bulk(port_, g.tokens[kData])) [[unlikely]] {
         __atomic_store_n(&broken_, true, __ATOMIC_RELEASE);
         return Result::Error;
       }
@@ -181,13 +181,13 @@ UasStorageDevice::Result UasStorageDevice::finish(uint32_t t) {
       ok[kData] = false;
       continue;
     }
-    if (now - start > kTimeoutUs || !present()) {
+    if (now - start > kTimeoutUs || !present()) [[unlikely]] {
       __atomic_store_n(&broken_, true, __ATOMIC_RELEASE);   // (its transfers may still be queued: the tags cannot be trusted)
       return Result::Error;
     }
     pause();
   }
-  if (!ok[kStatus] || !ok[kCommand]) {
+  if (!ok[kStatus] || !ok[kCommand]) [[unlikely]] {
     __atomic_store_n(&broken_, true, __ATOMIC_RELEASE);
     return Result::Error;
   }
@@ -198,9 +198,9 @@ UasStorageDevice::Result UasStorageDevice::finish(uint32_t t) {
 UasStorageDevice::Result UasStorageDevice::interpret(uint32_t t) {
   Tag& g = tags_[t];
   uas::StatusIu iu;
-  if (!uas::parse_status_iu(g.status, &iu) || iu.tag != t + 1 || iu.id != uas::kIuSense) return Result::Error;
+  if (!uas::parse_status_iu(g.status, &iu) || iu.tag != t + 1 || iu.id != uas::kIuSense) [[unlikely]] return Result::Error;
   if (iu.status == scsi::kStatusGood) return Result::Good;
-  if (iu.status != scsi::kStatusCheckCondition) return Result::Error;
+  if (iu.status != scsi::kStatusCheckCondition) [[unlikely]] return Result::Error;
   g.sense_key = iu.sense.size() > 2 ? iu.sense[2] & 0x0F : 0;   // (fixed format sense data)
   return Result::CheckCondition;
 }
@@ -208,25 +208,25 @@ UasStorageDevice::Result UasStorageDevice::interpret(uint32_t t) {
 // Without streams: Command IU, then the status pipe says what comes next (Read Ready / Write Ready for the data, or the Sense IU).
 UasStorageDevice::Result UasStorageDevice::exchange_serial(uint32_t t, ConstByteView cdb, uint64_t bytes, bool data_in) {
   Tag& g = tags_[t];
-  if (!uas::build_command_iu(g.command, static_cast<uint16_t>(t + 1), cdb) || bytes > kSlotBytes) return Result::Error;
+  if (!uas::build_command_iu(g.command, static_cast<uint16_t>(t + 1), cdb) || bytes > kSlotBytes) [[unlikely]] return Result::Error;
   uint32_t moved = 0;
-  if (!host_.bulk_transfer(port_, interface_.endpoint[uas::kPipeCommand - 1], g.command.first(uas::kCommandIuBytes), &moved)) {
+  if (!host_.bulk_transfer(port_, interface_.endpoint[uas::kPipeCommand - 1], g.command.first(uas::kCommandIuBytes), &moved)) [[unlikely]] {
     __atomic_store_n(&broken_, true, __ATOMIC_RELEASE);
     return Result::Error;
   }
   for (int step = 0; step < 3; ++step) {
     g.status.fill(0);
-    if (!host_.bulk_transfer(port_, interface_.endpoint[uas::kPipeStatus - 1], g.status, &moved)) {
+    if (!host_.bulk_transfer(port_, interface_.endpoint[uas::kPipeStatus - 1], g.status, &moved)) [[unlikely]] {
       __atomic_store_n(&broken_, true, __ATOMIC_RELEASE);
       return Result::Error;
     }
     uas::StatusIu iu;
-    if (!uas::parse_status_iu(g.status.first(moved), &iu) || iu.tag != t + 1) return Result::Error;
+    if (!uas::parse_status_iu(g.status.first(moved), &iu) || iu.tag != t + 1) [[unlikely]] return Result::Error;
     if (iu.id == uas::kIuSense) return interpret(t);
     const bool ready_in = iu.id == uas::kIuReadReady, ready_out = iu.id == uas::kIuWriteReady;
-    if ((!ready_in && !ready_out) || ready_in != data_in || bytes == 0) return Result::Error;
+    if ((!ready_in && !ready_out) || ready_in != data_in || bytes == 0) [[unlikely]] return Result::Error;
     const uint8_t pipe = data_in ? uas::kPipeDataIn : uas::kPipeDataOut;
-    if (!host_.bulk_transfer(port_, interface_.endpoint[pipe - 1], g.data.first(bytes), &moved)) {
+    if (!host_.bulk_transfer(port_, interface_.endpoint[pipe - 1], g.data.first(bytes), &moved)) [[unlikely]] {
       __atomic_store_n(&broken_, true, __ATOMIC_RELEASE);
       return Result::Error;
     }
@@ -246,7 +246,7 @@ UasStorageDevice::Result UasStorageDevice::collect(uint32_t t) { return streams_
 
 UasStorageDevice::Result UasStorageDevice::command(uint32_t t, ConstByteView cdb, ByteView data, bool data_in) {
   Tag& g = tags_[t];
-  if (data.size() > kSlotBytes) return Result::Error;
+  if (data.size() > kSlotBytes) [[unlikely]] return Result::Error;
   if (!data_in && !data.empty()) g.data.first(data.size()).copy_from(data);
   const Result r = start(t, cdb, data.size(), data_in) ? collect(t) : Result::Error;
   if (r == Result::Good && data_in && !data.empty()) data.copy_from(g.data.first(data.size()));

@@ -66,7 +66,7 @@ ChipsetFunction chipset_function_of(const PciDeviceInfo& d) {
 }
 
 bool ChipsetInventory::add(const PciDeviceInfo& device) {
-  if (count_ >= kCapacity) return false;
+  if (count_ >= kCapacity) [[unlikely]] return false;
   functions_[count_] = {chipset_function_of(device), device.address, device.vendor_id, device.device_id};
   ++count_;
   return true;

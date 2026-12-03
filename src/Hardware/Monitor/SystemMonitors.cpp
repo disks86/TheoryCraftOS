@@ -150,7 +150,7 @@ bool SystemMonitors::add_to_layout(uint32_t id) {
   for (uint32_t i = 0; i < layout_.count(); ++i)
     if (layout_.at(i).enabled) pixels += uint64_t{layout_.at(i).physical_width} * layout_.at(i).physical_height;
   const MonitorMode mode = m->current_mode();
-  if (pixels + uint64_t{mode.width} * mode.height > kMaxDesktopPixels) return false;
+  if (pixels + uint64_t{mode.width} * mode.height > kMaxDesktopPixels) [[unlikely]] return false;
   return layout_.add(id, mode.width, mode.height);
 }
 

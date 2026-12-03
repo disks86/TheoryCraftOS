@@ -224,7 +224,7 @@ struct Span {
 bool gather(ConstByteView file, const List<Span>& spans, uint32_t first, uint32_t count, ByteBuffer* out) {
   for (uint32_t i = 0; i < count; ++i) {
     const Span& s = spans[first + i];
-    if (!out->append(file.subview(s.offset, s.length))) return false;
+    if (!out->append(file.subview(s.offset, s.length))) [[unlikely]] return false;
   }
   return true;
 }
@@ -303,14 +303,14 @@ bool decode_png(ConstByteView data, Image* out) {
       f.first_span = static_cast<uint32_t>(spans.count());
       if (!animated) {
         current_is_default = true;  // frame control without an animation header: ignore
-      } else if (!frames.push_back(f)) {
+      } else if (!frames.push_back(f)) [[unlikely]] {
         return false;
       } else {
         current_is_default = false;
       }
     } else if (tag_is(data, pos + 4, "IDAT")) {
       saw_data = true;
-      if (!spans.push_back({body, length})) return false;
+      if (!spans.push_back({body, length})) [[unlikely]] return false;
       if (current_is_default) {
         if (!default_has_data) default_image.first_span = static_cast<uint32_t>(spans.count()) - 1;
         ++default_image.span_count;
@@ -320,7 +320,7 @@ bool decode_png(ConstByteView data, Image* out) {
       }
     } else if (tag_is(data, pos + 4, "fdAT")) {
       if (length < 4 || frames.count() == 0 || current_is_default) return false;
-      if (!spans.push_back({body + 4, length - 4})) return false;
+      if (!spans.push_back({body + 4, length - 4})) [[unlikely]] return false;
       ++frames[frames.count() - 1].span_count;
     } else if (tag_is(data, pos + 4, "IEND")) {
       ended = true;
@@ -337,8 +337,8 @@ bool decode_png(ConstByteView data, Image* out) {
     if (!default_has_data) return false;
     ByteBuffer z(allocator);
     if (!gather(data, spans, default_image.first_span, default_image.span_count, &z)) return false;
-    if (!out->create(h.width, h.height, 1)) return false;
-    if (!decode_image_data(h, h.width, h.height, palette, trns, z.view(), allocator, out->frame(0).data(), h.width, &has_alpha)) {
+    if (!out->create(h.width, h.height, 1)) [[unlikely]] return false;
+    if (!decode_image_data(h, h.width, h.height, palette, trns, z.view(), allocator, out->frame(0).data(), h.width, &has_alpha)) [[unlikely]] {
       out->clear();
       return false;
     }
@@ -347,10 +347,10 @@ bool decode_png(ConstByteView data, Image* out) {
   }
 
   // An animation: draw each frame onto a canvas and keep a snapshot of the canvas after each.
-  if (!out->create(h.width, h.height, static_cast<uint32_t>(frames.count()))) return false;
+  if (!out->create(h.width, h.height, static_cast<uint32_t>(frames.count()))) [[unlikely]] return false;
   const uint64_t canvas_pixels = uint64_t{h.width} * h.height;
   ArrayView<uint32_t> saved = allocate_view<uint32_t>(allocator, canvas_pixels);
-  if (saved.empty()) {
+  if (saved.empty()) [[unlikely]] {
     out->clear();
     return false;
   }
@@ -426,7 +426,7 @@ bool filter_frame(ArrayView<uint32_t> pixels, uint32_t w, uint32_t h, bool alpha
   const uint32_t bpp = alpha ? 4 : 3;
   const uint64_t row = uint64_t{w} * bpp;
   ArrayView<uint8_t> scratch = allocate_view<uint8_t>(allocator, row * 7);
-  if (scratch.empty()) return false;
+  if (scratch.empty()) [[unlikely]] return false;
   uint8_t* previous = scratch.data();        // the row above, unfiltered
   uint8_t* current = scratch.data() + row;   // this row, unfiltered
   uint8_t* candidate = scratch.data() + 2 * row;  // five filtered candidates follow
@@ -488,12 +488,12 @@ bool encode_png(const Image& image, uint32_t level, ByteBuffer* out) {
   chunk[8] = 8;
   chunk[9] = alpha ? 6 : 2;
   chunk[10] = chunk[11] = chunk[12] = 0;
-  if (!out->append(ConstByteView(kSignature, 8)) || !put_chunk(out, "IHDR", ConstByteView(chunk, 13))) return false;
+  if (!out->append(ConstByteView(kSignature, 8)) || !put_chunk(out, "IHDR", ConstByteView(chunk, 13))) [[unlikely]] return false;
   uint32_t sequence = 0;
   if (animated) {
     put_be32(chunk, image.frame_count());
     put_be32(chunk + 4, image.loop_count());
-    if (!put_chunk(out, "acTL", ConstByteView(chunk, 8))) return false;
+    if (!put_chunk(out, "acTL", ConstByteView(chunk, 8))) [[unlikely]] return false;
   }
   for (uint32_t f = 0; f < image.frame_count(); ++f) {
     if (animated) {  // frame control: the whole canvas, no disposal, replace
@@ -509,7 +509,7 @@ bool encode_png(const Image& image, uint32_t level, ByteBuffer* out) {
       chunk[23] = static_cast<uint8_t>(1000);
       chunk[24] = 0;
       chunk[25] = 0;
-      if (!put_chunk(out, "fcTL", ConstByteView(chunk, 26))) return false;
+      if (!put_chunk(out, "fcTL", ConstByteView(chunk, 26))) [[unlikely]] return false;
     }
     ByteBuffer raw(allocator), z(allocator);
     if (!filter_frame(image.frame(f), image.width(), image.height(), alpha, level >= 2, allocator, &raw) || !deflate(raw.view(), &z, level == 0 ? 0 : level, allocator))
@@ -520,12 +520,12 @@ bool encode_png(const Image& image, uint32_t level, ByteBuffer* out) {
     do {
       const uint64_t n = z.size() - at < piece ? z.size() - at : piece;
       if (f == 0) {
-        if (!put_chunk(out, "IDAT", z.view().subview(at, n))) return false;
+        if (!put_chunk(out, "IDAT", z.view().subview(at, n))) [[unlikely]] return false;
       } else {
         ByteBuffer body(allocator);
         uint8_t seq[4];
         put_be32(seq, sequence++);
-        if (!body.append(ConstByteView(seq, 4)) || !body.append(z.view().subview(at, n)) || !put_chunk(out, "fdAT", body.view())) return false;
+        if (!body.append(ConstByteView(seq, 4)) || !body.append(z.view().subview(at, n)) || !put_chunk(out, "fdAT", body.view())) [[unlikely]] return false;
       }
       at += n;
     } while (at < z.size());

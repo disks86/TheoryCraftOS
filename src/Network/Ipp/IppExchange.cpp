@@ -72,7 +72,7 @@ bool IppExchange::start(Ipv4Address address, uint16_t port, const char* path, Co
   append_text(head_, "\r\nUser-Agent: TheoryCraftOS\r\nContent-Type: application/ipp\r\nAccept: application/ipp\r\nConnection: close\r\nContent-Length: ");
   append_number(head_, content);
   append_text(head_, "\r\n\r\n");
-  if (!head_.append(ipp_head)) {
+  if (!head_.append(ipp_head)) [[unlikely]] {
     state_ = IppExchangeState::Failed;
     return false;
   }
@@ -110,12 +110,12 @@ void IppExchange::poll() {
   if (!socket_ || !busy()) return;
   const uint64_t now = stack_.now_ms();
   if (state_ == IppExchangeState::Connecting) {
-    if (socket_->failed() || now > deadline_ms_) return fail();
+    if (socket_->failed() || now > deadline_ms_) [[unlikely]] return fail();
     if (!socket_->is_connected()) return;
     last_progress_ms_ = now;
     state_ = IppExchangeState::Sending;
   }
-  if (socket_->failed()) return fail();
+  if (socket_->failed()) [[unlikely]] return fail();
   if (state_ == IppExchangeState::Sending) {
     while (sent_ < total_) {
       const ConstByteView part = sent_ < head_.size() ? head_.view().subview(sent_) : document_.subview(sent_ - head_.size());
@@ -130,7 +130,7 @@ void IppExchange::poll() {
   uint8_t buffer[1024];
   for (uint32_t n; (n = socket_->receive(ByteView(buffer, sizeof buffer))) > 0;) {
     last_progress_ms_ = now;
-    if (raw_.size() + n > kMaxResponse) return fail();
+    if (raw_.size() + n > kMaxResponse) [[unlikely]] return fail();
     raw_.append(ConstByteView(buffer, n));
   }
   if (raw_.size() > 0 && parse_response()) {
@@ -139,7 +139,7 @@ void IppExchange::poll() {
     state_ = IppExchangeState::Done;
     return;
   }
-  if (socket_->peer_closed() && state_ == IppExchangeState::Receiving && socket_->available() == 0 && !parse_response()) return fail();
+  if (socket_->peer_closed() && state_ == IppExchangeState::Receiving && socket_->available() == 0 && !parse_response()) [[unlikely]] return fail();
   if (now - last_progress_ms_ > kStallTimeoutMs) fail();
 }
 
@@ -188,7 +188,7 @@ bool IppExchange::parse_response() {
           const char c = lower(static_cast<char>(p[i]));
           chunk = chunk * 16 + (c <= '9' ? c - '0' : c - 'a' + 10);
           digits = true;
-          if (chunk > kMaxResponse) return false;
+          if (chunk > kMaxResponse) [[unlikely]] return false;
         }
         if (!digits) return false;
         while (i + 1 < size && !(p[i] == '\r' && p[i + 1] == '\n')) ++i;   // skip chunk extensions
@@ -196,7 +196,7 @@ bool IppExchange::parse_response() {
         i += 2;
         if (chunk == 0) return true;  // the last chunk (trailers are ignored)
         if (i + chunk + 2 > size) return false;
-        if (!body_.append(ConstByteView(p + i, chunk))) return false;
+        if (!body_.append(ConstByteView(p + i, chunk))) [[unlikely]] return false;
         pos = i + chunk + 2;
       }
     }

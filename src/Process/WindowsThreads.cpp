@@ -243,7 +243,7 @@ uint32_t nt_create_thread_ex(Process& p, const SyscallRequest& r) {
       op.kind = IProcessRuntime::RemoteOp::CreateThread;
       op.address = start; op.argument = argument_value; op.suspended = (flags & kCreateSuspended) != 0; op.stack_size = stack_size ? stack_size : max_stack;
       const uint32_t status = runtime->remote_operation(pid, op);
-      if (status != kSuccess) return status;
+      if (status != kSuccess) [[unlikely]] return status;
       const ObjectManager::Created c = objects->create_process(op.thread_id);      // (an object that is signalled when the thread ends; see ObjectManager::process_exited)
       if (c.id == 0) return c.status;
       const int64_t slot = p.files().open_token(DescriptorKind::Process, c.id);
@@ -429,7 +429,7 @@ uint32_t nt_alert_thread(Process& p, const SyscallRequest& r) {
 // NtAlertResumeThread(HANDLE, PULONG PreviousSuspendCount)
 uint32_t nt_alert_resume_thread(Process& p, const SyscallRequest& r) {
   const uint32_t status = nt_resume_thread(p, r);
-  if (status != kSuccess) return status;
+  if (status != kSuccess) [[unlikely]] return status;
   return nt_alert_thread(p, r);
 }
 
@@ -852,7 +852,7 @@ uint32_t nt_set_information_thread(Process& p, const SyscallRequest& r) {
     case 2:
     case 3: {      // ThreadPriority, ThreadBasePriority
       const uint32_t status = need(4);
-      if (status != kSuccess) return status;
+      if (status != kSuccess) [[unlikely]] return status;
       const int32_t value = int32_t(in[0] | (uint32_t{in[1]} << 8) | (uint32_t{in[2]} << 16) | (uint32_t{in[3]} << 24));
       if (value < -16 || value > 16) return kInvalidParameter;
       record->priority = value;
@@ -861,7 +861,7 @@ uint32_t nt_set_information_thread(Process& p, const SyscallRequest& r) {
     }
     case 4: {      // ThreadAffinityMask
       const uint32_t status = need(8);
-      if (status != kSuccess) return status;
+      if (status != kSuccess) [[unlikely]] return status;
       uint64_t mask = 0;
       for (uint32_t i = 0; i < 8; ++i) mask |= uint64_t{in[i]} << (8 * i);
       if (mask == ~uint64_t{0}) mask = 0;      // "all processors": the thread follows the process's mask
@@ -869,13 +869,13 @@ uint32_t nt_set_information_thread(Process& p, const SyscallRequest& r) {
     }
     case 13: {     // ThreadIdealProcessor
       const uint32_t status = need(4);
-      if (status != kSuccess) return status;
+      if (status != kSuccess) [[unlikely]] return status;
       const uint32_t core = in[0] | (uint32_t{in[1]} << 8) | (uint32_t{in[2]} << 16) | (uint32_t{in[3]} << 24);
       return p.runtime() && (core < p.runtime()->processor_count() || core == 64) ? kSuccess : kInvalidParameter;      // (64, MAXIMUM_PROCESSORS: no ideal processor)
     }
     case 30: {     // ThreadGroupInformation: a GROUP_AFFINITY
       const uint32_t status = need(16);
-      if (status != kSuccess) return status;
+      if (status != kSuccess) [[unlikely]] return status;
       uint64_t mask = 0;
       for (uint32_t i = 0; i < 8; ++i) mask |= uint64_t{in[i]} << (8 * i);
       if (in[8] != 0 || in[9] != 0) return kInvalidParameter;

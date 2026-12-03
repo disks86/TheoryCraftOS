@@ -22,7 +22,7 @@ namespace hardware {
 
 bool SdStorageDevice::initialize() {
   generation_ = host_.generation();
-  if (!card_.initialize()) return false;
+  if (!card_.initialize()) [[unlikely]] return false;
   const SdCardInfo& card = card_.info();
   info_ = StorageInfo();
   info_.kind = StorageKind::Disk;
@@ -42,7 +42,7 @@ bool SdStorageDevice::initialize() {
   }
   info_.discard = card.can_erase && !info_.read_only;   // (an erase, the card's own way of saying blocks are unused)
   info_.discard_zeroes = info_.discard && !card.can_discard && !card.erased_reads_ones;   // (DISCARD leaves the contents up to the card)
-  if (!prepare_bounce()) return false;
+  if (!prepare_bounce()) [[unlikely]] return false;
   return true;
 }
 
@@ -81,7 +81,7 @@ bool SdStorageDevice::transfer(bool write, uint64_t lba, uint32_t blocks, ByteVi
     if (!present()) return false;
     const uint32_t n = blocks - done < step ? blocks - done : step;
     const ByteView part = dma.subview(uint64_t{done} * SdCard::kBlockSize, uint64_t{n} * SdCard::kBlockSize);
-    if (!(write ? card_.write(lba + done, n, part) : card_.read(lba + done, n, part))) return false;
+    if (!(write ? card_.write(lba + done, n, part) : card_.read(lba + done, n, part))) [[unlikely]] return false;
     done += n;
   }
   return true;

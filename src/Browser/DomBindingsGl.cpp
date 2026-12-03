@@ -182,7 +182,7 @@ bool source_rgba(Vm& vm, const Value& source, List<uint8_t>* out, uint32_t* w, u
   if (!media_source_pixels(vm, source, &src)) return false;
   *w = src.width;
   *h = src.height;
-  if (!out->reserve(uint64_t{src.width} * src.height * 4)) return false;
+  if (!out->reserve(uint64_t{src.width} * src.height * 4)) [[unlikely]] return false;
   for (uint32_t y = 0; y < src.height; ++y)
     for (uint32_t x = 0; x < src.width; ++x) {
       const uint32_t p = src.pixels[uint64_t{y} * src.pitch + x];
@@ -197,7 +197,7 @@ bool source_rgba(Vm& vm, const Value& source, List<uint8_t>* out, uint32_t* w, u
 NATIVE(gl_create) {
   (void)self;
   dom::Node* n = node_of(arg_at(args, argc, 0));
-  if (!n || !n->is_tag("canvas")) return vm.throw_error(ErrorKind::TypeError, "not a canvas");
+  if (!n || !n->is_tag("canvas")) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "not a canvas");
   DomBindings::Impl& c = impl(vm);
   if (!c.gl) c.gl = UniquePointer<GlState>::make(vm.allocator(), vm.allocator());
   if (!c.gl) { *result = num_value(0); return true; }

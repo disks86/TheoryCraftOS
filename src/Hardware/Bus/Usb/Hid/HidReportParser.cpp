@@ -67,7 +67,7 @@ void assign(HidField& field, const State& s, uint32_t bit_offset, bool relative)
 }  // namespace
 
 bool parse_hid_pointer(ConstByteView descriptor, HidPointerLayout* out) {
-  if (!out) return false;
+  if (!out) [[unlikely]] return false;
   *out = HidPointerLayout{};
 
   State s;

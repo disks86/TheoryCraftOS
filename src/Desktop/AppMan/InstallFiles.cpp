@@ -123,7 +123,7 @@ bool remove_tree(filesystem::IFileSystem& files, allocators::IAllocator& allocat
 Result download_to_file(filesystem::IFileSystem& files, INetwork& network, StringView url, StringView path, Progress* progress, crypto::Hasher* hasher,
                         String* detail) {
   UniquePointer<filesystem::IFile> file;
-  if (files.open_file(path, filesystem::OpenMode::CreateTruncate, &file) != Status::Ok) {
+  if (files.open_file(path, filesystem::OpenMode::CreateTruncate, &file) != Status::Ok) [[unlikely]] {
     detail->assign(path);
     return Result::FileError;
   }

@@ -176,9 +176,9 @@ bool VideoDecodeSession::decode(uint32_t subtype, ConstByteView data, IVideoCode
     }
     const uint64_t n = uint64_t{out.width} * out.height;
     if (words_.count() < n) {
-      if (!words_.reserve(n)) return false;
+      if (!words_.reserve(n)) [[unlikely]] return false;
       while (words_.count() < n)
-        if (!words_.push_back(0)) return false;
+        if (!words_.push_back(0)) [[unlikely]] return false;
     }
     ArrayView<uint32_t> words = words_.view().first(n);
     if (!jpeg_->output_bgra(words.data(), out.width)) {

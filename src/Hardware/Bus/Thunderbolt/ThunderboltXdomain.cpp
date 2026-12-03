@@ -100,12 +100,12 @@ bool parse_header(ConstByteView packet, Header* out) {
   Header h;
   const bool got = r.read_into(ByteView(h.uuid, 16));
   h.type = r.le32();
-  if (!r.ok() || !got) return false;
+  if (!r.ok() || !got) [[unlikely]] return false;
   h.route = ((static_cast<uint64_t>(hi) << 32) | lo) & ~(1ull << 63);
   h.length_words = length_sn & kLengthMask;
   h.sequence = static_cast<uint8_t>((length_sn & kSequenceMask) >> kSequenceShift);
   // the length counts the words after the route and length part
-  if (12 + 4ull * h.length_words > packet.size()) return false;
+  if (12 + 4ull * h.length_words > packet.size()) [[unlikely]] return false;
   for (uint32_t i = 0; i < 16; ++i)
     if (h.uuid[i] != kProtocolUuid[i]) return false;
   *out = h;
@@ -114,12 +114,12 @@ bool parse_header(ConstByteView packet, Header* out) {
 
 namespace {
 Parsed error_of(ConstByteView packet, const Header& h, uint32_t* error) {
-  if (h.type != kErrorResponse) return Parsed::Malformed;
-  if (packet.size() < kErrorResponseBytes) return Parsed::Malformed;
+  if (h.type != kErrorResponse) [[unlikely]] return Parsed::Malformed;
+  if (packet.size() < kErrorResponseBytes) [[unlikely]] return Parsed::Malformed;
   ByteReader r(packet);
   r.skip(kHeaderBytes);
   const uint32_t e = r.le32();
-  if (!r.ok()) return Parsed::Malformed;
+  if (!r.ok()) [[unlikely]] return Parsed::Malformed;
   if (error) *error = e;
   return Parsed::Error;
 }
@@ -127,15 +127,15 @@ Parsed error_of(ConstByteView packet, const Header& h, uint32_t* error) {
 
 Parsed parse_uuid_response(ConstByteView packet, UuidResponse* out, uint32_t* error) {
   Header h;
-  if (!parse_header(packet, &h)) return Parsed::Malformed;
+  if (!parse_header(packet, &h)) [[unlikely]] return Parsed::Malformed;
   if (h.type == kErrorResponse) return error_of(packet, h, error);
-  if (h.type != kUuidResponse || packet.size() < kUuidResponseBytes) return Parsed::Malformed;
+  if (h.type != kUuidResponse || packet.size() < kUuidResponseBytes) [[unlikely]] return Parsed::Malformed;
   ByteReader r(packet);
   r.skip(kHeaderBytes);
   UuidResponse u;
   const bool got = r.read_into(ByteView(u.uuid, 16));
   const uint32_t hi = r.le32(), lo = r.le32();
-  if (!r.ok() || !got) return Parsed::Malformed;
+  if (!r.ok() || !got) [[unlikely]] return Parsed::Malformed;
   u.route = (static_cast<uint64_t>(hi) << 32) | lo;
   *out = u;
   return Parsed::Ok;
@@ -143,20 +143,20 @@ Parsed parse_uuid_response(ConstByteView packet, UuidResponse* out, uint32_t* er
 
 Parsed parse_properties_response(ConstByteView packet, PropertiesResponse* out, uint32_t* error) {
   Header h;
-  if (!parse_header(packet, &h)) return Parsed::Malformed;
+  if (!parse_header(packet, &h)) [[unlikely]] return Parsed::Malformed;
   if (h.type == kErrorResponse) return error_of(packet, h, error);
-  if (h.type != kPropertiesResponse) return Parsed::Malformed;
+  if (h.type != kPropertiesResponse) [[unlikely]] return Parsed::Malformed;
   // the length covers the 72 byte header (less the 12 byte route / length part) and the data
-  if (h.length_words < (kPropertiesResponseHeaderBytes - 12) / 4 || packet.size() < kPropertiesResponseHeaderBytes) return Parsed::Malformed;
+  if (h.length_words < (kPropertiesResponseHeaderBytes - 12) / 4 || packet.size() < kPropertiesResponseHeaderBytes) [[unlikely]] return Parsed::Malformed;
   PropertiesResponse p;
   p.words = h.length_words + 3 - kPropertiesResponseHeaderBytes / 4;
-  if (p.words > kMaxDataWords || packet.size() < kPropertiesResponseHeaderBytes + 4ull * p.words) return Parsed::Malformed;
+  if (p.words > kMaxDataWords || packet.size() < kPropertiesResponseHeaderBytes + 4ull * p.words) [[unlikely]] return Parsed::Malformed;
   ByteReader r(packet);
   r.skip(kHeaderBytes + 32);
   p.offset = r.le16();
   p.data_length = r.le16();
   p.generation = r.le32();
-  if (!r.ok()) return Parsed::Malformed;
+  if (!r.ok()) [[unlikely]] return Parsed::Malformed;
   *out = p;
   return Parsed::Ok;
 }
@@ -169,7 +169,7 @@ bool parse_properties_request(ConstByteView packet, PropertiesRequest* out) {
   PropertiesRequest q;
   const bool a = r.read_into(ByteView(q.source, 16)), b = r.read_into(ByteView(q.destination, 16));
   q.offset = r.le16();
-  if (!r.ok() || !a || !b) return false;
+  if (!r.ok() || !a || !b) [[unlikely]] return false;
   *out = q;
   return true;
 }
@@ -191,12 +191,12 @@ uint32_t word(ArrayView<const uint32_t> block, uint64_t index) {
 char byte_of(ArrayView<const uint32_t> block, uint64_t first_word, uint64_t index) { return static_cast<char>(word(block, first_word + index / 4) >> (24 - 8 * (index % 4))); }
 
 bool parse_directory(ArrayView<const uint32_t> block, uint64_t offset, uint64_t length, bool root, uint32_t depth, List<TbPropertyEntry>& out) {
-  if (depth > kMaxDepth) return false;
+  if (depth > kMaxDepth) [[unlikely]] return false;
   uint64_t content, content_length;
   if (root) {
     content = offset + 2;
     content_length = length;
-    if (content + content_length > block.size()) return false;
+    if (content + content_length > block.size()) [[unlikely]] return false;
   } else {
     if (length < 4 || offset + length > block.size()) return false;
     content = offset + 4;                 // (the directory's UUID comes first)
@@ -204,7 +204,7 @@ bool parse_directory(ArrayView<const uint32_t> block, uint64_t offset, uint64_t 
   }
   const uint64_t entries = content_length / 4;
   for (uint64_t i = 0; i < entries; ++i) {
-    if (out.count() >= kMaxEntries) return false;
+    if (out.count() >= kMaxEntries) [[unlikely]] return false;
     const uint64_t at = content + 4 * i;
     const uint32_t w2 = word(block, at + 2), value = word(block, at + 3);
     const uint32_t entry_length = w2 & 0xFFFF;
@@ -240,8 +240,8 @@ bool parse_directory(ArrayView<const uint32_t> block, uint64_t offset, uint64_t 
         e.type = TbPropertyType::Unknown;
         break;
     }
-    if (!out.push_back(e)) return false;
-    if (e.type == TbPropertyType::Directory && !parse_directory(block, value, entry_length, false, depth + 1, out)) return false;
+    if (!out.push_back(e)) [[unlikely]] return false;
+    if (e.type == TbPropertyType::Directory && !parse_directory(block, value, entry_length, false, depth + 1, out)) [[unlikely]] return false;
   }
   return true;
 }
@@ -251,8 +251,8 @@ bool tb_properties_parse(ArrayView<const uint32_t> block, List<TbPropertyEntry>&
   out.clear();
   if (block.size() < 2 || block.size() > tb_xdp::kMaxBlockWords || word(block, 0) != kRootMagic) return false;
   const uint32_t length = word(block, 1);
-  if (length > block.size()) return false;
-  if (!parse_directory(block, 0, length, true, 0, out)) {
+  if (length > block.size()) [[unlikely]] return false;
+  if (!parse_directory(block, 0, length, true, 0, out)) [[unlikely]] {
     out.clear();
     return false;
   }
@@ -299,7 +299,7 @@ bool tb_properties_build_local(uint32_t vendor_id, uint32_t device_id, uint32_t 
   constexpr uint32_t kDirectoryWords = 4 + 4 * 4;
   const uint32_t root_words = 2 + 4 * n + data_words;
   const uint32_t total = root_words + (offer_network ? 1 + kDirectoryWords : 0);
-  if (total > tb_xdp::kMaxBlockWords || !out.reserve(total)) return false;
+  if (total > tb_xdp::kMaxBlockWords || !out.reserve(total)) [[unlikely]] return false;
   for (uint32_t i = 0; i < total; ++i) out.push_back(0);
   out[0] = kRootMagic;
   out[1] = 4 * n;

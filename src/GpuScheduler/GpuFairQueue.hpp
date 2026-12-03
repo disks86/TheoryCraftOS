@@ -406,7 +406,7 @@ class FairQueue {
       if (slot >= 0) (void)drop_queue(clients_[static_cast<uint64_t>(slot)]);
     }
     if (slot < 0) {
-      if (clients_.count() >= kMaxClients || !clients_.push_back(Client{})) return -1;
+      if (clients_.count() >= kMaxClients || !clients_.push_back(Client{})) [[unlikely]] return -1;
       slot = static_cast<int64_t>(clients_.count() - 1);
     }
     Client& c = clients_[static_cast<uint64_t>(slot)];

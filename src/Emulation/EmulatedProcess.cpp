@@ -268,7 +268,7 @@ bool EmulatedProcess::start_fork(const IGuestCpu& cpu, const process::LinuxProce
   }
   if (!place) return false;
   UniquePointer<ForkChild> child = UniquePointer<ForkChild>::make(*allocator_);
-  if (!child) return false;
+  if (!child) [[unlikely]] return false;
   child->pid = request.pid;
   child->program = UniquePointer<process::UserProgram>::make(*allocator_, *allocator_, request.pid, program_.host());
   if (!child->program || !child->program->fork_from(program_, request, process_->fs_base())) return false;
@@ -301,7 +301,7 @@ bool EmulatedProcess::start_thread(const process::ThreadStart& start, bool suspe
   Slot* slot = free_slot();
   if (!slot) return false;
   UniquePointer<IGuestCpu> cpu = create_guest_cpu(arch_, *allocator_);
-  if (!cpu) return false;
+  if (!cpu) [[unlikely]] return false;
   process::ProgramStart ps;
   ps.arch = arch_;
   ps.entry = start.entry;

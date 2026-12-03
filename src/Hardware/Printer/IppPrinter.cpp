@@ -102,7 +102,7 @@ SupplyKind supply_kind(const char* type, bool* consumed) {
 bool IppPrinter::submit(ConstByteView job, const char* job_name) {
   if (count_ >= kQueueDepth || job.empty()) return false;
   UniquePointer<Job> entry = UniquePointer<Job>::make(allocator_, allocator_);
-  if (!entry || !entry->data.append(job)) return false;
+  if (!entry || !entry->data.append(job)) [[unlikely]] return false;
   copy_text(entry->name, sizeof entry->name, job_name);
   queue_[(head_index_ + count_) % kQueueDepth] = util::move(entry);
   ++count_;
@@ -153,7 +153,7 @@ bool IppPrinter::build_printer_uri(char* out, uint32_t capacity) const {
   number(port_);
   text(path_ && path_[0] ? path_ : "/");
   t[n] = 0;
-  if (n + 1 > capacity) return false;
+  if (n + 1 > capacity) [[unlikely]] return false;
   copy_text(out, capacity, t);
   return true;
 }

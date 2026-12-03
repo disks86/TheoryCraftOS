@@ -406,14 +406,14 @@ bool Core::decode_mb_cabac() {
       else inter_type = ((bits << 1) | cabac_decision(27 + 5)) - 4;
     }
   }
-  if (cbr_->error()) return false;
+  if (cbr_->error()) [[unlikely]] return false;
   bool no_sub_lt8 = true;
   if (itype >= 0) {
     if (itype == 25) {
       mb_type_ = kPcm;
       // The arithmetic decoder has consumed exactly the bits up to the PCM alignment.
       BitReader* br = cbr_;
-      if (!read_pcm(br)) return false;
+      if (!read_pcm(br)) [[unlikely]] return false;
       cabac_init_engine();
       m->pcm = 1;
       m->cbp = 0x2f;
@@ -541,7 +541,7 @@ bool Core::decode_mb_cabac() {
       if (!finish_inter_parse(nullptr, part_mode, preds, sub_shape, refs)) return false;
     }
   }
-  if (cbr_->error()) return false;
+  if (cbr_->error()) [[unlikely]] return false;
   if (mb_type_ != kI16) {
     cbp_ = cabac_cbp();
     if (mb_type_ == kInter && (cbp_ & 15) && pp_->transform_8x8 && no_sub_lt8 &&
@@ -556,7 +556,7 @@ bool Core::decode_mb_cabac() {
     qp_ = (qp_ + dqp + 52) % 52;
     prev_qp_delta_nz_ = dqp != 0;
     update_qp();
-    if (!read_residual_cabac()) return false;
+    if (!read_residual_cabac()) [[unlikely]] return false;
   } else {
     prev_qp_delta_nz_ = 0;
   }

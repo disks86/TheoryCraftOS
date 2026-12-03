@@ -30,9 +30,9 @@ constexpr uint32_t kRegIoError = 0xFFFFFFFFu;  // what a register reads when the
 }  // namespace
 
 bool IntelNpuIpc::init(ByteView tx, uint32_t tx_vpu, ByteView rx, uint32_t rx_vpu) {
-  if (tx.size() < kTxSlotSize || rx.size() < IntelNpuIpcHeader::kSize + IntelNpuJsmMessage::kSize) return false;
+  if (tx.size() < kTxSlotSize || rx.size() < IntelNpuIpcHeader::kSize + IntelNpuJsmMessage::kSize) [[unlikely]] return false;
   if ((tx_vpu & 63) != 0 || (rx_vpu & 63) != 0) return false;
-  if (tx.size() > UINT32_MAX - tx_vpu || rx.size() > UINT32_MAX - rx_vpu) return false;  // addresses are 32 bits
+  if (tx.size() > UINT32_MAX - tx_vpu || rx.size() > UINT32_MAX - rx_vpu) [[unlikely]] return false;  // addresses are 32 bits
   tx_ = tx;
   rx_ = rx;
   tx_vpu_ = tx_vpu;
@@ -136,7 +136,7 @@ void IntelNpuIpc::remove_consumer(IntelNpuIpcConsumer& c) {
 
 IntelNpuIpcStatus IntelNpuIpc::send(IntelNpuIpcConsumer& c, IntelNpuJsmMessage& request) {
   if (!on_) return IntelNpuIpcStatus::NotOn;
-  if (!c.added_) return IntelNpuIpcStatus::Invalid;
+  if (!c.added_) [[unlikely]] return IntelNpuIpcStatus::Invalid;
   release_slot(c);  // a consumer holds one request at a time
   uint32_t slot = 0;
   while (slot < tx_slots_ && tx_used_[slot]) ++slot;
@@ -170,7 +170,7 @@ IntelNpuIpcStatus IntelNpuIpc::send(IntelNpuIpcConsumer& c, IntelNpuJsmMessage& 
 bool IntelNpuIpc::rx_locate(uint64_t vpu_addr, uint64_t size, uint32_t* offset) const {
   if (vpu_addr < rx_vpu_) return false;
   const uint64_t off = vpu_addr - rx_vpu_;
-  if (off > rx_.size() || size > rx_.size() - off) return false;
+  if (off > rx_.size() || size > rx_.size() - off) [[unlikely]] return false;
   *offset = static_cast<uint32_t>(off);
   return true;
 }
@@ -268,7 +268,7 @@ void IntelNpuIpc::run_callbacks() {
 }
 
 IntelNpuIpcStatus IntelNpuIpc::receive(IntelNpuIpcConsumer& c, IntelNpuIpcHeader* header, IntelNpuJsmMessage* message) {
-  if (!c.added_) return IntelNpuIpcStatus::Invalid;
+  if (!c.added_) [[unlikely]] return IntelNpuIpcStatus::Invalid;
   if (c.callback) return IntelNpuIpcStatus::WrongMode;
   if (c.aborted_) return IntelNpuIpcStatus::Aborted;
   if (c.queue_count_ == 0) return IntelNpuIpcStatus::Empty;
@@ -294,7 +294,7 @@ IntelNpuIpcStatus IntelNpuIpc::receive(IntelNpuIpcConsumer& c, IntelNpuIpcHeader
 
 IntelNpuIpcStatus IntelNpuIpc::transact(IntelNpuJsmMessage request, IntelNpuJsmMessage* response, uint32_t tries) {
   const uint32_t expected = IntelNpuJsm::response_type(request.type());
-  if (expected == 0 || !response) return IntelNpuIpcStatus::Invalid;
+  if (expected == 0 || !response) [[unlikely]] return IntelNpuIpcStatus::Invalid;
   IntelNpuIpcConsumer consumer;
   if (!add_consumer(consumer, IntelNpuJsm::channel_for(request.type()))) return IntelNpuIpcStatus::NoConsumerSlot;
   IntelNpuIpcStatus status = send(consumer, request);

@@ -64,12 +64,12 @@ class String {
   const char* data() const { return c_str(); }
 
   char operator[](uint64_t index) const {
-    if (index >= size_) bounds_violation("String::operator[]", index, size_);
+    if (index >= size_) [[unlikely]] bounds_violation("String::operator[]", index, size_);
     return storage_[index];
   }
   // Overwrites one existing character (never the terminator).
   void set(uint64_t index, char c) {
-    if (index >= size_) bounds_violation("String::set", index, size_);
+    if (index >= size_) [[unlikely]] bounds_violation("String::set", index, size_);
     storage_[index] = c;
   }
 
@@ -83,7 +83,7 @@ class String {
     if (characters <= capacity()) return true;
     if (characters >= ~uint64_t{0} - 1) return false;
     char* fresh = static_cast<char*>(allocator_->allocate(characters + 1));
-    if (!fresh) return false;
+    if (!fresh) [[unlikely]] return false;
     const ArrayView<char> next(fresh, characters + 1);
     if (size_) next.first(size_).copy_from(storage_.first(size_));
     next[size_] = '\0';
@@ -93,16 +93,16 @@ class String {
   }
 
   bool assign(StringView text) {
-    if (!reserve(text.size())) return false;
+    if (!reserve(text.size())) [[unlikely]] return false;
     size_ = 0;
     return append(text);
   }
   bool append(StringView text) {
     if (text.empty()) return true;
-    if (size_ > ~uint64_t{0} - text.size() - 1) return false;
+    if (size_ > ~uint64_t{0} - text.size() - 1) [[unlikely]] return false;
     // `text` may point into this string: grow first (which keeps its bytes) only if needed.
     const uint64_t needed = size_ + text.size();
-    if (needed > capacity() && !grow_for(needed, &text)) return false;
+    if (needed > capacity() && !grow_for(needed, &text)) [[unlikely]] return false;
     storage_.subview(size_, text.size()).copy_from(text.chars());  // memmove semantics
     size_ = needed;
     storage_[size_] = '\0';
@@ -123,7 +123,7 @@ class String {
   }
   bool append_int(int64_t value) {
     if (value < 0) {
-      if (!push_back('-')) return false;
+      if (!push_back('-')) [[unlikely]] return false;
       return append_uint(0 - static_cast<uint64_t>(value));
     }
     return append_uint(static_cast<uint64_t>(value));
@@ -131,17 +131,17 @@ class String {
   // Inserts `text` before position `at` (at == size() appends). False if `at` is
   // beyond the end or memory ran out.
   bool insert(uint64_t at, StringView text) {
-    if (at > size_) return false;
+    if (at > size_) [[unlikely]] return false;
     String result(*allocator_);
     if (!result.reserve(size_ + text.size()) || !result.append(view().first(at)) || !result.append(text) ||
-        !result.append(view().without_prefix(at)))
+        !result.append(view().without_prefix(at))) [[unlikely]]
       return false;
     *this = static_cast<String&&>(result);
     return true;
   }
   // Removes `count` characters from `at` (clamped to the end). False if `at` is beyond it.
   bool erase(uint64_t at, uint64_t count) {
-    if (at > size_) return false;
+    if (at > size_) [[unlikely]] return false;
     if (count > size_ - at) count = size_ - at;
     if (count == 0) return true;
     storage_.subview(at, size_ - at - count).copy_from(storage_.subview(at + count, size_ - at - count));
@@ -169,7 +169,7 @@ class String {
     const char* old_begin = storage_.data();
     const bool inside = keep->data() >= old_begin && storage_.size() && keep->data() < old_begin + storage_.size();
     const uint64_t offset = inside ? static_cast<uint64_t>(keep->data() - old_begin) : 0;
-    if (!reserve(target)) return false;
+    if (!reserve(target)) [[unlikely]] return false;
     if (inside) *keep = StringView(storage_.data() + offset, keep->size());
     return true;
   }

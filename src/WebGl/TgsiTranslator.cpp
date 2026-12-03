@@ -381,7 +381,7 @@ class Gen {
 
   // --- registers and values
   bool new_temp(uint16_t* t) {
-    if (ntemp_ >= kMaxTemps) return fail("too many temporaries");
+    if (ntemp_ >= kMaxTemps) [[unlikely]] return fail("too many temporaries");
     *t = static_cast<uint16_t>(ntemp_++);
     return true;
   }
@@ -407,13 +407,13 @@ class Gen {
         return true;
       }
     }
-    if (imms_.count() >= kMaxImms) return fail("too many constants");
+    if (imms_.count() >= kMaxImms) [[unlikely]] return fail("too many constants");
     Imm im;
     for (uint32_t k = 0; k < 4; ++k) {
       im.v[k] = v[k];
       if (!decimal_exact(v[k])) im.bits = true;
     }
-    if (!imms_.push_back(im)) return fail("out of memory");
+    if (!imms_.push_back(im)) [[unlikely]] return fail("out of memory");
     *o = filled('M', static_cast<uint16_t>(imms_.count() - 1), rows);
     return true;
   }
@@ -469,19 +469,19 @@ class Gen {
     if (t.array) {      // (each element a variable of its own: a value, or a structure)
       const Type et = t.element();
       const bool indexed = t.array >= kIndexedArray && is_float_type(et) && !et.array;      // (a TGSI array: see kIndexedArray)
-      if (t.array > (indexed ? kMaxIndexedArray : kMaxArray)) return fail("an array the device cannot hold");
-      if (!is_float_type(et) && et.base != Base::Struct && et.base != Base::Sampler) return fail("an array the device cannot hold");
+      if (t.array > (indexed ? kMaxIndexedArray : kMaxArray)) [[unlikely]] return fail("an array the device cannot hold");
+      if (!is_float_type(et) && et.base != Base::Struct && et.base != Base::Sampler) [[unlikely]] return fail("an array the device cannot hold");
       const uint64_t first = elems_.count();
-      if (first + t.array > 0xFFFF) return fail("too many variables");
+      if (first + t.array > 0xFFFF) [[unlikely]] return fail("too many variables");
       if (indexed) {      // (the elements' temporaries one after another: make_var of a plain value takes only its own)
         TempArray ta;
         ta.first = static_cast<uint16_t>(ntemp_);
         for (uint32_t i = 0; i < t.array; ++i) {
           Var e;
-          if (!make_var(et, &e) || !elems_.push_back(e)) return fail("too many variables");
+          if (!make_var(et, &e) || !elems_.push_back(e)) [[unlikely]] return fail("too many variables");
         }
         ta.count = static_cast<uint16_t>(ntemp_ - ta.first);
-        if (ta.count != t.array * et.cols || !tarrays_.push_back(ta)) return fail("an array the device cannot hold");
+        if (ta.count != t.array * et.cols || !tarrays_.push_back(ta)) [[unlikely]] return fail("an array the device cannot hold");
         *v = Var();
         v->valid = true;
         v->first = static_cast<uint16_t>(first);
@@ -490,13 +490,13 @@ class Gen {
       }
       // (the elements' places first: an element that is a structure with an array makes elements of its own, which must come after these)
       for (uint32_t i = 0; i < t.array; ++i)
-        if (!elems_.push_back(Var())) return fail("too many variables");
+        if (!elems_.push_back(Var())) [[unlikely]] return fail("too many variables");
       for (uint32_t i = 0; i < t.array; ++i) {
         Var e;
         if (!make_var(et, &e)) return false;
         elems_[first + i] = e;
       }
-      if (elems_.count() > 0xFFFF) return fail("too many variables");
+      if (elems_.count() > 0xFFFF) [[unlikely]] return fail("too many variables");
       *v = Var();
       v->valid = true;
       v->first = static_cast<uint16_t>(first);
@@ -520,7 +520,7 @@ class Gen {
       v->sfloat = t.texel == Base::Float;
       return true;
     }
-    if (!is_float_type(t)) return fail("a variable of a type the device cannot hold");
+    if (!is_float_type(t)) [[unlikely]] return fail("a variable of a type the device cannot hold");
     v->valid = true;
     v->rows = t.rows;
     v->cols = t.cols;
@@ -605,7 +605,7 @@ class Gen {
     if (mem.kind != 3) return true;
     uint32_t row;
     const uint8_t convert = mem.num == kNumInt ? kTgsiFromInt : (mem.num == kNumUint ? kTgsiFromUint : (mem.num == kNumBool ? kTgsiFromBool : kTgsiAsIs));
-    if (!alloc_const(static_cast<uint32_t>(mem.ival), mem.rows, mem.cols, 1, &row, convert)) return false;
+    if (!alloc_const(static_cast<uint32_t>(mem.ival), mem.rows, mem.cols, 1, &row, convert)) [[unlikely]] return false;
     mem.kind = 0;
     for (uint32_t c = 0; c < mem.cols; ++c) mem.c[c] = filled('C', static_cast<uint16_t>(row + c), mem.rows);
     return true;
@@ -726,7 +726,7 @@ class Gen {
 
 // The columns of a variable's value in the order a varying's registers hold them: an array's elements, a structure's members, a matrix's columns, in turn.
 bool Gen::columns_of(const Val& v, List<Column>* out, uint32_t depth) {
-  if (depth > 8) return fail("a varying the device cannot take");
+  if (depth > 8) [[unlikely]] return fail("a varying the device cannot take");
   if (v.kind == 4) {
     for (uint32_t e = 0; e < v.count; ++e) {
       Val ev;
@@ -736,15 +736,15 @@ bool Gen::columns_of(const Val& v, List<Column>* out, uint32_t depth) {
     return true;
   }
   if (v.kind == 1) {
-    if (v.sid >= m_.structs.count()) return fail("a varying the device cannot take");
+    if (v.sid >= m_.structs.count()) [[unlikely]] return fail("a varying the device cannot take");
     for (uint64_t k = 0; k < m_.structs[v.sid]->fields.count(); ++k)
       if (!columns_of(members_[static_cast<uint64_t>(v.first) + k], out, depth + 1)) return false;
     return true;
   }
-  if (v.kind) return fail("a varying the device cannot take");
+  if (v.kind) [[unlikely]] return fail("a varying the device cannot take");
   for (uint32_t c = 0; c < v.cols; ++c) {
-    if (v.c[c].file != 'T') return fail("a varying the device cannot take");
-    if (!out->push_back(Column{v.c[c].idx, v.rows})) return fail("out of memory");
+    if (v.c[c].file != 'T') [[unlikely]] return fail("a varying the device cannot take");
+    if (!out->push_back(Column{v.c[c].idx, v.rows})) [[unlikely]] return fail("out of memory");
   }
   return true;
 }
@@ -756,7 +756,7 @@ bool Gen::uniform_arrays() {
   bool any = false;
   for (uint64_t gi = 0; gi < m_.globals.count(); ++gi) any = any || (m_.globals[gi]->kind == GlobalKind::Uniform && m_.globals[gi]->type.array && m_.globals[gi]->referenced);
   if (!any) return true;
-  if (!indexed.reserve(m_.nodes.count())) return fail("out of memory");
+  if (!indexed.reserve(m_.nodes.count())) [[unlikely]] return fail("out of memory");
   for (uint64_t i = 0; i < m_.nodes.count(); ++i) indexed.push_back(0);
   for (const Node& nd : m_.nodes)
     if (nd.kind == NodeKind::Index && nd.a >= 0 && static_cast<uint64_t>(nd.a) < indexed.count()) indexed[static_cast<uint64_t>(nd.a)] = 1;
@@ -794,7 +794,7 @@ bool Gen::uniform_arrays() {
 }
 
 bool Gen::global_var(uint64_t gi, Var* out) {
-  if (gi >= globals_.count()) return fail("bad global");
+  if (gi >= globals_.count()) [[unlikely]] return fail("bad global");
   Var& v = globals_[gi];
   const Global& g = *m_.globals[gi];
   Type t = g.type;
@@ -810,7 +810,7 @@ bool Gen::global_var(uint64_t gi, Var* out) {
 
 // `elems` x `cols` consecutive CONST rows of `rows` floats each, read from the shared region of this stage from `slot` on.
 bool Gen::alloc_const(uint32_t slot, uint32_t rows, uint32_t cols, uint32_t elems, uint32_t* row, uint8_t convert) {
-  if (elems > sh_.limits.const_rows) return fail("too many uniforms");
+  if (elems > sh_.limits.const_rows) [[unlikely]] return fail("too many uniforms");
   const uint32_t total = elems * cols;
   TgsiProgram& p = *sh_.out;
   // (the same values asked for again - a uniform structure read in several places - are the same rows)
@@ -825,7 +825,7 @@ bool Gen::alloc_const(uint32_t slot, uint32_t rows, uint32_t cols, uint32_t elem
       return true;
     }
   }
-  if (p.const_rows + total > sh_.limits.const_rows) return fail("too many uniforms");
+  if (p.const_rows + total > sh_.limits.const_rows) [[unlikely]] return fail("too many uniforms");
   const uint32_t first = p.const_rows;
   for (uint32_t e = 0; e < elems; ++e)
     for (uint32_t c = 0; c < cols; ++c) {
@@ -835,7 +835,7 @@ bool Gen::alloc_const(uint32_t slot, uint32_t rows, uint32_t cols, uint32_t elem
       k.comps = static_cast<uint8_t>(rows);
       k.slot = slot + (e * cols + c) * rows;
       k.convert = convert;
-      if (!p.constants.push_back(k)) return fail("out of memory");
+      if (!p.constants.push_back(k)) [[unlikely]] return fail("out of memory");
     }
   p.const_rows += total;
   *row = first;
@@ -851,11 +851,11 @@ bool Gen::uniform_base(uint64_t gi, uint32_t* row) {
   const Global& g = *m_.globals[gi];
   const Type& t = g.type;
   // (a uniform block's member is read like any uniform: the context copies the block's buffer into the stage's uniforms before each draw, load_uniform_blocks)
-  if (!is_float_type(t.element())) return fail("a uniform of a type the device cannot take");
+  if (!is_float_type(t.element())) [[unlikely]] return fail("a uniform of a type the device cannot take");
   const uint8_t convert = t.base == Base::Int ? kTgsiFromInt : (t.base == Base::Uint ? kTgsiFromUint : (t.base == Base::Bool ? kTgsiFromBool : kTgsiAsIs));
   uint32_t first;
-  if (!alloc_const(g.slot, t.rows, t.cols, t.array ? t.array : 1, &first, convert)) return false;
-  if (!ubase_.push_back(UniformBase{static_cast<uint32_t>(gi), first})) return fail("out of memory");
+  if (!alloc_const(g.slot, t.rows, t.cols, t.array ? t.array : 1, &first, convert)) [[unlikely]] return false;
+  if (!ubase_.push_back(UniformBase{static_cast<uint32_t>(gi), first})) [[unlikely]] return fail("out of memory");
   *row = first;
   return true;
 }
@@ -863,11 +863,11 @@ bool Gen::uniform_base(uint64_t gi, uint32_t* row) {
 // A uniform structure (WGSL): every member gets its CONST rows; the members' slots are the structure's slot plus the field offset.
 bool Gen::uniform_struct(uint32_t slot, const Type& t, Val* out) {
   const StructDef* sd = m_.struct_of(t);
-  if (!sd || t.array || sd->fields.count() > 16) return fail("a uniform structure the device cannot take");
+  if (!sd || t.array || sd->fields.count() > 16) [[unlikely]] return fail("a uniform structure the device cannot take");
   const uint32_t n = static_cast<uint32_t>(sd->fields.count());
   const uint32_t first = static_cast<uint32_t>(members_.count());
   for (uint32_t i = 0; i < n; ++i)
-    if (!members_.push_back(Val())) return fail("out of memory");
+    if (!members_.push_back(Val())) [[unlikely]] return fail("out of memory");
   for (uint32_t i = 0; i < n; ++i) {
     const Type ft = sd->fields[i].type;
     const uint32_t fslot = slot + sd->fields[i].offset;
@@ -884,14 +884,14 @@ bool Gen::uniform_struct(uint32_t slot, const Type& t, Val* out) {
       }
     } else if (ft.array) {      // an array member: copied into variables (so that a variable can index it)
       const Type et = ft.element();
-      if (!is_float_type(et) || ft.array > kMaxArray) return fail("a uniform member the device cannot take");
+      if (!is_float_type(et) || ft.array > kMaxArray) [[unlikely]] return fail("a uniform member the device cannot take");
       const uint8_t convert = et.base == Base::Int ? kTgsiFromInt : (et.base == Base::Uint ? kTgsiFromUint : (et.base == Base::Bool ? kTgsiFromBool : kTgsiAsIs));
       Var av;
       if (!make_var(ft, &av)) return false;
       for (uint32_t e = 0; e < av.count; ++e) {
         const Var el = elems_[static_cast<uint64_t>(av.first) + e];
         uint32_t row;
-        if (!alloc_const(fslot + e * m_.slots_of(et), et.rows, et.cols, 1, &row, convert)) return false;
+        if (!alloc_const(fslot + e * m_.slots_of(et), et.rows, et.cols, 1, &row, convert)) [[unlikely]] return false;
         for (uint32_t c = 0; c < el.cols; ++c) {
           const Oper src = filled('C', static_cast<uint16_t>(row + c), el.rows);
           inst_rows("MOV", el.temp[c], el.rows, &src);
@@ -899,7 +899,7 @@ bool Gen::uniform_struct(uint32_t slot, const Type& t, Val* out) {
       }
       val_of(av, &mv);
     } else {
-      if (!is_float_type(ft)) return fail("a uniform member the device cannot take");
+      if (!is_float_type(ft)) [[unlikely]] return fail("a uniform member the device cannot take");
       mv.kind = 3;   // the CONST rows are taken when the member is first read (a shader rarely uses every member, and there are only a few rows)
       mv.rows = ft.rows;
       mv.cols = ft.cols;
@@ -985,11 +985,11 @@ bool Gen::sampler_array(const Type& t, uint32_t slot, Var* out) {
 
 bool Gen::make_struct(const Type& t, Val* out) {
   const StructDef* sd = m_.struct_of(t);
-  if (!sd || t.array || sd->fields.count() > 16) return fail("a structure the device cannot hold");
+  if (!sd || t.array || sd->fields.count() > 16) [[unlikely]] return fail("a structure the device cannot hold");
   const uint32_t n = static_cast<uint32_t>(sd->fields.count());
   const uint32_t first = static_cast<uint32_t>(members_.count());
   for (uint32_t i = 0; i < n; ++i)
-    if (!members_.push_back(Val())) return fail("out of memory");
+    if (!members_.push_back(Val())) [[unlikely]] return fail("out of memory");
   for (uint32_t i = 0; i < n; ++i) {
     const Type ft = sd->fields[i].type;
     Val mv;
@@ -1002,7 +1002,7 @@ bool Gen::make_struct(const Type& t, Val* out) {
     } else if (ft.base == Base::Sampler) {
       sampler_val(ft, -1, &mv);      // (bound when the structure is assigned)
     } else {
-      if (!is_float_type(ft) || !new_val(ft.rows, ft.cols, &mv)) return fail("a member of a type the device cannot hold");
+      if (!is_float_type(ft) || !new_val(ft.rows, ft.cols, &mv)) [[unlikely]] return fail("a member of a type the device cannot hold");
     }
     members_[first + i] = mv;
   }
@@ -1014,7 +1014,7 @@ bool Gen::make_struct(const Type& t, Val* out) {
 }
 
 bool Gen::find_field(uint32_t sid, const Node& n, uint32_t* index) {
-  if (sid >= m_.structs.count() || n.c < 1 || n.b < 0 || uint64_t{static_cast<uint32_t>(n.b)} + static_cast<uint32_t>(n.c) > m_.consts.count()) return fail("bad field");
+  if (sid >= m_.structs.count() || n.c < 1 || n.b < 0 || uint64_t{static_cast<uint32_t>(n.b)} + static_cast<uint32_t>(n.c) > m_.consts.count()) [[unlikely]] return fail("bad field");
   const StructDef& sd = *m_.structs[sid];
   for (uint64_t i = 0; i < sd.fields.count(); ++i) {
     const String& name = sd.fields[i].name;
@@ -1030,7 +1030,7 @@ bool Gen::find_field(uint32_t sid, const Node& n, uint32_t* index) {
 }
 
 bool Gen::lv_from_val(const Val& v, LV* out) {
-  if (v.kind == 3 || v.kind == 2) return fail("assignment to a uniform or built-in");
+  if (v.kind == 3 || v.kind == 2) [[unlikely]] return fail("assignment to a uniform or built-in");
   if (v.kind == 4) {      // a whole array (a structure's member)
     *out = LV();
     out->count = v.count;
@@ -1049,7 +1049,7 @@ bool Gen::lv_from_val(const Val& v, LV* out) {
   out->rows = v.rows;
   out->n = v.rows;
   for (uint32_t c = 0; c < v.cols; ++c) {
-    if (v.c[c].file != 'T') return fail("assignment to something that is not a variable");
+    if (v.c[c].file != 'T') [[unlikely]] return fail("assignment to something that is not a variable");
     out->temp[c] = v.c[c].idx;
   }
   return true;
@@ -1058,7 +1058,7 @@ bool Gen::lv_from_val(const Val& v, LV* out) {
 // An integer constant as a value in a register (an immediate); the value keeps saying it is an integer.
 bool Gen::to_float(Val& v) {
   if (!v.is_int) return true;
-  if (!exact_int(v.ival, v.num == kNumUint)) return fail("an integer the device cannot hold exactly");
+  if (!exact_int(v.ival, v.num == kNumUint)) [[unlikely]] return fail("an integer the device cannot hold exactly");
   Oper o;
   const float f = v.num == kNumUint ? static_cast<float>(static_cast<uint32_t>(v.ival)) : static_cast<float>(v.ival);
   if (!scalar_imm(f, &o)) return false;
@@ -1073,7 +1073,7 @@ bool Gen::to_float(Val& v) {
 bool Gen::convert(const Val& in_v, uint8_t num, Val* out) {
   Val in = in_v;
   if (!to_float(in)) return false;
-  if (in.kind) return fail("a conversion of a structure or array");
+  if (in.kind) [[unlikely]] return fail("a conversion of a structure or array");
   const bool to_int = num == kNumInt || num == kNumUint, to_bool = num == kNumBool;
   if ((to_int && in.num != kNumFloat) || (to_bool && in.num == kNumBool) || (!to_int && !to_bool)) {
     *out = in;
@@ -1098,9 +1098,9 @@ bool Gen::attribute_index(const Global& g, uint32_t* index) {
       *index = static_cast<uint32_t>(i);
       return true;
     }
-  if (p.attributes.count() >= sh_.limits.attributes) return fail("too many attributes");
+  if (p.attributes.count() >= sh_.limits.attributes) [[unlikely]] return fail("too many attributes");
   const uint8_t convert = g.type.base == Base::Int ? kTgsiFromInt : (g.type.base == Base::Uint ? kTgsiFromUint : kTgsiAsIs);
-  if (!p.attributes.push_back(TgsiAttribute{g.slot, g.type.rows, convert})) return fail("out of memory");
+  if (!p.attributes.push_back(TgsiAttribute{g.slot, g.type.rows, convert})) [[unlikely]] return fail("out of memory");
   *index = static_cast<uint32_t>(p.attributes.count() - 1);
   return true;
 }
@@ -1112,8 +1112,8 @@ bool Gen::attribute_at(uint32_t key, uint32_t comps, uint32_t* index) {
       *index = static_cast<uint32_t>(i);
       return true;
     }
-  if (p.attributes.count() >= sh_.limits.attributes) return fail("too many attributes");
-  if (!p.attributes.push_back(TgsiAttribute{key, static_cast<uint8_t>(comps)})) return fail("out of memory");
+  if (p.attributes.count() >= sh_.limits.attributes) [[unlikely]] return fail("too many attributes");
+  if (!p.attributes.push_back(TgsiAttribute{key, static_cast<uint8_t>(comps)})) [[unlikely]] return fail("out of memory");
   *index = static_cast<uint32_t>(p.attributes.count() - 1);
   return true;
 }
@@ -1139,20 +1139,20 @@ bool Gen::frag_input(bool face, Val* out) {
 }
 
 bool Gen::global_val(uint64_t gi, Val* out) {
-  if (gi >= m_.globals.count()) return fail("bad global");
+  if (gi >= m_.globals.count()) [[unlikely]] return fail("bad global");
   const Global& g = *m_.globals[gi];
   switch (g.kind) {
     case GlobalKind::Const: {
-      if (g.init < 0) return fail("a constant the device cannot take");
+      if (g.init < 0) [[unlikely]] return fail("a constant the device cannot take");
       if (g.type.array || g.type.base == Base::Struct) {      // (made at the start: run())
-        if (gi >= globals_.count() || !globals_[gi].valid) return fail("a constant the device cannot take");
+        if (gi >= globals_.count() || !globals_[gi].valid) [[unlikely]] return fail("a constant the device cannot take");
         val_of(globals_[gi], out);
         return true;
       }
       return eval(g.init, out);
     }
     case GlobalKind::Buffer:   // (a WGSL var<uniform> is a buffer binding; a storage buffer is not for the device)
-      if (g.storage) return fail("a storage buffer");
+      if (g.storage) [[unlikely]] return fail("a storage buffer");
       [[fallthrough]];
     case GlobalKind::Uniform: {
       if (g.type.base == Base::Sampler) {
@@ -1166,7 +1166,7 @@ bool Gen::global_val(uint64_t gi, Val* out) {
         return true;
       }
       if (g.type.array) {      // (copied into a variable at the start, when the shader reads it as a whole: see uniform_arrays())
-        if (gi >= globals_.count() || !globals_[gi].valid) return fail("a uniform array used as a whole");
+        if (gi >= globals_.count() || !globals_[gi].valid) [[unlikely]] return fail("a uniform array used as a whole");
         val_of(globals_[gi], out);
         return true;
       }
@@ -1193,9 +1193,9 @@ bool Gen::global_val(uint64_t gi, Val* out) {
       return true;
     }
     case GlobalKind::In: {
-      if (g.builtin != kBvNone) return fail("a built-in input");
+      if (g.builtin != kBvNone) [[unlikely]] return fail("a built-in input");
       const bool fs_struct = !vs_ && g.type.element().base == Base::Struct;      // (a structure varying: copied at the start - run() for the fragment stage, stage_start())
-      if (g.type.base == Base::Bool || (!is_float_type(g.type.element()) && !fs_struct) || (vs_ && (g.type.cols != 1 || g.type.array))) return fail("an input of a type the device cannot take");
+      if (g.type.base == Base::Bool || (!is_float_type(g.type.element()) && !fs_struct) || (vs_ && (g.type.cols != 1 || g.type.array))) [[unlikely]] return fail("an input of a type the device cannot take");
       out->rows = g.type.rows;
       out->cols = 1;
       out->is_int = false;
@@ -1208,7 +1208,7 @@ bool Gen::global_val(uint64_t gi, Val* out) {
         return true;
       }
       if (!fs_) {      // a geometry or tessellation stage: its inputs were copied into variables at the start (stage_start)
-        if (gi >= stage_vars_.count() || !stage_vars_[gi].ready) return fail("an input the stage before does not write");
+        if (gi >= stage_vars_.count() || !stage_vars_[gi].ready) [[unlikely]] return fail("an input the stage before does not write");
         Var v;
         if (!global_var(gi, &v)) return false;
         val_of(v, out);
@@ -1226,7 +1226,7 @@ bool Gen::global_val(uint64_t gi, Val* out) {
         for (uint32_t c = 0; c < g.type.cols; ++c) out->c[c] = zero;
         return true;
       }
-      if (l && l->flat != g.flat) return fail("a varying the device cannot take");
+      if (l && l->flat != g.flat) [[unlikely]] return fail("a varying the device cannot take");
       if (g.type.array || g.type.base == Base::Struct) {      // (copied into variables at the start: see run())
         Var v;
         if (!global_var(gi, &v)) return false;
@@ -1259,14 +1259,14 @@ bool Gen::global_val(uint64_t gi, Val* out) {
         return true;
       }
       if (g.kind == GlobalKind::Builtin && g.builtin != kBvPosition && g.builtin != kBvPointSize && g.builtin != kBvFragColor && !(fs_ && (g.builtin == kBvFragData || g.builtin == kBvFragDepth)) &&
-          !(!fs_ && g.builtin == kBvClipDistance))
+          !(!fs_ && g.builtin == kBvClipDistance)) [[unlikely]]
         return fail(builtin_why(g.builtin));
-      if ((g.builtin == kBvFragColor) != (fs_ && g.builtin == kBvFragColor) || (!fs_ && g.builtin == kBvFragColor)) return fail("gl_FragColor in a vertex shader");
-      if (fs_ && (g.builtin == kBvPosition || g.builtin == kBvPointSize)) return fail("a vertex output in a fragment shader");
-      if (stage_ == kStControl && g.kind == GlobalKind::Out && g.per_vertex) return fail("a control stage output of another invocation, or all of them");
+      if ((g.builtin == kBvFragColor) != (fs_ && g.builtin == kBvFragColor) || (!fs_ && g.builtin == kBvFragColor)) [[unlikely]] return fail("gl_FragColor in a vertex shader");
+      if (fs_ && (g.builtin == kBvPosition || g.builtin == kBvPointSize)) [[unlikely]] return fail("a vertex output in a fragment shader");
+      if (stage_ == kStControl && g.kind == GlobalKind::Out && g.per_vertex) [[unlikely]] return fail("a control stage output of another invocation, or all of them");
       if (stage_ == kStControl && g.kind == GlobalKind::Out && g.patch) return patch_read(gi, out);
-      if (entry_ < 0 && g.kind == GlobalKind::Private && g.is_read_only && (gi >= stage_vars_.count() || !stage_vars_[gi].ready)) return fail("a system value the device does not give");
-      if (g.kind == GlobalKind::Out && g.name.view().equals("gl_ViewportIndex")) return fail("gl_ViewportIndex");
+      if (entry_ < 0 && g.kind == GlobalKind::Private && g.is_read_only && (gi >= stage_vars_.count() || !stage_vars_[gi].ready)) [[unlikely]] return fail("a system value the device does not give");
+      if (g.kind == GlobalKind::Out && g.name.view().equals("gl_ViewportIndex")) [[unlikely]] return fail("gl_ViewportIndex");
       Var v;
       if (!global_var(gi, &v)) return false;
       val_of(v, out);
@@ -1280,9 +1280,9 @@ bool Gen::global_val(uint64_t gi, Val* out) {
 
 bool Gen::const_val(const Node& n, Val* out) {
   const Type& t = n.type;
-  if (t.array || t.base == Base::Struct) return fail("a constant array or structure");
+  if (t.array || t.base == Base::Struct) [[unlikely]] return fail("a constant array or structure");
   const uint32_t lanes = static_cast<uint32_t>(t.rows) * t.cols;
-  if (n.a < 0 || uint64_t{static_cast<uint32_t>(n.a)} + lanes > m_.consts.count()) return fail("bad constant");
+  if (n.a < 0 || uint64_t{static_cast<uint32_t>(n.a)} + lanes > m_.consts.count()) [[unlikely]] return fail("bad constant");
   const uint32_t base = static_cast<uint32_t>(n.a);
   const bool integer = t.base == Base::Int || t.base == Base::Uint;
   if (integer && lanes == 1) {      // (kept as a number: it may be an index)
@@ -1292,8 +1292,8 @@ bool Gen::const_val(const Node& n, Val* out) {
     out->ival = static_cast<int32_t>(m_.consts[base]);
     return true;
   }
-  if (t.base != Base::Float && t.base != Base::Bool && !integer) return fail("a constant of a type the device cannot take");
-  if (t.rows > 4 || t.cols > 4) return fail("bad constant");
+  if (t.base != Base::Float && t.base != Base::Bool && !integer) [[unlikely]] return fail("a constant of a type the device cannot take");
+  if (t.rows > 4 || t.cols > 4) [[unlikely]] return fail("bad constant");
   out->rows = t.rows;
   out->cols = t.cols;
   out->is_int = false;
@@ -1306,10 +1306,10 @@ bool Gen::const_val(const Node& n, Val* out) {
       if (t.base == Base::Bool) {
         v[r] = bits ? 1.0f : 0.0f;
       } else if (t.base == Base::Int) {
-        if (!exact_int(static_cast<int32_t>(bits), false)) return fail("an integer the device cannot hold exactly");
+        if (!exact_int(static_cast<int32_t>(bits), false)) [[unlikely]] return fail("an integer the device cannot hold exactly");
         v[r] = static_cast<float>(static_cast<int32_t>(bits));
       } else if (t.base == Base::Uint) {
-        if (!exact_int(static_cast<int32_t>(bits), true)) return fail("an integer the device cannot hold exactly");
+        if (!exact_int(static_cast<int32_t>(bits), true)) [[unlikely]] return fail("an integer the device cannot hold exactly");
         v[r] = static_cast<float>(bits);
       } else {
         __builtin_memcpy(&v[r], &bits, 4);
@@ -1322,13 +1322,13 @@ bool Gen::const_val(const Node& n, Val* out) {
 
 bool Gen::const_index(int32_t id, int32_t* out) {
   Val v;
-  if (id < 0 || m_.nodes[static_cast<uint64_t>(id)].kind != NodeKind::Const || !eval(id, &v) || !v.is_int) return fail("an index that is not a constant");
+  if (id < 0 || m_.nodes[static_cast<uint64_t>(id)].kind != NodeKind::Const || !eval(id, &v) || !v.is_int) [[unlikely]] return fail("an index that is not a constant");
   *out = v.ival;
   return true;
 }
 
 bool Gen::swizzle_indices(const Node& n, uint32_t* idx, uint32_t* count) {
-  if (n.c < 1 || n.c > 4 || n.b < 0 || uint64_t{static_cast<uint32_t>(n.b)} + static_cast<uint32_t>(n.c) > m_.consts.count()) return fail("a structure field");
+  if (n.c < 1 || n.c > 4 || n.b < 0 || uint64_t{static_cast<uint32_t>(n.b)} + static_cast<uint32_t>(n.c) > m_.consts.count()) [[unlikely]] return fail("a structure field");
   *count = static_cast<uint32_t>(n.c);
   for (int32_t i = 0; i < n.c; ++i) {
     switch (static_cast<char>(m_.consts[static_cast<uint64_t>(n.b + i)])) {
@@ -1363,10 +1363,10 @@ bool Gen::store(const LV& l, const Val& v_in) {
   Val v = v_in;
   if (!to_float(v)) return false;
   if (l.count || v.kind == 4) {      // a whole array: element by element
-    if (!l.count || v.kind != 4 || v.count != l.count) return fail("assignment of arrays of other sizes");
+    if (!l.count || v.kind != 4 || v.count != l.count) [[unlikely]] return fail("assignment of arrays of other sizes");
     for (uint32_t e = 0; e < l.count; ++e) {
       if (elems_[static_cast<uint64_t>(v.first) + e].sampler) {      // (a sampler: which uniform it is)
-        if (!elems_[static_cast<uint64_t>(l.first) + e].sampler) return fail("assignment of a sampler");
+        if (!elems_[static_cast<uint64_t>(l.first) + e].sampler) [[unlikely]] return fail("assignment of a sampler");
         elems_[static_cast<uint64_t>(l.first) + e].sslot = elems_[static_cast<uint64_t>(v.first) + e].sslot;
         continue;
       }
@@ -1374,19 +1374,19 @@ bool Gen::store(const LV& l, const Val& v_in) {
       Val ev;
       lv_of(elems_[static_cast<uint64_t>(l.first) + e], &el);
       val_of(elems_[static_cast<uint64_t>(v.first) + e], &ev);
-      if (!store(el, ev)) return false;
+      if (!store(el, ev)) [[unlikely]] return false;
     }
     return true;
   }
   if (l.agg || v.kind) {      // a whole structure: member by member
-    if (!l.agg || v.kind != 1 || l.sid != v.sid || l.sid >= m_.structs.count()) return fail("assignment of a whole structure");
+    if (!l.agg || v.kind != 1 || l.sid != v.sid || l.sid >= m_.structs.count()) [[unlikely]] return fail("assignment of a whole structure");
     const uint64_t members = m_.structs[l.sid]->fields.count();
     for (uint64_t i = 0; i < members; ++i) {
       LV ml;
       if (!resolve_member(static_cast<uint64_t>(v.first) + i)) return false;
       const Val mv = members_[static_cast<uint64_t>(v.first) + i];
       if (mv.kind == 5) {      // (a sampler member: which uniform it is)
-        if (members_[static_cast<uint64_t>(l.first) + i].kind != 5) return fail("assignment of a sampler");
+        if (members_[static_cast<uint64_t>(l.first) + i].kind != 5) [[unlikely]] return fail("assignment of a sampler");
         members_[static_cast<uint64_t>(l.first) + i] = mv;
         continue;
       }
@@ -1395,11 +1395,11 @@ bool Gen::store(const LV& l, const Val& v_in) {
     return true;
   }
   if (l.cols > 1) {
-    if (v.cols != l.cols || v.rows != l.rows) return fail("matrix assignment of another shape");
+    if (v.cols != l.cols || v.rows != l.rows) [[unlikely]] return fail("matrix assignment of another shape");
     for (uint32_t c = 0; c < l.cols; ++c) inst_rows("MOV", l.temp[c], l.rows, &v.c[c]);
     return true;
   }
-  if (v.cols != 1 || v.rows != l.n) return fail(shape_why(v, l.n));
+  if (v.cols != 1 || v.rows != l.n) [[unlikely]] return fail(shape_why(v, l.n));
   Oper s = v.c[0];
   bool used[4] = {false, false, false, false};
   for (uint32_t j = 0; j < l.n; ++j) {
@@ -1416,23 +1416,23 @@ bool Gen::store(const LV& l, const Val& v_in) {
 }
 
 bool Gen::lvalue(int32_t id, LV* out) {
-  if (id < 0) return fail("missing expression");
+  if (id < 0) [[unlikely]] return fail("missing expression");
   const Node& n = m_.nodes[static_cast<uint64_t>(id)];
   switch (n.kind) {
     case NodeKind::Local: {
       const Var* v = local(n.ival);
-      if (!v || !v->valid) return fail("a variable used before it is declared");
+      if (!v || !v->valid) [[unlikely]] return fail("a variable used before it is declared");
       lv_of(*v, out);
       return true;
     }
     case NodeKind::Global: {
-      if (n.ival < 0 || static_cast<uint64_t>(n.ival) >= m_.globals.count()) return fail("bad global");
+      if (n.ival < 0 || static_cast<uint64_t>(n.ival) >= m_.globals.count()) [[unlikely]] return fail("bad global");
       const Global& g = *m_.globals[static_cast<uint64_t>(n.ival)];
-      if ((g.kind != GlobalKind::Out && g.kind != GlobalKind::Private && g.kind != GlobalKind::Builtin) || g.is_read_only) return fail("assignment to an input or uniform");
+      if ((g.kind != GlobalKind::Out && g.kind != GlobalKind::Private && g.kind != GlobalKind::Builtin) || g.is_read_only) [[unlikely]] return fail("assignment to an input or uniform");
       if (stage_ == kStControl && g.kind == GlobalKind::Out && g.patch) {      // a patch output: put out at the end if this invocation wrote it (control_end)
         const uint64_t gi = static_cast<uint64_t>(n.ival);
         Var v;
-        if (gi >= stage_vars_.count() || !stage_vars_[gi].patch || !global_var(gi, &v)) return fail("a patch output the device cannot take");
+        if (gi >= stage_vars_.count() || !stage_vars_[gi].patch || !global_var(gi, &v)) [[unlikely]] return fail("a patch output the device cannot take");
         lv_of(v, out);
         return true;
       }
@@ -1452,11 +1452,11 @@ bool Gen::lvalue(int32_t id, LV* out) {
         return lv_from_val(members_[static_cast<uint64_t>(base.first) + f], out);
       }
       if (!swizzle_indices(n, idx, &count)) return false;
-      if (base.cols != 1) return fail("a swizzle of a matrix");
+      if (base.cols != 1) [[unlikely]] return fail("a swizzle of a matrix");
       LV r = base;
       r.n = static_cast<uint8_t>(count);
       for (uint32_t j = 0; j < count; ++j) {
-        if (idx[j] >= base.n) return fail("swizzle out of range");
+        if (idx[j] >= base.n) [[unlikely]] return fail("swizzle out of range");
         r.chan[j] = base.chan[idx[j]];
       }
       *out = r;
@@ -1469,7 +1469,7 @@ bool Gen::lvalue(int32_t id, LV* out) {
         if (!control_output(n, &v) || !own_point(n, &j)) return false;
         if (j >= 0) {      // x[gl_InvocationID][j] of an array of arrays
           int32_t k;
-          if (!const_index(j, &k) || k < 0 || static_cast<uint32_t>(k) >= v.count) return fail("an indexed assignment the device cannot take");
+          if (!const_index(j, &k) || k < 0 || static_cast<uint32_t>(k) >= v.count) [[unlikely]] return fail("an indexed assignment the device cannot take");
           lv_of(elems_[static_cast<uint64_t>(v.first) + static_cast<uint32_t>(k)], out);
           return true;
         }
@@ -1478,14 +1478,14 @@ bool Gen::lvalue(int32_t id, LV* out) {
       }
       LV base;
       int32_t k;
-      if (!lvalue(n.a, &base) || !const_index(n.b, &k) || k < 0) return fail("an indexed assignment the device cannot take");
+      if (!lvalue(n.a, &base) || !const_index(n.b, &k) || k < 0) [[unlikely]] return fail("an indexed assignment the device cannot take");
       if (base.count) {      // an array element
-        if (static_cast<uint32_t>(k) >= base.count) return fail("index out of range");
+        if (static_cast<uint32_t>(k) >= base.count) [[unlikely]] return fail("index out of range");
         lv_of(elems_[static_cast<uint64_t>(base.first) + static_cast<uint32_t>(k)], out);
         return true;
       }
       if (base.cols > 1) {
-        if (k >= base.cols) return fail("index out of range");
+        if (k >= base.cols) [[unlikely]] return fail("index out of range");
         LV r;
         r.cols = 1;
         r.rows = base.rows;
@@ -1494,7 +1494,7 @@ bool Gen::lvalue(int32_t id, LV* out) {
         *out = r;
         return true;
       }
-      if (k >= base.n) return fail("index out of range");
+      if (k >= base.n) [[unlikely]] return fail("index out of range");
       LV r = base;
       r.n = 1;
       r.chan[0] = base.chan[k];
@@ -1506,9 +1506,9 @@ bool Gen::lvalue(int32_t id, LV* out) {
 }
 
 bool Gen::elementwise(const char* opc, const Val& a, const Val& b, Val* out) {
-  if (a.is_int || b.is_int || a.kind || b.kind) return fail("integer arithmetic");
+  if (a.is_int || b.is_int || a.kind || b.kind) [[unlikely]] return fail("integer arithmetic");
   const bool a_scalar = a.cols == 1 && a.rows == 1, b_scalar = b.cols == 1 && b.rows == 1;
-  if (!a_scalar && !b_scalar && (a.cols != b.cols || a.rows != b.rows)) return fail("operands of different shapes");
+  if (!a_scalar && !b_scalar && (a.cols != b.cols || a.rows != b.rows)) [[unlikely]] return fail("operands of different shapes");
   const uint32_t cols = a.cols > b.cols ? a.cols : b.cols;
   const uint32_t rows = a.rows > b.rows ? a.rows : b.rows;
   if (!new_val(rows, cols, out)) return false;
@@ -1522,7 +1522,7 @@ bool Gen::elementwise(const char* opc, const Val& a, const Val& b, Val* out) {
 
 // OP applied to each component separately, for TGSI's scalar instructions (RCP, SQRT, POW, ...): each reads x of its source and fills the channels written.
 bool Gen::per_component(const char* opc, const Val& a, const Val* b, Val* out) {
-  if (a.is_int || (b && b->is_int) || a.cols != 1 || (b && b->cols != 1)) return fail("a scalar function of a matrix or integer");
+  if (a.is_int || (b && b->is_int) || a.cols != 1 || (b && b->cols != 1)) [[unlikely]] return fail("a scalar function of a matrix or integer");
   const uint32_t rows = b && b->rows > a.rows ? b->rows : a.rows;
   if (!new_val(rows, 1, out)) return false;
   for (uint32_t j = 0; j < rows; ++j) {
@@ -1538,7 +1538,7 @@ bool Gen::per_component(const char* opc, const Val& a, const Val* b, Val* out) {
 }
 
 bool Gen::mat_vec(const Val& m, const Val& v, Val* out) {
-  if (v.cols != 1 || v.rows != m.cols) return fail("matrix and vector sizes do not match");
+  if (v.cols != 1 || v.rows != m.cols) [[unlikely]] return fail("matrix and vector sizes do not match");
   if (!new_val(m.rows, 1, out)) return false;
   const Oper s0 = component(v.c[0], 0);
   inst_rows("MUL", out->c[0].idx, m.rows, &m.c[0], &s0);
@@ -1550,7 +1550,7 @@ bool Gen::mat_vec(const Val& m, const Val& v, Val* out) {
 }
 
 bool Gen::dot(const Val& a, const Val& b, Val* out) {
-  if (a.cols != 1 || b.cols != 1 || a.rows != b.rows || a.is_int || b.is_int) return fail("dot of other shapes");
+  if (a.cols != 1 || b.cols != 1 || a.rows != b.rows || a.is_int || b.is_int) [[unlikely]] return fail("dot of other shapes");
   if (!new_val(1, 1, out)) return false;
   static const char* const kDp[] = {"MUL", "MUL", "DP2", "DP3", "DP4"};
   inst_rows(kDp[a.rows], out->c[0].idx, 1, &a.c[0], &b.c[0]);
@@ -1577,7 +1577,7 @@ bool Gen::binary(Op op, const Val& a_in, const Val& b_in, Val* out) {
     out->num = kNumBool;
     return true;
   }
-  if (a.kind || b.kind) return fail("arithmetic on a structure or array");
+  if (a.kind || b.kind) [[unlikely]] return fail("arithmetic on a structure or array");
   // the kind of number of the result: that of both, a float with a float operand (desktop GL converts implicitly), unsigned for int with uint
   const uint8_t rnum = a.num == b.num ? a.num : (a.num == kNumFloat || b.num == kNumFloat ? kNumFloat : kNumUint);
   const bool integer = rnum == kNumInt || rnum == kNumUint;
@@ -1597,17 +1597,17 @@ bool Gen::binary(Op op, const Val& a_in, const Val& b_in, Val* out) {
       return true;
     }
     case Op::Mod: {      // a % b of integers: a - b * trunc(a / b)
-      if (!integer) return fail("% of floats");
+      if (!integer) [[unlikely]] return fail("% of floats");
       Val q, t, m;
       if (!elementwise("DIV", a, b, &q) || !new_val(q.rows, q.cols, &t)) return false;
       for (uint32_t c = 0; c < q.cols; ++c) inst_rows("TRUNC", t.c[c].idx, q.rows, &q.c[c]);
       return elementwise("MUL", b, t, &m) && with_num(elementwise("SUB", a, m, out));
     }
     case Op::Shl: case Op::Shr: {      // a multiplication or a division by 2^b (rounded down, as the arithmetic shift does); the result is the left operand's type
-      if (a.num != kNumInt && a.num != kNumUint) return fail("a shift the device cannot take");
+      if (a.num != kNumInt && a.num != kNumUint) [[unlikely]] return fail("a shift the device cannot take");
       Val kv;
       if (b_const) {
-        if (b_k < 0 || b_k > 23) return fail("a shift the device cannot take");
+        if (b_k < 0 || b_k > 23) [[unlikely]] return fail("a shift the device cannot take");
         Oper k;
         if (!scalar_imm(static_cast<float>(1u << b_k), &k)) return false;
         kv.c[0] = k;
@@ -1628,7 +1628,7 @@ bool Gen::binary(Op op, const Val& a_in, const Val& b_in, Val* out) {
     case Op::And: case Op::Or: case Op::Xor: {
       // on the integers' bits: each side converted to the device's integers, the operator, and back (the translation keeps integers as floats, exact below
       // 2^24 - and so are the results of these on such values)
-      if (!integer || a.num != b.num || a.cols != 1 || b.cols != 1 || (a.rows != b.rows && a.rows != 1 && b.rows != 1)) return fail("bitwise integer operators");
+      if (!integer || a.num != b.num || a.cols != 1 || b.cols != 1 || (a.rows != b.rows && a.rows != 1 && b.rows != 1)) [[unlikely]] return fail("bitwise integer operators");
       const bool is_unsigned = rnum == kNumUint;
       const uint32_t rows = a.rows > b.rows ? a.rows : b.rows;
       uint16_t ta, tb;
@@ -1645,7 +1645,7 @@ bool Gen::binary(Op op, const Val& a_in, const Val& b_in, Val* out) {
     case Op::Mul: {
       if (a.cols == 1 && b.cols == 1) return elementwise("MUL", a, b, out);
       if (a.cols > 1 && b.cols > 1) {   // matrix * matrix: each column of the right one through the left one
-        if (b.rows != a.cols) return fail("matrix sizes do not match");
+        if (b.rows != a.cols) [[unlikely]] return fail("matrix sizes do not match");
         if (!new_val(a.rows, b.cols, out)) return false;
         for (uint32_t j = 0; j < b.cols; ++j) {
           Val col;
@@ -1659,7 +1659,7 @@ bool Gen::binary(Op op, const Val& a_in, const Val& b_in, Val* out) {
       }
       if (a.cols > 1 && b.rows > 1) return mat_vec(a, b, out);
       if (b.cols > 1 && a.rows > 1) {   // row vector * matrix: a dot product per column
-        if (a.rows != b.rows) return fail("matrix and vector sizes do not match");
+        if (a.rows != b.rows) [[unlikely]] return fail("matrix and vector sizes do not match");
         if (!new_val(b.cols, 1, out)) return false;
         static const char* const kDp[] = {"MUL", "MUL", "DP2", "DP3", "DP4"};
         for (uint32_t j = 0; j < b.cols; ++j) inst(kDp[a.rows], out->c[0].idx, kChan[j], &a.c[0], &b.c[j]);
@@ -1680,7 +1680,7 @@ bool Gen::binary(Op op, const Val& a_in, const Val& b_in, Val* out) {
       }
       [[fallthrough]];
     case Op::Lt: case Op::Le: case Op::Gt: case Op::Ge: {
-      if (a.cols != 1 || b.cols != 1 || a.rows != 1 || b.rows != 1) return fail("a comparison of vectors");
+      if (a.cols != 1 || b.cols != 1 || a.rows != 1 || b.rows != 1) [[unlikely]] return fail("a comparison of vectors");
       const Val* x = &a;
       const Val* y = &b;
       const char* opc = "SLT";
@@ -1702,7 +1702,7 @@ bool Gen::binary(Op op, const Val& a_in, const Val& b_in, Val* out) {
 
 // Builds a vector of `rows` components from single-component operands (see component()), one MOV each.
 bool Gen::pieces_to_vec(const Oper* comps, uint32_t count, uint32_t rows, Val* out) {
-  if (count < rows) return fail("too few components");
+  if (count < rows) [[unlikely]] return fail("too few components");
   if (!new_val(rows, 1, out)) return false;
   for (uint32_t k = 0; k < rows; ++k) inst("MOV", out->c[0].idx, kChan[k], &comps[k]);   // (each operand has one component in every swizzle slot)
   return true;
@@ -1738,7 +1738,7 @@ bool Gen::construct(const Node& n, Val* out) {
   if (t.base == Base::Void && t.array == 0) t.base = Base::Float;   // WGSL vec3(1.0, 2.0, 3.0): the element type is the arguments'
   if (t.array && t.base != Base::Void) {      // float[3](a, b, c): a new array variable, element by element
     if (t.array == 0xFFFFFFFFu) t.array = static_cast<uint32_t>(n.count);
-    if (t.array != static_cast<uint32_t>(n.count)) return fail("an array constructor the device cannot take");      // (how large: make_var's limits)
+    if (t.array != static_cast<uint32_t>(n.count)) [[unlikely]] return fail("an array constructor the device cannot take");      // (how large: make_var's limits)
     Var v;
     if (!make_var(t, &v)) return false;
     for (int32_t i = 0; i < n.count; ++i) {
@@ -1746,15 +1746,15 @@ bool Gen::construct(const Node& n, Val* out) {
       LV l;
       if (!eval(m_.kids[static_cast<uint64_t>(n.first + i)], &e)) return false;
       lv_of(elems_[static_cast<uint64_t>(v.first) + static_cast<uint32_t>(i)], &l);
-      if (!store(l, e)) return false;
+      if (!store(l, e)) [[unlikely]] return false;
     }
     val_of(v, out);
     return true;
   }
-  if (t.array == 0xFFFFFFFFu) return fail("an array constructor");
+  if (t.array == 0xFFFFFFFFu) [[unlikely]] return fail("an array constructor");
   if (t.base == Base::Struct) {      // S(a, b, ...): a new structure variable, member by member
     const StructDef* sd = m_.struct_of(t);
-    if (!sd || static_cast<uint64_t>(n.count) != sd->fields.count()) return fail("a constructor the device cannot take");
+    if (!sd || static_cast<uint64_t>(n.count) != sd->fields.count()) [[unlikely]] return fail("a constructor the device cannot take");
     Var v;
     if (!make_var(t, &v) || !v.is_struct) return false;
     for (int32_t i = 0; i < n.count; ++i) {
@@ -1765,17 +1765,17 @@ bool Gen::construct(const Node& n, Val* out) {
     val_of(v, out);
     return true;
   }
-  if (!is_float_type(t) || n.count < 1 || n.count > 16) return fail("a constructor the device cannot take");
+  if (!is_float_type(t) || n.count < 1 || n.count > 16) [[unlikely]] return fail("a constructor the device cannot take");
   Val args[16];
   uint32_t total = 0;
   Oper comps[16];
   for (int32_t i = 0; i < n.count; ++i) {
     Val& a = args[i];
     if (!eval(m_.kids[static_cast<uint64_t>(n.first + i)], &a) || !to_float(a)) return false;
-    if (a.kind) return fail("a structure in a constructor");
+    if (a.kind) [[unlikely]] return fail("a structure in a constructor");
     for (uint32_t c = 0; c < a.cols; ++c)
       for (uint32_t r = 0; r < a.rows; ++r) {
-        if (total >= 16) return fail("too many components");
+        if (total >= 16) [[unlikely]] return fail("too many components");
         comps[total++] = component(a.c[c], r);
       }
   }
@@ -1840,7 +1840,7 @@ bool Gen::construct(const Node& n, Val* out) {
     for (uint32_t c = 0; c < cols; ++c) out->c[c] = args[c].c[0];
     return true;
   }
-  if (total < rows * cols) return fail("too few components");
+  if (total < rows * cols) [[unlikely]] return fail("too few components");
   for (uint32_t c = 0; c < cols; ++c) {
     Val col;
     if (!pieces_to_vec(comps + c * rows, total - c * rows, rows, &col)) return false;
@@ -1850,12 +1850,12 @@ bool Gen::construct(const Node& n, Val* out) {
 }
 
 bool Gen::call_args(const Node& n, Val* args, uint32_t max, uint32_t* count) {
-  if (n.count < 0 || static_cast<uint32_t>(n.count) > max) return fail("too many arguments");
+  if (n.count < 0 || static_cast<uint32_t>(n.count) > max) [[unlikely]] return fail("too many arguments");
   *count = static_cast<uint32_t>(n.count);
   for (uint32_t i = 0; i < *count; ++i) {
     if (!eval(m_.kids[static_cast<uint64_t>(n.first) + i], &args[i])) return false;
     if (!to_float(args[i])) return false;
-    if (args[i].kind) return fail("a structure argument");
+    if (args[i].kind) [[unlikely]] return fail("a structure argument");
   }
   return true;
 }
@@ -1865,8 +1865,8 @@ bool Gen::builtin(const Node& n, Val* out) {
     case BuiltinFn::EmitVertex:
     case BuiltinFn::EndPrimitive: {      // (stream 0: the x of an immediate zero)
       const bool emit = static_cast<BuiltinFn>(n.ival) == BuiltinFn::EmitVertex;
-      if (stage_ != kStGeometry) return fail("EmitVertex() or EndPrimitive() outside a geometry shader");
-      if (emit && !write_vertex_outputs()) return false;
+      if (stage_ != kStGeometry) [[unlikely]] return fail("EmitVertex() or EndPrimitive() outside a geometry shader");
+      if (emit && !write_vertex_outputs()) [[unlikely]] return false;
       Oper zero;
       if (!scalar_imm(0.0f, &zero)) return false;
       begin_inst(emit ? "EMIT" : "ENDPRIM");
@@ -1880,7 +1880,7 @@ bool Gen::builtin(const Node& n, Val* out) {
     case BuiltinFn::EndStreamPrimitive: return fail("vertex streams");
     case BuiltinFn::Barrier:
       // (a control stage's invocations put out what they wrote, then wait for each other: what they read of each other after it is in the output registers)
-      if (stage_ != kStControl) return fail("barrier()");
+      if (stage_ != kStControl) [[unlikely]] return fail("barrier()");
       if (!control_end() || !mark_unwritten()) return false;      // (what it wrote is in the output registers now, which the reads take)
       begin_inst("BARRIER");
       end_inst();
@@ -1891,7 +1891,7 @@ bool Gen::builtin(const Node& n, Val* out) {
   // modf(x, out i): the whole part goes to the second argument (an lvalue), the fraction is the result
   if (static_cast<BuiltinFn>(n.ival) == BuiltinFn::Modf) {
     Val x, ip;
-    if (n.count != 2 || !eval(m_.kids[static_cast<uint64_t>(n.first)], &x) || !to_float(x)) return fail("modf of other arguments");
+    if (n.count != 2 || !eval(m_.kids[static_cast<uint64_t>(n.first)], &x) || !to_float(x)) [[unlikely]] return fail("modf of other arguments");
     if (x.kind || x.cols != 1 || !new_val(x.rows, 1, &ip)) return false;
     inst_rows("TRUNC", ip.c[0].idx, x.rows, &x.c[0]);
     if (!assign_to(m_.kids[static_cast<uint64_t>(n.first) + 1], ip)) return false;
@@ -1954,7 +1954,7 @@ bool Gen::builtin(const Node& n, Val* out) {
       return need(3) && elementwise("MAX", a[0], a[1], &t) && elementwise("MIN", t, a[2], out) && ((out->num = a[0].num), true);
     }
     case BuiltinFn::Mix: {   // mix(x, y, a) = x * (1 - a) + y * a, which is LRP(a, y, x)
-      if (!need(3) || a[0].cols != 1 || a[1].cols != 1 || a[0].rows != a[1].rows) return fail("mix of other shapes");
+      if (!need(3) || a[0].cols != 1 || a[1].cols != 1 || a[0].rows != a[1].rows) [[unlikely]] return fail("mix of other shapes");
       if (!new_val(a[0].rows, 1, out)) return false;
       if (a[2].num == kNumBool) {      // mix(x, y, bvec): y where true - a choice, not arithmetic
         Oper nc = a[2].c[0];
@@ -1992,7 +1992,7 @@ bool Gen::builtin(const Node& n, Val* out) {
       return elementwise("MAX", a[0], zv, &t) && elementwise("MIN", t, ov, out);
     }
     case BuiltinFn::Select: {   // select(f, t, cond)
-      if (!need(3) || a[2].rows != 1 || a[2].cols != 1 || a[0].cols != a[1].cols || a[0].rows != a[1].rows) return fail("select of other shapes");
+      if (!need(3) || a[2].rows != 1 || a[2].cols != 1 || a[0].cols != a[1].cols || a[0].rows != a[1].rows) [[unlikely]] return fail("select of other shapes");
       if (!new_val(a[0].rows, a[0].cols, out)) return false;
       Oper nc = component(a[2].c[0], 0);
       nc.neg = !nc.neg;
@@ -2013,12 +2013,12 @@ bool Gen::builtin(const Node& n, Val* out) {
     }
     case BuiltinFn::Normalize: {
       Val d, r;
-      if (!need(1) || a[0].cols != 1 || a[0].rows < 2) return fail("normalize of other shapes");
+      if (!need(1) || a[0].cols != 1 || a[0].rows < 2) [[unlikely]] return fail("normalize of other shapes");
       if (!dot(a[0], a[0], &d) || !per_component("RSQ", d, nullptr, &r)) return false;
       return elementwise("MUL", a[0], r, out);
     }
     case BuiltinFn::Cross: {
-      if (!need(2) || a[0].cols != 1 || a[0].rows != 3 || a[1].rows != 3 || a[1].cols != 1) return fail("cross of other shapes");
+      if (!need(2) || a[0].cols != 1 || a[0].rows != 3 || a[1].rows != 3 || a[1].cols != 1) [[unlikely]] return fail("cross of other shapes");
       if (!new_val(3, 1, out)) return false;
       inst_rows("XPD", out->c[0].idx, 3, &a[0].c[0], &a[1].c[0]);
       return true;
@@ -2033,7 +2033,7 @@ bool Gen::builtin(const Node& n, Val* out) {
     }
     case BuiltinFn::MatrixCompMult: return need(2) && elementwise("MUL", a[0], a[1], out);
     case BuiltinFn::Transpose: {
-      if (!need(1) || a[0].cols == 1) return fail("transpose of other shapes");
+      if (!need(1) || a[0].cols == 1) [[unlikely]] return fail("transpose of other shapes");
       out->rows = a[0].cols;
       out->cols = a[0].rows;
       out->is_int = false;
@@ -2047,7 +2047,7 @@ bool Gen::builtin(const Node& n, Val* out) {
       return true;
     }
     case BuiltinFn::IsNan: case BuiltinFn::IsInf: {      // NaN is not itself; an infinity is its absolute value's
-      if (!need(1) || a[0].cols != 1) return fail("isnan / isinf of other shapes");
+      if (!need(1) || a[0].cols != 1) [[unlikely]] return fail("isnan / isinf of other shapes");
       if (fn == BuiltinFn::IsNan) {
         if (!elementwise("SNE", a[0], a[0], out)) return false;
       } else {
@@ -2109,7 +2109,7 @@ bool Gen::builtin(const Node& n, Val* out) {
       return true;
     }
     case BuiltinFn::OuterProduct: {      // column j = c * r[j]
-      if (!need(2) || a[0].cols != 1 || a[1].cols != 1 || a[0].rows < 2 || a[1].rows < 2) return fail("outerProduct of other shapes");
+      if (!need(2) || a[0].cols != 1 || a[1].cols != 1 || a[0].rows < 2 || a[1].rows < 2) [[unlikely]] return fail("outerProduct of other shapes");
       if (!new_val(a[0].rows, a[1].rows, out)) return false;
       for (uint32_t j = 0; j < a[1].rows; ++j) {
         const Oper rj = component(a[1].c[0], j);
@@ -2118,7 +2118,7 @@ bool Gen::builtin(const Node& n, Val* out) {
       return true;
     }
     case BuiltinFn::Determinant: case BuiltinFn::Inverse: {
-      if (!need(1) || a[0].cols != a[0].rows || a[0].cols < 2 || a[0].cols > 3) return fail("a determinant or inverse the device cannot take");
+      if (!need(1) || a[0].cols != a[0].rows || a[0].cols < 2 || a[0].cols > 3) [[unlikely]] return fail("a determinant or inverse the device cannot take");
       const Val& m = a[0];
       Val det;
       if (m.cols == 2) {      // a d - c b
@@ -2180,7 +2180,7 @@ bool Gen::builtin(const Node& n, Val* out) {
     }
     case BuiltinFn::Fwidth: {      // |dFdx| + |dFdy|
       Val dx, dy;
-      if (!fs_ || !need(1) || a[0].cols != 1) return fail("derivatives outside a fragment shader");
+      if (!fs_ || !need(1) || a[0].cols != 1) [[unlikely]] return fail("derivatives outside a fragment shader");
       if (!new_val(a[0].rows, 1, &dx) || !new_val(a[0].rows, 1, &dy) || !new_val(a[0].rows, 1, out)) return false;
       inst_rows("DDX", dx.c[0].idx, a[0].rows, &a[0].c[0]);
       inst_rows("DDY", dy.c[0].idx, a[0].rows, &a[0].c[0]);
@@ -2218,7 +2218,7 @@ bool Gen::builtin(const Node& n, Val* out) {
       return fn == BuiltinFn::Asin ? atan2_of(a[0], r, out) : atan2_of(r, a[0], out);
     }
     case BuiltinFn::LessThan: case BuiltinFn::LessThanEqual: case BuiltinFn::GreaterThan: case BuiltinFn::GreaterThanEqual: case BuiltinFn::Equal: case BuiltinFn::NotEqual: {
-      if (!need(2) || a[0].cols != 1 || a[1].cols != 1 || a[0].rows != a[1].rows) return fail("a comparison of other shapes");
+      if (!need(2) || a[0].cols != 1 || a[1].cols != 1 || a[0].rows != a[1].rows) [[unlikely]] return fail("a comparison of other shapes");
       bool ok;
       switch (fn) {
         case BuiltinFn::LessThan: ok = elementwise("SLT", a[0], a[1], out); break;
@@ -2234,7 +2234,7 @@ bool Gen::builtin(const Node& n, Val* out) {
     case BuiltinFn::Any: case BuiltinFn::All: {      // the number of true components against 0 / against all
       Val d;
       Oper k;
-      if (!need(1) || a[0].cols != 1) return fail("any / all of other shapes");
+      if (!need(1) || a[0].cols != 1) [[unlikely]] return fail("any / all of other shapes");
       if (a[0].rows == 1) d = a[0];
       else if (!dot(a[0], a[0], &d)) return false;      // (0 / 1 components: the sum of their squares is how many)
       if (!scalar_imm(fn == BuiltinFn::Any ? 0.0f : static_cast<float>(a[0].rows), &k)) return false;
@@ -2287,7 +2287,7 @@ bool Gen::builtin(const Node& n, Val* out) {
 bool Gen::atan2_of(const Val& y_in, const Val& x_in, Val* out) {
   Val y = y_in, x = x_in;
   if (!to_float(y) || !to_float(x)) return false;
-  if (y.cols != 1 || x.cols != 1 || y.kind || x.kind) return fail("atan of other shapes");
+  if (y.cols != 1 || x.cols != 1 || y.kind || x.kind) [[unlikely]] return fail("atan of other shapes");
   const uint32_t rows = y.rows > x.rows ? y.rows : x.rows;
   Val ax, ay, mn, mx, t, t2, p, r;
   if (!new_val(x.rows, 1, &ax) || !new_val(y.rows, 1, &ay)) return false;
@@ -2333,14 +2333,14 @@ bool Gen::atan2_of(const Val& y_in, const Val& x_in, Val* out) {
 }
 
 bool Gen::eval(int32_t id, Val* out) {
-  if (id < 0) return fail("missing expression");
+  if (id < 0) [[unlikely]] return fail("missing expression");
   const Node& n = m_.nodes[static_cast<uint64_t>(id)];
   if (n.line) line_ = n.line;
   switch (n.kind) {
     case NodeKind::Const: return const_val(n, out);
     case NodeKind::Local: {
       const Var* v = local(n.ival);
-      if (!v || !v->valid) return fail("a variable used before it is declared");
+      if (!v || !v->valid) [[unlikely]] return fail("a variable used before it is declared");
       val_of(*v, out);
       return true;
     }
@@ -2354,7 +2354,7 @@ bool Gen::eval(int32_t id, Val* out) {
         return true;
       }
       if (!to_float(a)) return false;
-      if (a.kind) return fail("an operator on a structure or array");
+      if (a.kind) [[unlikely]] return fail("an operator on a structure or array");
       if (n.op == Op::Plus) {
         *out = a;
         return true;
@@ -2365,7 +2365,7 @@ bool Gen::eval(int32_t id, Val* out) {
         return true;
       }
       if (n.op == Op::BitNot) {      // ~x of a signed integer: -x - 1 (of an unsigned one the result is above what a float holds exactly)
-        if (a.num != kNumInt || a.cols != 1) return fail("bitwise integer operators");
+        if (a.num != kNumInt || a.cols != 1) [[unlikely]] return fail("bitwise integer operators");
         Oper one;
         Val ov, neg = a;
         if (!scalar_imm(1.0f, &one)) return false;
@@ -2394,7 +2394,7 @@ bool Gen::eval(int32_t id, Val* out) {
       Val a, b;
       if (n.op != Op::LogXor && has_effects(n.b)) {      // a && ++x: the right side runs only when the left one does not decide - IF a (ELSE) ... ENDIF
         if (!eval(n.a, &a) || !to_float(a)) return false;
-        if (a.rows != 1 || a.cols != 1 || a.kind) return fail("a logical operator on vectors");
+        if (a.rows != 1 || a.cols != 1 || a.kind) [[unlikely]] return fail("a logical operator on vectors");
         Val res;
         if (!new_val(1, 1, &res)) return false;
         res.num = kNumBool;
@@ -2408,7 +2408,7 @@ bool Gen::eval(int32_t id, Val* out) {
           end_inst();
         }
         if (!eval(n.b, &b) || !to_float(b)) return false;
-        if (b.rows != 1 || b.cols != 1 || b.kind) return fail("a logical operator on vectors");
+        if (b.rows != 1 || b.cols != 1 || b.kind) [[unlikely]] return fail("a logical operator on vectors");
         inst_rows("MOV", res.c[0].idx, 1, &b.c[0]);
         begin_inst("ENDIF");
         end_inst();
@@ -2416,7 +2416,7 @@ bool Gen::eval(int32_t id, Val* out) {
         return true;
       }
       if (!eval(n.a, &a) || !eval(n.b, &b) || !to_float(a) || !to_float(b)) return false;
-      if (a.rows != 1 || a.cols != 1 || b.rows != 1 || b.cols != 1 || a.kind || b.kind) return fail("a logical operator on vectors");
+      if (a.rows != 1 || a.cols != 1 || b.rows != 1 || b.cols != 1 || a.kind || b.kind) [[unlikely]] return fail("a logical operator on vectors");
       if (!elementwise(n.op == Op::LogAnd ? "MUL" : (n.op == Op::LogOr ? "MAX" : "SNE"), a, b, out)) return false;
       out->num = kNumBool;
       return true;
@@ -2447,7 +2447,7 @@ bool Gen::eval(int32_t id, Val* out) {
     case NodeKind::PostInc: {
       Val cur, old, res, one;
       if (!eval(n.a, &cur) || !to_float(cur)) return false;
-      if (cur.kind) return fail("++ of a structure or array");
+      if (cur.kind) [[unlikely]] return fail("++ of a structure or array");
       if (n.kind == NodeKind::PostInc) {      // (the value before)
         if (!new_val(cur.rows, cur.cols, &old)) return false;
         for (uint32_t c = 0; c < cur.cols; ++c) inst_rows("MOV", old.c[c].idx, cur.rows, &cur.c[c]);
@@ -2468,7 +2468,7 @@ bool Gen::eval(int32_t id, Val* out) {
       Val c, x, y;
       if (has_effects(n.b) || has_effects(n.c)) {      // only the side taken runs (a call, an assignment): IF c ... ELSE ... ENDIF
         if (!eval(n.a, &c) || !to_float(c)) return false;
-        if (c.kind || c.cols != 1 || c.rows != 1) return fail("a condition that is not a scalar");
+        if (c.kind || c.cols != 1 || c.rows != 1) [[unlikely]] return fail("a condition that is not a scalar");
         const bool value = !void_call(n.b);      // (b ? f() : g() of functions without a value: a statement)
         Val res;
         begin_inst("IF");
@@ -2477,7 +2477,7 @@ bool Gen::eval(int32_t id, Val* out) {
         end_inst();
         if (!eval(n.b, &x) || !to_float(x)) return false;
         if (value) {
-          if (x.kind || !new_val(x.rows, x.cols, &res)) return fail("a conditional of other shapes");
+          if (x.kind || !new_val(x.rows, x.cols, &res)) [[unlikely]] return fail("a conditional of other shapes");
           res.num = x.num;
           for (uint32_t k = 0; k < x.cols; ++k) inst_rows("MOV", res.c[k].idx, x.rows, &x.c[k]);
         }
@@ -2485,7 +2485,7 @@ bool Gen::eval(int32_t id, Val* out) {
         end_inst();
         if (!eval(n.c, &y) || !to_float(y)) return false;
         if (value) {
-          if (y.kind || y.cols != x.cols || y.rows != x.rows) return fail("a conditional of other shapes");
+          if (y.kind || y.cols != x.cols || y.rows != x.rows) [[unlikely]] return fail("a conditional of other shapes");
           for (uint32_t k = 0; k < y.cols; ++k) inst_rows("MOV", res.c[k].idx, y.rows, &y.c[k]);
         }
         begin_inst("ENDIF");
@@ -2495,7 +2495,7 @@ bool Gen::eval(int32_t id, Val* out) {
       }
       if (!eval(n.a, &c) || !eval(n.b, &x) || !eval(n.c, &y)) return false;
       if (!to_float(c) || !to_float(x) || !to_float(y)) return false;
-      if (c.rows != 1 || c.cols != 1 || c.kind || x.kind || y.kind || x.cols != y.cols || x.rows != y.rows) return fail("a conditional of other shapes");
+      if (c.rows != 1 || c.cols != 1 || c.kind || x.kind || y.kind || x.cols != y.cols || x.rows != y.rows) [[unlikely]] return fail("a conditional of other shapes");
       if (!new_val(x.rows, x.cols, out)) return false;
       // CMP(-c, x, y): x where c is 1 (-c < 0), y where it is 0 - without arithmetic on the side not taken (an infinity there stays out)
       Oper nc = component(c.c[0], 0);
@@ -2523,7 +2523,7 @@ bool Gen::eval(int32_t id, Val* out) {
           m_.nodes[static_cast<uint64_t>(n.b)].kind == NodeKind::Binary) {
         const Global& g = *m_.globals[static_cast<uint64_t>(m_.nodes[static_cast<uint64_t>(n.a)].ival)];
         Val b;
-        if (!g.inner || !eval(n.a, &b) || b.kind != 4) return fail("an array of arrays the device cannot take");
+        if (!g.inner || !eval(n.a, &b) || b.kind != 4) [[unlikely]] return fail("an array of arrays the device cannot take");
         const uint32_t vertices = b.count / g.inner;
         bool constant;
         int32_t k;
@@ -2535,10 +2535,10 @@ bool Gen::eval(int32_t id, Val* out) {
           item.kind = 4;
           item.first = static_cast<uint16_t>(b.first + e * g.inner);
           item.count = static_cast<uint16_t>(g.inner);
-          if (!items.push_back(item)) return fail("out of memory");
+          if (!items.push_back(item)) [[unlikely]] return fail("out of memory");
         }
         if (constant) {
-          if (k < 0 || static_cast<uint32_t>(k) >= vertices) return fail("index out of range");
+          if (k < 0 || static_cast<uint32_t>(k) >= vertices) [[unlikely]] return fail("index out of range");
           *out = items[static_cast<uint64_t>(k)];
           return true;
         }
@@ -2557,16 +2557,16 @@ bool Gen::eval(int32_t id, Val* out) {
           if (g.type.base == Base::Struct) {      // of structures: each element's members have rows of their own (uniform_struct)
             const Type et = g.type.element();
             const uint32_t stride = m_.slots_of(et);
-            if (g.type.array > kMaxArray) return fail("a uniform array the device cannot take");
+            if (g.type.array > kMaxArray) [[unlikely]] return fail("a uniform array the device cannot take");
             if (constant) {
-              if (k < 0 || static_cast<uint32_t>(k) >= g.type.array) return fail("index out of range");
+              if (k < 0 || static_cast<uint32_t>(k) >= g.type.array) [[unlikely]] return fail("index out of range");
               return uniform_struct(g.slot + static_cast<uint32_t>(k) * stride, et, out);
             }
             List<Val> items(body.allocator());
-            if (!items.reserve(g.type.array)) return fail("out of memory");
+            if (!items.reserve(g.type.array)) [[unlikely]] return fail("out of memory");
             for (uint32_t e = 0; e < g.type.array; ++e) {
               Val item;
-              if (!uniform_struct(g.slot + e * stride, et, &item) || !items.push_back(item)) return fail("a uniform array the device cannot take");
+              if (!uniform_struct(g.slot + e * stride, et, &item) || !items.push_back(item)) [[unlikely]] return fail("a uniform array the device cannot take");
             }
             return select_whole(et, iv, items.view(), out);
           }
@@ -2577,7 +2577,7 @@ bool Gen::eval(int32_t id, Val* out) {
           out->cols = g.type.cols;
           out->num = num_of(g.type.base);
           if (constant) {
-            if (k < 0 || static_cast<uint32_t>(k) >= g.type.array) return fail("index out of range");
+            if (k < 0 || static_cast<uint32_t>(k) >= g.type.array) [[unlikely]] return fail("index out of range");
             for (uint32_t c = 0; c < g.type.cols; ++c) out->c[c] = filled('C', static_cast<uint16_t>(row + static_cast<uint32_t>(k) * g.type.cols + c), g.type.rows);
             return true;
           }
@@ -2617,7 +2617,7 @@ bool Gen::eval(int32_t id, Val* out) {
       if (!eval(n.a, &b)) return false;
       if (b.kind == 4) {      // an array variable
         if (constant) {
-          if (k < 0 || static_cast<uint32_t>(k) >= b.count) return fail("index out of range");
+          if (k < 0 || static_cast<uint32_t>(k) >= b.count) [[unlikely]] return fail("index out of range");
           val_of(elems_[static_cast<uint64_t>(b.first) + static_cast<uint32_t>(k)], out);
           return true;
         }
@@ -2639,31 +2639,31 @@ bool Gen::eval(int32_t id, Val* out) {
           out->num = elems_[b.first].num;
           return true;
         }
-        if (count > kMaxArray) return fail("an index the device cannot take");
+        if (count > kMaxArray) [[unlikely]] return fail("an index the device cannot take");
         List<Val> items(body.allocator());
-        if (!count || !items.reserve(count)) return fail("an empty array");
+        if (!count || !items.reserve(count)) [[unlikely]] return fail("an empty array");
         for (uint32_t e = 0; e < count; ++e) {
           Val item;
           val_of(elems_[static_cast<uint64_t>(b.first) + e], &item);
-          if (!items.push_back(item)) return fail("out of memory");
+          if (!items.push_back(item)) [[unlikely]] return fail("out of memory");
         }
-        if (items[0].kind == 5) return fail("a sampler chosen by a variable index");
+        if (items[0].kind == 5) [[unlikely]] return fail("a sampler chosen by a variable index");
         if (items[0].kind) {      // (structures, arrays: the copy's type from what the elements are)
           Type et = n.type;
           if (items[0].kind == 1) {
             et = make_type(Base::Struct);
             et.sid = items[0].sid;
-          } else if (n.type.base == Base::Void) {
+          } else if (n.type.base == Base::Void) [[unlikely]] {
             return fail("an array of arrays the device cannot take");
           }
           return select_whole(et, iv, items.view(), out);
         }
         return select(iv, items.view(), out);
       }
-      if (b.kind || b.is_int) return fail("an index the device cannot take");
+      if (b.kind || b.is_int) [[unlikely]] return fail("an index the device cannot take");
       if (b.cols > 1) {      // a matrix: a column
         if (constant) {
-          if (k < 0 || k >= b.cols) return fail("index out of range");
+          if (k < 0 || k >= b.cols) [[unlikely]] return fail("index out of range");
           *out = Val();
           out->rows = b.rows;
           out->c[0] = b.c[k];
@@ -2677,9 +2677,9 @@ bool Gen::eval(int32_t id, Val* out) {
         }
         return select(iv, ArrayView<const Val>(items, b.cols), out);
       }
-      if (b.rows < 2) return fail("index out of range");
+      if (b.rows < 2) [[unlikely]] return fail("index out of range");
       if (constant) {
-        if (k < 0 || k >= b.rows) return fail("index out of range");
+        if (k < 0 || k >= b.rows) [[unlikely]] return fail("index out of range");
         *out = Val();
         out->num = b.num;
         out->c[0] = component(b.c[0], static_cast<uint32_t>(k));
@@ -2706,7 +2706,7 @@ bool Gen::eval(int32_t id, Val* out) {
       }
       if (!swizzle_indices(n, idx, &count)) return false;
       if (b.is_int && !to_float(b)) return false;
-      if (b.cols != 1 || b.kind) return fail("a swizzle of a matrix");
+      if (b.cols != 1 || b.kind) [[unlikely]] return fail("a swizzle of a matrix");
       out->rows = static_cast<uint8_t>(count);
       out->cols = 1;
       out->is_int = false;
@@ -2715,7 +2715,7 @@ bool Gen::eval(int32_t id, Val* out) {
       out->c[0] = b.c[0];
       for (uint32_t j = 0; j < 4; ++j) {
         const uint32_t from = idx[j < count ? j : count - 1];
-        if (from >= b.rows) return fail("swizzle out of range");
+        if (from >= b.rows) [[unlikely]] return fail("swizzle out of range");
         out->c[0].swz[j] = b.c[0].swz[from];
       }
       return true;
@@ -2724,9 +2724,9 @@ bool Gen::eval(int32_t id, Val* out) {
     case NodeKind::Cast: {
       Val a;
       if (!eval(n.a, &a)) return false;
-      if (!is_float_type(n.type)) return fail("a conversion the device cannot take");
+      if (!is_float_type(n.type)) [[unlikely]] return fail("a conversion the device cannot take");
       if (!to_float(a)) return false;
-      if (a.kind || a.rows != n.type.rows || a.cols != n.type.cols) return fail("a conversion of another shape");
+      if (a.kind || a.rows != n.type.rows || a.cols != n.type.cols) [[unlikely]] return fail("a conversion of another shape");
       return convert(a, num_of(n.type.base), out);
     }
     case NodeKind::Builtin: return builtin(n, out);
@@ -2745,7 +2745,7 @@ bool Gen::eval(int32_t id, Val* out) {
       }
       Val b;
       if (!eval(n.a, &b)) return false;
-      if (b.kind != 0 && b.kind != 4) return fail("a length the device cannot take");
+      if (b.kind != 0 && b.kind != 4) [[unlikely]] return fail("a length the device cannot take");
       *out = Val();
       out->is_int = true;
       out->num = kNumInt;
@@ -2772,15 +2772,15 @@ bool Gen::tex_call(const Node& n, Val* out) {
   const bool plain = top == TexOp::Sample || top == TexOp::Bias || top == TexOp::Lod || top == TexOp::Grad || proj;
   const bool size_query = !wgsl && top == TexOp::Size;      // textureSize(s, 0): row 1 of the sampler's rows (see TgsiSampler)
   const bool fetch = !wgsl && top == TexOp::Fetch;          // texelFetch(s, P, lod or sample): TXF
-  if ((!wgsl && (n.flags & ~2u)) || (!plain && !size_query && !fetch) || static_cast<uint64_t>(n.first) + 3 > m_.kids.count()) return fail("a texture lookup the device cannot take");
-  if (!wgsl && (n.count < 9 || static_cast<uint64_t>(n.first) + 9 > m_.kids.count() || m_.kids[static_cast<uint64_t>(n.first) + 7] >= 0 || m_.kids[static_cast<uint64_t>(n.first) + 8] >= 0))
+  if ((!wgsl && (n.flags & ~2u)) || (!plain && !size_query && !fetch) || static_cast<uint64_t>(n.first) + 3 > m_.kids.count()) [[unlikely]] return fail("a texture lookup the device cannot take");
+  if (!wgsl && (n.count < 9 || static_cast<uint64_t>(n.first) + 9 > m_.kids.count() || m_.kids[static_cast<uint64_t>(n.first) + 7] >= 0 || m_.kids[static_cast<uint64_t>(n.first) + 8] >= 0)) [[unlikely]]
     return fail("a texture lookup with an offset");
-  if (wgsl && top != TexOp::Sample) return fail("a texture lookup the device cannot take");
+  if (wgsl && top != TexOp::Sample) [[unlikely]] return fail("a texture lookup the device cannot take");
   const int32_t sampler_id = m_.kids[static_cast<uint64_t>(n.first)], coord_id = m_.kids[static_cast<uint64_t>(n.first) + 2];
   auto global_of = [&](int32_t id, const Global** out) {
-    if (id < 0 || m_.nodes[static_cast<uint64_t>(id)].kind != NodeKind::Global) return fail("a sampler that is not a global");
+    if (id < 0 || m_.nodes[static_cast<uint64_t>(id)].kind != NodeKind::Global) [[unlikely]] return fail("a sampler that is not a global");
     const int32_t gi = m_.nodes[static_cast<uint64_t>(id)].ival;
-    if (gi < 0 || static_cast<uint64_t>(gi) >= m_.globals.count()) return fail("bad global");
+    if (gi < 0 || static_cast<uint64_t>(gi) >= m_.globals.count()) [[unlikely]] return fail("bad global");
     *out = m_.globals[static_cast<uint64_t>(gi)].get();
     return true;
   };
@@ -2792,11 +2792,11 @@ bool Gen::tex_call(const Node& n, Val* out) {
     // textureSample(texture, sampler, coords): both are bindings, whose handles the draw reads from the bound groups
     if (!global_of(m_.kids[static_cast<uint64_t>(n.first) + 1], &s)) return false;
     if (g->kind != GlobalKind::Handle || g->type.base != Base::Texture || g->type.array || g->type.dim != kDim2D || g->type.shadow || g->type.texel != Base::Float ||
-        s->kind != GlobalKind::Handle || s->type.base != Base::SamplerState || s->type.array)
+        s->kind != GlobalKind::Handle || s->type.base != Base::SamplerState || s->type.array) [[unlikely]]
       return fail("a texture the device cannot take");
   } else if (!eval(sampler_id, &sv) || sv.kind != 5 || sv.ival < 0 || !sv.sfloat ||
              (sv.sdim != kDim2D && sv.sdim != kDim1D && sv.sdim != kDimRect && sv.sdim != kDim3D && sv.sdim != kDimCube && sv.sdim != kDim2DArray &&
-              sv.sdim != kDimMultisampled && sv.sdim != kDimMultisampledArray)) {
+              sv.sdim != kDimMultisampled && sv.sdim != kDimMultisampledArray)) [[unlikely]] {
     return fail("a sampler the device cannot take");
   }
   const uint32_t slot = wgsl ? g->slot : static_cast<uint32_t>(sv.ival);
@@ -2807,10 +2807,10 @@ bool Gen::tex_call(const Node& n, Val* out) {
   const bool multisampled = dim == kDimMultisampled || dim == kDimMultisampledArray;
   // (but a comparison with a 2D array of depths - sampler2DArrayShadow, the shadow maps of a cascade -: s, t, the layer, then the reference)
   const bool shadow_array = shadow && dim == kDim2DArray && !legacy && !size_query;
-  if (volume && (shadow || size_query || legacy) && !shadow_array) return fail("a lookup of a 3D, cube or array texture the device cannot take");
-  if (multisampled && !fetch && !size_query) return fail("a lookup of a multisampled texture the device cannot take");
-  if (fetch && (shadow || dim == kDimCube)) return fail("a texel fetch the device cannot take");
-  if (volume && proj && dim != kDim3D) return fail("a projective lookup of a cube or array texture");
+  if (volume && (shadow || size_query || legacy) && !shadow_array) [[unlikely]] return fail("a lookup of a 3D, cube or array texture the device cannot take");
+  if (multisampled && !fetch && !size_query) [[unlikely]] return fail("a lookup of a multisampled texture the device cannot take");
+  if (fetch && (shadow || dim == kDimCube)) [[unlikely]] return fail("a texel fetch the device cannot take");
+  if (volume && proj && dim != kDim3D) [[unlikely]] return fail("a projective lookup of a cube or array texture");
   if (size_query && !multisampled) {      // (level 0 only: the size of another level is that of the image the texture has there, which the device does not know)
     const int32_t lod = static_cast<uint64_t>(n.first) + 4 < m_.kids.count() ? m_.kids[static_cast<uint64_t>(n.first) + 4] : -1;
     if (lod >= 0) {
@@ -2818,27 +2818,27 @@ bool Gen::tex_call(const Node& n, Val* out) {
       int32_t k;
       Val iv;
       if (!index_of(lod, &constant, &k, &iv)) return false;
-      if (!constant || k != 0) return fail("the size of a level the device cannot take");
+      if (!constant || k != 0) [[unlikely]] return fail("the size of a level the device cannot take");
     }
   }
-  if (legacy && !shadow) return fail("a texture lookup the device cannot take");
+  if (legacy && !shadow) [[unlikely]] return fail("a texture lookup the device cannot take");
   TgsiProgram& p = *sh_.out;
   const uint32_t sampler_slot = wgsl ? s->slot : 0;
   uint32_t index = 0;
   while (index < p.samplers.count() && !(p.samplers[index].slot == slot && p.samplers[index].sampler_slot == sampler_slot && p.samplers[index].wgsl == wgsl)) ++index;
   if (index == p.samplers.count()) {
-    if (index >= sh_.limits.samplers) return fail("too many samplers");
+    if (index >= sh_.limits.samplers) [[unlikely]] return fail("too many samplers");
     TgsiSampler ts{slot, sampler_slot, wgsl};
     ts.dim = dim;
     ts.shadow = shadow;
-    if (!p.samplers.push_back(ts)) return fail("out of memory");
+    if (!p.samplers.push_back(ts)) [[unlikely]] return fail("out of memory");
   }
   if (fetch) p.samplers[index].fetch = true;
   if ((shadow || dim == kDimRect || size_query) && p.samplers[index].params < 0) {      // (its rows: see TgsiSampler; a sampler first used another way gets them now)
-    if (p.const_rows + 4 > sh_.limits.const_rows) return fail("too many uniforms");
+    if (p.const_rows + 4 > sh_.limits.const_rows) [[unlikely]] return fail("too many uniforms");
     p.samplers[index].params = static_cast<int32_t>(p.const_rows);
     for (uint32_t r = 0; r < 4; ++r)
-      if (!p.constants.push_back(TgsiConstant{kTgsiSamplerParams, static_cast<uint16_t>(p.const_rows + r), 4, index * 4 + r})) return fail("out of memory");
+      if (!p.constants.push_back(TgsiConstant{kTgsiSamplerParams, static_cast<uint16_t>(p.const_rows + r), 4, index * 4 + r})) [[unlikely]] return fail("out of memory");
     p.const_rows += 4;
   }
   if (index + 1 > samplers_used) samplers_used = index + 1;      // (the stage declares SAMP[0 .. samplers_used - 1])
@@ -2854,15 +2854,15 @@ bool Gen::tex_call(const Node& n, Val* out) {
     // TXF: the texel at integer coordinates (x; y but in 1D; the layer or slice third) of a level - w - of the texture; a multisampled texture's w is its sample, of
     // the one sample a texel the GL keeps (GL_MAX_COLOR_TEXTURE_SAMPLES): level 0 of the device's texture. Out of the image the device gives zero, as the CPU does.
     Val coord, lv;
-    if (!eval(coord_id, &coord) || !to_float(coord) || coord.kind || coord.cols != 1) return fail("a texture coordinate the device cannot take");
+    if (!eval(coord_id, &coord) || !to_float(coord) || coord.kind || coord.cols != 1) [[unlikely]] return fail("a texture coordinate the device cannot take");
     const uint32_t want = dim == kDim1D ? 1u : (volume ? 3u : 2u);
-    if (coord.rows != want) return fail("a texture coordinate the device cannot take");
+    if (coord.rows != want) [[unlikely]] return fail("a texture coordinate the device cannot take");
     const int32_t lod_id = static_cast<uint64_t>(n.first) + 4 < m_.kids.count() ? m_.kids[static_cast<uint64_t>(n.first) + 4] : -1;
     Oper level;
     if (multisampled || lod_id < 0) {
       if (!scalar_imm(0.0f, &level)) return false;
     } else {
-      if (!eval(lod_id, &lv) || !to_float(lv) || lv.kind || lv.cols != 1) return fail("a texture level the device cannot take");
+      if (!eval(lod_id, &lv) || !to_float(lv) || lv.kind || lv.cols != 1) [[unlikely]] return fail("a texture level the device cannot take");
       level = component(lv.c[0], 0);
     }
     uint16_t at, ati;
@@ -2900,12 +2900,12 @@ bool Gen::tex_call(const Node& n, Val* out) {
   }
   Val coord;
   if (!eval(coord_id, &coord) || !to_float(coord)) return false;
-  if (coord.kind || coord.cols != 1) return fail("a texture coordinate the device cannot take");
+  if (coord.kind || coord.cols != 1) [[unlikely]] return fail("a texture coordinate the device cannot take");
   // what the coordinate holds: s (and t but in 1D), the reference of a comparison in its third component, a projective lookup's q last
   const uint32_t nc = coord.rows;
   const uint32_t plain_count = volume ? 3u : (dim == kDim1D ? 1u : 2u);
   const uint32_t needed = (shadow_array ? 4u : shadow ? 3u : plain_count) + (proj ? 1u : 0u);
-  if (nc < needed || (!proj && !shadow && nc != plain_count)) return fail("a texture coordinate the device cannot take");
+  if (nc < needed || (!proj && !shadow && nc != plain_count)) [[unlikely]] return fail("a texture coordinate the device cannot take");
   Oper half;
   uint16_t uv, ref = 0;
   if (!scalar_imm(0.5f, &half) || !new_temp(&uv) || (shadow && !new_temp(&ref))) return false;
@@ -2953,7 +2953,7 @@ bool Gen::tex_call(const Node& n, Val* out) {
   Oper level;
   if (explicit_lod || bias) {
     Val lv;
-    if (!eval(lod_id, &lv) || !to_float(lv) || lv.kind || lv.cols != 1) return fail("a texture level the device cannot take");
+    if (!eval(lod_id, &lv) || !to_float(lv) || lv.kind || lv.cols != 1) [[unlikely]] return fail("a texture level the device cannot take");
     level = component(lv.c[0], 0);
   } else if (!fs_ && !scalar_imm(0.0f, &level)) {
     return false;
@@ -3082,7 +3082,7 @@ bool Gen::index_of(int32_t id, bool* constant, int32_t* k, Val* dynamic) {
     *k = v.ival;
     return true;
   }
-  if (v.kind || v.cols != 1 || v.rows != 1) return fail("an index that is not a scalar");
+  if (v.kind || v.cols != 1 || v.rows != 1) [[unlikely]] return fail("an index that is not a scalar");
   *constant = false;
   *dynamic = v;
   return true;
@@ -3102,16 +3102,16 @@ bool Gen::equal_whole(const Val& a, const Val& b, Val* out) {
   // the parts compared: a structure's members, an array's elements or a matrix's columns (fetched one at a time: the kernel's stack is small)
   uint32_t n = 0;
   if (a.kind == 1 || b.kind == 1) {
-    if (a.kind != 1 || b.kind != 1 || a.sid != b.sid || a.sid >= m_.structs.count()) return fail("a comparison of structures the device cannot take");
+    if (a.kind != 1 || b.kind != 1 || a.sid != b.sid || a.sid >= m_.structs.count()) [[unlikely]] return fail("a comparison of structures the device cannot take");
     n = static_cast<uint32_t>(m_.structs[a.sid]->fields.count());
   } else if (a.kind == 4 || b.kind == 4) {
-    if (a.kind != 4 || b.kind != 4 || a.count != b.count) return fail("a comparison of arrays of other sizes");
+    if (a.kind != 4 || b.kind != 4 || a.count != b.count) [[unlikely]] return fail("a comparison of arrays of other sizes");
     n = a.count;
   } else {
-    if (a.kind || b.kind || a.cols != b.cols || a.rows != b.rows) return fail("a comparison of other shapes");
+    if (a.kind || b.kind || a.cols != b.cols || a.rows != b.rows) [[unlikely]] return fail("a comparison of other shapes");
     n = a.cols;
   }
-  if (n == 0) return fail("an empty comparison");
+  if (n == 0) [[unlikely]] return fail("an empty comparison");
   const auto part = [&](const Val& w, uint32_t i, Val* p) {
     if (w.kind == 1) {
       if (!resolve_member(static_cast<uint64_t>(w.first) + i)) return false;
@@ -3146,7 +3146,7 @@ bool Gen::equal_whole(const Val& a, const Val& b, Val* out) {
 // items[idx] of structures or arrays, `t` their type: a copy of the first, then each other stored over it where the (clamped) index is its own.
 bool Gen::select_whole(const Type& t, const Val& idx, ArrayView<const Val> items, Val* out) {
   const uint32_t count = static_cast<uint32_t>(items.size());
-  if (count == 0) return fail("an empty array");
+  if (count == 0) [[unlikely]] return fail("an empty array");
   Var copy;
   LV cl;
   Val ci;
@@ -3168,7 +3168,7 @@ bool Gen::select_whole(const Type& t, const Val& idx, ArrayView<const Val> items
 // items[idx] for an index computed by the shader: each item compared with the (clamped) index and the one that matches chosen.
 bool Gen::select(const Val& idx, ArrayView<const Val> items, Val* out) {
   const uint32_t count = static_cast<uint32_t>(items.size());
-  if (count == 0) return fail("an empty array");
+  if (count == 0) [[unlikely]] return fail("an empty array");
   Val ci;
   if (!clamp_index(idx, count, &ci)) return false;
   const Val& first = items[0];
@@ -3178,7 +3178,7 @@ bool Gen::select(const Val& idx, ArrayView<const Val> items, Val* out) {
   for (uint32_t k = 1; k < count; ++k) {
     Oper kv;
     uint16_t t;
-    if (items[k].cols != first.cols || items[k].rows != first.rows) return fail("array elements of other shapes");
+    if (items[k].cols != first.cols || items[k].rows != first.rows) [[unlikely]] return fail("array elements of other shapes");
     if (!scalar_imm(static_cast<float>(k), &kv) || !new_temp(&t)) return false;
     const Oper cx = component(ci.c[0], 0);
     inst("SEQ", t, "x", &cx, &kv);
@@ -3194,7 +3194,7 @@ bool Gen::cond_store(const LV& l, const Val& v_in, const Oper& t) {
   Val v = v_in;
   if (!to_float(v)) return false;
   if (l.count || v.kind == 4) {      // a whole array: element by element
-    if (!l.count || v.kind != 4 || v.count != l.count) return fail("assignment of arrays of other sizes");
+    if (!l.count || v.kind != 4 || v.count != l.count) [[unlikely]] return fail("assignment of arrays of other sizes");
     for (uint32_t e = 0; e < l.count; ++e) {
       LV el;
       Val ev;
@@ -3205,7 +3205,7 @@ bool Gen::cond_store(const LV& l, const Val& v_in, const Oper& t) {
     return true;
   }
   if (l.agg || v.kind) {      // a whole structure: member by member
-    if (!l.agg || v.kind != 1 || l.sid != v.sid || l.sid >= m_.structs.count()) return fail("an assignment through a variable index the device cannot take");
+    if (!l.agg || v.kind != 1 || l.sid != v.sid || l.sid >= m_.structs.count()) [[unlikely]] return fail("an assignment through a variable index the device cannot take");
     const uint64_t members = m_.structs[l.sid]->fields.count();
     for (uint64_t i = 0; i < members; ++i) {
       LV ml;
@@ -3218,14 +3218,14 @@ bool Gen::cond_store(const LV& l, const Val& v_in, const Oper& t) {
   Oper nt = component(t, 0);
   nt.neg = !nt.neg;
   if (l.cols > 1) {
-    if (v.cols != l.cols || v.rows != l.rows) return fail("matrix assignment of another shape");
+    if (v.cols != l.cols || v.rows != l.rows) [[unlikely]] return fail("matrix assignment of another shape");
     for (uint32_t c = 0; c < l.cols; ++c) {
       const Oper cur = filled('T', l.temp[c], l.rows);
       inst_rows("CMP", l.temp[c], l.rows, &nt, &v.c[c], &cur);
     }
     return true;
   }
-  if (v.cols != 1 || v.rows != l.n) return fail(shape_why(v, l.n));
+  if (v.cols != 1 || v.rows != l.n) [[unlikely]] return fail(shape_why(v, l.n));
   Oper src = v.c[0];
   bool used[4] = {false, false, false, false};
   for (uint32_t j = 0; j < l.n; ++j) {
@@ -3245,20 +3245,20 @@ bool Gen::cond_store(const LV& l, const Val& v_in, const Oper& t) {
 // Element e of an array, the column e of a matrix or the component e of a vector.
 bool Gen::lv_element(const LV& base, uint32_t e, LV* out) {
   if (base.count) {
-    if (e >= base.count) return fail("index out of range");
+    if (e >= base.count) [[unlikely]] return fail("index out of range");
     lv_of(elems_[static_cast<uint64_t>(base.first) + e], out);
     return true;
   }
-  if (base.agg) return fail("an index of a structure");
+  if (base.agg) [[unlikely]] return fail("an index of a structure");
   if (base.cols > 1) {
-    if (e >= base.cols) return fail("index out of range");
+    if (e >= base.cols) [[unlikely]] return fail("index out of range");
     *out = LV();
     out->rows = base.rows;
     out->n = base.rows;
     out->temp[0] = base.temp[e];
     return true;
   }
-  if (e >= base.n) return fail("index out of range");
+  if (e >= base.n) [[unlikely]] return fail("index out of range");
   *out = base;
   out->n = 1;
   out->chan[0] = base.chan[e];
@@ -3283,7 +3283,7 @@ bool Gen::places(int32_t id, List<Place>* out) {
   const Node& nd = m_.nodes[static_cast<uint64_t>(id)];
   out->clear();
   const auto add = [&](const LV& l, int32_t flag) {
-    if (out->count() >= kMaxPlaces) return fail("an assignment through too many variable indexes");
+    if (out->count() >= kMaxPlaces) [[unlikely]] return fail("an assignment through too many variable indexes");
     Place pl;
     pl.l = l;
     pl.flag = flag;
@@ -3300,11 +3300,11 @@ bool Gen::places(int32_t id, List<Place>* out) {
       const uint32_t count = bp.l.count ? bp.l.count : (bp.l.cols > 1 ? bp.l.cols : bp.l.n);
       LV el;
       if (constant) {
-        if (k < 0 || !lv_element(bp.l, static_cast<uint32_t>(k), &el) || !add(el, bp.flag)) return fail("an indexed assignment the device cannot take");
+        if (k < 0 || !lv_element(bp.l, static_cast<uint32_t>(k), &el) || !add(el, bp.flag)) [[unlikely]] return fail("an indexed assignment the device cannot take");
         continue;
       }
       Val ci;
-      if (count < 1 || count > kMaxArray || !clamp_index(iv, count, &ci)) return fail("an index the device cannot take");
+      if (count < 1 || count > kMaxArray || !clamp_index(iv, count, &ci)) [[unlikely]] return fail("an index the device cannot take");
       for (uint32_t e = 0; e < count; ++e) {
         Oper kv;
         uint16_t t;
@@ -3331,11 +3331,11 @@ bool Gen::places(int32_t id, List<Place>* out) {
         if (!find_field(bl.sid, nd, &f) || !lv_from_val(members_[static_cast<uint64_t>(bl.first) + f], &r)) return false;
       } else {
         uint32_t idx[4], count;
-        if (!swizzle_indices(nd, idx, &count) || bl.cols != 1) return fail("a swizzle of a matrix");
+        if (!swizzle_indices(nd, idx, &count) || bl.cols != 1) [[unlikely]] return fail("a swizzle of a matrix");
         r = bl;
         r.n = static_cast<uint8_t>(count);
         for (uint32_t j = 0; j < count; ++j) {
-          if (idx[j] >= bl.n) return fail("swizzle out of range");
+          if (idx[j] >= bl.n) [[unlikely]] return fail("swizzle out of range");
           r.chan[j] = bl.chan[idx[j]];
         }
       }
@@ -3349,7 +3349,7 @@ bool Gen::places(int32_t id, List<Place>* out) {
 
 // target = v: an lvalue, or an element of an array, matrix or vector chosen by an index the shader computes (each element takes v where the index is its own).
 bool Gen::assign_to(int32_t target, const Val& v) {
-  if (target < 0) return fail("missing expression");
+  if (target < 0) [[unlikely]] return fail("missing expression");
   const Node& n = m_.nodes[static_cast<uint64_t>(target)];
   if (n.kind == NodeKind::Field && n.a >= 0 && m_.nodes[static_cast<uint64_t>(n.a)].kind == NodeKind::Index && !is_control_output(m_.nodes[static_cast<uint64_t>(n.a)].a)) {
     bool done = false;      // a[i].xz = v of a TGSI array (kIndexedArray): one indirect write of those channels
@@ -3420,11 +3420,11 @@ bool Gen::indexed_swizzle_store(const Node& n, const Val& v_in, bool* done) {
   if (!swizzle_indices(n, idx, &count)) return false;
   Val v = v_in;
   if (!to_float(v)) return false;
-  if (v.kind || v.cols != 1 || v.rows != count) return fail(shape_why(v, count));
+  if (v.kind || v.cols != 1 || v.rows != count) [[unlikely]] return fail(shape_why(v, count));
   Oper src = v.c[0];
   bool used[4] = {false, false, false, false};
   for (uint32_t j = 0; j < count; ++j) {
-    if (idx[j] >= trows || used[idx[j]]) return fail("swizzle out of range");
+    if (idx[j] >= trows || used[idx[j]]) [[unlikely]] return fail("swizzle out of range");
     src.swz[idx[j]] = v.c[0].swz[j];
     used[idx[j]] = true;
   }
@@ -3457,7 +3457,7 @@ bool Gen::store_by_index(const LV& base, const Val& index, const Val& v_in) {
   if (base.count && temp_array_of(base.first, base.count, &id, &tbase, &tcols, &trows)) {      // a TGSI array: one indirect write per column
     Val v = v_in;
     if (!to_float(v)) return false;
-    if (v.kind || v.cols != tcols || v.rows != trows) return fail("assignment of another shape");
+    if (v.kind || v.cols != tcols || v.rows != trows) [[unlikely]] return fail("assignment of another shape");
     if (!array_address(index, count, tcols)) return false;
     for (uint32_t c = 0; c < tcols; ++c) {
       begin_inst("MOV");
@@ -3474,7 +3474,7 @@ bool Gen::store_by_index(const LV& base, const Val& index, const Val& v_in) {
     return true;
   }
   const Val& v = v_in;
-  if (count < 1 || count > kMaxArray) return fail("an index the device cannot take");
+  if (count < 1 || count > kMaxArray) [[unlikely]] return fail("an index the device cannot take");
   Val ci;
   if (!clamp_index(index, count, &ci)) return false;
   for (uint32_t e = 0; e < count; ++e) {
@@ -3506,10 +3506,10 @@ bool Gen::element_of(const Var& array, int32_t index_node, Val* out) {
   bool constant;
   int32_t k;
   Val iv;
-  if (!array.count) return fail("an index the device cannot take");
+  if (!array.count) [[unlikely]] return fail("an index the device cannot take");
   if (!index_of(index_node, &constant, &k, &iv)) return false;
   if (constant) {
-    if (k < 0 || static_cast<uint32_t>(k) >= array.count) return fail("index out of range");
+    if (k < 0 || static_cast<uint32_t>(k) >= array.count) [[unlikely]] return fail("index out of range");
     val_of(elems_[static_cast<uint64_t>(array.first) + static_cast<uint32_t>(k)], out);
     return true;
   }
@@ -3521,13 +3521,13 @@ bool Gen::element_of(const Var& array, int32_t index_node, Val* out) {
     out->num = elems_[array.first].num;
     return true;
   }
-  if (array.count > kMaxArray) return fail("an index the device cannot take");
+  if (array.count > kMaxArray) [[unlikely]] return fail("an index the device cannot take");
   List<Val> items(body.allocator());
   for (uint32_t e = 0; e < array.count; ++e) {
     Val item;
     val_of(elems_[static_cast<uint64_t>(array.first) + e], &item);
-    if (item.kind) return fail("an index the device cannot take");
-    if (!items.push_back(item)) return fail("out of memory");
+    if (item.kind) [[unlikely]] return fail("an index the device cannot take");
+    if (!items.push_back(item)) [[unlikely]] return fail("out of memory");
   }
   return select(iv, items.view(), out);
 }
@@ -3631,9 +3631,9 @@ uint32_t Gen::exits(int32_t id, bool in_loop) const {
 // switch; after the switch, a set flag is the continue of the loop around it (switch_stmt).
 bool Gen::continue_stmt() {
   FnCtx& f = fns_[nfns_ - 1];
-  if (!f.loops || !nloops_) return fail("continue outside a loop");
+  if (!f.loops || !nloops_) [[unlikely]] return fail("continue outside a loop");
   const LoopCtx& top = loops_[nloops_ - 1];
-  if (top.is_switch && !top.use_flag) return fail("continue outside a loop");
+  if (top.is_switch && !top.use_flag) [[unlikely]] return fail("continue outside a loop");
   if (top.use_flag) {
     Oper one;
     if (!scalar_imm(1.0f, &one)) return false;
@@ -3651,20 +3651,20 @@ bool Gen::continue_stmt() {
 
 bool Gen::switch_stmt(const Node& n) {
   FnCtx& f = fns_[nfns_ - 1];
-  if (nloops_ >= sizeof loops_ / sizeof loops_[0]) return fail("loops nested too deep");
+  if (nloops_ >= sizeof loops_ / sizeof loops_[0]) [[unlikely]] return fail("loops nested too deep");
   bool continues = false;      // (a continue of the loop around, from a case)
   for (int32_t i = 0; i < n.count; ++i)
     if (exits(m_.nodes[static_cast<uint64_t>(m_.kids[static_cast<uint64_t>(n.first + i)])].d, true) & kExitContinue) continues = true;
-  if (continues && f.loops == 0) return fail("continue outside a loop");
+  if (continues && f.loops == 0) [[unlikely]] return fail("continue outside a loop");
   Val sel;
   if (!eval(n.a, &sel) || !to_float(sel)) return false;
-  if (sel.kind || sel.cols != 1 || sel.rows != 1) return fail("a switch on a value that is not a scalar");
+  if (sel.kind || sel.cols != 1 || sel.rows != 1) [[unlikely]] return fail("a switch on a value that is not a scalar");
   const bool fallthrough = (n.flags & 1) != 0;
   // which case matches (before the loop: a case value is a constant expression)
   uint16_t hit[64];
   uint16_t any;
   Oper zero, one;
-  if (n.count > 64 || !new_temp(&any) || !scalar_imm(0.0f, &zero) || !scalar_imm(1.0f, &one)) return fail("a switch the device cannot take");
+  if (n.count > 64 || !new_temp(&any) || !scalar_imm(0.0f, &zero) || !scalar_imm(1.0f, &one)) [[unlikely]] return fail("a switch the device cannot take");
   inst("MOV", any, "x", &zero);
   const Oper sx = component(sel.c[0], 0);
   for (int32_t i = 0; i < n.count; ++i) {
@@ -3773,7 +3773,7 @@ bool Gen::block(const Node& n, bool tail) {
 // for (init; cond; step) body / while (cond) body / do body while (cond): BGNLOOP ... ENDLOOP, the condition tested at the top (a do loop: at the bottom).
 bool Gen::loop(const Node& n) {
   FnCtx& f = fns_[nfns_ - 1];
-  if (nloops_ >= sizeof loops_ / sizeof loops_[0]) return fail("loops nested too deep");
+  if (nloops_ >= sizeof loops_ / sizeof loops_[0]) [[unlikely]] return fail("loops nested too deep");
   const bool is_for = n.kind == NodeKind::For, is_while = n.kind == NodeKind::While;
   const int32_t body_id = is_for ? n.d : (is_while ? n.b : n.a);
   const int32_t cond_id = is_for ? n.b : (is_while ? n.a : n.b);
@@ -3786,7 +3786,7 @@ bool Gen::loop(const Node& n) {
     if (cond_id < 0) return true;
     Val c;
     if (!eval(cond_id, &c) || !to_float(c)) return false;
-    if (c.kind || c.cols != 1 || c.rows != 1) return fail("a condition that is not a scalar");
+    if (c.kind || c.cols != 1 || c.rows != 1) [[unlikely]] return fail("a condition that is not a scalar");
     uint16_t t;
     Oper zero;
     if (!new_temp(&t) || !scalar_imm(0.0f, &zero)) return false;
@@ -3837,12 +3837,12 @@ bool Gen::loop(const Node& n) {
 // A user function, inlined: its parameters and variables are new registers (in / inout parameters copied in, out / inout ones copied back after), its returns
 // write its result variable.
 bool Gen::call(const Node& n, Val* out) {
-  if (n.ival < 0 || static_cast<uint64_t>(n.ival) >= m_.functions.count()) return fail("unknown function");
+  if (n.ival < 0 || static_cast<uint64_t>(n.ival) >= m_.functions.count()) [[unlikely]] return fail("unknown function");
   const Function& F = *m_.functions[static_cast<uint64_t>(n.ival)];
-  if (F.body < 0) return fail("a function without a body");
-  if (nfns_ > kMaxCallDepth) return fail("calls nested too deep (or recursion)");
+  if (F.body < 0) [[unlikely]] return fail("a function without a body");
+  if (nfns_ > kMaxCallDepth) [[unlikely]] return fail("calls nested too deep (or recursion)");
   const uint32_t np = static_cast<uint32_t>(F.params.count());
-  if (np != static_cast<uint32_t>(n.count) || np > 16 || np > F.locals) return fail("a call the device cannot take");
+  if (np != static_cast<uint32_t>(n.count) || np > 16 || np > F.locals) [[unlikely]] return fail("a call the device cannot take");
   Val args[16];
   for (uint32_t i = 0; i < np; ++i) {
     if (F.params[i].dir == 1) continue;
@@ -3851,19 +3851,19 @@ bool Gen::call(const Node& n, Val* out) {
   // the callee's variables, after the caller's
   const uint64_t base = locals_.count();
   for (uint32_t i = 0; i < F.locals; ++i)
-    if (!locals_.push_back(Var())) return fail("out of memory");
+    if (!locals_.push_back(Var())) [[unlikely]] return fail("out of memory");
   for (uint32_t i = 0; i < np; ++i) {
     Var pv;
     if (!make_var(F.params[i].type, &pv)) return false;
     if (pv.sampler) {      // a sampler parameter: the argument's uniform
-      if (args[i].kind != 5) return fail("a sampler argument the device cannot take");
+      if (args[i].kind != 5) [[unlikely]] return fail("a sampler argument the device cannot take");
       pv.sslot = args[i].ival;
     }
     locals_[base + i] = pv;
     if (F.params[i].dir == 1 || pv.sampler) continue;
     LV l;
     lv_of(pv, &l);
-    if (!store(l, args[i])) return false;
+    if (!store(l, args[i])) [[unlikely]] return false;
   }
   FnCtx ctx;
   if (F.ret.base != Base::Void) {
@@ -3919,11 +3919,11 @@ bool Gen::stmt(int32_t id, bool tail) {
     case NodeKind::Block: return block(n, tail);
     case NodeKind::Decl: {
       Var* slot = local(n.ival);
-      if (!slot) return fail("bad variable");
+      if (!slot) [[unlikely]] return fail("bad variable");
       Var v;
       if (n.type.base == Base::Void) {   // WGSL let/var without a type: it is the initializer's
         Val init;
-        if (n.a < 0 || !eval(n.a, &init) || !to_float(init)) return fail("a variable without a type");
+        if (n.a < 0 || !eval(n.a, &init) || !to_float(init)) [[unlikely]] return fail("a variable without a type");
         if (init.kind == 1) {
           v.valid = v.is_struct = true;
           v.first = init.first;
@@ -3957,7 +3957,7 @@ bool Gen::stmt(int32_t id, bool tail) {
     case NodeKind::If: {
       Val c;
       if (!eval(n.a, &c) || !to_float(c)) return false;
-      if (c.kind || c.cols != 1 || c.rows != 1) return fail("a condition that is not a scalar");
+      if (c.kind || c.cols != 1 || c.rows != 1) [[unlikely]] return fail("a condition that is not a scalar");
       begin_inst("IF");
       body.push_back(' ');
       put_oper(component(c.c[0], 0));
@@ -3975,14 +3975,14 @@ bool Gen::stmt(int32_t id, bool tail) {
     case NodeKind::For: case NodeKind::While: case NodeKind::DoWhile: return loop(n);
     case NodeKind::Switch: return switch_stmt(n);
     case NodeKind::Break:
-      if (!f.loops || !nloops_) return fail("break outside a loop");
+      if (!f.loops || !nloops_) [[unlikely]] return fail("break outside a loop");
       begin_inst("BRK");
       end_inst();
       return true;
     case NodeKind::Continue: return continue_stmt();
     case NodeKind::Return:
       if (f.wgsl_entry) {      // (an entry point's result is the outputs: one return, at the end)
-        if (!tail || (n.a >= 0 && have_ret_)) return fail("an early return");
+        if (!tail || (n.a >= 0 && have_ret_)) [[unlikely]] return fail("an early return");
         if (n.a >= 0) {
           if (!eval(n.a, &ret_)) return false;
           have_ret_ = true;
@@ -3992,9 +3992,9 @@ bool Gen::stmt(int32_t id, bool tail) {
       if (n.a >= 0) {
         Val v;
         LV l;
-        if (!f.has_ret || !eval(n.a, &v)) return fail("a return value the device cannot take");
+        if (!f.has_ret || !eval(n.a, &v)) [[unlikely]] return fail("a return value the device cannot take");
         lv_of(f.ret, &l);
-        if (!store(l, v)) return false;
+        if (!store(l, v)) [[unlikely]] return false;
       }
       if (f.use_flag) {
         Oper one;
@@ -4004,12 +4004,12 @@ bool Gen::stmt(int32_t id, bool tail) {
           begin_inst("BRK");
           end_inst();
         }
-      } else if (!tail) {
+      } else if (!tail) [[unlikely]] {
         return fail("an early return");
       }
       return true;
     case NodeKind::Discard:
-      if (!fs_) return fail("discard in a vertex shader");
+      if (!fs_) [[unlikely]] return fail("discard in a vertex shader");
       begin_inst("KILL");
       end_inst();
       return true;
@@ -4019,8 +4019,8 @@ bool Gen::stmt(int32_t id, bool tail) {
 
 // An input of the entry point (WGSL): a vertex attribute or a varying, copied into the variable the shader reads.
 bool Gen::fill_input(int32_t location, int32_t builtin, bool flat, const Val& dst) {
-  if (builtin != kBvNone) return fail("a built-in input");
-  if (location < 0 || flat || dst.cols != 1 || dst.kind) return fail("an input the device cannot take");
+  if (builtin != kBvNone) [[unlikely]] return fail("a built-in input");
+  if (location < 0 || flat || dst.cols != 1 || dst.kind) [[unlikely]] return fail("an input the device cannot take");
   Oper in;
   if (!fs_) {
     uint32_t k;
@@ -4030,7 +4030,7 @@ bool Gen::fill_input(int32_t location, int32_t builtin, bool flat, const Val& ds
     uint32_t k = sh_.var_count;
     for (uint32_t i = 0; i < sh_.var_count; ++i)
       if (sh_.var_loc[i] == static_cast<uint32_t>(location)) k = i;
-    if (k == sh_.var_count || sh_.var_rows[k] != dst.rows) return fail("a varying the vertex shader does not write");
+    if (k == sh_.var_count || sh_.var_rows[k] != dst.rows) [[unlikely]] return fail("a varying the vertex shader does not write");
     in = filled('I', static_cast<uint16_t>(k), dst.rows);
   }
   inst_rows("MOV", dst.c[0].idx, dst.rows, &in);
@@ -4038,19 +4038,19 @@ bool Gen::fill_input(int32_t location, int32_t builtin, bool flat, const Val& ds
 }
 
 bool Gen::run_entry() {
-  if (static_cast<uint64_t>(entry_) >= m_.functions.count()) return fail("no entry point");
+  if (static_cast<uint64_t>(entry_) >= m_.functions.count()) [[unlikely]] return fail("no entry point");
   const Function& f = *m_.functions[static_cast<uint64_t>(entry_)];
-  if (f.stage != (fs_ ? Stage::Fragment : Stage::Vertex)) return fail("an entry point of the wrong stage");
+  if (f.stage != (fs_ ? Stage::Fragment : Stage::Vertex)) [[unlikely]] return fail("an entry point of the wrong stage");
   for (uint32_t i = 0; i < f.locals; ++i)
-    if (!locals_.push_back(Var())) return fail("out of memory");
+    if (!locals_.push_back(Var())) [[unlikely]] return fail("out of memory");
   for (uint64_t i = 0; i < m_.globals.count(); ++i)
-    if (!globals_.push_back(Var())) return fail("out of memory");
+    if (!globals_.push_back(Var())) [[unlikely]] return fail("out of memory");
   fns_[0] = FnCtx();
   fns_[0].wgsl_entry = true;
   nfns_ = 1;
   for (uint64_t i = 0; i < f.params.count(); ++i) {
     const Param& p = f.params[i];
-    if (p.dir != 0 || i >= locals_.count()) return fail("a parameter the device cannot take");
+    if (p.dir != 0 || i >= locals_.count()) [[unlikely]] return fail("a parameter the device cannot take");
     // A built-in input (vertex_index, position, front_facing ...) is not available on the device: it is fine as long as the shader does not read it, so it is
     // left as a variable that fails when it is used.
     if (p.type.base != Base::Struct && p.builtin != kBvNone) continue;
@@ -4076,7 +4076,7 @@ bool Gen::run_entry() {
     }
   }
   if (!stmt(f.body, true)) return false;
-  if (!have_ret_) return fail("an entry point that returns nothing");
+  if (!have_ret_) [[unlikely]] return fail("an entry point that returns nothing");
 
   // the outputs: (builtin, location, flat, value) of each result
   struct Out {
@@ -4088,7 +4088,7 @@ bool Gen::run_entry() {
   uint32_t nout = 0;
   if (ret_.kind == 1) {
     const StructDef* sd = m_.struct_of(f.ret);
-    if (!sd || sd->fields.count() > 16) return fail("a result structure the device cannot take");
+    if (!sd || sd->fields.count() > 16) [[unlikely]] return fail("a result structure the device cannot take");
     for (uint64_t k = 0; k < sd->fields.count(); ++k)
       outs[nout++] = Out{sd->fields[k].builtin, sd->fields[k].location, sd->fields[k].flat, members_[static_cast<uint64_t>(ret_.first) + k]};
   } else {
@@ -4097,10 +4097,10 @@ bool Gen::run_entry() {
   bool have_color = false;
   for (uint32_t k = 0; k < nout; ++k) {
     const Out& o = outs[k];
-    if (o.v.kind || o.v.cols != 1 || o.v.is_int) return fail("a result the device cannot take");
+    if (o.v.kind || o.v.cols != 1 || o.v.is_int) [[unlikely]] return fail("a result the device cannot take");
     if (!fs_) {
       if (o.builtin == kBvPosition) {
-        if (o.v.rows != 4) return fail("a position that is not a vec4");
+        if (o.v.rows != 4) [[unlikely]] return fail("a position that is not a vec4");
         // WebGPU's clip space already has 0 <= z <= w; y is negated because the device's row 0 is the top of the picture and its +y is down
         out_mov(0, "xzw", o.v.c[0]);
         Oper ny = component(o.v.c[0], 1);
@@ -4108,7 +4108,7 @@ bool Gen::run_entry() {
         out_mov(0, "y", ny);
         have_color = true;
       } else if (o.builtin == kBvNone && o.location >= 0) {
-        if (o.flat || sh_.var_count >= sh_.limits.varyings) return fail("a varying the device cannot take");
+        if (o.flat || sh_.var_count >= sh_.limits.varyings) [[unlikely]] return fail("a varying the device cannot take");
         const uint32_t idx = sh_.var_count++;
         sh_.var_loc[idx] = static_cast<uint32_t>(o.location);
         sh_.var_rows[idx] = o.v.rows;
@@ -4117,7 +4117,7 @@ bool Gen::run_entry() {
         return fail("a vertex output the device cannot take");
       }
     } else {
-      if (o.builtin != kBvNone || o.location != 0 || o.v.rows != 4 || have_color) return fail("a fragment output the device cannot take");
+      if (o.builtin != kBvNone || o.location != 0 || o.v.rows != 4 || have_color) [[unlikely]] return fail("a fragment output the device cannot take");
       out_mov(0, "xyzw", o.v.c[0]);
       have_color = true;
     }
@@ -4127,15 +4127,15 @@ bool Gen::run_entry() {
 
 bool Gen::run() {
   if (entry_ >= 0) {
-    if (m_.writes_frag_depth) return fail("a depth output");
+    if (m_.writes_frag_depth) [[unlikely]] return fail("a depth output");
     return run_entry();
   }
-  if (m_.main_function < 0 || static_cast<uint64_t>(m_.main_function) >= m_.functions.count()) return fail("no main function");
+  if (m_.main_function < 0 || static_cast<uint64_t>(m_.main_function) >= m_.functions.count()) [[unlikely]] return fail("no main function");
   const Function& f = *m_.functions[static_cast<uint64_t>(m_.main_function)];
   for (uint32_t i = 0; i < f.locals; ++i)
-    if (!locals_.push_back(Var())) return fail("out of memory");
+    if (!locals_.push_back(Var())) [[unlikely]] return fail("out of memory");
   for (uint64_t i = 0; i < m_.globals.count(); ++i)
-    if (!globals_.push_back(Var()) || !stage_vars_.push_back(StageVar())) return fail("out of memory");
+    if (!globals_.push_back(Var()) || !stage_vars_.push_back(StageVar())) [[unlikely]] return fail("out of memory");
   // main's returns end the shader: the outputs written so far are the shader's (a return in the middle sets a flag the rest is skipped by)
   fns_[0] = FnCtx();
   {
@@ -4155,7 +4155,7 @@ bool Gen::run() {
     const int32_t ii = m_.find_builtin_global(kBvInstanceIndex);
     if (ii >= 0 && m_.globals[static_cast<uint64_t>(ii)]->referenced) {
       uint16_t t;
-      if (nsv >= kMaxSystemValues) return fail("a system value the device cannot take");
+      if (nsv >= kMaxSystemValues) [[unlikely]] return fail("a system value the device cannot take");
       if (!new_temp(&t)) return false;
       const uint32_t k = nsv++;
       sv_names[k] = "INSTANCEID";
@@ -4186,7 +4186,7 @@ bool Gen::run() {
     LV l;
     if (!global_var(gi, &v) || !eval(g.init, &init)) return false;
     lv_of(v, &l);
-    if (!store(l, init)) return false;
+    if (!store(l, init)) [[unlikely]] return false;
   }
   // a fragment shader's array varyings: copied from their registers into variables before anything (an index by a variable needs them as variables)
   if (fs_) {
@@ -4199,14 +4199,14 @@ bool Gen::run() {
       List<Column> cols(body.allocator());
       if (!global_var(gi, &v)) return false;
       val_of(v, &val);
-      if (!columns_of(val, &cols)) return fail("a varying the device cannot take");
+      if (!columns_of(val, &cols)) [[unlikely]] return fail("a varying the device cannot take");
       if (!l) {      // (no stage before writes it: zero, as the CPU's vertices start)
         Oper zero;
         if (!scalar_imm(0.0f, &zero)) return false;
         for (const Column& col : cols) inst_rows("MOV", col.temp, col.rows, &zero);
         continue;
       }
-      if (cols.count() != l->columns) return fail("a varying the device cannot take");
+      if (cols.count() != l->columns) [[unlikely]] return fail("a varying the device cannot take");
       for (uint32_t k = 0; k < cols.count(); ++k) {
         const Spot sp = spot_of(*l, k);
         const Oper in = at_channel('I', static_cast<uint16_t>(sp.reg), sp.chan, cols[k].rows);
@@ -4230,7 +4230,7 @@ bool Gen::run() {
     // (a draw buffer the device does not have is not written)
     if (location < 0 || static_cast<uint32_t>(location) >= sh_.limits.colors || static_cast<uint32_t>(location) >= kTgsiMaxColors) return true;
     for (uint32_t k = 0; k < ncolors; ++k)
-      if (colors[k].location == static_cast<uint32_t>(location)) return fail("two colour outputs for one draw buffer");
+      if (colors[k].location == static_cast<uint32_t>(location)) [[unlikely]] return fail("two colour outputs for one draw buffer");
     colors[ncolors++] = ColorOut{static_cast<uint32_t>(location), temp};
     if (static_cast<uint32_t>(location) + 1 > highest) highest = static_cast<uint32_t>(location) + 1;
     return true;
@@ -4242,7 +4242,7 @@ bool Gen::run() {
     // (an output the shader never uses is not written: it may not even have a slot of its own)
     const bool modern = g.kind == GlobalKind::Out && g.builtin == kBvNone && g.referenced && (!outputs.empty() || (!g.type.array && g.location <= 0));
     if (!legacy && !modern) continue;
-    if (g.type.base != Base::Float || g.type.rows != 4 || g.type.cols != 1) return fail("a color output that is not a vec4");
+    if (g.type.base != Base::Float || g.type.rows != 4 || g.type.cols != 1) [[unlikely]] return fail("a color output that is not a vec4");
     Var v;
     if (!global_var(gi, &v) || v.is_struct) return false;
     // (gl_FragData and an array output: one draw buffer per element; without link information only the first output, to draw buffer 0, as before)
@@ -4283,7 +4283,7 @@ bool Gen::run() {
     const Global& g = *m_.globals[gi];
     if (g.builtin != kBvFragDepth || !g.referenced) continue;
     Var v;
-    if (!global_var(gi, &v) || v.count || v.is_struct) return fail("a depth output the device cannot take");
+    if (!global_var(gi, &v) || v.count || v.is_struct) [[unlikely]] return fail("a depth output the device cannot take");
     out_mov(highest, "z", component(filled('T', v.temp[0], 1), 0));
     depth_out = true;
   }
@@ -4325,7 +4325,7 @@ bool Gen::in2d(uint16_t temp, const char* mask, uint32_t vertex, uint32_t reg, c
 
 // A system value, SV[n] of `semantic`, into its variable (an integer one as its float value, as the translation keeps integers).
 bool Gen::system_value(const char* semantic, bool integer, uint32_t rows, const Var& v) {
-  if (nsv >= kMaxSystemValues || v.count || v.is_struct) return fail("a system value the device cannot take");
+  if (nsv >= kMaxSystemValues || v.count || v.is_struct) [[unlikely]] return fail("a system value the device cannot take");
   const uint32_t k = nsv++;
   sv_names[k] = semantic;
   begin_inst(integer ? "I2F" : "MOV");
@@ -4345,7 +4345,7 @@ bool Gen::system_value(const char* semantic, bool integer, uint32_t rows, const 
 bool Gen::stage_start() {
   static const char* const kSwizzles[4] = {"xxxx", "yyyy", "zzzz", "wwww"};
   const uint32_t nv = input_vertices();
-  if (nv < 1 || nv > kMaxArray) return fail("a patch size the device cannot take");
+  if (nv < 1 || nv > kMaxArray) [[unlikely]] return fail("a patch size the device cannot take");
   const uint32_t patch_in = 1 + (in_ ? in_->registers : 0);      // (the evaluation stage's per-patch inputs: after the per-vertex ones)
   for (uint64_t gi = 0; gi < m_.globals.count(); ++gi) {
     const Global& g = *m_.globals[gi];
@@ -4358,7 +4358,7 @@ bool Gen::stage_start() {
     Var v;
     if (!global_var(gi, &v)) return false;
     if (outer || inner) {      // the evaluation stage's tessellation levels: the x, y, z, w of TESSOUTER, the x, y of TESSINNER
-      if (stage_ != kStEval || !v.count || !in_ || !in_->levels) return fail("a tessellation level the device cannot take");
+      if (stage_ != kStEval || !v.count || !in_ || !in_->levels) [[unlikely]] return fail("a tessellation level the device cannot take");
       const uint32_t reg = patch_in + in_->patch_registers + (inner ? 1 : 0);
       for (uint32_t e = 0; e < v.count && e < 4; ++e) {
         const Var& el = elems_[static_cast<uint64_t>(v.first) + e];
@@ -4372,7 +4372,7 @@ bool Gen::stage_start() {
         end_inst();
       }
     } else if (g.per_vertex) {
-      if (!v.count) return fail("a per-vertex input the device cannot take");
+      if (!v.count) [[unlikely]] return fail("a per-vertex input the device cannot take");
       const uint32_t per = g.inner ? g.inner : 1;      // (an array of arrays: each vertex's elements, one group of registers each)
       for (uint32_t vtx = 0; vtx < nv; ++vtx) {
         for (uint32_t e = 0; e < per && vtx * per + e < v.count; ++e) {
@@ -4380,9 +4380,9 @@ bool Gen::stage_start() {
           Val ev;
           List<Column> cols(body.allocator());
           val_of(elems_[static_cast<uint64_t>(v.first) + vtx * per + e], &ev);
-          if (!columns_of(ev, &cols) || (position && cols.count() != 1)) return fail("a per-vertex input the device cannot take");
+          if (!columns_of(ev, &cols) || (position && cols.count() != 1)) [[unlikely]] return fail("a per-vertex input the device cannot take");
           const uint32_t per_element = static_cast<uint32_t>(cols.count());
-          if (!position && (e + 1) * per_element > l->columns) return fail("a per-vertex input the device cannot take");
+          if (!position && (e + 1) * per_element > l->columns) [[unlikely]] return fail("a per-vertex input the device cannot take");
           for (uint32_t k = 0; k < per_element; ++k) {
             const Spot sp = position ? Spot{0, 0} : spot_of(*l, e * per_element + k);
             const Oper src = at_channel('I', 0, sp.chan, cols[k].rows);
@@ -4392,12 +4392,12 @@ bool Gen::stage_start() {
         }
       }
     } else {      // a per-patch input of the evaluation stage: PATCH registers
-      if (stage_ != kStEval || !l->patch) return fail("an input the device cannot take");
+      if (stage_ != kStEval || !l->patch) [[unlikely]] return fail("an input the device cannot take");
       uint32_t reg = patch_in + l->base;
       const uint32_t elements = v.count ? v.count : 1;
       for (uint32_t e = 0; e < elements; ++e) {
         const Var& el = v.count ? elems_[static_cast<uint64_t>(v.first) + e] : v;
-        if (el.count || el.is_struct) return fail("a patch input the device cannot take");
+        if (el.count || el.is_struct) [[unlikely]] return fail("a patch input the device cannot take");
         for (uint32_t c = 0; c < el.cols; ++c) {
           begin_inst("MOV");
           body.append(" TEMP[");
@@ -4437,12 +4437,12 @@ bool Gen::stage_start() {
     stage_vars_[static_cast<uint64_t>(gi)].ready = true;
     if (invocation) invocation_gi_ = gi;
   }
-  if (stage_ == kStControl && invocation_gi_ < 0) return fail("a control stage without gl_InvocationID");
+  if (stage_ == kStControl && invocation_gi_ < 0) [[unlikely]] return fail("a control stage without gl_InvocationID");
   // (the geometry stage's primitive number is an input there, PRIM_ID, after the per-vertex ones: as Gallium has it)
   const int32_t pid = stage_ == kStGeometry ? m_.find_global(StringView("gl_PrimitiveIDIn")) : -1;
   if (pid >= 0 && m_.globals[static_cast<uint64_t>(pid)]->referenced) {
     Var v;
-    if (!global_var(static_cast<uint64_t>(pid), &v) || v.count || v.is_struct) return fail("gl_PrimitiveIDIn");
+    if (!global_var(static_cast<uint64_t>(pid), &v) || v.count || v.is_struct) [[unlikely]] return fail("gl_PrimitiveIDIn");
     primitive_in = static_cast<int32_t>(1 + (in_ ? in_->registers : 0));
     begin_inst("I2F");
     body.append(" TEMP[");
@@ -4457,7 +4457,7 @@ bool Gen::stage_start() {
   if (pv >= 0 && m_.globals[static_cast<uint64_t>(pv)]->referenced) {
     Var v;
     Oper k;
-    if (!global_var(static_cast<uint64_t>(pv), &v) || v.count || v.is_struct || !scalar_imm(static_cast<float>(nv), &k)) return fail("gl_PatchVerticesIn");
+    if (!global_var(static_cast<uint64_t>(pv), &v) || v.count || v.is_struct || !scalar_imm(static_cast<float>(nv), &k)) [[unlikely]] return fail("gl_PatchVerticesIn");
     inst("MOV", v.temp[0], "x", &k);
     stage_vars_[static_cast<uint64_t>(pv)].ready = true;
   }
@@ -4484,8 +4484,8 @@ bool Gen::control_output(const Node& index, Var* out) {
   const int32_t gi = m_.nodes[static_cast<uint64_t>(index.a)].ival;
   const Global& g = *m_.globals[static_cast<uint64_t>(gi)];
   int32_t j;
-  if (!own_point(index, &j)) return fail("a control stage output of another invocation");
-  if (static_cast<uint64_t>(gi) >= stage_vars_.count()) return fail("an array of arrays per vertex");
+  if (!own_point(index, &j)) [[unlikely]] return fail("a control stage output of another invocation");
+  if (static_cast<uint64_t>(gi) >= stage_vars_.count()) [[unlikely]] return fail("an array of arrays per vertex");
   if (!stage_vars_[static_cast<uint64_t>(gi)].own.valid) {
     Var v;
     Type t = g.type.element();
@@ -4526,18 +4526,18 @@ bool Gen::own_point(const Node& index, int32_t* inner_index) {
 bool Gen::control_read(const Node& index, Val* out) {
   const int32_t gi = m_.nodes[static_cast<uint64_t>(index.a)].ival;
   const Global& g = *m_.globals[static_cast<uint64_t>(gi)];
-  if (g.inner && (index.flags & kPartialIndex)) return fail("an array of arrays of another invocation as a whole");
+  if (g.inner && (index.flags & kPartialIndex)) [[unlikely]] return fail("an array of arrays of another invocation as a whole");
   const IoLink* l = nullptr;      // (the position: its copy, see stage_boundary)
   if (out_)
     for (const IoLink& k : out_->links) if (k.out_gi == gi && !k.patch) l = &k;
-  if (!l && !g.name.view().equals("gl_out.gl_Position")) return fail("a control stage output of another invocation");
+  if (!l && !g.name.view().equals("gl_out.gl_Position")) [[unlikely]] return fail("a control stage output of another invocation");
   const Type et = g.type.element();
-  if (!is_float_type(et)) return fail("a control stage output of another invocation");
+  if (!is_float_type(et)) [[unlikely]] return fail("a control stage output of another invocation");
   const uint32_t n = m_.tcs_vertices > 0 ? static_cast<uint32_t>(m_.tcs_vertices) : 0;
-  if (n < 1 || n > kMaxArray) return fail("a patch size the device cannot take");
+  if (n < 1 || n > kMaxArray) [[unlikely]] return fail("a patch size the device cannot take");
   // (an array of arrays: the index is control point * inner + element, element e of a point in its e-th group of registers)
   const uint32_t per = g.inner ? g.inner : 1;
-  if (n * per > kMaxArray) return fail("an array of arrays per vertex");
+  if (n * per > kMaxArray) [[unlikely]] return fail("an array of arrays per vertex");
   List<Val> items(body.allocator());
   for (uint32_t k = 0; k < n * per; ++k) {
     Val item;
@@ -4549,7 +4549,7 @@ bool Gen::control_read(const Node& index, Val* out) {
       item.c[c] = at_channel('O', static_cast<uint16_t>(l ? 1 + sp.reg : 0), sp.chan, et.rows);
       item.c[c].dim = static_cast<int16_t>(k / per);
     }
-    if (!items.push_back(item)) return fail("out of memory");
+    if (!items.push_back(item)) [[unlikely]] return fail("out of memory");
   }
   bool constant;
   int32_t k;
@@ -4566,7 +4566,7 @@ bool Gen::control_read(const Node& index, Val* out) {
 // A control stage's patch output or tessellation level read: its own value when it wrote one, else the output register (what an invocation put out at a barrier()).
 bool Gen::patch_read(uint64_t gi, Val* out) {
   const Global& g = *m_.globals[gi];
-  if (gi >= stage_vars_.count() || !stage_vars_[gi].patch || !out_) return fail("a patch output the device cannot take");
+  if (gi >= stage_vars_.count() || !stage_vars_[gi].patch || !out_) [[unlikely]] return fail("a patch output the device cannot take");
   const StringView name = g.name.view();
   const bool outer = name.equals("gl_TessLevelOuter"), inner = name.equals("gl_TessLevelInner");
   const uint32_t patch_out = 1 + out_->registers;
@@ -4576,7 +4576,7 @@ bool Gen::patch_read(uint64_t gi, Val* out) {
   } else {
     const IoLink* l = nullptr;
     for (const IoLink& k : out_->links) if (k.out_gi == static_cast<int32_t>(gi) && k.patch) l = &k;
-    if (!l) return fail("a patch output the device cannot take");
+    if (!l) [[unlikely]] return fail("a patch output the device cannot take");
     reg = patch_out + l->base;
   }
   Var var, copy;
@@ -4605,7 +4605,7 @@ bool Gen::patch_read(uint64_t gi, Val* out) {
 // rasterizer converts the position to the device's clip space; the others pass it on as it is.
 bool Gen::write_vertex_outputs() {
   const int32_t pi = m_.find_builtin_global(kBvPosition);
-  if (pi < 0) return fail("no gl_Position");
+  if (pi < 0) [[unlikely]] return fail("no gl_Position");
   Var pos;
   if (!global_var(static_cast<uint64_t>(pi), &pos)) return false;
   const Oper p = filled('T', pos.temp[0], 4);
@@ -4627,17 +4627,17 @@ bool Gen::write_vertex_outputs() {
     put_oper(half);
     end_inst();
   }
-  if (!out_) return fail("a stage without its outputs");
-  if (last_ && sh_.stages.clip && !write_clip_distances()) return false;
+  if (!out_) [[unlikely]] return fail("a stage without its outputs");
+  if (last_ && sh_.stages.clip && !write_clip_distances()) [[unlikely]] return false;
   for (const IoLink& l : out_->links) {
     Var v;
-    if (l.out_gi < 0 || !global_var(static_cast<uint64_t>(l.out_gi), &v)) return fail("a varying the stage does not declare");
+    if (l.out_gi < 0 || !global_var(static_cast<uint64_t>(l.out_gi), &v)) [[unlikely]] return fail("a varying the stage does not declare");
     // each column (of each element, each member), one register each
     Val val;
     List<Column> cols(body.allocator());
     val_of(v, &val);
     if (!columns_of(val, &cols)) return false;
-    if (cols.count() != l.columns) return fail("a varying the device cannot take");
+    if (cols.count() != l.columns) [[unlikely]] return fail("a varying the device cannot take");
     // (one the shader never writes is zero, as the CPU's: final_boundary)
     const bool unwritten = !m_.globals[static_cast<uint64_t>(l.out_gi)]->referenced;
     Oper zero;
@@ -4662,7 +4662,7 @@ bool Gen::write_clip_distances() {
     if (!distance || !g.referenced || !g.type.array) continue;
     Var v;
     Oper one;
-    if (!global_var(k - 1, &v) || !v.count || !scalar_imm(1.0f, &one)) return fail("clip distances the device cannot take");
+    if (!global_var(k - 1, &v) || !v.count || !scalar_imm(1.0f, &one)) [[unlikely]] return fail("clip distances the device cannot take");
     for (uint32_t i = 0; i < 8; ++i) {
       const Oper src = i < v.count ? filled('T', elems_[static_cast<uint64_t>(v.first) + i].temp[0], 1) : one;
       out_mov(first + i / 4, kChan[i % 4], src);
@@ -4681,13 +4681,13 @@ bool Gen::write_clip_distances() {
     return true;
   }
   Var src;
-  if (!global_var(static_cast<uint64_t>(src_gi), &src) || src.count || src.is_struct || src.rows != 4) return fail("clip distances the device cannot take");
+  if (!global_var(static_cast<uint64_t>(src_gi), &src) || src.count || src.is_struct || src.rows != 4) [[unlikely]] return fail("clip distances the device cannot take");
   if (clip_row_ < 0) {      // (the planes' rows, once: a geometry shader comes here at each EmitVertex())
-    if (sh_.out->const_rows + 8 > sh_.limits.const_rows) return fail("too many uniforms");
+    if (sh_.out->const_rows + 8 > sh_.limits.const_rows) [[unlikely]] return fail("too many uniforms");
     clip_row_ = static_cast<int32_t>(sh_.out->const_rows);
     sh_.out->const_rows += 8;
     for (uint32_t i = 0; i < 8; ++i)
-      if (!sh_.out->constants.push_back(TgsiConstant{kTgsiClipPlanes, static_cast<uint16_t>(clip_row_ + static_cast<int32_t>(i)), 4, i * 4})) return fail("out of memory");
+      if (!sh_.out->constants.push_back(TgsiConstant{kTgsiClipPlanes, static_cast<uint16_t>(clip_row_ + static_cast<int32_t>(i)), 4, i * 4})) [[unlikely]] return fail("out of memory");
   }
   const uint32_t row = static_cast<uint32_t>(clip_row_);
   uint16_t t;
@@ -4704,7 +4704,7 @@ bool Gen::write_clip_distances() {
 // The end of a control shader: invocation i writes the outputs of control point i (OUT[i][...]: the register's vertex cannot be a variable, so there is a test for
 // each), and the patch outputs and tessellation levels it wrote.
 bool Gen::control_end() {
-  if (!out_ || invocation_gi_ < 0) return fail("a control stage without its outputs");
+  if (!out_ || invocation_gi_ < 0) [[unlikely]] return fail("a control stage without its outputs");
   const uint32_t n = m_.tcs_vertices > 0 ? static_cast<uint32_t>(m_.tcs_vertices) : 0;
   const Var& inv = globals_[static_cast<uint64_t>(invocation_gi_)];
   const Oper id = component(filled('T', inv.temp[0], 1), 0);
@@ -4736,7 +4736,7 @@ bool Gen::control_end() {
       Val ov;
       List<Column> cols(body.allocator());
       val_of(own, &ov);
-      if (!columns_of(ov, &cols) || cols.count() > l.columns) return fail("a varying the device cannot take");
+      if (!columns_of(ov, &cols) || cols.count() > l.columns) [[unlikely]] return fail("a varying the device cannot take");
       for (uint32_t k = 0; k < cols.count(); ++k) {
         const Spot sp = spot_of(l, k);
         out2d(cp, 1 + sp.reg, cols[k].rows, cols[k].temp, sp.chan);
@@ -4754,10 +4754,10 @@ bool Gen::control_end() {
     Val pv;
     List<Column> cols(body.allocator());
     val_of(v, &pv);
-    if (!columns_of(pv, &cols)) return fail("a patch output the device cannot take");
+    if (!columns_of(pv, &cols)) [[unlikely]] return fail("a patch output the device cannot take");
     for (const Column& col : cols) {
       for (uint32_t r = 0; r < col.rows; ++r)
-        if (!put_written(reg, r, col.temp, r)) return false;
+        if (!put_written(reg, r, col.temp, r)) [[unlikely]] return false;
       ++reg;
     }
   }
@@ -4768,8 +4768,8 @@ bool Gen::control_end() {
     if (!global_var(static_cast<uint64_t>(gi), &v) || !v.count) return false;
     for (uint32_t e = 0; e < v.count && e < 4; ++e) {
       const uint16_t temp = elems_[static_cast<uint64_t>(v.first) + e].temp[0];
-      if (!put_written(patch_out + out_->patch_registers + lv, e, temp, 0)) return false;
-      if (out_->levels && !put_written(patch_out + out_->patch_registers + 2 + lv, e, temp, 0)) return false;
+      if (!put_written(patch_out + out_->patch_registers + lv, e, temp, 0)) [[unlikely]] return false;
+      if (out_->levels && !put_written(patch_out + out_->patch_registers + 2 + lv, e, temp, 0)) [[unlikely]] return false;
     }
   }
   return true;
@@ -4813,7 +4813,7 @@ bool Gen::mark_unwritten() {
     Val pv;
     List<Column> cols(body.allocator());
     val_of(v, &pv);
-    if (!columns_of(pv, &cols)) return fail("a patch output the device cannot take");
+    if (!columns_of(pv, &cols)) [[unlikely]] return fail("a patch output the device cannot take");
     for (const Column& col : cols) inst_rows("MOV", col.temp, col.rows, &m);
   }
   return true;
@@ -5023,7 +5023,7 @@ bool assemble(String& out, const Gen& g, const Shared& sh, uint32_t attributes, 
     for (uint32_t k = 0; k < 4; ++k) {
       if (k) out.append(", ");
       if (im.bits) out.append_uint(__builtin_bit_cast(uint32_t, im.v[k]));
-      else if (!put_float(out, im.v[k])) return false;
+      else if (!put_float(out, im.v[k])) [[unlikely]] return false;
     }
     out.append("}\n");
   }
@@ -5136,12 +5136,12 @@ bool final_boundary(Shared& sh, const Module& last, const Module& fs, Boundary& 
       const Global& c = *fs.globals[gi];
       if (c.kind == GlobalKind::In && c.builtin == kBvNone && c.slot == link.fs_slot) l.in_gi = static_cast<int32_t>(gi);
     }
-    if (l.out_gi < 0) return refuse(sh, "a varying the vertex shader does not declare");
+    if (l.out_gi < 0) [[unlikely]] return refuse(sh, "a varying the vertex shader does not declare");
     const Global& g = *last.globals[static_cast<uint64_t>(l.out_gi)];
     const uint32_t regs = varying_registers(last, g.type, 0);
-    if (!regs || g.type.array > 32) return refuse(sh, "a varying the device cannot take");
+    if (!regs || g.type.array > 32) [[unlikely]] return refuse(sh, "a varying the device cannot take");
     // (a flat link of a smooth output: an integer, or one the stage never writes, which the CPU links flat and zero - write_vertex_outputs writes the zero)
-    if (g.flat != link.flat && !(link.flat && (g.type.base != Base::Float || !g.referenced))) return refuse(sh, "a varying the device cannot take");
+    if (g.flat != link.flat && !(link.flat && (g.type.base != Base::Float || !g.referenced))) [[unlikely]] return refuse(sh, "a varying the device cannot take");
     l.base = b.registers;
     l.regs = l.columns = regs;
     const Type et = g.type.element();
@@ -5149,7 +5149,7 @@ bool final_boundary(Shared& sh, const Module& last, const Module& fs, Boundary& 
     l.flat = link.flat;
     l.saturate = link.saturate;
     b.registers += l.regs;
-    if (!b.links.push_back(l)) return refuse(sh, "out of memory");
+    if (!b.links.push_back(l)) [[unlikely]] return refuse(sh, "out of memory");
   }
   if (b.registers > sh.limits.varyings) pack_links(b);
   return b.registers <= sh.limits.varyings || refuse(sh, "too many varyings");
@@ -5171,7 +5171,7 @@ bool stage_boundary(Shared& sh, const Module& producer, bool producer_is_control
     // gl_in[].X: the stage before's X (a control stage's gl_out[].X), passed in GENERIC registers like any varying
     const bool builtin_member = cn.starts_with("gl_in.");      // (gl_in[].gl_ClipDistance, and the compatibility varyings: gl_in[].tcos_FrontColor ...)
     const StringView wanted = builtin_member ? cn.substr(6) : cn;
-    if (cn.starts_with("gl_") && !builtin_member) return refuse(sh, "a built-in input the device cannot take");
+    if (cn.starts_with("gl_") && !builtin_member) [[unlikely]] return refuse(sh, "a built-in input the device cannot take");
     int32_t pi = -1;
     for (uint64_t k = producer.globals.count(); k > 0 && pi < 0; --k) {
       const Global& g = *producer.globals[k - 1];
@@ -5179,38 +5179,38 @@ bool stage_boundary(Shared& sh, const Module& producer, bool producer_is_control
       const StringView pn = g.name.view();
       if (pn.equals(wanted) || (builtin_member && producer_is_control && pn.starts_with("gl_out.") && pn.substr(7).equals(wanted))) pi = static_cast<int32_t>(k - 1);
     }
-    if (pi < 0) return refuse(sh, builtin_member ? "a built-in input the device cannot take" : "an input the stage before does not write");
+    if (pi < 0) [[unlikely]] return refuse(sh, builtin_member ? "a built-in input the device cannot take" : "an input the stage before does not write");
     const Global& pg = *producer.globals[static_cast<uint64_t>(pi)];
     // an array of arrays per vertex (`in vec4 v[][2]`, gl_in[].gl_ClipDistance): each vertex's array in consecutive registers; the stage before writes it as an
     // array of that size (a control stage: per vertex, the same inner size)
     if (cg.inner) {
       const bool matches = producer_is_control ? (pg.per_vertex && pg.inner == cg.inner) : (!pg.per_vertex && !pg.inner && pg.type.array == cg.inner);
-      if (!matches || cg.patch) return refuse(sh, "an array of arrays per vertex");
-    } else if (pg.inner) {
+      if (!matches || cg.patch) [[unlikely]] return refuse(sh, "an array of arrays per vertex");
+    } else if (pg.inner) [[unlikely]] {
       return refuse(sh, "an array of arrays per vertex");
     }
     IoLink l;
     l.out_gi = pi;
     l.in_gi = static_cast<int32_t>(ci);
     if (cg.patch) {
-      if (!producer_is_control || !pg.patch) return refuse(sh, "a patch input the stage before does not write");
-      if (!varying_value(cg.type.element()) || cg.type.array > 32) return refuse(sh, "a patch varying the device cannot take");
+      if (!producer_is_control || !pg.patch) [[unlikely]] return refuse(sh, "a patch input the stage before does not write");
+      if (!varying_value(cg.type.element()) || cg.type.array > 32) [[unlikely]] return refuse(sh, "a patch varying the device cannot take");
       l.patch = true;
       l.regs = l.columns = (cg.type.array ? cg.type.array : 1) * cg.type.element().cols;
       l.base = b.patch_registers;
       b.patch_registers += l.regs;
     } else {
-      if (!cg.per_vertex || (producer_is_control && !pg.per_vertex)) return refuse(sh, "an input the device cannot take");
+      if (!cg.per_vertex || (producer_is_control && !pg.per_vertex)) [[unlikely]] return refuse(sh, "an input the device cannot take");
       const Type et = cg.type.element();
       // (a structure per vertex: its registers in member order, not packed - see stage_start)
       const uint32_t each = et.base == Base::Struct ? varying_registers(consumer, et, 0) : (varying_value(et) ? et.cols : 0);
-      if (!each) return refuse(sh, "a varying the device cannot take");
+      if (!each) [[unlikely]] return refuse(sh, "a varying the device cannot take");
       l.regs = l.columns = each * (cg.inner ? cg.inner : 1);
       l.rows = static_cast<uint8_t>(et.base != Base::Struct && et.rows <= 2 ? et.rows : 0);
       l.base = b.registers;
       b.registers += l.regs;
     }
-    if (!b.links.push_back(l)) return refuse(sh, "out of memory");
+    if (!b.links.push_back(l)) [[unlikely]] return refuse(sh, "out of memory");
   }
   // (a control stage that reads other invocations' positions reads them from a copy in a GENERIC register: the host does not give back the POSITION output of another)
   const int32_t pos_gi = producer_is_control ? producer.find_global(StringView("gl_out.gl_Position")) : -1;
@@ -5227,7 +5227,7 @@ bool stage_boundary(Shared& sh, const Module& producer, bool producer_is_control
     l.out_gi = pos_gi;
     l.regs = l.columns = 1;
     l.base = b.registers++;
-    if (!b.links.push_back(l)) return refuse(sh, "out of memory");
+    if (!b.links.push_back(l)) [[unlikely]] return refuse(sh, "out of memory");
   }
   // (a control stage's outputs the evaluation stage does not read have registers too: its invocations may read each other's)
   for (uint64_t pi = 0; producer_is_control && pi < producer.globals.count(); ++pi) {
@@ -5244,12 +5244,12 @@ bool stage_boundary(Shared& sh, const Module& producer, bool producer_is_control
     l.rows = static_cast<uint8_t>(!pg.patch && et.rows <= 2 ? et.rows : 0);
     l.base = pg.patch ? b.patch_registers : b.registers;
     (pg.patch ? b.patch_registers : b.registers) += l.regs;
-    if (!b.links.push_back(l)) return refuse(sh, "out of memory");
+    if (!b.links.push_back(l)) [[unlikely]] return refuse(sh, "out of memory");
   }
   // (a control stage's outputs per control point have more room than the other stages': TgsiLimits::control_varyings)
   const uint32_t room = producer_is_control && sh.limits.control_varyings ? sh.limits.control_varyings : sh.limits.varyings;
   if (b.registers > room) pack_links(b);
-  if (b.registers > room || b.registers > kTgsiMaxControlVaryings) return refuse(sh, "too many varyings");
+  if (b.registers > room || b.registers > kTgsiMaxControlVaryings) [[unlikely]] return refuse(sh, "too many varyings");
   return b.patch_registers + (b.levels ? 2 : 0) <= kMaxPatchRegisters || refuse(sh, "too many patch varyings");
 }
 

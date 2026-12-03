@@ -83,14 +83,14 @@ bool rsa_verify(RsaPadding padding, HashKind hash, ConstByteView modulus, ConstB
   if (exponent.size() - skip == 1 && exponent[skip] < 3) return false;   // e of 0, 1 or 2
   if (signature.size() != k) return false;
   MontRsa mont;
-  if (!mont.init(modulus)) return false;
+  if (!mont.init(modulus)) [[unlikely]] return false;
   MontRsa::Num s, sm, result;
   if (!mont.load(signature, &s) || !mont.below_modulus(s)) return false;
   mont.to_mont(s, &sm);
   mont.pow(sm, exponent.subview(skip), &result);
   mont.from_mont(result, &result);
   uint8_t em[kMaxModulusBytes];
-  if (!mont.store(result, ByteView(em, k))) return false;
+  if (!mont.store(result, ByteView(em, k))) [[unlikely]] return false;
   const uint32_t hlen = hash_size(hash);
 
   if (padding == RsaPadding::Pkcs1V15) {

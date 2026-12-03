@@ -85,7 +85,7 @@ bool AArch64Backend::compile(const IrBlock& block, CodeBuffer& out) {
 
   List<Label> labels(allocator_);
   for (uint32_t i = 0; i < block.label_count; ++i) {
-    if (!labels.push_back(out.new_label())) return false;
+    if (!labels.push_back(out.new_label())) [[unlikely]] return false;
   }
   const Label epilogue = out.new_label();
 

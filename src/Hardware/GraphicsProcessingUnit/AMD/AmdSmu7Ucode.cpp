@@ -92,13 +92,13 @@ AmdSmu7Ucode::Result AmdSmu7Ucode::load(const Images& images, const Memory& memo
   if (loaded) *loaded = 0;
   const Layout layout = plan(images);
   if (!layout.ok || (memory.gpu_address & (kPageSize - 1)) != 0 || !memory.block.valid() || memory.block.length() < layout.total_bytes ||
-      (memory.block.address() & (kPageSize - 1)) != 0)
+      (memory.block.address() & (kPageSize - 1)) != 0) [[unlikely]]
     return Result::BadArgument;
 
   // vegam_process_firmware_header (run when the SMU is started): where the soft registers are.
   uint32_t soft_registers = 0;
-  if (!smu_.read_sram_dword(AmdSmu7::kFirmwareHeaderLocation + kHeaderSoftRegistersOffset, &soft_registers)) return Result::NoSoftRegisters;
-  if (soft_registers == 0 || soft_registers == 0xFFFFFFFFu || (soft_registers & 3) != 0 || soft_registers > AmdSmu7::kSmcRamEnd - kUcodeLoadStatusOffset - 4) return Result::NoSoftRegisters;
+  if (!smu_.read_sram_dword(AmdSmu7::kFirmwareHeaderLocation + kHeaderSoftRegistersOffset, &soft_registers)) [[unlikely]] return Result::NoSoftRegisters;
+  if (soft_registers == 0 || soft_registers == 0xFFFFFFFFu || (soft_registers & 3) != 0 || soft_registers > AmdSmu7::kSmcRamEnd - kUcodeLoadStatusOffset - 4) [[unlikely]] return Result::NoSoftRegisters;
   const uint32_t status_address = soft_registers + kUcodeLoadStatusOffset;
 
   // The images and the table go into video memory first (amdgpu_ucode_init_bo, then the table's memcpy_toio).
@@ -133,7 +133,7 @@ AmdSmu7Ucode::Result AmdSmu7Ucode::load(const Images& images, const Memory& memo
   amd_gmc8_flush_hdp(registers_);   // what the CPU wrote through the memory BAR is visible to the SMC
 
   // smu7_request_smu_load_fw: clear the status, tell the SMC where its scratch area and the table are, ask for the images.
-  if (!smu_.write_sram_dword(status_address, 0)) return Result::NoSoftRegisters;
+  if (!smu_.write_sram_dword(status_address, 0)) [[unlikely]] return Result::NoSoftRegisters;
   const uint64_t scratch = memory.gpu_address + layout.scratch_offset, toc = memory.gpu_address + layout.toc_offset;
   const struct { uint16_t message; uint32_t argument; } steps[] = {
       {kMsgSmuDramAddrHi, static_cast<uint32_t>(scratch >> 32)},
@@ -145,7 +145,7 @@ AmdSmu7Ucode::Result AmdSmu7Ucode::load(const Images& images, const Memory& memo
   for (const auto& step : steps) {
     const AmdSmu7::Result sent = smu_.send_with_parameter(step.message, step.argument, nullptr, timeout_us);
     if (sent == AmdSmu7::Result::NotAnswering) return Result::NotAnswering;
-    if (sent != AmdSmu7::Result::Ok) return Result::Refused;
+    if (sent != AmdSmu7::Result::Ok) [[unlikely]] return Result::Refused;
   }
 
   // smu7_check_fw_load_finish: phm_wait_on_indirect_register on SMC_IND_INDEX_11 / SMC_IND_DATA_11, until the status has every bit asked for.

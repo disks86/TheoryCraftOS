@@ -31,7 +31,7 @@ bool source_string(ConstByteView d, uint64_t at, uint64_t end, char* out, uint32
   uint32_t n = 0;
   for (uint64_t i = at; i < end; ++i) {
     if (d[i] == 0) { out[n] = 0; return true; }
-    if (n + 1 >= capacity) return false;
+    if (n + 1 >= capacity) [[unlikely]] return false;
     out[n++] = static_cast<char>(d[i]);
   }
   return false;
@@ -46,15 +46,15 @@ bool parse_acpi_resources(ConstByteView d, AcpiResources* out) {
     const uint8_t tag = d[at];
     if ((tag & 0x80) == 0) {                                      // a small item: the length is in the tag
       const uint32_t length = tag & 7, type = (tag >> 3) & 0xF;
-      if (at + 1 + length > d.size()) return false;
+      if (at + 1 + length > d.size()) [[unlikely]] return false;
       if (type == 0xF) return true;                               // the end tag
       at += 1 + length;
       continue;
     }
-    if (at + 3 > d.size()) return false;
+    if (at + 3 > d.size()) [[unlikely]] return false;
     const uint32_t length = le16(d, at + 1), type = tag & 0x7F;
     const uint64_t body = at + 3, end = body + length;
-    if (end > d.size()) return false;
+    if (end > d.size()) [[unlikely]] return false;
     if (type == 0x06 && length >= 9) {                            // 32 bit fixed memory range
       if (out->memory_count < AcpiResources::kMaxMemory) {
         out->memory[out->memory_count].base = le32(d, body + 1);

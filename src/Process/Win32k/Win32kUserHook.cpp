@@ -63,8 +63,8 @@ uint64_t nt_set_windows_hook_ex(Call& call) {
   const int32_t id = call.argi(3);
   const uint64_t proc = call.arg(4);
   const uint32_t tid = call.arg32(2);
-  if (id < WH_MIN || id > WH_MAX) return call.fail(kErrorInvalidHookFilter);
-  if (proc == 0) return call.fail(kErrorInvalidFilterProc);
+  if (id < WH_MIN || id > WH_MAX) [[unlikely]] return call.fail(kErrorInvalidHookFilter);
+  if (proc == 0) [[unlikely]] return call.fail(kErrorInvalidFilterProc);
   uint64_t thread = 0;
   if (tid != 0) {
     Queue* q = nullptr;
@@ -72,16 +72,16 @@ uint64_t nt_set_windows_hook_ex(Call& call) {
     if (q) thread = q->thread;
     else {
       Process::ThreadRecord* t = (uint64_t{tid} & 0xFFFFF) == call.pid() ? call.process().find_thread(tid) : nullptr;
-      if (!t || t->finished) return call.fail(kErrorInvalidThreadId);
+      if (!t || t->finished) [[unlikely]] return call.fail(kErrorInvalidThreadId);
       thread = tid;
     }
-    if (id == WH_JOURNALRECORD || id == WH_JOURNALPLAYBACK || id == WH_KEYBOARD_LL || id == WH_MOUSE_LL) return call.fail(kErrorGlobalOnlyHook);
+    if (id == WH_JOURNALRECORD || id == WH_JOURNALPLAYBACK || id == WH_KEYBOARD_LL || id == WH_MOUSE_LL) [[unlikely]] return call.fail(kErrorGlobalOnlyHook);
     if ((thread & 0xFFFFF) != call.pid() && call.arg(0) == 0) return call.fail(kErrorHookNeedsHmod);
   } else if (call.arg(0) == 0 && id != WH_KEYBOARD_LL && id != WH_MOUSE_LL && id != WH_JOURNALRECORD && id != WH_JOURNALPLAYBACK) {
     return call.fail(kErrorHookNeedsHmod);
   }
   Hook* h = s.hooks.create();
-  if (!h) return call.fail(kErrorNotEnoughMemory);
+  if (!h) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   h->thread = thread;
   h->pid = call.pid();
   h->id = id;
@@ -95,8 +95,8 @@ uint64_t nt_set_windows_hook_ex(Call& call) {
 uint64_t nt_unhook_windows_hook_ex(Call& call) {
   State& s = S();
   Hook* h = s.hooks.find(call.arg32(0));
-  if (!h) return call.fail(kErrorInvalidHookHandle);
-  if (h->pid != call.pid()) return call.fail(kErrorAccessDenied);
+  if (!h) [[unlikely]] return call.fail(kErrorInvalidHookHandle);
+  if (h->pid != call.pid()) [[unlikely]] return call.fail(kErrorAccessDenied);
   s.hooks.destroy(h);
   return 1;
 }
@@ -130,7 +130,7 @@ uint64_t nt_call_next_hook_ex(Call& call) {
     }
     if (running) current = s.hooks.find(running->hwnd);
   }
-  if (!head && !current) return call.fail(kErrorInvalidHookHandle);
+  if (!head && !current) [[unlikely]] return call.fail(kErrorInvalidHookHandle);
   List<uint32_t> order(s.alloc);
   chain(head ? int32_t(call.arg32(0)) - 1 : current->id, thread_of(call), call.pid(), order);
   // the hook after `current` in the order
@@ -152,7 +152,7 @@ uint64_t nt_call_next_hook_ex(Call& call) {
   Queue* q = queue_of(call, true);
   if (!n || !q) return 0;
   Op* op = op_begin(call, hook_step);
-  if (!op) return call.fail(kErrorNotEnoughMemory);
+  if (!op) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   Upcall* u = s.upcalls.emplace(s.alloc);
   if (!u) return 0;
   u->id = s.next_upcall++;
@@ -175,7 +175,7 @@ uint64_t nt_call_next_hook_ex(Call& call) {
 uint64_t nt_call_msg_filter(Call& call) {
   State& s = S();
   uint8_t raw[48];
-  if (!call.read(call.arg(0), ByteView(raw, 48))) return call.fail(kErrorNoaccess);
+  if (!call.read(call.arg(0), ByteView(raw, 48))) [[unlikely]] return call.fail(kErrorNoaccess);
   Queue* q = queue_of(call, true);
   if (!q) return 0;
   const int32_t ids[2] = {WH_MSGFILTER, WH_SYSMSGFILTER};
@@ -213,10 +213,10 @@ uint64_t nt_call_msg_filter(Call& call) {
 uint64_t nt_set_win_event_hook(Call& call) {
   State& s = S();
   const uint32_t min = call.arg32(0), max = call.arg32(1), flags = call.arg32(7);
-  if (call.arg(4) == 0 || min > max) return call.fail(kErrorInvalidParameter);
-  if (flags & WINEVENT_INCONTEXT) return call.fail(kErrorNotSupported);      // the module of another process cannot be loaded here; out-of-context only
+  if (call.arg(4) == 0 || min > max) [[unlikely]] return call.fail(kErrorInvalidParameter);
+  if (flags & WINEVENT_INCONTEXT) [[unlikely]] return call.fail(kErrorNotSupported);      // the module of another process cannot be loaded here; out-of-context only
   WinEventHook* h = s.win_events.create();
-  if (!h) return call.fail(kErrorNotEnoughMemory);
+  if (!h) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
   Queue* q = queue_of(call, true);
   h->pid = call.pid();
   h->thread = q ? q->thread : 0;
@@ -231,8 +231,8 @@ uint64_t nt_set_win_event_hook(Call& call) {
 uint64_t nt_unhook_win_event(Call& call) {
   State& s = S();
   WinEventHook* h = s.win_events.find(call.arg32(0));
-  if (!h) return call.fail(kErrorInvalidHandle);
-  if (h->pid != call.pid()) return call.fail(kErrorAccessDenied);
+  if (!h) [[unlikely]] return call.fail(kErrorInvalidHandle);
+  if (h->pid != call.pid()) [[unlikely]] return call.fail(kErrorAccessDenied);
   s.win_events.destroy(h);
   return 1;
 }

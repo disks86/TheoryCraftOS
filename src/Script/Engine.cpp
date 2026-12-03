@@ -836,7 +836,7 @@ bool Engine::evaluate(StringView source, String* error, Value* value) {
 }
 
 bool Engine::run_here(StringView source, String* error, String* result, Value* out_value, bool sync, bool library) {
-  if (!vm_.ok()) {
+  if (!vm_.ok()) [[unlikely]] {
     error->assign("Error: the script engine could not start");
     return false;
   }

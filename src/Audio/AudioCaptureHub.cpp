@@ -86,12 +86,12 @@ bool AudioCaptureHub::initialize() {
 
 SharedPointer<CaptureStream> AudioCaptureHub::open_stream(const StreamFormat& format, uint32_t ring_bytes, bool server_owned) {
   kernel::ScopedMutex guard(mutex_);
-  if (streams_.count() >= kMaxStreams) return SharedPointer<CaptureStream>();
+  if (streams_.count() >= kMaxStreams) [[unlikely]] return SharedPointer<CaptureStream>();
   SharedPointer<CaptureStream> stream = SharedPointer<CaptureStream>::make(allocator_, allocator_, format);
-  if (!stream || !stream->allocate(ring_bytes)) return SharedPointer<CaptureStream>();
+  if (!stream || !stream->allocate(ring_bytes)) [[unlikely]] return SharedPointer<CaptureStream>();
   stream->set_server_owned(server_owned);
   if (streams_.count() == 0 && device_) device_->flush();  // the first listener hears from now, not from earlier
-  if (!streams_.push_back(stream)) return SharedPointer<CaptureStream>();
+  if (!streams_.push_back(stream)) [[unlikely]] return SharedPointer<CaptureStream>();
   ++stats_.streams_opened;
   return stream;
 }
@@ -104,9 +104,9 @@ uint32_t AudioCaptureHub::stream_count() {
 bool AudioCaptureHub::snapshot_streams(List<SharedPointer<CaptureStream>>* out) {
   out->clear();
   kernel::ScopedMutex guard(mutex_);
-  if (!out->reserve(streams_.count())) return false;
+  if (!out->reserve(streams_.count())) [[unlikely]] return false;
   for (const SharedPointer<CaptureStream>& s : streams_)
-    if (!s->closed() && !out->push_back(s)) return false;
+    if (!s->closed() && !out->push_back(s)) [[unlikely]] return false;
   return true;
 }
 

@@ -104,7 +104,7 @@ class Arena {
 
   Node* make(NodeKind kind, uint32_t line) {
     void* mem = allocate(sizeof(Node));
-    if (!mem) return nullptr;
+    if (!mem) [[unlikely]] return nullptr;
     Node* n = new (mem) Node(kind);
     n->line = line;
     return n;
@@ -122,8 +122,8 @@ class Arena {
     size = (size + 15) & ~uint64_t{15};
     if (size > kBlock) {   // (a long string literal: a block of its own, so the current block keeps its room)
       void* big = allocator_.allocate(size);
-      if (!big) return nullptr;
-      if (!blocks_.push_back(big)) {
+      if (!big) [[unlikely]] return nullptr;
+      if (!blocks_.push_back(big)) [[unlikely]] {
         allocator_.deallocate(big);
         return nullptr;
       }

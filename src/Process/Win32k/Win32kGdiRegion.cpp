@@ -30,7 +30,7 @@ bool spans_in(ArrayView<const Rect> r, int32_t y0, int32_t y1, List<Span>& out) 
   for (const Rect& e : r) {
     if (e.right <= e.left || e.bottom <= e.top || e.top >= y1 || e.bottom <= y0) continue;
     uint64_t i = out.count();
-    if (!out.push_back(Span{e.left, e.right})) return false;
+    if (!out.push_back(Span{e.left, e.right})) [[unlikely]] return false;
     while (i > 0 && out[i - 1].a > out[i].a) {
       const Span t = out[i - 1];
       out[i - 1] = out[i];
@@ -89,7 +89,7 @@ bool spans_op(const List<Span>& A, const List<Span>& B, int32_t mode, allocators
     const bool in_a = pa < A.count() && A[pa].a <= x0, in_b = pb < B.count() && B[pb].a <= x0;
     if (!apply(in_a, in_b, mode)) continue;
     if (out.count() > 0 && out[out.count() - 1].b == x0) out[out.count() - 1].b = x1;
-    else if (!out.push_back(Span{x0, x1})) return false;
+    else if (!out.push_back(Span{x0, x1})) [[unlikely]] return false;
   }
   return true;
 }
@@ -98,7 +98,7 @@ bool spans_op(const List<Span>& A, const List<Span>& B, int32_t mode, allocators
 
 bool rgn_combine(ArrayView<const Rect> a, ArrayView<const Rect> b, int32_t mode, List<Rect>* out) {
   allocators::IAllocator* al = alloc();
-  if (!al) return false;
+  if (!al) [[unlikely]] return false;
   List<int32_t> ys(*al);
   bool ok = true;
   for (const Rect& e : a) if (!rect_empty(e)) { sorted_insert_unique(ys, e.top, &ok); sorted_insert_unique(ys, e.bottom, &ok); }
@@ -116,14 +116,14 @@ bool rgn_combine(ArrayView<const Rect> a, ArrayView<const Rect> b, int32_t mode,
       for (uint64_t k = prev_start; k < result.count(); ++k) result[k].bottom = y1;
     } else {
       prev_start = result.count();
-      for (const Span& s : res.view()) if (!result.push_back(Rect{s.a, y0, s.b, y1})) return false;
+      for (const Span& s : res.view()) if (!result.push_back(Rect{s.a, y0, s.b, y1})) [[unlikely]] return false;
       prev.clear();
-      for (const Span& s : res.view()) if (!prev.push_back(s)) return false;
+      for (const Span& s : res.view()) if (!prev.push_back(s)) [[unlikely]] return false;
     }
     prev_bottom = y1;
   }
   out->clear();
-  for (const Rect& r : result.view()) if (!out->push_back(r)) return false;
+  for (const Rect& r : result.view()) if (!out->push_back(r)) [[unlikely]] return false;
   return true;
 }
 
@@ -182,20 +182,20 @@ int32_t region_complexity(ArrayView<const Rect> r) { return r.size() == 0 ? 1 : 
 
 bool rgn_polygon(List<Rect>* out, ArrayView<const Point> pts, ArrayView<const uint32_t> counts, bool winding, const Rect& limit) {
   allocators::IAllocator* al = alloc();
-  if (!al) return false;
+  if (!al) [[unlikely]] return false;
   struct Edge { double x0, y0, x1, y1; int32_t dir; };
   List<Edge> edges(*al);
   int32_t ymin = INT32_MAX, ymax = INT32_MIN;
   uint64_t base = 0;
   for (uint32_t cnt : counts) {
-    if (cnt > pts.size() - base) return false;
+    if (cnt > pts.size() - base) [[unlikely]] return false;
     if (cnt >= 2) {
       for (uint32_t i = 0; i < cnt; ++i) {
         const Point p = pts[base + i], q = pts[base + (i + 1) % cnt];
         if (p.y == q.y) continue;
         Edge e{double(p.x), double(p.y), double(q.x), double(q.y), 1};
         if (p.y > q.y) { e = Edge{double(q.x), double(q.y), double(p.x), double(p.y), -1}; }
-        if (!edges.push_back(e)) return false;
+        if (!edges.push_back(e)) [[unlikely]] return false;
         if (int32_t(e.y0) < ymin) ymin = int32_t(e.y0);
         if (int32_t(e.y1) > ymax) ymax = int32_t(e.y1);
       }
@@ -220,7 +220,7 @@ bool rgn_polygon(List<Rect>* out, ArrayView<const Point> pts, ArrayView<const ui
         if (!(ys >= e.y0 && ys < e.y1)) continue;
         const double x = e.x0 + (ys - e.y0) * (e.x1 - e.x0) / (e.y1 - e.y0);
         uint64_t i = xs.count();
-        if (!xs.push_back(x) || !dirs.push_back(e.dir)) return false;
+        if (!xs.push_back(x) || !dirs.push_back(e.dir)) [[unlikely]] return false;
         while (i > 0 && xs[i - 1] > xs[i]) {
           const double tx = xs[i - 1]; xs[i - 1] = xs[i]; xs[i] = tx;
           const int32_t td = dirs[i - 1]; dirs[i - 1] = dirs[i]; dirs[i] = td;
@@ -256,15 +256,15 @@ bool rgn_polygon(List<Rect>* out, ArrayView<const Point> pts, ArrayView<const ui
         for (uint64_t k = prev_start; k < result.count(); ++k) result[k].bottom = y + 1;
       } else {
         prev_start = result.count();
-        for (const Span& s : cur.view()) if (!result.push_back(Rect{s.a, y, s.b, y + 1})) return false;
+        for (const Span& s : cur.view()) if (!result.push_back(Rect{s.a, y, s.b, y + 1})) [[unlikely]] return false;
         prev.clear();
-        for (const Span& s : cur.view()) if (!prev.push_back(s)) return false;
+        for (const Span& s : cur.view()) if (!prev.push_back(s)) [[unlikely]] return false;
       }
       prev_bottom = int64_t{y} + 1;
     }
   }
   out->clear();
-  for (const Rect& r : result.view()) if (!out->push_back(r)) return false;
+  for (const Rect& r : result.view()) if (!out->push_back(r)) [[unlikely]] return false;
   return true;
 }
 
@@ -319,7 +319,7 @@ bool rgn_round_rect(List<Rect>* out, const Rect& rect, int32_t ew, int32_t eh) {
 
 Region* new_region(uint64_t pid, ArrayView<const Rect> rects) {
   Region* r = make_object<Region>(kObjRegion, pid);
-  if (!r) return nullptr;
+  if (!r) [[unlikely]] return nullptr;
   if (!rgn_normalize(rects, &r->rects)) { destroy_object(r->handle); return nullptr; }
   return r;
 }
@@ -345,13 +345,13 @@ uint64_t NtGdiCreateRectRgn(Call& c) {
 
 uint64_t NtGdiCreateEllipticRgn(Call& c) {
   List<Rect> rects(*alloc());
-  if (!rgn_ellipse(&rects, Rect{c.argi(0), c.argi(1), c.argi(2), c.argi(3)})) return c.fail(kErrorInvalidParameter);
+  if (!rgn_ellipse(&rects, Rect{c.argi(0), c.argi(1), c.argi(2), c.argi(3)})) [[unlikely]] return c.fail(kErrorInvalidParameter);
   return finish_new(new_region(c.pid(), rects.view()));
 }
 
 uint64_t NtGdiCreateRoundRectRgn(Call& c) {
   List<Rect> rects(*alloc());
-  if (!rgn_round_rect(&rects, Rect{c.argi(0), c.argi(1), c.argi(2), c.argi(3)}, c.argi(4), c.argi(5))) return c.fail(kErrorInvalidParameter);
+  if (!rgn_round_rect(&rects, Rect{c.argi(0), c.argi(1), c.argi(2), c.argi(3)}, c.argi(4), c.argi(5))) [[unlikely]] return c.fail(kErrorInvalidParameter);
   return finish_new(new_region(c.pid(), rects.view()));
 }
 
@@ -392,7 +392,7 @@ uint64_t NtGdiGetRgnBox(Call& c) {
   Region* r = region_arg(c, c.arg32(0));
   if (!r) return kRgnError;
   const Rect b = rgn_bound(r->rects.view());
-  if (!c.write_struct(c.arg(1), b)) return c.fail(kErrorInvalidParameter);
+  if (!c.write_struct(c.arg(1), b)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   return uint64_t(region_complexity(r->rects.view()));
 }
 
@@ -431,17 +431,17 @@ uint64_t NtGdiExtCreateRegion(Call& c) {
   const uint64_t xf = c.arg(0), data = c.arg(2);
   const uint32_t size = c.arg32(1);
   RgnDataHeader h{};
-  if (size < 32 || !c.read_struct(data, &h) || h.size != 32 || h.type != 1) return c.fail(kErrorInvalidParameter);
-  if (h.count > (size - 32) / 16) return c.fail(kErrorInvalidParameter);
+  if (size < 32 || !c.read_struct(data, &h) || h.size != 32 || h.type != 1) [[unlikely]] return c.fail(kErrorInvalidParameter);
+  if (h.count > (size - 32) / 16) [[unlikely]] return c.fail(kErrorInvalidParameter);
   List<Rect> rects(*alloc());
   for (uint32_t i = 0; i < h.count; ++i) {
     Rect e;
-    if (!c.read_struct(data + 32 + uint64_t{i} * 16, &e)) return c.fail(kErrorInvalidParameter);
+    if (!c.read_struct(data + 32 + uint64_t{i} * 16, &e)) [[unlikely]] return c.fail(kErrorInvalidParameter);
     rects.push_back(rect_normalized(e));
   }
   List<Rect> out(*alloc());
   float m[6] = {1, 0, 0, 1, 0, 0};
-  if (xf != 0 && !c.read_array(xf, m, 6)) return c.fail(kErrorInvalidParameter);
+  if (xf != 0 && !c.read_array(xf, m, 6)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   if (xf == 0 || (m[1] == 0 && m[2] == 0 && m[0] > 0 && m[3] > 0)) {
     for (Rect& e : rects.view()) {
       e.left = round_i32(e.left * m[0] + m[4]); e.right = round_i32(e.right * m[0] + m[4]);

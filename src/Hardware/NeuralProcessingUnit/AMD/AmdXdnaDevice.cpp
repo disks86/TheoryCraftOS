@@ -85,7 +85,7 @@ bool AmdXdnaDevice::aie2() const {
 }
 
 AmdXdnaError AmdXdnaDevice::load_firmware(allocators::IAllocator& allocator, ConstByteView firmware, ConstByteView cert_firmware) {
-  if (running_) return AmdXdnaError::BadState;
+  if (running_) [[unlikely]] return AmdXdnaError::BadState;
   return hw_.load_firmware(allocator, firmware, cert_firmware);
 }
 
@@ -98,7 +98,7 @@ AmdXdnaError AmdXdnaDevice::read_channel_aie2(AmdXdnaChannelConfig* out) {
   uint32_t addr = 0;
   AmdXdnaDeadline deadline(hw_.clock(), AmdXdnaHw::kTimeoutUs);
   while (true) {
-    if (!hw_.bars().read32(layout_.sram_bar, layout_.fw_alive_offset, &addr)) return AmdXdnaError::Registers;
+    if (!hw_.bars().read32(layout_.sram_bar, layout_.fw_alive_offset, &addr)) [[unlikely]] return AmdXdnaError::Registers;
     if (addr != 0 && addr != kAllOnes) break;
     if (deadline.expired()) return AmdXdnaError::NotAlive;
   }
@@ -108,18 +108,18 @@ AmdXdnaError AmdXdnaDevice::read_channel_aie2(AmdXdnaChannelConfig* out) {
             hw_.bars().contains(layout_.sram_bar, offset, AmdXdnaHw::kMgmtInfoWords * 4);
   for (uint32_t i = 0; ok && i < AmdXdnaHw::kMgmtInfoWords; ++i) ok = hw_.bars().read32(layout_.sram_bar, offset + i * 4, &info[i]);
   hw_.bars().write32(layout_.sram_bar, layout_.fw_alive_offset, 0);  // the driver always clears it once it has looked
-  if (!ok || info[kMagic] != AmdXdnaHw::kMgmtMagic) return AmdXdnaError::BadChannel;
+  if (!ok || info[kMagic] != AmdXdnaHw::kMgmtMagic) [[unlikely]] return AmdXdnaError::BadChannel;
   AmdXdnaChannelConfig c;
   c.ring_bar = layout_.sram_bar;
   c.reg_bar = layout_.mbox_bar;
   const uint32_t mbox = layout_.mbox_dev_addr, sram = layout_.sram_dev_addr;
   if (!to_offset(info[kX2iHead], mbox, &c.x2i.head_reg) || !to_offset(info[kX2iTail], mbox, &c.x2i.tail_reg) ||
       !to_offset(info[kX2iBuf], sram, &c.x2i.start) || !to_offset(info[kI2xHead], mbox, &c.i2x.head_reg) ||
-      !to_offset(info[kI2xTail], mbox, &c.i2x.tail_reg) || !to_offset(info[kI2xBuf], sram, &c.i2x.start))
+      !to_offset(info[kI2xTail], mbox, &c.i2x.tail_reg) || !to_offset(info[kI2xBuf], sram, &c.i2x.start)) [[unlikely]]
     return AmdXdnaError::BadChannel;
   c.x2i.size = info[kX2iBufSize];
   c.i2x.size = info[kI2xBufSize];
-  if (c.i2x.head_reg > UINT32_MAX - 4) return AmdXdnaError::BadChannel;
+  if (c.i2x.head_reg > UINT32_MAX - 4) [[unlikely]] return AmdXdnaError::BadChannel;
   c.has_irq_reg = true;
   c.irq_reg = c.i2x.head_reg + 4;  // the interrupt status register sits after the response ring's head register
   c.msix = info[kMsiId];
@@ -133,13 +133,13 @@ AmdXdnaError AmdXdnaDevice::read_channel_aie4(AmdXdnaChannelConfig* out) {
   uint32_t valid = 0;
   AmdXdnaDeadline deadline(hw_.clock(), AmdXdnaHw::kTimeoutUs);
   while (true) {
-    if (!hw_.bars().read32(layout_.sram_bar, layout_.mbox_info_offset, &valid)) return AmdXdnaError::Registers;
+    if (!hw_.bars().read32(layout_.sram_bar, layout_.mbox_info_offset, &valid)) [[unlikely]] return AmdXdnaError::Registers;
     if (valid == 1) break;
     if (deadline.expired()) return AmdXdnaError::NotAlive;
   }
   uint32_t info[AmdXdnaHw::kAie4InfoWords] = {};
   for (uint32_t i = 0; i < AmdXdnaHw::kAie4InfoWords; ++i)
-    if (!hw_.bars().read32(layout_.sram_bar, uint64_t{layout_.mbox_info_offset} + i * 4, &info[i])) return AmdXdnaError::BadChannel;
+    if (!hw_.bars().read32(layout_.sram_bar, uint64_t{layout_.mbox_info_offset} + i * 4, &info[i])) [[unlikely]] return AmdXdnaError::BadChannel;
   AmdXdnaChannelConfig c;
   c.ring_bar = layout_.sram_bar;  // the ring-buffer BAR; the offsets are BAR offsets already
   c.reg_bar = layout_.mbox_bar;
@@ -163,7 +163,7 @@ AmdXdnaError AmdXdnaDevice::runtime_config(AmdXdnaRtCategory category, const uin
     if (row.category != category) continue;
     if (row.skip_if_features && (features_ & row.skip_if_features) == row.skip_if_features) continue;
     const AmdXdnaError e = messages_.set_runtime_config(row.type, value ? *value : row.value);
-    if (e != AmdXdnaError::None) return e;
+    if (e != AmdXdnaError::None) [[unlikely]] return e;
   }
   return AmdXdnaError::None;
 }
@@ -179,24 +179,24 @@ void AmdXdnaDevice::power_down(bool psp_started) {
 
 AmdXdnaError AmdXdnaDevice::start_aie2() {
   AmdXdnaError e = hw_.smu_init();
-  if (e != AmdXdnaError::None) return fail(AmdXdnaStage::Smu, e);  // as the driver: an SMU that failed is not asked again
+  if (e != AmdXdnaError::None) [[unlikely]] return fail(AmdXdnaStage::Smu, e);  // as the driver: an SMU that failed is not asked again
   e = hw_.psp_start();
-  if (e != AmdXdnaError::None) {
+  if (e != AmdXdnaError::None) [[unlikely]] {
     power_down(false);
     return fail(AmdXdnaStage::Psp, e);
   }
   AmdXdnaChannelConfig channel;
   e = read_channel_aie2(&channel);
-  if (e != AmdXdnaError::None) {
+  if (e != AmdXdnaError::None) [[unlikely]] {
     power_down(true);
     return fail(e == AmdXdnaError::NotAlive ? AmdXdnaStage::Alive : AmdXdnaStage::Channel, e);
   }
-  if (!amd_xdna_check_protocol(layout_, protocol_major_, protocol_minor_, &features_)) {
+  if (!amd_xdna_check_protocol(layout_, protocol_major_, protocol_minor_, &features_)) [[unlikely]] {
     power_down(true);
     return fail(AmdXdnaStage::Protocol, AmdXdnaError::Protocol);
   }
   e = mailbox_.start(channel);
-  if (e != AmdXdnaError::None) {
+  if (e != AmdXdnaError::None) [[unlikely]] {
     power_down(true);
     return fail(AmdXdnaStage::Channel, e);
   }
@@ -234,7 +234,7 @@ AmdXdnaError AmdXdnaDevice::start_aie2() {
     if (e == AmdXdnaError::None) e = messages_.query_aie_version(&aie_major_, &aie_minor_);
     if (e == AmdXdnaError::None) e = messages_.query_aie_tile_info(&tile_info_);
   }
-  if (e != AmdXdnaError::None) {
+  if (e != AmdXdnaError::None) [[unlikely]] {
     if (!mailbox_.broken()) messages_.suspend();
     power_down(true);
     return fail(stage, e);
@@ -246,9 +246,9 @@ AmdXdnaError AmdXdnaDevice::start_aie4() {
   const bool pf = layout_.smu[static_cast<uint8_t>(AmdXdnaSmuReg::Cmd)].present();
   if (pf) {
     AmdXdnaError e = hw_.smu_init();
-    if (e != AmdXdnaError::None) return fail(AmdXdnaStage::Smu, e);
+    if (e != AmdXdnaError::None) [[unlikely]] return fail(AmdXdnaStage::Smu, e);
     e = hw_.psp_start();
-    if (e != AmdXdnaError::None) {
+    if (e != AmdXdnaError::None) [[unlikely]] {
       power_down(false);
       return fail(AmdXdnaStage::Psp, e);
     }
@@ -257,7 +257,7 @@ AmdXdnaError AmdXdnaDevice::start_aie4() {
   AmdXdnaError e = read_channel_aie4(&channel);
   if (e == AmdXdnaError::None && !amd_xdna_check_protocol(layout_, protocol_major_, protocol_minor_, &features_)) e = AmdXdnaError::Protocol;
   if (e == AmdXdnaError::None) e = mailbox_.start(channel);
-  if (e != AmdXdnaError::None) {
+  if (e != AmdXdnaError::None) [[unlikely]] {
     power_down(pf);
     return fail(e == AmdXdnaError::NotAlive ? AmdXdnaStage::Alive : e == AmdXdnaError::Protocol ? AmdXdnaStage::Protocol : AmdXdnaStage::Channel, e);
   }
@@ -266,18 +266,18 @@ AmdXdnaError AmdXdnaDevice::start_aie4() {
 
 AmdXdnaError AmdXdnaDevice::start() {
   if (!layout_.valid()) return fail(AmdXdnaStage::None, AmdXdnaError::NoDevice);
-  if (running_) return AmdXdnaError::BadState;
+  if (running_) [[unlikely]] return AmdXdnaError::BadState;
   failed_stage_ = AmdXdnaStage::None;
   features_ = 0;
   const bool needs_firmware = layout_.psp[static_cast<uint8_t>(AmdXdnaPspReg::Cmd)].present();
-  if (needs_firmware && hw_.firmware_buffer_size() == 0) return fail(AmdXdnaStage::Firmware, AmdXdnaError::BadState);
+  if (needs_firmware && hw_.firmware_buffer_size() == 0) [[unlikely]] return fail(AmdXdnaStage::Firmware, AmdXdnaError::BadState);
   const AmdXdnaError e = aie2() ? start_aie2() : start_aie4();
   if (e == AmdXdnaError::None) running_ = true;
   return e;
 }
 
 AmdXdnaError AmdXdnaDevice::stop() {
-  if (!running_) return AmdXdnaError::BadState;
+  if (!running_) [[unlikely]] return AmdXdnaError::BadState;
   running_ = false;
   AmdXdnaError first = AmdXdnaError::None;
   auto note = [&first](AmdXdnaError e) {

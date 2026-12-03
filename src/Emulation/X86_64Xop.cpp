@@ -56,9 +56,9 @@ uint8_t bit_reverse(uint8_t b) {
 // dest = a * b +/- c, where a is VEX.vvvv; with VEX.W clear b is the r/m operand and c the register in imm8[7:4], with VEX.W set they are the other way round.
 X86_64Cpu::Step X86_64Cpu::fma4_instruction(GuestMemory& m, uint8_t op, bool wide_w, uint32_t vvvv) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
-  if (!decode_modrm()) return bad_decode();
+  if (!decode_modrm()) [[unlikely]] return bad_decode();
   const uint32_t imm = static_cast<uint32_t>(next_imm(1, false));
-  if (!finish_decode()) return bad_decode();
+  if (!finish_decode()) [[unlikely]] return bad_decode();
   const bool is_double = op & 1;
   const bool addsub = op >= 0x5C && op <= 0x5F;
   const bool scalar = !addsub && (op & 2);
@@ -68,7 +68,7 @@ X86_64Cpu::Step X86_64Cpu::fma4_instruction(GuestMemory& m, uint8_t op, bool wid
   const Format f = is_double ? Format::F64 : Format::F32;
   const uint32_t w = is_double ? 64 : 32;
   Xmm rm[2];
-  if (!read_y(m, scalar ? w / 8 : wide ? 32 : 16, rm)) return Step::Fault;
+  if (!read_y(m, scalar ? w / 8 : wide ? 32 : 16, rm)) [[unlikely]] return Step::Fault;
   const uint32_t r4 = (imm >> 4) & 15;
   const Xmm reg4[2] = {s_.xmm[r4], s_.ymm_high[r4]}, va[2] = {s_.xmm[vvvv], s_.ymm_high[vvvv]};
   const Xmm* b = wide_w ? reg4 : rm;
@@ -116,13 +116,13 @@ X86_64Cpu::Step X86_64Cpu::fma4_instruction(GuestMemory& m, uint8_t op, bool wid
 // clear the r/m operand is src2 and the register in imm8[7:4] the selector, with VEX.W set they are the other way round.
 X86_64Cpu::Step X86_64Cpu::vpermil2_instruction(GuestMemory& m, uint8_t op, bool wide_w, uint32_t vvvv) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
-  if (!decode_modrm()) return bad_decode();
+  if (!decode_modrm()) [[unlikely]] return bad_decode();
   const uint32_t imm = static_cast<uint32_t>(next_imm(1, false));
-  if (!finish_decode()) return bad_decode();
+  if (!finish_decode()) [[unlikely]] return bad_decode();
   const bool is_double = op == 0x49, wide = vex_.wide;
   const uint32_t w = is_double ? 64 : 32, m2z = imm & 3, r4 = (imm >> 4) & 15;
   Xmm rm[2];
-  if (!read_y(m, wide ? 32 : 16, rm)) return Step::Fault;
+  if (!read_y(m, wide ? 32 : 16, rm)) [[unlikely]] return Step::Fault;
   const Xmm reg4[2] = {s_.xmm[r4], s_.ymm_high[r4]}, src1[2] = {s_.xmm[vvvv], s_.ymm_high[vvvv]};
   const Xmm* src2 = wide_w ? reg4 : rm;
   const Xmm* selector = wide_w ? rm : reg4;
@@ -150,14 +150,14 @@ X86_64Cpu::Step X86_64Cpu::xop_instruction(GuestMemory& m, uint32_t map, uint8_t
   if ((map == 9 || map == 10) && op == 0x12) return lwp_instruction(m, map, vvvv);
   // TBM: general registers
   if ((map == 9 && (op == 0x01 || op == 0x02)) || (map == 10 && op == 0x10)) {
-    if (!decode_modrm()) return bad_decode();
+    if (!decode_modrm()) [[unlikely]] return bad_decode();
     uint64_t imm = 0;
     if (map == 10) imm = next_imm(4, false);
-    if (!finish_decode()) return bad_decode();
-    if (l) return fail(6);
+    if (!finish_decode()) [[unlikely]] return bad_decode();
+    if (l) [[unlikely]] return fail(6);
     const uint64_t mask = opsize == 8 ? ~uint64_t{0} : 0xFFFFFFFFull;
     uint64_t x = 0;
-    if (!read_rm(m, opsize, &x)) return Step::Fault;
+    if (!read_rm(m, opsize, &x)) [[unlikely]] return Step::Fault;
     uint64_t result;
     bool carry;
     if (map == 10) {      // bextr r, r/m, imm32: start in bits 7:0, length in bits 15:8
@@ -200,12 +200,12 @@ X86_64Cpu::Step X86_64Cpu::xop_instruction(GuestMemory& m, uint32_t map, uint8_t
     return Step::Ok;
   }
 
-  if (!decode_modrm()) return bad_decode();
+  if (!decode_modrm()) [[unlikely]] return bad_decode();
   uint32_t imm = 0;
   if (map == 8) imm = static_cast<uint32_t>(next_imm(1, false));
-  if (!finish_decode()) return bad_decode();
+  if (!finish_decode()) [[unlikely]] return bad_decode();
   const bool packed_ok = (map == 8 && op == 0xA2) || (map == 9 && (op == 0x80 || op == 0x81));      // (the instructions that have a 256-bit form)
-  if (l && !packed_ok) return fail(6);
+  if (l && !packed_ok) [[unlikely]] return fail(6);
   const bool wide = l;
   const uint32_t reg = d_.reg;
   Xmm rm[2];
@@ -223,15 +223,15 @@ X86_64Cpu::Step X86_64Cpu::xop_instruction(GuestMemory& m, uint32_t map, uint8_t
   env.daz = (s_.mxcsr & 0x40) != 0;
   env.ftz = (s_.mxcsr & 0x8000) != 0;
 
-  if (map == 8) {
+  if (map == 8) [[unlikely]] {
     const uint32_t r4 = (imm >> 4) & 15;
     const Xmm c4[2] = {s_.xmm[r4], s_.ymm_high[r4]};
     if (op >= 0x85 && op <= 0xB6 && op != 0xA2 && op != 0xA3) {      // integer multiply-accumulate: dest = vvvv * rm + imm8 register
       static const uint8_t kOps[] = {0x85, 0x86, 0x87, 0x8E, 0x8F, 0x95, 0x96, 0x97, 0x9E, 0x9F, 0xA6, 0xB6};
       bool known = false;
       for (uint8_t k : kOps) known |= k == op;
-      if (!known || w1) return fail(6);
-      if (!read_y(m, 16, rm)) return Step::Fault;
+      if (!known || w1) [[unlikely]] return fail(6);
+      if (!read_y(m, 16, rm)) [[unlikely]] return Step::Fault;
       const Xmm &a = va[0], &b = rm[0], &c = c4[0];
       const bool saturate = op == 0x85 || op == 0x86 || op == 0x87 || op == 0x8E || op == 0x8F || op == 0xA6;
       switch (op) {
@@ -271,7 +271,7 @@ X86_64Cpu::Step X86_64Cpu::xop_instruction(GuestMemory& m, uint32_t map, uint8_t
       return finish();
     }
     if (op == 0xA2 || op == 0xA3) {      // vpcmov: (op2 & sel) | (op3 & ~sel); vpperm: bytes picked from op2:op3 by sel. VEX.W swaps the roles of the r/m operand and the register in imm8
-      if (!read_y(m, wide ? 32 : 16, rm)) return Step::Fault;
+      if (!read_y(m, wide ? 32 : 16, rm)) [[unlikely]] return Step::Fault;
       const Xmm* op3 = w1 ? c4 : rm;
       const Xmm* sel = w1 ? rm : c4;
       if (op == 0xA2) {
@@ -281,7 +281,7 @@ X86_64Cpu::Step X86_64Cpu::xop_instruction(GuestMemory& m, uint32_t map, uint8_t
         }
         return finish();
       }
-      if (wide) return fail(6);
+      if (wide) [[unlikely]] return fail(6);
       for (uint32_t i = 0; i < 16; ++i) {
         const uint32_t s = static_cast<uint32_t>(el(sel[0], 8, i)), index = s & 15;
         const uint8_t byte = static_cast<uint8_t>(el((s & 16) ? op3[0] : va[0], 8, index));
@@ -301,7 +301,7 @@ X86_64Cpu::Step X86_64Cpu::xop_instruction(GuestMemory& m, uint32_t map, uint8_t
       return finish();
     }
     if (op >= 0xC0 && op <= 0xC3) {      // vprot by an immediate
-      if (!read_y(m, 16, rm)) return Step::Fault;
+      if (!read_y(m, 16, rm)) [[unlikely]] return Step::Fault;
       const uint32_t w = 8u << (op - 0xC0);
       const int32_t c = static_cast<int8_t>(imm & 0xFF);      // (positive: rotate left; negative: rotate right; modulo the width)
       const uint32_t n = static_cast<uint32_t>(c < 0 ? -c : c) % w;
@@ -309,8 +309,8 @@ X86_64Cpu::Step X86_64Cpu::xop_instruction(GuestMemory& m, uint32_t map, uint8_t
       return finish();
     }
     if ((op >= 0xCC && op <= 0xCF) || (op >= 0xEC && op <= 0xEF)) {      // vpcom
-      if (!read_y(m, 16, rm)) return Step::Fault;
-      if ((imm & 0xFF) > 7) return fail(6);
+      if (!read_y(m, 16, rm)) [[unlikely]] return Step::Fault;
+      if ((imm & 0xFF) > 7) [[unlikely]] return fail(6);
       const bool is_unsigned = op >= 0xEC;
       const uint32_t w = 8u << (op & 3);
       for (uint32_t i = 0; i < 128 / w; ++i) {
@@ -335,7 +335,7 @@ X86_64Cpu::Step X86_64Cpu::xop_instruction(GuestMemory& m, uint32_t map, uint8_t
   }
 
   if (map == 9) {
-    if (!read_y(m, wide ? 32 : 16, rm)) return Step::Fault;
+    if (!read_y(m, wide ? 32 : 16, rm)) [[unlikely]] return Step::Fault;
     if (op >= 0x80 && op <= 0x83) {      // vfrczps / pd / ss / sd: the fractional part, x - trunc(x), keeping the sign of x
       const bool is_double = op & 1, scalar = op >= 0x82;
       const Format f = is_double ? Format::F64 : Format::F32;

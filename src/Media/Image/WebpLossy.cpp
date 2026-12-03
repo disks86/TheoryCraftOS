@@ -526,7 +526,7 @@ class Vp8Decoder {
 };
 
 bool Vp8Decoder::parse_headers(ConstByteView frame) {
-  if (frame.size() < 10) return false;
+  if (frame.size() < 10) [[unlikely]] return false;
   const uint32_t bits = frame[0] | (frame[1] << 8) | (frame[2] << 16);
   const bool key_frame = !(bits & 1);
   const uint32_t profile = (bits >> 1) & 7, show = (bits >> 4) & 1, partition_length = bits >> 5;
@@ -539,7 +539,7 @@ bool Vp8Decoder::parse_headers(ConstByteView frame) {
   mb_h_ = (height_ + 15) >> 4;
   const uint8_t* buf = frame.data() + 10;
   uint64_t left = frame.size() - 10;
-  if (partition_length > left) return false;
+  if (partition_length > left) [[unlikely]] return false;
   br_.init(buf, partition_length);
   buf += partition_length;
   left -= partition_length;
@@ -572,7 +572,7 @@ bool Vp8Decoder::parse_headers(ConstByteView frame) {
   // The residual partitions: sizes of all but the last, then the data.
   num_parts_ = 1 << br_.literal(2);
   const int last = num_parts_ - 1;
-  if (left < 3u * static_cast<uint64_t>(last)) return false;
+  if (left < 3u * static_cast<uint64_t>(last)) [[unlikely]] return false;
   const uint8_t* sizes = buf;
   const uint8_t* part = buf + 3 * last;
   uint64_t remaining = left - 3 * static_cast<uint64_t>(last);
@@ -968,7 +968,7 @@ void Vp8Decoder::emit(Image* out) {
 }
 
 bool Vp8Decoder::decode(ConstByteView frame, ConstByteView alph, Image* out) {
-  if (!parse_headers(frame)) return false;
+  if (!parse_headers(frame)) [[unlikely]] return false;
   y_stride_ = mb_w_ * 16;
   uv_stride_ = mb_w_ * 8;
   y_ = allocate_view<uint8_t>(allocator_, uint64_t{y_stride_} * mb_h_ * 16);
@@ -1018,7 +1018,7 @@ bool Vp8Decoder::decode(ConstByteView frame, ConstByteView alph, Image* out) {
     if (!alpha_ || !decode_alpha_plane(allocator_, alph, width_, height_, alpha_)) return false;
   }
   filter_frame();
-  if (!out->create(width_, height_, 1)) return false;
+  if (!out->create(width_, height_, 1)) [[unlikely]] return false;
   emit(out);
   return true;
 }

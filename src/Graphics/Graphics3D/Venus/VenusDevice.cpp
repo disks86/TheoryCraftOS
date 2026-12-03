@@ -477,7 +477,7 @@ VkDescriptorPool VenusDevice::descriptor_pool() {
   ci.pPoolSizes = sizes;
   VkDescriptorPool p = nullptr;
   if (vk().CreateDescriptorPool(device(), &ci, nullptr, &p) != VK_SUCCESS) return nullptr;
-  if (!pools_.push_back(p)) {
+  if (!pools_.push_back(p)) [[unlikely]] {
     vk().DestroyDescriptorPool(device(), p, nullptr);
     return nullptr;
   }
@@ -816,7 +816,7 @@ VkSampler VenusDevice::sampler_for(const SamplerDesc& d, bool integer) {
   if (vk().CreateSampler(device(), &si, nullptr, &s) != VK_SUCCESS) return nullptr;
   CachedSampler c;
   c.desc = d, c.integer = integer, c.sampler = s;
-  if (!samplers_.push_back(c)) {
+  if (!samplers_.push_back(c)) [[unlikely]] {
     vk().DestroySampler(device(), s, nullptr);
     return nullptr;
   }
@@ -831,7 +831,7 @@ IBuffer* VenusDevice::create_buffer(uint64_t size, uint32_t usage) {
   if (ctx_.caps().transform_feedback) u |= VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT;
   if (ctx_.caps().conditional_rendering) u |= VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;
   void* memory = allocator_.allocate_aligned(sizeof(VenusBuffer), alignof(VenusBuffer));
-  if (!memory) return nullptr;
+  if (!memory) [[unlikely]] return nullptr;
   VenusBuffer* b = new (memory) VenusBuffer(*this, size);
   // (a stream output buffer has a word more than it shows: a binding to its very end is bound one byte longer, Replay::begin_stream_output)
   const uint64_t room = (usage & kBufferStreamOutput) ? size + 4 : size;
@@ -862,9 +862,9 @@ ByteView VenusBuffer::map() {
 // ---- images ------------------------------------------------------------------------------------------------------------------------------------------
 IImage* VenusDevice::create_image(const ImageDesc& desc) {
   void* memory = allocator_.allocate_aligned(sizeof(VenusImage), alignof(VenusImage));
-  if (!memory) return nullptr;
+  if (!memory) [[unlikely]] return nullptr;
   VenusImage* image = new (memory) VenusImage(*this, desc);
-  if (!image->create()) {
+  if (!image->create()) [[unlikely]] {
     image->~VenusImage();
     allocator_.deallocate(memory);
     return nullptr;
@@ -898,7 +898,7 @@ bool VenusImage::create() {
   const bool depth = d.format == Format::D32Float;
   const bool storage = (d.usage & kImageStorage) != 0;
   if (d.extent.width == 0 || d.extent.height == 0 || d.format == Format::Undefined) return false;
-  if (d.extent.width > device_.max_image_dimension() || d.extent.height > device_.max_image_dimension()) return false;
+  if (d.extent.width > device_.max_image_dimension() || d.extent.height > device_.max_image_dimension()) [[unlikely]] return false;
   if (d.mip_levels == 0 || d.mip_levels > mip_level_limit(d.extent)) return false;
   if (is_multisampled_kind(d.kind)) return false;
   if (d.kind == TextureKind::TextureCubeArray && (d.layers == 0 || d.layers % 6 != 0)) return false;
@@ -1101,7 +1101,7 @@ bool VenusImage::make_sparse(const ImageResidency& r) {
       else accounted_ = bytes, device_.add_video_memory(static_cast<int64_t>(bytes));
     }
   }
-  if (!ok) {
+  if (!ok) [[unlikely]] {
     // (back to the old image, whole)
     if (image_) vk.DestroyImage(device_.device(), image_, nullptr);
     if (memory_) vk.FreeMemory(device_.device(), memory_, nullptr);
@@ -1145,7 +1145,7 @@ bool VenusImage::bind_residency(const ImageResidency& r) {
             const bool mapped = byte < r.mapped.size() && r.mapped[byte] != 0;
             b.memory = mapped ? memory_ : nullptr;
             b.memoryOffset = mapped ? block * block_bytes_ : 0;
-            if (!binds.push_back(b)) return false;
+            if (!binds.push_back(b)) [[unlikely]] return false;
             ++block, ++byte;
           }
     }
@@ -1158,7 +1158,7 @@ bool VenusImage::bind_residency(const ImageResidency& r) {
       const bool mapped = byte < r.mapped.size() && r.mapped[byte] != 0;
       t.memory = mapped ? memory_ : nullptr;
       t.memoryOffset = mapped ? (standard_blocks * r.slices + uint64_t{slice} * tail_blocks) * block_bytes_ : 0;
-      if (!tails.push_back(t)) return false;
+      if (!tails.push_back(t)) [[unlikely]] return false;
       ++byte;
     }
   }
@@ -1346,7 +1346,7 @@ bool VenusImage::write_rect(const Rect2D& area, ArrayView<const uint32_t> pixels
   if (static_cast<uint64_t>(area.x) + area.width > desc_.extent.width || static_cast<uint64_t>(area.y) + area.height > desc_.extent.height) return false;
   if (is_wide_format(desc_.format) || is_compressed_format(desc_.format) || desc_.format == Format::D32Float) return false;
   const uint64_t last = uint64_t{area.height - 1} * pitch + area.width;
-  if (pixels.size() < last) return false;
+  if (pixels.size() < last) [[unlikely]] return false;
   const uint32_t texel = is_packed32_format(desc_.format) ? bytes_per_pixel(desc_.format) : 4u;
   VenusMemory* s = device_.staging(uint64_t{area.width} * area.height * texel);
   if (!s) return false;
@@ -1360,7 +1360,7 @@ bool VenusImage::write_rect(const Rect2D& area, ArrayView<const uint32_t> pixels
       else if (texel == 1) out.u8(static_cast<uint8_t>(packed32_from_argb(desc_.format, p)));
       else out.le16(static_cast<uint16_t>(packed32_from_argb(desc_.format, p)));
     }
-    if (!out.ok()) return false;
+    if (!out.ok()) [[unlikely]] return false;
   }
   VkBufferImageCopy region{};
   region.bufferRowLength = area.width;
@@ -1444,7 +1444,7 @@ bool VenusImage::read_depth_subresource(uint32_t level, uint32_t layer, ArrayVie
   for (float& d : depth) d = __builtin_bit_cast(float, in.le32());
   if (!stencil.empty()) {
     ConstByteView plane;
-    if (!ConstByteView(s->map, s->size).try_subview(stencil_offset, count, &plane)) return false;
+    if (!ConstByteView(s->map, s->size).try_subview(stencil_offset, count, &plane)) [[unlikely]] return false;
     ByteView(stencil.data(), stencil.size()).copy_from(plane);
   }
   return in.ok();
@@ -1459,10 +1459,10 @@ bool VenusImage::write_depth_subresource(uint32_t level, uint32_t layer, ArrayVi
   if (!s) return false;
   ByteWriter out{ByteView(s->map, s->size)};
   for (const float v : depth) out.le32(__builtin_bit_cast(uint32_t, !(v == v) ? 0.0f : v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v));   // (a depth image keeps 0 .. 1)
-  if (!out.ok()) return false;
+  if (!out.ok()) [[unlikely]] return false;
   if (!stencil.empty()) {
     ByteView plane;
-    if (!ByteView(s->map, s->size).try_subview(stencil_offset, count, &plane) || !plane.copy_from(ConstByteView(stencil.data(), stencil.size()))) return false;
+    if (!ByteView(s->map, s->size).try_subview(stencil_offset, count, &plane) || !plane.copy_from(ConstByteView(stencil.data(), stencil.size()))) [[unlikely]] return false;
   }
   // (one plane of two: Vulkan copies each aspect by itself, so the other keeps what it had)
   return copy_planes(true, level, layer, !depth.empty(), !stencil.empty(), stencil_offset);
@@ -1556,7 +1556,7 @@ VkImageView VenusImage::sampled_view(const TextureView& v, bool stencil) {
   if (device_.vk().CreateImageView(device_.device(), &ci, nullptr, &view) != VK_SUCCESS) return nullptr;
   View c;
   c.v = v, c.stencil = stencil, c.view = view;
-  if (!views_.push_back(c)) {
+  if (!views_.push_back(c)) [[unlikely]] {
     device_.vk().DestroyImageView(device_.device(), view, nullptr);
     return nullptr;
   }
@@ -1587,7 +1587,7 @@ VkImageView VenusImage::storage_view(uint32_t level, uint32_t first_layer, uint3
   View c;
   c.storage = true, c.format = format, c.view = view;
   c.v.base_level = level, c.v.first_layer = first_layer, c.v.layer_count = layer_count;
-  if (!views_.push_back(c)) {
+  if (!views_.push_back(c)) [[unlikely]] {
     device_.vk().DestroyImageView(device_.device(), view, nullptr);
     return nullptr;
   }
@@ -1607,7 +1607,7 @@ VkImageView VenusImage::target_view(uint32_t level, uint32_t first_layer, uint32
   if (device_.vk().CreateImageView(device_.device(), &ci, nullptr, &view) != VK_SUCCESS) return nullptr;
   Target t;
   t.level = level, t.first = first_layer, t.count = layer_count, t.view = view;
-  if (!targets_.push_back(t)) {
+  if (!targets_.push_back(t)) [[unlikely]] {
     device_.vk().DestroyImageView(device_.device(), view, nullptr);
     return nullptr;
   }
@@ -1633,7 +1633,7 @@ bool VenusDevice::present_alongside(VenusImage& v) {
       present_staging_ = fresh;
     }
     queue_lock_.unlock();
-    if (!made) return false;
+    if (!made) [[unlikely]] return false;
   }
   const VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
   if (vk().BeginCommandBuffer(present_cb_, &bi) != VK_SUCCESS) return false;
@@ -1676,7 +1676,7 @@ bool VenusDevice::present_alongside(VenusImage& v) {
 }
 
 bool VenusDevice::present(IImage* image) {
-  if (!image) return false;
+  if (!image) [[unlikely]] return false;
   VenusImage* v = static_cast<VenusImage*>(image);
   if (!(v->desc().usage & kImagePresent)) return false;
   if (present_cb_) return present_alongside(*v);
@@ -1685,7 +1685,7 @@ bool VenusDevice::present(IImage* image) {
   kernel::ScopedMutex staged(staging_lock_);   // (the frame goes through the staging buffer, which image transfers on other threads use too)
   VenusMemory* s = staging(count * 4);
   if (!s) return false;
-  if (!v->copy(false, 0, 0, e.width)) return false;
+  if (!v->copy(false, 0, 0, e.width)) [[unlikely]] return false;
   ArrayView<uint32_t> words;   // (B8G8R8A8 rows are 0xAARRGGBB words)
   if (!ByteView(s->map, count * 4).try_cast<uint32_t>(&words)) return false;
   if (v->swaps_rb())

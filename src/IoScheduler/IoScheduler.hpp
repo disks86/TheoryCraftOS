@@ -97,7 +97,7 @@ class IoScheduler {
     if (config_.depth == 0) config_.depth = 1;
     if (config_.depth > 0xFFFF) config_.depth = 0xFFFF;
     release_view(allocator_, waiters_);
-    if (!fair_.initialize(config_.capacity, config_.fair)) return false;
+    if (!fair_.initialize(config_.capacity, config_.fair)) [[unlikely]] return false;
     waiters_ = allocate_view<IoWaiter*>(allocator_, config_.capacity);
     if (waiters_.empty()) return false;
     for (IoWaiter*& w : waiters_) w = nullptr;

@@ -247,7 +247,7 @@ bool lr_make_params(const RestorationUnit& unit, LrFilterParams* out) {
 
 void wiener_filter(PixelView dst, PixelView src, int w, int h, const LrFilterParams& params, int bitdepth_max,
                    ArrayView<int32_t> scratch) {
-  if (w < 1 || w > LR_MAX_UNIT_W || h < 1) bounds_violation("wiener_filter", static_cast<uint64_t>(w), LR_MAX_UNIT_W);
+  if (w < 1 || w > LR_MAX_UNIT_W || h < 1) [[unlikely]] bounds_violation("wiener_filter", static_cast<uint64_t>(w), LR_MAX_UNIT_W);
   const int bitdepth = bitdepth_from_max(bitdepth_max);
   const int round_bits_v = 11 - (bitdepth == 12) * 2;
   const int rounding_off_v = 1 << (round_bits_v - 1);
@@ -272,7 +272,7 @@ void wiener_filter(PixelView dst, PixelView src, int w, int h, const LrFilterPar
 
 void sgr_filter(PixelView dst, PixelView src, int w, int h, int variant, const LrFilterParams& params, int bitdepth_max,
                 ArrayView<int32_t> scratch) {
-  if (w < 1 || w > LR_MAX_UNIT_W || h < 1 || variant < 0 || variant > 2) bounds_violation("sgr_filter", static_cast<uint64_t>(w), LR_MAX_UNIT_W);
+  if (w < 1 || w > LR_MAX_UNIT_W || h < 1 || variant < 0 || variant > 2) [[unlikely]] bounds_violation("sgr_filter", static_cast<uint64_t>(w), LR_MAX_UNIT_W);
   Sgr sgr{src, w, h, bitdepth_max, {}, {}, {}, {}, {}};
   parse_scratch(scratch, &sgr.s);
   for (int i = 0; i < 4; i++) sgr.tag_h3[i] = sgr.tag_ab3[i] = sgr.tag_ab5[i] = -1000;
@@ -374,7 +374,7 @@ bool loop_restoration_plane(allocators::IAllocator& allocator, PixelView dst, Pi
   if (plane.bitdepth_max != 255 && plane.bitdepth_max != 1023 && plane.bitdepth_max != 4095) return false;
   const int unit_rows = lr_unit_count(height, plane.unit_size_log2);
   const int unit_cols = lr_unit_count(w, plane.unit_size_log2);
-  if (plane.units.size() < static_cast<uint64_t>(unit_rows) * static_cast<uint64_t>(unit_cols)) return false;
+  if (plane.units.size() < static_cast<uint64_t>(unit_rows) * static_cast<uint64_t>(unit_cols)) [[unlikely]] return false;
   const int unit_size = 1 << plane.unit_size_log2;
   const bool in_place = dst.plane.data() == src.plane.data() && dst.origin == src.origin && dst.stride == src.stride;
 

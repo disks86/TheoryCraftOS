@@ -155,7 +155,7 @@ bool NvFifo::poll_clear(uint32_t offset, uint32_t mask, uint32_t timeout_us) {
 
 FifoStatus NvFifo::init() {
   if (chip_.needs_gsp || chip_.family >= Family::Ampere) return FifoStatus::NeedsGsp;
-  if (chip_.family < Family::Kepler || chip_.family > Family::Turing) return FifoStatus::Unsupported;
+  if (chip_.family < Family::Kepler || chip_.family > Family::Turing) [[unlikely]] return FifoStatus::Unsupported;
   NvLockGuard guard(lock_);
   if (ready_) return FifoStatus::Ok;
   if (!read_topology(regs_, &topology_) || !find_copy_engine(topology_, 0)) return FifoStatus::NoEngine;
@@ -176,11 +176,11 @@ FifoStatus NvFifo::init() {
   regs_.write32(kFifoIntrEn, 0);
 
   userd_ = memory_.allocate(MemoryTarget::Vram, kMaxChannels * kUserdStride, 0x1000);
-  if (!userd_.valid()) return FifoStatus::NoMemory;
+  if (!userd_.valid()) [[unlikely]] return FifoStatus::NoMemory;
   if (!uses_doorbell()) {
     if (!bar_ || !bar1_ || !bar_->ready()) return FifoStatus::NotReady;
     const Optional<uint64_t> va = bar_->bar1().allocate_va(userd_.bytes, 0x1000);
-    if (!va) return FifoStatus::NoMemory;
+    if (!va) [[unlikely]] return FifoStatus::NoMemory;
     userd_bar1_va_ = *va;
     if (!bar_->bar1().map(*va, userd_, 0, userd_.bytes) || !bar_->bar1().flush()) return FifoStatus::Timeout;
     regs_.write32(kUserdBar, 0x10000000u | static_cast<uint32_t>(*va >> 12));
@@ -206,7 +206,7 @@ FifoStatus NvFifo::write_ramfc(NvChannel& ch) {
   };
   const ArrayView<const Word> words = uses_doorbell() ? ArrayView<const Word>(volta) : ArrayView<const Word>(kepler);
   for (const Word& w : words)
-    if (!memory_.write32(ch.inst_, w.offset, w.value)) return FifoStatus::NoMemory;
+    if (!memory_.write32(ch.inst_, w.offset, w.value)) [[unlikely]] return FifoStatus::NoMemory;
   return FifoStatus::Ok;
 }
 
@@ -214,7 +214,7 @@ FifoStatus NvFifo::update_runlist(uint32_t runlist) {
   RunlistState& state = ArrayView<RunlistState>(runlists_)[runlist];
   for (GpuMemory& m : state.buffer) {
     if (!m.valid()) m = memory_.allocate(MemoryTarget::Vram, 0x1000, 0x1000);
-    if (!m.valid()) return FifoStatus::NoMemory;
+    if (!m.valid()) [[unlikely]] return FifoStatus::NoMemory;
   }
   const GpuMemory& buffer = ArrayView<GpuMemory>(state.buffer)[state.next];
   state.next ^= 1;
@@ -237,7 +237,7 @@ FifoStatus NvFifo::update_runlist(uint32_t runlist) {
       offset += 8;
       count += 1;
     }
-    if (!ok) return FifoStatus::NoMemory;
+    if (!ok) [[unlikely]] return FifoStatus::NoMemory;
   }
   memory_.flush(buffer);
   if (chip_.family == Family::Turing) {
@@ -258,7 +258,7 @@ FifoStatus NvFifo::preempt(NvChannel& ch) {
 
 FifoStatus NvFifo::create_channel(NvVmm& vmm, uint32_t runlist, NvChannel** out) {
   *out = nullptr;
-  if (runlist >= kMaxRunlists || !vmm.ready()) return FifoStatus::BadArgument;
+  if (runlist >= kMaxRunlists || !vmm.ready()) [[unlikely]] return FifoStatus::BadArgument;
   NvLockGuard guard(lock_);
   if (!ready_) return FifoStatus::NotReady;
   NvChannel* slot = nullptr;
@@ -286,25 +286,25 @@ FifoStatus NvFifo::create_channel(NvVmm& vmm, uint32_t runlist, NvChannel** out)
   ch.inst_ = memory_.allocate(MemoryTarget::Vram, 0x1000, 0x1000);
   ch.gpfifo_ = memory_.allocate(MemoryTarget::Vram, kGpfifoEntries * 8, 0x1000);
   ch.push_ = memory_.allocate(MemoryTarget::Vram, kPushBytes, 0x1000);
-  if (!ch.inst_.valid() || !ch.gpfifo_.valid() || !ch.push_.valid()) return fail(FifoStatus::NoMemory);
+  if (!ch.inst_.valid() || !ch.gpfifo_.valid() || !ch.push_.valid()) [[unlikely]] return fail(FifoStatus::NoMemory);
   const Optional<uint64_t> gva = vmm.allocate_va(ch.gpfifo_.bytes, 0x1000);
   if (gva) ch.gpfifo_va_ = *gva;
   const Optional<uint64_t> pva = vmm.allocate_va(ch.push_.bytes, 0x1000);
   if (pva) ch.push_va_ = *pva;
-  if (!gva || !pva) return fail(FifoStatus::NoMemory);
-  if (!vmm.map(ch.gpfifo_va_, ch.gpfifo_, 0, ch.gpfifo_.bytes) || !vmm.map(ch.push_va_, ch.push_, 0, ch.push_.bytes))
+  if (!gva || !pva) [[unlikely]] return fail(FifoStatus::NoMemory);
+  if (!vmm.map(ch.gpfifo_va_, ch.gpfifo_, 0, ch.gpfifo_.bytes) || !vmm.map(ch.push_va_, ch.push_, 0, ch.push_.bytes)) [[unlikely]]
     return fail(FifoStatus::NoMemory);
   if (!vmm.flush()) return fail(FifoStatus::Timeout);
   for (uint32_t off = 0; off < kUserdStride; off += 4)
-    if (!memory_.write32(userd_, ch.id_ * kUserdStride + off, 0)) return fail(FifoStatus::NoMemory);
-  if (!vmm.join(ch.inst_)) return fail(FifoStatus::NoMemory);
-  if (const FifoStatus s = write_ramfc(ch); s != FifoStatus::Ok) return fail(s);
+    if (!memory_.write32(userd_, ch.id_ * kUserdStride + off, 0)) [[unlikely]] return fail(FifoStatus::NoMemory);
+  if (!vmm.join(ch.inst_)) [[unlikely]] return fail(FifoStatus::NoMemory);
+  if (const FifoStatus s = write_ramfc(ch); s != FifoStatus::Ok) [[unlikely]] return fail(s);
   memory_.flush(ch.inst_);
   memory_.flush(userd_);
 
   regs_.write32(kChanInst + ch.id_ * 8, 0x80000000u | static_cast<uint32_t>(ch.inst_.gpu_address >> 12));
   ch.active_ = true;
-  if (const FifoStatus s = update_runlist(runlist); s != FifoStatus::Ok) {
+  if (const FifoStatus s = update_runlist(runlist); s != FifoStatus::Ok) [[unlikely]] {
     ch.active_ = false;
     regs_.write32(kChanInst + ch.id_ * 8, 0);
     return fail(s);
@@ -316,7 +316,7 @@ FifoStatus NvFifo::create_channel(NvVmm& vmm, uint32_t runlist, NvChannel** out)
 
 FifoStatus NvFifo::destroy_channel(NvChannel& ch) {
   NvLockGuard guard(lock_);
-  if (!ch.active_ || ch.fifo_ != this) return FifoStatus::BadArgument;
+  if (!ch.active_ || ch.fifo_ != this) [[unlikely]] return FifoStatus::BadArgument;
   // Claim the channel as a submitter would, so no submit can start while it is torn down.
   if (__atomic_exchange_n(&ch.busy_, true, __ATOMIC_ACQ_REL)) return FifoStatus::Busy;
   struct Release {
@@ -395,7 +395,7 @@ FifoStatus NvChannel::submit(ArrayView<const uint32_t> words) {
 FifoStatus NvChannel::submit_locked(ArrayView<const uint32_t> words) {
   if (!active_) return FifoStatus::NotReady;
   const uint64_t bytes = words.size() * 4;
-  if (bytes == 0 || bytes > NvFifo::kPushBytes || words.size() > 0x1FFFFF) return FifoStatus::BadArgument;
+  if (bytes == 0 || bytes > NvFifo::kPushBytes || words.size() > 0x1FFFFF) [[unlikely]] return FifoStatus::BadArgument;
   INvMemory& mem = fifo_->memory_;
   const uint32_t entries = NvFifo::kGpfifoEntries;
   // A free GPFIFO slot (one is always left empty so GP_PUT == GP_GET means idle) and room in the push buffer; the push buffer only
@@ -411,12 +411,12 @@ FifoStatus NvChannel::submit_locked(ArrayView<const uint32_t> words) {
     if (push_put_ + bytes > NvFifo::kPushBytes) push_put_ = 0;
   }
   for (uint64_t i = 0; i < words.size(); ++i)
-    if (!mem.write32(push_, push_put_ + i * 4, words[i])) return FifoStatus::NoMemory;
+    if (!mem.write32(push_, push_put_ + i * 4, words[i])) [[unlikely]] return FifoStatus::NoMemory;
   mem.flush(push_);
   const uint64_t va = push_va_ + push_put_;
   const uint32_t lo = static_cast<uint32_t>(va) & ~3u;
   const uint32_t hi = (static_cast<uint32_t>(va >> 32) & 0xFF) | static_cast<uint32_t>(words.size()) << 10;
-  if (!mem.write32(gpfifo_, gp_put_ * 8ull, lo) || !mem.write32(gpfifo_, gp_put_ * 8ull + 4, hi)) return FifoStatus::NoMemory;
+  if (!mem.write32(gpfifo_, gp_put_ * 8ull, lo) || !mem.write32(gpfifo_, gp_put_ * 8ull + 4, hi)) [[unlikely]] return FifoStatus::NoMemory;
   mem.flush(gpfifo_);
   push_put_ += static_cast<uint32_t>(bytes);
   gp_put_ = (gp_put_ + 1) % entries;

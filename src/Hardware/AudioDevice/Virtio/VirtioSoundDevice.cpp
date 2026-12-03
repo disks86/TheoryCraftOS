@@ -102,7 +102,7 @@ bool VirtioSoundDevice::choose_stream() {
 }
 
 bool VirtioSoundDevice::initialize() {
-  if (!transport_.initialize()) {
+  if (!transport_.initialize()) [[unlikely]] {
     transport_.shutdown();
     return false;
   }

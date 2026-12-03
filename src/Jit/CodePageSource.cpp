@@ -58,7 +58,7 @@ uint8_t* CodePool::allocate_pages(uint64_t pages) {
   }
   if (windows_used_ >= windows_.size()) return nullptr;
   auto* base = static_cast<uint8_t*>(allocator_.allocate_aligned(kWindowBytes, kWindowBytes));
-  if (!base) return nullptr;
+  if (!base) [[unlikely]] return nullptr;
   Window& w = windows_[windows_used_];
   w = Window();
   w.base = base;

@@ -37,9 +37,9 @@ bool UserPageTables::add_identity(const Identity& range) {
 
 uint64_t* UserPageTables::new_table(uint32_t into) {
   uint64_t* table = static_cast<uint64_t*>(allocator_.allocate_aligned(kPageSize, kPageSize));
-  if (!table) return nullptr;
+  if (!table) [[unlikely]] return nullptr;
   ArrayView<uint64_t>(table, kEntries).fill(0);
-  if (!sets_[into].push_back(table)) {
+  if (!sets_[into].push_back(table)) [[unlikely]] {
     allocator_.deallocate(table);
     return nullptr;
   }

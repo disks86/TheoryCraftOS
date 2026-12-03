@@ -87,7 +87,7 @@ bool same_operating_parameter_info(const SequenceHeader& a, const SequenceHeader
 // trailing_bits(): the one bit (and, strictly, only zero bits after it) closing an OBU.
 bool check_trailing_bits(BitReader& gb, bool strict) {
   const unsigned trailing_one_bit = gb.bit();
-  if (gb.error()) return false;
+  if (gb.error()) [[unlikely]] return false;
   if (!strict) return true;
   if (!trailing_one_bit || !gb.rest_of_byte_is_zero()) return false;
   const ConstByteView data = gb.data();
@@ -163,11 +163,11 @@ bool ObuParser::reserve_tiles(uint64_t count) {
 bool ObuParser::parse_seq_hdr(BitReader& gb, SequenceHeader& hdr) {
   hdr = SequenceHeader{};
   hdr.profile = static_cast<uint8_t>(gb.bits(3));
-  if (hdr.profile > 2) return fail(ObuError::Syntax);
+  if (hdr.profile > 2) [[unlikely]] return fail(ObuError::Syntax);
 
   hdr.still_picture = static_cast<uint8_t>(gb.bit());
   hdr.reduced_still_picture_header = static_cast<uint8_t>(gb.bit());
-  if (hdr.reduced_still_picture_header && !hdr.still_picture) return fail(ObuError::Syntax);
+  if (hdr.reduced_still_picture_header && !hdr.still_picture) [[unlikely]] return fail(ObuError::Syntax);
 
   if (hdr.reduced_still_picture_header) {
     hdr.num_operating_points = 1;
@@ -179,11 +179,11 @@ bool ObuParser::parse_seq_hdr(BitReader& gb, SequenceHeader& hdr) {
     if (hdr.timing_info_present) {
       hdr.num_units_in_tick = gb.bits(32);
       hdr.time_scale = gb.bits(32);
-      if (strict_ && (!hdr.num_units_in_tick || !hdr.time_scale)) return fail(ObuError::Syntax);
+      if (strict_ && (!hdr.num_units_in_tick || !hdr.time_scale)) [[unlikely]] return fail(ObuError::Syntax);
       hdr.equal_picture_interval = static_cast<uint8_t>(gb.bit());
       if (hdr.equal_picture_interval) {
         const unsigned num_ticks_per_picture = gb.vlc();
-        if (num_ticks_per_picture == 0xffffffffu) return fail(ObuError::Syntax);
+        if (num_ticks_per_picture == 0xffffffffu) [[unlikely]] return fail(ObuError::Syntax);
         hdr.num_ticks_per_picture = num_ticks_per_picture + 1;
       }
 
@@ -191,7 +191,7 @@ bool ObuParser::parse_seq_hdr(BitReader& gb, SequenceHeader& hdr) {
       if (hdr.decoder_model_info_present) {
         hdr.encoder_decoder_buffer_delay_length = static_cast<uint8_t>(gb.bits(5) + 1);
         hdr.num_units_in_decoding_tick = gb.bits(32);
-        if (strict_ && !hdr.num_units_in_decoding_tick) return fail(ObuError::Syntax);
+        if (strict_ && !hdr.num_units_in_decoding_tick) [[unlikely]] return fail(ObuError::Syntax);
         hdr.buffer_removal_delay_length = static_cast<uint8_t>(gb.bits(5) + 1);
         hdr.frame_presentation_delay_length = static_cast<uint8_t>(gb.bits(5) + 1);
       }
@@ -202,7 +202,7 @@ bool ObuParser::parse_seq_hdr(BitReader& gb, SequenceHeader& hdr) {
     for (int i = 0; i < hdr.num_operating_points; i++) {
       SequenceHeader::SequenceHeaderOperatingPoint& op = hdr.operating_points[i];
       op.idc = static_cast<uint16_t>(gb.bits(12));
-      if (op.idc && (!(op.idc & 0xff) || !(op.idc & 0xf00))) return fail(ObuError::Syntax);
+      if (op.idc && (!(op.idc & 0xff) || !(op.idc & 0xf00))) [[unlikely]] return fail(ObuError::Syntax);
       op.major_level = static_cast<uint8_t>(2 + gb.bits(3));
       op.minor_level = static_cast<uint8_t>(gb.bits(2));
       if (op.major_level > 3) op.tier = static_cast<uint8_t>(gb.bit());
@@ -277,7 +277,7 @@ bool ObuParser::parse_seq_hdr(BitReader& gb, SequenceHeader& hdr) {
   } else if (hdr.pri == COLOR_PRI_BT709 && hdr.trc == TRC_SRGB && hdr.mtrx == MC_IDENTITY) {
     hdr.layout = PIXEL_LAYOUT_I444;
     hdr.color_range = 1;
-    if (hdr.profile != 1 && !(hdr.profile == 2 && hdr.hbd == 2)) return fail(ObuError::Syntax);
+    if (hdr.profile != 1 && !(hdr.profile == 2 && hdr.hbd == 2)) [[unlikely]] return fail(ObuError::Syntax);
   } else {
     hdr.color_range = static_cast<uint8_t>(gb.bit());
     switch (hdr.profile) {
@@ -300,12 +300,12 @@ bool ObuParser::parse_seq_hdr(BitReader& gb, SequenceHeader& hdr) {
     }
     hdr.chr = (hdr.ss_hor & hdr.ss_ver) ? static_cast<ChromaSamplePosition>(gb.bits(2)) : CHR_UNKNOWN;
   }
-  if (strict_ && hdr.mtrx == MC_IDENTITY && hdr.layout != PIXEL_LAYOUT_I444) return fail(ObuError::Syntax);
+  if (strict_ && hdr.mtrx == MC_IDENTITY && hdr.layout != PIXEL_LAYOUT_I444) [[unlikely]] return fail(ObuError::Syntax);
   if (!hdr.monochrome) hdr.separate_uv_delta_q = static_cast<uint8_t>(gb.bit());
 
   hdr.film_grain_present = static_cast<uint8_t>(gb.bit());
 
-  if (!check_trailing_bits(gb, strict_)) return fail(gb.error() ? ObuError::Truncated : ObuError::Syntax);
+  if (!check_trailing_bits(gb, strict_)) [[unlikely]] return fail(gb.error() ? ObuError::Truncated : ObuError::Syntax);
   return true;
 }
 
@@ -318,7 +318,7 @@ bool ObuParser::read_frame_size(BitReader& gb, bool use_ref) {
     for (int i = 0; i < 7; i++) {
       if (gb.bit()) {
         const int idx = hdr.refidx[i];
-        if (idx < 0 || idx >= NUM_REF_FRAMES || !refs_[idx].valid) return fail(ObuError::BadReference);
+        if (idx < 0 || idx >= NUM_REF_FRAMES || !refs_[idx].valid) [[unlikely]] return fail(ObuError::BadReference);
         const FrameHeader& ref = refs_[idx].hdr;
         hdr.width[1] = ref.width[1];
         hdr.height = ref.height;
@@ -375,7 +375,7 @@ bool ObuParser::parse_frame_hdr(BitReader& gb) {
     if (seqhdr.frame_id_numbers_present) {
       hdr.frame_id = gb.bits(seqhdr.frame_id_n_bits);
       const RefSlot& ref = refs_[hdr.existing_frame_idx];
-      if (!ref.valid || ref.hdr.frame_id != hdr.frame_id) return fail(ObuError::BadReference);
+      if (!ref.valid || ref.hdr.frame_id != hdr.frame_id) [[unlikely]] return fail(ObuError::BadReference);
     }
     return !gb.error() || fail(ObuError::Truncated);
   }
@@ -429,8 +429,8 @@ bool ObuParser::parse_frame_hdr(BitReader& gb) {
     hdr.refresh_frame_flags = (hdr.frame_type == FRAME_TYPE_KEY && hdr.show_frame) ? 0xff : static_cast<uint8_t>(gb.bits(8));
     if (hdr.refresh_frame_flags != 0xff && hdr.error_resilient_mode && seqhdr.order_hint)
       for (int i = 0; i < 8; i++) gb.bits(seqhdr.order_hint_n_bits);
-    if (strict_ && hdr.frame_type == FRAME_TYPE_INTRA && hdr.refresh_frame_flags == 0xff) return fail(ObuError::Syntax);
-    if (!read_frame_size(gb, false)) return false;
+    if (strict_ && hdr.frame_type == FRAME_TYPE_INTRA && hdr.refresh_frame_flags == 0xff) [[unlikely]] return fail(ObuError::Syntax);
+    if (!read_frame_size(gb, false)) [[unlikely]] return false;
     if (hdr.allow_screen_content_tools && !hdr.super_res.enabled) hdr.allow_intrabc = static_cast<uint8_t>(gb.bit());
   } else {
     hdr.refresh_frame_flags = hdr.frame_type == FRAME_TYPE_SWITCH ? 0xff : static_cast<uint8_t>(gb.bits(8));
@@ -450,7 +450,7 @@ bool ObuParser::parse_frame_hdr(BitReader& gb) {
         {
           int earliest_offset = 2147483647;
           for (int i = 0; i < 8; i++) {
-            if (!refs_[i].valid) return fail(ObuError::BadReference);
+            if (!refs_[i].valid) [[unlikely]] return fail(ObuError::BadReference);
             const int diff = get_poc_diff(seqhdr.order_hint_n_bits, refs_[i].hdr.frame_offset, hdr.frame_offset);
             fo(i) = diff;
             if (diff < earliest_offset) {
@@ -514,11 +514,11 @@ bool ObuParser::parse_frame_hdr(BitReader& gb) {
         const unsigned delta_ref_frame_id = gb.bits(seqhdr.delta_frame_id_n_bits) + 1;
         const unsigned ref_frame_id = (hdr.frame_id + (1u << seqhdr.frame_id_n_bits) - delta_ref_frame_id) & ((1u << seqhdr.frame_id_n_bits) - 1);
         const RefSlot& ref = refs_[hdr.refidx[i]];
-        if (!ref.valid || ref.hdr.frame_id != ref_frame_id) return fail(ObuError::BadReference);
+        if (!ref.valid || ref.hdr.frame_id != ref_frame_id) [[unlikely]] return fail(ObuError::BadReference);
       }
     }
     const bool use_ref = !hdr.error_resilient_mode && hdr.frame_size_override;
-    if (!read_frame_size(gb, use_ref)) return false;
+    if (!read_frame_size(gb, use_ref)) [[unlikely]] return false;
     if (!hdr.force_integer_mv) hdr.hp = static_cast<uint8_t>(gb.bit());
     hdr.subpel_filter_mode = gb.bit() ? FILTER_SWITCHABLE : static_cast<FilterMode>(gb.bits(2));
     hdr.switchable_motion_mode = static_cast<uint8_t>(gb.bit());
@@ -546,7 +546,7 @@ bool ObuParser::parse_frame_hdr(BitReader& gb) {
     const int tile_w = 1 + ((sbw - 1) >> hdr.tiling.log2_cols);
     hdr.tiling.cols = 0;
     for (int sbx = 0; sbx < sbw; sbx += tile_w, hdr.tiling.cols++) {
-      if (hdr.tiling.cols >= MAX_TILE_COLS) return fail(ObuError::Syntax);
+      if (hdr.tiling.cols >= MAX_TILE_COLS) [[unlikely]] return fail(ObuError::Syntax);
       hdr.tiling.col_start_sb[hdr.tiling.cols] = static_cast<uint16_t>(sbx);
     }
     hdr.tiling.min_log2_rows = static_cast<uint8_t>(imax(min_log2_tiles - hdr.tiling.log2_cols, 0));
@@ -556,7 +556,7 @@ bool ObuParser::parse_frame_hdr(BitReader& gb) {
     const int tile_h = 1 + ((sbh - 1) >> hdr.tiling.log2_rows);
     hdr.tiling.rows = 0;
     for (int sby = 0; sby < sbh; sby += tile_h, hdr.tiling.rows++) {
-      if (hdr.tiling.rows >= MAX_TILE_ROWS) return fail(ObuError::Syntax);
+      if (hdr.tiling.rows >= MAX_TILE_ROWS) [[unlikely]] return fail(ObuError::Syntax);
       hdr.tiling.row_start_sb[hdr.tiling.rows] = static_cast<uint16_t>(sby);
     }
   } else {
@@ -586,7 +586,7 @@ bool ObuParser::parse_frame_hdr(BitReader& gb) {
   hdr.tiling.row_start_sb[hdr.tiling.rows] = static_cast<uint16_t>(sbh);
   if (hdr.tiling.log2_cols || hdr.tiling.log2_rows) {
     hdr.tiling.update = static_cast<uint16_t>(gb.bits(hdr.tiling.log2_cols + hdr.tiling.log2_rows));
-    if (hdr.tiling.update >= hdr.tiling.cols * hdr.tiling.rows) return fail(ObuError::Syntax);
+    if (hdr.tiling.update >= hdr.tiling.cols * hdr.tiling.rows) [[unlikely]] return fail(ObuError::Syntax);
     hdr.tiling.n_bytes = static_cast<uint8_t>(gb.bits(2) + 1);
   }
 
@@ -677,7 +677,7 @@ bool ObuParser::parse_frame_hdr(BitReader& gb) {
     } else {
       // segmentation.update_data was false so we should copy segmentation data from the reference frame.
       const int pri_ref = hdr.refidx[hdr.primary_ref_frame];
-      if (!refs_[pri_ref].valid) return fail(ObuError::BadReference);
+      if (!refs_[pri_ref].valid) [[unlikely]] return fail(ObuError::BadReference);
       hdr.segmentation.seg_data = refs_[pri_ref].hdr.segmentation.seg_data;
     }
   } else {
@@ -727,7 +727,7 @@ bool ObuParser::parse_frame_hdr(BitReader& gb) {
       hdr.loopfilter.mode_ref_deltas = k_default_mode_ref_deltas;
     } else {
       const int ref = hdr.refidx[hdr.primary_ref_frame];
-      if (!refs_[ref].valid) return fail(ObuError::BadReference);
+      if (!refs_[ref].valid) [[unlikely]] return fail(ObuError::BadReference);
       hdr.loopfilter.mode_ref_deltas = refs_[ref].hdr.loopfilter.mode_ref_deltas;
     }
     hdr.loopfilter.mode_ref_delta_enabled = static_cast<uint8_t>(gb.bit());
@@ -782,7 +782,7 @@ bool ObuParser::parse_frame_hdr(BitReader& gb) {
     int off_before = -1, off_after = -1;
     int off_before_idx = 0, off_after_idx = 0;
     for (int i = 0; i < 7; i++) {
-      if (!refs_[hdr.refidx[i]].valid) return fail(ObuError::BadReference);
+      if (!refs_[hdr.refidx[i]].valid) [[unlikely]] return fail(ObuError::BadReference);
       const int refpoc = refs_[hdr.refidx[i]].hdr.frame_offset;
 
       const int diff = get_poc_diff(seqhdr.order_hint_n_bits, refpoc, poc);
@@ -805,7 +805,7 @@ bool ObuParser::parse_frame_hdr(BitReader& gb) {
       int off_before2 = -1;
       int off_before2_idx = 0;
       for (int i = 0; i < 7; i++) {
-        if (!refs_[hdr.refidx[i]].valid) return fail(ObuError::BadReference);
+        if (!refs_[hdr.refidx[i]].valid) [[unlikely]] return fail(ObuError::BadReference);
         const int refpoc = refs_[hdr.refidx[i]].hdr.frame_offset;
         if (get_poc_diff(seqhdr.order_hint_n_bits, refpoc, off_before) < 0) {
           if (off_before2 < 0 || get_poc_diff(seqhdr.order_hint_n_bits, refpoc, off_before2) > 0) {
@@ -840,7 +840,7 @@ bool ObuParser::parse_frame_hdr(BitReader& gb) {
         ref_gmv = &default_gmv;
       } else {
         const int pri_ref = hdr.refidx[hdr.primary_ref_frame];
-        if (!refs_[pri_ref].valid) return fail(ObuError::BadReference);
+        if (!refs_[pri_ref].valid) [[unlikely]] return fail(ObuError::BadReference);
         ref_gmv = &refs_[pri_ref].hdr.gmv[i];
       }
       int32_t* const mat = hdr.gmv[i].matrix;
@@ -881,7 +881,7 @@ bool ObuParser::parse_frame_hdr(BitReader& gb) {
         int i;
         for (i = 0; i < 7; i++)
           if (hdr.refidx[i] == refidx) break;
-        if (i == 7 || !refs_[refidx].valid) return fail(ObuError::BadReference);
+        if (i == 7 || !refs_[refidx].valid) [[unlikely]] return fail(ObuError::BadReference);
         hdr.film_grain.data = refs_[refidx].hdr.film_grain.data;
         hdr.film_grain.data.seed = seed;
       } else {
@@ -889,10 +889,10 @@ bool ObuParser::parse_frame_hdr(BitReader& gb) {
         fgd.seed = seed;
 
         fgd.num_y_points = static_cast<int>(gb.bits(4));
-        if (fgd.num_y_points > 14) return fail(ObuError::Syntax);
+        if (fgd.num_y_points > 14) [[unlikely]] return fail(ObuError::Syntax);
         for (int i = 0; i < fgd.num_y_points; i++) {
           fgd.y_points[i][0] = static_cast<uint8_t>(gb.bits(8));
-          if (i && fgd.y_points[i - 1][0] >= fgd.y_points[i][0]) return fail(ObuError::Syntax);
+          if (i && fgd.y_points[i - 1][0] >= fgd.y_points[i][0]) [[unlikely]] return fail(ObuError::Syntax);
           fgd.y_points[i][1] = static_cast<uint8_t>(gb.bits(8));
         }
 
@@ -902,16 +902,16 @@ bool ObuParser::parse_frame_hdr(BitReader& gb) {
         } else {
           for (int pl = 0; pl < 2; pl++) {
             fgd.num_uv_points[pl] = static_cast<int>(gb.bits(4));
-            if (fgd.num_uv_points[pl] > 10) return fail(ObuError::Syntax);
+            if (fgd.num_uv_points[pl] > 10) [[unlikely]] return fail(ObuError::Syntax);
             for (int i = 0; i < fgd.num_uv_points[pl]; i++) {
               fgd.uv_points[pl][i][0] = static_cast<uint8_t>(gb.bits(8));
-              if (i && fgd.uv_points[pl][i - 1][0] >= fgd.uv_points[pl][i][0]) return fail(ObuError::Syntax);
+              if (i && fgd.uv_points[pl][i - 1][0] >= fgd.uv_points[pl][i][0]) [[unlikely]] return fail(ObuError::Syntax);
               fgd.uv_points[pl][i][1] = static_cast<uint8_t>(gb.bits(8));
             }
           }
         }
 
-        if (seqhdr.ss_hor == 1 && seqhdr.ss_ver == 1 && !!fgd.num_uv_points[0] != !!fgd.num_uv_points[1]) return fail(ObuError::Syntax);
+        if (seqhdr.ss_hor == 1 && seqhdr.ss_ver == 1 && !!fgd.num_uv_points[0] != !!fgd.num_uv_points[1]) [[unlikely]] return fail(ObuError::Syntax);
 
         fgd.scaling_shift = static_cast<int>(gb.bits(2)) + 8;
         fgd.ar_coeff_lag = static_cast<int>(gb.bits(2));
@@ -947,13 +947,13 @@ bool ObuParser::check_references() {
   if (!is_inter_or_switch(hdr)) return true;
   if (hdr.primary_ref_frame != PRIMARY_REF_NONE) {
     const int pri_ref = hdr.refidx[hdr.primary_ref_frame];
-    if (!refs_[pri_ref].valid) return fail(ObuError::BadReference);
+    if (!refs_[pri_ref].valid) [[unlikely]] return fail(ObuError::BadReference);
   }
   const int bpc = 8 + 2 * seq_.hbd;
   for (int i = 0; i < 7; i++) {
     const RefSlot& ref = refs_[hdr.refidx[i]];
     if (!ref.valid || hdr.width[0] * 2 < ref.hdr.width[1] || hdr.height * 2 < ref.hdr.height || hdr.width[0] > ref.hdr.width[1] * 16 ||
-        hdr.height > ref.hdr.height * 16 || seq_.layout != ref.layout || bpc != ref.bpc)
+        hdr.height > ref.hdr.height * 16 || seq_.layout != ref.layout || bpc != ref.bpc) [[unlikely]]
       return fail(ObuError::BadReference);
   }
   return true;
@@ -970,10 +970,10 @@ bool ObuParser::parse_tile_group(BitReader& gb, ConstByteView payload, ObuEvent&
     end = gb.bits(n_bits);
   }
   gb.byte_align();
-  if (gb.error()) return fail(ObuError::Truncated);
+  if (gb.error()) [[unlikely]] return fail(ObuError::Truncated);
 
   // ensure tile groups are in order and sane, see 6.10.1
-  if (start > end || start != n_tiles_ || end >= total) {
+  if (start > end || start != n_tiles_ || end >= total) [[unlikely]] {
     n_tiles_ = 0;
     return fail(ObuError::TileOrder);
   }
@@ -985,7 +985,7 @@ bool ObuParser::parse_tile_group(BitReader& gb, ConstByteView payload, ObuEvent&
     if (j == end) {
       tile_sz = data.size();
     } else {
-      if (n_bytes > data.size()) {
+      if (n_bytes > data.size()) [[unlikely]] {
         n_tiles_ = 0;
         return fail(ObuError::TileOrder);
       }
@@ -993,7 +993,7 @@ bool ObuParser::parse_tile_group(BitReader& gb, ConstByteView payload, ObuEvent&
       for (uint64_t k = 0; k < n_bytes; k++) tile_sz |= static_cast<uint64_t>(data[k]) << (k * 8);
       tile_sz++;
       data = data.subview(n_bytes);
-      if (tile_sz > data.size()) {
+      if (tile_sz > data.size()) [[unlikely]] {
         n_tiles_ = 0;
         return fail(ObuError::TileOrder);
       }
@@ -1011,13 +1011,13 @@ bool ObuParser::parse_tile_group(BitReader& gb, ConstByteView payload, ObuEvent&
 
 bool ObuParser::parse_metadata(BitReader& gb, ObuEvent& event) {
   const unsigned meta_type = gb.uleb128();
-  if (gb.error()) return fail(ObuError::Truncated);
+  if (gb.error()) [[unlikely]] return fail(ObuError::Truncated);
   switch (meta_type) {
     case OBU_META_HDR_CLL: {
       ContentLightLevel cll{};
       cll.max_content_light_level = static_cast<uint16_t>(gb.bits(16));
       cll.max_frame_average_light_level = static_cast<uint16_t>(gb.bits(16));
-      if (!check_trailing_bits(gb, strict_)) return fail(gb.error() ? ObuError::Truncated : ObuError::Syntax);
+      if (!check_trailing_bits(gb, strict_)) [[unlikely]] return fail(gb.error() ? ObuError::Truncated : ObuError::Syntax);
       cll_ = cll;
       have_cll_ = true;
       event.kind = ObuEventKind::ContentLightLevel;
@@ -1033,7 +1033,7 @@ bool ObuParser::parse_metadata(BitReader& gb, ObuEvent& event) {
       md.white_point[1] = static_cast<uint16_t>(gb.bits(16));
       md.max_luminance = gb.bits(32);
       md.min_luminance = gb.bits(32);
-      if (!check_trailing_bits(gb, strict_)) return fail(gb.error() ? ObuError::Truncated : ObuError::Syntax);
+      if (!check_trailing_bits(gb, strict_)) [[unlikely]] return fail(gb.error() ? ObuError::Truncated : ObuError::Syntax);
       mdcv_ = md;
       have_mdcv_ = true;
       event.kind = ObuEventKind::MasteringDisplay;
@@ -1054,7 +1054,7 @@ bool ObuParser::parse_metadata(BitReader& gb, ObuEvent& event) {
         country_code_extension_byte = static_cast<uint8_t>(gb.bits(8));
         payload_size--;
       }
-      if (gb.error()) return fail(ObuError::Truncated);
+      if (gb.error()) [[unlikely]] return fail(ObuError::Truncated);
       const int64_t base = static_cast<int64_t>(gb.byte_position());
       if (payload_size <= 0 || base + payload_size >= static_cast<int64_t>(all.size()) || all[static_cast<uint64_t>(base + payload_size)] != 0x80)
         break;  // malformed message: ignored
@@ -1076,8 +1076,8 @@ bool ObuParser::parse_tile_list(ConstByteView payload, ObuEvent& event) {
   ByteReader in(payload);
   const unsigned width = in.u8() + 1u, height = in.u8() + 1u;
   const unsigned count = in.be16() + 1u;
-  if (!in.ok()) return fail(ObuError::Truncated);
-  if (count > kMaxTileListEntries || count > width * height) return fail(ObuError::Syntax);
+  if (!in.ok()) [[unlikely]] return fail(ObuError::Truncated);
+  if (count > kMaxTileListEntries || count > width * height) [[unlikely]] return fail(ObuError::Syntax);
   for (unsigned i = 0; i < count; ++i) {
     TileListEntry& e = tile_list_[i];
     e.anchor_frame_idx = in.u8();
@@ -1085,8 +1085,8 @@ bool ObuParser::parse_tile_list(ConstByteView payload, ObuEvent& event) {
     e.tile_col = in.u8();
     const uint64_t size = uint64_t{in.be16()} + 1;
     e.data = in.take(size);
-    if (!in.ok()) return fail(ObuError::Truncated);
-    if (e.anchor_frame_idx >= kMaxAnchorFrames || e.tile_row >= frame_.tiling.rows || e.tile_col >= frame_.tiling.cols) return fail(ObuError::Syntax);
+    if (!in.ok()) [[unlikely]] return fail(ObuError::Truncated);
+    if (e.anchor_frame_idx >= kMaxAnchorFrames || e.tile_row >= frame_.tiling.rows || e.tile_col >= frame_.tiling.cols) [[unlikely]] return fail(ObuError::Syntax);
   }
   tile_list_width_ = width;
   tile_list_height_ = height;
@@ -1097,8 +1097,8 @@ bool ObuParser::parse_tile_list(ConstByteView payload, ObuEvent& event) {
 
 bool ObuParser::handle_show_existing(ObuEvent& event) {
   const unsigned idx = frame_.existing_frame_idx;
-  if (!refs_[idx].valid) return fail(ObuError::BadReference);
-  if (strict_ && !refs_[idx].showable) return fail(ObuError::BadReference);
+  if (!refs_[idx].valid) [[unlikely]] return fail(ObuError::BadReference);
+  if (strict_ && !refs_[idx].showable) [[unlikely]] return fail(ObuError::BadReference);
   event.kind = ObuEventKind::ShowExistingFrame;
   event.existing_frame_idx = static_cast<uint8_t>(idx);
   if (refs_[idx].hdr.frame_type == FRAME_TYPE_KEY) {
@@ -1114,12 +1114,12 @@ bool ObuParser::parse_obu(ConstByteView data, uint64_t& consumed, ObuEvent& even
   event = ObuEvent();
   consumed = 0;
   error_ = ObuError::None;
-  if (data.empty()) return fail(ObuError::Truncated);
+  if (data.empty()) [[unlikely]] return fail(ObuError::Truncated);
 
   // obu header
   BitReader hb(data);
   const unsigned obu_forbidden_bit = hb.bit();
-  if (strict_ && obu_forbidden_bit) return fail(ObuError::Syntax);
+  if (strict_ && obu_forbidden_bit) [[unlikely]] return fail(ObuError::Syntax);
   const unsigned type = hb.bits(4);
   const bool has_extension = hb.bit() != 0;
   const bool has_length_field = hb.bit() != 0;
@@ -1134,11 +1134,11 @@ bool ObuParser::parse_obu(ConstByteView data, uint64_t& consumed, ObuEvent& even
   uint64_t payload_size;
   if (has_length_field) {
     const uint64_t len = hb.uleb128();
-    if (hb.error()) return fail(ObuError::Truncated);
-    if (len > data.size() - hb.byte_position()) return fail(ObuError::Truncated);
+    if (hb.error()) [[unlikely]] return fail(ObuError::Truncated);
+    if (len > data.size() - hb.byte_position()) [[unlikely]] return fail(ObuError::Truncated);
     payload_size = len;
   } else {
-    if (hb.error()) return fail(ObuError::Truncated);
+    if (hb.error()) [[unlikely]] return fail(ObuError::Truncated);
     payload_size = data.size() - hb.byte_position();
   }
   const uint64_t payload_offset = hb.byte_position();
@@ -1158,7 +1158,7 @@ bool ObuParser::parse_obu(ConstByteView data, uint64_t& consumed, ObuEvent& even
   switch (type) {
     case OBU_SEQ_HDR: {
       SequenceHeader seq;
-      if (!parse_seq_hdr(gb, seq)) return false;
+      if (!parse_seq_hdr(gb, seq)) [[unlikely]] return false;
 
       const unsigned op_idx = operating_point_ < seq.num_operating_points ? operating_point_ : 0;
       const unsigned idc = seq.operating_points[op_idx].idc;
@@ -1191,26 +1191,26 @@ bool ObuParser::parse_obu(ConstByteView data, uint64_t& consumed, ObuEvent& even
       [[fallthrough]];
     case OBU_FRAME:
     case OBU_FRAME_HDR: {
-      if (!have_seq_) return fail(ObuError::NoSequence);
+      if (!have_seq_) [[unlikely]] return fail(ObuError::NoSequence);
       frame_ = FrameHeader{};
       have_frame_ = false;
       frame_open_ = false;
       have_camera_ = false;
       frame_.temporal_id = static_cast<uint8_t>(temporal_id);
       frame_.spatial_id = static_cast<uint8_t>(spatial_id);
-      if (!parse_frame_hdr(gb)) return false;
-      if (!frame_.show_existing_frame && gb.error()) return fail(ObuError::Truncated);
+      if (!parse_frame_hdr(gb)) [[unlikely]] return false;
+      if (!frame_.show_existing_frame && gb.error()) [[unlikely]] return fail(ObuError::Truncated);
       n_tiles_ = 0;
       if (type != OBU_FRAME) {
         // This is actually a frame header OBU so read the trailing bit and check for overrun.
-        if (!check_trailing_bits(gb, strict_)) return fail(gb.error() ? ObuError::Truncated : ObuError::Syntax);
+        if (!check_trailing_bits(gb, strict_)) [[unlikely]] return fail(gb.error() ? ObuError::Truncated : ObuError::Syntax);
       }
-      if (frame_size_limit_ && static_cast<int64_t>(frame_.width[1]) * frame_.height > static_cast<int64_t>(frame_size_limit_))
+      if (frame_size_limit_ && static_cast<int64_t>(frame_.width[1]) * frame_.height > static_cast<int64_t>(frame_size_limit_)) [[unlikely]]
         return fail(ObuError::FrameSize);
       have_frame_ = true;
       if (frame_.show_existing_frame) {
         // OBU_FRAMEs shouldn't be signaled with show_existing_frame (nor camera frame headers: 7.3.1)
-        if (type == OBU_FRAME || large_scale_tile_) return fail(ObuError::Syntax);
+        if (type == OBU_FRAME || large_scale_tile_) [[unlikely]] return fail(ObuError::Syntax);
         return handle_show_existing(event);
       }
       if (!check_references()) return false;
@@ -1221,7 +1221,7 @@ bool ObuParser::parse_obu(ConstByteView data, uint64_t& consumed, ObuEvent& even
         event.kind = ObuEventKind::CameraFrameHeader;
         return true;
       }
-      if (!reserve_tiles(static_cast<uint64_t>(frame_.tiling.cols) * frame_.tiling.rows)) return fail(ObuError::NoMemory);
+      if (!reserve_tiles(static_cast<uint64_t>(frame_.tiling.cols) * frame_.tiling.rows)) [[unlikely]] return fail(ObuError::NoMemory);
       frame_open_ = true;
       event.kind = ObuEventKind::FrameHeader;
       if (type != OBU_FRAME) return true;
@@ -1240,7 +1240,7 @@ bool ObuParser::parse_obu(ConstByteView data, uint64_t& consumed, ObuEvent& even
       return true;
     case OBU_TILE_LIST:
       if (!large_scale_tile_) return true;   // only large-scale tile decoding uses it
-      if (!have_camera_ || !have_frame_) return fail(ObuError::NoSequence);
+      if (!have_camera_ || !have_frame_) [[unlikely]] return fail(ObuError::NoSequence);
       return parse_tile_list(payload, event);
     case OBU_PADDING:
     default:
@@ -1248,8 +1248,8 @@ bool ObuParser::parse_obu(ConstByteView data, uint64_t& consumed, ObuEvent& even
   }
 
   // OBU_FRAME or OBU_TILE_GRP
-  if (!frame_open_) return fail(ObuError::NoSequence);
-  if (!parse_tile_group(gb, payload, event)) {
+  if (!frame_open_) [[unlikely]] return fail(ObuError::NoSequence);
+  if (!parse_tile_group(gb, payload, event)) [[unlikely]] {
     frame_open_ = false;
     return false;
   }

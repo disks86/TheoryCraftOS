@@ -42,14 +42,14 @@ bool rtp_parse(ConstByteView p, RtpHeader* out) {
   out->timestamp = load_be32(p, 4);
   out->ssrc = load_be32(p, 8);
   uint64_t at = kRtpHeader + uint64_t{out->csrc_count} * 4;
-  if (at > p.size()) return false;
+  if (at > p.size()) [[unlikely]] return false;
   out->extension_offset = out->extension_size = 0;
   out->extension_profile = 0;
   if (out->has_extension) {
-    if (p.size() - at < 4) return false;
+    if (p.size() - at < 4) [[unlikely]] return false;
     out->extension_profile = load_be16(p, at);
     const uint64_t words = load_be16(p, at + 2);
-    if (words * 4 > p.size() - at - 4) return false;
+    if (words * 4 > p.size() - at - 4) [[unlikely]] return false;
     out->extension_offset = at + 4;
     out->extension_size = words * 4;
     at += 4 + words * 4;
@@ -83,12 +83,12 @@ bool rtp_extension(ConstByteView p, const RtpHeader& h, uint8_t id, ConstByteVie
       if (eid == 15) return false;
       ++at;
     } else {
-      if (body.size() - at < 2) return false;
+      if (body.size() - at < 2) [[unlikely]] return false;
       eid = body[at];
       len = body[at + 1];
       at += 2;
     }
-    if (len > body.size() - at) return false;
+    if (len > body.size() - at) [[unlikely]] return false;
     if (eid == id) {
       *value = body.subview(at, len);
       return true;
@@ -165,7 +165,7 @@ bool rtcp_write_receiver_report(ByteBuffer* out, uint32_t ssrc, const RtcpReport
 }
 
 bool rtcp_write_sdes(ByteBuffer* out, uint32_t ssrc, StringView cname) {
-  if (cname.size() > 255) return false;
+  if (cname.size() > 255) [[unlikely]] return false;
   const uint64_t item = 2 + cname.size() + 1;   // CNAME item and the terminating zero
   const uint64_t chunk = (4 + item + 3) & ~uint64_t{3};
   if (!header(out, 1, kRtcpSdes, chunk / 4) || !put_be32(out, ssrc) || !out->put8(1) || !out->put8(static_cast<uint8_t>(cname.size())) ||
@@ -223,7 +223,7 @@ bool rtcp_write_remb(ByteBuffer* out, uint32_t sender, uint64_t bitrate, const u
       !out->put8(static_cast<uint8_t>(n)) || !out->put8(static_cast<uint8_t>(exp << 2 | (mantissa >> 16))) || !put_be16(out, static_cast<uint32_t>(mantissa)))
     return false;
   for (uint32_t i = 0; i < n; ++i)
-    if (!put_be32(out, ssrcs[i])) return false;
+    if (!put_be32(out, ssrcs[i])) [[unlikely]] return false;
   return true;
 }
 

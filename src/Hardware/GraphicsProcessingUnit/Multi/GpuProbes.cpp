@@ -56,7 +56,7 @@ class NvidiaGpuProbe final : public IGpuProbe {
     }
   }
   bool start() override {
-    if (!native_.start()) return false;
+    if (!native_.start()) [[unlikely]] return false;
     uint32_t n = 0;
     const ArrayView<char> out(name_);
     append(out, &n, "NVIDIA ");

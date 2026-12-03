@@ -87,16 +87,16 @@ NATIVE(image_data_constructor) {
     ArrayView<uint8_t> view;
     typed_array_bytes(args[0], &view);
     const uint64_t byte_count = view.size();
-    if (!(w >= 1) || byte_count % 4 != 0 || (byte_count / 4) % static_cast<uint32_t>(w) != 0)
+    if (!(w >= 1) || byte_count % 4 != 0 || (byte_count / 4) % static_cast<uint32_t>(w) != 0) [[unlikely]]
       return throw_dom(vm, "InvalidStateError", "The input data length is not a multiple of (4 * width).");
     h = static_cast<double>(byte_count / 4) / w;
     if (argc > 2 && !args[2].is_undefined() && !vm.to_number(args[2], &h)) return false;
     data = args[0].as_object();
   } else {
     if (!need_args(vm, argc, 2, "ImageData") || !arg_number(vm, args, argc, 0, &w) || !arg_number(vm, args, argc, 1, &h)) return false;
-    if (!(w >= 1) || !(h >= 1) || w * h > 16.0 * 1024 * 1024) return throw_dom(vm, "IndexSizeError", "The source width or height is zero or too large.");
+    if (!(w >= 1) || !(h >= 1) || w * h > 16.0 * 1024 * 1024) [[unlikely]] return throw_dom(vm, "IndexSizeError", "The source width or height is zero or too large.");
     data = make_zero_bytes(c, static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4, true);
-    if (!data) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+    if (!data) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
   }
   JsObject* o = vm.new_object(c.image_data_proto);
   vm.define_named(o, "width", num_value(w));
@@ -109,18 +109,18 @@ NATIVE(image_data_constructor) {
 
 // The pixels of an ImageData as 0xAARRGGBB; false (with an error thrown) if it is not one.
 bool read_image_data(Vm& vm, const Value& v, uint32_t* w, uint32_t* h, List<uint32_t>* pixels) {
-  if (!v.is_object()) return vm.throw_error(ErrorKind::TypeError, "parameter 1 is not of type 'ImageData'.");
+  if (!v.is_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "parameter 1 is not of type 'ImageData'.");
   Value wv, hv, dv;
   if (!vm.get_named(v, "width", &wv) || !vm.get_named(v, "height", &hv) || !vm.get_named(v, "data", &dv)) return false;
   double dw, dh;
   if (!vm.to_number(wv, &dw) || !vm.to_number(hv, &dh)) return false;
-  if (!(dw >= 1) || !(dh >= 1) || !is_bytes(dv) || dw * dh > 16.0 * 1024 * 1024) return vm.throw_error(ErrorKind::TypeError, "parameter 1 is not of type 'ImageData'.");
+  if (!(dw >= 1) || !(dh >= 1) || !is_bytes(dv) || dw * dh > 16.0 * 1024 * 1024) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "parameter 1 is not of type 'ImageData'.");
   *w = static_cast<uint32_t>(dw);
   *h = static_cast<uint32_t>(dh);
   ArrayView<uint8_t> d;
   typed_array_bytes(dv, &d);
-  if (d.size() < uint64_t{*w} * *h * 4) return vm.throw_error(ErrorKind::TypeError, "parameter 1 is not of type 'ImageData'.");
-  if (!pixels->reserve(uint64_t{*w} * *h)) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+  if (d.size() < uint64_t{*w} * *h * 4) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "parameter 1 is not of type 'ImageData'.");
+  if (!pixels->reserve(uint64_t{*w} * *h)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
   for (uint64_t i = 0; i < uint64_t{*w} * *h; ++i)
     pixels->push_back((uint32_t{d[i * 4 + 3]} << 24) | (uint32_t{d[i * 4]} << 16) | (uint32_t{d[i * 4 + 1]} << 8) | d[i * 4 + 2]);
   return true;
@@ -178,7 +178,7 @@ bool range_index(Vm& vm, const Value& self, uint32_t* index_out, const Value* ar
   Value l;
   if (!arg_number(vm, args, argc, 0, &index) || !vm.get_named(self, "length", &l) || !vm.to_number(l, &length)) return false;
   if (index_out) *index_out = index >= 0 && index < 4294967295.0 ? static_cast<uint32_t>(index) : 0;
-  if (!(index >= 0 && index < length)) {
+  if (!(index >= 0 && index < length)) [[unlikely]] {
     String m(vm.allocator());
     m.append("Failed to execute '");
     m.append(function);
@@ -378,8 +378,8 @@ HostClass::Set media_set(DomBindings::Impl& c, dom::Node* n, StringView k, const
   if (n->is_tag("video") || n->is_tag("audio")) {
     if (IS("currentTime")) {
       double d;
-      if (!vm.to_number(value, &d)) return HostClass::Set::Threw;
-      if (!finite(d)) {
+      if (!vm.to_number(value, &d)) [[unlikely]] return HostClass::Set::Threw;
+      if (!finite(d)) [[unlikely]] {
         vm.throw_error(ErrorKind::TypeError, "Failed to set the 'currentTime' property on 'HTMLMediaElement': The provided double value is non-finite.");
         return HostClass::Set::Threw;
       }
@@ -388,12 +388,12 @@ HostClass::Set media_set(DomBindings::Impl& c, dom::Node* n, StringView k, const
     }
     if (IS("playbackRate") || IS("defaultPlaybackRate")) {
       double d;
-      if (!vm.to_number(value, &d)) return HostClass::Set::Threw;
-      if (!finite(d)) {
+      if (!vm.to_number(value, &d)) [[unlikely]] return HostClass::Set::Threw;
+      if (!finite(d)) [[unlikely]] {
         vm.throw_error(ErrorKind::TypeError, "The provided double value is non-finite.");
         return HostClass::Set::Threw;
       }
-      if (d < 0 || d > 16 || (d > 0 && d < 0.0625)) {   // (what the player can be made to do: 1/16 to 16 times the speed, or stopped)
+      if (d < 0 || d > 16 || (d > 0 && d < 0.0625)) [[unlikely]] {   // (what the player can be made to do: 1/16 to 16 times the speed, or stopped)
         throw_dom(vm, "NotSupportedError", "The provided playback rate is not in the supported playback range.");
         return HostClass::Set::Threw;
       }
@@ -403,14 +403,14 @@ HostClass::Set media_set(DomBindings::Impl& c, dom::Node* n, StringView k, const
     }
     if (IS("preload")) {
       String text(vm.allocator());
-      if (!arg_text(vm, value, &text)) return HostClass::Set::Threw;
+      if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
       dom::set_attribute(n, "preload", text.view());
       return HostClass::Set::Handled;
     }
     if (IS("volume")) {
       double d;
-      if (!vm.to_number(value, &d)) return HostClass::Set::Threw;
-      if (!(d >= 0 && d <= 1)) {
+      if (!vm.to_number(value, &d)) [[unlikely]] return HostClass::Set::Threw;
+      if (!(d >= 0 && d <= 1)) [[unlikely]] {
         throw_dom(vm, "IndexSizeError", "The volume provided is outside the range [0, 1].");
         return HostClass::Set::Threw;
       }
@@ -436,7 +436,7 @@ HostClass::Set media_set(DomBindings::Impl& c, dom::Node* n, StringView k, const
   }
   if (n->is_tag("canvas") && (IS("width") || IS("height"))) {
     double d;
-    if (!vm.to_number(value, &d)) return HostClass::Set::Threw;
+    if (!vm.to_number(value, &d)) [[unlikely]] return HostClass::Set::Threw;
     if (!(d >= 0) || d > CanvasBitmap::kMaxDimension) d = IS("width") ? 300 : 150;
     String text(vm.allocator());
     text.append_uint(static_cast<uint64_t>(d));
@@ -462,10 +462,10 @@ StringView attr_text(const dom::Node* n, const char* name) {
 NATIVE(el_play) {
   dom::Node* n = this_node(vm, self);
   if (!n) return false;
-  if (!n->is_tag("video") && !n->is_tag("audio")) return vm.throw_error(ErrorKind::TypeError, "play is not a function");
+  if (!n->is_tag("video") && !n->is_tag("audio")) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "play is not a function");
   // The promise is settled at once: fulfilled when the element can play (or will, when its file is there), rejected when it has nothing it could play.
   JsObject* promise = vm.new_promise();
-  if (!promise) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+  if (!promise) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
   bool has_source = !attr_text(n, "src").empty();
   for (const dom::Node* child = n->first_child; child && !has_source; child = child->next)
     if (child->is_tag("source") && !attr_text(child, "src").empty()) has_source = true;
@@ -486,7 +486,7 @@ NATIVE(el_fast_seek) {
   if (!n) return false;
   double d;
   if (!need_args(vm, argc, 1, "fastSeek") || !arg_number(vm, args, argc, 0, &d)) return false;
-  if (!finite(d)) return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'fastSeek' on 'HTMLMediaElement': The provided double value is non-finite.");
+  if (!finite(d)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'fastSeek' on 'HTMLMediaElement': The provided double value is non-finite.");
   if (n->is_tag("video") || n->is_tag("audio")) objs(vm).video_seek(n->serial, d);
   return true;
 }
@@ -786,7 +786,7 @@ HostClass::Set ctx_set(Vm& vm, JsObject* o, JsString* key, const Value& value) {
   double d = 0;
   String text(vm.allocator());
   auto number = [&](double* into, bool (*ok)(double)) {
-    if (!vm.to_number(value, &d)) return HostClass::Set::Threw;
+    if (!vm.to_number(value, &d)) [[unlikely]] return HostClass::Set::Threw;
     if (finite(d) && ok(d)) *into = d;
     return HostClass::Set::Handled;
   };
@@ -794,7 +794,7 @@ HostClass::Set ctx_set(Vm& vm, JsObject* o, JsString* key, const Value& value) {
     CanvasPaint p;
     bool valid;
     String normalized(vm.allocator());
-    if (!read_style(vm, bm, value, &p, &normalized, &valid)) return HostClass::Set::Threw;
+    if (!read_style(vm, bm, value, &p, &normalized, &valid)) [[unlikely]] return HostClass::Set::Threw;
     if (valid) {
       (IS("fillStyle") ? s.fill : s.stroke) = p;
       if (p.kind != CanvasPaint::Kind::Solid) vm.define(o, key_of(vm, IS("fillStyle") ? "__fs" : "__ss"), value, 0);
@@ -809,7 +809,7 @@ HostClass::Set ctx_set(Vm& vm, JsObject* o, JsString* key, const Value& value) {
   if (IS("shadowOffsetX")) return number(&s.shadow_x, [](double) { return true; });
   if (IS("shadowOffsetY")) return number(&s.shadow_y, [](double) { return true; });
   if (IS("lineCap") || IS("lineJoin") || IS("globalCompositeOperation") || IS("textAlign") || IS("textBaseline") || IS("shadowColor") || IS("font")) {
-    if (!arg_text(vm, value, &text)) return HostClass::Set::Threw;
+    if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
     const StringView t = text.view();
     if (IS("lineCap")) {
       if (t.equals("butt")) s.line_cap = 0;
@@ -990,7 +990,7 @@ NATIVE(ctx_create_linear_gradient) {
   double v[4];
   for (int i = 0; i < 4; ++i) {
     if (!arg_number(vm, args, argc, static_cast<uint32_t>(i), &v[i])) return false;
-    if (!finite(v[i])) return vm.throw_error(ErrorKind::TypeError, "The provided double value is non-finite.");
+    if (!finite(v[i])) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "The provided double value is non-finite.");
   }
   return make_gradient(vm, 0, {v[0], v[1], v[2], v[3]}, result);
 }
@@ -1001,9 +1001,9 @@ NATIVE(ctx_create_radial_gradient) {
   double v[6];
   for (int i = 0; i < 6; ++i) {
     if (!arg_number(vm, args, argc, static_cast<uint32_t>(i), &v[i])) return false;
-    if (!finite(v[i])) return vm.throw_error(ErrorKind::TypeError, "The provided double value is non-finite.");
+    if (!finite(v[i])) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "The provided double value is non-finite.");
   }
-  if (v[2] < 0 || v[5] < 0) return throw_dom(vm, "IndexSizeError", "The radius provided is negative.");
+  if (v[2] < 0 || v[5] < 0) [[unlikely]] return throw_dom(vm, "IndexSizeError", "The radius provided is negative.");
   return make_gradient(vm, 1, {v[0], v[1], v[2], v[3], v[4], v[5]}, result);
 }
 
@@ -1013,7 +1013,7 @@ NATIVE(ctx_create_conic_gradient) {
   double v[3];
   for (int i = 0; i < 3; ++i) {
     if (!arg_number(vm, args, argc, static_cast<uint32_t>(i), &v[i])) return false;
-    if (!finite(v[i])) return vm.throw_error(ErrorKind::TypeError, "The provided double value is non-finite.");
+    if (!finite(v[i])) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "The provided double value is non-finite.");
   }
   return make_gradient(vm, 2, {v[0], v[1], v[2]}, result);
 }
@@ -1021,13 +1021,13 @@ NATIVE(ctx_create_conic_gradient) {
 NATIVE(gradient_add_color_stop) {
   if (!need_args(vm, argc, 2, "addColorStop")) return false;
   NUM(0, offset);
-  if (!(offset >= 0 && offset <= 1)) return throw_dom(vm, "IndexSizeError", "The provided value is outside the range (0.0, 1.0).");
+  if (!(offset >= 0 && offset <= 1)) [[unlikely]] return throw_dom(vm, "IndexSizeError", "The provided value is outside the range (0.0, 1.0).");
   String text(vm.allocator());
   if (!arg_text(vm, args[1], &text)) return false;
   uint32_t color;
-  if (!parse_color(text.view(), &color)) return throw_dom(vm, "SyntaxError", "The value provided could not be parsed as a color.");
+  if (!parse_color(text.view(), &color)) [[unlikely]] return throw_dom(vm, "SyntaxError", "The value provided could not be parsed as a color.");
   Value stops;
-  if (!self.is_object() || !vm.get_plain(self.as_object(), key_of(vm, "__gs"), &stops) || !stops.is_object()) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!self.is_object() || !vm.get_plain(self.as_object(), key_of(vm, "__gs"), &stops) || !stops.is_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   JsObject* pair = vm.new_array();
   vm.array_push(pair, num_value(offset));
   vm.array_push(pair, num_value(color));
@@ -1039,7 +1039,7 @@ NATIVE(ctx_create_pattern) {
   (void)self;
   DomBindings::Impl& c = impl(vm);
   if (!need_args(vm, argc, 1, "createPattern")) return false;
-  if (!is_source_element(args[0])) return vm.throw_error(ErrorKind::TypeError, "The provided value is not of type '(CSSImageValue or HTMLImageElement or HTMLVideoElement or HTMLCanvasElement or ImageBitmap)'");
+  if (!is_source_element(args[0])) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "The provided value is not of type '(CSSImageValue or HTMLImageElement or HTMLVideoElement or HTMLCanvasElement or ImageBitmap)'");
   String rep(vm.allocator());
   if (argc > 1 && !args[1].is_nullish() && !arg_text(vm, args[1], &rep)) return false;
   bool rx = true, ry = true;
@@ -1122,7 +1122,7 @@ bool build_path(Vm& vm, const Value& path2d, Path* path, uint32_t depth = 0) {
 bool path2d_add(Vm& vm, const Value& self, int code, uint32_t numbers, const Value* args, uint32_t argc, const char* name) {
   if (!need_args(vm, argc, numbers, name)) return false;
   Value ops;
-  if (!self.is_object() || !vm.get_plain(self.as_object(), key_of(vm, "__ops"), &ops) || !ops.is_object()) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!self.is_object() || !vm.get_plain(self.as_object(), key_of(vm, "__ops"), &ops) || !ops.is_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   JsObject* op = vm.new_array();
   vm.array_push(op, num_value(code));
   if (!op_numbers(vm, args, argc, numbers, op)) return false;
@@ -1151,7 +1151,7 @@ NATIVE(path_round_rect) {
   (void)result;
   if (!need_args(vm, argc, 4, "roundRect")) return false;
   Value ops;
-  if (!self.is_object() || !vm.get_plain(self.as_object(), key_of(vm, "__ops"), &ops)) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!self.is_object() || !vm.get_plain(self.as_object(), key_of(vm, "__ops"), &ops)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   JsObject* op = vm.new_array();
   vm.array_push(op, num_value(kOpRoundRect));
   if (!op_numbers(vm, args, argc, 4, op)) return false;
@@ -1167,12 +1167,12 @@ NATIVE(path_arc) {
   (void)result;
   if (!need_args(vm, argc, 5, "arc")) return false;
   Value ops;
-  if (!self.is_object() || !vm.get_plain(self.as_object(), key_of(vm, "__ops"), &ops)) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!self.is_object() || !vm.get_plain(self.as_object(), key_of(vm, "__ops"), &ops)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   JsObject* op = vm.new_array();
   vm.array_push(op, num_value(kOpArc));
   if (!op_numbers(vm, args, argc, 5, op)) return false;
   vm.array_push(op, num_value(argc > 5 && Vm::to_boolean(args[5]) ? 1 : 0));
-  if (args[2].is_number() && args[2].u.number < 0) return throw_dom(vm, "IndexSizeError", "The radius provided is negative.");
+  if (args[2].is_number() && args[2].u.number < 0) [[unlikely]] return throw_dom(vm, "IndexSizeError", "The radius provided is negative.");
   vm.array_push(ops.as_object(), Value::make_object(op));
   return true;
 }
@@ -1181,7 +1181,7 @@ NATIVE(path_ellipse) {
   (void)result;
   if (!need_args(vm, argc, 7, "ellipse")) return false;
   Value ops;
-  if (!self.is_object() || !vm.get_plain(self.as_object(), key_of(vm, "__ops"), &ops)) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!self.is_object() || !vm.get_plain(self.as_object(), key_of(vm, "__ops"), &ops)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   JsObject* op = vm.new_array();
   vm.array_push(op, num_value(kOpEllipse));
   if (!op_numbers(vm, args, argc, 7, op)) return false;
@@ -1192,9 +1192,9 @@ NATIVE(path_ellipse) {
 
 NATIVE(path_add_path) {
   (void)result;
-  if (!need_args(vm, argc, 1, "addPath") || !is_path2d(vm, args[0])) return vm.throw_error(ErrorKind::TypeError, "parameter 1 is not of type 'Path2D'.");
+  if (!need_args(vm, argc, 1, "addPath") || !is_path2d(vm, args[0])) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "parameter 1 is not of type 'Path2D'.");
   Value ops;
-  if (!self.is_object() || !vm.get_plain(self.as_object(), key_of(vm, "__ops"), &ops)) return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (!self.is_object() || !vm.get_plain(self.as_object(), key_of(vm, "__ops"), &ops)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   Transform m = Transform::Identity();
   if (argc > 1 && !read_matrix(vm, args + 1, argc - 1, &m)) return false;
   JsObject* op = vm.new_array();
@@ -1480,21 +1480,21 @@ NATIVE(ctx_arc) {
   CTX();
   if (!need_args(vm, argc, 5, "arc")) return false;
   NUM(0, x); NUM(1, y); NUM(2, r); NUM(3, a0); NUM(4, a1);
-  if (!bm->path().arc(x, y, r, a0, a1, argc > 5 && Vm::to_boolean(args[5]))) return throw_dom(vm, "IndexSizeError", "The radius provided is negative.");
+  if (!bm->path().arc(x, y, r, a0, a1, argc > 5 && Vm::to_boolean(args[5]))) [[unlikely]] return throw_dom(vm, "IndexSizeError", "The radius provided is negative.");
   return true;
 }
 NATIVE(ctx_arc_to) {
   CTX();
   if (!need_args(vm, argc, 5, "arcTo")) return false;
   NUM(0, x1); NUM(1, y1); NUM(2, x2); NUM(3, y2); NUM(4, r);
-  if (!bm->path().arc_to(x1, y1, x2, y2, r)) return throw_dom(vm, "IndexSizeError", "The radius provided is negative.");
+  if (!bm->path().arc_to(x1, y1, x2, y2, r)) [[unlikely]] return throw_dom(vm, "IndexSizeError", "The radius provided is negative.");
   return true;
 }
 NATIVE(ctx_ellipse) {
   CTX();
   if (!need_args(vm, argc, 7, "ellipse")) return false;
   NUM(0, x); NUM(1, y); NUM(2, rx); NUM(3, ry); NUM(4, rot); NUM(5, a0); NUM(6, a1);
-  if (!bm->path().ellipse(x, y, rx, ry, rot, a0, a1, argc > 7 && Vm::to_boolean(args[7]))) return throw_dom(vm, "IndexSizeError", "The radius provided is negative.");
+  if (!bm->path().ellipse(x, y, rx, ry, rot, a0, a1, argc > 7 && Vm::to_boolean(args[7]))) [[unlikely]] return throw_dom(vm, "IndexSizeError", "The radius provided is negative.");
   return true;
 }
 NATIVE(ctx_rect) {
@@ -1511,7 +1511,7 @@ NATIVE(ctx_round_rect) {
   bool ok = true;
   const double r = argc > 4 ? radius_of(vm, args[4], &ok) : 0;
   if (!ok) return false;
-  if (r < 0) return vm.throw_error(ErrorKind::RangeError, "Radius value must be non-negative.");
+  if (r < 0) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Radius value must be non-negative.");
   bm->path().round_rect(x, y, w, h, r);
   return true;
 }
@@ -1669,7 +1669,7 @@ NATIVE(ctx_set_line_dash) {
   CTX();
   if (!need_args(vm, argc, 1, "setLineDash")) return false;
   CanvasState& s = bm->state();
-  if (!args[0].is_object()) return vm.throw_error(ErrorKind::TypeError, "The provided value cannot be converted to a sequence.");
+  if (!args[0].is_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "The provided value cannot be converted to a sequence.");
   Value len;
   if (!vm.get(args[0], vm.length_name(), &len)) return false;
   double n;
@@ -1704,8 +1704,8 @@ NATIVE(ctx_draw_image) {
   CTX();
   if (!need_args(vm, argc, 3, "drawImage")) return false;
   const Value source = args[0];
-  if (!is_source_element(source)) return vm.throw_error(ErrorKind::TypeError, "The provided value is not of type '(CSSImageValue or HTMLImageElement or SVGImageElement or HTMLVideoElement or HTMLCanvasElement or ImageBitmap or OffscreenCanvas or VideoFrame)'");
-  if (argc != 3 && argc != 5 && argc != 9) return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'drawImage': Valid arities are: [3, 5, 9], but 4 arguments provided.");
+  if (!is_source_element(source)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "The provided value is not of type '(CSSImageValue or HTMLImageElement or SVGImageElement or HTMLVideoElement or HTMLCanvasElement or ImageBitmap or OffscreenCanvas or VideoFrame)'");
+  if (argc != 3 && argc != 5 && argc != 9) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'drawImage': Valid arities are: [3, 5, 9], but 4 arguments provided.");
   double v[8];
   for (uint32_t i = 1; i < argc; ++i) {
     if (!vm.to_number(args[i], &v[i - 1])) return false;
@@ -1717,7 +1717,7 @@ NATIVE(ctx_draw_image) {
     if (n && n->is_tag("img")) {
       PageObjects::ImageState st(vm.allocator());
       objects.image_state(n->serial, &st);
-      if (st.broken) return throw_dom(vm, "InvalidStateError", "The HTMLImageElement provided is in the 'broken' state.");
+      if (st.broken) [[unlikely]] return throw_dom(vm, "InvalidStateError", "The HTMLImageElement provided is in the 'broken' state.");
     }
     return true;   // (not there yet: nothing to draw)
   }
@@ -1761,8 +1761,8 @@ NATIVE(ctx_create_image_data) {
   }
   w = w < 0 ? -w : w;
   h = h < 0 ? -h : h;
-  if (!(w >= 1) || !(h >= 1)) return throw_dom(vm, "IndexSizeError", "The source width or height is zero.");
-  if (w * h > 8.0 * 1024 * 1024) return vm.throw_error(ErrorKind::RangeError, "The image data is too large.");
+  if (!(w >= 1) || !(h >= 1)) [[unlikely]] return throw_dom(vm, "IndexSizeError", "The source width or height is zero.");
+  if (w * h > 8.0 * 1024 * 1024) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "The image data is too large.");
   *result = Value::make_object(make_image_data(c, static_cast<uint32_t>(w), static_cast<uint32_t>(h), ArrayView<const uint32_t>()));
   return true;
 }
@@ -1771,14 +1771,14 @@ NATIVE(ctx_get_image_data) {
   CTX();
   if (!need_args(vm, argc, 4, "getImageData")) return false;
   NUM(0, x); NUM(1, y); NUM(2, w); NUM(3, h);
-  if (!finite(x) || !finite(y) || !finite(w) || !finite(h)) return vm.throw_error(ErrorKind::TypeError, "The provided double value is non-finite.");
+  if (!finite(x) || !finite(y) || !finite(w) || !finite(h)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "The provided double value is non-finite.");
   if (w < 0) { x += w; w = -w; }
   if (h < 0) { y += h; h = -h; }
-  if (w < 1 || h < 1) return throw_dom(vm, "IndexSizeError", "The source width or height is zero.");
-  if (w * h > 8.0 * 1024 * 1024) return vm.throw_error(ErrorKind::RangeError, "The image data is too large.");
+  if (w < 1 || h < 1) [[unlikely]] return throw_dom(vm, "IndexSizeError", "The source width or height is zero.");
+  if (w * h > 8.0 * 1024 * 1024) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "The image data is too large.");
   const uint32_t iw = static_cast<uint32_t>(w), ih = static_cast<uint32_t>(h);
   List<uint32_t> pixels(vm.allocator());
-  if (!pixels.reserve(uint64_t{iw} * ih)) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+  if (!pixels.reserve(uint64_t{iw} * ih)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
   for (uint64_t i = 0; i < uint64_t{iw} * ih; ++i) pixels.push_back(0);
   if (!bm->get_image_data(static_cast<int32_t>(x), static_cast<int32_t>(y), iw, ih, pixels.view())) return true;
   *result = Value::make_object(make_image_data(impl(vm), iw, ih, pixels.view()));
@@ -1815,7 +1815,7 @@ NATIVE(canvas_get_context) {
   dom::Node* n = this_node(vm, self);
   if (!n) return false;
   DomBindings::Impl& c = impl(vm);
-  if (!n->is_tag("canvas")) return vm.throw_error(ErrorKind::TypeError, "getContext is not a function");
+  if (!n->is_tag("canvas")) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "getContext is not a function");
   String kind(vm.allocator());
   if (!arg_text(vm, arg_at(args, argc, 0), &kind)) return false;
   const bool is_2d = kind.view().equals("2d");
@@ -1917,7 +1917,7 @@ bool canvas_data_url(Vm& vm, dom::Node* n, StringView type, double quality, Stri
 NATIVE(canvas_to_data_url) {
   dom::Node* n = this_node(vm, self);
   if (!n) return false;
-  if (!n->is_tag("canvas")) return vm.throw_error(ErrorKind::TypeError, "toDataURL is not a function");
+  if (!n->is_tag("canvas")) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "toDataURL is not a function");
   String type(vm.allocator());
   if (argc > 0 && !args[0].is_nullish() && !arg_text(vm, args[0], &type)) return false;
   double quality = -1;
@@ -1935,7 +1935,7 @@ NATIVE(canvas_to_blob) {   // there are no Blobs: the callback gets an object th
   dom::Node* n = this_node(vm, self);
   if (!n) return false;
   const Value callback = arg_at(args, argc, 0);
-  if (!Vm::is_callable(callback)) return vm.throw_error(ErrorKind::TypeError, "The callback provided as parameter 1 is not a function.");
+  if (!Vm::is_callable(callback)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "The callback provided as parameter 1 is not a function.");
   String type(vm.allocator());
   if (argc > 1 && !args[1].is_nullish() && !arg_text(vm, args[1], &type)) return false;
   String url(vm.allocator());
@@ -1959,7 +1959,7 @@ NATIVE(offscreen_canvas_constructor) {
   if (!need_args(vm, argc, 2, "OffscreenCanvas")) return false;
   NUM(0, w); NUM(1, h);
   dom::Node* canvas = c.doc.create_element("canvas");
-  if (!canvas) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!canvas) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   String text(vm.allocator());
   text.append_uint(static_cast<uint64_t>(w > 0 ? w : 0));
   dom::set_attribute(canvas, "width", text.view());

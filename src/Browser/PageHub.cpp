@@ -48,7 +48,7 @@ bool StorageArea::set(StringView key, StringView value) {
     return values_[static_cast<uint64_t>(at)].assign(value);
   }
   String k(allocator_), v(allocator_);
-  if (!k.assign(key) || !v.assign(value)) return false;
+  if (!k.assign(key) || !v.assign(value)) [[unlikely]] return false;
   ++version_;
   return keys_.push_back(util::move(k)) && values_.push_back(util::move(v));
 }

@@ -137,10 +137,10 @@ bool yuv_shm_layout(const YuvFormat& f, uint32_t width, uint32_t height, uint32_
 
 bool yuv_to_xrgb(const YuvFormat& f, uint32_t width, uint32_t height, ArrayView<const YuvPlane> planes, ArrayView<uint32_t> out) {
   if (f.planes == 0 || planes.size() < f.planes || width == 0 || height == 0) return false;
-  if (out.size() < uint64_t{width} * height) return false;
+  if (out.size() < uint64_t{width} * height) [[unlikely]] return false;
   for (uint32_t p = 0; p < f.planes; ++p) {
     if (planes[p].stride < f.row_bytes(p, width)) return false;
-    if (planes[p].bytes.size() < f.plane_bytes(p, width, height, planes[p].stride)) return false;
+    if (planes[p].bytes.size() < f.plane_bytes(p, width, height, planes[p].stride)) [[unlikely]] return false;
   }
   const uint32_t first = f.swapped ? 1 : 0;      // which of a chroma pair is U
   for (uint32_t y = 0; y < height; ++y) {

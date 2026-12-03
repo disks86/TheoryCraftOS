@@ -109,7 +109,7 @@ void Control::attach(Window* window) {
 bool Control::add(Control* child) {
   UiGuard lock(this);
   if (!child || child == this || child->parent_) return false;
-  if (!children_.push_back(child)) return false;
+  if (!children_.push_back(child)) [[unlikely]] return false;
   child->parent_ = this;
   child->attach(window());
   invalidate();

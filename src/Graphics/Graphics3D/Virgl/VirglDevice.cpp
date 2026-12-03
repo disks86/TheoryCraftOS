@@ -103,7 +103,7 @@ class Stream {
       overflow_ = true;
       return false;
     }
-    if (count_ + length + 1 > kCapacity) {
+    if (count_ + length + 1 > kCapacity) [[unlikely]] {
       overflow_ = true;
       return false;
     }
@@ -590,7 +590,7 @@ class VirglImage final : public IImage {
       return false;
     ByteWriter out{backing_};
     for (const Vec4& c : pixels) encode_wide_pixel(desc_.format, c, out);
-    if (!out.ok()) return false;
+    if (!out.ok()) [[unlikely]] return false;
     TransferHost3d transfer{header(kCmdTransferToHost3d), {0, 0, layer, width, height, 1}, 0, id_, level, width * bytes_per_pixel(desc_.format), 0};
     return device_.gpu().command(as_bytes(transfer), /*fence=*/false);
   }
@@ -639,17 +639,17 @@ class VirglImage final : public IImage {
     const uint32_t texel = desc_.stencil ? 8u : 4u;
     for (uint64_t i = 0; i < count; ++i) {
       ByteView at;
-      if (!backing_.try_subview(i * texel, texel, &at)) return false;
+      if (!backing_.try_subview(i * texel, texel, &at)) [[unlikely]] return false;
       if (!depth.empty()) {
         const float v = depth[i];
         ByteWriter out{at.subview(0, 4)};
         out.le32(__builtin_bit_cast(uint32_t, !(v == v) ? 0.0f : v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v));   // (a depth image keeps 0 .. 1)
-        if (!out.ok()) return false;
+        if (!out.ok()) [[unlikely]] return false;
       }
       if (!stencil.empty()) {
         ByteWriter out{at.subview(4, 4)};
         out.le32(stencil[i]);
-        if (!out.ok()) return false;
+        if (!out.ok()) [[unlikely]] return false;
       }
     }
     return depth_transfer(level, layer, true);
@@ -688,7 +688,7 @@ class VirglImage final : public IImage {
     const uint32_t width = mip_extent(desc_.extent.width, level), height = mip_extent(desc_.extent.height, level);
     if (blocks.size() != compressed_image_bytes(desc_.format, width, height) || !ensure_backing(uint64_t{desc_.extent.width} * desc_.extent.height)) return false;
     ByteView staged;
-    if (!backing_.try_subview(0, blocks.size(), &staged) || !staged.copy_from(blocks)) return false;
+    if (!backing_.try_subview(0, blocks.size(), &staged) || !staged.copy_from(blocks)) [[unlikely]] return false;
     TransferHost3d transfer{header(kCmdTransferToHost3d), {0, 0, layer, width, height, 1}, 0, id_, level, static_cast<uint32_t>(compressed_row_bytes(desc_.format, width)), 0};
     return device_.gpu().command(as_bytes(transfer), /*fence=*/false);
   }
@@ -706,7 +706,7 @@ class VirglImage final : public IImage {
     if (!is_wide_format(desc_.format) || desc_.kind == TextureKind::Texture2D || layer >= layer_count() || pixels.size() != count || !ensure_backing(count)) return false;
     ByteWriter out{backing_};
     for (const Vec4& c : pixels) encode_wide_pixel(desc_.format, c, out);
-    if (!out.ok()) return false;
+    if (!out.ok()) [[unlikely]] return false;
     TransferHost3d transfer{header(kCmdTransferToHost3d), {0, 0, layer, desc_.extent.width, desc_.extent.height, 1}, 0, id_, 0, desc_.extent.width * bytes_per_pixel(desc_.format), 0};
     return device_.gpu().command(as_bytes(transfer), /*fence=*/false);
   }
@@ -744,7 +744,7 @@ class VirglImage final : public IImage {
     const uint64_t count = uint64_t{desc_.extent.width} * desc_.extent.height;
     if (desc_.format == Format::D32Float || is_wide_format(desc_.format) || out.size() < count) return false;
     hardware::VirtioGpu& gpu = device_.gpu();
-    if (!ensure_backing(count)) return false;
+    if (!ensure_backing(count)) [[unlikely]] return false;
     TransferHost3d transfer{header(kCmdTransferFromHost3d),
                             {0, 0, 0, desc_.extent.width, desc_.extent.height, 1}, 0, id_, 0,
                             desc_.extent.width * staged_texel_bytes(), 0};
@@ -767,7 +767,7 @@ class VirglImage final : public IImage {
     if (!is_wide_format(desc_.format) || desc_.samples > 1 || pixels.size() != count || !ensure_backing(count)) return false;
     ByteWriter out{backing_};
     for (const Vec4& c : pixels) encode_wide_pixel(desc_.format, c, out);
-    if (!out.ok()) return false;
+    if (!out.ok()) [[unlikely]] return false;
     TransferHost3d transfer{header(kCmdTransferToHost3d), {0, 0, 0, desc_.extent.width, desc_.extent.height, 1}, 0, id_, 0, desc_.extent.width * bytes_per_pixel(desc_.format), 0};
     return device_.gpu().command(as_bytes(transfer), /*fence=*/false);
   }
@@ -777,7 +777,7 @@ class VirglImage final : public IImage {
   bool write_pixels(ArrayView<const uint32_t> pixels) override {
     const uint64_t count = uint64_t{desc_.extent.width} * desc_.extent.height;
     if (desc_.samples > 1 || desc_.format == Format::D32Float || is_wide_format(desc_.format) || pixels.size() != count) return false;
-    if (!ensure_backing(count)) return false;
+    if (!ensure_backing(count)) [[unlikely]] return false;
     const uint32_t texel = stage(pixels);
     if (!texel) return false;
     TransferHost3d transfer{header(kCmdTransferToHost3d), {0, 0, 0, desc_.extent.width, desc_.extent.height, 1}, 0, id_, 0, desc_.extent.width * texel, 0};
@@ -789,8 +789,8 @@ class VirglImage final : public IImage {
     const Extent2D e = desc_.extent;
     if (desc_.samples > 1 || desc_.format == Format::D32Float || is_wide_format(desc_.format) || is_packed32_format(desc_.format) || !area.width || !area.height || pitch < area.width) return false;
     if (area.x < 0 || area.y < 0 || uint64_t{static_cast<uint32_t>(area.x)} + area.width > e.width || uint64_t{static_cast<uint32_t>(area.y)} + area.height > e.height) return false;
-    if (pixels.size() < uint64_t{area.height - 1} * pitch + area.width) return false;
-    if (!ensure_backing(uint64_t{e.width} * e.height)) return false;
+    if (pixels.size() < uint64_t{area.height - 1} * pitch + area.width) [[unlikely]] return false;
+    if (!ensure_backing(uint64_t{e.width} * e.height)) [[unlikely]] return false;
     const ArrayView<uint32_t> staged = backing_.cast<uint32_t>();
     for (uint32_t j = 0; j < area.height; ++j)
       for (uint32_t i = 0; i < area.width; ++i) staged[uint64_t{static_cast<uint32_t>(area.y) + j} * e.width + static_cast<uint32_t>(area.x) + i] = swap_word(pixels[uint64_t{j} * pitch + i]);
@@ -1727,7 +1727,7 @@ bool VirglDevice::send_commands(const uint32_t* dwords, uint32_t count, bool fen
   // (a stream that needs no answer goes without waiting for one - the host takes it in order with what follows -, so that the guest goes on while the host decodes it)
   if (!fence && !answered && g.submit_virgl_unanswered(ConstByteView(reinterpret_cast<const uint8_t*>(dwords), bytes))) return true;
   uint8_t* request = static_cast<uint8_t*>(g.allocator().allocate(sizeof(CmdSubmit) + bytes));
-  if (!request) return false;
+  if (!request) [[unlikely]] return false;
   CmdSubmit submit{header(kCmdSubmit3d), static_cast<uint32_t>(bytes), 0};
   __builtin_memcpy(request, &submit, sizeof(submit));
   __builtin_memcpy(request + sizeof(submit), dwords, bytes);
@@ -1907,29 +1907,29 @@ IImage* VirglDevice::image_refused(const ImageDesc& desc, uint32_t line) {
 }
 
 IImage* VirglDevice::create_image(const ImageDesc& desc) {
-  if (desc.extent.width > max_image_dimension() || desc.extent.height > max_image_dimension()) return image_refused(desc, __LINE__);
+  if (desc.extent.width > max_image_dimension() || desc.extent.height > max_image_dimension()) [[unlikely]] return image_refused(desc, __LINE__);
   // (a format numbered from 64: what format_caps says of it)
   const bool extra = static_cast<uint32_t>(desc.format) >= static_cast<uint32_t>(Format::R8Unorm);
   if (extra) {
     const uint32_t caps = format_caps(desc.format);
     if (!(caps & kFormatSampled) || ((desc.usage & kImageColorAttachment) && !(caps & kFormatRenderTarget)) || ((desc.usage & kImageStorage) && !(caps & kFormatStorage)) ||
-        (desc.mip_levels > 1 && !(caps & kFormatMipmaps)) || desc.samples != 1)
+        (desc.mip_levels > 1 && !(caps & kFormatMipmaps)) || desc.samples != 1) [[unlikely]]
       return image_refused(desc, __LINE__);
   }
   // (mipmaps: a plain texture of 8-bit colour that is only sampled, as the kernel's own; with kFeature2MipmappedLayers any image of one sample - arrays, volumes, cubes, cube arrays,
   // targets, depth buffers, storage images, the wide formats -; its levels are written one by one)
-  if (desc.mip_levels == 0 || desc.mip_levels > mip_level_limit(desc.extent)) return image_refused(desc, __LINE__);
+  if (desc.mip_levels == 0 || desc.mip_levels > mip_level_limit(desc.extent)) [[unlikely]] return image_refused(desc, __LINE__);
   const bool all_levels = (info().features2 & kFeature2MipmappedLayers) != 0;
   const uint32_t layers = image_layer_count(desc.kind, desc.layers);
   const bool cube = desc.kind == TextureKind::TextureCube || desc.kind == TextureKind::TextureCubeArray;
-  if (desc.kind == TextureKind::Texture2DMS || (desc.kind == TextureKind::TextureCubeArray && (!all_levels || layers % 6 != 0))) return image_refused(desc, __LINE__);
+  if (desc.kind == TextureKind::Texture2DMS || (desc.kind == TextureKind::TextureCubeArray && (!all_levels || layers % 6 != 0))) [[unlikely]] return image_refused(desc, __LINE__);
   if (is_compressed_format(desc.format)) {
     // (block-compressed: sampled only, of any kind, plain textures with levels - and the others too with kFeature2MipmappedLayers; filled with write_compressed)
     if (desc.usage != kImageSampled || desc.samples != 1 || layers == 0 || layers > kMaxTextureLayers || (desc.kind != TextureKind::Texture2D && desc.mip_levels != 1 && !all_levels) ||
-        (desc.kind == TextureKind::Texture2D && desc.layers != 1) || (cube && desc.extent.width != desc.extent.height))
+        (desc.kind == TextureKind::Texture2D && desc.layers != 1) || (cube && desc.extent.width != desc.extent.height)) [[unlikely]]
       return image_refused(desc, __LINE__);
     VirglImage* image = make<VirglImage>(gpu_.allocator(), *this, desc);
-    if (image && !image->valid()) {
+    if (image && !image->valid()) [[unlikely]] {
       destroy(gpu_.allocator(), image);
       return image_refused(desc, __LINE__);
     }
@@ -1938,12 +1938,12 @@ IImage* VirglDevice::create_image(const ImageDesc& desc) {
   // (a storage image: sampled too, one sample, not a cube - but with kFeature2MipmappedLayers a cube too, kept as an array of its faces; the host's image units take it as it is kept,
   // row 0 first)
   if ((desc.usage & kImageStorage) && (!(desc.usage & kImageSampled) || desc.samples != 1 || (cube && !all_levels) || desc.format == Format::D32Float || is_srgb_format(desc.format) ||
-                                       !(info().features2 & kFeature2StorageImages)))
+                                       !(info().features2 & kFeature2StorageImages))) [[unlikely]]
     return image_refused(desc, __LINE__);
   if (desc.mip_levels != 1 && !all_levels && ((desc.usage & ~kImageStorage) != kImageSampled || desc.kind != TextureKind::Texture2D || desc.samples != 1 || desc.layers != 1 ||
-                                               (desc.format != Format::B8G8R8A8Unorm && desc.format != Format::B8G8R8A8Srgb && desc.format != Format::R8G8B8A8Unorm && desc.format != Format::R8G8B8A8Srgb && !is_packed32_format(desc.format))))
+                                               (desc.format != Format::B8G8R8A8Unorm && desc.format != Format::B8G8R8A8Srgb && desc.format != Format::R8G8B8A8Unorm && desc.format != Format::R8G8B8A8Srgb && !is_packed32_format(desc.format)))) [[unlikely]]
     return image_refused(desc, __LINE__);
-  if (desc.mip_levels != 1 && (desc.samples != 1 || (desc.usage & kImagePresent))) return image_refused(desc, __LINE__);
+  if (desc.mip_levels != 1 && (desc.samples != 1 || (desc.usage & kImagePresent))) [[unlikely]] return image_refused(desc, __LINE__);
   const bool multisampled = desc.samples != 1;
   if (multisampled) {
     // (a multisampled image is an 8-bit colour image or a depth attachment, which a shader may read with texel fetches (kFeature3MultisampleLoads / MultisampleDepthLoads), resolved; a
@@ -1952,7 +1952,7 @@ IImage* VirglDevice::create_image(const ImageDesc& desc) {
     if ((desc.samples != 2 && desc.samples != 4) || (desc.kind != TextureKind::Texture2D && desc.kind != TextureKind::Texture2DArray) ||
         (depth ? (desc.usage & ~kImageSampled) != kImageDepthAttachment : (desc.usage & ~kImageSampled) != kImageColorAttachment) || (!depth && desc.format != Format::B8G8R8A8Unorm && desc.format != Format::R8G8B8A8Unorm) ||
         desc.layers == 0 || desc.layers > kMaxTextureLayers || (desc.kind == TextureKind::Texture2D && desc.layers != 1) ||
-        (desc.kind == TextureKind::Texture2DArray && !(info().features3 & kFeature3MultisampleArrays)))
+        (desc.kind == TextureKind::Texture2DArray && !(info().features3 & kFeature3MultisampleArrays))) [[unlikely]]
       return image_refused(desc, __LINE__);
   }
   if (multisampled) {
@@ -1964,9 +1964,9 @@ IImage* VirglDevice::create_image(const ImageDesc& desc) {
     const bool colour = (desc.usage & kImageSampled) && !(desc.usage & ~(kImageSampled | kImageColorAttachment | kImageStorage)) &&
                         (desc.format == Format::B8G8R8A8Unorm || desc.format == Format::R8G8B8A8Unorm || desc.format == Format::B8G8R8A8Srgb || desc.format == Format::R8G8B8A8Srgb ||
                          is_wide_format(desc.format) || is_packed32_format(desc.format));
-    if ((!colour && !depth_layers) || layers == 0 || layers > kMaxTextureLayers || (desc.mip_levels != 1 && !all_levels) || (cube && desc.extent.width != desc.extent.height)) return image_refused(desc, __LINE__);
-    if ((depth_layers || (desc.usage & kImageColorAttachment)) && !(info().features2 & kFeature2LayeredTargets)) return image_refused(desc, __LINE__);
-  } else if (desc.layers != 1) {
+    if ((!colour && !depth_layers) || layers == 0 || layers > kMaxTextureLayers || (desc.mip_levels != 1 && !all_levels) || (cube && desc.extent.width != desc.extent.height)) [[unlikely]] return image_refused(desc, __LINE__);
+    if ((depth_layers || (desc.usage & kImageColorAttachment)) && !(info().features2 & kFeature2LayeredTargets)) [[unlikely]] return image_refused(desc, __LINE__);
+  } else if (desc.layers != 1) [[unlikely]] {
     return image_refused(desc, __LINE__);
   }
   // A texture is not shown: the two kinds of image are stored in opposite row order (see VirglImage). A depth buffer that is read as a texture is kept the way textures are, and
@@ -1975,7 +1975,7 @@ IImage* VirglDevice::create_image(const ImageDesc& desc) {
   // (shown and sampled: made as a texture - see VirglImage::scanout_copy -, an 8-bit 2D image of one level; present() shows its copy)
   if ((desc.usage & kImageSampled) && (desc.usage & kImagePresent)) {
     if (desc.kind != TextureKind::Texture2D || desc.samples > 1 || (desc.format != Format::B8G8R8A8Unorm && desc.format != Format::R8G8B8A8Unorm && desc.format != Format::B8G8R8A8Srgb &&
-                                                                  desc.format != Format::R8G8B8A8Srgb))
+                                                                  desc.format != Format::R8G8B8A8Srgb)) [[unlikely]]
       return image_refused(desc, __LINE__);
     ImageDesc sampled = desc;
     sampled.usage &= ~kImagePresent;
@@ -1984,13 +1984,13 @@ IImage* VirglDevice::create_image(const ImageDesc& desc) {
     return made;
   }
   if ((desc.usage & kImageSampled) && (desc.usage & kImageDepthAttachment) &&
-      (desc.format != Format::D32Float || (desc.mip_levels != 1 && !all_levels) || (desc.usage & ~(kImageSampled | kImageDepthAttachment))))
+      (desc.format != Format::D32Float || (desc.mip_levels != 1 && !all_levels) || (desc.usage & ~(kImageSampled | kImageDepthAttachment)))) [[unlikely]]
     return image_refused(desc, __LINE__);
-  if ((desc.usage & kImageSampled) && desc.format != Format::D32Float && desc.format != Format::B8G8R8A8Unorm && desc.format != Format::B8G8R8A8Srgb && desc.format != Format::R8G8B8A8Unorm && desc.format != Format::R8G8B8A8Srgb && !is_wide_format(desc.format) && !is_packed32_format(desc.format)) return image_refused(desc, __LINE__);
-  if (!desc.extent.width || !desc.extent.height || desc.format == Format::Undefined) return image_refused(desc, __LINE__);
-  if (desc.stencil && desc.format != Format::D32Float) return image_refused(desc, __LINE__);
+  if ((desc.usage & kImageSampled) && desc.format != Format::D32Float && desc.format != Format::B8G8R8A8Unorm && desc.format != Format::B8G8R8A8Srgb && desc.format != Format::R8G8B8A8Unorm && desc.format != Format::R8G8B8A8Srgb && !is_wide_format(desc.format) && !is_packed32_format(desc.format)) [[unlikely]] return image_refused(desc, __LINE__);
+  if (!desc.extent.width || !desc.extent.height || desc.format == Format::Undefined) [[unlikely]] return image_refused(desc, __LINE__);
+  if (desc.stencil && desc.format != Format::D32Float) [[unlikely]] return image_refused(desc, __LINE__);
   VirglImage* image = make<VirglImage>(gpu_.allocator(), *this, desc);
-  if (image && !image->valid()) {
+  if (image && !image->valid()) [[unlikely]] {
     destroy(gpu_.allocator(), image);
     return image_refused(desc, __LINE__);
   }
@@ -2192,7 +2192,7 @@ bool VirglDevice::SubmitQueries::finish() {
     // as its GPU has them - a fenced one is answered only at the host's next fence poll, milliseconds later, whatever the GPU did. Every 64th is fenced, in case a host
     // looks only then)
     ++polls;
-    if (!device.send_commands(&nop, 1, /*fence=*/polls % 64 == 0, /*answered=*/true)) return fail(__LINE__);
+    if (!device.send_commands(&nop, 1, /*fence=*/polls % 64 == 0, /*answered=*/true)) [[unlikely]] return fail(__LINE__);
   }
   if (disjoint_asked) device.clock_interrupted_ = false;
   auto host_value = [&](uint32_t index, uint64_t* value) {
@@ -2210,7 +2210,7 @@ bool VirglDevice::SubmitQueries::finish() {
     for (uint64_t k = u.first[target]; k < u.end[target] && k < segments.count(); ++k) {
       if (segments[k].target != target) continue;
       uint64_t v = 0;
-      if (!host_value(segments[k].host, &v)) return fail(__LINE__);
+      if (!host_value(segments[k].host, &v)) [[unlikely]] return fail(__LINE__);
       *sum += v;
     }
     return true;
@@ -2222,14 +2222,14 @@ bool VirglDevice::SubmitQueries::finish() {
     if (u.synthetic) {
       values[0] = u.synthetic_value;
     } else if (u.kind == QueryKind::Timestamp) {
-      if (!host_value(u.timestamp, &values[0])) return fail(__LINE__);
+      if (!host_value(u.timestamp, &values[0])) [[unlikely]] return fail(__LINE__);
     } else if (u.kind == QueryKind::PipelineStatistics) {
       for (uint32_t k = 0; k < kPipelineStatisticCount; ++k)
-        if (!target_sum(u, kTargetStatistic + k, &values[k])) return fail(__LINE__);
+        if (!target_sum(u, kTargetStatistic + k, &values[k])) [[unlikely]] return fail(__LINE__);
     } else {
       uint32_t target = 0;
       while (target < kQueryTargets && !(u.targets >> target & 1)) ++target;
-      if (target == kQueryTargets || !target_sum(u, target, &values[0])) return fail(__LINE__);
+      if (target == kQueryTargets || !target_sum(u, target, &values[0])) [[unlikely]] return fail(__LINE__);
       if (u.kind == QueryKind::OcclusionPredicate) values[0] = values[0] ? 1 : 0;
     }
     for (uint32_t k = 0; k < kMaxQueryValues; ++k) this->values[slot][k] = values[k];
@@ -2264,15 +2264,15 @@ void VirglDevice::destroy_command_buffer(ICommandBuffer* commands) {
 }
 
 bool VirglDevice::submit(ICommandBuffer* commands) {
-  if (!commands) return submit_failed(__LINE__);
+  if (!commands) [[unlikely]] return submit_failed(__LINE__);
   // One submit at a time: the host's context has one set of bound state (framebuffer, shaders, objects, sampler views, constants), and a submit is sent in parts when its
   // stream fills - another thread's commands between two parts would leave the rest of this one drawing with that thread's state. (A caller with interrupts masked does
   // not block - see VirtioGpu::lock_for_command -: it tries for a while and gives up.)
   SubmitLock submit_lock(submit_lock_);
-  if (!submit_lock.held) return submit_failed(__LINE__);
+  if (!submit_lock.held) [[unlikely]] return submit_failed(__LINE__);
   CommandRecorder& recorder = *static_cast<CommandRecorder*>(commands);
   Stream stream(gpu_.allocator());
-  if (!stream.valid()) return submit_failed(__LINE__);
+  if (!stream.valid()) [[unlikely]] return submit_failed(__LINE__);
 
   // Queries: the host's query objects, each with a buffer of its own for its result (16 bytes: state, size, the count) that the host fills in when asked for it after the commands
   // have run (the host takes no offset into a shared buffer: two queries on one buffer overwrite each other). Ours may be any number open at once, of one kind or several and nested,
@@ -2280,7 +2280,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
   // (and around a blit, which the host may draw), and each of ours adds up the segments of each of its targets between its begin and its end. The slots from kMaxOcclusionQueries on
   // are the device's own: the stream output primitives a transform feedback wrote, to know how far a buffer got.
   UniquePointer<SubmitQueries> owned_queries = UniquePointer<SubmitQueries>::make(gpu_.allocator(), *this);
-  if (!owned_queries) return submit_failed(__LINE__);
+  if (!owned_queries) [[unlikely]] return submit_failed(__LINE__);
   SubmitQueries& queries = *owned_queries;
   queries.outer_held = &submit_lock.held;
   using HostQuery = SubmitQueries::HostQuery;
@@ -2331,7 +2331,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
   auto begin_segment = [&](uint32_t target) {
     if (!target_runs(target)) return true;   // (counted from when it runs: while a transform feedback is alive)
     const int64_t h = host_query(host_query_type(target), false);
-    if (h < 0 || !queries.segments.push_back({target, static_cast<uint32_t>(h)})) return submit_failed(__LINE__);
+    if (h < 0 || !queries.segments.push_back({target, static_cast<uint32_t>(h)})) [[unlikely]] return submit_failed(__LINE__);
     queries.active[target] = static_cast<int64_t>(queries.segments.count() - 1);
     return true;
   };
@@ -2343,7 +2343,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
   };
   // Begins query `slot` of ours (false if it cannot be: a slot begun twice, no memory).
   auto begin_user = [&](uint32_t slot, QueryKind kind, uint32_t output_stream) {
-    if (slot >= kQuerySlots || queries.slot_user[slot] >= 0) return submit_failed(__LINE__);
+    if (slot >= kQuerySlots || queries.slot_user[slot] >= 0) [[unlikely]] return submit_failed(__LINE__);
     UserQuery u;
     u.open = true;
     u.kind = kind;
@@ -2358,31 +2358,31 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
     for (uint32_t t = 0; t < kQueryTargets; ++t) {
       if (!(u.targets >> t & 1)) continue;
       end_segment(t);   // (the others that need it go on in the next segment)
-      if (!begin_segment(t)) return submit_failed(__LINE__);
+      if (!begin_segment(t)) [[unlikely]] return submit_failed(__LINE__);
       u.first[t] = queries.active[t] >= 0 ? static_cast<uint64_t>(queries.active[t]) : queries.segments.count();
       ++queries.open_users[t];
     }
-    if (!queries.users.push_back(u)) return submit_failed(__LINE__);
+    if (!queries.users.push_back(u)) [[unlikely]] return submit_failed(__LINE__);
     queries.slot_user[slot] = static_cast<int32_t>(queries.users.count() - 1);
     ++queries.open_count;
     return true;
   };
   auto end_user = [&](uint32_t slot) {
-    if (slot >= kQuerySlots || queries.slot_user[slot] < 0) return submit_failed(__LINE__);
+    if (slot >= kQuerySlots || queries.slot_user[slot] < 0) [[unlikely]] return submit_failed(__LINE__);
     UserQuery& u = queries.users[static_cast<uint64_t>(queries.slot_user[slot])];
-    if (!u.open) return submit_failed(__LINE__);
+    if (!u.open) [[unlikely]] return submit_failed(__LINE__);
     u.open = false;
     --queries.open_count;
     if (u.kind == QueryKind::Timestamp) {
       const int64_t h = host_query(virgl::kQueryTimestamp, true);
-      if (h < 0) return submit_failed(__LINE__);
+      if (h < 0) [[unlikely]] return submit_failed(__LINE__);
       u.timestamp = static_cast<uint32_t>(h);
     }
     for (uint32_t t = 0; t < kQueryTargets; ++t) {
       if (!(u.targets >> t & 1)) continue;
       u.end[t] = queries.active[t] >= 0 ? static_cast<uint64_t>(queries.active[t]) + 1 : queries.segments.count();
       end_segment(t);
-      if (--queries.open_users[t] && !begin_segment(t)) return submit_failed(__LINE__);
+      if (--queries.open_users[t] && !begin_segment(t)) [[unlikely]] return submit_failed(__LINE__);
     }
     return true;
   };
@@ -2402,7 +2402,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
   };
   auto resume_queries = [&]() {
     for (uint32_t t = 0; t < kQueryTargets; ++t)
-      if (queries.open_users[t] && queries.active[t] < 0 && !begin_segment(t)) return submit_failed(__LINE__);
+      if (queries.open_users[t] && queries.active[t] < 0 && !begin_segment(t)) [[unlikely]] return submit_failed(__LINE__);
     return true;
   };
 
@@ -2555,7 +2555,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
   };
 
   auto flush = [&]() {
-    if (stream.count() && !send_commands(stream.data(), stream.count())) return submit_failed(__LINE__);
+    if (stream.count() && !send_commands(stream.data(), stream.count())) [[unlikely]] return submit_failed(__LINE__);
     if (stream.count()) {
       const uint64_t work = gpu_.work_sent();   // (this part's number, or a later one if another thread sent meanwhile: later is safe)
       for (uint32_t k = 0; k < used_count; ++k) used[k]->note_use(work);
@@ -2597,7 +2597,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
         key.texel_count[k] = t.view.elements;
       }
       const uint32_t shader = m->variant(*this, key);
-      if (!shader) return submit_failed(__LINE__);
+      if (!shader) [[unlikely]] return submit_failed(__LINE__);
       if (shader != bound_shader[stage]) {
         stream.command(virgl::kBindShader, 0, 2);
         stream.put(shader);
@@ -2647,7 +2647,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
         if (!t.host_view) {
           if (made_views.count == sizeof made_views.handles / sizeof made_views.handles[0]) {
             // (out of room: what was recorded goes out, the views go, and those still bound are made again as they are needed)
-            if (!flush()) return submit_failed(__LINE__);
+            if (!flush()) [[unlikely]] return submit_failed(__LINE__);
             made_views.destroy_all();
             for (TexelBinding& other : texels) other.host_view = 0;
           }
@@ -2655,14 +2655,14 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
           const uint32_t view = new_handle();
           const uint32_t create[] = {virgl::header(virgl::kCreateObject, virgl::kObjectSamplerView, 6), view, t.buffer->id(), texel_virgl_format(t.view.format) /* | PIPE_BUFFER << 24 */, 0, last,
                                      virgl::kSwizzleRgba};
-          if (!send_commands(create, 7)) return submit_failed(__LINE__);
+          if (!send_commands(create, 7)) [[unlikely]] return submit_failed(__LINE__);
           made_views.handles[made_views.count++] = view;
           t.host_view = view;
         }
         handles[k] = t.host_view;
       }
       const uint32_t state = sampler_state(SamplerDesc());
-      if (!state) return submit_failed(__LINE__);
+      if (!state) [[unlikely]] return submit_failed(__LINE__);
       stream.command(virgl::kSetSamplerViews, 0, 2 + b.texel_count);
       stream.put(stage);
       stream.put(kTgsiTexelViewBase);
@@ -2717,7 +2717,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
         uint64_t offset = so_slot[k].offset, room = limit > offset ? limit - offset : 0;
         if (room < 4) {
           const uint64_t record = uint64_t{pd.stream_output_stride[k]} * vertices;
-          if (record <= 4 || limit < 4) return submit_failed(__LINE__);
+          if (record <= 4 || limit < 4) [[unlikely]] return submit_failed(__LINE__);
           offset = limit - 4, room = 4;
         }
         so_handles[k] = new_handle();
@@ -2727,21 +2727,21 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
       // The primitives a stream wrote, for each stream the declaration takes buffers from.
       for (uint32_t b = 0; b < kMaxStreamOutputBuffers; ++b) {
         if (!so_slot[b].buffer || !(pipeline->stream_output_buffers() >> b & 1)) continue;
-        if (fill_count >= kFillQueries) return submit_failed(__LINE__);
+        if (fill_count >= kFillQueries) [[unlikely]] return submit_failed(__LINE__);
         Fill& fill = fills[fill_count++];
         fill = {so_slot[b].buffer, so_slot[b].offset, pd.stream_output_stride[b], vertices, 0};
         const uint32_t output_stream = pipeline->stream_of_buffer(b);
         if (!so_query_slot[output_stream]) {
-          if (internal_queries >= kFillQueries) return submit_failed(__LINE__);
+          if (internal_queries >= kFillQueries) [[unlikely]] return submit_failed(__LINE__);
           const uint32_t slot = kMaxOcclusionQueries + internal_queries++;
-          if (!begin_user(slot, QueryKind::SoPrimitivesWritten, output_stream)) return submit_failed(__LINE__);
+          if (!begin_user(slot, QueryKind::SoPrimitivesWritten, output_stream)) [[unlikely]] return submit_failed(__LINE__);
           so_query_slot[output_stream] = slot;
         }
         fill.query = so_query_slot[output_stream];
       }
       for (uint32_t k = 0; k < 5; ++k) so_program[k] = program[k];
       so_alive = true;
-      if (!resume_queries()) return submit_failed(__LINE__);   // (the stream output targets' segments of the queries open: they count from here)
+      if (!resume_queries()) [[unlikely]] return submit_failed(__LINE__);   // (the stream output targets' segments of the queries open: they count from here)
     }
     if (!so_set) {
       stream.command(virgl::kSetStreamoutTargets, 0, 5);
@@ -2790,34 +2790,34 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
     const RecordedCommand& cmd = recorder.commands()[i];
     switch (cmd.type) {
       case RecordedCommand::Type::BeginRenderPass: {
-        if (in_pass || !cmd.pass.color) return submit_failed(__LINE__);
+        if (in_pass || !cmd.pass.color) [[unlikely]] return submit_failed(__LINE__);
         color = static_cast<VirglImage*>(cmd.pass.color);
         depth = static_cast<VirglImage*>(cmd.pass.depth);
         if (color->samples() != pass_samples) sampler_constants_dirty = true;   // (the samples a text reads with the comparisons)
         pass_samples = color->samples();
-        if (!color->surface() || color->format() == Format::D32Float) return submit_failed(__LINE__);
-        if (depth && (depth->format() != Format::D32Float || !depth->surface())) return submit_failed(__LINE__);
+        if (!color->surface() || color->format() == Format::D32Float) [[unlikely]] return submit_failed(__LINE__);
+        if (depth && (depth->format() != Format::D32Float || !depth->surface())) [[unlikely]] return submit_failed(__LINE__);
         // (the pass is the size of the targets' levels: all of one size)
-        if (cmd.pass.level[0] >= color->mip_levels() || (depth && cmd.pass.level[kMaxColorTargets] >= depth->mip_levels())) return submit_failed(__LINE__);
+        if (cmd.pass.level[0] >= color->mip_levels() || (depth && cmd.pass.level[kMaxColorTargets] >= depth->mip_levels())) [[unlikely]] return submit_failed(__LINE__);
         const Extent2D e = {mip_extent(color->extent().width, cmd.pass.level[0]), mip_extent(color->extent().height, cmd.pass.level[0])};
         auto sized = [&](const VirglImage* image, uint32_t level) { return level < image->mip_levels() && mip_extent(image->extent().width, level) == e.width && mip_extent(image->extent().height, level) == e.height; };
         // (a depth target as large as the pass or larger - the framebuffer is the part all have, as OpenGL and Direct3D 9 have it - not a smaller one)
         auto covers = [&](const VirglImage* image, uint32_t level) { return level < image->mip_levels() && mip_extent(image->extent().width, level) >= e.width && mip_extent(image->extent().height, level) >= e.height; };
-        if (depth && !covers(depth, cmd.pass.level[kMaxColorTargets])) return submit_failed(__LINE__);
+        if (depth && !covers(depth, cmd.pass.level[kMaxColorTargets])) [[unlikely]] return submit_failed(__LINE__);
         target_count = 1;
         for (uint32_t n = 0; n + 1 < kMaxColorTargets; ++n) {
           extra_colors[n] = static_cast<VirglImage*>(cmd.pass.extra_colors[n]);
           if (!extra_colors[n]) {
             for (uint32_t k = n + 1; k + 1 < kMaxColorTargets; ++k)
-              if (cmd.pass.extra_colors[k]) return submit_failed(__LINE__);   // (a gap)
+              if (cmd.pass.extra_colors[k]) [[unlikely]] return submit_failed(__LINE__);   // (a gap)
             break;
           }
           VirglImage* extra = extra_colors[n];
           // (one set of window-space conventions for the whole framebuffer)
-          if (!extra->surface() || extra->format() == Format::D32Float || extra == color || extra == depth || extra->y0_top() != color->y0_top() || !sized(extra, cmd.pass.level[n + 1]))
+          if (!extra->surface() || extra->format() == Format::D32Float || extra == color || extra == depth || extra->y0_top() != color->y0_top() || !sized(extra, cmd.pass.level[n + 1])) [[unlikely]]
             return submit_failed(__LINE__);
           for (uint32_t k = 0; k < n; ++k)
-            if (extra_colors[k] == extra) return submit_failed(__LINE__);
+            if (extra_colors[k] == extra) [[unlikely]] return submit_failed(__LINE__);
           target_count = n + 2;
         }
         for (uint32_t n = target_count - 1; n + 1 < kMaxColorTargets; ++n) extra_colors[n] = nullptr;
@@ -2827,7 +2827,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
           for (uint32_t n = 0; n < target_count; ++n) {
             VirglImage*& target = n == 0 ? color : extra_colors[n - 1];
             VirglImage* stand = target->stand_in();
-            if (!stand || !stand->surface()) return submit_failed(__LINE__);
+            if (!stand || !stand->surface()) [[unlikely]] return submit_failed(__LINE__);
             if (!cmd.pass.clear_color) copy_image(target, stand);
             stood_for[n] = target;
             stand_ins[n] = stand;
@@ -2842,7 +2842,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
           if (!image) continue;
           surfaces[n] = cmd.pass.level[n] == 0 && cmd.pass.first_layer[n] == 0 && cmd.pass.layer_count[n] == 1 ? image->surface()
                                                                                                                  : image->surface(cmd.pass.level[n], cmd.pass.first_layer[n], cmd.pass.layer_count[n]);
-          if (!surfaces[n]) return submit_failed(__LINE__);
+          if (!surfaces[n]) [[unlikely]] return submit_failed(__LINE__);
           pass_target[n] = image;
           pass_level[n] = cmd.pass.level[n], pass_first[n] = cmd.pass.first_layer[n], pass_count[n] = cmd.pass.layer_count[n];
         }
@@ -2898,17 +2898,17 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
         VirglImage* to = static_cast<VirglImage*>(cmd.image);
         const VirglImage* from = static_cast<const VirglImage*>(cmd.image2);
         if (in_pass || !to || !from || to->samples() != 1 || from->samples() < 2 || to->extent().width != from->extent().width || to->extent().height != from->extent().height ||
-            cmd.first >= from->layer_count())
+            cmd.first >= from->layer_count()) [[unlikely]]
           return submit_failed(__LINE__);
         const Extent2D e = from->extent();
         const bool depth = to->format() == Format::D32Float;
         const ResolveMode mode = static_cast<ResolveMode>(cmd.count);
-        if (cmd.first != 0 && (mode == ResolveMode::Min || mode == ResolveMode::Max)) return submit_failed(__LINE__);   // (the passes of texel fetches read layer 0)
+        if (cmd.first != 0 && (mode == ResolveMode::Min || mode == ResolveMode::Max)) [[unlikely]] return submit_failed(__LINE__);   // (the passes of texel fetches read layer 0)
         if (!depth && (mode == ResolveMode::Min || mode == ResolveMode::Max)) {
           // (the least or greatest samples of a colour image - kFeature2ColorResolveModes: the host's blit only averages - drawn, and the state it took set again by
           // the next pass and draw)
           unset_stream_output();
-          if (!extreme_resolve(*this, stream, *to, *const_cast<VirglImage*>(from), mode == ResolveMode::Max)) return submit_failed(__LINE__);
+          if (!extreme_resolve(*this, stream, *to, *const_cast<VirglImage*>(from), mode == ResolveMode::Max)) [[unlikely]] return submit_failed(__LINE__);
           pipeline = nullptr;
           textures_dirty = true;
           constants_dirty = constants_dwords != 0;
@@ -2916,7 +2916,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
           break;
         }
         // (the host's blit averages colour and takes the first sample of depth: the other modes of a depth image are not made)
-        if (mode != (depth ? ResolveMode::Sample0 : ResolveMode::Average)) return submit_failed(__LINE__);
+        if (mode != (depth ? ResolveMode::Sample0 : ResolveMode::Average)) [[unlikely]] return submit_failed(__LINE__);
         const bool flip = !depth && to->y0_top();   // (a multisampled image does not take the flag: the host stores it the way GL does, and only a destination kept upright needs the blit to turn it over)
         pause_queries();
         stream.command(virgl::kBlit, 0, 21);
@@ -2927,12 +2927,12 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
         stream.put(0), stream.put(flip ? e.height : 0), stream.put(0), stream.put(e.width), stream.put(flip ? static_cast<uint32_t>(-static_cast<int32_t>(e.height)) : e.height), stream.put(1);
         stream.put(from->id()), stream.put(0), stream.put(from->blit_format());
         stream.put(0), stream.put(0), stream.put(cmd.first), stream.put(e.width), stream.put(e.height), stream.put(1);   // (the source's layer: resolve_layer)
-        if (!resume_queries()) return submit_failed(__LINE__);
+        if (!resume_queries()) [[unlikely]] return submit_failed(__LINE__);
         break;
       }
       case RecordedCommand::Type::BindComputePipeline: {
         compute = static_cast<const VirglComputePipeline*>(cmd.pipeline);
-        if (in_pass || !compute) return submit_failed(__LINE__);
+        if (in_pass || !compute) [[unlikely]] return submit_failed(__LINE__);
         stream.command(virgl::kBindShader, 0, 2);
         stream.put(compute->shader());
         stream.put(virgl::kShaderCompute);
@@ -2943,7 +2943,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
         break;
       }
       case RecordedCommand::Type::BindStreamOutput: {
-        if (cmd.unit >= kMaxStreamOutputBuffers) return submit_failed(__LINE__);
+        if (cmd.unit >= kMaxStreamOutputBuffers) [[unlikely]] return submit_failed(__LINE__);
         VirglBuffer* target = static_cast<VirglBuffer*>(cmd.buffer);
         const bool append = cmd.offset == kStreamOutputAppend;
         if (append && target && so_slot[cmd.unit].buffer == target && so_slot[cmd.unit].end == cmd.end) break;   // (it goes on where it is)
@@ -2951,23 +2951,23 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
         if (append && target) {
           // (how far the buffer got in an earlier submit; one written in this one has no known end until the host has run it)
           for (uint32_t f = 0; f < fill_count; ++f)
-            if (fills[f].buffer == target) return submit_failed(__LINE__);
+            if (fills[f].buffer == target) [[unlikely]] return submit_failed(__LINE__);
           start = target->stream_output_filled();
-          if (start == kStreamOutputAppend) return submit_failed(__LINE__);
+          if (start == kStreamOutputAppend) [[unlikely]] return submit_failed(__LINE__);
         }
-        if (target && start > target->size()) return submit_failed(__LINE__);
+        if (target && start > target->size()) [[unlikely]] return submit_failed(__LINE__);
         end_stream_output();   // (the draws that follow start at this binding's beginning)
         so_slot[cmd.unit] = {target, start, cmd.end};
         use(target);
         break;
       }
       case RecordedCommand::Type::BindStorageImage: {
-        if (cmd.unit >= kMaxStorageImages) return submit_failed(__LINE__);
+        if (cmd.unit >= kMaxStorageImages) [[unlikely]] return submit_failed(__LINE__);
         VirglImage* image = static_cast<VirglImage*>(cmd.image);
         const StorageImageView& v = cmd.storage_view;
         if (image && (!(image->usage() & kImageStorage) || v.level >= image->mip_levels() || v.layer_count == 0 || v.first_layer >= image->level_layers(v.level) ||
                       v.layer_count > image->level_layers(v.level) - v.first_layer ||
-                      !storage_view_compatible(image->format(), v.format)))
+                      !storage_view_compatible(image->format(), v.format))) [[unlikely]]
           return submit_failed(__LINE__);
         images[cmd.unit] = image;
         image_views[cmd.unit] = v;
@@ -2977,14 +2977,14 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
       }
       case RecordedCommand::Type::BindStorageTexelBuffer: {
         // (a typed view of a buffer: a format the host has - one that can be stored for a u# slot -, a whole number of elements in the buffer)
-        if (cmd.unit >= kMaxImageSlots) return submit_failed(__LINE__);
+        if (cmd.unit >= kMaxImageSlots) [[unlikely]] return submit_failed(__LINE__);
         VirglBuffer* buffer = static_cast<VirglBuffer*>(cmd.buffer);
         const TexelBufferView& v = cmd.texel_view;
         if (buffer) {
           const uint32_t bytes = texel_bytes(v.format);
           if (!texel_format_valid(v.format) || !texel_virgl_format(v.format) || !texel_host_buffer_format(v.format) || (cmd.unit < kMaxStorageImages && !texel_format_storable(v.format)) ||
               v.elements == 0 || v.offset % bytes ||
-              v.offset > buffer->size() || uint64_t{v.elements} * bytes > buffer->size() - v.offset)
+              v.offset > buffer->size() || uint64_t{v.elements} * bytes > buffer->size() - v.offset) [[unlikely]]
             return submit_failed(__LINE__);
           use(buffer);
         }
@@ -2994,13 +2994,13 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
         break;
       }
       case RecordedCommand::Type::BindStorageBuffer:
-        if (cmd.unit >= kMaxStorageBuffers || !cmd.buffer) return submit_failed(__LINE__);   // (the bindings may change between draws)
+        if (cmd.unit >= kMaxStorageBuffers || !cmd.buffer) [[unlikely]] return submit_failed(__LINE__);   // (the bindings may change between draws)
         storage[cmd.unit] = {static_cast<VirglBuffer*>(cmd.buffer), cmd.offset, cmd.count};
         use(storage[cmd.unit].buffer);
         draw_bindings_dirty = compute_bindings_dirty = true;
         break;
       case RecordedCommand::Type::Dispatch: {
-        if (in_pass || !compute) return submit_failed(__LINE__);
+        if (in_pass || !compute) [[unlikely]] return submit_failed(__LINE__);
         if (compute_textures_dirty) {
           // The textures bound (a prefix of the units, up to the last one bound: the kernel has checked that those the shader reads are there), for the compute stage.
           uint32_t unit_count = 0;
@@ -3009,7 +3009,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
           if (unit_count) {
             uint32_t states[kMaxTextureUnits] = {};
             for (uint32_t unit = 0; unit < unit_count; ++unit)
-              if (textures[unit] && !(states[unit] = sampler_state(unfiltered_for(samplers[unit], textures[unit])))) return submit_failed(__LINE__);
+              if (textures[unit] && !(states[unit] = sampler_state(unfiltered_for(samplers[unit], textures[unit])))) [[unlikely]] return submit_failed(__LINE__);
             bool depth_views = false;   // (see the draws': the host's depth texture mode is set as a view is bound)
             for (uint32_t unit = 0; unit < unit_count; ++unit) depth_views = depth_views || (textures[unit] && textures[unit]->sampled_depth());
             if (depth_views) {
@@ -3037,7 +3037,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
         }
         if (compute_bindings_dirty) {
           // (the host's shader for what is bound, and the buffers, images and buffer views as the shader numbers them)
-          if (!bind_stage(virgl::kShaderCompute, compute->module())) return submit_failed(__LINE__);
+          if (!bind_stage(virgl::kShaderCompute, compute->module())) [[unlikely]] return submit_failed(__LINE__);
           compute_bindings_dirty = false;
         }
         stream.command(virgl::kLaunchGrid, 0, 8);
@@ -3055,15 +3055,15 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
       }
       case RecordedCommand::Type::BeginQuery:
         if (cmd.unit >= kMaxOcclusionQueries || (cmd.count & 0xFF) > static_cast<uint32_t>(QueryKind::PipelineStatistics) ||
-            !begin_user(cmd.unit, static_cast<QueryKind>(cmd.count & 0xFF), cmd.count >> 8 & 3))
+            !begin_user(cmd.unit, static_cast<QueryKind>(cmd.count & 0xFF), cmd.count >> 8 & 3)) [[unlikely]]
           return submit_failed(__LINE__);
         break;
       case RecordedCommand::Type::EndQuery:
-        if (!end_user(cmd.count ? cmd.unit : last_open_slot())) return submit_failed(__LINE__);
+        if (!end_user(cmd.count ? cmd.unit : last_open_slot())) [[unlikely]] return submit_failed(__LINE__);
         break;
       case RecordedCommand::Type::BindPipeline: {
         pipeline = static_cast<const VirglPipeline*>(cmd.pipeline);
-        if (!pipeline) return submit_failed(__LINE__);
+        if (!pipeline) [[unlikely]] return submit_failed(__LINE__);
         if (!pipeline->desc().stream_output_count) unset_stream_output();
         // (after a pipeline that blends with the second source, the next one's reset variant until it has drawn: see VirglPipeline's blend objects)
         stream.command(virgl::kBindObject, virgl::kObjectBlend, 1);
@@ -3116,7 +3116,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
         break;
       }
       case RecordedCommand::Type::BindVertexBuffer:
-        if (cmd.unit >= kMaxVertexBuffers) return submit_failed(__LINE__);
+        if (cmd.unit >= kMaxVertexBuffers) [[unlikely]] return submit_failed(__LINE__);
         vertex_buffers[cmd.unit] = static_cast<VirglBuffer*>(cmd.buffer);
         vertex_offsets[cmd.unit] = cmd.offset;
         use(vertex_buffers[cmd.unit]);
@@ -3129,7 +3129,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
         break;
       case RecordedCommand::Type::BindTexture: {
         VirglImage* image = static_cast<VirglImage*>(cmd.image);
-        if (cmd.unit >= kMaxTextureUnits || !image || !image->view()) return submit_failed(__LINE__);   // (only an image created with kImageSampled has a view)
+        if (cmd.unit >= kMaxTextureUnits || !image || !image->view()) [[unlikely]] return submit_failed(__LINE__);   // (only an image created with kImageSampled has a view)
         // (a view of its levels and layers and of the kind the shader declares, or the whole of it)
         TextureView range{image->kind(), 0, image->mip_levels(), 0, image->layer_count()};
         uint32_t handle = image->view(cmd.sampler.stencil);   // (of a depth buffer: its depth, or its stencil plane)
@@ -3138,7 +3138,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
           if (range.level_count == 0 && range.base_level < image->mip_levels()) range.level_count = image->mip_levels() - range.base_level;
           if (range.layer_count == 0 && range.first_layer < image->layer_count()) range.layer_count = image->layer_count() - range.first_layer;
           handle = image->view(cmd.texture_view, cmd.sampler.stencil);
-          if (!handle) return submit_failed(__LINE__);
+          if (!handle) [[unlikely]] return submit_failed(__LINE__);
         }
         textures[cmd.unit] = image;
         texture_views[cmd.unit] = handle;
@@ -3152,7 +3152,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
       }
       case RecordedCommand::Type::PushConstants: {
         ConstByteView block;
-        if (!pool.try_subview(cmd.constants_offset, cmd.constants_size, &block)) return submit_failed(__LINE__);
+        if (!pool.try_subview(cmd.constants_offset, cmd.constants_size, &block)) [[unlikely]] return submit_failed(__LINE__);
         constants = block;
         constants_dwords = cmd.constants_size / 4;
         constants_dirty = true;
@@ -3166,7 +3166,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
         emit_scissor();   // (the scissors past the first follow the viewports' count)
         break;
       case RecordedCommand::Type::SetViewportAt:
-        if (cmd.unit >= kMaxViewports || cmd.count == 0 || cmd.count > kMaxViewports || (cmd.count > 1 && host_viewports < kMaxViewports)) return submit_failed(__LINE__);
+        if (cmd.unit >= kMaxViewports || cmd.count == 0 || cmd.count > kMaxViewports || (cmd.count > 1 && host_viewports < kMaxViewports)) [[unlikely]] return submit_failed(__LINE__);
         viewports[cmd.unit] = cmd.viewport;
         viewport_count = cmd.count;
         if (cmd.unit + 1 == cmd.count) {   // (the last of them: the host gets them all at once)
@@ -3175,14 +3175,14 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
         }
         break;
       case RecordedCommand::Type::SetScissor: {
-        if (!in_pass) return submit_failed(__LINE__);
+        if (!in_pass) [[unlikely]] return submit_failed(__LINE__);
         scissors[0] = clamped_scissor(cmd.scissor);
         scissor_count = 1;
         emit_scissor();
         break;
       }
       case RecordedCommand::Type::SetScissorAt: {
-        if (!in_pass || cmd.unit >= kMaxViewports || cmd.count == 0 || cmd.count > kMaxViewports || (cmd.count > 1 && host_viewports < kMaxViewports)) return submit_failed(__LINE__);
+        if (!in_pass || cmd.unit >= kMaxViewports || cmd.count == 0 || cmd.count > kMaxViewports || (cmd.count > 1 && host_viewports < kMaxViewports)) [[unlikely]] return submit_failed(__LINE__);
         scissors[cmd.unit] = clamped_scissor(cmd.scissor);
         scissor_count = cmd.count;
         if (cmd.unit + 1 == cmd.count) emit_scissor();
@@ -3190,28 +3190,28 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
       }
       case RecordedCommand::Type::Draw:
       case RecordedCommand::Type::DrawIndexed: {
-        if (!in_pass || !pipeline || pipeline->desc().color_target_count > target_count) return submit_failed(__LINE__);
+        if (!in_pass || !pipeline || pipeline->desc().color_target_count > target_count) [[unlikely]] return submit_failed(__LINE__);
         // (a slot the pipeline reads with no buffer reads a buffer of zeros at stride 0: kFeature3NullVertexBuffers)
         VirglBuffer* zeros = nullptr;
         for (uint32_t binding = 0; binding < pipeline->binding_count(); ++binding)
           if (!vertex_buffers[pipeline->binding_slot(binding)] && !zeros) {
             zeros = static_cast<VirglBuffer*>(zero_vertex_buffer());
-            if (!zeros || !(info().features3 & kFeature3NullVertexBuffers)) return submit_failed(__LINE__);
+            if (!zeros || !(info().features3 & kFeature3NullVertexBuffers)) [[unlikely]] return submit_failed(__LINE__);
             use(zeros);
           }
         const bool indexed = cmd.type == RecordedCommand::Type::DrawIndexed;
-        if (indexed && !index_buffer) return submit_failed(__LINE__);
-        if (pipeline->desc().stream_output_count && !begin_stream_output()) return submit_failed(__LINE__);
+        if (indexed && !index_buffer) [[unlikely]] return submit_failed(__LINE__);
+        if (pipeline->desc().stream_output_count && !begin_stream_output()) [[unlikely]] return submit_failed(__LINE__);
 
         if (const uint32_t unit_count = pipeline->desc().texture_count) {
           for (uint32_t unit = 0; unit < unit_count; ++unit)
-            if (!textures[unit] || drawn_into(unit)) return submit_failed(__LINE__);   // unbound, or a view of what is being drawn into (other levels and layers of it may be sampled)
+            if (!textures[unit] || drawn_into(unit)) [[unlikely]] return submit_failed(__LINE__);   // unbound, or a view of what is being drawn into (other levels and layers of it may be sampled)
           if (textures_dirty) {
             // (to the vertex and the pixel stage alike: a vertex shader may read the units too, numbered as the pipeline's)
             uint32_t states[kMaxTextureUnits];
             for (uint32_t unit = 0; unit < unit_count; ++unit) {
               states[unit] = sampler_state(unfiltered_for(samplers[unit], textures[unit]));   // (created straight away, so it exists before the stream that uses it)
-              if (!states[unit]) return submit_failed(__LINE__);
+              if (!states[unit]) [[unlikely]] return submit_failed(__LINE__);
             }
             // (and to the geometry, control and evaluation stages the pipeline has: a texture read there, by the same numbers)
             bool depth_views = false;   // (a depth buffer's plane is the host texture's mode, set as a view is bound: unbound first, so that binding the view again sets it)
@@ -3241,7 +3241,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
         if (draw_bindings_dirty) {
           // The storage of each stage the pipeline has, as its shader numbers it (and the host's shader for what is bound, for one with images); the compute shader's go with a dispatch.
           for (const uint32_t stage : {virgl::kShaderVertex, virgl::kShaderFragment, virgl::kShaderGeometry, virgl::kShaderTessControl, virgl::kShaderTessEval})
-            if (!bind_stage(stage, pipeline->stage_module(stage))) return submit_failed(__LINE__);
+            if (!bind_stage(stage, pipeline->stage_module(stage))) [[unlikely]] return submit_failed(__LINE__);
           draw_bindings_dirty = false;
           compute_bindings_dirty = true;   // (the compute stage's own are made again before a dispatch)
         }
@@ -3295,7 +3295,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
           stream.put(patch_points);
           stream.put(0);   // draw id
         }
-        if (pause_ps && queries.open_users[kPsTarget] && !begin_segment(kPsTarget)) return submit_failed(__LINE__);
+        if (pause_ps && queries.open_users[kPsTarget] && !begin_segment(kPsTarget)) [[unlikely]] return submit_failed(__LINE__);
         if (pipeline->desc().fragment_stores || pipeline->desc().vertex_stores || pipeline->desc().geometry_stores || pipeline->desc().tessellation_stores) {   // (what the shaders wrote is there for the next read, a transfer to the system included)
           stream.command(virgl::kMemoryBarrier, 0, 1);
           stream.put(0xFFFFFFFFu);
@@ -3303,20 +3303,20 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
         break;
       }
     }
-    if (stream.overflow()) return submit_failed(__LINE__);
-    if (stream.count() > Stream::kCapacity - 512 && !flush()) return submit_failed(__LINE__);  // leave room for the next command
+    if (stream.overflow()) [[unlikely]] return submit_failed(__LINE__);
+    if (stream.count() > Stream::kCapacity - 512 && !flush()) [[unlikely]] return submit_failed(__LINE__);  // leave room for the next command
   }
   end_stream_output();
-  if (in_pass || queries.open_count || !flush()) return submit_failed(__LINE__);
+  if (in_pass || queries.open_count || !flush()) [[unlikely]] return submit_failed(__LINE__);
   // Ask the host for each query's count (waiting for the draws), then read what it wrote into the buffer.
   for (const HostQuery& q : queries.host.view()) {
     stream.command(virgl::kGetQueryResult, 0, 2);
     stream.put(q.object);
     stream.put(1);
-    if (stream.count() > Stream::kCapacity - 512 && !flush()) return submit_failed(__LINE__);
+    if (stream.count() > Stream::kCapacity - 512 && !flush()) [[unlikely]] return submit_failed(__LINE__);
   }
   const bool asked = queries.host.count() != 0;
-  if (asked && !flush()) return submit_failed(__LINE__);
+  if (asked && !flush()) [[unlikely]] return submit_failed(__LINE__);
   // (every command of this submit has gone to the host: what follows waits for the GPU and reads the results, which another thread's submit cannot disturb - the lock goes,
   // so the desktop and other programs are not held up for a heavy frame's time)
   submit_lock.release();
@@ -3328,7 +3328,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
     commands_with_queries.take_pending_queries(static_cast<UniquePointer<SubmitQueries>&&>(owned_queries));
     return true;
   }
-  if (!queries.finish()) return submit_failed(queries.failed_line);
+  if (!queries.finish()) [[unlikely]] return submit_failed(queries.failed_line);
   for (uint32_t slot = 0; slot < kMaxOcclusionQueries; ++slot)
     if (queries.have[slot]) recorder.set_query_values(slot, ArrayView<const uint64_t>(queries.values[slot], kMaxQueryValues));
   uint64_t counts[kQuerySlots] = {};

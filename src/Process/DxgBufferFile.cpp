@@ -99,7 +99,7 @@ BlockRef DxgBufferFile::map_block(bool writable_shared) {
 }
 
 DxgBufferFile::SyncResult DxgBufferFile::sync(uint64_t flags) {
-  if (flags & ~(kSyncRead | kSyncWrite | kSyncEnd) || !(flags & (kSyncRead | kSyncWrite))) return SyncResult::Invalid;
+  if (flags & ~(kSyncRead | kSyncWrite | kSyncEnd) || !(flags & (kSyncRead | kSyncWrite))) [[unlikely]] return SyncResult::Invalid;
   kernel::ScopedMutex hold(lock_);
   if (!g_copier) return SyncResult::NoCopier;
   if (!copy_) return SyncResult::Ok;      // (nothing mapped: nothing to move)

@@ -36,13 +36,13 @@ Status make_fifo_node(filesystem::IFileSystem& fs, StringView host_path) {
   if (made != Status::Unsupported) return made;
   // (a file system without FIFO nodes: an empty file, remembered as a FIFO)
   UnixSocketManager* m = system_unix_sockets();
-  if (!m) return Status::OutOfMemory;
+  if (!m) [[unlikely]] return Status::OutOfMemory;
   {
     UniquePointer<filesystem::IFile> file;
     const Status opened = fs.open_file(host_path, filesystem::OpenMode::CreateOrOpen, &file);
     if (opened != Status::Ok) return opened;
   }
-  if (m->fifo_mark(host_path) != UnixStatus::Ok) {
+  if (m->fifo_mark(host_path) != UnixStatus::Ok) [[unlikely]] {
     (void)fs.remove(host_path);      // (best effort: nothing would know it as a FIFO)
     return Status::OutOfMemory;
   }
@@ -63,7 +63,7 @@ KernelFifo::~KernelFifo() {
 Status KernelFifo::open(allocators::IAllocator& allocator, filesystem::IFileSystem& fs, StringView host_path, bool create, UniquePointer<KernelFifo>* out) {
   *out = UniquePointer<KernelFifo>();
   UnixSocketManager* m = system_unix_sockets();
-  if (!m) return Status::OutOfMemory;
+  if (!m) [[unlikely]] return Status::OutOfMemory;
   DirectoryEntry entry;
   Status there = fs.stat(host_path, &entry);
   if (there == Status::NotFound && create) {
@@ -72,7 +72,7 @@ Status KernelFifo::open(allocators::IAllocator& allocator, filesystem::IFileSyst
     if (there == Status::Ok) there = fs.stat(host_path, &entry);
   }
   if (there != Status::Ok) return there;
-  if (!is_fifo_node(host_path, entry)) return Status::InvalidArgument;
+  if (!is_fifo_node(host_path, entry)) [[unlikely]] return Status::InvalidArgument;
   uint32_t end = 0;
   UnixStatus st;
   {
@@ -81,9 +81,9 @@ Status KernelFifo::open(allocators::IAllocator& allocator, filesystem::IFileSyst
     st = m->fifo_open_locked(host_path, true, true, true, 0, &end);
     sync.unlock();
   }
-  if (st != UnixStatus::Ok) return Status::OutOfMemory;
+  if (st != UnixStatus::Ok) [[unlikely]] return Status::OutOfMemory;
   UniquePointer<KernelFifo> made = UniquePointer<KernelFifo>::make(allocator, end);
-  if (!made) {
+  if (!made) [[unlikely]] {
     m->release(end);
     return Status::OutOfMemory;
   }

@@ -43,7 +43,7 @@ uint32_t build_get_topology(ByteView out) {
 }
 
 bool parse_topology_packet(ConstByteView packet, TbTopologySwitch* out) {
-  if (packet.size() < kTopologyBytes) return false;
+  if (packet.size() < kTopologyBytes) [[unlikely]] return false;
   ByteReader r(packet);
   const uint8_t code = r.u8();
   r.skip(3);
@@ -160,12 +160,12 @@ uint32_t build_preboot_acl(bool write, ArrayView<const TbUuid> entries, ByteView
 }
 
 bool parse_preboot_acl(ConstByteView response, ArrayView<TbUuid> entries) {
-  if (response.size() < kPrebootAclBytes) return false;
+  if (response.size() < kPrebootAclBytes) [[unlikely]] return false;
   ByteReader r(response);
   r.skip(4);
   for (uint32_t i = 0; i < kPrebootAclEntries; ++i) {
     uint8_t raw[8];
-    if (!r.read_into(ByteView(raw, sizeof raw))) return false;
+    if (!r.read_into(ByteView(raw, sizeof raw))) [[unlikely]] return false;
     if (i >= entries.size()) continue;
     TbUuid entry;
     bool empty = true, ones = true;
@@ -183,17 +183,17 @@ bool parse_preboot_acl(ConstByteView response, ArrayView<TbUuid> entries) {
 }
 
 bool parse_get_route(ConstByteView response, uint64_t* route) {
-  if (response.size() < kGetRouteResponseBytes) return false;
+  if (response.size() < kGetRouteResponseBytes) [[unlikely]] return false;
   ByteReader r(response);
   r.skip(8);
   const uint32_t hi = r.le32(), lo = r.le32();
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
   *route = (static_cast<uint64_t>(hi & 0x3FFFFF) << 32) | lo;
   return true;
 }
 
 bool parse_device_connected(ConstByteView event, TbDevice* out, bool* rejected) {
-  if (event.size() < kDeviceConnectedMinBytes) return false;
+  if (event.size() < kDeviceConnectedMinBytes) [[unlikely]] return false;
   ByteReader r(event);
   const uint8_t code = r.u8(), flags = r.u8();
   r.skip(2);
@@ -216,7 +216,7 @@ bool parse_device_connected(ConstByteView event, TbDevice* out, bool* rejected) 
 }
 
 bool parse_device_disconnected(ConstByteView event, uint8_t* link, uint8_t* depth) {
-  if (event.size() < kDeviceDisconnectedBytes) return false;
+  if (event.size() < kDeviceDisconnectedBytes) [[unlikely]] return false;
   ByteReader r(event);
   const uint8_t code = r.u8();
   r.skip(5);
@@ -267,7 +267,7 @@ uint32_t build_disconnect_xdomain_tr(const TbXDomain& xd, uint8_t stage, ByteVie
 // ---- XDomain events
 
 bool parse_xdomain_connected(ConstByteView event, TbXDomain* out) {
-  if (event.size() < kXdomainConnectedBytes) return false;
+  if (event.size() < kXdomainConnectedBytes) [[unlikely]] return false;
   ByteReader r(event);
   const uint8_t code = r.u8(), flags = r.u8();
   r.skip(2);
@@ -288,7 +288,7 @@ bool parse_xdomain_connected(ConstByteView event, TbXDomain* out) {
 }
 
 bool parse_xdomain_disconnected(ConstByteView event, uint8_t remote_uuid[16], uint8_t* link, uint8_t* depth) {
-  if (event.size() < kXdomainDisconnectedBytes) return false;
+  if (event.size() < kXdomainDisconnectedBytes) [[unlikely]] return false;
   ByteReader r(event);
   const uint8_t code = r.u8();
   r.skip(5);
@@ -301,7 +301,7 @@ bool parse_xdomain_disconnected(ConstByteView event, uint8_t remote_uuid[16], ui
 }
 
 bool parse_xdomain_disconnected_tr(ConstByteView event, uint64_t* route, uint8_t remote_uuid[16]) {
-  if (event.size() < kTrXdomainDisconnectedBytes) return false;
+  if (event.size() < kTrXdomainDisconnectedBytes) [[unlikely]] return false;
   ByteReader r(event);
   const uint8_t code = r.u8();
   r.skip(3);
@@ -351,7 +351,7 @@ bool parse_challenge_response_tr(ConstByteView response, ByteView out) {
 }
 
 bool parse_driver_ready_tr(ConstByteView response, TbDriverReady* out) {
-  if (response.size() < kTrDriverReadyResponseBytes) return false;
+  if (response.size() < kTrDriverReadyResponseBytes) [[unlikely]] return false;
   ByteReader r(response);
   const uint8_t code = r.u8(), flags = r.u8();
   r.skip(2);
@@ -367,7 +367,7 @@ bool parse_driver_ready_tr(ConstByteView response, TbDriverReady* out) {
 }
 
 bool parse_device_connected_tr(ConstByteView event, TbDevice* out, bool* rejected) {
-  if (event.size() < kTrDeviceConnectedMinBytes) return false;
+  if (event.size() < kTrDeviceConnectedMinBytes) [[unlikely]] return false;
   ByteReader r(event);
   const uint8_t code = r.u8(), flags = r.u8(), packet_id = r.u8();
   r.skip(1);
@@ -392,7 +392,7 @@ bool parse_device_connected_tr(ConstByteView event, TbDevice* out, bool* rejecte
 }
 
 bool parse_device_disconnected_tr(ConstByteView event, uint64_t* route) {
-  if (event.size() < kTrDeviceDisconnectedBytes) return false;
+  if (event.size() < kTrDeviceDisconnectedBytes) [[unlikely]] return false;
   ByteReader r(event);
   const uint8_t code = r.u8();
   r.skip(3);
@@ -518,7 +518,7 @@ bool ThunderboltIcm::start_firmware() {
   ITbRegisters& regs = nhi_.registers();
   regs.write32(tb_reg::kFirmwareStatus, regs.read32(tb_reg::kFirmwareStatus) | tb_reg::kFwStsCioResetRequest);
   regs.write32(tb_reg::kFirmwareStatus, regs.read32(tb_reg::kFirmwareStatus) | tb_reg::kFwStsIcmEnableInvert | tb_reg::kFwStsIcmEnableCpu);
-  if (!options_.cio->write(TbConfigSpace::Switch, 0, titan() ? tb_cio::kTitanSwitchResetIndex : tb_cio::kSwitchResetIndex, titan() ? tb_cio::kTitanSwitchResetBit : tb_cio::kSwitchResetBit)) return false;
+  if (!options_.cio->write(TbConfigSpace::Switch, 0, titan() ? tb_cio::kTitanSwitchResetIndex : tb_cio::kSwitchResetIndex, titan() ? tb_cio::kTitanSwitchResetBit : tb_cio::kSwitchResetBit)) [[unlikely]] return false;
   return nhi_.wait_firmware_authenticated(3000000);
 }
 
@@ -527,12 +527,12 @@ bool ThunderboltIcm::reset_physical_port(uint32_t physical_port) {
   TbPcie2Cio& cio = *options_.cio;
   const uint32_t port0 = physical_port ? 3 : 1, port1 = port0 + 1;
   uint32_t v0 = 0, v1 = 0;
-  if (!cio.read(TbConfigSpace::Port, port0, tb_cio::kPhyPortCs1, &v0) || !cio.read(TbConfigSpace::Port, port1, tb_cio::kPhyPortCs1, &v1)) return false;
+  if (!cio.read(TbConfigSpace::Port, port0, tb_cio::kPhyPortCs1, &v0) || !cio.read(TbConfigSpace::Port, port1, tb_cio::kPhyPortCs1, &v1)) [[unlikely]] return false;
   const uint32_t state0 = (v0 & tb_cio::kPhyLinkStateMask) >> tb_cio::kPhyLinkStateShift, state1 = (v1 & tb_cio::kPhyLinkStateMask) >> tb_cio::kPhyLinkStateShift;
   if (state0 != tb_cio::kPortStateUp || state1 != tb_cio::kPortStateUp) return true;           // nothing connected
-  if (!cio.write(TbConfigSpace::Port, port0, tb_cio::kPhyPortCs1, v0 | tb_cio::kPhyLinkDisable) || !cio.write(TbConfigSpace::Port, port1, tb_cio::kPhyPortCs1, v1 | tb_cio::kPhyLinkDisable)) return false;
+  if (!cio.write(TbConfigSpace::Port, port0, tb_cio::kPhyPortCs1, v0 | tb_cio::kPhyLinkDisable) || !cio.write(TbConfigSpace::Port, port1, tb_cio::kPhyPortCs1, v1 | tb_cio::kPhyLinkDisable)) [[unlikely]] return false;
   delay_us(100);
-  if (!cio.read(TbConfigSpace::Port, port0, tb_cio::kPhyPortCs1, &v0) || !cio.read(TbConfigSpace::Port, port1, tb_cio::kPhyPortCs1, &v1)) return false;
+  if (!cio.read(TbConfigSpace::Port, port0, tb_cio::kPhyPortCs1, &v0) || !cio.read(TbConfigSpace::Port, port1, tb_cio::kPhyPortCs1, &v1)) [[unlikely]] return false;
   return cio.write(TbConfigSpace::Port, port0, tb_cio::kPhyPortCs1, v0 & ~tb_cio::kPhyLinkDisable) && cio.write(TbConfigSpace::Port, port1, tb_cio::kPhyPortCs1, v1 & ~tb_cio::kPhyLinkDisable);
 }
 
@@ -775,7 +775,7 @@ bool ThunderboltIcm::set_boot_acl(ArrayView<const TbUuid> entries, const char** 
     *error = outcome_ != Outcome::Started ? "the controller is not running" : "the firmware has no preboot ACL";
     return false;
   }
-  if (entries.size() > ready_.boot_acl_entries) {
+  if (entries.size() > ready_.boot_acl_entries) [[unlikely]] {
     *error = "more entries than the firmware keeps";
     return false;
   }
@@ -879,7 +879,7 @@ bool ThunderboltIcm::topology(List<TbTopologySwitch>& out) {
   if (!ok) return false;
   for (uint32_t i = 0; i < total; ++i) {
     TbTopologySwitch t;
-    if (!tb_icm::parse_topology_packet(ConstByteView(responses + i * tb_icm::kTopologyBytes, tb_icm::kTopologyBytes), &t) || !out.push_back(t)) {
+    if (!tb_icm::parse_topology_packet(ConstByteView(responses + i * tb_icm::kTopologyBytes, tb_icm::kTopologyBytes), &t) || !out.push_back(t)) [[unlikely]] {
       out.clear();
       return false;
     }
@@ -1010,7 +1010,7 @@ void ThunderboltIcm::answer_xdomain_request(ConstByteView body) {
 
 // The exchange with a host that was just announced (xdomain.c: the UUID request, then the properties).
 bool ThunderboltIcm::discover_xdomain(uint64_t index) {
-  if (!ensure_identity()) return false;
+  if (!ensure_identity()) [[unlikely]] return false;
   const TbXDomain xd = xdomains_[index];
   uint8_t request[tb_frame::kMaxBody], response[tb_frame::kFrameBytes];
   uint32_t got = 0;
@@ -1037,7 +1037,7 @@ bool ThunderboltIcm::discover_xdomain(uint64_t index) {
       generation = p.generation;
       if (length == 0 || length > tb_xdp::kMaxBlockWords) return false;
       for (uint32_t i = 0; i < length; ++i)
-        if (!block.push_back(0)) return false;
+        if (!block.push_back(0)) [[unlikely]] return false;
     } else if (p.data_length != length) {
       return false;
     }
@@ -1045,7 +1045,7 @@ bool ThunderboltIcm::discover_xdomain(uint64_t index) {
     ByteReader r(packet);
     r.skip(tb_xdp::kPropertiesResponseHeaderBytes);
     for (uint32_t i = 0; i < p.words && offset + i < length; ++i) block[offset + i] = r.le32();
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     offset += p.words;
     if (offset >= length) break;
   }

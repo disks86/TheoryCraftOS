@@ -69,7 +69,7 @@ bool add_partition(VramProbe& p, uint32_t mib) {
 
 FbError probe_nv50(INvRegisters& regs, VramProbe& p) {
   const uint32_t raw = regs.read32(kNv50Size);
-  if (all_ones(raw)) return FbError::Garbage;
+  if (all_ones(raw)) [[unlikely]] return FbError::Garbage;
   p.info.bytes = (uint64_t(raw) & 0xFFFFFF00u) | (uint64_t(raw & 0xFF) << 32);
   p.info.partitions = 1;
   p.info.partition_bytes = p.info.bytes;
@@ -89,7 +89,7 @@ FbError probe_gf100(INvRegisters& regs, VramProbe& p) {
   if (all_ones(fbps) || all_ones(disabled) || fbps == 0 || fbps > kMaxPartitions) return fbps == 0 ? FbError::NoMemory : FbError::Garbage;
   for (uint32_t fbp = 0; fbp < fbps; ++fbp) {
     if (disabled & (1u << fbp)) continue;
-    if (!add_partition(p, regs.read32(kFbpaSize + fbp * kFbpaStride))) return FbError::Garbage;
+    if (!add_partition(p, regs.read32(kFbpaSize + fbp * kFbpaStride))) [[unlikely]] return FbError::Garbage;
   }
   return FbError::None;
 }
@@ -98,15 +98,15 @@ FbError probe_gm200(INvRegisters& regs, VramProbe& p) {
   const uint32_t fbps = regs.read32(kFbpCount), fbpas = regs.read32(kGm200FbpasPerFbp);
   const uint32_t fbp_off = regs.read32(kGm200FbpDisabled), fbpa_off = regs.read32(kFbpaDisabled);
   (void)regs.read32(kGm200Ltcs);  // read as nouveau does; the LTC count only matters for compression tags
-  if (all_ones(fbps) || all_ones(fbpas) || all_ones(fbp_off) || all_ones(fbpa_off)) return FbError::Garbage;
-  if (fbps == 0 || fbpas == 0) return FbError::NoMemory;
-  if (fbps > kMaxPartitions || fbpas > 4 || fbps * fbpas > kMaxPartitions) return FbError::Garbage;
+  if (all_ones(fbps) || all_ones(fbpas) || all_ones(fbp_off) || all_ones(fbpa_off)) [[unlikely]] return FbError::Garbage;
+  if (fbps == 0 || fbpas == 0) [[unlikely]] return FbError::NoMemory;
+  if (fbps > kMaxPartitions || fbpas > 4 || fbps * fbpas > kMaxPartitions) [[unlikely]] return FbError::Garbage;
   for (uint32_t fbp = 0; fbp < fbps; ++fbp) {
     if (fbp_off & (1u << fbp)) continue;
     for (uint32_t i = 0; i < fbpas; ++i) {
       const uint32_t fbpa = fbp * fbpas + i;
       if (fbpa_off & (1u << fbpa)) continue;
-      if (!add_partition(p, regs.read32(kFbpaSize + fbpa * kFbpaStride))) return FbError::Garbage;
+      if (!add_partition(p, regs.read32(kFbpaSize + fbpa * kFbpaStride))) [[unlikely]] return FbError::Garbage;
     }
   }
   return FbError::None;
@@ -114,11 +114,11 @@ FbError probe_gm200(INvRegisters& regs, VramProbe& p) {
 
 FbError probe_gp100(INvRegisters& regs, VramProbe& p) {
   const uint32_t fbpas = regs.read32(kGp100FbpaCount), disabled = regs.read32(kFbpaDisabled);
-  if (all_ones(fbpas) || all_ones(disabled) || fbpas > kMaxPartitions) return FbError::Garbage;
-  if (fbpas == 0) return FbError::NoMemory;
+  if (all_ones(fbpas) || all_ones(disabled) || fbpas > kMaxPartitions) [[unlikely]] return FbError::Garbage;
+  if (fbpas == 0) [[unlikely]] return FbError::NoMemory;
   for (uint32_t fbpa = 0; fbpa < fbpas; ++fbpa) {
     if (disabled & (1u << fbpa)) continue;
-    if (!add_partition(p, regs.read32(kGp100FbpaSize + fbpa * kGp100FbpaStride))) return FbError::Garbage;
+    if (!add_partition(p, regs.read32(kGp100FbpaSize + fbpa * kGp100FbpaStride))) [[unlikely]] return FbError::Garbage;
   }
   return FbError::None;
 }
@@ -290,7 +290,7 @@ GpuMemory NvVramMemory::allocate(MemoryTarget target, uint64_t bytes, uint64_t a
   const uint64_t granule = alignment >= 4096 ? 4096 : 256;
   const uint64_t rounded = (bytes + granule - 1) & ~(granule - 1);
   const Optional<uint64_t> at = fb_.allocate(rounded, alignment);
-  if (!at) return {};
+  if (!at) [[unlikely]] return {};
   if (!access_.fill32(*at, rounded, 0)) {
     (void)fb_.release(*at);
     return {};

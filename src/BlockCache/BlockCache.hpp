@@ -403,7 +403,7 @@ bool BlockCache<Env>::read(uint64_t lba, ByteView buffer) {
   const uint32_t bs = config_.block_size;
   if (!backend_ || buffer.size() % bs) return false;
   const uint64_t blocks = buffer.size() / bs;
-  if (!in_range(lba, blocks)) return false;
+  if (!in_range(lba, blocks)) [[unlikely]] return false;
   uint64_t done = 0;
   while (done < blocks) {
     const uint64_t at = lba + done;
@@ -455,7 +455,7 @@ bool BlockCache<Env>::write(uint64_t lba, ConstByteView buffer) {
   const uint32_t bs = config_.block_size;
   if (!backend_ || buffer.size() % bs) return false;
   const uint64_t blocks = buffer.size() / bs;
-  if (!in_range(lba, blocks)) return false;
+  if (!in_range(lba, blocks)) [[unlikely]] return false;
   uint64_t done = 0;
   uint32_t last_shard = kNone;
   while (done < blocks) {
@@ -464,7 +464,7 @@ bool BlockCache<Env>::write(uint64_t lba, ConstByteView buffer) {
     const uint32_t first = static_cast<uint32_t>(at % blocks_per_page_);
     const uint64_t left = blocks - done;
     const uint32_t n = left < page_blocks(page) - first ? static_cast<uint32_t>(left) : page_blocks(page) - first;
-    if (!write_page(page, first, n, buffer.subview(done * bs, uint64_t{n} * bs))) return false;
+    if (!write_page(page, first, n, buffer.subview(done * bs, uint64_t{n} * bs))) [[unlikely]] return false;
     done += n;
     // Pay for this write's dirt shard by shard, as it moves on.
     const uint32_t si = shard_of(page);

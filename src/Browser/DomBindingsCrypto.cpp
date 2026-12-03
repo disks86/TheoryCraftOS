@@ -72,7 +72,7 @@ bool bytes_arg(Vm& vm, const Value* args, uint32_t argc, uint32_t i, ByteView* o
     return true;
   }
   ArrayView<uint8_t> view;
-  if (!script::typed_array_bytes(v, &view)) return vm.throw_error(ErrorKind::TypeError, "A crypto native needs ArrayBuffers or views of them");
+  if (!script::typed_array_bytes(v, &view)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "A crypto native needs ArrayBuffers or views of them");
   *out = ByteView(view.data(), view.size());
   return true;
 }
@@ -98,10 +98,10 @@ NATIVE(crypto_random) {
   (void)self;
   double n;
   if (!number_arg(vm, args, argc, 0, &n)) return false;
-  if (!(n >= 0 && n <= 65536)) return vm.throw_error(ErrorKind::RangeError, "Too many random bytes asked for");
+  if (!(n >= 0 && n <= 65536)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Too many random bytes asked for");
   ByteBuffer buffer(vm.allocator());
-  if (!buffer.put_zeros(static_cast<uint64_t>(n))) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
-  if (n > 0 && !system_random(buffer.writable_view())) return vm.throw_error(ErrorKind::Error, "No source of random numbers is available");
+  if (!buffer.put_zeros(static_cast<uint64_t>(n))) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+  if (n > 0 && !system_random(buffer.writable_view())) [[unlikely]] return vm.throw_error(ErrorKind::Error, "No source of random numbers is available");
   *result = bytes_value(impl(vm), buffer.view());
   return true;
 }
@@ -115,10 +115,10 @@ NATIVE(crypto_pbkdf2) {
   if (!number_arg(vm, args, argc, 0, &kind_n) || !hash_kind(vm, kind_n, &kind) || !bytes_arg(vm, args, argc, 1, &password) || !bytes_arg(vm, args, argc, 2, &salt) ||
       !number_arg(vm, args, argc, 3, &iterations) || !number_arg(vm, args, argc, 4, &length))
     return false;
-  if (!(iterations >= 1 && iterations <= 20000000) || !(length >= 0 && length <= 1048576)) return vm.throw_error(ErrorKind::RangeError, "PBKDF2 parameters out of range");
+  if (!(iterations >= 1 && iterations <= 20000000) || !(length >= 0 && length <= 1048576)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "PBKDF2 parameters out of range");
   const uint32_t hlen = crypto::hash_size(kind);
   ByteBuffer out(vm.allocator()), message(vm.allocator());
-  if (!out.put_zeros(static_cast<uint64_t>(length)) || !message.put_zeros(salt.size() + 4)) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+  if (!out.put_zeros(static_cast<uint64_t>(length)) || !message.put_zeros(salt.size() + 4)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
   ByteView m = message.writable_view();
   if (salt.size()) m.subview(0, salt.size()).copy_from(const_view(salt));
   ByteView o = out.writable_view();
@@ -154,13 +154,13 @@ NATIVE(crypto_hkdf) {
   if (!number_arg(vm, args, argc, 0, &kind_n) || !hash_kind(vm, kind_n, &kind) || !bytes_arg(vm, args, argc, 1, &ikm) || !bytes_arg(vm, args, argc, 2, &salt) ||
       !bytes_arg(vm, args, argc, 3, &info) || !number_arg(vm, args, argc, 4, &length))
     return false;
-  if (!(length >= 0 && length <= 255.0 * crypto::hash_size(kind))) return vm.throw_error(ErrorKind::RangeError, "HKDF length out of range");
+  if (!(length >= 0 && length <= 255.0 * crypto::hash_size(kind))) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "HKDF length out of range");
   uint8_t prk[crypto::kMaxHashSize];
   const uint8_t zero_salt[crypto::kMaxHashSize] = {};
   crypto::hkdf_extract(kind, salt.size() ? const_view(salt) : ConstByteView(zero_salt, crypto::hash_size(kind)), const_view(ikm), prk);
   ByteBuffer out(vm.allocator());
-  if (!out.put_zeros(static_cast<uint64_t>(length))) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
-  if (!crypto::hkdf_expand(kind, ConstByteView(prk, crypto::hash_size(kind)), const_view(info), out.writable_view())) return vm.throw_error(ErrorKind::RangeError, "HKDF length out of range");
+  if (!out.put_zeros(static_cast<uint64_t>(length))) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+  if (!crypto::hkdf_expand(kind, ConstByteView(prk, crypto::hash_size(kind)), const_view(info), out.writable_view())) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "HKDF length out of range");
   *result = bytes_value(impl(vm), out.view());
   return true;
 }
@@ -180,9 +180,9 @@ NATIVE(crypto_aes) {
   const int m = static_cast<int>(mode);
   if (m == 3) {
     crypto::AesGcm gcm;
-    if (iv.size() != crypto::kAeadNonceSize || !gcm.set_key(const_view(key))) return vm.throw_error(ErrorKind::TypeError, "Bad AES-GCM key or iv");
+    if (iv.size() != crypto::kAeadNonceSize || !gcm.set_key(const_view(key))) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Bad AES-GCM key or iv");
     if (!decrypt) {
-      if (!out.put_zeros(data.size() + crypto::kAeadTagSize)) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+      if (!out.put_zeros(data.size() + crypto::kAeadTagSize)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
       ByteView o = out.writable_view();
       if (data.size()) o.subview(0, data.size()).copy_from(const_view(data));
       gcm.seal(iv.data(), const_view(aad), o.subview(0, data.size()), &o[data.size()]);
@@ -192,7 +192,7 @@ NATIVE(crypto_aes) {
         return true;
       }
       const uint64_t n = data.size() - crypto::kAeadTagSize;
-      if (!out.put_zeros(n)) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+      if (!out.put_zeros(n)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
       ByteView o = out.writable_view();
       if (n) o.copy_from(ConstByteView(data.data(), n));
       if (!gcm.open(iv.data(), const_view(aad), o, &data[n])) {
@@ -204,21 +204,21 @@ NATIVE(crypto_aes) {
     return true;
   }
   crypto::Aes aes;
-  if (!aes.set_key(const_view(key))) return vm.throw_error(ErrorKind::TypeError, "Bad AES key length");
-  if (!out.put_zeros(data.size())) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+  if (!aes.set_key(const_view(key))) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Bad AES key length");
+  if (!out.put_zeros(data.size())) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
   ByteView o = out.writable_view();
   if (data.size()) o.copy_from(const_view(data));
   if (m == 1) {
-    if (iv.size() != 16 || data.size() % 16 != 0) return vm.throw_error(ErrorKind::TypeError, "Bad AES-CBC iv or length");
+    if (iv.size() != 16 || data.size() % 16 != 0) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Bad AES-CBC iv or length");
     aes.cbc(iv.data(), o, decrypt);
   } else if (m == 4) {
-    if (data.size() != 16) return vm.throw_error(ErrorKind::TypeError, "AES block must be 16 bytes");
+    if (data.size() != 16) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "AES block must be 16 bytes");
     uint8_t block[16];
     if (decrypt) aes.decrypt_block(data.data(), block);
     else aes.encrypt_block(data.data(), block);
     o.copy_from(ConstByteView(block, 16));
   } else if (m == 2) {
-    if (iv.size() != 16 || !(counter_bits >= 1 && counter_bits <= 128)) return vm.throw_error(ErrorKind::TypeError, "Bad AES-CTR counter");
+    if (iv.size() != 16 || !(counter_bits >= 1 && counter_bits <= 128)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Bad AES-CTR counter");
     uint8_t counter[16];
     for (uint32_t i = 0; i < 16; ++i) counter[i] = iv[i];
     const uint32_t bits = static_cast<uint32_t>(counter_bits);
@@ -274,7 +274,7 @@ NATIVE(crypto_ec) {
   *result = Value::make_null();
   switch (static_cast<int>(op)) {
     case 1:
-      if (!crypto::ec_generate_private(curve, random, out)) return vm.throw_error(ErrorKind::Error, "Could not make a key");
+      if (!crypto::ec_generate_private(curve, random, out)) [[unlikely]] return vm.throw_error(ErrorKind::Error, "Could not make a key");
       *result = bytes_value(ctx, ConstByteView(out, size));
       return true;
     case 2:
@@ -309,7 +309,7 @@ NATIVE(crypto_x25519) {
     *result = Value::make_bool(a.size() == 32 && c.size() == 64 && crypto::ed25519_verify(a.data(), const_view(b), c.data()));
     return true;
   }
-  if (a.size() != 32) return vm.throw_error(ErrorKind::TypeError, "X25519 keys are 32 bytes");
+  if (a.size() != 32) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "X25519 keys are 32 bytes");
   if (static_cast<int>(op) == 1) {
     crypto::x25519_public_key(a.data(), out);
   } else if (b.size() != 32 || !crypto::x25519_shared_secret(a.data(), b.data(), out)) {
@@ -336,7 +336,7 @@ NATIVE(crypto_rsa_modpow) {
   mont.pow(xm, const_view(exponent), &rm);
   mont.from_mont(rm, &r);
   ByteBuffer out(vm.allocator());
-  if (!out.put_zeros(mont.byte_size()) || !mont.store(r, out.writable_view())) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+  if (!out.put_zeros(mont.byte_size()) || !mont.store(r, out.writable_view())) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
   *result = bytes_value(impl(vm), out.view());
   return true;
 }

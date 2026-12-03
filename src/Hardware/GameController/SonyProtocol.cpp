@@ -49,7 +49,7 @@ uint8_t level_percent(uint8_t level) { return level >= 10 ? 100 : static_cast<ui
 // The DualShock 4's report from byte 1 on (byte 0 is the id in the USB report; over Bluetooth the caller drops the two bytes in front).
 // With fewer than 31 bytes there is no battery byte (the reduced report).
 static bool decode_ds4_body(ConstByteView r, gamepad::State* state) {
-  if (r.size() < 10) return false;
+  if (r.size() < 10) [[unlikely]] return false;
   state->left_x = gamepad::axis_from_u8(r[1], false);
   state->left_y = gamepad::axis_from_u8(r[2], true);
   state->right_x = gamepad::axis_from_u8(r[3], false);

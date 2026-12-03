@@ -298,7 +298,7 @@ void pump_locked(LinuxIpcManager& ipc, Socket& socket, uint64_t realtime_ns, uin
 // Waits for the socket's next frame and copies it to `out`; with MSG_PEEK it stays the next one. 0, or -errno.
 int64_t receive_frame(Process& p, uint64_t link, bool non_blocking, uint64_t flags, Frame* out, Socket* settings) {
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return -kEbadf;
+  if (!ipc) [[unlikely]] return -kEbadf;
   IProcessRuntime* runtime = p.runtime();
   SocketManager* sockets = system_sockets();
   const uint64_t started = p.host().monotonic_ns();
@@ -308,7 +308,7 @@ int64_t receive_frame(Process& p, uint64_t link, bool non_blocking, uint64_t fla
     {
       Locked locked(ipc->sync());
       Socket* socket = socket_of(*ipc, link);
-      if (!socket) return -kEbadf;
+      if (!socket) [[unlikely]] return -kEbadf;
       // (with a receive ring frames go there: nothing ever comes this way)
       pump_locked(*ipc, *socket, p.host().realtime_ns(), p.host().monotonic_ns());
       if (!socket->receive_block && fetch_locked(*ipc, *socket)) {
@@ -318,7 +318,7 @@ int64_t receive_frame(Process& p, uint64_t link, bool non_blocking, uint64_t fla
         if (!(flags & kMsgPeek)) socket->has_held = false;
         return 0;
       }
-      if (!socket->held && !socket->receive_block) return -kEnomem;
+      if (!socket->held && !socket->receive_block) [[unlikely]] return -kEnomem;
       timeout = socket->receive_timeout_ns;
     }
     if (non_blocking || (flags & kMsgDontWait)) return -kEagain;
@@ -345,7 +345,7 @@ void name_of(const Frame& f, ByteView out) {      // (declared above)
 
 bool read_u32(Process& p, uint64_t at, uint32_t* out) {
   uint8_t raw[4];
-  if (!p.read_user(at, ByteView(raw))) return false;
+  if (!p.read_user(at, ByteView(raw))) [[unlikely]] return false;
   ByteReader in{ConstByteView(raw)};
   *out = in.le32();
   return true;
@@ -363,7 +363,7 @@ bool known_interface(uint32_t index) {
 // `has_to`: the call named a struct sockaddr_ll, whose interface, protocol and address are `to_*`. The count, or -errno.
 int64_t send_frame(uint64_t link, ConstByteView data, bool has_to, uint32_t to_interface, uint16_t to_protocol, ConstByteView to_address) {
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return -kEbadf;
+  if (!ipc) [[unlikely]] return -kEbadf;
   SharedPointer<network::IFrameTap> tap;
   uint8_t frame[network::FrameTap::kMaxFrame];
   ByteWriter w{ByteView(frame)};
@@ -371,15 +371,15 @@ int64_t send_frame(uint64_t link, ConstByteView data, bool has_to, uint32_t to_i
   {
     Locked locked(ipc->sync());
     Socket* socket = socket_of(*ipc, link);
-    if (!socket) return -kEbadf;
+    if (!socket) [[unlikely]] return -kEbadf;
     interface = has_to && to_interface != 0 ? to_interface : socket->interface;
-    if (interface == 0) return -kEnxio;      // (no interface was named, by the call or by bind)
-    if (interface != 1 && (interface < 2 || interface - 2 >= LinuxIpcManager::kPacketTaps || !socket->taps[interface - 2])) return -kEnxio;
+    if (interface == 0) [[unlikely]] return -kEnxio;      // (no interface was named, by the call or by bind)
+    if (interface != 1 && (interface < 2 || interface - 2 >= LinuxIpcManager::kPacketTaps || !socket->taps[interface - 2])) [[unlikely]] return -kEnxio;
     tap = interface == 1 ? socket->taps[0] : socket->taps[interface - 2];
-    if (!tap) return -kEnxio;
+    if (!tap) [[unlikely]] return -kEnxio;
     if (socket->cooked) {
       // (the loopback has no addresses, so none is needed there; a frame for the wire has to be told where to go)
-      if (interface != 1 && (!has_to || to_address.size() < 6)) return -kEinval;
+      if (interface != 1 && (!has_to || to_address.size() < 6)) [[unlikely]] return -kEinval;
       if (data.size() > kMostData) return -kEmsgsize;
       const uint16_t protocol = to_protocol != 0 ? to_protocol : socket->protocol;
       if (interface == 1) {      // (the loopback has no addresses)
@@ -390,7 +390,7 @@ int64_t send_frame(uint64_t link, ConstByteView data, bool has_to, uint32_t to_i
       }
       w.be16(protocol);
     } else {
-      if (data.size() < kHead) return -kEinval;
+      if (data.size() < kHead) [[unlikely]] return -kEinval;
       if (data.size() > kHead + kMostData) return -kEmsgsize;
     }
   }
@@ -407,17 +407,17 @@ int64_t send_frame(uint64_t link, ConstByteView data, bool has_to, uint32_t to_i
 
 // A struct sockaddr_ll a program handed in with a send. 0, or -errno.
 int64_t read_name(Process& p, uint64_t address, uint64_t length, uint32_t* interface, uint16_t* protocol, ByteView hardware, uint32_t* hardware_size) {
-  if (length < 12) return -kEinval;      // (up to sll_addr at least)
+  if (length < 12) [[unlikely]] return -kEinval;      // (up to sll_addr at least)
   uint8_t raw[kNameSize] = {};
-  if (!p.read_user(address, ByteView(raw).first(length < kNameSize ? length : kNameSize))) return -kEfault;
+  if (!p.read_user(address, ByteView(raw).first(length < kNameSize ? length : kNameSize))) [[unlikely]] return -kEfault;
   ByteReader in{ConstByteView(raw)};
-  if (in.le16() != kAfPacket) return -kEinval;
+  if (in.le16() != kAfPacket) [[unlikely]] return -kEinval;
   *protocol = in.be16();
   *interface = in.le32();
   in.skip(3);
   const uint8_t size = in.u8();
   *hardware_size = size > 8 ? 8 : size;
-  if (length < 12 + uint64_t{*hardware_size}) return -kEinval;
+  if (length < 12 + uint64_t{*hardware_size}) [[unlikely]] return -kEinval;
   hardware.first(8).copy_from(ConstByteView(raw).subview(12, 8));
   return 0;
 }
@@ -426,7 +426,7 @@ int64_t read_name(Process& p, uint64_t address, uint64_t length, uint32_t* inter
 // in all, or -errno if the first could not go.
 int64_t send_ring(uint64_t link, bool has_to, uint32_t to_interface, uint16_t to_protocol, ConstByteView to_address) {
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return -kEbadf;
+  if (!ipc) [[unlikely]] return -kEbadf;
   int64_t total = 0;
   for (uint32_t frames = 0; frames < 65536; ++frames) {
     uint8_t copy[kHead + kMostData];
@@ -434,7 +434,7 @@ int64_t send_ring(uint64_t link, bool has_to, uint32_t to_interface, uint16_t to
     {
       Locked locked(ipc->sync());
       Socket* socket = socket_of(*ipc, link);
-      if (!socket) return -kEbadf;
+      if (!socket) [[unlikely]] return -kEbadf;
       ConstByteView frame;
       ring::Transmitter::Wrong wrong = ring::Transmitter::Wrong::No;
       if (!socket->transmitter.next(transmit_ring(*socket), socket->transmit_offsets, socket->cooked ? kMostData : kHead + kMostData, socket->skip_wrong, &frame, &wrong)) break;
@@ -470,11 +470,11 @@ allocators::IAllocator* call_memory() {
 uint64_t packet_socket(Process& p, uint64_t type, uint64_t protocol) {
   constexpr uint64_t kNonBlock = 0x800, kCloseOnExec = 0x80000;
   const uint64_t base = type & 0xF, extra = type & ~uint64_t{0xF};
-  if (extra & ~(kNonBlock | kCloseOnExec)) return error(kEinval);
-  if (base != 2 && base != 3) return error(kEsocktnosupport);      // SOCK_DGRAM, SOCK_RAW
-  if (protocol > 0xFFFF) return error(kEinval);
+  if (extra & ~(kNonBlock | kCloseOnExec)) [[unlikely]] return error(kEinval);
+  if (base != 2 && base != 3) [[unlikely]] return error(kEsocktnosupport);      // SOCK_DGRAM, SOCK_RAW
+  if (protocol > 0xFFFF) [[unlikely]] return error(kEinval);
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEnomem);
+  if (!ipc) [[unlikely]] return error(kEnomem);
   UnixSocketManager::set_link_release_hook(UnixType::Packet, socket_gone);
   uint64_t link = 0;
   {
@@ -482,7 +482,7 @@ uint64_t packet_socket(Process& p, uint64_t type, uint64_t protocol) {
     Socket* socket = nullptr;
     for (Socket& candidate : ipc->packet_sockets)
       if (!candidate.used) { socket = &candidate; break; }
-    if (!socket) return error(kEmfile);
+    if (!socket) [[unlikely]] return error(kEmfile);
     const uint16_t sequence = socket->sequence;
     *socket = Socket();
     socket->sequence = sequence;
@@ -510,18 +510,18 @@ bool packet_descriptor(Process& p, uint64_t fd, uint64_t* link, bool* non_blocki
 
 // bind(): the interface to listen on (0: every one) and, if it names one, the protocol.
 uint64_t packet_bind(Process& p, uint64_t link, uint64_t address, uint64_t length) {
-  if (length < kNameSize) return error(kEinval);
+  if (length < kNameSize) [[unlikely]] return error(kEinval);
   uint32_t interface = 0, hardware_size = 0;
   uint16_t protocol = 0;
   uint8_t hardware[8];
-  if (const int64_t r = read_name(p, address, length, &interface, &protocol, ByteView(hardware), &hardware_size); r < 0) return error(-r);
-  if (interface != 0 && !known_interface(interface)) return error(kEnodev);
+  if (const int64_t r = read_name(p, address, length, &interface, &protocol, ByteView(hardware), &hardware_size); r < 0) [[unlikely]] return error(-r);
+  if (interface != 0 && !known_interface(interface)) [[unlikely]] return error(kEnodev);
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEbadf);
+  if (!ipc) [[unlikely]] return error(kEbadf);
   Locked locked(ipc->sync());
   Socket* socket = socket_of(*ipc, link);
-  if (!socket) return error(kEbadf);
-  if (socket->fanout >= 0) return error(kEinval);      // (a group's members listen to the same thing: no more binding)
+  if (!socket) [[unlikely]] return error(kEbadf);
+  if (socket->fanout >= 0) [[unlikely]] return error(kEinval);      // (a group's members listen to the same thing: no more binding)
   socket->interface = interface;
   if (protocol != 0) socket->protocol = protocol;
   listen(*socket);
@@ -530,7 +530,7 @@ uint64_t packet_bind(Process& p, uint64_t link, uint64_t address, uint64_t lengt
 
 uint64_t packet_sendto(Process& p, uint64_t link, uint64_t buffer, uint64_t length, uint64_t flags, uint64_t address, uint64_t address_length) {
   (void)flags;
-  if (length > kHead + kMostData) return error(kEmsgsize);
+  if (length > kHead + kMostData) [[unlikely]] return error(kEmsgsize);
   uint32_t interface = 0, hardware_size = 0;
   uint16_t protocol = 0;
   uint8_t hardware[8] = {};
@@ -541,7 +541,7 @@ uint64_t packet_sendto(Process& p, uint64_t link, uint64_t buffer, uint64_t leng
     return sent < 0 ? error(-sent) : uint64_t(sent);
   }
   uint8_t data[kHead + kMostData];
-  if (length != 0 && !p.read_user(buffer, ByteView(data).first(length))) return error(kEfault);
+  if (length != 0 && !p.read_user(buffer, ByteView(data).first(length))) [[unlikely]] return error(kEfault);
   const int64_t sent = send_frame(link, ConstByteView(data).first(length), address != 0, interface, protocol, ConstByteView(hardware).first(hardware_size));
   return sent < 0 ? error(-sent) : uint64_t(sent);
 }
@@ -551,7 +551,7 @@ uint64_t packet_sendto(Process& p, uint64_t link, uint64_t buffer, uint64_t leng
 uint64_t packet_sendmsg(Process& p, uint64_t link, uint64_t message, uint64_t flags) {
   (void)flags;
   uint8_t raw[56];
-  if (!p.read_user(message, ByteView(raw))) return error(kEfault);
+  if (!p.read_user(message, ByteView(raw))) [[unlikely]] return error(kEfault);
   ByteReader in{ConstByteView(raw)};
   const uint64_t name = in.le64();
   const uint32_t name_length = in.le32();
@@ -567,7 +567,7 @@ uint64_t packet_sendmsg(Process& p, uint64_t link, uint64_t message, uint64_t fl
     return sent < 0 ? error(-sent) : uint64_t(sent);
   }
   allocators::IAllocator* allocator = call_memory();
-  if (!allocator) return error(kEnomem);
+  if (!allocator) [[unlikely]] return error(kEnomem);
   ByteBuffer data(*allocator);
   if (const int64_t r = gather_vectors(p, vectors, count, kHead + kMostData, &data); r < 0) return error(-r);
   const int64_t sent = send_frame(link, data.view(), name != 0, interface, protocol, ConstByteView(hardware).first(hardware_size));
@@ -576,29 +576,29 @@ uint64_t packet_sendmsg(Process& p, uint64_t link, uint64_t message, uint64_t fl
 
 uint64_t packet_recvfrom(Process& p, uint64_t link, bool non_blocking, uint64_t buffer, uint64_t length, uint64_t flags, uint64_t address, uint64_t length_at) {
   allocators::IAllocator* allocator = call_memory();
-  if (!allocator) return error(kEnomem);
+  if (!allocator) [[unlikely]] return error(kEnomem);
   uint32_t room = 0;
-  if (address != 0 && length_at != 0 && !read_u32(p, length_at, &room)) return error(kEfault);
+  if (address != 0 && length_at != 0 && !read_u32(p, length_at, &room)) [[unlikely]] return error(kEfault);
   UniquePointer<Frame> frame = UniquePointer<Frame>::make(*allocator);
-  if (!frame) return error(kEnomem);
+  if (!frame) [[unlikely]] return error(kEnomem);
   Socket settings;
   if (const int64_t r = receive_frame(p, link, non_blocking, flags, frame.get(), &settings); r < 0) return error(-r);
   const ConstByteView data = shown(settings, *frame);
   const uint64_t kept = frame->kept < data.size() ? frame->kept : data.size(), copied = kept < length ? kept : length;
-  if (copied != 0 && !p.write_user(buffer, data.first(copied))) return error(kEfault);
+  if (copied != 0 && !p.write_user(buffer, data.first(copied))) [[unlikely]] return error(kEfault);
   if (address != 0 && length_at != 0) {
     uint8_t name[kNameSize];
     name_of(*frame, ByteView(name));
     const uint64_t n = room < kNameSize ? room : kNameSize;
-    if (n != 0 && !p.write_user(address, ConstByteView(name).first(n))) return error(kEfault);
-    if (!p.write_user_u32(length_at, uint32_t(kNameSize))) return error(kEfault);
+    if (n != 0 && !p.write_user(address, ConstByteView(name).first(n))) [[unlikely]] return error(kEfault);
+    if (!p.write_user_u32(length_at, uint32_t(kNameSize))) [[unlikely]] return error(kEfault);
   }
   return (flags & kMsgTrunc) ? data.size() : copied;      // (MSG_TRUNC asks for the frame's real size)
 }
 
 uint64_t packet_recvmsg(Process& p, uint64_t link, bool non_blocking, uint64_t message, uint64_t flags) {
   uint8_t raw[56];
-  if (!p.read_user(message, ByteView(raw))) return error(kEfault);
+  if (!p.read_user(message, ByteView(raw))) [[unlikely]] return error(kEfault);
   ByteReader in{ConstByteView(raw)};
   const uint64_t name = in.le64();
   const uint32_t name_room = in.le32();
@@ -607,20 +607,20 @@ uint64_t packet_recvmsg(Process& p, uint64_t link, bool non_blocking, uint64_t m
   const int64_t room = vectors_room(p, vectors, count, 65536);
   if (room < 0) return error(-room);
   allocators::IAllocator* allocator = call_memory();
-  if (!allocator) return error(kEnomem);
+  if (!allocator) [[unlikely]] return error(kEnomem);
   UniquePointer<Frame> frame = UniquePointer<Frame>::make(*allocator);
-  if (!frame) return error(kEnomem);
+  if (!frame) [[unlikely]] return error(kEnomem);
   Socket settings;
   if (const int64_t r = receive_frame(p, link, non_blocking, flags, frame.get(), &settings); r < 0) return error(-r);
   const ConstByteView data = shown(settings, *frame);
   const uint64_t kept = frame->kept < data.size() ? frame->kept : data.size(), copied = kept < uint64_t(room) ? kept : uint64_t(room);
-  if (!scatter_vectors(p, vectors, count, data.first(copied))) return error(kEfault);
+  if (!scatter_vectors(p, vectors, count, data.first(copied))) [[unlikely]] return error(kEfault);
   if (name != 0) {
     uint8_t bytes[kNameSize];
     name_of(*frame, ByteView(bytes));
     const uint64_t n = name_room < kNameSize ? name_room : kNameSize;
-    if (n != 0 && !p.write_user(name, ConstByteView(bytes).first(n))) return error(kEfault);
-    if (!p.write_user_u32(message + 8, uint32_t(kNameSize))) return error(kEfault);
+    if (n != 0 && !p.write_user(name, ConstByteView(bytes).first(n))) [[unlikely]] return error(kEfault);
+    if (!p.write_user_u32(message + 8, uint32_t(kNameSize))) [[unlikely]] return error(kEfault);
   }
   uint32_t out_flags = copied < data.size() ? uint32_t(kMsgTrunc) : 0;
   ByteBuffer ancillary(*allocator);
@@ -637,33 +637,33 @@ uint64_t packet_recvmsg(Process& p, uint64_t link, bool non_blocking, uint64_t m
     w.le16(0);
     w.le16(0);
     bool cut = false;
-    if (!add_control_message(ancillary, control != 0 ? control_capacity : 0, 263 /* SOL_PACKET */, 8 /* PACKET_AUXDATA */, ConstByteView(aux), &cut)) return error(kEnomem);
+    if (!add_control_message(ancillary, control != 0 ? control_capacity : 0, 263 /* SOL_PACKET */, 8 /* PACKET_AUXDATA */, ConstByteView(aux), &cut)) [[unlikely]] return error(kEnomem);
     if (cut) out_flags |= uint32_t(kMsgCtrunc);
-    if (ancillary.size() != 0 && !p.write_user(control, ancillary.view())) return error(kEfault);
+    if (ancillary.size() != 0 && !p.write_user(control, ancillary.view())) [[unlikely]] return error(kEfault);
   }
-  if (!p.write_user_u64(message + 40, ancillary.size()) || !p.write_user_u32(message + 48, out_flags)) return error(kEfault);
+  if (!p.write_user_u64(message + 40, ancillary.size()) || !p.write_user_u32(message + 48, out_flags)) [[unlikely]] return error(kEfault);
   return (flags & kMsgTrunc) ? data.size() : copied;
 }
 
 uint64_t packet_vector_io(Process& p, uint64_t link, bool non_blocking, uint64_t vectors, uint64_t count, bool write) {
   allocators::IAllocator* allocator = call_memory();
-  if (!allocator) return error(kEnomem);
+  if (!allocator) [[unlikely]] return error(kEnomem);
   if (write && has_transmit_ring(link)) {
     const int64_t sent = send_ring(link, false, 0, 0, ConstByteView());
     return sent < 0 ? error(-sent) : uint64_t(sent);
   }
   if (write) {
     ByteBuffer data(*allocator);
-    if (const int64_t r = gather_vectors(p, vectors, count, kHead + kMostData, &data); r < 0) return error(-r);
+    if (const int64_t r = gather_vectors(p, vectors, count, kHead + kMostData, &data); r < 0) [[unlikely]] return error(-r);
     const int64_t sent = send_frame(link, data.view(), false, 0, 0, ConstByteView());
     return sent < 0 ? error(-sent) : uint64_t(sent);
   }
   const int64_t room = vectors_room(p, vectors, count, 65536);
-  if (room < 0) return error(-room);
+  if (room < 0) [[unlikely]] return error(-room);
   UniquePointer<Frame> frame = UniquePointer<Frame>::make(*allocator);
-  if (!frame) return error(kEnomem);
+  if (!frame) [[unlikely]] return error(kEnomem);
   Socket settings;
-  if (const int64_t r = receive_frame(p, link, non_blocking, 0, frame.get(), &settings); r < 0) return error(-r);
+  if (const int64_t r = receive_frame(p, link, non_blocking, 0, frame.get(), &settings); r < 0) [[unlikely]] return error(-r);
   const ConstByteView data = shown(settings, *frame);
   const uint64_t kept = frame->kept < data.size() ? frame->kept : data.size(), copied = kept < uint64_t(room) ? kept : uint64_t(room);
   return scatter_vectors(p, vectors, count, data.first(copied)) ? copied : error(kEfault);
@@ -672,16 +672,16 @@ uint64_t packet_vector_io(Process& p, uint64_t link, bool non_blocking, uint64_t
 // getsockname(): the interface and protocol the socket listens to, and that interface's hardware address.
 uint64_t packet_getsockname(Process& p, uint64_t link, uint64_t address, uint64_t length_at) {
   uint32_t room = 0;
-  if (!read_u32(p, length_at, &room)) return error(kEfault);
-  if (int32_t(room) < 0) return error(kEinval);
+  if (!read_u32(p, length_at, &room)) [[unlikely]] return error(kEfault);
+  if (int32_t(room) < 0) [[unlikely]] return error(kEinval);
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEbadf);
+  if (!ipc) [[unlikely]] return error(kEbadf);
   uint32_t interface = 0;
   uint16_t protocol = 0;
   {
     Locked locked(ipc->sync());
     const Socket* socket = socket_of(*ipc, link);
-    if (!socket) return error(kEbadf);
+    if (!socket) [[unlikely]] return error(kEbadf);
     interface = socket->interface;
     protocol = socket->protocol;
   }
@@ -700,7 +700,7 @@ uint64_t packet_getsockname(Process& p, uint64_t link, uint64_t address, uint64_
   w.u8(on ? 6 : 0);
   if (on) w.bytes(ConstByteView(on->mac));
   const uint64_t size = on ? 18 : 12, n = room < size ? room : size;      // (up to the end of the address, as Linux counts it)
-  if (n != 0 && !p.write_user(address, ConstByteView(raw).first(n))) return error(kEfault);
+  if (n != 0 && !p.write_user(address, ConstByteView(raw).first(n))) [[unlikely]] return error(kEfault);
   return p.write_user_u32(length_at, uint32_t(size)) ? 0 : error(kEfault);
 }
 
@@ -714,30 +714,30 @@ constexpr uint64_t kLargestRing = 64ull << 20;
 }  // namespace
 
 uint64_t packet_setsockopt(Process& p, uint64_t link, uint64_t level, uint64_t name, uint64_t value, uint64_t length) {
-  if (int32_t(length) < 0) return error(kEinval);
+  if (int32_t(length) < 0) [[unlikely]] return error(kEinval);
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEbadf);
+  if (!ipc) [[unlikely]] return error(kEbadf);
   uint8_t raw[16] = {};
   const uint64_t take = length < sizeof(raw) ? length : sizeof(raw);
-  if (take != 0 && !p.read_user(value, ByteView(raw).first(take))) return error(kEfault);
+  if (take != 0 && !p.read_user(value, ByteView(raw).first(take))) [[unlikely]] return error(kEfault);
   ByteReader in{ConstByteView(raw)};
   const uint32_t number = in.le32();
   if (level == kSolSocket && name == kSoAttachFilter) {
     // struct sock_fprog: len (2: instructions, and 6 of padding), filter (8: where they are). The program is checked before it is taken.
-    if (length < 16) return error(kEinval);
+    if (length < 16) [[unlikely]] return error(kEinval);
     ByteReader program{ConstByteView(raw)};
     const uint16_t count = program.le16();
     program.skip(6);
     const uint64_t at = program.le64();
-    if (count == 0 || count > bpf::kMostInstructions) return error(kEinval);
+    if (count == 0 || count > bpf::kMostInstructions) [[unlikely]] return error(kEinval);
     UniquePointer<ByteBuffer> filter = UniquePointer<ByteBuffer>::make(ipc->allocator(), ipc->allocator());
-    if (!filter || !filter->put_zeros(uint64_t{count} * bpf::kInstructionSize)) return error(kEnomem);
-    if (!p.read_user(at, filter->writable_view())) return error(kEfault);
-    if (!bpf::valid(filter->view())) return error(kEinval);
+    if (!filter || !filter->put_zeros(uint64_t{count} * bpf::kInstructionSize)) [[unlikely]] return error(kEnomem);
+    if (!p.read_user(at, filter->writable_view())) [[unlikely]] return error(kEfault);
+    if (!bpf::valid(filter->view())) [[unlikely]] return error(kEinval);
     Locked locked(ipc->sync());
     Socket* socket = socket_of(*ipc, link);
-    if (!socket) return error(kEbadf);
-    if (socket->locked_filter) return error(kEperm);
+    if (!socket) [[unlikely]] return error(kEbadf);
+    if (socket->locked_filter) [[unlikely]] return error(kEperm);
     socket->filter = static_cast<UniquePointer<ByteBuffer>&&>(filter);
     return 0;
   }
@@ -751,52 +751,52 @@ uint64_t packet_setsockopt(Process& p, uint64_t link, uint64_t level, uint64_t n
     uint32_t interface = 0;
     for (uint32_t i = 0; i < network.count && size != 0; ++i)
       if (StringView(network.interfaces[i].name, network.interfaces[i].name_size) == StringView(text, size)) interface = network.interfaces[i].index;
-    if (size != 0 && interface == 0) return error(kEnodev);
+    if (size != 0 && interface == 0) [[unlikely]] return error(kEnodev);
     Locked locked(ipc->sync());
     Socket* socket = socket_of(*ipc, link);
-    if (!socket) return error(kEbadf);
+    if (!socket) [[unlikely]] return error(kEbadf);
     socket->interface = interface;
     listen(*socket);
     return 0;
   }
   Locked locked(ipc->sync());
   Socket* socket = socket_of(*ipc, link);
-  if (!socket) return error(kEbadf);
+  if (!socket) [[unlikely]] return error(kEbadf);
   if (level == kSolSocket) {
     switch (name) {
-      case kSoSndBuf: case kSoSndBufForce: if (length < 4) return error(kEinval); socket->send_buffer = number > 0x3FFFFFFF ? 0x7FFFFFFE : (number < 2304 ? 4608 : number * 2); return 0;
-      case kSoRcvBuf: case kSoRcvBufForce: if (length < 4) return error(kEinval); socket->receive_buffer = number > 0x3FFFFFFF ? 0x7FFFFFFE : (number < 1152 ? 2304 : number * 2); return 0;
+      case kSoSndBuf: case kSoSndBufForce: if (length < 4) [[unlikely]] return error(kEinval); socket->send_buffer = number > 0x3FFFFFFF ? 0x7FFFFFFE : (number < 2304 ? 4608 : number * 2); return 0;
+      case kSoRcvBuf: case kSoRcvBufForce: if (length < 4) [[unlikely]] return error(kEinval); socket->receive_buffer = number > 0x3FFFFFFF ? 0x7FFFFFFE : (number < 1152 ? 2304 : number * 2); return 0;
       case kSoRcvTimeo: case kSoRcvTimeoNew: {      // struct timeval: seconds and microseconds (zero: for ever)
-        if (length < 16) return error(kEinval);
+        if (length < 16) [[unlikely]] return error(kEinval);
         ByteReader time{ConstByteView(raw)};
         const uint64_t seconds = time.le64(), micro = time.le64();
-        if (micro >= 1000000) return error(33 /* EDOM */);
+        if (micro >= 1000000) [[unlikely]] return error(33 /* EDOM */);
         const uint64_t ns = int64_t(seconds) < 0 ? 0 : (seconds > 9000000000ull ? ~uint64_t{0} : seconds * 1000000000ull + micro * 1000);
         socket->receive_timeout_ns = ns == 0 ? ~uint64_t{0} : ns;
         return 0;
       }
       case kSoDetachFilter:
-        if (length < 4) return error(kEinval);
-        if (socket->locked_filter) return error(kEperm);
+        if (length < 4) [[unlikely]] return error(kEinval);
+        if (socket->locked_filter) [[unlikely]] return error(kEperm);
         if (!socket->filter) return error(kEnoent);
         socket->filter = UniquePointer<ByteBuffer>();
         return 0;
-      case kSoLockFilter: if (length < 4) return error(kEinval); if (socket->locked_filter && number == 0) return error(kEperm); socket->locked_filter = number != 0; return 0;
+      case kSoLockFilter: if (length < 4) [[unlikely]] return error(kEinval); if (socket->locked_filter && number == 0) [[unlikely]] return error(kEperm); socket->locked_filter = number != 0; return 0;
       case kSoBroadcast: case kSoPriority: case kSoMark: return length < 4 ? error(kEinval) : 0;      // (taken; nothing here depends on them)
       default: return error(kEnoprotoopt);
     }
   }
-  if (level != kSolPacket) return error(kEnoprotoopt);
+  if (level != kSolPacket) [[unlikely]] return error(kEnoprotoopt);
   switch (name) {
     case kAddMembership: case kDropMembership: {
       // struct packet_mreq: mr_ifindex (4), mr_type (2), mr_alen (2), mr_address (8). Promiscuous mode (PACKET_MR_PROMISC), every multicast frame
       // (PACKET_MR_ALLMULTI), one multicast group or one more unicast address (PACKET_MR_MULTICAST, PACKET_MR_UNICAST), on one interface. The same
       // thing asked for twice is counted twice. As on Linux, a kind nobody knows is kept and changes nothing, and so does dropping what was not added.
-      if (length < 16) return error(kEinval);
+      if (length < 16) [[unlikely]] return error(kEinval);
       ByteReader request{ConstByteView(raw)};
       const uint32_t interface = request.le32();
       const uint16_t type = request.le16(), address_size = request.le16();
-      if (address_size > 8) return error(kEinval);
+      if (address_size > 8) [[unlikely]] return error(kEinval);
       const ConstByteView address = ConstByteView(raw).subview(8, address_size);
       Socket::Membership* found = nullptr;
       Socket::Membership* free = nullptr;
@@ -810,9 +810,9 @@ uint64_t packet_setsockopt(Process& p, uint64_t link, uint64_t level, uint64_t n
       } else if (found) {
         ++found->count;
       } else {
-        if (!known_interface(interface)) return error(kEnodev);
-        if ((type == 0 || type == 3) && address_size != 6) return error(kEinval);      // (an Ethernet address is six bytes)
-        if (!free) return error(kEnobufs);
+        if (!known_interface(interface)) [[unlikely]] return error(kEnodev);
+        if ((type == 0 || type == 3) && address_size != 6) [[unlikely]] return error(kEinval);      // (an Ethernet address is six bytes)
+        if (!free) [[unlikely]] return error(kEnobufs);
         free->count = 1;
         free->interface = interface;
         free->type = type;
@@ -822,19 +822,19 @@ uint64_t packet_setsockopt(Process& p, uint64_t link, uint64_t level, uint64_t n
       apply_memberships(*socket);
       return 0;
     }
-    case kAuxData: if (length < 4) return error(kEinval); socket->aux_data = number != 0; return 0;
-    case kIgnoreOutgoing: if (length < 4) return error(kEinval); socket->ignore_outgoing = number != 0; listen(*socket); return 0;
-    case kLoss: if (length < 4) return error(kEinval); socket->skip_wrong = number != 0; return 0;
+    case kAuxData: if (length < 4) [[unlikely]] return error(kEinval); socket->aux_data = number != 0; return 0;
+    case kIgnoreOutgoing: if (length < 4) [[unlikely]] return error(kEinval); socket->ignore_outgoing = number != 0; listen(*socket); return 0;
+    case kLoss: if (length < 4) [[unlikely]] return error(kEinval); socket->skip_wrong = number != 0; return 0;
     case kQdiscBypass: case kCopyThreshold: case kTimestamp: return length < 4 ? error(kEinval) : 0;      // (taken)
-    case kTransmitOffsets: if (length < 4) return error(kEinval); socket->transmit_offsets = number != 0; return 0;
+    case kTransmitOffsets: if (length < 4) [[unlikely]] return error(kEinval); socket->transmit_offsets = number != 0; return 0;
     // PACKET_VERSION and PACKET_RESERVE say how a ring is laid out: only while there is none
     case kVersion:
-      if (length < 4 || number > 2) return error(kEinval);
+      if (length < 4 || number > 2) [[unlikely]] return error(kEinval);
       if (socket->receive_block || socket->transmit_block) return error(kEbusy);
       socket->version = uint8_t(number);
       return 0;
     case kReserve:
-      if (length < 4 || number > 0xFFFF) return error(kEinval);
+      if (length < 4 || number > 0xFFFF) [[unlikely]] return error(kEinval);
       if (socket->receive_block || socket->transmit_block) return error(kEbusy);
       socket->reserve = number;
       return 0;
@@ -844,9 +844,9 @@ uint64_t packet_setsockopt(Process& p, uint64_t link, uint64_t level, uint64_t n
       const bool transmit = name == kTransmitRing;
       const ring::Version version = ring::Version(socket->version);
       const uint64_t size = version == ring::Version::V3 ? 28 : 16;
-      if (length < size) return error(kEinval);
+      if (length < size) [[unlikely]] return error(kEinval);
       uint8_t bytes[28] = {};
-      if (!p.read_user(value, ByteView(bytes).first(size))) return error(kEfault);
+      if (!p.read_user(value, ByteView(bytes).first(size))) [[unlikely]] return error(kEfault);
       ByteReader request{ConstByteView(bytes)};
       ring::Request r;
       r.block_size = request.le32();
@@ -859,16 +859,16 @@ uint64_t packet_setsockopt(Process& p, uint64_t link, uint64_t level, uint64_t n
       BlockRef& block = transmit ? socket->transmit_block : socket->receive_block;
       if (block && block.get()->uses() > 1) return error(kEbusy);
       if (r.block_count == 0) {
-        if (r.frame_count != 0) return error(kEinval);
+        if (r.frame_count != 0) [[unlikely]] return error(kEinval);
         block.reset();
         (transmit ? socket->transmit_request : socket->receive_request) = ring::Request();
         return 0;
       }
-      if (transmit && version == ring::Version::V3 && (r.retire_ms != 0 || r.private_size != 0 || r.features != 0)) return error(kEinval);
-      if (!ring::valid(version, r, transmit ? 0 : socket->reserve)) return error(kEinval);
-      if (r.bytes() > kLargestRing) return error(kEnomem);
+      if (transmit && version == ring::Version::V3 && (r.retire_ms != 0 || r.private_size != 0 || r.features != 0)) [[unlikely]] return error(kEinval);
+      if (!ring::valid(version, r, transmit ? 0 : socket->reserve)) [[unlikely]] return error(kEinval);
+      if (r.bytes() > kLargestRing) [[unlikely]] return error(kEnomem);
       BlockRef made(MemoryBlock::make(ipc->allocator(), r.bytes()));
-      if (!made) return error(kEnomem);
+      if (!made) [[unlikely]] return error(kEnomem);
       block = static_cast<BlockRef&&>(made);
       if (transmit) {
         socket->transmit_request = r;
@@ -883,24 +883,24 @@ uint64_t packet_setsockopt(Process& p, uint64_t link, uint64_t level, uint64_t n
     case kFanout: {
       // An int: the group's number in the low half, how frames are shared out and flags in the high half; or struct fanout_args, which adds the most
       // members the group may have. A new number makes a group; a known one is joined if everything about it is the same.
-      if (length < 4) return error(kEinval);
+      if (length < 4) [[unlikely]] return error(kEinval);
       const uint16_t id = uint16_t(number), type_flags = uint16_t(number >> 16), flags = type_flags & 0xFF00;
       const uint8_t type = uint8_t(type_flags);
       uint32_t most = LinuxIpcManager::kPacketSockets;
       if (length >= 8) {
         ByteReader more{ConstByteView(raw).subview(4, 4)};
         const uint32_t asked = more.le32();
-        if (asked > 65536) return error(kEinval);
+        if (asked > 65536) [[unlikely]] return error(kEinval);
         if (asked != 0 && asked < most) most = asked;
       }
-      if (type > kFanoutCbpf + 1 || (flags & ~(kFanoutFlagRollover | kFanoutFlagUniqueId | kFanoutFlagIgnoreOutgoing | kFanoutFlagDefragment)) != 0) return error(kEinval);
-      if (type == kFanoutCbpf + 1) return error(kEinval);      // PACKET_FANOUT_EBPF: there are no such programs here
-      if (type == kFanoutRollover && (flags & kFanoutFlagRollover)) return error(kEinval);
-      if (socket->fanout >= 0) return error(kEalready);
-      if (socket->protocol == 0) return error(kEinval);      // (a socket that listens for nothing has nothing to share)
+      if (type > kFanoutCbpf + 1 || (flags & ~(kFanoutFlagRollover | kFanoutFlagUniqueId | kFanoutFlagIgnoreOutgoing | kFanoutFlagDefragment)) != 0) [[unlikely]] return error(kEinval);
+      if (type == kFanoutCbpf + 1) [[unlikely]] return error(kEinval);      // PACKET_FANOUT_EBPF: there are no such programs here
+      if (type == kFanoutRollover && (flags & kFanoutFlagRollover)) [[unlikely]] return error(kEinval);
+      if (socket->fanout >= 0) [[unlikely]] return error(kEalready);
+      if (socket->protocol == 0) [[unlikely]] return error(kEinval);      // (a socket that listens for nothing has nothing to share)
       LinuxIpcManager::PacketFanout* group = nullptr;
       if (flags & kFanoutFlagUniqueId) {      // the kernel picks a number nobody uses
-        if (id != 0) return error(kEinval);
+        if (id != 0) [[unlikely]] return error(kEinval);
         for (uint32_t candidate = 0; candidate < 65536 && !group; ++candidate) {      // (from 0, as Linux counts)
           bool taken = false;
           for (const LinuxIpcManager::PacketFanout& other : ipc->packet_fanouts) taken = taken || (other.used && other.id == candidate);
@@ -909,17 +909,17 @@ uint64_t packet_setsockopt(Process& p, uint64_t link, uint64_t level, uint64_t n
             if (!free.used && !group) { group = &free; group->id = uint16_t(candidate); }
           break;
         }
-        if (!group) return error(kEnospc);
+        if (!group) [[unlikely]] return error(kEnospc);
       } else {
         for (LinuxIpcManager::PacketFanout& other : ipc->packet_fanouts)
           if (other.used && other.id == id) group = &other;
         if (group) {
-          if (group->type != type || group->flags != (flags & ~kFanoutFlagUniqueId) || group->protocol != socket->protocol || group->interface != socket->interface) return error(kEinval);
-          if (group->count >= group->most || group->count >= LinuxIpcManager::kPacketSockets) return error(kEnospc);
+          if (group->type != type || group->flags != (flags & ~kFanoutFlagUniqueId) || group->protocol != socket->protocol || group->interface != socket->interface) [[unlikely]] return error(kEinval);
+          if (group->count >= group->most || group->count >= LinuxIpcManager::kPacketSockets) [[unlikely]] return error(kEnospc);
         } else {
           for (LinuxIpcManager::PacketFanout& free : ipc->packet_fanouts)
             if (!free.used && !group) { group = &free; group->id = id; }
-          if (!group) return error(kEnospc);
+          if (!group) [[unlikely]] return error(kEnospc);
         }
       }
       if (!group->used) {
@@ -940,18 +940,18 @@ uint64_t packet_setsockopt(Process& p, uint64_t link, uint64_t level, uint64_t n
       return 0;
     }
     case kFanoutData: {      // PACKET_FANOUT_CBPF's program (struct sock_fprog, as SO_ATTACH_FILTER takes): the member is its answer modulo how many there are
-      if (socket->fanout < 0) return error(kEinval);
+      if (socket->fanout < 0) [[unlikely]] return error(kEinval);
       LinuxIpcManager::PacketFanout& group = ipc->packet_fanouts[socket->fanout];
-      if (group.type != kFanoutCbpf || length < 16) return error(kEinval);
+      if (group.type != kFanoutCbpf || length < 16) [[unlikely]] return error(kEinval);
       ByteReader program{ConstByteView(raw)};
       const uint16_t count = program.le16();
       program.skip(6);
       const uint64_t at = program.le64();
-      if (count == 0 || count > bpf::kMostInstructions) return error(kEinval);
+      if (count == 0 || count > bpf::kMostInstructions) [[unlikely]] return error(kEinval);
       UniquePointer<ByteBuffer> chooser = UniquePointer<ByteBuffer>::make(ipc->allocator(), ipc->allocator());
-      if (!chooser || !chooser->put_zeros(uint64_t{count} * bpf::kInstructionSize)) return error(kEnomem);
-      if (!p.read_user(at, chooser->writable_view())) return error(kEfault);
-      if (!bpf::valid(chooser->view())) return error(kEinval);
+      if (!chooser || !chooser->put_zeros(uint64_t{count} * bpf::kInstructionSize)) [[unlikely]] return error(kEnomem);
+      if (!p.read_user(at, chooser->writable_view())) [[unlikely]] return error(kEfault);
+      if (!bpf::valid(chooser->view())) [[unlikely]] return error(kEinval);
       group.chooser = static_cast<UniquePointer<ByteBuffer>&&>(chooser);
       return 0;
     }
@@ -961,18 +961,18 @@ uint64_t packet_setsockopt(Process& p, uint64_t link, uint64_t level, uint64_t n
 
 uint64_t packet_getsockopt(Process& p, uint64_t link, uint64_t level, uint64_t name, uint64_t value, uint64_t length_at) {
   uint32_t room = 0;
-  if (!read_u32(p, length_at, &room)) return error(kEfault);
-  if (int32_t(room) < 0) return error(kEinval);
+  if (!read_u32(p, length_at, &room)) [[unlikely]] return error(kEfault);
+  if (int32_t(room) < 0) [[unlikely]] return error(kEinval);
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEbadf);
+  if (!ipc) [[unlikely]] return error(kEbadf);
   uint8_t raw[16] = {};
   ByteWriter w{ByteView(raw)};
   uint32_t requested = 0;      // (PACKET_HDRLEN reads a version from where it writes its answer)
-  if (level == kSolPacket && name == kHeaderLength && room >= 4 && !read_u32(p, value, &requested)) return error(kEfault);
+  if (level == kSolPacket && name == kHeaderLength && room >= 4 && !read_u32(p, value, &requested)) [[unlikely]] return error(kEfault);
   {
     Locked locked(ipc->sync());
     Socket* socket = socket_of(*ipc, link);
-    if (!socket) return error(kEbadf);
+    if (!socket) [[unlikely]] return error(kEbadf);
     if (level == kSolSocket) {
       switch (name) {
         case kSoType: w.le32(socket->cooked ? 2 : 3); break;
@@ -1009,7 +1009,7 @@ uint64_t packet_getsockopt(Process& p, uint64_t link, uint64_t level, uint64_t n
         }
         case kTransmitOffsets: w.le32(socket->transmit_offsets ? 1 : 0); break;
         case kHeaderLength: {      // the size of a ring frame's header in the version the program names
-          if (room < 4 || requested > 2) return error(kEinval);
+          if (room < 4 || requested > 2) [[unlikely]] return error(kEinval);
           w.le32(ring::header_size(requested));
           break;
         }
@@ -1025,18 +1025,18 @@ uint64_t packet_getsockopt(Process& p, uint64_t link, uint64_t level, uint64_t n
     }
   }
   const uint64_t n = room < w.position() ? room : w.position();
-  if (n != 0 && !p.write_user(value, ConstByteView(raw).first(n))) return error(kEfault);
+  if (n != 0 && !p.write_user(value, ConstByteView(raw).first(n))) [[unlikely]] return error(kEfault);
   return p.write_user_u32(length_at, uint32_t(n)) ? 0 : error(kEfault);
 }
 
 uint64_t packet_pending(Process& p, uint64_t link, uint64_t argument) {
   LinuxIpcManager* ipc = system_linux_ipc();
-  if (!ipc) return error(kEbadf);
+  if (!ipc) [[unlikely]] return error(kEbadf);
   uint32_t size = 0;
   {
     Locked locked(ipc->sync());
     Socket* socket = socket_of(*ipc, link);
-    if (!socket) return error(kEbadf);
+    if (!socket) [[unlikely]] return error(kEbadf);
     pump_locked(*ipc, *socket, p.host().realtime_ns(), p.host().monotonic_ns());
     if (!socket->receive_block && fetch_locked(*ipc, *socket)) size = uint32_t(shown(*socket, *socket->held).size());
   }

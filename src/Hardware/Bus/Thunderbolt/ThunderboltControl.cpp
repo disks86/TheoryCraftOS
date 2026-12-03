@@ -94,7 +94,7 @@ bool TbControl::start() {
   if (buffers_.size() == 0) return false;
   buffers_.fill(0);
   // the transmit ring first: it acknowledges plug events
-  if (!tx_.start(0, 0, 0) || !rx_.start(tb_frame::kFrameBytes, 0xFFFF, 0xFFFF)) {
+  if (!tx_.start(0, 0, 0) || !rx_.start(tb_frame::kFrameBytes, 0xFFFF, 0xFFFF)) [[unlikely]] {
     stop();
     return false;
   }
@@ -254,7 +254,7 @@ TbControl::Result TbControl::wait(uint32_t timeout_us, IThunderboltEvents* event
 
 TbControl::Result TbControl::xdomain_request(ConstByteView request, ByteView response, uint32_t* received, uint32_t timeout_us, IThunderboltEvents* events, TbPacketType send_as) {
   if (!running_) return Result::NotRunning;
-  if (request.size() < 12 || request.size() % 4 != 0) return Result::Failed;
+  if (request.size() < 12 || request.size() % 4 != 0) [[unlikely]] return Result::Failed;
   const uint64_t route = (static_cast<uint64_t>(load_le32(request, 0)) << 32) | load_le32(request, 4);
   pending_ = Pending();
   pending_.active = true;
@@ -262,7 +262,7 @@ TbControl::Result TbControl::xdomain_request(ConstByteView request, ByteView res
   pending_.route = route & ~(1ull << 63);
   pending_.seq = static_cast<uint8_t>((load_le32(request, 8) >> 27) & 3);
   pending_.out = response;
-  if (!send(send_as, request)) {
+  if (!send(send_as, request)) [[unlikely]] {
     pending_ = Pending();
     return Result::Failed;
   }
@@ -280,7 +280,7 @@ TbControl::Result TbControl::icm_request_packets(ConstByteView request, ByteView
                                                          uint32_t* total_packets) {
   if (!running_) return Result::NotRunning;
   uint8_t code = 0;
-  if (!request.try_get(0, &code) || packets == 0 || packets > 32 || packet_bytes == 0 || packet_bytes > tb_frame::kMaxBody || responses.size() / packets < packet_bytes) return Result::Failed;
+  if (!request.try_get(0, &code) || packets == 0 || packets > 32 || packet_bytes == 0 || packet_bytes > tb_frame::kMaxBody || responses.size() / packets < packet_bytes) [[unlikely]] return Result::Failed;
   pending_ = Pending();
   pending_.active = true;
   pending_.config = false;
@@ -288,7 +288,7 @@ TbControl::Result TbControl::icm_request_packets(ConstByteView request, ByteView
   pending_.expected_bytes = packet_bytes;
   pending_.packets = packets;
   pending_.out = responses;
-  if (!send(TbPacketType::IcmCommand, request)) {
+  if (!send(TbPacketType::IcmCommand, request)) [[unlikely]] {
     pending_ = Pending();
     return Result::Failed;
   }
@@ -304,7 +304,7 @@ TbControl::Result TbControl::config_request(bool write, uint64_t route, uint32_t
   ConfigError local;
   if (!error) error = &local;
   *error = ConfigError();
-  if (count == 0 || count > kMaxConfigWords || offset > 0x1FFF || port > 0x3F || route >> 54 != 0 || (write && data.size() < count) || (!write && out.size() < count)) return Result::Failed;
+  if (count == 0 || count > kMaxConfigWords || offset > 0x1FFF || port > 0x3F || route >> 54 != 0 || (write && data.size() < count) || (!write && out.size() < count)) [[unlikely]] return Result::Failed;
   Result result = Result::Timeout;
   for (uint32_t attempt = 0; attempt < kConfigRetries && result == Result::Timeout; ++attempt) {
     uint8_t request[tb_frame::kMaxBody];
@@ -314,7 +314,7 @@ TbControl::Result TbControl::config_request(bool write, uint64_t route, uint32_t
     writer.le32(offset | (count << 13) | (port << 19) | (static_cast<uint32_t>(space) << 25) | (attempt << 27));
     if (write)
       for (uint32_t i = 0; i < count; ++i) writer.le32(data[i]);
-    if (!writer.ok()) return Result::Failed;
+    if (!writer.ok()) [[unlikely]] return Result::Failed;
     uint8_t reply[tb_frame::kMaxBody];
     pending_ = Pending();
     pending_.active = true;
@@ -324,7 +324,7 @@ TbControl::Result TbControl::config_request(bool write, uint64_t route, uint32_t
     pending_.seq = static_cast<uint8_t>(attempt);
     pending_.expected_bytes = write ? kConfigHeaderBytes : kConfigHeaderBytes + 4 * count;
     pending_.out = ByteView(reply, sizeof reply);
-    if (!send(pending_.request_type, writer.written())) {
+    if (!send(pending_.request_type, writer.written())) [[unlikely]] {
       pending_ = Pending();
       return Result::Failed;
     }
@@ -334,7 +334,7 @@ TbControl::Result TbControl::config_request(bool write, uint64_t route, uint32_t
     if (result != Result::Ok) continue;
     // the reply names the same words
     const uint32_t address = load_le32(ConstByteView(reply, sizeof reply), 8);
-    if ((address & 0x1FFF) != offset || ((address >> 13) & 0x3F) != count || ((address >> 25) & 3) != static_cast<uint32_t>(space)) return Result::Failed;
+    if ((address & 0x1FFF) != offset || ((address >> 13) & 0x3F) != count || ((address >> 25) & 3) != static_cast<uint32_t>(space)) [[unlikely]] return Result::Failed;
     error->response_port = static_cast<uint8_t>((address >> 19) & 0x3F);
     if (!write)
       for (uint32_t i = 0; i < count; ++i) out[i] = load_le32(ConstByteView(reply, sizeof reply), kConfigHeaderBytes + 4ull * i);

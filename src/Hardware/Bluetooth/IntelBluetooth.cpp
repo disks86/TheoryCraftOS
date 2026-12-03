@@ -65,9 +65,9 @@ IntelSetup IntelBluetooth::identify() {
   version_ = IntelVersion();
   name_[0] = 0;
   const uint8_t any = 0xFF;                                        // (the parameter newer controllers want; the older ones answer in the old format anyway)
-  if (controller_.command(kOpIntelReadVersion, ConstByteView(&any, 1)) != HciResult::Ok) return IntelSetup::Failed;
+  if (controller_.command(kOpIntelReadVersion, ConstByteView(&any, 1)) != HciResult::Ok) [[unlikely]] return IntelSetup::Failed;
   const ConstByteView r = controller_.reply();
-  if (r.size() != 10 || r[1] != 0x37) return IntelSetup::UnsupportedVariant;      // (the platform is 0x37; the other answer is the TLV list of the newer controllers)
+  if (r.size() != 10 || r[1] != 0x37) [[unlikely]] return IntelSetup::UnsupportedVariant;      // (the platform is 0x37; the other answer is the TLV list of the newer controllers)
   version_.hw_platform = r[1];
   version_.hw_variant = r[2];
   version_.hw_revision = r[3];
@@ -95,14 +95,14 @@ IntelSetup IntelBluetooth::identify() {
     return IntelSetup::AlreadyRunning;
   }
   // The bootloader: which image does it want?
-  if (controller_.command(kOpIntelReadBootParams) != HciResult::Ok) return IntelSetup::Failed;
+  if (controller_.command(kOpIntelReadBootParams) != HciResult::Ok) [[unlikely]] return IntelSetup::Failed;
   const ConstByteView p = controller_.reply();
-  if (p.size() != kBootParamsSize) return IntelSetup::Failed;
+  if (p.size() != kBootParamsSize) [[unlikely]] return IntelSetup::Failed;
   dev_revid_ = p[4] | (uint32_t{p[5]} << 8);
   bool zero = true;
   for (uint32_t i = 0; i < 6; ++i) zero = zero && p[12 + i] == 0;
   address_valid_ = !zero;
-  if (p[21] != 0) return IntelSetup::UnsupportedVariant;             // limited_cce: a bootloader that does not acknowledge every fragment
+  if (p[21] != 0) [[unlikely]] return IntelSetup::UnsupportedVariant;             // limited_cce: a bootloader that does not acknowledge every fragment
   uint32_t at = 0;
   put_text(name_, sizeof name_, at, "intel/ibt-");
   put_decimal(name_, sizeof name_, at, version_.hw_variant);
@@ -141,8 +141,8 @@ bool IntelBluetooth::wait_flag(const volatile bool* flag, uint32_t timeout_ms) {
 
 IntelSetup IntelBluetooth::load_firmware(ConstByteView image) {
   if (operational()) return IntelSetup::AlreadyRunning;
-  if (name_[0] == 0) return IntelSetup::Failed;                          // identify() has not found a bootloader
-  if (image.size() < kSfiHeader) return IntelSetup::BadFirmware;
+  if (name_[0] == 0) [[unlikely]] return IntelSetup::Failed;                          // identify() has not found a bootloader
+  if (image.size() < kSfiHeader) [[unlikely]] return IntelSetup::BadFirmware;
   // The boot address is in the image's Write Boot Params command (0xFC0E), which the Linux driver finds by walking the commands of the payload; the payload is a run of HCI commands.
   uint32_t boot_address = 0;
   bool found = false;
@@ -150,21 +150,21 @@ IntelSetup IntelBluetooth::load_firmware(ConstByteView image) {
     const uint16_t op = walk.le16();
     const uint8_t length = walk.u8();
     const ConstByteView body = walk.take(length);
-    if (!walk.ok()) return IntelSetup::BadFirmware;                      // a command that runs past the end of the file
+    if (!walk.ok()) [[unlikely]] return IntelSetup::BadFirmware;                      // a command that runs past the end of the file
     if (op == kWriteBootParams) {
-      if (body.size() < 4) return IntelSetup::BadFirmware;
+      if (body.size() < 4) [[unlikely]] return IntelSetup::BadFirmware;
       boot_address = body[0] | (uint32_t{body[1]} << 8) | (uint32_t{body[2]} << 16) | (uint32_t{body[3]} << 24);
       found = true;
     }
   }
-  if (!found) return IntelSetup::BadFirmware;
+  if (!found) [[unlikely]] return IntelSetup::BadFirmware;
 
   download_done_ = download_failed_ = booted_ = false;
   controller_.set_event_hook(&IntelBluetooth::hook, this);
   struct Unhook { HciController& c; ~Unhook() { c.set_event_hook(nullptr, nullptr); } } unhook{controller_};
 
   if (!secure_send(kFragmentInit, image.subview(0, kCssHeader)) || !secure_send(kFragmentPublicKey, image.subview(kPublicKeyAt, kPublicKey)) ||
-      !secure_send(kFragmentSign, image.subview(kSignatureAt, kSignature)))
+      !secure_send(kFragmentSign, image.subview(kSignatureAt, kSignature))) [[unlikely]]
     return IntelSetup::Failed;
   // The payload goes in as data fragments that end on a 4 byte boundary: the file has Intel NOP commands where the commands need padding to get there.
   uint32_t fragment_start = 0, fragment = 0;
@@ -173,20 +173,20 @@ IntelSetup IntelBluetooth::load_firmware(ConstByteView image) {
     fragment = 0;
     bool aligned = false;
     while (!aligned) {
-      if (fragment_start + fragment + 3 > all.size()) return IntelSetup::BadFirmware;
+      if (fragment_start + fragment + 3 > all.size()) [[unlikely]] return IntelSetup::BadFirmware;
       const uint32_t plen = all[fragment_start + fragment + 2];
       fragment += 3 + plen;
-      if (fragment_start + fragment > all.size()) return IntelSetup::BadFirmware;
+      if (fragment_start + fragment > all.size()) [[unlikely]] return IntelSetup::BadFirmware;
       aligned = fragment % 4 == 0;
     }
-    if (!secure_send(kFragmentData, all.subview(fragment_start, fragment))) return IntelSetup::Failed;
+    if (!secure_send(kFragmentData, all.subview(fragment_start, fragment))) [[unlikely]] return IntelSetup::Failed;
     fragment_start += fragment;
   }
   if (!wait_flag(&download_done_, 5000)) return IntelSetup::Timeout;
-  if (download_failed_) return IntelSetup::Failed;
+  if (download_failed_) [[unlikely]] return IntelSetup::Failed;
   const uint8_t reset[8] = {0x00, 0x01, 0x00, 0x01, static_cast<uint8_t>(boot_address), static_cast<uint8_t>(boot_address >> 8), static_cast<uint8_t>(boot_address >> 16),
                             static_cast<uint8_t>(boot_address >> 24)};
-  if (controller_.command(kOpIntelReset, ConstByteView(reset, 8), 3000) != HciResult::Ok) return IntelSetup::Failed;
+  if (controller_.command(kOpIntelReset, ConstByteView(reset, 8), 3000) != HciResult::Ok) [[unlikely]] return IntelSetup::Failed;
   if (!wait_flag(&booted_, 5000)) return IntelSetup::Timeout;
   version_.fw_variant = 0x23;
   return IntelSetup::Ok;

@@ -672,7 +672,7 @@ class X86JitEngine final : public IX86Jit {
 
 SharedPointer<IX86Jit> create_x86_jit(allocators::IAllocator& allocator, jit::ICodeMemory& code_memory, const GuestJitOptions& options) {
   SharedPointer<X86JitEngine> engine = SharedPointer<X86JitEngine>::make(allocator, allocator, code_memory, options);
-  if (!engine || !engine->ok()) return SharedPointer<IX86Jit>();
+  if (!engine || !engine->ok()) [[unlikely]] return SharedPointer<IX86Jit>();
   return SharedPointer<IX86Jit>(engine);
 }
 

@@ -46,7 +46,7 @@ bool normalize(StringView in, String* out) {
     const uint64_t slash = rest.find('/');
     const uint64_t length = slash == StringView::npos ? rest.size() : slash;
     if (length > 0) {
-      if (!out->push_back('/') || !out->append(rest.first(length))) return false;
+      if (!out->push_back('/') || !out->append(rest.first(length))) [[unlikely]] return false;
       any = true;
     }
     rest = slash == StringView::npos ? StringView() : rest.without_prefix(slash + 1);
@@ -296,7 +296,7 @@ bool FileDialog::join(StringView name, String* out) const {
   uint64_t from = 0;
   while (from < name.size() && name[from] == ' ') ++from;
   if (from < name.size() && name[from] == '/') return normalize(name, out);
-  if (!text.assign(folder_.view()) || (folder_.size() > 1 && !text.push_back('/')) || !text.append(name.substr(from))) return false;
+  if (!text.assign(folder_.view()) || (folder_.size() > 1 && !text.push_back('/')) || !text.append(name.substr(from))) [[unlikely]] return false;
   return normalize(text.view(), out);
 }
 

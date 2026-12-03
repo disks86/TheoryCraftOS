@@ -201,14 +201,14 @@ bool Server::make_yuv_dmabuf(Client& c, uint32_t params_id, DmabufParams& p, con
         importable = false;
         break;
       }
-      if (p.planes[i]->map(need).size() < need) {
+      if (p.planes[i]->map(need).size() < need) [[unlikely]] {
         post_error(c, params_id, kParamsOutOfBounds, "a plane is out of the buffer's bounds");
         return false;
       }
     }
   }
   SharedPointer<YuvPicture> picture = importable ? SharedPointer<YuvPicture>::make(allocator_, allocator_) : SharedPointer<YuvPicture>();
-  if (importable && !picture) {
+  if (importable && !picture) [[unlikely]] {
     post_error(c, kDisplayId, kErrorNoMemory, "out of memory");
     return false;
   }

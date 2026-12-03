@@ -46,7 +46,7 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
       if (def->sub == 1) {      // store: memory or the r/m register
         if (memory) {
           if (lane_active) {
-            if (!store(m, memory_address(), e / 8, element(get_vec(reg), e, 0))) return Step::Fault;
+            if (!store(m, memory_address(), e / 8, element(get_vec(reg), e, 0))) [[unlikely]] return Step::Fault;
           }
           return finish();
         }
@@ -58,7 +58,7 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
       }
       if (memory) {
         uint64_t v = 0;
-        if (lane_active && !load(m, memory_address(), e / 8, &v)) return Step::Fault;
+        if (lane_active && !load(m, memory_address(), e / 8, &v)) [[unlikely]] return Step::Fault;
         result.q[0] = 0;
         set_element(result, e, 0, lane_active ? v : (z ? 0 : element(old_dest, e, 0)));
         set_vec(reg, result, 128);
@@ -75,7 +75,7 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
       if (def->sub == 0) {      // xmm <- r/m
         uint64_t v;
         if (memory) {
-          if (!load(m, memory_address(), e / 8, &v)) return Step::Fault;
+          if (!load(m, memory_address(), e / 8, &v)) [[unlikely]] return Step::Fault;
         } else {
           v = get_reg(d_.rm, e / 8);
         }
@@ -86,7 +86,7 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
       if (def->sub == 2) {      // vmovq xmm <- xmm/m64, vmovw xmm <- xmm/m16
         uint64_t v;
         if (memory) {
-          if (!load(m, memory_address(), e / 8, &v)) return Step::Fault;
+          if (!load(m, memory_address(), e / 8, &v)) [[unlikely]] return Step::Fault;
         } else {
           v = get_vec(rm_reg).q[0] & width_mask(e);
         }
@@ -97,12 +97,12 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
       const uint64_t v = get_vec(reg).q[0] & width_mask(e);
       if (def->sub == 1) {      // r/m <- xmm
         if (memory) {
-          if (!store(m, memory_address(), e / 8, v)) return Step::Fault;
+          if (!store(m, memory_address(), e / 8, v)) [[unlikely]] return Step::Fault;
         } else {
           set_reg(d_.rm, e < 32 ? 4 : e / 8, v);      // (vmovw zero-extends into the 32-bit register)
         }
       } else if (memory) {      // vmovq xmm/m64 <- xmm (vmovd xmm/m32 <- xmm)
-        if (!store(m, memory_address(), e / 8, v)) return Step::Fault;
+        if (!store(m, memory_address(), e / 8, v)) [[unlikely]] return Step::Fault;
       } else {
         result.q[0] = v;
         set_vec(rm_reg, result, 128);
@@ -112,9 +112,9 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
     case kDup: {
       if (def->sub == 6 && vl == 128 && memory) {
         uint64_t v;
-        if (!load(m, memory_address(), 8, &v)) return Step::Fault;
+        if (!load(m, memory_address(), 8, &v)) [[unlikely]] return Step::Fault;
         b.q[0] = v;
-      } else if (!ev_read_rm(m, &b, elem, false, false)) {
+      } else if (!ev_read_rm(m, &b, elem, false, false)) [[unlikely]] {
         return Step::Fault;
       }
       for (uint32_t i = 0; i < vl / 64; i += 2) {
@@ -134,16 +134,16 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
     }
     case kMovHL: {
       if (def->sub == 1 || def->sub == 3) {      // stores of the low / high qword
-        if (!memory) return fail(6);
-        if (!store(m, memory_address(), 8, get_vec(reg).q[def->sub == 1 ? 0 : 1])) return Step::Fault;
+        if (!memory) [[unlikely]] return fail(6);
+        if (!store(m, memory_address(), 8, get_vec(reg).q[def->sub == 1 ? 0 : 1])) [[unlikely]] return Step::Fault;
         return finish();
       }
       result = get_vec(vvvv);
       uint64_t v;
       if (memory) {
-        if (!load(m, memory_address(), 8, &v)) return Step::Fault;
+        if (!load(m, memory_address(), 8, &v)) [[unlikely]] return Step::Fault;
       } else {
-        if (ev_.pp != 0) return fail(6);
+        if (ev_.pp != 0) [[unlikely]] return fail(6);
         v = get_vec(rm_reg).q[def->sub == 0 ? 1 : 0];      // vmovhlps takes the high qword, vmovlhps the low one
       }
       result.q[def->sub == 0 ? 0 : 1] = v;
@@ -158,7 +158,7 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
         return finish();
       }
       if (memory) {
-        if (!store(m, memory_address(), e / 8, v)) return Step::Fault;
+        if (!store(m, memory_address(), e / 8, v)) [[unlikely]] return Step::Fault;
       } else {
         set_reg(d_.rm, e == 64 ? 8 : 4, v);
       }
@@ -171,7 +171,7 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
         uint64_t v;
         uint32_t src_index = (imm >> 6) & 3;
         if (memory) {
-          if (!load(m, memory_address(), 4, &v)) return Step::Fault;
+          if (!load(m, memory_address(), 4, &v)) [[unlikely]] return Step::Fault;
           src_index = 0;
         } else {
           v = element(get_vec(rm_reg), 32, src_index);
@@ -184,7 +184,7 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
       }
       uint64_t v;
       if (memory) {
-        if (!load(m, memory_address(), e / 8, &v)) return Step::Fault;
+        if (!load(m, memory_address(), e / 8, &v)) [[unlikely]] return Step::Fault;
       } else {
         v = get_reg(d_.rm, e == 64 ? 8 : 4);
       }
@@ -202,7 +202,7 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
       if (def->sub == 0) {      // vcvtph2ps
         const uint32_t saved = ev_.vl;
         ev_.vl = vl / 2;
-        if (!ev_read_rm(m, &b, 16, false, false)) {
+        if (!ev_read_rm(m, &b, 16, false, false)) [[unlikely]] {
           ev_.vl = saved;
           return Step::Fault;
         }
@@ -226,7 +226,7 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
         set_element(result, 16, i, half::single_to_half(bits, mode, &flags));
       }
       if (memory) {
-        if (!ev_store_vector(m, result, 16, n * 2)) return Step::Fault;
+        if (!ev_store_vector(m, result, 16, n * 2)) [[unlikely]] return Step::Fault;
       } else {
         Vec out = result;
         if (aaa != 0) {
@@ -244,19 +244,19 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
       uint32_t chunk;      // bytes
       Vec src;
       if (def->kind == kBroadcastGpr) {
-        if (memory) return fail(6);
+        if (memory) [[unlikely]] return fail(6);
         chunk = e / 8;
         src.q[0] = get_reg(d_.rm, e == 64 ? 8 : 4);
         src.q[0] &= width_mask(e);
       } else {
         chunk = def->sub & 0x3F;
-        if ((def->sub & 0x80) && !memory) return fail(6);
-        if ((def->sub & 0x40) && vl < 512) return fail(6);
+        if ((def->sub & 0x80) && !memory) [[unlikely]] return fail(6);
+        if ((def->sub & 0x40) && vl < 512) [[unlikely]] return fail(6);
         if (memory) {
           for (uint32_t k = 0; k < chunk; k += 8) {
             const uint32_t n = chunk - k < 8 ? chunk - k : 8;
             uint64_t v;
-            if (!load(m, memory_address() + k, n, &v)) return Step::Fault;
+            if (!load(m, memory_address() + k, n, &v)) [[unlikely]] return Step::Fault;
             src.q[k / 8] = v;
           }
         } else {
@@ -276,7 +276,7 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
       return finish();
     }
     case kShufImm: {
-      if (!ev_read_rm(m, &b, elem, def->tuple == kFull)) return Step::Fault;
+      if (!ev_read_rm(m, &b, elem, def->tuple == kFull)) [[unlikely]] return Step::Fault;
       switch (def->sub) {
         case 0: case 3:      // vpshufd, vpermilps: four dwords of each lane
           for (uint32_t l = 0; l < vl / 128; ++l)
@@ -303,7 +303,7 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
     }
     case kPermute: {
       const Vec index = get_vec(vvvv);
-      if (!ev_read_rm(m, &b, elem, def->tuple == kFull)) return Step::Fault;
+      if (!ev_read_rm(m, &b, elem, def->tuple == kFull)) [[unlikely]] return Step::Fault;
       const uint32_t n = vl / elem;
       for (uint32_t i = 0; i < n; ++i) {
         const uint64_t x = element(index, elem, i);
@@ -323,7 +323,7 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
       return finish();
     }
     case kPermute2: {
-      if (!ev_read_rm(m, &b, elem, def->tuple == kFull)) return Step::Fault;
+      if (!ev_read_rm(m, &b, elem, def->tuple == kFull)) [[unlikely]] return Step::Fault;
       const uint32_t n = vl / elem;
       const Vec first = def->sub == 0 ? get_vec(vvvv) : old_dest, index = def->sub == 0 ? old_dest : get_vec(vvvv);
       for (uint32_t i = 0; i < n; ++i) {
@@ -336,12 +336,12 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
     }
     case kInsert: {
       const uint32_t chunk = def->sub, e = def->elem;
-      if (chunk >= vl_bytes) return fail(6);
+      if (chunk >= vl_bytes) [[unlikely]] return fail(6);
       Vec ins;
       for (uint32_t k = 0; k < chunk; k += 8) {
         uint64_t v;
         if (memory) {
-          if (!load(m, memory_address() + k, 8, &v)) return Step::Fault;
+          if (!load(m, memory_address() + k, 8, &v)) [[unlikely]] return Step::Fault;
         } else {
           v = get_vec(rm_reg).q[k / 8];
         }
@@ -361,14 +361,14 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
       const uint32_t chunk = def->sub, e = def->elem;
       const Vec src = get_vec(reg);
       const uint32_t lanes = vl_bytes / chunk;
-      if (lanes < 2) return fail(6);
+      if (lanes < 2) [[unlikely]] return fail(6);
       const uint32_t from = (imm & (lanes - 1)) * chunk;
       for (uint32_t k = 0; k < chunk; ++k) {
         const uint32_t f = from + k;
         result.q[k / 8] |= ((src.q[f / 8] >> (8 * (f & 7))) & 0xFF) << (8 * (k & 7));
       }
       if (memory) {
-        if (!ev_store_vector(m, result, e, chunk)) return Step::Fault;
+        if (!ev_store_vector(m, result, e, chunk)) [[unlikely]] return Step::Fault;
         return finish();
       }
       Vec out = result;
@@ -382,14 +382,14 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
     }
     case kBlend: {
       a = get_vec(vvvv);
-      if (!ev_read_rm(m, &b, elem, def->tuple == kFull)) return Step::Fault;
+      if (!ev_read_rm(m, &b, elem, def->tuple == kFull)) [[unlikely]] return Step::Fault;
       for (uint32_t i = 0; i < count; ++i) set_element(result, elem, i, (aaa == 0 || active(i)) ? element(b, elem, i) : (z ? 0 : element(a, elem, i)));
       set_vec(reg, result, vl);
       return finish();
     }
     case kAlign: {
       a = get_vec(vvvv);
-      if (!ev_read_rm(m, &b, elem, true)) return Step::Fault;
+      if (!ev_read_rm(m, &b, elem, true)) [[unlikely]] return Step::Fault;
       const uint32_t n = vl / elem;
       for (uint32_t i = 0; i < n; ++i) {
         const uint32_t idx = (i + (imm & (n - 1))) & (2 * n - 1);
@@ -400,7 +400,7 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
     }
     case kShuf128: {
       a = get_vec(vvvv);
-      if (!ev_read_rm(m, &b, elem, true)) return Step::Fault;
+      if (!ev_read_rm(m, &b, elem, true)) [[unlikely]] return Step::Fault;
       const uint32_t lanes = vl / 128;
       for (uint32_t l = 0; l < lanes; ++l) {
         const Vec& from = l < lanes / 2 ? a : b;
@@ -412,7 +412,7 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
       return finish();
     }
     case kIntUnary: {
-      if (!ev_read_rm(m, &b, elem, def->tuple == kFull, true)) return Step::Fault;
+      if (!ev_read_rm(m, &b, elem, def->tuple == kFull, true)) [[unlikely]] return Step::Fault;
       for (uint32_t i = 0; i < count; ++i) {
         const uint64_t x = element(b, elem, i);
         uint64_t r = 0;
@@ -450,7 +450,7 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
         for (uint32_t k = 0; k < src_total; k += 8) {
           const uint32_t cnt = src_total - k < 8 ? src_total - k : 8;
           uint64_t v;
-          if (!load(m, memory_address() + k, cnt, &v)) return Step::Fault;
+          if (!load(m, memory_address() + k, cnt, &v)) [[unlikely]] return Step::Fault;
           src.q[k / 8] = v;
         }
       } else {
@@ -477,7 +477,7 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
       }
       const uint32_t out_bytes = n * dst / 8;
       if (memory) {
-        if (!ev_store_vector(m, result, dst, out_bytes)) return Step::Fault;
+        if (!ev_store_vector(m, result, dst, out_bytes)) [[unlikely]] return Step::Fault;
         return finish();
       }
       Vec out = result;
@@ -512,7 +512,7 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
       }
       if (memory) {
         for (uint32_t i = 0; i < k; ++i)
-          if (!store(m, memory_address() + uint64_t{i} * (elem / 8), elem / 8, element(result, elem, i))) return Step::Fault;
+          if (!store(m, memory_address() + uint64_t{i} * (elem / 8), elem / 8, element(result, elem, i))) [[unlikely]] return Step::Fault;
         return finish();
       }
       Vec out = get_vec(rm_reg);
@@ -531,7 +531,7 @@ X86_64Cpu::Step X86_64Cpu::evex_misc(GuestMemory& m, const EvexOp& defn) {
       if (memory) {
         for (uint32_t i = 0; i < need; ++i) {
           uint64_t v;
-          if (!load(m, memory_address() + uint64_t{i} * (elem / 8), elem / 8, &v)) return Step::Fault;
+          if (!load(m, memory_address() + uint64_t{i} * (elem / 8), elem / 8, &v)) [[unlikely]] return Step::Fault;
           set_element(src, elem, i, v);
         }
       } else {
@@ -558,7 +558,7 @@ namespace emulation {
 X86_64Cpu::Step X86_64Cpu::evex_vsib(GuestMemory& m, const EvexOp& def) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
   const uint8_t modrm = next_u8();
-  if ((modrm >> 6) == 3 || (modrm & 7) != 4) return fail(6);
+  if ((modrm >> 6) == 3 || (modrm & 7) != 4) [[unlikely]] return fail(6);
   const uint32_t mod = modrm >> 6;
   const uint32_t reg = ((modrm >> 3) & 7) | (d_.rex_r ? 8 : 0) | ev_.reg;
   const uint8_t sib = next_u8();
@@ -570,28 +570,28 @@ X86_64Cpu::Step X86_64Cpu::evex_vsib(GuestMemory& m, const EvexOp& def) {
   const uint32_t elem = def.elem, index_bits = def.sub;
   if (mod == 1) disp = signed_of(next_u8(), 8) * static_cast<int64_t>(elem / 8);
   else if (mod == 2 || no_base) disp = signed_of(next_imm(4, false), 32);
-  if (d_.truncated) return bad_decode();
-  if (ev_.aaa == 0) return fail(6);      // the mask register is required
-  if ((ev_.vvvv & 15) != 15 - 0 && false) return fail(6);
+  if (d_.truncated) [[unlikely]] return bad_decode();
+  if (ev_.aaa == 0) [[unlikely]] return fail(6);      // the mask register is required
+  if ((ev_.vvvv & 15) != 15 - 0 && false) [[unlikely]] return fail(6);
   const uint64_t base = (no_base ? 0 : s_.r[base_reg]) + static_cast<uint64_t>(disp);
   const uint32_t vl = ev_.vl, n = vl / (elem > index_bits ? elem : index_bits);
   const uint32_t aaa = ev_.aaa;
   const Vec idx = get_vec(index);
   const bool scatter = def.kind == kScatter;
-  if (!scatter && reg == index) return fail(6);      // (the destination may not be the index register)
+  if (!scatter && reg == index) [[unlikely]] return fail(6);      // (the destination may not be the index register)
   Vec data = scatter ? get_vec(reg) : get_vec(reg);
   uint64_t kmask = s_.k[aaa];
   for (uint32_t i = 0; i < n; ++i) {
     if (!((kmask >> i) & 1)) continue;
     const uint64_t addr = base + (static_cast<uint64_t>(signed_of(element(idx, index_bits, i), index_bits)) << scale);
     if (scatter) {
-      if (!store(m, addr, elem / 8, element(data, elem, i))) {
+      if (!store(m, addr, elem / 8, element(data, elem, i))) [[unlikely]] {
         s_.k[aaa] = kmask;
         return Step::Fault;
       }
     } else {
       uint64_t v;
-      if (!load(m, addr, elem / 8, &v)) {
+      if (!load(m, addr, elem / 8, &v)) [[unlikely]] {
         s_.k[aaa] = kmask;
         set_vec(reg, data, n * elem < 128 ? 128 : n * elem);
         return Step::Fault;

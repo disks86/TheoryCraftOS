@@ -22,7 +22,7 @@ namespace hardware {
 
 bool CompositeTouch::add(ITouch* touch) {
   kernel::ScopedMutex guard(mutex_);
-  if (!touch) return false;
+  if (!touch) [[unlikely]] return false;
   for (ITouch*& d : devices_) {
     if (d) continue;
     d = touch;

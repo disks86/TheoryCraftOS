@@ -57,7 +57,7 @@ NATIVE(lr_new) {
   dom::Node* n = node_of(arg_at(args, argc, 1));
   if (!n || !arg_at(args, argc, 0).is_object()) return illegal(vm);
   const Optional<uint32_t> id = c.live.add_range(n, args[0].as_object());
-  if (!id.has_value()) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!id.has_value()) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   attach_live(c, n);
   *result = num_value(*id);
   return true;
@@ -103,7 +103,7 @@ NATIVE(ni_new) {
   dom::Node* n = node_of(arg_at(args, argc, 1));
   if (!n || !arg_at(args, argc, 0).is_object()) return illegal(vm);
   const Optional<uint32_t> id = c.live.add_iterator(n, args[0].as_object());
-  if (!id.has_value()) return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  if (!id.has_value()) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   attach_live(c, n);
   *result = num_value(*id);
   return true;
@@ -152,7 +152,7 @@ NATIVE(set_data) {
   if (!arg_text(vm, arg_at(args, argc, 1), &text)) return false;
   *result = Value();
   const dom::DomError e = dom::set_text_content(n, text.view());
-  if (e != dom::DomError::None) return throw_dom_error(vm, e);
+  if (e != dom::DomError::None) [[unlikely]] return throw_dom_error(vm, e);
   if (c.live.active()) c.live.data_replaced(n, arg_offset(args, argc, 2), arg_offset(args, argc, 3), arg_offset(args, argc, 4));
   return true;
 }
@@ -261,9 +261,9 @@ bool replace_data(DomBindings::Impl& c, dom::Node* n, uint64_t offset, uint64_t 
   const StringView old = n->data.view();
   const uint64_t from = utf16_to_byte(old, offset), to = utf16_to_byte(old, offset + count);
   String text(c.vm.allocator());
-  if (!text.append(old.first(from)) || !text.append(data) || !text.append(old.substr(to))) return throw_dom_error(c.vm, dom::DomError::OutOfMemory);
+  if (!text.append(old.first(from)) || !text.append(data) || !text.append(old.substr(to))) [[unlikely]] return throw_dom_error(c.vm, dom::DomError::OutOfMemory);
   const dom::DomError e = dom::set_text_content(n, text.view());
-  if (e != dom::DomError::None) return throw_dom_error(c.vm, e);
+  if (e != dom::DomError::None) [[unlikely]] return throw_dom_error(c.vm, e);
   if (c.live.active()) c.live.data_replaced(n, static_cast<uint32_t>(offset), static_cast<uint32_t>(count), static_cast<uint32_t>(utf16_length(data)));
   return true;
 }

@@ -31,7 +31,7 @@ class VirtioMouse final : public MouseBase {
 
   const char* name() const override { return device_.kind() == VirtioInputKind::Tablet ? "virtio tablet" : "virtio mouse"; }
   bool initialize() override {
-    if (!device_.initialize()) return false;
+    if (!device_.initialize()) [[unlikely]] return false;
     return device_.kind() == VirtioInputKind::Mouse || device_.kind() == VirtioInputKind::Tablet;
   }
   void shutdown() override { device_.shutdown(); }

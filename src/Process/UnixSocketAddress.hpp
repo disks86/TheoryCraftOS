@@ -62,7 +62,7 @@ enum class UnixAddressResult : uint8_t { Ok, Invalid, WrongFamily };
 // Reads a sockaddr_un of `bytes.size()` bytes (the program's address length). Invalid: shorter than the family, longer than a sockaddr_un, or a path that is empty
 // after its first byte cannot be (a lone NUL is the empty abstract name, which Linux accepts).
 inline UnixAddressResult parse_unix_address(ConstByteView bytes, UnixName* out) {
-  if (bytes.size() < 2 || bytes.size() > kSockaddrUnSize) return UnixAddressResult::Invalid;
+  if (bytes.size() < 2 || bytes.size() > kSockaddrUnSize) [[unlikely]] return UnixAddressResult::Invalid;
   ByteReader in(bytes);
   if (in.le16() != kAfUnix) return UnixAddressResult::WrongFamily;
   const ConstByteView path = bytes.subview(2, bytes.size() - 2);

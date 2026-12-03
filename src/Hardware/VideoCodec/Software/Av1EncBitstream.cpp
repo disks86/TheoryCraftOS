@@ -121,7 +121,7 @@ bool SymbolWriter::finish(ByteBuffer* out) {
   if (!ok_) return false;
   const uint64_t count = precarry_.count();
   const uint64_t start = out->size();
-  if (!out->put_zeros(count)) return false;
+  if (!out->put_zeros(count)) [[unlikely]] return false;
   ByteView bytes = out->writable_view().subview(start, count);
   unsigned carry = 0;
   for (uint64_t i = count; i-- > 0;) {

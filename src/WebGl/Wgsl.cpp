@@ -151,7 +151,7 @@ bool lex(StringView src, List<Token>* out) {
       t.text = src.substr(i, len);
       i += len;
     }
-    if (!out->push_back(t)) return false;
+    if (!out->push_back(t)) [[unlikely]] return false;
   }
   Token e;
   e.kind = Tok::End;
@@ -333,7 +333,7 @@ class Parser {
   }
   Sym* add_sym(StringView name, const Type& t, uint8_t kind, int32_t index) {
     UniquePointer<Sym> s = UniquePointer<Sym>::make(a_, a_);
-    if (!s) { err("out of memory"); return nullptr; }
+    if (!s) [[unlikely]] { err("out of memory"); return nullptr; }
     s->name.assign(name);
     s->type = t;
     s->kind = kind;
@@ -349,7 +349,7 @@ class Parser {
   }
 
   int32_t add(const Node& n) {
-    if (!m_.nodes.push_back(n)) { err("out of memory"); return -1; }
+    if (!m_.nodes.push_back(n)) [[unlikely]] { err("out of memory"); return -1; }
     return static_cast<int32_t>(m_.nodes.count() - 1);
   }
   int32_t add_kids(const int32_t* ids, uint32_t n) {
@@ -439,7 +439,7 @@ class Parser {
   bool parse_attrs(Attrs* a) {
     while (is("@")) {
       ++pos_;
-      if (cur().kind != Tok::Ident) return err("expected an attribute name");
+      if (cur().kind != Tok::Ident) [[unlikely]] return err("expected an attribute name");
       const StringView name = cur().text;
       ++pos_;
       if (name.equals("vertex")) a->stage = 0;
@@ -447,16 +447,16 @@ class Parser {
       else if (name.equals("compute")) a->stage = 2;
       else if (name.equals("group") || name.equals("binding") || name.equals("location") || name.equals("align") || name.equals("size") || name.equals("id")) {
         int64_t v = 0;
-        if (!expect("(") || !const_int(&v)) return err("bad attribute value");
+        if (!expect("(") || !const_int(&v)) [[unlikely]] return err("bad attribute value");
         accept(",");
         if (!expect(")")) return false;
         if (name.equals("group")) a->group = static_cast<int32_t>(v);
         else if (name.equals("binding")) a->binding = static_cast<int32_t>(v);
         else if (name.equals("location")) a->location = static_cast<int32_t>(v);
       } else if (name.equals("builtin")) {
-        if (!expect("(") || cur().kind != Tok::Ident) return err("bad builtin attribute");
+        if (!expect("(") || cur().kind != Tok::Ident) [[unlikely]] return err("bad builtin attribute");
         a->builtin = builtin_id(cur().text);
-        if (a->builtin == kBvNone) return err("unknown builtin");
+        if (a->builtin == kBvNone) [[unlikely]] return err("unknown builtin");
         ++pos_;
         accept(",");
         if (!expect(")")) return false;
@@ -472,7 +472,7 @@ class Parser {
         a->has_wg = true;
         for (int i = 0; i < 3 && !is(")"); ++i) {
           int64_t v = 1;
-          if (!const_int(&v)) return err("workgroup size must be constant");
+          if (!const_int(&v)) [[unlikely]] return err("workgroup size must be constant");
           a->wg[i] = static_cast<int32_t>(v);
           if (!accept(",")) break;
         }
@@ -547,7 +547,7 @@ class Parser {
   }
 
   bool parse_type(Type* out) {
-    if (cur().kind != Tok::Ident) return err("expected a type");
+    if (cur().kind != Tok::Ident) [[unlikely]] return err("expected a type");
     const StringView n = cur().text;
     ++pos_;
     uint8_t r, c;
@@ -576,11 +576,11 @@ class Parser {
     if (n.equals("array")) {
       if (!expect("<")) return false;
       Type e;
-      if (!parse_type(&e)) return false;
+      if (!parse_type(&e)) [[unlikely]] return false;
       uint32_t count = kRuntimeArray;
       if (accept(",")) {
         int64_t v;
-        if (!const_int(&v) || v <= 0) return err("array size must be a positive constant");
+        if (!const_int(&v) || v <= 0) [[unlikely]] return err("array size must be a positive constant");
         count = static_cast<uint32_t>(v);
       }
       if (!expect_gt()) return false;
@@ -659,7 +659,7 @@ class Parser {
   // --- declarations
   int32_t new_global(StringView name, const Type& t, GlobalKind kind, bool shared) {
     UniquePointer<Global> g = UniquePointer<Global>::make(a_, a_);
-    if (!g) { err("out of memory"); return -1; }
+    if (!g) [[unlikely]] { err("out of memory"); return -1; }
     g->name.assign(name);
     g->type = t;
     g->kind = kind;
@@ -883,7 +883,7 @@ class Parser {
     Type t;
     bool typed = false;
     if (accept(":")) {
-      if (!parse_type(&t)) return -1;
+      if (!parse_type(&t)) [[unlikely]] return -1;
       typed = true;
     }
     int32_t init = -1;
@@ -961,7 +961,7 @@ class Parser {
     Node n;
     n.line = cur().line;
     Attrs ignored;
-    if (is("@") && !parse_attrs(&ignored)) return -1;
+    if (is("@") && !parse_attrs(&ignored)) [[unlikely]] return -1;
     if (is("{")) return block_stmt();
     if (accept(";")) { n.kind = NodeKind::Empty; return add(n); }
     if (is_id("let") || is_id("const")) {
@@ -1306,8 +1306,8 @@ class Parser {
         const StringView nm = w;
         if (vec_n(nm, &r, &b, &sh) && !sh) { ++pos_; ct = make_type(Base::Void, r); }
         else if (mat_n(nm, &c, &r, &sh) && !sh) { ++pos_; ct = make_type(Base::Float, r, c); }
-        else if (!parse_type(&ct)) return -1;
-      } else if (!parse_type(&ct)) {
+        else if (!parse_type(&ct)) [[unlikely]] return -1;
+      } else if (!parse_type(&ct)) [[unlikely]] {
         return -1;
       }
       List<int32_t> args(a_);

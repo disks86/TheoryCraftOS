@@ -41,7 +41,7 @@ uint64_t Scanout::region_bytes(uint64_t max_framebuffer_bytes) { return (max_fra
 bool Scanout::engage(const FirmwareFramebuffer& fb, ByteView* memory) {
   disengage();
   if (!map_.read || fb.width == 0 || fb.height == 0 || fb.pitch_pixels < fb.width || fb.physical == 0) return false;
-  if (fb.pitch_pixels > UINT32_MAX / 4) return false;
+  if (fb.pitch_pixels > UINT32_MAX / 4) [[unlikely]] return false;
   const uint64_t picture = uint64_t{fb.pitch_pixels} * 4 * fb.height;
   if (picture > fb.bytes || picture > reserved_) return false;
   const AmdDisplayRegion region = amd_plan_display_region(map_, reserved_, fb.physical, fb.bytes);
@@ -54,7 +54,7 @@ bool Scanout::engage(const FirmwareFramebuffer& fb, ByteView* memory) {
   MmioRegion window;
   if (!mapper_.map_registers(region.physical, region.bytes, &window) || window.length() < picture) return false;
   const ByteView ours = view_of(window, window.length());
-  if (!ours.first(picture).copy_from(firmware_view(fb, picture))) return false;
+  if (!ours.first(picture).copy_from(firmware_view(fb, picture))) [[unlikely]] return false;
   flush(ours, fb.pitch_pixels * 4, 0, 0, fb.width, fb.height);
   if (!plane_.set_surface(region.gpu_address, picture)) return false;
 

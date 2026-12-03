@@ -135,7 +135,7 @@ struct Raster {
     const uint32_t target = px[static_cast<int64_t>(y) * w + x];
     if (target == color) return true;
     stack->clear();
-    if (!stack->push_back(static_cast<uint32_t>(y) * w + x)) return false;
+    if (!stack->push_back(static_cast<uint32_t>(y) * w + x)) [[unlikely]] return false;
     while (stack->count() > 0) {
       const uint32_t at = (*stack)[stack->count() - 1];
       stack->remove_at(stack->count() - 1);
@@ -152,7 +152,7 @@ struct Raster {
         bool in_run = false;
         for (int32_t i = l; i <= r; ++i) {
           if (other[i] == target) {
-            if (!in_run && !stack->push_back(static_cast<uint32_t>(ny) * w + i)) return false;
+            if (!in_run && !stack->push_back(static_cast<uint32_t>(ny) * w + i)) [[unlikely]] return false;
             in_run = true;
           } else {
             in_run = false;
@@ -229,7 +229,7 @@ bool DrawingCanvas::new_image(uint32_t width, uint32_t height, uint32_t fill) {
   UiGuard lock(this);
   if (width == 0 || height == 0 || width > kMaxSide || height > kMaxSide) return false;
   ArrayView<uint32_t> fresh = allocate_view<uint32_t>(allocator(), uint64_t{width} * height);
-  if (fresh.empty()) return false;
+  if (fresh.empty()) [[unlikely]] return false;
   for (uint32_t& p : fresh) p = fill | 0xFF000000u;
   cancel_stroke();
   release_floating();
@@ -277,9 +277,9 @@ void DrawingCanvas::trim_history() {
 bool DrawingCanvas::push_history() {
   if (pixels_.empty()) return false;
   ArrayView<uint32_t> copy = allocate_view<uint32_t>(allocator(), pixels_.size());
-  if (copy.empty()) return false;
+  if (copy.empty()) [[unlikely]] return false;
   copy.copy_from(ArrayView<const uint32_t>(pixels_.data(), pixels_.size()));
-  if (!undo_.push_back(copy)) {
+  if (!undo_.push_back(copy)) [[unlikely]] {
     release_view(allocator(), copy);
     return false;
   }
@@ -606,7 +606,7 @@ bool DrawingCanvas::copy_selection() {
   if (floating_) return clipboard->set_image(float_.data(), sel_w_, sel_h_);
   if (!sel_valid_) return clipboard->set_image(pixels_.data(), width_, height_);  // nothing selected: the whole picture
   ArrayView<uint32_t> part = allocate_view<uint32_t>(allocator(), uint64_t{sel_w_} * sel_h_);
-  if (part.empty()) return false;
+  if (part.empty()) [[unlikely]] return false;
   for (uint32_t y = 0; y < sel_h_; ++y)
     for (uint32_t x = 0; x < sel_w_; ++x) part[uint64_t{y} * sel_w_ + x] = pixels_[uint64_t{static_cast<uint32_t>(sel_y_) + y} * width_ + static_cast<uint32_t>(sel_x_) + x];
   const bool ok = clipboard->set_image(part.data(), sel_w_, sel_h_);

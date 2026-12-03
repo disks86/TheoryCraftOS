@@ -62,7 +62,7 @@ bool spnego_init(allocators::IAllocator& a, ConstByteView ntlm, ByteBuffer* out)
   if (!inner.append(mech_types.view()) || !inner.append(seq.view()) || !der_wrap(&init, 0x30, inner.view())) return false;
   ByteBuffer ctx(a), body(a);
   if (!der_wrap(&ctx, 0xA0, init.view())) return false;
-  if (!body.append(ConstByteView(kSpnegoOid, sizeof kSpnegoOid)) || !body.append(ctx.view())) return false;
+  if (!body.append(ConstByteView(kSpnegoOid, sizeof kSpnegoOid)) || !body.append(ctx.view())) [[unlikely]] return false;
   return der_wrap(out, 0x60, body.view());
 }
 
@@ -165,7 +165,7 @@ Status SmbConnection::receive_message(ByteBuffer* message) {
       return Status::Network;
     }
     message->clear();
-    if (!message->put_zeros(length)) return Status::OutOfMemory;
+    if (!message->put_zeros(length)) [[unlikely]] return Status::OutOfMemory;
     s = receive_exact(writable(*message), length);
     if (s != Status::Ok) return s;
     return Status::Ok;
@@ -188,7 +188,7 @@ bool SmbConnection::sign_message(ByteBuffer* message) {
 
 bool SmbConnection::verify_message(ConstByteView message) const {
   ByteBuffer copy(allocator_);
-  if (!copy.append(message)) return false;
+  if (!copy.append(message)) [[unlikely]] return false;
   uint8_t* m = writable(copy);
   uint8_t given[16];
   for (int i = 0; i < 16; ++i) {
@@ -214,17 +214,17 @@ Status SmbConnection::transact(uint16_t command, uint32_t tree, ConstByteView bo
   bool ok = request.put8(0xFE) && request.put8('S') && request.put8('M') && request.put8('B') && request.put16(64) && request.put16(charge ? 1 : 0) &&
             request.put32(0) && request.put16(command) && request.put16(8) && request.put32(0) && request.put32(0) && put64(&request, id) && request.put32(0) &&
             request.put32(tree) && put64(&request, session_id_) && request.put_zeros(16) && request.append(body);
-  if (!ok) return Status::OutOfMemory;
-  if (sign && signing_ && command != kNegotiate && !sign_message(&request)) return Status::OutOfMemory;
+  if (!ok) [[unlikely]] return Status::OutOfMemory;
+  if (sign && signing_ && command != kNegotiate && !sign_message(&request)) [[unlikely]] return Status::OutOfMemory;
   ByteBuffer framed(allocator_);
   if (!framed.put8(0) || !framed.put8(static_cast<uint8_t>(request.size() >> 16)) || !framed.put8(static_cast<uint8_t>(request.size() >> 8)) ||
-      !framed.put8(static_cast<uint8_t>(request.size())) || !framed.append(request.view()))
+      !framed.put8(static_cast<uint8_t>(request.size())) || !framed.append(request.view())) [[unlikely]]
     return Status::OutOfMemory;
   Status s = send_all(framed.view());
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   for (;;) {
     s = receive_message(reply);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     const uint8_t* m = reply->view().data();
     if (m[0] != 0xFE || m[1] != 'S' || m[2] != 'M' || m[3] != 'B' || le16(m + 4) != 64) {
       fail();
@@ -259,22 +259,22 @@ Status SmbConnection::transact(uint16_t command, uint32_t tree, ConstByteView bo
 
 Status SmbConnection::negotiate() {
   ByteBuffer body(allocator_);
-  if (!environment_.random || !environment_.random->fill(ByteView(client_guid_, 16))) return Status::IoError;
+  if (!environment_.random || !environment_.random->fill(ByteView(client_guid_, 16))) [[unlikely]] return Status::IoError;
   const uint16_t dialects[4] = {0x0202, 0x0210, 0x0300, 0x0302};
   bool ok = body.put16(36) && body.put16(4) && body.put16(1) /* signing enabled */ && body.put16(0) && body.put32(0) && body.append(ConstByteView(client_guid_, 16)) &&
             body.put_zeros(8);
   for (uint16_t d : dialects) ok = ok && body.put16(d);
-  if (!ok) return Status::OutOfMemory;
+  if (!ok) [[unlikely]] return Status::OutOfMemory;
   ByteBuffer reply(allocator_);
   uint32_t nt_status = 0;
   Status s = transact(kNegotiate, 0, body.view(), &reply, &nt_status, false);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (nt_status != 0 || reply.size() < 64 + 64) return nt_status ? map_status(nt_status) : Status::Network;
   const uint8_t* b = reply.view().data() + 64;
   if (le16(b) != 65) return Status::Network;
   const uint32_t security_mode = le16(b + 2);
   dialect_ = static_cast<uint16_t>(le16(b + 4));
-  if (dialect_ != 0x0202 && dialect_ != 0x0210 && dialect_ != 0x0300 && dialect_ != 0x0302) return Status::Unsupported;
+  if (dialect_ != 0x0202 && dialect_ != 0x0210 && dialect_ != 0x0300 && dialect_ != 0x0302) [[unlikely]] return Status::Unsupported;
   signing_required_ = (security_mode & 2) != 0;
   server_signing_ = (security_mode & 3) != 0;
   const uint32_t max_read = le32(b + 32), max_write = le32(b + 36);
@@ -289,23 +289,23 @@ Status SmbConnection::login(const NtlmCredentials& credentials) {
   if (!alive_) return Status::Network;
   if (!negotiated_) {
     const Status s = negotiate();
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   }
   session_id_ = 0;
   signing_ = false;
   guest_ = false;
   NtlmClient ntlm(allocator_);
   ByteBuffer token(allocator_), spnego(allocator_), body(allocator_), reply(allocator_);
-  if (!ntlm.negotiate(&token) || !spnego_init(allocator_, token.view(), &spnego)) return Status::OutOfMemory;
+  if (!ntlm.negotiate(&token) || !spnego_init(allocator_, token.view(), &spnego)) [[unlikely]] return Status::OutOfMemory;
   auto session_body = [&](ConstByteView security) {
     body.clear();
     return body.put16(25) && body.put8(0) && body.put8(1) /* signing enabled */ && body.put32(0) && body.put32(0) && body.put16(64 + 24) && body.put16(static_cast<uint32_t>(security.size())) &&
            put64(&body, 0) && body.append(security);
   };
-  if (!session_body(spnego.view())) return Status::OutOfMemory;
+  if (!session_body(spnego.view())) [[unlikely]] return Status::OutOfMemory;
   uint32_t nt_status = 0;
   Status s = transact(kSessionSetup, 0, body.view(), &reply, &nt_status, false);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (nt_status != nt::kMoreProcessingRequired) {
     if (nt_status == 0) return Status::Ok;   // a server that lets anyone in without a challenge
     const Status mapped = map_status(nt_status);
@@ -320,9 +320,9 @@ Status SmbConnection::login(const NtlmCredentials& credentials) {
   ByteBuffer authenticate(allocator_), response(allocator_);
   const uint64_t now = environment_.filetime ? environment_.filetime(environment_.context) : 0;
   if (challenge.empty() || !ntlm.authenticate(challenge, credentials, environment_.workstation, now, *environment_.random, &authenticate)) return Status::Network;
-  if (!spnego_response(allocator_, authenticate.view(), &response) || !session_body(response.view())) return Status::OutOfMemory;
+  if (!spnego_response(allocator_, authenticate.view(), &response) || !session_body(response.view())) [[unlikely]] return Status::OutOfMemory;
   s = transact(kSessionSetup, 0, body.view(), &reply, &nt_status, false);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (nt_status != 0) {
     const Status mapped = map_status(nt_status);
     if (mapped == Status::AccessDenied || mapped == Status::LoginFailed) return credentials.anonymous() ? Status::LoginRequired : Status::LoginFailed;
@@ -333,7 +333,7 @@ Status SmbConnection::login(const NtlmCredentials& credentials) {
   if (!guest_ && ntlm.has_session_key() && server_signing_) {
     if (dialect_ >= 0x0300) {   // SMB 3: the signing key is derived from the session key
       const uint8_t label[] = {'S', 'M', 'B', '2', 'A', 'E', 'S', 'C', 'M', 'A', 'C', 0}, context[] = {'S', 'm', 'b', 'S', 'i', 'g', 'n', 0};
-      if (!crypto::kdf_hmac_sha256(ConstByteView(ntlm.session_key(), 16), ConstByteView(label, sizeof label), ConstByteView(context, sizeof context), ByteView(signing_key_, 16)))
+      if (!crypto::kdf_hmac_sha256(ConstByteView(ntlm.session_key(), 16), ConstByteView(label, sizeof label), ConstByteView(context, sizeof context), ByteView(signing_key_, 16))) [[unlikely]]
         return Status::IoError;
     } else {
       __builtin_memcpy(signing_key_, ntlm.session_key(), 16);
@@ -345,11 +345,11 @@ Status SmbConnection::login(const NtlmCredentials& credentials) {
 
 Status SmbConnection::tree_connect(StringView server, StringView share, uint32_t* tree) {
   ByteBuffer path(allocator_), body(allocator_), reply(allocator_);
-  if (!util::append_utf16le(&path, "\\\\") || !util::append_utf16le(&path, server) || !util::append_utf16le(&path, "\\") || !util::append_utf16le(&path, share)) return Status::InvalidPath;
-  if (!(body.put16(9) && body.put16(0) && body.put16(64 + 8) && body.put16(static_cast<uint32_t>(path.size())) && body.append(path.view()))) return Status::OutOfMemory;
+  if (!util::append_utf16le(&path, "\\\\") || !util::append_utf16le(&path, server) || !util::append_utf16le(&path, "\\") || !util::append_utf16le(&path, share)) [[unlikely]] return Status::InvalidPath;
+  if (!(body.put16(9) && body.put16(0) && body.put16(64 + 8) && body.put16(static_cast<uint32_t>(path.size())) && body.append(path.view()))) [[unlikely]] return Status::OutOfMemory;
   uint32_t nt_status = 0;
   Status s = transact(kTreeConnect, 0, body.view(), &reply, &nt_status);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (nt_status != 0) return map_status(nt_status);
   *tree = le32(reply.view().data() + 36);
   return Status::Ok;
@@ -357,7 +357,7 @@ Status SmbConnection::tree_connect(StringView server, StringView share, uint32_t
 
 Status SmbConnection::tree_disconnect(uint32_t tree) {
   ByteBuffer body(allocator_), reply(allocator_);
-  if (!(body.put16(4) && body.put16(0))) return Status::OutOfMemory;
+  if (!(body.put16(4) && body.put16(0))) [[unlikely]] return Status::OutOfMemory;
   uint32_t nt_status = 0;
   const Status s = transact(kTreeDisconnect, tree, body.view(), &reply, &nt_status);
   return s != Status::Ok ? s : map_status(nt_status);
@@ -371,15 +371,15 @@ Status SmbConnection::create(uint32_t tree, StringView path, uint32_t access, ui
   for (char c : path) backslashed.push_back(c == '/' ? '\\' : c);
   StringView text = backslashed.view();
   while (!text.empty() && text[0] == '\\') text = text.without_prefix(1);
-  if (!util::append_utf16le(&name, text)) return Status::InvalidPath;
+  if (!util::append_utf16le(&name, text)) [[unlikely]] return Status::InvalidPath;
   bool ok = body.put16(57) && body.put8(0) && body.put8(0) && body.put32(2) /* impersonation */ && put64(&body, 0) && put64(&body, 0) && body.put32(access) &&
             body.put32(attributes) && body.put32(7) /* share read, write and delete */ && body.put32(disposition) && body.put32(options) && body.put16(64 + 56) &&
             body.put16(static_cast<uint32_t>(name.size())) && body.put32(0) && body.put32(0) && body.append(name.view());
   if (ok && name.size() == 0) ok = body.put8(0);
-  if (!ok) return Status::OutOfMemory;
+  if (!ok) [[unlikely]] return Status::OutOfMemory;
   uint32_t nt_status = 0;
   Status s = transact(kCreate, tree, body.view(), &reply, &nt_status);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (nt_status != 0) return map_status(nt_status);
   if (reply.size() < 64 + 88) return Status::Network;
   const uint8_t* b = reply.view().data() + 64;
@@ -398,7 +398,7 @@ Status SmbConnection::create(uint32_t tree, StringView path, uint32_t access, ui
 
 Status SmbConnection::close(uint32_t tree, const SmbFileId& id) {
   ByteBuffer body(allocator_), reply(allocator_);
-  if (!(body.put16(24) && body.put16(0) && body.put32(0) && body.append(ConstByteView(id.bytes, 16)))) return Status::OutOfMemory;
+  if (!(body.put16(24) && body.put16(0) && body.put32(0) && body.append(ConstByteView(id.bytes, 16)))) [[unlikely]] return Status::OutOfMemory;
   uint32_t nt_status = 0;
   const Status s = transact(kClose, tree, body.view(), &reply, &nt_status);
   return s != Status::Ok ? s : map_status(nt_status);
@@ -406,7 +406,7 @@ Status SmbConnection::close(uint32_t tree, const SmbFileId& id) {
 
 Status SmbConnection::flush(uint32_t tree, const SmbFileId& id) {
   ByteBuffer body(allocator_), reply(allocator_);
-  if (!(body.put16(24) && body.put16(0) && body.put32(0) && body.append(ConstByteView(id.bytes, 16)))) return Status::OutOfMemory;
+  if (!(body.put16(24) && body.put16(0) && body.put32(0) && body.append(ConstByteView(id.bytes, 16)))) [[unlikely]] return Status::OutOfMemory;
   uint32_t nt_status = 0;
   const Status s = transact(kFlush, tree, body.view(), &reply, &nt_status);
   return s != Status::Ok ? s : map_status(nt_status);
@@ -419,10 +419,10 @@ Status SmbConnection::read(uint32_t tree, const SmbFileId& id, uint64_t offset, 
   ByteBuffer body(allocator_), reply(allocator_);
   bool ok = body.put16(49) && body.put8(0x50) && body.put8(0) && body.put32(want) && put64(&body, offset) && body.append(ConstByteView(id.bytes, 16)) && body.put32(0) &&
             body.put32(0) && body.put32(0) && body.put16(0) && body.put16(0) && body.put8(0);
-  if (!ok) return Status::OutOfMemory;
+  if (!ok) [[unlikely]] return Status::OutOfMemory;
   uint32_t nt_status = 0;
   Status s = transact(kRead, tree, body.view(), &reply, &nt_status);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (nt_status == nt::kEndOfFile) return Status::Ok;
   if (nt_status != 0) return map_status(nt_status);
   if (reply.size() < 64 + 16) return Status::Network;
@@ -441,10 +441,10 @@ Status SmbConnection::write(uint32_t tree, const SmbFileId& id, uint64_t offset,
   ByteBuffer body(allocator_), reply(allocator_);
   bool ok = body.put16(49) && body.put16(64 + 48) && body.put32(count) && put64(&body, offset) && body.append(ConstByteView(id.bytes, 16)) && body.put32(0) && body.put32(0) &&
             body.put16(0) && body.put16(0) && body.put32(0) && body.append(data.first(count));
-  if (!ok) return Status::OutOfMemory;
+  if (!ok) [[unlikely]] return Status::OutOfMemory;
   uint32_t nt_status = 0;
   Status s = transact(kWrite, tree, body.view(), &reply, &nt_status);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (nt_status != 0) return map_status(nt_status);
   if (reply.size() < 64 + 8) return Status::Network;
   *written = le32(reply.view().data() + 64 + 4);
@@ -453,13 +453,13 @@ Status SmbConnection::write(uint32_t tree, const SmbFileId& id, uint64_t offset,
 
 Status SmbConnection::query_directory(uint32_t tree, const SmbFileId& id, bool restart, ByteBuffer* out) {
   ByteBuffer pattern(allocator_), body(allocator_), reply(allocator_);
-  if (!util::append_utf16le(&pattern, "*")) return Status::OutOfMemory;
+  if (!util::append_utf16le(&pattern, "*")) [[unlikely]] return Status::OutOfMemory;
   bool ok = body.put16(33) && body.put8(1) /* FileDirectoryInformation */ && body.put8(restart ? 1 : 0) && body.put32(0) && body.append(ConstByteView(id.bytes, 16)) &&
             body.put16(64 + 32) && body.put16(static_cast<uint32_t>(pattern.size())) && body.put32(max_io_) && body.append(pattern.view());
-  if (!ok) return Status::OutOfMemory;
+  if (!ok) [[unlikely]] return Status::OutOfMemory;
   uint32_t nt_status = 0;
   Status s = transact(kQueryDirectory, tree, body.view(), &reply, &nt_status);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (nt_status == nt::kNoMoreFiles) return Status::EndOfDirectory;
   if (nt_status != 0) return map_status(nt_status);
   if (reply.size() < 64 + 8) return Status::Network;
@@ -474,7 +474,7 @@ Status SmbConnection::delete_on_close(uint32_t tree, const SmbFileId& id) {
   const uint8_t one = 1;
   bool ok = body.put16(33) && body.put8(1) && body.put8(13) /* FileDispositionInformation */ && body.put32(1) && body.put16(64 + 32) && body.put16(0) && body.put32(0) &&
             body.append(ConstByteView(id.bytes, 16)) && body.put8(one);
-  if (!ok) return Status::OutOfMemory;
+  if (!ok) [[unlikely]] return Status::OutOfMemory;
   uint32_t nt_status = 0;
   const Status s = transact(kSetInfo, tree, body.view(), &reply, &nt_status);
   return s != Status::Ok ? s : map_status(nt_status);
@@ -486,12 +486,12 @@ Status SmbConnection::rename(uint32_t tree, const SmbFileId& id, StringView new_
   for (char c : new_path) backslashed.push_back(c == '/' ? '\\' : c);
   StringView text = backslashed.view();
   while (!text.empty() && text[0] == '\\') text = text.without_prefix(1);
-  if (!util::append_utf16le(&name, text)) return Status::InvalidPath;
+  if (!util::append_utf16le(&name, text)) [[unlikely]] return Status::InvalidPath;
   // FILE_RENAME_INFORMATION: ReplaceIfExists, 7 reserved bytes, RootDirectory, FileNameLength, FileName.
-  if (!(info.put8(0) && info.put_zeros(7) && put64(&info, 0) && info.put32(static_cast<uint32_t>(name.size())) && info.append(name.view()))) return Status::OutOfMemory;
+  if (!(info.put8(0) && info.put_zeros(7) && put64(&info, 0) && info.put32(static_cast<uint32_t>(name.size())) && info.append(name.view()))) [[unlikely]] return Status::OutOfMemory;
   bool ok = body.put16(33) && body.put8(1) && body.put8(10) && body.put32(static_cast<uint32_t>(info.size())) && body.put16(64 + 32) && body.put16(0) && body.put32(0) &&
             body.append(ConstByteView(id.bytes, 16)) && body.append(info.view());
-  if (!ok) return Status::OutOfMemory;
+  if (!ok) [[unlikely]] return Status::OutOfMemory;
   uint32_t nt_status = 0;
   const Status s = transact(kSetInfo, tree, body.view(), &reply, &nt_status);
   return s != Status::Ok ? s : map_status(nt_status);
@@ -501,7 +501,7 @@ Status SmbConnection::set_end_of_file(uint32_t tree, const SmbFileId& id, uint64
   ByteBuffer body(allocator_), reply(allocator_);
   bool ok = body.put16(33) && body.put8(1) && body.put8(20) /* FileEndOfFileInformation */ && body.put32(8) && body.put16(64 + 32) && body.put16(0) && body.put32(0) &&
             body.append(ConstByteView(id.bytes, 16)) && put64(&body, size);
-  if (!ok) return Status::OutOfMemory;
+  if (!ok) [[unlikely]] return Status::OutOfMemory;
   uint32_t nt_status = 0;
   const Status s = transact(kSetInfo, tree, body.view(), &reply, &nt_status);
   return s != Status::Ok ? s : map_status(nt_status);
@@ -512,10 +512,10 @@ Status SmbConnection::pipe_transceive(uint32_t tree, const SmbFileId& id, ConstB
   bool ok = body.put16(57) && body.put16(0) && body.put32(0x0011C017) /* FSCTL_PIPE_TRANSCEIVE */ && body.append(ConstByteView(id.bytes, 16)) && body.put32(64 + 56) &&
             body.put32(static_cast<uint32_t>(input.size())) && body.put32(0) && body.put32(0) && body.put32(0) && body.put32(max_io_) && body.put32(1) && body.put32(0) &&
             body.append(input);
-  if (!ok) return Status::OutOfMemory;
+  if (!ok) [[unlikely]] return Status::OutOfMemory;
   uint32_t nt_status = 0;
   Status s = transact(kIoctl, tree, body.view(), &reply, &nt_status);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (nt_status != 0 && nt_status != nt::kBufferOverflow) return map_status(nt_status);
   if (reply.size() < 64 + 48) return Status::Network;
   const uint8_t* b = reply.view().data() + 64;

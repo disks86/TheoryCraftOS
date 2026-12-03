@@ -41,13 +41,13 @@ uint64_t svc_create(Call& c) {
   AccelState* s = st();
   const int32_t count = c.argi(1);
   if (!s) return 0;
-  if (count < 1 || uint32_t(count) > kMaxEntries) return c.fail(kErrorInvalidParameter);
+  if (count < 1 || uint32_t(count) > kMaxEntries) [[unlikely]] return c.fail(kErrorInvalidParameter);
   uint32_t handle = 0;
   AccelTable* table = s->tables.create(&handle, c.pid());
   if (!table) return c.fail(kErrorNoMoreUserHandles);
   for (int32_t i = 0; i < count; ++i) {
     uint8_t raw[kAccelSize];
-    if (!c.read(c.arg(0) + uint64_t(i) * kAccelSize, ByteView(raw, kAccelSize))) {
+    if (!c.read(c.arg(0) + uint64_t(i) * kAccelSize, ByteView(raw, kAccelSize))) [[unlikely]] {
       s->tables.destroy(handle);
       return c.fail(kErrorNoAccess);
     }
@@ -55,7 +55,7 @@ uint64_t svc_create(Call& c) {
     e.virt = raw[0];
     e.key = uint16_t(raw[2] | raw[3] << 8);
     e.command = uint16_t(raw[4] | raw[5] << 8);
-    if (!table->entries.push_back(e)) { s->tables.destroy(handle); return c.fail(kErrorNotEnoughMemory); }
+    if (!table->entries.push_back(e)) [[unlikely]] { s->tables.destroy(handle); return c.fail(kErrorNotEnoughMemory); }
   }
   return handle;
 }
@@ -63,7 +63,7 @@ uint64_t svc_create(Call& c) {
 uint64_t svc_copy(Call& c) {
   AccelState* s = st();
   AccelTable* table = s && (c.arg(0) >> 32) == 0 ? s->tables.find(c.arg32(0)) : nullptr;
-  if (!table) return c.fail(kErrorInvalidAccelHandle);
+  if (!table) [[unlikely]] return c.fail(kErrorInvalidAccelHandle);
   if (c.arg(1) == 0) return table->entries.count();
   const int32_t count = c.argi(2);
   if (count <= 0) return 0;
@@ -71,14 +71,14 @@ uint64_t svc_copy(Call& c) {
   for (uint64_t i = 0; i < n; ++i) {
     const AcceleratorEntry& e = table->entries[i];
     const uint8_t raw[kAccelSize] = {e.virt, 0, uint8_t(e.key), uint8_t(e.key >> 8), uint8_t(e.command), uint8_t(e.command >> 8)};
-    if (!c.write(c.arg(1) + i * kAccelSize, ConstByteView(raw, kAccelSize))) return c.fail(kErrorNoAccess);
+    if (!c.write(c.arg(1) + i * kAccelSize, ConstByteView(raw, kAccelSize))) [[unlikely]] return c.fail(kErrorNoAccess);
   }
   return n;
 }
 
 uint64_t svc_destroy(Call& c) {
   AccelState* s = st();
-  if (!s || (c.arg(0) >> 32) != 0 || !s->tables.destroy(c.arg32(0))) return c.fail(kErrorInvalidAccelHandle);
+  if (!s || (c.arg(0) >> 32) != 0 || !s->tables.destroy(c.arg32(0))) [[unlikely]] return c.fail(kErrorInvalidAccelHandle);
   return 1;
 }
 

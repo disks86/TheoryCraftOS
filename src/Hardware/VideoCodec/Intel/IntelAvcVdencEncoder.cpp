@@ -57,7 +57,7 @@ bool IntelAvcVdencEncoder::prepare() {
   // B pictures: only where the commands are written (the engines that take the Xe_LPM_plus / Xe2 command set).
   b_mode_ = config_.b_frames > 0 && (buffers_.xe_lpg() || buffers_.xe_hpg() || buffers_.xe2());
   stream_.b_pictures = b_mode_;
-  if (!yuv_[0].allocate({config_.width, config_.height, PixelFormat::I420}) || !yuv_[1].allocate({config_.width, config_.height, PixelFormat::I420})) return false;
+  if (!yuv_[0].allocate({config_.width, config_.height, PixelFormat::I420}) || !yuv_[1].allocate({config_.width, config_.height, PixelFormat::I420})) [[unlikely]] return false;
   mv_bytes_ = uint64_t{((config_.width + 31) >> 4)} * height_mbs_ * 32;   // the colocated motion vectors: a cache line per two macroblocks
   if (!buffers_.lease()) return false;
   if (!buffers_.open(layout_.width, layout_.height)) {
@@ -130,7 +130,7 @@ bool IntelAvcVdencEncoder::build_batch(const Picture& pic, uint32_t* words) {
   // The headers: the parameter sets in front of an IDR picture, then the slice header.
   headers_.clear();
   uint32_t sps_bits = 0, pps_bits = 0, slice_bits = 0;
-  if (pic.idr && (!write_avc_sps(stream_, &headers_, &sps_bits) || !write_avc_pps(stream_, &headers_, &pps_bits))) return false;
+  if (pic.idr && (!write_avc_sps(stream_, &headers_, &sps_bits) || !write_avc_pps(stream_, &headers_, &pps_bits))) [[unlikely]] return false;
   const uint64_t slice_at = headers_.size();
   AvcSliceHeader sh;
   sh.idr = pic.idr;
@@ -141,7 +141,7 @@ bool IntelAvcVdencEncoder::build_batch(const Picture& pic, uint32_t* words) {
   sh.idr_pic_id = idr_id_;
   sh.qp = p.qp;
   sh.deblocking = p.deblocking;
-  if (!write_avc_slice_header(stream_, sh, &headers_, &slice_bits)) return false;
+  if (!write_avc_slice_header(stream_, sh, &headers_, &slice_bits)) [[unlikely]] return false;
   const ConstByteView all = headers_.view();
   AvcHeaderInsert inserts[3];
   uint32_t count = 0;
@@ -162,9 +162,9 @@ bool IntelAvcVdencEncoder::build_batch(const Picture& pic, uint32_t* words) {
   DwordWriter w(buffers_.batch_words());
   intel_mfx::emit_mi_flush(w);
   emit_avc_vdenc_picture(w, p, b, layout_);
-  if (!emit_avc_vdenc_slice(w, p, ArrayView<const AvcHeaderInsert>(inserts, count))) return false;
+  if (!emit_avc_vdenc_slice(w, p, ArrayView<const AvcHeaderInsert>(inserts, count))) [[unlikely]] return false;
   emit_avc_vdenc_finish(w, b, p.generation);
-  if (!w.ok()) return false;
+  if (!w.ok()) [[unlikely]] return false;
   *words = static_cast<uint32_t>(w.count());
   return true;
 }
@@ -177,12 +177,12 @@ bool IntelAvcVdencEncoder::encode_picture(const VideoFrameBuffer& source, const 
   if (!buffers_.clear_scratch(kScratchStatus) || !build_batch(pic, &words) || !buffers_.run(ArrayView<const uint32_t>(buffers_.batch_words().data(), words))) return false;
 
   uint8_t size_bytes[4] = {};
-  if (!buffers_.read_scratch(kScratchStatus, ByteView(size_bytes, 4))) return false;
+  if (!buffers_.read_scratch(kScratchStatus, ByteView(size_bytes, 4))) [[unlikely]] return false;
   const uint32_t bytes = size_bytes[0] | (size_bytes[1] << 8) | (size_bytes[2] << 16) | (uint32_t{size_bytes[3]} << 24);
   if (bytes == 0 || bytes > bitstream_bytes_) return false;
   const uint32_t slot = (head_ + queued_) & 1u;
   out_[slot].clear();
-  if (!out_[slot].put_zeros(bytes) || !buffers_.read_scratch(kScratchBitstream, out_[slot].writable_view())) return false;
+  if (!out_[slot].put_zeros(bytes) || !buffers_.read_scratch(kScratchBitstream, out_[slot].writable_view())) [[unlikely]] return false;
   pts_[slot] = pts;
   key_[slot] = pic.idr;
   ++queued_;
@@ -207,7 +207,7 @@ bool IntelAvcVdencEncoder::encode_anchor(const VideoFrameBuffer& source, bool id
   }
   pic.poc = b_mode_ ? 2 * display : 2 * pic.frame_num;   // without B pictures: pic_order_cnt_type 2 (twice the frame number)
   pic.reference_poc = anchor_poc_;
-  if (!encode_picture(source, pic, pts)) return false;
+  if (!encode_picture(source, pic, pts)) [[unlikely]] return false;
   ref_frame_num_ = pic.frame_num;
   previous_anchor_poc_ = anchor_poc_;
   anchor_poc_ = pic.poc;
@@ -232,16 +232,16 @@ bool IntelAvcVdencEncoder::encode_b(const VideoFrameBuffer& source, uint32_t dis
 }
 
 SubmitResult IntelAvcVdencEncoder::submit(const VideoFrame& frame) {
-  if (!prepared_) {
+  if (!prepared_) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
   if (queued_ != 0) return SubmitResult::Full;
-  if (frame.format.width != config_.width || frame.format.height != config_.height || frame.format.pixel_format != config_.input) {
+  if (frame.format.width != config_.width || frame.format.height != config_.height || frame.format.pixel_format != config_.input) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
-  if (!buffers_.engine_ready() || !convert_frame(frame, yuv_[current_])) {
+  if (!buffers_.engine_ready() || !convert_frame(frame, yuv_[current_])) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
@@ -271,7 +271,7 @@ SubmitResult IntelAvcVdencEncoder::submit(const VideoFrame& frame) {
       has_held_ = false;
     }
   }
-  if (!ok) {
+  if (!ok) [[unlikely]] {
     queued_ = 0;
     ++stats_.errors;
     return SubmitResult::Invalid;

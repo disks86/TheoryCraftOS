@@ -135,7 +135,7 @@ bool PciNicDevice::attach_interrupt(InterruptHandler handler, void* context) {
   __atomic_store_n(&handler_, handler, __ATOMIC_RELEASE);
   io_device_ = kernel::register_io_device("ethernet", static_cast<int32_t>(core));
   if (!kernel::set_device_interrupt_handler(vector_, io_device_, &on_nic_interrupt, this)) kernel::set_interrupt_handler(vector_, &on_nic_interrupt, this);
-  if (!msi_.enable(device_.address, 0xFEE00000u | (apic << 12), vector_)) {
+  if (!msi_.enable(device_.address, 0xFEE00000u | (apic << 12), vector_)) [[unlikely]] {
     detach_interrupt();
     return false;
   }

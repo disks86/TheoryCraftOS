@@ -735,7 +735,7 @@ class AArch64JitEngine final : public IAArch64Jit {
 
 SharedPointer<IAArch64Jit> create_aarch64_jit(allocators::IAllocator& allocator, jit::ICodeMemory& code_memory, const GuestJitOptions& options) {
   SharedPointer<AArch64JitEngine> engine = SharedPointer<AArch64JitEngine>::make(allocator, allocator, code_memory, options);
-  if (!engine || !engine->ok()) return SharedPointer<IAArch64Jit>();
+  if (!engine || !engine->ok()) [[unlikely]] return SharedPointer<IAArch64Jit>();
   return SharedPointer<IAArch64Jit>(engine);
 }
 

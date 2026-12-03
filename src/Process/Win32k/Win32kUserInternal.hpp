@@ -383,7 +383,7 @@ class HandleTable {
     } else {
       if (slots_.count() >= 0xFF00) return nullptr;
       slot = uint32_t(slots_.count());
-      if (!slots_.push_back(nullptr) || !gens_.push_back(1)) return nullptr;
+      if (!slots_.push_back(nullptr) || !gens_.push_back(1)) [[unlikely]] return nullptr;
     }
     T* item = items_.emplace(static_cast<Args&&>(args)...);
     if (!item) { free_.push_back(slot); return nullptr; }

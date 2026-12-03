@@ -203,10 +203,10 @@ bool Value::get_bytes(ConstByteView* out) const {
 bool Parser::next(Value* out) {
   if (!ok_ || position_ >= data_.size()) return false;
   const uint64_t left = data_.size() - position_;
-  if (left < 8) return fail();
+  if (left < 8) [[unlikely]] return fail();
   const uint32_t size = le32_at(data_, position_);
   const uint32_t type = le32_at(data_, position_ + 4);
-  if (size > left - 8) return fail();
+  if (size > left - 8) [[unlikely]] return fail();
   out->type = type;
   out->body = data_.subview(position_ + 8, size);
   out->whole = data_.subview(position_, 8 + uint64_t{size});
@@ -245,7 +245,7 @@ bool Parser::string(StringView* out, bool allow_none) {
 
 bool Parser::structure(Parser* inner) {
   Value v;
-  if (!next(&v) || v.type != kStruct || depth_ + 1 >= kMaxDepth) return fail();
+  if (!next(&v) || v.type != kStruct || depth_ + 1 >= kMaxDepth) [[unlikely]] return fail();
   *inner = Parser(v.body, depth_ + 1);
   return true;
 }
@@ -283,13 +283,13 @@ bool ArrayReader::open(const Value& value) {
   ConstByteView body = value.body;
   choice_type_ = kChoiceNone;
   if (value.type == kChoice) {
-    if (body.size() < 8) return false;
+    if (body.size() < 8) [[unlikely]] return false;
     choice_type_ = le32_at(body, 0);
     body = body.subview(8);
   } else if (value.type != kArray) {
     return false;
   }
-  if (body.size() < 8) return false;
+  if (body.size() < 8) [[unlikely]] return false;
   child_size_ = le32_at(body, 0);
   child_type_ = le32_at(body, 4);
   values_ = body.subview(8);

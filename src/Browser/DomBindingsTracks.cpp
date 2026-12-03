@@ -96,14 +96,14 @@ NATIVE(vtt_parse) {
   JsObject* cues = vm.new_array();
   JsObject* regions = vm.new_array();
   JsObject* styles = vm.new_array();
-  if (!out || !cues || !regions || !styles) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+  if (!out || !cues || !regions || !styles) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
   for (const auto& c : file.cues.view()) {
     JsObject* o = cue_object(vm, *c);
-    if (!o || !vm.array_push(cues, Value::make_object(o))) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+    if (!o || !vm.array_push(cues, Value::make_object(o))) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
   }
   for (const auto& r : file.regions.view()) {
     JsObject* o = vm.new_plain();
-    if (!o) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+    if (!o) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
     vm.define_named(o, "id", str_value(vm, r->id.view()));
     vm.define_named(o, "width", num_value(r->width));
     vm.define_named(o, "lines", num_value(r->lines));
@@ -112,10 +112,10 @@ NATIVE(vtt_parse) {
     vm.define_named(o, "vx", num_value(r->viewport_x));
     vm.define_named(o, "vy", num_value(r->viewport_y));
     vm.define_named(o, "scroll", bool_value(r->scroll_up));
-    if (!vm.array_push(regions, Value::make_object(o))) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+    if (!vm.array_push(regions, Value::make_object(o))) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
   }
   for (const auto& s : file.styles.view())
-    if (!vm.array_push(styles, str_value(vm, s.view()))) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+    if (!vm.array_push(styles, str_value(vm, s.view()))) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
   vm.define_named(out, "cues", Value::make_object(cues));
   vm.define_named(out, "regions", Value::make_object(regions));
   vm.define_named(out, "styles", Value::make_object(styles));
@@ -128,7 +128,7 @@ NATIVE(vtt_html) {
   (void)self;
   String text(vm.allocator()), html(vm.allocator());
   if (!arg_text(vm, arg_at(args, argc, 0), &text)) return false;
-  if (!media::vtt_cue_text_to_html(text.view(), &html)) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+  if (!media::vtt_cue_text_to_html(text.view(), &html)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
   *result = str_value(vm, html.view());
   return true;
 }
@@ -141,7 +141,7 @@ NATIVE(vtt_settings) {
   media::VttCue cue(vm.allocator());
   media::apply_vtt_settings(settings.view(), &cue);
   JsObject* o = cue_object(vm, cue);
-  if (!o) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+  if (!o) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
   *result = Value::make_object(o);
   return true;
 }
@@ -184,11 +184,11 @@ bool read_region(Vm& vm, const Value& o, media::VttRegion* r) {
 NATIVE(tt_publish) {
   (void)self;
   dom::Node* element = node_of(arg_at(args, argc, 0));
-  if (!element) return vm.throw_error(ErrorKind::TypeError, "The first argument is not an element.");
+  if (!element) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "The first argument is not an element.");
   const Value list = arg_at(args, argc, 1);
   double length = 0;
   Value lv;
-  if (!list.is_object() || !vm.get_named(list, "length", &lv) || !vm.to_number(lv, &length)) return vm.throw_error(ErrorKind::TypeError, "The second argument is not an array.");
+  if (!list.is_object() || !vm.get_named(list, "length", &lv) || !vm.to_number(lv, &length)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "The second argument is not an array.");
   if (!(length >= 0)) length = 0;
   if (length > 20000) length = 20000;
   List<UniquePointer<PageObjects::TrackCue>> cues(vm.allocator());
@@ -198,7 +198,7 @@ NATIVE(tt_publish) {
     Value o;
     if (!vm.get_named(list, name.view(), &o)) return false;
     auto tc = UniquePointer<PageObjects::TrackCue>::make(vm.allocator(), vm.allocator());
-    if (!tc) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+    if (!tc) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
     media::VttCue& c = tc->cue;
     double v;
     if (!flag_field(vm, o, "show", &tc->showing) || !number_field(vm, o, "start", &c.start) || !number_field(vm, o, "end", &c.end) || !text_field(vm, o, "text", &c.text) ||
@@ -222,7 +222,7 @@ NATIVE(tt_publish) {
       if (!read_region(vm, region, &c.region)) return false;
       c.has_region = true;
     }
-    if (!cues.push_back(util::move(tc))) return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+    if (!cues.push_back(util::move(tc))) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
   }
   PageObjects::Lock lock(objs(vm));
   objs(vm).video_set_cues(element->serial, util::move(cues));

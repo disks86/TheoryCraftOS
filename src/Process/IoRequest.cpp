@@ -30,7 +30,7 @@ void IoRequestTable::release(ByteView& data) {
 }
 
 IoRequest* IoRequestTable::add(const IoRequest& request) {
-  if (requests_.count() >= kMaxRequests) return nullptr;
+  if (requests_.count() >= kMaxRequests) [[unlikely]] return nullptr;
   IoRequest* made = requests_.insert(request);
   if (!made) return nullptr;
   made->id = next_id_++;
@@ -111,7 +111,7 @@ void IoRequestTable::erase(uint32_t id) {
 }
 
 bool CompletionQueue::post(const Packet& packet) {
-  if (packets_.count() >= kMaxPackets) return false;
+  if (packets_.count() >= kMaxPackets) [[unlikely]] return false;
   return packets_.enqueue(packet);
 }
 

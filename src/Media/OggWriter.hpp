@@ -66,12 +66,12 @@ inline bool page(ByteBuffer* out, uint8_t type, int64_t granule, uint32_t serial
   const bool ok = out->append(ConstByteView(reinterpret_cast<const uint8_t*>("OggS"), 4)) && out->put8(0) && out->put8(type) &&
                   put_le(out, static_cast<uint64_t>(granule), 8) && put_le(out, serial, 4) && put_le(out, sequence, 4) && put_le(out, 0, 4) &&   // (the checksum, below)
                   out->put8(static_cast<uint8_t>(segments)) && out->append(ConstByteView(table, segments));
-  if (!ok) {
+  if (!ok) [[unlikely]] {
     out->truncate(start);
     return false;
   }
   for (uint32_t i = 0; i < count; ++i)
-    if (!out->append(packets[i])) {
+    if (!out->append(packets[i])) [[unlikely]] {
       out->truncate(start);
       return false;
     }

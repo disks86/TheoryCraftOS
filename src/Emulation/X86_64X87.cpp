@@ -122,7 +122,7 @@ bool X86_64Cpu::x87_store_ext(GuestMemory& m, uint64_t address, const Ext& value
 X86_64Cpu::Step X86_64Cpu::step_x87(GuestMemory& m, uint8_t op) {
   auto bad_decode = [&]() { return fail(d_.available < 15 ? 14 : 6, s_.rip + d_.available); };
   auto advance = [&]() { s_.rip += d_.position; };
-  if (!decode_modrm() || !finish_decode()) return bad_decode();
+  if (!decode_modrm() || !finish_decode()) [[unlikely]] return bad_decode();
   const uint32_t reg = d_.reg & 7;
   x87_underflowed_ = false;
   x87_c1_set_ = false;
@@ -192,7 +192,7 @@ X86_64Cpu::Step X86_64Cpu::step_x87(GuestMemory& m, uint8_t op) {
       const uint32_t format = op == 0xD8 ? 0 : op == 0xDC ? 2 : op == 0xDA ? 1 : 3;
       if (memory) {
         Ext b;
-        if (!load_operand(format, &b)) return Step::Fault;
+        if (!load_operand(format, &b)) [[unlikely]] return Step::Fault;
         const Ext a = x87_read(0, env);
         if (reg == 2 || reg == 3) {      // fcom, fcomp (and ficom, ficomp)
           set_compare(compare(a, b, true, env));
@@ -212,7 +212,7 @@ X86_64Cpu::Step X86_64Cpu::step_x87(GuestMemory& m, uint8_t op) {
           x87_pop();
           return done();
         }
-        if (reg > 3) return fail(6);
+        if (reg > 3) [[unlikely]] return fail(6);
         const bool cf = s_.rflags & kCarry, zf = s_.rflags & kZero, pf = s_.rflags & kParity;
         const bool condition = reg == 0 ? cf : reg == 1 ? zf : reg == 2 ? (cf || zf) : pf;
         if (condition) {
@@ -234,13 +234,13 @@ X86_64Cpu::Step X86_64Cpu::step_x87(GuestMemory& m, uint8_t op) {
       }
       // DC and DE register forms: ST(i) = ST(i) op ST(0), with the subtract and divide encodings swapped (reg 4 is FSUBR, 5 FSUB, 6 FDIVR, 7 FDIV)
       if (op == 0xDE && reg == 3) {      // fcompp (DE D9)
-        if (i != 1) return fail(6);
+        if (i != 1) [[unlikely]] return fail(6);
         set_compare(compare(x87_read(0, env), x87_read(1, env), true, env));
         x87_pop();
         x87_pop();
         return done();
       }
-      if (reg == 2 || reg == 3) {      // DC D0/D8: not instructions; DE D0.. likewise
+      if (reg == 2 || reg == 3) [[unlikely]] {      // DC D0/D8: not instructions; DE D0.. likewise
         return fail(6);
       }
       const Ext st0 = x87_read(0, env), sti = x87_read(i, env);
@@ -256,19 +256,19 @@ X86_64Cpu::Step X86_64Cpu::step_x87(GuestMemory& m, uint8_t op) {
         switch (reg) {
           case 0: {      // fld m32
             uint64_t v;
-            if (!load(m, memory_address(), 4, &v)) return Step::Fault;
+            if (!load(m, memory_address(), 4, &v)) [[unlikely]] return Step::Fault;
             x87_push(from_single(static_cast<uint32_t>(v), env), env);
             return done();
           }
           case 2: case 3: {      // fst m32, fstp m32
             const Ext a = x87_read(0, env);
-            if (!store(m, memory_address(), 4, to_single(a, env))) return Step::Fault;
+            if (!store(m, memory_address(), 4, to_single(a, env))) [[unlikely]] return Step::Fault;
             if (reg == 3) x87_pop();
             return done();
           }
           case 4: {      // fldenv: the 28-byte environment (32-bit protected mode layout)
             uint8_t raw[28];
-            if (!m.read(memory_address(), ByteView(raw, 28))) return fail(14, memory_address(), 0);
+            if (!m.read(memory_address(), ByteView(raw, 28))) [[unlikely]] return fail(14, memory_address(), 0);
             s_.fpu_control = static_cast<uint16_t>(raw[0] | (raw[1] << 8));
             s_.fpu_status = static_cast<uint16_t>(raw[4] | (raw[5] << 8));
             const uint16_t tags = static_cast<uint16_t>(raw[8] | (raw[9] << 8));
@@ -279,7 +279,7 @@ X86_64Cpu::Step X86_64Cpu::step_x87(GuestMemory& m, uint8_t op) {
           }
           case 5: {      // fldcw
             uint64_t v;
-            if (!load(m, memory_address(), 2, &v)) return Step::Fault;
+            if (!load(m, memory_address(), 2, &v)) [[unlikely]] return Step::Fault;
             s_.fpu_control = static_cast<uint16_t>(v);
             advance();
             return Step::Ok;
@@ -290,13 +290,13 @@ X86_64Cpu::Step X86_64Cpu::step_x87(GuestMemory& m, uint8_t op) {
             raw[0] = static_cast<uint8_t>(s_.fpu_control); raw[1] = static_cast<uint8_t>(s_.fpu_control >> 8);
             raw[4] = static_cast<uint8_t>(s_.fpu_status); raw[5] = static_cast<uint8_t>(s_.fpu_status >> 8);
             raw[8] = static_cast<uint8_t>(tags); raw[9] = static_cast<uint8_t>(tags >> 8);
-            if (!m.write(memory_address(), ConstByteView(raw, 28))) return fail(14, memory_address(), 2);
+            if (!m.write(memory_address(), ConstByteView(raw, 28))) [[unlikely]] return fail(14, memory_address(), 2);
             s_.fpu_control |= 0x3F;
             advance();
             return Step::Ok;
           }
           case 7: {      // fnstcw
-            if (!store(m, memory_address(), 2, s_.fpu_control)) return Step::Fault;
+            if (!store(m, memory_address(), 2, s_.fpu_control)) [[unlikely]] return Step::Fault;
             advance();
             return Step::Ok;
           }
@@ -319,7 +319,7 @@ X86_64Cpu::Step X86_64Cpu::step_x87(GuestMemory& m, uint8_t op) {
           return done();
         }
         case 2:      // fnop (D9 D0)
-          if (i != 0) return fail(6);
+          if (i != 0) [[unlikely]] return fail(6);
           advance();
           return Step::Ok;
         case 4:
@@ -468,7 +468,7 @@ X86_64Cpu::Step X86_64Cpu::step_x87(GuestMemory& m, uint8_t op) {
         switch (reg) {
           case 0: {      // fild m32
             uint64_t v;
-            if (!load(m, memory_address(), 4, &v)) return Step::Fault;
+            if (!load(m, memory_address(), 4, &v)) [[unlikely]] return Step::Fault;
             x87_push(from_integer(static_cast<int32_t>(v)), env);
             return done();
           }
@@ -476,19 +476,19 @@ X86_64Cpu::Step X86_64Cpu::step_x87(GuestMemory& m, uint8_t op) {
             const Ext a = x87_read(0, env);
             int64_t out = 0;
             const bool ok = to_integer(a, 32, reg == 1 ? Rounding::TowardZero : env.mode, env, &out);
-            if (!store(m, memory_address(), 4, static_cast<uint64_t>(ok ? out : INT32_MIN))) return Step::Fault;
+            if (!store(m, memory_address(), 4, static_cast<uint64_t>(ok ? out : INT32_MIN))) [[unlikely]] return Step::Fault;
             if (reg != 2) x87_pop();
             return done();
           }
           case 5: {      // fld m80
             Ext v;
-            if (!x87_load_ext(m, memory_address(), &v)) return Step::Fault;
+            if (!x87_load_ext(m, memory_address(), &v)) [[unlikely]] return Step::Fault;
             x87_push(v, env);
             return done();
           }
           case 7: {      // fstp m80
             const Ext a = x87_read(0, env);
-            if (!x87_store_ext(m, memory_address(), a)) return Step::Fault;
+            if (!x87_store_ext(m, memory_address(), a)) [[unlikely]] return Step::Fault;
             x87_pop();
             return done();
           }
@@ -504,7 +504,7 @@ X86_64Cpu::Step X86_64Cpu::step_x87(GuestMemory& m, uint8_t op) {
         }
         return done();
       }
-      if (reg == 4) {
+      if (reg == 4) [[unlikely]] {
         if (i == 2) { s_.fpu_status = static_cast<uint16_t>(s_.fpu_status & 0x7F00); advance(); return Step::Ok; }      // fnclex
         if (i == 3) { x87_reset(); advance(); return Step::Ok; }      // fninit
         if (i == 0 || i == 1 || i == 4) { advance(); return Step::Ok; }      // fneni, fndisi, fnsetpm: no-ops
@@ -522,7 +522,7 @@ X86_64Cpu::Step X86_64Cpu::step_x87(GuestMemory& m, uint8_t op) {
         switch (reg) {
           case 0: {      // fld m64
             uint64_t v;
-            if (!load(m, memory_address(), 8, &v)) return Step::Fault;
+            if (!load(m, memory_address(), 8, &v)) [[unlikely]] return Step::Fault;
             x87_push(from_double(v, env), env);
             return done();
           }
@@ -530,19 +530,19 @@ X86_64Cpu::Step X86_64Cpu::step_x87(GuestMemory& m, uint8_t op) {
             const Ext a = x87_read(0, env);
             int64_t out = 0;
             const bool ok = to_integer(a, 64, Rounding::TowardZero, env, &out);
-            if (!store(m, memory_address(), 8, static_cast<uint64_t>(ok ? out : INT64_MIN))) return Step::Fault;
+            if (!store(m, memory_address(), 8, static_cast<uint64_t>(ok ? out : INT64_MIN))) [[unlikely]] return Step::Fault;
             x87_pop();
             return done();
           }
           case 2: case 3: {      // fst m64, fstp m64
             const Ext a = x87_read(0, env);
-            if (!store(m, memory_address(), 8, to_double(a, env))) return Step::Fault;
+            if (!store(m, memory_address(), 8, to_double(a, env))) [[unlikely]] return Step::Fault;
             if (reg == 3) x87_pop();
             return done();
           }
           case 4: {      // frstor: the 28-byte environment, then ST(0)..ST(7)
             uint8_t raw[108];
-            if (!m.read(memory_address(), ByteView(raw, 108))) return fail(14, memory_address(), 0);
+            if (!m.read(memory_address(), ByteView(raw, 108))) [[unlikely]] return fail(14, memory_address(), 0);
             s_.fpu_control = static_cast<uint16_t>(raw[0] | (raw[1] << 8));
             s_.fpu_status = static_cast<uint16_t>(raw[4] | (raw[5] << 8));
             const uint16_t tags = static_cast<uint16_t>(raw[8] | (raw[9] << 8));
@@ -570,13 +570,13 @@ X86_64Cpu::Step X86_64Cpu::step_x87(GuestMemory& m, uint8_t op) {
               raw[28 + 10 * k + 8] = static_cast<uint8_t>(e.se);
               raw[28 + 10 * k + 9] = static_cast<uint8_t>(e.se >> 8);
             }
-            if (!m.write(memory_address(), ConstByteView(raw, 108))) return fail(14, memory_address(), 2);
+            if (!m.write(memory_address(), ConstByteView(raw, 108))) [[unlikely]] return fail(14, memory_address(), 2);
             x87_reset();
             advance();
             return Step::Ok;
           }
           case 7: {      // fnstsw m16
-            if (!store(m, memory_address(), 2, s_.fpu_status)) return Step::Fault;
+            if (!store(m, memory_address(), 2, s_.fpu_status)) [[unlikely]] return Step::Fault;
             advance();
             return Step::Ok;
           }
@@ -606,7 +606,7 @@ X86_64Cpu::Step X86_64Cpu::step_x87(GuestMemory& m, uint8_t op) {
         switch (reg) {
           case 0: {      // fild m16
             uint64_t v;
-            if (!load(m, memory_address(), 2, &v)) return Step::Fault;
+            if (!load(m, memory_address(), 2, &v)) [[unlikely]] return Step::Fault;
             x87_push(from_integer(static_cast<int16_t>(v)), env);
             return done();
           }
@@ -614,13 +614,13 @@ X86_64Cpu::Step X86_64Cpu::step_x87(GuestMemory& m, uint8_t op) {
             const Ext a = x87_read(0, env);
             int64_t out = 0;
             const bool ok = to_integer(a, 16, reg == 1 ? Rounding::TowardZero : env.mode, env, &out);
-            if (!store(m, memory_address(), 2, static_cast<uint64_t>(ok ? out : INT16_MIN))) return Step::Fault;
+            if (!store(m, memory_address(), 2, static_cast<uint64_t>(ok ? out : INT16_MIN))) [[unlikely]] return Step::Fault;
             if (reg != 2) x87_pop();
             return done();
           }
           case 5: {      // fild m64
             uint64_t v;
-            if (!load(m, memory_address(), 8, &v)) return Step::Fault;
+            if (!load(m, memory_address(), 8, &v)) [[unlikely]] return Step::Fault;
             x87_push(from_integer(static_cast<int64_t>(v)), env);
             return done();
           }
@@ -628,13 +628,13 @@ X86_64Cpu::Step X86_64Cpu::step_x87(GuestMemory& m, uint8_t op) {
             const Ext a = x87_read(0, env);
             int64_t out = 0;
             const bool ok = to_integer(a, 64, env.mode, env, &out);
-            if (!store(m, memory_address(), 8, static_cast<uint64_t>(ok ? out : INT64_MIN))) return Step::Fault;
+            if (!store(m, memory_address(), 8, static_cast<uint64_t>(ok ? out : INT64_MIN))) [[unlikely]] return Step::Fault;
             x87_pop();
             return done();
           }
           case 4: {      // fbld m80: eighteen packed decimal digits and a sign byte
             uint8_t raw[10];
-            if (!m.read(memory_address(), ByteView(raw, 10))) return fail(14, memory_address(), 0);
+            if (!m.read(memory_address(), ByteView(raw, 10))) [[unlikely]] return fail(14, memory_address(), 0);
             uint64_t value = 0;
             for (int b = 8; b >= 0; --b) value = value * 100 + (raw[b] >> 4) * 10 + (raw[b] & 15);
             const bool negative = (raw[9] & 0x80) != 0;
@@ -660,7 +660,7 @@ X86_64Cpu::Step X86_64Cpu::step_x87(GuestMemory& m, uint8_t op) {
               }
               if (a.sign()) raw[9] = 0x80;
             }
-            if (!m.write(memory_address(), ConstByteView(raw, 10))) return fail(14, memory_address(), 2);
+            if (!m.write(memory_address(), ConstByteView(raw, 10))) [[unlikely]] return fail(14, memory_address(), 2);
             x87_pop();
             return done();
           }
@@ -670,7 +670,7 @@ X86_64Cpu::Step X86_64Cpu::step_x87(GuestMemory& m, uint8_t op) {
       switch (reg) {
         case 0: s_.fpu_valid = static_cast<uint8_t>(s_.fpu_valid & ~(1u << ((x87_top() + i) & 7))); x87_pop(); advance(); return Step::Ok;      // ffreep
         case 4:
-          if (i != 0) return fail(6);
+          if (i != 0) [[unlikely]] return fail(6);
           set_reg(0, 2, s_.fpu_status);      // fnstsw ax
           advance();
           return Step::Ok;

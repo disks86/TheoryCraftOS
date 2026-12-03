@@ -23,7 +23,7 @@ bool ProtectedCodeMemory::allocate(uint64_t size, CodeRegion* out) {
   if (size == 0 || size > UINT64_MAX - (kCodePage - 1)) return false;
   const uint64_t page_count = (size + kCodePage - 1) / kCodePage;
   uint8_t* memory = pages_.allocate_pages(page_count);
-  if (!memory) return false;
+  if (!memory) [[unlikely]] return false;
   CodeRegion region;
   region.bytes = ByteView(memory, page_count * kCodePage);
   if (!protect(region, PageAccess::ReadWrite)) {

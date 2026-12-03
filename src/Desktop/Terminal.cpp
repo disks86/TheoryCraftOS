@@ -141,7 +141,7 @@ void Terminal::run(StringView line) {
 bool Terminal::start_command(StringView folder, StringView line) {
   {
     UiGuard lock(this);
-    if (!pending_folder_.assign(folder) || !pending_line_.assign(line)) return false;
+    if (!pending_folder_.assign(folder) || !pending_line_.assign(line)) [[unlikely]] return false;
   }
   fire({&Terminal::on_start_command, this});
   return true;

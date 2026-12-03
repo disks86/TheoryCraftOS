@@ -108,16 +108,16 @@ bool decode_y4m(ConstByteView data, Image* out) {
   while (at < data.size() && data[at] != '\n') {
     if (data[at] != ' ') return false;
     ++at;
-    if (at >= data.size()) return false;
+    if (at >= data.size()) [[unlikely]] return false;
     const uint8_t key = data[at++];
     if (key == 'W') {
-      if (!read_number(data, &at, &width)) return false;
+      if (!read_number(data, &at, &width)) [[unlikely]] return false;
     } else if (key == 'H') {
-      if (!read_number(data, &at, &height)) return false;
+      if (!read_number(data, &at, &height)) [[unlikely]] return false;
     } else if (key == 'F') {
       if (!read_number(data, &at, &rate_num) || at >= data.size() || data[at++] != ':' || !read_number(data, &at, &rate_den)) return false;
     } else if (key == 'I') {
-      if (at >= data.size()) return false;
+      if (at >= data.size()) [[unlikely]] return false;
       if (data[at] != 'p' && data[at] != '?') return false;  // interlaced material is not woven back together
       ++at;
     } else {
@@ -149,7 +149,7 @@ bool decode_y4m(ConstByteView data, Image* out) {
     if (scan >= data.size() || data.size() - (scan + 1) < frame_bytes) break;
     scan += 1 + frame_bytes;
     ++frames;
-    if (frames * width * height > Image::kMaxPixels) return false;
+    if (frames * width * height > Image::kMaxPixels) [[unlikely]] return false;
   }
   if (frames == 0 || !out->create(static_cast<uint32_t>(width), static_cast<uint32_t>(height), static_cast<uint32_t>(frames))) return false;
 

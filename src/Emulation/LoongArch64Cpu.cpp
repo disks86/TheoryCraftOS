@@ -171,7 +171,7 @@ bool LoongArch64Cpu::store(GuestMemory& m, uint64_t address, uint32_t size, uint
 
 UniquePointer<IGuestCpu> LoongArch64Cpu::clone_for_thread(allocators::IAllocator& allocator, uint64_t stack_pointer, bool set_tls, uint64_t tls) const {
   UniquePointer<LoongArch64Cpu> copy = UniquePointer<LoongArch64Cpu>::make(allocator, *this);
-  if (!copy) return UniquePointer<IGuestCpu>();
+  if (!copy) [[unlikely]] return UniquePointer<IGuestCpu>();
   copy->s_.r[4] = 0;
   if (stack_pointer) copy->s_.r[3] = stack_pointer;
   if (set_tls) copy->s_.r[2] = tls;
@@ -183,7 +183,7 @@ UniquePointer<IGuestCpu> LoongArch64Cpu::clone_for_thread(allocators::IAllocator
 StopReason LoongArch64Cpu::run(GuestMemory& memory, uint64_t max_instructions) {
   for (uint64_t done = 0; done < max_instructions; ++done) {
     const Step r = step(memory);
-    if (r == Step::Fault) return StopReason::Fault;
+    if (r == Step::Fault) [[unlikely]] return StopReason::Fault;
     ++retired_;
     if (r == Step::Syscall) return StopReason::Syscall;
   }
@@ -192,7 +192,7 @@ StopReason LoongArch64Cpu::run(GuestMemory& memory, uint64_t max_instructions) {
   // the program tries again).
   for (uint32_t extra = 0; reservation_valid_ && extra < 64; ++extra) {
     const Step r = step(memory);
-    if (r == Step::Fault) return StopReason::Fault;
+    if (r == Step::Fault) [[unlikely]] return StopReason::Fault;
     ++retired_;
     if (r == Step::Syscall) return StopReason::Syscall;
   }
@@ -202,9 +202,9 @@ StopReason LoongArch64Cpu::run(GuestMemory& memory, uint64_t max_instructions) {
 
 LoongArch64Cpu::Step LoongArch64Cpu::step(GuestMemory& m) {
   instruction_start_ = s_.pc;
-  if (s_.pc & 3) return fail(13, s_.pc);      // (an instruction address that is not a multiple of four)
+  if (s_.pc & 3) [[unlikely]] return fail(13, s_.pc);      // (an instruction address that is not a multiple of four)
   uint8_t raw[4];
-  if (!m.fetch(s_.pc, ByteView(raw, 4))) return fail(14, s_.pc, 0x10);
+  if (!m.fetch(s_.pc, ByteView(raw, 4))) [[unlikely]] return fail(14, s_.pc, 0x10);
   const uint32_t insn = uint32_t{raw[0]} | (uint32_t{raw[1]} << 8) | (uint32_t{raw[2]} << 16) | (uint32_t{raw[3]} << 24);
   const Step r = execute(m, insn);
   s_.r[0] = 0;
@@ -280,7 +280,7 @@ LoongArch64Cpu::Step LoongArch64Cpu::execute(GuestMemory& m, uint32_t insn) {
       const uint32_t size = (op & 2) ? 8 : 4;
       if (op == 0x20 || op == 0x22 || op == 0x24 || op == 0x26) {      // ll.w, ll.d, ldptr.w, ldptr.d
         uint64_t value;
-        if (!load(m, address, size, &value)) return Step::Fault;
+        if (!load(m, address, size, &value)) [[unlikely]] return Step::Fault;
         if (size == 4) value = sext32(value);
         if (op < 0x24) {
           reservation_valid_ = true;
@@ -289,15 +289,15 @@ LoongArch64Cpu::Step LoongArch64Cpu::execute(GuestMemory& m, uint32_t insn) {
         }
         set_r(rd, value);
       } else if (op == 0x25 || op == 0x27) {      // stptr.w, stptr.d
-        if (!store(m, address, size, s_.r[rd])) return Step::Fault;
+        if (!store(m, address, size, s_.r[rd])) [[unlikely]] return Step::Fault;
       } else {      // sc.w, sc.d: stores if the reservation still stands and the word still holds what LL read
         bool stored = false;
         if (reservation_valid_ && reservation_address_ == address) {
           uint64_t now;
-          if (!load(m, address, size, &now)) return Step::Fault;
+          if (!load(m, address, size, &now)) [[unlikely]] return Step::Fault;
           if (size == 4) now = sext32(now);
           if (now == reservation_value_) {
-            if (!store(m, address, size, s_.r[rd])) return Step::Fault;
+            if (!store(m, address, size, s_.r[rd])) [[unlikely]] return Step::Fault;
             stored = true;
           }
         }
@@ -313,31 +313,31 @@ LoongArch64Cpu::Step LoongArch64Cpu::execute(GuestMemory& m, uint32_t insn) {
       switch (op) {
         case 0xA0: case 0xA1: case 0xA2: case 0xA3: {      // ld.b, ld.h, ld.w, ld.d
           const uint32_t size = 1u << (op - 0xA0);
-          if (!load(m, address, size, &value)) return Step::Fault;
+          if (!load(m, address, size, &value)) [[unlikely]] return Step::Fault;
           set_r(rd, static_cast<uint64_t>(sext(value, size * 8)));
           break;
         }
         case 0xA4: case 0xA5: case 0xA6: case 0xA7:      // st.b, st.h, st.w, st.d
-          if (!store(m, address, 1u << (op - 0xA4), s_.r[rd])) return Step::Fault;
+          if (!store(m, address, 1u << (op - 0xA4), s_.r[rd])) [[unlikely]] return Step::Fault;
           break;
         case 0xA8: case 0xA9: case 0xAA:      // ld.bu, ld.hu, ld.wu
-          if (!load(m, address, 1u << (op - 0xA8), &value)) return Step::Fault;
+          if (!load(m, address, 1u << (op - 0xA8), &value)) [[unlikely]] return Step::Fault;
           set_r(rd, value);
           break;
         case 0xAB: break;      // preld: a hint
         case 0xAC:      // fld.s
-          if (!load(m, address, 4, &value)) return Step::Fault;
+          if (!load(m, address, 4, &value)) [[unlikely]] return Step::Fault;
           write_single(rd, value);
           break;
         case 0xAD:      // fst.s
-          if (!store(m, address, 4, s_.f[rd])) return Step::Fault;
+          if (!store(m, address, 4, s_.f[rd])) [[unlikely]] return Step::Fault;
           break;
         case 0xAE:      // fld.d
-          if (!load(m, address, 8, &value)) return Step::Fault;
+          if (!load(m, address, 8, &value)) [[unlikely]] return Step::Fault;
           s_.f[rd] = value;
           break;
         case 0xAF:      // fst.d
-          if (!store(m, address, 8, s_.f[rd])) return Step::Fault;
+          if (!store(m, address, 8, s_.f[rd])) [[unlikely]] return Step::Fault;
           break;
         default: return undefined();      // (the vector loads and stores)
       }
@@ -355,7 +355,7 @@ LoongArch64Cpu::Step LoongArch64Cpu::execute(GuestMemory& m, uint32_t insn) {
     }
     case 0x12: {      // bceqz, bcnez
       const uint32_t kind = field(insn, 9, 8);
-      if (kind > 1) return undefined();
+      if (kind > 1) [[unlikely]] return undefined();
       const uint64_t offset = static_cast<uint64_t>(sext((uint64_t{field(insn, 4, 0)} << 16) | field(insn, 25, 10), 21)) << 2;
       s_.pc = ((s_.fcc[field(insn, 7, 5)] == 0) == (kind == 0)) ? s_.pc + offset : next;
       return Step::Ok;
@@ -403,20 +403,20 @@ LoongArch64Cpu::Step LoongArch64Cpu::register_operation(uint32_t insn) {
     if (op11 == 0x003) {      // bstrins.w, bstrpick.w: bits msb..lsb of the low word
       if (insn & (1u << 15)) {
         const uint32_t msb = field(insn, 20, 16), lsb = field(insn, 14, 10);
-        if (lsb > msb) return undefined();
+        if (lsb > msb) [[unlikely]] return undefined();
         const uint64_t mask = (uint64_t{2} << (msb - lsb)) - 1;
         set_r(rd, sext32((a >> lsb) & mask));      // bstrpick.w
         return Step::Ok;
       }
       const uint32_t msb = field(insn, 20, 16), lsb = field(insn, 14, 10);
-      if (lsb > msb) return undefined();
+      if (lsb > msb) [[unlikely]] return undefined();
       const uint64_t mask = ((uint64_t{2} << (msb - lsb)) - 1) << lsb;
       set_r(rd, sext32((s_.r[rd] & ~mask) | ((a << lsb) & mask)));      // bstrins.w
       return Step::Ok;
     }
     if ((insn >> 22) == 0x002 || (insn >> 22) == 0x003) {      // bstrins.d, bstrpick.d
       const uint32_t msb = field(insn, 21, 16), lsb = field(insn, 15, 10);
-      if (lsb > msb) return undefined();
+      if (lsb > msb) [[unlikely]] return undefined();
       const uint64_t ones = msb - lsb == 63 ? ~uint64_t{0} : (uint64_t{1} << (msb - lsb + 1)) - 1;
       if ((insn >> 22) == 0x003) set_r(rd, (a >> lsb) & ones);
       else set_r(rd, (s_.r[rd] & ~(ones << lsb)) | ((a & ones) << lsb));
@@ -424,14 +424,14 @@ LoongArch64Cpu::Step LoongArch64Cpu::register_operation(uint32_t insn) {
     }
     const uint32_t amount = field(insn, 15, 10);
     switch (insn >> 16) {      // (a word shift has bit 15 set and a 5-bit amount; a doubleword shift a 6-bit one)
-      case 0x0040: if (!(insn & 0x8000)) return undefined(); value = sext32(a << (amount & 31)); break;                                      // slli.w
+      case 0x0040: if (!(insn & 0x8000)) [[unlikely]] return undefined(); value = sext32(a << (amount & 31)); break;                                      // slli.w
       case 0x0041: value = a << amount; break;                                                                                             // slli.d
-      case 0x0044: if (!(insn & 0x8000)) return undefined(); value = sext32((a & 0xFFFFFFFFu) >> (amount & 31)); break;                      // srli.w
+      case 0x0044: if (!(insn & 0x8000)) [[unlikely]] return undefined(); value = sext32((a & 0xFFFFFFFFu) >> (amount & 31)); break;                      // srli.w
       case 0x0045: value = a >> amount; break;                                                                                             // srli.d
-      case 0x0048: if (!(insn & 0x8000)) return undefined(); value = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(a)) >> (amount & 31)); break;      // srai.w
+      case 0x0048: if (!(insn & 0x8000)) [[unlikely]] return undefined(); value = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(a)) >> (amount & 31)); break;      // srai.w
       case 0x0049: value = static_cast<uint64_t>(static_cast<int64_t>(a) >> amount); break;                                                // srai.d
       case 0x004C: {                                                                                                                       // rotri.w
-        if (!(insn & 0x8000)) return undefined();
+        if (!(insn & 0x8000)) [[unlikely]] return undefined();
         const uint32_t w = static_cast<uint32_t>(a), n = amount & 31;
         value = sext32(n ? (w >> n) | (w << (32 - n)) : w);
         break;
@@ -444,7 +444,7 @@ LoongArch64Cpu::Step LoongArch64Cpu::register_operation(uint32_t insn) {
   }
 
   if (op17 == 0) {      // two registers
-    if (rk >= 0x1C) return undefined();
+    if (rk >= 0x1C) [[unlikely]] return undefined();
     switch (insn >> 10) {
       case 0x04: value = count_leading_zeros(~a & 0xFFFFFFFFu, 32); break;      // clo.w
       case 0x05: value = count_leading_zeros(a & 0xFFFFFFFFu, 32); break;       // clz.w
@@ -479,8 +479,8 @@ LoongArch64Cpu::Step LoongArch64Cpu::register_operation(uint32_t insn) {
 
   switch (op17) {
     case 0x002: case 0x003:      // asrtle.d, asrtgt.d: a bound check
-      if (rd != 0) return undefined();
-      if (op17 == 0x002 ? a > b : a <= b) return fail(5);
+      if (rd != 0) [[unlikely]] return undefined();
+      if (op17 == 0x002 ? a > b : a <= b) [[unlikely]] return fail(5);
       return Step::Ok;
     case 0x008: case 0x009: case 0x00A: case 0x00B: {      // alsl.w: (rj << sa) + rk
       const uint32_t sa = field(insn, 16, 15) + 1;
@@ -583,18 +583,18 @@ LoongArch64Cpu::Step LoongArch64Cpu::memory_indexed(GuestMemory& m, uint32_t ins
     const uint32_t kind = field(insn, 21, 18);
     switch (kind) {
       case 0: case 1: case 2: case 3:      // ldx.b, ldx.h, ldx.w, ldx.d
-        if (!load(m, address, 1u << kind, &value)) return Step::Fault;
+        if (!load(m, address, 1u << kind, &value)) [[unlikely]] return Step::Fault;
         set_r(rd, static_cast<uint64_t>(sext(value, 8u << kind)));
         return Step::Ok;
       case 4: case 5: case 6: case 7:      // stx.b, stx.h, stx.w, stx.d
         return store(m, address, 1u << (kind - 4), s_.r[rd]) ? Step::Ok : Step::Fault;
       case 8: case 9: case 10:      // ldx.bu, ldx.hu, ldx.wu
-        if (!load(m, address, 1u << (kind - 8), &value)) return Step::Fault;
+        if (!load(m, address, 1u << (kind - 8), &value)) [[unlikely]] return Step::Fault;
         set_r(rd, value);
         return Step::Ok;
       case 11: return Step::Ok;      // preldx
       case 12: case 13:      // fldx.s, fldx.d
-        if (!load(m, address, kind == 12 ? 4 : 8, &value)) return Step::Fault;
+        if (!load(m, address, kind == 12 ? 4 : 8, &value)) [[unlikely]] return Step::Fault;
         if (kind == 12) write_single(rd, value);
         else s_.f[rd] = value;
         return Step::Ok;
@@ -611,9 +611,9 @@ LoongArch64Cpu::Step LoongArch64Cpu::memory_indexed(GuestMemory& m, uint32_t ins
     const uint32_t group = fp ? kind >> 1 : kind >> 2;
     const uint32_t size = fp ? (kind & 1 ? 8 : 4) : 1u << (kind & 3);
     const bool wants_above = (group & 1) == 0, is_store = group >= 2;
-    if ((a > b) != wants_above) return fail(5);
+    if ((a > b) != wants_above) [[unlikely]] return fail(5);
     if (is_store) return store(m, a, size, fp ? s_.f[rd] : s_.r[rd]) ? Step::Ok : Step::Fault;
-    if (!load(m, a, size, &value)) return Step::Fault;
+    if (!load(m, a, size, &value)) [[unlikely]] return Step::Fault;
     if (!fp) set_r(rd, static_cast<uint64_t>(sext(value, size * 8)));
     else if (size == 4) write_single(rd, value);
     else s_.f[rd] = value;
@@ -644,9 +644,9 @@ LoongArch64Cpu::Step LoongArch64Cpu::atomic(GuestMemory& m, uint32_t insn) {
     return undefined();
   }
   // (the instruction is not defined when rd is also one of its sources; processors refuse it)
-  if (kind != Kind::CompareSwap && rd != 0 && (rd == rj || rd == rk)) return undefined();
+  if (kind != Kind::CompareSwap && rd != 0 && (rd == rj || rd == rk)) [[unlikely]] return undefined();
   uint64_t old;
-  if (!load(m, address, size, &old)) return Step::Fault;
+  if (!load(m, address, size, &old)) [[unlikely]] return Step::Fault;
   const uint64_t extended = static_cast<uint64_t>(sext(old, size * 8));
   const int64_t so = static_cast<int64_t>(extended), sv = sext(operand, size * 8);
   const uint64_t mask = size == 8 ? ~uint64_t{0} : (uint64_t{1} << (size * 8)) - 1;
@@ -665,7 +665,7 @@ LoongArch64Cpu::Step LoongArch64Cpu::atomic(GuestMemory& m, uint32_t insn) {
     case Kind::CompareSwap: writes = (old & mask) == (s_.r[rd] & mask); break;
   }
   // (the store's permission is asked for even when a compare-and-swap leaves the memory alone, as the processor does)
-  if (!store(m, address, size, writes ? value : old)) return Step::Fault;
+  if (!store(m, address, size, writes ? value : old)) [[unlikely]] return Step::Fault;
   set_r(rd, extended);
   return Step::Ok;
 }

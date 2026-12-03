@@ -135,7 +135,7 @@ bool TodoStore::update(uint32_t id, Bucket bucket, StringView title) {
   Item* item = find(id);
   if (!item || !valid(bucket, title)) return false;
   String copy(allocator_);
-  if (!copy.assign(title)) return false;
+  if (!copy.assign(title)) [[unlikely]] return false;
   const DbParam params[] = {DbParam::from_int(static_cast<int64_t>(bucket)), DbParam::from_text(title), DbParam::from_int(id)};
   if (!run("UPDATE todo_items SET bucket = ?, title = ? WHERE item_id = ?", ArrayView<const DbParam>(params, 3))) return false;
   item->bucket = bucket;

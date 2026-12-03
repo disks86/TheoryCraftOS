@@ -680,7 +680,7 @@ bool Core::parse_header(ConstByteView packet, uint64_t pos, uint32_t first_size,
   num_parts_ = 1u << bc.literal(2);
   const uint64_t sizes_at = pos + first_size;
   const uint64_t table = uint64_t{3} * (num_parts_ - 1);
-  if (packet.size() < sizes_at || packet.size() - sizes_at < table) return false;
+  if (packet.size() < sizes_at || packet.size() - sizes_at < table) [[unlikely]] return false;
   uint64_t start = sizes_at + table;
   for (uint32_t i = 0; i < num_parts_; ++i) {
     const uint64_t left = packet.size() - start;
@@ -689,7 +689,7 @@ bool Core::parse_header(ConstByteView packet, uint64_t pos, uint32_t first_size,
       const uint64_t at = sizes_at + uint64_t{3} * i;
       size = packet[at] | (uint64_t{packet[at + 1]} << 8) | (uint64_t{packet[at + 2]} << 16);
     }
-    if (size > left) return false;
+    if (size > left) [[unlikely]] return false;
     parts_[i].start(packet.subview(start, size));
     start += size;
   }
@@ -1434,7 +1434,7 @@ void Core::update_references() {
 
 bool Core::decode(ConstByteView d) {
   shown_ = false;
-  if (d.size() < 3) return false;
+  if (d.size() < 3) [[unlikely]] return false;
   const uint32_t tag = d[0] | (uint32_t{d[1]} << 8) | (uint32_t{d[2]} << 16);
   const bool key = (tag & 1) == 0;
   const int version = (tag >> 1) & 7;
@@ -1452,7 +1452,7 @@ bool Core::decode(ConstByteView d) {
     return false;
   }
   if (first_size == 0 || d.size() - pos < first_size) return false;
-  if (key && (!allocated_ || w != width_ || h != height_) && !alloc(w, h)) return false;
+  if (key && (!allocated_ || w != width_ || h != height_) && !alloc(w, h)) [[unlikely]] return false;
 
   // A new frame goes into a buffer no reference uses.
   int free_buffer = 0;
@@ -1460,7 +1460,7 @@ bool Core::decode(ConstByteView d) {
   cur_ = free_buffer;
   key_ = key;
   if (key) init_key_frame();
-  if (!parse_header(d, pos, first_size, key, version)) return false;
+  if (!parse_header(d, pos, first_size, key, version)) [[unlikely]] return false;
   decode_modes();
   reconstruct();
   if (filter_level_) loop_filter(frames_[cur_]);
@@ -1491,7 +1491,7 @@ bool Vp8Decoder::convert() {
     ByteView dst = out_.plane(plane);
     const uint32_t dst_stride = format.plane_stride(plane), w = format.plane_width(plane), h = format.plane_height(plane);
     for (uint32_t y = 0; y < h; ++y) {
-      if (!dst.subview(uint64_t{y} * dst_stride, w).copy_from(f.plane[plane].subview(uint64_t{y} * f.stride[plane], w))) return false;
+      if (!dst.subview(uint64_t{y} * dst_stride, w).copy_from(f.plane[plane].subview(uint64_t{y} * f.stride[plane], w))) [[unlikely]] return false;
     }
   }
   format_ = format;
@@ -1508,7 +1508,7 @@ bool Vp8Decoder::decode(ConstByteView packet, int64_t pts_us) {
     keyframe_ = false;
     return true;
   }
-  if (!core_->decode(packet)) return false;
+  if (!core_->decode(packet)) [[unlikely]] return false;
   if (core_->shown()) {
     if (!convert()) return false;
     pending_ = true;

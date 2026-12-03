@@ -87,14 +87,14 @@ bool Installer::download_lines(StringView script, String* out) {
   while (rest.next_token('\n', &piece)) {
     if (piece.ends_with('\r')) piece = piece.first(piece.size() - 1);
     if (piece.ends_with('\\')) {      // continued on the next line
-      if (!line.append(piece.first(piece.size() - 1))) return false;
+      if (!line.append(piece.first(piece.size() - 1))) [[unlikely]] return false;
       continue;
     }
-    if (!line.append(piece)) return false;
+    if (!line.append(piece)) [[unlikely]] return false;
     const StringView text = line.view().trimmed();
     const uint64_t eq = text.find('=');
     const bool assignment = eq != StringView::npos && is_identifier(text.first(eq));
-    if (assignment && (!out->append(text) || !out->push_back('\n'))) return false;
+    if (assignment && (!out->append(text) || !out->push_back('\n'))) [[unlikely]] return false;
     if (assignment && text.starts_with("version=")) return true;
     line.clear();
   }
@@ -125,8 +125,8 @@ bool Installer::list_installed(List<InstalledApp>* apps) const {
     String path(allocator_);
     if (!app.name.assign(name) || !join(&path, filesystem::layout::kLinuxOpt, "/", name, "/version")) return false;
     String version(allocator_);
-    if (read_file(path.view(), 4096, &version) && !app.version.assign(version.view().trimmed())) return false;
-    if (!apps->push_back(util::move(app))) return false;
+    if (read_file(path.view(), 4096, &version) && !app.version.assign(version.view().trimmed())) [[unlikely]] return false;
+    if (!apps->push_back(util::move(app))) [[unlikely]] return false;
   }
   // By name.
   ArrayView<InstalledApp> list = apps->view();
@@ -142,9 +142,9 @@ bool Installer::list_installed(List<InstalledApp>* apps) const {
 Result Installer::resolve(StringView name, String* url, String* detail) {
   detail->clear();
   url->clear();
-  if (!valid_app_name(name)) return Result::InvalidName;
+  if (!valid_app_name(name)) [[unlikely]] return Result::InvalidName;
   String address(allocator_), script(allocator_), lines(allocator_);
-  if (!join(&address, kScriptsUrl, name)) return Result::OutOfMemory;
+  if (!join(&address, kScriptsUrl, name)) [[unlikely]] return Result::OutOfMemory;
   if (!network_.fetch(address.view(), kMaxScriptBytes, &script) || script.empty() || !script.view().starts_with("#!")) {
     detail->assign(address.view());
     return Result::NoScript;
@@ -167,7 +167,7 @@ Result Installer::resolve(StringView name, String* url, String* detail) {
     return Result::NoDownload;
   }
   String trimmed(allocator_);
-  if (!trimmed.assign(link)) return Result::OutOfMemory;
+  if (!trimmed.assign(link)) [[unlikely]] return Result::OutOfMemory;
   *url = util::move(trimmed);
   return Result::Ok;
 }
@@ -185,7 +185,7 @@ Result Installer::update(StringView name, Progress* progress, String* detail) {
   String url(allocator_), path(allocator_), current(allocator_);
   const Result r = resolve(name, &url, detail);
   if (r != Result::Ok) return r;
-  if (!join(&path, filesystem::layout::kLinuxOpt, "/", name, "/version")) return Result::OutOfMemory;
+  if (!join(&path, filesystem::layout::kLinuxOpt, "/", name, "/version")) [[unlikely]] return Result::OutOfMemory;
   if (read_file(path.view(), 4096, &current) && current.view().trimmed().equals(url.view())) return Result::UpToDate;
   return fetch_and_install(name, url.view(), progress, detail);
 }
@@ -193,16 +193,16 @@ Result Installer::update(StringView name, Progress* progress, String* detail) {
 Result Installer::fetch_and_install(StringView name, StringView url, Progress* progress, String* detail) {
   String dir(allocator_), icons(allocator_), part(allocator_), program(allocator_);
   if (!join(&dir, filesystem::layout::kLinuxOpt, "/", name) || !join(&icons, dir.view(), "/icons") || !join(&part, dir.view(), "/", name) || !part.append(".part") ||
-      !join(&program, dir.view(), "/", name))
+      !join(&program, dir.view(), "/", name)) [[unlikely]]
     return Result::OutOfMemory;
-  if (!make_folders(files_, icons.view())) {
+  if (!make_folders(files_, icons.view())) [[unlikely]] {
     detail->assign(dir.view());
     return Result::FileError;
   }
 
   // The download, into a .part file.
   const Result fetched = download_to_file(files_, network_, url, part.view(), progress, nullptr, detail);
-  if (fetched != Result::Ok) return fetched;
+  if (fetched != Result::Ok) [[unlikely]] return fetched;
   if (appimage_type(files_, part.view()) == exe::AppImageType::None) {
     uint8_t head[8] = {};
     UniquePointer<filesystem::IFile> file;
@@ -215,26 +215,26 @@ Result Installer::fetch_and_install(StringView name, StringView url, Progress* p
   }
   // In place of the old one (an update).
   const Status gone = files_.remove(program.view());
-  if (gone != Status::Ok && gone != Status::NotFound) {
+  if (gone != Status::Ok && gone != Status::NotFound) [[unlikely]] {
     detail->assign(program.view());
     return Result::FileError;
   }
-  if (files_.rename(part.view(), program.view()) != Status::Ok) {
+  if (files_.rename(part.view(), program.view()) != Status::Ok) [[unlikely]] {
     detail->assign(program.view());
     return Result::FileError;
   }
 
   // AppMan's bookkeeping: where it came from, and how to take it away again.
   String version(allocator_), remover(allocator_), text(allocator_);
-  if (!join(&version, dir.view(), "/version") || !join(&remover, dir.view(), "/remove") || !join(&text, url, "\n")) return Result::OutOfMemory;
-  if (!write_file(version.view(), text.view())) {
+  if (!join(&version, dir.view(), "/version") || !join(&remover, dir.view(), "/remove") || !join(&text, url, "\n")) [[unlikely]] return Result::OutOfMemory;
+  if (!write_file(version.view(), text.view())) [[unlikely]] {
     detail->assign(version.view());
     return Result::FileError;
   }
   if (!join(&text, "#!/bin/sh\nset -e\nrm -f /usr/local/bin/", name, "\nrm -R -f /opt/") || !join(&text, text.view(), name, "\nrm -f /usr/local/share/applications/", name) ||
-      !text.append("-AM.desktop\n"))
+      !text.append("-AM.desktop\n")) [[unlikely]]
     return Result::OutOfMemory;
-  if (!write_file(remover.view(), text.view())) {
+  if (!write_file(remover.view(), text.view())) [[unlikely]] {
     detail->assign(remover.view());
     return Result::FileError;
   }
@@ -245,7 +245,7 @@ Result Installer::fetch_and_install(StringView name, StringView url, Progress* p
 Result Installer::install_launcher(StringView name, String* detail) {
   String program(allocator_), linux_program(allocator_), icon_path(allocator_), linux_icon(allocator_);
   if (!join(&program, filesystem::layout::kLinuxOpt, "/", name, "/") || !program.append(name) || !join(&linux_program, "/opt/", name, "/", name) ||
-      !join(&icon_path, filesystem::layout::kLinuxOpt, "/", name, "/icons/") || !icon_path.append(name) || !join(&linux_icon, "/opt/", name, "/icons/", name))
+      !join(&icon_path, filesystem::layout::kLinuxOpt, "/", name, "/icons/") || !icon_path.append(name) || !join(&linux_icon, "/opt/", name, "/icons/", name)) [[unlikely]]
     return Result::OutOfMemory;
   String entry(allocator_), message(allocator_);
   bool have_icon = false;
@@ -257,7 +257,7 @@ Result Installer::install_launcher(StringView name, String* detail) {
     if (image->open_directory("/", &root) == Status::Ok) {
       filesystem::DirectoryEntry item;
       for (uint32_t guard = 0; guard < 10000 && root->next(&item) == Status::Ok; ++guard)
-        if (item.name.view().ends_with(".desktop") && desktop.empty() && (!desktop.assign("/") || !desktop.append(item.name.view()))) return Result::OutOfMemory;
+        if (item.name.view().ends_with(".desktop") && desktop.empty() && (!desktop.assign("/") || !desktop.append(item.name.view()))) [[unlikely]] return Result::OutOfMemory;
     }
     auto read_image = [&](StringView path, uint64_t limit, ByteBuffer* out) {
       UniquePointer<filesystem::IFile> file;
@@ -272,7 +272,7 @@ Result Installer::install_launcher(StringView name, String* detail) {
       return true;
     };
     ByteBuffer bytes(allocator_);
-    if (!desktop.empty() && read_image(desktop.view(), kMaxDesktopBytes, &bytes) && !entry.assign(StringView(bytes.view()))) return Result::OutOfMemory;
+    if (!desktop.empty() && read_image(desktop.view(), kMaxDesktopBytes, &bytes) && !entry.assign(StringView(bytes.view()))) [[unlikely]] return Result::OutOfMemory;
     ByteBuffer icon(allocator_);
     if (read_image("/.DirIcon", kMaxIconBytes, &icon)) {
       UniquePointer<filesystem::IFile> out;
@@ -297,31 +297,31 @@ Result Installer::install_launcher(StringView name, String* detail) {
         const uint64_t space = command.find(' ');
         arguments = space == StringView::npos ? StringView() : command.substr(space);
       }
-      if (!rewritten.append("Exec=") || !rewritten.append(linux_program.view())) return Result::OutOfMemory;
+      if (!rewritten.append("Exec=") || !rewritten.append(linux_program.view())) [[unlikely]] return Result::OutOfMemory;
       StringView word, words = arguments;
       while (words.next_token(' ', &word)) {
         if (word.empty() || word.equals("--no-sandbox")) continue;
-        if (!rewritten.push_back(' ') || !rewritten.append(word)) return Result::OutOfMemory;
+        if (!rewritten.push_back(' ') || !rewritten.append(word)) [[unlikely]] return Result::OutOfMemory;
       }
-      if (!rewritten.push_back('\n')) return Result::OutOfMemory;
+      if (!rewritten.push_back('\n')) [[unlikely]] return Result::OutOfMemory;
       any_exec = true;
       continue;
     }
     if (line.starts_with("TryExec=")) {
-      if (!join(&rewritten, rewritten.view(), "TryExec=", linux_program.view(), "\n")) return Result::OutOfMemory;
+      if (!join(&rewritten, rewritten.view(), "TryExec=", linux_program.view(), "\n")) [[unlikely]] return Result::OutOfMemory;
       continue;
     }
     if (line.starts_with("Icon=") && have_icon) {
-      if (!join(&rewritten, rewritten.view(), "Icon=", linux_icon.view(), "\n")) return Result::OutOfMemory;
+      if (!join(&rewritten, rewritten.view(), "Icon=", linux_icon.view(), "\n")) [[unlikely]] return Result::OutOfMemory;
       continue;
     }
     if (line.starts_with("Name=")) any_name = true;
-    if (!rewritten.append(line) || !rewritten.push_back('\n')) return Result::OutOfMemory;
+    if (!rewritten.append(line) || !rewritten.push_back('\n')) [[unlikely]] return Result::OutOfMemory;
   }
   if (!any_exec) {      // no desktop entry in the image (or one without a program): a plain one
     rewritten.clear();
-    if (!join(&rewritten, "[Desktop Entry]\nType=Application\nName=", name, "\nExec=", linux_program.view()) || !rewritten.push_back('\n')) return Result::OutOfMemory;
-    if (have_icon && !join(&rewritten, rewritten.view(), "Icon=", linux_icon.view(), "\n")) return Result::OutOfMemory;
+    if (!join(&rewritten, "[Desktop Entry]\nType=Application\nName=", name, "\nExec=", linux_program.view()) || !rewritten.push_back('\n')) [[unlikely]] return Result::OutOfMemory;
+    if (have_icon && !join(&rewritten, rewritten.view(), "Icon=", linux_icon.view(), "\n")) [[unlikely]] return Result::OutOfMemory;
     any_name = true;
   }
   if (!any_name) {
@@ -329,13 +329,13 @@ Result Installer::install_launcher(StringView name, String* detail) {
     const uint64_t header = rewritten.view().find("[Desktop Entry]\n");
     if (header != StringView::npos) {
       const uint64_t after = header + 16;
-      if (!join(&named, rewritten.view().first(after), "Name=", name, "\n") || !named.append(rewritten.view().substr(after))) return Result::OutOfMemory;
+      if (!join(&named, rewritten.view().first(after), "Name=", name, "\n") || !named.append(rewritten.view().substr(after))) [[unlikely]] return Result::OutOfMemory;
       rewritten = util::move(named);
     }
   }
   String applications(allocator_), desktop_path(allocator_);
-  if (!applications.assign(filesystem::layout::kLinuxLocalApplications) || !join(&desktop_path, applications.view(), "/", name, "-AM.desktop")) return Result::OutOfMemory;
-  if (!make_folders(files_, applications.view()) || !write_file(desktop_path.view(), rewritten.view())) {
+  if (!applications.assign(filesystem::layout::kLinuxLocalApplications) || !join(&desktop_path, applications.view(), "/", name, "-AM.desktop")) [[unlikely]] return Result::OutOfMemory;
+  if (!make_folders(files_, applications.view()) || !write_file(desktop_path.view(), rewritten.view())) [[unlikely]] {
     detail->assign(desktop_path.view());
     return Result::FileError;
   }
@@ -351,15 +351,15 @@ Result Installer::install_launcher(StringView name, String* detail) {
 
 Result Installer::remove(StringView name, String* detail) {
   detail->clear();
-  if (!valid_app_name(name)) return Result::InvalidName;
+  if (!valid_app_name(name)) [[unlikely]] return Result::InvalidName;
   if (!installed(name)) return Result::NotInstalled;
   String dir(allocator_), desktop(allocator_), link(allocator_);
   if (!join(&dir, filesystem::layout::kLinuxOpt, "/", name) || !join(&desktop, filesystem::layout::kLinuxLocalApplications, "/", name, "-AM.desktop") ||
-      !join(&link, filesystem::layout::kLinuxLocalBin, "/", name))
+      !join(&link, filesystem::layout::kLinuxLocalBin, "/", name)) [[unlikely]]
     return Result::OutOfMemory;
   (void)files_.remove(link.view());
   (void)files_.remove(desktop.view());
-  if (!remove_tree(files_, allocator_, dir.view())) {
+  if (!remove_tree(files_, allocator_, dir.view())) [[unlikely]] {
     detail->assign(dir.view());
     return Result::FileError;
   }

@@ -69,19 +69,19 @@ const IshtpClientProperties* IshtpBus::find_client(const uint8_t guid[16]) const
 }
 
 IshtpConnection* IshtpBus::connect(const IshtpClientProperties& client) {
-  if (connections_.count() >= kMaxConnections) return nullptr;
+  if (connections_.count() >= kMaxConnections) [[unlikely]] return nullptr;
   bool used[kMaxConnections + 2] = {};
   for (uint64_t i = 0; i < connections_.count(); ++i)
     if (connections_[i]->host_address < kMaxConnections + 2) used[connections_[i]->host_address] = true;
   uint8_t host = 1;
   while (host < kMaxConnections + 2 && used[host]) ++host;
   UniquePointer<IshtpConnection> c = UniquePointer<IshtpConnection>::make(allocator_, allocator_);
-  if (!c) return nullptr;
+  if (!c) [[unlikely]] return nullptr;
   c->fw_address = client.address;
   c->host_address = host;
   c->max_message = client.max_message;
   IshtpConnection* raw = c.get();
-  if (!connections_.push_back(static_cast<UniquePointer<IshtpConnection>&&>(c))) return nullptr;      // (listed first: the firmware's credit can come right behind the answer)
+  if (!connections_.push_back(static_cast<UniquePointer<IshtpConnection>&&>(c))) [[unlikely]] return nullptr;      // (listed first: the firmware's credit can come right behind the answer)
   connecting_ = raw;
   connect_answered_ = false;
   connect_status_ = 0xFF;

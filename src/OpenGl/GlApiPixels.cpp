@@ -184,7 +184,7 @@ bool GlApi::pixels_in(uint32_t w, uint32_t h, uint32_t d, uint32_t format, uint3
   const uint64_t count = uint64_t{w} * h * d;
   if (count > (1ull << 30)) { error(GL_OUT_OF_MEMORY); return false; }
   out->clear();
-  if (!out->put_zeros(count * 16)) { error(GL_OUT_OF_MEMORY); return false; }
+  if (!out->put_zeros(count * 16)) [[unlikely]] { error(GL_OUT_OF_MEMORY); return false; }
   const uint32_t bpp = pixel_bytes(format, type);
   uint64_t row_bytes, slice_bytes, first;
   store_layout(store, w, h, bpp, &row_bytes, &slice_bytes, &first);
@@ -193,11 +193,11 @@ bool GlApi::pixels_in(uint32_t w, uint32_t h, uint32_t d, uint32_t format, uint3
   ConstByteView bytes;
   const webgl::Buffer* pbo = gl_.buffer_at(gl_.pixel_unpack_);
   if (pbo) {
-    if (at.address > pbo->data.size() || total > pbo->data.size() - at.address) { error(GL_INVALID_OPERATION); return false; }
+    if (at.address > pbo->data.size() || total > pbo->data.size() - at.address) [[unlikely]] { error(GL_INVALID_OPERATION); return false; }
     bytes = pbo->data.view().subview(at.address, total);
   } else {
     if (at.null()) return true;      // nothing: zeros
-    if (!raw.put_zeros(total) || !read_client(at, raw.writable_view())) { error(GL_INVALID_OPERATION); return false; }
+    if (!raw.put_zeros(total) || !read_client(at, raw.writable_view())) [[unlikely]] { error(GL_INVALID_OPERATION); return false; }
     bytes = raw.view();
   }
   const bool swap = store.swap_bytes != 0;
@@ -296,9 +296,9 @@ bool GlApi::pixels_in_bitmap(uint32_t w, uint32_t h, UserPtr at, ByteView out) {
   const webgl::Buffer* pbo = gl_.buffer_at(gl_.pixel_unpack_);
   if (pbo) {
     ConstByteView all = pbo->data.view();
-    if (!all.try_subview(at.address, total, &bytes)) return false;
+    if (!all.try_subview(at.address, total, &bytes)) [[unlikely]] return false;
   } else {
-    if (!raw.put_zeros(total) || !read_client(at, raw.writable_view())) return false;
+    if (!raw.put_zeros(total) || !read_client(at, raw.writable_view())) [[unlikely]] return false;
     bytes = raw.view();
   }
   const uint64_t out_row = (uint64_t{w} + 7) / 8;
@@ -325,12 +325,12 @@ bool GlApi::pixels_out(uint32_t w, uint32_t h, uint32_t format, uint32_t type, C
   ByteBuffer raw(a_);
   ByteView dst;
   if (pbo) {
-    if (at.address > pbo->data.size() || total > pbo->data.size() - at.address) { error(GL_INVALID_OPERATION); return false; }
+    if (at.address > pbo->data.size() || total > pbo->data.size() - at.address) [[unlikely]] { error(GL_INVALID_OPERATION); return false; }
     dst = pbo->writable().writable_view().subview(at.address, total);
   } else {
     // Bytes between the rows are left as the program has them.
-    if (!raw.put_zeros(total)) { error(GL_OUT_OF_MEMORY); return false; }
-    if (!read_client(at, raw.writable_view())) { error(GL_INVALID_OPERATION); return false; }
+    if (!raw.put_zeros(total)) [[unlikely]] { error(GL_OUT_OF_MEMORY); return false; }
+    if (!read_client(at, raw.writable_view())) [[unlikely]] { error(GL_INVALID_OPERATION); return false; }
     dst = raw.writable_view();
   }
   const bool swap = pack_.swap_bytes != 0;
@@ -382,7 +382,7 @@ bool GlApi::pixels_out(uint32_t w, uint32_t h, uint32_t format, uint32_t type, C
       }
     }
   }
-  if (!pbo && !write_client(at, raw.view())) { error(GL_INVALID_OPERATION); return false; }
+  if (!pbo && !write_client(at, raw.view())) [[unlikely]] { error(GL_INVALID_OPERATION); return false; }
   return true;
 }
 

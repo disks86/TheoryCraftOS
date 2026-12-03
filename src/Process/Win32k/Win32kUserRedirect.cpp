@@ -431,7 +431,7 @@ bool drop_files(const DropTarget& target, ArrayView<const char16_t> names) {
   if (count >= kMaxDrops && oldest) s.drops.erase(oldest);
   DropRecord* r = s.drops.emplace(s.alloc);
   if (!r) return false;
-  if (!r->names.reserve(names.size())) {
+  if (!r->names.reserve(names.size())) [[unlikely]] {
     s.drops.erase(r);
     return false;
   }

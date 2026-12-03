@@ -217,7 +217,7 @@ uint64_t PageTables::leaf_entry(uint64_t address, int level, const PageAttribute
 
 uint64_t* PageTables::new_table() {
   uint64_t* t = static_cast<uint64_t*>(allocator_.allocate_aligned(4096, 4096));
-  if (!t) return nullptr;
+  if (!t) [[unlikely]] return nullptr;
   for (int i = 0; i < 512; ++i) t[i] = 0;
   return t;
 }
@@ -225,7 +225,7 @@ uint64_t* PageTables::new_table() {
 // Links a new, empty table into the entry, which was `seen` (not present).
 PageTables::Edit PageTables::install_table(uint64_t* entry, uint64_t seen, Change& change) {
   uint64_t* t = new_table();
-  if (!t) return Edit::NoMemory;
+  if (!t) [[unlikely]] return Edit::NoMemory;
   if (!swap_entry(entry, seen, table_address(t) | kPresent | kWritable | kOwnedTable)) {
     allocator_.deallocate(t);   // somebody else changed the entry first; nobody saw this table
     return Edit::Raced;
@@ -237,7 +237,7 @@ PageTables::Edit PageTables::install_table(uint64_t* entry, uint64_t seen, Chang
 // Replaces a large page (the entry, `seen`) by a table of smaller pages that map the same thing in the same way.
 PageTables::Edit PageTables::split(uint64_t* entry, uint64_t seen, int level, Change& change) {
   uint64_t* t = new_table();
-  if (!t) return Edit::NoMemory;
+  if (!t) [[unlikely]] return Edit::NoMemory;
   const uint64_t child_size = size_at(level - 1);
   const uint64_t base = seen & (level == 3 ? 0x000FFFFFC0000000ull : 0x000FFFFFFFE00000ull);
   uint64_t flags = seen & (kWritable | kUser | kWriteThrough | kCacheDisable | kAccessed | kDirty | kGlobal | kNoExecute);
@@ -362,7 +362,7 @@ bool PageTables::apply(uint64_t address, uint64_t bytes, const PageAttributes& a
   const uint64_t start = address & ~0xFFFull;
   if (bytes > kMaxAddress || address + bytes > kMaxAddress || address + bytes < address) return false;
   const uint64_t end = (address + bytes + 0xFFF) & ~0xFFFull;
-  if (end > kMaxAddress) return false;
+  if (end > kMaxAddress) [[unlikely]] return false;
   if (mode != Mode::Remove) {
     uint32_t index;
     if (!pat_index_for(a.cache, &index)) return false;

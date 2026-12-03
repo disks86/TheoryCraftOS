@@ -63,19 +63,19 @@ uint64_t svc_register_raw_input_devices(Call& c) {
   InputState* s = st();
   const uint32_t count = c.arg32(1), size = c.arg32(2);
   if (!s) return 0;
-  if (size != kRawInputDeviceSize || count == 0 || count > kMaxRegistrations || c.arg(0) == 0) return c.fail(kErrorInvalidParameter);
+  if (size != kRawInputDeviceSize || count == 0 || count > kMaxRegistrations || c.arg(0) == 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
   List<RawDevice> incoming(*c.allocator());
   for (uint32_t i = 0; i < count; ++i) {
     uint8_t raw[kRawInputDeviceSize];
-    if (!c.read(c.arg(0) + uint64_t{i} * kRawInputDeviceSize, ByteView(raw, kRawInputDeviceSize))) return c.fail(kErrorNoAccess);
+    if (!c.read(c.arg(0) + uint64_t{i} * kRawInputDeviceSize, ByteView(raw, kRawInputDeviceSize))) [[unlikely]] return c.fail(kErrorNoAccess);
     RawDevice d{c.pid(), le16(raw, 0), le16(raw, 2), le32(raw, 4), uint32_t(le32(raw, 8))};
     const uint64_t hwnd64 = uint64_t(le32(raw, 8)) | uint64_t(le32(raw, 12)) << 32;
-    if ((d.flags & ~kRidevValid) != 0 || d.usage_page == 0 || (hwnd64 >> 32) != 0) return c.fail(kErrorInvalidParameter);
-    if ((d.flags & kRidevRemove) && d.hwnd != 0) return c.fail(kErrorInvalidParameter);
-    if ((d.flags & kRidevExclude) && !(d.flags & kRidevPageOnly) && d.usage == 0) return c.fail(kErrorInvalidParameter);
-    if ((d.flags & kRidevInputSink) && d.hwnd == 0) return c.fail(kErrorInvalidParameter);
-    if (d.hwnd != 0 && (!user::is_window(d.hwnd) || user::window_process(d.hwnd) != c.pid())) return c.fail(kErrorInvalidParameter);
-    if (!incoming.push_back(d)) return c.fail(kErrorNotEnoughMemory);
+    if ((d.flags & ~kRidevValid) != 0 || d.usage_page == 0 || (hwnd64 >> 32) != 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
+    if ((d.flags & kRidevRemove) && d.hwnd != 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
+    if ((d.flags & kRidevExclude) && !(d.flags & kRidevPageOnly) && d.usage == 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
+    if ((d.flags & kRidevInputSink) && d.hwnd == 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
+    if (d.hwnd != 0 && (!user::is_window(d.hwnd) || user::window_process(d.hwnd) != c.pid())) [[unlikely]] return c.fail(kErrorInvalidParameter);
+    if (!incoming.push_back(d)) [[unlikely]] return c.fail(kErrorNotEnoughMemory);
   }
   for (const RawDevice& d : incoming.view()) {
     for (uint64_t i = 0; i < s->devices.count(); ++i) {
@@ -90,11 +90,11 @@ uint64_t svc_register_raw_input_devices(Call& c) {
 uint64_t svc_get_registered_raw_input_devices(Call& c) {
   InputState* s = st();
   if (!s) return 0;
-  if (c.arg(1) == 0 || c.arg32(2) != kRawInputDeviceSize) return fail_minus_one(c, kErrorInvalidParameter);
+  if (c.arg(1) == 0 || c.arg32(2) != kRawInputDeviceSize) [[unlikely]] return fail_minus_one(c, kErrorInvalidParameter);
   List<RawDevice> mine(*c.allocator());
   for (const RawDevice& d : s->devices.view()) if (d.pid == c.pid()) mine.push_back(d);
   uint32_t capacity = 0;
-  if (!c.read_u32(c.arg(1), &capacity)) return fail_minus_one(c, kErrorNoAccess);
+  if (!c.read_u32(c.arg(1), &capacity)) [[unlikely]] return fail_minus_one(c, kErrorNoAccess);
   if (c.arg(0) == 0) { c.write_u32(c.arg(1), uint32_t(mine.count())); return 0; }
   if (capacity < mine.count()) { c.write_u32(c.arg(1), uint32_t(mine.count())); return fail_minus_one(c, kErrorInsufficientBufferValue); }
   for (uint64_t i = 0; i < mine.count(); ++i) {
@@ -103,20 +103,20 @@ uint64_t svc_get_registered_raw_input_devices(Call& c) {
     raw[2] = uint8_t(mine[i].usage); raw[3] = uint8_t(mine[i].usage >> 8);
     put32(raw, 4, mine[i].flags);
     put32(raw, 8, mine[i].hwnd);
-    if (!c.write(c.arg(0) + i * kRawInputDeviceSize, ConstByteView(raw, kRawInputDeviceSize))) return fail_minus_one(c, kErrorNoAccess);
+    if (!c.write(c.arg(0) + i * kRawInputDeviceSize, ConstByteView(raw, kRawInputDeviceSize))) [[unlikely]] return fail_minus_one(c, kErrorNoAccess);
   }
   return mine.count();
 }
 
 uint64_t svc_get_raw_input_device_list(Call& c) {
-  if (c.arg(1) == 0 || c.arg32(2) != kRawInputDeviceListSize) return fail_minus_one(c, kErrorInvalidParameter);
+  if (c.arg(1) == 0 || c.arg32(2) != kRawInputDeviceListSize) [[unlikely]] return fail_minus_one(c, kErrorInvalidParameter);
   uint32_t capacity = 0;
-  if (!c.read_u32(c.arg(1), &capacity)) return fail_minus_one(c, kErrorNoAccess);
+  if (!c.read_u32(c.arg(1), &capacity)) [[unlikely]] return fail_minus_one(c, kErrorNoAccess);
   if (c.arg(0) == 0) { c.write_u32(c.arg(1), 2); return 0; }
   if (capacity < 2) { c.write_u32(c.arg(1), 2); return fail_minus_one(c, kErrorInsufficientBufferValue); }
   const uint64_t list[4] = {kMouseDevice, 0 /* RIM_TYPEMOUSE */, kKeyboardDevice, 1 /* RIM_TYPEKEYBOARD */};
   for (uint32_t i = 0; i < 2; ++i) {
-    if (!c.write_u64(c.arg(0) + i * 16, list[2 * i]) || !c.write_u32(c.arg(0) + i * 16 + 8, uint32_t(list[2 * i + 1]))) return fail_minus_one(c, kErrorNoAccess);
+    if (!c.write_u64(c.arg(0) + i * 16, list[2 * i]) || !c.write_u32(c.arg(0) + i * 16 + 8, uint32_t(list[2 * i + 1]))) [[unlikely]] return fail_minus_one(c, kErrorNoAccess);
   }
   return 2;
 }
@@ -124,10 +124,10 @@ uint64_t svc_get_raw_input_device_list(Call& c) {
 uint64_t svc_get_raw_input_device_info(Call& c) {
   const uint64_t handle = c.arg(0);
   const uint32_t command = c.arg32(1);
-  if (handle != kMouseDevice && handle != kKeyboardDevice) return fail_minus_one(c, kErrorInvalidHandle);
-  if (c.arg(3) == 0) return fail_minus_one(c, kErrorInvalidParameter);
+  if (handle != kMouseDevice && handle != kKeyboardDevice) [[unlikely]] return fail_minus_one(c, kErrorInvalidHandle);
+  if (c.arg(3) == 0) [[unlikely]] return fail_minus_one(c, kErrorInvalidParameter);
   uint32_t capacity = 0;
-  if (!c.read_u32(c.arg(3), &capacity)) return fail_minus_one(c, kErrorNoAccess);
+  if (!c.read_u32(c.arg(3), &capacity)) [[unlikely]] return fail_minus_one(c, kErrorNoAccess);
   const bool mouse = handle == kMouseDevice;
   if (command == kRidDeviceName) {
     WideString name(*c.allocator());
@@ -135,7 +135,7 @@ uint64_t svc_get_raw_input_device_info(Call& c) {
     const uint32_t need = uint32_t(name.size()) + 1;
     if (c.arg(2) == 0) { c.write_u32(c.arg(3), need); return 0; }
     if (capacity < need) { c.write_u32(c.arg(3), need); return fail_minus_one(c, kErrorInsufficientBufferValue); }
-    if (c.write_wide(c.arg(2), name.view(), capacity) < 0) return fail_minus_one(c, kErrorNoAccess);
+    if (c.write_wide(c.arg(2), name.view(), capacity) < 0) [[unlikely]] return fail_minus_one(c, kErrorNoAccess);
     return need;
   }
   if (command == kRidDeviceInfo) {
@@ -146,7 +146,7 @@ uint64_t svc_get_raw_input_device_info(Call& c) {
     put32(info, 4, mouse ? 0 : 1);
     if (mouse) { put32(info, 8, 0); put32(info, 12, 5); put32(info, 16, 60); put32(info, 20, 1); }      // id, buttons, sample rate, horizontal wheel
     else { put32(info, 8, 4); put32(info, 12, 0); put32(info, 16, 1); put32(info, 20, 12); put32(info, 24, 3); put32(info, 28, 101); }
-    if (!c.write(c.arg(2), ConstByteView(info, kDeviceInfoSize))) return fail_minus_one(c, kErrorNoAccess);
+    if (!c.write(c.arg(2), ConstByteView(info, kDeviceInfoSize))) [[unlikely]] return fail_minus_one(c, kErrorNoAccess);
     return kDeviceInfoSize;
   }
   (void)kRidDevicePreparsedData;      // (only HID devices have preparsed data: the mouse and the keyboard do not)
@@ -157,13 +157,13 @@ uint64_t svc_get_raw_input_data(Call& c) {
   InputState* s = st();
   const uint32_t command = c.arg32(1);
   if (!s) return 0;
-  if (c.arg32(4) != kRawHeaderSize || c.arg(3) == 0) return fail_minus_one(c, kErrorInvalidParameter);
+  if (c.arg32(4) != kRawHeaderSize || c.arg(3) == 0) [[unlikely]] return fail_minus_one(c, kErrorInvalidParameter);
   RawRecord* r = (c.arg(0) >> 32) == 0 ? s->records.find(c.arg32(0)) : nullptr;
-  if (!r || r->pid != c.pid()) return fail_minus_one(c, kErrorInvalidHandle);
-  if (command != kRidHeader && command != kRidInput) return fail_minus_one(c, kErrorInvalidParameter);
+  if (!r || r->pid != c.pid()) [[unlikely]] return fail_minus_one(c, kErrorInvalidHandle);
+  if (command != kRidHeader && command != kRidInput) [[unlikely]] return fail_minus_one(c, kErrorInvalidParameter);
   const uint32_t need = command == kRidHeader ? kRawHeaderSize : uint32_t(kRawHeaderSize + r->data.size());
   uint32_t capacity = 0;
-  if (!c.read_u32(c.arg(3), &capacity)) return fail_minus_one(c, kErrorNoAccess);
+  if (!c.read_u32(c.arg(3), &capacity)) [[unlikely]] return fail_minus_one(c, kErrorNoAccess);
   if (c.arg(2) == 0) { c.write_u32(c.arg(3), need); return 0; }
   if (capacity < need) { c.write_u32(c.arg(3), need); return fail_minus_one(c, kErrorInsufficientBufferValue); }
   uint8_t head[kRawHeaderSize] = {};
@@ -171,8 +171,8 @@ uint64_t svc_get_raw_input_data(Call& c) {
   put32(head, 4, uint32_t(kRawHeaderSize + r->data.size()));
   put32(head, 8, r->device);
   for (uint32_t i = 0; i < 8; ++i) head[16 + i] = uint8_t(r->wparam >> (8 * i));
-  if (!c.write(c.arg(2), ConstByteView(head, kRawHeaderSize))) return fail_minus_one(c, kErrorNoAccess);
-  if (command == kRidInput && r->data.size() != 0 && !c.write(c.arg(2) + kRawHeaderSize, r->data.view())) return fail_minus_one(c, kErrorNoAccess);
+  if (!c.write(c.arg(2), ConstByteView(head, kRawHeaderSize))) [[unlikely]] return fail_minus_one(c, kErrorNoAccess);
+  if (command == kRidInput && r->data.size() != 0 && !c.write(c.arg(2) + kRawHeaderSize, r->data.view())) [[unlikely]] return fail_minus_one(c, kErrorNoAccess);
   return need;
 }
 
@@ -184,9 +184,9 @@ void drop_record(InputState& s, uint32_t handle) {
 uint64_t svc_get_raw_input_buffer(Call& c) {
   InputState* s = st();
   if (!s) return 0;
-  if (c.arg32(2) != kRawHeaderSize || c.arg(1) == 0) return fail_minus_one(c, kErrorInvalidParameter);
+  if (c.arg32(2) != kRawHeaderSize || c.arg(1) == 0) [[unlikely]] return fail_minus_one(c, kErrorInvalidParameter);
   uint32_t capacity = 0;
-  if (!c.read_u32(c.arg(1), &capacity)) return fail_minus_one(c, kErrorNoAccess);
+  if (!c.read_u32(c.arg(1), &capacity)) [[unlikely]] return fail_minus_one(c, kErrorNoAccess);
   uint32_t largest = 0;
   for (uint32_t h : s->order.view()) {
     RawRecord* r = s->records.find(h);
@@ -209,7 +209,7 @@ uint64_t svc_get_raw_input_buffer(Call& c) {
     put32(head, 4, uint32_t(n));
     put32(head, 8, r->device);
     for (uint32_t i = 0; i < 8; ++i) head[16 + i] = uint8_t(r->wparam >> (8 * i));
-    if (!c.write(c.arg(0) + offset, ConstByteView(head, kRawHeaderSize)) || (r->data.size() != 0 && !c.write(c.arg(0) + offset + kRawHeaderSize, r->data.view()))) return fail_minus_one(c, kErrorNoAccess);
+    if (!c.write(c.arg(0) + offset, ConstByteView(head, kRawHeaderSize)) || (r->data.size() != 0 && !c.write(c.arg(0) + offset + kRawHeaderSize, r->data.view()))) [[unlikely]] return fail_minus_one(c, kErrorNoAccess);
     offset += (n + 7) & ~uint64_t{7};      // NEXTRAWINPUTBLOCK: the next structure starts at the next 8-byte boundary
     ++delivered;
     taken.push_back(h);
@@ -240,7 +240,7 @@ uint64_t svc_enable_mouse_in_pointer_for_thread(Call& c) {
 
 uint64_t svc_initialize_touch_injection(Call& c) {
   const uint32_t max = c.arg32(0), mode = c.arg32(1);
-  if (max == 0 || max > 256 || mode < 1 || mode > 3) return c.fail(kErrorInvalidParameter);
+  if (max == 0 || max > 256 || mode < 1 || mode > 3) [[unlikely]] return c.fail(kErrorInvalidParameter);
   ProcessRecord* p = process_record(c.pid());
   if (!p) return 0;
   p->touch_injection = true;
@@ -255,16 +255,16 @@ uint64_t svc_inject_touch_input(Call& c) {
   const uint32_t count = c.arg32(0);
   const uint64_t contacts = c.arg(1);
   ProcessRecord* p = find_process_record(c.pid());
-  if (!p || !p->touch_injection) return c.fail(kErrorAccessDenied);
-  if (count == 0 || count > p->touch_max_contacts) return c.fail(kErrorInvalidParameter);
+  if (!p || !p->touch_injection) [[unlikely]] return c.fail(kErrorAccessDenied);
+  if (count == 0 || count > p->touch_max_contacts) [[unlikely]] return c.fail(kErrorInvalidParameter);
   for (uint32_t i = 0; i < count; ++i) {
     uint8_t raw[144];
-    if (!c.read(contacts + uint64_t(i) * sizeof raw, ByteView(raw, sizeof raw))) return c.fail(kErrorNoAccess);
+    if (!c.read(contacts + uint64_t(i) * sizeof raw, ByteView(raw, sizeof raw))) [[unlikely]] return c.fail(kErrorNoAccess);
     auto u32 = [&](uint32_t o) { return uint32_t(raw[o]) | uint32_t(raw[o + 1]) << 8 | uint32_t(raw[o + 2]) << 16 | uint32_t(raw[o + 3]) << 24; };
     const uint32_t type = u32(0), pointer_id = u32(4), flags = u32(12);
     const uint32_t k = user::caller_dpi_scale(c);      // (an unaware caller's 96-dpi units)
     const int32_t x = graphics::units_to_device(int32_t(u32(32)), k), y = graphics::units_to_device(int32_t(u32(36)), k);
-    if (type != 2 || pointer_id >= p->touch_max_contacts) return c.fail(kErrorInvalidParameter);
+    if (type != 2 || pointer_id >= p->touch_max_contacts) [[unlikely]] return c.fail(kErrorInvalidParameter);
     const uint32_t id = 0x80000000u | uint32_t(c.pid() & 0x7FFFFFu) << 8 | pointer_id;      // (apart from the desktop's own contact ids)
     uint8_t phase;
     if (flags & 0x10000) phase = 0;                       // POINTER_FLAG_DOWN
@@ -272,13 +272,13 @@ uint64_t svc_inject_touch_input(Call& c) {
     else if (flags & 0x20000) phase = 1;                  // UPDATE
     else return c.fail(kErrorInvalidParameter);
     const uint32_t top = phase == 0 ? user::top_level_at(x, y) : 0;
-    if (!user::touch_input_locked(top, phase, id, x, y)) return c.fail(kErrorInvalidParameter);
+    if (!user::touch_input_locked(top, phase, id, x, y)) [[unlikely]] return c.fail(kErrorInvalidParameter);
   }
   return 1;
 }
 
 uint64_t svc_get_pointer_devices(Call& c) {
-  if (c.arg(0) == 0) return c.fail(kErrorInvalidParameter);
+  if (c.arg(0) == 0) [[unlikely]] return c.fail(kErrorInvalidParameter);
   return c.write_u32(c.arg(0), 0) ? 1 : c.fail(kErrorNoAccess);      // no touch or pen devices: the mouse is not a pointer device unless it is enabled as one
 }
 

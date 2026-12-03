@@ -811,7 +811,7 @@ bool astc_block(const uint8_t* buf, int bw, int bh, bool srgb, Rgba* out, bool* 
   for (int i = 0; i < 19; ++i)
     if (ise_bits(nvalues, kCemA[i], kCemB[i]) <= remain) { cem_range = i; break; }
   if (cem_range < 0 || cem_range > 16) return false;   // fewer than 6 levels for the colour values is not allowed
-  if (*hdr && !outf) return false;
+  if (*hdr && !outf) [[unlikely]] return false;
   // colour values
   IseValue seq[32];
   decode_ise(buf, parts == 1 ? 17 : 29, kCemA[cem_range], kCemB[cem_range], nvalues, seq);
@@ -906,7 +906,7 @@ bool astc_block(const uint8_t* buf, int bw, int bh, bool srgb, Rgba* out, bool* 
         else set(p, t[0] + t[1], t[2] + t[3], t[4] + t[5], t[6] + t[7], t[0], t[2], t[4], t[6], true, true);
         break;
       case 2: case 3: case 7: case 11: case 14: case 15: {
-        if (!outf) return false;
+        if (!outf) [[unlikely]] return false;
         int e0[4] = {0, 0, 0, 0x7800}, e1[4] = {0, 0, 0, 0x7800};
         lns[p][0] = lns[p][1] = true;
         switch (cem[p]) {
@@ -1047,7 +1047,7 @@ uint64_t compressed_size(const CompressedFormat& f, uint32_t w, uint32_t h, uint
 }
 
 bool decode_compressed(const CompressedFormat& f, ConstByteView data, uint32_t w, uint32_t h, uint32_t d, Image* dst, uint32_t xo, uint32_t yo, uint32_t zo) {
-  if (data.size() < compressed_size(f, w, h, d)) return false;
+  if (data.size() < compressed_size(f, w, h, d)) [[unlikely]] return false;
   const uint32_t bw = (w + f.bw - 1) / f.bw, bh = (h + f.bh - 1) / f.bh;
   const bool is_float = dst->info->store == Store::F32x4;
   for (uint32_t z = 0; z < d; ++z)

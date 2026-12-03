@@ -190,7 +190,7 @@ bool HitMap::nodes_at(int32_t x, int32_t y, List<uint32_t>* out) const {
     const uint32_t node = back_to_front[i - 1];
     bool seen = false;
     for (const uint32_t had : out->view()) seen |= had == node;
-    if (!seen && !out->push_back(node)) return false;
+    if (!seen && !out->push_back(node)) [[unlikely]] return false;
   }
   return true;
 }

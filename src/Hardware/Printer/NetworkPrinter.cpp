@@ -23,7 +23,7 @@ namespace hardware {
 bool NetworkPrinter::submit(ConstByteView job, const char* job_name) {
   if (count_ >= kQueueDepth || job.empty()) return false;
   UniquePointer<Job> entry = UniquePointer<Job>::make(allocator_, allocator_);
-  if (!entry || !entry->data.append(job)) return false;
+  if (!entry || !entry->data.append(job)) [[unlikely]] return false;
   uint32_t n = 0;
   for (const char* c = job_name; c && *c && n + 1 < sizeof entry->name; ++c) entry->name[n++] = *c;
   queue_[(head_ + count_) % kQueueDepth] = util::move(entry);
@@ -39,7 +39,7 @@ bool NetworkPrinter::set_snmp_v3_user(const char* user, network::UsmAuth auth, c
     return !src || !src[n];
   };
   if (!user || !copy(v3_user_, sizeof v3_user_, user) || !copy(v3_auth_password_, sizeof v3_auth_password_, auth_password) ||
-      !copy(v3_priv_password_, sizeof v3_priv_password_, priv_password))
+      !copy(v3_priv_password_, sizeof v3_priv_password_, priv_password)) [[unlikely]]
     return false;
   v3_auth_ = auth;
   v3_priv_ = priv;

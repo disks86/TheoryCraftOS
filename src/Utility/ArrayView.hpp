@@ -62,7 +62,7 @@ class ArrayView {
 
   // Checked element access.
   constexpr T& operator[](uint64_t index) const {
-    if (index >= size_) bounds_violation("ArrayView::operator[]", index, size_);
+    if (index >= size_) [[unlikely]] bounds_violation("ArrayView::operator[]", index, size_);
     return data_[index];
   }
   T& front() const { return (*this)[0]; }
@@ -80,18 +80,18 @@ class ArrayView {
   // view; the try_ forms return false.
   ArrayView subview(Slice range) const {
     ArrayView result;
-    if (!try_subview(range, &result)) bounds_violation("ArrayView::subview", range.start + range.length, size_);
+    if (!try_subview(range, &result)) [[unlikely]] bounds_violation("ArrayView::subview", range.start + range.length, size_);
     return result;
   }
   ArrayView subview(uint64_t offset, uint64_t count) const { return subview(Slice(offset, count)); }
   ArrayView subview(uint64_t offset) const {
-    if (offset > size_) bounds_violation("ArrayView::subview", offset, size_);
+    if (offset > size_) [[unlikely]] bounds_violation("ArrayView::subview", offset, size_);
     return ArrayView(data_ + offset, size_ - offset);
   }
   ArrayView operator[](Slice range) const { return subview(range); }
   ArrayView first(uint64_t count) const { return subview(0, count); }
   ArrayView last(uint64_t count) const {
-    if (count > size_) bounds_violation("ArrayView::last", count, size_);
+    if (count > size_) [[unlikely]] bounds_violation("ArrayView::last", count, size_);
     return ArrayView(data_ + (size_ - count), count);
   }
   // Without the first `count` elements.
@@ -129,7 +129,7 @@ class ArrayView {
   template <class U>
     requires(std::is_same_v<std::remove_const_t<U>, std::remove_const_t<T>> && !std::is_const_v<T>)
   bool copy_from(ArrayView<U> source) const {
-    if (source.size() > size_) return false;
+    if (source.size() > size_) [[unlikely]] return false;
     if (source.size()) __builtin_memmove(data_, source.data(), source.size() * sizeof(T));
     return true;
   }

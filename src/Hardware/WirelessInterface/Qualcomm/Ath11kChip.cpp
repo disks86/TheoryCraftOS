@@ -108,14 +108,14 @@ WifiChipResult Ath11kChip::load_firmware(IWifiFirmwareSource& source) {
   if (path(&name, dir_, "firmware-2.bin") && source.read(name.c_str(), firmware_file_)) {
     AthQcomFirmwareFile file;
     const AthParse parsed = ath_parse_qcom_firmware(firmware_file_.view(), is_ath12k() ? kAth12kFirmwareMagic : kAth11kFirmwareMagic, &file);
-    if (parsed != AthParse::Ok) return fail(WifiChipResult::FirmwareInvalid, "firmware-2.bin is not a valid firmware container");
-    if (!ath_is_elf32(file.amss)) return fail(WifiChipResult::FirmwareInvalid, "the AMSS image in firmware-2.bin is not an ELF file");
+    if (parsed != AthParse::Ok) [[unlikely]] return fail(WifiChipResult::FirmwareInvalid, "firmware-2.bin is not a valid firmware container");
+    if (!ath_is_elf32(file.amss)) [[unlikely]] return fail(WifiChipResult::FirmwareInvalid, "the AMSS image in firmware-2.bin is not an ELF file");
     amss_ = file.amss;
     firmware_name_ = name;
     return WifiChipResult::Ok;
   }
   if (path(&name, dir_, "amss.bin") && source.read(name.c_str(), firmware_file_)) {
-    if (!ath_is_elf32(firmware_file_.view())) return fail(WifiChipResult::FirmwareInvalid, "amss.bin is not an ELF file");
+    if (!ath_is_elf32(firmware_file_.view())) [[unlikely]] return fail(WifiChipResult::FirmwareInvalid, "amss.bin is not an ELF file");
     amss_ = firmware_file_.view();
     firmware_name_ = name;
     return WifiChipResult::Ok;
@@ -141,12 +141,12 @@ WifiChipResult Ath11kChip::load_board(IWifiFirmwareSource& source) {
       const uint64_t at = full.view().find(",qmi-chip-id=");
       if (at != StringView::npos) count.prefix = full.view().first(at + 1);
     }
-    if (!ath_board_for_each(board_file_.view(), is_ath12k() ? kAth12kBoardMagic : kAth11kBoardMagic, &count_board, &count))
+    if (!ath_board_for_each(board_file_.view(), is_ath12k() ? kAth12kBoardMagic : kAth11kBoardMagic, &count_board, &count)) [[unlikely]]
       return fail(WifiChipResult::FirmwareInvalid, "board-2.bin is damaged");
     board_entries_ = count.boards;
     matching_entries_ = count.matching;
     regdb_entries_ = count.regdb;
-    if (board_entries_ == 0) return fail(WifiChipResult::FirmwareInvalid, "board-2.bin holds no board data");
+    if (board_entries_ == 0) [[unlikely]] return fail(WifiChipResult::FirmwareInvalid, "board-2.bin holds no board data");
     return WifiChipResult::Ok;
   }
   if (path(&name, dir_, "board.bin") && source.read(name.c_str(), board_file_)) {
@@ -162,12 +162,12 @@ WifiChipResult Ath11kChip::boot_sbl() {
   // ath11k_pci_sw_reset (power on): the SoC global reset and MHICTRL.RESET. The link (LTSSM), interrupt clearing, WLAON power control, L1SS fix and debug register
   // clearing it also does are not written.
   const uint32_t reset = bar.read32(kAth11kPcieSocGlobalReset);
-  if (reset == 0xFFFFFFFFu) return fail(WifiChipResult::NoResponse, "the chip reads all ones");
+  if (reset == 0xFFFFFFFFu) [[unlikely]] return fail(WifiChipResult::NoResponse, "the chip reads all ones");
   bar.write32(kAth11kPcieSocGlobalReset, reset | kAth11kPcieSocGlobalResetV);
   delay_us(10000);
   bar.write32(kAth11kPcieSocGlobalReset, reset & ~kAth11kPcieSocGlobalResetV);
   delay_us(10000);
-  if (bar.read32(kAth11kPcieSocGlobalReset) == 0xFFFFFFFFu) return fail(WifiChipResult::NoResponse, "the link went down during the SoC reset");
+  if (bar.read32(kAth11kPcieSocGlobalReset) == 0xFFFFFFFFu) [[unlikely]] return fail(WifiChipResult::NoResponse, "the link went down during the SoC reset");
   AthMhi mhi(bar, kRegisterLength);
   mhi.request_reset();
 
@@ -180,7 +180,7 @@ WifiChipResult Ath11kChip::boot_sbl() {
   exec_env_ = mhi.exec_env();
   const auto ee = static_cast<MhiExecEnv>(exec_env_);
   const bool in_pbl = ee == MhiExecEnv::Pbl || ee == MhiExecEnv::Pthru || ee == MhiExecEnv::Edl;
-  if (!in_pbl && ee != MhiExecEnv::Amss) return fail(WifiChipResult::NoResponse, "MHI: the device is in no execution environment it can be powered up from");
+  if (!in_pbl && ee != MhiExecEnv::Amss) [[unlikely]] return fail(WifiChipResult::NoResponse, "MHI: the device is in no execution environment it can be powered up from");
   if (mhi.mhi_state() == static_cast<uint32_t>(MhiState::SysErr) || mhi.sys_error()) {
     if (mhi.reset_and_wait() != MhiResult::Ok) return fail(WifiChipResult::Timeout, "MHI: the device did not leave SYS_ERR");
   }
@@ -188,16 +188,16 @@ WifiChipResult Ath11kChip::boot_sbl() {
     // mhi_fw_load_handler with fbc_download: the SBL (the image's first 512 KiB) over BHI from DMA memory
     const uint64_t size = amss_.size() < kAthSblSize ? amss_.size() : kAthSblSize;
     ByteView sbl = allocate_dma_view<uint8_t>(allocator_, size, 4096);
-    if (sbl.empty()) return fail(WifiChipResult::NoResponse, "out of DMA memory for the boot image");
-    if (!sbl.copy_from(amss_.first(size))) {
+    if (sbl.empty()) [[unlikely]] return fail(WifiChipResult::NoResponse, "out of DMA memory for the boot image");
+    if (!sbl.copy_from(amss_.first(size))) [[unlikely]] {
       release_view(allocator_, sbl);
       return fail(WifiChipResult::NoResponse, "copying the boot image failed");
     }
     const MhiResult loaded = mhi.load_bhi(sbl, kBhiSessionId);
     release_view(allocator_, sbl);
-    if (loaded == MhiResult::ImageError) return fail(WifiChipResult::FirmwareRejected, "MHI: the boot loader refused the SBL image (BHI_STATUS error)");
+    if (loaded == MhiResult::ImageError) [[unlikely]] return fail(WifiChipResult::FirmwareRejected, "MHI: the boot loader refused the SBL image (BHI_STATUS error)");
     if (loaded != MhiResult::Ok) return fail(WifiChipResult::Timeout, "MHI: the SBL download over BHI did not finish");
-  } else if (ee != MhiExecEnv::Amss) {
+  } else if (ee != MhiExecEnv::Amss) [[unlikely]] {
     return fail(WifiChipResult::Unsupported, "MHI: pass-through and emergency download modes are not written");
   }
   // mhi_ready_state_transition: the device reports READY once the SBL (or the running firmware) has its MHI up
@@ -211,13 +211,13 @@ WifiChipResult Ath11kChip::start(IWifiFirmwareSource& firmware) {
   firmware_name_.clear();
   dir_ = nullptr;
   exec_env_ = 0;
-  if (!bus_.registers) return fail(WifiChipResult::NoRegisters, "no register window for the chip");
+  if (!bus_.registers) [[unlikely]] return fail(WifiChipResult::NoRegisters, "no register window for the chip");
   const uint32_t version = read_hw_version();
-  if (version == 0xFFFFFFFFu) return fail(WifiChipResult::NoResponse, "TCSR_SOC_HW_VERSION reads all ones");
+  if (version == 0xFFFFFFFFu) [[unlikely]] return fail(WifiChipResult::NoResponse, "TCSR_SOC_HW_VERSION reads all ones");
   identity_.chip_id = model_.device_id;
   identity_.revision = version & (kTcsrSocHwVersionMajorMask | kTcsrSocHwVersionMinorMask);
   dir_ = ath11k_firmware_dir(model_.device_id, version);
-  if (!dir_) return fail(WifiChipResult::UnknownRevision, "this SoC hardware version is not supported");
+  if (!dir_) [[unlikely]] return fail(WifiChipResult::UnknownRevision, "this SoC hardware version is not supported");
   subsystem_vendor_ = subsystem_device_ = 0;
   if (bus_.pci) {
     const uint32_t value = bus_.pci->read32(bus_.pci_device.address, kPciSubsystemOffset);
@@ -228,9 +228,9 @@ WifiChipResult Ath11kChip::start(IWifiFirmwareSource& firmware) {
   }
   state_ = WifiChipState::Identified;
   message_ = "chip identified";
-  if (const WifiChipResult r = load_firmware(firmware); r != WifiChipResult::Ok) return r;
-  if (const WifiChipResult r = load_board(firmware); r != WifiChipResult::Ok) return r;
-  if (const WifiChipResult r = boot_sbl(); r != WifiChipResult::Ok) return r;
+  if (const WifiChipResult r = load_firmware(firmware); r != WifiChipResult::Ok) [[unlikely]] return r;
+  if (const WifiChipResult r = load_board(firmware); r != WifiChipResult::Ok) [[unlikely]] return r;
+  if (const WifiChipResult r = boot_sbl(); r != WifiChipResult::Ok) [[unlikely]] return r;
   state_ = WifiChipState::FirmwareLoaded;
   return fail(WifiChipResult::Unsupported,
               is_ath12k() ? "ath12k: boot loader running (MHI READY); MHI context, BHIe download and QMI are not written"

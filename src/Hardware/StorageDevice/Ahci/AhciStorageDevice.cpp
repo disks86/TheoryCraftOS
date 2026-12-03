@@ -106,7 +106,7 @@ bool AhciController::enable_interrupts() {
   io_device_ = kernel::register_io_device("ahci", static_cast<int32_t>(interrupt_core_));
   if (!kernel::set_device_interrupt_handler(vector_, io_device_, &AhciController::on_interrupt, this))
     kernel::set_interrupt_handler(vector_, &AhciController::on_interrupt, this);
-  if (!msi_.enable(device_.address, 0xFEE00000u | (apic << 12), vector_)) {
+  if (!msi_.enable(device_.address, 0xFEE00000u | (apic << 12), vector_)) [[unlikely]] {
     disable_interrupts();
     return false;
   }
@@ -330,7 +330,7 @@ bool AhciStorageDevice::initialize() {
   started_ = start_port();
   if (!started_) return false;
   if (!(atapi_ ? identify_atapi() : identify_ata())) return false;
-  if (!prepare_bounce()) return false;
+  if (!prepare_bounce()) [[unlikely]] return false;
   if (!atapi_) set_up_ncq(memory_.subview(kIdentifyOffset, 512).cast<uint16_t>());
   info_.queue_depth = ncq_ ? tag_count_ : 1;
   return true;

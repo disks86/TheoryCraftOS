@@ -114,7 +114,7 @@ bool decode_x86_64(SyscallAbi abi, const X86UserRegisters& regs, SyscallRequest*
 }
 
 bool decode_aarch64_linux(ArrayView<const uint64_t> x, SyscallRequest* out) {
-  if (x.size() < 31) return false;
+  if (x.size() < 31) [[unlikely]] return false;
   SyscallRequest request;
   request.number = x[8];
   for (uint32_t i = 0; i < 6; ++i) request.args[i] = x[i];
@@ -123,7 +123,7 @@ bool decode_aarch64_linux(ArrayView<const uint64_t> x, SyscallRequest* out) {
 }
 
 bool decode_riscv64_linux(ArrayView<const uint64_t> x, SyscallRequest* out) {
-  if (x.size() < 32) return false;
+  if (x.size() < 32) [[unlikely]] return false;
   SyscallRequest request;
   request.number = x[17];
   for (uint32_t i = 0; i < 6; ++i) request.args[i] = x[10 + i];
@@ -132,7 +132,7 @@ bool decode_riscv64_linux(ArrayView<const uint64_t> x, SyscallRequest* out) {
 }
 
 bool decode_loongarch64_linux(ArrayView<const uint64_t> x, SyscallRequest* out) {
-  if (x.size() < 32) return false;
+  if (x.size() < 32) [[unlikely]] return false;
   SyscallRequest request;
   request.number = x[11];
   for (uint32_t i = 0; i < 6; ++i) request.args[i] = x[4 + i];

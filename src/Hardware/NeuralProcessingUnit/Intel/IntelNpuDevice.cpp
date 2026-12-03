@@ -110,9 +110,9 @@ bool IntelNpuDevice::alloc_memory(Buffer& buffer, uint64_t size) {
 bool IntelNpuDevice::map_global(Buffer& buffer, const IntelNpuAddressRange& range) {
   if (buffer.memory.empty() || !global_) return false;
   uint64_t addr = 0;
-  if (!global_->address_space().allocate(range.start, range.end, buffer.memory.size(), &addr)) return false;
+  if (!global_->address_space().allocate(range.start, range.end, buffer.memory.size(), &addr)) [[unlikely]] return false;
   const IntelNpuDmaExtent extent[1] = {{intel_npu_bus_address(buffer.memory.data()), buffer.memory.size()}};
-  if (!global_->map(addr, ArrayView<const IntelNpuDmaExtent>(extent), buffer.memory.size(), IntelNpuPageTable::MapFlags())) {
+  if (!global_->map(addr, ArrayView<const IntelNpuDmaExtent>(extent), buffer.memory.size(), IntelNpuPageTable::MapFlags())) [[unlikely]] {
     global_->address_space().release(addr, buffer.memory.size());
     return false;
   }
@@ -141,18 +141,18 @@ IntelNpuFirmwareMemory IntelNpuDevice::firmware_memory() const {
 // ---- loading and booting ----
 
 IntelNpuDeviceError IntelNpuDevice::load_firmware(ConstByteView file) {
-  if (state_ != IntelNpuDeviceState::Created) return fail(IntelNpuDeviceError::BadState);
-  if (!platform_.valid() || platform_.ip == IntelNpuIp::Unknown) return fail(IntelNpuDeviceError::Platform);
-  if (!hw_.read_info().valid) return fail(IntelNpuDeviceError::Registers);
+  if (state_ != IntelNpuDeviceState::Created) [[unlikely]] return fail(IntelNpuDeviceError::BadState);
+  if (!platform_.valid() || platform_.ip == IntelNpuIp::Unknown) [[unlikely]] return fail(IntelNpuDeviceError::Platform);
+  if (!hw_.read_info().valid) [[unlikely]] return fail(IntelNpuDeviceError::Registers);
   firmware_ = IntelNpuFirmware::parse(file, platform_.ip, config_.scheduler);
   firmware_error_ = firmware_.error;
-  if (!firmware_.valid()) return fail(IntelNpuDeviceError::Firmware);
+  if (!firmware_.valid()) [[unlikely]] return fail(IntelNpuDeviceError::Firmware);
   firmware_file_ = file;
   const bool ok = alloc_memory(boot_params_, firmware_.boot_params_size) && alloc_memory(fw_version_, firmware_.fw_version_size) &&
                   alloc_memory(runtime_, firmware_.runtime_size) && alloc_memory(ipc_tx_, kIpcAreaBytes) && alloc_memory(ipc_rx_, kIpcAreaBytes) &&
                   alloc_memory(log_critical_, kCriticalLogBytes) && alloc_memory(log_verbose_, kVerboseLogBytes) &&
                   (firmware_.shave_nn_size == 0 || alloc_memory(shave_nn_, firmware_.shave_nn_size));
-  if (!ok) {
+  if (!ok) [[unlikely]] {
     free_buffer(shave_nn_); free_buffer(log_verbose_); free_buffer(log_critical_); free_buffer(ipc_rx_); free_buffer(ipc_tx_);
     free_buffer(runtime_); free_buffer(fw_version_); free_buffer(boot_params_);
     return fail(IntelNpuDeviceError::Memory);
@@ -166,20 +166,20 @@ IntelNpuDeviceError IntelNpuDevice::load_firmware(ConstByteView file) {
 IntelNpuDeviceError IntelNpuDevice::first_boot_setup() {
   global_ = UniquePointer<IntelNpuMmuContext>::make(*config_.allocator, *config_.allocator, mmu_, map_, IntelNpuMmuContext::kGlobalSsid, config_.snoop);
   reserved_ = UniquePointer<IntelNpuMmuContext>::make(*config_.allocator, *config_.allocator, mmu_, map_, IntelNpuMmuContext::kReservedSsid, config_.snoop);
-  if (!global_ || !reserved_) return IntelNpuDeviceError::Memory;
+  if (!global_ || !reserved_) [[unlikely]] return IntelNpuDeviceError::Memory;
   if (!reserved_->init_reserved()) return IntelNpuDeviceError::Mmu;
   IntelNpuAddressSpace& space = global_->address_space();
   if (!space.reserve(firmware_.boot_params_addr, firmware_.boot_params_size) || !space.reserve(firmware_.fw_version_addr, firmware_.fw_version_size) ||
-      !space.reserve(firmware_.runtime_addr, firmware_.runtime_size))
+      !space.reserve(firmware_.runtime_addr, firmware_.runtime_size)) [[unlikely]]
     return IntelNpuDeviceError::Memory;
   if (!intel_npu_map_firmware(*global_, firmware_, firmware_memory())) return IntelNpuDeviceError::Mmu;
-  if (!map_global(ipc_tx_, map_.global) || !map_global(ipc_rx_, map_.global) || !map_global(log_critical_, map_.global) || !map_global(log_verbose_, map_.global))
+  if (!map_global(ipc_tx_, map_.global) || !map_global(ipc_rx_, map_.global) || !map_global(log_critical_, map_.global) || !map_global(log_verbose_, map_.global)) [[unlikely]]
     return IntelNpuDeviceError::Memory;
-  if (shave_nn_.memory.size() != 0 && !map_global(shave_nn_, map_.shave)) return IntelNpuDeviceError::Memory;
+  if (shave_nn_.memory.size() != 0 && !map_global(shave_nn_, map_.shave)) [[unlikely]] return IntelNpuDeviceError::Memory;
   if (!ipc_.init(ByteView(ipc_tx_.memory.data(), ipc_tx_.memory.size()), static_cast<uint32_t>(ipc_tx_.vpu_addr),
-                 ByteView(ipc_rx_.memory.data(), ipc_rx_.memory.size()), static_cast<uint32_t>(ipc_rx_.vpu_addr)))
+                 ByteView(ipc_rx_.memory.data(), ipc_rx_.memory.size()), static_cast<uint32_t>(ipc_rx_.vpu_addr))) [[unlikely]]
     return IntelNpuDeviceError::Memory;
-  if (!ipc_.add_consumer(job_consumer_, IntelNpuJsm::kChannelJobReturn, &IntelNpuJobDoneSink::on_message, &job_sink_)) return IntelNpuDeviceError::Memory;
+  if (!ipc_.add_consumer(job_consumer_, IntelNpuJsm::kChannelJobReturn, &IntelNpuJobDoneSink::on_message, &job_sink_)) [[unlikely]] return IntelNpuDeviceError::Memory;
   set_up_ = true;
   return IntelNpuDeviceError::None;
 }
@@ -192,14 +192,14 @@ IntelNpuDeviceError IntelNpuDevice::boot_firmware(uint64_t system_time_us) {
   mmu_initialized_ = true;
   if (!set_up_) {
     const IntelNpuDeviceError e = first_boot_setup();
-    if (e != IntelNpuDeviceError::None) return e;
+    if (e != IntelNpuDeviceError::None) [[unlikely]] return e;
   }
   // A cold boot starts from empty message areas and nothing known to the firmware.
   ipc_.disable();
-  if (!ipc_.reset()) return IntelNpuDeviceError::Memory;
+  if (!ipc_.reset()) [[unlikely]] return IntelNpuDeviceError::Memory;
   hw_.prepare_boot(config_.snoop);
 
-  if (!IntelNpuBoot::load_image(ByteView(runtime_.memory.data(), runtime_.memory.size()), firmware_)) return IntelNpuDeviceError::Memory;
+  if (!IntelNpuBoot::load_image(ByteView(runtime_.memory.data(), runtime_.memory.size()), firmware_)) [[unlikely]] return IntelNpuDeviceError::Memory;
   IntelNpuBootInputs in;
   in.pci_bus = config_.pci_bus;
   in.si_stepping = config_.revision;
@@ -261,9 +261,9 @@ void IntelNpuDevice::quiesce() {
 }
 
 IntelNpuDeviceError IntelNpuDevice::start(uint64_t system_time_us) {
-  if (state_ != IntelNpuDeviceState::Loaded && state_ != IntelNpuDeviceState::Suspended && state_ != IntelNpuDeviceState::Failed) return fail(IntelNpuDeviceError::BadState);
+  if (state_ != IntelNpuDeviceState::Loaded && state_ != IntelNpuDeviceState::Suspended && state_ != IntelNpuDeviceState::Failed) [[unlikely]] return fail(IntelNpuDeviceError::BadState);
   const IntelNpuDeviceError e = boot_firmware(system_time_us);
-  if (e != IntelNpuDeviceError::None) {
+  if (e != IntelNpuDeviceError::None) [[unlikely]] {
     quiesce();
     hw_.power_down();
     state_ = IntelNpuDeviceState::Failed;
@@ -276,11 +276,11 @@ IntelNpuDeviceError IntelNpuDevice::start(uint64_t system_time_us) {
 }
 
 IntelNpuDeviceError IntelNpuDevice::suspend() {
-  if (state_ != IntelNpuDeviceState::Running) return fail(IntelNpuDeviceError::BadState);
+  if (state_ != IntelNpuDeviceState::Running) [[unlikely]] return fail(IntelNpuDeviceError::BadState);
   quiesce();
   const IntelNpuResult down = hw_.power_down();
   state_ = IntelNpuDeviceState::Suspended;
-  if (!down.ok) {
+  if (!down.ok) [[unlikely]] {
     hw_step_ = down.failed;
     return fail(IntelNpuDeviceError::PowerUp);   // the NPU is as off as it can be made; the step says what refused
   }
@@ -289,7 +289,7 @@ IntelNpuDeviceError IntelNpuDevice::suspend() {
 }
 
 IntelNpuDeviceError IntelNpuDevice::recover(uint64_t system_time_us) {
-  if (state_ == IntelNpuDeviceState::Created) return fail(IntelNpuDeviceError::BadState);
+  if (state_ == IntelNpuDeviceState::Created) [[unlikely]] return fail(IntelNpuDeviceError::BadState);
   if (state_ == IntelNpuDeviceState::Running) suspend();   // best effort: a hung NPU may refuse parts of it
   return start(system_time_us);
 }
@@ -358,12 +358,12 @@ IntelNpuServiceResult IntelNpuDevice::service() {
 }
 
 IntelNpuDeviceError IntelNpuDevice::create_context(uint32_t* ssid) {
-  if (state_ != IntelNpuDeviceState::Running || !ssid) return fail(IntelNpuDeviceError::BadState);
+  if (state_ != IntelNpuDeviceState::Running || !ssid) [[unlikely]] return fail(IntelNpuDeviceError::BadState);
   for (uint32_t i = 0; i < kMaxUserContexts; ++i) {
     if (contexts_[i]) continue;
     const uint32_t id = IntelNpuMmuContext::kUserMinSsid + i;
     contexts_[i] = UniquePointer<UserContext>::make(*config_.allocator, *config_.allocator, mmu_, map_, id, config_.snoop);
-    if (!contexts_[i]) return fail(IntelNpuDeviceError::Memory);
+    if (!contexts_[i]) [[unlikely]] return fail(IntelNpuDeviceError::Memory);
     *ssid = id;
     return IntelNpuDeviceError::None;
   }
@@ -372,7 +372,7 @@ IntelNpuDeviceError IntelNpuDevice::create_context(uint32_t* ssid) {
 
 IntelNpuDeviceError IntelNpuDevice::destroy_context(uint32_t ssid) {
   UserContext* c = context(ssid);
-  if (!c) return fail(IntelNpuDeviceError::NoSuchContext);
+  if (!c) [[unlikely]] return fail(IntelNpuDeviceError::NoSuchContext);
   tracker_.abort_context(ssid);
   const bool running = state_ == IntelNpuDeviceState::Running;
   for (UniquePointer<Queue>& q : c->queues) {
@@ -392,11 +392,11 @@ IntelNpuDeviceError IntelNpuDevice::destroy_context(uint32_t ssid) {
 IntelNpuDeviceError IntelNpuDevice::map_buffer(uint32_t ssid, ArrayView<const IntelNpuDmaExtent> extents, uint64_t size, IntelNpuPageTable::MapFlags flags,
                                                uint64_t* vpu_addr) {
   UserContext* c = context(ssid);
-  if (!c || !vpu_addr) return fail(IntelNpuDeviceError::NoSuchContext);
-  if (c->faulted) return fail(IntelNpuDeviceError::Faulted);
+  if (!c || !vpu_addr) [[unlikely]] return fail(IntelNpuDeviceError::NoSuchContext);
+  if (c->faulted) [[unlikely]] return fail(IntelNpuDeviceError::Faulted);
   uint64_t addr = 0;
-  if (!c->mmu.address_space().allocate(map_.user.start, map_.user.end, size, &addr)) return fail(IntelNpuDeviceError::NoRoom);
-  if (!c->mmu.map(addr, extents, size, flags)) {
+  if (!c->mmu.address_space().allocate(map_.user.start, map_.user.end, size, &addr)) [[unlikely]] return fail(IntelNpuDeviceError::NoRoom);
+  if (!c->mmu.map(addr, extents, size, flags)) [[unlikely]] {
     c->mmu.address_space().release(addr, size);
     return fail(IntelNpuDeviceError::Mmu);
   }
@@ -406,31 +406,31 @@ IntelNpuDeviceError IntelNpuDevice::map_buffer(uint32_t ssid, ArrayView<const In
 
 IntelNpuDeviceError IntelNpuDevice::unmap_buffer(uint32_t ssid, uint64_t vpu_addr, ArrayView<const IntelNpuDmaExtent> extents) {
   UserContext* c = context(ssid);
-  if (!c) return fail(IntelNpuDeviceError::NoSuchContext);
+  if (!c) [[unlikely]] return fail(IntelNpuDeviceError::NoSuchContext);
   uint64_t size = 0;
   for (const IntelNpuDmaExtent& e : extents) {
-    if (e.length > IntelNpuPageTable::kAddressLimit - size) return fail(IntelNpuDeviceError::Invalid);
+    if (e.length > IntelNpuPageTable::kAddressLimit - size) [[unlikely]] return fail(IntelNpuDeviceError::Invalid);
     size += e.length;
   }
-  if (!c->mmu.address_space().release(vpu_addr, size)) return fail(IntelNpuDeviceError::Invalid);   // not a range we handed out: leave the mapping alone
+  if (!c->mmu.address_space().release(vpu_addr, size)) [[unlikely]] return fail(IntelNpuDeviceError::Invalid);   // not a range we handed out: leave the mapping alone
   c->mmu.unmap(vpu_addr, extents);
   return IntelNpuDeviceError::None;
 }
 
 IntelNpuDeviceError IntelNpuDevice::create_queue(uint32_t ssid, uint32_t priority_band, uint32_t* queue_id) {
   UserContext* c = context(ssid);
-  if (!c || !queue_id) return fail(IntelNpuDeviceError::NoSuchContext);
-  if (c->faulted) return fail(IntelNpuDeviceError::Faulted);
-  if (priority_band >= IntelNpuJsm::kBandCount) return fail(IntelNpuDeviceError::Invalid);
+  if (!c || !queue_id) [[unlikely]] return fail(IntelNpuDeviceError::NoSuchContext);
+  if (c->faulted) [[unlikely]] return fail(IntelNpuDeviceError::Faulted);
+  if (priority_band >= IntelNpuJsm::kBandCount) [[unlikely]] return fail(IntelNpuDeviceError::Invalid);
   for (uint32_t i = 0; i < kMaxQueuesPerContext; ++i) {
     if (c->queues[i]) continue;
     UniquePointer<Queue> q = UniquePointer<Queue>::make(*config_.allocator);
-    if (!q) return fail(IntelNpuDeviceError::Memory);
-    if (!alloc_memory(q->buffer, kJobQueueBytes) || !map_global(q->buffer, map_.global)) {
+    if (!q) [[unlikely]] return fail(IntelNpuDeviceError::Memory);
+    if (!alloc_memory(q->buffer, kJobQueueBytes) || !map_global(q->buffer, map_.global)) [[unlikely]] {
       free_buffer(q->buffer);
       return fail(IntelNpuDeviceError::Memory);
     }
-    if (!q->jobq.init(ByteView(q->buffer.memory.data(), q->buffer.memory.size()), q->buffer.vpu_addr, 0, config_.snoop)) {
+    if (!q->jobq.init(ByteView(q->buffer.memory.data(), q->buffer.memory.size()), q->buffer.vpu_addr, 0, config_.snoop)) [[unlikely]] {
       free_buffer(q->buffer);
       return fail(IntelNpuDeviceError::Invalid);
     }
@@ -447,8 +447,8 @@ IntelNpuDeviceError IntelNpuDevice::create_queue(uint32_t ssid, uint32_t priorit
 
 IntelNpuDeviceError IntelNpuDevice::destroy_queue(uint32_t ssid, uint32_t queue_id) {
   UserContext* c = context(ssid);
-  if (!c) return fail(IntelNpuDeviceError::NoSuchContext);
-  if (queue_id == 0 || queue_id > kMaxQueuesPerContext || !c->queues[queue_id - 1]) return fail(IntelNpuDeviceError::NoSuchQueue);
+  if (!c) [[unlikely]] return fail(IntelNpuDeviceError::NoSuchContext);
+  if (queue_id == 0 || queue_id > kMaxQueuesPerContext || !c->queues[queue_id - 1]) [[unlikely]] return fail(IntelNpuDeviceError::NoSuchQueue);
   UniquePointer<Queue>& q = c->queues[queue_id - 1];
   if (state_ == IntelNpuDeviceState::Running) queues_.unregister_queue(q->reg);
   free_buffer(q->buffer);
@@ -457,18 +457,18 @@ IntelNpuDeviceError IntelNpuDevice::destroy_queue(uint32_t ssid, uint32_t queue_
 }
 
 IntelNpuDeviceError IntelNpuDevice::submit(uint32_t ssid, uint32_t queue_id, const IntelNpuJob& job, uint32_t* job_id) {
-  if (state_ != IntelNpuDeviceState::Running) return fail(IntelNpuDeviceError::BadState);
+  if (state_ != IntelNpuDeviceState::Running) [[unlikely]] return fail(IntelNpuDeviceError::BadState);
   UserContext* c = context(ssid);
-  if (!c || !job_id) return fail(IntelNpuDeviceError::NoSuchContext);
-  if (c->faulted) return fail(IntelNpuDeviceError::Faulted);
-  if (queue_id == 0 || queue_id > kMaxQueuesPerContext || !c->queues[queue_id - 1]) return fail(IntelNpuDeviceError::NoSuchQueue);
+  if (!c || !job_id) [[unlikely]] return fail(IntelNpuDeviceError::NoSuchContext);
+  if (c->faulted) [[unlikely]] return fail(IntelNpuDeviceError::Faulted);
+  if (queue_id == 0 || queue_id > kMaxQueuesPerContext || !c->queues[queue_id - 1]) [[unlikely]] return fail(IntelNpuDeviceError::NoSuchQueue);
   Queue& q = *c->queues[queue_id - 1];
   if (q.reg.doorbell == 0) {
     q.jobq.reset();
     const IntelNpuQueueStatus s = queues_.register_queue(q.reg, q.jobq, config_.process_id);
-    if (s == IntelNpuQueueStatus::NoDoorbell) return fail(IntelNpuDeviceError::NoRoom);
-    if (s == IntelNpuQueueStatus::Ipc) return ipc_fail(q.reg.last_ipc_status);
-    if (s != IntelNpuQueueStatus::Ok) return fail(IntelNpuDeviceError::Invalid);
+    if (s == IntelNpuQueueStatus::NoDoorbell) [[unlikely]] return fail(IntelNpuDeviceError::NoRoom);
+    if (s == IntelNpuQueueStatus::Ipc) [[unlikely]] return ipc_fail(q.reg.last_ipc_status);
+    if (s != IntelNpuQueueStatus::Ok) [[unlikely]] return fail(IntelNpuDeviceError::Invalid);
   }
   switch (intel_npu_submit_job(*config_.ip, platform_.ip, q.jobq, q.reg, tracker_, job, job_id)) {
     case IntelNpuSubmit::Ok: return IntelNpuDeviceError::None;
@@ -479,10 +479,10 @@ IntelNpuDeviceError IntelNpuDevice::submit(uint32_t ssid, uint32_t queue_id, con
 }
 
 IntelNpuDeviceError IntelNpuDevice::heartbeat(uint64_t* value) {
-  if (state_ != IntelNpuDeviceState::Running || !value) return fail(IntelNpuDeviceError::BadState);
+  if (state_ != IntelNpuDeviceState::Running || !value) [[unlikely]] return fail(IntelNpuDeviceError::BadState);
   IntelNpuJsmMessage reply;
   const IntelNpuIpcStatus s = ipc_.transact(IntelNpuJsm::query_heartbeat(IntelNpuJsm::kEngineCompute), &reply, config_.reply_tries);
-  if (s != IntelNpuIpcStatus::Ok) return ipc_fail(s);
+  if (s != IntelNpuIpcStatus::Ok) [[unlikely]] return ipc_fail(s);
   *value = IntelNpuJsm::parse_heartbeat(reply);
   return IntelNpuDeviceError::None;
 }

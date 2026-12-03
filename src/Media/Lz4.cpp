@@ -75,20 +75,20 @@ uint32_t xxh32(ConstByteView data, uint32_t seed) {
   };
   for (;;) {
     const uint8_t token = r.u8();
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     uint64_t literals = token >> 4;
     if (literals == 15 && !extend(&literals)) return false;
     const ConstByteView run = r.take(literals);
-    if (!r.ok() || literals > limit - out->size() || !out->append(run)) return false;
+    if (!r.ok() || literals > limit - out->size() || !out->append(run)) [[unlikely]] return false;
     if (r.at_end()) return true;  // the last sequence has literals only
     const uint64_t distance = r.le16();
     if (!r.ok() || distance == 0 || distance > out->size() - history_start) return false;
     uint64_t length = token & 15u;
     if (length == 15 && !extend(&length)) return false;
     length += 4;
-    if (length > limit - out->size()) return false;
+    if (length > limit - out->size()) [[unlikely]] return false;
     const uint64_t at = out->size();
-    if (!out->put_zeros(length)) return false;
+    if (!out->put_zeros(length)) [[unlikely]] return false;
     ByteView data = out->writable_view();
     for (uint64_t i = 0; i < length; ++i) data[at + i] = data[at + i - distance];
   }
@@ -100,7 +100,7 @@ constexpr uint32_t kSkippableMagic = 0x184D2A50, kSkippableMask = 0xFFFFFFF0;
 // One frame (or skippable frame) starting at the reader's position.
 [[nodiscard]] bool decode_frame(ByteReader& r, ByteBuffer* out, uint64_t limit) {
   const uint32_t magic = r.le32();
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
   if ((magic & kSkippableMask) == kSkippableMagic) return r.skip(r.le32());
   if (magic != kFrameMagic) return false;
 
@@ -117,26 +117,26 @@ constexpr uint32_t kSkippableMagic = 0x184D2A50, kSkippableMask = 0xFFFFFFF0;
   if (has_dictionary) return false;  // the dictionary is not ours to have
   const uint64_t descriptor_size = r.position() - descriptor_start;
   const uint8_t header_checksum = r.u8();
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
   if (static_cast<uint8_t>(xxh32(r.whole().subview(descriptor_start, descriptor_size), 0) >> 8) != header_checksum) return false;
 
   const uint64_t frame_start = out->size();
   for (;;) {
     const uint32_t word = r.le32();
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     if (word == 0) break;  // end mark
     const uint64_t size = word & 0x7FFFFFFFu;
-    if (size > block_max) return false;
+    if (size > block_max) [[unlikely]] return false;
     const ConstByteView block = r.take(size);
     if (block_checksum && xxh32(block, 0) != r.le32()) return false;
-    if (!r.ok()) return false;
+    if (!r.ok()) [[unlikely]] return false;
     const uint64_t room = limit - out->size();
     const uint64_t block_limit = out->size() + (block_max < room ? block_max : room);
     if (word & 0x80000000u) {  // stored uncompressed
-      if (size > block_limit - out->size() || !out->append(block)) return false;
+      if (size > block_limit - out->size() || !out->append(block)) [[unlikely]] return false;
     } else {
       // Linked blocks may refer back into earlier blocks of the frame (64 KiB at most, which a 16 bit offset cannot exceed).
-      if (!decode_block(block, out, independent ? out->size() : frame_start, block_limit)) return false;
+      if (!decode_block(block, out, independent ? out->size() : frame_start, block_limit)) [[unlikely]] return false;
     }
   }
   const ConstByteView content = out->view().subview(frame_start);

@@ -334,7 +334,7 @@ bool FileExplorer::refresh() {
   kernel::ScopedMutex guard(navigation_);
   if (!fs_) return false;
   String path(allocator());
-  if (!path.assign(path_.view())) return false;
+  if (!path.assign(path_.view())) [[unlikely]] return false;
   for (;;) {
     if (load(path.view())) return true;
     if (path.size() <= 1) break;
@@ -359,7 +359,7 @@ bool FileExplorer::load(StringView path) {
   if (last_status_ != Status::Ok) return false;
 
   String next(allocator());
-  if (!next.assign(path.empty() ? StringView("/") : path)) return false;
+  if (!next.assign(path.empty() ? StringView("/") : path)) [[unlikely]] return false;
   path_ = util::move(next);
   view_.clear_items();
   String size(allocator()), type(allocator()), modified(allocator());
@@ -385,7 +385,7 @@ bool FileExplorer::go_up() {
   while (end > 1 && p[end - 1] == '/') --end;
   const uint64_t slash = p.first(end).rfind('/');
   String parent(allocator());
-  if (!parent.assign(slash == StringView::npos || slash == 0 ? StringView("/") : p.first(slash))) return false;
+  if (!parent.assign(slash == StringView::npos || slash == 0 ? StringView("/") : p.first(slash))) [[unlikely]] return false;
   return open_folder(parent.view());
 }
 
@@ -584,7 +584,7 @@ bool FileExplorer::transfer_into(StringView sources, StringView folder, bool mov
         continue;
       }
     }
-    if ((batched > 0 && (!batch_sources.push_back('\n') || !batch_targets.push_back('\n'))) || !batch_sources.append(source) || !batch_targets.append(target.view())) return false;
+    if ((batched > 0 && (!batch_sources.push_back('\n') || !batch_targets.push_back('\n'))) || !batch_sources.append(source) || !batch_targets.append(target.view())) [[unlikely]] return false;
     ++batched;
   }
   bool started = false;
@@ -638,7 +638,7 @@ bool FileExplorer::show_properties() {
   } else {
     String name(allocator());
     view_.item_text(static_cast<uint32_t>(item), 0, &name);
-    if (!properties_path_.assign(path_.view()) || (path_.size() > 1 && !properties_path_.push_back('/')) || !properties_path_.append(name.view())) return false;
+    if (!properties_path_.assign(path_.view()) || (path_.size() > 1 && !properties_path_.push_back('/')) || !properties_path_.append(name.view())) [[unlikely]] return false;
   }
   fire(properties_);
   return true;
@@ -712,12 +712,12 @@ static bool percent_decode(StringView in, String* out) {
     if (in[i] == '%') {
       const int hi = i + 1 < in.size() ? hex_digit(in[i + 1]) : -1, lo = i + 2 < in.size() ? hex_digit(in[i + 2]) : -1;
       if (hi >= 0 && lo >= 0) {
-        if (!out->push_back(static_cast<char>(hi * 16 + lo))) return false;
+        if (!out->push_back(static_cast<char>(hi * 16 + lo))) [[unlikely]] return false;
         i += 2;
         continue;
       }
     }
-    if (!out->push_back(in[i])) return false;
+    if (!out->push_back(in[i])) [[unlikely]] return false;
   }
   return true;
 }
@@ -746,7 +746,7 @@ bool FileExplorer::parse_network_address(allocators::IAllocator& allocator, Stri
   }
   String text(allocator);
   for (char c : rest) {
-    if (!text.push_back(backslashes && c == '\\' ? '/' : c)) return false;
+    if (!text.push_back(backslashes && c == '\\' ? '/' : c)) [[unlikely]] return false;
   }
   StringView t = text.view();
   // user[:password]@ in front of the server (the last '@' before the first '/')
@@ -764,7 +764,7 @@ bool FileExplorer::parse_network_address(allocators::IAllocator& allocator, Stri
   }
   // Drop a trailing slash, collapse the rest into the tree's path.
   String tree(allocator);
-  if (!tree.push_back('/') || !tree.append(folder)) return false;
+  if (!tree.push_back('/') || !tree.append(folder)) [[unlikely]] return false;
   String decoded(allocator);
   if (!percent_decode(t, &decoded)) return false;
   uint64_t i = 0;
@@ -773,7 +773,7 @@ bool FileExplorer::parse_network_address(allocators::IAllocator& allocator, Stri
     while (i < d.size() && d[i] == '/') ++i;
     uint64_t j = i;
     while (j < d.size() && d[j] != '/') ++j;
-    if (j > i && (!tree.push_back('/') || !tree.append(d.substr(i, j - i)))) return false;
+    if (j > i && (!tree.push_back('/') || !tree.append(d.substr(i, j - i)))) [[unlikely]] return false;
     i = j;
   }
   return path->assign(tree.view());
@@ -840,7 +840,7 @@ bool FileExplorer::go_to(StringView address) {
     return open_or_ask(path.view());
   }
   String plain(allocator());
-  if (!plain.assign(address)) return false;
+  if (!plain.assign(address)) [[unlikely]] return false;
   return open_or_ask(plain.view());
 }
 
@@ -933,13 +933,13 @@ bool FileExplorer::on_drag_item(void* self, int32_t item, String* text) {
 
 // Where a drop at (x, y) of the frame goes: into the folder of the list it is on, otherwise into the folder shown.
 bool FileExplorer::drop_folder(int32_t x, int32_t y, String* folder) const {
-  if (!folder->assign(path_.view())) return false;
+  if (!folder->assign(path_.view())) [[unlikely]] return false;
   const Point mine = window_origin(), theirs = view_.window_origin();
   const int32_t item = view_.item_at_point(x + mine.x - theirs.x, y + mine.y - theirs.y);
   if (item >= 0 && view_.item_icon(static_cast<uint32_t>(item)) == ItemIcon::Folder) {
     String name(allocator());
     view_.item_text(static_cast<uint32_t>(item), 0, &name);
-    if ((path_.size() > 1 && !folder->push_back('/')) || !folder->append(name.view())) return false;
+    if ((path_.size() > 1 && !folder->push_back('/')) || !folder->append(name.view())) [[unlikely]] return false;
   }
   return true;
 }

@@ -74,7 +74,7 @@ struct Inet {
 // The socket behind `fd`: 0, or -errno (EBADF, ENOTSOCK).
 int64_t inet_of(Process& p, uint64_t fd, Inet* out) {
   const DescriptorKind kind = p.files().kind(fd);
-  if (kind == DescriptorKind::Closed) return -kEbadf;
+  if (kind == DescriptorKind::Closed) [[unlikely]] return -kEbadf;
   if (kind != DescriptorKind::Socket) return -kEnotsock;
   out->sockets = system_sockets();
   out->id = uint32_t(p.files().token(fd));
@@ -84,14 +84,14 @@ int64_t inet_of(Process& p, uint64_t fd, Inet* out) {
 // struct sockaddr_in (16 bytes): family 2, port (network order), 4 address bytes, 8 zero bytes. struct sockaddr_in6 (28 bytes): family 10, port, flow
 // information, 16 address bytes, scope id. 0, or -errno.
 int64_t read_address(Process& p, uint64_t at, uint64_t length, bool ipv6_socket, network::IpAddress* address, uint16_t* port) {
-  if (length < 2) return -kEinval;
+  if (length < 2) [[unlikely]] return -kEinval;
   uint8_t raw[kAddress6Bytes] = {};
   const uint64_t n = length < sizeof(raw) ? length : sizeof(raw);
-  if (!p.read_user(at, ByteView(raw, n))) return -kEfault;
+  if (!p.read_user(at, ByteView(raw, n))) [[unlikely]] return -kEfault;
   ByteReader in{ConstByteView(raw, n)};
   const uint16_t family = in.le16();
   if (family != (ipv6_socket ? kAfInet6 : kAfInet)) return -kEafnosupport;
-  if (n < (ipv6_socket ? kAddress6Bytes : kAddress4Bytes)) return -kEinval;
+  if (n < (ipv6_socket ? kAddress6Bytes : kAddress4Bytes)) [[unlikely]] return -kEinval;
   *port = in.be16();
   if (!ipv6_socket) {
     *address = network::IpAddress(network::Ipv4Address::from_value(in.be32()));
@@ -99,7 +99,7 @@ int64_t read_address(Process& p, uint64_t at, uint64_t length, bool ipv6_socket,
   }
   network::Ipv6Address v6;
   in.skip(4);
-  if (!in.read_into(ByteView(v6.bytes))) return -kEinval;
+  if (!in.read_into(ByteView(v6.bytes))) [[unlikely]] return -kEinval;
   *address = network::IpAddress(v6);
   return 0;
 }
@@ -126,14 +126,14 @@ uint32_t format_address(ByteView out, const network::IpAddress& address, uint16_
 int64_t write_address(Process& p, uint64_t at, uint64_t length_at, const network::IpAddress& address, uint16_t port) {
   if (at == 0 || length_at == 0) return 0;
   uint8_t raw[4];
-  if (!p.read_user(length_at, ByteView(raw, sizeof(raw)))) return -kEfault;
+  if (!p.read_user(length_at, ByteView(raw, sizeof(raw)))) [[unlikely]] return -kEfault;
   ByteReader in{ConstByteView(raw, sizeof(raw))};
   const uint32_t capacity = in.le32();
-  if (int32_t(capacity) < 0) return -kEinval;
+  if (int32_t(capacity) < 0) [[unlikely]] return -kEinval;
   uint8_t bytes[kAddress6Bytes];
   const uint32_t n = format_address(ByteView(bytes, sizeof(bytes)), address, port);
   const uint32_t given = n < capacity ? n : capacity;
-  if (given != 0 && !p.write_user(at, ConstByteView(bytes, given))) return -kEfault;
+  if (given != 0 && !p.write_user(at, ConstByteView(bytes, given))) [[unlikely]] return -kEfault;
   ByteWriter w{ByteView(raw, sizeof(raw))};
   w.le32(n);
   return p.write_user(length_at, ConstByteView(raw, sizeof(raw))) ? 0 : -kEfault;
@@ -156,13 +156,13 @@ int64_t wait_for(Process& p, const Inet& s, bool dont_wait, uint64_t timeout_ns,
     if (runtime) runtime->unlock();
     if (!s.sockets->wait_for_progress(seen, kWaitSliceUs)) p.host().sleep_ns(kWaitSliceUs * 1000);
     if (runtime) runtime->lock();
-    if (!s.sockets->exists(s.id)) return -kEbadf;      // (closed by another thread meanwhile)
+    if (!s.sockets->exists(s.id)) [[unlikely]] return -kEbadf;      // (closed by another thread meanwhile)
   }
 }
 
 uint64_t give_descriptor(Process& p, SocketManager& sockets, uint32_t id, bool close_on_exec) {
   const int64_t slot = p.files().open_token(DescriptorKind::Socket, id);
-  if (slot < 0) {
+  if (slot < 0) [[unlikely]] {
     sockets.release(id);
     return error(kEmfile);
   }
@@ -175,11 +175,11 @@ int64_t gather(Process& p, uint64_t vectors, uint64_t count, uint64_t limit, Byt
   if (count > 1024) return -kEmsgsize;
   for (uint64_t i = 0; i < count; ++i) {
     uint64_t base = 0, length = 0;
-    if (!p.read_user_u64(vectors + i * 16, &base) || !p.read_user_u64(vectors + i * 16 + 8, &length)) return -kEfault;
+    if (!p.read_user_u64(vectors + i * 16, &base) || !p.read_user_u64(vectors + i * 16 + 8, &length)) [[unlikely]] return -kEfault;
     if (length > limit - out->size()) return -kEmsgsize;
     const uint64_t before = out->size();
-    if (!out->put_zeros(length)) return -kEnomem;
-    if (length != 0 && !p.read_user(base, out->writable_view().subview(before, length))) return -kEfault;
+    if (!out->put_zeros(length)) [[unlikely]] return -kEnomem;
+    if (length != 0 && !p.read_user(base, out->writable_view().subview(before, length))) [[unlikely]] return -kEfault;
   }
   return 0;
 }
@@ -190,7 +190,7 @@ int64_t room_of(Process& p, uint64_t vectors, uint64_t count, uint64_t limit) {
   uint64_t total = 0;
   for (uint64_t i = 0; i < count; ++i) {
     uint64_t length = 0;
-    if (!p.read_user_u64(vectors + i * 16 + 8, &length)) return -kEfault;
+    if (!p.read_user_u64(vectors + i * 16 + 8, &length)) [[unlikely]] return -kEfault;
     total = length > limit - total ? limit : total + length;
   }
   return int64_t(total);
@@ -201,9 +201,9 @@ bool scatter(Process& p, uint64_t vectors, uint64_t count, ConstByteView data) {
   uint64_t done = 0;
   for (uint64_t i = 0; i < count && done < data.size(); ++i) {
     uint64_t base = 0, length = 0;
-    if (!p.read_user_u64(vectors + i * 16, &base) || !p.read_user_u64(vectors + i * 16 + 8, &length)) return false;
+    if (!p.read_user_u64(vectors + i * 16, &base) || !p.read_user_u64(vectors + i * 16 + 8, &length)) [[unlikely]] return false;
     const uint64_t n = length < data.size() - done ? length : data.size() - done;
-    if (n != 0 && !p.write_user(base, data.subview(done, n))) return false;
+    if (n != 0 && !p.write_user(base, data.subview(done, n))) [[unlikely]] return false;
     done += n;
   }
   return true;
@@ -214,7 +214,7 @@ allocators::IAllocator* call_memory(Process& p);
 // Sends `data`: all of it over TCP unless the call does not wait (then what there is room for), one datagram over UDP. The count sent, or -errno.
 int64_t send_bytes(Process& p, const Inet& s, ConstByteView data, uint64_t flags, const network::IpAddress* to, const uint16_t* to_port) {
   SocketManager::Options* options = s.sockets->options(s.id);
-  if (!options) return -kEbadf;
+  if (!options) [[unlikely]] return -kEbadf;
   if (options->shut_write) return -kEpipe;
   const bool dont_wait = (flags & kMsgDontWait) != 0;
   const uint64_t timeout = options->send_timeout_ns;
@@ -227,8 +227,8 @@ int64_t send_bytes(Process& p, const Inet& s, ConstByteView data, uint64_t flags
       // echo request.
       const bool ipv6 = s.sockets->is_ipv6(s.id), whole = !ipv6 && (options->header_included || s.sockets->raw_protocol(s.id) == 255);
       if (data.size() > (whole ? 1500u : ipv6 ? 1460u : 1480u)) return -kEmsgsize;
-      if (whole && (data.size() < 20 || (data[0] >> 4) != 4 || (data[0] & 0x0Fu) < 5 || (data[0] & 0x0Fu) * 4u > data.size())) return -kEinval;
-      if (s.sockets->is_echo(s.id) && (data.size() < 8 || data[0] != (ipv6 ? 128 : 8) || data[1] != 0)) return -kEinval;
+      if (whole && (data.size() < 20 || (data[0] >> 4) != 4 || (data[0] & 0x0Fu) < 5 || (data[0] & 0x0Fu) * 4u > data.size())) [[unlikely]] return -kEinval;
+      if (s.sockets->is_echo(s.id) && (data.size() < 8 || data[0] != (ipv6 ? 128 : 8) || data[1] != 0)) [[unlikely]] return -kEinval;
     } else if (data.size() > 1472) {
       return -kEmsgsize;
     }
@@ -261,7 +261,7 @@ int64_t send_bytes(Process& p, const Inet& s, ConstByteView data, uint64_t flags
 int64_t receive_bytes(Process& p, const Inet& s, uint64_t room, uint64_t flags, ByteBuffer* out, network::IpAddress* from, uint16_t* from_port,
                       uint32_t* whole = nullptr) {
   SocketManager::Options* options = s.sockets->options(s.id);
-  if (!options) return -kEbadf;
+  if (!options) [[unlikely]] return -kEbadf;
   out->clear();
   uint32_t datagram = 0;
   if (whole) *whole = 0;
@@ -278,9 +278,9 @@ int64_t receive_bytes(Process& p, const Inet& s, uint64_t room, uint64_t flags, 
   const bool dont_wait = (flags & kMsgDontWait) != 0;
   if (flags & kMsgPeek) {      // looked at and left: the manager holds it for the receive that takes it (one go: MSG_WAITALL does not make a peek wait for more)
     allocators::IAllocator* allocator = call_memory(p);
-    if (!allocator) return -kEnomem;
+    if (!allocator) [[unlikely]] return -kEnomem;
     if (room > SocketManager::kMostHeld) room = SocketManager::kMostHeld;
-    if (!out->put_zeros(room)) return -kEnomem;
+    if (!out->put_zeros(room)) [[unlikely]] return -kEnomem;
     uint32_t status = 0, got = 0;
     const int64_t r = wait_for(p, s, dont_wait, options->receive_timeout_ns, &status, [&](bool* would_block) {
       bool closed = false;
@@ -293,7 +293,7 @@ int64_t receive_bytes(Process& p, const Inet& s, uint64_t room, uint64_t flags, 
     return int64_t(got);
   }
   if (room > (tcp ? uint64_t{1} << 20 : kLargestDatagram)) room = tcp ? uint64_t{1} << 20 : kLargestDatagram;
-  if (!out->put_zeros(tcp ? room : kLargestDatagram < 2048 ? kLargestDatagram : (room < 2048 ? 2048 : room))) return -kEnomem;
+  if (!out->put_zeros(tcp ? room : kLargestDatagram < 2048 ? kLargestDatagram : (room < 2048 ? 2048 : room))) [[unlikely]] return -kEnomem;
   uint64_t done = 0;
   for (;;) {
     const uint64_t want = tcp ? (room - done < kMostAtOnce ? room - done : kMostAtOnce) : out->size();
@@ -358,18 +358,18 @@ bool is_inet_descriptor(Process& p, uint64_t fd) { return p.files().kind(fd) == 
 // socket(AF_INET or AF_INET6, SOCK_STREAM or SOCK_DGRAM [| SOCK_NONBLOCK | SOCK_CLOEXEC], 0 or the type's own protocol)
 uint64_t inet_socket(Process& p, uint64_t domain, uint64_t type, uint64_t protocol) {
   const uint64_t base = type & 0xF, extra = type & ~uint64_t{0xF};
-  if (extra & ~(kSockNonBlock | kSockCloexec)) return error(kEinval);
+  if (extra & ~(kSockNonBlock | kSockCloexec)) [[unlikely]] return error(kEinval);
   constexpr uint64_t kSockRaw = 3;
-  if (base != kSockStream && base != kSockDgram && base != kSockRaw) return error(base == 5 || base == 4 || base == 10 ? kEsocktnosupport : kEinval);
+  if (base != kSockStream && base != kSockDgram && base != kSockRaw) [[unlikely]] return error(base == 5 || base == 4 || base == 10 ? kEsocktnosupport : kEinval);
   // SOCK_RAW with any IP protocol (IPPROTO_RAW, 255, only sends, and only IPv4), and SOCK_DGRAM with the family's ICMP: an echo ("ping") socket.
   const bool raw = base == kSockRaw, echo = base == kSockDgram && protocol == (domain == kAfInet6 ? 58u : 1u);
-  if (raw && (protocol == 0 || protocol > 255 || (protocol == 255 && domain == kAfInet6))) return error(kEprotonosupport);
-  if (!raw && !echo && protocol != 0 && protocol != (base == kSockStream ? 6u : 17u)) return error(kEprotonosupport);      // IPPROTO_TCP, IPPROTO_UDP
+  if (raw && (protocol == 0 || protocol > 255 || (protocol == 255 && domain == kAfInet6))) [[unlikely]] return error(kEprotonosupport);
+  if (!raw && !echo && protocol != 0 && protocol != (base == kSockStream ? 6u : 17u)) [[unlikely]] return error(kEprotonosupport);      // IPPROTO_TCP, IPPROTO_UDP
   SocketManager* sockets = system_sockets();
-  if (!sockets) return error(kEafnosupport);      // (no network interface, so no network stack yet)
+  if (!sockets) [[unlikely]] return error(kEafnosupport);      // (no network interface, so no network stack yet)
   const SocketManager::Created made = raw || echo ? sockets->create_raw(domain == kAfInet6, uint8_t(protocol), echo)
                                                   : sockets->create(base == kSockStream ? SocketProto::Tcp : SocketProto::Udp, domain == kAfInet6);
-  if (made.id == 0) return error(kEnfile);
+  if (made.id == 0) [[unlikely]] return error(kEnfile);
   if (domain == kAfInet6 && !raw && !echo) sockets->set_v6_only(made.id, false);      // (Linux's default: an IPv6 socket takes IPv4 too)
   if (extra & kSockNonBlock) sockets->set_non_blocking(made.id, true);
   return give_descriptor(p, *sockets, made.id, (extra & kSockCloexec) != 0);
@@ -377,13 +377,13 @@ uint64_t inet_socket(Process& p, uint64_t domain, uint64_t type, uint64_t protoc
 
 uint64_t inet_bind(Process& p, uint64_t fd, uint64_t address, uint64_t length) {
   Inet s;
-  if (const int64_t r = inet_of(p, fd, &s); r < 0) return error(-r);
+  if (const int64_t r = inet_of(p, fd, &s); r < 0) [[unlikely]] return error(-r);
   network::IpAddress local;
   uint16_t port = 0;
-  if (const int64_t r = read_address(p, address, length, s.sockets->is_ipv6(s.id), &local, &port); r < 0) return error(-r);
-  if (s.sockets->is_bound(s.id)) return error(kEinval);      // (bound already)
+  if (const int64_t r = read_address(p, address, length, s.sockets->is_ipv6(s.id), &local, &port); r < 0) [[unlikely]] return error(-r);
+  if (s.sockets->is_bound(s.id)) [[unlikely]] return error(kEinval);      // (bound already)
   const uint32_t status = s.sockets->bind(s.id, local, port);
-  if (status != 0) return error(errno_of(status));
+  if (status != 0) [[unlikely]] return error(errno_of(status));
   SocketManager::Options* options = s.sockets->options(s.id);
   options->has_bound_address = true;      // (every interface's own address is used whatever was named; the name is what the program reads back)
   options->bound_address = local;
@@ -400,7 +400,7 @@ uint64_t inet_connect(Process& p, uint64_t fd, uint64_t address, uint64_t length
   // An address of no family (AF_UNSPEC) takes a datagram socket's peer away again, which is how a C library uses one socket to try several hosts.
   if (length >= 2) {
     uint8_t family[2];
-    if (!p.read_user(address, ByteView(family, sizeof(family)))) return error(kEfault);
+    if (!p.read_user(address, ByteView(family, sizeof(family)))) [[unlikely]] return error(kEfault);
     if (family[0] == 0 && family[1] == 0) return s.sockets->disconnect(s.id) ? 0 : error(kEafnosupport);
   }
   if (const int64_t r = read_address(p, address, length, s.sockets->is_ipv6(s.id), &to, &port); r < 0) return error(-r);
@@ -409,7 +409,7 @@ uint64_t inet_connect(Process& p, uint64_t fd, uint64_t address, uint64_t length
     switch (s.sockets->state(s.id)) {
       case SocketManager::State::Listening: return error(kEisconn);
       case SocketManager::State::Connected: return error(kEisconn);
-      case SocketManager::State::Connecting: if (s.sockets->is_non_blocking(s.id)) return error(kEalready); break;
+      case SocketManager::State::Connecting: if (s.sockets->is_non_blocking(s.id)) [[unlikely]] return error(kEalready); break;
       case SocketManager::State::Failed: return error(kEconnrefused);
       default: break;
     }
@@ -419,16 +419,16 @@ uint64_t inet_connect(Process& p, uint64_t fd, uint64_t address, uint64_t length
   const int64_t r = wait_for(p, s, false, options->send_timeout_ns, &status, [&](bool* would_block) { return s.sockets->connect(s.id, to, port, would_block); });
   if (r == -kEagain) return error(s.sockets->is_non_blocking(s.id) ? kEinprogress : kEtimedout);
   if (r < 0) return error(-r);
-  if (status != 0) return error(errno_of(status));
+  if (status != 0) [[unlikely]] return error(errno_of(status));
   return 0;
 }
 
 uint64_t inet_listen(Process& p, uint64_t fd, uint64_t backlog) {
   Inet s;
-  if (const int64_t r = inet_of(p, fd, &s); r < 0) return error(-r);
-  if (!s.sockets->is_tcp(s.id)) return error(kEopnotsupp);
+  if (const int64_t r = inet_of(p, fd, &s); r < 0) [[unlikely]] return error(-r);
+  if (!s.sockets->is_tcp(s.id)) [[unlikely]] return error(kEopnotsupp);
   if (s.sockets->state(s.id) == SocketManager::State::Listening) return 0;
-  if (s.sockets->state(s.id) != SocketManager::State::Unconnected) return error(kEinval);
+  if (s.sockets->state(s.id) != SocketManager::State::Unconnected) [[unlikely]] return error(kEinval);
   const uint32_t status = s.sockets->listen(s.id, uint32_t(backlog));
   return status == 0 ? 0 : error(errno_of(status));
 }
@@ -436,13 +436,13 @@ uint64_t inet_listen(Process& p, uint64_t fd, uint64_t backlog) {
 uint64_t inet_accept4(Process& p, uint64_t fd, uint64_t address, uint64_t length_at, uint64_t flags) {
   Inet s;
   if (const int64_t r = inet_of(p, fd, &s); r < 0) return error(-r);
-  if (flags & ~(kSockNonBlock | kSockCloexec)) return error(kEinval);
-  if (!s.sockets->is_tcp(s.id)) return error(kEopnotsupp);
-  if (s.sockets->state(s.id) != SocketManager::State::Listening) return error(kEinval);
+  if (flags & ~(kSockNonBlock | kSockCloexec)) [[unlikely]] return error(kEinval);
+  if (!s.sockets->is_tcp(s.id)) [[unlikely]] return error(kEopnotsupp);
+  if (s.sockets->state(s.id) != SocketManager::State::Listening) [[unlikely]] return error(kEinval);
   if (address != 0 && length_at != 0) {      // (looked at before a connection is taken, so that a bad one loses none)
     uint32_t capacity = 0;
-    if (!get_u32(p, length_at, &capacity)) return error(kEfault);
-    if (int32_t(capacity) < 0) return error(kEinval);
+    if (!get_u32(p, length_at, &capacity)) [[unlikely]] return error(kEfault);
+    if (int32_t(capacity) < 0) [[unlikely]] return error(kEinval);
   }
   uint32_t status = 0, accepted = 0;
   network::IpAddress peer;
@@ -450,7 +450,7 @@ uint64_t inet_accept4(Process& p, uint64_t fd, uint64_t address, uint64_t length
   const int64_t r = wait_for(p, s, false, s.sockets->options(s.id)->receive_timeout_ns, &status,
                              [&](bool* would_block) { return s.sockets->accept(s.id, &accepted, &peer, &peer_port, would_block); });
   if (r < 0) return error(-r);
-  if (status != 0) return error(errno_of(status));
+  if (status != 0) [[unlikely]] return error(errno_of(status));
   if (flags & kSockNonBlock) s.sockets->set_non_blocking(accepted, true);
   const uint64_t new_fd = give_descriptor(p, *s.sockets, accepted, (flags & kSockCloexec) != 0);
   if (int64_t(new_fd) < 0) return new_fd;
@@ -469,11 +469,11 @@ uint64_t inet_sendto(Process& p, uint64_t fd, uint64_t buffer, uint64_t length, 
   bool has = false;
   if (const int64_t r = destination_of(p, s, address, address_length, &to, &port, &has); r < 0) return error(-r);
   const bool tcp = s.sockets->is_tcp(s.id);
-  if (!tcp && length > kLargestDatagram) return error(kEmsgsize);
+  if (!tcp && length > kLargestDatagram) [[unlikely]] return error(kEmsgsize);
   if (length > 0x7FFFF000u) length = 0x7FFFF000u;
   // The program's bytes are moved in pieces, so that a large send of a stream needs no buffer of its size.
   allocators::IAllocator* allocator = call_memory(p);
-  if (!allocator) return error(kEnomem);
+  if (!allocator) [[unlikely]] return error(kEnomem);
   ByteBuffer piece(*allocator);
   uint64_t done = 0;
   do {
@@ -494,7 +494,7 @@ uint64_t inet_recvfrom(Process& p, uint64_t fd, uint64_t buffer, uint64_t length
   if (const int64_t r = inet_of(p, fd, &s); r < 0) return error(-r);
   if (length > 0x7FFFF000u) length = 0x7FFFF000u;
   allocators::IAllocator* allocator = call_memory(p);
-  if (!allocator) return error(kEnomem);
+  if (!allocator) [[unlikely]] return error(kEnomem);
   ByteBuffer data(*allocator);
   network::IpAddress from;
   uint16_t from_port = 0;
@@ -504,7 +504,7 @@ uint64_t inet_recvfrom(Process& p, uint64_t fd, uint64_t buffer, uint64_t length
   if (got < 0) return error(-got);
   const bool tcp = s.sockets->is_tcp(s.id);
   // (MSG_TRUNC on a stream: the bytes are taken off it and not handed over)
-  if (got != 0 && !(tcp && (flags & kMsgTrunc)) && !p.write_user(buffer, data.view())) return error(kEfault);
+  if (got != 0 && !(tcp && (flags & kMsgTrunc)) && !p.write_user(buffer, data.view())) [[unlikely]] return error(kEfault);
   if (!tcp) {
     if (const int64_t w = write_address(p, address, length_at, from, from_port); w < 0) return error(-w);
     if (flags & kMsgTrunc) return whole;      // (MSG_TRUNC asks for the datagram's real size, also when the buffer was too small for it)
@@ -624,8 +624,8 @@ int64_t check_control(Process& p, const Inet& s, uint64_t control, uint64_t leng
   if (control == 0 || length == 0) return 0;
   if (length > 20480) return -kEnobufs;      // (more than a socket may be handed at once)
   ByteBuffer raw(allocator);
-  if (!raw.put_zeros(length)) return -kEnomem;
-  if (!p.read_user(control, raw.writable_view())) return -kEfault;
+  if (!raw.put_zeros(length)) [[unlikely]] return -kEnomem;
+  if (!p.read_user(control, raw.writable_view())) [[unlikely]] return -kEfault;
   const ConstByteView all = raw.view();
   const bool ipv6 = s.sockets->is_ipv6(s.id);
   // a 32-bit number in the data, when the data is exactly that
@@ -639,29 +639,29 @@ int64_t check_control(Process& p, const Inet& s, uint64_t control, uint64_t leng
     ByteReader in{all.subview(at, kControlHead)};
     const uint64_t size = in.le64();
     const uint32_t level = in.le32(), type = in.le32();
-    if (size < kControlHead || size > all.size() - at) return -kEinval;
+    if (size < kControlHead || size > all.size() - at) [[unlikely]] return -kEinval;
     const ConstByteView data = all.subview(at + kControlHead, size - kControlHead);
     int64_t value = 0;
     if (level == kLevelSocket) {
       // SCM_RIGHTS and SCM_CREDENTIALS mean something over AF_UNIX only and are passed over here; SO_MARK and SO_TIMESTAMPING are a 32-bit number,
       // SCM_TXTIME a 64-bit one
       if (type == kScmRights || type == kScmCredentials) {}
-      else if (type == 36 || type == 37) { if (data.size() != 4) return -kEinval; }
-      else if (type == 61) { if (data.size() != 8) return -kEinval; }
+      else if (type == 36 || type == 37) { if (data.size() != 4) [[unlikely]] return -kEinval; }
+      else if (type == 61) { if (data.size() != 8) [[unlikely]] return -kEinval; }
       else return -kEinval;
     } else if (level == kLevelIp && !ipv6) {
-      if (type == kIpPktInfo) { if (data.size() != 12) return -kEinval; }
-      else if (type == kIpTtl) { if (!number(data, &value) || value < 1 || value > 255) return -kEinval; }
-      else if (type == kIpTos) { if (data.size() != 1 && (!number(data, &value) || value < 0 || value > 255)) return -kEinval; }
-      else if (type == 7 /* IP_RETOPTS */) { if (data.size() > 40) return -kEinval; }
+      if (type == kIpPktInfo) { if (data.size() != 12) [[unlikely]] return -kEinval; }
+      else if (type == kIpTtl) { if (!number(data, &value) || value < 1 || value > 255) [[unlikely]] return -kEinval; }
+      else if (type == kIpTos) { if (data.size() != 1 && (!number(data, &value) || value < 0 || value > 255)) [[unlikely]] return -kEinval; }
+      else if (type == 7 /* IP_RETOPTS */) { if (data.size() > 40) [[unlikely]] return -kEinval; }
       else return -kEinval;
     } else if (level == kLevelIpv6 && ipv6) {
-      if (type == kIpv6PktInfo) { if (data.size() < 20) return -kEinval; }
-      else if (type == kIpv6HopLimit || type == kIpv6Tclass) { if (!number(data, &value) || value < -1 || value > 255) return -kEinval; }
-      else if (type == 62 /* IPV6_DONTFRAG */) { if (!number(data, &value)) return -kEinval; }
+      if (type == kIpv6PktInfo) { if (data.size() < 20) [[unlikely]] return -kEinval; }
+      else if (type == kIpv6HopLimit || type == kIpv6Tclass) { if (!number(data, &value) || value < -1 || value > 255) [[unlikely]] return -kEinval; }
+      else if (type == 62 /* IPV6_DONTFRAG */) { if (!number(data, &value)) [[unlikely]] return -kEinval; }
       else return -kEinval;
     } else if (level == 17 /* SOL_UDP */ && !s.sockets->is_tcp(s.id)) {
-      if (type != 103 /* UDP_SEGMENT */ || data.size() != 2) return -kEinval;
+      if (type != 103 /* UDP_SEGMENT */ || data.size() != 2) [[unlikely]] return -kEinval;
     }
     const uint64_t step = (size + 7) & ~uint64_t{7};
     if (step >= all.size() - at) break;
@@ -678,7 +678,7 @@ uint64_t inet_sendmsg(Process& p, uint64_t fd, uint64_t message, uint64_t flags)
   Inet s;
   if (const int64_t r = inet_of(p, fd, &s); r < 0) return error(-r);
   uint8_t raw[56];
-  if (!p.read_user(message, ByteView(raw, sizeof(raw)))) return error(kEfault);
+  if (!p.read_user(message, ByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
   ByteReader in{ConstByteView(raw, sizeof(raw))};
   const uint64_t name = in.le64();
   const uint32_t name_length = in.le32();
@@ -689,7 +689,7 @@ uint64_t inet_sendmsg(Process& p, uint64_t fd, uint64_t message, uint64_t flags)
   bool has = false;
   if (const int64_t r = destination_of(p, s, name, name_length, &to, &port, &has); r < 0) return error(-r);
   allocators::IAllocator* allocator = call_memory(p);
-  if (!allocator) return error(kEnomem);
+  if (!allocator) [[unlikely]] return error(kEnomem);
   if (const int64_t r = check_control(p, s, control, control_length, *allocator); r < 0) return error(-r);
   ByteBuffer data(*allocator);
   if (const int64_t r = gather(p, vectors, count, s.sockets->is_tcp(s.id) ? uint64_t{1} << 24 : kLargestDatagram, &data); r < 0) return error(-r);
@@ -701,7 +701,7 @@ uint64_t inet_recvmsg(Process& p, uint64_t fd, uint64_t message, uint64_t flags)
   Inet s;
   if (const int64_t r = inet_of(p, fd, &s); r < 0) return error(-r);
   uint8_t raw[56];
-  if (!p.read_user(message, ByteView(raw, sizeof(raw)))) return error(kEfault);
+  if (!p.read_user(message, ByteView(raw, sizeof(raw)))) [[unlikely]] return error(kEfault);
   if (flags & kMsgErrQueue) return error(kEagain);
   ByteReader in{ConstByteView(raw, sizeof(raw))};
   const uint64_t name = in.le64();
@@ -710,7 +710,7 @@ uint64_t inet_recvmsg(Process& p, uint64_t fd, uint64_t message, uint64_t flags)
   const int64_t room = room_of(p, vectors, count, uint64_t{1} << 20);
   if (room < 0) return error(-room);
   allocators::IAllocator* allocator = call_memory(p);
-  if (!allocator) return error(kEnomem);
+  if (!allocator) [[unlikely]] return error(kEnomem);
   ByteBuffer data(*allocator);
   network::IpAddress from;
   uint16_t from_port = 0;
@@ -718,51 +718,51 @@ uint64_t inet_recvmsg(Process& p, uint64_t fd, uint64_t message, uint64_t flags)
   const int64_t got = receive_bytes(p, s, uint64_t(room), flags, &data, &from, &from_port, &whole);
   if (got < 0) return error(-got);
   const bool tcp = s.sockets->is_tcp(s.id);
-  if (!(tcp && (flags & kMsgTrunc)) && !scatter(p, vectors, count, data.view())) return error(kEfault);
+  if (!(tcp && (flags & kMsgTrunc)) && !scatter(p, vectors, count, data.view())) [[unlikely]] return error(kEfault);
   // msg_namelen (at +8) holds the name buffer's size going in and the address's size coming out; msg_controllen (+40) and msg_flags (+48) say what came
   // with the data.
   uint32_t out_flags = 0;
   ByteBuffer ancillary(*allocator);
   if (tcp) {
-    if (name != 0 && put_u32(p, message + 8, 0) != 0) return error(kEfault);
+    if (name != 0 && put_u32(p, message + 8, 0) != 0) [[unlikely]] return error(kEfault);
   } else {
     if (const int64_t w = write_address(p, name, name != 0 ? message + 8 : 0, from, from_port); w < 0) return error(-w);
     if (whole > uint64_t(got)) out_flags |= uint32_t(kMsgTrunc);
     bool cut = false;
-    if (!build_control(p, s, from, control != 0 ? control_capacity : 0, &ancillary, &cut)) return error(kEnomem);
+    if (!build_control(p, s, from, control != 0 ? control_capacity : 0, &ancillary, &cut)) [[unlikely]] return error(kEnomem);
     if (cut) out_flags |= uint32_t(kMsgCtrunc);
-    if (ancillary.size() != 0 && !p.write_user(control, ancillary.view())) return error(kEfault);
+    if (ancillary.size() != 0 && !p.write_user(control, ancillary.view())) [[unlikely]] return error(kEfault);
   }
-  if (!p.write_user_u64(message + 40, ancillary.size()) || put_u32(p, message + 48, out_flags) != 0) return error(kEfault);
+  if (!p.write_user_u64(message + 40, ancillary.size()) || put_u32(p, message + 48, out_flags) != 0) [[unlikely]] return error(kEfault);
   return !tcp && (flags & kMsgTrunc) ? whole : uint64_t(got);
 }
 
 // readv() and writev() of a socket: one receive into, one send of, all the buffers together (a datagram is not split).
 uint64_t inet_vector_io(Process& p, uint64_t fd, uint64_t vectors, uint64_t count, bool write) {
   Inet s;
-  if (const int64_t r = inet_of(p, fd, &s); r < 0) return error(-r);
+  if (const int64_t r = inet_of(p, fd, &s); r < 0) [[unlikely]] return error(-r);
   allocators::IAllocator* allocator = call_memory(p);
-  if (!allocator) return error(kEnomem);
+  if (!allocator) [[unlikely]] return error(kEnomem);
   ByteBuffer data(*allocator);
   if (write) {
-    if (const int64_t r = gather(p, vectors, count, s.sockets->is_tcp(s.id) ? uint64_t{1} << 24 : kLargestDatagram, &data); r < 0) return error(-r);
+    if (const int64_t r = gather(p, vectors, count, s.sockets->is_tcp(s.id) ? uint64_t{1} << 24 : kLargestDatagram, &data); r < 0) [[unlikely]] return error(-r);
     const int64_t sent = send_bytes(p, s, data.view(), 0, nullptr, nullptr);
     return sent < 0 ? error(-sent) : uint64_t(sent);
   }
   const int64_t room = room_of(p, vectors, count, uint64_t{1} << 20);
-  if (room < 0) return error(-room);
+  if (room < 0) [[unlikely]] return error(-room);
   const int64_t got = receive_bytes(p, s, uint64_t(room), 0, &data, nullptr, nullptr);
-  if (got < 0) return error(-got);
+  if (got < 0) [[unlikely]] return error(-got);
   return scatter(p, vectors, count, data.view()) ? uint64_t(got) : error(kEfault);
 }
 
 uint64_t inet_shutdown(Process& p, uint64_t fd, uint64_t how) {
   Inet s;
-  if (const int64_t r = inet_of(p, fd, &s); r < 0) return error(-r);
-  if (how > 2) return error(kEinval);
+  if (const int64_t r = inet_of(p, fd, &s); r < 0) [[unlikely]] return error(-r);
+  if (how > 2) [[unlikely]] return error(kEinval);
   SocketManager::Options* options = s.sockets->options(s.id);
   const SocketManager::State state = s.sockets->state(s.id);
-  if (state != SocketManager::State::Connected && state != SocketManager::State::Failed) return error(kEnotconn);
+  if (state != SocketManager::State::Connected && state != SocketManager::State::Failed) [[unlikely]] return error(kEnotconn);
   if (how != 1) options->shut_read = true;
   if (how != 0) {
     options->shut_write = true;
@@ -773,27 +773,27 @@ uint64_t inet_shutdown(Process& p, uint64_t fd, uint64_t how) {
 
 uint64_t inet_getsockname(Process& p, uint64_t fd, uint64_t address, uint64_t length_at) {
   Inet s;
-  if (const int64_t r = inet_of(p, fd, &s); r < 0) return error(-r);
+  if (const int64_t r = inet_of(p, fd, &s); r < 0) [[unlikely]] return error(-r);
   network::IpAddress local;
   uint16_t port = 0;
-  if (!s.sockets->local_name(s.id, &local, &port)) return error(kEbadf);
+  if (!s.sockets->local_name(s.id, &local, &port)) [[unlikely]] return error(kEbadf);
   // (an address of the socket's own family, also before anything fixed one)
   if (s.sockets->is_ipv6(s.id) && !local.v6) local = network::IpAddress(network::kIpv6Any);
   // (until it is connected, a socket that was bound to an address shows that address)
   if (const SocketManager::Options* options = s.sockets->options(s.id); options->has_bound_address && s.sockets->state(s.id) != SocketManager::State::Connected)
     local = options->bound_address;
-  if (address == 0 || length_at == 0) return error(kEfault);
+  if (address == 0 || length_at == 0) [[unlikely]] return error(kEfault);
   const int64_t w = write_address(p, address, length_at, local, port);
   return w < 0 ? error(-w) : 0;
 }
 
 uint64_t inet_getpeername(Process& p, uint64_t fd, uint64_t address, uint64_t length_at) {
   Inet s;
-  if (const int64_t r = inet_of(p, fd, &s); r < 0) return error(-r);
+  if (const int64_t r = inet_of(p, fd, &s); r < 0) [[unlikely]] return error(-r);
   network::IpAddress peer;
   uint16_t port = 0;
-  if (s.sockets->state(s.id) != SocketManager::State::Connected || !s.sockets->peer_name(s.id, &peer, &port)) return error(kEnotconn);
-  if (address == 0 || length_at == 0) return error(kEfault);
+  if (s.sockets->state(s.id) != SocketManager::State::Connected || !s.sockets->peer_name(s.id, &peer, &port)) [[unlikely]] return error(kEnotconn);
+  if (address == 0 || length_at == 0) [[unlikely]] return error(kEfault);
   const int64_t w = write_address(p, address, length_at, peer, port);
   return w < 0 ? error(-w) : 0;
 }
@@ -817,7 +817,7 @@ uint32_t pending_error(const Inet& s) {
 bool timeout_from(Process& p, uint64_t at, uint64_t length, uint64_t* ns) {
   if (length < 16) return false;
   uint64_t seconds = 0, micro = 0;
-  if (!p.read_user_u64(at, &seconds) || !p.read_user_u64(at + 8, &micro)) return false;
+  if (!p.read_user_u64(at, &seconds) || !p.read_user_u64(at + 8, &micro)) [[unlikely]] return false;
   if (int64_t(seconds) < 0 || micro >= 1000000u) return false;
   *ns = seconds > (~uint64_t{0} >> 1) / 1000000000u ? ~uint64_t{0} >> 1 : seconds * 1000000000u + micro * 1000u;
   return true;
@@ -827,26 +827,26 @@ bool timeout_from(Process& p, uint64_t at, uint64_t length, uint64_t* ns) {
 
 uint64_t inet_setsockopt(Process& p, uint64_t fd, uint64_t level, uint64_t name, uint64_t value, uint64_t length) {
   Inet s;
-  if (const int64_t r = inet_of(p, fd, &s); r < 0) return error(-r);
+  if (const int64_t r = inet_of(p, fd, &s); r < 0) [[unlikely]] return error(-r);
   SocketManager::Options* options = s.sockets->options(s.id);
-  if (int32_t(length) < 0) return error(kEinval);
+  if (int32_t(length) < 0) [[unlikely]] return error(kEinval);
   uint32_t number = 0;
   const bool has_number = length >= 4 && get_u32(p, value, &number);
   if (level == kSolSocket) {
     switch (name) {
       case kSoRcvTimeo: case kSoSndTimeo: {
         uint64_t ns = 0;
-        if (length < 16) return error(kEinval);
+        if (length < 16) [[unlikely]] return error(kEinval);
         uint64_t probe = 0;
-        if (!p.read_user_u64(value, &probe)) return error(kEfault);
-        if (!timeout_from(p, value, length, &ns)) return error(kEinval);      // (EDOM on Linux for microseconds out of range)
+        if (!p.read_user_u64(value, &probe)) [[unlikely]] return error(kEfault);
+        if (!timeout_from(p, value, length, &ns)) [[unlikely]] return error(kEinval);      // (EDOM on Linux for microseconds out of range)
         (name == kSoRcvTimeo ? options->receive_timeout_ns : options->send_timeout_ns) = ns;
         return 0;
       }
       case kSoLinger: {
         uint32_t on = 0, seconds = 0;
-        if (length < 8) return error(kEinval);
-        if (!get_u32(p, value, &on) || !get_u32(p, value + 4, &seconds)) return error(kEfault);
+        if (length < 8) [[unlikely]] return error(kEinval);
+        if (!get_u32(p, value, &on) || !get_u32(p, value + 4, &seconds)) [[unlikely]] return error(kEfault);
         options->linger_on = on != 0;
         options->linger_seconds = seconds;
         return 0;
@@ -854,8 +854,8 @@ uint64_t inet_setsockopt(Process& p, uint64_t fd, uint64_t level, uint64_t name,
       case kSoBindToDevice: return 0;      // (a name: every interface is tried anyway)
       default: break;
     }
-    if (length < 4) return error(kEinval);
-    if (!has_number) return error(kEfault);
+    if (length < 4) [[unlikely]] return error(kEinval);
+    if (!has_number) [[unlikely]] return error(kEfault);
     switch (name) {
       case kSoReuseAddr: options->reuse_address = number != 0; return 0;
       case kSoReusePort: options->reuse_port = number != 0; return 0;
@@ -869,10 +869,10 @@ uint64_t inet_setsockopt(Process& p, uint64_t fd, uint64_t level, uint64_t name,
       default: return error(kEnoprotoopt);
     }
   }
-  if (length < 4) return error(kEinval);
-  if (!has_number) return error(kEfault);
+  if (length < 4) [[unlikely]] return error(kEinval);
+  if (!has_number) [[unlikely]] return error(kEfault);
   if (level == kIpprotoTcp) {
-    if (!s.sockets->is_tcp(s.id)) return error(kEnoprotoopt);
+    if (!s.sockets->is_tcp(s.id)) [[unlikely]] return error(kEnoprotoopt);
     switch (name) {
       case 1: options->no_delay = number != 0; return 0;      // TCP_NODELAY (the stack sends what it is given at once either way)
       // TCP_MAXSEG, TCP_CORK, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT, TCP_SYNCNT, TCP_DEFER_ACCEPT, TCP_QUICKACK, TCP_USER_TIMEOUT, TCP_FASTOPEN,
@@ -885,13 +885,13 @@ uint64_t inet_setsockopt(Process& p, uint64_t fd, uint64_t level, uint64_t name,
   if (raw && ((level == kIpprotoIp && name == 2 && !s.sockets->is_ipv6(s.id)) || (level == kIpprotoIpv6 && name == 16 && s.sockets->is_ipv6(s.id)))) {
     // IP_TTL, IPV6_UNICAST_HOPS: how far a raw socket's packets may go (what traceroute turns up one by one); -1 is the usual again
     if (int32_t(number) == -1) number = 0;
-    else if (number < 1 || number > 255) return error(kEinval);
+    else if (number < 1 || number > 255) [[unlikely]] return error(kEinval);
     options->hop_limit = uint8_t(number);
     s.sockets->apply_raw_options(s.id);
     return 0;
   }
   if (raw && level == kIpprotoIp && name == 3 && !s.sockets->is_ipv6(s.id)) {      // IP_HDRINCL: what is sent is a whole packet
-    if (s.sockets->is_echo(s.id)) return error(kEnoprotoopt);
+    if (s.sockets->is_echo(s.id)) [[unlikely]] return error(kEnoprotoopt);
     options->header_included = number != 0;
     s.sockets->apply_raw_options(s.id);
     return 0;
@@ -901,8 +901,8 @@ uint64_t inet_setsockopt(Process& p, uint64_t fd, uint64_t level, uint64_t name,
     // ICMP_FILTER (SOL_RAW: one word, the types 0..31) and ICMP6_FILTER (eight words, every type): a set bit keeps that type of message away
     uint8_t bytes[32] = {};
     const uint64_t size = level == 255 ? 4 : 32;
-    if (length < size) return error(kEinval);
-    if (!p.read_user(value, ByteView(bytes).first(size))) return error(kEfault);
+    if (length < size) [[unlikely]] return error(kEinval);
+    if (!p.read_user(value, ByteView(bytes).first(size))) [[unlikely]] return error(kEfault);
     ByteReader in{ConstByteView(bytes)};
     for (uint32_t& word : options->blocked_types) word = in.le32();
     s.sockets->apply_raw_options(s.id);
@@ -910,7 +910,7 @@ uint64_t inet_setsockopt(Process& p, uint64_t fd, uint64_t level, uint64_t name,
   }
   if (raw && level == kIpprotoIpv6 && name == 7 && s.sockets->is_ipv6(s.id)) return 0;      // IPV6_CHECKSUM (only ICMPv6 gets one, always)
   if (level == kIpprotoIp) {
-    if (s.sockets->is_ipv6(s.id) && s.sockets->v6_only(s.id)) return error(kEnoprotoopt);
+    if (s.sockets->is_ipv6(s.id) && s.sockets->v6_only(s.id)) [[unlikely]] return error(kEnoprotoopt);
     switch (name) {
       // what recvmsg() says about each datagram (see build_control)
       case kIpPktInfo: options->packet_info = number != 0; return 0;
@@ -923,7 +923,7 @@ uint64_t inet_setsockopt(Process& p, uint64_t fd, uint64_t level, uint64_t name,
     }
   }
   if (level == kIpprotoIpv6) {
-    if (!s.sockets->is_ipv6(s.id)) return error(kEnoprotoopt);
+    if (!s.sockets->is_ipv6(s.id)) [[unlikely]] return error(kEnoprotoopt);
     switch (name) {
       case 26: {      // IPV6_V6ONLY: only before the socket is bound or used
         if (s.sockets->v6_only(s.id) == (number != 0)) return 0;
@@ -938,21 +938,21 @@ uint64_t inet_setsockopt(Process& p, uint64_t fd, uint64_t level, uint64_t name,
       default: return error(kEnoprotoopt);
     }
   }
-  if (level == kIpprotoUdp) return error(kEnoprotoopt);
+  if (level == kIpprotoUdp) [[unlikely]] return error(kEnoprotoopt);
   return error(kEnoprotoopt);
 }
 
 uint64_t inet_getsockopt(Process& p, uint64_t fd, uint64_t level, uint64_t name, uint64_t value, uint64_t length_at) {
   Inet s;
-  if (const int64_t r = inet_of(p, fd, &s); r < 0) return error(-r);
+  if (const int64_t r = inet_of(p, fd, &s); r < 0) [[unlikely]] return error(-r);
   SocketManager::Options* options = s.sockets->options(s.id);
   uint32_t capacity = 0;
-  if (!get_u32(p, length_at, &capacity)) return error(kEfault);
-  if (int32_t(capacity) < 0) return error(kEinval);
+  if (!get_u32(p, length_at, &capacity)) [[unlikely]] return error(kEfault);
+  if (int32_t(capacity) < 0) [[unlikely]] return error(kEinval);
   // Most options are an int; the answer is cut to the buffer's size as Linux cuts it.
   auto answer = [&](ConstByteView bytes) -> uint64_t {
     const uint32_t n = uint32_t(bytes.size()) < capacity ? uint32_t(bytes.size()) : capacity;
-    if (n != 0 && !p.write_user(value, bytes.first(n))) return error(kEfault);
+    if (n != 0 && !p.write_user(value, bytes.first(n))) [[unlikely]] return error(kEfault);
     return put_u32(p, length_at, n);
   };
   auto number = [&](uint32_t v) -> uint64_t {
@@ -1026,7 +1026,7 @@ uint64_t inet_getsockopt(Process& p, uint64_t fd, uint64_t level, uint64_t name,
 
 uint64_t inet_ioctl(Process& p, uint64_t fd, uint64_t request, uint64_t argument) {
   Inet s;
-  if (const int64_t r = inet_of(p, fd, &s); r < 0) return error(-r);
+  if (const int64_t r = inet_of(p, fd, &s); r < 0) [[unlikely]] return error(-r);
   switch (request) {
     case 0x541B:      // FIONREAD: the bytes of the stream that wait; for datagrams the size of the next one, which the stack does not say before it is taken:
                       // the most one can be (they are never put together from fragments), so that a buffer of that size loses nothing
@@ -1035,7 +1035,7 @@ uint64_t inet_ioctl(Process& p, uint64_t fd, uint64_t request, uint64_t argument
       return put_u32(p, argument, 0);
     case 0x5421: {    // FIONBIO
       uint32_t on = 0;
-      if (!get_u32(p, argument, &on)) return error(kEfault);
+      if (!get_u32(p, argument, &on)) [[unlikely]] return error(kEfault);
       s.sockets->set_non_blocking(s.id, on != 0);
       return 0;
     }

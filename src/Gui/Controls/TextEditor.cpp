@@ -171,7 +171,7 @@ void TextEditor::expand_line(uint32_t line, String* out) const {
 bool TextEditor::set_text(StringView text) {
   UiGuard lock(this);
   if (text.size() > max_length_) return false;
-  if (!text_.assign(text)) return false;
+  if (!text_.assign(text)) [[unlikely]] return false;
   caret_ = anchor_ = 0;
   wanted_column_ = -1;
   top_line_ = left_column_ = 0;
@@ -192,7 +192,7 @@ bool TextEditor::replace(uint32_t from, uint32_t to, StringView with) {
   if (text_.size() - (to - from) + with.size() > max_length_) return false;
   String next(allocator());
   if (!next.reserve(text_.size() - (to - from) + with.size()) || !next.append(text_.view().first(from)) || !next.append(with) ||
-      !next.append(text_.view().without_prefix(to)))
+      !next.append(text_.view().without_prefix(to))) [[unlikely]]
     return false;
   // What Undo goes back to: the text before this change, unless the change carries on a run of typing (or of erasing) where the last one stopped.
   const Edit kind = with.size() == 1 && from == to && with[0] != '\n' ? Edit::Typing : with.empty() && to - from == 1 ? Edit::Erasing : Edit::Other;
@@ -215,11 +215,11 @@ bool TextEditor::replace(uint32_t from, uint32_t to, StringView with) {
 
 bool TextEditor::remember(List<Snapshot>* history) {
   Snapshot now(allocator());
-  if (!now.text.assign(text_.view())) return false;
+  if (!now.text.assign(text_.view())) [[unlikely]] return false;
   now.caret = caret_;
   now.anchor = anchor_;
   now.modified = modified_;
-  if (!history->push_back(util::move(now))) return false;
+  if (!history->push_back(util::move(now))) [[unlikely]] return false;
   trim(history);
   return true;
 }

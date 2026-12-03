@@ -133,22 +133,22 @@ RecvBuffer::Result RecvBuffer::add(uint64_t offset, ConstByteView data, bool fin
   const uint64_t have = contiguous_end();
   if (end <= have) return Result::Ok;   // all of it was had
   if (offset <= have) {                 // it joins the in-order data
-    if (!ready_.append(data.subview(have - offset))) return Result::OutOfMemory;
+    if (!ready_.append(data.subview(have - offset))) [[unlikely]] return Result::OutOfMemory;
   } else {                              // out of order: kept apart
     auto seg = UniquePointer<Segment>::make(allocator_, allocator_);
-    if (!seg) return Result::OutOfMemory;
+    if (!seg) [[unlikely]] return Result::OutOfMemory;
     seg->offset = offset;
-    if (!seg->bytes.append(data)) return Result::OutOfMemory;
+    if (!seg->bytes.append(data)) [[unlikely]] return Result::OutOfMemory;
     uint64_t i = 0;
     while (i < pending_.count() && pending_[i]->offset < offset) ++i;
-    if (!pending_.insert(i, util::move(seg))) return Result::OutOfMemory;
+    if (!pending_.insert(i, util::move(seg))) [[unlikely]] return Result::OutOfMemory;
   }
   // pieces that now touch the in-order data (or overlap what is there) are taken in
   while (pending_.count() > 0 && pending_[0]->offset <= contiguous_end()) {
     const Segment& s = *pending_[0];
     const uint64_t s_end = s.offset + s.bytes.size();
     const uint64_t cur = contiguous_end();
-    if (s_end > cur && !ready_.append(s.bytes.view().subview(cur - s.offset))) return Result::OutOfMemory;
+    if (s_end > cur && !ready_.append(s.bytes.view().subview(cur - s.offset))) [[unlikely]] return Result::OutOfMemory;
     pending_.remove_at(0);
   }
   return Result::Ok;

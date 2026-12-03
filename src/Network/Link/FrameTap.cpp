@@ -100,7 +100,7 @@ void FrameTap::close() {
 SharedPointer<FrameTap> FrameTapManager::open() {
   kernel::ScopedMutex guard(mutex_);
   SharedPointer<FrameTap> tap = SharedPointer<FrameTap>::make(allocator_, link_, allocator_);
-  if (!tap || !taps_.push_back(tap)) return SharedPointer<FrameTap>();
+  if (!tap || !taps_.push_back(tap)) [[unlikely]] return SharedPointer<FrameTap>();
   __atomic_store_n(&open_, static_cast<uint32_t>(taps_.count()), __ATOMIC_RELEASE);
   return tap;
 }

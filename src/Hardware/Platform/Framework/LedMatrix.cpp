@@ -50,7 +50,7 @@ bool pack_black_white(ConstByteView pixels, ByteView out) {
 }
 
 bool decode_version(ConstByteView a, uint8_t* major, uint8_t* minor, uint8_t* patch) {
-  if (a.size() < 3) return false;
+  if (a.size() < 3) [[unlikely]] return false;
   *major = a[0];
   *minor = a[1];
   *patch = a[2];

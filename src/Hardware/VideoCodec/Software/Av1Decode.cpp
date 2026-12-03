@@ -1071,10 +1071,10 @@ bool Core::decode_b(TaskContext& t, BlockLevel bl, BlockSize bs, BlockPartition 
     }
 
     if (b.pal_sz[0]) {
-      if (!read_pal_indices(t, ArrayView<uint8_t>(t.scratch.pal_idx_y), b.pal_sz[0], 0, w4, h4, bw4, bh4)) return false;
+      if (!read_pal_indices(t, ArrayView<uint8_t>(t.scratch.pal_idx_y), b.pal_sz[0], 0, w4, h4, bw4, bh4)) [[unlikely]] return false;
     }
     if (has_chroma && b.pal_sz[1]) {
-      if (!read_pal_indices(t, ArrayView<uint8_t>(t.scratch.pal_idx_uv), b.pal_sz[1], 1, cw4, ch4, cbw4, cbh4)) return false;
+      if (!read_pal_indices(t, ArrayView<uint8_t>(t.scratch.pal_idx_uv), b.pal_sz[1], 1, cw4, ch4, cbw4, cbh4)) [[unlikely]] return false;
     }
 
     const TxfmInfo* t_dim;
@@ -1608,104 +1608,104 @@ bool Core::decode_sb(TaskContext& t, BlockLevel bl, const EdgeNode& node) {
 
     switch (bp) {
       case PARTITION_NONE:
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_NONE, node.o)) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_NONE, node.o)) [[unlikely]] return false;
         break;
       case PARTITION_H:
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_H, node.h[0])) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_H, node.h[0])) [[unlikely]] return false;
         t.by += hsz;
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_H, node.h[1])) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_H, node.h[1])) [[unlikely]] return false;
         t.by -= hsz;
         break;
       case PARTITION_V:
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_V, node.v[0])) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_V, node.v[0])) [[unlikely]] return false;
         t.bx += hsz;
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_V, node.v[1])) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_V, node.v[1])) [[unlikely]] return false;
         t.bx -= hsz;
         break;
       case PARTITION_SPLIT:
         if (bl == BL_8X8) {
-          if (!decode_b(t, bl, BS_4x4, PARTITION_SPLIT, EDGE_ALL_TR_AND_BL)) return false;
+          if (!decode_b(t, bl, BS_4x4, PARTITION_SPLIT, EDGE_ALL_TR_AND_BL)) [[unlikely]] return false;
           const int tl_filter = t.tl_4x4_filter;
           t.bx++;
-          if (!decode_b(t, bl, BS_4x4, PARTITION_SPLIT, node.split[0])) return false;
+          if (!decode_b(t, bl, BS_4x4, PARTITION_SPLIT, node.split[0])) [[unlikely]] return false;
           t.bx--;
           t.by++;
-          if (!decode_b(t, bl, BS_4x4, PARTITION_SPLIT, node.split[1])) return false;
+          if (!decode_b(t, bl, BS_4x4, PARTITION_SPLIT, node.split[1])) [[unlikely]] return false;
           t.bx++;
           t.tl_4x4_filter = tl_filter;
-          if (!decode_b(t, bl, BS_4x4, PARTITION_SPLIT, node.split[2])) return false;
+          if (!decode_b(t, bl, BS_4x4, PARTITION_SPLIT, node.split[2])) [[unlikely]] return false;
           t.bx--;
           t.by--;
         } else {
           const BlockLevel next = static_cast<BlockLevel>(bl + 1);
-          if (!decode_sb(t, next, k_intra_edge_tree.split(node, 0))) return false;
+          if (!decode_sb(t, next, k_intra_edge_tree.split(node, 0))) [[unlikely]] return false;
           t.bx += hsz;
-          if (!decode_sb(t, next, k_intra_edge_tree.split(node, 1))) return false;
+          if (!decode_sb(t, next, k_intra_edge_tree.split(node, 1))) [[unlikely]] return false;
           t.bx -= hsz;
           t.by += hsz;
-          if (!decode_sb(t, next, k_intra_edge_tree.split(node, 2))) return false;
+          if (!decode_sb(t, next, k_intra_edge_tree.split(node, 2))) [[unlikely]] return false;
           t.bx += hsz;
-          if (!decode_sb(t, next, k_intra_edge_tree.split(node, 3))) return false;
+          if (!decode_sb(t, next, k_intra_edge_tree.split(node, 3))) [[unlikely]] return false;
           t.bx -= hsz;
           t.by -= hsz;
         }
         break;
       case PARTITION_T_TOP_SPLIT:
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_T_TOP_SPLIT, EDGE_ALL_TR_AND_BL)) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_T_TOP_SPLIT, EDGE_ALL_TR_AND_BL)) [[unlikely]] return false;
         t.bx += hsz;
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_T_TOP_SPLIT, node.v[1])) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_T_TOP_SPLIT, node.v[1])) [[unlikely]] return false;
         t.bx -= hsz;
         t.by += hsz;
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[1]), PARTITION_T_TOP_SPLIT, node.h[1])) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[1]), PARTITION_T_TOP_SPLIT, node.h[1])) [[unlikely]] return false;
         t.by -= hsz;
         break;
       case PARTITION_T_BOTTOM_SPLIT:
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_T_BOTTOM_SPLIT, node.h[0])) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_T_BOTTOM_SPLIT, node.h[0])) [[unlikely]] return false;
         t.by += hsz;
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[1]), PARTITION_T_BOTTOM_SPLIT, node.v[0])) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[1]), PARTITION_T_BOTTOM_SPLIT, node.v[0])) [[unlikely]] return false;
         t.bx += hsz;
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[1]), PARTITION_T_BOTTOM_SPLIT, 0)) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[1]), PARTITION_T_BOTTOM_SPLIT, 0)) [[unlikely]] return false;
         t.bx -= hsz;
         t.by -= hsz;
         break;
       case PARTITION_T_LEFT_SPLIT:
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_T_LEFT_SPLIT, EDGE_ALL_TR_AND_BL)) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_T_LEFT_SPLIT, EDGE_ALL_TR_AND_BL)) [[unlikely]] return false;
         t.by += hsz;
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_T_LEFT_SPLIT, node.h[1])) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_T_LEFT_SPLIT, node.h[1])) [[unlikely]] return false;
         t.by -= hsz;
         t.bx += hsz;
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[1]), PARTITION_T_LEFT_SPLIT, node.v[1])) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[1]), PARTITION_T_LEFT_SPLIT, node.v[1])) [[unlikely]] return false;
         t.bx -= hsz;
         break;
       case PARTITION_T_RIGHT_SPLIT:
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_T_RIGHT_SPLIT, node.v[0])) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_T_RIGHT_SPLIT, node.v[0])) [[unlikely]] return false;
         t.bx += hsz;
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[1]), PARTITION_T_RIGHT_SPLIT, node.h[0])) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[1]), PARTITION_T_RIGHT_SPLIT, node.h[0])) [[unlikely]] return false;
         t.by += hsz;
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[1]), PARTITION_T_RIGHT_SPLIT, 0)) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[1]), PARTITION_T_RIGHT_SPLIT, 0)) [[unlikely]] return false;
         t.by -= hsz;
         t.bx -= hsz;
         break;
       case PARTITION_H4:
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_H4, node.h[0])) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_H4, node.h[0])) [[unlikely]] return false;
         t.by += hsz >> 1;
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_H4, node.h4)) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_H4, node.h4)) [[unlikely]] return false;
         t.by += hsz >> 1;
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_H4, EDGE_ALL_LEFT_HAS_BOTTOM)) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_H4, EDGE_ALL_LEFT_HAS_BOTTOM)) [[unlikely]] return false;
         t.by += hsz >> 1;
         if (t.by < f.bh)
-          if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_H4, node.h[1])) return false;
+          if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_H4, node.h[1])) [[unlikely]] return false;
         t.by -= hsz * 3 >> 1;
         break;
       case PARTITION_V4:
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_V4, node.v[0])) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_V4, node.v[0])) [[unlikely]] return false;
         t.bx += hsz >> 1;
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_V4, node.v4)) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_V4, node.v4)) [[unlikely]] return false;
         t.bx += hsz >> 1;
-        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_V4, EDGE_ALL_TOP_HAS_RIGHT)) return false;
+        if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_V4, EDGE_ALL_TOP_HAS_RIGHT)) [[unlikely]] return false;
         t.bx += hsz >> 1;
         if (t.bx < f.bw)
-          if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_V4, node.v[1])) return false;
+          if (!decode_b(t, bl, static_cast<BlockSize>(b[0]), PARTITION_V4, node.v[1])) [[unlikely]] return false;
         t.bx -= hsz * 3 >> 1;
         break;
       default:
@@ -1717,28 +1717,28 @@ bool Core::decode_sb(TaskContext& t, BlockLevel bl, const EdgeNode& node) {
     if (is_split) {
       bp = PARTITION_SPLIT;
       const BlockLevel next = static_cast<BlockLevel>(bl + 1);
-      if (!decode_sb(t, next, k_intra_edge_tree.split(node, 0))) return false;
+      if (!decode_sb(t, next, k_intra_edge_tree.split(node, 0))) [[unlikely]] return false;
       t.bx += hsz;
-      if (!decode_sb(t, next, k_intra_edge_tree.split(node, 1))) return false;
+      if (!decode_sb(t, next, k_intra_edge_tree.split(node, 1))) [[unlikely]] return false;
       t.bx -= hsz;
     } else {
       bp = PARTITION_H;
-      if (!decode_b(t, bl, static_cast<BlockSize>(k_block_sizes[bl][PARTITION_H][0]), PARTITION_H, node.h[0])) return false;
+      if (!decode_b(t, bl, static_cast<BlockSize>(k_block_sizes[bl][PARTITION_H][0]), PARTITION_H, node.h[0])) [[unlikely]] return false;
     }
   } else {
     const unsigned is_split = ts.msac.decode_bool(gather_left_partition_prob(pc, bl));
-    if (f.layout == PIXEL_LAYOUT_I422 && !is_split) return false;
+    if (f.layout == PIXEL_LAYOUT_I422 && !is_split) [[unlikely]] return false;
     if (bl >= BL_8X8) return false;
     if (is_split) {
       bp = PARTITION_SPLIT;
       const BlockLevel next = static_cast<BlockLevel>(bl + 1);
-      if (!decode_sb(t, next, k_intra_edge_tree.split(node, 0))) return false;
+      if (!decode_sb(t, next, k_intra_edge_tree.split(node, 0))) [[unlikely]] return false;
       t.by += hsz;
-      if (!decode_sb(t, next, k_intra_edge_tree.split(node, 2))) return false;
+      if (!decode_sb(t, next, k_intra_edge_tree.split(node, 2))) [[unlikely]] return false;
       t.by -= hsz;
     } else {
       bp = PARTITION_V;
-      if (!decode_b(t, bl, static_cast<BlockSize>(k_block_sizes[bl][PARTITION_V][0]), PARTITION_V, node.v[0])) return false;
+      if (!decode_b(t, bl, static_cast<BlockSize>(k_block_sizes[bl][PARTITION_V][0]), PARTITION_V, node.v[0])) [[unlikely]] return false;
     }
   }
 
@@ -1844,7 +1844,7 @@ bool Core::decode_tile_sbrow(TaskContext& t) {
           read_restoration_info(t, f.lr_units[p][static_cast<uint64_t>(ur) * static_cast<uint64_t>(f.lr_cols[p]) + static_cast<uint64_t>(uc)], p,
                                 hdr.restoration.type[p]);
     }
-    if (!decode_sb(t, root_bl, root)) return false;
+    if (!decode_sb(t, root_bl, root)) [[unlikely]] return false;
     if ((t.bx & 16) || seq.sb128) t.a++;
   }
 
@@ -1865,7 +1865,7 @@ bool Core::decode_tile(TaskContext& t, int tile_row, int tile_col) {
     t.by = sby << (4 + f.seq_hdr->sb128);
     const int by_end = (t.by + f.sb_step) >> 1;
     if (hdr.use_ref_frame_mvs) f.rf.load_tmvs(ts.tiling.col_start >> 1, ts.tiling.col_end >> 1, t.by >> 1, by_end);
-    if (!decode_tile_sbrow(t)) return false;
+    if (!decode_tile_sbrow(t)) [[unlikely]] return false;
     if (is_inter_or_switch(hdr)) f.rf.save_tmvs(t.rt, ts.tiling.col_start >> 1, ts.tiling.col_end >> 1, t.by >> 1, by_end);
   }
   return true;

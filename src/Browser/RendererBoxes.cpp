@@ -202,7 +202,7 @@ bool DocumentRenderer::fit_document(const HtmlDocument& d, uint32_t width, uint3
 bool DocumentRenderer::draw_content(const dom::Node* n, const Style& inside, uint32_t content_cols, Raster* out) {
   allocators::IAllocator& a = out_.allocator();
   UniquePointer<HtmlDocument> doc = UniquePointer<HtmlDocument>::make(a, a);
-  if (!doc) return false;
+  if (!doc) [[unlikely]] return false;
   DocumentRenderer sub(*doc, sheet_, options_);
   sub.root_ = cur().inherit();
   sub.root_.indent = 0;
@@ -568,7 +568,7 @@ bool DocumentRenderer::float_group(const dom::Node* n, const Style& s, Raster& b
   const uint32_t taken = box.width + ml + mr + 1;
   const uint32_t rest_w = avail - taken;
   UniquePointer<HtmlDocument> doc = UniquePointer<HtmlDocument>::make(a, a);
-  if (!doc) return false;
+  if (!doc) [[unlikely]] return false;
   DocumentRenderer sub(*doc, sheet_, options_);
   sub.root_ = cur().inherit();
   sub.root_.indent = 0;
@@ -621,7 +621,7 @@ bool DocumentRenderer::float_group(const dom::Node* n, const Style& s, Raster& b
 bool DocumentRenderer::draw_text_item(const dom::Node* text, const Style& inside, uint32_t width, Raster* out) {
   allocators::IAllocator& a = out_.allocator();
   UniquePointer<HtmlDocument> doc = UniquePointer<HtmlDocument>::make(a, a);
-  if (!doc) return false;
+  if (!doc) [[unlikely]] return false;
   DocumentRenderer sub(*doc, sheet_, options_);
   sub.root_ = inside.inherit();
   sub.root_.indent = 0;
@@ -663,7 +663,7 @@ bool DocumentRenderer::collect_items(const dom::Node* container, const Style& in
       for (const char ch : c->data.view()) blank = blank && is_space(ch);
       if (blank) continue;
       auto item = UniquePointer<Item>::make(a, a);
-      if (!item) return false;
+      if (!item) [[unlikely]] return false;
       item->node = c;
       item->style = inside.inherit();
       item->style.display = Display::Block;
@@ -684,7 +684,7 @@ bool DocumentRenderer::collect_items(const dom::Node* container, const Style& in
       continue;
     }
     auto item = UniquePointer<Item>::make(a, a);
-    if (!item) return false;
+    if (!item) [[unlikely]] return false;
     item->node = c;
     item->style = cs;
     if (cs.own_background) {
@@ -719,7 +719,7 @@ bool DocumentRenderer::prepare_item(Item* item, const Style& inside, uint32_t co
     // a bare run of text: measured with the container's own style
     allocators::IAllocator& a = out_.allocator();
     UniquePointer<HtmlDocument> doc = UniquePointer<HtmlDocument>::make(a, a);
-    if (!doc) return false;
+    if (!doc) [[unlikely]] return false;
     DocumentRenderer sub(*doc, sheet_, options_);
     sub.root_ = inside.inherit();
     sub.root_.indent = 0;
@@ -1433,7 +1433,7 @@ bool parse_areas(allocators::IAllocator& a, StringView text, AreaGrid* out) {
         if (pass == 1) {
           String name(a);
           name.assign(word.starts_with('.') ? StringView() : word);
-          if (!out->cells.push_back(util::move(name))) return false;
+          if (!out->cells.push_back(util::move(name))) [[unlikely]] return false;
         }
       }
       if (pass == 0) {
@@ -1441,7 +1441,7 @@ bool parse_areas(allocators::IAllocator& a, StringView text, AreaGrid* out) {
       } else {
         for (; n < columns; ++n) {
           String name(a);
-          if (!out->cells.push_back(util::move(name))) return false;
+          if (!out->cells.push_back(util::move(name))) [[unlikely]] return false;
         }
       }
     }
@@ -1512,7 +1512,7 @@ bool DocumentRenderer::layout_grid(const dom::Node* container, const Style& s, u
         if (rs.layout != Layout::TableRow) {
           // a cell (or anything else) straight in the table: a row of its own
           auto item = UniquePointer<Item>::make(a, a);
-          if (!item) return false;
+          if (!item) [[unlikely]] return false;
           item->node = rn;
           item->style = rs;
           if (item->style.own_background) { item->style.background = rs.own_background_color; item->style.background_block = true; }
@@ -1529,7 +1529,7 @@ bool DocumentRenderer::layout_grid(const dom::Node* container, const Style& s, u
           Style cellstyle = derive_style(rs, cell, sheet_);
           if (cellstyle.display == Display::None) continue;
           auto item = UniquePointer<Item>::make(a, a);
-          if (!item) return false;
+          if (!item) [[unlikely]] return false;
           item->node = cell;
           item->style = cellstyle;
           if (cellstyle.own_background) { item->style.background = cellstyle.own_background_color; item->style.background_block = true; }
@@ -1668,12 +1668,12 @@ bool DocumentRenderer::layout_grid(const dom::Node* container, const Style& s, u
             int32_t line;
             if (line_named(tmpl, l.name.view(), l.name_index, is_end, &line)) { *idx = line; return true; }
             if (have_areas) {   // name-start / name-end of an area
-              uint32_t r0, c0, r1, c1;
+              uint32_t r0 = 0, c0 = 0, r1 = 0, c1 = 0;
               if (areas.find(l.name.view(), &r0, &c0, &r1, &c1)) { *idx = columns_axis ? static_cast<int32_t>(is_end ? c1 : c0) : static_cast<int32_t>(is_end ? r1 : r0); return true; }
             }
             if (have_areas && l.name.size() > 6 && (l.name.view().ends_with("-start") || l.name.view().ends_with("-end"))) {
               const bool e = l.name.view().ends_with("-end");
-              uint32_t r0, c0, r1, c1;
+              uint32_t r0 = 0, c0 = 0, r1 = 0, c1 = 0;
               if (areas.find(l.name.view().first(l.name.size() - (e ? 4 : 6)), &r0, &c0, &r1, &c1)) { *idx = columns_axis ? static_cast<int32_t>(e ? c1 : c0) : static_cast<int32_t>(e ? r1 : r0); return true; }
             }
           }

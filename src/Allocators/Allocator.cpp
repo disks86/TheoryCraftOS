@@ -210,7 +210,7 @@ void Allocator::depot_push(bool dma, uint32_t cls, FreeObject* list) {
 Allocator::FreeObject* Allocator::new_span(uint32_t cls, bool dma) {
   const uint32_t size = kClassSize[cls], frames = span_frames(size);
   const uint64_t base = frames_.allocate(frames, 1, dma);
-  if (!base) return nullptr;
+  if (!base) [[unlikely]] return nullptr;
   Span* span = place<Span>(base + frames * kFrame - sizeof(Span));
   span->magic = kSpanMagic;
   span->base = base;
@@ -243,10 +243,10 @@ void* Allocator::allocate_small(uint32_t cls, bool dma) {
 }
 
 void* Allocator::allocate_frames(uint64_t size, uint64_t alignment, bool dma) {
-  if (size > UINT64_MAX - kFrame) return nullptr;
+  if (size > UINT64_MAX - kFrame) [[unlikely]] return nullptr;
   const uint64_t frames = (size + kFrame - 1) / kFrame;
   const uint64_t base = frames_.allocate(frames, alignment > kFrame ? alignment / kFrame : 1, dma);
-  if (!base) return nullptr;
+  if (!base) [[unlikely]] return nullptr;
   __atomic_store_n(frames_.frame_tag(base), (frames << 2) | kTagLarge, __ATOMIC_RELEASE);
   return place<void>(base);
 }

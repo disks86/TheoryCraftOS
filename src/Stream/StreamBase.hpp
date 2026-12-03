@@ -66,11 +66,11 @@ class BasicStreamBase : public Interface {
   static StreamStatus resolve_seek(int64_t offset, SeekOrigin origin, uint64_t position, uint64_t length, uint64_t* result) {
     const uint64_t base = origin == SeekOrigin::Begin ? 0 : origin == SeekOrigin::Current ? position : length;
     if (offset >= 0) {
-      if (static_cast<uint64_t>(offset) > ~uint64_t{0} - base) return StreamStatus::InvalidArgument;
+      if (static_cast<uint64_t>(offset) > ~uint64_t{0} - base) [[unlikely]] return StreamStatus::InvalidArgument;
       *result = base + static_cast<uint64_t>(offset);
     } else {
       const uint64_t back = 0 - static_cast<uint64_t>(offset);
-      if (back > base) return StreamStatus::InvalidArgument;
+      if (back > base) [[unlikely]] return StreamStatus::InvalidArgument;
       *result = base - back;
     }
     return StreamStatus::Ok;

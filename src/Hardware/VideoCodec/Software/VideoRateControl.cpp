@@ -61,7 +61,7 @@ int64_t predicted_bits(const RateControlState& s, uint64_t complexity, uint32_t 
 
 bool rate_control_valid(const RateControlConfig& c) {
   if (static_cast<uint8_t>(c.mode) > 4) return false;
-  if ((c.flags & kRateControlQpRange) && (c.min_qp > c.max_qp || c.max_qp > 51)) return false;
+  if ((c.flags & kRateControlQpRange) && (c.min_qp > c.max_qp || c.max_qp > 51)) [[unlikely]] return false;
   if ((c.flags & kRateControlInitialQp) && c.initial_qp > 51) return false;
   if (c.mode == RateControlMode::Cqp) return c.qp_intra <= 51 && c.qp_p <= 51 && c.qp_b <= 51;
   if (c.mode == RateControlMode::AbsoluteQpMap) return true;
@@ -70,7 +70,7 @@ bool rate_control_valid(const RateControlConfig& c) {
   if (c.target_bitrate == 0 || c.target_bitrate > kMaxRate) return false;
   if (c.mode != RateControlMode::Cbr && (c.peak_bitrate < c.target_bitrate || c.peak_bitrate > kMaxRate)) return false;
   if (c.mode == RateControlMode::Qvbr && (c.quality_target == 0 || c.quality_target > 51)) return false;
-  if ((c.flags & kRateControlVbvSizes) && (c.vbv_capacity > kMaxRate * 16 || c.vbv_initial_fullness > c.vbv_capacity)) return false;
+  if ((c.flags & kRateControlVbvSizes) && (c.vbv_capacity > kMaxRate * 16 || c.vbv_initial_fullness > c.vbv_capacity)) [[unlikely]] return false;
   if ((c.flags & kRateControlMaxFrameSize) && c.max_frame_bits == 0) return false;
   return true;
 }

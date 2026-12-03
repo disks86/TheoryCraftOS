@@ -47,13 +47,13 @@ bool intel_npu_read_firmware(filesystem::IFileSystem& file_system, allocators::I
   const char* const* names = intel_npu_firmware_names(ip, &count);
   for (uint32_t i = 0; i < count; ++i) {
     String path(allocator);
-    if (!path.assign(filesystem::layout::kLinuxFirmwareIntelVpu) || !path.append("/") || !path.append(StringView(names[i]))) return false;
+    if (!path.assign(filesystem::layout::kLinuxFirmwareIntelVpu) || !path.append("/") || !path.append(StringView(names[i]))) [[unlikely]] return false;
     UniquePointer<filesystem::IFile> file;
     if (file_system.open_file(StringView(path.c_str()), filesystem::OpenMode::Read, &file) != filesystem::Status::Ok || !file) continue;
     const uint64_t size = file->size();
     if (size == 0 || size > kMaxFirmwareBytes) continue;
     out.clear();
-    if (!out.put_zeros(size)) return false;
+    if (!out.put_zeros(size)) [[unlikely]] return false;
     uint64_t got = 0;
     if (file->read(0, out.writable_view(), &got) != filesystem::Status::Ok || got != size) {
       out.clear();

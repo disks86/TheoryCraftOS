@@ -90,7 +90,7 @@ WifiChipResult MtUsbChip::fail(WifiChipResult result, const char* message) {
 WifiChipResult MtUsbChip::start(IWifiFirmwareSource& firmware) {
   stop();
   identity_ = WifiChipIdentity();
-  if (!bus_.usb) return fail(WifiChipResult::NoRegisters, "no USB controller");
+  if (!bus_.usb) [[unlikely]] return fail(WifiChipResult::NoRegisters, "no USB controller");
   MtUsbRegisters regs(*bus_.usb, bus_.usb_port, mt_usb_protocol(model_.family));
   return mt_usb_protocol(model_.family) == MtUsbProtocol::Connac ? start_connac(regs, firmware) : start_mt76u(regs, firmware);
 }
@@ -99,21 +99,21 @@ WifiChipResult MtUsbChip::start_connac(MtUsbRegisters& regs, IWifiFirmwareSource
   // mt7921u_probe / mt7925u_probe: the revision is read before anything else
   const uint32_t chip = regs.read32(mt7921::kHwChipId);
   const uint32_t revision = regs.read32(mt7921::kHwRev);
-  if (regs.failed() || chip == 0xFFFFFFFFu) return fail(WifiChipResult::NoResponse, "the adapter does not answer vendor requests");
+  if (regs.failed() || chip == 0xFFFFFFFFu) [[unlikely]] return fail(WifiChipResult::NoResponse, "the adapter does not answer vendor requests");
   identity_.chip_id = chip & 0xFFFF;
   identity_.revision = revision & 0xFF;
   const char* patch = nullptr;
   const char* ram = nullptr;
   const bool mt7925 = identity_.chip_id == 0x7925;
-  if (!mt792x_firmware_names(identity_.chip_id, &patch, &ram) || mt7925 != (model_.family == WifiDriverFamily::Mt7925))
+  if (!mt792x_firmware_names(identity_.chip_id, &patch, &ram) || mt7925 != (model_.family == WifiDriverFamily::Mt7925)) [[unlikely]]
     return fail(WifiChipResult::UnknownRevision, "the chip id does not belong to this driver family");
   firmware_name_ = ram;
   state_ = WifiChipState::Identified;
   const char* error = nullptr;
   if (!firmware.read(patch, patch_file_)) return fail(WifiChipResult::FirmwareMissing, "the ROM patch file is missing");
-  if (!patch_.parse(patch_file_.view(), &error)) return fail(WifiChipResult::FirmwareInvalid, error ? error : "the ROM patch file is not valid");
+  if (!patch_.parse(patch_file_.view(), &error)) [[unlikely]] return fail(WifiChipResult::FirmwareInvalid, error ? error : "the ROM patch file is not valid");
   if (!firmware.read(ram, file_)) return fail(WifiChipResult::FirmwareMissing, "the RAM code file is missing");
-  if (!ram_.parse(file_.view(), &error)) return fail(WifiChipResult::FirmwareInvalid, error ? error : "the RAM code file is not valid");
+  if (!ram_.parse(file_.view(), &error)) [[unlikely]] return fail(WifiChipResult::FirmwareInvalid, error ? error : "the RAM code file is not valid");
   state_ = WifiChipState::Identified;
   message_ = "identified, firmware parsed; the USB firmware download is not written yet";
   return WifiChipResult::Unsupported;
@@ -124,11 +124,11 @@ WifiChipResult MtUsbChip::start_mt76u(MtUsbRegisters& regs, IWifiFirmwareSource&
   uint32_t asic = 0;
   for (uint32_t i = 0; i < 100; ++i) {
     asic = regs.read32(kAsicVersion);
-    if (regs.failed()) return fail(WifiChipResult::NoResponse, "the adapter does not answer vendor requests");
+    if (regs.failed()) [[unlikely]] return fail(WifiChipResult::NoResponse, "the adapter does not answer vendor requests");
     if (asic != 0 && asic != 0xFFFFFFFFu) break;
     delay_us(5000);
   }
-  if (asic == 0 || asic == 0xFFFFFFFFu) return fail(WifiChipResult::NoResponse, "MT_ASIC_VERSION never became valid");
+  if (asic == 0 || asic == 0xFFFFFFFFu) [[unlikely]] return fail(WifiChipResult::NoResponse, "MT_ASIC_VERSION never became valid");
   identity_.chip_id = asic >> 16;
   identity_.revision = asic & 0xFFFF;
   bool known = false;
@@ -138,11 +138,11 @@ WifiChipResult MtUsbChip::start_mt76u(MtUsbRegisters& regs, IWifiFirmwareSource&
     case WifiDriverFamily::Mt7601u: known = identity_.chip_id == 0x7601; break;
     default: break;
   }
-  if (!known) return fail(WifiChipResult::UnknownRevision, "the chip id does not belong to this driver family");
+  if (!known) [[unlikely]] return fail(WifiChipResult::UnknownRevision, "the chip id does not belong to this driver family");
   state_ = WifiChipState::Identified;
   const char* error = nullptr;
   if (!firmware.read(firmware_name_, file_)) return fail(WifiChipResult::FirmwareMissing, "the firmware file is missing");
-  if (!usb_firmware_.parse(file_.view(), &error)) return fail(WifiChipResult::FirmwareInvalid, error ? error : "the firmware file is not valid");
+  if (!usb_firmware_.parse(file_.view(), &error)) [[unlikely]] return fail(WifiChipResult::FirmwareInvalid, error ? error : "the firmware file is not valid");
   (void)usb_firmware_.version_text(ArrayView<char>(identity_.firmware_version));
   message_ = "identified, firmware parsed; the USB firmware upload (ILM/DLM) is not written yet";
   return WifiChipResult::Unsupported;

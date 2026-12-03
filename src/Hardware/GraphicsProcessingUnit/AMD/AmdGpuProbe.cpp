@@ -154,13 +154,13 @@ AmdGpuProbe::AmdGpuProbe(IVcnRegisters& registers, uint16_t device_id, allocator
 
 bool AmdGpuProbe::map_registers() {
   if (registers_) return true;
-  if (!context_.registers || !context_.pci) return fail("no register mapper");
+  if (!context_.registers || !context_.pci) [[unlikely]] return fail("no register mapper");
   const PciAddress address = context_.device.address;
-  if (!(context_.pci->read32(address, kPciCommand) & kMemorySpace)) return fail("memory decoding is off");
+  if (!(context_.pci->read32(address, kPciCommand) & kMemorySpace)) [[unlikely]] return fail("memory decoding is off");
   const uint64_t bar5 = context_.pci->memory_bar(address, 5);
   MmioRegion window;
   const uint64_t bytes = layout_ == Layout::Vi ? kViRegisterBytes : kSoc15RegisterBytes;
-  if (bar5 == 0 || !context_.registers->map_registers(bar5, bytes, &window)) return fail("BAR 5 not mapped");
+  if (bar5 == 0 || !context_.registers->map_registers(bar5, bytes, &window)) [[unlikely]] return fail("BAR 5 not mapped");
   mmio_ = MmioVcnRegisters(window);
   registers_ = &mmio_;
   return true;
@@ -186,10 +186,10 @@ void AmdGpuProbe::read_vbios() {
 
 bool AmdGpuProbe::start() {
   started_ = false;
-  if (layout_ == Layout::None) return fail("not a discrete Radeon this probe knows");
-  if (!map_registers()) return false;
+  if (layout_ == Layout::None) [[unlikely]] return fail("not a discrete Radeon this probe knows");
+  if (!map_registers()) [[unlikely]] return false;
   const uint32_t memsize = read_memsize();
-  if (memsize == 0xFFFFFFFFu) return fail("the GPU does not answer (powered down?)");
+  if (memsize == 0xFFFFFFFFu) [[unlikely]] return fail("the GPU does not answer (powered down?)");
   vram_bytes_ = memsize_bytes(memsize, layout_ == Layout::Vi);
   read_vbios();
   status_ = vram_bytes_ ? "identified" : "identified; the memory size reads 0 (not POSTed?)";
@@ -198,9 +198,9 @@ bool AmdGpuProbe::start() {
 }
 
 bool AmdGpuProbe::resume() {
-  if (!started_) return fail("not started");
+  if (!started_) [[unlikely]] return fail("not started");
   const uint32_t memsize = read_memsize();
-  if (memsize == 0xFFFFFFFFu) return fail("the GPU does not answer (powered down?)");
+  if (memsize == 0xFFFFFFFFu) [[unlikely]] return fail("the GPU does not answer (powered down?)");
   // After a power cut nothing POSTs the card again, so the register may read 0: the size from the first look stays.
   const uint64_t bytes = memsize_bytes(memsize, layout_ == Layout::Vi);
   if (bytes) {

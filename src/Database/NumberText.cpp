@@ -54,7 +54,7 @@ bool parse_int64(StringView text, int64_t* out) {
     negative = text[i] == '-';
     ++i;
   }
-  if (i >= text.size()) return false;
+  if (i >= text.size()) [[unlikely]] return false;
   uint64_t value = 0;
   for (; i < text.size(); ++i) {
     if (!is_digit(text[i])) return false;

@@ -106,13 +106,13 @@ bool make_sysex(allocators::IAllocator& allocator, ConstByteView bytes, MidiMess
     if (b >= 0x80 && i != 0 && i != bytes.size() - 1) return false;
     ++length;
   }
-  if (length > kMaxSysex) return false;
+  if (length > kMaxSysex) [[unlikely]] return false;
   SharedPointer<ByteBuffer> buffer = SharedPointer<ByteBuffer>::make(allocator, allocator);
-  if (!buffer) return false;
+  if (!buffer) [[unlikely]] return false;
   for (uint64_t i = 0; i < bytes.size();) {      // (the runs between real-time bytes)
     uint64_t end = i;
     while (end < bytes.size() && bytes[end] < 0xF8) ++end;
-    if (end > i && !buffer->append(bytes.subview(i, end - i))) return false;
+    if (end > i && !buffer->append(bytes.subview(i, end - i))) [[unlikely]] return false;
     i = end + 1;
   }
   MidiMessage m;
@@ -133,7 +133,7 @@ bool UmpDecoder::decode(ArrayView<const uint32_t> packet, MidiMessage* out) {
   const uint32_t w0 = packet[0];
   if (w0 >> 28 != 0x3) return ump_to_midi(packet, out);
   // a 64-bit Data Message: a piece of system exclusive (status 0 whole, 1 start, 2 continue, 3 end; up to six bytes)
-  if (packet.size() < 2) return false;
+  if (packet.size() < 2) [[unlikely]] return false;
   const uint32_t w1 = packet[1];
   const uint32_t status = (w0 >> 20) & 0xF, count = (w0 >> 16) & 0xF;
   if (status > 3 || count > 6) {
@@ -206,7 +206,7 @@ SharedPointer<MidiQueue> MidiBus::listen(uint32_t owner) {
   SharedPointer<MidiQueue> q = SharedPointer<MidiQueue>::make(allocator_, allocator_, owner);
   if (!q) return q;
   kernel::ScopedMutex guard(mutex_);
-  if (listeners_.count() >= kMaxListeners || !listeners_.push_back(q)) return SharedPointer<MidiQueue>();
+  if (listeners_.count() >= kMaxListeners || !listeners_.push_back(q)) [[unlikely]] return SharedPointer<MidiQueue>();
   return q;
 }
 

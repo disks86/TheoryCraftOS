@@ -67,7 +67,7 @@ bool ndr_string(allocators::IAllocator& allocator, ByteBuffer* b, StringView tex
 
 bool build_enum_request(allocators::IAllocator& allocator, StringView server, ByteBuffer* out) {
   String unc(allocator);
-  if (!unc.append("\\\\") || !unc.append(server)) return false;
+  if (!unc.append("\\\\") || !unc.append(server)) [[unlikely]] return false;
   bool ok = rpc_header(out, 0, 2) && out->put32(0) /* allocation hint: patched */ && out->put16(0) && out->put16(15) /* NetrShareEnumAll */;
   ok = ok && out->put32(0x00020000) && ndr_string(allocator, out, unc.view());                    // ServerName: a pointer to the string
   ok = ok && out->put32(1) && out->put32(1) && out->put32(0x00020004) && out->put32(0) && out->put32(0);   // InfoStruct: level 1, SHARE_INFO_1_CONTAINER { 0 entries, no array }
@@ -80,7 +80,7 @@ bool build_enum_request(allocators::IAllocator& allocator, StringView server, By
 
 // A string in the stub: max count, offset, actual count, units. *at moves past it (and its padding). False if it does not fit.
 bool read_ndr_string(ConstByteView stub, uint64_t* at, String* out) {
-  if (*at + 12 > stub.size()) return false;
+  if (*at + 12 > stub.size()) [[unlikely]] return false;
   const uint32_t offset = le32(stub.data() + *at + 4), actual = le32(stub.data() + *at + 8);
   *at += 12;
   if (offset != 0 || actual > 4096 || *at + uint64_t{actual} * 2 > stub.size()) return false;
@@ -94,7 +94,7 @@ bool read_ndr_string(ConstByteView stub, uint64_t* at, String* out) {
 
 // The share names in the stub of a NetrShareEnumAll answer: disk shares only, without the administrative ones ("C$", "ADMIN$").
 bool parse_enum_response(allocators::IAllocator& allocator, ConstByteView stub, List<String>* names) {
-  if (stub.size() < 24) return false;
+  if (stub.size() < 24) [[unlikely]] return false;
   uint64_t at = 12;   // level, union tag, pointer to the container
   const uint32_t count = le32(stub.data() + at);
   const uint32_t array = le32(stub.data() + at + 4);
@@ -105,16 +105,16 @@ bool parse_enum_response(allocators::IAllocator& allocator, ConstByteView stub, 
   struct Entry { uint32_t name_pointer, type, remark_pointer; };
   List<Entry> entries(allocator);
   for (uint32_t i = 0; i < count; ++i) {
-    if (at + 12 > stub.size()) return false;
-    if (!entries.push_back({le32(stub.data() + at), le32(stub.data() + at + 4), le32(stub.data() + at + 8)})) return false;
+    if (at + 12 > stub.size()) [[unlikely]] return false;
+    if (!entries.push_back({le32(stub.data() + at), le32(stub.data() + at + 4), le32(stub.data() + at + 8)})) [[unlikely]] return false;
     at += 12;
   }
   for (const Entry& e : entries.view()) {
     String name(allocator), remark(allocator);
-    if (e.name_pointer && !read_ndr_string(stub, &at, &name)) return false;
-    if (e.remark_pointer && !read_ndr_string(stub, &at, &remark)) return false;
+    if (e.name_pointer && !read_ndr_string(stub, &at, &name)) [[unlikely]] return false;
+    if (e.remark_pointer && !read_ndr_string(stub, &at, &remark)) [[unlikely]] return false;
     const bool disk = (e.type & 0xFF) == 0, hidden = (e.type & 0x80000000u) != 0 || (!name.empty() && name[name.size() - 1] == '$');
-    if (disk && !hidden && !name.empty() && !names->push_back(util::move(name))) return false;
+    if (disk && !hidden && !name.empty() && !names->push_back(util::move(name))) [[unlikely]] return false;
   }
   return true;
 }
@@ -141,7 +141,7 @@ class SmbFileSystem::File final : public IFile {
     while (done < buffer.size()) {
       uint32_t got = 0;
       const Status s = server_->connection->read(tree_, id_, offset + done, buffer.subview(done, buffer.size() - done), &got);
-      if (s != Status::Ok) {
+      if (s != Status::Ok) [[unlikely]] {
         *transferred = done;
         return s;
       }
@@ -154,7 +154,7 @@ class SmbFileSystem::File final : public IFile {
   Status write(uint64_t offset, ConstByteView data, uint64_t* transferred) override {
     kernel::ScopedRecursiveMutex lock(fs_.mutex_);
     *transferred = 0;
-    if (!writable_) return Status::ReadOnly;
+    if (!writable_) [[unlikely]] return Status::ReadOnly;
     if (!usable()) return Status::Network;
     uint64_t done = 0;
     while (done < data.size()) {
@@ -172,7 +172,7 @@ class SmbFileSystem::File final : public IFile {
   }
   Status resize(uint64_t new_size) override {
     kernel::ScopedRecursiveMutex lock(fs_.mutex_);
-    if (!writable_) return Status::ReadOnly;
+    if (!writable_) [[unlikely]] return Status::ReadOnly;
     if (!usable()) return Status::Network;
     const Status s = server_->connection->set_end_of_file(tree_, id_, new_size);
     if (s == Status::Ok) size_ = new_size;
@@ -222,10 +222,10 @@ class SmbFileSystem::Directory final : public IDirectory {
       }
       const uint8_t* r = batch_.view().data() + at_;
       const uint32_t next_offset = le32(r), name_length = le32(r + 60);
-      if (at_ + 64 + name_length > batch_.size()) return Status::Corrupt;
+      if (at_ + 64 + name_length > batch_.size()) [[unlikely]] return Status::Corrupt;
       at_ = next_offset ? at_ + next_offset : batch_.size();
       String name(fs_.allocator_);
-      if (!util::append_utf8_from_utf16le(&name, batch_.view().subview(static_cast<uint64_t>(r - batch_.view().data()) + 64, name_length))) return Status::OutOfMemory;
+      if (!util::append_utf8_from_utf16le(&name, batch_.view().subview(static_cast<uint64_t>(r - batch_.view().data()) + 64, name_length))) [[unlikely]] return Status::OutOfMemory;
       if (name.view().equals(".") || name.view().equals("..")) continue;
       *entry = DirectoryEntry();
       if (!entry->name.assign(name.view())) continue;   // (too long for a name here: left out)
@@ -361,9 +361,9 @@ Status SmbFileSystem::connect(Server& server) {
   SharedPointer<ITcpSocket> socket;
   INetworkStack* stack = nullptr;
   Status s = network_.connect(server.name.view(), server.port, 10000, &socket, &stack);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   UniquePointer<SmbConnection> connection = UniquePointer<SmbConnection>::make(allocator_, *stack, util::move(socket), allocator_, environment_);
-  if (!connection) return Status::OutOfMemory;
+  if (!connection) [[unlikely]] return Status::OutOfMemory;
   NtlmCredentials credentials;
   if (server.have_credentials) {
     credentials.user = server.user.view();
@@ -371,7 +371,7 @@ Status SmbFileSystem::connect(Server& server) {
     credentials.password = server.password.view();
   }
   s = connection->login(credentials);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   server.connection = util::move(connection);
   ++server.generation;
   return Status::Ok;
@@ -381,7 +381,7 @@ Status SmbFileSystem::tree_for(Server& server, StringView share, uint32_t* tree)
   for (int attempt = 0; attempt < 2; ++attempt) {
     if (!server.connection || !server.connection->alive()) {
       const Status s = connect(server);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
     }
     for (const Share& known : server.shares.view())
       if (known.name.view().equals_ignore_case(share)) {
@@ -392,7 +392,7 @@ Status SmbFileSystem::tree_for(Server& server, StringView share, uint32_t* tree)
     const Status s = server.connection->tree_connect(server.name.view(), share, &id);
     if (s == Status::Ok) {
       Share entry{String(allocator_), id};
-      if (!entry.name.assign(share) || !server.shares.push_back(util::move(entry))) return Status::OutOfMemory;
+      if (!entry.name.assign(share) || !server.shares.push_back(util::move(entry))) [[unlikely]] return Status::OutOfMemory;
       *tree = id;
       return Status::Ok;
     }
@@ -409,12 +409,12 @@ bool SmbFileSystem::parse(StringView path, Parsed* out) const {
     if (is_dot(component)) continue;
     if (component.equals("..") || component.contains('\\') || (depth != 0 && component.contains(':'))) return false;   // (a port goes with the server name)
     if (depth == 0) {
-      if (!out->server.assign(component)) return false;
+      if (!out->server.assign(component)) [[unlikely]] return false;
     } else if (depth == 1) {
-      if (!out->share.assign(component)) return false;
+      if (!out->share.assign(component)) [[unlikely]] return false;
     } else {
-      if (!out->rest.empty() && !out->rest.push_back('/')) return false;
-      if (!out->rest.append(component)) return false;
+      if (!out->rest.empty() && !out->rest.push_back('/')) [[unlikely]] return false;
+      if (!out->rest.append(component)) [[unlikely]] return false;
     }
     ++depth;
   }
@@ -425,7 +425,7 @@ bool SmbFileSystem::parse(StringView path, Parsed* out) const {
 // Opens (or creates) the node a path names on its share.
 Status SmbFileSystem::open_node(const Parsed& where, uint32_t access, uint32_t disposition, uint32_t options, SharedPointer<Server>* server_out, uint32_t* tree_out, SmbFileId* id, SmbFileInfo* info) {
   SharedPointer<Server> server = find_server(where.server.view(), true);
-  if (!server) return Status::OutOfMemory;
+  if (!server) [[unlikely]] return Status::OutOfMemory;
   for (int attempt = 0; attempt < 2; ++attempt) {
     uint32_t tree = 0;
     Status s = tree_for(*server, where.share.view(), &tree);
@@ -447,19 +447,19 @@ Status SmbFileSystem::open_node(const Parsed& where, uint32_t access, uint32_t d
 Status SmbFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IFile>* file) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed where(allocator_);
-  if (!parse(path, &where)) return Status::InvalidPath;
-  if (where.depth < 2) return Status::IsADirectory;
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
+  if (where.depth < 2) [[unlikely]] return Status::IsADirectory;
   const bool write = mode != OpenMode::Read;
   const uint32_t disposition = mode == OpenMode::CreateOrOpen ? kOpenIf : mode == OpenMode::CreateTruncate ? kOverwriteIf : kOpen;
   SharedPointer<Server> server;
   uint32_t tree = 0;
   SmbFileId id;
   SmbFileInfo info;
-  if (where.rest.empty()) return Status::IsADirectory;   // (the share itself)
+  if (where.rest.empty()) [[unlikely]] return Status::IsADirectory;   // (the share itself)
   Status s = open_node(where, write ? kReadWriteFile : kReadFile, disposition, kNonDirectoryFile, &server, &tree, &id, &info);
   if (s != Status::Ok) return s;
   UniquePointer<IFile> handle = UniquePointer<IFile>::make_as<File>(allocator_, *this, server, tree, id, info.size, write);
-  if (!handle) {
+  if (!handle) [[unlikely]] {
     server->connection->close(tree, id);
     return Status::OutOfMemory;
   }
@@ -471,7 +471,7 @@ Status SmbFileSystem::list_shares_locked(Server& server, List<String>* names) {
   for (int attempt = 0; attempt < 2; ++attempt) {
     if (!server.connection || !server.connection->alive()) {
       const Status s = connect(server);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
     }
     SmbConnection& c = *server.connection;
     uint32_t tree = 0;
@@ -480,7 +480,7 @@ Status SmbFileSystem::list_shares_locked(Server& server, List<String>* names) {
       drop(server);
       continue;
     }
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     SmbFileId pipe;
     s = c.create(tree, "srvsvc", kReadWriteFile, kOpen, 0, 0, &pipe, nullptr);
     if (s != Status::Ok) {
@@ -536,17 +536,17 @@ Status SmbFileSystem::list_shares_locked(Server& server, List<String>* names) {
 Status SmbFileSystem::list_shares(StringView host, List<String>* names) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   SharedPointer<Server> server = find_server(host, true);
-  if (!server) return Status::OutOfMemory;
+  if (!server) [[unlikely]] return Status::OutOfMemory;
   return list_shares_locked(*server, names);
 }
 
 Status SmbFileSystem::connection_info(StringView host, ConnectionInfo* info) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   SharedPointer<Server> server = find_server(host, true);
-  if (!server) return Status::OutOfMemory;
+  if (!server) [[unlikely]] return Status::OutOfMemory;
   if (!server->connection || !server->connection->alive()) {
     const Status s = connect(*server);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   }
   info->dialect = server->connection->dialect();
   info->signing = server->connection->signing();
@@ -557,12 +557,12 @@ Status SmbFileSystem::connection_info(StringView host, ConnectionInfo* info) {
 Status SmbFileSystem::open_directory(StringView path, UniquePointer<IDirectory>* directory) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed where(allocator_);
-  if (!parse(path, &where)) return Status::InvalidPath;
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
   if (where.depth == 0) {   // the servers visited
     UniquePointer<ListDirectory> list = UniquePointer<ListDirectory>::make(allocator_, allocator_);
-    if (!list) return Status::OutOfMemory;
+    if (!list) [[unlikely]] return Status::OutOfMemory;
     for (const SharedPointer<Server>& s : servers_.view())
-      if (!list->add(s->host.view())) return Status::OutOfMemory;
+      if (!list->add(s->host.view())) [[unlikely]] return Status::OutOfMemory;
     *directory = UniquePointer<IDirectory>(util::move(list));
     return Status::Ok;
   }
@@ -571,9 +571,9 @@ Status SmbFileSystem::open_directory(StringView path, UniquePointer<IDirectory>*
     const Status s = list_shares(where.server.view(), &names);
     if (s != Status::Ok) return s;
     UniquePointer<ListDirectory> list = UniquePointer<ListDirectory>::make(allocator_, allocator_);
-    if (!list) return Status::OutOfMemory;
+    if (!list) [[unlikely]] return Status::OutOfMemory;
     for (const String& n : names.view())
-      if (!list->add(n.view())) return Status::OutOfMemory;
+      if (!list->add(n.view())) [[unlikely]] return Status::OutOfMemory;
     *directory = UniquePointer<IDirectory>(util::move(list));
     return Status::Ok;
   }
@@ -584,7 +584,7 @@ Status SmbFileSystem::open_directory(StringView path, UniquePointer<IDirectory>*
   const Status s = open_node(where, kListDirectory, kOpen, kDirectoryFile, &server, &tree, &id, &info);
   if (s != Status::Ok) return s;
   UniquePointer<IDirectory> handle = UniquePointer<IDirectory>::make_as<Directory>(allocator_, *this, server, tree, id);
-  if (!handle) {
+  if (!handle) [[unlikely]] {
     server->connection->close(tree, id);
     return Status::OutOfMemory;
   }
@@ -595,7 +595,7 @@ Status SmbFileSystem::open_directory(StringView path, UniquePointer<IDirectory>*
 Status SmbFileSystem::stat(StringView path, DirectoryEntry* entry) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed where(allocator_);
-  if (!parse(path, &where)) return Status::InvalidPath;
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
   *entry = DirectoryEntry();
   entry->type = NodeType::Directory;
   if (where.depth == 0) return Status::Ok;
@@ -622,7 +622,7 @@ Status SmbFileSystem::stat(StringView path, DirectoryEntry* entry) {
 Status SmbFileSystem::create_directory(StringView path) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed where(allocator_);
-  if (!parse(path, &where)) return Status::InvalidPath;
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
   if (where.depth < 2) return where.depth == 0 ? Status::AlreadyExists : Status::Unsupported;
   if (where.rest.empty()) return Status::AlreadyExists;
   SharedPointer<Server> server;
@@ -637,8 +637,8 @@ Status SmbFileSystem::create_directory(StringView path) {
 Status SmbFileSystem::remove(StringView path) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed where(allocator_);
-  if (!parse(path, &where)) return Status::InvalidPath;
-  if (where.depth < 2 || where.rest.empty()) return Status::Unsupported;   // servers and shares are not removed from here
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
+  if (where.depth < 2 || where.rest.empty()) [[unlikely]] return Status::Unsupported;   // servers and shares are not removed from here
   SharedPointer<Server> server;
   uint32_t tree = 0;
   SmbFileId id;
@@ -652,9 +652,9 @@ Status SmbFileSystem::remove(StringView path) {
 Status SmbFileSystem::rename(StringView from, StringView to) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Parsed source(allocator_), target(allocator_);
-  if (!parse(from, &source) || !parse(to, &target)) return Status::InvalidPath;
-  if (source.depth < 2 || target.depth < 2 || source.rest.empty() || target.rest.empty()) return Status::Unsupported;
-  if (!source.server.view().equals_ignore_case(target.server.view()) || !source.share.view().equals_ignore_case(target.share.view())) return Status::Unsupported;   // between shares is a copy
+  if (!parse(from, &source) || !parse(to, &target)) [[unlikely]] return Status::InvalidPath;
+  if (source.depth < 2 || target.depth < 2 || source.rest.empty() || target.rest.empty()) [[unlikely]] return Status::Unsupported;
+  if (!source.server.view().equals_ignore_case(target.server.view()) || !source.share.view().equals_ignore_case(target.share.view())) [[unlikely]] return Status::Unsupported;   // between shares is a copy
   SharedPointer<Server> server;
   uint32_t tree = 0;
   SmbFileId id;

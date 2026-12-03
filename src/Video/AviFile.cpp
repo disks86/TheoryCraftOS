@@ -325,7 +325,7 @@ bool AviFile::open(media::IByteSource& source) {
 
   video_.frame_count = static_cast<uint32_t>(video_frames_.count());
   for (uint64_t i = 0; i < audio_chunks_.count(); ++i) {
-    if (!audio_starts_.push_back(audio_total_)) return false;
+    if (!audio_starts_.push_back(audio_total_)) [[unlikely]] return false;
     audio_total_ += audio_chunks_[i].size;
   }
   audio_.bytes = audio_total_;

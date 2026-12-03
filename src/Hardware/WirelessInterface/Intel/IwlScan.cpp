@@ -81,7 +81,7 @@ bool IwlScanner::bring_up(const IwlFirmware& firmware, const IwlNvmData& nvm, co
   }
 
   // the auxiliary queue and the station that uses it (the scan's frames go out through it)
-  if (!aux_queue_.init(error) || !aux_queue_.start_secondary(error)) return false;
+  if (!aux_queue_.init(error) || !aux_queue_.start_secondary(error)) [[unlikely]] return false;
   n = iwl_build_add_aux_station(kAuxStationId, 1u << iwl_tx::kAuxQueue, ByteView(out, sizeof out));
   command = IwlHostCommand();
   command.opcode = kAddStaCommand;

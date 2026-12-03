@@ -170,7 +170,7 @@ bool IntelNpuMmu::reset() {
   event_queue_.fill(0);
   evtq_prod_ = evtq_cons_ = 0;
 
-  if (!write_cr0(0)) return false;
+  if (!write_cr0(0)) [[unlikely]] return false;
   ip_.write32(kRegCr1, kCr1);
   ip_.write64(kRegStrtabBase, kStrtabBaseRa | (bus_address_of(stream_table_.data()) & kStrtabBaseAddress));
   ip_.write32(kRegStrtabBaseCfg, kStreamTableLog2);
@@ -178,17 +178,17 @@ bool IntelNpuMmu::reset() {
   ip_.write32(kRegCmdqProd, 0);
   ip_.write32(kRegCmdqCons, 0);
   uint32_t cr0 = kCr0CmdqEn;
-  if (!write_cr0(cr0)) return false;
+  if (!write_cr0(cr0)) [[unlikely]] return false;
   if (!queue_command(kCmdCfgiAll, 0x1F) || !queue_command(kCmdTlbiNsnhAll, 0) || !sync()) return false;
 
   ip_.write64(kRegEvtqBase, kQueueBaseRwa | (bus_address_of(event_queue_.data()) & kQueueBaseAddress) | kQueueLog2);
   ip_.write32(kRegEvtqProdSec, 0);
   ip_.write32(kRegEvtqConsSec, 0);
   cr0 |= kCr0EvtqEn;
-  if (!write_cr0(cr0)) return false;
+  if (!write_cr0(cr0)) [[unlikely]] return false;
   cr0 |= kCr0AtsChk;
-  if (!write_cr0(cr0)) return false;
-  if (!write_irq_ctrl(0) || !write_irq_ctrl(kIrqEvtq | kIrqGerror)) return false;
+  if (!write_cr0(cr0)) [[unlikely]] return false;
+  if (!write_irq_ctrl(0) || !write_irq_ctrl(kIrqEvtq | kIrqGerror)) [[unlikely]] return false;
   cr0 |= kCr0SmmuEn;
   return write_cr0(cr0);
 }
@@ -208,7 +208,7 @@ bool IntelNpuMmu::enable() {
 }
 
 bool IntelNpuMmu::init() {
-  if (!allocate()) return false;
+  if (!allocate()) [[unlikely]] return false;
   link_stream(kStreamId0);
   link_stream(kStreamId3);
   return enable();
@@ -410,7 +410,7 @@ IntelNpuMmuContext::~IntelNpuMmuContext() {
 }
 
 bool IntelNpuMmuContext::init_reserved() {
-  if (!table_.ensure_root()) return false;
+  if (!table_.ensure_root()) [[unlikely]] return false;
   if (!mmu_.set_context(ssid_, table_.root_bus_address())) return false;
   descriptor_valid_ = true;
   return true;
@@ -457,8 +457,8 @@ bool intel_npu_map_firmware(IntelNpuMmuContext& global, const IntelNpuFirmware& 
   if (memory.boot_params.length != fw.boot_params_size || memory.fw_version.length != fw.fw_version_size || memory.runtime.length != fw.runtime_size) return false;
   const IntelNpuDmaExtent bp[1] = {memory.boot_params}, ver[1] = {memory.fw_version}, rt[1] = {memory.runtime};
   IntelNpuPageTable::MapFlags flags;
-  if (!global.map(fw.boot_params_addr, ArrayView<const IntelNpuDmaExtent>(bp), fw.boot_params_size, flags)) return false;
-  if (!global.map(fw.fw_version_addr, ArrayView<const IntelNpuDmaExtent>(ver), fw.fw_version_size, flags)) {
+  if (!global.map(fw.boot_params_addr, ArrayView<const IntelNpuDmaExtent>(bp), fw.boot_params_size, flags)) [[unlikely]] return false;
+  if (!global.map(fw.fw_version_addr, ArrayView<const IntelNpuDmaExtent>(ver), fw.fw_version_size, flags)) [[unlikely]] {
     global.unmap(fw.boot_params_addr, ArrayView<const IntelNpuDmaExtent>(bp));
     return false;
   }

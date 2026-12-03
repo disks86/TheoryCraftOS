@@ -70,7 +70,7 @@ int64_t relative(int64_t index, int64_t length) {
 }
 
 bool this_string(Vm& vm, const Value& self, JsString** out) {
-  if (self.is_nullish()) return vm.throw_error(ErrorKind::TypeError, "String.prototype method called on null or undefined");
+  if (self.is_nullish()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "String.prototype method called on null or undefined");
   return vm.to_string(self, out);
 }
 
@@ -84,7 +84,7 @@ bool this_array(Vm& vm, const Value& self, JsObject** out) {
   }
   Value length_value;
   double length = 0;
-  if (!self.is_object() || !vm.get_named(self, "length", &length_value) || !length_value.is_number() || !(length_value.u.number >= 0))
+  if (!self.is_object() || !vm.get_named(self, "length", &length_value) || !length_value.is_number() || !(length_value.u.number >= 0)) [[unlikely]]
     return vm.throw_error(ErrorKind::TypeError, "Array.prototype method called on a value that is not an array");
   length = length_value.u.number;
   if (length > 16777216.0) length = 16777216.0;
@@ -175,7 +175,7 @@ NATIVE(object_entries) {
 
 NATIVE(object_assign) {
   const Value target = arg_at(args, argc, 0);
-  if (!target.is_object()) return vm.throw_error(ErrorKind::TypeError, "Cannot convert undefined or null to object");
+  if (!target.is_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Cannot convert undefined or null to object");
   for (uint32_t a = 1; a < argc; ++a) {
     const Value source = string_as_object(vm, args[a]);
     if (!source.is_object()) continue;
@@ -193,7 +193,7 @@ NATIVE(object_define_properties);
 
 NATIVE(object_create) {
   const Value proto = arg_at(args, argc, 0);
-  if (!proto.is_object() && !proto.is_null()) return vm.throw_error(ErrorKind::TypeError, "Object prototype may only be an Object or null");
+  if (!proto.is_object() && !proto.is_null()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Object prototype may only be an Object or null");
   *result = Value::make_object(vm.new_object(proto.is_object() ? proto.as_object() : nullptr));
   if (argc > 1 && !args[1].is_undefined()) {   // Object.create(proto, descriptors)
     const Value call_args[2] = {*result, args[1]};
@@ -268,7 +268,7 @@ NATIVE(object_prevent_extensions) {
       const Value forwarded[1] = {Value::make_object(forward)};
       Value ignored;
       if (!object_prevent_extensions(vm, Value(), forwarded, 1, &ignored)) return false;
-    } else if (!ok) {
+    } else if (!ok) [[unlikely]] {
       return vm.throw_error(ErrorKind::TypeError, "'preventExtensions' on proxy: trap returned falsish");
     }
     *result = v;
@@ -337,7 +337,7 @@ void name_library_function(Vm& vm, const Value& fn, JsString* key, const char* p
 
 NATIVE(object_define_property) {
   const Value target = arg_at(args, argc, 0), desc = arg_at(args, argc, 2);
-  if (!target.is_object() || !desc.is_object()) return vm.throw_error(ErrorKind::TypeError, "Object.defineProperty called on non-object");
+  if (!target.is_object() || !desc.is_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Object.defineProperty called on non-object");
   JsString* key;
   if (!vm.to_property_key(arg_at(args, argc, 1), &key)) return false;
   JsObject* o = target.as_object();
@@ -351,7 +351,7 @@ NATIVE(object_define_property) {
       const Value forwarded[3] = {Value::make_object(forward), Value::make_string(key), desc};
       Value ignored;
       if (!object_define_property(vm, Value(), forwarded, 3, &ignored)) return false;
-    } else if (!ok) {
+    } else if (!ok) [[unlikely]] {
       return vm.throw_error(ErrorKind::TypeError, "'defineProperty' on proxy: trap returned falsish for property");
     }
     *result = target;
@@ -366,8 +366,8 @@ NATIVE(object_define_property) {
       !vm.get_named(desc, "configurable", &configurable) || !vm.get_named(desc, "get", &getter) || !vm.get_named(desc, "set", &setter))
     return false;
   const bool accessor = has_get || has_set;
-  if (accessor && (has_value || has_writable)) return vm.throw_error(ErrorKind::TypeError, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute");
-  if ((has_get && !getter.is_undefined() && !Vm::is_callable(getter)) || (has_set && !setter.is_undefined() && !Vm::is_callable(setter))) return vm.throw_error(ErrorKind::TypeError, "Getter must be a function");
+  if (accessor && (has_value || has_writable)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute");
+  if ((has_get && !getter.is_undefined() && !Vm::is_callable(getter)) || (has_set && !setter.is_undefined() && !Vm::is_callable(setter))) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Getter must be a function");
   auto refuse = [&](const char* text) {
     String message(vm.allocator());
     message.append(text);
@@ -385,7 +385,7 @@ NATIVE(object_define_property) {
     if (has_set) name_library_function(vm, setter, key, "set ", "set");
   }
   if (!exists) {
-    if (o->non_extensible || o->sealed || o->frozen) return refuse("Cannot define property ");
+    if (o->non_extensible || o->sealed || o->frozen) [[unlikely]] return refuse("Cannot define property ");
     uint8_t flags = static_cast<uint8_t>((Vm::to_boolean(enumerable) ? kEnumerable : 0) | ((has_configurable ? Vm::to_boolean(configurable) : default_configurable) ? 0 : kNonConfigurable));
     if (accessor) {
       vm.define_accessor(o, key, has_get ? getter : Value(), has_set ? setter : Value(), flags);
@@ -403,16 +403,16 @@ NATIVE(object_define_property) {
   const bool current_writable = !current_accessor && (current & kWritable) && !o->frozen;
   const bool current_enumerable = (current & kEnumerable) != 0;
   if (non_configurable) {
-    if (has_configurable && Vm::to_boolean(configurable)) return refuse("Cannot redefine property: ");
-    if (has_enumerable && Vm::to_boolean(enumerable) != current_enumerable) return refuse("Cannot redefine property: ");
-    if (accessor != current_accessor && (accessor || has_value || has_writable)) return refuse("Cannot redefine property: ");
+    if (has_configurable && Vm::to_boolean(configurable)) [[unlikely]] return refuse("Cannot redefine property: ");
+    if (has_enumerable && Vm::to_boolean(enumerable) != current_enumerable) [[unlikely]] return refuse("Cannot redefine property: ");
+    if (accessor != current_accessor && (accessor || has_value || has_writable)) [[unlikely]] return refuse("Cannot redefine property: ");
     if (current_accessor) {
       const Value cg = current_value.is_object() && current_value.as_object()->length >= 2 ? current_value.as_object()->items[0] : Value();
       const Value cs = current_value.is_object() && current_value.as_object()->length >= 2 ? current_value.as_object()->items[1] : Value();
-      if ((has_get && !vm.strict_equals(getter, cg)) || (has_set && !vm.strict_equals(setter, cs))) return refuse("Cannot redefine property: ");
+      if ((has_get && !vm.strict_equals(getter, cg)) || (has_set && !vm.strict_equals(setter, cs))) [[unlikely]] return refuse("Cannot redefine property: ");
     } else if (!current_writable) {
-      if (has_writable && Vm::to_boolean(writable)) return refuse("Cannot redefine property: ");
-      if (has_value && !same_value(value, current_value)) return refuse("Cannot redefine property: ");
+      if (has_writable && Vm::to_boolean(writable)) [[unlikely]] return refuse("Cannot redefine property: ");
+      if (has_value && !same_value(value, current_value)) [[unlikely]] return refuse("Cannot redefine property: ");
     }
   }
   uint8_t flags = static_cast<uint8_t>(((has_enumerable ? Vm::to_boolean(enumerable) : current_enumerable) ? kEnumerable : 0) |
@@ -439,7 +439,7 @@ NATIVE(object_define_property) {
 
 NATIVE(object_define_properties) {
   const Value target = arg_at(args, argc, 0), props = arg_at(args, argc, 1);
-  if (!target.is_object() || !props.is_object()) return vm.throw_error(ErrorKind::TypeError, "Object.defineProperties called on non-object");
+  if (!target.is_object() || !props.is_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Object.defineProperties called on non-object");
   JsObject* keys = vm.own_keys(props.as_object());
   for (uint32_t i = 0; i < keys->length; ++i) {
     Value desc;
@@ -500,9 +500,9 @@ NATIVE(object_get_own_property_names) {
   if (mark && vm.mark_get(target.as_object(), mark, &listing) && listing.is_object() && listing.as_object()->okind == ObjKind::Array) {
     const JsObject* from = listing.as_object();
     JsObject* names = vm.new_array(from->length);
-    if (!names) return vm.throw_error(ErrorKind::RangeError, "out of memory");
+    if (!names) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "out of memory");
     for (uint32_t i = 0; i < from->length; ++i)
-      if (!vm.array_push(names, from->items[i])) return vm.throw_error(ErrorKind::RangeError, "out of memory");
+      if (!vm.array_push(names, from->items[i])) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "out of memory");
     *result = Value::make_object(names);
     return true;
   }
@@ -520,7 +520,7 @@ NATIVE(object_set_prototype_of) {
       const Value forwarded[2] = {Value::make_object(forward), proto};
       Value ignored;
       if (!object_set_prototype_of(vm, Value(), forwarded, 2, &ignored)) return false;
-    } else if (!ok) {
+    } else if (!ok) [[unlikely]] {
       return vm.throw_error(ErrorKind::TypeError, "'setPrototypeOf' on proxy: trap returned falsish");
     }
     *result = target;
@@ -528,10 +528,10 @@ NATIVE(object_set_prototype_of) {
   }
   if (target.is_object() && (proto.is_object() || proto.is_null())) {
     for (JsObject* p = proto.is_object() ? proto.as_object() : nullptr; p; p = p->proto)
-      if (p == target.as_object()) return vm.throw_error(ErrorKind::TypeError, "Cyclic __proto__ value");
+      if (p == target.as_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Cyclic __proto__ value");
     JsObject* wanted = proto.is_object() ? proto.as_object() : nullptr;
     JsObject* t = target.as_object();
-    if (t->proto != wanted && (t->non_extensible || t->sealed || t->frozen)) return vm.throw_error(ErrorKind::TypeError, "#<Object> is not extensible");
+    if (t->proto != wanted && (t->non_extensible || t->sealed || t->frozen)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "#<Object> is not extensible");
     vm.barrier(t);
     t->proto = wanted;
   }
@@ -544,14 +544,14 @@ NATIVE(object_set_prototype_of) {
 // __class(constructor, parent): the constructor's prototype, chained to the parent's (and the constructor to the parent, for statics). Returns the prototype.
 NATIVE(class_setup) {
   const Value ctor = arg_at(args, argc, 0), parent = arg_at(args, argc, 1);
-  if (!ctor.is_object()) return vm.throw_error(ErrorKind::TypeError, "Class constructor is not a function");
+  if (!ctor.is_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Class constructor is not a function");
   Value proto;
   if (!vm.get_named(ctor, "prototype", &proto)) return false;
-  if (!proto.is_object()) return vm.throw_error(ErrorKind::TypeError, "Class has no prototype");
+  if (!proto.is_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Class has no prototype");
   if (argc > 1 && !parent.is_undefined()) {
     if (parent.is_null()) {
       proto.as_object()->proto = nullptr;
-    } else if (!Vm::is_callable(parent)) {
+    } else if (!Vm::is_callable(parent)) [[unlikely]] {
       String message(vm.allocator());
       message.append("Class extends value ");
       vm.describe(parent, &message, 0);
@@ -598,7 +598,7 @@ NATIVE(this_pending) {
 
 NATIVE(this_check) {
   const Value v = arg_at(args, argc, 0);
-  if (v.is_object() && v.as_object()->uninit_this) return vm.throw_error(ErrorKind::ReferenceError, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
+  if (v.is_object() && v.as_object()->uninit_this) [[unlikely]] return vm.throw_error(ErrorKind::ReferenceError, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
   *result = v;
   return true;
 }
@@ -606,7 +606,7 @@ NATIVE(this_check) {
 NATIVE(class_super_init) {
   if (argc > 1 && args[1].is_object()) args[1].as_object()->uninit_this = false;   // (the arguments of super(...) were evaluated: `this` is usable from here)
   const Value parent = arg_at(args, argc, 0), self_value = arg_at(args, argc, 1);
-  if (!Vm::is_callable(parent)) return vm.throw_error(ErrorKind::TypeError, "Super constructor is not a constructor");
+  if (!Vm::is_callable(parent)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Super constructor is not a constructor");
   if (self_value.is_object() && self_value.as_object()->host && parent.as_object()->okind == ObjKind::Native) {   // a class that extends a built-in of the page (HTMLElement): the object is made already
     *result = Value();
     return true;
@@ -641,7 +641,7 @@ NATIVE(destructure_to_array) {
     *result = v;
     return true;
   }
-  if (v.is_nullish()) {
+  if (v.is_nullish()) [[unlikely]] {
     String message(vm.allocator());
     message.append(v.is_null() ? "null" : "undefined");
     message.append(" is not iterable");
@@ -654,7 +654,7 @@ NATIVE(destructure_to_array) {
 
 NATIVE(destructure_require_object) {
   const Value v = arg_at(args, argc, 0);
-  if (v.is_nullish()) {
+  if (v.is_nullish()) [[unlikely]] {
     String message(vm.allocator());
     message.append("Cannot destructure '");
     message.append(v.is_null() ? "null" : "undefined");
@@ -829,7 +829,7 @@ bool arguments_list(Vm& vm, const Value& list, bool nullish_is_empty, JsObject**
   *out = nullptr;
   *made = false;
   if (nullish_is_empty && list.is_nullish()) return true;
-  if (!list.is_object()) return vm.throw_error(ErrorKind::TypeError, "CreateListFromArrayLike called on non-object");
+  if (!list.is_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "CreateListFromArrayLike called on non-object");
   JsObject* o = list.as_object();
   if (o->okind == ObjKind::Array) {
     vm.refresh_arguments(o);
@@ -840,14 +840,14 @@ bool arguments_list(Vm& vm, const Value& list, bool nullish_is_empty, JsObject**
   double n = 0;
   if (!vm.get_named(list, "length", &length) || !vm.to_number(length, &n)) return false;
   if (!(n >= 1)) n = 0;   // (not a number, negative, a fraction of one)
-  if (n > kMaxSpreadArguments) return vm.throw_error(ErrorKind::RangeError, "Too many arguments in function call");
+  if (n > kMaxSpreadArguments) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Too many arguments in function call");
   const uint32_t count = static_cast<uint32_t>(n);
   JsObject* elements = vm.new_array(count);
-  if (!elements) return vm.throw_error(ErrorKind::RangeError, "out of memory");
+  if (!elements) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "out of memory");
   for (uint32_t i = 0; i < count; ++i) {
     Value element;
     if (!vm.get_member(list, num_value(static_cast<double>(i)), &element)) return false;
-    if (!vm.array_push(elements, element)) return vm.throw_error(ErrorKind::RangeError, "out of memory");
+    if (!vm.array_push(elements, element)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "out of memory");
   }
   *out = elements;
   *made = true;
@@ -880,7 +880,7 @@ NATIVE(function_bind) {
 // A function of a script reads as the text it was written as (a class as the whole class), as pages expect: some evaluate that text again to get a copy of
 // a function. Everything else - built-in functions, bound functions, the host's own library - reads as native code.
 NATIVE(function_to_string) {
-  if (!Vm::is_callable(self)) return vm.throw_error(ErrorKind::TypeError, "Function.prototype.toString requires that 'this' be a Function");
+  if (!Vm::is_callable(self)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Function.prototype.toString requires that 'this' be a Function");
   const JsObject* f = self.as_object();
   if (f->okind == ObjKind::Function && f->code && f->code->source) {
     const StringView whole = f->code->source->view();
@@ -906,7 +906,7 @@ NATIVE(array_ctor) {
   JsObject* a = vm.new_array();
   if (argc == 1 && args[0].is_number()) {
     const double d = args[0].u.number;
-    if (d < 0 || d != static_cast<double>(static_cast<uint32_t>(d)) || d > 100000000) return vm.throw_error(ErrorKind::RangeError, "Invalid array length");
+    if (d < 0 || d != static_cast<double>(static_cast<uint32_t>(d)) || d > 100000000) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Invalid array length");
     vm.array_set_length(a, static_cast<uint32_t>(d));
   } else {
     for (uint32_t i = 0; i < argc; ++i) vm.array_push(a, args[i]);
@@ -942,9 +942,9 @@ NATIVE(array_is_array) {
 // --- Proxy ---------------------------------------------------------------------------------------------------------------
 
 NATIVE(proxy_constructor) {
-  if (!self.is_object() || self.as_object()->okind != ObjKind::Plain) return vm.throw_error(ErrorKind::TypeError, "Constructor Proxy requires 'new'");
+  if (!self.is_object() || self.as_object()->okind != ObjKind::Plain) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Constructor Proxy requires 'new'");
   const Value target = arg_at(args, argc, 0), handler = arg_at(args, argc, 1);
-  if (!target.is_object() || !handler.is_object()) return vm.throw_error(ErrorKind::TypeError, "Cannot create proxy with a non-object as target or handler");
+  if (!target.is_object() || !handler.is_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Cannot create proxy with a non-object as target or handler");
   *result = Value::make_object(vm.new_proxy(target.as_object(), handler));
   return true;
 }
@@ -957,7 +957,7 @@ NATIVE(proxy_revoke_function) {
 
 NATIVE(proxy_revocable) {
   const Value target = arg_at(args, argc, 0), handler = arg_at(args, argc, 1);
-  if (!target.is_object() || !handler.is_object()) return vm.throw_error(ErrorKind::TypeError, "Cannot create proxy with a non-object as target or handler");
+  if (!target.is_object() || !handler.is_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Cannot create proxy with a non-object as target or handler");
   JsObject* proxy = vm.new_proxy(target.as_object(), handler);
   const Value proxy_value = Value::make_object(proxy);
   JsObject* revoke = vm.new_native_with(proxy_revoke_function, "", 0, &proxy_value, 1);
@@ -1281,9 +1281,9 @@ bool array_reduce_impl(Vm& vm, const Value& self, const Value* args, uint32_t ar
   if (argc >= 2) {
     acc = args[1];
   } else {
-    if (a->length == 0) return vm.throw_error(ErrorKind::TypeError, "Reduce of empty array with no initial value");
+    if (a->length == 0) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Reduce of empty array with no initial value");
     while (i >= 0 && i < static_cast<int64_t>(a->length) && a->items[i].is_hole()) i += step;   // (the first element that is there)
-    if (i < 0 || i >= static_cast<int64_t>(a->length)) return vm.throw_error(ErrorKind::TypeError, "Reduce of empty array with no initial value");
+    if (i < 0 || i >= static_cast<int64_t>(a->length)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Reduce of empty array with no initial value");
     acc = a->items[i];
     i += step;
   }
@@ -1341,9 +1341,9 @@ NATIVE(array_sort) {
   if (!fn.is_undefined() && !need_function(vm, fn)) return false;
   if (a->length > 1) {
     Value* scratch = static_cast<Value*>(vm.allocator().allocate(sizeof(Value) * a->length));
-    if (!scratch) return vm.throw_error(ErrorKind::RangeError, "out of memory");
+    if (!scratch) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "out of memory");
     Value* copy = static_cast<Value*>(vm.allocator().allocate(sizeof(Value) * a->length));
-    if (!copy) {
+    if (!copy) [[unlikely]] {
       vm.allocator().deallocate(scratch);
       return vm.throw_error(ErrorKind::RangeError, "out of memory");
     }
@@ -1370,7 +1370,7 @@ bool flatten_into(Vm& vm, JsObject* out, JsObject* source, double depth, uint32_
   for (uint32_t i = 0; i < source->length; ++i) {
     const Value item = source->items[i];
     if (depth >= 1 && item.is_object() && item.as_object()->okind == ObjKind::Array) {
-      if (nesting > 500) return vm.throw_error(ErrorKind::RangeError, "Maximum call stack size exceeded");
+      if (nesting > 500) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Maximum call stack size exceeded");
       if (!flatten_into(vm, out, item.as_object(), depth - 1, nesting + 1)) return false;
     } else {
       vm.array_push(out, item);
@@ -1424,7 +1424,7 @@ NATIVE(string_from_code_point) {
   for (uint32_t i = 0; i < argc; ++i) {
     double d;
     if (!vm.to_number(args[i], &d)) return false;
-    if (!(d >= 0 && d <= 0x10FFFF) || d != static_cast<double>(static_cast<uint32_t>(d))) {
+    if (!(d >= 0 && d <= 0x10FFFF) || d != static_cast<double>(static_cast<uint32_t>(d))) [[unlikely]] {
       String message(vm.allocator());
       message.append("Invalid code point ");
       JsString* shown;
@@ -1858,7 +1858,7 @@ NATIVE(string_repeat) {
   JsString* s;
   int64_t n;
   if (!this_string(vm, self, &s) || !arg_integer(vm, args, argc, 0, 0, &n)) return false;
-  if (n < 0 || static_cast<uint64_t>(n) * s->length > (16u << 20)) return vm.throw_error(ErrorKind::RangeError, "Invalid count value");
+  if (n < 0 || static_cast<uint64_t>(n) * s->length > (16u << 20)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Invalid count value");
   String out(vm.allocator());
   for (int64_t i = 0; i < n; ++i) out.append(s->view());
   *result = str_value(vm, out.view());
@@ -1919,7 +1919,7 @@ NATIVE(string_to_string) {
     *result = Vm::primitive_of(self);
     return true;
   }
-  if (!self.is_string()) return vm.throw_error(ErrorKind::TypeError, "String.prototype.toString requires a string");
+  if (!self.is_string()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "String.prototype.toString requires a string");
   *result = self;
   return true;
 }
@@ -1936,7 +1936,7 @@ NATIVE(number_ctor) {
 
 bool this_number(Vm& vm, const Value& self, double* out) {
   const Value v = Vm::primitive_of(self);
-  if (!v.is_number()) return vm.throw_error(ErrorKind::TypeError, "Number.prototype method called on a value that is not a number");
+  if (!v.is_number()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Number.prototype method called on a value that is not a number");
   *out = v.u.number;
   return true;
 }
@@ -1945,7 +1945,7 @@ NATIVE(number_to_string_m) {
   double d;
   int64_t radix;
   if (!this_number(vm, self, &d) || !arg_integer(vm, args, argc, 0, 10, &radix)) return false;
-  if (radix < 2 || radix > 36) return vm.throw_error(ErrorKind::RangeError, "toString() radix must be between 2 and 36");
+  if (radix < 2 || radix > 36) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "toString() radix must be between 2 and 36");
   String text(vm.allocator());
   number_to_radix(d, static_cast<int>(radix), &text);
   *result = str_value(vm, text.view());
@@ -1956,7 +1956,7 @@ NATIVE(number_to_fixed_m) {
   double d;
   int64_t digits;
   if (!this_number(vm, self, &d) || !arg_integer(vm, args, argc, 0, 0, &digits)) return false;
-  if (digits < 0 || digits > 100) return vm.throw_error(ErrorKind::RangeError, "toFixed() digits argument must be between 0 and 100");
+  if (digits < 0 || digits > 100) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "toFixed() digits argument must be between 0 and 100");
   String text(vm.allocator());
   number_to_fixed(d, static_cast<int>(digits), &text);
   *result = str_value(vm, text.view());
@@ -2218,7 +2218,7 @@ bool error_ctor(Vm& vm, const Value&, const Value* args, uint32_t argc, Value* r
 }
 
 NATIVE(error_to_string) {
-  if (!self.is_object()) return vm.throw_error(ErrorKind::TypeError, "Error.prototype.toString called on a non-object");
+  if (!self.is_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Error.prototype.toString called on a non-object");
   Value name_value, message_value;
   if (!vm.get_named(self, "name", &name_value) || !vm.get_named(self, "message", &message_value)) return false;
   JsString* name = nullptr;
@@ -2242,9 +2242,9 @@ NATIVE(promise_ctor) {
   bool is_promise_instance = false;   // (`new Promise` or `new D` of a class D extends Promise)
   if (self.is_object() && self.as_object()->okind == ObjKind::Plain)
     for (JsObject* p = self.as_object()->proto; p && !is_promise_instance; p = p->proto) is_promise_instance = p == vm.promise_proto();
-  if (!is_promise_instance) return vm.throw_error(ErrorKind::TypeError, "Promise constructor cannot be invoked without 'new'");
+  if (!is_promise_instance) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Promise constructor cannot be invoked without 'new'");
   const Value executor = arg_at(args, argc, 0);
-  if (!Vm::is_callable(executor)) return vm.throw_error(ErrorKind::TypeError, "Promise resolver is not a function");
+  if (!Vm::is_callable(executor)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Promise resolver is not a function");
   JsObject* promise = self.as_object();
   promise->okind = ObjKind::Promise;
   promise->position = 0;
@@ -2279,7 +2279,7 @@ NATIVE(promise_static_reject) {
 }
 
 NATIVE(promise_then) {
-  if (!Vm::is_promise(self)) return vm.throw_error(ErrorKind::TypeError, "Promise.prototype.then called on a value that is not a promise");
+  if (!Vm::is_promise(self)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Promise.prototype.then called on a value that is not a promise");
   JsObject* derived = vm.new_promise();
   vm.promise_then(self.as_object(), arg_at(args, argc, 0), arg_at(args, argc, 1), derived);
   *result = Value::make_object(derived);
@@ -2296,7 +2296,7 @@ NATIVE(promise_catch) {
 // --- Symbol (just enough for Symbol.iterator: a symbol is a string that begins "@@") ------------------------------------------
 
 NATIVE(symbol_function) {
-  if (self.is_object() && self.as_object()->proto == vm.symbol_proto()) return vm.throw_error(ErrorKind::TypeError, "Symbol is not a constructor");   // (new Symbol())
+  if (self.is_object() && self.as_object()->proto == vm.symbol_proto()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Symbol is not a constructor");   // (new Symbol())
   JsString* symbol = vm.new_symbol(argc > 0 ? args[0] : Value());
   if (!symbol) return false;
   *result = Value::make_string(symbol);
@@ -2369,7 +2369,7 @@ NATIVE(symbol_info) {
   double what = 0;
   vm.to_number(arg_at(args, argc, 1), &what);
   if (what == 4) {   // the primitive itself (valueOf of a symbol or of its wrapper)
-    if (!Vm::is_symbol(v)) return vm.throw_error(ErrorKind::TypeError, "Receiver is not a symbol");
+    if (!Vm::is_symbol(v)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Receiver is not a symbol");
     *result = v;
     return true;
   }
@@ -2377,7 +2377,7 @@ NATIVE(symbol_info) {
     *result = Value::make_bool(Vm::is_symbol(v));
     return true;
   }
-  if (!Vm::is_symbol(v)) return vm.throw_error(ErrorKind::TypeError, "Receiver is not a symbol");
+  if (!Vm::is_symbol(v)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Receiver is not a symbol");
   JsString* s = v.as_string();
   if (what == 1) {
     *result = Value::make_string(vm.symbol_descriptive_string(s));
@@ -2448,7 +2448,7 @@ NATIVE(proto_getter) {
 }
 
 NATIVE(proto_setter) {
-  if (self.is_nullish()) return vm.throw_error(ErrorKind::TypeError, "Object.prototype.__proto__ called on null or undefined");
+  if (self.is_nullish()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Object.prototype.__proto__ called on null or undefined");
   *result = Value();
   const Value proto = arg_at(args, argc, 0);
   if (!self.is_object() || !(proto.is_object() || proto.is_null())) return true;
@@ -2558,8 +2558,8 @@ struct JsonWriter {
     }
     if (Vm::is_callable(value)) return true;
     JsObject* o = value.as_object();
-    if (circular(o)) return vm.throw_error(ErrorKind::TypeError, "Converting circular structure to JSON");
-    if (stack.count() > 512) return vm.throw_error(ErrorKind::RangeError, "JSON nesting is too deep");
+    if (circular(o)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Converting circular structure to JSON");
+    if (stack.count() > 512) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "JSON nesting is too deep");
     stack.push_back(o);
     const uint64_t saved_indent = indent.size();
     indent.append(gap.view());
@@ -2668,7 +2668,7 @@ class JsonReader {
     skip();
     if (!value(out, 0)) return false;
     skip();
-    if (pos_ != text_.size()) return fail();
+    if (pos_ != text_.size()) [[unlikely]] return fail();
     return true;
   }
 
@@ -2714,10 +2714,10 @@ class JsonReader {
   bool hex4(uint32_t* cp) {
     *cp = 0;
     for (int i = 0; i < 4; ++i) {
-      if (pos_ >= text_.size()) return fail();
+      if (pos_ >= text_.size()) [[unlikely]] return fail();
       const char h = text_[pos_];
       const int d = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10 : h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
-      if (d < 0) return fail();
+      if (d < 0) [[unlikely]] return fail();
       *cp = *cp * 16 + static_cast<uint32_t>(d);
       ++pos_;
     }
@@ -2726,19 +2726,19 @@ class JsonReader {
   bool string(String* out) {
     ++pos_;   // the opening quote
     for (;;) {
-      if (pos_ >= text_.size()) return fail();
+      if (pos_ >= text_.size()) [[unlikely]] return fail();
       char c = text_[pos_];
       if (c == '"') {
         ++pos_;
         return true;
       }
-      if (static_cast<uint8_t>(c) < 0x20) return fail();   // (a control character must be escaped)
+      if (static_cast<uint8_t>(c) < 0x20) [[unlikely]] return fail();   // (a control character must be escaped)
       ++pos_;
       if (c != '\\') {
         out->push_back(c);
         continue;
       }
-      if (pos_ >= text_.size()) return fail();
+      if (pos_ >= text_.size()) [[unlikely]] return fail();
       c = text_[pos_];
       switch (c) {
         case '"': case '\\': case '/': out->push_back(c); ++pos_; break;
@@ -2776,7 +2776,7 @@ class JsonReader {
     const uint64_t start = pos_;
     auto digit = [&](uint64_t at) { return at < text_.size() && text_[at] >= '0' && text_[at] <= '9'; };
     if (text_[pos_] == '-') ++pos_;
-    if (!digit(pos_)) return fail();
+    if (!digit(pos_)) [[unlikely]] return fail();
     if (text_[pos_] == '0') {
       ++pos_;
     } else {
@@ -2784,17 +2784,17 @@ class JsonReader {
     }
     if (pos_ < text_.size() && text_[pos_] == '.') {
       ++pos_;
-      if (!digit(pos_)) return fail();
+      if (!digit(pos_)) [[unlikely]] return fail();
       while (digit(pos_)) ++pos_;
     }
     if (pos_ < text_.size() && (text_[pos_] == 'e' || text_[pos_] == 'E')) {
       ++pos_;
       if (pos_ < text_.size() && (text_[pos_] == '+' || text_[pos_] == '-')) ++pos_;
-      if (!digit(pos_)) return fail();
+      if (!digit(pos_)) [[unlikely]] return fail();
       while (digit(pos_)) ++pos_;
     }
     double d;
-    if (!string_to_number(text_.substr(start, pos_ - start), &d)) {
+    if (!string_to_number(text_.substr(start, pos_ - start), &d)) [[unlikely]] {
       pos_ = start;
       return fail();
     }
@@ -2802,7 +2802,7 @@ class JsonReader {
     return true;
   }
   bool value(Value* out, uint32_t depth) {
-    if (depth > 512 || pos_ >= text_.size()) return fail();
+    if (depth > 512 || pos_ >= text_.size()) [[unlikely]] return fail();
     const char c = text_[pos_];
     if (c == '{') {
       JsObject* o = vm_.new_plain();
@@ -2815,11 +2815,11 @@ class JsonReader {
       }
       for (;;) {
         skip();
-        if (pos_ >= text_.size() || text_[pos_] != '"') return fail();
+        if (pos_ >= text_.size() || text_[pos_] != '"') [[unlikely]] return fail();
         String key(vm_.allocator());
         if (!string(&key)) return false;
         skip();
-        if (pos_ >= text_.size() || text_[pos_] != ':') return fail();
+        if (pos_ >= text_.size() || text_[pos_] != ':') [[unlikely]] return fail();
         ++pos_;
         skip();
         Value item;
@@ -2995,9 +2995,9 @@ bool run_source(Vm& vm, StringView source, Value* result) {
   Arena arena(vm.allocator());
   String message(vm.allocator());
   Node* program = parse_program(source, arena, &message);
-  if (!program) return vm.throw_error(ErrorKind::SyntaxError, message.view());
+  if (!program) [[unlikely]] return vm.throw_error(ErrorKind::SyntaxError, message.view());
   FunctionCode* code = nullptr;
-  if (!compile_program(vm, program, &code, &message, false, true)) return vm.throw_error(ErrorKind::SyntaxError, message.view());
+  if (!compile_program(vm, program, &code, &message, false, true)) [[unlikely]] return vm.throw_error(ErrorKind::SyntaxError, message.view());
   JsObject* fn = vm.new_function(code, nullptr, Value());
   return vm.call(Value::make_object(fn), Value::make_object(vm.global()), nullptr, 0, result);
 }
@@ -3011,9 +3011,9 @@ NATIVE(compile_module) {
   String message(vm.allocator());
   ModuleRequests requests(vm.allocator());
   Node* program = parse_module(source->view(), arena, &message, &requests);
-  if (!program) return vm.throw_error(ErrorKind::SyntaxError, message.view());
+  if (!program) [[unlikely]] return vm.throw_error(ErrorKind::SyntaxError, message.view());
   FunctionCode* code = nullptr;
-  if (!compile_program(vm, program, &code, &message)) return vm.throw_error(ErrorKind::SyntaxError, message.view());
+  if (!compile_program(vm, program, &code, &message)) [[unlikely]] return vm.throw_error(ErrorKind::SyntaxError, message.view());
   JsObject* top = vm.new_function(code, nullptr, Value());
   Value module_function;
   if (!vm.call(Value::make_object(top), Value::make_object(vm.global()), nullptr, 0, &module_function)) return false;
@@ -3051,9 +3051,9 @@ NATIVE(global_eval) {
     Arena arena(vm.allocator());
     String message(vm.allocator());
     Node* program = parse_program(code.as_string()->view(), arena, &message);
-    if (!program) return vm.throw_error(ErrorKind::SyntaxError, message.view());
+    if (!program) [[unlikely]] return vm.throw_error(ErrorKind::SyntaxError, message.view());
     FunctionCode* compiled = nullptr;
-    if (!compile_eval_program(vm, program, *direct.code->eval_scopes[direct.index], &compiled, &message)) return vm.throw_error(ErrorKind::SyntaxError, message.view());
+    if (!compile_eval_program(vm, program, *direct.code->eval_scopes[direct.index], &compiled, &message)) [[unlikely]] return vm.throw_error(ErrorKind::SyntaxError, message.view());
     JsObject* fn = vm.new_function(compiled, direct.env, direct.this_value);
     return vm.call(Value::make_object(fn), direct.this_value, nullptr, 0, result);
   }
@@ -3089,7 +3089,7 @@ bool timer_native(Vm& vm, const Value* args, uint32_t argc, Value* result, bool 
     source.append("\n})");
     if (!run_source(vm, source.view(), &callback)) return false;
   }
-  if (!Vm::is_callable(callback)) return vm.throw_error(ErrorKind::TypeError, repeat ? "setInterval needs a function" : "setTimeout needs a function");
+  if (!Vm::is_callable(callback)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, repeat ? "setInterval needs a function" : "setTimeout needs a function");
   double delay = 0;
   if (argc > 1 && !vm.to_number(args[1], &delay)) return false;
   *result = num_value(vm.add_timer(callback, delay, repeat ? (delay == delay && delay >= 0 ? delay : 0) : -1, argc > 2 ? args + 2 : nullptr, argc > 2 ? argc - 2 : 0));
@@ -3126,7 +3126,7 @@ NATIVE(date_ctor) {
 
 bool date_time(Vm& vm, const Value& self, double* t) {
   Value v;
-  if (!self.is_object() || !vm.get_named(self, "__t", &v) || !v.is_number()) return vm.throw_error(ErrorKind::TypeError, "this is not a Date object");
+  if (!self.is_object() || !vm.get_named(self, "__t", &v) || !v.is_number()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "this is not a Date object");
   *t = v.u.number;
   return true;
 }

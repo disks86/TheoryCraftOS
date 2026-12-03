@@ -78,7 +78,7 @@ bool make_plan(const VegaDrawRequest& r, Plan* p) {
   if (r.target_count == 0 || r.target_count > kMaxColorTargets || r.target_count > r.pixel_info.color_outputs) return false;
   if (r.width == 0 || r.height == 0 || r.width > 16384 || r.height > 16384 || r.vertex_code.size() == 0 || r.pixel_code.size() == 0 || r.vertex_data.size() == 0 || r.vertex_stride == 0) return false;
   if (r.vertex_info.const_rows * 4ull > r.vertex_constants.size() || r.pixel_info.const_rows * 4ull > r.pixel_constants.size() || r.vertex_constants.size() > kConstantBytes / 4 ||
-      r.pixel_constants.size() > kConstantBytes / 4)
+      r.pixel_constants.size() > kConstantBytes / 4) [[unlikely]]
     return false;
   TileLayout layout;
   if (!layout_of(r.target_tile_index, &layout) || AmdVegaDraw::target_pitch(r) == 0) return false;
@@ -195,7 +195,7 @@ bool AmdVegaDraw::draw(AmdVegaM& card, const VegaDrawRequest& r, uint64_t area_o
   if (staging.size() < p.total || pixels.size() < target_bytes(r) || (depth.size() != 0 && depth.size() < depth_bytes(r)) || (stencil.size() != 0 && stencil.size() < stencil_bytes(r)) || area_offset > card.layout().framebuffer_bytes || p.total > card.layout().framebuffer_bytes - area_offset) return false;
   if (extra_pixels.size() != r.target_count - 1) return false;
   for (const ByteView& extra : extra_pixels)
-    if (extra.size() < target_bytes(r)) return false;
+    if (extra.size() < target_bytes(r)) [[unlikely]] return false;
   const uint32_t vertex_count = r.indices.size() != 0 ? static_cast<uint32_t>(r.indices.size()) : r.vertex_count;
   if (vertex_count == 0 || vertex_count % 3 != 0 || r.indices.size() > 0x10000000u) return false;
   const uint64_t base = card.framebuffer_gpu_address() + area_offset;
@@ -275,7 +275,7 @@ bool AmdVegaDraw::draw(AmdVegaM& card, const VegaDrawRequest& r, uint64_t area_o
     put_words(p.table + abi::kImageOffset + i * abi::kImageBytes, ArrayView<const uint32_t>(iw, 8));
     put_words(p.table + abi::kSamplerOffset + i * abi::kSamplerBytes, ArrayView<const uint32_t>(sw, 4));
   }
-  if (!w.ok() || !card.upload(ConstByteView(staging.data(), p.total), area_offset)) return false;
+  if (!w.ok() || !card.upload(ConstByteView(staging.data(), p.total), area_offset)) [[unlikely]] return false;
 
   // the stream
   DrawState s;
@@ -313,7 +313,7 @@ bool AmdVegaDraw::draw(AmdVegaM& card, const VegaDrawRequest& r, uint64_t area_o
   }
   uint32_t stream[AmdVegaM::kIbDwords / 2];
   Pm4Writer out(ArrayView<uint32_t>(stream, AmdVegaM::kIbDwords / 2));
-  if (!emit_draw(out, s) || !out.ok()) return false;
+  if (!emit_draw(out, s) || !out.ok()) [[unlikely]] return false;
   if (!card.submit_graphics(out.words())) return false;
   if (!card.download(ByteView(pixels.data(), target_bytes(r)), area_offset + p.target)) return false;
   for (uint32_t n = 1; n < r.target_count; ++n)

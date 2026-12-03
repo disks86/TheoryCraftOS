@@ -53,7 +53,7 @@ Instruction at(ConstByteView program, uint32_t index) {
 // `size` bytes at `offset` of `from`, big endian (as packets are). False if they are not all there.
 bool load_from(ConstByteView from, uint64_t offset, uint32_t size, uint32_t* out) {
   ConstByteView bytes;
-  if (offset > from.size() || size > from.size() - offset) return false;
+  if (offset > from.size() || size > from.size() - offset) [[unlikely]] return false;
   bytes = from.subview(offset, size);
   uint32_t v = 0;
   for (const uint8_t b : bytes) v = v << 8 | b;

@@ -565,7 +565,7 @@ bool DeviceRenderer2D::draw_mask_textured(const MaskView& mask, int64_t ddx, int
   uint32_t sx = 0, sy = 0;
   if (small) {
     if (!sheet_slot(static_cast<uint32_t>(w), static_cast<uint32_t>(h), &sx, &sy)) return false;
-  } else if (!prepare_rows(w * h)) {
+  } else if (!prepare_rows(w * h)) [[unlikely]] {
     return false;
   }
   for (uint64_t j = 0; j < h; ++j) {
@@ -595,7 +595,7 @@ bool DeviceRenderer2D::draw_textured_corners(IImage& image, const float xs[4], c
   const TexturedVertex tl{{xs[0], ys[0], 0}, {u0, v0}}, tr{{xs[1], ys[1], 0}, {u1, v0}}, br{{xs[2], ys[2], 0}, {u1, v1}}, bl{{xs[3], ys[3], 0}, {u0, v1}};
   const TexturedVertex quad[6] = {tl, tr, br, tl, br, bl};
   const ArrayView<TexturedVertex> mapped = texture_vertices_->map().cast<TexturedVertex>();
-  if (mapped.size() < 6) return false;
+  if (mapped.size() < 6) [[unlikely]] return false;
   mapped.copy_from(ArrayView<const TexturedVertex>(quad, 6));
   texture_vertices_->unmap();
 
@@ -662,7 +662,7 @@ bool DeviceRenderer2D::draw_image_transformed(const Surface& s, const Rect2D& re
   if (sx0 >= sx1 || sy0 >= sy1) return true;
   const uint32_t w = static_cast<uint32_t>(sx1 - sx0), h = static_cast<uint32_t>(sy1 - sy0);
   const uint64_t count = uint64_t{w} * h;
-  if (!prepare_rows(count)) return false;
+  if (!prepare_rows(count)) [[unlikely]] return false;
   const ArrayView<uint32_t> rows = texture_rows_.first(count);
   for (uint32_t j = 0; j < h; ++j) {
     const ArrayView<const uint32_t> from = ArrayView<const uint32_t>(s.row(static_cast<uint32_t>(sy0) + j), s.width).subview(static_cast<uint64_t>(sx0), w);
@@ -1217,7 +1217,7 @@ bool DeviceRenderer2D::fill_conic_gradient(const Rect2D& rect, Vec2 center, floa
 }
 
 bool DeviceRenderer2D::push_clip_rect(const Rect2D& rect) {
-  if (clip_depth_ >= kMaxClipDepth) {
+  if (clip_depth_ >= kMaxClipDepth) [[unlikely]] {
     ++clip_overflow_;
     apply_clip();
     return false;
@@ -1261,7 +1261,7 @@ void DeviceRenderer2D::pop_clip() {
 }
 
 bool DeviceRenderer2D::push_layer(const Rect2D& bounds, uint8_t opacity) {
-  if (layer_depth_ >= kMaxLayerDepth) {
+  if (layer_depth_ >= kMaxLayerDepth) [[unlikely]] {
     ++layer_overflow_;
     return false;
   }
@@ -1320,7 +1320,7 @@ bool DeviceRenderer2D::open_group(const Rect2D& bounds, bool detached) {
   if (!b.width || !b.height || uint64_t{b.width} * b.height > (uint64_t{1} << 24)) return false;
   if (!submit_pending()) return false;   // (what was drawn so far goes to the parent first)
   IImage* image = device_.create_image({{b.width, b.height}, Format::B8G8R8A8Unorm, kImageColorAttachment | kImageSampled});
-  if (!image) return false;
+  if (!image) [[unlikely]] return false;
   commands_->begin();
   RenderPassBegin pass;   // (clears to transparent black)
   pass.color = image;
@@ -1388,7 +1388,7 @@ bool DeviceRenderer2D::begin_retained(uint64_t key, const Rect2D& bounds, const 
       }
     }
     IImage* image = device_.create_image({{bounds.width, bounds.height}, Format::B8G8R8A8Unorm, kImageColorAttachment | kImageSampled});
-    if (!image) return false;
+    if (!image) [[unlikely]] return false;
     commands_->begin();
     RenderPassBegin pass;   // (transparent black until it is drawn)
     pass.color = image;
@@ -1573,7 +1573,7 @@ bool DeviceRenderer2D::push_exact_clip(const Rect2D& rect, const raster::RRect* 
     ++mask_hits_;
   } else {
     ++mask_misses_;
-    if (!prepare_rows(count)) return false;
+    if (!prepare_rows(count)) [[unlikely]] return false;
     const ArrayView<uint32_t> rows = texture_rows_.first(count);
     for (uint32_t j = 0; j < b.height; ++j) {
       const int32_t y = b.y + static_cast<int32_t>(j);
@@ -1587,7 +1587,7 @@ bool DeviceRenderer2D::push_exact_clip(const Rect2D& rect, const raster::RRect* 
     }
     image = device_.create_image({{b.width, b.height}, Format::B8G8R8A8Unorm, kImageSampled});
     if (!image) return false;
-    if (!image->write_pixels(ArrayView<const uint32_t>(texture_rows_.data(), count))) {
+    if (!image->write_pixels(ArrayView<const uint32_t>(texture_rows_.data(), count))) [[unlikely]] {
       device_.destroy_image(image);
       return false;
     }
@@ -1609,7 +1609,7 @@ bool DeviceRenderer2D::pass_to(IImage* dest, uint32_t w, uint32_t h, IImage* sou
   const TexturedVertex tl{{0, 0, 0}, {0, 0}}, tr{{fw, 0, 0}, {1, 0}}, br{{fw, fh, 0}, {1, 1}}, bl{{0, fh, 0}, {0, 1}};
   const TexturedVertex quad[6] = {tl, tr, br, tl, br, bl};
   const ArrayView<TexturedVertex> mapped = texture_vertices_->map().cast<TexturedVertex>();
-  if (mapped.size() < 6) return false;
+  if (mapped.size() < 6) [[unlikely]] return false;
   mapped.copy_from(ArrayView<const TexturedVertex>(quad, 6));
   texture_vertices_->unmap();
   commands_->begin();
@@ -1636,7 +1636,7 @@ bool DeviceRenderer2D::filter_pass(IPipeline* pipeline, void* constants, uint32_
   Group& g = groups_[group_depth_ - 1];
   const uint32_t w = g.bounds.width, h = g.bounds.height;
   IImage* dest = device_.create_image({{w, h}, Format::B8G8R8A8Unorm, kImageColorAttachment | kImageSampled});
-  if (!dest) return false;
+  if (!dest) [[unlikely]] return false;
   if (!pass_to(dest, w, h, g.image, pipeline, constants, size, Filter::Linear, true)) {
     device_.destroy_image(dest);
     return false;
@@ -1778,7 +1778,7 @@ bool DeviceRenderer2D::copy_rect(const Rect2D& source, int32_t dest_x, int32_t d
   if (!src.width || !src.height) return true;
   if (!submit_pending() || !images_[back_]) return false;
   ArrayView<uint32_t> frame = allocate_view<uint32_t>(allocator_, uint64_t{extent_.width} * extent_.height);
-  if (frame.empty()) return false;
+  if (frame.empty()) [[unlikely]] return false;
   bool ok = images_[back_]->read_pixels(frame);
   if (ok) {
     Surface snapshot;

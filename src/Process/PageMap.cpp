@@ -32,7 +32,7 @@ void PageMap::free_tree(Node* node, uint32_t level) {
 
 PageMap::Node* PageMap::new_node() {
   Node* node = static_cast<Node*>(allocator_.allocate(sizeof(Node)));
-  if (!node) return nullptr;
+  if (!node) [[unlikely]] return nullptr;
   for (void*& entry : node->entries) entry = nullptr;
   node->used = 0;
   return node;

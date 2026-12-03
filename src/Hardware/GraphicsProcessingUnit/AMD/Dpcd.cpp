@@ -57,7 +57,7 @@ bool Dpcd::LinkStatus::channel_eq_ok(uint32_t lanes) const {
 
 bool Dpcd::parse_capabilities(ConstByteView receiver, uint8_t edp_revision, ConstByteView edp_rates, Capabilities* out) {
   *out = Capabilities();
-  if (receiver.size() < kReceiverBytes) return false;
+  if (receiver.size() < kReceiverBytes) [[unlikely]] return false;
   Capabilities c;
   c.revision = receiver[kRevision];
   c.max_link_rate_code = receiver[kMaxLinkRate];
@@ -91,7 +91,7 @@ bool Dpcd::parse_capabilities(ConstByteView receiver, uint8_t edp_revision, Cons
 
 bool Dpcd::parse_link_status(ConstByteView status, LinkStatus* out) {
   *out = LinkStatus();
-  if (status.size() < kStatusBytes) return false;
+  if (status.size() < kStatusBytes) [[unlikely]] return false;
   out->sink_count_raw = status[0];
   out->irq_vector = status[1];
   out->lane_status[0] = status[2];

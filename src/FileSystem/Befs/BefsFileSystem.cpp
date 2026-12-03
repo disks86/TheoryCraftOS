@@ -65,7 +65,7 @@ class Owned {
 // Reads `count` (2, 4 or 8) little-endian bytes at `at`; false if they are not inside `data`.
 bool field(ConstByteView data, uint64_t at, uint32_t count, uint64_t* value) {
   ConstByteView part;
-  if (!data.try_subview(at, count, &part)) return false;
+  if (!data.try_subview(at, count, &part)) [[unlikely]] return false;
   ByteReader in(part);
   *value = count == 2 ? in.le16() : count == 4 ? in.le32() : in.le64();
   return in.ok();
@@ -122,7 +122,7 @@ class BefsFileSystem::File final : public IFile {
     *transferred = 0;
     Inode inode;
     Status s = fs_.read_inode(inode_block_, &inode);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     const uint64_t length = length_of(inode);
     if (offset >= length || buffer.empty()) return Status::Ok;
     uint64_t count = length - offset;
@@ -131,7 +131,7 @@ class BefsFileSystem::File final : public IFile {
       buffer.first(count).copy_from(ConstByteView(inode.link).subview(offset, count));
     } else {
       s = fs_.read_stream(inode, offset, buffer.first(count));
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
     }
     *transferred = count;
     return Status::Ok;
@@ -139,21 +139,21 @@ class BefsFileSystem::File final : public IFile {
   Status write(uint64_t offset, ConstByteView data, uint64_t* transferred) override {
     kernel::ScopedRecursiveMutex lock(fs_.mutex_);
     *transferred = 0;
-    if (!writable_) return Status::ReadOnly;
+    if (!writable_) [[unlikely]] return Status::ReadOnly;
     Status s = fs_.writable();
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     if (data.empty()) return Status::Ok;
     Inode inode;
     s = fs_.read_inode(inode_block_, &inode);
-    if (s != Status::Ok) return s;
-    if (!inode.is_regular()) return Status::Unsupported;
+    if (s != Status::Ok) [[unlikely]] return s;
+    if (!inode.is_regular()) [[unlikely]] return Status::Unsupported;
     const uint64_t end = offset + data.size();
-    if (end < offset || end > fs_.max_file_size()) return Status::NoSpace;
+    if (end < offset || end > fs_.max_file_size()) [[unlikely]] return Status::NoSpace;
     const uint64_t wanted_blocks = (end + fs_.block_size_ - 1) >> fs_.block_shift_, mapped = mapped_blocks(inode, fs_.block_shift_);
-    if (wanted_blocks > mapped && wanted_blocks - mapped > fs_.block_count_ - fs_.used_blocks_) return Status::NoSpace;  // (a write that cannot fit changes nothing)
+    if (wanted_blocks > mapped && wanted_blocks - mapped > fs_.block_count_ - fs_.used_blocks_) [[unlikely]] return Status::NoSpace;  // (a write that cannot fit changes nothing)
     if (offset > inode.size) {  // a gap: the file first grows to where the data starts (zeros, with the new blocks)
       s = fs_.resize_file(inode_block_, offset);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
     }
     // The data goes through the journal with the changes to the file's blocks, so a crash leaves each piece either old or new. A piece is
     // as many blocks as a transaction holds with room for the bookkeeping; if one turns out not to fit, the pieces get smaller.
@@ -168,7 +168,7 @@ class BefsFileSystem::File final : public IFile {
         piece_blocks /= 2;
         continue;
       }
-      if (s != Status::Ok) return s;  // (*transferred says how much of it did get written)
+      if (s != Status::Ok) [[unlikely]] return s;  // (*transferred says how much of it did get written)
       done += length;
       *transferred = done;
     }
@@ -176,9 +176,9 @@ class BefsFileSystem::File final : public IFile {
   }
   Status resize(uint64_t new_size) override {
     kernel::ScopedRecursiveMutex lock(fs_.mutex_);
-    if (!writable_) return Status::ReadOnly;
+    if (!writable_) [[unlikely]] return Status::ReadOnly;
     Status s = fs_.writable();
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     return fs_.resize_file(inode_block_, new_size);
   }
   Status flush() override {
@@ -234,11 +234,11 @@ class BefsFileSystem::Directory final : public IDirectory {
       while (index_ < node_.count) {
         ConstByteView key;
         uint64_t inode_block = 0;
-        if (!node_key(node_, index_, &key) || !node_value(node_, index_, &inode_block)) return Status::Corrupt;
+        if (!node_key(node_, index_, &key) || !node_value(node_, index_, &inode_block)) [[unlikely]] return Status::Corrupt;
         ++index_;
         if (is_dot_or_dotdot(key)) continue;
         FixedString<kMaxNameLength + 1> name;
-        if (!name.assign(StringView(key))) return Status::Corrupt;
+        if (!name.assign(StringView(key))) [[unlikely]] return Status::Corrupt;
         Inode child;
         const Status s = fs_.read_inode(inode_block, &child);
         if (s != Status::Ok) return s;
@@ -252,7 +252,7 @@ class BefsFileSystem::Directory final : public IDirectory {
       }
       const Status s = fs_.read_node(inode_, tree_, node_.right, buffer_, &node_);
       if (s != Status::Ok) return s;
-      if (!node_.leaf()) return Status::Corrupt;
+      if (!node_.leaf()) [[unlikely]] return Status::Corrupt;
       index_ = 0;
     }
   }
@@ -270,7 +270,7 @@ class BefsFileSystem::Directory final : public IDirectory {
     uint64_t at = tree_.root;
     for (uint32_t depth = 0; depth < kMaxDepth; ++depth) {
       const Status s = fs_.read_node(inode_, tree_, at, buffer_, &node_);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       if (node_.leaf()) {
         index_ = 0;
         hops_ = 0;
@@ -278,7 +278,7 @@ class BefsFileSystem::Directory final : public IDirectory {
       }
       if (node_.count == 0) {
         at = node_.overflow;
-      } else if (!node_value(node_, 0, &at)) {
+      } else if (!node_value(node_, 0, &at)) [[unlikely]] {
         return Status::Corrupt;
       }
     }
@@ -287,12 +287,12 @@ class BefsFileSystem::Directory final : public IDirectory {
   // The tree changed: read the directory's inode and tree again and go on after the last name given out.
   Status refresh() {
     Status s = fs_.read_inode(inode_.block, &inode_);
-    if (s != Status::Ok) return s;
-    if (!inode_.is_directory()) return Status::Corrupt;
+    if (s != Status::Ok) [[unlikely]] return s;
+    if (!inode_.is_directory()) [[unlikely]] return Status::Corrupt;
     Tree tree;
     s = fs_.open_tree(inode_, &tree);
-    if (s != Status::Ok) return s;
-    if (tree.node_size != tree_.node_size) return Status::Corrupt;
+    if (s != Status::Ok) [[unlikely]] return s;
+    if (tree.node_size != tree_.node_size) [[unlikely]] return Status::Corrupt;
     tree_ = tree;
     epoch_ = fs_.tree_epoch_;
     hops_ = 0;
@@ -351,22 +351,22 @@ class BefsFileSystem::NodeEdit {
   Status load(ConstByteView node) {
     uint64_t c = 0, k = 0;
     if (!field(node, 0, 8, &left) || !field(node, 8, 8, &right) || !field(node, 16, 8, &overflow) || !field(node, 24, 2, &c) ||
-        !field(node, 26, 2, &k))
+        !field(node, 26, 2, &k)) [[unlikely]]
       return Status::Corrupt;
     const uint64_t ends_at = (uint64_t{kNodeHeaderSize} + k + 7) & ~uint64_t{7};
     const uint64_t values_at = ends_at + c * 2;
-    if (c > capacity_ || k > keys_.size() || values_at + c * 8 > node.size()) return Status::Corrupt;
+    if (c > capacity_ || k > keys_.size() || values_at + c * 8 > node.size()) [[unlikely]] return Status::Corrupt;
     uint64_t previous = 0;
     for (uint32_t i = 0; i < c; ++i) {
       uint64_t end = 0, v = 0;
-      if (!field(node, ends_at + uint64_t{i} * 2, 2, &end) || !field(node, values_at + uint64_t{i} * 8, 8, &v)) return Status::Corrupt;
-      if (end < previous || end > k) return Status::Corrupt;
+      if (!field(node, ends_at + uint64_t{i} * 2, 2, &end) || !field(node, values_at + uint64_t{i} * 8, 8, &v)) [[unlikely]] return Status::Corrupt;
+      if (end < previous || end > k) [[unlikely]] return Status::Corrupt;
       ends_[i] = static_cast<uint32_t>(end);
       values_[i] = v;
       previous = end;
     }
     ConstByteView keys;
-    if (!node.try_subview(kNodeHeaderSize, k, &keys)) return Status::Corrupt;
+    if (!node.try_subview(kNodeHeaderSize, k, &keys)) [[unlikely]] return Status::Corrupt;
     if (k) keys_.first(k).copy_from(keys);
     count_ = static_cast<uint32_t>(c);
     keys_size_ = static_cast<uint32_t>(k);
@@ -404,7 +404,7 @@ class BefsFileSystem::NodeEdit {
     count_ = n;
   }
   Status store(ByteView out) const {
-    if (out.size() != node_size_ || !fits()) return Status::Corrupt;
+    if (out.size() != node_size_ || !fits()) [[unlikely]] return Status::Corrupt;
     out.fill(0);
     ByteWriter w{out};
     w.le64(left);
@@ -433,9 +433,9 @@ class BefsFileSystem::NodeEdit {
 Status BefsFileSystem::mount(allocators::IAllocator& allocator, hardware::IStorageDevice& device, uint64_t first_block,
                              UniquePointer<IFileSystem>* result) {
   UniquePointer<IFileSystem> fs = UniquePointer<IFileSystem>::make_as<BefsFileSystem>(allocator, allocator, device, first_block);
-  if (!fs) return Status::OutOfMemory;
+  if (!fs) [[unlikely]] return Status::OutOfMemory;
   const Status s = static_cast<BefsFileSystem*>(fs.get())->init();
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   *result = util::move(fs);
   return Status::Ok;
 }
@@ -455,17 +455,17 @@ BefsFileSystem::~BefsFileSystem() {
 Status BefsFileSystem::init() {
   const hardware::StorageInfo storage = device_.info();
   device_block_size_ = storage.block_size;
-  if (device_block_size_ == 0 || (device_block_size_ & (device_block_size_ - 1)) != 0 || first_block_ >= storage.block_count)
+  if (device_block_size_ == 0 || (device_block_size_ & (device_block_size_ - 1)) != 0 || first_block_ >= storage.block_count) [[unlikely]]
     return Status::InvalidArgument;
-  if (storage.block_count > ~uint64_t{0} / device_block_size_) return Status::InvalidArgument;
+  if (storage.block_count > ~uint64_t{0} / device_block_size_) [[unlikely]] return Status::InvalidArgument;
   volume_bytes_ = (storage.block_count - first_block_) * device_block_size_;
   block_ = allocate_view<uint8_t>(allocator_, device_block_size_);
-  if (block_.empty()) return Status::OutOfMemory;
+  if (block_.empty()) [[unlikely]] return Status::OutOfMemory;
 
   Status s = parse_super();
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   scratch_ = allocate_view<uint8_t>(allocator_, uint64_t{block_size_} * 2);
-  if (scratch_.empty()) return Status::OutOfMemory;
+  if (scratch_.empty()) [[unlikely]] return Status::OutOfMemory;
 
   // A volume that was not shut down cleanly: put the logged blocks where they belong first (that can change the root, even the super
   // block). Without that the volume can be read only as it is.
@@ -477,14 +477,14 @@ Status BefsFileSystem::init() {
       replay_failed = true;
     } else if (touched) {
       s = parse_super();
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
     }
   }
 
   Inode root;
   s = read_inode(root_block_, &root);
-  if (s != Status::Ok) return s;
-  if (!root.is_directory()) return Status::Corrupt;
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (!root.is_directory()) [[unlikely]] return Status::Corrupt;
 
   // Writable only for a clean volume (nothing in the log) on a device that can be written, with a log and a bitmap we understand.
   if (!storage.read_only && !replay_failed && volume_flags_ == kVolumeClean && log_start_ == log_end_ && log_usable_ && group_shift_ <= 16 &&
@@ -494,7 +494,7 @@ Status BefsFileSystem::init() {
       bitmap_ = allocate_view<uint8_t>(allocator_, block_size_);
       zeros_ = allocate_view<uint8_t>(allocator_, block_size_);
       tx_ = allocate_view<TxBlock>(allocator_, kTxHard);
-      if (bitmap_.empty() || zeros_.empty() || tx_.empty()) return Status::OutOfMemory;
+      if (bitmap_.empty() || zeros_.empty() || tx_.empty()) [[unlikely]] return Status::OutOfMemory;
       zeros_.fill(0);
       writable_ = check_bitmap() == Status::Ok;
     }
@@ -507,38 +507,38 @@ Status BefsFileSystem::init() {
 Status BefsFileSystem::parse_super() {
   uint8_t raw[kSuperSize];
   Status s = read_bytes(kSuperOffset, ByteView(raw));
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   ByteReader in{ConstByteView(raw)};
   ConstByteView name = in.take(32);
-  if (in.le32() != kSuperMagic1) return Status::Corrupt;
+  if (in.le32() != kSuperMagic1) [[unlikely]] return Status::Corrupt;
   const uint32_t order = in.le32();
-  if (order == kByteOrderBig) return Status::Unsupported;
-  if (order != kByteOrderLittle) return Status::Corrupt;
+  if (order == kByteOrderBig) [[unlikely]] return Status::Unsupported;
+  if (order != kByteOrderLittle) [[unlikely]] return Status::Corrupt;
   block_size_ = in.le32();
   block_shift_ = in.le32();
   block_count_ = in.le64();
   used_blocks_ = in.le64();
   const uint32_t inode_size = in.le32();
-  if (in.le32() != kSuperMagic2) return Status::Corrupt;
+  if (in.le32() != kSuperMagic2) [[unlikely]] return Status::Corrupt;
   bitmap_groups_field_ = in.le32();
   group_shift_ = in.le32();
   group_count_ = in.le32();
   volume_flags_ = in.le32();
   uint32_t group = 0;
   uint16_t start = 0, length = 0;
-  if (read_run(&in, &group, &start, &length) != Status::Ok) return Status::Corrupt;
+  if (read_run(&in, &group, &start, &length) != Status::Ok) [[unlikely]] return Status::Corrupt;
   const Run log_run{group, start, length};
   log_start_ = in.le64();
   log_end_ = in.le64();
-  if (in.le32() != kSuperMagic3) return Status::Corrupt;
-  if (read_run(&in, &group, &start, &length) != Status::Ok) return Status::Corrupt;
+  if (in.le32() != kSuperMagic3) [[unlikely]] return Status::Corrupt;
+  if (read_run(&in, &group, &start, &length) != Status::Ok) [[unlikely]] return Status::Corrupt;
   root_run_ = Run{group, start, length};
-  if (block_size_ < 1024 || block_size_ > 8192 || block_shift_ > 13 || (1u << block_shift_) != block_size_) return Status::Corrupt;
-  if (block_count_ == 0 || block_count_ > (uint64_t{1} << 50) || used_blocks_ > block_count_) return Status::Corrupt;
-  if (inode_size < kInodeBytes || inode_size > (1u << 16)) return Status::Corrupt;
+  if (block_size_ < 1024 || block_size_ > 8192 || block_shift_ > 13 || (1u << block_shift_) != block_size_) [[unlikely]] return Status::Corrupt;
+  if (block_count_ == 0 || block_count_ > (uint64_t{1} << 50) || used_blocks_ > block_count_) [[unlikely]] return Status::Corrupt;
+  if (inode_size < kInodeBytes || inode_size > (1u << 16)) [[unlikely]] return Status::Corrupt;
   inode_size_ = inode_size;
-  if (group_shift_ > 40 || group_count_ == 0 || group_count_ > (1u << 20)) return Status::Corrupt;
-  if (!run_to_block(root_run_, &root_block_)) return Status::Corrupt;
+  if (group_shift_ > 40 || group_count_ == 0 || group_count_ > (1u << 20)) [[unlikely]] return Status::Corrupt;
+  if (!run_to_block(root_run_, &root_block_)) [[unlikely]] return Status::Corrupt;
 
   // The log is a ring of blocks; the positions are block numbers in it.
   log_usable_ = run_to_block(log_run, &log_first_) && log_run.length >= kMinLogBlocks && log_start_ < log_run.length && log_end_ < log_run.length;
@@ -567,7 +567,7 @@ FileSystemInfo BefsFileSystem::info() const {
 }
 
 Status BefsFileSystem::raw_read(uint64_t offset, ByteView out) {
-  if (offset > volume_bytes_ || out.size() > volume_bytes_ - offset) return Status::Corrupt;
+  if (offset > volume_bytes_ || out.size() > volume_bytes_ - offset) [[unlikely]] return Status::Corrupt;
   uint64_t absolute = first_block_ * device_block_size_ + offset;
   uint64_t done = 0;
   while (done < out.size()) {
@@ -576,14 +576,14 @@ Status BefsFileSystem::raw_read(uint64_t offset, ByteView out) {
     const uint64_t left = out.size() - done;
     if (within == 0 && left >= device_block_size_) {  // whole blocks straight into the caller's buffer
       const uint64_t bytes = left / device_block_size_ * device_block_size_;
-      if (!device_.read(block, out.subview(done, bytes))) return Status::IoError;
+      if (!device_.read(block, out.subview(done, bytes))) [[unlikely]] return Status::IoError;
       done += bytes;
       absolute += bytes;
       continue;
     }
     if (block_number_ != block) {
       block_number_ = ~uint64_t{0};
-      if (!device_.read(block, block_)) return Status::IoError;
+      if (!device_.read(block, block_)) [[unlikely]] return Status::IoError;
       block_number_ = block;
     }
     uint64_t take = device_block_size_ - within;
@@ -610,7 +610,7 @@ Status BefsFileSystem::read_bytes(uint64_t offset, ByteView out) {
 
 // Writes to the medium, a device block at a time (the ones only partly covered are read first).
 Status BefsFileSystem::raw_write(uint64_t offset, ConstByteView data) {
-  if (offset > volume_bytes_ || data.size() > volume_bytes_ - offset) return Status::Corrupt;
+  if (offset > volume_bytes_ || data.size() > volume_bytes_ - offset) [[unlikely]] return Status::Corrupt;
   uint64_t absolute = first_block_ * device_block_size_ + offset;
   uint64_t done = 0;
   block_number_ = ~uint64_t{0};
@@ -620,16 +620,16 @@ Status BefsFileSystem::raw_write(uint64_t offset, ConstByteView data) {
     const uint64_t left = data.size() - done;
     if (within == 0 && left >= device_block_size_) {
       const uint64_t bytes = left / device_block_size_ * device_block_size_;
-      if (!device_.write(block, data.subview(done, bytes))) return Status::IoError;
+      if (!device_.write(block, data.subview(done, bytes))) [[unlikely]] return Status::IoError;
       done += bytes;
       absolute += bytes;
       continue;
     }
-    if (!device_.read(block, block_)) return Status::IoError;
+    if (!device_.read(block, block_)) [[unlikely]] return Status::IoError;
     uint64_t take = device_block_size_ - within;
     if (take > left) take = left;
     block_.subview(within, take).copy_from(data.subview(done, take));
-    if (!device_.write(block, block_)) return Status::IoError;
+    if (!device_.write(block, block_)) [[unlikely]] return Status::IoError;
     done += take;
     absolute += take;
   }
@@ -646,23 +646,23 @@ bool BefsFileSystem::run_to_block(const Run& run, uint64_t* block) const {
 }
 
 Status BefsFileSystem::read_inode(uint64_t block, Inode* inode) {
-  if (block >= block_count_) return Status::Corrupt;
+  if (block >= block_count_) [[unlikely]] return Status::Corrupt;
   uint8_t raw[kInodeBytes];
   Status s = read_bytes(block << block_shift_, ByteView(raw));
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   ByteReader in{ConstByteView(raw)};
-  if (in.le32() != kInodeMagic) return Status::Corrupt;
+  if (in.le32() != kInodeMagic) [[unlikely]] return Status::Corrupt;
   uint32_t group = 0;
   uint16_t start = 0, length = 0;
   read_run(&in, &group, &start, &length);
   uint64_t self = 0;
-  if (!run_to_block(Run{group, start, length}, &self) || self != block) return Status::Corrupt;
+  if (!run_to_block(Run{group, start, length}, &self) || self != block) [[unlikely]] return Status::Corrupt;
   in.skip(8);  // owner
   Inode result;
   result.block = block;
   result.mode = in.le32();
   result.flags = in.le32();
-  if (!in.ok() || !(result.flags & kInodeInUse)) return Status::Corrupt;
+  if (!in.ok() || !(result.flags & kInodeInUse)) [[unlikely]] return Status::Corrupt;
   result.created_time = in.le64();
   result.modified_time = in.le64();
   in.seek(44);
@@ -674,7 +674,7 @@ Status BefsFileSystem::read_inode(uint64_t block, Inode* inode) {
   in.seek(72);  // the data stream, or a short link
   if ((result.mode & kTypeMask) == kTypeLink && !(result.flags & kLongSymlink)) {
     ConstByteView text = in.take(kInlineLink);
-    if (!in.ok()) return Status::Corrupt;
+    if (!in.ok()) [[unlikely]] return Status::Corrupt;
     uint32_t length_of_text = 0;
     while (length_of_text < kInlineLink && text[length_of_text] != 0) ++length_of_text;
     ByteView(result.link).copy_from(text);
@@ -691,7 +691,7 @@ Status BefsFileSystem::read_inode(uint64_t block, Inode* inode) {
     read_run(&in, &result.double_indirect.group, &result.double_indirect.start, &result.double_indirect.length);
     result.max_double = in.le64();
     result.size = in.le64();
-    if (!in.ok() || result.size > (uint64_t{1} << 62)) return Status::Corrupt;
+    if (!in.ok() || result.size > (uint64_t{1} << 62)) [[unlikely]] return Status::Corrupt;
   }
   *inode = result;
   return Status::Ok;
@@ -704,7 +704,7 @@ Status BefsFileSystem::consider(Seek* seek, const Run& run) {
     return Status::Ok;
   }
   uint64_t first = 0;
-  if (!run_to_block(run, &first)) return Status::Corrupt;
+  if (!run_to_block(run, &first)) [[unlikely]] return Status::Corrupt;
   const uint64_t into = seek->want - seek->skipped;
   if (into < run.length) {
     seek->found = true;
@@ -720,10 +720,10 @@ Status BefsFileSystem::consider(Seek* seek, const Run& run) {
 // of data runs. Each depth reads into its own half of scratch_.
 Status BefsFileSystem::walk_array(Seek* seek, const Run& array, uint32_t depth) {
   uint64_t first = 0;
-  if (!run_to_block(array, &first)) return Status::Corrupt;
+  if (!run_to_block(array, &first)) [[unlikely]] return Status::Corrupt;
   const ByteView level = scratch_.subview((depth - 1) * uint64_t{block_size_}, block_size_);
   for (uint32_t b = 0; b < array.length; ++b) {
-    if (seek->budget == 0) return Status::Corrupt;
+    if (seek->budget == 0) [[unlikely]] return Status::Corrupt;
     --seek->budget;
     Status s = read_bytes((first + b) << block_shift_, level);
     if (s != Status::Ok) return s;
@@ -759,7 +759,7 @@ Status BefsFileSystem::locate(const Inode& inode, uint64_t file_block, uint64_t*
   if (!seek.found && !seek.ended && inode.indirect.length) s = walk_array(&seek, inode.indirect, 1);
   if (s == Status::Ok && !seek.found && !seek.ended && inode.double_indirect.length) s = walk_array(&seek, inode.double_indirect, 2);
   if (s != Status::Ok) return s;
-  if (!seek.found) return Status::Corrupt;  // the size claims more than the block table maps
+  if (!seek.found) [[unlikely]] return Status::Corrupt;  // the size claims more than the block table maps
   *block = seek.block;
   *left = seek.left;
   return Status::Ok;
@@ -767,7 +767,7 @@ Status BefsFileSystem::locate(const Inode& inode, uint64_t file_block, uint64_t*
 
 // Reads exactly out.size() bytes of the stream at `offset`; the caller keeps the range inside the stream.
 Status BefsFileSystem::read_stream(const Inode& inode, uint64_t offset, ByteView out) {
-  if (offset > inode.size || out.size() > inode.size - offset) return Status::Corrupt;
+  if (offset > inode.size || out.size() > inode.size - offset) [[unlikely]] return Status::Corrupt;
   uint64_t done = 0;
   while (done < out.size()) {
     const uint64_t at = offset + done;
@@ -778,7 +778,7 @@ Status BefsFileSystem::read_stream(const Inode& inode, uint64_t offset, ByteView
     uint64_t chunk = (left << block_shift_) - within;
     if (chunk > out.size() - done) chunk = out.size() - done;
     const Status r = read_bytes((block << block_shift_) + within, out.subview(done, chunk));
-    if (r != Status::Ok) return r;
+    if (r != Status::Ok) [[unlikely]] return r;
     done += chunk;
   }
   return Status::Ok;
@@ -786,15 +786,15 @@ Status BefsFileSystem::read_stream(const Inode& inode, uint64_t offset, ByteView
 
 Status BefsFileSystem::open_tree(const Inode& directory, Tree* tree) {
   uint8_t raw[kTreeHeaderSize];
-  if (directory.size < kTreeHeaderSize) return Status::Corrupt;
+  if (directory.size < kTreeHeaderSize) [[unlikely]] return Status::Corrupt;
   const Status s = read_stream(directory, 0, ByteView(raw));
   if (s != Status::Ok) return s;
   ByteReader in{ConstByteView(raw)};
-  if (in.le32() != kTreeMagic) return Status::Corrupt;
+  if (in.le32() != kTreeMagic) [[unlikely]] return Status::Corrupt;
   const uint32_t node_size = in.le32();
   in.skip(8);  // levels, data type
   const uint64_t root = in.le64();
-  if (!in.ok() || node_size < kMinNodeSize || node_size > kMaxNodeSize || node_size % 8 != 0) return Status::Corrupt;
+  if (!in.ok() || node_size < kMinNodeSize || node_size > kMaxNodeSize || node_size % 8 != 0) [[unlikely]] return Status::Corrupt;
   tree->node_size = node_size;
   tree->root = root;
   return Status::Ok;
@@ -802,10 +802,10 @@ Status BefsFileSystem::open_tree(const Inode& directory, Tree* tree) {
 
 // Reads the node at stream offset `at` into `buffer` (node_size bytes) and checks that its tables lie inside it.
 Status BefsFileSystem::read_node(const Inode& directory, const Tree& tree, uint64_t at, ByteView buffer, Node* node) {
-  if (buffer.size() < tree.node_size) return Status::InvalidArgument;
+  if (buffer.size() < tree.node_size) [[unlikely]] return Status::InvalidArgument;
   const ByteView data = buffer.first(tree.node_size);
   const Status s = read_stream(directory, at, data);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   ByteReader in{ConstByteView(data)};
   in.skip(8);
   Node result;
@@ -813,10 +813,10 @@ Status BefsFileSystem::read_node(const Inode& directory, const Tree& tree, uint6
   result.overflow = in.le64();
   result.count = in.le16();
   result.keys_size = in.le16();
-  if (!in.ok()) return Status::Corrupt;
+  if (!in.ok()) [[unlikely]] return Status::Corrupt;
   const uint64_t ends_at = (uint64_t{kNodeHeaderSize} + result.keys_size + 7) & ~uint64_t{7};
   const uint64_t values_at = ends_at + uint64_t{result.count} * 2;
-  if (values_at + uint64_t{result.count} * 8 > tree.node_size) return Status::Corrupt;
+  if (values_at + uint64_t{result.count} * 8 > tree.node_size) [[unlikely]] return Status::Corrupt;
   result.data = ConstByteView(data);
   result.ends_at = static_cast<uint32_t>(ends_at);
   result.values_at = static_cast<uint32_t>(values_at);
@@ -843,7 +843,7 @@ Status BefsFileSystem::descend_to(const Inode& directory, const Tree& tree, Stri
   for (uint32_t depth = 0; depth < kMaxDepth; ++depth) {
     Node node;
     const Status s = read_node(directory, tree, at, buffer, &node);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     if (node.leaf()) {
       *leaf = node;
       return Status::Ok;
@@ -852,9 +852,9 @@ Status BefsFileSystem::descend_to(const Inode& directory, const Tree& tree, Stri
     uint64_t child = node.overflow;
     for (uint32_t i = 0; i < node.count; ++i) {
       ConstByteView key;
-      if (!node_key(node, i, &key)) return Status::Corrupt;
+      if (!node_key(node, i, &key)) [[unlikely]] return Status::Corrupt;
       if (compare_names(key, name) >= 0) {
-        if (!node_value(node, i, &child)) return Status::Corrupt;
+        if (!node_value(node, i, &child)) [[unlikely]] return Status::Corrupt;
         break;
       }
     }
@@ -869,13 +869,13 @@ Status BefsFileSystem::find(const Inode& directory, StringView name, uint64_t* i
   Status s = open_tree(directory, &tree);
   if (s != Status::Ok) return s;
   Owned buffer(allocator_, tree.node_size);
-  if (!buffer.ok()) return Status::OutOfMemory;
+  if (!buffer.ok()) [[unlikely]] return Status::OutOfMemory;
   Node node;
   s = descend_to(directory, tree, name, buffer.view(), &node);
   if (s != Status::Ok) return s;
   for (uint32_t i = 0; i < node.count; ++i) {
     ConstByteView key;
-    if (!node_key(node, i, &key)) return Status::Corrupt;
+    if (!node_key(node, i, &key)) [[unlikely]] return Status::Corrupt;
     const int order = compare_names(key, name);
     if (order == 0) return node_value(node, i, inode_block) ? Status::Ok : Status::Corrupt;
     if (order > 0) break;
@@ -886,11 +886,11 @@ Status BefsFileSystem::find(const Inode& directory, StringView name, uint64_t* i
 // Leaves `leaf` (in `buffer`) at the entry after `name`: *index is the first entry that sorts after it.
 Status BefsFileSystem::seek_after(const Inode& directory, const Tree& tree, StringView name, ByteView buffer, Node* leaf, uint32_t* index) {
   const Status s = descend_to(directory, tree, name, buffer, leaf);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   uint32_t i = 0;
   for (; i < leaf->count; ++i) {
     ConstByteView key;
-    if (!node_key(*leaf, i, &key)) return Status::Corrupt;
+    if (!node_key(*leaf, i, &key)) [[unlikely]] return Status::Corrupt;
     if (compare_names(key, name) > 0) break;
   }
   *index = i;
@@ -902,7 +902,7 @@ Status BefsFileSystem::directory_empty(const Inode& directory, bool* empty) {
   Status s = open_tree(directory, &tree);
   if (s != Status::Ok) return s;
   Owned buffer(allocator_, tree.node_size);
-  if (!buffer.ok()) return Status::OutOfMemory;
+  if (!buffer.ok()) [[unlikely]] return Status::OutOfMemory;
   Node node;
   uint64_t at = tree.root;
   bool at_leaf = false;
@@ -913,16 +913,16 @@ Status BefsFileSystem::directory_empty(const Inode& directory, bool* empty) {
       at_leaf = true;
     } else if (node.count == 0) {
       at = node.overflow;
-    } else if (!node_value(node, 0, &at)) {
+    } else if (!node_value(node, 0, &at)) [[unlikely]] {
       return Status::Corrupt;
     }
   }
-  if (!at_leaf) return Status::Corrupt;
+  if (!at_leaf) [[unlikely]] return Status::Corrupt;
   const uint64_t max_nodes = directory.size / tree.node_size + 1;
   for (uint64_t hops = 0; hops <= max_nodes; ++hops) {
     for (uint32_t i = 0; i < node.count; ++i) {
       ConstByteView key;
-      if (!node_key(node, i, &key)) return Status::Corrupt;
+      if (!node_key(node, i, &key)) [[unlikely]] return Status::Corrupt;
       if (!is_dot_or_dotdot(key)) {
         *empty = false;
         return Status::Ok;
@@ -945,8 +945,8 @@ Status BefsFileSystem::resolve(StringView path, Inode* inode, StringView* leaf) 
   StringView rest = path, component;
   while (next_component(&rest, &component)) {
     if (is_dot(component)) continue;
-    if (!valid_name(component)) return Status::InvalidPath;
-    if (!inode->is_directory()) return Status::NotADirectory;
+    if (!valid_name(component)) [[unlikely]] return Status::InvalidPath;
+    if (!inode->is_directory()) [[unlikely]] return Status::NotADirectory;
     uint64_t block = 0;
     s = find(*inode, component, &block);
     if (s != Status::Ok) return s;
@@ -973,7 +973,7 @@ Status BefsFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<I
   Status s = resolve(path, &inode, &leaf);
   bool created = false;
   if (s == Status::NotFound && mode != OpenMode::Read) {
-    if (!writable_) return Status::ReadOnly;
+    if (!writable_) [[unlikely]] return Status::ReadOnly;
     if (mode == OpenMode::ReadWrite) return Status::NotFound;
     uint64_t block = 0;
     s = create_node(path, false, &block);
@@ -981,14 +981,14 @@ Status BefsFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<I
     created = true;
   }
   if (s != Status::Ok) return s;
-  if (inode.is_directory()) return Status::IsADirectory;
-  if (!inode.is_file()) return Status::Unsupported;
+  if (inode.is_directory()) [[unlikely]] return Status::IsADirectory;
+  if (!inode.is_file()) [[unlikely]] return Status::Unsupported;
   if (mode != OpenMode::Read) {
-    if (!writable_ || (inode.mode & 0222) == 0) return Status::ReadOnly;
-    if (!inode.is_regular()) return Status::Unsupported;
+    if (!writable_ || (inode.mode & 0222) == 0) [[unlikely]] return Status::ReadOnly;
+    if (!inode.is_regular()) [[unlikely]] return Status::Unsupported;
   }
   UniquePointer<IFile> opened = UniquePointer<IFile>::make_as<File>(allocator_, *this, inode.block, mode != OpenMode::Read);
-  if (!opened) return Status::OutOfMemory;
+  if (!opened) [[unlikely]] return Status::OutOfMemory;
   if (mode == OpenMode::CreateTruncate && !created) {
     s = opened->resize(0);
     if (s != Status::Ok) return s;
@@ -1003,14 +1003,14 @@ Status BefsFileSystem::open_directory(StringView path, UniquePointer<IDirectory>
   StringView leaf;
   Status s = resolve(path, &inode, &leaf);
   if (s != Status::Ok) return s;
-  if (!inode.is_directory()) return Status::NotADirectory;
+  if (!inode.is_directory()) [[unlikely]] return Status::NotADirectory;
   Tree tree;
   s = open_tree(inode, &tree);
   if (s != Status::Ok) return s;
   ByteView buffer = allocate_view<uint8_t>(allocator_, tree.node_size);
-  if (buffer.empty()) return Status::OutOfMemory;
+  if (buffer.empty()) [[unlikely]] return Status::OutOfMemory;
   UniquePointer<IDirectory> opened = UniquePointer<IDirectory>::make_as<Directory>(allocator_, *this, inode, tree, buffer);
-  if (!opened) {
+  if (!opened) [[unlikely]] {
     release_view(allocator_, buffer);
     return Status::OutOfMemory;
   }
@@ -1037,7 +1037,7 @@ void BefsFileSystem::tx_begin() { tx_used_blocks_ = used_blocks_; }
 
 // Puts `data` into the transaction (whole blocks, each loaded from the medium the first time it is touched).
 Status BefsFileSystem::tx_write(uint64_t offset, ConstByteView data) {
-  if (!writable_) return Status::ReadOnly;
+  if (!writable_) [[unlikely]] return Status::ReadOnly;
   uint64_t done = 0;
   while (done < data.size()) {
     const uint64_t at = offset + done;
@@ -1045,7 +1045,7 @@ Status BefsFileSystem::tx_write(uint64_t offset, ConstByteView data) {
     const uint64_t within = at & (block_size_ - 1);
     uint64_t chunk = block_size_ - within;
     if (chunk > data.size() - done) chunk = data.size() - done;
-    if (block >= block_count_) return Status::Corrupt;
+    if (block >= block_count_) [[unlikely]] return Status::Corrupt;
     TxBlock* entry = nullptr;
     for (uint32_t i = 0; i < tx_count_; ++i) {
       if (tx_[i].block == block) {
@@ -1054,11 +1054,11 @@ Status BefsFileSystem::tx_write(uint64_t offset, ConstByteView data) {
       }
     }
     if (!entry) {
-      if (tx_count_ == kTxHard) return Status::NoSpace;
+      if (tx_count_ == kTxHard) [[unlikely]] return Status::NoSpace;
       ByteView copy = allocate_view<uint8_t>(allocator_, block_size_);
-      if (copy.empty()) return Status::OutOfMemory;
+      if (copy.empty()) [[unlikely]] return Status::OutOfMemory;
       const Status s = chunk == block_size_ ? Status::Ok : raw_read(block << block_shift_, copy);  // (a whole block is replaced: no need to load it)
-      if (s != Status::Ok) {
+      if (s != Status::Ok) [[unlikely]] {
         release_view(allocator_, copy);
         return s;
       }
@@ -1073,11 +1073,11 @@ Status BefsFileSystem::tx_write(uint64_t offset, ConstByteView data) {
 
 // Sets the length of a file: longer adds zeros, shorter gives blocks back.
 Status BefsFileSystem::resize_file(uint64_t inode_block, uint64_t new_size) {
-  if (new_size > max_file_size()) return Status::NoSpace;
+  if (new_size > max_file_size()) [[unlikely]] return Status::NoSpace;
   Inode inode;
   Status s = read_inode(inode_block, &inode);
-  if (s != Status::Ok) return s;
-  if (!inode.is_regular()) return Status::Unsupported;
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (!inode.is_regular()) [[unlikely]] return Status::Unsupported;
   const uint64_t old_size = inode.size;
   const uint64_t blocks = (new_size + block_size_ - 1) >> block_shift_;
   tx_begin();
@@ -1102,7 +1102,7 @@ Status BefsFileSystem::resize_file(uint64_t inode_block, uint64_t new_size) {
 Status BefsFileSystem::write_piece(uint64_t inode_block, uint64_t offset, ConstByteView data) {
   Inode inode;
   Status s = read_inode(inode_block, &inode);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   const uint64_t end = offset + data.size();
   tx_begin();
   s = grow_stream(&inode, (end + block_size_ - 1) >> block_shift_);
@@ -1120,7 +1120,7 @@ Status BefsFileSystem::write_piece(uint64_t inode_block, uint64_t offset, ConstB
 Status BefsFileSystem::tx_zero(uint64_t block, uint32_t count) {
   for (uint32_t i = 0; i < count; ++i) {
     const Status s = tx_write((block + i) << block_shift_, ConstByteView(zeros_));
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   }
   return Status::Ok;
 }
@@ -1141,14 +1141,14 @@ Status BefsFileSystem::tx_commit() {
   }
   const uint32_t capacity = journal_capacity();
   const uint64_t entry_blocks = tx_count_ + (tx_count_ + capacity - 1) / capacity;
-  if (entry_blocks >= log_len_) return Status::NoSpace;  // (the caller drops the transaction)
+  if (entry_blocks >= log_len_) [[unlikely]] return Status::NoSpace;  // (the caller drops the transaction)
   Status s = journal_write();
   if (s == Status::Ok && !device_.flush()) s = Status::IoError;
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   const uint64_t new_end = (log_end_ + entry_blocks) % log_len_;
   s = write_super(kVolumeDirty, log_start_, new_end, &used_blocks_);
   if (s == Status::Ok && !device_.flush()) s = Status::IoError;
-  if (s != Status::Ok) {
+  if (s != Status::Ok) [[unlikely]] {
     tx_abandon();
     return s;
   }
@@ -1156,7 +1156,7 @@ Status BefsFileSystem::tx_commit() {
   for (uint32_t i = 0; i < tx_count_ && s == Status::Ok; ++i) s = raw_write(tx_[i].block << block_shift_, ConstByteView(tx_[i].data));
   if (s == Status::Ok && !device_.flush()) s = Status::IoError;
   if (s == Status::Ok) s = write_super(kVolumeClean, new_end, new_end, nullptr);
-  if (s != Status::Ok) {
+  if (s != Status::Ok) [[unlikely]] {
     tx_abandon();
     return s;
   }
@@ -1196,19 +1196,19 @@ Status BefsFileSystem::journal_write() {
     out.le32(capacity + 1);  // (Be's file system stores the maximum plus one)
     for (uint32_t i = 0; i < n; ++i) {
       Run run;
-      if (!block_to_run(tx_[done + i].block, &run)) return Status::Corrupt;
+      if (!block_to_run(tx_[done + i].block, &run)) [[unlikely]] return Status::Corrupt;
       uint8_t raw[8];
       encode_run(run, raw);
       out.bytes(ConstByteView(raw));
     }
-    if (!out.ok()) return Status::Corrupt;
+    if (!out.ok()) [[unlikely]] return Status::Corrupt;
     Status s = raw_write((log_first_ + position) << block_shift_, ConstByteView(array));
     position = (position + 1) % log_len_;
     for (uint32_t i = 0; i < n && s == Status::Ok; ++i) {
       s = raw_write((log_first_ + position) << block_shift_, ConstByteView(tx_[done + i].data));
       position = (position + 1) % log_len_;
     }
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     done += n;
   }
   return Status::Ok;
@@ -1218,7 +1218,7 @@ Status BefsFileSystem::journal_write() {
 Status BefsFileSystem::write_super(uint32_t flags, uint64_t log_start, uint64_t log_end, const uint64_t* used_blocks) {
   uint8_t raw[56];  // bytes 56 to 111 of the super block
   Status s = raw_read(kSuperOffset + 56, ByteView(raw));
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (used_blocks) {
     ByteWriter w{ByteView(raw).subview(0, 8)};
     w.le64(*used_blocks);
@@ -1239,43 +1239,43 @@ Status BefsFileSystem::replay_log(bool* super_touched) {
   const uint32_t capacity = journal_capacity();
   Owned array(allocator_, block_size_);
   Owned blocks(allocator_, uint64_t{capacity} * block_size_);
-  if (!array.ok() || !blocks.ok()) return Status::OutOfMemory;
+  if (!array.ok() || !blocks.ok()) [[unlikely]] return Status::OutOfMemory;
   uint64_t position = log_start_;
   for (uint64_t guard = 0; position != log_end_; ++guard) {
-    if (guard > log_len_) return Status::Corrupt;
+    if (guard > log_len_) [[unlikely]] return Status::Corrupt;
     Status s = raw_read((log_first_ + position) << block_shift_, array.view());
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     ByteReader in{ConstByteView(array.view())};
     const uint32_t count = in.le32(), maximum = in.le32();
-    if (count == 0 || count > capacity || maximum != capacity + 1) return Status::Corrupt;
-    if (1 + uint64_t{count} > (log_end_ + log_len_ - position) % log_len_) return Status::Corrupt;  // (it must end before log_end)
+    if (count == 0 || count > capacity || maximum != capacity + 1) [[unlikely]] return Status::Corrupt;
+    if (1 + uint64_t{count} > (log_end_ + log_len_ - position) % log_len_) [[unlikely]] return Status::Corrupt;  // (it must end before log_end)
     uint64_t targets[127];
     for (uint32_t i = 0; i < count; ++i) {
       uint32_t group = 0;
       uint16_t start = 0, length = 0;
-      if (read_run(&in, &group, &start, &length) != Status::Ok || length != 1 || !run_to_block(Run{group, start, length}, &targets[i]))
+      if (read_run(&in, &group, &start, &length) != Status::Ok || length != 1 || !run_to_block(Run{group, start, length}, &targets[i])) [[unlikely]]
         return Status::Corrupt;
     }
     for (uint32_t i = 0; i < count; ++i) {  // first read and check everything, then write
       const ByteView block = blocks.view().subview(uint64_t{i} * block_size_, block_size_);
       s = raw_read((log_first_ + (position + 1 + i) % log_len_) << block_shift_, block);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       uint64_t m1 = 0, m2 = 0, m3 = 0;
       if (targets[i] == 0 && (!field(ConstByteView(block), kSuperOffset + 32, 4, &m1) || !field(ConstByteView(block), kSuperOffset + 68, 4, &m2) ||
-                              !field(ConstByteView(block), kSuperOffset + 112, 4, &m3) || m1 != kSuperMagic1 || m2 != kSuperMagic2 || m3 != kSuperMagic3))
+                              !field(ConstByteView(block), kSuperOffset + 112, 4, &m3) || m1 != kSuperMagic1 || m2 != kSuperMagic2 || m3 != kSuperMagic3)) [[unlikely]]
         return Status::Corrupt;
     }
     for (uint32_t i = 0; i < count; ++i) {
       s = raw_write(targets[i] << block_shift_, ConstByteView(blocks.view().subview(uint64_t{i} * block_size_, block_size_)));
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       if (targets[i] == 0) *super_touched = true;
     }
     position = (position + 1 + count) % log_len_;
   }
-  if (!device_.flush()) return Status::IoError;
+  if (!device_.flush()) [[unlikely]] return Status::IoError;
   Status s = write_super(kVolumeClean, log_end_, log_end_, nullptr);
   if (s == Status::Ok && !device_.flush()) s = Status::IoError;
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   log_start_ = log_end_;
   volume_flags_ = kVolumeClean;
   return Status::Ok;
@@ -1294,7 +1294,7 @@ void BefsFileSystem::tx_rollback() {
 Status BefsFileSystem::checkpoint(const Inode& inode) {
   Status s = store_inode(inode);
   if (s == Status::Ok) s = tx_commit();
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   tx_begin();
   return Status::Ok;
 }
@@ -1313,7 +1313,7 @@ uint32_t BefsFileSystem::group_bits(uint32_t group) const {
 Status BefsFileSystem::load_bitmap(uint64_t bitmap_block) {
   if (bitmap_loaded_ == bitmap_block) return Status::Ok;
   bitmap_loaded_ = ~uint64_t{0};
-  if (bitmap_block >= block_count_) return Status::Corrupt;
+  if (bitmap_block >= block_count_) [[unlikely]] return Status::Corrupt;
   const Status s = read_bytes(bitmap_block << block_shift_, bitmap_);
   if (s == Status::Ok) bitmap_loaded_ = bitmap_block;
   return s;
@@ -1323,25 +1323,25 @@ Status BefsFileSystem::load_bitmap(uint64_t bitmap_block) {
 Status BefsFileSystem::check_bitmap() {
   const uint32_t block_bits = block_size_ << 3;
   const uint32_t last_group = static_cast<uint32_t>((block_count_ - 1) >> group_shift_);
-  if (last_group >= group_count_) return Status::Corrupt;
+  if (last_group >= group_count_) [[unlikely]] return Status::Corrupt;
   const uint64_t reserved = 1 + uint64_t{last_group} * bitmap_per_group_ + (group_bits(last_group) + block_bits - 1) / block_bits;
-  if (reserved >= block_count_) return Status::Corrupt;
+  if (reserved >= block_count_) [[unlikely]] return Status::Corrupt;
   for (uint64_t block = 0; block < reserved; ++block) {
     const uint32_t group = static_cast<uint32_t>(block >> group_shift_);
     const uint32_t bit = static_cast<uint32_t>(block & ((uint64_t{1} << group_shift_) - 1));
     const Status s = load_bitmap(1 + uint64_t{group} * bitmap_per_group_ + bit / block_bits);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     const uint32_t in_block = bit % block_bits;
-    if (!(bitmap_[in_block >> 3] & (1u << (in_block & 7)))) return Status::Corrupt;
+    if (!(bitmap_[in_block >> 3] & (1u << (in_block & 7)))) [[unlikely]] return Status::Corrupt;
   }
   // The log must be marked used too, or its blocks could be handed out for something else.
   for (uint64_t block = log_first_; block < log_first_ + log_len_; ++block) {
     const uint32_t group = static_cast<uint32_t>(block >> group_shift_);
     const uint32_t bit = static_cast<uint32_t>(block & ((uint64_t{1} << group_shift_) - 1));
     const Status s = load_bitmap(1 + uint64_t{group} * bitmap_per_group_ + bit / block_bits);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     const uint32_t in_block = bit % block_bits;
-    if (!(bitmap_[in_block >> 3] & (1u << (in_block & 7)))) return Status::Corrupt;
+    if (!(bitmap_[in_block >> 3] & (1u << (in_block & 7)))) [[unlikely]] return Status::Corrupt;
   }
   return Status::Ok;
 }
@@ -1401,7 +1401,7 @@ Status BefsFileSystem::find_free(uint32_t group, uint32_t limit, uint32_t want, 
 // Marks `count` blocks (all in one group) used or free. Marking a block that already is so means the bitmap is wrong.
 Status BefsFileSystem::set_bits(uint64_t first, uint32_t count, bool used) {
   if (count == 0) return Status::Ok;
-  if (first >= block_count_ || count > block_count_ - first || (first >> group_shift_) != ((first + count - 1) >> group_shift_)) return Status::Corrupt;
+  if (first >= block_count_ || count > block_count_ - first || (first >> group_shift_) != ((first + count - 1) >> group_shift_)) [[unlikely]] return Status::Corrupt;
   const uint32_t block_bits = block_size_ << 3;
   const uint64_t group = first >> group_shift_;
   const uint32_t bit = static_cast<uint32_t>(first & ((uint64_t{1} << group_shift_) - 1));
@@ -1413,19 +1413,19 @@ Status BefsFileSystem::set_bits(uint64_t first, uint32_t count, bool used) {
     uint32_t n = block_bits - in_block;
     if (n > count - done) n = count - done;
     Status s = load_bitmap(bitmap_block);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     for (uint32_t k = 0; k < n; ++k) {
       const uint32_t p = in_block + k;
       uint8_t& byte = bitmap_[p >> 3];
       const uint8_t mask = static_cast<uint8_t>(1u << (p & 7));
-      if (((byte & mask) != 0) == used) {
+      if (((byte & mask) != 0) == used) [[unlikely]] {
         bitmap_loaded_ = ~uint64_t{0};
         return Status::Corrupt;
       }
       byte ^= mask;
     }
     s = tx_write(bitmap_block << block_shift_, ConstByteView(bitmap_));
-    if (s != Status::Ok) {
+    if (s != Status::Ok) [[unlikely]] {
       bitmap_loaded_ = ~uint64_t{0};
       return s;
     }
@@ -1479,7 +1479,7 @@ Status BefsFileSystem::allocate_any(uint64_t hint, uint32_t want, uint32_t min, 
 
 Status BefsFileSystem::free_run(const Run& run) {
   uint64_t first = 0;
-  if (!run_to_block(run, &first)) return Status::Corrupt;
+  if (!run_to_block(run, &first)) [[unlikely]] return Status::Corrupt;
   return set_bits(first, run.length, false);
 }
 
@@ -1514,7 +1514,7 @@ Status BefsFileSystem::store_inode(const Inode& inode) {
   out.le16(inode.double_indirect.length);
   out.le64(inode.max_double);
   out.le64(inode.size);
-  if (!out.ok() || out.position() != sizeof raw) return Status::Corrupt;
+  if (!out.ok() || out.position() != sizeof raw) [[unlikely]] return Status::Corrupt;
   return tx_write((inode.block << block_shift_) + 72, ConstByteView(raw));
 }
 
@@ -1525,7 +1525,7 @@ Status BefsFileSystem::store_times(const Inode& inode) {
   ByteWriter out{ByteView(raw)};
   out.le64(inode.created_time);
   out.le64(inode.modified_time);
-  if (!out.ok()) return Status::Corrupt;
+  if (!out.ok()) [[unlikely]] return Status::Corrupt;
   return tx_write((inode.block << block_shift_) + 28, ConstByteView(raw));
 }
 
@@ -1538,7 +1538,7 @@ Status BefsFileSystem::touch(Inode* inode) {
 
 Status BefsFileSystem::read_entry(const Run& array, uint32_t index, Run* out) {
   uint64_t first = 0;
-  if (!run_to_block(array, &first) || index >= array.length * (block_size_ / 8)) return Status::Corrupt;
+  if (!run_to_block(array, &first) || index >= array.length * (block_size_ / 8)) [[unlikely]] return Status::Corrupt;
   uint8_t raw[8];
   const Status s = read_bytes((first << block_shift_) + uint64_t{index} * 8, ByteView(raw));
   if (s != Status::Ok) return s;
@@ -1548,7 +1548,7 @@ Status BefsFileSystem::read_entry(const Run& array, uint32_t index, Run* out) {
 
 Status BefsFileSystem::write_entry(const Run& array, uint32_t index, const Run& run) {
   uint64_t first = 0;
-  if (!run_to_block(array, &first) || index >= array.length * (block_size_ / 8)) return Status::Corrupt;
+  if (!run_to_block(array, &first) || index >= array.length * (block_size_ / 8)) [[unlikely]] return Status::Corrupt;
   uint8_t raw[8];
   encode_run(run, raw);
   return tx_write((first << block_shift_) + uint64_t{index} * 8, ConstByteView(raw));
@@ -1557,15 +1557,15 @@ Status BefsFileSystem::write_entry(const Run& array, uint32_t index, const Run& 
 // How many runs an array holds (those before its first run of length 0).
 Status BefsFileSystem::count_entries(const Run& array, uint32_t* count) {
   uint64_t first = 0;
-  if (!run_to_block(array, &first)) return Status::Corrupt;
+  if (!run_to_block(array, &first)) [[unlikely]] return Status::Corrupt;
   const uint32_t per = block_size_ / 8;
   const ByteView level = scratch_.first(block_size_);
   for (uint32_t b = 0; b < array.length; ++b) {
     const Status s = read_bytes((first + b) << block_shift_, level);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     for (uint32_t e = 0; e < per; ++e) {
       uint64_t length = 0;
-      if (!field(ConstByteView(level), uint64_t{e} * 8 + 6, 2, &length)) return Status::Corrupt;
+      if (!field(ConstByteView(level), uint64_t{e} * 8 + 6, 2, &length)) [[unlikely]] return Status::Corrupt;
       if (length == 0) {
         *count = b * per + e;
         return Status::Ok;
@@ -1660,7 +1660,7 @@ Status BefsFileSystem::find_tail(const Inode& inode, Tail* tail) {
 
 Status BefsFileSystem::set_slot(Inode* inode, const Slot& slot, const Run& run) {
   if (slot.level == 0) {
-    if (slot.index >= 12) return Status::Corrupt;
+    if (slot.index >= 12) [[unlikely]] return Status::Corrupt;
     inode->direct[slot.index] = run;
     return Status::Ok;
   }
@@ -1699,27 +1699,27 @@ Status BefsFileSystem::grow_stream(Inode* inode, uint64_t blocks) {
     Status s = Status::Ok;
     if (tx_full()) {
       s = checkpoint(*inode);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
     }
     Tail tail;
     s = find_tail(*inode, &tail);
-    if (s != Status::Ok) return s;
-    if (tail.full) return Status::NoSpace;
+    if (s != Status::Ok) [[unlikely]] return s;
+    if (tail.full) [[unlikely]] return Status::NoSpace;
     uint64_t hint = inode->block;
     if (tail.has_last) {
       uint64_t last_block = 0;
-      if (!run_to_block(tail.last_run, &last_block)) return Status::Corrupt;
+      if (!run_to_block(tail.last_run, &last_block)) [[unlikely]] return Status::Corrupt;
       hint = last_block;
       if (tail.last.level != 2 && tail.last_run.length < kMaxRunBlocks) {  // first try to make the last run longer
         const uint32_t room = kMaxRunBlocks - tail.last_run.length;
         uint32_t got = 0;
         s = allocate_at(last_block + tail.last_run.length, need < room ? static_cast<uint32_t>(need) : room, &got);
-        if (s != Status::Ok) return s;
+        if (s != Status::Ok) [[unlikely]] return s;
         if (got) {
           Run longer = tail.last_run;
           longer.length = static_cast<uint16_t>(longer.length + got);
           s = set_slot(inode, tail.last, longer);
-          if (s != Status::Ok) return s;
+          if (s != Status::Ok) [[unlikely]] return s;
           adjust_ranges(inode, tail.last.level, static_cast<int64_t>(uint64_t{got} << block_shift_));
           continue;
         }
@@ -1730,14 +1730,14 @@ Status BefsFileSystem::grow_stream(Inode* inode, uint64_t blocks) {
       s = allocate_any(hint, kArrayBlocks, kArrayBlocks, &array);
       uint64_t first = 0;
       if (s == Status::Ok && run_to_block(array, &first)) s = tx_zero(first, array.length);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       inode->indirect = array;
     }
     if (tail.need_top) {
       s = allocate_any(hint, kArrayBlocks, kArrayBlocks, &array);
       uint64_t first = 0;
       if (s == Status::Ok && run_to_block(array, &first)) s = tx_zero(first, array.length);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       inode->double_indirect = array;
     }
     if (tail.need_level2) {
@@ -1745,7 +1745,7 @@ Status BefsFileSystem::grow_stream(Inode* inode, uint64_t blocks) {
       uint64_t first = 0;
       if (s == Status::Ok && run_to_block(array, &first)) s = tx_zero(first, array.length);
       if (s == Status::Ok) s = write_entry(inode->double_indirect, tail.next.top_index, array);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       tail.next.array = array;
     }
     Run data;
@@ -1754,9 +1754,9 @@ Status BefsFileSystem::grow_stream(Inode* inode, uint64_t blocks) {
     } else {
       s = allocate_any(hint, need < kMaxRunBlocks ? static_cast<uint32_t>(need) : kMaxRunBlocks, 1, &data);
     }
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     s = set_slot(inode, tail.next, data);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     adjust_ranges(inode, tail.next.level, static_cast<int64_t>(uint64_t{data.length} << block_shift_));
   }
 }
@@ -1769,43 +1769,43 @@ Status BefsFileSystem::shrink_stream(Inode* inode, uint64_t blocks) {
     Status s = Status::Ok;
     if (tx_full()) {
       s = checkpoint(*inode);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
     }
     Tail tail;
     s = find_tail(*inode, &tail);
-    if (s != Status::Ok) return s;
-    if (!tail.has_last) return Status::Corrupt;  // the ranges claim blocks the tables do not have
+    if (s != Status::Ok) [[unlikely]] return s;
+    if (!tail.has_last) [[unlikely]] return Status::Corrupt;  // the ranges claim blocks the tables do not have
     const Run last = tail.last_run;
     const uint64_t excess = have - blocks;
     if (excess < last.length) {
       if (tail.last.level == 2) return Status::Ok;  // runs of the double indirect area stay whole
       Run cut{last.group, static_cast<uint16_t>(last.start + (last.length - excess)), static_cast<uint16_t>(excess)};
       s = free_run(cut);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       Run kept = last;
       kept.length = static_cast<uint16_t>(last.length - excess);
       s = set_slot(inode, tail.last, kept);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       adjust_ranges(inode, tail.last.level, -static_cast<int64_t>(excess << block_shift_));
       continue;
     }
     s = free_run(last);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     s = set_slot(inode, tail.last, Run());
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     adjust_ranges(inode, tail.last.level, -static_cast<int64_t>(uint64_t{last.length} << block_shift_));
     if (tail.last.level == 1 && tail.last.index == 0) {  // the indirect array is empty now
       s = free_run(inode->indirect);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       inode->indirect = Run();
       inode->max_indirect = 0;
     } else if (tail.last.level == 2 && tail.last.index == 0) {
       s = free_run(tail.last.array);
       if (s == Status::Ok) s = write_entry(inode->double_indirect, tail.last.top_index, Run());
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       if (tail.last.top_index == 0) {
         s = free_run(inode->double_indirect);
-        if (s != Status::Ok) return s;
+        if (s != Status::Ok) [[unlikely]] return s;
         inode->double_indirect = Run();
         inode->max_double = 0;
       }
@@ -1816,7 +1816,7 @@ Status BefsFileSystem::shrink_stream(Inode* inode, uint64_t blocks) {
 // Writes into blocks the stream already maps.
 Status BefsFileSystem::write_stream(const Inode& inode, uint64_t offset, ConstByteView data) {
   const uint64_t limit = mapped_blocks(inode, block_shift_) << block_shift_;
-  if (offset > limit || data.size() > limit - offset) return Status::Corrupt;
+  if (offset > limit || data.size() > limit - offset) [[unlikely]] return Status::Corrupt;
   uint64_t done = 0;
   while (done < data.size()) {
     const uint64_t at = offset + done;
@@ -1827,7 +1827,7 @@ Status BefsFileSystem::write_stream(const Inode& inode, uint64_t offset, ConstBy
     uint64_t chunk = (left << block_shift_) - within;
     if (chunk > data.size() - done) chunk = data.size() - done;
     const Status w = raw_write((block << block_shift_) + within, data.subview(done, chunk));
-    if (w != Status::Ok) return w;
+    if (w != Status::Ok) [[unlikely]] return w;
     done += chunk;
   }
   return Status::Ok;
@@ -1836,7 +1836,7 @@ Status BefsFileSystem::write_stream(const Inode& inode, uint64_t offset, ConstBy
 // Writes zeros over bytes [from, to) of the stream.
 Status BefsFileSystem::zero_stream(const Inode& inode, uint64_t from, uint64_t to) {
   const uint64_t limit = mapped_blocks(inode, block_shift_) << block_shift_;
-  if (from > to || to > limit) return Status::Corrupt;
+  if (from > to || to > limit) [[unlikely]] return Status::Corrupt;
   uint64_t at = from;
   while (at < to) {
     uint64_t block = 0, left = 0;
@@ -1849,7 +1849,7 @@ Status BefsFileSystem::zero_stream(const Inode& inode, uint64_t from, uint64_t t
     while (done < chunk) {
       const uint64_t piece = chunk - done < block_size_ ? chunk - done : block_size_;
       const Status w = raw_write((block << block_shift_) + within + done, ConstByteView(zeros_).first(piece));
-      if (w != Status::Ok) return w;
+      if (w != Status::Ok) [[unlikely]] return w;
       done += piece;
     }
     at += chunk;
@@ -1865,11 +1865,11 @@ Status BefsFileSystem::zero_stream(const Inode& inode, uint64_t from, uint64_t t
 
 Status BefsFileSystem::tree_load(const Inode& directory, TreeCtx* ctx) {
   uint8_t raw[kTreeHeaderSize];
-  if (directory.size < kTreeHeaderSize) return Status::Corrupt;
+  if (directory.size < kTreeHeaderSize) [[unlikely]] return Status::Corrupt;
   const Status s = read_stream(directory, 0, ByteView(raw));
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   ByteReader in{ConstByteView(raw)};
-  if (in.le32() != kTreeMagic) return Status::Corrupt;
+  if (in.le32() != kTreeMagic) [[unlikely]] return Status::Corrupt;
   TreeCtx result;
   result.node_size = in.le32();
   result.levels = in.le32();
@@ -1877,8 +1877,8 @@ Status BefsFileSystem::tree_load(const Inode& directory, TreeCtx* ctx) {
   result.root = in.le64();
   result.free_node = in.le64();
   result.max_size = in.le64();
-  if (!in.ok() || result.node_size < kMinNodeSize || result.node_size % 8 != 0 || result.max_size > directory.size) return Status::Corrupt;
-  if (result.node_size > kMaxWriteNodeSize) return Status::Unsupported;
+  if (!in.ok() || result.node_size < kMinNodeSize || result.node_size % 8 != 0 || result.max_size > directory.size) [[unlikely]] return Status::Corrupt;
+  if (result.node_size > kMaxWriteNodeSize) [[unlikely]] return Status::Unsupported;
   *ctx = result;
   return Status::Ok;
 }
@@ -1897,7 +1897,7 @@ Status BefsFileSystem::tree_save(const Inode& directory, const TreeCtx& ctx) {
 
 // Writes into the stream through the transaction.
 Status BefsFileSystem::tx_write_stream(const Inode& inode, uint64_t offset, ConstByteView data) {
-  if (offset > inode.size || data.size() > inode.size - offset) return Status::Corrupt;
+  if (offset > inode.size || data.size() > inode.size - offset) [[unlikely]] return Status::Corrupt;
   uint64_t done = 0;
   while (done < data.size()) {
     const uint64_t at = offset + done;
@@ -1930,18 +1930,18 @@ Status BefsFileSystem::tree_alloc_node(Inode* directory, TreeCtx* ctx, uint64_t*
   if (ctx->free_node != kNone) {
     uint8_t raw[8];
     const uint64_t node = ctx->free_node;
-    if (node % 8 != 0) return Status::Corrupt;
+    if (node % 8 != 0) [[unlikely]] return Status::Corrupt;
     const Status s = read_stream(*directory, node, ByteView(raw));
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     ByteReader in{ConstByteView(raw)};
     ctx->free_node = in.le64();  // (left_link: the next free node)
     *offset = node;
     return Status::Ok;
   }
   const uint64_t start = ctx->max_size, end = start + ctx->node_size;
-  if (end < start || end > max_file_size()) return Status::NoSpace;
+  if (end < start || end > max_file_size()) [[unlikely]] return Status::NoSpace;
   const Status s = grow_stream(directory, (end + block_size_ - 1) >> block_shift_);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (end > directory->size) directory->size = end;
   ctx->max_size = end;
   *offset = start;
@@ -1979,12 +1979,12 @@ Status BefsFileSystem::tree_unlink(const Inode& directory, uint64_t left, uint64
 // The tree of a new, empty directory: the header node and an empty root leaf.
 Status BefsFileSystem::init_tree(Inode* directory) {
   const uint32_t node_size = block_size_;
-  if (node_size > kMaxWriteNodeSize) return Status::Unsupported;
+  if (node_size > kMaxWriteNodeSize) [[unlikely]] return Status::Unsupported;
   Status s = grow_stream(directory, (uint64_t{node_size} * 2 + block_size_ - 1) >> block_shift_);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   directory->size = uint64_t{node_size} * 2;
   Owned buffer(allocator_, node_size);
-  if (!buffer.ok()) return Status::OutOfMemory;
+  if (!buffer.ok()) [[unlikely]] return Status::OutOfMemory;
   buffer.view().fill(0);
   ByteWriter w{buffer.view()};
   w.le32(kTreeMagic);
@@ -1995,9 +1995,9 @@ Status BefsFileSystem::init_tree(Inode* directory) {
   w.le64(kNone);
   w.le64(uint64_t{node_size} * 2);
   s = tx_write_stream(*directory, 0, ConstByteView(buffer.view()));
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   NodeEdit root(allocator_, node_size);
-  if (!root.ok()) return Status::OutOfMemory;
+  if (!root.ok()) [[unlikely]] return Status::OutOfMemory;
   root.reset_leaf();
   return edit_write(*directory, buffer.view(), node_size, root);
 }
@@ -2006,18 +2006,18 @@ Status BefsFileSystem::init_tree(Inode* directory) {
 Status BefsFileSystem::tree_insert(Inode* directory, StringView name, uint64_t inode_block) {
   TreeCtx ctx;
   Status s = tree_load(*directory, &ctx);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Owned buffer(allocator_, ctx.node_size);
   NodeEdit cur(allocator_, ctx.node_size), sibling(allocator_, ctx.node_size);
-  if (!buffer.ok() || !cur.ok() || !sibling.ok()) return Status::OutOfMemory;
+  if (!buffer.ok() || !cur.ok() || !sibling.ok()) [[unlikely]] return Status::OutOfMemory;
   PathStep path[kMaxDepth];
   uint32_t depth = 0;
   uint64_t at = ctx.root;
   for (;;) {  // down to the leaf
     s = edit_read(*directory, buffer.view(), at, &cur);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     if (cur.leaf()) break;
-    if (depth == kMaxDepth) return Status::Corrupt;
+    if (depth == kMaxDepth) [[unlikely]] return Status::Corrupt;
     uint32_t i = 0;
     while (i < cur.count() && compare_names(cur.key(i), name) < 0) ++i;
     path[depth++] = PathStep{at, i};
@@ -2029,13 +2029,13 @@ Status BefsFileSystem::tree_insert(Inode* directory, StringView name, uint64_t i
     if (order == 0) return Status::AlreadyExists;
     if (order > 0) break;
   }
-  if (!cur.insert(position, name.bytes(), inode_block)) return Status::Corrupt;
+  if (!cur.insert(position, name.bytes(), inode_block)) [[unlikely]] return Status::Corrupt;
 
   bool written = false;  // (the new root is written where it is made)
   while (!cur.fits()) {
     const uint32_t count = cur.count();
     const bool leaf = cur.leaf();
-    if (count < (leaf ? 2u : 3u)) return Status::Corrupt;
+    if (count < (leaf ? 2u : 3u)) [[unlikely]] return Status::Corrupt;
     // Split by size: the left part is about half of the bytes.
     uint32_t split = 0;
     uint64_t sum = 0;
@@ -2046,27 +2046,27 @@ Status BefsFileSystem::tree_insert(Inode* directory, StringView name, uint64_t i
 
     uint64_t other = 0;
     s = tree_alloc_node(directory, &ctx, &other);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     uint8_t separator[kMaxNameLength + 1];
     uint32_t separator_size = 0;
     sibling.reset_leaf();
     if (leaf) {  // the left part keeps its entries, its largest name goes up
       const ConstByteView last = cur.key(split - 1);
-      if (last.size() > sizeof separator) return Status::Corrupt;
+      if (last.size() > sizeof separator) [[unlikely]] return Status::Corrupt;
       separator_size = static_cast<uint32_t>(last.size());
       ByteView(separator, separator_size).copy_from(last);
       for (uint32_t j = split; j < count; ++j) {
-        if (!sibling.insert(sibling.count(), cur.key(j), cur.value(j))) return Status::Corrupt;
+        if (!sibling.insert(sibling.count(), cur.key(j), cur.value(j))) [[unlikely]] return Status::Corrupt;
       }
       cur.truncate(split);
     } else {  // the entry at `split` goes up; its child becomes the left part's last child
       const ConstByteView middle = cur.key(split);
-      if (middle.size() > sizeof separator) return Status::Corrupt;
+      if (middle.size() > sizeof separator) [[unlikely]] return Status::Corrupt;
       separator_size = static_cast<uint32_t>(middle.size());
       ByteView(separator, separator_size).copy_from(middle);
       sibling.overflow = cur.overflow;
       for (uint32_t j = split + 1; j < count; ++j) {
-        if (!sibling.insert(sibling.count(), cur.key(j), cur.value(j))) return Status::Corrupt;
+        if (!sibling.insert(sibling.count(), cur.key(j), cur.value(j))) [[unlikely]] return Status::Corrupt;
       }
       const uint64_t middle_child = cur.value(split);
       cur.truncate(split);
@@ -2084,18 +2084,18 @@ Status BefsFileSystem::tree_insert(Inode* directory, StringView name, uint64_t i
       w.le64(other);
       s = tx_write_stream(*directory, old_right, ConstByteView(raw));
     }
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
 
     const ConstByteView up(separator, separator_size);
     if (depth == 0) {  // the root split: a new root over the two halves
       uint64_t root = 0;
       s = tree_alloc_node(directory, &ctx, &root);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       cur.reset_leaf();
       cur.overflow = other;
-      if (!cur.insert(0, up, at)) return Status::Corrupt;
+      if (!cur.insert(0, up, at)) [[unlikely]] return Status::Corrupt;
       s = edit_write(*directory, buffer.view(), root, cur);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       ctx.root = root;
       ++ctx.levels;
       written = true;
@@ -2105,17 +2105,17 @@ Status BefsFileSystem::tree_insert(Inode* directory, StringView name, uint64_t i
     const uint64_t halved = at;
     at = step.offset;
     s = edit_read(*directory, buffer.view(), at, &cur);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     if (step.index < cur.count()) {
       cur.set_value(step.index, other);
     } else {
       cur.overflow = other;
     }
-    if (!cur.insert(step.index, up, halved)) return Status::Corrupt;
+    if (!cur.insert(step.index, up, halved)) [[unlikely]] return Status::Corrupt;
   }
   if (!written) {
     s = edit_write(*directory, buffer.view(), at, cur);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   }
   s = tree_save(*directory, ctx);
   ++tree_epoch_;
@@ -2127,18 +2127,18 @@ Status BefsFileSystem::tree_insert(Inode* directory, StringView name, uint64_t i
 Status BefsFileSystem::tree_remove(Inode* directory, StringView name) {
   TreeCtx ctx;
   Status s = tree_load(*directory, &ctx);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Owned buffer(allocator_, ctx.node_size);
   NodeEdit cur(allocator_, ctx.node_size);
-  if (!buffer.ok() || !cur.ok()) return Status::OutOfMemory;
+  if (!buffer.ok() || !cur.ok()) [[unlikely]] return Status::OutOfMemory;
   PathStep path[kMaxDepth];
   uint32_t depth = 0;
   uint64_t at = ctx.root;
   for (;;) {
     s = edit_read(*directory, buffer.view(), at, &cur);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     if (cur.leaf()) break;
-    if (depth == kMaxDepth) return Status::Corrupt;
+    if (depth == kMaxDepth) [[unlikely]] return Status::Corrupt;
     uint32_t i = 0;
     while (i < cur.count() && compare_names(cur.key(i), name) < 0) ++i;
     path[depth++] = PathStep{at, i};
@@ -2157,17 +2157,17 @@ Status BefsFileSystem::tree_remove(Inode* directory, StringView name) {
     if (depth == 0) {  // the root itself has nothing left below it
       cur.reset_leaf();
       s = edit_write(*directory, buffer.view(), at, cur);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       ctx.levels = 1;
       break;
     }
     s = tree_unlink(*directory, cur.left, cur.right);
     if (s == Status::Ok) s = tree_free_node(*directory, &ctx, at);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     const PathStep step = path[--depth];
     at = step.offset;
     s = edit_read(*directory, buffer.view(), at, &cur);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     if (step.index < cur.count()) {
       cur.remove(step.index);
     } else if (cur.count() > 0) {  // it was the overflow child: the child of the last entry takes that place
@@ -2177,19 +2177,19 @@ Status BefsFileSystem::tree_remove(Inode* directory, StringView name) {
       continue;
     }
     s = edit_write(*directory, buffer.view(), at, cur);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     break;
   }
   // A root with a single child gives way to it (the tree gets one level shallower).
   for (uint32_t guard = 0; guard < kMaxDepth; ++guard) {
     s = edit_read(*directory, buffer.view(), ctx.root, &cur);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     if (cur.leaf() || cur.count() > 0) break;
     const uint64_t old_root = ctx.root;
     ctx.root = cur.overflow;
     if (ctx.levels > 1) --ctx.levels;
     s = tree_free_node(*directory, &ctx, old_root);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
   }
   return tree_save(*directory, ctx);
 }
@@ -2227,7 +2227,7 @@ bool BefsFileSystem::block_to_run(uint64_t block, Run* run) const {
 // The directory that holds `path` and the name in it.
 Status BefsFileSystem::split_path(StringView path, Inode* parent, StringView* leaf) {
   StringView parent_path;
-  if (!split_parent(path, &parent_path, leaf) || !valid_name(*leaf)) return Status::InvalidPath;
+  if (!split_parent(path, &parent_path, leaf) || !valid_name(*leaf)) [[unlikely]] return Status::InvalidPath;
   StringView ignored;
   const Status s = resolve(parent_path, parent, &ignored);
   if (s != Status::Ok) return s;
@@ -2240,9 +2240,9 @@ Status BefsFileSystem::create_body(Inode* parent, StringView leaf, bool director
   uint64_t block = 0;
   if (s == Status::Ok && !run_to_block(run, &block)) s = Status::Corrupt;
   if (s == Status::Ok) s = tx_zero(block, 1);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Run parent_run;
-  if (!block_to_run(parent->block, &parent_run)) return Status::Corrupt;
+  if (!block_to_run(parent->block, &parent_run)) [[unlikely]] return Status::Corrupt;
   Inode fresh;
   fresh.block = block;
   fresh.mode = directory ? 0x41ED : 0x81A4;
@@ -2267,14 +2267,14 @@ Status BefsFileSystem::create_body(Inode* parent, StringView leaf, bool director
   w.le32(0);    // type
   w.le32(inode_size_);
   w.le32(0);
-  if (!w.ok() || w.position() != sizeof raw) return Status::Corrupt;
+  if (!w.ok() || w.position() != sizeof raw) [[unlikely]] return Status::Corrupt;
   s = tx_write(block << block_shift_, ConstByteView(raw));
   if (s == Status::Ok && directory) s = init_tree(&fresh);
   if (s == Status::Ok) s = store_inode(fresh);
   if (s == Status::Ok) s = tree_insert(parent, leaf, block);
   if (s == Status::Ok) s = store_inode(*parent);
   if (s == Status::Ok) s = touch(parent);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   *inode_block = block;
   return Status::Ok;
 }
@@ -2282,11 +2282,11 @@ Status BefsFileSystem::create_body(Inode* parent, StringView leaf, bool director
 Status BefsFileSystem::create_node(StringView path, bool directory, uint64_t* inode_block) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Status s = writable();
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Inode parent;
   StringView leaf;
   s = split_path(path, &parent, &leaf);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   uint64_t existing = 0;
   s = find(parent, leaf, &existing);
   if (s == Status::Ok) return Status::AlreadyExists;
@@ -2316,22 +2316,22 @@ Status BefsFileSystem::remove_body(Inode* parent, StringView leaf, uint64_t inod
 Status BefsFileSystem::remove(StringView path) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Status s = writable();
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Inode parent;
   StringView leaf;
   s = split_path(path, &parent, &leaf);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   uint64_t block = 0;
   s = find(parent, leaf, &block);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Inode node;
   s = read_inode(block, &node);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (is_open(block)) return Status::Busy;
   if (node.is_directory()) {
     bool empty = false;
     s = directory_empty(node, &empty);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) [[unlikely]] return s;
     if (!empty) return Status::NotEmpty;
   }
   if (node.is_directory()) {
@@ -2357,7 +2357,7 @@ Status BefsFileSystem::remove(StringView path) {
     if (s == Status::Ok) s = shrink_stream(&node, 0);
     if (s == Status::Ok) s = store_inode(node);
     if (s == Status::Ok) s = tx_commit();
-    if (s != Status::Ok) {
+    if (s != Status::Ok) [[unlikely]] {
       tx_rollback();
       return s;
     }
@@ -2379,7 +2379,7 @@ Status BefsFileSystem::rename_body(Inode* from_parent, StringView from_leaf, Ino
   if (s == Status::Ok && from_parent != to_parent) s = touch(from_parent);
   if (s == Status::Ok && node.is_directory() && from_parent != to_parent) {  // its parent link
     Run run;
-    if (!block_to_run(to_parent->block, &run)) return Status::Corrupt;
+    if (!block_to_run(to_parent->block, &run)) [[unlikely]] return Status::Corrupt;
     uint8_t raw[8];
     encode_run(run, raw);
     s = tx_write((node.block << block_shift_) + 44, ConstByteView(raw));
@@ -2390,30 +2390,30 @@ Status BefsFileSystem::rename_body(Inode* from_parent, StringView from_leaf, Ino
 Status BefsFileSystem::rename(StringView from, StringView to) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   Status s = writable();
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   Inode from_parent, to_parent;
   StringView from_leaf, to_leaf;
   s = split_path(from, &from_parent, &from_leaf);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   s = split_path(to, &to_parent, &to_leaf);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   uint64_t block = 0, taken = 0;
   s = find(from_parent, from_leaf, &block);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   s = find(to_parent, to_leaf, &taken);
   if (s == Status::Ok) return Status::AlreadyExists;
   if (s != Status::NotFound) return s;
   Inode node;
   s = read_inode(block, &node);
-  if (s != Status::Ok) return s;
+  if (s != Status::Ok) [[unlikely]] return s;
   if (node.is_directory()) {  // not into itself: walk up from the new parent
     uint64_t up = to_parent.block;
     for (uint32_t guard = 0; guard < 4096; ++guard) {
-      if (up == block) return Status::InvalidArgument;
+      if (up == block) [[unlikely]] return Status::InvalidArgument;
       if (up == root_block_) break;
       Inode above;
       s = read_inode(up, &above);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       if (above.parent == 0 || above.parent == up) break;
       up = above.parent;
     }
@@ -2435,7 +2435,7 @@ Status BefsFileSystem::create_directory(StringView path) {
 Status BefsFileSystem::send_discards() {
   kernel::ScopedRecursiveMutex lock(mutex_);
   if (!discard_.has_committed()) return Status::Ok;
-  if (!device_.flush()) return Status::IoError;   // (what freed them must be on the medium first)
+  if (!device_.flush()) [[unlikely]] return Status::IoError;   // (what freed them must be on the medium first)
   discard_.issue();
   return Status::Ok;
 }
@@ -2449,10 +2449,10 @@ void BefsFileSystem::send_discards_if_due() {
 Status BefsFileSystem::trim(StringView, uint64_t* discarded_bytes) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   *discarded_bytes = 0;
-  if (!writable_) return Status::ReadOnly;
-  if (!discard_.enabled()) return Status::Unsupported;
+  if (!writable_) [[unlikely]] return Status::ReadOnly;
+  if (!discard_.enabled()) [[unlikely]] return Status::Unsupported;
   if (tx_count_ != 0) return Status::Busy;   // (cannot happen between operations)
-  if (!device_.flush()) return Status::IoError;
+  if (!device_.flush()) [[unlikely]] return Status::IoError;
   discard_.issue();
   const uint32_t block_bits = block_size_ << 3;
   bool ok = true;
@@ -2460,7 +2460,7 @@ Status BefsFileSystem::trim(StringView, uint64_t* discarded_bytes) {
     const uint32_t limit = group_bits(group);
     for (uint32_t pos = 0; pos < limit;) {
       Status s = load_bitmap(1 + uint64_t{group} * bitmap_per_group_ + pos / block_bits);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       const uint32_t in_block = pos % block_bits;
       if (bitmap_[in_block >> 3] & (1u << (in_block & 7))) {
         ++pos;
@@ -2468,7 +2468,7 @@ Status BefsFileSystem::trim(StringView, uint64_t* discarded_bytes) {
       }
       uint32_t n = 0;
       s = clear_run(group, pos, limit, limit - pos, &n);
-      if (s != Status::Ok) return s;
+      if (s != Status::Ok) [[unlikely]] return s;
       if (n == 0) break;
       const uint64_t block = (uint64_t{group} << group_shift_) + pos;
       ok = discard_.discard_bytes_now(first_block_ * device_block_size_ + (block << block_shift_), uint64_t{n} << block_shift_, device_block_size_,
@@ -2482,7 +2482,7 @@ Status BefsFileSystem::trim(StringView, uint64_t* discarded_bytes) {
 Status BefsFileSystem::flush() {
   kernel::ScopedRecursiveMutex lock(mutex_);
   if (!writable_) return Status::Ok;
-  if (!device_.flush()) return Status::IoError;
+  if (!device_.flush()) [[unlikely]] return Status::IoError;
   discard_.issue();   // (the committed transactions that freed them are on the medium)
   return Status::Ok;
 }

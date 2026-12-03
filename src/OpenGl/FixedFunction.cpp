@@ -489,7 +489,7 @@ FixedProgram* GlApi::fixed_program(const FixedKey& key) {
   const uint32_t id = compile_program(vs.s.view(), fs.s.view());
   if (id == 0) return nullptr;
   UniquePointer<FixedProgram> made = UniquePointer<FixedProgram>::make(a_);
-  if (!made) return nullptr;
+  if (!made) [[unlikely]] return nullptr;
   made->key = key;
   made->program = id;
   FixedProgram* result = made.get();

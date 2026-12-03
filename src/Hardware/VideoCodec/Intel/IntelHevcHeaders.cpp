@@ -89,7 +89,7 @@ bool append_nal(ByteBuffer* out, uint32_t nal_type, ConstByteView rbsp, uint32_t
     ok = ok && out->put8(b);
     zeros = b == 0 ? zeros + 1 : 0;
   }
-  if (!ok) {
+  if (!ok) [[unlikely]] {
     out->truncate(before);
     return false;
   }
@@ -235,7 +235,7 @@ bool write_hevc_pps(const HevcStreamHeaders& s, ByteBuffer* out, uint32_t* bits)
 bool write_hevc_slice_header(const HevcStreamHeaders& s, const HevcSliceHeader& h, ByteBuffer* out, uint32_t* bits) {
   if (!valid(s) || h.qp < 0 || h.qp > 51 || !h.deblocking || h.poc_lsb >= (1u << s.log2_max_poc_lsb)) return false;
   const uint64_t before = out->size();
-  if (!append_nal_header(out, h.idr ? kNalIdrWRadl : h.non_reference ? kNalTrailN : kNalTrailR)) {
+  if (!append_nal_header(out, h.idr ? kNalIdrWRadl : h.non_reference ? kNalTrailN : kNalTrailR)) [[unlikely]] {
     out->truncate(before);
     return false;
   }
@@ -265,7 +265,7 @@ bool write_hevc_slice_header(const HevcStreamHeaders& s, const HevcSliceHeader& 
   b.se(h.qp - 26);                          // slice_qp_delta
   b.put(1, 1);                              // slice_loop_filter_across_slices_enabled_flag
   b.trailing();                             // byte_alignment()
-  if (!b.ok()) {
+  if (!b.ok()) [[unlikely]] {
     out->truncate(before);
     return false;
   }

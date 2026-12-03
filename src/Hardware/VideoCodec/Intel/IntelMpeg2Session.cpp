@@ -148,7 +148,7 @@ bool IntelMpeg2Decoder::decode_picture(const mpeg2::OffloadPicture& picture) {
 
   Mpeg2SliceJob jobs[kMaxSlices];
   uint64_t slice_count = 0;
-  if (!build_slices(picture, ArrayView<Mpeg2SliceJob>(jobs, kMaxSlices), &slice_count)) {
+  if (!build_slices(picture, ArrayView<Mpeg2SliceJob>(jobs, kMaxSlices), &slice_count)) [[unlikely]] {
     ++failed_;
     buffers_.grey(picture.slot);
     return false;
@@ -156,12 +156,12 @@ bool IntelMpeg2Decoder::decode_picture(const mpeg2::OffloadPicture& picture) {
   // The slices, one after the other, each with its start code, in the bitstream buffer.
   host_bits_.clear();
   for (const ConstByteView& slice : picture.slices)
-    if (!host_bits_.append(slice)) {
+    if (!host_bits_.append(slice)) [[unlikely]] {
       ++failed_;
       return false;
     }
   uint32_t bitstream = 0;
-  if (!host_bits_.put_zeros(kBitstreamPadding) || !buffers_.upload_bitstream(host_bits_.view(), &bitstream)) {
+  if (!host_bits_.put_zeros(kBitstreamPadding) || !buffers_.upload_bitstream(host_bits_.view(), &bitstream)) [[unlikely]] {
     ++failed_;
     return false;
   }
@@ -203,7 +203,7 @@ bool IntelMpeg2Decoder::decode_picture(const mpeg2::OffloadPicture& picture) {
   const bool field = pic.structure != mpeg2::kFramePicture;
   const uint32_t first = field && pic.structure == mpeg2::kBottomField ? 1 : 0, step = field ? 2 : 1;
   if (!buffers_.read_back(picture.slot, picture.plane[0], static_cast<uint32_t>(picture.stride[0]), picture.plane[1], static_cast<uint32_t>(picture.stride[1]), picture.plane[2],
-                          static_cast<uint32_t>(picture.stride[2]), first, step)) {
+                          static_cast<uint32_t>(picture.stride[2]), first, step)) [[unlikely]] {
     ++failed_;
     return false;
   }
@@ -212,12 +212,12 @@ bool IntelMpeg2Decoder::decode_picture(const mpeg2::OffloadPicture& picture) {
 }
 
 SubmitResult IntelMpeg2Decoder::submit(const VideoPacket& packet) {
-  if (!buffers_.leased()) {
+  if (!buffers_.leased()) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }
   if (cpu_.ready()) return SubmitResult::Full;
-  if (!cpu_.decode(packet.data, packet.pts_us)) {
+  if (!cpu_.decode(packet.data, packet.pts_us)) [[unlikely]] {
     ++stats_.errors;
     return SubmitResult::Invalid;
   }

@@ -27,7 +27,7 @@ constexpr uint64_t kRegisterBytes = 0x200000, kBarSize = 16u << 20;
 }  // namespace
 
 bool IntelGpu::initialize() {
-  if (!UefiGopGpu::initialize()) return false;
+  if (!UefiGopGpu::initialize()) [[unlikely]] return false;
   try_native();
   return true;
 }
@@ -232,12 +232,12 @@ PanelLightStatus IntelPanelOutput::light_panel() {
     status_ = "no eDP panel found";
     return PanelLightStatus::NoPanel;
   }
-  if (!delay_) {
+  if (!delay_) [[unlikely]] {
     status_ = "the panel's power sequence has no way to wait";
     return PanelLightStatus::NotSupported;
   }
   // 1. Panel power (T1+T3 are the sequencer's).
-  if (!panel_power_on()) {
+  if (!panel_power_on()) [[unlikely]] {
     panel_power_off();
     status_ = "the panel's power did not come on";
     return PanelLightStatus::PowerFailed;

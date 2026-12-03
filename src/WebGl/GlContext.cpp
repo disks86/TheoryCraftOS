@@ -1202,7 +1202,7 @@ void GlContext::vertex_attrib_value(uint32_t index, const float* v, const int32_
 }
 
 const VertexAttrib* GlContext::attrib(uint32_t index) const {
-  if (index >= kMaxAttribSlots) return nullptr;
+  if (index >= kMaxAttribSlots) [[unlikely]] return nullptr;
   return &(vao_id_ == 0 ? &default_vao_ : vaos_[vao_id_ - 1].get())->attribs[index];
 }
 

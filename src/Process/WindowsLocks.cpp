@@ -35,7 +35,7 @@ bool file_and_range(Process& p, const SyscallRequest& r, uint64_t offset_at, uin
   OpenObject* file = p.files().object(slot);
   if (p.files().kind(slot) != DescriptorKind::File || !file || !p.files().host_path_of(file->path.view(), path)) { *status = kInvalidDevice; return false; }
   *owner = file;
-  if (!p.read_user_u64(offset_at, offset) || !p.read_user_u64(length_at, length)) { *status = kAccessViolation; return false; }
+  if (!p.read_user_u64(offset_at, offset) || !p.read_user_u64(length_at, length)) [[unlikely]] { *status = kAccessViolation; return false; }
   if (*length != 0 && *length - 1 > ~uint64_t{0} - *offset) { *status = kInvalidLockRange; return false; }      // past the end of the 64-bit range
   return true;
 }

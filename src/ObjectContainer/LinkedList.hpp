@@ -109,7 +109,7 @@ class LinkedList final : public IObjectContainer<T> {
   bool link(Node* before, Node* after, const T& value) {
     static_assert(container_support::kFitsAllocatorAlignment<Node>, "type is over-aligned for the allocator");
     void* memory = allocator_.allocate(sizeof(Node));
-    if (!memory) return false;
+    if (!memory) [[unlikely]] return false;
     Node* node = new (memory) Node{before, after, value};
     (before ? before->next : head_) = node;
     (after ? after->previous : tail_) = node;

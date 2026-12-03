@@ -34,7 +34,7 @@ bool RawSocket::send_to_ip(const IpAddress& address, uint16_t, ConstByteView dat
   const uint8_t hops = __atomic_load_n(&hop_limit_, __ATOMIC_ACQUIRE);
   if (kind_ == RawKind::Echo) {      // an echo request, sent under this socket's identifier whatever the program wrote there
     uint8_t storage[kMaxIpPayload];
-    if (data.size() < 8 || data.size() > ip_.max_payload_for(address) || data.size() > sizeof(storage)) return false;
+    if (data.size() < 8 || data.size() > ip_.max_payload_for(address) || data.size() > sizeof(storage)) [[unlikely]] return false;
     if (data[0] != (v6_ ? kEchoRequest6 : kEchoRequest4) || data[1] != 0) return false;
     const ByteView message = ByteView(storage).first(data.size());
     message.copy_from(data);
@@ -139,7 +139,7 @@ SharedPointer<RawSocket> RawManager::open(bool v6, uint8_t protocol, RawKind kin
     }
   }
   SharedPointer<RawSocket> socket = SharedPointer<RawSocket>::make(allocator_, ip_, allocator_, v6, protocol, kind, identifier);
-  if (!socket || !sockets_.push_back(socket)) return SharedPointer<RawSocket>();
+  if (!socket || !sockets_.push_back(socket)) [[unlikely]] return SharedPointer<RawSocket>();
   __atomic_store_n(&open_, static_cast<uint32_t>(sockets_.count()), __ATOMIC_RELEASE);
   return socket;
 }

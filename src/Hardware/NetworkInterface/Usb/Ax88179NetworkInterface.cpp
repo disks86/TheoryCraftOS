@@ -65,7 +65,7 @@ constexpr UsbId kDevices[] = {
 
 bool Ax88179RxParser::start(ConstByteView transfer) {
   *this = Ax88179RxParser();
-  if (transfer.size() < 4) {
+  if (transfer.size() < 4) [[unlikely]] {
     ++errors_;
     return false;
   }
@@ -73,7 +73,7 @@ bool Ax88179RxParser::start(ConstByteView transfer) {
   const uint32_t word = trailer.le32();
   const uint32_t count = word & 0xFFFF, table = word >> 16;
   const ConstByteView body = transfer.first(transfer.size() - 4);
-  if (uint64_t{table} + uint64_t{count} * 4 > body.size()) {   // the table must lie in front of the trailer
+  if (uint64_t{table} + uint64_t{count} * 4 > body.size()) [[unlikely]] {   // the table must lie in front of the trailer
     ++errors_;
     return false;
   }
@@ -185,7 +185,7 @@ bool Ax88179NetworkInterface::initialize() {
   uint16_t control = 0;
   if (ok && read_phy(kPhyBasicControl, &control)) write_phy(kPhyBasicControl, control | kBasicControlAutoNegotiate | kBasicControlRestartAutoNegotiate);
   if (!ok || !host_.start_bulk_endpoint(port_, endpoints_.bulk_out, endpoints_.out_max_packet) ||
-      !host_.start_bulk_in_stream(port_, endpoints_.bulk_in, endpoints_.in_max_packet)) {   // (controllers that cannot receive without waiting refuse)
+      !host_.start_bulk_in_stream(port_, endpoints_.bulk_in, endpoints_.in_max_packet)) [[unlikely]] {   // (controllers that cannot receive without waiting refuse)
     release();
     return false;
   }

@@ -90,7 +90,7 @@ bool size_picture(allocators::IAllocator& allocator, mpeg4::Picture& p, int mb_w
   const uint64_t w = static_cast<uint64_t>(mb_width) * 16, h = static_cast<uint64_t>(mb_height) * 16, mbs = static_cast<uint64_t>(mb_width) * static_cast<uint64_t>(mb_height);
   if (p.width == static_cast<int>(w) && p.height == static_cast<int>(h) && p.plane[0].size() == w * h && p.mbs.size() == mbs) return true;
   p.width = p.height = 0;
-  if (!p.plane[0].alloc(allocator, w * h) || !p.plane[1].alloc(allocator, w / 2 * (h / 2)) || !p.plane[2].alloc(allocator, w / 2 * (h / 2)) || !p.mbs.alloc(allocator, mbs))
+  if (!p.plane[0].alloc(allocator, w * h) || !p.plane[1].alloc(allocator, w / 2 * (h / 2)) || !p.plane[2].alloc(allocator, w / 2 * (h / 2)) || !p.mbs.alloc(allocator, mbs)) [[unlikely]]
     return false;
   p.width = static_cast<int>(w);
   p.height = static_cast<int>(h);
@@ -102,8 +102,8 @@ bool size_picture(allocators::IAllocator& allocator, mpeg4::Picture& p, int mb_w
 bool copy_picture(allocators::IAllocator& allocator, mpeg4::Picture& dst, const mpeg4::Picture& src) {
   if (!size_picture(allocator, dst, src.width / 16, src.height / 16)) return false;
   for (int c = 0; c < 3; ++c)
-    if (!ByteView(dst.plane[c].data(), dst.plane[c].size()).copy_from(ConstByteView(src.plane[c].data(), src.plane[c].size()))) return false;
-  if (!ArrayView<mpeg4::MbInfo>(dst.mbs.data(), dst.mbs.size()).copy_from(ArrayView<const mpeg4::MbInfo>(src.mbs.data(), src.mbs.size()))) return false;
+    if (!ByteView(dst.plane[c].data(), dst.plane[c].size()).copy_from(ConstByteView(src.plane[c].data(), src.plane[c].size()))) [[unlikely]] return false;
+  if (!ArrayView<mpeg4::MbInfo>(dst.mbs.data(), dst.mbs.size()).copy_from(ArrayView<const mpeg4::MbInfo>(src.mbs.data(), src.mbs.size()))) [[unlikely]] return false;
   dst.type = src.type;
   return true;
 }
@@ -170,10 +170,10 @@ bool DxvaMpeg4Decoder::to_nv12(const mpeg4::Picture& picture) {
   const uint64_t w = format.width, h = format.height, cw = w / 2, ch = h / 2;
   const ConstByteView y(picture.plane[0].data(), picture.plane[0].size()), u(picture.plane[1].data(), picture.plane[1].size()),
       v(picture.plane[2].data(), picture.plane[2].size());
-  if (y.size() < w * h || u.size() < cw * ch || v.size() < cw * ch) return false;
+  if (y.size() < w * h || u.size() < cw * ch || v.size() < cw * ch) [[unlikely]] return false;
   ByteView luma = out_.plane(0), chroma = out_.plane(1);
   for (uint64_t row = 0; row < h; ++row)
-    if (!luma.subview(row * format.plane_stride(0), w).copy_from(y.subview(row * w, w))) return false;
+    if (!luma.subview(row * format.plane_stride(0), w).copy_from(y.subview(row * w, w))) [[unlikely]] return false;
   for (uint64_t row = 0; row < ch; ++row) {
     ByteView line = chroma.subview(row * format.plane_stride(1), 2 * cw);
     const ConstByteView cb = u.subview(row * cw, cw), cr = v.subview(row * cw, cw);
@@ -189,17 +189,17 @@ DxvaResult DxvaMpeg4Decoder::decode(const DxvaPicture& picture, DxvaDecodedPictu
   out->detail = nullptr;
   out->frame = VideoFrame();
   PicParamsMpeg4Part2 pp;
-  if (picture.picture_parameters.size() < sizeof(PicParamsMpeg4Part2) || !dxva::read_mpeg4_picture_parameters(picture.picture_parameters, &pp))
+  if (picture.picture_parameters.size() < sizeof(PicParamsMpeg4Part2) || !dxva::read_mpeg4_picture_parameters(picture.picture_parameters, &pp)) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "the picture parameters are missing or shorter than DXVA_PicParams_MPEG4_PART2");
   out->surface = pp.wDecodedPictureIndex;
 
   // --- what the plane is
   const uint16_t flags = pp.wPicFlagBitFields;
   const bool short_header = pp.short_video_header != 0;
-  if (pp.short_video_header > 1) return refuse(out, DxvaResult::Invalid, "short_video_header is not 0 or 1");
-  if (pp.vop_coding_type > 3) return refuse(out, DxvaResult::Invalid, "vop_coding_type is not 0 .. 3");
+  if (pp.short_video_header > 1) [[unlikely]] return refuse(out, DxvaResult::Invalid, "short_video_header is not 0 or 1");
+  if (pp.vop_coding_type > 3) [[unlikely]] return refuse(out, DxvaResult::Invalid, "vop_coding_type is not 0 .. 3");
   const mpeg4::VopType type = static_cast<mpeg4::VopType>(pp.vop_coding_type);
-  if ((flags & dxva::kMpeg4PicPostProcMask) != 0)
+  if ((flags & dxva::kMpeg4PicPostProcMask) != 0) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "post-processing (unPicPostProc) that the configuration does not offer (ConfigDecoderSpecific 0: no deblocking or deringing)");
   const bool simple = config_.profile == DxvaProfile::Mpeg4Pt2Simple, gmc_profile = config_.profile == DxvaProfile::Mpeg4Pt2AdvSimpleGmc;
   const uint32_t sprite_enable = pp.wSpriteBitFields & dxva::kMpeg4SpriteEnableMask;
@@ -209,49 +209,49 @@ DxvaResult DxvaMpeg4Decoder::decode(const DxvaPicture& picture, DxvaDecodedPictu
   const bool reversible_vlc = (flags & dxva::kMpeg4PicReversibleVlc) != 0;
   const uint32_t fcode_forward = pp.wFcodeBitFields & 7, fcode_backward = (pp.wFcodeBitFields >> 3) & 7;
   if (short_header) {
-    if (type != mpeg4::VopType::I && type != mpeg4::VopType::P) return refuse(out, DxvaResult::Invalid, "a short video header picture that is not I or P");
+    if (type != mpeg4::VopType::I && type != mpeg4::VopType::P) [[unlikely]] return refuse(out, DxvaResult::Invalid, "a short video header picture that is not I or P");
   } else {
-    if ((flags & dxva::kMpeg4PicReducedResolution) != 0) return refuse(out, DxvaResult::Unsupported, "reduced resolution planes (reduced_resolution_vop_enable)");
-    if (sprite_enable == 1)
+    if ((flags & dxva::kMpeg4PicReducedResolution) != 0) [[unlikely]] return refuse(out, DxvaResult::Unsupported, "reduced resolution planes (reduced_resolution_vop_enable)");
+    if (sprite_enable == 1) [[unlikely]]
       return refuse(out, DxvaResult::Invalid, "static sprites (sprite_enable 1): a Main profile tool, which no DXVA MPEG-4 Part 2 profile has or can describe");
-    if (sprite_enable == 3) return refuse(out, DxvaResult::Invalid, "sprite_enable 3 is reserved");
-    if (sprite_enable == 2 && !gmc_profile) return refuse(out, DxvaResult::Invalid, "global motion compensation (sprite_enable 2) needs the ADVSIMPLE_GMC profile");
-    if (sprite_enable == 2 && warping_points > 3) return refuse(out, DxvaResult::Invalid, "more than 3 warping points (the Advanced Simple profile has at most 3)");
-    if (type == mpeg4::VopType::S && sprite_enable != 2) return refuse(out, DxvaResult::Invalid, "an S plane in a layer without global motion compensation");
-    if (simple && (type == mpeg4::VopType::B || interlaced || quarter_sample || quant_type))
+    if (sprite_enable == 3) [[unlikely]] return refuse(out, DxvaResult::Invalid, "sprite_enable 3 is reserved");
+    if (sprite_enable == 2 && !gmc_profile) [[unlikely]] return refuse(out, DxvaResult::Invalid, "global motion compensation (sprite_enable 2) needs the ADVSIMPLE_GMC profile");
+    if (sprite_enable == 2 && warping_points > 3) [[unlikely]] return refuse(out, DxvaResult::Invalid, "more than 3 warping points (the Advanced Simple profile has at most 3)");
+    if (type == mpeg4::VopType::S && sprite_enable != 2) [[unlikely]] return refuse(out, DxvaResult::Invalid, "an S plane in a layer without global motion compensation");
+    if (simple && (type == mpeg4::VopType::B || interlaced || quarter_sample || quant_type)) [[unlikely]]
       return refuse(out, DxvaResult::Invalid, "a tool the Simple profile does not have (B planes, interlace, quarter samples, the MPEG quantiser)");
     // (verid 1: the first version's syntax, without quarter samples and GMC; any other (2, 4, 5 ...: what encoders write) has them; 0 is reserved)
-    if (pp.video_object_layer_verid == 0 || pp.video_object_layer_verid > 15) return refuse(out, DxvaResult::Invalid, "video_object_layer_verid is not 1 .. 15");
-    if (pp.video_object_layer_verid == 1 && (quarter_sample || sprite_enable == 2)) return refuse(out, DxvaResult::Invalid, "quarter samples or GMC in a version 1 layer");
-    if (reversible_vlc && !data_partitioned) return refuse(out, DxvaResult::Invalid, "reversible_vlc without data_partitioned");
-    if (pp.vop_time_increment_resolution == 0) return refuse(out, DxvaResult::Invalid, "vop_time_increment_resolution is 0");
+    if (pp.video_object_layer_verid == 0 || pp.video_object_layer_verid > 15) [[unlikely]] return refuse(out, DxvaResult::Invalid, "video_object_layer_verid is not 1 .. 15");
+    if (pp.video_object_layer_verid == 1 && (quarter_sample || sprite_enable == 2)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "quarter samples or GMC in a version 1 layer");
+    if (reversible_vlc && !data_partitioned) [[unlikely]] return refuse(out, DxvaResult::Invalid, "reversible_vlc without data_partitioned");
+    if (pp.vop_time_increment_resolution == 0) [[unlikely]] return refuse(out, DxvaResult::Invalid, "vop_time_increment_resolution is 0");
   }
   const bool coded = short_header || (flags & dxva::kMpeg4PicVopCoded) != 0;
-  if (coded && (picture.slice_control.empty() || picture.bitstream.empty())) return refuse(out, DxvaResult::Invalid, "no slice control or bitstream buffer");
+  if (coded && (picture.slice_control.empty() || picture.bitstream.empty())) [[unlikely]] return refuse(out, DxvaResult::Invalid, "no slice control or bitstream buffer");
   if (coded) {
-    if (pp.vop_quant < 1 || pp.vop_quant > 31) return refuse(out, DxvaResult::Invalid, "vop_quant outside 1..31");
-    if (!short_header && type != mpeg4::VopType::I && fcode_forward == 0) return refuse(out, DxvaResult::Invalid, "vop_fcode_forward is 0");
-    if (!short_header && type == mpeg4::VopType::B && fcode_backward == 0) return refuse(out, DxvaResult::Invalid, "vop_fcode_backward is 0");
+    if (pp.vop_quant < 1 || pp.vop_quant > 31) [[unlikely]] return refuse(out, DxvaResult::Invalid, "vop_quant outside 1..31");
+    if (!short_header && type != mpeg4::VopType::I && fcode_forward == 0) [[unlikely]] return refuse(out, DxvaResult::Invalid, "vop_fcode_forward is 0");
+    if (!short_header && type == mpeg4::VopType::B && fcode_backward == 0) [[unlikely]] return refuse(out, DxvaResult::Invalid, "vop_fcode_backward is 0");
   }
-  if (pp.vop_width == 0 || pp.vop_height == 0) return refuse(out, DxvaResult::Invalid, "vop_width or vop_height is 0");
+  if (pp.vop_width == 0 || pp.vop_height == 0) [[unlikely]] return refuse(out, DxvaResult::Invalid, "vop_width or vop_height is 0");
   const int mb_width = (pp.vop_width + 15) / 16, mb_height = (pp.vop_height + 15) / 16;
   if (mb_width > mpeg4::kMaxMbWidth || mb_height > mpeg4::kMaxMbHeight || static_cast<uint32_t>(mb_width) * 16 > (config_.width + 15) / 16 * 16 ||
-      static_cast<uint32_t>(mb_height) * 16 > (config_.height + 15) / 16 * 16)
+      static_cast<uint32_t>(mb_height) * 16 > (config_.height + 15) / 16 * 16) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "the picture is larger than the decoder's surfaces");
   const bool needs_forward = type != mpeg4::VopType::I, needs_backward = type == mpeg4::VopType::B;
-  if (needs_backward && (pp.TRD[0] == 0 || pp.TRB[0] == 0 || pp.TRB[0] >= pp.TRD[0] || pp.TRD[0] > 0xFFFF))
+  if (needs_backward && (pp.TRD[0] == 0 || pp.TRB[0] == 0 || pp.TRB[0] >= pp.TRD[0] || pp.TRD[0] > 0xFFFF)) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "a B plane whose TRB / TRD are not 0 < TRB < TRD < 65536");
-  if (needs_backward && interlaced && (pp.TRD[1] == 0 || pp.TRB[1] == 0 || pp.TRB[1] >= pp.TRD[1] || pp.TRD[1] > 0xFFFF))
+  if (needs_backward && interlaced && (pp.TRD[1] == 0 || pp.TRB[1] == 0 || pp.TRB[1] >= pp.TRD[1] || pp.TRD[1] > 0xFFFF)) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "an interlaced B plane whose field TRB / TRD are not 0 < TRB < TRD < 65536");
 
   // --- the surfaces
   uint32_t key = 0, forward_key = 0, backward_key = 0;
-  if (!dxva::output_surface_key(picture, config_.surfaces, pp.wDecodedPictureIndex, &key)) return refuse(out, DxvaResult::Invalid, "wDecodedPictureIndex is out of range");
-  if (needs_forward && !dxva::surface_key(picture, config_.surfaces, pp.wForwardRefPictureIndex, &forward_key))
+  if (!dxva::output_surface_key(picture, config_.surfaces, pp.wDecodedPictureIndex, &key)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "wDecodedPictureIndex is out of range");
+  if (needs_forward && !dxva::surface_key(picture, config_.surfaces, pp.wForwardRefPictureIndex, &forward_key)) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "wForwardRefPictureIndex is out of range");
-  if (needs_backward && !dxva::surface_key(picture, config_.surfaces, pp.wBackwardRefPictureIndex, &backward_key))
+  if (needs_backward && !dxva::surface_key(picture, config_.surfaces, pp.wBackwardRefPictureIndex, &backward_key)) [[unlikely]]
     return refuse(out, DxvaResult::Invalid, "wBackwardRefPictureIndex is out of range");
-  if (type == mpeg4::VopType::I && !coded) return refuse(out, DxvaResult::Invalid, "an I plane that is not coded (it has nothing to repeat)");
+  if (type == mpeg4::VopType::I && !coded) [[unlikely]] return refuse(out, DxvaResult::Invalid, "an I plane that is not coded (it has nothing to repeat)");
 
   // --- the matrices (validated before any is taken)
   uint8_t intra[64], non_intra[64];
@@ -261,13 +261,13 @@ DxvaResult DxvaMpeg4Decoder::decode(const DxvaPicture& picture, DxvaDecodedPictu
   }
   if (!picture.quantization_matrix.empty()) {
     QmatrixMpeg2 qm;
-    if (picture.quantization_matrix.size() < sizeof(QmatrixMpeg2) || !dxva::read_mpeg2_qmatrix(picture.quantization_matrix, &qm))
+    if (picture.quantization_matrix.size() < sizeof(QmatrixMpeg2) || !dxva::read_mpeg2_qmatrix(picture.quantization_matrix, &qm)) [[unlikely]]
       return refuse(out, DxvaResult::Invalid, "the quantization matrix buffer is shorter than DXVA_QmatrixData");
     for (int m = 0; m < 2; ++m) {
-      if (qm.bNewQmatrix[m] > 1) return refuse(out, DxvaResult::Invalid, "bNewQmatrix is not 0 or 1");
+      if (qm.bNewQmatrix[m] > 1) [[unlikely]] return refuse(out, DxvaResult::Invalid, "bNewQmatrix is not 0 or 1");
       if (!qm.bNewQmatrix[m]) continue;
       for (uint16_t v : qm.Qmatrix[m])
-        if (v < 1 || v > 255) return refuse(out, DxvaResult::Invalid, "a quantiser matrix entry outside 1..255");
+        if (v < 1 || v > 255) [[unlikely]] return refuse(out, DxvaResult::Invalid, "a quantiser matrix entry outside 1..255");
     }
     for (int i = 0; i < 64; ++i) {
       if (qm.bNewQmatrix[0]) intra[i] = static_cast<uint8_t>(qm.Qmatrix[0][i]);
@@ -276,29 +276,29 @@ DxvaResult DxvaMpeg4Decoder::decode(const DxvaPicture& picture, DxvaDecodedPictu
   }
 
   // --- the pieces, back to back
-  if (picture.slice_control.size() % sizeof(SliceInfoMpeg2) != 0) return refuse(out, DxvaResult::Invalid, "the slice control buffer is not a whole number of DXVA_SliceInfo");
+  if (picture.slice_control.size() % sizeof(SliceInfoMpeg2) != 0) [[unlikely]] return refuse(out, DxvaResult::Invalid, "the slice control buffer is not a whole number of DXVA_SliceInfo");
   const uint64_t slice_count = picture.slice_control.size() / sizeof(SliceInfoMpeg2);
-  if (slice_count > kMaxSlices) return refuse(out, DxvaResult::Invalid, "too many slices");
+  if (slice_count > kMaxSlices) [[unlikely]] return refuse(out, DxvaResult::Invalid, "too many slices");
   data_.clear();
   uint32_t mb_bit_offset = 0;
   ByteReader sr(picture.slice_control);
   for (uint64_t i = 0; i < slice_count; ++i) {
     SliceInfoMpeg2 si;
-    if (!dxva::read_mpeg2_slice_info(sr, &si)) return refuse(out, DxvaResult::Invalid, "the slice control buffer is truncated");
-    if (si.wBadSliceChopping != 0) return refuse(out, DxvaResult::Unsupported, "a slice split over several bitstream buffers (wBadSliceChopping)");
-    if (si.bStartCodeBitOffset != 0) return refuse(out, DxvaResult::Unsupported, "a slice whose data does not begin at the first bit of a byte");
+    if (!dxva::read_mpeg2_slice_info(sr, &si)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "the slice control buffer is truncated");
+    if (si.wBadSliceChopping != 0) [[unlikely]] return refuse(out, DxvaResult::Unsupported, "a slice split over several bitstream buffers (wBadSliceChopping)");
+    if (si.bStartCodeBitOffset != 0) [[unlikely]] return refuse(out, DxvaResult::Unsupported, "a slice whose data does not begin at the first bit of a byte");
     const uint64_t bytes = (uint64_t{si.dwSliceBitsInBuffer} + 7) / 8;
     ConstByteView slice;
-    if (bytes == 0 || !picture.bitstream.try_subview(si.dwSliceDataLocation, bytes, &slice)) return refuse(out, DxvaResult::Invalid, "a slice outside the bitstream buffer");
+    if (bytes == 0 || !picture.bitstream.try_subview(si.dwSliceDataLocation, bytes, &slice)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "a slice outside the bitstream buffer");
     if (i == 0) {
       mb_bit_offset = si.wMBbitOffset;
-      if (mb_bit_offset > si.dwSliceBitsInBuffer) return refuse(out, DxvaResult::Invalid, "wMBbitOffset is past the end of the first slice");
+      if (mb_bit_offset > si.dwSliceBitsInBuffer) [[unlikely]] return refuse(out, DxvaResult::Invalid, "wMBbitOffset is past the end of the first slice");
     }
-    if (!data_.append(slice)) return refuse(out, DxvaResult::Invalid, "out of memory");
+    if (!data_.append(slice)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "out of memory");
   }
   const ConstByteView data = data_.view();
   const bool with_start_code = !short_header && data.size() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1 && data[3] == 0xB6;
-  if (short_header && !mpeg4::is_short_header(data)) return refuse(out, DxvaResult::Invalid, "a short video header picture that does not begin with its picture start code");
+  if (short_header && !mpeg4::is_short_header(data)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "a short video header picture that does not begin with its picture start code");
 
   // --- the layer the parameters stand for, and the plane header
   mpeg4::Vol vol;
@@ -344,7 +344,7 @@ DxvaResult DxvaMpeg4Decoder::decode(const DxvaPicture& picture, DxvaDecodedPictu
       // The plane header is in the data: it must be the one the parameters describe.
       body = data.subview(4);
       mpeg4::VopHeader h;
-      if (!mpeg4::parse_vop_header(body, vol, &h)) return refuse(out, DxvaResult::Invalid, "the plane header in the bitstream cannot be read with the layer the parameters describe");
+      if (!mpeg4::parse_vop_header(body, vol, &h)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "the plane header in the bitstream cannot be read with the layer the parameters describe");
       if (h.type == mpeg4::VopType::S && type == mpeg4::VopType::P && vol.gmc) {
         // An S (GMC) plane sent as a P plane, as the specification's "vop_coding_type shall not be 3" has it (see the top of the file).
         header.type = mpeg4::VopType::S;
@@ -358,7 +358,7 @@ DxvaResult DxvaMpeg4Decoder::decode(const DxvaPicture& picture, DxvaDecodedPictu
         for (uint32_t i = 0; same && header.type == mpeg4::VopType::S && i < vol.warping_points; ++i)
           same = h.sprite_trajectory[i][0] == header.sprite_trajectory[i][0] && h.sprite_trajectory[i][1] == header.sprite_trajectory[i][1];
       }
-      if (!same) return refuse(out, DxvaResult::Invalid, "the plane header in the bitstream is not the one the picture parameters describe");
+      if (!same) [[unlikely]] return refuse(out, DxvaResult::Invalid, "the plane header in the bitstream is not the one the picture parameters describe");
       header = h;
     }
   }
@@ -381,11 +381,11 @@ DxvaResult DxvaMpeg4Decoder::decode(const DxvaPicture& picture, DxvaDecodedPictu
   const bool into_reference = (needs_forward && forward_key == key) || (needs_backward && backward_key == key);
   bool fresh = false;
   Mpeg4Surface* target = surfaces_.claim(key, ArrayView<const uint32_t>(keep, keep_count), &fresh);
-  if (!target) return refuse(out, DxvaResult::Invalid, "no surface entry is free");
+  if (!target) [[unlikely]] return refuse(out, DxvaResult::Invalid, "no surface entry is free");
   mpeg4::Core::ExternalPicture ext;
   ext.forward = needs_forward ? reference(forward_key) : nullptr;
   ext.backward = needs_backward ? reference(backward_key) : nullptr;
-  if ((needs_forward && !ext.forward) || (needs_backward && !ext.backward)) return refuse(out, DxvaResult::Invalid, "out of memory");
+  if ((needs_forward && !ext.forward) || (needs_backward && !ext.backward)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "out of memory");
   ext.pp_time = pp.TRD[0];
   ext.pb_time = pp.TRB[0];
   ext.pp_field_time = pp.TRD[1];
@@ -395,7 +395,7 @@ DxvaResult DxvaMpeg4Decoder::decode(const DxvaPicture& picture, DxvaDecodedPictu
 
   if (!coded) {
     // vop_coded 0: the plane repeats the picture it would predict from.
-    if (ext.forward != &target->picture && !copy_picture(allocator_, target->picture, *ext.forward)) {
+    if (ext.forward != &target->picture && !copy_picture(allocator_, target->picture, *ext.forward)) [[unlikely]] {
       target->decoded = false;
       return refuse(out, DxvaResult::Invalid, "out of memory");
     }
@@ -405,7 +405,7 @@ DxvaResult DxvaMpeg4Decoder::decode(const DxvaPicture& picture, DxvaDecodedPictu
       mpeg4::ShortHeader sh;
       status = core_.decode_external_short(data, ext, &sh);
       if (status == mpeg4::Core::ExternalStatus::Decoded &&
-          (sh.inter != (type == mpeg4::VopType::P) || sh.quant != pp.vop_quant || sh.width != pp.vop_width || sh.height != pp.vop_height)) {
+          (sh.inter != (type == mpeg4::VopType::P) || sh.quant != pp.vop_quant || sh.width != pp.vop_width || sh.height != pp.vop_height)) [[unlikely]] {
         if (!into_reference) target->decoded = false;
         return refuse(out, DxvaResult::Invalid, "the short video header in the bitstream is not the one the picture parameters describe");
       }
@@ -413,12 +413,12 @@ DxvaResult DxvaMpeg4Decoder::decode(const DxvaPicture& picture, DxvaDecodedPictu
       mpeg4::VopHeader used;
       status = core_.decode_external(vol, &header, body, ext, &used);
     }
-    if (status != mpeg4::Core::ExternalStatus::Decoded) {
+    if (status != mpeg4::Core::ExternalStatus::Decoded) [[unlikely]] {
       if (!into_reference) target->decoded = false;
-      if (status == mpeg4::Core::ExternalStatus::NoMemory) return refuse(out, DxvaResult::Invalid, "out of memory");
+      if (status == mpeg4::Core::ExternalStatus::NoMemory) [[unlikely]] return refuse(out, DxvaResult::Invalid, "out of memory");
       return refuse(out, DxvaResult::Invalid, "the plane cannot be decoded with the layer and header the parameters describe");
     }
-    if (into_reference && !copy_picture(allocator_, target->picture, scratch_)) {
+    if (into_reference && !copy_picture(allocator_, target->picture, scratch_)) [[unlikely]] {
       target->decoded = false;
       return refuse(out, DxvaResult::Invalid, "out of memory");
     }
@@ -430,7 +430,7 @@ DxvaResult DxvaMpeg4Decoder::decode(const DxvaPicture& picture, DxvaDecodedPictu
     intra_[i] = intra[i];
     non_intra_[i] = non_intra[i];
   }
-  if (!to_nv12(target->picture)) return refuse(out, DxvaResult::Invalid, "out of memory");
+  if (!to_nv12(target->picture)) [[unlikely]] return refuse(out, DxvaResult::Invalid, "out of memory");
   out->frame = out_.frame();
   out->frame.limited_range = true;
   out->frame.keyframe = type == mpeg4::VopType::I;

@@ -210,16 +210,16 @@ bool GlApi::upload_client_arrays(int64_t lowest, int64_t highest, uint32_t insta
     if (client_buffers_[attr] == 0) client_buffers_[attr] = gl_.create_buffer();
     webgl::Buffer* buffer = gl_.buffer_at(client_buffers_[attr]);
     if (!buffer) { error(GL_OUT_OF_MEMORY); return false; }
-    if (buffer->data.size() < bytes && !buffer->writable().put_zeros(bytes - buffer->data.size())) { error(GL_OUT_OF_MEMORY); return false; }
+    if (buffer->data.size() < bytes && !buffer->writable().put_zeros(bytes - buffer->data.size())) [[unlikely]] { error(GL_OUT_OF_MEMORY); return false; }
     ByteView all = buffer->writable().writable_view();
     // A tightly packed array is one read; otherwise element by element, so that memory between elements need not be readable.
     if (stride == element) {
-      if (!read_client(UserPtr{at.client + first * stride}, all.subview(first * stride, (last - first + 1) * stride))) { error(GL_INVALID_OPERATION); return false; }
+      if (!read_client(UserPtr{at.client + first * stride}, all.subview(first * stride, (last - first + 1) * stride))) [[unlikely]] { error(GL_INVALID_OPERATION); return false; }
     } else {
       const uint64_t span = (last - first) * stride + element;
       if (!read_client(UserPtr{at.client + first * stride}, all.subview(first * stride, span))) {
         for (uint64_t i = first; i <= last; ++i)
-          if (!read_client(UserPtr{at.client + i * stride}, all.subview(i * stride, element))) { error(GL_INVALID_OPERATION); return false; }
+          if (!read_client(UserPtr{at.client + i * stride}, all.subview(i * stride, element))) [[unlikely]] { error(GL_INVALID_OPERATION); return false; }
       }
     }
     at.buffer = client_buffers_[attr];
@@ -283,7 +283,7 @@ bool GlApi::prepare_draw(uint32_t, int64_t lowest, int64_t highest, uint32_t ins
     const webgl::VertexAttrib& vertex = gl_.current_vao_ptr()->attribs[kAttrVertex];
     if (!vertex.enabled) return false;      // without a vertex array the compatibility profile draws nothing
   }
-  if (!upload_client_arrays(lowest, highest, instances)) return false;
+  if (!upload_client_arrays(lowest, highest, instances)) [[unlikely]] return false;
   return true;
 }
 

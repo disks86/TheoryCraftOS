@@ -40,7 +40,7 @@ class ByteBuffer {
   void truncate(uint64_t size) { if (size < size_) size_ = size; }
 
   bool append(ConstByteView bytes) {
-    if (bytes.size() > UINT64_MAX - size_ || !reserve(size_ + bytes.size())) return false;
+    if (bytes.size() > UINT64_MAX - size_ || !reserve(size_ + bytes.size())) [[unlikely]] return false;
     if (!bytes.empty()) storage_.subview(size_, bytes.size()).copy_from(bytes);
     size_ += bytes.size();
     return true;
@@ -63,7 +63,7 @@ class ByteBuffer {
   // first. False (nothing appended) if memory ran out or fill returned false.
   template <class F>
   bool append_filled(uint64_t count, F&& fill) {
-    if (count > UINT64_MAX - size_ || !reserve(size_ + count)) return false;
+    if (count > UINT64_MAX - size_ || !reserve(size_ + count)) [[unlikely]] return false;
     if (count && !fill(storage_.subview(size_, count))) return false;
     size_ += count;
     return true;
@@ -71,19 +71,19 @@ class ByteBuffer {
   // Appends `count` bytes left as they are in memory: only for a buffer whose every byte is written before anything reads it, and of which only what was
   // written leaves (a reply a callee fills from the start, and reports how far). False if memory ran out.
   bool append_unwritten(uint64_t count) {
-    if (count > UINT64_MAX - size_ || !reserve(size_ + count)) return false;
+    if (count > UINT64_MAX - size_ || !reserve(size_ + count)) [[unlikely]] return false;
     size_ += count;
     return true;
   }
   bool put_zeros(uint64_t count) {
-    if (count > UINT64_MAX - size_ || !reserve(size_ + count)) return false;
+    if (count > UINT64_MAX - size_ || !reserve(size_ + count)) [[unlikely]] return false;
     storage_.subview(size_, count).fill(0);
     size_ += count;
     return true;
   }
   // Overwrites one byte already written.
   bool patch8(uint64_t offset, uint8_t v) {
-    if (offset >= size_) return false;
+    if (offset >= size_) [[unlikely]] return false;
     storage_[offset] = v;
     return true;
   }
@@ -99,11 +99,11 @@ class ByteBuffer {
     if (needed <= storage_.size()) return true;
     uint64_t capacity = storage_.empty() ? 1024 : storage_.size();
     while (capacity < needed) {
-      if (capacity > UINT64_MAX / 2) return false;
+      if (capacity > UINT64_MAX / 2) [[unlikely]] return false;
       capacity *= 2;
     }
     ByteView bigger = allocate_view<uint8_t>(allocator_, capacity);
-    if (bigger.empty()) return false;
+    if (bigger.empty()) [[unlikely]] return false;
     if (size_) bigger.first(size_).copy_from(ConstByteView(storage_).first(size_));
     release_view(allocator_, storage_);
     storage_ = bigger;

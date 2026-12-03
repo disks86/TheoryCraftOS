@@ -78,7 +78,7 @@ bool Shell::resolve(StringView path, String* out) const {
       continue;
     }
     starts.push_back(out->size());
-    if (!out->push_back('/') || !out->append(part)) return false;
+    if (!out->push_back('/') || !out->append(part)) [[unlikely]] return false;
   }
   if (out->empty()) out->push_back('/');
   return true;
@@ -95,12 +95,12 @@ bool Shell::path_of(StringView command, StringView argument, String* out) const 
 Status Shell::change_directory(StringView path) {
   if (!fs_) return Status::NotFound;
   String target(allocator_);
-  if (!resolve(path, &target)) return Status::InvalidPath;
+  if (!resolve(path, &target)) [[unlikely]] return Status::InvalidPath;
   if (!target.view().equals("/")) {
     DirectoryEntry entry;
     const Status status = fs_->stat(target.view(), &entry);
     if (status != Status::Ok) return status;
-    if (entry.type != NodeType::Directory) return Status::NotADirectory;
+    if (entry.type != NodeType::Directory) [[unlikely]] return Status::NotADirectory;
   }
   cwd_ = static_cast<String&&>(target);
   return Status::Ok;
@@ -208,7 +208,7 @@ void Shell::execute(StringView line) {
     if (!path_of(command, count > 1 ? args[1] : StringView("."), &path)) return;
     uint64_t bytes = 0;
     const Status status = fs_->trim(path.view(), &bytes);
-    if (status != Status::Ok) return fail("fstrim", path.view(), status);
+    if (status != Status::Ok) [[unlikely]] return fail("fstrim", path.view(), status);
     String text(allocator_);
     if (text.append(path.view()) && text.append(": ") && text.append_uint(bytes >> 20) && text.append(" MiB (") && text.append_uint(bytes) &&
         text.append(" bytes) trimmed"))
@@ -266,14 +266,14 @@ void Shell::ls(StringView* args, uint32_t count) {
   DirectoryEntry self;
   if (!path.view().equals("/")) {
     const Status status = fs_->stat(path.view(), &self);
-    if (status != Status::Ok) return fail("ls", target, status);
+    if (status != Status::Ok) [[unlikely]] return fail("ls", target, status);
     if (self.type != NodeType::Directory) {   // a file: just its name
       return say(target);
     }
   }
   List<DirectoryEntry> entries(allocator_);
   const Status status = read_sorted_directory(*fs_, path.view(), &entries);
-  if (status != Status::Ok) return fail("ls", target, status);
+  if (status != Status::Ok) [[unlikely]] return fail("ls", target, status);
   String out(allocator_), size(allocator_);
   for (const DirectoryEntry& e : entries) {
     const bool dir = e.type == NodeType::Directory;
@@ -297,7 +297,7 @@ void Shell::cat(StringView argument) {
   if (!path_of("cat", argument, &path)) return;
   UniquePointer<IFile> file;
   Status status = fs_->open_file(path.view(), OpenMode::Read, &file);
-  if (status != Status::Ok) return fail("cat", argument, status);
+  if (status != Status::Ok) [[unlikely]] return fail("cat", argument, status);
   constexpr uint64_t kChunk = 4096, kMaxBytes = 1024 * 1024;
   uint8_t buffer[kChunk];
   uint64_t offset = 0;
@@ -305,7 +305,7 @@ void Shell::cat(StringView argument) {
   while (offset < kMaxBytes) {
     uint64_t got = 0;
     status = file->read(offset, ByteView(buffer, kChunk), &got);
-    if (status != Status::Ok) return fail("cat", argument, status);
+    if (status != Status::Ok) [[unlikely]] return fail("cat", argument, status);
     if (got == 0) break;
     print(StringView(reinterpret_cast<const char*>(buffer), got));
     newline_last = buffer[got - 1] == '\n';
@@ -349,7 +349,7 @@ void Shell::cp_or_mv(StringView command, StringView* args, uint32_t count, bool 
   if (!path_of(command, names[0], &from) || !path_of(command, names[1], &to)) return;
   DirectoryEntry entry;
   Status status = fs_->stat(from.view(), &entry);
-  if (status != Status::Ok) return fail(command, names[0], status);
+  if (status != Status::Ok) [[unlikely]] return fail(command, names[0], status);
   // Into a folder that exists: keeps its name there.
   if (fs_->stat(to.view(), &entry) == Status::Ok && entry.type == NodeType::Directory) {
     if (!to.view().equals("/")) to.push_back('/');
@@ -376,7 +376,7 @@ void Shell::stat(StringView argument) {
   DirectoryEntry entry;
   if (path.view().equals("/")) return say("/: folder");
   const Status status = fs_->stat(path.view(), &entry);
-  if (status != Status::Ok) return fail("stat", argument, status);
+  if (status != Status::Ok) [[unlikely]] return fail("stat", argument, status);
   String size(allocator_);
   if (entry.type == NodeType::Directory) return say(path.view(), ": folder");
   format_size(entry.size, &size);

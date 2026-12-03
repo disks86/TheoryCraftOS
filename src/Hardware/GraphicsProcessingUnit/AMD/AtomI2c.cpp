@@ -37,7 +37,7 @@ struct Reader {
   bool u8(uint64_t at, uint8_t* out) const { return bytes.try_get(at, out); }
   bool u16(uint64_t at, uint32_t* out) const {
     uint8_t lo = 0, hi = 0;
-    if (at > UINT64_MAX - 1 || !bytes.try_get(at, &lo) || !bytes.try_get(at + 1, &hi)) return false;
+    if (at > UINT64_MAX - 1 || !bytes.try_get(at, &lo) || !bytes.try_get(at + 1, &hi)) [[unlikely]] return false;
     *out = static_cast<uint32_t>(lo | (hi << 8));
     return true;
   }

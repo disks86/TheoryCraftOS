@@ -38,7 +38,7 @@ T* SystemInput::make(Args&&... args) {
   UniquePointer<T> device = UniquePointer<T>::make(allocator_, static_cast<Args&&>(args)...);
   if (!device) return nullptr;
   T* raw = device.get();
-  if (!owned_.push_back(UniquePointer<IHardware>(util::move(device)))) return nullptr;  // freed on the way out
+  if (!owned_.push_back(UniquePointer<IHardware>(util::move(device)))) [[unlikely]] return nullptr;  // freed on the way out
   return raw;
 }
 
@@ -171,7 +171,7 @@ uint32_t SystemInput::drop_removed() {
 }
 
 bool SystemInput::add_source(IInputDeviceSource* source) {
-  if (!source) return false;
+  if (!source) [[unlikely]] return false;
   for (IInputDeviceSource* s : sources_)
     if (s == source) return true;
   for (IInputDeviceSource*& s : sources_) {

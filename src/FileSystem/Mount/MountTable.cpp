@@ -163,10 +163,10 @@ bool MountTable::mount(StringView name, SharedPointer<IVolume> volume, uint32_t 
   clean.assign(trimmed.empty() || trimmed.equals(".") || trimmed.equals("..") ? StringView("Volume") : trimmed);
 
   SharedPointer<Entry> entry = SharedPointer<Entry>::make(allocator_);
-  if (!entry) return false;
+  if (!entry) [[unlikely]] return false;
   {
     kernel::ScopedMutex guard(mutex_);
-    if (entries_.count() >= kMaxMounts) return false;
+    if (entries_.count() >= kMaxMounts) [[unlikely]] return false;
     FixedString<kMaxName + 1> unique = clean;
     for (uint32_t n = 2; find(unique.view()); ++n) {
       unique = clean;
@@ -176,7 +176,7 @@ bool MountTable::mount(StringView name, SharedPointer<IVolume> volume, uint32_t 
     entry->name = unique;
     entry->owner = owner;
     entry->volume = util::move(volume);
-    if (!entries_.push_back(entry)) return false;
+    if (!entries_.push_back(entry)) [[unlikely]] return false;
     if (assigned) *assigned = unique;
   }
   changed();
@@ -256,7 +256,7 @@ Status MountTable::resolve(StringView path, SharedPointer<Entry>* entry, StringV
     break;
   }
   *is_root = false;
-  if (found && component.equals("..")) return Status::InvalidPath;
+  if (found && component.equals("..")) [[unlikely]] return Status::InvalidPath;
   {
     kernel::ScopedMutex guard(mutex_);
     if (found) *entry = find_folder(component);
@@ -295,13 +295,13 @@ Status MountTable::open_file(StringView path, OpenMode mode, UniquePointer<IFile
   bool root;
   const Status resolved = resolve(path, &entry, &rest, &root);
   if (resolved != Status::Ok) return resolved;
-  if (root || names_root(path)) return Status::IsADirectory;
+  if (root || names_root(path)) [[unlikely]] return Status::IsADirectory;
   if (!entry->usable()) return Status::NoMedia;
   UniquePointer<IFile> inner;
   const Status status = entry->volume->file_system().open_file(rest, mode, &inner);
   if (status != Status::Ok) return status;
   UniquePointer<IFile> wrapped = UniquePointer<IFile>::make_as<MountedFile>(allocator_, util::move(entry), util::move(inner));
-  if (!wrapped) return Status::OutOfMemory;
+  if (!wrapped) [[unlikely]] return Status::OutOfMemory;
   *file = util::move(wrapped);
   return Status::Ok;
 }
@@ -314,7 +314,7 @@ Status MountTable::open_directory(StringView path, UniquePointer<IDirectory>* di
   if (resolved != Status::Ok) return resolved;
   if (root || names_root(path)) {   // the root: the root volume's entries (if any) and a folder for every other volume
     UniquePointer<RootDirectory> listing = UniquePointer<RootDirectory>::make(allocator_);
-    if (!listing) return Status::OutOfMemory;
+    if (!listing) [[unlikely]] return Status::OutOfMemory;
     if (entry) {
       if (!entry->usable()) return Status::NoMedia;
       UniquePointer<IDirectory> inner;
@@ -335,7 +335,7 @@ Status MountTable::open_directory(StringView path, UniquePointer<IDirectory>* di
   const Status status = entry->volume->file_system().open_directory(rest, &inner);
   if (status != Status::Ok) return status;
   UniquePointer<IDirectory> wrapped = UniquePointer<IDirectory>::make_as<MountedDirectory>(allocator_, util::move(entry), util::move(inner));
-  if (!wrapped) return Status::OutOfMemory;
+  if (!wrapped) [[unlikely]] return Status::OutOfMemory;
   *directory = util::move(wrapped);
   return Status::Ok;
 }
@@ -375,7 +375,7 @@ Status MountTable::remove(StringView path) {
   bool root;
   const Status resolved = resolve(path, &entry, &rest, &root);
   if (resolved != Status::Ok) return resolved;
-  if (root || rest.equals("/")) return Status::Unsupported;   // volumes are not removed, they are ejected
+  if (root || rest.equals("/")) [[unlikely]] return Status::Unsupported;   // volumes are not removed, they are ejected
   if (!entry->usable()) return Status::NoMedia;
   return entry->volume->file_system().remove(rest);
 }
@@ -386,7 +386,7 @@ Status MountTable::set_metadata(StringView path, const MetadataChange& change) {
   bool root;
   const Status resolved = resolve(path, &entry, &rest, &root);
   if (resolved != Status::Ok) return resolved;
-  if (root) return Status::Unsupported;
+  if (root) [[unlikely]] return Status::Unsupported;
   if (!entry->usable()) return Status::NoMedia;
   return entry->volume->file_system().set_metadata(rest, change);
 }
@@ -410,8 +410,8 @@ Status MountTable::rename(StringView from, StringView to) {
   if (status != Status::Ok) return status;
   status = resolve(to, &b, &rest_b, &root_b);
   if (status != Status::Ok && status != Status::NotFound) return status;
-  if (root_a || root_b || !b || rest_a.equals("/") || rest_b.equals("/")) return Status::Unsupported;
-  if (a.get() != b.get()) return Status::Unsupported;   // between volumes is a copy, not a rename
+  if (root_a || root_b || !b || rest_a.equals("/") || rest_b.equals("/")) [[unlikely]] return Status::Unsupported;
+  if (a.get() != b.get()) [[unlikely]] return Status::Unsupported;   // between volumes is a copy, not a rename
   if (!a->usable()) return Status::NoMedia;
   return a->volume->file_system().rename(rest_a, rest_b);
 }

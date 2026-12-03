@@ -29,7 +29,7 @@ constexpr uint32_t kSha256 = 32;
 bool append_hex(String* out, const uint8_t* data, uint32_t n) {
   static const char kHex[] = "0123456789abcdef";
   for (uint32_t i = 0; i < n; ++i)
-    if (!out->push_back(kHex[data[i] >> 4]) || !out->push_back(kHex[data[i] & 15])) return false;
+    if (!out->push_back(kHex[data[i] >> 4]) || !out->push_back(kHex[data[i] & 15])) [[unlikely]] return false;
   return true;
 }
 
@@ -102,7 +102,7 @@ bool append_base64(String* out, ConstByteView data) {
     const uint32_t triple = (a << 16) | (b << 8) | c;
     const char quad[4] = {kAlphabet[(triple >> 18) & 63], kAlphabet[(triple >> 12) & 63], i + 1 < data.size() ? kAlphabet[(triple >> 6) & 63] : '=',
                           i + 2 < data.size() ? kAlphabet[triple & 63] : '='};
-    if (!out->append(StringView(quad, 4))) return false;
+    if (!out->append(StringView(quad, 4))) [[unlikely]] return false;
   }
   return true;
 }
@@ -110,14 +110,14 @@ bool append_base64(String* out, ConstByteView data) {
 bool ScramClient::start(StringView user, StringView password, StringView nonce, String* client_first) {
   ready_ = false;
   if (nonce.empty() || nonce.contains(',')) return false;
-  if (!password_.assign(password) || !nonce_.assign(nonce)) return false;
+  if (!password_.assign(password) || !nonce_.assign(nonce)) [[unlikely]] return false;
   client_first_bare_.clear();
-  if (!client_first_bare_.append("n=")) return false;
+  if (!client_first_bare_.append("n=")) [[unlikely]] return false;
   for (uint64_t i = 0; i < user.size(); ++i) {   // "=" and "," in a name are written =3D and =2C
     const bool ok = user[i] == '=' ? client_first_bare_.append("=3D") : user[i] == ',' ? client_first_bare_.append("=2C") : client_first_bare_.push_back(user[i]);
-    if (!ok) return false;
+    if (!ok) [[unlikely]] return false;
   }
-  if (!client_first_bare_.append(",r=") || !client_first_bare_.append(nonce)) return false;
+  if (!client_first_bare_.append(",r=") || !client_first_bare_.append(nonce)) [[unlikely]] return false;
   client_first->clear();
   return client_first->append("n,,") && client_first->append(client_first_bare_.view());
 }

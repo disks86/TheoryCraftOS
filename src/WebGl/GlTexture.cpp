@@ -137,7 +137,7 @@ bool Image::allocate(const FormatInfo* fi, uint32_t width, uint32_t height, uint
   blocks.clear();
   codec = nullptr;
   blocks_version_ = 0;
-  if (!px.put_zeros(n)) {
+  if (!px.put_zeros(n)) [[unlikely]] {
     info = nullptr;
     w = h = 0;
     d = 1;
@@ -199,7 +199,7 @@ bool Image::replace_blocks(uint32_t x, uint32_t y, uint32_t z, uint32_t width, u
   for (uint64_t k = 0; k < depth; ++k)
     for (uint64_t r = 0; r < bh; ++r) {
       ByteView out;
-      if (!dst.try_subview((((uint64_t{z} + k) * rows + by + r) * row_blocks + bx) * cf.block_bytes, bw * cf.block_bytes, &out)) return false;
+      if (!dst.try_subview((((uint64_t{z} + k) * rows + by + r) * row_blocks + bx) * cf.block_bytes, bw * cf.block_bytes, &out)) [[unlikely]] return false;
       out.copy_from(data.subview((k * bh + r) * bw * cf.block_bytes, bw * cf.block_bytes));
     }
   // (the blocks are the image now: decoded pixels of the old ones go, the device's copies follow the version)
@@ -218,7 +218,7 @@ bool Image::decode() {
     return false;
   }
   // (the decoder writes through write_texel: px is in place first; a decode error leaves the image lazy, its pixels as they were - none)
-  if (!decode_compressed(*codec, blocks.view(), w, h, d, this, 0, 0, 0)) {
+  if (!decode_compressed(*codec, blocks.view(), w, h, d, this, 0, 0, 0)) [[unlikely]] {
     px.clear();
     return false;
   }
@@ -462,7 +462,7 @@ bool write_region(Image& img, uint32_t xo, uint32_t yo, uint32_t zo, uint32_t w,
   const uint64_t base = up.skip_images * slice_bytes + up.skip_rows * row_bytes + uint64_t{up.skip_pixels} * bpp;
   if (w && h && d) {
     const uint64_t last = base + (d - 1) * slice_bytes + (h - 1) * row_bytes + uint64_t{w} * bpp;
-    if (last > data.size()) {
+    if (last > data.size()) [[unlikely]] {
       *error = 0x502;
       return false;
     }
@@ -511,7 +511,7 @@ bool pack_pixels(const Image& img, int32_t x0, int32_t y0, uint32_t w, uint32_t 
   const uint64_t row_len = pk.row_length ? pk.row_length : w;
   const uint64_t row_bytes = (row_len * bpp + pk.alignment - 1) / pk.alignment * pk.alignment;
   const uint64_t base = pk.skip_rows * row_bytes + uint64_t{pk.skip_pixels} * bpp;
-  if (w && h && base + (h - 1) * row_bytes + uint64_t{w} * bpp > out.size()) {
+  if (w && h && base + (h - 1) * row_bytes + uint64_t{w} * bpp > out.size()) [[unlikely]] {
     *error = 0x502;
     return false;
   }
@@ -622,7 +622,7 @@ void downsample(const Image& src, Image* dst) {
 
 bool resolve_samples(const Image& src, uint32_t layer, Image* dst) {
   const uint32_t k = src.ss ? src.ss : 1, w = src.w / k, h = src.h / k;
-  if (!dst->allocate(src.info, w, h, 1)) return false;
+  if (!dst->allocate(src.info, w, h, 1)) [[unlikely]] return false;
   for (uint32_t y = 0; y < h; ++y)
     for (uint32_t x = 0; x < w; ++x) {
       double acc[4] = {0, 0, 0, 0};

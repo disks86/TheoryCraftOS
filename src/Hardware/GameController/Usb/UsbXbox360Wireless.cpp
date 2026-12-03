@@ -81,8 +81,8 @@ UsbXbox360WirelessPad::UsbXbox360WirelessPad(IUsbHostController& host, uint32_t 
 
 bool UsbXbox360WirelessPad::initialize() {
   if (!host_.set_configuration(port_, channel_.configuration)) return false;
-  if (!host_.start_interrupt_out(port_, channel_.out_endpoint, channel_.out_max_packet, channel_.out_interval)) return false;
-  if (!host_.start_interrupt_in(port_, channel_.in_endpoint, channel_.in_max_packet, channel_.in_interval)) return false;
+  if (!host_.start_interrupt_out(port_, channel_.out_endpoint, channel_.out_max_packet, channel_.out_interval)) [[unlikely]] return false;
+  if (!host_.start_interrupt_in(port_, channel_.in_endpoint, channel_.in_max_packet, channel_.in_interval)) [[unlikely]] return false;
   uint8_t message[16];
   return send(ConstByteView(message).first(xbox::encode_360w_inquiry(ByteView(message))));
 }

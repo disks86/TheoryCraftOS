@@ -660,7 +660,7 @@ SocketManager::State SocketManager::state(uint32_t id) const {
   if (s->proto == SocketProto::Udp) return s->udp_connected ? State::Connected : State::Unconnected;
   if (!s->tcp) return State::Unconnected;
   if (s->listening) return State::Listening;
-  if (s->tcp->failed()) return State::Failed;
+  if (s->tcp->failed()) [[unlikely]] return State::Failed;
   // (A connection one side of which is closed, or that is closing, is still a connection: what the other side sent can be read, and the end of the stream
   // is read after it.)
   const network::TcpState now = s->tcp->state();

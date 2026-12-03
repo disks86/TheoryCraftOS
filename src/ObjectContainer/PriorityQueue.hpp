@@ -77,7 +77,7 @@ class PriorityQueue final : public IObjectContainer<T> {
  private:
   template <class U>
   bool add(U&& value) {
-    if (!items_.push_back(static_cast<U&&>(value))) return false;
+    if (!items_.push_back(static_cast<U&&>(value))) [[unlikely]] return false;
     // Sift the new last element up past every lower-priority parent.
     uint64_t child = items_.count() - 1;
     while (child > 0) {

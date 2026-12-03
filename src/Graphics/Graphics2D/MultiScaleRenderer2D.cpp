@@ -178,7 +178,7 @@ void MultiScaleRenderer2D::present() {
 
 bool MultiScaleRenderer2D::read_frame(ArrayView<uint32_t> out) {
   const uint64_t pixels = uint64_t{extent_.width} * extent_.height;
-  if (out.size() < pixels) return false;
+  if (out.size() < pixels) [[unlikely]] return false;
   for (uint64_t i = 0; i < pixels; ++i) out[i] = 0;
   for (IRenderer2D* v : views()) {
     DeviceView where;
@@ -186,9 +186,9 @@ bool MultiScaleRenderer2D::read_frame(ArrayView<uint32_t> out) {
     const Extent2D e = v->extent();
     const uint64_t n = uint64_t{e.width} * e.height;
     view_frame_.clear();
-    if (!view_frame_.reserve(n)) return false;
+    if (!view_frame_.reserve(n)) [[unlikely]] return false;
     for (uint64_t i = 0; i < n; ++i) view_frame_.push_back(0);
-    if (!v->read_frame(view_frame_.view())) return false;
+    if (!v->read_frame(view_frame_.view())) [[unlikely]] return false;
     for (uint32_t y = 0; y < e.height; ++y) {
       const int64_t ly = int64_t{where.origin_y} + y;
       if (ly < 0 || ly >= extent_.height) continue;

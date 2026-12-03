@@ -53,15 +53,15 @@ bool put_word(process::Process& p, uint64_t arguments, uint32_t index, uint64_t 
 
 CabinetServiceStatus describe_cabinet(allocators::IAllocator& allocator, ConstByteView cabinet, uint64_t capacity, ByteBuffer* records, uint64_t* files) {
   *files = 0;
-  if (cabinet.size() > kCabinetServiceMaxCabinet) return CabinetServiceStatus::InvalidParameter;
+  if (cabinet.size() > kCabinetServiceMaxCabinet) [[unlikely]] return CabinetServiceStatus::InvalidParameter;
   MemoryZipSource source(cabinet);
   CabinetReader reader(allocator, source);
-  if (!reader.open()) return CabinetServiceStatus::BadData;
+  if (!reader.open()) [[unlikely]] return CabinetServiceStatus::BadData;
   const ArrayView<const CabinetEntry> entries = reader.entries();
   *files = entries.size();
   if (entries.size() > capacity / kCabinetRecordSize) return CabinetServiceStatus::BufferTooSmall;      // (at most 100000 entries: the product below cannot wrap)
   const uint64_t start = records->size();
-  if (!records->put_zeros(entries.size() * kCabinetRecordSize)) return CabinetServiceStatus::NoMemory;
+  if (!records->put_zeros(entries.size() * kCabinetRecordSize)) [[unlikely]] return CabinetServiceStatus::NoMemory;
   ByteWriter writer(records->writable_view().subview(start));
   for (const CabinetEntry& entry : entries) {
     const ConstByteView name = entry.name.view().bytes();
@@ -76,7 +76,7 @@ CabinetServiceStatus describe_cabinet(allocators::IAllocator& allocator, ConstBy
     writer.bytes(name.first(kept));
     writer.zeros(kCabinetRecordName - kept);
   }
-  if (!writer.ok()) {      // (cannot happen: the room was made above)
+  if (!writer.ok()) [[unlikely]] {      // (cannot happen: the room was made above)
     records->truncate(start);
     return CabinetServiceStatus::NoMemory;
   }
@@ -86,15 +86,15 @@ CabinetServiceStatus describe_cabinet(allocators::IAllocator& allocator, ConstBy
 CabinetServiceStatus extract_cabinet_file(allocators::IAllocator& allocator, ConstByteView cabinet, uint64_t index, uint64_t capacity, ByteBuffer* out,
                                           uint64_t* size) {
   *size = 0;
-  if (cabinet.size() > kCabinetServiceMaxCabinet) return CabinetServiceStatus::InvalidParameter;
+  if (cabinet.size() > kCabinetServiceMaxCabinet) [[unlikely]] return CabinetServiceStatus::InvalidParameter;
   MemoryZipSource source(cabinet);
   CabinetReader reader(allocator, source);
-  if (!reader.open()) return CabinetServiceStatus::BadData;
+  if (!reader.open()) [[unlikely]] return CabinetServiceStatus::BadData;
   const CabinetEntry* entry = reader.entries().try_at(index);
-  if (entry == nullptr) return CabinetServiceStatus::InvalidParameter;
+  if (entry == nullptr) [[unlikely]] return CabinetServiceStatus::InvalidParameter;
   *size = entry->size;
   if (entry->size > capacity) return CabinetServiceStatus::BufferTooSmall;
-  if (entry->size > kCabinetServiceMaxFile) return CabinetServiceStatus::InvalidParameter;
+  if (entry->size > kCabinetServiceMaxFile) [[unlikely]] return CabinetServiceStatus::InvalidParameter;
   // (The size is the cabinet's word, not yet backed by data: extract() grows the buffer block by block as the data really decodes.)
   return reader.extract(*entry, kCabinetServiceMaxFile, out) ? CabinetServiceStatus::Ok : CabinetServiceStatus::BadData;
 }

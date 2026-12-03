@@ -139,7 +139,7 @@ bool run_video_encode_hevc(allocators::IAllocator& allocator, const VideoEncodeJ
   if (absolute || (rc.flags & hardware::kRateControlDeltaQp)) {
     if (nqp != uint64_t{ctb_w} * ctb_h) return finish(kEncodeErrorPictureControl);
     for (uint8_t b : qp_bytes)
-      if (!qp_map.push_back(static_cast<int8_t>(b))) return false;
+      if (!qp_map.push_back(static_cast<int8_t>(b))) [[unlikely]] return false;
     pic.qp_map = qp_map.view();
     pic.qp_map_absolute = absolute;
   }
@@ -150,7 +150,7 @@ bool run_video_encode_hevc(allocators::IAllocator& allocator, const VideoEncodeJ
 
   // the pictures: the source, and each reference texture once
   Picture16 source(allocator), recon(allocator);
-  if (!source.make(seq.width, seq.height) || !recon.make(seq.width, seq.height)) return false;
+  if (!source.make(seq.width, seq.height) || !recon.make(seq.width, seq.height)) [[unlikely]] return false;
   source.read(job.input, depth);
   UniquePointer<Picture16> textures[hardware::kH265EncMaxReferences];
   uint32_t texture_index[hardware::kH265EncMaxReferences];
@@ -182,7 +182,7 @@ bool run_video_encode_hevc(allocators::IAllocator& allocator, const VideoEncodeJ
                                             : pic.type == hardware::H265EncFrameType::P ? hardware::RateControlPicture::P : hardware::RateControlPicture::Intra;
   uint32_t qp = hardware::rate_control_qp(rc, state, kind, uint64_t{seq.width} * seq.height);
   UniquePointer<hardware::H265PictureEncoder> encoder = UniquePointer<hardware::H265PictureEncoder>::make(allocator, allocator);
-  if (!encoder) return false;
+  if (!encoder) [[unlikely]] return false;
   ByteBuffer out(allocator);
   for (uint32_t attempt = 0;; ++attempt) {
     out.clear();

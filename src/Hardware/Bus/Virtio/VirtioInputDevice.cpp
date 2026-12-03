@@ -53,7 +53,7 @@ VirtioInputKind VirtioInputDevice::classify() const {
 }
 
 bool VirtioInputDevice::initialize() {
-  if (!transport_.initialize()) {
+  if (!transport_.initialize()) [[unlikely]] {
     transport_.shutdown();
     return false;
   }
@@ -72,7 +72,7 @@ bool VirtioInputDevice::initialize() {
   }
 
   // Queue 0 carries events to us; fill it with empty buffers for the device to write.
-  if (!transport_.setup_queue(0, &events_)) {
+  if (!transport_.setup_queue(0, &events_)) [[unlikely]] {
     transport_.shutdown();
     return false;
   }
@@ -84,7 +84,7 @@ bool VirtioInputDevice::initialize() {
   }
   for (uint16_t i = 0; i < count; ++i) events_.post(i, &buffers_[i], sizeof(VirtioInputEvent));
 
-  if (!transport_.start()) {
+  if (!transport_.start()) [[unlikely]] {
     shutdown();
     return false;
   }

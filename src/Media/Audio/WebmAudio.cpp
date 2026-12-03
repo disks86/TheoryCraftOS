@@ -42,7 +42,7 @@ class PageWriter {
   // `position` is the stream position (in samples) at the end of this packet.
   bool add(ConstByteView packet, int64_t position) {
     if (count_ == kMaxPackets || (count_ > 0 && data_.size() + packet.size() > kMaxBytes)) {
-      if (!flush(false)) return false;
+      if (!flush(false)) [[unlikely]] return false;
     }
     sizes_[count_] = packet.size();
     ++count_;
@@ -91,14 +91,14 @@ bool write_opus(IByteSource& source, const WebmFile& file, const WebmTrack& trac
     pre_skip = static_cast<uint32_t>(ns_to_samples(track.codec_delay_ns, 48000));
     const uint8_t bytes[] = {'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, static_cast<uint8_t>(channels), static_cast<uint8_t>(pre_skip), static_cast<uint8_t>(pre_skip >> 8),
                              0x80, 0xBB, 0, 0, 0, 0, 0};
-    if (!made.append(ConstByteView(bytes, sizeof bytes))) return false;
+    if (!made.append(ConstByteView(bytes, sizeof bytes))) [[unlikely]] return false;
     head = made.view();
   }
   if (channels != 1 && channels != 2) return false;
   static const char kVendor[] = "TheoryCraftOS";
   ByteBuffer tags(allocator);
   if (!tags.append(ConstByteView(reinterpret_cast<const uint8_t*>("OpusTags"), 8)) || !ogg::put_le(&tags, sizeof kVendor - 1, 4) ||
-      !tags.append(ConstByteView(reinterpret_cast<const uint8_t*>(kVendor), sizeof kVendor - 1)) || !ogg::put_le(&tags, 0, 4))
+      !tags.append(ConstByteView(reinterpret_cast<const uint8_t*>(kVendor), sizeof kVendor - 1)) || !ogg::put_le(&tags, 0, 4)) [[unlikely]]
     return false;
   const ConstByteView tags_view = tags.view();
   if (!ogg::page(out, ogg::kFirst, 0, kSerial, 0, &head, 1) || !ogg::page(out, 0, 0, kSerial, 1, &tags_view, 1)) return false;
@@ -108,9 +108,9 @@ bool write_opus(IByteSource& source, const WebmFile& file, const WebmTrack& trac
   int64_t total = 0;   // (the positions count the samples the decoder makes, the pre-skip ones too)
   for (uint32_t i = 0; i < track.samples.count(); ++i) {
     packet.clear();
-    if (!file.read_sample(source, track, i, &packet)) return false;
+    if (!file.read_sample(source, track, i, &packet)) [[unlikely]] return false;
     OpusPacketInfo info;
-    if (!parse_opus_packet(packet.view(), &info)) return false;
+    if (!parse_opus_packet(packet.view(), &info)) [[unlikely]] return false;
     total += int64_t{info.frame_count} * info.samples_per_frame;
     if (!pages.add(packet.view(), total)) return false;
   }
@@ -134,11 +134,11 @@ bool write_vorbis(IByteSource& source, const WebmFile& file, const WebmTrack& tr
       size += b;
     } while (b == 255 && r.ok());
   }
-  if (!r.ok()) return false;
+  if (!r.ok()) [[unlikely]] return false;
   const ConstByteView identification = r.take(sizes[0]), comment = r.take(sizes[1]), setup = r.rest();
   if (!r.ok() || setup.empty()) return false;
   VorbisSizer sizer(allocator);
-  if (!sizer.init(identification, comment, setup)) return false;
+  if (!sizer.init(identification, comment, setup)) [[unlikely]] return false;
   if (!ogg::page(out, ogg::kFirst, 0, kSerial, 0, &identification, 1)) return false;
   const ConstByteView second[2] = {comment, setup};
   if (!ogg::page(out, 0, 0, kSerial, 1, second, 2)) return false;
@@ -148,7 +148,7 @@ bool write_vorbis(IByteSource& source, const WebmFile& file, const WebmTrack& tr
   int64_t total = 0;
   for (uint32_t i = 0; i < track.samples.count(); ++i) {
     packet.clear();
-    if (!file.read_sample(source, track, i, &packet)) return false;
+    if (!file.read_sample(source, track, i, &packet)) [[unlikely]] return false;
     const int64_t n = sizer.next(packet.view());
     if (n < 0) return false;
     total += n;
@@ -195,7 +195,7 @@ bool webm_audio_to_ogg(IByteSource& source, const WebmFile& file, const WebmTrac
 
 UniquePointer<audio::IPcmSource> open_webm_audio_stream(IByteSource& source, allocators::IAllocator& allocator) {
   UniquePointer<WebmAudioStream> stream = UniquePointer<WebmAudioStream>::make(allocator, allocator);
-  if (!stream || !stream->init(source, allocator)) return UniquePointer<audio::IPcmSource>();
+  if (!stream || !stream->init(source, allocator)) [[unlikely]] return UniquePointer<audio::IPcmSource>();
   return UniquePointer<audio::IPcmSource>(util::move(stream));
 }
 
