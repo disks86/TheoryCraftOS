@@ -98,6 +98,7 @@ __asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
 #define RTV_SLOTS 1024u
 #define DSV_SLOTS 256u
 #define PIPELINES 1024u             /* pipelines kept (least recently used goes): a scene that draws with more than are kept makes them again and again, a host compile each */
+#define PIPELINE_INDEX 4096u        /* places in the index of the pipelines kept, by hash (a power of two, some times PIPELINES: short runs of taken places) */
 #define VERTEX_SLOTS 8u
 #define VB_BIND_SLOTS 32u             /* the vertex buffer slots a program binds (D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT): kept and given back; draws read the first VERTEX_SLOTS (a layout of an element past them is not drawn) */
 #define ACTIVE_QUERIES 32u            /* queries begun and not ended at once */
@@ -515,11 +516,14 @@ struct Dev {
   int recorded;                            /* the list has something in it */
   UINT dirty;                              /* what the next draw has to set again (DIRTY_*) */
   Pipeline pipelines[PIPELINES];
+  USHORT pipeline_index[PIPELINE_INDEX];   /* where a pipeline of a hash is: slot + 1 at the hash's place or the next free one after it (0: none), so a draw that asks for
+                                            * another pipeline than the one before does not look through all that are kept */
   UINT pipeline_count, pipeline_clock;
   Pipeline pipeline_last_key;              /* the key of the last pipeline asked for (as it was before its hash was made) and where it is: most draws ask for */
   Pipeline *pipeline_last;                 /* the one the draw before did, and need neither the hash nor the search (NULL: none) */
   SlotPlan plans[PLAN_SLOTS];              /* which stage's register each slot of a draw's tables shows, by the draw's shaders (slots.inc) */
   UINT plan_clock;
+  SlotPlan *plan_last;                     /* the plan the draw before had (NULL: none): looked at first */
   /* the queries (query.inc): those begun and not ended; the kernel's measurements of the list's draws, into slots of the heaps of samples, pipeline statistics and
    * stream output statistics (NULL: the adapter has none), read back through a buffer of `slabs` once the list ran, and the queries each is for (references) */
   struct Query *active[ACTIVE_QUERIES];
@@ -762,10 +766,17 @@ static BOOL tables_full(const Dev *d) {
   return d->view_used + SRV_SLOTS + UAV_SLOTS > VIEW_HEAP || d->sampler_used + SAMPLER_SLOTS > SAMPLER_HEAP || d->view_table_count >= VIEW_TABLES || d->sampler_table_count >= SAMPLER_TABLES;
 }
 static UINT table_hash(const void *words, UINT bytes) {
+  /* (FNV-1a over 32-bit words, then mixed: a table's key is some dozens of words, and a byte at a time it was hashed for every draw. What is left of a key that
+   * is not whole words goes in a byte at a time) */
+  typedef UINT __attribute__((may_alias, aligned(1))) AnyWord;
   const BYTE *p = words;
-  UINT h = 2166136261u;      /* (FNV-1a) */
-  for (UINT i = 0; i < bytes; ++i) h = (h ^ p[i]) * 16777619u;
-  return h ^ h >> 15;
+  UINT h = 2166136261u;
+  UINT i = 0;
+  for (; i + 4 <= bytes; i += 4) h = (h ^ *(const AnyWord *)(p + i)) * 16777619u;
+  for (; i < bytes; ++i) h = (h ^ p[i]) * 16777619u;
+  h ^= h >> 15;
+  h *= 0x2C1B3C6Du;
+  return h ^ h >> 12;
 }
 static void flush(Dev *d) {
   if (!d->recorded) { if (d->tables_stale) tables_reset(d); return; }

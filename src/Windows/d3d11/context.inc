@@ -58,6 +58,17 @@ static DXGI_FORMAT rtv_format(const View *v, DXGI_FORMAT texture_format) {
   return texture_format;
 }
 
+/* The index of the pipelines kept (Dev.pipeline_index): one put in, and all of it made again after a slot was given to another pipeline. */
+static void pipeline_index_add(Dev *d, UINT slot) {
+  UINT at = d->pipelines[slot].hash & (PIPELINE_INDEX - 1);
+  while (d->pipeline_index[at]) at = (at + 1) & (PIPELINE_INDEX - 1);      /* (PIPELINES slots at most, fewer than the index has places: one is free) */
+  d->pipeline_index[at] = (USHORT)(slot + 1);
+}
+static void pipeline_index_rebuild(Dev *d) {
+  memset(d->pipeline_index, 0, sizeof d->pipeline_index);
+  for (UINT i = 0; i < d->pipeline_count; ++i) pipeline_index_add(d, i);
+}
+
 static ID3D12PipelineState *pipeline_get(Dev *d, Ctx *c) {
   Pipeline key;
   memset(&key, 0, sizeof key);
@@ -100,24 +111,26 @@ static ID3D12PipelineState *pipeline_get(Dev *d, Ctx *c) {
   }
   const Pipeline asked = key;
   {
-    UINT h = 2166136261u;   /* (FNV-1a) */
-    const BYTE *bytes = (const BYTE *)&key;
-    for (SIZE_T i = 0; i < offsetof(Pipeline, state); ++i) h = (h ^ bytes[i]) * 16777619u;
+    /* (FNV-1a over the key's 32-bit words - it was a byte at a time, some hundreds of multiplications for every draw that changes the pipeline -, then mixed so
+     * that its low bits, the place in the index, depend on all of it) */
+    UINT h = 2166136261u;
+    typedef UINT __attribute__((may_alias)) KeyWord;      /* (the key's bytes read as words: the key is aligned as its first member, a UINT) */
+    const KeyWord *words = (const KeyWord *)&key;
+    for (SIZE_T i = 0; i < offsetof(Pipeline, state) / 4; ++i) h = (h ^ words[i]) * 16777619u;
+    h ^= h >> 15;
+    h *= 0x2C1B3C6Du;
+    h ^= h >> 12;
     key.hash = h;
   }
-  Pipeline *oldest = &d->pipelines[0];
-  for (UINT i = 0; i < d->pipeline_count; ++i) {
-    Pipeline *p = &d->pipelines[i];
-    if (p->hash == key.hash && p->vs == key.vs && p->ps == key.ps && p->gs == key.gs && p->hs == key.hs && p->ds == key.ds && p->layout == key.layout && p->targets == key.targets && p->has_depth == key.has_depth && p->samples == key.samples &&
-        memcmp(p->formats, key.formats, sizeof key.formats) == 0 && p->depth_format == key.depth_format &&
-        memcmp(&p->blend, &key.blend, sizeof key.blend) == 0 && memcmp(&p->depth, &key.depth, sizeof key.depth) == 0 && memcmp(&p->raster, &key.raster, sizeof key.raster) == 0 && p->logic_op == key.logic_op && p->conservative == key.conservative &&
-        p->forced == key.forced) {
+  for (UINT at = key.hash & (PIPELINE_INDEX - 1); d->pipeline_index[at]; at = (at + 1) & (PIPELINE_INDEX - 1)) {
+    Pipeline *p = &d->pipelines[d->pipeline_index[at] - 1];
+    /* (a kept key is a copy of one that was zeroed before it was filled, as this one: the bytes are the same where the keys are) */
+    if (p->hash == key.hash && memcmp(p, &key, offsetof(Pipeline, state)) == 0) {
       p->last_used = ++d->pipeline_clock;
       d->pipeline_last_key = asked;
       d->pipeline_last = p;
       return p->state;
     }
-    if (p->last_used < oldest->last_used) oldest = p;
   }
 
   D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;
@@ -206,12 +219,22 @@ static ID3D12PipelineState *pipeline_get(Dev *d, Ctx *c) {
   if (FAILED(ID3D12Device_CreateGraphicsPipelineState(d->d12, &pd, &IID_ID3D12PipelineState, (void **)&state)) || !state) return NULL;
 
   d->pipeline_last = NULL;      /* (a slot is about to change, and flush() may draw) */
-  Pipeline *slot = d->pipeline_count < PIPELINES ? &d->pipelines[d->pipeline_count++] : oldest;
-  if (slot == oldest && slot->state) {
-    flush(d);      /* (a recorded draw may use the one that goes) */
-    ID3D12PipelineState_Release(slot->state);
+  Pipeline *slot;
+  if (d->pipeline_count < PIPELINES) {
+    slot = &d->pipelines[d->pipeline_count++];
+    *slot = key;
+    pipeline_index_add(d, (UINT)(slot - d->pipelines));
+  } else {
+    /* (all slots taken: the one used longest ago goes, and the index is made again without it) */
+    slot = &d->pipelines[0];
+    for (UINT i = 1; i < d->pipeline_count; ++i) if (d->pipelines[i].last_used < slot->last_used) slot = &d->pipelines[i];
+    if (slot->state) {
+      flush(d);      /* (a recorded draw may use the one that goes) */
+      ID3D12PipelineState_Release(slot->state);
+    }
+    *slot = key;
+    pipeline_index_rebuild(d);
   }
-  *slot = key;
   slot->state = state;
   slot->last_used = ++d->pipeline_clock;
   d->pipeline_last_key = asked;
@@ -330,7 +353,11 @@ static Tex *slot_blank(const Dev *d, const Ctx *c, UINT i) {
  * (Dev.ring_last is where; a block the same as the last one is used again). */
 static Buf **cb_slots(Ctx *c, UINT stage);
 static void constants_record(Dev *d, Ctx *c, const Shader *const *stages, const UINT *stage_of, UINT count) {
-  BYTE block[CONSTANT_BLOCK];
+  /* (the block is put together where it will lie if it is a new one, at the ring's end, and compared there with the one before: put together apart and then
+   * copied, every draw that changes a constant wrote its kilobytes twice. Where the ring has no room for the largest block it is put together apart, as it was) */
+  BYTE apart[CONSTANT_BLOCK];
+  const BOOL in_place = d->ring_used <= RING_BYTES - CONSTANT_BLOCK;
+  BYTE *block = in_place ? d->ring_data + d->ring_used : apart;
   UINT bytes = 0;
   for (UINT stage = 0; stage < count; ++stage) {
     const Shader *s = stages[stage];
@@ -352,10 +379,11 @@ static void constants_record(Dev *d, Ctx *c, const Shader *const *stages, const 
     }
   }
   if (bytes == 0) { memset(block, 0, 16); bytes = 16; }
+  /* (the block before lies below the ring's end: the two do not overlap) */
   if (d->ring_last_bytes != bytes || memcmp(d->ring_data + d->ring_last, block, bytes) != 0) {
     d->ring_last = d->ring_used;
     d->ring_last_bytes = bytes;
-    memcpy(d->ring_data + d->ring_used, block, bytes);
+    if (!in_place) memcpy(d->ring_data + d->ring_used, block, bytes);
     d->ring_used += (bytes + 255u) & ~255u;
   }
 }
@@ -756,13 +784,13 @@ static BOOL tables_record(Dev *d, View *const *srvs, Sampler *const *samplers, c
   return TRUE;
 }
 /* What the tables name is used by the list: read (shader resources), and written (unordered access views, and the counters of append and counter views). */
-static void tables_mark_used(Dev *d, View *const *srvs, View *const *uavs, UINT64 uav_mask) {
-  for (UINT i = 0; i < SRV_SLOTS; ++i) {
+static void tables_mark_used(Dev *d, View *const *srvs, View *const *uavs, UINT64 uav_mask, UINT view_count) {
+  for (UINT i = 0; i < view_count; ++i) {      /* (the slots of the table the draw has: the others are not shown to it) */
     if (!srvs[i]) continue;
     if (srvs[i]->tex) srvs[i]->tex->used = srvs[i]->tex->sampled = d->epoch;
     else srvs[i]->buf->used = d->epoch;
   }
-  for (UINT i = 0; i < UAV_SLOTS; ++i) {
+  for (UINT i = 0; i < UAV_SLOTS && uav_mask >> i; ++i) {      /* (no view above the highest a shader declares) */
     if (!(uav_mask >> i & 1) || !uavs[i]) continue;
     if (uavs[i]->tex) {
       /* (a texture the shaders write: what reads it later sends the list first; a render target's views load it again) */
@@ -780,7 +808,7 @@ static void tables_mark_used(Dev *d, View *const *srvs, View *const *uavs, UINT6
 /* Before a draw or dispatch records anything: the textures its unordered access views write are brought up to date (what their render target views drew) and, if the list
  * samples them, the list is sent first (the kernel keeps a texture bound the way a list first uses it). */
 static void uav_textures_before(Dev *d, View *const *uavs, UINT64 uav_mask) {
-  for (UINT i = 0; i < UAV_SLOTS; ++i) {
+  for (UINT i = 0; i < UAV_SLOTS && uav_mask >> i; ++i) {
     if (!(uav_mask >> i & 1) || !uavs[i] || !uavs[i]->tex) continue;
     tex_sync(d, uavs[i]->tex);
     tex_before_write(d, uavs[i]->tex);
@@ -1039,7 +1067,7 @@ static BOOL draw_prepare(Ctx *c, BOOL indexed) {
   ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, 1, views);
   ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, 2, samplers);
   ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, 3, uavs);
-  tables_mark_used(d, srvs, c->ps_uav, uav_mask);
+  tables_mark_used(d, srvs, c->ps_uav, uav_mask, view_count);
 
   for (UINT i = 0; i < c->rtv_count; ++i) c->rtv[i]->tex->used = c->rtv[i]->tex->written = d->epoch;
   if (c->dsv) {
@@ -1552,7 +1580,7 @@ static BOOL compute_prepare(Ctx *c) {
   ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(list, 1, views);
   ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(list, 2, samplers);
   ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(list, 3, uavs);
-  tables_mark_used(d, c->cs_srv, c->cs_uav, cs->uav_mask);
+  tables_mark_used(d, c->cs_srv, c->cs_uav, cs->uav_mask, SRV_SLOTS);
   cs->used = d->epoch;
   if (variant) variant->used = d->epoch;
   d->dirty |= DIRTY_ROOT;      /* (the next draw sets the graphics root signature and the heaps again) */

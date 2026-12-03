@@ -32,8 +32,13 @@
 
 #ifndef TCOS_NO_LIBC
 #include "tcos_memory.h"
+/* (a machine word at a time while the words are the same - a byte at a time, comparing a draw's constants with the draw before's and its pipeline's key with
+ * the last one's was the most of what Direct3D 11 did for a draw -; the bytes of the word that differs, or of the tail, decide one at a time) */
+typedef size_t __attribute__((may_alias, aligned(1))) tcos_any_word;      /* (read at any address, through any type's bytes) */
 int memcmp(const void *a, const void *b, size_t n) {
   const unsigned char *x = a, *y = b;
+  for (; n >= sizeof(size_t); n -= sizeof(size_t), x += sizeof(size_t), y += sizeof(size_t))
+    if (*(const tcos_any_word *)x != *(const tcos_any_word *)y) break;
   for (; n; --n, ++x, ++y)
     if (*x != *y) return *x < *y ? -1 : 1;
   return 0;

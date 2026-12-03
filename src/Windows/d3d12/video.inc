@@ -640,12 +640,10 @@ static void STDMETHODCALLTYPE vlist_EndQuery(CmdList *l, ID3D12QueryHeap *heap, 
   if (!h || index >= h->desc.Count || type != D3D12_QUERY_TYPE_VIDEO_DECODE_STATISTICS || h->desc.Type != D3D12_QUERY_HEAP_TYPE_VIDEO_DECODE_STATISTICS) return;
   if (!l->last_decode_chunk || l->last_decode_chunk > l->nchunks) return;
   Chunk *c = l->chunks[l->last_decode_chunk - 1];
-  UINT slot = c->nalloc;
-  for (UINT i = 0; i < c->nalloc; ++i)
-    if (c->allocs[i] == h->alloc) { slot = i; break; }
-  if (slot == c->nalloc) {
+  UINT slot = chunk_alloc_find(c, h->alloc);
+  if (slot == ~0u) {
     if (c->nalloc >= CHUNK_ALLOCS) return;
-    c->allocs[c->nalloc++] = h->alloc;
+    slot = chunk_alloc_index(c, h->alloc);
   }
   const UINT words[2] = {slot, index * 32};
   memcpy(c->bytes + l->last_decode_at, words, sizeof words);

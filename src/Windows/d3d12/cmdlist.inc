@@ -33,6 +33,7 @@
 
 #define CHUNK_BYTES 65000
 #define CHUNK_ALLOCS 1000
+#define CHUNK_ALLOC_PLACES 4096      /* places in a chunk's index of its allocations by handle (a power of two, some times CHUNK_ALLOCS) */
 #define ROOM_BYTES 4096
 #define ROOM_ALLOCS 160      /* (what a draw uses itself, and the resources its tables of descriptors reach: TABLE_ALLOCS a table) */
 #define TABLE_ALLOCS 32
@@ -68,6 +69,7 @@ typedef struct Chunk {
   int pred_op;
   UINT allocs[CHUNK_ALLOCS];
   UINT nalloc;
+  USHORT alloc_at[CHUNK_ALLOC_PLACES];      /* where a handle is in `allocs`: its index + 1 at the handle's place or the next free one after it (0: none) */
   SoPatch *so_patches;         /* the stream output bindings whose start is read when the chunk is run */
   UINT nso_patches;
   QueryFan *fans;              /* the chunk's device queries for groups of open queries, and the list's scratch allocation they write */
@@ -304,13 +306,31 @@ static void packet(CmdList *l, UINT op, const UINT *words, UINT n) {
 }
 
 /* The index of a kernel allocation in the chunk's list. */
-static UINT alloc_index(CmdList *l, UINT handle) {
-  Chunk *c = chunk_cur(l);
-  for (UINT i = 0; i < c->nalloc; ++i)
-    if (c->allocs[i] == handle) return i;
+/* (found through the chunk's index by handle: every command that names a buffer or a texture asks, and looking through the list - some hundreds of handles in a
+ * long stream - was the most of what recording a draw cost here) */
+static UINT chunk_alloc_place(const Chunk *c, UINT handle, UINT *found) {
+  UINT at = (handle * 2654435761u) >> 20 & (CHUNK_ALLOC_PLACES - 1);
+  for (; c->alloc_at[at]; at = (at + 1) & (CHUNK_ALLOC_PLACES - 1))
+    if (c->allocs[c->alloc_at[at] - 1] == handle) { *found = c->alloc_at[at] - 1u; return at; }
+  *found = ~0u;
+  return at;      /* (the free place it would go to: CHUNK_ALLOCS handles at most, fewer than there are places) */
+}
+/* The index of `handle` in the chunk's list, ~0u when it is not there. */
+static UINT chunk_alloc_find(const Chunk *c, UINT handle) {
+  UINT found;
+  (void)chunk_alloc_place(c, handle, &found);
+  return found;
+}
+/* ... and put there when it is not (the caller has seen to the room: ensure_room). */
+static UINT chunk_alloc_index(Chunk *c, UINT handle) {
+  UINT found;
+  const UINT at = chunk_alloc_place(c, handle, &found);
+  if (found != ~0u) return found;
   c->allocs[c->nalloc] = handle;
+  c->alloc_at[at] = (USHORT)(c->nalloc + 1);
   return c->nalloc++;
 }
+static UINT alloc_index(CmdList *l, UINT handle) { return chunk_alloc_index(chunk_cur(l), handle); }
 
 /* Starts a new chunk when the current one cannot take a sequence of commands needing `bytes` and `allocs`. Only between passes. */
 static void end_pass(CmdList *l);

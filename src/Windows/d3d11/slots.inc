@@ -67,11 +67,17 @@ static const SlotPlan *plan_get(Dev *d, Ctx *c) {
     Variant *variant;
     if (shaders[k] && !shader_code(d, c, k, shaders[k], &code[k], &bytes[k], &base[k], &variant)) return NULL;
   }
+  /* (the plan of the draw before, when this one has the same shaders - most have -: found without looking through all that are kept) */
+  if (d->plan_last && d->plan_last->made && memcmp(d->plan_last->base, base, sizeof base) == 0) {
+    d->plan_last->last_used = ++d->plan_clock;
+    return d->plan_last;
+  }
   SlotPlan *oldest = &d->plans[0];
   for (UINT i = 0; i < PLAN_SLOTS; ++i) {
     SlotPlan *p = &d->plans[i];
     if (p->made && memcmp(p->base, base, sizeof base) == 0) {
       p->last_used = ++d->plan_clock;
+      d->plan_last = p;
       return p;
     }
     if (!p->made || (oldest->made && p->last_used < oldest->last_used)) oldest = p;
