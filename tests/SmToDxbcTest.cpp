@@ -154,7 +154,7 @@ Result run_tokens(HostAllocator& allocator, const Tokens& tokens, uint32_t bools
   if (status != SM_OK) return r;
   UniquePointer<D3d9Program> program = compile_translated(allocator, g_shader);
   if (!program) return r;
-  static uint8_t constants[4096];
+  static uint8_t constants[8192];
   memset(constants, 0, sizeof constants);
   for (unsigned n = 0; n < g_shader.float_registers; ++n)
     for (unsigned k = 0; k < 4; ++k) { const float v = constant_value(n, k); memcpy(constants + n * 16 + k * 4, &v, 4); }
@@ -455,7 +455,7 @@ Result run_bump(HostAllocator& allocator, const Tokens& tokens, const float matr
   if (sm_translate(tokens.data(), tokens.size(), &g_shader, &g_context) != SM_OK) return r;
   UniquePointer<D3d9Program> program = compile_translated(allocator, g_shader);
   if (!program) return r;
-  static uint8_t constants[4096];
+  static uint8_t constants[8192];
   memset(constants, 0, sizeof constants);
   for (unsigned n = 0; n < g_shader.float_registers; ++n)
     for (unsigned k = 0; k < 4; ++k) { const float v = constant_value(n, k); memcpy(constants + n * 16 + k * 4, &v, 4); }
@@ -638,8 +638,35 @@ void test_refusals() {
   CHECK(status_of(Asm(true, 2, 0).end()) == SM_INVALID);             // a vertex shader that writes no position
   {
     Asm a(true, 2, 0);
-    a.ins(27, {src(15, 0), src(7, 0)});      // loop aL, i0
-    CHECK(status_of(a.end()) == SM_UNSUPPORTED);
+    a.ins(27, {src(15, 0), src(7, 0)});      // loop aL, i0 with no endloop
+    CHECK(status_of(a.end()) == SM_INVALID);
+    Asm b(true, 2, 0);
+    b.ins(25, {src(18, 0)});                 // call l0: subroutines are not taken
+    CHECK(status_of(b.end()) == SM_UNSUPPORTED);
+    Asm e(true, 2, 0);
+    e.ins(39, {});                           // endrep with no rep
+    CHECK(status_of(e.end()) == SM_INVALID);
+    Asm f(true, 2, 0);
+    f.ins(44, {});                           // break outside a loop
+    CHECK(status_of(f.end()) == SM_INVALID);
+    Asm g(true, 2, 0);
+    g.ins(38, {src(7, 0)}).ins(29, {});      // rep ended by endloop
+    CHECK(status_of(g.end()) == SM_INVALID);
+    Asm h(true, 2, 0);
+    for (int i = 0; i < 5; ++i) h.ins(38, {src(7, 0)});      // five loops inside one another: Direct3D 9 has four
+    for (int i = 0; i < 5; ++i) h.ins(39, {});
+    h.ins(1, {dst(kRastOut, 0), src(kInput, 0)});
+    CHECK(status_of(h.end()) == SM_UNSUPPORTED);
+    Asm v(true, 3, 0);
+    v.ins(95, {dst(kTemp, 0), src(kInput, 0), src(kSampler, 0)});      // texldl in a vertex shader: no vertex textures
+    CHECK(status_of(v.end()) == SM_UNSUPPORTED);
+    Asm l(false, 2, 0);
+    l.dcl(2u << 27, 0, reg(kSampler, 0));
+    l.ins(95, {dst(kTemp, 0), src(kAddr, 0), src(kSampler, 0)});       // texldl in a pixel shader 2.0: 3.0 has it
+    CHECK(status_of(l.end()) == SM_INVALID);
+    Asm m(false, 3, 0);
+    m.ins(1, {dst(kColorOut, 0), src(17, 0)});                         // vPos not declared
+    CHECK(status_of(m.end()) == SM_INVALID);
   }
   {
     Asm a(false, 2, 0);
@@ -739,7 +766,7 @@ void test_fixtures(HostAllocator& allocator, std::vector<Tokens>* all) {
     }
     int compared = 0;
     for (unsigned set = 0; set < 6; ++set) {
-      uint8_t constants[4096] = {};
+      uint8_t constants[8192] = {};
       for (unsigned n = 0; n < 8; ++n)
         for (unsigned k = 0; k < 4; ++k) { const float v = constant_value(n + set, k) * (set & 1 ? -1.3f : 0.8f); memcpy(constants + n * 16 + k * 4, &v, 4); }
       put_state(constants);
@@ -768,6 +795,186 @@ void test_fixtures(HostAllocator& allocator, std::vector<Tokens>* all) {
 }
 
 // ---- shaders that are not right ------------------------------------------------------------------------------------------------------------------------
+
+// Loops (rep, loop with its counter aL, break, breakc), integer constants, and what a pixel shader 3.0 has more: vPos, vFace, texldl and texldd, and the
+// lookups in a depth texture (sm_translate_depth). The textures say how they were looked up.
+struct HowTextures final : graphics::ITextureSet {
+  graphics::Vec4 sample(uint32_t unit, float u, float v) const override { (void)unit; return {u, v, -1.0f, 1.0f}; }
+  graphics::Vec4 sample_lod(uint32_t unit, float u, float v, float lod) const override { (void)unit; return {u, v, lod, 2.0f}; }
+  float sample_compare(uint32_t unit, float u, float v, float w, float reference, bool level_zero) const override {
+    (void)unit; (void)w;
+    return u + v + reference + (level_zero ? 100.0f : 0.0f);
+  }
+  bool size(uint32_t unit, uint32_t level, uint32_t* width, uint32_t* height, uint32_t* levels) const override {
+    (void)unit; (void)level;
+    *width = *height = 64;
+    *levels = 7;
+    return true;
+  }
+};
+int32_t g_ints[16][4];
+bool g_front = true;
+Result run_more(HostAllocator& allocator, const Tokens& tokens, unsigned depth_mask = 0) {
+  Result r = {};
+  if (sm_translate_depth(tokens.data(), tokens.size(), &g_shader, &g_context, depth_mask) != SM_OK) return r;
+  UniquePointer<D3d9Program> program = compile_translated(allocator, g_shader);
+  if (!program) return r;
+  static uint8_t constants[8192];
+  memset(constants, 0, sizeof constants);
+  if (g_shader.constant_registers * 16 > sizeof constants) return r;
+  for (unsigned n = 0; n < g_shader.float_registers; ++n)
+    for (unsigned k = 0; k < 4; ++k) { const float v = constant_value(n, k); memcpy(constants + n * 16 + k * 4, &v, 4); }
+  if (g_shader.ints_used) memcpy(constants + g_shader.int_register * 16, g_ints, sizeof g_ints);
+  put_state(constants);
+  graphics::Vec4 in[16] = {};
+  for (unsigned i = 0; i < 4; ++i) in[i] = {kIn[i][0], kIn[i][1], kIn[i][2], kIn[i][3]};
+  if (g_shader.vertex) {
+    graphics::ShaderIo io = {};
+    program->run_vertex(in, constants, &io);
+    const float c[4] = {io.varying[0].x, io.varying[0].y, io.varying[0].z, io.varying[0].w};
+    memcpy(r.colour, c, sizeof c);
+    r.alive = true;
+  } else {
+    graphics::Vec4 colours[graphics::kMaxColorTargets] = {};
+    graphics::FragmentContext context;
+    context.position = {32.5f, 16.5f, 0.0f, 0.0f};
+    context.front_facing = g_front;
+    HowTextures textures;
+    r.alive = program->run_fragment_ex(in, context, constants, &textures, &colours[0]);
+    const float c[4] = {colours[0].x, colours[0].y, colours[0].z, colours[0].w};
+    memcpy(r.colour, c, sizeof c);
+  }
+  r.ok = true;
+  return r;
+}
+void test_loops_and_lookups(HostAllocator& allocator, std::vector<Tokens>* all) {
+  constexpr uint32_t kConstInt = 7, kLoop = 15, kMisc = 17;
+  auto defi = [](Asm& a, uint32_t number, int32_t x, int32_t y, int32_t z) {
+    a.t.insert(a.t.end(), {48u | (5u << 24), dst(kConstInt, number), static_cast<uint32_t>(x), static_cast<uint32_t>(y), static_cast<uint32_t>(z), 0u});
+  };
+  // a vertex shader 3.0 whose body leaves its result in r0 (which starts at 0): out as COLOR0
+  auto vertex = [&](const std::function<void(Asm&)>& body) {
+    Asm a(true, 3, 0);
+    a.dcl(0, 0, reg(kTexOut, 0)).dcl(10, 0, reg(kTexOut, 1));
+    a.def(200, 0, 1, 3, 0.5f);
+    body(a);
+    a.ins(1, {dst(kTexOut, 0), src(kInput, 0)}).ins(1, {dst(kTexOut, 1), src(kTemp, 0)});
+    all->push_back(a.end());
+    return run_more(allocator, all->back());
+  };
+  const uint32_t zero = src(kConst, 200, swz(0, 0, 0, 0)), one = src(kConst, 200, swz(1, 1, 1, 1)), three = src(kConst, 200, swz(2, 2, 2, 2)), half = src(kConst, 200, swz(3, 3, 3, 3));
+  // rep by a constant of the shader's own: v1 three times
+  CHECK(colour_is(vertex([&](Asm& a) {
+    defi(a, 0, 3, 0, 0);
+    a.ins(1, {dst(kTemp, 0), zero}).ins(38, {src(kConstInt, 0)}).ins(2, {dst(kTemp, 0), src(kTemp, 0), src(kInput, 1)}).ins(39, {});
+  }), 3 * kIn[1][0], 3 * kIn[1][1], 3 * kIn[1][2], 3 * kIn[1][3]));
+  CHECK(!g_shader.ints_used);
+  // ... by one of the device's: 5 times, no time for a count below 1, 255 times for one above
+  auto by_device = [&](Asm& a) { a.ins(1, {dst(kTemp, 0), zero}).ins(38, {src(kConstInt, 2)}).ins(2, {dst(kTemp, 0), src(kTemp, 0), half}).ins(39, {}); };
+  memset(g_ints, 0, sizeof g_ints);
+  g_ints[2][0] = 5;
+  CHECK(colour_is(vertex(by_device), 2.5f, 2.5f, 2.5f, 2.5f));
+  CHECK(g_shader.ints_used && g_shader.int_register == g_shader.float_registers && g_shader.state_register == g_shader.int_register + SM_INT_REGISTERS &&
+        g_shader.constant_registers == g_shader.state_register + SM_VS_STATE_REGISTERS);
+  g_ints[2][0] = -7;
+  CHECK(colour_is(vertex(by_device), 0, 0, 0, 0));
+  g_ints[2][0] = 100000;
+  CHECK(colour_is(vertex(by_device), 127.5f, 127.5f, 127.5f, 127.5f));
+  // loop: aL from 2 in steps of 3, four times - c12 + c15 + c18 + c21, addressed through it
+  CHECK(colour_is(vertex([&](Asm& a) {
+    defi(a, 1, 4, 2, 3);
+    a.ins(1, {dst(kTemp, 0), zero}).ins(27, {src(kLoop, 0), src(kConstInt, 1)});
+    a.t.insert(a.t.end(), {2u | (4u << 24), dst(kTemp, 0), src(kTemp, 0), src(kConst, 10) | 0x2000u, src(kLoop, 0)});
+    a.ins(29, {});
+  }), cv(12, 0) + cv(15, 0) + cv(18, 0) + cv(21, 0), cv(12, 1) + cv(15, 1) + cv(18, 1) + cv(21, 1), cv(12, 2) + cv(15, 2) + cv(18, 2) + cv(21, 2),
+     cv(12, 3) + cv(15, 3) + cv(18, 3) + cv(21, 3)));
+  CHECK(g_shader.relative && g_shader.float_registers == SM_RELATIVE_REGISTERS);
+  // ... the same with the device's constant: from 30 in steps of -10, three times
+  memset(g_ints, 0, sizeof g_ints);
+  g_ints[4][0] = 3; g_ints[4][1] = 30; g_ints[4][2] = -10;
+  CHECK(colour_is(vertex([&](Asm& a) {
+    a.ins(1, {dst(kTemp, 0), zero}).ins(27, {src(kLoop, 0), src(kConstInt, 4)});
+    a.t.insert(a.t.end(), {2u | (4u << 24), dst(kTemp, 0), src(kTemp, 0), src(kConst, 1) | 0x2000u, src(kLoop, 0)});
+    a.ins(29, {});
+  }), cv(31, 0) + cv(21, 0) + cv(11, 0), cv(31, 1) + cv(21, 1) + cv(11, 1), cv(31, 2) + cv(21, 2) + cv(11, 2), cv(31, 3) + cv(21, 3) + cv(11, 3)));
+  // constants above c223 next to ones addressed through a0 (a skinned mesh's shader)
+  CHECK(colour_is(vertex([&](Asm& a) {
+    a.ins(46, {dst(kAddr, 0, 0x8), three});
+    a.t.insert(a.t.end(), {1u | (3u << 24), dst(kTemp, 0), src(kConst, 230) | 0x2000u, src(kAddr, 0, swz(3, 3, 3, 3))});
+    a.ins(2, {dst(kTemp, 0), src(kTemp, 0), src(kConst, 250)});
+  }), cv(233, 0) + cv(250, 0), cv(233, 1) + cv(250, 1), cv(233, 2) + cv(250, 2), cv(233, 3) + cv(250, 3)));
+  // breakc: a count of 10 left when r0.x reaches 3; break inside an if: after the second round
+  CHECK(colour_is(vertex([&](Asm& a) {
+    defi(a, 0, 10, 0, 0);
+    a.ins(1, {dst(kTemp, 0), zero}).ins(38, {src(kConstInt, 0)}).ins(45, {src(kTemp, 0, swz(0, 0, 0, 0)), three}, 3 /* >= */);
+    a.ins(2, {dst(kTemp, 0), src(kTemp, 0), one}).ins(39, {});
+  }), 3, 3, 3, 3));
+  CHECK(colour_is(vertex([&](Asm& a) {
+    defi(a, 0, 10, 0, 0);
+    a.ins(1, {dst(kTemp, 0), zero}).ins(38, {src(kConstInt, 0)}).ins(2, {dst(kTemp, 0), src(kTemp, 0), one});
+    a.ins(41, {src(kTemp, 0, swz(0, 0, 0, 0)), one}, 1 /* > */).ins(44, {}).ins(43, {}).ins(39, {});
+  }), 2, 2, 2, 2));
+  // loops inside one another: 3 times (2 times + 1)
+  CHECK(colour_is(vertex([&](Asm& a) {
+    defi(a, 0, 3, 0, 0);
+    defi(a, 1, 2, 0, 0);
+    a.ins(1, {dst(kTemp, 0), zero}).ins(38, {src(kConstInt, 0)}).ins(38, {src(kConstInt, 1)}).ins(2, {dst(kTemp, 0), src(kTemp, 0), one}).ins(39, {});
+    a.ins(2, {dst(kTemp, 0), src(kTemp, 0), one}).ins(39, {});
+  }), 9, 9, 9, 9));
+
+  // a pixel shader 3.0: v0 is TEXCOORD0 (0.125, 0.875, 0, 1), s0 two-dimensional
+  auto pixel = [&](const std::function<void(Asm&)>& body, unsigned depth_mask = 0) {
+    Asm a(false, 3, 0);
+    a.dcl(5, 0, reg(kInput, 0)).dcl(2u << 27, 0, reg(kSampler, 0));
+    a.def(0, 0.25f, 0.5f, 3, 2);
+    body(a);
+    all->push_back(a.end());
+    return run_more(allocator, all->back(), depth_mask);
+  };
+  // vPos: the pixel 32, 16 (its middle is at 32.5, 16.5)
+  CHECK(colour_is(pixel([&](Asm& a) {
+    a.dcl(0, 0, reg(kMisc, 0));
+    a.ins(1, {dst(kTemp, 0), src(kConst, 0)}).ins(1, {dst(kTemp, 0, 0x3), src(kMisc, 0)}).ins(1, {dst(kColorOut, 0), src(kTemp, 0)});
+  }), 32, 16, 3, 2));
+  // vFace: 1 for a front face, -1 for a back one
+  auto face = [&](Asm& a) { a.dcl(0, 0, reg(kMisc, 1)); a.ins(1, {dst(kColorOut, 0), src(kMisc, 1, swz(0, 0, 0, 0))}); };
+  g_front = true;
+  CHECK(colour_is(pixel(face), 1, 1, 1, 1));
+  g_front = false;
+  CHECK(colour_is(pixel(face), -1, -1, -1, -1));
+  g_front = true;
+  // texldl: the level is the coordinate's w
+  CHECK(colour_is(pixel([&](Asm& a) {
+    a.ins(1, {dst(kTemp, 1), src(kInput, 0)}).ins(1, {dst(kTemp, 1, 0x8), src(kConst, 0, swz(2, 2, 2, 2))});
+    a.ins(95, {dst(kColorOut, 0), src(kTemp, 1), src(kSampler, 0)});
+  }), 0.125f, 0.875f, 3, 2));
+  // texldd: the level from the changes given - a quarter of a 64-pixel texture a pixel both ways is 16 texels each way, 22.6 along the diagonal: level 4.5
+  CHECK(colour_is(pixel([&](Asm& a) {
+    a.ins(93, {dst(kColorOut, 0), src(kInput, 0), src(kSampler, 0), src(kConst, 0, swz(0, 0, 0, 0)), src(kConst, 0, swz(0, 0, 0, 0))});
+  }), 0.125f, 0.875f, 4.5f, 2));
+  // a depth texture on the sampler: texld and texldp compare the third coordinate (u + v + the reference here), texldl at the top level
+  CHECK(colour_is(pixel([&](Asm& a) {
+    a.ins(1, {dst(kTemp, 1), src(kInput, 0)}).ins(1, {dst(kTemp, 1, 0x4), src(kConst, 0, swz(1, 1, 1, 1))});
+    a.ins(66, {dst(kColorOut, 0), src(kTemp, 1), src(kSampler, 0)});
+  }, 1), 1.5f, 1.5f, 1.5f, 1.5f));
+  CHECK(colour_is(pixel([&](Asm& a) {
+    a.ins(1, {dst(kTemp, 1), src(kInput, 0)}).ins(1, {dst(kTemp, 1, 0xC), src(kConst, 0, swz(1, 1, 1, 3))});      // z 0.5, w 2
+    a.ins(66, {dst(kColorOut, 0), src(kTemp, 1), src(kSampler, 0)}, 1);
+  }, 1), 0.75f, 0.75f, 0.75f, 0.75f));
+  CHECK(colour_is(pixel([&](Asm& a) {
+    a.ins(1, {dst(kTemp, 1), src(kInput, 0)}).ins(1, {dst(kTemp, 1, 0x4), src(kConst, 0, swz(1, 1, 1, 1))});
+    a.ins(95, {dst(kColorOut, 0), src(kTemp, 1), src(kSampler, 0)});
+  }, 1), 101.5f, 101.5f, 101.5f, 101.5f));
+  // a loop in a pixel shader (a blur's taps): rep with breakc, looked up with texldl
+  CHECK(colour_is(pixel([&](Asm& a) {
+    defi(a, 0, 255, 0, 0);
+    a.ins(1, {dst(kTemp, 0), src(kConst, 0, swz(0, 0, 0, 0), 0)}).ins(3, {dst(kTemp, 0), src(kTemp, 0), src(kTemp, 0)});      // r0 = 0
+    a.ins(1, {dst(kTemp, 1), src(kInput, 0)}).ins(1, {dst(kTemp, 1, 0x8), src(kConst, 0, swz(3, 3, 3, 3))});
+    a.ins(38, {src(kConstInt, 0)}).ins(45, {src(kTemp, 0, swz(3, 3, 3, 3)), src(kConst, 0, swz(2, 2, 2, 2))}, 1 /* > */);
+    a.ins(95, {dst(kTemp, 2), src(kTemp, 1), src(kSampler, 0)}).ins(2, {dst(kTemp, 0), src(kTemp, 0), src(kTemp, 2)}).ins(39, {});
+    a.ins(1, {dst(kColorOut, 0), src(kTemp, 0)});
+  }), 0.25f, 1.75f, 4, 4));      // (w adds 2 a round and stops above 3: two rounds)
+}
 
 void test_damage(HostAllocator& allocator, const std::vector<Tokens>& shaders) {
   uint64_t truncated = 0, flipped = 0, taken = 0;
@@ -812,6 +1019,7 @@ int main() {
   test_bump(allocator);
   test_pixel_state(allocator);
   test_refusals();
+  test_loops_and_lookups(allocator, &shaders);
   test_fixtures(allocator, &shaders);
   shaders.push_back(pixel_shader_1_sample());
   CHECK(sm_translate(shaders.back().data(), shaders.back().size(), &g_shader, &g_context) == SM_OK && g_shader.sampler_mask == 0x9);

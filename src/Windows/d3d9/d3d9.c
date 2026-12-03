@@ -266,6 +266,8 @@ typedef struct Shader {
   UINT dxbc_bytes;
   UINT floats;                   /* the float constants it reads: c0 .. c<floats - 1> */
   int bools;                     /* it reads bool constants: 16 registers after the floats */
+  int ints;                      /* it reads integer constants (the counts of its loops): 16 registers from `int_register` on */
+  UINT int_register;
   UINT registers;                /* all it takes of a draw's block */
   UINT major;                    /* its shader model */
   UINT state;                    /* the first of its state registers (a pixel shader's alpha test and fog, a vertex shader's half pixel: sm_to_dxbc.h) */

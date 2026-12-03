@@ -2201,12 +2201,20 @@ NtStatus D3d9Binding::bind(UniquePointer<D3d9Program> program, graphics::ShaderM
     const D3d9Program** table_ex = kind_ == 0 ? g_vertex_ex : g_fragment_ex;
     uint32_t slot_ex = 0;
     while (slot_ex < kSlots && table_ex[slot_ex]) ++slot_ex;
-    if (slot_ex < kSlots) {
-      table_ex[slot_ex] = program.get();
-      slot_ex_ = static_cast<int32_t>(slot_ex);
-      if (kind_ == 0) desc->vertex_function_ex = decltype(kTrampolines)::vertex_ex[slot_ex];
-      else desc->fragment_function_ex = decltype(kTrampolines)::fragment_ex[slot_ex];
+    // (none left: the program cannot be bound - without this function it would run with every system value 0, the position and the face among them. Whoever
+    // asked frees programs and asks again, as when the first table is full)
+    if (slot_ex == kSlots) [[unlikely]] {
+      table[slot] = nullptr;
+      slot_ = -1;
+      desc->vertex_function = nullptr;      // (the slot is another program's from now on: nothing may still call through it)
+      desc->fragment_function = nullptr;
+      desc->textured_fragment_function = nullptr;
+      return status::kInsufficientResources;
     }
+    table_ex[slot_ex] = program.get();
+    slot_ex_ = static_cast<int32_t>(slot_ex);
+    if (kind_ == 0) desc->vertex_function_ex = decltype(kTrampolines)::vertex_ex[slot_ex];
+    else desc->fragment_function_ex = decltype(kTrampolines)::fragment_ex[slot_ex];
   }
   program_ = util::move(program);
   return status::kSuccess;

@@ -665,7 +665,11 @@ static HRESULT shader_make_ex(Dev *d, const DWORD *code, BOOL vertex, int implic
   if (translated && context) {
     const int status = sm_translate((const uint32_t *)code, SM_MAX_TOKENS, translated, context);
     hr = status == SM_OK && (translated->vertex != 0) == (vertex != 0) ? D3D_OK : D3DERR_INVALIDCALL;
-    if (status == SM_UNSUPPORTED) OutputDebugStringA(vertex ? "d3d9: a vertex shader uses what this Direct3D 9 has not\n" : "d3d9: a pixel shader uses what this Direct3D 9 has not\n");
+    /* (said once each in the kernel's log: a program whose shader is refused draws on without it - with the fixed-function stage - and nothing else tells) */
+    if (status == SM_UNSUPPORTED) {
+      static volatile LONG said_vertex, said_pixel;
+      dx_unimplemented(vertex ? &said_vertex : &said_pixel, vertex ? "d3d9: a vertex shader uses what the translator has not (sm_to_dxbc.h)" : "d3d9: a pixel shader uses what the translator has not (sm_to_dxbc.h)");
+    }
   }
   if (SUCCEEDED(hr)) {
     s = child_new_ex(sizeof *s, d, vertex ? (const void *)&vs_vtbl : (const void *)&ps_vtbl, vertex ? g_vs_iids : g_ps_iids, shader_destroy, implicit);
@@ -683,6 +687,8 @@ static HRESULT shader_make_ex(Dev *d, const DWORD *code, BOOL vertex, int implic
       memcpy(s->dxbc, translated->dxbc, s->dxbc_bytes);
       s->floats = translated->float_registers;
       s->bools = translated->bools_used;
+      s->ints = translated->ints_used;
+      s->int_register = translated->int_register;
       s->registers = translated->constant_registers;
       s->major = translated->major;
       s->state = translated->state_register;

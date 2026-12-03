@@ -57,8 +57,12 @@ and two sets of texture coordinates. A shader the translator refuses cannot be m
 | Direct3D 9 | in the translation |
 |---|---|
 | vs_1_1, vs_2_x, vs_3_0, ps_1_1 to ps_1_4, ps_2_x, ps_3_0 | taken. |
-| float constants `c<n>` | the registers of `cb0` up to the highest one the shader names; a shader that addresses them through `a0` gets 224. Constants a shader defines itself (`def`) are written into its code. |
+| float constants `c<n>` | the registers of `cb0` up to the highest one the shader names; a shader that addresses them through `a0` or the loop counter `aL` gets all 256. Constants a shader defines itself (`def`) are written into its code. |
 | bool constants `b<n>` | 16 registers after the floats, if the shader reads any; `defb` is decided when the shader is translated. |
+| integer constants `i<n>` | 16 registers after the bools (`SmShader::int_register`), if a loop counts by one the shader does not define itself (`defi` is written into the code). |
+| loops | `rep i<n>` and `loop aL, i<n>` become a Shader Model 4 `loop` with a count (kept to 0 .. 255, as Direct3D 9 has it) and the counter `aL` in integer temporaries, up to four inside one another; `break` and `breakc` leave it. A vertex shader addresses its constants through `aL`. |
+| `texldl`, `texldd` | `sample_l` with the coordinate's fourth number as the level, `sample_d` with the two changes given; on a depth texture `sample_c_lz` and `sample_c`. |
+| `vPos`, `vFace` | of a pixel shader 3.0: the position input rounded down (Direct3D 9's pixels are at whole numbers), and 1 or -1 by the front-face input. |
 | inputs of a vertex shader | one register of four floats for each `dcl`, named `ATTR<register>`. A draw finds the element of the vertex declaration (or of the FVF code) with the same usage and index and decodes it on the CPU, whatever its type; an input the vertices have not is 0, 0, 0, 1. |
 | what goes from the vertex to the pixel shader | by what it is, which is how the kernel joins the stages: the two colours, texture coordinates 0 to 7, fog, and normal, tangent, binormal and blend weight of Shader Model 3 as further texture coordinates. So either stage can be the fixed-function one, which writes and reads colour 0 and texture coordinates 0 and 1. |
 | samplers | textures `t<n>` with samplers `s<n>`: 2D, cube or volume as declared. The tables of a draw hold 2, 4, 8 or 16, by the highest sampler the pixel shader reads (a root signature for each size, made when first needed). |
@@ -90,8 +94,10 @@ projection matrix is a perspective one (its fourth column is not 0 0 0 1), as Di
 projection divided, which is the depth in view space: fog by w. A draw says which by two weights among the registers.
 
 Samplers are declared as what the shader says (`dcl_2d`, `dcl_cube`, `dcl_volume`: `dcl_resource_texture2d / texturecube / texture3d`, `SmShader::sampler_kind`).
-Refused by the translator: loops, `rep`, subroutines and the `break` instructions, the predicate register, integer constants, 1D
-samplers, `texldl` and `texldd`, textures in a vertex shader, a depth the pixel shader writes, `vPos` and `vFace`. The constants a version
+Refused by the translator: subroutines (`call`, `label`), the predicate register (`setp`, `breakp`), loops more than four deep, a pixel
+shader's inputs addressed through `aL`, 1D samplers, textures in a vertex shader, a depth the pixel shader writes. A refusal is said once
+in the kernel's log ("dx: not implemented: d3d9: a pixel shader uses what the translator has not"): the program draws on with the
+fixed-function stage in that shader's place, which is how Unigine Heaven lost its sunlight before loops, `texldl` and `vPos` were there. The constants a version
 has are checked (a pixel shader 1.x has c0 .. c7, 2.0 c0 .. c31, 3.0 c0 .. c223, a vertex shader c0 .. c255; bools and integers from
 vs_2_0, ps_2_x and 3.0 on). The colour a vertex shader below 3.0 does not write (`oD0`) is white, and the half pixel between Direct3D 9's
 pixel centres and the rasterizer's is added at the end of every vertex shader (a state register of `1 / W, -1 / H` times w).
@@ -102,8 +108,8 @@ in the program, in the kernel, on the device - and the kernel could not make rin
 
 ## What is not there
 
-- Of a program's shaders: what the translator refuses (above) - loops, subroutines, predicates, integer constants, `texldl` / `texldd`,
-  vertex textures, the depth output, `vPos` / `vFace`, and of pixel shaders 1.x the cube look-up instructions. Pixel shaders 1.1 - 1.3 do not
+- Of a program's shaders: what the translator refuses (above) - subroutines, predicates, vertex textures, the depth output, a pixel
+  shader's inputs through `aL`, and of pixel shaders 1.x the cube look-up instructions. Pixel shaders 1.1 - 1.3 do not
   divide their coordinates for `D3DTTFF_PROJECTED` (`tex`, `texbem`: a shader made for each set of the flags would be needed). The
   caps say 3.0 although not every 3.0 shader can be made.
 - Software vertex processing keeps the hardware's limits: 256 float constants for vertex shaders, not the 8192 of Direct3D 9's software

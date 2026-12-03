@@ -1765,6 +1765,132 @@ static void test_depth_texture_lookup(void) {
   if (shadow) IDirect3DTexture9_Release(shadow);
 }
 
+/* What Shader Model 3 has more in a pixel shader: vPos and vFace, loops (rep by a constant of the shader's own and by one of the device's, left with breakc),
+ * and a lookup at a level the shader names (texldl). */
+static void test_pixel_shader_3_more(void) {
+  static const DWORD position_ps[] = {
+      0xFFFF0300,                                                      /* ps_3_0 */
+      0x05000051, 0xA00F0001, 0, 0, 0, 0x3F800000,                     /* def c1, 0, 0, 0, 1 */
+      0x0200001F, 0x80000000, 0x90031000,                              /* dcl vPos.xy */
+      0x02000001, 0x800F0000, 0xA0E40001,                              /* mov r0, c1 */
+      0x03000005, 0x80030000, 0x90E41000, 0xA0000000,                  /* mul r0.xy, vPos, c0.x */
+      0x02000001, 0x800F0800, 0x80E40000,                              /* mov oC0, r0 */
+      0x0000FFFF};
+  static const DWORD face_ps[] = {
+      0xFFFF0300,
+      0x05000051, 0xA00F0001, 0x3F800000, 0x3F800000, 0x3F800000, 0x3F800000,      /* def c1, 1, 1, 1, 1 */
+      0x05000051, 0xA00F0002, 0, 0, 0, 0x3F800000,                                 /* def c2, 0, 0, 0, 1 */
+      0x0200001F, 0x80000000, 0x900F1001,                              /* dcl vFace */
+      0x04000058, 0x800F0000, 0x90001001, 0xA0E40001, 0xA0E40002,      /* cmp r0, vFace.x, c1, c2 */
+      0x02000001, 0x800F0800, 0x80E40000,
+      0x0000FFFF};
+  static const DWORD loop_ps[] = {
+      0xFFFF0300,
+      0x05000051, 0xA00F0001, 0, 0, 0, 0x3F800000,                     /* def c1, 0, 0, 0, 1 */
+      0x05000030, 0xF00F0001, 2, 0, 0, 0,                              /* defi i1, 2, 0, 0, 0 */
+      0x02000001, 0x800F0000, 0xA0E40001,                              /* mov r0, c1 */
+      0x01000026, 0xF0E40000,                                          /* rep i0 (the device's: 3) */
+      0x03000002, 0x80010000, 0x80000000, 0xA0000000,                  /*   add r0.x, r0.x, c0.x */
+      0x00000027,                                                      /* endrep */
+      0x01000026, 0xF0E40001,                                          /* rep i1 */
+      0x03000002, 0x80020000, 0x80550000, 0xA0000000,                  /*   add r0.y, r0.y, c0.x */
+      0x00000027,
+      0x01000026, 0xF0E40002,                                          /* rep i2 (the device's: 10) */
+      0x0203002D, 0x80AA0000, 0xA0550000,                              /*   breakc_ge r0.z, c0.y */
+      0x03000002, 0x80040000, 0x80AA0000, 0xA0000000,                  /*   add r0.z, r0.z, c0.x */
+      0x00000027,
+      0x02000001, 0x800F0800, 0x80E40000,
+      0x0000FFFF};
+  static const DWORD level_ps[] = {
+      0xFFFF0300,
+      0x0200001F, 0x80000005, 0x900F0000,                              /* dcl_texcoord v0 */
+      0x0200001F, 0x90000000, 0xA00F0800,                              /* dcl_2d s0 */
+      0x0300005F, 0x800F0000, 0x90E40000, 0xA0E40800,                  /* texldl r0, v0, s0 */
+      0x02000001, 0x800F0800, 0x80E40000,
+      0x0000FFFF};
+  typedef struct { float x, y, z, rhw; DWORD colour; } Flat;
+  typedef struct { float x, y, z, rhw; float u, v, r, q; } Looked;
+  IDirect3DPixelShader9 *position = NULL, *face = NULL, *loop = NULL, *level = NULL;
+  IDirect3DTexture9 *levels = NULL;
+  check(IDirect3DDevice9_CreatePixelShader(g_device, position_ps, &position) == D3D_OK && position && IDirect3DDevice9_CreatePixelShader(g_device, face_ps, &face) == D3D_OK && face &&
+        IDirect3DDevice9_CreatePixelShader(g_device, loop_ps, &loop) == D3D_OK && loop && IDirect3DDevice9_CreatePixelShader(g_device, level_ps, &level) == D3D_OK && level,
+        "CreatePixelShader of ps_3_0 shaders with vPos, vFace, rep / breakc and texldl");
+  check(IDirect3DDevice9_CreateTexture(g_device, 4, 4, 2, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &levels, NULL) == D3D_OK && levels, "a texture of two levels");
+  if (position && face && loop && level && levels) {
+    for (UINT n = 0; n < 2; ++n) {      /* level 0 red, level 1 green */
+      D3DLOCKED_RECT lock;
+      if (IDirect3DTexture9_LockRect(levels, n, &lock, NULL, 0) != D3D_OK) continue;
+      for (UINT y = 0; y < 4u >> n; ++y)
+        for (UINT x = 0; x < 4u >> n; ++x) ((DWORD *)((BYTE *)lock.pBits + y * (UINT)lock.Pitch))[x] = n ? 0xFF00FF00 : 0xFFFF0000;
+      IDirect3DTexture9_UnlockRect(levels, n);
+    }
+    const Flat front[4] = {{0, 0, 0.5f, 1, 0xFFFFFFFF}, {SIZE, 0, 0.5f, 1, 0xFFFFFFFF}, {0, SIZE, 0.5f, 1, 0xFFFFFFFF}, {SIZE, SIZE, 0.5f, 1, 0xFFFFFFFF}};
+    const Flat back[4] = {front[1], front[0], front[3], front[2]};
+    IDirect3DDevice9_SetVertexShader(g_device, NULL);
+    IDirect3DDevice9_SetTexture(g_device, 0, NULL);
+    IDirect3DDevice9_SetRenderState(g_device, D3DRS_LIGHTING, FALSE);
+    IDirect3DDevice9_SetRenderState(g_device, D3DRS_CULLMODE, D3DCULL_NONE);
+    IDirect3DDevice9_SetRenderState(g_device, D3DRS_ZENABLE, D3DZB_FALSE);
+    IDirect3DDevice9_SetFVF(g_device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    /* vPos: the pixel's place, here as a fraction of the target */
+    const float scale[4] = {1.0f / SIZE, 0, 0, 0};
+    IDirect3DDevice9_SetPixelShaderConstantF(g_device, 0, scale, 1);
+    IDirect3DDevice9_SetPixelShader(g_device, position);
+    clear(0xFF000080);
+    IDirect3DDevice9_DrawPrimitiveUP(g_device, D3DPT_TRIANGLESTRIP, 2, front, sizeof front[0]);
+    read_back();
+    check(near_colour(pixel(8, 8), 32, 32, 0) && near_colour(pixel(56, 24), 223, 96, 0) && near_colour(pixel(0, 63), 0, 251, 0), "vPos is the pixel's place in whole pixels");
+    /* vFace: above 0 for the clockwise face, below for the other */
+    IDirect3DDevice9_SetPixelShader(g_device, face);
+    clear(0xFF000080);
+    IDirect3DDevice9_DrawPrimitiveUP(g_device, D3DPT_TRIANGLESTRIP, 2, front, sizeof front[0]);
+    read_back();
+    const DWORD front_colour = pixel(32, 32);
+    clear(0xFF000080);
+    IDirect3DDevice9_DrawPrimitiveUP(g_device, D3DPT_TRIANGLESTRIP, 2, back, sizeof back[0]);
+    read_back();
+    check(front_colour == 0xFFFFFF && pixel(32, 32) == 0x000000, "vFace is positive for a front face and negative for a back face");
+    /* loops: 3 rounds of the device's i0, 2 of the shader's own i1, and one of 10 left when its sum reaches a half */
+    const float step[4] = {0.25f, 0.5f, 0, 0};
+    const int three[4] = {3, 0, 0, 0}, ten[4] = {10, 0, 0, 0}, wrong[4] = {7, 0, 0, 0};
+    int got[4] = {0, 0, 0, 0};
+    IDirect3DDevice9_SetPixelShaderConstantF(g_device, 0, step, 1);
+    check(IDirect3DDevice9_SetPixelShaderConstantI(g_device, 0, three, 1) == D3D_OK && IDirect3DDevice9_SetPixelShaderConstantI(g_device, 1, wrong, 1) == D3D_OK &&
+          IDirect3DDevice9_SetPixelShaderConstantI(g_device, 2, ten, 1) == D3D_OK && IDirect3DDevice9_GetPixelShaderConstantI(g_device, 2, got, 1) == D3D_OK && got[0] == 10,
+          "SetPixelShaderConstantI and GetPixelShaderConstantI");
+    IDirect3DDevice9_SetPixelShader(g_device, loop);
+    clear(0xFF000080);
+    IDirect3DDevice9_DrawPrimitiveUP(g_device, D3DPT_TRIANGLESTRIP, 2, front, sizeof front[0]);
+    read_back();
+    check(near_colour(pixel(32, 32), 191, 128, 128), "rep runs by the device's integer constant, by the shader's own over the device's, and until breakc");
+    /* texldl: the level the coordinate's fourth number says */
+    IDirect3DDevice9_SetTexture(g_device, 0, (IDirect3DBaseTexture9 *)levels);
+    IDirect3DDevice9_SetSamplerState(g_device, 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    IDirect3DDevice9_SetSamplerState(g_device, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    IDirect3DDevice9_SetSamplerState(g_device, 0, D3DSAMP_MIPFILTER, D3DTEXF_POINT);
+    IDirect3DDevice9_SetFVF(g_device, D3DFVF_XYZRHW | D3DFVF_TEX1 | D3DFVF_TEXCOORDSIZE4(0));
+    IDirect3DDevice9_SetPixelShader(g_device, level);
+    DWORD seen[2] = {0, 0};
+    for (int n = 0; n < 2; ++n) {
+      const Looked quad[4] = {{0, 0, 0, 1, 0, 0, 0, (float)n}, {SIZE, 0, 0, 1, 1, 0, 0, (float)n}, {0, SIZE, 0, 1, 0, 1, 0, (float)n}, {SIZE, SIZE, 0, 1, 1, 1, 0, (float)n}};
+      clear(0xFF000080);
+      IDirect3DDevice9_DrawPrimitiveUP(g_device, D3DPT_TRIANGLESTRIP, 2, quad, sizeof quad[0]);
+      read_back();
+      seen[n] = pixel(32, 32);
+    }
+    check(seen[0] == 0xFF0000 && seen[1] == 0x00FF00, "texldl reads the level its coordinate names");
+    IDirect3DDevice9_SetPixelShader(g_device, NULL);
+    IDirect3DDevice9_SetTexture(g_device, 0, NULL);
+    IDirect3DDevice9_SetSamplerState(g_device, 0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    IDirect3DDevice9_SetRenderState(g_device, D3DRS_ZENABLE, D3DZB_TRUE);
+  }
+  if (position) IDirect3DPixelShader9_Release(position);
+  if (face) IDirect3DPixelShader9_Release(face);
+  if (loop) IDirect3DPixelShader9_Release(loop);
+  if (level) IDirect3DPixelShader9_Release(level);
+  if (levels) IDirect3DTexture9_Release(levels);
+}
+
 /* Every D3DDECLTYPE through a vertex shader that shows its value v as v * 0.5 + 0.5; then instancing (SetStreamSourceFreq) with instance data of two step rates. */
 static void test_declaration_types_and_instancing(void) {
   static const DWORD show_vs[] = {
@@ -2029,6 +2155,7 @@ int main(void) {
     test_compressed();
     test_declaration_types_and_instancing();
     test_depth_texture_lookup();
+    test_pixel_shader_3_more();
     test_api();
     test_present_and_reset();
     check(IDirect3DDevice9_Release(g_device) == 0, "the device is gone with its last reference");

@@ -566,8 +566,9 @@ static const Shader *fixed_shader_get(Dev *d) {
 }
 /* The constants of a program's shader, as its translation reads them: the floats c0 .. and, if it reads bools, 16 registers whose first word is
  * all ones for a bool that is set. */
-static void shader_constants(float *out, const Shader *shader, const float (*floats)[4], UINT have, DWORD bools) {
+static void shader_constants(float *out, const Shader *shader, const float (*floats)[4], UINT have, DWORD bools, const int (*ints)[4]) {
   memcpy(out, floats, (SIZE_T)(shader->floats < have ? shader->floats : have) * 16);
+  if (shader->ints) memcpy(out + shader->int_register * 4, ints, SM_INT_REGISTERS * 16);
   for (UINT i = 0; shader->bools && i < SM_BOOL_REGISTERS; ++i) {
     const DWORD word = (bools >> i & 1) ? 0xFFFFFFFFu : 0u;
     memcpy(out + (shader->floats + i) * 4, &word, 4);
@@ -745,7 +746,7 @@ static UINT64 constants_of(Dev *d, const Layout *l, const Shader *vs, const Shad
   float *block = (float *)(d->constant_data + d->constant_used);      /* (written where it will stand, and left there unless it is the last one again) */
   memset(block, 0, bytes);
   if (vs) {
-    shader_constants(block, vs, s->vs_float, VS_FLOATS, s->vs_bool);
+    shader_constants(block, vs, s->vs_float, VS_FLOATS, s->vs_bool, s->vs_int);
     /* (its state register: half a pixel to the right and down, in clip space at w = 1 - Direct3D 9's pixel centres, sm_to_dxbc.h) */
     block[vs->state * 4 + 0] = 1.0f / (float)(s->viewport.Width ? s->viewport.Width : 1);
     block[vs->state * 4 + 1] = -1.0f / (float)(s->viewport.Height ? s->viewport.Height : 1);
@@ -789,9 +790,9 @@ static UINT64 constants_of(Dev *d, const Layout *l, const Shader *vs, const Shad
       memcpy(&stages[FFS_BUMP_LUMINANCE + stage][0], &s->stage[stage][D3DTSS_BUMPENVLSCALE], 4);
       memcpy(&stages[FFS_BUMP_LUMINANCE + stage][1], &s->stage[stage][D3DTSS_BUMPENVLOFFSET], 4);
     }
-    shader_constants(pixel, ps, stages, FFS_CONSTANTS, 0);
+    shader_constants(pixel, ps, stages, FFS_CONSTANTS, 0, s->ps_int);
   } else {
-    shader_constants(pixel, ps, s->ps_float, PS_FLOATS, s->ps_bool);
+    shader_constants(pixel, ps, s->ps_float, PS_FLOATS, s->ps_bool, s->ps_int);
     /* (a pixel shader 1.x's bump registers: each stage's bump environment matrix, then its luminance scale and offset) */
     for (UINT stage = 0; stage < ps->bump_stages && stage < STAGES; ++stage) {
       float *m = pixel + (ps->bump + 2 * stage) * 4;
