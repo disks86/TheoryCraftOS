@@ -960,13 +960,18 @@ void Desktop::set_appman_network(appman::INetwork* network) {
 void Desktop::on_calendar(void* self, Control&) { static_cast<Desktop*>(self)->open_calendar(); }
 void Desktop::on_calendar_toast(void* self, Control&) { static_cast<Desktop*>(self)->open_calendar(); }
 
-// The taskbar clock as local minutes (see local_minutes()); -1 without a clock.
+// A time of the clock as local minutes (see local_minutes()); -1 for a date that does not exist.
+static int64_t calendar_minutes(const DateTime& t) {
+  const gui::Date date{t.year, t.month, t.day};
+  return gui::is_valid(date) ? local_minutes(date, t.hour, t.minute) : -1;
+}
+
+// The taskbar clock as local minutes; -1 without a clock.
 int64_t Desktop::calendar_time(void* self) {
   auto* d = static_cast<Desktop*>(self);
   DateTime t;
   if (!d->clock_source_ || !d->clock_source_(d->clock_context_, &t)) return -1;
-  const gui::Date date{t.year, t.month, t.day};
-  return gui::is_valid(date) ? local_minutes(date, t.hour, t.minute) : -1;
+  return calendar_minutes(t);
 }
 
 uint32_t Desktop::announce_calendar(int64_t now_minutes) {
@@ -1663,7 +1668,7 @@ void Desktop::pump(uint64_t uptime_us) {
     DateTime now;
     const bool ok = clock_source_ && clock_source_(clock_context_, &now);
     if (ok) {   // the appointments whose reminder time has come (looked at when the minute changes)
-      const int64_t minutes = calendar_time(this);
+      const int64_t minutes = calendar_minutes(now);
       if (minutes >= 0 && minutes != calendar_checked_) {
         calendar_checked_ = minutes;
         announce_calendar(minutes);
