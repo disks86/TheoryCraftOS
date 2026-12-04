@@ -78,24 +78,18 @@ struct BoolDecoder {
   int get(int prob) {
     const uint32_t split = 1 + (((range - 1) * static_cast<uint32_t>(prob)) >> 8);
     const uint32_t big = split << 8;
-    int bit;
-    if (value >= big) {
-      bit = 1;
-      range -= split;
-      value -= big;
-    } else {
-      bit = 0;
-      range = split;
+    const uint32_t bit = value >= big;
+    value -= big & (0u - bit);
+    range = split + ((range - 2 * split) & (0u - bit));   // range - split for a 1
+    const int shift = __builtin_clz(range) - 24;   // (0 .. 7: the range is 1 .. 255)
+    range <<= shift;
+    value <<= shift;
+    bit_count += shift;
+    if (bit_count >= 8) {
+      bit_count -= 8;
+      value |= next() << bit_count;
     }
-    while (range < 128) {
-      value <<= 1;
-      range <<= 1;
-      if (++bit_count == 8) {
-        bit_count = 0;
-        value |= next();
-      }
-    }
-    return bit;
+    return static_cast<int>(bit);
   }
   int bit() { return get(0x80); }
   uint32_t literal(int n) {
@@ -387,7 +381,7 @@ void do_filter6(uint8_t* p, int step) {
 
 inline bool hev(const uint8_t* p, int step, int thresh) {
   const int p1 = p[-2 * step], p0 = p[-step], q0 = p[0], q1 = p[step];
-  return iabs(p1 - p0) > thresh || iabs(q1 - q0) > thresh;
+  return (iabs(p1 - p0) > thresh) | (iabs(q1 - q0) > thresh);
 }
 
 inline bool needs_filter(const uint8_t* p, int step, int t) {
@@ -398,8 +392,8 @@ inline bool needs_filter(const uint8_t* p, int step, int t) {
 inline bool needs_filter2(const uint8_t* p, int step, int t, int it) {
   const int p3 = p[-4 * step], p2 = p[-3 * step], p1 = p[-2 * step], p0 = p[-step];
   const int q0 = p[0], q1 = p[step], q2 = p[2 * step], q3 = p[3 * step];
-  if (4 * iabs(p0 - q0) + iabs(p1 - q1) > t) return false;
-  return iabs(p3 - p2) <= it && iabs(p2 - p1) <= it && iabs(p1 - p0) <= it && iabs(q3 - q2) <= it && iabs(q2 - q1) <= it && iabs(q1 - q0) <= it;
+  return (4 * iabs(p0 - q0) + iabs(p1 - q1) <= t) & (iabs(p3 - p2) <= it) & (iabs(p2 - p1) <= it) & (iabs(p1 - p0) <= it) & (iabs(q3 - q2) <= it) &
+         (iabs(q2 - q1) <= it) & (iabs(q1 - q0) <= it);
 }
 
 // `hstride` steps across the edge, `vstride` along it.

@@ -50,9 +50,21 @@ struct Token {
   bool legacy_octal = false;   // a number written 017 or 08, a string with \07 or \8 in it
 };
 
-bool is_ident_start(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || static_cast<uint8_t>(c) >= 0x80; }
-bool is_ident_part(char c) { return is_ident_start(c) || (c >= '0' && c <= '9'); }
-bool is_digit(char c) { return c >= '0' && c <= '9'; }
+// What each byte can be in a name: 1 for a start, 2 for a later character.
+struct IdentTable {
+  uint8_t kind[256] = {};
+  constexpr IdentTable() {
+    for (int c = 0; c < 256; ++c) {
+      const bool start = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 0x80;
+      const bool digit = c >= '0' && c <= '9';
+      kind[c] = static_cast<uint8_t>((start ? 1 : 0) | (start || digit ? 2 : 0));
+    }
+  }
+};
+constexpr IdentTable kIdent;
+bool is_ident_start(char c) { return (kIdent.kind[static_cast<uint8_t>(c)] & 1) != 0; }
+bool is_ident_part(char c) { return (kIdent.kind[static_cast<uint8_t>(c)] & 2) != 0; }
+bool is_digit(char c) { return static_cast<uint8_t>(c - '0') < 10; }
 int hex_value(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
 
 void append_utf8(uint32_t cp, String* out) {
@@ -462,10 +474,23 @@ class Parser {
         {"+", T::Plus},          {"-", T::Minus},      {"*", T::Star},        {"/", T::Slash},      {"%", T::Percent},    {"&", T::Amp},
         {"|", T::Pipe},          {"^", T::Caret},      {"~", T::Tilde},       {"!", T::Bang},       {"<", T::Lt},         {">", T::Gt},
     };
+    // The punctuators that start with a character, as a chain through the table: the index plus one of the first, and of the one after each (0: none).
+    constexpr uint32_t kCount = sizeof kPuncts / sizeof kPuncts[0];
+    struct Chains {
+      uint8_t first[128] = {}, next[kCount] = {};
+      constexpr explicit Chains(const P (&puncts)[kCount]) {
+        for (uint32_t i = kCount; i-- > 0;) {
+          uint8_t& head = first[static_cast<uint8_t>(puncts[i].text[0])];
+          next[i] = head;
+          head = static_cast<uint8_t>(i + 1);
+        }
+      }
+    };
+    static constexpr Chains kChains(kPuncts);
     const StringView rest = src_.substr(pos_);
-    const char first = rest.empty() ? 0 : rest[0];
-    for (const P& p : kPuncts) {
-      if (p.text[0] != first) continue;
+    const uint8_t first = rest.empty() ? 0 : static_cast<uint8_t>(rest[0]);
+    for (uint32_t i = first < 128 ? kChains.first[first] : 0; i != 0; i = kChains.next[i - 1]) {
+      const P& p = kPuncts[i - 1];
       const StringView text(p.text, p.length);
       if (rest.starts_with(text)) {
         if (p.kind == T::QuestionDot && is_digit(peek(2))) continue;   // (a ? .5 : x)
@@ -505,8 +530,9 @@ class Parser {
     static const char* const kWords[] = {"break", "case", "catch", "continue", "default", "delete", "do", "else", "finally", "for", "function", "if", "in", "instanceof",
                                          "new", "return", "switch", "this", "throw", "try", "typeof", "var", "void", "while", "const", "let", "null", "true", "false", "class",
                                          "with", "yield", "enum", "export", "import", "super", "debugger"};
+    if (w.size() < 2 || w.size() > 10 || w[0] < 'b' || w[0] > 'y') return false;   // (most names: no reserved word is that short or long, or starts like that)
     for (const char* k : kWords)
-      if (w.equals(k)) return true;
+      if (w[0] == k[0] && w.equals(k)) return true;
     return false;
   }
   void consume_semicolon() {

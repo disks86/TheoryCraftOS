@@ -18,6 +18,7 @@
 
 #include "Media/Zlib.hpp"
 #include "Utility/AllocatedView.hpp"
+#include "Utility/ByteStream.hpp"
 
 namespace media {
 
@@ -45,15 +46,18 @@ constexpr uint8_t kDistanceExtra[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5
 constexpr uint8_t kCodeLengthOrder[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
 
 // A canonical Huffman code for decoding, in the compact form of zlib's "puff": how many codes there are of each length and
-// the symbols in code order.
+// the symbols in code order. Codes of up to kFastBits bits are looked up whole instead.
+constexpr int kFastBits = 9;
 struct HuffmanCode {
   uint16_t count[16];
   uint16_t symbol[288];
+  uint16_t fast[1u << kFastBits];   // by the next bits of the stream: (symbol << 4) | length, or 0 for a longer code
 };
 
 // Builds the code from the length of each symbol's code. Returns <0 if over-subscribed, 0 if complete, >0 if incomplete.
 int build(HuffmanCode* h, const uint8_t* lengths, uint32_t n) {
   for (int len = 0; len < 16; ++len) h->count[len] = 0;
+  ArrayView<uint16_t>(h->fast).fill(0);
   for (uint32_t i = 0; i < n; ++i) ++h->count[lengths[i]];
   if (h->count[0] == n) return 0;  // no codes: complete (an empty distance code is allowed)
   int left = 1;
@@ -67,13 +71,22 @@ int build(HuffmanCode* h, const uint8_t* lengths, uint32_t n) {
   for (int len = 1; len < 15; ++len) offsets[len + 1] = static_cast<uint16_t>(offsets[len] + h->count[len]);
   for (uint32_t i = 0; i < n; ++i)
     if (lengths[i]) h->symbol[offsets[lengths[i]]++] = static_cast<uint16_t>(i);
+  uint32_t code = 0, index = 0;
+  for (int len = 1; len <= kFastBits; ++len) {
+    for (uint32_t k = 0; k < h->count[len]; ++k, ++code, ++index) {
+      uint32_t reversed = 0;   // (a code's first bit is its most significant one, and the first bit of the stream the least significant one)
+      for (int b = 0; b < len; ++b) reversed |= ((code >> b) & 1) << (len - 1 - b);
+      for (uint32_t at = reversed; at < (1u << kFastBits); at += 1u << len) h->fast[at] = static_cast<uint16_t>((h->symbol[index] << 4) | len);
+    }
+    code <<= 1;
+  }
   return left;
 }
 
 struct Inflater {
   ConstByteView in;
   uint64_t position = 0;
-  uint32_t bit_buffer = 0;
+  uint64_t bit_buffer = 0;   // (zero past its bit_count bits)
   int bit_count = 0;
   ByteBuffer* out;
   uint64_t out_start;
@@ -82,21 +95,47 @@ struct Inflater {
   uint64_t history = 0;      // bytes of `out` before out_start that matches may reach back into (MSZIP: the blocks before this one)
 
   uint32_t bits(int need) {
-    uint32_t value = bit_buffer;
+    uint64_t value = bit_buffer;
     while (bit_count < need) {
       if (position >= in.size()) {
         failed = true;
         return 0;
       }
-      value |= static_cast<uint32_t>(in[position++]) << bit_count;
+      value |= uint64_t{in[position++]} << bit_count;
       bit_count += 8;
     }
     bit_buffer = value >> need;
     bit_count -= need;
-    return value & ((1u << need) - 1);
+    return static_cast<uint32_t>(value) & ((1u << need) - 1);
+  }
+  // Reads ahead: enough bits for a code and its extra bits, where the input has them.
+  void fill() {
+    if (bit_count >= 32) return;
+    ConstByteView ahead;
+    if (in.try_subview(position, 4, &ahead)) {
+      bit_buffer |= uint64_t{ByteReader(ahead).le32()} << bit_count;
+      position += 4;
+      bit_count += 32;
+      return;
+    }
+    for (; position < in.size() && bit_count <= 56; bit_count += 8) bit_buffer |= uint64_t{in[position++]} << bit_count;
+  }
+  // Gives back the whole bytes fill() read ahead, so that `position` is where the data read so far ends.
+  void give_back() {
+    position -= static_cast<uint64_t>(bit_count >> 3);
+    bit_count &= 7;
+    bit_buffer &= (uint64_t{1} << bit_count) - 1;
   }
 
   int decode(const HuffmanCode& h) {
+    fill();
+    const uint32_t entry = h.fast[bit_buffer & ((1u << kFastBits) - 1)];
+    const int length = static_cast<int>(entry & 15);
+    if (length != 0 && length <= bit_count) {
+      bit_buffer >>= length;
+      bit_count -= length;
+      return static_cast<int>(entry >> 4);
+    }
     int code = 0, first = 0, index = 0;
     for (int len = 1; len < 16; ++len) {
       code |= static_cast<int>(bits(1));
@@ -120,6 +159,13 @@ struct Inflater {
   // Copies `length` bytes from `distance` back in what this stream has written.
   bool copy(uint32_t length, uint32_t distance) {
     if (distance > out->size() - out_start + history) [[unlikely]] return false;
+    if (length <= max_output - (out->size() - out_start)) {
+      const uint64_t at = out->size();
+      if (!out->put_zeros(length)) [[unlikely]] return false;
+      const ByteView data = out->writable_view().subview(at - distance);
+      for (uint64_t i = 0; i < length; ++i) data[distance + i] = data[i];
+      return true;
+    }
     for (uint32_t i = 0; i < length; ++i) {
       const uint8_t byte = out->view()[out->size() - distance];
       if (!put(byte)) [[unlikely]] return false;
@@ -134,6 +180,7 @@ struct Inflater {
       if (symbol < 256) {
         if (!put(static_cast<uint8_t>(symbol))) [[unlikely]] return false;
       } else if (symbol == 256) {
+        give_back();
         return true;
       } else {
         symbol -= 257;

@@ -27,6 +27,7 @@
 #include "Hardware/VideoCodec/VideoTypes.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/ArrayView.hpp"
+#include "Utility/ByteStream.hpp"
 
 namespace hardware {
 namespace mpeg2 {
@@ -133,6 +134,8 @@ class BitReader {
   uint32_t peek(int n) const {   // n <= 24
     uint32_t v = 0;
     const uint64_t byte = pos_ >> 3;
+    ConstByteView window;
+    if (data_.try_subview(byte, 4, &window)) return (__builtin_bswap32(ByteReader(window).le32()) << (pos_ & 7)) >> (32 - n);
     for (uint64_t i = 0; i < 4; ++i) v = (v << 8) | (byte + i < data_.size() ? data_[byte + i] : 0);
     return (v << (pos_ & 7)) >> (32 - n);
   }

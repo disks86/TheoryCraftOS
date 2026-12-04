@@ -54,6 +54,21 @@ static constexpr uint8_t kCabacStateNext[128] = {
 33,49,33,50,34,51,34,52,35,53,35,54,35,55,36,56,
 36,57,36,58,37,59,37,60,37,61,38,62,38,62,63,63};
 
+// What a context variable ((probability state << 1) | most probable symbol) becomes, for the most probable symbol (0) and the other one (1).
+struct CabacNext {
+  uint8_t next[256];
+};
+constexpr CabacNext make_cabac_next() {
+  CabacNext t{};
+  for (int st = 0; st < 128; ++st) {
+    const int state = st >> 1, mps = st & 1;
+    t.next[st * 2] = static_cast<uint8_t>((kCabacStateNext[state * 2 + 1] << 1) | mps);
+    t.next[st * 2 + 1] = static_cast<uint8_t>((kCabacStateNext[state * 2] << 1) | (state == 0 ? 1 - mps : mps));
+  }
+  return t;
+}
+static constexpr CabacNext kCabacNext = make_cabac_next();
+
 // Context variables, in the order of H265CabacInit.inc. The contexts of an element are consecutive from its first.
 enum Ctx : int {
   kCtxSaoMerge = 0, kCtxSaoType = 1, kCtxSplitCu = 2, kCtxTransquantBypass = 5, kCtxSkip = 6, kCtxCuQpDelta = 9, kCtxPredMode = 11, kCtxPartMode = 12,
@@ -77,31 +92,24 @@ class Cabac {
   void init_contexts(int init_type, int slice_qp);
   int decision(int ctx) {
     uint8_t& st = state_[ctx];
-    int state = st >> 1, mps = st & 1;
-    const uint32_t lps = kCabacRangeLps[state * 4 + ((range_ >> 6) & 3)];
-    range_ -= lps;
-    int bin;
-    if (offset_ >= range_) {
-      bin = !mps;
-      offset_ -= range_;
-      range_ = lps;
-      if (state == 0) mps = 1 - mps;
-      state = kCabacStateNext[state * 2];
-    } else {
-      bin = mps;
-      state = kCabacStateNext[state * 2 + 1];
-    }
-    st = static_cast<uint8_t>((state << 1) | mps);
-    renorm();
+    const uint32_t lps = kCabacRangeLps[(st >> 1) * 4 + ((range_ >> 6) & 3)];
+    const uint32_t mps_range = range_ - lps;
+    const uint32_t other = offset_ >= mps_range;   // 1: the less probable symbol
+    const uint32_t mask = 0u - other;
+    const int bin = static_cast<int>((st & 1) ^ other);
+    const uint32_t range = mps_range + (mask & (lps - mps_range));
+    st = kCabacNext.next[st * 2 + other];
+    // renormalisation: the range goes back to 256 .. 510
+    const int shift = __builtin_clz(range) - 23;
+    offset_ = ((offset_ - (mask & mps_range)) << shift) | reader_->few(shift);
+    range_ = range << shift;
     return bin;
   }
   int bypass() {
     offset_ = (offset_ << 1) | reader_->bit();
-    if (offset_ >= range_) {
-      offset_ -= range_;
-      return 1;
-    }
-    return 0;
+    const uint32_t bin = offset_ >= range_;
+    offset_ -= range_ & (0u - bin);
+    return static_cast<int>(bin);
   }
   // 9.3.4.3.6: with cabac_bypass_alignment_enabled_flag the bypass bins of a sub-block's signs and remaining levels are read with ivlCurrRange 256, which makes each
   // bin the next bit of the stream.

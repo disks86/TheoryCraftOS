@@ -127,21 +127,33 @@ struct RefPlane {
 // apart, starting at `dst_offset`). The sample positions outside the plane are the ones at its edge. With `average` the prediction is averaged with what is there
 // (the second direction of a bidirectional prediction, the second half of a dual prime one).
 void predict_block(const RefPlane& ref, int x, int y, int hx, int hy, int w, int h, ByteView dst, uint64_t dst_offset, int dst_stride, bool average) {
-  auto at = [&](int xx, int yy) {
-    xx = xx < 0 ? 0 : xx >= ref.width ? ref.width - 1 : xx;
-    yy = yy < 0 ? 0 : yy >= ref.height ? ref.height - 1 : yy;
-    return static_cast<int>(ref.data[static_cast<uint64_t>(yy) * static_cast<uint64_t>(ref.stride) + static_cast<uint64_t>(xx)]);
-  };
+  const int right = hx ? 1 : 0, below = hy ? 1 : 0;
+  const int columns = w + right, rows = h + below;   // (at most 17 x 17)
+  ConstByteView from;
+  int stride = ref.stride;
+  uint8_t patch[17 * 17];
+  if (x >= 0 && y >= 0 && columns <= ref.width - x && rows <= ref.height - y) {
+    from = ref.data.subview(static_cast<uint64_t>(y) * static_cast<uint64_t>(stride) + static_cast<uint64_t>(x));
+  } else {
+    auto clamp = [](int v, int size) { return v < 0 ? 0 : v >= size ? size - 1 : v; };
+    const ArrayView<uint8_t> out(patch);
+    for (int r = 0; r < rows; ++r) {
+      const ConstByteView line = ref.data.subview(static_cast<uint64_t>(clamp(y + r, ref.height)) * static_cast<uint64_t>(stride), static_cast<uint64_t>(ref.width));
+      for (int c = 0; c < columns; ++c) out[static_cast<uint64_t>(r * 17 + c)] = line[static_cast<uint64_t>(clamp(x + c, ref.width))];
+    }
+    from = out;
+    stride = 17;
+  }
+  // One formula for all four positions: without a half-sample step the samples are the same ones again, which gives (a + b + 1) >> 1 and a exactly.
   for (int r = 0; r < h; ++r) {
-    for (int c = 0; c < w; ++c) {
-      int v;
-      const int p00 = at(x + c, y + r);
-      if (!hx && !hy) v = p00;
-      else if (hx && !hy) v = (p00 + at(x + c + 1, y + r) + 1) >> 1;
-      else if (!hx && hy) v = (p00 + at(x + c, y + r + 1) + 1) >> 1;
-      else v = (p00 + at(x + c + 1, y + r) + at(x + c, y + r + 1) + at(x + c + 1, y + r + 1) + 2) >> 2;
-      const uint64_t index = dst_offset + static_cast<uint64_t>(r) * static_cast<uint64_t>(dst_stride) + static_cast<uint64_t>(c);
-      dst[index] = static_cast<uint8_t>(average ? (dst[index] + v + 1) >> 1 : v);
+    const ConstByteView p = from.subview(static_cast<uint64_t>(r) * static_cast<uint64_t>(stride), static_cast<uint64_t>(columns));
+    const ConstByteView q = from.subview(static_cast<uint64_t>(r + below) * static_cast<uint64_t>(stride), static_cast<uint64_t>(columns));
+    const ByteView out = dst.subview(dst_offset + static_cast<uint64_t>(r) * static_cast<uint64_t>(dst_stride), static_cast<uint64_t>(w));
+    const uint64_t step = static_cast<uint64_t>(right);
+    if (average) {
+      for (uint64_t c = 0; c < out.size(); ++c) out[c] = static_cast<uint8_t>((out[c] + ((p[c] + p[c + step] + q[c] + q[c + step] + 2) >> 2) + 1) >> 1);
+    } else {
+      for (uint64_t c = 0; c < out.size(); ++c) out[c] = static_cast<uint8_t>((p[c] + p[c + step] + q[c] + q[c + step] + 2) >> 2);
     }
   }
 }

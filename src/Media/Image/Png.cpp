@@ -52,10 +52,13 @@ struct Transparency {
   uint16_t key[3] = {0, 0, 0};
 };
 
-uint8_t paeth(int a, int b, int c) {
-  const int p = a + b - c;
-  const int pa = p > a ? p - a : a - p, pb = p > b ? p - b : b - p, pc = p > c ? p - c : c - p;
-  return static_cast<uint8_t>(pa <= pb && pa <= pc ? a : pb <= pc ? b : c);
+inline uint8_t paeth(int a, int b, int c) {
+  const int da = b - c, db = a - c, dc = da + db;
+  const int pa = da < 0 ? -da : da, pb = db < 0 ? -db : db, pc = dc < 0 ? -dc : dc;
+  // a unless b or c is closer, then b unless c is: picked with masks (real pictures make these comparisons unpredictable)
+  const int take_c = -static_cast<int>(pc < pb), take_a = -static_cast<int>((pa <= pb) & (pa <= pc));
+  const int bc = b ^ ((b ^ c) & take_c);
+  return static_cast<uint8_t>(bc ^ ((bc ^ a) & take_a));
 }
 
 // Undoes the row filters in place: `data` holds `rows` rows each of a filter byte and `row_bytes` bytes.
@@ -74,18 +77,27 @@ bool unfilter(uint8_t* data, uint32_t rows, uint64_t row_bytes, uint32_t bpp) {
         if (up)
           for (uint64_t i = 0; i < row_bytes; ++i) row[i] = static_cast<uint8_t>(row[i] + up[i]);
         break;
-      case 3:
-        for (uint64_t i = 0; i < row_bytes; ++i) {
-          const int left = i >= bpp ? row[i - bpp] : 0, above = up ? up[i] : 0;
-          row[i] = static_cast<uint8_t>(row[i] + ((left + above) >> 1));
+      // (the first pixel has nothing to its left, the first row nothing above it: those are done apart)
+      case 3: {
+        const uint64_t edge = bpp < row_bytes ? bpp : row_bytes;
+        if (up) {
+          for (uint64_t i = 0; i < edge; ++i) row[i] = static_cast<uint8_t>(row[i] + (up[i] >> 1));
+          for (uint64_t i = edge; i < row_bytes; ++i) row[i] = static_cast<uint8_t>(row[i] + ((row[i - bpp] + up[i]) >> 1));
+        } else {
+          for (uint64_t i = edge; i < row_bytes; ++i) row[i] = static_cast<uint8_t>(row[i] + (row[i - bpp] >> 1));
         }
         break;
-      case 4:
-        for (uint64_t i = 0; i < row_bytes; ++i) {
-          const int left = i >= bpp ? row[i - bpp] : 0, above = up ? up[i] : 0, upper_left = (up && i >= bpp) ? up[i - bpp] : 0;
-          row[i] = static_cast<uint8_t>(row[i] + paeth(left, above, upper_left));
+      }
+      case 4: {
+        const uint64_t edge = bpp < row_bytes ? bpp : row_bytes;
+        if (up) {
+          for (uint64_t i = 0; i < edge; ++i) row[i] = static_cast<uint8_t>(row[i] + up[i]);
+          for (uint64_t i = edge; i < row_bytes; ++i) row[i] = static_cast<uint8_t>(row[i] + paeth(row[i - bpp], up[i], up[i - bpp]));
+        } else {
+          for (uint64_t i = edge; i < row_bytes; ++i) row[i] = static_cast<uint8_t>(row[i] + row[i - bpp]);
         }
         break;
+      }
       default: return false;
     }
   }

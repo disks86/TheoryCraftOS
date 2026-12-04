@@ -19,6 +19,7 @@
 #include "Media/Audio/Pcm.hpp"
 #include "Media/AudioStreaming.hpp"
 #include "Utility/Move.hpp"
+#include "Utility/ByteStream.hpp"
 
 namespace media {
 
@@ -55,6 +56,12 @@ struct BitReader {
       bit_position = data.size() * 8;
       return 0;
     }
+    ConstByteView window;
+    if (data.try_subview(bit_position / 8, 8, &window)) {
+      const uint64_t word = __builtin_bswap64(ByteReader(window).le64()) << (bit_position % 8);
+      bit_position += n;
+      return static_cast<uint32_t>(word >> (64 - n));
+    }
     uint64_t v = 0;
     uint32_t got = 0;
     while (got < n) {
@@ -72,7 +79,16 @@ struct BitReader {
     return v >= (int64_t{1} << (n - 1)) ? v - (int64_t{1} << n) : v;
   }
   uint32_t unary() {  // zeros before the first one
-    uint32_t n = 0;
+    ConstByteView window;
+    if (data.try_subview(bit_position / 8, 8, &window)) {
+      const uint64_t word = __builtin_bswap64(ByteReader(window).le64()) << (bit_position % 8);
+      if (word != 0) {
+        const uint32_t zeros = static_cast<uint32_t>(__builtin_clzll(word));
+        bit_position += zeros + 1;
+        return zeros;
+      }
+    }
+    uint32_t n = 0;   // (near the end of the data, or a very long run)
     while (!failed && read(1) == 0) {
       if (++n > (1u << 24)) {
         failed = true;

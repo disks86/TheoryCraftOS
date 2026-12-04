@@ -39,18 +39,18 @@ void filter_edge(uint16_t* s, int across, int along, int count, int taps, int li
   for (int i = 0; i < count; ++i, s += along) {
     const int p3 = s[-4 * across], p2 = s[-3 * across], p1 = s[-2 * across], p0 = s[-across];
     const int q0 = s[0], q1 = s[across], q2 = s[2 * across], q3 = s[3 * across];
-    const bool mask = !(iabs(p3 - p2) > limit || iabs(p2 - p1) > limit || iabs(p1 - p0) > limit || iabs(q1 - q0) > limit ||
-                        iabs(q2 - q1) > limit || iabs(q3 - q2) > limit || iabs(p0 - q0) * 2 + iabs(p1 - q1) / 2 > blimit);
+    const bool mask = !((iabs(p3 - p2) > limit) | (iabs(p2 - p1) > limit) | (iabs(p1 - p0) > limit) | (iabs(q1 - q0) > limit) |
+                        (iabs(q2 - q1) > limit) | (iabs(q3 - q2) > limit) | (iabs(p0 - q0) * 2 + iabs(p1 - q1) / 2 > blimit));
     if (!mask) continue;
     bool flat = false, flat2 = false;
     if (taps >= 8) {
-      flat = !(iabs(p1 - p0) > one || iabs(q1 - q0) > one || iabs(p2 - p0) > one || iabs(q2 - q0) > one || iabs(p3 - p0) > one ||
-               iabs(q3 - q0) > one);
+      flat = !((iabs(p1 - p0) > one) | (iabs(q1 - q0) > one) | (iabs(p2 - p0) > one) | (iabs(q2 - q0) > one) | (iabs(p3 - p0) > one) |
+               (iabs(q3 - q0) > one));
       if (taps == 16 && flat) {
         const int p4 = s[-5 * across], p5 = s[-6 * across], p6 = s[-7 * across], p7 = s[-8 * across];
         const int q4 = s[4 * across], q5 = s[5 * across], q6 = s[6 * across], q7 = s[7 * across];
-        flat2 = !(iabs(p4 - p0) > one || iabs(q4 - q0) > one || iabs(p5 - p0) > one || iabs(q5 - q0) > one || iabs(p6 - p0) > one ||
-                  iabs(q6 - q0) > one || iabs(p7 - p0) > one || iabs(q7 - q0) > one);
+        flat2 = !((iabs(p4 - p0) > one) | (iabs(q4 - q0) > one) | (iabs(p5 - p0) > one) | (iabs(q5 - q0) > one) | (iabs(p6 - p0) > one) |
+                  (iabs(q6 - q0) > one) | (iabs(p7 - p0) > one) | (iabs(q7 - q0) > one));
       }
     }
     if (flat2) {
@@ -76,7 +76,7 @@ void filter_edge(uint16_t* s, int across, int along, int count, int taps, int li
       s[2 * across] = static_cast<uint16_t>((p0 + q0 + q1 + 2 * q2 + q3 + q3 + q3 + 4) >> 3);
     } else {
       const int ps1 = p1 - offset, ps0 = p0 - offset, qs0 = q0 - offset, qs1 = q1 - offset;
-      const bool hev = iabs(p1 - p0) > thresh || iabs(q1 - q0) > thresh;
+      const bool hev = (iabs(p1 - p0) > thresh) | (iabs(q1 - q0) > thresh);
       int filter = hev ? clampS(ps1 - qs1) : 0;
       filter = clampS(filter + 3 * (qs0 - ps0));
       const int filter1 = clampS(filter + 4) >> 3, filter2 = clampS(filter + 3) >> 3;

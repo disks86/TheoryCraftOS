@@ -415,10 +415,13 @@ void Core::residual_px(int log2_size, int c_idx, int intra_mode, int32_t* r) {
     matrix_id = (cur_intra_ ? 0 : 3) + c_idx;
   }
   int32_t* d = resid_;
+  int rows = 0, columns = 0;   // the coefficients past these are zero
   for (int y = 0; y < n; ++y)
     for (int x = 0; x < n; ++x) {
       const int c = coeff_[y * n + x];
       if (c == 0) { d[y * n + x] = 0; continue; }
+      rows = y + 1;
+      columns = x + 1 > columns ? x + 1 : columns;
       int mfac = 16;
       if (use_list) {
         if (size_id == 0) mfac = sl->list[0][matrix_id][y * 4 + x];
@@ -445,16 +448,12 @@ void Core::residual_px(int log2_size, int c_idx, int intra_mode, int32_t* r) {
   }
   const bool dst_matrix = cur_intra_ && c_idx == 0 && n == 4;
   const int step = 32 / n;
-  int32_t g[32 * 32];
+  int32_t g[32 * 32];   // (its columns past `columns` are zero and neither written nor read)
   // first stage: columns (vertical), then clipped to CoeffMin .. CoeffMax; second stage: rows (horizontal)
-  for (int x = 0; x < n; ++x) {
+  for (int x = 0; x < columns; ++x) {
     for (int y = 0; y < n; ++y) {
       int64_t e = 0;
-      for (int j = 0; j < n; ++j) {
-        const int cj = d[j * n + x];
-        if (cj == 0) continue;
-        e += static_cast<int64_t>(dst_matrix ? kDst4[j][y] : kTransform[j * step][y]) * cj;
-      }
+      for (int j = 0; j < rows; ++j) e += static_cast<int64_t>(dst_matrix ? kDst4[j][y] : kTransform[j * step][y]) * d[j * n + x];
       const int64_t t = (e + 64) >> 7;
       g[y * n + x] = static_cast<int32_t>(t < coeff_min ? coeff_min : t > coeff_max ? coeff_max : t);
     }
@@ -462,7 +461,7 @@ void Core::residual_px(int log2_size, int c_idx, int intra_mode, int32_t* r) {
   for (int y = 0; y < n; ++y)
     for (int x = 0; x < n; ++x) {
       int64_t e = 0;
-      for (int j = 0; j < n; ++j) e += static_cast<int64_t>(dst_matrix ? kDst4[j][x] : kTransform[j * step][x]) * g[y * n + j];
+      for (int j = 0; j < columns; ++j) e += static_cast<int64_t>(dst_matrix ? kDst4[j][x] : kTransform[j * step][x]) * g[y * n + j];
       r[y * n + x] = static_cast<int32_t>((e + final_round) >> final_shift);
     }
 }

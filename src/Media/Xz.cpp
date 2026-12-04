@@ -135,13 +135,26 @@ struct RangeDecoder {
     probability = static_cast<uint16_t>(probability - (probability >> 5));
     return 1;
   }
+  // The same without a branch on the bit: for the bits of literals, lengths and distances, which are close to random.
+  uint32_t data_bit(uint16_t& probability) {
+    normalize();
+    const uint32_t bound = (range >> 11) * probability;
+    const uint32_t bit = code >= bound;
+    const uint32_t one = 0u - bit;   // all ones for a 1
+    range = bound + (one & (range - 2 * bound));
+    code -= one & bound;
+    // probability += (2048 - probability) >> 5 for a 0, -= probability >> 5 for a 1
+    const int32_t p = probability;
+    probability = static_cast<uint16_t>(p - ((p + (static_cast<int32_t>(~one) & -2017)) >> 5));
+    return bit;
+  }
   uint32_t direct(uint32_t count) {
     uint32_t result = 0;
     while (count--) {
       normalize();
       range >>= 1;
-      const uint32_t bit = code >= range ? 1 : 0;
-      if (bit) code -= range;
+      const uint32_t bit = code >= range;
+      code -= range & (0u - bit);
       result = (result << 1) | bit;
     }
     return result;
@@ -149,14 +162,14 @@ struct RangeDecoder {
   // A `bits` wide symbol coded most significant bit first with the tree at probs[offset + 1 ...].
   uint32_t tree(ArrayView<uint16_t> probs, uint64_t offset, uint32_t bits) {
     uint32_t symbol = 1;
-    for (uint32_t i = 0; i < bits; ++i) symbol = (symbol << 1) | bit(probs[offset + symbol]);
+    for (uint32_t i = 0; i < bits; ++i) symbol = (symbol << 1) | data_bit(probs[offset + symbol]);
     return symbol - (1u << bits);
   }
   // The same, least significant bit first.
   uint32_t reverse_tree(ArrayView<uint16_t> probs, uint64_t offset, uint32_t bits) {
     uint32_t m = 1, symbol = 0;
     for (uint32_t i = 0; i < bits; ++i) {
-      const uint32_t b = bit(probs[offset + m]);
+      const uint32_t b = data_bit(probs[offset + m]);
       m = (m << 1) | b;
       symbol |= b << i;
     }
@@ -272,7 +285,7 @@ class LzmaDecoder {
     const uint64_t coder = kLiteral + 0x300ull * (((position & ((1u << lp_) - 1)) << lc_) + (previous >> (8 - lc_)));
     uint32_t symbol = 1;
     if (state_ < 7) {
-      while (symbol < 0x100) symbol = (symbol << 1) | rc.bit(probs_[coder + symbol]);
+      while (symbol < 0x100) symbol = (symbol << 1) | rc.data_bit(probs_[coder + symbol]);
     } else {  // after a match: the byte at rep0 steers the coder until the first differing bit
       uint32_t match_byte;
       if (!w.back(uint64_t{rep_[0]} + 1, &match_byte)) return false;
@@ -280,9 +293,9 @@ class LzmaDecoder {
       while (symbol < 0x100) {
         match_byte <<= 1;
         const uint32_t match_bit = match_byte & offset;
-        const uint32_t b = rc.bit(probs_[coder + offset + match_bit + symbol]);
+        const uint32_t b = rc.data_bit(probs_[coder + offset + match_bit + symbol]);
         symbol = (symbol << 1) | b;
-        offset &= b ? match_bit : ~match_bit;
+        offset &= match_bit ^ (b - 1);   // match_bit for a 1, ~match_bit for a 0
       }
     }
     state_ = state_ < 4 ? 0 : state_ < 10 ? state_ - 3 : state_ - 6;

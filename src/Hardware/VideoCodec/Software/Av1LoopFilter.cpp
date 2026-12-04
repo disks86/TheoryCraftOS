@@ -88,19 +88,19 @@ void loop_filter(PixelView dst, int x, int y, int along_x, int along_y, int acro
     int q2 = 0, q3 = 0, q4 = 0, q5 = 0, q6 = 0;
     int fm, flat8out = 0, flat8in = 0;
 
-    fm = abs_int(p1 - p0) <= I && abs_int(q1 - q0) <= I && abs_int(p0 - q0) * 2 + (abs_int(p1 - q1) >> 1) <= E;
+    fm = (abs_int(p1 - p0) <= I) & (abs_int(q1 - q0) <= I) & (abs_int(p0 - q0) * 2 + (abs_int(p1 - q1) >> 1) <= E);
 
     if (wd > 4) {
       p2 = px(-3);
       q2 = px(2);
 
-      fm &= abs_int(p2 - p1) <= I && abs_int(q2 - q1) <= I;
+      fm &= (abs_int(p2 - p1) <= I) & (abs_int(q2 - q1) <= I);
 
       if (wd > 6) {
         p3 = px(-4);
         q3 = px(3);
 
-        fm &= abs_int(p3 - p2) <= I && abs_int(q3 - q2) <= I;
+        fm &= (abs_int(p3 - p2) <= I) & (abs_int(q3 - q2) <= I);
       }
     }
     if (!fm) continue;
@@ -113,14 +113,14 @@ void loop_filter(PixelView dst, int x, int y, int along_x, int along_y, int acro
       q5 = px(5);
       q6 = px(6);
 
-      flat8out = abs_int(p6 - p0) <= F && abs_int(p5 - p0) <= F && abs_int(p4 - p0) <= F && abs_int(q4 - q0) <= F &&
-                 abs_int(q5 - q0) <= F && abs_int(q6 - q0) <= F;
+      flat8out = (abs_int(p6 - p0) <= F) & (abs_int(p5 - p0) <= F) & (abs_int(p4 - p0) <= F) & (abs_int(q4 - q0) <= F) &
+                 (abs_int(q5 - q0) <= F) & (abs_int(q6 - q0) <= F);
     }
 
     if (wd >= 6)
-      flat8in = abs_int(p2 - p0) <= F && abs_int(p1 - p0) <= F && abs_int(q1 - q0) <= F && abs_int(q2 - q0) <= F;
+      flat8in = (abs_int(p2 - p0) <= F) & (abs_int(p1 - p0) <= F) & (abs_int(q1 - q0) <= F) & (abs_int(q2 - q0) <= F);
 
-    if (wd >= 8) flat8in &= abs_int(p3 - p0) <= F && abs_int(q3 - q0) <= F;
+    if (wd >= 8) flat8in &= (abs_int(p3 - p0) <= F) & (abs_int(q3 - q0) <= F);
 
     if (wd >= 16 && (flat8out & flat8in)) {
       px(-6) = static_cast<Pixel>((p6 + p6 + p6 + p6 + p6 + p6 * 2 + p5 * 2 + p4 * 2 + p3 + p2 + p1 + p0 + q0 + 8) >> 4);
@@ -148,7 +148,7 @@ void loop_filter(PixelView dst, int x, int y, int along_x, int along_y, int acro
       px(0) = static_cast<Pixel>((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3);
       px(1) = static_cast<Pixel>((p0 + 2 * q0 + 2 * q1 + 2 * q2 + q2 + 4) >> 3);
     } else {
-      const int hev = abs_int(p1 - p0) > H || abs_int(q1 - q0) > H;
+      const int hev = (abs_int(p1 - p0) > H) | (abs_int(q1 - q0) > H);
       const int lo = -128 * (1 << bitdepth_min_8), hi = 128 * (1 << bitdepth_min_8) - 1;
 
       if (hev) {

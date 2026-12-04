@@ -92,6 +92,18 @@ class BitReader {
     ++pos_;
     return b;
   }
+  // n <= 8 bits, as n calls of bit() give them: one unaligned read instead of a loop, except at the end of the data.
+  uint32_t few(int n) {
+    if (pos_ + 16 > size_) [[unlikely]] {
+      uint32_t v = 0;
+      while (n-- > 0) v = (v << 1) | bit();
+      return v;
+    }
+    const uint32_t word = (uint32_t{data_[pos_ >> 3]} << 8) | data_[(pos_ >> 3) + 1];
+    const uint32_t v = (word >> (16 - static_cast<int>(pos_ & 7) - n)) & ((1u << n) - 1);
+    pos_ += static_cast<uint64_t>(n);
+    return v;
+  }
   uint32_t u(int n) {  // n <= 32
     uint32_t v = 0;
     if (pos_ + static_cast<uint64_t>(n) > size_) {

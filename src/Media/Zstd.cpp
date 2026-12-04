@@ -21,6 +21,7 @@
 // checked against the space it refers to before it is used.
 
 #include "Media/Zstd.hpp"
+#include "Utility/ByteStream.hpp"
 #include "Utility/UniquePointer.hpp"
 
 namespace media {
@@ -37,6 +38,7 @@ uint64_t load_le(ConstByteView data, uint64_t at, uint32_t n) {
   uint64_t value = 0;
   if (at >= data.size()) return 0;
   const uint64_t available = data.size() - at;
+  if (available >= 8) return ByteReader(data.subview(at, 8)).le64() & ((uint64_t{1} << (4 * n) << (4 * n)) - 1);   // (n: 0 .. 8)
   const uint32_t count = available < n ? static_cast<uint32_t>(available) : n;
   for (uint32_t i = 0; i < count; ++i) value |= static_cast<uint64_t>(data[at + i]) << (8 * i);
   return value;

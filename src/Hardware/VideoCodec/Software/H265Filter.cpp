@@ -272,8 +272,8 @@ void Core::sao_px() {
           for (int k = 0; k < 4; ++k) band_table[(k + p.band_position[c]) & 31] = static_cast<uint8_t>(k + 1);
         static const int kHPos[4][2] = {{-1, 1}, {0, 0}, {-1, 1}, {1, -1}};
         static const int kVPos[4][2] = {{0, 0}, {-1, 1}, {-1, 1}, {-1, 1}};
-        for (int y = y_begin; y < y_end; ++y) {
-          for (int x = x_begin; x < x_end; ++x) {
+        auto filter_samples = [&](int y, int from, int to) {
+          for (int x = from; x < to; ++x) {
             const int l4x = (x << sx) >> 2, l4y = (y << sy) >> 2;
             if (pred_mode_[static_cast<uint64_t>(l4y) * w4_ + l4x] & 8) continue;   // pcm / lossless samples are left alone
             const int v = src[static_cast<uint64_t>(y) * stride + x];
@@ -306,6 +306,38 @@ void Core::sao_px() {
               idx = edge_idx == 2 ? 0 : (edge_idx < 2 ? edge_idx + 1 : edge_idx);
             }
             dst[static_cast<uint64_t>(y) * stride + x] = clip_sample<Pel>(v + offset_val[idx], max_value);
+          }
+        };
+        // Pictures without lossless or unfiltered PCM blocks: the band offsets apply everywhere, and the edge offsets of the samples whose neighbours are all in
+        // this block need no test at all. The offset is looked up, by band or by the two comparisons with the neighbours (edgeIdx 0 .. 4).
+        const bool every_sample = !pps.transquant_bypass && !(s.pcm && s.pcm_loop_filter_disabled);
+        if (!every_sample) {
+          for (int y = y_begin; y < y_end; ++y) filter_samples(y, x_begin, x_end);
+        } else if (p.type[c] == 1) {
+          int band_offset[32];
+          for (int k = 0; k < 32; ++k) band_offset[k] = offset_val[band_table[k]];
+          for (int y = y_begin; y < y_end; ++y) {
+            const Pel* in = src + static_cast<uint64_t>(y) * stride;
+            Pel* out = dst + static_cast<uint64_t>(y) * stride;
+            for (int x = x_begin; x < x_end; ++x) out[x] = clip_sample<Pel>(in[x] + band_offset[(in[x] >> band_shift) & 31], max_value);
+          }
+        } else {
+          const int edge_offset[5] = {offset_val[1], offset_val[2], offset_val[0], offset_val[3], offset_val[4]};
+          const int64_t before = int64_t{kVPos[p.eo_class[c]][0]} * stride + kHPos[p.eo_class[c]][0];
+          const int64_t after = int64_t{kVPos[p.eo_class[c]][1]} * stride + kHPos[p.eo_class[c]][1];
+          for (int y = y_begin; y < y_end; ++y) {
+            if (y == y_begin || y == y_end - 1 || x_end - x_begin < 2) {
+              filter_samples(y, x_begin, x_end);
+              continue;
+            }
+            filter_samples(y, x_begin, x_begin + 1);
+            const Pel* in = src + static_cast<uint64_t>(y) * stride;
+            Pel* out = dst + static_cast<uint64_t>(y) * stride;
+            for (int x = x_begin + 1; x < x_end - 1; ++x) {
+              const int v = in[x], a = in[x + before], b = in[x + after];
+              out[x] = clip_sample<Pel>(v + edge_offset[2 + (v > a) - (v < a) + (v > b) - (v < b)], max_value);
+            }
+            filter_samples(y, x_end - 1, x_end);
           }
         }
       }

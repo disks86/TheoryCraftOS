@@ -39,7 +39,7 @@ void filter_edge(uint8_t* q, int across, int along, int count, const int* bs, in
     if (s == 0) continue;
     uint8_t* pq = q + i * along;
     const int p0 = pq[-across], p1 = pq[-2 * across], q0 = pq[0], q1 = pq[across];
-    if (!(iabs(p0 - q0) < alpha && iabs(p1 - p0) < beta && iabs(q1 - q0) < beta)) continue;
+    if (!((iabs(p0 - q0) < alpha) & (iabs(p1 - p0) < beta) & (iabs(q1 - q0) < beta))) continue;
     if (s < 4) {
       const int tc0 = kTc0[index_a * 4 + s];
       if (chroma) {
@@ -54,8 +54,9 @@ void filter_edge(uint8_t* q, int across, int along, int count, const int* bs, in
         const int delta = clip3(-tc, tc, (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3);
         pq[-across] = clip_pixel(p0 + delta);
         pq[0] = clip_pixel(q0 - delta);
-        if (ap < beta) pq[-2 * across] = static_cast<uint8_t>(p1 + clip3(-tc0, tc0, (p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1));
-        if (aq < beta) pq[across] = static_cast<uint8_t>(q1 + clip3(-tc0, tc0, (q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1));
+        const int limit_p = ap < beta ? tc0 : 0, limit_q = aq < beta ? tc0 : 0;   // (0: p1 or q1 stays as it is)
+        pq[-2 * across] = static_cast<uint8_t>(p1 + clip3(-limit_p, limit_p, (p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1));
+        pq[across] = static_cast<uint8_t>(q1 + clip3(-limit_q, limit_q, (q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1));
       }
     } else if (chroma) {
       pq[-across] = static_cast<uint8_t>((2 * p1 + p0 + q1 + 2) >> 2);

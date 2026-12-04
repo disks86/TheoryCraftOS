@@ -478,10 +478,10 @@ inline int sclamp(int t) { return t < -128 ? -128 : t > 127 ? 127 : t; }
 // `s` points at q0; `step` is the distance between pixels across the edge, `along` between the pixels along it.
 inline bool filter_mask(int limit, int blimit, const uint8_t* s, int step) {
   const int p3 = s[-4 * step], p2 = s[-3 * step], p1 = s[-2 * step], p0 = s[-step], q0 = s[0], q1 = s[step], q2 = s[2 * step], q3 = s[3 * step];
-  return !(iabs(p3 - p2) > limit || iabs(p2 - p1) > limit || iabs(p1 - p0) > limit || iabs(q1 - q0) > limit || iabs(q2 - q1) > limit ||
-           iabs(q3 - q2) > limit || iabs(p0 - q0) * 2 + iabs(p1 - q1) / 2 > blimit);
+  return !((iabs(p3 - p2) > limit) | (iabs(p2 - p1) > limit) | (iabs(p1 - p0) > limit) | (iabs(q1 - q0) > limit) | (iabs(q2 - q1) > limit) |
+           (iabs(q3 - q2) > limit) | (iabs(p0 - q0) * 2 + iabs(p1 - q1) / 2 > blimit));
 }
-inline bool high_edge_variance(int thresh, const uint8_t* s, int step) { return iabs(s[-2 * step] - s[-step]) > thresh || iabs(s[step] - s[0]) > thresh; }
+inline bool high_edge_variance(int thresh, const uint8_t* s, int step) { return (iabs(s[-2 * step] - s[-step]) > thresh) | (iabs(s[step] - s[0]) > thresh); }
 
 inline void normal_filter(bool hev, uint8_t* s, int step) {
   const int ps1 = static_cast<int8_t>(s[-2 * step] ^ 0x80), ps0 = static_cast<int8_t>(s[-step] ^ 0x80), qs0 = static_cast<int8_t>(s[0] ^ 0x80),

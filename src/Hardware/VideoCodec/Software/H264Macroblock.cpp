@@ -280,37 +280,42 @@ void Core::cabac_init_contexts() {
   for (int i = 460; i < 1024; ++i) c_state_[i] = 0;
 }
 
+// What a context variable ((probability state << 1) | most probable symbol) becomes, for the most probable symbol (0) and the other one (1).
+struct CabacNext {
+  uint8_t next[256];
+};
+constexpr CabacNext make_cabac_next() {
+  CabacNext t{};
+  for (int st = 0; st < 128; ++st) {
+    const int state = st >> 1, mps = st & 1;
+    t.next[st * 2] = static_cast<uint8_t>((kStateNext[state * 2 + 1] << 1) | mps);
+    t.next[st * 2 + 1] = static_cast<uint8_t>((kStateNext[state * 2] << 1) | (state == 0 ? 1 - mps : mps));
+  }
+  return t;
+}
+static constexpr CabacNext kCabacNext = make_cabac_next();
+
 int Core::cabac_decision(int ctx) {
   uint8_t& st = c_state_[ctx];
-  int state = st >> 1, mps = st & 1;
-  const uint32_t lps = kRangeLps[state * 4 + ((c_range_ >> 6) & 3)];
-  c_range_ -= lps;
-  int bin;
-  if (c_offset_ >= c_range_) {
-    bin = !mps;
-    c_offset_ -= c_range_;
-    c_range_ = lps;
-    if (state == 0) mps = 1 - mps;
-    state = kStateNext[state * 2];
-  } else {
-    bin = mps;
-    state = kStateNext[state * 2 + 1];
-  }
-  st = static_cast<uint8_t>((state << 1) | mps);
-  while (c_range_ < 256) {
-    c_range_ <<= 1;
-    c_offset_ = (c_offset_ << 1) | cbr_->bit();
-  }
+  const uint32_t lps = kRangeLps[(st >> 1) * 4 + ((c_range_ >> 6) & 3)];
+  const uint32_t mps_range = c_range_ - lps;
+  const uint32_t other = c_offset_ >= mps_range;   // 1: the less probable symbol
+  const uint32_t mask = 0u - other;
+  const int bin = static_cast<int>((st & 1) ^ other);
+  const uint32_t range = mps_range + (mask & (lps - mps_range));
+  st = kCabacNext.next[st * 2 + other];
+  // renormalisation: the range goes back to 256 .. 510
+  const int shift = __builtin_clz(range) - 23;
+  c_offset_ = ((c_offset_ - (mask & mps_range)) << shift) | cbr_->few(shift);
+  c_range_ = range << shift;
   return bin;
 }
 
 int Core::cabac_bypass() {
   c_offset_ = (c_offset_ << 1) | cbr_->bit();
-  if (c_offset_ >= c_range_) {
-    c_offset_ -= c_range_;
-    return 1;
-  }
-  return 0;
+  const uint32_t bin = c_offset_ >= c_range_;
+  c_offset_ -= c_range_ & (0u - bin);
+  return static_cast<int>(bin);
 }
 
 int Core::cabac_terminate() {

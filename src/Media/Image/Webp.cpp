@@ -20,6 +20,7 @@
 // format and animated files are refused. Written from the format's specification.
 #include "Media/Image/WebpInternal.hpp"
 #include "Media/ImageCodecs.hpp"
+#include "Utility/ByteStream.hpp"
 
 namespace media {
 
@@ -42,6 +43,12 @@ struct BitReader {
   uint64_t pos = 0;  // bit position
   bool failed = false;
   uint32_t read(uint32_t n) {
+    ConstByteView window;
+    if (d.try_subview(pos >> 3, 8, &window)) {   // (n <= 32)
+      const uint64_t word = ByteReader(window).le64() >> (pos & 7);
+      pos += n;
+      return static_cast<uint32_t>(word & ((uint64_t{1} << n) - 1));
+    }
     uint32_t v = 0;
     for (uint32_t i = 0; i < n; ++i) {
       const uint64_t byte = pos >> 3;
@@ -51,14 +58,23 @@ struct BitReader {
     }
     return v;
   }
+  // The next n (<= 32) bits without taking them; false near the end of the data.
+  bool peek(uint32_t n, uint32_t* out) const {
+    ConstByteView window;
+    if (!d.try_subview(pos >> 3, 8, &window)) return false;
+    *out = static_cast<uint32_t>((ByteReader(window).le64() >> (pos & 7)) & ((uint64_t{1} << n) - 1));
+    return true;
+  }
 };
 
 // A canonical prefix code, decoded a bit at a time.
+constexpr uint32_t kFastBits = 8;
 struct Code {
   uint16_t count[kMaxCodeLength + 1];
   uint16_t* symbols = nullptr;  // sorted by code length, then symbol value
   uint16_t single = 0;
   bool is_single = false;
+  uint16_t fast[1u << kFastBits];   // by the next bits of the stream: (symbol << 4) | length, or 0 for a longer code
 };
 
 struct Group {
@@ -67,6 +83,14 @@ struct Group {
 
 uint32_t decode_symbol(BitReader& r, const Code& c) {
   if (c.is_single) return c.single;
+  uint32_t ahead;
+  if (r.peek(kFastBits, &ahead)) {
+    const uint32_t entry = c.fast[ahead];
+    if (entry != 0) {
+      r.pos += entry & 15;
+      return entry >> 4;
+    }
+  }
   int code = 0, first = 0, index = 0;
   for (uint32_t len = 1; len <= kMaxCodeLength; ++len) {
     code |= static_cast<int>(r.read(1));
@@ -109,6 +133,16 @@ bool build_code(const uint8_t* lengths, uint32_t alphabet, Code* c, uint16_t* st
   for (uint32_t len = 1; len <= kMaxCodeLength; ++len) offsets[len + 1] = static_cast<uint16_t>(offsets[len] + c->count[len]);
   for (uint32_t s = 0; s < alphabet; ++s)
     if (lengths[s]) storage[offsets[lengths[s]]++] = static_cast<uint16_t>(s);
+  ArrayView<uint16_t>(c->fast).fill(0);
+  uint32_t code = 0, index = 0;
+  for (uint32_t len = 1; len <= kFastBits; ++len) {
+    for (uint32_t k = 0; k < c->count[len]; ++k, ++code, ++index) {
+      uint32_t reversed = 0;   // (the first bit of a code is its most significant one)
+      for (uint32_t b = 0; b < len; ++b) reversed |= ((code >> b) & 1) << (len - 1 - b);
+      for (uint32_t at = reversed; at < (1u << kFastBits); at += 1u << len) c->fast[at] = static_cast<uint16_t>((storage[index] << 4) | len);
+    }
+    code <<= 1;
+  }
   return true;
 }
 
