@@ -36,7 +36,7 @@ constexpr UserArch native_arch() {
 #endif
 }
 
-// The guest CPU a header names; None for the 32-bit and unknown machines (no interface, no emulator).
+// The guest CPU a header names; None for the machines there is no interface for (32-bit ones other than x86, unknown ones).
 constexpr UserArch user_arch_for(exe::Architecture arch) {
   switch (arch) {
     case exe::Architecture::X86_64: return UserArch::X86_64;

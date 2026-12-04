@@ -44,11 +44,6 @@
 
 using namespace hardware;
 
-// (the kernel clock, which the secondary GPU drivers that the codec list brings along read: the tests need none)
-namespace hardware {
-uint64_t uptime_us() { return 0; }
-}  // namespace hardware
-
 struct TestAllocator final : allocators::IAllocator {
   int live = 0; bool fail = false;
   void* allocate(uint64_t size) override { if (fail) return nullptr; ++live; return malloc(size); }
@@ -699,7 +694,9 @@ static void test_intel_system() {
       FakeRegisterMapper mapper(window);
       const uint64_t base = IntelMediaEngineHw::kMediaTileBase;
       mapper.words[(base + 0x0D50) / 4] = mapper.words[(base + 0x0D58) / 4] = 1;
+      mapper.words[(base + 0x9140) / 4] = 0x5;   // (from Xe-HPG on the fuse register's bits name the boxes that are present)
       SystemVideoCodecs system(pci, a);
+      system.set_intel_hardware_decode(false);   // the probe alone: the engine driver maps more of the BAR for itself
       system.set_mmio(&mapper);
       system.initialize();
       CHECK(mapper.calls == 1 && mapper.asked == window && intel_engine(system)->engine_status().probed && intel_engine(system)->engine_status().vdbox_count() == 2);
@@ -707,6 +704,7 @@ static void test_intel_system() {
       IntelPci cut_pci(id, true);
       FakeRegisterMapper small;
       SystemVideoCodecs cut(cut_pci, a);
+      cut.set_intel_hardware_decode(false);
       cut.set_mmio(&small);
       cut.initialize();
       CHECK(small.calls == 1 && !intel_engine(cut)->engine_status().probed);
@@ -1376,6 +1374,7 @@ static void test_intel_arc_engine() {
   std::vector<uint32_t> bar(IntelMediaEngineHw::register_window(IntelGpuArchitecture::Xe2) / 4, 0);
   const uint64_t base = IntelMediaEngineHw::kMediaTileBase;
   bar[(base + 0x0D50) / 4] = bar[(base + 0x0D58) / 4] = 1;
+  bar[(base + 0x9140) / 4] = 0x5;   // (both video boxes are present)
   const MmioRegion registers(reinterpret_cast<uint64_t>(bar.data()), bar.size() * 4);
   IntelMediaVideoEngine arc(heap, 0xE20B, registers);   // Arc B580
   arc.set_local_memory_bar(16ull << 30);

@@ -31,6 +31,10 @@ constexpr int kW1 = 2841, kW2 = 2676, kW3 = 2408, kW5 = 1609, kW6 = 1108, kW7 = 
 
 inline int clip_residual(int v) { return v < -256 ? -256 : v > 255 ? 255 : v; }
 
+// x * sqrt(1/2), rounded. The coefficients of a damaged stream can all be at the ends of their range (-2048..2047); this is the one product that does not fit an int then
+// (the other sums and products of the two passes stay below a third of its range).
+inline int times_sqrt_half(int x) { return static_cast<int>((int64_t{181} * x + 128) >> 8); }
+
 void idct_row(int* blk) {
   int x1 = blk[4] << 11, x2 = blk[6], x3 = blk[2], x4 = blk[1], x5 = blk[7], x6 = blk[5], x7 = blk[3];
   if (!(x1 | x2 | x3 | x4 | x5 | x6 | x7)) {
@@ -58,8 +62,8 @@ void idct_row(int* blk) {
   x8 -= x3;
   x3 = x0 + x2;
   x0 -= x2;
-  x2 = (181 * (x4 + x5) + 128) >> 8;
-  x4 = (181 * (x4 - x5) + 128) >> 8;
+  x2 = times_sqrt_half(x4 + x5);
+  x4 = times_sqrt_half(x4 - x5);
   blk[0] = (x7 + x1) >> 8;
   blk[1] = (x3 + x2) >> 8;
   blk[2] = (x0 + x4) >> 8;
@@ -97,8 +101,8 @@ void idct_column(int* blk) {
   x8 -= x3;
   x3 = x0 + x2;
   x0 -= x2;
-  x2 = (181 * (x4 + x5) + 128) >> 8;
-  x4 = (181 * (x4 - x5) + 128) >> 8;
+  x2 = times_sqrt_half(x4 + x5);
+  x4 = times_sqrt_half(x4 - x5);
   blk[8 * 0] = clip_residual((x7 + x1) >> 14);
   blk[8 * 1] = clip_residual((x3 + x2) >> 14);
   blk[8 * 2] = clip_residual((x0 + x4) >> 14);

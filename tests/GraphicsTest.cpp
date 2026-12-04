@@ -1716,7 +1716,23 @@ static void test_textures() {
   IImage* not_sampled = t.device.create_image({{4, 4}, Format::B8G8R8A8Unorm, kImageColorAttachment});
   CHECK(not_sampled && !t.draw(not_sampled, SamplerDesc()));
   IImage* depth_image = t.device.create_image({{4, 4}, Format::D32Float, kImageDepthAttachment | kImageSampled});
-  CHECK(depth_image && !t.draw(depth_image, SamplerDesc()) && !depth_image->write_pixels(ArrayView<const uint32_t>(texels, 16)));
+  CHECK(depth_image && !depth_image->write_pixels(ArrayView<const uint32_t>(texels, 16)));   // (its depths are not pixels)
+  // ... but it is a texture whose red channel is the depth (kFeature2DepthTextures).
+  CHECK(t.device.info().features2 & kFeature2DepthTextures);
+  {
+    ICommandBuffer* cb = t.device.create_command_buffer();
+    cb->begin();
+    RenderPassBegin pass;
+    pass.color = not_sampled;
+    pass.depth = depth_image;
+    pass.clear_depth_value = 0.25f;
+    cb->begin_render_pass(pass);
+    cb->end_render_pass();
+    CHECK(cb->end() && t.device.submit(cb));
+    t.device.destroy_command_buffer(cb);
+    t.quad(0, 0, 1, 1);
+    CHECK(t.draw(depth_image, SamplerDesc()) && t.color->read_pixels(t.out) && at(t.out, 64, 5, 5) == 0xFF400000u && at(t.out, 64, 60, 60) == 0xFF400000u);
+  }
   CHECK(!tex->write_pixels(ArrayView<const uint32_t>(texels, 15)));   // the wrong size
   {
     ICommandBuffer* cb = t.device.create_command_buffer();
@@ -1977,11 +1993,35 @@ static void test_mipmaps() {
 
   TextureScene t;
   CHECK(t.pipeline);
-  // What an image may be made with: levels up to what the extent has, a sampled colour image.
+  // What an image may be made with: levels up to what the extent has.
   CHECK(!t.device.create_image({{64, 64}, Format::B8G8R8A8Unorm, kImageSampled, false, 0}));
   CHECK(!t.device.create_image({{64, 64}, Format::B8G8R8A8Unorm, kImageSampled, false, 8}));
-  CHECK(!t.device.create_image({{64, 64}, Format::B8G8R8A8Unorm, kImageColorAttachment, false, 2}));
-  CHECK(!t.device.create_image({{64, 64}, Format::D32Float, kImageDepthAttachment | kImageSampled, false, 2}));
+  // Attachments have levels too, which a pass draws into (kFeature2MipmappedLayers).
+  CHECK(t.device.info().features2 & kFeature2MipmappedLayers);
+  {
+    IImage* target = t.device.create_image({{64, 64}, Format::B8G8R8A8Unorm, kImageColorAttachment, false, 2});
+    IImage* depth = t.device.create_image({{64, 64}, Format::D32Float, kImageDepthAttachment | kImageSampled, false, 2});
+    CHECK(target && target->mip_levels() == 2 && depth && depth->mip_levels() == 2);
+    if (target && depth) {
+      ICommandBuffer* cb = t.device.create_command_buffer();
+      cb->begin();
+      RenderPassBegin pass;
+      pass.color = target;
+      pass.depth = depth;
+      for (uint32_t level = 0; level < 2; ++level) {
+        pass.level[0] = pass.level[kMaxColorTargets] = level;
+        pass.clear_color_value = level ? Vec4{0, 1, 0, 1} : Vec4{1, 0, 0, 1};
+        cb->begin_render_pass(pass);
+        cb->end_render_pass();
+      }
+      CHECK(cb->end() && t.device.submit(cb));
+      t.device.destroy_command_buffer(cb);
+      CHECK(target->read_mip_pixels(0, t.out) && at(t.out, 64, 0, 0) == 0xFFFF0000u && at(t.out, 64, 63, 63) == 0xFFFF0000u);
+      CHECK(target->read_mip_pixels(1, t.out) && at(t.out, 32, 0, 0) == 0xFF00FF00u && at(t.out, 32, 31, 31) == 0xFF00FF00u);
+    }
+    t.device.destroy_image(depth);
+    t.device.destroy_image(target);
+  }
   IImage* tex = mip_texture(t, 64, 64, 7);
   CHECK(tex && tex->mip_levels() == 7);
   CHECK(!tex->write_mip_pixels(7, ArrayView<const uint32_t>(nullptr, 0)));

@@ -2096,12 +2096,12 @@ static void test_dispatch() {
 
   using process::UserArch;
   CHECK(process::user_arch_for(Architecture::X86_64) == UserArch::X86_64);
-  CHECK(process::user_arch_for(Architecture::X86_32) == UserArch::None);
+  CHECK(process::user_arch_for(Architecture::X86_32) == UserArch::X86_32 && process::user_arch_for(Architecture::Arm32) == UserArch::None);
   CHECK(process::user_arch_for(Architecture::LoongArch64) == UserArch::LoongArch64);
   CHECK(process::needs_emulation(UserArch::None) == false);
 #if defined(__x86_64__)
   CHECK(process::native_arch() == UserArch::X86_64);
-  CHECK(!process::needs_emulation(UserArch::X86_64));
+  CHECK(!process::needs_emulation(UserArch::X86_64) && !process::needs_emulation(UserArch::X86_32));   // (32-bit programs run in compatibility mode)
   CHECK(process::needs_emulation(UserArch::AArch64) && process::needs_emulation(UserArch::RiscV64));
 #endif
   CHECK(can_emulate(UserArch::X86_64) && can_emulate(UserArch::AArch64) && can_emulate(UserArch::RiscV64) && !can_emulate(UserArch::None));

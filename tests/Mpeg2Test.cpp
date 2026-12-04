@@ -182,11 +182,43 @@ static void test_damaged(const char* name) {
   CHECK(runs > 100 && a.live == 0);
 }
 
+// A stream whose sequence headers say the largest quantiser matrices there are (255 everywhere): most coefficients end at the limits of their range (-2048 and 2047), far
+// beyond what any picture transforms to. The inverse transform must stay well defined there (the sanitizers say so).
+static void test_extreme_coefficients(const char* name) {
+  char path[160];
+  stream_path(path, sizeof path, name, false);
+  std::vector<uint8_t> stream = read_file(path);
+  constexpr size_t kFlags = 11, kMatrices = 12, kEnd = kMatrices + 128;   // from the start code: the byte whose last bits are load_intra_quantiser_matrix and the first bit of that matrix, ...
+  int headers = 0;
+  for (size_t i = 0; i + kEnd <= stream.size(); ++i) {
+    if (stream[i] != 0 || stream[i + 1] != 0 || stream[i + 2] != 1 || stream[i + 3] != 0xB3) continue;
+    CHECK((stream[i + kFlags] & 2) && (stream[i + kMatrices + 63] & 1));   // (the stream has both matrices, so that nothing behind them moves)
+    stream[i + kFlags] |= 3;
+    for (size_t k = kMatrices; k < kEnd; ++k) stream[i + k] = 0xFF;
+    ++headers;
+  }
+  CHECK(headers > 0);
+  TestAllocator a;
+  int pictures = 0;
+  {
+    Mpeg2Decoder dec(a);
+    VideoFrame f;
+    for (const auto& unit : split_pictures(stream)) {
+      dec.decode(ConstByteView(stream.data() + unit.first, unit.second - unit.first), 0);
+      while (dec.receive(&f)) ++pictures;
+    }
+    dec.flush();
+    while (dec.receive(&f)) ++pictures;
+  }
+  CHECK(pictures > 0 && a.live == 0);
+}
+
 int main() {
   static const char* const streams[] = {"intra", "ipp", "ibp", "interlaced", "interlaced_bff", "alt", "dc10", "highrate", "lowrate", "matrix", "oddsize", "syn_frames", "syn_fields", "syn_fields_bff",
                                        "mpeg1_ibp", "mpeg1_highrate", "mpeg1_matrix"};
   for (const char* name : streams) test_stream(name);
   for (const char* name : {"ibp", "interlaced", "alt", "highrate", "syn_fields", "syn_frames", "mpeg1_ibp", "mpeg1_highrate"}) test_damaged(name);
+  test_extreme_coefficients("matrix");
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);
     return 1;
