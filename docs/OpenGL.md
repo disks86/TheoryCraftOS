@@ -342,7 +342,19 @@ below, 5.4 µs after; 55 to 74 frames a second). Work whose answer is the same a
   recording goes into a buffer the device is done with; only with all four at the device does a begin wait, which bounds how far ahead the recording
   runs. (Heaven: 74 to 82 frames a second; showing a frame from 1.55 ms to 0.15 ms.)
 
-What sets the frame time now (Heaven, 12 ms a frame): the program does its own work first, then sends the whole frame and calls `glGetError`, which must
+- **Changing geometry and textures.** Timing every command on the worker showed that the many instanced draws were cheap (2.5 µs) and the time
+  was in what a program changes every frame (Heaven: 82 to 108 frames a second):
+  - *Pixels in.* An upload of 8-bit channels into an image of 8-bit channels is stored byte for byte (`GlApi::pixels_direct`), not through four
+    floats a texel and back: a 128 x 128 x 16 volume Heaven fills eleven times a second took 10.7 ms an upload, now under 1 ms.
+  - *The same image again.* `glTexImage*` of the format and size an image already has keeps the storage and the device's copy (`texture_image`):
+    giving the copy up waits for everything that still draws with it, and it was made anew at the next draw.
+  - *To the device.* A level of 32-bit texels is written behind the submits still running, without waiting for them (`VenusImage::write_behind`,
+    the staged writes buffers already had), and its bytes become the device's words a word at a time (`WebGlAccelerator::write_level`).
+  - *Vertex data laid out anew.* The loops that turn an array into four floats a vertex copy a fixed number of bytes for each number of components,
+    take a normalized byte's float from a table and a half float's bits inline, and choose between vertices and instances once a loop
+    (`GlAccel.cpp`, `float_lanes`, `half_lanes`, `kByteFloats`); the bytes of a draw are hashed 32 at a time in four sums (`LayoutHash::bytes`).
+
+What sets the frame time now (Heaven, 9 ms a frame): the program does its own work first, then sends the whole frame and calls `glGetError`, which must
 wait until the worker has drawn it (about 6.7 ms); nothing of the two overlaps. On top of that a thread that had to wait - for a lock, for the worker -
 often gets a core late: about 7 wake-ups a frame take over 0.2 ms (0.6 ms on average) although cores are idle, because a woken thread that finds no
 core marked idle queues behind a busy one until a tick (`kernel::enqueue_ready`). The swap's `WindowFromDC` waits about 1.5 ms a frame that way.

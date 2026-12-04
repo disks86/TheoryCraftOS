@@ -266,18 +266,40 @@ void GlApi::texture_image(uint32_t target, int32_t level, int32_t internal, uint
   webgl::Image* im = gl_.make_texture_image(t, target, level);
   if (!im) { error(GL_OUT_OF_MEMORY); return; }
   if (w == 0 || h == 0 || d == 0) { im->release(); return; }
-  if (!gl_.budget_allows(uint64_t{w} * h * d * webgl::texel_bytes(fi->store), im->stored_bytes()) || !im->allocate(fi, w, h, d)) { error(GL_OUT_OF_MEMORY); return; }
+  // The same image again - the format, the size - is the storage it has, given new pixels: a program that fills a texture many times a second with
+  // glTexImage2D would otherwise have the device's copy of it given up and made anew each time (and giving it up waits for everything that still
+  // draws with it). The device's copy is out of date from here; pixels that are not given are zeros, as in new storage. Not for a depth image,
+  // whose copy on the device remembers more than its pixels.
+  const bool depth_copy = im->hw && (im->hw->format == webgl::AccelFormat::Depth || im->hw->format == webgl::AccelFormat::DepthStencil);
+  const bool same_storage = im->defined() && im->info == fi && im->w == w && im->h == h && im->d == d && im->ss == 1 && !im->compressed && !im->lazy() && !depth_copy &&
+                            im->px.size() == uint64_t{w} * h * d * webgl::texel_bytes(fi->store);
+  if (same_storage) {
+    if (im->hw) {
+      im->hw->set_ahead(false);
+      im->hw->synced = 0;
+    }
+    if (pixels.null() && gl_.pixel_unpack_ == 0) im->px.writable_view().fill(0);
+    im->touched();
+  } else if (!gl_.budget_allows(uint64_t{w} * h * d * webgl::texel_bytes(fi->store), im->stored_bytes()) || !im->allocate(fi, w, h, d)) {
+    error(GL_OUT_OF_MEMORY);
+    return;
+  }
   im->compressed = 0;
   im->requested_internal = static_cast<uint32_t>(internal);
   ++gl_.version_;
   (void)dims;
   if (pixels.null() && gl_.pixel_unpack_ == 0) return;
-  ByteBuffer data(a_);
-  if (!pixels_in(w, h, d, format, type, pixels, &data, unpack_)) return;
-  if (!int_data && format != GL_DEPTH_COMPONENT && format != GL_DEPTH_STENCIL && format != GL_STENCIL_INDEX) {
-    pixels_transfer(float_view(data));
+  bool failed = false;
+  if (!int_data && pixels_direct(*im, 0, 0, 0, w, h, d, format, type, pixels, unpack_, &failed)) {
+    if (failed) return;
+  } else {
+    ByteBuffer data(a_);
+    if (!pixels_in(w, h, d, format, type, pixels, &data, unpack_)) return;
+    if (!int_data && format != GL_DEPTH_COMPONENT && format != GL_DEPTH_STENCIL && format != GL_STENCIL_INDEX) {
+      pixels_transfer(float_view(data));
+    }
+    store_floats(*im, 0, 0, 0, w, h, d, data.view(), false);
   }
-  store_floats(*im, 0, 0, 0, w, h, d, data.view(), false);
   if (t->generate_mipmap_auto && level == t->base_level) { uint32_t real = t->target; gl_.generate_mipmap(real); }
 }
 
@@ -291,11 +313,16 @@ void GlApi::texture_sub_image(uint32_t target, int32_t level, int32_t xo, int32_
   if (w == 0 || h == 0 || d == 0) return;
   if (im->compressed) { error(GL_INVALID_OPERATION); return; }      // (a compressed level is written with glCompressedTexSubImage*)
   gl_.hw_sync_image(*im);      // (this image's pixels are written: the device's newer ones first)
-  ByteBuffer data(a_);
-  if (!pixels_in(w, h, d, format, type, pixels, &data, unpack_)) return;
-  if (pixels.null() && gl_.pixel_unpack_ == 0) return;
-  if (!integer_format(format) && format != GL_DEPTH_COMPONENT && format != GL_DEPTH_STENCIL && format != GL_STENCIL_INDEX) pixels_transfer(float_view(data));
-  store_floats(*im, static_cast<uint32_t>(xo), static_cast<uint32_t>(yo), static_cast<uint32_t>(zo), w, h, d, data.view(), false);
+  bool failed = false;
+  if (!integer_format(format) && pixels_direct(*im, static_cast<uint32_t>(xo), static_cast<uint32_t>(yo), static_cast<uint32_t>(zo), w, h, d, format, type, pixels, unpack_, &failed)) {
+    if (failed || (pixels.null() && gl_.pixel_unpack_ == 0)) return;
+  } else {
+    ByteBuffer data(a_);
+    if (!pixels_in(w, h, d, format, type, pixels, &data, unpack_)) return;
+    if (pixels.null() && gl_.pixel_unpack_ == 0) return;
+    if (!integer_format(format) && format != GL_DEPTH_COMPONENT && format != GL_DEPTH_STENCIL && format != GL_STENCIL_INDEX) pixels_transfer(float_view(data));
+    store_floats(*im, static_cast<uint32_t>(xo), static_cast<uint32_t>(yo), static_cast<uint32_t>(zo), w, h, d, data.view(), false);
+  }
   if (t->generate_mipmap_auto && level == t->base_level) gl_.generate_mipmap(t->target);
   ++gl_.version_;
 }

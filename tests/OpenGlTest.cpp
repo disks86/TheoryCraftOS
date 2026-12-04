@@ -2197,6 +2197,137 @@ static void test_hardware_path() {
   webgl::set_accelerator(nullptr);
 }
 
+// Pixels of 8-bit channels go into an image of 8-bit channels byte for byte (GlApi::pixels_direct). The same pixels given as 16-bit channels (each
+// byte twice: the same value) go the long way through floats: the two images must be the same, for every format into every kind of image, with the
+// rows laid out by the unpack state, into a part of an image, from a buffer, and in three dimensions.
+static void test_byte_pixels() {
+  Fixture f;
+  const GLenum formats[] = {GL_RED, GL_RG, GL_RGB, GL_BGR, GL_RGBA, GL_BGRA, GL_LUMINANCE, GL_LUMINANCE_ALPHA};
+  const uint32_t channels[] = {1, 2, 3, 3, 4, 4, 1, 2};
+  const GLenum internals[] = {GL_R8, GL_RG8, GL_RGB8, GL_RGBA8, GL_ALPHA8, GL_LUMINANCE8, GL_LUMINANCE8_ALPHA8, GL_INTENSITY8, GL_SRGB8_ALPHA8, GL_RGB5_A1};
+  const auto read_back = [](uint8_t* out) { glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, out); };
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  glPixelStorei(GL_PACK_ALIGNMENT, 1);
+  GLuint textures[2] = {};
+  glGenTextures(2, textures);
+  int same = 0, pairs = 0;
+  for (uint32_t fi = 0; fi < 8; ++fi) {
+    const uint32_t n = channels[fi];
+    uint8_t bytes[5 * 3 * 4];
+    uint16_t shorts[5 * 3 * 4];
+    for (uint32_t i = 0; i < 5 * 3 * n; ++i) {
+      bytes[i] = static_cast<uint8_t>(i * 37 + 11 * fi + (i % 5 == 0 ? 255 : 0) + (i % 7 == 0 ? 1 : 0));
+      shorts[i] = static_cast<uint16_t>(bytes[i] * 257);
+    }
+    for (const GLenum internal : internals) {
+      uint8_t a[5 * 3 * 4] = {}, b[5 * 3 * 4] = {};
+      glBindTexture(GL_TEXTURE_2D, textures[0]);
+      glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(internal), 5, 3, 0, formats[fi], GL_UNSIGNED_BYTE, bytes);
+      read_back(a);
+      glBindTexture(GL_TEXTURE_2D, textures[1]);
+      glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(internal), 5, 3, 0, formats[fi], GL_UNSIGNED_SHORT, shorts);
+      read_back(b);
+      ++pairs;
+      if (memcmp(a, b, sizeof a) == 0) ++same;
+      else printf("  byte pixels differ: format 0x%x into 0x%x: %u %u %u %u / %u %u %u %u\n", formats[fi], internal, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+    }
+  }
+  CHECK(pairs == 80 && same == pairs && glGetError() == GL_NO_ERROR);
+  // what the bytes are, for a few: RG into RG8 keeps red and green, blue 0, alpha 255; BGRA into RGBA8 turns red and blue round
+  {
+    const uint8_t rg[4] = {10, 20, 30, 40};
+    uint8_t back[2 * 4] = {};
+    glBindTexture(GL_TEXTURE_2D, textures[0]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RG8, 2, 1, 0, GL_RG, GL_UNSIGNED_BYTE, rg);
+    read_back(back);
+    CHECK(back[0] == 10 && back[1] == 20 && back[2] == 0 && back[3] == 255 && back[4] == 30 && back[5] == 40 && back[6] == 0 && back[7] == 255);
+    const uint8_t bgra[4] = {1, 2, 3, 4};
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_BGRA, GL_UNSIGNED_BYTE, bgra);
+    read_back(back);
+    CHECK(back[0] == 3 && back[1] == 2 && back[2] == 1 && back[3] == 4);
+  }
+  // rows by the unpack state: a row length longer than the image, skipped rows and pixels, rows padded to four bytes
+  {
+    uint8_t source[4 * 12], shorts_row[4 * 12 * 2] = {};
+    uint16_t source16[4 * 12];
+    for (uint32_t i = 0; i < sizeof source; ++i) source[i] = static_cast<uint8_t>(200 - i * 3), source16[i] = static_cast<uint16_t>(source[i] * 257);
+    (void)shorts_row;
+    uint8_t a[2 * 2 * 4] = {}, b[2 * 2 * 4] = {};
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 3);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 1);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 1);
+    glBindTexture(GL_TEXTURE_2D, textures[0]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, 2, 2, 0, GL_RGB, GL_UNSIGNED_BYTE, source);      // (rows of 9 bytes padded to 12)
+    read_back(a);
+    CHECK(a[0] == source[12 + 3] && a[1] == source[12 + 4] && a[2] == source[12 + 5] && a[3] == 255 && a[8] == source[24 + 3] && a[12] == source[24 + 6]);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    // a part of an image, both ways
+    uint8_t whole[4 * 4 * 4];
+    for (uint32_t i = 0; i < sizeof whole; ++i) whole[i] = static_cast<uint8_t>(i);
+    uint8_t wa[4 * 4 * 4] = {}, wb[4 * 4 * 4] = {};
+    for (int way = 0; way < 2; ++way) {
+      glBindTexture(GL_TEXTURE_2D, textures[way]);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, whole);
+      if (way == 0) glTexSubImage2D(GL_TEXTURE_2D, 0, 1, 2, 2, 2, GL_RG, GL_UNSIGNED_BYTE, source);
+      else glTexSubImage2D(GL_TEXTURE_2D, 0, 1, 2, 2, 2, GL_RG, GL_UNSIGNED_SHORT, source16);
+      read_back(way == 0 ? wa : wb);
+    }
+    CHECK(memcmp(wa, wb, sizeof wa) == 0);
+    CHECK(wa[0] == 0 && wa[(2 * 4 + 1) * 4] == source[0] && wa[(2 * 4 + 1) * 4 + 1] == source[1] && wa[(2 * 4 + 1) * 4 + 2] == 0 && wa[(2 * 4 + 1) * 4 + 3] == 255);
+    CHECK(wa[(3 * 4 + 2) * 4] == source[6] && wa[(2 * 4 + 3) * 4] == whole[(2 * 4 + 3) * 4]);
+    // a part past the image is refused, and nothing is written
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 3, 3, 2, 2, GL_RG, GL_UNSIGNED_BYTE, source);
+    CHECK(glGetError() == GL_INVALID_VALUE);
+    (void)a, (void)b;
+  }
+  // from a pixel unpack buffer: an offset in it; one that ends before the pixels do is refused and the image stays
+  {
+    uint8_t content[64];
+    for (uint32_t i = 0; i < 64; ++i) content[i] = static_cast<uint8_t>(64 + i);
+    GLuint pbo = 0;
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_UNPACK_BUFFER, sizeof content, content, GL_STATIC_DRAW);
+    glBindTexture(GL_TEXTURE_2D, textures[0]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, reinterpret_cast<const void*>(uintptr_t{8}));
+    uint8_t back[2 * 2 * 4] = {};
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    read_back(back);
+    CHECK(back[0] == 72 && back[15] == 87 && glGetError() == GL_NO_ERROR);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, reinterpret_cast<const void*>(uintptr_t{56}));
+    CHECK(glGetError() == GL_INVALID_OPERATION);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    uint8_t after[2 * 2 * 4] = {};
+    read_back(after);
+    CHECK(memcmp(back, after, sizeof back) == 0);
+    glDeleteBuffers(1, &pbo);
+  }
+  // three dimensions: slices one after the other
+  {
+    uint8_t volume[4 * 2 * 3 * 2];
+    for (uint32_t i = 0; i < sizeof volume; ++i) volume[i] = static_cast<uint8_t>(3 * i + 1);
+    GLuint tex3 = 0;
+    glGenTextures(1, &tex3);
+    glBindTexture(GL_TEXTURE_3D, tex3);
+    glTexImage3D(GL_TEXTURE_3D, 0, GL_RG8, 4, 2, 3, 0, GL_RG, GL_UNSIGNED_BYTE, volume);
+    uint8_t back[4 * 2 * 3 * 4] = {};
+    glGetTexImage(GL_TEXTURE_3D, 0, GL_RGBA, GL_UNSIGNED_BYTE, back);
+    bool right = glGetError() == GL_NO_ERROR;
+    for (uint32_t i = 0; i < 4 * 2 * 3; ++i) right = right && back[i * 4] == volume[i * 2] && back[i * 4 + 1] == volume[i * 2 + 1] && back[i * 4 + 2] == 0 && back[i * 4 + 3] == 255;
+    CHECK(right);
+    glDeleteTextures(1, &tex3);
+  }
+  glDeleteTextures(2, textures);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+  glPixelStorei(GL_PACK_ALIGNMENT, 4);
+  CHECK(glGetError() == GL_NO_ERROR);
+}
+
 // On a device the texture of each sampler is worked out once and kept until a command that may change a texture runs (GlApi::run_stream, by the generated
 // flag): every way a program changes what a texture shows between two draws must still reach the device. The same steps with and without a device.
 static void test_texture_changes_reach_the_device() {
@@ -2235,6 +2366,27 @@ static void test_texture_changes_reach_the_device() {
       quad();
       CHECK(near(pixel(30, 30), 0, 255, 0));
       // a new image of another size
+      fill(px, 16, 0, 0, 255);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      quad();
+      CHECK(near(pixel(30, 30), 0, 0, 255));
+      // the same image given again - the format and the size it has - with other pixels, and with none (zeros, as in new storage)
+      fill(px, 16, 200, 100, 50);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      quad();
+      quad();
+      CHECK(near(pixel(30, 30), 200, 100, 50));
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+      quad();
+      CHECK(near(pixel(30, 30), 0, 0, 0));
+      {
+        uint8_t held[4 * 4 * 4];
+        memset(held, 7, sizeof held);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, held);
+        bool zeros = true;
+        for (const uint8_t v : held) zeros = zeros && v == 0;
+        CHECK(zeros);
+      }
       fill(px, 16, 0, 0, 255);
       glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
       quad();
@@ -2345,6 +2497,22 @@ static void test_texture_changes_reach_the_device() {
       glColor3f(1, 1, 1);
       quad();
       CHECK(near(pixel(30, 30), 128, 0, 255));
+      // the texture the device drew into, given the same image again with pixels: those are what is sampled, and what a draw into it then draws over
+      fill(px, 64, 20, 220, 120);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      quad();
+      CHECK(near(pixel(30, 30), 20, 220, 120));
+      glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+      glViewport(0, 0, 4, 8);      // (the left half only: the right keeps the pixels given)
+      glDisable(GL_TEXTURE_2D);
+      glColor3f(1, 1, 1);
+      quad();
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      glViewport(0, 0, W, H);
+      glEnable(GL_TEXTURE_2D);
+      quad();
+      CHECK(near(pixel(10, 30), 255, 255, 255) && near(pixel(50, 30), 20, 220, 120));
       glDeleteFramebuffers(1, &fbo);
       // the texture deleted: the name's next texture is the one sampled
       glDeleteTextures(1, &b);
@@ -3053,6 +3221,7 @@ int main() {
   test_layered_rendering();
   test_hardware_path();
   test_texture_changes_reach_the_device();
+  test_byte_pixels();
   test_framebuffer_object();
   test_evaluator();
   test_core_profile();

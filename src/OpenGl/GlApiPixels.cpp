@@ -262,6 +262,89 @@ bool GlApi::pixels_in(uint32_t w, uint32_t h, uint32_t d, uint32_t format, uint3
   return true;
 }
 
+bool GlApi::pixels_direct(webgl::Image& image, uint32_t xo, uint32_t yo, uint32_t zo, uint32_t w, uint32_t h, uint32_t d, uint32_t format, uint32_t type, UserPtr at,
+                          const PixelStore& store, bool* failed) {
+  *failed = false;
+  const webgl::FormatInfo* fi = image.info;
+  // (an image of four 8-bit channels kept as they are: not sRGB, which is converted, nor the formats of fewer bits, which lose some)
+  if (type != GL_UNSIGNED_BYTE || !fi || fi->store != webgl::Store::U8x4 || fi->srgb || fi->is_signed || fi->internal == 0x8056 || fi->internal == 0x8D62 || fi->internal == 0x8057) return false;
+  if (fx_.map_color) return false;
+  for (int i = 0; i < 4; ++i)
+    if (fx_.pixel_scale[i] != 1 || fx_.pixel_bias[i] != 0) return false;
+  // Where each of the image's R, G, B, A comes from: a byte of the texel (0 .. 3), or the constants 0 (4) and 255 (5) - first as the format says
+  // (pixels_in), then as the image's base format keeps them (shape_for_base and store_lanes).
+  uint8_t from[4];
+  uint32_t n;
+  switch (format) {
+    case GL_RED: n = 1; from[0] = 0; from[1] = 4; from[2] = 4; from[3] = 5; break;
+    case GL_RG: n = 2; from[0] = 0; from[1] = 1; from[2] = 4; from[3] = 5; break;
+    case GL_RGB: n = 3; from[0] = 0; from[1] = 1; from[2] = 2; from[3] = 5; break;
+    case GL_BGR: n = 3; from[0] = 2; from[1] = 1; from[2] = 0; from[3] = 5; break;
+    case GL_RGBA: n = 4; from[0] = 0; from[1] = 1; from[2] = 2; from[3] = 3; break;
+    case GL_BGRA: n = 4; from[0] = 2; from[1] = 1; from[2] = 0; from[3] = 3; break;
+    case GL_LUMINANCE: n = 1; from[0] = from[1] = from[2] = 0; from[3] = 5; break;
+    case GL_LUMINANCE_ALPHA: n = 2; from[0] = from[1] = from[2] = 0; from[3] = 1; break;
+    default: return false;
+  }
+  switch (fi->base) {
+    case GL_RED: from[1] = from[2] = 4; from[3] = 5; break;
+    case GL_RG: from[2] = 4; from[3] = 5; break;
+    case GL_RGB: from[3] = 5; break;
+    case GL_RGBA: break;
+    case GL_ALPHA: from[0] = from[1] = from[2] = 4; break;
+    case GL_LUMINANCE: from[1] = from[2] = from[0]; from[3] = 5; break;
+    case GL_LUMINANCE_ALPHA: from[1] = from[2] = from[0]; break;
+    case GL_INTENSITY: from[1] = from[2] = from[3] = from[0]; break;
+    default: return false;
+  }
+  if (!valid_combination(format, type)) return false;      // (the long way says so)
+  if (w == 0 || h == 0 || d == 0) return false;
+  if (xo > image.w || w > image.w - xo || yo > image.h || h > image.h - yo || zo > image.d || d > image.d - zo) return false;
+  if (image.px.size() != uint64_t{image.w} * image.h * image.d * 4) return false;      // (pixels that are not there as bytes: a lazy image)
+  uint64_t row_bytes, slice_bytes, first;
+  store_layout(store, w, h, n, &row_bytes, &slice_bytes, &first);
+  const uint64_t total = first + (uint64_t{d} - 1) * slice_bytes + (uint64_t{h} - 1) * row_bytes + uint64_t{w} * n;
+  ByteBuffer raw(a_);
+  ConstByteView bytes;
+  const webgl::Buffer* pbo = gl_.buffer_at(gl_.pixel_unpack_);
+  if (pbo) {
+    if (at.address > pbo->data.size() || total > pbo->data.size() - at.address) [[unlikely]] {
+      error(GL_INVALID_OPERATION);
+      *failed = true;
+      return true;
+    }
+    bytes = pbo->data.view().subview(at.address, total);
+  } else {
+    if (at.null()) return true;      // (nothing to store)
+    if (!raw.put_zeros(total) || !read_client(at, raw.writable_view())) [[unlikely]] {
+      error(GL_INVALID_OPERATION);
+      *failed = true;
+      return true;
+    }
+    bytes = raw.view();
+  }
+  ByteView px = image.px.writable_view();
+  for (uint32_t z = 0; z < d; ++z) {
+    for (uint32_t y = 0; y < h; ++y) {
+      // (a row of the source and the row of the image it fills: both inside their bytes - `total` and the image's size, checked above)
+      const ConstByteView source = bytes.subview(first + uint64_t{z} * slice_bytes + uint64_t{y} * row_bytes, uint64_t{w} * n);
+      ByteView target = px.subview(((uint64_t{zo} + z) * image.h + yo + y) * image.w * 4 + uint64_t{xo} * 4, uint64_t{w} * 4);
+      const uint8_t* p = source.data();
+      uint8_t* q = target.data();
+      for (uint32_t x = 0; x < w; ++x, p += n, q += 4) {
+        uint8_t c[6] = {0, 0, 0, 0, 0, 255};
+        for (uint32_t k = 0; k < n; ++k) c[k] = p[k];
+        q[0] = c[from[0]];
+        q[1] = c[from[1]];
+        q[2] = c[from[2]];
+        q[3] = c[from[3]];
+      }
+    }
+  }
+  image.touched();
+  return true;
+}
+
 // Scale and bias, and the colour maps, when any of them is not at its default.
 void GlApi::pixels_transfer(ArrayView<float> rgba) {
   bool scaled = fx_.map_color;

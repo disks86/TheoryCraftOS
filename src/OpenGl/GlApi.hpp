@@ -295,6 +295,12 @@ class GlApi {
   } unpack_, pack_;
   bool pixels_in(uint32_t w, uint32_t h, uint32_t d, uint32_t format, uint32_t type, UserPtr at, ByteBuffer* rgba_float, const PixelStore& store);
   void pixels_transfer(ArrayView<float> rgba);
+  // Client pixels of 8-bit channels into an image of 8-bit channels, byte for byte: what pixels_in, pixels_transfer and store_floats give for them -
+  // each byte to a float and back is the byte - without a float for every channel of every texel (a program that fills a volume texture several
+  // times a second spent most of each upload there). True when it stored them or failed (`failed`, the error raised); false: not such pixels, the
+  // caller goes the long way.
+  bool pixels_direct(webgl::Image& image, uint32_t xo, uint32_t yo, uint32_t zo, uint32_t w, uint32_t h, uint32_t d, uint32_t format, uint32_t type, UserPtr at,
+                     const PixelStore& store, bool* failed);
   bool pixels_in_bitmap(uint32_t w, uint32_t h, UserPtr at, ByteView out);      // a bitmap by the unpack state, to rows of (w + 7) / 8 bytes, tightly packed
   void fragment_rect(int32_t x, int32_t y, uint32_t w, uint32_t h, ConstByteView rgba, ConstByteView depth, float zoom_x, float zoom_y, float z);
   static void store_layout(const PixelStore& s, uint32_t w, uint32_t h, uint32_t bytes_per_pixel, uint64_t* row_bytes, uint64_t* slice_bytes, uint64_t* first_byte);

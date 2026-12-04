@@ -1419,6 +1419,20 @@ struct LayoutHash {
   // (`size` bytes at `bytes`: the caller's range of a buffer's or the indices' bytes, read a word at a time)
   void bytes(const uint8_t* bytes, uint64_t size) {
     word(size);
+    // (a long range - a draw's vertices - goes through four sums that do not wait for each other, 32 bytes a round, and the sums are then fed in: a
+    // draw whose buffer was written again with the same bytes is known by reading them, which this is most of)
+    if (size >= 64) {
+      uint64_t sums[4] = {0x9E3779B185EBCA87ull, 0xC2B2AE3D27D4EB4Full, 0x165667B19E3779F9ull, 0x85EBCA77C2B2AE63ull};
+      for (; size >= 32; bytes += 32, size -= 32) {
+        uint64_t v[4];
+        __builtin_memcpy(v, bytes, 32);
+        for (int i = 0; i < 4; ++i) {
+          const uint64_t mixed = sums[i] + v[i] * 0xC2B2AE3D27D4EB4Full;
+          sums[i] = ((mixed << 31) | (mixed >> 33)) * 0x9E3779B185EBCA87ull;
+        }
+      }
+      for (const uint64_t sum : sums) word(sum);
+    }
     for (; size >= 8; bytes += 8, size -= 8) {
       uint64_t v;
       __builtin_memcpy(&v, bytes, 8);
@@ -1431,6 +1445,42 @@ struct LayoutHash {
     }
   }
 };
+}  // namespace
+
+namespace {
+// A normalized unsigned byte as the float it stands for (i / 255, as the division gives it).
+struct ByteFloats {
+  uint32_t bits[256];
+  constexpr ByteFloats() : bits() {
+    for (uint32_t i = 0; i < 256; ++i) bits[i] = __builtin_bit_cast(uint32_t, static_cast<float>(i) / 255.0f);
+  }
+};
+constexpr ByteFloats kByteFloats;
+
+// One element of a float attribute of N components into its four lanes (the components, then 0, 0, 1). `from` has N floats, `to` room for four
+// lanes: the callers' loops stay inside the buffer and the vertex data, which they checked (hw_draw_inner).
+template <uint32_t N>
+inline void float_lanes(const uint8_t* from, uint8_t* to) {
+  uint32_t lanes[4] = {0, 0, 0, 0x3F800000u};
+  __builtin_memcpy(lanes, from, N * 4);
+  __builtin_memcpy(to, lanes, 16);
+}
+// A half float's bits as the float's: an ordinary number is its sign, its exponent moved to the float's bias and its fraction at the top of the
+// float's (the same as shader::half_to_float, which the zeros, the numbers below the least ordinary one, the infinities and the NaNs go to).
+inline uint32_t half_bits(uint16_t h) {
+  const uint32_t exponent = (h >> 10) & 31u;
+  if (exponent - 1u < 30u) return (uint32_t{h} & 0x8000u) << 16 | (exponent + 112u) << 23 | (uint32_t{h} & 0x3FFu) << 13;
+  return f2u(shader::half_to_float(h));
+}
+// ... and one element of a half float attribute of N components, as float_lanes.
+template <uint32_t N>
+inline void half_lanes(const uint8_t* from, uint8_t* to) {
+  uint16_t halves[N];
+  __builtin_memcpy(halves, from, N * 2);
+  uint32_t lanes[4] = {0, 0, 0, 0x3F800000u};
+  for (uint32_t i = 0; i < N; ++i) lanes[i] = half_bits(halves[i]);
+  __builtin_memcpy(to, lanes, 16);
+}
 }  // namespace
 
 GlContext::HwVertexEntry* GlContext::hw_vertex_find_stamped(const uint64_t stamps[2]) {
@@ -1687,6 +1737,8 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     return rebased < 0 ? 0 : rebased;
   };
   List<int64_t> tris(a_);
+  // (room for the draw's indices at once: a list or strip of triangles has no more vertices than three an index)
+  if (count > 0 && !tris.reserve(uint64_t{static_cast<uint32_t>(count)} < kMaxAccelVertices ? uint64_t{static_cast<uint32_t>(count)} : kMaxAccelVertices)) return no("out of memory");
   // (flat varyings take the last vertex's value on the device; with GL_FIRST_VERTEX_CONVENTION the first vertex is moved to the end, which keeps the winding)
   bool any_flat = false;
   for (const VaryingLink& l : p.links) any_flat = any_flat || l.flat;
@@ -1945,6 +1997,21 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
       // (which element of its array vertex or instance `e` reads: the draw's index, or the instance's number over the divisor after the base instance)
       const uint32_t divisor = per_inst ? attribs[k]->divisor : 1u;
       const auto element = [&](uint64_t e) -> uint32_t { return per_inst ? static_cast<uint32_t>(e) / divisor + desktop.base_instance : static_cast<uint32_t>(tris[e]); };
+      // (the same for a whole loop: `body(to, i)` with where element e's lanes go and which element of the array it reads - the choice between
+      // vertices and instances made once, not for each element)
+      const ArrayView<const int64_t> order = tris.view();
+      const uint32_t base_instance = desktop.base_instance;
+      const auto each = [&](auto&& body) {
+        uint8_t* to = first_lane;
+        if (per_inst) {
+          for (uint64_t e = 0; e < count_k; ++e, to += step) body(to, static_cast<uint32_t>(e) / divisor + base_instance);
+        } else {
+          for (const int64_t index : order.first(count_k)) {
+            body(to, static_cast<uint32_t>(index));
+            to += step;
+          }
+        }
+      };
       const auto put = [&](uint64_t e, const uint32_t lanes[4]) { __builtin_memcpy(first_lane + e * step, lanes, 16); };
       if (!attribs[k]) {
         if (t.attributes[k].slot != kTgsiVertexId) continue;      // (zeros)
@@ -1987,26 +2054,38 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
       const uint32_t comps = at.size < 4 ? at.size : 4u;
       const uint32_t one = f2u(1.0f);
       if (at.type == 0x1406 && !at.bgra) {      // GL_FLOAT: the components as they are, then 0, 0, 1
-        for (uint64_t e = 0; e < count_k; ++e) {
-          uint32_t lanes[4] = {0, 0, 0, one};
-          __builtin_memcpy(lanes, source + uint64_t{element(e)} * stride, uint64_t{comps} * 4);
-          put(e, lanes);
+        // (a loop for each number of components: the copy is of a fixed size)
+        switch (comps) {
+          case 1: each([&](uint8_t* to, uint32_t i) { float_lanes<1>(source + uint64_t{i} * stride, to); }); break;
+          case 2: each([&](uint8_t* to, uint32_t i) { float_lanes<2>(source + uint64_t{i} * stride, to); }); break;
+          case 3: each([&](uint8_t* to, uint32_t i) { float_lanes<3>(source + uint64_t{i} * stride, to); }); break;
+          default: each([&](uint8_t* to, uint32_t i) { float_lanes<4>(source + uint64_t{i} * stride, to); }); break;
         }
       } else if (at.type == 0x140B && !at.bgra) {      // GL_HALF_FLOAT
-        for (uint64_t e = 0; e < count_k; ++e) {
-          uint16_t halves[4] = {0, 0, 0, 0};
-          __builtin_memcpy(halves, source + uint64_t{element(e)} * stride, uint64_t{comps} * 2);
-          uint32_t lanes[4] = {0, 0, 0, one};
-          for (uint32_t i = 0; i < comps; ++i) lanes[i] = f2u(shader::half_to_float(halves[i]));
-          put(e, lanes);
+        switch (comps) {
+          case 1: each([&](uint8_t* to, uint32_t i) { half_lanes<1>(source + uint64_t{i} * stride, to); }); break;
+          case 2: each([&](uint8_t* to, uint32_t i) { half_lanes<2>(source + uint64_t{i} * stride, to); }); break;
+          case 3: each([&](uint8_t* to, uint32_t i) { half_lanes<3>(source + uint64_t{i} * stride, to); }); break;
+          default: each([&](uint8_t* to, uint32_t i) { half_lanes<4>(source + uint64_t{i} * stride, to); }); break;
         }
       } else if (at.type == 0x1401 && at.normalized) {      // GL_UNSIGNED_BYTE, normalized (colours; GL_BGRA puts red and blue the other way round)
-        for (uint64_t e = 0; e < count_k; ++e) {
-          const uint8_t* bytes = source + uint64_t{element(e)} * stride;
-          uint32_t lanes[4] = {0, 0, 0, one};
-          for (uint32_t i = 0; i < comps; ++i) lanes[i] = f2u(static_cast<float>(bytes[i]) / 255.0f);
-          if (at.bgra) { const uint32_t r = lanes[0]; lanes[0] = lanes[2]; lanes[2] = r; }
-          put(e, lanes);
+        // (four bytes of an element: the common colour, each byte's float from a table; the lanes in the order the array has them, or with red and blue
+        // the other way round)
+        if (comps == 4) {
+          const uint32_t red = at.bgra ? 2 : 0, blue = at.bgra ? 0 : 2;
+          each([&](uint8_t* to, uint32_t i) {
+            const uint8_t* bytes = source + uint64_t{i} * stride;
+            const uint32_t lanes[4] = {kByteFloats.bits[bytes[red]], kByteFloats.bits[bytes[1]], kByteFloats.bits[bytes[blue]], kByteFloats.bits[bytes[3]]};
+            __builtin_memcpy(to, lanes, 16);
+          });
+        } else {
+          for (uint64_t e = 0; e < count_k; ++e) {
+            const uint8_t* bytes = source + uint64_t{element(e)} * stride;
+            uint32_t lanes[4] = {0, 0, 0, one};
+            for (uint32_t i = 0; i < comps; ++i) lanes[i] = kByteFloats.bits[bytes[i]];
+            if (at.bgra) { const uint32_t r = lanes[0]; lanes[0] = lanes[2]; lanes[2] = r; }
+            put(e, lanes);
+          }
         }
       } else {
         for (uint64_t e = 0; e < count_k; ++e) {

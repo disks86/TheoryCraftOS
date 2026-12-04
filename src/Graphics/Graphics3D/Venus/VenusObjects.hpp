@@ -122,6 +122,10 @@ class VenusImage final : public IImage {
 
  private:
   uint32_t stage(ArrayView<const uint32_t> pixels);
+  // The words of `count` layers of a level written behind the submits still running, without waiting for them (VenusDevice::stage_image_write): for an
+  // image of 32-bit texels kept as the words are, or with red and blue exchanged. False: not such an image, or the device's staging memory is in use -
+  // the caller writes the waiting way.
+  bool write_behind(uint32_t level, uint32_t first_layer, uint32_t count, ArrayView<const uint32_t> pixels);
   bool unstage(ArrayView<uint32_t> out);
   bool stage_wide(ArrayView<const Vec4> pixels);
   bool unstage_wide(ArrayView<Vec4> out);

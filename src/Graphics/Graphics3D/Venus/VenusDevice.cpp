@@ -18,6 +18,7 @@
 
 // The Venus device's resources: the device itself, formats, buffers, images and their CPU transfers, samplers, presentation (VenusDevice.hpp). Pipelines are in
 // VenusPipeline.cpp, the command replay in VenusSubmit.cpp.
+#include "Utility/AllocatedView.hpp"
 #include "Graphics/Graphics3D/Venus/VenusDevice.hpp"
 #include "GpuScheduler/GpuThread.hpp"
 #include <new>
@@ -1460,9 +1461,24 @@ bool VenusImage::transferable(uint32_t level, uint32_t layer, uint64_t count) co
   return count == uint64_t{mip_extent(desc_.extent.width, level)} * mip_extent(desc_.extent.height, level);
 }
 
+bool VenusImage::write_behind(uint32_t level, uint32_t first_layer, uint32_t count, ArrayView<const uint32_t> pixels) {
+  if (is_packed32_format(desc_.format) || is_wide_format(desc_.format) || is_compressed_format(desc_.format) || desc_.format == Format::D32Float) return false;
+  const VkBufferImageCopy region = copy_region(level, first_layer, mip_extent(desc_.extent.width, level), count);
+  if (!swap_rb_) return device_.stage_image_write(image_, region, words_as_bytes(pixels));
+  ArrayView<uint32_t> exchanged = allocate_view<uint32_t>(device_.allocator(), pixels.size());
+  if (exchanged.empty()) [[unlikely]] return false;
+  uint64_t i = 0;
+  for (const uint32_t p : pixels) exchanged[i++] = (p & 0xFF00FF00u) | ((p & 0xFF) << 16) | ((p >> 16) & 0xFF);
+  const bool staged = device_.stage_image_write(image_, region, words_as_bytes(ArrayView<const uint32_t>(exchanged)));
+  release_view(device_.allocator(), exchanged);
+  return staged;
+}
+
 bool VenusImage::write_subresource(uint32_t level, uint32_t layer, ArrayView<const uint32_t> pixels) {
   kernel::ScopedMutex staged(device_.staging_lock());   // (the staging buffer is the device's: one transfer at a time)
   if (!transferable(level, layer, pixels.size()) || is_wide_format(desc_.format)) return false;
+  // (a texture a program changes again and again - a volume it fills several times a second - would wait here each time for everything queued)
+  if (write_behind(level, layer, 1, pixels)) return true;
   const uint32_t width = mip_extent(desc_.extent.width, level);
   return stage(pixels) != 0 && copy(true, level, layer, width);
 }
@@ -1471,6 +1487,7 @@ bool VenusImage::write_subresources(uint32_t level, uint32_t first_layer, uint32
   kernel::ScopedMutex staged(device_.staging_lock());   // (the staging buffer is the device's: one transfer at a time)
   if (count == 0 || pixels.size() % count || first_layer >= level_layers(level) || count > level_layers(level) - first_layer) return false;
   if (!transferable(level, first_layer, pixels.size() / count) || is_wide_format(desc_.format)) return false;
+  if (write_behind(level, first_layer, count, pixels)) return true;
   const uint32_t width = mip_extent(desc_.extent.width, level);
   return stage(pixels) != 0 && copy(true, level, first_layer, width, count);
 }

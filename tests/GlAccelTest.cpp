@@ -431,6 +431,103 @@ static void test_vertex_data_kept() {
 static uint32_t quad_buffer(GlContext& gl, uint32_t prog, float z);
 static void set_vec4(GlContext& gl, uint32_t prog, const char* name, float r, float g, float b, float al);
 
+// The vertex data the device is given for each kind of array: floats and half floats of one to four components, normalized bytes of three and four,
+// read by the draw's indices - every value, against the rule (the components, then 0, 0, 1).
+static void test_attribute_kinds() {
+  TestAllocator a;
+  FakeAccel fake;
+  set_accelerator(&fake);
+  {
+    GlContext gl(a, true, 64, 64, noaa());      // (half float arrays: WebGL 2)
+    const uint32_t prog = make_program(gl, kVs, kFs);
+    gl.use_program(prog);
+    // three vertices of 24 bytes: the position (two floats), then 16 bytes the colour array reads in each kind
+    struct Vertex {
+      float pos[2];
+      uint8_t data[16];
+    };
+    static_assert(sizeof(Vertex) == 24);
+    Vertex verts[3] = {{{-1, -1}, {}}, {{1, -1}, {}}, {{-1, 1}, {}}};
+    const uint32_t buf = gl.create_buffer();
+    gl.bind_buffer(0x8892, buf);
+    const int32_t pl = gl.get_attrib_location(prog, "pos"), cl = gl.get_attrib_location(prog, "col");
+    gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+    gl.enable_vertex_attrib(static_cast<uint32_t>(cl), true);
+    const uint32_t ib = gl.create_buffer();
+    gl.bind_buffer(0x8893, ib);
+    const uint16_t order[3] = {2, 0, 1};
+    gl.buffer_data(0x8893, ConstByteView(reinterpret_cast<const uint8_t*>(order), sizeof order), 0, 0x88E4);
+    gl.clear_color(0, 0, 0, 1);
+    gl.clear(0x4000 | 0x100);
+    // (what the device got for the colour of the draw's vertex `v`: its lanes come first in a vertex, the position's after)
+    const auto lanes = [&](uint32_t v) { return &fake.all_vertices[v * 8]; };
+    const auto draw = [&](int32_t size, uint32_t type, bool normalized) {
+      gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(verts), sizeof verts), 0, 0x88E4);
+      gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 2, 0x1406, false, 24, 0, false);
+      gl.vertex_attrib_pointer(static_cast<uint32_t>(cl), size, type, normalized, 24, 8, false);
+      const int draws = fake.draws;
+      gl.draw_elements(4, 3, 0x1403, 0, 1);
+      return gl.get_error() == 0 && fake.draws == draws + 1 && fake.last_count == 3 && fake.vertex_bytes == 3 * 2 * 16;
+    };
+    // floats
+    for (int32_t size = 1; size <= 4; ++size) {
+      for (uint32_t v = 0; v < 3; ++v) {
+        const float values[4] = {0.25f + static_cast<float>(v), -1.5f, 1e-30f, 7.0f};
+        memcpy(verts[v].data, values, 16);
+      }
+      CHECK(draw(size, 0x1406, false));
+      bool right = true;
+      for (uint32_t k = 0; k < 3; ++k) {
+        const uint32_t v = order[k];
+        const float want[4] = {0.25f + static_cast<float>(v), size > 1 ? -1.5f : 0.0f, size > 2 ? 1e-30f : 0.0f, size > 3 ? 7.0f : 1.0f};
+        right = right && memcmp(lanes(k), want, 16) == 0;
+      }
+      CHECK(right);
+    }
+    // half floats: ordinary numbers, zero and minus zero, the least number there is, the largest, infinity
+    const uint16_t halves[3][4] = {{0x3C00, 0xC100, 0x0000, 0x7BFF}, {0x8000, 0x0001, 0x03FF, 0x0400}, {0x7C00, 0xFC00, 0x3555, 0x4248}};
+    const float half_values[3][4] = {{1.0f, -2.5f, 0.0f, 65504.0f}, {-0.0f, 5.960464477539063e-8f, 6.097555160522461e-5f, 6.103515625e-5f}, {__builtin_inff(), -__builtin_inff(), 0.333251953125f, 3.140625f}};
+    for (int32_t size = 1; size <= 4; ++size) {
+      for (uint32_t v = 0; v < 3; ++v) memcpy(verts[v].data, halves[v], 8);
+      CHECK(draw(size, 0x140B, false));
+      bool right = true;
+      for (uint32_t k = 0; k < 3; ++k) {
+        const uint32_t v = order[k];
+        float want[4] = {0, 0, 0, 1};
+        for (int32_t i = 0; i < size; ++i) want[i] = half_values[v][i];
+        right = right && memcmp(lanes(k), want, 16) == 0;
+      }
+      CHECK(right);
+    }
+    {      // (a NaN stays one)
+      for (uint32_t v = 0; v < 3; ++v) {
+        const uint16_t nan[4] = {0x7E00, 0x3C00, 0, 0};
+        memcpy(verts[v].data, nan, 8);
+      }
+      CHECK(draw(2, 0x140B, false));
+      CHECK(lanes(0)[0] != lanes(0)[0] && lanes(0)[1] == 1.0f && lanes(0)[2] == 0.0f && lanes(0)[3] == 1.0f);
+    }
+    // normalized bytes: three, four
+    for (int32_t size = 3; size <= 4; ++size) {
+      for (uint32_t v = 0; v < 3; ++v) {
+        const uint8_t bytes[4] = {static_cast<uint8_t>(v * 100), 255, 1, 128};
+        memcpy(verts[v].data, bytes, 4);
+      }
+      CHECK(draw(size, 0x1401, true));
+      bool right = true;
+      for (uint32_t k = 0; k < 3; ++k) {
+        const uint32_t v = order[k];
+        const float want[4] = {static_cast<float>(v * 100) / 255.0f, 1.0f, 1.0f / 255.0f, size > 3 ? 128.0f / 255.0f : 1.0f};
+        right = right && memcmp(lanes(k), want, 16) == 0;
+      }
+      CHECK(right);
+    }
+    CHECK(gl.hardware_stats().cpu_draws == 0);
+  }
+  set_accelerator(nullptr);
+  CHECK(a.live == 0);
+}
+
 // Vertices that are new each frame (a buffer the program fills again and again): after a few frames their bytes are no longer read to look for an entry,
 // the frame's other draws of them still take what the first laid out, and the device is given the new values every time. When the buffer stops changing
 // they are found and kept like any others again.
@@ -2689,6 +2786,7 @@ int main() {
   test_depth_only_framebuffer();
   test_hardware_draw_and_readback();
   test_vertex_data_kept();
+  test_attribute_kinds();
   test_vertex_data_new_each_frame();
   test_vertex_data_makes_room();
   test_texture_answers_kept();

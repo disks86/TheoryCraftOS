@@ -21,6 +21,7 @@
 // and the GL ones (src/WebGl/AccelConformance.cpp) against the CPU renderer in seconds, without QEMU. What runs in the guest differs only below the table (the
 // Venus protocol); tests/venus_qemu.sh checks that part. Skips (passes) when the host has no Vulkan 1.3 device.
 // VENUS_SCENE=<text>: only the scenes whose name contains it.
+#include <vector>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -104,6 +105,56 @@ int main() {
                     memcmp(screen.pixels, px, sizeof px) == 0;
     if (!ok) printf("FAILED present\n"), ++g_failed;
     if (image) device.destroy_image(image);
+  }
+  // An image of 32-bit texels written again and again: the writes go behind what is queued without waiting (VenusImage::write_behind), each read gives
+  // the write before it, in both byte orders, for a level of a mipmapped image and for a layer of an array - and one too large for the staging memory
+  // goes the waiting way and is right too.
+  {
+    bool ok = true;
+    for (const graphics::Format format : {graphics::Format::B8G8R8A8Unorm, graphics::Format::R8G8B8A8Unorm}) {
+      graphics::ImageDesc desc{{32, 16}, format, graphics::kImageSampled | graphics::kImageColorAttachment};
+      graphics::IImage* image = device.create_image(desc);
+      uint32_t px[32 * 16], back[32 * 16];
+      for (uint32_t round = 0; round < 6 && image && ok; ++round) {
+        for (uint32_t i = 0; i < 32 * 16; ++i) px[i] = 0xFF000000u | (round * 0x010203u + i * 0x040201u);
+        ok = image->write_pixels(ArrayView<const uint32_t>(px, 32 * 16));
+        // (every other round a second write before the read: the last one is what the image holds)
+        if (ok && (round & 1)) {
+          for (uint32_t& p : px) p ^= 0x00FFFFFFu;
+          ok = image->write_pixels(ArrayView<const uint32_t>(px, 32 * 16));
+        }
+        memset(back, 0, sizeof back);
+        ok = ok && image->read_pixels(ArrayView<uint32_t>(back, 32 * 16)) && memcmp(px, back, sizeof px) == 0;
+      }
+      ok = ok && image != nullptr;
+      if (image) device.destroy_image(image);
+    }
+    {
+      graphics::ImageDesc desc{{16, 16}, graphics::Format::R8G8B8A8Unorm, graphics::kImageSampled};
+      desc.kind = graphics::TextureKind::Texture2DArray;
+      desc.layers = 3;
+      desc.mip_levels = 3;
+      graphics::IImage* image = device.create_image(desc);
+      uint32_t px[8 * 8], back[8 * 8];
+      for (uint32_t layer = 0; layer < 3 && image && ok; ++layer) {
+        for (uint32_t i = 0; i < 64; ++i) px[i] = 0xFF000000u | (layer << 16) | i;
+        ok = image->write_subresource(1, layer, ArrayView<const uint32_t>(px, 64));
+      }
+      for (uint32_t layer = 0; layer < 3 && image && ok; ++layer) {
+        ok = image->read_subresource(1, layer, ArrayView<uint32_t>(back, 64));
+        for (uint32_t i = 0; i < 64 && ok; ++i) ok = back[i] == (0xFF000000u | (layer << 16) | i);
+      }
+      ok = ok && image != nullptr;
+      if (image) device.destroy_image(image);
+    }
+    {
+      graphics::IImage* image = device.create_image({{1024, 1024}, graphics::Format::B8G8R8A8Unorm, graphics::kImageSampled});
+      std::vector<uint32_t> px(1024 * 1024), back(1024 * 1024);
+      for (uint32_t i = 0; i < 1024 * 1024; ++i) px[i] = 0xFF000000u | (i * 7u & 0xFFFFFFu);
+      ok = ok && image && image->write_pixels(ArrayView<const uint32_t>(px.data(), px.size())) && image->read_pixels(ArrayView<uint32_t>(back.data(), back.size())) && px == back;
+      if (image) device.destroy_image(image);
+    }
+    if (!ok) printf("FAILED image writes behind the queue\n"), ++g_failed;
   }
   // a constant colour drawn into a target of each format and read back (the device's own transfers and formats, without the Direct3D layer)
   {

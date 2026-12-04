@@ -219,8 +219,16 @@ bool WebGlAccelerator::write_level(uint32_t handle, uint32_t level, uint32_t lay
   }
   ArrayView<uint32_t> scratch = allocate_view<uint32_t>(allocator_, texels);
   if (scratch.empty()) [[unlikely]] return false;
-  for (uint64_t i = 0; i < texels; ++i)   // 0xAARRGGBB
-    scratch[i] = (uint32_t{data[i * 4 + 3]} << 24) | (uint32_t{data[i * 4]} << 16) | (uint32_t{data[i * 4 + 1]} << 8) | data[i * 4 + 2];
+  // 0xAARRGGBB of the bytes R, G, B, A: a texel's four bytes as one word (A at the top, R at the bottom on this machine's byte order) with red and blue
+  // exchanged - a word at a time where the bytes are aligned as words (an image's pixels are), a byte at a time otherwise. A program that changes a
+  // texture many times a second is here for every level each time.
+  if (ArrayView<const uint32_t> words; data.try_cast<const uint32_t>(&words) && words.size() == texels) {
+    uint64_t i = 0;
+    for (const uint32_t v : words) scratch[i++] = (v & 0xFF00FF00u) | ((v & 0xFFu) << 16) | ((v >> 16) & 0xFFu);
+  } else {
+    for (uint64_t i = 0; i < texels; ++i)
+      scratch[i] = (uint32_t{data[i * 4 + 3]} << 24) | (uint32_t{data[i * 4]} << 16) | (uint32_t{data[i * 4 + 1]} << 8) | data[i * 4 + 2];
+  }
   ok = t->image->write_subresource(level, layer, scratch);
   release_view(allocator_, scratch);
   return ok;
