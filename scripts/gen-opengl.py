@@ -83,13 +83,14 @@ FOLLOWED.update({
     "glDrawBuffers": "gl_track_draw_buffers((int32_t)a0, (const uint32_t *)a1);", "glDrawBuffer": "gl_track_draw_buffer((uint32_t)a0);",
     "glReadBuffer": "gl_track_read_buffer((uint32_t)a0);",
     "glDeleteTextures": "gl_track_delete_attached(1, (int32_t)a0, (const uint32_t *)a1);", "glDeleteRenderbuffers": "gl_track_delete_attached(2, (int32_t)a0, (const uint32_t *)a1);",
-    "glPopAttrib": "gl_track_pop_attrib();", "glTexParameteri": "gl_track_tex_parameter((uint32_t)a1);", "glTexParameterf": "gl_track_tex_parameter((uint32_t)a1);",
+    "glPopAttrib": "gl_track_pop_attrib();", "glActiveTexture": "gl_track_active_texture((uint32_t)a0);", "glBindTexture": "gl_track_bind_texture((uint32_t)a0, (uint32_t)a1);",
+    "glBindTextures": "gl_track_tex_off();", "glBindTextureUnit": "gl_track_tex_off();", "glCreateTextures": "gl_track_tex_off();", "glTexParameteri": "gl_track_tex_parameter((uint32_t)a1);", "glTexParameterf": "gl_track_tex_parameter((uint32_t)a1);",
     "glBindBufferBase": "gl_track_bind_indexed((uint32_t)a0, (uint32_t)a2);", "glBindBufferRange": "gl_track_bind_indexed((uint32_t)a0, (uint32_t)a2);",
     "glMapBufferRange": "{ void *own = gl_track_map_range((uint32_t)a0, (int64_t)a1, (int64_t)a2, (uint32_t)a3); if (own) return own; }",
     "glMapBuffer": "{ void *own = gl_track_map_whole((uint32_t)a0, (uint32_t)a1); if (own) return own; }",
     "glUnmapBuffer": "if (gl_track_unmap((uint32_t)a0)) return 1;", "glUnmapNamedBuffer": "if (gl_track_unmap_named((uint32_t)a0)) return 1;",
     "glMapNamedBufferRange": "gl_track_map((uint32_t)a3); gl_track_buffer_named((uint32_t)a0);", "glMapNamedBuffer": "gl_track_buffer_named((uint32_t)a0);",
-    "glBufferData": "gl_track_buffer_define((uint32_t)a0);", "glBufferStorage": "gl_track_buffer_define((uint32_t)a0);",
+    "glBufferData": "gl_track_buffer_data((uint32_t)a0, (int64_t)a1, a2, (uint32_t)a3);", "glBufferStorage": "gl_track_buffer_define((uint32_t)a0);",
     "glBufferSubData": "gl_track_buffer_write((uint32_t)a0, (int64_t)a1, (int64_t)a2, a3);",
     "glNamedBufferData": "gl_track_buffer_named((uint32_t)a0);", "glNamedBufferStorage": "gl_track_buffer_named((uint32_t)a0);",
     "glNamedBufferSubData": "gl_track_buffer_named((uint32_t)a0);", "glFlushMappedNamedBufferRange": "gl_track_buffer_named((uint32_t)a0);",
@@ -99,7 +100,7 @@ FOLLOWED.update({
     "glGetBufferPointerv": "{ void *own; if (a2 && a1 == 0x88BDu && gl_track_buffer_pointer((uint32_t)a0, &own)) { *a2 = own; return; } }",
     "glCheckFramebufferStatus": "{ uint32_t remembered; if (gl_track_status_get((uint32_t)a0, &remembered)) return (GLenum)remembered; }"})
 # What a command does once the kernel has answered (the result is `r`).
-ANSWERED = {"glCheckFramebufferStatus": "gl_track_status_put((uint32_t)a0, (uint32_t)r);", "glGenFramebuffers": "gl_track_made(0, (int32_t)a0, (const uint32_t *)a1);",
+ANSWERED = {"glCheckFramebufferStatus": "gl_track_status_put((uint32_t)a0, (uint32_t)r);", "glGenTextures": "gl_track_made(2, (int32_t)a0, (const uint32_t *)a1);", "glGenFramebuffers": "gl_track_made(0, (int32_t)a0, (const uint32_t *)a1);",
             "glGenBuffers": "gl_track_made(1, (int32_t)a0, (const uint32_t *)a1);", "glCreateBuffers": "gl_track_made(1, (int32_t)a0, (const uint32_t *)a1);"}
 # The status of a framebuffer object is remembered (gl_track_status_get) while nothing happened that could change it. These commands are known to leave
 # framebuffer objects and the images attached to them as they are - what is drawn, how it is drawn, queries, buffers, programs, the fixed-function state -
@@ -120,8 +121,13 @@ STATUS_KEEPERS = re.compile(r"^gl(" + "|".join([
     "VertexArrayElementBuffer", "BindVertexBuffer", "VertexBindingDivisor", "TransformFeedbackVaryings", "UniformBlockBinding"]) + ")")
 # (they hold the status too, with what they do to what the library follows; these two renew the epoch as well: an image went)
 STATUS_FOLLOWED_RENEW = {"glDeleteTextures", "glDeleteRenderbuffers"}
+# Commands that give the texture bound to their target (the first argument) new images: only the statuses of framebuffer objects with it attached go.
+TEXTURE_DEFINERS = re.compile(r"^gl((Compressed|Copy)?TexImage[123]D|TexImage[23]DMultisample|TexStorage[123]D|TexStorage[23]DMultisample|GenerateMipmap)$")
+FOLLOWED.update({})
 def followed(c):
     statements = []
+    if TEXTURE_DEFINERS.match(c.name) and c.name not in FOLLOWED:
+        return ["gl_track_texture_defined((uint32_t)a0);"]
     if c.name in FOLLOWED:
         statements.append(FOLLOWED[c.name])
     elif c.name in POINTER_STORED or c.name == "glInterleavedArrays":      # an array set at a pointer
@@ -434,7 +440,9 @@ KEEPS_TEXTURES = re.compile(r"^gl(Draw(Arrays|Elements|RangeElements)(Instanced)
                             r"DepthRangef?|PolygonOffset|Stencil(Func|Op|Mask)(Separate)?|BindFramebuffer|DrawBuffers?|ReadBuffer|"
                             # (attaching changes the framebuffer, not the texture; a buffer's bytes are no texture's until a command that is not listed here reads them)
                             r"FramebufferTexture2D|FramebufferRenderbuffer|CheckFramebufferStatus|BufferData|BufferSubData|GetBufferParameteriv|"
-                            r"VertexAttrib[1-4]fv?|ColorMaski|ClearColor|ClearDepthf?|ClearStencil)$")
+                            r"VertexAttrib[1-4]fv?|ColorMaski|ClearColor|ClearDepthf?|ClearStencil|"
+                            # (a clear on the device changes no answer; one on the CPU says so itself: GlContext::clear)
+                            r"Clear)$")
 
 def op_flags(name, versions, removed, new_commands):
     flags = 0

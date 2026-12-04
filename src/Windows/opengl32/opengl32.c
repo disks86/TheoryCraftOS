@@ -126,11 +126,12 @@ void *gl_client_alloc(uint64_t bytes) { return bytes && bytes <= (SIZE_T)-1 ? He
 void gl_client_free(void *memory) {
   if (memory) HeapFree(GetProcessHeap(), 0, memory);
 }
-/* Two contexts share their objects: a buffer one writes the other's copy of it would not see, so neither copies buffers (GlTrack.maps_off). */
+/* Two contexts share their objects: a buffer one writes the other's copy of it would not see, so neither copies buffers (GlTrack.maps_off); a texture one
+ * gives a new image may be attached to the other's framebuffer object, so neither remembers statuses or follows texture bindings (status_off, tex_off). */
 static void tracks_share(ULONG a, ULONG b) {
   GlTrack *first = track_of(a), *second = track_of(b);
-  if (first) first->maps_off = 1;
-  if (second) second->maps_off = 1;
+  if (first) first->maps_off = first->tex_off = first->status_off = 1;
+  if (second) second->maps_off = second->tex_off = second->status_off = 1;
 }
 
 #include "../../OpenGl/generated/GlEntries.inc"

@@ -73,6 +73,8 @@ void GlApi::glBindBuffer(GLenum target, GLuint buffer) {
 }
 
 void GlApi::buffer_data_named(uint32_t object, int64_t size, UserPtr data, uint32_t usage) {
+  // (GL_STREAM_DRAW ... GL_DYNAMIC_COPY: three frequencies of three kinds; anything else is no usage)
+  if (usage < GL_STREAM_DRAW || usage > GL_DYNAMIC_COPY || (usage & 3) == 3) { error(GL_INVALID_ENUM); return; }
   if (size < 0) { error(GL_INVALID_VALUE); return; }
   webgl::Buffer* b = gl_.buffer_at(object);
   if (!b) { error(GL_INVALID_OPERATION); return; }

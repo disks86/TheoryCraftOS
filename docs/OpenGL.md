@@ -74,13 +74,20 @@ of it the kernel's side of its draws.
     instead): the library remembers the names made.
   - `glCheckFramebufferStatus`: remembered for each set-up of a framebuffer object (attachments, draw buffers, read buffer: followed exactly) while no
     command ran that is not known to leave images and framebuffer objects alone (`STATUS_KEEPERS`; every other command renews `GlTrack.epoch`). A
-    framebuffer command the library does not follow turns this off for the context.
+    framebuffer command the library does not follow turns this off for the context, and so does sharing objects with another context.
+    A command that gives a texture new images (`glTexImage*`, `glCompressedTexImage*`, `glCopyTexImage*`, `glTexStorage*`, `glGenerateMipmap`:
+    `TEXTURE_DEFINERS`) forgets only the statuses of framebuffer objects that texture is attached to: the library follows the active unit and the texture
+    bound to each target of the first 32 units (`gl_track_bind_texture`, as OpenGL takes a bind: not a name first bound as another kind of texture, in a
+    core profile not a name `glGenTextures` did not give). Where it does not know the texture (a unit past those, `glBindTextureUnit` and the like) every
+    status goes, as before. A program that uploads one texture every few frames no longer asks the kernel for every status in the frame after.
   - `glMapBufferRange` / `glMapBuffer` for writing only (no read, persistent, coherent or explicit-flush bit) of the buffer bound to `GL_ARRAY_BUFFER` or
     `GL_ELEMENT_ARRAY_BUFFER`: a pointer into the library's own copy of the buffer (fetched once; kept right by sending `glBufferSubData` into it too and
     by dropping it on everything else that writes the buffer), and `glUnmapBuffer` queues the mapped range as a `glBufferSubData`. Not for a buffer ever
-    bound to a target OpenGL writes by itself, nor in a context that shares its objects.
+    bound to a target OpenGL writes by itself, nor in a context that shares its objects. `glBufferData` makes the copy anew from the size and the bytes
+    it is given (a program that gives a buffer new storage every frame before mapping it), so the mapping after it asks the kernel nothing - where the
+    call cannot fail: a usage OpenGL has, and not a buffer whose storage `glBufferStorage` fixed.
   - `glBufferData`, `glBufferSubData` and `glDrawBuffers` wait in the stream with a copy of their data, like the uniform arrays.
-  Unigine Heaven went from about 120 waited-for calls a frame to 13.
+  Unigine Heaven went from about 120 waited-for calls a frame to 13, and then to its own `glGetError` once a frame and a texture upload every few frames.
 - **Counts.** At the end of an autorun the kernel logs `autorun: opengl streams run by the worker N, by the programs' own calls M (K for a full queue)`.
 - Linux programs (`libEGL.so.1`) hand nothing over yet: their library sends every draw at once and waits for every stream.
 
@@ -329,6 +336,16 @@ below, 5.4 µs after; 55 to 74 frames a second). Work whose answer is the same a
   floats taken as they are and follow each other in the words and in the rows are one copy (`hw_const_runs`: about a hundred constants of a Heaven program
   in a handful of copies).
 - **Compressed blocks.** Whether an RGB DXT1 image has a texel the device would show transparent is read from its blocks once per version of the image.
+- **Command buffers.** The accelerator records into one of up to four command buffers (`WebGlAccelerator::take_commands`). A device that goes on with
+  a submit after `submit()` returned (Venus: its replay thread) still has the buffer just submitted, and beginning that buffer again waits for it - the
+  thread that draws would run one after the other with the device's thread, not beside it, at every batch and at every frame shown. After a submit the
+  recording goes into a buffer the device is done with; only with all four at the device does a begin wait, which bounds how far ahead the recording
+  runs. (Heaven: 74 to 82 frames a second; showing a frame from 1.55 ms to 0.15 ms.)
+
+What sets the frame time now (Heaven, 12 ms a frame): the program does its own work first, then sends the whole frame and calls `glGetError`, which must
+wait until the worker has drawn it (about 6.7 ms); nothing of the two overlaps. On top of that a thread that had to wait - for a lock, for the worker -
+often gets a core late: about 7 wake-ups a frame take over 0.2 ms (0.6 ms on average) although cores are idle, because a woken thread that finds no
+core marked idle queues behind a busy one until a tick (`kernel::enqueue_ready`). The swap's `WindowFromDC` waits about 1.5 ms a frame that way.
 
 Measured on virgl (QEMU, egl-headless): the 3D Test's GL cube went from 4.7 ms a frame on the CPU to 2.8 ms, of which 0.2 ms submitting and 2.6 ms bringing the
 picture back. `tests/windows/opengltest.c` passes on virgl as on the CPU (`WINETEST_GPU=virgl scripts/winetest.sh opengl32 own`).

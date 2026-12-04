@@ -147,7 +147,15 @@ class WebGlAccelerator final : public webgl::IAccelerator {
   List<UniquePointer<Program>> programs_;
   List<UniquePointer<Target>> targets_;
   List<UniquePointer<Texture>> textures_;
+  // The command buffer being recorded: one of command_pool_. A device that goes on with a submit after submit() returned (defer_completion) still has a
+  // submitted buffer's recording when the next draw comes, and beginning that buffer again waits for it - the thread that records would then run one after the
+  // other with the device's, not beside it. So after a submit the recording moves to a buffer the device is done with (take_commands), a new one while
+  // there are fewer than kCommandBuffers; only with all of them still at the device does a begin wait, which bounds how far the recording runs ahead.
   ICommandBuffer* commands_ = nullptr;
+  static constexpr uint32_t kCommandBuffers = 4;
+  ICommandBuffer* command_pool_[kCommandBuffers] = {};
+  uint32_t command_count_ = 0;
+  bool take_commands();
   // Draws and clears go into one command buffer, pass after pass (run_pass_on), submitted by flush_pending - when a read, write or destroy of something they
   // use comes, when a frame is shown, or after kMaxBatchedDraws. Their vertex data is one after the other in vertex_buffer_ (vertex_used_ bytes of it so far).
   bool flush_pending();

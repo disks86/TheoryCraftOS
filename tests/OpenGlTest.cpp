@@ -129,6 +129,7 @@ struct Fixture {
   explicit Fixture(bool core = false, bool accum = false, bool es = false) : surface(g_alloc, config(accum)), api(g_alloc, group, context(core, es)) {
     g_api = &api;
     g_track = GlTrack{};      // (a new context: nothing bound)
+    g_track.strict_names = core ? 1 : 0;      // (as opengl32.dll sets it for a core profile context)
     api.bind_surface(&surface);
     if (!core && !es) {
       glMatrixMode(GL_PROJECTION);
@@ -2666,6 +2667,30 @@ static void test_draw_tracking() {
 
 // What the library answers itself so that the program need not wait for the kernel: the framebuffer bindings, the status of a framebuffer object it has
 // seen set up, and mappings of buffers for writing. `g_submits` counts the streams sent: an answer of the library's own sends none.
+// A core profile context binds no texture name that glGenTextures did not give: the binding stays, and the image that follows is the bound texture's.
+static void test_status_in_a_core_profile() {
+  Fixture f(true);
+  GLuint fbo = 0, tex = 0;
+  glGenFramebuffers(1, &fbo);
+  glGenTextures(1, &tex);
+  glBindTexture(GL_TEXTURE_2D, tex);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+  CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+  uint64_t before = g_submits;
+  CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE && g_submits == before);
+  glBindTexture(GL_TEXTURE_2D, 777);      // (nobody's name: refused)
+  CHECK(glGetError() == GL_INVALID_OPERATION);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);      // (the attached texture's)
+  before = g_submits;
+  CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE && g_submits == before + 1);
+  GLint width = 0;
+  glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+  CHECK(width == 8);
+  CHECK(glGetError() == GL_NO_ERROR);
+}
+
 static void test_answers_without_the_kernel() {
   // ---- the bindings, and the status remembered
   {
@@ -2707,12 +2732,62 @@ static void test_answers_without_the_kernel() {
     CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == empty && g_submits == before);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
     CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE && g_submits == before);
-    // the image attached changes (another texture's too: the library does not know which is which): asked again, and the answer is the new one
+    // another texture's image changes: the status stays remembered (the library follows which texture is bound where)
     glGenTextures(1, &other);
     glBindTexture(GL_TEXTURE_2D, other);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glGenerateMipmap(GL_TEXTURE_2D);
     before = g_submits;
-    CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE && g_submits > before);
+    CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE && g_submits == before);
+    // the attached texture's image changes, bound on another unit: asked again
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    before = g_submits;
+    CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE && g_submits == before + 1);
+    CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE && g_submits == before + 1);
+    // a name bound as another kind of texture is refused and leaves the binding: the image that follows is the attached texture's
+    GLuint volume = 0;
+    glGenTextures(1, &volume);
+    glBindTexture(GL_TEXTURE_3D, volume);
+    CHECK(glGetError() == GL_NO_ERROR);
+    glBindTexture(GL_TEXTURE_2D, volume);
+    CHECK(glGetError() == GL_INVALID_OPERATION);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    before = g_submits;
+    CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE && g_submits == before + 1);
+    // ... and the volume's own image is nobody's attachment
+    glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA, 4, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    before = g_submits;
+    CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE && g_submits == before);
+    // a unit past the ones the library follows: it does not know the texture, and asks
+    glActiveTexture(GL_TEXTURE0 + 40);
+    if (glGetError() == GL_NO_ERROR) {
+      glBindTexture(GL_TEXTURE_2D, other);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+      before = g_submits;
+      CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE && g_submits == before + 1);
+    }
+    glActiveTexture(GL_TEXTURE0);
+    // a deleted texture's name given again is another texture: bound, defined, and the attached one's status stays
+    glDeleteTextures(1, &volume);
+    (void)glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    GLuint again = 0;
+    glGenTextures(1, &again);
+    glBindTexture(GL_TEXTURE_2D, again);
+    CHECK(glGetError() == GL_NO_ERROR);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    before = g_submits;
+    CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE && g_submits == before);
+    glDeleteTextures(1, &again);
+    glBindTexture(GL_TEXTURE_2D, other);
+    // a way of binding the library does not follow: from then on every new image asks again
+    glBindTextureUnit(5, other);
+    (void)glGetError();
+    (void)glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    before = g_submits;
+    CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE && g_submits == before + 1);
     // a renderbuffer of another size next to the texture, then given a size that fits... the draw buffers count as well
     glGenRenderbuffers(1, &rb);
     glBindRenderbuffer(GL_RENDERBUFFER, rb);
@@ -2869,6 +2944,41 @@ static void test_answers_without_the_kernel() {
     p = static_cast<uint8_t*>(glMapBufferRange(GL_ARRAY_BUFFER, 0, 16, 0x0002));
     CHECK(p != nullptr && p[0] == 0xA0 && p[15] == 0xAF);
     CHECK(glUnmapBuffer(GL_ARRAY_BUFFER) == GL_TRUE);
+    // new storage each frame, then a mapping to fill it (what a program does so the device need not wait for the draws of the old): the size and the bytes
+    // are the ones glBufferData gave, and the kernel is asked nothing
+    uint8_t third[32];
+    for (int i = 0; i < 32; ++i) third[i] = static_cast<uint8_t>(0x40 + i);
+    glBufferData(GL_ARRAY_BUFFER, 32, third, GL_STREAM_DRAW);
+    before = g_submits;
+    p = static_cast<uint8_t*>(glMapBufferRange(GL_ARRAY_BUFFER, 8, 8, 0x0002));
+    CHECK(p != nullptr && p[0] == 0x48 && g_submits == before);
+    if (p) for (int i = 0; i < 8; ++i) p[i] = static_cast<uint8_t>(200 + i);
+    CHECK(glUnmapBuffer(GL_ARRAY_BUFFER) == GL_TRUE && g_submits == before);
+    uint8_t held[32] = {};
+    glGetBufferSubData(GL_ARRAY_BUFFER, 0, 32, held);
+    CHECK(held[0] == 0x40 && held[7] == 0x47 && held[8] == 200 && held[15] == 207 && held[16] == 0x50 && held[31] == 0x5F);
+    glBufferData(GL_ARRAY_BUFFER, 48, nullptr, GL_STREAM_DRAW);      // (no bytes: the buffer's are undefined, the mapping is the size's)
+    before = g_submits;
+    CHECK(glMapBufferRange(GL_ARRAY_BUFFER, 40, 16, 0x0002) == nullptr && glGetError() == GL_INVALID_VALUE);
+    p = static_cast<uint8_t*>(glMapBufferRange(GL_ARRAY_BUFFER, 0, 48, 0x0002 | 0x0004 /* INVALIDATE_RANGE */));
+    CHECK(p != nullptr);
+    if (p) for (int i = 0; i < 48; ++i) p[i] = static_cast<uint8_t>(i);
+    CHECK(glUnmapBuffer(GL_ARRAY_BUFFER) == GL_TRUE);
+    GLint size = 0;
+    glGetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &size);
+    glGetBufferSubData(GL_ARRAY_BUFFER, 16, 16, held);
+    CHECK(size == 48 && held[0] == 16 && held[15] == 31);
+    // a glBufferData OpenGL refuses leaves the buffer as it was: the library does not take the size from it
+    glBufferData(GL_ARRAY_BUFFER, 8, third, 0x1234);
+    CHECK(glGetError() == GL_INVALID_ENUM);
+    p = static_cast<uint8_t*>(glMapBufferRange(GL_ARRAY_BUFFER, 40, 8, 0x0002));
+    CHECK(p != nullptr && p[0] == 40);
+    CHECK(glUnmapBuffer(GL_ARRAY_BUFFER) == GL_TRUE);
+    glBufferData(GL_ARRAY_BUFFER, -1, third, GL_STREAM_DRAW);
+    CHECK(glGetError() == GL_INVALID_VALUE);
+    glGetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &size);
+    CHECK(size == 48);
+    glBufferData(GL_ARRAY_BUFFER, 16, second, GL_DYNAMIC_DRAW);
     // the element array buffer is the vertex array object's
     GLuint indices = 0;
     glGenBuffers(1, &indices);
@@ -2887,6 +2997,24 @@ static void test_answers_without_the_kernel() {
     p = static_cast<uint8_t*>(glMapBufferRange(GL_ARRAY_BUFFER, 0, 16, 0x0002));
     CHECK(p != nullptr && g_submits > before);
     CHECK(glUnmapBuffer(GL_ARRAY_BUFFER) == GL_TRUE && g_submits > before + 1);
+    // a buffer whose storage glBufferStorage fixed refuses glBufferData and keeps its size: the library does not take the new one
+    GLuint fixed = 0;
+    glGenBuffers(1, &fixed);
+    glBindBuffer(GL_ARRAY_BUFFER, fixed);
+    glBufferStorage(GL_ARRAY_BUFFER, 24, nullptr, 0x0002 | 0x0100 /* MAP_WRITE | DYNAMIC_STORAGE */);
+    CHECK(glGetError() == GL_NO_ERROR);
+    p = static_cast<uint8_t*>(glMapBufferRange(GL_ARRAY_BUFFER, 0, 24, 0x0002));
+    CHECK(p != nullptr);
+    if (p) for (int i = 0; i < 24; ++i) p[i] = static_cast<uint8_t>(100 + i);
+    CHECK(glUnmapBuffer(GL_ARRAY_BUFFER) == GL_TRUE);
+    glBufferData(GL_ARRAY_BUFFER, 64, nullptr, GL_STREAM_DRAW);
+    CHECK(glGetError() == GL_INVALID_OPERATION);
+    CHECK(glMapBufferRange(GL_ARRAY_BUFFER, 32, 8, 0x0002) == nullptr && glGetError() == GL_INVALID_VALUE);
+    p = static_cast<uint8_t*>(glMapBufferRange(GL_ARRAY_BUFFER, 16, 8, 0x0002));
+    CHECK(p != nullptr && p[0] == 116 && p[7] == 123);
+    CHECK(glUnmapBuffer(GL_ARRAY_BUFFER) == GL_TRUE);
+    glDeleteBuffers(1, &fixed);
+    glBindBuffer(GL_ARRAY_BUFFER, buffer);
     // a deleted buffer's copy goes with it
     glDeleteBuffers(1, &buffer);
     glDeleteBuffers(1, &indices);
@@ -2897,6 +3025,7 @@ static void test_answers_without_the_kernel() {
 
 int main() {
   test_answers_without_the_kernel();
+  test_status_in_a_core_profile();
   test_draw_tracking();
   test_strings_and_errors();
   test_clear_and_immediate();

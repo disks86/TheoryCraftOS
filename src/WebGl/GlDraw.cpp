@@ -1047,6 +1047,7 @@ void GlContext::clear(uint32_t mask) {
       return;
     }
     if (!whole) hw_stats_.note("a clear of part of a framebuffer object (on the CPU)");
+    hw_textures_changed();      // (the CPU clears images that may be textures)
     hw_sync_target(t);
   }
   if (t.is_default) {

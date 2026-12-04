@@ -6,6 +6,7 @@ GLAPI void APIENTRY glAccum(GLenum a0, GLfloat a1) {
   gl_stream_end(3);
 }
 GLAPI void APIENTRY glActiveTexture(GLenum a0) {
+  gl_track_active_texture((uint32_t)a0);
   uint32_t *s = gl_stream_begin(2, 2);
   s[1] = (uint32_t)a0;
   gl_stream_end(2);
@@ -131,12 +132,14 @@ GLAPI void APIENTRY glBindSampler(GLuint a0, GLuint a1) {
   gl_stream_end(3);
 }
 GLAPI void APIENTRY glBindTexture(GLenum a0, GLuint a1) {
+  gl_track_bind_texture((uint32_t)a0, (uint32_t)a1);
   uint32_t *s = gl_stream_begin(21, 3);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
   gl_stream_end(3);
 }
 GLAPI void APIENTRY glBindTextureUnit(GLuint a0, GLuint a1) {
+  gl_track_tex_off();
   uint32_t *s = gl_stream_begin(22, 3);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
@@ -243,7 +246,7 @@ GLAPI void APIENTRY glBlitFramebuffer(GLint a0, GLint a1, GLint a2, GLint a3, GL
   gl_stream_end(11);
 }
 GLAPI void APIENTRY glBufferData(GLenum a0, GLsizeiptr a1, const void * a2, GLenum a3) {
-  gl_track_buffer_define((uint32_t)a0);
+  gl_track_buffer_data((uint32_t)a0, (int64_t)a1, a2, (uint32_t)a3);
   const void *kept = a1 > 0 ? gl_stream_keep(a2, (uint64_t)a1, 7) : 0;
   uint32_t *s = gl_stream_begin(36, 7);
   s[1] = (uint32_t)a0;
@@ -639,7 +642,7 @@ GLAPI void APIENTRY glCompileShader(GLuint a0) {
   gl_stream_end(2);
 }
 GLAPI void APIENTRY glCompressedTexImage1D(GLenum a0, GLint a1, GLenum a2, GLsizei a3, GLint a4, GLsizei a5, const void * a6) {
-  gl_track_epoch();
+  gl_track_texture_defined((uint32_t)a0);
   uint32_t *s = gl_stream_begin(95, 9);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
@@ -651,7 +654,7 @@ GLAPI void APIENTRY glCompressedTexImage1D(GLenum a0, GLint a1, GLenum a2, GLsiz
   gl_stream_sync(9);
 }
 GLAPI void APIENTRY glCompressedTexImage2D(GLenum a0, GLint a1, GLenum a2, GLsizei a3, GLsizei a4, GLint a5, GLsizei a6, const void * a7) {
-  gl_track_epoch();
+  gl_track_texture_defined((uint32_t)a0);
   uint32_t *s = gl_stream_begin(96, 10);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
@@ -664,7 +667,7 @@ GLAPI void APIENTRY glCompressedTexImage2D(GLenum a0, GLint a1, GLenum a2, GLsiz
   gl_stream_sync(10);
 }
 GLAPI void APIENTRY glCompressedTexImage3D(GLenum a0, GLint a1, GLenum a2, GLsizei a3, GLsizei a4, GLsizei a5, GLint a6, GLsizei a7, const void * a8) {
-  gl_track_epoch();
+  gl_track_texture_defined((uint32_t)a0);
   uint32_t *s = gl_stream_begin(97, 11);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
@@ -747,7 +750,7 @@ GLAPI void APIENTRY glCopyPixels(GLint a0, GLint a1, GLsizei a2, GLsizei a3, GLe
   gl_stream_end(6);
 }
 GLAPI void APIENTRY glCopyTexImage1D(GLenum a0, GLint a1, GLenum a2, GLint a3, GLint a4, GLsizei a5, GLint a6) {
-  gl_track_epoch();
+  gl_track_texture_defined((uint32_t)a0);
   uint32_t *s = gl_stream_begin(104, 8);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
@@ -759,7 +762,7 @@ GLAPI void APIENTRY glCopyTexImage1D(GLenum a0, GLint a1, GLenum a2, GLint a3, G
   gl_stream_end(8);
 }
 GLAPI void APIENTRY glCopyTexImage2D(GLenum a0, GLint a1, GLenum a2, GLint a3, GLint a4, GLsizei a5, GLsizei a6, GLint a7) {
-  gl_track_epoch();
+  gl_track_texture_defined((uint32_t)a0);
   uint32_t *s = gl_stream_begin(105, 9);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
@@ -847,7 +850,7 @@ GLAPI GLuint APIENTRY glCreateShader(GLenum a0) {
   return (GLuint)r;
 }
 GLAPI void APIENTRY glCreateTextures(GLenum a0, GLsizei a1, GLuint * a2) {
-  gl_track_epoch();
+  gl_track_tex_off();
   uint32_t *s = gl_stream_begin(115, 5);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
@@ -1540,6 +1543,7 @@ GLAPI void APIENTRY glGenTextures(GLsizei a0, GLuint * a1) {
   s[1] = (uint32_t)a0;
   gl_stream_u64(s + 2, (uint64_t)(uintptr_t)a1);
   gl_stream_sync(4);
+  gl_track_made(2, (int32_t)a0, (const uint32_t *)a1);
 }
 GLAPI void APIENTRY glGenTransformFeedbacks(GLsizei a0, GLuint * a1) {
   uint32_t *s = gl_stream_begin(216, 4);
@@ -1554,7 +1558,7 @@ GLAPI void APIENTRY glGenVertexArrays(GLsizei a0, GLuint * a1) {
   gl_stream_sync(4);
 }
 GLAPI void APIENTRY glGenerateMipmap(GLenum a0) {
-  gl_track_epoch();
+  gl_track_texture_defined((uint32_t)a0);
   uint32_t *s = gl_stream_begin(218, 2);
   s[1] = (uint32_t)a0;
   gl_stream_end(2);
@@ -4638,7 +4642,7 @@ GLAPI void APIENTRY glTexGeniv(GLenum a0, GLenum a1, const GLint * a2) {
   gl_stream_sync(5);
 }
 GLAPI void APIENTRY glTexImage1D(GLenum a0, GLint a1, GLint a2, GLsizei a3, GLint a4, GLenum a5, GLenum a6, const void * a7) {
-  gl_track_epoch();
+  gl_track_texture_defined((uint32_t)a0);
   uint32_t *s = gl_stream_begin(642, 10);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
@@ -4651,7 +4655,7 @@ GLAPI void APIENTRY glTexImage1D(GLenum a0, GLint a1, GLint a2, GLsizei a3, GLin
   gl_stream_sync(10);
 }
 GLAPI void APIENTRY glTexImage2D(GLenum a0, GLint a1, GLint a2, GLsizei a3, GLsizei a4, GLint a5, GLenum a6, GLenum a7, const void * a8) {
-  gl_track_epoch();
+  gl_track_texture_defined((uint32_t)a0);
   uint32_t *s = gl_stream_begin(643, 11);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
@@ -4665,7 +4669,7 @@ GLAPI void APIENTRY glTexImage2D(GLenum a0, GLint a1, GLint a2, GLsizei a3, GLsi
   gl_stream_sync(11);
 }
 GLAPI void APIENTRY glTexImage2DMultisample(GLenum a0, GLsizei a1, GLenum a2, GLsizei a3, GLsizei a4, GLboolean a5) {
-  gl_track_epoch();
+  gl_track_texture_defined((uint32_t)a0);
   uint32_t *s = gl_stream_begin(644, 7);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
@@ -4676,7 +4680,7 @@ GLAPI void APIENTRY glTexImage2DMultisample(GLenum a0, GLsizei a1, GLenum a2, GL
   gl_stream_end(7);
 }
 GLAPI void APIENTRY glTexImage3D(GLenum a0, GLint a1, GLint a2, GLsizei a3, GLsizei a4, GLsizei a5, GLint a6, GLenum a7, GLenum a8, const void * a9) {
-  gl_track_epoch();
+  gl_track_texture_defined((uint32_t)a0);
   uint32_t *s = gl_stream_begin(645, 12);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
@@ -4691,7 +4695,7 @@ GLAPI void APIENTRY glTexImage3D(GLenum a0, GLint a1, GLint a2, GLsizei a3, GLsi
   gl_stream_sync(12);
 }
 GLAPI void APIENTRY glTexImage3DMultisample(GLenum a0, GLsizei a1, GLenum a2, GLsizei a3, GLsizei a4, GLsizei a5, GLboolean a6) {
-  gl_track_epoch();
+  gl_track_texture_defined((uint32_t)a0);
   uint32_t *s = gl_stream_begin(646, 8);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
@@ -4751,7 +4755,7 @@ GLAPI void APIENTRY glTexParameteriv(GLenum a0, GLenum a1, const GLint * a2) {
   gl_stream_sync(5);
 }
 GLAPI void APIENTRY glTexStorage1D(GLenum a0, GLsizei a1, GLenum a2, GLsizei a3) {
-  gl_track_epoch();
+  gl_track_texture_defined((uint32_t)a0);
   uint32_t *s = gl_stream_begin(653, 5);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
@@ -4760,7 +4764,7 @@ GLAPI void APIENTRY glTexStorage1D(GLenum a0, GLsizei a1, GLenum a2, GLsizei a3)
   gl_stream_end(5);
 }
 GLAPI void APIENTRY glTexStorage2D(GLenum a0, GLsizei a1, GLenum a2, GLsizei a3, GLsizei a4) {
-  gl_track_epoch();
+  gl_track_texture_defined((uint32_t)a0);
   uint32_t *s = gl_stream_begin(654, 6);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;
@@ -4770,7 +4774,7 @@ GLAPI void APIENTRY glTexStorage2D(GLenum a0, GLsizei a1, GLenum a2, GLsizei a3,
   gl_stream_end(6);
 }
 GLAPI void APIENTRY glTexStorage3D(GLenum a0, GLsizei a1, GLenum a2, GLsizei a3, GLsizei a4, GLsizei a5) {
-  gl_track_epoch();
+  gl_track_texture_defined((uint32_t)a0);
   uint32_t *s = gl_stream_begin(655, 7);
   s[1] = (uint32_t)a0;
   s[2] = (uint32_t)a1;

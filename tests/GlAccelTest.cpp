@@ -752,6 +752,7 @@ struct FakeCommands final : graphics::ICommandBuffer {
   const graphics::IPipeline* pipeline = nullptr;
   void begin() override {
     ++begins;
+    if (at_device) ++waited_begins, at_device = false;      // (the wait for the device, over)
     topology = graphics::PrimitiveTopology::TriangleList;
   }
   void begin_render_pass(const graphics::RenderPassBegin& p) override { pass = p; }
@@ -790,6 +791,10 @@ struct FakeCommands final : graphics::ICommandBuffer {
   void set_primitive_topology(graphics::PrimitiveTopology t) override { topology = t; }
   void end_render_pass() override {}
   bool end() override { return true; }
+  // (a device that goes on with a submit after submit() returned: the buffer is at the device until it is done, and beginning it before that waits)
+  bool at_device = false;
+  int waited_begins = 0, submitted = 0;
+  bool query_results_ready() const override { return !at_device; }
 };
 struct FakeDevice final : graphics::IGraphicsDevice {
   bool tgsi = true, textures = true;
@@ -831,9 +836,31 @@ struct FakeDevice final : graphics::IGraphicsDevice {
     return p;
   }
   void destroy_pipeline(graphics::IPipeline* p) override { --pipelines; delete static_cast<FakePipeline*>(p); }
-  graphics::ICommandBuffer* create_command_buffer() override { return &commands; }
-  void destroy_command_buffer(graphics::ICommandBuffer*) override {}
-  bool submit(graphics::ICommandBuffer*) override { ++submits; return true; }
+  // (`defers`: submits go on after submit() returned, each buffer at the device until finish_oldest(); the buffers made are `pool`, in the order made)
+  bool defers = false;
+  FakeCommands pool[8];
+  int made = 0, destroyed = 0;
+  std::vector<FakeCommands*> running;
+  graphics::ICommandBuffer* create_command_buffer() override {
+    if (!defers) return &commands;
+    return made < 8 ? &pool[made++] : nullptr;
+  }
+  void destroy_command_buffer(graphics::ICommandBuffer*) override { ++destroyed; }
+  bool submit(graphics::ICommandBuffer* c) override {
+    ++submits;
+    if (defers) {
+      FakeCommands* f = static_cast<FakeCommands*>(c);
+      f->at_device = true;
+      ++f->submitted;
+      running.push_back(f);
+    }
+    return true;
+  }
+  void finish_oldest() {
+    if (running.empty()) return;
+    running.front()->at_device = false;
+    running.erase(running.begin());
+  }
   bool present(graphics::IImage*) override { return true; }
 };
 
@@ -2259,6 +2286,63 @@ static void test_uniform_rows_in_stretches() {
   CHECK(a.live == 0);
 }
 
+// A device that goes on with a submit after submit() returned: the next recording goes into a command buffer the device is done with (a new one while
+// there are few), so the thread that records does not wait for the device at every batch; with every buffer at the device it waits for the oldest.
+static void test_command_buffers_rotate() {
+  TestAllocator a;
+  FakeDevice dev;
+  dev.defers = true;
+  {
+    graphics::WebGlAccelerator acc(dev, a);
+    const uint32_t prog = acc.create_program("VERT\nEND\n", "FRAG\nEND\n", 2, 1, 0);
+    const uint32_t image = acc.create_image(8, 4, webgl::AccelFormat::Rgba8, 1);
+    CHECK(prog != 0 && image != 0);
+    AccelAttachments att;
+    att.colors[0] = image;
+    att.color_count = 1;
+    AccelState st;
+    st.vp_w = 8;
+    st.vp_h = 4;
+    st.depth_far = 1;
+    uint8_t vertices[3 * 2 * 16] = {};
+    uint8_t px[8 * 4 * 4];
+    const auto batch = [&] {      // (a draw, and something that sends it)
+      CHECK(acc.draw_images(att, prog, st, ConstByteView(vertices, sizeof vertices), 3, ConstByteView()));
+      CHECK(acc.read_image(image, ByteView(px, sizeof px)));
+    };
+    const auto waits = [&] {
+      int n = 0;
+      for (const FakeCommands& c : dev.pool) n += c.waited_begins;
+      return n;
+    };
+    // four batches with nothing finished: four buffers, none begun while at the device
+    for (int i = 0; i < 4; ++i) batch();
+    CHECK(dev.submits == 4 && dev.made == 4 && waits() == 0);
+    for (int i = 0; i < 4; ++i) CHECK(dev.pool[i].draws == 1 && dev.pool[i].submitted == 1 && dev.pool[i].at_device);
+    // a fifth: no more buffers are made - the one submitted first is taken, and beginning it waits
+    batch();
+    CHECK(dev.submits == 5 && dev.made == 4 && waits() == 1 && dev.pool[0].waited_begins == 1 && dev.pool[0].draws == 2);
+    // the device finishes one that is not the oldest in the list: that one is taken, without a wait
+    dev.pool[2].at_device = false;
+    batch();
+    CHECK(dev.submits == 6 && dev.made == 4 && waits() == 1 && dev.pool[2].draws == 2 && dev.pool[2].submitted == 2);
+    // everything finished: the buffers go round with no wait and no new one
+    for (FakeCommands& c : dev.pool) c.at_device = false;
+    for (int i = 0; i < 6; ++i) {
+      batch();
+      for (FakeCommands& c : dev.pool) c.at_device = false;
+    }
+    CHECK(dev.submits == 12 && dev.made == 4 && waits() == 1);
+    int draws = 0;
+    for (const FakeCommands& c : dev.pool) draws += c.draws;
+    CHECK(draws == 12);
+    acc.destroy_texture(image);
+    acc.destroy_program(prog);
+  }
+  CHECK(dev.destroyed == 4);      // (every buffer made is given back)
+  CHECK(a.live == 0);
+}
+
 // Instanced draws (gl_InstanceID and an attribute with a divisor), per-buffer colour masks and polygon offset on the device, against the same scene on the CPU.
 static void test_instancing_and_buffer_state() {
   TestAllocator a;
@@ -2601,6 +2685,7 @@ int main() {
   test_device_textures();
   test_depth_only_images();
   test_batched_topologies();
+  test_command_buffers_rotate();
   test_depth_only_framebuffer();
   test_hardware_draw_and_readback();
   test_vertex_data_kept();

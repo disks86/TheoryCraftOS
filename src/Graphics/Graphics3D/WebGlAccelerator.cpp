@@ -39,7 +39,8 @@ WebGlAccelerator::~WebGlAccelerator() {
     if (t->color) device_.destroy_image(t->color);
     if (t->depth) device_.destroy_image(t->depth);
   }
-  if (commands_) device_.destroy_command_buffer(commands_);
+  for (ICommandBuffer* c : command_pool_)
+    if (c) device_.destroy_command_buffer(c);
   if (vertex_buffer_) device_.destroy_buffer(vertex_buffer_);
   for (const UniquePointer<KeptSlab>& slab : kept_slabs_)
     if (slab->buffer) device_.destroy_buffer(slab->buffer);
@@ -730,11 +731,7 @@ SharedPointer<ShownPicture> WebGlAccelerator::show_target(uint32_t handle, const
   }
   // (after the draws recorded so far; the copy is the device's next work, so whoever draws the picture after this call draws this frame)
   if (!flush_pending()) return SharedPointer<ShownPicture>();
-  if (!commands_) {
-    commands_ = device_.create_command_buffer();
-    if (commands_) commands_->defer_completion(true);
-  }
-  if (!commands_) return SharedPointer<ShownPicture>();
+  if (!take_commands()) return SharedPointer<ShownPicture>();
   commands_->begin();
   commands_->copy_image(shown->image, 0, 0, 0, 0, t->color, 0, 0, Rect2D{0, 0, t->width, t->height});
   if (!commands_->end() || !device_.submit(commands_)) {
@@ -742,6 +739,35 @@ SharedPointer<ShownPicture> WebGlAccelerator::show_target(uint32_t handle, const
     return SharedPointer<ShownPicture>();
   }
   return shown;
+}
+
+// commands_ is a command buffer to begin: one whose last recording the device is done with, else a new one, else (all of them at the device, or no memory
+// for another) the one in use, whose begin() then waits. False when there is none at all.
+bool WebGlAccelerator::take_commands() {
+  for (ICommandBuffer* c : command_pool_)
+    if (c && c->query_results_ready()) {
+      commands_ = c;
+      return true;
+    }
+  if (command_count_ < kCommandBuffers) {
+    ICommandBuffer* made = device_.create_command_buffer();
+    if (made) {
+      // (a submit need not wait for the GPU: the buffers and images it uses are read and written afterwards only through map() - asked for again each time -,
+      // the images' own calls and the device's, which wait for it where they must)
+      made->defer_completion(true);
+      command_pool_[command_count_++] = made;
+      commands_ = made;
+      return true;
+    }
+  }
+  // (the next after the one last used: the one submitted longest ago, which the device is done with first)
+  for (uint32_t i = 0; i < command_count_; ++i)
+    if (command_pool_[i] == commands_) {
+      commands_ = command_pool_[(i + 1) % command_count_];
+      return true;
+    }
+  commands_ = command_count_ ? command_pool_[0] : nullptr;
+  return commands_ != nullptr;
 }
 
 bool WebGlAccelerator::flush_pending() {
@@ -760,13 +786,7 @@ bool WebGlAccelerator::flush_pending() {
 
 bool WebGlAccelerator::run_pass_on(const RenderPassBegin& pass, uint32_t width, uint32_t height, uint32_t color_count, Program* program, const webgl::AccelState* state,
                                    ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) {
-  if (!commands_) {
-    commands_ = device_.create_command_buffer();
-    // (a submit need not wait for the GPU: the buffers and images it uses are read and written afterwards only through map() - asked for again each time -, the
-    // images' own calls and the device's, which wait for it where they must)
-    if (commands_) commands_->defer_completion(true);
-  }
-  if (!commands_) [[unlikely]] return failed("no command buffer");
+  if (!commands_ && !take_commands()) [[unlikely]] return failed("no command buffer");
   // A draw that clears nothing joins the draws before it into the same images - one render pass. A pass into other images, a clear, or a pass without a
   // program ends that pass and follows it in the same command buffer, which is submitted when something else needs the device or after kMaxBatchedDraws
   // (flush_pending): a frame of many passes - shadow maps, the passes of a deferred renderer - is a few submits, not one a pass, each of which waited for
@@ -833,6 +853,7 @@ bool WebGlAccelerator::run_pass_on(const RenderPassBegin& pass, uint32_t width, 
     }
   }
   if (!recording_) {
+    if (!take_commands()) [[unlikely]] return failed("no command buffer");      // (one the device is done with, if there is one)
     commands_->begin();
     recording_ = true;
   }
