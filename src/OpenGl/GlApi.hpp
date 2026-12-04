@@ -354,6 +354,7 @@ class GlApi {
   void buffer_sub_data_named(uint32_t object, int64_t offset, int64_t size, UserPtr data);
   void get_buffer_sub_data_named(uint32_t object, int64_t offset, int64_t size, UserPtr data);
   void copy_buffer_named(uint32_t from, uint32_t to, int64_t ro, int64_t wo, int64_t size);
+  void bind_framebuffer_name(uint32_t target, uint32_t framebuffer);
   void buffer_param_get(uint32_t object, uint32_t pname, int64_t* out);
   void bind_range(uint32_t target, uint32_t index, uint32_t buffer, uint64_t offset, uint64_t size);
   bool framebuffer_parameter(uint32_t object, uint32_t pname, bool draw_read, int32_t* out);

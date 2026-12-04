@@ -16,6 +16,7 @@ void glBindBufferBase(GLenum target, GLuint index, GLuint buffer);
 void glBindBufferRange(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size);
 void glBindFragDataLocation(GLuint program, GLuint color, UserPtr name);
 void glBindFramebuffer(GLenum target, GLuint framebuffer);
+void glBindFramebufferEXT(GLenum target, GLuint framebuffer);
 void glBindRenderbuffer(GLenum target, GLuint renderbuffer);
 void glBindSampler(GLuint unit, GLuint sampler);
 void glBindTexture(GLenum target, GLuint texture);

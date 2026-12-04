@@ -289,6 +289,8 @@ uint64_t gl_stream_submit(const uint32_t *words, uint32_t count) {
 /* (this library's kernel side runs every stream in the call that sends it, and the library follows no bindings: every draw is sent at once) */
 void gl_stream_submit_queued(const uint32_t *words, uint32_t count) { (void)gl_stream_submit(words, count); }
 GlTrack *gl_track_current(void) { return NULL; }
+void *gl_client_alloc(uint64_t bytes) { (void)bytes; return NULL; }      /* (nothing is followed: no buffer is copied) */
+void gl_client_free(void *memory) { (void)memory; }
 
 #include "../../OpenGl/generated/GlEntries.inc"
 

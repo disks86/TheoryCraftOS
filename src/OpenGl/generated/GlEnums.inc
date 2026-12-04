@@ -513,6 +513,7 @@ constexpr uint32_t GL_PIXEL_MAP_R_TO_R_SIZE = 0x0CB6;
 constexpr uint32_t GL_PIXEL_MAP_S_TO_S = 0x0C71;
 constexpr uint32_t GL_PIXEL_MAP_S_TO_S_SIZE = 0x0CB1;
 constexpr uint32_t GL_PIXEL_MODE_BIT = 0x00000020;
+constexpr uint32_t GL_PIXEL_PACK_BUFFER = 0x88EB;
 constexpr uint32_t GL_PIXEL_PACK_BUFFER_BINDING = 0x88ED;
 constexpr uint32_t GL_PIXEL_UNPACK_BUFFER_BINDING = 0x88EF;
 constexpr uint32_t GL_POINT = 0x1B00;

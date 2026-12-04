@@ -64,7 +64,7 @@ class KeptMemory final : public IClientMemory {
 
 class GlStreamQueue {
  public:
-  static constexpr uint32_t kMost = 32;      // the streams that wait at once: past that a program runs its stream itself (it waits for the others first)
+  static constexpr uint32_t kMost = 256;      // the streams that wait at once (a frame of small ones): past that a program runs its stream itself, after the others
 
   explicit GlStreamQueue(allocators::IAllocator& a) : queued_(a) {}
   GlStreamQueue(const GlStreamQueue&) = delete;

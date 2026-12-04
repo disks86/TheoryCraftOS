@@ -79,13 +79,18 @@ typedef void (APIENTRY *GLVULKANPROCNV)(void);
 #define GL_STREAM_WORDS 16384u      /* kMaxStreamWords */
 #define GL_WIDE_POINTERS 1024u      /* the pointers of one array a client with 4-byte pointers widens for the kernel (scripts/gen-opengl.py) */
 
-/* What the library keeps of the program's memory for commands that wait in the stream: the values of glUniform*v and glUniformMatrix*v, copied when the
- * command is called (the program may change its array the moment the call returns), which the queued command then points at. Empty again after every
- * submission. */
-#define GL_KEPT_BYTES 65536u
+/* What the library keeps of the program's memory for commands that wait in the stream: the values of glUniform*v and glUniformMatrix*v, the data of
+ * glBufferData and glBufferSubData, the list of glDrawBuffers - copied when the command is called (the program may change its array the moment the call
+ * returns), which the queued command then points at. Empty again after every submission. What does not fit is sent at once with the program's own pointer. */
+#define GL_KEPT_BYTES 1048576u
+
+/* A library whose streams a worker runs hands them over in pieces of this many words rather than when the buffer is full (GlStream.handover): the worker
+ * then draws while the program goes on, and a command the program waits for finds little left to run in its own call. */
+#define GL_HANDOVER_WORDS 1024u
 
 typedef struct GlStream {
   uint32_t used;
+  uint32_t handover;      /* 0, or the words queued at which the stream is handed over without waiting (set by the library while its context's streams are) */
   uint32_t kept_used;
   uint32_t words[GL_STREAM_WORDS];
   uint8_t kept[GL_KEPT_BYTES];
@@ -104,17 +109,79 @@ void gl_stream_submit_queued(const uint32_t *words, uint32_t count);
  *   unknown        something happened that the library does not follow (glPopClientAttrib, a persistently mapped buffer, feedback and selection buffers, more
  *                  vertex array objects than it keeps): from then on every draw of the context is sent at once, and so is every stream;
  *   client_arrays  an array was set from the program's memory (a pointer with no array buffer bound): from then on every draw is sent at once;
- *   array_buffer   GL_ARRAY_BUFFER's binding; vao: the vertex array object bound; vaos: the element array buffer of each one that has one bound.
+ *   array_buffer   GL_ARRAY_BUFFER's binding; vao: the vertex array object bound; vaos: the element array buffer of each one that has one bound;
+ *   draw_framebuffer, read_framebuffer   the framebuffer objects bound. glGetIntegerv of these bindings is answered from here (gl_track_get_integer) - a
+ *                  program that saves and restores the binding around each of its passes asks dozens of times a frame, and every answer from the kernel
+ *                  waits for all that is queued. glBindFramebuffer of a name that glGenFramebuffers did not give (nor glBindFramebufferEXT made) fails
+ *                  and leaves the binding: the library remembers the names made (fbo_made).
  * It errs to the safe side only: a draw it sends at once although nothing of the program's memory is read costs time, nothing else. */
-#define GL_TRACKED_VAOS 512u
+#define GLTRACK_VAOS 512u
+/* A framebuffer object as the library saw it set up: what is attached where (0 .. 7 the colours, 8 the depth, 9 the stencil), the draw buffers and the read
+ * buffer. It is the key the status of the object is remembered by (GlTrackStatus) - see gl_track_status_get. */
+#define GLTRACK_FBOS 64u
+#define GLTRACK_STATUSES 128u
+typedef struct GlTrackAttachment { uint32_t kind, name, level, layer, face; } GlTrackAttachment;      /* kind: 0 nothing, 1 a texture, 2 a renderbuffer */
+typedef struct GlTrackFbo {
+  uint32_t name, unknown;
+  GlTrackAttachment at[10];
+  uint32_t draw_count, draw[8], read;
+} GlTrackFbo;
+typedef struct GlTrackStatus { uint32_t epoch, status; GlTrackFbo fbo; } GlTrackStatus;
+/* A buffer object the library has seen mapped for writing: its own copy of the buffer's bytes (`data`, `size` of them; `valid`: they are what the buffer
+ * holds), which a write-only mapping hands out and whose written range goes to the kernel as a queued glBufferSubData when it is unmapped - see
+ * gl_track_map_range. `foreign`: the buffer was bound where OpenGL itself writes buffers (a pixel pack buffer, transform feedback ...): never copied. */
+#define GLTRACK_BUFFERS 256u
+#define GLTRACK_TARGETS 16u
+#define GLTRACK_NAMES 65536u            /* the names whose making is remembered (GlTrack.buffer_made, fbo_made) */
+#define GLTRACK_COPY_BYTES (64u << 20)  /* the largest buffer the library copies */
+typedef struct GlTrackBuffer {
+  uint32_t name, foreign, valid, mapped, map_access;
+  uint64_t size, map_offset, map_length;
+  uint8_t *data;
+} GlTrackBuffer;
 typedef struct GlTrack {
   uint32_t unknown, client_arrays;
+  uint32_t strict_names;      /* a core profile context: binding a name that was not generated is an error there (the binding stays): see fbo_made */
+  uint32_t draw_framebuffer, read_framebuffer;
   uint32_t array_buffer, vao;
   uint32_t count;
-  struct { uint32_t vao, element; } vaos[GL_TRACKED_VAOS];
+  struct { uint32_t vao, element; } vaos[GLTRACK_VAOS];
+  /* glCheckFramebufferStatus remembered: see gl_track_status_get */
+  uint32_t status_off;        /* a framebuffer object was changed in a way the library does not follow: every status is asked for */
+  uint32_t epoch;             /* a number for everything else a status depends on: new with every command that is not known to leave it alone */
+  uint32_t fbo_count, status_next;
+  GlTrackFbo fbos[GLTRACK_FBOS];
+  GlTrackStatus statuses[GLTRACK_STATUSES];
+  /* the names glGenFramebuffers and glGenBuffers gave the context (a bit each): what a core profile context can bind */
+  uint32_t fbo_made[GLTRACK_NAMES / 32], buffer_made[GLTRACK_NAMES / 32];
+  /* buffers: what is bound to the targets other than GL_ARRAY_BUFFER and GL_ELEMENT_ARRAY_BUFFER, and the copies (gl_track_map_range) */
+  uint32_t maps_off;          /* buffers are not followed well enough to copy them (the context shares its objects, too many buffers or targets ...) */
+  uint32_t bound_count, buffer_count;
+  struct { uint32_t target, name; } bound[GLTRACK_TARGETS];
+  GlTrackBuffer buffers[GLTRACK_BUFFERS];
 } GlTrack;
 GlTrack *gl_track_current(void);
+/* Memory of the library's own for the copies of buffers (zeroed; NULL when there is none), and its release. */
+void *gl_client_alloc(uint64_t bytes);
+void gl_client_free(void *memory);
+/* (the generated entry points the library itself calls) */
+GLAPI void APIENTRY glGetBufferParameteriv(GLenum target, GLenum name, GLint *value);
+GLAPI void APIENTRY glGetBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, void *data);
+GLAPI void APIENTRY glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void *data);
+GLAPI void APIENTRY glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size, const void *data);
 
+static inline int gl_track_made_bit(const uint32_t *made, uint32_t name) { return name < GLTRACK_NAMES && (made[name / 32] >> (name % 32) & 1); }
+/* glGenFramebuffers (kind 0), glGenBuffers and glCreateBuffers (kind 1), once the kernel has written the names. */
+static inline void gl_track_made(int kind, int32_t n, const uint32_t *names) {
+  GlTrack *t = gl_track_current();
+  if (!t || !names) return;
+  uint32_t *made = kind ? t->buffer_made : t->fbo_made;
+  for (int32_t i = 0; i < n; ++i) {
+    if (names[i] && names[i] < GLTRACK_NAMES) made[names[i] / 32] |= 1u << (names[i] % 32);
+    else if (names[i] && kind) t->maps_off = 1;      /* (a name past what is remembered: buffers are not followed from here on) */
+    else if (names[i]) t->unknown = 1;               /* (... nor the framebuffer bindings) */
+  }
+}
 static inline void gl_track_unknown(void) {
   GlTrack *t = gl_track_current();
   if (t) t->unknown = 1;
@@ -124,7 +191,7 @@ static inline uint32_t *gl_track_element_of(GlTrack *t, uint32_t vao, int make) 
   for (uint32_t i = 0; i < t->count; ++i)
     if (t->vaos[i].vao == vao) return &t->vaos[i].element;
   if (!make) return 0;
-  if (t->count >= GL_TRACKED_VAOS) {
+  if (t->count >= GLTRACK_VAOS) {
     t->unknown = 1;
     return 0;
   }
@@ -132,14 +199,73 @@ static inline uint32_t *gl_track_element_of(GlTrack *t, uint32_t vao, int make) 
   t->vaos[t->count].element = 0;
   return &t->vaos[t->count++].element;
 }
+/* The copy the library keeps of a buffer (made if `make`); NULL: none, or no room (buffers are then not followed: maps_off). */
+static inline GlTrackBuffer *gl_track_buffer(GlTrack *t, uint32_t name, int make) {
+  if (!name) return 0;
+  for (uint32_t i = 0; i < t->buffer_count; ++i)
+    if (t->buffers[i].name == name) return &t->buffers[i];
+  if (!make) return 0;
+  if (t->buffer_count >= GLTRACK_BUFFERS) {
+    t->maps_off = 1;
+    return 0;
+  }
+  GlTrackBuffer *b = &t->buffers[t->buffer_count++];
+  __builtin_memset(b, 0, sizeof *b);
+  b->name = name;
+  return b;
+}
+/* A target OpenGL itself never writes the bound buffer through (it writes pixel pack, transform feedback, copy write, shader storage, atomic counter and
+ * query buffers): a buffer bound only to such targets changes only by the buffer commands, which the library sees. */
+static inline int gl_track_quiet_target(uint32_t target) {
+  return target == 0x8892u /* ARRAY */ || target == 0x8893u /* ELEMENT_ARRAY */ || target == 0x8A11u /* UNIFORM */ || target == 0x8F36u /* COPY_READ */ ||
+         target == 0x8C2Au /* TEXTURE */ || target == 0x8F3Fu /* DRAW_INDIRECT */ || target == 0x88ECu /* PIXEL_UNPACK */ || target == 0x90EEu /* DISPATCH_INDIRECT */;
+}
+/* A buffer bound to `target` (glBindBuffer; glBindBufferBase and glBindBufferRange bind the target itself too). */
+static inline void gl_track_bound_set(GlTrack *t, uint32_t target, uint32_t buffer) {
+  /* (a core profile context refuses a name nobody made; one another context of its share group made the library has not seen made) */
+  if (t->strict_names && buffer && !gl_track_made_bit(t->buffer_made, buffer)) t->maps_off = 1;
+  if (buffer && !gl_track_quiet_target(target)) {
+    GlTrackBuffer *b = gl_track_buffer(t, buffer, 1);
+    if (b) b->foreign = 1, b->valid = 0;
+  }
+  if (target == 0x8892u || target == 0x8893u) return;      /* (kept with the arrays: array_buffer, the vertex array objects) */
+  for (uint32_t i = 0; i < t->bound_count; ++i)
+    if (t->bound[i].target == target) {
+      t->bound[i].name = buffer;
+      return;
+    }
+  if (t->bound_count >= GLTRACK_TARGETS) {
+    t->maps_off = 1;
+    return;
+  }
+  t->bound[t->bound_count].target = target;
+  t->bound[t->bound_count++].name = buffer;
+}
 static inline void gl_track_bind_buffer(uint32_t target, uint32_t buffer) {
   GlTrack *t = gl_track_current();
   if (!t) return;
+  gl_track_bound_set(t, target, buffer);
   if (target == 0x8892u /* GL_ARRAY_BUFFER */) t->array_buffer = buffer;
   else if (target == 0x8893u /* GL_ELEMENT_ARRAY_BUFFER */) {
     uint32_t *element = gl_track_element_of(t, t->vao, buffer != 0);
     if (element) *element = buffer;
   }
+}
+/* glBindBufferBase, glBindBufferRange (their targets are not the two the arrays use). */
+static inline void gl_track_bind_indexed(uint32_t target, uint32_t buffer) {
+  GlTrack *t = gl_track_current();
+  if (t && target != 0x8892u && target != 0x8893u) gl_track_bound_set(t, target, buffer);
+}
+/* The buffer bound to a target; 0: none, or a target the library has not seen bound. */
+static inline uint32_t gl_track_bound(GlTrack *t, uint32_t target) {
+  if (target == 0x8892u) return t->array_buffer;
+  if (target == 0x8893u) {
+    const uint32_t *element = gl_track_element_of(t, t->vao, 0);
+    return element ? *element : 0;
+  }
+  for (uint32_t i = 0; i < t->bound_count; ++i)
+    if (t->bound[i].target == target) return t->bound[i].name;
+  return 0;
 }
 static inline void gl_track_bind_vao(uint32_t vao) {
   GlTrack *t = gl_track_current();
@@ -165,6 +291,15 @@ static inline void gl_track_delete_buffers(int32_t n, const uint32_t *buffers) {
     if (t->array_buffer == buffers[i]) t->array_buffer = 0;
     uint32_t *element = gl_track_element_of(t, t->vao, 0);
     if (element && *element == buffers[i]) *element = 0;
+    for (uint32_t k = 0; k < t->bound_count; ++k)
+      if (t->bound[k].name == buffers[i]) t->bound[k].name = 0;
+    if (buffers[i] < GLTRACK_NAMES) t->buffer_made[buffers[i] / 32] &= ~(1u << (buffers[i] % 32));
+    for (uint32_t k = 0; k < t->buffer_count; ++k)      /* (the library's copy goes with the buffer) */
+      if (t->buffers[k].name == buffers[i]) {
+        gl_client_free(t->buffers[k].data);
+        t->buffers[k] = t->buffers[--t->buffer_count];
+        break;
+      }
   }
 }
 /* glDeleteVertexArrays: the objects are forgotten (a name made again is a new object), and one that was bound leaves the default one bound. */
@@ -181,7 +316,308 @@ static inline void gl_track_delete_vaos(int32_t n, const uint32_t *arrays) {
       }
   }
 }
-/* glMapBufferRange and glMapNamedBufferRange: a persistent mapping (GL_MAP_PERSISTENT_BIT) is the program's memory that draws read while it is mapped. */
+static inline void gl_track_bind_framebuffer(uint32_t target, uint32_t framebuffer) {
+  GlTrack *t = gl_track_current();
+  if (!t) return;
+  /* (only a name glGenFramebuffers gave, or one glBindFramebufferEXT made, is bound: another is an error in every profile, and what was bound stays) */
+  if (framebuffer && !gl_track_made_bit(t->fbo_made, framebuffer)) return;
+  if (target == 0x8D40u /* GL_FRAMEBUFFER */ || target == 0x8CA9u /* GL_DRAW_FRAMEBUFFER */) t->draw_framebuffer = framebuffer;
+  if (target == 0x8D40u || target == 0x8CA8u /* GL_READ_FRAMEBUFFER */) t->read_framebuffer = framebuffer;
+}
+/* glBindFramebufferEXT (EXT_framebuffer_object): binding a name makes the object, in every profile. */
+static inline void gl_track_bind_framebuffer_ext(uint32_t target, uint32_t framebuffer) {
+  if (framebuffer) gl_track_made(0, 1, &framebuffer);
+  gl_track_bind_framebuffer(target, framebuffer);
+}
+/* glDeleteFramebuffers: a deleted framebuffer object that is bound leaves the default framebuffer bound. */
+static inline void gl_track_delete_framebuffers(int32_t n, const uint32_t *framebuffers) {
+  GlTrack *t = gl_track_current();
+  if (!t || !framebuffers) return;
+  for (int32_t i = 0; i < n; ++i) {
+    if (!framebuffers[i]) continue;
+    if (t->draw_framebuffer == framebuffers[i]) t->draw_framebuffer = 0;
+    if (t->read_framebuffer == framebuffers[i]) t->read_framebuffer = 0;
+    if (framebuffers[i] < GLTRACK_NAMES) t->fbo_made[framebuffers[i] / 32] &= ~(1u << (framebuffers[i] % 32));
+    for (uint32_t k = 0; k < t->fbo_count; ++k)      /* (the name made again is a new object) */
+      if (t->fbos[k].name == framebuffers[i]) {
+        t->fbos[k] = t->fbos[--t->fbo_count];
+        break;
+      }
+  }
+}
+/* glGetIntegerv of a binding the library follows: the value into `out` and 1; 0: the kernel is asked. */
+static inline int gl_track_get_integer(uint32_t name, int32_t *out) {
+  GlTrack *t = gl_track_current();
+  if (!t || t->unknown || !out) return 0;
+  switch (name) {
+    case 0x8CA6u: *out = (int32_t)t->draw_framebuffer; return 1;      /* GL_DRAW_FRAMEBUFFER_BINDING (GL_FRAMEBUFFER_BINDING) */
+    case 0x8CAAu: *out = (int32_t)t->read_framebuffer; return 1;      /* GL_READ_FRAMEBUFFER_BINDING */
+    case 0x8894u:                                                     /* GL_ARRAY_BUFFER_BINDING */
+      /* (a core profile context may have refused the bind - a name another context of its share group made is fine, one nobody made is not: the kernel knows) */
+      if (t->strict_names) return 0;
+      *out = (int32_t)t->array_buffer;
+      return 1;
+    default: return 0;
+  }
+}
+/* ---- glCheckFramebufferStatus remembered. A program that sets its framebuffer object up again for every pass and checks it each time asks dozens of times
+ * a frame, and each answer from the kernel waits for all that is queued. The status depends on the object's attachments, draw buffers and read buffer -
+ * which the library follows exactly (GlTrackFbo: glFramebufferTexture*, glFramebufferRenderbuffer, glDrawBuffer(s), glReadBuffer; a deleted texture or
+ * renderbuffer leaves the bound objects) - and on the images attached, which it does not: so an answer is remembered for the set-up it was given for and only
+ * while `epoch` stands, which every command renews that is not known to leave images and framebuffer objects alone (scripts/gen-opengl.py, STATUS_KEEPERS).
+ * A framebuffer command the library does not follow turns the remembering off for the context (status_off). */
+static inline void gl_track_epoch(void) {
+  GlTrack *t = gl_track_current();
+  if (t) ++t->epoch;
+}
+static inline void gl_track_status_off(void) {
+  GlTrack *t = gl_track_current();
+  if (t) t->status_off = 1;
+}
+static inline GlTrackFbo *gl_track_fbo(GlTrack *t, uint32_t name) {
+  if (!name) return 0;      /* (the default framebuffer: not followed) */
+  for (uint32_t i = 0; i < t->fbo_count; ++i)
+    if (t->fbos[i].name == name) return &t->fbos[i];
+  if (t->fbo_count >= GLTRACK_FBOS) {
+    t->status_off = 1;
+    return 0;
+  }
+  GlTrackFbo *f = &t->fbos[t->fbo_count++];
+  __builtin_memset(f, 0, sizeof *f);
+  f->name = name;
+  f->draw_count = 1;
+  f->draw[0] = f->read = 0x8CE0u;      /* GL_COLOR_ATTACHMENT0: what a new framebuffer object draws to and reads */
+  return f;
+}
+static inline GlTrackFbo *gl_track_fbo_of(GlTrack *t, uint32_t target) {
+  if (target == 0x8D40u || target == 0x8CA9u) return gl_track_fbo(t, t->draw_framebuffer);
+  if (target == 0x8CA8u) return gl_track_fbo(t, t->read_framebuffer);
+  return 0;
+}
+/* glFramebufferTexture*, glFramebufferRenderbuffer: `kind` 1 a texture, 2 a renderbuffer (a name of 0 detaches). */
+static inline void gl_track_attach(uint32_t target, uint32_t attachment, uint32_t kind, uint32_t name, uint32_t level, uint32_t layer, uint32_t face) {
+  GlTrack *t = gl_track_current();
+  if (!t) return;
+  GlTrackFbo *f = gl_track_fbo_of(t, target);
+  if (!f) return;
+  GlTrackAttachment a;
+  a.kind = name ? kind : 0;
+  a.name = name;
+  a.level = name ? level : 0;
+  a.layer = name ? layer : 0;
+  a.face = name ? face : 0;
+  if (attachment >= 0x8CE0u && attachment < 0x8CE8u) f->at[attachment - 0x8CE0u] = a;
+  else if (attachment == 0x8D00u /* GL_DEPTH_ATTACHMENT */) f->at[8] = a;
+  else if (attachment == 0x8D20u /* GL_STENCIL_ATTACHMENT */) f->at[9] = a;
+  else if (attachment == 0x821Au /* GL_DEPTH_STENCIL_ATTACHMENT */) f->at[8] = f->at[9] = a;
+  else f->unknown = 1;
+}
+static inline void gl_track_draw_buffers(int32_t n, const uint32_t *buffers) {
+  GlTrack *t = gl_track_current();
+  if (!t) return;
+  GlTrackFbo *f = gl_track_fbo(t, t->draw_framebuffer);
+  if (!f) return;
+  if (n < 0 || n > 8 || (n && !buffers)) {
+    f->unknown = 1;
+    return;
+  }
+  f->draw_count = (uint32_t)n;
+  for (uint32_t i = 0; i < 8; ++i) f->draw[i] = i < (uint32_t)n ? buffers[i] : 0;
+}
+static inline void gl_track_draw_buffer(uint32_t buffer) { gl_track_draw_buffers(1, &buffer); }
+static inline void gl_track_read_buffer(uint32_t buffer) {
+  GlTrack *t = gl_track_current();
+  if (!t) return;
+  GlTrackFbo *f = gl_track_fbo(t, t->read_framebuffer);
+  if (f) f->read = buffer;
+}
+/* glDeleteTextures (kind 1), glDeleteRenderbuffers (kind 2): the object leaves the framebuffer objects that are bound, as OpenGL has it; `epoch` is renewed by
+ * the command itself. */
+static inline void gl_track_delete_attached(uint32_t kind, int32_t n, const uint32_t *names) {
+  GlTrack *t = gl_track_current();
+  if (!t || !names) return;
+  for (int which = 0; which < 2; ++which) {
+    GlTrackFbo *f = gl_track_fbo(t, which ? t->read_framebuffer : t->draw_framebuffer);
+    if (!f) continue;
+    for (int32_t i = 0; i < n; ++i)
+      for (uint32_t k = 0; k < 10; ++k)
+        if (names[i] && f->at[k].kind == kind && f->at[k].name == names[i]) __builtin_memset(&f->at[k], 0, sizeof f->at[k]);
+  }
+}
+/* glPopAttrib: it may put back draw buffers, read buffers and texture parameters the library did not see saved. */
+static inline void gl_track_pop_attrib(void) {
+  GlTrack *t = gl_track_current();
+  if (!t) return;
+  ++t->epoch;
+  GlTrackFbo *f = gl_track_fbo(t, t->draw_framebuffer);
+  if (f) f->unknown = 1;
+  f = gl_track_fbo(t, t->read_framebuffer);
+  if (f) f->unknown = 1;
+}
+/* glTexParameteri / f: the levels a texture has decide whether an attached level is there. */
+static inline void gl_track_tex_parameter(uint32_t name) {
+  if (name == 0x813Cu /* GL_TEXTURE_BASE_LEVEL */ || name == 0x813Du /* GL_TEXTURE_MAX_LEVEL */) gl_track_epoch();
+}
+static inline GlTrackFbo *gl_track_status_fbo(GlTrack *t, uint32_t target) {
+  if (!t || t->unknown || t->status_off) return 0;
+  GlTrackFbo *f = gl_track_fbo_of(t, target);
+  return f && !f->unknown ? f : 0;
+}
+/* The remembered status of the framebuffer object bound to `target` as it is set up now: into *status and 1; 0: the kernel is asked. */
+static inline int gl_track_status_get(uint32_t target, uint32_t *status) {
+  GlTrack *t = gl_track_current();
+  const GlTrackFbo *f = gl_track_status_fbo(t, target);
+  if (!f) return 0;
+  for (uint32_t i = 0; i < GLTRACK_STATUSES; ++i) {
+    const GlTrackStatus *s = &t->statuses[i];
+    if (s->status && s->epoch == t->epoch && s->fbo.name == f->name && __builtin_memcmp(&s->fbo, f, sizeof *f) == 0) {
+      *status = s->status;
+      return 1;
+    }
+  }
+  return 0;
+}
+/* ... and what the kernel answered, to remember (0: an error, not a status). */
+static inline void gl_track_status_put(uint32_t target, uint32_t status) {
+  GlTrack *t = gl_track_current();
+  const GlTrackFbo *f = gl_track_status_fbo(t, target);
+  if (!f || !status) return;
+  GlTrackStatus *s = &t->statuses[t->status_next++ % GLTRACK_STATUSES];
+  s->epoch = t->epoch;
+  s->status = status;
+  s->fbo = *f;
+}
+/* ---- Buffers mapped for writing. A program that fills its dynamic vertex buffers through glMapBufferRange maps and unmaps dozens of times a frame, and
+ * each map answered by the kernel waits for all that is queued. A mapping for writing only - no reading, not persistent, without explicit flushes - of the
+ * buffer bound to GL_ARRAY_BUFFER or GL_ELEMENT_ARRAY_BUFFER is the library's own: it hands out a pointer into its copy of the buffer (GlTrackBuffer; made
+ * when the buffer is first mapped so: the size asked of the kernel once, and the bytes too unless the mapping invalidates the buffer), and unmapping queues the
+ * mapped range as a glBufferSubData. The bytes the program does not write are what the buffer held, as OpenGL has it - the copy holds them.
+ * The copy stays right because everything that writes the buffer is seen: glBufferSubData goes into the copy as well; glBufferData, glBufferStorage, a
+ * kernel mapping, glCopyBufferSubData and the commands that name the buffer make the copy stale (it is fetched again when next needed); a buffer ever bound
+ * where OpenGL writes by itself is never copied (foreign); a context that shares its objects, or whose bindings the library cannot follow, copies none. */
+static inline void gl_track_buffer_stale(GlTrackBuffer *b) {
+  if (b) b->valid = 0, b->mapped = 0;
+}
+/* glBufferData, glBufferStorage (by target): the buffer is another size, with other bytes. */
+static inline void gl_track_buffer_define(uint32_t target) {
+  GlTrack *t = gl_track_current();
+  GlTrackBuffer *b = t ? gl_track_buffer(t, gl_track_bound(t, target), 0) : 0;
+  if (!b) return;
+  gl_client_free(b->data);
+  b->data = 0;
+  b->size = 0;
+  gl_track_buffer_stale(b);
+}
+/* A command that names the buffer it writes or maps (glNamedBufferData ... glMapNamedBuffer, glCopyNamedBufferSubData's write buffer). */
+static inline void gl_track_buffer_named(uint32_t name) {
+  GlTrack *t = gl_track_current();
+  GlTrackBuffer *b = t ? gl_track_buffer(t, name, 0) : 0;
+  if (!b) return;
+  gl_client_free(b->data);
+  b->data = 0;
+  b->size = 0;
+  gl_track_buffer_stale(b);
+}
+/* glCopyBufferSubData: the buffer bound to its write target changed. */
+static inline void gl_track_buffer_target(uint32_t target) {
+  GlTrack *t = gl_track_current();
+  if (t) gl_track_buffer_stale(gl_track_buffer(t, gl_track_bound(t, target), 0));
+}
+/* glBufferSubData: the bytes go into the copy too (the queued write of an unmapped range is the copy's own bytes: nothing to do). */
+static inline void gl_track_buffer_write(uint32_t target, int64_t offset, int64_t size, const void *data) {
+  GlTrack *t = gl_track_current();
+  GlTrackBuffer *b = t ? gl_track_buffer(t, gl_track_bound(t, target), 0) : 0;
+  if (!b || !b->data || !b->valid) return;
+  const uint8_t *from = (const uint8_t *)data;
+  if (from >= b->data && from < b->data + b->size) return;
+  if (!from || offset < 0 || size < 0 || (uint64_t)offset > b->size || (uint64_t)size > b->size - (uint64_t)offset) {
+    b->valid = 0;      /* (a write OpenGL refuses, or one this cannot follow) */
+    return;
+  }
+  __builtin_memcpy(b->data + offset, from, (size_t)size);
+}
+/* glMapBufferRange (length below 0: glMapBuffer for writing - the whole buffer): the pointer of a mapping the library does itself, or NULL: the kernel maps. */
+static inline void *gl_track_map_range(uint32_t target, int64_t offset, int64_t length, uint32_t access) {
+  GlTrack *t = gl_track_current();
+  if (access & 0x0040u) gl_track_unknown();      /* (GL_MAP_PERSISTENT_BIT: the program's memory that draws read while it is mapped) */
+  if (!t) return 0;
+  GlTrackBuffer *b = (target == 0x8892u || target == 0x8893u) && !t->unknown && !t->maps_off ? gl_track_buffer(t, gl_track_bound(t, target), 1) : 0;
+  /* write only, and nothing that needs the kernel to see the mapping: GL_MAP_READ_BIT 1, FLUSH_EXPLICIT 0x10, PERSISTENT 0x40, COHERENT 0x80 */
+  int own = b && !t->maps_off && !b->foreign && !b->mapped && (access & 0x0002u) && !(access & 0x00D1u) && offset >= 0 && length != 0;
+  if (own && !b->data) {
+    GLint size = 0;
+    glGetBufferParameteriv(target, 0x8764u /* GL_BUFFER_SIZE */, &size);
+    if (size > 0 && (uint32_t)size <= GLTRACK_COPY_BYTES) b->data = (uint8_t *)gl_client_alloc((uint64_t)size);
+    b->size = b->data ? (uint64_t)size : 0;
+    b->valid = 0;
+    own = b->data != 0;
+  }
+  if (own && length < 0) length = (int64_t)b->size - offset;
+  if (own && ((uint64_t)offset > b->size || length <= 0 || (uint64_t)length > b->size - (uint64_t)offset)) own = 0;      /* (a range OpenGL refuses) */
+  if (own && !b->valid) {
+    /* (the buffer's bytes - or, for a mapping that gives the whole buffer up, GL_MAP_INVALIDATE_BUFFER_BIT, whatever the copy holds: they are undefined) */
+    if (!(access & 0x0008u)) glGetBufferSubData(target, 0, (GLsizeiptr)b->size, b->data);
+    b->valid = 1;
+  }
+  if (!own) {
+    /* (the kernel maps: what the program writes there the copy does not have) */
+    gl_track_buffer_stale(gl_track_buffer(t, gl_track_bound(t, target), 0));
+    return 0;
+  }
+  b->mapped = 1;
+  b->map_offset = (uint64_t)offset;
+  b->map_length = (uint64_t)length;
+  b->map_access = access;
+  return b->data + offset;
+}
+/* glMapBuffer: GL_WRITE_ONLY is a mapping of the whole buffer for writing. */
+static inline void *gl_track_map_whole(uint32_t target, uint32_t access) {
+  if (access == 0x88B9u /* GL_WRITE_ONLY */) return gl_track_map_range(target, 0, -1, 0x0002u);
+  GlTrack *t = gl_track_current();
+  if (t) gl_track_buffer_stale(gl_track_buffer(t, gl_track_bound(t, target), 0));
+  return 0;
+}
+/* glUnmapBuffer: 1 when the mapping was the library's (the mapped range is queued as the buffer's new bytes); 0: the kernel unmaps. */
+static inline int gl_track_unmap(uint32_t target) {
+  GlTrack *t = gl_track_current();
+  GlTrackBuffer *b = t ? gl_track_buffer(t, gl_track_bound(t, target), 0) : 0;
+  if (!b || !b->mapped) return 0;
+  b->mapped = 0;
+  glBufferSubData(target, (GLintptr)b->map_offset, (GLsizeiptr)b->map_length, b->data + b->map_offset);
+  return 1;
+}
+/* glUnmapNamedBuffer of a buffer the library mapped (through its target). */
+static inline int gl_track_unmap_named(uint32_t name) {
+  GlTrack *t = gl_track_current();
+  GlTrackBuffer *b = t ? gl_track_buffer(t, name, 0) : 0;
+  if (!b || !b->mapped) return 0;
+  b->mapped = 0;
+  glNamedBufferSubData(name, (GLintptr)b->map_offset, (GLsizeiptr)b->map_length, b->data + b->map_offset);
+  return 1;
+}
+/* What glGetBufferParameteriv says of a mapping while the library holds it (the kernel knows of none): 1 and the value, or 0: the kernel answers. */
+static inline int gl_track_buffer_parameter(uint32_t target, uint32_t name, int64_t *value) {
+  GlTrack *t = gl_track_current();
+  const GlTrackBuffer *b = t ? gl_track_buffer(t, gl_track_bound(t, target), 0) : 0;
+  if (!b || !b->mapped) return 0;
+  switch (name) {
+    case 0x88BCu: *value = 1; return 1;                              /* GL_BUFFER_MAPPED */
+    case 0x88BBu: *value = 0x88B9; return 1;                         /* GL_BUFFER_ACCESS: GL_WRITE_ONLY */
+    case 0x911Fu: *value = (int64_t)b->map_access; return 1;         /* GL_BUFFER_ACCESS_FLAGS */
+    case 0x9121u: *value = (int64_t)b->map_offset; return 1;         /* GL_BUFFER_MAP_OFFSET */
+    case 0x9120u: *value = (int64_t)b->map_length; return 1;         /* GL_BUFFER_MAP_LENGTH */
+    default: return 0;
+  }
+}
+/* ... and glGetBufferPointerv (GL_BUFFER_MAP_POINTER). */
+static inline int gl_track_buffer_pointer(uint32_t target, void **pointer) {
+  GlTrack *t = gl_track_current();
+  const GlTrackBuffer *b = t ? gl_track_buffer(t, gl_track_bound(t, target), 0) : 0;
+  if (!b || !b->mapped) return 0;
+  *pointer = b->data + b->map_offset;
+  return 1;
+}
+/* glMapNamedBufferRange: a persistent mapping (GL_MAP_PERSISTENT_BIT) is the program's memory that draws read while it is mapped. */
 static inline void gl_track_map(uint32_t access) {
   if (access & 0x0040u) gl_track_unknown();
 }
@@ -205,7 +641,15 @@ static inline uint32_t *gl_stream_begin(uint32_t op, uint32_t words) {
   at[0] = op | words << 16;
   return at;
 }
-static inline void gl_stream_end(uint32_t words) { gl_stream_current()->used += words; }
+static inline void gl_stream_end(uint32_t words) {
+  GlStream *s = gl_stream_current();
+  s->used += words;
+  if (s->handover && s->used >= s->handover) {
+    gl_stream_submit_queued(s->words, s->used);
+    s->used = 0;
+    s->kept_used = 0;
+  }
+}
 static inline uint64_t gl_stream_sync(uint32_t words) {
   GlStream *s = gl_stream_current();
   s->used += words;

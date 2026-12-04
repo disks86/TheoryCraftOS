@@ -19,7 +19,7 @@ program ── libEGL.so.1 ──────────── /dev/dxg ioctl �
 | --- | --- |
 | `src/OpenGl/khronos/gl.xml` | Khronos' registry (Apache 2.0), the source of every command signature and enum. |
 | `scripts/gen-opengl.py` | Generates `src/OpenGl/generated/*`: the `GlApi` declarations, the stream decoder, opcodes and flags, enums, the client entry points and the `wglGetProcAddress` table, and the families of `glVertex3fv`-style commands. Run it after adding a `GlApi::gl*` method; `--report [-v]` prints coverage per GL version. |
-| `src/OpenGl/GlStream.hpp` | The wire format: header word (opcode, length), arguments in words, fixed-size arrays inline. Commands with results or that read program memory are sent at once - but for the values of uniforms (`glUniform*v`, `glUniformMatrix*v`, `glProgramUniform*v`), which the library copies when the command is called (`gl_stream_keep`, 64 KiB a submission) so that it can wait like the others: a program sets several before every draw, and a kernel call each was most of the calls it made; the rest batch in the thread's buffer. |
+| `src/OpenGl/GlStream.hpp` | The wire format: header word (opcode, length), arguments in words, fixed-size arrays inline. Commands with results or that read program memory are sent at once - but for the values of uniforms (`glUniform*v`, `glUniformMatrix*v`, `glProgramUniform*v`), which the library copies when the command is called (`gl_stream_keep`, 1 MiB a submission; the data of `glBufferData` / `glBufferSubData` and the list of `glDrawBuffers` too) so that it can wait like the others: a program sets several before every draw, and a kernel call each was most of the calls it made; the rest batch in the thread's buffer. |
 | `src/OpenGl/GlClient.h` | The user-mode side (C): GL types and the command buffer the generated entries write. |
 | `src/OpenGl/GlApi*.cpp` | One context. `GlApiCore` (decoding, display lists, client memory), `GlApiFixed` (matrices, lights, materials, fog, texture environments, enables), `GlApiImmediate` (`glBegin`/`glEnd`), `GlApiDraw` (client arrays, quads/polygons, draws), `GlApiBuffer` (buffers, mapping, VAOs, FBOs, per-buffer state), `GlApiTexture`, `GlApiPixels` (pixel transfer, `glDrawPixels`, `glBitmap`, `glCopyPixels`, accumulation), `GlApiProgram`, `GlApiGet`, `GlApiMisc` (raster position, evaluators, attribute stacks, selection/feedback, queries, sync). |
 | `src/OpenGl/FixedFunction.cpp` | The fixed-function pipeline as generated GLSL ES programs, one per state key (lights, texture environments and combiners, texgen, fog, clip planes, two-sided lighting, point attenuation, colour sum), cached per context. |
@@ -56,7 +56,7 @@ of it the kernel's side of its draws.
 - **What is handed over.** A stream nothing waits for - the library's buffer is full, the context changes, a swap follows - is sent with flag 1 of
   `kExecute`; the kernel copies its words and the values the library kept for it (`gl_stream_keep`: the request's `window` is where they are in the program,
   `width` how many bytes), queues the copy and returns. The worker runs the queue in order, each stream under its process's lock in `GlService`, with a memory
-  that is the kept values and nothing else (`KeptMemory`): it never reads the program's address space. At most 32 streams wait; a program that fills them
+  that is the kept values and nothing else (`KeptMemory`): it never reads the program's address space. At most 256 streams wait (the library hands its commands over every 1024 words, `GL_HANDOVER_WORDS`); a program that fills them
   faster runs its stream itself, after the others.
 - **What waits.** Every other request of the process - a stream with a result or one that reads or writes the program's memory, a swap, making a context
   current - first waits until none of its streams is queued or running, so a program's commands run in the order it gave them and a result is the result of
@@ -67,6 +67,20 @@ of it the kernel's side of its draws.
   `WAITING_DRAWS`). It errs to the slow side only: once a context has set an array from the program's memory every draw of it is sent at once from then on,
   and once something happened the library does not follow (`glPopClientAttrib`, a persistent buffer mapping, feedback and selection buffers, more than 512
   vertex array objects) every stream of the context is waited for.
+- **What the library answers itself.** A call the program waits for stalls it until the worker has caught up, so the frequent ones do not go to the
+  kernel at all (`GlClient.h`, `GlTrack`; hooks in `scripts/gen-opengl.py` `FOLLOWED` / `ANSWERED`):
+  - `glGetIntegerv` of the framebuffer bindings (and of `GL_ARRAY_BUFFER_BINDING` outside a core profile), from the binds the library saw. `glBindFramebuffer` of a
+    name `glGenFramebuffers` did not give fails and leaves the binding, in every profile, as on Windows (`glBindFramebufferEXT` makes the object
+    instead): the library remembers the names made.
+  - `glCheckFramebufferStatus`: remembered for each set-up of a framebuffer object (attachments, draw buffers, read buffer: followed exactly) while no
+    command ran that is not known to leave images and framebuffer objects alone (`STATUS_KEEPERS`; every other command renews `GlTrack.epoch`). A
+    framebuffer command the library does not follow turns this off for the context.
+  - `glMapBufferRange` / `glMapBuffer` for writing only (no read, persistent, coherent or explicit-flush bit) of the buffer bound to `GL_ARRAY_BUFFER` or
+    `GL_ELEMENT_ARRAY_BUFFER`: a pointer into the library's own copy of the buffer (fetched once; kept right by sending `glBufferSubData` into it too and
+    by dropping it on everything else that writes the buffer), and `glUnmapBuffer` queues the mapped range as a `glBufferSubData`. Not for a buffer ever
+    bound to a target OpenGL writes by itself, nor in a context that shares its objects.
+  - `glBufferData`, `glBufferSubData` and `glDrawBuffers` wait in the stream with a copy of their data, like the uniform arrays.
+  Unigine Heaven went from about 120 waited-for calls a frame to 13.
 - **Counts.** At the end of an autorun the kernel logs `autorun: opengl streams run by the worker N, by the programs' own calls M (K for a full queue)`.
 - Linux programs (`libEGL.so.1`) hand nothing over yet: their library sends every draw at once and waits for every stream.
 

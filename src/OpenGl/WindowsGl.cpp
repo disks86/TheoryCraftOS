@@ -35,7 +35,7 @@ namespace {
 constexpr uint32_t kSuccess = 0, kAccessViolation = 0xC0000005u, kInvalidHandle = 0xC0000008u, kInvalidParameter = 0xC000000Du, kNoMemory = 0xC0000017u, kNotSupported = 0xC00000BBu,
                    kInvalidDeviceState = 0xC0000184u, kResourceInUse = 0xC0000708u;
 constexpr uint32_t kRequestSize = 64;
-constexpr uint32_t kMaxKeptBytes = 65536;      // GL_KEPT_BYTES (GlClient.h)
+constexpr uint32_t kMaxKeptBytes = 1048576;      // GL_KEPT_BYTES (GlClient.h)
 enum : uint32_t { kCreate = 1, kDelete, kMakeCurrent, kExecute, kSwap, kReadFront, kShareLists, kFlushed, kDestroySurface, kFrontToBuffer };
 
 uint32_t le32(ConstByteView b, uint32_t at) { return uint32_t(b[at]) | uint32_t(b[at + 1]) << 8 | uint32_t(b[at + 2]) << 16 | uint32_t(b[at + 3]) << 24; }

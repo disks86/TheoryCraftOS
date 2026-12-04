@@ -92,6 +92,7 @@ void gl_stream_submit_queued(const uint32_t *words, uint32_t count) {
   ThreadGl *t = thread_gl();
   if (!t->context || t == &g_fallback || count == 0) return;
   if (!t->track || t->track->unknown) {
+    t->stream.handover = 0;      /* (waited for from here on: in whole buffers, as before) */
     (void)gl_stream_submit(words, count);
     return;
   }
@@ -121,6 +122,16 @@ static GlTrack *track_of(ULONG context) {
   return NULL;
 }
 GlTrack *gl_track_current(void) { return thread_gl()->track; }
+void *gl_client_alloc(uint64_t bytes) { return bytes && bytes <= (SIZE_T)-1 ? HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)bytes) : NULL; }
+void gl_client_free(void *memory) {
+  if (memory) HeapFree(GetProcessHeap(), 0, memory);
+}
+/* Two contexts share their objects: a buffer one writes the other's copy of it would not see, so neither copies buffers (GlTrack.maps_off). */
+static void tracks_share(ULONG a, ULONG b) {
+  GlTrack *first = track_of(a), *second = track_of(b);
+  if (first) first->maps_off = 1;
+  if (second) second->maps_off = 1;
+}
 
 #include "../../OpenGl/generated/GlEntries.inc"
 
@@ -186,6 +197,9 @@ static ULONG create_context(HDC dc, ULONG share, ULONG major, ULONG minor, ULONG
     SetLastError(ERROR_INVALID_PARAMETER);
     return 0;
   }
+  GlTrack *track = track_of((ULONG)r.result);      /* (a core profile context refuses names that were not generated: see GlTrack.strict_names) */
+  if (track) track->strict_names = flags & 1;
+  if (share) tracks_share(share, (ULONG)r.result);
   return (ULONG)r.result;
 }
 
@@ -221,6 +235,7 @@ static BOOL make_current(HDC dc, HDC read_dc, HGLRC rc) {
   }
   t->context = (ULONG)(ULONG_PTR)rc;
   t->track = track_of(t->context);
+  t->stream.handover = t->track && !t->track->unknown ? GL_HANDOVER_WORDS : 0;
   t->dc = rc ? dc : NULL;
   t->read_dc = rc ? read_dc : NULL;
   t->drawable = rc ? dc_drawable(dc) : 0;
@@ -259,6 +274,7 @@ BOOL WINAPI wglShareLists(HGLRC source, HGLRC target) {
   r.op = OP_SHARE_LISTS;
   r.share = (ULONG)(ULONG_PTR)source;
   r.context = (ULONG)(ULONG_PTR)target;
+  tracks_share(r.share, r.context);
   return gl_call(&r) >= 0;
 }
 

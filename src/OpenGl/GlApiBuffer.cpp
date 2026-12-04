@@ -154,6 +154,7 @@ uint64_t GlApi::map_named(uint32_t object, int64_t offset, int64_t length, uint3
   if (!b) { error(GL_INVALID_OPERATION); return 0; }
   if (offset < 0 || length < 0 || uint64_t(offset) > b->data.size() || uint64_t(length) > b->data.size() - uint64_t(offset)) { error(GL_INVALID_VALUE); return 0; }
   if (!(access & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT))) { error(GL_INVALID_OPERATION); return 0; }
+  if (length == 0) { error(GL_INVALID_OPERATION); return 0; }      // (a mapping of no bytes: OpenGL refuses it)
   if (find_mapping(object)) { error(GL_INVALID_OPERATION); return 0; }
   if (!memory_) return 0;
   const uint64_t pages = (static_cast<uint64_t>(length) + 4095) & ~uint64_t{4095};
@@ -430,6 +431,15 @@ void GlApi::glDeleteFramebuffers(GLsizei n, UserPtr framebuffers) {
 uint64_t GlApi::glIsFramebuffer(GLuint framebuffer) { return framebuffer && fbo_names_.object(framebuffer) != 0; }
 void GlApi::glBindFramebuffer(GLenum target, GLuint framebuffer) {
   if (target != GL_FRAMEBUFFER && target != GL_DRAW_FRAMEBUFFER && target != GL_READ_FRAMEBUFFER) { error(GL_INVALID_ENUM); return; }
+  // (ARB_framebuffer_object's bind - the core command - takes only names glGenFramebuffers gave, in every profile; EXT_framebuffer_object's makes the object)
+  if (framebuffer && !fbo_names_.known(framebuffer)) { error(GL_INVALID_OPERATION); return; }
+  bind_framebuffer_name(target, framebuffer);
+}
+void GlApi::glBindFramebufferEXT(GLenum target, GLuint framebuffer) {
+  if (target != GL_FRAMEBUFFER && target != GL_DRAW_FRAMEBUFFER && target != GL_READ_FRAMEBUFFER) { error(GL_INVALID_ENUM); return; }
+  bind_framebuffer_name(target, framebuffer);
+}
+void GlApi::bind_framebuffer_name(uint32_t target, uint32_t framebuffer) {
   uint32_t object = 0;
   if (framebuffer) {
     object = fbo_names_.object(framebuffer);

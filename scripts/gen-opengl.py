@@ -58,6 +58,9 @@ def _kept_arrays():
             kept["%sMatrix%sfv" % (prefix, shape)] = (first, cells * 4, first + 2)
     return kept
 KEPT_ARRAYS = _kept_arrays()
+KEPT_ARRAYS["glDrawBuffers"] = (0, 4, 1)
+# ... and those whose size is a parameter in bytes: the parameter, the pointer, and whether the command may wait with no data at all (a null pointer).
+KEPT_BYTES = {"glBufferData": (1, 2, True), "glNamedBufferData": (1, 2, True), "glBufferSubData": (2, 3, False), "glNamedBufferSubData": (2, 3, False)}
 
 # Draws that wait in the stream when the library knows they read nothing of the program's memory (gl_track_draw_waits, GlClient.h; True: indexed), and the
 # commands the library follows to know it: what each calls before it is encoded.
@@ -67,14 +70,68 @@ WAITING_DRAWS = {"glDrawArrays": False, "glDrawArraysInstanced": False, "glDrawA
 FOLLOWED = {"glBindBuffer": "gl_track_bind_buffer((uint32_t)a0, (uint32_t)a1);", "glBindVertexArray": "gl_track_bind_vao((uint32_t)a0);",
             "glDeleteBuffers": "gl_track_delete_buffers((int32_t)a0, (const uint32_t *)a1);", "glDeleteVertexArrays": "gl_track_delete_vaos((int32_t)a0, (const uint32_t *)a1);",
             "glVertexArrayElementBuffer": "gl_track_element((uint32_t)a0, (uint32_t)a1);", "glPopClientAttrib": "gl_track_unknown();", "glFeedbackBuffer": "gl_track_unknown();",
-            "glSelectBuffer": "gl_track_unknown();", "glMapBufferRange": "gl_track_map((uint32_t)a3);", "glMapNamedBufferRange": "gl_track_map((uint32_t)a3);"}
+            "glSelectBuffer": "gl_track_unknown();", "glBindFramebuffer": "gl_track_bind_framebuffer((uint32_t)a0, (uint32_t)a1);",
+            "glBindFramebufferEXT": "gl_track_bind_framebuffer_ext((uint32_t)a0, (uint32_t)a1);",
+            "glDeleteFramebuffers": "gl_track_delete_framebuffers((int32_t)a0, (const uint32_t *)a1);", "glGetIntegerv": "if (gl_track_get_integer((uint32_t)a0, (int32_t *)a1)) return;", }
+FOLLOWED.update({
+    "glFramebufferTexture1D": "gl_track_attach((uint32_t)a0, (uint32_t)a1, 1, (uint32_t)a3, (uint32_t)a4, 0, (uint32_t)a2);",
+    "glFramebufferTexture2D": "gl_track_attach((uint32_t)a0, (uint32_t)a1, 1, (uint32_t)a3, (uint32_t)a4, 0, (uint32_t)a2);",
+    "glFramebufferTexture3D": "gl_track_attach((uint32_t)a0, (uint32_t)a1, 1, (uint32_t)a3, (uint32_t)a4, (uint32_t)a5, (uint32_t)a2);",
+    "glFramebufferTexture": "gl_track_attach((uint32_t)a0, (uint32_t)a1, 1, (uint32_t)a2, (uint32_t)a3, 0xFFFFFFFFu, 0);",
+    "glFramebufferTextureLayer": "gl_track_attach((uint32_t)a0, (uint32_t)a1, 1, (uint32_t)a2, (uint32_t)a3, (uint32_t)a4, 0);",
+    "glFramebufferRenderbuffer": "gl_track_attach((uint32_t)a0, (uint32_t)a1, 2, (uint32_t)a3, 0, 0, 0);",
+    "glDrawBuffers": "gl_track_draw_buffers((int32_t)a0, (const uint32_t *)a1);", "glDrawBuffer": "gl_track_draw_buffer((uint32_t)a0);",
+    "glReadBuffer": "gl_track_read_buffer((uint32_t)a0);",
+    "glDeleteTextures": "gl_track_delete_attached(1, (int32_t)a0, (const uint32_t *)a1);", "glDeleteRenderbuffers": "gl_track_delete_attached(2, (int32_t)a0, (const uint32_t *)a1);",
+    "glPopAttrib": "gl_track_pop_attrib();", "glTexParameteri": "gl_track_tex_parameter((uint32_t)a1);", "glTexParameterf": "gl_track_tex_parameter((uint32_t)a1);",
+    "glBindBufferBase": "gl_track_bind_indexed((uint32_t)a0, (uint32_t)a2);", "glBindBufferRange": "gl_track_bind_indexed((uint32_t)a0, (uint32_t)a2);",
+    "glMapBufferRange": "{ void *own = gl_track_map_range((uint32_t)a0, (int64_t)a1, (int64_t)a2, (uint32_t)a3); if (own) return own; }",
+    "glMapBuffer": "{ void *own = gl_track_map_whole((uint32_t)a0, (uint32_t)a1); if (own) return own; }",
+    "glUnmapBuffer": "if (gl_track_unmap((uint32_t)a0)) return 1;", "glUnmapNamedBuffer": "if (gl_track_unmap_named((uint32_t)a0)) return 1;",
+    "glMapNamedBufferRange": "gl_track_map((uint32_t)a3); gl_track_buffer_named((uint32_t)a0);", "glMapNamedBuffer": "gl_track_buffer_named((uint32_t)a0);",
+    "glBufferData": "gl_track_buffer_define((uint32_t)a0);", "glBufferStorage": "gl_track_buffer_define((uint32_t)a0);",
+    "glBufferSubData": "gl_track_buffer_write((uint32_t)a0, (int64_t)a1, (int64_t)a2, a3);",
+    "glNamedBufferData": "gl_track_buffer_named((uint32_t)a0);", "glNamedBufferStorage": "gl_track_buffer_named((uint32_t)a0);",
+    "glNamedBufferSubData": "gl_track_buffer_named((uint32_t)a0);", "glFlushMappedNamedBufferRange": "gl_track_buffer_named((uint32_t)a0);",
+    "glCopyNamedBufferSubData": "gl_track_buffer_named((uint32_t)a1);", "glCopyBufferSubData": "gl_track_buffer_target((uint32_t)a1);",
+    "glGetBufferParameteriv": "{ int64_t own; if (a2 && gl_track_buffer_parameter((uint32_t)a0, (uint32_t)a1, &own)) { *a2 = (GLint)own; return; } }",
+    "glGetBufferParameteri64v": "{ int64_t own; if (a2 && gl_track_buffer_parameter((uint32_t)a0, (uint32_t)a1, &own)) { *a2 = (GLint64)own; return; } }",
+    "glGetBufferPointerv": "{ void *own; if (a2 && a1 == 0x88BDu && gl_track_buffer_pointer((uint32_t)a0, &own)) { *a2 = own; return; } }",
+    "glCheckFramebufferStatus": "{ uint32_t remembered; if (gl_track_status_get((uint32_t)a0, &remembered)) return (GLenum)remembered; }"})
+# What a command does once the kernel has answered (the result is `r`).
+ANSWERED = {"glCheckFramebufferStatus": "gl_track_status_put((uint32_t)a0, (uint32_t)r);", "glGenFramebuffers": "gl_track_made(0, (int32_t)a0, (const uint32_t *)a1);",
+            "glGenBuffers": "gl_track_made(1, (int32_t)a0, (const uint32_t *)a1);", "glCreateBuffers": "gl_track_made(1, (int32_t)a0, (const uint32_t *)a1);"}
+# The status of a framebuffer object is remembered (gl_track_status_get) while nothing happened that could change it. These commands are known to leave
+# framebuffer objects and the images attached to them as they are - what is drawn, how it is drawn, queries, buffers, programs, the fixed-function state -
+# or are followed above; every other command renews GlTrack.epoch (a display list that is called may hold any command: glCallList is not here).
+STATUS_KEEPERS = re.compile(r"^gl(" + "|".join([
+    "Uniform", "ProgramUniform", "Draw(Arrays|Elements|RangeElements|Transform|Pixels)", "MultiDraw", "VertexAttrib", "Vertex[234]", "VertexPointer", "Normal", "Color[34M]",
+    "ColorPointer", "SecondaryColor", "TexCoord", "MultiTexCoord", "FogCoord", "EdgeFlag", "Index[a-z]", "IndexPointer", "BindBuffer", "BindVertexArray", "BindTexture",
+    "ActiveTexture", "ClientActiveTexture", "BindSampler", "SamplerParameter", "UseProgram", "Viewport", "Scissor", "Depth(Func|Mask|Range)", "Blend", "Stencil", "CullFace",
+    "FrontFace", "Polygon(Mode|Offset|Stipple)", "LineWidth", "LineStipple", "PointSize", "PointParameter", "Clear", "Enable", "Disable", "TexSubImage",
+    "CompressedTexSubImage", "CopyTexSubImage", "BufferData", "BufferSubData", "MapBuffer", "UnmapBuffer", "FlushMappedBufferRange", "Get", "Is[A-Z]", "Flush$", "Finish$",
+    "Begin", "End", "MatrixMode", "LoadIdentity", "LoadMatrix", "MultMatrix", "PushMatrix", "PopMatrix", "PushAttrib", "PushClientAttrib", "PopClientAttrib", "Translate",
+    "Rotate", "Scale", "Ortho", "Frustum", "Light", "Material", "Fog[fi]", "AlphaFunc", "LogicOp", "ShadeModel", "Hint", "PixelStore", "ReadPixels", "BindFramebuffer",
+    "BindRenderbuffer", "GenFramebuffers", "DeleteFramebuffers", "QueryCounter", "Gen[A-Z]", "Delete(Buffers|Queries|VertexArrays|Program|Shader|Samplers|Sync)",
+    "Create(Shader|Program)", "ShaderSource", "CompileShader", "AttachShader", "DetachShader", "LinkProgram", "ValidateProgram", "BindAttribLocation", "BindFragDataLocation",
+    "TexEnv", "TexGen", "PatchParameter", "PrimitiveRestart", "ProvokingVertex", "SampleCoverage", "SampleMask", "MinSampleShading", "ClampColor", "FenceSync", "ClientWaitSync",
+    "WaitSync", "Rect[dfis]", "RasterPos", "WindowPos", "Bitmap", "NewList", "ListBase", "InterleavedArrays", "ArrayElement", "FeedbackBuffer", "SelectBuffer", "RenderMode",
+    "InitNames", "LoadName", "PushName", "PopName", "PassThrough", "Accum", "InvalidateBuffer", "BlitFramebuffer", "InvalidateFramebuffer", "InvalidateSubFramebuffer",
+    "VertexArrayElementBuffer", "BindVertexBuffer", "VertexBindingDivisor", "TransformFeedbackVaryings", "UniformBlockBinding"]) + ")")
+# (they hold the status too, with what they do to what the library follows; these two renew the epoch as well: an image went)
+STATUS_FOLLOWED_RENEW = {"glDeleteTextures", "glDeleteRenderbuffers"}
 def followed(c):
+    statements = []
     if c.name in FOLLOWED:
-        return FOLLOWED[c.name]
-    if c.name in POINTER_STORED or c.name == "glInterleavedArrays":      # an array set at a pointer
+        statements.append(FOLLOWED[c.name])
+    elif c.name in POINTER_STORED or c.name == "glInterleavedArrays":      # an array set at a pointer
         pointers = [p for p in c.params if p.is_pointer()]
-        return "gl_track_pointer((const void *)%s);" % pointers[-1].c_name
-    return None
+        statements.append("gl_track_pointer((const void *)%s);" % pointers[-1].c_name)
+    if "Framebuffer" in c.name and c.name not in FOLLOWED and not STATUS_KEEPERS.match(c.name):
+        statements.append("gl_track_status_off();")      # (a framebuffer object changed in a way that is not followed)
+    elif c.name in STATUS_FOLLOWED_RENEW or (c.name not in FOLLOWED and not STATUS_KEEPERS.match(c.name)):
+        statements.append("gl_track_epoch();")
+    return statements
 
 # Commands whose user-mode side does more than send the command (opengl32.dll defines them, calling tcos_<name>): a flush shows a single-buffered window.
 CLIENT_WRAPPED = {"glFlush", "glFinish", "glGetError"}
@@ -487,12 +544,19 @@ def stub_body_for(c, op, words, narrow):
                 out.append("  uint64_t wide_%s = 0;\n" % p.c_name)
                 names[p.c_name] = "(%s ? &wide_%s : 0)" % (p.c_name, p.c_name)
                 after.append("  if (%s) *%s = (void *)(uintptr_t)wide_%s;\n" % (p.c_name, p.c_name, p.c_name))
-    if followed(c):
-        out.append("  %s\n" % followed(c))
+    for statement in followed(c):
+        out.append("  %s\n" % statement)
+    if c.name in ANSWERED:
+        after.append("  %s\n" % ANSWERED[c.name])
     kept = KEPT_ARRAYS.get(c.name)
     if kept:      # (before the command begins: keeping may submit what is queued)
         count, element, array = kept
         out.append("  const void *kept = a%d > 0 ? gl_stream_keep(a%d, (uint64_t)(uint32_t)a%d * %du, %d) : 0;\n" % (count, array, count, element, words))
+        names["a%d" % array] = "(kept ? kept : (const void *)a%d)" % array
+    kept_bytes = KEPT_BYTES.get(c.name)
+    if kept_bytes:
+        size, array, null_waits = kept_bytes
+        out.append("  const void *kept = a%d > 0 ? gl_stream_keep(a%d, (uint64_t)a%d, %d) : 0;\n" % (size, array, size, words))
         names["a%d" % array] = "(kept ? kept : (const void *)a%d)" % array
     out.append(("  uint32_t *s = gl_stream_begin(%d, %d);\n" if c.params else "  (void)gl_stream_begin(%d, %d);\n") % (op + 1, words))
     at = 1
@@ -516,7 +580,9 @@ def stub_body_for(c, op, words, narrow):
         else:
             out.append("  s[%d] = (uint32_t)%s;\n" % (at, p.c_name))
         at += words_of(p)
-    if kept:
+    if kept_bytes:
+        out.append("  if (kept%s) gl_stream_end(%d);\n  else gl_stream_sync(%d);\n" % (" || !a%d" % kept_bytes[1] if kept_bytes[2] else "", words, words))
+    elif kept:
         out.append("  if (kept) gl_stream_end(%d);\n  else gl_stream_sync(%d);\n" % (words, words))
     elif c.name in WAITING_DRAWS:
         out.append("  if (gl_track_draw_waits(%d)) gl_stream_end(%d);\n  else gl_stream_sync(%d);\n" % (1 if WAITING_DRAWS[c.name] else 0, words, words))

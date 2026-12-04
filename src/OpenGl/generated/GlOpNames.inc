@@ -16,6 +16,7 @@
 "glBindBufferRange",
 "glBindFragDataLocation",
 "glBindFramebuffer",
+"glBindFramebufferEXT",
 "glBindRenderbuffer",
 "glBindSampler",
 "glBindTexture",
