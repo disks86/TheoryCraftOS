@@ -58,7 +58,7 @@ int ceil_log2(uint32_t v) {
 }
 
 // (H265Predict.cpp)
-const int8_t kTransform[32][32] =
+constexpr int8_t kTransform[32][32] =
 #include "Hardware/VideoCodec/Software/H265Transform.inc"
     ;
 const int8_t kIntraPredAngle[35] = {0, 0, 32, 26, 21, 17, 13, 9, 5, 2, 0, -2, -5, -9, -13, -17, -21, -26, -32, -26, -21, -17, -13, -9, -5, -2, 0, 2, 5, 9, 13, 17, 21, 26, 32};
@@ -419,6 +419,8 @@ class PictureEncoder {
   void amvp(int x0, int y0, int n, int list, int ref_idx, int out[2][2]) const;
   // residual
   int64_t code_block(int c, int x, int y, int log2, const int* pred, int qp, bool intra, int* bits, bool* nonzero);
+  template <int N>
+  int64_t code_transform_block(int c, int x, int y, ArrayView<const int> pred, int qp, bool intra, int* bits, bool* nonzero);
   // decisions
   int64_t decide_cu(int x, int y, int log2, int depth);
   int64_t eval_intra(int x, int y, int log2, int depth, int mode, int mode_bits);
@@ -938,94 +940,137 @@ int PictureEncoder::qp_of(int cqp, int c) const {
   return qpc + qp_bd_;
 }
 
+namespace {
+// The N x N transform matrix (row k: basis function k), as 16-bit numbers: sums of 16 x 16 bit products are what vector units do best.
+template <int N>
+struct TransformMatrix {
+  int16_t m[N][N];
+};
+template <int N>
+constexpr TransformMatrix<N> make_transform_matrix() {
+  TransformMatrix<N> t{};
+  for (int k = 0; k < N; ++k)
+    for (int i = 0; i < N; ++i) t.m[k][i] = kTransform[k * (32 / N)][i];
+  return t;
+}
+template <int N>
+constexpr TransformMatrix<N> kTransformOf = make_transform_matrix<N>();
+
+// out[k][i] = the sum over j of basis function k at j times in[i][j], rounded and shifted. Every sum fits 32 bits: a basis function's magnitudes add up to 64 N at most.
+template <int N>
+void forward_transform(const int16_t (&in)[N][N], int shift, int16_t (&out)[N][N]) {
+  const int round = 1 << (shift - 1);
+  for (int k = 0; k < N; ++k)
+    for (int i = 0; i < N; ++i) {
+      int sum = 0;
+      for (int j = 0; j < N; ++j) sum += kTransformOf<N>.m[k][j] * in[i][j];
+      out[k][i] = static_cast<int16_t>((sum + round) >> shift);
+    }
+}
+
+// sums[i] += basis function k at i times `coefficient`.
+template <int N>
+inline void add_basis(int k, int16_t coefficient, int32_t (&sums)[N]) {
+  for (int i = 0; i < N; ++i) sums[i] += kTransformOf<N>.m[k][i] * coefficient;
+}
+}  // namespace
+
 // Codes the n x n block of component c at (x, y) of that component against its prediction: the levels into coef_, the reconstruction into rec_. Returns the squared error
 // (scaled to 8 bits' range x 256 by the caller), *bits an estimate of the levels' bits.
 int64_t PictureEncoder::code_block(int c, int x, int y, int log2, const int* pred, int qp, bool intra, int* bits, bool* nonzero) {
-  const int n = 1 << log2;
+  const ArrayView<const int> p(pred, uint64_t{1} << (2 * log2));
+  switch (log2) {
+    case 2: return code_transform_block<4>(c, x, y, p, qp, intra, bits, nonzero);
+    case 3: return code_transform_block<8>(c, x, y, p, qp, intra, bits, nonzero);
+    case 4: return code_transform_block<16>(c, x, y, p, qp, intra, bits, nonzero);
+    default: return code_transform_block<32>(c, x, y, p, qp, intra, bits, nonzero);
+  }
+}
+
+template <int N>
+int64_t PictureEncoder::code_transform_block(int c, int x, int y, ArrayView<const int> pred, int qp, bool intra, int* bits, bool* nonzero) {
+  constexpr int kLog2 = __builtin_ctz(static_cast<unsigned>(N));
   const int stride = c ? cw_ : W_;
   const ArrayView<const uint16_t> src = c == 0 ? src_.y : c == 1 ? src_.u : src_.v;
-  const ArrayView<uint16_t> rec = rec_[c].view();
-  const ArrayView<int16_t> coefs = coef_[c].view();
-  const int step = 32 / n;
-  int32_t resid[32 * 32], tmp[32 * 32], level[32 * 32];
-  for (int j = 0; j < n; ++j)
-    for (int i = 0; i < n; ++i) resid[j * n + i] = src[static_cast<uint64_t>(y + j) * stride + x + i] - pred[j * n + i];
-  // forward: columns, then rows (HM's shifts: log2 + bitDepth - 9, then log2 + 6)
-  const int s1 = log2 + bd_ - 9, s2 = log2 + 6;
-  for (int k = 0; k < n; ++k)
-    for (int i = 0; i < n; ++i) {
-      int64_t e = 0;
-      for (int j = 0; j < n; ++j) e += static_cast<int64_t>(kTransform[k * step][j]) * resid[j * n + i];
-      tmp[k * n + i] = static_cast<int32_t>((e + (int64_t{1} << (s1 - 1))) >> s1);
-    }
-  const int qbits = 14 + qp / 6 + (15 - bd_ - log2);
-  const int64_t q = kQuantScale[qp % 6];
-  const int64_t round = (intra ? int64_t{171} : int64_t{85}) << (qbits - 9);
-  bool any = false;
+  auto row_at = [&](int j) { return static_cast<uint64_t>(y + j) * static_cast<uint64_t>(stride) + static_cast<uint64_t>(x); };
+  uint16_t source[N][N];
+  int predicted[N][N];
+  int16_t columns[N][N];   // the residual, a column in each row
+  for (int j = 0; j < N; ++j) {
+    ArrayView<uint16_t>(source[j]).copy_from(src.subview(row_at(j), N));
+    ArrayView<int>(predicted[j]).copy_from(pred.subview(static_cast<uint64_t>(j * N), N));
+    for (int i = 0; i < N; ++i) columns[i][j] = static_cast<int16_t>(source[j][i] - predicted[j][i]);
+  }
+  // forward: columns, then rows (HM's shifts: log2 + bitDepth - 9, then log2 + 6); both results fit 16 bits
+  int16_t half[N][N], transformed[N][N];   // (transformed: a row of the block in each column)
+  forward_transform<N>(columns, kLog2 + bd_ - 9, half);
+  forward_transform<N>(half, kLog2 + 6, transformed);
+
+  const int qbits = 14 + qp / 6 + (15 - bd_ - kLog2);
+  const uint16_t q = static_cast<uint16_t>(kQuantScale[qp % 6]);
+  const uint32_t round = (intra ? uint32_t{171} : uint32_t{85}) << (qbits - 9);
+  int16_t level[N][N];
+  int32_t any = 0;
   int b = 0;
-  for (int k = 0; k < n; ++k)
-    for (int l = 0; l < n; ++l) {
-      int64_t e = 0;
-      for (int i = 0; i < n; ++i) e += static_cast<int64_t>(kTransform[l * step][i]) * tmp[k * n + i];
-      const int64_t v = (e + (int64_t{1} << (s2 - 1))) >> s2;
-      const int64_t a = ((v < 0 ? -v : v) * q + round) >> qbits;
-      const int32_t lv = static_cast<int32_t>(a > 32767 ? 32767 : a);
-      level[k * n + l] = v < 0 ? -lv : lv;
-      if (lv) {
-        any = true;
-        b += lv == 1 ? 3 : 5 + 2 * ilog2(static_cast<uint32_t>(lv));
-      }
+  for (int k = 0; k < N; ++k) {
+    int32_t row_any = 0;
+    for (int l = 0; l < N; ++l) {
+      const int v = transformed[l][k];
+      const uint32_t a = (static_cast<uint32_t>(static_cast<uint16_t>(iabs(v))) * q + round) >> qbits;
+      const int lv = a > 32767 ? 32767 : static_cast<int>(a);
+      level[k][l] = static_cast<int16_t>(v < 0 ? -lv : lv);
+      row_any |= lv;
     }
-  *nonzero = any;
+    any |= row_any;
+    if (row_any)
+      for (const int16_t lv : level[k]) {
+        const uint32_t a = static_cast<uint32_t>(iabs(lv));
+        const int cost = 3 + 2 * (31 - __builtin_clz(a | 1)) + 2 * (a > 1);
+        b += a ? cost : 0;
+      }
+  }
+  *nonzero = any != 0;
   *bits = any ? b + 6 : 1;
-  for (int j = 0; j < n; ++j)
-    for (int i = 0; i < n; ++i) coefs[static_cast<uint64_t>(y + j) * stride + x + i] = static_cast<int16_t>(level[j * n + i]);
+  const ArrayView<int16_t> coefs = coef_[c].view();
+  for (int j = 0; j < N; ++j) coefs.subview(row_at(j), N).copy_from(ArrayView<int16_t>(level[j]));
+
+  // 8.6.2 / 8.6.4.2 exactly as the decoder; zero coefficients (most of them) add nothing
+  int32_t residual[N][N] = {};
+  if (any) {
+    const int bd_shift = bd_ + kLog2 - 5;
+    const int64_t scale = static_cast<int64_t>(kLevelScale[qp % 6]) << (qp / 6);
+    int32_t sums[N][N] = {};     // column xx of the first pass in row xx
+    bool used[N] = {};
+    for (int j = 0; j < N; ++j)
+      for (int xx = 0; xx < N; ++xx) {
+        if (!level[j][xx]) continue;
+        const int64_t v = (static_cast<int64_t>(level[j][xx]) * 16 * scale + (int64_t{1} << (bd_shift - 1))) >> bd_shift;
+        add_basis<N>(j, static_cast<int16_t>(v < -32768 ? -32768 : v > 32767 ? 32767 : v), sums[xx]);
+        used[xx] = true;
+      }
+    for (int xx = 0; xx < N; ++xx) {
+      if (!used[xx]) continue;
+      for (int yy = 0; yy < N; ++yy) add_basis<N>(xx, static_cast<int16_t>(clip3(-32768, 32767, (sums[xx][yy] + 64) >> 7)), residual[yy]);
+    }
+    const int final_shift = 20 - bd_, final_round = 1 << (final_shift - 1);
+    for (auto& row : residual)
+      for (int32_t& r : row) r = (r + final_round) >> final_shift;
+  }
+  const ArrayView<uint16_t> rec = rec_[c].view();
   const int max_value = (1 << bd_) - 1;
   int64_t sse = 0;
-  if (!any) {
-    for (int j = 0; j < n; ++j)
-      for (int i = 0; i < n; ++i) {
-        const int v = pred[j * n + i];
-        rec[static_cast<uint64_t>(y + j) * stride + x + i] = static_cast<uint16_t>(v);
-        const int d = v - src[static_cast<uint64_t>(y + j) * stride + x + i];
-        sse += d * d;
-      }
-    return sse;
+  for (int j = 0; j < N; ++j) {
+    uint16_t out[N];
+    int row_sse = 0;
+    for (int i = 0; i < N; ++i) {
+      const int v = clip3(0, max_value, predicted[j][i] + residual[j][i]);
+      const int16_t d = static_cast<int16_t>(v - source[j][i]);
+      out[i] = static_cast<uint16_t>(v);
+      row_sse += d * d;
+    }
+    rec.subview(row_at(j), N).copy_from(ArrayView<uint16_t>(out));
+    sse += row_sse;
   }
-  // 8.6.2 / 8.6.4.2 exactly as the decoder
-  const int bd_shift = bd_ + log2 - 5;
-  const int64_t scale = static_cast<int64_t>(kLevelScale[qp % 6]) << (qp / 6);
-  int32_t d[32 * 32], g[32 * 32];
-  for (int i = 0; i < n * n; ++i) {
-    if (level[i] == 0) {
-      d[i] = 0;
-      continue;
-    }
-    const int64_t v = (static_cast<int64_t>(level[i]) * 16 * scale + (int64_t{1} << (bd_shift - 1))) >> bd_shift;
-    d[i] = static_cast<int32_t>(v < -32768 ? -32768 : v > 32767 ? 32767 : v);
-  }
-  const int final_shift = 20 - bd_;
-  const int64_t final_round = int64_t{1} << (final_shift - 1);
-  for (int xx = 0; xx < n; ++xx)
-    for (int yy = 0; yy < n; ++yy) {
-      int64_t e = 0;
-      for (int j = 0; j < n; ++j) {
-        const int cj = d[j * n + xx];
-        if (cj) e += static_cast<int64_t>(kTransform[j * step][yy]) * cj;
-      }
-      const int64_t t = (e + 64) >> 7;
-      g[yy * n + xx] = static_cast<int32_t>(t < -32768 ? -32768 : t > 32767 ? 32767 : t);
-    }
-  for (int yy = 0; yy < n; ++yy)
-    for (int xx = 0; xx < n; ++xx) {
-      int64_t e = 0;
-      for (int j = 0; j < n; ++j) e += static_cast<int64_t>(kTransform[j * step][xx]) * g[yy * n + j];
-      const int r = static_cast<int32_t>((e + final_round) >> final_shift);
-      const int v = clip3(0, max_value, pred[yy * n + xx] + r);
-      rec[static_cast<uint64_t>(y + yy) * stride + x + xx] = static_cast<uint16_t>(v);
-      const int dd = v - src[static_cast<uint64_t>(y + yy) * stride + x + xx];
-      sse += dd * dd;
-    }
   return sse;
 }
 
