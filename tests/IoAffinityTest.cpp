@@ -147,6 +147,36 @@ void test_queue_core() {
   CHECK(choose_queue_core(hints(6, -1), all, fresh.view(), ArrayView<const uint32_t>()) == 6);
 }
 
+// A thread pinned to a busy core: the thread running there gives the core up when it can go on elsewhere at once, and only then.
+void test_gives_way_to_pinned() {
+  Machine m;
+  const CoreSet all = CoreSet::all();
+  for (CorePlace& c : m.cores) c.idle = false;
+  // No idle core: the running thread stays (it would only wait in a queue itself).
+  CHECK(!gives_way_to_pinned(false, 3, 3, all, 2, m.view()));
+  // An idle core it may run on: it gives way to a thread of its own priority, or a higher one.
+  m.cores[5].idle = true;
+  CHECK(gives_way_to_pinned(false, 3, 3, all, 2, m.view()));
+  CHECK(gives_way_to_pinned(false, 3, 4, all, 2, m.view()));
+  // ... not to a lower one, and not when it is pinned itself.
+  CHECK(!gives_way_to_pinned(false, 3, 2, all, 2, m.view()));
+  CHECK(!gives_way_to_pinned(true, 3, 3, all, 2, m.view()));
+  // The idle core must be one the running thread may use, online, and another than this one.
+  CoreSet some;
+  some.add(2);
+  some.add(4);
+  CHECK(!gives_way_to_pinned(false, 3, 3, some, 2, m.view()));
+  some.add(5);
+  CHECK(gives_way_to_pinned(false, 3, 3, some, 2, m.view()));
+  m.cores[5].online = false;
+  CHECK(!gives_way_to_pinned(false, 3, 3, some, 2, m.view()));
+  m.cores[5].online = true;
+  m.cores[5].idle = false;
+  m.cores[2].idle = true;      // (its own core counting as idle - the claim of a wake-up - is no other core)
+  CHECK(!gives_way_to_pinned(false, 3, 3, all, 2, m.view()));
+  CHECK(!gives_way_to_pinned(false, 3, 3, all, 2, ArrayView<const CorePlace>()));
+}
+
 // Three nodes of two cores: 0-1 node 0, 2-3 node 1, 4-5 node 2, each core its own cache. Node 0 is near node 2 (12) and far from node 1 (30).
 void test_numa_distances() {
   CorePlace cores[6];
@@ -380,6 +410,7 @@ int main() {
   test_wake_core();
   test_interrupt_core();
   test_queue_core();
+  test_gives_way_to_pinned();
   test_numa_distances();
   test_learned_core();
   test_steering();

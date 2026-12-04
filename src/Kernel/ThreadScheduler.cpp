@@ -104,6 +104,9 @@ struct PerCore {
   Thread* sleepers = nullptr;    // by wake_tsc, through Thread::sleep_next
   uint64_t next_wake_tsc = 0;    // the first sleeper's wake_tsc, ~0 without one (atomic: on_timer looks without the lock)
   bool running_idle = true;      // the core runs its idle thread (atomic: other cores look, see sent_elsewhere)
+  // A thread that may run on this core alone was made ready while the core ran another: its priority plus one (atomic, 0: none; the highest of
+  // several). enqueue_ready sets it and interrupts the core; reschedule takes it - see scheduling::gives_way_to_pinned.
+  uint32_t pinned_ready = 0;
 };
 
 struct Scheduler {
@@ -512,7 +515,22 @@ void enqueue_ready(Thread* t) {
   spin_lock(&pc.lock);
   queue_on_locked(t, static_cast<uint32_t>(core));
   spin_unlock(&pc.lock);
-  if (target < 0) return;
+  if (target < 0) {
+    // No idle core it may run on. A thread pinned to its one core would wait there for whatever runs on it - until that blocks, or its slice ends -
+    // although the other may run anywhere and other cores stand idle (the kernel's main thread waited 2.6 ms on average behind a program's threads
+    // so). The core is told at once, and decides (reschedule).
+    if (!g.running || __atomic_load_n(&t->affinity, __ATOMIC_RELAXED) != core || !g.cores[core].online) return;
+    const uint32_t level = static_cast<uint32_t>(t->priority) + 1;
+    uint32_t seen = __atomic_load_n(&pc.pinned_ready, __ATOMIC_ACQUIRE);
+    while (seen < level && !__atomic_compare_exchange_n(&pc.pinned_ready, &seen, level, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+    Core& busy = g.cores[core];
+    if (&busy == this_core() && busy.exit_reschedules) {
+      busy.resched = true;
+      return;
+    }
+    send_wakeup(busy.apic_id);
+    return;
+  }
   Core& c = g.cores[target];
   if (g.running && &c == this_core() && c.exit_reschedules) {
     c.resched = true;
@@ -685,11 +703,17 @@ Frame* reschedule(Frame* frame, Core* c, bool voluntary) {
   spin_lock(&pc.lock);
   set_place_idle(c->index, prev->is_idle);   // (undoes enqueue_ready's claim if the thread it was woken for went elsewhere)
   const ThreadState state = state_of(prev);
+  // (a thread pinned to this core that became ready meanwhile: whatever happens now, the note is taken)
+  const uint32_t pinned = __atomic_exchange_n(&pc.pinned_ready, 0u, __ATOMIC_ACQ_REL);
+  bool moves_on = false;      // (prev gives the core to that thread: it does not compete for this core, and finish_switch sends it to an idle one)
   if (!voluntary && state == ThreadState::Running) {
     const Next wanted = pick_next(c, false);
     // Keeps running when nobody else wants the core, or until its slice ends unless its core was taken away or something of a strictly higher
     // priority is now ready (which does not wait out the slice).
-    const bool stay = eligible(prev, c) && (wanted.level < 0 || (!prev->is_idle && c->slice > 0 && wanted.level <= prev->priority));
+    moves_on = pinned != 0 && !prev->is_idle && wanted.level >= 0 &&
+               scheduling::gives_way_to_pinned(__atomic_load_n(&prev->affinity, __ATOMIC_RELAXED) >= 0, prev->priority, static_cast<int32_t>(pinned) - 1,
+                                               allowed_cores(prev), c->index, places());
+    const bool stay = !moves_on && eligible(prev, c) && (wanted.level < 0 || (!prev->is_idle && c->slice > 0 && wanted.level <= prev->priority));
     if (stay) {
       spin_unlock(&pc.lock);
       spin_unlock(&prev->wake_lock);
@@ -701,7 +725,7 @@ Frame* reschedule(Frame* frame, Core* c, bool voluntary) {
   // frame. If prev were visible to another core before that, that core could resume it and its calls would overwrite those return addresses. So prev only becomes
   // runnable (and reapable: on_cpu) in finish_switch(), which the stub calls on the new thread's stack.
   if (state == ThreadState::Running) set_state(prev, ThreadState::Ready);
-  const bool requeued = state_of(prev) == ThreadState::Ready && !prev->is_idle;
+  const bool requeued = state_of(prev) == ThreadState::Ready && !prev->is_idle && !moves_on;
   if (requeued) {      // (so that it competes for this core as before; taken out again below)
     prev->ready_tsc = hardware::read_tsc();
     prev->wake_core = -1;

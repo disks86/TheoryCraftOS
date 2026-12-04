@@ -33,6 +33,12 @@ The policy is in `src/CPUScheduler/IoAffinity.{hpp,cpp}`. It takes no locks and 
 
   Within a queue, the thread this core was woken for comes first, then the best score. A thread sent to another core that is still idle is
   left for that core.
+- **Pinned threads:** a thread that may run on one core alone has no other core to go to. When it becomes ready while its core runs another
+  thread, that core is interrupted at once (`PerCore::pinned_ready`), and the thread running there gives the core up if it can go on elsewhere
+  right away (`gives_way_to_pinned`): it is not pinned itself, the pinned thread's priority is not below its own, and a core it may run on is
+  idle. Otherwise the pinned thread waits as any queued thread does. Measured with Unigine Heaven on four cores: the kernel's main thread
+  (pinned to the boot core) was late by more than 0.2 ms 11,000 times in a run, 2.6 ms on average, behind the program's threads while two
+  cores stood idle; now 3,100 times.
 - **Cache domains:** on x86, CPUID leaf 4 or 0x8000001D gives the number of logical processors sharing the last-level cache, and APIC ids are
   grouped by it. On AArch64 the MPIDR cluster sets the domain. RISC-V and LoongArch treat all cores as one domain.
 - **NUMA nodes:** at boot, `kernel::apply_acpi_numa` (`src/Kernel/Numa`, used by the x86-64 and AArch64 boots) reads the ACPI SRAT

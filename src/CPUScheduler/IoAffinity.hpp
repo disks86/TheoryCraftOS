@@ -146,6 +146,13 @@ constexpr uint32_t kQueueImbalance = 2;
 int32_t choose_queue_core(const PlacementHints& hints, const CoreSet& allowed, ArrayView<const CorePlace> cores, ArrayView<const uint32_t> queued,
                           const NumaDistances* distances = nullptr);
 
+// A thread that may run on one core alone (pinned to `core`) became ready while that core runs another thread. Whether the running thread gives the
+// core up at once instead of keeping it until it blocks or its slice ends: when it is not pinned itself (`running_allowed` has more than this core),
+// the pinned thread's priority is not below its own, and a core it may run on is idle - it goes on there, so it loses nothing but the move, and the
+// pinned thread does not wait behind it while cores stand idle. Without this a pinned thread waits out whatever happens to run on its core.
+bool gives_way_to_pinned(bool running_pinned, int32_t running_priority, int32_t pinned_priority, const CoreSet& running_allowed, uint32_t core,
+                         ArrayView<const CorePlace> cores);
+
 // The core a new device's interrupt should be sent to: an online core in `allowed`, of `kind` if one is online (-1: any kind), carrying the fewest
 // device interrupts already (`devices_per_core[i]`, missing entries count as 0), not `avoid` unless no other core qualifies, the lowest index on a
 // tie; on the device's NUMA `node` (-1: none) before any other node. kNoCore if no core is online.

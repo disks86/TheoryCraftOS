@@ -64,6 +64,14 @@ int32_t choose_wake_core(const PlacementHints& hints, const CoreSet& allowed, Ar
   return best;
 }
 
+bool gives_way_to_pinned(bool running_pinned, int32_t running_priority, int32_t pinned_priority, const CoreSet& running_allowed, uint32_t core,
+                         ArrayView<const CorePlace> cores) {
+  if (running_pinned || pinned_priority < running_priority) return false;
+  for (uint32_t i = 0; i < cores.size() && i < kMaxPlacementCores; ++i)
+    if (i != core && cores[i].online && cores[i].idle && running_allowed.has(i)) return true;
+  return false;
+}
+
 int32_t choose_queue_core(const PlacementHints& hints, const CoreSet& allowed, ArrayView<const CorePlace> cores, ArrayView<const uint32_t> queued,
                           const NumaDistances* distances) {
   int32_t best = kNoCore, shortest = kNoCore;
