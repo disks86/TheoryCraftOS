@@ -91,6 +91,40 @@ Report errors through return values, not exceptions, wherever the requirements a
   part of normal operation (end of file in a read loop, a cache or lookup miss, would-block on a non-blocking handle, a timeout that
   is polled for) is not an error path and gets no hint. Do not use `[[likely]]` to say the same thing from the other side.
 
+## Branchless code
+
+Prefer branch-free code where a condition only chooses between values, above all in hot paths and inner loops (codecs, pixels and
+audio, hashing, parsing, schedulers, allocators, emulators). A branch the CPU cannot predict costs 10 to 20 cycles and stops the
+compiler from vectorizing the loop.
+
+- Write selections so the compiler can emit a conditional move (`cmov`, `csel`): compute both values, then pick one with a simple
+  ternary (`x = a < b ? a : b;`). Both sides must be cheap, free of side effects and safe to evaluate: no calls, and no load that is
+  only valid on one side.
+- Use arithmetic in place of small branches: `count += value == wanted;`, `mask = 0 - uint32_t(condition)` then
+  `(a & mask) | (b & ~mask)`, `(n + align - 1) & ~(align - 1)` for a power-of-two alignment. Use unsigned types where the
+  arithmetic may wrap.
+- Merge range checks on unsigned values (`uint32_t(c - '0') < 10`), and join cheap conditions with `&` and `|` on `bool` values when the
+  right side is safe to evaluate whatever the left side is. Keep `&&` and `||` when the left side guards the right (null, bounds).
+- Replace `if`/`switch` chains that map a value to a value with a `constexpr` lookup table, indexed within its bounds.
+- Use compiler builtins for bit work instead of loops: `__builtin_ctzll`, `__builtin_clzll`, `__builtin_popcountll`, `__builtin_bswap32`,
+  `__builtin_add_overflow`. `ctz` and `clz` are undefined for zero, and popcount can become a library call without the target's
+  instruction enabled.
+- Move conditions out of loops: test what does not change once, before the loop, and handle edges and tails separately, so that the
+  body is straight-line code.
+- Use SIMD compares and blends, min/max and saturating instructions for data-parallel work. Keep intrinsics in one small helper per
+  operation, with a portable version for the other architectures. Anything above the architecture's baseline needs a run-time CPU
+  feature check, made once outside the loop, and a context where the kernel saves those registers.
+
+Where a branch is the better choice:
+
+- Error paths, bounds checks and other well-predicted branches stay branches, with `[[unlikely]]` as described under Error handling.
+  Never drop a check to make code branchless.
+- Keep a branch that skips expensive work (a cache miss, a division, a call, a lock).
+- Keep code readable: outside hot paths, a plain `if` is better than a bit trick. Comment any trick that is not obvious.
+- The compiler decides in the end, and may turn a ternary into a branch or a branch into a conditional move. In hot code, check the
+  generated assembly and measure before and after, at the optimization level the file is built with. Keep the version that is faster.
+- Comparisons of secrets (keys, MACs, padding) must be constant-time whatever their speed: use `crypto::equal_constant_time`.
+
 ## Concurrent data structures
 
 Shared state touched by more than one core, thread or interrupt handler goes in one of these, not in a bare container, a hand-rolled
