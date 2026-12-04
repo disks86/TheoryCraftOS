@@ -59,6 +59,23 @@ def _kept_arrays():
     return kept
 KEPT_ARRAYS = _kept_arrays()
 
+# Draws that wait in the stream when the library knows they read nothing of the program's memory (gl_track_draw_waits, GlClient.h; True: indexed), and the
+# commands the library follows to know it: what each calls before it is encoded.
+WAITING_DRAWS = {"glDrawArrays": False, "glDrawArraysInstanced": False, "glDrawArraysInstancedBaseInstance": False, "glDrawElements": True, "glDrawRangeElements": True,
+                 "glDrawElementsBaseVertex": True, "glDrawRangeElementsBaseVertex": True, "glDrawElementsInstanced": True, "glDrawElementsInstancedBaseVertex": True,
+                 "glDrawElementsInstancedBaseInstance": True, "glDrawElementsInstancedBaseVertexBaseInstance": True}
+FOLLOWED = {"glBindBuffer": "gl_track_bind_buffer((uint32_t)a0, (uint32_t)a1);", "glBindVertexArray": "gl_track_bind_vao((uint32_t)a0);",
+            "glDeleteBuffers": "gl_track_delete_buffers((int32_t)a0, (const uint32_t *)a1);", "glDeleteVertexArrays": "gl_track_delete_vaos((int32_t)a0, (const uint32_t *)a1);",
+            "glVertexArrayElementBuffer": "gl_track_element((uint32_t)a0, (uint32_t)a1);", "glPopClientAttrib": "gl_track_unknown();", "glFeedbackBuffer": "gl_track_unknown();",
+            "glSelectBuffer": "gl_track_unknown();", "glMapBufferRange": "gl_track_map((uint32_t)a3);", "glMapNamedBufferRange": "gl_track_map((uint32_t)a3);"}
+def followed(c):
+    if c.name in FOLLOWED:
+        return FOLLOWED[c.name]
+    if c.name in POINTER_STORED or c.name == "glInterleavedArrays":      # an array set at a pointer
+        pointers = [p for p in c.params if p.is_pointer()]
+        return "gl_track_pointer((const void *)%s);" % pointers[-1].c_name
+    return None
+
 # Commands whose user-mode side does more than send the command (opengl32.dll defines them, calling tcos_<name>): a flush shows a single-buffered window.
 CLIENT_WRAPPED = {"glFlush", "glFinish", "glGetError"}
 
@@ -470,6 +487,8 @@ def stub_body_for(c, op, words, narrow):
                 out.append("  uint64_t wide_%s = 0;\n" % p.c_name)
                 names[p.c_name] = "(%s ? &wide_%s : 0)" % (p.c_name, p.c_name)
                 after.append("  if (%s) *%s = (void *)(uintptr_t)wide_%s;\n" % (p.c_name, p.c_name, p.c_name))
+    if followed(c):
+        out.append("  %s\n" % followed(c))
     kept = KEPT_ARRAYS.get(c.name)
     if kept:      # (before the command begins: keeping may submit what is queued)
         count, element, array = kept
@@ -499,6 +518,8 @@ def stub_body_for(c, op, words, narrow):
         at += words_of(p)
     if kept:
         out.append("  if (kept) gl_stream_end(%d);\n  else gl_stream_sync(%d);\n" % (words, words))
+    elif c.name in WAITING_DRAWS:
+        out.append("  if (gl_track_draw_waits(%d)) gl_stream_end(%d);\n  else gl_stream_sync(%d);\n" % (1 if WAITING_DRAWS[c.name] else 0, words, words))
     elif c.sync():
         out.append("  %sgl_stream_sync(%d);\n" % ("" if c.is_void() else "const uint64_t r = ", words))
         out += after

@@ -84,6 +84,12 @@ uint64_t gl_stream_submit(const uint32_t* words, uint32_t count) {
   return g_api->execute(ConstByteView(reinterpret_cast<const uint8_t*>(words), uint64_t{count} * 4), g_memory);
 }
 
+// (a stream nothing waits for runs like any other here: there is no worker. What the context has bound is followed as opengl32.dll follows it, so a draw
+// that reads nothing of the program's memory waits in the stream - and one the library wrongly lets wait reads arrays the test has changed or freed since.)
+void gl_stream_submit_queued(const uint32_t* words, uint32_t count) { (void)gl_stream_submit(words, count); }
+static GlTrack g_track;
+GlTrack* gl_track_current(void) { return &g_track; }
+
 #include "OpenGl/generated/GlEntries.inc"
 
 // (what the library defines around the generated encoders: CLIENT_WRAPPED in scripts/gen-opengl.py)
@@ -111,6 +117,7 @@ struct Fixture {
   GlApi api;
   explicit Fixture(bool core = false, bool accum = false, bool es = false) : surface(g_alloc, config(accum)), api(g_alloc, group, context(core, es)) {
     g_api = &api;
+    g_track = GlTrack{};      // (a new context: nothing bound)
     api.bind_surface(&surface);
     if (!core && !es) {
       glMatrixMode(GL_PROJECTION);
@@ -2312,6 +2319,7 @@ static void test_join_group() {
     CHECK(glGetError() == GL_NO_ERROR);
   }
   g_api = &first.api;
+  g_track.unknown = 1;      // (another context than the one last followed)
   CHECK(glIsTexture(tex));
 }
 
@@ -2405,7 +2413,78 @@ static void test_bad_streams() {
   CHECK(true);
 }
 
+// What the library follows of a context's bindings to know whether a draw reads the program's memory (GlTrack, GlClient.h): only then may the draw wait in the
+// stream, and its stream be handed to the worker.
+static void test_draw_tracking() {
+  g_track = GlTrack{};
+  CHECK(gl_track_draw_waits(0) && !gl_track_draw_waits(1));      // a new context: no arrays set; no element array buffer
+  // the element array buffer is the vertex array object's
+  gl_track_bind_buffer(0x8893, 5);
+  CHECK(gl_track_draw_waits(1));
+  gl_track_bind_vao(7);
+  CHECK(!gl_track_draw_waits(1));
+  gl_track_bind_buffer(0x8893, 6);
+  CHECK(gl_track_draw_waits(1));
+  gl_track_bind_vao(0);
+  CHECK(gl_track_draw_waits(1));
+  gl_track_element(9, 4);      // glVertexArrayElementBuffer of an object that is not bound
+  gl_track_bind_vao(9);
+  CHECK(gl_track_draw_waits(1));
+  gl_track_element(9, 0);
+  CHECK(!gl_track_draw_waits(1));
+  // a deleted buffer leaves the bound object's element array, not another object's
+  gl_track_bind_vao(0);
+  const uint32_t five[2] = {0, 5}, six = 6, seven = 7;
+  gl_track_delete_buffers(2, five);
+  CHECK(!gl_track_draw_waits(1));
+  gl_track_delete_buffers(1, &six);
+  gl_track_bind_vao(7);
+  CHECK(gl_track_draw_waits(1));
+  // a deleted vertex array object: the default one is bound, and the name made again has nothing
+  gl_track_delete_vaos(1, &seven);
+  CHECK(g_track.vao == 0 && !gl_track_draw_waits(1));
+  gl_track_bind_vao(7);
+  CHECK(!gl_track_draw_waits(1));
+  gl_track_delete_buffers(-1, &six);
+  gl_track_delete_buffers(1, nullptr);
+  gl_track_delete_vaos(1, nullptr);
+  // arrays: from a buffer they are no memory of the program's; an offset of 0 with no buffer reads nothing either; a pointer with no buffer is
+  int place = 0;
+  gl_track_bind_buffer(0x8892, 3);
+  gl_track_pointer(&place);
+  CHECK(gl_track_draw_waits(0) && g_track.array_buffer == 3);
+  const uint32_t three = 3;
+  gl_track_delete_buffers(1, &three);
+  CHECK(g_track.array_buffer == 0);
+  gl_track_pointer(nullptr);
+  CHECK(gl_track_draw_waits(0));
+  gl_track_pointer(&place);
+  CHECK(!gl_track_draw_waits(0) && !gl_track_draw_waits(1));
+  gl_track_bind_buffer(0x8892, 3);
+  CHECK(!gl_track_draw_waits(0));      // (for good: the array may still be enabled)
+  // a persistent mapping, and what else is not followed
+  g_track = GlTrack{};
+  gl_track_map(0x0002);
+  CHECK(gl_track_draw_waits(0));
+  gl_track_map(0x0042);
+  CHECK(!gl_track_draw_waits(0) && g_track.unknown);
+  // more vertex array objects than are kept: not followed from then on
+  g_track = GlTrack{};
+  for (uint32_t v = 1; v <= GL_TRACKED_VAOS; ++v) {
+    gl_track_bind_vao(v);
+    gl_track_bind_buffer(0x8893, 100 + v);
+  }
+  CHECK(!g_track.unknown && gl_track_draw_waits(1));
+  gl_track_bind_vao(GL_TRACKED_VAOS + 1);
+  gl_track_bind_buffer(0x8893, 0);      // (unbinding where nothing is kept needs no room)
+  CHECK(!g_track.unknown && !gl_track_draw_waits(1));
+  gl_track_bind_buffer(0x8893, 9);
+  CHECK(g_track.unknown && !gl_track_draw_waits(0));
+  g_track = GlTrack{};
+}
+
 int main() {
+  test_draw_tracking();
   test_strings_and_errors();
   test_clear_and_immediate();
   test_polygon_and_modes();

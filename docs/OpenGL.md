@@ -47,6 +47,29 @@ conditional rendering (the draws are made: the same picture, more work), `glSamp
 `glTexImage2D/3DMultisample` (the storage of one sample a texel: a framebuffer can render into one) and `glTexBuffer` (kept and reported). Sampling a
 multisample or buffer texture (`sampler2DMS`, `samplerBuffer`) is not in GLSL yet. Unigine Heaven's GL renderer looks up all of these.
 
+## The worker
+
+A Windows program's command streams run on a kernel thread of their own (`gl-worker`, `src/OpenGl/WindowsGl.cpp`, queue in `src/OpenGl/GlAsync.hpp`), so the
+program's thread works out its next commands while the last ones are drawn: a program that draws from one thread was held to what that thread could do, most
+of it the kernel's side of its draws.
+
+- **What is handed over.** A stream nothing waits for - the library's buffer is full, the context changes, a swap follows - is sent with flag 1 of
+  `kExecute`; the kernel copies its words and the values the library kept for it (`gl_stream_keep`: the request's `window` is where they are in the program,
+  `width` how many bytes), queues the copy and returns. The worker runs the queue in order, each stream under its process's lock in `GlService`, with a memory
+  that is the kept values and nothing else (`KeptMemory`): it never reads the program's address space. At most 32 streams wait; a program that fills them
+  faster runs its stream itself, after the others.
+- **What waits.** Every other request of the process - a stream with a result or one that reads or writes the program's memory, a swap, making a context
+  current - first waits until none of its streams is queued or running, so a program's commands run in the order it gave them and a result is the result of
+  everything before it.
+- **Which draws wait in the stream.** A draw is sent at once when it may read the program's memory - an array set from a pointer with no array buffer bound,
+  indices with no element array buffer - and waits in the stream when it does not. The library follows the bindings that decide it for each context
+  (`GlTrack`, `GlClient.h`: `GL_ARRAY_BUFFER`, the bound vertex array object and each object's element array buffer; `scripts/gen-opengl.py` `FOLLOWED`,
+  `WAITING_DRAWS`). It errs to the slow side only: once a context has set an array from the program's memory every draw of it is sent at once from then on,
+  and once something happened the library does not follow (`glPopClientAttrib`, a persistent buffer mapping, feedback and selection buffers, more than 512
+  vertex array objects) every stream of the context is waited for.
+- **Counts.** At the end of an autorun the kernel logs `autorun: opengl streams run by the worker N, by the programs' own calls M (K for a full queue)`.
+- Linux programs (`libEGL.so.1`) hand nothing over yet: their library sends every draw at once and waits for every stream.
+
 ## Tests
 
 - `tests/run_host_tests.sh OpenGlTest`: the generated client entries drive the real stream into `GlApi` (ASan+UBSan): immediate mode, quads/polygons, polygon modes, culling,

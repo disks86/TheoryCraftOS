@@ -30,6 +30,12 @@ uint32_t windows_gl_service(process::Process& p, const process::SyscallRequest& 
 uint32_t gl_request(process::Process& p, uint64_t request, bool linux_process);
 // Makes `service` the system's OpenGL and the one Windows programs reach.
 void install_windows_gl(GlService& service);
+// Who ran the programs' command streams so far: the worker (`handed_over`), or the program's own call - because it waited for the stream (`waited_for`, which
+// counts the next ones too) or because the worker's queue was full (`queue_full`).
+struct GlWorkCounts { uint64_t handed_over = 0, queue_full = 0, waited_for = 0; };
+GlWorkCounts gl_work_counts();
+// A process has ended: the streams it handed to the worker go, and the service drops its contexts and surfaces.
+void gl_process_exited(uint64_t pid);
 // Makes `service` the system's OpenGL and the one Linux programs reach.
 void install_linux_gl(GlService& service);
 

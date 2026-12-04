@@ -286,6 +286,10 @@ uint64_t gl_stream_submit(const uint32_t *words, uint32_t count) {
   return r.result;
 }
 
+/* (this library's kernel side runs every stream in the call that sends it, and the library follows no bindings: every draw is sent at once) */
+void gl_stream_submit_queued(const uint32_t *words, uint32_t count) { (void)gl_stream_submit(words, count); }
+GlTrack *gl_track_current(void) { return NULL; }
+
 #include "../../OpenGl/generated/GlEntries.inc"
 
 GLAPI GLenum APIENTRY glGetError(void) { return tcos_glGetError(); }

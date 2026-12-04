@@ -93,11 +93,111 @@ typedef struct GlStream {
 
 GlStream *gl_stream_current(void);
 uint64_t gl_stream_submit(const uint32_t *words, uint32_t count);
+/* The same for a submission nothing waits for (the buffer is full, the context changes, a swap follows): a library whose kernel side queues such streams
+ * (opengl32.dll: the worker, docs/OpenGL.md) returns before they have run; another runs them as gl_stream_submit does. */
+void gl_stream_submit_queued(const uint32_t *words, uint32_t count);
+
+/* ---- What a context has bound, as far as it decides whether a draw reads the program's memory. A draw that does not - its arrays are buffer objects, its
+ * indices an element array buffer's - waits in the stream like any other command, and the stream it is in may be handed over without waiting for it; one that
+ * does is sent at once, as every draw was: the program may change its arrays the moment the call returns.
+ * The library keeps this for each context (gl_track_current: NULL where it keeps none, and every draw is then sent at once):
+ *   unknown        something happened that the library does not follow (glPopClientAttrib, a persistently mapped buffer, feedback and selection buffers, more
+ *                  vertex array objects than it keeps): from then on every draw of the context is sent at once, and so is every stream;
+ *   client_arrays  an array was set from the program's memory (a pointer with no array buffer bound): from then on every draw is sent at once;
+ *   array_buffer   GL_ARRAY_BUFFER's binding; vao: the vertex array object bound; vaos: the element array buffer of each one that has one bound.
+ * It errs to the safe side only: a draw it sends at once although nothing of the program's memory is read costs time, nothing else. */
+#define GL_TRACKED_VAOS 512u
+typedef struct GlTrack {
+  uint32_t unknown, client_arrays;
+  uint32_t array_buffer, vao;
+  uint32_t count;
+  struct { uint32_t vao, element; } vaos[GL_TRACKED_VAOS];
+} GlTrack;
+GlTrack *gl_track_current(void);
+
+static inline void gl_track_unknown(void) {
+  GlTrack *t = gl_track_current();
+  if (t) t->unknown = 1;
+}
+/* Where the element array buffer of a vertex array object is kept (made if it is not there and `make`); NULL: not kept. */
+static inline uint32_t *gl_track_element_of(GlTrack *t, uint32_t vao, int make) {
+  for (uint32_t i = 0; i < t->count; ++i)
+    if (t->vaos[i].vao == vao) return &t->vaos[i].element;
+  if (!make) return 0;
+  if (t->count >= GL_TRACKED_VAOS) {
+    t->unknown = 1;
+    return 0;
+  }
+  t->vaos[t->count].vao = vao;
+  t->vaos[t->count].element = 0;
+  return &t->vaos[t->count++].element;
+}
+static inline void gl_track_bind_buffer(uint32_t target, uint32_t buffer) {
+  GlTrack *t = gl_track_current();
+  if (!t) return;
+  if (target == 0x8892u /* GL_ARRAY_BUFFER */) t->array_buffer = buffer;
+  else if (target == 0x8893u /* GL_ELEMENT_ARRAY_BUFFER */) {
+    uint32_t *element = gl_track_element_of(t, t->vao, buffer != 0);
+    if (element) *element = buffer;
+  }
+}
+static inline void gl_track_bind_vao(uint32_t vao) {
+  GlTrack *t = gl_track_current();
+  if (t) t->vao = vao;
+}
+static inline void gl_track_element(uint32_t vao, uint32_t buffer) {
+  GlTrack *t = gl_track_current();
+  if (!t) return;
+  uint32_t *element = gl_track_element_of(t, vao, buffer != 0);
+  if (element) *element = buffer;
+}
+/* An array set at `pointer`: the program's memory when no array buffer is bound. */
+static inline void gl_track_pointer(const void *pointer) {
+  GlTrack *t = gl_track_current();
+  if (t && !t->array_buffer && pointer) t->client_arrays = 1;
+}
+/* glDeleteBuffers: a deleted buffer is no longer bound where the context has it bound - GL_ARRAY_BUFFER, and the bound vertex array object's element array. */
+static inline void gl_track_delete_buffers(int32_t n, const uint32_t *buffers) {
+  GlTrack *t = gl_track_current();
+  if (!t || !buffers) return;
+  for (int32_t i = 0; i < n; ++i) {
+    if (!buffers[i]) continue;
+    if (t->array_buffer == buffers[i]) t->array_buffer = 0;
+    uint32_t *element = gl_track_element_of(t, t->vao, 0);
+    if (element && *element == buffers[i]) *element = 0;
+  }
+}
+/* glDeleteVertexArrays: the objects are forgotten (a name made again is a new object), and one that was bound leaves the default one bound. */
+static inline void gl_track_delete_vaos(int32_t n, const uint32_t *arrays) {
+  GlTrack *t = gl_track_current();
+  if (!t || !arrays) return;
+  for (int32_t i = 0; i < n; ++i) {
+    if (!arrays[i]) continue;
+    if (t->vao == arrays[i]) t->vao = 0;
+    for (uint32_t k = 0; k < t->count; ++k)
+      if (t->vaos[k].vao == arrays[i]) {
+        t->vaos[k] = t->vaos[--t->count];
+        break;
+      }
+  }
+}
+/* glMapBufferRange and glMapNamedBufferRange: a persistent mapping (GL_MAP_PERSISTENT_BIT) is the program's memory that draws read while it is mapped. */
+static inline void gl_track_map(uint32_t access) {
+  if (access & 0x0040u) gl_track_unknown();
+}
+/* Whether a draw may wait in the stream: nothing of the program's memory is read when it runs. `indexed`: its indices are the element array buffer's. */
+static inline int gl_track_draw_waits(int indexed) {
+  GlTrack *t = gl_track_current();
+  if (!t || t->unknown || t->client_arrays) return 0;
+  if (!indexed) return 1;
+  const uint32_t *element = gl_track_element_of(t, t->vao, 0);
+  return element && *element;
+}
 
 static inline uint32_t *gl_stream_begin(uint32_t op, uint32_t words) {
   GlStream *s = gl_stream_current();
   if (s->used + words > GL_STREAM_WORDS) {
-    gl_stream_submit(s->words, s->used);
+    gl_stream_submit_queued(s->words, s->used);
     s->used = 0;
     s->kept_used = 0;
   }
@@ -117,7 +217,7 @@ static inline uint64_t gl_stream_sync(uint32_t words) {
 /* Sends what is queued (before the thread's context changes, a swap, a flush). */
 static inline void gl_stream_flush(void) {
   GlStream *s = gl_stream_current();
-  if (s->used) gl_stream_submit(s->words, s->used);
+  if (s->used) gl_stream_submit_queued(s->words, s->used);
   s->used = 0;
   s->kept_used = 0;
 }

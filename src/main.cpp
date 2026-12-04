@@ -1045,7 +1045,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     for (const auto& r : stats.reasons)      // (a line each: a log entry has a length)
       if (r.why) Entry(Level::Info, "OpenGL").text("process ").dec(pid).text(": ").text(what).dec(r.count).text(" because of ").text(r.why);
   });
-  process::win32k::register_process_exit_hook([](uint64_t pid) { if (opengl::GlService* gl = opengl::system_gl()) gl->process_exited(pid); });
+  process::win32k::register_process_exit_hook([](uint64_t pid) { opengl::gl_process_exited(pid); });
   // What each accelerated GPU really does with Direct3D 9 / 10 / 11 programs, against the CPU renderer (dxgk::run_conformance): the verdicts are in the log.
   // (on a thread with a real stack, like the OpenGL scenes below: the CPU renderer runs the scenes' shader programs, tens of KiB deep, and this function's own frame
   // leaves little of the firmware's boot stack. Past its end is the firmware's pool: a scene wrote over its protocol list, and the next firmware call faulted.)
@@ -2821,6 +2821,14 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         console::puts("\n");
         const wayland::DxgImageDraws draws = wayland::dxg_image_draws();      // (how the desktop showed Wayland GPU buffers meanwhile)
         const dxgk::WorkCounts work = dxgk::work_counts();      // (who ran the Direct3D work: docs/GpuScheduling.md)
+        const opengl::GlWorkCounts gl_work = opengl::gl_work_counts();      // (who ran the OpenGL streams: docs/OpenGL.md, "The worker")
+        console::puts("autorun: opengl streams run by the worker ");
+        console::put_dec(static_cast<int64_t>(gl_work.handed_over));
+        console::puts(", by the programs' own calls ");
+        console::put_dec(static_cast<int64_t>(gl_work.waited_for));
+        console::puts(" (");
+        console::put_dec(static_cast<int64_t>(gl_work.queue_full));
+        console::puts(" for a full queue)\n");
         console::puts("autorun: direct3d pieces ");
         console::put_dec(static_cast<int64_t>(work.pieces));
         console::puts(", run by callers ");

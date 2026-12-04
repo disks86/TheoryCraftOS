@@ -51,6 +51,7 @@ static NTSTATUS gl_call(TcosGlRequest *r) {
 /* ---- Per thread: the command buffer, the current context and its device context. */
 typedef struct ThreadGl {
   GlStream stream;
+  GlTrack *track;      /* what the current context has bound (GlClient.h), or NULL: not followed */
   ULONG context;
   HDC dc, read_dc;
   ULONGLONG drawable;
@@ -83,6 +84,43 @@ uint64_t gl_stream_submit(const uint32_t *words, uint32_t count) {
   if (gl_call(&r) < 0) return 0;
   return r.result;
 }
+
+/* A stream nothing waits for: the kernel's worker runs it (flag 1; with where the kept values are and how many bytes), and the call returns at once. A
+ * context whose bindings are not followed any more (GlTrack.unknown) may have commands in it that write the program's memory when they run - a feedback
+ * buffer's - or read it - a persistent mapping's: its streams are all waited for. */
+void gl_stream_submit_queued(const uint32_t *words, uint32_t count) {
+  ThreadGl *t = thread_gl();
+  if (!t->context || t == &g_fallback || count == 0) return;
+  if (!t->track || t->track->unknown) {
+    (void)gl_stream_submit(words, count);
+    return;
+  }
+  TcosGlRequest r;
+  memset(&r, 0, sizeof(r));
+  r.op = OP_EXECUTE;
+  r.data = (ULONGLONG)(ULONG_PTR)words;
+  r.length = count * 4;
+  r.flags = 1;
+  r.window = (ULONGLONG)(ULONG_PTR)t->stream.kept;
+  r.width = t->stream.kept_used;
+  (void)gl_call(&r);
+}
+
+/* What each context has bound (GlTrack): kept by the context's number, from when it is first made current - a new context has nothing bound - for as long
+ * as the process lives (a slot is not used again: a thread may still hold a deleted context's). A context past the table is not followed. */
+#define TRACKED_CONTEXTS 64
+static struct { volatile LONG context; GlTrack track; } g_tracks[TRACKED_CONTEXTS];
+static GlTrack *track_of(ULONG context) {
+  if (!context) return NULL;
+  for (int i = 0; i < TRACKED_CONTEXTS; ++i) {
+    LONG have = g_tracks[i].context;
+    /* (a free slot is taken by whoever puts its context there first) */
+    if (!have) have = InterlockedCompareExchange(&g_tracks[i].context, (LONG)context, 0) ? g_tracks[i].context : (LONG)context;
+    if (have == (LONG)context) return &g_tracks[i].track;
+  }
+  return NULL;
+}
+GlTrack *gl_track_current(void) { return thread_gl()->track; }
 
 #include "../../OpenGl/generated/GlEntries.inc"
 
@@ -182,6 +220,7 @@ static BOOL make_current(HDC dc, HDC read_dc, HGLRC rc) {
     return FALSE;
   }
   t->context = (ULONG)(ULONG_PTR)rc;
+  t->track = track_of(t->context);
   t->dc = rc ? dc : NULL;
   t->read_dc = rc ? read_dc : NULL;
   t->drawable = rc ? dc_drawable(dc) : 0;
