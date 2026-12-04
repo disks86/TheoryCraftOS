@@ -1248,6 +1248,11 @@ struct ScreenVertex {
   Vec4 bary = {1, 0, 0, 0}, bary_lin = {1, 0, 0, 0};
 };
 
+// An attribute inside a primitive, the way GPUs compute it: the first vertex's value plus the differences to the others' by their weights. (The sum of each value by its own weight is
+// the same on paper, but the rounded weights do not add up to exactly 1: a value all the vertices share would come out a little off and differ from pixel to pixel.)
+inline Vec4 interpolate(const Vec4& v0, const Vec4& v1, float w1) { return v0 + (v1 - v0) * w1; }
+inline Vec4 interpolate(const Vec4& v0, const Vec4& v1, const Vec4& v2, float w1, float w2) { return v0 + (v1 - v0) * w1 + (v2 - v0) * w2; }
+
 // What the draws and dispatches of a submit did, counted from its start: a query is the difference between what they were at its end and at its begin (so any number can be open,
 // nested or not, inside passes or outside).
 struct QueryCounters {
@@ -1685,9 +1690,8 @@ void raster_triangle(const DrawState& s, const ScreenVertex& a, const ScreenVert
     const float l0 = -((qx - v1->x) * e0dy - (qy - v1->y) * e0dx), l1 = -((qx - v2->x) * e1dy - (qy - v2->y) * e1dx), l2 = -((qx - v0->x) * e2dy - (qy - v0->y) * e2dx);
     const float p0 = l0 * inv_area * v0->inv_w, p1 = l1 * inv_area * v1->inv_w, p2 = l2 * inv_area * v2->inv_w;
     const float norm = 1.0f / (p0 + p1 + p2);
-    for (uint32_t i = 0; i < pd.varying_count; ++i)
-      out[i] = {(v0->varying[i].x * p0 + v1->varying[i].x * p1 + v2->varying[i].x * p2) * norm, (v0->varying[i].y * p0 + v1->varying[i].y * p1 + v2->varying[i].y * p2) * norm,
-                (v0->varying[i].z * p0 + v1->varying[i].z * p1 + v2->varying[i].z * p2) * norm, (v0->varying[i].w * p0 + v1->varying[i].w * p1 + v2->varying[i].w * p2) * norm};
+    const float w1 = p1 * norm, w2 = p2 * norm;
+    for (uint32_t i = 0; i < pd.varying_count; ++i) out[i] = interpolate(v0->varying[i], v1->varying[i], v2->varying[i], w1, w2);
   };
   const bool lod_pass = s.pipeline->samples_textures() && s.textures.uses_lod();
   // Conservative rasterization: a pixel is covered when its square and the triangle overlap. By the separating axis theorem that is when the square meets the triangle's bounding box
@@ -1801,10 +1805,10 @@ void raster_triangle(const DrawState& s, const ScreenVertex& a, const ScreenVert
       switch (interpolation_kind(inputs.interpolation[i])) {
         case kInterpolateFlat: out[i] = pv[0] ? pv[0][i] : v0->varying[i]; break;
         case kInterpolateNoPerspective:
-          out[i] = vertices ? pv[0][i] * lin.x + pv[1][i] * lin.y + pv[2][i] * lin.z : v0->varying[i] * b0 + v1->varying[i] * b1 + v2->varying[i] * b2;
+          out[i] = vertices ? interpolate(pv[0][i], pv[1][i], pv[2][i], lin.y, lin.z) : interpolate(v0->varying[i], v1->varying[i], v2->varying[i], b1, b2);
           break;
         default:
-          out[i] = (v0->varying[i] * p0 + v1->varying[i] * p1 + v2->varying[i] * p2) * norm;
+          out[i] = interpolate(v0->varying[i], v1->varying[i], v2->varying[i], p1 * norm, p2 * norm);
           break;
       }
     }
@@ -2328,8 +2332,7 @@ void raster_smooth_line(const DrawState& s, const ScreenVertex& v0, const Screen
       const float norm = 1.0f / (p0 + p1);
       Vec4 varying[kMaxVaryings];
       for (uint32_t k = 0; k < varyings; ++k)
-        varying[k] = {(v0.varying[k].x * p0 + v1.varying[k].x * p1) * norm, (v0.varying[k].y * p0 + v1.varying[k].y * p1) * norm, (v0.varying[k].z * p0 + v1.varying[k].z * p1) * norm,
-                      (v0.varying[k].w * p0 + v1.varying[k].w * p1) * norm};
+        varying[k] = interpolate(v0.varying[k], v1.varying[k], p1 * norm);
       const Vec4 bary = {(v0.bary.x * p0 + v1.bary.x * p1) * norm, (v0.bary.y * p0 + v1.bary.y * p1) * norm, (v0.bary.z * p0 + v1.bary.z * p1) * norm, 0};
       const Vec4 bary_lin = {v0.bary_lin.x * (1.0f - t) + v1.bary_lin.x * t, v0.bary_lin.y * (1.0f - t) + v1.bary_lin.y * t, v0.bary_lin.z * (1.0f - t) + v1.bary_lin.z * t, 0};
       const float z = v0.z + (v1.z - v0.z) * t;
@@ -2357,8 +2360,7 @@ void raster_line(const DrawState& s, const ScreenVertex& v0, const ScreenVertex&
     const float norm = 1.0f / (p0 + p1);
     Vec4 varying[kMaxVaryings];
     for (uint32_t k = 0; k < varyings; ++k)
-      varying[k] = {(v0.varying[k].x * p0 + v1.varying[k].x * p1) * norm, (v0.varying[k].y * p0 + v1.varying[k].y * p1) * norm, (v0.varying[k].z * p0 + v1.varying[k].z * p1) * norm,
-                    (v0.varying[k].w * p0 + v1.varying[k].w * p1) * norm};
+      varying[k] = interpolate(v0.varying[k], v1.varying[k], p1 * norm);
     const Vec4 bary = {(v0.bary.x * p0 + v1.bary.x * p1) * norm, (v0.bary.y * p0 + v1.bary.y * p1) * norm, (v0.bary.z * p0 + v1.bary.z * p1) * norm, 0};
     const Vec4 bary_lin = {v0.bary_lin.x * (1.0f - t) + v1.bary_lin.x * t, v0.bary_lin.y * (1.0f - t) + v1.bary_lin.y * t, v0.bary_lin.z * (1.0f - t) + v1.bary_lin.z * t, 0};
     fragment_at(s, static_cast<int32_t>(x < 0 ? x - 1 : x), static_cast<int32_t>(y < 0 ? y - 1 : y), z + bias, (1.0f - t) * v0.inv_w + t * v1.inv_w, varying, front, bary, bary_lin);
