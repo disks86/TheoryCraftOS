@@ -425,6 +425,17 @@ NOT_LISTED_PREFIX = ("glGet", "glIs", "glGen", "glCreate", "glDelete", "glMap", 
                      "glFogCoordPointer")
 ALLOWED_IN_BEGIN = re.compile(r"^gl(Vertex|Color|SecondaryColor|Normal|TexCoord|MultiTexCoord|Index|FogCoord|EdgeFlag|Material|EvalCoord|EvalPoint|ArrayElement|CallList|CallLists|End|VertexAttrib\d|Rect$)")
 
+# Commands that leave every texture, sampler object and image as it was: draws (the kernel says so itself when one runs on the CPU), uniforms, bindings and
+# fixed state. Every other command moves the time of the textures on (webgl::hw_textures_changed), after which the device's texture of each sampler is
+# worked out again. Leaving a command out of this list costs speed; putting a wrong one in shows stale textures - so only what is certain.
+KEEPS_TEXTURES = re.compile(r"^gl(Draw(Arrays|Elements|RangeElements)(Instanced)?(BaseVertex)?|Uniform[1-4]u?[if]v?|UniformMatrix[234](x[234])?fv|UseProgram|BindBuffer|"
+                            r"BindVertexArray|VertexAttribI?Pointer|EnableVertexAttribArray|DisableVertexAttribArray|ActiveTexture|BindTexture|BindSampler|Enable|Disable|"
+                            r"BlendFunc|BlendFuncSeparate|BlendEquation|BlendEquationSeparate|DepthFunc|DepthMask|ColorMask|CullFace|FrontFace|Viewport|Scissor|"
+                            r"DepthRangef?|PolygonOffset|Stencil(Func|Op|Mask)(Separate)?|BindFramebuffer|DrawBuffers?|ReadBuffer|"
+                            # (attaching changes the framebuffer, not the texture; a buffer's bytes are no texture's until a command that is not listed here reads them)
+                            r"FramebufferTexture2D|FramebufferRenderbuffer|CheckFramebufferStatus|BufferData|BufferSubData|GetBufferParameteriv|"
+                            r"VertexAttrib[1-4]fv?|ColorMaski|ClearColor|ClearDepthf?|ClearStencil)$")
+
 def op_flags(name, versions, removed, new_commands):
     flags = 0
     if name not in new_commands and not name.startswith(NOT_LISTED_PREFIX):
@@ -433,6 +444,8 @@ def op_flags(name, versions, removed, new_commands):
         flags |= 2
     if name in removed:
         flags |= 4
+    if KEEPS_TEXTURES.match(name):
+        flags |= 8
     return flags
 
 def generate_enums():

@@ -61,6 +61,7 @@ GlApi::GlApi(allocators::IAllocator& allocator, ShareGroup& group, const Context
     : a_(allocator), group_(&group), config_(config), gl_(allocator, true, 1, 1, engine_attributes(config), &group.objects), client_strings_(allocator), renderer_(allocator), attrib_stack_(allocator), client_stack_(allocator),
       fixed_programs_(allocator), imm_(allocator), tri_edges_(allocator), vao_names_(allocator), fbo_names_(allocator), query_names_(allocator), tf_names_(allocator), mappings_(allocator), live_syncs_(allocator) {
   gl_.desktop.active = true;
+  gl_.set_texture_changes_followed(true);      // (run_stream says which commands may change a texture)
   gl_.set_max_texture_size(1u << (webgl::kMaxLevels - 1));      // (desktop GL: as large as the levels hold - GL_MAX_TEXTURE_SIZE)
   for (uint32_t& hint : fx_.hints) hint = GL_DONT_CARE;
   __builtin_memset(fx_.polygon_pattern, 0xFF, sizeof(fx_.polygon_pattern));
@@ -109,6 +110,7 @@ GlApi::~GlApi() { release_internal_objects(); }
 
 void GlApi::join_group(ShareGroup& group) {
   if (&group == group_) return;
+  webgl::hw_textures_changed();      // (other objects under the same names)
   if (list_building_) { list_building_.reset(); list_compiling_ = 0; }
   release_internal_objects();
   if (deleted_current_program_) gl_.delete_object('p', deleted_current_program_);
@@ -137,6 +139,7 @@ void GlApi::join_group(ShareGroup& group) {
 }
 
 void GlApi::bind_surface(GlSurface* surface) {
+  webgl::hw_textures_changed();
   surface_ = surface;
   surface_generation_ = 0;
   surface_changed();
@@ -156,6 +159,7 @@ void GlApi::surface_changed() {
     return;
   }
   if (surface_generation_ == surface_->generation()) return;
+  webgl::hw_textures_changed();      // (not a texture's business; once a frame, to be sure)
   // (swaps alone since the context last ran, drawing to the back buffer: the buffer it draws to now holds nothing it may count on)
   const bool swapped = surface_generation_ != 0 && surface_->double_buffered() && (default_draw_buffer_ == GL_BACK || default_draw_buffer_ == GL_BACK_LEFT) &&
                        surface_->generation() - surface_generation_ == surface_->swaps() - surface_swaps_;
@@ -283,6 +287,7 @@ uint64_t GlApi::run_stream(ConstByteView stream) {
       if (!list_execute_too_) continue;
     }
     if (in_begin_end_ && !(flags & 2)) { error(GL_INVALID_OPERATION); continue; }
+    if (!(flags & 8)) webgl::hw_textures_changed();      // (anything but a command known to leave the textures alone: GlContext::set_texture_changes_followed)
     StreamReader rd(command.subview(4, bytes - 4));
     result = decode_command(*this, op, rd);
   }

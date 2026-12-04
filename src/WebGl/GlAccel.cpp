@@ -649,15 +649,22 @@ AccelBlocks GlContext::hw_blocks_of(Image& im) const {
   if (!acc->takes_blocks(b)) return AccelBlocks::None;
   if (im.codec->codec == Codec::Bc1Rgb) {
     // (a block of three colours - colour 0 <= colour 1 - whose texel has index 3: GL's RGB DXT1 reads it as opaque black, the device's BC1 as transparent black)
-    const ConstByteView blocks = im.blocks.view();
-    for (uint64_t at = 0; at + 8 <= blocks.size(); at += 8) {
-      const uint32_t c0 = blocks[at] | uint32_t{blocks[at + 1]} << 8, c1 = blocks[at + 2] | uint32_t{blocks[at + 3]} << 8;
-      if (c0 > c1) continue;
-      for (uint64_t k = 4; k < 8; ++k) {
-        const uint8_t v = blocks[at + k];
-        if ((v & 3) == 3 || ((v >> 2) & 3) == 3 || ((v >> 4) & 3) == 3 || ((v >> 6) & 3) == 3) return AccelBlocks::None;
+    const uint64_t version = im.version();
+    if (im.hw_bc1_version != version) {
+      bool opaque = true;
+      const ConstByteView blocks = im.blocks.view();
+      for (uint64_t at = 0; at + 8 <= blocks.size() && opaque; at += 8) {
+        const uint32_t c0 = blocks[at] | uint32_t{blocks[at + 1]} << 8, c1 = blocks[at + 2] | uint32_t{blocks[at + 3]} << 8;
+        if (c0 > c1) continue;
+        for (uint64_t k = 4; k < 8; ++k) {
+          const uint8_t v = blocks[at + k];
+          opaque = opaque && !((v & 3) == 3 || ((v >> 2) & 3) == 3 || ((v >> 4) & 3) == 3 || ((v >> 6) & 3) == 3);
+        }
       }
+      im.hw_bc1_version = version;
+      im.hw_bc1_opaque = opaque;
     }
+    if (!im.hw_bc1_opaque) return AccelBlocks::None;
   }
   return b;
 }
@@ -928,6 +935,7 @@ bool GlContext::hw_texture(const TgsiSampler& ts, uint32_t unit, uint32_t* handl
     if (im.info->store != Store::U8x4 || im.info->srgb || im.info->is_signed) return no("a texture format the device cannot sample");
     if (sampler->mirror_s || sampler->mirror_t) return no("a texture wrap mode");
     hw_sync_image(im);
+    hw_texture_unkept_ = true;
     *handle = hw_textures_.get(*acc, name, im.w, im.h, im.px.view());
     return *handle != 0 || no("the device refused the texture");
   }
@@ -968,8 +976,91 @@ bool GlContext::hw_texture(const TgsiSampler& ts, uint32_t unit, uint32_t* handl
       read_texel(im, x, y, 0, raw);
       if (!floats.put32(raw[0]) || !floats.put32(0) || !floats.put32(0) || !floats.put32(f2u(1.0f))) return no("out of memory");
     }
+  hw_texture_unkept_ = true;
   *handle = hw_textures_.get(*acc, name, im.w, im.h, floats.view(), true);
   return *handle != 0 || no("the device refused the texture");
+}
+
+// The plan of a program's CONST rows (ProgramObj::hw_const_runs) for its translation, and the rows themselves, zeroed. False without memory.
+bool GlContext::hw_plan_constants(ProgramObj& p) {
+  const TgsiProgram& t = *p.tgsi;
+  p.hw_const_runs.clear();
+  p.hw_constants.clear();
+  if (!p.hw_constants.put_zeros(uint64_t{t.const_rows} * 16)) [[unlikely]] return false;
+  for (uint64_t k = 0; k < t.constants.count(); ++k) {
+    const TgsiConstant& c = t.constants[k];
+    if (c.row >= t.const_rows) continue;
+    ProgramObj::HwConstRun run;
+    run.single = static_cast<int32_t>(k);
+    if (c.stage != kTgsiClipPlanes && c.stage != kTgsiPatchLevels) {
+      if (c.stage >= 5 || (c.stage >= 2 && !p.extra[c.stage - 2])) continue;      // (rows the draw writes itself - a sampler's -, or of a stage the program has not)
+      const List<uint32_t>& shared = c.stage == 0 ? p.vs_shared : (c.stage == 1 ? p.fs_shared : p.extra[c.stage - 2]->shared);
+      const uint32_t comps = c.comps < 4 ? c.comps : 4u;
+      if (c.convert == kTgsiAsIs && comps != 0 && c.slot <= shared.count() && comps <= shared.count() - c.slot) {
+        // (taken as it is: after the stretch before it, when that ends where this one begins - in the words and in the rows)
+        ProgramObj::HwConstRun* last = p.hw_const_runs.count() ? &p.hw_const_runs[p.hw_const_runs.count() - 1] : nullptr;
+        if (last && last->single < 0 && last->stage == c.stage && (last->words & 3) == 0 && last->slot + last->words == c.slot && last->at + last->words * 4 == uint32_t{c.row} * 16) {
+          last->words += comps;
+          continue;
+        }
+        run.single = -1;
+        run.stage = c.stage;
+        run.slot = c.slot;
+        run.at = uint32_t{c.row} * 16;
+        run.words = comps;
+      }
+    }
+    if (!p.hw_const_runs.push_back(run)) [[unlikely]] return false;
+  }
+  p.hw_const_planned = true;
+  return true;
+}
+
+bool GlContext::hw_texture_kept(const TgsiSampler& ts, uint32_t unit, uint32_t* handle, AccelSampler* sampler, float params[16], const char** why) {
+  if (!hw_textures_followed_ || unit >= kMaxTextureUnits) return hw_texture(ts, unit, handle, sampler, params, why);
+  // (the texture the sampler reads: the unit's of its kind, as hw_texture and the functions it goes to take it)
+  const TextureUnit& u = units_[unit];
+  uint32_t name;
+  switch (ts.dim) {
+    case shader::kDimCube: name = u.cube; break;
+    case shader::kDim3D: name = u.tex3d; break;
+    case shader::kDim2DArray: name = u.array; break;
+    case shader::kDimMultisampledArray: name = u.ms2d_array; break;
+    case shader::kDim1D: name = u.tex1d; break;
+    case shader::kDimRect: name = u.rect; break;
+    case shader::kDimMultisampled: name = u.ms2d; break;
+    default: name = u.tex2d; break;
+  }
+  Texture* t = name && name <= objects_->textures.count() ? objects_->textures[name - 1].get() : nullptr;
+  if (!t || t->target == 0) return hw_texture(ts, unit, handle, sampler, params, why);
+  const uint64_t now = hw_textures_time();
+  const IAccelerator* acc = accelerator();
+  const bool with_params = ts.params >= 0;
+  for (const Texture::HwResolved& r : t->hw_resolved) {
+    if (r.time != now || r.accelerator != acc || r.sampler_object != u.sampler || r.dim != ts.dim || r.shadow != ts.shadow || r.fetch != ts.fetch || r.with_params != with_params) continue;
+    *handle = r.handle;
+    *sampler = r.sampler;
+    if (with_params)
+      for (uint32_t i = 0; i < 16; ++i) params[i] = r.params[i];
+    return true;
+  }
+  hw_texture_unkept_ = false;
+  if (!hw_texture(ts, unit, handle, sampler, params, why)) return false;
+  // (kept as of the time after the lookup: making or writing the device's copy is itself a change - of other textures' answers, not of this one)
+  if (hw_texture_unkept_) return true;
+  Texture::HwResolved& r = t->hw_resolved[t->hw_resolved_next++ & 1];
+  r.time = hw_textures_time();
+  r.accelerator = acc;
+  r.sampler_object = u.sampler;
+  r.dim = ts.dim;
+  r.shadow = ts.shadow;
+  r.fetch = ts.fetch;
+  r.with_params = with_params;
+  r.handle = *handle;
+  r.sampler = *sampler;
+  if (with_params)
+    for (uint32_t i = 0; i < 16; ++i) r.params[i] = params[i];
+  return true;
 }
 
 void GlContext::hw_drop() {
@@ -1296,6 +1387,7 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc) {
   p.accel_program = acc.create_program_stages(t->vs.c_str(), t->fs.c_str(), static_cast<uint32_t>(t->attributes.count()), t->varyings, static_cast<uint32_t>(t->samplers.count()), as);
   if (p.accel_program) {
     p.tgsi = static_cast<UniquePointer<TgsiProgram>&&>(t);
+    p.hw_const_planned = false;      // (the rows of the translation before)
     p.accel_why = nullptr;
   }
   return p.accel_program != 0;
@@ -1390,13 +1482,26 @@ void GlContext::hw_vertex_forget(HwVertexEntry& e) {
 void GlContext::hw_vertex_keep(uint64_t state, const uint64_t data[2], const uint64_t* stamps, uint64_t vertices, uint8_t topology, ConstByteView bytes) {
   if (bytes.size() > kHwVertexEntryBytes) return;      // (one very large draw would push everything else out)
   // room: the least lately used go
+  // (not one at a time: finding the least lately used reads every entry, and a scene with vertices that are new each frame makes room for every such draw -
+  // so everything not taken in the oldest eighth of the time the entries span goes at once, which is the least lately used one at least)
   while (hw_vertex_cache_.count() && (hw_vertex_bytes_ + bytes.size() > kHwVertexCacheBytes || hw_vertex_cache_.count() >= kHwVertexEntries)) {
-    uint64_t oldest = 0;
-    for (uint64_t i = 1; i < hw_vertex_cache_.count(); ++i)
-      if (hw_vertex_cache_[i]->used < hw_vertex_cache_[oldest]->used) oldest = i;
-    hw_vertex_bytes_ -= hw_vertex_cache_[oldest]->bytes.size();
-    hw_vertex_forget(*hw_vertex_cache_[oldest]);
-    hw_vertex_cache_.remove_at(oldest);
+    uint64_t oldest = ~uint64_t{0}, newest = 0;
+    for (const UniquePointer<HwVertexEntry>& e : hw_vertex_cache_) {
+      oldest = e->used < oldest ? e->used : oldest;
+      newest = e->used > newest ? e->used : newest;
+    }
+    const uint64_t until = oldest + (newest - oldest) / 8;
+    uint64_t stay = 0;
+    for (uint64_t i = 0; i < hw_vertex_cache_.count(); ++i) {
+      if (hw_vertex_cache_[i]->used <= until) {
+        hw_vertex_bytes_ -= hw_vertex_cache_[i]->bytes.size();
+        hw_vertex_forget(*hw_vertex_cache_[i]);
+        continue;
+      }
+      if (stay != i) hw_vertex_cache_[stay] = util::move(hw_vertex_cache_[i]);
+      ++stay;
+    }
+    while (hw_vertex_cache_.count() > stay) hw_vertex_cache_.remove_at(hw_vertex_cache_.count() - 1);      // (the emptied places at the end)
   }
   UniquePointer<HwVertexEntry> e = UniquePointer<HwVertexEntry>::make(a_, a_);
   if (!e || !e->bytes.append(bytes)) return;      // (no memory to keep it: the next such draw lays it out again)
@@ -1614,7 +1719,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   if (count > 0) {
     const uint32_t index_bytes = index_type == 0x1401 ? 1u : (index_type == 0x1403 ? 2u : 4u);
     // what shapes the layout, and the stamps of the buffers it reads
-    LayoutHash state, stamps;
+    LayoutHash state, stamps, names;      // (`names`: the buffers read, by name - with `state`, which draw this is: hw_dynamic_)
     const uint64_t shape[] = {uint64_t{mode}, static_cast<uint64_t>(static_cast<uint32_t>(first)), static_cast<uint64_t>(static_cast<uint32_t>(count)), uint64_t{index_type},
                              uint64_t{indexed}, static_cast<uint64_t>(static_cast<uint32_t>(instances)), uint64_t{instanced}, uint64_t{desktop.base_instance},
                              static_cast<uint64_t>(static_cast<int64_t>(desktop.base_vertex)), uint64_t{restarts}, uint64_t{restart}, uint64_t{rotate}, uint64_t{nattr},
@@ -1639,6 +1744,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
       state.word(uint64_t{at.stride ? at.stride : esize} | (uint64_t{at.divisor} << 32));
       state.word(at.offset);
       const Buffer* b = buffer_at(at.buffer);
+      names.word(at.buffer);
       if (!b) stamps_known = false;
       else stamps.word(b->stamp);
     }
@@ -1646,6 +1752,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
       // (the indices: the element array buffer's, by where in it they start)
       const Vao* vao = current_vao_ptr();
       const Buffer* eb = vao ? buffer_at(vao->element_buffer) : nullptr;
+      names.word(vao ? vao->element_buffer : 0u);
       const ConstByteView all = eb ? eb->data.view() : ConstByteView();
       const uint64_t need = uint64_t{static_cast<uint32_t>(count)} * index_bytes;
       if (!eb || idx < all.data() || static_cast<uint64_t>(idx - all.data()) > all.size() || need > all.size() - static_cast<uint64_t>(idx - all.data())) {
@@ -1662,7 +1769,27 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
       layout_stamps[0] = stamps.h[0], layout_stamps[1] = stamps.h[1];
       kept = hw_vertex_find_stamped(layout_stamps);
     }
+    // A draw whose bytes were new the last few times is not looked for by them (hw_dynamic_), but once in a while.
+    HwDynamicDraw* dynamic = nullptr;
+    bool skip = false;
     if (!kept) {
+      const uint64_t key = (names.h[0] ^ (names.h[1] << 1)) | 1;      // (never 0: an unused slot's)
+      dynamic = &hw_dynamic_[(key >> 24) % kHwDynamicDraws];
+      if (dynamic->key != key) *dynamic = HwDynamicDraw{key, 0, 0};
+      skip = dynamic->misses >= kHwDynamicMisses;
+      if (skip && ++dynamic->skipped >= kHwDynamicRetry) {
+        dynamic->skipped = 0;
+        skip = false;
+      }
+      hw_stats_.vertex_dynamic += skip;
+      // (not looked for by its bytes, but kept by its stamps when it has them: the other draws of the same vertices before the buffers are written again -
+      // the passes of a frame - take it)
+      if (skip && stamps_known) {
+        layout_data[0] = layout_stamps[0], layout_data[1] = layout_stamps[1];
+        layout_known = true;
+      }
+    }
+    if (!kept && !skip) {
     // A buffer written since (or a draw not seen before): the bytes say whether it is a draw there is an entry of.
     ++hw_stats_.vertex_hashes;
     // the vertices the draw reads: the least and the greatest (a restart marker is none)
@@ -1711,6 +1838,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
       HwVertexEntry* found = hw_vertex_find(layout_state, layout_data);
       if (found && stamps_known) hw_vertex_stamp(*found, layout_stamps);      // (the next draw of it finds it without reading the bytes)
       kept = found;
+      dynamic->misses = found ? 0 : static_cast<uint8_t>(dynamic->misses + (dynamic->misses < 255));
     }
     }
   }
@@ -1896,13 +2024,21 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   }      // (laid out)
   if (!kept) vertex_data = vertices.view();
 
-  // uniforms: the CONST rows (zero where no constant is; each constant written into its row, in one pass over them)
-  ByteBuffer constants(a_);
-  if (!constants.put_zeros(uint64_t{t.const_rows} * 16)) return no("out of memory");
+  // uniforms: the CONST rows (ProgramObj::hw_constants: zero where no constant is; the constants written into their rows, a stretch of them at a time)
+  if (!p.hw_const_planned && !hw_plan_constants(p)) return no("out of memory");
+  ByteBuffer& constants = p.hw_constants;
   {
     ByteView rows = constants.writable_view();
-    for (const TgsiConstant& c : t.constants) {
-      if (c.row >= t.const_rows) continue;
+    for (const ProgramObj::HwConstRun& r : p.hw_const_runs) {
+      if (r.single < 0) {
+        const List<uint32_t>& shared = r.stage == 0 ? p.vs_shared : (r.stage == 1 ? p.fs_shared : p.extra[r.stage - 2]->shared);
+        ArrayView<const uint32_t> words;
+        ByteView into;
+        if (!shared.view().try_subview(r.slot, r.words, &words) || !rows.try_subview(r.at, uint64_t{r.words} * 4, &into)) [[unlikely]] return no("uniforms that are not there");
+        into.copy_from(words_as_bytes(words));      // (the device reads little-endian words, as they are kept)
+        continue;
+      }
+      const TgsiConstant& c = t.constants[static_cast<uint64_t>(r.single)];
       uint32_t lanes[4] = {0, 0, 0, 0};
       bool have[4] = {false, false, false, false};
       if (c.stage == kTgsiClipPlanes) {      // (the user clip planes, eye space)
@@ -1914,16 +2050,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
           have[i] = true;
         }
       } else {
-        const ExtraStage* extra = c.stage >= 2 && c.stage < 5 ? p.extra[c.stage - 2].get() : nullptr;
-        if (c.stage >= 2 && !extra) continue;
-        const List<uint32_t>& shared = c.stage == 0 ? p.vs_shared : (c.stage == 1 ? p.fs_shared : extra->shared);
-        // (most constants are float values taken as they are: their words go into the row in one copy - the device reads little-endian words, as they are kept)
-        const uint32_t comps = c.comps < 4 ? c.comps : 4u;
-        if (c.convert == kTgsiAsIs && comps != 0 && c.slot <= shared.count() && comps <= shared.count() - c.slot) {
-          const ArrayView<const uint32_t> words = shared.view().subview(c.slot, comps);
-          rows.subview(uint64_t{c.row} * 16, uint64_t{comps} * 4).copy_from(words_as_bytes(words));
-          continue;
-        }
+        const List<uint32_t>& shared = c.stage == 0 ? p.vs_shared : (c.stage == 1 ? p.fs_shared : p.extra[c.stage - 2]->shared);
         for (uint32_t i = 0; i < c.comps && i < 4; ++i) {
           if (c.slot + i >= shared.count()) continue;
           const uint32_t bits = shared[c.slot + i];
@@ -1943,7 +2070,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
           have[i] = true;
         }
       }
-      // (a constant fills the lanes it has of its row: the components from 0, as the rows were laid out - a later constant of the same lanes is the one kept, as before)
+      // (a constant fills the lanes it has of its row: the components from 0, as the rows were laid out - a later constant of the same lanes is the one kept)
       for (uint32_t i = 0; i < 4; ++i) {
         if (!have[i]) continue;
         ByteWriter w{rows.subview((uint64_t{c.row} * 4 + i) * 4, 4)};
@@ -1960,7 +2087,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   for (uint32_t k = 0; k < st.texture_count; ++k) {
     float params[16];
     const char* texture_why = "a texture the device cannot sample";
-    if (t.samplers[k].slot >= p.fs_shared.count() || !hw_texture(t.samplers[k], p.fs_shared[t.samplers[k].slot], &st.textures[k], &st.samplers[k], params, &texture_why))
+    if (t.samplers[k].slot >= p.fs_shared.count() || !hw_texture_kept(t.samplers[k], p.fs_shared[t.samplers[k].slot], &st.textures[k], &st.samplers[k], params, &texture_why))
       return no(texture_why);
     if (t.samplers[k].params < 0) continue;
     const uint64_t at = uint64_t{static_cast<uint32_t>(t.samplers[k].params)} * 16;      // (its rows: after the uniforms were packed)

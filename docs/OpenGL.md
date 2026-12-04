@@ -306,6 +306,30 @@ draw is offered to the device and runs on the CPU rasterizer when the device can
   (`GlService::kReportFrames`) and when a context goes ("OpenGL: process N: 1 draws on the GPU, 9 on the CPU, 2 framebuffer object clears on the GPU" and a
   line per reason).
 
+### What a draw costs
+
+A scene is a thousand draws a frame, so what the kernel does for each one sets the frame rate (Unigine Heaven on Venus: 10.9 µs a draw before the items
+below, 5.4 µs after; 55 to 74 frames a second). Work whose answer is the same as last time is not done again:
+
+- **Vertex data.** A draw's vertices as the device takes them are kept (`GlContext::HwVertexEntry`), found by the stamps of the buffers it reads, else by
+  the bytes. Vertices that are new every frame (a buffer the program fills again each frame) would be read to look for an entry that is never there, and their
+  entries would push the others out: after `kHwDynamicMisses` draws in a row from the same buffers whose bytes had no entry, the next are not looked for by
+  their bytes (`hw_dynamic_`). They are still kept by their stamps, because a frame draws the same vertices in several passes (shadow, depth, colour), and
+  sending vertex data with a draw is what the device's write queue is slowest at. Every `kHwDynamicRetry`-th such draw is looked for again. Room is made
+  for many entries at once (everything not taken in the oldest eighth of the time the entries span), not one entry per draw. The device's copy of kept
+  vertices is written without waiting for the submits still running (`IBuffer::write`).
+- **Textures.** Which device texture a sampler reads, with which sampler state, takes a walk over every level of the texture. The answer is kept in the
+  texture (`Texture::hw_resolved`, two answers) until the time of the textures moves on (`webgl::hw_textures_changed`). The time moves when a device copy
+  of an image is made ahead of the CPU's, brought back or given up, when a draw runs on the CPU, and for every command `GlApi::run_stream` runs except those
+  the generator marks as leaving textures alone (`KEEPS_TEXTURES` in `scripts/gen-opengl.py`, flag 8 of `kOpFlags`: draws, uniforms, bindings, fixed state,
+  attaching to a framebuffer, buffer data). A command missing from that list costs speed; a wrong one in it would show stale textures, so it holds only what
+  is certain, and `tests/OpenGlTest.cpp` (`test_texture_changes_reach_the_device`) changes textures in every way between draws. A caller that does not
+  follow its commands (WebGL) keeps nothing (`GlContext::set_texture_changes_followed`).
+- **Uniforms.** The CONST rows stay in the program from draw to draw (`ProgramObj::hw_constants`) and are filled a stretch at a time: constants that are
+  floats taken as they are and follow each other in the words and in the rows are one copy (`hw_const_runs`: about a hundred constants of a Heaven program
+  in a handful of copies).
+- **Compressed blocks.** Whether an RGB DXT1 image has a texel the device would show transparent is read from its blocks once per version of the image.
+
 Measured on virgl (QEMU, egl-headless): the 3D Test's GL cube went from 4.7 ms a frame on the CPU to 2.8 ms, of which 0.2 ms submitting and 2.6 ms bringing the
 picture back. `tests/windows/opengltest.c` passes on virgl as on the CPU (`WINETEST_GPU=virgl scripts/winetest.sh opengl32 own`).
 
@@ -357,7 +381,7 @@ The desktop's 3D Test can draw its cube through the kernel GL path (the command 
 - The 3D hardware takes only part of GL (see "The 3D hardware"): the translator has no vertex streams, structure varyings between the extra stages, samplers in
   structures, `~` of unsigned integers, shifts past 23 bits, fragment `gl_PrimitiveID`, point sizes, texture kinds other than 1D / 2D / rectangle,
   vertex-shader textures, recursion, `continue` inside a `switch` or 4 x 4 `inverse`; no stencil on the device, no mipmaps of 3D, cube or array textures there,
-  no shadow lookups of them, no multisampled framebuffer objects; vertices are still assembled on the CPU for every draw (no device-resident vertex and index buffers); the picture is read
+  no shadow lookups of them, no multisampled framebuffer objects; vertices are assembled on the CPU the first time a draw is seen and kept from then on (no device-resident index buffers); the picture is read
   back at each swap (no zero-copy present into the window). Only virgl takes TGSI today (the AMD GCN compiler takes a subset).
 - No `KHR_debug` callbacks (a kernel cannot call into the program), no multisampling, `wglUseFontOutlines`, overlay planes, `wglCopyContext`, GL 4.x beyond the few 4.3/4.5
   queries programs call unconditionally, compressed images are not kept as blocks (`glGetCompressedTexImage` fails).

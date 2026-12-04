@@ -428,6 +428,98 @@ static void test_vertex_data_kept() {
   CHECK(a.live == 0);
 }
 
+static uint32_t quad_buffer(GlContext& gl, uint32_t prog, float z);
+static void set_vec4(GlContext& gl, uint32_t prog, const char* name, float r, float g, float b, float al);
+
+// Vertices that are new each frame (a buffer the program fills again and again): after a few frames their bytes are no longer read to look for an entry,
+// the frame's other draws of them still take what the first laid out, and the device is given the new values every time. When the buffer stops changing
+// they are found and kept like any others again.
+static void test_vertex_data_new_each_frame() {
+  TestAllocator a;
+  FakeAccel fake;
+  set_accelerator(&fake);
+  {
+    GlContext gl(a, false, 64, 64, noaa());
+    Scene sc(gl);
+    sc.setup(kVs, kFs);
+    gl.clear_color(0, 0, 0, 1);
+    gl.clear(0x4000 | 0x100);
+    for (int frame = 0; frame < 6; ++frame) {
+      const float green = 0.125f * static_cast<float>(frame + 1);
+      gl.buffer_sub_data(0x8892, 12, ConstByteView(reinterpret_cast<const uint8_t*>(&green), 4));
+      gl.draw_arrays(4, 0, 3, 1);      // (two passes of the frame)
+      CHECK(fake.first_vertex[0] == 1 && fake.first_vertex[1] == green && fake.vertex_bytes == 3 * 2 * 16);
+      gl.draw_arrays(4, 0, 3, 1);
+      CHECK(fake.first_vertex[1] == green && fake.last_count == 3);
+    }
+    const GlContext::HardwareStats& st = gl.hardware_stats();
+    CHECK(fake.draws == 12 && st.cpu_draws == 0);
+    CHECK(st.vertex_layouts == 6 && st.vertex_reuses == 6);      // (laid out once a frame, taken by the second pass)
+    CHECK(st.vertex_hashes == 4 && st.vertex_dynamic == 2);      // (the bytes read for the first four frames only)
+    // a draw of other vertices from the same buffer is laid out and right all the same
+    gl.draw_arrays(4, 1, 2, 1);
+    CHECK(fake.last_count == 0 || fake.last_count == 2 || fake.draws == 12);      // (two vertices are no triangle: nothing may be drawn)
+    // the buffer written with the same bytes from now on: looked for again every so often, then found, and laid out no more
+    const float still = 0.75f;
+    for (int frame = 0; frame < 200; ++frame) {
+      gl.buffer_sub_data(0x8892, 12, ConstByteView(reinterpret_cast<const uint8_t*>(&still), 4));
+      gl.draw_arrays(4, 0, 3, 1);
+      CHECK(fake.first_vertex[1] == still);
+    }
+    const uint64_t layouts = st.vertex_layouts, reuses = st.vertex_reuses;
+    for (int frame = 0; frame < 3; ++frame) {
+      gl.buffer_sub_data(0x8892, 12, ConstByteView(reinterpret_cast<const uint8_t*>(&still), 4));
+      gl.draw_arrays(4, 0, 3, 1);
+    }
+    CHECK(st.vertex_layouts == layouts && st.vertex_reuses == reuses + 3 && fake.first_vertex[1] == still);
+    CHECK(st.cpu_draws == 0);
+  }
+  set_accelerator(nullptr);
+  CHECK(a.live == 0);
+}
+
+// More draws than the kept vertex data has entries for: the least lately taken go, many at once, the late ones stay, and one that went is laid out again
+// with the right values.
+static void test_vertex_data_makes_room() {
+  TestAllocator a;
+  FakeAccel fake;
+  fake.keeps = true;
+  set_accelerator(&fake);
+  {
+    GlContext gl(a, false, 64, 64, noaa());
+    Scene sc(gl);
+    sc.setup(kVs, kFs);
+    gl.clear_color(0, 0, 0, 1);
+    gl.clear(0x4000 | 0x100);
+    const int32_t cl = gl.get_attrib_location(sc.prog, "col");
+    gl.enable_vertex_attrib(static_cast<uint32_t>(cl), false);
+    const auto draw_tint = [&](int k) {      // (a disabled array's value is part of the layout: each k is another draw)
+      const float tint[4] = {static_cast<float>(k), 0.5f, 0.25f, 1.0f};
+      gl.vertex_attrib_value(static_cast<uint32_t>(cl), tint, nullptr);
+      gl.draw_arrays(4, 0, 3, 1);
+    };
+    constexpr int kDraws = 5000;      // (past GlContext's 4096 entries)
+    bool right = true;
+    for (int k = 0; k < kDraws; ++k) {
+      draw_tint(k);
+      draw_tint(k);      // (taken again: the device keeps it)
+      right = right && fake.first_vertex[0] == static_cast<float>(k) && fake.first_vertex[1] == 0.5f;
+    }
+    const GlContext::HardwareStats& st = gl.hardware_stats();
+    CHECK(right && st.cpu_draws == 0);
+    CHECK(st.vertex_layouts == kDraws && st.vertex_reuses == kDraws);
+    CHECK(fake.kept_made == kDraws && fake.kept_released > 0 && fake.kept_released < kDraws);      // (what went was given back to the device, and not everything went)
+    draw_tint(kDraws - 1);      // (a late one: still kept)
+    CHECK(st.vertex_layouts == kDraws && fake.first_vertex[0] == static_cast<float>(kDraws - 1));
+    draw_tint(0);               // (the first: gone, laid out again)
+    CHECK(st.vertex_layouts == kDraws + 1 && fake.first_vertex[0] == 0.0f && fake.first_vertex[1] == 0.5f);
+  }
+  CHECK(fake.kept_made == fake.kept_released);
+  set_accelerator(nullptr);
+  CHECK(a.live == 0);
+}
+
+
 // A uniform no stage names is not active: no location, not listed (what an engine that sets every uniform it finds counts on); one a single stage names is.
 static void test_unused_uniforms_are_not_active() {
   TestAllocator a;
@@ -2018,6 +2110,155 @@ static void test_mipmapped_texture() {
   CHECK(a.live == 0);
 }
 
+// The device's texture of a sampler is kept while nothing that could change it has happened (GlContext::set_texture_changes_followed): another texture bound,
+// a draw into the texture and a change the caller announces are all seen; the uniforms' rows are the same whether they are written one by one or in stretches.
+static void test_texture_answers_kept() {
+  TestAllocator a;
+  for (int followed = 1; followed >= 0; --followed) {
+    TgsiAccel ref;
+    ref.texture_levels = true;
+    set_accelerator(&ref);
+    {
+      GlContext gl(a, true, 32, 32, noaa());
+      gl.set_texture_changes_followed(followed != 0);
+      static const char* kCopyVs = "attribute vec3 pos; varying vec2 uv; void main() { uv = pos.xy * 0.5 + 0.5; gl_Position = vec4(pos, 1.0); }";
+      static const char* kCopyFs = "precision mediump float; varying vec2 uv; uniform sampler2D tex; uniform vec4 tint; void main() { gl_FragColor = texture2D(tex, uv) * tint; }";
+      static const char* kSolidVs = "attribute vec3 pos; void main() { gl_Position = vec4(pos, 1.0); }";
+      static const char* kSolidFs = "precision mediump float; uniform vec4 color; void main() { gl_FragColor = color; }";
+      const uint32_t copy = make_program(gl, kCopyVs, kCopyFs);
+      const uint32_t solid = make_program(gl, kSolidVs, kSolidFs);
+      const auto solid_texture = [&](uint8_t r, uint8_t g, uint8_t b) {
+        const uint32_t t = gl.create_texture();
+        gl.bind_texture(0x0DE1, t);
+        uint8_t px[8 * 8 * 4];
+        for (int i = 0; i < 64; ++i) px[i * 4] = r, px[i * 4 + 1] = g, px[i * 4 + 2] = b, px[i * 4 + 3] = 255;
+        gl.tex_image(0x0DE1, 0, 0x1908, 8, 8, 1, 0, 0x1908, 0x1401, ConstByteView(px, sizeof px), true, false);
+        gl.tex_parameter(0x0DE1, 0x2801, 0x2600);
+        gl.tex_parameter(0x0DE1, 0x2800, 0x2600);
+        return t;
+      };
+      const uint32_t red = solid_texture(255, 0, 0), blue = solid_texture(0, 0, 255);
+      hw_textures_changed();      // (the textures were made: said, as the caller promised)
+      gl.use_program(copy);
+      quad_buffer(gl, copy, 0.0f);
+      set_vec4(gl, copy, "tint", 1, 1, 1, 1);
+      gl.bind_texture(0x0DE1, red);
+      gl.clear(0x4000);
+      gl.draw_arrays(4, 0, 6, 1);
+      CHECK(pixel(gl, 16, 16) == 0xFFFF0000u);
+      gl.draw_arrays(4, 0, 6, 1);      // (the answer kept)
+      CHECK(pixel(gl, 16, 16) == 0xFFFF0000u);
+      // another texture in the unit: its own answer, and back
+      gl.bind_texture(0x0DE1, blue);
+      gl.draw_arrays(4, 0, 6, 1);
+      CHECK(pixel(gl, 16, 16) == 0xFF0000FFu);
+      gl.bind_texture(0x0DE1, red);
+      gl.draw_arrays(4, 0, 6, 1);
+      CHECK(pixel(gl, 16, 16) == 0xFFFF0000u);
+      // the uniforms change between draws that take a kept answer
+      set_vec4(gl, copy, "tint", 0.0f, 1, 1, 1);
+      gl.draw_arrays(4, 0, 6, 1);
+      CHECK(pixel(gl, 16, 16) == 0xFF000000u);
+      set_vec4(gl, copy, "tint", 1, 1, 1, 1);
+      // texels written, and said: the device has them
+      const uint8_t green[4] = {0, 255, 0, 255};
+      uint8_t all_green[8 * 8 * 4];
+      for (int i = 0; i < 64; ++i) memcpy(all_green + i * 4, green, 4);
+      gl.tex_sub_image(0x0DE1, 0, 0, 0, 0, 8, 8, 1, 0x1908, 0x1401, ConstByteView(all_green, sizeof all_green), false);
+      hw_textures_changed();
+      gl.draw_arrays(4, 0, 6, 1);
+      CHECK(pixel(gl, 16, 16) == 0xFF00FF00u);
+      // a draw into the texture (no command the caller would announce): seen by the next draw that samples it
+      const uint32_t fb = gl.create_framebuffer();
+      gl.bind_framebuffer(0x8D40, fb);
+      gl.framebuffer_texture(0x8D40, 0x8CE0, 0x0DE1, red, 0, 0);
+      CHECK(gl.check_framebuffer_status(0x8D40) == 0x8CD5);
+      gl.viewport(0, 0, 8, 8);
+      gl.use_program(solid);
+      quad_buffer(gl, solid, 0.0f);
+      set_vec4(gl, solid, "color", 1, 1, 0, 1);
+      gl.draw_arrays(4, 0, 6, 1);
+      gl.bind_framebuffer(0x8D40, 0);
+      gl.viewport(0, 0, 32, 32);
+      gl.use_program(copy);
+      quad_buffer(gl, copy, 0.0f);
+      gl.draw_arrays(4, 0, 6, 1);
+      CHECK(pixel(gl, 16, 16) == 0xFFFFFF00u);
+      // ... and again, the texture now one the device drew into
+      gl.bind_framebuffer(0x8D40, fb);
+      gl.viewport(0, 0, 8, 8);
+      gl.use_program(solid);
+      quad_buffer(gl, solid, 0.0f);
+      set_vec4(gl, solid, "color", 0, 1, 1, 1);
+      gl.draw_arrays(4, 0, 6, 1);
+      gl.bind_framebuffer(0x8D40, 0);
+      gl.viewport(0, 0, 32, 32);
+      gl.use_program(copy);
+      quad_buffer(gl, copy, 0.0f);
+      gl.draw_arrays(4, 0, 6, 1);
+      CHECK(pixel(gl, 16, 16) == 0xFF00FFFFu);
+      // a texture deleted and another made: the name's new texture is the one sampled
+      gl.delete_object('t', blue);
+      const uint32_t white = solid_texture(255, 255, 255);
+      hw_textures_changed();
+      gl.bind_texture(0x0DE1, white);
+      gl.draw_arrays(4, 0, 6, 1);
+      CHECK(pixel(gl, 16, 16) == 0xFFFFFFFFu);
+      CHECK(gl.hardware_stats().cpu_draws == 0 && gl.get_error() == 0);
+    }
+    set_accelerator(nullptr);
+  }
+  CHECK(a.live == 0);
+}
+
+// The uniforms' rows as the device gets them: floats in stretches, integers and booleans as float values, a row partly filled - checked on the device and on
+// the CPU.
+static void test_uniform_rows_in_stretches() {
+  TestAllocator a;
+  for (int device = 1; device >= 0; --device) {
+    TgsiAccel ref;
+    set_accelerator(device ? &ref : nullptr);
+    {
+      GlContext gl(a, true, 32, 32, noaa());
+      static const char* kVs = "attribute vec3 pos; uniform mat4 m; uniform vec2 shift; uniform float scale; void main() { gl_Position = m * vec4(pos.xy * scale + shift, pos.z, 1.0); }";
+      static const char* kFs = "precision mediump float; uniform vec3 parts[3]; uniform int which; uniform bool dim; uniform vec4 extra; uniform float gain;\n"
+                               "void main() { vec3 c = parts[0] * 0.0; for (int i = 0; i < 3; ++i) if (i == which) c = parts[i]; gl_FragColor = vec4(c * gain * (dim ? 0.5 : 1.0), 1.0) + extra; }";
+      const uint32_t prog = make_program(gl, kVs, kFs);
+      gl.use_program(prog);
+      quad_buffer(gl, prog, 0.0f);
+      const auto setf = [&](const char* name, uint32_t cols, uint32_t rows, uint32_t count, const float* values) {
+        uint32_t bits[16];
+        memcpy(bits, values, uint64_t{cols} * rows * count * 4);
+        gl.uniform(gl.get_uniform_location(prog, name), 'f', cols, rows, count, bits);
+      };
+      const float m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+      setf("m", 4, 4, 1, m);
+      const float shift[2] = {0, 0}, scale = 1, gain = 1, extra[4] = {0, 0, 0, 0};
+      setf("shift", 1, 2, 1, shift);
+      setf("scale", 1, 1, 1, &scale);
+      setf("gain", 1, 1, 1, &gain);
+      setf("extra", 1, 4, 1, extra);
+      const float parts[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+      setf("parts", 1, 3, 3, parts);
+      for (int which = 0; which < 3; ++which)
+        for (int dim = 0; dim < 2; ++dim) {
+          const uint32_t w = static_cast<uint32_t>(which), d = static_cast<uint32_t>(dim);
+          gl.uniform(gl.get_uniform_location(prog, "which"), 'i', 1, 1, 1, &w);
+          gl.uniform(gl.get_uniform_location(prog, "dim"), 'i', 1, 1, 1, &d);
+          gl.clear(0x4000);
+          gl.draw_arrays(4, 0, 6, 1);
+          const uint32_t px = pixel(gl, 16, 16);
+          const uint32_t at = 16 - 8 * static_cast<uint32_t>(which), level = (px >> at) & 0xFF;      // (parts[which]: red, green or blue alone)
+          CHECK((dim ? level == 0x7F || level == 0x80 : level == 0xFF) && (px & ~(0xFFu << at)) == 0xFF000000u);
+        }
+      if (device) CHECK(gl.hardware_stats().gpu_draws == 6 && gl.hardware_stats().cpu_draws == 0);
+      CHECK(gl.get_error() == 0);
+    }
+    set_accelerator(nullptr);
+  }
+  CHECK(a.live == 0);
+}
+
 // Instanced draws (gl_InstanceID and an attribute with a divisor), per-buffer colour masks and polygon offset on the device, against the same scene on the CPU.
 static void test_instancing_and_buffer_state() {
   TestAllocator a;
@@ -2363,6 +2604,10 @@ int main() {
   test_depth_only_framebuffer();
   test_hardware_draw_and_readback();
   test_vertex_data_kept();
+  test_vertex_data_new_each_frame();
+  test_vertex_data_makes_room();
+  test_texture_answers_kept();
+  test_uniform_rows_in_stretches();
   test_unused_uniforms_are_not_active();
   test_clear_with_buffer_masks();
   test_vertex_data_on_the_device();

@@ -24,6 +24,7 @@
 #include <string>
 #include <sanitizer/asan_interface.h>
 #include "OpenGl/GlApi.hpp"
+#include "TgsiAccel.hpp"
 #include "OpenGl/GlService.hpp"
 #include "OpenGl/GlSurface.hpp"
 #include "OpenGl/GlClient.h"
@@ -2195,6 +2196,176 @@ static void test_hardware_path() {
   webgl::set_accelerator(nullptr);
 }
 
+// On a device the texture of each sampler is worked out once and kept until a command that may change a texture runs (GlApi::run_stream, by the generated
+// flag): every way a program changes what a texture shows between two draws must still reach the device. The same steps with and without a device.
+static void test_texture_changes_reach_the_device() {
+  for (int device = 1; device >= 0; --device) {
+    webgl::TgsiAccel accel;
+    accel.texture_levels = true;
+    webgl::set_accelerator(device ? &accel : nullptr);
+    {
+      Fixture f;
+      const auto quad = [] {
+        glBegin(GL_QUADS);
+        glTexCoord2f(0, 0); glVertex2f(0, 0); glTexCoord2f(1, 0); glVertex2f(64, 0); glTexCoord2f(1, 1); glVertex2f(64, 64); glTexCoord2f(0, 1); glVertex2f(0, 64);
+        glEnd();
+      };
+      const auto fill = [](uint8_t* px, int texels, uint8_t r, uint8_t g, uint8_t b) {
+        for (int i = 0; i < texels; ++i) px[i * 4] = r, px[i * 4 + 1] = g, px[i * 4 + 2] = b, px[i * 4 + 3] = 255;
+      };
+      uint8_t px[8 * 8 * 4];
+      GLuint a = 0, b = 0, pair = 0;
+      glGenTextures(1, &a);
+      glBindTexture(GL_TEXTURE_2D, a);
+      fill(px, 64, 255, 0, 0);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      glEnable(GL_TEXTURE_2D);
+      glColor3f(1, 1, 1);
+      glClearColor(0, 0, 0, 1);
+      glClear(GL_COLOR_BUFFER_BIT);
+      quad();
+      quad();      // (the second draw takes the kept answer)
+      CHECK(near(pixel(30, 30), 255, 0, 0));
+      // texels written into it
+      fill(px, 64, 0, 255, 0);
+      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 8, 8, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      quad();
+      CHECK(near(pixel(30, 30), 0, 255, 0));
+      // a new image of another size
+      fill(px, 16, 0, 0, 255);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      quad();
+      CHECK(near(pixel(30, 30), 0, 0, 255));
+      // another texture bound, and the first again
+      glGenTextures(1, &b);
+      glBindTexture(GL_TEXTURE_2D, b);
+      fill(px, 64, 255, 255, 0);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      quad();
+      CHECK(near(pixel(30, 30), 255, 255, 0));
+      glBindTexture(GL_TEXTURE_2D, a);
+      quad();
+      CHECK(near(pixel(30, 30), 0, 0, 255));
+      glBindTexture(GL_TEXTURE_2D, b);
+      quad();
+      CHECK(near(pixel(30, 30), 255, 255, 0));
+      // the window's picture copied into it
+      glDisable(GL_TEXTURE_2D);
+      glColor3f(1, 0, 1);
+      quad();
+      glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, 8, 8);
+      glColor3f(1, 1, 1);
+      glClear(GL_COLOR_BUFFER_BIT);
+      glEnable(GL_TEXTURE_2D);
+      quad();
+      CHECK(near(pixel(30, 30), 255, 0, 255));
+      // its filter: two texels, black and white, read a little left of the middle - the nearest is black, between them grey
+      glGenTextures(1, &pair);
+      glBindTexture(GL_TEXTURE_2D, pair);
+      fill(px, 1, 0, 0, 0);
+      fill(px + 4, 1, 255, 255, 255);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      quad();
+      CHECK(near(pixel(28, 30), 0, 0, 0));
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      quad();
+      const Pixel between = pixel(28, 30);
+      CHECK(between.r > 60 && between.r < 128 && between.r == between.g && between.g == between.b);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      quad();
+      CHECK(near(pixel(28, 30), 0, 0, 0));
+      // a sampler object on the unit, its parameters, and the unit without it again
+      GLuint sampler = 0;
+      glGenSamplers(1, &sampler);
+      glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glSamplerParameteri(sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glSamplerParameteri(sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glBindSampler(0, sampler);
+      quad();
+      const Pixel sampled = pixel(28, 30);
+      CHECK(sampled.r == between.r && sampled.g == between.g);
+      glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      quad();
+      CHECK(near(pixel(28, 30), 0, 0, 0));
+      glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      quad();
+      CHECK(pixel(28, 30).r == between.r);
+      glBindSampler(0, 0);
+      quad();
+      CHECK(near(pixel(28, 30), 0, 0, 0));
+      glDeleteSamplers(1, &sampler);
+      // a framebuffer object clears the texture, and draws into it
+      GLuint fbo = 0;
+      glBindTexture(GL_TEXTURE_2D, b);
+      glGenFramebuffers(1, &fbo);
+      glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, b, 0);
+      CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+      glViewport(0, 0, 8, 8);
+      glClearColor(1, 0.5f, 0, 1);
+      glClear(GL_COLOR_BUFFER_BIT);
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      glViewport(0, 0, W, H);
+      quad();
+      CHECK(near(pixel(30, 30), 255, 128, 0));
+      glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      glViewport(0, 0, 8, 8);
+      glDisable(GL_TEXTURE_2D);
+      glColor3f(0, 1, 1);
+      quad();
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      glViewport(0, 0, W, H);
+      glEnable(GL_TEXTURE_2D);
+      glColor3f(1, 1, 1);
+      quad();
+      CHECK(near(pixel(30, 30), 0, 255, 255));
+      // ... and once more, the texture being one the device has drawn into before
+      glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      glViewport(0, 0, 8, 8);
+      glDisable(GL_TEXTURE_2D);
+      glColor3f(0.5f, 0, 1);
+      quad();
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      glViewport(0, 0, W, H);
+      glEnable(GL_TEXTURE_2D);
+      glColor3f(1, 1, 1);
+      quad();
+      CHECK(near(pixel(30, 30), 128, 0, 255));
+      glDeleteFramebuffers(1, &fbo);
+      // the texture deleted: the name's next texture is the one sampled
+      glDeleteTextures(1, &b);
+      GLuint c = 0;
+      glGenTextures(1, &c);
+      glBindTexture(GL_TEXTURE_2D, c);
+      fill(px, 64, 40, 80, 120);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      quad();
+      CHECK(near(pixel(30, 30), 40, 80, 120));
+      CHECK(glGetError() == GL_NO_ERROR);
+      gl_stream_flush();
+      const webgl::GlContext::HardwareStats& st = f.api.hardware_stats();
+      if (device && st.cpu_draws) for (const auto& r : st.reasons) if (r.why) printf("  CPU: %s x%llu\n", r.why, static_cast<unsigned long long>(r.count));
+      if (device) CHECK(st.gpu_draws >= 20 && st.cpu_draws == 0);
+    }
+    webgl::set_accelerator(nullptr);
+  }
+}
+
 static void test_framebuffer_object() {
   Fixture f;
   GLuint fbo = 0, tex = 0;
@@ -2752,6 +2923,7 @@ int main() {
   test_program_resources();
   test_layered_rendering();
   test_hardware_path();
+  test_texture_changes_reach_the_device();
   test_framebuffer_object();
   test_evaluator();
   test_core_profile();

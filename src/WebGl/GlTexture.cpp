@@ -117,8 +117,12 @@ uint32_t texel_bytes(Store s) {
 }
 
 namespace {
+uint64_t g_textures_time = 1;   // (hw_textures_time)
 uint64_t g_image_versions = 0;   // (the last version handed out, by every image of every context: atomically)
 }
+
+void hw_textures_changed() { __atomic_add_fetch(&g_textures_time, 1, __ATOMIC_RELAXED); }
+uint64_t hw_textures_time() { return __atomic_load_n(&g_textures_time, __ATOMIC_RELAXED); }
 
 uint64_t Image::version() {
   if (changed_) {

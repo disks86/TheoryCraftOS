@@ -55,6 +55,13 @@ struct FormatInfo {
 const FormatInfo* find_format(uint32_t internal);
 uint32_t texel_bytes(Store s);
 
+// The time of the textures (GlContext::hw_texture's kept answers, Texture::hw_resolved): a number that goes up whenever something happened that may change
+// which device texture a texture is sampled as, how, or what is in it - an image's device copy made, given back, drawn into for the first time or brought
+// back; a draw on the CPU; and, from a caller that follows its commands (GlContext::set_texture_changes_followed), every command but the ones known to
+// leave textures and samplers alone. One number for every context: more than a context needs, never less.
+void hw_textures_changed();
+uint64_t hw_textures_time();
+
 // The 3D hardware's copy of an image (GlAccel.cpp): a device image (IAccelerator::create_image) that accelerated draws render into or sample. Either the copy is
 // the image's pixels as they were at Image::version() `synced`, or it is `ahead`: the device drew into it since, and the CPU's pixels are older (GlContext::
 // hw_sync_image brings them back before anything on the CPU uses them). A depth image's copy cannot be read back: what a device clear left in it is remembered
@@ -64,11 +71,13 @@ struct AccelImage {
   AccelImage(const AccelImage&) = delete;
   AccelImage& operator=(const AccelImage&) = delete;
   ~AccelImage() {
+    hw_textures_changed();
     set_ahead(false);
     if (owner && handle) owner->destroy_texture(handle);
   }
   void set_ahead(bool now) {
     if (now == ahead) return;
+    hw_textures_changed();
     ahead = now;
     if (ahead_count) *ahead_count += now ? 1 : -1;
   }
@@ -176,6 +185,10 @@ struct Image {
   bool decode();
   // Whether the blocks are still what the image holds (it is lazy, or decoded and not written since).
   bool blocks_current();
+  // GlContext::hw_blocks_of's reading of RGB DXT1 blocks (whether any texel is one the device would show transparent), at the version() it was made for:
+  // every block is read for it, once and not at every draw.
+  uint64_t hw_bc1_version = 0;
+  bool hw_bc1_opaque = false;
   // The share group's count of image bytes this image's px and blocks are in (set where the image is made; see ImageBudget).
   void set_budget(ImageBudget* budget) { share_.attach(budget); }
   uint64_t stored_bytes() const { return share_.bytes(); }
@@ -274,6 +287,20 @@ struct Texture {
   UniquePointer<AccelImage> hw_layers;
   uint8_t hw_layer_kind = 0;
   uint64_t hw_layer_versions[6] = {};
+  // What GlContext::hw_texture answered for it, while nothing that could change the answer has happened (hw_textures_time): by the accelerator, how the
+  // program's sampler reads it and the sampler object of the unit. Two, for a texture read two ways (a shadow map, compared and not).
+  struct HwResolved {
+    uint64_t time = 0;      // (0: none)
+    const void* accelerator = nullptr;
+    uint32_t sampler_object = 0;
+    uint8_t dim = 0;
+    bool shadow = false, fetch = false, with_params = false;
+    uint32_t handle = 0;
+    AccelSampler sampler;
+    float params[16] = {};
+  };
+  HwResolved hw_resolved[2];
+  uint8_t hw_resolved_next = 0;
 };
 
 struct SamplerObj {
@@ -391,7 +418,7 @@ constexpr uint32_t kMaxTfSeparateComponents = 64;
 
 struct ProgramObj {
   explicit ProgramObj(allocators::IAllocator& a)
-      : log(a), shaders(a), uniforms(a), attribs(a), links(a), vs_shared(a), fs_shared(a), bound_attribs(a), bound_outputs(a), block_bindings(a), tf_varyings(a), tf_plan(a), tf_resources(a), outputs(a), locs(a), vs_record(a) {}
+      : log(a), shaders(a), uniforms(a), attribs(a), links(a), vs_shared(a), fs_shared(a), bound_attribs(a), bound_outputs(a), block_bindings(a), tf_varyings(a), tf_plan(a), tf_resources(a), outputs(a), locs(a), vs_record(a), hw_const_runs(a), hw_constants(a) {}
   String log;
   // The attached shaders, in the order attached. WebGL allows one per stage; desktop GL any number, linked together (shader::parse_glsl_units).
   struct Attached { uint32_t id; uint32_t type; };
@@ -508,6 +535,18 @@ struct ProgramObj {
   const char* accel_why = nullptr;   // why the shaders cannot run on the accelerator (a static string), when they cannot
   uint32_t accel_patch_vertices = 0; // with tessellation: the GL_PATCH_VERTICES the translation was made for (another one translates again)
   bool accel_clip = false;           // the translation puts out clip distances (made again with them when clip planes are first enabled for the program)
+  // The CONST rows of a device draw (GlContext::hw_draw_inner), kept from draw to draw: the same lanes are written each time, the others stay zero. Most of a
+  // program's constants are floats taken as they are from a stage's uniform words, in rows and words that follow each other (a matrix, an array, the uniforms
+  // in the order they were declared): each such stretch is one copy (`single` < 0: `words` words from `slot` of the stage's words to byte `at` of the rows).
+  // The others are written one at a time (`single`: which of TgsiProgram::constants). In the order of the constants, as they were written before.
+  struct HwConstRun {
+    uint8_t stage = 0;
+    uint32_t slot = 0, at = 0, words = 0;
+    int32_t single = -1;
+  };
+  List<HwConstRun> hw_const_runs;
+  ByteBuffer hw_constants;
+  bool hw_const_planned = false;      // (for `tgsi`: made at the first draw with it)
   ~ProgramObj() { release_accel(); }
   void release_accel() {
     if (accel && accel_program) accel->destroy_program(accel_program);
@@ -656,6 +695,7 @@ class GlContext final : public shader::ITextureHost {
   struct HardwareStats {
     uint64_t gpu_draws = 0, cpu_draws = 0;
     uint64_t vertex_sends = 0;       // (device draws whose vertex data was sent to the device with the draw: the others drew from the device's copy)
+    uint64_t vertex_dynamic = 0;     // (draws laid out without being looked for or kept: their vertices are new each time)
     uint64_t vertex_hashes = 0;      // (draws whose index and vertex bytes were read to know them: a buffer written since the draw before)
     uint64_t gpu_clears = 0;   // clears of framebuffer objects done on the device (the default framebuffer's are not counted)
     // device draws whose vertex data was laid out for them, and those that took the data an earlier draw of the same vertices left (hw_vertex_cache_)
@@ -679,6 +719,10 @@ class GlContext final : public shader::ITextureHost {
       }
     }
   };
+  // The caller calls hw_textures_changed() for every command it runs that may change a texture, a sampler object or an image (anything but draws, uniforms,
+  // bindings and fixed state): hw_texture's answers are then kept between such commands. Without it (a caller that calls the context's functions as they
+  // come) every draw works them out.
+  void set_texture_changes_followed(bool followed) { hw_textures_followed_ = followed; }
   const HardwareStats& hardware_stats() const { return hw_stats_; }
   void reset_hardware_stats() { hw_stats_ = HardwareStats(); }
   // The 3D hardware's copies of images that are newer than the CPU's pixels come back (GlAccel.cpp): one texture's, or all of the share group's. Whatever reads or
@@ -1158,6 +1202,16 @@ class GlContext final : public shader::ITextureHost {
   void hw_vertex_stamp(HwVertexEntry& e, const uint64_t stamps[2]);
   void hw_vertex_forget(HwVertexEntry& e);
   IAccelerator* hw_vertex_owner_ = nullptr;      // (the accelerator the entries' device copies are of)
+  // Draws whose vertices are new each time (a buffer the program fills every frame: particles, text, skinned or animated meshes): keeping them only pushes
+  // the entries of the others out, and reading their bytes to look for an entry finds none. Such draws are known here by the buffers they read (`key`: the counts
+  // differ from frame to frame); after kHwDynamicMisses draws in a row from the same buffers whose bytes had no entry, the next are laid out without being looked for or kept, and every
+  // kHwDynamicRetry-th such draw is looked for again - should its buffers have stopped changing, it is kept as any other from then on.
+  struct HwDynamicDraw {
+    uint64_t key = 0;
+    uint8_t misses = 0, skipped = 0;
+  };
+  static constexpr uint32_t kHwDynamicDraws = 256, kHwDynamicMisses = 4, kHwDynamicRetry = 64;
+  HwDynamicDraw hw_dynamic_[kHwDynamicDraws];
   void hw_vertex_release();
   void hw_vertex_keep(uint64_t state, const uint64_t data[2], const uint64_t* stamps, uint64_t vertices, uint8_t topology, ConstByteView bytes);
   static constexpr uint32_t kMaxLoggedPrograms = 4;
@@ -1165,6 +1219,11 @@ class GlContext final : public shader::ITextureHost {
   AccelTextureCache hw_textures_;   // the device copies of the textures the accelerated draws sampled, by GL name
   // (`why`: on false, what about the texture the device cannot take, for the draw statistics)
   bool hw_texture(const TgsiSampler& sampler_info, uint32_t unit, uint32_t* handle, AccelSampler* sampler, float params[16], const char** why);
+  // (hw_texture, or what it answered before for the same texture read the same way: Texture::hw_resolved)
+  bool hw_plan_constants(ProgramObj& p);
+  bool hw_texture_kept(const TgsiSampler& sampler_info, uint32_t unit, uint32_t* handle, AccelSampler* sampler, float params[16], const char** why);
+  bool hw_textures_followed_ = false;      // (set_texture_changes_followed)
+  bool hw_texture_unkept_ = false;         // (hw_texture's answer is a texture of hw_textures_, which another lookup there may replace: not kept)
   void hw_forget_texture(uint32_t name);
   void hw_drop();
   void hw_retarget(uint32_t w, uint32_t h, bool swapped);

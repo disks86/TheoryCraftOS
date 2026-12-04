@@ -667,15 +667,22 @@ uint32_t WebGlAccelerator::keep_vertices(ConstByteView vertices) {
     slab = raw;
     at = *got;
   }
-  // (the range is no draw's: a draw recorded from what it held before was submitted when that was released, and map() waits for it)
-  ByteView region;
-  if (!slab->buffer->map().try_subview(at, vertices.size(), &region)) {
-    slab->buffer->unmap();
-    (void)slab->ranges.release(at);
-    return 0;
+  // (the range is no draw's: a draw recorded from what it held before was submitted when that was released. A write queues the bytes behind that submit
+  // where the device has it running still - upload_batch -; map() waits for it)
+  bool written = true;
+  constexpr uint64_t kPiece = 1u << 20;
+  for (uint64_t done = 0; done < vertices.size() && written; done += kPiece)
+    written = slab->buffer->write(at + done, vertices.subview(done, vertices.size() - done < kPiece ? vertices.size() - done : kPiece), /*whole=*/false);
+  if (!written) {
+    ByteView region;
+    if (!slab->buffer->map().try_subview(at, vertices.size(), &region)) {
+      slab->buffer->unmap();
+      (void)slab->ranges.release(at);
+      return 0;
+    }
+    region.copy_from(vertices);
+    slab->buffer->unmap_range(at, vertices.size());
   }
-  region.copy_from(vertices);
-  slab->buffer->unmap_range(at, vertices.size());
   Kept entry;
   entry.slab = slab;
   entry.at = at;
