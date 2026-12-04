@@ -93,11 +93,34 @@ int tap8(Taps f, const ArrayView<const Pixel>& r, int x) {
          f[7] * r[x + 7];
 }
 
-// Vertical 8 taps over int16 rows of the intermediate buffer (row stride 128), rows y .. y + 7.
-int tap8_mid(Taps f, ArrayView<const int16_t> mid, int base, int x) {
-  return f[0] * mid[base + x] + f[1] * mid[base + kMidStride + x] + f[2] * mid[base + 2 * kMidStride + x] +
-         f[3] * mid[base + 3 * kMidStride + x] + f[4] * mid[base + 4 * kMidStride + x] + f[5] * mid[base + 5 * kMidStride + x] +
-         f[6] * mid[base + 6 * kMidStride + x] + f[7] * mid[base + 7 * kMidStride + x];
+// Eight-tap sums of N neighbouring samples: sample i of the result reads in[i], in[i + step], ... in[i + 7 * step]. The samples of each tap are fetched together, with one
+// bounds check for the N of them, so that the sums are a loop without branches.
+template <int N, class T>
+inline void tap8_run(const int8_t (&f)[8], ArrayView<const T> in, int64_t step, int (&sums)[N]) {
+  T s[8][N];
+  for (int k = 0; k < 8; k++) ArrayView<T>(s[k]).copy_from(in.subview(static_cast<uint64_t>(k * step), N));
+  for (int i = 0; i < N; i++)
+    sums[i] = f[0] * s[0][i] + f[1] * s[1][i] + f[2] * s[2][i] + f[3] * s[3][i] + f[4] * s[4][i] + f[5] * s[5][i] + f[6] * s[6][i] + f[7] * s[7][i];
+}
+
+// out[x] = finish(the eight-tap sum at x) for the w samples of a row. Runs of eight are worth fetching together; the narrow blocks (2 and 4) are faster sample by sample.
+template <class T, class Out, class Finish>
+inline void filter_row(Taps taps, ArrayView<const T> in, int64_t step, int w, ArrayView<Out> out, Finish finish) {
+  int x = 0;
+  if (w >= 8) {
+    int8_t f[8];
+    ArrayView<int8_t>(f).copy_from(taps);
+    for (; x + 8 <= w; x += 8) {
+      int sums[8];
+      tap8_run<8, T>(f, in.subview(static_cast<uint64_t>(x)), step, sums);
+      Out r[8];
+      for (int i = 0; i < 8; i++) r[i] = static_cast<Out>(finish(sums[i]));
+      out.subview(static_cast<uint64_t>(x), 8).copy_from(ArrayView<Out>(r));
+    }
+  }
+  for (; x < w; x++)
+    out[x] = static_cast<Out>(finish(taps[0] * in[x] + taps[1] * in[x + step] + taps[2] * in[x + 2 * step] + taps[3] * in[x + 3 * step] + taps[4] * in[x + 4 * step] +
+                                     taps[5] * in[x + 5 * step] + taps[6] * in[x + 6 * step] + taps[7] * in[x + 7 * step]));
 }
 
 int rnd_shift(int v, int sh) { return (v + ((1 << sh) >> 1)) >> sh; }
@@ -115,46 +138,43 @@ void prep_copy(ArrayView<int16_t> tmp, PixelView src, int w, int h, int bitdepth
   }
 }
 
+// The 8-tap filters of a block: finish_h gets the sums of a horizontal filter alone, finish_v of a vertical one alone, finish_hv of the vertical one over the rows the horizontal
+// one left (rounded to the intermediate precision). `row(y)` is where row y of the result goes.
+template <class Out, class Row, class FinishH, class FinishV, class FinishHv>
+inline void filter_block(Taps fh, Taps fv, const PixelView& src, int w, int h, int intermediate_bits, Row row, FinishH finish_h, FinishV finish_v, FinishHv finish_hv) {
+  if (fh.empty()) {
+    for (int y = 0; y < h; y++) {
+      const int64_t first = src.origin + static_cast<int64_t>(y - 3) * src.stride;
+      if (first < 0) [[unlikely]] bounds_violation("Av1Mc filter_block", 0, src.plane.size());
+      filter_row<Pixel, Out>(fv, ArrayView<const Pixel>(src.plane).subview(static_cast<uint64_t>(first)), src.stride, w, row(y), finish_v);
+    }
+    return;
+  }
+  if (fv.empty()) {
+    for (int y = 0; y < h; y++) filter_row<Pixel, Out>(fh, row_of(src, -3, y, w + 7), 1, w, row(y), finish_h);
+    return;
+  }
+  int16_t mid_storage[kMidStride * 135];
+  const ArrayView<int16_t> mid(mid_storage);
+  const int shift = 6 - intermediate_bits;
+  for (int y = 0; y < h + 7; y++)
+    filter_row<Pixel, int16_t>(fh, row_of(src, -3, y - 3, w + 7), 1, w, mid.subview(static_cast<uint64_t>(y * kMidStride), static_cast<uint64_t>(w)),
+                               [=](int v) { return rnd_shift(v, shift); });
+  for (int y = 0; y < h; y++) filter_row<int16_t, Out>(fv, mid.subview(static_cast<uint64_t>(y * kMidStride)), kMidStride, w, row(y), finish_hv);
+}
+
 void put_8tap(int filter_type, PixelView dst, PixelView src, int w, int h, int mx, int my, int bitdepth_max) {
   const int intermediate_bits = intermediate_bits_of(bitdepth_max);
   const int intermediate_rnd = 32 + ((1 << (6 - intermediate_bits)) >> 1);
   const Taps fh = h_filter(filter_type, w, mx);
   const Taps fv = v_filter(filter_type, h, my);
-
-  if (!fh.empty()) {
-    if (!fv.empty()) {
-      int16_t mid_storage[kMidStride * 135];
-      const ArrayView<int16_t> mid(mid_storage);
-      for (int y = 0; y < h + 7; y++) {
-        const ArrayView<const Pixel> r = row_of(src, -3, y - 3, w + 7);
-        for (int x = 0; x < w; x++) mid[y * kMidStride + x] = static_cast<int16_t>(rnd_shift(tap8(fh, r, x), 6 - intermediate_bits));
-      }
-      for (int y = 0; y < h; y++) {
-        const ArrayView<Pixel> d = row_of_mut(dst, 0, y, w);
-        for (int x = 0; x < w; x++)
-          d[x] = static_cast<Pixel>(iclip(rnd_shift(tap8_mid(fv, mid, y * kMidStride, x), 6 + intermediate_bits), 0, bitdepth_max));
-      }
-    } else {
-      for (int y = 0; y < h; y++) {
-        const ArrayView<const Pixel> r = row_of(src, -3, y, w + 7);
-        const ArrayView<Pixel> d = row_of_mut(dst, 0, y, w);
-        for (int x = 0; x < w; x++) d[x] = static_cast<Pixel>(iclip((tap8(fh, r, x) + intermediate_rnd) >> 6, 0, bitdepth_max));
-      }
-    }
-  } else if (!fv.empty()) {
-    for (int y = 0; y < h; y++) {
-      ArrayView<const Pixel> rows[8];
-      for (int k = 0; k < 8; k++) rows[k] = row_of(src, 0, y + k - 3, w);
-      const ArrayView<Pixel> d = row_of_mut(dst, 0, y, w);
-      for (int x = 0; x < w; x++) {
-        int sum = 0;
-        for (int k = 0; k < 8; k++) sum += fv[k] * rows[k][x];
-        d[x] = static_cast<Pixel>(iclip(rnd_shift(sum, 6), 0, bitdepth_max));
-      }
-    }
-  } else {
+  if (fh.empty() && fv.empty()) {
     put_copy(dst, src, w, h);
+    return;
   }
+  filter_block<Pixel>(
+      fh, fv, src, w, h, intermediate_bits, [&](int y) { return row_of_mut(dst, 0, y, w); }, [=](int v) { return iclip((v + intermediate_rnd) >> 6, 0, bitdepth_max); },
+      [=](int v) { return iclip(rnd_shift(v, 6), 0, bitdepth_max); }, [=](int v) { return iclip(rnd_shift(v, 6 + intermediate_bits), 0, bitdepth_max); });
 }
 
 void prep_8tap(int filter_type, ArrayView<int16_t> tmp, PixelView src, int w, int h, int mx, int my, int bitdepth_max) {
@@ -162,37 +182,14 @@ void prep_8tap(int filter_type, ArrayView<int16_t> tmp, PixelView src, int w, in
   const int bias = prep_bias_of(bitdepth_max);
   const Taps fh = h_filter(filter_type, w, mx);
   const Taps fv = v_filter(filter_type, h, my);
-
-  if (!fh.empty()) {
-    if (!fv.empty()) {
-      int16_t mid_storage[kMidStride * 135];
-      const ArrayView<int16_t> mid(mid_storage);
-      for (int y = 0; y < h + 7; y++) {
-        const ArrayView<const Pixel> r = row_of(src, -3, y - 3, w + 7);
-        for (int x = 0; x < w; x++) mid[y * kMidStride + x] = static_cast<int16_t>(rnd_shift(tap8(fh, r, x), 6 - intermediate_bits));
-      }
-      for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++)
-          tmp[y * w + x] = static_cast<int16_t>(rnd_shift(tap8_mid(fv, mid, y * kMidStride, x), 6) - bias);
-    } else {
-      for (int y = 0; y < h; y++) {
-        const ArrayView<const Pixel> r = row_of(src, -3, y, w + 7);
-        for (int x = 0; x < w; x++) tmp[y * w + x] = static_cast<int16_t>(rnd_shift(tap8(fh, r, x), 6 - intermediate_bits) - bias);
-      }
-    }
-  } else if (!fv.empty()) {
-    for (int y = 0; y < h; y++) {
-      ArrayView<const Pixel> rows[8];
-      for (int k = 0; k < 8; k++) rows[k] = row_of(src, 0, y + k - 3, w);
-      for (int x = 0; x < w; x++) {
-        int sum = 0;
-        for (int k = 0; k < 8; k++) sum += fv[k] * rows[k][x];
-        tmp[y * w + x] = static_cast<int16_t>(rnd_shift(sum, 6 - intermediate_bits) - bias);
-      }
-    }
-  } else {
+  if (fh.empty() && fv.empty()) {
     prep_copy(tmp, src, w, h, bitdepth_max);
+    return;
   }
+  const auto finish_one = [=](int v) { return rnd_shift(v, 6 - intermediate_bits) - bias; };
+  filter_block<int16_t>(
+      fh, fv, src, w, h, intermediate_bits, [&](int y) { return tmp.subview(static_cast<uint64_t>(y * w), static_cast<uint64_t>(w)); }, finish_one, finish_one,
+      [=](int v) { return rnd_shift(v, 6) - bias; });
 }
 
 // Fills the 8-row ring `mid` (row r at mid_rows[r]) with the horizontally filtered source rows needed up to row `src_y`.

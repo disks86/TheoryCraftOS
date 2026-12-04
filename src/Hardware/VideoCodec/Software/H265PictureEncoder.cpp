@@ -27,6 +27,7 @@
 //   3. the reconstruction: the slices are decoded by the in-tree decoder (h265::Core's external interface, with the program's references), which applies the deblocking
 //      filter and SAO. With SAO on, the slices are first coded without SAO, decoded, the SAO parameters chosen from that deblocked picture, and coded again.
 #include "Hardware/VideoCodec/Software/H265PictureEncoder.hpp"
+#include "Hardware/VideoCodec/Software/EdgeRows.hpp"
 #include "Hardware/VideoCodec/Software/H265Core.hpp"
 #include "Hardware/VideoCodec/Software/MotionEstimator.hpp"
 #include "Utility/AllocatedView.hpp"
@@ -634,50 +635,86 @@ void PictureEncoder::predict_intra(int x0, int y0, int log2, int c, int mode, in
 }
 
 namespace {
-// 8.5.3.3.3: the 14-bit intermediate prediction of a w x h block (whole position xi, yi, fraction fx, fy) of a plane of pw x ph samples (borders replicated).
-void interpolate(ArrayView<const uint16_t> plane, int pw, int ph, int xi, int yi, int fx, int fy, int w, int h, int bd, bool chroma, int16_t* out) {
-  const int taps = chroma ? 4 : 8, before = chroma ? 1 : 3;
+// Filters `count` samples (a multiple of N) with the Taps coefficients of `c`; in[0] is the sample the first tap of the first one reads, `step` samples apart.
+template <int Taps, int N, class T>
+inline void filter_run(const int8_t (&c)[Taps], ArrayView<const T> in, int step, int count, int shift, ArrayView<int16_t> out) {
+  for (int x = 0; x < count; x += N) {
+    // (the samples of each tap, N at a time: one bounds check for each run)
+    T s[Taps][N];
+    for (int k = 0; k < Taps; ++k) ArrayView<T>(s[k]).copy_from(in.subview(static_cast<uint64_t>(x + k * step), N));
+    int16_t r[N];
+    for (int i = 0; i < N; ++i) {
+      int sum = c[0] * s[0][i] + c[1] * s[1][i] + c[2] * s[2][i] + c[3] * s[3][i];
+      if constexpr (Taps == 8) sum += c[4] * s[4][i] + c[5] * s[5][i] + c[6] * s[6][i] + c[7] * s[7][i];
+      r[i] = static_cast<int16_t>(sum >> shift);
+    }
+    out.subview(static_cast<uint64_t>(x), N).copy_from(ArrayView<int16_t>(r));
+  }
+}
+
+// 8.5.3.3.3: the 14-bit intermediate prediction of a w x h block (whole position xi, yi, fractions with the coefficients cx, cy, or null for a whole position) of a plane
+// of pw x ph samples (borders replicated). w is a multiple of N.
+template <int Taps, int N>
+void interpolate_block(ArrayView<const uint16_t> plane, int pw, int ph, int xi, int yi, const int8_t (*cx)[Taps], const int8_t (*cy)[Taps], int w, int h, int bd, ArrayView<int16_t> out) {
+  constexpr int kBefore = Taps / 2 - 1;
   const int shift1 = imin(4, bd - 8), shift3 = imax(2, 14 - bd);
-  auto at = [&](int x, int y) -> int { return plane[static_cast<uint64_t>(clip3(0, ph - 1, y)) * pw + clip3(0, pw - 1, x)]; };
-  auto coef = [&](int frac, int k) -> int { return chroma ? kChromaFilter[frac][k] : kLumaFilter[frac][k]; };
-  if (fx == 0 && fy == 0) {
-    for (int y = 0; y < h; ++y)
-      for (int x = 0; x < w; ++x) out[y * w + x] = static_cast<int16_t>(at(xi + x, yi + y) << shift3);
-  } else if (fy == 0) {
-    for (int y = 0; y < h; ++y)
-      for (int x = 0; x < w; ++x) {
-        int s = 0;
-        for (int k = 0; k < taps; ++k) s += coef(fx, k) * at(xi + x - before + k, yi + y);
-        out[y * w + x] = static_cast<int16_t>(s >> shift1);
+  uint16_t line[64 + Taps];
+  const ArrayView<uint16_t> samples = ArrayView<uint16_t>(line).first(static_cast<uint64_t>(cx ? w + Taps - 1 : w));
+  const int x0 = cx ? xi - kBefore : xi;
+  auto out_row = [&](int y) { return out.subview(static_cast<uint64_t>(y * w), static_cast<uint64_t>(w)); };
+  if (!cy) {
+    for (int y = 0; y < h; ++y) {
+      read_row_with_edges<uint16_t>(plane, pw, ph, pw, x0, yi + y, samples);
+      const ArrayView<int16_t> o = out_row(y);
+      if (cx) {
+        filter_run<Taps, N, uint16_t>(*cx, samples, 1, w, shift1, o);
+      } else {
+        for (int x = 0; x < w; ++x) o[static_cast<uint64_t>(x)] = static_cast<int16_t>(line[x] << shift3);
       }
-  } else if (fx == 0) {
-    for (int y = 0; y < h; ++y)
-      for (int x = 0; x < w; ++x) {
-        int s = 0;
-        for (int k = 0; k < taps; ++k) s += coef(fy, k) * at(xi + x, yi + y - before + k);
-        out[y * w + x] = static_cast<int16_t>(s >> shift1);
-      }
+    }
+    return;
+  }
+  int16_t tmp[(64 + Taps - 1) * 64];
+  const ArrayView<int16_t> rows(tmp);
+  for (int y = 0; y < h + Taps - 1; ++y) {
+    read_row_with_edges<uint16_t>(plane, pw, ph, pw, x0, yi + y - kBefore, samples);
+    const ArrayView<int16_t> o = rows.subview(static_cast<uint64_t>(y * w), static_cast<uint64_t>(w));
+    if (cx) {
+      filter_run<Taps, N, uint16_t>(*cx, samples, 1, w, shift1, o);
+    } else {
+      for (int x = 0; x < w; ++x) o[static_cast<uint64_t>(x)] = static_cast<int16_t>(line[x]);
+    }
+  }
+  for (int y = 0; y < h; ++y) filter_run<Taps, N, int16_t>(*cy, rows.subview(static_cast<uint64_t>(y * w)), w, w, cx ? 6 : shift1, out_row(y));
+}
+
+// The same for a luma (quarter samples) or chroma (eighth samples) block; w is a multiple of 4.
+void interpolate(ArrayView<const uint16_t> plane, int pw, int ph, int xi, int yi, int fx, int fy, int w, int h, int bd, bool chroma, ArrayView<int16_t> out) {
+  if (chroma) {
+    const auto* cx = fx ? &kChromaFilter[fx] : nullptr;
+    const auto* cy = fy ? &kChromaFilter[fy] : nullptr;
+    if (w & 7) interpolate_block<4, 4>(plane, pw, ph, xi, yi, cx, cy, w, h, bd, out);
+    else interpolate_block<4, 8>(plane, pw, ph, xi, yi, cx, cy, w, h, bd, out);
   } else {
-    int16_t tmp[(64 + 7) * 64];
-    for (int y = 0; y < h + taps - 1; ++y)
-      for (int x = 0; x < w; ++x) {
-        int s = 0;
-        for (int k = 0; k < taps; ++k) s += coef(fx, k) * at(xi + x - before + k, yi + y - before);
-        tmp[y * w + x] = static_cast<int16_t>(s >> shift1);
-      }
-    for (int y = 0; y < h; ++y)
-      for (int x = 0; x < w; ++x) {
-        int s = 0;
-        for (int k = 0; k < taps; ++k) s += coef(fy, k) * tmp[(y + k) * w + x];
-        out[y * w + x] = static_cast<int16_t>(s >> 6);
-      }
+    const auto* cx = fx ? &kLumaFilter[fx] : nullptr;
+    const auto* cy = fy ? &kLumaFilter[fy] : nullptr;
+    if (w & 7) interpolate_block<8, 4>(plane, pw, ph, xi, yi, cx, cy, w, h, bd, out);
+    else interpolate_block<8, 8>(plane, pw, ph, xi, yi, cx, cy, w, h, bd, out);
   }
 }
 }  // namespace
 
 void PictureEncoder::predict_luma(const RefEntry& r, int x0, int y0, int w, int h, int mvx, int mvy, int* out) const {
-  int16_t tmp[64 * 64];
   const H265EncReference& ref = pic_->dpb[static_cast<uint64_t>(r.dpb)];
+  if (!((mvx | mvy) & 3)) {   // (whole samples: the intermediate's rounding gives the sample back)
+    uint16_t line[64];
+    for (int y = 0; y < h; ++y) {
+      read_row_with_edges<uint16_t>(ref.picture.y, W_, H_, W_, x0 + (mvx >> 2), y0 + (mvy >> 2) + y, ArrayView<uint16_t>(line).first(static_cast<uint64_t>(w)));
+      for (int x = 0; x < w; ++x) out[y * w + x] = line[x];
+    }
+    return;
+  }
+  int16_t tmp[64 * 64];
   interpolate(ref.picture.y, W_, H_, x0 + (mvx >> 2), y0 + (mvy >> 2), mvx & 3, mvy & 3, w, h, bd_, false, tmp);
   const int shift = 14 - bd_, offset = 1 << (shift - 1), max_value = (1 << bd_) - 1;
   for (int i = 0; i < w * h; ++i) out[i] = clip3(0, max_value, (tmp[i] + offset) >> shift);
@@ -1141,6 +1178,26 @@ namespace {
 int mvd_bits(int d) { return d == 0 ? 1 : 3 + 2 * ilog2(static_cast<uint32_t>(iabs(d))); }
 }
 
+namespace {
+// The sum of absolute differences of an n x n prediction (n a multiple of 8) and the block at (x0, y0) of a plane.
+int64_t block_sad(ArrayView<const int> pred, ArrayView<const uint16_t> plane, int pitch, int x0, int y0, int n) {
+  int64_t total = 0;
+  for (int j = 0; j < n; ++j) {
+    const ArrayView<const uint16_t> row = plane.subview(static_cast<uint64_t>(y0 + j) * static_cast<uint64_t>(pitch) + static_cast<uint64_t>(x0), static_cast<uint64_t>(n));
+    for (int x = 0; x < n; x += 8) {
+      int a[8];
+      uint16_t b[8];
+      ArrayView<int>(a).copy_from(pred.subview(static_cast<uint64_t>(j * n + x), 8));
+      ArrayView<uint16_t>(b).copy_from(row.subview(static_cast<uint64_t>(x), 8));
+      int sum = 0;
+      for (int i = 0; i < 8; ++i) sum += iabs(a[i] - b[i]);
+      total += sum;
+    }
+  }
+  return total;
+}
+}  // namespace
+
 // Motion search of a 2Nx2N prediction unit in list[list][ref_idx]: the vector with the least SAD + lambda * bits (quarter samples, limited by the precision).
 int64_t PictureEncoder::search(int x0, int y0, int n, int list, int ref_idx, const int pred[2][2], int mv[2]) {
   const RefEntry& r = list_[list][ref_idx];
@@ -1148,9 +1205,7 @@ int64_t PictureEncoder::search(int x0, int y0, int n, int list, int ref_idx, con
   int p[64 * 64];
   auto cost = [&](int mx, int my) -> int64_t {
     predict_luma(r, x0, y0, n, n, mx, my, p);
-    int64_t sad = 0;
-    for (int j = 0; j < n; ++j)
-      for (int i = 0; i < n; ++i) sad += iabs(p[j * n + i] - src_.y[static_cast<uint64_t>(y0 + j) * W_ + x0 + i]);
+    const int64_t sad = block_sad(ArrayView<const int>(p, static_cast<uint64_t>(n * n)), src_.y, W_, x0, y0, n);
     const int b0 = mvd_bits(mx - pred[0][0]) + mvd_bits(my - pred[0][1]), b1 = mvd_bits(mx - pred[1][0]) + mvd_bits(my - pred[1][1]);
     return sad * 16 + int64_t{sq} * (b0 < b1 ? b0 : b1);
   };

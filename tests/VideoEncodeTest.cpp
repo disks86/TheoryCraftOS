@@ -83,6 +83,48 @@ struct Texture {
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------
 // Motion estimation
 
+// h264_luma_prediction against 8.4.2.2.1 written out sample by sample, for every fraction, sizes of 1 to 16 and blocks inside, across and far outside the picture's edges.
+static void test_luma_prediction() {
+  Texture t(64, 64, 1);
+  const int W = 37, H = 29, pitch = 41;
+  std::vector<uint8_t> plane(size_t(pitch) * (H - 1) + W);      // (the last row ends with its last sample)
+  for (int y = 0; y < H; ++y)
+    for (int x = 0; x < W; ++x) plane[size_t(y) * pitch + x] = t.at(x + 5, y + 7);
+  const LumaPlane p{ConstByteView(plane.data(), plane.size()), W, H, pitch};
+  auto at = [&](int x, int y) { return int(plane[size_t(std::clamp(y, 0, H - 1)) * pitch + std::clamp(x, 0, W - 1)]); };
+  auto tap = [](auto f) { return f(-2) - 5 * f(-1) + 20 * f(0) + 20 * f(1) - 5 * f(2) + f(3); };
+  auto clip = [](int v) { return std::clamp(v, 0, 255); };
+  auto h1 = [&](int x, int y) { return tap([&](int k) { return at(x + k, y); }); };
+  auto b = [&](int x, int y) { return clip((h1(x, y) + 16) >> 5); };
+  auto h = [&](int x, int y) { return clip((tap([&](int k) { return at(x, y + k); }) + 16) >> 5); };
+  auto j = [&](int x, int y) { return clip((tap([&](int k) { return h1(x, y + k); }) + 512) >> 10); };
+  auto expected = [&](int x, int y, int fx, int fy) {
+    if (!fx && !fy) return at(x, y);
+    if (fx == 2 && fy == 2) return j(x, y);
+    if (fx == 2 && fy == 0) return b(x, y);
+    if (fx == 0 && fy == 2) return h(x, y);
+    int first, second;
+    if (fy == 0) { first = at(x + (fx == 3), y); second = b(x, y); }
+    else if (fx == 0) { first = at(x, y + (fy == 3)); second = h(x, y); }
+    else if (fx == 2) { first = b(x, y + (fy == 3)); second = j(x, y); }
+    else if (fy == 2) { first = h(x + (fx == 3), y); second = j(x, y); }
+    else { first = b(x, y + (fy == 3)); second = h(x + (fx == 3), y); }
+    return (first + second + 1) >> 1;
+  };
+  const int positions[][2] = {{10, 8}, {0, 0}, {-3, -2}, {W - 9, H - 7}, {W - 1, 4}, {-40, 12}, {5, -60}, {W + 30, H + 30}};
+  int wrong = 0;
+  for (const auto& at_xy : positions)
+    for (int f = 0; f < 16; ++f)
+      for (const auto& [w, hh] : {std::pair{16, 16}, {8, 16}, {16, 8}, {8, 8}, {4, 4}, {13, 5}, {1, 1}}) {
+        std::vector<uint8_t> out(size_t(w) * hh);
+        h264_luma_prediction(p, at_xy[0], at_xy[1], f & 3, f >> 2, w, hh, ByteView(out.data(), out.size()));
+        for (int y = 0; y < hh; ++y)
+          for (int x = 0; x < w; ++x) wrong += out[size_t(y) * w + x] != expected(at_xy[0] + x, at_xy[1] + y, f & 3, f >> 2);
+      }
+  printf("luma prediction: %d samples differ\n", wrong);
+  CHECK(wrong == 0);
+}
+
 static void test_motion_estimation() {
   Texture t(160, 128, 2);
   const int W = 96, H = 64;
@@ -983,6 +1025,7 @@ static void test_kernel_cropped(bool with_store, bool moving) {
 }
 
 int main(int argc, char** argv) {
+  test_luma_prediction();
   test_motion_estimation();
   g_dump = argc > 1 ? argv[1] : nullptr;
   test_encoder();

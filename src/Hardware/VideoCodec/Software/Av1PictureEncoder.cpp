@@ -35,6 +35,7 @@
 #include "Hardware/VideoCodec/Software/Av1EncBitstream.hpp"
 #include "Hardware/VideoCodec/Software/Av1Itx.hpp"
 #include "Hardware/VideoCodec/Software/Av1Mc.hpp"
+#include "Hardware/VideoCodec/Software/EdgeRows.hpp"
 #include "Hardware/VideoCodec/Software/MotionEstimator.hpp"
 
 namespace hardware {
@@ -1795,15 +1796,44 @@ bool FrameEncoder::eval_intra(BlockSize bs, int edge_flags, Decision& d) {
   return true;
 }
 
+namespace {
+// The view's samples from (x, y) on, to the end of the plane.
+ArrayView<const Pixel> samples_from(const PixelView& v, int x, int y) {
+  const int64_t index = v.origin + static_cast<int64_t>(y) * v.stride + x;
+  if (index < 0) [[unlikely]] bounds_violation("Av1PictureEncoder samples_from", 0, v.plane.size());
+  return ArrayView<const Pixel>(v.plane).subview(static_cast<uint64_t>(index));
+}
+
+// The sum of absolute differences of two rows of w samples (a multiple of 4).
+template <int N>
+uint32_t row_sad_by(ArrayView<const Pixel> a, ArrayView<const Pixel> b, int w) {
+  uint32_t total = 0;
+  for (int x = 0; x < w; x += N) {
+    Pixel p[N], q[N];
+    ArrayView<Pixel>(p).copy_from(a.subview(static_cast<uint64_t>(x), N));
+    ArrayView<Pixel>(q).copy_from(b.subview(static_cast<uint64_t>(x), N));
+    for (int i = 0; i < N; ++i) total += static_cast<uint32_t>(iabs(static_cast<int>(p[i]) - static_cast<int>(q[i])));
+  }
+  return total;
+}
+uint32_t row_sad(ArrayView<const Pixel> a, ArrayView<const Pixel> b, int w) { return w & 7 ? row_sad_by<4>(a, b, w) : row_sad_by<8>(a, b, w); }
+}  // namespace
+
 uint32_t FrameEncoder::sad_int(int bx_px, int by_px, int w, int h, int ref, int mvx8, int mvy8) const {
   const Picture& rp = *f_.refp[ref];
   const PixelView r = rp.plane(0), s = src_->plane(0);
   const int rw = rp.width(), rh = rp.height();
   const int ox = bx_px + (mvx8 >> 3), oy = by_px + (mvy8 >> 3);
+  const ArrayView<const Pixel> ref_samples = samples_from(r, 0, 0);
+  const bool inside = ox >= 0 && oy >= 0 && ox + w <= rw && oy + h <= rh;
   uint32_t sad = 0;
+  Pixel line[128];
+  const ArrayView<Pixel> edge_row = ArrayView<Pixel>(line).first(static_cast<uint64_t>(w));
   for (int y = 0; y < h; ++y) {
-    const int yy = iclip(oy + y, 0, rh - 1);
-    for (int x = 0; x < w; ++x) sad += static_cast<uint32_t>(iabs(static_cast<int>(s.at(bx_px + x, by_px + y)) - static_cast<int>(r.at(iclip(ox + x, 0, rw - 1), yy))));
+    ArrayView<const Pixel> row = edge_row;
+    if (inside) row = samples_from(r, ox, oy + y);
+    else read_row_with_edges<Pixel>(ref_samples, rw, rh, static_cast<int>(r.stride), ox, oy + y, edge_row);
+    sad += row_sad(samples_from(s, bx_px, by_px + y), row, w);
   }
   return sad;
 }
@@ -1828,8 +1858,7 @@ uint32_t FrameEncoder::sad_sub(int bx_px, int by_px, int w, int h, int ref, Mv m
   mc(static_cast<Filter2d>(filter2d), dst, refv, w, h, mx << 1, my << 1, f_.bitdepth_max);
   const PixelView s = src_->plane(0);
   uint32_t sad = 0;
-  for (int y = 0; y < h; ++y)
-    for (int x = 0; x < w; ++x) sad += static_cast<uint32_t>(iabs(static_cast<int>(s.at(bx_px + x, by_px + y)) - static_cast<int>(dst.at(x, y))));
+  for (int y = 0; y < h; ++y) sad += row_sad(samples_from(s, bx_px, by_px + y), samples_from(dst, 0, y), w);
   return sad;
 }
 
