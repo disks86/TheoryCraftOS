@@ -528,6 +528,73 @@ static void test_attribute_kinds() {
   CHECK(a.live == 0);
 }
 
+// A draw whose indices name each vertex several times: what the device gets is every mention's vertex, whole and in the order of the indices - with
+// the least vertex named not the first of the buffer, and with an array that is not enabled (its one value for every vertex).
+static void test_each_vertex_once() {
+  TestAllocator a;
+  FakeAccel fake;
+  set_accelerator(&fake);
+  {
+    GlContext gl(a, true, 64, 64, noaa());
+    const uint32_t prog = make_program(gl, kVs, kFs);
+    gl.use_program(prog);
+    struct Vertex {
+      float pos[2];
+      uint8_t color[4];
+    };
+    static_assert(sizeof(Vertex) == 12);
+    Vertex verts[6];
+    for (uint32_t v = 0; v < 6; ++v) {
+      verts[v].pos[0] = static_cast<float>(v) * 0.25f - 1.0f;
+      verts[v].pos[1] = 1.0f - static_cast<float>(v) * 0.125f;
+      for (uint32_t c = 0; c < 4; ++c) verts[v].color[c] = static_cast<uint8_t>(v * 40 + c * 3);
+    }
+    const uint32_t buf = gl.create_buffer();
+    gl.bind_buffer(0x8892, buf);
+    gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(verts), sizeof verts), 0, 0x88E4);
+    const int32_t pl = gl.get_attrib_location(prog, "pos"), cl = gl.get_attrib_location(prog, "col");
+    gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+    gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 2, 0x1406, false, 12, 0, false);
+    gl.enable_vertex_attrib(static_cast<uint32_t>(cl), true);
+    gl.vertex_attrib_pointer(static_cast<uint32_t>(cl), 4, 0x1401, true, 12, 8, false);
+    const uint32_t ib = gl.create_buffer();
+    gl.bind_buffer(0x8893, ib);
+    const uint16_t order[15] = {1, 2, 3, 3, 2, 4, 4, 2, 1, 1, 3, 4, 2, 3, 1};      // (vertices 1 .. 4, each several times)
+    gl.buffer_data(0x8893, ConstByteView(reinterpret_cast<const uint8_t*>(order), sizeof order), 0, 0x88E4);
+    gl.clear_color(0, 0, 0, 1);
+    gl.clear(0x4000 | 0x100);
+    const auto right = [&](bool colors) {
+      bool ok = fake.last_count == 15 && fake.vertex_bytes == 15 * 2 * 16;
+      for (uint32_t k = 0; k < 15 && ok; ++k) {
+        const Vertex& v = verts[order[k]];
+        const float* got = &fake.all_vertices[k * 8];      // (the colour's lanes, then the position's)
+        const float color[4] = {colors ? static_cast<float>(v.color[0]) / 255.0f : 0.5f, colors ? static_cast<float>(v.color[1]) / 255.0f : 0.25f,
+                                colors ? static_cast<float>(v.color[2]) / 255.0f : 0.125f, colors ? static_cast<float>(v.color[3]) / 255.0f : 1.0f};
+        const float pos[4] = {v.pos[0], v.pos[1], 0.0f, 1.0f};
+        ok = memcmp(got, color, 16) == 0 && memcmp(got + 4, pos, 16) == 0;
+      }
+      return ok;
+    };
+    gl.draw_elements(4, 15, 0x1403, 0, 1);
+    CHECK(gl.get_error() == 0 && fake.draws == 1 && right(true));
+    // the colour not from an array: its one value for every vertex
+    gl.enable_vertex_attrib(static_cast<uint32_t>(cl), false);
+    const float tint[4] = {0.5f, 0.25f, 0.125f, 1.0f};
+    gl.vertex_attrib_value(static_cast<uint32_t>(cl), tint, nullptr);
+    gl.draw_elements(4, 15, 0x1403, 0, 1);
+    CHECK(fake.draws == 2 && right(false));
+    // a part of the indices
+    gl.enable_vertex_attrib(static_cast<uint32_t>(cl), true);
+    gl.draw_elements(4, 3, 0x1403, 0, 1);
+    CHECK(fake.draws == 3 && fake.last_count == 3);
+    bool three = true;
+    for (uint32_t k = 0; k < 3; ++k) three = three && fake.all_vertices[k * 8 + 4] == verts[order[k]].pos[0] && fake.all_vertices[k * 8] == static_cast<float>(verts[order[k]].color[0]) / 255.0f;
+    CHECK(three && gl.hardware_stats().cpu_draws == 0);
+  }
+  set_accelerator(nullptr);
+  CHECK(a.live == 0);
+}
+
 // Vertices that are new each frame (a buffer the program fills again and again): after a few frames their bytes are no longer read to look for an entry,
 // the frame's other draws of them still take what the first laid out, and the device is given the new values every time. When the buffer stops changing
 // they are found and kept like any others again.
@@ -852,8 +919,10 @@ struct FakeCommands final : graphics::ICommandBuffer {
     if (at_device) ++waited_begins, at_device = false;      // (the wait for the device, over)
     topology = graphics::PrimitiveTopology::TriangleList;
   }
-  void begin_render_pass(const graphics::RenderPassBegin& p) override { pass = p; }
-  void bind_pipeline(const graphics::IPipeline* p) override { pipeline = p; }
+  // (how often each kind of state was set: a draw sets only what differs from the draw before it in its pass)
+  int passes = 0, pipeline_binds = 0, vertex_binds = 0, viewports = 0, scissors = 0, topologies = 0;
+  void begin_render_pass(const graphics::RenderPassBegin& p) override { pass = p; ++passes; }
+  void bind_pipeline(const graphics::IPipeline* p) override { pipeline = p; ++pipeline_binds; }
   int copies = 0;
   graphics::IImage* copy_to = nullptr;
   graphics::IImage* copy_from = nullptr;
@@ -864,7 +933,7 @@ struct FakeCommands final : graphics::ICommandBuffer {
   }
   graphics::IBuffer* vertex_buffer = nullptr;
   uint64_t vertex_offset = 0;
-  void bind_vertex_buffer(graphics::IBuffer* b, uint64_t at) override { vertex_buffer = b, vertex_offset = at; }
+  void bind_vertex_buffer(graphics::IBuffer* b, uint64_t at) override { vertex_buffer = b, vertex_offset = at; ++vertex_binds; }
   void bind_index_buffer(graphics::IBuffer*, graphics::IndexType, uint64_t) override {}
   void push_constants(const void*, uint32_t size) override { ++pushes; push_size = size; }
   int bound = 0;
@@ -875,8 +944,8 @@ struct FakeCommands final : graphics::ICommandBuffer {
     bound_image[unit] = image;
     bound_sampler[unit] = s;
   }
-  void set_viewport(const graphics::Viewport& v) override { viewport = v; }
-  void set_scissor(const graphics::Rect2D& r) override { scissor = r; }
+  void set_viewport(const graphics::Viewport& v) override { viewport = v; ++viewports; }
+  void set_scissor(const graphics::Rect2D& r) override { scissor = r; ++scissors; }
   graphics::PrimitiveTopology topology = graphics::PrimitiveTopology::TriangleList;   // (as a device has it: what the last set_primitive_topology set, for every draw after)
   std::vector<graphics::PrimitiveTopology> draw_topologies;
   void draw(uint32_t n, uint32_t, uint32_t, uint32_t) override {
@@ -885,7 +954,7 @@ struct FakeCommands final : graphics::ICommandBuffer {
     draw_topologies.push_back(topology);
   }
   void draw_indexed(uint32_t, uint32_t, int32_t, uint32_t, uint32_t) override {}
-  void set_primitive_topology(graphics::PrimitiveTopology t) override { topology = t; }
+  void set_primitive_topology(graphics::PrimitiveTopology t) override { topology = t; ++topologies; }
   void end_render_pass() override {}
   bool end() override { return true; }
   // (a device that goes on with a submit after submit() returned: the buffer is at the device until it is done, and beginning it before that waits)
@@ -1106,6 +1175,35 @@ static void test_index_range_kept() {
       gl.buffer_sub_data(0x8893, 0, ConstByteView(reinterpret_cast<const uint8_t*>(&one), 2));
       r = gl.index_range_of(ib, 0, 6, 0x1403, true, 0xFFFF);
       CHECK(r.lowest == 2 && r.highest == 40 && gl.index_scans() == scans + 1);
+    }
+    // A scene's worth of ranges - a thousand draws, each its own part of the buffer - stays known: asked again, nearly none is read again (a few
+    // lose their place to others of the same two places), and every answer is right.
+    {
+      const uint32_t big = gl.create_buffer();
+      gl.bind_buffer(0x8893, big);
+      uint16_t indices[3000];
+      for (uint32_t i = 0; i < 3000; ++i) indices[i] = static_cast<uint16_t>((i * 7919u) % 5000u);
+      gl.buffer_data(0x8893, ConstByteView(reinterpret_cast<const uint8_t*>(indices), sizeof indices), 0, 0x88E4);
+      const auto ask = [&] {
+        bool right = true;
+        for (uint32_t i = 0; i < 1000; ++i) {
+          const GlContext::IndexRange r = gl.index_range_of(big, uint64_t{i} * 6, 3, 0x1403, false, 0);
+          uint16_t least = 0xFFFF, most = 0;
+          for (uint32_t k = 0; k < 3; ++k) {
+            const uint16_t v = indices[i * 3 + k];
+            least = v < least ? v : least;
+            most = v > most ? v : most;
+          }
+          right = right && r.any && r.lowest == least && r.highest == most;
+        }
+        return right;
+      };
+      uint64_t scans = gl.index_scans();
+      CHECK(ask() && gl.index_scans() == scans + 1000);
+      scans = gl.index_scans();
+      CHECK(ask() && gl.index_scans() <= scans + 40);
+      scans = gl.index_scans();
+      CHECK(ask() && gl.index_scans() <= scans + 40);
     }
   }
   CHECK(a.live == 0);
@@ -2383,6 +2481,88 @@ static void test_uniform_rows_in_stretches() {
   CHECK(a.live == 0);
 }
 
+// A draw records only the state that differs from the draw before it in its render pass - the device keeps the rest - and everything again when a
+// pass begins.
+static void test_draws_record_what_differs() {
+  TestAllocator a;
+  FakeDevice dev;
+  dev.features = graphics::kFeatureLines;
+  {
+    graphics::WebGlAccelerator acc(dev, a);
+    const uint32_t prog = acc.create_program("VERT\nEND\n", "FRAG\nEND\n", 2, 1, 1);
+    const uint32_t other = acc.create_program("VERT\nEND\n", "FRAG\nEND\n", 2, 1, 1);
+    const uint32_t image = acc.create_image(8, 4, webgl::AccelFormat::Rgba8, 1);
+    const uint32_t tex_a = acc.create_texture(2, 2), tex_b = acc.create_texture(2, 2);
+    CHECK(prog != 0 && other != 0 && image != 0 && tex_a != 0 && tex_b != 0);
+    AccelAttachments att;
+    att.colors[0] = image;
+    att.color_count = 1;
+    AccelState st;
+    st.vp_w = 8;
+    st.vp_h = 4;
+    st.depth_far = 1;
+    st.texture_count = 1;
+    st.textures[0] = tex_a;
+    uint8_t vertices[3 * 2 * 16] = {};
+    uint8_t constants[16] = {};
+    FakeCommands& c = dev.commands;
+    const auto draw = [&](uint32_t program) { return acc.draw_images(att, program, st, ConstByteView(vertices, sizeof vertices), 3, ConstByteView(constants, sizeof constants)); };
+    // the first draw of a pass sets everything
+    CHECK(draw(prog));
+    CHECK(c.passes == 1 && c.draws == 1 && c.pipeline_binds == 1 && c.vertex_binds == 1 && c.bound == 1 && c.viewports == 1 && c.scissors == 1 && c.topologies == 1 && c.pushes == 1);
+    // the same again: its vertices (after the first draw's in the batch) and its constants, nothing else
+    CHECK(draw(prog));
+    CHECK(c.passes == 1 && c.draws == 2 && c.pipeline_binds == 1 && c.vertex_binds == 2 && c.bound == 1 && c.viewports == 1 && c.scissors == 1 && c.topologies == 1 && c.pushes == 2);
+    // each kind of state alone
+    st.sc_x = 1, st.sc_w = 2, st.sc_h = 2, st.scissor = true;
+    CHECK(draw(prog));
+    CHECK(c.scissors == 2 && c.scissor.x == 1 && c.scissor.width == 2 && c.viewports == 1 && c.pipeline_binds == 1 && c.bound == 1 && c.topologies == 1);
+    st.vp_w = 4;
+    CHECK(draw(prog));
+    CHECK(c.viewports == 2 && c.viewport.width == 4 && c.scissors == 2);
+    st.depth_far = 0.5f;
+    CHECK(draw(prog));
+    CHECK(c.viewports == 3 && c.viewport.max_depth == 0.5f);
+    st.textures[0] = tex_b;
+    CHECK(draw(prog));
+    CHECK(c.bound == 2 && c.pipeline_binds == 1);
+    st.samplers[0].linear = true;      // (the same texture read another way)
+    CHECK(draw(prog));
+    CHECK(c.bound == 3 && c.bound_sampler[0].filter == graphics::Filter::Linear);
+    CHECK(draw(prog));
+    CHECK(c.bound == 3);
+    st.topology = 1;
+    CHECK(draw(prog));
+    CHECK(c.topologies == 2 && c.draw_topologies.back() == graphics::PrimitiveTopology::LineList && c.viewports == 3);
+    st.topology = 0;
+    CHECK(draw(prog));
+    CHECK(c.topologies == 3 && c.draw_topologies.back() == graphics::PrimitiveTopology::TriangleList);
+    st.blend = true;      // (another pipeline of the program)
+    CHECK(draw(prog));
+    CHECK(c.pipeline_binds == 2 && c.bound == 3);
+    CHECK(draw(other));
+    CHECK(c.pipeline_binds == 3);
+    CHECK(c.passes == 1 && c.draws == 12 && c.pushes == 12 && dev.submits == 0);
+    // a clear between is a pass of its own: the draw after it sets everything again
+    const float rgba[4] = {0, 0, 0, 1};
+    CHECK(acc.clear_images(att, true, rgba, false, 1.0f));
+    const int binds = c.pipeline_binds, bound = c.bound, viewports = c.viewports, scissors = c.scissors, topologies = c.topologies;
+    CHECK(draw(other));
+    CHECK(c.passes == 3 && c.pipeline_binds == binds + 1 && c.bound == bound + 1 && c.viewports == viewports + 1 && c.scissors == scissors + 1 && c.topologies == topologies + 1);
+    // ... and so does the first draw after the batch was sent
+    uint8_t px[8 * 4 * 4];
+    CHECK(acc.read_image(image, ByteView(px, sizeof px)) && dev.submits == 1);
+    CHECK(draw(other));
+    CHECK(c.pipeline_binds == binds + 2 && c.bound == bound + 2 && c.viewports == viewports + 2 && c.topologies == topologies + 2);
+    acc.destroy_texture(tex_a);
+    acc.destroy_texture(tex_b);
+    acc.destroy_texture(image);
+    acc.destroy_program(prog);
+    acc.destroy_program(other);
+  }
+  CHECK(a.live == 0);
+}
+
 // A device that goes on with a submit after submit() returned: the next recording goes into a command buffer the device is done with (a new one while
 // there are few), so the thread that records does not wait for the device at every batch; with every buffer at the device it waits for the oldest.
 static void test_command_buffers_rotate() {
@@ -2783,10 +2963,12 @@ int main() {
   test_depth_only_images();
   test_batched_topologies();
   test_command_buffers_rotate();
+  test_draws_record_what_differs();
   test_depth_only_framebuffer();
   test_hardware_draw_and_readback();
   test_vertex_data_kept();
   test_attribute_kinds();
+  test_each_vertex_once();
   test_vertex_data_new_each_frame();
   test_vertex_data_makes_room();
   test_texture_answers_kept();

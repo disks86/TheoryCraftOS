@@ -161,6 +161,24 @@ class WebGlAccelerator final : public webgl::IAccelerator {
   bool flush_pending();
   static constexpr uint32_t kMaxBatchedDraws = 1024;
   bool recording_ = false;      // commands_ has work not yet submitted
+  // What the draws of the render pass being recorded have set so far. A device keeps its pipeline, vertex buffers, textures, viewport, scissor and
+  // topology from one draw of a pass to the next, so a draw records only what differs from the draw before it: a scene's draws mostly share them, and
+  // each command not recorded is one the device's thread does not replay either. Nothing is taken as set at the start of a pass (`known` false).
+  struct Sent {
+    bool known = false;
+    const IPipeline* pipeline = nullptr;
+    IBuffer* vertex[2] = {};
+    uint64_t vertex_at[2] = {};
+    uint32_t textures = 0;
+    struct Unit {
+      IImage* image = nullptr;
+      SamplerDesc sampler;
+    } units[webgl::kAccelMaxTextures];
+    Viewport viewport;
+    Rect2D scissor;
+    uint8_t topology = 0xFF;
+    uint32_t patch_points = 0;
+  } sent_;
   bool pending_ = false;        // ... whose last render pass, into pending_pass_, is still open for more draws
   RenderPassBegin pending_pass_;
   uint32_t pending_draws_ = 0;

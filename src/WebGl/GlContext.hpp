@@ -1069,10 +1069,13 @@ class GlContext final : public shader::ITextureHost {
     uint64_t stamp = 0, offset = 0;      // (stamp 0: no entry - no buffer has it)
     uint32_t count = 0, type = 0, restart = 0;
     bool restarts = false;
+    uint32_t used = 0;      // (index_range_clock_ when it last answered)
     IndexRange range;
   };
-  static constexpr uint32_t kIndexRanges = 1024;      // (a table addressed by a hash of the question: a newer one takes the place of an older)
-  IndexRangeEntry index_ranges_[kIndexRanges];
+  // A table addressed by a hash of the question, two places for each: a new answer takes the place of the one of the two asked for longer ago. Large
+  // enough for the draws of a frame several times over - a scene of a thousand draws asked 1024 places for more ranges than they held, and every
+  // question that lost its place read its indices again. Made when the first question comes (a context that draws no indices has none).
+  static constexpr uint32_t kIndexRanges = 8192;
   uint64_t index_scans_ = 0;
   // run_draw's way through the geometry and tessellation stages (and adjacency primitives without them); the lambdas are run_draw's (GlDraw.cpp).
   template <class RunVertex, class ShadeVertex, class EmitTriangle, class EmitLine, class Pipe>
@@ -1086,6 +1089,8 @@ class GlContext final : public shader::ITextureHost {
   Image* default_color() { return dcolor_; }
 
   allocators::IAllocator& a_;
+  List<IndexRangeEntry> index_ranges_{a_};      // (after a_, which it is made with)
+  uint32_t index_range_clock_ = 0;
   bool es3_;
   bool valid_ = false;
   bool lost_ = false;

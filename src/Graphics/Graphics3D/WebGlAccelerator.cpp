@@ -867,15 +867,38 @@ bool WebGlAccelerator::run_pass_on(const RenderPassBegin& pass, uint32_t width, 
   }
   if (!pending_) {
     commands_->begin_render_pass(pass);
+    sent_.known = false;      // (a pass starts with nothing taken as set)
     if (batched) {
       pending_ = true;
       pending_pass_ = pass;
     }
   }
   if (program) {
-    commands_->bind_pipeline(pipeline);
-    commands_->bind_vertex_buffer(vertex_source, vertex_at);
-    if (state->instanced) commands_->bind_vertex_buffer_slot(1, vertex_source, vertex_at + per_vertex_bytes);
+    // (only what differs from the pass's draw before: Sent)
+    const bool known = sent_.known;
+    if (!known) {
+      sent_ = Sent();
+      sent_.known = true;
+    }
+    if (!known || sent_.pipeline != pipeline) {
+      commands_->bind_pipeline(pipeline);
+      sent_.pipeline = pipeline;
+    }
+    if (!known || sent_.vertex[0] != vertex_source || sent_.vertex_at[0] != vertex_at) {
+      commands_->bind_vertex_buffer(vertex_source, vertex_at);
+      sent_.vertex[0] = vertex_source, sent_.vertex_at[0] = vertex_at;
+    }
+    if (state->instanced && (!known || sent_.vertex[1] != vertex_source || sent_.vertex_at[1] != vertex_at + per_vertex_bytes)) {
+      commands_->bind_vertex_buffer_slot(1, vertex_source, vertex_at + per_vertex_bytes);
+      sent_.vertex[1] = vertex_source, sent_.vertex_at[1] = vertex_at + per_vertex_bytes;
+    }
+    const auto same_sampler = [](const SamplerDesc& a, const SamplerDesc& b) {
+      return a.filter == b.filter && a.address_u == b.address_u && a.address_v == b.address_v && a.border == b.border && a.mip_filter == b.mip_filter &&
+             a.lod_bias == b.lod_bias && a.min_lod == b.min_lod && a.max_lod == b.max_lod && a.compare == b.compare && a.stencil == b.stencil &&
+             a.max_anisotropy == b.max_anisotropy && a.custom_border == b.custom_border && a.border_rgba[0] == b.border_rgba[0] &&
+             a.border_rgba[1] == b.border_rgba[1] && a.border_rgba[2] == b.border_rgba[2] && a.border_rgba[3] == b.border_rgba[3] &&
+             a.separate_mag == b.separate_mag && a.mag_filter == b.mag_filter && a.reduction == b.reduction && a.unnormalized == b.unnormalized;
+    };
     for (uint32_t i = 0; i < program->textures; ++i) {
       const webgl::AccelSampler& as = state->samplers[i];
       SamplerDesc sampler;
@@ -896,7 +919,14 @@ bool WebGlAccelerator::run_pass_on(const RenderPassBegin& pass, uint32_t width, 
       sampler.min_lod = as.min_lod;
       sampler.max_lod = as.max_lod;
       sampler.lod_bias = as.lod_bias;
-      commands_->bind_texture(i, texture_at(state->textures[i])->image, sampler);
+      IImage* image = texture_at(state->textures[i])->image;
+      Sent::Unit& unit = sent_.units[i];
+      if (i < sent_.textures && unit.image == image && same_sampler(unit.sampler, sampler)) continue;
+      commands_->bind_texture(i, image, sampler);
+      unit.image = image;
+      unit.sampler = sampler;
+      // (the units below this one that no draw of the pass has bound yet are not taken as set: `textures` counts the units bound from 0 on)
+      if (i >= sent_.textures) sent_.textures = i + 1;
     }
     if (!constants.empty()) commands_->push_constants(constants.data(), static_cast<uint32_t>(constants.size()));
     Viewport vp;
@@ -906,16 +936,29 @@ bool WebGlAccelerator::run_pass_on(const RenderPassBegin& pass, uint32_t width, 
     vp.height = state->vp_h;
     vp.min_depth = state->depth_near;
     vp.max_depth = state->depth_far;
-    commands_->set_viewport(vp);
+    if (!known || vp.x != sent_.viewport.x || vp.y != sent_.viewport.y || vp.width != sent_.viewport.width || vp.height != sent_.viewport.height ||
+        vp.min_depth != sent_.viewport.min_depth || vp.max_depth != sent_.viewport.max_depth) {
+      commands_->set_viewport(vp);
+      sent_.viewport = vp;
+    }
     Rect2D sc{0, 0, width, height};
     if (state->scissor) sc = Rect2D{state->sc_x, state->sc_y, state->sc_w, state->sc_h};
-    commands_->set_scissor(sc);
+    if (!known || sc.x != sent_.scissor.x || sc.y != sent_.scissor.y || sc.width != sent_.scissor.width || sc.height != sent_.scissor.height) {
+      commands_->set_scissor(sc);
+      sent_.scissor = sc;
+    }
     static constexpr PrimitiveTopology kTopologies[6] = {PrimitiveTopology::TriangleList, PrimitiveTopology::LineList, PrimitiveTopology::PointList,
                                                          PrimitiveTopology::PatchList, PrimitiveTopology::LineListAdjacency, PrimitiveTopology::TriangleListAdjacency};
-    // (every draw sets its topology: a draw batched after another in one command buffer would otherwise take the topology the one before set - a list of triangles
-    // after patches reached the host as patches, which its GL refuses for a program without tessellation, losing the whole context)
-    if (state->topology == 3) commands_->set_patch_control_points(program->patch_vertices);
-    commands_->set_primitive_topology(kTopologies[state->topology]);
+    // (a draw's topology is set whenever it is not the one the draw before it left: a list of triangles after patches would otherwise reach the host as
+    // patches, which its GL refuses for a program without tessellation, losing the whole context)
+    if (state->topology == 3 && (!known || sent_.topology != 3 || sent_.patch_points != program->patch_vertices)) {
+      commands_->set_patch_control_points(program->patch_vertices);
+      sent_.patch_points = program->patch_vertices;
+    }
+    if (!known || sent_.topology != state->topology) {
+      commands_->set_primitive_topology(kTopologies[state->topology]);
+      sent_.topology = state->topology;
+    }
     commands_->draw(vertex_count, 0, state->instances ? state->instances : 1);
   }
   // (a pass that is not kept open - a clear, a pass without a program - ends here, and stays in the command buffer)

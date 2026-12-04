@@ -471,8 +471,23 @@ GlContext::IndexRange GlContext::index_range(const Buffer& buffer, uint64_t offs
   h = (h ^ offset) * 0xFF51AFD7ED558CCDull;
   h = (h ^ (uint64_t{count} << 32 | type)) * 0xC2B2AE3D27D4EB4Full;
   h = (h ^ (uint64_t{restart} << 1 | uint64_t{restarts})) * 0x9FB21C651E98DF25ull;
-  IndexRangeEntry& e = index_ranges_[(h >> 40) % kIndexRanges];
-  if (e.stamp == buffer.stamp && e.offset == offset && e.count == count && e.type == type && e.restarts == restarts && (!restarts || e.restart == restart)) return e.range;
+  if (index_ranges_.count() == 0 && index_ranges_.reserve(kIndexRanges)) {
+    for (uint32_t i = 0; i < kIndexRanges; ++i) (void)index_ranges_.push_back(IndexRangeEntry());      // (room was made: these cannot fail)
+  }
+  IndexRangeEntry* place = nullptr;
+  if (index_ranges_.count() == kIndexRanges) {
+    const uint64_t at = (h >> 40) % kIndexRanges;
+    IndexRangeEntry* pair[2] = {&index_ranges_[at], &index_ranges_[at ^ 1]};
+    ++index_range_clock_;
+    for (IndexRangeEntry* e : pair) {
+      if (e->stamp == buffer.stamp && e->offset == offset && e->count == count && e->type == type && e->restarts == restarts && (!restarts || e->restart == restart)) {
+        e->used = index_range_clock_;
+        return e->range;
+      }
+    }
+    // (the one of the two asked for longer ago goes: an unsigned difference, so the clock may wrap)
+    place = index_range_clock_ - pair[0]->used >= index_range_clock_ - pair[1]->used ? pair[0] : pair[1];
+  }
   IndexRange r;
   const uint32_t size = type == 0x1401 ? 1u : (type == 0x1403 ? 2u : 4u);
   ConstByteView bytes;
@@ -491,13 +506,16 @@ GlContext::IndexRange GlContext::index_range(const Buffer& buffer, uint64_t offs
   } else {
     for (uint64_t i = 0; i < bytes.size(); i += 4) take(uint32_t{bytes[i]} | uint32_t{bytes[i + 1]} << 8 | uint32_t{bytes[i + 2]} << 16 | uint32_t{bytes[i + 3]} << 24);
   }
-  e.stamp = buffer.stamp;
-  e.offset = offset;
-  e.count = count;
-  e.type = type;
-  e.restarts = restarts;
-  e.restart = restart;
-  e.range = r;
+  if (place) {      // (no table - no memory for it -: every question reads the indices)
+    place->stamp = buffer.stamp;
+    place->offset = offset;
+    place->count = count;
+    place->type = type;
+    place->restarts = restarts;
+    place->restart = restart;
+    place->used = index_range_clock_;
+    place->range = r;
+  }
   return r;
 }
 

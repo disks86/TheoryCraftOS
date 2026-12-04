@@ -354,6 +354,14 @@ below, 5.4 µs after; 55 to 74 frames a second). Work whose answer is the same a
     take a normalized byte's float from a table and a half float's bits inline, and choose between vertices and instances once a loop
     (`GlAccel.cpp`, `float_lanes`, `half_lanes`, `kByteFloats`); the bytes of a draw are hashed 32 at a time in four sums (`LayoutHash::bytes`).
 
+- **What a draw tells the device.** A draw records only the state that differs from the draw before it in its render pass - the pipeline, the
+  vertex buffers, each texture unit, the viewport, the scissor, the topology (`WebGlAccelerator::Sent`); a pass starts with nothing taken as set.
+  A recorded command is 456 bytes that the device's thread reads again: thirteen a draw became about five.
+- **Index ranges.** The least and largest index of a draw's indices are kept in a table of 8192 places, two for each question
+  (`GlContext::index_range`); 1024 places were fewer than a scene's draws, and a draw that lost its place read its indices again every frame.
+- Tried and not kept: laying each vertex of a re-built draw out once and copying it for each index that names it (no faster: those draws are
+  bound by memory traffic either way).
+
 What sets the frame time now (Heaven, 9 ms a frame): the program does its own work first, then sends the whole frame and calls `glGetError`, which must
 wait until the worker has drawn it (about 6.7 ms); nothing of the two overlaps. On top of that a thread that had to wait - for a lock, for the worker -
 often gets a core late: about 7 wake-ups a frame take over 0.2 ms (0.6 ms on average) although cores are idle, because a woken thread that finds no
