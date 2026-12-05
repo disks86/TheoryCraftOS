@@ -893,7 +893,7 @@ EXPORT BOOL WINAPI GetQueuedCompletionStatus(HANDLE port, LPDWORD bytes, PULONG_
     return FALSE;
   }
   if (overlapped) *overlapped = NULL;
-  set_error(status == (NTSTATUS)0x102 ? WAIT_TIMEOUT : RtlNtStatusToDosError(status));
+  set_error(status == (NTSTATUS)0x102 ? WAIT_TIMEOUT : status == (NTSTATUS)0x80 ? 735 /* ERROR_ABANDONED_WAIT_0: the port's last handle was closed */ : RtlNtStatusToDosError(status));
   return FALSE;
 }
 typedef struct { ULONG_PTR key; LPOVERLAPPED lpOverlapped; ULONG_PTR internal; DWORD bytes; } OVERLAPPED_ENTRY_;
@@ -915,7 +915,7 @@ EXPORT BOOL WINAPI GetQueuedCompletionStatusEx(HANDLE port, OVERLAPPED_ENTRY_ *e
     return TRUE;
   }
   if (removed) *removed = 0;
-  set_error(status == (NTSTATUS)0x102 ? WAIT_TIMEOUT : status == STATUS_USER_APC ? WAIT_IO_COMPLETION : RtlNtStatusToDosError(status));
+  set_error(status == (NTSTATUS)0x102 ? WAIT_TIMEOUT : status == STATUS_USER_APC ? WAIT_IO_COMPLETION : status == (NTSTATUS)0x80 ? 735 /* ERROR_ABANDONED_WAIT_0 */ : RtlNtStatusToDosError(status));
   return FALSE;
 }
 

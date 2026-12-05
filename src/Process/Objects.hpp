@@ -217,6 +217,22 @@ class ObjectManager {
   bool io_signal_source(uint32_t source, uint32_t end);      // the file object of an end is signalled (a call without an event of its own completed)
   bool is_port(uint32_t id);
   bool is_port_locked(uint32_t id) { return port_queue_locked(id) != nullptr; }
+  // A thread waiting in NtRemoveIoCompletion(Ex) on a port. A packet posted while threads wait is handed to the newest of them (last in, first out, as NT does) and
+  // never sits in the queue, so a thread that waits for the port object itself is not woken by it; when the last handle to the port is closed every waiter is told
+  // (abandoned). The record lives on the waiting thread's stack and is linked into its port only while it waits, under the lock.
+  struct PortWaiter {
+    PortWaiter* next = nullptr;
+    io::Packet handed;
+    bool filled = false, abandoned = false;
+  };
+  bool port_wait_begin_locked(uint32_t port_object, PortWaiter* waiter);      // false if it is not a port
+  void port_wait_end_locked(uint32_t port_object, PortWaiter* waiter);        // unlinks it; a packet handed to it and not taken goes back to the queue
+  // References that are not handles (a file, pipe end, job or I/O request tied to the port): when only these are left, the port is run down as when its last handle
+  // is closed.
+  void add_internal_ref(uint32_t id);
+  void add_internal_ref_locked(uint32_t id);
+  void release_internal(uint32_t id);
+  void release_internal_locked(uint32_t id);
   bool port_post(uint32_t port_object, const io::Packet& packet);
   bool port_post_locked(uint32_t port_object, const io::Packet& packet);
   bool port_remove_locked(uint32_t port_object, io::Packet* out);
@@ -483,6 +499,8 @@ class ObjectManager {
     int32_t watch = -1;                    // change notification: its index in watches_
     int32_t mailslot = -1;                 // mailslot: its index in mailslots_
     int32_t port = -1;                     // I/O completion port: its index in ports_
+    uint32_t internal_references = 0;      // I/O completion port: the references that are not handles (add_internal_ref)
+    bool run_down = false;                 // I/O completion port: its last handle was closed; waiters were told, and a wait for it is satisfied
     uint64_t due_ns = 0, period_ns = 0;    // timer: when it fires next, how often
     uint64_t apc_thread = 0, apc_routine = 0, apc_context = 0;      // timer: the APC it queues
     bool armed = false, apc_pending = false;
@@ -603,12 +621,13 @@ class ObjectManager {
   static constexpr uint32_t kMaxSyncWaits = 64;
   SyncWait sync_waits_[kMaxSyncWaits];
   io::IoRequestTable* requests_ = nullptr;      // made with the first request
-  struct PortState { bool used = false; uint32_t object = 0; io::CompletionQueue* queue = nullptr; };
+  struct PortState { bool used = false; uint32_t object = 0; io::CompletionQueue* queue = nullptr; PortWaiter* waiters = nullptr; /* (newest first) */ };
   static constexpr uint32_t kMaxPorts = 128;
   PortState* ports_ = nullptr;      // kMaxPorts of them, made with the first port
   io::IoRequestTable* request_table();      // (locked) made when needed
   io::CompletionQueue* port_queue_locked(uint32_t port_object);
   void free_port_locked(Object& o);
+  void port_rundown_locked(Object& o);
   uint64_t pipe_sequence_ = 0;      // numbers the instances of pipes in the order they start to listen
   allocators::IAllocator* allocator_ = nullptr;
   ObjectTable objects_;

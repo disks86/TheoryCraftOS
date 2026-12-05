@@ -616,6 +616,85 @@ static void test_file_section_coherence() {
   CHECK(!objects.any_file_sections());
 }
 
+// I/O completion ports: a packet posted while threads wait in NtRemoveIoCompletion goes to the newest of them (and never sits in the queue); a wait for the port object
+// itself is satisfied while packets are queued and takes none; closing the last handle runs the port down even while something else still holds it.
+static void test_completion_ports() {
+  SystemSync sync;
+  TestAllocator allocator;
+  ObjectManager objects(sync);
+  objects.set_allocator(&allocator);      // (the ports' queues come from it)
+  set_system_objects(&objects);
+  {
+    Prog p(1);
+    CHECK(p.call(WindowsSyscallNumber::NtCreateIoCompletion, kBase + 0x100, 0x1F0003, 0, 0) == 0);
+    const uint64_t port = p.out();
+    const uint32_t id = uint32_t(p.process.files().token(port / 4 - 1));
+    CHECK(p.wait(port, 0) == 0x102);      // nothing queued: not signalled
+    // two waiters: the newest takes the first packet, the older the second, the third is queued
+    ObjectManager::PortWaiter older, newer;
+    process::io::Packet packet;
+    sync.lock();
+    CHECK(objects.port_wait_begin_locked(id, &older) && objects.port_wait_begin_locked(id, &newer));
+    packet.key = 3; CHECK(objects.port_post_locked(id, packet));
+    packet.key = 4; CHECK(objects.port_post_locked(id, packet));
+    packet.key = 5; CHECK(objects.port_post_locked(id, packet));
+    CHECK(newer.filled && newer.handed.key == 3 && older.filled && older.handed.key == 4 && objects.port_depth_locked(id) == 1);
+    newer.filled = false;      // (it took its packet)
+    objects.port_wait_end_locked(id, &newer);
+    objects.port_wait_end_locked(id, &older);      // (it left without taking its packet: the packet goes back to the queue)
+    CHECK(objects.port_depth_locked(id) == 2);
+    sync.unlock();
+    CHECK(p.wait(port, 0) == 0 && p.wait(port, 0) == 0);      // a wait for the port takes nothing
+    CHECK(p.call(WindowsSyscallNumber::NtRemoveIoCompletion, port, kBase + 0x180, kBase + 0x188, kBase + 0x190, 0) == 0 && p.memory.get64(kBase + 0x180) == 5);
+    CHECK(p.call(WindowsSyscallNumber::NtRemoveIoCompletion, port, kBase + 0x180, kBase + 0x188, kBase + 0x190, 0) == 0 && p.memory.get64(kBase + 0x180) == 4);
+    p.memory.put64(kBase + 0x1A0, 0);      // (a timeout of zero)
+    CHECK(p.call(WindowsSyscallNumber::NtRemoveIoCompletion, port, kBase + 0x180, kBase + 0x188, kBase + 0x190, kBase + 0x1A0) == 0x102);
+    // the last handle closed: a waiter is told, also when something that is not a handle keeps the port
+    ObjectManager::PortWaiter waiting;
+    objects.add_internal_ref(id);
+    sync.lock();
+    CHECK(objects.port_wait_begin_locked(id, &waiting));
+    sync.unlock();
+    CHECK(p.call(WindowsSyscallNumber::NtClose, port) == 0);
+    sync.lock();
+    CHECK(waiting.abandoned && objects.ready_locked(id, 0));
+    objects.port_wait_end_locked(id, &waiting);
+    sync.unlock();
+    objects.release_internal(id);
+    CHECK(objects.kind(id) == ObjectKind::None);      // (gone with its last reference)
+  }
+  // an object closed while a thread waits for it stays that object until the wait ends: a new object made meanwhile does not take its place (the wait would end
+  // when the new one is signalled)
+  {
+    Prog p(3);
+    uint64_t closed = 0, fresh = 0;
+    CHECK(p.make_event("", false, false, &closed) == 0);
+    std::atomic<uint32_t> result{0};
+    std::thread waiting([&] { result = p.wait(closed, 300); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(p.call(WindowsSyscallNumber::NtClose, closed) == 0);
+    for (int i = 0; i < 4; ++i) {      // (a few new objects: any of them could have had the slot)
+      CHECK(p.make_event("", true, true, &fresh) == 0);
+      CHECK(p.call(WindowsSyscallNumber::NtSetEvent, fresh, 0) == 0);
+    }
+    waiting.join();
+    CHECK(result == 0x102u);
+  }
+  // a thread blocked in NtRemoveIoCompletion wakes with STATUS_ABANDONED_WAIT_0 when the port is closed under it
+  {
+    Prog p(2);
+    CHECK(p.call(WindowsSyscallNumber::NtCreateIoCompletion, kBase + 0x100, 0x1F0003, 0, 0) == 0);
+    const uint64_t port = p.out();
+    std::atomic<uint32_t> result{0};
+    std::thread blocked([&] { result = p.call(WindowsSyscallNumber::NtRemoveIoCompletion, port, kBase + 0x180, kBase + 0x188, kBase + 0x190, 0); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(p.call(WindowsSyscallNumber::NtClose, port) == 0);
+    blocked.join();
+    CHECK(result == 0x80u);
+  }
+  set_system_objects(nullptr);
+}
+
 int main() {
   test_file_section_coherence();
   test_directories();
@@ -627,6 +706,7 @@ int main() {
   test_semaphores_and_multiple();
   test_duplicate_and_close();
   test_many_objects();
+  test_completion_ports();
   if (g_failed) { printf("WindowsObjectTest: %d failed\n", int(g_failed)); return 1; }
   printf("WindowsObjectTest: all passed\n");
   return 0;

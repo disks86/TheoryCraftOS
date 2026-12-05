@@ -25,6 +25,7 @@
 #include "Process/WindowsTokens.hpp"
 #include "Process/WindowsFiles.hpp"
 #include "Process/WindowsIo.hpp"
+#include "Process/WindowsThreads.hpp"
 #include "Process/WindowsWait.hpp"
 #include "Process/WindowsMailslots.hpp"
 #include "Process/WindowsRegistry.hpp"
@@ -477,6 +478,14 @@ uint32_t wait_for(Process& p, const Waitable* items, uint32_t count, bool all, u
     return objects->ready_locked(items[i].object, waiter);
   };
   sync.lock();
+  // The objects are waited for from here to the return: one whose last handle is closed meanwhile stays (it is not freed, and its slot not given to a new object)
+  // until this thread has stopped looking at it, as NT keeps a reference for the length of a wait.
+  for (uint32_t i = 0; i < count; ++i) if (items[i].type == Waitable::Object) objects->waiting_locked(items[i].object, 1);
+  auto leave = [&](uint32_t status) {      // (with the system lock held; it is let go)
+    for (uint32_t i = 0; i < count; ++i) if (items[i].type == Waitable::Object) objects->waiting_locked(items[i].object, -1);
+    sync.unlock();
+    return status;
+  };
   for (;;) {
     if (objects->io_ready() != 0) { sync.unlock(); io_reap(p); sync.lock(); }      // (calls that finished while this one waited are applied to the program: a wait for their event ends)
     if (alertable && runtime) {      // an APC queued for this thread (or a timer of its that fired) ends the wait; the caller's library runs it
@@ -485,8 +494,8 @@ uint32_t wait_for(Process& p, const Waitable* items, uint32_t count, bool all, u
       objects->take_timer_apcs_locked(waiter, fired, 8, &fired_count);
       Process::ThreadRecord* me = p.find_thread(waiter);
       for (uint32_t i = 0; me && i < fired_count; ++i) Process::queue_apc(*me, Process::ThreadRecord::Apc{fired[i].routine, fired[i].context, fired[i].time & 0xFFFFFFFFu, fired[i].time >> 32});
-      if (me && me->apc_count > 0) { sync.unlock(); return kUserApc; }
-      if (me && me->alert_pending) { me->alert_pending = false; sync.unlock(); return kAlerted; }      // (NtAlertThread)
+      if (me && me->apc_count > 0) return leave(kUserApc);
+      if (me && me->alert_pending) { me->alert_pending = false; return leave(kAlerted); }      // (NtAlertThread)
     }
     int64_t chosen = -1;
     if (all) {
@@ -504,25 +513,25 @@ uint32_t wait_for(Process& p, const Waitable* items, uint32_t count, bool all, u
         objects->acquire_locked(items[i].object, waiter, &abandoned);
         if (abandoned && status < kAbandonedWait0) status = kAbandonedWait0 + i;
       }
-      sync.unlock();
+      leave(status);
       for (uint32_t i = all ? 0 : uint32_t(chosen); i < (all ? count : uint32_t(chosen) + 1); ++i) {
         if (items[i].type == Waitable::Mailslot && mailslot_complete_read(p, items[i].thread) != kSuccess) return kAccessViolation;      // (the read the wait was for)
       }
       return status;
     }
-    if (timeout_ns == 0) { sync.unlock(); return kTimeout; }
+    if (timeout_ns == 0) return leave(kTimeout);
     uint64_t left = ~uint64_t{0};
     if (timeout_ns != ~uint64_t{0}) {
       const uint64_t used = p.host().monotonic_ns() - started;
-      if (used >= timeout_ns) { sync.unlock(); return kTimeout; }
+      if (used >= timeout_ns) return leave(kTimeout);
       left = timeout_ns - used;
     }
-    if (p.exited() || (runtime && runtime->interrupted())) { sync.unlock(); return kAlerted; }
+    if (p.exited() || (runtime && runtime->interrupted())) return leave(kAlerted);
     if (runtime && runtime->park_wanted()) {      // asked to suspend while it waits: it stops here (its registers can be had) and goes on waiting when it is resumed
       sync.unlock();      // (only then: dropping the lock here would let a wake-up fall between the look above and the wait below)
       const int parked = runtime->park_point();
       sync.lock();
-      if (parked == 2) { sync.unlock(); return kAlerted; }
+      if (parked == 2) return leave(kAlerted);
       continue;      // (look again: anything may have changed while the lock was let go)
     }
     {      // wake up when a timer that is waited for (or one that will queue an APC) is due
@@ -534,11 +543,9 @@ uint32_t wait_for(Process& p, const Waitable* items, uint32_t count, bool all, u
         if (until < left) left = until;
       }
     }
-    for (uint32_t i = 0; i < count; ++i) if (items[i].type == Waitable::Object) objects->waiting_locked(items[i].object, 1);
     if (runtime) runtime->unlock();      // the process's other threads go on while this one waits (the system lock stays held until the wait begins)
     else p.host().yield();
     sync.wait(left);
-    for (uint32_t i = 0; i < count; ++i) if (items[i].type == Waitable::Object) objects->waiting_locked(items[i].object, -1);
     sync.unlock();      // (never wait for the process's lock with the system's held)
     if (runtime) runtime->lock();
     sync.lock();
@@ -973,7 +980,18 @@ uint32_t alertable_delay(Process& p, uint64_t nanoseconds) {
 
 uint32_t nt_alert_thread_by_thread_id(Process& p, const SyscallRequest& r) {
   Process::ThreadRecord* record = p.find_thread(r.args[0]);
-  if (!record || record->finished) return 0xC000000Bu;      // STATUS_INVALID_CID
+  if (!record) {      // not a thread of this program: one of another program is there, but not to be alerted from here
+    const uint64_t owner = r.args[0] & (kRemoteThreadIdLimit - 1);
+    IProcessRuntime* runtime = p.runtime();
+    if (r.args[0] != 0 && owner != p.id() && runtime && runtime->process_exists(owner)) {
+      IProcessRuntime::RemoteOp check;
+      check.kind = IProcessRuntime::RemoteOp::ThreadStatus;
+      check.thread_id = r.args[0];
+      if (runtime->remote_operation(owner, check) == kSuccess) return 0xC0000022u;      // STATUS_ACCESS_DENIED
+    }
+    return 0xC000000Bu;      // STATUS_INVALID_CID
+  }
+  if (record->finished) return kSuccess;      // (a thread that ended, while a handle keeps it: there is nobody to wake, and Windows says so)
   record->alerted = true;
   if (p.runtime()) p.runtime()->notify();
   if (ObjectManager* objects = system_objects()) objects->notify();

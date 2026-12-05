@@ -53,8 +53,6 @@ Process::ThreadRecord* thread_of(Process& p, uint64_t handle) {
   return p.find_thread(p.files().token(slot));
 }
 
-constexpr uint64_t kRemoteThreadIdLimit = uint64_t{1} << 20;      // thread ids are (counter << 20) | process id: a process object whose owner is bigger stands for a thread
-
 bool put32(Process& p, uint64_t address, uint32_t v) {
   const uint8_t raw[4] = {uint8_t(v), uint8_t(v >> 8), uint8_t(v >> 16), uint8_t(v >> 24)};
   return p.write_user(address, ConstByteView(raw, 4));

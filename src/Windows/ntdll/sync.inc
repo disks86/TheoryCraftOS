@@ -246,21 +246,26 @@ EXPORT NTSTATUS NTAPI RtlDelayExecution(BOOLEAN alertable, PLARGE_INTEGER interv
 
 /* ---- barriers (RTL_BARRIER: Reserved1 = the number that must arrive, Reserved2 = those who have, Reserved3[0] the generation) ---- */
 
-typedef struct SYNC_BARRIER { volatile LONG total; volatile LONG arrived; volatile ULONG_PTR generation; volatile LONG leaving; LONG spin; } SYNC_BARRIER;
+/* RTL_BARRIER (20 bytes on 32-bit, 32 on 64-bit: this fits both). The behaviour of Windows 10 1607 and later: any count (0 never lets anyone through), the last of
+ * `total` callers gets TRUE and wakes the others; RtlDeleteBarrier waits only for the callers that came in with flag 0x10000 to leave. */
+typedef struct SYNC_BARRIER { volatile ULONG total; volatile ULONG arrived; volatile ULONG_PTR generation; volatile LONG leaving; } SYNC_BARRIER;
+#define BARRIER_DELETE_WAITS_ 0x10000u
 EXPORT NTSTATUS NTAPI RtlInitBarrier(PVOID barrier, ULONG total, ULONG spin) {
   SYNC_BARRIER *b = barrier;
-  if (total == 0 || total > 0x7FFFFFFFu) return STATUS_INVALID_PARAMETER;
-  memset(b, 0, 32);
-  b->total = (LONG)total;
-  b->spin = (LONG)spin;
+  (void)spin;      /* (how long to spin first: the waits here block at once) */
+  if (!b) return STATUS_INVALID_PARAMETER;
+  memset(b, 0, sizeof(*b));
+  b->total = total;
   return STATUS_SUCCESS;
 }
 EXPORT BOOLEAN NTAPI RtlBarrier(PVOID barrier, ULONG flags) {
   SYNC_BARRIER *b = barrier;
-  if (!(flags & 4 /* SYNCHRONIZATION_BARRIER_FLAGS_NO_DELETE */)) __sync_fetch_and_add(&b->leaving, 1);
+  if (!b) return FALSE;
+  const BOOLEAN counted = (flags & BARRIER_DELETE_WAITS_) != 0;
+  if (counted) __sync_fetch_and_add(&b->leaving, 1);
   const ULONG_PTR generation = b->generation;
   BOOLEAN last = FALSE;
-  if (__sync_add_and_fetch(&b->arrived, 1) >= b->total) {
+  if (__sync_add_and_fetch(&b->arrived, 1) == b->total) {      /* (equality: a count of 0 is never reached, as on Windows) */
     b->arrived = 0;
     __sync_fetch_and_add(&b->generation, 1);
     RtlWakeAddressAll((PVOID)&b->generation);
@@ -268,12 +273,13 @@ EXPORT BOOLEAN NTAPI RtlBarrier(PVOID barrier, ULONG flags) {
   } else {
     while (b->generation == generation) { ULONG_PTR seen = generation; RtlWaitOnAddress(&b->generation, &seen, sizeof(seen), NULL); }
   }
-  if (!(flags & 4)) { __sync_fetch_and_sub(&b->leaving, 1); RtlWakeAddressAll((PVOID)&b->leaving); }
+  if (counted) { __sync_fetch_and_sub(&b->leaving, 1); RtlWakeAddressAll((PVOID)&b->leaving); }
   return last;
 }
-EXPORT BOOLEAN NTAPI RtlBarrierForDelete(PVOID barrier, ULONG flags) { return RtlBarrier(barrier, flags); }
+EXPORT BOOLEAN NTAPI RtlBarrierForDelete(PVOID barrier, ULONG flags) { return RtlBarrier(barrier, flags | BARRIER_DELETE_WAITS_); }
 EXPORT NTSTATUS NTAPI RtlDeleteBarrier(PVOID barrier) {
   SYNC_BARRIER *b = barrier;
+  if (!b) return STATUS_SUCCESS;
   for (;;) { LONG seen = b->leaving; if (seen <= 0) break; RtlWaitOnAddress(&b->leaving, &seen, sizeof(seen), NULL); }
   return STATUS_SUCCESS;
 }

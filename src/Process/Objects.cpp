@@ -391,7 +391,7 @@ ObjectManager::Pipe* ObjectManager::pipe_of(uint32_t id) {
 void ObjectManager::free_pipe_locked(Object& o) {
   if (o.pipe < 0 || !pipes_) return;
   Pipe& p = pipes_[o.pipe];
-  for (uint32_t& port : p.port_object) if (port != 0) { release_locked(port); port = 0; }
+  for (uint32_t& port : p.port_object) if (port != 0) { release_internal_locked(port); port = 0; }
   if (allocator_) {
     for (ByteView& d : p.data) release_view(*allocator_, d);
     for (PipeOp& op : p.ops) release_view(*allocator_, op.data);
@@ -491,7 +491,7 @@ ObjectManager::Created ObjectManager::connect_pipe(StringView name, bool want_re
     p.disconnected = false;
     p.end_refs[1] = 1;
     p.process_id[1] = pid;
-    if (p.port_object[1] != 0) { release_locked(p.port_object[1]); p.port_object[1] = 0; p.port_flags[1] = 0; }      // (the port was tied to the client before)
+    if (p.port_object[1] != 0) { release_internal_locked(p.port_object[1]); p.port_object[1] = 0; p.port_flags[1] = 0; }      // (the port was tied to the client before)
     ++p.generation;
     ++o.references;
     for (PipeOp& op : p.ops) if (op.state == 1 && op.kind == PipeOpKind::Listen) pipe_finish_locked(p, op, 0, 0);      // (a ConnectNamedPipe that waits is over)
@@ -537,7 +537,7 @@ void ObjectManager::release_pipe_end(uint32_t id, uint32_t end_code) {
     pipe_fail_ops_locked(*p, static_cast<int>(end), kStatusCancelled);
     pipe_fail_ops_locked(*p, static_cast<int>(1 - end), kStatusBroken);
     pipe_clear_queue_locked(*p, 1 - end);
-    if (p->port_object[end] != 0) { release_locked(p->port_object[end]); p->port_object[end] = 0; }
+    if (p->port_object[end] != 0) { release_internal_locked(p->port_object[end]); p->port_object[end] = 0; }
   }
   sync_.notify_all();      // the other end sees the end of the data
   if (o->references > 0 && --o->references == 0) {
@@ -975,6 +975,7 @@ bool ObjectManager::pipe_set_port(uint32_t id, uint32_t end_code, uint32_t port_
   if (!p || !p->end_of(end_code, &end) || !port || port->kind != ObjectKind::IoCompletion) return false;
   if (p->port_object[end] != 0) return false;      // (an end is tied once)
   ++port->references;
+  ++port->internal_references;
   p->port_object[end] = port_object;
   p->port_key[end] = key;
   p->port_flags[end] = 0;
@@ -1076,7 +1077,7 @@ bool ObjectManager::pipe_disconnect(uint32_t id) {
   }
   p->listening = false;
   p->client_seen = false;
-  if (p->port_object[1] != 0) { release_locked(p->port_object[1]); p->port_object[1] = 0; p->port_flags[1] = 0; }
+  if (p->port_object[1] != 0) { release_internal_locked(p->port_object[1]); p->port_object[1] = 0; p->port_flags[1] = 0; }
   pipe_fail_ops_locked(*p, -1, kStatusDisconnected);
   pipe_clear_queue_locked(*p, 0);
   pipe_clear_queue_locked(*p, 1);
@@ -2214,7 +2215,9 @@ void ObjectManager::release(uint32_t id) {
 void ObjectManager::release_locked(uint32_t id) {
   Object* o = at(id);
   if (!o || o->references == 0) return;
-  if (--o->references == 0) {
+  --o->references;
+  if (o->kind == ObjectKind::IoCompletion && o->references <= o->internal_references) port_rundown_locked(*o);      // (no handle is left)
+  if (o->references == 0) {
     if (o->kind == ObjectKind::Section && o->section >= 0 && sections_ && sections_[o->section].mappings > 0) {      // views keep the memory; its name goes
       o->name_size = 0;
       return;
@@ -2338,6 +2341,7 @@ bool ObjectManager::ready_locked(uint32_t id, uint64_t waiter) {
     case ObjectKind::Mutex: return o->owner == 0 || o->owner == waiter;
     case ObjectKind::Semaphore: return o->count > 0;
     case ObjectKind::Job: return false;      // (it is signalled when a time limit runs out, which is not kept here)
+    case ObjectKind::IoCompletion: return o->run_down || (o->port >= 0 && ports_ && ports_[o->port].queue && ports_[o->port].queue->depth() != 0);      // (a packet is queued: one handed to a waiting thread never is)
     default: return true;
   }
 }
@@ -2395,6 +2399,7 @@ void ObjectManager::acquire_locked(uint32_t id, uint64_t waiter, bool* abandoned
 void ObjectManager::waiting_locked(uint32_t id, int32_t delta) {
   if (Object* o = at(id)) {
     o->waiters += delta;
+    if (o->pulses > o->waiters) o->pulses = o->waiters < 0 ? 0 : o->waiters;      // (a pulse is for the threads that wait at the time: one that gave up does not leave it for later)
     if (delta < 0) finish_dying_locked(*o);
   }
 }
@@ -2432,7 +2437,7 @@ void ObjectManager::job_flag_all_locked(Job& j, uint32_t code) {
 void ObjectManager::free_job_locked(Object& o) {
   if (o.kind != ObjectKind::Job || o.job < 0 || !jobs_) return;
   Job& j = jobs_[o.job];
-  if (j.port_object != 0) { release_locked(j.port_object); j.port_object = 0; j.port_set = false; }
+  if (j.port_object != 0) { release_internal_locked(j.port_object); j.port_object = 0; j.port_set = false; }
   if (j.info.limit_flags & kJobLimitKillOnClose) job_flag_all_locked(j, 1);
   for (JobMember& m : j.members) {      // the members stay members of nothing; those flagged keep their flag (it is found by their process id)
     if (m.pid == 0) continue;
@@ -2664,7 +2669,7 @@ uint32_t ObjectManager::job_set_port(uint32_t job, uint64_t key, uint32_t port_o
   Job* j = job_of(job);
   if (!j) return kInvalidHandle;
   if (port_object == 0) {
-    if (j->port_object != 0) release_locked(j->port_object);
+    if (j->port_object != 0) release_internal_locked(j->port_object);
     j->port_object = 0;
     j->port_set = false;
     j->event_head = j->event_count = 0;
@@ -2674,6 +2679,7 @@ uint32_t ObjectManager::job_set_port(uint32_t job, uint64_t key, uint32_t port_o
   Object* port = at(port_object);
   if (!port || port->kind != ObjectKind::IoCompletion) return kInvalidHandle;
   ++port->references;
+  ++port->internal_references;
   j->port_object = port_object;
   j->port_set = true;
   j->port_key = key;
@@ -3115,8 +3121,69 @@ io::IoRequestTable* ObjectManager::request_table() {
   return requests_;
 }
 
+void ObjectManager::port_rundown_locked(Object& o) {
+  if (o.kind != ObjectKind::IoCompletion || o.run_down) return;
+  o.run_down = true;
+  if (o.port >= 0 && ports_) {
+    for (PortWaiter* w = ports_[o.port].waiters; w;) {
+      PortWaiter* next = w->next;
+      w->abandoned = true;
+      w->next = nullptr;
+      w = next;
+    }
+    ports_[o.port].waiters = nullptr;
+  }
+  sync_.notify_all();
+}
+
+bool ObjectManager::port_wait_begin_locked(uint32_t port_object, PortWaiter* waiter) {
+  Object* o = at(port_object);
+  if (!o || o->kind != ObjectKind::IoCompletion || o->port < 0 || !ports_ || !ports_[o->port].queue) return false;
+  if (o->run_down) { waiter->abandoned = true; return true; }
+  waiter->next = ports_[o->port].waiters;
+  ports_[o->port].waiters = waiter;
+  return true;
+}
+
+void ObjectManager::port_wait_end_locked(uint32_t port_object, PortWaiter* waiter) {
+  Object* o = at(port_object);
+  if (!o || o->kind != ObjectKind::IoCompletion || o->port < 0 || !ports_) return;
+  for (PortWaiter** link = &ports_[o->port].waiters; *link; link = &(*link)->next) {
+    if (*link != waiter) continue;
+    *link = waiter->next;
+    break;
+  }
+  waiter->next = nullptr;
+  if (waiter->filled && ports_[o->port].queue) {      // (handed to it, and it left without taking it: the next taker has it)
+    waiter->filled = false;
+    if (ports_[o->port].queue->post(waiter->handed)) sync_.notify_all();
+  }
+}
+
+void ObjectManager::add_internal_ref_locked(uint32_t id) {
+  if (Object* o = at(id)) { ++o->references; ++o->internal_references; }
+}
+void ObjectManager::add_internal_ref(uint32_t id) {
+  Locked hold(sync_);
+  add_internal_ref_locked(id);
+}
+void ObjectManager::release_internal_locked(uint32_t id) {
+  if (Object* o = at(id); o && o->internal_references > 0) --o->internal_references;
+  release_locked(id);
+}
+void ObjectManager::release_internal(uint32_t id) {
+  SharedPointer<ObjectPayload> dropped;
+  {
+    Locked hold(sync_);
+    release_internal_locked(id);
+    dropped = take_dropped_locked();
+  }
+  let_go(util::move(dropped));
+}
+
 void ObjectManager::free_port_locked(Object& o) {
   if (o.kind != ObjectKind::IoCompletion || o.port < 0 || !ports_) return;
+  port_rundown_locked(o);
   PortState& port = ports_[o.port];
   if (port.queue) { port.queue->~CompletionQueue(); if (allocator_) allocator_->deallocate(port.queue); }
   port = PortState();
@@ -3135,7 +3202,16 @@ bool ObjectManager::is_port(uint32_t id) {
 
 bool ObjectManager::port_post_locked(uint32_t port_object, const io::Packet& packet) {
   io::CompletionQueue* queue = port_queue_locked(port_object);
-  if (!queue || !queue->post(packet)) return false;
+  if (!queue) return false;
+  Object* o = at(port_object);
+  for (PortWaiter* w = ports_[o->port].waiters; w; w = w->next) {      // the newest thread that waits and has none yet takes it
+    if (w->filled || w->abandoned) continue;
+    w->handed = packet;
+    w->filled = true;
+    sync_.notify_all();
+    return true;
+  }
+  if (!queue->post(packet)) return false;
   sync_.notify_all();
   return true;
 }
@@ -3161,7 +3237,7 @@ io::IoRequest* ObjectManager::io_add_locked(const io::IoRequest& request) {
   io::IoRequest* made = table->add(request);
   if (!made) return nullptr;
   if (made->event_object != 0) { if (Object* e = at(made->event_object)) ++e->references; else made->event_object = 0; }
-  if (made->port_object != 0) { if (Object* e = at(made->port_object)) ++e->references; else made->port_object = 0; }
+  if (made->port_object != 0) { if (at(made->port_object)) add_internal_ref_locked(made->port_object); else made->port_object = 0; }
   return made;
 }
 
@@ -3183,7 +3259,7 @@ uint32_t ObjectManager::io_take_completed(uint64_t owner, io::IoRequest* out, ui
 void ObjectManager::io_dispose(io::IoRequest& request) {
   Locked hold(sync_);
   if (request.event_object != 0) { release_locked(request.event_object); request.event_object = 0; }
-  if (request.port_object != 0) { release_locked(request.port_object); request.port_object = 0; }
+  if (request.port_object != 0) { release_internal_locked(request.port_object); request.port_object = 0; }
   if (allocator_) release_view(*allocator_, request.data);
 }
 
@@ -3255,7 +3331,7 @@ void ObjectManager::io_owner_gone(uint64_t pid) {
         port_post_locked(r.port_object, packet);
       }
       if (r.event_object != 0) release_locked(r.event_object);
-      if (r.port_object != 0) release_locked(r.port_object);
+      if (r.port_object != 0) release_internal_locked(r.port_object);
     }
   }
 }

@@ -243,7 +243,9 @@ uint64_t timeout_ns_of(Process& p, uint64_t pointer, bool* fault) {
   return raw > now ? (raw - now) * 100 : 0;
 }
 
-// Waits until the port has a packet (or up to `max` of them, taken in *packets / *count), the time is up, or - when alertable - an APC is queued for the thread.
+// Waits until the port has a packet (or up to `max` of them, taken in *packets / *count), the time is up, or - when alertable - an APC is queued for the thread. While it
+// waits the thread is one of the port's waiters: a packet posted then is handed to the newest of them, and the close of the port's last handle ends the wait with
+// STATUS_ABANDONED_WAIT_0.
 uint32_t wait_port(Process& p, uint32_t port, uint64_t timeout_ns, bool alertable, io::Packet* packets, uint32_t max, uint32_t* count) {
   ObjectManager* objects = system_objects();
   if (!objects) return kNotImplemented;
@@ -252,38 +254,53 @@ uint32_t wait_port(Process& p, uint32_t port, uint64_t timeout_ns, bool alertabl
   const uint64_t waiter = current_thread(p);
   const uint64_t started = p.host().monotonic_ns();
   *count = 0;
+  ObjectManager::PortWaiter me_waiting;
   sync.lock();
+  if (!objects->port_wait_begin_locked(port, &me_waiting)) { sync.unlock(); return 0xC0000008u; }
+  auto leave = [&](uint32_t status) {
+    objects->port_wait_end_locked(port, &me_waiting);
+    sync.unlock();
+    return status;
+  };
   for (;;) {
     if (objects->io_ready() != 0) { sync.unlock(); io_reap(p); sync.lock(); }
     Process::ThreadRecord* me = p.find_thread(waiter);
+    if (me_waiting.filled) {      // a packet was handed to this thread: it is its own, then what is queued
+      packets[0] = me_waiting.handed;
+      me_waiting.filled = false;
+      *count = 1;
+      while (*count < max && objects->port_remove_locked(port, &packets[*count])) ++*count;
+      if (me) me->completion_port = port;
+      return leave(kSuccess);
+    }
+    if (me_waiting.abandoned) return leave(0x80u);      // STATUS_ABANDONED_WAIT_0: the port's last handle was closed
     if (alertable && runtime) {      // an APC queued for the thread goes before a packet - until the thread has taken a packet from this port: after that the packets go first
       ObjectManager::TimerApc fired[8];
       uint32_t fired_count = 0;
       objects->take_timer_apcs_locked(waiter, fired, 8, &fired_count);
       for (uint32_t i = 0; me && i < fired_count; ++i) Process::queue_apc(*me, Process::ThreadRecord::Apc{fired[i].routine, fired[i].context, fired[i].time & 0xFFFFFFFFu, fired[i].time >> 32});
-      if (me && me->apc_count > 0 && me->completion_port != port) { sync.unlock(); return kUserApc; }
+      if (me && me->apc_count > 0 && me->completion_port != port) return leave(kUserApc);
     }
     if (objects->port_depth_locked(port) != 0) {
       while (*count < max && objects->port_remove_locked(port, &packets[*count])) ++*count;
       if (me) me->completion_port = port;      // (the thread is associated with the port now)
-      sync.unlock();
-      return kSuccess;
+      return leave(kSuccess);
     }
-    if (alertable && runtime && me && me->apc_count > 0) { sync.unlock(); return kUserApc; }
-    if (!objects->is_port_locked(port)) { sync.unlock(); return 0xC0000008u; }
-    if (timeout_ns == 0) { sync.unlock(); return kTimeout; }
+    if (alertable && runtime && me && me->apc_count > 0) return leave(kUserApc);
+    if (!objects->is_port_locked(port)) return leave(0xC0000008u);
+    if (timeout_ns == 0) return leave(kTimeout);
     uint64_t left = ~uint64_t{0};
     if (timeout_ns != ~uint64_t{0}) {
       const uint64_t used = p.host().monotonic_ns() - started;
-      if (used >= timeout_ns) { sync.unlock(); return kTimeout; }
+      if (used >= timeout_ns) return leave(kTimeout);
       left = timeout_ns - used;
     }
-    if (p.exited() || (runtime && runtime->interrupted())) { sync.unlock(); return kAlerted; }
+    if (p.exited() || (runtime && runtime->interrupted())) return leave(kAlerted);
     if (runtime && runtime->park_wanted()) {
       sync.unlock();      // (only then: dropping the lock here would let a wake-up fall between the look above and the wait below)
       const int parked = runtime->park_point();
       sync.lock();
-      if (parked == 2) { sync.unlock(); return kAlerted; }
+      if (parked == 2) return leave(kAlerted);
       continue;      // (look again: anything may have changed while the lock was let go)
     }
     if (alertable) {
@@ -358,7 +375,7 @@ uint32_t nt_remove_io_completion_ex(Process& p, const SyscallRequest& r) {
   uint32_t got = 0;
   const uint32_t status = wait_port(p, port, timeout, (alertable & 0xFF) != 0, packets, count, &got);
   if (status != kSuccess) {
-    if (status == kUserApc || status == kTimeout) { if (removed_at != 0) p.write_user_u32(removed_at, 0); }
+    if (status == kUserApc || status == kTimeout || status == 0x80u) { if (removed_at != 0) p.write_user_u32(removed_at, 0); }      // (0x80: STATUS_ABANDONED_WAIT_0)
     return status;
   }
   for (uint32_t i = 0; i < got; ++i) {      // FILE_IO_COMPLETION_INFORMATION { KeyContext, ApcContext, IoStatusBlock (Status, Information) }: 32 bytes
@@ -406,7 +423,7 @@ bool io_set_file_information(Process& p, uint64_t slot, uint32_t info_class, uin
     OpenObject* o = p.files().object(slot);
     if (!o || (kind != DescriptorKind::File && kind != DescriptorKind::Directory)) { *status = kInvalidParameter; return true; }
     if (o->io_port != 0) { *status = kInvalidParameter; return true; }      // (a file is tied once)
-    objects->add_ref(port);
+    objects->add_internal_ref(port);
     o->io_port = port; o->io_key = key; o->io_flags = 0;
     *status = kSuccess;
     return true;

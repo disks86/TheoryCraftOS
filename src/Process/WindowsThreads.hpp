@@ -23,6 +23,9 @@
 // The NT services for threads (WindowsSyscalls.cpp maps service numbers to these). Each returns an NTSTATUS.
 namespace process::windowsabi {
 
+// Thread ids are (counter << 20) | process id: the process a thread belongs to is its id below this, and a process object whose owner is bigger stands for a thread.
+inline constexpr uint64_t kRemoteThreadIdLimit = uint64_t{1} << 20;
+
 uint32_t nt_create_thread_ex(Process& p, const SyscallRequest& r);
 uint32_t nt_terminate_thread(Process& p, const SyscallRequest& r);
 // NtTerminateProcess(NULL, code): every thread of the process but the caller ends with `code`, and no thread can be made afterwards.
