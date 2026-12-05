@@ -700,8 +700,8 @@ uint32_t nt_wait_for_multiple_objects(Process& p, const SyscallRequest& r) {
     uint64_t handle = 0;
     if (!p.read_user_u64(r.args[1] + 8 * uint64_t{i}, &handle)) return kAccessViolation;
     if (!resolve(p, handle, &items[i])) return kInvalidHandle;
-    for (uint32_t j = 0; j < i; ++j) {
-      if (items[j].type == items[i].type && items[j].thread == items[i].thread && items[j].object == items[i].object) return kInvalidParameter;      // (the same object twice)
+    for (uint32_t j = 0; type == 0 && j < i; ++j) {      // (a wait for all of them cannot be for the same object twice; a wait for any can)
+      if (items[j].type == items[i].type && items[j].thread == items[i].thread && items[j].object == items[i].object) return 0xC0000030u;      // STATUS_INVALID_PARAMETER_MIX
     }
   }
   bool fault = false;

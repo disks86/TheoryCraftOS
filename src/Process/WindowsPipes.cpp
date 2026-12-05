@@ -334,6 +334,7 @@ uint32_t pipe_io(Process& p, uint64_t slot, bool write, uint64_t status_block, u
   const uint64_t token = p.files().token(slot);
   if (token & kFolder) return kInvalidParameter;      // (\Device\NamedPipe and its directory take no reads or writes)
   if (write ? !(token & kWrite) : !(token & kRead)) return kAccessDenied;
+  if (!write && length != 0 && !p.user_writable(buffer, length)) [[unlikely]] return kAccessViolation;      // (before anything is taken out of the pipe, or the call is left waiting)
   const uint32_t id = token_id(token), end = token_end(token);
   const bool no_wait = (token & kNoWait) != 0;
   uint8_t chunk[8192];

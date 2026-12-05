@@ -27,6 +27,32 @@ RtlMoveMemory = ntdll.RtlMoveMemory
 RtlFillMemory = ntdll.RtlFillMemory
 RtlZeroMemory = ntdll.RtlZeroMemory
 RtlCompareMemory = ntdll.RtlCompareMemory
+CloseThreadpool = ntdll.TpReleasePool
+SetThreadpoolThreadMaximum = ntdll.TpSetPoolMaxThreads
+CloseThreadpoolCleanupGroup = ntdll.TpReleaseCleanupGroup
+CloseThreadpoolCleanupGroupMembers = ntdll.TpReleaseCleanupGroupMembers
+SubmitThreadpoolWork = ntdll.TpPostWork
+WaitForThreadpoolWorkCallbacks = ntdll.TpWaitForWork
+CloseThreadpoolWork = ntdll.TpReleaseWork
+SetThreadpoolTimer = ntdll.TpSetTimer
+SetThreadpoolTimerEx = ntdll.TpSetTimerEx
+IsThreadpoolTimerSet = ntdll.TpIsTimerSet
+WaitForThreadpoolTimerCallbacks = ntdll.TpWaitForTimer
+CloseThreadpoolTimer = ntdll.TpReleaseTimer
+SetThreadpoolWait = ntdll.TpSetWait
+SetThreadpoolWaitEx = ntdll.TpSetWaitEx
+WaitForThreadpoolWaitCallbacks = ntdll.TpWaitForWait
+CloseThreadpoolWait = ntdll.TpReleaseWait
+StartThreadpoolIo = ntdll.TpStartAsyncIoOperation
+CancelThreadpoolIo = ntdll.TpCancelAsyncIoOperation
+WaitForThreadpoolIoCallbacks = ntdll.TpWaitForIoCompletion
+CloseThreadpoolIo = ntdll.TpReleaseIoCompletion
+SetEventWhenCallbackReturns = ntdll.TpCallbackSetEventOnCompletion
+ReleaseSemaphoreWhenCallbackReturns = ntdll.TpCallbackReleaseSemaphoreOnCompletion
+ReleaseMutexWhenCallbackReturns = ntdll.TpCallbackReleaseMutexOnCompletion
+LeaveCriticalSectionWhenCallbackReturns = ntdll.TpCallbackLeaveCriticalSectionOnCompletion
+FreeLibraryWhenCallbackReturns = ntdll.TpCallbackUnloadDllOnCompletion
+DisassociateCurrentThreadFromCallback = ntdll.TpDisassociateCallback
 AppContainerRegisterSid
 AppContainerUnregisterSid
 AppContainerLookupMoniker

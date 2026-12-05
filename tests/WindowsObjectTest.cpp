@@ -309,7 +309,8 @@ static void test_semaphores_and_multiple() {
     CHECK(p.call(WindowsSyscallNumber::NtSetEvent, ev1) == 0 && p.wait_many({ev1, ev2, mtx}, true, 0) == 0);
     CHECK(p.wait(mtx, 0) == 0);      // it was taken by the wait: this thread owns it (recursively)
     CHECK(p.wait_many({}, false, 0) == 0xC000000Du);
-    CHECK(p.wait_many({ev1, ev1}, false, 0) == 0xC000000Du);      // the same handle twice
+    CHECK(p.wait_many({ev1, ev1}, true, 0) == 0xC0000030u);      // the same object twice: not for all of them
+    CHECK(p.wait_many({ev1, ev1}, false, 0) == 0);                // (but for any)
     std::vector<uint64_t> many(65, ev1);
     CHECK(p.wait_many(many, false, 0) == 0xC000000Du);
   }

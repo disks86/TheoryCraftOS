@@ -374,148 +374,45 @@ EXPORT void WINAPI DeleteFiber(PVOID fiber) {
 
 /* ---- the thread pool, timer queues and registered waits --------------------------------------------------------------------------------------------------- */
 
-/* One pool for the process: worker threads made when work arrives and nobody is idle (up to twice the processors, and at least four), leaving after a while without work.
-   Work objects, timers and waits post their callbacks to it; timer queues and waits have a thread each to count the time / watch the handle. */
-typedef struct TpInstance { HANDLE event; HANDLE semaphore; LONG release_count; HANDLE mutex; CRITICAL_SECTION *section; HMODULE library; } TpInstance;
-typedef struct TpItem { struct TpItem *next; void (*run)(struct TpItem *); PVOID object; PVOID context; } TpItem;
+/* The thread pool is ntdll's (Tp*), as on Windows: most functions are forwarded to it (kernel32.def), the ones here turn its status into the last error. */
+IMPORT NTSTATUS NTAPI TpAllocPool(PVOID *pool, PVOID reserved);
+IMPORT NTSTATUS NTAPI TpSetPoolMinThreads(PVOID pool, ULONG minimum);
+IMPORT NTSTATUS NTAPI TpAllocCleanupGroup(PVOID *group);
+IMPORT NTSTATUS NTAPI TpAllocWork(PVOID *work, PVOID callback, PVOID context, PVOID environment);
+IMPORT NTSTATUS NTAPI TpAllocTimer(PVOID *timer, PVOID callback, PVOID context, PVOID environment);
+IMPORT NTSTATUS NTAPI TpAllocWait(PVOID *wait, PVOID callback, PVOID context, PVOID environment);
+IMPORT NTSTATUS NTAPI TpSimpleTryPost(PVOID callback, PVOID context, PVOID environment);
+IMPORT NTSTATUS NTAPI TpCallbackMayRunLong(PVOID instance);
+IMPORT NTSTATUS NTAPI RtlQueueWorkItem(PVOID function, PVOID context, ULONG flags);
 
-static struct { CRITICAL_SECTION lock; TpItem *head, *tail; HANDLE semaphore; LONG workers, idle, maximum; LONG ready; } g_pool;
-static volatile LONG g_pool_state;      /* 0: not made, 1: being made, 2: ready */
-
-static void pool_make(void) {
-  if (g_pool_state == 2) return;
-  if (InterlockedCompareExchange(&g_pool_state, 1, 0) == 0) {
-    RtlInitializeCriticalSection(&g_pool.lock);
-    g_pool.semaphore = CreateSemaphoreW(NULL, 0, 0x7FFFFFFF, NULL);
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    g_pool.maximum = si.dwNumberOfProcessors * 2 < 4 ? 4 : (LONG)si.dwNumberOfProcessors * 2;
-    InterlockedExchange(&g_pool_state, 2);
-  } else {
-    while (g_pool_state != 2) Sleep(0);
-  }
+static BOOL tp_status(NTSTATUS status) { return NT_SUCCESS(status) ? TRUE : fail_nt(status); }
+EXPORT BOOL WINAPI CallbackMayRunLong(PVOID instance) { return tp_status(TpCallbackMayRunLong(instance)); }
+EXPORT PVOID WINAPI CreateThreadpool(PVOID reserved) { PVOID pool = NULL; return tp_status(TpAllocPool(&pool, reserved)) ? pool : NULL; }
+EXPORT BOOL WINAPI SetThreadpoolThreadMinimum(PVOID pool, DWORD minimum) { return tp_status(TpSetPoolMinThreads(pool, minimum)); }
+EXPORT PVOID WINAPI CreateThreadpoolCleanupGroup(void) { PVOID group = NULL; return tp_status(TpAllocCleanupGroup(&group)) ? group : NULL; }
+EXPORT BOOL WINAPI TrySubmitThreadpoolCallback(PVOID callback, PVOID context, PVOID environment) {
+  if (!callback) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+  return tp_status(TpSimpleTryPost(callback, context, environment));
 }
-
-static DWORD WINAPI pool_worker(LPVOID parameter) {
-  (void)parameter;
-  for (;;) {
-    EnterCriticalSection(&g_pool.lock);
-    ++g_pool.idle;
-    LeaveCriticalSection(&g_pool.lock);
-    const DWORD got = WaitForSingleObject(g_pool.semaphore, 10000);      /* (a worker with nothing to do for ten seconds leaves) */
-    EnterCriticalSection(&g_pool.lock);
-    --g_pool.idle;
-    TpItem *item = g_pool.head;
-    if (item) { g_pool.head = item->next; if (!g_pool.head) g_pool.tail = NULL; }
-    if (!item && got == WAIT_TIMEOUT) { --g_pool.workers; LeaveCriticalSection(&g_pool.lock); return 0; }
-    LeaveCriticalSection(&g_pool.lock);
-    if (item) { item->run(item); HeapFree(heap(), 0, item); }
-  }
-  return 0;
+static PVOID tp_create(NTSTATUS (NTAPI *allocate)(PVOID *, PVOID, PVOID, PVOID), PVOID callback, PVOID context, PVOID environment) {
+  PVOID object = NULL;
+  if (!callback) { set_error(ERROR_INVALID_PARAMETER); return NULL; }
+  return tp_status(allocate(&object, callback, context, environment)) ? object : NULL;
 }
+EXPORT PVOID WINAPI CreateThreadpoolWork(PVOID callback, PVOID context, PVOID environment) { return tp_create(TpAllocWork, callback, context, environment); }
+EXPORT PVOID WINAPI CreateThreadpoolTimer(PVOID callback, PVOID context, PVOID environment) { return tp_create(TpAllocTimer, callback, context, environment); }
+EXPORT PVOID WINAPI CreateThreadpoolWait(PVOID callback, PVOID context, PVOID environment) { return tp_create(TpAllocWait, callback, context, environment); }
 
-static BOOL pool_post(void (*run)(TpItem *), PVOID object, PVOID context) {
-  pool_make();
-  TpItem *item = HeapAlloc(heap(), 0, sizeof(TpItem));
-  if (!item) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-  item->next = NULL;
-  item->run = run;
-  item->object = object;
-  item->context = context;
-  EnterCriticalSection(&g_pool.lock);
-  if (g_pool.tail) g_pool.tail->next = item; else g_pool.head = item;
-  g_pool.tail = item;
-  BOOL make_worker = g_pool.idle == 0 && g_pool.workers < g_pool.maximum;
-  if (make_worker) ++g_pool.workers;
-  LeaveCriticalSection(&g_pool.lock);
-  if (make_worker) {
-    HANDLE t = CreateThread(NULL, 0, pool_worker, NULL, 0, NULL);
-    if (t) CloseHandle(t);
-    else { EnterCriticalSection(&g_pool.lock); --g_pool.workers; LeaveCriticalSection(&g_pool.lock); }
-  }
-  ReleaseSemaphore(g_pool.semaphore, 1, NULL);
-  return TRUE;
-}
-
-/* What a callback asked to have done when it returns. */
-static void instance_finish(TpInstance *i) {
-  if (i->section) LeaveCriticalSection(i->section);
-  if (i->mutex) ReleaseMutex(i->mutex);
-  if (i->semaphore) ReleaseSemaphore(i->semaphore, i->release_count, NULL);
-  if (i->event) SetEvent(i->event);
-  if (i->library) FreeLibrary(i->library);
-}
-EXPORT BOOL WINAPI CallbackMayRunLong(PVOID instance) { (void)instance; return TRUE; }
-EXPORT void WINAPI SetEventWhenCallbackReturns(PVOID instance, HANDLE event) { ((TpInstance *)instance)->event = event; }
-EXPORT void WINAPI ReleaseSemaphoreWhenCallbackReturns(PVOID instance, HANDLE semaphore, DWORD count) { ((TpInstance *)instance)->semaphore = semaphore; ((TpInstance *)instance)->release_count = (LONG)count; }
-EXPORT void WINAPI ReleaseMutexWhenCallbackReturns(PVOID instance, HANDLE mutex) { ((TpInstance *)instance)->mutex = mutex; }
-EXPORT void WINAPI LeaveCriticalSectionWhenCallbackReturns(PVOID instance, LPCRITICAL_SECTION section) { ((TpInstance *)instance)->section = section; }
-EXPORT void WINAPI FreeLibraryWhenCallbackReturns(PVOID instance, HMODULE library) { ((TpInstance *)instance)->library = library; }
-EXPORT void WINAPI DisassociateCurrentThreadFromCallback(PVOID instance) { instance_finish((TpInstance *)instance); memset(instance, 0, sizeof(TpInstance)); }
-
-/* QueueUserWorkItem */
 typedef DWORD (WINAPI *WORKER_FUNCTION)(PVOID);
-static void run_user_work(TpItem *item) { ((WORKER_FUNCTION)item->object)(item->context); }
-EXPORT BOOL WINAPI QueueUserWorkItem(WORKER_FUNCTION function, PVOID context, ULONG flags) { (void)flags; if (!function) { set_error(ERROR_INVALID_PARAMETER); return FALSE; } return pool_post(run_user_work, (PVOID)function, context); }
+EXPORT BOOL WINAPI QueueUserWorkItem(WORKER_FUNCTION function, PVOID context, ULONG flags) {
+  if (!function) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+  return tp_status(RtlQueueWorkItem((PVOID)function, context, flags));
+}
 
-/* Simple callbacks, work objects */
-typedef void (WINAPI *TP_SIMPLE_CALLBACK_)(PVOID instance, PVOID context);
-typedef void (WINAPI *TP_WORK_CALLBACK_)(PVOID instance, PVOID context, PVOID work);
-static void run_simple(TpItem *item) { TpInstance in; memset(&in, 0, sizeof(in)); ((TP_SIMPLE_CALLBACK_)item->object)(&in, item->context); instance_finish(&in); }
-EXPORT BOOL WINAPI TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK_ function, PVOID context, PVOID environment) { (void)environment; if (!function) { set_error(ERROR_INVALID_PARAMETER); return FALSE; } return pool_post(run_simple, (PVOID)function, context); }
-
-typedef struct TpWork { TP_WORK_CALLBACK_ callback; PVOID context; volatile LONG pending; volatile LONG cancelled; HANDLE idle; } TpWork;
-static void run_work(TpItem *item) {
-  TpWork *w = item->object;
-  if (w->cancelled > 0) { InterlockedDecrement(&w->cancelled); }
-  else { TpInstance in; memset(&in, 0, sizeof(in)); w->callback(&in, w->context, w); instance_finish(&in); }
-  if (InterlockedDecrement(&w->pending) == 0) SetEvent(w->idle);
-}
-EXPORT PVOID WINAPI CreateThreadpoolWork(TP_WORK_CALLBACK_ callback, PVOID context, PVOID environment) {
-  (void)environment;
-  TpWork *w = HeapAlloc(heap(), HEAP_ZERO_MEMORY, sizeof(TpWork));
-  if (!w) { set_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-  w->callback = callback;
-  w->context = context;
-  w->idle = CreateEventW(NULL, TRUE, TRUE, NULL);
-  return w;
-}
-EXPORT void WINAPI SubmitThreadpoolWork(PVOID work) {
-  TpWork *w = work;
-  if (InterlockedIncrement(&w->pending) == 1) ResetEvent(w->idle);
-  if (!pool_post(run_work, w, NULL)) { if (InterlockedDecrement(&w->pending) == 0) SetEvent(w->idle); }
-}
-EXPORT void WINAPI WaitForThreadpoolWorkCallbacks(PVOID work, BOOL cancel_pending) {
-  TpWork *w = work;
-  if (cancel_pending) {      /* what has not begun does not run */
-    EnterCriticalSection(&g_pool.lock);
-    for (TpItem *i = g_pool.head; i; i = i->next) if (i->object == w && i->run == run_work) InterlockedIncrement(&w->cancelled);
-    LeaveCriticalSection(&g_pool.lock);
-  }
-  WaitForSingleObject(w->idle, INFINITE);
-}
-EXPORT void WINAPI CloseThreadpoolWork(PVOID work) {
-  TpWork *w = work;
-  WaitForSingleObject(w->idle, INFINITE);
-  CloseHandle(w->idle);
-  HeapFree(heap(), 0, w);
-}
-EXPORT PVOID WINAPI CreateThreadpool(PVOID reserved) { (void)reserved; pool_make(); return &g_pool; }
-EXPORT void WINAPI CloseThreadpool(PVOID pool) { (void)pool; }
-EXPORT BOOL WINAPI SetThreadpoolThreadMinimum(PVOID pool, DWORD minimum) { (void)pool; (void)minimum; return TRUE; }
-EXPORT void WINAPI SetThreadpoolThreadMaximum(PVOID pool, DWORD maximum) { (void)pool; if (maximum) { pool_make(); g_pool.maximum = (LONG)maximum; } }
-EXPORT PVOID WINAPI CreateThreadpoolCleanupGroup(void) { return HeapAlloc(heap(), HEAP_ZERO_MEMORY, 16); }
-EXPORT void WINAPI CloseThreadpoolCleanupGroup(PVOID group) { HeapFree(heap(), 0, group); }
-EXPORT void WINAPI CloseThreadpoolCleanupGroupMembers(PVOID group, BOOL cancel, PVOID context) { (void)group; (void)cancel; (void)context; }
-
-/* Timers and waits live in one list that a thread of its own watches. */
-typedef enum { TIMER_POOL, TIMER_QUEUE, WAIT_POOL, WAIT_REGISTERED } TimerKind;
-typedef void (WINAPI *TP_TIMER_CALLBACK_)(PVOID instance, PVOID context, PVOID timer);
-typedef void (WINAPI *TP_WAIT_CALLBACK_)(PVOID instance, PVOID context, PVOID wait, ULONG result);
+/* The timers of the timer queues live in one list that a thread of its own watches; their callbacks run in the pool. */
 typedef void (WINAPI *WAITORTIMERCALLBACK_)(PVOID, BOOLEAN);
 typedef struct TpTimer {
   struct TpTimer *next;
-  TimerKind kind;
   PVOID callback, context;
   ULONGLONG due;            /* GetTickCount64 milliseconds; 0: not armed */
   DWORD period;
@@ -533,17 +430,18 @@ typedef struct TpQueueDelete { volatile LONG remaining; HANDLE event; } TpQueueD
 static struct { CRITICAL_SECTION lock; TpTimer *list; HANDLE wake; HANDLE thread; volatile LONG state; } g_timers;
 
 static void timer_after_callbacks(TpTimer *t);
-static void run_timer(TpItem *item) {
-  TpTimer *t = item->object;
-  TpInstance in;
-  memset(&in, 0, sizeof(in));
-  if (t->kind == TIMER_POOL) ((TP_TIMER_CALLBACK_)t->callback)(&in, t->context, t);
-  else ((WAITORTIMERCALLBACK_)t->callback)(t->context, TRUE);
-  instance_finish(&in);
+static DWORD WINAPI run_timer(PVOID parameter) {
+  TpTimer *t = parameter;
+  ((WAITORTIMERCALLBACK_)t->callback)(t->context, TRUE);
   if (InterlockedDecrement(&t->pending) == 0) {
     SetEvent(t->idle);
-    if (t->kind == TIMER_QUEUE) timer_after_callbacks(t);
+    timer_after_callbacks(t);
   }
+  return 0;
+}
+/* Starts the timer's callback (it was counted in `pending`). */
+static void timer_post(TpTimer *t) {
+  if (!NT_SUCCESS(RtlQueueWorkItem((PVOID)run_timer, t, t->flags & 0x10 /* WT_EXECUTELONGFUNCTION */)) && InterlockedDecrement(&t->pending) == 0) SetEvent(t->idle);
 }
 static DWORD WINAPI timer_thread(LPVOID p) {
   (void)p;
@@ -555,7 +453,7 @@ static DWORD WINAPI timer_thread(LPVOID p) {
       if (t->due == 0 || t->closing) continue;
       if (t->due <= now) {
         if (InterlockedIncrement(&t->pending) == 1) ResetEvent(t->idle);
-        if (!pool_post(run_timer, t, NULL)) { if (InterlockedDecrement(&t->pending) == 0) SetEvent(t->idle); }
+        timer_post(t);
         t->due = t->period ? now + t->period : 0;
         t->fired = t->period == 0;
       }
@@ -577,11 +475,10 @@ static void timers_start(void) {
     while (g_timers.state != 2) Sleep(0);
   }
 }
-static TpTimer *timer_new(TimerKind kind, PVOID callback, PVOID context) {
+static TpTimer *timer_new(PVOID callback, PVOID context) {
   timers_start();
   TpTimer *t = HeapAlloc(heap(), HEAP_ZERO_MEMORY, sizeof(TpTimer));
   if (!t) { set_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-  t->kind = kind;
   t->callback = callback;
   t->context = context;
   t->idle = CreateEventW(NULL, TRUE, TRUE, NULL);
@@ -614,25 +511,6 @@ static void timer_free(TpTimer *t) {
   CloseHandle(t->idle);
   HeapFree(heap(), 0, t);
 }
-/* A FILETIME (negative: relative, 100 ns) as milliseconds from now. */
-static ULONGLONG due_to_delay(const FILETIME *due) {
-  LONGLONG v = (LONGLONG)(((ULONGLONG)due->dwHighDateTime << 32) | due->dwLowDateTime);
-  if (v < 0) return (ULONGLONG)(-v) / 10000;
-  FILETIME now;
-  GetSystemTimeAsFileTime(&now);
-  const LONGLONG n = (LONGLONG)(((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime);
-  return v > n ? (ULONGLONG)(v - n) / 10000 : 0;
-}
-EXPORT PVOID WINAPI CreateThreadpoolTimer(TP_TIMER_CALLBACK_ callback, PVOID context, PVOID environment) { (void)environment; return timer_new(TIMER_POOL, (PVOID)callback, context); }
-EXPORT void WINAPI SetThreadpoolTimer(PVOID timer, PFILETIME due, DWORD period, DWORD window) {
-  (void)window;
-  if (!due) { timer_disarm(timer); return; }
-  timer_arm(timer, due_to_delay(due), period);
-}
-EXPORT BOOL WINAPI IsThreadpoolTimerSet(PVOID timer) { return ((TpTimer *)timer)->due != 0; }
-EXPORT void WINAPI WaitForThreadpoolTimerCallbacks(PVOID timer, BOOL cancel_pending) { if (cancel_pending) timer_disarm(timer); WaitForSingleObject(((TpTimer *)timer)->idle, INFINITE); }
-EXPORT void WINAPI CloseThreadpoolTimer(PVOID timer) { timer_free(timer); }
-
 /* Timer queues: a handle is a list owner; the timers it made are freed with it. A timer deleted while one of its callbacks runs goes when the last callback ends (the call
  * says 997; a completion event is set then; INVALID_HANDLE_VALUE waits). */
 typedef struct TpQueue { int dummy; } TpQueue;
@@ -655,7 +533,7 @@ static void timer_after_callbacks(TpTimer *t) {
 EXPORT HANDLE WINAPI CreateTimerQueue(void) { timers_start(); return HeapAlloc(heap(), HEAP_ZERO_MEMORY, sizeof(TpQueue)); }
 EXPORT BOOL WINAPI CreateTimerQueueTimer(PHANDLE new_timer, HANDLE queue, WAITORTIMERCALLBACK_ callback, PVOID context, DWORD due_ms, DWORD period_ms, ULONG flags) {
   if (!new_timer || !callback) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
-  TpTimer *t = timer_new(TIMER_QUEUE, (PVOID)callback, context);
+  TpTimer *t = timer_new((PVOID)callback, context);
   if (!t) return FALSE;
   t->queue = queue;
   t->flags = flags;
@@ -666,7 +544,7 @@ EXPORT BOOL WINAPI CreateTimerQueueTimer(PHANDLE new_timer, HANDLE queue, WAITOR
     t->fired = period_ms == 0;
     t->due = period_ms ? GetTickCount64() + period_ms + 1 : 0;
     LeaveCriticalSection(&g_timers.lock);
-    if (!pool_post(run_timer, t, NULL)) { if (InterlockedDecrement(&t->pending) == 0) SetEvent(t->idle); }
+    timer_post(t);
     SetEvent(g_timers.wake);
   } else timer_arm(t, due_ms, period_ms);
   *new_timer = t;
@@ -713,7 +591,7 @@ EXPORT BOOL WINAPI DeleteTimerQueueEx(HANDLE queue, HANDLE completion) {
   BOOL pending_any = FALSE;
   EnterCriticalSection(&g_timers.lock);
   for (TpTimer *t = g_timers.list; t && n < 64; t = t->next) {
-    if (t->kind != TIMER_QUEUE || t->queue != queue) continue;
+    if (t->queue != queue) continue;
     t->closing = TRUE;
     t->due = 0;
     if (t->pending != 0 && qd) { t->delete_requested = TRUE; t->completion = NULL; t->queue_delete = qd; InterlockedIncrement(&qd->remaining); pending_any = TRUE; }
@@ -727,97 +605,6 @@ EXPORT BOOL WINAPI DeleteTimerQueueEx(HANDLE queue, HANDLE completion) {
   return TRUE;
 }
 EXPORT BOOL WINAPI DeleteTimerQueue(HANDLE queue) { return DeleteTimerQueueEx(queue, NULL); }
-
-/* Waits for a handle: a thread per wait. The callback goes to the pool (or, for WT_EXECUTEINWAITTHREAD, runs in the wait's own thread, one at a time for all waits, as on
- * a shared wait thread); a one-shot wait is then finished until it is set again. A wait unregistered while its callback runs goes when the callback is over. */
-typedef struct TpWait {
-  TP_WAIT_CALLBACK_ callback; WAITORTIMERCALLBACK_ simple; PVOID context; HANDLE handle, stop; DWORD timeout; DWORD flags; BOOL once;
-  volatile LONG pending; HANDLE idle; HANDLE thread; volatile LONG closing;
-  volatile LONG delete_requested; HANDLE completion; volatile DWORD callback_thread;
-} TpWait;
-static CRITICAL_SECTION g_wait_exec_lock;
-static volatile LONG g_wait_exec_ready;
-static void wait_free(TpWait *w);
-static void wait_destroy_deferred(TpWait *w, BOOL own_thread) {
-  HANDLE completion = w->completion;
-  if (own_thread) { if (w->thread) CloseHandle(w->thread); CloseHandle(w->idle); CloseHandle(w->stop); HeapFree(heap(), 0, w); }
-  else wait_free(w);
-  if (completion) SetEvent(completion);
-}
-static void run_wait_callback(TpWait *w, ULONG result) {
-  TpInstance in;
-  memset(&in, 0, sizeof(in));
-  w->callback_thread = GetCurrentThreadId();
-  if (w->callback) w->callback(&in, w->context, w, result); else w->simple(w->context, result == WAIT_TIMEOUT);
-  w->callback_thread = 0;
-  instance_finish(&in);
-}
-static void run_wait(TpItem *item) {
-  TpWait *w = item->object;
-  run_wait_callback(w, (ULONG)(ULONG_PTR)item->context);      /* WAIT_OBJECT_0 or WAIT_TIMEOUT */
-  if (InterlockedDecrement(&w->pending) == 0) {
-    SetEvent(w->idle);
-    if (w->delete_requested && InterlockedCompareExchange(&w->delete_requested, 0, 1) == 1) wait_destroy_deferred(w, FALSE);
-  }
-}
-static DWORD WINAPI wait_thread(LPVOID p) {
-  TpWait *w = p;
-  for (;;) {
-    HANDLE both[2] = {w->stop, w->handle};
-    const DWORD r = WaitForMultipleObjects(2, both, FALSE, w->timeout);
-    if (r == WAIT_OBJECT_0 || w->closing) return 0;      /* told to stop */
-    if (InterlockedIncrement(&w->pending) == 1) ResetEvent(w->idle);
-    if (w->flags & 4 /* WT_EXECUTEINWAITTHREAD */) {
-      if (InterlockedCompareExchange(&g_wait_exec_ready, 1, 0) == 0) { RtlInitializeCriticalSection(&g_wait_exec_lock); g_wait_exec_ready = 2; }
-      while (g_wait_exec_ready != 2) Sleep(0);
-      EnterCriticalSection(&g_wait_exec_lock);
-      run_wait_callback(w, r == WAIT_TIMEOUT ? WAIT_TIMEOUT : WAIT_OBJECT_0);
-      LeaveCriticalSection(&g_wait_exec_lock);
-      if (InterlockedDecrement(&w->pending) == 0) {
-        SetEvent(w->idle);
-        if (w->delete_requested && InterlockedCompareExchange(&w->delete_requested, 0, 1) == 1) { wait_destroy_deferred(w, TRUE); return 0; }
-      }
-    } else if (!pool_post(run_wait, w, (PVOID)(ULONG_PTR)(r == WAIT_TIMEOUT ? WAIT_TIMEOUT : WAIT_OBJECT_0))) { if (InterlockedDecrement(&w->pending) == 0) SetEvent(w->idle); }
-    if (w->once) return 0;      /* (a pool wait is set again with SetThreadpoolWait) */
-  }
-}
-static TpWait *wait_new(void) {
-  TpWait *w = HeapAlloc(heap(), HEAP_ZERO_MEMORY, sizeof(TpWait));
-  if (!w) { set_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-  w->idle = CreateEventW(NULL, TRUE, TRUE, NULL);
-  w->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
-  return w;
-}
-static void wait_stop(TpWait *w) {
-  w->closing = 1;
-  SetEvent(w->stop);
-  if (w->thread) { if (GetThreadId(w->thread) != GetCurrentThreadId()) WaitForSingleObject(w->thread, INFINITE); CloseHandle(w->thread); w->thread = NULL; }
-  WaitForSingleObject(w->idle, INFINITE);
-}
-static void wait_free(TpWait *w) {
-  wait_stop(w);
-  CloseHandle(w->idle);
-  CloseHandle(w->stop);
-  HeapFree(heap(), 0, w);
-}
-EXPORT PVOID WINAPI CreateThreadpoolWait(TP_WAIT_CALLBACK_ callback, PVOID context, PVOID environment) {
-  (void)environment;
-  TpWait *w = wait_new();
-  if (w) { w->callback = callback; w->context = context; }
-  return w;
-}
-EXPORT void WINAPI SetThreadpoolWait(PVOID wait, HANDLE handle, PFILETIME timeout) {
-  TpWait *w = wait;
-  if (w->thread) { w->closing = 1; SetEvent(w->stop); WaitForSingleObject(w->thread, INFINITE); CloseHandle(w->thread); w->thread = NULL; w->closing = 0; ResetEvent(w->stop); }
-  if (!handle) return;      /* the wait is cancelled */
-  w->handle = handle;
-  w->timeout = timeout ? (DWORD)due_to_delay(timeout) : INFINITE;
-  w->flags = 8;
-  w->once = TRUE;      /* (a pool wait fires once per SetThreadpoolWait) */
-  w->thread = CreateThread(NULL, 0, wait_thread, w, 0, NULL);
-}
-EXPORT void WINAPI WaitForThreadpoolWaitCallbacks(PVOID wait, BOOL cancel_pending) { TpWait *w = wait; if (cancel_pending && w->thread) SetThreadpoolWait(w, NULL, NULL); WaitForSingleObject(w->idle, INFINITE); }
-EXPORT void WINAPI CloseThreadpoolWait(PVOID wait) { wait_free(wait); }
 
 /* Registered waits are ntdll's (RtlRegisterWait), as on Windows: a few manager threads watch up to 63 handles each and hand the callbacks to the pool.
  * (A thread of its own for each wait ran a busy program - Google Chrome's network service registers one for every socket read that has to wait - out of

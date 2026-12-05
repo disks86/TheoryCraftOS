@@ -41,6 +41,9 @@ class IUserMemory {
  public:
   virtual bool read(uint64_t address, ByteView out) = 0;
   virtual bool write(uint64_t address, ConstByteView data) = 0;
+  // Whether a write of that many bytes would succeed, without changing any: a call that takes data from somewhere looks before it does. (A fake memory that does not say
+  // is taken to be writable: the write itself still checks.)
+  [[nodiscard]] virtual bool writable(uint64_t address, uint64_t size) { (void)address; (void)size; return true; }
   // An atomic compare-and-exchange of the aligned 32-bit word at `address` (what the program's threads change with their own atomic instructions meanwhile:
   // a futex word). *observed: the value it had. False if the word cannot be written. This default reads then writes: atomic only while no other thread of
   // the program runs (one CPU, or a fake memory in a test); memory other threads really share (AddressSpace) overrides it.
@@ -301,6 +304,7 @@ class Process {
   IProcessHost& host() { return host_; }
   bool read_user(uint64_t address, ByteView out) { return memory_.read(address, out); }
   bool write_user(uint64_t address, ConstByteView data) { return memory_.write(address, data); }
+  [[nodiscard]] bool user_writable(uint64_t address, uint64_t size) { return memory_.writable(address, size); }
   bool compare_exchange_user32(uint64_t address, uint32_t expected, uint32_t desired, uint32_t* observed) { return memory_.compare_exchange32(address, expected, desired, observed); }
   bool read_user_u64(uint64_t address, uint64_t* out);
   bool write_user_u64(uint64_t address, uint64_t value);

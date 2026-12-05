@@ -1705,75 +1705,17 @@ EXPORT BOOL WINAPI ReadDirectoryChangesExW(HANDLE directory, LPVOID buffer, DWOR
 
 /* ---- thread pool: I/O completion, wait and timer variants, stack size --------------------------------------------------------------------------------------------- */
 
-typedef void (WINAPI *TP_WIN32_IO_CALLBACK_)(PVOID instance, PVOID context, PVOID overlapped, ULONG result, ULONG_PTR bytes, PVOID io);
-typedef struct TpIo {
-  HANDLE file, port, thread;
-  TP_WIN32_IO_CALLBACK_ callback;
-  PVOID context;
-  volatile LONG pending, running;
-} TpIo;
-#define TPIO_QUIT ((ULONG_PTR)0xB10CB10C)
-static DWORD WINAPI tpio_thread(LPVOID parameter) {
-  TpIo *io = parameter;
-  for (;;) {
-    DWORD bytes = 0;
-    ULONG_PTR key = 0;
-    LPOVERLAPPED overlapped = NULL;
-    GetQueuedCompletionStatus(io->port, &bytes, &key, &overlapped, INFINITE);
-    if (key == TPIO_QUIT && !overlapped) break;
-    if (!overlapped) continue;
-    __sync_fetch_and_add(&io->running, 1);
-    if (io->pending > 0) __sync_fetch_and_sub(&io->pending, 1);
-    io->callback(NULL, io->context, overlapped, RtlNtStatusToDosError((NTSTATUS)overlapped->Internal), bytes, io);
-    __sync_fetch_and_sub(&io->running, 1);
-  }
-  return 0;
-}
+/* The pool's I/O object, whose callback is the one of this library (an error code instead of an IO_STATUS_BLOCK), and the port its file is tied to. */
+IMPORT NTSTATUS NTAPI TcosTpAllocWin32Io(PVOID *io, HANDLE file, PVOID callback, PVOID context, PVOID environment, HANDLE *port);
 EXPORT PVOID WINAPI CreateThreadpoolIo(HANDLE file, PVOID callback, PVOID context, PVOID environment) {
-  (void)environment;
   if (!callback) { set_error(ERROR_INVALID_PARAMETER); return NULL; }
   if (!file || file == INVALID_HANDLE_VALUE) { set_error(ERROR_INVALID_HANDLE); return NULL; }
-  if (!overlapped_known(file)) { set_error(ERROR_INVALID_PARAMETER); return NULL; }
-  TpIo *io = RtlAllocateHeap(heap(), HEAP_ZERO_MEMORY, sizeof(*io));
-  if (!io) { set_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-  io->file = file; io->callback = callback; io->context = context;
-  io->port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
-  if (!io->port || !CreateIoCompletionPort(file, io->port, 1, 0)) {
-    const DWORD error = GetLastError();
-    if (io->port) CloseHandle(io->port);
-    RtlFreeHeap(heap(), 0, io);
-    set_error(error);
-    return NULL;
-  }
-  io->thread = CreateThread(NULL, 0, tpio_thread, io, 0, NULL);
-  if (!io->thread) { CloseHandle(io->port); RtlFreeHeap(heap(), 0, io); set_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+  if (GetFileType(file) == FILE_TYPE_DISK && !overlapped_known(file)) { set_error(ERROR_INVALID_PARAMETER); return NULL; }      /* (a file opened for synchronous calls) */
+  PVOID io = NULL;
+  HANDLE port = NULL;
+  if (!tp_status(TcosTpAllocWin32Io(&io, file, callback, context, environment, &port))) return NULL;
+  port_link(file, port, (ULONG_PTR)io);
   return io;
-}
-EXPORT void WINAPI StartThreadpoolIo(PVOID io) { __sync_fetch_and_add(&((TpIo *)io)->pending, 1); }
-EXPORT void WINAPI CancelThreadpoolIo(PVOID io) { TpIo *t = io; if (t->pending > 0) __sync_fetch_and_sub(&t->pending, 1); }
-EXPORT void WINAPI WaitForThreadpoolIoCallbacks(PVOID io, BOOL cancel_pending) {
-  TpIo *t = io;
-  if (cancel_pending) t->pending = 0;
-  while (t->pending > 0 || t->running > 0) Sleep(1);
-}
-EXPORT void WINAPI CloseThreadpoolIo(PVOID io) {
-  TpIo *t = io;
-  PostQueuedCompletionStatus(t->port, 0, TPIO_QUIT, NULL);
-  WaitForSingleObject(t->thread, INFINITE);
-  CloseHandle(t->thread);
-  CloseHandle(t->port);
-  RtlFreeHeap(heap(), 0, t);
-}
-EXPORT BOOL WINAPI SetThreadpoolTimerEx(PVOID timer, PFILETIME due, DWORD period, DWORD window) {
-  const BOOL was_set = IsThreadpoolTimerSet(timer);
-  SetThreadpoolTimer(timer, due, period, window);
-  return was_set;
-}
-EXPORT BOOL WINAPI SetThreadpoolWaitEx(PVOID wait, HANDLE handle, PFILETIME timeout, PVOID reserved) {
-  (void)reserved;
-  const BOOL was_set = ((TpWait *)wait)->thread != NULL;
-  SetThreadpoolWait(wait, handle, timeout);
-  return was_set;
 }
 EXPORT HANDLE WINAPI SetTimerQueueTimer(HANDLE queue, WAITORTIMERCALLBACK_ callback, PVOID parameter, DWORD due, DWORD period, BOOL prefer_io) {
   HANDLE timer = NULL;
@@ -1786,18 +1728,15 @@ EXPORT HANDLE WINAPI RegisterWaitForSingleObjectEx(HANDLE object, WAITORTIMERCAL
   return wait;
 }
 typedef struct { SIZE_T reserve, commit; } TP_POOL_STACK_INFORMATION_;
-static TP_POOL_STACK_INFORMATION_ g_pool_stack = {0x100000, 0x2000};
+IMPORT NTSTATUS NTAPI TpSetPoolStackInformation(PVOID pool, SIZE_T *information);
+IMPORT NTSTATUS NTAPI TpQueryPoolStackInformation(PVOID pool, SIZE_T *information);
 EXPORT BOOL WINAPI SetThreadpoolStackInformation(PVOID pool, TP_POOL_STACK_INFORMATION_ *information) {
-  (void)pool;
-  if (!information || information->commit > information->reserve) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
-  g_pool_stack = *information;
-  return TRUE;
+  if (!pool || !information || information->commit > information->reserve) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+  return tp_status(TpSetPoolStackInformation(pool, &information->reserve));
 }
 EXPORT BOOL WINAPI QueryThreadpoolStackInformation(PVOID pool, TP_POOL_STACK_INFORMATION_ *information) {
-  (void)pool;
-  if (!information) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
-  *information = g_pool_stack;
-  return TRUE;
+  if (!pool || !information) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+  return tp_status(TpQueryPoolStackInformation(pool, &information->reserve));
 }
 
 /* ---- private namespaces and boundary descriptors ----------------------------------------------------------------------------------------------------------------------- */

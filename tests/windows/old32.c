@@ -57,6 +57,94 @@ static void check(int ok, const char *what) {
   if (ok) ++g_passed; else ++g_failed;
 }
 
+/* The thread pool of kernel32, which is ntdll's: what Wine's threadpool test does not look at. */
+static volatile LONG g_pool_calls, g_pool_bytes, g_pool_error;
+static VOID CALLBACK pool_work(PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_WORK work) { (void)instance; (void)context; (void)work; Sleep(5); InterlockedIncrement(&g_pool_calls); }
+static VOID CALLBACK pool_wait(PVOID context, BOOLEAN timed_out) { (void)context; if (!timed_out) InterlockedIncrement(&g_pool_calls); }
+static VOID CALLBACK pool_io(PTP_CALLBACK_INSTANCE instance, PVOID context, PVOID overlapped, ULONG error, ULONG_PTR bytes, PTP_IO io) {
+  (void)instance; (void)context; (void)overlapped; (void)io;
+  g_pool_error = (LONG)error; g_pool_bytes = (LONG)bytes;
+  InterlockedIncrement(&g_pool_calls);
+}
+static VOID WINAPI pool_completion(DWORD error, DWORD bytes, LPOVERLAPPED overlapped) { (void)overlapped; g_pool_error = (LONG)error; g_pool_bytes = (LONG)bytes; InterlockedIncrement(&g_pool_calls); }
+static int pool_calls_reach(LONG count) {
+  for (int i = 0; i < 300 && g_pool_calls < count; ++i) Sleep(10);
+  Sleep(20);
+  return g_pool_calls == count;
+}
+static HANDLE pool_pipe(HANDLE *client) {
+  HANDLE server = CreateNamedPipeA("\\\\.\\pipe\\old32_pool", PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, 0, 1, 1024, 1024, 0, NULL);
+  *client = CreateFileA("\\\\.\\pipe\\old32_pool", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, 0);
+  return server;
+}
+static void test_thread_pool(void) {
+  TP_CALLBACK_ENVIRON environment;
+  PTP_POOL pool = CreateThreadpool(NULL);
+  PTP_CLEANUP_GROUP group = CreateThreadpoolCleanupGroup();
+  check(pool && group, "CreateThreadpool, CreateThreadpoolCleanupGroup");
+  SetThreadpoolThreadMaximum(pool, 1);
+  InitializeThreadpoolEnvironment(&environment);
+  SetThreadpoolCallbackPool(&environment, pool);
+  SetThreadpoolCallbackCleanupGroup(&environment, group, NULL);
+  PTP_WORK work = CreateThreadpoolWork(pool_work, NULL, &environment);
+  for (int i = 0; i < 5; ++i) SubmitThreadpoolWork(work);
+  CloseThreadpoolCleanupGroupMembers(group, FALSE, NULL);
+  check(g_pool_calls == 5, "closing a cleanup group waits for the callbacks of its members");
+  CloseThreadpoolCleanupGroup(group);
+
+  /* two waits for one event, through handles that are closed at once */
+  HANDLE event = CreateEventA(NULL, TRUE, FALSE, NULL), copies[2] = {NULL, NULL}, waits[2] = {NULL, NULL};
+  g_pool_calls = 0;
+  for (int i = 0; i < 2; ++i) {
+    DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &copies[i], 0, FALSE, DUPLICATE_SAME_ACCESS);
+    check(RegisterWaitForSingleObject(&waits[i], copies[i], pool_wait, NULL, INFINITE, WT_EXECUTEONLYONCE), "RegisterWaitForSingleObject");
+    CloseHandle(copies[i]);
+  }
+  SetEvent(event);
+  check(pool_calls_reach(2), "two waits for one event, whose handles were closed, both call back");
+  for (int i = 0; i < 2; ++i) UnregisterWaitEx(waits[i], INVALID_HANDLE_VALUE);
+
+  /* a read into memory that cannot be written takes nothing out of the pipe */
+  HANDLE client, server = pool_pipe(&client);
+  char in[4] = {0};
+  DWORD moved = 0;
+  OVERLAPPED overlapped;
+  memset(&overlapped, 0, sizeof(overlapped));
+  void *fixed = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+  check(WriteFile(client, "abcd", 4, &moved, NULL) && moved == 4, "a write to the pipe");
+  check(!ReadFile(server, fixed, 4, NULL, &overlapped) && GetLastError() == ERROR_NOACCESS, "a read into read-only memory: ERROR_NOACCESS");
+  check((ReadFile(server, in, 4, NULL, &overlapped) || GetLastError() == ERROR_IO_PENDING) && GetOverlappedResult(server, &overlapped, &moved, TRUE) && moved == 4 && memcmp(in, "abcd", 4) == 0,
+        "and the data is still there");
+  VirtualFree(fixed, 0, MEM_RELEASE);
+
+  /* an I/O object that is closed while its read waits still calls back */
+  g_pool_calls = 0;
+  PTP_IO io = CreateThreadpoolIo(server, pool_io, NULL, NULL);
+  check(io != NULL, "CreateThreadpoolIo for a pipe");
+  if (io) {
+    memset(&overlapped, 0, sizeof(overlapped));
+    StartThreadpoolIo(io);
+    check(!ReadFile(server, in, 4, NULL, &overlapped) && GetLastError() == ERROR_IO_PENDING, "a read that waits");
+    CloseThreadpoolIo(io);
+    check(WriteFile(client, "xyz", 3, &moved, NULL) && pool_calls_reach(1) && g_pool_error == 0 && g_pool_bytes == 3, "the callback of a closed I/O object whose operation was under way");
+  }
+  CloseHandle(client);
+  CloseHandle(server);
+
+  /* completions that call a function (ntdll's BindIoCompletionCallback) */
+  LONG (WINAPI *set_callback)(HANDLE, PVOID, ULONG) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlSetIoCompletionCallback");
+  server = pool_pipe(&client);
+  g_pool_calls = 0;
+  memset(&overlapped, 0, sizeof(overlapped));
+  check(set_callback && set_callback(server, (PVOID)pool_completion, 0) == 0, "RtlSetIoCompletionCallback");
+  check(!ReadFile(server, in, 4, NULL, &overlapped) && GetLastError() == ERROR_IO_PENDING && WriteFile(client, "hi", 2, &moved, NULL) && pool_calls_reach(1) && g_pool_error == 0 && g_pool_bytes == 2,
+        "and it is called when a read is done");
+  CloseHandle(client);
+  CloseHandle(server);
+  CloseHandle(event);
+  CloseThreadpool(pool);
+}
+
 int main(void) {
   /* (32 bytes in a 32-bit program; the same source built for x86-64 is a test of the 64-bit msvcrt.dll, where it is 48) */
   check(sizeof(FILE) == (sizeof(void *) == 8 ? 48 : 32) && (char *)stdout - (char *)stdin == sizeof(FILE) && (char *)stderr - (char *)stdin == 2 * sizeof(FILE),
@@ -160,6 +248,7 @@ int main(void) {
   }
 #endif
 
+  test_thread_pool();
   if (g_failed == 0) printf("old32: all %d checks passed\n", g_passed);
   else printf("old32: %d of %d checks FAILED\n", g_failed, g_passed + g_failed);
   fflush(stdout);

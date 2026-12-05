@@ -47,9 +47,15 @@ typedef struct TP_POOL_ {
   SIZE_T stack_reserve, stack_commit;
   struct TP_OBJ_ *last;       /* the object whose callback was taken last: the next one is of another object if there is one (a busy object does not starve the rest) */
   volatile LONG closing;      /* the program has let go of the pool: its threads go when the queue is empty */
-  HANDLE port;      /* the I/O completion port of the objects for files */
-  LONG port_thread;
 } TP_POOL_;
+
+/* What a wait waits for: a handle of our own to the object, as the program may close the one it gave (Windows refers to the object itself). A file, pipe or socket is waited for
+ * with the program's handle: one more handle to it would keep it open. Closed by the manager thread, which may be waiting for it. */
+typedef struct TP_HELD_ {
+  struct TP_HELD_ *next;
+  HANDLE handle;
+  BOOLEAN own;
+} TP_HELD_;
 
 typedef struct TP_OBJ_ {
   ULONG kind;
@@ -62,15 +68,19 @@ typedef struct TP_OBJ_ {
   struct TP_OBJ_ *group_next, *group_prev;
   PVOID callback, context, cancel_callback, finalization;
   HANDLE completion_event;      /* set when the last callback is over (RtlDeleteTimer, RtlDeregisterWaitEx) */
-  struct TP_OBJ_ *next, *prev;  /* the lists of timers and of waits that are set */
+  struct TP_OBJ_ *next, *prev;  /* the lists of timers and of waits that are set, and of the io objects there are */
   BOOLEAN set;                  /* TpIsTimerSet: stays set after a timer fired once, until it is cancelled */
   BOOLEAN armed;                /* in the manager's list: will fire */
   LONGLONG due;                 /* timer: when it fires next (system time); wait: when it times out (0: never) */
   LONG period;                  /* timer: in milliseconds */
   LONG mgr;                     /* wait: the manager that waits for it */
-  HANDLE handle;                /* wait: the object waited for; io: the file */
+  HANDLE handle;                /* io: the file; timer: the queue it belongs to */
+  TP_HELD_ *held;               /* wait: the object waited for; kept between the callbacks of a registered wait */
   PVOID rtl;                    /* the Rtl interface over the object (see below) */
-  volatile LONG started;        /* io: operations started and not finished */
+  volatile LONG started;        /* io: operations announced whose completion has not come yet (each holds a reference on the object) */
+  LONG skipped;                 /* io: the same, but nobody wants to be called back for them any more */
+  BOOLEAN win32_io;             /* io: the callback is one of CreateThreadpoolIo */
+  BOOLEAN long_function;        /* its callbacks may take long: they get a thread at once */
   volatile ULONG_PTR callback_thread;      /* the thread running the object's Rtl callback now (0: none): ending it from there does not wait for itself */
 } TP_OBJ_;
 
@@ -95,6 +105,7 @@ typedef VOID (NTAPI *TP_WORK_CALLBACK_)(PVOID instance, PVOID context, PVOID wor
 typedef VOID (NTAPI *TP_TIMER_CALLBACK_)(PVOID instance, PVOID context, PVOID timer);
 typedef VOID (NTAPI *TP_WAIT_CALLBACK_)(PVOID instance, PVOID context, PVOID wait, ULONG result);
 typedef VOID (NTAPI *TP_IO_CALLBACK_)(PVOID instance, PVOID context, PVOID overlapped, PIO_STATUS_BLOCK iosb, PVOID io);
+typedef VOID (NTAPI *TP_WIN32_IO_CALLBACK_)(PVOID instance, PVOID context, PVOID overlapped, ULONG error, ULONG_PTR bytes, PVOID io);
 typedef VOID (NTAPI *TP_FINALIZATION_CALLBACK_)(PVOID instance, PVOID context);
 typedef VOID (NTAPI *TP_CLEANUP_CANCEL_CALLBACK_)(PVOID object_context, PVOID cleanup_context);
 
@@ -115,10 +126,12 @@ static RTL_CRITICAL_SECTION g_tp_lock;      /* the lists of groups, timers and w
 static INIT_ONCE g_tp_once;
 static TP_POOL_ *g_tp_default_pool;
 static TP_OBJ_ *g_tp_timers;
+static TP_OBJ_ *g_tp_ios;
 #define TP_MAX_MANAGERS 16      /* a manager thread waits for up to 63 handles: this many of them make 1008 waits */
 typedef struct TP_MGR_ {
   HANDLE event;
   TP_OBJ_ *waits;
+  TP_HELD_ *retired;      /* not waited for any more: closed when the thread is not waiting */
   LONG count;
   LONG started;
   TP_TASK_ *inline_head, *inline_tail;      /* callbacks that fired and run on this thread itself, one after the other */
@@ -188,6 +201,7 @@ static TP_POOL_ *tp_default_pool(void) {
 /* ---- running callbacks ---- */
 
 static void tp_object_unref(TP_OBJ_ *object);
+static void tp_list_remove(TP_OBJ_ **head, TP_OBJ_ *o);
 static void tp_release(TP_OBJ_ *object);
 static void tp_instance_finish(TP_INSTANCE_ *i) {
   if (i->section) RtlLeaveCriticalSection(i->section);
@@ -220,6 +234,10 @@ static void tp_run(TP_TASK_ *task) {
     case TP_TIMER_: ((TP_TIMER_CALLBACK_)object->callback)(&instance, object->context, object); break;
     case TP_WAIT_: ((TP_WAIT_CALLBACK_)object->callback)(&instance, object->context, object, (ULONG)task->a); break;
     case TP_IO_: {
+      if (object->win32_io) {
+        ((TP_WIN32_IO_CALLBACK_)object->callback)(&instance, object->context, (PVOID)task->a, RtlNtStatusToDosError((NTSTATUS)task->b), task->c, object);
+        break;
+      }
       IO_STATUS_BLOCK iosb;
       memset(&iosb, 0, sizeof(iosb));
       iosb.Status = (NTSTATUS)task->b;
@@ -291,6 +309,11 @@ static LONG tp_processors(void) {
 static void tp_object_ref(TP_OBJ_ *object) { __sync_fetch_and_add(&object->refs, 1); }
 static void tp_object_unref(TP_OBJ_ *object) {
   if (__sync_sub_and_fetch(&object->refs, 1) != 0) return;
+  if (object->kind == TP_IO_) {
+    RtlEnterCriticalSection(&g_tp_lock);
+    tp_list_remove(&g_tp_ios, object);
+    RtlLeaveCriticalSection(&g_tp_lock);
+  }
   if (object->pool) tp_pool_unref(object->pool);
   if (object->rtl) tp_free(object->rtl);
   tp_free(object);
@@ -309,7 +332,7 @@ static BOOLEAN tp_post(TP_OBJ_ *object, ULONG_PTR a, ULONG_PTR b, ULONG_PTR c) {
   RtlEnterCriticalSection(&pool->lock);
   if (pool->tail) pool->tail->next = task; else pool->head = task;
   pool->tail = task;
-  const LONG soft = pool->maximum < tp_processors() ? pool->maximum : tp_processors();      /* (more threads than processors are made only when the others stay busy: see the manager) */
+  const LONG soft = object->long_function || pool->maximum < tp_processors() ? pool->maximum : tp_processors();      /* (more threads than processors are made only when the others stay busy: see the manager) */
   const BOOLEAN need_worker = pool->idle == 0 && pool->workers < soft;
   const BOOLEAN starved = pool->idle == 0 && pool->workers >= soft && pool->workers < pool->maximum;
   RtlLeaveCriticalSection(&pool->lock);
@@ -411,36 +434,61 @@ static void tp_cancel_inline(TP_OBJ_ *object) {
     tp_object_unref(object);
   }
 }
+/* The wait is no longer for its object. The lock is held, as in the functions below. */
+static void tp_retire(TP_OBJ_ *object) {
+  TP_HELD_ *held = object->held;
+  if (!held) return;
+  object->held = NULL;
+  held->next = g_tp_mgr[object->mgr].retired;
+  g_tp_mgr[object->mgr].retired = held;
+}
+static void tp_close_retired(TP_MGR_ *mgr) {
+  for (TP_HELD_ *held = mgr->retired, *next; held; held = next) {
+    next = held->next;
+    if (held->own) NtClose(held->handle);
+    tp_free(held);
+  }
+  mgr->retired = NULL;
+}
+static void tp_disarm_wait(TP_OBJ_ *object) {
+  object->armed = FALSE;
+  tp_list_remove(&g_tp_mgr[object->mgr].waits, object);
+  --g_tp_mgr[object->mgr].count;
+}
+/* The wait is over: a registered one that is not for once is set again after its callback, and stays with its object. */
+static void tp_fire_wait(TP_OBJ_ *object, ULONG_PTR result) {
+  const TP_RTL_ *r = object->rtl;
+  tp_disarm_wait(object);
+  if (!r || (r->flags & 0x8 /* WT_EXECUTEONLYONCE */)) {
+    tp_retire(object);
+    tp_close_retired(&g_tp_mgr[object->mgr]);      /* (this is the manager thread; the callback finds the object let go of) */
+  }
+  tp_fire(object, result);
+}
 static DWORD NTAPI tp_manager(PVOID argument) {
   const LONG me = (LONG)(ULONG_PTR)argument;
   TP_MGR_ *mgr = &g_tp_mgr[me];
   for (;;) {
     HANDLE handles[TP_MAX_WAITS + 1];
     TP_OBJ_ *owners[TP_MAX_WAITS + 1];
+    const TP_HELD_ *waited[TP_MAX_WAITS + 1];
     LARGE_INTEGER now, timeout, *timeout_pointer = NULL;
     ULONG count = 0;
     handles[count] = mgr->event;
     owners[count++] = NULL;
     RtlEnterCriticalSection(&g_tp_lock);
+    tp_close_retired(mgr);
     NtQuerySystemTime(&now);
     LONGLONG next = 0;
     if (me == 0) for (TP_OBJ_ *t = g_tp_timers; t; t = t->next) if (t->armed && (next == 0 || t->due < next)) next = t->due;
     for (TP_OBJ_ *w = mgr->waits; w; w = w->next) {
       if (!w->armed || count > TP_MAX_WAITS) continue;
-      if (w->handle == (HANDLE)(LONG_PTR)-1) {      /* (INVALID_HANDLE_VALUE: nothing to wait for but the time) */
-        if (w->due != 0 && (next == 0 || w->due < next)) next = w->due;
-        continue;
-      }
-      ULONG same = 1;      /* (a handle that several waits are for is waited for once: the kernel refuses the same object twice) */
-      while (same < count && handles[same] != w->handle) ++same;
-      if (same < count) {
-        if (w->due != 0 && (next == 0 || w->due < next)) next = w->due;
-        continue;
-      }
-      handles[count] = w->handle;
+      if (w->due != 0 && (next == 0 || w->due < next)) next = w->due;
+      if (!w->held) continue;      /* (INVALID_HANDLE_VALUE: nothing to wait for but the time) */
+      handles[count] = w->held->handle;
+      waited[count] = w->held;
       tp_object_ref(w);      /* (the wait may be released while this thread waits for it) */
       owners[count++] = w;
-      if (w->due != 0 && (next == 0 || w->due < next)) next = w->due;
     }
     RtlLeaveCriticalSection(&g_tp_lock);
     if (next) { timeout.QuadPart = next > now.QuadPart ? -(next - now.QuadPart) : 0; timeout_pointer = &timeout; }
@@ -448,29 +496,26 @@ static DWORD NTAPI tp_manager(PVOID argument) {
     const NTSTATUS status = NtWaitForMultipleObjects(count, handles, 1 /* WaitAny */, TRUE, timeout_pointer);      /* (alertable: a program can queue an APC to the thread that runs its I/O callbacks) */
     RtlEnterCriticalSection(&g_tp_lock);
     NtQuerySystemTime(&now);
-    if (status > 0 && (ULONG)status < count && owners[status]) {      /* a handle was signalled: the waits for it are over and call back once each (while it stays signalled) */
-      HANDLE signalled = handles[status];
-      BOOLEAN first = TRUE;
+    const ULONG signalled = (ULONG)(status >= 0x80 ? status - 0x80 : status);      /* (0x80: STATUS_ABANDONED_WAIT_0, a mutex whose owner ended) */
+    if (signalled > 0 && signalled < count) {
+      TP_OBJ_ *w = owners[signalled];
+      if (w->armed && w->held == waited[signalled]) tp_fire_wait(w, 0 /* WAIT_OBJECT_0 */);      /* (unless it was cancelled or set for something else meanwhile) */
+    } else if (status < 0) {      /* a handle that is not one (a file that was closed): the waits for it are given up, not waited for in a loop */
       for (TP_OBJ_ *w = mgr->waits, *next_w; w; w = next_w) {
         next_w = w->next;
-        if (!w->armed || w->handle != signalled) continue;
-        if (!first) { LARGE_INTEGER zero = {0}; if (NtWaitForSingleObject(signalled, FALSE, &zero) != STATUS_SUCCESS) continue; }
-        first = FALSE;
-        w->armed = FALSE; tp_list_remove(&mgr->waits, w); --mgr->count; tp_fire(w, 0 /* WAIT_OBJECT_0 */);
-      }
-    } else if (status < 0 && status != TP_STATUS_TIMEOUT_) {      /* a handle that is not one (closed early): the waits for it are given up, not waited for in a loop */
-      for (TP_OBJ_ *w = mgr->waits, *next_w; w; w = next_w) {
-        next_w = w->next;
+        if (!w->held) continue;
         LARGE_INTEGER zero = {0};
-        if (!w->armed || NtWaitForSingleObject(w->handle, FALSE, &zero) != STATUS_INVALID_HANDLE) continue;
-        w->armed = FALSE; tp_list_remove(&mgr->waits, w); --mgr->count;
+        const NTSTATUS one = NtWaitForSingleObject(w->held->handle, FALSE, &zero);
+        if (one == STATUS_SUCCESS) tp_fire_wait(w, 0);
+        else if (one < 0) { tp_disarm_wait(w); tp_retire(w); }
       }
     }
     for (ULONG i = 1; i < count; ++i) tp_object_unref(owners[i]);
     for (TP_OBJ_ *w = mgr->waits, *next_w; w; w = next_w) {
       next_w = w->next;
-      if (w->armed && w->due != 0 && w->due <= now.QuadPart) { w->armed = FALSE; tp_list_remove(&mgr->waits, w); --mgr->count; tp_fire(w, 0x102 /* WAIT_TIMEOUT */); }
+      if (w->due != 0 && w->due <= now.QuadPart) tp_fire_wait(w, 0x102 /* WAIT_TIMEOUT */);
     }
+    tp_close_retired(mgr);
     for (TP_OBJ_ *t = me == 0 ? g_tp_timers : NULL, *next_t; t; t = next_t) {
       next_t = t->next;
       if (!t->armed || t->due > now.QuadPart) continue;
@@ -541,6 +586,7 @@ static NTSTATUS tp_new_object(ULONG kind, PVOID callback, PVOID context, const T
   object->context = context;
   if (environment) {
     object->finalization = environment->finalization;
+    object->long_function = (environment->flags & 1) != 0;
     TP_CLEANUP_ *group = environment->cleanup_group;
     if (group) {
       object->group = group;
@@ -564,10 +610,10 @@ static void tp_unset(TP_OBJ_ *object) {
   RtlEnterCriticalSection(&g_tp_lock);
   object->set = FALSE;
   if (object->armed) {
-    object->armed = FALSE;
-    if (object->kind == TP_TIMER_) tp_list_remove(&g_tp_timers, object);
-    else { tp_list_remove(&g_tp_mgr[object->mgr].waits, object); --g_tp_mgr[object->mgr].count; }
+    if (object->kind == TP_TIMER_) { object->armed = FALSE; tp_list_remove(&g_tp_timers, object); }
+    else tp_disarm_wait(object);
   }
+  tp_retire(object);
   RtlLeaveCriticalSection(&g_tp_lock);
   tp_wake_mgr(object->kind == TP_TIMER_ ? 0 : object->mgr);
 }
@@ -682,6 +728,7 @@ EXPORT void NTAPI TpDbgGetFreeInfo(PVOID a) { (void)a; }
 EXPORT void NTAPI TpCallbackDetectedUnrecoverableError(PVOID instance) { (void)instance; RtlExitUserProcess(0xC0000409); }
 EXPORT PVOID NTAPI TpCaptureCaller(ULONG type) { (void)type; return NULL; }
 
+static void tp_io_settle(TP_OBJ_ *object, BOOLEAN cancel_pending);
 EXPORT NTSTATUS NTAPI TpAllocCleanupGroup(PVOID *out) {
   TP_CLEANUP_ *group = tp_alloc(sizeof(*group));
   if (!group) return STATUS_NO_MEMORY;
@@ -705,6 +752,7 @@ EXPORT void NTAPI TpReleaseCleanupGroupMembers(PVOID group_, BOOLEAN cancel_pend
     RtlLeaveCriticalSection(&g_tp_lock);
     if (!object) return;
     tp_unset(object);
+    if (object->kind == TP_IO_) tp_io_settle(object, cancel_pending);
     if (cancel_pending) tp_cancel_queued(object);
     tp_wait_finished(object);
     if (object->cancel_callback && !object->released) ((TP_CLEANUP_CANCEL_CALLBACK_)object->cancel_callback)(object->context, cleanup_context);
@@ -761,12 +809,12 @@ EXPORT void NTAPI TpSetTimer(PVOID timer, PLARGE_INTEGER due, LONG period, LONG 
   RtlLeaveCriticalSection(&g_tp_lock);
   tp_wake_manager();
 }
-EXPORT BOOLEAN NTAPI TpSetTimerEx(PVOID timer, PLARGE_INTEGER due, LONG period, LONG window) {      /* TRUE if the timer was set before */
+EXPORT ULONG NTAPI TpSetTimerEx(PVOID timer, PLARGE_INTEGER due, LONG period, LONG window) {      /* TRUE if the timer was set before */
   const BOOLEAN was = ((TP_OBJ_ *)timer)->set;
   TpSetTimer(timer, due, period, window);
   return was;
 }
-EXPORT BOOLEAN NTAPI TpIsTimerSet(PVOID timer) { return ((TP_OBJ_ *)timer)->set; }
+EXPORT ULONG NTAPI TpIsTimerSet(PVOID timer) { return ((TP_OBJ_ *)timer)->set; }
 EXPORT ULONG NTAPI TpTimerOutstandingCallbackCount(PVOID timer) { return (ULONG)((TP_OBJ_ *)timer)->outstanding; }
 EXPORT void NTAPI TpWaitForTimer(PVOID timer, BOOLEAN cancel_pending) { tp_wait_callbacks(timer, cancel_pending); }
 EXPORT void NTAPI TpReleaseTimer(PVOID timer) { tp_release(timer); }
@@ -777,9 +825,20 @@ EXPORT NTSTATUS NTAPI TpAllocWait(PVOID *out, PVOID callback, PVOID context, PVO
   if (NT_SUCCESS(status)) *out = object;
   return status;
 }
-/* Waits for the handle once (or for the timeout: negative = from now, positive = system time, null = no end); null handle: cancels the wait. */
-static NTSTATUS tp_set_wait(TP_OBJ_ *object, HANDLE handle, PLARGE_INTEGER timeout) {
-  if (!handle) { tp_unset(object); return STATUS_SUCCESS; }
+static TP_HELD_ *tp_hold(HANDLE handle) {
+  TP_HELD_ *held = tp_alloc(sizeof(*held));
+  if (!held) return NULL;
+  IO_STATUS_BLOCK iosb;
+  BYTE device[8];
+  held->handle = handle;
+  if (!NT_SUCCESS(NtQueryVolumeInformationFile(handle, &iosb, device, sizeof(device), 4 /* FileFsDeviceInformation: only a file has it */))) {
+    HANDLE copy = NULL;
+    if (NT_SUCCESS(NtDuplicateObject(NtCurrentProcess(), handle, NtCurrentProcess(), &copy, 0, 0, 2 /* DUPLICATE_SAME_ACCESS */))) { held->handle = copy; held->own = TRUE; }
+  }
+  return held;
+}
+/* handle null: the wait goes on for the object it has (a registered wait, after its callback). */
+static NTSTATUS tp_arm_wait(TP_OBJ_ *object, HANDLE handle, PLARGE_INTEGER timeout) {
   tp_init();
   LARGE_INTEGER now;
   NtQuerySystemTime(&now);
@@ -798,9 +857,17 @@ static NTSTATUS tp_set_wait(TP_OBJ_ *object, HANDLE handle, PLARGE_INTEGER timeo
   if (!NT_SUCCESS(status)) return status;
   if (index != 0) status = tp_start_manager(0);      /* (manager 0 looks after the timers: it is there for any callback environment) */
   if (!NT_SUCCESS(status)) return status;
+  TP_HELD_ *held = NULL;
+  if (handle && handle != (HANDLE)(LONG_PTR)-1 && !(held = tp_hold(handle))) return STATUS_NO_MEMORY;
   RtlEnterCriticalSection(&g_tp_lock);
-  if (!object->armed && g_tp_mgr[index].count >= TP_MAX_WAITS) { RtlLeaveCriticalSection(&g_tp_lock); return (NTSTATUS)0xC000009A; }
-  object->handle = handle;
+  if (!object->armed && g_tp_mgr[index].count >= TP_MAX_WAITS) status = (NTSTATUS)0xC000009A;
+  if (!handle && object->released) status = STATUS_INVALID_HANDLE;      /* (ended while its callback ran) */
+  if (!NT_SUCCESS(status)) {
+    RtlLeaveCriticalSection(&g_tp_lock);
+    if (held) { if (held->own) NtClose(held->handle); tp_free(held); }
+    return status;
+  }
+  if (handle) { tp_retire(object); object->held = held; }
   object->due = !timeout ? 0 : (timeout->QuadPart < 0 ? now.QuadPart - timeout->QuadPart : (timeout->QuadPart == 0 ? now.QuadPart : timeout->QuadPart));
   object->set = TRUE;
   if (!object->armed) { object->armed = TRUE; object->mgr = index; tp_list_add(&g_tp_mgr[index].waits, object); ++g_tp_mgr[index].count; }
@@ -808,60 +875,120 @@ static NTSTATUS tp_set_wait(TP_OBJ_ *object, HANDLE handle, PLARGE_INTEGER timeo
   tp_wake_mgr(index);
   return STATUS_SUCCESS;
 }
+/* Waits for the handle once (or for the timeout: negative = from now, positive = system time, null = no end); null handle: cancels the wait. */
+static NTSTATUS tp_set_wait(TP_OBJ_ *object, HANDLE handle, PLARGE_INTEGER timeout) {
+  if (handle) return tp_arm_wait(object, handle, timeout);
+  tp_unset(object);
+  return STATUS_SUCCESS;
+}
 EXPORT void NTAPI TpSetWait(PVOID wait, HANDLE handle, PLARGE_INTEGER timeout) { tp_set_wait(wait, handle, timeout); }
-EXPORT NTSTATUS NTAPI TpSetWaitEx(PVOID wait, HANDLE handle, PLARGE_INTEGER timeout, PVOID reserved) { (void)reserved; return tp_set_wait(wait, handle, timeout); }
+EXPORT ULONG NTAPI TpSetWaitEx(PVOID wait, HANDLE handle, PLARGE_INTEGER timeout, PVOID reserved) {      /* TRUE if the wait was set before, and did not fire */
+  (void)reserved;
+  const BOOLEAN was = ((TP_OBJ_ *)wait)->armed;
+  tp_set_wait(wait, handle, timeout);
+  return was;
+}
 EXPORT void NTAPI TpWaitForWait(PVOID wait, BOOLEAN cancel_pending) { tp_wait_callbacks(wait, cancel_pending); }
 EXPORT void NTAPI TpReleaseWait(PVOID wait) { tp_release(wait); }
 
-/* I/O completion: the file is tied to the port of the pool, a thread takes the packets off it and calls back; the key is the object. */
-static DWORD NTAPI tp_port_thread(PVOID parameter) {
-  TP_POOL_ *pool = parameter;
+/* I/O completion: the files are tied to one port of the process, a thread takes the packets off it and the pool of the object calls back; the key is the object. An operation
+ * that was announced (TpStartAsyncIoOperation) keeps the object until its packet comes, also when the program no longer wants to hear of it. */
+static HANDLE g_tp_io_port;
+static DWORD NTAPI tp_io_thread(PVOID parameter) {
+  (void)parameter;
   for (;;) {
     ULONG_PTR key = 0, context = 0;
     IO_STATUS_BLOCK iosb;
     memset(&iosb, 0, sizeof(iosb));
-    const NTSTATUS status = NtRemoveIoCompletion(pool->port, &key, &context, &iosb, NULL);
-    if (!NT_SUCCESS(status) || !key) continue;
-    TP_OBJ_ *object = (TP_OBJ_ *)key;
-    if (object->started <= 0) continue;      /* (cancelled, or never announced with TpStartAsyncIoOperation) */
-    __sync_fetch_and_sub(&object->started, 1);
-    tp_post(object, context, (ULONG_PTR)iosb.Status, iosb.Information);
+    if (!NT_SUCCESS(NtRemoveIoCompletion(g_tp_io_port, &key, &context, &iosb, NULL))) continue;
+    RtlEnterCriticalSection(&g_tp_lock);
+    TP_OBJ_ *object = g_tp_ios;      /* (a packet that was not announced may come for an object that has gone) */
+    while (object && (ULONG_PTR)object != key) object = object->next;
+    const BOOLEAN wanted = object && object->started > 0, skipped = object && !wanted && object->skipped > 0;
+    if (wanted) {
+      tp_post(object, context, (ULONG_PTR)iosb.Status, iosb.Information);      /* (counted as a callback before it stops being an operation: a waiting thread sees one of them) */
+      if (--object->started == 0) RtlWakeAddressAll((PVOID)&object->started);
+    }
+    if (skipped) --object->skipped;
+    RtlLeaveCriticalSection(&g_tp_lock);
+    if (wanted || skipped) tp_object_unref(object);
   }
   return 0;
 }
-EXPORT NTSTATUS NTAPI TpAllocIoCompletion(PVOID *out, HANDLE file, PVOID callback, PVOID context, PVOID environment) {
-  TP_OBJ_ *object = NULL;
-  NTSTATUS status = tp_new_object(TP_IO_, callback, context, environment, &object);
-  if (!NT_SUCCESS(status)) return status;
-  TP_POOL_ *pool = object->pool;
-  RtlEnterCriticalSection(&pool->lock);
-  if (!pool->port) status = NtCreateIoCompletion(&pool->port, 0x1F0003, NULL, 0);
-  const BOOLEAN start_thread = NT_SUCCESS(status) && !pool->port_thread;
-  if (start_thread) pool->port_thread = 1;
-  RtlLeaveCriticalSection(&pool->lock);
-  if (NT_SUCCESS(status) && start_thread) status = tp_create_thread((PVOID)tp_port_thread, pool, 0);
-  if (NT_SUCCESS(status)) {
-    struct { HANDLE port; PVOID key; } info = {pool->port, object};
-    IO_STATUS_BLOCK iosb;
-    status = NtSetInformationFile(file, &iosb, &info, sizeof(info), 30 /* FileCompletionInformation */);
+/* A port that a thread of ours empties, made when it is first needed. */
+static NTSTATUS tp_make_port(HANDLE *port, PVOID thread) {
+  tp_init();
+  NTSTATUS status = STATUS_SUCCESS;
+  RtlEnterCriticalSection(&g_tp_lock);
+  if (!*port) {
+    status = NtCreateIoCompletion(port, 0x1F0003, NULL, 0);
+    if (NT_SUCCESS(status)) {
+      status = tp_create_thread(thread, NULL, 0);
+      if (!NT_SUCCESS(status)) { NtClose(*port); *port = NULL; }
+    } else *port = NULL;
   }
-  if (!NT_SUCCESS(status)) { tp_release(object); return status; }
+  RtlLeaveCriticalSection(&g_tp_lock);
+  return status;
+}
+static NTSTATUS tp_tie_file(HANDLE file, HANDLE port, PVOID key) {
+  struct { HANDLE port; PVOID key; } info = {port, key};
+  IO_STATUS_BLOCK iosb;
+  return NtSetInformationFile(file, &iosb, &info, sizeof(info), 30 /* FileCompletionInformation */);
+}
+static NTSTATUS tp_alloc_io(PVOID *out, HANDLE file, PVOID callback, PVOID context, PVOID environment, BOOLEAN win32) {
+  NTSTATUS status = tp_make_port(&g_tp_io_port, (PVOID)tp_io_thread);
+  if (!NT_SUCCESS(status)) return status;
+  TP_OBJ_ *object = NULL;
+  status = tp_new_object(TP_IO_, callback, context, environment, &object);
+  if (!NT_SUCCESS(status)) return status;
+  object->win32_io = win32;
   object->handle = file;
+  RtlEnterCriticalSection(&g_tp_lock);
+  tp_list_add(&g_tp_ios, object);
+  RtlLeaveCriticalSection(&g_tp_lock);
+  status = tp_tie_file(file, g_tp_io_port, object);
+  if (!NT_SUCCESS(status)) { tp_release(object); return status; }
   *out = object;
   return STATUS_SUCCESS;
 }
+EXPORT NTSTATUS NTAPI TpAllocIoCompletion(PVOID *out, HANDLE file, PVOID callback, PVOID context, PVOID environment) { return tp_alloc_io(out, file, callback, context, environment, FALSE); }
+/* For kernel32's CreateThreadpoolIo: the callback takes an error code and a length. *port is where the completions of the calls that kernel32 itself finishes go. */
+EXPORT NTSTATUS NTAPI TcosTpAllocWin32Io(PVOID *out, HANDLE file, PVOID callback, PVOID context, PVOID environment, HANDLE *port) {
+  const NTSTATUS status = tp_alloc_io(out, file, callback, context, environment, TRUE);
+  *port = g_tp_io_port;
+  return status;
+}
 /* The program is about to start an operation on the file: its completion is a callback. */
-EXPORT void NTAPI TpStartAsyncIoOperation(PVOID io) { __sync_fetch_and_add(&((TP_OBJ_ *)io)->started, 1); }
-EXPORT void NTAPI TpCancelAsyncIoOperation(PVOID io) { __sync_fetch_and_sub(&((TP_OBJ_ *)io)->started, 1); }
-EXPORT void NTAPI TpWaitForIoCompletion(PVOID io, BOOLEAN cancel_pending) {
+EXPORT void NTAPI TpStartAsyncIoOperation(PVOID io) {
   TP_OBJ_ *object = io;
-  if (cancel_pending) __sync_lock_test_and_set(&object->started, 0);      /* (the operations that have not completed will not call back; those under way are not cancelled) */
-  while (object->started > 0) {      /* operations that were started and have not reached the port yet */
-    LARGE_INTEGER step;
-    step.QuadPart = -10000;
-    NtDelayExecution(FALSE, &step);
+  tp_object_ref(object);
+  RtlEnterCriticalSection(&g_tp_lock);
+  ++object->started;
+  RtlLeaveCriticalSection(&g_tp_lock);
+}
+/* The operation failed at once: no completion will come. */
+EXPORT void NTAPI TpCancelAsyncIoOperation(PVOID io) {
+  TP_OBJ_ *object = io;
+  RtlEnterCriticalSection(&g_tp_lock);
+  const BOOLEAN announced = object->started > 0;
+  if (announced && --object->started == 0) RtlWakeAddressAll((PVOID)&object->started);
+  RtlLeaveCriticalSection(&g_tp_lock);
+  if (announced) tp_object_unref(object);
+}
+/* Waits for the completions of the operations that were announced, or (cancel_pending) lets go of them: they go on, but do not call back. */
+static void tp_io_settle(TP_OBJ_ *object, BOOLEAN cancel_pending) {
+  if (cancel_pending) {
+    RtlEnterCriticalSection(&g_tp_lock);
+    object->skipped += object->started;
+    object->started = 0;
+    RtlWakeAddressAll((PVOID)&object->started);
+    RtlLeaveCriticalSection(&g_tp_lock);
   }
-  tp_wait_callbacks(object, cancel_pending);
+  for (LONG seen; (seen = object->started) > 0;) RtlWaitOnAddress(&object->started, &seen, sizeof(seen), NULL);
+}
+EXPORT void NTAPI TpWaitForIoCompletion(PVOID io, BOOLEAN cancel_pending) {
+  tp_io_settle(io, cancel_pending);
+  tp_wait_callbacks(io, cancel_pending);
 }
 EXPORT void NTAPI TpReleaseIoCompletion(PVOID io) { tp_release(io); }
 
@@ -941,7 +1068,7 @@ static void tp_rtl_callback(TP_OBJ_ *object, TP_TASK_ *task) {
       if (!(r->flags & WT_EXECUTEONLYONCE_) && !object->released) {      /* a wait that is not for once is set again, with the same timeout */
         LARGE_INTEGER timeout;
         timeout.QuadPart = -(LONGLONG)(LONG)(ULONG_PTR)object->period * 10000;
-        tp_set_wait(object, object->handle, (ULONG)object->period == 0xFFFFFFFFu ? NULL : &timeout);
+        tp_arm_wait(object, NULL, (ULONG)object->period == 0xFFFFFFFFu ? NULL : &timeout);
       }
       break;
     }
@@ -949,37 +1076,37 @@ static void tp_rtl_callback(TP_OBJ_ *object, TP_TASK_ *task) {
 }
 
 EXPORT NTSTATUS NTAPI RtlQueueWorkItem(PVOID function, PVOID context, ULONG flags) {
-  (void)flags;
   TP_OBJ_ *object = NULL;
   NTSTATUS status = tp_new_object(TP_SIMPLE_, function, context, NULL, &object);
   if (!NT_SUCCESS(status)) return status;
   TP_RTL_ *r = tp_alloc(sizeof(*r));
   if (!r) { tp_release(object); return STATUS_NO_MEMORY; }
   r->kind = TP_RTL_WORK_;
+  object->long_function = (flags & 0x10 /* WT_EXECUTELONGFUNCTION */) != 0;
   r->function = function;
   object->rtl = r;
   if (!tp_post(object, 0, 0, 0)) { status = STATUS_NO_MEMORY; tp_release(object); }
   return status;
 }
+/* A file's completions call a function (error, bytes, overlapped), on the thread that takes them off the port; the key is the function. */
+typedef VOID (NTAPI *OVERLAPPED_ROUTINE_)(ULONG error, ULONG bytes, PVOID overlapped);
+static HANDLE g_tp_callback_port;
+static DWORD NTAPI tp_callback_port_thread(PVOID parameter) {
+  (void)parameter;
+  for (;;) {
+    ULONG_PTR key = 0, context = 0;
+    IO_STATUS_BLOCK iosb;
+    memset(&iosb, 0, sizeof(iosb));
+    if (!NT_SUCCESS(NtRemoveIoCompletion(g_tp_callback_port, &key, &context, &iosb, NULL)) || !key) continue;
+    const BOOLEAN ok = iosb.Status == STATUS_SUCCESS;
+    ((OVERLAPPED_ROUTINE_)key)(ok ? 0 : RtlNtStatusToDosError(iosb.Status), ok ? (ULONG)iosb.Information : 0, (PVOID)context);
+  }
+  return 0;
+}
 EXPORT NTSTATUS NTAPI RtlSetIoCompletionCallback(HANDLE file, PVOID function, ULONG flags) {
   (void)flags;
-  static HANDLE port;
-  static volatile LONG started;
-  tp_init();
-  RtlEnterCriticalSection(&g_tp_lock);
-  NTSTATUS status = STATUS_SUCCESS;
-  if (!port) status = NtCreateIoCompletion(&port, 0x1F0003, NULL, 0);
-  RtlLeaveCriticalSection(&g_tp_lock);
-  if (!NT_SUCCESS(status)) return status;
-  if (!__sync_lock_test_and_set(&started, 1)) {
-    TP_POOL_ *pool = tp_default_pool();
-    pool->port = port;
-    status = tp_create_thread((PVOID)tp_port_thread, pool, 0);
-    if (!NT_SUCCESS(status)) return status;
-  }
-  struct { HANDLE port; PVOID key; } info = {port, function};
-  IO_STATUS_BLOCK iosb;
-  return NtSetInformationFile(file, &iosb, &info, sizeof(info), 30);
+  const NTSTATUS status = tp_make_port(&g_tp_callback_port, (PVOID)tp_callback_port_thread);
+  return NT_SUCCESS(status) ? tp_tie_file(file, g_tp_callback_port, function) : status;
 }
 
 /* Timer queues: a queue is the list of its timers (the default queue is the handle NULL). */
