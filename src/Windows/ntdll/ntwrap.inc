@@ -89,8 +89,11 @@ EXPORT NTSTATUS NTAPI NtReadFileScatter(HANDLE file, HANDLE event, PVOID apc, PV
 EXPORT NTSTATUS NTAPI NtWriteFileGather(HANDLE file, HANDLE event, PVOID apc, PVOID apc_context, PIO_STATUS_BLOCK iosb, const ULONGLONG *segments, ULONG length, PLARGE_INTEGER offset, PULONG key) {
   return wrap_scatter(TRUE, file, event, apc, apc_context, iosb, segments, length, offset, key);
 }
+/* NtNotifyChangeDirectoryFileEx: DirectoryNotifyInformation (1) is NtNotifyChangeDirectoryFile's FILE_NOTIFY_INFORMATION. The extended classes (2, 3: records with the
+ * file's times, size, attributes and ids) are not made by the kernel's watches, which keep only the action and the name: they are refused rather than answered in the
+ * wrong layout. */
 EXPORT NTSTATUS NTAPI NtNotifyChangeDirectoryFileEx(HANDLE file, HANDLE event, PVOID apc, PVOID apc_context, PIO_STATUS_BLOCK iosb, PVOID buffer, ULONG length, ULONG filter, ULONG flags, ULONG information_class) {
-  (void)information_class;
+  if (information_class != 1) return STATUS_INVALID_INFO_CLASS;
   return NtNotifyChangeDirectoryFile(file, event, apc, apc_context, iosb, buffer, length, filter, (flags & 1) != 0);
 }
 

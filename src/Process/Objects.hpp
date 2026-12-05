@@ -23,6 +23,7 @@
 #include "Process/ObjectPath.hpp"
 #include "Process/IoRequest.hpp"
 #include "Utility/ArrayView.hpp"
+#include "Utility/ByteBuffer.hpp"
 #include "Utility/SharedPointer.hpp"
 #include "Utility/StringView.hpp"
 
@@ -397,18 +398,38 @@ class ObjectManager {
   void notify_entry_renamed(StringView old_path, StringView new_path, uint32_t filter_mask);
   // The first call of ReadDirectoryChangesW on a handle decides if the watch keeps what changed (a call with no buffer only ever learns that something did: STATUS_NOTIFY_ENUM_DIR).
   void watch_set_want_data(uint32_t id, bool want_data);
-  // The watch's overflow flag and whether it keeps data; the overflow flag is cleared when `clear`. False if `id` is not a change-notification handle.
-  bool take_watch_state_locked(uint32_t id, bool* overflow, bool* want_data, bool clear);
-  // An overlapped ReadDirectoryChangesW request that a thread of the program waits for (kernel32 has one for each): it is armed (watch_wait_begin) when it is made, and
-  // while one is, a change leaves the watch owing an acknowledgement, which that thread gives (watch_ack) once it has completed the request. Whoever made the change waits for
-  // it, so that the OVERLAPPED is complete when the call that changed the directory returns.
-  void watch_wait_begin(uint32_t id);
-  void watch_ack(uint32_t id);
-  bool watches_delivered_locked();
-  void watches_forgive_locked();
-  // Takes every record a ReadDirectoryChangesW-backed watch has queued (up to `capacity` of them) as parallel arrays; the watch's queue is cleared. False if `id`
-  // is not a change-notification handle. Returns how many were taken in *count (0 with no error: nothing was queued).
+
+  // --- the watch of a directory handle (NtNotifyChangeDirectoryFile, ReadDirectoryChangesW). Made on the handle's first call with that call's filter and subtree flag,
+  // and kept for the rest of the file object's life, as NT keeps its notify structure: it queues what changes from then on, between calls too. Its object also stands
+  // for the file object's own signalled state (what a wait on the directory handle sees): signalled while no call is under way, reset when a call starts, set when a
+  // call that has no event of its own ends. The calls that cannot be answered at once are I/O requests (IoRequest.hpp) queued on the watch, oldest first; the first
+  // change completes the oldest with everything queued.
+  static constexpr uint32_t kStatusNotifyCleanup = 0x10Bu, kStatusNotifyEnumDir = 0x10Cu, kStatusDeletePending = 0xC0000056u, kStatusPending = 0x103u;
+  Created create_directory_watch(StringView path, bool watch_subtree, uint32_t filter);
+  void watch_file_reset_locked(uint32_t id);
+  void watch_file_signal(uint32_t id);
+  void watch_file_signal_locked(uint32_t id);
+  // What a call with a buffer of `length` bytes is answered with now: kStatusPending if nothing has changed since the last call; STATUS_NOTIFY_ENUM_DIR (nothing in
+  // *data) if more changed than the watch could keep, than fits in `length`, or the call has no buffer; STATUS_DELETE_PENDING once the directory itself is gone (after
+  // what changed before); STATUS_NOTIFY_CLEANUP once its handle is closed; or success, with the FILE_NOTIFY_INFORMATION records in *data (allocated: hand it to an
+  // I/O request or let go of it with release_bytes) and their length in *information. What is answered is taken from the watch.
+  uint32_t watch_take_notify_locked(uint32_t id, uint32_t length, ByteView* data, uint64_t* information);
+  // Queues a request (made by io_new_request) on the watch; it completes with the next change. False if there is no room for it (its references are not taken then).
+  bool watch_pend_locked(uint32_t id, const io::IoRequest& request);
+  // Ends the pending requests on the watch made by `owner` (0: any process), by `thread` (0: any thread) and, if `status_block` is not 0, with that IO_STATUS_BLOCK,
+  // with `status`. How many there were.
+  uint32_t watch_cancel_locked(uint32_t id, uint64_t owner, uint64_t thread, uint64_t status_block, uint32_t status);
+  // The last handle of the file object is closed (its cleanup): the pending requests end with STATUS_NOTIFY_CLEANUP, as do calls that wait for the watch in the
+  // kernel (they hold a reference of it, so it stays until they have seen that).
+  void watch_cleanup(uint32_t id);
+  void release_bytes(ByteView& data);
   struct WatchRecord { uint32_t action = 0; char name[kWatchNameBytes] = {}; uint32_t name_size = 0; bool directory = false; uint32_t rename = 0; };      // (directory: what changed is one; rename: not 0 for the records of a rename, the same number for the old and the new name wherever they are told)
+  // FILE_NOTIFY_INFORMATION { ULONG NextEntryOffset; ULONG Action; ULONG FileNameLength (bytes); WCHAR FileName[]; } for each record, each starting on a 4-byte
+  // boundary, the last one with NextEntryOffset 0 and not padded. False if they do not fit in `limit` bytes (*out is left empty) or memory is short. A record whose
+  // name is not UTF-8 is left out.
+  static bool format_notify_records(ArrayView<const WatchRecord> records, uint64_t limit, ByteBuffer* out, bool* fits);
+  // Takes every record a watch has queued (up to `capacity` of them) as parallel arrays; the watch's queue is cleared. False if `id`
+  // is not a change-notification handle. Returns how many were taken in *count (0 with no error: nothing was queued).
   bool take_watch_records(uint32_t id, WatchRecord* out, uint32_t capacity, uint32_t* count);
   // The same for a caller that holds the system lock already (the attempt of wait_until); the mutex is not recursive.
   bool take_watch_records_locked(uint32_t id, WatchRecord* out, uint32_t capacity, uint32_t* count);
@@ -604,13 +625,15 @@ class ObjectManager {
     uint32_t filter = 0;
     WatchRecord records[kMaxWatchRecords];      // a ring, oldest first: ReadDirectoryChangesW's own queue (a plain FindFirstChangeNotification watch never drains it)
     uint32_t record_head = 0, record_count = 0;
-    bool overflow = false, want_data = true, owes_ack = false;
+    bool overflow = false, want_data = true;
     bool removed = false;      // the watched directory itself was removed
-    uint32_t waiters = 0;
+    bool file_object = false;  // the watch of a directory handle (create_directory_watch): its object is the file object's signalled state
+    bool cleaned_up = false;   // its handle was closed (watch_cleanup)
     uint32_t event_object = 0;      // a registry watch of the kernel: the event it signals once (0: none), and the process it belongs to
     uint64_t owner = 0;
   };
   void free_watch_locked(Object& o);
+  void watch_complete_locked(uint32_t id);      // a directory handle's watch has news: its oldest pending requests are answered
 
   struct Mailslot;
   Mailslot* mailslot_of(uint32_t id);      // (locked)

@@ -313,7 +313,10 @@ bool ProcessFiles::close(uint64_t slot) {
   if (closing.object && closing.object.use_count() == 1 && closing.object->io_port != 0)
     if (ObjectManager* objects = system_objects()) objects->release_internal(closing.object->io_port);      // the port it was tied to
   if (closing.object && closing.object.use_count() == 1 && closing.object->change_watch != 0)
-    if (ObjectManager* objects = system_objects()) objects->release(closing.object->change_watch);      // ReadDirectoryChangesW's own watch goes with the handle
+    if (ObjectManager* objects = system_objects()) {      // the directory handle's watch goes with it; what still waits on it ends with STATUS_NOTIFY_CLEANUP
+      objects->watch_cleanup(closing.object->change_watch);
+      objects->release(closing.object->change_watch);
+    }
   if (closing.object && closing.object.use_count() == 1 && closing.object->delete_on_close) {
     String path(*allocator_), virtual_path(*allocator_);
     virtual_path.assign(closing.object->path.view());

@@ -17,6 +17,7 @@
  */
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -35,6 +36,7 @@
 #include "Process/ProcessFiles.hpp"
 #include "Process/Syscall.hpp"
 #include "Process/WindowsSyscalls.hpp"
+#include "Utility/ByteBuffer.hpp"
 
 using namespace process;
 using filesystem::DirectoryEntry;
@@ -837,6 +839,222 @@ static void test_read_directory_changes() {
   set_system_objects(nullptr);
 }
 
+// NtNotifyChangeDirectoryFile on a handle opened for overlapped use: a call with nothing to report is a pending I/O request on the handle's watch, completed by the
+// next change (its IO_STATUS_BLOCK and buffer written when the process next makes a call), with the event or the file object set; cancelled by NtCancelIoFile; ended
+// with STATUS_NOTIFY_CLEANUP when the handle is closed; reported to the handle's completion port. As Wine's ntdll change test and Windows have it.
+static uint32_t make_dir_closed(NtRig& rig, const char* name) {
+  const uint64_t at = rig.alloc(8);
+  const uint32_t status = rig.call(WindowsSyscallNumber::NtCreateFile, at, 0x80100000u, rig.attributes(name), rig.alloc(16), {0, 0x80, 7, 2, 1, 0, 0});
+  if (status == 0) rig.call(WindowsSyscallNumber::NtClose, rig.u64(at));
+  return status;
+}
+static void test_directory_requests() {
+  filesystem::RamFileSystem fs(A);
+  populate(fs);
+  static NoWaitSync sync;
+  ObjectManager objects(sync);
+  objects.set_allocator(&A);
+  set_system_objects(&objects);
+  NtRig rig(fs);
+  const uint32_t kGenericRead = 0x80000000u, kSync = 0x100000, kPending = 0x103, kTimeout = 0x102;
+  const uint32_t kFilter = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x100;
+  CHECK(make_dir_closed(rig, "\\??\\C:\\boo") == 0);
+  NtRig::Opened dir = rig.create("\\??\\C:\\boo", kGenericRead | kSync, 1 /* FILE_OPEN */, 1 /* FILE_DIRECTORY_FILE, no FILE_SYNCHRONOUS_IO_*: overlapped */);
+  CHECK(dir.status == 0);
+  const uint64_t event_at = rig.alloc(8);
+  CHECK(rig.call(WindowsSyscallNumber::NtCreateEvent, event_at, 0x1F0003, 0, 1 /* synchronization */, {0}) == 0);
+  const uint64_t event = rig.u64(event_at);
+  auto ready = [&](uint64_t h) { return rig.call(WindowsSyscallNumber::NtWaitForSingleObject, h, 0, rig.offset(0)) == 0; };
+  auto status_of = [&](uint64_t iosb) { return uint32_t(rig.u64(iosb)); };
+  auto make_dir = [&](const char* name) {      // (closed again: a directory that is open is only removed when its last handle goes)
+    const uint64_t at = rig.alloc(8);
+    const uint32_t status = rig.call(WindowsSyscallNumber::NtCreateFile, at, kGenericRead | kSync, rig.attributes(name), rig.alloc(16), {0, 0x80, 7, 2, 1, 0, 0});
+    if (status == 0) rig.call(WindowsSyscallNumber::NtClose, rig.u64(at));
+    return status;
+  };
+  auto remove = [&](const char* name) { return rig.call(WindowsSyscallNumber::NtDeleteFile, rig.attributes(name)); };
+  const uint64_t iosb = rig.alloc(16), iosb2 = rig.alloc(16), iosb3 = rig.alloc(16), buffer = rig.alloc(0x1000);
+  auto notify = [&](uint64_t h, uint64_t ev, uint64_t status_block, uint64_t buf, uint64_t length, uint64_t filter) {
+    return rig.call(WindowsSyscallNumber::NtNotifyChangeDirectoryFile, h, ev, 0, 0, {status_block, buf, length, filter, 0});
+  };
+
+  // parameters: no IO_STATUS_BLOCK, a filter of 0 or with unknown bits, a handle that is not a directory
+  CHECK(notify(0, 0, 0, 0, 0, 0) == 0xC0000005u);
+  CHECK(notify(dir.handle, 0, iosb, 0, 0, 0) == 0xC000000Du);
+  rig.put64(iosb, 1); rig.put64(iosb + 8, 1);
+  CHECK(notify(dir.handle, event, iosb, buffer, 0x1000, 0xFFFFFFFFu) == 0xC000000Du);
+  CHECK(rig.u64(iosb) == 1 && rig.u64(iosb + 8) == 1);      // (an invalid call writes nothing)
+  NtRig::Opened file = rig.create("\\??\\C:\\boo.txt", kGenericRead, 2, 0x20);
+  CHECK(file.status == 0);
+  CHECK(notify(file.handle, 0, iosb, buffer, 0x1000, kFilter) == 0xC000000Du);
+  rig.call(WindowsSyscallNumber::NtClose, file.handle);
+
+  // with an event: pending, nothing written; the change completes it; the event is set and the file object is not (a call was under way and had an event)
+  CHECK(ready(dir.handle));      // (no call under way yet)
+  rig.put64(iosb, 0x01234567); rig.put64(iosb + 8, 0x12345678);
+  CHECK(notify(dir.handle, event, iosb, buffer, 0x1000, kFilter) == kPending);
+  CHECK(rig.u64(iosb) == 0x01234567 && rig.u64(iosb + 8) == 0x12345678);
+  CHECK(!ready(event) && !ready(dir.handle));
+  CHECK(make_dir("\\??\\C:\\boo\\hoo") == 0);
+  CHECK(ready(event));
+  CHECK(!ready(dir.handle));
+  CHECK(status_of(iosb) == 0 && rig.u64(iosb + 8) == 0x12);
+  std::vector<NotifyRecord> records = notify_records(rig, buffer, 0x12);
+  CHECK(records.size() == 1 && records[0].action == 1 && records[0].name == "hoo");
+
+  // without an event: the file object is reset by the call and set when it completes; no buffer means STATUS_NOTIFY_ENUM_DIR
+  rig.put64(iosb, 1); rig.put64(iosb + 8, 1);
+  CHECK(notify(dir.handle, 0, iosb, 0, 0, kFilter) == kPending);
+  CHECK(rig.u64(iosb) == 1 && !ready(dir.handle));
+  CHECK(remove("\\??\\C:\\boo\\hoo") == 0);
+  CHECK(ready(dir.handle) && ready(dir.handle));      // (manual: it stays set)
+  CHECK(status_of(iosb) == 0x10Cu && rig.u64(iosb + 8) == 0);
+
+  // a change made between calls is kept and answers the next call at once
+  CHECK(make_dir("\\??\\C:\\boo\\hoo") == 0);
+  CHECK(notify(dir.handle, 0, iosb, buffer, 0x1000, kFilter) == 0);
+  CHECK(status_of(iosb) == 0 && rig.u64(iosb + 8) == 0x12);
+  records = notify_records(rig, buffer, 0x12);
+  CHECK(records.size() == 1 && records[0].action == 1 && records[0].name == "hoo");
+  CHECK(ready(dir.handle));
+
+  // two requests: the oldest gets the change, the other stays pending
+  CHECK(notify(dir.handle, 0, iosb, buffer, 0x1000, kFilter) == kPending);
+  CHECK(notify(dir.handle, 0, iosb2, buffer + 0x800, 0x800, kFilter) == kPending);
+  CHECK(remove("\\??\\C:\\boo\\hoo") == 0);
+  CHECK(status_of(iosb) == 0 && rig.u64(iosb + 8) == 0x12 && notify_records(rig, buffer, 0x12)[0].action == 2);
+  rig.put64(iosb2, 0x01234567);
+  CHECK(make_dir("\\??\\C:\\boo\\hoo") == 0);
+  CHECK(status_of(iosb2) == 0 && rig.u64(iosb2 + 8) == 0x12 && notify_records(rig, buffer + 0x800, 0x12)[0].action == 1);
+
+  // NtCancelIoFile ends this thread's requests with STATUS_CANCELLED
+  rig.put64(iosb, 0x01234567); rig.put64(iosb + 8, 0x12345678);
+  rig.put64(iosb2, 0x01234567); rig.put64(iosb2 + 8, 0x12345678);
+  CHECK(notify(dir.handle, 0, iosb, buffer, 0x1000, kFilter) == kPending);
+  CHECK(notify(dir.handle, 0, iosb2, buffer, 0x1000, kFilter) == kPending);
+  rig.put64(iosb3, 0x111111); rig.put64(iosb3 + 8, 0x222222);
+  CHECK(rig.call(WindowsSyscallNumber::NtCancelIoFile, dir.handle, iosb3) == 0);
+  CHECK(status_of(iosb) == 0xC0000120u && rig.u64(iosb + 8) == 0);
+  CHECK(status_of(iosb2) == 0xC0000120u && rig.u64(iosb2 + 8) == 0);
+  CHECK(status_of(iosb3) == 0 && rig.u64(iosb3 + 8) == 0);
+  // NtCancelIoFileEx with nothing to cancel: STATUS_NOT_FOUND
+  CHECK(rig.call(WindowsSyscallNumber::NtCancelIoFileEx, dir.handle, 0, iosb3) == 0xC0000225u);
+
+  // a completion port tied to the handle hears of the call (key, context)
+  const uint64_t port_at = rig.alloc(8);
+  CHECK(rig.call(WindowsSyscallNumber::NtCreateIoCompletion, port_at, 0x1F0003, 0, 0) == 0);
+  const uint64_t port = rig.u64(port_at), info = rig.alloc(16);
+  rig.put64(info, port); rig.put64(info + 8, 0x77);
+  CHECK(rig.call(WindowsSyscallNumber::NtSetInformationFile, dir.handle, rig.alloc(16), info, 16, {30 /* FileCompletionInformation */}) == 0);
+  CHECK(rig.call(WindowsSyscallNumber::NtNotifyChangeDirectoryFile, dir.handle, 0, 0, 0x5150, {iosb, buffer, 0x1000, kFilter, 0}) == kPending);
+  CHECK(remove("\\??\\C:\\boo\\hoo") == 0);
+  const uint64_t key_at = rig.alloc(8), context_at = rig.alloc(8), port_iosb = rig.alloc(16);
+  CHECK(rig.call(WindowsSyscallNumber::NtRemoveIoCompletion, port, key_at, context_at, port_iosb, {rig.offset(0)}) == 0);
+  CHECK(rig.u64(key_at) == 0x77 && rig.u64(context_at) == 0x5150 && status_of(port_iosb) == 0 && rig.u64(port_iosb + 8) == 0x12);
+  CHECK(rig.call(WindowsSyscallNumber::NtRemoveIoCompletion, port, key_at, context_at, port_iosb, {rig.offset(0)}) == kTimeout);
+
+  // closing the handle ends what is pending with STATUS_NOTIFY_CLEANUP; the handle is then gone
+  rig.put64(iosb, 0x01234567);
+  CHECK(rig.call(WindowsSyscallNumber::NtNotifyChangeDirectoryFile, dir.handle, 0, 0, 0x5151, {iosb, buffer, 0x1000, kFilter, 0}) == kPending);
+  CHECK(rig.call(WindowsSyscallNumber::NtClose, dir.handle) == 0);
+  CHECK(status_of(iosb) == 0x10Bu && rig.u64(iosb + 8) == 0);
+  CHECK(rig.call(WindowsSyscallNumber::NtRemoveIoCompletion, port, key_at, context_at, port_iosb, {rig.offset(0)}) == 0);
+  CHECK(rig.u64(context_at) == 0x5151 && status_of(port_iosb) == 0x10Bu);
+  rig.put64(iosb3, 0x111111);
+  CHECK(rig.call(WindowsSyscallNumber::NtCancelIoFile, dir.handle, iosb3) == 0xC0000008u);
+  CHECK(rig.u64(iosb3) == 0x111111);
+
+  // the watched directory itself removed: what was queued first, then STATUS_DELETE_PENDING
+  NtRig::Opened gone = rig.create("\\??\\C:\\boo", kGenericRead | kSync | 0x10000 /* DELETE */, 1, 1);
+  CHECK(gone.status == 0);
+  CHECK(notify(gone.handle, 0, iosb, buffer, 0x1000, kFilter) == kPending);
+  CHECK(rig.call(WindowsSyscallNumber::NtSetInformationFile, gone.handle, rig.alloc(16), rig.offset(1), 1, {13 /* FileDispositionInformation */}) == 0);
+  CHECK(rig.call(WindowsSyscallNumber::NtClose, gone.handle) == 0);      // (the last handle: the directory goes, and so does the watch, with STATUS_NOTIFY_CLEANUP)
+  CHECK(status_of(iosb) == 0x10Bu);
+
+  // a handle whose first call had no buffer keeps no names: later calls with a buffer are answered STATUS_NOTIFY_ENUM_DIR too
+  NtRig::Opened bare = rig.create("\\??\\C:", kGenericRead | kSync, 1, 1);
+  CHECK(bare.status == 0);
+  CHECK(notify(bare.handle, 0, iosb, 0, 0, kFilter) == kPending);
+  CHECK(make_dir("\\??\\C:\\bare") == 0);
+  CHECK(status_of(iosb) == 0x10Cu);
+  CHECK(notify(bare.handle, 0, iosb, buffer, 0x1000, kFilter) == kPending);
+  CHECK(remove("\\??\\C:\\bare") == 0);
+  CHECK(status_of(iosb) == 0x10Cu && rig.u64(iosb + 8) == 0);
+  rig.call(WindowsSyscallNumber::NtClose, bare.handle);
+
+  rig.call(WindowsSyscallNumber::NtClose, event);
+  rig.call(WindowsSyscallNumber::NtClose, port);
+  set_system_objects(nullptr);
+}
+
+// FILE_NOTIFY_INFORMATION records: offsets, 4-byte alignment, the last one unpadded, a limit that does not hold them all, a name that is not UTF-8, and flipped bits.
+static void test_notify_record_format() {
+  using Record = ObjectManager::WatchRecord;
+  auto record = [](uint32_t action, const char* name) {
+    Record r;
+    r.action = action;
+    r.name_size = uint32_t(strlen(name));
+    memcpy(r.name, name, r.name_size);
+    return r;
+  };
+  auto le32 = [](const ByteBuffer& b, uint64_t at) { ConstByteView v = b.view(); return uint32_t(v[at]) | uint32_t(v[at + 1]) << 8 | uint32_t(v[at + 2]) << 16 | uint32_t(v[at + 3]) << 24; };
+  Record records[3] = {record(1, "hoo"), record(4, "a\xC3\xA9"), record(5, "bb")};
+  {
+    ByteBuffer out(A);
+    bool fits = false;
+    CHECK(ObjectManager::format_notify_records(ArrayView<const Record>(records, 3), 4096, &out, &fits) && fits);
+    // "hoo": 12 + 6 = 18, padded to 20; "aé": 12 + 4 = 16; "bb": 12 + 4 = 16 (last, unpadded)
+    CHECK(out.size() == 20 + 16 + 16);
+    CHECK(le32(out, 0) == 20 && le32(out, 4) == 1 && le32(out, 8) == 6);
+    CHECK(le32(out, 20) == 16 && le32(out, 24) == 4 && le32(out, 28) == 4 && out.view()[32] == 'a' && out.view()[34] == 0xE9);
+    CHECK(le32(out, 36) == 0 && le32(out, 40) == 5 && le32(out, 44) == 4);
+  }
+  {      // a limit that does not hold them all: nothing, and "does not fit"
+    ByteBuffer out(A);
+    bool fits = true;
+    CHECK(ObjectManager::format_notify_records(ArrayView<const Record>(records, 3), 51, &out, &fits) && !fits && out.size() == 0);
+    CHECK(ObjectManager::format_notify_records(ArrayView<const Record>(records, 3), 52, &out, &fits) && fits && out.size() == 52);
+    out.clear();
+    CHECK(ObjectManager::format_notify_records(ArrayView<const Record>(records, 1), 17, &out, &fits) && !fits && out.size() == 0);
+    CHECK(ObjectManager::format_notify_records(ArrayView<const Record>(records, 1), 18, &out, &fits) && fits && out.size() == 18);
+  }
+  {      // a name that is not UTF-8 is left out, and the chain closes over it
+    Record bad[3] = {record(1, "x"), record(2, "\xC3"), record(3, "y")};
+    ByteBuffer out(A);
+    bool fits = false;
+    CHECK(ObjectManager::format_notify_records(ArrayView<const Record>(bad, 3), 4096, &out, &fits) && fits);
+    CHECK(out.size() == 16 + 14 && le32(out, 0) == 16 && le32(out, 16) == 0 && le32(out, 20) == 3);
+  }
+  {      // flipped bits in names and sizes never read or write outside the records, and every chain stays inside what was made
+    uint32_t seed = 12345;
+    for (int round = 0; round < 2000; ++round) {
+      Record r[4] = {record(1, "alpha"), record(2, "b\xE2\x82\xAC"), record(3, "gamma\\delta"), record(5, "z")};
+      for (int k = 0; k < 6; ++k) {
+        seed = seed * 1103515245u + 12345u;
+        Record& t = r[(seed >> 8) % 4];
+        const uint32_t bit = (seed >> 12) % (8 * 16);
+        t.name[bit / 8] = char(uint8_t(t.name[bit / 8]) ^ (1u << (bit % 8)));
+        if ((seed >> 20) % 8 == 0) t.name_size = (seed >> 23) % (ObjectManager::kWatchNameBytes + 8);      // (also a size past the name: refused)
+      }
+      ByteBuffer out(A);
+      bool fits = false;
+      const uint64_t limit = (seed >> 3) % 160;
+      CHECK(ObjectManager::format_notify_records(ArrayView<const Record>(r, 4), limit, &out, &fits));
+      CHECK(out.size() <= limit);
+      for (uint64_t at = 0; out.size() != 0;) {
+        CHECK(at + 12 <= out.size());
+        if (at + 12 > out.size()) break;
+        CHECK(at + 12 + le32(out, at + 8) <= out.size());
+        const uint32_t next = le32(out, at);
+        if (next == 0) { CHECK(at + 12 + le32(out, at + 8) == out.size()); break; }
+        CHECK(next % 4 == 0 && next >= 12);
+        at += next;
+      }
+    }
+  }
+}
+
 static void test_mailslots() {
   filesystem::RamFileSystem fs(A);
   populate(fs);
@@ -1334,6 +1552,8 @@ int main() {
   test_windows_files();
   test_change_notifications();
   test_read_directory_changes();
+  test_directory_requests();
+  test_notify_record_format();
   test_mailslots();
   test_hostile_arguments();
   CHECK(A.live == 0);

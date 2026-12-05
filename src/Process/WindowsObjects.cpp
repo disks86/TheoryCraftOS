@@ -429,6 +429,11 @@ bool resolve(Process& p, uint64_t handle, Waitable* w) {
   }
   if (k == DescriptorKind::Pipe) { w->type = Waitable::Pipe; w->thread = slot; return true; }      // (a pipe handle is signalled, as a file object with no call under way is)
   if (k == DescriptorKind::Mailslot) { w->type = Waitable::Mailslot; w->thread = slot; return true; }
+  if (k == DescriptorKind::Directory) if (const OpenObject* o = p.files().object(slot); o && o->change_watch != 0) {      // a directory with a watch: its object is the file object's state
+    w->type = Waitable::Object;      // (reset while NtNotifyChangeDirectoryFile is under way, set when one without an event of its own ends)
+    w->object = o->change_watch;
+    return true;
+  }
   if (k == DescriptorKind::File || k == DescriptorKind::Directory || k == DescriptorKind::ConsoleInput || k == DescriptorKind::ConsoleOutput || k == DescriptorKind::ConsoleError ||
       k == DescriptorKind::Null || k == DescriptorKind::Zero || k == DescriptorKind::Random) {      // a file object is signalled when no call on it is under way
     w->type = Waitable::Always;

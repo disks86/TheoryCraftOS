@@ -40,7 +40,7 @@ constexpr uint32_t kSuccess = 0, kBufferOverflow = 0x80000005u, kNoMoreFiles = 0
                    kObjectNameCollision = 0xC0000035u, kObjectPathNotFound = 0xC000003Au, kSharingViolation = 0xC0000043u, kDiskFull = 0xC000007Fu,
                    kFileIsADirectory = 0xC00000BAu, kMediaWriteProtected = 0xC00000A2u, kDirectoryNotEmpty = 0xC0000101u, kNotADirectory = 0xC0000103u,
                    kIoDeviceError = 0xC0000185u, kNotImplemented = 0xC0000002u, kInvalidDeviceRequest = 0xC0000010u, kTooManyOpenedFiles = 0xC000011Fu, kTooManyLinks = 0xC0000112u,
-                   kNoResources = 0xC000009Au;
+                   kNoResources = 0xC000009Au, kTypeMismatch = 0xC0000024u;
 constexpr uint64_t kMaxIoBytes = 0x7FFFF000u, kChunk = 4096;
 constexpr uint64_t kUnixToNtSeconds = 11644473600ull;
 constexpr uint64_t kUseFilePointer = 0xFFFFFFFFFFFFFFFEull, kWriteToEnd = 0xFFFFFFFFFFFFFFFFull;
@@ -99,37 +99,24 @@ StringView virtual_directory_of(StringView virtual_path) {
 // of the FILE_ACTION_* constants below. A no-op if there is no ObjectManager yet (a host test that never made one; the real kernel always has).
 constexpr uint32_t kFileActionAdded = 1, kFileActionRemoved = 2, kFileActionModified = 3, kFileActionRenamedOldName = 4, kFileActionRenamedNewName = 5;
 
-// A thread of the program that waits for a ReadDirectoryChangesW request (kernel32 has one for each) completes it - fills the buffer, sets the event - and acknowledges
-// it; the one that made the change waits for that (a fifth of a second at most), so that a program that looks at the OVERLAPPED at once finds it complete.
-void await_watch_delivery(Process& p) {
-  ObjectManager* objects = system_objects();
-  if (!objects) return;
-  const uint32_t s = wait_until(p, 200ull * 1000000, [&]() -> uint64_t { return objects->watches_delivered_locked() ? kSuccess : kWaitPending; });
-  if (s != kSuccess) {
-    objects->sync().lock();
-    objects->watches_forgive_locked();
-    objects->sync().unlock();
-  }
-}
-
 void notify_directory_changed(Process& p, StringView changed_path, uint32_t action, bool is_directory) {
+  (void)p;      // (a request a change completes is applied by its own process: see io_reap)
   if (ObjectManager* objects = system_objects()) {
     objects->notify_entry_changed(changed_path, action, is_directory ? ObjectManager::kChangeDirName : ObjectManager::kChangeFileName);
-    await_watch_delivery(p);
   }
 }
 
 void notify_entry_modified(Process& p, StringView changed_path, uint32_t filter_mask) {
+  (void)p;      // (a request a change completes is applied by its own process: see io_reap)
   if (ObjectManager* objects = system_objects()) {
     objects->notify_entry_changed(changed_path, kFileActionModified, filter_mask);
-    await_watch_delivery(p);
   }
 }
 
 void notify_directory_renamed(Process& p, StringView old_path, StringView new_path, bool is_directory) {
+  (void)p;      // (a request a change completes is applied by its own process: see io_reap)
   if (ObjectManager* objects = system_objects()) {
     objects->notify_entry_renamed(old_path, new_path, is_directory ? ObjectManager::kChangeDirName : ObjectManager::kChangeFileName);
-    await_watch_delivery(p);
   }
 }
 
@@ -494,7 +481,10 @@ uint32_t open_by_attributes(Process& p, uint64_t object_attributes, uint32_t acc
     if (opened->no_data_access) opened->readable = false;      // (a handle for attributes only reads nothing)
     opened->writable = (access & (kGenericAll | kGenericWrite | kFileWriteData | kFileAppendData)) != 0;      // (an overwrite writes through the file system's own handle, not the program's)
   }
-  if (files.kind(slot) == DescriptorKind::Directory) if (OpenObject* opened = files.object(slot)) opened->granted_access = access;
+  if (files.kind(slot) == DescriptorKind::Directory) if (OpenObject* opened = files.object(slot)) {
+    opened->granted_access = access;
+    opened->async_io = (options & 0x30) == 0;      // (FILE_FLAG_OVERLAPPED: NtNotifyChangeDirectoryFile answers STATUS_PENDING)
+  }
   if (sharing && wanted && (files.kind(slot) == DescriptorKind::File || files.kind(slot) == DescriptorKind::Directory)) sharing->share_acquire(virtual_path.view(), files.object(slot), wanted, share);
   if (options & kDeleteOnClose) files.object(slot)->delete_on_close = true;
   uint32_t object_flags = 0;
@@ -1229,86 +1219,70 @@ uint32_t nt_create_change_notification(Process& p, const SyscallRequest& r) {
 
 uint32_t nt_notify_change_directory_file(Process& p, const SyscallRequest& r) {
   // NtNotifyChangeDirectoryFile(HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length,
-  // ULONG CompletionFilter, BOOLEAN WatchTree)
+  // ULONG CompletionFilter, BOOLEAN WatchTree). What changed since the handle's previous call is answered at once; otherwise a handle opened for overlapped use
+  // answers STATUS_PENDING and the call completes with the next change (its IO_STATUS_BLOCK and buffer written, its event or the file object set, its APC queued, its
+  // port told), and a synchronous one waits for it. The watch is made by the first call, with its filter and subtree flag, as NT keeps its notify structure.
   uint64_t status_block = 0, buffer = 0, length = 0, filter = 0, watch_tree = 0;
   if (!argument(p, r, 4, &status_block) || !argument(p, r, 5, &buffer) || !argument(p, r, 6, &length) || !argument(p, r, 7, &filter) ||
-      !argument(p, r, 8, &watch_tree))
+      !argument(p, r, 8, &watch_tree)) [[unlikely]]
     return kAccessViolation;
-  // Event/ApcRoutine/ApcContext (args 1-3) are kernel32's job: this call is always synchronous (there is no real asynchronous I/O in this kernel), so
-  // ReadDirectoryChangesW sets the event and queues the completion routine itself once this returns, exactly like it already does for ReadFileEx.
-  uint64_t slot = 0;
-  if (!handle_slot(r.args[0], &slot)) return kInvalidHandle;
-  ProcessFiles& files = p.files();
-  if (files.kind(slot) != DescriptorKind::Directory) return kInvalidHandle;
-  OpenObject* object = files.object(slot);
-  if (!object) return kInvalidHandle;
-  ObjectManager* objects = system_objects();
-  if (!objects) return kNotImplemented;
+  if (status_block == 0) [[unlikely]] return kAccessViolation;      // (probed before anything else)
   length &= 0xFFFFFFFFu;
+  filter &= 0xFFFFFFFFu;
+  if (filter == 0 || (filter & ~uint64_t{0xFFF})) [[unlikely]] return kInvalidParameter;      // (FILE_NOTIFY_VALID_MASK)
+  uint64_t slot = 0;
+  if (!handle_slot(r.args[0], &slot)) [[unlikely]] return kInvalidHandle;
+  ProcessFiles& files = p.files();
+  const DescriptorKind kind = files.kind(slot);
+  if (kind == DescriptorKind::Closed) [[unlikely]] return kInvalidHandle;
+  if (kind == DescriptorKind::File) [[unlikely]] return kInvalidParameter;      // (a file is not a directory: the file system refuses the request)
+  if (kind != DescriptorKind::Directory) [[unlikely]] return kTypeMismatch;
+  if (files.denied_access(slot) & 1u) [[unlikely]] return kAccessDenied;      // (FILE_LIST_DIRECTORY)
+  OpenObject* object = files.object(slot);
+  if (!object) [[unlikely]] return kInvalidHandle;
+  if (length != 0 && (buffer == 0 || !p.user_writable(buffer, length))) [[unlikely]] return kAccessViolation;
+  ObjectManager* objects = system_objects();
+  if (!objects) [[unlikely]] return kNotImplemented;
+  IoCall call;
+  if (const uint32_t begun = io_call_begin(p, slot, r, &call); begun != kSuccess) [[unlikely]] return begun;
   if (object->change_watch == 0) {      // made on this handle's first call, and kept (not re-made) for the rest of its life
-    const ObjectManager::Created c = objects->create_change_notification(object->path.view(), (watch_tree & 0xFF) != 0, static_cast<uint32_t>(filter));
-    if (c.id == 0) return c.status;
+    const ObjectManager::Created c = objects->create_directory_watch(object->path.view(), (watch_tree & 0xFF) != 0, uint32_t(filter));
+    if (c.id == 0) [[unlikely]] return c.status;
     object->change_watch = c.id;
-    objects->watch_set_want_data(c.id, length != 0);      // (a first call without a buffer only ever learns that something changed)
+    objects->watch_set_want_data(c.id, length != 0);      // (a first call without a buffer makes a watch that only ever tells that something changed: STATUS_NOTIFY_ENUM_DIR, as NT's does)
   }
-  const uint32_t watch_id = object->change_watch;
-  // kernel32 says what it wants in Event: nothing (wait for a change as long as it takes), 1 (a thread of its own waits for an overlapped request: a tenth of a second at a time,
-  // so that it comes back to look whether its handle is still open), 2 (an overlapped request starting: just make the watch), 5 (the same, and answer STATUS_PENDING at once if
-  // nothing changed), 6 (a thread is about to wait for the request) and 3 (that thread has completed it).
-  const uint64_t mode = r.args[1];
-  if (mode == 3) { objects->watch_ack(watch_id); return kSuccess; }
-  if (mode == 6) { objects->watch_wait_begin(watch_id); return kSuccess; }
-  if (mode == 2) return kSuccess;
-  ObjectManager::WatchRecord records[ObjectManager::kMaxWatchRecords];
-  uint32_t taken = 0;
-  bool overflowed = false;
-  auto attempt = [&]() -> uint64_t {
-    bool overflow = false, want_data = true;
-    if (!objects->take_watch_state_locked(watch_id, &overflow, &want_data, true)) return kInvalidHandle;
-    if (overflow) { overflowed = true; objects->take_watch_records_locked(watch_id, records, ObjectManager::kMaxWatchRecords, &taken); taken = 0; return kSuccess; }
-    if (!objects->take_watch_records_locked(watch_id, records, ObjectManager::kMaxWatchRecords, &taken) || taken == 0) return kWaitPending;
-    return kSuccess;
-  };
-  uint32_t status;
-  if (mode == 5) {
-    objects->sync().lock();
-    const uint64_t polled = attempt();
+  const uint32_t watch = object->change_watch;
+  ByteView data;
+  uint64_t information = 0;
+  uint32_t status = ObjectManager::kStatusPending;
+  objects->sync().lock();
+  objects->watch_file_reset_locked(watch);      // (a call is under way on the file object)
+  status = objects->watch_take_notify_locked(watch, uint32_t(length), &data, &information);
+  if (status == ObjectManager::kStatusPending && object->async_io && !call.wait) {
+    io::IoRequest request = io_new_request(p, slot, call, buffer, uint32_t(length));
+    request.signal_source = !(object->io_flags & 2);      // (FILE_SKIP_SET_EVENT_ON_HANDLE)
+    const bool queued = objects->watch_pend_locked(watch, request);
     objects->sync().unlock();
-    if (polled == kWaitPending) return 0x103u;      // STATUS_PENDING
-    status = static_cast<uint32_t>(polled);
-  } else {
-    status = wait_until(p, mode == 1 ? 100000000ull : ~uint64_t{0}, attempt);
+    if (!queued) [[unlikely]] return kNoResources;
+    return ObjectManager::kStatusPending;
   }
-  if (status != kSuccess) return store_io_status(p, status_block, status, 0) ? status : kAccessViolation;
-  // STATUS_NOTIFY_ENUM_DIR: more changed than the watch could keep or than fits in the buffer; look at the directory.
-  auto enumerate_directory = [&]() { return store_io_status(p, status_block, 0x10Cu, 0) ? 0x10Cu : kAccessViolation; };
-  if (overflowed) return enumerate_directory();
-  // FILE_NOTIFY_INFORMATION { ULONG NextEntryOffset; ULONG Action; ULONG FileNameLength (bytes); WCHAR FileName[]; }: every record the watch kept, longword-aligned (like
-  // NtQueryDirectoryFile's own record chaining); if they do not all fit in Length the answer is STATUS_NOTIFY_ENUM_DIR and they are lost, as on real Windows.
-  uint8_t record[12 + 2 * (ObjectManager::kWatchNameBytes)];
-  uint64_t used = 0, last_header = 0, last_size = 0;
-  uint32_t written = 0;
-  for (uint32_t i = 0; i < taken; ++i) {
-    const uint64_t name_bytes = to_utf16(StringView(records[i].name, records[i].name_size), record + 12, sizeof(record) - 12);
-    if (name_bytes == 0 && records[i].name_size != 0) continue;      // malformed name: skip it rather than fail the whole call
-    const uint64_t size = 12 + name_bytes, padded = (size + 3) & ~uint64_t{3};
-    if (size > length || used > length - size) return enumerate_directory();
-    put(ByteView(record, 12), 0, 0, 4);      // NextEntryOffset: 0 unless a later record patches it (the last one really is 0, like a real one)
-    put(ByteView(record, 12), 4, records[i].action, 4);
-    put(ByteView(record, 12), 8, name_bytes, 4);
-    if (written > 0) {
-      uint8_t next[4];
-      put(ByteView(next, 4), 0, used - last_header, 4);
-      if (!p.write_user(buffer + last_header, ConstByteView(next, 4))) return kAccessViolation;
-    }
-    if (!p.write_user(buffer + used, ConstByteView(record, size))) return kAccessViolation;
-    last_header = used;
-    last_size = size;
-    used += padded;
-    ++written;
+  objects->sync().unlock();
+  if (status == ObjectManager::kStatusPending) {      // a synchronous handle: the call waits for the change (holding the watch, which a close of the handle ends)
+    objects->add_ref(watch);
+    status = wait_until(p, ~uint64_t{0}, [&]() -> uint64_t {
+      const uint32_t taken = objects->watch_take_notify_locked(watch, uint32_t(length), &data, &information);
+      return taken == ObjectManager::kStatusPending ? kWaitPending : taken;
+    });
+    objects->release(watch);
   }
-  if (written == 0) return enumerate_directory();
-  return store_io_status(p, status_block, kSuccess, last_header + last_size) ? kSuccess : kAccessViolation;
+  if (!data.empty()) {
+    const bool copied = p.write_user(buffer, ConstByteView(data));
+    objects->release_bytes(data);
+    if (!copied) [[unlikely]] return kAccessViolation;
+  }
+  if ((status >> 30) == 3) return io_call_end(p, slot, call, status);      // (an error completes nothing)
+  if (!store_io_status(p, status_block, status, information)) [[unlikely]] return kAccessViolation;
+  return io_call_end(p, slot, call, status);
 }
 
 uint32_t nt_flush_buffers_file(Process& p, const SyscallRequest& r) {

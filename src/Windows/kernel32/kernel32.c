@@ -1769,64 +1769,31 @@ EXPORT BOOL WINAPI WriteFileEx(HANDLE h, LPCVOID buffer, DWORD length, LPOVERLAP
   return TRUE;
 }
 
-/* ReadDirectoryChangesW: done at once (there is no real asynchronous I/O here either) over NtNotifyChangeDirectoryFile; an overlapped call's event is set and its
- * completion routine, if any, queued as an ordinary APC exactly like ReadFileEx/WriteFileEx above. */
 EXPORT BOOL WINAPI DuplicateHandle(HANDLE sp, HANDLE source, HANDLE tp, HANDLE *target, DWORD access, BOOL inherit, DWORD options);
 EXPORT HANDLE WINAPI CreateThread(LPSECURITY_ATTRIBUTES sa, SIZE_T stack, LPTHREAD_START_ROUTINE start, LPVOID parameter, DWORD flags, LPDWORD id);
-typedef struct { HANDLE directory, caller; LPVOID buffer; DWORD length; BOOLEAN subtree; DWORD filter; LPOVERLAPPED overlapped; LPOVERLAPPED_COMPLETION_ROUTINE_ routine; } DirectoryRequest;
-/* An overlapped request waits for a change in a thread of its own (the kernel's calls are synchronous); when one comes the buffer, the overlapped structure and the event are
-   completed, and a completion routine runs as an APC of the thread that asked. */
-static DWORD WINAPI directory_request_thread(LPVOID parameter) {
-  DirectoryRequest request = *(DirectoryRequest *)parameter;
-  RtlFreeHeap(heap(), 0, parameter);
-  IO_STATUS_BLOCK iosb;
-  iosb.Information = 0;
-  NTSTATUS status;
-  do {      /* (waits a tenth of a second at a time: when the handle is closed the call fails and the thread ends) */
-    iosb.Information = 0;
-    status = NtNotifyChangeDirectoryFile(request.directory, (HANDLE)1, NULL, NULL, &iosb, request.buffer, request.length, request.filter, request.subtree);
-  } while (status == (NTSTATUS)0x102);
-  complete_overlapped(request.overlapped, status, iosb.Information);
-  if (request.routine) NtQueueApcThread(request.caller, (PVOID)completion_apc, (ULONG_PTR)request.routine, (ULONG_PTR)request.overlapped, 0);
-  else NtClose(request.caller);
-  NtNotifyChangeDirectoryFile(request.directory, (HANDLE)3, NULL, NULL, &iosb, NULL, 0, request.filter, request.subtree);      /* (whoever changed the directory waits for this) */
-  return 0;
-}
+
+/* ReadDirectoryChangesW over NtNotifyChangeDirectoryFile, as kernelbase does it. With an OVERLAPPED the kernel queues the request on the directory handle's watch:
+ * it completes with the next change (or at once with what changed since the last call), writing the OVERLAPPED (its IO_STATUS_BLOCK) and the buffer, setting the
+ * event (or the handle, when there is none), and queueing the completion routine as an APC of this thread (or posting to the handle's completion port).
+ * Without one the call waits in the kernel (an event of 1 asks for that whatever the handle was opened for). STATUS_NOTIFY_ENUM_DIR (more changed than fits) is
+ * a success with 0 bytes, as the documentation says. */
 EXPORT BOOL WINAPI ReadDirectoryChangesW(HANDLE h, LPVOID buffer, DWORD length, BOOL watch_subtree, DWORD filter, LPDWORD bytes_returned, LPOVERLAPPED overlapped,
                                          LPOVERLAPPED_COMPLETION_ROUTINE_ routine) {
-  IO_STATUS_BLOCK iosb;
-  if (filter == 0 || (filter & ~0x1FFu) || (!overlapped && (!buffer || length == 0))) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
-  if (overlapped) {
-    { const NTSTATUS registered = NtNotifyChangeDirectoryFile(h, (HANDLE)2, NULL, NULL, &iosb, buffer, length, filter, (BOOLEAN)watch_subtree); if (!NT_SUCCESS(registered)) return fail_nt(registered); }      /* (this only makes the watch, so that changes from now on are kept) */
-    overlapped->Internal = (ULONG_PTR)STATUS_PENDING;
-    if (overlapped->hEvent) NtResetEvent((HANDLE)((ULONG_PTR)overlapped->hEvent & ~(ULONG_PTR)1), NULL);
+  if (!overlapped) {
+    IO_STATUS_BLOCK iosb;
+    iosb.Status = STATUS_PENDING;
     iosb.Information = 0;
-    {      /* what changed since the last request completes this one at once */
-      const NTSTATUS polled = NtNotifyChangeDirectoryFile(h, (HANDLE)5, NULL, NULL, &iosb, buffer, length, filter, (BOOLEAN)watch_subtree);
-      if (polled != (NTSTATUS)0x103) {
-        if (!NT_SUCCESS(polled)) return fail_nt(polled);
-        complete_overlapped(overlapped, polled, iosb.Information);
-        if (routine) NtQueueApcThread(NtCurrentThread(), (PVOID)completion_apc, (ULONG_PTR)routine, (ULONG_PTR)overlapped, 0);
-        if (bytes_returned) *bytes_returned = 0;
-        return TRUE;
-      }
-    }
-    DirectoryRequest *request = RtlAllocateHeap(heap(), 0, sizeof(*request));
-    if (!request) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    HANDLE caller = NULL;
-    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &caller, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) { RtlFreeHeap(heap(), 0, request); return FALSE; }
-    request->directory = h; request->caller = caller; request->buffer = buffer; request->length = length; request->subtree = (BOOLEAN)watch_subtree;
-    request->filter = filter; request->overlapped = overlapped; request->routine = routine;
-    NtNotifyChangeDirectoryFile(h, (HANDLE)6, NULL, NULL, &iosb, NULL, 0, filter, (BOOLEAN)watch_subtree);      /* (the thread is waited for) */
-    HANDLE thread = CreateThread(NULL, 0, directory_request_thread, request, 0, NULL);
-    if (!thread) { NtNotifyChangeDirectoryFile(h, (HANDLE)3, NULL, NULL, &iosb, NULL, 0, filter, (BOOLEAN)watch_subtree); NtClose(caller); RtlFreeHeap(heap(), 0, request); return FALSE; }
-    (void)thread;      /* the handle is not closed here: see the thread */
-    if (bytes_returned) *bytes_returned = 0;
+    const NTSTATUS status = NtNotifyChangeDirectoryFile(h, (HANDLE)1, NULL, NULL, &iosb, buffer, length, filter, (BOOLEAN)(watch_subtree != 0));
+    if (!NT_SUCCESS(status)) return fail_nt(status);
+    if (bytes_returned) *bytes_returned = (DWORD)iosb.Information;
     return TRUE;
   }
-  const NTSTATUS status = NtNotifyChangeDirectoryFile(h, NULL, NULL, NULL, &iosb, buffer, length, filter, (BOOLEAN)watch_subtree);
-  if (!NT_SUCCESS(status)) { if (bytes_returned) *bytes_returned = 0; return fail_nt(status); }
-  if (bytes_returned) *bytes_returned = (DWORD)iosb.Information;
+  overlapped->Internal = (ULONG_PTR)STATUS_PENDING;
+  HANDLE event = routine ? NULL : overlapped_event(overlapped);
+  PVOID apc = routine ? (PVOID)io_completion_apc : NULL;
+  PVOID context = routine ? (PVOID)routine : overlapped_context(overlapped);
+  const NTSTATUS status = NtNotifyChangeDirectoryFile(h, event, apc, context, (PIO_STATUS_BLOCK)overlapped, buffer, length, filter, (BOOLEAN)(watch_subtree != 0));
+  if (((ULONG)status >> 30) == 3) return fail_nt(status);      /* (pending and done are both a success: the OVERLAPPED says which) */
   return TRUE;
 }
 

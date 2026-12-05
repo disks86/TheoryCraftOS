@@ -21,6 +21,7 @@
 
 #include <initializer_list>
 #include "Utility/AllocatedView.hpp"
+#include "Utility/Utf16.hpp"
 
 namespace process {
 
@@ -2801,11 +2802,16 @@ void ObjectManager::notify_entry_changed(StringView changed_path, uint32_t actio
     const StringView watched(w.path, w.path_size);
     uint64_t start = 0;
     if (!watch_covers(watched, w.subtree, changed_path, &start)) {
-      if (action == 2 /* FILE_ACTION_REMOVED */ && (filter_mask & kChangeDirName) && changed_path == watched) { o.signaled = true; w.removed = true; any = true; }      // (the watched directory itself is gone)
+      if (action == 2 /* FILE_ACTION_REMOVED */ && (filter_mask & kChangeDirName) && changed_path == watched) {      // (the watched directory itself is gone)
+        if (!w.file_object) o.signaled = true;
+        w.removed = true;
+        any = true;
+        if (w.file_object) watch_complete_locked(objects_.index_of(&o) + 1);
+      }
       continue;
     }
     if (filter_mask != 0 && (w.filter & filter_mask) == 0) continue;
-    o.signaled = true;
+    if (!w.file_object) o.signaled = true;      // (a directory handle's object is its file object: its requests say what changed)
     any = true;
     if (w.event_object != 0 && finished_count < 16) {      // a registry watch of the kernel: it signals its event, and it is over
       if (Object* event = at(w.event_object)) { event->signaled = true; release_locked(w.event_object); }
@@ -2813,7 +2819,7 @@ void ObjectManager::notify_entry_changed(StringView changed_path, uint32_t actio
       finished[finished_count++] = objects_.index_of(&o) + 1;
       continue;
     }
-    if (!w.want_data) { w.overflow = true; if (w.waiters != 0) w.owes_ack = true; continue; }
+    if (!w.want_data) { w.overflow = true; if (w.file_object) watch_complete_locked(objects_.index_of(&o) + 1); continue; }
     const StringView name = changed_path.without_prefix(start);
     bool duplicate = false;      // one record for a run of changes of the same entry
     if (action == 3 && w.record_count != 0) {
@@ -2824,7 +2830,7 @@ void ObjectManager::notify_entry_changed(StringView changed_path, uint32_t actio
       }
     }
     if (duplicate) continue;
-    if (w.record_count >= kMaxWatchRecords || name.size() >= kWatchNameBytes) { w.overflow = true; if (w.waiters != 0) w.owes_ack = true; continue; }
+    if (w.record_count >= kMaxWatchRecords || name.size() >= kWatchNameBytes) { w.overflow = true; if (w.file_object) watch_complete_locked(objects_.index_of(&o) + 1); continue; }
     WatchRecord& r = w.records[(w.record_head + w.record_count) % kMaxWatchRecords];
     r.action = action;
     r.directory = (filter_mask & kChangeDirName) != 0;
@@ -2833,7 +2839,7 @@ void ObjectManager::notify_entry_changed(StringView changed_path, uint32_t actio
     for (uint64_t k = 0; k < name.size(); ++k) r.name[n++] = name[k] == '/' ? '\\' : name[k];
     r.name_size = n;
     ++w.record_count;
-    if (w.waiters != 0) w.owes_ack = true;
+    if (w.file_object) watch_complete_locked(objects_.index_of(&o) + 1);
   }
   for (uint32_t i = 0; i < finished_count; ++i) release_locked(finished[i]);
   if (any) sync_.notify_all();
@@ -2852,13 +2858,13 @@ void ObjectManager::notify_entry_renamed(StringView old_path, StringView new_pat
     uint64_t old_start = 0, new_start = 0;
     const bool had = watch_covers(watched, w.subtree, old_path, &old_start), has = watch_covers(watched, w.subtree, new_path, &new_start);
     if (!had && !has) continue;
-    o.signaled = true;
+    if (!w.file_object) o.signaled = true;
     any = true;
-    if (!w.want_data) { w.overflow = true; if (w.waiters != 0) w.owes_ack = true; continue; }
+    if (!w.want_data) { w.overflow = true; if (w.file_object) watch_complete_locked(objects_.index_of(&o) + 1); continue; }
     const uint32_t first = had && has ? 4 /* RENAMED_OLD_NAME */ : had ? 2 /* REMOVED */ : 1 /* ADDED */;
     const StringView names[2] = {first == 1 ? new_path.without_prefix(new_start) : old_path.without_prefix(old_start), new_path.without_prefix(new_start)};
     const uint32_t count = had && has ? 2 : 1;
-    if (w.record_count + count > kMaxWatchRecords || names[0].size() >= kWatchNameBytes || names[1].size() >= kWatchNameBytes) { w.overflow = true; if (w.waiters != 0) w.owes_ack = true; continue; }
+    if (w.record_count + count > kMaxWatchRecords || names[0].size() >= kWatchNameBytes || names[1].size() >= kWatchNameBytes) { w.overflow = true; if (w.file_object) watch_complete_locked(objects_.index_of(&o) + 1); continue; }
     for (uint32_t i = 0; i < count; ++i) {
       WatchRecord& r = w.records[(w.record_head + w.record_count) % kMaxWatchRecords];
       r.action = i == 0 ? first : 5 /* RENAMED_NEW_NAME */;
@@ -2869,7 +2875,7 @@ void ObjectManager::notify_entry_renamed(StringView old_path, StringView new_pat
       r.name_size = n;
       ++w.record_count;
     }
-    if (w.waiters != 0) w.owes_ack = true;
+    if (w.file_object) watch_complete_locked(objects_.index_of(&o) + 1);
   }
   if (any) sync_.notify_all();
 }
@@ -2880,40 +2886,153 @@ void ObjectManager::watch_set_want_data(uint32_t id, bool want_data) {
   if (o && o->kind == ObjectKind::ChangeNotification && o->watch >= 0 && watches_) watches_[o->watch].want_data = want_data;
 }
 
-bool ObjectManager::take_watch_state_locked(uint32_t id, bool* overflow, bool* want_data, bool clear) {
+ObjectManager::Created ObjectManager::create_directory_watch(StringView path, bool watch_subtree, uint32_t filter) {
+  Created result = create_change_notification(path, watch_subtree, filter);
+  if (result.id == 0) [[unlikely]] return result;
+  Locked hold(sync_);
+  Object* o = at(result.id);
+  if (!o || o->watch < 0) [[unlikely]] return result;
+  watches_[o->watch].file_object = true;
+  o->signaled = true;      // (a file object with no call under way)
+  return result;
+}
+
+void ObjectManager::watch_file_reset_locked(uint32_t id) {
   Object* o = at(id);
-  if (!o || o->kind != ObjectKind::ChangeNotification || o->watch < 0 || !watches_) return false;
-  Watch& w = watches_[o->watch];
-  *overflow = w.overflow;
-  *want_data = w.want_data;
-  if (clear) w.overflow = false;
+  if (o && o->kind == ObjectKind::ChangeNotification && o->watch >= 0 && watches_ && watches_[o->watch].file_object) o->signaled = false;
+}
+
+void ObjectManager::watch_file_signal(uint32_t id) {
+  Locked hold(sync_);
+  watch_file_signal_locked(id);
+}
+
+void ObjectManager::watch_file_signal_locked(uint32_t id) {
+  Object* o = at(id);
+  if (!o || o->kind != ObjectKind::ChangeNotification || o->watch < 0 || !watches_ || !watches_[o->watch].file_object) return;
+  o->signaled = true;
+  sync_.notify_all();
+}
+
+bool ObjectManager::format_notify_records(ArrayView<const WatchRecord> records, uint64_t limit, ByteBuffer* out, bool* fits) {
+  *fits = true;
+  uint64_t last_header = 0;
+  bool any = false;
+  for (const WatchRecord& record : records) {
+    if (record.name_size > kWatchNameBytes) [[unlikely]] continue;      // (never made so; a record is not trusted further than its own array)
+    const uint64_t start = (out->size() + 3) & ~uint64_t{3};
+    const uint64_t mark = out->size();
+    if (!out->put_zeros(start - mark) || !out->put32(0) || !out->put32(record.action) || !out->put32(0)) [[unlikely]] { out->clear(); return false; }
+    if (!util::append_utf16le(out, StringView(record.name, record.name_size))) {      // a name that is not UTF-8: left out, as if it had not been told
+      out->truncate(mark);
+      continue;
+    }
+    const uint64_t name_bytes = out->size() - start - 12;
+    if (!out->patch32(start + 8, uint32_t(name_bytes))) [[unlikely]] { out->clear(); return false; }
+    if (any && !out->patch32(last_header, uint32_t(start - last_header))) [[unlikely]] { out->clear(); return false; }
+    if (out->size() > limit) { out->clear(); *fits = false; return true; }
+    last_header = start;
+    any = true;
+  }
   return true;
 }
 
-void ObjectManager::watch_wait_begin(uint32_t id) {
-  Locked hold(sync_);
+uint32_t ObjectManager::watch_take_notify_locked(uint32_t id, uint32_t length, ByteView* data, uint64_t* information) {
+  *data = ByteView();
+  *information = 0;
   Object* o = at(id);
-  if (o && o->kind == ObjectKind::ChangeNotification && o->watch >= 0 && watches_) ++watches_[o->watch].waiters;
+  if (!o || o->kind != ObjectKind::ChangeNotification || o->watch < 0 || !watches_) [[unlikely]] return kInvalidHandle;
+  Watch& w = watches_[o->watch];
+  if (w.cleaned_up) return kStatusNotifyCleanup;
+  auto drop = [&]() { w.record_head = 0; w.record_count = 0; w.overflow = false; };
+  if (w.overflow) { drop(); return kStatusNotifyEnumDir; }
+  if (w.record_count == 0) return w.removed ? kStatusDeletePending : kStatusPending;
+  if (length == 0 || !allocator_) { drop(); return kStatusNotifyEnumDir; }
+  if (w.record_head != 0) {      // the ring is turned so that its oldest record is first and they are one run (by three reversals, in place)
+    auto reverse = [&](uint32_t from, uint32_t to) {      // [from, to)
+      while (to > from + 1) {
+        --to;
+        WatchRecord kept = w.records[from];
+        w.records[from] = w.records[to];
+        w.records[to] = kept;
+        ++from;
+      }
+    };
+    reverse(0, w.record_head);
+    reverse(w.record_head, kMaxWatchRecords);
+    reverse(0, kMaxWatchRecords);
+    w.record_head = 0;
+  }
+  ByteBuffer formatted(*allocator_);
+  bool fits = true;
+  if (!format_notify_records(ArrayView<const WatchRecord>(w.records, w.record_count), length, &formatted, &fits)) [[unlikely]] return kNoResources;      // (kept for the next call)
+  drop();
+  if (!fits || formatted.size() == 0) return kStatusNotifyEnumDir;
+  ByteView copy = allocate_view<uint8_t>(*allocator_, formatted.size());
+  if (copy.size() != formatted.size()) [[unlikely]] return kNoResources;
+  copy.copy_from(formatted.view());
+  *data = copy;
+  *information = formatted.size();
+  return kSuccess;
 }
 
-void ObjectManager::watch_ack(uint32_t id) {
+void ObjectManager::release_bytes(ByteView& data) {
+  if (allocator_) release_view(*allocator_, data);
+  data = ByteView();
+}
+
+bool ObjectManager::watch_pend_locked(uint32_t id, const io::IoRequest& request) {
+  Object* o = at(id);
+  if (!o || o->kind != ObjectKind::ChangeNotification || o->watch < 0 || !watches_ || !watches_[o->watch].file_object) [[unlikely]] return false;
+  io::IoRequest* r = io_add_locked(request);
+  if (!r) [[unlikely]] return false;
+  r->source_kind = io::IoRequest::Source::DirectoryWatch;
+  r->source = id;
+  r->source_end = 0;
+  r->source_tag = 1;
+  return true;
+}
+
+void ObjectManager::watch_complete_locked(uint32_t id) {
+  if (!requests_) return;
+  for (;;) {
+    io::IoRequest* oldest = nullptr;
+    requests_->for_each([&](io::IoRequest& r) {
+      if (r.completed || r.source_kind != io::IoRequest::Source::DirectoryWatch || r.source != id) return;
+      if (!oldest || r.id < oldest->id) oldest = &r;
+    });
+    if (!oldest) return;
+    ByteView data;
+    uint64_t information = 0;
+    const uint32_t status = watch_take_notify_locked(id, oldest->buffer_length, &data, &information);
+    if (status == kStatusPending) return;
+    if (!io_complete_locked(oldest->id, status, information, data)) [[unlikely]] { release_bytes(data); return; }
+  }
+}
+
+uint32_t ObjectManager::watch_cancel_locked(uint32_t id, uint64_t owner, uint64_t thread, uint64_t status_block, uint32_t status) {
+  if (!requests_) return 0;
+  uint32_t ids[64];
+  uint32_t count = 0, cancelled = 0;
+  for (;;) {      // (in batches: completing changes nothing in the table's shape, but the ids are gathered first all the same)
+    count = 0;
+    requests_->for_each([&](io::IoRequest& r) {
+      if (r.completed || r.source_kind != io::IoRequest::Source::DirectoryWatch || r.source != id || count >= 64) return;
+      if ((owner != 0 && r.owner != owner) || (thread != 0 && r.thread != thread) || (status_block != 0 && r.status_block != status_block)) return;
+      ids[count++] = r.id;
+    });
+    for (uint32_t i = 0; i < count; ++i) cancelled += io_complete_locked(ids[i], status, 0) ? 1 : 0;
+    if (count < 64) return cancelled;
+  }
+}
+
+void ObjectManager::watch_cleanup(uint32_t id) {
   Locked hold(sync_);
   Object* o = at(id);
   if (!o || o->kind != ObjectKind::ChangeNotification || o->watch < 0 || !watches_) return;
-  Watch& w = watches_[o->watch];
-  if (w.waiters != 0) --w.waiters;
-  if (w.waiters == 0) w.owes_ack = false;
-}
-
-bool ObjectManager::watches_delivered_locked() {
-  if (!watches_) return true;
-  for (uint32_t i = 0; i < kMaxWatches; ++i) if (watches_[i].used && watches_[i].owes_ack) return false;
-  return true;
-}
-
-void ObjectManager::watches_forgive_locked() {
-  if (!watches_) return;
-  for (uint32_t i = 0; i < kMaxWatches; ++i) watches_[i].owes_ack = false;
+  watches_[o->watch].cleaned_up = true;
+  watch_cancel_locked(id, 0, 0, 0, kStatusNotifyCleanup);
+  sync_.notify_all();
 }
 
 bool ObjectManager::take_watch_records(uint32_t id, WatchRecord* out, uint32_t capacity, uint32_t* count) {
@@ -3268,7 +3387,7 @@ uint32_t ObjectManager::io_cancel_locked(uint32_t source, uint32_t end, uint64_t
   uint32_t tags[io::IoRequestTable::kMaxRequests > 256 ? 256 : io::IoRequestTable::kMaxRequests];
   uint32_t count = 0;
   requests_->for_each([&](io::IoRequest& r) {
-    if (r.completed || r.source != source || r.source_end != end || r.source_tag == 0 || count >= sizeof(tags) / sizeof(tags[0])) return;
+    if (r.completed || r.source_kind != io::IoRequest::Source::PipeEnd || r.source != source || r.source_end != end || r.source_tag == 0 || count >= sizeof(tags) / sizeof(tags[0])) return;
     if ((owner != 0 && r.owner != owner) || (thread != 0 && r.thread != thread) || (status_block != 0 && r.status_block != status_block)) return;
     r.on_close = closing;
     tags[count++] = r.source_tag;
@@ -3286,9 +3405,20 @@ uint32_t ObjectManager::io_cancel_locked(uint32_t source, uint32_t end, uint64_t
 
 uint32_t ObjectManager::io_cancel_thread(uint64_t thread) {
   Locked hold(sync_);
-  if (!requests_ || !pipes_) return 0;
+  if (!requests_) return 0;
   uint32_t cancelled = 0;
-  for (uint32_t i = 0; i < kMaxPipes; ++i) {
+  {      // the requests of directory watches (several of them may be on one watch: they are gathered first, then ended)
+    uint32_t watches[16];
+    uint32_t count = 0;
+    requests_->for_each([&](io::IoRequest& r) {
+      if (r.completed || r.thread != thread || r.source_kind != io::IoRequest::Source::DirectoryWatch) return;
+      bool seen = false;
+      for (uint32_t i = 0; i < count; ++i) seen |= watches[i] == r.source;
+      if (!seen && count < 16) watches[count++] = r.source;
+    });
+    for (uint32_t i = 0; i < count; ++i) cancelled += watch_cancel_locked(watches[i], 0, thread, 0, kStatusCancelled);
+  }
+  for (uint32_t i = 0; pipes_ && i < kMaxPipes; ++i) {
     Pipe& p = pipes_[i];
     if (!p.used) continue;
     for (PipeOp& op : p.ops) {
@@ -3338,6 +3468,10 @@ void ObjectManager::io_owner_gone(uint64_t pid) {
 
 bool ObjectManager::io_signal_source(uint32_t source, uint32_t end) {
   Locked hold(sync_);
+  if (Object* o = at(source); o && o->kind == ObjectKind::ChangeNotification) {      // a directory handle's watch: its object is the file object's state
+    watch_file_signal_locked(source);
+    return true;
+  }
   Pipe* p = pipe_of(source);
   if (!p || end > 1 || (p->port_flags[end] & 2)) return false;
   p->file_signaled[end] = true;

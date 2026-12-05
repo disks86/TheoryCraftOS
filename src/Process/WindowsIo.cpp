@@ -107,6 +107,9 @@ uint32_t io_call_end(Process& p, uint64_t slot, const IoCall& call, uint32_t sta
     io_call_completed(p, slot, completed, status, information);
   }
   if (call.event_object == 0 && p.files().kind(slot) == DescriptorKind::Pipe) pipe_handle_signal(p, slot);      // (a call that went through without an event of its own signals the file object)
+  if (call.event_object == 0 && p.files().kind(slot) == DescriptorKind::Directory)
+    if (const OpenObject* o = p.files().object(slot); o && o->change_watch != 0 && !(o->io_flags & 2))
+      if (ObjectManager* objects = system_objects()) objects->watch_file_signal(o->change_watch);
   return status;
 }
 
@@ -178,7 +181,7 @@ void io_reap(Process& p) {
       if (!r.on_close) store_status_block(p, r.status_block, r.status, r.information);
       if (!r.on_close) {
         if (r.event_object != 0) objects->set_event(r.event_object, nullptr);
-        else objects->io_signal_source(r.source, r.source_end);
+        else if (r.signal_source) objects->io_signal_source(r.source, r.source_end);
         if (r.apc_routine != 0) queue_io_apc(p, r.thread, r.apc_routine, r.apc_context, r.status_block);
       }
       if (r.port_object != 0 && r.port_context != 0 && !(r.on_close && r.event_object != 0)) {
@@ -195,12 +198,29 @@ void io_reap(Process& p) {
 
 // ---- cancelling
 
+namespace {
+
+// The calls on a directory handle's watch (NtNotifyChangeDirectoryFile) made by this process, by `thread` (0: any of its threads), with `status_block` (0: any).
+uint32_t directory_cancel(Process& p, uint64_t slot, uint64_t thread, uint64_t status_block) {
+  if (p.files().kind(slot) != DescriptorKind::Directory) return 0;
+  const OpenObject* o = p.files().object(slot);
+  ObjectManager* objects = system_objects();
+  if (!o || o->change_watch == 0 || !objects) return 0;
+  objects->sync().lock();
+  const uint32_t cancelled = objects->watch_cancel_locked(o->change_watch, p.id(), thread, status_block, kCancelled);
+  objects->sync().unlock();
+  return cancelled;
+}
+
+}  // namespace
+
 uint32_t nt_cancel_io_file(Process& p, const SyscallRequest& r) {
   uint64_t slot = 0;
   if (r.args[1] == 0) return kAccessViolation;
   if (!slot_of(r.args[0], &slot) || p.files().kind(slot) == DescriptorKind::Closed) return kInvalidHandle;
   uint32_t cancelled = 0;
   if (p.files().kind(slot) == DescriptorKind::Pipe) cancelled = pipe_handle_cancel(p, slot, current_thread(p), 0);
+  else cancelled = directory_cancel(p, slot, current_thread(p), 0);
   (void)cancelled;
   io_reap(p);      // (the calls that ended have their answer when this returns)
   return store_status_block(p, r.args[1], kSuccess, 0) ? kSuccess : kAccessViolation;
@@ -212,6 +232,7 @@ uint32_t nt_cancel_io_file_ex(Process& p, const SyscallRequest& r) {
   if (!slot_of(r.args[0], &slot) || p.files().kind(slot) == DescriptorKind::Closed) return kInvalidHandle;
   uint32_t cancelled = 0;
   if (p.files().kind(slot) == DescriptorKind::Pipe) cancelled = pipe_handle_cancel(p, slot, 0, r.args[1]);
+  else cancelled = directory_cancel(p, slot, 0, r.args[1]);
   io_reap(p);
   const uint32_t status = cancelled ? kSuccess : kNotFound;
   return store_status_block(p, r.args[2], status, 0) ? status : kAccessViolation;

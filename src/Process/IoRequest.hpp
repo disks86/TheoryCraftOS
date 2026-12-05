@@ -48,9 +48,12 @@ struct IoRequest {
   uint32_t event_object = 0;       // a referenced event object that is set when the call is over (0: none)
   uint32_t port_object = 0;        // a referenced completion port object that gets a packet (0: none)
   uint64_t port_key = 0, port_context = 0;      // the packet: the key the handle was tied with, and the call's own context (the OVERLAPPED)
+  enum class Source : uint8_t { PipeEnd, DirectoryWatch };
+  Source source_kind = Source::PipeEnd;      // what kind of object `source` is: a pipe (and its end), or the change watch of a directory handle (NtNotifyChangeDirectoryFile)
   uint32_t source = 0;             // what the call is queued on (an object id) ...
   uint32_t source_end = 0;         // ... which end of it ...
   uint32_t source_tag = 0;         // ... and the object's own number for the operation
+  bool signal_source = true;       // with no event of its own, the end of the call signals the file object (not if the handle has FILE_SKIP_SET_EVENT_ON_HANDLE)
   bool completed = false;
   bool cancel_requested = false;
   bool on_close = false;           // cancelled because the owner's last handle to the file object was closed: no event, no APC (a port hears of it only if there was no event)
