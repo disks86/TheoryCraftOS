@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <float.h>
 #include <io.h>
 #include <fcntl.h>
 #include <windows.h>
@@ -97,6 +98,31 @@ int main(void) {
     const double e1 = exp(one), eh = exp(minus), p1 = pow(nine, half), p2 = pow(two, ten), p3 = pow(ten, -2.0 * one);
     check(e1 > 2.718281828459 && e1 < 2.718281828460 && eh > 0.1002588437228 && eh < 0.1002588437229, "exp(1) and exp(-2.3)");
     check(p1 > 2.999999999999 && p1 < 3.000000000001 && p2 == 1024.0 && p3 > 0.00999999999999 && p3 < 0.01000000000001, "pow(9, 0.5), pow(2, 10), pow(10, -2)");
+    /* the status flags of special results: domain errors are invalid operations, poles divisions by zero, results too large overflows (the library's own functions by
+     * name: the compiler's runtime has its own log and exp) */
+    typedef double(__cdecl *MathFunction)(double);
+    const HMODULE library = GetModuleHandleA("msvcrt.dll");
+    const MathFunction crt_acos = (MathFunction)GetProcAddress(library, "acos"), crt_log = (MathFunction)GetProcAddress(library, "log"), crt_exp = (MathFunction)GetProcAddress(library, "exp");
+    const double zero = one - one;
+    _clearfp();
+    const double bad = crt_acos(two);
+    const unsigned after_acos = _statusfp();
+    _clearfp();
+    const double bad_log = crt_log(-one);
+    const unsigned after_log = _statusfp();
+    _clearfp();
+    const double pole = crt_log(zero);
+    const unsigned after_pole = _statusfp();
+    _clearfp();
+    const double big = crt_exp(1000.0 * one);
+    const unsigned after_big = _statusfp();
+    _clearfp();
+    const double huge = crt_exp(1e6 * one);
+    const unsigned after_huge = _statusfp();
+    _clearfp();
+    check(bad != bad && (after_acos & _SW_INVALID) && bad_log != bad_log && (after_log & _SW_INVALID), "acos(2) and log(-1): NaN and the invalid flag");
+    check(pole < -1e308 && (after_pole & _SW_ZERODIVIDE), "log(0): -inf and the division by zero flag");
+    check(big > 1e308 && (after_big & _SW_OVERFLOW) && huge > 1e308 && (after_huge & _SW_OVERFLOW), "exp(1000) and exp(1e6): inf and the overflow flag");
   }
 
 #ifdef __i386__

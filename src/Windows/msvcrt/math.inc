@@ -28,7 +28,10 @@
  * msvcrt's. The cores are noinline and their x87 instructions volatile, so the compiler keeps them between the changes of the control word. */
 
 static void math_errno(int e) { g_errno = e; }
-static double math_nan(void) { union { unsigned long long u; double d; } c = {0xFFF8000000000000ull}; return c.d; }      /* (the indefinite NaN) */
+/* The results of domain errors and poles are computed, not constants: the operation sets the status flag (_statusfp, MXCSR) and raises the exception if the program has
+ * unmasked it. The volatile operands keep the compiler from folding it. */
+static double math_nan(void) { volatile double zero = 0.0; return zero / zero; }      /* (invalid operation: the indefinite NaN) */
+static double math_pole(int negative) { volatile double zero = 0.0; return (negative ? -1.0 : 1.0) / zero; }      /* (division by zero: an infinity) */
 static int math_isinf(double x) { return x > 1.7976931348623157e308 || x < -1.7976931348623157e308; }
 
 static unsigned short x87_wide(void) {
@@ -51,16 +54,19 @@ static long double ld_fyl2xp1(long double x, long double y) { __asm__ volatile("
 static long double ld_fsqrt(long double x) { __asm__ volatile("fsqrt" : "+t"(x)); return x; }
 static long double ld_fpatan(long double y, long double x) { __asm__ volatile("fpatan" : "+t"(x) : "u"(y) : "st(1)"); return x; }      /* (atan(y / x), quadrant) */
 
+/* Past the extended range: computed for the status flags, as math_nan() is. */
+static long double ld_overflow(void) { volatile long double huge = 1e4000L; return huge * huge; }
+static long double ld_underflow(void) { volatile long double tiny = 1e-4000L; return tiny * tiny; }
 /* 2^t (t not NaN). */
 MATH_CORE ld_exp2(long double t) {
-  if (t > 16400.0L) return 1e4000L * 1e4000L;      /* (past the extended range: an infinity) */
-  if (t < -16500.0L) return 0.0L;
+  if (t > 16400.0L) return ld_overflow();      /* (past the extended range: an infinity) */
+  if (t < -16500.0L) return ld_underflow();
   const long double n = ld_rint(t);
   return ld_fscale(ld_f2xm1(t - n) + 1.0L, n);
 }
 MATH_CORE ld_exp(long double x) {
-  if (x > 12000.0L) return 1e4000L * 1e4000L;
-  if (x < -12000.0L) return 0.0L;
+  if (x > 12000.0L) return ld_overflow();
+  if (x < -12000.0L) return ld_underflow();
   /* (x log2(e) as n + f, f from products that are exact: x and log2(e) split in a 24-bit high part and the rest, so that the fraction keeps its digits when
    * n is large - exp(700) right to the last place) */
   const long double t = x * kLog2e, n = ld_rint(t);
@@ -224,7 +230,7 @@ API double expm1(double x) {
 static int math_log_special(double x, double *out) {
   if (x != x) { *out = x; return 1; }
   if (x < 0) { math_errno(EDOM); *out = math_nan(); return 1; }
-  if (x == 0) { math_errno(ERANGE); *out = -1.0 / 0.0; return 1; }
+  if (x == 0) { math_errno(ERANGE); *out = math_pole(1); return 1; }
   if (math_isinf(x)) { *out = x; return 1; }
   return 0;
 }
@@ -239,7 +245,7 @@ API double log10(double x) {
 API double log1p(double x) {
   if (x != x || x == 0) return x;
   if (x < -1) { math_errno(EDOM); return math_nan(); }
-  if (x == -1) { math_errno(ERANGE); return -1.0 / 0.0; }
+  if (x == -1) { math_errno(ERANGE); return math_pole(1); }
   if (math_isinf(x)) return x;
   return (double)MATH_EVAL(ld_log1p(x));
 }
@@ -265,7 +271,7 @@ API double pow(double x, double y) {
   if (x == 0) {
     if (y > 0) return odd ? x : 0.0;
     math_errno(ERANGE);      /* (a pole: pow(0, -1)) */
-    return odd && 1 / x < 0 ? -1.0 / 0.0 : 1.0 / 0.0;
+    return math_pole(odd && 1 / x < 0);
   }
   if (x < 0 && !integer) { math_errno(EDOM); return math_nan(); }
   const double r = math_finish(MATH_EVAL(ld_pow_abs(x, y)));

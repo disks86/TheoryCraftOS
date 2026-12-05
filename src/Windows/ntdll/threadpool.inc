@@ -116,7 +116,13 @@ static INIT_ONCE g_tp_once;
 static TP_POOL_ *g_tp_default_pool;
 static TP_OBJ_ *g_tp_timers;
 #define TP_MAX_MANAGERS 16      /* a manager thread waits for up to 63 handles: this many of them make 1008 waits */
-typedef struct TP_MGR_ { HANDLE event; TP_OBJ_ *waits; LONG count; LONG started; } TP_MGR_;
+typedef struct TP_MGR_ {
+  HANDLE event;
+  TP_OBJ_ *waits;
+  LONG count;
+  LONG started;
+  TP_TASK_ *inline_head, *inline_tail;      /* callbacks that fired and run on this thread itself, one after the other */
+} TP_MGR_;
 static TP_MGR_ g_tp_mgr[TP_MAX_MANAGERS];      /* manager 0 also keeps the timers, runs the callbacks for its own thread and looks after starved pools */
 static LONG g_tp_default_maximum = 64;
 
@@ -286,6 +292,7 @@ static void tp_object_ref(TP_OBJ_ *object) { __sync_fetch_and_add(&object->refs,
 static void tp_object_unref(TP_OBJ_ *object) {
   if (__sync_sub_and_fetch(&object->refs, 1) != 0) return;
   if (object->pool) tp_pool_unref(object->pool);
+  if (object->rtl) tp_free(object->rtl);
   tp_free(object);
 }
 
@@ -360,21 +367,49 @@ static void tp_list_remove(TP_OBJ_ **head, TP_OBJ_ *o) {
   o->next = o->prev = NULL;
 }
 
+/* Whether the callback runs on the manager thread itself: a wait's with WT_EXECUTEINIOTHREAD (1) or WT_EXECUTEINWAITTHREAD (4), a timer's with WT_EXECUTEINIOTHREAD or
+ * WT_EXECUTEINTIMERTHREAD (0x20). */
+static BOOLEAN tp_runs_inline(const TP_OBJ_ *object) {
+  const TP_RTL_ *r = object->rtl;
+  return r && (r->flags & (object->kind == TP_WAIT_ ? 0x5u : 0x21u)) != 0;
+}
 /* A wait or timer fires: its callback goes to the pool, or to the manager thread itself if the Rtl interface said so. The lock is held. */
-static TP_OBJ_ *g_tp_inline[8];
-static ULONG_PTR g_tp_inline_result[8];
-static ULONG g_tp_inline_count;
 static void tp_fire(TP_OBJ_ *object, ULONG_PTR result) {
-  TP_RTL_ *r = object->rtl;
-  if (r && (r->flags & (0x1u | 0x20u)) && g_tp_inline_count < 8) {
-    tp_object_ref(object);
-    __sync_fetch_and_add(&object->outstanding, 1);
-    __sync_fetch_and_add(&object->running, 1);
-    g_tp_inline[g_tp_inline_count] = object;
-    g_tp_inline_result[g_tp_inline_count++] = result;
-    return;
+  TP_TASK_ *task = tp_runs_inline(object) ? tp_alloc(sizeof(*task)) : NULL;
+  if (!task) { tp_post(object, result, 0, 0); return; }
+  task->object = object;
+  task->a = result;
+  tp_object_ref(object);
+  __sync_fetch_and_add(&object->outstanding, 1);
+  __sync_fetch_and_add(&object->running, 1);
+  TP_MGR_ *mgr = &g_tp_mgr[object->kind == TP_WAIT_ ? object->mgr : 0];
+  if (mgr->inline_tail) mgr->inline_tail->next = task; else mgr->inline_head = task;
+  mgr->inline_tail = task;
+}
+/* Takes the callbacks of an object that has ended out of its manager's queue: those that have not begun do not run (and a callback on the manager thread may wait for the
+ * callbacks of another object, which could not run before it returns). */
+static void tp_cancel_inline(TP_OBJ_ *object) {
+  if (!tp_runs_inline(object)) return;
+  TP_TASK_ *removed = NULL;
+  RtlEnterCriticalSection(&g_tp_lock);
+  TP_MGR_ *mgr = &g_tp_mgr[object->kind == TP_WAIT_ ? object->mgr : 0];
+  for (TP_TASK_ *previous = NULL, *t = mgr->inline_head, *next; t; t = next) {
+    next = t->next;
+    if (t->object != object) { previous = t; continue; }
+    if (previous) previous->next = next; else mgr->inline_head = next;
+    if (mgr->inline_tail == t) mgr->inline_tail = previous;
+    t->next = removed;
+    removed = t;
   }
-  tp_post(object, result, 0, 0);
+  RtlLeaveCriticalSection(&g_tp_lock);
+  while (removed) {
+    TP_TASK_ *next = removed->next;
+    tp_free(removed);
+    removed = next;
+    tp_callback_done(object);
+    if (__sync_sub_and_fetch(&object->running, 1) == 0) RtlWakeAddressAll((PVOID)&object->running);
+    tp_object_unref(object);
+  }
 }
 static DWORD NTAPI tp_manager(PVOID argument) {
   const LONG me = (LONG)(ULONG_PTR)argument;
@@ -458,18 +493,17 @@ static DWORD NTAPI tp_manager(PVOID argument) {
       }
       if (!more) g_tp_starved = 0;
     }
-    TP_OBJ_ *inline_objects[8];
-    ULONG_PTR inline_results[8];
-    const ULONG inline_count = g_tp_inline_count;
-    for (ULONG i = 0; i < inline_count; ++i) { inline_objects[i] = g_tp_inline[i]; inline_results[i] = g_tp_inline_result[i]; }
-    g_tp_inline_count = 0;
-    RtlLeaveCriticalSection(&g_tp_lock);
-    for (ULONG i = 0; i < inline_count; ++i) {      /* the callbacks that are for this thread (WT_EXECUTEINIOTHREAD, WT_EXECUTEINTIMERTHREAD) */
-      TP_TASK_ *task = tp_alloc(sizeof(*task));
-      if (!task) continue;
-      task->object = inline_objects[i];
-      task->a = inline_results[i];
+    /* the callbacks that are for this thread, one at a time: one may end the wait of another that has not begun */
+    for (;;) {
+      TP_TASK_ *task = mgr->inline_head;
+      if (task) {
+        mgr->inline_head = task->next;
+        if (!mgr->inline_head) mgr->inline_tail = NULL;
+      }
+      RtlLeaveCriticalSection(&g_tp_lock);
+      if (!task) break;
       tp_run(task);
+      RtlEnterCriticalSection(&g_tp_lock);
     }
   }
   return 0;
@@ -751,7 +785,13 @@ static NTSTATUS tp_set_wait(TP_OBJ_ *object, HANDLE handle, PLARGE_INTEGER timeo
   NtQuerySystemTime(&now);
   RtlEnterCriticalSection(&g_tp_lock);
   LONG index = object->armed ? object->mgr : -1;
-  if (index < 0) for (LONG i = 0; i < TP_MAX_MANAGERS; ++i) if (g_tp_mgr[i].count < TP_MAX_WAITS) { index = i; break; }
+  /* (waits whose callbacks run on the manager thread are given managers from the other end, and never manager 0: a callback that blocks holds up the waits it shares the
+   * thread with, as on Windows, but not the timers) */
+  if (index < 0 && tp_runs_inline(object)) {
+    for (LONG i = TP_MAX_MANAGERS - 1; i > 0; --i) if (g_tp_mgr[i].count < TP_MAX_WAITS) { index = i; break; }
+  } else if (index < 0) {
+    for (LONG i = 0; i < TP_MAX_MANAGERS; ++i) if (g_tp_mgr[i].count < TP_MAX_WAITS) { index = i; break; }
+  }
   RtlLeaveCriticalSection(&g_tp_lock);
   if (index < 0) return (NTSTATUS)0xC000009A;      /* STATUS_INSUFFICIENT_RESOURCES: 1008 waits are set already */
   NTSTATUS status = tp_start_manager(index);
@@ -982,8 +1022,10 @@ EXPORT NTSTATUS NTAPI RtlUpdateTimer(HANDLE queue, HANDLE timer, ULONG due, ULON
 /* Ends a timer. completion: NULL = do not wait (STATUS_PENDING if a callback runs), INVALID_HANDLE_VALUE = wait for the callbacks, else an event set when they are over. */
 static NTSTATUS tp_end(TP_OBJ_ *object, HANDLE completion) {
   tp_unset(object);
+  tp_cancel_inline(object);
+  const BOOLEAN own_callback = object->callback_thread && object->callback_thread == (ULONG_PTR)TEB_CLIENT_THREAD(NtCurrentTeb());
   /* (from the object's own callback a wait for its callbacks would never end: as with no event - it goes when the callback returns) */
-  if (completion == (HANDLE)(LONG_PTR)-1 && object->callback_thread && object->callback_thread == (ULONG_PTR)TEB_CLIENT_THREAD(NtCurrentTeb())) completion = NULL;
+  if (completion == (HANDLE)(LONG_PTR)-1 && own_callback) completion = NULL;
   NTSTATUS status = STATUS_SUCCESS;
   if (completion == (HANDLE)(LONG_PTR)-1) tp_wait_idle(object);
   else if (object->outstanding > 0) {
@@ -991,11 +1033,11 @@ static NTSTATUS tp_end(TP_OBJ_ *object, HANDLE completion) {
       object->completion_event = completion;
       if (object->outstanding == 0) { HANDLE e = __sync_lock_test_and_set(&object->completion_event, NULL); if (e) NtSetEvent(e, NULL); }
     }
-    status = STATUS_PENDING;
+    /* (a callback on the wait thread - WT_EXECUTEINWAITTHREAD - that ends its own wait has nothing left to wait for: Windows reports success, not a pending callback) */
+    const TP_RTL_ *r = object->rtl;
+    status = own_callback && r && (r->flags & 0x4u) ? STATUS_SUCCESS : STATUS_PENDING;
   } else if (completion) NtSetEvent(completion, NULL);
-  TP_RTL_ *r = object->rtl;
   tp_release(object);
-  (void)r;
   return status;
 }
 EXPORT NTSTATUS NTAPI RtlDeleteTimer(HANDLE queue, HANDLE timer, HANDLE completion) {
@@ -1039,10 +1081,10 @@ EXPORT NTSTATUS NTAPI RtlRegisterWait(PHANDLE out, HANDLE handle, PVOID function
   object->rtl = r;
   object->period = (LONG)timeout;      /* (kept for setting the wait again; INFINITE is -1) */
   LARGE_INTEGER limit = tp_milliseconds(timeout);
+  *out = object;      /* (before the wait is set: the callback may run, and end the wait, before this function returns) */
   status = tp_set_wait(object, handle, timeout == 0xFFFFFFFFu ? NULL : &limit);
-  if (!NT_SUCCESS(status)) { tp_release(object); return status; }
-  *out = object;
-  return STATUS_SUCCESS;
+  if (!NT_SUCCESS(status)) { *out = NULL; tp_release(object); }
+  return status;
 }
 EXPORT NTSTATUS NTAPI RtlDeregisterWaitEx(HANDLE wait, HANDLE completion) {
   if (!wait || wait == (HANDLE)(LONG_PTR)-1) return STATUS_INVALID_HANDLE;
