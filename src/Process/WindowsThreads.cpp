@@ -45,8 +45,9 @@ bool thread_handle_lacks(Process& p, uint64_t handle, uint32_t rights) {
   return (p.files().denied_access(handle / 4 - 1) & rights) == rights;
 }
 
-Process::ThreadRecord* thread_of(Process& p, uint64_t handle) {
-  if (handle == kCurrentThread || handle == 0) return p.runtime() ? p.find_thread(p.runtime()->current_thread_id()) : p.find_thread(p.id());
+// The thread a handle names. NULL is no handle (only NtTerminateThread takes it for the calling thread: null_is_current).
+Process::ThreadRecord* thread_of(Process& p, uint64_t handle, bool null_is_current = false) {
+  if (handle == kCurrentThread || (handle == 0 && null_is_current)) return p.runtime() ? p.find_thread(p.runtime()->current_thread_id()) : p.find_thread(p.id());
   if (handle % 4 != 0 || handle / 4 > Process::kMaxDescriptors) return nullptr;
   const uint64_t slot = handle / 4 - 1;
   if (p.files().kind(slot) != DescriptorKind::Thread) return nullptr;
@@ -135,10 +136,20 @@ uint32_t thread_status_in(Process& target, uint64_t thread_id, uint64_t* exit_co
   return kSuccess;
 }
 
+// The WoW64 CPU area of a thread of a 32-bit program (TEB64.TlsSlots[WOW64_TLS_CPURESERVED]) holds its registers as the kernel last read or changed them for a caller
+// (on Windows, as they were when the thread last left 32-bit code; here a thread of a 32-bit program never runs 64-bit code in user mode).
+void refresh_wow64_cpu_area(Process& target, const Process::ThreadRecord& record, const X86Context& context) {
+  if (target.arch() != UserArch::X86_32 || record.teb == 0) return;
+  uint64_t area = 0;
+  if (!target.read_user_u64(record.teb + kTebCpuReservedSlot, &area) || area == 0) [[unlikely]] return;
+  (void)write_wow64_cpu_area(target, area, context);      // (a program that unmapped its own CPU area has no copy of its registers there; nothing else depends on it)
+}
+
 // The registers of a thread of `target` that has not run yet (or is parked), for GetContext/SetContext.
-uint32_t context_in(Process& target, uint64_t thread_id, bool set, X86Context* context) {
+uint32_t context_in(Process& target, uint64_t thread_id, bool set, X86Context* context, uint32_t* traits) {
   Process::ThreadRecord* record = target.find_thread(thread_id);
   IProcessRuntime* runtime = target.runtime();
+  *traits = target.arch() == UserArch::X86_32 ? kThreadIs32Bit : 0;
   if (!record || !runtime || !context) return kInvalidHandle;
   if (record->finished) return 0xC000004Bu;      // STATUS_THREAD_IS_TERMINATING
   uint64_t stopped_at = 0;
@@ -148,8 +159,14 @@ uint32_t context_in(Process& target, uint64_t thread_id, bool set, X86Context* c
   }
   X86Context probe;
   if (!runtime->get_context(record->id, &probe)) return record->suspend_count == 0 ? 0xC000000Du : 0xC0000001u;      // (it runs: a thread that is not parked has no registers to give)
-  if (set) return runtime->set_context(record->id, *context) ? kSuccess : 0xC0000001u;
+  if (runtime->in_system_call(record->id)) *traits |= kThreadInService;
+  if (set) {
+    if (!runtime->set_context(record->id, *context)) return 0xC0000001u;
+    refresh_wow64_cpu_area(target, *record, *context);
+    return kSuccess;
+  }
   *context = probe;
+  refresh_wow64_cpu_area(target, *record, probe);
   return kSuccess;
 }
 
@@ -346,7 +363,7 @@ uint32_t nt_terminate_thread(Process& p, const SyscallRequest& r) {
     op.thread_id = remote_id; op.size = uint32_t(r.args[1]);
     return p.runtime() ? p.runtime()->remote_operation(remote_id & (kRemoteThreadIdLimit - 1), op) : kNotImplemented;
   }
-  Process::ThreadRecord* record = thread_of(p, r.args[0]);
+  Process::ThreadRecord* record = thread_of(p, r.args[0], true);
   if (!record) return kInvalidHandle;
   const uint64_t self = p.runtime() ? p.runtime()->current_thread_id() : p.id();
   const uint32_t code = uint32_t(r.args[1]);
@@ -488,8 +505,8 @@ uint32_t nt_resume_thread(Process& p, const SyscallRequest& r) {
 
 // NtGetContextThread(HANDLE Thread, PCONTEXT) and NtSetContextThread(HANDLE Thread, PCONTEXT): the thread must be suspended (the call waits a moment for it to stop).
 // The registers of a thread of another program that may be running: it is suspended for the moment (and waited for) unless it is stopped already. `*suspended_here` says it has to
-// be resumed when the caller is done.
-uint32_t remote_get_context(Process& p, uint64_t pid, uint64_t tid, X86Context* context, bool* suspended_here) {
+// be resumed when the caller is done. `*traits` gets what the program says about the thread (kThreadIs32Bit, kThreadInService).
+uint32_t remote_get_context(Process& p, uint64_t pid, uint64_t tid, X86Context* context, bool* suspended_here, uint32_t* traits) {
   IProcessRuntime::RemoteOp op;
   op.kind = IProcessRuntime::RemoteOp::GetContext;
   op.thread_id = tid; op.context = context;
@@ -501,6 +518,7 @@ uint32_t remote_get_context(Process& p, uint64_t pid, uint64_t tid, X86Context* 
   state.thread_id = tid;
   const bool still = debug_stopped_context(pid, tid, &ignored) || (p.runtime()->remote_operation(pid, state) == kSuccess && state.old_protect > 0);
   uint32_t status = p.runtime()->remote_operation(pid, op);
+  *traits = op.type;
   if (status != kSuccess && status != 0xC000000Du) return status;      // (a thread that is gone, or not to be had)
   if (status == kSuccess && still) return status;
   IProcessRuntime::RemoteOp stop;
@@ -510,6 +528,7 @@ uint32_t remote_get_context(Process& p, uint64_t pid, uint64_t tid, X86Context* 
   *suspended_here = true;
   for (uint32_t waited = 0; waited < 3000; ++waited) {
     status = p.runtime()->remote_operation(pid, op);
+    *traits = op.type;
     if (status != 0xC0000001u) break;
     p.block_sleep(1000000);
   }
@@ -522,66 +541,62 @@ void remote_release_context(Process& p, uint64_t pid, uint64_t tid) {
   p.runtime()->remote_operation(pid, go);
 }
 
-uint32_t context_call(Process& p, const SyscallRequest& r, bool set) {
+// Reads or writes the registers of the thread `handle` names through the CONTEXT at `buffer` in the caller's memory: an x64 CONTEXT for a 64-bit caller and an i386 one for
+// a 32-bit caller (NtGetContextThread, NtSetContextThread), or with `wow64` always the i386 one, WOW64_CONTEXT, of a thread of a 32-bit program (ThreadWow64Context;
+// STATUS_INVALID_PARAMETER for a thread that runs 64-bit code).
+uint32_t context_call(Process& p, uint64_t handle, uint64_t buffer, bool set, bool wow64) {
+  const bool caller32 = p.arch() == UserArch::X86_32;
+  auto view_of = [&](uint32_t traits) { return ContextView{wow64 || caller32, (traits & kThreadIs32Bit) != 0, (traits & kThreadInService) != 0}; };
+  // A thread of another program, which `pid` runs: suspended for the moment if it runs, then read and perhaps written.
+  auto remote = [&](uint64_t pid, uint64_t tid) -> uint32_t {
+    X86Context context;
+    bool suspended_here = false;
+    uint32_t traits = 0;
+    const uint32_t status = remote_get_context(p, pid, tid, &context, &suspended_here, &traits);
+    const ContextView view = view_of(traits);
+    uint32_t result = status;
+    if (status == kSuccess && wow64 && !view.thread32) {
+      result = kInvalidParameter;
+    } else if (status == kSuccess && set) {
+      result = kAccessViolation;
+      if (apply_context(p, buffer, &context, view)) {
+        IProcessRuntime::RemoteOp op;
+        op.kind = IProcessRuntime::RemoteOp::SetContext;
+        op.thread_id = tid; op.context = &context;
+        result = p.runtime()->remote_operation(pid, op);
+      }
+    } else if (status == kSuccess) {
+      result = store_context(p, buffer, context, view) ? kSuccess : kAccessViolation;
+    }
+    if (suspended_here) remote_release_context(p, pid, tid);
+    return result == 0xC000010Au || result == kInvalidHandle ? 0xC000004Bu : result;      // (the program is gone: the thread is terminating)
+  };
   uint64_t remote_id = 0;
   bool exited = false;
   uint32_t exit_code = 0;
   uint64_t other_pid = 0;
-  if (remote_thread_handle(p, r.args[0], &remote_id) && p.runtime()) {      // a thread made by CreateRemoteThread in another program
-    X86Context context;
-    IProcessRuntime::RemoteOp op;
-    op.kind = IProcessRuntime::RemoteOp::GetContext;
-    op.thread_id = remote_id; op.context = &context;
-    const uint64_t pid = remote_id & (kRemoteThreadIdLimit - 1);
-    bool suspended_here = false;
-    uint32_t status = remote_get_context(p, pid, remote_id, &context, &suspended_here);
-    uint32_t result = status;
-    if (status == kSuccess && set) {
-      result = kAccessViolation;
-      if (apply_context(p, r.args[1], &context)) {
-        op.kind = IProcessRuntime::RemoteOp::SetContext;
-        result = p.runtime()->remote_operation(pid, op);
-      }
-    } else if (status == kSuccess) {
-      result = store_context(p, r.args[1], context) ? kSuccess : kAccessViolation;
-    }
-    if (suspended_here) remote_release_context(p, pid, remote_id);
-    return result == 0xC000010Au || result == kInvalidHandle ? 0xC000004Bu : result;      // (the program is gone: the thread is terminating)
-  }
-  if (process_handle_info(p, r.args[0], &exited, &exit_code, &other_pid) && other_pid != p.id()) {
+  if (remote_thread_handle(p, handle, &remote_id) && p.runtime()) return remote(remote_id & (kRemoteThreadIdLimit - 1), remote_id);      // a thread made by CreateRemoteThread in another program
+  if (process_handle_info(p, handle, &exited, &exit_code, &other_pid) && other_pid != p.id()) {
     if (exited) return 0xC000004Bu;
-    if (p.runtime()) {      // the main thread of a program whose handle this is
-      X86Context main_context;
-      IProcessRuntime::RemoteOp op;
-      op.kind = IProcessRuntime::RemoteOp::GetContext;
-      op.thread_id = other_pid; op.context = &main_context;
-      bool suspended_here = false;
-      uint32_t status = remote_get_context(p, other_pid, other_pid, &main_context, &suspended_here);
-      uint32_t result = status;
-      if (status == kSuccess && set) {
-        result = kAccessViolation;
-        if (apply_context(p, r.args[1], &main_context)) {
-          op.kind = IProcessRuntime::RemoteOp::SetContext;
-          result = p.runtime()->remote_operation(other_pid, op);
-        }
-      } else if (status == kSuccess) {
-        result = store_context(p, r.args[1], main_context) ? kSuccess : kAccessViolation;
-      }
-      if (suspended_here) remote_release_context(p, other_pid, other_pid);
-      return result == 0xC000010Au || result == kInvalidHandle ? 0xC000004Bu : result;
-    }
+    if (p.runtime()) return remote(other_pid, other_pid);      // the main thread of a program whose handle this is
   }
-  Process::ThreadRecord* record = thread_of(p, r.args[0]);
+  Process::ThreadRecord* record = thread_of(p, handle);
   if (!record) return kInvalidHandle;
   IProcessRuntime* runtime = p.runtime();
   if (!runtime) return kNotImplemented;
+  if (wow64 && !caller32) return kInvalidParameter;      // (a thread of this 64-bit program runs 64-bit code)
   if (record->finished) return 0xC000004Bu;
-  X86Context context;
-  if (record->id == runtime->current_thread_id()) {      // the caller's own registers: those of this system call, as Windows takes them from the trap frame
-    if (!runtime->get_context(record->id, &context)) [[unlikely]] return 0xC0000001u;
-    if (!set) return store_context(p, r.args[1], context) ? kSuccess : kAccessViolation;
-    if (!apply_context(p, r.args[1], &context)) [[unlikely]] return kAccessViolation;
-    return runtime->set_context(record->id, context) ? kSuccess : 0xC0000001u;
+  if (record->id == runtime->current_thread_id()) {      // the calling thread's own: its registers as they are at this call; set, they take effect when it returns
+    // (A WOW64_CONTEXT is a 32-bit caller's own CONTEXT layout, so what NtContinue reads is right for it too.)
+    if (set) {
+      uint8_t probe[8];
+      if (!p.read_user(buffer, ByteView(probe))) return kAccessViolation;
+      p.request_context_restore(buffer);      // (the way NtContinue goes on: only the parts the ContextFlags name change)
+      return kSuccess;
+    }
+    X86Context context;
+    if (!runtime->get_context(record->id, &context)) return 0xC0000001u;
+    return store_context(p, buffer, context, view_of((caller32 ? kThreadIs32Bit : 0) | kThreadInService)) ? kSuccess : kAccessViolation;      // (it is in this call)
   }
   if (record->suspend_count == 0 && record->started) return 0xC000000Du;      // a thread that runs: its registers are not to be had
   for (uint32_t waited = 0; record->started && !runtime->is_parked(record->id); ++waited) {      // it stops at its next system call or timer tick
@@ -589,13 +604,32 @@ uint32_t context_call(Process& p, const SyscallRequest& r, bool set) {
     p.block_sleep(1000000);
     if (record->finished) return 0xC000004Bu;
   }
+  X86Context context;
   if (!runtime->get_context(record->id, &context)) return 0xC0000001u;
-  if (!set) return store_context(p, r.args[1], context) ? kSuccess : kAccessViolation;
-  if (!apply_context(p, r.args[1], &context)) return kAccessViolation;
-  return runtime->set_context(record->id, context) ? kSuccess : 0xC0000001u;
+  const ContextView view = view_of((caller32 ? kThreadIs32Bit : 0) | (runtime->in_system_call(record->id) ? kThreadInService : 0));
+  if (!set) {
+    if (!store_context(p, buffer, context, view)) return kAccessViolation;
+    refresh_wow64_cpu_area(p, *record, context);
+    return kSuccess;
+  }
+  if (!apply_context(p, buffer, &context, view)) return kAccessViolation;
+  if (!runtime->set_context(record->id, context)) return 0xC0000001u;
+  refresh_wow64_cpu_area(p, *record, context);
+  return kSuccess;
 }
-uint32_t nt_get_context_thread(Process& p, const SyscallRequest& r) { return context_call(p, r, false); }
-uint32_t nt_set_context_thread(Process& p, const SyscallRequest& r) { return context_call(p, r, true); }
+uint32_t nt_get_context_thread(Process& p, const SyscallRequest& r) { return context_call(p, r.args[0], r.args[1], false, false); }
+
+// ThreadWow64Context (29) of NtQueryInformationThread and NtSetInformationThread: the WOW64_CONTEXT of a thread of a 32-bit program, which the caller's ContextFlags
+// choose the parts of (RtlWow64GetThreadContext, RtlWow64SetThreadContext). The handle needs THREAD_GET_CONTEXT or THREAD_SET_CONTEXT; the buffer is exactly one
+// WOW64_CONTEXT; nothing is written to ReturnLength.
+constexpr uint32_t kThreadWow64Context = 29;
+uint32_t wow64_context_information(Process& p, uint64_t handle, uint64_t buffer, uint32_t length, bool set) {
+  if (thread_handle_lacks(p, handle, set ? 0x10 : 0x8)) [[unlikely]] return 0xC0000022u;      // STATUS_ACCESS_DENIED
+  if (length != kContextBytes32) [[unlikely]] return kInfoLengthMismatch;
+  if (buffer == 0) [[unlikely]] return kAccessViolation;
+  return context_call(p, handle, buffer, set, true);
+}
+uint32_t nt_set_context_thread(Process& p, const SyscallRequest& r) { return context_call(p, r.args[0], r.args[1], true, false); }
 
 // NtQueueApcThread(Thread, ApcRoutine, Arg1, Arg2, Arg3): the routine will be called with the arguments in that thread when it waits alertably (SleepEx, WaitForSingleObjectEx, ...)
 // or tests for it (NtTestAlert); an alertable wait that is going on ends at once.
@@ -727,10 +761,11 @@ uint32_t nt_get_next_thread(Process& p, const SyscallRequest& r) {
 }
 
 // NtQueryInformationThread(Thread, Class, Buffer, Length, ReturnLength): basic information (0), times (1), the start address (9), whether it is the last thread (12),
-// and the suspend count (35).
+// the WOW64_CONTEXT of a thread of a 32-bit program (29) and the suspend count (35).
 uint32_t nt_query_information_thread(Process& p, const SyscallRequest& r) {
   uint64_t returned = 0;
   if (!windowsabi::argument(p, r, 4, &returned)) return kAccessViolation;
+  if (uint32_t(r.args[1]) == kThreadWow64Context) return wow64_context_information(p, r.args[0], r.args[2], uint32_t(r.args[3]), false);      // (of another program's thread too)
   uint64_t remote_id = 0;
   bool main_thread_of_other = false;      // the thread handle CreateProcess gave out: the process object, whose id is also the id of its main thread
   {
@@ -815,6 +850,7 @@ uint32_t nt_query_information_thread(Process& p, const SyscallRequest& r) {
 // NtSetInformationThread(Thread, Class, Buffer, Length): priority (2, 3: the value is kept for the program to read back), affinity (4), ideal processor (13, which
 // only has to name a core that exists), and hiding from a debugger (17: nothing to hide from).
 uint32_t nt_set_information_thread(Process& p, const SyscallRequest& r) {
+  if (uint32_t(r.args[1]) == kThreadWow64Context) return wow64_context_information(p, r.args[0], r.args[2], uint32_t(r.args[3]), true);
   if (thread_handle_lacks(p, r.args[0], uint32_t(r.args[1]) == 38 ? (0x20 | 0x400) : 0x20)) return 0xC0000022u;      // THREAD_SET_INFORMATION (THREAD_SET_LIMITED_INFORMATION is enough to name a thread)
   const uint32_t info_class = uint32_t(r.args[1]), length = uint32_t(r.args[3]);
   if (info_class == 5) {      // ThreadImpersonationToken: the thread impersonates the token (0: it stops); any thread, another program's too (the token service finds it)

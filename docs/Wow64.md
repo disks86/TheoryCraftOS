@@ -36,6 +36,37 @@ it, the 32-bit TEB the program sees (the FS base). The kernel fills in what code
 pointer, the exception chain's end, and the thread-local storage pointer. The 32-bit PEB, process parameters and loader lists are the 32-bit ntdll's
 to make, from the 64-bit ones.
 
+The 32-bit stack is the 32-bit TEB's (`StackBase`, `StackLimit`, `DeallocationStack`; a guard page that the stack grows into moves the 32-bit TEB's
+`StackLimit`), and the libraries read it there (`TEB_STACK_BASE` and its siblings in tcos_win.h). The 64-bit TEB's stack fields describe what
+Windows keeps at the top of a WoW64 thread's 64-bit stack, the **CPU area**: a page after the 32-bit TEB (src/Process/WindowsStartup.cpp) whose
+`WOW64_CPURESERVED` (`Machine` = `IMAGE_FILE_MACHINE_I386`) and `WOW64_CONTEXT` are where `TEB64.TlsSlots[WOW64_TLS_CPURESERVED]` and
+`StackBase` point. `TEB64.WowTebOffset` is 0x2000 and `TEB32.WowTebOffset` -0x2000, as on Windows.
+
+**A debugger's view of a 32-bit thread.** A 64-bit program (a debugger, a crash reporter) reads and writes the registers of a 32-bit thread
+two ways, as on Windows:
+
+- As a `WOW64_CONTEXT` (the i386 `CONTEXT`): `RtlWow64GetThreadContext`/`RtlWow64SetThreadContext` and kernel32's `Wow64GetThreadContext`/
+  `Wow64SetThreadContext` are `ThreadWow64Context` (29) of `NtQueryInformationThread`/`NtSetInformationThread` (src/Process/WindowsThreads.cpp,
+  `wow64_context_information`): the buffer is exactly 0x2CC bytes (else `STATUS_INFO_LENGTH_MISMATCH`), the handle needs `THREAD_GET_CONTEXT` or
+  `THREAD_SET_CONTEXT`, and a thread that runs 64-bit code is `STATUS_INVALID_PARAMETER`.
+- As an x64 `CONTEXT` (`NtGetContextThread`): the same registers zero-extended, with the 32-bit code segment (0x23) and the same data, FS and GS selectors as the `WOW64_CONTEXT`. A 32-bit thread never runs
+  64-bit code in user mode here (its system calls go straight to the kernel), so every sample shows the 32-bit `CS`; Wine's test takes that as
+  "no 64-bit half to look at" and skips the checks of the 64-bit half (r12-r14 pointing at the TEB, the CPU area and the 64-bit stack).
+- `CONTEXT_EXCEPTION_REQUEST` is answered with `CONTEXT_EXCEPTION_REPORTING`, and `CONTEXT_SERVICE_ACTIVE` for a thread that waits in a system
+  call. `CONTEXT_EXCEPTION_ACTIVE` is never reported (the kernel keeps no "delivering an exception" state).
+- The kernel writes the registers into the thread's CPU area (`WOW64_CONTEXT_ALL`) whenever it reads or changes them for a caller, so
+  `RtlWow64GetCpuAreaInfo` on the area read with `ReadProcessMemory` finds what the last `GetThreadContext` saw. On Windows the area holds the
+  registers as of the thread's last switch to 64-bit code instead; here there is no such switch, and before anyone has asked, the area holds only
+  its header.
+- `RtlWow64GetThreadSelectorEntry`/`Wow64GetThreadSelectorEntry` describe the selectors of the thread's `WOW64_CONTEXT`: the 32-bit code segment
+  and the flat data segment (DS, ES, SS and FS), 0 to 4 GiB. Windows gives FS a selector of its own whose base is the 32-bit TEB; here FS holds
+  the flat data selector and the TEB is the FS base register, so no selector leads to the TEB (find it with `ThreadBasicInformation`).
+- A new 32-bit thread starts with the start routine in EAX and its parameter in EBX (and on its stack), ECX and EDX zero, EFLAGS 0x202, as on Windows.
+- The x87 state in a 32-bit `CONTEXT`'s `FloatSave` is what 64-bit Windows gives a WoW64 thread: the control, status and tag words with their upper
+  halves zero, and the last instruction's opcode (FOP) in the upper half of `ErrorSelector`.
+- `C:\Windows\SysWOW64\cmd.exe` is the 32-bit build of cmd.exe (Wine's test starts it as its 32-bit thread to look at). The RAM file system of a
+  `TCOS_WINE_TEST_PROGRAM` boot (scripts/winetest.sh) has all of SysWOW64 too, so Wine's tests can start 32-bit programs.
+
 **What a 32-bit program is told about itself.** As under WOW64: `IsWow64Process` says yes (`ProcessWow64Information` is nonzero for the calling
 process), `GetSystemInfo` describes a 32-bit processor and `GetNativeSystemInfo` the real one, and turning file-system redirection off and on
 succeeds (nothing is redirected here: System32 is System32 for a 32-bit program too, and its libraries are found in SysWOW64 by the loader).

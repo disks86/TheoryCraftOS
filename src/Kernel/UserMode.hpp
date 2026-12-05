@@ -135,6 +135,7 @@ struct Task final : process::IProcessRuntime {
   bool park_wanted() override;
   bool get_context(uint64_t id, process::X86Context* out) override;
   bool set_context(uint64_t id, const process::X86Context& context) override;
+  bool in_system_call(uint64_t id) override;
   void request_terminate(uint64_t id, uint32_t code) override;
   uint32_t processor_count() override;
   void memory_status(uint64_t* total_bytes, uint64_t* free_bytes) override;

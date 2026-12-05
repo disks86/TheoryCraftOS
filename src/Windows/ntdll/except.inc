@@ -437,7 +437,7 @@ __asm__(
     "  movl $0x10000F, 0x30(%rcx)\n"
     "  movq 0x78(%rcx), %rax\n"
     "  ret\n"
-    ".globl RtlRestoreContext\nRtlRestoreContext:\n"
+    "restore_context_raw:\n"      /* (loads every register of the CONTEXT and goes on at its Rip; RtlRestoreContext below does what the record asks for first) */
     "  ldmxcsr 0x34(%rcx)\n"
     "  fxrstor 0x100(%rcx)\n"
     "  movq 0x98(%rcx), %r8\n  movq 0xF8(%rcx), %r9\n"
@@ -447,9 +447,61 @@ __asm__(
     "  movq %r8, %rsp\n"
     "  movq 0xB8(%rcx), %r8\n  movq 0x80(%rcx), %rcx\n"
     "  ret\n"
-    ".section .drectve\n.ascii \" -export:RtlCaptureContext -export:RtlRestoreContext\"\n.text\n");
+    ".section .drectve\n.ascii \" -export:RtlCaptureContext\"\n.text\n");
 IMPORT void NTAPI RtlCaptureContext(CONTEXT *);
-IMPORT void NTAPI RtlRestoreContext(CONTEXT *, EXCEPTION_RECORD *);
+__attribute__((noreturn)) void restore_context_raw(CONTEXT *);
+
+/* The consolidation callback of STATUS_UNWIND_CONSOLIDATE (how a C++ catch block runs: the callback is the catch funclet, it returns where to go on). It runs on the
+ * current stack, under a frame whose unwind data leads to the target context - a machine frame with its Rip and Rsp, and its nonvolatile registers as saved ones -
+ * so an exception thrown inside the catch block unwinds through the frames of the target, as on Windows. */
+PVOID call_consolidate_callback(CONTEXT *context, PVOID (CALLBACK *callback)(EXCEPTION_RECORD *), EXCEPTION_RECORD *record);
+__asm__(
+    ".text\n"
+    ".seh_proc call_consolidate_callback\n"
+    "call_consolidate_callback:\n"
+    "  subq $0x28, %rsp\n"
+    "  .seh_pushframe\n"
+    "  subq $0x60, %rsp\n"
+    "  .seh_stackalloc 0x60\n"
+    "  movq 0x90(%rcx), %rax\n  movq %rax, 0x20(%rsp)\n  .seh_savereg %rbx, 0x20\n"
+    "  movq 0xA0(%rcx), %rax\n  movq %rax, 0x28(%rsp)\n  .seh_savereg %rbp, 0x28\n"
+    "  movq 0xA8(%rcx), %rax\n  movq %rax, 0x30(%rsp)\n  .seh_savereg %rsi, 0x30\n"
+    "  movq 0xB0(%rcx), %rax\n  movq %rax, 0x38(%rsp)\n  .seh_savereg %rdi, 0x38\n"
+    "  movq 0xD8(%rcx), %rax\n  movq %rax, 0x40(%rsp)\n  .seh_savereg %r12, 0x40\n"
+    "  movq 0xE0(%rcx), %rax\n  movq %rax, 0x48(%rsp)\n  .seh_savereg %r13, 0x48\n"
+    "  movq 0xE8(%rcx), %rax\n  movq %rax, 0x50(%rsp)\n  .seh_savereg %r14, 0x50\n"
+    "  movq 0xF0(%rcx), %rax\n  movq %rax, 0x58(%rsp)\n  .seh_savereg %r15, 0x58\n"
+    "  .seh_endprologue\n"
+    "  movq 0xF8(%rcx), %rax\n  movq %rax, 0x60(%rsp)\n"      /* the machine frame: Rip, then Rsp 0x18 further */
+    "  movq 0x98(%rcx), %rax\n  movq %rax, 0x78(%rsp)\n"
+    "  movq %r8, %rcx\n"
+    "  callq *%rdx\n"
+    "  addq $0x88, %rsp\n"
+    "  ret\n"
+    "  .seh_endproc\n");
+
+#define STATUS_LONGJUMP ((NTSTATUS)0x80000026)
+#define STATUS_UNWIND_CONSOLIDATE ((NTSTATUS)0x80000029)
+/* _JUMP_BUFFER of x86-64 (setjmp.h): what STATUS_LONGJUMP goes back to. */
+typedef struct { ULONG64 Frame, Rbx, Rsp, Rbp, Rsi, Rdi, R12, R13, R14, R15, Rip; ULONG MxCsr; USHORT FpCsr, Spare; M128A Xmm[10]; } TCOS_JUMP_BUFFER;
+
+/* RtlRestoreContext(Context, ExceptionRecord): the thread goes on with the context; for STATUS_LONGJUMP with the registers of the jump buffer, for
+ * STATUS_UNWIND_CONSOLIDATE at the address the consolidation callback returns. */
+EXPORT void NTAPI RtlRestoreContext(CONTEXT *context, EXCEPTION_RECORD *record) {
+  if (record && record->ExceptionCode == (DWORD)STATUS_LONGJUMP && record->NumberParameters >= 1) {
+    const TCOS_JUMP_BUFFER *jump = (const TCOS_JUMP_BUFFER *)record->ExceptionInformation[0];
+    context->Rbx = jump->Rbx; context->Rsp = jump->Rsp; context->Rbp = jump->Rbp; context->Rsi = jump->Rsi; context->Rdi = jump->Rdi;
+    context->R12 = jump->R12; context->R13 = jump->R13; context->R14 = jump->R14; context->R15 = jump->R15;
+    context->Rip = jump->Rip;
+    for (int i = 0; i < 10; ++i) memcpy(&CONTEXT_XMM(context, i + 6), &jump->Xmm[i], sizeof(M128A));
+    context->MxCsr = jump->MxCsr;
+    memcpy((BYTE *)context->FltSave + 0x18, &jump->MxCsr, 4);      /* XMM_SAVE_AREA32: MxCsr, ControlWord */
+    memcpy((BYTE *)context->FltSave, &jump->FpCsr, 2);
+  } else if (record && record->ExceptionCode == (DWORD)STATUS_UNWIND_CONSOLIDATE && record->NumberParameters >= 1) {
+    context->Rip = (ULONG64)call_consolidate_callback(context, (PVOID (CALLBACK *)(EXCEPTION_RECORD *))record->ExceptionInformation[0], record);
+  }
+  restore_context_raw(context);
+}
 
 /* ---- vectored handlers and the top-level filter ----------------------------------------------------------------------------------------------------------- */
 
@@ -642,9 +694,10 @@ EXPORT NTSTATUS NTAPI NtRaiseException(EXCEPTION_RECORD *record, CONTEXT *contex
 /* Walks the frames from the caller of RtlUnwindEx out to `target_frame` (NULL: all of them), giving each frame's handler its chance to clean up (EXCEPTION_UNWINDING), then
  * continues at `target_ip` in the target frame with `return_value` in RAX. */
 EXPORT void NTAPI RtlUnwindEx(PVOID target_frame, PVOID target_ip, EXCEPTION_RECORD *record, PVOID return_value, CONTEXT *original, PUNWIND_HISTORY_TABLE history) {
-  (void)original;
   EXCEPTION_RECORD local;
-  CONTEXT context, next;
+  CONTEXT own, next;
+  CONTEXT *const context_buffer = original ? original : &own;      /* (Windows unwinds in the caller's CONTEXT, which the handlers and the callback see) */
+#define context (*context_buffer)
   DISPATCHER_CONTEXT dc;
   RtlCaptureContext(&context);
   /* start at the caller of this function */
@@ -673,9 +726,10 @@ EXPORT void NTAPI RtlUnwindEx(PVOID target_frame, PVOID target_ip, EXCEPTION_REC
     context = next;
   }
   context.Rax = (ULONG64)return_value;
-  context.Rip = (ULONG64)target_ip;
+  if (local.ExceptionCode != (DWORD)STATUS_UNWIND_CONSOLIDATE) context.Rip = (ULONG64)target_ip;      /* (a consolidation goes on where its callback says) */
   context.ContextFlags &= ~(DWORD)CONTEXT_UNWOUND_TO_CALL;
   RtlRestoreContext(&context, &local);
+#undef context
 }
 EXPORT void NTAPI RtlUnwind(PVOID target_frame, PVOID target_ip, EXCEPTION_RECORD *record, PVOID return_value) {
   CONTEXT context;
@@ -730,7 +784,7 @@ EXPORT EXCEPTION_DISPOSITION __C_specific_handler(EXCEPTION_RECORD *record, PVOI
       if (verdict == EXCEPTION_CONTINUE_SEARCH) continue;
       if (verdict == EXCEPTION_CONTINUE_EXECUTION) return ExceptionContinueExecution;
     }
-    RtlUnwindEx(frame, (PVOID)(base + s->JumpTarget), record, (PVOID)0, dc->ContextRecord, dc->HistoryTable);
+    RtlUnwindEx(frame, (PVOID)(base + s->JumpTarget), record, (PVOID)(ULONG_PTR)record->ExceptionCode, dc->ContextRecord, dc->HistoryTable);      /* (the __except block finds the code in RAX, as GetExceptionCode() reads it) */
   }
   return ExceptionContinueSearch;
 }

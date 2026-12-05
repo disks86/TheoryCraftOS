@@ -45,7 +45,8 @@ void write_float_save(ByteWriter& w, ConstByteView image) {
   ByteReader r(image);
   const uint16_t control = r.le16(), status = r.le16();
   const uint8_t present = r.u8();      // one bit per physical register: in use
-  r.skip(1 + 2);
+  r.skip(1);
+  const uint16_t opcode = r.le16();      // (the last x87 instruction's opcode, FOP)
   const uint32_t error_offset = r.le32();
   const uint16_t error_selector = r.le16();
   r.skip(2);
@@ -67,13 +68,14 @@ void write_float_save(ByteWriter& w, ConstByteView image) {
     }
     tags = uint16_t(tags | tag << (2 * physical));
   }
-  w.le32(0xFFFF0000u | control);
-  w.le32(0xFFFF0000u | status);
-  w.le32(0xFFFF0000u | tags);
+  // (as 64-bit Windows converts an FXSAVE image for a WoW64 thread: the 16-bit words with the upper halves zero, and FOP in the upper half of the error selector)
+  w.le32(control);
+  w.le32(status);
+  w.le32(tags);
   w.le32(error_offset);
-  w.le32(error_selector);
+  w.le32(error_selector | uint32_t{opcode} << 16);
   w.le32(data_offset);
-  w.le32(0xFFFF0000u | data_selector);
+  w.le32(data_selector);
   for (uint32_t i = 0; i < 8; ++i) w.bytes(image.subview(32 + 16 * i, 10));
   w.le32(0);      // Cr0NpxState
 }
@@ -94,7 +96,7 @@ void read_float_save(ConstByteView area, ByteView fpu) {
   w.le16(uint16_t(status));
   w.u8(present);
   w.u8(0);
-  w.le16(0);
+  w.le16(uint16_t((error_selector >> 16) & 0x7FF));      // FOP (11 bits), which the upper half of the error selector carries
   w.le32(error_offset);
   w.le16(uint16_t(error_selector));
   w.le16(0);
@@ -154,11 +156,21 @@ bool dispatch_exception32(Process& process, const X86Context& at, const Exceptio
   return true;
 }
 
-bool store_context32(Process& process, uint64_t address, const X86Context& at) {
+// What a caller that set CONTEXT_EXCEPTION_REQUEST is told about the thread: that the answer says so (CONTEXT_EXCEPTION_REPORTING), and whether the thread is inside a
+// system service. (CONTEXT_EXCEPTION_ACTIVE, a thread stopped while the kernel delivers an exception to it, is never reported: the kernel keeps no such state.)
+uint32_t reported_flags(uint32_t flags, const ContextView& view) {
+  if (!(flags & kContextExceptionRequest)) return flags;
+  flags = (flags & ~(kContextExceptionActive | kContextServiceActive)) | kContextExceptionReporting;
+  return view.in_service ? flags | kContextServiceActive : flags;
+}
+
+bool store_context32(Process& process, uint64_t address, const X86Context& at, const ContextView& view) {
   uint8_t buffer[kContextBytes32], full[kContextBytes32];
   if (!process.read_user(address, ByteView(buffer))) [[unlikely]] return false;
   const uint32_t flags = ByteReader{ConstByteView(buffer)}.le32();
   if ((flags & kContextI386) != kContextI386) return false;
+  const uint32_t reported = reported_flags(flags, view);
+  for (uint32_t i = 0; i < 4; ++i) buffer[i] = uint8_t(reported >> (8 * i));
   ByteWriter w{ByteView(full)};
   write_context32(w, at, flags);
   if (!w.ok()) [[unlikely]] return false;
@@ -303,15 +315,24 @@ bool dispatch_exception(Process& process, const X86Context& at, const ExceptionI
 }
 
 bool store_context(Process& process, uint64_t address, const X86Context& at) {
-  if (process.arch() == UserArch::X86_32) return store_context32(process, address, at);
+  const bool narrow = process.arch() == UserArch::X86_32;
+  return store_context(process, address, at, ContextView{narrow, narrow, false});
+}
+
+bool store_context(Process& process, uint64_t address, const X86Context& at, const ContextView& view) {
+  if (view.layout32) return store_context32(process, address, at, view);
   uint8_t buffer[kContextBytes];
   if (!process.read_user(address, ByteView(buffer))) [[unlikely]] return false;
   uint32_t flags = uint32_t(buffer[0x30]) | uint32_t(buffer[0x31]) << 8 | uint32_t(buffer[0x32]) << 16 | uint32_t(buffer[0x33]) << 24;
   if ((flags & kContextAmd64) != kContextAmd64) return false;
   auto put = [&](uint32_t offset, uint64_t value, uint32_t bytes) { for (uint32_t i = 0; i < bytes; ++i) buffer[offset + i] = uint8_t(value >> (8 * i)); };
+  put(0x30, reported_flags(flags, view), 4);
+  // The selectors the thread runs with: those of 64-bit code, or for a thread of a 32-bit program the ones its WOW64_CONTEXT shows (it is in 32-bit code whenever it
+  // is in user mode: its system calls go straight to the kernel, there is no 64-bit half in user mode).
+  const uint16_t code = view.thread32 ? kUserCode32 : kUserCode64;
   if (flags & kContextControl) {
-    put(0x38, kUserCode64, 2);      // cs
-    put(0x42, kUserData, 2);        // ss
+    put(0x38, code, 2);         // cs
+    put(0x42, kUserData, 2);    // ss
     put(0x44, at.rflags, 4);
     put(0x98, at.gpr[X86Context::kRsp], 8);
     put(0xF8, at.rip, 8);
@@ -328,7 +349,12 @@ bool store_context(Process& process, uint64_t address, const X86Context& at) {
 }
 
 bool apply_context(Process& process, uint64_t address, X86Context* context) {
-  if (process.arch() == UserArch::X86_32) return apply_context32(process, address, context);
+  const bool narrow = process.arch() == UserArch::X86_32;
+  return apply_context(process, address, context, ContextView{narrow, narrow, false});
+}
+
+bool apply_context(Process& process, uint64_t address, X86Context* context, const ContextView& view) {
+  if (view.layout32) return apply_context32(process, address, context);
   uint8_t buffer[kContextBytes];
   if (!process.read_user(address, ByteView(buffer))) [[unlikely]] return false;
   ByteReader r{ConstByteView(buffer)};
@@ -344,7 +370,8 @@ bool apply_context(Process& process, uint64_t address, X86Context* context) {
   ConstByteView fpu = r.take(512);
   if (!r.ok() || (flags & kContextAmd64) != kContextAmd64) return false;
   if (flags & kContextControl) {
-    if (rip >= kUserLimit || gpr[X86Context::kRsp] >= kUserLimit) [[unlikely]] return false;
+    const uint64_t limit = view.thread32 ? kUserLimit32 : kUserLimit;      // (32-bit code cannot be at or use a stack above 2 GiB)
+    if (rip >= limit || gpr[X86Context::kRsp] >= limit) [[unlikely]] return false;
     context->rip = rip;
     context->gpr[X86Context::kRsp] = gpr[X86Context::kRsp];
     context->rflags = (uint64_t{eflags} & kFlagsUser) | 0x202;
@@ -358,6 +385,18 @@ bool apply_context(Process& process, uint64_t address, X86Context* context) {
     for (uint32_t i = 0; i < 4; ++i) context->fpu[24 + i] = uint8_t(safe >> (8 * i));
   }
   return true;
+}
+
+bool write_wow64_cpu_area(Process& process, uint64_t address, const X86Context& context) {
+  static_assert(4 + kContextBytes32 + 8 == kWow64CpuAreaBytes, "WOW64_CPURESERVED, the i386 CONTEXT (4-aligned), the pointer to the extended context (8-aligned: 0x2D0)");
+  uint8_t area[kWow64CpuAreaBytes];
+  ByteWriter w{ByteView(area)};
+  w.le16(0);           // Flags
+  w.le16(0x014C);      // Machine: IMAGE_FILE_MACHINE_I386
+  write_context32(w, context, kContextI386 | kContextControl | kContextInteger | kContextSegments | kContextFloatingPoint | 0x10 | kContextExtendedRegisters);      // (0x10: debug registers)
+  w.zeros(8);      // ContextEx: no extended (AVX) state is kept
+  if (!w.ok() || w.position() != sizeof(area)) [[unlikely]] return false;
+  return process.write_user(address, ConstByteView(area));
 }
 
 }  // namespace process

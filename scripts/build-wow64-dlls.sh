@@ -63,6 +63,10 @@ build_one() {
     shlwapi) build shlwapi 0x76000000 0 $w/shlwapi/shlwapi.c $(lib ntdll kernel32 advapi32 oleaut32 user32) ;;
     shcore) build shcore 0x76400000 0 $w/shcore/shcore.c $(lib ntdll kernel32 advapi32 ole32 win32u) ;;
     shell32) build shell32 0x76800000 0 $w/shell32/shell32.c $(lib ntdll kernel32 advapi32 user32 ole32) ;;
+    cmd)      # cmd.exe for 32-bit programs (C:\Windows\SysWOW64\cmd.exe, as on Windows): the same program as the 64-bit one, a program linked against kernel32.dll alone
+      local program_flags=${flags/-shared/}
+      program_flags=${program_flags/-Wl,--entry=_DllMain@12/}
+      $cc $program_flags -Wl,--entry=_cmd_main@0 -Wl,--subsystem,console -o "$out/cmd.exe" $w/cmd/cmd.c $(lib kernel32) -lgcc ;;
     *)
       # Any other library: its own code if it has any (src/Windows/<dll>/<dll>.c), over ntdll, kernel32 and the libraries it imports; without code of
       # its own it is its stubs. The image base is only a wish (the loader moves a library whose place is taken).
@@ -96,7 +100,7 @@ build_one() {
 # The first fourteen in the order they need each other; the rest need only those (and bcrypt before crypt32). Not built for i386: vulkan-1, whose
 # source does not compile for it yet (a 32-bit program's Vulkan handles are 64-bit numbers, not pointers; docs/Wow64.md).
 LIBRARIES="ntdll kernel32 msvcrt advapi32 win32u gdi32 user32 comctl32 version oleaut32 ole32 shlwapi shcore shell32
-           rpcrt4 secur32 bcrypt crypt32 ncrypt userenv setupapi iphlpapi psapi wininet winhttp wintrust netapi32 dwmapi uxtheme mswsock gdiplus msimg32 opengl32 glu32 dnsapi mpr wtsapi32 powrprof cfgmgr32 dxgi d3d12 d3d9 d3d8 ddraw d3d11 d3d10core d3d10 d3d10_1 dwrite avrt winspool wevtapi pdh winmm dsound mmdevapi xaudio2_8 xaudio2_9 imm32 dbghelp wldap32 urlmon msi propsys hid usp10 winscard odbc32 xinput1_4 dinput8 d2d1 d3dcompiler_47 lz32 oleacc oledlg credui ntdsapi samlib activeds normaliz sensapi authz rasapi32 bcryptprimitives combase mfplat mf mfreadwrite dcomp uiautomationcore dhcpcsvc esent ndfapi tbs winusb cryptui bthprops comdlg32 ws2_32 shfolder msxml3 msxml6 cabinet"
+           rpcrt4 secur32 bcrypt crypt32 ncrypt userenv setupapi iphlpapi psapi wininet winhttp wintrust netapi32 dwmapi uxtheme mswsock gdiplus msimg32 opengl32 glu32 dnsapi mpr wtsapi32 powrprof cfgmgr32 dxgi d3d12 d3d9 d3d8 ddraw d3d11 d3d10core d3d10 d3d10_1 dwrite avrt winspool wevtapi pdh winmm dsound mmdevapi xaudio2_8 xaudio2_9 imm32 dbghelp wldap32 urlmon msi propsys hid usp10 winscard odbc32 xinput1_4 dinput8 d2d1 d3dcompiler_47 lz32 oleacc oledlg credui ntdsapi samlib activeds normaliz sensapi authz rasapi32 bcryptprimitives combase mfplat mf mfreadwrite dcomp uiautomationcore dhcpcsvc esent ndfapi tbs winusb cryptui bthprops comdlg32 ws2_32 shfolder msxml3 msxml6 cabinet cmd"      # (cmd: cmd.exe, a program)
 # The libraries others are linked against are built one after the other; the rest, which nothing here imports from, side by side.
 ordered=" ntdll kernel32 msvcrt advapi32 win32u gdi32 user32 comctl32 version oleaut32 ole32 shlwapi shcore shell32 bcrypt dxgi d3d12 d3d9 d3d11 d3d10core "      # (dxgi, d3d12: d3d11 is linked against them; d3d9: d3d8; d3d11, d3d10core: d3d10 and d3d10_1)
 pids=()

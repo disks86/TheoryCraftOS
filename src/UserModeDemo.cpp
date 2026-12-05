@@ -5761,6 +5761,10 @@ extern "C" const uint8_t tcos_wine_test_program[];
 extern "C" const uint8_t tcos_wine_test_program_end[];
 extern "C" const DemoFile tcos_wine_test_files[];
 extern "C" const uint64_t tcos_wine_test_file_count;
+#ifdef TCOS_WINE_TEST_WOW64
+extern "C" const DemoFile tcos_wow64_files[];
+extern "C" const uint64_t tcos_wow64_file_count;
+#endif
 
 bool run_wine_test_program(allocators::IAllocator& allocator) {
   console::puts("Windows test program:\n");
@@ -5780,6 +5784,19 @@ bool run_wine_test_program(allocators::IAllocator& allocator) {
     const ConstByteView image(tcos_demo_libraries[i].begin, static_cast<uint64_t>(tcos_demo_libraries[i].end - tcos_demo_libraries[i].begin));
     ok = check(files.open_file(path.view(), filesystem::OpenMode::CreateTruncate, &f) == filesystem::Status::Ok && f->write(0, image, &n) == filesystem::Status::Ok && n == image.size(), path.c_str()) && ok;
   }
+#ifdef TCOS_WINE_TEST_WOW64
+  // C:\Windows\SysWOW64: the libraries of 32-bit programs and their cmd.exe (CMakeLists.txt), as the disk image has them
+  files.create_directory("/Windows/Windows/SysWOW64");      // (it may be one of the program folders already)
+  for (uint64_t i = 0; i < tcos_wow64_file_count; ++i) {
+    String path(allocator);
+    path.assign("/Windows/Windows/SysWOW64/");
+    path.append(StringView(tcos_wow64_files[i].name));
+    UniquePointer<filesystem::IFile> f;
+    uint64_t n = 0;
+    const ConstByteView image(tcos_wow64_files[i].begin, static_cast<uint64_t>(tcos_wow64_files[i].end - tcos_wow64_files[i].begin));
+    ok = check(files.open_file(path.view(), filesystem::OpenMode::CreateTruncate, &f) == filesystem::Status::Ok && f->write(0, image, &n) == filesystem::Status::Ok && n == image.size(), path.c_str()) && ok;
+  }
+#endif
   UniquePointer<filesystem::IFile> f;
   uint64_t n = 0;
   const ConstByteView file(tcos_wine_test_program, static_cast<uint64_t>(tcos_wine_test_program_end - tcos_wine_test_program));

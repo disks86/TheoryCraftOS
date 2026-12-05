@@ -171,6 +171,8 @@ class IProcessRuntime {
   // takes effect when it runs again (for the calling thread: when the call returns).
   virtual bool get_context(uint64_t id, X86Context* out) { (void)id; (void)out; return false; }
   virtual bool set_context(uint64_t id, const X86Context& context) { (void)id; (void)context; return false; }
+  // Is the thread inside a system call (a parked one: it stopped in a wait, not at a timer tick)? CONTEXT_SERVICE_ACTIVE of GetThreadContext.
+  virtual bool in_system_call(uint64_t id) { (void)id; return false; }
   // The thread ends itself (as if it had called ExitThread with `code`) as soon as it is told: at its next system call or timer tick.
   virtual void request_terminate(uint64_t id, uint32_t code) { (void)id; (void)code; }
   // Other processes (CreateProcess). The new process shares the console of this one. spawn_process returns an NTSTATUS (0xC0000002: not supported here).

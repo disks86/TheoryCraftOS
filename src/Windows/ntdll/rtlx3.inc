@@ -344,6 +344,107 @@ EXPORT NTSTATUS NTAPI RtlWow64GetProcessMachines(HANDLE process, USHORT *process
 EXPORT BOOLEAN NTAPI RtlWow64IsWowGuestMachineSupported(USHORT machine, BOOLEAN *supported) { (void)machine; if (supported) *supported = FALSE; return TRUE; }
 EXPORT NTSTATUS NTAPI RtlWow64EnableFsRedirection(BOOLEAN enable) { (void)enable; return STATUS_SUCCESS; }
 EXPORT NTSTATUS NTAPI RtlWow64EnableFsRedirectionEx(PVOID disable, PVOID *old) { (void)disable; if (old) *old = NULL; return STATUS_SUCCESS; }
+
+/* ---- the registers of the threads of 32-bit programs (WoW64, docs/Wow64.md) ----
+ * A debugger reads and writes them as a WOW64_CONTEXT (the i386 CONTEXT, 0x2CC bytes) through ThreadWow64Context of NtQueryInformationThread and
+ * NtSetInformationThread; the kernel refuses a thread that runs 64-bit code with STATUS_INVALID_PARAMETER. Each thread of a 32-bit program also has a WoW64 CPU area
+ * (WOW64_CPURESERVED followed by the thread's context), where TEB64.TlsSlots[WOW64_TLS_CPURESERVED] points; the kernel keeps its registers there as it last read or
+ * changed them. */
+#define TCOS_THREAD_WOW64_CONTEXT 29                 /* ThreadWow64Context */
+#define TCOS_WOW64_CONTEXT_BYTES 0x2CC               /* sizeof(WOW64_CONTEXT) */
+#define TCOS_WOW64_TLS_CPURESERVED_AT (0x1480 + 8 * 1)      /* TEB64.TlsSlots[WOW64_TLS_CPURESERVED] */
+#define TCOS_TEB64_WOW_TEB_OFFSET 0x180C             /* TEB64.WowTebOffset: nonzero in a thread of a 32-bit program */
+
+EXPORT NTSTATUS NTAPI RtlWow64GetThreadContext(HANDLE thread, PVOID context) {
+  return NtQueryInformationThread(thread, TCOS_THREAD_WOW64_CONTEXT, context, TCOS_WOW64_CONTEXT_BYTES, NULL);
+}
+EXPORT NTSTATUS NTAPI RtlWow64SetThreadContext(HANDLE thread, const void *context) {
+  return NtSetInformationThread(thread, TCOS_THREAD_WOW64_CONTEXT, (PVOID)context, TCOS_WOW64_CONTEXT_BYTES);      /* (the kernel only reads it) */
+}
+
+/* WOW64_CPU_AREA_INFO: where the context of the machine that the CPU area names is, by the layout of that machine's CONTEXT. */
+typedef struct { USHORT Flags, Machine; } TCOS_WOW64_CPURESERVED;
+typedef struct {
+  PVOID Context, ContextEx, ContextFlagsLocation;
+  TCOS_WOW64_CPURESERVED *CpuReserved;
+  ULONG ContextFlag;
+  USHORT Machine;
+} TCOS_WOW64_CPU_AREA_INFO;
+EXPORT NTSTATUS NTAPI RtlWow64GetCpuAreaInfo(TCOS_WOW64_CPURESERVED *cpu, ULONG reserved, TCOS_WOW64_CPU_AREA_INFO *info) {
+  /* The CONTEXT of each machine a CPU area can hold: its alignment and size, where its ContextFlags are and the flag that names it. */
+  static const struct { USHORT machine; ULONG align, size, flags_at, flag; } kMachines[] = {
+    {0x014C, 4, 0x2CC, 0x00, 0x00010000},      /* IMAGE_FILE_MACHINE_I386: CONTEXT_i386 */
+    {0x8664, 16, 0x4D0, 0x30, 0x00100000},     /* IMAGE_FILE_MACHINE_AMD64: CONTEXT_AMD64 */
+    {0x01C4, 8, 0x1A0, 0x00, 0x00200000},      /* IMAGE_FILE_MACHINE_ARMNT: CONTEXT_ARM */
+    {0xAA64, 16, 0x390, 0x00, 0x00400000},     /* IMAGE_FILE_MACHINE_ARM64: CONTEXT_ARM64 */
+  };
+  (void)reserved;
+  if (!cpu || !info) return STATUS_INVALID_PARAMETER;
+  for (ULONG i = 0; i < sizeof(kMachines) / sizeof(kMachines[0]); ++i) {
+    if (kMachines[i].machine != cpu->Machine) continue;
+    const ULONG_PTR context = ((ULONG_PTR)(cpu + 1) + kMachines[i].align - 1) & ~(ULONG_PTR)(kMachines[i].align - 1);
+    const ULONG_PTR context_ex = (context + kMachines[i].size + sizeof(PVOID) - 1) & ~(ULONG_PTR)(sizeof(PVOID) - 1);
+    info->Context = (PVOID)context;
+    info->ContextEx = (PVOID)context_ex;
+    info->ContextFlagsLocation = (PVOID)(context + kMachines[i].flags_at);
+    info->CpuReserved = cpu;
+    info->ContextFlag = kMachines[i].flag;
+    info->Machine = kMachines[i].machine;
+    return STATUS_SUCCESS;
+  }
+  return STATUS_INVALID_PARAMETER;
+}
+
+/* The CPU area of the calling thread: only a thread of a 32-bit program has one (its 64-bit TEB says where its 32-bit TEB is); STATUS_INVALID_PARAMETER otherwise. */
+EXPORT NTSTATUS NTAPI RtlWow64GetCurrentCpuArea(USHORT *machine, PVOID *context, PVOID *context_ex) {
+  BYTE *const teb64 = TEB64_OF(NtCurrentTeb());
+  if (*(LONG *)(teb64 + TCOS_TEB64_WOW_TEB_OFFSET) == 0) return STATUS_INVALID_PARAMETER;
+  TCOS_WOW64_CPURESERVED *const cpu = (TCOS_WOW64_CPURESERVED *)(ULONG_PTR)*(ULONG64 *)(teb64 + TCOS_WOW64_TLS_CPURESERVED_AT);
+  if (!cpu) return STATUS_INVALID_PARAMETER;
+  TCOS_WOW64_CPU_AREA_INFO info;
+  const NTSTATUS status = RtlWow64GetCpuAreaInfo(cpu, 0, &info);
+  if (!NT_SUCCESS(status)) return status;
+  if (machine) *machine = info.Machine;
+  if (context) *context = info.Context;
+  if (context_ex) *context_ex = *(PVOID *)info.ContextEx;
+  return STATUS_SUCCESS;
+}
+
+/* WOW64_DESCRIPTOR_TABLE_ENTRY: the descriptor (LDT_ENTRY layout) of a selector a thread of a 32-bit program can use, as Wow64GetThreadSelectorEntry gives it.
+ * The selectors are Windows' (Kernel/UserEntry.hpp): 0x23 the 32-bit code segment and 0x2B the data and stack segment, both flat from 0 to 4 GiB, and 0x53 the
+ * 32-bit TEB (FS), byte granular with its base at the thread's 32-bit TEB and the limit 0xFFF that 64-bit Windows 10 and 11 report. The null selector gives an
+ * empty descriptor; any other selector, and any LDT selector (there is no LDT), is STATUS_UNSUCCESSFUL. The requested privilege level does not choose the
+ * descriptor. */
+typedef struct { ULONG Selector; BYTE Descriptor[8]; } TCOS_WOW64_DESCRIPTOR_TABLE_ENTRY;
+EXPORT NTSTATUS NTAPI RtlWow64GetThreadSelectorEntry(HANDLE thread, TCOS_WOW64_DESCRIPTOR_TABLE_ENTRY *entry, ULONG size, PULONG returned) {
+  if (size != sizeof(TCOS_WOW64_DESCRIPTOR_TABLE_ENTRY)) return (NTSTATUS)0xC0000004u;      /* STATUS_INFO_LENGTH_MISMATCH */
+  if (!entry) return (NTSTATUS)0xC0000005u;
+  struct { NTSTATUS ExitStatus; PVOID TebBaseAddress; ULONG_PTR UniqueProcess, UniqueThread; ULONG_PTR AffinityMask; LONG Priority, BasePriority; } basic;
+  NTSTATUS status = NtQueryInformationThread(thread, 0 /* ThreadBasicInformation */, &basic, sizeof(basic), NULL);      /* (and the handle is a thread's) */
+  if (!NT_SUCCESS(status)) return status;
+  const ULONG wanted = entry->Selector & ~3u;
+  ULONG base = 0, limit = 0;
+  BYTE access = 0, flags = 0;
+  if (wanted == 0x20) { limit = 0xFFFFF; access = 0xFB; flags = 0xC; }           /* present, DPL 3, code execute/read, accessed; 4 KiB granular, 32-bit */
+  else if (wanted == 0x28) { limit = 0xFFFFF; access = 0xF3; flags = 0xC; }      /* present, DPL 3, data read/write, accessed; 4 KiB granular, 32-bit */
+  else if (wanted == 0x50) {                                                       /* the 32-bit TEB: byte granular, 32-bit */
+    LONG offset = 0;      /* TEB64.WowTebOffset: where the 32-bit TEB is from the 64-bit one (0 in a thread of a 64-bit program) */
+    status = NtReadVirtualMemory((HANDLE)(LONG_PTR)-1, (BYTE *)basic.TebBaseAddress + TCOS_TEB64_WOW_TEB_OFFSET, &offset, sizeof(offset), NULL);
+    if (!NT_SUCCESS(status)) return (NTSTATUS)0xC0000001u;      /* (a thread of another program: its TEB is not in this address space) */
+    base = (ULONG)((ULONG_PTR)basic.TebBaseAddress + offset);
+    limit = 0xFFF; access = 0xF3; flags = 0x4;
+  } else if (wanted != 0) {
+    return (NTSTATUS)0xC0000001u;      /* STATUS_UNSUCCESSFUL */
+  }
+  BYTE *const d = entry->Descriptor;
+  d[0] = (BYTE)limit; d[1] = (BYTE)(limit >> 8);                     /* LimitLow */
+  d[2] = (BYTE)base; d[3] = (BYTE)(base >> 8); d[4] = (BYTE)(base >> 16);      /* BaseLow, BaseMid */
+  d[5] = access;
+  d[6] = (BYTE)((flags << 4) | ((limit >> 16) & 0xF));              /* granularity, D/B; LimitHi */
+  d[7] = (BYTE)(base >> 24);                                        /* BaseHi */
+  if (returned) *returned = sizeof(entry->Descriptor);
+  return STATUS_SUCCESS;
+}
 EXPORT NTSTATUS NTAPI RtlGetImageFileMachines(PCWSTR path, USHORT *machines) { (void)path; if (machines) *machines = 0x8664; return STATUS_SUCCESS; }
 EXPORT ULONG NTAPI RtlRandomEx(PULONG seed) { return RtlRandom(seed); }
 EXPORT BOOLEAN NTAPI RtlUdiv128(ULONGLONG high, ULONGLONG low, ULONGLONG divisor, ULONGLONG *quotient, ULONGLONG *remainder) {

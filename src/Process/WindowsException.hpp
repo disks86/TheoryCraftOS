@@ -71,4 +71,25 @@ bool apply_context(Process& process, uint64_t address, X86Context* context);
 // the memory cannot be written or the flags are not those of an x64 CONTEXT.
 bool store_context(Process& process, uint64_t address, const X86Context& context);
 
+// The flags a caller of GetThreadContext may set to learn where the thread is (CONTEXT_EXCEPTION_REQUEST), and those the answer then carries.
+constexpr uint32_t kContextExceptionActive = 0x08000000u, kContextServiceActive = 0x10000000u, kContextExceptionRequest = 0x40000000u,
+                   kContextExceptionReporting = 0x80000000u;
+
+// Which CONTEXT a buffer is, and what the thread whose registers go into it or come out of it is. The two need not match: a 64-bit debugger reads the registers of a
+// thread of a 32-bit program as an x64 CONTEXT (NtGetContextThread) or as a WOW64_CONTEXT, the i386 layout (ThreadWow64Context). The functions above take both from
+// the process whose memory the buffer is in.
+struct ContextView {
+  bool layout32 = false;      // the buffer is an i386 CONTEXT (WOW64_CONTEXT), 0x2CC bytes; otherwise an x64 one
+  bool thread32 = false;      // the thread runs 32-bit code: its code segment is the 32-bit one, and its instruction and stack pointers stay below 2 GiB
+  bool in_service = false;    // the thread is inside a system service (CONTEXT_SERVICE_ACTIVE, for a caller that asks with CONTEXT_EXCEPTION_REQUEST)
+};
+bool apply_context(Process& process, uint64_t address, X86Context* context, const ContextView& view);
+bool store_context(Process& process, uint64_t address, const X86Context& context, const ContextView& view);
+
+// The WoW64 CPU area of a thread of a 32-bit program (WOW64_CPURESERVED: Flags, Machine = IMAGE_FILE_MACHINE_I386, then the thread's WOW64_CONTEXT at offset 4 and
+// a pointer to its extended context at 0x2D0), where TEB64.TlsSlots[WOW64_TLS_CPURESERVED] points (docs/Wow64.md). Writes all of the registers into it, with
+// WOW64_CONTEXT_ALL; false if the memory cannot be written.
+constexpr uint32_t kWow64CpuAreaBytes = 0x2D8;
+bool write_wow64_cpu_area(Process& process, uint64_t address, const X86Context& context);
+
 }  // namespace process

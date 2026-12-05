@@ -589,6 +589,18 @@ Frame* on_user_fault(Frame* frame) {
     irq_disable();
     return frame;
   }
+  // A 64-bit Windows program's GS base is its TEB at all times, as on Windows: loading the GS selector (pop %gs, mov %ax,%gs) sets the base to the descriptor's, 0.
+  // A fault while it is not the TEB gets it back and the instruction runs again; the exception dispatcher, which finds the TEB through GS, could not run otherwise.
+  if (UserThread* ut = current_user_thread(); ut && ut->start.gs_base != 0 && task->program.process()->abi() == process::SyscallAbi::Windows &&
+                                              task->program.process()->arch() == process::UserArch::X86_64) {
+    uint32_t low = 0, high = 0;
+    __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(kMsrKernelGsBase));      // (the program's GS base waits in KERNEL_GS_BASE while the kernel runs)
+    if ((uint64_t{high} << 32 | low) != ut->start.gs_base) {
+      wrmsr(kMsrKernelGsBase, ut->start.gs_base);
+      current_thread()->user_gs = ut->start.gs_base;
+      return frame;
+    }
+  }
   // A guard page (PAGE_GUARD) gives way on its first access: a stack grows by a page, anything else raises STATUS_GUARD_PAGE_VIOLATION once.
   int guard = 0;
   process::ExceptionInfo guard_info;
@@ -710,12 +722,14 @@ void user_main(void* argument) {
   __asm__ volatile("fxsave %0" : "=m"(frame.fpu));
   frame.r15 = frame.r14 = frame.r13 = frame.r12 = frame.r11 = frame.r10 = frame.r9 = frame.r8 = 0;
   frame.rdi = frame.rsi = frame.rbp = frame.rbx = frame.rax = 0;
-  frame.rcx = start.argument;
-  frame.rdx = start.argument2;
+  // A 32-bit program starts in the 32-bit code segment. Its arguments are on its stack, where whoever made the thread put them, and in EAX and EBX as a thread of
+  // a 32-bit program on Windows has them (the start routine and its parameter); ECX and EDX are zero there.
+  const bool narrow = task->program.process()->arch() == process::UserArch::X86_32;
+  (narrow ? frame.rax : frame.rcx) = start.argument;
+  (narrow ? frame.rbx : frame.rdx) = start.argument2;
   frame.vector = frame.error = 0;
   frame.rip = start.entry;
-  // A 32-bit program starts in the 32-bit code segment (its arguments are on its stack, where whoever made the thread put them).
-  frame.cs = task->program.process()->arch() == process::UserArch::X86_32 ? kSelectorUserCode32 : kSelectorUserCode;
+  frame.cs = narrow ? kSelectorUserCode32 : kSelectorUserCode;
   frame.rflags = kFlagsInterrupt | 2;
   frame.rsp = start.stack_pointer;
   frame.ss = kSelectorUserData;
@@ -897,6 +911,10 @@ bool Task::is_parked(uint64_t id) {
   UserThread* t = find_thread(id);
   return t && t->parked;
 }
+bool Task::in_system_call(uint64_t id) {
+  UserThread* t = find_thread(id);
+  return t && t->spawned && t->parked && t->in_call;
+}
 bool Task::get_context(uint64_t id, process::X86Context* out) {
   UserThread* t = find_thread(id);
   if (!t) return false;
@@ -907,13 +925,14 @@ bool Task::get_context(uint64_t id, process::X86Context* out) {
   if (!t->spawned) {      // it has not run yet: its registers are the ones it will start with
     if (t->start_context_set) { *out = t->saved; return true; }
     *out = process::X86Context();
-    out->rflags = 0x200;
+    out->rflags = 0x202;      // (interrupts on, and bit 1, which is always set: what the thread starts with)
     out->fpu[0] = 0x7F; out->fpu[1] = 0x02;      // the x87 control word, 0x27F
     out->fpu[24] = 0x80; out->fpu[25] = 0x1F;    // MXCSR, 0x1F80
     out->rip = t->start.entry;
     out->gpr[process::X86Context::kRsp] = t->start.stack_pointer;
-    out->gpr[process::X86Context::kRcx] = t->start.argument;
-    out->gpr[process::X86Context::kRdx] = t->start.argument2;
+    const bool narrow = program.process()->arch() == process::UserArch::X86_32;      // (the registers it starts with: see the start of a thread)
+    out->gpr[narrow ? process::X86Context::kRax : process::X86Context::kRcx] = t->start.argument;
+    out->gpr[narrow ? process::X86Context::kRbx : process::X86Context::kRdx] = t->start.argument2;
     return true;
   }
   if (!t->parked) return false;
@@ -930,8 +949,9 @@ bool Task::set_context(uint64_t id, const process::X86Context& context) {
   if (!t->spawned) {
     t->start.entry = context.rip;
     t->start.stack_pointer = context.gpr[process::X86Context::kRsp];
-    t->start.argument = context.gpr[process::X86Context::kRcx];
-    t->start.argument2 = context.gpr[process::X86Context::kRdx];
+    const bool narrow = program.process()->arch() == process::UserArch::X86_32;
+    t->start.argument = context.gpr[narrow ? process::X86Context::kRax : process::X86Context::kRcx];
+    t->start.argument2 = context.gpr[narrow ? process::X86Context::kRbx : process::X86Context::kRdx];
     t->saved = context;      // (all of them: the thread starts with exactly these)
     t->start_context_set = true;
     return true;

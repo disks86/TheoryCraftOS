@@ -234,8 +234,6 @@ typedef struct Fiber {
 } Fiber;
 #define FIBER_MAGIC 0x46494252u
 #define TEB_FIBER_DATA(teb) (*(Fiber **)TEB_BYTE(TEB_RAW(teb), 0x20))
-#define TEB_STACK_BASE(teb) (*(PVOID *)TEB_BYTE(TEB_RAW(teb), 0x08))
-#define TEB_STACK_LIMIT(teb) (*(PVOID *)TEB_BYTE(TEB_RAW(teb), 0x10))
 #define TEB_FLS_SLOTS_PTR(teb) (*(PVOID *)TEB_BYTE(TEB_RAW(teb), 0x17c8))
 #define TEB_ACTCTX_STACK_PTR(teb) (*(PVOID *)TEB_BYTE(TEB_RAW(teb), 0x2c8))
 IMPORT void NTAPI RtlFreeActivationContextStack(PVOID stack);
