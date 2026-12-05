@@ -526,6 +526,10 @@ static inline PEB *NtCurrentPeb(void) { PEB *p; __asm__ volatile("movl %%fs:0x30
 #define TEB_CLIENT_PROCESS(teb) (*(ULONG_PTR *)TEB_BYTE(teb, 0x20))
 #define TEB_CLIENT_THREAD(teb) (*(ULONG_PTR *)TEB_BYTE(teb, 0x24))
 #define TEB64_OF(teb) ((BYTE *)(teb) - 0x2000)
+/* The thread's stack: the 32-bit TEB's (the 64-bit TEB's stack fields describe the WoW64 CPU area, see docs/Wow64.md). */
+#define TEB_STACK_BASE(teb) (*(PVOID *)TEB_BYTE(teb, 0x04))
+#define TEB_STACK_LIMIT(teb) (*(PVOID *)TEB_BYTE(teb, 0x08))
+#define TEB_DEALLOCATION_STACK(teb) (*(PVOID *)TEB_BYTE(teb, 0xE0C))
 /* The fields these libraries keep in the TEB and the PEB by their offsets (the x64 ones: private state, and what the kernel reads and writes) are in the
  * 64-bit TEB and PEB here too: TEB_RAW(teb) + offset, PEB_RAW() + offset. What is 8 bytes wide there holds an address below 4 GiB: its low half is it. */
 #define TEB_RAW(teb) TEB64_OF(teb)
@@ -541,6 +545,9 @@ static inline PEB *NtCurrentPeb(void) { PEB *p; __asm__ volatile("movq %%gs:0x60
 #define TEB_CLIENT_PROCESS(teb) (*(ULONG_PTR *)TEB_BYTE(teb, 0x40))
 #define TEB_CLIENT_THREAD(teb) (*(ULONG_PTR *)TEB_BYTE(teb, 0x48))
 #define TEB64_OF(teb) ((BYTE *)(teb))
+#define TEB_STACK_BASE(teb) (*(PVOID *)TEB_BYTE(teb, 0x08))
+#define TEB_STACK_LIMIT(teb) (*(PVOID *)TEB_BYTE(teb, 0x10))
+#define TEB_DEALLOCATION_STACK(teb) (*(PVOID *)TEB_BYTE(teb, 0x1478))
 #define TEB_RAW(teb) ((BYTE *)(teb))
 #define PEB_RAW() ((BYTE *)NtCurrentPeb())
 #endif

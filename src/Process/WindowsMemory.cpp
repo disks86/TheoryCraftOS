@@ -22,6 +22,7 @@
 #include "Process/WindowsProcess.hpp"
 #include "Process/WindowsThreads.hpp"
 #include "Process/WindowsObjects.hpp"
+#include "Process/WindowsStartup.hpp"
 
 namespace process::windowsabi {
 
@@ -404,11 +405,15 @@ GuardResult guard_fault(Process& process, uint64_t teb, uint64_t address, bool w
   uint8_t prot = 0;
   if (!page_protection(base_protect, &prot) || !space->protect(page, AddressSpace::kPageSize, prot) || !space->set_page_protect(page, AddressSpace::kPageSize, base_protect, false)) return GuardResult::NotGuard;
   // The guard page of a thread's stack: the stack grows by one page, the page below becomes the guard.
-  uint8_t tib[0x20] = {};
-  uint8_t dealloc_bytes[8] = {};
+  // The stack is the one the TEB describes: StackBase, DeallocationStack and StackLimit, in the 64-bit TEB (the GS base) or, for a thread of a 32-bit program, in
+  // its 32-bit TEB after it (the stack its code runs on; the 64-bit TEB's fields describe its WoW64 CPU area: see WindowsStartup.cpp).
+  const bool narrow = process.arch() == UserArch::X86_32;
+  const uint64_t tib = narrow ? teb + kWindowsTeb32Offset : teb;
+  const uint32_t width = narrow ? 4 : 8, base_at = narrow ? 0x04 : 0x08, limit_at = narrow ? 0x08 : 0x10, deallocation_at = narrow ? 0xE0C : 0x1478;
+  uint8_t base_bytes[8] = {}, dealloc_bytes[8] = {};
   uint64_t stack_base = 0, deallocation = 0;
-  if (teb != 0 && space->read_privileged(teb, ByteView(tib, sizeof(tib))) && space->read_privileged(teb + 0x1478, ByteView(dealloc_bytes, 8))) {
-    for (uint32_t i = 0; i < 8; ++i) { stack_base |= uint64_t{tib[8 + i]} << (8 * i); deallocation |= uint64_t{dealloc_bytes[i]} << (8 * i); }
+  if (teb != 0 && space->read_privileged(tib + base_at, ByteView(base_bytes, width)) && space->read_privileged(tib + deallocation_at, ByteView(dealloc_bytes, width))) {
+    for (uint32_t i = 0; i < 8; ++i) { stack_base |= uint64_t{base_bytes[i]} << (8 * i); deallocation |= uint64_t{dealloc_bytes[i]} << (8 * i); }
   }
   if (deallocation != 0 && page >= deallocation && page < stack_base) {
     constexpr uint64_t kReserve = 2 * AddressSpace::kPageSize;      // the lowest pages of the stack are never committed: running into them is a stack overflow
@@ -424,7 +429,7 @@ GuardResult guard_fault(Process& process, uint64_t teb, uint64_t address, bool w
     }
     uint8_t limit[8];
     for (uint32_t i = 0; i < 8; ++i) limit[i] = uint8_t(page >> (8 * i));
-    space->write_privileged(teb + 0x10, ConstByteView(limit, 8));      // StackLimit
+    space->write_privileged(tib + limit_at, ConstByteView(limit, width));      // StackLimit
     return GuardResult::Retry;
   }
   *info = ExceptionInfo();
@@ -455,8 +460,8 @@ uint32_t run_remote(Process& target, IProcessRuntime::RemoteOp& op) {
     case IProcessRuntime::RemoteOp::ResumeThread: return resume_thread_in(target, op.thread_id, &op.size);
     case IProcessRuntime::RemoteOp::SuspendThread: return suspend_thread_in(target, op.thread_id, &op.size);
     case IProcessRuntime::RemoteOp::ReleaseThread: return release_debug_hold_in(target, op.thread_id);
-    case IProcessRuntime::RemoteOp::GetContext: return context_in(target, op.thread_id, false, op.context);
-    case IProcessRuntime::RemoteOp::SetContext: return context_in(target, op.thread_id, true, op.context);
+    case IProcessRuntime::RemoteOp::GetContext: return context_in(target, op.thread_id, false, op.context, &op.type);      // (what the thread is comes back in `type`)
+    case IProcessRuntime::RemoteOp::SetContext: return context_in(target, op.thread_id, true, op.context, &op.type);
     case IProcessRuntime::RemoteOp::Unmap: return unmap_view_in(target, op.address);
     case IProcessRuntime::RemoteOp::MapView: return map_view_in(target, uint32_t(op.thread_id), op.argument, &op.address, &op.size, op.protect);
     case IProcessRuntime::RemoteOp::TakeHandle: return take_object_handle_from(target, op);

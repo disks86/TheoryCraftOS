@@ -301,7 +301,8 @@ static void test_dispatch32() {
   CHECK(mem.u32(context + 0xB4) == 0x1005 && mem.u32(context + 0xB8) == 0x401234 && mem.u32(context + 0xBC) == 0x3B && mem.u32(context + 0xC0) == 0x246 &&
         mem.u32(context + 0xC4) == uint32_t(at.gpr[X86Context::kRsp]) && mem.u32(context + 0xC8) == 0x2B);      // Ebp Eip SegCs EFlags Esp SegSs
   // FloatSave: the control word, the status word, the full tag word (register 7 valid, the others empty), then the registers, ten bytes each
-  CHECK(mem.u32(context + 0x1C) == 0xFFFF037Fu && mem.u32(context + 0x20) == 0xFFFF3800u && mem.u32(context + 0x24) == 0xFFFF3FFFu);
+  // (as 64-bit Windows gives them to a WoW64 thread: the upper halves zero)
+  CHECK(mem.u32(context + 0x1C) == 0x037Fu && mem.u32(context + 0x20) == 0x3800u && mem.u32(context + 0x24) == 0x3FFFu);
   CHECK(mem.bytes[context + 0x1C + 28 + 7 - kBase] == 0xA0 && mem.bytes[context + 0x1C + 28 + 9 - kBase] == 0x40);
   CHECK(mem.bytes[context + 0xCC + 160 - kBase] == 0x77 && mem.bytes[context + 0xCC + 24 - kBase] == 0x80);      // the FXSAVE image: XMM0, MXCSR
   // a breakpoint: the CONTEXT is at the INT3 itself
@@ -401,6 +402,65 @@ static void test_flips32() {
   }
 }
 
+// A 64-bit debugger and a thread of a 32-bit program: the x64 CONTEXT shows the 32-bit code segment, the WOW64_CONTEXT layout is used whatever the caller's width,
+// CONTEXT_EXCEPTION_REQUEST is answered, and the WoW64 CPU area has the layout RtlWow64GetCpuAreaInfo describes.
+static void test_wow64_views() {
+  FakeMemory mem;
+  Host host;
+  const ProcessBinding binding64{SyscallAbi::Windows, UserArch::X86_64, syscall_interface(SyscallAbi::Windows, UserArch::X86_64)};
+  Process p(1, binding64, mem, host);
+  const uint64_t at = kBase + 0x1000;
+  const X86Context from = registers32();
+  // the x64 CONTEXT of a thread that runs 32-bit code
+  for (uint32_t i = 0; i < kContextBytes; ++i) mem.bytes[at - kBase + i] = 0;
+  mem.put32(at + 0x30, kContextAmd64 | kContextControl | kContextSegments | kContextExceptionRequest);
+  CHECK(store_context(p, at, from, ContextView{false, true, true}));
+  CHECK(mem.u32(at + 0x30) == (kContextAmd64 | kContextControl | kContextSegments | kContextExceptionRequest | kContextExceptionReporting | kContextServiceActive));
+  CHECK((mem.u32(at + 0x38) & 0xFFFF) == 0x3B && (mem.u32(at + 0x40) & 0xFFFF) == 0 && (mem.u32(at + 0x3A) & 0xFFFF) == 0x2B && (mem.u32(at + 0x42) & 0xFFFF) == 0x2B);
+  CHECK(mem.u64(at + 0xF8) == 0x401234);
+  // ... and of a 64-bit thread, not in a system service: CONTEXT_EXCEPTION_REPORTING alone; without the request the flags stay as they were
+  mem.put32(at + 0x30, kContextAmd64 | kContextControl | kContextExceptionRequest | kContextServiceActive);
+  CHECK(store_context(p, at, from, ContextView{false, false, false}));
+  CHECK(mem.u32(at + 0x30) == (kContextAmd64 | kContextControl | kContextExceptionRequest | kContextExceptionReporting) && (mem.u32(at + 0x38) & 0xFFFF) == 0x33);
+  mem.put32(at + 0x30, kContextAmd64 | kContextControl);
+  CHECK(store_context(p, at, from, ContextView{false, true, true}) && mem.u32(at + 0x30) == (kContextAmd64 | kContextControl));
+  // setting it: 32-bit code cannot be put above 2 GiB, 64-bit code can
+  mem.put64(at + 0xF8, 0x80001000ull);
+  X86Context c;
+  CHECK(!apply_context(p, at, &c, ContextView{false, true, false}));
+  CHECK(apply_context(p, at, &c, ContextView{false, false, false}) && c.rip == 0x80001000ull);
+  mem.put64(at + 0xF8, 0x401000);
+  CHECK(apply_context(p, at, &c, ContextView{false, true, false}) && c.rip == 0x401000);
+  // the WOW64_CONTEXT, from a 64-bit process
+  for (uint32_t i = 0; i < kContextBytes32; ++i) mem.bytes[at - kBase + i] = 0x55;
+  mem.put32(at, 0x1003Fu | kContextExceptionRequest);
+  CHECK(store_context(p, at, from, ContextView{true, true, false}));
+  CHECK(mem.u32(at) == (0x1003Fu | kContextExceptionRequest | kContextExceptionReporting));
+  CHECK(mem.u32(at + 0xB8) == 0x401234 && mem.u32(at + 0xBC) == 0x3B && mem.u32(at + 0xC0) == 0x246 && mem.u32(at + 0xB0) == 0x1000);
+  CHECK(mem.u32(at + 0x04) == 0x55555555u);      // (the debug registers are not among the parts written)
+  for (uint64_t& value : c.gpr) value = 0;
+  CHECK(apply_context(p, at, &c, ContextView{true, true, false}) && c.rip == 0x401234 && c.gpr[X86Context::kRax] == 0x1000);
+  mem.put32(at, kContextAmd64 | kContextControl);      // (an x64 CONTEXT's flags in a WOW64_CONTEXT)
+  CHECK(!store_context(p, at, from, ContextView{true, true, false}) && !apply_context(p, at, &c, ContextView{true, true, false}));
+  // the x87 opcode (FOP) travels in the upper half of FloatSave.ErrorSelector, both ways
+  X86Context with_opcode = from;
+  with_opcode.fpu[6] = 0xD9; with_opcode.fpu[7] = 0x05;      // FOP 0x5D9
+  with_opcode.fpu[12] = 0x23;                                  // FCS
+  mem.put32(at, 0x10008);
+  CHECK(store_context(p, at, with_opcode, ContextView{true, true, false}));
+  CHECK(mem.u32(at + 0x1C + 16) == (0x23u | 0x5D9u << 16));
+  X86Context back;
+  CHECK(apply_context(p, at, &back, ContextView{true, true, false}) && back.fpu[6] == 0xD9 && back.fpu[7] == 0x05 && back.fpu[12] == 0x23);
+  // the CPU area: WOW64_CPURESERVED {Flags, Machine}, the context at 4 with WOW64_CONTEXT_ALL, ContextEx at 0x2D0
+  const uint64_t area = kBase + 0x3000;
+  for (uint32_t i = 0; i < kWow64CpuAreaBytes + 8; ++i) mem.bytes[area - kBase + i] = 0xEE;
+  CHECK(write_wow64_cpu_area(p, area, from));
+  CHECK((mem.u32(area) & 0xFFFF) == 0 && (mem.u32(area + 2) & 0xFFFF) == 0x014C && mem.u32(area + 4) == 0x1003Fu);
+  CHECK(mem.u32(area + 4 + 0xB8) == 0x401234 && mem.u32(area + 4 + 0xBC) == 0x3B && mem.u32(area + 4 + 0xB0) == 0x1000 && mem.u32(area + 4 + 0xCC + 24) == 0x1F80);
+  CHECK(mem.u64(area + 0x2D0) == 0 && mem.bytes[area + kWow64CpuAreaBytes - kBase] == 0xEE);      // (nothing past its end)
+  CHECK(!write_wow64_cpu_area(p, kBase + kSize - kWow64CpuAreaBytes + 1, from));      // truncated
+}
+
 int main() {
   test_wrapped_stub();
   test_mapping();
@@ -411,6 +471,7 @@ int main() {
   test_dispatch32();
   test_context32();
   test_flips32();
+  test_wow64_views();
   if (g_failed) { printf("WindowsExceptionTest: %d failed\n", g_failed); return 1; }
   printf("WindowsExceptionTest: all passed\n");
   return 0;

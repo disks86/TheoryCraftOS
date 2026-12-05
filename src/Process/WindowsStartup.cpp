@@ -32,8 +32,13 @@ constexpr uint64_t kPebSize = kPage, kTebSize = 2 * kPage, kParametersHeader = 0
 // A thread of a 32-bit program has two TEBs, as under WoW64: the one above, which the kernel's services read (the program's GS base), and right after it
 // (kTeb32Offset, where Windows has it too) the 32-bit one the program itself sees through FS. The kernel fills in what code may read before the 32-bit
 // ntdll.dll has run - the stack, the ids, the pointer to itself; ntdll.dll does the rest (the 32-bit PEB, parameters and loader lists are its own).
-constexpr uint64_t kTeb32Size = kPage;
-uint64_t teb_bytes(const AddressSpace& space) { return space.is_32bit() ? kTebSize + kTeb32Size : kTebSize; }
+// After the 32-bit TEB, a page with the thread's WoW64 CPU area (WOW64_CPURESERVED and the thread's WOW64_CONTEXT, which a 64-bit debugger finds through
+// TEB64.TlsSlots[WOW64_TLS_CPURESERVED]: RtlWow64GetCpuAreaInfo). On Windows it is at the top of the thread's 64-bit stack, which the 64-bit TEB's stack fields
+// describe; a thread of a 32-bit program runs no 64-bit code in user mode here, so its 64-bit "stack" is that page: StackBase is the CPU area, as on Windows,
+// and the 32-bit stack, which the program uses, is described by the 32-bit TEB alone.
+constexpr uint64_t kTeb32Size = kPage, kCpuAreaPageSize = kPage;
+constexpr uint64_t kCpuAreaOffset = kPage - 0x2E0;      // (WOW64_CPURESERVED and what follows it, 0x2D8 bytes, 16-aligned at the top of the page)
+uint64_t teb_bytes(const AddressSpace& space) { return space.is_32bit() ? kTebSize + kTeb32Size + kCpuAreaPageSize : kTebSize; }
 constexpr uint64_t kMaxStartupBytes = 1ull << 20;
 constexpr uint64_t kPlacementHint = 0x00007FF000000000ull;
 static_assert(kSharedUserDataAddress == AddressSpace::kWindowsHighest32, "a 32-bit program's top-down places end below the shared user data page");
@@ -75,6 +80,15 @@ void write_teb32(Writer& w, uint64_t teb, uint64_t stack_top, uint64_t stack_lim
   w.u32(teb32 + 0x20, static_cast<uint32_t>(process_id));   // ClientId
   w.u32(teb32 + 0x24, static_cast<uint32_t>(thread_id));
   w.u32(teb32 + 0xE0C, static_cast<uint32_t>(stack_limit)); // DeallocationStack
+  w.u32(teb32 + 0xFDC, static_cast<uint32_t>(-static_cast<int32_t>(kWindowsTeb32Offset)));      // WowTebOffset: where the 64-bit TEB is from here
+  // The 64-bit TEB of a thread of a 32-bit program: its "stack" is the page of the CPU area (see kCpuAreaPageSize).
+  const uint64_t cpu_page = teb + kTebSize + kTeb32Size, cpu_area = cpu_page + kCpuAreaOffset;
+  w.u64(teb + 0x08, cpu_area);                              // StackBase
+  w.u64(teb + 0x10, cpu_page);                              // StackLimit
+  w.u64(teb + 0x1478, cpu_page);                            // DeallocationStack
+  w.u64(teb + 0x1480 + 8 * 1, cpu_area);                    // TlsSlots[WOW64_TLS_CPURESERVED]
+  w.u32(teb + 0x180C, static_cast<uint32_t>(kWindowsTeb32Offset));      // WowTebOffset: where the 32-bit TEB is
+  w.u16(cpu_area + 2, 0x014C);                              // WOW64_CPURESERVED.Machine: IMAGE_FILE_MACHINE_I386 (the registers follow when the kernel first reads them)
 }
 
 // The thread-local data of every module: an array of one block pointer per module (what ThreadLocalStoragePointer points at; a module finds its block with its _tls_index),

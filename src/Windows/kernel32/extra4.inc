@@ -1052,10 +1052,37 @@ EXPORT BOOL WINAPI Wow64DisableWow64FsRedirection(PVOID *old) { (void)old; set_e
 EXPORT BOOLEAN WINAPI Wow64EnableWow64FsRedirection(BOOLEAN enable) { (void)enable; set_error(ERROR_INVALID_FUNCTION); return FALSE; }
 EXPORT BOOL WINAPI Wow64RevertWow64FsRedirection(PVOID old) { (void)old; set_error(ERROR_INVALID_FUNCTION); return FALSE; }
 #endif
-EXPORT BOOL WINAPI Wow64GetThreadContext(HANDLE thread, PVOID context) { (void)thread; (void)context; set_error(ERROR_INVALID_FUNCTION); return FALSE; }
-EXPORT BOOL WINAPI Wow64SetThreadContext(HANDLE thread, const void *context) { (void)thread; (void)context; set_error(ERROR_INVALID_FUNCTION); return FALSE; }
-EXPORT BOOL WINAPI Wow64GetThreadSelectorEntry(HANDLE thread, DWORD selector, PVOID entry) { (void)thread; (void)selector; (void)entry; set_error(ERROR_INVALID_FUNCTION); return FALSE; }
-EXPORT DWORD WINAPI Wow64SuspendThread(HANDLE thread) { (void)thread; set_error(ERROR_INVALID_FUNCTION); return (DWORD)-1; }
+/* The registers of a thread of a 32-bit program, as a WOW64_CONTEXT (ntdll's RtlWow64*ThreadContext: ThreadWow64Context). A 32-bit program's own CONTEXT is that layout
+ * already: there they are GetThreadContext and SetThreadContext, as on Windows. */
+IMPORT NTSTATUS NTAPI RtlWow64GetThreadContext(HANDLE, PVOID);
+IMPORT NTSTATUS NTAPI RtlWow64SetThreadContext(HANDLE, const void *);
+IMPORT NTSTATUS NTAPI RtlWow64GetThreadSelectorEntry(HANDLE, PVOID, ULONG, PULONG);
+EXPORT BOOL WINAPI Wow64GetThreadContext(HANDLE thread, PVOID context) {
+#ifdef __i386__
+  const NTSTATUS status = NtGetContextThread(thread, (CONTEXT *)context);
+#else
+  const NTSTATUS status = RtlWow64GetThreadContext(thread, context);
+#endif
+  return NT_SUCCESS(status) ? TRUE : fail_nt(status);
+}
+EXPORT BOOL WINAPI Wow64SetThreadContext(HANDLE thread, const void *context) {
+#ifdef __i386__
+  const NTSTATUS status = NtSetContextThread(thread, (const CONTEXT *)context);
+#else
+  const NTSTATUS status = RtlWow64SetThreadContext(thread, context);
+#endif
+  return NT_SUCCESS(status) ? TRUE : fail_nt(status);
+}
+/* The descriptor (WOW64_LDT_ENTRY) of a selector of a thread of a 32-bit program: RtlWow64GetThreadSelectorEntry has which ones there are. */
+EXPORT BOOL WINAPI Wow64GetThreadSelectorEntry(HANDLE thread, DWORD selector, PVOID entry) {
+  struct { ULONG Selector; BYTE Descriptor[8]; } table_entry;
+  table_entry.Selector = selector;
+  const NTSTATUS status = RtlWow64GetThreadSelectorEntry(thread, &table_entry, sizeof(table_entry), NULL);
+  if (!NT_SUCCESS(status)) return fail_nt(status);
+  memcpy(entry, table_entry.Descriptor, sizeof(table_entry.Descriptor));
+  return TRUE;
+}
+EXPORT DWORD WINAPI Wow64SuspendThread(HANDLE thread) { return SuspendThread(thread); }      /* (one suspend count for both halves of the thread, as on Windows) */
 
 /* ---- vectored continue handlers, small forwards ---------------------------------------------------------------------------------------------------------------- */
 
