@@ -209,13 +209,35 @@ static void test_avrt(void)
     ok(set(L"No Such Task", &index) == NULL && GetLastError() == 1550 /* ERROR_INVALID_TASK_NAME */, "unknown task: %lu\n", GetLastError());
 }
 
+/* The loopback's addresses: 127.0.0.1/8, then ::1/128, as far as the family asked for has them. */
+static void check_loopback(const IP_ADAPTER_ADDRESSES *aa, ULONG family)
+{
+    static const BYTE one[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+    const IP_ADAPTER_UNICAST_ADDRESS *ua = aa->FirstUnicastAddress;
+
+    if (family != AF_INET6)
+    {
+        const SOCKADDR_IN *in = ua ? (const SOCKADDR_IN *)ua->Address.lpSockaddr : NULL;
+        ok(in && in->sin_family == AF_INET && in->sin_addr.s_addr == 0x0100007F /* 127.0.0.1 */ && ua->OnLinkPrefixLength == 8, "family %lu: 127.0.0.1/8\n", family);
+        if (ua) ua = ua->Next;
+    }
+    if (family != AF_INET)
+    {
+        const SOCKADDR_IN6 *in6 = ua ? (const SOCKADDR_IN6 *)ua->Address.lpSockaddr : NULL;
+        ok(in6 && in6->sin6_family == AF_INET6 && !memcmp(&in6->sin6_addr, one, 16) && ua->OnLinkPrefixLength == 128, "family %lu: ::1/128\n", family);
+        if (ua) ua = ua->Next;
+    }
+    ok(!ua, "family %lu: no more loopback addresses\n", family);
+}
+
 static void test_adapters(void)
 {
+    static const ULONG families[] = {AF_INET, AF_INET6};
     HMODULE iphlpapi = LoadLibraryA("iphlpapi.dll");
     ULONG (WINAPI *get)(ULONG, ULONG, void *, IP_ADAPTER_ADDRESSES *, ULONG *) = (void *)GetProcAddress(iphlpapi, "GetAdaptersAddresses");
     DWORD (WINAPI *luid_to_guid)(const NET_LUID *, GUID *) = (void *)GetProcAddress(iphlpapi, "ConvertInterfaceLuidToGuid");
     IP_ADAPTER_ADDRESSES *list, *aa;
-    ULONG size = 0, size2 = 0, ret;
+    ULONG size = 0, size2 = 0, ret, i;
     BOOL loopback = FALSE;
 
     ok(get != NULL && luid_to_guid != NULL, "iphlpapi exports\n");
@@ -230,7 +252,6 @@ static void test_adapters(void)
     ok(ret == ERROR_SUCCESS, "GetAdaptersAddresses %lu\n", ret);
     for (aa = ret == ERROR_SUCCESS ? list : NULL; aa; aa = aa->Next)
     {
-        const SOCKADDR_IN *in;
         GUID guid;
         char text[40];
 
@@ -245,14 +266,24 @@ static void test_adapters(void)
         if (aa->IfType != IF_TYPE_SOFTWARE_LOOPBACK) continue;
         loopback = TRUE;
         ok(aa->IfIndex == 1 && aa->OperStatus == IfOperStatusUp, "loopback index %lu status %u\n", aa->IfIndex, aa->OperStatus);
-        ok(aa->FirstUnicastAddress && !aa->FirstUnicastAddress->Next, "one loopback address\n");
-        if (!aa->FirstUnicastAddress) continue;
-        in = (const SOCKADDR_IN *)aa->FirstUnicastAddress->Address.lpSockaddr;
-        ok(in->sin_family == AF_INET && in->sin_addr.s_addr == 0x0100007F /* 127.0.0.1 */, "loopback address %#lx\n", in->sin_addr.s_addr);
-        ok(aa->FirstUnicastAddress->OnLinkPrefixLength == 8, "prefix %u\n", aa->FirstUnicastAddress->OnLinkPrefixLength);
+        check_loopback(aa, AF_UNSPEC);
         ok(aa->FirstPrefix == NULL, "no prefixes without GAA_FLAG_INCLUDE_PREFIX\n");
     }
     ok(loopback, "the loopback adapter is listed\n");
+    for (i = 0; i < ARRAY_SIZE(families); ++i)
+    {
+        size2 = size;
+        ret = get(families[i], 0, NULL, list, &size2);
+        ok(ret == ERROR_SUCCESS, "family %lu: GetAdaptersAddresses %lu\n", families[i], ret);
+        loopback = FALSE;
+        for (aa = ret == ERROR_SUCCESS ? list : NULL; aa; aa = aa->Next)
+        {
+            if (aa->IfType != IF_TYPE_SOFTWARE_LOOPBACK) continue;
+            loopback = TRUE;
+            check_loopback(aa, families[i]);
+        }
+        ok(loopback, "family %lu: the loopback adapter is listed\n", families[i]);
+    }
     size2 = size;
     ret = get(AF_INET, GAA_FLAG_INCLUDE_PREFIX, NULL, list, &size2);
     ok(ret == ERROR_SUCCESS && list->FirstPrefix && list->FirstPrefix->Next && list->FirstPrefix->Next->Next, "three prefixes\n");
