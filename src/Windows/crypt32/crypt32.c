@@ -26,7 +26,7 @@
  *   certificates  stores (memory, system, collection; nothing is persisted: the system stores ROOT, MY, CA ... open empty), certificate contexts parsed from DER into a
  *                 CERT_INFO (cert.inc), finding, names (CertGetNameStringW, CertNameToStrW), hash properties, key usages, time validity.
  * Not here (they fail cleanly): private keys (CryptAcquireCertificatePrivateKey), chains (CertFindChainInStore), signature checks (CryptVerifyCertificateSignatureEx),
- * messages (CryptMsg*) and CryptQueryObject; the rest of the exports stay stubs (src/Windows/stubs/crypt32.inc).
+ * messages (CryptMsg*) and CryptQueryObject. CryptBinaryToString and CryptStringToBinary are in base64.inc; the rest of the exports stay stubs (src/Windows/stubs/crypt32.inc).
  * Built freestanding over kernel32.dll, advapi32.dll and bcrypt.dll with the OS's mingw compiler, against mingw-w64's headers. */
 #define WIN32_LEAN_AND_MEAN
 #define WINVER 0x0A00
@@ -324,6 +324,7 @@ EXPORT BOOL WINAPI CryptQueryObject(DWORD object_type, const void *object, DWORD
 }
 
 #include "cert.inc"
+#include "base64.inc"
 
 /* An entry point of its own: the weak default of stubs.c would lose to the DllMain export of advapi32.dll, which this library links against. */
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) { return TRUE; }
