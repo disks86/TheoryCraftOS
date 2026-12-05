@@ -576,13 +576,19 @@ uint32_t context_call(Process& p, const SyscallRequest& r, bool set) {
   IProcessRuntime* runtime = p.runtime();
   if (!runtime) return kNotImplemented;
   if (record->finished) return 0xC000004Bu;
-  if (record->id == runtime->current_thread_id() || (record->suspend_count == 0 && record->started)) return 0xC000000Du;      // a thread's own registers, or a thread that runs, are not to be had
+  X86Context context;
+  if (record->id == runtime->current_thread_id()) {      // the caller's own registers: those of this system call, as Windows takes them from the trap frame
+    if (!runtime->get_context(record->id, &context)) [[unlikely]] return 0xC0000001u;
+    if (!set) return store_context(p, r.args[1], context) ? kSuccess : kAccessViolation;
+    if (!apply_context(p, r.args[1], &context)) [[unlikely]] return kAccessViolation;
+    return runtime->set_context(record->id, context) ? kSuccess : 0xC0000001u;
+  }
+  if (record->suspend_count == 0 && record->started) return 0xC000000Du;      // a thread that runs: its registers are not to be had
   for (uint32_t waited = 0; record->started && !runtime->is_parked(record->id); ++waited) {      // it stops at its next system call or timer tick
     if (waited > 5000 || p.exited()) return 0xC0000001u;
     p.block_sleep(1000000);
     if (record->finished) return 0xC000004Bu;
   }
-  X86Context context;
   if (!runtime->get_context(record->id, &context)) return 0xC0000001u;
   if (!set) return store_context(p, r.args[1], context) ? kSuccess : kAccessViolation;
   if (!apply_context(p, r.args[1], &context)) return kAccessViolation;

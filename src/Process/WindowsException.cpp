@@ -36,7 +36,9 @@ uint32_t mxcsr_of(const uint8_t* fpu) { return uint32_t(fpu[24]) | uint32_t(fpu[
 constexpr uint32_t kFloatSaveAt = 0x1C, kSegmentsAt = 0x8C, kIntegerAt = 0x9C, kControlAt = 0xB4, kExtendedAt = 0xCC;
 constexpr uint64_t kUserLimit32 = 0x80000000ull;
 constexpr uint32_t kIntegerOrder32[6] = {X86Context::kRdi, X86Context::kRsi, X86Context::kRbx, X86Context::kRdx, X86Context::kRcx, X86Context::kRax};      // Edi Esi Ebx Edx Ecx Eax
-constexpr uint16_t kUserCode32 = 0x3B, kUserData = 0x2B;      // (the selectors a 32-bit thread runs with: Kernel/UserEntry.hpp)
+// The selectors a Windows thread runs with (Kernel/UserEntry.hpp), the same as on Windows: 32-bit code 0x23, 64-bit code 0x33, data and stack 0x2B (DS, ES, SS, and GS),
+// and FS the 32-bit TEB segment 0x53 in both 32-bit and 64-bit programs.
+constexpr uint16_t kUserCode32 = 0x23, kUserCode64 = 0x33, kUserData = 0x2B, kUserTeb = 0x53;
 
 // The x87 state of an FXSAVE image in the older FSAVE layout (FLOATING_SAVE_AREA), which a 32-bit CONTEXT also carries.
 void write_float_save(ByteWriter& w, ConstByteView image) {
@@ -111,7 +113,7 @@ void write_context32(ByteWriter& w, const X86Context& at, uint32_t flags) {
   w.le32(flags);
   w.zeros(24);      // Dr0..Dr7
   write_float_save(w, ConstByteView(at.fpu, sizeof(at.fpu)));
-  w.le32(0); w.le32(kUserData); w.le32(kUserData); w.le32(kUserData);      // gs, fs, es, ds
+  w.le32(kUserData); w.le32(kUserTeb); w.le32(kUserData); w.le32(kUserData);      // gs, fs, es, ds
   for (uint32_t index : kIntegerOrder32) w.le32(uint32_t(at.gpr[index]));
   w.le32(uint32_t(at.gpr[X86Context::kRbp]));
   w.le32(uint32_t(at.rip));
@@ -265,16 +267,16 @@ bool dispatch_exception(Process& process, const X86Context& at, const ExceptionI
   // The machine frame the processor would have pushed (UWOP_PUSH_MACHFRAME in the unwind information of KiUserExceptionDispatcher): it is how the unwinder gets from the
   // handlers' frames back to the code that faulted.
   w.le64(at.rip);
-  w.le64(0x33);
+  w.le64(kUserCode64);
   w.le64(at.rflags);
   w.le64(at.gpr[X86Context::kRsp]);
-  w.le64(0x2B);
+  w.le64(kUserData);
   w.zeros(kMachineFrameBytes - 40);
   // CONTEXT
   w.zeros(0x30);      // P1Home..P6Home
   w.le32(kContextAmd64 | kContextControl | kContextInteger | kContextSegments | kContextFloatingPoint);
   w.le32(mxcsr_of(at.fpu));
-  w.le16(0x33); w.le16(0x2B); w.le16(0x2B); w.le16(0x2B); w.le16(0x2B); w.le16(0x2B);      // cs, ds, es, fs, gs, ss (the user selectors)
+  w.le16(kUserCode64); w.le16(kUserData); w.le16(kUserData); w.le16(kUserTeb); w.le16(kUserData); w.le16(kUserData);      // cs, ds, es, fs, gs, ss
   w.le32(uint32_t(at.rflags));
   w.zeros(0x30);      // Dr0..Dr7
   for (uint64_t value : at.gpr) w.le64(value);
@@ -308,13 +310,13 @@ bool store_context(Process& process, uint64_t address, const X86Context& at) {
   if ((flags & kContextAmd64) != kContextAmd64) return false;
   auto put = [&](uint32_t offset, uint64_t value, uint32_t bytes) { for (uint32_t i = 0; i < bytes; ++i) buffer[offset + i] = uint8_t(value >> (8 * i)); };
   if (flags & kContextControl) {
-    put(0x38, 0x33, 2);      // cs
-    put(0x42, 0x2B, 2);      // ss
+    put(0x38, kUserCode64, 2);      // cs
+    put(0x42, kUserData, 2);        // ss
     put(0x44, at.rflags, 4);
     put(0x98, at.gpr[X86Context::kRsp], 8);
     put(0xF8, at.rip, 8);
   }
-  if (flags & kContextSegments) { put(0x3A, 0x2B, 2); put(0x3C, 0x2B, 2); put(0x3E, 0x2B, 2); put(0x40, 0x2B, 2); }
+  if (flags & kContextSegments) { put(0x3A, kUserData, 2); put(0x3C, kUserData, 2); put(0x3E, kUserTeb, 2); put(0x40, kUserData, 2); }      // ds, es, fs, gs
   if (flags & kContextInteger) {
     for (uint32_t i = 0; i < 16; ++i) if (i != X86Context::kRsp) put(0x78 + 8 * i, at.gpr[i], 8);
   }

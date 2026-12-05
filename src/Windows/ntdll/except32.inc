@@ -295,7 +295,7 @@ EXPORT __attribute__((noinline)) void NTAPI RtlUnwind(PVOID target_frame, PVOID 
   EXCEPTION_RECORD unwind;
   memset(&context, 0, sizeof(context));
   context.ContextFlags = CONTEXT_FULL;
-  context.SegCs = 0x3B; context.SegDs = context.SegEs = context.SegFs = context.SegSs = 0x2B;
+  context.SegCs = 0x23; context.SegDs = context.SegEs = context.SegGs = context.SegSs = 0x2B; context.SegFs = 0x53;      /* (the selectors it runs with)*/
   context.EFlags = 0x202;
   context.Ebp = self[0];
   context.Eip = self[1];

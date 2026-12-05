@@ -46,9 +46,16 @@ static volatile int g_calls, g_good, g_target = 77;
 static volatile DWORD g_last_code;
 
 /* ---- going on after an exception ---- */
+/* The selectors a 32-bit thread runs with on 64-bit Windows: code 0x23, data and stack 0x2B (DS, ES, SS, GS), FS the TEB segment 0x53. */
+static volatile int g_segments_good;
+static int segments_are_windows(const CONTEXT *context) {
+  return (context->SegCs & 0xFFFF) == 0x23 && (context->SegDs & 0xFFFF) == 0x2B && (context->SegEs & 0xFFFF) == 0x2B && (context->SegSs & 0xFFFF) == 0x2B &&
+         (context->SegGs & 0xFFFF) == 0x2B && (context->SegFs & 0xFFFF) == 0x53;
+}
 static int __cdecl on_software(EXCEPTION_RECORD *record, Frame *frame, CONTEXT *context, void *dispatcher) {
   (void)frame; (void)dispatcher;
   ++g_calls;
+  g_segments_good = segments_are_windows(context);
   g_last_code = record->ExceptionCode;
   g_good = record->NumberParameters == 2 && record->ExceptionInformation[0] == 7 && record->ExceptionInformation[1] == 9 && record->ExceptionFlags == 0 &&
            context->Eip == (DWORD)(ULONG_PTR)record->ExceptionAddress && (context->ContextFlags & CONTEXT_CONTROL) == CONTEXT_CONTROL;
@@ -262,6 +269,18 @@ int main(void) {
   after = 1;
   unlink_frame(&frame);
   check(g_calls == 1 && g_last_code == 0xE0000001u && g_good && after == 1, "RaiseException reaches the frame's handler, which lets the program go on");
+  check(g_segments_good, "the exception's CONTEXT has the selectors of 64-bit Windows' 32-bit threads (cs 0x23, ds/es/ss/gs 0x2B, fs 0x53)");
+  {
+    unsigned short cs, ds, es, fs, gs, ss;
+    __asm__ volatile("movw %%cs, %0" : "=r"(cs)); __asm__ volatile("movw %%ds, %0" : "=r"(ds)); __asm__ volatile("movw %%es, %0" : "=r"(es));
+    __asm__ volatile("movw %%fs, %0" : "=r"(fs)); __asm__ volatile("movw %%gs, %0" : "=r"(gs)); __asm__ volatile("movw %%ss, %0" : "=r"(ss));
+    check(cs == 0x23 && ds == 0x2B && es == 0x2B && ss == 0x2B && gs == 0x2B && fs == 0x53, "the segment registers are 64-bit Windows' for a 32-bit thread");
+    /* Reloading FS takes the base from the descriptor: the kernel keeps the TEB segment's base the running thread's TEB, as Windows does. */
+    const DWORD before = (DWORD)(ULONG_PTR)NtCurrentTeb();
+    DWORD after = 0;
+    __asm__ volatile("pushl %%fs\n popl %%fs\n movl %%fs:0x18, %0" : "=r"(after) : : "memory");
+    check(after == before && before != 0, "FS still reaches the thread's TEB after it is loaded again");
+  }
 
   /* Faults of the processor. */
   link_frame(&frame, on_fault);
@@ -344,6 +363,7 @@ int main(void) {
   if (!got) printf("seh32: GetThreadContext: error %lu\n", (unsigned long)GetLastError());
   check(sizeof(CONTEXT) == 716 && got && context.Eip != 0 && context.Eip < 0x7FFF0000u && context.Esp != 0 && context.Esp < 0x7FFF0000u,
         "GetThreadContext gives the registers of a suspended thread");
+  check(got && segments_are_windows(&context), "and its selectors");
   check(got && SetThreadContext(thread, &context) && ResumeThread(thread) == 1 && WaitForSingleObject(thread, 20000) == WAIT_OBJECT_0 &&
         GetExitCodeThread(thread, &code) && code == 41, "SetThreadContext, and the thread runs");
   if (thread) CloseHandle(thread);

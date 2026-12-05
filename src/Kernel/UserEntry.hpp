@@ -24,11 +24,18 @@ namespace kernel {
 struct Thread;
 
 #if defined(__x86_64__)
-// Selectors of the per-core GDT (kernel code and data come first, see Interrupts.hpp).
-constexpr uint16_t kSelectorUserData = 0x18 | 3, kSelectorUserCode = 0x20 | 3, kSelectorTss = 0x28;
-// The code segment of 32-bit programs (compatibility mode: the same CPU, 32-bit operands and addresses). Their data, stack and FS segments are the user data
-// segment, which is flat; FS gets its base (the 32-bit TEB) from the FS base register, as a 64-bit program's GS does.
-constexpr uint16_t kSelectorUserCode32 = 0x38 | 3;
+// Selectors of the per-core GDT. The user ones are where Windows and Linux put theirs on x86-64, because programs look at them: they compare CS with 0x33 or
+// 0x23 to tell 64-bit from 32-bit code, far-jump between the two (WoW64's "heaven's gate"), and read them back from CONTEXTs and signal frames.
+//   0x08 kernel code, 0x10 kernel data (Interrupts.hpp; SYSCALL loads them from STAR), 0x18 unused,
+//   0x23 32-bit user code (compatibility mode: the same CPU, 32-bit operands and addresses), 0x2B user data and stack (flat), 0x33 64-bit user code,
+//   0x38 unused, 0x40 the TSS (two slots), 0x53 the 32-bit TEB (FS of a Windows thread; its base is the running thread's FS base, kept in step at every switch).
+// With SYSRET (unused: user mode is entered with IRET) STAR's user half 0x23 would give CS 0x33 and SS 0x2B, as it does on Linux and Windows.
+constexpr uint16_t kSelectorUserCode32 = 0x20 | 3, kSelectorUserData = 0x28 | 3, kSelectorUserCode = 0x30 | 3, kSelectorTss = 0x40, kSelectorUserTeb = 0x50 | 3;
+constexpr uint32_t kGdtSlots = 11, kGdtSlotUserTeb = kSelectorUserTeb >> 3;
+// The descriptor of the 32-bit TEB segment with a base: ring-3 read/write data, byte granular, limit 0x3C00 as 64-bit Windows 10 and 11 give it.
+constexpr uint64_t teb_segment_descriptor(uint64_t base) {
+  return 0x3C00ull | ((base & 0xFFFFFF) << 16) | (uint64_t{0xF3} << 40) | (uint64_t{0x4} << 52) | ((base >> 24 & 0xFF) << 56);
+}
 constexpr uint8_t kVectorSyscall32 = 0x2E;    // INT 2E: how a 32-bit Windows program calls a system service
 constexpr uint8_t kVectorSyscall = 0x80;      // what the SYSCALL entry stub reports as its "interrupt"
 
@@ -41,9 +48,8 @@ struct alignas(64) UserEntry {
   uint64_t scratch = 0;           //  24: the SYSCALL stub parks the user stack pointer here
   uint64_t entry_stack_top = 0;   //  32: top of this core's entry stack (TSS.rsp0)
   uint64_t tramp_exit = 0;        //  40: address of the exit stub in the trampoline
-  uint64_t reserved[2] = {};
-  alignas(16) uint64_t gdt[8] = {};      //  64
-  alignas(16) uint32_t tss[28] = {};     // 128: 104 bytes used
+  alignas(16) uint64_t gdt[kGdtSlots] = {};      //  48
+  alignas(16) uint32_t tss[28] = {};             // 144: 104 bytes used
 };
 static_assert(sizeof(UserEntry) == 256);
 

@@ -47,7 +47,7 @@ namespace usermode {
 
 namespace {
 
-constexpr uint32_t kMsrEfer = 0xC0000080, kMsrStar = 0xC0000081, kMsrLstar = 0xC0000082, kMsrFmask = 0xC0000084, kMsrKernelGsBase = 0xC0000102;
+constexpr uint32_t kMsrEfer = 0xC0000080, kMsrStar = 0xC0000081, kMsrLstar = 0xC0000082, kMsrFmask = 0xC0000084, kMsrKernelGsBase = 0xC0000102, kMsrGsBase = 0xC0000101;
 constexpr uint64_t kEferSce = 1, kEferNxe = 1u << 11;
 constexpr uint64_t kFlagsTrap = 0x100, kFlagsInterrupt = 0x200, kFlagsDirection = 0x400, kFlagsIopl = 0x3000, kFlagsNested = 0x4000, kFlagsAlign = 0x40000;
 constexpr uint64_t kPageSize = 4096;
@@ -135,15 +135,16 @@ void load_core(void* argument) {
   entry->kernel_cr3 = read_cr3();
   entry->entry_stack_top = core_entry_stack_top(core);
   entry->tramp_exit = copy_of(tcos_tramp_exit);
-  entry->gdt[0] = 0;
-  entry->gdt[1] = 0x00AF9A000000FFFFull;      // kernel code, 64-bit
-  entry->gdt[2] = 0x00CF92000000FFFFull;      // kernel data
-  entry->gdt[3] = 0x00CFF2000000FFFFull;      // user data (ring 3)
-  entry->gdt[4] = 0x00AFFA000000FFFFull;      // user code, 64-bit (ring 3)
-  entry->gdt[7] = 0x00CFFA000000FFFFull;      // user code, 32-bit (ring 3): compatibility mode, for 32-bit Windows programs
+  for (uint64_t& slot : entry->gdt) slot = 0;
+  entry->gdt[1] = 0x00AF9A000000FFFFull;      // 0x08 kernel code, 64-bit
+  entry->gdt[2] = 0x00CF92000000FFFFull;      // 0x10 kernel data
+  entry->gdt[kSelectorUserCode32 >> 3] = 0x00CFFA000000FFFFull;      // 0x23 user code, 32-bit (ring 3): compatibility mode, for 32-bit Windows programs
+  entry->gdt[kSelectorUserData >> 3] = 0x00CFF2000000FFFFull;        // 0x2B user data and stack (ring 3), flat
+  entry->gdt[kSelectorUserCode >> 3] = 0x00AFFA000000FFFFull;        // 0x33 user code, 64-bit (ring 3)
+  entry->gdt[kGdtSlotUserTeb] = teb_segment_descriptor(0);           // 0x53 the 32-bit TEB: its base follows the running thread's FS base (ThreadScheduler)
   const uint64_t tss = address_of(entry->tss);
-  entry->gdt[5] = tss_descriptor_low(tss, 103);
-  entry->gdt[6] = tss >> 32;
+  entry->gdt[kSelectorTss >> 3] = tss_descriptor_low(tss, 103);
+  entry->gdt[(kSelectorTss >> 3) + 1] = tss >> 32;
   entry->tss[1] = static_cast<uint32_t>(entry->entry_stack_top);      // RSP0: where an interrupt from ring 3 lands
   entry->tss[2] = static_cast<uint32_t>(entry->entry_stack_top >> 32);
   entry->tss[25] = 104u << 16;                                          // I/O map base: past the end of the TSS, so no port is open to user mode
@@ -154,10 +155,15 @@ void load_core(void* argument) {
   __asm__ volatile("ltr %0" ::"r"(kSelectorTss) : "memory");
   __asm__ volatile("lidt %0" ::"m"(idt) : "memory");
   // A 32-bit program addresses its data through DS, ES and SS and its TEB through FS, and compatibility mode checks those segments (a 64-bit program's are
-  // ignored, so nothing loads them otherwise): DS, ES and FS are the flat user data segment from here on, on every core. Nothing in the kernel uses them;
-  // interrupts and returns leave them alone. (FS keeps the base the FS base register gives it at every thread switch; loading the selector clears it once, here.
-  // GS is left as it is: its base is the kernel's while the kernel runs.)
-  __asm__ volatile("mov %0, %%ds\n mov %0, %%es\n mov %0, %%fs" ::"r"(static_cast<uint32_t>(kSelectorUserData)) : "memory");
+  // ignored, so nothing loads them otherwise): DS, ES and GS are the flat user data segment from here on, on every core, as on Windows and Linux (programs
+  // read them, and Windows' exception CONTEXTs report them). Nothing in the kernel uses them; interrupts and returns leave them alone. FS is each thread's
+  // own (the 32-bit TEB segment for Windows threads, null for Linux ones): the thread switch loads it (see switch_user_segments).
+  // Loading GS clears its base, which is the kernel's per-core base while the kernel runs: it is put back.
+  {
+    const uint64_t kernel_gs = rdmsr(kMsrGsBase);
+    __asm__ volatile("mov %0, %%ds\n mov %0, %%es\n mov %0, %%gs" ::"r"(static_cast<uint32_t>(kSelectorUserData)) : "memory");
+    wrmsr(kMsrGsBase, kernel_gs);
+  }
   // Global pages would survive the switch of page tables and could shadow a user address.
   uint64_t cr4;
   __asm__ volatile("movq %%cr4, %0" : "=r"(cr4));
@@ -169,7 +175,9 @@ void load_core(void* argument) {
     if (cr4 & (1u << 18)) __asm__ volatile("movq %0, %%cr4" ::"r"(cr4 & ~uint64_t{1u << 18}) : "memory");
   }
   wrmsr(kMsrEfer, rdmsr(kMsrEfer) | kEferSce);
-  wrmsr(kMsrStar, (uint64_t{0x10} << 48) | (uint64_t{kSelectorCode} << 32));      // SYSCALL loads CS 0x08 / SS 0x10 (the SYSRET half is unused: we return with IRET)
+  // SYSCALL loads CS 0x08 / SS 0x10. The SYSRET half is unused (user mode is entered with IRET) but holds what Linux and Windows put there: 0x23, from which SYSRET
+  // would make CS 0x33 and SS 0x2B.
+  wrmsr(kMsrStar, (uint64_t{kSelectorUserCode32 & ~3u} << 48) | (uint64_t{kSelectorCode} << 32));
   wrmsr(kMsrLstar, copy_of(tcos_tramp_syscall));
   wrmsr(kMsrFmask, kFlagsTrap | kFlagsInterrupt | kFlagsDirection | kFlagsIopl | kFlagsNested | kFlagsAlign);
   wrmsr(kMsrKernelGsBase, 0);
@@ -692,6 +700,8 @@ void user_main(void* argument) {
   Thread* me = current_thread();
   me->user_fs = start.fs_base;
   me->user_gs = start.gs_base;
+  // FS as Windows and Linux give it: the 32-bit TEB segment in a Windows program (64-bit ones too: Windows loads it in every thread), null in a Linux one.
+  me->user_fs_selector = task->program.process()->abi() == process::SyscallAbi::Windows ? kSelectorUserTeb : 0;
   me->gpu_client = task->program.process()->id();      // (what the thread draws is its process's GPU work: docs/GpuScheduling.md)
   task->mutex.lock();      // (the tables may be rebuilt by another thread right now)
   set_current_user_context(task->tables.root(), ut);
@@ -890,6 +900,10 @@ bool Task::is_parked(uint64_t id) {
 bool Task::get_context(uint64_t id, process::X86Context* out) {
   UserThread* t = find_thread(id);
   if (!t) return false;
+  if (t == current_user_thread() && t->syscall_frame) {      // the caller's own: its registers at the system call (as Windows gives them from the trap frame)
+    frame_to_context(*t->syscall_frame, out);
+    return true;
+  }
   if (!t->spawned) {      // it has not run yet: its registers are the ones it will start with
     if (t->start_context_set) { *out = t->saved; return true; }
     *out = process::X86Context();
@@ -909,6 +923,10 @@ bool Task::get_context(uint64_t id, process::X86Context* out) {
 bool Task::set_context(uint64_t id, const process::X86Context& context) {
   UserThread* t = find_thread(id);
   if (!t) return false;
+  if (t == current_user_thread() && t->syscall_frame) {      // the caller's own: it returns from the system call with them (RAX then takes the call's status)
+    context_to_frame(context, t->syscall_frame);
+    return true;
+  }
   if (!t->spawned) {
     t->start.entry = context.rip;
     t->start.stack_pointer = context.gpr[process::X86Context::kRsp];

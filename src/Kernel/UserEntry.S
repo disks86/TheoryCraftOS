@@ -104,10 +104,10 @@ tcos_tramp_syscall:
     swapgs
     mov qword ptr gs:[UE_SCRATCH], rsp
     mov rsp, qword ptr gs:[UE_ENTRY_STACK_TOP]
-    push 0x1B                        /* ss: user data */
+    push 0x2B                        /* ss: user data (kSelectorUserData) */
     push qword ptr gs:[UE_SCRATCH]   /* rsp */
     push r11                         /* rflags */
-    push 0x23                        /* cs: user code */
+    push 0x33                        /* cs: 64-bit user code (kSelectorUserCode) */
     push rcx                         /* rip */
     push 0                           /* error code */
     push 0x80                        /* vector: kVectorSyscall */

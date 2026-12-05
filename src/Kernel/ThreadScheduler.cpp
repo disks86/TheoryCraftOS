@@ -168,6 +168,22 @@ void wrmsr(uint32_t msr, uint64_t value) {
   __asm__ volatile("wrmsr" ::"c"(msr), "a"(static_cast<uint32_t>(value)), "d"(static_cast<uint32_t>(value >> 32)));
 }
 
+// A user thread's FS: its selector, then its base (loading the selector sets the base from the descriptor; the base register then overrides it). The 32-bit TEB
+// descriptor (0x53) of this core gets the thread's base too, so a 32-bit program that reloads FS - pushes and pops it, say - still finds its TEB there, as on Windows.
+// Loads the selector only when it changes: a segment load costs more than the compare.
+void load_user_fs(UserEntry& entry, uint16_t selector, uint64_t base) {
+  entry.gdt[kGdtSlotUserTeb] = teb_segment_descriptor(base);
+  uint16_t now;
+  __asm__ volatile("movw %%fs, %0" : "=r"(now));
+  if (now != selector) __asm__ volatile("movw %0, %%fs" ::"r"(selector) : "memory");
+  wrmsr(kMsrFsBase, base);
+}
+uint16_t read_fs_selector() {
+  uint16_t now;
+  __asm__ volatile("movw %%fs, %0" : "=r"(now));
+  return now;
+}
+
 Core* this_core() {
   Core* c;
   __asm__ volatile("movq %%gs:0, %0" : "=r"(c));
@@ -749,6 +765,7 @@ Frame* reschedule(Frame* frame, Core* c, bool voluntary) {
   if (prev->user_cr3) {
     prev->user_gs = rdmsr(kMsrKernelGsBase);
     prev->user_fs = rdmsr(kMsrFsBase);
+    prev->user_fs_selector = read_fs_selector();
   }
   c->user.user_cr3 = next->user_cr3;
   c->user.kernel_stack = reinterpret_cast<uint64_t>(next->stack_top);
@@ -759,7 +776,7 @@ Frame* reschedule(Frame* frame, Core* c, bool voluntary) {
   }
   if (next->user_cr3) {
     wrmsr(kMsrKernelGsBase, next->user_gs);
-    wrmsr(kMsrFsBase, next->user_fs);
+    load_user_fs(c->user, next->user_fs_selector, next->user_fs);
   }
 #endif
   c->slice = kSliceTicks;
@@ -1258,7 +1275,7 @@ void set_current_user_bases(bool set_fs, uint64_t fs, bool set_gs, uint64_t gs) 
   Thread* t = this_core()->current;
   if (set_fs) {
     t->user_fs = fs;
-    wrmsr(kMsrFsBase, fs);
+    load_user_fs(this_core()->user, read_fs_selector(), fs);
   }
   if (set_gs) {
     t->user_gs = gs;
@@ -1305,9 +1322,9 @@ void set_current_user_context(uint64_t cr3, void* context) {
   const uint64_t flags = irq_save();
   Core* c = this_core();
   Thread* t = c->current;
-  if (cr3 && !t->user_cr3) {      // the thread pointers the program starts with
+  if (cr3 && !t->user_cr3) {      // the thread pointers (and FS selector) the program starts with
     wrmsr(kMsrKernelGsBase, t->user_gs);
-    wrmsr(kMsrFsBase, t->user_fs);
+    load_user_fs(c->user, t->user_fs_selector, t->user_fs);
   }
   t->user_cr3 = cr3;
   t->user_context = context;

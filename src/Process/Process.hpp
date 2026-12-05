@@ -167,7 +167,8 @@ class IProcessRuntime {
   // Would park_point() stop the calling thread now (a lock-free look)? A wait asks this before it lets go of the system lock to park: the lock is held
   // from the last look at what it waits for to the wait itself, so that a wake-up cannot fall in between.
   virtual bool park_wanted() { return false; }
-  // The registers of a thread that is parked (or has not started yet); false if it is neither. set_context takes effect when it runs again.
+  // The registers of a thread that is parked (or has not started yet), or of the calling thread inside its system call; false if it is none of these. set_context
+  // takes effect when it runs again (for the calling thread: when the call returns).
   virtual bool get_context(uint64_t id, X86Context* out) { (void)id; (void)out; return false; }
   virtual bool set_context(uint64_t id, const X86Context& context) { (void)id; (void)context; return false; }
   // The thread ends itself (as if it had called ExitThread with `code`) as soon as it is told: at its next system call or timer tick.

@@ -106,6 +106,7 @@ struct Thread {
   uint64_t user_cr3 = 0;
   uint64_t user_gs = 0;
   uint64_t user_fs = 0;        // the program's FS base (saved when the thread is switched out)
+  uint16_t user_fs_selector = 0;      // its FS selector (x86-64: the 32-bit TEB segment for a Windows thread, null for a Linux one; saved when switched out)
   void* user_context = nullptr;
   // The CPU state beyond x87 and SSE (AVX and AVX-512 registers), saved here when the thread leaves a core and loaded when it comes back (XSAVE format, 64-byte aligned;
   // nullptr for threads made before enable_extended_state(), which never use it). The interrupt frames keep only the x87/SSE part: the kernel does not touch the rest.

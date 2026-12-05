@@ -8,10 +8,13 @@ It is work in progress: see "Status".
 **The CPU.** An x86-64 CPU runs 32-bit code as it is, in *compatibility mode*: the same long mode, with a code segment whose descriptor says "32-bit".
 No emulator is involved on an x86-64 machine. (On ARM and RISC-V machines the x86 emulator would need a 32-bit mode; that is not done.)
 
-- The per-core GDT has a 32-bit user code segment (`kSelectorUserCode32`, src/Kernel/UserEntry.hpp). A thread of a 32-bit program enters ring 3 through
-  it.
-- Compatibility mode checks the data segments, which long mode ignores: DS, ES and FS are loaded with the flat user data segment once per core.
-- FS is the thread's 32-bit TEB (its base comes from the FS base register, switched with the thread, as GS is for a 64-bit program).
+- The per-core GDT puts the user segments where 64-bit Windows (and Linux) put theirs, because programs look at them (they compare CS to tell
+  32-bit from 64-bit code, far-jump between the two, and read the selectors back from CONTEXTs): 0x23 32-bit code (`kSelectorUserCode32`,
+  src/Kernel/UserEntry.hpp), 0x2B data and stack, 0x33 64-bit code, 0x53 the 32-bit TEB. A thread of a 32-bit program enters ring 3 through 0x23.
+- Compatibility mode checks the data segments, which long mode ignores: DS, ES and GS hold the flat user data segment 0x2B (loaded once per core).
+- FS is per thread: 0x53 in a Windows thread (32-bit or 64-bit, as on Windows), null in a Linux one, switched with the thread. A 32-bit thread's base
+  is its 32-bit TEB (from the FS base register, switched with the thread, as GS is for a 64-bit program), and the core's 0x53 descriptor is given
+  the same base at every switch, so code that loads FS again still finds its TEB. Exception CONTEXTs and NtGetContextThread report these selectors.
 
 **The address space.** `AddressSpace::set_top` gives a 32-bit program a ceiling just below 2 GiB (`kUserTop32`), as Windows does. Nothing is mapped
 above it, and a place asked for above it (the kernel's placement hints are made for 64-bit programs) is found low instead. `is_32bit()` is what the

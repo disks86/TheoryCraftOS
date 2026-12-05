@@ -48,6 +48,7 @@ struct FakeMemory final : IUserMemory {
   }
   uint64_t u64(uint64_t a) { uint64_t v = 0; for (int i = 0; i < 8; ++i) v |= uint64_t{bytes[a - kBase + i]} << (8 * i); return v; }
   uint32_t u32(uint64_t a) { return uint32_t(u64(a)); }
+  uint16_t u16(uint64_t a) { return uint16_t(u64(a)); }
   void put32(uint64_t a, uint32_t v) { for (int i = 0; i < 4; ++i) bytes[a - kBase + i] = uint8_t(v >> (8 * i)); }
   void put64(uint64_t a, uint64_t v) { for (int i = 0; i < 8; ++i) bytes[a - kBase + i] = uint8_t(v >> (8 * i)); }
 };
@@ -106,6 +107,8 @@ static void test_dispatch() {
   // the context: flags, rax, rsp, rip, xmm0
   CHECK((mem.u32(context + 0x30) & 0x100000) && mem.u64(context + 0x78) == 0x1000 && mem.u64(context + 0x98) == kBase + kSize - 0x100 && mem.u64(context + 0xF8) == 0x401234);
   CHECK(mem.u32(context + 0x34) == 0x1F80 && mem.bytes[context + 0x1A0 - kBase] == 0x77);
+  CHECK(mem.u16(context + 0x38) == 0x33 && mem.u16(context + 0x3A) == 0x2B && mem.u16(context + 0x3C) == 0x2B && mem.u16(context + 0x3E) == 0x53 &&
+        mem.u16(context + 0x40) == 0x2B && mem.u16(context + 0x42) == 0x2B);      // SegCs SegDs SegEs SegFs SegGs SegSs: 64-bit Windows' selectors
   CHECK(record + kExceptionRecordBytes <= kBase + kSize - 0x100);      // everything is below the faulting stack pointer
 
   // a stack too small, or none: nothing is written, the program ends
@@ -298,8 +301,9 @@ static void test_dispatch32() {
   CHECK(mem.u32(context) == 0x1002F);      // i386: control, integer, segments, floating point, extended registers
   CHECK(mem.u32(context + 0x9C) == 0x1007 && mem.u32(context + 0xA0) == 0x1006 && mem.u32(context + 0xA4) == 0x1003 && mem.u32(context + 0xA8) == 0x1002 &&
         mem.u32(context + 0xAC) == 0x1001 && mem.u32(context + 0xB0) == 0x1000);      // Edi Esi Ebx Edx Ecx Eax
-  CHECK(mem.u32(context + 0xB4) == 0x1005 && mem.u32(context + 0xB8) == 0x401234 && mem.u32(context + 0xBC) == 0x3B && mem.u32(context + 0xC0) == 0x246 &&
+  CHECK(mem.u32(context + 0xB4) == 0x1005 && mem.u32(context + 0xB8) == 0x401234 && mem.u32(context + 0xBC) == 0x23 && mem.u32(context + 0xC0) == 0x246 &&
         mem.u32(context + 0xC4) == uint32_t(at.gpr[X86Context::kRsp]) && mem.u32(context + 0xC8) == 0x2B);      // Ebp Eip SegCs EFlags Esp SegSs
+  CHECK(mem.u32(context + 0x8C) == 0x2B && mem.u32(context + 0x90) == 0x53 && mem.u32(context + 0x94) == 0x2B && mem.u32(context + 0x98) == 0x2B);      // SegGs SegFs SegEs SegDs
   // FloatSave: the control word, the status word, the full tag word (register 7 valid, the others empty), then the registers, ten bytes each
   CHECK(mem.u32(context + 0x1C) == 0xFFFF037Fu && mem.u32(context + 0x20) == 0xFFFF3800u && mem.u32(context + 0x24) == 0xFFFF3FFFu);
   CHECK(mem.bytes[context + 0x1C + 28 + 7 - kBase] == 0xA0 && mem.bytes[context + 0x1C + 28 + 9 - kBase] == 0x40);
