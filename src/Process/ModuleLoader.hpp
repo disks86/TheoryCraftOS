@@ -65,6 +65,8 @@ class ILibraryProvider {
 // The name a library is known by here: lower case, ".dll" added if there is no extension, and the aliases folded: the API-set names ("api-ms-win-core-file-l1-1-0.dll"
 // and the like) and "kernelbase.dll" are kernel32.dll, which implements all of those. False if the name is empty or too long.
 bool canonical_library_name(StringView name, String* out);
+// The library that implements an API set (a file name, "api-ms-win-core-file-l1-1-0.dll"), or null if the name is not one (Windows/tcos_api_sets.h).
+const char* api_set_host(StringView file_name);
 // The name as it is, made canonical only in its form: lower case, the file name of a path, ".dll" added. False if it is empty or too long.
 bool plain_library_name(StringView name, String* out);
 // A C runtime of one Visual C++ version (msvcr100.dll, msvcp120.dll, vcruntime140.dll ...): one canonical_library_name() folds into msvcrt.dll unless the
@@ -163,6 +165,8 @@ struct Module {
   // Library lifetime: how many times it was asked for (LoadLibrary) plus how many loaded libraries import it. Libraries loaded when the program started are pinned.
   uint32_t refs = 0;
   bool pinned = false, doomed = false;
+  uint32_t outside_uses = 0;            // (scratch for finding libraries that only use each other, as the next two)
+  bool in_group = false, kept = false;
   bool no_bind = false;                 // mapped only: no imports bound, no dependencies, no thread-local data (an image that is not a DLL, or DONT_RESOLVE_DLL_REFERENCES)
   // The libraries its imports were bound to, each once (which library a name means can change later: a private layer that becomes an ordinary library may be
   // found first by that name from then on, but this library's uses stay where they were counted).

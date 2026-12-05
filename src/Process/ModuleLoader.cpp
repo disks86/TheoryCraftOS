@@ -18,6 +18,7 @@
 #include "Process/ModuleLoader.hpp"
 #include "Process/ImageCache.hpp"
 #include "Utility/ByteBuffer.hpp"
+#include "Windows/tcos_api_sets.h"
 #include "Windows/tcos_dll_layering.h"
 
 namespace process {
@@ -41,7 +42,11 @@ bool starts_with(StringView text, const char* prefix) {
   return true;
 }
 
+TCOS_DEFINE_API_SET_HOST(api_set_host_of, char)
+
 }  // namespace
+
+const char* api_set_host(StringView file_name) { return api_set_host_of(file_name.data(), file_name.size()); }
 
 bool plain_library_name(StringView name, String* out) {
   out->clear();
@@ -60,28 +65,16 @@ bool is_versioned_runtime(StringView plain_name) {
 bool canonical_library_name(StringView name, String* out) {
   if (!plain_library_name(name, out)) return false;
   const StringView text = out->view();
-  // The API sets of other libraries than kernel32 (checked first: the WinRT ones start with api-ms-win-core- too).
-  if (starts_with(text, "api-ms-win-core-winrt-")) return out->assign("combase.dll");
-  if (starts_with(text, "api-ms-win-power-")) return out->assign("powrprof.dll");
-  if (starts_with(text, "api-ms-win-shcore-")) return out->assign("shcore.dll");
-  // (the "downlevel" sets name the library they came out of: api-ms-win-downlevel-shell32-l1-1-0 is shell32, and so on; Chromium takes CommandLineToArgvW from that one)
-  if (starts_with(text, "api-ms-win-downlevel-shell32-")) return out->assign("shell32.dll");
-  if (starts_with(text, "api-ms-win-downlevel-advapi32-")) return out->assign("advapi32.dll");
-  if (starts_with(text, "api-ms-win-downlevel-kernel32-") || starts_with(text, "api-ms-win-appmodel-")) return out->assign("kernel32.dll");
-  if (starts_with(text, "api-ms-win-downlevel-ole32-")) return out->assign("ole32.dll");
-  if (starts_with(text, "api-ms-win-downlevel-user32-")) return out->assign("user32.dll");
-  if (starts_with(text, "api-ms-win-downlevel-shlwapi-")) return out->assign("shlwapi.dll");
-  if (starts_with(text, "api-ms-win-downlevel-version-")) return out->assign("version.dll");
+  if (const char* host = api_set_host(text)) return out->assign(host);
   // Libraries with other extensions than .dll: here they are DLLs like the others (the print spooler's winspool.drv is winspool.dll).
   if (text.equals("winspool.drv")) return out->assign("winspool.dll");
   if (text.equals("bthprops.cpl")) return out->assign("bthprops.dll");
-  if (starts_with(text, "api-ms-win-core-") || starts_with(text, "api-ms-win-eventing-") || text.equals("kernelbase.dll")) return out->assign("kernel32.dll");
-  if (starts_with(text, "api-ms-win-security-")) return out->assign("advapi32.dll");
+  if (text.equals("kernelbase.dll")) return out->assign("kernel32.dll");
   if (text.equals("wsock32.dll") || text.equals("winsock.dll")) return out->assign("ws2_32.dll");
   // Every version of XInput is the one library (xinput1_4.dll exports the older ones' names and ordinals too).
   if (starts_with(text, "xinput1_") || text.equals("xinput9_1_0.dll") || text.equals("xinputuap.dll")) return out->assign("xinput1_4.dll");
   // All the C runtimes are one library here: it exports both the classic msvcrt names and the Universal CRT's.
-  if (starts_with(text, "api-ms-win-crt-") || text.equals("ucrtbase.dll") || text.equals("ucrtbased.dll") || text.equals("crtdll.dll") || starts_with(text, "msvcr") ||
+  if (text.equals("ucrtbase.dll") || text.equals("ucrtbased.dll") || text.equals("crtdll.dll") || starts_with(text, "msvcr") ||
       starts_with(text, "vcruntime") || starts_with(text, "msvcp"))
     return out->assign("msvcrt.dll");
   return true;
@@ -786,6 +779,55 @@ void doom(const ModuleSet& set, allocators::IAllocator& allocator, Module& modul
     if (--d->refs == 0) doom(set, allocator, *d, out);
   }
 }
+
+// `start` was let go of and is still used: perhaps only by libraries it uses itself (shell32 and shcore forward exports to each other), which would keep each other
+// loaded for ever. Dooms `start` and what goes with it if nothing outside that group uses it. (If memory runs out they stay loaded.)
+void doom_unused_cycle(const ModuleSet& set, allocators::IAllocator& allocator, Module& start, List<Module*>* out) {
+  List<Module*> group(allocator);      // `start` and everything it uses, directly or not
+  auto enter = [&](Module* m) {
+    if (m->pinned || m->main || m->doomed || m->in_group) return true;
+    if (!group.push_back(m)) [[unlikely]] return false;
+    m->in_group = true;
+    m->outside_uses = m->refs;
+    m->kept = false;
+    return true;
+  };
+  bool complete = enter(&start);
+  for (uint64_t i = 0; complete && i < group.count(); ++i) {
+    List<Module*> dependencies(allocator);
+    dependencies_of(set, *group[i], allocator, &dependencies);
+    for (Module* d : dependencies.view()) complete = complete && enter(d);
+  }
+  if (complete) {
+    for (Module* m : group.view()) {
+      List<Module*> dependencies(allocator);
+      dependencies_of(set, *m, allocator, &dependencies);
+      for (Module* d : dependencies.view()) if (d->in_group && d->outside_uses > 0) --d->outside_uses;
+    }
+    for (Module* m : group.view()) m->kept = m->outside_uses > 0;
+    for (bool more = true; more;) {      // what is used from outside stays, with everything it uses
+      more = false;
+      for (Module* m : group.view()) {
+        if (!m->kept) continue;
+        List<Module*> dependencies(allocator);
+        dependencies_of(set, *m, allocator, &dependencies);
+        for (Module* d : dependencies.view()) {
+          if (!d->in_group || d->kept) continue;
+          d->kept = true;
+          more = true;
+        }
+      }
+    }
+  }
+  if (complete && !start.kept) {
+    // Told in the reverse of the order they started in, so that a library goes before the ones it uses; then those that have no place in that order.
+    for (uint64_t k = set.init_count(); k > 0; --k) {
+      for (Module* m : group.view()) if (m == &set.init_at(k - 1) && !m->kept && !m->doomed) doom(set, allocator, *m, out);
+    }
+    for (Module* m : group.view()) if (!m->kept && !m->doomed) doom(set, allocator, *m, out);
+  }
+  for (Module* m : group.view()) m->in_group = false;
+}
 }  // namespace
 
 namespace {
@@ -816,9 +858,7 @@ LoadStatus load_additional_library(AddressSpace& space, allocators::IAllocator& 
     String name(allocator);
     for (uint64_t i = first; i < set->count(); ++i) {
       Module& m = *set->modules_[i];
-      List<Module*> dependencies(allocator);
-      dependencies_of(*set, m, allocator, &dependencies);
-      for (Module* d : dependencies.view()) if (!d->pinned) ++d->refs;
+      for (Module* d : m.import_deps.view()) if (!d->pinned) ++d->refs;      // (its forward_deps are counted when they are added)
       if (m.no_bind) continue;
       // Resolving an import through a forwarder makes the libraries on the way dependencies of the one that forwards; a forwarder to a library that was loaded for it does too.
       for (const exe::PeImport& imp : m.pe->imports().view()) {
@@ -881,6 +921,7 @@ bool release_library(ModuleSet* set, allocators::IAllocator& allocator, uint64_t
   if (m->pinned) return true;
   if (m->refs == 0) return false;
   if (--m->refs == 0) doom(*set, allocator, *m, out);
+  else doom_unused_cycle(*set, allocator, *m, out);
   return true;
 }
 

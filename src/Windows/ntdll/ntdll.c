@@ -25,6 +25,7 @@
 #include "../tcos_win.h"
 #include "../tcos_syscalls.h"
 #include "../tcos_dll_layering.h"
+#include "../tcos_api_sets.h"
 
 /* ---- code the compiler expects from the platform ------------------------------------------------------------------------------------------------------- */
 
@@ -1192,6 +1193,7 @@ static void ldr_remove(LIST_ENTRY *e) {
 
 /* A loader entry for a library the kernel mapped: listed in the three module lists. `path` (a UNICODE_STRING) is the file the program asked for; a library that came in
  * because another imports it is in the folder the kernel says (C:\Windows\System32 when it says none). */
+TCOS_DEFINE_API_SET_HOST(ldr_api_set_host, WCHAR)
 static LDR_DATA_TABLE_ENTRY *ldr_add(const LoadRecord *record, const UNICODE_STRING *path, int mapped_only, ULONG extra_flags) {
   {      /* a program image loaded as a library is only mapped, like a DONT_RESOLVE load */
     const BYTE *image = (const BYTE *)(ULONG_PTR)record->base;
@@ -1345,8 +1347,9 @@ static NTSTATUS ldr_load_one(PULONG flags, PUNICODE_STRING name, PVOID *handle) 
     return status;
   }
   ULONG listed = 0;
+  const UNICODE_STRING *asked = ldr_api_set_host(name->Buffer, name->Length / 2) ? NULL : name;      /* (a library loaded by the name of an API set is known by its own) */
   for (; listed < count; ++listed) {
-    added[listed] = ldr_add(&records[listed], records[listed].base == (ULONG64)(ULONG_PTR)base ? name : NULL, mapped_only, records[listed].base == (ULONG64)(ULONG_PTR)base && redirected ? 0x10000000u : 0);
+    added[listed] = ldr_add(&records[listed], records[listed].base == (ULONG64)(ULONG_PTR)base ? asked : NULL, mapped_only, records[listed].base == (ULONG64)(ULONG_PTR)base && redirected ? 0x10000000u : 0);
     if (!added[listed]) break;
   }
   ULONG attached = 0;
@@ -1751,6 +1754,12 @@ static LDR_DATA_TABLE_ENTRY *ldr_find_name(const UNICODE_STRING *name) {
   const WCHAR *text = name->Buffer;
   SIZE_T length = name->Length / 2;
   for (SIZE_T i = 0; i < length; ++i) if (text[i] == '\\' || text[i] == '/') { text += i + 1; length -= i + 1; i = (SIZE_T)-1; }
+  WCHAR host[32];
+  const char *api_set = text == name->Buffer ? ldr_api_set_host(text, length) : NULL;
+  if (api_set) {      /* an API set is the library that implements it */
+    for (length = 0; api_set[length] && length < 31; ++length) host[length] = (WCHAR)api_set[length];
+    text = host;
+  }
   const BOOLEAN has_extension = length >= 4 && text[length - 4] == '.';
   for (LIST_ENTRY *e = ldr->InLoadOrderModuleList.Flink; e != &ldr->InLoadOrderModuleList; e = e->Flink) {
     LDR_DATA_TABLE_ENTRY *m = entry_of(e);
@@ -1900,14 +1909,13 @@ EXPORT NTSTATUS NTAPI LdrAddRefDll(ULONG flags, PVOID base) {
   LDR_DATA_TABLE_ENTRY *e = ldr_find_base(base);
   NTSTATUS status = STATUS_SUCCESS;
   if (!e) status = STATUS_DLL_NOT_FOUND;
-  else if (flags & 1) e->LoadCount = LDR_STATIC;      /* pinned: never unloaded */
   else if (e->LoadCount != LDR_STATIC) {
     /* the kernel counts the uses that FreeLibrary gives back: one more there, for this library whatever its name or file */
     LoadRecord one;
     ULONG count = 0;
     PVOID at = base;
     status = NtLoadModule(&e->BaseDllName, &at, &one, 1, &count, NT_LOAD_MODULE_ADD_REFERENCE);
-    if (NT_SUCCESS(status)) ++e->LoadCount;
+    if (NT_SUCCESS(status)) e->LoadCount = (flags & 1) ? LDR_STATIC : e->LoadCount + 1;      /* (pinned: a use that is never given back, so it is not unloaded with another library either) */
   }
   loader_unlock();
   return status;

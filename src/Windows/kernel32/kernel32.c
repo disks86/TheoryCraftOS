@@ -20,6 +20,7 @@
  * the only drive is C:. Built freestanding with the OS's mingw compiler. */
 #include "../tcos_win.h"
 #include "../tcos_dll_layering.h"
+#include "../tcos_api_sets.h"
 NTSTATUS NTAPI LdrAddRefDll(ULONG flags, PVOID base);
 
 __asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
@@ -797,6 +798,7 @@ static LDR_DATA_TABLE_ENTRY *module_by_base(PVOID base) {
 /* A library by name, with or without ".dll", in any case ("KERNEL32", "kernel32.dll"). */
 static BOOL actctx_redirect(LPCWSTR name, WCHAR *out, DWORD capacity);
 static BOOL actctx_redirect_key(LPCWSTR name, WCHAR *out, DWORD capacity, BOOL append_dll);
+TCOS_DEFINE_API_SET_HOST(api_set_host, WCHAR)
 static LDR_DATA_TABLE_ENTRY *module_by_name(LPCWSTR name) {
   PEB_LDR_DATA *ldr = NtCurrentPeb()->Ldr;
   if (!ldr) return NULL;
@@ -808,6 +810,12 @@ static LDR_DATA_TABLE_ENTRY *module_by_name(LPCWSTR name) {
   size_t_ length = wcslen(name);
   /* A path: only the file name counts. */
   for (size_t_ i = 0; i < length; ++i) if (name[i] == '\\' || name[i] == '/') { name += i + 1; length -= i + 1; i = (size_t_)-1; }
+  WCHAR host[32];
+  const char *api_set = bare && !has_redirect ? api_set_host(name, length) : NULL;
+  if (api_set) {      /* an API set is the library that implements it */
+    for (length = 0; api_set[length] && length < 31; ++length) host[length] = (WCHAR)api_set[length];
+    name = host;
+  }
   const int has_extension = length >= 4 && name[length - 4] == '.';
   LIST_ENTRY *head = &ldr->InLoadOrderModuleList;
   for (LIST_ENTRY *e = head->Flink; e != head; e = e->Flink) {

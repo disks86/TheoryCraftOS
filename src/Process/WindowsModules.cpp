@@ -121,6 +121,14 @@ uint32_t nt_load_module(Process& p, const SyscallRequest& r) {
     if (!canonical.push_back('#')) return kInvalidParameter;
     for (int shift = 28; shift >= 0; shift -= 4) if (!canonical.push_back("0123456789abcdef"[(hash >> shift) & 15])) return kInvalidParameter;
   }
+  if (!bare && api_set_host(slash == StringView::npos ? path.view() : path.view().without_prefix(slash + 1))) {
+    // An API set is a name, not a file: with a folder it is only there if the program brought a file of that name (its own copy of the C runtime's, say).
+    String virtual_path(p.files().allocator());
+    filesystem::DirectoryEntry entry;
+    if (p.files().resolve(path.view(), &virtual_path) != PathResult::Ok || p.files().stat(virtual_path.view(), &entry) != filesystem::Status::Ok) [[unlikely]] {
+      return kDllNotFound;
+    }
+  }
   uint64_t existing = 0;
   auto answer_existing = [&]() {      // loaded already: one more use
     return p.write_user_u64(r.args[1], existing) && (count_at == 0 || p.write_user(count_at, ConstByteView(none, 4))) ? kSuccess : kAccessViolation;

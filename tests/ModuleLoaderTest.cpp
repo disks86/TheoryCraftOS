@@ -210,6 +210,8 @@ static void test_names() {
   CHECK(name("api-ms-win-core-winrt-l1-1-0.dll") == "combase.dll" && name("api-ms-win-core-winrt-string-l1-1-0.dll") == "combase.dll" &&
         name("api-ms-win-core-realtime-l1-1-1.dll") == "kernel32.dll");      // the WinRT API sets are combase's, the other core ones kernel32's
   CHECK(name("api-ms-win-power-base-l1-1-0.dll") == "powrprof.dll" && name("api-ms-win-shcore-scaling-l1-1-1.dll") == "shcore.dll");
+  CHECK(api_set_host("API-MS-Win-shcore-obsolete-l1-1-0") && StringView(api_set_host("API-MS-Win-shcore-obsolete-l1-1-0")).equals("shcore.dll") && !api_set_host("shcore.dll") &&
+        !api_set_host("api-ms-win-") && !api_set_host(""));      // (with ".dll" or without; a library's own name is not an API set)
   CHECK(name("WINSPOOL.DRV") == "winspool.dll" && name("bthprops.cpl") == "bthprops.dll" && name("other.cpl") == "other.cpl");
   CHECK(name("api-ms-win-crt-stdio-l1-1-0.dll") == "msvcrt.dll" && name("UCRTBASE.DLL") == "msvcrt.dll" && name("msvcr120.dll") == "msvcrt.dll" && name("msvcrt") == "msvcrt.dll");      // every C runtime is the one msvcrt.dll
   CHECK(name("XInput9_1_0.dll") == "xinput1_4.dll" && name("xinput1_3.dll") == "xinput1_4.dll" && name("XINPUT1_4.DLL") == "xinput1_4.dll" && name("xinputuap") == "xinput1_4.dll");      // every XInput is one library
@@ -804,6 +806,31 @@ static void test_same_name_libraries() {
     CHECK(load_additional_library(space2, A, own8, &set2, "d3d8.dll", &detail) == LoadStatus::Ok && set2.count() == 3);
     const Module* d3d8to9 = in(set2, at(kGame, "d3d8.dll"));
     CHECK(d3d8to9 && !d3d8to9->system && u64_at(space2, d3d8to9->base + sys_d3d8.slots[0]) == function(proxy, 0) && set2.missing_count() == 1);      // (the proxy has no TcosPrivate9)
+    // Libraries that forward exports to each other (shell32 and shcore) go together when nobody else uses them, with what they import; a use from outside keeps all of them.
+    write_file(fs, at(kSys, "ring1.dll").c_str(), lib("ring1.dll", {{"F1", ""}, {"G1", "ring2.F2"}}, {}).bytes);
+    write_file(fs, at(kSys, "ring2.dll").c_str(), lib("ring2.dll", {{"F2", ""}, {"G2", "ring1.F1"}}, {{"ring3.dll", "F3"}}).bytes);
+    write_file(fs, at(kSys, "ring3.dll").c_str(), lib("ring3.dll", {{"F3", ""}}, {}).bytes);
+    for (const bool used_elsewhere : {false, true}) {
+      const uint64_t before = set2.count();
+      OneFile ring(files, "ring1.dll", at(kSys, "ring1.dll"));
+      CHECK(load_additional_library(space2, A, ring, &set2, "ring1.dll", &detail) == LoadStatus::Ok && set2.count() == before + 3);
+      const Module* first = set2.find("ring1.dll");
+      const Module* second = set2.find("ring2.dll");
+      const Module* third = set2.find("ring3.dll");
+      CHECK(first && second && third);
+      if (!first || !second || !third) break;
+      uint64_t base = 0;
+      if (used_elsewhere) {
+        List<Module*> none(A);
+        CHECK(reference_library(&set2, "ring2.dll", &base) && release_library(&set2, A, first->base, &none) && none.count() == 0 && set2.find("ring1.dll") == first);
+      }
+      List<Module*> doomed(A);
+      CHECK(release_library(&set2, A, used_elsewhere ? base : first->base, &doomed) && doomed.count() == 3 && doomed[2] == third);      // (the one the others import last)
+      List<uint64_t> bases(A);
+      for (Module* m : doomed.view()) bases.push_back(m->base);
+      for (uint64_t b : bases.view()) CHECK(unload_library(space2, &set2, b));
+      CHECK(set2.count() == before);
+    }
   }
 }
 
