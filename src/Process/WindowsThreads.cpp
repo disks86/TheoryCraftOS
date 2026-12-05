@@ -45,8 +45,9 @@ bool thread_handle_lacks(Process& p, uint64_t handle, uint32_t rights) {
   return (p.files().denied_access(handle / 4 - 1) & rights) == rights;
 }
 
-Process::ThreadRecord* thread_of(Process& p, uint64_t handle) {
-  if (handle == kCurrentThread || handle == 0) return p.runtime() ? p.find_thread(p.runtime()->current_thread_id()) : p.find_thread(p.id());
+// The thread a handle names. NULL is no handle (only NtTerminateThread takes it for the calling thread: null_is_current).
+Process::ThreadRecord* thread_of(Process& p, uint64_t handle, bool null_is_current = false) {
+  if (handle == kCurrentThread || (handle == 0 && null_is_current)) return p.runtime() ? p.find_thread(p.runtime()->current_thread_id()) : p.find_thread(p.id());
   if (handle % 4 != 0 || handle / 4 > Process::kMaxDescriptors) return nullptr;
   const uint64_t slot = handle / 4 - 1;
   if (p.files().kind(slot) != DescriptorKind::Thread) return nullptr;
@@ -346,7 +347,7 @@ uint32_t nt_terminate_thread(Process& p, const SyscallRequest& r) {
     op.thread_id = remote_id; op.size = uint32_t(r.args[1]);
     return p.runtime() ? p.runtime()->remote_operation(remote_id & (kRemoteThreadIdLimit - 1), op) : kNotImplemented;
   }
-  Process::ThreadRecord* record = thread_of(p, r.args[0]);
+  Process::ThreadRecord* record = thread_of(p, r.args[0], true);
   if (!record) return kInvalidHandle;
   const uint64_t self = p.runtime() ? p.runtime()->current_thread_id() : p.id();
   const uint32_t code = uint32_t(r.args[1]);
@@ -576,7 +577,18 @@ uint32_t context_call(Process& p, const SyscallRequest& r, bool set) {
   IProcessRuntime* runtime = p.runtime();
   if (!runtime) return kNotImplemented;
   if (record->finished) return 0xC000004Bu;
-  if (record->id == runtime->current_thread_id() || (record->suspend_count == 0 && record->started)) return 0xC000000Du;      // a thread's own registers, or a thread that runs, are not to be had
+  if (record->id == runtime->current_thread_id()) {      // the calling thread's own: its registers as they are at this call; set, they take effect when it returns
+    if (set) {
+      uint8_t probe[8];
+      if (!p.read_user(r.args[1], ByteView(probe))) return kAccessViolation;
+      p.request_context_restore(r.args[1]);      // (the way NtContinue goes on: only the parts the ContextFlags name change)
+      return kSuccess;
+    }
+    X86Context context;
+    if (!runtime->get_context(record->id, &context)) return 0xC0000001u;
+    return store_context(p, r.args[1], context) ? kSuccess : kAccessViolation;
+  }
+  if (record->suspend_count == 0 && record->started) return 0xC000000Du;      // a thread that runs: its registers are not to be had
   for (uint32_t waited = 0; record->started && !runtime->is_parked(record->id); ++waited) {      // it stops at its next system call or timer tick
     if (waited > 5000 || p.exited()) return 0xC0000001u;
     p.block_sleep(1000000);

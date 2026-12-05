@@ -581,6 +581,18 @@ Frame* on_user_fault(Frame* frame) {
     irq_disable();
     return frame;
   }
+  // A 64-bit Windows program's GS base is its TEB at all times, as on Windows: loading the GS selector (pop %gs, mov %ax,%gs) sets the base to the descriptor's, 0.
+  // A fault while it is not the TEB gets it back and the instruction runs again; the exception dispatcher, which finds the TEB through GS, could not run otherwise.
+  if (UserThread* ut = current_user_thread(); ut && ut->start.gs_base != 0 && task->program.process()->abi() == process::SyscallAbi::Windows &&
+                                              task->program.process()->arch() == process::UserArch::X86_64) {
+    uint32_t low = 0, high = 0;
+    __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(kMsrKernelGsBase));      // (the program's GS base waits in KERNEL_GS_BASE while the kernel runs)
+    if ((uint64_t{high} << 32 | low) != ut->start.gs_base) {
+      wrmsr(kMsrKernelGsBase, ut->start.gs_base);
+      current_thread()->user_gs = ut->start.gs_base;
+      return frame;
+    }
+  }
   // A guard page (PAGE_GUARD) gives way on its first access: a stack grows by a page, anything else raises STATUS_GUARD_PAGE_VIOLATION once.
   int guard = 0;
   process::ExceptionInfo guard_info;
@@ -900,6 +912,10 @@ bool Task::get_context(uint64_t id, process::X86Context* out) {
     out->gpr[process::X86Context::kRsp] = t->start.stack_pointer;
     out->gpr[process::X86Context::kRcx] = t->start.argument;
     out->gpr[process::X86Context::kRdx] = t->start.argument2;
+    return true;
+  }
+  if (t == current_user_thread() && t->syscall_frame) {      // the caller itself: the registers it made this call with
+    frame_to_context(*t->syscall_frame, out);
     return true;
   }
   if (!t->parked) return false;
