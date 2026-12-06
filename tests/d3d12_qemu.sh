@@ -52,21 +52,11 @@ cmake --build "$build" -j "${JOBS:-8}" >"$work/build.log" 2>&1 || { tail -30 "$w
 cmake --build "$build" --target vars >/dev/null
 "$build/tools/primary_image" "$build/primary.img" "file:/Windows/$program.exe=$work/$program.exe" >/dev/null
 if [ "$gpu" = virgl ] || [ "$gpu" = venus ]; then target=run-gl; else target=run-std; fi
-# (the run target's command, without its QMP socket - the path is too long for QEMU in a deep checkout - and with no window)
-read -r -a words <<< "$(ninja -C "$build" -t commands $target | tail -1 | sed -E 's/^cd [^&]* && //; s/-audiodev [a-z]+,/-audiodev none,/')"
-args=(); skip=0
-for a in "${words[@]}"; do
-  if [ $skip = 1 ]; then skip=0; elif [ "$a" = -qmp ]; then skip=1; else
-    case "$a" in
-      gtk,gl=on*) a=egl-headless ;;
-      virtio-gpu-gl-pci*) if [ "$gpu" = venus ]; then a="virtio-gpu-gl-pci,venus=on,blob=on,hostmem=${HOSTMEM:-1G}"; else a=virtio-gpu-gl-pci; fi ;;
-    esac
-    args+=("$a")
-  fi
-done
-[ "$gpu" = virgl ] || [ "$gpu" = venus ] || args+=(-display none)
-rm -f "$build/debugcon.log"
-(cd "$build" && timeout "${QEMU_SECONDS:-180}" "${args[@]}" </dev/null >/dev/null 2>"$work/qemu-err.txt") || true
+# (headless, the 3D device with no window (egl-headless); ends when the program does: hardware::QemuTestExit)
+gpu_device=()
+if [ "$gpu" = venus ]; then gpu_device=(--gpu-device "virtio-gpu-gl-pci,venus=on,blob=on,hostmem=${HOSTMEM:-1G}"); elif [ "$gpu" = virgl ]; then gpu_device=(--gpu-device virtio-gpu-gl-pci); fi
+scripts/qemu-run.py --build-dir "$build" --target "$target" "${gpu_device[@]}" --timeout "${QEMU_SECONDS:-180}" --quiet || true
+cp "$build/qemu-stderr.txt" "$work/qemu-err.txt" 2>/dev/null || true
 grep -a -E "^$program|^FAIL|^adapter|^device|autorun:|PANIC|user program:|direct3d stream refused|GPU: Venus|venus device" "$build/debugcon.log" || echo "no output from $program"
 status=0
 # (d3d11test says "all N checks passed" and ends with 42, and does not name its device)

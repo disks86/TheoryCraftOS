@@ -31,6 +31,7 @@ cc=${CC:-x86_64-w64-mingw32-gcc}
 $cc -O1 -o "$out/winerun.exe" tests/windows/winerun.c
 if [ $# -gt 0 ]; then tests=("$@"); else tests=($(cd "$out" && ls "${dll}"_*.exe | sed "s/^${dll}_//; s/\.exe$//")); fi
 # Runs the tests in rounds: a test that hangs the whole machine (a stalled debug console for 90 s) is recorded and the round restarts with the tests after it.
+# The machine is started by scripts/qemu-run.py.
 pending=()
 for t in "${tests[@]}"; do pending+=("$t"); done
 : > "$out/$dll.log"
@@ -66,46 +67,16 @@ while [ ${#pending[@]} -gt 0 ] && [ $round -lt 40 ]; do
     i686-w64-mingw32-gcc -O1 -nostdlib -Wl,--entry=_idle_main@0 -Wl,--subsystem,windows -o "$out/syswow64-msinfo32.exe" tests/windows/idle32.c -lkernel32
     files+=("$PWD/$out/syswow64-msinfo32.exe")
   fi
-  cat > "$out/qemu.sh" <<'QEMU'
-#!/usr/bin/env bash
-# (CMake's questions - which devices, which properties of virtio-gpu-gl - go to QEMU as they are)
-case "$*" in *help*) exec /usr/bin/qemu-system-x86_64 "$@" ;; esac
-# Runs QEMU without a display until the program prints WINERUN DONE, the debug console is silent for ${WINETEST_QUIET:-90} s, or 40 minutes pass; then stops it.
-log=$(dirname "$0")/../debugcon.log
-mon=/tmp/tcos-qemu-mon-$$.sock
-rm -f "$mon"
-# (the QMP socket of the run target is left out: its path is too long for QEMU when the checkout is deep, and nothing here uses it)
-args=(); skip=0
-# (with WINETEST_GPU=venus or virgl the 3D target's window becomes egl-headless: virgl 3D with no display)
-for a in "$@"; do if [ $skip = 1 ]; then skip=0; elif [ "$a" = -qmp ]; then skip=1; else case "$a" in gtk,gl=on*) a=egl-headless;; esac; args+=("$a"); fi; done
-/usr/bin/qemu-system-x86_64 -display none -enable-kvm -cpu host -monitor unix:"$mon",server,nowait "${args[@]}" >/dev/null 2>"$(dirname "$0")/qemu-err.txt" &
-pid=$!
-n=0; quiet=0; last=0
-while kill -0 $pid 2>/dev/null && [ $n -lt 2400 ]; do
-  grep -q "WINERUN DONE" "$log" 2>/dev/null && break
-  size=$(stat -c %s "$log" 2>/dev/null || echo 0)
-  if grep -q "=== .* start" "$log" 2>/dev/null; then
-    if [ "$size" = "$last" ]; then quiet=$((quiet+1)); else quiet=0; last=$size; fi
-    if [ $quiet -ge ${WINETEST_QUIET:-90} ]; then
-      # Hung: ask the QEMU monitor where every CPU is (registers, twice a second apart) so the stall can be located in the kernel (image base is in the log)
-      { echo "--- HANG DUMP (qemu monitor) ---"; grep -a TCOS_IMAGE_BASE "$log" | head -1
-        for i in 1 2; do (echo "info registers -a"; sleep 1) | socat - UNIX-CONNECT:"$mon" 2>/dev/null; done
-        # (and each core's local APIC: an interrupt left in service, or a stopped timer, keeps that core's timeouts from ever ending)
-        for c in 0 1 2 3 4 5 6 7; do (echo "cpu $c"; echo "info lapic"; sleep 1) | socat - UNIX-CONNECT:"$mon" 2>/dev/null; done; } > "$(dirname "$0")/hang-dump.txt" 2>&1
-      break
-    fi
-  fi
-  sleep 1; n=$((n+1))
-done
-kill $pid 2>/dev/null
-wait $pid 2>/dev/null
-exit 0
-QEMU
-  chmod +x "$out/qemu.sh"
   : > build/debugcon.log
-  cmake -S . -B build -DTCOS_USERMODE_DEMO=OFF -DTCOS_WINE_TEST_PROGRAM="$PWD/$out/winerun.exe" "-DTCOS_WINE_TEST_FILES=$(IFS=';'; echo "${files[*]}")" -DQEMU="$PWD/$out/qemu.sh" >/dev/null
+  # (QEMU itself: an older version of this script cached a wrapper as QEMU, which scripts/qemu-run.py now does the work of)
+  cmake -S . -B build -DTCOS_USERMODE_DEMO=OFF -DTCOS_WINE_TEST_PROGRAM="$PWD/$out/winerun.exe" "-DTCOS_WINE_TEST_FILES=$(IFS=';'; echo "${files[*]}")" -DQEMU="$(command -v qemu-system-x86_64)" >/dev/null
   cmake --build build -j "$(nproc)" --target esp primary vars >"$out/build.log" 2>&1 || { tail -20 "$out/build.log"; exit 1; }
-  if [ "${WINETEST_GPU:-}" = venus ]; then cmake --build build --target run-gl >/dev/null 2>&1 || true; elif [ "${WINETEST_GPU:-}" = virgl ]; then cmake --build build --target run-virgl >/dev/null 2>&1 || true; else cmake --build build --target run-std >/dev/null 2>&1 || true; fi
+  # Headless until the program prints WINERUN DONE (the kernel then ends the machine itself), the debug console is silent for ${WINETEST_QUIET:-90} s
+  # (a hang: every CPU's registers and local APIC go to build/qemu-hang-dump.txt), or 40 minutes pass.
+  case "${WINETEST_GPU:-}" in venus) target=run-gl;; virgl) target=run-virgl;; *) target=run-std;; esac
+  scripts/qemu-run.py --build-dir build --target "$target" --until "WINERUN DONE" --idle "${WINETEST_QUIET:-90}" --timeout 2400 --tail 0 > "$out/qemu-run.txt" || true
+  head -1 "$out/qemu-run.txt"
+  [ -s build/qemu-hang-dump.txt ] && cp build/qemu-hang-dump.txt "$out/hang-dump.txt"
   [ -s "$out/hang-dump.txt" ] && { cat "$out/hang-dump.txt" >> "$out/$dll.hang"; rm -f "$out/hang-dump.txt"; }
   sed -n '/Windows test program/,$p' build/debugcon.log | { grep -av "^\[" || true; } | { grep -av "^  \(test program\|Windows test program\)" || true; } >> "$out/$dll.log"      # (-a: a console test writes control characters)
   # the tests that did not start in this round are the next round's; the one that started and never ended is recorded as hung

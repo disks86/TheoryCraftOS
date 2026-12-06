@@ -154,6 +154,7 @@ add_executable(BOOTX64
   src/Hardware/VMware/Backdoor.cpp
   src/Hardware/VMware/VmwareTools.cpp
   src/Hardware/Guest/PvPanic.cpp
+  src/Hardware/Guest/QemuTestExit.cpp
   src/Hardware/Guest/VirtioRng.cpp
   src/Hardware/Guest/VirtioBalloon.cpp
   src/Hardware/Guest/SystemGuestServices.cpp
@@ -2054,6 +2055,21 @@ if(QEMU AND OVMF_CODE AND OVMF_VARS)
   # Freeze the CPU at reset until gdb connects (-S).
   add_custom_target(debug-halted COMMAND ${QEMU_COMMON} ${QEMU_DEFAULT_GPU} -gdb tcp:127.0.0.1:2159 -S
     DEPENDS esp vars primary USES_TERMINAL)
+  # The same machines for unattended runs: scripts/qemu-run.py reads each target's QEMU command from build/qemu/<target>.args, one argument
+  # per line, and makes it headless (no window, no sound, the debug console to a file, its own QMP socket, the test-exit device).
+  foreach(_qemu_target run run-std run-gl run-virgl)
+    if(_qemu_target STREQUAL run)
+      set(_qemu_gpu ${QEMU_DEFAULT_GPU})
+    elseif(_qemu_target STREQUAL run-std)
+      set(_qemu_gpu ${QEMU_STD_VGA})
+    elseif(_qemu_target STREQUAL run-gl)
+      set(_qemu_gpu ${QEMU_GL_GPU})
+    else()
+      set(_qemu_gpu ${QEMU_VIRGL_GPU})
+    endif()
+    string(JOIN "\n" _qemu_lines ${QEMU_COMMON} ${_qemu_gpu})
+    file(WRITE ${CMAKE_BINARY_DIR}/qemu/${_qemu_target}.args "${_qemu_lines}\n")
+  endforeach()
 else()
   message(WARNING "qemu-system-x86_64 or OVMF firmware not found; run/debug targets disabled")
 endif()

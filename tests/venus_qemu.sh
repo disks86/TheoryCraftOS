@@ -48,20 +48,11 @@ cmake -S . -B "$build" -G Ninja "-DTCOS_AUTORUN=$autorun" -DTCOS_AUTORUN_ARGUMEN
 cmake --build "$build" -j "${JOBS:-8}" >"$work/build.log" 2>&1 || { tail -30 "$work/build.log"; exit 1; }
 cmake --build "$build" --target vars >/dev/null
 "$build/tools/primary_image" "$build/primary.img" "$image" >/dev/null
-# (the run-gl target's command, without its QMP socket, with no window, and the virtio-gpu with Venus, blobs and a host memory window)
-read -r -a words <<< "$(ninja -C "$build" -t commands run-gl | tail -1 | sed -E 's/^cd [^&]* && //; s/-audiodev [a-z]+,/-audiodev none,/')"
-args=(); skip=0
-for a in "${words[@]}"; do
-  if [ $skip = 1 ]; then skip=0; elif [ "$a" = -qmp ]; then skip=1; else
-    case "$a" in
-      gtk,gl=on*) a=egl-headless ;;
-      virtio-gpu-gl-pci*) if [ "$venus" = off ]; then a=virtio-gpu-gl-pci; else a="virtio-gpu-gl-pci,venus=on,blob=on,hostmem=$hostmem"; fi ;;
-    esac
-    args+=("$a")
-  fi
-done
-rm -f "$build/debugcon.log"
-(cd "$build" && timeout "${QEMU_SECONDS:-180}" "${args[@]}" </dev/null >/dev/null 2>"$work/qemu-err.txt") || true
+# (the run-gl machine with no window (egl-headless), and the virtio-gpu with Venus, blobs and a host memory window; ends when the program does:
+# hardware::QemuTestExit)
+if [ "$venus" = off ]; then gpu_device=virtio-gpu-gl-pci; else gpu_device="virtio-gpu-gl-pci,venus=on,blob=on,hostmem=$hostmem"; fi
+scripts/qemu-run.py --build-dir "$build" --target run-gl --gpu-device "$gpu_device" --timeout "${QEMU_SECONDS:-180}" --quiet || true
+cp "$build/qemu-stderr.txt" "$work/qemu-err.txt" 2>/dev/null || true
 grep -a -E "^$banner|^FAIL|^venus|virtio-gpu capsets|Venus|autorun:|PANIC|user program:" "$build/debugcon.log" || echo "no output from $program"
 status=0
 grep -a -q -E "^$banner: [0-9]* checks, 0 failed" "$build/debugcon.log" || status=1

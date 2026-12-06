@@ -12,11 +12,7 @@ cmake -S . -B "$build" -G Ninja -DTCOS_AUTORUN=/Linux/usr/bin/locktest >/dev/nul
 cmake --build "$build" >/dev/null
 cmake --build "$build" --target vars >/dev/null
 "$build/tools/primary_image" "$build/primary.img" "file:/Linux/usr/bin/locktest=$work/locktest" >/dev/null
-# The run-std target's QEMU command, with no sound and no window, the debug console going to debugcon.log.
-qemu=$(ninja -C "$build" -t commands run-std | tail -1)
-qemu=$(sed -E 's/-audiodev [a-z]+,/-audiodev none,/' <<< "$qemu")
-rm -f "$build/debugcon.log"
-timeout 90 bash -c "$qemu -display none" </dev/null >/dev/null 2>&1 || true
+scripts/qemu-run.py --build-dir "$build" --timeout 90 --quiet || true      # (ends when the program does: hardware::QemuTestExit)
 grep -a -E "locktest:|autorun:" "$build/debugcon.log" || echo "no output from the program"
 status=0
 grep -a -q "locktest: [0-9]* passed, 0 failed" "$build/debugcon.log" || status=1

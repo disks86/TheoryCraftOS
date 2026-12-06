@@ -57,15 +57,9 @@ for width in "${widths[@]}"; do
   "$build/tools/primary_image" "$build/primary.img" "file:/Windows/BundleA/bundletest.exe=$out/bundletest.exe" "file:/Windows/BundleB/bundletest.exe=$out/bundletest.exe" \
     "file:/Windows/BundleA/d3d9.dll=$out/a/d3d9.dll" "file:/Windows/BundleA/d3d12.dll=$out/a/d3d12.dll" "file:/Windows/BundleA/d3d11.dll=$out/a/d3d11.dll" \
     "file:/Windows/BundleA/d3d10.dll=$out/a/d3d10.dll" "file:/Windows/BundleB/d3d9.dll=$out/b/d3d9.dll" "file:/Windows/BundleB/dxgi.dll=$out/b/dxgi.dll" >/dev/null
-  # (the run target's command, without its QMP socket - the path is too long for QEMU in a deep checkout - and with no window)
-  read -r -a words <<< "$(ninja -C "$build" -t commands run-std | tail -1 | sed -E 's/^cd [^&]* && //; s/-audiodev [a-z]+,/-audiodev none,/')"
-  args=(); skip=0
-  for a in "${words[@]}"; do
-    if [ $skip = 1 ]; then skip=0; elif [ "$a" = -qmp ]; then skip=1; else args+=("$a"); fi
-  done
-  args+=(-display none)
-  rm -f "$build/debugcon.log"
-  (cd "$build" && timeout "${QEMU_SECONDS:-180}" "${args[@]}" </dev/null >/dev/null 2>"$out/qemu-err.txt") || true
+  # (ends when the program does: hardware::QemuTestExit)
+  scripts/qemu-run.py --build-dir "$build" --timeout "${QEMU_SECONDS:-180}" --quiet || true
+  cp "$build/qemu-stderr.txt" "$out/qemu-err.txt" 2>/dev/null || true
   cp "$build/debugcon.log" "$out/debugcon.log" 2>/dev/null || true
   grep -a -E "^bundletest|autorun:|PANIC|user program:|not loaded|missing" "$build/debugcon.log" || echo "no output from bundletest ($width-bit)"
   ok=1

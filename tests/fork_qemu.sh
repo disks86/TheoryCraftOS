@@ -24,16 +24,12 @@ gcc -O1 -o "$work/resolvetest-reference" tests/linux/resolvetest.c
 cmake -S . -B "$build" -G Ninja -DTCOS_AUTORUN=/Linux/usr/bin/forktest >/dev/null
 cmake --build "$build" >/dev/null
 cmake --build "$build" --target vars >/dev/null
-# The run-std target's QEMU command, with no sound and no window, the debug console going to debugcon.log.
-qemu=$(ninja -C "$build" -t commands run-std | tail -1)
-qemu=$(sed -E 's/-audiodev [a-z]+,/-audiodev none,/' <<< "$qemu")
 status=0
 # Starts one program as the kernel's autorun and compares what it prints with `expected`.
 run_one() {
   local program=$1 elf=$2 expected=$3 like=$4 file=${1%% *}
   "$build/tools/primary_image" "$build/primary.img" "file:/Linux/usr/bin/forktest=$elf" >/dev/null
-  rm -f "$build/debugcon.log"
-  timeout "${RUN_SECONDS:-90}" bash -c "$qemu -display none" </dev/null >/dev/null 2>&1 || true
+  scripts/qemu-run.py --build-dir "$build" --timeout "${RUN_SECONDS:-90}" --quiet || true      # (ends when the program does: hardware::QemuTestExit)
   # The program's lines, in the order they came (the kernel's own messages are in the same log).
   tr -d '\r' < "$build/debugcon.log" | grep -a -x -F -f "$expected" > "$work/$file-got.txt" || true
   if diff -u "$expected" "$work/$file-got.txt" > "$work/$file-diff.txt"; then

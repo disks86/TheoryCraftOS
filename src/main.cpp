@@ -150,6 +150,7 @@
 #endif
 #include "Media/CabinetService.hpp"
 #include "Media/MediaCodecs.hpp"
+#include "Hardware/Guest/QemuTestExit.hpp"
 #include "Hardware/Guest/SystemGuestServices.hpp"
 #include "Hardware/HyperV/SystemHyperV.hpp"
 #include "Hardware/VMware/VmwareTools.hpp"
@@ -638,6 +639,15 @@ constexpr uint64_t kBootStackBytes = 4ull << 20;
 constexpr uint64_t kBootStackPage = 4096;
 uint64_t g_boot_stack = 0;   // its lowest address; 0 while the firmware's stack is in use
 }  // namespace
+
+// An unattended test run (scripts/qemu-run.py asked for it through fw_cfg: hardware::QemuTestExit) ends when its program or selftest has: the
+// machine shuts down in order, so what was written reaches the disk, and QEMU's exit status then says whether it passed. Nothing happens otherwise.
+[[maybe_unused]] static void end_unattended_run(desktop::Desktop& shell, bool passed) {
+  if (!hardware::QemuTestExit::probe()) return;
+  console::puts(passed ? "test-exit: passed, shutting down\n" : "test-exit: failed, shutting down\n");
+  hardware::QemuTestExit::set_pending(passed ? hardware::QemuTestExit::kPassed : hardware::QemuTestExit::kFailed);
+  shell.request_shutdown();
+}
 
 static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st);
 
@@ -1735,7 +1745,12 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
 #ifdef TCOS_WINE_TEST_PROGRAM
   // Deliberately here, not with TCOS_USERMODE_DEMO above: every detach_firmware_drivers() caller (Network, Storage) has already run, so whatever a PE
   // program's execution leaves behind cannot crash one of those calls the way it does when a PE program runs before them (see UserModeDemo.hpp).
-  run_wine_test_program(shared_allocator);
+  const bool wine_test_ran = run_wine_test_program(shared_allocator);
+  // (scripts/winetest.sh judges the tests from the log; the machine has nothing more to do once they ended)
+  if (hardware::QemuTestExit::probe()) {
+    console::puts("test-exit: wine test program ended\n");
+    (void)hardware::QemuTestExit::exit(wine_test_ran ? hardware::QemuTestExit::kPassed : hardware::QemuTestExit::kFailed);
+  }
 #endif
 
   // MIDI (set up before the desktop, which is gone first: songs on the hardware are silenced when the player closes): an MPU-401 port if the machine has one, and the USB MIDI devices (keyboards, controllers, synthesizers). A song is played on the hardware
@@ -2777,6 +2792,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     struct AutoRun {
       allocators::IAllocator* allocator;
       filesystem::IFileSystem* files;
+      desktop::Desktop* shell;      // (shut down when an unattended run ends: end_unattended_run)
       static void main(void* argument) {
         AutoRun& a = *static_cast<AutoRun*>(argument);
         kernel::sleep_ms(3000);
@@ -2871,9 +2887,10 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         console::puts(", from the CPU ");
         console::put_dec(static_cast<int64_t>(draws.from_cpu));
         console::puts("\n");
+        end_unattended_run(*a.shell, result == desktop::RunResult::Exited && code == 0);
       }
     };
-    static AutoRun autorun{&shared_allocator, &explorer_files.file_system()};
+    static AutoRun autorun{&shared_allocator, &explorer_files.file_system(), &desktop};
     kernel::detach(kernel::spawn(&AutoRun::main, &autorun, "autorun"));
 #endif
 #ifdef TCOS_APPMAN_SELFTEST
@@ -2883,6 +2900,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       allocators::IAllocator* allocator;
       filesystem::IFileSystem* files;
       desktop::appman::HttpNetwork* network;
+      desktop::Desktop* shell;      // (shut down when an unattended run ends: end_unattended_run)
       static void main(void* argument) {
         AppManSelfTest& t = *static_cast<AppManSelfTest*>(argument);
         String list(*t.allocator);
@@ -2921,9 +2939,10 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
             console::puts("\n");
           }
         console::puts(r == desktop::appman::Result::Ok ? "appman-selftest: PASSED\n" : "appman-selftest: FAILED\n");
+        end_unattended_run(*t.shell, r == desktop::appman::Result::Ok);
       }
     };
-    static AppManSelfTest appman_selftest{&shared_allocator, &explorer_files.file_system(), &appman_network};
+    static AppManSelfTest appman_selftest{&shared_allocator, &explorer_files.file_system(), &appman_network, &desktop};
     kernel::detach(kernel::spawn(&AppManSelfTest::main, &appman_selftest, "appman-selftest"));
 #endif
 #ifdef TCOS_WINGET_SELFTEST
@@ -2934,6 +2953,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       filesystem::IFileSystem* files;
       desktop::appman::HttpNetwork* network;
       desktop::appman::ISetupHost* setup;
+      desktop::Desktop* shell;      // (shut down when an unattended run ends: end_unattended_run)
       static void main(void* argument) {
         WingetSelfTest& t = *static_cast<WingetSelfTest*>(argument);
         desktop::appman::WingetCatalog catalog(*t.allocator);
@@ -3059,9 +3079,10 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
           console::puts(installer.installed(package->id.view()) ? ", still on record\n" : ", no longer on record\n");
         }
         console::puts(r == desktop::appman::Result::Ok ? "winget-selftest: PASSED\n" : "winget-selftest: FAILED\n");
+        end_unattended_run(*t.shell, r == desktop::appman::Result::Ok);
       }
     };
-    static WingetSelfTest winget_selftest{&shared_allocator, &explorer_files.file_system(), &appman_network, &appman_setup};
+    static WingetSelfTest winget_selftest{&shared_allocator, &explorer_files.file_system(), &appman_network, &appman_setup, &desktop};
     kernel::detach(kernel::spawn(&WingetSelfTest::main, &winget_selftest, "winget-selftest"));
 #endif
     explorer_files.set_notifier(on_storage_change, &desktop);
@@ -3837,6 +3858,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   if (hardware::VirtioGpu* virtio = system_gpu.virtio_gpu(); virtio && virtio->timeouts())
     Entry(Level::Warning, "Shutdown").text("virtio-gpu: ").dec(virtio->timeouts()).text(" commands timed out (the host display was not answering)");
   Entry(Level::Ok, "Shutdown").text("powering off");
+  (void)hardware::QemuTestExit::exit_pending();      // (an unattended run: QEMU ends with the program's result instead)
 
   st->runtime_services->reset_system((hyperv_restart || vmware_restart || program_restart) ? efi::ResetType::Cold : efi::ResetType::Shutdown, efi::kSuccess, 0, nullptr);
   for (;;) cpu.halt();

@@ -13,12 +13,9 @@ cmake -S . -B "$build" -G Ninja -DTCOS_AUTORUN=/Windows/regpersist.exe -DTCOS_AU
 cmake --build "$build" >/dev/null
 cmake --build "$build" --target vars >/dev/null
 "$build/tools/primary_image" "$build/primary.img" "file:/Windows/regpersist.exe=$work/regpersist.exe" >/dev/null
-qemu=$(ninja -C "$build" -t commands run-std | tail -1)
-qemu=$(sed -E 's/-audiodev [a-z]+,/-audiodev none,/' <<< "$qemu")
 status=0
 for run in 1 2 3; do
-  rm -f "$build/debugcon.log"
-  timeout "${QEMU_SECONDS:-90}" bash -c "$qemu -display none" </dev/null >/dev/null 2>&1 || true
+  scripts/qemu-run.py --build-dir "$build" --timeout "${QEMU_SECONDS:-90}" --quiet || true      # (ends when the program does: hardware::QemuTestExit)
   cp "$build/debugcon.log" "$work/boot$run.log" 2>/dev/null || true
   echo "-- boot $run"
   grep -a -E "regpersist:|autorun:|Registry|PANIC" "$build/debugcon.log" || echo "no output"

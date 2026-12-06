@@ -30,6 +30,22 @@ it is not committed) before reading or grepping raw files:
 - Put these rules in the prompt of every subagent that explores code.
 - Skip the graph when the target is already known: a file and line from a compiler error, a test failure or an earlier read.
 
+## Running the OS in QEMU
+
+Start every unattended boot with `scripts/qemu-run.py`, never with `qemu-system-x86_64`, `cmake --build ... --target run` or `timeout`
+piped into grep. The run targets open a window, read the terminal and never end by themselves, so a raw run hangs or misses its output.
+
+- It boots a build's machine (`--build-dir`, `--target run-std|run|run-gl|run-virgl`) headless and ends it when the run is decided: a
+  line matching `--until` (passed) or `--fail` (failed), a kernel panic or a reset (crashed), a silent debug console for `--idle` seconds
+  (hung: every CPU's registers go to `<build>/qemu-hang-dump.txt`), or `--timeout`. Exit status: 0 passed, 1 failed, 2 timed out, 3 hung,
+  4 crashed, 5 not started.
+- An autorun build (`TCOS_AUTORUN`), the App Manager and winget selftests, and a Wine test build end the machine themselves when their
+  program ends (`hardware::QemuTestExit`, through an orderly shutdown that flushes the disks), so they need no `--until`.
+- It prints one summary line, then the lines `--grep` picks and the last `--tail` lines. Read `<build>/debugcon.log` for the rest.
+- One run per build directory at a time (it takes a lock). For parallel runs use another worktree or build directory.
+- A run longer than about 90 seconds goes in the background (`run_in_background`), not in a foreground command with a short timeout.
+- Example: `scripts/qemu-run.py --make --until 'autorun: ended' --grep '^forktest'`.
+
 ## Compatibility layers are implemented to completion
 
 The Windows and Linux userlands (ntdll, kernel32, user32, gdi32, the other system DLLs, Linux syscalls, the vDSO, glibc-facing

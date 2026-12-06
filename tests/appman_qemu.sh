@@ -10,9 +10,6 @@ build=${BUILD:-build-appman-qemu}
 cmake -S . -B "$build" -G Ninja "-DTCOS_APPMAN_SELFTEST=$app" >/dev/null
 cmake --build "$build" >/dev/null
 cmake --build "$build" --target vars >/dev/null
-qemu=$(ninja -C "$build" -t commands run-std | tail -1)
-qemu=$(sed -E 's/-audiodev [a-z]+,/-audiodev none,/' <<< "$qemu")
-rm -f "$build/debugcon.log"
-timeout "${QEMU_SECONDS:-240}" bash -c "$qemu -display none" </dev/null >/dev/null 2>&1 || true
+scripts/qemu-run.py --build-dir "$build" --timeout "${QEMU_SECONDS:-240}" --idle 0 --quiet || true      # (ends when the selftest does: hardware::QemuTestExit; downloads can be quiet, so no hang limit)
 grep -a -E "appman-selftest:|DHCP|Network.*address" "$build/debugcon.log" | head -40 || true
 grep -a -q "appman-selftest: PASSED" "$build/debugcon.log"

@@ -122,10 +122,7 @@ for program in "${programs[@]}"; do
   cmake --build "$build" >/dev/null
   cmake --build "$build" --target vars >/dev/null
   "$build/tools/primary_image" "$build/primary.img" "file:/Windows/$program.exe=$work/$program.exe" "file:/Windows/plug32.dll=$work/plug32.dll" >/dev/null
-  qemu=$(ninja -C "$build" -t commands run-std | tail -1)
-  qemu=$(sed -E 's/-audiodev [a-z]+,/-audiodev none,/' <<< "$qemu")
-  rm -f "$build/debugcon.log"
-  timeout "${QEMU_SECONDS:-120}" bash -c "$qemu -display none" </dev/null >/dev/null 2>&1 || true
+  scripts/qemu-run.py --build-dir "$build" --timeout "${QEMU_SECONDS:-120}" --quiet || true      # (ends when the program does: hardware::QemuTestExit)
   if [ "$program" = d3d12videotest ] || [ "$program" = d3d12encodetest ] || [ "$program" = d3d12encodecodectest ]; then
     grep -a -E "$program|FAILED|autorun:|PANIC|user program:" "$build/debugcon.log" || echo "no output from $program"
     grep -a -q -E "^$program: [0-9]* checks, 0 failed" "$build/debugcon.log" || status=1
