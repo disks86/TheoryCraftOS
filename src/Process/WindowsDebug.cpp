@@ -165,7 +165,7 @@ Event* post_locked(DebugObject& o, uint32_t state, uint64_t pid, uint64_t tid, b
 uint64_t give_object_handle(Process& p, uint64_t id) {
   ObjectManager* objects = system_objects();
   if (!objects || id == 0) return 0;
-  const bool exists = id == p.id() || (p.runtime() && p.runtime()->process_exists(id & 0xFFFFF) );
+  const bool exists = id == p.id() || (p.runtime() && p.runtime()->process_exists(process_of_thread_id(id)));
   ObjectManager::Created c = objects->open_process(id, exists);
   if (c.id == 0) c = objects->create_process(id);
   if (c.id == 0) return 0;
@@ -235,7 +235,7 @@ bool take_snapshot(Process& p, uint64_t pid, Snapshot* s) {
   if (runtime->remote_operation(pid, read) == kSuccess) for (uint32_t i = 0; i < 8; ++i) s->base |= uint64_t{base[i]} << (8 * i);
   s->thread_count = runtime->list_threads(pid, s->threads, 64);
   s->module_count = runtime->list_modules(pid, s->modules, 64);
-  s->main_thread = pid;
+  s->main_thread = windows_main_thread_id(pid);
   // BeingDebugged
   uint8_t one = 1;
   IProcessRuntime::RemoteOp write;
@@ -487,8 +487,8 @@ void debug_thread_created(Process& p, uint64_t thread_id, uint64_t start, bool h
   if (held && !posted) release_debug_hold_in(p, thread_id);      // (nobody will continue it)
 }
 void debug_thread_exited(Process& p, uint64_t thread_id, uint32_t code) { if (debug_object_of(p.id())) post_plain(p.id(), kStateExitThread, thread_id, 0, 0, code); }
-void debug_module_loaded(Process& p, uint64_t base) { if (debug_object_of(p.id())) post_plain(p.id(), kStateLoadDll, p.runtime() ? p.runtime()->current_thread_id() : p.id(), base, 0, 0); }
-void debug_module_unloaded(Process& p, uint64_t base) { if (debug_object_of(p.id())) post_plain(p.id(), kStateUnloadDll, p.runtime() ? p.runtime()->current_thread_id() : p.id(), base, 0, 0); }
+void debug_module_loaded(Process& p, uint64_t base) { if (debug_object_of(p.id())) post_plain(p.id(), kStateLoadDll, p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id(), base, 0, 0); }
+void debug_module_unloaded(Process& p, uint64_t base) { if (debug_object_of(p.id())) post_plain(p.id(), kStateUnloadDll, p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id(), base, 0, 0); }
 
 void debug_process_exited(uint64_t pid, uint32_t code) {
   ObjectManager* objects = system_objects();
@@ -499,7 +499,7 @@ void debug_process_exited(uint64_t pid, uint32_t code) {
   DebugObject* o = a ? object_by_id(a->object) : nullptr;
   if (o) {
     for (Event& e : o->events) if (e.used && e.pid == pid && e.blocking) { e.orphan = true; if (!e.delivered) e = Event(); }
-    if (Event* e = post_locked(*o, kStateExitProcess, pid, pid, false)) put(e->info, code, 4);
+    if (Event* e = post_locked(*o, kStateExitProcess, pid, windows_main_thread_id(pid), false)) put(e->info, code, 4);
     sync.notify_all();
   }
   if (a) *a = Attached();
@@ -707,7 +707,7 @@ uint32_t nt_tcos_debug_exception(Process& p, const SyscallRequest& r) {
   uint8_t info[0xA8] = {};
   for (uint32_t i = 0; i < sizeof(record); ++i) info[i] = record[i];
   put(info + 0x98, (r.args[1] & 0xFF) ? 1 : 0, 4);      // FirstChance
-  return post_and_wait(p, kStateException, p.runtime() ? p.runtime()->current_thread_id() : p.id(), info, sizeof(info), r.args[2]);
+  return post_and_wait(p, kStateException, p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id(), info, sizeof(info), r.args[2]);
 }
 
 // A thread that waits for the debugger at an exception is stopped at that exception: its registers are the CONTEXT it waits with.

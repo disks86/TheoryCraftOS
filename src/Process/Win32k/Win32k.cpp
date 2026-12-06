@@ -63,7 +63,7 @@ uint64_t dispatch_hook(Process& process, const SyscallRequest& request, bool* ha
 uint64_t Call::tid() {
   if (g_table.thread_override != 0) return g_table.thread_override;
   IProcessRuntime* runtime = process_.runtime();
-  return runtime ? runtime->current_thread_id() : process_.id();
+  return runtime ? runtime->current_thread_id() : process_.main_thread_id();
 }
 
 allocators::IAllocator* Call::allocator() const { return system_allocator(); }

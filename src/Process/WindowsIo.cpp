@@ -35,7 +35,7 @@ bool slot_of(uint64_t handle, uint64_t* slot) {
   return true;
 }
 
-uint64_t current_thread(Process& p) { return p.runtime() ? p.runtime()->current_thread_id() : p.id(); }
+uint64_t current_thread(Process& p) { return p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id(); }
 
 // A 16-byte IO_STATUS_BLOCK in the program's memory.
 bool store_status_block(Process& p, uint64_t address, uint32_t status, uint64_t information) {

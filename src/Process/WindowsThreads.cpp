@@ -48,7 +48,7 @@ bool thread_handle_lacks(Process& p, uint64_t handle, uint32_t rights) {
 
 // The thread a handle names. NULL is no handle (only NtTerminateThread takes it for the calling thread: null_is_current).
 Process::ThreadRecord* thread_of(Process& p, uint64_t handle, bool null_is_current = false) {
-  if (handle == kCurrentThread || (handle == 0 && null_is_current)) return p.runtime() ? p.find_thread(p.runtime()->current_thread_id()) : p.find_thread(p.id());
+  if (handle == kCurrentThread || (handle == 0 && null_is_current)) return p.runtime() ? p.find_thread(p.runtime()->current_thread_id()) : p.find_thread(p.main_thread_id());
   if (handle % 4 != 0 || handle / 4 > Process::kMaxDescriptors) return nullptr;
   const uint64_t slot = handle / 4 - 1;
   if (p.files().kind(slot) != DescriptorKind::Thread) return nullptr;
@@ -404,7 +404,7 @@ uint32_t nt_terminate_thread(Process& p, const SyscallRequest& r) {
   }
   Process::ThreadRecord* record = thread_of(p, r.args[0], true);
   if (!record) return kInvalidHandle;
-  const uint64_t self = p.runtime() ? p.runtime()->current_thread_id() : p.id();
+  const uint64_t self = p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id();
   const uint32_t code = uint32_t(r.args[1]);
   if (record->id == self) {
     end_thread(p, *record, code);
@@ -441,16 +441,12 @@ uint32_t terminate_other_threads(Process& p, uint32_t code) {
 uint32_t nt_suspend_thread(Process& p, const SyscallRequest& r) {
   if (thread_handle_lacks(p, r.args[0], 0x2)) return 0xC0000022u;
   {      // a thread of another program: one made by CreateRemoteThread, or the main thread whose handle CreateProcess gave out
-    uint64_t remote_id = 0, pid = 0;
-    bool exited = false;
-    uint32_t code = 0;
-    const bool remote = remote_thread_handle(p, r.args[0], &remote_id);
-    if (remote || (process_handle_info(p, r.args[0], &exited, &code, &pid) && pid != p.id())) {
-      if (!remote && exited) return 0xC000004Bu;
+    uint64_t remote_id = 0;
+    if (remote_thread_handle(p, r.args[0], &remote_id)) {
       IProcessRuntime::RemoteOp op;
       op.kind = IProcessRuntime::RemoteOp::SuspendThread;
-      op.thread_id = remote ? remote_id : pid;      // (the main thread of a program has the program's id)
-      const uint32_t status = p.runtime() ? p.runtime()->remote_operation(remote ? (remote_id & (kRemoteThreadIdLimit - 1)) : pid, op) : kNotImplemented;
+      op.thread_id = remote_id;
+      const uint32_t status = p.runtime() ? p.runtime()->remote_operation(process_of_thread_id(remote_id), op) : kNotImplemented;
       if (status == kSuccess && r.args[1] != 0 && !put32(p, r.args[1], uint32_t(op.size))) return kAccessViolation;
       return status == 0xC000010Au ? 0xC000004Bu : status;
     }
@@ -494,27 +490,23 @@ uint32_t nt_resume_thread(Process& p, const SyscallRequest& r) {
     IProcessRuntime::RemoteOp op;
     op.kind = IProcessRuntime::RemoteOp::ResumeThread;
     op.thread_id = remote_id;
-    const uint32_t status = p.runtime() ? p.runtime()->remote_operation(remote_id & (kRemoteThreadIdLimit - 1), op) : kNotImplemented;
-    if (status == kSuccess && r.args[1] != 0 && !put32(p, r.args[1], uint32_t(op.size))) return kAccessViolation;
+    const uint64_t pid = process_of_thread_id(remote_id);
+    if (!p.runtime()) return kNotImplemented;
+    uint32_t status = p.runtime()->remote_operation(pid, op);
+    uint64_t previous = op.size;
+    if (remote_id == windows_main_thread_id(pid) && !(status == kSuccess && previous > 0)) {
+      // The main thread whose handle CreateProcess gave out, not suspended with SuspendThread: a program made with CREATE_SUSPENDED starts now (its one suspension);
+      // one that has ended has nothing to resume.
+      if (status != kSuccess && status != 0xC000010Au) return status;
+      previous = p.runtime()->resume_process(pid) ? 1 : 0;
+      status = kSuccess;
+    }
+    if (status == kSuccess && r.args[1] != 0 && !put32(p, r.args[1], uint32_t(previous))) return kAccessViolation;
     return status;
   }
-  {      // the thread handle CreateProcess gave out
+  {      // the handle of a Linux program CreateProcess started (its process object stands for its main thread, whose id is the process's)
     bool other = false;
     uint32_t previous = 0;
-    {      // a program that runs, whose main thread was suspended with SuspendThread: one suspension less
-      bool exited = false;
-      uint32_t code = 0;
-      uint64_t pid = 0;
-      if (process_handle_info(p, r.args[0], &exited, &code, &pid) && pid != p.id() && !exited && p.runtime()) {
-        IProcessRuntime::RemoteOp resume;
-        resume.kind = IProcessRuntime::RemoteOp::ResumeThread;
-        resume.thread_id = pid;
-        if (p.runtime()->remote_operation(pid, resume) == kSuccess && resume.size > 0) {
-          if (r.args[1] != 0 && !put32(p, r.args[1], uint32_t(resume.size))) return kAccessViolation;
-          return kSuccess;
-        }
-      }
-    }
     const uint32_t status = resume_process_handle(p, r.args[0], &previous, &other);
     if (other) {
       if (status == kSuccess && r.args[1] != 0 && !put32(p, r.args[1], previous)) return kAccessViolation;
@@ -634,17 +626,11 @@ uint32_t context_call(Process& p, uint64_t handle, uint64_t buffer, bool set, bo
       result = store_context_status(p, buffer, context, view);
     }
     if (suspended_here) remote_release_context(p, pid, tid);
-    return result == 0xC000010Au || result == kInvalidHandle ? 0xC000004Bu : result;      // (the program is gone: the thread is terminating)
+    return result == 0xC000010Au || result == kInvalidHandle || result == 0xC000000Bu ? 0xC000004Bu : result;      // (the program is gone: the thread is terminating)
   };
   uint64_t remote_id = 0;
-  bool exited = false;
-  uint32_t exit_code = 0;
-  uint64_t other_pid = 0;
-  if (remote_thread_handle(p, handle, &remote_id) && p.runtime()) return remote(remote_id & (kRemoteThreadIdLimit - 1), remote_id);      // a thread made by CreateRemoteThread in another program
-  if (process_handle_info(p, handle, &exited, &exit_code, &other_pid) && other_pid != p.id()) {
-    if (exited) return 0xC000004Bu;
-    if (p.runtime()) return remote(other_pid, other_pid);      // the main thread of a program whose handle this is
-  }
+  // A thread of another program: one made by CreateRemoteThread, or the main thread whose handle CreateProcess gave out.
+  if (remote_thread_handle(p, handle, &remote_id) && p.runtime()) return remote(process_of_thread_id(remote_id), remote_id);
   Process::ThreadRecord* record = thread_of(p, handle);
   if (!record) return kInvalidHandle;
   IProcessRuntime* runtime = p.runtime();
@@ -752,7 +738,12 @@ uint32_t nt_open_thread(Process& p, const SyscallRequest& r) {
   if (r.args[3] == 0 || !p.read_user(r.args[3], ByteView(id, 16))) return kAccessViolation;
   uint64_t process_id = 0, thread_id = 0;
   for (uint32_t i = 0; i < 8; ++i) { process_id |= uint64_t{id[i]} << (8 * i); thread_id |= uint64_t{id[8 + i]} << (8 * i); }
-  if (process_id == 0) process_id = thread_id & (kRemoteThreadIdLimit - 1);
+  // As on Windows, the low two bits of both ids are ignored (tid | 3 opens tid). A process id, or 0, names no thread; a process id given with the thread must be its own.
+  process_id &= ~kClientIdIgnoredBits;
+  thread_id &= ~kClientIdIgnoredBits;
+  if (!is_thread_id(thread_id)) [[unlikely]] return 0xC000000Bu;      // STATUS_INVALID_CID
+  if (process_id != 0 && process_id != process_of_thread_id(thread_id)) [[unlikely]] return 0xC000000Bu;
+  process_id = process_of_thread_id(thread_id);
   if (process_id != p.id()) {      // a thread of another program: the handle is the one CreateRemoteThread gives out (the main thread's is the program's own, as CreateProcess's)
     ObjectManager* objects = system_objects();
     IProcessRuntime* runtime = p.runtime();
@@ -761,7 +752,7 @@ uint32_t nt_open_thread(Process& p, const SyscallRequest& r) {
     check.kind = IProcessRuntime::RemoteOp::ThreadStatus;
     check.thread_id = thread_id;
     if (runtime->remote_operation(process_id, check) != kSuccess) return 0xC000000Bu;
-    const ObjectManager::Created c = thread_id == process_id ? objects->open_process(process_id, true) : objects->create_process(thread_id);
+    const ObjectManager::Created c = objects->create_process(thread_id);      // (an object that stands for the thread: see remote_thread_handle)
     if (c.id == 0) return c.status;
     const int64_t remote_slot = p.files().open_token(DescriptorKind::Process, c.id);
     if (remote_slot < 0) { objects->release(c.id); return kInsufficientResources; }
@@ -839,14 +830,9 @@ uint32_t nt_query_information_thread(Process& p, const SyscallRequest& r) {
     if (exact != 0 && length != exact) [[unlikely]] return kInfoLengthMismatch;
   }
   uint64_t remote_id = 0;
-  bool main_thread_of_other = false;      // the thread handle CreateProcess gave out: the process object, whose id is also the id of its main thread
-  {
-    bool exited = false;
-    uint32_t code = 0;
-    uint64_t pid = 0;
-    main_thread_of_other = !remote_thread_handle(p, r.args[0], &remote_id) && process_handle_info(p, r.args[0], &exited, &code, &pid) && pid != p.id();
-  }
-  if (main_thread_of_other || remote_thread_handle(p, r.args[0], &remote_id)) {      // a thread of another program: what the object knows (basic information only)
+  if (remote_thread_handle(p, r.args[0], &remote_id)) {      // a thread of another program: what the object knows (basic information only)
+    // (the main thread, whose handle CreateProcess gave out: what its program knows of it too)
+    const bool main_thread_of_other = remote_id == windows_main_thread_id(process_of_thread_id(remote_id));
     const uint32_t remote_class = uint32_t(r.args[1]);
     if (remote_class != 0 && remote_class != 20 && !(remote_class == 9 && main_thread_of_other)) return kInvalidInfoClass;
     if (remote_class == 0 && uint32_t(r.args[3]) < 48) return kInfoLengthMismatch;
@@ -863,7 +849,7 @@ uint32_t nt_query_information_thread(Process& p, const SyscallRequest& r) {
       IProcessRuntime::RemoteOp op;
       op.kind = IProcessRuntime::RemoteOp::ProcessInfo;
       uint64_t entry = 0;
-      if (!exited && p.runtime() && p.runtime()->remote_operation(owner, op) == kSuccess) for (uint32_t i = 0; i < 8; ++i) entry |= uint64_t{op.image[i]} << (8 * i);
+      if (!exited && p.runtime() && p.runtime()->remote_operation(process_of_thread_id(owner), op) == kSuccess) for (uint32_t i = 0; i < 8; ++i) entry |= uint64_t{op.image[i]} << (8 * i);
       if (returned != 0 && !p.write_user_u32(returned, 8)) return kAccessViolation;
       return p.write_user_u64(r.args[2], entry) ? kSuccess : kAccessViolation;
     }
@@ -871,11 +857,11 @@ uint32_t nt_query_information_thread(Process& p, const SyscallRequest& r) {
     if (main_thread_of_other && p.runtime() && !exited) {      // where its TEB is
       IProcessRuntime::RemoteOp op;
       op.kind = IProcessRuntime::RemoteOp::ProcessInfo;
-      if (p.runtime()->remote_operation(owner, op) == kSuccess) for (uint32_t i = 0; i < 8; ++i) info[8 + i] = uint8_t(op.argument >> (8 * i));
+      if (p.runtime()->remote_operation(process_of_thread_id(owner), op) == kSuccess) for (uint32_t i = 0; i < 8; ++i) info[8 + i] = uint8_t(op.argument >> (8 * i));
     }
     const uint32_t status_value = exited ? code : kStillActive;
     for (uint32_t i = 0; i < 4; ++i) info[i] = uint8_t(status_value >> (8 * i));
-    for (uint32_t i = 0; i < 8; ++i) { info[16 + i] = uint8_t((owner & (kRemoteThreadIdLimit - 1)) >> (8 * i)); info[24 + i] = uint8_t(owner >> (8 * i)); }
+    for (uint32_t i = 0; i < 8; ++i) { info[16 + i] = uint8_t(process_of_thread_id(owner) >> (8 * i)); info[24 + i] = uint8_t(owner >> (8 * i)); }
     if (returned != 0 && !p.write_user_u32(returned, 48)) return kAccessViolation;
     return p.write_user(r.args[2], ConstByteView(info, 48)) ? kSuccess : kAccessViolation;
   }

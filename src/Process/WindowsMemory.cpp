@@ -815,7 +815,7 @@ uint32_t run_remote(Process& target, IProcessRuntime::RemoteOp& op) {
       target.read_user_u64(target.gs_base() + 0x60, &op.address);      // TEB.ProcessEnvironmentBlock
       for (uint32_t i = 0; i < 64; ++i) op.image[i] = target.image_information()[i];
       op.protect = target.priority_class;      // (the Win32 priority class)
-      if (const Process::ThreadRecord* main_thread = target.find_thread(target.id())) op.argument = main_thread->teb;      // (the TEB of its main thread)
+      if (const Process::ThreadRecord* main_thread = target.find_thread(target.main_thread_id())) op.argument = main_thread->teb;      // (the TEB of its main thread)
       if (target.runtime()) target.runtime()->cpu_time(0, &op.cpu_time);
       op.create_time = target.create_time;
       const Process::IoCounters& io = target.io_counters;

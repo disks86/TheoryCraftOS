@@ -52,6 +52,19 @@ Process::Process(uint64_t id, const ProcessBinding& binding, IUserMemory& memory
     : id_(id), binding_(binding), memory_(memory), host_(host), files_(binding.abi == SyscallAbi::Windows ? PathStyle::Windows : PathStyle::Posix) {
   linux_.threads[0].tid = id;      // (the first thread of a Linux process has the process's id)
   linux_.threads[0].used = true;
+  if (binding.abi == SyscallAbi::Windows) thread_counter_ = 1;      // (counter 1 is the main thread's: windows_main_thread_id)
+}
+
+uint64_t allocate_process_id(bool (*in_use)(uint64_t id)) {
+  // Ids start above the small numbers fixed programs and tests use, and step by 4 to kProcessIdLimit, then wrap.
+  constexpr uint64_t kFirst = 0x400, kStep = 4, kCount = (kProcessIdLimit - kFirst) / kStep;
+  static uint64_t next = 0;
+  for (uint64_t tries = 0; tries < kCount; ++tries) {
+    const uint64_t n = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED);
+    const uint64_t id = kFirst + (n % kCount) * kStep;
+    if (!in_use || !in_use(id)) return id;
+  }
+  return 0;
 }
 
 uint64_t Process::syscall(const SyscallRequest& request) {
@@ -230,7 +243,7 @@ Process::ThreadRecord* Process::add_thread(uint64_t id) {
     if (pass == 1) {
       // The table is full: a thread that has ended and that no handle refers to any more is forgotten (the main thread's record stays).
       for (ThreadRecord& t : threads_) {
-        if (!t.used || !t.finished || t.id == id_) continue;
+        if (!t.used || !t.finished || t.id == main_thread_id()) continue;
         bool referenced = false;
         for (uint64_t slot = 0; slot < kMaxDescriptors && !referenced; ++slot) referenced = files_.kind(slot) == DescriptorKind::Thread && files_.token(slot) == t.id;
         if (!referenced) t.used = false;

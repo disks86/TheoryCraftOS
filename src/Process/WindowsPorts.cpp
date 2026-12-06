@@ -71,7 +71,7 @@ struct SystemLock {
   SystemLock& operator=(const SystemLock&) = delete;
 };
 
-uint64_t me_thread(Process& p) { return p.runtime() ? p.runtime()->current_thread_id() : p.id(); }
+uint64_t me_thread(Process& p) { return p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id(); }
 
 uint64_t timeout_of(Process& p, uint64_t pointer, bool* fault) {
   constexpr uint64_t kUnixToNt = 11644473600ull;

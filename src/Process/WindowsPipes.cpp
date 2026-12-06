@@ -159,7 +159,7 @@ class SyncWait {
  public:
   // `alertable`: the handle was opened with FILE_SYNCHRONOUS_IO_ALERT, so an APC queued for the thread ends the wait.
   SyncWait(Process& p, uint32_t id, uint32_t end_code, uint64_t iosb = 0, bool alertable = false) : objects_(system_objects()), process_(p), alertable_(alertable) {
-    thread_ = p.runtime() ? p.runtime()->current_thread_id() : p.id();
+    thread_ = p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id();
     if (objects_) slot_ = objects_->pipe_sync_begin(id, end_code, thread_, iosb);
   }
   ~SyncWait() { if (objects_) objects_->pipe_sync_end(slot_); }
@@ -331,7 +331,7 @@ uint32_t nt_cancel_synchronous_io_file(Process& p, const SyscallRequest& r) {
   if (r.args[2] == 0 || !p.read_user(r.args[2], ByteView(probe, 16))) return kAccessViolation;
   uint64_t thread = 0;
   if (r.args[0] == ~uint64_t{1}) {
-    thread = p.runtime() ? p.runtime()->current_thread_id() : p.id();
+    thread = p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id();
   } else {
     uint64_t slot = 0;
     if (!slot_of(r.args[0], &slot) || p.files().kind(slot) != DescriptorKind::Thread) return kInvalidHandle;

@@ -35,7 +35,7 @@ class EmulatedProcess final : public process::IProcessRuntime {
       : program_(program), process_(program.process()), control_(control), sync_(sync), threads_(threads), allocator_(allocator), slice_(slice ? slice : 20000), memory_(program.address_space()) {
     slots_[0].used = true;
     slots_[0].cpu = &cpu;
-    slots_[0].tid = process_->id();
+    slots_[0].tid = process_->main_thread_id();
     slots_[0].started = true;
     arch_ = cpu.arch();
   }
@@ -61,10 +61,7 @@ class EmulatedProcess final : public process::IProcessRuntime {
   uint32_t processor_count() override { return 1; }
   // fork(): the child is another emulated process, run on a thread of its own with a copy of the calling thread's CPU (see start_fork).
   bool supports_linux_fork() override { return threads_ != nullptr && allocator_ != nullptr; }
-  uint64_t allocate_process_id() override {
-    static uint32_t next = 0x5000;
-    return __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED);
-  }
+  uint64_t allocate_process_id() override { return process::allocate_process_id(); }
   bool query_child(uint64_t pid, bool* exited, uint32_t* code) override {
     for (const UniquePointer<ForkChild>& c : forks_) {
       if (!c || c->pid != pid) continue;

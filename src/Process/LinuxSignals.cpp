@@ -42,7 +42,7 @@ constexpr uint64_t kUnblockable = bit(kSigKill) | bit(kSigStop);
 // control here: a stopped process would have nobody to continue it).
 constexpr uint64_t kDefaultHarmless = bit(kSigChld) | bit(kSigCont) | bit(kSigUrg) | bit(kSigWinch) | bit(kSigStop) | bit(kSigTstp) | bit(kSigTtin) | bit(kSigTtou);
 
-uint64_t current_tid(Process& p) { return p.runtime() ? p.runtime()->current_thread_id() : p.id(); }
+uint64_t current_tid(Process& p) { return p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id(); }
 
 // Is the signal one that nothing happens for as things stand: ignored by the program, or by default?
 bool is_ignored(const LinuxProcessState& state, uint32_t signal) {

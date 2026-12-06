@@ -179,7 +179,6 @@ RunResult run_loaded(const ProgramRun& run, uint32_t* exit_code, String* message
   *exit_code = 0;
   allocators::IAllocator& allocator = *run.allocator;
   static kernel::Mutex init_mutex;
-  static uint64_t next_id = 100;
   const process::SyscallAbi abi = process::abi_for_executable(run.kind);
   if (abi == process::SyscallAbi::None) {
     fail(message, "this is not a program");
@@ -229,10 +228,10 @@ RunResult run_loaded(const ProgramRun& run, uint32_t* exit_code, String* message
       b = static_cast<uint8_t>(t >> 56);
     }
   }
-  uint64_t id;
-  {
-    kernel::ScopedMutex lock(init_mutex);
-    id = next_id++;
+  const uint64_t id = kernel::usermode::allocate_process_id();
+  if (id == 0) [[unlikely]] {
+    fail(message, "no process id is free");
+    return RunResult::CouldNotRun;
   }
   process::UserProgram program(allocator, id, host);
 #if defined(__x86_64__)

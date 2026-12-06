@@ -423,7 +423,7 @@ uint32_t create_object(Process& p, const SyscallRequest& r, ObjectKind kind, boo
   if (n.exists() == objpath::EntryKind::Object && n.res.entry.object_kind != uint8_t(kind)) return kTypeMismatch;
   uint32_t granted = 0;
   if (const uint32_t denied = map_sync_access(kind, uint32_t(r.args[1]), false, &granted)) return denied;
-  const uint64_t owner = p.runtime() ? p.runtime()->current_thread_id() : p.id();
+  const uint64_t owner = p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id();
   if (kind == ObjectKind::Directory && !n.anonymous) text = n.res.path.view();      // (a directory keeps its path: names below it are walked from there)
   ObjectManager::Created c;
   if (same_kind && n.res.entry.builtin) {      // a directory or link that is always there: a handle to it, as an object that has no name of its own
@@ -556,7 +556,7 @@ uint32_t wait_for(Process& p, const Waitable* items, uint32_t count, bool all, u
   if (!objects) return kNotImplemented;
   ISystemSync& sync = objects->sync();
   IProcessRuntime* runtime = p.runtime();
-  const uint64_t waiter = runtime ? runtime->current_thread_id() : p.id();
+  const uint64_t waiter = runtime ? runtime->current_thread_id() : p.main_thread_id();
   const uint64_t started = p.host().monotonic_ns();
   auto ready = [&](uint32_t i) {
     if (items[i].type == Waitable::Thread) {
@@ -763,7 +763,7 @@ uint32_t nt_release_mutant(Process& p, const SyscallRequest& r) {
   const uint32_t id = object_of(p, r.args[0], DescriptorKind::Mutex);
   if (!objects || !id) return objects ? bad_object_status(p, r.args[0]) : kNotImplemented;
   int32_t previous = 0;
-  const uint32_t status = objects->release_mutex(id, p.runtime() ? p.runtime()->current_thread_id() : p.id(), &previous);
+  const uint32_t status = objects->release_mutex(id, p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id(), &previous);
   return status != kSuccess ? status : put_previous(p, r.args[1], 1 - previous);      // (the count of a mutant: 1 when free, one less for each time it is held)
 }
 
@@ -984,7 +984,7 @@ uint32_t nt_duplicate_object(Process& p, const SyscallRequest& r) {
   if (!source_here) return target_here ? duplicate_from_other(p, r, target_at, desired_access, attributes, options) : duplicate_between_others(p, r, target_at, desired_access, attributes, options);
   if (!target_here) return duplicate_to_other(p, r, target_at, desired_access, attributes, options);
   if (r.args[1] == ~uint64_t{1}) {      // the pseudo handle of the calling thread becomes a real handle to it
-    const uint64_t self = p.runtime() ? p.runtime()->current_thread_id() : p.id();
+    const uint64_t self = p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id();
     if (!p.find_thread(self)) return kInvalidHandle;
     const int64_t slot_for_thread = p.files().open_token(DescriptorKind::Thread, self);
     if (slot_for_thread < 0) return kNoResources;
@@ -1099,6 +1099,15 @@ uint32_t nt_alert_thread_by_thread_id(Process& p, const SyscallRequest& r) {
       check.thread_id = r.args[0];
       if (runtime->remote_operation(owner, check) == kSuccess) return 0xC0000022u;      // STATUS_ACCESS_DENIED
     }
+    // A thread of another program that has ended (its program too, maybe) is still there while a handle keeps its object, as the one CreateProcess gave out.
+    ObjectManager* objects = system_objects();
+    if (r.args[0] != 0 && owner != p.id() && is_thread_id(r.args[0]) && objects) {
+      const ObjectManager::Created kept = objects->open_process(r.args[0], false);
+      if (kept.id != 0) {
+        objects->release(kept.id);
+        return 0xC0000022u;
+      }
+    }
     return 0xC000000Bu;      // STATUS_INVALID_CID
   }
   if (record->finished) return kSuccess;      // (a thread that ended, while a handle keeps it: there is nobody to wake, and Windows says so)
@@ -1112,7 +1121,7 @@ uint32_t nt_wait_for_alert_by_thread_id(Process& p, const SyscallRequest& r) {
   bool fault = false;
   const uint64_t timeout = timeout_ns_of(p, r.args[1], &fault);
   if (fault) return kAccessViolation;
-  Process::ThreadRecord* me = p.find_thread(p.runtime() ? p.runtime()->current_thread_id() : p.id());
+  Process::ThreadRecord* me = p.find_thread(p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id());
   if (!me) return kInvalidHandle;
   return wait_until(p, timeout, [&]() -> uint64_t {
     if (!me->alerted) return kWaitPending;
@@ -1132,7 +1141,7 @@ uint32_t nt_signal_and_wait(Process& p, const SyscallRequest& r) {
   uint32_t status = kInvalidHandle;
   switch (p.files().kind(slot)) {
     case DescriptorKind::Event: status = objects->set_event(id, &previous); break;
-    case DescriptorKind::Mutex: status = objects->release_mutex(id, p.runtime() ? p.runtime()->current_thread_id() : p.id(), &previous); break;
+    case DescriptorKind::Mutex: status = objects->release_mutex(id, p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id(), &previous); break;
     case DescriptorKind::Semaphore: status = objects->release_semaphore(id, 1, &previous); break;
     default: return kTypeMismatch;
   }
@@ -1175,7 +1184,7 @@ uint32_t nt_set_timer(Process& p, const SyscallRequest& r) {
   }
   const uint64_t due = objects->sync().now_ns() + delay_ns;
   bool was = false;
-  const uint32_t status = objects->set_timer(id, due, uint64_t(period_ms) * 1000000ull, p.runtime() ? p.runtime()->current_thread_id() : p.id(), r.args[2], r.args[3], &was);
+  const uint32_t status = objects->set_timer(id, due, uint64_t(period_ms) * 1000000ull, p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id(), r.args[2], r.args[3], &was);
   if (status != kSuccess) [[unlikely]] return status;
   if (previous_at != 0) { const uint8_t v = was ? 1 : 0; if (!p.write_user(previous_at, ConstByteView(&v, 1))) return kAccessViolation; }
   return kSuccess;
@@ -2315,7 +2324,7 @@ struct ObjectIdentity {
 };
 bool identity_of(Process& p, uint64_t handle, ObjectIdentity* out) {
   if (handle == ~uint64_t{0}) { out->kind = DescriptorKind::Process; out->token = p.id(); return true; }
-  if (handle == ~uint64_t{1}) { out->kind = DescriptorKind::Thread; out->token = p.runtime() ? p.runtime()->current_thread_id() : p.id(); return true; }
+  if (handle == ~uint64_t{1}) { out->kind = DescriptorKind::Thread; out->token = p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id(); return true; }
   uint64_t slot = 0;
   if (!slot_of(handle, &slot)) [[unlikely]] return false;
   ProcessFiles& files = p.files();
