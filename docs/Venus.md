@@ -76,7 +76,12 @@ What the backend does:
   sleeps from the start, Unigine Heaven's 1200 calls a second spent 8 of every 10 seconds asleep.
 * **Memory.** Host-visible allocations are rounded up to pages; on the first map the memory becomes a blob of the context (blob id = its id, mappable and shareable:
   the host exports it and QEMU maps it into the window) and is mapped into the process. It stays mapped until it is freed. Memory the host cannot see does not map
-  (`VK_ERROR_MEMORY_MAP_FAILED`).
+  (`VK_ERROR_MEMORY_MAP_FAILED`). Unmapping a blob costs 50 to 100 ms (QEMU 9.2 to 10.0 hold back every virtio-gpu command until the mapping is gone), so freed
+  memory that is mapped and was allocated plainly (no dedicated, imported, exported, zero-initialized or capture-replay allocation; `VkMemoryAllocateFlagsInfo`'s
+  device mask and device address bits are kept as part of the key) is kept by the device, still mapped, and taken over whole by the next plain allocation of the
+  same memory type, page-rounded size and flags (`vn_memory_keep`): at most 16 allocations and 64 MiB, none over 16 MiB, the oldest freed for real first. An
+  allocation the host refuses for want of memory frees what is kept and is tried again; `vkDestroyDevice` frees the rest. Freeing such memory went from about
+  57 ms to under 1 µs (venustest's memory churn).
 * **Command buffers** are recorded into a stream of their own and sent at `vkEndCommandBuffer`.
 * **Descriptor update templates** are the guest's: `vkUpdateDescriptorSetWithTemplate` and the push-descriptor variants become the writes they stand for.
 * **Private data** of objects the host knows goes to the host by id; swapchains keep theirs in the guest.

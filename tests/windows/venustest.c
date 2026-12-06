@@ -188,6 +188,75 @@ static void test_memory(Rig *r) {
   free_buffer(r, &b);
 }
 
+/* Host-visible memory made, mapped, used by the GPU and freed over and over, as a program's per-frame uploads do: each round must see its own data (memory the
+ * driver keeps mapped for the next allocation of its size must not leak the last one's GPU work into it), and a free must not cost QEMU's unmap round trip
+ * (50 - 100 ms each in QEMU 10.0). Mixed sizes and dedicated allocations go through the same loop. */
+static void test_memory_churn(Rig *r) {
+  LARGE_INTEGER frequency, t0, t1;
+  QueryPerformanceFrequency(&frequency);
+  static const VkDeviceSize sizes[4] = {65536, 4096, 65536, 1 << 20};
+  double free_us = 0, worst_us = 0;
+  int rounds = 0, all_ok = 1;
+  for (uint32_t round = 0; round < 48; ++round) {
+    Buf b;
+    const VkDeviceSize size = sizes[round % 4];
+    if (!make_buffer(r, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, &b)) {
+      all_ok = 0;
+      free_buffer(r, &b);
+      break;
+    }
+    uint32_t *p = b.map;
+    const uint32_t words = (uint32_t)(size / 4);
+    for (uint32_t i = 0; i < words; ++i) p[i] = round * 0x01000193u + i;
+    VkCommandBuffer cb = begin(r);
+    vkCmdFillBuffer(cb, b.buffer, 0, 256, 0xC0DE0000u + round);
+    barrier_transfer_to_host(cb);
+    if (!run(r, cb)) all_ok = 0;
+    for (uint32_t i = 0; i < words; ++i)
+      if (p[i] != (i < 64 ? 0xC0DE0000u + round : round * 0x01000193u + i)) {
+        all_ok = 0;
+        break;
+      }
+    vkDestroyBuffer(r->dev, b.buffer, NULL);
+    QueryPerformanceCounter(&t0);
+    vkFreeMemory(r->dev, b.memory, NULL);
+    QueryPerformanceCounter(&t1);
+    const double us = (double)(t1.QuadPart - t0.QuadPart) * 1e6 / (double)frequency.QuadPart;
+    free_us += us, worst_us = us > worst_us ? us : worst_us, ++rounds;
+  }
+  check(all_ok && rounds == 48, "48 rounds of host-visible memory made, mapped, used by the GPU and freed, each seeing its own data");
+  printf("venus: memory churn: %d frees of mapped memory, %.0f us each on average, %.0f us the longest\n", rounds, rounds ? free_us / rounds : 0.0, worst_us);
+  /* dedicated allocations are never kept for another allocation */
+  int dedicated_ok = 1;
+  for (uint32_t round = 0; round < 4 && dedicated_ok; ++round) {
+    VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = 65536, bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void *map = NULL;
+    dedicated_ok = vkCreateBuffer(r->dev, &bci, NULL, &buffer) == VK_SUCCESS;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(r->dev, buffer, &req);
+    VkMemoryDedicatedAllocateInfo dedicated = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+    dedicated.buffer = buffer;
+    VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.pNext = &dedicated, mai.allocationSize = req.size;
+    mai.memoryTypeIndex = memory_type(r, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    dedicated_ok = dedicated_ok && mai.memoryTypeIndex != UINT32_MAX && vkAllocateMemory(r->dev, &mai, NULL, &memory) == VK_SUCCESS &&
+                   vkBindBufferMemory(r->dev, buffer, memory, 0) == VK_SUCCESS && vkMapMemory(r->dev, memory, 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS && map;
+    if (dedicated_ok) {
+      memset(map, 0, 65536);
+      VkCommandBuffer cb = begin(r);
+      vkCmdFillBuffer(cb, buffer, 0, 65536, 0xD0D0D000u + round);
+      barrier_transfer_to_host(cb);
+      dedicated_ok = run(r, cb) && ((uint32_t *)map)[16383] == 0xD0D0D000u + round;
+    }
+    if (buffer) vkDestroyBuffer(r->dev, buffer, NULL);
+    if (memory) vkFreeMemory(r->dev, memory, NULL);
+  }
+  check(dedicated_ok, "dedicated host-visible allocations made, mapped, filled by the GPU and freed");
+}
+
 static void test_sync(Rig *r) {
   /* vkQueueWaitIdle and vkDeviceWaitIdle with work in flight */
   Buf b;
@@ -479,6 +548,7 @@ static void test_device(VkPhysicalDevice pd, unsigned index) {
   cpi.queueFamilyIndex = r.family, cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
   check(vkCreateCommandPool(r.dev, &cpi, NULL, &r.pool) == VK_SUCCESS, "a command pool");
   test_memory(&r);
+  test_memory_churn(&r);
   test_sync(&r);
   test_compute(&r);
   test_image_and_queries(&r);

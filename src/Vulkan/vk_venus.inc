@@ -503,6 +503,7 @@ static void vn_clear_handles(uint64_t *handles, uint32_t count) {
 typedef struct VnPhysical VnPhysical;
 typedef struct VnDevice VnDevice;
 typedef struct VnInstance VnInstance;
+typedef struct VnMemory VnMemory;
 
 typedef struct VnHidden {   /* the Direct3D backend's objects presentation runs on (made when a surface is first asked about) */
   VkInstance instance;
@@ -559,6 +560,11 @@ typedef struct VnPresentDevice {   /* the Direct3D backend's device presentation
   bool tried;
 } VnPresentDevice;
 
+/* What freed host-visible memory the device keeps mapped (vn_memory_keep): at most this many allocations, this many bytes in all, none bigger than the last. */
+#define VN_KEPT_MAX 16u
+#define VN_KEPT_BYTES ((VkDeviceSize)64 << 20)
+#define VN_KEPT_LARGEST ((VkDeviceSize)16 << 20)
+
 struct VnDevice {
   VnHdr hdr;
   VnPhysical *physical;
@@ -572,6 +578,10 @@ struct VnDevice {
   uint32_t private_count, private_capacity;
   VnLock private_lock;
   VnPresentDevice present;
+  VnMemory *kept[VN_KEPT_MAX];   /* freed host-visible memory still mapped, for the next allocation like it (vn_memory_keep), oldest first */
+  uint32_t kept_count;
+  VkDeviceSize kept_bytes;
+  VnLock kept_lock;
 };
 
 typedef struct VnCommandBuffer VnCommandBuffer;
@@ -590,7 +600,7 @@ struct VnCommandBuffer {
   VnCommandBuffer *next;
 };
 
-typedef struct VnMemory {
+struct VnMemory {
   VnObject obj;
   VnDevice *device;
   VkDeviceSize size;        /* as the host allocated it (page rounded when it can be mapped) */
@@ -598,7 +608,10 @@ typedef struct VnMemory {
   VkMemoryPropertyFlags flags;
   uint32_t bo, res;         /* its blob, once mapped */
   uint8_t *map;
-} VnMemory;
+  bool plain;               /* made with nothing but VkMemoryAllocateFlagsInfo's device mask and address bits: another such allocation may take it over */
+  VkMemoryAllocateFlags allocate_flags;
+  uint32_t device_mask;
+};
 
 typedef struct VnTemplate {
   VnObject obj;
@@ -1092,12 +1105,14 @@ static VkResult VKAPI_CALL vn_vkCreateDevice(VkPhysicalDevice physical, const Vk
 }
 
 static void vn_present_device_destroy(VnDevice *dev);
+static void vn_memory_free_kept(VnDevice *dev);
 
 static void VKAPI_CALL vn_vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *alloc) {
   (void)alloc;
   if (!device) return;
   VnDevice *dev = vn_device(device);
   vn_present_device_destroy(dev);
+  vn_memory_free_kept(dev);
   for (uint32_t i = 0; i < dev->queue_count; ++i)
     if (dev->queues[i].idle_fence) vn_async_vkDestroyFence(&dev->instance->ring, device, dev->queues[i].idle_fence, NULL);
   vn_async_vkDestroyDevice(&dev->instance->ring, device, NULL);
@@ -1213,26 +1228,118 @@ static VkResult VKAPI_CALL vn_vkGetQueryPoolResults(VkDevice device, VkQueryPool
 
 /* ---- memory ------------------------------------------------------------------------------------------------------------------------------------------------ */
 /* Host-visible memory is the host's: on the first map it becomes a blob of the context (blob id = the memory's id; the host exports it to QEMU, which maps it into
- * the device's host memory window) and the window's pages are mapped into the process. Such an allocation is made a whole number of pages (the window maps pages). */
+ * the device's host memory window) and the window's pages are mapped into the process. Such an allocation is made a whole number of pages (the window maps pages).
+ *
+ * Unmapping a blob is slow: QEMU (9.2 to at least 10.0) holds back every virtio-gpu command until its RCU thread has let go of the mapping, 50 to 100 ms each, and
+ * the unmap must come before the host frees the memory. So mapped memory that was allocated plainly (no dedicated, imported, exported, zeroed or capture-replay
+ * allocation: nothing a later allocation could tell apart) is not freed but kept, still mapped and still the host's, for the next plain allocation of the same
+ * type, page-rounded size and allocate flags, which takes it over whole (object id, blob and mapping). Vulkan gives new memory no particular contents, and the
+ * memory never leaves the device that made it. The device keeps VN_KEPT_MAX allocations and VN_KEPT_BYTES at most (the oldest go first, then for real); an
+ * allocation the host refuses for want of memory frees everything kept and is tried again; vkDestroyDevice frees what is left. */
+static void vn_memory_unmap_blob(VnMemory *mem);
+
+/* Frees the memory on the host and in the guest: the blob first (the host's memory is freed after QEMU no longer maps it). */
+static void vn_memory_release(VnMemory *mem) {
+  VnDevice *dev = mem->device;
+  vn_memory_unmap_blob(mem);
+  vn_async_vkFreeMemory(&dev->instance->ring, (VkDevice)dev, VN_HANDLE(VkDeviceMemory, mem), NULL);
+  vk_free(mem);
+}
+
+/* Takes a kept allocation like the one asked for out of the device's list (the most recently freed first), or NULL. */
+static VnMemory *vn_memory_take_kept(VnDevice *dev, uint32_t type, VkDeviceSize size, VkMemoryAllocateFlags flags, uint32_t device_mask) {
+  VnMemory *found = NULL;
+  vn_lock(&dev->kept_lock);
+  for (uint32_t i = dev->kept_count; i-- > 0;) {
+    VnMemory *m = dev->kept[i];
+    if (m->type != type || m->size != size || m->allocate_flags != flags || m->device_mask != device_mask) continue;
+    found = m;
+    for (uint32_t k = i; k + 1 < dev->kept_count; ++k) dev->kept[k] = dev->kept[k + 1];
+    --dev->kept_count, dev->kept_bytes -= m->size;
+    break;
+  }
+  vn_unlock(&dev->kept_lock);
+  return found;
+}
+
+/* Frees every kept allocation (the host is short of memory, or the device goes). */
+static void vn_memory_free_kept(VnDevice *dev) {
+  VnMemory *gone[VN_KEPT_MAX];
+  vn_lock(&dev->kept_lock);
+  const uint32_t count = dev->kept_count;
+  for (uint32_t i = 0; i < count; ++i) gone[i] = dev->kept[i];
+  dev->kept_count = 0, dev->kept_bytes = 0;
+  vn_unlock(&dev->kept_lock);
+  for (uint32_t i = 0; i < count; ++i) vn_memory_release(gone[i]);
+}
+
+/* Keeps freed memory for a later allocation when it is mapped, plain and small enough, making room by freeing the oldest kept ones; false when it is not kept. */
+static bool vn_memory_keep(VnMemory *mem) {
+  if (!mem->map || !mem->plain || mem->size > VN_KEPT_LARGEST) return false;
+  VnDevice *dev = mem->device;
+  VnMemory *gone[VN_KEPT_MAX];
+  uint32_t gone_count = 0;
+  vn_lock(&dev->kept_lock);
+  while (dev->kept_count && (dev->kept_count == VN_KEPT_MAX || dev->kept_bytes > VN_KEPT_BYTES - mem->size)) {
+    VnMemory *oldest = dev->kept[0];
+    for (uint32_t k = 0; k + 1 < dev->kept_count; ++k) dev->kept[k] = dev->kept[k + 1];
+    --dev->kept_count, dev->kept_bytes -= oldest->size;
+    gone[gone_count++] = oldest;
+  }
+  dev->kept[dev->kept_count++] = mem, dev->kept_bytes += mem->size;
+  vn_unlock(&dev->kept_lock);
+  for (uint32_t i = 0; i < gone_count; ++i) vn_memory_release(gone[i]);
+  return true;
+}
+
 static VkResult VKAPI_CALL vn_vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *alloc, VkDeviceMemory *out) {
   (void)alloc;
   VnDevice *dev = vn_device(device);
   if (info->memoryTypeIndex >= dev->physical->memory.memoryTypeCount) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-  VnMemory *mem = vk_alloc(sizeof *mem);
-  if (!mem) return VK_ERROR_OUT_OF_HOST_MEMORY;
-  mem->obj.id = vn_new_id(), mem->device = dev, mem->type = info->memoryTypeIndex;
-  mem->flags = dev->physical->memory.memoryTypes[info->memoryTypeIndex].propertyFlags;
+  const VkMemoryPropertyFlags flags = dev->physical->memory.memoryTypes[info->memoryTypeIndex].propertyFlags;
   VkMemoryAllocateInfo host = *info;
-  if (mem->flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
-    if (host.allocationSize > UINT64_MAX - 4095) {
-      vk_free(mem);
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    }
+  if (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+    if (host.allocationSize > UINT64_MAX - 4095) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     host.allocationSize = (host.allocationSize + 4095) & ~(VkDeviceSize)4095;
   }
+  /* plain: nothing chained but VkMemoryAllocateFlagsInfo, with no flags but the device mask and device address ones */
+  bool plain = true;
+  VkMemoryAllocateFlags allocate_flags = 0;
+  uint32_t device_mask = 0;
+  for (const VkBaseInStructure *s = (const VkBaseInStructure *)info->pNext; s; s = s->pNext) {
+    if (s->sType != VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO) {
+      plain = false;
+      continue;
+    }
+    const VkMemoryAllocateFlagsInfo *fi = (const VkMemoryAllocateFlagsInfo *)s;
+    allocate_flags = fi->flags, device_mask = fi->flags & VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT ? fi->deviceMask : 0;
+  }
+  if (allocate_flags & ~(VkMemoryAllocateFlags)(VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT | VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)) plain = false;
+  if (plain && (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+    VnMemory *kept = vn_memory_take_kept(dev, info->memoryTypeIndex, host.allocationSize, allocate_flags, device_mask);
+    if (kept) {
+      *out = VN_HANDLE(VkDeviceMemory, kept);
+      return VK_SUCCESS;
+    }
+  }
+  VnMemory *mem = vk_alloc(sizeof *mem);
+  if (!mem) return VK_ERROR_OUT_OF_HOST_MEMORY;
+  memset(mem, 0, sizeof *mem);
+  mem->obj.id = vn_new_id(), mem->device = dev, mem->type = info->memoryTypeIndex, mem->flags = flags;
   mem->size = host.allocationSize;
+  mem->plain = plain, mem->allocate_flags = allocate_flags, mem->device_mask = device_mask;
   VkDeviceMemory handle = VN_HANDLE(VkDeviceMemory, mem);
-  const VkResult r = vn_call_vkAllocateMemory(vn_ring_of_device(device), device, &host, NULL, &handle);
+  VkResult r = vn_call_vkAllocateMemory(vn_ring_of_device(device), device, &host, NULL, &handle);
+  if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY) {
+    /* (the memory kept for reuse may be what the host is short of) */
+    vn_lock(&dev->kept_lock);
+    const bool any_kept = dev->kept_count != 0;
+    vn_unlock(&dev->kept_lock);
+    if (any_kept) {
+      vn_memory_free_kept(dev);
+      r = vn_call_vkAllocateMemory(vn_ring_of_device(device), device, &host, NULL, &handle);
+    }
+  }
   if (r != VK_SUCCESS) {
     vk_free(mem);
     return r;
@@ -1255,9 +1362,7 @@ static void VKAPI_CALL vn_vkFreeMemory(VkDevice device, VkDeviceMemory memory, c
   (void)alloc;
   if (!memory) return;
   VnMemory *mem = vn_memory(memory);
-  vn_memory_unmap_blob(mem);   /* (the blob goes first: the host's memory is freed after QEMU no longer maps it) */
-  vn_async_vkFreeMemory(vn_ring_of_device(device), device, memory, NULL);
-  vk_free(mem);
+  if (!vn_memory_keep(mem)) vn_memory_release(mem);
 }
 
 static VkResult vn_memory_map_blob(VnMemory *mem) {
