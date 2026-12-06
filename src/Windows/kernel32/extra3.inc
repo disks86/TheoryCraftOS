@@ -1291,14 +1291,32 @@ EXPORT BOOL WINAPI EnumProcesses(DWORD *ids, DWORD size, DWORD *needed) { return
 
 /* psapi: modules, names and memory counters of a process */
 static DWORD process_id_of(HANDLE process) { return process == GetCurrentProcess() ? GetCurrentProcessId() : GetProcessId(process); }
+/* Whether the loader list of another process may be read through `process`, as Windows reads it: the PEB's
+   address needs PROCESS_QUERY_INFORMATION (or limited information), reading the PEB needs PROCESS_VM_READ.
+   On failure the last error is the one Windows gives (ERROR_INVALID_HANDLE, ERROR_ACCESS_DENIED, ...). */
+static BOOL may_read_loader_list(HANDLE process) {
+  if (process == GetCurrentProcess()) return TRUE;
+  ULONG_PTR info[6];      /* PROCESS_BASIC_INFORMATION: ExitStatus, PebBaseAddress, ... */
+  const NTSTATUS status = NtQueryInformationProcess(process, 0 /* ProcessBasicInformation */, info, sizeof(info), NULL);
+  if (!NT_SUCCESS(status)) { set_error(RtlNtStatusToDosError(status)); return FALSE; }
+  ULONG_PTR peb_word;
+  SIZE_T done = 0;
+  return ReadProcessMemory(process, (LPCVOID)info[1], &peb_word, sizeof(peb_word), &done);
+}
+/* Windows' (and Wine's) order of checks: the access to the process, a NULL array with a non-zero size
+   (ERROR_NOACCESS), the array filled as far as it holds, then a NULL `needed` (ERROR_NOACCESS). */
 EXPORT BOOL WINAPI K32EnumProcessModules(HANDLE process, HMODULE *modules, DWORD cb, LPDWORD needed) {
+  if (!process) { set_error(ERROR_INVALID_HANDLE); return FALSE; }
+  if (!may_read_loader_list(process)) return FALSE;
+  if (cb && !modules) { set_error(ERROR_NOACCESS); return FALSE; }
   ModuleRecord_ *records;
   BYTE *raw;
   const DWORD pid = process_id_of(process), count = pid ? query_modules(pid, &records, &raw) : 0;
   if (count == 0) { set_error(pid ? 299 : ERROR_INVALID_HANDLE); return FALSE; }
   for (DWORD i = 0; i < count && (i + 1) * sizeof(HMODULE) <= cb; ++i) modules[i] = (HMODULE)records[i].base;
-  if (needed) *needed = count * (DWORD)sizeof(HMODULE);
   RtlFreeHeap(heap(), 0, raw);
+  if (!needed) { set_error(ERROR_NOACCESS); return FALSE; }
+  *needed = count * (DWORD)sizeof(HMODULE);
   return TRUE;
 }
 EXPORT BOOL WINAPI K32EnumProcessModulesEx(HANDLE process, HMODULE *modules, DWORD cb, LPDWORD needed, DWORD filter) { (void)filter; return K32EnumProcessModules(process, modules, cb, needed); }
