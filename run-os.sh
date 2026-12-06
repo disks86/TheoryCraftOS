@@ -4,6 +4,7 @@
 #   ./run-os.sh                    configure if needed, build, boot with the default display (virtio-gpu 3D when available)
 #   ./run-os.sh --std              boot with the standard VGA card (software rendering)
 #   ./run-os.sh --gl | --virgl     boot with the virtio-gpu 3D device (Venus or virgl), or virgl only
+#   ./run-os.sh --display gtk      show the 3D device in QEMU's GTK window instead of its SDL window (sdl, the default, or gtk)
 #   ./run-os.sh --build-dir DIR    use another build directory (default: build-manual)
 #   ./run-os.sh --clean            delete the build directory first and build from scratch
 #   ./run-os.sh --no-build         boot what is already built (still refreshes the ESP and primary disk image)
@@ -21,14 +22,23 @@ target=run
 clean=0
 build=1
 tcg=0
+gl_display=""
 
-usage() { sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --std) target=run-std ;;
         --gl) target=run-gl ;;
         --virgl) target=run-virgl ;;
+        --display)
+            [[ $# -ge 2 ]] || { echo "--display needs gtk or sdl" >&2; exit 2; }
+            case "$2" in
+                gtk) gl_display="gtk,gl=on,show-cursor=off,show-menubar=off" ;;
+                sdl) gl_display="sdl,gl=on,show-cursor=off" ;;
+                *) echo "--display: gtk or sdl, not $2" >&2; exit 2 ;;
+            esac
+            shift ;;
         --build-dir)
             [[ $# -ge 2 ]] || { echo "--build-dir needs a directory" >&2; exit 2; }
             build_dir="$(realpath -m "$2")"; shift ;;
@@ -59,6 +69,12 @@ if ! grep -qxE 'gtk|sdl' <<<"$displays"; then
     exit 1
 fi
 
+# The 3D device's window: SDL unless asked otherwise. QEMU's GTK window shows the boot console but never the guest's 3D scanouts (the desktop) on
+# some hosts; SDL shows them.
+if [[ -z "$gl_display" ]]; then
+    if grep -qx sdl <<<"$displays"; then gl_display="sdl,gl=on,show-cursor=off"; else gl_display="gtk,gl=on,show-cursor=off,show-menubar=off"; fi
+fi
+
 if [[ $clean -eq 1 && -d "$build_dir" ]]; then
     echo "==> Removing $build_dir"
     rm -rf -- "$build_dir"
@@ -83,6 +99,7 @@ cmake -S "$root" -B "$build_dir" "${generator[@]}" \
     -DCMAKE_TOOLCHAIN_FILE="$root/cmake/toolchain-x86_64-uefi.cmake" \
     -DTCOS_ARCH=x86_64 \
     -DQEMU="$qemu_bin" \
+    -DTCOS_QEMU_GL_DISPLAY="$gl_display" \
     -DTCOS_AUTORUN= \
     -DTCOS_APPMAN_SELFTEST= \
     -DTCOS_WINGET_SELFTEST= \

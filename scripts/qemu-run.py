@@ -56,6 +56,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import struct
+import zlib
 
 
 PASSED, FAILED, TIMED_OUT, HUNG, CRASHED, NOT_STARTED = 0, 1, 2, 3, 4, 5
@@ -92,6 +94,7 @@ def parse_arguments():
     p.add_argument("--no-kvm", action="store_true", help="emulate the CPU in software even where KVM is usable")
     p.add_argument("--qemu", help="the QEMU program (default: the build's, or qemu-system-x86_64)")
     p.add_argument("--wait-lock", type=float, default=0, help="seconds to wait for another run of this build directory to end (default 0)")
+    p.add_argument("--screenshot", metavar="PNG", help="save the screen to this PNG file when the run is decided (before the machine is ended)")
     p.add_argument("--dry-run", action="store_true", help="print the QEMU command and stop")
     p.add_argument("qemu_args", nargs="*", help="more QEMU arguments, after --")
     return p.parse_args()
@@ -152,6 +155,9 @@ def load_machine(args, build, log):
     out += ["-qmp", f"unix:{qmp},server=on,wait=off", "-no-reboot", "-action", "reboot=shutdown,panic=pause"]
     if not args.no_guest_exit:
         out += ["-device", f"isa-debug-exit,iobase={TEST_EXIT_PORT:#x},iosize=0x04", "-fw_cfg", f"name={TEST_EXIT_FW_CFG},string=1"]
+    if args.screenshot and not args.display:
+        # (a 3D scanout has no surface for QMP's screendump; the egl-headless display copies it to a VNC server, read by vnc_screenshot)
+        out += ["-vnc", f"unix:{os.path.join(qmp_dir, 'vnc.sock')}"]
     out += args.qemu_args
     return out, qmp
 
@@ -231,6 +237,75 @@ class Qmp:
             arguments["cpu-index"] = cpu
         reply = self.call("human-monitor-command", **arguments)
         return reply.get("return", reply.get("error", {}).get("desc", ""))
+
+
+def write_png(path, width, height, rgb):
+    """An 8-bit RGB PNG of `rgb` (width * height * 3 bytes, rows top first)."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    stride = width * 3
+    raw = b"".join(b"\0" + rgb[y * stride:(y + 1) * stride] for y in range(height))
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
+                chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def vnc_screenshot(sock_path, png_path):
+    """The screen as QEMU's VNC server shows it (RFB 3.8, no authentication, raw rectangles), saved as a PNG. Returns an error text or None."""
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(10)
+    try:
+        s.connect(sock_path)
+
+        def read(n):
+            data = b""
+            while len(data) < n:
+                chunk = s.recv(n - len(data))
+                if not chunk:
+                    raise OSError("VNC closed")
+                data += chunk
+            return data
+        read(12)
+        s.sendall(b"RFB 003.008\n")
+        count = read(1)[0]
+        if count == 0 or 1 not in read(count):
+            return "the VNC server wants authentication"
+        s.sendall(b"\x01")
+        if struct.unpack(">I", read(4))[0] != 0:
+            return "VNC security handshake failed"
+        s.sendall(b"\x01")                                          # (shared)
+        width, height = struct.unpack(">HH", read(4))
+        read(16)
+        read(struct.unpack(">I", read(4))[0])                        # (the name)
+        # 32 bits a pixel, little-endian, true colour: red at bit 16, green 8, blue 0
+        s.sendall(struct.pack(">BxxxBBBBHHHBBBxxx", 0, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0))
+        s.sendall(struct.pack(">BxH", 2, 1) + struct.pack(">i", 0))  # (raw encoding only)
+        s.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, width, height))
+        frame = bytearray(width * height * 3)
+        covered = 0
+        while covered < width * height:
+            kind = read(1)[0]
+            if kind != 0:                                            # (a colour map, bell or cut text: none is expected for this format)
+                return f"unexpected VNC message {kind}"
+            read(1)
+            for _ in range(struct.unpack(">H", read(2))[0]):
+                x, y, w, h, encoding = struct.unpack(">HHHHi", read(12))
+                if encoding != 0:
+                    return f"unexpected VNC encoding {encoding}"
+                pixels = read(w * h * 4)
+                for row in range(h):
+                    src = pixels[row * w * 4:(row + 1) * w * 4]
+                    at = ((y + row) * width + x) * 3
+                    frame[at:at + w * 3:3] = src[2::4]
+                    frame[at + 1:at + w * 3:3] = src[1::4]
+                    frame[at + 2:at + w * 3:3] = src[0::4]
+                covered += w * h
+        write_png(png_path, width, height, bytes(frame))
+        return None
+    except (OSError, struct.error) as e:
+        return str(e)
+    finally:
+        s.close()
 
 
 def dump_cpus(qmp, path, log_text):
@@ -446,6 +521,16 @@ def main():
     except KeyboardInterrupt:
         outcome, reason = FAILED, "interrupted"
     finally:
+        if args.screenshot and qmp and qmp.sock and process.poll() is None:
+            try:
+                reply = qmp.call("screendump", filename=os.path.abspath(args.screenshot), format="png")
+                if "error" in reply:
+                    vnc = os.path.join(os.path.dirname(qmp_path), "vnc.sock")
+                    error = vnc_screenshot(vnc, args.screenshot) if os.path.exists(vnc) else reply["error"].get("desc", reply["error"])
+                    if error:
+                        print(f"qemu-run: no screenshot: {error}")
+            except OSError as e:
+                print(f"qemu-run: no screenshot: {e}")
         end_qemu(process, qmp)
         if qmp and qmp.sock:
             qmp.sock.close()
