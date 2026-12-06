@@ -353,6 +353,8 @@ class TgsiEmitter {
   List<Imm> imms_;
   void write_outputs();   // the shadows of the outputs to the outputs (before the END, and before a return in the middle)
   bool force_integer_ = false;   // the instruction being emitted reads its literals as integers
+  bool double_sources_ = false;   // the instruction being emitted reads its sources as doubles (pairs of 32-bit components: x y and z w)
+  uint16_t op_ = 0;   // the instruction being emitted
   uint32_t inst_ = 0;
   bool oom_ = false, unsupported_ = false;
   bool vertex_ = false, addr_used_ = false;
@@ -704,6 +706,27 @@ String TgsiEmitter::operand(const Instr::Src& s, uint32_t offset, uint32_t slot,
   add(plain, base.view());
   add(plain, swz.view());
   const bool negate_result = s.modifier == kModNeg || s.modifier == kModAbsNeg || s.modifier == kModBiasNeg || s.modifier == kModSignNeg || s.modifier == kModX2Neg;
+  const bool double_source = double_sources_ && !(op_ == kDMovc && slot == 0);   // (dmovc's condition is a 32-bit mask)
+  const bool sign_modifier = s.modifier == kModNeg || s.modifier == kModAbs || s.modifier == kModAbsNeg;
+  const bool immediate = base.size() >= 4 && base[0] == 'I' && base[1] == 'M' && base[2] == 'M' && base[3] == '[';
+  if (double_source && (sign_modifier || immediate)) {
+    // A double read from an immediate, or with a sign modifier, goes through a scratch register, because of how virglrenderer (1.1.0) reads a double operand:
+    // - an immediate declared UINT32 (a double whose halves are not exact decimal floats: -0.0, 0.1 and most others) becomes floatBitsToUint(uvec4(..)), which
+    //   GLSL compiles as a numeric conversion to float first: -0.0 turned into an enormous positive double. An integer OR copies its bits exactly.
+    // - '-' is put on the 32-bit pieces before they are packed into the double, as a float negation of each, so the low word's top bit (mantissa) flipped too.
+    //   The sign of a double is the top bit of its high word (y and w): flipped, cleared or set here with integer operations.
+    String scratch = temp(kScratch + (slot & 3));
+    const String zero_bits = uint_imm(0);
+    line("OR", &scratch, &plain, &zero_bits);   // (an exact copy of the bits; MOV is a float move)
+    if (sign_modifier) {
+      const char* sign_op = s.modifier == kModNeg ? "XOR" : s.modifier == kModAbs ? "AND" : "OR";
+      const String sign_bits = uint_imm(s.modifier == kModAbs ? 0x7FFFFFFFu : 0x80000000u);
+      String high = temp(kScratch + (slot & 3), ".yw");
+      String high_source = temp(kScratch + (slot & 3), ".yyww");
+      line(sign_op, &high, &high_source, &sign_bits);
+    }
+    return scratch;
+  }
   if (force_integer_ && (s.modifier == kModNeg || s.modifier == kModAbs || s.modifier == kModAbsNeg)) {
     // (an integer instruction's negated or absolute source - iadd r0, -r1, l(31) -: INEG / IABS into a scratch register, not TGSI's '-' and '|..|', which virglrenderer 1.3.0
     // applies as float negation - the sign bit flipped, 0 becoming 0x80000000)
@@ -852,6 +875,8 @@ bool TgsiEmitter::instruction(const Instr& ins) {
 bool TgsiEmitter::instruction_body(const Instr& ins) {
   force_integer_ = false;
   const uint16_t op = ins.op;
+  op_ = op;
+  double_sources_ = op >= kDoubleFirst && op <= kDoubleLast;
   relative_key_ = -2;
   switch (op) {
     case kNop: return true;
