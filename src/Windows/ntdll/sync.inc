@@ -379,7 +379,7 @@ EXPORT void NTAPI RtlConvertExclusiveToShared(PVOID resource) {
 EXPORT void NTAPI RtlDumpResource(PVOID resource) { (void)resource; }
 
 /* NtAlertMultipleThreadByThreadId(PHANDLE ThreadIds, ULONG Count, PVOID, PVOID): alerts all of them, or none if one of the ids is not a thread of this process. */
-EXPORT NTSTATUS NTAPI NtAlertMultipleThreadByThreadId(PHANDLE ids, ULONG count, PVOID unused1, PVOID unused2) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtAlertMultipleThreadByThreadId)(PHANDLE ids, ULONG count, PVOID unused1, PVOID unused2) {
   (void)unused1; (void)unused2;
   if (count == 0) return STATUS_SUCCESS;
   if (!ids) return STATUS_ACCESS_VIOLATION;

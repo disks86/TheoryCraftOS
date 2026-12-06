@@ -294,7 +294,7 @@ static void qos_of(const OBJECT_ATTRIBUTES *attr, BOOL *have, DWORD *level, BOOL
     }
 }
 
-__declspec(dllexport) NTSTATUS NTAPI NtDuplicateToken(HANDLE source, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr, BOOLEAN effective_only, TOKEN_TYPE type, PHANDLE out)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtDuplicateToken)(HANDLE source, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr, BOOLEAN effective_only, TOKEN_TYPE type, PHANDLE out)
 {
     TokenData *t;
     NTSTATUS status;
@@ -353,7 +353,7 @@ static const BYTE *find_sid(const TokenData *t, const BYTE *sid, TSid **group)
     return NULL;
 }
 
-__declspec(dllexport) NTSTATUS NTAPI NtFilterToken(HANDLE source, ULONG flags, TOKEN_GROUPS *disable, TOKEN_PRIVILEGES *remove, TOKEN_GROUPS *restrict_sids, PHANDLE out)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtFilterToken)(HANDLE source, ULONG flags, TOKEN_GROUPS *disable, TOKEN_PRIVILEGES *remove, TOKEN_GROUPS *restrict_sids, PHANDLE out)
 {
     TokenData *t;
     NTSTATUS status;
@@ -440,7 +440,7 @@ TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtImpersonateAnonymousToken
     NtClose(anon);
     return status;
 }
-__declspec(dllexport) NTSTATUS NTAPI NtCompareTokens(HANDLE first, HANDLE second, PBOOLEAN equal)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCompareTokens)(HANDLE first, HANDLE second, PBOOLEAN equal)
 {
     TokenData *a, *b;
     NTSTATUS status;
@@ -603,7 +603,7 @@ static DWORD class_data(const TokenData *t, int class_, BYTE *buf, DWORD capacit
 #undef SIMPLE
 }
 
-__declspec(dllexport) NTSTATUS NTAPI NtQueryInformationToken(HANDLE token, TOKEN_INFORMATION_CLASS class_, PVOID info, ULONG length, PULONG returned)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtQueryInformationToken)(HANDLE token, TOKEN_INFORMATION_CLASS class_, PVOID info, ULONG length, PULONG returned)
 {
     TokenData *t;
     BYTE *scratch;
@@ -678,7 +678,7 @@ __declspec(dllexport) NTSTATUS NTAPI NtQueryInformationToken(HANDLE token, TOKEN
     return STATUS_SUCCESS;
 }
 
-__declspec(dllexport) NTSTATUS NTAPI NtSetInformationToken(HANDLE token, TOKEN_INFORMATION_CLASS class_, PVOID info, ULONG length)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtSetInformationToken)(HANDLE token, TOKEN_INFORMATION_CLASS class_, PVOID info, ULONG length)
 {
     TokenData *t;
     NTSTATUS status = STATUS_SUCCESS;
@@ -752,7 +752,7 @@ __declspec(dllexport) NTSTATUS NTAPI NtSetInformationToken(HANDLE token, TOKEN_I
 
 /* ---- privileges and groups --------------------------------------------------------------------------------------------------------------------------- */
 
-__declspec(dllexport) NTSTATUS NTAPI NtAdjustPrivilegesToken(HANDLE token, BOOLEAN disable_all, TOKEN_PRIVILEGES *state, ULONG length, TOKEN_PRIVILEGES *previous, PULONG returned)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtAdjustPrivilegesToken)(HANDLE token, BOOLEAN disable_all, TOKEN_PRIVILEGES *state, ULONG length, TOKEN_PRIVILEGES *previous, PULONG returned)
 {
     TokenData *t;
     NTSTATUS status;
@@ -790,7 +790,7 @@ __declspec(dllexport) NTSTATUS NTAPI NtAdjustPrivilegesToken(HANDLE token, BOOLE
     return missing ? STATUS_NOT_ALL_ASSIGNED_ : STATUS_SUCCESS;
 }
 
-__declspec(dllexport) NTSTATUS NTAPI NtAdjustGroupsToken(HANDLE token, BOOLEAN reset, TOKEN_GROUPS *state, ULONG length, TOKEN_GROUPS *previous, PULONG returned)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtAdjustGroupsToken)(HANDLE token, BOOLEAN reset, TOKEN_GROUPS *state, ULONG length, TOKEN_GROUPS *previous, PULONG returned)
 {
     TokenData *t;
     NTSTATUS status;
@@ -822,7 +822,7 @@ __declspec(dllexport) NTSTATUS NTAPI NtAdjustGroupsToken(HANDLE token, BOOLEAN r
     return missing ? STATUS_NOT_ALL_ASSIGNED_ : STATUS_SUCCESS;
 }
 
-__declspec(dllexport) NTSTATUS NTAPI NtPrivilegeCheck(HANDLE token, PPRIVILEGE_SET set, PBOOLEAN result)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtPrivilegeCheck)(HANDLE token, PPRIVILEGE_SET set, PBOOLEAN result)
 {
     TokenData *t;
     NTSTATUS status;
@@ -848,7 +848,7 @@ __declspec(dllexport) NTSTATUS NTAPI NtPrivilegeCheck(HANDLE token, PPRIVILEGE_S
     return status;
 }
 
-__declspec(dllexport) NTSTATUS NTAPI NtAllocateLocallyUniqueId(LUID *luid)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtAllocateLocallyUniqueId)(LUID *luid)
 {
     static volatile LONG64 counter = 0x2000;
     ULONGLONG v;
@@ -859,7 +859,7 @@ __declspec(dllexport) NTSTATUS NTAPI NtAllocateLocallyUniqueId(LUID *luid)
     return STATUS_SUCCESS;
 }
 
-__declspec(dllexport) NTSTATUS NTAPI NtCreateToken(PHANDLE out, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr, TOKEN_TYPE type, PLUID auth, PLARGE_INTEGER expiry, TOKEN_USER *user,
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreateToken)(PHANDLE out, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr, TOKEN_TYPE type, PLUID auth, PLARGE_INTEGER expiry, TOKEN_USER *user,
     TOKEN_GROUPS *groups, TOKEN_PRIVILEGES *privileges, TOKEN_OWNER *owner, TOKEN_PRIMARY_GROUP *pgroup, TOKEN_DEFAULT_DACL *dacl, TOKEN_SOURCE *source)
 {
     TokenData *t;
@@ -993,18 +993,18 @@ static NTSTATUS check_internal(PSECURITY_DESCRIPTOR sd, HANDLE token, ACCESS_MAS
     return STATUS_SUCCESS;
 }
 
-__declspec(dllexport) NTSTATUS NTAPI NtAccessCheck(PSECURITY_DESCRIPTOR sd, HANDLE token, ACCESS_MASK desired, PGENERIC_MAPPING mapping, PPRIVILEGE_SET privs, PULONG privs_length,
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtAccessCheck)(PSECURITY_DESCRIPTOR sd, HANDLE token, ACCESS_MASK desired, PGENERIC_MAPPING mapping, PPRIVILEGE_SET privs, PULONG privs_length,
     PACCESS_MASK granted, PNTSTATUS access_status)
 {
     return check_internal(sd, token, desired, mapping, privs, privs_length, granted, access_status, TRUE);
 }
-__declspec(dllexport) NTSTATUS NTAPI NtAccessCheckByType(PSECURITY_DESCRIPTOR sd, PSID principal, HANDLE token, ULONG desired, POBJECT_TYPE_LIST types, ULONG type_count,
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtAccessCheckByType)(PSECURITY_DESCRIPTOR sd, PSID principal, HANDLE token, ULONG desired, POBJECT_TYPE_LIST types, ULONG type_count,
     PGENERIC_MAPPING mapping, PPRIVILEGE_SET privs, PULONG privs_length, PACCESS_MASK granted, PNTSTATUS access_status)
 {
     (void)principal; (void)types; (void)type_count;
     return check_internal(sd, token, desired, mapping, privs, privs_length, granted, access_status, TRUE);
 }
-__declspec(dllexport) NTSTATUS NTAPI NtAccessCheckByTypeResultList(PSECURITY_DESCRIPTOR sd, PSID principal, HANDLE token, ULONG desired, POBJECT_TYPE_LIST types, ULONG type_count,
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtAccessCheckByTypeResultList)(PSECURITY_DESCRIPTOR sd, PSID principal, HANDLE token, ULONG desired, POBJECT_TYPE_LIST types, ULONG type_count,
     PGENERIC_MAPPING mapping, PPRIVILEGE_SET privs, PULONG privs_length, PACCESS_MASK granted, PNTSTATUS access_status)
 {
     NTSTATUS status = check_internal(sd, token, desired, mapping, privs, privs_length, granted, access_status, TRUE);
@@ -1046,34 +1046,34 @@ static NTSTATUS audit_check(PSECURITY_DESCRIPTOR sd, HANDLE token, ACCESS_MASK d
     *on_close = FALSE;
     return STATUS_SUCCESS;
 }
-__declspec(dllexport) NTSTATUS NTAPI NtAccessCheckAndAuditAlarm(PUNICODE_STRING subsystem, PVOID handle_id, PUNICODE_STRING type_name, PUNICODE_STRING object_name, PSECURITY_DESCRIPTOR sd,
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtAccessCheckAndAuditAlarm)(PUNICODE_STRING subsystem, PVOID handle_id, PUNICODE_STRING type_name, PUNICODE_STRING object_name, PSECURITY_DESCRIPTOR sd,
     ACCESS_MASK desired, PGENERIC_MAPPING mapping, BOOLEAN creation, PACCESS_MASK granted, PNTSTATUS access_status, PBOOLEAN on_close)
 {
     (void)subsystem; (void)handle_id; (void)type_name; (void)object_name; (void)creation;
     return audit_check(sd, NULL, desired, mapping, granted, access_status, on_close, 1);
 }
-__declspec(dllexport) NTSTATUS NTAPI NtAccessCheckByTypeAndAuditAlarm(PUNICODE_STRING subsystem, PVOID handle_id, PUNICODE_STRING type_name, PUNICODE_STRING object_name, PSECURITY_DESCRIPTOR sd,
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtAccessCheckByTypeAndAuditAlarm)(PUNICODE_STRING subsystem, PVOID handle_id, PUNICODE_STRING type_name, PUNICODE_STRING object_name, PSECURITY_DESCRIPTOR sd,
     PSID principal, ACCESS_MASK desired, ULONG audit_type, ULONG flags, POBJECT_TYPE_LIST types, ULONG type_count, PGENERIC_MAPPING mapping, BOOLEAN creation, PACCESS_MASK granted,
     PNTSTATUS access_status, PBOOLEAN on_close)
 {
     (void)subsystem; (void)handle_id; (void)type_name; (void)object_name; (void)principal; (void)audit_type; (void)flags; (void)types; (void)type_count; (void)creation;
     return audit_check(sd, NULL, desired, mapping, granted, access_status, on_close, 1);
 }
-__declspec(dllexport) NTSTATUS NTAPI NtAccessCheckByTypeResultListAndAuditAlarm(PUNICODE_STRING subsystem, PVOID handle_id, PUNICODE_STRING type_name, PUNICODE_STRING object_name,
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtAccessCheckByTypeResultListAndAuditAlarm)(PUNICODE_STRING subsystem, PVOID handle_id, PUNICODE_STRING type_name, PUNICODE_STRING object_name,
     PSECURITY_DESCRIPTOR sd, PSID principal, ACCESS_MASK desired, ULONG audit_type, ULONG flags, POBJECT_TYPE_LIST types, ULONG type_count, PGENERIC_MAPPING mapping, BOOLEAN creation,
     PACCESS_MASK granted, PNTSTATUS access_status, PBOOLEAN on_close)
 {
     (void)subsystem; (void)handle_id; (void)type_name; (void)object_name; (void)principal; (void)audit_type; (void)flags; (void)types; (void)creation;
     return audit_check(sd, NULL, desired, mapping, granted, access_status, on_close, type_count ? type_count : 1);
 }
-__declspec(dllexport) NTSTATUS NTAPI NtAccessCheckByTypeResultListAndAuditAlarmByHandle(PUNICODE_STRING subsystem, PVOID handle_id, HANDLE client_token, PUNICODE_STRING type_name,
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtAccessCheckByTypeResultListAndAuditAlarmByHandle)(PUNICODE_STRING subsystem, PVOID handle_id, HANDLE client_token, PUNICODE_STRING type_name,
     PUNICODE_STRING object_name, PSECURITY_DESCRIPTOR sd, PSID principal, ACCESS_MASK desired, ULONG audit_type, ULONG flags, POBJECT_TYPE_LIST types, ULONG type_count,
     PGENERIC_MAPPING mapping, BOOLEAN creation, PACCESS_MASK granted, PNTSTATUS access_status, PBOOLEAN on_close)
 {
     (void)subsystem; (void)handle_id; (void)type_name; (void)object_name; (void)principal; (void)audit_type; (void)flags; (void)types; (void)creation;
     return audit_check(sd, client_token, desired, mapping, granted, access_status, on_close, type_count ? type_count : 1);
 }
-__declspec(dllexport) NTSTATUS NTAPI NtOpenObjectAuditAlarm(PUNICODE_STRING subsystem, PVOID handle_id, PUNICODE_STRING type_name, PUNICODE_STRING object_name, PSECURITY_DESCRIPTOR sd,
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtOpenObjectAuditAlarm)(PUNICODE_STRING subsystem, PVOID handle_id, PUNICODE_STRING type_name, PUNICODE_STRING object_name, PSECURITY_DESCRIPTOR sd,
     HANDLE client_token, ACCESS_MASK desired, ACCESS_MASK granted, PPRIVILEGE_SET privileges, BOOLEAN creation, BOOLEAN access_granted, PBOOLEAN on_close)
 {
     NTSTATUS status = audit_gate();
@@ -1083,22 +1083,22 @@ __declspec(dllexport) NTSTATUS NTAPI NtOpenObjectAuditAlarm(PUNICODE_STRING subs
     *on_close = FALSE;
     return STATUS_SUCCESS;
 }
-__declspec(dllexport) NTSTATUS NTAPI NtCloseObjectAuditAlarm(PUNICODE_STRING subsystem, PVOID handle_id, BOOLEAN on_close)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCloseObjectAuditAlarm)(PUNICODE_STRING subsystem, PVOID handle_id, BOOLEAN on_close)
 {
     (void)subsystem; (void)handle_id; (void)on_close;
     return audit_gate();
 }
-__declspec(dllexport) NTSTATUS NTAPI NtDeleteObjectAuditAlarm(PUNICODE_STRING subsystem, PVOID handle_id, BOOLEAN on_close)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtDeleteObjectAuditAlarm)(PUNICODE_STRING subsystem, PVOID handle_id, BOOLEAN on_close)
 {
     (void)subsystem; (void)handle_id; (void)on_close;
     return audit_gate();
 }
-__declspec(dllexport) NTSTATUS NTAPI NtPrivilegeObjectAuditAlarm(PUNICODE_STRING subsystem, PVOID handle_id, HANDLE client_token, ACCESS_MASK desired, PPRIVILEGE_SET privileges, BOOLEAN granted)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtPrivilegeObjectAuditAlarm)(PUNICODE_STRING subsystem, PVOID handle_id, HANDLE client_token, ACCESS_MASK desired, PPRIVILEGE_SET privileges, BOOLEAN granted)
 {
     (void)subsystem; (void)handle_id; (void)client_token; (void)desired; (void)privileges; (void)granted;
     return audit_gate();
 }
-__declspec(dllexport) NTSTATUS NTAPI NtPrivilegedServiceAuditAlarm(PUNICODE_STRING subsystem, PUNICODE_STRING service, HANDLE client_token, PPRIVILEGE_SET privileges, BOOLEAN granted)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtPrivilegedServiceAuditAlarm)(PUNICODE_STRING subsystem, PUNICODE_STRING service, HANDLE client_token, PPRIVILEGE_SET privileges, BOOLEAN granted)
 {
     (void)subsystem; (void)service; (void)client_token; (void)privileges; (void)granted;
     return audit_gate();
@@ -1292,7 +1292,7 @@ __declspec(dllexport) NTSTATUS NTAPI RtlQuerySecurityObject(PSECURITY_DESCRIPTOR
 }
 
 static NTSTATUS NtQuerySecurityObject_real(HANDLE handle, SECURITY_INFORMATION info, PSECURITY_DESCRIPTOR result, ULONG length, PULONG needed);
-__declspec(dllexport) NTSTATUS NTAPI NtQuerySecurityObject(HANDLE handle, SECURITY_INFORMATION info, PSECURITY_DESCRIPTOR result, ULONG length, PULONG needed)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtQuerySecurityObject)(HANDLE handle, SECURITY_INFORMATION info, PSECURITY_DESCRIPTOR result, ULONG length, PULONG needed)
 {
     HANDLE real;
     BOOL temporary;
@@ -1453,7 +1453,7 @@ __declspec(dllexport) NTSTATUS NTAPI RtlSetSecurityObject(SECURITY_INFORMATION i
 }
 
 static NTSTATUS NtSetSecurityObject_real(HANDLE handle, SECURITY_INFORMATION info, PSECURITY_DESCRIPTOR sd);
-__declspec(dllexport) NTSTATUS NTAPI NtSetSecurityObject(HANDLE handle, SECURITY_INFORMATION info, PSECURITY_DESCRIPTOR sd)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtSetSecurityObject)(HANDLE handle, SECURITY_INFORMATION info, PSECURITY_DESCRIPTOR sd)
 {
     HANDLE real;
     BOOL temporary;
@@ -1732,41 +1732,7 @@ done:
     return status;
 }
 
-/* The Zw names of the services above: the same calls. */
-#ifdef __i386__
-#define ZW_ALIAS(zw, nt)      /* (the 32-bit ntdll.dll does not export the Zw names of these: its functions carry the size of their arguments in their names) */
-#else
-#define ZW_ALIAS(zw, nt) __asm__(".text\n.globl " #zw "\n" #zw ":\n jmp " #nt "\n.section .drectve\n.ascii \" -export:" #zw "\"\n.text\n")
-#endif
-ZW_ALIAS(ZwOpenProcessTokenEx, NtOpenProcessTokenEx);
-ZW_ALIAS(ZwOpenProcessToken, NtOpenProcessToken);
-ZW_ALIAS(ZwOpenThreadTokenEx, NtOpenThreadTokenEx);
-ZW_ALIAS(ZwOpenThreadToken, NtOpenThreadToken);
-ZW_ALIAS(ZwDuplicateToken, NtDuplicateToken);
-ZW_ALIAS(ZwFilterToken, NtFilterToken);
-ZW_ALIAS(ZwCompareTokens, NtCompareTokens);
-ZW_ALIAS(ZwQueryInformationToken, NtQueryInformationToken);
-ZW_ALIAS(ZwSetInformationToken, NtSetInformationToken);
-ZW_ALIAS(ZwAdjustPrivilegesToken, NtAdjustPrivilegesToken);
-ZW_ALIAS(ZwAdjustGroupsToken, NtAdjustGroupsToken);
-ZW_ALIAS(ZwPrivilegeCheck, NtPrivilegeCheck);
-ZW_ALIAS(ZwAllocateLocallyUniqueId, NtAllocateLocallyUniqueId);
-ZW_ALIAS(ZwCreateToken, NtCreateToken);
-ZW_ALIAS(ZwAccessCheck, NtAccessCheck);
-ZW_ALIAS(ZwImpersonateAnonymousToken, NtImpersonateAnonymousToken);
-ZW_ALIAS(ZwAccessCheckAndAuditAlarm, NtAccessCheckAndAuditAlarm);
-ZW_ALIAS(ZwAccessCheckByTypeAndAuditAlarm, NtAccessCheckByTypeAndAuditAlarm);
-ZW_ALIAS(ZwAccessCheckByTypeResultListAndAuditAlarm, NtAccessCheckByTypeResultListAndAuditAlarm);
-ZW_ALIAS(ZwAccessCheckByTypeResultListAndAuditAlarmByHandle, NtAccessCheckByTypeResultListAndAuditAlarmByHandle);
-ZW_ALIAS(ZwOpenObjectAuditAlarm, NtOpenObjectAuditAlarm);
-ZW_ALIAS(ZwCloseObjectAuditAlarm, NtCloseObjectAuditAlarm);
-ZW_ALIAS(ZwDeleteObjectAuditAlarm, NtDeleteObjectAuditAlarm);
-ZW_ALIAS(ZwPrivilegeObjectAuditAlarm, NtPrivilegeObjectAuditAlarm);
-ZW_ALIAS(ZwPrivilegedServiceAuditAlarm, NtPrivilegedServiceAuditAlarm);
-ZW_ALIAS(ZwAccessCheckByType, NtAccessCheckByType);
-ZW_ALIAS(ZwAccessCheckByTypeResultList, NtAccessCheckByTypeResultList);
-ZW_ALIAS(ZwQuerySecurityObject, NtQuerySecurityObject);
-ZW_ALIAS(ZwSetSecurityObject, NtSetSecurityObject);
+/* (their Zw names are those of their stubs in ntdll.c: zw.inc) */
 
 /* ---- the descriptor of a new object --------------------------------------------------------------------------------------------------------------------- */
 
@@ -1818,25 +1784,25 @@ extern NTSTATUS NTAPI RawNtCreateSection(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTE
 extern NTSTATUS NTAPI RawNtCreateJobObject(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES);
 extern NTSTATUS NTAPI RawNtCreateNamedPipeFile(PHANDLE, ULONG, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, PLARGE_INTEGER);
 
-__declspec(dllexport) NTSTATUS NTAPI NtCreateEvent(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES attr, ULONG type, BOOLEAN state)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreateEvent)(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES attr, ULONG type, BOOLEAN state)
 {
     NTSTATUS status = RawNtCreateEvent(h, access, attr, type, state);
     if (status == STATUS_SUCCESS) RtlTcosNewObjectSecurity(*h, attr, FALSE, SD_EVENT);
     return status;
 }
-__declspec(dllexport) NTSTATUS NTAPI NtCreateMutant(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES attr, BOOLEAN owned)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreateMutant)(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES attr, BOOLEAN owned)
 {
     NTSTATUS status = RawNtCreateMutant(h, access, attr, owned);
     if (status == STATUS_SUCCESS) RtlTcosNewObjectSecurity(*h, attr, FALSE, SD_MUTANT);
     return status;
 }
-__declspec(dllexport) NTSTATUS NTAPI NtCreateSemaphore(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES attr, LONG initial, LONG maximum)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreateSemaphore)(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES attr, LONG initial, LONG maximum)
 {
     NTSTATUS status = RawNtCreateSemaphore(h, access, attr, initial, maximum);
     if (status == STATUS_SUCCESS) RtlTcosNewObjectSecurity(*h, attr, FALSE, SD_SEMAPHORE);
     return status;
 }
-__declspec(dllexport) NTSTATUS NTAPI NtCreateTimer(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES attr, ULONG type)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreateTimer)(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES attr, ULONG type)
 {
     NTSTATUS status = RawNtCreateTimer(h, access, attr, type);
     if (status == STATUS_SUCCESS) RtlTcosNewObjectSecurity(*h, attr, FALSE, SD_TIMER);
@@ -1848,13 +1814,13 @@ TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreateSection)(PHANDLE h,
     if (status == STATUS_SUCCESS) RtlTcosNewObjectSecurity(*h, attr, FALSE, SD_SECTION);
     return status;
 }
-__declspec(dllexport) NTSTATUS NTAPI NtCreateJobObject(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES attr)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreateJobObject)(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES attr)
 {
     NTSTATUS status = RawNtCreateJobObject(h, access, attr);
     if (status == STATUS_SUCCESS) RtlTcosNewObjectSecurity(*h, attr, FALSE, SD_JOB);
     return status;
 }
-__declspec(dllexport) NTSTATUS NTAPI NtCreateNamedPipeFile(PHANDLE h, ULONG access, POBJECT_ATTRIBUTES attr, PIO_STATUS_BLOCK iosb, ULONG share, ULONG disposition, ULONG options, ULONG type, ULONG read_mode,
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreateNamedPipeFile)(PHANDLE h, ULONG access, POBJECT_ATTRIBUTES attr, PIO_STATUS_BLOCK iosb, ULONG share, ULONG disposition, ULONG options, ULONG type, ULONG read_mode,
     ULONG completion, ULONG max_instances, ULONG in_quota, ULONG out_quota, PLARGE_INTEGER timeout)
 {
     NTSTATUS status = RawNtCreateNamedPipeFile(h, access, attr, iosb, share, disposition, options, type, read_mode, completion, max_instances, in_quota, out_quota, timeout);
@@ -1865,7 +1831,7 @@ __declspec(dllexport) NTSTATUS NTAPI NtCreateNamedPipeFile(PHANDLE h, ULONG acce
 }
 
 extern NTSTATUS NTAPI RawNtCreateKey(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, ULONG, PUNICODE_STRING, ULONG, PULONG);
-__declspec(dllexport) NTSTATUS NTAPI NtCreateKey(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES attr, ULONG title, PUNICODE_STRING class_, ULONG options, PULONG disposition)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreateKey)(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES attr, ULONG title, PUNICODE_STRING class_, ULONG options, PULONG disposition)
 {
     ULONG made = 0;
     NTSTATUS status = RawNtCreateKey(h, access, attr, title, class_, options, &made);

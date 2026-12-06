@@ -256,23 +256,23 @@ static NTSTATUS global_atom_name(const WCHAR *name, ULONG bytes, WCHAR *buf, con
   *out = buf;
   return STATUS_SUCCESS;
 }
-EXPORT NTSTATUS NTAPI NtAddAtom(const WCHAR *name, ULONG bytes, USHORT *atom) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtAddAtom)(const WCHAR *name, ULONG bytes, USHORT *atom) {
   WCHAR buf[ATOM_MAX_LEN + 1];
   const WCHAR *n;
   const NTSTATUS status = global_atom_name(name, bytes, buf, &n);
   if (status) return status;
   return RtlAddAtomToAtomTable(global_atom_table(), n, atom);
 }
-EXPORT NTSTATUS NTAPI NtFindAtom(const WCHAR *name, ULONG bytes, USHORT *atom) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtFindAtom)(const WCHAR *name, ULONG bytes, USHORT *atom) {
   WCHAR buf[ATOM_MAX_LEN + 1];
   const WCHAR *n;
   const NTSTATUS status = global_atom_name(name, bytes, buf, &n);
   if (status) return status;
   return RtlLookupAtomInAtomTable(global_atom_table(), n, atom);
 }
-EXPORT NTSTATUS NTAPI NtDeleteAtom(USHORT atom) { return RtlDeleteAtomFromAtomTable(global_atom_table(), atom); }
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtDeleteAtom)(USHORT atom) { return RtlDeleteAtomFromAtomTable(global_atom_table(), atom); }
 typedef struct { USHORT UsageCount, Flags, NameLength; WCHAR Name[1]; } ATOM_BASIC_INFO_;
-EXPORT NTSTATUS NTAPI NtQueryInformationAtom(USHORT atom, ULONG cls, void *info, ULONG length, ULONG *ret_length) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtQueryInformationAtom)(USHORT atom, ULONG cls, void *info, ULONG length, ULONG *ret_length) {
   if (cls != 0) return STATUS_INVALID_INFO_CLASS;
   if (length < sizeof(ATOM_BASIC_INFO_)) return STATUS_INVALID_PARAMETER;
   ATOM_BASIC_INFO_ *abi = info;
@@ -297,7 +297,9 @@ EXPORT NTSTATUS NTAPI NtQueryInformationAtom(USHORT atom, ULONG cls, void *info,
   if (ret_length) *ret_length = sizeof(ATOM_BASIC_INFO_) + total;
   return STATUS_SUCCESS;
 }
+#ifdef __i386__      /* (the 64-bit ntdll.dll's Zw names are its Nt stubs: zw.inc) */
 EXPORT NTSTATUS NTAPI ZwAddAtom(const WCHAR *name, ULONG bytes, USHORT *atom) { return NtAddAtom(name, bytes, atom); }
 EXPORT NTSTATUS NTAPI ZwFindAtom(const WCHAR *name, ULONG bytes, USHORT *atom) { return NtFindAtom(name, bytes, atom); }
 EXPORT NTSTATUS NTAPI ZwDeleteAtom(USHORT atom) { return NtDeleteAtom(atom); }
 EXPORT NTSTATUS NTAPI ZwQueryInformationAtom(USHORT atom, ULONG cls, void *info, ULONG length, ULONG *ret_length) { return NtQueryInformationAtom(atom, cls, info, length, ret_length); }
+#endif

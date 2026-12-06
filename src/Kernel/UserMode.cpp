@@ -539,7 +539,7 @@ Frame* on_syscall(Frame* frame, void*) {
     }
   }
   uint64_t resume_at = 0;
-  if (alive && !thread_ends && process->take_resume_at(&resume_at)) {      // NtTcosWrapped: on to ntdll's C function, with its first argument back in RCX
+  if (alive && !thread_ends && process->take_resume_at(&resume_at)) {      // a wrapped service: on to ntdll's C function, with its first argument back in RCX
     frame->rip = resume_at;
     frame->rcx = frame->r10;
   }

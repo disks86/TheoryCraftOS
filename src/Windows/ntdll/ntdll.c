@@ -39,28 +39,29 @@ __asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
 #define NT_SERVICE_RAW(name)
 #define NT_SERVICE_WRAPPED(name)
 #define ZW_SERVICE(nt, zw)
-#define ZW_ALIAS(nt, zw)
+#define NT_SERVICE_PLACE(name)
 #include "wow64.inc"
 #else
 /* The service stubs: "mov r10, rcx; mov eax, number; syscall; ret". Arguments past the fourth stay on the stack where the caller put them. They have the bytes and
  * the size of Windows' (4C 8B D1 B8 <number> 0F 05 C3, 32 bytes each): programs read them (Chromium's sandbox copies a stub into its child and writes a jump over
- * the first 16 bytes, which must not reach the next stub). */
-#define NT_STUB_START(name) ".text\n.p2align 5, 0xcc\n.globl " #name "\n" #name ":\n .byte 0x4c, 0x8b, 0xd1\n"
-#define NT_STUB_END ".p2align 5, 0xcc\n"
+ * the first 16 bytes, which must not reach the next stub). Each stub is in a section of its own, .text$nt$<name>, which the linker puts in the order of the names
+ * (the $ sections of .text are sorted): the order the services are numbered in (tcos_syscalls.h), so the numbers rise with the address, as on Windows. */
+#define NT_STUB_START(name) ".section .text$nt$" #name ",\"x\"\n.p2align 5, 0xcc\n.globl " #name "\n" #name ":\n .byte 0x4c, 0x8b, 0xd1\n"
+#define NT_STUB_END ".p2align 5, 0xcc\n.text\n"
 #define NT_SERVICE(name)                                                                                                                                      \
   __asm__(NT_STUB_START(name) " mov $" _STR(NT_SERVICE_##name) ", %eax\n syscall\n ret\n" NT_STUB_END ".section .drectve\n.ascii \" -export:" #name "\"\n.text\n")
-/* The exported name of a service ntdll.dll implements in C (TCOS_WRAPPED_NAME in tcos_syscalls.h): the same stub with the number of NtTcosWrapped, and the C
- * function's address in the 8 bytes after the RET, where the kernel finds it and goes on there. */
+/* The exported name of a service ntdll.dll implements in C (TCOS_WRAPPED_NAME in tcos_syscalls.h): the same stub with the service's number and
+ * NT_WRAPPED_SERVICE_FLAG, and the C function's address in the 8 bytes after the RET, where the kernel finds it and goes on there. */
 #define NT_SERVICE_WRAPPED(name)                                                                                                                              \
-  __asm__(NT_STUB_START(name) " mov $" _STR(NT_SERVICE_NtTcosWrapped) ", %eax\n syscall\n ret\n .quad TcosWrapped" #name "\n" NT_STUB_END                     \
-          ".section .drectve\n.ascii \" -export:" #name "\"\n.text\n")
+  __asm__(NT_STUB_START(name) " mov $(" _STR(NT_SERVICE_##name) " | " _STR(NT_WRAPPED_SERVICE_FLAG) "), %eax\n syscall\n ret\n .quad TcosWrapped" #name "\n"  \
+          NT_STUB_END ".section .drectve\n.ascii \" -export:" #name "\"\n.text\n")
+/* A service that stays an ordinary function (NtQuerySystemTime, which reads KUSER_SHARED_DATA as Windows' does): it goes where its stub would be. */
+#define NT_SERVICE_PLACE(name) __attribute__((section(".text$nt$" #name)))
 /* The services that can end with STATUS_USER_APC are called through wrappers below that run the queued APCs first; these are the bare stubs. */
 #define NT_SERVICE_RAW(name)                                                                                                                                  \
   __asm__(".text\n.globl Raw" #name "\nRaw" #name ":\n mov %rcx, %r10\n mov $" _STR(NT_SERVICE_##name) ", %eax\n syscall\n ret\n.text\n")
-/* A Zw name of a service: in user mode it is the same call as the Nt one. */
-#define ZW_SERVICE(nt, zw)                                                                                                                                    \
-  __asm__(NT_STUB_START(zw) " mov $" _STR(NT_SERVICE_##nt) ", %eax\n syscall\n ret\n" NT_STUB_END ".section .drectve\n.ascii \" -export:" #zw "\"\n.text\n")
-#define ZW_ALIAS(nt, zw) __asm__(".text\n.globl " #zw "\n" #zw ":\n jmp " #nt "\n.section .drectve\n.ascii \" -export:" #zw "\"\n.text\n")
+/* A Zw name of a service: in user mode it is the same call as the Nt one, and on Windows it is the same address. */
+#define ZW_SERVICE(nt, zw) __asm__(".globl " #zw "\n.set " #zw ", " #nt "\n.section .drectve\n.ascii \" -export:" #zw "\"\n.text\n")
 #endif
 #define _STR(x) _STR2(x)
 #define _STR2(x) #x
@@ -176,6 +177,69 @@ NT_SERVICE_WRAPPED(NtOpenThreadToken);
 NT_SERVICE_WRAPPED(NtOpenThreadTokenEx);
 NT_SERVICE_WRAPPED(NtImpersonateAnonymousToken);
 NT_SERVICE_WRAPPED(NtQueryFullAttributesFile);
+/* The other services ntdll.dll implements in C, alone (the atoms, the tokens' queries, NtTestAlert) or around the kernel's (the waits that run the APCs
+ * that ended them, the objects that get their security): wrapped too, so that each of them is a stub with its own number. */
+NT_SERVICE_WRAPPED(NtAccessCheck);
+NT_SERVICE_WRAPPED(NtAccessCheckAndAuditAlarm);
+NT_SERVICE_WRAPPED(NtAccessCheckByType);
+NT_SERVICE_WRAPPED(NtAccessCheckByTypeAndAuditAlarm);
+NT_SERVICE_WRAPPED(NtAccessCheckByTypeResultList);
+NT_SERVICE_WRAPPED(NtAccessCheckByTypeResultListAndAuditAlarm);
+NT_SERVICE_WRAPPED(NtAccessCheckByTypeResultListAndAuditAlarmByHandle);
+NT_SERVICE_WRAPPED(NtAddAtom);
+NT_SERVICE_WRAPPED(NtAdjustGroupsToken);
+NT_SERVICE_WRAPPED(NtAdjustPrivilegesToken);
+NT_SERVICE_WRAPPED(NtAlertMultipleThreadByThreadId);
+NT_SERVICE_WRAPPED(NtAllocateLocallyUniqueId);
+NT_SERVICE_WRAPPED(NtCloseObjectAuditAlarm);
+NT_SERVICE_WRAPPED(NtCompareTokens);
+NT_SERVICE_WRAPPED(NtContinueEx);
+NT_SERVICE_WRAPPED(NtCreateDirectoryObjectEx);
+NT_SERVICE_WRAPPED(NtCreateEvent);
+NT_SERVICE_WRAPPED(NtCreateJobObject);
+NT_SERVICE_WRAPPED(NtCreateKey);
+NT_SERVICE_WRAPPED(NtCreateMutant);
+NT_SERVICE_WRAPPED(NtCreateNamedPipeFile);
+NT_SERVICE_WRAPPED(NtCreatePrivateNamespace);
+NT_SERVICE_WRAPPED(NtCreateSectionEx);
+NT_SERVICE_WRAPPED(NtCreateSemaphore);
+NT_SERVICE_WRAPPED(NtCreateTimer);
+NT_SERVICE_WRAPPED(NtCreateToken);
+NT_SERVICE_WRAPPED(NtCreateUserProcess);
+NT_SERVICE_WRAPPED(NtDelayExecution);
+NT_SERVICE_WRAPPED(NtDeleteAtom);
+NT_SERVICE_WRAPPED(NtDeleteObjectAuditAlarm);
+NT_SERVICE_WRAPPED(NtDeletePrivateNamespace);
+NT_SERVICE_WRAPPED(NtDuplicateToken);
+NT_SERVICE_WRAPPED(NtFilterToken);
+NT_SERVICE_WRAPPED(NtFindAtom);
+NT_SERVICE_WRAPPED(NtFlushBuffersFileEx);
+NT_SERVICE_WRAPPED(NtFsControlFile);
+NT_SERVICE_WRAPPED(NtNotifyChangeDirectoryFileEx);
+NT_SERVICE_WRAPPED(NtOpenObjectAuditAlarm);
+NT_SERVICE_WRAPPED(NtOpenPrivateNamespace);
+NT_SERVICE_WRAPPED(NtPrivilegeCheck);
+NT_SERVICE_WRAPPED(NtPrivilegeObjectAuditAlarm);
+NT_SERVICE_WRAPPED(NtPrivilegedServiceAuditAlarm);
+NT_SERVICE_WRAPPED(NtQueryDirectoryFileEx);
+NT_SERVICE_WRAPPED(NtQueryInformationAtom);
+NT_SERVICE_WRAPPED(NtQueryInformationByName);
+NT_SERVICE_WRAPPED(NtQueryInformationToken);
+NT_SERVICE_WRAPPED(NtQuerySecurityObject);
+NT_SERVICE_WRAPPED(NtRaiseException);
+NT_SERVICE_WRAPPED(NtReadFile);
+NT_SERVICE_WRAPPED(NtReadFileScatter);
+NT_SERVICE_WRAPPED(NtReadVirtualMemoryEx);
+NT_SERVICE_WRAPPED(NtRemoveIoCompletionEx);
+NT_SERVICE_WRAPPED(NtSetInformationToken);
+NT_SERVICE_WRAPPED(NtSetSecurityObject);
+NT_SERVICE_WRAPPED(NtSignalAndWaitForSingleObject);
+NT_SERVICE_WRAPPED(NtTestAlert);
+NT_SERVICE_WRAPPED(NtUnmapViewOfSectionEx);
+NT_SERVICE_WRAPPED(NtWaitForMultipleObjects);
+NT_SERVICE_WRAPPED(NtWaitForSingleObject);
+NT_SERVICE_WRAPPED(NtWriteFile);
+NT_SERVICE_WRAPPED(NtWriteFileGather);
 NT_SERVICE(NtOpenFile);
 NT_SERVICE(NtQueryInformationFile);
 NT_SERVICE(NtSetInformationFile);
@@ -655,13 +719,13 @@ static ULONG run_apcs(void) {
   }
   return count;
 }
-EXPORT NTSTATUS NTAPI NtTestAlert(void) { run_apcs(); return STATUS_SUCCESS; }
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtTestAlert)(void) { run_apcs(); return STATUS_SUCCESS; }
 /* The handles of the input of a console are ready when the console has input waiting, which only kernel32.dll (that keeps the console) can say: it tells ntdll.dll which handles those are
  * and how to ask. */
 static BOOL (*g_console_wait_handle)(HANDLE h);
 static BOOL (*g_console_wait_ready)(void);
 EXPORT void NTAPI RtlTcosSetConsoleWait(BOOL (*handle)(HANDLE), BOOL (*ready)(void)) { g_console_wait_handle = handle; g_console_wait_ready = ready; }
-EXPORT NTSTATUS NTAPI NtWaitForSingleObject(HANDLE h, BOOLEAN alertable, PLARGE_INTEGER timeout) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtWaitForSingleObject)(HANDLE h, BOOLEAN alertable, PLARGE_INTEGER timeout) {
   if (g_console_wait_handle && g_console_wait_handle(h)) {
     LONGLONG left = timeout ? timeout->QuadPart : 0;
     if (timeout && left > 0) { LARGE_INTEGER now; NtQuerySystemTime(&now); left = now.QuadPart >= left ? 0 : -(left - now.QuadPart); }      /* (absolute: the time left) */
@@ -763,7 +827,7 @@ TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreateFile)(PHANDLE handl
 }
 /* A wait for any of several handles where one is the input of the console (whose readiness only kernel32.dll can tell): the input is asked, and the other handles are looked at
  * without waiting, in turns, until one is ready or the time is up. *handled stays FALSE when no handle is a console input. */
-EXPORT NTSTATUS NTAPI NtDelayExecution(BOOLEAN alertable, PLARGE_INTEGER interval);
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtDelayExecution)(BOOLEAN alertable, PLARGE_INTEGER interval);
 static NTSTATUS wait_any_with_console(ULONG count, const HANDLE *handles, BOOLEAN alertable, PLARGE_INTEGER timeout, BOOL *handled) {
   *handled = FALSE;
   if (!g_console_wait_handle || count == 0 || count > 64 || !handles) return STATUS_SUCCESS;
@@ -791,12 +855,12 @@ static NTSTATUS wait_any_with_console(ULONG count, const HANDLE *handles, BOOLEA
     if (timeout && left >= 0) return (NTSTATUS)0x102;
     LARGE_INTEGER step;
     step.QuadPart = -50000;      /* 5 ms */
-    const NTSTATUS slept = NtDelayExecution(alertable, &step);
+    const NTSTATUS slept = TCOS_WRAPPED_NAME(NtDelayExecution)(alertable, &step);      /* (the C function: no trip through the kernel) */
     if (slept == STATUS_USER_APC || slept == (NTSTATUS)0x101) return slept;      /* (APCs that were called end an alertable wait) */
     if (timeout) left += 50000;
   }
 }
-EXPORT NTSTATUS NTAPI NtWaitForMultipleObjects(ULONG count, const HANDLE *handles, ULONG type, BOOLEAN alertable, PLARGE_INTEGER timeout) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtWaitForMultipleObjects)(ULONG count, const HANDLE *handles, ULONG type, BOOLEAN alertable, PLARGE_INTEGER timeout) {
   if (type == 1 /* WaitAny */) {
     BOOL handled;
     const NTSTATUS polled = wait_any_with_console(count, handles, alertable, timeout, &handled);
@@ -806,18 +870,18 @@ EXPORT NTSTATUS NTAPI NtWaitForMultipleObjects(ULONG count, const HANDLE *handle
   if (status == STATUS_USER_APC && !run_apcs()) return STATUS_SUCCESS;      /* (only routine-less ones) */
   return status;
 }
-EXPORT NTSTATUS NTAPI NtDelayExecution(BOOLEAN alertable, PLARGE_INTEGER interval) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtDelayExecution)(BOOLEAN alertable, PLARGE_INTEGER interval) {
   const NTSTATUS status = RawNtDelayExecution(alertable, interval);
   if (status == STATUS_USER_APC && !run_apcs()) return STATUS_SUCCESS;      /* (only routine-less ones) */
   return status;
 }
 extern NTSTATUS NTAPI RawNtRemoveIoCompletionEx(HANDLE, PVOID, ULONG, PULONG, PLARGE_INTEGER, BOOLEAN);
-EXPORT NTSTATUS NTAPI NtRemoveIoCompletionEx(HANDLE port, PVOID entries, ULONG count, PULONG removed, PLARGE_INTEGER timeout, BOOLEAN alertable) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtRemoveIoCompletionEx)(HANDLE port, PVOID entries, ULONG count, PULONG removed, PLARGE_INTEGER timeout, BOOLEAN alertable) {
   const NTSTATUS status = RawNtRemoveIoCompletionEx(port, entries, count, removed, timeout, alertable);
   if (status == STATUS_USER_APC && !run_apcs()) return STATUS_SUCCESS;      /* (only routine-less ones) */
   return status;
 }
-EXPORT NTSTATUS NTAPI NtSignalAndWaitForSingleObject(HANDLE signal, HANDLE wait, BOOLEAN alertable, PLARGE_INTEGER timeout) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtSignalAndWaitForSingleObject)(HANDLE signal, HANDLE wait, BOOLEAN alertable, PLARGE_INTEGER timeout) {
   const NTSTATUS status = RawNtSignalAndWaitForSingleObject(signal, wait, alertable, timeout);
   if (status == STATUS_USER_APC && !run_apcs()) return STATUS_SUCCESS;      /* (only routine-less ones) */
   return status;

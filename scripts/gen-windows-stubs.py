@@ -21,10 +21,12 @@ Writes, under src/Windows:
   ntdll/services.inc       NT_SERVICE(NtName) for every service that ntdll.dll has no stub for yet
   win32u/services.inc      NT_SERVICE(NtUserName), NT_SERVICE(NtGdiName), ... for the services of win32k (the names are scripts/win32k-services.txt)
   ntdll/zw.inc             ZW_SERVICE(NtName, ZwName): the Zw twin of every service
-  tcos_syscalls.h          the numbers of the new services (also added to WindowsSyscallNumber in src/Process/WindowsSyscalls.hpp)
+  tcos_syscalls.h          the numbers of the services (also in WindowsSyscallNumber in src/Process/WindowsSyscalls.hpp)
 
-It is meant to be run once from a build with the current DLLs, and again only to pick up new names: numbers of services never change once given. To implement an
-export, write it in the DLL and delete its X(...) line from stubs/<dll>.inc (the linker reports the duplicate otherwise).
+It is meant to be run once from a build with the current DLLs, and again only to pick up new names. The services of the executive are numbered as Windows numbers
+them, from 0 in the order of their names, because ntdll.dll lays its stubs out in that order (programs and Wine's tests expect the number to rise with the address
+of the stub): a new name renumbers the ones after it, in both files at once. The numbers of win32k never change once given. To implement an export, write it in the
+DLL and delete its X(...) line from stubs/<dll>.inc (the linker reports the duplicate otherwise).
 
 Usage: scripts/gen-windows-stubs.py <directory with the built ntdll.dll kernel32.dll msvcrt.dll advapi32.dll ws2_32.dll>
 """
@@ -54,6 +56,8 @@ wevtapi pdh wldap32 urlmon msi propsys hid usp10 winscard odbc32 xinput1_4 dsoun
 normaliz sensapi authz rasapi32""".split()
 # Exports of ntdll.dll that are ordinary functions although their names look like system services.
 NOT_SERVICES = {"NtGetTickCount"}
+# Services of Windows' ntdll.dll that this one does not export (kernel32 and Wine's tests take another path without them; every numbered service must be an export).
+NOT_EXPORTED = {"NtGetNlsSectionPtr", "NtInitializeNlsFiles"}
 WIN32K_BASE = 0x1000      # where the win32k services start (the second service table of Windows has index 1: 0x1000)
 IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -119,51 +123,73 @@ def main():
 
     # ---- the system services -------------------------------------------------------------------------------------------------------------------------------
     # Two ranges, as on Windows: the services of the executive from 0, those of win32k (called through win32u.dll) from WIN32K_BASE.
-    nt_names = sorted(n for n in library_exports(["ntdll"]) if re.match(r"^Nt[A-Z]", n) and n not in NOT_SERVICES)
     with open(os.path.join(ROOT, "scripts", "win32k-services.txt")) as f:
         k_names = [line.strip() for line in f if line.strip() and not line.startswith("#")]
+    # (mingw's ntdll import library also names a few services of win32k: NtGdiMakeFontDir ... They are win32u.dll's.)
+    nt_names = sorted(n for n in library_exports(["ntdll"]) if re.match(r"^Nt[A-Z]", n) and n not in NOT_SERVICES and n not in NOT_EXPORTED and n not in k_names)
     k_names = [n for n in dict.fromkeys(k_names) if n not in nt_names]
     header_path = os.path.join(WIN, "tcos_syscalls.h")
+    hpp_path = os.path.join(ROOT, "src", "Process", "WindowsSyscalls.hpp")
     with open(header_path) as f:
         header = f.read()
-    numbered = {m.group(1): int(m.group(2)) for m in re.finditer(r"#define NT_SERVICE_(\w+) (\d+)", header) if not re.match(r"(COUNT|WIN32K_)", m.group(1))}
-    next_number = max(v for v in numbered.values() if v < WIN32K_BASE) + 1
+    with open(hpp_path) as f:
+        hpp = f.read()
+    numbered = {m.group(1): int(m.group(2)) for m in re.finditer(r"^#define NT_SERVICE_(\w+) (\d+)$", header, re.M) if not re.match(r"(COUNT|WIN32K_)", m.group(1))}
+    # The executive: every name numbered so far (with this OS's own services, NtTcos* and the like) and the new ones, in the order of their names.
+    executive = sorted({n for n, v in numbered.items() if v < WIN32K_BASE} | set(nt_names))
+    new_numbers = {n: i for i, n in enumerate(executive)}
+    added = [n for n in executive if n not in numbered]
     next_k = max([v for v in numbered.values() if v >= WIN32K_BASE] + [WIN32K_BASE - 1]) + 1
-    added = []
-    for name in nt_names:
-        if name not in numbered:
-            numbered[name] = next_number
-            added.append((name, next_number))
-            next_number += 1
+    k_added = []
     for name in k_names:
         if name not in numbered:
             numbered[name] = next_k
-            added.append((name, next_k))
+            k_added.append((name, next_k))
             next_k += 1
-    if added:
-        text = re.sub(r"#define NT_SERVICE_(COUNT|WIN32K_BASE|WIN32K_END) \d+\n", "", header)
-        text = text.replace("#endif\n", "".join("#define NT_SERVICE_%s %d\n" % a for a in added) + "#endif\n")
-        text = text.replace("#endif\n", "#define NT_SERVICE_COUNT %d\n#define NT_SERVICE_WIN32K_BASE %d\n#define NT_SERVICE_WIN32K_END %d\n#endif\n" % (next_number, WIN32K_BASE, next_k))
-        write(header_path, text)
-        hpp_path = os.path.join(ROOT, "src", "Process", "WindowsSyscalls.hpp")
-        with open(hpp_path) as f:
-            hpp = f.read()
-        hpp = re.sub(r"constexpr uint32_t kWindowsServiceCount = \d+;[^\n]*\n", "", hpp)
-        hpp = re.sub(r"constexpr uint32_t kWin32kService(Base|End) = \w+;[^\n]*\n", "", hpp)
-        hpp = hpp.replace("};\n\nconstexpr uint32_t kStatusInvalidSystemService", "".join("  %s = %d,\n" % a for a in added) + "};\n\nconstexpr uint32_t kStatusInvalidSystemService", 1)
-        hpp = hpp.replace("constexpr uint32_t kStatusInvalidSystemService",
-                          "constexpr uint32_t kWindowsServiceCount = %d;      // numbers below this are services of the executive (the ones without code answer STATUS_NOT_IMPLEMENTED)\n"
-                          "constexpr uint32_t kWin32kServiceBase = %d, kWin32kServiceEnd = %d;      // the services of win32k (NtUser*, NtGdi*, ...) are these numbers; same answer\n"
-                          "constexpr uint32_t kStatusInvalidSystemService" % (next_number, WIN32K_BASE, next_k), 1)
-        write(hpp_path, hpp)
+    if added or k_added or any(numbered[n] != new_numbers[n] for n in executive if n in numbered):
+        # the header: the executive's numbers where the first of them was, the new ones of win32k after the others
+        lines, out, placed = header.split("\n"), [], False
+        last_endif = max(i for i, line in enumerate(lines) if line == "#endif")      # (the end of the include guard)
+        for index, line in enumerate(lines):
+            m = re.match(r"^#define NT_SERVICE_(\w+) (\d+)$", line)
+            if m and m.group(1) in ("COUNT", "WIN32K_BASE", "WIN32K_END"):
+                continue
+            if m and int(m.group(2)) < WIN32K_BASE:
+                if not placed:
+                    out += ["#define NT_SERVICE_%s %d" % (n, new_numbers[n]) for n in executive]
+                    placed = True
+                continue
+            if index == last_endif:
+                out += ["#define NT_SERVICE_%s %d" % a for a in k_added]
+                out.append("#define NT_SERVICE_COUNT %d\n#define NT_SERVICE_WIN32K_BASE %d\n#define NT_SERVICE_WIN32K_END %d" % (len(executive), WIN32K_BASE, next_k))
+            out.append(line)
+        write(header_path, "\n".join(out))
+        # the enum of the kernel, the same way
+        lines, out, placed = hpp.split("\n"), [], False
+        for line in lines:
+            m = re.match(r"^  (Nt\w+) = (\d+),$", line)
+            if m and int(m.group(2)) < WIN32K_BASE:
+                if not placed:
+                    out += ["  %s = %d," % (n, new_numbers[n]) for n in executive]
+                    placed = True
+                continue
+            if line == "};" and k_added:
+                out += ["  %s = %d," % a for a in k_added]
+                k_added = []
+            if line.startswith("constexpr uint32_t kWindowsServiceCount = "):
+                line = re.sub(r"= \d+;", "= %d;" % len(executive), line)
+            if line.startswith("constexpr uint32_t kWin32kServiceBase = "):
+                line = re.sub(r"kWin32kServiceEnd = \d+;", "kWin32kServiceEnd = %d;" % next_k, line)
+            out.append(line)
+        write(hpp_path, "\n".join(out))
     have_stub = existing["ntdll"]
     usermode = set(open(os.path.join(WIN, "ntdll", "usermode.txt")).read().split()) if os.path.exists(os.path.join(WIN, "ntdll", "usermode.txt")) else set()      # (services ntdll.dll implements with other services)
     write(os.path.join(WIN, "win32u", "services.inc"), HEADER + "/* The services of win32k, as win32u.dll exports them: generated by scripts/gen-windows-stubs.py from scripts/win32k-services.txt. They end in\n * STATUS_NOT_IMPLEMENTED until the kernel implements them. */\n" +
           "".join("NT_SERVICE(%s);\n" % n for n in k_names))
     write(os.path.join(WIN, "ntdll", "services.inc"), HEADER + "/* The services that ntdll.dll has no stub for in ntdll.c: generated by scripts/gen-windows-stubs.py. They end in STATUS_NOT_IMPLEMENTED until the kernel\n * implements them. */\n" +
-          "".join("NT_SERVICE(%s);\n" % n for n in nt_names if n not in have_stub and n not in usermode and not re.search(r"\bNT_SERVICE(_RAW)?\(%s\)" % n, open(os.path.join(WIN, "ntdll", "ntdll.c")).read())))
-    write(os.path.join(WIN, "ntdll", "zw.inc"), HEADER + "/* Zw twins of the services (in user mode they are the same calls): generated by scripts/gen-windows-stubs.py. */\n" +
-          "".join(("ZW_ALIAS(%s, Zw%s);\n" if n in usermode else "ZW_SERVICE(%s, Zw%s);\n") % (n, n[2:]) for n in nt_names if "Zw" + n[2:] not in have_stub))
+          "".join("NT_SERVICE(%s);\n" % n for n in nt_names if n not in have_stub and n not in usermode and not re.search(r"\bNT_SERVICE(_RAW|_WRAPPED)?\(%s\)" % n, open(os.path.join(WIN, "ntdll", "ntdll.c")).read())))
+    write(os.path.join(WIN, "ntdll", "zw.inc"), HEADER + "/* Zw twins of the services (in user mode they are the same calls, at the same address): generated by scripts/gen-windows-stubs.py. */\n" +
+          "".join("ZW_SERVICE(%s, Zw%s);\n" % (n, n[2:]) for n in executive))
 
     # ---- the exports ---------------------------------------------------------------------------------------------------------------------------------------
     counts = {}
@@ -177,7 +203,7 @@ def main():
         counts[dll] = len(missing)
         write(os.path.join(WIN, "stubs", dll + ".inc"), HEADER + "/* The exports of %s.dll that are not implemented yet: generated by scripts/gen-windows-stubs.py.\n * To implement one, define it in the DLL and delete its line here. */\n" % dll +
               "".join("X(%s)\n" % n for n in missing))
-    print("services added: %d (total %d)" % (len(added), next_number))
+    print("services added: %d (total %d)" % (len(added), len(executive)))
     for dll, n in counts.items():
         print("%-14s %5d stubs" % (dll, n))
 

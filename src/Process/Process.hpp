@@ -361,7 +361,7 @@ class Process {
     context_restore_pending_ = false;
     return p;
   }
-  // NtTcosWrapped: the thread goes on at `address` instead of after the call, with RCX = R10 (its first argument again) and the other registers as they were
+  // A wrapped service (kWindowsWrappedServiceFlag): the thread goes on at `address` instead of after the call, with RCX = R10 (its first argument again) and the other registers as they were
   // (whoever runs the program applies it after the call: take_resume_at()).
   void request_resume_at(uint64_t address) { resume_at_ = address; resume_pending_ = true; }
   bool take_resume_at(uint64_t* address) { *address = resume_at_; const bool p = resume_pending_; resume_pending_ = false; return p; }

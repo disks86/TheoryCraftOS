@@ -111,7 +111,7 @@ static ULONGLONG read_user_shared_time(ULONG offset) {
 }
 extern NTSTATUS NTAPI RawNtQuerySystemTime(PLARGE_INTEGER);
 /* The system time is read from KUSER_SHARED_DATA too, so it never runs behind the page (the service brings the page up to date). */
-EXPORT NTSTATUS NTAPI NtQuerySystemTime(PLARGE_INTEGER time) {
+EXPORT NT_SERVICE_PLACE(NtQuerySystemTime) NTSTATUS NTAPI NtQuerySystemTime(PLARGE_INTEGER time) {
   LARGE_INTEGER c, f;
   if (!time) return RawNtQuerySystemTime(time);
   NtQueryPerformanceCounter(&c, &f);
@@ -1840,13 +1840,13 @@ static NTSTATUS io_alerted(NTSTATUS status) {
   NtTestAlert();
   return (NTSTATUS)0xC0000120u;      /* STATUS_CANCELLED */
 }
-EXPORT NTSTATUS NTAPI NtReadFile(HANDLE h, HANDLE event, PVOID apc, PVOID context, PIO_STATUS_BLOCK iosb, PVOID buffer, ULONG length, PLARGE_INTEGER offset, PULONG key) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtReadFile)(HANDLE h, HANDLE event, PVOID apc, PVOID context, PIO_STATUS_BLOCK iosb, PVOID buffer, ULONG length, PLARGE_INTEGER offset, PULONG key) {
   return io_alerted(RawNtReadFile(h, event, apc, context, iosb, buffer, length, offset, key));
 }
-EXPORT NTSTATUS NTAPI NtWriteFile(HANDLE h, HANDLE event, PVOID apc, PVOID context, PIO_STATUS_BLOCK iosb, PVOID buffer, ULONG length, PLARGE_INTEGER offset, PULONG key) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtWriteFile)(HANDLE h, HANDLE event, PVOID apc, PVOID context, PIO_STATUS_BLOCK iosb, PVOID buffer, ULONG length, PLARGE_INTEGER offset, PULONG key) {
   return io_alerted(RawNtWriteFile(h, event, apc, context, iosb, buffer, length, offset, key));
 }
-EXPORT NTSTATUS NTAPI NtFsControlFile(HANDLE h, HANDLE event, PVOID apc, PVOID context, PIO_STATUS_BLOCK iosb, ULONG code, PVOID in, ULONG in_size, PVOID out, ULONG out_size) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtFsControlFile)(HANDLE h, HANDLE event, PVOID apc, PVOID context, PIO_STATUS_BLOCK iosb, ULONG code, PVOID in, ULONG in_size, PVOID out, ULONG out_size) {
   return io_alerted(RawNtFsControlFile(h, event, apc, context, iosb, code, in, in_size, out, out_size));
 }
 
