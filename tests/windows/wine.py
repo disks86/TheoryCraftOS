@@ -41,6 +41,14 @@ OUR_DLLS = ("ntdll kernel32 kernelbase advapi32 ws2_32 msvcrt ucrtbase win32u us
 COMMON_LIBS = ["ntdll", "user32", "advapi32", "gdi32", "kernel32", "uuid", "ole32", "oleaut32", "shell32", "comctl32", "winmm", "shlwapi", "version", "imm32", "ws2_32"]
 
 
+def crt_link_flags():
+    """Wine's headers always pick the UCRT (_MSVCR_VER 140: sprintf and friends are inlines over __stdio_common_v*), so the programs link against it.
+    A mingw-w64 built with the UCRT as its default (Arch, MSYS2) does that by itself, its libmsvcrt.a being the UCRT's; one built for msvcrt.dll (Debian,
+    Ubuntu) needs -mcrtdll=ucrt, which GCC 13 and later understand."""
+    r = subprocess.run([CC, "-mcrtdll=ucrt", "-print-libgcc-file-name"], capture_output=True, text=True)
+    return ["-mcrtdll=ucrt"] if r.returncode == 0 else []
+
+
 def compiler_include():
     return subprocess.run([CC, "-print-file-name=include"], capture_output=True, text=True).stdout.strip()
 
@@ -53,6 +61,7 @@ def flags(extra_include=(), dll_gen=None):
 
 
 OUT = None
+CRT_LINK = crt_link_flags()
 
 
 def run(cmd, cwd=None):
@@ -280,7 +289,7 @@ def do_build(out, names):
                 exe = os.path.join(OUT, "%s_%s.exe" % (dll, name))
                 # the test, the helper files, and (if it needs them) the other tests of the DLL, which are kept out of the link by --gc-sections
                 for extra in ([], helpers, helpers + others):
-                    r = run([CC, "-o", exe, tlo, o, shim_obj] + extra + resources + ["-Wl,--gc-sections"] + forced.get(name, []) + libs)
+                    r = run([CC, "-o", exe, tlo, o, shim_obj] + extra + resources + ["-Wl,--gc-sections"] + forced.get(name, []) + libs + CRT_LINK)
                     if r.returncode == 0:
                         break
                 if r.returncode:

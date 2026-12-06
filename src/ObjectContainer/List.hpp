@@ -44,7 +44,12 @@ class List final : public IObjectContainer<T> {
   // Destroys the elements; the memory is kept for reuse.
   void clear() override {
     // (elements with nothing to destroy are not walked: a list of bytes is cleared in one step)
+    // (__is_trivially_destructible is GCC 16's and clang's built-in; older GCC answers the same through __has_trivial_destructor)
+#if __has_builtin(__is_trivially_destructible)
     if constexpr (!__is_trivially_destructible(T)) {
+#else
+    if constexpr (!__has_trivial_destructor(T)) {
+#endif
       for (uint64_t i = 0; i < size_; ++i) storage_[i].~T();
     }
     size_ = 0;

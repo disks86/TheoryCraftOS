@@ -61,7 +61,7 @@ while [ ${#pending[@]} -gt 0 ] && [ $round -lt 40 ]; do
   for extra in ${WINETEST_EXTRA:-}; do files+=("$extra"); done
   cp "$out/winerun.exe" "$out/iexplore.exe"; files+=("$PWD/$out/iexplore.exe")      # (C:\Program Files\Internet Explorer\iexplore.exe: a program the process tests start)
   cat > "$out/qemu.sh" <<'QEMU'
-#!/bin/sh
+#!/usr/bin/env bash
 # (CMake's questions - which devices, which properties of virtio-gpu-gl - go to QEMU as they are)
 case "$*" in *help*) exec /usr/bin/qemu-system-x86_64 "$@" ;; esac
 # Runs QEMU without a display until the program prints WINERUN DONE, the debug console is silent for ${WINETEST_QUIET:-90} s, or 40 minutes pass; then stops it.

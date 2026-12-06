@@ -239,7 +239,7 @@ static void cmdlist_destroy(DxObj *o) {
 }
 static UINT STDMETHODCALLTYPE cmdlist_GetContextFlags(CmdList *l) { return l->flags; }
 
-static void ctx_ClearState(Ctx *c);
+static void STDMETHODCALLTYPE ctx_ClearState(Ctx *c);
 static void ctx_init_faces(Ctx *c);
 static void STDMETHODCALLTYPE ctx_GenerateMips(Ctx *c, ID3D11ShaderResourceView *view);
 static HRESULT STDMETHODCALLTYPE ctx_FinishCommandList(Ctx *c, BOOL restore, ID3D11CommandList **out) {

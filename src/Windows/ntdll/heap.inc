@@ -455,7 +455,8 @@ static Large *heap_large_of(Heap *h, PVOID memory) {
 }
 
 static BOOLEAN heap_free_locked(Heap *h, PVOID memory) {
-  if (Large *l = heap_large_of(h, memory)) {
+  Large *l = heap_large_of(h, memory);
+  if (l) {
     Large **link = &h->large;
     while (*link != l) link = &(*link)->next;
     *link = l->next;
@@ -490,22 +491,26 @@ static void chunk_release(Heap *h, Chunk *c) {
 
 /* How many bytes were asked for, or (SIZE_T)-1 if `memory` is not a block in use. */
 static SIZE_T heap_size_locked(Heap *h, PVOID memory) {
-  if (Large *l = heap_large_of(h, memory)) return l->asked;
+  Large *l = heap_large_of(h, memory);
+  if (l) return l->asked;
   Chunk *c = heap_chunk_of(h, memory);
   return c ? (SIZE_T)chunk_asked(h, c) : (SIZE_T)-1;
 }
 /* The user info of a block: a value and flags, there if the block was made with HEAP_ADD_USER_INFO (blocks of their own pages always have them). */
 static int block_has_info(Heap *h, PVOID memory) { if (heap_large_of(h, memory)) return 1; return ((((Chunk *)((BYTE *)memory - 16))->size_flags) & CHUNK_INFO) != 0; }
 static ULONGLONG *block_value_slot(Heap *h, PVOID memory) {
-  if (Large *l = heap_large_of(h, memory)) return &l->user_value;
+  Large *l = heap_large_of(h, memory);
+  if (l) return &l->user_value;
   return (ULONGLONG *)(chunk_info(h, (Chunk *)((BYTE *)memory - 16)) + 8);
 }
 static ULONG block_uflags(Heap *h, PVOID memory) {
-  if (Large *l = heap_large_of(h, memory)) return (ULONG)l->user_flags & 0xE00;
+  Large *l = heap_large_of(h, memory);
+  if (l) return (ULONG)l->user_flags & 0xE00;
   return (ULONG)((((Chunk *)((BYTE *)memory - 16))->size_flags >> CHUNK_UFLAGS_SHIFT) & 0xE00);
 }
 static void block_set_uflags(Heap *h, PVOID memory, ULONG value) {
-  if (Large *l = heap_large_of(h, memory)) { l->user_flags = value & 0xE00; return; }
+  Large *l = heap_large_of(h, memory);
+  if (l) { l->user_flags = value & 0xE00; return; }
   Chunk *c = (Chunk *)((BYTE *)memory - 16);
   c->size_flags = (c->size_flags & ~(0xFFFull << CHUNK_UFLAGS_SHIFT)) | ((ULONGLONG)(value & 0xE00) << CHUNK_UFLAGS_SHIFT);
 }
@@ -514,7 +519,8 @@ static PVOID heap_realloc_locked(Heap *h, ULONG flags, PVOID memory, SIZE_T byte
   const SIZE_T have = heap_size_locked(h, memory);
   if (have == (SIZE_T)-1) return NULL;
   if (bytes > MAX_HEAP_BLOCK) return NULL;
-  if (Large *l = heap_large_of(h, memory)) {      /* a block of its own pages: it changes size inside what it has reserved */
+  Large *l = heap_large_of(h, memory);
+  if (l) {      /* a block of its own pages: it changes size inside what it has reserved */
     const SIZE_T total = (SIZE_T)round_up((ULONGLONG)bytes + LARGE_HEADER, PAGE);
     if (total <= l->reserved && (bytes >= LARGE_MIN || (flags & HEAP_FLAG_REALLOC_IN_PLACE))) {
       if (total > l->committed) { if (!commit_pages((BYTE *)l + l->committed, total - l->committed)) return NULL; l->committed = total; }

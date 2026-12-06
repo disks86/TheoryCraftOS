@@ -34,6 +34,9 @@ its files in `/AppStore/<Application>` (the browser's cache is `/AppStore/Browse
 `cmake`, `ninja` (or make), `x86_64-w64-mingw32-gcc/g++` (mingw-w64), `qemu-system-x86_64`, OVMF/edk2 firmware, `gdb`.
 
 mingw-w64 is used because it emits PE32+ directly with the UEFI-compatible calling convention - no gnu-efi or lld needed.
+GCC 14 or later is enough, but the mingw-w64 headers must be version 13 or later (the Direct3D 12 video interfaces and bcrypt's HKDF): Debian and Devuan
+stable ship 12, so take `mingw-w64-common`, `mingw-w64-x86-64-dev` and `mingw-w64-i686-dev` alone from unstable (they do not touch the compilers).
+Wine's tests (`scripts/winetest.sh`) also need `widl` (`WIDL=x86_64-w64-mingw32-widl` with Debian's `mingw-w64-tools`), `i686-w64-mingw32-gcc` and `socat`.
 
 ## Build & run
 
