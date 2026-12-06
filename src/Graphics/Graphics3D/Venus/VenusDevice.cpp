@@ -88,6 +88,8 @@ VenusDevice::~VenusDevice() {
   }
   free_memory(&feedback_);
   free_memory(&so_counters_);
+  for (uint32_t i = 0; i < spare_buffer_count_; ++i) free_memory(&spare_buffers_[i]);
+  spare_buffer_count_ = 0, spare_buffer_bytes_ = 0;
   for (StageBlock& b : stage_blocks_) free_memory(&b.memory);
   free_memory(&staging_);
   free_memory(&present_staging_);
@@ -882,7 +884,8 @@ IBuffer* VenusDevice::create_buffer(uint64_t size, uint32_t usage) {
   VenusBuffer* b = new (memory) VenusBuffer(*this, size);
   // (a stream output buffer has a word more than it shows: a binding to its very end is bound one byte longer, Replay::begin_stream_output)
   const uint64_t room = (usage & kBufferStreamOutput) ? size + 4 : size;
-  if (!make_memory(room, u, &b->memory_)) {
+  const uint64_t bytes = buffer_block_bytes(room);
+  if (!take_spare_buffer(bytes, &b->memory_) && !make_memory(bytes, u, &b->memory_)) {
     b->~VenusBuffer();
     allocator_.deallocate(memory);
     return nullptr;
@@ -896,9 +899,40 @@ void VenusDevice::destroy_buffer(IBuffer* buffer) {
   settle();   // (a submit still running may use it)
   VenusBuffer* b = static_cast<VenusBuffer*>(buffer);
   add_video_memory(-static_cast<int64_t>(b->size()));
-  free_memory(&b->memory_);
+  if (!keep_spare_buffer(b->memory_)) free_memory(&b->memory_);   // (idle: settle() waited for every submit and for the staged copies)
   b->~VenusBuffer();
   allocator_.deallocate(b);
+}
+
+uint64_t VenusDevice::buffer_block_bytes(uint64_t room) {
+  if (room > kSpareBufferMax) return room;   // (make_memory rounds it to pages)
+  if (room <= 4096) return 4096;
+  return uint64_t{1} << (64 - __builtin_clzll(room - 1));   // (room > 4096 here: the next power of two at or above it)
+}
+
+bool VenusDevice::take_spare_buffer(uint64_t bytes, VenusMemory* out) {
+  if (bytes > kSpareBufferMax) return false;
+  {
+    kernel::ScopedMutex g(spare_buffer_lock_);
+    uint32_t i = spare_buffer_count_;
+    while (i > 0 && spare_buffers_[i - 1].size != bytes) --i;
+    if (i == 0) return false;
+    *out = spare_buffers_[i - 1];
+    for (; i < spare_buffer_count_; ++i) spare_buffers_[i - 1] = spare_buffers_[i];
+    spare_buffers_[--spare_buffer_count_] = VenusMemory{};
+    spare_buffer_bytes_ -= bytes;
+  }
+  ByteView(out->map, out->size).fill(0);   // (as make_memory gives it: a new buffer reads zero)
+  return true;
+}
+
+bool VenusDevice::keep_spare_buffer(const VenusMemory& m) {
+  if (!m.map || m.size > kSpareBufferMax || m.size != buffer_block_bytes(m.size)) return false;
+  kernel::ScopedMutex g(spare_buffer_lock_);
+  if (spare_buffer_count_ == kSpareBuffers || m.size > kSpareBufferBytes - spare_buffer_bytes_) return false;
+  spare_buffers_[spare_buffer_count_++] = m;
+  spare_buffer_bytes_ += m.size;
+  return true;
 }
 
 ByteView VenusBuffer::map() {

@@ -318,6 +318,20 @@ class VenusDevice final : public IGraphicsDevice {
   VkFence present_fence_ = nullptr;
   VenusMemory present_staging_;
   kernel::Mutex staging_lock_;        // staging_ and what is in it
+  // Buffer memory that destroy_buffer gave back, kept (mapped) for a later create_buffer of the same size. Freeing a blob unmaps it, and QEMU (9.2 to at least
+  // 10.0) holds back every virtio-gpu command until its RCU thread has let go of the mapping: 50 to 100 ms an unmap, so a program that makes and drops buffers
+  // (Direct3D's conformance scenes: 225 of them on the way to the desktop) would wait for the host most of the time. Blocks up to kSpareBufferMax are a power of
+  // two of bytes, so that the sizes meet; the most recently given back is taken first (its lines are still in the cache).
+  static constexpr uint32_t kSpareBuffers = 32;
+  static constexpr uint64_t kSpareBufferMax = uint64_t{1} << 20;     // the largest block kept
+  static constexpr uint64_t kSpareBufferBytes = uint64_t{16} << 20;  // all blocks kept, together
+  static uint64_t buffer_block_bytes(uint64_t room);   // the memory create_buffer makes for `room` bytes
+  [[nodiscard]] bool take_spare_buffer(uint64_t bytes, VenusMemory* out);
+  [[nodiscard]] bool keep_spare_buffer(const VenusMemory& m);   // (false: not kept - too large, or no room - and the caller frees it)
+  kernel::Mutex spare_buffer_lock_;   // the three below
+  VenusMemory spare_buffers_[kSpareBuffers];
+  uint32_t spare_buffer_count_ = 0;
+  uint64_t spare_buffer_bytes_ = 0;
   kernel::Mutex queue_lock_;          // the queue and the two command buffers (images are written from several threads)
   struct Slot {
     explicit Slot(allocators::IAllocator& allocator) : retired_views(allocator), retired_sets(allocator) {}
