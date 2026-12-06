@@ -213,7 +213,7 @@ class IProcessRuntime {
   // windowsabi::run_remote(). Returns an NTSTATUS.
   struct RemoteOp {
     enum Kind : uint8_t { Read, Write, Allocate, Free, Protect, Query, CreateThread, ThreadStatus, TerminateThread, ResumeThread, Unmap, ProcessInfo, MapView, Duplicate, GetContext, SetContext, SuspendThread, TakeHandle, ReleaseThread,
-                  GetWriteWatch, ResetWriteWatch } kind = Read;
+                  GetWriteWatch, ResetWriteWatch, Handles } kind = Read;
     uint64_t address = 0, size = 0;       // Allocate/Free/Protect: in and out (as the NT services have them); Read/Write: the address; CreateThread: the start routine; thread calls: the thread id
     ByteView out;                         // Read: where the bytes go
     ConstByteView in;                     // Write: the bytes
@@ -223,13 +223,22 @@ class IProcessRuntime {
     uint8_t image[64] = {};               // ProcessInfo: the SECTION_IMAGE_INFORMATION of the program; its PEB address comes back in `address`
     uint64_t cpu_time = 0, create_time = 0, mapped_bytes = 0, resident_bytes = 0;      // ProcessInfo: its CPU time (100 ns), when it started, what its memory spans and uses
     uint64_t argument = 0, stack_size = 0, thread_id = 0;      // CreateThread (thread_id comes back); ThreadStatus: exit code (STILL_ACTIVE if it runs) comes back in `size`
+    uint64_t io[6] = {};                  // ProcessInfo: its IO_COUNTERS (read, write, other operations; read, write, other bytes)
     bool suspended = false;
     X86Context* context = nullptr;        // GetContext/SetContext: the registers of thread_id (a single object of the caller, only used during the call)
     SharedPointer<OpenObject> object;     // TakeHandle/Duplicate of a handle whose kind keeps an open object (a file, a directory): the object both handles share
+    // Handles: the program's open handles go into `out` as windowsabi::HandleRecord entries (WindowsSystem.hpp), as many as fit; `done` comes back with how many it has.
   };
+  // How long the `index`-th processor (counting the ones threads can run on) has been idle and busy since it started, in 100 ns units (the busy time is not split into time
+  // in programs and time in the kernel). False if there is no such processor.
+  virtual bool processor_times(uint32_t index, uint64_t* idle, uint64_t* busy) { (void)index; *idle = *busy = 0; return false; }
+  // The kernel's own image (SystemModuleInformation): where it was loaded, how big it is, and from its PE header the checksum, the link time stamp and the
+  // preferred base. False when that is not known.
+  struct KernelImage { uint64_t base = 0, size = 0, default_base = 0; uint32_t checksum = 0, timestamp = 0; };
+  virtual bool kernel_image(KernelImage* out) { (void)out; return false; }
   virtual uint32_t remote_operation(uint64_t pid, RemoteOp& op) { (void)pid; (void)op; return 0xC0000002u; }
   // The live threads and the loaded modules of the running program with this process id (the program first among the modules); each returns how many it wrote.
-  struct ThreadEntry { uint64_t id = 0, start_address = 0; int32_t priority = 0; };
+  struct ThreadEntry { uint64_t id = 0, start_address = 0; int32_t priority = 0; uint64_t teb = 0, stack_base = 0, stack_limit = 0; };      // (the TEB, and the stack its NT_TIB describes)
   struct ModuleEntry { uint64_t base = 0, size = 0, entry = 0; bool program = false; char name[40] = {}; };
   virtual uint32_t list_threads(uint64_t pid, ThreadEntry* out, uint32_t capacity) { (void)pid; (void)out; (void)capacity; return 0; }
   virtual uint32_t list_modules(uint64_t pid, ModuleEntry* out, uint32_t capacity) { (void)pid; (void)out; (void)capacity; return 0; }
@@ -368,18 +377,27 @@ class Process {
     uint64_t start_address = 0;                       // where the thread began (the start routine), 0 if not known
     uint32_t completion_port = 0;                     // the I/O completion port object the thread took a packet from last (while it is associated with one, its packets go before its APCs)
     int32_t priority = 0;                             // THREAD_PRIORITY_NORMAL; kept for the program to read back
+    int32_t current_priority = 0;                     // ThreadPriority: an absolute level set directly (0: the one the class and `priority` give)
     static constexpr uint32_t kMaxDescriptionChars = 255;
     uint16_t description[kMaxDescriptionChars] = {};  // SetThreadDescription
     uint32_t description_bytes = 0;
     uint64_t teb = 0, region_base = 0, region_size = 0;      // the thread's TEB and the one region that holds its stack, TEB and TLS block
     bool hidden_from_debugger = false;                // ThreadHideFromDebugger (also THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER)
     bool alert_pending = false;                       // NtAlertThread / NtAlertThreadByThreadId: the next alertable wait (or NtWaitForAlertByThreadId) of the thread ends at once
+    uint32_t ideal_processor = 0;                     // ThreadIdealProcessor: the core the scheduler should prefer (a hint; MAXIMUM_PROCESSORS asks for it without changing it)
     bool keep_stack = false;                          // the stack is a fiber now (ConvertThreadToFiber): it outlives the thread, only the TEB and the TLS block go when the thread ends
   };
   // What the program can set and read back about itself.
   uint32_t priority_class = 0x20;                     // NORMAL_PRIORITY_CLASS
   uint32_t error_mode = 0;
+  int32_t base_priority = 0;                          // ProcessBasePriority: a base level set directly (1 .. 31; 0: the priority class's). SetPriorityClass clears it.
   uint64_t create_time = 0;                           // 100 ns units since 1601 (0: not known)
+  // ProcessIoCounters (IO_COUNTERS): the I/O services the program called, by kind, and the bytes the ones that completed at the call moved. Every thread of the
+  // program adds to them, so they are updated with atomic adds.
+  struct IoCounters { uint64_t read_operations = 0, write_operations = 0, other_operations = 0, read_bytes = 0, write_bytes = 0, other_bytes = 0; };
+  IoCounters io_counters;
+  static void count(uint64_t& counter, uint64_t amount) { __atomic_fetch_add(&counter, amount, __ATOMIC_RELAXED); }
+  static uint64_t counted(const uint64_t& counter) { return __atomic_load_n(&counter, __ATOMIC_RELAXED); }
   void set_module_host(IModuleHost* host) { module_host_ = host; }
   IModuleHost* module_host() { return module_host_; }
   void attach_runtime(IProcessRuntime* runtime) { runtime_ = runtime; }

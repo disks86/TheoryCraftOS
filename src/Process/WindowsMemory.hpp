@@ -71,5 +71,8 @@ uint32_t run_remote(Process& target, IProcessRuntime::RemoteOp& op);
 // Committed read-write memory in the process for the kernel's own services (a string or a mapped buffer handed to the program); 0 if there is none. Freed with free_user_memory.
 uint64_t allocate_user_memory(Process& p, uint64_t size);
 void free_user_memory(Process& p, uint64_t address);
+// Reserved (not committed) read-write memory of `size` bytes, for a thread's stack (ProcessThreadStackAllocation); `zero_bits` limits where, as for
+// NtAllocateVirtualMemory. A status; the base goes to *base.
+uint32_t reserve_user_memory(Process& p, uint64_t size, uint64_t zero_bits, uint64_t* base);
 
 }  // namespace process::windowsabi

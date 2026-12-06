@@ -53,6 +53,9 @@ uint32_t terminate_process_handle(Process& p, uint64_t handle, uint32_t code, bo
 // own relative priority (SetThreadPriority's argument, -16..16) is `relative`. Used both when a thread's own priority changes and, since every thread's absolute priority
 // depends on its process's class, when the class itself does.
 int32_t absolute_thread_priority(uint32_t win32_class, int32_t relative);
+// The same for a thread of `p`: its base level is the one ProcessBasePriority set, if one was, else its class's.
+int32_t process_base_level(const Process& p);
+int32_t thread_priority_level(const Process& p, int32_t relative);
 // Pushes every one of this process's existing threads' absolute priority down to the kernel scheduler again (the process's priority class just changed).
 void repriority_threads(Process& p);
 uint32_t resume_process_handle(Process& p, uint64_t handle, uint32_t* previous, bool* handled);

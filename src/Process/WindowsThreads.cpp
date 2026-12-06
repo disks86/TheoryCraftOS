@@ -803,6 +803,12 @@ uint32_t nt_query_information_thread(Process& p, const SyscallRequest& r) {
   uint64_t returned = 0;
   if (!windowsabi::argument(p, r, 4, &returned)) return kAccessViolation;
   if (uint32_t(r.args[1]) == kThreadWow64Context) return wow64_context_information(p, r.args[0], r.args[2], uint32_t(r.args[3]), false);      // (of another program's thread too)
+  {      // the fixed-size classes check the length (and ThreadHideFromDebugger the ReturnLength pointer) before the handle
+    const uint32_t info_class = uint32_t(r.args[1]), length = uint32_t(r.args[3]);
+    if (info_class == 17 && returned != 0 && !p.user_writable(returned, 4)) [[unlikely]] return kAccessViolation;
+    const uint32_t exact = info_class == 17 ? 1u : info_class == 9 ? 8u : (info_class == 12 || info_class == 20 || info_class == 33) ? 4u : 0u;
+    if (exact != 0 && length != exact) [[unlikely]] return kInfoLengthMismatch;
+  }
   uint64_t remote_id = 0;
   bool main_thread_of_other = false;      // the thread handle CreateProcess gave out: the process object, whose id is also the id of its main thread
   {
@@ -812,13 +818,26 @@ uint32_t nt_query_information_thread(Process& p, const SyscallRequest& r) {
     main_thread_of_other = !remote_thread_handle(p, r.args[0], &remote_id) && process_handle_info(p, r.args[0], &exited, &code, &pid) && pid != p.id();
   }
   if (main_thread_of_other || remote_thread_handle(p, r.args[0], &remote_id)) {      // a thread of another program: what the object knows (basic information only)
-    if (uint32_t(r.args[1]) != 0) return kInvalidInfoClass;
-    if (uint32_t(r.args[3]) < 48) return kInfoLengthMismatch;
+    const uint32_t remote_class = uint32_t(r.args[1]);
+    if (remote_class != 0 && remote_class != 20 && !(remote_class == 9 && main_thread_of_other)) return kInvalidInfoClass;
+    if (remote_class == 0 && uint32_t(r.args[3]) < 48) return kInfoLengthMismatch;
     bool exited = false;
     uint32_t code = 0;
     uint64_t owner = 0;
     uint64_t slot = r.args[0] / 4 - 1;
     if (!system_objects()->query_process(uint32_t(p.files().token(slot)), &exited, &code, &owner)) return kInvalidHandle;
+    if (remote_class == 20) {      // ThreadIsTerminated
+      if (returned != 0 && !p.write_user_u32(returned, 4)) return kAccessViolation;
+      return p.write_user_u32(r.args[2], exited ? 1u : 0u) ? kSuccess : kAccessViolation;
+    }
+    if (remote_class == 9) {      // ThreadQuerySetWin32StartAddress of a main thread: its image's entry point (SECTION_IMAGE_INFORMATION.TransferAddress)
+      IProcessRuntime::RemoteOp op;
+      op.kind = IProcessRuntime::RemoteOp::ProcessInfo;
+      uint64_t entry = 0;
+      if (!exited && p.runtime() && p.runtime()->remote_operation(owner, op) == kSuccess) for (uint32_t i = 0; i < 8; ++i) entry |= uint64_t{op.image[i]} << (8 * i);
+      if (returned != 0 && !p.write_user_u32(returned, 8)) return kAccessViolation;
+      return p.write_user_u64(r.args[2], entry) ? kSuccess : kAccessViolation;
+    }
     uint8_t info[48] = {};
     if (main_thread_of_other && p.runtime() && !exited) {      // where its TEB is
       IProcessRuntime::RemoteOp op;
@@ -861,8 +880,8 @@ uint32_t nt_query_information_thread(Process& p, const SyscallRequest& r) {
       put(16, p.id(), 8);                                                   // ClientId.UniqueProcess
       put(24, record->id, 8);                                               // ClientId.UniqueThread
       put(32, runtime ? runtime->affinity(record->id) : 1, 8);              // AffinityMask
-      put(40, uint32_t(record->priority), 4);                               // Priority
-      put(44, uint32_t(record->priority), 4);                               // BasePriority
+      put(40, uint32_t(record->current_priority != 0 ? record->current_priority : thread_priority_level(p, record->priority)), 4);      // Priority (absolute)
+      put(44, uint32_t(record->priority), 4);                               // BasePriority (relative to the class)
       size = 48;
       break;
     }
@@ -876,6 +895,8 @@ uint32_t nt_query_information_thread(Process& p, const SyscallRequest& r) {
     case 9: put(0, record->start_address, 8); size = 8; break;      // ThreadQuerySetWin32StartAddress
     case 12: put(0, p.live_threads() <= 1 ? 1 : 0, 4); size = 4; break;      // ThreadAmILastThread
     case 17: put(0, record->hidden_from_debugger ? 1 : 0, 1); size = 1; break;      // ThreadHideFromDebugger
+    case 20: put(0, record->finished ? 1 : 0, 4); size = 4; break;      // ThreadIsTerminated
+    case 33: put(2, record->ideal_processor, 1); size = 4; break;      // ThreadIdealProcessorEx: PROCESSOR_NUMBER { Group 0, Number, Reserved }
     case 35: put(0, uint32_t(record->suspend_count), 4); size = 4; break;      // ThreadSuspendCount
     default: return kInvalidInfoClass;
   }
@@ -888,6 +909,11 @@ uint32_t nt_query_information_thread(Process& p, const SyscallRequest& r) {
 // only has to name a core that exists), and hiding from a debugger (17: nothing to hide from).
 uint32_t nt_set_information_thread(Process& p, const SyscallRequest& r) {
   if (uint32_t(r.args[1]) == kThreadWow64Context) return wow64_context_information(p, r.args[0], r.args[2], uint32_t(r.args[3]), true);
+  if (uint32_t(r.args[1]) == 7) {      // ThreadEnableAlignmentFaultFixup: a BOOLEAN, checked before the handle
+    if (uint32_t(r.args[3]) != 1) [[unlikely]] return kInfoLengthMismatch;
+    uint8_t enable = 0;
+    if (r.args[2] == 0 || !p.read_user(r.args[2], ByteView(&enable, 1))) [[unlikely]] return kAccessViolation;
+  }
   if (thread_handle_lacks(p, r.args[0], uint32_t(r.args[1]) == 38 ? (0x20 | 0x400) : 0x20)) return 0xC0000022u;      // THREAD_SET_INFORMATION (THREAD_SET_LIMITED_INFORMATION is enough to name a thread)
   const uint32_t info_class = uint32_t(r.args[1]), length = uint32_t(r.args[3]);
   if (info_class == 5) {      // ThreadImpersonationToken: the thread impersonates the token (0: it stops); any thread, another program's too (the token service finds it)
@@ -926,14 +952,24 @@ uint32_t nt_set_information_thread(Process& p, const SyscallRequest& r) {
     return p.read_user(r.args[2], ByteView(in, bytes)) ? kSuccess : kAccessViolation;
   };
   switch (info_class) {
-    case 2:
-    case 3: {      // ThreadPriority, ThreadBasePriority
+    case 2: {      // ThreadPriority: the absolute level (1 .. 31) the thread runs at, until its base or its process's class is set again
       const uint32_t status = need(4);
       if (status != kSuccess) [[unlikely]] return status;
       const int32_t value = int32_t(in[0] | (uint32_t{in[1]} << 8) | (uint32_t{in[2]} << 16) | (uint32_t{in[3]} << 24));
-      if (value < -16 || value > 16) return kInvalidParameter;
+      if (value < 1 || value > 31) [[unlikely]] return kInvalidParameter;
+      if (value >= 16 && p.priority_class != 0x100) [[unlikely]] return 0xC0000061u;      // STATUS_PRIVILEGE_NOT_HELD: the realtime band, outside a realtime process (SeIncreaseBasePriorityPrivilege)
+      record->current_priority = value;
+      if (p.runtime()) p.runtime()->set_priority(record->id, value);
+      return kSuccess;
+    }
+    case 3: {      // ThreadBasePriority: relative to the process's class (THREAD_PRIORITY_IDLE -15 .. THREAD_PRIORITY_TIME_CRITICAL 15)
+      const uint32_t status = need(4);
+      if (status != kSuccess) [[unlikely]] return status;
+      const int32_t value = int32_t(in[0] | (uint32_t{in[1]} << 8) | (uint32_t{in[2]} << 16) | (uint32_t{in[3]} << 24));
+      if (value < -16 || value > 16) [[unlikely]] return kInvalidParameter;
       record->priority = value;
-      if (p.runtime()) p.runtime()->set_priority(record->id, absolute_thread_priority(p.priority_class, value));
+      record->current_priority = 0;
+      if (p.runtime()) p.runtime()->set_priority(record->id, thread_priority_level(p, value));
       return kSuccess;
     }
     case 4: {      // ThreadAffinityMask
@@ -941,14 +977,29 @@ uint32_t nt_set_information_thread(Process& p, const SyscallRequest& r) {
       if (status != kSuccess) [[unlikely]] return status;
       uint64_t mask = 0;
       for (uint32_t i = 0; i < 8; ++i) mask |= uint64_t{in[i]} << (8 * i);
+      if (mask == 0) [[unlikely]] return kInvalidParameter;
       if (mask == ~uint64_t{0}) mask = 0;      // "all processors": the thread follows the process's mask
       return p.runtime() && p.runtime()->set_affinity(record->id, mask) ? kSuccess : kInvalidParameter;
     }
-    case 13: {     // ThreadIdealProcessor
+    case 13: {     // ThreadIdealProcessor: the status is the previous ideal processor; MAXIMUM_PROCESSORS (64) only asks for it
       const uint32_t status = need(4);
       if (status != kSuccess) [[unlikely]] return status;
       const uint32_t core = in[0] | (uint32_t{in[1]} << 8) | (uint32_t{in[2]} << 16) | (uint32_t{in[3]} << 24);
-      return p.runtime() && (core < p.runtime()->processor_count() || core == 64) ? kSuccess : kInvalidParameter;      // (64, MAXIMUM_PROCESSORS: no ideal processor)
+      const uint32_t previous = record->ideal_processor;
+      if (core == 64) return previous;
+      if (!p.runtime() || core >= p.runtime()->processor_count()) [[unlikely]] return kInvalidParameter;
+      record->ideal_processor = core;
+      return previous;
+    }
+    case 7:        // ThreadEnableAlignmentFaultFixup (length and buffer checked above): the x86 cores this runs on carry out a misaligned access in hardware
+      return kSuccess;      // (the alignment-check flag is never set for a program, so fixing up is what always happens)
+    case 9: {      // ThreadQuerySetWin32StartAddress: what NtQueryInformationThread reports from now on
+      const uint32_t status = need(8);
+      if (status != kSuccess) [[unlikely]] return status;
+      uint64_t start = 0;
+      for (uint32_t i = 0; i < 8; ++i) start |= uint64_t{in[i]} << (8 * i);
+      record->start_address = start;
+      return kSuccess;
     }
     case 30: {     // ThreadGroupInformation: a GROUP_AFFINITY
       const uint32_t status = need(16);

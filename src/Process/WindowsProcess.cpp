@@ -21,6 +21,7 @@
 #include "Process/Objects.hpp"
 #include "Process/WindowsFiles.hpp"
 #include "Process/WindowsDebug.hpp"
+#include "Process/WindowsMemory.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/ByteStream.hpp"
 #include "Utility/Utf16.hpp"
@@ -282,6 +283,7 @@ static uint32_t create_user_process(Process& p, const SyscallRequest& r) {
   spec.startup.desktop = startup_desktop.view();
   spec.pid = runtime->allocate_process_id();
   if (spec.pid == 0) return kNoResources;
+  debug_forget_process(spec.pid);      // (an id that comes round again names a new program)
   spec.image = image.view();
   spec.image_path = image_path.view();
   spec.program_file = program_file.view();
@@ -408,7 +410,7 @@ static uint32_t create_user_process(Process& p, const SyscallRequest& r) {
 
 namespace {
 
-constexpr uint32_t kInvalidInfoClass = 0xC0000003u, kInfoLengthMismatch = 0xC0000004u, kPortNotSet = 0xC0000353u;
+constexpr uint32_t kInvalidInfoClass = 0xC0000003u, kInfoLengthMismatch = 0xC0000004u, kPortNotSet = 0xC0000353u, kDatatypeMisalignment = 0x80000002u;
 constexpr uint64_t kCurrentProcessHandle = ~uint64_t{0};
 
 // The Win32 priority class constants and NT's numbers for them (PROCESS_PRIORITY_CLASS.PriorityClass).
@@ -437,31 +439,41 @@ uint32_t win32_priority_class(uint32_t nt) {
 
 // The base level of each priority class (the kernel scheduler's absolute priority a THREAD_PRIORITY_NORMAL thread of that class runs at), and how a relative thread
 // priority offsets it; at the two extremes (idle, time-critical) real Windows saturates to an absolute level instead of adding an offset, which this keeps.
-int32_t absolute_thread_priority(uint32_t win32_class, int32_t relative) {
-  const bool realtime = win32_class == 0x100;
-  uint32_t base = 8;                          // NORMAL_PRIORITY_CLASS
+namespace {
+int32_t class_base_level(uint32_t win32_class) {
   switch (win32_class) {
-    case 0x40: base = 4; break;                // IDLE_PRIORITY_CLASS
-    case 0x4000: base = 6; break;               // BELOW_NORMAL_PRIORITY_CLASS
-    case 0x8000: base = 10; break;              // ABOVE_NORMAL_PRIORITY_CLASS
-    case 0x80: base = 13; break;                // HIGH_PRIORITY_CLASS
-    case 0x100: base = 24; break;               // REALTIME_PRIORITY_CLASS
-    default: break;
+    case 0x40: return 4;          // IDLE_PRIORITY_CLASS
+    case 0x4000: return 6;        // BELOW_NORMAL_PRIORITY_CLASS
+    case 0x8000: return 10;       // ABOVE_NORMAL_PRIORITY_CLASS
+    case 0x80: return 13;         // HIGH_PRIORITY_CLASS
+    case 0x100: return 24;        // REALTIME_PRIORITY_CLASS
+    default: return 8;            // NORMAL_PRIORITY_CLASS
   }
+}
+int32_t level_from_base(int32_t base, bool realtime, int32_t relative) {
   if (relative <= -15) return realtime ? 16 : 1;      // THREAD_PRIORITY_IDLE
   if (relative >= 15) return realtime ? 31 : 15;      // THREAD_PRIORITY_TIME_CRITICAL
-  int32_t level = int32_t(base) + relative;
-  if (level < 1) level = 1;
-  if (level > 31) level = 31;
+  int32_t level = base + relative;
+  level = level < 1 ? 1 : level;
+  level = level > 31 ? 31 : level;
   return level;
 }
+}  // namespace
+
+int32_t absolute_thread_priority(uint32_t win32_class, int32_t relative) {
+  return level_from_base(class_base_level(win32_class), win32_class == 0x100, relative);
+}
+int32_t process_base_level(const Process& p) { return p.base_priority != 0 ? p.base_priority : class_base_level(p.priority_class); }
+int32_t thread_priority_level(const Process& p, int32_t relative) { return level_from_base(process_base_level(p), p.priority_class == 0x100, relative); }
 
 void repriority_threads(Process& p) {
   IProcessRuntime* runtime = p.runtime();
   if (!runtime) return;
   for (uint32_t i = 0; i < Process::kMaxThreads; ++i) {
     Process::ThreadRecord* record = p.thread_at(i);
-    if (record && record->used && !record->finished) runtime->set_priority(record->id, absolute_thread_priority(p.priority_class, record->priority));
+    if (!record || !record->used || record->finished) continue;
+    record->current_priority = 0;      // (a level set directly gives way to the class's)
+    runtime->set_priority(record->id, thread_priority_level(p, record->priority));
   }
 }
 
@@ -523,6 +535,40 @@ uint32_t nt_query_information_process(Process& p, const SyscallRequest& r) {
   uint64_t returned = 0;
   if (!argument(p, r, 4, &returned)) return kAccessViolation;
   const uint32_t info_class = uint32_t(r.args[1]), length = uint32_t(r.args[3]);      // (ULONGs: the upper halves of the arguments are not defined)
+  if (info_class == 30) {      // ProcessDebugObjectHandle probes the buffer (a HANDLE, ULONG-aligned) and the ReturnLength pointer before it checks the length
+    if (length != 0) {
+      if ((r.args[2] & 3) != 0) [[unlikely]] return kDatatypeMisalignment;
+      if (!p.user_writable(r.args[2], length)) [[unlikely]] return kAccessViolation;
+    }
+    if (returned != 0 && !p.user_writable(returned, 4)) [[unlikely]] return kAccessViolation;
+    if (length != 8) [[unlikely]] return kInfoLengthMismatch;
+  }
+  // The fixed-size classes check the length first, then the buffer, then the handle (Windows answers a NULL handle with a wrong length with the
+  // length mismatch). Most tell the length they want on a mismatch; ProcessWow64Information does not.
+  enum : uint8_t { Exact, AtLeast, Counters };
+  struct Shape { uint32_t info_class, size; uint8_t rule; bool tell, probe; };
+  static constexpr Shape kShapes[] = {
+    {0, 48, Exact, true, true},    {1, 48, Exact, true, false},   {2, 48, Exact, true, true},    {3, 88, Counters, true, true},
+    {4, 32, Exact, true, true},    {7, 8, Exact, false, true},     {12, 4, Exact, true, true},    {18, 2, Exact, true, true},
+    {20, 4, AtLeast, true, true},  {21, 8, Exact, true, true},    {24, 4, Exact, true, true},    {26, 8, Exact, false, true},
+    {31, 4, Exact, true, true},    {34, 4, Exact, true, true},    {36, 4, Exact, true, true},    {37, 64, Exact, true, true},
+  };
+  {      // a class this does not know is refused before anything else is looked at
+    static constexpr uint32_t kKnown[] = {0, 1, 2, 3, 4, 7, 12, 18, 20, 21, 24, 26, 27, 30, 31, 34, 36, 37, 43, 58};
+    bool known = false;
+    for (uint32_t c : kKnown) known |= c == info_class;
+    if (!known) [[unlikely]] return kInvalidInfoClass;
+  }
+  for (const Shape& shape : kShapes) {
+    if (shape.info_class != info_class) continue;
+    const bool fits = shape.rule == Exact ? length == shape.size : shape.rule == AtLeast ? length >= shape.size : (length == 88 || length == 96);
+    if (!fits) [[unlikely]] {
+      if (shape.tell && returned != 0 && !p.write_user_u32(returned, shape.size)) return kAccessViolation;
+      return kInfoLengthMismatch;
+    }
+    if (shape.probe && r.args[2] == 0) [[unlikely]] return kAccessViolation;
+    break;
+  }
   bool child_exited = false;
   uint32_t child_code = 0;
   uint64_t child_pid = 0;
@@ -559,6 +605,35 @@ uint32_t nt_query_information_process(Process& p, const SyscallRequest& r) {
     if (used != 0 && !p.write_user(at, ConstByteView(chunk, used))) return kAccessViolation;
     return kSuccess;
   }
+  if (info_class == 30) {      // a new handle to the debug object the program is attached to; none (0, STATUS_PORT_NOT_SET) if nobody debugs it
+    const uint64_t target = self ? p.id() : child_pid;
+    uint64_t handle = 0;
+    uint32_t status = kSuccess;
+    if (debug_object_of(target) == 0) {
+      status = kPortNotSet;
+    } else {
+      handle = debug_object_handle(p, target);
+      if (handle == 0) [[unlikely]] return debug_object_of(target) == 0 ? kPortNotSet : 0xC000009Au;      // (it went meanwhile; or STATUS_INSUFFICIENT_RESOURCES: the handle table is full)
+    }
+    if (!p.write_user_u64(r.args[2], handle)) [[unlikely]] {
+      if (handle != 0) p.close_descriptor(handle / 4 - 1);
+      return kAccessViolation;
+    }
+    if (returned != 0 && !p.write_user_u32(returned, 8)) [[unlikely]] return kAccessViolation;
+    return status;
+  }
+  if (info_class == 31) {      // ProcessDebugFlags: TRUE when a debugger of the program debugs the programs it starts too
+    if (!p.write_user_u32(r.args[2], debug_inherits(self ? p.id() : child_pid) ? 1u : 0u)) [[unlikely]] return kAccessViolation;
+    if (returned != 0 && !p.write_user_u32(returned, 4)) [[unlikely]] return kAccessViolation;
+    return kSuccess;
+  }
+  if (info_class == 34) {      // ProcessExecuteFlags: data is never executable here (NX). x64 Windows refuses the class for a 64-bit program, whose DEP is always on;
+                               // a 32-bit one reads MEM_EXECUTE_OPTION_DISABLE | MEM_EXECUTE_OPTION_PERMANENT
+    if (!self || p.arch() != UserArch::X86_32) return kInvalidParameter;      // (only a program's own, as on Windows)
+    if (!p.write_user_u32(r.args[2], 0x1u | 0x8u)) [[unlikely]] return kAccessViolation;
+    if (returned != 0 && !p.write_user_u32(returned, 4)) [[unlikely]] return kAccessViolation;
+    return kSuccess;
+  }
   if (!self && child_exited && info_class == 37) return 0xC000010Au;      // STATUS_PROCESS_IS_TERMINATING
   if (!self && info_class == 7) {      // ProcessDebugPort of another program: -1 when a debugger is attached
     if (length < 8) return kInfoLengthMismatch;
@@ -591,7 +666,7 @@ uint32_t nt_query_information_process(Process& p, const SyscallRequest& r) {
     b.put(0, self ? 259 : (child_exited ? child_code : 259u), 8);      // ExitStatus (STILL_ACTIVE)
     b.put(8, self ? peb : remote_peb, 8);                               // PebBaseAddress
     b.put(16, runtime ? runtime->affinity(0) : 1, 8);                   // AffinityMask
-    b.put(24, 8, 8);                                                    // BasePriority
+    b.put(24, uint32_t(self ? process_base_level(p) : absolute_thread_priority(remote_priority, 0)), 8);      // BasePriority: the level of the priority class (or the one set)
     b.put(32, self ? p.id() : child_pid, 8);                            // UniqueProcessId
     b.put(40, self ? p.parent_id() : p.id(), 8);                        // InheritedFromUniqueProcessId
     size = 48;
@@ -606,7 +681,15 @@ uint32_t nt_query_information_process(Process& p, const SyscallRequest& r) {
     if (info_class == 24) b.put(0, 1, 4);
     else if (self && p.arch() == UserArch::X86_32) b.put(0, 1, 8);      // (asked of itself: another process's width is not known here, and reads as 64-bit)
     size = info_class == 24 ? 4 : 8;
-  } else if (!self && (info_class == 2 || info_class == 3 || info_class == 4)) {      // another program's I/O counters (none counted), memory and times
+  } else if (info_class == 1) {      // QUOTA_LIMITS: no pool or page-file quota is enforced (~0); the working-set bounds are Windows' defaults for a process
+    b.put(0, 2048, 8);               // PagedPoolLimit
+    b.put(8, 2048, 8);               // NonPagedPoolLimit
+    b.put(16, 204800, 8);            // MinimumWorkingSetSize
+    b.put(24, 1413120, 8);           // MaximumWorkingSetSize
+    b.put(32, ~uint64_t{0}, 8);      // PagefileLimit
+    b.put(40, ~uint64_t{0}, 8);      // TimeLimit
+    size = 48;
+  } else if (!self && (info_class == 2 || info_class == 3 || info_class == 4)) {      // another program's I/O counters, memory and times
     if (info_class == 3) {
       b.put(0, remote.mapped_bytes, 8);
       b.put(8, remote.mapped_bytes, 8);
@@ -618,14 +701,25 @@ uint32_t nt_query_information_process(Process& p, const SyscallRequest& r) {
       if (child_exited) b.put(8, remote_known ? remote.create_time : 0, 8);      // ExitTime (an ended program's is not kept: its start)
       b.put(24, remote.cpu_time, 8);
       size = 32;
-    } else {
+    } else {      // IO_COUNTERS
+      for (uint32_t i = 0; i < 6; ++i) b.put(i * 8, remote.io[i], 8);
       size = 48;
     }
   } else if (!self) {
     return kInvalidInfoClass;
   } else {
     switch (info_class) {
-      case 2: size = 48; break;      // IO_COUNTERS (nothing is counted)
+      case 2: {      // IO_COUNTERS: Read/Write/OtherOperationCount, Read/Write/OtherTransferCount
+        const Process::IoCounters& io = p.io_counters;
+        b.put(0, Process::counted(io.read_operations), 8);
+        b.put(8, Process::counted(io.write_operations), 8);
+        b.put(16, Process::counted(io.other_operations), 8);
+        b.put(24, Process::counted(io.read_bytes), 8);
+        b.put(32, Process::counted(io.write_bytes), 8);
+        b.put(40, Process::counted(io.other_bytes), 8);
+        size = 48;
+        break;
+      }
       case 3: {      // VM_COUNTERS_EX
         const uint64_t mapped = p.address_space() ? p.address_space()->mapped_bytes() : 0;
         const uint64_t used = p.address_space() ? p.address_space()->resident_bytes() : 0;      // (pages that were never touched take no memory)
@@ -659,8 +753,6 @@ uint32_t nt_query_information_process(Process& p, const SyscallRequest& r) {
       }
       case 21: b.put(0, runtime ? runtime->affinity(0) : 1, 8); size = 8; break;
       case 26: size = 8; break;                                         // ProcessWow64Information: not a 32-bit process
-      case 30: if (!debug_object_of(p.id())) return kPortNotSet; return 0xC0000002u;      // ProcessDebugObjectHandle
-      case 31: b.put(0, 1, 4); size = 4; break;                         // ProcessDebugFlags: inheriting
       case 36: b.put(0, uint32_t(p.id() * 2654435761u) | 1u, 4); size = 4; break;      // ProcessCookie
       default: return kInvalidInfoClass;
     }
@@ -779,8 +871,53 @@ uint32_t nt_set_information_process(Process& p, const SyscallRequest& r) {
       if (length != 2 || !p.read_user(r.args[2], ByteView(in, 2))) return length != 2 ? kInfoLengthMismatch : kAccessViolation;
       if (in[1] < 1 || in[1] > 6) return kInvalidParameter;
       p.priority_class = win32_priority_class(in[1]);
+      p.base_priority = 0;      // (the class's level again)
       repriority_threads(p);
       return kSuccess;
+    case 31: {    // ProcessDebugFlags of the program itself
+      if (length != 4) [[unlikely]] return kInfoLengthMismatch;
+      if (!p.read_user(r.args[2], ByteView(in, 4))) [[unlikely]] return kAccessViolation;
+      debug_set_inherit(p.id(), (in[0] | in[1] | in[2] | in[3]) != 0);
+      return kSuccess;
+    }
+    case 5: {     // ProcessBasePriority: a base level (KPRIORITY 1 .. 31) for the process's threads; raising it needs SeIncreaseBasePriorityPrivilege, which a program
+                  // does not hold
+      if (length != 4) [[unlikely]] return kInfoLengthMismatch;
+      if (!p.read_user(r.args[2], ByteView(in, 4))) [[unlikely]] return kAccessViolation;
+      const int32_t level = int32_t(in[0] | (uint32_t{in[1]} << 8) | (uint32_t{in[2]} << 16) | (uint32_t{in[3]} << 24));
+      if (level < 1 || level > 31) [[unlikely]] return kInvalidParameter;
+      if (level > process_base_level(p)) [[unlikely]] return 0xC0000061u;      // STATUS_PRIVILEGE_NOT_HELD
+      p.base_priority = level;
+      repriority_threads(p);
+      return kSuccess;
+    }
+    case 41: {    // ProcessThreadStackAllocation: reserves a stack and gives back its base. PROCESS_STACK_ALLOCATION_INFORMATION { ReserveSize, ZeroBits, StackBase },
+                  // or the _EX form, which puts PreferredNode and three reserved ULONGs (zero) before it
+      if (length != 24 && length != 40) [[unlikely]] return kInfoLengthMismatch;
+      uint8_t raw[40] = {};
+      if (!p.read_user(r.args[2], ByteView(raw, length))) [[unlikely]] return kAccessViolation;
+      const uint32_t at = length == 40 ? 16 : 0;
+      if (length == 40) {
+        uint32_t node = 0, reserved = 0;
+        for (uint32_t i = 0; i < 4; ++i) { node |= uint32_t{raw[i]} << (8 * i); reserved |= raw[4 + i] | raw[8 + i] | raw[12 + i]; }
+        if (reserved != 0 || (node != 0 && node != 0xFFFFFFFFu)) [[unlikely]] return kInvalidParameter;      // (one NUMA node, 0; NUMA_NO_PREFERRED_NODE)
+      }
+      uint64_t reserve = 0, zero_bits = 0;
+      for (uint32_t i = 0; i < 8; ++i) { reserve |= uint64_t{raw[at + i]} << (8 * i); zero_bits |= uint64_t{raw[at + 8 + i]} << (8 * i); }
+      if (reserve == 0) [[unlikely]] return kInvalidParameter;
+      uint64_t base = 0;
+      const uint32_t status = reserve_user_memory(p, reserve, zero_bits, &base);
+      if (status != kSuccess) [[unlikely]] return status;
+      if (!p.write_user_u64(r.args[2] + at + 16, base)) [[unlikely]] {
+        free_user_memory(p, base);
+        return kAccessViolation;
+      }
+      return kSuccess;
+    }
+    case 34:      // ProcessExecuteFlags: DEP cannot be turned off (x64 Windows refuses the class for a 64-bit program; a 32-bit one's is permanent)
+      if (p.arch() != UserArch::X86_32) return kInvalidParameter;
+      if (length != 4) [[unlikely]] return kInfoLengthMismatch;
+      return 0xC0000022u;      // STATUS_ACCESS_DENIED: MEM_EXECUTE_OPTION_PERMANENT
     case 21: {    // ProcessAffinityMask
       if (length != 8 || !p.read_user(r.args[2], ByteView(in, 8))) return length != 8 ? kInfoLengthMismatch : kAccessViolation;
       uint64_t mask = 0;

@@ -1048,12 +1048,12 @@ bool Task::set_affinity(uint64_t thread_id, uint64_t mask) {
     process_mask = mask;
     return true;
   }
-  if (thread_id == 0) {      // the process's mask: a thread that follows it takes it; one with a mask of its own keeps what is left of that (or takes it if nothing is)
-    if (!(mask & online)) return false;
+  if (thread_id == 0) {      // the process's mask (as Windows: only processors that exist, at least one): every thread takes it, a mask of its own included
+    if (mask == 0 || (mask & ~online) != 0) [[unlikely]] return false;
     process_mask = mask;
     for (UserThread* t = threads; t; t = t->next) {
-      if (t->affinity_explicit && (t->core_mask & mask & online)) t->core_mask &= mask;
-      else { t->core_mask = mask; t->affinity_explicit = false; }
+      t->core_mask = mask;
+      t->affinity_explicit = false;
       if (t->spawned && t->thread && !t->joined && !t->finished) set_thread_core_mask(t->thread, t->core_mask);
     }
     return true;
@@ -1063,9 +1063,10 @@ bool Task::set_affinity(uint64_t thread_id, uint64_t mask) {
   if (mask == 0) {      // no mask: back to following the process's
     t->core_mask = process_mask;
     t->affinity_explicit = false;
-  } else {
-    if (!(mask & online)) return false;
-    t->core_mask = mask;
+  } else {      // a thread runs only where its process may: the mask is what it shares with the process's, and has to share something
+    const uint64_t allowed = mask & process_mask & online;
+    if (allowed == 0) [[unlikely]] return false;
+    t->core_mask = allowed;
     t->affinity_explicit = true;
   }
   if (t->spawned && t->thread && !t->joined && !t->finished) set_thread_core_mask(t->thread, t->core_mask);
@@ -1134,6 +1135,41 @@ uint32_t Task::list_threads(uint64_t pid, ThreadEntry* out, uint32_t capacity) {
   const uint32_t n = usermode::thread_snapshot(pid, out, capacity);
   mutex.lock();
   return n;
+}
+
+// (main.cpp: where the firmware loaded the kernel, how big the image is and what its PE header says; weak, for the builds whose start code does not record them)
+extern "C" uint64_t g_image_base __attribute__((weak));
+extern "C" uint64_t g_image_size __attribute__((weak));
+extern "C" uint64_t g_image_default_base __attribute__((weak));
+extern "C" uint32_t g_image_checksum __attribute__((weak));
+extern "C" uint32_t g_image_timestamp __attribute__((weak));
+
+bool Task::kernel_image(KernelImage* out) {
+  if (&g_image_base == nullptr || &g_image_size == nullptr || g_image_base == 0 || g_image_size == 0) [[unlikely]] return false;
+  *out = KernelImage();
+  out->base = g_image_base;
+  out->size = g_image_size;
+  if (&g_image_default_base != nullptr) out->default_base = g_image_default_base;
+  if (&g_image_checksum != nullptr) out->checksum = g_image_checksum;
+  if (&g_image_timestamp != nullptr) out->timestamp = g_image_timestamp;
+  return true;
+}
+
+bool Task::processor_times(uint32_t index, uint64_t* idle, uint64_t* busy) {
+  *idle = *busy = 0;
+  const uint64_t online = online_core_mask();
+  uint32_t seen = 0;
+  for (uint32_t core = 0; core < 64; ++core) {
+    if (!((online >> core) & 1)) continue;
+    if (seen++ != index) continue;
+    kernel::CoreInfo info;
+    if (!kernel::core_info(core, &info)) [[unlikely]] return false;
+    const uint64_t hundred_ns_per_tick = 10000000ull / (tick_rate() ? tick_rate() : 1);
+    *idle = info.idle_ticks * hundred_ns_per_tick;
+    *busy = info.busy_ticks * hundred_ns_per_tick;
+    return true;
+  }
+  return false;
 }
 
 uint32_t Task::list_modules(uint64_t pid, ModuleEntry* out, uint32_t capacity) {
@@ -1739,12 +1775,20 @@ void report() {
 
 uint32_t thread_snapshot(uint64_t pid, process::IProcessRuntime::ThreadEntry* out, uint32_t capacity) {
   uint64_t ids[process::Process::kMaxThreads], starts[process::Process::kMaxThreads];
+  uint64_t tebs[process::Process::kMaxThreads] = {}, stack_bases[process::Process::kMaxThreads] = {}, stack_limits[process::Process::kMaxThreads] = {};
   int32_t priorities[process::Process::kMaxThreads];
   uint32_t n = 0;
   if (Task* task = pin_task(pid)) {
     {
       ScopedMutex hold(task->mutex);
-      n = task->program.process()->thread_snapshot(ids, starts, priorities, process::Process::kMaxThreads);
+      process::Process& process = *task->program.process();
+      n = process.thread_snapshot(ids, starts, priorities, process::Process::kMaxThreads);
+      for (uint32_t i = 0; i < n; ++i) {      // the TEB, and the stack its NT_TIB names (StackBase at 8, StackLimit at 16)
+        const process::Process::ThreadRecord* record = process.find_thread(ids[i]);
+        if (!record || record->teb == 0) continue;
+        tebs[i] = record->teb;
+        if (!process.read_user_u64(record->teb + 8, &stack_bases[i]) || !process.read_user_u64(record->teb + 16, &stack_limits[i])) stack_bases[i] = stack_limits[i] = 0;
+      }
     }
     unpin(task);
   }
@@ -1752,6 +1796,7 @@ uint32_t thread_snapshot(uint64_t pid, process::IProcessRuntime::ThreadEntry* ou
   for (uint32_t i = 0; i < n; ++i) {
     out[i] = process::IProcessRuntime::ThreadEntry();
     out[i].id = ids[i]; out[i].start_address = starts[i]; out[i].priority = priorities[i];
+    out[i].teb = tebs[i]; out[i].stack_base = stack_bases[i]; out[i].stack_limit = stack_limits[i];
   }
   return n;
 }

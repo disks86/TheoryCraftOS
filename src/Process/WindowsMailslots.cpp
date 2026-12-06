@@ -41,7 +41,6 @@ uint64_t mode_bits(uint32_t options) { return ((options & 0x30) == 0 ? kAsyncBit
 // A handle of the mailslot file system itself (CreateFile("\\.\mailslot"): \Device\Mailslot; with kRootBit its root directory, \Device\Mailslot\): no object id.
 // It can be queried (its name, FileAccessInformation ...) but holds no messages: reads, writes and the mailslot classes are STATUS_INVALID_DEVICE_REQUEST.
 constexpr uint64_t kRootBit = 1ull << 36;
-constexpr uint32_t kInvalidDeviceRequest = 0xC0000010u;
 bool token_is_device(uint64_t token) { return (token & kDeviceBit) != 0; }
 uint64_t make_token(uint32_t id, bool is_writer) { return id | (is_writer ? kWriterBit : 0); }
 uint32_t token_id(uint64_t token) { return uint32_t(token); }

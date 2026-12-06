@@ -503,7 +503,6 @@ class ObjectManager {
   uint32_t reserve_take(uint32_t id);      // (kind Reserve) see Objects.cpp
   uint32_t reserve_type(uint32_t id);      // a reserve object's MEMORY_RESERVE_TYPE (0 a user APC, 1 an I/O completion); ~0u if `id` is no reserve object
   void reserve_give_back(uint32_t id);
-  uint32_t reserve_type(uint32_t id);      // the MEMORY_RESERVE_OBJECT_TYPE a reserve object was made as (0 user APC, 1 I/O completion); 0 if `id` is none
   uint32_t query_timer(uint32_t id, uint64_t* remaining_ns, bool* signaled);
   // The timers that fired for `thread` since it asked (the lock must be held). Their routines are returned in `out`; the number in *count.
   void take_timer_apcs_locked(uint64_t thread, TimerApc* out, uint32_t capacity, uint32_t* count);

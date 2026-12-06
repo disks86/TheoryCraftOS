@@ -2098,11 +2098,6 @@ void ObjectManager::reserve_give_back(uint32_t id) {
   Object* o = at(id);
   if (o && o->kind == ObjectKind::Reserve) o->signaled = false;
 }
-uint32_t ObjectManager::reserve_type(uint32_t id) {
-  Locked hold(sync_);
-  Object* o = at(id);
-  return o && o->kind == ObjectKind::Reserve ? uint32_t(o->maximum) : 0;
-}
 
 uint32_t ObjectManager::cancel_timer(uint32_t id, bool* was_signaled) {
   Locked hold(sync_);
