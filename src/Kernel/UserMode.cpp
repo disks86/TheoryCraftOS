@@ -925,12 +925,13 @@ bool Task::get_context(uint64_t id, process::X86Context* out) {
   if (!t->spawned) {      // it has not run yet: its registers are the ones it will start with
     if (t->start_context_set) { *out = t->saved; return true; }
     *out = process::X86Context();
-    out->rflags = 0x202;      // (interrupts on, and bit 1, which is always set: what the thread starts with)
+    const bool narrow = program.process()->arch() == process::UserArch::X86_32;      // (the registers it starts with: see the start of a thread)
+    // Interrupts on. A 64-bit thread that has not run is reported with 0x200, as x64 Windows gives it; a 32-bit one with bit 1 (always set) as well, as WoW64 gives it.
+    out->rflags = narrow ? 0x202 : 0x200;
     out->fpu[0] = 0x7F; out->fpu[1] = 0x02;      // the x87 control word, 0x27F
     out->fpu[24] = 0x80; out->fpu[25] = 0x1F;    // MXCSR, 0x1F80
     out->rip = t->start.entry;
     out->gpr[process::X86Context::kRsp] = t->start.stack_pointer;
-    const bool narrow = program.process()->arch() == process::UserArch::X86_32;      // (the registers it starts with: see the start of a thread)
     out->gpr[narrow ? process::X86Context::kRax : process::X86Context::kRcx] = t->start.argument;
     out->gpr[narrow ? process::X86Context::kRbx : process::X86Context::kRdx] = t->start.argument2;
     return true;

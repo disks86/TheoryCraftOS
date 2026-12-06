@@ -887,9 +887,9 @@ static NTSTATUS lznt1_decompress(UCHAR *dst, ULONG dst_size, UCHAR *src, ULONG s
                 memcpy(dst_cur, workspace + offset, block_size);
                 dst_cur += block_size;
             }
-            else
+            else if (ptr - workspace < offset)
             {
-                /* the offset is behind the data of the chunk: the rest of the chunk is padding */
+                /* the offset is past the chunk's data: Windows gives the rest of its 4 KB as padding (an offset at the very end of the data gives nothing) */
                 block_size = min(0x1000 - offset, dst_end - dst_cur);
                 memset(dst_cur, 0, block_size);
                 dst_cur += block_size;

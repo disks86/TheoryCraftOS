@@ -3217,13 +3217,31 @@ uint32_t ObjectManager::object_key(char tag, uint32_t id, char (&out)[16]) {
   return n;
 }
 
+uint32_t ObjectManager::pipe_security_key(StringView name, char* out, uint32_t capacity) {
+  if (name.empty() || name.size() > capacity - 3 || capacity < 3) [[unlikely]] return 0;
+  out[0] = '\x01';
+  out[1] = 'P';
+  out[2] = ':';
+  for (uint64_t i = 0; i < name.size(); ++i) out[3 + i] = name[i];
+  return uint32_t(name.size() + 3);
+}
+
 void ObjectManager::forget_object_security_locked(uint32_t id) {
   if (!security_) return;
-  for (const char tag : {'t', 's'}) {
+  for (const char tag : {'t', 's', 'n'}) {      // ('n': an anonymous pipe's)
     char key[16];
     const uint32_t n = object_key(tag, id, key);
     for (uint32_t i = 0; i < kMaxSecurity; ++i) if (security_[i].used && same_name(security_[i].path, security_[i].path_size, StringView(key, n))) security_erase_locked(security_[i]);
   }
+  // The last instance of a named pipe: the pipe's descriptor goes with it.
+  const Object* gone = at(id);
+  if (!gone || gone->kind != ObjectKind::Pipe || gone->name_size == 0) return;
+  const StringView name(gone->name, gone->name_size);
+  for (const Object& o : objects_) if (&o != gone && o.kind == ObjectKind::Pipe && o.name_size != 0 && same_name(o.name, o.name_size, name)) return;
+  char key[kNameBytes + 3];
+  const uint32_t n = pipe_security_key(name, key, sizeof(key));
+  if (n == 0) return;
+  for (uint32_t i = 0; i < kMaxSecurity; ++i) if (security_[i].used && same_name(security_[i].path, security_[i].path_size, StringView(key, n))) security_erase_locked(security_[i]);
 }
 
 }  // namespace process

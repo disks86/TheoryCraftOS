@@ -352,24 +352,47 @@ EXPORT BOOLEAN NTAPI RtlIsNameInExpression(const UNICODE_STRING *expression, con
 EXPORT BOOLEAN NTAPI RtlIsNameInUnUpcasedExpression(const UNICODE_STRING *expression, const UNICODE_STRING *name, BOOLEAN ignore_case, WCHAR *upcase_table) {
   return RtlIsNameInExpression(expression, name, ignore_case, upcase_table);
 }
-/* A name that fits the 8.3 scheme: up to 8 characters, a dot, up to 3, nothing that is not allowed in a short name; `spaces` says whether it has any. */
+/* A name that fits the 8.3 scheme: up to 8 characters, a dot, up to 3, nothing that is not allowed in a short name. As Windows: the name is first made upper-case OEM in
+   `oem` (or a buffer of 12 of its own), which fails for more than 12 characters; "." and ".." are legal, any other leading dot is not; a space may not start or end the
+   name or stand before the dot; `spaces` (whether the name has any) is written only for a legal name. */
 EXPORT BOOLEAN NTAPI RtlIsNameLegalDOS8Dot3(const UNICODE_STRING *name, PANSI_STRING oem, PBOOLEAN spaces) {
-  BOOLEAN has_spaces = FALSE;
-  USHORT dot = 0xFFFF;
-  const USHORT n = name->Length / 2;
-  if (n == 0 || n > 12) return FALSE;
-  for (USHORT i = 0; i < n; ++i) {
-    const WCHAR c = name->Buffer[i];
-    if (c >= 0x80 || c < 0x20 || c == '"' || c == '*' || c == '+' || c == ',' || c == '/' || c == ':' || c == ';' || c == '<' || c == '=' || c == '>' || c == '?' || c == '[' || c == '\\' || c == ']' || c == '|') return FALSE;
-    if (c == ' ') has_spaces = TRUE;
-    if (c == '.') { if (dot != 0xFFFF) return FALSE; dot = i; }
+  static const char illegal[] = "*?<>|\"+=,;[]:/\\\345";
+  char own[12];
+  ANSI_STRING own_string;
+  if (!oem) {
+    own_string.Length = 0; own_string.MaximumLength = sizeof(own); own_string.Buffer = own;
+    oem = &own_string;
   }
-  if (name->Buffer[0] == '.' && !(n == 1 || (n == 2 && name->Buffer[1] == '.'))) return FALSE;
-  if (dot == 0xFFFF) { if (n > 8) return FALSE; }
-  else if (dot > 8 || n - dot - 1 > 3 || (dot == n - 1 && n > 2)) return FALSE;
-  if (spaces) *spaces = has_spaces;
-  if (oem && oem->Buffer && oem->MaximumLength >= n) { for (USHORT i = 0; i < n; ++i) oem->Buffer[i] = (char)RtlUpcaseUnicodeChar(name->Buffer[i]); oem->Length = n; }
-  return !has_spaces || TRUE;
+  if (RtlUpcaseUnicodeStringToCountedOemString(oem, name, FALSE) != STATUS_SUCCESS) return FALSE;
+  const USHORT n = oem->Length;
+  const char *s = oem->Buffer;
+  if (n > 12) return FALSE;
+  if (n > 0 && s[0] == '.') {
+    if (n != 1 && (n != 2 || s[1] != '.')) return FALSE;
+    if (spaces) *spaces = FALSE;
+    return TRUE;
+  }
+  BOOLEAN got_space = FALSE;
+  int dot = -1;
+  for (USHORT i = 0; i < n; ++i) {
+    const char c = s[i];
+    if (c == ' ') {
+      if (!i || i == n - 1 || s[i + 1] == '.') return FALSE;
+      got_space = TRUE;
+    } else if (c == '.') {
+      if (dot != -1) return FALSE;
+      dot = i;
+    } else {
+      for (const char *q = illegal; *q; ++q) if (*q == c) return FALSE;
+    }
+  }
+  if (dot == -1) {
+    if (n > 8) return FALSE;
+  } else if (dot > 8 || n - dot > 4 || dot == n - 1) {
+    return FALSE;
+  }
+  if (spaces) *spaces = got_space;
+  return TRUE;
 }
 
 /* ---- the frames of the TEB, the last status, the processor ---- */

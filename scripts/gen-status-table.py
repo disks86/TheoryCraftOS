@@ -24,12 +24,24 @@ root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 inc = os.path.join(root, "tests", "windows", "wine", "include")
 text = open(os.path.join(root, "tests", "windows", "wine", "ntdll", "error.c")).read()
 pairs = []
-for m in re.finditer(r"^\s*cmp[234]?\(\s*(STATUS_\w+)\s*,\s*(\w+)", text, re.M):
+# (every code the test names: STATUS_*, and the RPC_NT_*, DBG_*, EPT_NT_*, SEC_E_*, CRYPT_E_*, TRUST_E_* ones it maps too)
+for m in re.finditer(r"^\s*cmp[234]?\(\s*([A-Z][A-Z0-9_]*)\s*,\s*(\w+)", text, re.M):
     pairs.append((m.group(1), m.group(2)))
 values = {}
-for header in ("ntstatus.h", "winerror.h"):
-    for m in re.finditer(r"^#define\s+(\w+)\s+\(?(?:\(\w+\)\s*)?(0x[0-9A-Fa-f]+|\d+)\)?[Ll]?\s*(?:/\*.*)?$", open(os.path.join(inc, header), errors="replace").read(), re.M):
+aliases = {}
+for header in ("ntstatus.h", "winerror.h", "rpcnterr.h"):
+    for m in re.finditer(r"^#define\s+(\w+)\s+([A-Z][A-Z0-9_]+)\s*(?:/\*.*)?$", open(os.path.join(inc, header), errors="replace").read(), re.M):
+        aliases.setdefault(m.group(1), m.group(2))      # (rpcnterr.h: RPC_X_INVALID_PIPE_OPERATION is RPC_X_WRONG_PIPE_ORDER)
+for header in ("ntstatus.h", "winerror.h", "rpcnterr.h"):
+    # ((NTSTATUS) 0x...), plain numbers, and winerror.h's _HRESULT_TYPEDEF_(0x...L) and _NDIS_ERROR_TYPEDEF_(0x...)
+    for m in re.finditer(r"^#define\s+(\w+)\s+(?:_[A-Z]+(?:_[A-Z]+)*_TYPEDEF_)?\(?(?:\(\w+\)\s*)?(0x[0-9A-Fa-f]+|\d+)[Ll]?\)?[Ll]?\s*(?:/\*.*)?$", open(os.path.join(inc, header), errors="replace").read(), re.M):
         values.setdefault(m.group(1), int(m.group(2), 0))
+for name, target in aliases.items():
+    seen = set()
+    while target in aliases and target not in values and target not in seen:
+        seen.add(target)
+        target = aliases[target]
+    if target in values: values.setdefault(name, values[target])
 table = {}
 for status, error in pairs:
     if status in values and error in values:

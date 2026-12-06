@@ -338,6 +338,9 @@ class ObjectManager {
   uint32_t security_size(StringView path);      // the size of the descriptor kept, 0 if none
   static constexpr uint32_t kMaxSecurityBlob = 16384, kMaxSecurityBytes = 4u << 20;      // the longest blob, and all of them together
   static uint32_t object_key(char tag, uint32_t id, char (&out)[16]);      // the key of an object's blob: 't' its token, 's' its security descriptor
+  // The key of the security descriptor of a named pipe: one for every instance of the name (Windows keeps it with the pipe, not the instance), kept until the last
+  // instance is gone. `out` needs kNameBytes + 3 bytes; the key's length.
+  static uint32_t pipe_security_key(StringView name, char* out, uint32_t capacity);
   void security_move(StringView from, StringView to);       // the node (and what is below it) was renamed
   void security_forget(StringView path);                    // the node is gone
 

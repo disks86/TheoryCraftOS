@@ -124,7 +124,7 @@ EXPORT NTSTATUS NTAPI RtlDeriveCapabilitySidsFromName(UNICODE_STRING *name, PVOI
   sid->IdentifierAuthority = app_authority;
   sid->SubAuthorityCount = 2 + 8;
   sid->SubAuthority[0] = 3;      /* SECURITY_BATCH_RID */
-  sid->SubAuthority[1] = 1;      /* SECURITY_CAPABILITY_APP_RID */
+  sid->SubAuthority[1] = 0x400;      /* SECURITY_CAPABILITY_APP_RID */
   memcpy(sid->SubAuthority + 2, hash, sizeof(hash));
   sid = group_in;
   sid->Revision = 1;

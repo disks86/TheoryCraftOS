@@ -856,184 +856,340 @@ EXPORT NTSTATUS NTAPI RtlExpandEnvironmentStrings_U(PWSTR env, const UNICODE_STR
 
 #define IS_SEP(c) ((c) == '\\' || (c) == '/')
 EXPORT ULONG NTAPI RtlDetermineDosPathNameType_U(PCWSTR path) {
-  if (!path || !path[0]) return 0;      /* UNKNOWN */
   if (IS_SEP(path[0])) {
-    if (!IS_SEP(path[1])) return 4;      /* ROOTED */
-    if (path[2] != '.' && path[2] != '?') return 1;      /* UNC_ABSOLUTE */
-    if (IS_SEP(path[3])) return 6;      /* LOCAL_DEVICE */
-    if (!path[3]) return 7;      /* ROOT_LOCAL_DEVICE */
-    return 1;
+    if (!IS_SEP(path[1])) return 4;      /* ROOTED: \foo */
+    if (path[2] != '.' && path[2] != '?') return 1;      /* UNC_ABSOLUTE: \\foo */
+    if (IS_SEP(path[3])) return 6;      /* LOCAL_DEVICE: \\.\foo, \\?\foo */
+    if (path[3]) return 1;      /* \\.foo is a server name */
+    return 7;      /* ROOT_LOCAL_DEVICE: \\. */
   }
-  if (path[0] && path[1] == ':') return IS_SEP(path[2]) ? 2 : 3;      /* DRIVE_ABSOLUTE / DRIVE_RELATIVE */
-  return 5;      /* RELATIVE */
+  if (!path[0] || path[1] != ':') return 5;      /* RELATIVE (an empty name too) */
+  return IS_SEP(path[2]) ? 2 : 3;      /* DRIVE_ABSOLUTE c:\foo / DRIVE_RELATIVE c:foo */
 }
 EXPORT ULONG NTAPI RtlDetermineDosPathNameType_Ustr(const UNICODE_STRING *path) {
   WCHAR tmp[8] = {0};
   for (unsigned i = 0; i < 4 && i < path->Length / 2u; ++i) tmp[i] = path->Buffer[i];
   return RtlDetermineDosPathNameType_U(tmp);
 }
-static void current_directory(WCHAR *out, ULONG capacity) {      /* with a trailing backslash */
-  const RTL_USER_PROCESS_PARAMETERS *p = NtCurrentPeb()->ProcessParameters;
-  ULONG n = 0;
-  if (p && p->CurrentDirectoryPath.Buffer) {
-    n = p->CurrentDirectoryPath.Length / 2;
-    if (n >= capacity) n = capacity - 1;
-    memcpy(out, p->CurrentDirectoryPath.Buffer, n * 2);
-  } else {
-    static const WCHAR root[] = {'C', ':', '\\'};
-    n = 3;
-    memcpy(out, root, 6);
-  }
-  if (n && !IS_SEP(out[n - 1]) && n + 1 < capacity) out[n++] = '\\';
-  out[n] = 0;
+EXPORT ULONG NTAPI RtlIsDosDeviceName_U(PCWSTR name);
+EXPORT BOOLEAN NTAPI RtlDoesFileExists_U(PCWSTR path);
+static SIZE_T dos_wcslen(const WCHAR *s) { SIZE_T n = 0; while (s[n]) ++n; return n; }
+/* Past "\\server\share\" of a UNC name (any separators). */
+static const WCHAR *skip_unc_prefix(const WCHAR *p) {
+  p += 2;
+  while (*p && !IS_SEP(*p)) ++p;
+  while (IS_SEP(*p)) ++p;
+  while (*p && !IS_SEP(*p)) ++p;
+  while (IS_SEP(*p)) ++p;
+  return p;
 }
-/* The canonical form of a DOS path in `out` (backslashes, no "." or ".." parts, no repeated separators); returns the length in characters. */
-static ULONG canonical_path(const WCHAR *path, WCHAR *out, ULONG capacity, ULONG *file_part) {
-  WCHAR work[1024];
-  ULONG n = 0;
-  const ULONG type = RtlDetermineDosPathNameType_U(path);
-  ULONG prefix = 0;      /* characters of `work` that ".." must not remove */
-  if (type == 6 || type == 7) {
-    /* \\.\ and \\?\ names are taken as they are (with the slashes made into backslashes) */
-    for (; path[n] && n < 1000; ++n) work[n] = path[n] == '/' ? '\\' : path[n];
-    work[n] = 0;
-    if (file_part) *file_part = 0;
-    if (n + 1 > capacity) return n + 1;
-    memcpy(out, work, (n + 1) * 2);
-    return n;
-  }
-  const WCHAR *rest = path;
-  if (type == 1) {
-    work[n++] = '\\'; work[n++] = '\\';
-    rest += 2;
-    int slashes = 0;
-    while (*rest && slashes < 2) {      /* server and share */
-      if (IS_SEP(*rest)) { ++slashes; if (slashes < 2) work[n++] = '\\'; else break; ++rest; while (IS_SEP(*rest)) ++rest; continue; }
-      work[n++] = *rest++;
-    }
-    prefix = n;
-  } else if (type == 2) {
-    work[n++] = path[0]; work[n++] = ':'; work[n++] = '\\';
-    rest += 3;
-    prefix = n;
-  } else if (type == 3) {
-    WCHAR cwd[260];
-    current_directory(cwd, 260);
-    if (rtl_upcase(cwd[0]) == rtl_upcase(path[0]) && cwd[1] == ':') {
-      for (ULONG k = 0; cwd[k] && n < 600; ++k) work[n++] = cwd[k];
-    } else {
-      work[n++] = path[0]; work[n++] = ':'; work[n++] = '\\';
-    }
-    prefix = 3;
-    rest += 2;
-  } else if (type == 4) {
-    WCHAR cwd[260];
-    current_directory(cwd, 260);
-    if (cwd[1] == ':') { work[n++] = cwd[0]; work[n++] = ':'; }
-    work[n++] = '\\';
-    prefix = n;
-    rest += 1;
-  } else {
-    WCHAR cwd[260];
-    current_directory(cwd, 260);
-    for (ULONG k = 0; cwd[k] && n < 600; ++k) work[n++] = cwd[k];
-    prefix = cwd[1] == ':' ? 3 : 1;
-  }
-  /* the rest: components */
-  while (*rest) {
-    while (IS_SEP(*rest)) ++rest;
-    if (!*rest) break;
-    const WCHAR *start = rest;
-    while (*rest && !IS_SEP(*rest)) ++rest;
-    const ULONG len = (ULONG)(rest - start);
-    if (len == 1 && start[0] == '.') continue;
-    if (len == 2 && start[0] == '.' && start[1] == '.') {
-      if (n > prefix) {
-        --n;      /* the trailing backslash */
-        while (n > prefix && work[n - 1] != '\\') --n;
+/* Windows' canonical form, in place, of the part of `path` after `mark` characters (which ".." never removes): backslashes, no repeated separators, "." and ".."
+ * resolved, a trailing dot of each directory name dropped, and trailing spaces and dots of the whole name trimmed. */
+static void collapse_path(WCHAR *path, SIZE_T mark) {
+  WCHAR *p, *next;
+  for (p = path; *p; ++p) if (*p == '/') *p = '\\';
+  next = path + (mark > 1 ? mark : 1);
+  for (p = next; *p; ++p) if (*p != '\\' || next[-1] != '\\') *next++ = *p;
+  *next = 0;
+  WCHAR *const base = path + mark;
+  p = base;
+  while (*p) {
+    if (*p == '.') {
+      if (p[1] == '\\') {      /* .\ */
+        next = p + 2;
+        memmove(p, next, (dos_wcslen(next) + 1) * sizeof(WCHAR));
+        continue;
       }
-      continue;
+      if (!p[1]) {      /* a final . */
+        if (p > base) --p;
+        *p = 0;
+        continue;
+      }
+      if (p[1] == '.' && p[2] == '\\') {      /* ..\ */
+        next = p + 3;
+        if (p > base) {
+          --p;
+          while (p > base && p[-1] != '\\') --p;
+        }
+        memmove(p, next, (dos_wcslen(next) + 1) * sizeof(WCHAR));
+        continue;
+      }
+      if (p[1] == '.' && !p[2]) {      /* a final .. */
+        if (p > base) {
+          --p;
+          while (p > base && p[-1] != '\\') --p;
+          if (p > base) --p;
+        }
+        *p = 0;
+        continue;
+      }
     }
-    if (n && work[n - 1] != '\\' && n < 1000) work[n++] = '\\';
-    for (ULONG k = 0; k < len && n < 1000; ++k) work[n++] = start[k];
-    if (*rest && n < 1000) work[n++] = '\\';
+    while (*p && *p != '\\') ++p;      /* the next component */
+    if (*p == '\\') {
+      if (p > base && p[-1] == '.') memmove(p - 1, p, (dos_wcslen(p) + 1) * sizeof(WCHAR));      /* "dir.\" is "dir\" */
+      else ++p;
+    }
   }
-  /* a path that ends in a separator keeps it; a drive or share root is "X:\" */
-  const WCHAR *last = path;
-  while (*last) ++last;
-  const int ends_in_sep = last > path && IS_SEP(last[-1]);
-  if (ends_in_sep && n && work[n - 1] != '\\') work[n++] = '\\';
-  if (!ends_in_sep && n > prefix && work[n - 1] == '\\') --n;
-  work[n] = 0;
-  if (file_part) {
-    ULONG k = n;
-    while (k > 0 && work[k - 1] != '\\') --k;
-    *file_part = (n > prefix && !ends_in_sep && k < n) ? k : 0;
-  }
-  if (n + 1 > capacity) return n + 1;
-  memcpy(out, work, (n + 1) * 2);
-  return n;
+  while (p > base && (p[-1] == ' ' || p[-1] == '.')) --p;
+  *p = 0;
 }
+/* The current directory (DosPath of the process parameters), always ending in a backslash; heap memory the caller frees. */
+static WCHAR *current_directory_copy(SIZE_T *chars) {
+  const RTL_USER_PROCESS_PARAMETERS *pp = NtCurrentPeb()->ProcessParameters;
+  SIZE_T n = pp && pp->CurrentDirectoryPath.Buffer ? pp->CurrentDirectoryPath.Length / 2 : 0;
+  WCHAR *out = rtl_alloc((n + 4) * sizeof(WCHAR));
+  if (!out) return NULL;
+  if (n) memcpy(out, pp->CurrentDirectoryPath.Buffer, n * sizeof(WCHAR));
+  else { out[0] = 'C'; out[1] = ':'; out[2] = '\\'; n = 3; }
+  if (!IS_SEP(out[n - 1])) out[n++] = '\\';
+  out[n] = 0;
+  *chars = n;
+  return out;
+}
+/* RtlGetFullPathName_U without the device names: the full name in `buffer` (`size` bytes) and its length in bytes, the bytes needed with the end mark if it does not
+ * fit, or 0 for a name that is only spaces. */
+static ULONG full_path_helper(const WCHAR *name, WCHAR *buffer, ULONG size) {
+  const WCHAR *p = name;
+  while (*p == ' ') ++p;
+  if (!*p) return 0;
+  SIZE_T cd_len = 0;
+  WCHAR *cd = current_directory_copy(&cd_len);
+  if (!cd) return 0;
+  WCHAR tmp[4];
+  WCHAR *env_value = NULL;
+  const WCHAR *ins = NULL;
+  SIZE_T ins_len = 0, mark = 0, dep = 0;
+  switch (RtlDetermineDosPathNameType_U(name)) {
+  case 1:      /* \\server\share */
+    mark = (SIZE_T)(skip_unc_prefix(name) - name);
+    break;
+  case 6:      /* \\.\foo */
+    mark = 4;
+    break;
+  case 2:      /* c:\foo: the drive letter as it is (so that "/" after it becomes "\") */
+    tmp[0] = name[0];
+    ins = tmp; ins_len = 1; dep = 1; mark = 3;
+    break;
+  case 3:      /* c:foo */
+    dep = 2;
+    if (RtlUpcaseUnicodeChar(name[0]) != RtlUpcaseUnicodeChar(cd[0]) || cd[1] != ':') {
+      /* another drive: its directory is the "=X:" variable, or its root */
+      WCHAR var_text[4] = {'=', name[0], ':', 0};
+      UNICODE_STRING var = {3 * sizeof(WCHAR), 4 * sizeof(WCHAR), var_text}, value;
+      const SIZE_T value_max = 32767;
+      env_value = rtl_alloc((value_max + 1) * sizeof(WCHAR));
+      if (!env_value) { RtlFreeHeap(NtCurrentPeb()->ProcessHeap, 0, cd); return 0; }
+      value.Length = 0; value.MaximumLength = (USHORT)(value_max * sizeof(WCHAR)); value.Buffer = env_value;
+      if (RtlQueryEnvironmentVariable_U(NULL, &var, &value) == STATUS_SUCCESS) {
+        ins_len = value.Length / sizeof(WCHAR);
+        env_value[ins_len++] = '\\';
+        ins = env_value;
+      } else {
+        tmp[0] = name[0]; tmp[1] = ':'; tmp[2] = '\\';
+        ins = tmp; ins_len = 3;
+      }
+      mark = 3;
+      break;
+    }
+    /* the current drive: as a relative name */
+    ins = cd; ins_len = cd_len;
+    mark = cd[1] == ':' ? 3 : (SIZE_T)(skip_unc_prefix(cd) - cd);
+    break;
+  case 5:      /* foo */
+    ins = cd; ins_len = cd_len;
+    mark = cd[1] == ':' ? 3 : (SIZE_T)(skip_unc_prefix(cd) - cd);
+    break;
+  case 4:      /* \foo: the root of the current drive or share */
+    if (cd[1] == ':') {
+      tmp[0] = cd[0]; tmp[1] = ':';
+      ins = tmp; ins_len = 2; mark = 3;
+    } else {
+      ins = cd; ins_len = (SIZE_T)(skip_unc_prefix(cd) - cd); mark = ins_len;
+    }
+    break;
+  case 7:      /* \\. or \\? */
+    tmp[0] = '\\'; tmp[1] = '\\'; tmp[2] = name[2]; tmp[3] = '\\';
+    ins = tmp; ins_len = 4; dep = 3; mark = 4;
+    break;
+  default:
+    break;
+  }
+  const SIZE_T rest = dos_wcslen(name + dep);
+  ULONG result;
+  if ((ins_len + rest + 1) * sizeof(WCHAR) > size) {
+    result = (ULONG)((ins_len + rest + 1) * sizeof(WCHAR));
+  } else {
+    memmove(buffer + ins_len, name + dep, (rest + 1) * sizeof(WCHAR));
+    if (ins_len) memcpy(buffer, ins, ins_len * sizeof(WCHAR));
+    collapse_path(buffer, mark);
+    result = (ULONG)(dos_wcslen(buffer) * sizeof(WCHAR));
+  }
+  if (env_value) RtlFreeHeap(NtCurrentPeb()->ProcessHeap, 0, env_value);
+  RtlFreeHeap(NtCurrentPeb()->ProcessHeap, 0, cd);
+  return result;
+}
+/* The full name of a DOS path, in bytes without the end mark, or the bytes needed with it when `size` (bytes) is too small; 0 for an empty name or one of spaces.
+ * A DOS device name (NUL, C:\dir\COM1.txt, ...) is "\\.\NAME" with no file part. */
 EXPORT ULONG NTAPI RtlGetFullPathName_U(PCWSTR name, ULONG size, PWSTR buffer, PWSTR *file_part) {
-  if (!name || !name[0]) return 0;
-  ULONG fp = 0;
-  const ULONG chars = canonical_path(name, buffer, size / 2, &fp);
-  if (chars + 1 > size / 2) { if (file_part) *file_part = NULL; return chars * 2 + 2; }
-  if (file_part) *file_part = fp ? buffer + fp : NULL;
-  return chars * 2;
+  if (!name || !*name) return 0;
+  if (file_part) *file_part = NULL;
+  const ULONG dosdev = RtlIsDosDeviceName_U(name);
+  if (dosdev) {
+    const ULONG offset = (dosdev >> 16) / sizeof(WCHAR), bytes = dosdev & 0xFFFF;
+    if (8 + bytes + 2 > size) return bytes + 10;
+    buffer[0] = '\\'; buffer[1] = '\\'; buffer[2] = '.'; buffer[3] = '\\';
+    memmove(buffer + 4, name + offset, bytes);
+    buffer[4 + bytes / sizeof(WCHAR)] = 0;
+    return bytes + 8;
+  }
+  ULONG need = full_path_helper(name, buffer, size);
+  if (!need) return 0;
+  if (need > size) {
+    WCHAR *tmp = rtl_alloc(need);
+    if (!tmp) return 0;
+    need = full_path_helper(name, tmp, need);
+    if (need + sizeof(WCHAR) > size) {
+      RtlFreeHeap(NtCurrentPeb()->ProcessHeap, 0, tmp);
+      return need + sizeof(WCHAR);
+    }
+    memcpy(buffer, tmp, need + sizeof(WCHAR));
+    RtlFreeHeap(NtCurrentPeb()->ProcessHeap, 0, tmp);
+  }
+  if (file_part) {
+    WCHAR *last = NULL;
+    for (WCHAR *q = buffer; *q; ++q) if (*q == '\\') last = q;
+    if (last && last >= buffer + 2 && last[1]) *file_part = last + 1;
+  }
+  return need;
 }
 EXPORT NTSTATUS NTAPI RtlGetFullPathName_UEx(PWSTR name, ULONG size, PWSTR buffer, PWSTR *file_part, ULONG *type) {
-  if (type) *type = RtlDetermineDosPathNameType_U(name);
+  if (type) *type = name ? RtlDetermineDosPathNameType_U(name) : 0;
   const ULONG r = RtlGetFullPathName_U(name, size, buffer, file_part);
-  return r ? STATUS_SUCCESS : STATUS_OBJECT_NAME_INVALID;
+  if (!r) return STATUS_OBJECT_NAME_INVALID;
+  if (r > size) return STATUS_BUFFER_TOO_SMALL_;
+  return STATUS_SUCCESS;
+}
+/* A DOS device name in a folder (C:\dir\NUL) is only one while the folder is there. */
+static BOOLEAN device_folder_exists(PCWSTR dos, ULONG dosdev) {
+  const SIZE_T offset = (dosdev >> 16) / sizeof(WCHAR);
+  if (!offset) return TRUE;
+  WCHAR *dir = rtl_alloc((offset + 2) * sizeof(WCHAR));
+  if (!dir) return FALSE;
+  memcpy(dir, dos, offset * sizeof(WCHAR));
+  SIZE_T n = offset;
+  /* "\dir\" is asked about as "\dir"; a root ("\", "C:\") and a drive ("C:") as they are */
+  if (n > 1 && IS_SEP(dir[n - 1]) && !(n == 3 && dir[1] == ':')) --n;
+  dir[n] = 0;
+  const BOOLEAN exists = RtlDoesFileExists_U(dir);
+  RtlFreeHeap(NtCurrentPeb()->ProcessHeap, 0, dir);
+  return exists;
 }
 EXPORT NTSTATUS NTAPI RtlDosPathNameToNtPathName_U_WithStatus(PCWSTR dos, PUNICODE_STRING nt, PWSTR *file_part, PVOID cd) {
-  WCHAR full[1024];
-  ULONG fp = 0;
-  if (!dos || !dos[0]) return STATUS_OBJECT_NAME_INVALID;
-  const ULONG chars = canonical_path(dos, full, 1024, &fp);
-  if (chars + 1 > 1024) return STATUS_NAME_TOO_LONG_;
-  static const WCHAR dev[] = {'\\', '?', '?', '\\'}, unc[] = {'U', 'N', 'C', '\\'};
-  ULONG skip = 0, n = 0;
-  WCHAR *out = rtl_alloc((chars + 12) * 2);
-  if (!out) return STATUS_NO_MEMORY_;
-  memcpy(out, dev, 8);
-  n = 4;
-  if (full[0] == '\\' && full[1] == '\\' && (full[2] == '.' || full[2] == '?') && full[3] == '\\') skip = 4;
-  else if (full[0] == '\\' && full[1] == '\\') { memcpy(out + n, unc, 8); n += 4; skip = 2; }
-  for (ULONG k = skip; k < chars; ++k) out[n++] = full[k];
+  if (cd) memset(cd, 0, sizeof(UNICODE_STRING) + sizeof(HANDLE));      /* CURDIR: not filled, as in Wine */
+  if (!dos || !*dos) return STATUS_OBJECT_NAME_INVALID;
+  /* \\?\ and \??\ names are NT names already: only the prefix changes */
+  const BOOLEAN global = dos[0] == '\\' && dos[1] == '\\' && dos[2] == '?' && dos[3] == '\\';
+  const BOOLEAN global2 = dos[0] == '\\' && dos[1] == '?' && dos[2] == '?' && dos[3] == '\\' && dos[4];
+  if (global || global2) {
+    const SIZE_T n = dos_wcslen(dos);
+    if ((n + 1) * sizeof(WCHAR) > 0xFFFF) return STATUS_OBJECT_NAME_INVALID;
+    nt->Length = (USHORT)(n * sizeof(WCHAR));
+    nt->MaximumLength = (USHORT)(nt->Length + sizeof(WCHAR));
+    nt->Buffer = rtl_alloc(nt->MaximumLength);
+    if (!nt->Buffer) return STATUS_NO_MEMORY_;
+    memcpy(nt->Buffer, dos, nt->MaximumLength);
+    nt->Buffer[1] = '?';
+    if (file_part) {
+      WCHAR *last = NULL;
+      for (WCHAR *q = nt->Buffer; *q; ++q) if (*q == '\\') last = q;
+      *file_part = last && last[1] ? last + 1 : NULL;
+    }
+    return STATUS_SUCCESS;
+  }
+  const ULONG dosdev = RtlIsDosDeviceName_U(dos);
+  if (dosdev && !device_folder_exists(dos, dosdev)) return STATUS_OBJECT_NAME_INVALID;
+  WCHAR local[260];
+  WCHAR *full = local;
+  PWSTR part = NULL;
+  ULONG bytes = RtlGetFullPathName_U(dos, sizeof(local), full, &part);
+  if (!bytes) return STATUS_OBJECT_NAME_INVALID;
+  if (bytes > sizeof(local)) {
+    full = rtl_alloc(bytes);
+    if (!full) return STATUS_NO_MEMORY_;
+    bytes = RtlGetFullPathName_U(dos, bytes, full, &part);
+  }
+  const SIZE_T total = bytes + (1 + 4 + 4) * sizeof(WCHAR);      /* the end mark, "UNC\", "\??\" */
+  if (total > 0xFFFF) {
+    if (full != local) RtlFreeHeap(NtCurrentPeb()->ProcessHeap, 0, full);
+    return STATUS_OBJECT_NAME_INVALID;
+  }
+  WCHAR *out = rtl_alloc(total);
+  if (!out) {
+    if (full != local) RtlFreeHeap(NtCurrentPeb()->ProcessHeap, 0, full);
+    return STATUS_NO_MEMORY_;
+  }
+  SIZE_T n = 0, skip = 0;
+  out[n++] = '\\'; out[n++] = '?'; out[n++] = '?'; out[n++] = '\\';
+  const ULONG type = RtlDetermineDosPathNameType_U(full);
+  if (type == 1) { out[n++] = 'U'; out[n++] = 'N'; out[n++] = 'C'; out[n++] = '\\'; skip = 2; }
+  else if (type == 6) skip = 4;
+  const SIZE_T chars = bytes / sizeof(WCHAR);
+  for (SIZE_T k = skip; k < chars; ++k) out[n++] = full[k];
   out[n] = 0;
   nt->Buffer = out;
-  nt->Length = (USHORT)(n * 2);
-  nt->MaximumLength = (USHORT)((chars + 12) * 2);
-  if (file_part) *file_part = fp ? out + (fp - skip) + (n - (chars - skip)) : NULL;
-  if (cd) memset(cd, 0, 16);
+  nt->Length = (USHORT)(n * sizeof(WCHAR));
+  nt->MaximumLength = (USHORT)total;
+  if (file_part) *file_part = part ? out + n - dos_wcslen(part) : NULL;
+  if (full != local) RtlFreeHeap(NtCurrentPeb()->ProcessHeap, 0, full);
   return STATUS_SUCCESS;
 }
 EXPORT BOOLEAN NTAPI RtlDosPathNameToNtPathName_U(PCWSTR dos, PUNICODE_STRING nt, PWSTR *file_part, PVOID cd) { return RtlDosPathNameToNtPathName_U_WithStatus(dos, nt, file_part, cd) == STATUS_SUCCESS; }
+static BOOLEAN dos_name_is(const WCHAR *s, const char *text, SIZE_T n) {
+  for (SIZE_T i = 0; i < n; ++i) if (RtlUpcaseUnicodeChar(s[i]) != (WCHAR)text[i]) return FALSE;
+  return TRUE;
+}
+/* Whether the last component of a DOS path is a device (CON, PRN, AUX, NUL, COM1-9, LPT1-9, CONIN$, CONOUT$, with any extension, ':' part or trailing spaces):
+ * MAKELONG(length in bytes, offset in bytes), or 0. A UNC name has no devices; of \\.\ names only \\.\CON is one. */
 EXPORT ULONG NTAPI RtlIsDosDeviceName_U(PCWSTR name) {
-  static const char *const base[] = {"CON", "PRN", "AUX", "NUL"};
-  const WCHAR *p = name;
-  if (IS_SEP(p[0]) && IS_SEP(p[1]) && (p[2] == '.' || p[2] == '?') && IS_SEP(p[3])) p += 4;
-  else if (p[0] && p[1] == ':') p += 2;
-  const WCHAR *start = p;
-  for (const WCHAR *q = p; *q; ++q) if (IS_SEP(*q)) start = q + 1;
-  ULONG len = 0;
-  while (start[len] && start[len] != '.' && start[len] != ':') ++len;
-  ULONG trimmed = len;
-  while (trimmed && start[trimmed - 1] == ' ') --trimmed;
-  int match = 0;
-  for (int i = 0; i < 4 && !match; ++i) {
-    unsigned k = 0;
-    while (base[i][k] && k < trimmed && rtl_upcase(start[k]) == (WCHAR)base[i][k]) ++k;
-    match = base[i][k] == 0 && k == trimmed;
+  const WCHAR *start;
+  switch (RtlDetermineDosPathNameType_U(name)) {
+  case 1:
+    return 0;
+  case 6:
+    if (dos_wcslen(name) == 7 && dos_name_is(name + 4, "CON", 3)) return (3u * sizeof(WCHAR)) | ((4u * sizeof(WCHAR)) << 16);
+    return 0;
+  case 2:
+  case 3:
+    start = name + 2;
+    break;
+  default:
+    start = name;
+    break;
   }
-  if (!match && trimmed == 4 && start[3] >= '1' && start[3] <= '9') {
-    const char *const n3[] = {"COM", "LPT"};
-    for (int i = 0; i < 2 && !match; ++i) match = rtl_upcase(start[0]) == (WCHAR)n3[i][0] && rtl_upcase(start[1]) == (WCHAR)n3[i][1] && rtl_upcase(start[2]) == (WCHAR)n3[i][2];
+  for (const WCHAR *p = start; *p; ++p) if (IS_SEP(*p)) start = p + 1;
+  const WCHAR *end = start;
+  while (*end && *end != '.' && *end != ':') ++end;
+  while (end > start && end[-1] == ' ') --end;
+  const SIZE_T len = (SIZE_T)(end - start);
+  const ULONG offset = (ULONG)((start - name) * sizeof(WCHAR)) << 16;
+  switch (len) {
+  case 3:
+    if (dos_name_is(start, "AUX", 3) || dos_name_is(start, "CON", 3) || dos_name_is(start, "NUL", 3) || dos_name_is(start, "PRN", 3))
+      return offset | (3u * sizeof(WCHAR));
+    break;
+  case 4:
+    if ((dos_name_is(start, "COM", 3) || dos_name_is(start, "LPT", 3)) && start[3] > '0' && start[3] <= '9') return offset | (4u * sizeof(WCHAR));
+    break;
+  case 6:
+    if (dos_name_is(start, "CONIN$", 6)) return offset | (6u * sizeof(WCHAR));
+    break;
+  case 7:
+    if (dos_name_is(start, "CONOUT$", 7)) return offset | (7u * sizeof(WCHAR));
+    break;
+  default:
+    break;
   }
-  if (!match) return 0;
-  return ((ULONG)((start - name) * 2) << 16) | (trimmed * 2);
+  return 0;
 }
 
 /* ---- locale names and numbers ------------------------------------------------------------------------------------------------------------------------------ */

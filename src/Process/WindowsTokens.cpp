@@ -565,9 +565,29 @@ uint32_t nt_tcos_token(Process& p, const SyscallRequest& r) {
           key_size = n;
           break;
         }
-        case DescriptorKind::Key: case DescriptorKind::Pipe: {
+        case DescriptorKind::Pipe: {
+          // A named pipe has one descriptor for all its instances; a client end whose server disconnected it has none to give or take.
+          const uint32_t id = uint32_t(token), end = uint32_t((token >> 32) & 0xFFFFFF);
+          objects->sync().lock();
+          const bool gone = objects->pipe_client_gone_locked(id, end);
+          objects->sync().unlock();
+          if (gone) return 0xC00000B0u;      // STATUS_PIPE_DISCONNECTED
+          char name[ObjectManager::kNameBytes];
+          const uint32_t name_size = objects->object_name(id, name, sizeof(name));
+          if (name_size != 0) {
+            key_size = ObjectManager::pipe_security_key(StringView(name, name_size), key, sizeof(key));
+            if (key_size == 0) [[unlikely]] return kInvalidHandle;
+            break;
+          }
           char k[16];
-          const uint32_t n = ObjectManager::object_key(kind == DescriptorKind::Key ? 'k' : 'n', uint32_t(token), k);
+          const uint32_t n = ObjectManager::object_key('n', id, k);
+          for (uint32_t i = 0; i < n; ++i) key[i] = k[i];
+          key_size = n;
+          break;
+        }
+        case DescriptorKind::Key: {
+          char k[16];
+          const uint32_t n = ObjectManager::object_key('k', uint32_t(token), k);
           for (uint32_t i = 0; i < n; ++i) key[i] = k[i];
           key_size = n;
           break;

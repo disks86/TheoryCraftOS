@@ -3489,6 +3489,7 @@ static DWORD full_path_w(LPCWSTR in, WCHAR *out, DWORD capacity) {
         out[n++] = '\\';
         size_t_ keep = length;
         if (!*end) while (keep > 1 && (text[keep - 1] == '.' || text[keep - 1] == ' ')) --keep;      /* Windows drops trailing dots and spaces of the last name */
+        else if (keep > 1 && text[keep - 1] == '.') --keep;      /* and one trailing dot of a folder's ("dir.\x" is "dir\x") */
         memcpy(out + n, text, keep * 2);
         n += (DWORD)keep;
       }

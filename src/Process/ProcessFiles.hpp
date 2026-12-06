@@ -40,7 +40,9 @@ enum class PathResult : uint8_t { Ok, Empty, TooLong, Invalid, UnknownDrive };
 constexpr uint64_t kMaxPath = 4096;
 
 // Makes `path` absolute against `cwd` (both in the cleaned form this function produces: "/" or "/a/b") and cleans it. `*out` is the cleaned virtual path.
-PathResult resolve_path(PathStyle style, StringView cwd, StringView path, String* out);
+// `literal` (Windows names only): the name is an NT name, which the file system takes as it is - trailing dots and spaces of a component stay (a Win32 name loses
+// them); the caller has refused "." and ".." components already.
+PathResult resolve_path(PathStyle style, StringView cwd, StringView path, String* out, bool literal = false);
 
 // What a descriptor (Linux file descriptor, Windows handle) refers to.
 enum class DescriptorKind : uint8_t { Closed, ConsoleInput, ConsoleOutput, ConsoleError, File, Directory, Null, Zero, Random, Thread, Event, Mutex, Semaphore, Process, Pipe, Timer, Section, Job, Socket, ChangeNotification, Mailslot, Key, MountManager, DebugObject, Token, KeyedEvent, IoCompletion, Reserve, ObjectDirectory, SymbolicLink, Port,
@@ -176,6 +178,9 @@ class ProcessFiles {
   filesystem::Status canonical(StringView virtual_path, String* out) const;
   PathResult resolve(StringView path, String* virtual_path) const { return resolve_path(style_, cwd(), path, virtual_path); }
   PathResult resolve_from(StringView base, StringView path, String* virtual_path) const { return resolve_path(style_, base, path, virtual_path); }
+  // An NT name (what NtCreateFile and the other file calls of the Windows ABI are given), taken literally.
+  PathResult resolve_nt(StringView path, String* virtual_path) const { return resolve_path(style_, cwd(), path, virtual_path, true); }
+  PathResult resolve_nt_from(StringView base, StringView path, String* virtual_path) const { return resolve_path(style_, base, path, virtual_path, true); }
   // The device node a cleaned Linux path names (/dev/null, /dev/zero, /dev/urandom, /dev/random, /dev/tty), or Closed.
   DescriptorKind device_at(StringView virtual_path) const;
 

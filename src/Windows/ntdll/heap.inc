@@ -71,7 +71,11 @@ typedef struct Heap {
   ULONG lfh_active, lfh_count;     /* low fragmentation is on (a heap that asked for it, or got it by use, after enough allocations) */
   SIZE_T lfh_bytes;
   struct Large *spare[LARGE_SPARES];      /* big blocks that were freed, kept with their pages for the next ones (large_alloc), the oldest first */
-  BYTE pad[0x800 - 0x100 - 0x30 - 16 - LARGE_SPARES * 8];      /* (the header is 0x800 bytes in all: the first chunk follows it) */
+  /* A heap in memory the caller gave (RtlCreateHeap's base): the caller's to free, and grown only within it, by the caller's commit routine if there is one. */
+  NTSTATUS (NTAPI *commit_routine)(PVOID base, PVOID *address, SIZE_T *size);
+  PVOID caller_lock;               /* the RTL_CRITICAL_SECTION the caller gave as the heap's lock (NULL: the heap's own) */
+  ULONG caller_memory, reserved2;
+  BYTE pad[0x800 - 0x100 - 0x30 - 16 - LARGE_SPARES * 8 - 24];      /* (the header is 0x800 bytes in all: the first chunk follows it) */
 } Heap;
 
 _Static_assert(sizeof(Heap) <= 0x800, "the header of a heap is 0x800 bytes");
@@ -112,6 +116,7 @@ static void inner_lock(Heap *h) { while (__sync_lock_test_and_set(&h->inner, 1))
 static void inner_unlock(Heap *h) { __sync_lock_release(&h->inner); }
 /* The lock of HeapLock: recursive, held by a thread across calls. */
 static void user_lock(Heap *h) {
+  if (h->caller_lock) { RtlEnterCriticalSection(h->caller_lock); return; }      /* (the caller's lock: a critical section, recursive as well) */
   const ULONG_PTR me = TEB_CLIENT_THREAD(NtCurrentTeb());
   if (h->user_lock && h->user_owner == me) { ++h->user_depth; return; }
   while (__sync_lock_test_and_set(&h->user_lock, 1)) NtYieldExecution();
@@ -119,6 +124,7 @@ static void user_lock(Heap *h) {
   h->user_depth = 1;
 }
 static void user_unlock(Heap *h) {
+  if (h->caller_lock) { RtlLeaveCriticalSection(h->caller_lock); return; }
   if (!h->user_lock || h->user_owner != TEB_CLIENT_THREAD(NtCurrentTeb())) return;
   if (--h->user_depth > 0) return;
   h->user_owner = 0;
@@ -140,8 +146,8 @@ static int commit_pages(BYTE *at, SIZE_T bytes) {
   return NT_SUCCESS(NtAllocateVirtualMemory(NtCurrentProcess(), &base, 0, &size, MEM_COMMIT, PAGE_READWRITE));
 }
 
+static Heap *heap_init(BYTE *base, SIZE_T reserve, SIZE_T commit, SIZE_T limit, ULONG flags, SIZE_T maximum, int process_heap);
 static Heap *heap_new(ULONG flags, SIZE_T initial, SIZE_T maximum, int process_heap) {
-  const SIZE_T header = (SIZE_T)round_up(sizeof(Heap), 32);
   SIZE_T commit = (SIZE_T)round_up(initial > INITIAL_COMMIT ? initial : INITIAL_COMMIT, INITIAL_COMMIT);
   SIZE_T reserve = maximum ? (SIZE_T)round_up(maximum < INITIAL_COMMIT ? INITIAL_COMMIT : maximum, INITIAL_COMMIT) : (SIZE_T)round_up((ULONGLONG)commit + 1, REGION_ALIGN);
   PVOID base = NULL;
@@ -150,7 +156,13 @@ static Heap *heap_new(ULONG flags, SIZE_T initial, SIZE_T maximum, int process_h
   const SIZE_T limit = maximum ? reserve : reserve - PAGE;      /* (a growable heap keeps the last page of a region unused) */
   if (commit > limit) commit = limit;
   if (!commit_pages(base, commit)) { SIZE_T zero = 0; NtFreeVirtualMemory(NtCurrentProcess(), &base, &zero, MEM_RELEASE); return NULL; }
+  return heap_init((BYTE *)base, reserve, commit, limit, flags, maximum, process_heap);
+}
+/* Lays a heap out in memory whose first `commit` bytes are committed, of `reserve` reserved; `limit` bytes of it may be committed. */
+static Heap *heap_init(BYTE *base, SIZE_T reserve, SIZE_T commit, SIZE_T limit, ULONG flags, SIZE_T maximum, int process_heap) {
+  const SIZE_T header = (SIZE_T)round_up(sizeof(Heap), 32);
   Heap *h = (Heap *)base;
+  memset(h, 0, header);      /* (memory the caller gave may hold anything) */
   h->ffeeffee = 0xFFEEFFEEu;
   const ULONG kept = flags & (HEAP_FLAG_NO_SERIALIZE | HEAP_FLAG_GENERATE_EXCEPTIONS);      /* (the others - tail and free checking, shared - come from the global flags only) */
   const ULONG global = *(ULONG *)(PEB_RAW() + 0xBC);
@@ -182,11 +194,24 @@ static Heap *heap_new(ULONG flags, SIZE_T initial, SIZE_T maximum, int process_h
   return h;
 }
 
+/* Commits pages of a heap: through the commit routine of a heap in the caller's memory that has one (it is given the heap, and may commit more than asked), else
+ * here. The bytes committed are returned in *bytes. */
+static int heap_commit(Heap *h, BYTE *at, SIZE_T *bytes) {
+  if (!h->commit_routine) return commit_pages(at, *bytes);
+  PVOID address = at;
+  SIZE_T size = *bytes;
+  if (!NT_SUCCESS(h->commit_routine(h, &address, &size))) return 0;
+  if ((BYTE *)address != at || size < *bytes) return 0;      /* (it must commit what was asked for, where it was asked) */
+  *bytes = size;
+  return 1;
+}
 /* The committed part of a region grows by `add` bytes, which become free space at its end. */
 static int region_extend(Heap *h, Subheap *s, SIZE_T add) {
   add = (SIZE_T)round_up(add, PAGE);
   if (s->committed + add > s->limit) return 0;
-  if (!commit_pages(s->base + s->committed, add)) return 0;
+  if (!heap_commit(h, s->base + s->committed, &add)) return 0;
+  if (add > s->limit - s->committed) add = s->limit - s->committed;      /* (a commit routine that committed more: the region still ends at its limit) */
+  add &= ~(SIZE_T)(PAGE - 1);
   Chunk *old_sentinel = (Chunk *)(s->base + s->committed - 16);
   const int prev_used = (old_sentinel->size_flags & CHUNK_PREV_USED) != 0;
   s->committed += add;
@@ -624,10 +649,66 @@ EXPORT void NTAPI RtlRaiseStatus(NTSTATUS status);
 
 EXPORT ULONG NTAPI RtlGetNtGlobalFlags(void) { return *(ULONG *)(PEB_RAW() + 0xBC); }
 
+/* RTL_HEAP_PARAMETERS */
+typedef struct HeapParameters {
+  ULONG Length;
+  SIZE_T SegmentReserve, SegmentCommit, DeCommitFreeBlockThreshold, DeCommitTotalFreeThreshold, MaximumAllocationSize, VirtualMemoryThreshold, InitialCommit, InitialReserve;
+  NTSTATUS (NTAPI *CommitRoutine)(PVOID base, PVOID *address, SIZE_T *size);
+  SIZE_T Reserved[2];
+} HeapParameters;
+
+/* A heap in memory the caller reserved (and committed the start of): with a commit routine, InitialCommit bytes are committed of InitialReserve, and the routine
+ * commits more; without one, the region at `base` says what is committed and reserved (`reserve` and `commit`, if given, limit them), and the heap commits more
+ * itself. The heap does not grow beyond that memory, and destroying it leaves the memory to the caller. */
+static Heap *heap_in_caller_memory(ULONG flags, BYTE *base, SIZE_T reserve, SIZE_T commit, const HeapParameters *params) {
+  const SIZE_T header = (SIZE_T)round_up(sizeof(Heap), 32);
+  if ((ULONG_PTR)base & (PAGE - 1)) return NULL;
+  SIZE_T committed, reserved;
+  if (params->CommitRoutine) {
+    committed = params->InitialCommit;
+    reserved = params->InitialReserve;
+    if (!committed || !reserved || committed > reserved) return NULL;
+  } else {
+    MEMORY_BASIC_INFORMATION mbi;
+    SIZE_T got = 0;
+    if (!NT_SUCCESS(NtQueryVirtualMemory(NtCurrentProcess(), base, 0 /* MemoryBasicInformation */, &mbi, sizeof(mbi), &got))) return NULL;
+    if (mbi.State == MEM_FREE) return NULL;
+    /* the committed pages from `base`, then the reserved ones of the same allocation after them */
+    const PVOID allocation = mbi.AllocationBase;
+    committed = mbi.State == MEM_COMMIT ? mbi.RegionSize : 0;
+    reserved = mbi.RegionSize;
+    BYTE *at = base + mbi.RegionSize;
+    while (NT_SUCCESS(NtQueryVirtualMemory(NtCurrentProcess(), at, 0, &mbi, sizeof(mbi), &got)) && mbi.State != MEM_FREE && mbi.AllocationBase == allocation &&
+           mbi.RegionSize && reserved <= ~(SIZE_T)0 - mbi.RegionSize) {      /* (the rest of the same allocation) */
+      reserved += mbi.RegionSize;
+      at += mbi.RegionSize;
+    }
+    if (reserve && reserve < reserved) reserved = (SIZE_T)round_up(reserve, PAGE);
+    if (commit && commit < committed) committed = (SIZE_T)round_up(commit, PAGE);
+    if (committed > reserved) committed = reserved;
+    if (committed < header + PAGE && reserved >= header + PAGE) {      /* (the header and a first page of blocks are committed here if the caller did not) */
+      if (!commit_pages(base, header + PAGE)) return NULL;
+      committed = (SIZE_T)round_up(header + PAGE, PAGE);
+    }
+  }
+  if (committed < header + MIN_CHUNK + 16) return NULL;      /* (no room for the header and one block) */
+  Heap *h = heap_init(base, reserved, committed, reserved, flags & ~2u /* (not growable) */, reserved, 0);
+  if (!h) return NULL;
+  h->commit_routine = params->CommitRoutine;
+  h->caller_memory = 1;
+  return h;
+}
+
 EXPORT PVOID NTAPI RtlCreateHeap(ULONG flags, PVOID base, SIZE_T reserve, SIZE_T commit, PVOID lock, PVOID parameters) {
-  (void)base; (void)lock; (void)parameters;
-  if (reserve && commit > reserve) { return NULL; }
-  return heap_new(flags, commit, reserve, 0);
+  HeapParameters params;
+  memset(&params, 0, sizeof(params));
+  if (parameters && ((const HeapParameters *)parameters)->Length == sizeof(HeapParameters)) memcpy(&params, parameters, sizeof(params));      /* (another size: none given) */
+  if (params.CommitRoutine && !base) return NULL;      /* (a commit routine commits memory the caller owns: there must be some) */
+  if (lock && (flags & HEAP_FLAG_NO_SERIALIZE)) return NULL;      /* (a lock for a heap that is not to take one) */
+  if (reserve && commit > reserve) return NULL;
+  Heap *h = base ? heap_in_caller_memory(flags, base, reserve, commit, &params) : heap_new(flags, commit, reserve, 0);
+  if (h && lock) h->caller_lock = lock;
+  return h;
 }
 
 /* With TCOS_HEAP_CHECK (a build of the library for finding who damages a heap; scripts/build-wow64-dlls.sh takes it in WOW64_EXTRA_FLAGS): before every
@@ -806,6 +887,7 @@ EXPORT PVOID NTAPI RtlDestroyHeap(PVOID heap) {
     if (base != (PVOID)h) NtFreeVirtualMemory(NtCurrentProcess(), &base, &zero, MEM_RELEASE);
     s = next;
   }
+  if (h->caller_memory) return NULL;      /* (the caller's memory stays the caller's) */
   PVOID first = h;
   SIZE_T zero = 0;
   NtFreeVirtualMemory(NtCurrentProcess(), &first, &zero, MEM_RELEASE);

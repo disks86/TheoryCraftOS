@@ -210,22 +210,49 @@ EXPORT ULONG NTAPI RtlGetCurrentDirectory_U(ULONG size, PWSTR buffer) {
   RtlReleasePebLock();
   return result;
 }
+/* Opens the directory the process parameters name, as the handle Windows keeps on it (FILE_TRAVERSE, shared for reading and writing but not deleting: the current
+ * directory of a program cannot be removed or renamed). */
+static NTSTATUS open_current_directory(const WCHAR *full, HANDLE *held) {
+  UNICODE_STRING nt;
+  PWSTR part;
+  if (!RtlDosPathNameToNtPathName_U(full, &nt, &part, NULL)) return STATUS_OBJECT_NAME_INVALID_;
+  OBJECT_ATTRIBUTES attributes = {sizeof(attributes), NULL, &nt, 0x40 | 0x2 /* OBJ_CASE_INSENSITIVE | OBJ_INHERIT */, NULL, NULL};
+  IO_STATUS_BLOCK iosb;
+  const NTSTATUS status = NtOpenFile(held, 0x20 | 0x00100000, &attributes, &iosb, 3, 0x1 | 0x20);
+  RtlFreeUnicodeString(&nt);
+  return status;
+}
+/* At start-up: the current directory the process was given is held open, as if RtlSetCurrentDirectory_U had set it. */
+static void current_directory_at_start(void) {
+  RTL_USER_PROCESS_PARAMETERS *p = NtCurrentPeb()->ProcessParameters;
+  if (!p || p->CurrentDirectoryHandle || !p->CurrentDirectoryPath.Buffer || !p->CurrentDirectoryPath.Length) return;
+  WCHAR full[520];
+  const SIZE_T n = p->CurrentDirectoryPath.Length / 2;
+  if (n >= 520) return;
+  memcpy(full, p->CurrentDirectoryPath.Buffer, n * 2);
+  full[n] = 0;
+  HANDLE held = NULL;
+  if (NT_SUCCESS(open_current_directory(full, &held))) p->CurrentDirectoryHandle = held;
+}
 EXPORT NTSTATUS NTAPI RtlSetCurrentDirectory_U(PUNICODE_STRING path) {
   WCHAR text[520], full[520];
   const SIZE_T n = path->Length / 2;
   if (n == 0 || n >= 520) return STATUS_OBJECT_NAME_INVALID_;
+  {      /* the current directory again, spelled as GetCurrentDirectory gives it (no trailing backslash): nothing changes, the handle stays */
+    RTL_USER_PROCESS_PARAMETERS *p = NtCurrentPeb()->ProcessParameters;
+    RtlAcquirePebLock();
+    const UNICODE_STRING *cur = &p->CurrentDirectoryPath;
+    BOOLEAN same = p->CurrentDirectoryHandle && cur->Length >= 2 && path->Length == cur->Length - 2;
+    for (SIZE_T i = 0; same && i < n; ++i) same = RtlUpcaseUnicodeChar(path->Buffer[i]) == RtlUpcaseUnicodeChar(cur->Buffer[i]);
+    RtlReleasePebLock();
+    if (same) return STATUS_SUCCESS;
+  }
   memcpy(text, path->Buffer, n * 2);
   text[n] = 0;
   const ULONG chars = RtlGetFullPathName_U(text, sizeof(full) - 4, full, NULL) / 2;
   if (chars == 0 || chars >= 518) return STATUS_OBJECT_NAME_INVALID_;
-  UNICODE_STRING nt;
-  PWSTR part;
-  if (!RtlDosPathNameToNtPathName_U(full, &nt, &part, NULL)) return STATUS_OBJECT_NAME_INVALID_;
-  OBJECT_ATTRIBUTES attributes = {sizeof(attributes), NULL, &nt, 0x40, NULL, NULL};
-  IO_STATUS_BLOCK iosb;
   HANDLE held = NULL;
-  NTSTATUS status = NtOpenFile(&held, 0x20 | 0x00100000, &attributes, &iosb, 3, 0x1 | 0x20);
-  RtlFreeUnicodeString(&nt);
+  const NTSTATUS status = open_current_directory(full, &held);
   if (!NT_SUCCESS(status)) return status;
   SIZE_T length = chars;
   if (full[length - 1] != '\\') full[length++] = '\\';

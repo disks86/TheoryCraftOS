@@ -1144,6 +1144,7 @@ EXPORT void NTAPI RtlUserThreadStart(ProgramEntry entry, PVOID parameter) {
   PEB_LDR_DATA *ldr = peb->Ldr;
   process_heap();
   relocate_process_parameters();
+  current_directory_at_start();
   reset_floating_point();
   fls_thread_begins();
   act_init_process();

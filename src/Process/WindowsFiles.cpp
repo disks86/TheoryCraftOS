@@ -40,7 +40,7 @@ constexpr uint32_t kSuccess = 0, kBufferOverflow = 0x80000005u, kNoMoreFiles = 0
                    kObjectNameCollision = 0xC0000035u, kObjectPathNotFound = 0xC000003Au, kSharingViolation = 0xC0000043u, kDiskFull = 0xC000007Fu,
                    kFileIsADirectory = 0xC00000BAu, kMediaWriteProtected = 0xC00000A2u, kDirectoryNotEmpty = 0xC0000101u, kNotADirectory = 0xC0000103u,
                    kIoDeviceError = 0xC0000185u, kNotImplemented = 0xC0000002u, kInvalidDeviceRequest = 0xC0000010u, kTooManyOpenedFiles = 0xC000011Fu, kTooManyLinks = 0xC0000112u,
-                   kNoResources = 0xC000009Au, kTypeMismatch = 0xC0000024u;
+                   kNoResources = 0xC000009Au, kTypeMismatch = 0xC0000024u, kObjectPathSyntaxBad = 0xC000003Bu;
 constexpr uint64_t kMaxIoBytes = 0x7FFFF000u, kChunk = 4096;
 constexpr uint64_t kUnixToNtSeconds = 11644473600ull;
 constexpr uint64_t kUseFilePointer = 0xFFFFFFFFFFFFFFFEull, kWriteToEnd = 0xFFFFFFFFFFFFFFFFull;
@@ -170,8 +170,59 @@ uint32_t read_unicode_string(Process& p, uint64_t address, String* out) {
   return util::append_utf8_from_utf16le(out, ConstByteView(units, length)) ? kSuccess : kNoMemory;
 }
 
+// The checks Windows' object manager and file system make of an NT file name before anything is looked up. An absolute name starts with a backslash (else
+// STATUS_OBJECT_PATH_SYNTAX_BAD); "\??/x" and a device link with a "/" in it are names that are not there; "\??\" is not a file. Below a drive ("\??\C:\...")
+// and below a root directory handle the name is the file system's, taken as it is: no empty component (one leading "\\" after the drive is taken), no "." or "..",
+// no wildcard, '/', '|', '"' or control character in a component - STATUS_OBJECT_NAME_INVALID; a relative name may not start with a backslash
+// (STATUS_INVALID_PARAMETER). *trailing_separator: the name ended in one backslash (the last component must be a directory). Names of other object directories
+// (\??\UNC, \??\pipe, \Device\...) are left to the callers that know them.
+uint32_t nt_file_name_check(StringView name, bool relative, bool* trailing_separator) {
+  *trailing_separator = false;
+  StringView rest = name;
+  if (!relative) {
+    if (name.empty()) return kSuccess;
+    if (name[0] != '\\') [[unlikely]] return kObjectPathSyntaxBad;
+    const bool dos_devices = name.size() >= 4 && name[1] == '?' && name[2] == '?';
+    if (dos_devices && name[3] == '/') return name.find('\\', 4) != StringView::npos ? kObjectPathNotFound : kObjectNameNotFound;      // an object "??/..." in the root
+    if (!dos_devices || name[3] != '\\') return kSuccess;
+    const StringView device = name.without_prefix(4);
+    if (device.empty()) [[unlikely]] return kObjectNameInvalid;      // \??\ itself
+    uint64_t end = 0;
+    while (end < device.size() && device[end] != '\\') ++end;
+    const StringView link = device.first(end);
+    const bool drive = link.size() == 2 && link[1] == ':' && ((link[0] >= 'A' && link[0] <= 'Z') || (link[0] >= 'a' && link[0] <= 'z'));
+    if (!drive) {
+      if (link.find('/') != StringView::npos) return end < device.size() ? kObjectPathNotFound : kObjectNameNotFound;      // "C:/windows" is no link of \??
+      return kSuccess;
+    }
+    rest = device.without_prefix(end);
+    if (rest.empty()) return kSuccess;      // the volume
+    rest = rest.without_prefix(1);
+    if (!rest.empty() && rest[0] == '\\') rest = rest.without_prefix(1);      // (Windows opens \??\C:\\windows)
+  } else if (!name.empty() && name[0] == '\\') [[unlikely]] {
+    return kInvalidParameter;
+  }
+  uint64_t at = 0;
+  while (at < rest.size()) {
+    uint64_t end = at;
+    while (end < rest.size() && rest[end] != '\\') ++end;
+    const StringView part = rest.substr(at, end - at);
+    if (part.empty()) [[unlikely]] return kObjectNameInvalid;
+    if (part == StringView(".") || part == StringView("..")) [[unlikely]] return kObjectNameInvalid;
+    for (const char c : part) {
+      const bool bad = static_cast<unsigned char>(c) < 0x20 || c == '*' || c == '?' || c == '<' || c == '>' || c == '"' || c == '|' || c == '/';
+      if (bad) [[unlikely]] return kObjectNameInvalid;
+    }
+    if (end == rest.size()) break;
+    if (end + 1 == rest.size()) { *trailing_separator = true; break; }
+    at = end + 1;
+  }
+  return kSuccess;
+}
+
 // OBJECT_ATTRIBUTES { ULONG Length; HANDLE RootDirectory; PUNICODE_STRING ObjectName; ULONG Attributes; ... } -> the cleaned virtual path.
-uint32_t object_path(Process& p, uint64_t attributes, String* virtual_path) {
+// *trailing_separator (if asked for): the name ended in a backslash.
+uint32_t object_path(Process& p, uint64_t attributes, String* virtual_path, bool* trailing_separator = nullptr) {
   ProcessFiles& files = p.files();
   if (!files.attached()) return kObjectPathNotFound;
   uint8_t raw[0x20];
@@ -183,15 +234,18 @@ uint32_t object_path(Process& p, uint64_t attributes, String* virtual_path) {
   String text(files.allocator());
   const uint32_t read = read_unicode_string(p, name, &text);
   if (read != kSuccess) [[unlikely]] return read;
+  bool trailing = false;
+  if (const uint32_t checked = nt_file_name_check(text.view(), root != 0, &trailing); checked != kSuccess) return checked;
+  if (trailing_separator) *trailing_separator = trailing;
   PathResult result;
   if (root != 0) {
     uint64_t slot = 0;
     if (text.empty() && handle_slot(root, &slot) && (files.kind(slot) == DescriptorKind::ConsoleInput || files.kind(slot) == DescriptorKind::ConsoleOutput || files.kind(slot) == DescriptorKind::ConsoleError))
       return 0xC0000225u;      // STATUS_NOT_FOUND: nothing is below a console (asked for with no name)
     if (!handle_slot(root, &slot) || files.kind(slot) != DescriptorKind::Directory) return kInvalidHandle;
-    result = files.resolve_from(files.object(slot)->path.view(), text.view(), virtual_path);
+    result = files.resolve_nt_from(files.object(slot)->path.view(), text.view(), virtual_path);
   } else {
-    result = files.resolve(text.view(), virtual_path);
+    result = files.resolve_nt(text.view(), virtual_path);
   }
   switch (result) {
     case PathResult::Ok: return kSuccess;
@@ -265,7 +319,17 @@ uint32_t not_found_status(ProcessFiles& files, StringView virtual_path) {
   return files.stat(virtual_path.first(cut), &parent) == Status::Ok ? kObjectNameNotFound : kObjectPathNotFound;
 }
 
+// A name below a file ("\\dir\\file.txt\\x"): Windows reports the path as not found.
+bool below_a_file(ProcessFiles& files, StringView virtual_path) {
+  const uint64_t cut = virtual_path.rfind('/');
+  if (cut == StringView::npos || cut == 0) return false;
+  DirectoryEntry parent;
+  const Status found = files.stat(virtual_path.first(cut), &parent);
+  return found == Status::NotADirectory || (found == Status::Ok && parent.type != NodeType::Directory);
+}
+
 uint32_t status_for(ProcessFiles& files, Status status, StringView virtual_path) {
+  if (status == Status::NotADirectory && below_a_file(files, virtual_path)) return kObjectPathNotFound;
   return status == Status::NotFound ? not_found_status(files, virtual_path) : nt_status(status);
 }
 
@@ -386,7 +450,8 @@ uint32_t open_by_attributes(Process& p, uint64_t object_attributes, uint32_t acc
     }
   }
   String virtual_path(files.allocator());
-  const uint32_t named = (options & kOpenByFileId) ? path_by_file_id(p, object_attributes, &virtual_path) : object_path(p, object_attributes, &virtual_path);
+  bool trailing_separator = false;
+  const uint32_t named = (options & kOpenByFileId) ? path_by_file_id(p, object_attributes, &virtual_path) : object_path(p, object_attributes, &virtual_path, &trailing_separator);
   if (named != kSuccess) return named;
   if (disposition > kOverwriteIf) return kInvalidParameter;
   if ((options & kDirectoryFile) && (options & kNonDirectoryFile)) return kInvalidParameter;
@@ -416,7 +481,10 @@ uint32_t open_by_attributes(Process& p, uint64_t object_attributes, uint32_t acc
   // Overwriting needs the file open for writing even if the program only asked to read.
   if (f.truncate) f.write = true;
   DirectoryEntry before;
-  const bool existed = files.stat(virtual_path.view(), &before) == Status::Ok;
+  const Status looked_up = files.stat(virtual_path.view(), &before);
+  const bool existed = looked_up == Status::Ok;
+  if (existed && trailing_separator && before.type != NodeType::Directory) return kObjectNameInvalid;      // "file.txt\\" names no file
+  if (looked_up == Status::NotADirectory && below_a_file(files, virtual_path.view())) return kObjectPathNotFound;
   // What the descriptors of the nodes involved allow (the descriptor of a new node is made by ntdll, which stores it once the node is there).
   if (!existed && f.create) {
     if (const uint32_t allowed = check_add_below(p, virtual_path.view(), f.must_be_directory != 0); allowed != kSuccess) return allowed;

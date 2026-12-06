@@ -58,7 +58,7 @@ bool starts_with_ignore_case(StringView text, const char* literal, uint64_t* len
 // The cleaned path as a list of components, kept in `out` as "/a/b".
 class Cleaner {
  public:
-  explicit Cleaner(String* out) : out_(out) { out_->clear(); }
+  explicit Cleaner(String* out, bool literal = false) : out_(out), literal_(literal) { out_->clear(); }
   bool failed() const { return failed_; }
   PathResult result() const { return result_; }
   // Adds the components of a path in which `separators` split names.
@@ -86,8 +86,8 @@ class Cleaner {
       return;
     }
     if (windows) {
-      // Windows drops trailing dots and spaces from a name, and refuses characters it reserves.
-      while (!name.empty() && (name[name.size() - 1] == '.' || name[name.size() - 1] == ' ')) name = name.first(name.size() - 1);
+      // Windows drops trailing dots and spaces from a name (an NT name keeps them), and refuses characters it reserves.
+      if (!literal_) while (!name.empty() && (name[name.size() - 1] == '.' || name[name.size() - 1] == ' ')) name = name.first(name.size() - 1);
       if (name.empty()) return;
       for (char c : name) if (windows_forbidden(c)) { fail(PathResult::Invalid); return; }
     } else {
@@ -98,17 +98,18 @@ class Cleaner {
     if (!out_->push_back('/') || !out_->append(name)) fail(PathResult::TooLong);
   }
   String* out_;
+  bool literal_ = false;
   bool failed_ = false;
   PathResult result_ = PathResult::Ok;
 };
 
 }  // namespace
 
-PathResult resolve_path(PathStyle style, StringView cwd, StringView path, String* out) {
+PathResult resolve_path(PathStyle style, StringView cwd, StringView path, String* out, bool literal) {
   if (path.empty()) return PathResult::Empty;
   if (path.size() > kMaxPath) [[unlikely]] return PathResult::TooLong;
   const bool windows = style == PathStyle::Windows;
-  Cleaner cleaner(out);
+  Cleaner cleaner(out, literal && style == PathStyle::Windows);
   bool absolute = false;
   if (windows) {
     uint64_t skip = 0;
