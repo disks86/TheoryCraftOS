@@ -434,6 +434,16 @@ bool AddressSpace::join_allocation(uint64_t address, uint64_t size, uint64_t wit
   return true;
 }
 
+bool AddressSpace::split_allocation(uint64_t address, uint64_t size) {
+  uint64_t end = 0;
+  if (!prepare_range(address, size, &end) || !check(address, end - address, 0)) [[unlikely]] return false;
+  if (!split_at(address) || !split_at(end)) [[unlikely]] return false;
+  const uint64_t id = next_allocation_++;
+  for (uint64_t i = first_ending_after(address); i < regions_.count() && regions_[i]->base < end; ++i) regions_[i]->allocation = id;
+  ++generation_;
+  return true;
+}
+
 bool AddressSpace::unmap_allocation(uint64_t address) {
   const uint64_t i = first_ending_after(address);
   if (i >= regions_.count() || regions_[i]->base > address) return false;

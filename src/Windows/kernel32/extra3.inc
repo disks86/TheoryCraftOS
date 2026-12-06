@@ -572,7 +572,9 @@ EXPORT HANDLE WINAPI CreateRemoteThreadEx(HANDLE process, LPSECURITY_ATTRIBUTES 
       else { RtlReleaseActivationContext(active); active = NULL; }
     }
   }
-  const NTSTATUS status = NtCreateThreadEx(&thread, 0x1FFFFF, NULL, process, (PVOID)start, parameter, (start_suspended || affinity) ? 1 : 0, 0, stack, stack, NULL);
+  /* the size is what the stack commits at first, or with STACK_SIZE_PARAM_IS_A_RESERVATION (0x10000) what it reserves (the image's headers give the other) */
+  const SIZE_T commit = (flags & 0x10000) ? 0 : stack, reserve = (flags & 0x10000) ? stack : 0;
+  const NTSTATUS status = NtCreateThreadEx(&thread, 0x1FFFFF, NULL, process, (PVOID)start, parameter, (start_suspended || affinity) ? 1 : 0, 0, commit, reserve, NULL);
   if (!NT_SUCCESS(status)) {
     if (active) { RtlReleaseActivationContext(active); RtlFreeHeap(heap(), 0, parameter); }
     set_error(status == STATUS_NOT_IMPLEMENTED ? ERROR_NOT_SUPPORTED : RtlNtStatusToDosError(status));

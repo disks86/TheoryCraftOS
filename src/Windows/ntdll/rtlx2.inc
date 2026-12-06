@@ -558,26 +558,47 @@ EXPORT NTSTATUS NTAPI RtlCreateUserThread(HANDLE process, PVOID descriptor, BOOL
   if (thread_out) *thread_out = thread; else NtClose(thread);
   return STATUS_SUCCESS;
 }
-/* INITIAL_TEB: OldStackBase, OldStackLimit, StackBase, StackLimit, AllocatedStackBase */
-EXPORT NTSTATUS NTAPI RtlCreateUserStack(SIZE_T commit, SIZE_T reserve, ULONG_PTR zero_bits, SIZE_T guard_align, SIZE_T reserve_align, ULONG_PTR *initial_teb) {
-  (void)guard_align;
-  if (!reserve) reserve = 0x100000;
-  if (!reserve_align) reserve_align = 0x10000;
-  reserve = (reserve + reserve_align - 1) & ~(reserve_align - 1);
-  if (commit > reserve) reserve = commit;
+/* INITIAL_TEB: OldStackBase, OldStackLimit, StackBase, StackLimit, AllocatedStackBase.
+ * RtlCreateUserStack lays a stack out as Windows does: `reserve` bytes (0: the program's SizeOfStackReserve; rounded up to reserve_align, at least 1 MiB, on the 64 KiB
+ * granularity) of which the top `commit` (0: its SizeOfStackCommit; rounded up to commit_align and to pages) are committed, with a guard page below them if there is room;
+ * the rest is reserved for the stack to grow into. zero_bits limits where it lies, as NtAllocateVirtualMemory's. */
+EXPORT NTSTATUS NTAPI RtlCreateUserStack(SIZE_T commit, SIZE_T reserve, ULONG_PTR zero_bits, SIZE_T commit_align, SIZE_T reserve_align, ULONG_PTR *initial_teb) {
+  const SIZE_T page = 0x1000;
+  if (!commit_align || !reserve_align) return STATUS_INVALID_PARAMETER;
+  if (!commit || !reserve) {      /* the program's headers: IMAGE_OPTIONAL_HEADER.SizeOfStackReserve and SizeOfStackCommit */
+    const BYTE *nt = RtlImageNtHeader(NtCurrentPeb()->ImageBaseAddress);
+    SIZE_T image_reserve = 0x100000, image_commit = page;
+    if (nt) {
+      const BYTE *optional = nt + 24;
+      if (*(const WORD *)optional == 0x20B) { image_reserve = (SIZE_T)*(const ULONGLONG *)(optional + 72); image_commit = (SIZE_T)*(const ULONGLONG *)(optional + 80); }
+      else { image_reserve = *(const DWORD *)(optional + 72); image_commit = *(const DWORD *)(optional + 76); }
+    }
+    if (!reserve) reserve = image_reserve;
+    if (!commit) commit = image_commit;
+  }
+  if (commit > ~(SIZE_T)0 - commit_align || reserve > ~(SIZE_T)0 - reserve_align - 0x100000) return STATUS_INVALID_PARAMETER;
+  commit = (commit + commit_align - 1) / commit_align * commit_align;
+  commit = (commit + page - 1) & ~(page - 1);
+  reserve = (reserve + reserve_align - 1) / reserve_align * reserve_align;
+  if (reserve < commit) reserve = commit;
+  if (reserve < 0x100000) reserve = 0x100000;
+  reserve = (reserve + 0xFFFF) & ~(SIZE_T)0xFFFF;
   PVOID base = NULL;
   SIZE_T size = reserve;
-  NTSTATUS status = NtAllocateVirtualMemory(NtCurrentProcess(), &base, zero_bits, &size, 0x2000, 0x04);
+  NTSTATUS status = NtAllocateVirtualMemory(NtCurrentProcess(), &base, zero_bits, &size, MEM_RESERVE, PAGE_READWRITE);
   if (!NT_SUCCESS(status)) return status;
-  commit = (commit + 0xFFF) & ~(SIZE_T)0xFFF;
-  if (commit == 0) commit = 0x2000;
   PVOID top = (BYTE *)base + size - commit;
   SIZE_T commit_size = commit;
-  status = NtAllocateVirtualMemory(NtCurrentProcess(), &top, 0, &commit_size, 0x1000, 0x04);
-  if (!NT_SUCCESS(status)) { SIZE_T zero = 0; NtFreeVirtualMemory(NtCurrentProcess(), &base, &zero, 0x8000); return status; }
+  status = NtAllocateVirtualMemory(NtCurrentProcess(), &top, 0, &commit_size, MEM_COMMIT, PAGE_READWRITE);
+  if (NT_SUCCESS(status) && commit + page <= size) {      /* the guard page the stack grows through */
+    PVOID guard = (BYTE *)base + size - commit - page;
+    SIZE_T guard_size = page;
+    status = NtAllocateVirtualMemory(NtCurrentProcess(), &guard, 0, &guard_size, MEM_COMMIT, PAGE_READWRITE | 0x100 /* PAGE_GUARD */);
+  }
+  if (!NT_SUCCESS(status)) { SIZE_T zero = 0; NtFreeVirtualMemory(NtCurrentProcess(), &base, &zero, MEM_RELEASE); return status; }
   initial_teb[0] = initial_teb[1] = 0;
   initial_teb[2] = (ULONG_PTR)base + size;
-  initial_teb[3] = (ULONG_PTR)top;
+  initial_teb[3] = (ULONG_PTR)base + size - commit;
   initial_teb[4] = (ULONG_PTR)base;
   return STATUS_SUCCESS;
 }

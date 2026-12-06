@@ -82,16 +82,32 @@ uint32_t effective_protect(const AddressSpace& space, uint64_t address) {
   return page_constant(prot);
 }
 
-constexpr uint32_t kStatusAccessDenied = 0xC0000022u;
+constexpr uint32_t kStatusAccessDenied = 0xC0000022u, kStatusFreeVmNotAtBase = 0xC000009Fu, kStatusMemoryNotAllocated = 0xC00000A0u, kStatusInvalidParameter3 = 0xC00000F1u,
+                   kStatusInvalidParameter4 = 0xC00000F2u;
+constexpr uint32_t kMemReplacePlaceholder = 0x4000, kMemReservePlaceholder = 0x40000, kMemTopDown = 0x100000, kMemWriteWatch = 0x200000;
+constexpr uint32_t kMemCoalescePlaceholders = 0x1, kMemPreservePlaceholder = 0x2;      // (NtFreeVirtualMemory, with MEM_RELEASE)
+// The end of the addresses a 64-bit program may allocate at: SYSTEM_BASIC_INFORMATION.MaximumUserModeAddress (0x7FFFFFFEFFFF) + 1.
+constexpr uint64_t kUserLimit64 = 0x00007FFFFFFF0000ull;
 
 // ---- the operations, on one process
 
-void set_private_attributes(AddressSpace& space, uint64_t base, uint64_t size, uint32_t protect, uint32_t type) {
+void set_private_attributes(AddressSpace& space, uint64_t base, uint64_t size, uint32_t protect, uint32_t type, bool from_placeholder = false) {
   PageAttributes attributes;
   attributes.allocation_protect = protect;
   attributes.reserved = !(type & kMemCommit);
   attributes.protect = attributes.reserved ? kPageNoAccess : protect;
+  attributes.placeholder = (type & kMemReservePlaceholder) != 0;
+  attributes.from_placeholder = from_placeholder || attributes.placeholder;
   space.set_attributes(base, size, attributes);
+}
+
+// Whether a page of [base, base + size) is a placeholder (only a replacement or a free with the placeholder flags may touch those).
+bool range_has_placeholder(const AddressSpace& space, uint64_t base, uint64_t size) {
+  AddressSpace::RegionInfo region;
+  for (uint64_t i = space.region_index(base); space.region_at(i, &region) && region.base < base + size; ++i) {
+    if (region.attributes.placeholder) return true;
+  }
+  return false;
 }
 
 // Pages of a view of a SEC_RESERVE section were committed: the section remembers, and the other views of it in this address space show them committed too (with the
@@ -120,7 +136,9 @@ void commit_in_section(AddressSpace& space, uint64_t base, uint64_t size) {
   }
 }
 
-uint32_t vm_allocate(Process& target, uint64_t* base_io, uint64_t* size_io, uint32_t type, uint32_t protect) {
+// `high`: the end of the addresses the allocation may lie in when the place is ours to choose (the zero bits of NtAllocateVirtualMemory, the highest address of
+// NtAllocateVirtualMemoryEx), 0 for no limit; `low` and `alignment` (a power of two, or 0 for the granularity) narrow the choice further.
+uint32_t vm_allocate(Process& target, uint64_t* base_io, uint64_t* size_io, uint32_t type, uint32_t protect, uint64_t high = 0, uint64_t low = 0, uint64_t alignment = 0) {
   if (type == (kMemReserve | 0x400000)) type = kMemReserve;      // MEM_PHYSICAL (address windowing): a plain reservation
   AddressSpace* space = target.address_space();
   uint64_t base = *base_io, size = *size_io;
@@ -140,24 +158,51 @@ uint32_t vm_allocate(Process& target, uint64_t* base_io, uint64_t* size_io, uint
     *size_io = reset_size;
     return kStatusSuccess;
   }
-  constexpr uint32_t kMemWriteWatch = 0x200000;      // (kernel32 remembers which regions were asked to be watched: the pages are reported as written)
-  if (!(type & (kMemCommit | kMemReserve)) || (type & ~uint32_t{kMemCommit | kMemReserve | kMemWriteWatch | 0x100000 /*MEM_TOP_DOWN: from the top down (a 32-bit program's; a 64-bit one's is ours to choose)*/})) return kStatusInvalidParameter;
-  if ((type & kMemWriteWatch) && !(type & kMemReserve)) return kStatusInvalidParameter;      // MEM_WRITE_WATCH goes with MEM_RESERVE
-  if (!page_protection(protect, &prot)) return kStatusInvalidPageProtection;
-  if (!space) return kStatusNoMemory;
-  if (size == 0) return kStatusInvalidParameter;
+  // (MEM_WRITE_WATCH: kernel32 remembers which regions were asked to be watched; the pages are reported as written)
+  constexpr uint32_t kKnownTypes = kMemCommit | kMemReserve | kMemWriteWatch | kMemTopDown | kMemReservePlaceholder | kMemReplacePlaceholder;
+  if (!(type & (kMemCommit | kMemReserve)) || (type & ~kKnownTypes)) [[unlikely]] return kStatusInvalidParameter;
+  if ((type & kMemWriteWatch) && !(type & kMemReserve)) [[unlikely]] return kStatusInvalidParameter;      // MEM_WRITE_WATCH goes with MEM_RESERVE
+  // A placeholder is reserved, inaccessible address space and nothing else; a replacement is a new reservation in exactly the place of one.
+  if ((type & kMemReservePlaceholder) && ((type & ~uint32_t{kMemReserve | kMemReservePlaceholder | kMemTopDown}) != 0 || !(type & kMemReserve) || protect != kPageNoAccess)) [[unlikely]] {
+    return kStatusInvalidParameter;
+  }
+  if ((type & kMemReplacePlaceholder) && (!(type & kMemReserve) || base == 0)) [[unlikely]] return kStatusInvalidParameter;
+  if (!page_protection(protect, &prot)) [[unlikely]] return kStatusInvalidPageProtection;
+  if (!space) [[unlikely]] return kStatusNoMemory;
+  if (size == 0) [[unlikely]] return kStatusInvalidParameter;
   if ((protect & 0xFF) == kPageWriteCopy || (protect & 0xFF) == kPageExecuteWriteCopy) {      // private memory is not copy-on-write; only a view can be (committing into a view is checked below)
     PageAttributes existing;
     if (base == 0 || !space->attributes_at(AddressSpace::round_down(base), &existing) || (existing.type != PageAttributes::Mapped && existing.type != PageAttributes::Image)) return kStatusInvalidPageProtection;
   }
   if (!(type & kMemCommit)) prot = 0;      // reserved memory cannot be touched until it is committed
   uint64_t rounded = 0;
-  if (!AddressSpace::round_up(size, &rounded)) return kStatusInvalidParameter;
   if (base != 0) {
-    base = AddressSpace::round_down(base);
-    if (space->check(base, rounded, 0)) {
+    // A new reservation starts on the allocation granularity (64 KiB) and covers every page of [base, base + size); committing works page by page.
+    const uint64_t requested = base;
+    base = (type & kMemReserve) && !(type & kMemReplacePlaceholder) ? requested & ~(kAllocationGranularity - 1) : AddressSpace::round_down(requested);
+    uint64_t end = 0;
+    if (size > ~uint64_t{0} - requested || !AddressSpace::round_up(requested + size, &end)) [[unlikely]] return kStatusInvalidParameter;
+    rounded = end - base;
+    if (base < AddressSpace::kWindowsLowest) [[unlikely]] return kStatusInvalidParameter;      // (the lowest 64 KiB are never given out)
+    if (!space->is_32bit() && end > kUserLimit64) [[unlikely]] return kStatusInvalidParameter;      // beyond the user's addresses
+    if (type & kMemReplacePlaceholder) {
+      // Exactly one placeholder, the whole of it: it becomes an allocation of its own (fresh, zeroed pages) that can be turned back into a placeholder.
+      uint64_t extent_base = 0, extent_size = 0;
+      PageAttributes existing;
+      if (!space->allocation_extent(base, &extent_base, &extent_size) || extent_base != base || extent_size != rounded || !space->attributes_at(base, &existing) ||
+          !existing.placeholder) [[unlikely]] {
+        return kStatusConflictingAddresses;
+      }
+      if (!space->unmap(base, rounded)) [[unlikely]] return kStatusNoMemory;
+      if (!space->map(base, rounded, prot)) [[unlikely]] {
+        if (space->map(base, rounded, 0)) set_private_attributes(*space, base, rounded, kPageNoAccess, kMemReserve | kMemReservePlaceholder);      // (the placeholder comes back)
+        return kStatusNoMemory;
+      }
+      set_private_attributes(*space, base, rounded, protect, type & ~kMemReplacePlaceholder, true);
+    } else if (space->check(base, rounded, 0)) {
       // Committing pages that were reserved earlier.
-      if (!(type & kMemCommit)) return kStatusConflictingAddresses;
+      if (type & kMemReserve) return kStatusConflictingAddresses;      // (the place is taken)
+      if (range_has_placeholder(*space, base, rounded)) return kStatusConflictingAddresses;      // a placeholder is never committed: it has to be replaced
       PageAttributes existing;
       if (space->attributes_at(base, &existing) && existing.type == PageAttributes::Image) return kStatusAccessDenied;      // the pages of an image are never committed again
       if (space->attributes_at(base, &existing) && existing.type == PageAttributes::Mapped) {      // a view: a file's pages are already there; plain memory takes what the view allows
@@ -173,11 +218,20 @@ uint32_t vm_allocate(Process& target, uint64_t* base_io, uint64_t* size_io, uint
       set_private_attributes(*space, base, rounded, protect, type);
     }
   } else {
+    if (!AddressSpace::round_up(size, &rounded)) [[unlikely]] return kStatusInvalidParameter;
     uint64_t at = 0;
-    if (space->is_32bit()) {
+    const bool top_down = (type & kMemTopDown) != 0;
+    if (high != 0 || low != 0 || alignment > kAllocationGranularity) {
+      // A place inside limits: the lowest that fits, or with MEM_TOP_DOWN the highest.
+      const uint64_t from = low > AddressSpace::kWindowsLowest ? low : AddressSpace::kWindowsLowest;
+      uint64_t to = space->is_32bit() ? AddressSpace::kWindowsHighest32 : kUserLimit64;
+      if (high != 0 && high < to) to = high;
+      const uint64_t align = alignment > kAllocationGranularity ? alignment : kAllocationGranularity;
+      if (to <= from || !space->find_free_in(rounded, from, to, align, top_down, &at)) return kStatusNoMemory;
+    } else if (space->is_32bit()) {
       // A 32-bit program: the lowest free place, or with MEM_TOP_DOWN the highest, as Windows chooses - a cursor that only moves up leaves the holes that frees make
       // behind it, and a long-running program walks to the top of its 2 GiB and fails while most of them are free.
-      if (!space->find_free_windows32(rounded, (type & 0x100000) != 0, &at)) return kStatusNoMemory;
+      if (!space->find_free_windows32(rounded, top_down, &at)) return kStatusNoMemory;
     } else {
       const uint64_t hint = (target.mmap_cursor() + kAllocationGranularity - 1) & ~(kAllocationGranularity - 1);
       for (uint64_t probe = hint, attempt = 0;; ++attempt) {      // reservations begin on the allocation granularity: a free place that starts on it
@@ -189,7 +243,7 @@ uint32_t vm_allocate(Process& target, uint64_t* base_io, uint64_t* size_io, uint
     }
     if (!space->map(at, rounded, prot)) return kStatusNoMemory;
     set_private_attributes(*space, at, rounded, protect, type);
-    if (!space->is_32bit()) target.set_mmap_cursor(at + rounded);
+    if (!space->is_32bit() && high == 0 && low == 0 && alignment <= kAllocationGranularity) target.set_mmap_cursor(at + rounded);
     base = at;
   }
   *base_io = base;
@@ -197,34 +251,103 @@ uint32_t vm_allocate(Process& target, uint64_t* base_io, uint64_t* size_io, uint
   return kStatusSuccess;
 }
 
+// The allocation `address` lies in: where it starts, how long it is, and what its pages are.
+struct Allocation {
+  uint64_t base = 0, size = 0;
+  PageAttributes attributes;
+};
+bool allocation_at(const AddressSpace& space, uint64_t address, Allocation* out) {
+  return space.allocation_extent(address, &out->base, &out->size) && space.attributes_at(address, &out->attributes);
+}
+
+// Releases [base, base + size) of the private allocation `a` (which it lies in): the pages go, and what is left after the hole becomes an allocation of its own, as
+// Windows cuts the allocation in two. With `preserve`, the pages become a placeholder (an allocation of their own) instead of free addresses.
+uint32_t release_part(AddressSpace& space, const Allocation& a, uint64_t base, uint64_t size, bool preserve) {
+  const uint64_t end = base + size, allocation_end = a.base + a.size;
+  if (!space.unmap(base, size)) [[unlikely]] return kStatusNoMemory;
+  if (end < allocation_end && base > a.base && !space.split_allocation(end, allocation_end - end)) [[unlikely]] return kStatusNoMemory;
+  if (preserve) {
+    if (!space.map(base, size, 0)) [[unlikely]] return kStatusNoMemory;
+    set_private_attributes(space, base, size, kPageNoAccess, kMemReserve | kMemReservePlaceholder);
+  }
+  return kStatusSuccess;
+}
+
 uint32_t vm_free(Process& target, uint64_t* base_io, uint64_t* size_io, uint32_t type) {
   AddressSpace* space = target.address_space();
-  uint64_t base = *base_io, size = *size_io;
-  if (!space) return kStatusNoMemory;
-  if (type == kMemRelease) {
-    // Releases the whole allocation `base` is the start of (as NtAllocateVirtualMemory returned it); the size must be 0.
-    uint64_t region_base = 0, region_size = 0;
-    if (size != 0) return kStatusInvalidParameter;
-    if (!space->allocation_extent(base, &region_base, &region_size) || region_base != base) return kStatusUnableToFreeVm;
-    if (!space->unmap(region_base, region_size)) return kStatusUnableToFreeVm;
-    *base_io = region_base;
-    *size_io = region_size;
+  if (!space) [[unlikely]] return kStatusNoMemory;
+  const uint32_t placeholder_flags = type & (kMemCoalescePlaceholders | kMemPreservePlaceholder);
+  const uint32_t action = type & ~(kMemCoalescePlaceholders | kMemPreservePlaceholder);
+  if (placeholder_flags != 0 && (action != kMemRelease || placeholder_flags == (kMemCoalescePlaceholders | kMemPreservePlaceholder))) [[unlikely]] return kStatusInvalidParameter4;
+  if (action != kMemRelease && action != kMemDecommit) [[unlikely]] return kStatusInvalidParameter;
+  const uint64_t address = *base_io;
+  uint64_t size = *size_io;
+  const uint64_t base = AddressSpace::round_down(address);
+  if (size != 0) {      // every page that [address, address + size) touches
+    uint64_t end = 0;
+    if (size > ~uint64_t{0} - address || !AddressSpace::round_up(address + size, &end)) [[unlikely]] return kStatusInvalidParameter;
+    size = end - base;
+  }
+  if (base == 0 || base >= AddressSpace::kUserTop) [[unlikely]] return kStatusInvalidParameter;
+  Allocation a;
+  if (!allocation_at(*space, base, &a)) [[unlikely]] return kStatusMemoryNotAllocated;
+  if (a.attributes.type != PageAttributes::Private) {
+    // A view or an image (NtUnmapViewOfSection's): only all of it, asked for at its base, is let go of here. Its pages stay committed.
+    if (action != kMemRelease || placeholder_flags != 0 || size != 0 || base != a.base) [[unlikely]] return kStatusInvalidParameter;
+    if (!space->unmap(a.base, a.size)) [[unlikely]] return kStatusUnableToFreeVm;
+    *base_io = a.base;
+    *size_io = a.size;
     return kStatusSuccess;
   }
-  if (type == kMemDecommit) {
-    uint64_t rounded = 0;
-    base = AddressSpace::round_down(base);
-    if (size == 0 || !AddressSpace::round_up(size, &rounded)) return kStatusInvalidParameter;
-    PageAttributes existing;
-    if (space->attributes_at(base, &existing) && existing.type != PageAttributes::Private) return kStatusInvalidParameter;      // the pages of a view stay committed
-    if (!space->protect(base, rounded, 0)) return kStatusUnableToFreeVm;      // decommitted pages become inaccessible, and their memory goes (committed again, they are zero)
-    space->set_page_protect(base, rounded, kPageNoAccess, true);
-    space->discard(base, rounded);
+  if (size == 0 && base != a.base) [[unlikely]] return kStatusFreeVmNotAtBase;
+  if (size != 0 && size > a.base + a.size - base && !(placeholder_flags & kMemCoalescePlaceholders)) [[unlikely]] return kStatusUnableToFreeVm;
+  if (action == kMemDecommit) {
+    // Size 0 at the base: the whole allocation (and the size stays 0, as Windows reports it).
+    const uint64_t length = size != 0 ? size : a.size;
+    if (range_has_placeholder(*space, base, length)) [[unlikely]] return kStatusConflictingAddresses;
+    if (!space->protect(base, length, 0)) [[unlikely]] return kStatusUnableToFreeVm;      // decommitted pages become inaccessible, and their memory goes (committed again, they are zero)
+    space->set_page_protect(base, length, kPageNoAccess, true);
+    space->discard(base, length);
     *base_io = base;
-    *size_io = rounded;
+    *size_io = size;
     return kStatusSuccess;
   }
-  return kStatusInvalidParameter;
+  if (placeholder_flags & kMemCoalescePlaceholders) {
+    // Placeholders next to each other, from the start of the first to the end of the last, become one.
+    if (size == 0) [[unlikely]] return kStatusInvalidParameter3;
+    if (base != a.base || !a.attributes.placeholder || size > ~uint64_t{0} - base) [[unlikely]] return kStatusConflictingAddresses;
+    const uint64_t end = base + size;
+    uint64_t at = base, pieces = 0;
+    while (at < end) {
+      Allocation piece;
+      if (!allocation_at(*space, at, &piece) || piece.base != at || !piece.attributes.placeholder || piece.size > end - at) [[unlikely]] return kStatusConflictingAddresses;
+      at += piece.size;
+      ++pieces;
+    }
+    if (pieces < 2) [[unlikely]] return kStatusConflictingAddresses;
+    if (!space->join_allocation(base, size, base)) [[unlikely]] return kStatusNoMemory;
+    set_private_attributes(*space, base, size, kPageNoAccess, kMemReserve | kMemReservePlaceholder);      // (one run of pages again)
+    *base_io = base;
+    *size_io = size;
+    return kStatusSuccess;
+  }
+  if (placeholder_flags & kMemPreservePlaceholder) {
+    // Memory that replaced a placeholder becomes one again; a placeholder is split, the part freed becoming a placeholder of its own.
+    if (!a.attributes.from_placeholder) [[unlikely]] return kStatusConflictingAddresses;
+    if (size == 0) [[unlikely]] return kStatusInvalidParameter3;
+    if (a.attributes.placeholder && base == a.base && size == a.size) [[unlikely]] return kStatusConflictingAddresses;      // (there is nothing to split off)
+    const uint32_t status = release_part(*space, a, base, size, true);
+    if (status != kStatusSuccess) [[unlikely]] return status;
+    *base_io = base;
+    *size_io = size;
+    return kStatusSuccess;
+  }
+  if (size == 0) size = a.size;
+  const uint32_t status = release_part(*space, a, base, size, false);
+  if (status != kStatusSuccess) [[unlikely]] return status;
+  *base_io = base;
+  *size_io = size;
+  return kStatusSuccess;
 }
 
 uint32_t vm_protect(Process& target, uint64_t* base_io, uint64_t* size_io, uint32_t protect, uint32_t* old_protect) {
@@ -238,15 +361,25 @@ uint32_t vm_protect(Process& target, uint64_t* base_io, uint64_t* size_io, uint3
     PageAttributes existing;
     if (!space->attributes_at(base, &existing) || existing.type == PageAttributes::Private) return kStatusInvalidPageProtection;
   }
-  if (*size_io == 0 || !AddressSpace::round_up(*size_io, &rounded)) return kStatusInvalidParameter;
+  {      // every page that [address, address + size) touches
+    uint64_t end = 0;
+    if (*size_io == 0 || *size_io > ~uint64_t{0} - *base_io || !AddressSpace::round_up(*base_io + *size_io, &end)) [[unlikely]] return kStatusInvalidParameter;
+    rounded = end - base;
+  }
   uint8_t old = 0;
-  if (!space->protection_at(base, &old)) return kStatusConflictingAddresses;
+  if (!space->protection_at(base, &old)) [[unlikely]] {      // (nothing there: the old protection reads PAGE_NOACCESS)
+    *old_protect = kPageNoAccess;
+    return kStatusConflictingAddresses;
+  }
   {      // every page of the range has to be committed
     AddressSpace::RegionInfo region;
     for (uint64_t i = space->region_index(base); space->region_at(i, &region); ++i) {
       if (region.base + region.size <= base) continue;
       if (region.base >= base + rounded) break;
-      if (region.attributes.protect != 0 && region.attributes.reserved) return kStatusConflictingAddresses;
+      if (region.attributes.protect != 0 && region.attributes.reserved) [[unlikely]] {
+        *old_protect = kPageNoAccess;
+        return 0xC000002Du;      // STATUS_NOT_COMMITTED
+      }
     }
   }
   *old_protect = effective_protect(*space, base);
@@ -314,6 +447,61 @@ void vm_query(Process& target, uint64_t address, uint8_t* out) {
     put32(36, 0x01);         // PAGE_NOACCESS
   }
 }
+
+constexpr uint32_t kStatusInvalidAddress = 0xC0000141u;
+constexpr uint32_t kMemoryBasicInformation = 0, kMemoryRegionInformation = 3, kMemoryImageInformation = 6;
+
+// NtQueryVirtualMemory's other classes, for the page at `address` (48 bytes at most go to `out`):
+// MemoryRegionInformation (MEMORY_REGION_INFORMATION): the allocation the page is in - its base and protection, its length, and the memory it is charged for (the committed
+// pages of private memory; the pages of a view that are copy-on-write or were copied, a shared page being the section's).
+// MemoryImageInformation (MEMORY_IMAGE_INFORMATION): the image the page is in (its base and the SizeOfImage of its headers), zeros for other memory.
+// A free page is STATUS_INVALID_ADDRESS.
+uint32_t vm_query_class(Process& target, uint64_t address, uint32_t klass, uint8_t* out) {
+  for (uint32_t i = 0; i < 48; ++i) out[i] = 0;
+  auto put64 = [&](uint32_t at, uint64_t v) { for (uint32_t i = 0; i < 8; ++i) out[at + i] = uint8_t(v >> (8 * i)); };
+  auto put32 = [&](uint32_t at, uint32_t v) { for (uint32_t i = 0; i < 4; ++i) out[at + i] = uint8_t(v >> (8 * i)); };
+  if (klass == kMemoryBasicInformation) {
+    vm_query(target, address, out);
+    return kStatusSuccess;
+  }
+  AddressSpace* space = target.address_space();
+  const uint64_t page = AddressSpace::round_down(address);
+  uint64_t base = 0, size = 0;
+  PageAttributes attributes;
+  if (!space || !space->allocation_extent(page, &base, &size) || !space->attributes_at(page, &attributes)) [[unlikely]] return kStatusInvalidAddress;
+  uint64_t first = base;
+  space->allocation_base(page, &first);
+  if (klass == kMemoryRegionInformation) {
+    uint64_t commit = 0;
+    AddressSpace::RegionInfo region;
+    for (uint64_t i = space->region_index(base); space->region_at(i, &region) && region.base < base + size; ++i) {
+      const PageAttributes& a = region.attributes;
+      const bool charged = a.type == PageAttributes::Private ? !a.reserved : (!a.reserved && (a.copied || (a.protect & 0xFF) == kPageWriteCopy || (a.protect & 0xFF) == kPageExecuteWriteCopy));
+      commit += charged ? region.size : 0;
+    }
+    put64(0, first);                                                                           // AllocationBase
+    put32(8, attributes.allocation_protect ? attributes.allocation_protect : effective_protect(*space, page));      // AllocationProtect
+    put32(12, attributes.type == PageAttributes::Image ? 0x4u : attributes.file_view ? 0x2u : 0u);      // RegionType: MappedImage, MappedDataFile
+    put64(16, base + size - first);                                                            // RegionSize
+    put64(24, commit);                                                                         // CommitSize
+    return kStatusSuccess;                                                                     // (PartitionId, NodePreference: 0)
+  }
+  // kMemoryImageInformation
+  if (attributes.type != PageAttributes::Image) return kStatusSuccess;
+  uint8_t header[4] = {}, image_size[4] = {};
+  uint32_t nt_offset = 0, size_of_image = 0;
+  if (space->read_privileged(first + 0x3C, ByteView(header, 4))) {
+    for (uint32_t i = 0; i < 4; ++i) nt_offset |= uint32_t{header[i]} << (8 * i);
+    if (nt_offset < 0x1000 && space->read_privileged(first + nt_offset + 0x50, ByteView(image_size, 4))) {      // IMAGE_NT_HEADERS.OptionalHeader.SizeOfImage (PE32 and PE32+)
+      for (uint32_t i = 0; i < 4; ++i) size_of_image |= uint32_t{image_size[i]} << (8 * i);
+    }
+  }
+  put64(0, first);                                                       // ImageBase
+  put64(8, size_of_image ? size_of_image : base + size - first);         // SizeOfImage
+  put32(16, 0);                                                          // ImageFlags: mapped whole, executable, not signed
+  return kStatusSuccess;
+}
+
 
 // How many bytes from `address` on lie in committed pages (readable or not: another program's memory is reached without its permissions).
 uint64_t committed_prefix(AddressSpace& space, uint64_t address, uint64_t size) {
@@ -445,11 +633,11 @@ uint32_t run_remote(Process& target, IProcessRuntime::RemoteOp& op) {
   switch (op.kind) {
     case IProcessRuntime::RemoteOp::Read: return vm_read(target, op.address, op.out, &op.done);
     case IProcessRuntime::RemoteOp::Write: return vm_write(target, op.address, op.in, &op.done);
-    case IProcessRuntime::RemoteOp::Allocate: return vm_allocate(target, &op.address, &op.size, op.type, op.protect);
+    case IProcessRuntime::RemoteOp::Allocate: return vm_allocate(target, &op.address, &op.size, op.type, op.protect, op.argument, op.stack_size, op.thread_id);
     case IProcessRuntime::RemoteOp::Free: return vm_free(target, &op.address, &op.size, op.type);
     case IProcessRuntime::RemoteOp::Protect: return vm_protect(target, &op.address, &op.size, op.protect, &op.old_protect);
-    case IProcessRuntime::RemoteOp::Query: vm_query(target, op.address, op.info); return kStatusSuccess;
-    case IProcessRuntime::RemoteOp::CreateThread: return create_thread_in(target, op.address, op.argument, op.suspended, op.stack_size, &op.thread_id);
+    case IProcessRuntime::RemoteOp::Query: return vm_query_class(target, op.address, op.type, op.info);      // (`type`: the information class)
+    case IProcessRuntime::RemoteOp::CreateThread: return create_thread_in(target, op.address, op.argument, op.suspended, op.stack_size, op.size, op.done, &op.thread_id);      // (commit, reserve, address limit)
     case IProcessRuntime::RemoteOp::ThreadStatus: {
       const uint32_t status = thread_status_in(target, op.thread_id, &op.size);
       const Process::ThreadRecord* record = target.find_thread(op.thread_id);
@@ -481,7 +669,37 @@ uint32_t run_remote(Process& target, IProcessRuntime::RemoteOp& op) {
   return kStatusInvalidParameter;
 }
 
+namespace {
+// Allocates in this process or (a handle to) another one; `high`, `low` and `alignment` limit where the place is chosen (see vm_allocate). For another process they travel
+// in the RemoteOp fields an allocation has no use for otherwise: argument (high), stack_size (low) and thread_id (alignment).
+uint32_t allocate_in(Process& process, bool remote, uint64_t pid, uint64_t* base, uint64_t* size, uint32_t type, uint32_t protect, uint64_t high, uint64_t low, uint64_t alignment) {
+  if (!remote) return vm_allocate(process, base, size, type, protect, high, low, alignment);
+  IProcessRuntime::RemoteOp op;
+  op.kind = IProcessRuntime::RemoteOp::Allocate;
+  op.address = *base; op.size = *size; op.type = type; op.protect = protect;
+  op.argument = high; op.stack_size = low; op.thread_id = alignment;
+  const uint32_t status = process.runtime()->remote_operation(pid, op);
+  *base = op.address; *size = op.size;
+  return status;
+}
+}  // namespace
+
+uint32_t zero_bits_limit(uint64_t zero_bits, uint64_t* high) {
+  *high = 0;
+  if (zero_bits >= 32) {
+    const uint64_t top_bit = 63 - uint64_t(__builtin_clzll(zero_bits));
+    *high = top_bit >= 46 ? 0 : uint64_t{2} << top_bit;      // (a mask that reaches the top of the user half limits nothing)
+  } else if (zero_bits > 21) [[unlikely]] {
+    return kStatusInvalidParameter3;
+  } else if (zero_bits != 0) {
+    *high = uint64_t{1} << (32 - zero_bits);
+  }
+  return kStatusSuccess;
+}
+
 // NtAllocateVirtualMemory(Process, PVOID* Base, ULONG_PTR ZeroBits, PSIZE_T Size, ULONG Type, ULONG Protect)
+// ZeroBits: 1 to 21, how many of the high bits of a 32-bit address must be zero (the allocation ends below 1 << (32 - ZeroBits)); larger than 31 (a 64-bit caller), a mask whose
+// leading zeros the address must keep (it ends below the mask's highest set bit, doubled).
 uint32_t nt_allocate_virtual_memory(Process& process, const SyscallRequest& r) {
   uint64_t type = 0, protect = 0, base = 0, size = 0, pid = 0;
   bool remote = false;
@@ -489,23 +707,21 @@ uint32_t nt_allocate_virtual_memory(Process& process, const SyscallRequest& r) {
   const uint32_t resolved = resolve(process, r.args[0], &remote, &pid, 0x8);      // PROCESS_VM_OPERATION
   if (resolved != kStatusSuccess) return resolved;
   if (!process.read_user_u64(r.args[1], &base) || !process.read_user_u64(r.args[3], &size)) return kStatusAccessViolation;
-  uint32_t status;
-  if (remote) {
-    IProcessRuntime::RemoteOp op;
-    op.kind = IProcessRuntime::RemoteOp::Allocate;
-    op.address = base; op.size = size; op.type = uint32_t(type); op.protect = uint32_t(protect);
-    status = process.runtime()->remote_operation(pid, op);
-    base = op.address; size = op.size;
-  } else {
-    status = vm_allocate(process, &base, &size, uint32_t(type), uint32_t(protect));
-  }
+  uint64_t high = 0;
+  const uint32_t limited = zero_bits_limit(r.args[2], &high);
+  if (limited != kStatusSuccess) [[unlikely]] return limited;
+  if (type & kMemReservePlaceholder) [[unlikely]] return kStatusInvalidParameter;      // placeholders are made with NtAllocateVirtualMemoryEx only
+  if (type & kMemReplacePlaceholder) [[unlikely]] return kStatusInvalidParameter;
+  const uint32_t status = allocate_in(process, remote, pid, &base, &size, uint32_t(type), uint32_t(protect), high, 0, 0);
   if (status != kStatusSuccess) return status;
   return process.write_user_u64(r.args[1], base) && process.write_user_u64(r.args[3], size) ? kStatusSuccess : kStatusAccessViolation;
 }
 
 // NtAllocateVirtualMemoryEx(Process, PVOID* Base, PSIZE_T Size, ULONG Type, ULONG Protect, PMEM_EXTENDED_PARAMETER Parameters, ULONG Count) (VirtualAlloc2, VirtualAllocExNuma):
-// the allocation of NtAllocateVirtualMemory with extended parameters. Address requirements (type 1: lowest/highest address, alignment) are honoured; a NUMA node (2), a partition
-// (3) and attribute flags (5) are accepted and have no effect on this machine's one memory; a physical-pages handle (4) is not supported.
+// the allocation of NtAllocateVirtualMemory with extended parameters (each type at most once). Address requirements (type 1: lowest starting address, on the 64 KiB granularity;
+// highest ending address, the last byte of a page; an alignment, a power of two of at least 64 KiB) choose where the memory goes and cannot go with a base of the caller's; a
+// NUMA node (2), a partition (3) and attribute flags (5) are accepted and have no effect on this machine's one memory (except EC_CODE: see below); a physical-pages
+// handle (4) is not supported. Placeholders (MEM_RESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER) are made and replaced here.
 uint32_t nt_allocate_virtual_memory_ex(Process& process, const SyscallRequest& r) {
   uint64_t protect = 0, parameters = 0, count = 0, base = 0, size = 0, pid = 0;
   bool remote = false;
@@ -514,59 +730,36 @@ uint32_t nt_allocate_virtual_memory_ex(Process& process, const SyscallRequest& r
   const uint32_t resolved = resolve(process, r.args[0], &remote, &pid, 0x8);      // PROCESS_VM_OPERATION
   if (resolved != kStatusSuccess) return resolved;
   if (!process.read_user_u64(r.args[1], &base) || !process.read_user_u64(r.args[2], &size)) return kStatusAccessViolation;
-  if (count > 64 || (count != 0 && parameters == 0)) return kStatusInvalidParameter;
+  if (count > 64 || (count != 0 && parameters == 0)) [[unlikely]] return kStatusInvalidParameter;
   uint64_t lowest = 0, highest = 0, alignment = 0;
+  uint32_t seen = 0;      // (the types given so far: each may come once)
   for (uint64_t i = 0; i < count; ++i) {
     uint8_t entry[16];
-    if (!process.read_user(parameters + i * 16, ByteView(entry))) return kStatusAccessViolation;
+    if (!process.read_user(parameters + i * 16, ByteView(entry))) [[unlikely]] return kStatusAccessViolation;
     const uint8_t kind = entry[0];
+    uint64_t value = 0;
+    for (int k = 0; k < 8; ++k) value |= uint64_t(entry[8 + k]) << (8 * k);
+    if (kind == 0 || kind > 5 || (seen & (1u << kind))) [[unlikely]] return kStatusInvalidParameter;
+    seen |= 1u << kind;
     if (kind == 1) {
-      uint64_t pointer = 0;
-      for (int k = 0; k < 8; ++k) pointer |= uint64_t(entry[8 + k]) << (8 * k);
       uint64_t fields[3] = {};
-      if (!process.read_user_u64(pointer, &fields[0]) || !process.read_user_u64(pointer + 8, &fields[1]) || !process.read_user_u64(pointer + 16, &fields[2])) return kStatusAccessViolation;
+      if (!process.read_user_u64(value, &fields[0]) || !process.read_user_u64(value + 8, &fields[1]) || !process.read_user_u64(value + 16, &fields[2])) [[unlikely]] return kStatusAccessViolation;
       lowest = fields[0]; highest = fields[1]; alignment = fields[2];
-      if (alignment != 0 && ((alignment & (alignment - 1)) != 0 || alignment < 0x1000)) return kStatusInvalidParameter;
-      if (highest != 0 && highest < lowest) return kStatusInvalidParameter;
+      const uint64_t user_max = kUserLimit64 - 1;      // (lpMaximumApplicationAddress)
+      if (alignment != 0 && ((alignment & (alignment - 1)) != 0 || alignment < kAllocationGranularity)) [[unlikely]] return kStatusInvalidParameter;
+      if ((lowest & (kAllocationGranularity - 1)) != 0 || lowest > user_max) [[unlikely]] return kStatusInvalidParameter;
+      if (highest != 0 && (((highest + 1) & (AddressSpace::kPageSize - 1)) != 0 || highest > user_max || highest < lowest)) [[unlikely]] return kStatusInvalidParameter;
     } else if (kind == 4) {
       return 0xC00000BBu;      // STATUS_NOT_SUPPORTED (user physical pages)
-    } else if (kind == 0 || kind > 5) {
-      return kStatusInvalidParameter;
+    } else if (kind == 5) {
+      // MEM_EXTENDED_PARAMETER_EC_CODE (0x40) marks ARM64EC code in an x64 process, which exists only on an ARM64 host: this x64 machine has no EC code map, so it is refused as
+      // x64 Windows refuses it (STATUS_INVALID_PARAMETER) instead of being accepted and then not being EC code to RtlIsEcCode and the unwinder.
+      if (value & 0x40u) [[unlikely]] return kStatusInvalidParameter;
     }
   }
-  auto allocate = [&](uint64_t* b, uint64_t* s, uint32_t type, uint32_t prot) -> uint32_t {
-    if (!remote) return vm_allocate(process, b, s, type, prot);
-    IProcessRuntime::RemoteOp op;
-    op.kind = IProcessRuntime::RemoteOp::Allocate;
-    op.address = *b; op.size = *s; op.type = type; op.protect = prot;
-    const uint32_t status = process.runtime()->remote_operation(pid, op);
-    *b = op.address; *s = op.size;
-    return status;
-  };
-  auto release = [&](uint64_t b) {
-    uint64_t rb = b, rs = 0;
-    if (!remote) { vm_free(process, &rb, &rs, 0x8000u); return; }
-    IProcessRuntime::RemoteOp op;
-    op.kind = IProcessRuntime::RemoteOp::Free;
-    op.address = b; op.size = 0; op.type = 0x8000u;
-    process.runtime()->remote_operation(pid, op);
-  };
-  const uint32_t type = uint32_t(r.args[3]);
-  uint32_t status;
-  if (base == 0 && alignment > 0x10000) {      // reserve more than needed to find an aligned spot, give it back and take exactly that spot
-    uint64_t probe = 0, probe_size = size + alignment;
-    if (probe_size < size) return kStatusInvalidParameter;
-    status = allocate(&probe, &probe_size, 0x2000u, 1);
-    if (status != kStatusSuccess) return status;
-    release(probe);
-    base = (probe + alignment - 1) & ~(alignment - 1);
-  }
-  status = allocate(&base, &size, type, uint32_t(protect));
+  if (base != 0 && (lowest != 0 || highest != 0 || alignment != 0)) [[unlikely]] return kStatusInvalidParameter;      // (the caller chose the place)
+  const uint32_t status = allocate_in(process, remote, pid, &base, &size, uint32_t(r.args[3]), uint32_t(protect), highest != 0 ? highest + 1 : 0, lowest, alignment);
   if (status != kStatusSuccess) return status;
-  if ((lowest != 0 && base < lowest) || (highest != 0 && base + size - 1 > highest) || (alignment != 0 && (base & (alignment - 1)) != 0)) {
-    release(base);
-    return kStatusNoMemory;
-  }
   return process.write_user_u64(r.args[1], base) && process.write_user_u64(r.args[2], size) ? kStatusSuccess : kStatusAccessViolation;
 }
 
@@ -641,36 +834,50 @@ uint32_t nt_protect_virtual_memory(Process& process, const SyscallRequest& r) {
     }
     status = vm_protect(process, &base, &size, uint32_t(r.args[3]), &old);
   }
-  if (status != kStatusSuccess) return status;
   uint8_t bytes[4] = {uint8_t(old), uint8_t(old >> 8), uint8_t(old >> 16), uint8_t(old >> 24)};
+  if (status != kStatusSuccess) {      // (a range that is not there or not committed still reports its old protection, PAGE_NOACCESS)
+    if (old != 0) process.write_user(old_pointer, ConstByteView(bytes, 4));
+    return status;
+  }
   if (!process.write_user(old_pointer, ConstByteView(bytes, 4))) return kStatusAccessViolation;
   return process.write_user_u64(r.args[1], base) && process.write_user_u64(r.args[2], size) ? kStatusSuccess : kStatusAccessViolation;
 }
 
-// NtQueryVirtualMemory(Process, BaseAddress, MemoryBasicInformation = 0, Buffer, Length, ReturnLength): MEMORY_BASIC_INFORMATION (48 bytes) for the page.
+// NtQueryVirtualMemory(Process, BaseAddress, Class, Buffer, Length, ReturnLength): MemoryBasicInformation (MEMORY_BASIC_INFORMATION, 48 bytes), MemoryRegionInformation
+// (MEMORY_REGION_INFORMATION, 48 bytes; a buffer that ends after RegionSize gets that much) and MemoryImageInformation (MEMORY_IMAGE_INFORMATION, 24 bytes) for the page.
 uint32_t nt_query_virtual_memory(Process& process, const SyscallRequest& r) {
   uint64_t length = 0, returned = 0, pid = 0;
   bool remote = false;
   if (!argument(process, r, 4, &length) || !argument(process, r, 5, &returned)) return kStatusAccessViolation;
   const uint32_t resolved = resolve(process, r.args[0], &remote, &pid, 0x400 | 0x1000, true);      // PROCESS_QUERY_INFORMATION or PROCESS_QUERY_LIMITED_INFORMATION
   if (resolved != kStatusSuccess) return resolved;
-  if ((r.args[2] & 0xFFFFFFFFu) != 0) return kStatusInvalidInfoClass;      // (a ULONG: mask the undefined upper half)
-  if ((length & 0xFFFFFFFFu) < 48) return kStatusInfoLengthMismatch;
-  if (AddressSpace::round_down(r.args[1]) >= AddressSpace::kUserTop) return kStatusInvalidParameter;
+  const uint32_t klass = uint32_t(r.args[2]);      // (a ULONG: mask the undefined upper half)
+  uint64_t least = 0, full = 0;      // the smallest buffer the class takes, and its whole structure
+  switch (klass) {
+    case kMemoryBasicInformation: least = 48; full = 48; break;
+    case kMemoryRegionInformation: least = 24; full = 48; break;      // (up to RegionSize: older Windows' structure)
+    case kMemoryImageInformation: least = 24; full = 24; break;
+    default: return kStatusInvalidInfoClass;
+  }
+  if (length < least) [[unlikely]] return kStatusInfoLengthMismatch;
+  if (AddressSpace::round_down(r.args[1]) >= AddressSpace::kUserTop) [[unlikely]] return kStatusInvalidParameter;
   uint8_t out[48];
+  uint32_t status;
   if (remote) {
     IProcessRuntime::RemoteOp op;
     op.kind = IProcessRuntime::RemoteOp::Query;
     op.address = r.args[1];
-    const uint32_t status = process.runtime()->remote_operation(pid, op);
-    if (status != kStatusSuccess) return status;
+    op.type = klass;
+    status = process.runtime()->remote_operation(pid, op);
     for (uint32_t i = 0; i < 48; ++i) out[i] = op.info[i];
   } else {
-    if (!process.address_space()) return kStatusNoMemory;
-    vm_query(process, r.args[1], out);
+    if (!process.address_space()) [[unlikely]] return kStatusNoMemory;
+    status = vm_query_class(process, r.args[1], klass, out);
   }
-  if (!process.write_user(r.args[3], ConstByteView(out, 48))) return kStatusAccessViolation;
-  if (returned != 0 && !process.write_user_u64(returned, 48)) return kStatusAccessViolation;
+  if (status != kStatusSuccess) return status;
+  const uint64_t written = length < full ? length : full;
+  if (!process.write_user(r.args[3], ConstByteView(out, written))) [[unlikely]] return kStatusAccessViolation;
+  if (returned != 0 && !process.write_user_u64(returned, written)) [[unlikely]] return kStatusAccessViolation;
   return kStatusSuccess;
 }
 

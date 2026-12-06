@@ -531,8 +531,8 @@ static PVOID heap_realloc_locked(Heap *h, ULONG flags, PVOID memory, SIZE_T byte
         l->committed = total;
         if (l->reserved - total >= 0x80000) {      /* a big shrink gives the range back: the block cannot grow in place again */
           PVOID rest = (BYTE *)l + total;
-          SIZE_T zero = 0;
-          NtFreeVirtualMemory(NtCurrentProcess(), &rest, &zero, MEM_RELEASE);
+          SIZE_T rest_size = l->reserved - total;      /* (the end of the allocation: released with its size, as it does not start the allocation) */
+          NtFreeVirtualMemory(NtCurrentProcess(), &rest, &rest_size, MEM_RELEASE);
           l->reserved = total;
         }
       }

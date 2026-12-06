@@ -474,21 +474,41 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
 }
 
 LoadStatus build_windows_thread(AddressSpace& space, const WindowsThreadInput& input, WindowsThread* out) {
-  constexpr uint64_t kMinStack = 64 * 1024, kMaxStack = 256ull << 20, kPlacement = 0x00007FE000000000ull;
-  uint64_t stack = 0, tls_bytes = 0, total = 0;
+  // The stack is an allocation of its own, as Windows lays it out: `reserve` bytes of which the top `commit` are committed, a guard page (PAGE_GUARD) below them that the
+  // stack grows through (see guard_fault), the rest reserved. The TEB and the static TLS block follow it, another allocation.
+  constexpr uint64_t kPage = AddressSpace::kPageSize, kGranularity = AddressSpace::kWindowsGranularity, kMaxReserve = 1ull << 40, kPlacement = 0x00007FE000000000ull;
+  uint64_t reserve = 0, commit = 0, tls_bytes = 0;
   if (input.tls_count > kMaxTlsModules) [[unlikely]] return LoadStatus::Malformed;
   for (uint32_t i = 0; i < input.tls_count; ++i) if (input.tls[i].bytes > kMaxStartupBytes || input.tls[i].zero_fill > kMaxStartupBytes) [[unlikely]] return LoadStatus::Malformed;
-  if (!AddressSpace::round_up(input.stack_bytes < kMinStack ? kMinStack : input.stack_bytes, &stack) || stack > kMaxStack) [[unlikely]] return LoadStatus::Malformed;
+  if (input.stack_bytes == 0 || input.stack_bytes > kMaxReserve) [[unlikely]] return LoadStatus::Malformed;
+  reserve = (input.stack_bytes + kGranularity - 1) & ~(kGranularity - 1);
+  commit = input.stack_commit == 0 || input.stack_commit > reserve ? reserve : (input.stack_commit + kPage - 1) & ~(kPage - 1);
   if (!AddressSpace::round_up(tls_bytes_needed(input.tls, input.tls_count), &tls_bytes)) [[unlikely]] return LoadStatus::Malformed;
-  total = stack + teb_bytes(space) + tls_bytes;
+  const uint64_t thread_bytes = teb_bytes(space) + tls_bytes, total = reserve + thread_bytes;
   uint64_t base = 0;
-  if (!space.find_free(total, kPlacement, &base) || !space.map(base, total, kProtRead | kProtWrite)) [[unlikely]] return LoadStatus::OutOfMemory;
-  const uint64_t stack_top = base + stack, teb = stack_top, tls_area = teb + teb_bytes(space);
-  if (stack > 4 * AddressSpace::kPageSize) reserve_stack_floor(space, base);
+  const uint64_t top = space.is_32bit() ? AddressSpace::kWindowsHighest32 : AddressSpace::kUserTop;
+  const uint64_t high = input.address_limit != 0 && input.address_limit < top ? input.address_limit : top;
+  bool found = input.address_limit == 0 && !space.is_32bit() && space.find_free_in(total, kPlacement, high, kGranularity, false, &base);
+  if (!found) found = space.find_free_in(total, AddressSpace::kWindowsLowest, high, kGranularity, false, &base);
+  if (!found || !space.map(base, reserve, 0)) [[unlikely]] return LoadStatus::OutOfMemory;
+  const uint64_t stack_top = base + reserve, teb = stack_top, tls_area = teb + teb_bytes(space);
+  if (!space.map(teb, thread_bytes, kProtRead | kProtWrite)) [[unlikely]] { space.unmap(base, reserve); return LoadStatus::OutOfMemory; }
+  PageAttributes attributes;
+  attributes.allocation_protect = 0x04;      // PAGE_READWRITE
+  attributes.protect = 0x01;                 // (reserved: PAGE_NOACCESS)
+  attributes.reserved = true;
+  bool laid_out = space.set_attributes(base, reserve, attributes) && space.protect(stack_top - commit, commit, kProtRead | kProtWrite) &&
+                  space.set_page_protect(stack_top - commit, commit, 0x04, false);
+  if (laid_out && commit + kPage <= reserve) laid_out = space.set_page_protect(stack_top - commit - kPage, kPage, 0x04 | 0x100, false);      // the guard page (committed, inaccessible)
+  attributes.protect = 0x04;
+  attributes.reserved = false;
+  laid_out = laid_out && space.set_attributes(teb, thread_bytes, attributes);
+  if (!laid_out) [[unlikely]] { space.unmap(base, total); return LoadStatus::OutOfMemory; }
+  const uint64_t limit = stack_top - commit;
   Writer w(space);
   w.u64(teb + 0x00, ~uint64_t{0});
   w.u64(teb + 0x08, stack_top);                     // StackBase
-  w.u64(teb + 0x10, base);                          // StackLimit
+  w.u64(teb + 0x10, limit);                         // StackLimit: the lowest committed page
   w.u64(teb + 0x20, 0x1e00);                        // FiberData / Version
   w.u64(teb + 0x30, teb);                           // Self
   w.u64(teb + 0x40, input.process_id);              // ClientId
@@ -499,6 +519,7 @@ LoadStatus build_windows_thread(AddressSpace& space, const WindowsThreadInput& i
   w.unicode_string(teb + 0x1258, teb + 0x1268, 0, 522);      // StaticUnicodeString
   w.u64(teb + 0x1478, base);                        // DeallocationStack
   if (space.is_32bit()) write_teb32(w, teb, stack_top, base, input.process_id, input.thread_id);
+  if (space.is_32bit()) w.u32(teb + kWindowsTeb32Offset + 0x08, uint32_t(limit));      // (its StackLimit too)
   if (!write_tls(w, space, teb, tls_area, input.tls, input.tls_count, true)) [[unlikely]] { space.unmap(base, total); return LoadStatus::Malformed; }
   if (!w.ok()) [[unlikely]] { space.unmap(base, total); return LoadStatus::Malformed; }
   out->teb = teb;

@@ -49,7 +49,8 @@ uint32_t nt_get_next_thread(Process& p, const SyscallRequest& r);
 uint32_t nt_set_information_thread(Process& p, const SyscallRequest& r);
 // Threads of another program (CreateRemoteThread): called on that program, with its lock held (see IProcessRuntime::remote_operation). The thread is started (or left suspended); the
 // caller gets a handle to it that can be waited for.
-uint32_t create_thread_in(Process& target, uint64_t start, uint64_t argument, bool suspended, uint64_t stack_size, uint64_t* thread_id);
+// `commit` and `reserve`: the stack's sizes as NtCreateThreadEx takes them (0: the image's); `address_limit`: the end of the addresses the stack may lie at (0: none).
+uint32_t create_thread_in(Process& target, uint64_t start, uint64_t argument, bool suspended, uint64_t commit, uint64_t reserve, uint64_t address_limit, uint64_t* thread_id);
 uint32_t thread_status_in(Process& target, uint64_t thread_id, uint64_t* exit_code);      // 259 (STILL_ACTIVE) if it runs
 uint32_t terminate_thread_in(Process& target, uint64_t thread_id, uint32_t code);
 // The registers of a thread that has not run or is parked. `*traits` gets what the thread is: kThreadIs32Bit (a thread of a 32-bit program) and kThreadInService (it

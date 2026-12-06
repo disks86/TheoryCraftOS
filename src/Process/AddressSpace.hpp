@@ -64,7 +64,12 @@ struct PageAttributes {
   bool reserved = false;      // reserved, not committed
   bool file_view = false;     // a view of a file (a view of plain memory can still be committed)
   bool copied = false;        // a copy-on-write page that was written to: it has a copy of its own
-  bool operator==(const PageAttributes& o) const { return protect == o.protect && allocation_protect == o.allocation_protect && type == o.type && reserved == o.reserved && file_view == o.file_view && copied == o.copied; }
+  bool placeholder = false;        // a placeholder (MEM_RESERVE_PLACEHOLDER): address space held for a later allocation or view to replace
+  bool from_placeholder = false;   // memory that replaced a placeholder: MEM_PRESERVE_PLACEHOLDER turns it back into one
+  bool operator==(const PageAttributes& o) const {
+    return protect == o.protect && allocation_protect == o.allocation_protect && type == o.type && reserved == o.reserved && file_view == o.file_view && copied == o.copied &&
+           placeholder == o.placeholder && from_placeholder == o.from_placeholder;
+  }
 };
 
 class AddressSpace final : public IUserMemory {
@@ -203,6 +208,8 @@ class AddressSpace final : public IUserMemory {
   bool attributes_at(uint64_t address, PageAttributes* out) const;
   // Makes the regions of [address, address + size) part of the allocation the region at `with` belongs to (an image is mapped piece by piece and is one allocation).
   bool join_allocation(uint64_t address, uint64_t size, uint64_t with);
+  // Makes the regions of [address, address + size) an allocation of their own (a placeholder split in parts, the rest of an allocation a release cut in two).
+  bool split_allocation(uint64_t address, uint64_t size);
   // The lowest address of the allocation that contains `address`, wherever its pieces lie.
   bool allocation_base(uint64_t address, uint64_t* base) const;
   // Unmaps every region of the allocation that contains `address`.

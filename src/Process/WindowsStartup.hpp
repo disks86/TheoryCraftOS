@@ -98,11 +98,13 @@ constexpr uint64_t kStdInputHandle = 4, kStdOutputHandle = 8, kStdErrorHandle = 
 // block); TLS callbacks are not run. Reports a version of Windows 10 (10.0.19045). The clocks of the shared data are kept by refresh_shared_user_data().
 LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, const LoadedImage& image, const WindowsStartupInput& input, WindowsStartup* out);
 
-// A new thread of a Windows program: one region of the address space holding its stack, its TEB and its static TLS block (copied from the template, as the first
-// thread's was). The whole region is unmapped when the thread ends.
+// A new thread of a Windows program: one region of the address space holding its stack (an allocation of its own: reserved, the top committed, a guard page below that) and
+// its TEB and static TLS block (copied from the template, as the first thread's was). The whole region is unmapped when the thread ends.
 struct WindowsThreadInput {
   uint64_t peb = 0, process_id = 0, thread_id = 0;
-  uint64_t stack_bytes = 0;
+  uint64_t stack_bytes = 0;      // what the stack reserves (rounded up to 64 KiB)
+  uint64_t stack_commit = 0;     // what it commits at first, at the top (0: all of it)
+  uint64_t address_limit = 0;    // the end of the addresses the stack and the TEB may lie at (NtCreateThreadEx's zero bits), 0 for none
   TlsTemplate tls[kMaxTlsModules];
   uint32_t tls_count = 0;
 };
