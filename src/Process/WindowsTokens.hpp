@@ -40,6 +40,10 @@ bool process_token_blob(uint64_t pid, ByteBuffer& out);
 [[nodiscard]] bool elevate_process_token(uint64_t pid);
 // A new process (the child) starts with a copy of the token of its parent.
 void token_inherit(uint64_t parent_pid, uint64_t child_pid);
+// NtSetInformationProcess(ProcessAccessToken): the process `pid` runs as the primary token `token_handle` names (the token itself, not a copy). INVALID_HANDLE,
+// OBJECT_TYPE_MISMATCH (not a token), ACCESS_DENIED (no TOKEN_ASSIGN_PRIMARY), BAD_IMPERSONATION_LEVEL (an impersonation token), TOKEN_ALREADY_IN_USE (some
+// process's token already).
+[[nodiscard]] uint32_t assign_process_token(Process& p, uint64_t pid, uint64_t token_handle);
 // A thread has ended: its impersonation token is let go.
 void token_thread_ended(uint64_t tid);
 // The process has ended.

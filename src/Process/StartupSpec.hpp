@@ -29,6 +29,7 @@ struct StartupSpec {
   uint32_t process_group = 0;                  // ProcessGroupId (0xFFFFFFFF: the process leads a group of its own)
   uint64_t console_handle = 0;                 // the console the child belongs to (0: none)
   StringView title, desktop;                   // UTF-8
+  bool debugged = false;                       // made with a debugger attached from the start (DEBUG_PROCESS, or the child of a program whose debugger takes its children)
 };
 
 }  // namespace process

@@ -34,7 +34,8 @@ constexpr uint32_t kSuccess = 0, kNotImplemented = 0xC0000002u, kAccessViolation
                    kNoMemory = 0xC0000017u, kObjectNameNotFound = 0xC0000034u, kInvalidImageFormat = 0xC000007Bu, kNoResources = 0xC000009Au,
                    kNameTooLong = 0xC0000106u;
 constexpr uint64_t kMaxImageBytes = 1ull << 30, kMaxEnvironmentBytes = 64 * 1024, kMaxStringBytes = 2 * 8192;
-constexpr uint32_t kMaxEnvironmentEntries = 512, kCreateSuspended = 1, kInheritHandles = 2, kUseStdHandles = 4, kBreakawayFromJob = 8, kExplicitStdHandles = 0x10, kPseudoConsole = 0x20, kHasParent = 0x40, kHasHandleList = 0x80, kFreshConsole = 0x100, kDetachedProcess = 0x200;
+constexpr uint32_t kMaxEnvironmentEntries = 512, kCreateSuspended = 1, kInheritHandles = 2, kUseStdHandles = 4, kBreakawayFromJob = 8, kExplicitStdHandles = 0x10, kPseudoConsole = 0x20, kHasParent = 0x40, kHasHandleList = 0x80, kFreshConsole = 0x100, kDetachedProcess = 0x200,
+                   kDebugStart = 0x400 /* DEBUG_PROCESS: the caller attaches its debugger before the process runs */;
 
 bool slot_of(uint64_t handle, uint64_t* slot) {
   if (handle == 0 || handle % 4 != 0 || handle / 4 > Process::kMaxDescriptors) return false;
@@ -292,6 +293,7 @@ static uint32_t create_user_process(Process& p, const SyscallRequest& r) {
   spec.environment = ArrayView<const StringView>(entries, found);
   const bool debug_child = debug_wants_child(p.id());      // (a debugged program's child is attached before it runs)
   spec.suspended = (flags_arg & kCreateSuspended) != 0 || debug_child;
+  spec.startup.debugged = (flags_arg & kDebugStart) != 0 || debug_child;      // (its parameters lack PROCESS_PARAMS_IMAGE_KEY_MISSING, as on Windows)
   spec.inherit_handles = (flags_arg & kInheritHandles) != 0;
   uint64_t parent_pid = p.id();
   if (flags_arg & kHasParent) {      // PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: a process that may have children made for it
@@ -495,10 +497,10 @@ uint32_t write_image_name(Process& p, ConstByteView chars, uint64_t buffer, uint
   return p.write_user(text_at + bytes, ConstByteView(terminator, 2)) ? kSuccess : kAccessViolation;
 }
 
-// ProcessImageFileName (the NT name, "\\Device\\HarddiskVolume1\\dir\\program.exe") and ProcessImageFileNameWin32 (the Win32 name): a UNICODE_STRING followed by its characters.
-// The path of this process is in its parameters, that of another one was noted when it was started.
-uint32_t image_file_name(Process& p, uint64_t buffer, uint32_t length, uint64_t returned, bool self, uint64_t pid, bool native) {
-  ByteBuffer chars(p.files().allocator());
+// The image path of the process as UTF-16 bytes into `chars`: its NT name ("\\Device\\HarddiskVolume1\\...") when `native`, else its Win32 name.
+// kSuccess, kInvalidInfoClass when the path of that process is not known, or another NTSTATUS.
+uint32_t image_name_chars(Process& p, bool self, uint64_t pid, bool native, ByteBuffer& chars) {
+  ByteBuffer win32(p.files().allocator());
   if (self) {
     uint64_t peb = 0, parameters = 0, image_length = 0, image_buffer = 0;
     uint8_t name[16] = {};
@@ -508,19 +510,28 @@ uint32_t image_file_name(Process& p, uint64_t buffer, uint32_t length, uint64_t 
     for (uint32_t i = 0; i < 8; ++i) image_buffer |= uint64_t{name[8 + i]} << (8 * i);
     uint8_t text[2 * 520] = {};
     if (image_length > sizeof(text) - 2 || !p.read_user(image_buffer, ByteView(text, image_length))) return kInfoLengthMismatch;
-    if (!chars.append(ConstByteView(text, image_length))) return kNoMemory;
+    if (!win32.append(ConstByteView(text, image_length))) return kNoMemory;
   } else {
     char path[520];
     ObjectManager* objects = system_objects();
     const uint32_t size = objects ? objects->process_image_get(pid, path, sizeof(path)) : 0;
     if (size == 0) return kInvalidInfoClass;
-    if (!util::append_utf16le(&chars, StringView(path, size))) return kNoMemory;
+    if (!util::append_utf16le(&win32, StringView(path, size))) return kNoMemory;
   }
-  if (native && chars.size() >= 4 && chars.view()[1] == 0 && chars.view()[2] == ':') {      // "C:" is the volume's device
-    ByteBuffer device(p.files().allocator());
-    if (!util::append_utf16le(&device, "\\Device\\HarddiskVolume1") || !device.append(chars.view().subview(4, chars.size() - 4))) return kNoMemory;
-    return write_image_name(p, device.view(), buffer, length, returned);
+  chars.clear();
+  if (native && win32.size() >= 4 && win32.view()[1] == 0 && win32.view()[2] == ':') {      // "C:" is the volume's device
+    if (!util::append_utf16le(&chars, "\\Device\\HarddiskVolume1") || !chars.append(win32.view().subview(4, win32.size() - 4))) return kNoMemory;
+    return kSuccess;
   }
+  return chars.append(win32.view()) ? kSuccess : kNoMemory;
+}
+
+// ProcessImageFileName (the NT name, "\\Device\\HarddiskVolume1\\dir\\program.exe") and ProcessImageFileNameWin32 (the Win32 name): a UNICODE_STRING followed by its characters.
+// The path of this process is in its parameters, that of another one was noted when it was started.
+uint32_t image_file_name(Process& p, uint64_t buffer, uint32_t length, uint64_t returned, bool self, uint64_t pid, bool native) {
+  ByteBuffer chars(p.files().allocator());
+  const uint32_t status = image_name_chars(p, self, pid, native, chars);
+  if (status != kSuccess) [[unlikely]] return status;
   return write_image_name(p, chars.view(), buffer, length, returned);
 }
 
@@ -530,6 +541,23 @@ struct Buffer {
 };
 
 }  // namespace
+
+uint32_t process_nt_image_name(Process& p, uint64_t pid, ByteBuffer& out) {
+  constexpr uint32_t kInvalidCid = 0xC000000Bu;
+  out.clear();
+  if (pid == 0) [[unlikely]] return kInvalidCid;      // (the idle process has no image, and is no process that can be named)
+  if (pid == p.id()) return image_name_chars(p, true, pid, true, out);
+  if (pid == 4) return kSuccess;      // System: the kernel itself, no image file (an empty name)
+  if (pid == 0x1D4) return util::append_utf16le(&out, "\\Device\\HarddiskVolume1\\Windows\\System32\\services.exe") ? kSuccess : kNoMemory;      // (process_list's services.exe)
+  const uint32_t status = image_name_chars(p, false, pid, true, out);
+  if (status != kInvalidInfoClass) return status;
+  // No path noted: a process that exists still answers (with an empty name), one that does not is an invalid client id.
+  IProcessRuntime* runtime = p.runtime();
+  IProcessRuntime::ProcessEntry entries[64];
+  const uint32_t count = runtime ? runtime->list_processes(entries, 64) : 0;
+  for (uint32_t i = 0; i < count; ++i) if (entries[i].pid == pid) return kSuccess;
+  return kInvalidCid;
+}
 
 uint32_t nt_query_information_process(Process& p, const SyscallRequest& r) {
   uint64_t returned = 0;
@@ -843,7 +871,29 @@ uint32_t nt_get_next_process(Process& p, const SyscallRequest& r) {
   }
 }
 
+// ProcessAccessToken (9): PROCESS_ACCESS_TOKEN { HANDLE Token; HANDLE Thread } (Thread is not used): the process runs as that primary token from now on.
+static uint32_t set_process_access_token(Process& p, const SyscallRequest& r) {
+  const bool wide = p.arch() != UserArch::X86_32;      // (a 32-bit program's structure has 32-bit handles: ntdll's WoW64 layer passes it on as it is)
+  const uint32_t size = wide ? 16 : 8;
+  if (uint32_t(r.args[3]) != size) [[unlikely]] return kInfoLengthMismatch;
+  uint8_t in[16] = {};
+  if (r.args[2] == 0 || !p.read_user(r.args[2], ByteView(in, size))) [[unlikely]] return kAccessViolation;
+  uint64_t token = 0;
+  for (uint32_t i = 0; i < size / 2; ++i) token |= uint64_t{in[i]} << (8 * i);
+  if (!wide) token = uint64_t(int64_t(int32_t(uint32_t(token))));      // (a 32-bit handle is sign-extended, as WoW64 does)
+  uint64_t pid = p.id();
+  if (r.args[0] != kCurrentProcessHandle) {
+    bool exited = false;
+    uint32_t code = 0;
+    if (!process_handle_info(p, r.args[0], &exited, &code, &pid)) [[unlikely]] return kInvalidHandle;
+    if (process_handle_lacks(p, r.args[0], 0x200)) [[unlikely]] return 0xC0000022u;      // PROCESS_SET_INFORMATION
+    if (exited) [[unlikely]] return 0xC000010Au;      // STATUS_PROCESS_IS_TERMINATING
+  }
+  return assign_process_token(p, pid, token);
+}
+
 uint32_t nt_set_information_process(Process& p, const SyscallRequest& r) {
+  if (uint32_t(r.args[1]) == 9) return set_process_access_token(p, r);
   if (r.args[0] != kCurrentProcessHandle) {
     bool exited = false;
     uint32_t code = 0;

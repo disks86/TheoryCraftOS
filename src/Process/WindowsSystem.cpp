@@ -39,7 +39,7 @@ enum : uint32_t {
   kBasic = 0, kCpu = 1, kPerformance = 2, kTimeOfDay = 3, kProcesses = 5, kProcessorPerformance = 8, kModules = 11, kHandles = 16, kFileCache = 21,
   kInterrupts = 23, kTimeAdjustment = 28, kKernelDebugger = 35, kRegistryQuota = 37, kCurrentTimeZone = 44, kNumaProcessorMap = 55, kExtendedProcesses = 57,
   kSharedDataAlignment = 58, kEmulationBasic = 62, kEmulationCpu = 63, kExtendedHandles = 64, kLogicalProcessors = 73, kFirmwareTables = 76, kModulesEx = 77,
-  kIdleCycleTime = 83, kDynamicTimeZone = 102, kBrandString = 105, kLogicalProcessorsEx = 107, kNativeBasic = 114, kKernelDebuggerEx = 149, kFeatures = 154,
+  kIdleCycleTime = 83, kProcessIdInformation = 88, kDynamicTimeZone = 102, kBrandString = 105, kLogicalProcessorsEx = 107, kNativeBasic = 114, kKernelDebuggerEx = 149, kFeatures = 154,
   kCpuSets = 175, kArchitectures = 181, kLeapSecond = 206, kArchitectures2 = 230, kFeatureBitmap = 250,
   kOwnModules = 0x80, kRandom = 0x1000,      // (this OS's own classes)
 };
@@ -233,6 +233,38 @@ void logical_processors(Writer& w, uint32_t cores) {
 }
 
 // ---- the programs ------------------------------------------------------------------------------------------------------------------------------------------------
+
+// SystemProcessIdInformation: SYSTEM_PROCESS_ID_INFORMATION { HANDLE ProcessId; UNICODE_STRING ImageName } (24 bytes; 12 for a 32-bit program, whose structure ntdll's
+// WoW64 layer passes on as it is). The caller gives the buffer for the name (ImageName.Buffer, .MaximumLength) and Length 0; the NT path of the process's image
+// (ProcessImageFileName's) and its terminator go there. Too small a buffer: INFO_LENGTH_MISMATCH with the MaximumLength it needs written back; the lengths are
+// written before the characters, so a NULL Buffer gives an ACCESS_VIOLATION with Length and MaximumLength set. ReturnLength is always the structure's size.
+uint32_t process_id_information(Process& p, uint64_t buffer, uint32_t length, uint64_t returned) {
+  const bool wide = p.arch() != UserArch::X86_32;
+  const uint32_t size = wide ? 24 : 12, string_at = wide ? 8 : 4, pointer_at = wide ? 16 : 8;
+  if (returned != 0 && !p.write_user_u32(returned, size)) [[unlikely]] return kAccessViolation;
+  if (length != size) [[unlikely]] return kInfoLengthMismatch;
+  uint8_t in[24] = {};
+  if (buffer == 0 || !p.read_user(buffer, ByteView(in, size))) [[unlikely]] return kAccessViolation;
+  uint64_t pid = 0, chars_at = 0;
+  for (uint32_t i = 0; i < string_at; ++i) pid |= uint64_t{in[i]} << (8 * i);
+  for (uint32_t i = 0; i < size - pointer_at; ++i) chars_at |= uint64_t{in[pointer_at + i]} << (8 * i);
+  const uint32_t name_length = in[string_at] | (uint32_t{in[string_at + 1]} << 8), maximum = in[string_at + 2] | (uint32_t{in[string_at + 3]} << 8);
+  if (name_length != 0) [[unlikely]] return kInvalidParameter;
+  ByteBuffer name(p.files().allocator());
+  const uint32_t status = process_nt_image_name(p, pid, name);
+  if (status != kSuccess) [[unlikely]] return status;
+  const uint64_t needed = name.size() + 2;
+  if (needed > 0xFFFF) [[unlikely]] return kNoMemory;      // (a path is at most 520 characters: never)
+  const uint8_t maximum_raw[2] = {uint8_t(needed), uint8_t(needed >> 8)};
+  if (!p.write_user(buffer + string_at + 2, ConstByteView(maximum_raw, 2))) [[unlikely]] return kAccessViolation;
+  if (needed > maximum) return kInfoLengthMismatch;      // (the caller asks again with a buffer of the size now in MaximumLength)
+  const uint8_t length_raw[2] = {uint8_t(name.size()), uint8_t(name.size() >> 8)};
+  if (!p.write_user(buffer + string_at, ConstByteView(length_raw, 2))) [[unlikely]] return kAccessViolation;
+  const uint8_t terminator[2] = {};
+  if (chars_at == 0 || (name.size() != 0 && !p.write_user(chars_at, name.view())) || !p.write_user(chars_at + name.size(), ConstByteView(terminator, 2))) [[unlikely]]
+    return kAccessViolation;
+  return kSuccess;
+}
 
 // SYSTEM_PROCESS_INFORMATION for each program, one after the other: the entry (0x100 bytes), its threads (SYSTEM_THREAD_INFORMATION, 80 bytes each, or
 // SYSTEM_EXTENDED_THREAD_INFORMATION, 136, for the extended class), the image name's characters. Every entry starts 8-byte aligned.
@@ -578,6 +610,7 @@ uint32_t nt_query_system_information(Process& p, const SyscallRequest& r) {
   }
   switch (info_class) {      // the classes with an answer of their own shape
     case kProcesses: case kExtendedProcesses: return process_list(p, buffer, length, returned, info_class == kExtendedProcesses);
+    case kProcessIdInformation: return process_id_information(p, buffer, length, returned);
     case kHandles: case kExtendedHandles: return handle_list(p, buffer, length, returned, info_class == kExtendedHandles);
     case kNumaProcessorMap: return numa_processor_map(p, buffer, length, returned, processors);
     case kFirmwareTables: return firmware_table(p, buffer, length, returned);

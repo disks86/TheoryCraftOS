@@ -173,6 +173,9 @@ void set_thread_io_group(Thread* thread, uint64_t group);
 // Restricts the thread to the cores whose bit is set (cores past the 64th are always allowed). False for a mask that allows no online core. Takes effect when the thread is next
 // scheduled (within a time slice if it runs on a core that is now excluded).
 bool set_thread_core_mask(Thread* thread, uint64_t mask);
+// For the calling thread after its mask changed: gives up the core until it runs on one the mask allows, so that it is on such a core when this returns (as
+// SetThreadAffinityMask and sched_setaffinity leave it). Returns at once when it already runs on an allowed core, or with interrupts masked.
+void move_to_allowed_core();
 uint64_t online_core_mask();      // bit n: core n is online (the first 64)
 // Runs `fn(argument)` once on every online core (the first 64), the calling core included, with interrupts masked on that core while it runs: for the per-core registers (MSRs)
 // that a setting has to be written to on each core. The cores are interrupted, so `fn` must be short and must not block. Waits up to `timeout_us` for the others; false if some

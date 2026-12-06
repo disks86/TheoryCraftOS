@@ -2656,6 +2656,7 @@ EXPORT BOOL WINAPI CreateProcessW(LPCWSTR application, LPWSTR command_line, LPSE
      child can have, by what it inherits) */
   HANDLE std_in, std_out, std_err;
   nt_flags |= 0x10;
+  if (debug_start) nt_flags |= 0x400;      /* (made to be debugged from the start: the kernel leaves PROCESS_PARAMS_IMAGE_KEY_MISSING out of its parameters) */
   if (startup && (startup->dwFlags & 0x100)) {
     nt_flags |= 4;
     std_in = startup->hStdInput;

@@ -293,6 +293,47 @@ bool elevate_process_token(uint64_t pid) {
   return set;
 }
 
+uint32_t assign_process_token(Process& p, uint64_t pid, uint64_t token_handle) {
+  ObjectManager* objects = system_objects();
+  if (!objects || !objects->allocator()) [[unlikely]] return kNoResources;
+  uint64_t slot = 0;
+  if (!slot_of(token_handle, &slot) || p.files().kind(slot) == DescriptorKind::Closed) [[unlikely]] return kInvalidHandle;
+  if (p.files().kind(slot) != DescriptorKind::Token) [[unlikely]] return kObjectTypeMismatch;
+  if (!holds(p, slot, 1 /* TOKEN_ASSIGN_PRIMARY */)) [[unlikely]] return kAccessDenied;
+  const uint32_t object = uint32_t(p.files().token(slot));
+  ByteBuffer blob(*objects->allocator());
+  security::TokenView view;
+  if (!load_blob(object, blob) || !view.parse(blob.view())) [[unlikely]] return kInvalidHandle;
+  if (view.is_impersonation()) [[unlikely]] return 0xC00000A5u;      // STATUS_BAD_IMPERSONATION_LEVEL: only a primary token can be a process's
+  // A primary token is the token of one process only: one that some process already runs as (its own token, opened with OpenProcessToken) is in use. The check
+  // and the assignment are made under the one lock, so that two processes cannot both be given the same token.
+  uint32_t previous = 0;
+  uint32_t status = kSuccess;
+  objects->add_ref(object);      // (the table's reference, taken first: the caller's handle keeps the object alive until then; let go again if it is not assigned)
+  objects->sync().lock();
+  Owner* free_entry = nullptr;
+  Owner* own = nullptr;
+  for (Owner& o : g_process_tokens) {
+    if (o.object == 0) {
+      if (!free_entry) free_entry = &o;
+      continue;
+    }
+    if (o.object == object) status = 0xC000012Bu;      // STATUS_TOKEN_ALREADY_IN_USE
+    if (o.id == pid) own = &o;
+  }
+  Owner* target = own ? own : free_entry;
+  if (status == kSuccess && !target) [[unlikely]] status = kNoResources;
+  if (status == kSuccess) {
+    previous = target->object;
+    target->id = pid;
+    target->object = object;
+  }
+  objects->sync().unlock();
+  if (status != kSuccess) objects->release(object);
+  if (previous) objects->release(previous);
+  return status;
+}
+
 bool process_token_blob(uint64_t pid, ByteBuffer& out) {
   const uint32_t object = process_token_object(pid);
   return object != 0 && load_blob(object, out);

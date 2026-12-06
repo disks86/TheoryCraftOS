@@ -43,6 +43,9 @@ uint32_t nt_get_next_process(Process& p, const SyscallRequest& r);
 bool read_program_file(Process& p, StringView path, ByteBuffer* out, uint32_t* status);
 // A handle to a process created by this system (or 0 if the handle names something else), and what it is.
 bool process_handle_info(Process& p, uint64_t handle, bool* exited, uint32_t* code, uint64_t* pid);
+// The NT path of the image of process `pid` ("\\Device\\HarddiskVolume1\\...", as ProcessImageFileName gives it) as UTF-16 bytes into `out`; empty for a process without
+// an image file (System). STATUS_INVALID_CID for pid 0 and for one that names no process. For SystemProcessIdInformation.
+[[nodiscard]] uint32_t process_nt_image_name(Process& p, uint64_t pid, ByteBuffer& out);
 // Does the handle lack every right in `rights` (an OpenProcess with a smaller access mask)? The pseudo handle (-1) and handles made some other way have them all.
 bool process_handle_lacks(Process& p, uint64_t handle, uint32_t rights);
 // True for the pseudo handle (-1) and for a handle opened on this process's own id.

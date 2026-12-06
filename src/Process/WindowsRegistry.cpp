@@ -1203,6 +1203,16 @@ bool registry_get_value(RegistryHive hive, StringView key, StringView name, uint
   return data->append(value->data.view());
 }
 
+bool registry_key_exists(allocators::IAllocator& allocator, RegistryHive hive, StringView key) {
+  Guard guard;
+  if (!g_tree) return false;
+  String path(allocator);
+  uint32_t id = 0;
+  bool created = false;
+  if (!hive_path(hive, key, &path)) [[unlikely]] return false;
+  return g_tree->resolve(RegistryTree::kRoot, path.view(), false, 0, &id, &created) == kRegSuccess && g_tree->alive(id);
+}
+
 void registry_delete_value(RegistryHive hive, StringView key, StringView name) {
   Guard guard;
   if (!g_tree) return;
