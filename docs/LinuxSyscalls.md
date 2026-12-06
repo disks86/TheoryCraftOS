@@ -267,14 +267,15 @@ sends to itself; a socket (`LinuxPacket.cpp`) holds one on each interface and te
   delivered.
 
 **Finding hosts by name.** A C library does that itself, from files and by asking a DNS server over UDP or TCP; what it needs here are
-the files (`LinuxNetworkFiles.cpp`). `/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf`, `/etc/services` and `/etc/protocols` are
+the files (`LinuxNetworkFiles.cpp`). `/etc/resolv.conf`, `/etc/hosts`, `/etc/host.conf`, `/etc/nsswitch.conf`, `/etc/services` and `/etc/protocols` are
 written into the program's tree (`/Linux/etc`) the first time a program names one of them, as ordinary files.
 
 - `resolv.conf` names the DNS server of each network interface that has one (up to three, IPv4 ones first). Its first line says that it
   was written here, and a file with that line is written again when the servers change (a new DHCP lease). A `resolv.conf` without the
   line, or any of the other files once they exist, is left alone: put your own there and it stays.
-- `hosts` has `localhost` (both versions) and the machine's own name; `nsswitch.conf` says `hosts: files dns`; `services` and
-  `protocols` have the common ones.
+- `hosts` has `localhost` (both versions) and the machine's own name; `host.conf` says `multi on`, as a distribution's base files do, so
+  that glibc returns every `hosts` line for a name (an IPv4 lookup of `localhost` gives 127.0.0.1 twice, the second from `::1`, as on
+  Linux); `nsswitch.conf` says `hosts: files dns`; `services` and `protocols` have the common ones.
 - A datagram socket's `connect` with `AF_UNSPEC` takes its peer away again, and `FIONREAD` of one answers with room for any datagram:
   both are what a resolver relies on.
 - glibc asks over `AF_NETLINK` (a list of addresses) which IP versions are configured, for `AI_ADDRCONFIG`. A statically linked glibc

@@ -24,7 +24,7 @@
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/String.hpp"
 
-// The files a Linux program's C library reads to find hosts by name: /etc/resolv.conf (which DNS servers to ask), /etc/hosts, /etc/nsswitch.conf,
+// The files a Linux program's C library reads to find hosts by name: /etc/resolv.conf (which DNS servers to ask), /etc/hosts, /etc/host.conf, /etc/nsswitch.conf,
 // /etc/services and /etc/protocols. They are ordinary files in the program's tree (/Linux/etc), written the first time a program names one of them, so
 // that everything that can be done with a file works on them. A file that is there already is left alone, with one exception: a resolv.conf that this
 // code wrote (its first line says so) is written again when the DNS servers of the network configuration are no longer the ones in it. A resolv.conf
@@ -102,6 +102,11 @@ constexpr const char* kHosts =
     "127.0.0.1 localhost\n"
     "127.0.1.1 tcos\n"
     "::1 localhost ip6-localhost ip6-loopback\n";
+
+// What a distribution's base files put in /etc/host.conf (Debian's base-files, Fedora's setup). glibc reads it before any lookup by name: with "multi on"
+// the files backend returns every line of /etc/hosts that names the host, and without it only the first. An IPv4 lookup of "localhost" counts the
+// "::1 localhost" line too (glibc reads ::1 as 127.0.0.1 there), so Linux answers it with two addresses, and so must this.
+constexpr const char* kHostConf = "multi on\n";
 
 constexpr const char* kSwitch =
     "passwd: files\n"
@@ -204,7 +209,7 @@ void provide_network_file(Process& p, StringView virtual_path) {
   if (!virtual_path.starts_with(kFolder)) return;
   const StringView name = virtual_path.without_prefix(kFolder.size());
   const bool resolver = name.equals("resolv.conf");
-  const char* fixed = name.equals("hosts") ? kHosts : name.equals("nsswitch.conf") ? kSwitch : name.equals("protocols") ? kProtocols : name.equals("services") ? kServices : nullptr;
+  const char* fixed = name.equals("hosts") ? kHosts : name.equals("host.conf") ? kHostConf : name.equals("nsswitch.conf") ? kSwitch : name.equals("protocols") ? kProtocols : name.equals("services") ? kServices : nullptr;
   if (!resolver && !fixed) return;
   ProcessFiles& files = p.files();
   filesystem::IFileSystem* fs = files.file_system();

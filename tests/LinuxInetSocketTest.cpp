@@ -615,6 +615,7 @@ static void test_name_resolution() {
   // the companions: written once, with what a resolver needs in them
   const std::string hosts = contents("/etc/hosts"), order = contents("/etc/nsswitch.conf"), services = contents("/etc/services"), protocols = contents("/etc/protocols");
   CHECK(hosts.find("127.0.0.1 localhost\n") == 0 && hosts.find("::1 localhost") != std::string::npos && hosts.find("127.0.1.1 tcos\n") != std::string::npos);
+  CHECK(contents("/etc/host.conf") == "multi on\n");      // (every line of hosts that names a host, as a distribution's glibc returns them)
   CHECK(order.find("hosts: files dns\n") != std::string::npos && services.find("\nhttp 80/tcp") != std::string::npos && services.find("\ndomain 53/udp\n") != std::string::npos);
   CHECK(protocols.find("tcp 6 TCP\n") != std::string::npos && protocols.find("udp 17 UDP\n") != std::string::npos);
   CHECK(contents("/etc/passwd") == "<error -2>" && contents("/tmp/resolv.conf") == "<error -2>" && contents("/etc/resolv.conf.bak") == "<error -2>");      // nothing else is made up
