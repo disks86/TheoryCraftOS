@@ -30,9 +30,10 @@ enum class InterruptLatency : uint8_t { Lowest, Low, Bulk };
 
 class InterruptModerator {
  public:
-  void account(uint32_t frames, uint32_t bytes) {
-    frames_ += frames;
-    bytes_ = bytes > ~uint32_t{0} - bytes_ ? ~uint32_t{0} : bytes_ + bytes;
+  // Adds what was seen since the last update(): one frame, or a batch of them (a receive queue's tally since the last rearm). Both sums saturate.
+  void account(uint64_t frames, uint64_t bytes) {
+    frames_ = saturating_add(frames_, frames);
+    bytes_ = saturating_add(bytes_, bytes);
   }
   // Ends an interval (the vector is rearmed): true if the class changed, so the throttle is to be written again.
   bool update() {
@@ -79,6 +80,7 @@ class InterruptModerator {
 
  private:
   InterruptLatency latency_ = InterruptLatency::Low;
+  static uint32_t saturating_add(uint32_t sum, uint64_t n) { return n > ~uint32_t{0} - sum ? ~uint32_t{0} : sum + static_cast<uint32_t>(n); }
   uint32_t frames_ = 0, bytes_ = 0;
 };
 

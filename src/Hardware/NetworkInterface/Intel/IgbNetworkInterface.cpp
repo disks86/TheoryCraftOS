@@ -406,6 +406,8 @@ void IgbNetworkInterface::disable_interrupts() {
 void IgbNetworkInterface::rearm_interrupts() {
   kernel::ScopedMutex guard(mutex_);
   if (!started_ || !interrupts_enabled()) return;
+  for (ReceiveQueue& queue : rx_)   // (what the queues received since the last rearm: this poll's frames)
+    moderator_.account(__atomic_exchange_n(&queue.moderator_frames, 0, __ATOMIC_RELAXED), __atomic_exchange_n(&queue.moderator_bytes, 0, __ATOMIC_RELAXED));
   if (moderator_.update()) write_throttle();
   if (msix_vectors_) regs().write32(kEims, (1u << msix_vectors_) - 1);
   else interrupts_.rearm();
@@ -559,10 +561,8 @@ bool IgbNetworkInterface::receive_from(uint32_t q, ByteView buffer, ReceivedFram
       *received = ReceivedFrame{frame, checked && (status & kRxIpChecksum) && !(status & kRxIpError),
                                 checked && (status & (kRxTcpChecksum | kRxUdpChecksum)) && !(status & kRxTcpUdpError)};
       __atomic_store_n(&queue.frames, queue.frames + 1, __ATOMIC_RELAXED);
-      {
-        kernel::ScopedMutex shared(mutex_);   // (the moderator is the interface's, not the queue's)
-        moderator_.account(1, frame);
-      }
+      __atomic_fetch_add(&queue.moderator_frames, 1, __ATOMIC_RELAXED);   // (rearm_interrupts gives these to the moderator)
+      __atomic_fetch_add(&queue.moderator_bytes, frame, __ATOMIC_RELAXED);
     } else {
       __atomic_store_n(&queue.dropped, queue.dropped + 1, __ATOMIC_RELAXED);
     }

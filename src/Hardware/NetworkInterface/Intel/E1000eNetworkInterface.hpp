@@ -122,6 +122,9 @@ class E1000eNetworkInterface final : public INetworkInterface {
     uint32_t next = 0;
     uint64_t frames = 0;    // (written by the queue's thread only; read with atomic loads)
     uint64_t dropped = 0;   // (likewise)
+    // What the queue received since the interface was last rearmed, for the interrupt moderator: added up here by the queue's thread (atomic,
+    // on the queue's own line) and taken by rearm_interrupts() after each poll, instead of locking the interface's mutex for every frame.
+    uint64_t moderator_frames = 0, moderator_bytes = 0;
     kernel::Mutex lock;   // the queue's own: its ring is read by the thread handling it (see receive_frame_from), not under mutex_
   };
   struct TransmitDescriptor {

@@ -1428,8 +1428,10 @@ static void test_moderation_classes() {
   m.account(30, 45000);
   CHECK(m.update() && m.latency() == L::Bulk && m.interrupts_per_second() == 4000);
   m.account(0xFFFFFFFFu, 0xFFFFFFF0u);
-  m.account(1, 100);                                // (sums saturate)
-  m.update();
+  m.account(1, 100);                                // (sums saturate: the frames too, which would otherwise wrap to 0 and keep it in bulk)
+  CHECK(m.update() && m.latency() == L::Low);
+  m.account(uint64_t{1} << 40, uint64_t{1} << 40);   // (a batch larger than the sums hold)
+  CHECK(!m.update() && m.latency() == L::Low);
 }
 
 // An interrupt shuts the device's interrupt until rearm_interrupts(): more frames meanwhile raise none; rearming with frames waiting
