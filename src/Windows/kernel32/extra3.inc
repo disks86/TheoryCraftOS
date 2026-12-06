@@ -1027,7 +1027,28 @@ static DWORD query_modules(DWORD pid, ModuleRecord_ **records, BYTE **raw) {
   *records = (ModuleRecord_ *)(buffer + 8);
   return *(DWORD *)buffer;
 }
-static void fill_module_entry(MODULEENTRY32W_ *o, const ModuleRecord_ *m, DWORD pid) {
+EXPORT DWORD WINAPI K32GetMappedFileNameW(HANDLE process, LPVOID address, LPWSTR name, DWORD size);      /* (extra4.inc) */
+/* The Win32 path of the file a module of `process` was mapped from ("C:\Windows\SysWOW64\kernel32.dll", the program's own folder for its exe and the
+ * libraries it brought), from the NT name the kernel keeps for the view. FALSE if there is none. */
+static BOOL module_file_path(HANDLE process, ULONG_PTR base, WCHAR *out, DWORD size) {
+  static const WCHAR volume[] = {'\\', 'D', 'e', 'v', 'i', 'c', 'e', '\\', 'H', 'a', 'r', 'd', 'd', 'i', 's', 'k', 'V', 'o', 'l', 'u', 'm', 'e', '1', '\\', 0};
+  WCHAR nt[MAX_PATH + 32];
+  if (!process) return FALSE;
+  const DWORD n = K32GetMappedFileNameW(process, (LPVOID)base, nt, MAX_PATH + 31);
+  if (!n || n >= MAX_PATH + 31) return FALSE;
+  nt[n] = 0;
+  const DWORD prefix = (DWORD)(sizeof(volume) / sizeof(WCHAR)) - 2;      /* (up to the backslash after the volume, which stays) */
+  if (n <= prefix || n - prefix + 2 >= size) return FALSE;
+  for (DWORD i = 0; i <= prefix; ++i) {
+    const WCHAR a = nt[i], b = volume[i];
+    if ((a >= 'A' && a <= 'Z' ? a + 32 : a) != (b >= 'A' && b <= 'Z' ? b + 32 : b)) return FALSE;
+  }
+  out[0] = 'C';
+  out[1] = ':';
+  memcpy(out + 2, nt + prefix, (n - prefix + 1) * sizeof(WCHAR));
+  return TRUE;
+}
+static void fill_module_entry(MODULEENTRY32W_ *o, const ModuleRecord_ *m, DWORD pid, HANDLE process) {
   memset(o, 0, sizeof(*o));
   o->dwSize = sizeof(*o);
   o->th32ModuleID = 1; o->th32ProcessID = pid; o->GlblcntUsage = 0xFFFF; o->ProccntUsage = 0xFFFF;
@@ -1036,6 +1057,7 @@ static void fill_module_entry(MODULEENTRY32W_ *o, const ModuleRecord_ *m, DWORD 
   for (; i < m->name_length && i < 40 && i < 255; ++i) o->szModule[i] = m->name[i];
   o->szModule[i] = 0;
   if ((m->flags & 1) && pid == GetCurrentProcessId()) GetModuleFileNameW(NULL, o->szExePath, 260);
+  else if (module_file_path(process, (ULONG_PTR)m->base, o->szExePath, 260)) return;
   else if (m->flags & 1) memcpy(o->szExePath, o->szModule, ((size_t_)i + 1) * 2);
   else {
     static const WCHAR dir[] = {'C', ':', '\\', 'W', 'i', 'n', 'd', 'o', 'w', 's', '\\', 'S', 'y', 's', 't', 'e', 'm', '3', '2', '\\', 0};
@@ -1048,8 +1070,10 @@ static DWORD list_modules_of(DWORD pid, MODULEENTRY32W_ *out, DWORD max) {
   ModuleRecord_ *records;
   BYTE *raw;
   const DWORD count = query_modules(pid, &records, &raw);
+  HANDLE process = pid == GetCurrentProcessId() ? GetCurrentProcess() : OpenProcess(0x400 /* PROCESS_QUERY_INFORMATION */, FALSE, pid);
   DWORD n = 0;
-  for (; n < count && n < max; ++n) fill_module_entry(&out[n], &records[n], pid);
+  for (; n < count && n < max; ++n) fill_module_entry(&out[n], &records[n], pid, process);
+  if (process && pid != GetCurrentProcessId()) CloseHandle(process);
   if (raw) RtlFreeHeap(heap(), 0, raw);
   return n;
 }
@@ -1312,7 +1336,7 @@ EXPORT DWORD WINAPI K32GetModuleFileNameExW(HANDLE process, HMODULE module, LPWS
   if (!find_module_record(process, module, &m, &pid)) return 0;
   MODULEENTRY32W_ *e = RtlAllocateHeap(heap(), 0, sizeof(*e));
   if (!e) { set_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-  fill_module_entry(e, &m, pid);
+  fill_module_entry(e, &m, pid, process);
   const DWORD length = (DWORD)wcslen(e->szExePath), n = length < size ? length : (size ? size - 1 : 0);
   for (DWORD i = 0; i < n; ++i) name[i] = e->szExePath[i];
   if (size) name[n] = 0;
@@ -1400,7 +1424,7 @@ EXPORT DWORD WINAPI K32GetProcessImageFileNameW(HANDLE process, LPWSTR name, DWO
   DWORD result = 0;
   if (!e || !native) set_error(ERROR_NOT_ENOUGH_MEMORY);
   else {
-    fill_module_entry(e, &m, pid);
+    fill_module_entry(e, &m, pid, process);
     if (!dos_path_to_native(e->szExePath, native, PATH_CHARS)) lstrcpyW(native, e->szExePath);
     const DWORD length = (DWORD)wcslen(native);
     if (!name || length + 1 > size) set_error(ERROR_INSUFFICIENT_BUFFER);
