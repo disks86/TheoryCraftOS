@@ -716,6 +716,7 @@ static void test_intel_chipset() {
   q35.add(0, 0x00, 0, 0x8086, 0x29C0, 0x06, 0x00);
   FakePci::Function& lpc = q35.add(0, 0x1F, 0, 0x8086, 0x2918, 0x06, 0x01);
   FakePci::put32(lpc, 0xDC, 0x00);
+  FakePci::put32(lpc, 0x2C, 0x11001AF4);   // QEMU's subsystem IDs
   q35.add(0, 0x1F, 2, 0x8086, 0x2922, 0x01, 0x06, 0x01);
   FakePci::Function& ich9_smbus = q35.add(0, 0x1F, 3, 0x8086, 0x2930, 0x0C, 0x05);
   FakePci::put32(ich9_smbus, 0x04, 1);
@@ -723,10 +724,15 @@ static void test_intel_chipset() {
   FakePci::put32(ich9_smbus, 0x40, 1);
   chipset.probe(q35, {ChipsetVendor::Intel, 6, 0xB7, 1});
   CHECK(chipset.info().pch == IntelPch::Ich9 && chipset.unusual_pairing() && chipset.smbus().usable && chipset.smbus().io_base == 0x0700);
-  CHECK(chipset.bios_protection().known && !chipset.bios_protection().locked() && !chipset.me().present);
+  CHECK(chipset.bios_protection().emulated && !chipset.bios_protection().known && !chipset.me().present);
   CHECK(!chipset.tco().usable && !chipset.thermal_function(&thermal));   // ICH9: the TCO is in the LPC bridge's ACPI block
   chipset.summarize(line);
   CHECK(strstr(line.c_str(), "usually pairs with Raptor Lake PCH-S"));
+
+  // The same hub on a real board (its maker's subsystem IDs): BIOS_CNTL is read, and a clear BLE is reported as not locked.
+  FakePci::put32(lpc, 0x2C, 0x82D01043);
+  chipset.probe(q35, {ChipsetVendor::Intel, 6, 0xB7, 1});
+  CHECK(!chipset.bios_protection().emulated && chipset.bios_protection().known && !chipset.bios_protection().locked());
 
   // The SMBus function hidden: the hub is named from the CPU.
   FakePci hidden;

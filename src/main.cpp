@@ -1204,7 +1204,9 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       else Entry(Level::Info, "Chipset").text("SMBus: ").text(smbus.reason);
       if (const hardware::IntelPchChipset* intel = system_chipset.intel()) {
         const hardware::IntelBiosProtection& bios = intel->bios_protection();
-        if (bios.known) {
+        if (bios.emulated) {
+          Entry(Level::Info, "Chipset").text("BIOS flash: guarded by the virtual machine (its emulated hub has no flash lock)");
+        } else if (bios.known) {
           Entry(bios.locked() ? Level::Info : Level::Warning, "Chipset")
               .text("BIOS flash ")
               .text(bios.write_enable ? "writable" : bios.lock_enable ? "locked" : "write-protected but not locked")

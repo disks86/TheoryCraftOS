@@ -25,6 +25,10 @@ namespace {
 constexpr uint16_t kIntel = 0x8086;
 constexpr uint8_t kFirstChipsetDevice = 0x10;
 constexpr uint16_t kPciCommand = 0x04, kSmbusBar = 0x20, kSmbusHostConfig = 0x40, kBiosControl = 0xDC, kHeciFirmwareStatus = 0x40;
+// The subsystem IDs QEMU gives every emulated PCI device that sets none of its own (Red Hat 1AF4, QEMU 1100, see pci_init_default_subsystem_id):
+// a board with a real hub carries its maker's IDs here.
+constexpr uint16_t kSubsystemIds = 0x2C;
+constexpr uint32_t kQemuSubsystemIds = 0x11001AF4u;
 constexpr uint16_t kTcoBase = 0x50, kTcoControl = 0x54;
 constexpr uint32_t kTcoControlEnable = 1u << 8;
 constexpr uint32_t kCommandIoSpace = 1u << 0;
@@ -133,8 +137,12 @@ void IntelPchChipset::probe(const IPciBus& pci, const ChipsetCpu& cpu) {
   bool have_where = inventory_.find(ChipsetFunction::SpiFlash, &where);
   if (!have_where && inventory_.find(ChipsetFunction::LpcBridge, &where) && where.address.device == 0x1F) have_where = true;
   if (have_where) {
-    const uint32_t value = pci.read32(where.address, kBiosControl);
-    if (value != 0xFFFFFFFFu) bios_ = intel_bios_protection_decode(static_cast<uint8_t>(value));
+    if (pci.read32(where.address, kSubsystemIds) == kQemuSubsystemIds) {
+      bios_.emulated = true;
+    } else {
+      const uint32_t value = pci.read32(where.address, kBiosControl);
+      if (value != 0xFFFFFFFFu) bios_ = intel_bios_protection_decode(static_cast<uint8_t>(value));
+    }
   }
 
   // The management engine's interface (HECI1 is function 0 of device 0x16).

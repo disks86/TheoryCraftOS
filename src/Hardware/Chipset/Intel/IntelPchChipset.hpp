@@ -27,8 +27,11 @@ namespace hardware {
 
 // The BIOS flash protection bits (BIOS_CNTL / BIOS_SPI_BC at config 0xDC of the LPC bridge or, since Sunrise Point, the SPI function). With BLE
 // set, turning on BIOSWE raises an SMI; with SMM_BWP set, only SMM code can write the flash at all.
+// QEMU's emulated ICH9 (q35) has no BIOS_CNTL: the register reads 0 and ignores writes, and the flash is protected by QEMU's flash device
+// instead (the firmware code attached read-only, the variable store writable). Such a hub is `emulated`, and its bits are not `known`.
 struct IntelBiosProtection {
   bool known = false;
+  bool emulated = false;       // QEMU's hub: the register does not exist, the hypervisor guards the flash
   bool write_enable = false;   // BIOSWE: the flash is writable now
   bool lock_enable = false;    // BLE
   bool smm_protect = false;    // SMM_BWP
