@@ -297,12 +297,10 @@ uint32_t mailslot_query_information(Process& p, uint64_t slot, uint32_t info_cla
   if (info_class == 9) {      // FileNameInformation { FileNameLength, FileName[] }: "\name", the name the mailslot was made with (the file system itself has none)
     if (length < 8) return kInfoLengthMismatch;
     if (token & kDeviceBit) return kInvalidParameter;
-    char name[ObjectManager::kNameBytes + 1];
-    name[0] = '\\';
-    const uint32_t name_size = objects->object_name(id, name + 1, sizeof(name) - 1);
-    if (name_size == 0) return kInvalidHandle;
+    String name(p.files().allocator());
+    if (!objects->object_name(id, &name)) return kInvalidHandle;
     ByteBuffer units(p.files().allocator());
-    if (!util::append_utf16le(&units, StringView(name, name_size + 1))) [[unlikely]] return kNoResources;
+    if (!units.put16('\\') || !util::append_utf16le(&units, name.view())) [[unlikely]] return kNoResources;
     const uint64_t bytes = units.size();
     const uint64_t room = length - 4 < bytes ? length - 4 : bytes;
     if (!p.write_user_u32(buffer, uint32_t(bytes)) || (room && !p.write_user(buffer + 4, units.view().first(room)))) return kAccessViolation;
@@ -342,10 +340,9 @@ bool mailslot_object_name(Process& p, uint64_t slot, String* out) {
   if (token_is_device(token)) return out->assign((token & kRootBit) ? StringView("\\Device\\Mailslot\\") : StringView("\\Device\\Mailslot"));
   ObjectManager* objects = system_objects();
   if (!objects) return false;
-  char text[ObjectManager::kNameBytes];
-  const uint32_t size = objects->object_name(token_id(token), text, sizeof(text));
-  if (size == 0) return false;
-  return out->assign("\\Device\\Mailslot\\") && out->append(StringView(text, size));
+  String text(p.files().allocator());
+  if (!objects->object_name(token_id(token), &text)) return false;
+  return out->assign("\\Device\\Mailslot\\") && out->append(text.view());
 }
 
 }  // namespace process::windowsabi

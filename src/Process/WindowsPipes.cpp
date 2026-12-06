@@ -21,6 +21,7 @@
 #include "Process/WindowsIo.hpp"
 #include "Process/WindowsWait.hpp"
 #include "Process/WindowsObjects.hpp"
+#include "Process/WindowsTokens.hpp"
 #include "Utility/ByteBuffer.hpp"
 
 namespace process::windowsabi {
@@ -81,10 +82,7 @@ bool pipe_reference(Process& p, uint64_t attributes, PipeRef* ref) {
     }
     if (!text.empty()) { ref->status = 0xC0000033u; return true; }
     ObjectManager* objects = system_objects();
-    char instance[ObjectManager::kNameBytes];
-    const uint32_t size = objects ? objects->object_name(token_id(token), instance, sizeof(instance)) : 0;
-    if (size == 0) { ref->status = 0xC0000033u; return true; }
-    ref->name.assign(StringView(instance, size));
+    if (!objects || !objects->object_name(token_id(token), &ref->name)) { ref->status = 0xC0000033u; return true; }
     ref->instance = true;
     return true;
   }
@@ -243,6 +241,35 @@ uint32_t nt_create_pipe(Process& p, const SyscallRequest& r) {
   return status;
 }
 
+namespace {
+
+// A further instance of a pipe that is there already is made under the pipe's security, as the named pipe file system makes it (NpCreateExistingNamedPipe): the creator
+// needs the rights it asks for and FILE_CREATE_PIPE_INSTANCE by the pipe's descriptor (one for every instance of the name), and the descriptor the call brings is not
+// the pipe's - a caller that brings its own and asks for WRITE_OWNER, the right to give the pipe another owner, is refused (STATUS_ACCESS_DENIED; Windows answers so,
+// Wine's ntdll pipe test_security_info). 0, or the NTSTATUS the call fails with.
+uint32_t check_new_instance(Process& p, ObjectManager& objects, StringView name, uint32_t desired, uint64_t object_attributes) {
+  constexpr uint32_t kCreatePipeInstance = 0x4, kWriteOwner = 0x80000;
+  objects.sync().lock();
+  const bool exists = objects.pipe_name_exists_locked(name);
+  objects.sync().unlock();
+  if (!exists) return kSuccess;      // (the first instance: it is made with the creator's descriptor)
+  uint64_t descriptor_at = 0;
+  if (!p.read_user_u64(object_attributes + 32, &descriptor_at)) [[unlikely]] return kAccessViolation;      // OBJECT_ATTRIBUTES.SecurityDescriptor
+  if (descriptor_at != 0 && (desired & kWriteOwner)) return kAccessDenied;
+  String key(p.files().allocator());
+  if (!ObjectManager::pipe_security_key(name, &key)) [[unlikely]] return kNoMemory;
+  const uint32_t size = objects.security_size(key.view());
+  if (size == 0) return kSuccess;      // (no descriptor was given to the pipe: the default one lets its creator in)
+  ByteBuffer descriptor(p.files().allocator());
+  if (!descriptor.put_zeros(size)) [[unlikely]] return kNoMemory;
+  if (objects.security_get(key.view(), descriptor.writable_view()) != size) return kSuccess;      // (changed meanwhile: the pipe went, or got another descriptor)
+  uint32_t granted = 0, status = kSuccess;
+  if (!caller_may(p, descriptor.view(), desired | kCreatePipeInstance, kFileMapping, &granted, &status)) return status ? status : kAccessDenied;
+  return kSuccess;
+}
+
+}  // namespace
+
 uint32_t nt_create_named_pipe_file(Process& p, const SyscallRequest& r) {
   uint64_t status_block = 0, share = 0, max_instances = 0, in_quota = 0, out_quota = 0, pipe_type = 0, read_mode = 0, completion = 0;
   if (!argument(p, r, 3, &status_block) || !argument(p, r, 4, &share) || !argument(p, r, 7, &pipe_type) || !argument(p, r, 8, &read_mode) || !argument(p, r, 9, &completion) || !argument(p, r, 10, &max_instances) || !argument(p, r, 11, &in_quota) || !argument(p, r, 12, &out_quota))
@@ -272,6 +299,7 @@ uint32_t nt_create_named_pipe_file(Process& p, const SyscallRequest& r) {
   else if (direction == 2) access = ObjectManager::kPipeInbound;
   else if (direction == 3) access = ObjectManager::kPipeDuplex;
   else return kInvalidParameter;
+  if (const uint32_t refused = check_new_instance(p, *objects, name.view(), uint32_t(r.args[1]), r.args[2])) return refused;
   const ObjectManager::Created c = objects->create_pipe(name.view(), uint32_t(out_quota), uint32_t(in_quota), uint32_t(max_instances) == 0xFFFFFFFFu ? 0 : uint32_t(max_instances), access, (pipe_type & 1) != 0, p.id(), uint32_t(disposition));
   if (c.id == 0) return c.status;
   uint64_t handle = 0;
@@ -626,18 +654,16 @@ bool pipe_object_name(Process& p, uint64_t slot, String* out) {
   if (!objects || p.files().kind(slot) != DescriptorKind::Pipe) return false;
   const uint64_t token = p.files().token(slot);
   if (token & kFolder) return out->assign((token & kDevice) ? StringView("\\Device\\NamedPipe") : StringView("\\Device\\NamedPipe\\"));
-  char text[ObjectManager::kNameBytes];
-  const uint32_t size = objects->object_name(token_id(token), text, sizeof(text));
-  if (size == 0 || text[0] == 1) return false;      // an anonymous pipe (CreatePipe's) has no name
-  return out->assign("\\Device\\NamedPipe\\") && out->append(StringView(text, size));
+  String text(p.files().allocator());
+  if (!objects->object_name(token_id(token), &text) || text[0] == 1) return false;      // an anonymous pipe (CreatePipe's) has no name
+  return out->assign("\\Device\\NamedPipe\\") && out->append(text.view());
 }
 
 bool pipe_handle_name(Process& p, uint64_t slot, String* name) {
   ObjectManager* objects = system_objects();
   if (!objects || p.files().kind(slot) != DescriptorKind::Pipe || (p.files().token(slot) & kFolder)) return false;
-  char text[ObjectManager::kNameBytes];
-  const uint32_t size = objects->object_name(token_id(p.files().token(slot)), text, sizeof(text));
-  return name->assign(StringView(text, size));
+  if (!objects->object_name(token_id(p.files().token(slot)), name)) name->clear();      // (an anonymous pipe: no name)
+  return true;
 }
 
 namespace {

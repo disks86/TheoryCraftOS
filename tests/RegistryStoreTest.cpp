@@ -268,6 +268,7 @@ static void test_damage(TestAllocator& allocator) {
 static void test_threads(TestAllocator& allocator) {
   SystemSync sync;
   ObjectManager objects(sync);
+  objects.set_allocator(&allocator);
   set_system_objects(&objects);
   filesystem::RamFileSystem fs(allocator);
   CHECK(registry_attach_storage(allocator, fs, 1700000000) == RegistryLoad::NoFile);

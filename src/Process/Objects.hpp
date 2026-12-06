@@ -24,7 +24,9 @@
 #include "Process/IoRequest.hpp"
 #include "Utility/ArrayView.hpp"
 #include "Utility/ByteBuffer.hpp"
+#include "Utility/Optional.hpp"
 #include "Utility/SharedPointer.hpp"
+#include "Utility/String.hpp"
 #include "Utility/StringView.hpp"
 
 namespace process {
@@ -71,7 +73,6 @@ class ObjectPayload {
 class ObjectManager {
  public:
   static constexpr uint32_t kCapacity = 1024;      // the object slots kept in place; up to kCapacity * (1 + ObjectTable::kChunks) with the chunks added on demand
-  static constexpr uint32_t kNameBytes = 256;
 
   explicit ObjectManager(ISystemSync& sync) : sync_(sync) {}
   ~ObjectManager();
@@ -94,10 +95,11 @@ class ObjectManager {
   Created create(ObjectKind kind, StringView name, bool manual_reset, bool initial_state, int32_t initial, int32_t maximum, uint64_t owner, StringView text = StringView());
   Created open(ObjectKind kind, StringView name);
   // The namespace of the Windows ABI (ObjectPath.hpp): what is at a flat name, the text kept with an object, and the objects in a directory.
-  bool lookup_entry(StringView flat, bool case_insensitive, objpath::Entry* out);
-  uint32_t object_text(uint32_t id, char* out, uint32_t capacity);      // its length, 0 if it has none
+  // Names are as long as an UNICODE_STRING allows: they are kept in allocator-backed Strings, and the calls that hand one out copy it into a String of the caller's.
+  objpath::Found lookup_entry(StringView flat, bool case_insensitive, objpath::Entry* out);
+  [[nodiscard]] bool object_text(uint32_t id, String* out);      // false if it has none (or memory ran out)
   // The `index`-th object (in the order they were made) directly in the directory with the flat name `directory`: its name, kind and the name of its type.
-  bool directory_child(StringView directory, uint32_t index, char* name, uint32_t capacity, uint32_t* name_size, ObjectKind* kind);
+  [[nodiscard]] bool directory_child(StringView directory, uint32_t index, String* name, ObjectKind* kind);
   // A process (waited for by its parent): signalled when it has ended. `pid` finds it again when the process ends.
   Created create_process(uint64_t pid);
   // An object with a payload (ObjectKind::DxgSharedResource / DxgSharedSync): as create(), and the payload goes with the new object (an existing one of the name keeps its own;
@@ -183,7 +185,7 @@ class ObjectManager {
   bool pipe_file_signaled_locked(uint32_t id, uint32_t end_code);
   void pipe_set_file_signaled(uint32_t id, uint32_t end_code, bool signaled);
   bool pipe_name_exists_locked(StringView name);      // some instance of the pipe exists (listening or not)
-  uint32_t object_name(uint32_t id, char* out, uint32_t capacity);      // the name a pipe (or other named object) was made with; its length, 0 if it has none or is not that big
+  [[nodiscard]] bool object_name(uint32_t id, String* out);      // the name a pipe (or other named object) was made with; false if it has none (or memory ran out)
   bool pipe_name_available_locked(StringView name);      // some instance of the named pipe is not connected
   struct PipeInfo {
     bool anonymous = false, connected = false, message_type = false;
@@ -356,8 +358,8 @@ class ObjectManager {
   static constexpr uint32_t kMaxExtendedAttributesBlob = 65536;      // (the most extended attributes NTFS keeps on one file)
   static uint32_t object_key(char tag, uint32_t id, char (&out)[16]);      // the key of an object's blob: 't' its token, 's' its security descriptor
   // The key of the security descriptor of a named pipe: one for every instance of the name (Windows keeps it with the pipe, not the instance), kept until the last
-  // instance is gone. `out` needs kNameBytes + 3 bytes; the key's length.
-  static uint32_t pipe_security_key(StringView name, char* out, uint32_t capacity);
+  // instance is gone. False for an empty name (or if memory ran out).
+  [[nodiscard]] static bool pipe_security_key(StringView name, String* out);
   void security_move(StringView from, StringView to);       // the node (and what is below it) was renamed
   void security_forget(StringView path);                    // the node is gone
 
@@ -531,10 +533,10 @@ class ObjectManager {
   struct Object {
     ObjectKind kind = ObjectKind::None;
     uint32_t references = 0;
-    char name[kNameBytes] = {};
-    uint32_t name_size = 0;
-    char text[kNameBytes] = {};            // symbolic link: its target; directory: its absolute path
-    uint32_t text_size = 0;
+    Optional<String> name;                 // (none: an object without a name)
+    Optional<String> text;                 // symbolic link: its target; directory: its absolute path
+    StringView name_view() const { return name ? name.get()->view() : StringView(); }
+    StringView text_view() const { return text ? text.get()->view() : StringView(); }
     bool manual_reset = false, signaled = false, abandoned = false;
     bool dying = false;                    // no handle is left, but a thread waits for it or a mutex is owned: it goes with the last of those
     int32_t count = 0, maximum = 0;        // semaphore
@@ -696,6 +698,7 @@ class ObjectManager {
   TimesEntry* times_ = nullptr;      // kMaxTimes of them, made with the first
   struct SecurityEntry;
   void security_erase_locked(SecurityEntry& e);
+  void free_security_table();      // (the manager's destructor)
   void forget_object_security_locked(uint32_t id);
   SecurityEntry* security_ = nullptr;      // kMaxSecurity of them, made with the first
   struct LinkEntry;

@@ -25,15 +25,7 @@ constexpr StringView kBaseNamed = "BaseNamedObjects";
 
 bool all_digits(StringView s) {
   if (s.empty()) return false;
-  for (char c : s) if (c < '0' || c > '9') return false;
-  return true;
-}
-
-bool copy_out(StringView text, char* out, uint32_t capacity, uint32_t* size) {
-  if (text.size() >= capacity) [[unlikely]] return false;
-  for (uint64_t i = 0; i < text.size(); ++i) out[i] = text[i];
-  out[text.size()] = 0;
-  *size = uint32_t(text.size());
+  for (char c : s) if (uint32_t(c - '0') >= 10) return false;
   return true;
 }
 
@@ -68,147 +60,156 @@ const Builtin kBuiltins[] = {
     {"\\Device\\HarddiskVolume1", nullptr, true},
 };
 
-void fill_text(Entry* e, StringView text) {
-  e->text_size = 0;
-  copy_out(text, e->text, kMaxPath, &e->text_size);
-}
-
-// The built-in entry at a path (the spelling in the table is the right one; the last folder of `path` is put right if `fix` is set).
-bool find_builtin(Path* path, bool case_insensitive, Entry* out) {
-  char text[kMaxPath];
-  uint32_t size = 0;
-  if (!path->format(text, sizeof(text), &size)) return false;
-  const StringView wanted(text, size);
+// The built-in entry at a path (the spelling in the table is the right one; the last folder of `path` is put right if the search ignores case).
+Found find_builtin(Path* path, bool case_insensitive, Entry* out) {
+  const StringView wanted = path->format();
   for (const Builtin& b : kBuiltins) {
     const StringView name(b.path);
     if (!(case_insensitive ? name.equals_ignore_case(wanted) : name == wanted)) continue;
-    *out = Entry();
+    out->reset();
     out->builtin = true;
+    bool copied = true;
     if (b.device) { out->kind = EntryKind::Object; out->object_kind = kDeviceKind; }
-    else if (b.target) { out->kind = EntryKind::Link; fill_text(out, b.target); }
-    else { out->kind = EntryKind::Directory; fill_text(out, name); }
+    else if (b.target) { out->kind = EntryKind::Link; copied = out->text.assign(b.target); }
+    else { out->kind = EntryKind::Directory; copied = out->text.assign(name); }
+    if (!copied) [[unlikely]] return Found::NoMemory;
     if (case_insensitive && path->count() != 0) {      // (the spelling of the table is the one the names are kept in)
       const uint64_t at = name.rfind('\\');
-      path->replace_last(name.substr(at + 1));
+      if (!path->replace_last(name.substr(at + 1))) [[unlikely]] return Found::NoMemory;
     }
-    return true;
+    return Found::Yes;
   }
-  return false;
+  return Found::No;
 }
 
-bool find_entry(ILookup& lookup, Path* path, bool case_insensitive, Entry* out) {
-  *out = Entry();
-  if (find_builtin(path, case_insensitive, out)) return true;
-  char flat[kMaxPath];
-  uint32_t size = 0;
-  if (!path->to_flat(flat, sizeof(flat), &size) || size == 0) return false;
-  if (!lookup.find(StringView(flat, size), case_insensitive, out)) return false;
-  return true;
+// What is at `path`: a place that is always there, or what the object manager has at its flat name (`flat` is scratch space).
+Found find_entry(ILookup& lookup, Path* path, bool case_insensitive, Entry* out, String* flat) {
+  out->reset();
+  const Found builtin = find_builtin(path, case_insensitive, out);
+  if (builtin != Found::No) return builtin;
+  if (!path->to_flat(flat)) [[unlikely]] return Found::NoMemory;
+  if (flat->empty()) return Found::No;
+  return lookup.find(flat->view(), case_insensitive, out);
+}
+
+// What is left of `rest` (a path, or its tail starting at a backslash) after its first `count` folders.
+StringView skip_folders(StringView rest, uint32_t count) {
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint64_t at = rest.find('\\', 1);
+    rest = at == StringView::npos ? StringView() : rest.without_prefix(at);
+  }
+  return rest;
 }
 
 }  // namespace
 
+uint64_t utf16_units(StringView text) {
+  uint64_t units = 0;
+  for (char c : text) {
+    const uint8_t b = uint8_t(c);
+    units += (b & 0xC0) != 0x80;      // every byte but a continuation byte starts a character
+    units += b >= 0xF0;               // a four-byte sequence is a surrogate pair
+  }
+  return units;
+}
+
+void Entry::reset() {
+  kind = EntryKind::None;
+  builtin = false;
+  object_kind = 0;
+  text.clear();
+  flat.clear();
+}
+
+bool Entry::assign(const Entry& other) {
+  kind = other.kind;
+  builtin = other.builtin;
+  object_kind = other.object_kind;
+  return text.assign(other.text.view()) && flat.assign(other.flat.view());
+}
+
+uint32_t Path::count() const {
+  uint32_t n = 0;
+  for (char c : text_.view()) n += c == '\\';
+  return n;
+}
+
+StringView Path::part(uint32_t index) const {
+  const StringView rest = skip_folders(text_.view(), index);
+  if (rest.empty()) return StringView();
+  const StringView folder = rest.without_prefix(1);
+  const uint64_t at = folder.find('\\');
+  return at == StringView::npos ? folder : folder.first(at);
+}
+
 bool Path::push(StringView part) {
-  if (part.empty() || count_ >= kMaxParts || part.size() > kMaxPath - used_) return false;
-  begin_[count_] = uint16_t(used_);
-  length_[count_] = uint16_t(part.size());
-  for (uint64_t i = 0; i < part.size(); ++i) text_[used_ + i] = part[i];
-  used_ += uint32_t(part.size());
-  ++count_;
-  return true;
+  if (part.empty()) [[unlikely]] return false;
+  return text_.push_back('\\') && text_.append(part);
 }
 
 bool Path::replace_last(StringView part) {
-  if (count_ == 0 || part.empty()) return false;
-  const uint32_t start = begin_[count_ - 1];
-  if (part.size() > kMaxPath - start) [[unlikely]] return false;
-  for (uint64_t i = 0; i < part.size(); ++i) text_[start + i] = part[i];
-  length_[count_ - 1] = uint16_t(part.size());
-  used_ = start + uint32_t(part.size());
-  return true;
+  if (text_.empty() || part.empty()) [[unlikely]] return false;
+  text_.truncate(text_.view().rfind('\\'));
+  return push(part);
 }
 
 bool Path::parse(StringView text) {
-  count_ = 0;
-  used_ = 0;
+  text_.clear();
   if (!text.starts_with('\\')) return false;
-  text = text.without_prefix(1);
-  while (!text.empty()) {
-    const uint64_t at = text.find('\\');
-    const StringView part = at == StringView::npos ? text : text.first(at);
-    if (!push(part)) [[unlikely]] return false;
-    text = at == StringView::npos ? StringView() : text.without_prefix(at + 1);
-    if (at != StringView::npos && text.empty()) return false;      // (a trailing backslash)
+  if (text.size() == 1) return true;      // the root
+  StringView rest = text.without_prefix(1);
+  while (true) {
+    const uint64_t at = rest.find('\\');
+    if (at == 0) return false;      // an empty folder
+    if (at == StringView::npos) break;
+    rest = rest.without_prefix(at + 1);
+    if (rest.empty()) return false;      // (a trailing backslash)
   }
-  return true;
+  return text_.assign(text);
 }
 
-bool Path::format(char* out, uint32_t capacity, uint32_t* size) const {
-  uint32_t n = 0;
-  if (count_ == 0) {
-    if (capacity < 2) return false;
-    out[n++] = '\\';
-  }
-  for (uint32_t i = 0; i < count_; ++i) {
-    if (uint64_t{n} + 1 + length_[i] + 1 > capacity) [[unlikely]] return false;
-    out[n++] = '\\';
-    for (uint32_t k = 0; k < length_[i]; ++k) out[n++] = text_[begin_[i] + k];
-  }
-  out[n] = 0;
-  *size = n;
-  return true;
-}
-
-bool Path::to_flat(char* out, uint32_t capacity, uint32_t* size) const {
-  uint32_t n = 0, first = 0;
-  auto put = [&](char c) { if (n + 1 >= capacity) return false; out[n++] = c; return true; };
-  if (count_ == 0) {
-    if (!put('\\')) [[unlikely]] return false;
-  } else if (part(0).equals_ignore_case(kBaseNamed)) {
+bool Path::to_flat(String* out) const {
+  out->clear();
+  const uint32_t n = count();
+  uint32_t first = 0;
+  if (n == 0) return out->push_back('\\');
+  if (part(0).equals_ignore_case(kBaseNamed)) {
     first = 1;
-  } else if (count_ >= 3 && part(0).equals_ignore_case("Sessions") && all_digits(part(1)) && part(2).equals_ignore_case(kBaseNamed)) {
-    if (!put(kSessionMark)) [[unlikely]] return false;
+  } else if (n >= 3 && part(0).equals_ignore_case("Sessions") && all_digits(part(1)) && part(2).equals_ignore_case(kBaseNamed)) {
+    if (!out->push_back(kSessionMark)) [[unlikely]] return false;
     first = 3;
   } else {
-    if (!put('\\')) [[unlikely]] return false;
+    return out->assign(text_.view());      // the whole path, with its leading backslash
   }
-  for (uint32_t i = first; i < count_; ++i) {
-    if (i != first && !put('\\')) [[unlikely]] return false;
-    for (uint32_t k = 0; k < length_[i]; ++k) if (!put(text_[begin_[i] + k])) [[unlikely]] return false;
-  }
-  out[n] = 0;
-  *size = n;
-  return true;
+  return out->append(skip_folders(text_.view(), first).without_prefix(1));      // the folders after those, without the backslash in front of them
 }
 
-void Path::apply_alias() {
-  if (count_ < 3 || !part(0).equals_ignore_case(kBaseNamed) || !part(1).equals_ignore_case("Session") || !all_digits(part(2))) return;
-  Path rewritten;
-  rewritten.push("Sessions");
-  rewritten.push(part(2));
-  rewritten.push(kBaseNamed);
-  for (uint32_t i = 3; i < count_; ++i) rewritten.push(part(i));
-  *this = rewritten;
+bool Path::apply_alias() {
+  if (count() < 3 || !part(0).equals_ignore_case(kBaseNamed) || !part(1).equals_ignore_case("Session") || !all_digits(part(2))) return true;
+  String rewritten(text_.allocator());
+  if (!rewritten.assign("\\Sessions\\") || !rewritten.append(part(2)) || !rewritten.push_back('\\') || !rewritten.append(kBaseNamed) ||
+      !rewritten.append(skip_folders(text_.view(), 3))) [[unlikely]]
+    return false;
+  text_ = static_cast<String&&>(rewritten);
+  return true;
 }
 
 bool flat_to_path(StringView flat, Path* out) {
-  *out = Path();
+  if (!flat.empty() && flat[0] == '\\') return out->parse(flat);
+  if (!out->parse("\\")) [[unlikely]] return false;
   StringView rest = flat;
-  if (flat.empty() || flat[0] != '\\') {
-    if (flat.starts_with(kSessionMark)) {
-      rest = flat.without_prefix(1);
-      if (!out->push("Sessions") || !out->push("1") || !out->push(kBaseNamed)) [[unlikely]] return false;
-    } else if (!out->push(kBaseNamed)) [[unlikely]] {
-      return false;
-    }
-    while (!rest.empty()) {
-      const uint64_t at = rest.find('\\');
-      if (!out->push(at == StringView::npos ? rest : rest.first(at))) [[unlikely]] return false;
-      rest = at == StringView::npos ? StringView() : rest.without_prefix(at + 1);
-    }
-    return true;
+  if (flat.starts_with(kSessionMark)) {
+    rest = flat.without_prefix(1);
+    if (!out->push("Sessions") || !out->push("1") || !out->push(kBaseNamed)) [[unlikely]] return false;
+  } else if (!out->push(kBaseNamed)) [[unlikely]] {
+    return false;
   }
-  return out->parse(flat);
+  while (!rest.empty()) {
+    const uint64_t at = rest.find('\\');
+    if (!out->push(at == StringView::npos ? rest : rest.first(at))) [[unlikely]] return false;
+    rest = at == StringView::npos ? StringView() : rest.without_prefix(at + 1);
+  }
+  return true;
 }
 
 void split_flat(StringView flat, StringView* directory, StringView* leaf) {
@@ -225,9 +226,16 @@ void split_flat(StringView flat, StringView* directory, StringView* leaf) {
 }
 
 void resolve(ILookup& lookup, const ResolveRequest& rq, Resolved* r) {
-  *r = Resolved();
-  Path cur;
-  char buffers[2][2 * kMaxPath + 2];      // the text still to walk after a link was followed (two, so that the second link does not overwrite what is being read)
+  allocators::IAllocator& allocator = r->path.allocator();
+  r->status = 0;
+  r->entry.reset();
+  r->is_root = false;
+  r->path.clear();
+  r->flat.clear();
+  Path cur(allocator), next(allocator);
+  Entry e(allocator);
+  String flat(allocator);
+  String buffers[2] = {String(allocator), String(allocator)};      // the text still to walk after a link was followed (two, so that the second link does not overwrite what is being read)
   uint32_t which = 0;
   StringView remaining;
   if (rq.has_root) {
@@ -242,7 +250,6 @@ void resolve(ILookup& lookup, const ResolveRequest& rq, Resolved* r) {
   }
   bool have_more = !remaining.empty(), finished = false;
   uint32_t follows = 0;
-  Entry e;
   while (have_more) {
     StringView token;
     const uint64_t at = remaining.find('\\');
@@ -250,56 +257,54 @@ void resolve(ILookup& lookup, const ResolveRequest& rq, Resolved* r) {
     else { token = remaining.first(at); remaining = remaining.without_prefix(at + 1); }
     if (token.empty()) { r->status = kStatusNameInvalid; return; }
     const bool last = !have_more;
-    Path next = cur;
-    if (!next.push(token)) { r->status = kStatusNameTooLong; return; }
-    next.apply_alias();
-    find_entry(lookup, &next, rq.case_insensitive, &e);
+    if (!next.assign(cur) || !next.push(token) || !next.apply_alias()) [[unlikely]] { r->status = kStatusNoResources; return; }
+    if (find_entry(lookup, &next, rq.case_insensitive, &e, &flat) == Found::NoMemory) [[unlikely]] { r->status = kStatusNoResources; return; }
+    bool kept = true;
     switch (e.kind) {
       case EntryKind::None:
         if (!last) { r->status = kStatusPathNotFound; return; }
-        cur = next;
+        kept = cur.assign(next) && r->entry.assign(e);
         finished = true;
-        r->entry = e;
         break;
       case EntryKind::Directory:
-        cur = next;
-        if (last) { finished = true; r->entry = e; }
+        kept = cur.assign(next) && (!last || r->entry.assign(e));
+        finished = last;
         break;
       case EntryKind::Link: {
-        if (last && rq.open_link) { cur = next; finished = true; r->entry = e; break; }
-        if (++follows > 16) { r->status = kStatusPathNotFound; return; }
-        const StringView target(e.text, e.text_size);
-        if (!target.empty() && !target.starts_with('\\')) { r->status = kStatusPathNotFound; return; }
-        const StringView tail = target.without_prefix(1);
-        char* buffer = buffers[which ^= 1];
-        uint64_t n = 0;
-        if (tail.size() + remaining.size() + 2 > sizeof(buffers[0])) { r->status = kStatusNameTooLong; return; }
-        for (char c : tail) buffer[n++] = c;
-        if (have_more) {      // (the rest of the path follows the target, even if it is only the backslash at its end)
-          if (!tail.empty()) buffer[n++] = '\\';
-          for (char c : remaining) buffer[n++] = c;
+        if (last && rq.open_link) {
+          kept = cur.assign(next) && r->entry.assign(e);
+          finished = true;
+          break;
         }
-        remaining = StringView(buffer, n);
+        if (++follows > 16) { r->status = kStatusPathNotFound; return; }
+        const StringView target = e.text.view();
+        if (!target.empty() && !target.starts_with('\\')) { r->status = kStatusPathNotFound; return; }
+        // The name the walk goes on with (the target and what is left of the path) is a name like any other: no longer than an UNICODE_STRING allows.
+        if (utf16_units(target) + 1 + utf16_units(remaining) > kMaxNameUnits) [[unlikely]] { r->status = kStatusNameTooLong; return; }
+        String& buffer = buffers[which ^= 1];
+        kept = buffer.assign(target.without_prefix(1));
+        if (have_more) {      // (the rest of the path follows the target, even if it is only the backslash at its end)
+          if (target.size() > 1) kept = kept && buffer.push_back('\\');
+          kept = kept && buffer.append(remaining);
+        }
+        remaining = buffer.view();
         have_more = !remaining.empty();
-        cur = Path();
+        kept = kept && cur.parse("\\");
         break;
       }
       case EntryKind::Object:
         if (!last) { r->status = kStatusTypeMismatch; return; }
-        cur = next;
+        kept = cur.assign(next) && r->entry.assign(e);
         finished = true;
-        r->entry = e;
         break;
     }
+    if (!kept) [[unlikely]] { r->status = kStatusNoResources; return; }
     if (finished) break;
   }
-  if (!finished) find_entry(lookup, &cur, rq.case_insensitive, &r->entry);      // (no name, or a link to a directory)
-  cur.format(r->path, sizeof(r->path), &r->path_size);
-  cur.to_flat(r->flat, sizeof(r->flat), &r->flat_size);
-  if (r->entry.kind != EntryKind::None && !r->entry.builtin && r->entry.flat_size != 0) {      // (found in another case: the name it has)
-    for (uint32_t i = 0; i < r->entry.flat_size; ++i) r->flat[i] = r->entry.flat[i];
-    r->flat[r->entry.flat_size] = 0;
-    r->flat_size = r->entry.flat_size;
+  if (!finished && find_entry(lookup, &cur, rq.case_insensitive, &r->entry, &flat) == Found::NoMemory) [[unlikely]] { r->status = kStatusNoResources; return; }      // (no name, or a link to a directory)
+  if (!r->path.assign(cur.format()) || !cur.to_flat(&r->flat)) [[unlikely]] { r->status = kStatusNoResources; return; }
+  if (r->entry.kind != EntryKind::None && !r->entry.builtin && !r->entry.flat.empty()) {      // (found in another case: the name it has)
+    if (!r->flat.assign(r->entry.flat.view())) [[unlikely]] { r->status = kStatusNoResources; return; }
   }
 }
 
