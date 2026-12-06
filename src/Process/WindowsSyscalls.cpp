@@ -83,10 +83,11 @@ uint32_t nt_continue(Process& process, const SyscallRequest& r) {
   return kStatusSuccess;
 }
 
-// NtTcosWrapped: the exported name of a service that ntdll.dll implements in C (it does work of its own around the kernel's service, such as giving a new
-// object its security) is a stub of the shape Windows' ntdll.dll has ("mov r10, rcx; mov eax, number; syscall; ret", 32 bytes), so that programs that
-// check or copy the stubs (Chromium's sandbox patches NtCreateFile and others in its children) find what they expect. Its number is this service, and the 8 bytes
-// after its RET hold the address of the C function: the thread goes on there, as if the stub had jumped to it. A copy of the 32 bytes elsewhere works too.
+// A wrapped service: the exported name of a service that ntdll.dll implements in C (alone, or doing work of its own around the kernel's service, such as giving
+// a new object its security or running the APCs that ended a wait) is a stub of the shape Windows' ntdll.dll has ("mov r10, rcx; mov eax, number; syscall; ret",
+// 32 bytes), so that programs that check or copy the stubs (Chromium's sandbox patches NtCreateFile and others in its children; Wine's tests read every number)
+// find what they expect. Its EAX is the service's number with kWindowsWrappedServiceFlag, and the 8 bytes after its RET hold the address of the C function: the
+// thread goes on there, as if the stub had jumped to it. A copy of the 32 bytes elsewhere works too.
 uint32_t nt_tcos_wrapped(Process& process, const SyscallRequest& r) {
   uint64_t target = 0;
   if (r.user_pc == 0 || r.user_pc > ~uint64_t{0} - 9 || !process.read_user_u64(r.user_pc + 1, &target)) return kStatusAccessViolation;
@@ -216,6 +217,8 @@ uint32_t nt_query_performance_counter(Process& process, const SyscallRequest& r)
   return kStatusSuccess;
 }
 
+bool is_wrapped_service(uint64_t number) { return (number & ~uint64_t{0xFFFF}) == kWindowsWrappedServiceFlag && (number & 0xFFFF) < kWindowsServiceCount; }
+
 bool is_service(uint64_t number) { return number < kWindowsServiceCount || (number >= kWin32kServiceBase && number < kWin32kServiceEnd); }
 
 }  // namespace
@@ -228,6 +231,7 @@ class WindowsSyscalls final : public ISyscallInterface {
   // The calls that waited in the kernel and finished since (the answer of another thread, another program, the end of a handle) are applied to this program's memory before
   // the call begins and once it is over, so that whatever the program looks at next is there.
   uint64_t dispatch(Process& process, const SyscallRequest& r) const override {
+    if (is_wrapped_service(r.number)) return nt_tcos_wrapped(process, r);      // (only on to ntdll's C function: no service of the kernel runs)
     windowsabi::io_reap_if_needed(process);
     const uint64_t result = dispatch_service(process, r);
     count_io(process, r, result);
@@ -365,7 +369,6 @@ class WindowsSyscalls final : public ISyscallInterface {
       case WindowsSyscallNumber::NtTcosCabinet: return windowsabi::nt_tcos_cabinet(process, r);
       case WindowsSyscallNumber::NtTcosGamepad: return windowsabi::nt_tcos_gamepad(process, r);
       case WindowsSyscallNumber::NtTcosVirtGpu: return windowsabi::nt_tcos_virtgpu(process, r);
-      case WindowsSyscallNumber::NtTcosWrapped: return nt_tcos_wrapped(process, r);
       case WindowsSyscallNumber::NtCancelSynchronousIoFile: return windowsabi::nt_cancel_synchronous_io_file(process, r);
       case WindowsSyscallNumber::NtFsControlFile: return windowsabi::nt_fs_control_file(process, r);
       case WindowsSyscallNumber::NtQueryObject: return windowsabi::nt_query_object(process, r);

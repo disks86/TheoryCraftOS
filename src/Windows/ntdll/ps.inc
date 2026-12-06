@@ -66,7 +66,7 @@ typedef struct { SIZE_T TotalLength; PS_ATTRIBUTE_ Attributes[1]; } PS_ATTRIBUTE
 
 /* NtCreateUserProcess(ProcessHandle, ThreadHandle, ProcessAccess, ThreadAccess, ProcessAttributes, ThreadAttributes, ProcessFlags, ThreadFlags, Parameters, CreateInfo, Attributes):
    the image comes from the PS_ATTRIBUTE_IMAGE_NAME attribute (an NT path), the rest from the process parameters. Only a suspended first thread is made here. */
-EXPORT NTSTATUS NTAPI NtCreateUserProcess(PHANDLE process, PHANDLE thread, ULONG process_access, ULONG thread_access, PVOID process_attributes, PVOID thread_attributes,
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreateUserProcess)(PHANDLE process, PHANDLE thread, ULONG process_access, ULONG thread_access, PVOID process_attributes, PVOID thread_attributes,
                                           ULONG process_flags, ULONG thread_flags, RTL_USER_PROCESS_PARAMETERS *params, PVOID create_info, PS_ATTRIBUTE_LIST_ *attributes) {
   (void)process_access; (void)thread_access; (void)process_attributes; (void)thread_attributes; (void)create_info;
   if (!process || !thread || !params || !attributes) return STATUS_INVALID_PARAMETER;
@@ -90,6 +90,8 @@ EXPORT NTSTATUS NTAPI NtCreateUserProcess(PHANDLE process, PHANDLE thread, ULONG
   return TcosCreateUserProcess(process, thread, &image, params->CommandLine.Buffer ? &params->CommandLine : NULL, params->CurrentDirectoryPath.Buffer ? &params->CurrentDirectoryPath : NULL,
                                environment, nt_flags, &pid, &tid, NULL, NULL, NULL, NULL);
 }
+#ifdef __i386__      /* (the 64-bit ntdll.dll's Zw names are its Nt stubs: zw.inc) */
 EXPORT NTSTATUS NTAPI ZwCreateUserProcess(PHANDLE process, PHANDLE thread, ULONG pa, ULONG ta, PVOID po, PVOID to, ULONG pf, ULONG tf, RTL_USER_PROCESS_PARAMETERS *params, PVOID info, PS_ATTRIBUTE_LIST_ *attributes) {
   return NtCreateUserProcess(process, thread, pa, ta, po, to, pf, tf, params, info, attributes);
 }
+#endif

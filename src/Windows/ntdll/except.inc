@@ -706,7 +706,7 @@ EXPORT void NTAPI RtlRaiseStatus(NTSTATUS status) {
   RtlRaiseException(&record);
 }
 /* NtRaiseException is the kernel's: the first chance comes back at KiUserExceptionDispatcher (the debugger, then the handlers), the last one ends the process. */
-EXPORT NTSTATUS NTAPI NtRaiseException(EXCEPTION_RECORD *record, CONTEXT *context, BOOLEAN first_chance) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtRaiseException)(EXCEPTION_RECORD *record, CONTEXT *context, BOOLEAN first_chance) {
   return RawNtRaiseException(record, context, first_chance);
 }
 

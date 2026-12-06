@@ -40,7 +40,7 @@ TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtQueryFullAttributesFile)(
   NtClose(file);
   return status;
 }
-EXPORT NTSTATUS NTAPI NtQueryInformationByName(POBJECT_ATTRIBUTES attributes, PIO_STATUS_BLOCK iosb, PVOID information, ULONG length, ULONG information_class) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtQueryInformationByName)(POBJECT_ATTRIBUTES attributes, PIO_STATUS_BLOCK iosb, PVOID information, ULONG length, ULONG information_class) {
   HANDLE file = NULL;
   NTSTATUS status = wrap_open_for_query(attributes, &file);
   if (!NT_SUCCESS(status)) return status;
@@ -49,12 +49,12 @@ EXPORT NTSTATUS NTAPI NtQueryInformationByName(POBJECT_ATTRIBUTES attributes, PI
   return status;
 }
 /* NtQueryDirectoryFileEx's flags: 1 restart the scan, 2 return a single entry, 4 start at an index (not supported), 8 only entries that are on disk. */
-EXPORT NTSTATUS NTAPI NtQueryDirectoryFileEx(HANDLE file, HANDLE event, PVOID apc, PVOID apc_context, PIO_STATUS_BLOCK iosb, PVOID information, ULONG length, ULONG information_class, ULONG flags, PUNICODE_STRING pattern) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtQueryDirectoryFileEx)(HANDLE file, HANDLE event, PVOID apc, PVOID apc_context, PIO_STATUS_BLOCK iosb, PVOID information, ULONG length, ULONG information_class, ULONG flags, PUNICODE_STRING pattern) {
   if (flags & ~0xFu) return STATUS_INVALID_PARAMETER;
   if (flags & 4) return STATUS_NOT_IMPLEMENTED;
   return NtQueryDirectoryFile(file, event, apc, apc_context, iosb, information, length, information_class, (flags & 2) != 0, pattern, (flags & 1) != 0);
 }
-EXPORT NTSTATUS NTAPI NtFlushBuffersFileEx(HANDLE file, ULONG flags, PVOID parameters, ULONG length, PIO_STATUS_BLOCK iosb) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtFlushBuffersFileEx)(HANDLE file, ULONG flags, PVOID parameters, ULONG length, PIO_STATUS_BLOCK iosb) {
   (void)parameters; (void)length;
   if (flags & ~7u) return STATUS_INVALID_PARAMETER;
   return NtFlushBuffersFile(file, iosb);
@@ -83,16 +83,16 @@ static NTSTATUS wrap_scatter(BOOLEAN write, HANDLE file, HANDLE event, PVOID apc
   if (event) NtSetEvent(event, NULL);
   return status;
 }
-EXPORT NTSTATUS NTAPI NtReadFileScatter(HANDLE file, HANDLE event, PVOID apc, PVOID apc_context, PIO_STATUS_BLOCK iosb, const ULONGLONG *segments, ULONG length, PLARGE_INTEGER offset, PULONG key) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtReadFileScatter)(HANDLE file, HANDLE event, PVOID apc, PVOID apc_context, PIO_STATUS_BLOCK iosb, const ULONGLONG *segments, ULONG length, PLARGE_INTEGER offset, PULONG key) {
   return wrap_scatter(FALSE, file, event, apc, apc_context, iosb, segments, length, offset, key);
 }
-EXPORT NTSTATUS NTAPI NtWriteFileGather(HANDLE file, HANDLE event, PVOID apc, PVOID apc_context, PIO_STATUS_BLOCK iosb, const ULONGLONG *segments, ULONG length, PLARGE_INTEGER offset, PULONG key) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtWriteFileGather)(HANDLE file, HANDLE event, PVOID apc, PVOID apc_context, PIO_STATUS_BLOCK iosb, const ULONGLONG *segments, ULONG length, PLARGE_INTEGER offset, PULONG key) {
   return wrap_scatter(TRUE, file, event, apc, apc_context, iosb, segments, length, offset, key);
 }
 /* NtNotifyChangeDirectoryFileEx: DirectoryNotifyInformation (1) is NtNotifyChangeDirectoryFile's FILE_NOTIFY_INFORMATION. The extended classes (2, 3: records with the
  * file's times, size, attributes and ids) are not made by the kernel's watches, which keep only the action and the name: they are refused rather than answered in the
  * wrong layout. */
-EXPORT NTSTATUS NTAPI NtNotifyChangeDirectoryFileEx(HANDLE file, HANDLE event, PVOID apc, PVOID apc_context, PIO_STATUS_BLOCK iosb, PVOID buffer, ULONG length, ULONG filter, ULONG flags, ULONG information_class) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtNotifyChangeDirectoryFileEx)(HANDLE file, HANDLE event, PVOID apc, PVOID apc_context, PIO_STATUS_BLOCK iosb, PVOID buffer, ULONG length, ULONG filter, ULONG flags, ULONG information_class) {
   if (information_class != 1) return STATUS_INVALID_INFO_CLASS;
   return NtNotifyChangeDirectoryFile(file, event, apc, apc_context, iosb, buffer, length, filter, (flags & 1) != 0);
 }
@@ -105,40 +105,40 @@ static NTSTATUS wrap_check_extended(const EXTENDED_PARAMETER_ *parameters, ULONG
   return STATUS_SUCCESS;
 }
 /* NtMapViewOfSectionEx is a service of the kernel (windowsabi::nt_map_view_of_section_ex; the 32-bit one is in wow64.inc). */
-EXPORT NTSTATUS NTAPI NtUnmapViewOfSectionEx(HANDLE process, PVOID base, ULONG flags) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtUnmapViewOfSectionEx)(HANDLE process, PVOID base, ULONG flags) {
   if (flags & ~0x3u) return STATUS_INVALID_PARAMETER;
   return NtUnmapViewOfSection(process, base);
 }
-EXPORT NTSTATUS NTAPI NtCreateSectionEx(PHANDLE section, ULONG access, POBJECT_ATTRIBUTES attributes, PLARGE_INTEGER size, ULONG protect, ULONG allocation, HANDLE file, EXTENDED_PARAMETER_ *parameters, ULONG count) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreateSectionEx)(PHANDLE section, ULONG access, POBJECT_ATTRIBUTES attributes, PLARGE_INTEGER size, ULONG protect, ULONG allocation, HANDLE file, EXTENDED_PARAMETER_ *parameters, ULONG count) {
   NTSTATUS status = wrap_check_extended(parameters, count);
   if (!NT_SUCCESS(status)) return status;
   return NtCreateSection(section, access, attributes, size, protect, allocation, file);
 }
-EXPORT NTSTATUS NTAPI NtReadVirtualMemoryEx(HANDLE process, PVOID base, PVOID buffer, SIZE_T size, PSIZE_T read, ULONG flags) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtReadVirtualMemoryEx)(HANDLE process, PVOID base, PVOID buffer, SIZE_T size, PSIZE_T read, ULONG flags) {
   if (flags & ~1u) return STATUS_INVALID_PARAMETER;
   return NtReadVirtualMemory(process, base, buffer, size, read);
 }
 /* NtContinueEx(PCONTEXT, PVOID Argument): the argument is a BOOLEAN for the test alert, or (when it is a pointer) a KCONTINUE_ARGUMENT - {KCONTINUE_TYPE ContinueType;
  * ULONG ContinueFlags; ULONGLONG Reserved[2]} - whose ContinueFlags (the second ULONG) hold KCONTINUE_FLAG_TEST_ALERT (1). */
-EXPORT NTSTATUS NTAPI NtContinueEx(PVOID context, PVOID argument) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtContinueEx)(PVOID context, PVOID argument) {
   BOOLEAN test_alert = FALSE;
   if ((ULONG_PTR)argument > 0xFF) test_alert = (((const ULONG *)argument)[1] & 1) != 0; else test_alert = argument != NULL;
   return NtContinue((CONTEXT *)context, test_alert);
 }
-EXPORT NTSTATUS NTAPI NtCreateDirectoryObjectEx(PHANDLE handle, ULONG access, POBJECT_ATTRIBUTES attributes, HANDLE shadow, ULONG flags) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreateDirectoryObjectEx)(PHANDLE handle, ULONG access, POBJECT_ATTRIBUTES attributes, HANDLE shadow, ULONG flags) {
   (void)shadow; (void)flags;
   return NtCreateDirectoryObject(handle, access, attributes);
 }
 /* A private namespace is a directory of objects whose name is the namespace's (the boundary descriptor is kept by the caller). */
-EXPORT NTSTATUS NTAPI NtCreatePrivateNamespace(PHANDLE handle, ULONG access, POBJECT_ATTRIBUTES attributes, PVOID descriptor) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreatePrivateNamespace)(PHANDLE handle, ULONG access, POBJECT_ATTRIBUTES attributes, PVOID descriptor) {
   if (!descriptor) return STATUS_INVALID_PARAMETER;
   return NtCreateDirectoryObject(handle, access, attributes);
 }
-EXPORT NTSTATUS NTAPI NtOpenPrivateNamespace(PHANDLE handle, ULONG access, POBJECT_ATTRIBUTES attributes, PVOID descriptor) {
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtOpenPrivateNamespace)(PHANDLE handle, ULONG access, POBJECT_ATTRIBUTES attributes, PVOID descriptor) {
   if (!descriptor) return STATUS_INVALID_PARAMETER;
   return NtOpenDirectoryObject(handle, access, attributes);
 }
-EXPORT NTSTATUS NTAPI NtDeletePrivateNamespace(HANDLE handle) { return NtClose(handle); }
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtDeletePrivateNamespace)(HANDLE handle) { return NtClose(handle); }
 
 /* Boundary descriptors: a name and a list of the identifiers that may open the namespace. */
 typedef struct BOUNDARY_ { ULONG count, capacity; BYTE *entries; WCHAR name[1]; } BOUNDARY_;

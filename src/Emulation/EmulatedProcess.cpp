@@ -431,7 +431,7 @@ void EmulatedProcess::thread_loop(Slot& slot, bool main) {
     uint32_t thread_code = 0;
     if (!process_->exited() && process_->take_thread_exit(&thread_code)) break;      // this thread is done (the exit call or NtTerminateThread dealt with the rest)
     uint64_t resume_at = 0;
-    if (!process_->exited() && process_->take_resume_at(&resume_at)) {      // NtTcosWrapped: on to ntdll's C function, with its first argument back in RCX
+    if (!process_->exited() && process_->take_resume_at(&resume_at)) {      // a wrapped service: on to ntdll's C function, with its first argument back in RCX
       process::X86Context context;
       if (cpu.get_x86_context(&context)) {
         context.rip = resume_at;
