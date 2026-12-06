@@ -336,6 +336,7 @@ void token_process_exited(uint64_t pid) {
 
 uint32_t open_with_descriptor(Process& p, char tag, uint64_t id, uint32_t desired, const security::GenericMapping& mapping, uint32_t* granted) {
   if (const uint32_t gate = impersonation_gate(p)) return gate;
+  if (desired == 0) [[unlikely]] return kAccessDenied;      // an open that asks for no rights at all is refused (the access check grants nothing)
   ObjectManager* objects = system_objects();
   uint32_t status = 0;
   *granted = mapping.map(desired & ~kMaximumAllowed);
@@ -446,7 +447,7 @@ uint32_t nt_tcos_token(Process& p, const SyscallRequest& r) {
       if (!process_of(p, a[1], &pid)) return kInvalidHandle;
       bool valid = false;
       const uint32_t rights = token_rights(uint32_t(a[2]), &valid);
-      if (!valid) return kAccessDenied;
+      if (!valid || rights == 0) [[unlikely]] return kAccessDenied;      // (no rights asked for: refused, as by the access check)
       const uint32_t object = process_token_object(pid);
       if (object == 0) return kNoResources;
       if (const uint32_t status = check_token_access(p, object, rights)) return status;
@@ -457,7 +458,7 @@ uint32_t nt_tcos_token(Process& p, const SyscallRequest& r) {
       if (!thread_of(p, a[1], &tid)) return kInvalidHandle;
       bool valid = false;
       const uint32_t rights = token_rights(uint32_t(a[2]), &valid);
-      if (!valid) return kAccessDenied;
+      if (!valid || rights == 0) [[unlikely]] return kAccessDenied;      // (no rights asked for: refused, as by the access check)
       const uint32_t object = owner_object(g_thread_tokens, tid);
       if (object == 0) return kNoToken;
       {      // the token of an anonymous impersonation cannot be opened

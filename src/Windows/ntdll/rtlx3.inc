@@ -43,134 +43,229 @@ typedef struct RTL_QUERY_REGISTRY_TABLE_ {
 #define QRV_DELETE 0x40u
 NTSTATUS NTAPI NtEnumerateValueKey(HANDLE key, ULONG index, ULONG information_class, PVOID information, ULONG length, PULONG returned);
 
-/* One value found (or given as the default) goes to the routine, or straight into the caller's variable. */
+#define QRV_TYPECHECK 0x100u
+#define QRV_TYPECHECK_SHIFT 24
+#define QRV_HEAP_ZERO 0x8u
+#define STATUS_DATA_OVERRUN_ ((NTSTATUS)0xC000003C)
+#define STATUS_OBJECT_TYPE_MISMATCH_ ((NTSTATUS)0xC0000024)
+
+static BOOLEAN qrv_is_string(ULONG type) { return type == 1 /* REG_SZ */ || type == 2 /* REG_EXPAND_SZ */ || type == 6 /* REG_LINK */ || type == 7 /* REG_MULTI_SZ */; }
+
+/* A value as the table entry gets it: `data` (`length` bytes, of `type`). REG_EXPAND_SZ is expanded first (a REG_SZ then, unless NOEXPAND); a REG_MULTI_SZ goes to a routine one
+ * string at a time (each a REG_SZ; a string is passed only if something follows it within `length`), unless NOEXPAND. With DIRECT the data is stored at EntryContext instead:
+ * a string into its UNICODE_STRING (a buffer is allocated if it has none; one too small is left alone), other data of up to 4 bytes in place, longer data into a buffer whose
+ * first LONG is its size (negative: the data alone; positive: a ULONG length, a ULONG type and the data). */
 static NTSTATUS qrv_deliver(const RTL_QUERY_REGISTRY_TABLE_ *e, PWSTR name, ULONG type, const BYTE *data, ULONG length, PVOID context, PVOID environment) {
-  BYTE *expanded = NULL;
+  WCHAR *expanded = NULL;
+  NTSTATUS status = STATUS_SUCCESS;
   if (type == 2 /* REG_EXPAND_SZ */ && !(e->flags & QRV_NOEXPAND)) {
     UNICODE_STRING source, destination;
+    ULONG chars = 0;
+    while ((chars + 1) * 2 <= length && ((const WCHAR *)data)[chars]) ++chars;
     source.Buffer = (PWSTR)data;
-    source.Length = (USHORT)(length >= 2 ? length - 2 : 0);
-    source.MaximumLength = (USHORT)length;
+    source.Length = (USHORT)(chars * 2);
+    source.MaximumLength = (USHORT)(chars * 2);
     ULONG needed = 0;
     destination.Buffer = NULL; destination.Length = 0; destination.MaximumLength = 0;
     RtlExpandEnvironmentStrings_U(environment, &source, &destination, &needed);
-    if (needed > 0 && needed < 0xFFFF) {
-      expanded = RtlAllocateHeap(process_heap(), 0, needed + 2);
-      if (!expanded) return STATUS_NO_MEMORY;
-      destination.Buffer = (PWSTR)expanded; destination.Length = 0; destination.MaximumLength = (USHORT)(needed + 2);
-      RtlExpandEnvironmentStrings_U(environment, &source, &destination, &needed);
-      ((WCHAR *)expanded)[destination.Length / 2] = 0;
-      data = expanded;
-      length = destination.Length + 2;
-      type = 1;
-    }
+    if (needed < 2 || needed > 0xFFFE) return (NTSTATUS)0xC0000023;      /* STATUS_BUFFER_TOO_SMALL: no UNICODE_STRING holds it */
+    expanded = RtlAllocateHeap(process_heap(), 0, needed);
+    if (!expanded) return STATUS_NO_MEMORY;
+    destination.Buffer = expanded; destination.Length = 0; destination.MaximumLength = (USHORT)needed;
+    status = RtlExpandEnvironmentStrings_U(environment, &source, &destination, &needed);
+    if (!NT_SUCCESS(status)) { RtlFreeHeap(process_heap(), 0, expanded); return status; }
+    expanded[destination.Length / 2] = 0;
+    data = (const BYTE *)expanded;
+    length = destination.Length + 2;
+    type = 1 /* REG_SZ */;
   }
-  NTSTATUS status = STATUS_SUCCESS;
-  const BOOLEAN is_string = type == 1 || type == 2 || type == 6 || type == 7;
   if (e->flags & QRV_DIRECT) {
-    if (is_string) {
+    if (qrv_is_string(type)) {
       UNICODE_STRING *s = e->entry_context;
-      const ULONG bytes = length >= 2 && (type != 7) ? length - 2 : length;
+      if (length < 2) length = 2;      /* (an empty string still has its terminator) */
       if (!s->Buffer) {
-        s->Buffer = RtlAllocateHeap(process_heap(), 0, (SIZE_T)length + 2);
-        if (!s->Buffer) status = STATUS_NO_MEMORY; else s->MaximumLength = (USHORT)(length + 2);
+        s->Buffer = RtlAllocateHeap(process_heap(), QRV_HEAP_ZERO, length);
+        if (!s->Buffer) status = STATUS_NO_MEMORY;
+        else s->MaximumLength = (USHORT)length;
       }
-      if (NT_SUCCESS(status)) {
-        if (s->MaximumLength < length) status = (NTSTATUS)0xC0000023;
-        else { memcpy(s->Buffer, data, length); s->Length = (USHORT)bytes; if (type != 7 && s->MaximumLength >= length + 2 && length >= 2 && ((WCHAR *)s->Buffer)[length / 2 - 1] != 0) ((WCHAR *)s->Buffer)[length / 2] = 0; }
+      if (NT_SUCCESS(status) && length <= s->MaximumLength) {      /* (a buffer too small for the value keeps what it had) */
+        memcpy(s->Buffer, data, length);
+        s->Length = (USHORT)(length - 2);
       }
-    } else if (type == 4 && length >= 4) *(ULONG *)e->entry_context = *(const ULONG *)data;
-    else {
+    } else if (length <= sizeof(ULONG)) {
+      memcpy(e->entry_context, data, length);
+    } else {
       BYTE *dest = e->entry_context;
-      const LONG capacity = *(LONG *)dest;
-      if (capacity < 0 || (ULONG)capacity < length + 8) status = (NTSTATUS)0xC0000023;
-      else { *(ULONG *)dest = length; *(ULONG *)(dest + 4) = type; memcpy(dest + 8, data, length); }
+      LONG capacity;
+      memcpy(&capacity, dest, sizeof(capacity));
+      if (capacity < 0) {
+        if ((ULONG)-capacity >= length) memcpy(dest, data, length);
+      } else if ((ULONG)capacity >= length && (ULONG)capacity - length >= 2 * sizeof(ULONG)) {
+        memcpy(dest, &length, sizeof(ULONG));
+        memcpy(dest + sizeof(ULONG), &type, sizeof(ULONG));
+        memcpy(dest + 2 * sizeof(ULONG), data, length);
+      }
     }
-  } else if (type == 7 /* REG_MULTI_SZ */ && !(e->flags & QRV_NOEXPAND)) {      /* a routine gets each string of a list on its own */
-    const WCHAR *p = (const WCHAR *)data;
-    const WCHAR *end = (const WCHAR *)(data + length);
-    while (p < end && *p && NT_SUCCESS(status)) {
-      SIZE_T n = 0;
-      while (p + n < end && p[n]) ++n;
-      status = e->routine(name, 1, (PVOID)p, (ULONG)(n * 2 + 2), context, e->entry_context);
-      p += n + 1;
+  } else if (type == 7 /* REG_MULTI_SZ */ && !(e->flags & QRV_NOEXPAND)) {
+    ULONG offset = 0;
+    while (NT_SUCCESS(status) && offset + 2 <= length) {
+      const WCHAR *p = (const WCHAR *)(data + offset);
+      if (!*p) break;
+      ULONG n = 0;
+      while (offset + (n + 1) * 2 <= length && p[n]) ++n;
+      const ULONG bytes = (n + 1) * 2;
+      if (offset + bytes >= length) break;      /* the last string counts only when the list goes on past it */
+      status = e->routine(name, 1 /* REG_SZ */, (PVOID)p, bytes, context, e->entry_context);
+      offset += bytes;
     }
-  } else if (e->routine) status = e->routine(name, type, (PVOID)data, length, context, e->entry_context);
+  } else if (e->routine) {
+    status = e->routine(name, type, (PVOID)data, length, context, e->entry_context);
+  }
   if (expanded) RtlFreeHeap(process_heap(), 0, expanded);
+  return status;
+}
+
+/* A value read from the registry, as a terminated copy: a string ends with a NUL, a multi-string with two (the table's routine and its DIRECT strings rely on them). */
+static NTSTATUS qrv_deliver_value(const RTL_QUERY_REGISTRY_TABLE_ *e, PWSTR name, ULONG type, const BYTE *data, ULONG length, PVOID context, PVOID environment) {
+  if (!qrv_is_string(type)) return qrv_deliver(e, name, type, data, length, context, environment);
+  length &= ~1u;
+  BYTE *copy = RtlAllocateHeap(process_heap(), QRV_HEAP_ZERO, (SIZE_T)length + 4);
+  if (!copy) return STATUS_NO_MEMORY;
+  memcpy(copy, data, length);
+  const WCHAR *units = (const WCHAR *)copy;
+  ULONG n = length / 2;
+  if (!n || units[n - 1]) ++n;      /* the terminator */
+  if (type == 7 && (n < 2 || units[n - 2])) ++n;      /* and the empty string that ends a list */
+  const NTSTATUS status = qrv_deliver(e, name, type, copy, n * 2, context, environment);
+  RtlFreeHeap(process_heap(), 0, copy);
+  return status;
+}
+
+/* The default of a table entry (DefaultType, DefaultData, DefaultLength) when its value is missing. A string default without a length is measured (a multi-string up to its
+ * empty string); one without data is STATUS_DATA_OVERRUN. REG_NONE: no default. */
+static NTSTATUS qrv_deliver_default(const RTL_QUERY_REGISTRY_TABLE_ *e, ULONG default_type, PVOID context, PVOID environment, BOOLEAN *used) {
+  *used = FALSE;
+  if (default_type == 0 /* REG_NONE */) return STATUS_SUCCESS;
+  ULONG length = e->default_length;
+  const WCHAR *text = e->default_data;
+  if (length == 0 && (default_type == 1 || default_type == 2 || default_type == 6)) {
+    if (!text) return STATUS_DATA_OVERRUN_;
+    ULONG n = 0;
+    while (text[n]) ++n;
+    length = (n + 1) * 2;
+  } else if (length == 0 && default_type == 7) {
+    if (!text) return STATUS_DATA_OVERRUN_;
+    ULONG n = 0;
+    while (text[n]) { while (text[n]) ++n; ++n; }
+    length = (n + 1) * 2;
+  }
+  *used = TRUE;
+  return qrv_deliver(e, e->name, default_type, e->default_data, length, context, environment);
+}
+
+/* The value `name` of `key` (KeyValuePartialInformation, in a buffer from the process heap the caller frees): STATUS_OBJECT_NAME_NOT_FOUND if it is not there. */
+static NTSTATUS qrv_read_value(HANDLE key, PWSTR name, BYTE **out) {
+  UNICODE_STRING value_name;
+  RtlInitUnicodeString(&value_name, name);
+  ULONG size = 256, got = 0;
+  for (;;) {
+    BYTE *buffer = RtlAllocateHeap(process_heap(), 0, size);
+    if (!buffer) return STATUS_NO_MEMORY;
+    const NTSTATUS status = NtQueryValueKey(key, &value_name, 2 /* KeyValuePartialInformation */, buffer, size, &got);
+    if (NT_SUCCESS(status)) { *out = buffer; return status; }
+    RtlFreeHeap(process_heap(), 0, buffer);
+    if ((status != (NTSTATUS)0x80000005 && status != (NTSTATUS)0xC0000023) || got <= size) return status;
+    size = got;
+  }
+}
+
+/* Every value of `key` to the entry, in order (KeyValueFullInformation). */
+static NTSTATUS qrv_all_values(HANDLE key, const RTL_QUERY_REGISTRY_TABLE_ *e, PVOID context, PVOID environment) {
+  ULONG size = 512;
+  BYTE *buffer = RtlAllocateHeap(process_heap(), 0, size);
+  if (!buffer) return STATUS_NO_MEMORY;
+  NTSTATUS status = STATUS_SUCCESS;
+  for (ULONG index = 0; NT_SUCCESS(status);) {
+    ULONG got = 0;
+    const NTSTATUS next = NtEnumerateValueKey(key, index, 1 /* KeyValueFullInformation */, buffer, size, &got);
+    if (next == (NTSTATUS)0x8000001A /* STATUS_NO_MORE_ENTRIES */) break;
+    if ((next == (NTSTATUS)0x80000005 || next == (NTSTATUS)0xC0000023) && got > size) {
+      RtlFreeHeap(process_heap(), 0, buffer);
+      size = got;
+      buffer = RtlAllocateHeap(process_heap(), 0, size);
+      if (!buffer) return STATUS_NO_MEMORY;
+      continue;
+    }
+    if (!NT_SUCCESS(next)) { status = next; break; }
+    ULONG type, data_offset, data_length, name_length;
+    memcpy(&type, buffer + 4, 4);
+    memcpy(&data_offset, buffer + 8, 4);
+    memcpy(&data_length, buffer + 12, 4);
+    memcpy(&name_length, buffer + 16, 4);
+    WCHAR *name = RtlAllocateHeap(process_heap(), 0, (SIZE_T)name_length + 2);
+    if (!name) { status = STATUS_NO_MEMORY; break; }
+    memcpy(name, buffer + 20, name_length);
+    name[name_length / 2] = 0;
+    status = qrv_deliver_value(e, name, type, buffer + data_offset, data_length, context, environment);
+    RtlFreeHeap(process_heap(), 0, name);
+    ++index;
+  }
+  RtlFreeHeap(process_heap(), 0, buffer);
   return status;
 }
 
 EXPORT NTSTATUS NTAPI RtlQueryRegistryValues(ULONG relative_to, PCWSTR path, RTL_QUERY_REGISTRY_TABLE_ *table, PVOID context, PVOID environment) {
   HANDLE base = NULL;
-  NTSTATUS status = registry_open_relative(relative_to, path, FALSE, 0x20019, &base);
+  NTSTATUS status = registry_open_relative(relative_to, path, FALSE, 0x20019 /* KEY_READ */ | 0x2 /* KEY_SET_VALUE, for DELETE */, &base);
+  if (!NT_SUCCESS(status)) status = registry_open_relative(relative_to, path, FALSE, 0x20019, &base);
   if (!NT_SUCCESS(status)) return status;
   HANDLE current = base;
-  status = STATUS_SUCCESS;
   for (; NT_SUCCESS(status) && (table->routine || table->name); ++table) {
-    if (table->flags & (QRV_SUBKEY | QRV_TOPKEY)) {
+    if ((table->flags & QRV_DIRECT) && (table->routine || !table->name)) { status = STATUS_INVALID_PARAMETER; break; }      /* DIRECT stores a named value, it calls nothing */
+    if (table->flags & (QRV_SUBKEY | QRV_TOPKEY)) {      /* the following entries are for another key: one below the base (SUBKEY), or the base again (TOPKEY) */
       if (current != base) NtClose(current);
       current = base;
-      if (table->flags & QRV_SUBKEY) {
-        if (!table->name) { status = STATUS_INVALID_PARAMETER; break; }
+      if ((table->flags & QRV_SUBKEY) && table->name) {
         UNICODE_STRING sub;
         RtlInitUnicodeString(&sub, table->name);
         OBJECT_ATTRIBUTES attributes = {sizeof(attributes), base, &sub, 0x40, NULL, NULL};
         HANDLE opened = NULL;
-        status = NtOpenKey(&opened, 0x20019, &attributes);
+        status = NtOpenKey(&opened, 0x20019 | 0x2, &attributes);
+        if (!NT_SUCCESS(status)) status = NtOpenKey(&opened, 0x20019, &attributes);
         if (!NT_SUCCESS(status)) break;
         current = opened;
-        if (!table->routine && !(table->flags & QRV_DIRECT)) continue;
       }
-      if (!(table->flags & QRV_SUBKEY) && !table->name && !table->routine) continue;
-    }
-    if (table->flags & QRV_NOVALUE) {
-      if (table->routine) status = table->routine(NULL, 0 /* REG_NONE */, NULL, 0, context, table->entry_context);
+      if (!table->routine) continue;
+      status = qrv_all_values(current, table, context, environment);      /* a SUBKEY entry with a routine reports the values of its key */
       continue;
     }
-    if (!table->name) {      /* all the values of the key */
-      BYTE *buffer = RtlAllocateHeap(process_heap(), 0, 4096);
-      if (!buffer) { status = STATUS_NO_MEMORY; break; }
-      for (ULONG index = 0; NT_SUCCESS(status); ++index) {
-        ULONG got = 0;
-        NTSTATUS next = NtEnumerateValueKey(current, index, 1 /* KeyValueFullInformation */, buffer, 4096, &got);
-        if (next == (NTSTATUS)0x8000001A /* STATUS_NO_MORE_ENTRIES */) break;
-        if (!NT_SUCCESS(next)) { status = next; break; }
-        const ULONG data_offset = *(ULONG *)(buffer + 8), data_length = *(ULONG *)(buffer + 12), name_length = *(ULONG *)(buffer + 16);
-        WCHAR name[260];
-        const ULONG n = name_length / 2 < 259 ? name_length / 2 : 259;
-        memcpy(name, buffer + 20, n * 2);
-        name[n] = 0;
-        status = qrv_deliver(table, name, *(ULONG *)(buffer + 4), buffer + data_offset, data_length, context, environment);
-      }
-      RtlFreeHeap(process_heap(), 0, buffer);
+    if (!table->name) {
+      if (table->flags & QRV_NOVALUE) status = table->routine(NULL, 0 /* REG_NONE */, NULL, 0, context, table->entry_context);
+      else status = qrv_all_values(current, table, context, environment);
       continue;
     }
-    UNICODE_STRING value_name;
-    RtlInitUnicodeString(&value_name, table->name);
-    BYTE *buffer = RtlAllocateHeap(process_heap(), 0, 4096);
-    if (!buffer) { status = STATUS_NO_MEMORY; break; }
-    ULONG got = 0;
-    NTSTATUS found = NtQueryValueKey(current, &value_name, 2 /* KeyValuePartialInformation */, buffer, 4096, &got);
-    if (found == (NTSTATUS)0x80000005 || found == (NTSTATUS)0xC0000023) {      /* a longer value than the first try */
-      RtlFreeHeap(process_heap(), 0, buffer);
-      buffer = RtlAllocateHeap(process_heap(), 0, got + 16);
-      if (!buffer) { status = STATUS_NO_MEMORY; break; }
-      found = NtQueryValueKey(current, &value_name, 2, buffer, got + 16, &got);
-    }
+    if (!table->routine && !(table->flags & QRV_DIRECT)) continue;      /* nothing would receive the value */
+    const ULONG default_type = (table->flags & QRV_TYPECHECK) ? table->default_type & 0xFFFFFFu : table->default_type;
+    BYTE *buffer = NULL;
+    const NTSTATUS found = qrv_read_value(current, table->name, &buffer);
     if (NT_SUCCESS(found)) {
-      status = qrv_deliver(table, table->name, *(ULONG *)(buffer + 4), buffer + 12, *(ULONG *)(buffer + 8), context, environment);
-      if ((table->flags & QRV_DELETE) && NT_SUCCESS(status)) NtDeleteValueKey(current, &value_name);
-    } else if (table->default_type != 0 /* REG_NONE */) {
-      ULONG length = table->default_length;
-      if (length == 0 && (table->default_type == 1 || table->default_type == 2 || table->default_type == 7) && table->default_data) {
-        const WCHAR *p = table->default_data;
-        SIZE_T n = 0;
-        while (p[n]) ++n;
-        length = (ULONG)(n * 2 + 2);
+      ULONG type, length;
+      memcpy(&type, buffer + 4, 4);
+      memcpy(&length, buffer + 8, 4);
+      if ((table->flags & QRV_TYPECHECK) && type != (table->default_type >> QRV_TYPECHECK_SHIFT)) status = STATUS_OBJECT_TYPE_MISMATCH_;
+      else status = qrv_deliver_value(table, table->name, type, buffer + 12, length, context, environment);
+      RtlFreeHeap(process_heap(), 0, buffer);
+      if (NT_SUCCESS(status) && (table->flags & QRV_DELETE)) {
+        UNICODE_STRING value_name;
+        RtlInitUnicodeString(&value_name, table->name);
+        NtDeleteValueKey(current, &value_name);
       }
-      status = qrv_deliver(table, table->name, table->default_type, table->default_data, length, context, environment);
-    } else if (table->flags & QRV_REQUIRED) status = STATUS_OBJECT_NAME_NOT_FOUND;
-    RtlFreeHeap(process_heap(), 0, buffer);
+      continue;
+    }
+    if (found != STATUS_OBJECT_NAME_NOT_FOUND) { status = found; break; }
+    BOOLEAN used = FALSE;
+    status = qrv_deliver_default(table, default_type, context, environment, &used);
+    if (NT_SUCCESS(status) && !used && (table->flags & QRV_REQUIRED)) status = STATUS_OBJECT_NAME_NOT_FOUND;
   }
   if (current != base) NtClose(current);
   NtClose(base);

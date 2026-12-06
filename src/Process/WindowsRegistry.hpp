@@ -36,6 +36,8 @@ uint32_t nt_query_key(Process& p, const SyscallRequest& r);
 uint32_t nt_enumerate_key(Process& p, const SyscallRequest& r);
 uint32_t nt_enumerate_value_key(Process& p, const SyscallRequest& r);
 uint32_t nt_query_value_key(Process& p, const SyscallRequest& r);
+// NtQueryLicenseValue(Name, Type, Data, DataSize, ResultDataSize): a value of the licence policy (ProductOptions' ProductPolicy).
+uint32_t nt_query_license_value(Process& p, const SyscallRequest& r);
 uint32_t nt_set_value_key(Process& p, const SyscallRequest& r);
 uint32_t nt_delete_key(Process& p, const SyscallRequest& r);
 uint32_t nt_delete_value_key(Process& p, const SyscallRequest& r);
@@ -62,6 +64,10 @@ void key_token_add(uint64_t token);
 void key_token_release(uint64_t token);
 // The full path of the key a key handle's token names (\Registry\Machine\...); false if there is none.
 bool key_full_name(Process& p, uint64_t token, String* out);
+// Whether the key of a key handle's token was deleted (NtQueryObject answers STATUS_KEY_DELETED for its name).
+bool key_is_deleted(Process& p, uint64_t token);
+// A key handle of `p` is closed: the notification requests that wait on it (NtNotifyChangeKey) are told.
+void key_handle_closed(Process& p, uint64_t handle);
 
 // The programs that setup programs registered as installed: every subkey of the Uninstall keys (HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall, the same
 // under WOW6432Node, and each user's Software\...\Uninstall), with the values a package manager needs. For kernel code (the App Manager), not a system service.

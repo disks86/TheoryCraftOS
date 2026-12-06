@@ -44,13 +44,28 @@ WinSta* find_station(ArrayView<const char16_t> name) {
   return nullptr;
 }
 
-uint32_t new_handle(Call& call, WinSta* station, Desktop* desktop) {
+// The rights of a window station and of a desktop: every one of them, and the generic rights mapped to them (WINSTA_* and DESKTOP_* of winuser.h).
+constexpr uint32_t kStationAll = 0xF037Fu, kDesktopAll = 0xF01FFu;
+constexpr uint32_t kDesktopReadObjects = 0x1u, kDesktopWriteObjects = 0x80u;
+uint32_t map_station_access(uint32_t desired, bool desktop) {
+  const uint32_t read = desktop ? 0x20041u : 0x20303u, write = desktop ? 0x200BEu : 0x2001Cu, execute = desktop ? 0x20100u : 0x20060u, all = desktop ? kDesktopAll : kStationAll;
+  uint32_t rights = desired & ~0xF2000000u;
+  if (desired & 0x80000000u) rights |= read;
+  if (desired & 0x40000000u) rights |= write;
+  if (desired & 0x20000000u) rights |= execute;
+  if (desired & 0x10000000u) rights |= all;
+  if (desired & 0x02000000u) rights |= all;      // MAXIMUM_ALLOWED
+  return rights & (all | 0x1000000u);
+}
+
+uint32_t new_handle(Call& call, WinSta* station, Desktop* desktop, uint32_t access = 0xFFFFFFFFu) {
   State& s = S();
   ObjHandle* h = s.object_handles.create();
   if (!h) return 0;
   h->pid = call.pid();
   h->station = station;
   h->desktop = desktop;
+  h->access = access == 0xFFFFFFFFu ? (desktop ? kDesktopAll : kStationAll) : access;
   if (station) ++station->refs;
   if (desktop) ++desktop->refs;
   return h->handle;
@@ -73,6 +88,8 @@ uint64_t nt_create_window_station(Call& call) {
   WideString name(s.alloc);
   uint64_t root = 0;
   if (!attributes_name(call, call.arg(0), &name, &root)) [[unlikely]] return call.fail(kErrorInvalidParameter);
+  const uint32_t access = map_station_access(call.arg32(1), false);
+  if (access == 0) [[unlikely]] return call.fail(kErrorAccessDenied);      // no rights asked for
   default_desktop();
   if (name.empty()) {
     // No name: Windows makes one up from a logon session id ("Service-0x0-3e7$"); here from the first number no station has (Chromium's sandbox makes
@@ -97,7 +114,7 @@ uint64_t nt_create_window_station(Call& call) {
   } else {
     call.set_last_error(kErrorAlreadyExists);
   }
-  const uint32_t h = new_handle(call, st, nullptr);
+  const uint32_t h = new_handle(call, st, nullptr, access);
   return h ? h : call.fail(kErrorNotEnoughMemory);
 }
 uint64_t nt_open_window_station(Call& call) {
@@ -107,7 +124,9 @@ uint64_t nt_open_window_station(Call& call) {
   default_desktop();
   WinSta* st = find_station(name.view());
   if (!st) return call.fail(kErrorFileNotFound);
-  const uint32_t h = new_handle(call, st, nullptr);
+  const uint32_t access = map_station_access(call.arg32(1), false);
+  if (access == 0) [[unlikely]] return call.fail(kErrorAccessDenied);      // no rights asked for
+  const uint32_t h = new_handle(call, st, nullptr, access);
   return h ? h : call.fail(kErrorNotEnoughMemory);
 }
 uint64_t nt_close_window_station(Call& call) {
@@ -148,6 +167,8 @@ uint64_t nt_create_desktop_ex(Call& call) {
   WideString name(s.alloc);
   uint64_t root = 0;
   if (!attributes_name(call, call.arg(0), &name, &root) || name.empty()) [[unlikely]] return call.fail(kErrorInvalidParameter);
+  const uint32_t access = map_station_access(call.arg32(4), true);
+  if (access == 0) [[unlikely]] return call.fail(kErrorAccessDenied);      // no rights asked for
   WinSta* st = station_for(call, root);
   if (!st) [[unlikely]] return call.fail(kErrorInvalidParameter);
   Desktop* d = find_desktop(st, name.view());
@@ -173,7 +194,7 @@ uint64_t nt_create_desktop_ex(Call& call) {
     if (!d->root || !d->message_root) [[unlikely]] return call.fail(kErrorNotEnoughMemory);
     link_window(d->message_root, d->root, nullptr, true);
   }
-  const uint32_t h = new_handle(call, st, d);
+  const uint32_t h = new_handle(call, st, d, access);
   return h ? h : call.fail(kErrorNotEnoughMemory);
 }
 uint64_t nt_open_desktop(Call& call) {
@@ -184,14 +205,15 @@ uint64_t nt_open_desktop(Call& call) {
   if (!st) return call.fail(kErrorFileNotFound);
   Desktop* d = find_desktop(st, name.view());
   if (!d) return call.fail(kErrorFileNotFound);
-  const uint32_t h = new_handle(call, st, d);
+  // An opened desktop always lets its objects be read and written (DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS), whatever else was asked for.
+  const uint32_t h = new_handle(call, st, d, map_station_access(call.arg32(2), true) | kDesktopReadObjects | kDesktopWriteObjects);
   return h ? h : call.fail(kErrorNotEnoughMemory);
 }
 uint64_t nt_open_input_desktop(Call& call) {
   default_desktop();
   Desktop* d = S().input_desktop;
   if (!d) return 0;
-  const uint32_t h = new_handle(call, d->station, d);
+  const uint32_t h = new_handle(call, d->station, d, map_station_access(call.arg32(2), true) | kDesktopReadObjects | kDesktopWriteObjects);
   return h ? h : call.fail(kErrorNotEnoughMemory);
 }
 uint64_t nt_close_desktop(Call& call) {
@@ -234,7 +256,7 @@ uint64_t nt_get_thread_desktop(Call& call) {
     d = s.initial_desktop ? s.initial_desktop : s.input_desktop;
   }
   if (!d) return 0;
-  const uint32_t h = new_handle(call, d->station, d);
+  const uint32_t h = new_handle(call, d->station, d, map_station_access(call.arg32(2), true) | kDesktopReadObjects | kDesktopWriteObjects);
   return h;
 }
 uint64_t nt_set_thread_desktop(Call& call) {
@@ -321,6 +343,28 @@ uint64_t nt_set_object_information(Call& call) {
 }
 
 }  // namespace
+
+bool station_object_name(uint64_t pid, uint64_t handle, bool* desktop, char16_t* name, uint32_t capacity, uint32_t* size, uint32_t* access) {
+  if (handle > 0xFFFFFFFFu) return false;
+  ObjectManager* objects = system_objects();
+  if (objects) objects->sync().lock();
+  bool found = false;
+  ObjHandle* h = S().object_handles.find(uint32_t(handle));
+  if (h && h->pid == pid && (h->station || h->desktop)) {
+    found = true;
+    *desktop = h->desktop != nullptr;
+    if (access) *access = h->access;
+    // A window station is in the session's directory of stations ("\Sessions\1\Windows\WindowStations\WinSta0"); a desktop's name is its own, below its station ("\Default").
+    static const char kStations[] = "\\Sessions\\1\\Windows\\WindowStations\\";
+    uint32_t n = 0;
+    if (!h->desktop) for (const char* c = kStations; *c && n < capacity; ++c) name[n++] = char16_t(*c);
+    else if (n < capacity) name[n++] = u'\\';
+    for (char16_t c : (h->desktop ? h->desktop->name : h->station->name).view()) if (n < capacity) name[n++] = c;
+    *size = n;
+  }
+  if (objects) objects->sync().unlock();
+  return found;
+}
 
 void register_station_services() {
   register_handler(WindowsSyscallNumber::NtUserCreateWindowStation, nt_create_window_station);

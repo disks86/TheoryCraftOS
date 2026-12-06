@@ -3311,13 +3311,14 @@ static BOOL mailslot_nt_name(LPCWSTR name, WCHAR *buffer, UNICODE_STRING *us, OB
   static const WCHAR nt_prefix[] = {'\\', '?', '?', '\\', 'm', 'a', 'i', 'l', 's', 'l', 'o', 't', '\\', 0};
   size_t_ i = 0;
   while (prefix[i] && (name[i] == prefix[i] || (name[i] | 0x20) == (prefix[i] | 0x20))) ++i;
-  if (prefix[i]) { set_error(ERROR_INVALID_NAME); return FALSE; }
+  if (prefix[i] == '\\' && !prefix[i + 1] && !name[i]) i = 12;      /* "\\.\mailslot": the mailslot file system itself (\??\mailslot, without the backslash) */
+  else if (prefix[i]) { set_error(ERROR_INVALID_NAME); return FALSE; }
   const size_t_ rest = wcslen(name + i);
   if (rest > 250) { set_error(ERROR_FILENAME_EXCED_RANGE); return FALSE; }
-  memcpy(buffer, nt_prefix, 13 * 2);
-  memcpy(buffer + 13, name + i, (rest + 1) * 2);
+  memcpy(buffer, nt_prefix, i * 2);
+  memcpy(buffer + i, name + i, (rest + 1) * 2);
   us->Buffer = buffer;
-  us->Length = (USHORT)((13 + rest) * 2);
+  us->Length = (USHORT)((i + rest) * 2);
   us->MaximumLength = (USHORT)(us->Length + 2);
   attributes->Length = sizeof(OBJECT_ATTRIBUTES);
   attributes->RootDirectory = NULL;
@@ -3798,7 +3799,7 @@ EXPORT HANDLE WINAPI CreateFileW(LPCWSTR path, DWORD access, DWORD share, LPSECU
     if (!pipe_nt_name(normal, buffer, &name, &attributes, FALSE)) return INVALID_HANDLE_VALUE;
   } else if ((path[0] == '\\' || path[0] == '/') && (path[1] == '\\' || path[1] == '/') && path[2] == '.' && (path[3] == '\\' || path[3] == '/') && (path[4] | 0x20) == 'm' && (path[5] | 0x20) == 'a' &&
              (path[6] | 0x20) == 'i' && (path[7] | 0x20) == 'l' && (path[8] | 0x20) == 's' && (path[9] | 0x20) == 'l' && (path[10] | 0x20) == 'o' && (path[11] | 0x20) == 't' &&
-             (path[12] == '\\' || path[12] == '/')) {      /* \\.\mailslot\: the writer's end of a mailslot */
+             (path[12] == '\\' || path[12] == '/' || path[12] == 0)) {      /* \\.\mailslot\: the writer's end of a mailslot (\\.\mailslot: the file system) */
     WCHAR normal[300];
     size_t_ i = 0;
     for (; path[i] && i < 299; ++i) normal[i] = path[i] == '/' ? '\\' : path[i];

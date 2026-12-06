@@ -88,6 +88,7 @@ class ObjectManager {
     uint32_t id = 0;           // 0 on failure
     uint32_t status = 0;
     uint32_t end_code = 0;     // pipes: which end the handle is (see below)
+    bool existed = false;      // create_pipe: other instances of the name were there (FILE_OPENED rather than FILE_CREATED)
   };
   // `text` is kept with the object: a symbolic link's target, a directory's absolute path (see ObjectPath.hpp).
   Created create(ObjectKind kind, StringView name, bool manual_reset, bool initial_state, int32_t initial, int32_t maximum, uint64_t owner, StringView text = StringView());
@@ -464,6 +465,12 @@ class ObjectManager {
   // the event and the watch goes (one shot, also when `owner` - a process id - ends first). Without, the caller waits for it (key_watch_fired_locked) and releases it.
   Created create_key_watch(StringView path, bool watch_subtree, uint32_t filter, uint32_t event_object, uint64_t owner);
   bool key_watch_fired_locked(uint32_t id);
+  // The notification of one key handle (an asynchronous NtNotifyChangeKey): one per handle (`owner` - a process id - and `handle`), made by the first request with its
+  // filter and subtree, which stay; a later request on the handle adds its event (up to kMaxKeyWatchEvents) to it. Each event is reset when it is added. A change the watch
+  // covers signals all its events and empties the list; the watch stays for the next requests until the handle is closed (close_key_watch), which signals what waits too.
+  static constexpr uint32_t kMaxKeyWatchEvents = 16;
+  uint32_t arm_key_watch(StringView path, bool watch_subtree, uint32_t filter, uint32_t event_object, uint64_t owner, uint64_t handle);
+  void close_key_watch(uint64_t owner, uint64_t handle);
 
   // --- mailslots (kind Mailslot; CreateMailslot/CreateFile(\\.\mailslot\name)): one reader (the handle CreateMailslot returns) and any number of writers, all on this
   // machine - there is no network broadcast here, unlike a real mailslot's domain-wide one. A writer's message is queued whole (never split across reads) until the
@@ -496,6 +503,7 @@ class ObjectManager {
   uint32_t reserve_take(uint32_t id);      // (kind Reserve) see Objects.cpp
   uint32_t reserve_type(uint32_t id);      // a reserve object's MEMORY_RESERVE_TYPE (0 a user APC, 1 an I/O completion); ~0u if `id` is no reserve object
   void reserve_give_back(uint32_t id);
+  uint32_t reserve_type(uint32_t id);      // the MEMORY_RESERVE_OBJECT_TYPE a reserve object was made as (0 user APC, 1 I/O completion); 0 if `id` is none
   uint32_t query_timer(uint32_t id, uint64_t* remaining_ns, bool* signaled);
   // The timers that fired for `thread` since it asked (the lock must be held). Their routines are returned in `out`; the number in *count.
   void take_timer_apcs_locked(uint64_t thread, TimerApc* out, uint32_t capacity, uint32_t* count);
@@ -648,7 +656,12 @@ class ObjectManager {
     bool cleaned_up = false;   // its handle was closed (watch_cleanup)
     uint32_t event_object = 0;      // a registry watch of the kernel: the event it signals once (0: none), and the process it belongs to
     uint64_t owner = 0;
+    bool key_handle = false;        // the watch of a key handle (arm_key_watch): `handle` of `owner`, with the events of its requests
+    uint64_t handle = 0;
+    uint32_t events[kMaxKeyWatchEvents] = {};
+    uint32_t event_count = 0;
   };
+  void signal_key_watch_locked(Watch& w);      // (sets and lets go of the events of a key handle's watch)
   void free_watch_locked(Object& o);
   void watch_complete_locked(uint32_t id);      // a directory handle's watch has news: its oldest pending requests are answered
 

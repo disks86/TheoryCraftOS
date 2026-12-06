@@ -216,6 +216,7 @@ struct ObjHandle {
   WinSta* station = nullptr;
   Desktop* desktop = nullptr;
   uint32_t flags = 0;
+  uint32_t access = 0;      // the rights the handle holds (generic ones mapped): what NtQueryObject's basic information reports
 };
 
 // ---- Messages, queues, operations.

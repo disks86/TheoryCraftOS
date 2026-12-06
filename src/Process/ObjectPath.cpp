@@ -38,7 +38,7 @@ bool copy_out(StringView text, char* out, uint32_t capacity, uint32_t* size) {
 }
 
 // The places that are always there: directories, and links with their targets.
-struct Builtin { const char* path; const char* target; };      // target null: a directory
+struct Builtin { const char* path; const char* target; bool device = false; };      // target null: a directory (or a device, an object of the I/O manager)
 const Builtin kBuiltins[] = {
     {"\\", nullptr},
     {"\\BaseNamedObjects", nullptr},
@@ -51,6 +51,7 @@ const Builtin kBuiltins[] = {
     {"\\??", nullptr},
     {"\\??\\GLOBALROOT", ""},      // (its target is the empty string: the root of the namespace)
     {"\\DosDevices", "\\??"},
+    {"\\??\\NUL", "\\Device\\Null"},      // the DOS device NUL
     {"\\Device", nullptr},
     {"\\Driver", nullptr},
     {"\\FileSystem", nullptr},
@@ -61,6 +62,10 @@ const Builtin kBuiltins[] = {
     {"\\Windows", nullptr},
     {"\\RPC Control", nullptr},
     {"\\NLS", nullptr},
+    {"\\Device\\Null", nullptr, true},
+    {"\\Device\\NamedPipe", nullptr, true},
+    {"\\Device\\Mailslot", nullptr, true},
+    {"\\Device\\HarddiskVolume1", nullptr, true},
 };
 
 void fill_text(Entry* e, StringView text) {
@@ -79,7 +84,8 @@ bool find_builtin(Path* path, bool case_insensitive, Entry* out) {
     if (!(case_insensitive ? name.equals_ignore_case(wanted) : name == wanted)) continue;
     *out = Entry();
     out->builtin = true;
-    if (b.target) { out->kind = EntryKind::Link; fill_text(out, b.target); }
+    if (b.device) { out->kind = EntryKind::Object; out->object_kind = kDeviceKind; }
+    else if (b.target) { out->kind = EntryKind::Link; fill_text(out, b.target); }
     else { out->kind = EntryKind::Directory; fill_text(out, name); }
     if (case_insensitive && path->count() != 0) {      // (the spelling of the table is the one the names are kept in)
       const uint64_t at = name.rfind('\\');

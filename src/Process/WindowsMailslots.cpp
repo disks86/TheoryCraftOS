@@ -20,6 +20,7 @@
 #include "Process/WindowsFiles.hpp"
 #include "Process/WindowsWait.hpp"
 #include "Utility/Utf16.hpp"
+#include "Process/WindowsObjects.hpp"
 
 namespace process::windowsabi {
 
@@ -37,6 +38,11 @@ constexpr uint64_t kPending = kWaitPending;
 // file system itself (\Device\Mailslot, or its root folder \??\mailslot\), which holds no mailslot (id 0).
 constexpr uint64_t kWriterBit = 1ull << 32, kAsyncBit = 1ull << 33, kDeviceBit = 1ull << 34, kAlertBit = 1ull << 35;
 uint64_t mode_bits(uint32_t options) { return ((options & 0x30) == 0 ? kAsyncBit : 0) | ((options & 0x10) ? kAlertBit : 0); }
+// A handle of the mailslot file system itself (CreateFile("\\.\mailslot"): \Device\Mailslot; with kRootBit its root directory, \Device\Mailslot\): no object id.
+// It can be queried (its name, FileAccessInformation ...) but holds no messages: reads, writes and the mailslot classes are STATUS_INVALID_DEVICE_REQUEST.
+constexpr uint64_t kRootBit = 1ull << 36;
+constexpr uint32_t kInvalidDeviceRequest = 0xC0000010u;
+bool token_is_device(uint64_t token) { return (token & kDeviceBit) != 0; }
 uint64_t make_token(uint32_t id, bool is_writer) { return id | (is_writer ? kWriterBit : 0); }
 uint32_t token_id(uint64_t token) { return uint32_t(token); }
 
@@ -51,7 +57,9 @@ PendingRead* find_pending(uint64_t process, uint64_t slot) {
 bool token_is_writer(uint64_t token) { return (token & kWriterBit) != 0; }
 
 // The mailslot name in an OBJECT_ATTRIBUTES, when it is one: the part after "\??\mailslot\" or "\Device\Mailslot\" in UTF-8. False if the path is something else.
-bool mailslot_name(Process& p, uint64_t attributes, String* name) {
+// With `device`, the file system itself is a name too: *device is 1 for "\??\mailslot" (the device), 2 for "\??\mailslot\" (its root), else 0.
+bool mailslot_name(Process& p, uint64_t attributes, String* name, uint32_t* device = nullptr) {
+  if (device) *device = 0;
   if (attributes == 0) return false;
   uint64_t name_at = 0;
   if (!p.read_user_u64(attributes + 16, &name_at) || name_at == 0) return false;
@@ -61,7 +69,18 @@ bool mailslot_name(Process& p, uint64_t attributes, String* name) {
   for (const char* prefix : prefixes) {
     uint64_t n = 0;
     while (prefix[n]) ++n;
-    bool same = text.size() > n;      // a mailslot always has a name after the prefix (there is no "folder" handle, unlike pipes)
+    if (device && (text.size() == n || text.size() == n - 1)) {      // the file system: its name with or without the last backslash
+      bool same = true;
+      for (uint64_t i = 0; same && i < text.size(); ++i) {
+        char a = text.view()[i], b = prefix[i];
+        if (a >= 'A' && a <= 'Z') a = char(a + 32);
+        if (b >= 'A' && b <= 'Z') b = char(b + 32);
+        same = a == b;
+      }
+      if (same) { *device = text.size() == n ? 2 : 1; name->clear(); return true; }
+      continue;
+    }
+    bool same = text.size() > n;      // a mailslot itself always has a name after the prefix
     for (uint64_t i = 0; same && i < n; ++i) {
       char a = text.view()[i], b = prefix[i];
       if (a >= 'A' && a <= 'Z') a = char(a + 32);
@@ -125,10 +144,13 @@ uint32_t result_status(ObjectManager::MailslotResult r) {
 
 }  // namespace
 
-void mailslot_token_add(uint64_t token) { if (token & kDeviceBit) return; if (ObjectManager* objects = system_objects()) objects->add_ref(token_id(token)); }
+void mailslot_token_add(uint64_t token) {
+  if (token_is_device(token)) return;      // (the file system's handles hold no object)
+  if (ObjectManager* objects = system_objects()) objects->add_ref(token_id(token));
+}
 void mailslot_token_release(uint64_t token) {
   ObjectManager* objects = system_objects();
-  if (!objects || (token & kDeviceBit)) return;      // (the file system's own handle holds no mailslot)
+  if (!objects || token_is_device(token)) return;
   if (!token_is_writer(token)) { objects->sync().lock(); for (PendingRead& e : g_pending) if (e.used) e.used = false; objects->sync().unlock(); }      // (a pending read of a closed reader is dropped; at most a few exist)
   if (!token_is_writer(token)) objects->mailslot_close_reader(token_id(token));      // destroys it at once, like the real one
   objects->release(token_id(token));
@@ -141,8 +163,10 @@ uint32_t nt_create_mailslot_file(Process& p, const SyscallRequest& r) {
   uint64_t options = 0, quota = 0, max_message_size = 0, timeout_at = 0;
   if (!argument(p, r, 4, &options) || !argument(p, r, 5, &quota) || !argument(p, r, 6, &max_message_size) || !argument(p, r, 7, &timeout_at)) return kAccessViolation;
   (void)quota;
+  if (const uint32_t bad = check_file_object_attributes(p, r.args[2])) [[unlikely]] return bad;
   String name(p.files().allocator());
   if (!mailslot_name(p, r.args[2], &name) || name.empty()) return kObjectNameInvalid;
+  if (uint32_t(r.args[1]) == 0) [[unlikely]] return 0xC0000022u;      // no rights asked for: STATUS_ACCESS_DENIED (the file object would be of no use)
   ObjectManager* objects = system_objects();
   if (!objects) return kNotImplemented;
   uint64_t timeout_100ns = ~uint64_t{0};      // null ReadTimeout: wait forever, like every other timeout pointer in this codebase
@@ -165,9 +189,15 @@ bool mailslot_open_by_name(Process& p, uint64_t object_attributes, uint32_t acce
     return true;
   }
   String name(p.files().allocator());
-  if (!mailslot_name(p, object_attributes, &name) || name.empty()) return false;
+  uint32_t device = 0;
+  if (!mailslot_name(p, object_attributes, &name, &device)) return false;
   ObjectManager* objects = system_objects();
   if (!objects) { *status = kNotImplemented; return true; }
+  if (device != 0) {      // \\.\mailslot: the file system itself
+    *status = give_mailslot_handle(p, kDeviceBit | (device == 2 ? kRootBit : 0) | mode_bits(options), wants_inherit(p, object_attributes), handle);
+    return true;
+  }
+  if (name.empty()) return false;
   const ObjectManager::Created c = objects->open_mailslot_writer(name.view());
   if (c.id == 0) { *status = c.status; return true; }
   const bool inherit = wants_inherit(p, object_attributes);
@@ -180,8 +210,8 @@ uint32_t mailslot_io(Process& p, uint64_t slot, bool write, uint64_t status_bloc
   ObjectManager* objects = system_objects();
   if (!objects) return kNotImplemented;
   const uint64_t token = p.files().token(slot);
-  if (token & kDeviceBit) return kInvalidDeviceRequest;      // (the file system itself has nothing to read or write)
   const uint32_t id = token_id(token);
+  if (token_is_device(token)) return kInvalidDeviceRequest;      // (the file system holds no messages)
   if (write) {
     if (!token_is_writer(token)) return (token & kAsyncBit) ? kInvalidParameter : kAccessDenied;      // the reader does not write (an asynchronous handle, as the library opens it, is told so as a bad parameter)
     length &= 0xFFFFFFFFu;
@@ -281,7 +311,7 @@ uint32_t mailslot_query_information(Process& p, uint64_t slot, uint32_t info_cla
     return store_io_status(p, status_block, status, 4 + room) ? status : kAccessViolation;
   }
   if (info_class != 26) return kInvalidInfoClass;      // FileMailslotQueryInformation
-  if (token & kDeviceBit) return kInvalidParameter;
+  if (token_is_device(p.files().token(slot))) return kInvalidDeviceRequest;
   if (length < 24) return kInfoLengthMismatch;
   uint32_t max_message_size = 0, next_message_size = 0, message_count = 0;
   uint64_t read_timeout_100ns = 0;
@@ -298,12 +328,25 @@ uint32_t mailslot_set_information(Process& p, uint64_t slot, uint32_t info_class
   if (!objects) return kNotImplemented;
   const uint32_t id = token_id(p.files().token(slot));
   if (info_class != 27) return kInvalidInfoClass;      // FileMailslotSetInformation
+  if (token_is_device(p.files().token(slot))) return kInvalidDeviceRequest;
   if (length < 8) return kInfoLengthMismatch;
   uint8_t in[8];
   if (!p.read_user(buffer, ByteView(in, 8))) return kAccessViolation;
   uint64_t timeout = 0;
   for (int i = 0; i < 8; ++i) timeout |= uint64_t{in[i]} << (8 * i);
   return objects->mailslot_set_timeout(id, normal_timeout(timeout)) ? kSuccess : kInvalidHandle;
+}
+
+bool mailslot_object_name(Process& p, uint64_t slot, String* out) {
+  if (p.files().kind(slot) != DescriptorKind::Mailslot) return false;
+  const uint64_t token = p.files().token(slot);
+  if (token_is_device(token)) return out->assign((token & kRootBit) ? StringView("\\Device\\Mailslot\\") : StringView("\\Device\\Mailslot"));
+  ObjectManager* objects = system_objects();
+  if (!objects) return false;
+  char text[ObjectManager::kNameBytes];
+  const uint32_t size = objects->object_name(token_id(token), text, sizeof(text));
+  if (size == 0) return false;
+  return out->assign("\\Device\\Mailslot\\") && out->append(StringView(text, size));
 }
 
 }  // namespace process::windowsabi

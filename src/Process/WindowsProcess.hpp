@@ -37,6 +37,8 @@ uint32_t nt_create_user_process(Process& p, const SyscallRequest& r);
 uint32_t nt_query_information_process(Process& p, const SyscallRequest& r);
 uint32_t nt_set_information_process(Process& p, const SyscallRequest& r);
 uint32_t nt_open_process(Process& p, const SyscallRequest& r);
+// NtGetNextProcess(Process, DesiredAccess, HandleAttributes, Flags, PHANDLE NewProcess): walks the processes of the system (flag 1: backwards).
+uint32_t nt_get_next_process(Process& p, const SyscallRequest& r);
 // The whole file at a Win32 path of the program's world, into `out`; on failure an NTSTATUS in *status.
 bool read_program_file(Process& p, StringView path, ByteBuffer* out, uint32_t* status);
 // A handle to a process created by this system (or 0 if the handle names something else), and what it is.

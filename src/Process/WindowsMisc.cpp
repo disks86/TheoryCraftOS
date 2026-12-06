@@ -356,9 +356,11 @@ uint32_t nt_succeed(Process& p, const SyscallRequest& r) { (void)p; (void)r; ret
 uint32_t nt_privilege_not_held(Process& p, const SyscallRequest& r) { (void)p; (void)r; return kPrivilegeNotHeld; }
 uint32_t nt_not_supported(Process& p, const SyscallRequest& r) { (void)p; (void)r; return kNotSupported; }
 
-// NtMakeTemporaryObject(HANDLE): the name goes when the last handle does. Objects here already go with the last handle unless they are permanent, and none is.
+// NtMakeTemporaryObject(HANDLE): the name goes when the last handle does. Objects here already go with the last handle unless they are permanent, and none is. The handle
+// must hold DELETE (STATUS_ACCESS_DENIED if it does not), whether or not the object was permanent.
 uint32_t nt_make_object_temporary(Process& p, const SyscallRequest& r) {
   if (r.args[0] == 0 || r.args[0] % 4 != 0 || r.args[0] / 4 > Process::kMaxDescriptors || p.files().kind(r.args[0] / 4 - 1) == DescriptorKind::Closed) return kInvalidHandle;
+  if (p.files().denied_access(r.args[0] / 4 - 1) & 0x10000u) [[unlikely]] return 0xC0000022u;      // STATUS_ACCESS_DENIED: no DELETE
   return kSuccess;
 }
 // NtMakePermanentObject needs SeCreatePermanentPrivilege, which no program here has.

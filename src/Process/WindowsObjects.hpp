@@ -50,6 +50,21 @@ uint32_t port_give_handle(Process& p, uint32_t id, uint64_t handle_at);
 uint32_t port_object_of(Process& p, uint64_t handle, uint32_t* id);
 uint32_t port_make_anonymous(uint32_t* id);
 
+// The checks the object manager makes of an OBJECT_ATTRIBUTES before a file of a device (a pipe, a mailslot) is made by name: no attributes or a Length other than
+// sizeof(OBJECT_ATTRIBUTES) (STATUS_INVALID_PARAMETER), no name (STATUS_OBJECT_NAME_INVALID below a root, else STATUS_OBJECT_PATH_SYNTAX_BAD), an odd or too long name
+// (STATUS_OBJECT_NAME_INVALID), a root that is no handle (STATUS_INVALID_HANDLE), an empty or relative name without a root (STATUS_OBJECT_PATH_SYNTAX_BAD). 0 if they pass.
+uint32_t check_file_object_attributes(Process& p, uint64_t attributes);
+// What the object namespace has at an absolute name (the walk of ObjectPath.hpp, links followed): the NTSTATUS of the walk (0, or why it failed) and the kind of
+// entry at its end (None: the name is free). For the parse of a name that does not belong to the object manager's own objects (a registry key outside \REGISTRY).
+uint32_t object_namespace_kind(StringView path, bool case_insensitive, objpath::EntryKind* kind, uint8_t* object_kind);
+// The object a file open names when its name is the object manager's (below a RootDirectory handle of an object directory, or an absolute name the file systems do not
+// take): the walk of ObjectPath.hpp, links followed. 0 and the absolute name of the device it ends at (\Device\Null ...); STATUS_OBJECT_TYPE_MISMATCH when it ends at
+// a directory, a link or an object that is no file; the walk's status (STATUS_OBJECT_NAME_INVALID for a trailing backslash, ..._NOT_FOUND) when it fails.
+uint32_t file_object_in_namespace(Process& p, uint64_t attributes, String* device);
+// Whether `handle` is one of win32k's window station or desktop handles in `p` (they live in win32k's own table, not among the descriptors): a file service given one
+// answers STATUS_OBJECT_TYPE_MISMATCH, as for any handle of an object that is no file.
+bool is_window_station_handle(Process& p, uint64_t handle);
+
 uint32_t nt_create_event(Process& p, const SyscallRequest& r);
 uint32_t nt_open_event(Process& p, const SyscallRequest& r);
 uint32_t nt_set_event(Process& p, const SyscallRequest& r);

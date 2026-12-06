@@ -676,7 +676,13 @@ uint32_t nt_open_process(Process& p, const SyscallRequest& r) {
   uint8_t id[16];
   ObjectManager* objects = system_objects();
   if (!objects) return kNotImplemented;
-  if (r.args[3] == 0 || !p.read_user(r.args[3], ByteView(id, 16))) return kAccessViolation;
+  if (r.args[2] == 0) [[unlikely]] return kAccessViolation;      // the OBJECT_ATTRIBUTES are read first: there must be some
+  uint64_t object_name = 0;
+  if (!p.read_user_u64(r.args[2] + 16, &object_name)) [[unlikely]] return kAccessViolation;
+  // A process is opened by its CLIENT_ID and never by a name: neither, or both, is STATUS_INVALID_PARAMETER_MIX.
+  if ((r.args[3] == 0) == (object_name == 0)) [[unlikely]] return 0xC0000030u;
+  if (r.args[3] == 0) [[unlikely]] return 0xC0000030u;
+  if (!p.read_user(r.args[3], ByteView(id, 16))) [[unlikely]] return kAccessViolation;
   uint64_t pid = 0;
   for (uint32_t i = 0; i < 8; ++i) pid |= uint64_t{id[i]} << (8 * i);
   const bool exists = pid == p.id() || (p.runtime() && p.runtime()->process_exists(pid));
@@ -693,6 +699,56 @@ uint32_t nt_open_process(Process& p, const SyscallRequest& r) {
     p.files().set_denied_access(slot, ~granted & 0x1FFFFFu);      // the rights asked for (the generic ones spelled out, and allowed by the descriptor of the process); the handle lacks the others
   }
   return status;
+}
+
+// NtGetNextProcess(Process, DesiredAccess, HandleAttributes, Flags, PHANDLE NewProcess): a handle to the process that follows `Process` (the first when it is null) among
+// the processes of the system, in the order of their ids (the order they were made); flag 1 walks backwards. A process that cannot be opened with the rights asked for is
+// passed over. *NewProcess is 0 whenever the call fails; STATUS_NO_MORE_ENTRIES at the end.
+uint32_t nt_get_next_process(Process& p, const SyscallRequest& r) {
+  uint64_t flags_arg = 0, out = 0;
+  if (!argument(p, r, 3, &flags_arg) || !argument(p, r, 4, &out)) [[unlikely]] return kAccessViolation;
+  if (out == 0 || !p.write_user_u64(out, 0)) [[unlikely]] return kAccessViolation;
+  const uint32_t flags = uint32_t(flags_arg), desired = uint32_t(r.args[1]), attributes = uint32_t(r.args[2]);
+  if (flags & ~1u) [[unlikely]] return kInvalidParameter;
+  const bool backwards = (flags & 1) != 0;
+  uint64_t after = 0;
+  if (r.args[0] != 0) {
+    bool exited = false;
+    uint32_t code = 0;
+    if (r.args[0] == ~uint64_t{0}) after = p.id();
+    else if (!process_handle_info(p, r.args[0], &exited, &code, &after)) [[unlikely]] return kInvalidHandle;
+  }
+  ObjectManager* objects = system_objects();
+  IProcessRuntime* runtime = p.runtime();
+  if (!objects) [[unlikely]] return kNotImplemented;
+  static constexpr uint32_t kMaxListed = 64;
+  IProcessRuntime::ProcessEntry entries[kMaxListed];
+  uint32_t count = runtime ? runtime->list_processes(entries, kMaxListed) : 0;
+  if (count > kMaxListed) count = kMaxListed;
+  bool self_listed = false;
+  for (uint32_t i = 0; i < count; ++i) self_listed |= entries[i].pid == p.id();
+  if (!self_listed && count < kMaxListed) entries[count++].pid = p.id();      // (a runtime that lists nothing still has the caller)
+  uint64_t from = after;
+  for (;;) {
+    const IProcessRuntime::ProcessEntry* best = nullptr;
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint64_t pid = entries[i].pid;
+      if (from != 0 && (backwards ? pid >= from : pid <= from)) continue;
+      if (!best || (backwards ? pid > best->pid : pid < best->pid)) best = &entries[i];
+    }
+    if (!best || desired == 0) return 0x8000001Au;      // STATUS_NO_MORE_ENTRIES (asking for no rights opens none)
+    from = best->pid;
+    uint32_t granted = 0;
+    if (open_with_descriptor(p, 'p', best->pid, desired, kProcessMapping, &granted) != kSuccess) continue;      // (one the caller may not open is passed over)
+    const ObjectManager::Created c = objects->open_process(best->pid, true);
+    if (c.id == 0) continue;      // (it ended meanwhile)
+    uint64_t slot = 0;
+    const uint32_t status = give_handle(p, *objects, c.id, out, &slot);
+    if (status != kSuccess) [[unlikely]] return status;
+    p.files().set_handle_flags(slot, (attributes & 2) != 0, false);      // OBJ_INHERIT
+    p.files().set_denied_access(slot, ~granted & 0x1FFFFFu);
+    return kSuccess;
+  }
 }
 
 uint32_t nt_set_information_process(Process& p, const SyscallRequest& r) {

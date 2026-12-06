@@ -29,8 +29,10 @@
 namespace process::windowsabi {
 
 constexpr uint32_t kRegSuccess = 0, kRegNameNotFound = 0xC0000034u, kRegNameCollision = 0xC0000035u, kRegInvalidParameter = 0xC000000Du, kRegKeyDeleted = 0xC000017Cu,
-                   kRegCannotDelete = 0xC0000121u, kRegNoMemory = 0xC0000017u, kRegInvalidHandle = 0xC0000008u, kRegNoMoreEntries = 0x8000001Au, kRegPathSyntax = 0xC000003Bu;
-constexpr uint32_t kRegMaxNameChars = 255, kRegMaxValueNameChars = 16383, kRegMaxDepth = 512;
+                   kRegCannotDelete = 0xC0000121u, kRegNoMemory = 0xC0000017u, kRegInvalidHandle = 0xC0000008u, kRegNoMoreEntries = 0x8000001Au, kRegPathSyntax = 0xC000003Bu,
+                   kRegNameTooLong = 0xC0000106u;
+constexpr uint32_t kRegLinkType = 6;      // REG_LINK: the target of a symbolic link key, in its value "SymbolicLinkValue"
+constexpr uint32_t kRegMaxNameChars = 256, kRegMaxValueNameChars = 16383, kRegMaxDepth = 512;
 constexpr uint32_t kRegMaxValueBytes = 1u << 20;
 // The key of the one user programs run as (HKEY_CURRENT_USER).
 inline constexpr StringView kRegistryUserKey = "\\REGISTRY\\USER\\S-1-5-21-0-0-0-1000";
@@ -54,6 +56,7 @@ struct RegKey {
   bool deleted = false;
   bool volatile_key = false;
   bool loaded_hive = false;
+  bool link = false;                         // made with REG_OPTION_CREATE_LINK: a symbolic link, its target in the REG_LINK value "SymbolicLinkValue"
 };
 
 class RegistryTree {
@@ -69,6 +72,20 @@ class RegistryTree {
   // Finds or makes the key named by `path` (components separated by '\'), starting at `base`. A path that starts with '\' is absolute: its first component must be the root's name,
   // and `base` is ignored. NTSTATUS; *created says whether `create` made the last key.
   uint32_t resolve(uint32_t base, StringView path, bool create, uint64_t now, uint32_t* id, bool* created);
+  // The walk of the NT services (NtCreateKey, NtOpenKey): `path` (components separated by a backslash, empty ones passed over) below `base`. A symbolic link on the
+  // way is followed to its target (and the last one too, unless `open_link`); a missing parent is STATUS_OBJECT_NAME_NOT_FOUND, a name longer than kRegMaxNameChars
+  // STATUS_INVALID_PARAMETER, a chain of links that does not end STATUS_NAME_TOO_LONG. With `create` the last key is made if it is not there (*created); with
+  // `create_link` it is made as a link, and STATUS_OBJECT_NAME_COLLISION answers a key that is there.
+  struct OpenRequest {
+    bool create = false, create_link = false, open_link = false;
+    uint64_t now = 0;
+  };
+  uint32_t open_path(uint32_t base, StringView path, const OpenRequest& request, uint32_t* id, bool* created);
+  // The target of a link key (its SymbolicLinkValue, as UTF-8): STATUS_OBJECT_NAME_NOT_FOUND if it has none.
+  uint32_t link_target(uint32_t id, String* out) const;
+  static constexpr uint32_t kMaxReparses = 64;           // links followed in one walk
+  static constexpr uint64_t kMaxPathBytes = 3 * 32767;   // the longest path a walk takes (UTF-8 of the longest UNICODE_STRING)
+
   RegKey* key(uint32_t id) { UniquePointer<RegKey>* k = keys_.get(id); return k && *k ? k->get() : nullptr; }
   const RegKey* key(uint32_t id) const { const UniquePointer<RegKey>* k = keys_.get(id); return k && *k ? k->get() : nullptr; }
   bool alive(uint32_t id) const { const RegKey* k = key(id); return k && !k->deleted; }

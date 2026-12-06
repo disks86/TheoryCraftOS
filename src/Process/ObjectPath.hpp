@@ -38,6 +38,7 @@ constexpr uint32_t kStatusTypeMismatch = 0xC0000024u, kStatusNameInvalid = 0xC00
                    kStatusPathNotFound = 0xC000003Au, kStatusPathSyntaxBad = 0xC000003Bu, kStatusNameTooLong = 0xC0000106u;
 
 enum class EntryKind : uint8_t { None, Directory, Link, Object };
+constexpr uint8_t kDeviceKind = 0xFF;      // Entry::object_kind of a device that is always there (\Device\Null, \Device\NamedPipe, ...): an object of no kind the manager makes
 
 // What is at a name.
 struct Entry {

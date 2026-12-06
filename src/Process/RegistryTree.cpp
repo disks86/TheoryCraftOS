@@ -30,14 +30,51 @@ uint32_t utf16_units(StringView text) {
 }
 
 namespace {
-char fold(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; }
-int compare_names(StringView a, StringView b) {
-  const uint64_t n = a.size() < b.size() ? a.size() : b.size();
-  for (uint64_t i = 0; i < n; ++i) {
-    const char x = fold(a[i]), y = fold(b[i]);
-    if (x != y) return static_cast<uint8_t>(x) < static_cast<uint8_t>(y) ? -1 : 1;
+// The simple upper-case mappings of the Basic Multilingual Plane, the table ntdll's RtlUpcaseUnicodeChar uses: the registry compares names as Windows does, in
+// upper case, character by character (the characters outside the plane, surrogate pairs in UTF-16, are compared as they are).
+// (the deltas are kept modulo 65536 in a short, as the C table is written: the narrowing of the larger ones is what is meant)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wnarrowing"
+#pragma GCC diagnostic ignored "-Woverflow"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#include "Windows/ntdll/casetab.inc"
+#pragma GCC diagnostic pop
+
+uint32_t upcase(uint32_t c) {
+  if (c < 0x80) return c - 'a' < 26u ? c - 32 : c;
+  if (c > 0xFFFF) return c;
+  uint32_t low = 0, high = sizeof(k_upcase_ranges) / sizeof(k_upcase_ranges[0]);
+  while (low < high) {      // the last range that starts at or before c
+    const uint32_t mid = (low + high) / 2;
+    if (k_upcase_ranges[mid].first <= c) low = mid + 1;
+    else high = mid;
   }
-  return a.size() == b.size() ? 0 : (a.size() < b.size() ? -1 : 1);
+  if (low == 0) return c;
+  const CaseRange& r = k_upcase_ranges[low - 1];
+  const uint32_t offset = c - r.first;
+  if (offset >= uint32_t{r.count} * r.step || offset % r.step != 0) return c;
+  return uint16_t(c + uint32_t(int32_t(r.delta)));      // (modulo 65536, like the table)
+}
+
+// The next code point of UTF-8 text at *at (a byte that does not decode is taken as it is).
+uint32_t next_code_point(StringView text, uint64_t* at) {
+  const uint8_t lead = static_cast<uint8_t>(text[*at]);
+  uint32_t extra = lead >= 0xF0 ? 3 : lead >= 0xE0 ? 2 : lead >= 0xC0 ? 1 : 0;
+  if (extra > text.size() - *at - 1) extra = 0;
+  uint32_t cp = extra == 0 ? lead : lead & (0x3Fu >> extra);
+  for (uint32_t k = 1; k <= extra; ++k) cp = (cp << 6) | (static_cast<uint8_t>(text[*at + k]) & 0x3Fu);
+  *at += 1 + extra;
+  return cp;
+}
+
+int compare_names(StringView a, StringView b) {
+  uint64_t i = 0, j = 0;
+  while (i < a.size() && j < b.size()) {
+    const uint32_t x = upcase(next_code_point(a, &i)), y = upcase(next_code_point(b, &j));
+    if (x != y) return x < y ? -1 : 1;
+  }
+  const bool a_done = i >= a.size(), b_done = j >= b.size();
+  return a_done && b_done ? 0 : (a_done ? -1 : 1);
 }
 }  // namespace
 
@@ -55,8 +92,14 @@ RegistryTree::RegistryTree(allocators::IAllocator& allocator, uint64_t now) : al
 
 void RegistryTree::make_defaults(uint64_t now) {
   if (!key(kRoot)) return;
-  static const char* const kHives[] = {"MACHINE\\HARDWARE", "MACHINE\\SAM", "MACHINE\\SECURITY", "MACHINE\\SOFTWARE\\Classes", "MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion", "MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders",
+  static const char* const kHives[] = {"MACHINE\\HARDWARE", "MACHINE\\SAM", "MACHINE\\SECURITY", "MACHINE\\SOFTWARE\\Classes", "MACHINE\\SOFTWARE\\Classes\\CLSID", "MACHINE\\SOFTWARE\\Classes\\Interface",
+                                       "MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\CLSID", "MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\Interface",
+                                       // (AppID and TypeLib are in both views; SystemFileAssociations is shared, so only in the 64-bit one, as on 64-bit Windows)
+                                       "MACHINE\\SOFTWARE\\Classes\\AppID", "MACHINE\\SOFTWARE\\Classes\\TypeLib", "MACHINE\\SOFTWARE\\Classes\\SystemFileAssociations",
+                                       "MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\AppID", "MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\TypeLib",
+                                       "MACHINE\\SOFTWARE\\Classes\\Interface\\{00000000-0000-0000-C000-000000000046}", "MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\Interface\\{00000000-0000-0000-C000-000000000046}", "MACHINE\\SOFTWARE\\Wow6432Node", "MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion", "MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders",
                                        "MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "MACHINE\\SYSTEM\\CurrentControlSet\\Control", "MACHINE\\SYSTEM\\CurrentControlSet\\Services",
+                                       "MACHINE\\SYSTEM\\CurrentControlSet\\Control\\ProductOptions",
                                        "MACHINE\\SYSTEM\\CurrentControlSet\\Hardware Profiles\\Current",
                                        "MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters", "MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters", "MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Dnscache\\Parameters",      // (the network stack's settings: programs watch these keys for DNS changes, Chromium refuses to without the first)
                                        "MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList", "MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug", "USER\\.DEFAULT", "USER\\S-1-5-21-0-0-0-1000\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders",
@@ -146,6 +189,60 @@ void RegistryTree::make_defaults(uint64_t now) {
     expandable("Public", "%SystemDrive%\\Users\\Public");
     expandable("ProgramData", "%SystemDrive%\\ProgramData");
   }
+  static const char* const kUnknown[] = {"MACHINE\\SOFTWARE\\Classes\\Interface\\{00000000-0000-0000-C000-000000000046}",
+                                         "MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\Interface\\{00000000-0000-0000-C000-000000000046}"};
+  for (const char* path : kUnknown) {      // the interface every COM interface derives from, in both views
+    uint32_t id = 0;
+    if (resolve(kRoot, StringView(path), false, now, &id, &created) != kRegSuccess) continue;
+    ByteBuffer data(allocator_);
+    for (const char* c = "IUnknown"; *c; ++c) data.put16(static_cast<uint8_t>(*c));
+    data.put16(0);
+    set_value(id, StringView(""), 1 /* REG_SZ */, data.view(), now);
+  }
+  // The 32-bit view's classes are the ones below Classes\Wow6432Node: SOFTWARE\Wow6432Node\Classes is a link to them, as on 64-bit Windows.
+  uint32_t classes32 = 0;
+  if (resolve(kRoot, StringView("MACHINE\\SOFTWARE\\Wow6432Node\\Classes"), true, now, &classes32, &created) == kRegSuccess) {
+    if (RegKey* k = key(classes32)) k->link = true;
+    ByteBuffer target(allocator_);
+    for (const char* c = "\\REGISTRY\\MACHINE\\SOFTWARE\\Classes\\Wow6432Node"; *c; ++c) target.put16(static_cast<uint8_t>(*c));
+    set_value(classes32, StringView("SymbolicLinkValue"), kRegLinkType, target.view(), now);
+  }
+  uint32_t product = 0;
+  if (resolve(kRoot, StringView("MACHINE\\SYSTEM\\CurrentControlSet\\Control\\ProductOptions"), false, now, &product, &created) == kRegSuccess) {
+    ByteBuffer type(allocator_);
+    for (const char* c = "WinNT"; *c; ++c) type.put16(static_cast<uint8_t>(*c));
+    type.put16(0);
+    set_value(product, StringView("ProductType"), 1 /* REG_SZ */, type.view(), now);
+    // ProductPolicy: the licence values NtQueryLicenseValue answers from (SLGetWindowsInformation*, the MUI loader). A header { ULONG Size, DataSize, EndMarker, 0, 0 },
+    // the values one after the other - each { USHORT Size, NameSize, Type, DataSize; ULONG Flags, 0 }, its UTF-16 name, its data, padded to 4 bytes - and a ULONG 0x45 at the end.
+    struct PolicyValue { const char* name; uint32_t type; const char* text; uint32_t number; };
+    static const PolicyValue kPolicy[] = {
+        {"Kernel-MUI-Language-Allowed", 1, "EMPTY", 0},      {"Kernel-MUI-Language-Disallowed", 1, "EMPTY", 0}, {"Kernel-MUI-Number-Allowed", 4, nullptr, 1000},
+        {"Kernel-ProductInfo", 4, nullptr, 0x30 /* PRODUCT_PROFESSIONAL */}, {"Kernel-WindowsMaxMemAllowedx64", 4, nullptr, 0x200000 /* MB */},
+        {"Kernel-WindowsMaxMemAllowedx86", 4, nullptr, 0x1000}, {"Security-SPP-GenuineLocalStatus", 4, nullptr, 1}};
+    ByteBuffer values(allocator_);
+    for (const PolicyValue& v : kPolicy) {
+      ByteBuffer name(allocator_), data(allocator_);
+      for (const char* c = v.name; *c; ++c) name.put16(static_cast<uint8_t>(*c));
+      if (v.text) {
+        for (const char* c = v.text; *c; ++c) data.put16(static_cast<uint8_t>(*c));
+        data.put16(0);
+      } else {
+        data.put32(v.number);
+      }
+      const uint32_t size = (16 + uint32_t(name.size()) + uint32_t(data.size()) + 3) & ~3u;
+      values.put16(size); values.put16(uint32_t(name.size())); values.put16(v.type); values.put16(uint32_t(data.size()));
+      values.put32(0); values.put32(0);
+      values.append(name.view());
+      values.append(data.view());
+      values.put_zeros(size - 16 - name.size() - data.size());
+    }
+    ByteBuffer policy(allocator_);
+    policy.put32(20 + uint32_t(values.size()) + 4); policy.put32(uint32_t(values.size())); policy.put32(4); policy.put32(0); policy.put32(0);
+    policy.append(values.view());
+    policy.put32(0x45);
+    set_value(product, StringView("ProductPolicy"), 3 /* REG_BINARY */, policy.view(), now);
+  }
   // What Windows makes again at every boot is volatile there too: it is not saved (RegistryStore.hpp).
   static const char* const kVolatile[] = {"MACHINE\\HARDWARE", "USER\\S-1-5-21-0-0-0-1000\\Volatile Environment"};
   for (const char* path : kVolatile) {
@@ -229,6 +326,81 @@ uint32_t RegistryTree::resolve(uint32_t base, StringView path, bool create, uint
   }
   *id = at;
   if (created) *created = made;
+  return kRegSuccess;
+}
+
+uint32_t RegistryTree::link_target(uint32_t id, String* out) const {
+  const RegValue* v = find_value(id, StringView("SymbolicLinkValue"));
+  if (!v || v->type != kRegLinkType || v->data.size() % 2 != 0) return kRegNameNotFound;
+  out->clear();
+  const ConstByteView data = v->data.view();
+  for (uint64_t i = 0; i + 1 < data.size(); i += 2) {      // UTF-16 to UTF-8 (a surrogate that is not one of a pair is kept as its three bytes)
+    uint32_t cp = uint32_t(data[i]) | uint32_t(data[i + 1]) << 8;
+    if (cp - 0xD800u < 0x400u && i + 3 < data.size()) {
+      const uint32_t low = uint32_t(data[i + 2]) | uint32_t(data[i + 3]) << 8;
+      if (low - 0xDC00u < 0x400u) { cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00); i += 2; }
+    }
+    char bytes[4];
+    uint32_t n = 0;
+    if (cp < 0x80) { bytes[n++] = char(cp); }
+    else if (cp < 0x800) { bytes[n++] = char(0xC0 | (cp >> 6)); bytes[n++] = char(0x80 | (cp & 0x3F)); }
+    else if (cp < 0x10000) { bytes[n++] = char(0xE0 | (cp >> 12)); bytes[n++] = char(0x80 | ((cp >> 6) & 0x3F)); bytes[n++] = char(0x80 | (cp & 0x3F)); }
+    else { bytes[n++] = char(0xF0 | (cp >> 18)); bytes[n++] = char(0x80 | ((cp >> 12) & 0x3F)); bytes[n++] = char(0x80 | ((cp >> 6) & 0x3F)); bytes[n++] = char(0x80 | (cp & 0x3F)); }
+    if (!out->append(StringView(bytes, n))) [[unlikely]] return kRegNoMemory;
+  }
+  return kRegSuccess;
+}
+
+uint32_t RegistryTree::open_path(uint32_t base, StringView path, const OpenRequest& request, uint32_t* id, bool* created) {
+  *created = false;
+  if (!alive(base)) [[unlikely]] return kRegKeyDeleted;
+  String work(allocator_);
+  if (!work.assign(path)) [[unlikely]] return kRegNoMemory;
+  uint32_t at = base, reparses = 0, depth = 0;
+  uint64_t pos = 0;
+  for (;;) {
+    const StringView text = work.view();
+    while (pos < text.size() && text[pos] == '\\') ++pos;      // (empty components - "a\\\\b", a trailing backslash - name nothing and are passed over)
+    if (pos >= text.size()) break;
+    uint64_t end = text.find('\\', pos);
+    if (end == StringView::npos) end = text.size();
+    const StringView part = text.substr(pos, end - pos);
+    uint64_t next = end;
+    while (next < text.size() && text[next] == '\\') ++next;
+    const bool last = next >= text.size();
+    if (utf16_units(part) > kRegMaxNameChars || ++depth > kRegMaxDepth) [[unlikely]] return kRegInvalidParameter;
+    uint32_t child = find_child(at, part);
+    if (child == ~0u) {
+      if (!last || !request.create) return kRegNameNotFound;      // only the last key of a path is made: its parents have to be there
+      child = new_key(at, part, request.now);
+      if (child == ~0u) [[unlikely]] return kRegNoMemory;
+      if (request.create_link) key(child)->link = true;
+      *created = true;
+      *id = child;
+      return kRegSuccess;
+    }
+    if (last && request.create_link) return kRegNameCollision;      // (a link is always a new key)
+    const RegKey* k = key(child);
+    if (k->link && !(last && request.open_link)) {      // a symbolic link: the walk goes on at its target (an absolute name, \REGISTRY\...), with what is left of the path after it
+      if (++reparses > kMaxReparses) [[unlikely]] return kRegNameTooLong;
+      String target(allocator_);
+      if (const uint32_t status = link_target(child, &target)) return status;
+      const StringView t = target.view();
+      static constexpr StringView kPrefix = "\\REGISTRY";
+      if (t.size() < kPrefix.size() || !names_equal(t.first(kPrefix.size()), kPrefix) || (t.size() > kPrefix.size() && t[kPrefix.size()] != '\\')) return kRegNameNotFound;
+      String reparsed(allocator_);
+      if (!reparsed.assign(t.without_prefix(kPrefix.size())) || (!last && (!reparsed.push_back('\\') || !reparsed.append(text.without_prefix(next))))) [[unlikely]] return kRegNoMemory;
+      if (reparsed.size() > kMaxPathBytes) [[unlikely]] return kRegNameTooLong;
+      work = static_cast<String&&>(reparsed);
+      pos = 0;
+      at = kRoot;
+      depth = 0;
+      continue;
+    }
+    at = child;
+    pos = next;
+  }
+  *id = at;
   return kRegSuccess;
 }
 
@@ -324,8 +496,7 @@ uint32_t RegistryTree::rename_key(uint32_t id, StringView new_name, uint64_t now
   if (!k || k->deleted) return kRegKeyDeleted;
   if (id == kRoot || k->parent == kRoot) return kRegCannotDelete;
   if (!valid_key_name(new_name)) return kRegInvalidParameter;
-  const uint32_t clash = find_child(k->parent, new_name);
-  if (clash != ~0u) return clash == id && compare_names(k->name.view(), new_name) == 0 ? kRegSuccess : kRegNameCollision;
+  if (find_child(k->parent, new_name) != ~0u) return kRegCannotDelete;      // (taken, by this key too: Windows answers so)
   RegKey* parent = key(k->parent);
   if (!parent) return kRegKeyDeleted;
   for (uint64_t i = 0; i < parent->subkeys.count(); ++i) if (parent->subkeys[i] == id) { parent->subkeys.remove_at(i); break; }
@@ -381,7 +552,7 @@ bool RegistryTree::kept(uint32_t id, bool persistent_only) const {
 bool RegistryTree::save_node(uint32_t id, ByteBuffer* out, uint32_t depth, bool persistent_only) const {
   const RegKey* k = key(id);
   if (!k || k->deleted || depth > kRegMaxDepth) return false;
-  if (!put_text(out, k->name.view()) || !out->put32(k->volatile_key ? 1u : 0u) || !out->put32(static_cast<uint32_t>(k->write_time)) || !out->put32(static_cast<uint32_t>(k->write_time >> 32))) return false;
+  if (!put_text(out, k->name.view()) || !out->put32((k->volatile_key ? 1u : 0u) | (k->link ? 2u : 0u)) || !out->put32(static_cast<uint32_t>(k->write_time)) || !out->put32(static_cast<uint32_t>(k->write_time >> 32))) return false;
   if (!out->put32(static_cast<uint32_t>(k->values.count()))) return false;
   for (uint64_t i = 0; i < k->values.count(); ++i) {
     const UniquePointer<RegValue>& v = k->values[i];
@@ -440,7 +611,7 @@ uint32_t RegistryTree::restore_node(uint32_t id, ByteReader& in, uint64_t now, u
   in.skip(name_size);      // (the top key keeps its own name; a subkey's name was read by the caller)
   const uint32_t flags = in.le32();
   const uint64_t written = in.le64();
-  if (RegKey* k = key(id)) k->volatile_key = (flags & 1) != 0;
+  if (RegKey* k = key(id)) { k->volatile_key = (flags & 1) != 0; k->link = (flags & 2) != 0; }
   const uint32_t values = in.le32();
   for (uint32_t i = 0; i < values; ++i) {
     const uint32_t value_name = in.le32();

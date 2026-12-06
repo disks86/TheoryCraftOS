@@ -95,7 +95,7 @@ bool Process::close_descriptor(uint64_t slot) {
   if (kind == DescriptorKind::Socket) windowsabi::socket_token_release(token);
   if (kind == DescriptorKind::UnixSocket) descriptor_token_release(kind, token);
   if (kind == DescriptorKind::Mailslot) windowsabi::mailslot_token_release(token);
-  if (kind == DescriptorKind::Key) windowsabi::key_token_release(token);
+  if (kind == DescriptorKind::Key) { windowsabi::key_handle_closed(*this, (slot + 1) * 4); windowsabi::key_token_release(token); }
   return true;
 }
 

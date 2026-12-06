@@ -22,6 +22,7 @@
 #include "Process/Objects.hpp"
 #include "Process/WindowsEa.hpp"
 #include "Process/WindowsMailslots.hpp"
+#include "Process/WindowsObjects.hpp"
 #include "Process/WindowsPipes.hpp"
 #include "Process/WindowsWait.hpp"
 #include "Utility/ByteBuffer.hpp"
@@ -427,6 +428,7 @@ uint32_t open_by_attributes(Process& p, uint64_t object_attributes, uint32_t acc
   if ((options & 0x30) && !(access & 0x100000u)) [[unlikely]] return kInvalidParameter;
   // A directory is never superseded or overwritten.
   if ((options & kDirectoryFile) && (disposition == kSupersede || disposition == kOverwrite || disposition == kOverwriteIf)) [[unlikely]] return kInvalidParameter;
+  if (access == 0) [[unlikely]] return kAccessDenied;      // no rights asked for: the I/O manager refuses the file object (STATUS_ACCESS_DENIED)
   {
     uint32_t pipe_status = 0;
     if (pipe_open_by_name(p, object_attributes, access, options, &pipe_status, handle)) {      // \\.\pipe\name
@@ -442,26 +444,51 @@ uint32_t open_by_attributes(Process& p, uint64_t object_attributes, uint32_t acc
     }
   }
   if (!files.attached()) return kObjectPathNotFound;
+  // Each open of a device is a file object of its own (NtCompareObjects tells two apart; a duplicate shares it): its token is a serial number (bits 8 and up), the
+  // FILE_* options of the open that FileModeInformation reports (kModeOptions, bits 1-5), and in bit 0 whether the object was opened for synchronous I/O
+  // (FILE_SYNCHRONOUS_IO_ALERT / _NONALERT), which decides how a read or write without an offset is taken.
+  auto open_device = [&](DescriptorKind device) -> uint32_t {
+    static uint64_t device_serial = 0;
+    const uint64_t serial = __atomic_add_fetch(&device_serial, 1, __ATOMIC_RELAXED);
+    const int64_t slot = files.open_token(device, (serial << 8) | (options & kModeOptions) | ((options & 0x30u) != 0 ? 1u : 0u));
+    if (slot < 0) return kTooManyOpenedFiles;
+    uint8_t flag_bytes[4] = {};
+    if (p.read_user(object_attributes + 24, ByteView(flag_bytes, 4))) files.set_handle_flags(uint64_t(slot), (flag_bytes[0] & 2) != 0, false);      // OBJ_INHERIT
+    *handle = (uint64_t(slot) + 1) * 4;
+    *information = kFileOpened;
+    return kSuccess;
+  };
+  {      // a name below a directory of the object namespace (a RootDirectory handle that is no file directory): walked there, links followed, to a device
+    uint64_t root = 0, root_slot = 0;
+    if (object_attributes != 0 && p.read_user_u64(object_attributes + 8, &root) && root != 0 && handle_slot(root, &root_slot) && files.kind(root_slot) == DescriptorKind::ObjectDirectory) {
+      String device(files.allocator());
+      if (const uint32_t found = file_object_in_namespace(p, object_attributes, &device)) return found;
+      if (device.view().equals_ignore_case("\\Device\\Null")) return open_device(DescriptorKind::Null);
+      // The pipe and mailslot file systems and the disk volume are opened by their names under \??; reached through a directory handle they are not taken here.
+      return 0xC00000BBu;      // STATUS_NOT_SUPPORTED
+    }
+  }
   {      // \\??\\NUL, the device that swallows what is written to it
     uint64_t name_at = 0;
     String text(files.allocator());
     if (object_attributes != 0 && p.read_user_u64(object_attributes + 16, &name_at) && name_at != 0 && read_unicode_string(p, name_at, &text) == kSuccess) {
       static const char* const names[] = {"\\??\\nul", "\\device\\null", "\\??\\mountpointmanager", "\\device\\mountpointmanager"};
+      StringView spelled = text.view();
+      {      // \??\GLOBALROOT is the root of the object namespace: \??\GLOBALROOT\Device\Null is \Device\Null
+        static const char kGlobalRoot[] = "\\??\\globalroot\\";
+        constexpr uint64_t kRootChars = sizeof(kGlobalRoot) - 2;      // (the backslash after it stays: it starts the rest)
+        bool global = spelled.size() > kRootChars;
+        for (uint64_t i = 0; global && i <= kRootChars; ++i) global = (spelled[i] >= 'A' && spelled[i] <= 'Z' ? char(spelled[i] + 32) : spelled[i]) == kGlobalRoot[i];
+        if (global) spelled = spelled.without_prefix(kRootChars);
+      }
       for (const char* device : names) {
         uint64_t n = 0;
         while (device[n]) ++n;
-        if (text.size() != n) continue;
+        if (spelled.size() != n) continue;
         bool same = true;
-        for (uint64_t i = 0; same && i < n; ++i) same = (text.view()[i] >= 'A' && text.view()[i] <= 'Z' ? char(text.view()[i] + 32) : text.view()[i]) == device[i];
+        for (uint64_t i = 0; same && i < n; ++i) same = (spelled[i] >= 'A' && spelled[i] <= 'Z' ? char(spelled[i] + 32) : spelled[i]) == device[i];
         if (!same) continue;
-        const int64_t slot = files.open_device(n > 12 ? DescriptorKind::MountManager : DescriptorKind::Null);
-        if (slot < 0) return kTooManyOpenedFiles;
-        files.set_token(uint64_t(slot), options & kModeOptions);      // (the mode it was opened with, for FileModeInformation)
-        uint8_t flag_bytes[4] = {};
-        if (p.read_user(object_attributes + 24, ByteView(flag_bytes, 4))) files.set_handle_flags(uint64_t(slot), (flag_bytes[0] & 2) != 0, false);      // OBJ_INHERIT
-        *handle = (uint64_t(slot) + 1) * 4;
-        *information = kFileOpened;
-        return kSuccess;
+        return open_device(n > 12 ? DescriptorKind::MountManager : DescriptorKind::Null);
       }
     }
   }
@@ -491,6 +518,16 @@ uint32_t open_by_attributes(Process& p, uint64_t object_attributes, uint32_t acc
   }
   String virtual_path(files.allocator());
   bool trailing_separator = false;
+  if (!(options & kOpenByFileId)) {      // an absolute name outside \??\ (where the drives are) may be the object manager's: a directory, a link, an object that is no file
+    uint64_t root = 0, name_at = 0;
+    String text(files.allocator());
+    if (object_attributes != 0 && p.read_user_u64(object_attributes + 8, &root) && root == 0 && p.read_user_u64(object_attributes + 16, &name_at) && name_at != 0 &&
+        read_unicode_string(p, name_at, &text) == kSuccess && text.view().starts_with('\\') && !text.view().starts_with(StringView("\\??\\"))) {
+      String device(files.allocator());
+      const uint32_t found = file_object_in_namespace(p, object_attributes, &device);
+      if (found == kTypeMismatch || found == kObjectNameInvalid) return found;
+    }
+  }
   const uint32_t named = (options & kOpenByFileId) ? path_by_file_id(p, object_attributes, &virtual_path) : object_path(p, object_attributes, &virtual_path, &trailing_separator);
   if (named != kSuccess) return named;
   if (disposition > kOverwriteIf) return kInvalidParameter;
@@ -656,6 +693,7 @@ uint32_t file_io_core(Process& p, const SyscallRequest& r, bool write, const IoC
   if (kind == DescriptorKind::Pipe) return pipe_io(p, slot, write, status_block, buffer, length, key == 1 || call.wait, &call);      // (a Key of 1 is the library's: wait, as a handle opened for synchronous calls does)
   if (kind == DescriptorKind::Mailslot) return mailslot_io(p, slot, write, status_block, buffer, length);
   if (kind == DescriptorKind::Null) {      // the NUL device takes everything and has nothing to read
+    if ((files.token(slot) & 1) == 0 && offset_pointer == 0) return kInvalidParameter;      // a file object for asynchronous I/O has no file position: the offset must be given
     const uint32_t status = write ? kSuccess : kEndOfFile;
     return store_io_status(p, status_block, status, write ? length : 0) ? status : kAccessViolation;
   }
@@ -952,8 +990,12 @@ uint32_t nt_query_information_file(Process& p, const SyscallRequest& r) {
   uint64_t info_class = 0;
   if (!argument(p, r, 4, &info_class)) return kAccessViolation;
   uint64_t slot = 0;
-  if (r.args[0] == ~uint64_t{0}) return 0xC0000024u;      // STATUS_OBJECT_TYPE_MISMATCH: -1 is the current process
-  if (!handle_slot(r.args[0], &slot)) return kInvalidHandle;
+  if (!handle_slot(r.args[0], &slot)) {
+    const bool pseudo = r.args[0] >= ~uint64_t{5};      // -1 the current process, -2 the current thread, -4..-6 the tokens: objects that are no file
+    if (!pseudo && !is_window_station_handle(p, r.args[0])) return kInvalidHandle;
+    const uint32_t c = static_cast<uint32_t>(info_class);
+    return c - 1 < 0x4Bu ? 0xC0000024u : kInvalidInfoClass;      // a pseudo handle, a window station or desktop: no file (a class beyond FileMaximumInformation is refused first)
+  }
   ProcessFiles& files = p.files();
   const DescriptorKind kind = files.kind(slot);
   if (kind == DescriptorKind::Closed) return kInvalidHandle;

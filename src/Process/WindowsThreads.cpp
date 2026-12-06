@@ -757,12 +757,14 @@ uint32_t nt_open_thread(Process& p, const SyscallRequest& r) {
 }
 
 // NtGetNextThread(Process, Thread, DesiredAccess, HandleAttributes, Flags, PHANDLE NewThread): a handle to the thread that follows `Thread` (the first when it is null) among the
-// threads of the process that have not ended; flag 1 walks backwards. Only the calling process can be walked.
+// threads of the process whose objects are there (one that ended, while a handle keeps it); flag 1 walks backwards. Only the calling process can be walked.
 uint32_t nt_get_next_thread(Process& p, const SyscallRequest& r) {
-  uint64_t flags = 0, out = 0;
-  if (!windowsabi::argument(p, r, 4, &flags) || !windowsabi::argument(p, r, 5, &out)) return kAccessViolation;
-  if (r.args[0] != ~uint64_t{0} && r.args[0] != 0) return kInvalidHandle;
-  if (flags & ~uint64_t{1}) return kInvalidParameter;
+  uint64_t flags_arg = 0, out = 0;
+  if (!windowsabi::argument(p, r, 4, &flags_arg) || !windowsabi::argument(p, r, 5, &out)) [[unlikely]] return kAccessViolation;
+  if (out == 0 || !p.write_user_u64(out, 0)) [[unlikely]] return kAccessViolation;      // (*NewThread is 0 whenever the call fails)
+  const uint32_t flags = uint32_t(flags_arg);      // (a ULONG: the upper half of its stack slot is not the caller's)
+  if (!windowsabi::names_own_process(p, r.args[0])) [[unlikely]] return kInvalidHandle;      // (the threads of another program are not walked: its handles are refused)
+  if (flags & ~1u) [[unlikely]] return kInvalidParameter;
   const bool backwards = (flags & 1) != 0;
   uint64_t after = 0;
   if (r.args[1] != 0) {
@@ -774,11 +776,17 @@ uint32_t nt_get_next_thread(Process& p, const SyscallRequest& r) {
   Process::ThreadRecord* best = nullptr;
   for (uint32_t i = 0; i < Process::kMaxThreads; ++i) {
     Process::ThreadRecord* t = p.thread_at(i);
-    if (!t || !t->used || t->finished) continue;
+    if (!t || !t->used) continue;
     if (after != 0 && (backwards ? t->id >= after : t->id <= after)) continue;
+    if (t->finished) {      // a thread that ended is still walked while its object is there: while a handle of the process refers to it
+      bool referenced = false;
+      for (uint64_t slot = 0; slot < Process::kMaxDescriptors && !referenced; ++slot) referenced = p.files().kind(slot) == DescriptorKind::Thread && p.files().token(slot) == t->id;
+      if (!referenced) continue;
+    }
     if (!best || (backwards ? t->id > best->id : t->id < best->id)) best = t;
   }
-  if (!best) return 0x8000001Au;      // STATUS_NO_MORE_ENTRIES
+  // A thread that cannot be opened with the rights asked for is passed over: asking for none passes over every one (STATUS_NO_MORE_ENTRIES).
+  if (!best || uint32_t(r.args[2]) == 0) return 0x8000001Au;      // STATUS_NO_MORE_ENTRIES
   uint32_t granted = 0;
   if (const uint32_t refused = open_with_descriptor(p, 'h', best->id, uint32_t(r.args[2]), kThreadMapping, &granted)) return refused;
   const int64_t slot = p.files().open_token(DescriptorKind::Thread, best->id);

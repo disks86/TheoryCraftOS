@@ -423,6 +423,7 @@ ObjectManager::Created ObjectManager::create_pipe(StringView name, uint32_t out_
     if (first && (disposition == 2 || first->access != access)) { result.status = 0xC0000022u; return result; }      // FILE_CREATE: the name is taken; every instance of a pipe has the same access (STATUS_ACCESS_DENIED)
     if (disposition == 1 && instances == 0) { result.status = 0xC0000034u; return result; }      // FILE_OPEN: STATUS_OBJECT_NAME_NOT_FOUND
   }
+  result.existed = instances != 0;
   int32_t pipe_index = -1;
   for (uint32_t i = 0; i < kMaxPipes && pipe_index < 0; ++i) if (!pipes_[i].used) pipe_index = static_cast<int32_t>(i);
   if (pipe_index < 0) { result.status = kNoResources; return result; }
@@ -2097,6 +2098,11 @@ void ObjectManager::reserve_give_back(uint32_t id) {
   Object* o = at(id);
   if (o && o->kind == ObjectKind::Reserve) o->signaled = false;
 }
+uint32_t ObjectManager::reserve_type(uint32_t id) {
+  Locked hold(sync_);
+  Object* o = at(id);
+  return o && o->kind == ObjectKind::Reserve ? uint32_t(o->maximum) : 0;
+}
 
 uint32_t ObjectManager::cancel_timer(uint32_t id, bool* was_signaled) {
   Locked hold(sync_);
@@ -2359,6 +2365,13 @@ void ObjectManager::abandon_process(uint64_t process) {
   for (Object& o : objects_) {      // the registry watches the process left behind
     if (o.kind != ObjectKind::ChangeNotification || o.watch < 0 || !watches_) continue;
     Watch& w = watches_[o.watch];
+    if (w.key_handle && w.owner == process) {      // a key handle's watch: its events go, and the watch
+      for (uint32_t i = 0; i < w.event_count; ++i) release_locked(w.events[i]);
+      w.event_count = 0;
+      w.key_handle = false;
+      release_locked(objects_.index_of(&o) + 1);
+      continue;
+    }
     if (w.event_object == 0 || w.owner != process) continue;
     release_locked(w.event_object);
     w.event_object = 0;
@@ -2828,6 +2841,69 @@ ObjectManager::Created ObjectManager::create_key_watch(StringView path, bool wat
   return result;
 }
 
+uint32_t ObjectManager::arm_key_watch(StringView path, bool watch_subtree, uint32_t filter, uint32_t event_object, uint64_t owner, uint64_t handle) {
+  {
+    Locked hold(sync_);
+    Object* event = nullptr;
+    if (event_object != 0) {
+      event = at(event_object);
+      if (!event || event->kind != ObjectKind::Event) [[unlikely]] return kInvalidHandle;
+    }
+    for (Object& o : objects_) {      // the handle has its watch already: the request joins it
+      if (o.kind != ObjectKind::ChangeNotification || o.watch < 0 || !watches_) continue;
+      Watch& w = watches_[o.watch];
+      if (!w.key_handle || w.owner != owner || w.handle != handle) continue;
+      if (!event) return kSuccess;
+      if (w.event_count >= kMaxKeyWatchEvents) [[unlikely]] return kNoResources;
+      ++event->references;
+      event->signaled = false;
+      w.events[w.event_count++] = event_object;
+      return kSuccess;
+    }
+  }
+  const Created c = create_change_notification(path, watch_subtree, filter);
+  if (c.id == 0) [[unlikely]] return c.status;
+  Locked hold(sync_);
+  Object* o = at(c.id);
+  if (!o || o->watch < 0) [[unlikely]] return kNoResources;
+  Watch& w = watches_[o->watch];
+  w.want_data = false;
+  w.key_handle = true;
+  w.owner = owner;
+  w.handle = handle;
+  if (event_object != 0) {
+    Object* event = at(event_object);
+    if (!event || event->kind != ObjectKind::Event) [[unlikely]] { release_locked(c.id); return kInvalidHandle; }      // (gone meanwhile)
+    ++event->references;
+    event->signaled = false;
+    w.events[w.event_count++] = event_object;
+  }
+  return kSuccess;
+}
+
+void ObjectManager::signal_key_watch_locked(Watch& w) {
+  for (uint32_t i = 0; i < w.event_count; ++i) {
+    if (Object* event = at(w.events[i])) event->signaled = true;
+    release_locked(w.events[i]);
+  }
+  w.event_count = 0;
+}
+
+void ObjectManager::close_key_watch(uint64_t owner, uint64_t handle) {
+  Locked hold(sync_);
+  if (!watches_) return;
+  for (Object& o : objects_) {
+    if (o.kind != ObjectKind::ChangeNotification || o.watch < 0) continue;
+    Watch& w = watches_[o.watch];
+    if (!w.key_handle || w.owner != owner || w.handle != handle) continue;
+    signal_key_watch_locked(w);      // (the requests that wait end with the handle)
+    w.key_handle = false;
+    release_locked(objects_.index_of(&o) + 1);
+    sync_.notify_all();
+    return;
+  }
+}
+
 bool ObjectManager::key_watch_fired_locked(uint32_t id) {
   Object* o = at(id);
   return o && o->kind == ObjectKind::ChangeNotification && o->signaled;
@@ -2856,6 +2932,10 @@ void ObjectManager::notify_entry_changed(StringView changed_path, uint32_t actio
     if (filter_mask != 0 && (w.filter & filter_mask) == 0) continue;
     if (!w.file_object) o.signaled = true;      // (a directory handle's object is its file object: its requests say what changed)
     any = true;
+    if (w.key_handle) {      // a key handle's watch: what waits for it is told; the watch stays for the handle's next requests
+      signal_key_watch_locked(w);
+      continue;
+    }
     if (w.event_object != 0 && finished_count < 16) {      // a registry watch of the kernel: it signals its event, and it is over
       if (Object* event = at(w.event_object)) { event->signaled = true; release_locked(w.event_object); }
       w.event_object = 0;
