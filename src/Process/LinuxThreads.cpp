@@ -32,7 +32,7 @@ constexpr uint64_t kCloneVm = 0x100, kCloneFs = 0x200, kCloneFiles = 0x400, kClo
 constexpr uint64_t kCloneRequired = kCloneVm | kCloneFs | kCloneFiles | kCloneSighand | kCloneThread;
 constexpr uint64_t kCloneAllowed = kCloneRequired | kCloneSysvsem | kCloneSettls | kCloneParentSettid | kCloneChildCleartid | kCloneDetached | kCloneChildSettid;
 
-uint64_t current_tid(Process& p) { return p.runtime() ? p.runtime()->current_thread_id() : p.id(); }
+uint64_t current_tid(Process& p) { return p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id(); }
 
 Process::LinuxThreadState::Thread* find_thread(Process& p, uint64_t tid) {
   for (Process::LinuxThreadState::Thread& t : p.linux_threads().threads)

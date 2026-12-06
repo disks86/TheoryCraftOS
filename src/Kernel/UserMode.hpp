@@ -198,6 +198,8 @@ uint32_t thread_snapshot(uint64_t pid, process::IProcessRuntime::ThreadEntry* ou
 // Work on another program's memory or threads (see process::IProcessRuntime::RemoteOp). Safe from any thread that does not hold that program's lock.
 uint32_t remote_operation(uint64_t pid, process::IProcessRuntime::RemoteOp& op);
 uint32_t module_snapshot(uint64_t pid, process::IProcessRuntime::ModuleEntry* out, uint32_t capacity);
+// A fresh process id for a program about to be made (process::allocate_process_id), passing over the ids of programs that still exist. Safe from any thread.
+uint64_t allocate_process_id();
 
 
 // Ends the program as soon as it can: at its next system call or timer tick, whichever comes first (a blocked wait must be woken by the caller, for

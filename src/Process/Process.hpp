@@ -29,6 +29,20 @@ namespace process {
 class AddressSpace;
 struct X86Context;
 
+// Process and thread ids. As on Windows, every id is a multiple of 4 (Windows ignores the low two bits of a client id: NtOpenProcess(pid | 3) opens pid).
+// A process id is below kProcessIdLimit; a thread id is (counter << kThreadIdShift) | process id, so the low 20 bits of a thread id name its process and a thread
+// id is never a process id. A Windows program's main thread is counter 1 (Windows never gives a thread the id of a process); a Linux program's main thread has the
+// process's own id (getpid() == gettid() there), and its other threads count from 1.
+inline constexpr uint32_t kThreadIdShift = 20;
+inline constexpr uint64_t kProcessIdLimit = uint64_t{1} << kThreadIdShift;
+inline constexpr uint64_t kClientIdIgnoredBits = 3;
+constexpr uint64_t windows_main_thread_id(uint64_t pid) { return (uint64_t{1} << kThreadIdShift) | pid; }
+constexpr uint64_t process_of_thread_id(uint64_t tid) { return tid & (kProcessIdLimit - 1); }
+constexpr bool is_thread_id(uint64_t id) { return id >= kProcessIdLimit; }
+// A fresh process id: a multiple of 4 below kProcessIdLimit, one after the other (wrapping), shared by every kind of program so two runtimes never hand out the same
+// one at the same time. `in_use` (may be null) says an id still names a process; such an id is passed over. 0 if every id is taken.
+uint64_t allocate_process_id(bool (*in_use)(uint64_t id) = nullptr);
+
 // The static thread-local data of one module (its TLS directory): the initial bytes, and the zero fill after them. Each thread gets its own copy of every module's.
 struct TlsTemplate {
   uint64_t address = 0, bytes = 0, zero_fill = 0;
@@ -455,7 +469,9 @@ class Process {
   ThreadSupport& thread_support_mutable() { return thread_support_; }
   ThreadRecord* add_thread(uint64_t id);
   uint32_t live_threads() const;
-  uint64_t next_thread_id() { return (uint64_t{++thread_counter_} << 20) | id_; }
+  uint64_t next_thread_id() { return (uint64_t{++thread_counter_} << kThreadIdShift) | id_; }
+  // The id of the program's first thread: windows_main_thread_id() for a Windows program, the process id for a Linux one (see kThreadIdShift).
+  uint64_t main_thread_id() const { return binding_.abi == SyscallAbi::Windows ? windows_main_thread_id(id_) : id_; }
   // The calling thread ended itself (NtTerminateThread): whoever runs the program ends the CPU thread once the call returns. Returns the code.
   void request_thread_exit(uint32_t code) { thread_exit_pending_ = true; thread_exit_code_ = code; }
   bool take_thread_exit(uint32_t* code) { *code = thread_exit_code_; const bool p = thread_exit_pending_; thread_exit_pending_ = false; return p; }

@@ -1454,14 +1454,15 @@ void terminate_descendants(const process::IProcessHost& host, uint32_t exit_code
     if (&o->program->host() == &host) (void)terminate_child(o, exit_code);
 }
 
-uint64_t Task::allocate_process_id() {
-  static uint64_t next = 0x40000;
-  static Mutex ids;
-  ScopedMutex hold(ids);
-  const uint64_t id = next++;
-  if (next >= 0x100000) next = 0x40000;      // (a thread id carries its process's id in the low 20 bits)
-  return id;
+// (an id that a program still has, ended or not: its objects and records may still name it)
+static bool process_id_in_use(uint64_t pid) {
+  ScopedMutex registry(g_tasks_mutex);
+  for (const Task* task = g_tasks; task; task = task->all_next) if (task->program.loaded() && task->program.process()->id() == pid) return true;
+  return false;
 }
+
+uint64_t allocate_process_id() { return process::allocate_process_id(process_id_in_use); }
+uint64_t Task::allocate_process_id() { return usermode::allocate_process_id(); }
 
 uint32_t Task::spawn_process(const process::ChildSpec& spec) {
   constexpr uint32_t kNoMemory = 0xC0000017u, kInvalidImage = 0xC000007Bu, kNoResources = 0xC000009Au;
@@ -1744,7 +1745,7 @@ UniquePointer<Task> spawn(process::UserProgram& program, allocators::IAllocator&
   first.stack_pointer = start.stack_pointer;
   first.fs_base = start.fs_base;
   first.gs_base = start.gs_base;
-  first.id = program.process()->id();
+  first.id = program.process()->main_thread_id();
   UserThread* t = task->add_thread(first);
   if (!t) return UniquePointer<Task>();
   program.process()->attach_runtime(task.get());
@@ -2066,6 +2067,7 @@ uint32_t process_snapshot(ProcessInfo*, uint32_t) { return 0; }      // (program
 uint32_t thread_snapshot(uint64_t, process::IProcessRuntime::ThreadEntry*, uint32_t) { return 0; }
 uint32_t remote_operation(uint64_t, process::IProcessRuntime::RemoteOp&) { return 0xC0000002u; }
 uint32_t module_snapshot(uint64_t, process::IProcessRuntime::ModuleEntry*, uint32_t) { return 0; }
+uint64_t allocate_process_id() { return process::allocate_process_id(); }
 }  // namespace usermode
 }  // namespace kernel
 

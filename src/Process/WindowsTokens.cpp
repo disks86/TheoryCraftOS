@@ -260,19 +260,11 @@ bool process_of(Process& p, uint64_t handle, uint64_t* pid) {
   return process_handle_info(p, handle, &exited, &code, pid);
 }
 bool thread_of(Process& p, uint64_t handle, uint64_t* tid) {
-  if (handle == kCurrentThread || handle == 0) { *tid = p.runtime() ? p.runtime()->current_thread_id() : p.id(); return true; }
+  if (handle == kCurrentThread || handle == 0) { *tid = p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id(); return true; }
+  // (a thread of another program, the main thread whose handle CreateProcess gave out among them: Chromium's sandbox gives that thread an impersonation token before
+  // it lets the process run)
   if (remote_thread_handle(p, handle, tid)) return true;
   uint64_t slot = 0;
-  {      // the thread handle CreateProcess gave out: the new process's object, whose id is also the id of its main thread (Chromium's sandbox gives that
-         // thread an impersonation token before it lets the process run)
-    bool exited = false;
-    uint32_t code = 0;
-    uint64_t pid = 0;
-    if (process_handle_info(p, handle, &exited, &code, &pid) && pid != p.id()) {
-      *tid = pid;
-      return true;
-    }
-  }
   if (!slot_of(handle, &slot) || p.files().kind(slot) != DescriptorKind::Thread) return false;
   *tid = p.files().token(slot);
   return true;
@@ -341,7 +333,7 @@ bool process_token_blob(uint64_t pid, ByteBuffer& out) {
 
 bool caller_token_blob(Process& p, ByteBuffer& out) {
   if (!system_objects()) return false;
-  const uint64_t tid = p.runtime() ? p.runtime()->current_thread_id() : p.id();
+  const uint64_t tid = p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id();
   if (const uint32_t object = owner_object(g_thread_tokens, tid)) if (load_blob(object, out)) return true;
   return process_token_blob(p.id(), out);
 }
@@ -420,7 +412,7 @@ bool caller_reduced(Process& p) {
   return caller_token_blob(p, blob) && token.parse(blob.view()) && token.is_reduced();
 }
 
-bool caller_is_impersonating(Process& p) { return owner_object(g_thread_tokens, p.runtime() ? p.runtime()->current_thread_id() : p.id()) != 0; }
+bool caller_is_impersonating(Process& p) { return owner_object(g_thread_tokens, p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id()) != 0; }
 
 bool caller_may(Process& p, ConstByteView descriptor, uint32_t desired, const security::GenericMapping& mapping, uint32_t* granted, uint32_t* status, bool backup_intent) {
   *granted = mapping.map(desired & ~kMaximumAllowed);
@@ -539,7 +531,7 @@ uint32_t nt_tcos_token(Process& p, const SyscallRequest& r) {
     }
     case TCOS_TOKEN_CALLER: {      // (op, &handle)
       ByteBuffer blob(*objects->allocator());
-      const uint64_t tid = p.runtime() ? p.runtime()->current_thread_id() : p.id();
+      const uint64_t tid = p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id();
       uint32_t object = owner_object(g_thread_tokens, tid);
       if (object == 0) object = process_token_object(p.id());
       if (object == 0) return kNoResources;
@@ -568,7 +560,7 @@ uint32_t nt_tcos_token(Process& p, const SyscallRequest& r) {
       uint32_t granted_mask = 0xFFFFFFFFu;
       if (a[1] == kCurrentProcess || a[1] == kCurrentThread) {      // the pseudo handles of the process and the thread that ask
         kind = a[1] == kCurrentProcess ? DescriptorKind::Process : DescriptorKind::Thread;
-        token = a[1] == kCurrentProcess ? p.id() : (p.runtime() ? p.runtime()->current_thread_id() : p.id());
+        token = a[1] == kCurrentProcess ? p.id() : (p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id());
         char k[16];
         const uint32_t n = ObjectManager::object_key(a[1] == kCurrentProcess ? 'p' : 'h', uint32_t(token), k);
         for (uint32_t i = 0; i < n; ++i) key[i] = k[i];

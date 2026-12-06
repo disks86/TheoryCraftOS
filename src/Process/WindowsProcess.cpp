@@ -155,7 +155,7 @@ bool process_handle_info(Process& p, uint64_t handle, bool* exited, uint32_t* co
   uint64_t slot = 0;
   ObjectManager* objects = system_objects();
   if (!objects || !slot_of(handle, &slot) || p.files().kind(slot) != DescriptorKind::Process) return false;
-  return objects->query_process(uint32_t(p.files().token(slot)), exited, code, pid);
+  return objects->query_process(uint32_t(p.files().token(slot)), exited, code, pid) && !is_thread_id(*pid);      // (an object that stands for a thread of another program is no process)
 }
 
 bool process_handle_lacks(Process& p, uint64_t handle, uint32_t rights) {
@@ -365,9 +365,22 @@ static uint32_t create_user_process(Process& p, const SyscallRequest& r) {
   objects->process_image_note(spec.pid, image_path.view());
   const ObjectManager::Created created = objects->create_process(spec.pid);
   if (created.id == 0) return created.status;
+  // The thread handle is an object of its own for the main thread (see remote_thread_handle), signalled when that thread ends. A Linux program's main thread has the
+  // process's id, so there the process object stands for it as well.
+  const bool windows_child = abi_for_executable(exe::identify_executable(spec.image.at_most(exe::kIdentifyBytes))) == SyscallAbi::Windows;
+  const uint64_t main_tid = windows_child ? windows_main_thread_id(spec.pid) : spec.pid;
+  ObjectManager::Created thread_object = created;
+  if (windows_child) {
+    thread_object = objects->create_process(main_tid);
+    if (thread_object.id == 0) [[unlikely]] { objects->release(created.id); return thread_object.status; }
+  }
   const uint32_t joined = objects->job_inherit(p.id(), spec.pid, (flags_arg & kBreakawayFromJob) != 0);      // the child belongs to the job of the one that starts it
-  if (joined != kSuccess) [[unlikely]] { objects->release(created.id); return joined; }
-  objects->add_ref(created.id);      // (one reference for each of the two handles)
+  if (joined != kSuccess) [[unlikely]] {
+    objects->release(created.id);
+    if (windows_child) objects->release(thread_object.id);
+    return joined;
+  }
+  if (!windows_child) objects->add_ref(created.id);      // (one reference for each of the two handles)
   token_inherit(parent_pid, spec.pid);      // (the child starts with a copy of the token of its parent)
   status = parent_pid == p.id() ? runtime->spawn_process(spec) : runtime->spawn_process_for(parent_pid, spec);
 #ifdef TCOS_TRACE_SERVICE_FAILURES
@@ -388,21 +401,20 @@ static uint32_t create_user_process(Process& p, const SyscallRequest& r) {
     token_process_exited(spec.pid);
     objects->job_forget(spec.pid);
     objects->release(created.id);
-    objects->release(created.id);
+    objects->release(thread_object.id);
     return status;
   }
   uint64_t process_slot = 0, thread_slot = 0;
   const uint32_t first = give_handle(p, *objects, created.id, r.args[0], &process_slot);
-  const uint32_t second = give_handle(p, *objects, created.id, r.args[1], &thread_slot);
+  const uint32_t second = give_handle(p, *objects, thread_object.id, r.args[1], &thread_slot);
   if (first != kSuccess || second != kSuccess) {      // (it has been started already: it is stopped again)
     if (first == kSuccess) p.close_descriptor(process_slot);
     if (second == kSuccess) p.close_descriptor(thread_slot);
     runtime->terminate_process(spec.pid, 1);
     return first != kSuccess ? first : second;
   }
-  const uint8_t id[4] = {uint8_t(spec.pid), uint8_t(spec.pid >> 8), uint8_t(spec.pid >> 16), uint8_t(spec.pid >> 24)};
-  if (pid_out != 0 && !p.write_user(pid_out, ConstByteView(id, 4))) return kAccessViolation;
-  if (tid_out != 0 && !p.write_user(tid_out, ConstByteView(id, 4))) return kAccessViolation;
+  if (pid_out != 0 && !p.write_user_u32(pid_out, uint32_t(spec.pid))) return kAccessViolation;
+  if (tid_out != 0 && !p.write_user_u32(tid_out, uint32_t(main_tid))) return kAccessViolation;
   if (debug_child) {
     debug_attach_child(p, spec.pid);
     if ((flags_arg & kCreateSuspended) == 0) runtime->resume_process(spec.pid);
@@ -733,6 +745,18 @@ uint32_t nt_query_information_process(Process& p, const SyscallRequest& r) {
       for (uint32_t i = 0; i < 6; ++i) b.put(i * 8, remote.io[i], 8);
       size = 48;
     }
+  } else if (!self && info_class == 20) {      // ProcessHandleCount of another program: its runtime counts its open handles (an ended program has none)
+    uint64_t open = 0;
+    if (!child_exited) {
+      if (!runtime) [[unlikely]] return kNotImplemented;
+      IProcessRuntime::RemoteOp count;
+      count.kind = IProcessRuntime::RemoteOp::Handles;      // (with no room for the records: how many there are)
+      const uint32_t counted = runtime->remote_operation(child_pid, count);
+      if (counted != kSuccess && counted != 0xC000010Au) [[unlikely]] return counted;
+      if (counted == kSuccess) open = count.done;
+    }
+    b.put(0, open, 4);
+    size = 4;
   } else if (!self) {
     return kInvalidInfoClass;
   } else {
@@ -805,11 +829,14 @@ uint32_t nt_open_process(Process& p, const SyscallRequest& r) {
   if (!p.read_user(r.args[3], ByteView(id, 16))) [[unlikely]] return kAccessViolation;
   uint64_t pid = 0;
   for (uint32_t i = 0; i < 8; ++i) pid |= uint64_t{id[i]} << (8 * i);
+  // As on Windows, the low two bits of the id are ignored (pid | 3 opens pid), and an id that is 0 or a thread's names no process.
+  pid &= ~kClientIdIgnoredBits;
+  if (pid == 0 || is_thread_id(pid)) [[unlikely]] { (void)p.write_user_u64(r.args[0], 0); return 0xC000000Bu; }      // STATUS_INVALID_CID (and no handle, as Windows 7 on)
   const bool exists = pid == p.id() || (p.runtime() && p.runtime()->process_exists(pid));
   uint32_t granted = 0;
   if (exists) if (const uint32_t refused = open_with_descriptor(p, 'p', pid, uint32_t(r.args[1]), kProcessMapping, &granted)) return refused;
   const ObjectManager::Created c = objects->open_process(pid, exists);
-  if (c.id == 0) return c.status == 0xC0000034u ? 0xC000000Bu : c.status;      // STATUS_INVALID_CID
+  if (c.id == 0) { (void)p.write_user_u64(r.args[0], 0); return c.status == 0xC0000034u ? 0xC000000Bu : c.status; }      // STATUS_INVALID_CID
   uint8_t attributes[4] = {};
   if (r.args[2] != 0) p.read_user(r.args[2] + 24, ByteView(attributes, 4));
   uint64_t slot = 0;

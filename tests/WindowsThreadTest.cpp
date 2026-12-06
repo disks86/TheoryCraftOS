@@ -155,9 +155,9 @@ struct Setup {
   Host host;
   AddressSpace space{A};
   Runtime runtime;
-  Process process{7, ProcessBinding{SyscallAbi::Windows, UserArch::X86_64, syscall_interface(SyscallAbi::Windows, UserArch::X86_64)}, memory, host};
+  Process process;
   const ISyscallInterface* iface = syscall_interface(SyscallAbi::Windows, UserArch::X86_64);
-  Setup() {
+  explicit Setup(uint64_t pid = 7) : process{pid, ProcessBinding{SyscallAbi::Windows, UserArch::X86_64, syscall_interface(SyscallAbi::Windows, UserArch::X86_64)}, memory, host} {
     set_system_objects(&objects);
     process.attach_address_space(space, 0x10000000);
     process.attach_runtime(&runtime);
@@ -166,8 +166,8 @@ struct Setup {
     support.start_thunk = 0x180001234;
     support.stack_bytes = 1 << 20;
     process.set_thread_support(support);
-    process.register_main_thread(7, 0x7FFD0000);
-    runtime.current = 7;
+    process.register_main_thread(process.main_thread_id(), 0x7FFD0000);
+    runtime.current = process.main_thread_id();
   }
   ~Setup() { set_system_objects(nullptr); }
   // NtCreateThreadEx(&handle, access, NULL, -1, start, parameter, flags, 0, stack, stack, NULL): the arguments past the fourth go on the stack, past 32 bytes of home space.
@@ -269,7 +269,7 @@ static void test_suspended_resume_wait_terminate() {
   CHECK(s.process.take_thread_exit(&code) && code == 33);
   CHECK(s.process.live_threads() == 1 && !s.process.exited());
   CHECK(s.space.mapped_bytes() == 0);      // its region is unmapped
-  s.runtime.current = 7;
+  s.runtime.current = s.process.main_thread_id();
   CHECK(s.call(WindowsSyscallNumber::NtWaitForSingleObject, handle, 0, 0) == 0);      // now the wait is over
   CHECK(s.call(WindowsSyscallNumber::NtQueryInformationThread, handle, 0, kBase + 0x300, 48, 0) == 0 && s.memory.get64(kBase + 0x300) == 33);
   // the last thread ends the process, with its code
@@ -318,7 +318,7 @@ static void test_suspend_and_context() {
   s.runtime.current = id;
   CHECK(s.call(WindowsSyscallNumber::NtSuspendThread, ~uint64_t{1}, 0) == 0);      // a thread may suspend itself
   CHECK(s.call(WindowsSyscallNumber::NtGetContextThread, ~uint64_t{1}, context_at) == 0xC000000Du);
-  s.runtime.current = 7;
+  s.runtime.current = s.process.main_thread_id();
   // a thread created suspended can be given its registers before it runs (the runtime keeps them); one that ended cannot be suspended
   CHECK(s.call(WindowsSyscallNumber::NtTerminateThread, handle, 4) == 0);      // (told to end)
   s.process.find_thread(id)->finished = true;
@@ -345,7 +345,7 @@ static void test_many_threads() {
     CHECK(s.call(WindowsSyscallNumber::NtTerminateThread, ~uint64_t{1}, uint64_t(i)) == 0);
     uint32_t code;
     s.process.take_thread_exit(&code);
-    s.runtime.current = 7;
+    s.runtime.current = s.process.main_thread_id();
     CHECK(s.process.close_descriptor(handle / 4 - 1));
   }
   CHECK(s.space.mapped_bytes() == 0 && s.process.live_threads() == 1);
@@ -529,12 +529,12 @@ static void test_process_lists() {
 // NtAlertThreadByThreadId / NtWaitForAlertByThreadId (WaitOnAddress): an alert that comes first is kept, and a wait with nothing to wake it times out.
 static void test_alert_by_thread_id() {
   Setup s;
-  CHECK(s.call(WindowsSyscallNumber::NtAlertThreadByThreadId, 7) == 0);
+  CHECK(s.call(WindowsSyscallNumber::NtAlertThreadByThreadId, s.process.main_thread_id()) == 0);
   CHECK(s.call(WindowsSyscallNumber::NtWaitForAlertByThreadId, 0x1000, 0) == 0x101u);      // STATUS_ALERTED at once, with no timeout at all
   s.memory.put64(kBase + 0x200, uint64_t(-30000));      // 3 ms, relative
   CHECK(s.call(WindowsSyscallNumber::NtWaitForAlertByThreadId, 0x1000, kBase + 0x200) == 0x102u);      // nothing alerted the thread: STATUS_TIMEOUT
   CHECK(s.call(WindowsSyscallNumber::NtAlertThreadByThreadId, 99) == 0xC000000Bu);      // STATUS_INVALID_CID
-  CHECK(s.call(WindowsSyscallNumber::NtAlertThreadByThreadId, 7) == 0 && s.call(WindowsSyscallNumber::NtAlertThreadByThreadId, 7) == 0);      // (two alerts are one)
+  CHECK(s.call(WindowsSyscallNumber::NtAlertThreadByThreadId, s.process.main_thread_id()) == 0 && s.call(WindowsSyscallNumber::NtAlertThreadByThreadId, s.process.main_thread_id()) == 0);      // (two alerts are one)
   CHECK(s.call(WindowsSyscallNumber::NtWaitForAlertByThreadId, 0x1000, kBase + 0x200) == 0x101u);
   CHECK(s.call(WindowsSyscallNumber::NtWaitForAlertByThreadId, 0x1000, kBase + 0x200) == 0x102u);
 }
@@ -581,7 +581,54 @@ static void test_extended_memory() {
   CHECK(uint32_t(s.iface->dispatch(s.process, r)) == 0xC000000Du);
 }
 
+// Client ids as on Windows: process ids are multiples of 4, a thread id is never a process id (the main thread's included), and NtOpenProcess and NtOpenThread
+// ignore the low two bits of the ids they are given.
+static uint64_t g_busy_id = 0;
+static void test_client_ids() {
+  uint64_t taken = 0;
+  for (int i = 0; i < 8; ++i) {
+    const uint64_t id = allocate_process_id();
+    CHECK(id != 0 && id % 4 == 0 && id < kProcessIdLimit && id != taken);
+    taken = id;
+  }
+  g_busy_id = allocate_process_id() + 4;      // (the next one is passed over while it is in use)
+  CHECK(allocate_process_id([](uint64_t id) { return id == g_busy_id; }) == g_busy_id + 4);
+  Setup s(0x1234 * 4);
+  const uint64_t pid = s.process.id(), main_tid = s.process.main_thread_id();
+  CHECK(main_tid != pid && is_thread_id(main_tid) && !is_thread_id(pid) && process_of_thread_id(main_tid) == pid && main_tid % 4 == 0);
+  uint64_t created = 0;
+  CHECK(s.create(0x401000, 1, 1, 0, &created) == 0);
+  const uint64_t second = s.runtime.started[0].id;
+  CHECK(second != main_tid && is_thread_id(second) && process_of_thread_id(second) == pid && second % 4 == 0);
+  constexpr uint64_t attributes = kBase + 0x500, cid = kBase + 0x540, out = kBase + 0x560;
+  for (uint32_t i = 0; i < 48; i += 8) s.memory.put64(attributes + i, 0);
+  s.memory.put64(attributes, 48);
+  auto open_thread = [&](uint64_t process_id, uint64_t thread_id) {
+    s.memory.put64(cid, process_id); s.memory.put64(cid + 8, thread_id); s.memory.put64(out, 0);
+    return s.call(WindowsSyscallNumber::NtOpenThread, out, 0x1FFFFF, attributes, cid);
+  };
+  auto open_process = [&](uint64_t process_id) {
+    s.memory.put64(cid, process_id); s.memory.put64(cid + 8, 0); s.memory.put64(out, 0);
+    return s.call(WindowsSyscallNumber::NtOpenProcess, out, 0x1000, attributes, cid);
+  };
+  for (uint64_t low = 0; low < 4; ++low) {
+    CHECK(open_thread(0, main_tid | low) == 0 && s.memory.get64(out) != 0);
+    s.memory.put64(kBase + 0x1000 + 0x28, 0);
+    CHECK(s.call(WindowsSyscallNumber::NtQueryInformationThread, s.memory.get64(out), 0, kBase + 0x300, 48, 0) == 0);
+    CHECK(s.memory.get64(kBase + 0x310) == pid && s.memory.get64(kBase + 0x318) == main_tid);      // ClientId: the ids without the low bits
+    CHECK(open_thread(pid | low, second | low) == 0);
+    CHECK(open_process(pid | low) == 0 && s.memory.get64(out) != 0);
+  }
+  CHECK(open_thread(0, pid) == 0xC000000Bu);              // a process id names no thread (STATUS_INVALID_CID)
+  CHECK(open_thread(0, 0) == 0xC000000Bu);
+  CHECK(open_thread(pid + 4, main_tid) == 0xC000000Bu);   // a thread of another process than the one named
+  CHECK(open_process(main_tid) == 0xC000000Bu);           // a thread id names no process
+  CHECK(open_process(second | 2) == 0xC000000Bu);
+  CHECK(open_process(0) == 0xC000000Bu && open_process(3) == 0xC000000Bu);
+}
+
 int main() {
+  test_client_ids();
   test_alert_by_thread_id();
   test_extended_memory();
   test_remote_memory();

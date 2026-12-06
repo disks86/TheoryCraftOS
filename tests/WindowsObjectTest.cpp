@@ -336,7 +336,7 @@ static void test_duplicate_and_close() {
     CHECK(p.call(WindowsSyscallNumber::NtDuplicateObject, 0x1234, copy, ~uint64_t{0}, kBase + 0x120, 0, 0, 0) == 0xC0000008u);      // another process (a handle that is none: a handle of a running one is taken from it)
     // the pseudo handle of the calling thread becomes a real one (what thread libraries do to find themselves again); it needs a thread record
     CHECK(p.call(WindowsSyscallNumber::NtDuplicateObject, ~uint64_t{0}, ~uint64_t{1}, ~uint64_t{0}, kBase + 0x120, 0, 0, 0) == 0xC0000008u);
-    p.process.register_main_thread(1, 0x7FFD0000);
+    p.process.register_main_thread(p.process.main_thread_id(), 0x7FFD0000);
     CHECK(p.call(WindowsSyscallNumber::NtDuplicateObject, ~uint64_t{0}, ~uint64_t{1}, ~uint64_t{0}, kBase + 0x120, 0, 0, 0) == 0);
     CHECK(p.process.files().kind(p.memory.get64(kBase + 0x120) / 4 - 1) == DescriptorKind::Thread && p.wait(p.memory.get64(kBase + 0x120), 0) == 0x102);      // (it has not ended)
     // a thread handle and a file are not synchronization objects, but a thread handle can be waited for

@@ -398,7 +398,7 @@ LoadStatus UserProgram::load(ConstByteView file, ArrayView<const StringView> arg
     WindowsStartupInput input;
     input.allocator = &allocator_;
     input.process_id = id_;
-    input.thread_id = id_;
+    input.thread_id = windows_main_thread_id(id_);
     input.stack_top = stack_top;
     input.stack_size = stack_bytes;
     input.image_path = path.empty() ? StringView("C:\\program.exe") : path;
@@ -471,7 +471,7 @@ LoadStatus UserProgram::load(ConstByteView file, ArrayView<const StringView> arg
   if (loaded_modules) process->set_module_host(this);
   if (binding.abi == SyscallAbi::Windows) {
     process->set_thread_support(thread_support);
-    process->register_main_thread(id_, thread_teb);
+    process->register_main_thread(process->main_thread_id(), thread_teb);
   }
   if (files_) {
     process->attach_file_system(allocator_, *files_);

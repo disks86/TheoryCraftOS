@@ -30,7 +30,7 @@ constexpr uint32_t kSuccess = 0, kTimeout = 0x102, kAlerted = 0x101, kUserApc = 
                    kNotSupported = 0xC00000BBu, kBufferTooSmall = 0xC0000023u, kInvalidParameter1 = 0xC00000EFu, kInvalidParameter2 = 0xC00000F0u;
 constexpr uint64_t kUnixToNt = 11644473600ull;      // 1601-01-01 to 1970-01-01, in seconds
 
-uint64_t current_thread(Process& p) { return p.runtime() ? p.runtime()->current_thread_id() : p.id(); }
+uint64_t current_thread(Process& p) { return p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id(); }
 
 bool put32(Process& p, uint64_t address, uint32_t v) { return p.write_user_u32(address, v); }
 bool put16(Process& p, uint64_t address, uint16_t v) {

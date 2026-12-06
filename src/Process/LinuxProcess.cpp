@@ -29,7 +29,7 @@ namespace {
 constexpr int64_t kEperm = 1, kEsrch = 3, kEintr = 4, kEbadf = 9, kEchild = 10, kEagain = 11, kEfault = 14, kEinval = 22, kEnosys = 38;
 uint64_t error(int64_t e) { return uint64_t(-e); }
 
-uint64_t current_tid(Process& p) { return p.runtime() ? p.runtime()->current_thread_id() : p.id(); }
+uint64_t current_tid(Process& p) { return p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id(); }
 bool is_self(Process& p, uint64_t pid) { return int32_t(pid) == 0 || uint32_t(pid) == uint32_t(p.id()); }
 
 LinuxProcessState::Child* find_child(Process& p, uint64_t pid) {

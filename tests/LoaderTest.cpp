@@ -915,7 +915,7 @@ static void test_windows_startup() {
   uint64_t v = 0;
   CHECK(p.read_user_u64(teb + 0x30, &v) && v == teb);                       // gs:[0x30] = Self
   CHECK(p.read_user_u64(teb + 0x60, &v) && v == peb);                       // gs:[0x60] = PEB
-  CHECK(p.read_user_u64(teb + 0x40, &v) && v == 33 && p.read_user_u64(teb + 0x48, &v) && v == 33);
+  CHECK(p.read_user_u64(teb + 0x40, &v) && v == 33 && p.read_user_u64(teb + 0x48, &v) && v == windows_main_thread_id(33));      // ClientId: the main thread has an id of its own
   uint64_t stack_base = 0, stack_limit = 0;
   CHECK(p.read_user_u64(teb + 0x08, &stack_base) && p.read_user_u64(teb + 0x10, &stack_limit) && stack_base - stack_limit == kDefaultStackBytes);
   CHECK(win.start().stack_pointer < stack_base && win.start().stack_pointer > stack_limit);
