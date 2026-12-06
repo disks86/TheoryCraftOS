@@ -450,7 +450,6 @@ EXPORT BOOLEAN NTAPI RtlIsStateSeparationEnabled(void) { return FALSE; }
 EXPORT void NTAPI RtlNotifyFeatureUsage(void) {}
 EXPORT NTSTATUS NTAPI RtlSetProcessIsCritical(BOOLEAN new_value, PBOOLEAN old_value, BOOLEAN need_break) { (void)need_break; if (old_value) *old_value = FALSE; return new_value ? STATUS_PRIVILEGE_NOT_HELD_ : STATUS_SUCCESS; }
 EXPORT NTSTATUS NTAPI RtlSetThreadIsCritical(BOOLEAN new_value, PBOOLEAN old_value, BOOLEAN need_break) { return RtlSetProcessIsCritical(new_value, old_value, need_break); }
-EXPORT PVOID NTAPI RtlGetCallersAddress(PVOID *caller, PVOID *caller_of_caller) { if (caller) *caller = NULL; if (caller_of_caller) *caller_of_caller = NULL; return NULL; }
 EXPORT void NTAPI RtlAssert(PVOID assertion, PVOID file, ULONG line, PCSTR message) { (void)assertion; (void)file; (void)line; (void)message; }
 EXPORT void NTAPI RtlApplicationVerifierStop(ULONG code, PCSTR message, ULONG_PTR a, PCSTR am, ULONG_PTR b, PCSTR bm, ULONG_PTR c, PCSTR cm, ULONG_PTR d, PCSTR dm) {
   (void)code; (void)message; (void)a; (void)am; (void)b; (void)bm; (void)c; (void)cm; (void)d; (void)dm;

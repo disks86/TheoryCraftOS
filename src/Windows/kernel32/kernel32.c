@@ -296,6 +296,12 @@ EXPORT BOOL WINAPI TerminateProcess(HANDLE process, UINT code) {
   return NT_SUCCESS(status) ? TRUE : fail_nt(status);
 }
 EXPORT void WINAPI ExitThread(DWORD code) { RtlExitUserThread((NTSTATUS)code); }
+/* BaseThreadInitThunk(Reserved, StartAddress, Parameter): where ntdll's thread start (Kernel32ThreadInitThunkFunction) runs a new thread's function; its return value
+ * ends the thread. (A frame of its own between the function and ntdll, as stack walks on Windows see it.) */
+EXPORT void WINAPI BaseThreadInitThunk(DWORD reserved, LPTHREAD_START_ROUTINE start, LPVOID parameter) {
+  (void)reserved;
+  RtlExitUserThread((NTSTATUS)start(parameter));
+}
 EXPORT void WINAPI FatalExit(int code) { RtlExitUserProcess((NTSTATUS)code); }
 EXPORT HANDLE WINAPI GetCurrentProcess(void) { return NtCurrentProcess(); }
 EXPORT HANDLE WINAPI GetCurrentThread(void) { return NtCurrentThread(); }
@@ -1393,6 +1399,7 @@ EXPORT DWORD WINAPI TlsAlloc(void) {
 }
 EXPORT BOOL WINAPI TlsFree(DWORD index) {
   if (index >= 64 + 1024 || !tls_test(index)) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+  NtSetInformationThread(NtCurrentThread(), 10 /* ThreadZeroTlsCell */, &index, sizeof(index));      /* (the slot is 0 again in every thread, for whoever allocates it next) */
   tls_mark(index, 0);
   return TRUE;
 }

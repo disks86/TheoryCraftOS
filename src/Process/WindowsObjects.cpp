@@ -1177,6 +1177,7 @@ uint32_t nt_set_timer(Process& p, const SyscallRequest& r) {
 }
 uint32_t nt_cancel_timer(Process& p, const SyscallRequest& r) {
   ObjectManager* objects = system_objects();
+  if (r.args[1] != 0 && !p.user_writable(r.args[1], 1)) [[unlikely]] return kAccessViolation;      // (CurrentState is probed before the handle is looked at, as on Windows)
   const uint32_t id = object_of(p, r.args[0], DescriptorKind::Timer);
   if (!objects || !id) return objects ? bad_object_status(p, r.args[0]) : kNotImplemented;
   bool was = false;

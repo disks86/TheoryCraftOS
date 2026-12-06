@@ -528,10 +528,18 @@ Frame* on_syscall(Frame* frame, void*) {
   if (alive && !thread_ends && process->take_context_restore(&context_at, &set_context)) {      // NtContinue, or NtSetContextThread of the calling thread
     process::X86Context context;
     frame_to_context(*frame, &context);
+    const uint64_t service_status = frame->rax;
     if (process::apply_context(*process, context_at, &context)) {
       context_to_frame(context, frame);
       restore_extended_state(context);      // (with CONTEXT_XSTATE: the extended registers it carries; with CONTEXT_DEBUG_REGISTERS, the breakpoints)
       restore_debug_registers(context);
+      // NtSetContextThread of a 64-bit program's own thread goes back the way any service does on Windows (SYSRET): RAX is the service's status, whatever
+      // CONTEXT_INTEGER said, and RCX and R11 are the instruction pointer and the flags it goes on with. (NtContinue loads every register as it is.)
+      if (set_context && process->abi() == process::SyscallAbi::Windows && process->arch() == process::UserArch::X86_64) {
+        frame->rax = service_status;
+        frame->rcx = frame->rip;
+        frame->r11 = frame->rflags;
+      }
       if (set_context) trap_at_service_return(task, frame);
     } else {
       process->terminate(process::kStatusAccessViolation);
