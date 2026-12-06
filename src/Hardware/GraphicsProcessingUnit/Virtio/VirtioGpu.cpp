@@ -474,7 +474,10 @@ bool VirtioGpu::map_blob(uint32_t context, uint32_t resource, uint64_t size, uin
 bool VirtioGpu::unmap_blob(uint32_t context, uint32_t resource, uint64_t physical) {
   if (!ready_ || physical < host_window_.address || physical - host_window_.address >= host_window_.length) return false;
   ResourceUnmapBlob unmap{header(kCmdResourceUnmapBlob), resource, 0};
-  if (execute(as_bytes(unmap), ByteView(), true, context) != kRespOkNoData) return false;
+  // Not fenced, as Linux's driver sends it. QEMU (9.2 to at least 10.0) suspends its command queue on an unmap until the mapping's memory region is gone,
+  // then runs the command again to finish it. A fenced unmap is instead moved to the fence queue unfinished: it is answered only when a later command's
+  // fence signals (and its second half never runs), so with nothing sent after it the answer waited for the command timeout.
+  if (execute(as_bytes(unmap), ByteView(), false, context) != kRespOkNoData) return false;
   window_lock_.lock();
   const bool released = window_.release(physical - host_window_.address);
   window_lock_.unlock();
