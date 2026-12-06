@@ -45,6 +45,20 @@ for tool in cmake qemu-system-x86_64; do
     command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 1; }
 done
 
+# Without a window backend (gtk or sdl) QEMU falls back to a VNC server on localhost:5900 and shows nothing. Debian and Ubuntu ship the
+# backends in qemu-system-gui, and the virtio-gpu 3D device the default run uses in qemu-system-modules-opengl.
+displays="$(qemu-system-x86_64 -display help 2>/dev/null)"
+if ! grep -qxE 'gtk|sdl' <<<"$displays"; then
+    echo "This QEMU cannot open a window: its display backends are $(grep -xE '[a-z0-9-]+' <<<"$displays" | tr '\n' ' ')" >&2
+    if command -v apt-get >/dev/null; then
+        echo "Install the window backends (and the 3D virtio-gpu device) with:" >&2
+        echo "    sudo apt install qemu-system-gui qemu-system-modules-opengl" >&2
+    else
+        echo "Install your distribution's QEMU GTK or SDL display package." >&2
+    fi
+    exit 1
+fi
+
 if [[ $clean -eq 1 && -d "$build_dir" ]]; then
     echo "==> Removing $build_dir"
     rm -rf -- "$build_dir"
