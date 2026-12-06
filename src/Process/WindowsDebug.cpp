@@ -21,6 +21,7 @@
 #include "Process/WindowsProcess.hpp"
 #include "Process/WindowsThreads.hpp"
 #include "Process/WindowsWait.hpp"
+#include "Utility/ByteStream.hpp"
 
 namespace process::windowsabi {
 
@@ -41,6 +42,7 @@ struct Event {
   bool used = false, delivered = false, continued = false, blocking = false, orphan = false, deferred = false, hold = false;
   bool suspended = false;      // the event's thread was suspended when it was posted (an attach reports what exists), and runs again when the event is continued
   bool gated = false;          // the event's thread is a new one that has not started: it starts when the event is continued
+  bool wow64 = false;          // an exception of 32-bit code (a WoW64 program): its breakpoints and single steps are STATUS_WX86_* to a 64-bit debugger
   uint64_t seq = 0;      // the order the events were queued in
   uint32_t state = 0, status = kDbgNotHandled;
   uint64_t pid = 0, tid = 0, base = 0, start = 0, context = 0;      // context: the CONTEXT the thread waits with (an exception); base/start: the image base and start address of a process or thread, the base of a library
@@ -104,13 +106,6 @@ bool suspend_thread(IProcessRuntime* runtime, uint64_t pid, uint64_t tid) {
   op.kind = IProcessRuntime::RemoteOp::SuspendThread;
   op.thread_id = tid;
   return runtime->remote_operation(pid, op) == kSuccess;
-}
-bool thread_is_suspended(IProcessRuntime* runtime, uint64_t pid, uint64_t tid) {
-  if (!runtime) [[unlikely]] return false;
-  IProcessRuntime::RemoteOp op;
-  op.kind = IProcessRuntime::RemoteOp::ThreadStatus;
-  op.thread_id = tid;
-  return runtime->remote_operation(pid, op) == kSuccess && op.old_protect > 0;
 }
 // (the system lock held) Remembers a held thread whose event is gone.
 void defer_resume_locked(uint64_t pid, uint64_t tid, bool gated) {
@@ -194,6 +189,15 @@ bool write_state_change(Process& p, uint64_t at, const Event& e) {
       break;
     case kStateLoadDll: put(out + 0x20, e.base, 8); break;
     case kStateUnloadDll: put(out + 0x18, e.base, 8); break;
+    case kStateException:
+      // A 64-bit debugger sees a breakpoint or single step of a WoW64 program's 32-bit code as Windows reports it there: STATUS_WX86_BREAKPOINT,
+      // STATUS_WX86_SINGLE_STEP (a 32-bit debugger sees the 32-bit codes)
+      if (e.wow64 && p.arch() != UserArch::X86_32) {
+        const uint32_t code = uint32_t(e.info[0]) | uint32_t(e.info[1]) << 8 | uint32_t(e.info[2]) << 16 | uint32_t(e.info[3]) << 24;
+        if (code == 0x80000003u) put(out + 0x18, 0x4000001Fu, 4);
+        else if (code == 0x80000004u) put(out + 0x18, 0x4000001Eu, 4);
+      }
+      break;
     default: break;
   }
   return p.write_user(at, ConstByteView(out, sizeof(out)));
@@ -217,6 +221,20 @@ struct Snapshot {
   IProcessRuntime::ModuleEntry modules[64];
   uint32_t module_count = 0;
 };
+// PEB.BeingDebugged of the program: in its PEB, and in a 32-bit program's 32-bit PEB too (`peb32`, 0 for none), which is the one its code reads.
+void set_being_debugged(IProcessRuntime* runtime, uint64_t pid, uint64_t peb, uint64_t peb32, bool debugged) {
+  const uint8_t value = debugged ? 1 : 0;
+  const uint64_t pebs[2] = {peb, peb32};
+  for (const uint64_t at : pebs) {
+    if (at == 0) continue;
+    IProcessRuntime::RemoteOp write;
+    write.kind = IProcessRuntime::RemoteOp::Write;
+    write.address = at + 2;
+    write.in = ConstByteView(&value, 1);
+    runtime->remote_operation(pid, write);
+  }
+}
+
 bool take_snapshot(Process& p, uint64_t pid, Snapshot* s) {
   IProcessRuntime* runtime = p.runtime();
   if (!runtime || !runtime->process_exists(pid)) return false;
@@ -236,13 +254,7 @@ bool take_snapshot(Process& p, uint64_t pid, Snapshot* s) {
   s->thread_count = runtime->list_threads(pid, s->threads, 64);
   s->module_count = runtime->list_modules(pid, s->modules, 64);
   s->main_thread = windows_main_thread_id(pid);
-  // BeingDebugged
-  uint8_t one = 1;
-  IProcessRuntime::RemoteOp write;
-  write.kind = IProcessRuntime::RemoteOp::Write;
-  write.address = peb + 2;
-  write.in = ConstByteView(&one, 1);
-  runtime->remote_operation(pid, write);
+  set_being_debugged(runtime, pid, peb, op.wow64_peb, true);
   return true;
 }
 
@@ -252,16 +264,12 @@ void clear_being_debugged(Process& p, uint64_t pid) {
   IProcessRuntime::RemoteOp op;
   op.kind = IProcessRuntime::RemoteOp::ProcessInfo;
   if (runtime->remote_operation(pid, op) != kSuccess) return;
-  uint8_t zero = 0;
-  IProcessRuntime::RemoteOp write;
-  write.kind = IProcessRuntime::RemoteOp::Write;
-  write.address = op.address + 2;
-  write.in = ConstByteView(&zero, 1);
-  runtime->remote_operation(pid, write);
+  set_being_debugged(runtime, pid, op.address, op.wow64_peb, false);
 }
 
-uint32_t attach(Process& p, DebugObject* debug_object_unused, uint32_t object_id, uint64_t pid, bool children) {
-  (void)debug_object_unused;
+// `at_creation`: the program is attached as it is made (a debugged program's child, or CreateProcess with DEBUG_PROCESS: NtCreateUserProcess with a debug
+// object), before it ran; `inherit`: its children are attached too.
+uint32_t attach(Process& p, uint32_t object_id, uint64_t pid, bool at_creation, bool inherit) {
   ObjectManager* objects = system_objects();
   if (!objects) return kNotImplemented;
   Snapshot* snapshot = static_cast<Snapshot*>(p.files().allocator().allocate(sizeof(Snapshot)));
@@ -269,10 +277,12 @@ uint32_t attach(Process& p, DebugObject* debug_object_unused, uint32_t object_id
   new (snapshot) Snapshot();
   if (!take_snapshot(p, pid, snapshot)) { p.files().allocator().deallocate(snapshot); return kProcessIsTerminating; }
   uint32_t status = kSuccess;
-  // The threads the debugger is told about stay suspended until it has continued their events.
+  // The threads the debugger is told about stay suspended until it has continued their events: as Windows' fake create messages (DbgkpPostFakeThreadMessages)
+  // do, each thread of the program gets one more suspension - also one that is suspended already, or a program made suspended that has not run yet (ResumeThread
+  // then says 2) - which the continue of its event (or the debugger's detach) takes back. (A child that a debugged program starts is held by its own
+  // first event instead, as is a program attached as it is made.)
   IProcessRuntime* runtime = p.runtime();
-  // (a program just made for the debugger, or suspended already, has not run: it waits for its first event as it is)
-  const bool hold = !children && runtime && !runtime->process_not_started(pid) && !thread_is_suspended(runtime, pid, snapshot->main_thread);
+  const bool hold = !at_creation && runtime;
   bool held_main = hold && suspend_thread(runtime, pid, snapshot->main_thread);
   bool held[64] = {};
   for (uint32_t i = 0; hold && i < snapshot->thread_count; ++i) if (snapshot->threads[i].id != snapshot->main_thread) held[i] = suspend_thread(runtime, pid, snapshot->threads[i].id);
@@ -285,8 +295,8 @@ uint32_t attach(Process& p, DebugObject* debug_object_unused, uint32_t object_id
   else for (Attached& a : g_attached) if (!a.used) { slot = &a; break; }
   if (status == kSuccess && !slot) status = kNoResources;
   if (status == kSuccess) {
-    slot->used = true; slot->pid = pid; slot->object = object_id; slot->children = children;
-    set_no_inherit_locked(pid, !children);
+    slot->used = true; slot->pid = pid; slot->object = object_id; slot->children = inherit;
+    set_no_inherit_locked(pid, !inherit);
     if (Event* e = post_locked(*o, kStateCreateProcess, pid, snapshot->main_thread, false)) { e->base = snapshot->base; e->start = snapshot->start; e->suspended = held_main; held_main = false; }
     // ntdll first, then the threads, then the other libraries
     for (uint32_t i = 0; i < snapshot->module_count; ++i) {
@@ -429,11 +439,19 @@ uint32_t debug_attach_child(Process& parent, uint64_t child_pid) {
   const Attached* a = attachment_of(parent.id());
   const uint32_t object = a ? a->object : 0;
   objects->sync().unlock();
-  return object ? attach(parent, nullptr, object, child_pid, true) : kSuccess;
+  return object ? attach(parent, object, child_pid, true, true) : kSuccess;
+}
+
+uint32_t debug_attach_new_process(Process& creator, uint64_t debug_object_handle, uint64_t child_pid, bool inherit) {
+  uint32_t status = kSuccess;
+  if (!object_of_handle(creator, debug_object_handle, &status)) [[unlikely]] return status;
+  uint64_t slot = 0;
+  slot_of(debug_object_handle, &slot);
+  return attach(creator, uint32_t(creator.files().token(slot)), child_pid, true, inherit);
 }
 
 // A blocking event of the calling program: queued, then waited for until the debugger has answered. Returns the answer.
-static uint32_t post_and_wait(Process& p, uint32_t state, uint64_t tid, const uint8_t* info, uint32_t info_bytes, uint64_t context = 0) {
+static uint32_t post_and_wait(Process& p, uint32_t state, uint64_t tid, const uint8_t* info, uint32_t info_bytes, uint64_t context = 0, uint64_t base = 0) {
   ObjectManager* objects = system_objects();
   if (!objects) return kDbgNotHandled;
   ISystemSync& sync = objects->sync();
@@ -444,6 +462,8 @@ static uint32_t post_and_wait(Process& p, uint32_t state, uint64_t tid, const ui
   if (!e) { sync.unlock(); return kDbgNotHandled; }
   for (uint32_t i = 0; i < info_bytes && i < kInfoBytes; ++i) e->info[i] = info[i];
   e->context = context;
+  e->base = base;
+  e->wow64 = state == kStateException && p.arch() == UserArch::X86_32;
   sync.notify_all();
   sync.unlock();
   uint32_t answer = kDbgNotHandled;
@@ -487,8 +507,14 @@ void debug_thread_created(Process& p, uint64_t thread_id, uint64_t start, bool h
   if (held && !posted) release_debug_hold_in(p, thread_id);      // (nobody will continue it)
 }
 void debug_thread_exited(Process& p, uint64_t thread_id, uint32_t code) { if (debug_object_of(p.id())) post_plain(p.id(), kStateExitThread, thread_id, 0, 0, code); }
-void debug_module_loaded(Process& p, uint64_t base) { if (debug_object_of(p.id())) post_plain(p.id(), kStateLoadDll, p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id(), base, 0, 0); }
-void debug_module_unloaded(Process& p, uint64_t base) { if (debug_object_of(p.id())) post_plain(p.id(), kStateUnloadDll, p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id(), base, 0, 0); }
+// A library loaded or unloaded by the calling thread: as on Windows (DbgkMapViewOfSection, DbgkUnMapViewOfSection) the thread waits until the debugger has
+// continued the event, so the library is still there (or already gone) while the debugger looks at it (GetMappedFileName, reading its headers).
+void debug_module_loaded(Process& p, uint64_t base) {
+  if (debug_object_of(p.id()) && p.runtime()) (void)post_and_wait(p, kStateLoadDll, p.runtime()->current_thread_id(), nullptr, 0, 0, base);
+}
+void debug_module_unloaded(Process& p, uint64_t base) {
+  if (debug_object_of(p.id()) && p.runtime()) (void)post_and_wait(p, kStateUnloadDll, p.runtime()->current_thread_id(), nullptr, 0, 0, base);
+}
 
 void debug_process_exited(uint64_t pid, uint32_t code) {
   ObjectManager* objects = system_objects();
@@ -525,7 +551,7 @@ uint32_t nt_debug_active_process(Process& p, const SyscallRequest& r) {
   if (pid == p.id()) return kAccessDenied;
   uint64_t slot = 0;
   slot_of(r.args[1], &slot);
-  return attach(p, o, uint32_t(p.files().token(slot)), pid, false);
+  return attach(p, uint32_t(p.files().token(slot)), pid, false, false);
 }
 
 uint32_t nt_remove_process_debug(Process& p, const SyscallRequest& r) {
@@ -702,10 +728,26 @@ uint32_t nt_suspend_resume_process(Process& p, const SyscallRequest& r, bool sus
 
 uint32_t nt_tcos_debug_exception(Process& p, const SyscallRequest& r) {
   if (!debug_object_of(p.id())) return kDbgNotHandled;
-  uint8_t record[0x98];
-  if (!p.read_user(r.args[0], ByteView(record, sizeof(record)))) return kDbgNotHandled;
+  // The EXCEPTION_RECORD goes to the debugger in the 64-bit layout; a 32-bit program's (EXCEPTION_RECORD32, 0x50 bytes) is widened
   uint8_t info[0xA8] = {};
-  for (uint32_t i = 0; i < sizeof(record); ++i) info[i] = record[i];
+  if (p.arch() == UserArch::X86_32) {
+    uint8_t record[0x50];
+    if (!p.read_user(r.args[0], ByteView(record, sizeof(record)))) [[unlikely]] return kDbgNotHandled;
+    ByteReader in{ConstByteView(record, sizeof(record))};
+    const uint32_t code = in.le32(), flags = in.le32(), nested = in.le32(), address = in.le32();
+    uint32_t count = in.le32();
+    count = count < 15 ? count : 15;
+    put(info + 0x00, code, 4);
+    put(info + 0x04, flags, 4);
+    put(info + 0x08, nested, 8);
+    put(info + 0x10, address, 8);
+    put(info + 0x18, count, 4);
+    for (uint32_t i = 0; i < 15; ++i) put(info + 0x20 + 8 * i, in.le32(), 8);
+  } else {
+    uint8_t record[0x98];
+    if (!p.read_user(r.args[0], ByteView(record, sizeof(record)))) [[unlikely]] return kDbgNotHandled;
+    for (uint32_t i = 0; i < sizeof(record); ++i) info[i] = record[i];
+  }
   put(info + 0x98, (r.args[1] & 0xFF) ? 1 : 0, 4);      // FirstChance
   return post_and_wait(p, kStateException, p.runtime() ? p.runtime()->current_thread_id() : p.main_thread_id(), info, sizeof(info), r.args[2]);
 }

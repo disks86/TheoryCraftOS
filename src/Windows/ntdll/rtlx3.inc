@@ -480,6 +480,18 @@ EXPORT NTSTATUS NTAPI RtlWow64GetProcessMachines(HANDLE process, USHORT *process
   if (native_machine) *native_machine = native;
   return STATUS_SUCCESS;
 }
+/* RtlWow64GetSharedInfoProcess(Process, BOOLEAN *IsWow64, WOW64INFO *Info): whether the process is a 32-bit one (ProcessWow64Information: its 32-bit PEB) and, for one
+ * that is, its WOW64INFO, which follows the 32-bit PEB (sizeof(PEB32), 0x480). Info is left as it is for a 64-bit process. */
+#define TCOS_PEB32_SIZE 0x480
+#define TCOS_WOW64INFO_SIZE 0x28
+EXPORT NTSTATUS NTAPI RtlWow64GetSharedInfoProcess(HANDLE process, BOOLEAN *is_wow64, PVOID info) {
+  ULONG_PTR peb32 = 0;
+  NTSTATUS status = NtQueryInformationProcess(process, 26 /* ProcessWow64Information */, &peb32, sizeof(peb32), NULL);
+  if (!NT_SUCCESS(status)) return status;
+  if (peb32) status = NtReadVirtualMemory(process, (PVOID)(peb32 + TCOS_PEB32_SIZE), info, TCOS_WOW64INFO_SIZE, NULL);
+  *is_wow64 = peb32 != 0;
+  return status;
+}
 EXPORT USHORT NTAPI RtlWow64GetCurrentMachine(void) {
   USHORT current = 0, native = 0;
   RtlWow64GetProcessMachines(NtCurrentProcess(), &current, &native);
@@ -757,8 +769,9 @@ EXPORT NTSTATUS NTAPI RtlWerpReportException(ULONG pid, HANDLE process, PVOID re
 EXPORT void NTAPI RtlRaiseNoncontinuableException(EXCEPTION_RECORD *record, PCONTEXT context) { (void)context; record->ExceptionFlags |= 1; RtlRaiseException(record); }
 EXPORT BOOLEAN NTAPI RtlGuardCheckLongJumpTarget(PVOID target, BOOL is_export, PBOOL valid) { (void)target; (void)is_export; if (valid) *valid = TRUE; return TRUE; }
 EXPORT NTSTATUS NTAPI RtlCheckProcessParameters(PVOID a, PVOID b, PVOID c, PVOID d) { (void)a; (void)b; (void)c; (void)d; return STATUS_SUCCESS; }
-/* The libraries this process unloaded (the last 64, as RTL_UNLOAD_EVENT_TRACE records): debuggers and crash reporters read it. Nothing is recorded yet, so it is
- * an empty table of the right shape - all its records zero, which is how a reader knows where the used ones end. */
+/* The libraries this process unloaded (the last 64, as RTL_UNLOAD_EVENT_TRACE records): debuggers and crash reporters read it. The loader fills it as it unloads a
+ * library (ldr_record_unload in ldr2.inc), each record in the next slot of the ring; the slots not used yet are zero, which is how a reader knows where the used
+ * ones end. */
 typedef struct {
   PVOID BaseAddress;
   SIZE_T SizeOfImage;

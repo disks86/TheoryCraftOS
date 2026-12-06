@@ -240,6 +240,7 @@ class IProcessRuntime {
     uint64_t cpu_time = 0, create_time = 0, mapped_bytes = 0, resident_bytes = 0;      // ProcessInfo: its CPU time (100 ns), when it started, what its memory spans and uses
     uint64_t argument = 0, stack_size = 0, thread_id = 0;      // CreateThread (thread_id comes back); ThreadStatus: exit code (STILL_ACTIVE if it runs) comes back in `size`
     uint64_t io[6] = {};                  // ProcessInfo: its IO_COUNTERS (read, write, other operations; read, write, other bytes)
+    uint64_t wow64_peb = 0;               // ProcessInfo: a 32-bit program's 32-bit PEB (ProcessWow64Information), 0 for a 64-bit one
     bool suspended = false;
     X86Context* context = nullptr;        // GetContext/SetContext: the registers of thread_id (a single object of the caller, only used during the call)
     SharedPointer<OpenObject> object;     // TakeHandle/Duplicate of a handle whose kind keeps an open object (a file, a directory): the object both handles share
@@ -391,7 +392,10 @@ class Process {
     uint32_t exit_code = 259;                         // STILL_ACTIVE
     uint64_t extra_tls[kMaxTlsModules] = {};          // blocks of libraries loaded after the thread began: [index] = base (each is one region of extra_tls_size[index] bytes)
     uint64_t extra_tls_size[kMaxTlsModules] = {};
-    struct Apc { uint64_t routine = 0, a1 = 0, a2 = 0, a3 = 0; uint32_t reserve = 0; };      // (reserve: the reserve object whose memory it uses, given back when it runs)
+    // (reserve: the reserve object whose memory it uses, given back when it runs; flags: QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC (1), QUEUE_USER_APC_CALLBACK_DATA_CONTEXT
+    // (0x10000))
+    struct Apc { uint64_t routine = 0, a1 = 0, a2 = 0, a3 = 0; uint32_t reserve = 0, flags = 0; };
+    static constexpr uint32_t kApcSpecial = 1, kApcCallbackDataContext = 0x10000;
     // An asynchronous procedure call waiting for the thread (QueueUserAPC, a timer, ReadFileEx)
     static constexpr uint32_t kMaxApcs = 32;
     Apc apcs[kMaxApcs];
@@ -456,12 +460,25 @@ class Process {
     t.apcs[t.apc_count++] = apc;
     return true;
   }
-  static bool take_apc(ThreadRecord& t, ThreadRecord::Apc* out) {
-    if (t.apc_count == 0) return false;
-    *out = t.apcs[0];
-    for (uint32_t i = 1; i < t.apc_count; ++i) t.apcs[i - 1] = t.apcs[i];
+  // The APC that runs next: the oldest special user APC (they go before the others, as on Windows), else the oldest (none with `special_only`).
+  static bool take_apc(ThreadRecord& t, ThreadRecord::Apc* out, bool special_only = false) {
+    uint32_t at = t.apc_count;
+    for (uint32_t i = 0; i < t.apc_count && at == t.apc_count; ++i) if (t.apcs[i].flags & ThreadRecord::kApcSpecial) at = i;
+    if (at == t.apc_count) {
+      if (special_only || t.apc_count == 0) return false;
+      at = 0;
+    }
+    *out = t.apcs[at];
+    for (uint32_t i = at + 1; i < t.apc_count; ++i) t.apcs[i - 1] = t.apcs[i];
     --t.apc_count;
     return true;
+  }
+  // An APC that was taken goes back to the front of the queue (it could not be handed to the thread).
+  static void untake_apc(ThreadRecord& t, const ThreadRecord::Apc& apc) {
+    if (t.apc_count >= ThreadRecord::kMaxApcs) [[unlikely]] return;      // (cannot happen: it was taken from there)
+    for (uint32_t i = t.apc_count; i > 0; --i) t.apcs[i] = t.apcs[i - 1];
+    t.apcs[0] = apc;
+    ++t.apc_count;
   }
   // The threads that have started and not ended, for the process lists.
   uint32_t thread_snapshot(uint64_t* ids, uint64_t* starts, int32_t* priorities, uint32_t capacity) const;

@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "Process/WindowsProcess.hpp"
+#include "Process/WindowsStartup.hpp"
 #include "Process/WindowsTokens.hpp"
 #include "Process/AddressSpace.hpp"
 #include "Process/Objects.hpp"
@@ -35,7 +36,9 @@ constexpr uint32_t kSuccess = 0, kNotImplemented = 0xC0000002u, kAccessViolation
                    kNameTooLong = 0xC0000106u;
 constexpr uint64_t kMaxImageBytes = 1ull << 30, kMaxEnvironmentBytes = 64 * 1024, kMaxStringBytes = 2 * 8192;
 constexpr uint32_t kMaxEnvironmentEntries = 512, kCreateSuspended = 1, kInheritHandles = 2, kUseStdHandles = 4, kBreakawayFromJob = 8, kExplicitStdHandles = 0x10, kPseudoConsole = 0x20, kHasParent = 0x40, kHasHandleList = 0x80, kFreshConsole = 0x100, kDetachedProcess = 0x200,
-                   kDebugStart = 0x400 /* DEBUG_PROCESS: the caller attaches its debugger before the process runs */;
+                   kDebugStart = 0x400 /* DEBUG_PROCESS: made to be debugged from the start */,
+                   kDebugObject = 0x800 /* the startup block names a debug object (at 96) the process is attached to as it is made: PS_ATTRIBUTE_DEBUG_OBJECT */,
+                   kNoDebugInherit = 0x1000 /* PROCESS_CREATE_FLAGS_NO_DEBUG_INHERIT: the debugger does not debug the process's own children (DEBUG_ONLY_THIS_PROCESS) */;
 
 bool slot_of(uint64_t handle, uint64_t* slot) {
   if (handle == 0 || handle % 4 != 0 || handle / 4 > Process::kMaxDescriptors) return false;
@@ -261,8 +264,9 @@ static uint32_t create_user_process(Process& p, const SyscallRequest& r) {
   // The startup block: ULONG size, flags, x, y, xsize, ysize, xchars, ychars, fill, show, console flags, reserved; HANDLE console; PUNICODE_STRING title, desktop.
   String startup_title(allocator), startup_desktop(allocator);
   uint32_t startup_words[12] = {};
-  uint64_t startup_console = 0, parent_handle = 0, list_at = 0;
+  uint64_t startup_console = 0, parent_handle = 0, list_at = 0, debug_object = 0;
   uint32_t list_count = 0;
+  if ((flags_arg & kDebugObject) && startup_at == 0) [[unlikely]] return (g_create_failure_line = __LINE__, kInvalidParameter);
   if (startup_at != 0) {
     uint8_t block[48 + 24 + 24];
     if (!p.read_user(startup_at, ByteView(block, sizeof(block)))) return kAccessViolation;
@@ -272,6 +276,7 @@ static uint32_t create_user_process(Process& p, const SyscallRequest& r) {
     uint64_t pointers[3] = {};
     for (uint32_t k = 0; k < 3; ++k) for (uint32_t i = 0; i < 8; ++i) pointers[k] |= uint64_t{block[48 + 8 * k + i]} << (8 * i);
     startup_console = pointers[0];
+    if ((flags_arg & kDebugObject) && !p.read_user_u64(startup_at + 96, &debug_object)) [[unlikely]] return kAccessViolation;
     status = read_text(p, pointers[1], &startup_title);
     if (status == kSuccess) status = read_text(p, pointers[2], &startup_desktop);
     if (status != kSuccess) [[unlikely]] return status;
@@ -291,9 +296,16 @@ static uint32_t create_user_process(Process& p, const SyscallRequest& r) {
   spec.command_line = command_line.view();
   spec.working_directory = world_directory.view();
   spec.environment = ArrayView<const StringView>(entries, found);
-  const bool debug_child = debug_wants_child(p.id());      // (a debugged program's child is attached before it runs)
-  spec.suspended = (flags_arg & kCreateSuspended) != 0 || debug_child;
-  spec.startup.debugged = (flags_arg & kDebugStart) != 0 || debug_child;      // (its parameters lack PROCESS_PARAMS_IMAGE_KEY_MISSING, as on Windows)
+  // A debugged program's child is attached before it runs, as is one made with a debug object of the caller's (which wins: it is the debugger the caller asked for).
+  const bool own_debugger = (flags_arg & kDebugObject) != 0;
+  if (own_debugger) {
+    uint64_t debug_slot = 0;
+    if (!slot_of(debug_object, &debug_slot) || p.files().kind(debug_slot) == DescriptorKind::Closed) [[unlikely]] return kInvalidHandle;
+    if (p.files().kind(debug_slot) != DescriptorKind::DebugObject) [[unlikely]] return 0xC0000024u;      // STATUS_OBJECT_TYPE_MISMATCH
+  }
+  const bool debug_child = !own_debugger && debug_wants_child(p.id());
+  spec.suspended = (flags_arg & kCreateSuspended) != 0 || debug_child || own_debugger;
+  spec.startup.debugged = (flags_arg & kDebugStart) != 0 || debug_child || own_debugger;      // (its parameters lack PROCESS_PARAMS_IMAGE_KEY_MISSING, as on Windows)
   spec.inherit_handles = (flags_arg & kInheritHandles) != 0;
   uint64_t parent_pid = p.id();
   if (flags_arg & kHasParent) {      // PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: a process that may have children made for it
@@ -415,7 +427,16 @@ static uint32_t create_user_process(Process& p, const SyscallRequest& r) {
   }
   if (pid_out != 0 && !p.write_user_u32(pid_out, uint32_t(spec.pid))) return kAccessViolation;
   if (tid_out != 0 && !p.write_user_u32(tid_out, uint32_t(main_tid))) return kAccessViolation;
-  if (debug_child) {
+  if (own_debugger) {
+    const uint32_t attached = debug_attach_new_process(p, debug_object, spec.pid, (flags_arg & kNoDebugInherit) == 0);
+    if (attached != kSuccess) [[unlikely]] {      // (the process is not given out: it ends before it ran)
+      p.close_descriptor(process_slot);
+      p.close_descriptor(thread_slot);
+      runtime->terminate_process(spec.pid, attached);
+      return attached;
+    }
+    if ((flags_arg & kCreateSuspended) == 0) runtime->resume_process(spec.pid);
+  } else if (debug_child) {
     debug_attach_child(p, spec.pid);
     if ((flags_arg & kCreateSuspended) == 0) runtime->resume_process(spec.pid);
   }
@@ -689,7 +710,7 @@ uint32_t nt_query_information_process(Process& p, const SyscallRequest& r) {
   IProcessRuntime::RemoteOp remote;
   remote.kind = IProcessRuntime::RemoteOp::ProcessInfo;
   bool remote_known = false;
-  if (!self && p.runtime() && (info_class == 0 || info_class == 37 || info_class == 18 || info_class == 2 || info_class == 3 || info_class == 4)) {      // (another program's PEB and image are not ours to look into: it tells)
+  if (!self && p.runtime() && (info_class == 0 || info_class == 37 || info_class == 18 || info_class == 2 || info_class == 3 || info_class == 4 || info_class == 26)) {      // (another program's PEB and image are not ours to look into: it tells)
     if (p.runtime()->remote_operation(child_pid, remote) == kSuccess) {
       remote_known = true;
       remote_peb = remote.address;
@@ -717,9 +738,17 @@ uint32_t nt_query_information_process(Process& p, const SyscallRequest& r) {
   } else if (info_class == 18 && !self) {      // ProcessPriorityClass of another program
     b.put(1, nt_priority_class(remote_priority), 1);
     size = 2;
-  } else if (info_class == 26 || info_class == 24) {      // ProcessWow64Information: nonzero for a 32-bit process; ProcessSessionInformation: session 1 (the one in the PEB)
-    if (info_class == 24) b.put(0, 1, 4);
-    else if (self && p.arch() == UserArch::X86_32) b.put(0, 1, 8);      // (asked of itself: another process's width is not known here, and reads as 64-bit)
+  } else if (info_class == 26 || info_class == 24) {      // ProcessWow64Information: the 32-bit PEB of a 32-bit process, 0 for a 64-bit one; ProcessSessionInformation: session 1
+    if (info_class == 24) {
+      b.put(0, 1, 4);
+    } else if (self && p.arch() == UserArch::X86_32) {
+      uint64_t peb = 0;
+      p.read_user_u64(p.gs_base() + 0x60, &peb);      // (the PEB; the 32-bit one is the page after it)
+      b.put(0, peb + kWindowsPeb32Offset, 8);
+    } else if (!self) {
+      if (!remote_known && !child_exited) [[unlikely]] return 0xC000010Au;      // STATUS_PROCESS_IS_TERMINATING (it went while it was asked)
+      b.put(0, remote.wow64_peb, 8);
+    }
     size = info_class == 24 ? 4 : 8;
   } else if (info_class == 1) {      // QUOTA_LIMITS: no pool or page-file quota is enforced (~0); the working-set bounds are Windows' defaults for a process
     b.put(0, 2048, 8);               // PagedPoolLimit

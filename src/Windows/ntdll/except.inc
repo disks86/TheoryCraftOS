@@ -122,8 +122,9 @@ EXPORT PRUNTIME_FUNCTION NTAPI RtlLookupFunctionTable(ULONG64 pc, PULONG64 base,
   return rva ? (PRUNTIME_FUNCTION)(pe + rva) : NULL;
 }
 
-EXPORT PRUNTIME_FUNCTION NTAPI RtlLookupFunctionEntry(ULONG64 pc, PULONG64 base, PUNWIND_HISTORY_TABLE history) {
-  (void)history;
+/* The function entry of `pc`: the module's table, then the tables added at run time, whose callbacks are asked only with `ask_callbacks` (a stack walk does not run
+ * a program's code, as on Windows). */
+static PRUNTIME_FUNCTION lookup_function(ULONG64 pc, PULONG64 base, int ask_callbacks) {
   ULONG size = 0;
   ULONG64 image = 0;
   PRUNTIME_FUNCTION table = RtlLookupFunctionTable(pc, &image, &size);
@@ -139,6 +140,7 @@ EXPORT PRUNTIME_FUNCTION NTAPI RtlLookupFunctionEntry(ULONG64 pc, PULONG64 base,
     in_range = 1;
     image = t->base;
     if (t->callback) {
+      if (!ask_callbacks) break;
       PRUNTIME_FUNCTION (NTAPI *callback)(ULONG64, PVOID) = t->callback;
       PVOID context = t->context;
       dynamic_unlock();      /* (the callback may do anything) */
@@ -153,6 +155,10 @@ EXPORT PRUNTIME_FUNCTION NTAPI RtlLookupFunctionEntry(ULONG64 pc, PULONG64 base,
   if (found) { if (base) *base = image; return found; }
   if (!in_range && base) *base = 0;
   return NULL;
+}
+EXPORT PRUNTIME_FUNCTION NTAPI RtlLookupFunctionEntry(ULONG64 pc, PULONG64 base, PUNWIND_HISTORY_TABLE history) {
+  (void)history;
+  return lookup_function(pc, base, 1);
 }
 
 EXPORT NTSTATUS NTAPI RtlAddGrowableFunctionTable(PVOID *handle, PRUNTIME_FUNCTION functions, ULONG count, ULONG max_count, ULONG64 base, ULONG64 end) {
@@ -526,6 +532,75 @@ EXPORT LPTOP_LEVEL_EXCEPTION_FILTER NTAPI RtlSetUnhandledExceptionFilter(LPTOP_L
 
 /* ---- dispatching an exception ------------------------------------------------------------------------------------------------------------------------------- */
 
+/* Every frame handler is called through one of two small functions whose own frames have handlers, as Windows' RtlpExecuteHandlerForException and
+ * RtlpExecuteHandlerForUnwind do. Each keeps the DISPATCHER_CONTEXT of the dispatch or unwind that called it at its establisher frame + 0x20, so that an exception
+ * raised inside the handler (a nested exception), when its own dispatch or unwind walks up through that frame, can see where the first one was:
+ * - tcos_nested_exception_handler (dispatch only): the dispatch of the new exception gets ExceptionNestedException with the establisher frame the first dispatch was
+ *   at; the frames up to that one see EXCEPTION_NESTED_CALL.
+ * - tcos_unwind_exception_handler (dispatch and unwind): ExceptionCollidedUnwind, with the state of the first unwind (the frame it was at and its CONTEXT) copied
+ *   into the caller's DISPATCHER_CONTEXT: the new dispatch or unwind goes on from the frame the first unwind was unwinding (an unwind sees that frame with
+ *   EXCEPTION_COLLIDED_UNWIND), and the frames between are passed over. */
+EXCEPTION_DISPOSITION tcos_nested_exception_handler(EXCEPTION_RECORD *record, PVOID frame, CONTEXT *context, DISPATCHER_CONTEXT *dc);
+EXCEPTION_DISPOSITION tcos_unwind_exception_handler(EXCEPTION_RECORD *record, PVOID frame, CONTEXT *context, DISPATCHER_CONTEXT *dc);
+EXCEPTION_DISPOSITION call_seh_handler(EXCEPTION_RECORD *record, PVOID frame, CONTEXT *context, DISPATCHER_CONTEXT *dc, PEXCEPTION_ROUTINE handler);
+EXCEPTION_DISPOSITION call_unwind_handler(EXCEPTION_RECORD *record, PVOID frame, CONTEXT *context, DISPATCHER_CONTEXT *dc, PEXCEPTION_ROUTINE handler);
+__asm__(
+    ".text\n"
+    ".seh_proc call_seh_handler\n"
+    "call_seh_handler:\n"
+    "  subq $0x28, %rsp\n"
+    "  .seh_stackalloc 0x28\n"
+    "  .seh_endprologue\n"
+    "  .seh_handler tcos_nested_exception_handler, @except\n"
+    "  movq %r9, 0x20(%rsp)\n"      /* the DISPATCHER_CONTEXT, at the establisher frame + 0x20 */
+    "  callq *0x50(%rsp)\n"         /* the handler: the fifth argument */
+    "  nop\n"
+    "  addq $0x28, %rsp\n"
+    "  ret\n"
+    "  .seh_endproc\n"
+    ".seh_proc call_unwind_handler\n"
+    "call_unwind_handler:\n"
+    "  subq $0x28, %rsp\n"
+    "  .seh_stackalloc 0x28\n"
+    "  .seh_endprologue\n"
+    "  .seh_handler tcos_unwind_exception_handler, @except, @unwind\n"
+    "  movq %r9, 0x20(%rsp)\n"
+    "  callq *0x50(%rsp)\n"
+    "  nop\n"
+    "  addq $0x28, %rsp\n"
+    "  ret\n"
+    "  .seh_endproc\n");
+
+static const DISPATCHER_CONTEXT *outer_dispatch(PVOID frame) { return *(DISPATCHER_CONTEXT *const *)((BYTE *)frame + 0x20); }
+__attribute__((used)) EXCEPTION_DISPOSITION tcos_nested_exception_handler(EXCEPTION_RECORD *record, PVOID frame, CONTEXT *context, DISPATCHER_CONTEXT *dc) {
+  (void)context;
+  if (record->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) return ExceptionContinueSearch;
+  dc->EstablisherFrame = outer_dispatch(frame)->EstablisherFrame;
+  return ExceptionNestedException;
+}
+__attribute__((used)) EXCEPTION_DISPOSITION tcos_unwind_exception_handler(EXCEPTION_RECORD *record, PVOID frame, CONTEXT *context, DISPATCHER_CONTEXT *dc) {
+  (void)record; (void)context;
+  const DISPATCHER_CONTEXT *outer = outer_dispatch(frame);
+  dc->ControlPc = outer->ControlPc;
+  dc->ImageBase = outer->ImageBase;
+  dc->FunctionEntry = outer->FunctionEntry;
+  dc->EstablisherFrame = outer->EstablisherFrame;
+  dc->LanguageHandler = outer->LanguageHandler;
+  dc->HandlerData = outer->HandlerData;
+  dc->HistoryTable = outer->HistoryTable;
+  dc->ScopeIndex = outer->ScopeIndex;
+  *dc->ContextRecord = *outer->ContextRecord;
+  dc->ContextRecord->ContextFlags &= ~(DWORD)0x40;      /* (a CONTEXT alone: no CONTEXT_EX follows the copy) */
+  return ExceptionCollidedUnwind;
+}
+
+/* After a collided unwind: the frame the DISPATCHER_CONTEXT names (its ControlPc and function, `c` the CONTEXT in it) is taken off `c`, which then is in its caller. */
+static void unwind_collided_frame(const DISPATCHER_CONTEXT *dc, CONTEXT *c) {
+  PVOID data = NULL;
+  ULONG64 frame = 0;
+  RtlVirtualUnwind(UNW_FLAG_NHANDLER, dc->ImageBase, dc->ControlPc, dc->FunctionEntry, c, &data, &frame, NULL);
+}
+
 /* The handlers of the frames from the one `context` is in, outwards. TRUE: a handler wants the thread to go on with `context` (which it may have changed). FALSE: nobody handled it. */
 static BOOLEAN dispatch_exception(EXCEPTION_RECORD *record, CONTEXT *context);
 EXPORT BOOLEAN NTAPI RtlDispatchException(EXCEPTION_RECORD *record, CONTEXT *context) {
@@ -539,14 +614,33 @@ static BOOLEAN dispatch_exception(EXCEPTION_RECORD *record, CONTEXT *context) {
   current.ContextFlags &= ~(DWORD)0x40;      /* (the unwound contexts are CONTEXTs alone: no CONTEXT_EX and extended state follow them) */
   DISPATCHER_CONTEXT dc;
   EXCEPTION_RECORD again;
+  ULONG64 nested_frame = 0;      /* (a nested exception: the frame the first dispatch was at, up to which the handlers see EXCEPTION_NESTED_CALL) */
   for (unsigned depth = 0; depth < MAX_FRAMES && current.Rip != 0; ++depth) {
     own = current;
     PEXCEPTION_ROUTINE handler = unwind_step(UNW_FLAG_EHANDLER, &dc, &current);
+  next_handler:
     if (!stack_contains(dc.EstablisherFrame)) return FALSE;
     if (!handler) continue;
     dc.ContextRecord = &own;
     for (;;) {
-      const EXCEPTION_DISPOSITION d = ((LANGUAGE_HANDLER)handler)(record, (PVOID)dc.EstablisherFrame, context, &dc);
+      const EXCEPTION_DISPOSITION d = call_seh_handler(record, (PVOID)dc.EstablisherFrame, context, &dc, handler);
+      if (nested_frame && dc.EstablisherFrame == nested_frame) {      /* (the frame the nested exception came from has had it: the frames outside see it as it is) */
+        record->ExceptionFlags &= ~(DWORD)EXCEPTION_NESTED_CALL;
+        nested_frame = 0;
+      }
+      if (d == ExceptionNestedException) {
+        record->ExceptionFlags |= EXCEPTION_NESTED_CALL;
+        if (dc.EstablisherFrame > nested_frame) nested_frame = dc.EstablisherFrame;
+        break;
+      }
+      if (d == ExceptionCollidedUnwind) {
+        /* The exception came from an unwind handler: the search goes on with the frame that unwind was at (its CONTEXT is in `own` now), whose handler is called
+         * next, then outwards from it; the frames in between are passed over. */
+        current = own;
+        unwind_collided_frame(&dc, &current);
+        handler = dc.LanguageHandler;
+        goto next_handler;
+      }
       if (d == ExceptionContinueExecution) {
         if (!(record->ExceptionFlags & EXCEPTION_NONCONTINUABLE)) return TRUE;
         /* A handler may not resume a noncontinuable exception: that is an exception of its own, which the same frame's handler (from where it left off) and the frames
@@ -559,7 +653,7 @@ static BOOLEAN dispatch_exception(EXCEPTION_RECORD *record, CONTEXT *context) {
         record = &again;
         continue;
       }
-      if (d == ExceptionContinueSearch || d == ExceptionNestedException) break;
+      if (d == ExceptionContinueSearch) break;
       return FALSE;
     }
   }
@@ -734,6 +828,7 @@ EXPORT void NTAPI RtlUnwindEx(PVOID target_frame, PVOID target_ip, EXCEPTION_REC
   next = context;
   for (unsigned depth = 0; depth < MAX_FRAMES && next.Rip != 0; ++depth) {
     PEXCEPTION_ROUTINE handler = unwind_step(UNW_FLAG_UHANDLER, &dc, &next);
+  unwind_frame:
     if (!dc.EstablisherFrame || !stack_contains(dc.EstablisherFrame)) break;
     const int at_target = target_frame && dc.EstablisherFrame == (ULONG64)target_frame;
     if (handler) {
@@ -741,7 +836,21 @@ EXPORT void NTAPI RtlUnwindEx(PVOID target_frame, PVOID target_ip, EXCEPTION_REC
       dc.TargetIp = (ULONG64)target_ip;
       dc.HistoryTable = history;
       if (at_target) local.ExceptionFlags |= EXCEPTION_TARGET_UNWIND;
-      ((LANGUAGE_HANDLER)handler)(&local, (PVOID)dc.EstablisherFrame, &context, &dc);
+      const EXCEPTION_DISPOSITION d = call_unwind_handler(&local, (PVOID)dc.EstablisherFrame, &context, &dc, handler);
+      if (d == ExceptionCollidedUnwind) {
+        /* The handler started this unwind while another unwind was calling it: this one takes over where that one was - the frame it was unwinding (its CONTEXT
+         * is in `context` now), which sees EXCEPTION_COLLIDED_UNWIND, then the frames outside it. */
+        next = context;
+        unwind_collided_frame(&dc, &next);
+        handler = dc.LanguageHandler;
+        local.ExceptionFlags |= EXCEPTION_COLLIDED_UNWIND;
+        goto unwind_frame;
+      }
+      if (d != ExceptionContinueSearch) {      /* (an unwind handler may only go on with the search) */
+        EXCEPTION_RECORD invalid = {(DWORD)0xC0000026u /* STATUS_INVALID_DISPOSITION */, EXCEPTION_NONCONTINUABLE, &local, (PVOID)context.Rip, 0, {0}};
+        RtlRaiseException(&invalid);
+      }
+      local.ExceptionFlags &= ~(DWORD)EXCEPTION_COLLIDED_UNWIND;
     }
     if (at_target) break;
     context = next;
@@ -757,20 +866,65 @@ EXPORT void NTAPI RtlUnwind(PVOID target_frame, PVOID target_ip, EXCEPTION_RECOR
   RtlUnwindEx(target_frame, target_ip, record, return_value, &context, NULL);
 }
 
-EXPORT USHORT NTAPI RtlCaptureStackBackTrace(ULONG skip, ULONG count, PVOID *frames, PULONG hash) {
+/* Is `pc` in committed memory that can run? (A return address without unwind information is taken only from there.) */
+static int code_at(ULONG64 pc) {
+  MEMORY_BASIC_INFORMATION mbi;
+  SIZE_T got = 0;
+  if (!NT_SUCCESS(NtQueryVirtualMemory(NtCurrentProcess(), (PVOID)pc, 0 /* MemoryBasicInformation */, &mbi, sizeof(mbi), &got))) return 0;
+  return mbi.State == MEM_COMMIT && (mbi.Protect & 0xF0 /* PAGE_EXECUTE, _READ, _READWRITE, _WRITECOPY */) != 0 && !(mbi.Protect & 0x100 /* PAGE_GUARD */);
+}
+
+/* The return addresses of the callers of the function that called this one (the return address into that function and `skip` more are left out), by the unwind information, as Windows'
+ * RtlWalkFrameChain finds them: the walk ends at a return address of 0, at a frame outside the thread's stack, and at a frame that has no unwind information - that
+ * return address itself is still reported if it is code, but nothing beyond it (a frame without unwind information cannot be taken apart). The callbacks of
+ * RtlInstallFunctionTableCallback are not asked. `hash` (if not NULL) is the sum of the addresses reported. */
+static __attribute__((noinline)) ULONG walk_frame_chain(ULONG skip, ULONG count, PVOID *frames, PULONG hash) {
   CONTEXT context;
-  DISPATCHER_CONTEXT dc;
-  RtlCaptureContext(&context);
-  ULONG got = 0, seen = 0;
-  if (hash) *hash = 0;
-  for (unsigned depth = 0; depth < MAX_FRAMES && context.Rip != 0 && got < count; ++depth) {
-    unwind_step(UNW_FLAG_NHANDLER, &dc, &context);
-    if (!stack_contains(dc.EstablisherFrame)) break;
-    if (seen++ < skip + 1) continue;
-    frames[got++] = (PVOID)context.Rip;
-    if (hash) *hash += (ULONG)context.Rip;
+  RtlCaptureContext(&context);      /* (in this function: the first step leaves it, the second its caller) */
+  ULONG got = 0, seen = 0, sum = 0;
+  skip += 1;
+  for (unsigned depth = 0; depth < MAX_FRAMES && got < count; ++depth) {
+    ULONG64 image = 0, frame = 0;
+    PVOID data = NULL;
+    const ULONG64 control_pc = depth ? context.Rip - 1 : context.Rip;      /* (a return address is one past its call) */
+    PRUNTIME_FUNCTION function = lookup_function(control_pc, &image, 0);
+    if (!function) break;
+    PEXCEPTION_ROUTINE handler = NULL;
+    if (RtlVirtualUnwind2(UNW_FLAG_NHANDLER, image, control_pc, function, &context, NULL, &data, &frame, NULL, NULL, NULL, &handler, 0)) break;
+    if (!context.Rip || !stack_contains(context.Rsp)) break;
+    const int unwindable = lookup_function(context.Rip - 1, &image, 0) != NULL;
+    if (!unwindable && !code_at(context.Rip)) break;
+    if (seen++ >= skip) {
+      frames[got++] = (PVOID)context.Rip;
+      sum += (ULONG)context.Rip;
+    }
+    if (!unwindable) break;
   }
+  if (hash) *hash = sum;
+  __asm__ volatile("" ::: "memory");      /* (no tail call into here from the exports: their own frame is the one left out) */
+  return got;
+}
+
+EXPORT USHORT NTAPI RtlCaptureStackBackTrace(ULONG skip, ULONG count, PVOID *frames, PULONG hash) {
+  const ULONG got = walk_frame_chain(skip, count, frames, hash);
+  __asm__ volatile("" ::: "memory");
   return (USHORT)got;
+}
+/* RtlWalkFrameChain(Callers, Count, Flags): the frames to skip are in bits 8 and up of the flags (RTL_STACK_WALKING_MODE_FRAMES_TO_SKIP_SHIFT); in user mode the
+ * stack walked is the user-mode one whatever RTL_WALK_USER_MODE_STACK says. */
+EXPORT ULONG NTAPI RtlWalkFrameChain(PVOID *callers, ULONG count, ULONG flags) {
+  const ULONG got = walk_frame_chain(flags >> 8, count, callers, NULL);
+  __asm__ volatile("" ::: "memory");
+  return got;
+}
+/* RtlGetCallersAddress(CallersAddress, CallersCaller): the return address into the caller of the function that called it, and the one above that; NULL where the
+ * stack has no more frames. */
+EXPORT void NTAPI RtlGetCallersAddress(PVOID *caller, PVOID *caller_of_caller) {
+  PVOID frames[2] = { NULL, NULL };
+  walk_frame_chain(1, 2, frames, NULL);      /* (the return address into the function that called this one is left out) */
+  __asm__ volatile("" ::: "memory");
+  if (caller) *caller = frames[0];
+  if (caller_of_caller) *caller_of_caller = frames[1];
 }
 
 /* ---- the C language handler (__try/__except/__finally of Microsoft and clang-style code) ------------------------------------------------------------- */

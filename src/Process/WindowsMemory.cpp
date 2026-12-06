@@ -813,6 +813,7 @@ uint32_t run_remote(Process& target, IProcessRuntime::RemoteOp& op) {
     case IProcessRuntime::RemoteOp::ProcessInfo: {
       op.address = 0;
       target.read_user_u64(target.gs_base() + 0x60, &op.address);      // TEB.ProcessEnvironmentBlock
+      op.wow64_peb = target.arch() == UserArch::X86_32 && op.address != 0 ? op.address + kWindowsPeb32Offset : 0;      // (the 32-bit PEB follows the PEB)
       for (uint32_t i = 0; i < 64; ++i) op.image[i] = target.image_information()[i];
       op.protect = target.priority_class;      // (the Win32 priority class)
       if (const Process::ThreadRecord* main_thread = target.find_thread(target.main_thread_id())) op.argument = main_thread->teb;      // (the TEB of its main thread)

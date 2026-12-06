@@ -30,6 +30,10 @@ namespace process {
 
 // Where the 32-bit TEB of a thread of a 32-bit program is, from its TEB (the one the services read): right after it, as under WoW64. It is the thread's FS base.
 inline constexpr uint64_t kWindowsTeb32Offset = 0x2000;
+// Where the 32-bit PEB of a 32-bit program is, from its (64-bit) PEB: the page after it, as under WoW64 (ProcessWow64Information gives its address). The
+// WOW64INFO follows it (at sizeof(PEB32), where RtlWow64GetSharedInfoProcess reads it).
+inline constexpr uint64_t kWindowsPeb32Offset = 0x1000;
+inline constexpr uint64_t kWindowsPeb32Size = 0x480;
 
 
 // Where the structures a Windows program expects to find ended up.

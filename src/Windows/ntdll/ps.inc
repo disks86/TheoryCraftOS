@@ -25,8 +25,8 @@
 EXPORT NTSTATUS NTAPI TcosCreateUserProcess(PHANDLE process, PHANDLE thread, PUNICODE_STRING image, PUNICODE_STRING command, PUNICODE_STRING cwd, PVOID environment, ULONG flags,
                                             PULONG process_id, PULONG thread_id, HANDLE std_in, HANDLE std_out, HANDLE std_err, PVOID startup) {
   enum { kMostInherited = 64 };      /* (the kernel takes no more) */
-  typedef struct { ULONG words[12]; HANDLE console; PUNICODE_STRING title, desktop; HANDLE parent; HANDLE *inherit_list; ULONG inherit_count, reserved; } Startup32;
-  struct { ULONG words[12]; ULONG64 console, title, desktop, parent, inherit_list; ULONG inherit_count, reserved; } wide_startup;
+  typedef struct { ULONG words[12]; HANDLE console; PUNICODE_STRING title, desktop; HANDLE parent; HANDLE *inherit_list; ULONG inherit_count, reserved; HANDLE debug_object; } Startup32;
+  struct { ULONG words[12]; ULONG64 console, title, desktop, parent, inherit_list; ULONG inherit_count, reserved; ULONG64 debug_object; } wide_startup;
   ULONG64 wide_list[kMostInherited];
   ULONG64 wide_process = 0, wide_thread = 0;
   UNICODE_STRING64 wide_image, wide_command, wide_cwd, wide_title, wide_desktop;
@@ -39,6 +39,7 @@ EXPORT NTSTATUS NTAPI TcosCreateUserProcess(PHANDLE process, PHANDLE thread, PUN
     wide_startup.title = wow_unicode_string(&wide_title, given->title);
     wide_startup.desktop = wow_unicode_string(&wide_desktop, given->desktop);
     wide_startup.parent = WOW_HANDLE(given->parent);
+    if (flags & 0x800) wide_startup.debug_object = WOW_HANDLE(given->debug_object);      /* (a debug object the process is attached to as it is made) */
     if (given->inherit_list && given->inherit_count) {
       if (given->inherit_count > kMostInherited) return (NTSTATUS)0xC000000Du;      /* STATUS_INVALID_PARAMETER */
       for (ULONG i = 0; i < given->inherit_count; ++i) wide_list[i] = WOW_HANDLE(given->inherit_list[i]);
@@ -65,7 +66,9 @@ typedef struct { ULONG_PTR Attribute; SIZE_T Size; ULONG_PTR Value; PSIZE_T Retu
 typedef struct { SIZE_T TotalLength; PS_ATTRIBUTE_ Attributes[1]; } PS_ATTRIBUTE_LIST_;
 
 /* NtCreateUserProcess(ProcessHandle, ThreadHandle, ProcessAccess, ThreadAccess, ProcessAttributes, ThreadAttributes, ProcessFlags, ThreadFlags, Parameters, CreateInfo, Attributes):
-   the image comes from the PS_ATTRIBUTE_IMAGE_NAME attribute (an NT path), the rest from the process parameters. Only a suspended first thread is made here. */
+   the image comes from the PS_ATTRIBUTE_IMAGE_NAME attribute (an NT path), the rest from the process parameters. Only a suspended first thread is made here. A
+   PS_ATTRIBUTE_DEBUG_OBJECT attaches the process to that debug object as it is made (its debugger also gets its children unless ProcessFlags has
+   PROCESS_CREATE_FLAGS_NO_DEBUG_INHERIT). */
 TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreateUserProcess)(PHANDLE process, PHANDLE thread, ULONG process_access, ULONG thread_access, PVOID process_attributes, PVOID thread_attributes,
                                           ULONG process_flags, ULONG thread_flags, RTL_USER_PROCESS_PARAMETERS *params, PVOID create_info, PS_ATTRIBUTE_LIST_ *attributes) {
   (void)process_access; (void)thread_access; (void)process_attributes; (void)thread_attributes; (void)create_info;
@@ -73,9 +76,14 @@ TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreateUserProcess)(PHANDL
   if (thread_flags & ~1u) return STATUS_INVALID_PARAMETER;      /* (only THREAD_CREATE_FLAGS_CREATE_SUSPENDED is taken at creation) */
   const WCHAR *path = NULL;
   SIZE_T chars = 0;
+  HANDLE debug_object = NULL;
   const SIZE_T count = attributes->TotalLength >= sizeof(SIZE_T) ? (attributes->TotalLength - sizeof(SIZE_T)) / sizeof(PS_ATTRIBUTE_) : 0;
   for (SIZE_T i = 0; i < count; ++i) {
     if ((attributes->Attributes[i].Attribute & 0xFFFF) == 5 /* PsAttributeImageName */) { path = (const WCHAR *)attributes->Attributes[i].Value; chars = attributes->Attributes[i].Size / 2; }
+    if ((attributes->Attributes[i].Attribute & 0xFFFF) == 1 /* PsAttributeDebugObject (PS_ATTRIBUTE_DEBUG_OBJECT) */) {
+      if (attributes->Attributes[i].Size != sizeof(HANDLE)) return STATUS_INVALID_PARAMETER;
+      debug_object = (HANDLE)attributes->Attributes[i].Value;
+    }
   }
   if (!path) return STATUS_INVALID_PARAMETER;
   RtlNormalizeProcessParams(params);
@@ -86,9 +94,15 @@ TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreateUserProcess)(PHANDL
   const RTL_USER_PROCESS_PARAMETERS *own = NtCurrentPeb()->ProcessParameters;
   PVOID environment = params->Environment ? params->Environment : own->Environment;
   ULONG pid = 0, tid = 0;
-  const ULONG nt_flags = ((thread_flags & 1) ? 1u : 0u) | ((process_flags & 4) ? 2u : 0u);      /* (suspended; PROCESS_CREATE_FLAGS_INHERIT_HANDLES) */
+  /* (suspended; PROCESS_CREATE_FLAGS_INHERIT_HANDLES; a debug object, with PROCESS_CREATE_FLAGS_NO_DEBUG_INHERIT) */
+  const ULONG nt_flags = ((thread_flags & 1) ? 1u : 0u) | ((process_flags & 4) ? 2u : 0u) | (debug_object ? 0x400u | 0x800u | ((process_flags & 2) ? 0x1000u : 0u) : 0u);
+  /* (the startup block of TcosCreateUserProcess, here only to name the debug object; the rest of it is empty: no console, title or desktop of its own) */
+  struct { ULONG words[12]; HANDLE console; PUNICODE_STRING title, desktop; HANDLE parent; HANDLE *inherit_list; ULONG inherit_count, reserved; HANDLE debug_object; } block;
+  memset(&block, 0, sizeof(block));
+  block.words[0] = sizeof(block);
+  block.debug_object = debug_object;
   return TcosCreateUserProcess(process, thread, &image, params->CommandLine.Buffer ? &params->CommandLine : NULL, params->CurrentDirectoryPath.Buffer ? &params->CurrentDirectoryPath : NULL,
-                               environment, nt_flags, &pid, &tid, NULL, NULL, NULL, NULL);
+                               environment, nt_flags, &pid, &tid, NULL, NULL, NULL, debug_object ? &block : NULL);
 }
 #ifdef __i386__      /* (the 64-bit ntdll.dll's Zw names are its Nt stubs: zw.inc) */
 EXPORT NTSTATUS NTAPI ZwCreateUserProcess(PHANDLE process, PHANDLE thread, ULONG pa, ULONG ta, PVOID po, PVOID to, ULONG pf, ULONG tf, RTL_USER_PROCESS_PARAMETERS *params, PVOID info, PS_ATTRIBUTE_LIST_ *attributes) {

@@ -296,6 +296,12 @@ EXPORT BOOL WINAPI TerminateProcess(HANDLE process, UINT code) {
   return NT_SUCCESS(status) ? TRUE : fail_nt(status);
 }
 EXPORT void WINAPI ExitThread(DWORD code) { RtlExitUserThread((NTSTATUS)code); }
+/* BaseThreadInitThunk(Reserved, StartAddress, Parameter): where ntdll's thread start (Kernel32ThreadInitThunkFunction) runs a new thread's function; its return value
+ * ends the thread. (A frame of its own between the function and ntdll, as stack walks on Windows see it.) */
+EXPORT void WINAPI BaseThreadInitThunk(DWORD reserved, LPTHREAD_START_ROUTINE start, LPVOID parameter) {
+  (void)reserved;
+  RtlExitUserThread((NTSTATUS)start(parameter));
+}
 EXPORT void WINAPI FatalExit(int code) { RtlExitUserProcess((NTSTATUS)code); }
 EXPORT HANDLE WINAPI GetCurrentProcess(void) { return NtCurrentProcess(); }
 EXPORT HANDLE WINAPI GetCurrentThread(void) { return NtCurrentThread(); }
@@ -1393,6 +1399,7 @@ EXPORT DWORD WINAPI TlsAlloc(void) {
 }
 EXPORT BOOL WINAPI TlsFree(DWORD index) {
   if (index >= 64 + 1024 || !tls_test(index)) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+  NtSetInformationThread(NtCurrentThread(), 10 /* ThreadZeroTlsCell */, &index, sizeof(index));      /* (the slot is 0 again in every thread, for whoever allocates it next) */
   tls_mark(index, 0);
   return TRUE;
 }
@@ -2651,12 +2658,15 @@ EXPORT BOOL WINAPI CreateProcessW(LPCWSTR application, LPWSTR command_line, LPSE
   const BOOL debug_start = (flags & (0x1 | 0x2) /* DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS */) != 0;
   if (debug_start && !NT_SUCCESS(DbgUiConnectToDbg())) { set_error(ERROR_ACCESS_DENIED); return FALSE; }
   const BOOL has_descriptors = (process_attributes && process_attributes->lpSecurityDescriptor) || (thread_attributes && thread_attributes->lpSecurityDescriptor);
-  ULONG nt_flags = ((flags & CREATE_SUSPENDED) || debug_start || has_descriptors ? 1 : 0) | (inherit_handles ? 2 : 0) | ((flags & 0x01000000 /* CREATE_BREAKAWAY_FROM_JOB */) ? 8 : 0);
+  ULONG nt_flags = ((flags & CREATE_SUSPENDED) || has_descriptors ? 1 : 0) | (inherit_handles ? 2 : 0) | ((flags & 0x01000000 /* CREATE_BREAKAWAY_FROM_JOB */) ? 8 : 0);
   /* the standard handles of the child: the ones of the startup information, none for a program without a console, or those of this program (the kernel decides which of them the
      child can have, by what it inherits) */
   HANDLE std_in, std_out, std_err;
   nt_flags |= 0x10;
-  if (debug_start) nt_flags |= 0x400;      /* (made to be debugged from the start: the kernel leaves PROCESS_PARAMS_IMAGE_KEY_MISSING out of its parameters) */
+  /* Made to be debugged from the start: the kernel attaches it to this thread's debug object as it makes it (as NtCreateUserProcess with PS_ATTRIBUTE_DEBUG_OBJECT does) and
+     leaves PROCESS_PARAMS_IMAGE_KEY_MISSING out of its parameters; with DEBUG_ONLY_THIS_PROCESS the debugger does not get its children
+     (PROCESS_CREATE_FLAGS_NO_DEBUG_INHERIT). */
+  if (debug_start) nt_flags |= 0x400 | 0x800 | ((flags & 0x2) ? 0x1000 : 0);
   if (startup && (startup->dwFlags & 0x100)) {
     nt_flags |= 4;
     std_in = startup->hStdInput;
@@ -2669,10 +2679,11 @@ EXPORT BOOL WINAPI CreateProcessW(LPCWSTR application, LPWSTR command_line, LPSE
   }
   /* the startup block of the kernel: size, STARTF_ flags, position, size, characters, fill, show, console flags, reserved; the console; the title and the desktop; the process
      that stands in for the parent (an attribute) and the handles that are inherited (an attribute) */
-  struct { ULONG words[12]; HANDLE console; PUNICODE_STRING title, desktop; HANDLE parent; HANDLE *inherit_list; ULONG inherit_count, reserved; } block;
+  struct { ULONG words[12]; HANDLE console; PUNICODE_STRING title, desktop; HANDLE parent; HANDLE *inherit_list; ULONG inherit_count, reserved; HANDLE debug_object; } block;
   UNICODE_STRING title_string, desktop_string;
   memset(&block, 0, sizeof(block));
   block.words[0] = sizeof(block);
+  if (debug_start) block.debug_object = DbgUiGetThreadDebugObject();
   if (startup) {
     block.words[1] = startup->dwFlags; block.words[2] = startup->dwX; block.words[3] = startup->dwY; block.words[4] = startup->dwXSize; block.words[5] = startup->dwYSize;
     block.words[6] = startup->dwXCountChars; block.words[7] = startup->dwYCountChars; block.words[8] = startup->dwFillAttribute; block.words[9] = startup->wShowWindow;
@@ -2734,13 +2745,7 @@ EXPORT BOOL WINAPI CreateProcessW(LPCWSTR application, LPWSTR command_line, LPSE
     OBJECT_ATTRIBUTES made = { sizeof(made), NULL, NULL, 0, thread_attributes->lpSecurityDescriptor, NULL };
     RtlTcosNewObjectSecurity(thread, &made, FALSE, 11 /* a thread */);
   }
-  if (has_descriptors && !(flags & CREATE_SUSPENDED) && !debug_start) NtResumeThread(thread, NULL);      /* (it was held until its descriptors were there) */
-  if (debug_start) {      /* attached before it runs its first instruction; its children too, unless DEBUG_ONLY_THIS_PROCESS */
-    const NTSTATUS attached = NtDebugActiveProcess(process, DbgUiGetThreadDebugObject());
-    if (NT_SUCCESS(attached) && (flags & 0x1) && !(flags & 0x2)) { ULONG inherit = 1; NtSetInformationProcess(process, 31, &inherit, sizeof(inherit)); }
-    if (!NT_SUCCESS(attached)) { NtTerminateProcess(process, 0); NtClose(process); NtClose(thread); fail_nt(attached); return FALSE; }
-    if (!(flags & CREATE_SUSPENDED)) { ULONG previous = 0; NtResumeThread(thread, &previous); }
-  }
+  if (has_descriptors && !(flags & CREATE_SUSPENDED)) NtResumeThread(thread, NULL);      /* (it was held until its descriptors were there) */
   if (information) {
     information->hProcess = process;
     information->hThread = thread;

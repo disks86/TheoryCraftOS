@@ -249,8 +249,6 @@ NT_SERVICE(NtQuerySystemInformationEx);
 NT_SERVICE(NtQueryValueKey);
 NT_SERVICE(NtQueryWnfStateData);
 NT_SERVICE(NtQueryWnfStateNameInformation);
-NT_SERVICE(NtQueueApcThreadEx);
-NT_SERVICE(NtQueueApcThreadEx2);
 NT_SERVICE(NtRaiseHardError);
 NT_SERVICE(NtReadOnlyEnlistment);
 NT_SERVICE(NtReadRequestData);

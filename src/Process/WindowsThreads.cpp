@@ -227,7 +227,7 @@ uint32_t suspend_thread_in(Process& target, uint64_t thread_id, uint64_t* previo
   Process::ThreadRecord* record = target.find_thread(thread_id);
   if (!record || !target.runtime()) return kInvalidHandle;
   if (record->finished) return 0xC000004Bu;      // STATUS_THREAD_IS_TERMINATING
-  if (record->suspend_count >= 127) return 0xC000004Cu;      // STATUS_SUSPEND_COUNT_EXCEEDED
+  if (record->suspend_count >= 127) return 0xC000004Au;      // STATUS_SUSPEND_COUNT_EXCEEDED
   *previous_count = uint32_t(record->suspend_count++);
   if (*previous_count == 0 && record->started) {
     target.runtime()->request_suspend(record->id);
@@ -446,15 +446,18 @@ uint32_t nt_suspend_thread(Process& p, const SyscallRequest& r) {
       IProcessRuntime::RemoteOp op;
       op.kind = IProcessRuntime::RemoteOp::SuspendThread;
       op.thread_id = remote_id;
-      const uint32_t status = p.runtime() ? p.runtime()->remote_operation(process_of_thread_id(remote_id), op) : kNotImplemented;
-      if (status == kSuccess && r.args[1] != 0 && !put32(p, r.args[1], uint32_t(op.size))) return kAccessViolation;
+      const uint64_t pid = process_of_thread_id(remote_id);
+      // (the main thread of a program made suspended that has not run counts that suspension too)
+      const uint32_t creation = remote_id == windows_main_thread_id(pid) && p.runtime() && p.runtime()->process_not_started(pid) ? 1 : 0;
+      const uint32_t status = p.runtime() ? p.runtime()->remote_operation(pid, op) : kNotImplemented;
+      if (status == kSuccess && r.args[1] != 0 && !put32(p, r.args[1], uint32_t(op.size) + creation)) return kAccessViolation;
       return status == 0xC000010Au ? 0xC000004Bu : status;
     }
   }
   Process::ThreadRecord* record = thread_of(p, r.args[0]);
   if (!record) return kInvalidHandle;
   if (record->finished) return 0xC000004Bu;      // STATUS_THREAD_IS_TERMINATING
-  if (record->suspend_count >= 127) return 0xC000004Cu;      // STATUS_SUSPEND_COUNT_EXCEEDED
+  if (record->suspend_count >= 127) return 0xC000004Au;      // STATUS_SUSPEND_COUNT_EXCEEDED
   const uint32_t previous = uint32_t(record->suspend_count++);
   if (previous == 0 && record->started && p.runtime()) {
     p.runtime()->request_suspend(record->id);
@@ -492,6 +495,18 @@ uint32_t nt_resume_thread(Process& p, const SyscallRequest& r) {
     op.thread_id = remote_id;
     const uint64_t pid = process_of_thread_id(remote_id);
     if (!p.runtime()) return kNotImplemented;
+    if (remote_id == windows_main_thread_id(pid) && p.runtime()->process_not_started(pid)) {
+      // A program made suspended that has not run: its main thread's count is that suspension and the ones added since (SuspendThread, a debugger's attach),
+      // and the creation's goes first - the program starts, and its thread stops before its first instruction while it is still suspended (see user_main).
+      // The previous count says both.
+      IProcessRuntime::RemoteOp thread_status;
+      thread_status.kind = IProcessRuntime::RemoteOp::ThreadStatus;
+      thread_status.thread_id = remote_id;
+      const uint32_t added = p.runtime()->remote_operation(pid, thread_status) == kSuccess ? thread_status.old_protect : 0;
+      const uint32_t previous = (p.runtime()->resume_process(pid) ? 1u : 0u) + added;
+      if (r.args[1] != 0 && !put32(p, r.args[1], previous)) return kAccessViolation;
+      return kSuccess;
+    }
     uint32_t status = p.runtime()->remote_operation(pid, op);
     uint64_t previous = op.size;
     if (remote_id == windows_main_thread_id(pid) && !(status == kSuccess && previous > 0)) {
@@ -550,7 +565,14 @@ uint32_t remote_get_context(Process& p, uint64_t pid, uint64_t tid, X86Context* 
   const bool still = debug_stopped_context(pid, tid, &ignored) || (p.runtime()->remote_operation(pid, state) == kSuccess && state.old_protect > 0);
   uint32_t status = p.runtime()->remote_operation(pid, op);
   *traits = op.type;
-  if (status != kSuccess && status != 0xC000000Du) return status;      // (a thread that is gone, or not to be had)
+  // A thread that is suspended but has not stopped yet (it was suspended a moment ago, or has just started: it stops at its next system call or timer tick)
+  // is waited for, as Windows' GetThreadContext waits for the suspension to take effect.
+  for (uint32_t waited = 0; status == 0xC0000001u && still && waited < 3000; ++waited) {
+    p.block_sleep(1000000);
+    status = p.runtime()->remote_operation(pid, op);
+    *traits = op.type;
+  }
+  if (status != kSuccess && status != 0xC000000Du) [[unlikely]] return status;      // (a thread that is gone, or not to be had)
   if (status == kSuccess && still) return status;
   IProcessRuntime::RemoteOp stop;
   stop.kind = IProcessRuntime::RemoteOp::SuspendThread;
@@ -695,7 +717,10 @@ uint32_t nt_queue_apc_thread_ex(Process& p, const SyscallRequest& r, bool with_f
   if (with_flags && !windowsabi::argument(p, r, 2, &flags)) return kAccessViolation;
   if (!windowsabi::argument(p, r, first, &routine) || !windowsabi::argument(p, r, first + 1, &a1) || !windowsabi::argument(p, r, first + 2, &a2) || !windowsabi::argument(p, r, first + 3, &a3))
     return kAccessViolation;
-  if (flags & ~uint64_t{1}) return 0xC00000EFu;      // STATUS_INVALID_PARAMETER_3
+  // (QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC and QUEUE_USER_APC_CALLBACK_DATA_CONTEXT; NtQueueApcThreadEx's reserve handle 1 is the first of them)
+  constexpr uint64_t kKnownFlags = Process::ThreadRecord::kApcSpecial | Process::ThreadRecord::kApcCallbackDataContext;
+  if (flags & ~kKnownFlags) [[unlikely]] return 0xC00000EFu;      // STATUS_INVALID_PARAMETER_3
+  if (!with_flags && r.args[1] == 1) flags = Process::ThreadRecord::kApcSpecial;
   Process::ThreadRecord* record = thread_of(p, r.args[0]);
   if (!record) return kInvalidHandle;
   const uint64_t reserve_handle = r.args[1];
@@ -708,24 +733,26 @@ uint32_t nt_queue_apc_thread_ex(Process& p, const SyscallRequest& r, bool with_f
   if (record->finished) { if (reserve) reserve_give_back(reserve); return 0xC0000001u; }
   Process::ThreadRecord::Apc apc{routine, a1, a2, a3};
   apc.reserve = reserve;
+  apc.flags = uint32_t(flags);
   if (!Process::queue_apc(*record, apc)) { if (reserve) reserve_give_back(reserve); return kInsufficientResources; }
   if (p.runtime()) p.runtime()->notify();
   if (ObjectManager* objects = system_objects()) objects->notify();
   return kSuccess;
 }
 
-// NtDequeueApc(PVOID Out): takes the oldest APC queued for the calling thread: four 64-bit numbers (routine, argument 1, 2, 3). STATUS_NO_MORE_ENTRIES if there is none. ntdll
-// builds NtTestAlert and the delivery after an alertable wait on it.
+// NtDequeueApc(PVOID Out, ULONG SpecialOnly): takes the APC that runs next for the calling thread - the oldest special user APC, else the oldest (with SpecialOnly, only a
+// special one): five 64-bit numbers (routine, argument 1, 2, 3, the QUEUE_USER_APC_FLAGS it was queued with). STATUS_NO_MORE_ENTRIES if there is none. ntdll delivers
+// the APCs it takes through KiUserApcDispatcher: after an alertable wait, in NtTestAlert, and a special one queued to the calling thread at once.
 uint32_t nt_dequeue_apc(Process& p, const SyscallRequest& r) {
   Process::ThreadRecord* record = thread_of(p, kCurrentThread);
-  if (!record) return kInvalidHandle;
+  if (!record) [[unlikely]] return kInvalidHandle;
   Process::ThreadRecord::Apc apc;
-  if (!Process::take_apc(*record, &apc)) return 0x8000001Au;
-  uint8_t out[32];
-  const uint64_t values[4] = {apc.routine, apc.a1, apc.a2, apc.a3};
-  for (uint32_t v = 0; v < 4; ++v) for (uint32_t b = 0; b < 8; ++b) out[v * 8 + b] = uint8_t(values[v] >> (8 * b));
-  if (!p.write_user(r.args[0], ConstByteView(out, 32))) {
-    Process::queue_apc(*record, apc);      // (it stays queued)
+  if (!Process::take_apc(*record, &apc, (r.args[1] & 0xFFFFFFFFu) != 0)) return 0x8000001Au;
+  uint8_t out[40];
+  const uint64_t values[5] = {apc.routine, apc.a1, apc.a2, apc.a3, apc.flags};
+  for (uint32_t v = 0; v < 5; ++v) for (uint32_t b = 0; b < 8; ++b) out[v * 8 + b] = uint8_t(values[v] >> (8 * b));
+  if (!p.write_user(r.args[0], ConstByteView(out, 40))) [[unlikely]] {
+    Process::untake_apc(*record, apc);      // (it stays queued, where it was)
     return kAccessViolation;
   }
   if (apc.reserve) reserve_give_back(apc.reserve);
@@ -826,7 +853,7 @@ uint32_t nt_query_information_thread(Process& p, const SyscallRequest& r) {
   {      // the fixed-size classes check the length (and ThreadHideFromDebugger the ReturnLength pointer) before the handle
     const uint32_t info_class = uint32_t(r.args[1]), length = uint32_t(r.args[3]);
     if (info_class == 17 && returned != 0 && !p.user_writable(returned, 4)) [[unlikely]] return kAccessViolation;
-    const uint32_t exact = info_class == 17 ? 1u : info_class == 9 ? 8u : (info_class == 12 || info_class == 20 || info_class == 33) ? 4u : 0u;
+    const uint32_t exact = info_class == 17 ? 1u : info_class == 9 ? 8u : (info_class == 12 || info_class == 20 || info_class == 33 || info_class == 35) ? 4u : 0u;
     if (exact != 0 && length != exact) [[unlikely]] return kInfoLengthMismatch;
   }
   uint64_t remote_id = 0;
@@ -1024,6 +1051,39 @@ uint32_t nt_set_information_thread(Process& p, const SyscallRequest& r) {
       if (in[8] != 0 || in[9] != 0) return kInvalidParameter;
       if (p.runtime() && (mask & ~p.runtime()->affinity(0))) p.runtime()->set_affinity(~uint64_t{0}, ~uint64_t{0});      // (a mask the process was not allowed: the process's own goes back to every processor)
       return p.runtime() && p.runtime()->set_affinity(record->id, mask) ? kSuccess : kInvalidParameter;
+    }
+    case 10: {     // ThreadZeroTlsCell: TLS slot `index` (a ULONG) becomes 0 in every thread of the process (TlsFree), the 64 of the TEB or the 1024 expansion slots
+      const uint32_t status = need(4);
+      if (status != kSuccess) [[unlikely]] return status;
+      const uint32_t index = in[0] | (uint32_t{in[1]} << 8) | (uint32_t{in[2]} << 16) | (uint32_t{in[3]} << 24);
+      constexpr uint32_t kTlsSlots = 64, kTlsExpansionSlots = 1024;
+      if (index >= kTlsSlots + kTlsExpansionSlots) [[unlikely]] return kInvalidParameter;
+      // (a 32-bit program's slots are those of the 32-bit TEB, 0x2000 after the 64-bit one: 4-byte slots at 0xE10, the expansion pointer at 0xF94)
+      const bool wow64 = p.arch() == UserArch::X86_32;
+      const uint64_t teb_offset = wow64 ? 0x2000 : 0, slots = wow64 ? 0xE10 : 0x1480, expansion = wow64 ? 0xF94 : 0x1780, slot_bytes = wow64 ? 4 : 8;
+      const uint8_t zero[8] = {};
+      for (uint32_t i = 0; i < Process::kMaxThreads; ++i) {
+        const Process::ThreadRecord* t = p.thread_at(i);
+        if (!t || !t->used || t->finished || t->teb == 0) continue;
+        const uint64_t teb = t->teb + teb_offset;
+        uint64_t at = 0;
+        if (index < kTlsSlots) {
+          at = teb + slots + uint64_t{index} * slot_bytes;
+        } else {
+          uint64_t table = 0;
+          if (wow64) {
+            uint8_t raw[4];
+            if (!p.read_user(teb + expansion, ByteView(raw, 4))) continue;
+            table = raw[0] | (uint64_t{raw[1]} << 8) | (uint64_t{raw[2]} << 16) | (uint64_t{raw[3]} << 24);
+          } else if (!p.read_user_u64(teb + expansion, &table)) {
+            continue;
+          }
+          if (table == 0) continue;      // (that thread never had expansion slots)
+          at = table + uint64_t{index - kTlsSlots} * slot_bytes;
+        }
+        (void)p.write_user(at, ConstByteView(zero, slot_bytes));      // (a thread whose expansion table the program freed has no slot to clear)
+      }
+      return kSuccess;
     }
     case 17: if (length != 0) return kInfoLengthMismatch; record->hidden_from_debugger = true; return kSuccess;
     case 0x80:     // this OS's own class: the thread's stack stays when the thread ends (the thread became a fiber, which another one may switch to after that)

@@ -317,6 +317,10 @@ class WindowsSyscalls final : public ISyscallInterface {
       case WindowsSyscallNumber::NtMapViewOfSectionEx: return windowsabi::nt_map_view_of_section_ex(process, r);
       case WindowsSyscallNumber::NtUnmapViewOfSection: return windowsabi::nt_unmap_view_of_section(process, r);
       case WindowsSyscallNumber::NtAreMappedFilesTheSame: return windowsabi::nt_are_mapped_files_the_same(process, r);
+      // NtCallbackReturn(Result, ResultLength, Status) ends a user-mode callback of the kernel (KiUserCallbackDispatcher). The window manager here calls window
+      // procedures from user32.dll itself and the kernel never calls into user mode that way, so a thread never has a callback to return from:
+      // STATUS_NO_CALLBACK_ACTIVE, what Windows says outside a callback.
+      case WindowsSyscallNumber::NtCallbackReturn: return 0xC0000258u;
       case WindowsSyscallNumber::NtFlushProcessWriteBuffers: if (process.runtime()) process.runtime()->flush_write_buffers(); return 0;
       case WindowsSyscallNumber::NtFlushVirtualMemory: return windowsabi::nt_flush_virtual_memory(process, r);
       case WindowsSyscallNumber::NtLockFile: return windowsabi::nt_lock_file(process, r);

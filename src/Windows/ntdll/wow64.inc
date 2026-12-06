@@ -76,9 +76,39 @@ NTSTATUS NTAPI RawNtWaitForMultipleObjects(ULONG count, const HANDLE *handles, U
   return wow_service(NT_SERVICE_NtWaitForMultipleObjects, v);
 }
 
-/* MEMORY_BASIC_INFORMATION (class 0) has pointer-sized fields; the other classes are passed as they are. */
+/* MEMORY_BASIC_INFORMATION (class 0) and MEMORY_SECTION_NAME (class 2) have pointer-sized fields; the other classes are passed as they are. */
 EXPORT NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process, PVOID address, ULONG information_class, PVOID buffer, SIZE_T size, PSIZE_T returned) {
   ULONG64 length = 0;
+  if (information_class == 2) {
+    /* MemoryMappedFilenameInformation: a MEMORY_SECTION_NAME, a UNICODE_STRING with the characters after it. The kernel's has the 16-byte UNICODE_STRING of
+     * x64, this one the 8-byte one: the kernel fills a buffer 8 bytes larger, whose size checks are then the same as for this one, and the name moves up. */
+    BYTE local[1024];
+    BYTE *wide = local;
+    PVOID allocated = NULL;
+    SIZE_T allocated_size = 0;
+    if (size > sizeof(local) - 8) {      /* (a long name: room for it outside the stack) */
+      allocated_size = size + 8;
+      const NTSTATUS made = NtAllocateVirtualMemory(NtCurrentProcess(), &allocated, 0, &allocated_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+      if (!NT_SUCCESS(made)) return made;
+      wide = allocated;
+    }
+    const ULONG64 v[6] = {WOW_HANDLE(process), WOW_POINTER(address), information_class, WOW_POINTER(wide), (ULONG64)size + 8, WOW_POINTER(&length)};
+    const NTSTATUS status = wow_service(NT_SERVICE_NtQueryVirtualMemory, v);
+    if (NT_SUCCESS(status)) {
+      const USHORT name_length = *(const USHORT *)wide, maximum = *(const USHORT *)(wide + 2);
+      UNICODE_STRING *out = buffer;
+      for (USHORT i = 0; i < maximum; ++i) ((BYTE *)buffer)[8 + i] = wide[16 + i];      /* (the characters and their terminator; the buffers are apart) */
+      out->Length = name_length;
+      out->MaximumLength = maximum;
+      out->Buffer = (PWSTR)((BYTE *)buffer + 8);
+    }
+    if (allocated) {
+      allocated_size = 0;
+      NtFreeVirtualMemory(NtCurrentProcess(), &allocated, &allocated_size, MEM_RELEASE);
+    }
+    if (returned && length >= 8) *returned = (SIZE_T)(length - 8);      /* (the size it takes here: 8 bytes less) */
+    return status;
+  }
   if (information_class != 0) {
     const ULONG64 v[6] = {WOW_HANDLE(process), WOW_POINTER(address), information_class, WOW_POINTER(buffer), size, WOW_POINTER(&length)};
     const NTSTATUS status = wow_service(NT_SERVICE_NtQueryVirtualMemory, v);
@@ -300,9 +330,11 @@ EXPORT NTSTATUS NTAPI NtQueryObject(HANDLE handle, ULONG information_class, PVOI
 
 /* ---- the start of a 32-bit process ------------------------------------------------------------------------------------------------------------------- */
 
-/* The kernel wrote the PEB, the process parameters and the loader lists as a 64-bit program reads them (it reads them itself). A 32-bit program - and
- * every line of these libraries, built for i386 - reads the 32-bit ones, which are made here, once, before anything looks: the first thread calls this
- * first thing. The strings stay where they are (below 4 GiB, like everything of this process); only the headers that point at them are new. */
+/* The kernel wrote the PEB, the process parameters and the loader lists as a 64-bit program reads them (it reads them itself), and, as under WoW64, the
+ * 32-bit PEB (the page after the PEB) and 32-bit process parameters with their own copies of the strings, which a 64-bit program looking at this one
+ * finds there. A 32-bit program - and every line of these libraries, built for i386 - reads the 32-bit ones; what they still lack is made here, once,
+ * before anything looks: the first thread calls this first thing. The loader lists are new (headers that point at the kernel's strings), and the parameters'
+ * numbers and handles are taken again from the 64-bit ones, which the system may have set after it wrote both (the standard handles of the child). */
 static ULONG64 wide_at(const BYTE *p) { return *(const ULONG64 *)p; }
 static void narrow_string(UNICODE_STRING *out, const BYTE *in) {
   out->Length = *(const USHORT *)in;
@@ -321,48 +353,33 @@ static void wow64_start_process(const BYTE *peb64) {
   }
   const SIZE_T entry_bytes = (sizeof(LDR_DATA_TABLE_ENTRY) + 15) & ~(SIZE_T)15;
   PVOID base = NULL;
-  SIZE_T size = 0x2000 + sizeof(PEB_LDR_DATA) + 16 + (SIZE_T)modules * entry_bytes;
+  SIZE_T size = sizeof(PEB_LDR_DATA) + 16 + (SIZE_T)modules * entry_bytes;
   if (NtAllocateVirtualMemory(NtCurrentProcess(), &base, 0, &size, 0x3000, 4) < 0) NtTerminateProcess(NtCurrentProcess(), (NTSTATUS)0xC0000017u);      /* MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE */
-  BYTE *block = (BYTE *)base;
-  PEB *peb = (PEB *)block;
-  RTL_USER_PROCESS_PARAMETERS *parameters = (RTL_USER_PROCESS_PARAMETERS *)(block + 0x1000);
-  PEB_LDR_DATA *ldr = (PEB_LDR_DATA *)(block + 0x2000);
+  PEB *peb = (PEB *)(peb64 + 0x1000);      /* the 32-bit PEB the kernel made */
+  BYTE *block = (BYTE *)peb;
+  PEB_LDR_DATA *ldr = (PEB_LDR_DATA *)base;
   LDR_DATA_TABLE_ENTRY *entries = (LDR_DATA_TABLE_ENTRY *)((BYTE *)ldr + ((sizeof(PEB_LDR_DATA) + 15) & ~(SIZE_T)15));
 
-  /* The PEB: what the structure names, then the fields programs read by their (x86) offsets. */
+  /* The PEB: what may have changed since the kernel wrote it (a debugger that attached before this ran). */
   peb->BeingDebugged = peb64[2];
-  peb->Mutant = (PVOID)(LONG_PTR)-1;
-  peb->ImageBaseAddress = (PVOID)(ULONG_PTR)wide_at(peb64 + 0x10);
-  *(ULONG *)(block + 0x64) = *(const ULONG *)(peb64 + 0xB8);       /* NumberOfProcessors */
   *(ULONG *)(block + 0x68) = *(const ULONG *)(peb64 + 0xBC);       /* NtGlobalFlag */
-  *(ULONG *)(block + 0xA4) = *(const ULONG *)(peb64 + 0x118);      /* OSMajorVersion */
-  *(ULONG *)(block + 0xA8) = *(const ULONG *)(peb64 + 0x11C);      /* OSMinorVersion */
-  *(USHORT *)(block + 0xAC) = *(const USHORT *)(peb64 + 0x120);    /* OSBuildNumber */
-  *(ULONG *)(block + 0xB0) = *(const ULONG *)(peb64 + 0x124);      /* OSPlatformId */
-  *(ULONG *)(block + 0x1D4) = *(const ULONG *)(peb64 + 0x2C0);     /* SessionId */
 
-  if (parameters64) {
-    parameters->MaximumLength = parameters->Length = sizeof(*parameters);
+  RTL_USER_PROCESS_PARAMETERS *parameters = peb->ProcessParameters;
+  if (parameters64 && parameters) {
     parameters->Flags = *(const ULONG *)(parameters64 + 0x08);
     parameters->ConsoleHandle = (HANDLE)(ULONG_PTR)wide_at(parameters64 + 0x10);
     parameters->ConsoleFlags = *(const ULONG *)(parameters64 + 0x18);
     parameters->StandardInput = (HANDLE)(ULONG_PTR)wide_at(parameters64 + 0x20);
     parameters->StandardOutput = (HANDLE)(ULONG_PTR)wide_at(parameters64 + 0x28);
     parameters->StandardError = (HANDLE)(ULONG_PTR)wide_at(parameters64 + 0x30);
-    narrow_string(&parameters->CurrentDirectoryPath, parameters64 + 0x38);
     parameters->CurrentDirectoryHandle = (HANDLE)(ULONG_PTR)wide_at(parameters64 + 0x48);
-    narrow_string(&parameters->DllPath, parameters64 + 0x50);
-    narrow_string(&parameters->ImagePathName, parameters64 + 0x60);
-    narrow_string(&parameters->CommandLine, parameters64 + 0x70);
+    if (!parameters->DllPath.Buffer) narrow_string(&parameters->DllPath, parameters64 + 0x50);
     parameters->Environment = (PVOID)(ULONG_PTR)wide_at(parameters64 + 0x80);
     const ULONG *numbers = (const ULONG *)(parameters64 + 0x88);      /* StartingX ... ShowWindowFlags */
     parameters->StartingX = numbers[0]; parameters->StartingY = numbers[1]; parameters->CountX = numbers[2]; parameters->CountY = numbers[3];
     parameters->CountCharsX = numbers[4]; parameters->CountCharsY = numbers[5]; parameters->FillAttribute = numbers[6];
     parameters->WindowFlags = numbers[7]; parameters->ShowWindowFlags = numbers[8];
-    narrow_string(&parameters->WindowTitle, parameters64 + 0xB0);
-    narrow_string(&parameters->DesktopInfo, parameters64 + 0xC0);
     *(SIZE_T *)((BYTE *)parameters + PARAMS_ENVIRONMENT_SIZE) = (SIZE_T)wide_at(parameters64 + 0x3F0);
-    peb->ProcessParameters = parameters;
   }
 
   if (ldr64) {

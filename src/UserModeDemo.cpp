@@ -5814,6 +5814,16 @@ bool run_wine_test_program(allocators::IAllocator& allocator) {
     // (explorer.exe stands for the shell program some tests load as a library from C:\Windows)
     // (iexplore.exe is the web browser the process tests start from its place in Program Files)
     if (test_name == StringView("iexplore.exe")) files.create_directory("/Windows/Program Files/Internet Explorer");
+    // (a file named syswow64-<name> is <name> in C:\Windows\SysWOW64: a 32-bit program a test starts)
+    const StringView wow64_prefix("syswow64-");
+    if (test_name.size() > wow64_prefix.size() && test_name.substr(0, wow64_prefix.size()) == wow64_prefix) {
+      files.create_directory("/Windows/Windows/SysWOW64");
+      extra.assign("/Windows/Windows/SysWOW64/");
+      extra.append(test_name.substr(wow64_prefix.size()));
+      if (files.open_file(extra.view(), filesystem::OpenMode::CreateTruncate, &f) == filesystem::Status::Ok) f->write(0, ConstByteView(tcos_wine_test_files[i].begin, static_cast<uint64_t>(tcos_wine_test_files[i].end - tcos_wine_test_files[i].begin)), &n);
+      f.reset();
+      continue;
+    }
     extra.assign(is_test ? "/Windows/Windows/Tests/" : test_name == StringView("iexplore.exe") ? "/Windows/Program Files/Internet Explorer/" : (test_name == StringView("explorer.exe") || test_name == StringView("regedit.exe")) ? "/Windows/Windows/" : "/Windows/Windows/System32/");
     extra.append(test_name);
     if (files.open_file(extra.view(), filesystem::OpenMode::CreateTruncate, &f) == filesystem::Status::Ok) f->write(0, ConstByteView(tcos_wine_test_files[i].begin, static_cast<uint64_t>(tcos_wine_test_files[i].end - tcos_wine_test_files[i].begin)), &n);

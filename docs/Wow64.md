@@ -33,8 +33,13 @@ loaders ask.
 
 **Two TEBs.** As under WoW64, a thread of a 32-bit program has the TEB the kernel's services use (64-bit layout, the GS base) and, 0x2000 bytes after
 it, the 32-bit TEB the program sees (the FS base). The kernel fills in what code may read before ntdll has run: the stack bounds, the ids, the self
-pointer, the exception chain's end, and the thread-local storage pointer. The 32-bit PEB, process parameters and loader lists are the 32-bit ntdll's
-to make, from the 64-bit ones.
+pointer, the exception chain's end, the thread-local storage pointer and the 32-bit PEB's address; the 64-bit TEB's `NT_TIB.ExceptionList` points at
+the 32-bit TEB and the 32-bit TEB's `GdiBatchCount` at the 64-bit one, as under WoW64. The kernel also writes, as Windows does, the **32-bit PEB** in the
+page after the PEB (`ProcessWow64Information` gives its address, so `IsWow64Process` answers for another process too), the **WOW64INFO** right after it
+(at `sizeof(PEB32)`, 0x480: the page size, `WOW64_CPUFLAGS_MSFT64`, the native and emulated machines; no cross-process work list, there being no
+emulator; `RtlWow64GetSharedInfoProcess` reads it) and **32-bit process parameters** with their own copies of the strings: a 64-bit program
+looking at a 32-bit one before it has run (Wine's wow64 test does) finds them all. The 32-bit ntdll makes the loader lists at its start and takes
+the parameters' handles and numbers again from the 64-bit ones.
 
 The 32-bit stack is the 32-bit TEB's (`StackBase`, `StackLimit`, `DeallocationStack`; a guard page that the stack grows into moves the 32-bit TEB's
 `StackLimit`), and the libraries read it there (`TEB_STACK_BASE` and its siblings in tcos_win.h). The 64-bit TEB's stack fields describe what

@@ -224,8 +224,10 @@ struct MappedPieces {
   void release(AddressSpace& space) { while (count > 0) { --count; space.unmap(base[count], size[count]); } }
 };
 
-LoadStatus map_pe_image_pieces(const exe::PeFile& pe, ConstByteView file, AddressSpace& space, uint64_t base, bool require_entry, LoadedImage* out, MappedPieces& pieces) {
-  const bool data_only_32bit = !pe.is_pe32_plus() && pe.machine() == 0x14C && !pe_image_contains_code(pe);      // (a 32-bit image with nothing to run can be mapped like data)
+LoadStatus map_pe_image_pieces(const exe::PeFile& pe, ConstByteView file, AddressSpace& space, uint64_t base, bool require_entry, LoadedImage* out, MappedPieces& pieces,
+                               bool foreign_view) {
+  // (a 32-bit image with nothing to run can be mapped like data; one with code too when it is only a view of an image section in a 64-bit program)
+  const bool data_only_32bit = !pe.is_pe32_plus() && pe.machine() == 0x14C && (foreign_view || !pe_image_contains_code(pe));
   // What runs in this address space: x86-64 code in a 64-bit program's, i386 code in a 32-bit program's.
   const bool runs_here = space.is_32bit() ? !pe.is_pe32_plus() && pe.machine() == exe::kPeMachineI386 : pe.is_pe32_plus() && pe.machine() == exe::kPeMachineAmd64;
   if (!runs_here && !data_only_32bit) [[unlikely]] return LoadStatus::Unsupported;
@@ -263,9 +265,9 @@ LoadStatus map_pe_image_pieces(const exe::PeFile& pe, ConstByteView file, Addres
 }
 }  // namespace
 
-LoadStatus map_pe_image(const exe::PeFile& pe, ConstByteView file, AddressSpace& space, uint64_t base, bool require_entry, LoadedImage* out) {
+LoadStatus map_pe_image(const exe::PeFile& pe, ConstByteView file, AddressSpace& space, uint64_t base, bool require_entry, LoadedImage* out, bool foreign_view) {
   MappedPieces pieces;
-  const LoadStatus status = map_pe_image_pieces(pe, file, space, base, require_entry, out, pieces);
+  const LoadStatus status = map_pe_image_pieces(pe, file, space, base, require_entry, out, pieces, foreign_view);
   if (status != LoadStatus::Ok) pieces.release(space);      // (what was mapped goes back: a failed load leaves nothing behind)
   return status;
 }
