@@ -1906,28 +1906,55 @@ EXPORT BOOL WINAPI K32GetPerformanceInfo(PVOID info, DWORD size) {
   p[11] = needed / sizeof(DWORD);                                        /* ProcessCount */
   return TRUE;
 }
-/* The file a view is of: a program image is known by the loader; a data view of a file is not reachable from here. */
+/* The file a view is of (an image, a view of a file's section), in the NT form "\Device\HarddiskVolume1\Windows\System32\ole32.dll": what the kernel reports
+   as MemoryMappedFilenameInformation, in this process or another. As on Windows the name is cut to `size` characters (ERROR_INSUFFICIENT_BUFFER, and then
+   without a terminator) and the count of characters copied is returned; memory that is not a view of a file fails with ERROR_INVALID_ADDRESS
+   (STATUS_INVALID_ADDRESS) and so on. */
 EXPORT DWORD WINAPI K32GetMappedFileNameW(HANDLE process, LPVOID address, LPWSTR name, DWORD size) {
-  MEMORY_BASIC_INFORMATION info;
-  if (!name || !VirtualQueryEx(process, address, &info, sizeof(info))) { if (!name) set_error(ERROR_INVALID_PARAMETER); return 0; }
-  if (info.Type != 0x1000000 /* MEM_IMAGE */) { set_error(1006 /* ERROR_FILE_INVALID: not a view of a file that can be named */); return 0; }
-  WCHAR path[MAX_PATH];
-  const DWORD n = K32GetModuleFileNameExW(process, (HMODULE)info.AllocationBase, path, MAX_PATH);
-  if (!n) { set_error(1006); return 0; }
-  static const WCHAR prefix[] = {'\\', 'D', 'e', 'v', 'i', 'c', 'e', '\\', 'H', 'a', 'r', 'd', 'd', 'i', 's', 'k', 'V', 'o', 'l', 'u', 'm', 'e', '1', 0};
-  const DWORD total = (DWORD)wcslen(prefix) + (n >= 2 && path[1] == ':' ? n - 2 : n);
-  if (size <= total) { if (size) { memcpy(name, prefix, (size - 1 < wcslen(prefix) ? size - 1 : wcslen(prefix)) * sizeof(WCHAR)); name[size - 1] = 0; } set_error(ERROR_INSUFFICIENT_BUFFER); return size; }
-  memcpy(name, prefix, wcslen(prefix) * sizeof(WCHAR));
-  memcpy(name + wcslen(prefix), path + (n >= 2 && path[1] == ':' ? 2 : 0), (n - (n >= 2 && path[1] == ':' ? 2 : 0) + 1) * sizeof(WCHAR));
-  return total;
+  if (size && !name) { set_error(ERROR_INVALID_PARAMETER); return 0; }
+  ULONG_PTR local[(16 + (MAX_PATH + 1) * sizeof(WCHAR)) / sizeof(ULONG_PTR) + 1];
+  UNICODE_STRING *section = (UNICODE_STRING *)local;      /* MEMORY_SECTION_NAME: a UNICODE_STRING, the characters after it */
+  SIZE_T needed = 0;
+  NTSTATUS status = NtQueryVirtualMemory(process, address, 2 /* MemoryMappedFilenameInformation */, local, sizeof(local), &needed);
+  void *big = NULL;
+  if (status == STATUS_BUFFER_OVERFLOW && needed > sizeof(local)) {      /* (a name longer than MAX_PATH) */
+    big = RtlAllocateHeap(heap(), 0, needed);
+    if (!big) { set_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    section = (UNICODE_STRING *)big;
+    status = NtQueryVirtualMemory(process, address, 2, big, needed, &needed);
+  }
+  if (!NT_SUCCESS(status)) {
+    if (big) RtlFreeHeap(heap(), 0, big);
+    set_error(RtlNtStatusToDosError(status));
+    return 0;
+  }
+  const DWORD length = section->Length / sizeof(WCHAR);
+  const DWORD copied = length < size ? length : size;
+  memcpy(name, section->Buffer, copied * sizeof(WCHAR));
+  if (length >= size) set_error(ERROR_INSUFFICIENT_BUFFER);
+  else name[length] = 0;
+  if (big) RtlFreeHeap(heap(), 0, big);
+  return copied;
 }
+/* The same in the ANSI code page: the name cut to size - 1 characters, always with a terminator; the length of the converted name is returned. */
 EXPORT DWORD WINAPI K32GetMappedFileNameA(HANDLE process, LPVOID address, LPSTR name, DWORD size) {
-  WCHAR wide[MAX_PATH + 32];
-  const DWORD n = K32GetMappedFileNameW(process, address, wide, MAX_PATH + 32);
+  if (size && !name) { set_error(ERROR_INVALID_PARAMETER); return 0; }
+  WCHAR wide[MAX_PATH + 1];
+  const DWORD n = K32GetMappedFileNameW(process, address, wide, MAX_PATH);
   if (!n) return 0;
-  const int bytes = WideCharToMultiByte(CP_ACP, 0, wide, (int)n + 1, name, (int)size, NULL, NULL);
-  if (!bytes) { set_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-  return (DWORD)bytes - 1;
+  wide[n] = 0;
+  if (!size) { set_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+  const int bytes = WideCharToMultiByte(CP_ACP, 0, wide, (int)n, NULL, 0, NULL, NULL);
+  const DWORD keep = (DWORD)bytes < size - 1 ? (DWORD)bytes : size - 1;
+  if (keep && !WideCharToMultiByte(CP_ACP, 0, wide, (int)n, name, (int)keep, NULL, NULL)) {      /* (the whole name does not fit: convert what does) */
+    char *whole = RtlAllocateHeap(heap(), 0, (SIZE_T)bytes);
+    if (!whole) { set_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    WideCharToMultiByte(CP_ACP, 0, wide, (int)n, whole, bytes, NULL, NULL);
+    memcpy(name, whole, keep);
+    RtlFreeHeap(heap(), 0, whole);
+  }
+  name[keep] = 0;
+  return (DWORD)bytes;
 }
 
 /* ---- processor state: CONTEXT with extended state, XSAVE features ---------------------------------------------------------------------------------------------------------- */

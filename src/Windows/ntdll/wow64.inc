@@ -76,9 +76,39 @@ NTSTATUS NTAPI RawNtWaitForMultipleObjects(ULONG count, const HANDLE *handles, U
   return wow_service(NT_SERVICE_NtWaitForMultipleObjects, v);
 }
 
-/* MEMORY_BASIC_INFORMATION (class 0) has pointer-sized fields; the other classes are passed as they are. */
+/* MEMORY_BASIC_INFORMATION (class 0) and MEMORY_SECTION_NAME (class 2) have pointer-sized fields; the other classes are passed as they are. */
 EXPORT NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process, PVOID address, ULONG information_class, PVOID buffer, SIZE_T size, PSIZE_T returned) {
   ULONG64 length = 0;
+  if (information_class == 2) {
+    /* MemoryMappedFilenameInformation: a MEMORY_SECTION_NAME, a UNICODE_STRING with the characters after it. The kernel's has the 16-byte UNICODE_STRING of
+     * x64, this one the 8-byte one: the kernel fills a buffer 8 bytes larger, whose size checks are then the same as for this one, and the name moves up. */
+    BYTE local[1024];
+    BYTE *wide = local;
+    PVOID allocated = NULL;
+    SIZE_T allocated_size = 0;
+    if (size > sizeof(local) - 8) {      /* (a long name: room for it outside the stack) */
+      allocated_size = size + 8;
+      const NTSTATUS made = NtAllocateVirtualMemory(NtCurrentProcess(), &allocated, 0, &allocated_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+      if (!NT_SUCCESS(made)) return made;
+      wide = allocated;
+    }
+    const ULONG64 v[6] = {WOW_HANDLE(process), WOW_POINTER(address), information_class, WOW_POINTER(wide), (ULONG64)size + 8, WOW_POINTER(&length)};
+    const NTSTATUS status = wow_service(NT_SERVICE_NtQueryVirtualMemory, v);
+    if (NT_SUCCESS(status)) {
+      const USHORT name_length = *(const USHORT *)wide, maximum = *(const USHORT *)(wide + 2);
+      UNICODE_STRING *out = buffer;
+      for (USHORT i = 0; i < maximum; ++i) ((BYTE *)buffer)[8 + i] = wide[16 + i];      /* (the characters and their terminator; the buffers are apart) */
+      out->Length = name_length;
+      out->MaximumLength = maximum;
+      out->Buffer = (PWSTR)((BYTE *)buffer + 8);
+    }
+    if (allocated) {
+      allocated_size = 0;
+      NtFreeVirtualMemory(NtCurrentProcess(), &allocated, &allocated_size, MEM_RELEASE);
+    }
+    if (returned && length >= 8) *returned = (SIZE_T)(length - 8);      /* (the size it takes here: 8 bytes less) */
+    return status;
+  }
   if (information_class != 0) {
     const ULONG64 v[6] = {WOW_HANDLE(process), WOW_POINTER(address), information_class, WOW_POINTER(buffer), size, WOW_POINTER(&length)};
     const NTSTATUS status = wow_service(NT_SERVICE_NtQueryVirtualMemory, v);
