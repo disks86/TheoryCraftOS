@@ -26,6 +26,7 @@
 #include "Process/Objects.hpp"
 #include "Process/WindowsException.hpp"
 #include "Process/WindowsStartup.hpp"
+#include "Process/WindowsMemory.hpp"
 
 namespace process::windowsabi {
 
@@ -82,26 +83,48 @@ static bool start_32bit_thread(Process& process, uint64_t teb, uint64_t stack_to
   return memory && windows_initial_stack_32(*memory, stack_top, static_cast<uint32_t>(start), static_cast<uint32_t>(argument), &ts->stack_pointer);
 }
 
-uint32_t create_thread_in(Process& target, uint64_t start, uint64_t argument_value, bool suspended, uint64_t stack_size, uint64_t* thread_id) {
+// The stack of a new thread from NtCreateThreadEx's StackSize (what it commits) and MaximumStackSize (what it reserves), 0 for the image's (SizeOfStackCommit,
+// SizeOfStackReserve): at least two pages committed; a commit as large as the reserve makes the reserve the commit rounded up to 1 MiB; the reserve is rounded up to the
+// allocation granularity. False for sizes no address space holds.
+static bool thread_stack_sizes(const Process& p, uint64_t commit, uint64_t reserve, WindowsThreadInput* in) {
+  constexpr uint64_t kMaxReserve = 1ull << 40, kMinCommit = 2 * AddressSpace::kPageSize, kMiB = 1ull << 20;
+  uint64_t image_reserve = 0, image_commit = 0;
+  for (uint32_t i = 0; i < 8; ++i) {      // SECTION_IMAGE_INFORMATION.MaximumStackSize, CommittedStackSize
+    image_reserve |= uint64_t{p.image_information()[16 + i]} << (8 * i);
+    image_commit |= uint64_t{p.image_information()[24 + i]} << (8 * i);
+  }
+  if (commit == 0) commit = image_commit;
+  if (reserve == 0) reserve = image_reserve != 0 ? image_reserve : p.thread_support().stack_bytes;
+  if (commit > kMaxReserve || reserve > kMaxReserve) [[unlikely]] return false;
+  commit = (commit + AddressSpace::kPageSize - 1) & ~(AddressSpace::kPageSize - 1);
+  commit = commit < kMinCommit ? kMinCommit : commit;
+  if (commit >= reserve) reserve = (commit + kMiB - 1) & ~(kMiB - 1);
+  in->stack_bytes = (reserve + AddressSpace::kWindowsGranularity - 1) & ~(AddressSpace::kWindowsGranularity - 1);
+  in->stack_commit = commit;
+  return true;
+}
+
+uint32_t create_thread_in(Process& target, uint64_t start, uint64_t argument_value, bool suspended, uint64_t commit, uint64_t reserve, uint64_t address_limit, uint64_t* thread_id) {
   IProcessRuntime* runtime = target.runtime();
   AddressSpace* space = target.address_space();
   const Process::ThreadSupport& support = target.thread_support();
   if (!runtime || !space || support.start_thunk == 0) return kNotImplemented;      // not a Windows program with threads
   if (start == 0 || start >= 0x0000800000000000ull) return kInvalidParameter;
+  WindowsThreadInput in;
+  if (!thread_stack_sizes(target, commit, reserve, &in)) [[unlikely]] return kInvalidParameter;
+  in.address_limit = address_limit;
   Process::ThreadRecord* record = target.add_thread(target.next_thread_id());
   if (!record) return kInsufficientResources;
   const uint64_t id = record->id;
-  WindowsThreadInput in;
   in.peb = support.peb;
   in.process_id = target.id();
   in.thread_id = id;
-  in.stack_bytes = stack_size ? stack_size : support.stack_bytes;
   for (uint32_t i = 0; i < support.tls_count; ++i) in.tls[i] = support.tls[i];
   in.tls_count = support.tls_count;
   WindowsThread thread;
   if (build_windows_thread(*space, in, &thread) != LoadStatus::Ok) {
     record->used = false;
-    return kInsufficientResources;
+    return in.address_limit != 0 ? 0xC0000017u : kInsufficientResources;      // (STATUS_NO_MEMORY: nothing free below the zero bits' limit)
   }
   record->teb = thread.teb;
   record->start_address = start;
@@ -240,6 +263,10 @@ uint32_t nt_create_thread_ex(Process& p, const SyscallRequest& r) {
   if (!windowsabi::argument(p, r, 4, &start) || !windowsabi::argument(p, r, 5, &argument_value) || !windowsabi::argument(p, r, 6, &flags) || !windowsabi::argument(p, r, 8, &stack_size) ||
       !windowsabi::argument(p, r, 9, &max_stack))
     return kAccessViolation;
+  uint64_t address_limit = 0, zero_bits = 0;
+  if (!windowsabi::argument(p, r, 7, &zero_bits)) [[unlikely]] return kAccessViolation;
+  const uint32_t limited = windowsabi::zero_bits_limit(zero_bits, &address_limit);      // ZeroBits: where the stack may lie
+  if (limited != kSuccess) [[unlikely]] return limited;
   IProcessRuntime* runtime = p.runtime();
   AddressSpace* space = p.address_space();
   const Process::ThreadSupport& support = p.thread_support();
@@ -256,7 +283,8 @@ uint32_t nt_create_thread_ex(Process& p, const SyscallRequest& r) {
       if (exited) return 0xC000010Au;      // STATUS_PROCESS_IS_TERMINATING
       IProcessRuntime::RemoteOp op;
       op.kind = IProcessRuntime::RemoteOp::CreateThread;
-      op.address = start; op.argument = argument_value; op.suspended = (flags & kCreateSuspended) != 0; op.stack_size = stack_size ? stack_size : max_stack;
+      op.address = start; op.argument = argument_value; op.suspended = (flags & kCreateSuspended) != 0;
+      op.stack_size = stack_size; op.size = max_stack; op.done = address_limit;      // (commit, reserve and the zero bits' limit: see run_remote)
       const uint32_t status = runtime->remote_operation(pid, op);
       if (status != kSuccess) [[unlikely]] return status;
       const ObjectManager::Created c = objects->create_process(op.thread_id);      // (an object that is signalled when the thread ends; see ObjectManager::process_exited)
@@ -272,20 +300,21 @@ uint32_t nt_create_thread_ex(Process& p, const SyscallRequest& r) {
     }
   }
   if (start == 0 || start >= 0x0000800000000000ull) return kInvalidParameter;
+  WindowsThreadInput in;
+  if (!thread_stack_sizes(p, stack_size, max_stack, &in)) [[unlikely]] return kInvalidParameter;
+  in.address_limit = address_limit;
   Process::ThreadRecord* record = p.add_thread(p.next_thread_id());
   if (!record) return kInsufficientResources;
   const uint64_t id = record->id;
-  WindowsThreadInput in;
   in.peb = support.peb;
   in.process_id = p.id();
   in.thread_id = id;
-  in.stack_bytes = stack_size ? stack_size : max_stack ? max_stack : support.stack_bytes;
   for (uint32_t i = 0; i < support.tls_count; ++i) in.tls[i] = support.tls[i];
   in.tls_count = support.tls_count;
   WindowsThread thread;
   if (build_windows_thread(*space, in, &thread) != LoadStatus::Ok) {
     record->used = false;
-    return kInsufficientResources;
+    return in.address_limit != 0 ? 0xC0000017u : kInsufficientResources;      // (STATUS_NO_MEMORY: nothing free below the zero bits' limit)
   }
   const int64_t slot = p.files().open_token(DescriptorKind::Thread, id);
   const uint64_t handle = slot < 0 ? 0 : (uint64_t(slot) + 1) * 4;

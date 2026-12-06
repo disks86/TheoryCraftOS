@@ -1482,129 +1482,272 @@ uint32_t nt_query_directory_object(Process& p, const SyscallRequest& r) {
 
 namespace {
 
-// A view of an image section: the PE file laid out as the loader would, at its preferred base if that is free, else somewhere else with its relocations applied (then the answer
-// is STATUS_IMAGE_NOT_AT_BASE, a success). Every view has pages of its own, copy-on-write where the sections are writable.
-uint32_t map_image_view(Process& p, const SyscallRequest& r, uint32_t section_id, uint64_t size_at, const uint8_t* file_bytes, uint64_t file_size) {
-  AddressSpace* space = p.address_space();
-  exe::PeFile pe(p.files().allocator());
-  if (!pe.parse(ConstByteView(file_bytes, file_size)) || !pe.is_pe32_plus()) return 0xC000007Bu;
-  uint64_t base = 0, rounded = 0;
-  if (size_at == 0 || !p.read_user_u64(r.args[2], &base)) return kAccessViolation;
-  if (!AddressSpace::round_up(pe.size_of_image(), &rounded) || rounded == 0) return 0xC000007Bu;
-  uint64_t chosen = base;
-  bool moved = false;
+constexpr uint32_t kStatusMappedAlignment = 0xC0000220u, kStatusInvalidParameter4 = 0xC00000F2u, kStatusInvalidParameter9 = 0xC00000F7u, kStatusNoMemory = 0xC0000017u,
+                   kStatusImageNotAtBase = 0x40000003u, kStatusNotSupported = 0xC00000BBu;
+constexpr uint64_t kViewGranularity = 0x10000, kUserLimit64 = 0x00007FFFFFFF0000ull;      // (lpMaximumApplicationAddress + 1)
+
+// Where a view goes when the system chooses: the lowest free place on the allocation granularity (64 KiB) - a 32-bit program's from the bottom up, a 64-bit program's from
+// the views' own area up - or with MEM_TOP_DOWN the highest; at or above `low` and below `high` (the zero bits' limit, or the address requirements of
+// NtMapViewOfSectionEx) when they are given.
+bool choose_view_place(AddressSpace& space, uint64_t bytes, uint64_t high, uint64_t low, bool top_down, uint64_t* out) {
+  const uint64_t top = space.is_32bit() ? AddressSpace::kWindowsHighest32 : kUserLimit64;
+  const uint64_t bottom = low > AddressSpace::kWindowsLowest ? low : AddressSpace::kWindowsLowest;
+  if (high != 0 || low != 0 || top_down || space.is_32bit()) return space.find_free_in(bytes, bottom, high != 0 && high < top ? high : top, kViewGranularity, top_down, out);
+  return space.find_free_in(bytes, 0x00007FF500000000ull, top, kViewGranularity, false, out) || space.find_free_in(bytes, AddressSpace::kWindowsLowest, top, kViewGranularity, false, out);
+}
+
+// A view of an image section: the PE file laid out as the loader would. The contents are those of the image relocated for the section's base (Windows relocates an image
+// section once: for the base of its first view, or where that image is loaded already - `loaded_base`, see nt_map_view_of_section); the view goes to the preferred base if
+// that is free, else somewhere else. A view at another place than the section's base keeps those contents and is STATUS_IMAGE_NOT_AT_BASE (a success: the loader relocates
+// it), as is one that leaves out the start of the image: `offset` (on the 64 KiB granularity) makes the view show the image from there on. Every view has pages of its own,
+// copy-on-write where the sections are writable.
+uint32_t map_image_in(Process& target, uint32_t section_id, uint64_t offset, uint64_t* base_io, uint64_t* size_out, uint64_t high, uint64_t low, bool top_down, uint64_t loaded_base) {
+  ObjectManager* objects = system_objects();
+  AddressSpace* space = target.address_space();
+  ObjectManager::SectionInfo info;
+  uint8_t* file_bytes = nullptr;
+  uint64_t stored = 0;
+  SharedMemory* owner = nullptr;
+  if (!objects || !space) [[unlikely]] return kNotImplemented;
+  if (!objects->section_info(section_id, &info) || !objects->section_memory(section_id, &file_bytes, &stored, &owner)) [[unlikely]] return kInvalidHandle;
+  const uint64_t file_size = info.size;
+  exe::PeFile pe(target.files().allocator());
+  if (!pe.parse(ConstByteView(file_bytes, file_size)) || !pe.is_pe32_plus()) [[unlikely]] return 0xC000007Bu;
+  uint64_t rounded = 0;
+  if (!AddressSpace::round_up(pe.size_of_image(), &rounded) || rounded == 0) [[unlikely]] return 0xC000007Bu;
+  // A partial view: the section was made smaller than the image (its maximum size), or the caller asked for fewer bytes; the view ends there.
+  uint64_t limit = rounded, wanted = 0;
+  if (info.reported_size != 0 && info.reported_size < rounded && AddressSpace::round_up(info.reported_size, &limit) && limit > rounded) limit = rounded;
+  if (offset >= limit) [[unlikely]] return kInvalidParameter;
+  uint64_t length = limit - offset;
+  if (*size_out != 0 && AddressSpace::round_up(*size_out, &wanted) && wanted < length) length = wanted;
+  const uint64_t base = *base_io;
+  uint64_t chosen = base != 0 ? base - offset : 0;
   if (base != 0) {
-    if (base % 65536 != 0) return kInvalidParameter;
-    moved = base != pe.image_base();
+    if (base % kViewGranularity != 0 || base < offset) [[unlikely]] return kInvalidParameter;
   } else {
     chosen = pe.image_base();
-    if (chosen == 0 || chosen % 65536 != 0 || chosen >= AddressSpace::kUserTop || !space->find_free(rounded, chosen, &chosen) || chosen != pe.image_base()) {
-      uint64_t hint = 0x00007FF500000000ull, at = 0;
-      if (space->is_32bit()) {      // (a 32-bit program's moved image from the top down, as Windows places them: the middle of its 2 GiB stays free)
-        if (!space->find_free_windows32(rounded, true, &at)) return kNoResources;
-      } else {
-        for (uint32_t attempt = 0; attempt < 64; ++attempt) {      // a place that is free and on a 64 KiB boundary
-          if (!space->find_free(rounded, hint, &at)) return kNoResources;
-          const uint64_t aligned = (at + 0xFFFF) & ~uint64_t{0xFFFF};
-          if (aligned == at) break;
-          hint = aligned;
-        }
-      }
-      if (at % 65536 != 0) return kNoResources;
+    const bool fits = chosen != 0 && chosen % kViewGranularity == 0 && chosen < AddressSpace::kUserTop && chosen >= low && (high == 0 || (chosen < high && rounded <= high - chosen)) &&
+                      offset == 0 && space->find_free(rounded, chosen, &chosen) && chosen == pe.image_base();
+    if (!fits) {
+      // (a 32-bit program's moved image from the top down, as Windows places them: the middle of its 2 GiB stays free)
+      uint64_t at = 0;
+      if (!choose_view_place(*space, rounded, high, low, top_down || space->is_32bit() || high != 0, &at)) [[unlikely]] return high != 0 || low != 0 ? kStatusNoMemory : kNoResources;
       chosen = at;
-      moved = true;
     }
   }
-  if (moved && (!pe.relocations_ok() || (pe.relocations().count() == 0 && !(pe.dll_characteristics() & 0x40)))) return kStatusConflictingAddresses;      // it cannot be moved
+  const bool moved = chosen != pe.image_base();
+  const bool dynamic_base = (pe.dll_characteristics() & 0x40) != 0;
+  if (moved && (!pe.relocations_ok() || (pe.relocations().count() == 0 && !dynamic_base))) [[unlikely]] return kStatusConflictingAddresses;      // it cannot be moved
+  // An image that is not linked for dynamic base keeps the contents of the file (its relocations are left to the loader); one that is, those for the section's base.
+  uint64_t relocated_for = pe.image_base();
+  if (dynamic_base) (void)objects->section_image_base(section_id, loaded_base != 0 ? loaded_base : chosen, &relocated_for);
   LoadedImage image;
   const LoadStatus loaded = map_pe_image(pe, ConstByteView(file_bytes, file_size), *space, chosen, false, &image);
-  if (loaded != LoadStatus::Ok) {
+  if (loaded != LoadStatus::Ok) [[unlikely]] {
     space->unmap_allocation(chosen);
     return loaded == LoadStatus::OutOfMemory ? kNoResources : (loaded == LoadStatus::Malformed ? kStatusConflictingAddresses : 0xC000007Bu);
   }
-  // An image that is not linked for dynamic base is mapped where there is room without its relocations being applied (Windows leaves it as the file has it).
-  if (moved && (pe.dll_characteristics() & 0x40) && !apply_relocations(*space, pe, chosen, chosen - pe.image_base())) { space->unmap(chosen, rounded); return 0xC000007Bu; }
+  if (relocated_for != pe.image_base()) {
+    if (!apply_relocations(*space, pe, chosen, relocated_for - pe.image_base())) [[unlikely]] {
+      space->unmap_allocation(chosen);
+      return 0xC000007Bu;
+    }
+    record_image_base(*space, chosen, relocated_for);
+  }
   describe_image_pages(*space, pe, chosen);
-  if (moved && (pe.dll_characteristics() & 0x40)) record_image_base(*space, chosen);
-  if (!p.write_user_u64(r.args[2], chosen) || !p.write_user_u64(size_at, rounded)) { space->unmap_allocation(chosen); return kAccessViolation; }
-  // The first view of an image that may be moved (dynamic base) is simply a success wherever it lands; any other that is not at the preferred base says so.
-  const bool seen_before = system_objects()->section_note_image_view(section_id);
-  return moved && (seen_before || !(pe.dll_characteristics() & 0x40)) ? 0x40000003u : kSuccess;      // STATUS_IMAGE_NOT_AT_BASE
+  // (the pieces before the offset and after the end of a partial view go; what is left is still one image)
+  if ((offset != 0 && !space->unmap(chosen, offset)) || (offset + length < rounded && !space->unmap(chosen + offset + length, rounded - offset - length))) [[unlikely]] {
+    space->unmap_allocation(chosen);
+    return kNoResources;
+  }
+  *base_io = chosen + offset;
+  *size_out = length;
+  return chosen != relocated_for || offset != 0 ? kStatusImageNotAtBase : kSuccess;
 }
 
-}  // namespace
+// Where the image file behind section `id` is loaded already in process `pid` (its module of the same file name): the base an image section of that file is relocated for.
+// 0 if it is not loaded there (or the section is not an image's).
+uint64_t loaded_image_base(Process& p, uint64_t pid, uint32_t id) {
+  ObjectManager* objects = system_objects();
+  IProcessRuntime* runtime = p.runtime();
+  ObjectManager::SectionInfo info;
+  char file[40];
+  if (!objects || !runtime || !objects->section_info(id, &info) || !(info.attributes & 0x1000000u) || !objects->section_file_name(id, file)) return 0;
+  constexpr uint32_t kMaxModules = 64;
+  IProcessRuntime::ModuleEntry modules[kMaxModules];
+  const uint32_t count = runtime->list_modules(pid, modules, kMaxModules);
+  for (uint32_t i = 0; i < count && i < kMaxModules; ++i) {
+    const char* name = modules[i].name;
+    uint32_t start = 0, length = 0;
+    while (length < sizeof modules[i].name && name[length]) {
+      if (name[length] == '/' || name[length] == '\\') start = length + 1;
+      ++length;
+    }
+    uint32_t k = 0;
+    bool same = true;
+    for (; start + k < length && file[k]; ++k) {
+      const char c = name[start + k];
+      same &= char(c >= 'A' && c <= 'Z' ? c + 32 : c) == file[k];
+    }
+    if (same && start + k == length && file[k] == 0) return modules[i].base;
+  }
+  return 0;
+}
 
-// NtMapViewOfSection(Section, Process, PVOID* BaseAddress, ULONG_PTR ZeroBits, SIZE_T CommitSize, PLARGE_INTEGER SectionOffset, PSIZE_T ViewSize, SECTION_INHERIT, ULONG AllocationType,
-// ULONG Protect)
-uint32_t nt_map_view_of_section(Process& p, const SyscallRequest& r) {
-  uint64_t commit = 0, offset_at = 0, size_at = 0, inherit = 0, type = 0, protect = 0;
-  if (!argument(p, r, 4, &commit) || !argument(p, r, 5, &offset_at) || !argument(p, r, 6, &size_at) || !argument(p, r, 7, &inherit) || !argument(p, r, 8, &type) || !argument(p, r, 9, &protect))
-    return kAccessViolation;
+// Where a view may go: the zero bits' limit (`high`, 0 for none) and the address requirements of NtMapViewOfSectionEx (`low`, `high`).
+struct ViewLimits {
+  uint64_t high = 0, low = 0;
+  bool extended = false;      // (NtMapViewOfSectionEx: its errors are STATUS_INVALID_PARAMETER)
+};
+
+// What NtMapViewOfSection and NtMapViewOfSectionEx share: the section `section` mapped into `process_handle` at *base_at, from *offset_at (0: no offset), *size_at bytes.
+uint32_t map_view_common(Process& p, uint64_t section, uint64_t process_handle, uint64_t base_at, uint64_t offset_at, uint64_t size_at, uint64_t type, uint64_t protect, const ViewLimits& limits) {
   ObjectManager* objects = system_objects();
   AddressSpace* space = p.address_space();
-  if (!objects || !space) return kNotImplemented;
+  if (!objects || !space) [[unlikely]] return kNotImplemented;
   bool remote = false;
-  uint64_t pid = 0;
-  if (!names_own_process(p, r.args[1])) {      // a process this one started (or another running program)
+  uint64_t pid = p.id();
+  if (!names_own_process(p, process_handle)) {      // a process this one started (or another running program)
     bool exited = false;
     uint32_t code = 0;
-    if (!process_handle_info(p, r.args[1], &exited, &code, &pid)) return kInvalidHandle;
-    if (exited) return 0xC000010Au;      // STATUS_PROCESS_IS_TERMINATING
-    if (!p.runtime()) return kNotImplemented;
+    if (!process_handle_info(p, process_handle, &exited, &code, &pid)) [[unlikely]] return kInvalidHandle;
+    if (exited) [[unlikely]] return 0xC000010Au;      // STATUS_PROCESS_IS_TERMINATING
+    if (!p.runtime()) [[unlikely]] return kNotImplemented;
     remote = true;
   }
-  const uint32_t id = object_of(p, r.args[0], DescriptorKind::Section);
-  if (!id) return kInvalidHandle;
+  const uint32_t id = object_of(p, section, DescriptorKind::Section);
+  if (!id) [[unlikely]] return kInvalidHandle;
   ObjectManager::SectionInfo info;
   uint8_t* storage = nullptr;
   uint64_t rounded = 0;
   SharedMemory* owner = nullptr;
-  if (!objects->section_info(id, &info) || !objects->section_memory(id, &storage, &rounded, &owner)) return kInvalidHandle;
+  if (!objects->section_info(id, &info) || !objects->section_memory(id, &storage, &rounded, &owner)) [[unlikely]] return kInvalidHandle;
   bool copy = false, valid = false;
   const uint32_t view_page = uint32_t(protect) ? uint32_t(protect) : kPageReadWrite;
-  const uint8_t prot = protection_of_page(view_page, &copy, &valid);
-  if (!valid) return kInvalidParameter;
+  (void)protection_of_page(view_page, &copy, &valid);
+  if (!valid) [[unlikely]] return kInvalidParameter;
   {      // what the view may do must be allowed by the section; a view that cannot be touched needs read access to the section
     const uint8_t wanted = page_access(view_page) ? page_access(view_page) : uint8_t{1};
-    if (wanted & ~page_access(info.page ? info.page : kPageReadWrite)) return 0xC0000022u;      // STATUS_ACCESS_DENIED: the section was not opened for that
+    if (wanted & ~page_access(info.page ? info.page : kPageReadWrite)) [[unlikely]] return 0xC0000022u;      // STATUS_ACCESS_DENIED: the section was not opened for that
     uint64_t handle_slot = 0;
-    const uint32_t denied = slot_of(r.args[0], &handle_slot) ? p.files().denied_access(handle_slot) : 0;
+    const uint32_t denied = slot_of(section, &handle_slot) ? p.files().denied_access(handle_slot) : 0;
     constexpr uint32_t kSectionMapWrite = 2, kSectionMapRead = 4, kSectionMapExecute = 8;
-    if (((wanted & 1) && !(wanted & 2) && (denied & kSectionMapRead)) || ((wanted & 2) && (denied & kSectionMapWrite)) || ((wanted & 4) && (denied & kSectionMapExecute) && (denied & 0x20))) return 0xC0000022u;
+    if (((wanted & 1) && !(wanted & 2) && (denied & kSectionMapRead)) || ((wanted & 2) && (denied & kSectionMapWrite)) || ((wanted & 4) && (denied & kSectionMapExecute) && (denied & 0x20))) [[unlikely]]
+      return 0xC0000022u;
   }
-  if (info.attributes & 0x1000000u) {
-    if (remote) return kNotImplemented;
-    const uint32_t mapped = map_image_view(p, r, id, size_at, storage, info.size);
-    uint64_t at = 0;
-    char file[40];
-    if ((mapped == kSuccess || mapped == 0x40000003u) && objects->section_file_name(id, file) && p.read_user_u64(r.args[2], &at)) p.note_view_file(at, file);
-    return mapped;
-  }
+  constexpr uint32_t kMemTopDown = 0x100000, kAtRoundToPage = 0x40000000;
+  if (type & kAtRoundToPage) [[unlikely]] return limits.extended ? kInvalidParameter : kStatusInvalidParameter9;      // (a 32-bit program's only)
   uint64_t offset = 0, view = 0, base = 0;
-  if (offset_at != 0 && !p.read_user_u64(offset_at, &offset)) return kAccessViolation;
-  if (size_at == 0 || !p.read_user_u64(size_at, &view) || !p.read_user_u64(r.args[2], &base)) return kAccessViolation;
+  if (offset_at != 0 && !p.read_user_u64(offset_at, &offset)) [[unlikely]] return kAccessViolation;
+  if (size_at == 0 || !p.read_user_u64(size_at, &view) || !p.read_user_u64(base_at, &base)) [[unlikely]] return kAccessViolation;
+  if (base != 0) {
+    if (limits.extended && (limits.high != 0 || limits.low != 0)) [[unlikely]] return kInvalidParameter;      // (the caller chose the place)
+    if (limits.high != 0 && base >= limits.high) [[unlikely]] return kStatusInvalidParameter4;                  // (the place breaks the zero bits)
+    if (base % kViewGranularity != 0) [[unlikely]] return kStatusMappedAlignment;
+    uint64_t bytes = 0;
+    if (!space->is_32bit() && (base >= kUserLimit64 || (AddressSpace::round_up(view, &bytes) && bytes > kUserLimit64 - base))) [[unlikely]] return kInvalidParameter;      // beyond the user's addresses
+  }
+  if (offset % kViewGranularity != 0) [[unlikely]] return kStatusMappedAlignment;
+  const bool image = (info.attributes & 0x1000000u) != 0;      // SEC_IMAGE
+  const uint64_t loaded_base = image ? loaded_image_base(p, pid, id) : 0;
   uint32_t status;
   if (remote) {
     IProcessRuntime::RemoteOp op;
     op.kind = IProcessRuntime::RemoteOp::MapView;
     op.address = base; op.size = view; op.argument = offset; op.thread_id = id; op.protect = view_page;
+    op.type = uint32_t(type); op.done = limits.high; op.stack_size = limits.low; op.cpu_time = loaded_base;      // (the allocation type, the limits and the loaded image: see run_remote)
     status = p.runtime()->remote_operation(pid, op);
     base = op.address; view = op.size;
   } else {
-    status = map_view_in(p, id, offset, &base, &view, view_page);
+    status = map_view_in(p, id, offset, &base, &view, view_page, uint32_t(type) & kMemTopDown, limits.high, limits.low, loaded_base);
   }
-  if (status != kSuccess) [[unlikely]] return status;
+  if (status != kSuccess && status != kStatusImageNotAtBase) [[unlikely]] return status;
   if (!remote) {
     char file[40];
     if (objects->section_file_name(id, file)) p.note_view_file(base, file);
   }
-  if (p.write_user_u64(r.args[2], base) && p.write_user_u64(size_at, view)) return kSuccess;
-  if (!remote) if (AddressSpace* own = p.address_space()) own->unmap(base, view);
+  if (p.write_user_u64(base_at, base) && p.write_user_u64(size_at, view)) return status;
+  if (!remote) {
+    if (image) unmap_view_in(p, base);
+    else if (AddressSpace* own = p.address_space()) own->unmap(base, view);
+  }
   return kAccessViolation;
 }
 
-// A view of the (not image) section `id` in `target`: *base 0 lets the system choose; *view 0 means up to the end of the section. Both come back as they are.
-uint32_t map_view_in(Process& target, uint32_t id, uint64_t offset, uint64_t* base_in_out, uint64_t* view_in_out, uint32_t view_page) {
+}  // namespace
+
+// NtMapViewOfSection(Section, Process, PVOID* BaseAddress, ULONG_PTR ZeroBits, SIZE_T CommitSize, PLARGE_INTEGER SectionOffset, PSIZE_T ViewSize, SECTION_INHERIT, ULONG AllocationType,
+// ULONG Protect). ZeroBits limits where the view may lie (as NtAllocateVirtualMemory's; 22 to 31 are STATUS_INVALID_PARAMETER_4); a base of the caller's must keep to it, lie on the
+// allocation granularity (STATUS_MAPPED_ALIGNMENT) and below the user's addresses, as must the section offset. MEM_TOP_DOWN takes the highest free place.
+uint32_t nt_map_view_of_section(Process& p, const SyscallRequest& r) {
+  uint64_t commit = 0, offset_at = 0, size_at = 0, inherit = 0, type = 0, protect = 0;
+  if (!argument(p, r, 4, &commit) || !argument(p, r, 5, &offset_at) || !argument(p, r, 6, &size_at) || !argument(p, r, 7, &inherit) || !argument(p, r, 8, &type) || !argument(p, r, 9, &protect))
+    [[unlikely]] return kAccessViolation;
+  ViewLimits limits;
+  if (windowsabi::zero_bits_limit(r.args[3], &limits.high) != kSuccess) [[unlikely]] return kStatusInvalidParameter4;
+  return map_view_common(p, r.args[0], r.args[1], r.args[2], offset_at, size_at, type, protect, limits);
+}
+
+// NtMapViewOfSectionEx(Section, Process, PVOID* BaseAddress, PLARGE_INTEGER SectionOffset, PSIZE_T ViewSize, ULONG AllocationType, ULONG Protect, PMEM_EXTENDED_PARAMETER Parameters,
+// ULONG Count) (MapViewOfFile3): NtMapViewOfSection with extended parameters, each type at most once. Address requirements (1) give the lowest starting address (on the 64 KiB
+// granularity) and the highest ending address (the last byte of a page, inside the user's addresses) and cannot go with a base of the caller's; a view takes no alignment of
+// its own (any is STATUS_INVALID_PARAMETER). A NUMA node (2), a partition (3) and attribute flags (5) have no effect on this machine's one memory; physical pages (4) are not
+// supported. The image machine (6) chooses which architecture of an image is mapped: an image has the one of its file (0 or that machine), any other is STATUS_NOT_SUPPORTED.
+// AT_ROUND_TO_PAGE is a 32-bit program's only.
+uint32_t nt_map_view_of_section_ex(Process& p, const SyscallRequest& r) {
+  uint64_t size_at = 0, type = 0, protect = 0, parameters = 0, count = 0;
+  if (!argument(p, r, 4, &size_at) || !argument(p, r, 5, &type) || !argument(p, r, 6, &protect) || !argument(p, r, 7, &parameters) || !argument(p, r, 8, &count)) [[unlikely]]
+    return kAccessViolation;
+  count = uint32_t(count);
+  if (count > 64 || (count != 0 && parameters == 0)) [[unlikely]] return kInvalidParameter;
+  ViewLimits limits;
+  limits.extended = true;
+  uint32_t seen = 0, machine = 0;      // (the types given so far: each may come once)
+  for (uint64_t i = 0; i < count; ++i) {
+    uint8_t entry[16];
+    if (!p.read_user(parameters + i * 16, ByteView(entry))) [[unlikely]] return kAccessViolation;
+    const uint8_t kind = entry[0];
+    uint64_t value = 0;
+    for (int k = 0; k < 8; ++k) value |= uint64_t(entry[8 + k]) << (8 * k);
+    if (kind == 0 || kind > 6 || (seen & (1u << kind))) [[unlikely]] return kInvalidParameter;      // (MemExtendedParameterMax is 7)
+    seen |= 1u << kind;
+    if (kind == 1) {
+      uint64_t lowest = 0, highest = 0, alignment = 0;
+      if (!p.read_user_u64(value, &lowest) || !p.read_user_u64(value + 8, &highest) || !p.read_user_u64(value + 16, &alignment)) [[unlikely]] return kAccessViolation;
+      const uint64_t user_max = (p.address_space() && p.address_space()->is_32bit() ? AddressSpace::kWindowsHighest32 : kUserLimit64) - 1;      // (lpMaximumApplicationAddress)
+      if (alignment != 0) [[unlikely]] return kInvalidParameter;
+      if ((lowest & (kViewGranularity - 1)) != 0 || lowest > user_max) [[unlikely]] return kInvalidParameter;
+      if (highest != 0 && (((highest + 1) & (AddressSpace::kPageSize - 1)) != 0 || highest > user_max || highest < lowest)) [[unlikely]] return kInvalidParameter;
+      limits.low = lowest;
+      limits.high = highest != 0 ? highest + 1 : 0;
+    } else if (kind == 4) {
+      return kStatusNotSupported;      // (user physical pages)
+    } else if (kind == 6) {
+      machine = uint32_t(value & 0xFFFF);
+    }
+  }
+  if (machine != 0) {      // the image machine: only that of the image's file can be had
+    ObjectManager* objects = system_objects();
+    ObjectManager::SectionInfo info;
+    uint8_t* file_bytes = nullptr;
+    uint64_t stored = 0;
+    SharedMemory* owner = nullptr;
+    const uint32_t id = object_of(p, r.args[0], DescriptorKind::Section);
+    if (!objects || !id || !objects->section_info(id, &info) || !objects->section_memory(id, &file_bytes, &stored, &owner)) [[unlikely]] return kInvalidHandle;
+    if (!(info.attributes & 0x1000000u)) [[unlikely]] return kInvalidParameter;      // (not an image)
+    exe::PeFile pe(p.files().allocator());
+    if (!pe.parse(ConstByteView(file_bytes, info.size))) [[unlikely]] return 0xC000007Bu;
+    if (pe.machine() != machine) [[unlikely]] return kStatusNotSupported;
+  }
+  return map_view_common(p, r.args[0], r.args[1], r.args[2], r.args[3], size_at, type, protect, limits);
+}
+
+// A view of the section `id` in `target`: *base 0 lets the system choose (below `high` if not 0, from the top down with `top_down`); *view 0 means up to the end of the
+// section. Both come back as they are. An image section is laid out as an image (see map_image_in; `loaded_base`: where that image is loaded in `target` already, 0 if it is
+// not). `low` (0 for none) is the lowest place the system may choose.
+uint32_t map_view_in(Process& target, uint32_t id, uint64_t offset, uint64_t* base_in_out, uint64_t* view_in_out, uint32_t view_page, uint32_t top_down, uint64_t high, uint64_t low,
+                     uint64_t loaded_base) {
   ObjectManager* objects = system_objects();
   AddressSpace* space = target.address_space();
   if (!objects || !space) return kNotImplemented;
@@ -1613,6 +1756,7 @@ uint32_t map_view_in(Process& target, uint32_t id, uint64_t offset, uint64_t* ba
   uint64_t rounded = 0;
   SharedMemory* owner = nullptr;
   if (!objects->section_info(id, &info) || !objects->section_memory(id, &storage, &rounded, &owner)) return kInvalidHandle;
+  if (info.attributes & 0x1000000u) return map_image_in(target, id, offset, base_in_out, view_in_out, high, low, top_down != 0, loaded_base);
   bool copy = false, valid = false;
   const uint8_t prot = protection_of_page(view_page, &copy, &valid);
   if (!valid) return kInvalidParameter;
@@ -1624,17 +1768,7 @@ uint32_t map_view_in(Process& target, uint32_t id, uint64_t offset, uint64_t* ba
   uint64_t bytes = 0;
   if (!AddressSpace::round_up(view, &bytes)) return kInvalidParameter;
   if (base == 0) {      // views begin on the allocation granularity (64 KiB), as on Windows: programs round a view's address down to it to unmap the view
-    uint64_t hint = 0x00007FF500000000ull;
-    if (space->is_32bit()) {      // (a 32-bit program's view at the lowest free place, as Windows maps them)
-      if (!space->find_free_windows32(bytes, false, &base)) return kNoResources;
-    } else {
-      for (uint32_t attempt = 0;; ++attempt) {
-        if (attempt >= 256 || !space->find_free(bytes, hint, &base)) return kNoResources;
-        const uint64_t aligned = (base + 0xFFFF) & ~uint64_t{0xFFFF};
-        if (aligned == base) break;
-        hint = aligned;
-      }
-    }
+    if (!choose_view_place(*space, bytes, high, low, top_down != 0, &base)) [[unlikely]] return high != 0 || low != 0 ? kStatusNoMemory : kNoResources;
   } else if (base % 4096 != 0) {
     return kInvalidParameter;
   }

@@ -216,21 +216,18 @@ static DWORD wide_result_to_ansi(const WCHAR *w, DWORD length, LPSTR buffer, DWO
 
 /* ---- memory ------------------------------------------------------------------------------------------------------------------------------------------- */
 
-static void watch_note(LPVOID base, SIZE_T size);      /* (extra4.inc: regions allocated with MEM_WRITE_WATCH) */
-static void watch_forget(LPVOID base);
 EXPORT LPVOID WINAPI VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect) {
   PVOID base = address;
   SIZE_T bytes = size;
   const NTSTATUS status = NtAllocateVirtualMemory(NtCurrentProcess(), &base, 0, &bytes, type, protect);
   if (!NT_SUCCESS(status)) { fail_nt(status); return NULL; }
-  if (type & 0x200000) watch_note(base, bytes);
   return base;
 }
 EXPORT BOOL WINAPI VirtualFree(LPVOID address, SIZE_T size, DWORD type) {
+  if (type == MEM_RELEASE && size) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }      /* (VirtualFree releases a whole allocation; NtFreeVirtualMemory can release part of one) */
   PVOID base = address;
   SIZE_T bytes = size;
   const NTSTATUS status = NtFreeVirtualMemory(NtCurrentProcess(), &base, &bytes, type);
-  if (NT_SUCCESS(status) && (type & 0x8000)) watch_forget(base);
   return NT_SUCCESS(status) ? TRUE : fail_nt(status);
 }
 EXPORT BOOL WINAPI VirtualProtect(LPVOID address, SIZE_T size, DWORD protect, PDWORD old) {
@@ -1938,14 +1935,13 @@ EXPORT LPVOID WINAPI VirtualAllocEx(HANDLE process, LPVOID address, SIZE_T size,
   SIZE_T bytes = size;
   const NTSTATUS status = NtAllocateVirtualMemory(process, &base, 0, &bytes, type, protect);
   if (!NT_SUCCESS(status)) { fail_nt(status); return NULL; }
-  if ((type & 0x200000) && process == NtCurrentProcess()) watch_note(base, bytes);
   return base;
 }
 EXPORT BOOL WINAPI VirtualFreeEx(HANDLE process, LPVOID address, SIZE_T size, DWORD type) {
+  if (type == MEM_RELEASE && size) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }      /* (as VirtualFree) */
   PVOID base = address;
   SIZE_T bytes = size;
   const NTSTATUS status = NtFreeVirtualMemory(process, &base, &bytes, type);
-  if (NT_SUCCESS(status) && (type & 0x8000)) watch_forget(base);
   return NT_SUCCESS(status) ? TRUE : fail_nt(status);
 }
 EXPORT BOOL WINAPI VirtualProtectEx(HANDLE process, LPVOID address, SIZE_T size, DWORD protect, PDWORD old) {
@@ -2056,7 +2052,9 @@ EXPORT HANDLE WINAPI CreateThread(LPSECURITY_ATTRIBUTES sa, SIZE_T stack, LPTHRE
     if (a) { a->start = start; a->parameter = parameter; a->context = active; start = actctx_thread_start; parameter = a; }
     else { RtlReleaseActivationContext(active); active = NULL; }
   }
-  const NTSTATUS status = NtCreateThreadEx(&thread, 0x1FFFFF, NULL, NtCurrentProcess(), (PVOID)start, parameter, (flags & CREATE_SUSPENDED) ? 1 : 0, 0, stack, stack, NULL);
+  /* the size is what the stack commits at first, or with STACK_SIZE_PARAM_IS_A_RESERVATION what it reserves (the image's headers give the other) */
+  const SIZE_T commit = (flags & STACK_SIZE_PARAM_IS_A_RESERVATION) ? 0 : stack, reserve = (flags & STACK_SIZE_PARAM_IS_A_RESERVATION) ? stack : 0;
+  const NTSTATUS status = NtCreateThreadEx(&thread, 0x1FFFFF, NULL, NtCurrentProcess(), (PVOID)start, parameter, (flags & CREATE_SUSPENDED) ? 1 : 0, 0, commit, reserve, NULL);
   if (!NT_SUCCESS(status)) {
     if (active) { RtlReleaseActivationContext(active); RtlFreeHeap(heap(), 0, parameter); }
     set_error(status == STATUS_NOT_IMPLEMENTED ? ERROR_NOT_SUPPORTED : RtlNtStatusToDosError(status));

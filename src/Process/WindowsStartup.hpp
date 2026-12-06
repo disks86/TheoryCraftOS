@@ -77,6 +77,8 @@ struct WindowsStartupInput {
 constexpr uint64_t kSharedUserDataAddress = 0x7FFE0000ull;
 // Brings the clocks of KUSER_SHARED_DATA (InterruptTime, SystemTime, TickCount) up to date; a Windows program's system services do it on entry.
 void refresh_shared_user_data(IProcessHost& host);
+// KUSER_SHARED_DATA.NumberOfPhysicalPages: the pages of the machine's memory, as NtQuerySystemInformation(SystemBasicInformation) reports them (set once).
+void note_shared_user_data_memory(IProcessRuntime& runtime);
 // The performance counter (QueryPerformanceCounter) and the interrupt time run at 10 MHz on the CPU's timestamp counter: (TSC - TSC at the kernel's start) /
 // ticks_per_us * 10, the same on every core and in every process, and the same clock as the hosts' monotonic_ns() (hardware::uptime_us()). The kernel states
 // the rate here once it knows it; with none (0, the default, as in the host tests) the counter is the host's monotonic clock, through the system service. The
@@ -98,11 +100,13 @@ constexpr uint64_t kStdInputHandle = 4, kStdOutputHandle = 8, kStdErrorHandle = 
 // block); TLS callbacks are not run. Reports a version of Windows 10 (10.0.19045). The clocks of the shared data are kept by refresh_shared_user_data().
 LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, const LoadedImage& image, const WindowsStartupInput& input, WindowsStartup* out);
 
-// A new thread of a Windows program: one region of the address space holding its stack, its TEB and its static TLS block (copied from the template, as the first
-// thread's was). The whole region is unmapped when the thread ends.
+// A new thread of a Windows program: one region of the address space holding its stack (an allocation of its own: reserved, the top committed, a guard page below that) and
+// its TEB and static TLS block (copied from the template, as the first thread's was). The whole region is unmapped when the thread ends.
 struct WindowsThreadInput {
   uint64_t peb = 0, process_id = 0, thread_id = 0;
-  uint64_t stack_bytes = 0;
+  uint64_t stack_bytes = 0;      // what the stack reserves (rounded up to 64 KiB)
+  uint64_t stack_commit = 0;     // what it commits at first, at the top (0: all of it)
+  uint64_t address_limit = 0;    // the end of the addresses the stack and the TEB may lie at (NtCreateThreadEx's zero bits), 0 for none
   TlsTemplate tls[kMaxTlsModules];
   uint32_t tls_count = 0;
 };

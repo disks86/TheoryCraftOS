@@ -337,8 +337,10 @@ bool AddressSpace::protect(uint64_t address, uint64_t size, uint8_t protection) 
   uint64_t last = first;
   bool changed = false;
   for (uint64_t i = first; i < regions_.count() && regions_[i]->base < end; ++i) {
-    changed |= regions_[i]->protection != protection;
-    regions_[i]->protection = protection;
+    const PageAttributes& a = regions_[i]->attributes;
+    const uint8_t applied = a.write_watch && !a.written ? uint8_t(protection & ~kProtWrite) : protection;      // (an unwritten watched page faults on its first write)
+    changed |= regions_[i]->protection != applied;
+    regions_[i]->protection = applied;
     last = i;
   }
   if (changed) {
@@ -355,10 +357,16 @@ bool AddressSpace::set_attributes(uint64_t address, uint64_t size, const PageAtt
   if (!split_at(address) || !split_at(end)) return false;
   const uint64_t first = first_ending_after(address);
   uint64_t last = first;
+  bool changed = false;
   for (uint64_t i = first; i < regions_.count() && regions_[i]->base < end; ++i) {
     regions_[i]->attributes = attributes;
+    if (attributes.write_watch && !attributes.written && (regions_[i]->protection & kProtWrite)) {      // (an unwritten watched page faults on its first write)
+      regions_[i]->protection &= uint8_t(~kProtWrite);
+      changed = true;
+    }
     last = i;
   }
+  if (changed) note_change(address, end);
   coalesce(first, last);
   ++generation_;
   return true;
@@ -386,6 +394,10 @@ bool AddressSpace::break_copy_on_write(uint64_t address, uint64_t size) {
   for (uint64_t page = round_down(address); page < address + size; page += kPageSize) {
     uint64_t i = first_ending_after(page);
     if (i >= regions_.count() || regions_[i]->base > page) continue;
+    if (regions_[i]->attributes.write_watch && !regions_[i]->attributes.written) {      // the first write to a watched page since the last reset: it is recorded
+      any |= record_watched_write(page);
+      continue;
+    }
     const uint32_t protect = regions_[i]->attributes.protect;
     if (protect != 0x08 && protect != 0x80) continue;
     if (!split_at(page) || !split_at(page + kPageSize)) return false;
@@ -431,6 +443,75 @@ bool AddressSpace::join_allocation(uint64_t address, uint64_t size, uint64_t wit
   uint64_t end = 0;
   if (!prepare_range(address, size, &end)) [[unlikely]] return false;
   for (uint64_t i = first_ending_after(address); i < regions_.count() && regions_[i]->base < end; ++i) regions_[i]->allocation = id;
+  return true;
+}
+
+bool AddressSpace::change_write_watch(uint64_t address, uint64_t size, WriteWatchChange change) {
+  uint64_t end = 0;
+  if (!prepare_range(address, size, &end) || !check(address, end - address, 0)) [[unlikely]] return false;
+  if (!split_at(address) || !split_at(end)) [[unlikely]] return false;
+  const uint64_t first = first_ending_after(address);
+  uint64_t last = first;
+  bool changed = false;
+  for (uint64_t i = first; i < regions_.count() && regions_[i]->base < end; ++i) {
+    PageAttributes& a = regions_[i]->attributes;
+    last = i;
+    if (!a.write_watch) continue;
+    const bool was = a.written;
+    switch (change) {
+      case WriteWatchChange::Reset: a.written = a.write_latched = false; break;
+      case WriteWatchChange::Latch: a.write_latched = a.written; break;
+      case WriteWatchChange::Decommit: a.written = a.write_latched; break;
+    }
+    if (was && !a.written && (regions_[i]->protection & kProtWrite)) {
+      regions_[i]->protection &= uint8_t(~kProtWrite);
+      changed = true;
+    }
+  }
+  if (changed) note_change(address, end);
+  coalesce(first, last);
+  ++generation_;
+  return true;
+}
+
+// A write the kernel makes on the program's behalf or that the program announced (a read into a buffer): the watched pages of the range count as written.
+bool AddressSpace::record_watched_writes(uint64_t address, uint64_t size) {
+  if (size == 0 || address >= top_ || size > top_ - address) return false;
+  bool any = false;
+  for (uint64_t page = round_down(address); page < address + size; page += kPageSize) {
+    const uint64_t i = first_ending_after(page);
+    if (i >= regions_.count() || regions_[i]->base > page) continue;
+    const PageAttributes& a = regions_[i]->attributes;
+    if (!a.write_watch || a.written) continue;
+    any |= record_watched_write(page);
+  }
+  if (any) ++generation_;
+  return any;
+}
+
+bool AddressSpace::record_watched_write(uint64_t page) {
+  uint64_t i = first_ending_after(page);
+  if (i >= regions_.count() || regions_[i]->base > page) return false;
+  const PageAttributes& a = regions_[i]->attributes;
+  const uint32_t base_protect = a.protect & 0xFF;
+  if (a.reserved || (a.protect & 0x100) || (base_protect != 0x04 && base_protect != 0x40)) return false;      // (a page that may not be written stays as it is)
+  if (!split_at(page) || !split_at(page + kPageSize)) return false;
+  i = first_ending_after(page);
+  Region& own = *regions_[i];
+  own.attributes.written = true;
+  own.protection |= kProtWrite;
+  note_change(page, page + kPageSize);
+  coalesce(i, i);
+  return true;
+}
+
+bool AddressSpace::split_allocation(uint64_t address, uint64_t size) {
+  uint64_t end = 0;
+  if (!prepare_range(address, size, &end) || !check(address, end - address, 0)) [[unlikely]] return false;
+  if (!split_at(address) || !split_at(end)) [[unlikely]] return false;
+  const uint64_t id = next_allocation_++;
+  for (uint64_t i = first_ending_after(address); i < regions_.count() && regions_[i]->base < end; ++i) regions_[i]->allocation = id;
+  ++generation_;
   return true;
 }
 

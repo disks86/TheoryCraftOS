@@ -102,6 +102,69 @@ EXPORT NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process, PVOID address, ULONG 
   return status;
 }
 
+/* NtMapViewOfSectionEx: the extended parameters in the 64-bit layout. An entry is 16 bytes either way (a pointer is the low half of its second 8 bytes); the
+ * MEM_ADDRESS_REQUIREMENTS an entry of type 1 points at has three pointer-sized fields, widened here. More than six entries name a type twice or one that does not exist
+ * (there are six), which the service refuses anyway. */
+EXPORT NTSTATUS NTAPI NtMapViewOfSectionEx(HANDLE section, HANDLE process, PVOID *base, PLARGE_INTEGER offset, PSIZE_T size, ULONG type, ULONG protect, PVOID parameters, ULONG count) {
+  struct { ULONG64 type, value; } wide[6];
+  ULONG64 requirements[3] = {0, 0, 0};
+  const struct { ULONG64 type; ULONG low, high; } *narrow = parameters;
+  if (count > 6 || (count && !parameters)) return STATUS_INVALID_PARAMETER;
+  for (ULONG i = 0; i < count; ++i) {
+    wide[i].type = narrow[i].type;
+    wide[i].value = narrow[i].low | ((ULONG64)narrow[i].high << 32);
+    if ((narrow[i].type & 0xFF) == 1 && narrow[i].low) {      /* MemExtendedParameterAddressRequirements */
+      const ULONG *fields = (const ULONG *)(ULONG_PTR)narrow[i].low;
+      requirements[0] = fields[0];
+      requirements[1] = fields[1];
+      requirements[2] = fields[2];
+      wide[i].value = WOW_POINTER(requirements);
+    }
+  }
+  ULONG64 address = base ? (ULONG64)(ULONG_PTR)*base : 0, bytes = size ? (ULONG64)*size : 0;
+  const ULONG64 v[9] = {WOW_HANDLE(section), WOW_HANDLE(process), base ? WOW_POINTER(&address) : 0, WOW_POINTER(offset), size ? WOW_POINTER(&bytes) : 0, type, protect,
+                        count ? WOW_POINTER(wide) : 0, count};
+  const NTSTATUS status = wow_service(NT_SERVICE_NtMapViewOfSectionEx, v);
+  if (base) *base = (PVOID)(ULONG_PTR)address;
+  if (size) *size = (SIZE_T)bytes;
+  return status;
+}
+EXPORT NTSTATUS NTAPI ZwMapViewOfSectionEx(HANDLE section, HANDLE process, PVOID *base, PLARGE_INTEGER offset, PSIZE_T size, ULONG type, ULONG protect, PVOID parameters, ULONG count) {
+  return NtMapViewOfSectionEx(section, process, base, offset, size, type, protect, parameters, count);
+}
+
+/* NtGetWriteWatch: the 32-bit caller's array holds 4-byte addresses and its count is 32 bits, so the pages are asked for a few at a time in the 64-bit layout. The
+ * service resets (WRITE_WATCH_FLAG_RESET) only the pages it scanned, so asking piece by piece resets what one call would. */
+EXPORT NTSTATUS NTAPI NtGetWriteWatch(HANDLE process, ULONG flags, PVOID base, SIZE_T size, PVOID *addresses, ULONG_PTR *count, PULONG granularity) {
+  ULONG64 found[64];
+  ULONG_PTR total = 0, wanted;
+  ULONG64 at = (ULONG64)(ULONG_PTR)base, end = at + size;
+  if (!count || !granularity) return STATUS_ACCESS_VIOLATION;
+  wanted = *count;
+  if (!wanted || !size) return STATUS_INVALID_PARAMETER;
+  do {
+    ULONG64 room = wanted - total < 64 ? wanted - total : 64, step_granularity = 0;
+    const ULONG64 v[7] = {WOW_HANDLE(process), flags, at, end - at, WOW_POINTER(found), WOW_POINTER(&room), WOW_POINTER(&step_granularity)};
+    const NTSTATUS status = wow_service(NT_SERVICE_NtGetWriteWatch, v);
+    if (status < 0) return status;
+    for (ULONG64 i = 0; i < room; ++i) addresses[total + i] = (PVOID)(ULONG_PTR)found[i];
+    total += (ULONG_PTR)room;
+    if (room < 64 || !room) break;      /* (fewer than asked for: the range is done) */
+    at = (found[room - 1] & ~(ULONG64)0xFFF) + 0x1000;
+  } while (total < wanted && at < end);
+  *count = total;
+  *granularity = 0x1000;
+  return STATUS_SUCCESS;
+}
+EXPORT NTSTATUS NTAPI ZwGetWriteWatch(HANDLE process, ULONG flags, PVOID base, SIZE_T size, PVOID *addresses, ULONG_PTR *count, PULONG granularity) {
+  return NtGetWriteWatch(process, flags, base, size, addresses, count, granularity);
+}
+EXPORT NTSTATUS NTAPI NtResetWriteWatch(HANDLE process, PVOID base, SIZE_T size) {
+  const ULONG64 v[3] = {WOW_HANDLE(process), WOW_POINTER(base), size};
+  return wow_service(NT_SERVICE_NtResetWriteWatch, v);
+}
+EXPORT NTSTATUS NTAPI ZwResetWriteWatch(HANDLE process, PVOID base, SIZE_T size) { return NtResetWriteWatch(process, base, size); }
+
 /* The token service (token.c, advapi32): one call with an operation and five numbers, which are handles, sizes and addresses by the operation. A
  * handle keeps its sign (the current process and thread are -1 and -2); the operations that give a handle back write 64 bits, here into a copy. */
 #include "../tcos_token.h"

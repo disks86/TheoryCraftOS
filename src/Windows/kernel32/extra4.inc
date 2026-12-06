@@ -221,7 +221,6 @@ EXPORT LPVOID WINAPI VirtualAlloc2(HANDLE process, PVOID base, SIZE_T size, ULON
   SIZE_T bytes = size;
   const NTSTATUS status = NtAllocateVirtualMemoryEx(process ? process : NtCurrentProcess(), &address, &bytes, type, protect, parameters, count);
   if (!NT_SUCCESS(status)) { fail_nt(status); return NULL; }
-  if ((type & MEM_WRITE_WATCH_) && (!process || process == NtCurrentProcess())) watch_note(address, bytes);
   return address;
 }
 EXPORT LPVOID WINAPI VirtualAlloc2FromApp(HANDLE process, PVOID base, SIZE_T size, ULONG type, ULONG protect, PVOID parameters, ULONG count) {
@@ -287,48 +286,17 @@ EXPORT DWORD WINAPI DiscardVirtualMemory(PVOID address, SIZE_T size) {
   return VirtualAlloc(address, size, 0x80000 /* MEM_RESET */, 0x04 /* PAGE_READWRITE */) ? 0 : GetLastError();
 }
 
-/* Write watch: the regions allocated with MEM_WRITE_WATCH are remembered; the pages that were written are not tracked, so every page of a watched range is reported as written
- * (a superset, which is what a collector that rescans the reported pages needs) until the watch is reset. */
-typedef struct { ULONG_PTR base; SIZE_T size; } WatchRegion;
-static WatchRegion g_watched[32];
-/* The locks of this file are SRW locks: a thread that waits for one sleeps. (They were spin locks: when the holder was suspended - Chrome's sampling profiler
- * suspends threads - or could not run because the spinners had a higher priority, the waiters spun on every processor and the machine stood still.) */
-static SRWLOCK g_watched_lock = {0};      /* (SRWLOCK_INIT) */
-static void watched_lock(void) { RtlAcquireSRWLockExclusive(&g_watched_lock); }
-static void watched_unlock(void) { RtlReleaseSRWLockExclusive(&g_watched_lock); }
-static void watch_note(LPVOID base, SIZE_T size) {
-  MEMORY_BASIC_INFORMATION info;
-  if (!base || !VirtualQuery(base, &info, sizeof(info))) return;
-  watched_lock();
-  for (int i = 0; i < 32; ++i) if (!g_watched[i].base) { g_watched[i].base = (ULONG_PTR)info.AllocationBase; g_watched[i].size = size; break; }
-  watched_unlock();
-}
-static void watch_forget(LPVOID base) {
-  watched_lock();
-  for (int i = 0; i < 32; ++i) if (g_watched[i].base == (ULONG_PTR)base) g_watched[i].base = 0;
-  watched_unlock();
-}
-static BOOL watch_covers(ULONG_PTR address, SIZE_T size) {
-  MEMORY_BASIC_INFORMATION info;
-  if (!VirtualQuery((LPCVOID)address, &info, sizeof(info))) return FALSE;
-  BOOL found = FALSE;
-  watched_lock();
-  for (int i = 0; i < 32; ++i) if (g_watched[i].base == (ULONG_PTR)info.AllocationBase) found = TRUE;
-  watched_unlock();
-  return found && size != 0;
-}
+/* Write watch: the kernel records the writes to the pages of a MEM_WRITE_WATCH allocation (NtGetWriteWatch, NtResetWriteWatch). Both answer 0, or -1 with the error set. */
+IMPORT NTSTATUS NTAPI NtGetWriteWatch(HANDLE, ULONG, PVOID, SIZE_T, PVOID *, PULONG_PTR, PULONG);
+IMPORT NTSTATUS NTAPI NtResetWriteWatch(HANDLE, PVOID, SIZE_T);
 EXPORT UINT WINAPI GetWriteWatch(DWORD flags, PVOID base, SIZE_T size, PVOID *addresses, ULONG_PTR *count, ULONG *granularity) {
-  if ((flags & ~(DWORD)WRITE_WATCH_FLAG_RESET_) || !count || !size || ((ULONG_PTR)base + size < (ULONG_PTR)base) || (*count && !addresses)) { set_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
-  const ULONG_PTR first = (ULONG_PTR)base & ~(ULONG_PTR)0xFFF, last = ((ULONG_PTR)base + size + 0xFFF) & ~(ULONG_PTR)0xFFF;
-  if (!watch_covers(first, size)) { set_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
-  ULONG_PTR n = 0;
-  for (ULONG_PTR page = first; page < last && n < *count; page += 0x1000) addresses[n++] = (PVOID)page;
-  *count = n;
-  if (granularity) *granularity = 0x1000;
+  const NTSTATUS status = NtGetWriteWatch(NtCurrentProcess(), flags, base, size, addresses, count, granularity);
+  if (!NT_SUCCESS(status)) { fail_nt(status); return (UINT)-1; }
   return 0;
 }
 EXPORT UINT WINAPI ResetWriteWatch(LPVOID base, SIZE_T size) {
-  if (!size || ((ULONG_PTR)base & 0xFFF) || (size & 0xFFF) || !watch_covers((ULONG_PTR)base, size)) { set_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
+  const NTSTATUS status = NtResetWriteWatch(NtCurrentProcess(), base, size);
+  if (!NT_SUCCESS(status)) { fail_nt(status); return (UINT)-1; }
   return 0;
 }
 
@@ -1976,6 +1944,7 @@ static DWORD64 xstate_enabled(void) {
   return (lo & 6) == 6 ? 7 : 3;
 }
 EXPORT DWORD64 WINAPI GetEnabledXStateFeatures(void) { return xstate_enabled(); }
+EXPORT DWORD64 WINAPI GetEnabledExtendedFeatures(DWORD64 mask) { return mask & *(const volatile DWORD64 *)(ULONG_PTR)0x7FFE03D8; }      /* (KUSER_SHARED_DATA.XState.EnabledFeatures; no supervisor features) */
 EXPORT DWORD64 WINAPI GetThreadEnabledXStateFeatures(void) { return xstate_enabled(); }
 EXPORT BOOL WINAPI EnableProcessOptionalXStateFeatures(DWORD64 features) { if (features & ~xstate_enabled()) { set_error(ERROR_INVALID_PARAMETER); return FALSE; } return TRUE; }
 /* The buffer: [CONTEXT][CONTEXT_EX: six DWORDs, the chunks All, Legacy, XState (offset from the CONTEXT_EX, length)] then the XSTATE area (header of 64 bytes, then the AVX registers). */

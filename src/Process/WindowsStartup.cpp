@@ -230,6 +230,41 @@ void windows_processor_features(uint8_t (&features)[64]) {
 
 namespace {
 
+// KUSER_SHARED_DATA.XState (an XSTATE_CONFIGURATION at 0x3D8): the extended processor state a thread's context holds, in the standard (not compacted) XSAVE layout
+// - x87 and SSE in the legacy area, AVX after the 64-byte XSAVE header - as RtlGetEnabledExtendedFeatures, GetEnabledXStateFeatures and the CONTEXT_XSTATE code of
+// ntdll and kernel32 read it. Only what XCR0 has switched on counts, and of the larger states only AVX (the registers this kernel saves for a thread).
+void store_xstate_configuration(uint8_t* page) {
+  uint64_t enabled = 3;      // x87, SSE
+#if defined(__x86_64__)
+  uint32_t a = 0, b = 0, c = 0, d = 0;
+  __cpuid(1, a, b, c, d);
+  if (((c >> 27) & 1) && ((c >> 28) & 1)) {      // OSXSAVE and AVX
+    uint32_t lo = 0, hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    if ((lo & 6) == 6) enabled |= 4;
+  }
+#endif
+  constexpr uint32_t kXState = 0x3D8, kLegacySize = 512, kHeaderSize = 64, kAvxSize = 256;
+  const uint32_t size = kLegacySize + kHeaderSize + ((enabled & 4) ? kAvxSize : 0);
+  store_u64(page, kXState + 0x00, enabled);                    // EnabledFeatures
+  store_u64(page, kXState + 0x08, enabled);                    // EnabledVolatileFeatures
+  store_u32(page, kXState + 0x10, size);                       // Size
+  store_u32(page, kXState + 0x14, 0);                          // ControlFlags: no optimized save, no compaction, no extended feature disable
+  const uint32_t offsets[3] = {0, 160, kLegacySize + kHeaderSize}, sizes[3] = {160, 256, kAvxSize};
+  for (uint32_t i = 0; i < 3; ++i) {
+    const bool on = (enabled >> i) & 1;
+    store_u32(page, kXState + 0x18 + i * 8, on ? offsets[i] : 0);      // Features[i].Offset
+    store_u32(page, kXState + 0x1C + i * 8, on ? sizes[i] : 0);        // Features[i].Size
+    store_u32(page, kXState + 0x22C + i * 4, on ? sizes[i] : 0);       // AllFeatures[i]
+  }
+  store_u64(page, kXState + 0x218, 0);                         // EnabledSupervisorFeatures
+  store_u64(page, kXState + 0x220, 0);                         // AlignedFeatures
+  store_u32(page, kXState + 0x228, size);                      // AllFeatureSize
+  store_u64(page, kXState + 0x330, 0);                         // EnabledUserVisibleSupervisorFeatures
+  store_u64(page, kXState + 0x338, 0);                         // ExtendedFeatureDisableFeatures
+  store_u32(page, kXState + 0x340, size);                      // AllNonLargeFeatureSize
+}
+
 bool map_shared_user_data(AddressSpace& space, uint32_t processor_count) {
   uint8_t* page = g_shared_user_data.data();
   uint8_t features[64];
@@ -242,6 +277,8 @@ bool map_shared_user_data(AddressSpace& space, uint32_t processor_count) {
   store_u32(page, 0x26C, 10);                               // NtMajorVersion
   store_u32(page, 0x270, 0);                                // NtMinorVersion
   store_u32(page, 0x3C0, processor_count);                  // ActiveProcessorCount
+  store_xstate_configuration(page);
+  store_u32(page, 0x244, 0x200000);                         // LargePageMinimum: 2 MiB (GetLargePageMinimum)
   store_u64(page, 0x300, 10000000);                         // QpcFrequency: 10 MHz
   store_u64(page, kSharedUserDataTscStart, __atomic_load_n(&g_tsc_at_start, __ATOMIC_RELAXED));
   store_u64(page, kSharedUserDataTscRate, __atomic_load_n(&g_tsc_ticks_per_us, __ATOMIC_RELAXED));      // (0: ntdll asks the kernel for the counter)
@@ -474,21 +511,41 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
 }
 
 LoadStatus build_windows_thread(AddressSpace& space, const WindowsThreadInput& input, WindowsThread* out) {
-  constexpr uint64_t kMinStack = 64 * 1024, kMaxStack = 256ull << 20, kPlacement = 0x00007FE000000000ull;
-  uint64_t stack = 0, tls_bytes = 0, total = 0;
+  // The stack is an allocation of its own, as Windows lays it out: `reserve` bytes of which the top `commit` are committed, a guard page (PAGE_GUARD) below them that the
+  // stack grows through (see guard_fault), the rest reserved. The TEB and the static TLS block follow it, another allocation.
+  constexpr uint64_t kPage = AddressSpace::kPageSize, kGranularity = AddressSpace::kWindowsGranularity, kMaxReserve = 1ull << 40, kPlacement = 0x00007FE000000000ull;
+  uint64_t reserve = 0, commit = 0, tls_bytes = 0;
   if (input.tls_count > kMaxTlsModules) [[unlikely]] return LoadStatus::Malformed;
   for (uint32_t i = 0; i < input.tls_count; ++i) if (input.tls[i].bytes > kMaxStartupBytes || input.tls[i].zero_fill > kMaxStartupBytes) [[unlikely]] return LoadStatus::Malformed;
-  if (!AddressSpace::round_up(input.stack_bytes < kMinStack ? kMinStack : input.stack_bytes, &stack) || stack > kMaxStack) [[unlikely]] return LoadStatus::Malformed;
+  if (input.stack_bytes == 0 || input.stack_bytes > kMaxReserve) [[unlikely]] return LoadStatus::Malformed;
+  reserve = (input.stack_bytes + kGranularity - 1) & ~(kGranularity - 1);
+  commit = input.stack_commit == 0 || input.stack_commit > reserve ? reserve : (input.stack_commit + kPage - 1) & ~(kPage - 1);
   if (!AddressSpace::round_up(tls_bytes_needed(input.tls, input.tls_count), &tls_bytes)) [[unlikely]] return LoadStatus::Malformed;
-  total = stack + teb_bytes(space) + tls_bytes;
+  const uint64_t thread_bytes = teb_bytes(space) + tls_bytes, total = reserve + thread_bytes;
   uint64_t base = 0;
-  if (!space.find_free(total, kPlacement, &base) || !space.map(base, total, kProtRead | kProtWrite)) [[unlikely]] return LoadStatus::OutOfMemory;
-  const uint64_t stack_top = base + stack, teb = stack_top, tls_area = teb + teb_bytes(space);
-  if (stack > 4 * AddressSpace::kPageSize) reserve_stack_floor(space, base);
+  const uint64_t top = space.is_32bit() ? AddressSpace::kWindowsHighest32 : AddressSpace::kUserTop;
+  const uint64_t high = input.address_limit != 0 && input.address_limit < top ? input.address_limit : top;
+  bool found = input.address_limit == 0 && !space.is_32bit() && space.find_free_in(total, kPlacement, high, kGranularity, false, &base);
+  if (!found) found = space.find_free_in(total, AddressSpace::kWindowsLowest, high, kGranularity, false, &base);
+  if (!found || !space.map(base, reserve, 0)) [[unlikely]] return LoadStatus::OutOfMemory;
+  const uint64_t stack_top = base + reserve, teb = stack_top, tls_area = teb + teb_bytes(space);
+  if (!space.map(teb, thread_bytes, kProtRead | kProtWrite)) [[unlikely]] { space.unmap(base, reserve); return LoadStatus::OutOfMemory; }
+  PageAttributes attributes;
+  attributes.allocation_protect = 0x04;      // PAGE_READWRITE
+  attributes.protect = 0x01;                 // (reserved: PAGE_NOACCESS)
+  attributes.reserved = true;
+  bool laid_out = space.set_attributes(base, reserve, attributes) && space.protect(stack_top - commit, commit, kProtRead | kProtWrite) &&
+                  space.set_page_protect(stack_top - commit, commit, 0x04, false);
+  if (laid_out && commit + kPage <= reserve) laid_out = space.set_page_protect(stack_top - commit - kPage, kPage, 0x04 | 0x100, false);      // the guard page (committed, inaccessible)
+  attributes.protect = 0x04;
+  attributes.reserved = false;
+  laid_out = laid_out && space.set_attributes(teb, thread_bytes, attributes);
+  if (!laid_out) [[unlikely]] { space.unmap(base, total); return LoadStatus::OutOfMemory; }
+  const uint64_t limit = stack_top - commit;
   Writer w(space);
   w.u64(teb + 0x00, ~uint64_t{0});
   w.u64(teb + 0x08, stack_top);                     // StackBase
-  w.u64(teb + 0x10, base);                          // StackLimit
+  w.u64(teb + 0x10, limit);                         // StackLimit: the lowest committed page
   w.u64(teb + 0x20, 0x1e00);                        // FiberData / Version
   w.u64(teb + 0x30, teb);                           // Self
   w.u64(teb + 0x40, input.process_id);              // ClientId
@@ -499,6 +556,7 @@ LoadStatus build_windows_thread(AddressSpace& space, const WindowsThreadInput& i
   w.unicode_string(teb + 0x1258, teb + 0x1268, 0, 522);      // StaticUnicodeString
   w.u64(teb + 0x1478, base);                        // DeallocationStack
   if (space.is_32bit()) write_teb32(w, teb, stack_top, base, input.process_id, input.thread_id);
+  if (space.is_32bit()) w.u32(teb + kWindowsTeb32Offset + 0x08, uint32_t(limit));      // (its StackLimit too)
   if (!write_tls(w, space, teb, tls_area, input.tls, input.tls_count, true)) [[unlikely]] { space.unmap(base, total); return LoadStatus::Malformed; }
   if (!w.ok()) [[unlikely]] { space.unmap(base, total); return LoadStatus::Malformed; }
   out->teb = teb;
@@ -529,6 +587,15 @@ bool performance_counter_from_tsc(uint64_t* counter) {
   (void)counter;
   return false;
 #endif
+}
+
+void note_shared_user_data_memory(IProcessRuntime& runtime) {
+  uint8_t* page = g_shared_user_data.data();
+  if (__atomic_load_n(reinterpret_cast<uint32_t*>(page + 0x2E8), __ATOMIC_RELAXED) != 0) return;      // (the memory of the machine does not change)
+  uint64_t total = 0, available = 0;
+  runtime.memory_status(&total, &available);
+  const uint64_t pages = total / 4096;
+  store_u32(page, 0x2E8, pages > 0xFFFFFFFFu ? 0xFFFFFFFFu : uint32_t(pages));      // NumberOfPhysicalPages: SYSTEM_BASIC_INFORMATION's
 }
 
 // 100 ns units since 1601 for the wall clock; the interrupt time and the tick count run from the boot.

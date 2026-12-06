@@ -43,6 +43,10 @@ constexpr uint8_t page_access(uint32_t page) {
 // NtReadVirtualMemory(Process, BaseAddress, Buffer, Size, PSIZE_T Read) and NtWriteVirtualMemory(Process, BaseAddress, Buffer, Size, PSIZE_T Written). Reading and writing
 // stop at the first page that is not committed and answer STATUS_PARTIAL_COPY (0x8000000D) with the count.
 uint32_t nt_allocate_virtual_memory(Process& p, const SyscallRequest& r);
+// The ZeroBits of NtAllocateVirtualMemory, NtMapViewOfSection and NtCreateThreadEx as the end of the addresses the memory may lie at (`*high`, 0 for no limit): 1 to 21, how
+// many high bits of a 32-bit address are zero (the end is 1 << (32 - ZeroBits)); larger than 31, a mask whose leading zeros the address keeps. 22 to 31 are
+// STATUS_INVALID_PARAMETER_3.
+uint32_t zero_bits_limit(uint64_t zero_bits, uint64_t* high);
 uint32_t nt_allocate_virtual_memory_ex(Process& p, const SyscallRequest& r);
 uint32_t nt_set_information_virtual_memory(Process& p, const SyscallRequest& r);
 uint32_t nt_free_virtual_memory(Process& p, const SyscallRequest& r);
@@ -50,6 +54,11 @@ uint32_t nt_protect_virtual_memory(Process& p, const SyscallRequest& r);
 uint32_t nt_query_virtual_memory(Process& p, const SyscallRequest& r);
 uint32_t nt_read_virtual_memory(Process& p, const SyscallRequest& r);
 uint32_t nt_write_virtual_memory(Process& p, const SyscallRequest& r);
+// NtGetWriteWatch and NtResetWriteWatch: the pages of a MEM_WRITE_WATCH allocation written to since the last reset (AddressSpace::reset_write_watch).
+uint32_t nt_get_write_watch(Process& p, const SyscallRequest& r);
+uint32_t nt_reset_write_watch(Process& p, const SyscallRequest& r);
+// With NtReadFile on a valid handle: its buffer counts as written for write watch (Windows probes all of it).
+void note_read_buffer(Process& p, const SyscallRequest& r);
 
 // A page fault on a PAGE_GUARD page: the page gets its protection back. In a thread's stack (`teb` says where it is) the stack grows by a page and the guard moves down (Retry);
 // elsewhere, and when the stack is used up, an exception is raised (STATUS_GUARD_PAGE_VIOLATION, STATUS_STACK_OVERFLOW) described by `info`.
