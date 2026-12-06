@@ -44,10 +44,13 @@ namespace {
 
 constexpr uint32_t kUserApc = 0xC0, kSuccess = 0, kTimeout = 0x102, kAlerted = 0x101, kAbandonedWait0 = 0x80, kNotImplemented = 0xC0000002u, kInvalidHandle = 0xC0000008u,
                    kInvalidParameter = 0xC000000Du, kAccessViolation = 0xC0000005u, kTypeMismatch = 0xC0000024u, kNoResources = 0xC000009Au,
-                   kNameInvalid = 0xC0000033u, kNameTooLong = 0xC0000106u, kNameExistsStatus = 0x40000000u;
+                   kNameInvalid = 0xC0000033u, kNameTooLong = 0xC0000106u, kNameExistsStatus = 0x40000000u, kNoMemory = 0xC0000017u;
 constexpr uint64_t kUnixToNt = 11644473600ull * 10000000ull;
 constexpr uint64_t kCurrentProcess = ~uint64_t{0};
 constexpr uint32_t kMaxWait = 64;
+
+// The allocator for the temporary strings of a call: the process's (once it has its files), else the object manager's, which whatever runs programs sets up first.
+allocators::IAllocator& work_allocator(Process& p) { return p.files().attached() ? p.files().allocator() : *system_objects()->allocator(); }
 
 bool is_object_kind(DescriptorKind k) { return k == DescriptorKind::Event || k == DescriptorKind::Mutex || k == DescriptorKind::Semaphore || k == DescriptorKind::Process || k == DescriptorKind::Timer || k == DescriptorKind::Section || k == DescriptorKind::Job || k == DescriptorKind::ChangeNotification || k == DescriptorKind::DebugObject || k == DescriptorKind::Token || k == DescriptorKind::KeyedEvent || k == DescriptorKind::IoCompletion || k == DescriptorKind::Reserve || k == DescriptorKind::ObjectDirectory || k == DescriptorKind::SymbolicLink || k == DescriptorKind::Port || k == DescriptorKind::DxgSharedResource || k == DescriptorKind::DxgSharedSync; }
 DescriptorKind descriptor_kind_of(ObjectKind k) {
@@ -80,9 +83,11 @@ bool slot_of(uint64_t handle, uint64_t* slot) {
   return true;
 }
 
-// The name in an UNICODE_STRING, as UTF-8. 0x80000002 (STATUS_DATATYPE_MISALIGNMENT) for characters at an odd address.
-uint32_t read_unicode_string(Process& p, uint64_t string_at, char* out, uint32_t capacity, uint32_t* size) {
-  *size = 0;
+// The name in an UNICODE_STRING, as UTF-8 (a lone surrogate is kept, as the three bytes of its code point, so that every name has a spelling of its own and comes back as it
+// was given). 0x80000002 (STATUS_DATATYPE_MISALIGNMENT) for characters at an odd address; STATUS_OBJECT_NAME_INVALID for an odd length or one with no room left for the
+// terminator (65534 bytes), as the object manager of Windows captures a name.
+uint32_t read_unicode_string(Process& p, uint64_t string_at, String* out) {
+  out->clear();
   uint8_t header[16];
   if (!p.read_user(string_at, ByteView(header, sizeof(header)))) return kAccessViolation;
   const uint32_t bytes = uint32_t(header[0]) | uint32_t(header[1]) << 8;
@@ -91,14 +96,15 @@ uint32_t read_unicode_string(Process& p, uint64_t string_at, char* out, uint32_t
   if (bytes == 0) return kSuccess;
   if (buffer % 2 != 0) return 0x80000002u;
   if (bytes % 2 != 0 || bytes >= 65534) return kNameInvalid;
-  if (bytes > 2 * ObjectManager::kNameBytes) return kNameTooLong;
-  uint8_t units[2 * ObjectManager::kNameBytes];
-  if (!p.read_user(buffer, ByteView(units, bytes))) return kAccessViolation;
-  uint32_t n = 0;
-  for (uint32_t i = 0; i < bytes / 2; ++i) {
-    uint32_t cp = units[2 * i] | uint32_t(units[2 * i + 1]) << 8;
-    if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < bytes / 2) {      // a surrogate pair
-      const uint32_t low = units[2 * i + 2] | uint32_t(units[2 * i + 3]) << 8;
+  ByteBuffer units(out->allocator());
+  if (!units.put_zeros(bytes) || !out->reserve(bytes / 2 * 3)) [[unlikely]] return kNoMemory;
+  if (!p.read_user(buffer, units.writable_view())) return kAccessViolation;
+  const ConstByteView u = units.view();
+  const uint32_t count = bytes / 2;
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t cp = u[2 * i] | uint32_t(u[2 * i + 1]) << 8;
+    if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < count) {      // a surrogate pair
+      const uint32_t low = u[2 * i + 2] | uint32_t(u[2 * i + 3]) << 8;
       if (low >= 0xDC00 && low < 0xE000) { cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00); ++i; }
     }
     char encoded[4];
@@ -107,17 +113,14 @@ uint32_t read_unicode_string(Process& p, uint64_t string_at, char* out, uint32_t
     else if (cp < 0x800) { encoded[0] = char(0xC0 | (cp >> 6)); encoded[1] = char(0x80 | (cp & 0x3F)); len = 2; }
     else if (cp < 0x10000) { encoded[0] = char(0xE0 | (cp >> 12)); encoded[1] = char(0x80 | ((cp >> 6) & 0x3F)); encoded[2] = char(0x80 | (cp & 0x3F)); len = 3; }
     else { encoded[0] = char(0xF0 | (cp >> 18)); encoded[1] = char(0x80 | ((cp >> 12) & 0x3F)); encoded[2] = char(0x80 | ((cp >> 6) & 0x3F)); encoded[3] = char(0x80 | (cp & 0x3F)); len = 4; }
-    if (n + len >= capacity) return kNameTooLong;
-    for (uint32_t k = 0; k < len; ++k) out[n++] = encoded[k];
+    if (!out->append(StringView(encoded, len))) [[unlikely]] return kNoMemory;
   }
-  *size = n;
   return kSuccess;
 }
 
-// UTF-8 to the UTF-16 units of a Windows string; the number of units (the text is cut at `capacity`).
-uint32_t utf8_to_utf16(StringView text, uint16_t* out, uint32_t capacity) {
-  uint32_t n = 0;
-  for (uint64_t i = 0; i < text.size() && n < capacity;) {
+// UTF-8 to the UTF-16LE units of a Windows string, appended to `out` (read leniently: what read_unicode_string() made comes back as it was). False if memory ran out.
+bool append_utf16_units(StringView text, ByteBuffer* out) {
+  for (uint64_t i = 0; i < text.size();) {
     const uint8_t c = uint8_t(text[i]);
     uint32_t cp = c, extra = 0;
     if (c >= 0xF0) { cp = c & 7; extra = 3; }
@@ -125,17 +128,19 @@ uint32_t utf8_to_utf16(StringView text, uint16_t* out, uint32_t capacity) {
     else if (c >= 0xC0) { cp = c & 31; extra = 1; }
     ++i;
     for (uint32_t k = 0; k < extra && i < text.size(); ++k, ++i) cp = (cp << 6) | (uint8_t(text[i]) & 0x3F);
-    if (cp >= 0x10000 && n + 2 <= capacity) { cp -= 0x10000; out[n++] = uint16_t(0xD800 + (cp >> 10)); out[n++] = uint16_t(0xDC00 + (cp & 0x3FF)); }
-    else if (cp < 0x10000) out[n++] = uint16_t(cp);
+    bool put = true;
+    if (cp >= 0x10000) { cp -= 0x10000; put = out->put16(0xD800 + (cp >> 10)) && out->put16(0xDC00 + (cp & 0x3FF)); }
+    else put = out->put16(cp);
+    if (!put) [[unlikely]] return false;
   }
-  return n;
+  return true;
 }
 
 // The walk of the object manager's names (ObjectPath.hpp) with the objects of the system behind it.
 class ManagerLookup final : public objpath::ILookup {
  public:
   explicit ManagerLookup(ObjectManager& objects) : objects_(objects) {}
-  bool find(StringView flat, bool case_insensitive, objpath::Entry* out) override { return objects_.lookup_entry(flat, case_insensitive, out); }
+  objpath::Found find(StringView flat, bool case_insensitive, objpath::Entry* out) override { return objects_.lookup_entry(flat, case_insensitive, out); }
 
  private:
   ObjectManager& objects_;
@@ -143,12 +148,13 @@ class ManagerLookup final : public objpath::ILookup {
 
 // What OBJECT_ATTRIBUTES (and the walk of its name) says.
 struct Named {
+  explicit Named(allocators::IAllocator& allocator) : res(allocator) {}
   objpath::Resolved res;
   uint32_t same_object = 0;     // an empty name below a handle: the object of that handle itself (its object id), of the descriptor kind below
   DescriptorKind same_kind = DescriptorKind::Closed;
   bool anonymous = false;      // no name: an object nobody can find by name
   bool openif = false;         // OBJ_OPENIF
-  StringView flat() const { return anonymous ? StringView() : StringView(res.flat, res.flat_size); }
+  StringView flat() const { return anonymous ? StringView() : res.flat.view(); }
   objpath::EntryKind exists() const { return anonymous ? objpath::EntryKind::None : res.entry.kind; }
 };
 
@@ -171,17 +177,17 @@ uint32_t resolve_name(Process& p, ObjectManager& objects, uint64_t attributes, b
   objpath::ResolveRequest request;
   request.case_insensitive = (flags & kObjCaseInsensitive) != 0;
   request.open_link = open_link || (flags & kObjOpenLink) != 0;
-  char name[ObjectManager::kNameBytes + 1];
-  uint32_t size = 0;
+  String name(work_allocator(p));
   if (name_at == 0) {
     if (root != 0) return kNameInvalid;
     if (!creating) [[unlikely]] return objpath::kStatusPathSyntaxBad;
     out->anonymous = true;
     return kSuccess;
   }
-  if (const uint32_t status = read_unicode_string(p, name_at, name, ObjectManager::kNameBytes, &size)) return status;
+  if (const uint32_t status = read_unicode_string(p, name_at, &name)) return status;
+  const uint64_t size = name.size();
   if (size == 0 && creating) { out->anonymous = true; return kSuccess; }      // (an empty name makes an object without a name, whatever the directory)
-  char root_path[objpath::kMaxPath];
+  String root_path(work_allocator(p));
   if (root != 0) {
     uint64_t slot = 0;
     if (!slot_of(root, &slot) || p.files().kind(slot) == DescriptorKind::Closed) return kInvalidHandle;
@@ -192,10 +198,9 @@ uint32_t resolve_name(Process& p, ObjectManager& objects, uint64_t attributes, b
       return kSuccess;
     }
     if (p.files().kind(slot) != DescriptorKind::ObjectDirectory) return kTypeMismatch;
-    const uint32_t n = objects.object_text(uint32_t(p.files().token(slot)), root_path, sizeof(root_path));
-    if (n == 0) return objpath::kStatusPathNotFound;
+    if (!objects.object_text(uint32_t(p.files().token(slot)), &root_path)) return objpath::kStatusPathNotFound;
     request.has_root = true;
-    request.root_path = StringView(root_path, n);
+    request.root_path = root_path.view();
   }
   {      // \Device\NamedPipe (and what is below it) belongs to the pipe file system, not to the object manager's directories: it is of the wrong type
     static const char device[] = "\\Device\\NamedPipe";
@@ -204,7 +209,7 @@ uint32_t resolve_name(Process& p, ObjectManager& objects, uint64_t attributes, b
     if (same) return kTypeMismatch;
   }
   request.name_given = true;
-  request.name = StringView(name, size);
+  request.name = name.view();
   ManagerLookup lookup(objects);
   objpath::resolve(lookup, request, &out->res);
   return out->res.status;
@@ -222,7 +227,8 @@ uint32_t object_namespace_kind(StringView path, bool case_insensitive, objpath::
   request.name = path;
   request.case_insensitive = case_insensitive;
   ManagerLookup lookup(*objects);
-  objpath::Resolved res;
+  if (!objects->allocator()) [[unlikely]] return kNotImplemented;
+  objpath::Resolved res(*objects->allocator());
   objpath::resolve(lookup, request, &res);
   *kind = res.entry.kind;
   *object_kind = res.entry.object_kind;
@@ -232,7 +238,7 @@ uint32_t object_namespace_kind(StringView path, bool case_insensitive, objpath::
 uint32_t file_object_in_namespace(Process& p, uint64_t attributes, String* device) {
   ObjectManager* objects = system_objects();
   if (!objects) [[unlikely]] return objpath::kStatusPathNotFound;
-  Named n;
+  Named n(work_allocator(p));
   if (const uint32_t status = resolve_name(p, *objects, attributes, false, false, &n)) {
     // An object in the middle of the name (a device, whose own parse takes the rest; \Device\NamedPipe\...) is not the walk's to judge: the file system answers.
     return status == objpath::kStatusTypeMismatch ? objpath::kStatusPathNotFound : status;
@@ -241,7 +247,7 @@ uint32_t file_object_in_namespace(Process& p, uint64_t attributes, String* devic
   const objpath::Entry& entry = n.res.entry;
   if (entry.kind == objpath::EntryKind::None) return objpath::kStatusNameNotFound;
   if (entry.kind != objpath::EntryKind::Object || entry.object_kind != objpath::kDeviceKind) return kTypeMismatch;      // a directory, a link, an event ...: no file
-  return device->assign(StringView(n.res.path, n.res.path_size)) ? kSuccess : 0xC0000017u;
+  return device->assign(n.res.path.view()) ? kSuccess : 0xC0000017u;
 }
 
 uint32_t check_file_object_attributes(Process& p, uint64_t attributes) {
@@ -405,7 +411,7 @@ uint32_t create_object(Process& p, const SyscallRequest& r, ObjectKind kind, boo
   ObjectManager* objects = system_objects();
   if (!objects) return kNotImplemented;
   if (!p.write_user_u64(r.args[0], 0)) return kAccessViolation;      // (no handle, until there is one)
-  Named n;
+  Named n(work_allocator(p));
   if (const uint32_t status = resolve_name(p, *objects, r.args[2], true, kind == ObjectKind::SymbolicLink, &n)) return status;
   uint8_t object_flags[4] = {};
   if (r.args[2] != 0 && !p.read_user(r.args[2] + 24, ByteView(object_flags, 4))) [[unlikely]] return kAccessViolation;
@@ -418,11 +424,11 @@ uint32_t create_object(Process& p, const SyscallRequest& r, ObjectKind kind, boo
   uint32_t granted = 0;
   if (const uint32_t denied = map_sync_access(kind, uint32_t(r.args[1]), false, &granted)) return denied;
   const uint64_t owner = p.runtime() ? p.runtime()->current_thread_id() : p.id();
-  if (kind == ObjectKind::Directory && !n.anonymous) text = StringView(n.res.path, n.res.path_size);      // (a directory keeps its path: names below it are walked from there)
+  if (kind == ObjectKind::Directory && !n.anonymous) text = n.res.path.view();      // (a directory keeps its path: names below it are walked from there)
   ObjectManager::Created c;
   if (same_kind && n.res.entry.builtin) {      // a directory or link that is always there: a handle to it, as an object that has no name of its own
     if (collide && !n.openif) return objpath::kStatusNameCollision;
-    c = objects->create(kind, StringView(), false, false, 0, 0, owner, StringView(n.res.entry.text, n.res.entry.text_size));
+    c = objects->create(kind, StringView(), false, false, 0, 0, owner, n.res.entry.text.view());
     if (c.id != 0) c.status = kNameExistsStatus;
   } else {
     c = objects->create(kind, n.flat(), manual_reset, state, initial, maximum, owner, text);
@@ -444,7 +450,7 @@ uint32_t open_object(Process& p, const SyscallRequest& r, ObjectKind kind) {
   ObjectManager* objects = system_objects();
   if (!objects) return kNotImplemented;
   if (!p.write_user_u64(r.args[0], 0)) return kAccessViolation;
-  Named n;
+  Named n(work_allocator(p));
   if (const uint32_t status = resolve_name(p, *objects, r.args[2], false, kind == ObjectKind::SymbolicLink, &n)) return status;
   uint32_t granted = 0, wanted = uint32_t(r.args[1]);
   ObjectManager::Created c;
@@ -458,7 +464,7 @@ uint32_t open_object(Process& p, const SyscallRequest& r, ObjectKind kind) {
   if (n.res.entry.kind != want || (want == objpath::EntryKind::Object && n.res.entry.object_kind != uint8_t(kind))) return kTypeMismatch;
   if (n.res.entry.builtin) {      // (a handle to a place that is always there)
     const bool root_dir = kind == ObjectKind::Directory;
-    c = objects->create(kind, StringView(), false, false, 0, 0, 0, root_dir ? StringView(n.res.path, n.res.path_size) : StringView(n.res.entry.text, n.res.entry.text_size));
+    c = objects->create(kind, StringView(), false, false, 0, 0, 0, root_dir ? n.res.path.view() : n.res.entry.text.view());
   } else {
     c = objects->open(kind, n.flat());
   }
@@ -667,21 +673,20 @@ uint32_t port_create_object(Process& p, uint64_t handle_at, uint64_t attributes,
 uint32_t port_find_by_name(Process& p, uint64_t unicode_name, uint32_t* id) {
   ObjectManager* objects = system_objects();
   if (!objects) return kNotImplemented;
-  char name[ObjectManager::kNameBytes + 1];
-  uint32_t size = 0;
-  if (const uint32_t status = read_unicode_string(p, unicode_name, name, ObjectManager::kNameBytes, &size)) return status;
-  if (size == 0) return kNameInvalid;
+  String name(work_allocator(p));
+  if (const uint32_t status = read_unicode_string(p, unicode_name, &name)) return status;
+  if (name.empty()) return kNameInvalid;
   objpath::ResolveRequest request;
   request.case_insensitive = true;
   request.name_given = true;
-  request.name = StringView(name, size);
+  request.name = name.view();
   ManagerLookup lookup(*objects);
-  objpath::Resolved res;
+  objpath::Resolved res(work_allocator(p));
   objpath::resolve(lookup, request, &res);
   if (res.status != kSuccess) return res.status;
   if (res.entry.kind == objpath::EntryKind::None) return objpath::kStatusNameNotFound;
   if (res.entry.kind != objpath::EntryKind::Object || res.entry.object_kind != uint8_t(ObjectKind::Port)) return kTypeMismatch;
-  const ObjectManager::Created c = objects->open(ObjectKind::Port, StringView(res.flat, res.flat_size));
+  const ObjectManager::Created c = objects->open(ObjectKind::Port, res.flat.view());
   if (c.id == 0) return c.status;
   *id = c.id;
   return kSuccess;
@@ -1267,13 +1272,13 @@ uint32_t nt_create_section(Process& p, const SyscallRequest& r) {
   // renderer may load: its pages get their protection from the image)
   if (protection_of_page(page, &copy) == 0 || (page == kPageExecute && !image_section)) return kInvalidParameter;
   if (!p.write_user_u64(r.args[0], 0)) return kAccessViolation;
-  Named named;
+  Named named(work_allocator(p));
   if (const uint32_t status = resolve_name(p, *objects, r.args[2], true, false, &named)) return status;
   if (named.exists() == objpath::EntryKind::Directory || named.exists() == objpath::EntryKind::Link) return kTypeMismatch;
   uint64_t size = 0;
   if (r.args[3] != 0 && !p.read_user_u64(r.args[3], &size)) return kAccessViolation;
   filesystem::IFileSystem* fs = nullptr;
-  String host(p.files().allocator());
+  String host(work_allocator(p));
   uint64_t file_size = 0;
   if (file_handle != 0 && file_handle != ~uint64_t{0}) {
     uint64_t slot = 0;
@@ -1316,7 +1321,7 @@ uint32_t nt_create_section(Process& p, const SyscallRequest& r) {
     uint8_t* image = nullptr;
     uint64_t image_size = 0;
     SharedMemory* owner = nullptr;
-    exe::PeFile pe(p.files().allocator());
+    exe::PeFile pe(work_allocator(p));
     ObjectManager::SectionInfo info;
     if (!objects->section_memory(c.id, &image, &image_size, &owner) || !objects->section_info(c.id, &info)) { objects->release(c.id); return 0xC000007Bu; }
     uint32_t header = image_section_status(ConstByteView(image, info.size), pe);
@@ -1359,7 +1364,7 @@ uint32_t query_image_information(Process& p, const SyscallRequest& r, uint32_t i
   uint64_t rounded = 0;
   SharedMemory* owner = nullptr;
   if (!objects->section_memory(id, &storage, &rounded, &owner)) return kInvalidHandle;
-  exe::PeFile pe(p.files().allocator());
+  exe::PeFile pe(work_allocator(p));
   if (!pe.parse(ConstByteView(storage, info.size))) return 0xC000007Bu;
   uint8_t out[64];
   describe_pe_image(pe, info.size, out, ConstByteView(storage, info.size));
@@ -1443,10 +1448,9 @@ uint32_t nt_create_symbolic_link_object(Process& p, const SyscallRequest& r) {
   if (r.args[2] == 0 || r.args[3] == 0 || !p.read_user(r.args[3], ByteView(header, sizeof(header)))) return kAccessViolation;
   const uint32_t length = uint32_t(header[0]) | uint32_t(header[1]) << 8, maximum = uint32_t(header[2]) | uint32_t(header[3]) << 8;
   if (length == 0 || maximum < length) return kInvalidParameter;
-  char target[ObjectManager::kNameBytes + 1];
-  uint32_t size = 0;
-  if (const uint32_t status = read_unicode_string(p, r.args[3], target, ObjectManager::kNameBytes, &size)) return status;
-  return create_object(p, r, ObjectKind::SymbolicLink, false, false, 0, 0, StringView(target, size), true);
+  String target(work_allocator(p));
+  if (const uint32_t status = read_unicode_string(p, r.args[3], &target)) return status;
+  return create_object(p, r, ObjectKind::SymbolicLink, false, false, 0, 0, target.view(), true);
 }
 
 uint32_t typed_handle(Process& p, uint64_t handle, DescriptorKind kind, uint32_t* id) {
@@ -1463,22 +1467,22 @@ uint32_t nt_query_symbolic_link_object(Process& p, const SyscallRequest& r) {
   if (!objects) return kNotImplemented;
   uint32_t id = 0;
   if (const uint32_t status = typed_handle(p, r.args[0], DescriptorKind::SymbolicLink, &id)) return status;
-  char text[ObjectManager::kNameBytes];
-  const uint32_t n = objects->object_text(id, text, sizeof(text));
-  uint16_t units[ObjectManager::kNameBytes];
-  const uint32_t count = utf8_to_utf16(StringView(text, n), units, ObjectManager::kNameBytes);
-  const uint32_t full = 2 * count + 2;
+  String text(work_allocator(p));
+  ByteBuffer units(work_allocator(p));
+  if (!objects->object_text(id, &text) && !text.empty()) [[unlikely]] return kNoMemory;
+  if (!append_utf16_units(text.view(), &units) || !units.put16(0)) [[unlikely]] return kNoMemory;      // (the characters and the end mark)
+  const uint64_t full = units.size();
+  if (full > 0xFFFF) [[unlikely]] return 0xC0000106u;      // STATUS_NAME_TOO_LONG: more than an UNICODE_STRING holds (never made so: the target was one)
   uint8_t header[16];
   if (!p.read_user(r.args[1], ByteView(header, sizeof(header)))) return kAccessViolation;
   const uint32_t maximum = uint32_t(header[2]) | uint32_t(header[3]) << 8;
   uint64_t buffer = 0;
   for (int i = 0; i < 8; ++i) buffer |= uint64_t{header[8 + i]} << (8 * i);
-  if (r.args[2] != 0 && !p.write_user_u32(r.args[2], full)) return kAccessViolation;
+  if (r.args[2] != 0 && !p.write_user_u32(r.args[2], uint32_t(full))) return kAccessViolation;
   if (maximum < full) return 0xC0000023u;      // STATUS_BUFFER_TOO_SMALL
-  uint8_t out[2 * ObjectManager::kNameBytes + 2] = {};
-  for (uint32_t i = 0; i < count; ++i) { out[2 * i] = uint8_t(units[i]); out[2 * i + 1] = uint8_t(units[i] >> 8); }
-  if (!p.write_user(buffer, ConstByteView(out, full))) return kAccessViolation;
-  const uint8_t length[2] = {uint8_t(2 * count), uint8_t((2 * count) >> 8)};
+  if (!p.write_user(buffer, units.view())) return kAccessViolation;
+  const uint64_t characters = full - 2;
+  const uint8_t length[2] = {uint8_t(characters), uint8_t(characters >> 8)};
   return p.write_user(r.args[1], ConstByteView(length, 2)) ? kSuccess : kAccessViolation;
 }
 
@@ -1510,7 +1514,7 @@ const char* object_type_name(ObjectKind kind) {
 // NtQueryDirectoryObject(Handle, Buffer, Length, ReturnSingleEntry, RestartScan, Context, ReturnLength): DIRECTORY_BASIC_INFORMATION entries (name, type name), then an empty
 // entry, then the characters. `*Context` is the number of the entry to give next.
 uint32_t nt_query_directory_object(Process& p, const SyscallRequest& r) {
-  constexpr uint32_t kEntry = 32, kNoMoreEntries = 0x8000001Au, kMoreEntries = 0x105u, kBufferTooSmall = 0xC0000023u, kLimit = 4096;
+  constexpr uint32_t kEntry = 32, kNoMoreEntries = 0x8000001Au, kMoreEntries = 0x105u, kBufferTooSmall = 0xC0000023u;
   uint64_t single_at = 0, restart_at = 0, context_at = 0, returned_at = 0;
   if (!argument(p, r, 3, &single_at) || !argument(p, r, 4, &restart_at) || !argument(p, r, 5, &context_at) || !argument(p, r, 6, &returned_at)) return kAccessViolation;
   const bool single = (single_at & 0xFF) != 0, restart = (restart_at & 0xFF) != 0;
@@ -1521,26 +1525,35 @@ uint32_t nt_query_directory_object(Process& p, const SyscallRequest& r) {
   uint8_t raw[4];
   if (context_at == 0 || !p.read_user(context_at, ByteView(raw, 4))) return kAccessViolation;
   const uint32_t context = uint32_t(raw[0]) | uint32_t(raw[1]) << 8 | uint32_t(raw[2]) << 16 | uint32_t(raw[3]) << 24;
-  const uint32_t length = uint32_t(r.args[2]) < kLimit ? uint32_t(r.args[2]) : kLimit;
+  const uint64_t length = uint32_t(r.args[2]);
   const uint32_t start = restart ? 0 : context;
-  char dir_text[objpath::kMaxPath], flat[objpath::kMaxPath];
-  uint32_t flat_size = 0;
+  allocators::IAllocator& allocator = work_allocator(p);
+  String dir_text(allocator), flat(allocator);
   bool have_dir = false;
-  if (const uint32_t dir_size = objects->object_text(id, dir_text, sizeof(dir_text))) {
-    objpath::Path path;
-    have_dir = path.parse(StringView(dir_text, dir_size)) && path.to_flat(flat, sizeof(flat), &flat_size);
+  if (objects->object_text(id, &dir_text)) {
+    objpath::Path path(allocator);
+    have_dir = path.parse(dir_text.view()) && path.to_flat(&flat);
   }
-  struct Item { char name[ObjectManager::kNameBytes]; uint32_t name_size = 0; ObjectKind kind = ObjectKind::None; uint16_t units[ObjectManager::kNameBytes]; uint32_t unit_count = 0; StringView type; };
+  struct Item {
+    explicit Item(allocators::IAllocator& a) : name(a), units(a) {}
+    String name;
+    ObjectKind kind = ObjectKind::None;
+    ByteBuffer units;      // the name in UTF-16LE
+    StringView type;
+  };
+  bool out_of_memory = false;
   auto fetch = [&](uint32_t index, Item* item) {
-    if (!have_dir || !objects->directory_child(StringView(flat, flat_size), index, item->name, sizeof(item->name), &item->name_size, &item->kind)) return false;
-    item->unit_count = utf8_to_utf16(StringView(item->name, item->name_size), item->units, ObjectManager::kNameBytes);
+    if (!have_dir || !objects->directory_child(flat.view(), index, &item->name, &item->kind)) return false;
+    item->units.clear();
+    if (!append_utf16_units(item->name.view(), &item->units)) [[unlikely]] { out_of_memory = true; return false; }
     item->type = StringView(object_type_name(item->kind));
     return true;
   };
-  auto strings_of = [](const Item& item) { return 2 * item.unit_count + 2 + 2 * uint32_t(item.type.size()) + 2; };
+  auto strings_of = [](const Item& item) { return uint64_t(item.units.size()) + 2 + 2 * item.type.size() + 2; };
   // How many entries fit: the entries and the empty one are kEntry bytes each, the characters follow.
-  Item item;
-  uint32_t count = 0, string_bytes = 0, first_needed = 0;
+  Item item(allocator);
+  uint32_t count = 0;
+  uint64_t string_bytes = 0, first_needed = 0;
   bool more = false;
   while (fetch(start + count, &item)) {
     if (count == 0) first_needed = 2 * kEntry + strings_of(item);
@@ -1549,41 +1562,44 @@ uint32_t nt_query_directory_object(Process& p, const SyscallRequest& r) {
     ++count;
     if (single) break;
   }
+  if (out_of_memory) [[unlikely]] return kNoMemory;
   auto set_context = [&](uint32_t value) {
     const uint8_t ctx[4] = {uint8_t(value), uint8_t(value >> 8), uint8_t(value >> 16), uint8_t(value >> 24)};
     return p.write_user(context_at, ConstByteView(ctx, 4));
   };
-  uint8_t out[kLimit] = {};
+  ByteBuffer out(allocator);      // (what is given: the entries, the empty one, the characters)
+  if (!out.put_zeros(uint64_t{kEntry} * (count + 1) + string_bytes)) [[unlikely]] return kNoMemory;
   if (count == 0) {      // nothing to give: the empty entry alone
     uint32_t status = kNoMoreEntries;
     if (more) {
       if (single) {
-        if (returned_at != 0 && !p.write_user_u32(returned_at, first_needed)) return kAccessViolation;
+        if (returned_at != 0 && !p.write_user_u32(returned_at, first_needed > 0xFFFFFFFFu ? 0xFFFFFFFFu : uint32_t(first_needed))) return kAccessViolation;
         return kBufferTooSmall;
       }
       status = kMoreEntries;
     }
-    if (length >= kEntry && !p.write_user(r.args[1], ConstByteView(out, kEntry))) return kAccessViolation;
+    if (length >= kEntry && !p.write_user(r.args[1], out.view().first(kEntry))) return kAccessViolation;
     if (returned_at != 0 && !p.write_user_u32(returned_at, kEntry)) return kAccessViolation;
     if (status == kMoreEntries && !set_context(start)) return kAccessViolation;
     return status;
   }
-  auto put16 = [&](uint32_t at, uint32_t v) { out[at] = uint8_t(v); out[at + 1] = uint8_t(v >> 8); };
-  auto put64 = [&](uint32_t at, uint64_t v) { for (uint32_t i = 0; i < 8; ++i) out[at + i] = uint8_t(v >> (8 * i)); };
-  uint32_t used = kEntry * (count + 1);
+  const ByteView bytes = out.writable_view();
+  auto put16 = [&](uint64_t at, uint32_t v) { bytes[at] = uint8_t(v); bytes[at + 1] = uint8_t(v >> 8); };
+  auto put64 = [&](uint64_t at, uint64_t v) { for (uint32_t i = 0; i < 8; ++i) bytes[at + i] = uint8_t(v >> (8 * i)); };
+  uint64_t used = uint64_t{kEntry} * (count + 1);
   for (uint32_t i = 0; i < count; ++i) {
     if (!fetch(start + i, &item)) return kBufferTooSmall;      // (the directory changed under us)
-    const uint32_t name_bytes = 2 * item.unit_count, type_bytes = 2 * uint32_t(item.type.size());
-    if (uint64_t{used} + name_bytes + type_bytes + 4 > kLimit) return kBufferTooSmall;
+    const uint32_t name_bytes = uint32_t(item.units.size()), type_bytes = 2 * uint32_t(item.type.size());
+    if (used + name_bytes + type_bytes + 4 > out.size()) return kBufferTooSmall;      // (the directory changed under us)
     put16(i * kEntry, name_bytes); put16(i * kEntry + 2, name_bytes + 2); put64(i * kEntry + 8, r.args[1] + used);
-    for (uint32_t k = 0; k < item.unit_count; ++k) put16(used + 2 * k, item.units[k]);
+    bytes.subview(used, name_bytes).copy_from(item.units.view());
     used += name_bytes + 2;
     put16(i * kEntry + 16, type_bytes); put16(i * kEntry + 18, type_bytes + 2); put64(i * kEntry + 24, r.args[1] + used);
     for (uint32_t k = 0; k < item.type.size(); ++k) put16(used + 2 * k, uint8_t(item.type[k]));
     used += type_bytes + 2;
   }
-  if (!p.write_user(r.args[1], ConstByteView(out, used))) return kAccessViolation;
-  if (returned_at != 0 && !p.write_user_u32(returned_at, used)) return kAccessViolation;
+  if (!p.write_user(r.args[1], out.view().first(used))) return kAccessViolation;
+  if (returned_at != 0 && !p.write_user_u32(returned_at, uint32_t(used))) return kAccessViolation;
   if (!set_context(start + count)) return kAccessViolation;
   return more && !single ? kMoreEntries : kSuccess;
 }
@@ -1772,7 +1788,7 @@ uint32_t map_view_common(Process& p, uint64_t section, uint64_t process_handle, 
   }
   if (status != kSuccess && status != kStatusImageNotAtBase) [[unlikely]] return status;
   if (!remote) {
-    String file(p.files().allocator());
+    String file(work_allocator(p));
     if (objects->section_file_path(id, &file)) p.note_view_file(base, file.view());
   }
   if (p.write_user_u64(base_at, base) && p.write_user_u64(size_at, view)) return status;
@@ -1844,7 +1860,7 @@ uint32_t nt_map_view_of_section_ex(Process& p, const SyscallRequest& r) {
     const uint32_t id = object_of(p, r.args[0], DescriptorKind::Section);
     if (!objects || !id || !objects->section_info(id, &info) || !objects->section_memory(id, &file_bytes, &stored, &owner)) [[unlikely]] return kInvalidHandle;
     if (!(info.attributes & 0x1000000u)) [[unlikely]] return kInvalidParameter;      // (not an image)
-    exe::PeFile pe(p.files().allocator());
+    exe::PeFile pe(work_allocator(p));
     if (!pe.parse(ConstByteView(file_bytes, info.size))) [[unlikely]] return 0xC000007Bu;
     if (pe.machine() != machine) [[unlikely]] return kStatusNotSupported;
   }
@@ -2098,7 +2114,7 @@ uint32_t type_index_of(const char* name) {
 
 // NtQueryObject(ObjectTypeInformation) of an object of the type `name`: the record, its name after it; STATUS_INFO_LENGTH_MISMATCH if the buffer does not hold it all.
 uint32_t answer_object_type(Process& p, const SyscallRequest& r, uint64_t returned, const char* name) {
-  ByteBuffer record(p.files().allocator());
+  ByteBuffer record(work_allocator(p));
   if (!put_type_record(record, type_index_of(name), r.args[2], 1, 1)) [[unlikely]] return 0xC0000017u;      // STATUS_NO_MEMORY
   const uint32_t need = uint32_t(record.size());
   if (returned != 0 && !p.write_user_u32(returned, need)) [[unlikely]] return kAccessViolation;
@@ -2110,7 +2126,7 @@ uint32_t answer_object_type(Process& p, const SyscallRequest& r, uint64_t return
 // it, the next one again on an 8-byte boundary. The handle is not looked at. A buffer that is too small gets STATUS_INFO_LENGTH_MISMATCH and the length needed.
 uint32_t answer_object_types(Process& p, const SyscallRequest& r, uint64_t returned) {
   constexpr uint32_t kCount = sizeof(kObjectTypes) / sizeof(kObjectTypes[0]);
-  ByteBuffer all(p.files().allocator());
+  ByteBuffer all(work_allocator(p));
   if (!all.put32(kCount) || !all.put32(0)) [[unlikely]] return 0xC0000017u;
   for (uint32_t i = 0; i < kCount; ++i) {
     if (!put_type_record(all, i, r.args[2] + all.size(), 0, 0)) [[unlikely]] return 0xC0000017u;
@@ -2124,7 +2140,7 @@ uint32_t answer_object_types(Process& p, const SyscallRequest& r, uint64_t retur
 
 // NtQueryObject of a pseudo handle: -1 the calling process, -2 the calling thread (no name; every right of the type; no handle flags).
 uint32_t query_pseudo_object(Process& p, const SyscallRequest& r, uint64_t returned, bool process) {
-  ByteBuffer record(p.files().allocator());
+  ByteBuffer record(work_allocator(p));
   switch (uint32_t(r.args[1])) {
     case 0:      // OBJECT_BASIC_INFORMATION
       if (!record.put32(0) || !record.put32(0x1FFFFFu) || !record.put32(1) || !record.put32(1) || !record.put_zeros(40)) [[unlikely]] return 0xC0000017u;
@@ -2154,7 +2170,7 @@ uint32_t query_station_object(Process& p, const SyscallRequest& r, uint64_t retu
   uint32_t granted = 0;
   if (!win32k::user::station_object_name || !win32k::user::station_object_name(p.id(), r.args[0], &desktop, name, 160, &count, &granted)) [[unlikely]] return kInvalidHandle;
   const uint32_t info_class = uint32_t(r.args[1]), length = uint32_t(r.args[3]);
-  ByteBuffer record(p.files().allocator());
+  ByteBuffer record(work_allocator(p));
   uint32_t need = 0;
   auto put_string = [&](const char16_t* text, uint32_t units, uint32_t header) {      // a UNICODE_STRING at the start, its characters after `header` bytes
     const uint32_t bytes = 2 * units;
@@ -2216,76 +2232,59 @@ uint32_t nt_query_object(Process& p, const SyscallRequest& r) {
     }
     case 1: {    // OBJECT_NAME_INFORMATION: a UNICODE_STRING and its characters; the absolute path of the name an object was made with
       ObjectManager* objects = system_objects();
-      char text[objpath::kMaxPath];
-      uint32_t chars = 0;
+      String text(work_allocator(p));
+      bool kept = true;      // (false: memory ran out)
       const DescriptorKind kind = p.files().kind(slot);
       if (objects && kind == DescriptorKind::ObjectDirectory) {
-        chars = objects->object_text(uint32_t(p.files().token(slot)), text, sizeof(text));
+        if (!objects->object_text(uint32_t(p.files().token(slot)), &text)) text.clear();
       } else if (kind == DescriptorKind::File || kind == DescriptorKind::Directory) {
         // The NT name of a file: "\Device\HarddiskVolume1\dir\file" (drive C:'s volume; FileNameInformation gives the part after it). Chromium's sandbox
         // builds its rules from these names (the DLLs a renderer may load).
         const OpenObject* object = p.files().object(slot);
         if (object) {
-          String spelled(p.files().allocator());
+          String spelled(work_allocator(p));
           if (!p.files().canonical_path(object->path.view(), &spelled) && !spelled.assign(object->path.view())) return 0xC0000017u;      // STATUS_NO_MEMORY
-          static const char kDevice[] = "\\Device\\HarddiskVolume1";
-          for (uint32_t i = 0; kDevice[i] && chars < sizeof(text); ++i) text[chars++] = kDevice[i];
-          for (char ch : spelled.view()) {
-            if (chars >= sizeof(text)) return 0xC0000106u;      // STATUS_NAME_TOO_LONG
-            text[chars++] = ch == '/' ? '\\' : ch;
-          }
+          kept = text.assign("\\Device\\HarddiskVolume1") && text.reserve(text.size() + spelled.size());
+          for (char ch : spelled.view()) kept = kept && text.push_back(ch == '/' ? '\\' : ch);
         }
       } else if (kind == DescriptorKind::Key) {
         if (key_is_deleted(p, p.files().token(slot))) [[unlikely]] return 0xC000017Cu;      // STATUS_KEY_DELETED
-        String full(p.files().allocator());
-        if (key_full_name(p, p.files().token(slot), &full)) {
-          const uint32_t n = full.size() < sizeof(text) ? uint32_t(full.size()) : uint32_t(sizeof(text));
-          for (uint32_t i = 0; i < n; ++i) text[i] = full.view()[i];
-          chars = n;
-        }
+        if (!key_full_name(p, p.files().token(slot), &text)) text.clear();
       } else if (kind == DescriptorKind::Pipe || kind == DescriptorKind::Mailslot) {      // "\Device\NamedPipe\name", "\Device\Mailslot\name", the devices and their roots
-        String spelled(p.files().allocator());
-        const bool named = kind == DescriptorKind::Pipe ? pipe_object_name(p, slot, &spelled) : mailslot_object_name(p, slot, &spelled);
+        const bool named = kind == DescriptorKind::Pipe ? pipe_object_name(p, slot, &text) : mailslot_object_name(p, slot, &text);
         if (!named) return 0xC0000039u;      // STATUS_OBJECT_PATH_INVALID: an anonymous pipe has no path
-        for (char ch : spelled.view()) {
-          if (chars >= sizeof(text)) return 0xC0000106u;      // STATUS_NAME_TOO_LONG
-          text[chars++] = ch;
-        }
       } else if (kind == DescriptorKind::Null || kind == DescriptorKind::MountManager) {      // a device opened itself: its name in \Device
-        const StringView device = kind == DescriptorKind::Null ? StringView("\\Device\\Null") : StringView("\\Device\\MountPointManager");
-        for (char ch : device) text[chars++] = ch;
+        kept = text.assign(kind == DescriptorKind::Null ? StringView("\\Device\\Null") : StringView("\\Device\\MountPointManager"));
       } else if (objects && is_object_kind(kind)) {
-        char flat[ObjectManager::kNameBytes];
-        const uint32_t flat_size = objects->object_name(uint32_t(p.files().token(slot)), flat, sizeof(flat));
-        objpath::Path path;
-        if (flat_size != 0 && objpath::flat_to_path(StringView(flat, flat_size), &path)) path.format(text, sizeof(text), &chars);
+        String flat(work_allocator(p));
+        objpath::Path path(work_allocator(p));
+        if (objects->object_name(uint32_t(p.files().token(slot)), &flat) && objpath::flat_to_path(flat.view(), &path)) kept = text.assign(path.format());
       }
-      uint16_t units[objpath::kMaxPath];
-      const uint32_t count = utf8_to_utf16(StringView(text, chars), units, objpath::kMaxPath);
-      const uint32_t bytes = 2 * count, need = count == 0 ? 16 : 16 + bytes + 2;      // (an object without a name is an empty string with no characters)
+      ByteBuffer units(work_allocator(p));
+      if (!kept || !append_utf16_units(text.view(), &units)) [[unlikely]] return 0xC0000017u;      // STATUS_NO_MEMORY
+      const uint64_t bytes = units.size();
+      if (bytes + 2 > 0xFFFF) [[unlikely]] return 0xC0000106u;      // STATUS_NAME_TOO_LONG: more than an UNICODE_STRING holds
+      const uint32_t need = bytes == 0 ? 16 : uint32_t(16 + bytes + 2);      // (an object without a name is an empty string with no characters)
       if (returned != 0 && !p.write_user_u32(returned, need)) return kAccessViolation;
       // The I/O manager answers for a file (a disk file, a pipe, a mailslot): a buffer that holds the UNICODE_STRING but not the whole name gets as much of the name as fits
       // and STATUS_BUFFER_OVERFLOW. The object manager's own objects take all or nothing (STATUS_INFO_LENGTH_MISMATCH).
       const bool file_object = kind == DescriptorKind::File || kind == DescriptorKind::Directory || kind == DescriptorKind::Pipe || kind == DescriptorKind::Mailslot ||
                                kind == DescriptorKind::Null || kind == DescriptorKind::MountManager;
-      if (length < need && file_object && length >= 16) {
-        const uint32_t fit = ((length - 16) / 2 < count ? (length - 16) / 2 : count);
-        uint8_t part[16 + 2 * objpath::kMaxPath] = {};
-        part[0] = uint8_t(2 * fit); part[1] = uint8_t((2 * fit) >> 8); part[2] = part[0]; part[3] = part[1];
+      const bool partial = length < need && file_object && length >= 16;
+      if (length < need && !partial) return 0xC0000004u;
+      const uint64_t given = partial ? ((length - 16) / 2 < bytes / 2 ? (length - 16) / 2 : bytes / 2) * 2 : bytes;      // the bytes of the characters given
+      ByteBuffer answer(work_allocator(p));
+      if (!answer.put_zeros(partial ? 16 + given : need)) [[unlikely]] return 0xC0000017u;
+      const ByteView view = answer.writable_view();
+      if (bytes != 0) {
+        const uint64_t maximum = partial ? given : bytes + 2;
+        view[0] = uint8_t(given); view[1] = uint8_t(given >> 8); view[2] = uint8_t(maximum); view[3] = uint8_t(maximum >> 8);
         const uint64_t text_at = r.args[2] + 16;
-        for (uint32_t i = 0; i < 8; ++i) part[8 + i] = uint8_t(text_at >> (8 * i));
-        for (uint32_t i = 0; i < fit; ++i) { part[16 + 2 * i] = uint8_t(units[i]); part[16 + 2 * i + 1] = uint8_t(units[i] >> 8); }
-        return p.write_user(r.args[2], ConstByteView(part, 16 + 2 * fit)) ? 0x80000005u : kAccessViolation;      // STATUS_BUFFER_OVERFLOW
+        for (uint32_t i = 0; i < 8; ++i) view[8 + i] = uint8_t(text_at >> (8 * i));
+        view.subview(16, given).copy_from(units.view().first(given));
       }
-      if (length < need) return 0xC0000004u;
-      uint8_t full[16 + 2 * objpath::kMaxPath + 2] = {};
-      if (count != 0) {
-        full[0] = uint8_t(bytes); full[1] = uint8_t(bytes >> 8); full[2] = uint8_t(bytes + 2); full[3] = uint8_t((bytes + 2) >> 8);
-        const uint64_t text_at = r.args[2] + 16;
-        for (uint32_t i = 0; i < 8; ++i) full[8 + i] = uint8_t(text_at >> (8 * i));
-      }
-      for (uint32_t i = 0; i < count; ++i) { full[16 + 2 * i] = uint8_t(units[i]); full[16 + 2 * i + 1] = uint8_t(units[i] >> 8); }
-      return p.write_user(r.args[2], ConstByteView(full, need)) ? kSuccess : kAccessViolation;
+      if (!p.write_user(r.args[2], answer.view())) return kAccessViolation;
+      return partial ? 0x80000005u : kSuccess;      // STATUS_BUFFER_OVERFLOW
     }
     case 2: {      // OBJECT_TYPE_INFORMATION (a reserve object is of the type of what it reserves)
       const DescriptorKind kind = p.files().kind(slot);
@@ -2362,7 +2361,7 @@ uint32_t create_payload_object(Process& p, ObjectKind kind, uint64_t attributes,
   if (!objects) return kNotImplemented;
   if (kind != ObjectKind::DxgSharedResource && kind != ObjectKind::DxgSharedSync) return kInvalidParameter;
   if (!p.write_user_u64(handle_at, 0)) return kAccessViolation;
-  Named n;
+  Named n(work_allocator(p));
   if (const uint32_t status = resolve_name(p, *objects, attributes, true, false, &n)) return status;
   if (n.exists() != objpath::EntryKind::None) return n.exists() == objpath::EntryKind::Object ? objpath::kStatusNameCollision : kTypeMismatch;
   const DescriptorKind dk = descriptor_kind_of(kind);
@@ -2381,7 +2380,7 @@ uint32_t open_payload_object(Process& p, ObjectKind kind, uint64_t attributes, u
   ObjectManager* objects = system_objects();
   if (!objects) return kNotImplemented;
   if (!p.write_user_u64(handle_at, 0)) return kAccessViolation;
-  Named n;
+  Named n(work_allocator(p));
   if (const uint32_t status = resolve_name(p, *objects, attributes, false, false, &n)) return status;
   if (n.same_object != 0) return kTypeMismatch;
   if (n.res.entry.kind == objpath::EntryKind::None) return objpath::kStatusNameNotFound;

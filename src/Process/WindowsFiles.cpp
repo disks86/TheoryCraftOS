@@ -184,12 +184,14 @@ uint32_t read_unicode_string(Process& p, uint64_t address, String* out) {
   const uint64_t length = header[0] | (uint64_t{header[1]} << 8);
   uint64_t buffer = 0;
   for (uint32_t i = 0; i < 8; ++i) buffer |= uint64_t{header[8 + i]} << (8 * i);
-  if (length % 2 != 0 || length > 2 * kMaxPath) return kObjectNameInvalid;
+  // (as the object manager captures a name: an odd length, or one with no room left for the terminator, is no name; how long a path may be is the file system's to say)
+  if (length % 2 != 0 || length >= 65534) return kObjectNameInvalid;
   out->clear();
   if (length == 0) return kSuccess;
-  uint8_t units[2 * kMaxPath];
-  if (!p.read_user(buffer, ByteView(units, length))) return kAccessViolation;
-  return util::append_utf8_from_utf16le(out, ConstByteView(units, length)) ? kSuccess : kNoMemory;
+  ByteBuffer units(out->allocator());
+  if (!units.put_zeros(length)) [[unlikely]] return kNoMemory;
+  if (!p.read_user(buffer, units.writable_view())) return kAccessViolation;
+  return util::append_utf8_from_utf16le(out, units.view()) ? kSuccess : kNoMemory;
 }
 
 // The checks Windows' object manager and file system make of an NT file name before anything is looked up. An absolute name starts with a backslash (else

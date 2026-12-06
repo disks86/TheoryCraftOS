@@ -561,8 +561,7 @@ uint32_t nt_tcos_token(Process& p, const SyscallRequest& r) {
       return p.write_user(a[2], sd.view()) ? kSuccess : kAccessViolation;
     }
     case TCOS_THREAD_SD_SET: case TCOS_OBJECT_SD_GET: case TCOS_OBJECT_SD_SET: {      // (op, handle, required, buffer, length-or-capacity, &needed)
-      char key[300];
-      uint32_t key_size = 0;
+      String key(*objects->allocator());      // (a file's path, or an object's key: as long as they are)
       DescriptorKind kind = DescriptorKind::Closed;
       uint64_t token = 0;
       uint32_t granted_mask = 0xFFFFFFFFu;
@@ -571,8 +570,7 @@ uint32_t nt_tcos_token(Process& p, const SyscallRequest& r) {
         token = a[1] == kCurrentProcess ? p.id() : (p.runtime() ? p.runtime()->current_thread_id() : p.id());
         char k[16];
         const uint32_t n = ObjectManager::object_key(a[1] == kCurrentProcess ? 'p' : 'h', uint32_t(token), k);
-        for (uint32_t i = 0; i < n; ++i) key[i] = k[i];
-        key_size = n;
+        if (!key.assign(StringView(k, n))) [[unlikely]] return kNoResources;
         slot = ProcessFiles::kMaxDescriptors;      // (no table entry)
       } else {
       if (!slot_of(a[1], &slot)) return kInvalidHandle;
@@ -583,9 +581,8 @@ uint32_t nt_tcos_token(Process& p, const SyscallRequest& r) {
       switch (kind) {
         case DescriptorKind::File: case DescriptorKind::Directory: {
           OpenObject* o = p.files().object(slot);
-          if (!o || o->path.size() >= 260) return kInvalidHandle;
-          for (uint64_t i = 0; i < o->path.size(); ++i) key[i] = o->path.view()[i];
-          key_size = uint32_t(o->path.size());
+          if (!o) return kInvalidHandle;
+          if (!key.assign(o->path.view())) [[unlikely]] return kNoResources;
           granted_mask = o->granted_access == 0xFFFFFFFFu ? o->granted_access : (o->granted_access & kMaximumAllowed) ? 0xFFFFFFFFu : (kFileMapping.map(o->granted_access) | 0x100000u);      // (the generic rights spelled out; SYNCHRONIZE is not asked for)
           break;
         }
@@ -596,15 +593,13 @@ uint32_t nt_tcos_token(Process& p, const SyscallRequest& r) {
           if (!objects->query_process(uint32_t(token), &exited, &code, &pid)) return kInvalidHandle;
           char k[16];
           const uint32_t n = ObjectManager::object_key(pid >= (uint64_t{1} << 20) || op == TCOS_THREAD_SD_SET ? 'h' : 'p', uint32_t(pid), k);
-          for (uint32_t i = 0; i < n; ++i) key[i] = k[i];
-          key_size = n;
+          if (!key.assign(StringView(k, n))) [[unlikely]] return kNoResources;
           break;
         }
         case DescriptorKind::Thread: {
           char k[16];
           const uint32_t n = ObjectManager::object_key('h', uint32_t(token), k);
-          for (uint32_t i = 0; i < n; ++i) key[i] = k[i];
-          key_size = n;
+          if (!key.assign(StringView(k, n))) [[unlikely]] return kNoResources;
           break;
         }
         case DescriptorKind::Pipe: {
@@ -614,32 +609,27 @@ uint32_t nt_tcos_token(Process& p, const SyscallRequest& r) {
           const bool gone = objects->pipe_client_gone_locked(id, end);
           objects->sync().unlock();
           if (gone) return 0xC00000B0u;      // STATUS_PIPE_DISCONNECTED
-          char name[ObjectManager::kNameBytes];
-          const uint32_t name_size = objects->object_name(id, name, sizeof(name));
-          if (name_size != 0) {
-            key_size = ObjectManager::pipe_security_key(StringView(name, name_size), key, sizeof(key));
-            if (key_size == 0) [[unlikely]] return kInvalidHandle;
+          String name(*objects->allocator());
+          if (objects->object_name(id, &name)) {
+            if (!ObjectManager::pipe_security_key(name.view(), &key)) [[unlikely]] return kNoResources;
             break;
           }
           char k[16];
           const uint32_t n = ObjectManager::object_key('n', id, k);
-          for (uint32_t i = 0; i < n; ++i) key[i] = k[i];
-          key_size = n;
+          if (!key.assign(StringView(k, n))) [[unlikely]] return kNoResources;
           break;
         }
         case DescriptorKind::Key: {
           char k[16];
           const uint32_t n = ObjectManager::object_key('k', uint32_t(token), k);
-          for (uint32_t i = 0; i < n; ++i) key[i] = k[i];
-          key_size = n;
+          if (!key.assign(StringView(k, n))) [[unlikely]] return kNoResources;
           break;
         }
         case DescriptorKind::Event: case DescriptorKind::Mutex: case DescriptorKind::Semaphore: case DescriptorKind::Timer: case DescriptorKind::Section: case DescriptorKind::Job:
         case DescriptorKind::DebugObject: case DescriptorKind::ChangeNotification: case DescriptorKind::Token: case DescriptorKind::KeyedEvent: case DescriptorKind::IoCompletion: case DescriptorKind::Reserve: case DescriptorKind::ObjectDirectory: case DescriptorKind::SymbolicLink: case DescriptorKind::Port: case DescriptorKind::DxgSharedResource: case DescriptorKind::DxgSharedSync: {
           char k[16];
           const uint32_t n = ObjectManager::object_key('s', uint32_t(token), k);
-          for (uint32_t i = 0; i < n; ++i) key[i] = k[i];
-          key_size = n;
+          if (!key.assign(StringView(k, n))) [[unlikely]] return kNoResources;
           break;
         }
         default: return kObjectTypeMismatch;
@@ -650,12 +640,12 @@ uint32_t nt_tcos_token(Process& p, const SyscallRequest& r) {
       if (required & ~granted_mask) return kAccessDenied;
       if ((required & 0x01000000u) && !caller_privilege_enabled(p, 8 /* SeSecurityPrivilege */)) return 0xC0000061u;      // STATUS_PRIVILEGE_NOT_HELD (checked when the descriptor is used)
       if (op == TCOS_OBJECT_SD_GET) {
-        const uint32_t size = objects->security_size(StringView(key, key_size));
+        const uint32_t size = objects->security_size(key.view());
         if (a[5] != 0 && !p.write_user_u32(a[5], size)) return kAccessViolation;
         if (size == 0) return kSuccess;
         if (a[4] < size) return kBufferTooSmall;
         ByteBuffer sd(*objects->allocator());
-        if (!sd.put_zeros(size) || objects->security_get(StringView(key, key_size), sd.writable_view()) != size) return kNoResources;
+        if (!sd.put_zeros(size) || objects->security_get(key.view(), sd.writable_view()) != size) return kNoResources;
         return p.write_user(a[3], sd.view()) ? kSuccess : kAccessViolation;
       }
       const uint64_t length = a[4];
@@ -663,7 +653,7 @@ uint32_t nt_tcos_token(Process& p, const SyscallRequest& r) {
       ByteBuffer sd(*objects->allocator());
       if (length != 0 && (!sd.put_zeros(length) || !p.read_user(a[3], sd.writable_view()))) return kAccessViolation;
       if (length != 0 && !security::valid_descriptor(sd.view())) return 0xC0000079u;      // STATUS_INVALID_SECURITY_DESCR
-      return objects->security_set(StringView(key, key_size), sd.view()) ? kSuccess : kNoResources;
+      return objects->security_set(key.view(), sd.view()) ? kSuccess : kNoResources;
     }
     default: return kInvalidParameter;
   }

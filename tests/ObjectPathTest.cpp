@@ -31,21 +31,30 @@ static int g_failed = 0;
 
 using namespace process::objpath;
 
+struct TestAllocator final : allocators::IAllocator {
+  void* allocate(uint64_t size) override { return malloc(size); }
+  void* allocate_aligned(uint64_t size, uint64_t align) override { return aligned_alloc(align, (size + align - 1) / align * align); }
+  void deallocate(void* p) override { free(p); }
+};
+static TestAllocator g_alloc;
+
 struct Fake : ILookup {
-  std::map<std::string, Entry> entries;
-  void add_dir(const std::string& flat, const std::string& path) { Entry e; e.kind = EntryKind::Directory; e.text_size = uint32_t(path.size()); memcpy(e.text, path.data(), path.size()); entries[flat] = e; }
-  void add_link(const std::string& flat, const std::string& target) { Entry e; e.kind = EntryKind::Link; e.text_size = uint32_t(target.size()); memcpy(e.text, target.data(), target.size()); entries[flat] = e; }
-  void add_object(const std::string& flat) { Entry e; e.kind = EntryKind::Object; e.object_kind = 1; entries[flat] = e; }
-  bool find(StringView flat, bool case_insensitive, Entry* out) override {
+  struct Item { EntryKind kind; uint8_t object_kind; std::string text; };
+  std::map<std::string, Item> entries;
+  void add_dir(const std::string& flat, const std::string& path) { entries[flat] = Item{EntryKind::Directory, 0, path}; }
+  void add_link(const std::string& flat, const std::string& target) { entries[flat] = Item{EntryKind::Link, 0, target}; }
+  void add_object(const std::string& flat) { entries[flat] = Item{EntryKind::Object, 1, std::string()}; }
+  Found find(StringView flat, bool case_insensitive, Entry* out) override {
     auto it = entries.find(std::string(flat.data(), flat.size()));
     if (it == entries.end() && case_insensitive) {
       for (it = entries.begin(); it != entries.end() && !StringView(it->first.data(), it->first.size()).equals_ignore_case(flat); ++it) {}
     }
-    if (it == entries.end()) return false;
-    *out = it->second;
-    out->flat_size = uint32_t(it->first.size());
-    memcpy(out->flat, it->first.data(), it->first.size());
-    return true;
+    if (it == entries.end()) return Found::No;
+    out->reset();
+    out->kind = it->second.kind;
+    out->object_kind = it->second.object_kind;
+    if (!out->text.assign(StringView(it->second.text.data(), it->second.text.size())) || !out->flat.assign(StringView(it->first.data(), it->first.size()))) return Found::NoMemory;
+    return Found::Yes;
   }
 };
 
@@ -57,26 +66,25 @@ static Resolved walk(Fake& f, const char* name, const char* root = nullptr, bool
   if (name) rq.name = name;
   rq.case_insensitive = ci;
   rq.open_link = open_link;
-  Resolved r;
+  Resolved r(g_alloc);
   resolve(f, rq, &r);
   return r;
 }
-static bool same(const Resolved& r, const char* flat) { return StringView(r.flat, r.flat_size) == StringView(flat); }
+static bool same(const Resolved& r, const char* flat) { return r.flat.view() == StringView(flat); }
 
 static void test_flat_names() {
-  Path p;
-  char buf[kMaxPath];
-  uint32_t n = 0;
+  Path p(g_alloc);
+  String buf(g_alloc);
   CHECK(p.parse("\\BaseNamedObjects\\a\\b"));
-  CHECK(p.to_flat(buf, sizeof(buf), &n) && StringView(buf, n) == "a\\b");
-  CHECK(p.parse("\\basenamedobjects\\a") && p.to_flat(buf, sizeof(buf), &n) && StringView(buf, n) == "a");
-  CHECK(p.parse("\\Sessions\\1\\BaseNamedObjects\\x") && p.to_flat(buf, sizeof(buf), &n) && StringView(buf, n) == "\x01x");
-  CHECK(p.parse("\\??\\PIPE\\x") && p.to_flat(buf, sizeof(buf), &n) && StringView(buf, n) == "\\??\\PIPE\\x");
-  CHECK(p.parse("\\") && p.to_flat(buf, sizeof(buf), &n) && StringView(buf, n) == "\\");
+  CHECK(p.to_flat(&buf) && buf.view() == "a\\b");
+  CHECK(p.parse("\\basenamedobjects\\a") && p.to_flat(&buf) && buf.view() == "a");
+  CHECK(p.parse("\\Sessions\\1\\BaseNamedObjects\\x") && p.to_flat(&buf) && buf.view() == "\x01x");
+  CHECK(p.parse("\\??\\PIPE\\x") && p.to_flat(&buf) && buf.view() == "\\??\\PIPE\\x");
+  CHECK(p.parse("\\") && p.to_flat(&buf) && buf.view() == "\\");
   CHECK(!p.parse("\\\\a") && !p.parse("\\a\\") && !p.parse("a"));
-  CHECK(flat_to_path("x\\y", &p) && p.format(buf, sizeof(buf), &n) && StringView(buf, n) == "\\BaseNamedObjects\\x\\y");
-  CHECK(flat_to_path("\x01z", &p) && p.format(buf, sizeof(buf), &n) && StringView(buf, n) == "\\Sessions\\1\\BaseNamedObjects\\z");
-  CHECK(flat_to_path("", &p) && p.format(buf, sizeof(buf), &n) && StringView(buf, n) == "\\BaseNamedObjects");
+  CHECK(flat_to_path("x\\y", &p) && p.format() == "\\BaseNamedObjects\\x\\y");
+  CHECK(flat_to_path("\x01z", &p) && p.format() == "\\Sessions\\1\\BaseNamedObjects\\z");
+  CHECK(flat_to_path("", &p) && p.format() == "\\BaseNamedObjects");
   StringView dir, leaf;
   split_flat("a\\b\\c", &dir, &leaf);
   CHECK(dir == "a\\b" && leaf == "c");
@@ -166,9 +174,9 @@ static void test_links() {
   r = walk(f, "\\DosDevices\\mine", nullptr, false, true);      // OBJ_OPENLINK: the link itself
   CHECK(r.status == 0 && r.entry.kind == EntryKind::Link && !r.entry.builtin);
   r = walk(f, "\\DosDevices", nullptr, false, true);
-  CHECK(r.status == 0 && r.entry.kind == EntryKind::Link && r.entry.builtin && StringView(r.entry.text, r.entry.text_size) == "\\??");
+  CHECK(r.status == 0 && r.entry.kind == EntryKind::Link && r.entry.builtin && r.entry.text.view() == "\\??");
   r = walk(f, "\\DosDevices");
-  CHECK(r.status == 0 && r.entry.kind == EntryKind::Directory && StringView(r.path, r.path_size) == "\\??");
+  CHECK(r.status == 0 && r.entry.kind == EntryKind::Directory && r.path.view() == "\\??");
   // Local and Global
   r = walk(f, "\\BaseNamedObjects\\Global\\top");
   CHECK(r.status == 0 && r.entry.kind == EntryKind::Object && same(r, "top"));
@@ -181,9 +189,9 @@ static void test_links() {
   r = walk(f, "\\??\\GLOBALROOT\\BaseNamedObjects\\top");
   CHECK(r.status == 0 && r.entry.kind == EntryKind::Object && same(r, "top"));
   r = walk(f, "\\??\\GLOBALROOT\\??\\GLOBALROOT\\DosDevices");
-  CHECK(r.status == 0 && r.entry.kind == EntryKind::Directory && StringView(r.path, r.path_size) == "\\??");
+  CHECK(r.status == 0 && r.entry.kind == EntryKind::Directory && r.path.view() == "\\??");
   r = walk(f, "\\??\\GLOBALROOT", nullptr, false, true);
-  CHECK(r.status == 0 && r.entry.kind == EntryKind::Link && r.entry.text_size == 0);
+  CHECK(r.status == 0 && r.entry.kind == EntryKind::Link && r.entry.text.empty());
   // a trailing backslash after a link to a directory
   CHECK(walk(f, "\\DosDevices\\mine\\").status == kStatusNameInvalid);
 }
@@ -205,11 +213,20 @@ static void test_damaged_names() {
       s[i] = char(s[i] ^ (1 << bit));
       if (s[i] == 0) continue;
       Resolved r = walk(f, s.c_str(), nullptr, true);
-      CHECK(r.flat_size < kMaxPath);
+      CHECK(r.status != 0 || !r.flat.empty() || r.entry.kind != EntryKind::None);
     }
   }
-  std::string big(2000, 'a');
-  CHECK(walk(f, ("\\BaseNamedObjects\\" + big).c_str()).status == kStatusNameTooLong);
+  // a name as long as an UNICODE_STRING allows is walked whole; a link that makes the name longer than that is STATUS_NAME_TOO_LONG
+  std::string big(32000, 'a');
+  Resolved r = walk(f, ("\\BaseNamedObjects\\" + big).c_str());
+  CHECK(r.status == 0 && r.entry.kind == EntryKind::None && r.flat.view() == StringView(big.data(), big.size()));
+  f.add_dir(big, "\\BaseNamedObjects\\" + big);
+  f.add_object(big + "\\o");
+  r = walk(f, ("\\BaseNamedObjects\\" + big + "\\o").c_str());
+  CHECK(r.status == 0 && r.entry.kind == EntryKind::Object && r.flat.view() == StringView((big + "\\o").data(), big.size() + 2));
+  f.add_link("long", "\\BaseNamedObjects\\" + big);
+  CHECK(walk(f, ("\\BaseNamedObjects\\long\\" + std::string(1000, 'b')).c_str()).status == kStatusNameTooLong);
+  CHECK(walk(f, "\\BaseNamedObjects\\long\\o").status == 0);
   std::string deep;
   for (int i = 0; i < 100; ++i) deep += "\\a";
   CHECK(walk(f, deep.c_str()).status != 0);

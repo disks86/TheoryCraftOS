@@ -1858,7 +1858,9 @@ __declspec(dllexport) NTSTATUS NTAPI NtCreateNamedPipeFile(PHANDLE h, ULONG acce
     ULONG completion, ULONG max_instances, ULONG in_quota, ULONG out_quota, PLARGE_INTEGER timeout)
 {
     NTSTATUS status = RawNtCreateNamedPipeFile(h, access, attr, iosb, share, disposition, options, type, read_mode, completion, max_instances, in_quota, out_quota, timeout);
-    if (status == STATUS_SUCCESS) RtlTcosNewObjectSecurity(*h, attr, FALSE, SD_PIPE);
+    /* The descriptor belongs to the pipe, not to an instance: only the first instance (FILE_CREATED) gets the one its creator gave; a further instance has the pipe's
+     * (the named pipe file system checks the creator against it, and leaves the descriptor of the call aside). */
+    if (status == STATUS_SUCCESS && iosb->Information == 2 /* FILE_CREATED */) RtlTcosNewObjectSecurity(*h, attr, FALSE, SD_PIPE);
     return status;
 }
 

@@ -41,6 +41,7 @@ struct TestAllocator final : allocators::IAllocator {
   void* allocate_aligned(uint64_t size, uint64_t align) override { return aligned_alloc(align, (size + align - 1) / align * align); }
   void deallocate(void* p) override { free(p); }
 };
+static TestAllocator g_names;      // (names of objects are kept in memory from the manager's allocator)
 
 static std::atomic<int> g_failed{0};
 #define CHECK(...) do { if (!(__VA_ARGS__)) { printf("FAILED line %d: %s\n", __LINE__, #__VA_ARGS__); ++g_failed; } } while (0)
@@ -62,7 +63,7 @@ struct SystemSync final : ISystemSync {
 thread_local std::unique_lock<std::mutex>* SystemSync::mine = nullptr;
 
 // One page of "user memory" at kBase.
-constexpr uint64_t kBase = 0x100000, kSize = 0x4000;
+constexpr uint64_t kBase = 0x100000, kSize = 0x40000;      // (room for a name as long as an UNICODE_STRING allows, and its answer)
 struct FakeMemory final : IUserMemory {
   std::vector<uint8_t> bytes = std::vector<uint8_t>(kSize, 0);
   bool read(uint64_t a, ByteView out) override {
@@ -100,7 +101,7 @@ struct Prog {
   uint64_t attributes(const std::string& name) {
     if (name.empty()) return 0;
     const std::string full = "\\BaseNamedObjects\\" + name;
-    const uint64_t text = kBase + 0x800, unicode = kBase + 0x600, attr = kBase + 0x400;
+    const uint64_t text = full.size() > 0x380 ? kBase + 0x14000 : kBase + 0x800, unicode = kBase + 0x600, attr = kBase + 0x400;      // (a long name far from the rest)
     for (size_t i = 0; i < full.size(); ++i) { memory.bytes[text - kBase + 2 * i] = uint8_t(full[i]); memory.bytes[text - kBase + 2 * i + 1] = 0; }
     memory.put64(unicode, uint64_t(full.size() * 2) | (uint64_t(full.size() * 2 + 2) << 16));
     memory.put64(unicode + 8, text);
@@ -177,6 +178,7 @@ struct Prog {
 static void test_events() {
   SystemSync sync;
   ObjectManager objects(sync);
+  objects.set_allocator(&g_names);
   set_system_objects(&objects);
   {
     Prog p(1);
@@ -199,6 +201,7 @@ static void test_events() {
 static void test_names_between_processes() {
   SystemSync sync;
   ObjectManager objects(sync);
+  objects.set_allocator(&g_names);
   set_system_objects(&objects);
   {
     Prog a(1), b(2);
@@ -220,8 +223,24 @@ static void test_names_between_processes() {
     uint64_t again = 0;
     CHECK(a.make_event("Shared", true, false, &again) == 0);      // gone with its last handle: a new object
     CHECK(a.wait(again, 0) == 0x102);
-    // a long name
-    CHECK(a.make_event(std::string(300, 'n'), true, false, &again) == 0xC0000106u);
+    // names as long as an UNICODE_STRING allows: 32766 characters with the 18 of \BaseNamedObjects\ (65532 bytes); one more is no name
+    const std::string longest(32766 - 18, 'n');
+    uint64_t big = 0, big2 = 0;
+    CHECK(a.make_event(longest, true, false, &big) == 0);
+    CHECK(b.call(WindowsSyscallNumber::NtOpenEvent, kBase + 0x100, 0x1F0003, b.attributes(longest)) == 0);
+    big2 = b.out();
+    CHECK(a.call(WindowsSyscallNumber::NtSetEvent, big) == 0 && b.wait(big2, 0) == 0);      // the same object
+    CHECK(b.call(WindowsSyscallNumber::NtOpenEvent, kBase + 0x100, 0x1F0003, b.attributes(longest.substr(1))) == 0xC0000034u);
+    CHECK(a.make_event(longest + "n", true, false, &again) == 0xC0000033u);      // STATUS_OBJECT_NAME_INVALID
+    CHECK(a.make_mutex(longest, false, &again) == 0xC0000024u);      // the name is taken by an event
+    // ObjectNameInformation gives the name back whole
+    const uint64_t answer = kBase + 0x28000;
+    CHECK(b.call(WindowsSyscallNumber::NtQueryObject, big2, 1, answer, 16 + 65532 + 2, kBase + 0x180) == 0);
+    CHECK((b.memory.get64(answer) & 0xFFFF) == 65532 && (b.memory.get64(kBase + 0x180) & 0xFFFFFFFFu) == 16 + 65532 + 2);
+    CHECK(b.memory.bytes[answer + 16 - kBase] == '\\' && b.memory.bytes[answer + 16 + 65530 - kBase] == 'n');
+    CHECK(b.call(WindowsSyscallNumber::NtQueryObject, big2, 1, answer, 16 + 65532, kBase + 0x180) == 0xC0000004u);      // all or nothing for an object of the object manager
+    CHECK(a.call(WindowsSyscallNumber::NtClose, big) == 0 && b.call(WindowsSyscallNumber::NtClose, big2) == 0);
+    CHECK(b.call(WindowsSyscallNumber::NtOpenEvent, kBase + 0x100, 0x1F0003, b.attributes(longest)) == 0xC0000034u);      // gone with its last handle
   }
   set_system_objects(nullptr);
 }
@@ -229,6 +248,7 @@ static void test_names_between_processes() {
 static void test_blocking_between_processes() {
   SystemSync sync;
   ObjectManager objects(sync);
+  objects.set_allocator(&g_names);
   set_system_objects(&objects);
   {
     Prog a(1), b(2);
@@ -271,6 +291,7 @@ static void test_blocking_between_processes() {
 static void test_abandoned() {
   SystemSync sync;
   ObjectManager objects(sync);
+  objects.set_allocator(&g_names);
   set_system_objects(&objects);
   {
     Prog a(1), b(2);
@@ -288,6 +309,7 @@ static void test_abandoned() {
 static void test_semaphores_and_multiple() {
   SystemSync sync;
   ObjectManager objects(sync);
+  objects.set_allocator(&g_names);
   set_system_objects(&objects);
   {
     Prog p(1);
@@ -320,6 +342,7 @@ static void test_semaphores_and_multiple() {
 static void test_duplicate_and_close() {
   SystemSync sync;
   ObjectManager objects(sync);
+  objects.set_allocator(&g_names);
   set_system_objects(&objects);
   {
     Prog p(1);
@@ -359,17 +382,19 @@ static void test_duplicate_and_close() {
 static void test_many_objects() {
   SystemSync sync;
   ObjectManager objects(sync);
+  objects.set_allocator(&g_names);
   set_system_objects(&objects);
   {
+    // The object table grows past the slots it has in place; the process's handle table is what runs out first, and then a call fails cleanly.
     Prog p(1);
     int made = 0;
     uint64_t last = 0;
-    for (int i = 0; i < 1100; ++i) {
+    for (int i = 0; i < 9000; ++i) {
       uint64_t h = 0;
       if (p.make_event("", true, false, &h) == 0) { ++made; last = h; }
       else break;
     }
-    CHECK(made > 0 && made <= int(ObjectManager::kCapacity) && made < 1100 && p.process.files().kind(0) != DescriptorKind::Closed);
+    CHECK(made > int(ObjectManager::kCapacity) && made <= int(Process::kMaxDescriptors) && made < 9000 && p.process.files().kind(0) != DescriptorKind::Closed);
     (void)last;
   }
   set_system_objects(nullptr);
@@ -499,6 +524,7 @@ static void test_jobs() {
 static void test_directories() {
   SystemSync sync;
   ObjectManager objects(sync);
+  objects.set_allocator(&g_names);
   set_system_objects(&objects);
   {
     Prog p(1);

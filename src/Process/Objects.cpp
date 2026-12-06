@@ -37,6 +37,16 @@ bool same_name(const char* a, uint32_t a_size, StringView b) {
   for (uint32_t i = 0; i < a_size; ++i) if (lower(a[i]) != lower(b[i])) return false;
   return true;
 }
+bool same_name(StringView a, StringView b) { return same_name(a.data(), uint32_t(a.size()), b) && a.size() == b.size(); }
+constexpr uint32_t kNoMemory = 0xC0000017u;
+
+// A copy of a name (or of the text kept with an object) for an object: none for an empty one. False if memory ran out.
+bool copy_name(allocators::IAllocator* allocator, StringView text, Optional<String>* out) {
+  out->reset();
+  if (text.empty()) return true;
+  if (!allocator) [[unlikely]] return false;
+  return out->emplace(*allocator).assign(text);
+}
 
 class Locked {
  public:
@@ -62,20 +72,21 @@ ObjectManager::Object* ObjectManager::find_locked(StringView name, bool case_ins
   if (name.empty()) return nullptr;
   Object* similar = nullptr;
   for (Object& o : objects_) {
-    if (o.kind == ObjectKind::None || o.name_size == 0) continue;
-    if (o.kind == ObjectKind::Pipe) continue;      // (pipes have a namespace of their own)
-    if (o.name_size != name.size()) continue;
-    if (StringView(o.name, o.name_size) == name) return &o;      // (the names of kernel objects are case sensitive, unless OBJ_CASE_INSENSITIVE is asked for)
-    if (case_insensitive && StringView(o.name, o.name_size).equals_ignore_case(name)) similar = &o;
+    if (o.kind == ObjectKind::None || o.kind == ObjectKind::Pipe) continue;      // (pipes have a namespace of their own)
+    const StringView own = o.name_view();
+    if (own.size() != name.size() || own.empty()) continue;
+    if (own == name) return &o;      // (the names of kernel objects are case sensitive, unless OBJ_CASE_INSENSITIVE is asked for)
+    if (case_insensitive && own.equals_ignore_case(name)) similar = &o;
   }
   return similar;
 }
 
 ObjectManager::Created ObjectManager::create(ObjectKind kind, StringView name, bool manual_reset, bool initial_state, int32_t initial, int32_t maximum, uint64_t owner, StringView text) {
   Created result;
-  if (text.size() >= kNameBytes) { result.status = kNameTooLong; return result; }
-  if (kind == ObjectKind::None || name.size() >= kNameBytes) { result.status = name.size() >= kNameBytes ? kNameTooLong : kInvalid; return result; }
+  if (kind == ObjectKind::None) [[unlikely]] { result.status = kInvalid; return result; }
   if (kind == ObjectKind::Semaphore && (maximum <= 0 || initial < 0 || initial > maximum)) { result.status = kInvalid; return result; }
+  Optional<String> own_name, own_text;      // (made before the lock is taken)
+  if (!copy_name(allocator_, name, &own_name) || !copy_name(allocator_, text, &own_text)) [[unlikely]] { result.status = kNoMemory; return result; }
   Locked hold(sync_);
   if (Object* existing = find_locked(name)) {
     if (existing->kind != kind) { result.status = kTypeMismatch; return result; }
@@ -91,10 +102,8 @@ ObjectManager::Created ObjectManager::create(ObjectKind kind, StringView name, b
     o = Object();
     o.kind = kind;
     o.references = 1;
-    for (uint32_t k = 0; k < name.size(); ++k) o.name[k] = name[k];
-    o.name_size = static_cast<uint32_t>(name.size());
-    for (uint32_t k = 0; k < text.size(); ++k) o.text[k] = text[k];
-    o.text_size = static_cast<uint32_t>(text.size());
+    o.name = util::move(own_name);
+    o.text = util::move(own_text);
     o.manual_reset = manual_reset;
     if (kind == ObjectKind::Event) o.signaled = initial_state;
     if (kind == ObjectKind::Mutex && initial_state) { o.owner = owner; o.recursion = 1; }
@@ -351,7 +360,8 @@ void ObjectManager::ObjectTable::release(allocators::IAllocator* allocator) {
 }
 
 ObjectManager::~ObjectManager() {
-  for (Object& o : objects_) o.payload = SharedPointer<ObjectPayload>();
+  for (Object& o : objects_) { o.payload = SharedPointer<ObjectPayload>(); o.name.reset(); o.text.reset(); }
+  free_security_table();
   let_go(util::move(dropped_));
   objects_.release(allocator_);
   if (pipes_) {
@@ -402,7 +412,9 @@ void ObjectManager::free_pipe_locked(Object& o) {
 
 ObjectManager::Created ObjectManager::create_pipe(StringView name, uint32_t out_size, uint32_t in_size, uint32_t max_instances, uint32_t access, bool message_type, uint64_t pid, uint32_t disposition) {
   Created result;
-  if (!allocator_ || name.size() >= kNameBytes || access < kPipeInbound || access > kPipeDuplex) { result.status = !allocator_ ? 0xC0000002u : kInvalid; return result; }
+  if (!allocator_ || access < kPipeInbound || access > kPipeDuplex) { result.status = !allocator_ ? 0xC0000002u : kInvalid; return result; }
+  Optional<String> own_name;      // (made before the lock is taken)
+  if (!copy_name(allocator_, name, &own_name)) [[unlikely]] { result.status = kNoMemory; return result; }
   Locked hold(sync_);
   if (!pipes_) {
     void* memory = allocator_->allocate(sizeof(Pipe) * kMaxPipes);
@@ -414,7 +426,7 @@ ObjectManager::Created ObjectManager::create_pipe(StringView name, uint32_t out_
   if (!name.empty()) {
     const Pipe* first = nullptr;
     for (Object& o : objects_) {
-      if (o.kind != ObjectKind::Pipe || o.name_size == 0 || !same_name(o.name, o.name_size, name) || pipes_[o.pipe].end_refs[0] == 0) continue;      // (an instance with no server end left is gone, though a client may still hold it)
+      if (o.kind != ObjectKind::Pipe || o.name_view().empty() || !same_name(o.name_view(), name) || pipes_[o.pipe].end_refs[0] == 0) continue;      // (an instance with no server end left is gone, though a client may still hold it)
       ++instances;
       if (!first) first = &pipes_[o.pipe];
       if (pipes_[o.pipe].max_instances != 0 && instances >= pipes_[o.pipe].max_instances) { result.status = kInstanceNotAvailable; return result; }      // (the limit the pipe was made with)
@@ -460,8 +472,7 @@ ObjectManager::Created ObjectManager::create_pipe(StringView name, uint32_t out_
     o = Object();
     o.kind = ObjectKind::Pipe;
     o.references = 1;
-    for (uint32_t k = 0; k < name.size(); ++k) o.name[k] = name[k];
-    o.name_size = static_cast<uint32_t>(name.size());
+    o.name = util::move(own_name);
     o.pipe = pipe_index;
     sync_.notify_all();      // (a new instance takes the clients that wait for one)
     result.id = i + 1;
@@ -478,7 +489,7 @@ ObjectManager::Created ObjectManager::connect_pipe(StringView name, bool want_re
   int32_t best = -1;      // the instance that has been listening longest
   for (uint32_t i = 0; i < objects_.size(); ++i) {
     Object& o = objects_[i];
-    if (o.kind != ObjectKind::Pipe || o.name_size == 0 || !same_name(o.name, o.name_size, name)) continue;
+    if (o.kind != ObjectKind::Pipe || o.name_view().empty() || !same_name(o.name_view(), name)) continue;
     found = true;
     const Pipe& p = pipes_[o.pipe];
     if (p.connected || p.disconnected || p.end_refs[0] == 0) continue;      // (an instance its server disconnected takes no client until it listens again)
@@ -1151,22 +1162,22 @@ bool ObjectManager::pipe_client_gone_locked(uint32_t id, uint32_t end_code) {
   return p && (end_code & 1) && !p->connected && p->disconnected;
 }
 
-uint32_t ObjectManager::object_name(uint32_t id, char* out, uint32_t capacity) {
+bool ObjectManager::object_name(uint32_t id, String* out) {
+  out->clear();
   Locked hold(sync_);
   const Object* o = at(id);
-  if (!o || o->name_size == 0 || o->name_size > capacity) return 0;
-  for (uint32_t i = 0; i < o->name_size; ++i) out[i] = o->name[i];
-  return o->name_size;
+  if (!o || o->name_view().empty()) return false;
+  return out->assign(o->name_view());
 }
 
 bool ObjectManager::pipe_name_exists_locked(StringView name) {
-  for (Object& o : objects_) if (o.kind == ObjectKind::Pipe && o.name_size != 0 && same_name(o.name, o.name_size, name)) return true;
+  for (Object& o : objects_) if (o.kind == ObjectKind::Pipe && !o.name_view().empty() && same_name(o.name_view(), name)) return true;
   return false;
 }
 
 bool ObjectManager::pipe_name_available_locked(StringView name) {
   for (Object& o : objects_) {
-    if (o.kind != ObjectKind::Pipe || o.name_size == 0 || !same_name(o.name, o.name_size, name)) continue;
+    if (o.kind != ObjectKind::Pipe || o.name_view().empty() || !same_name(o.name_view(), name)) continue;
     const Pipe& p = pipes_[o.pipe];
     if (!p.connected && !p.disconnected && p.end_refs[0] != 0) return true;
   }
@@ -1246,7 +1257,7 @@ bool ObjectManager::pipe_info(uint32_t id, PipeInfo* out) {
   out->in_size = p->anonymous ? p->capacity[1] : p->requested_size[1];
   out->max_instances = p->max_instances;
   out->instances = 0;      // (an instance whose server end is closed is no instance any more, though a client may still hold it)
-  for (const Object& other : objects_) if (other.kind == ObjectKind::Pipe && other.pipe >= 0 && pipes_[other.pipe].end_refs[0] > 0 && o->name_size != 0 && other.name_size == o->name_size && same_name(other.name, other.name_size, StringView(o->name, o->name_size))) ++out->instances;
+  for (const Object& other : objects_) if (other.kind == ObjectKind::Pipe && other.pipe >= 0 && pipes_[other.pipe].end_refs[0] > 0 && !o->name_view().empty() && same_name(other.name_view(), o->name_view())) ++out->instances;
   if (p->anonymous) out->instances = 1;
   return true;
 }
@@ -1638,10 +1649,10 @@ void ObjectManager::file_times_forget(StringView path) {
 struct ObjectManager::SecurityEntry {
   bool used = false;
   uint8_t kind = 0;      // kBlobSecurity or kBlobExtendedAttributes
-  char path[260] = {};
-  uint32_t path_size = 0;
+  Optional<String> path;      // the key: a path, or the name of an object ("\x01..."), as long as it is
   uint32_t size = 0;
   uint8_t* bytes = nullptr;      // `size` bytes from the allocator
+  StringView key() const { return path ? path.get()->view() : StringView(); }
 };
 
 bool ObjectManager::security_room() {
@@ -1654,7 +1665,7 @@ bool ObjectManager::security_room() {
 // Keeps the blob under the key (a path, or the name of an object: "\x01..."). The room is bounded: kMaxSecurity entries, kMaxSecurityBytes in all.
 bool ObjectManager::security_set(StringView path, ConstByteView descriptor, uint8_t kind) {
   Locked hold(sync_);
-  if (!allocator_ || path.size() >= 260 || descriptor.size() > (kind == kBlobSecurity ? kMaxSecurityBlob : kMaxExtendedAttributesBlob)) return false;
+  if (!allocator_ || path.empty() || descriptor.size() > (kind == kBlobSecurity ? kMaxSecurityBlob : kMaxExtendedAttributesBlob)) return false;
   if (!security_) {
     void* memory = allocator_->allocate(sizeof(SecurityEntry) * kMaxSecurity);
     if (!memory) [[unlikely]] return false;
@@ -1665,23 +1676,24 @@ bool ObjectManager::security_set(StringView path, ConstByteView descriptor, uint
   uint64_t in_use = 0;
   for (uint32_t i = 0; i < kMaxSecurity; ++i) {
     SecurityEntry& e = security_[i];
-    if (e.used && e.kind == kind && same_name(e.path, e.path_size, path)) { slot = &e; continue; }
+    if (e.used && e.kind == kind && same_name(e.key(), path)) { slot = &e; continue; }
     if (e.used) in_use += e.size;
     if (!e.used && !slot) slot = &e;
   }
   if (!slot || in_use + descriptor.size() > kMaxSecurityBytes) return false;
+  Optional<String> key;
+  if (!slot->used && !copy_name(allocator_, path, &key)) [[unlikely]] return false;
   uint8_t* bytes = nullptr;
   if (descriptor.size() != 0) {
     bytes = static_cast<uint8_t*>(allocator_->allocate(descriptor.size()));
-    if (!bytes) return false;
+    if (!bytes) [[unlikely]] return false;
     ByteView(bytes, descriptor.size()).copy_from(descriptor);
   }
   if (slot->bytes) allocator_->deallocate(slot->bytes);
   slot->bytes = bytes;
+  if (!slot->used) slot->path = util::move(key);      // (an entry that was there keeps its key: the same name, in the spelling it was first given)
   slot->used = true;
   slot->kind = kind;
-  for (uint32_t k = 0; k < path.size(); ++k) slot->path[k] = path[k];
-  slot->path_size = static_cast<uint32_t>(path.size());
   slot->size = static_cast<uint32_t>(descriptor.size());
   return true;
 }
@@ -1691,7 +1703,7 @@ uint32_t ObjectManager::security_get(StringView path, ByteView out, uint8_t kind
   if (!security_) return 0;
   for (uint32_t i = 0; i < kMaxSecurity; ++i) {
     const SecurityEntry& e = security_[i];
-    if (!e.used || e.kind != kind || !same_name(e.path, e.path_size, path) || e.size > out.size()) continue;
+    if (!e.used || e.kind != kind || !same_name(e.key(), path) || e.size > out.size()) continue;
     if (e.size != 0) out.first(e.size).copy_from(ConstByteView(e.bytes, e.size));
     return e.size;
   }
@@ -1701,14 +1713,21 @@ uint32_t ObjectManager::security_get(StringView path, ByteView out, uint8_t kind
 uint32_t ObjectManager::security_size(StringView path, uint8_t kind) {
   Locked hold(sync_);
   if (!security_) return 0;
-  for (uint32_t i = 0; i < kMaxSecurity; ++i) if (security_[i].used && security_[i].kind == kind && same_name(security_[i].path, security_[i].path_size, path)) return security_[i].size;
+  for (uint32_t i = 0; i < kMaxSecurity; ++i) if (security_[i].used && security_[i].kind == kind && same_name(security_[i].key(), path)) return security_[i].size;
   return 0;
 }
 
 void ObjectManager::security_erase(StringView path, uint8_t kind) {
   Locked hold(sync_);
   if (!security_) return;
-  for (uint32_t i = 0; i < kMaxSecurity; ++i) if (security_[i].used && security_[i].kind == kind && same_name(security_[i].path, security_[i].path_size, path)) security_erase_locked(security_[i]);
+  for (uint32_t i = 0; i < kMaxSecurity; ++i) if (security_[i].used && security_[i].kind == kind && same_name(security_[i].key(), path)) security_erase_locked(security_[i]);
+}
+
+void ObjectManager::free_security_table() {
+  if (!security_) return;
+  for (uint32_t i = 0; i < kMaxSecurity; ++i) { security_erase_locked(security_[i]); security_[i].~SecurityEntry(); }
+  if (allocator_) allocator_->deallocate(security_);
+  security_ = nullptr;
 }
 
 void ObjectManager::security_erase_locked(SecurityEntry& e) {
@@ -1718,31 +1737,28 @@ void ObjectManager::security_erase_locked(SecurityEntry& e) {
 
 void ObjectManager::security_move(StringView from, StringView to) {
   Locked hold(sync_);
-  if (!security_ || to.size() >= 260) return;
+  if (!security_ || !allocator_) return;
+  // `key` is `at` itself or something below it (`at` + "/" + more).
+  auto at_or_below = [](StringView key, StringView at) {
+    return same_name(key, at) || (key.size() > at.size() && key[at.size()] == '/' && same_name(key.first(at.size()), at));
+  };
   for (uint32_t i = 0; i < kMaxSecurity; ++i) {      // what was at the new name is replaced
     SecurityEntry& e = security_[i];
-    if (e.used && (same_name(e.path, e.path_size, to) || (e.path_size > to.size() && e.path[to.size()] == '/' && same_name(e.path, static_cast<uint32_t>(to.size()), to)))) security_erase_locked(e);
+    if (e.used && at_or_below(e.key(), to)) security_erase_locked(e);
   }
   for (uint32_t i = 0; i < kMaxSecurity; ++i) {
     SecurityEntry& e = security_[i];
-    if (!e.used) continue;
-    const bool exact = same_name(e.path, e.path_size, from);
-    const bool below = e.path_size > from.size() && e.path[from.size()] == '/' && same_name(e.path, static_cast<uint32_t>(from.size()), from);
-    if (!exact && !below) continue;
-    char moved[260];
-    const uint64_t tail = e.path_size - from.size();
-    if (to.size() + tail >= 260) { security_erase_locked(e); continue; }      // (it no longer fits a name: its protection is gone with it)
-    for (uint32_t k = 0; k < to.size(); ++k) moved[k] = to[k];
-    for (uint64_t k = 0; k < tail; ++k) moved[to.size() + k] = e.path[from.size() + k];
-    for (uint64_t k = 0; k < to.size() + tail; ++k) e.path[k] = moved[k];
-    e.path_size = static_cast<uint32_t>(to.size() + tail);
+    if (!e.used || !at_or_below(e.key(), from)) continue;
+    String moved(*allocator_);
+    if (!moved.assign(to) || !moved.append(e.key().without_prefix(from.size()))) [[unlikely]] { security_erase_locked(e); continue; }      // (no memory for the new key: its protection is gone with it)
+    e.path = util::move(moved);
   }
 }
 
 void ObjectManager::security_forget(StringView path) {
   Locked hold(sync_);
   if (!security_) return;
-  for (uint32_t i = 0; i < kMaxSecurity; ++i) if (security_[i].used && same_name(security_[i].path, security_[i].path_size, path)) security_erase_locked(security_[i]);
+  for (uint32_t i = 0; i < kMaxSecurity; ++i) if (security_[i].used && same_name(security_[i].key(), path)) security_erase_locked(security_[i]);
 }
 
 void ObjectManager::share_retarget(const void* owner, StringView new_path) {
@@ -1818,7 +1834,9 @@ void ObjectManager::section_count(uint32_t index, int32_t delta) {
 
 ObjectManager::Created ObjectManager::create_section(StringView name, uint64_t size, uint32_t page, uint32_t attributes, filesystem::IFileSystem* fs, StringView host_path) {
   Created result;
-  if (!allocator_ || name.size() >= kNameBytes || host_path.size() >= 512) { result.status = !allocator_ ? 0xC0000002u : kInvalid; return result; }
+  if (!allocator_ || host_path.size() >= 512) { result.status = !allocator_ ? 0xC0000002u : kInvalid; return result; }
+  Optional<String> own_name;      // (made before the lock is taken)
+  if (!copy_name(allocator_, name, &own_name)) [[unlikely]] { result.status = kNoMemory; return result; }
   Locked hold(sync_);
   if (Object* existing = find_locked(name)) {
     if (existing->kind != ObjectKind::Section) { result.status = kTypeMismatch; return result; }
@@ -1864,8 +1882,7 @@ ObjectManager::Created ObjectManager::create_section(StringView name, uint64_t s
     o = Object();
     o.kind = ObjectKind::Section;
     o.references = 1;
-    for (uint32_t k = 0; k < name.size(); ++k) o.name[k] = name[k];
-    o.name_size = static_cast<uint32_t>(name.size());
+    o.name = util::move(own_name);
     o.section = index;
     Section& s = sections_[index];
     s = Section();
@@ -2170,43 +2187,38 @@ ObjectManager::Created ObjectManager::open(ObjectKind kind, StringView name) {
   return result;
 }
 
-bool ObjectManager::lookup_entry(StringView flat, bool case_insensitive, objpath::Entry* out) {
+objpath::Found ObjectManager::lookup_entry(StringView flat, bool case_insensitive, objpath::Entry* out) {
   Locked hold(sync_);
   const Object* o = find_locked(flat, case_insensitive);
-  if (!o) return false;
-  *out = objpath::Entry();
-  for (uint32_t i = 0; i < o->name_size && i < objpath::kMaxPath; ++i) out->flat[i] = o->name[i];
-  out->flat_size = o->name_size < objpath::kMaxPath ? o->name_size : objpath::kMaxPath;
+  if (!o) return objpath::Found::No;
+  out->reset();
   switch (o->kind) {
     case ObjectKind::Directory: out->kind = objpath::EntryKind::Directory; break;
     case ObjectKind::SymbolicLink: out->kind = objpath::EntryKind::Link; break;
     default: out->kind = objpath::EntryKind::Object; out->object_kind = static_cast<uint8_t>(o->kind); break;
   }
-  for (uint32_t i = 0; i < o->text_size && i < objpath::kMaxPath; ++i) out->text[i] = o->text[i];
-  out->text_size = o->text_size < objpath::kMaxPath ? o->text_size : objpath::kMaxPath;
-  return true;
+  if (!out->flat.assign(o->name_view()) || !out->text.assign(o->text_view())) [[unlikely]] return objpath::Found::NoMemory;
+  return objpath::Found::Yes;
 }
 
-uint32_t ObjectManager::object_text(uint32_t id, char* out, uint32_t capacity) {
+bool ObjectManager::object_text(uint32_t id, String* out) {
+  out->clear();
   Locked hold(sync_);
   const Object* o = at(id);
-  if (!o || o->text_size == 0 || o->text_size > capacity) return 0;
-  for (uint32_t i = 0; i < o->text_size; ++i) out[i] = o->text[i];
-  return o->text_size;
+  if (!o || o->text_view().empty()) return false;
+  return out->assign(o->text_view());
 }
 
-bool ObjectManager::directory_child(StringView directory, uint32_t index, char* name, uint32_t capacity, uint32_t* name_size, ObjectKind* kind) {
+bool ObjectManager::directory_child(StringView directory, uint32_t index, String* name, ObjectKind* kind) {
   Locked hold(sync_);
   uint32_t seen = 0;
   for (const Object& o : objects_) {
-    if (o.kind == ObjectKind::None || o.kind == ObjectKind::Pipe || o.name_size == 0) continue;
+    if (o.kind == ObjectKind::None || o.kind == ObjectKind::Pipe || o.name_view().empty()) continue;
     StringView parent, leaf;
-    objpath::split_flat(StringView(o.name, o.name_size), &parent, &leaf);
+    objpath::split_flat(o.name_view(), &parent, &leaf);
     if (parent != directory || leaf.empty()) continue;
     if (seen++ != index) continue;
-    if (leaf.size() > capacity) [[unlikely]] return false;
-    for (uint32_t i = 0; i < leaf.size(); ++i) name[i] = leaf[i];
-    *name_size = static_cast<uint32_t>(leaf.size());
+    if (!name->assign(leaf)) [[unlikely]] return false;
     *kind = o.kind;
     return true;
   }
@@ -2279,12 +2291,12 @@ void ObjectManager::release_locked(uint32_t id) {
   if (o->kind == ObjectKind::IoCompletion && o->references <= o->internal_references) port_rundown_locked(*o);      // (no handle is left)
   if (o->references == 0) {
     if (o->kind == ObjectKind::Section && o->section >= 0 && sections_ && sections_[o->section].mappings > 0) {      // views keep the memory; its name goes
-      o->name_size = 0;
+      o->name.reset();
       return;
     }
     if (o->waiters > 0 || (o->kind == ObjectKind::Mutex && o->owner != 0)) {
       o->dying = true;
-      o->name_size = 0;
+      o->name.reset();
       return;
     }
     const bool was_port = o->kind == ObjectKind::Port;
@@ -3225,7 +3237,9 @@ void ObjectManager::free_mailslot_locked(Object& o) {
 
 ObjectManager::Created ObjectManager::create_mailslot(StringView name, uint32_t max_message_size, uint64_t read_timeout_100ns) {
   Created result;
-  if (name.empty() || name.size() >= kNameBytes) { result.status = kInvalid; return result; }
+  if (name.empty()) { result.status = kInvalid; return result; }
+  Optional<String> own_name;      // (made before the lock is taken)
+  if (!copy_name(allocator_, name, &own_name)) [[unlikely]] { result.status = kNoMemory; return result; }
   Locked hold(sync_);
   if (find_locked(name)) { result.status = kNameExists; return result; }      // one reader per name, like the real one (CreateMailslot refuses an existing name)
   if (!mailslots_ && allocator_) {
@@ -3251,8 +3265,7 @@ ObjectManager::Created ObjectManager::create_mailslot(StringView name, uint32_t 
     o = Object();
     o.kind = ObjectKind::Mailslot;
     o.references = 1;
-    for (uint64_t k = 0; k < name.size(); ++k) o.name[k] = name[k];
-    o.name_size = static_cast<uint32_t>(name.size());
+    o.name = util::move(own_name);
     o.mailslot = slot;
     result.id = i + 1;
     result.status = kSuccess;
@@ -3350,13 +3363,10 @@ uint32_t ObjectManager::object_key(char tag, uint32_t id, char (&out)[16]) {
   return n;
 }
 
-uint32_t ObjectManager::pipe_security_key(StringView name, char* out, uint32_t capacity) {
-  if (name.empty() || name.size() > capacity - 3 || capacity < 3) [[unlikely]] return 0;
-  out[0] = '\x01';
-  out[1] = 'P';
-  out[2] = ':';
-  for (uint64_t i = 0; i < name.size(); ++i) out[3 + i] = name[i];
-  return uint32_t(name.size() + 3);
+bool ObjectManager::pipe_security_key(StringView name, String* out) {
+  out->clear();
+  if (name.empty()) [[unlikely]] return false;
+  return out->assign("\x01P:") && out->append(name);
 }
 
 void ObjectManager::forget_object_security_locked(uint32_t id) {
@@ -3364,17 +3374,18 @@ void ObjectManager::forget_object_security_locked(uint32_t id) {
   for (const char tag : {'t', 's', 'n'}) {      // ('n': an anonymous pipe's)
     char key[16];
     const uint32_t n = object_key(tag, id, key);
-    for (uint32_t i = 0; i < kMaxSecurity; ++i) if (security_[i].used && same_name(security_[i].path, security_[i].path_size, StringView(key, n))) security_erase_locked(security_[i]);
+    for (uint32_t i = 0; i < kMaxSecurity; ++i) if (security_[i].used && same_name(security_[i].key(), StringView(key, n))) security_erase_locked(security_[i]);
   }
   // The last instance of a named pipe: the pipe's descriptor goes with it.
   const Object* gone = at(id);
-  if (!gone || gone->kind != ObjectKind::Pipe || gone->name_size == 0) return;
-  const StringView name(gone->name, gone->name_size);
-  for (const Object& o : objects_) if (&o != gone && o.kind == ObjectKind::Pipe && o.name_size != 0 && same_name(o.name, o.name_size, name)) return;
-  char key[kNameBytes + 3];
-  const uint32_t n = pipe_security_key(name, key, sizeof(key));
-  if (n == 0) return;
-  for (uint32_t i = 0; i < kMaxSecurity; ++i) if (security_[i].used && same_name(security_[i].path, security_[i].path_size, StringView(key, n))) security_erase_locked(security_[i]);
+  if (!gone || gone->kind != ObjectKind::Pipe || gone->name_view().empty()) return;
+  const StringView name = gone->name_view();
+  for (const Object& o : objects_) if (&o != gone && o.kind == ObjectKind::Pipe && same_name(o.name_view(), name)) return;
+  const StringView prefix("\x01P:");      // (the key of pipe_security_key(), compared in its two parts: no copy of the name is needed)
+  for (uint32_t i = 0; i < kMaxSecurity; ++i) {
+    const StringView key = security_[i].key();
+    if (security_[i].used && key.size() == prefix.size() + name.size() && key.starts_with(prefix) && same_name(key.without_prefix(prefix.size()), name)) security_erase_locked(security_[i]);
+  }
 }
 
 }  // namespace process
