@@ -191,6 +191,7 @@ for t in "${WANTED[@]}"; do
                       src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp src/Kernel/Sync.cpp tests/KernelStubs.cpp ;;
     DosWildcardTest) build_and_run DosWildcardTest tests/DosWildcardTest.cpp src/Process/DosWildcard.cpp ;;
     EaListTest) build_and_run EaListTest tests/EaListTest.cpp src/Process/EaList.cpp ;;
+    ReparseDataTest) build_and_run ReparseDataTest tests/ReparseDataTest.cpp src/Process/ReparseData.cpp ;;
     RegistryTest) build_and_run RegistryTest tests/RegistryTest.cpp src/Process/RegistryTree.cpp ;;
     RegistryStoreTest) build_and_run RegistryStoreTest tests/RegistryStoreTest.cpp src/Process/*.cpp src/Graphics/VirtGpu/VirtGpuSession.cpp src/Crypto/*.cpp src/Executable/*.cpp src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp src/Kernel/Sync.cpp tests/KernelStubs.cpp ;;
     AccessCheckTest) build_and_run AccessCheckTest tests/AccessCheckTest.cpp src/Process/AccessCheck.cpp ;;

@@ -241,7 +241,33 @@ EXPORT HANDLE WINAPI ReOpenFile(HANDLE original, DWORD access, DWORD share, DWOR
   }
   const DWORD attributes = GetFileAttributesW(path);
   if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) { set_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
-  return CreateFileW(path, access, share, NULL, OPEN_EXISTING, flags & ~(DWORD)FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  /* The node the handle has open, named again by an empty name relative to the handle (as kernelbase does): a reparse point it has open itself is not reparsed
+   * again unless FILE_FLAG_OPEN_REPARSE_POINT asks for the node itself once more (ERROR_INVALID_REPARSE_DATA otherwise). */
+  ULONG nt_access = (access & ~(GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | GENERIC_ALL)) | SYNCHRONIZE | FILE_READ_ATTRIBUTES;
+  if (access & GENERIC_READ) nt_access |= 0x120089;
+  if (access & GENERIC_WRITE) nt_access |= 0x120116;
+  if (access & GENERIC_EXECUTE) nt_access |= 0x1200A0;
+  if (access & GENERIC_ALL) nt_access |= 0x1F01FF;
+  ULONG options = FILE_SYNCHRONOUS_IO_NONALERT_ | FILE_NON_DIRECTORY_FILE_;
+  if (flags & FILE_FLAG_DELETE_ON_CLOSE) { options |= FILE_DELETE_ON_CLOSE_; nt_access |= DELETE; }
+  if (flags & 0x40000000u /* FILE_FLAG_OVERLAPPED */) options &= ~(ULONG)FILE_SYNCHRONOUS_IO_NONALERT_;
+  if (flags & 0x00200000u /* FILE_FLAG_OPEN_REPARSE_POINT */) options |= FILE_OPEN_REPARSE_POINT_;
+  UNICODE_STRING empty_name = {0, 0, NULL};
+  OBJECT_ATTRIBUTES relative;
+  memset(&relative, 0, sizeof(relative));
+  relative.Length = sizeof(relative);
+  relative.RootDirectory = original;
+  relative.ObjectName = &empty_name;
+  HANDLE h = NULL;
+  IO_STATUS_BLOCK iosb;
+  const NTSTATUS status = NtCreateFile(&h, nt_access, &relative, &iosb, NULL, 0, share & 7, FILE_OPEN_, options, NULL, 0);
+  if (status == (NTSTATUS)0xC0000008 /* STATUS_INVALID_HANDLE */)      /* (a handle that names no file object a name can be relative to, such as a link of the file system opened itself: by its path) */
+    return CreateFileW(path, access, share, NULL, OPEN_EXISTING, flags & ~(DWORD)FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (!NT_SUCCESS(status)) { set_error(RtlNtStatusToDosError(status)); return INVALID_HANDLE_VALUE; }
+  set_error(ERROR_SUCCESS);
+  overlapped_forget(h);
+  if (flags & 0x40000000u /* FILE_FLAG_OVERLAPPED */) overlapped_note(h);
+  return h;
 }
 
 typedef struct { DWORD dwSize; DWORD Type; LONGLONG FileId; LONGLONG ExtendedHigh; } FILE_ID_DESCRIPTOR_;      /* (the union is 128 bits wide) */

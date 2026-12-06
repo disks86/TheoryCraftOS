@@ -24,6 +24,8 @@
 #include "Process/WindowsMailslots.hpp"
 #include "Process/WindowsObjects.hpp"
 #include "Process/WindowsPipes.hpp"
+#include "Process/WindowsReparse.hpp"
+#include "Process/ReparseData.hpp"
 #include "Process/WindowsWait.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/Utf16.hpp"
@@ -160,11 +162,14 @@ uint32_t attributes_of(const DirectoryEntry& e) {
   const bool directory = e.type == NodeType::Directory;
   uint32_t a = directory ? kAttributeDirectory : 0;
   if (e.read_only) a |= kAttributeReadOnly;
-  if (e.is_symlink) a |= kAttributeReparsePoint;
+  if (e.is_symlink || e.reparse_tag != 0) a |= kAttributeReparsePoint;
   if (e.windows_attributes_known) a |= e.windows_attributes & (kKeptAttributes | (directory ? kAttributeReadOnly : 0));
   else if (!directory) a |= kAttributeArchive;      // (a file nothing was said about counts as one that has not been backed up, as a new file does)
   return a ? a : kAttributeNormal;
 }
+
+// The reparse tag of a node: the one of its reparse point, IO_REPARSE_TAG_SYMLINK for a symbolic link of the file system, 0 for neither.
+uint32_t reparse_tag_of_entry(const DirectoryEntry& e) { return e.reparse_tag != 0 ? e.reparse_tag : e.is_symlink ? kReparseTagSymlink : 0; }
 
 // Keeps the attributes of `virtual_path` that the file systems do not (see kKeptAttributes).
 void keep_attributes(StringView virtual_path, uint32_t attributes) {
@@ -244,9 +249,43 @@ uint32_t nt_file_name_check(StringView name, bool relative, bool* trailing_separ
   return kSuccess;
 }
 
-// OBJECT_ATTRIBUTES { ULONG Length; HANDLE RootDirectory; PUNICODE_STRING ObjectName; ULONG Attributes; ... } -> the cleaned virtual path.
-// *trailing_separator (if asked for): the name ended in a backslash.
-uint32_t object_path(Process& p, uint64_t attributes, String* virtual_path, bool* trailing_separator = nullptr) {
+// How the reparse points (mount points, symbolic links: WindowsReparse.hpp) along a name are taken: those of the directories it goes through only (what a
+// question about the node itself sees: NtQueryAttributesFile, a new name), or of its last name too (an open without FILE_OPEN_REPARSE_POINT, NtDeleteFile).
+enum class Follow : uint8_t { Intermediate, All };
+
+// OBJECT_ATTRIBUTES { ULONG Length; HANDLE RootDirectory; PUNICODE_STRING ObjectName; ULONG Attributes; ... } -> the cleaned virtual path, with the reparse points
+// on the way followed (`follow`). *trailing_separator (if asked for): the name ended in a backslash (or a link it ends in leads to a name that does). *device (if
+// asked for): the name a symbolic link at the end leads to outside the volumes ("\Device\NamedPipe\"); without it such a name is not found.
+uint32_t object_path_of(Process& p, uint64_t attributes, String* virtual_path, bool* trailing_separator, uint64_t* resolved_prefix, bool* root_itself);
+uint32_t object_path(Process& p, uint64_t attributes, String* virtual_path, bool* trailing_separator = nullptr, Follow follow = Follow::Intermediate, String* device = nullptr) {
+  bool trailing = false, root_itself = false;
+  uint64_t resolved = 0;
+  const uint32_t named = object_path_of(p, attributes, virtual_path, &trailing, &resolved, &root_itself);
+  if (named != kSuccess) return named;
+  ProcessFiles& files = p.files();
+  if (resolved != 0 && files.file_system() && files.file_system()->reparse_points_used()) {      // relative to a handle: the node it has open is not reparsed again
+    DirectoryEntry root;
+    const StringView root_path = virtual_path->view().first(resolved);
+    if (files.stat(root_path, &root) == Status::Ok && reparse_tag_reparses(root.reparse_tag)) {
+      // A name below a reparse point opened itself names nothing NTFS can find; the reparse point itself, named again by an empty name without
+      // FILE_OPEN_REPARSE_POINT (ReOpenFile), is refused as data that cannot be reparsed.
+      if (!root_itself) return kStatusReparsePointNotResolved;
+      if (follow == Follow::All) return kStatusIoReparseDataInvalid;
+    }
+  }
+  String ignored(files.allocator());
+  String* out_device = device ? device : &ignored;
+  if (const uint32_t followed = reparse_follow(p, virtual_path, root_itself ? virtual_path->size() : resolved, follow == Follow::All && !root_itself, &trailing, out_device);
+      followed != kSuccess)
+    return followed;
+  if (!device && !out_device->empty()) return kObjectPathNotFound;
+  if (trailing_separator) *trailing_separator = trailing;
+  return kSuccess;
+}
+
+uint32_t object_path_of(Process& p, uint64_t attributes, String* virtual_path, bool* trailing_separator, uint64_t* resolved_prefix, bool* root_itself) {
+  *resolved_prefix = 0;
+  *root_itself = false;
   ProcessFiles& files = p.files();
   if (!files.attached()) return kObjectPathNotFound;
   uint8_t raw[0x20];
@@ -260,7 +299,7 @@ uint32_t object_path(Process& p, uint64_t attributes, String* virtual_path, bool
   if (read != kSuccess) [[unlikely]] return read;
   bool trailing = false;
   if (const uint32_t checked = nt_file_name_check(text.view(), root != 0, &trailing); checked != kSuccess) return checked;
-  if (trailing_separator) *trailing_separator = trailing;
+  *trailing_separator = trailing;
   PathResult result;
   if (root != 0) {
     uint64_t slot = 0;
@@ -269,10 +308,17 @@ uint32_t object_path(Process& p, uint64_t attributes, String* virtual_path, bool
     if (!handle_slot(root, &slot)) return kInvalidHandle;
     if (files.kind(slot) == DescriptorKind::File && files.object(slot) && !files.object(slot)->is_link) {      // relative to a file: only the file itself (no name) can be opened
       if (!text.empty()) return kObjectPathNotFound;
-      return virtual_path->assign(files.object(slot)->path.view()) ? kSuccess : kNoMemory;
+      if (!virtual_path->assign(files.object(slot)->path.view())) [[unlikely]] return kNoMemory;
+      *resolved_prefix = virtual_path->size();
+      *root_itself = true;
+      return kSuccess;
     }
     if (files.kind(slot) != DescriptorKind::Directory) return kInvalidHandle;
     result = files.resolve_nt_from(files.object(slot)->path.view(), text.view(), virtual_path);
+    if (result == PathResult::Empty && !virtual_path->assign(files.object(slot)->path.view())) [[unlikely]] return kNoMemory;      // (no name: the directory itself)
+    *resolved_prefix = files.object(slot)->path.size();
+    *root_itself = text.empty();
+    if (*resolved_prefix > virtual_path->size()) *resolved_prefix = virtual_path->size();
   } else {
     result = files.resolve_nt(text.view(), virtual_path);
   }
@@ -324,10 +370,20 @@ uint32_t path_by_file_id(Process& p, uint64_t attributes, String* virtual_path) 
   if (!files.attached()) return kObjectPathNotFound;
   uint64_t root = 0, name = 0, buffer = 0, id = 0;
   uint8_t header[8];
-  if (attributes == 0 || !p.read_user_u64(attributes + 8, &root) || !p.read_user_u64(attributes + 16, &name) || name == 0 || !p.read_user(name, ByteView(header, 8)) || !p.read_user_u64(name + 8, &buffer) ||
-      !p.read_user_u64(buffer, &id))
+  if (attributes == 0 || !p.read_user_u64(attributes + 8, &root) || !p.read_user_u64(attributes + 16, &name) || name == 0 || !p.read_user(name, ByteView(header, 8)) || !p.read_user_u64(name + 8, &buffer))
     return kAccessViolation;
-  if ((header[0] | (header[1] << 8)) != 8) return kInvalidParameter;
+  const uint32_t id_bytes = header[0] | (header[1] << 8);
+  if (id_bytes == 16) {      // an object identifier (FSCTL_CREATE_OR_GET_OBJECT_ID's ObjectId): the node of the volume that has it
+    uint8_t object_id[16];
+    if (!p.read_user(buffer, ByteView(object_id, sizeof(object_id)))) [[unlikely]] return kAccessViolation;
+    if (root != 0) {
+      uint64_t slot = 0;
+      if (!handle_slot(root, &slot) || (files.kind(slot) != DescriptorKind::Directory && files.kind(slot) != DescriptorKind::File)) [[unlikely]] return kInvalidHandle;
+    }
+    return reparse_path_by_object_id(p, ConstByteView(object_id, sizeof(object_id)), virtual_path);
+  }
+  if (id_bytes != 8) return kInvalidParameter;
+  if (!p.read_user_u64(buffer, &id)) [[unlikely]] return kAccessViolation;
   String start(files.allocator());
   if (root != 0) {
     uint64_t slot = 0;
@@ -530,8 +586,29 @@ uint32_t open_by_attributes(Process& p, uint64_t object_attributes, uint32_t acc
       if (found == kTypeMismatch || found == kObjectNameInvalid) return found;
     }
   }
-  const uint32_t named = (options & kOpenByFileId) ? path_by_file_id(p, object_attributes, &virtual_path) : object_path(p, object_attributes, &virtual_path, &trailing_separator);
+  String reparsed_device(files.allocator());      // (a symbolic link at the end of the name that leads out of the volumes)
+  const Follow follow = (options & kOpenReparsePoint) ? Follow::Intermediate : Follow::All;
+  uint32_t named = kSuccess;
+  if (options & kOpenByFileId) {
+    named = path_by_file_id(p, object_attributes, &virtual_path);
+    // The node the identifier names is reparsed like a node named by its path (its directories are where they are: nothing to follow there).
+    if (named == kSuccess && follow == Follow::All) named = reparse_follow(p, &virtual_path, directory_part(virtual_path.view()).size(), true, &trailing_separator, &reparsed_device);
+  } else {
+    named = object_path(p, object_attributes, &virtual_path, &trailing_separator, follow, &reparsed_device);
+  }
   if (named != kSuccess) return named;
+  if (!reparsed_device.empty()) {      // the pipe file system, the null device: opened as if named themselves
+    const StringView device = reparsed_device.view();
+    uint32_t pipe_status = 0;
+    uint8_t flag_bytes[4] = {};
+    const bool inherit = p.read_user(object_attributes + 24, ByteView(flag_bytes, 4)) && (flag_bytes[0] & 2) != 0;
+    if (pipe_open_by_nt_name(p, device, access, options, inherit, &pipe_status, handle)) {
+      if (pipe_status == kSuccess) *information = kFileOpened;
+      return pipe_status;
+    }
+    if (device.equals_ignore_case(StringView("\\Device\\Null")) || device.equals_ignore_case(StringView("\\??\\NUL"))) return open_device(DescriptorKind::Null);
+    return kObjectPathNotFound;      // (no other device is reached through a link here)
+  }
   if (disposition > kOverwriteIf) return kInvalidParameter;
   if ((options & kDirectoryFile) && (options & kNonDirectoryFile)) return kInvalidParameter;
 
@@ -902,7 +979,10 @@ uint64_t build_directory_record(const DirectoryLayout& layout, const DirectoryEn
     put(v, 48, allocation_of(e), 8);                   // AllocationSize
     put(v, 56, attributes_of(e), 4);
     put(v, 60, name_bytes, 4);
-    if (layout.ea_size) put(v, layout.ea_size, ea_bytes, 4);      // (ReparsePointTag stays 0: no file here is a reparse point)
+    // A reparse point's tag is in ReparsePointTag where the class has one, and in place of EaSize where it has not (a reparse point has no extended attributes).
+    const uint32_t tag = reparse_tag_of_entry(e);
+    if (layout.reparse_tag) put(v, layout.reparse_tag, tag, 4);
+    if (layout.ea_size) put(v, layout.ea_size, tag != 0 && !layout.reparse_tag ? tag : ea_bytes, 4);
     if (layout.file_id) put(v, layout.file_id, file_id, 8);
     if (layout.file_id_128) put(v, layout.file_id_128, file_id, 8);      // (the 64-bit reference, zero-extended, as NTFS gives it)
     if (layout.short_name) {
@@ -1131,8 +1211,9 @@ uint32_t nt_query_information_file(Process& p, const SyscallRequest& r) {
       const uint32_t status = room < bytes ? kBufferOverflow : kSuccess;
       return store_io_status(p, status_block, status, header + room) ? status : kAccessViolation;
     }
-    case 35:      // FileAttributeTagInformation { FileAttributes, ReparseTag }: no file here is a reparse point
+    case 35:      // FileAttributeTagInformation { FileAttributes, ReparseTag }
       put(v, 0, attributes_of(e), 4);
+      put(v, 4, reparse_tag_of_entry(e), 4);
       size = 8;
       break;
     default: return kInvalidInfoClass;
@@ -1140,6 +1221,15 @@ uint32_t nt_query_information_file(Process& p, const SyscallRequest& r) {
   if (length < size) return kInfoLengthMismatch;
   if (!p.write_user(address, ConstByteView(b, size))) return kAccessViolation;
   return store_io_status(p, status_block, kSuccess, size) ? kSuccess : kAccessViolation;
+}
+
+// The directories a new name goes through, with their mount points and symbolic links followed (the new name itself is the one made or replaced).
+uint32_t follow_new_name(Process& p, String* target, uint64_t resolved_prefix) {
+  String device(p.files().allocator());
+  bool trailing = false;
+  if (resolved_prefix > target->size()) resolved_prefix = target->size();
+  const uint32_t followed = reparse_follow(p, target, resolved_prefix, false, &trailing, &device);
+  return followed != kSuccess ? followed : device.empty() ? kSuccess : kObjectPathNotFound;
 }
 
 // The new name a FILE_RENAME_INFORMATION or FILE_LINK_INFORMATION gives { BOOLEAN ReplaceIfExists (ULONG Flags for the Ex classes); HANDLE RootDirectory;
@@ -1162,9 +1252,11 @@ uint32_t new_name_of(Process& p, uint64_t address, uint64_t length, bool* replac
     uint64_t root_slot = 0;
     if (!handle_slot(root, &root_slot) || files.kind(root_slot) == DescriptorKind::Closed) return kInvalidHandle;
     if (files.kind(root_slot) != DescriptorKind::Directory || !files.object(root_slot)) return kObjectPathNotFound;
-    return files.resolve_nt_from(files.object(root_slot)->path.view(), name.view(), target) == PathResult::Ok ? kSuccess : kObjectNameInvalid;
+    if (files.resolve_nt_from(files.object(root_slot)->path.view(), name.view(), target) != PathResult::Ok) return kObjectNameInvalid;
+    return follow_new_name(p, target, files.object(root_slot)->path.size());
   }
-  return files.resolve(name.view(), target) == PathResult::Ok ? kSuccess : kObjectNameInvalid;
+  if (files.resolve(name.view(), target) != PathResult::Ok) return kObjectNameInvalid;
+  return follow_new_name(p, target, 0);
 }
 
 bool same_ignoring_case(StringView a, StringView b) {
@@ -1309,7 +1401,7 @@ uint32_t nt_set_information_file(Process& p, const SyscallRequest& r) {
         DirectoryEntry e;
         const Status looked = files.stat_object(*object, &e);
         if (looked != Status::Ok) return nt_status(looked);
-        if (e.type == NodeType::Directory) {
+        if (e.type == NodeType::Directory && !object->is_link) {      // (a symbolic link opened itself goes without what it leads to)
           bool empty = false;
           const Status listed = files.directory_is_empty(object->path.view(), &empty);
           if (listed != Status::Ok) return nt_status(listed);
@@ -1502,7 +1594,7 @@ uint32_t nt_delete_file(Process& p, const SyscallRequest& r) {
   ProcessFiles& files = p.files();
   if (!files.attached()) return kObjectPathNotFound;
   String virtual_path(files.allocator());
-  const uint32_t named = object_path(p, r.args[0], &virtual_path);
+  const uint32_t named = object_path(p, r.args[0], &virtual_path, nullptr, Follow::All);      // (an open for delete-on-close: a link at the end leads to what goes)
   if (named != kSuccess) [[unlikely]] return named;
   if (virtual_path.view() == StringView("/")) return kAccessDenied;
   if (const uint32_t allowed = check_open(p, virtual_path.view(), kDeleteAccess); allowed != kSuccess) return allowed;
@@ -1529,7 +1621,7 @@ uint32_t nt_create_change_notification(Process& p, const SyscallRequest& r) {
   ProcessFiles& files = p.files();
   if (!files.attached()) return kObjectPathNotFound;
   String virtual_path(files.allocator());
-  const uint32_t named = object_path(p, r.args[0], &virtual_path);
+  const uint32_t named = object_path(p, r.args[0], &virtual_path, nullptr, Follow::All);
   if (named != kSuccess) [[unlikely]] return named;
   DirectoryEntry e;
   const Status status = files.stat(virtual_path.view(), &e);
@@ -1648,7 +1740,9 @@ uint32_t nt_query_volume_information_file(Process& p, const SyscallRequest& r) {
   const uint32_t volume_class = static_cast<uint32_t>(info_class);      // (a ULONG: the upper half of the argument is not defined)
   if (volume_class == 1 || volume_class == 3 || volume_class == 5 || volume_class == 7) {      // volume, size, attribute and full size information: what the file system underneath says
     if (!p.files().attached() || !p.files().file_system()) return kInvalidDeviceRequest;
-    const filesystem::FileSystemInfo fs = p.files().file_system()->info();
+    String host(p.files().allocator());      // (the volume the handle's node is on)
+    const OpenObject* opened = p.files().object(slot);
+    const filesystem::FileSystemInfo fs = opened && p.files().host_path_of(opened->path.view(), &host) ? p.files().file_system()->info_at(host.view()) : p.files().file_system()->info();
     constexpr uint64_t kUnit = 4096, kSector = 512;
     const uint64_t total_units = fs.total_bytes ? fs.total_bytes / kUnit : (4ull << 30) / kUnit;      // (a file system without a limit is told to have 4 GiB)
     const uint64_t free_units = fs.total_bytes ? fs.free_bytes / kUnit : total_units - 1;      // (and one unit of it is in use: the root folder)
@@ -1663,13 +1757,15 @@ uint32_t nt_query_volume_information_file(Process& p, const SyscallRequest& r) {
       put(v, 0, boot_ns / 100 + kUnixToNtSeconds * 10000000ull, 8);
       put(v, 8, 0x544F5343u, 4);
       put(v, 12, bytes, 4);
+      v[16] = fs.node_attributes ? 1 : 0;      // SupportsObjects: the volume keeps object identifiers
       size = 18 + bytes;
     } else if (volume_class == 3) {      // FILE_FS_SIZE_INFORMATION
       put(v, 0, total_units, 8); put(v, 8, free_units, 8); put(v, 16, kUnit / kSector, 4); put(v, 20, kSector, 4);
       size = 24;
     } else if (volume_class == 5) {      // FILE_FS_ATTRIBUTE_INFORMATION { FileSystemAttributes, MaximumComponentNameLength, FileSystemNameLength, FileSystemName[] }
       const uint64_t bytes = utf16(fs.type_name.view(), 12);
-      put(v, 0, 0x3 | 0x4 | 0x01000000 | (fs.read_only ? 0x80000 : 0), 4);      // case-sensitive search, case preserving names, open by file ID, (read-only volume)
+      // case-sensitive search, case preserving names, open by file ID, (read-only volume), (reparse points and object identifiers where the volume keeps them)
+      put(v, 0, 0x3 | 0x4 | 0x01000000 | (fs.read_only ? 0x80000 : 0) | (fs.node_attributes ? 0x80 | 0x10000 : 0), 4);
       put(v, 4, 255, 4);
       put(v, 8, bytes, 4);
       size = 12 + bytes;
@@ -1693,12 +1789,17 @@ uint32_t nt_query_volume_information_file(Process& p, const SyscallRequest& r) {
 
 // NtDeviceIoControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, IoControlCode, InputBuffer, InputBufferLength, OutputBuffer, OutputBufferLength).
 // The mount manager knows the one volume: its drive letter and its volume name, both pointing at the device of the volume.
-uint32_t file_fs_control(Process& p, uint64_t slot, uint64_t status_block, uint32_t code, uint64_t output, uint64_t output_length) {
-  constexpr uint32_t kGetReparsePoint = 0x900A8, kNotAReparsePoint = 0xC0000275u, kBufferTooSmall = 0xC0000023u, kSymlinkTag = 0xA000000Cu;
+uint32_t file_fs_control(Process& p, uint64_t slot, uint64_t status_block, uint32_t code, uint64_t input, uint64_t input_length, uint64_t output, uint64_t output_length) {
+  constexpr uint32_t kGetReparsePoint = 0x900A8, kBufferTooSmall = 0xC0000023u, kSymlinkTag = 0xA000000Cu;
   ProcessFiles& files = p.files();
   OpenObject* object = files.object(slot);
-  if (code != kGetReparsePoint || !object) return kInvalidDeviceRequest;
-  if (!object->is_link) return kNotAReparsePoint;
+  if (!object) [[unlikely]] return kInvalidDeviceRequest;
+  if (code != kGetReparsePoint || !object->is_link) {      // the reparse points and object identifiers kept as attributes of the node
+    bool handled = false;
+    const uint32_t status = reparse_fs_control(p, slot, status_block, code, input, input_length, output, output_length, &handled);
+    return handled ? status : kInvalidDeviceRequest;
+  }
+  if (output == 0 || output_length == 0) [[unlikely]] return kInvalidUserBuffer;
   // The text of the target as it was written, or the place it points to written out as a path of drive C.
   DirectoryEntry entry;
   String host_target(files.allocator()), raw(files.allocator());
@@ -1730,7 +1831,7 @@ uint32_t file_fs_control(Process& p, uint64_t slot, uint64_t status_block, uint3
   const uint64_t substitute_bytes = to_utf16(substitute.view(), substitute_units, sizeof(substitute_units)), print_bytes = to_utf16(raw.view(), print_units, sizeof(print_units));
   if ((substitute_bytes == 0 && !substitute.empty()) || (print_bytes == 0 && !raw.empty())) return kInvalidParameter;
   const uint64_t data_length = 12 + substitute_bytes + print_bytes, total = 8 + data_length;
-  if (output_length < total) return kBufferTooSmall;
+  if (output_length < kReparseGetMinimum) return kBufferTooSmall;      // (not even a REPARSE_GUID_DATA_BUFFER; a longer buffer takes what fits)
   uint8_t image[8 + 12 + 2 * 1100 + 2 * 600];
   ByteView v(image, total);
   v.fill(0);
@@ -1741,8 +1842,10 @@ uint32_t file_fs_control(Process& p, uint64_t slot, uint64_t status_block, uint3
   put(v, 16, relative ? 1 : 0, 4);      // SYMLINK_FLAG_RELATIVE
   for (uint64_t i = 0; i < substitute_bytes; ++i) v[20 + i] = substitute_units[i];
   for (uint64_t i = 0; i < print_bytes; ++i) v[20 + substitute_bytes + i] = print_units[i];
-  if (!p.write_user(output, ConstByteView(image, total))) return kAccessViolation;
-  return store_io_status(p, status_block, kSuccess, total) ? kSuccess : kAccessViolation;
+  const uint64_t written = output_length < total ? output_length : total;
+  if (!p.write_user(output, ConstByteView(image, written))) return kAccessViolation;
+  const uint32_t status = written < total ? kBufferOverflow : kSuccess;
+  return store_io_status(p, status_block, status, written) ? status : kAccessViolation;
 }
 
 uint32_t nt_device_io_control_file(Process& p, const SyscallRequest& r) {

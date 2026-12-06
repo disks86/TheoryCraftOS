@@ -975,6 +975,8 @@ add_executable(BOOTX64
   src/Process/WindowsMailslots.cpp
   src/Process/WindowsEa.cpp
   src/Process/EaList.cpp
+  src/Process/ReparseData.cpp
+  src/Process/WindowsReparse.cpp
   src/Process/WindowsMisc.cpp
   src/Process/WindowsPorts.cpp
   ${WIN32K_SOURCES}

@@ -47,6 +47,8 @@ uint32_t nt_cancel_synchronous_io_file(Process& p, const SyscallRequest& r);
 // For the file services:
 // A path like \??\pipe\name or \Device\NamedPipe\name opens a pipe (as a client) or the pipe folder: true if the name was one (*status and *handle are the answer).
 bool pipe_open_by_name(Process& p, uint64_t object_attributes, uint32_t access, uint32_t options, uint32_t* status, uint64_t* handle);
+// The same for an NT name already read (\Device\NamedPipe\x or \??\pipe\x: what a symbolic link leads to), `inherit` for OBJ_INHERIT.
+bool pipe_open_by_nt_name(Process& p, StringView name, uint32_t access, uint32_t options, bool inherit, uint32_t* status, uint64_t* handle);
 // NtReadFile / NtWriteFile on a pipe handle.
 // With `call` a read or write on a handle opened for overlapped calls that cannot be answered at once is queued on the pipe as a request (IoRequest.hpp) and answers
 // STATUS_PENDING; its outcome is applied to the program's memory by whoever of its threads next makes a call or wakes from a wait. `wait` (the library's Key 1) makes the call

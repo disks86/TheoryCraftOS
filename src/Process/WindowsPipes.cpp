@@ -64,6 +64,8 @@ struct PipeRef {
   explicit PipeRef(allocators::IAllocator& allocator) : name(allocator) {}
 };
 
+bool pipe_reference_text(StringView text, PipeRef* ref);
+
 bool pipe_reference(Process& p, uint64_t attributes, PipeRef* ref) {
   if (attributes == 0) return false;
   uint64_t name_at = 0, root = 0;
@@ -87,20 +89,24 @@ bool pipe_reference(Process& p, uint64_t attributes, PipeRef* ref) {
     return true;
   }
   if (name_at == 0) return false;
+  return pipe_reference_text(text.view(), ref);
+}
+
+bool pipe_reference_text(StringView text, PipeRef* ref) {
   static const char* const prefixes[] = {"\\??\\pipe\\", "\\Device\\NamedPipe\\", "\\??\\pipe", "\\Device\\NamedPipe"};
   for (const char* prefix : prefixes) {
     uint64_t n = 0;
     while (prefix[n]) ++n;
     bool same = text.size() >= n;
     for (uint64_t i = 0; same && i < n; ++i) {
-      char a = text.view()[i], b = prefix[i];
+      char a = text[i], b = prefix[i];
       if (a >= 'A' && a <= 'Z') a = char(a + 32);
       if (b >= 'A' && b <= 'Z') b = char(b + 32);
       same = a == b;
     }
     if (!same) continue;
     ref->device = prefix[n - 1] != '\\';
-    ref->name.assign(text.view().without_prefix(n));
+    ref->name.assign(text.without_prefix(n));
     return true;
   }
   return false;
@@ -336,15 +342,29 @@ uint32_t nt_cancel_synchronous_io_file(Process& p, const SyscallRequest& r) {
   return status;
 }
 
+namespace {
+bool pipe_open_reference(Process& p, PipeRef& ref, uint32_t access, uint32_t options, bool inherit, uint32_t* status, uint64_t* handle);
+}  // namespace
+
 bool pipe_open_by_name(Process& p, uint64_t object_attributes, uint32_t access, uint32_t options, uint32_t* status, uint64_t* handle) {
   PipeRef ref(p.files().allocator());
   if (!pipe_reference(p, object_attributes, &ref)) return false;
+  return pipe_open_reference(p, ref, access, options, wants_inherit(p, object_attributes), status, handle);
+}
+
+bool pipe_open_by_nt_name(Process& p, StringView name, uint32_t access, uint32_t options, bool inherit, uint32_t* status, uint64_t* handle) {
+  PipeRef ref(p.files().allocator());
+  if (!pipe_reference_text(name, &ref)) return false;
+  return pipe_open_reference(p, ref, access, options, inherit, status, handle);
+}
+
+namespace {
+bool pipe_open_reference(Process& p, PipeRef& ref, uint32_t access, uint32_t options, bool inherit, uint32_t* status, uint64_t* handle) {
   if (ref.status) { *status = ref.status; return true; }
   String& name = ref.name;
   const bool device = ref.device;
   ObjectManager* objects = system_objects();
   if (!objects) { *status = kNotImplemented; return true; }
-  const bool inherit = wants_inherit(p, object_attributes);
   if (name.empty()) {      // the folder: a handle to ask which pipes are available
     *status = give_pipe_handle(p, kFolder | (device ? kDevice : 0) | ((options & 0x30) ? 0 : kAsyncIo) | ((options & 0x10) ? kAlertIo : 0), inherit, handle);      // (the mode it was opened with, for FileModeInformation)
     return true;
@@ -358,6 +378,7 @@ bool pipe_open_by_name(Process& p, uint64_t object_attributes, uint32_t access, 
   if (*status != kSuccess) objects->release_pipe_end(c.id, c.end_code);
   return true;
 }
+}  // namespace
 
 uint32_t pipe_io(Process& p, uint64_t slot, bool write, uint64_t status_block, uint64_t buffer, uint64_t length, bool wait, const IoCall* call) {
   ObjectManager* objects = system_objects();
@@ -672,7 +693,8 @@ uint32_t fs_control_core(Process& p, const SyscallRequest& r, uint64_t slot, con
   if (!argument(p, r, 4, &status_block) || !argument(p, r, 5, &code) || !argument(p, r, 6, &input) || !argument(p, r, 7, &input_length) || !argument(p, r, 8, &output) ||
       !argument(p, r, 9, &output_length))
     return kAccessViolation;
-  if (p.files().kind(slot) == DescriptorKind::File) return file_fs_control(p, slot, status_block, uint32_t(code), output, output_length & 0xFFFFFFFFu);
+  if (p.files().kind(slot) == DescriptorKind::File || p.files().kind(slot) == DescriptorKind::Directory)
+    return file_fs_control(p, slot, status_block, uint32_t(code), input, input_length & 0xFFFFFFFFu, output, output_length & 0xFFFFFFFFu);
   ObjectManager* objects = system_objects();
   if (p.files().kind(slot) != DescriptorKind::Pipe) return kInvalidDeviceRequest;
   if (!objects) return kNotImplemented;

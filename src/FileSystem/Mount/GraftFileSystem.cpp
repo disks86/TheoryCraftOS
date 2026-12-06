@@ -333,6 +333,31 @@ Status GraftFileSystem::create_symbolic_link(StringView link, StringView target,
   return Status::NotFound;
 }
 
+Status GraftFileSystem::get_node_attribute(StringView path, NodeAttribute which, ByteBuffer* out) {
+  out->clear();
+  TCOS_GRAFT_ROUTE(path, false)
+  if (where(routed_, &rest) == Where::Base) return base_.get_node_attribute(routed_, which, out);
+  return graft_.get_node_attribute(rest, which, out);      // (the mount point is the graft's root)
+}
+
+Status GraftFileSystem::set_node_attribute(StringView path, NodeAttribute which, ConstByteView data) {
+  TCOS_GRAFT_ROUTE(path, false)
+  if (where(routed_, &rest) == Where::Base) return base_.set_node_attribute(routed_, which, data);
+  return graft_.set_node_attribute(rest, which, data);
+}
+
+Status GraftFileSystem::find_object_id(StringView within, ConstByteView object_id, String* found) {
+  found->clear();
+  TCOS_GRAFT_ROUTE(within, true)
+  if (where(routed_, &rest) == Where::Base) return base_.find_object_id(routed_, object_id, found);
+  String inside(allocator_);
+  const Status s = graft_.find_object_id(rest, object_id, &inside);
+  if (s != Status::Ok) return s;
+  // A path of the graft, from the root of this view: the mount point in front of it.
+  if (!found->assign(at_.view()) || (inside.view() != StringView("/") && !found->append(inside.view()))) [[unlikely]] return Status::OutOfMemory;
+  return Status::Ok;
+}
+
 Status GraftFileSystem::read_symbolic_link(StringView path, String* target, bool* target_is_directory) {
   TCOS_GRAFT_ROUTE(path, false)
   Status s = Status::NotFound;
