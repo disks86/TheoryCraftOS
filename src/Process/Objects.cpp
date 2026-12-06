@@ -534,8 +534,8 @@ void ObjectManager::release_pipe_end(uint32_t id, uint32_t end_code) {
     return;
   }
   --p->end_refs[end];
-  if (p->end_refs[end] == 0) {      // what this end waits for is given up, and the other end gets nothing more from it
-    pipe_fail_ops_locked(*p, static_cast<int>(end), kStatusCancelled);
+  if (p->end_refs[end] == 0) {      // what this end waits for ends as NPFS ends it when the end is cleaned up (STATUS_PIPE_BROKEN), and the other end gets nothing more from it
+    pipe_fail_ops_locked(*p, static_cast<int>(end), kStatusBroken);
     pipe_fail_ops_locked(*p, static_cast<int>(1 - end), kStatusBroken);
     pipe_clear_queue_locked(*p, 1 - end);
     if (p->port_object[end] != 0) { release_internal_locked(p->port_object[end]); p->port_object[end] = 0; }
@@ -979,7 +979,16 @@ bool ObjectManager::pipe_set_port(uint32_t id, uint32_t end_code, uint32_t port_
   ++port->internal_references;
   p->port_object[end] = port_object;
   p->port_key[end] = key;
-  p->port_flags[end] = 0;
+  // A call that is pending on the end already reports to the port too when it ends (the I/O manager looks the port up then), unless it has an APC of its own.
+  if (requests_) requests_->for_each([&](io::IoRequest& r) {
+    if (r.completed || r.source_kind != io::IoRequest::Source::PipeEnd || r.source != id || r.source_end != end || r.port_object != 0 || r.apc_routine != 0 || r.apc_context == 0) return;
+    add_internal_ref_locked(port_object);
+    r.port_object = port_object;
+    r.port_key = key;
+    r.port_context = r.apc_context;
+  });
+  // (the FILE_SKIP_* flags set before stay; tying the file object to a port signals it, unless it is never to be signalled)
+  if (!(p->port_flags[end] & 2)) { p->file_signaled[end] = true; sync_.notify_all(); }
   return true;
 }
 
@@ -988,7 +997,7 @@ void ObjectManager::pipe_set_port_flags(uint32_t id, uint32_t end_code, uint32_t
   Pipe* p = pipe_of(id);
   uint32_t end = 0;
   if (!p || !p->end_of(end_code, &end)) return;
-  p->port_flags[end] = flags;
+  p->port_flags[end] |= flags;      // (flags once set stay set)
   if (flags & 2) { p->file_signaled[end] = false; sync_.notify_all(); }      // FILE_SKIP_SET_EVENT_ON_HANDLE: the file object is never signalled again
 }
 
@@ -996,10 +1005,11 @@ bool ObjectManager::pipe_port(uint32_t id, uint32_t end_code, uint32_t* port_obj
   Locked hold(sync_);
   Pipe* p = pipe_of(id);
   uint32_t end = 0;
-  if (!p || !p->end_of(end_code, &end) || p->port_object[end] == 0) return false;
+  if (!p || !p->end_of(end_code, &end)) return false;
+  *flags = p->port_flags[end];      // (kept whether or not a port is tied yet)
+  if (p->port_object[end] == 0) return false;
   *port_object = p->port_object[end];
   *key = p->port_key[end];
-  *flags = p->port_flags[end];
   return true;
 }
 
@@ -1455,6 +1465,17 @@ uint32_t ObjectManager::share_owners(StringView path, const void** owners, uint3
   return count;
 }
 
+bool ObjectManager::share_any_below(StringView directory) {
+  Locked hold(sync_);
+  if (!shares_) return false;
+  for (uint32_t i = 0; i < kMaxShares; ++i) {
+    const ShareEntry& e = shares_[i];
+    if (!e.used || e.path_size <= directory.size() + 1 || e.path[directory.size()] != '/') continue;
+    if (same_name(e.path, static_cast<uint32_t>(directory.size()), directory)) return true;
+  }
+  return false;
+}
+
 struct ObjectManager::ImageEntry {
   uint64_t pid = 0;
   uint32_t size = 0;
@@ -1577,6 +1598,10 @@ void ObjectManager::file_times_set(StringView path, uint32_t which, const FileTi
   if (which & 1) slot->times.created = times.created;
   if (which & 2) slot->times.accessed = times.accessed;
   if (which & 4) slot->times.written = times.written;
+  if (which & 8) {
+    slot->times.attributes = times.attributes;
+    slot->times.attributes_known = true;
+  }
 }
 
 bool ObjectManager::file_times_get(StringView path, FileTimes* times) {
@@ -1611,6 +1636,7 @@ void ObjectManager::file_times_forget(StringView path) {
 
 struct ObjectManager::SecurityEntry {
   bool used = false;
+  uint8_t kind = 0;      // kBlobSecurity or kBlobExtendedAttributes
   char path[260] = {};
   uint32_t path_size = 0;
   uint32_t size = 0;
@@ -1625,9 +1651,9 @@ bool ObjectManager::security_room() {
 }
 
 // Keeps the blob under the key (a path, or the name of an object: "\x01..."). The room is bounded: kMaxSecurity entries, kMaxSecurityBytes in all.
-bool ObjectManager::security_set(StringView path, ConstByteView descriptor) {
+bool ObjectManager::security_set(StringView path, ConstByteView descriptor, uint8_t kind) {
   Locked hold(sync_);
-  if (!allocator_ || path.size() >= 260 || descriptor.size() > kMaxSecurityBlob) return false;
+  if (!allocator_ || path.size() >= 260 || descriptor.size() > (kind == kBlobSecurity ? kMaxSecurityBlob : kMaxExtendedAttributesBlob)) return false;
   if (!security_) {
     void* memory = allocator_->allocate(sizeof(SecurityEntry) * kMaxSecurity);
     if (!memory) [[unlikely]] return false;
@@ -1638,7 +1664,7 @@ bool ObjectManager::security_set(StringView path, ConstByteView descriptor) {
   uint64_t in_use = 0;
   for (uint32_t i = 0; i < kMaxSecurity; ++i) {
     SecurityEntry& e = security_[i];
-    if (e.used && same_name(e.path, e.path_size, path)) { slot = &e; continue; }
+    if (e.used && e.kind == kind && same_name(e.path, e.path_size, path)) { slot = &e; continue; }
     if (e.used) in_use += e.size;
     if (!e.used && !slot) slot = &e;
   }
@@ -1652,29 +1678,36 @@ bool ObjectManager::security_set(StringView path, ConstByteView descriptor) {
   if (slot->bytes) allocator_->deallocate(slot->bytes);
   slot->bytes = bytes;
   slot->used = true;
+  slot->kind = kind;
   for (uint32_t k = 0; k < path.size(); ++k) slot->path[k] = path[k];
   slot->path_size = static_cast<uint32_t>(path.size());
   slot->size = static_cast<uint32_t>(descriptor.size());
   return true;
 }
 
-uint32_t ObjectManager::security_get(StringView path, ByteView out) {
+uint32_t ObjectManager::security_get(StringView path, ByteView out, uint8_t kind) {
   Locked hold(sync_);
   if (!security_) return 0;
   for (uint32_t i = 0; i < kMaxSecurity; ++i) {
     const SecurityEntry& e = security_[i];
-    if (!e.used || !same_name(e.path, e.path_size, path) || e.size > out.size()) continue;
+    if (!e.used || e.kind != kind || !same_name(e.path, e.path_size, path) || e.size > out.size()) continue;
     if (e.size != 0) out.first(e.size).copy_from(ConstByteView(e.bytes, e.size));
     return e.size;
   }
   return 0;
 }
 
-uint32_t ObjectManager::security_size(StringView path) {
+uint32_t ObjectManager::security_size(StringView path, uint8_t kind) {
   Locked hold(sync_);
   if (!security_) return 0;
-  for (uint32_t i = 0; i < kMaxSecurity; ++i) if (security_[i].used && same_name(security_[i].path, security_[i].path_size, path)) return security_[i].size;
+  for (uint32_t i = 0; i < kMaxSecurity; ++i) if (security_[i].used && security_[i].kind == kind && same_name(security_[i].path, security_[i].path_size, path)) return security_[i].size;
   return 0;
+}
+
+void ObjectManager::security_erase(StringView path, uint8_t kind) {
+  Locked hold(sync_);
+  if (!security_) return;
+  for (uint32_t i = 0; i < kMaxSecurity; ++i) if (security_[i].used && security_[i].kind == kind && same_name(security_[i].path, security_[i].path_size, path)) security_erase_locked(security_[i]);
 }
 
 void ObjectManager::security_erase_locked(SecurityEntry& e) {
@@ -2048,6 +2081,11 @@ uint32_t ObjectManager::reserve_take(uint32_t id) {
   if (o->signaled) return 0xC00000F0u;      // STATUS_INVALID_PARAMETER_2
   o->signaled = true;
   return kSuccess;
+}
+uint32_t ObjectManager::reserve_type(uint32_t id) {
+  Locked hold(sync_);
+  const Object* o = at(id);
+  return o && o->kind == ObjectKind::Reserve ? static_cast<uint32_t>(o->maximum) : ~0u;
 }
 void ObjectManager::reserve_give_back(uint32_t id) {
   Locked hold(sync_);

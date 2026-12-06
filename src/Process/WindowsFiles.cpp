@@ -20,6 +20,7 @@
 #include "Process/WindowsTokens.hpp"
 #include "Process/DosWildcard.hpp"
 #include "Process/Objects.hpp"
+#include "Process/WindowsEa.hpp"
 #include "Process/WindowsMailslots.hpp"
 #include "Process/WindowsPipes.hpp"
 #include "Process/WindowsWait.hpp"
@@ -40,14 +41,19 @@ constexpr uint32_t kSuccess = 0, kBufferOverflow = 0x80000005u, kNoMoreFiles = 0
                    kObjectNameCollision = 0xC0000035u, kObjectPathNotFound = 0xC000003Au, kSharingViolation = 0xC0000043u, kDiskFull = 0xC000007Fu,
                    kFileIsADirectory = 0xC00000BAu, kMediaWriteProtected = 0xC00000A2u, kDirectoryNotEmpty = 0xC0000101u, kNotADirectory = 0xC0000103u,
                    kIoDeviceError = 0xC0000185u, kNotImplemented = 0xC0000002u, kInvalidDeviceRequest = 0xC0000010u, kTooManyOpenedFiles = 0xC000011Fu, kTooManyLinks = 0xC0000112u,
-                   kNoResources = 0xC000009Au, kTypeMismatch = 0xC0000024u, kObjectPathSyntaxBad = 0xC000003Bu;
+                   kNoResources = 0xC000009Au, kTypeMismatch = 0xC0000024u, kObjectPathSyntaxBad = 0xC000003Bu, kNoSuchFile = 0xC000000Fu,
+                   kInvalidUserBuffer = 0xC00000E8u;
 constexpr uint64_t kMaxIoBytes = 0x7FFFF000u, kChunk = 4096;
+// The open options FileModeInformation reports: FILE_WRITE_THROUGH, FILE_SEQUENTIAL_ONLY, FILE_NO_INTERMEDIATE_BUFFERING, FILE_SYNCHRONOUS_IO_ALERT and _NONALERT,
+// FILE_DELETE_ON_CLOSE.
+constexpr uint32_t kModeOptions = 0x2 | 0x4 | 0x8 | 0x10 | 0x20;      // what FileModeInformation reports of the options: write through, sequential only, no buffering, synchronous I/O
 constexpr uint64_t kUnixToNtSeconds = 11644473600ull;
 constexpr uint64_t kUseFilePointer = 0xFFFFFFFFFFFFFFFEull, kWriteToEnd = 0xFFFFFFFFFFFFFFFFull;
 // NtCreateFile dispositions, options, access bits, Information results
 constexpr uint32_t kSupersede = 0, kOpen = 1, kCreate = 2, kOpenIf = 3, kOverwrite = 4, kOverwriteIf = 5;
 constexpr uint32_t kDirectoryFile = 1, kNonDirectoryFile = 0x40, kDeleteOnClose = 0x1000, kOpenByFileId = 0x2000, kOpenReparsePoint = 0x200000;
-constexpr uint32_t kCannotDelete = 0xC0000121u, kUserMappedFile = 0xC0000243u;
+constexpr uint32_t kCannotDelete = 0xC0000121u, kUserMappedFile = 0xC0000243u, kDeletePending = 0xC0000056u;
+constexpr uint32_t kNoEaKnowledge = 0x200;      // FILE_NO_EA_KNOWLEDGE
 constexpr uint32_t kGenericRead = 0x80000000u, kGenericWrite = 0x40000000u, kGenericAll = 0x10000000u, kFileReadData = 1, kFileWriteData = 2, kFileAppendData = 4;
 constexpr uint64_t kFileSuperseded = 0, kFileOpened = 1, kFileCreated = 2, kFileOverwritten = 3;
 constexpr uint32_t kAttributeReadOnly = 1, kAttributeDirectory = 0x10, kAttributeNormal = 0x80, kAttributeArchive = 0x20, kAttributeReparsePoint = 0x400;
@@ -145,12 +151,27 @@ void put(ByteView out, uint64_t at, uint64_t value, uint32_t bytes) {
   for (uint32_t i = 0; i < bytes; ++i) out[at + i] = static_cast<uint8_t>(value >> (8 * i));
 }
 
+// The attributes kept beside the file systems (ObjectManager::FileTimes): hidden, system, archive, temporary, offline, not content indexed, and a directory's read-only
+// flag (the file systems keep a file's).
+constexpr uint32_t kKeptAttributes = 0x2 | 0x4 | kAttributeArchive | 0x100 | 0x1000 | 0x2000;
+
 uint32_t attributes_of(const DirectoryEntry& e) {
-  uint32_t a = e.type == NodeType::Directory ? kAttributeDirectory : 0;
+  const bool directory = e.type == NodeType::Directory;
+  uint32_t a = directory ? kAttributeDirectory : 0;
   if (e.read_only) a |= kAttributeReadOnly;
   if (e.is_symlink) a |= kAttributeReparsePoint;
-  if (e.type != NodeType::Directory) a |= kAttributeArchive;      // (not kept: a file always counts as one that has not been backed up)
+  if (e.windows_attributes_known) a |= e.windows_attributes & (kKeptAttributes | (directory ? kAttributeReadOnly : 0));
+  else if (!directory) a |= kAttributeArchive;      // (a file nothing was said about counts as one that has not been backed up, as a new file does)
   return a ? a : kAttributeNormal;
+}
+
+// Keeps the attributes of `virtual_path` that the file systems do not (see kKeptAttributes).
+void keep_attributes(StringView virtual_path, uint32_t attributes) {
+  ObjectManager* objects = system_objects();
+  if (!objects) return;
+  ObjectManager::FileTimes t;
+  t.attributes = attributes;
+  objects->file_times_set(virtual_path, 8, t);
 }
 
 // --- names
@@ -242,7 +263,12 @@ uint32_t object_path(Process& p, uint64_t attributes, String* virtual_path, bool
     uint64_t slot = 0;
     if (text.empty() && handle_slot(root, &slot) && (files.kind(slot) == DescriptorKind::ConsoleInput || files.kind(slot) == DescriptorKind::ConsoleOutput || files.kind(slot) == DescriptorKind::ConsoleError))
       return 0xC0000225u;      // STATUS_NOT_FOUND: nothing is below a console (asked for with no name)
-    if (!handle_slot(root, &slot) || files.kind(slot) != DescriptorKind::Directory) return kInvalidHandle;
+    if (!handle_slot(root, &slot)) return kInvalidHandle;
+    if (files.kind(slot) == DescriptorKind::File && files.object(slot) && !files.object(slot)->is_link) {      // relative to a file: only the file itself (no name) can be opened
+      if (!text.empty()) return kObjectPathNotFound;
+      return virtual_path->assign(files.object(slot)->path.view()) ? kSuccess : kNoMemory;
+    }
+    if (files.kind(slot) != DescriptorKind::Directory) return kInvalidHandle;
     result = files.resolve_nt_from(files.object(slot)->path.view(), text.view(), virtual_path);
   } else {
     result = files.resolve_nt(text.view(), virtual_path);
@@ -307,8 +333,16 @@ uint32_t path_by_file_id(Process& p, uint64_t attributes, String* virtual_path) 
   } else {
     start.assign(StringView("/"));
   }
+  // The index names a file of the whole volume: below the root directory first, then the folders above it (".."), then the rest of the tree.
   uint32_t budget = 4096;
-  return find_file_id(files, start.view(), id, 4, &budget, virtual_path) ? kSuccess : kObjectNameNotFound;
+  if (find_file_id(files, start.view(), id, 4, &budget, virtual_path)) return kSuccess;
+  for (StringView above = start.view(); above.size() > 1;) {
+    const uint64_t cut = above.rfind('/');
+    above = cut == 0 || cut == StringView::npos ? StringView("/") : above.first(cut);
+    if (file_id_of(above) == id) return virtual_path->assign(above) ? kSuccess : kNoMemory;
+  }
+  budget = 4096;
+  return start.view() != StringView("/") && find_file_id(files, StringView("/"), id, 6, &budget, virtual_path) ? kSuccess : kObjectNameNotFound;
 }
 
 // The status for a missing name: the path is wrong if the folder above is missing too.
@@ -386,8 +420,13 @@ uint32_t check_open(Process& p, StringView path, uint32_t access, uint32_t* gran
   return kAccessDenied;
 }
 
-uint32_t open_by_attributes(Process& p, uint64_t object_attributes, uint32_t access, uint32_t disposition, uint32_t options, uint64_t* information, uint64_t* handle, uint32_t share = 7, uint32_t file_attributes = 0) {
+uint32_t open_by_attributes(Process& p, uint64_t object_attributes, uint32_t access, uint32_t disposition, uint32_t options, uint64_t* information, uint64_t* handle, uint32_t share = 7, uint32_t file_attributes = 0,
+                            ConstByteView ea_list = ConstByteView()) {
   ProcessFiles& files = p.files();
+  // Synchronous calls on the file need the right to wait for it: the literal SYNCHRONIZE bit, looked at before generic rights are mapped and before the name is.
+  if ((options & 0x30) && !(access & 0x100000u)) [[unlikely]] return kInvalidParameter;
+  // A directory is never superseded or overwritten.
+  if ((options & kDirectoryFile) && (disposition == kSupersede || disposition == kOverwrite || disposition == kOverwriteIf)) [[unlikely]] return kInvalidParameter;
   {
     uint32_t pipe_status = 0;
     if (pipe_open_by_name(p, object_attributes, access, options, &pipe_status, handle)) {      // \\.\pipe\name
@@ -397,7 +436,7 @@ uint32_t open_by_attributes(Process& p, uint64_t object_attributes, uint32_t acc
   }
   {
     uint32_t mailslot_status = 0;
-    if (mailslot_open_by_name(p, object_attributes, access, &mailslot_status, handle)) {      // \\.\mailslot\name (a writer)
+    if (mailslot_open_by_name(p, object_attributes, access, options, &mailslot_status, handle)) {      // \\.\mailslot\name (a writer)
       if (mailslot_status == kSuccess) *information = 1;      // FILE_OPENED
       return mailslot_status;
     }
@@ -417,6 +456,7 @@ uint32_t open_by_attributes(Process& p, uint64_t object_attributes, uint32_t acc
         if (!same) continue;
         const int64_t slot = files.open_device(n > 12 ? DescriptorKind::MountManager : DescriptorKind::Null);
         if (slot < 0) return kTooManyOpenedFiles;
+        files.set_token(uint64_t(slot), options & kModeOptions);      // (the mode it was opened with, for FileModeInformation)
         uint8_t flag_bytes[4] = {};
         if (p.read_user(object_attributes + 24, ByteView(flag_bytes, 4))) files.set_handle_flags(uint64_t(slot), (flag_bytes[0] & 2) != 0, false);      // OBJ_INHERIT
         *handle = (uint64_t(slot) + 1) * 4;
@@ -483,8 +523,12 @@ uint32_t open_by_attributes(Process& p, uint64_t object_attributes, uint32_t acc
   DirectoryEntry before;
   const Status looked_up = files.stat(virtual_path.view(), &before);
   const bool existed = looked_up == Status::Ok;
-  if (existed && trailing_separator && before.type != NodeType::Directory) return kObjectNameInvalid;      // "file.txt\\" names no file
+  // "file.txt\\" names no file: a directory was asked for (or is to be made) by the name
+  if (existed && trailing_separator && before.type != NodeType::Directory) return (options & kDirectoryFile) ? kNotADirectory : kObjectNameInvalid;
+  if (!existed && trailing_separator && f.create && !(options & kDirectoryFile)) return kObjectNameInvalid;
   if (looked_up == Status::NotADirectory && below_a_file(files, virtual_path.view())) return kObjectPathNotFound;
+  if (existed && ProcessFiles::delete_pending(virtual_path.view())) return kDeletePending;      // (a file marked for deletion opens no more, whatever is asked)
+  if (existed && (options & kNoEaKnowledge) && ea_needed(virtual_path.view())) return kAccessDenied;      // (a program that knows nothing of extended attributes cannot use this file)
   // What the descriptors of the nodes involved allow (the descriptor of a new node is made by ntdll, which stores it once the node is there).
   if (!existed && f.create) {
     if (const uint32_t allowed = check_add_below(p, virtual_path.view(), f.must_be_directory != 0); allowed != kSuccess) return allowed;
@@ -498,6 +542,7 @@ uint32_t open_by_attributes(Process& p, uint64_t object_attributes, uint32_t acc
     f.truncate = false;
     if (f.must_not_be_directory) return kFileIsADirectory;
     if (disposition == kCreate) return kObjectNameCollision;
+    if (disposition == kSupersede || disposition == kOverwrite || disposition == kOverwriteIf) return kAccessDenied;      // (a directory has no data to replace)
   }
   ObjectManager* sharing = system_objects();
   uint32_t wanted = 0;      // what the open does with the file, for the sharing rules
@@ -507,7 +552,10 @@ uint32_t open_by_attributes(Process& p, uint64_t object_attributes, uint32_t acc
   if (f.truncate) wanted |= ObjectManager::kShareWrite;      // overwriting a file writes to it
   if (existed && before.type != NodeType::Directory) {
     if (f.must_be_directory) return kNotADirectory;
-    if (before.read_only && f.write) return kAccessDenied;      // a read-only file cannot be opened for writing, nor overwritten
+    // A read-only file cannot be opened for writing, nor overwritten; it can be superseded (replaced by a new file of the name).
+    if (before.read_only && f.write && disposition != kSupersede) return kAccessDenied;
+    // A hidden or system file is only overwritten by a call that asks for those attributes again (as NTFS checks).
+    if (f.truncate && (attributes_of(before) & 0x6 & ~file_attributes) != 0) return kAccessDenied;
     if (options & kDeleteOnClose) {
       if (!(access & (kGenericAll | 0x10000))) return kAccessDenied;
       if (before.read_only) return kCannotDelete;
@@ -523,6 +571,13 @@ uint32_t open_by_attributes(Process& p, uint64_t object_attributes, uint32_t acc
   }
   if (existed && before.type == NodeType::Directory && sharing && wanted && sharing->share_acquire(virtual_path.view(), nullptr, wanted, share) == ObjectManager::ShareResult::Violation)
     return kSharingViolation;      // (a directory somebody holds open without sharing delete - the current directory of a program - cannot be removed or opened for deleting)
+  if (existed && before.type != NodeType::Directory && before.read_only && disposition == kSupersede) {      // (the file that replaces it has the attributes asked for)
+    filesystem::MetadataChange change;
+    change.set_read_only = true;
+    change.read_only = false;
+    const Status cleared = files.set_metadata(virtual_path.view(), change);
+    if (cleared != Status::Ok) [[unlikely]] return nt_status(cleared);
+  }
   uint32_t slot = 0;
   bool created = false;
   const Status status = files.open(virtual_path.view(), f, &slot, &created);
@@ -533,7 +588,18 @@ uint32_t open_by_attributes(Process& p, uint64_t object_attributes, uint32_t acc
     note_times(p, virtual_path.view(), 4);
     notify_entry_modified(p, virtual_path.view(), (before.size != 0 ? ObjectManager::kChangeSize : 0) | ObjectManager::kChangeLastWrite);
   }
-  if ((created || (existed && f.truncate)) && (file_attributes & kAttributeReadOnly)) {      // (a file that is overwritten takes the attributes asked for too)
+  if (created || (existed && f.truncate)) {      // the attributes asked for (a file is marked for backing up), which a file that is overwritten takes too
+    const bool directory = files.kind(slot) == DescriptorKind::Directory;
+    keep_attributes(virtual_path.view(), directory ? file_attributes & (kKeptAttributes | kAttributeReadOnly) : (file_attributes & kKeptAttributes) | kAttributeArchive);
+    // ... and the extended attributes of NtCreateFile's EaBuffer (checked before), in place of any it had.
+    uint32_t ea_offset = 0;
+    const uint32_t ea_status = ea_change(virtual_path.view(), ea_list, true, &ea_offset);
+    if (ea_status != kSuccess) [[unlikely]] {
+      files.close(slot);
+      return ea_status;
+    }
+  }
+  if ((created || (existed && f.truncate)) && (file_attributes & kAttributeReadOnly) && files.kind(slot) != DescriptorKind::Directory) {      // (a file that is overwritten takes the attributes asked for too)
     filesystem::MetadataChange change;
     change.set_read_only = true;
     change.read_only = true;
@@ -546,12 +612,14 @@ uint32_t open_by_attributes(Process& p, uint64_t object_attributes, uint32_t acc
     OpenObject* opened = files.object(slot);
     opened->granted_access = access;
     opened->async_io = (options & 0x30) == 0;
+    opened->mode = static_cast<uint32_t>(options) & kModeOptions;
     if (opened->no_data_access) opened->readable = false;      // (a handle for attributes only reads nothing)
     opened->writable = (access & (kGenericAll | kGenericWrite | kFileWriteData | kFileAppendData)) != 0;      // (an overwrite writes through the file system's own handle, not the program's)
   }
   if (files.kind(slot) == DescriptorKind::Directory) if (OpenObject* opened = files.object(slot)) {
     opened->granted_access = access;
     opened->async_io = (options & 0x30) == 0;      // (FILE_FLAG_OVERLAPPED: NtNotifyChangeDirectoryFile answers STATUS_PENDING)
+    opened->mode = static_cast<uint32_t>(options) & kModeOptions;
   }
   if (sharing && wanted && (files.kind(slot) == DescriptorKind::File || files.kind(slot) == DescriptorKind::Directory)) sharing->share_acquire(virtual_path.view(), files.object(slot), wanted, share);
   if (options & kDeleteOnClose) files.object(slot)->delete_on_close = true;
@@ -610,10 +678,13 @@ uint32_t file_io_core(Process& p, const SyscallRequest& r, bool write, const IoC
   if (kind == DescriptorKind::Directory) return kInvalidDeviceRequest;
   OpenObject& object = *files.object(slot);
   if (write ? !object.writable : !object.readable) return kAccessDenied;
+  if (write && buffer == 0 && length != 0) [[unlikely]] return kInvalidUserBuffer;      // (the file system finds no buffer to take the data from)
   uint64_t requested = 0;
   uint32_t status = read_offset(p, offset_pointer, &requested);
   if (status != kSuccess) [[unlikely]] return status;
-  if (int64_t(requested) < 0 && requested != kUseFilePointer && requested != kWriteToEnd) return kInvalidParameter;      // (a negative offset other than the two special ones)
+  if (int64_t(requested) < 0 && requested != kUseFilePointer && requested != kWriteToEnd) [[unlikely]] return kInvalidParameter;      // (a negative offset other than the two special ones)
+  // A handle opened for overlapped calls has no file pointer: every call says where it reads or writes.
+  if (object.async_io && (offset_pointer == 0 || requested == kUseFilePointer)) [[unlikely]] return kInvalidParameter;
   uint64_t at = requested == kUseFilePointer ? object.position : requested;
   // A handle that may append and may not write elsewhere (FILE_APPEND_DATA without FILE_WRITE_DATA: how a program opens a log that others write too) writes at the
   // end, wherever it was asked to.
@@ -650,7 +721,7 @@ uint32_t file_io_core(Process& p, const SyscallRequest& r, bool write, const IoC
     note_times(p, object.path.view(), 4);
     notify_entry_modified(p, object.path.view(), (at + done > size_before ? ObjectManager::kChangeSize : 0) | ObjectManager::kChangeLastWrite);
   }
-  object.position = at + done;
+  if (!object.async_io) object.position = at + done;
   status = kSuccess;
   if (!write && done == 0 && length != 0) status = kEndOfFile;
   return store_io_status(p, status_block, status, done) ? status : kAccessViolation;
@@ -660,11 +731,18 @@ uint32_t file_io(Process& p, const SyscallRequest& r, bool write) {
   uint64_t slot = 0;
   if (!handle_slot(r.args[0], &slot)) return kInvalidHandle;
   if (p.files().kind(slot) == DescriptorKind::Closed) return kInvalidHandle;
+  uint64_t key = 0, buffer = 0, length = 0;
+  if (!argument(p, r, 8, &key) || !argument(p, r, 5, &buffer) || !argument(p, r, 6, &length)) [[unlikely]] return kAccessViolation;
+  length &= 0xFFFFFFFFu;
+  // A read probes the buffer it fills before anything else (the event is left as it is, the IO_STATUS_BLOCK is not written).
+  if (!write && length != 0 && p.files().kind(slot) == DescriptorKind::File && !p.user_writable(buffer, length < kMaxIoBytes ? length : kMaxIoBytes)) [[unlikely]] return kAccessViolation;
   IoCall call;
   if (const uint32_t refused = io_call_begin(p, slot, r, &call)) return refused;
   uint32_t status = file_io_core(p, r, write, call);
   const OpenObject* opened = p.files().kind(slot) == DescriptorKind::File ? p.files().object(slot) : nullptr;
-  const bool asynchronous = opened && opened->async_io && !call.wait && (call.event_handle != 0 || call.apc != 0 || call.context != 0);
+  // A handle opened for overlapped calls answers STATUS_PENDING, as the file system does (the call is done here: the file object stays signalled); the library's own
+  // calls (Key 1, or an event of 1) wait instead.
+  const bool asynchronous = opened && opened->async_io && !call.wait && key != 1;
   if (asynchronous && (status == kSuccess || status == kEndOfFile || (status >> 30) == 2)) {      // a handle opened for overlapped calls: the call is done here, but it answers as the file system would, pending
     uint64_t information = 0;
     if (call.status_block != 0) p.read_user_u64(call.status_block + 8, &information);
@@ -734,26 +812,49 @@ uint64_t to_utf16(StringView text, uint8_t* out, uint64_t capacity) {
   return n;
 }
 
-// One directory entry in the layout of `info_class`, with NextEntryOffset left 0. Returns its size (unpadded), or 0 if the class is unknown.
-uint64_t build_directory_record(uint32_t info_class, const DirectoryEntry& e, uint64_t index, uint64_t file_id, uint8_t* out, uint64_t capacity) {
+// Where the fields of a FILE_*_DIRECTORY_INFORMATION record are; 0 for a field the class does not have. Every class but FileNamesInformation starts with the
+// FILE_DIRECTORY_INFORMATION fields (times, sizes, attributes, FileNameLength at 60).
+struct DirectoryLayout {
+  uint32_t info_class;
+  uint16_t name_at;          // FileName
+  uint16_t ea_size;          // EaSize
+  uint16_t reparse_tag;      // ReparsePointTag
+  uint16_t short_name;       // ShortNameLength (a CCHAR), with ShortName[12] two bytes after it
+  uint16_t file_id;          // FileId (LARGE_INTEGER)
+  uint16_t file_id_128;      // FileId (FILE_ID_128)
+};
+constexpr DirectoryLayout kDirectoryLayouts[] = {
+  {kFileDirectoryInformation, 64, 0, 0, 0, 0, 0},
+  {kFileFullDirectoryInformation, 68, 64, 0, 0, 0, 0},
+  {kFileBothDirectoryInformation, 94, 64, 0, 68, 0, 0},
+  {12 /* FileNamesInformation */, 12, 0, 0, 0, 0, 0},
+  {kFileIdBothDirectoryInformation, 104, 64, 0, 68, 96, 0},
+  {38 /* FileIdFullDirectoryInformation */, 80, 64, 0, 0, 72, 0},
+  {50 /* FileIdGlobalTxDirectoryInformation: FileId, LockingTransactionId (no transaction: zero), TxInfoFlags 0 */, 92, 0, 0, 0, 64, 0},
+  {60 /* FileIdExtdDirectoryInformation */, 88, 64, 68, 0, 0, 72},
+  {63 /* FileIdExtdBothDirectoryInformation */, 114, 64, 68, 88, 0, 72},
+  {78 /* FileId64ExtdDirectoryInformation */, 80, 64, 68, 0, 72, 0},
+  {79 /* FileId64ExtdBothDirectoryInformation */, 106, 64, 68, 80, 72, 0},
+  {80 /* FileIdAllExtdDirectoryInformation */, 96, 64, 68, 0, 72, 80},
+  {81 /* FileIdAllExtdBothDirectoryInformation */, 122, 64, 68, 96, 72, 80},
+};
+
+const DirectoryLayout* directory_layout(uint32_t info_class) {
+  for (const DirectoryLayout& layout : kDirectoryLayouts) if (layout.info_class == info_class) return &layout;
+  return nullptr;
+}
+
+// One directory entry in `layout`, with NextEntryOffset left 0. Returns its size (unpadded), or 0 if the name cannot be written. FileIndex is 0 (NTFS's: an index has
+// no meaning in a B-tree directory).
+uint64_t build_directory_record(const DirectoryLayout& layout, const DirectoryEntry& e, uint64_t file_id, uint32_t ea_bytes, uint8_t* out, uint64_t capacity) {
   uint8_t name[2 * (filesystem::kMaxNameLength + 1)];
   const uint64_t name_bytes = to_utf16(e.name.view(), name, sizeof(name));
   if (name_bytes == 0 && !e.name.empty()) return 0;
-  uint64_t name_at = 0, header = 0;
-  switch (info_class) {
-    case kFileDirectoryInformation: name_at = 64; break;
-    case kFileFullDirectoryInformation: name_at = 68; break;
-    case kFileBothDirectoryInformation: name_at = 94; break;
-    case kFileIdBothDirectoryInformation: name_at = 104; break;
-    case kFileNamesInformation: name_at = 12; break;
-    default: return 0;
-  }
-  header = name_at;
+  const uint64_t header = layout.name_at;
   if (header + name_bytes > capacity) return 0;
   ByteView v(out, header + name_bytes);
   v.fill(0);
-  put(v, 4, index, 4);                                 // FileIndex
-  if (info_class == kFileNamesInformation) {
+  if (layout.info_class == 12) {      // FileNamesInformation { NextEntryOffset, FileIndex, FileNameLength, FileName }
     put(v, 8, name_bytes, 4);
   } else {
     write_times(v, 8, e);
@@ -761,14 +862,18 @@ uint64_t build_directory_record(uint32_t info_class, const DirectoryEntry& e, ui
     put(v, 48, allocation_of(e), 8);                   // AllocationSize
     put(v, 56, attributes_of(e), 4);
     put(v, 60, name_bytes, 4);
-    if (info_class == kFileIdBothDirectoryInformation) put(v, 96, file_id, 8);      // FileId
+    if (layout.ea_size) put(v, layout.ea_size, ea_bytes, 4);      // (ReparsePointTag stays 0: no file here is a reparse point)
+    if (layout.file_id) put(v, layout.file_id, file_id, 8);
+    if (layout.file_id_128) put(v, layout.file_id_128, file_id, 8);      // (the 64-bit reference, zero-extended, as NTFS gives it)
+    if (layout.short_name) {
+      char alias[16];
+      const uint32_t alias_length = dos_short_name(e.name.view(), alias, sizeof(alias));
+      put(v, layout.short_name, 2 * alias_length, 1);
+      for (uint32_t i = 0; i < alias_length; ++i) put(v, layout.short_name + 2 + 2 * i, static_cast<uint8_t>(alias[i]), 2);
+    }
   }
-  for (uint64_t i = 0; i < name_bytes; ++i) v[name_at + i] = name[i];
+  if (!v.subview(header, name_bytes).copy_from(ConstByteView(name, name_bytes))) [[unlikely]] return 0;
   return header + name_bytes;
-}
-
-bool classes_known(uint32_t c) {
-  return c == kFileDirectoryInformation || c == kFileFullDirectoryInformation || c == kFileBothDirectoryInformation || c == kFileNamesInformation || c == kFileIdBothDirectoryInformation;
 }
 
 }  // namespace
@@ -787,8 +892,22 @@ uint32_t nt_create_file(Process& p, const SyscallRequest& r) {
   //              ULONG CreateDisposition, ULONG CreateOptions, PVOID EaBuffer, ULONG EaLength)
   uint64_t status_block = 0, disposition = 0, options = 0, file_attributes = 0, share = 0;
   if (!argument(p, r, 3, &status_block) || !argument(p, r, 5, &file_attributes) || !argument(p, r, 6, &share) || !argument(p, r, 7, &disposition) || !argument(p, r, 8, &options)) return kAccessViolation;
+  uint64_t ea_at = 0, ea_length = 0;
+  if (!argument(p, r, 9, &ea_at) || !argument(p, r, 10, &ea_length)) return kAccessViolation;
+  ByteBuffer ea_list(p.files().allocator());      // EaBuffer: the extended attributes a file that is made (or replaced) takes, checked before anything is done
+  if (ea_at != 0 && uint32_t(ea_length) != 0) {
+    if (uint32_t(ea_length) > 1u << 20) return kNoResources;
+    if (!ea_list.put_zeros(uint32_t(ea_length))) [[unlikely]] return kNoResources;
+    if (!p.read_user(ea_at, ea_list.writable_view())) return kAccessViolation;
+    uint32_t ea_offset = 0;
+    if (const uint32_t valid = ea_check_set_list(ea_list.view(), &ea_offset); valid != kSuccess) {
+      store_io_status(p, status_block, valid, ea_offset);
+      return valid;
+    }
+  }
   uint64_t information = 0, handle = 0;
-  const uint32_t status = open_by_attributes(p, r.args[2], static_cast<uint32_t>(r.args[1]), static_cast<uint32_t>(disposition), static_cast<uint32_t>(options), &information, &handle, static_cast<uint32_t>(share) & 7, static_cast<uint32_t>(file_attributes));
+  const uint32_t status = open_by_attributes(p, r.args[2], static_cast<uint32_t>(r.args[1]), static_cast<uint32_t>(disposition), static_cast<uint32_t>(options), &information, &handle, static_cast<uint32_t>(share) & 7, static_cast<uint32_t>(file_attributes),
+                                             ea_list.view());
   if (status != kSuccess) {
     store_io_status(p, status_block, status, 0);
     return status;
@@ -894,7 +1013,7 @@ uint32_t nt_query_information_file(Process& p, const SyscallRequest& r) {
   }
   if (kind == DescriptorKind::Mailslot) {
     const uint32_t mailslot_class = static_cast<uint32_t>(info_class);
-    if (mailslot_class == 26) return mailslot_query_information(p, slot, mailslot_class, r.args[1], r.args[2], uint32_t(r.args[3]));
+    if (mailslot_class == 26 || mailslot_class == 9 || mailslot_class == 16) return mailslot_query_information(p, slot, mailslot_class, r.args[1], r.args[2], uint32_t(r.args[3]));
   }
   DirectoryEntry e;
   OpenObject* object = files.object(slot);
@@ -914,7 +1033,7 @@ uint32_t nt_query_information_file(Process& p, const SyscallRequest& r) {
       put(v, 0, allocation_of(e), 8);
       put(v, 8, e.size, 8);
       put(v, 16, e.link_count ? e.link_count : 1, 4);               // NumberOfLinks
-      v[20] = object && object->delete_on_close ? 1 : 0;            // DeletePending
+      v[20] = object && object->delete_pending ? 1 : 0;             // DeletePending
       v[21] = e.type == NodeType::Directory ? 1 : 0;                // Directory
       size = 24;
       break;
@@ -929,23 +1048,44 @@ uint32_t nt_query_information_file(Process& p, const SyscallRequest& r) {
       put(v, 48, attributes_of(e), 4);
       size = 56;
       break;
-    case kFileNameInformation: {
+    case 7: put(v, 0, object ? ea_size(object->path.view()) : 0, 4); size = 4; break;      // FileEaInformation { EaSize }
+    case 16: put(v, 0, object ? object->mode : (kind == DescriptorKind::Null || kind == DescriptorKind::MountManager) ? static_cast<uint32_t>(files.token(slot)) & kModeOptions : 0, 4); size = 4; break;      // FileModeInformation: the FILE_* options of the open that describe its calls
+    case 17: put(v, 0, 0, 4); size = 4; break;      // FileAlignmentInformation: FILE_BYTE_ALIGNMENT (a buffer may be anywhere)
+    case kFileNameInformation:
+    case 18: {      // FileAllInformation: Basic, Standard, Internal, Ea, Access, Position, Mode, Alignment, then the name as FileNameInformation has it
       // The path on the volume, "\dir\file" (the root is "\").
       if (!object) return kInvalidParameter;
+      const bool all = static_cast<uint32_t>(info_class) == 18;      // (a ULONG: the upper half is not defined)
+      const uint64_t header = all ? 100 : 4;
+      if (length < header + 4) return kInfoLengthMismatch;      // (the structure, with its first two characters of the name)
       uint8_t name[2 * (kMaxPath + 1)];
       String windows_name(files.allocator()), spelled(files.allocator());
       if (!files.canonical_path(object->path.view(), &spelled)) spelled.assign(object->path.view());
       for (char c : spelled.view()) if (!windows_name.push_back(c == '/' ? '\\' : c)) return kNoMemory;
       const uint64_t bytes = to_utf16(windows_name.view(), name, sizeof(name));
-      if (length < 4) return kInfoLengthMismatch;
-      uint8_t out[4];
-      ByteView ov(out, 4);
-      put(ov, 0, bytes, 4);
-      if (!p.write_user(address, ConstByteView(out, 4))) return kAccessViolation;
-      const uint64_t room = length - 4 < bytes ? length - 4 : bytes;
-      if (room && !p.write_user(address + 4, ConstByteView(name, room))) return kAccessViolation;
+      uint8_t out[100] = {};
+      ByteView ov(out, header);
+      if (all) {
+        write_times(ov, 0, e);
+        put(ov, 32, attributes_of(e), 4);
+        put(ov, 40, allocation_of(e), 8);
+        put(ov, 48, e.size, 8);
+        put(ov, 56, e.link_count ? e.link_count : 1, 4);
+        ov[60] = object->delete_pending ? 1 : 0;
+        ov[61] = e.type == NodeType::Directory ? 1 : 0;
+        put(ov, 64, entry_file_id(e, object->path.view()), 8);      // InternalInformation
+        put(ov, 72, ea_size(object->path.view()), 4);              // EaInformation
+        put(ov, 76, object->granted_access, 4);                     // AccessInformation
+        put(ov, 80, object->position, 8);                           // PositionInformation
+        put(ov, 88, object->mode, 4);                               // ModeInformation
+        put(ov, 92, 0, 4);                                          // AlignmentInformation
+      }
+      put(ov, header - 4, bytes, 4);                                // FileNameLength
+      if (!p.write_user(address, ConstByteView(out, header))) return kAccessViolation;
+      const uint64_t room = length - header < bytes ? length - header : bytes;
+      if (room && !p.write_user(address + header, ConstByteView(name, room))) return kAccessViolation;
       const uint32_t status = room < bytes ? kBufferOverflow : kSuccess;
-      return store_io_status(p, status_block, status, 4 + room) ? status : kAccessViolation;
+      return store_io_status(p, status_block, status, header + room) ? status : kAccessViolation;
     }
     case 35:      // FileAttributeTagInformation { FileAttributes, ReparseTag }: no file here is a reparse point
       put(v, 0, attributes_of(e), 4);
@@ -956,6 +1096,61 @@ uint32_t nt_query_information_file(Process& p, const SyscallRequest& r) {
   if (length < size) return kInfoLengthMismatch;
   if (!p.write_user(address, ConstByteView(b, size))) return kAccessViolation;
   return store_io_status(p, status_block, kSuccess, size) ? kSuccess : kAccessViolation;
+}
+
+// The new name a FILE_RENAME_INFORMATION or FILE_LINK_INFORMATION gives { BOOLEAN ReplaceIfExists (ULONG Flags for the Ex classes); HANDLE RootDirectory;
+// ULONG FileNameLength; WCHAR FileName[] }, as a virtual path: relative to RootDirectory when there is one.
+uint32_t new_name_of(Process& p, uint64_t address, uint64_t length, bool* replace, String* target) {
+  ProcessFiles& files = p.files();
+  if (length < 20) return kInfoLengthMismatch;
+  uint8_t header[20];
+  if (!p.read_user(address, ByteView(header, 20))) return kAccessViolation;
+  uint64_t root = 0;
+  for (uint32_t i = 0; i < 8; ++i) root |= uint64_t{header[8 + i]} << (8 * i);
+  const uint64_t name_bytes = header[16] | (uint64_t{header[17]} << 8) | (uint64_t{header[18]} << 16) | (uint64_t{header[19]} << 24);
+  if (name_bytes % 2 != 0 || name_bytes > 2 * kMaxPath || name_bytes > length - 20) return kInvalidParameter;
+  uint8_t units[2 * kMaxPath];
+  if (name_bytes && !p.read_user(address + 20, ByteView(units, name_bytes))) return kAccessViolation;
+  String name(files.allocator());
+  if (!util::append_utf8_from_utf16le(&name, ConstByteView(units, name_bytes))) return kNoMemory;
+  *replace = (header[0] & 1) != 0;      // (ReplaceIfExists, or FILE_RENAME_REPLACE_IF_EXISTS / FILE_LINK_REPLACE_IF_EXISTS)
+  if (root != 0) {
+    uint64_t root_slot = 0;
+    if (!handle_slot(root, &root_slot) || files.kind(root_slot) == DescriptorKind::Closed) return kInvalidHandle;
+    if (files.kind(root_slot) != DescriptorKind::Directory || !files.object(root_slot)) return kObjectPathNotFound;
+    return files.resolve_nt_from(files.object(root_slot)->path.view(), name.view(), target) == PathResult::Ok ? kSuccess : kObjectNameInvalid;
+  }
+  return files.resolve(name.view(), target) == PathResult::Ok ? kSuccess : kObjectNameInvalid;
+}
+
+bool same_ignoring_case(StringView a, StringView b) {
+  if (a.size() != b.size()) return false;
+  for (uint64_t i = 0; i < a.size(); ++i) {
+    const char x = a[i] >= 'A' && a[i] <= 'Z' ? char(a[i] + 32) : a[i], y = b[i] >= 'A' && b[i] <= 'Z' ? char(b[i] + 32) : b[i];
+    if (x != y) return false;
+  }
+  return true;
+}
+
+// Moves the file open as `object` to `target`; the other opens of it follow it to its new name.
+uint32_t move_open_file(Process& p, ProcessFiles& files, uint64_t slot, OpenObject* object, StringView target) {
+  String old_path(files.allocator());
+  if (!old_path.assign(object->path.view())) [[unlikely]] return kNoMemory;
+  const uint32_t status = nt_status(files.rename(object->path.view(), target));
+  if (status != kSuccess) return status;
+  notify_directory_renamed(p, old_path.view(), target, files.kind(slot) == DescriptorKind::Directory);
+  if (ObjectManager* sharing = system_objects()) {
+    const void* others[8];
+    const uint32_t count = sharing->share_owners(old_path.view(), others, 8);
+    for (uint32_t i = 0; i < count && i < 8; ++i) {
+      OpenObject* other = const_cast<OpenObject*>(static_cast<const OpenObject*>(others[i]));
+      other->path.assign(target);
+      sharing->share_retarget(other, target);
+    }
+    sharing->share_retarget(object, target);
+  }
+  object->path.assign(target);
+  return kSuccess;
 }
 
 uint32_t nt_set_information_file(Process& p, const SyscallRequest& r) {
@@ -1027,8 +1222,21 @@ uint32_t nt_set_information_file(Process& p, const SyscallRequest& r) {
       change.set_created = unix_seconds(le64(0), &change.created);
       change.set_modified = unix_seconds(le64(16), &change.modified);
       const uint32_t attributes = raw[32] | (uint32_t{raw[33]} << 8) | (uint32_t{raw[34]} << 16) | (uint32_t{raw[35]} << 24);
-      if (attributes != 0) { change.set_read_only = true; change.read_only = (attributes & kAttributeReadOnly) != 0; }
-      if (change.set_created || change.set_modified || change.set_read_only) status = nt_status(files.set_metadata(object->path.view(), change));
+      const bool directory = files.kind(slot) == DescriptorKind::Directory;
+      if (attributes != 0 && !directory) {      // (a file's read-only flag is the file system's; the rest, and a directory's, are kept here: see kKeptAttributes)
+        DirectoryEntry current;
+        const bool read_only = (attributes & kAttributeReadOnly) != 0;
+        if (files.stat_object(*object, &current) != Status::Ok || current.read_only != read_only) {
+          change.set_read_only = true;
+          change.read_only = read_only;
+        }
+      }
+      if (change.set_created || change.set_modified || change.set_read_only) {
+        Status changed = files.set_metadata(object->path.view(), change);
+        if (changed == Status::Unsupported && !change.set_read_only) changed = Status::Ok;      // (times a file system does not keep are kept here, below)
+        status = nt_status(changed);
+      }
+      if (status == kSuccess && attributes != 0) keep_attributes(object->path.view(), attributes & (kKeptAttributes | (directory ? kAttributeReadOnly : 0)));
       if (status == kSuccess) {      // the exact times are kept here (the file systems keep seconds)
         ObjectManager::FileTimes exact;
         uint32_t which = 0;
@@ -1048,80 +1256,65 @@ uint32_t nt_set_information_file(Process& p, const SyscallRequest& r) {
       }
       break;
     }
-    case kFileDispositionInformation: {
+    case kFileDispositionInformation: {      // FILE_DISPOSITION_INFORMATION { BOOLEAN DeleteFile }: marks the file (every open of it) for deletion once its last open ends, or unmarks it
       uint8_t flag = 0;
       if (length < 1) return kInfoLengthMismatch;
       if (!p.read_user(address, ByteView(&flag, 1))) return kAccessViolation;
-      object->delete_on_close = flag != 0;
+      if (!(object->granted_access & (kDeleteAccess | kGenericAll))) return kAccessDenied;
+      if (flag != 0) {
+        DirectoryEntry e;
+        const Status looked = files.stat_object(*object, &e);
+        if (looked != Status::Ok) return nt_status(looked);
+        if (e.type == NodeType::Directory) {
+          bool empty = false;
+          const Status listed = files.directory_is_empty(object->path.view(), &empty);
+          if (listed != Status::Ok) return nt_status(listed);
+          if (!empty) return kDirectoryNotEmpty;
+        } else if (e.read_only) {
+          return kCannotDelete;
+        }
+        if (file_is_mapped(files, object->path.view())) return kCannotDelete;      // (a file with a section - a mapping handle or a view - stays)
+      }
+      ProcessFiles::set_delete_pending(object->path.view(), object, flag != 0);
       break;
     }
     case kFileRenameInformation: {
-      if (length < 20) return kInfoLengthMismatch;
-      if (!(object->granted_access & (0x10000 /* DELETE */ | kGenericAll))) return kAccessDenied;      // (a rename takes the right to delete)
-      uint8_t header[20];
-      if (!p.read_user(address, ByteView(header, 20))) return kAccessViolation;
-      const uint64_t name_bytes = header[16] | (uint64_t{header[17]} << 8) | (uint64_t{header[18]} << 16) | (uint64_t{header[19]} << 24);
-      if (name_bytes % 2 != 0 || name_bytes > 2 * kMaxPath || name_bytes > length - 20) return kInvalidParameter;
-      uint8_t units[2 * kMaxPath];
-      if (name_bytes && !p.read_user(address + 20, ByteView(units, name_bytes))) return kAccessViolation;
-      String name(files.allocator()), target(files.allocator());
-      if (!util::append_utf8_from_utf16le(&name, ConstByteView(units, name_bytes))) return kNoMemory;
-      if (files.resolve(name.view(), &target) != PathResult::Ok) return kObjectNameInvalid;
-      DirectoryEntry existing;
-      if (directory_part(target.view()) != directory_part(object->path.view())) if (const uint32_t allowed = check_add_below(p, target.view(), files.kind(slot) == DescriptorKind::Directory); allowed != kSuccess) [[unlikely]] return allowed;
+      if (!(object->granted_access & (kDeleteAccess | kGenericAll))) return kAccessDenied;      // (a rename takes the right to delete)
+      bool replace = false;
+      String target(files.allocator());
+      if (const uint32_t named = new_name_of(p, address, length, &replace, &target); named != kSuccess) return named;
+      const bool directory = files.kind(slot) == DescriptorKind::Directory;
+      if (directory_part(target.view()) != directory_part(object->path.view())) if (const uint32_t allowed = check_add_below(p, target.view(), directory); allowed != kSuccess) [[unlikely]] return allowed;
       if (file_is_mapped(files, object->path.view()) == 1) return kSharingViolation;      // (a file with a data view stays where it is; a program image can be renamed)
-      auto same_ignoring_case = [](StringView a, StringView b) {
-        if (a.size() != b.size()) return false;
-        for (uint64_t i = 0; i < a.size(); ++i) {
-          const char x = a[i] >= 'A' && a[i] <= 'Z' ? char(a[i] + 32) : a[i], y = b[i] >= 'A' && b[i] <= 'Z' ? char(b[i] + 32) : b[i];
-          if (x != y) return false;
-        }
-        return true;
-      };
-      const bool respelled = same_ignoring_case(object->path.view(), target.view()) && object->path.view() != target.view();
-      if (!respelled && files.stat(target.view(), &existing) == Status::Ok) {
-        if (!header[0]) return kObjectNameCollision;
+      if (target.view() == object->path.view()) break;      // (the name it has: nothing to do)
+      // A folder with something open below it stays where it is (the names of those opens would go stale).
+      if (directory) if (ObjectManager* sharing = system_objects()) if (sharing->share_any_below(object->path.view())) return kAccessDenied;
+      DirectoryEntry existing;
+      if (!same_ignoring_case(object->path.view(), target.view()) && files.stat(target.view(), &existing) == Status::Ok) {
+        if (!replace) return kObjectNameCollision;
         if (existing.type == NodeType::Directory) return kAccessDenied;      // (a directory is never replaced)
         const Status removed = files.remove(target.view());
         status = removed == Status::Busy ? kAccessDenied : nt_status(removed);      // (a file somebody has open stays)
       }
-      if (status == kSuccess) {
-        String old_path(files.allocator());
-        old_path.assign(object->path.view());
-        status = nt_status(files.rename(object->path.view(), target.view()));
-        if (status == kSuccess) {
-          notify_directory_renamed(p, old_path.view(), target.view(), files.kind(slot) == DescriptorKind::Directory);
-          if (ObjectManager* sharing = system_objects()) {      // the other opens of the file follow it to its new name
-            const void* others[8];
-            const uint32_t count = sharing->share_owners(old_path.view(), others, 8);
-            for (uint32_t i = 0; i < count && i < 8; ++i) {
-              OpenObject* other = const_cast<OpenObject*>(static_cast<const OpenObject*>(others[i]));
-              other->path.assign(target.view());
-              sharing->share_retarget(other, target.view());
-            }
-            sharing->share_retarget(object, target.view());
-          }
-          object->path.assign(target.view());
-        }
-      }
+      if (status == kSuccess) status = move_open_file(p, files, slot, object, target.view());
       break;
     }
     case kFileLinkInformation: {      // CreateHardLink(new name = the name in the buffer, existing = the handle this call is on)
-      if (length < 20) return kInfoLengthMismatch;
-      uint8_t header[20];
-      if (!p.read_user(address, ByteView(header, 20))) return kAccessViolation;
-      const uint64_t name_bytes = header[16] | (uint64_t{header[17]} << 8) | (uint64_t{header[18]} << 16) | (uint64_t{header[19]} << 24);
-      if (name_bytes % 2 != 0 || name_bytes > 2 * kMaxPath || name_bytes > length - 20) return kInvalidParameter;
-      uint8_t units[2 * kMaxPath];
-      if (name_bytes && !p.read_user(address + 20, ByteView(units, name_bytes))) return kAccessViolation;
-      String name(files.allocator()), target(files.allocator());
-      if (!util::append_utf8_from_utf16le(&name, ConstByteView(units, name_bytes))) return kNoMemory;
-      if (files.resolve(name.view(), &target) != PathResult::Ok) return kObjectNameInvalid;
+      bool replace = false;
+      String target(files.allocator());
+      if (const uint32_t named = new_name_of(p, address, length, &replace, &target); named != kSuccess) return named;
+      if (files.kind(slot) == DescriptorKind::Directory) return kFileIsADirectory;      // (a folder has one name)
       if (const uint32_t allowed = check_add_below(p, target.view(), false); allowed != kSuccess) [[unlikely]] return allowed;
       DirectoryEntry existing;
       if (files.stat(target.view(), &existing) == Status::Ok) {
-        if (!header[0]) return kObjectNameCollision;
-        status = nt_status(files.remove(target.view()));
+        if (!replace) return kObjectNameCollision;
+        if (existing.type == NodeType::Directory) return kAccessDenied;      // (a directory is never replaced)
+        if (same_ignoring_case(object->path.view(), target.view())) {      // the file's own name: only its spelling can change
+          if (target.view() != object->path.view()) status = move_open_file(p, files, slot, object, target.view());
+          break;
+        }
+        const Status removed = files.remove(target.view());
+        status = removed == Status::Busy ? kAccessDenied : nt_status(removed);      // (a file somebody has open stays)
       }
       if (status == kSuccess) {
         status = nt_status(files.create_hard_link(object->path.view(), target.view()));
@@ -1131,6 +1324,7 @@ uint32_t nt_set_information_file(Process& p, const SyscallRequest& r) {
     }
     default: return kInvalidInfoClass;
   }
+  if ((status >> 30) == 3) return status;      // (an error leaves the IO_STATUS_BLOCK as it was)
   return store_io_status(p, status_block, status, status == kSuccess ? length : 0) ? status : kAccessViolation;
 }
 
@@ -1139,44 +1333,65 @@ uint32_t nt_query_directory_file(Process& p, const SyscallRequest& r) {
   //                      FileName, RestartScan)
   uint64_t status_block = 0, buffer = 0, length = 0, info_class = 0, single = 0, pattern_pointer = 0, restart = 0;
   if (!argument(p, r, 4, &status_block) || !argument(p, r, 5, &buffer) || !argument(p, r, 6, &length) || !argument(p, r, 7, &info_class) ||
-      !argument(p, r, 8, &single) || !argument(p, r, 9, &pattern_pointer) || !argument(p, r, 10, &restart))
+      !argument(p, r, 8, &single) || !argument(p, r, 9, &pattern_pointer) || !argument(p, r, 10, &restart)) [[unlikely]]
     return kAccessViolation;
   uint64_t slot = 0;
-  if (!handle_slot(r.args[0], &slot)) return kInvalidHandle;
+  if (!handle_slot(r.args[0], &slot)) [[unlikely]] return kInvalidHandle;
   ProcessFiles& files = p.files();
-  if (files.kind(slot) == DescriptorKind::Closed) return kInvalidHandle;
-  if (files.kind(slot) != DescriptorKind::Directory) return kNotADirectory;
-  if (!classes_known(static_cast<uint32_t>(info_class))) return kInvalidInfoClass;
-  OpenObject& object = *files.object(slot);
+  const DescriptorKind kind = files.kind(slot);
+  if (kind == DescriptorKind::Closed) [[unlikely]] return kInvalidHandle;
   length &= 0xFFFFFFFFu;
-  if (restart & 0xFF) files.rewind(object);
-  if (pattern_pointer != 0 && (restart & 0xFF || object.pattern.empty())) {
-    const uint32_t named = read_unicode_string(p, pattern_pointer, &object.pattern);
+  info_class &= 0xFFFFFFFFu;
+  const DirectoryLayout* layout = directory_layout(static_cast<uint32_t>(info_class));
+  if (!layout) {
+    // The classes NTFS answers for its $Extend files only: the buffer is checked against their size, and then a directory refuses them.
+    const uint32_t fixed = info_class == 29 ? 72 /* FILE_OBJECTID_INFORMATION */ : info_class == 32 ? 56 /* FILE_QUOTA_INFORMATION */ : info_class == 33 ? 16 /* FILE_REPARSE_POINT_INFORMATION */ : 0;
+    if (fixed == 0) [[unlikely]] return kInvalidInfoClass;
+    if (length < fixed) [[unlikely]] return kInfoLengthMismatch;
+    return kInvalidInfoClass;
+  }
+  if (length < ((uint64_t{layout->name_at} + 2 + 7) & ~uint64_t{7})) [[unlikely]] return kInfoLengthMismatch;      // (room for the header and one character, rounded up)
+  if (kind == DescriptorKind::File) [[unlikely]] return kInvalidParameter;      // (the file system refuses the request on a file)
+  if (kind != DescriptorKind::Directory) [[unlikely]] return kTypeMismatch;
+  OpenObject& object = *files.object(slot);
+  // The expression: the first call on the file object sets it (none, or an empty one, is "*"); a call that restarts the scan with a new one replaces it; any
+  // other call keeps the one it has.
+  String mask(files.allocator());
+  if (pattern_pointer != 0) {
+    const uint32_t named = read_unicode_string(p, pattern_pointer, &mask);
     if (named != kSuccess) [[unlikely]] return named;
   }
+  const bool first = !object.listed;
+  if (restart & 0xFF) files.rewind(object);
+  if (first) object.pattern.assign(mask.view());
+  else if ((restart & 0xFF) && !mask.view().empty()) object.pattern.assign(mask.view());
+  object.listed = true;
   const StringView pattern = object.pattern.view();
-  uint64_t used = 0, last_header = 0;
+  uint64_t used = 0, last_header = 0, end = 0;      // (end: where the last record ends, unpadded: what IoStatus.Information says)
   bool any = false;
   uint8_t record[2 * (filesystem::kMaxNameLength + 1) + 128];
   for (;;) {
     DirectoryEntry entry;
     Status status = files.next_entry(object, &entry);
     if (status == Status::EndOfDirectory) break;
-    if (status != Status::Ok) return any ? kSuccess : nt_status(status);
-    if (!pattern.empty() && !dos_wildcard_matches(pattern, entry.name.view())) continue;
+    if (status != Status::Ok) [[unlikely]] {
+      if (any) break;
+      return nt_status(status);
+    }
+    if (!pattern.empty() && !nt_expression_matches(pattern, entry.name.view())) continue;
     String entry_path(files.allocator());
     if (entry.name.view() == StringView(".")) entry_path.assign(object.path.view());
     else if (entry.name.view() == StringView("..")) entry_path.assign(virtual_directory_of(object.path.view()));
     else if (entry_path.assign(object.path.view()) && (object.path.view() == StringView("/") || entry_path.push_back('/'))) entry_path.append(entry.name.view());
-    const uint64_t size = build_directory_record(static_cast<uint32_t>(info_class), entry, ++object.directory_index, entry_file_id(entry, entry_path.view()), record, sizeof(record));
-    if (size == 0) return kInvalidInfoClass;
+    const uint64_t size = build_directory_record(*layout, entry, entry_file_id(entry, entry_path.view()), ea_size(entry_path.view()), record, sizeof(record));
+    if (size == 0) [[unlikely]] continue;      // (a name that cannot be written in UTF-16 is not listed)
     const uint64_t padded = (size + 7) & ~uint64_t{7};
-    if (used + size > length) {
-      --object.directory_index;
+    if (size > length - used) {
       object.pending = entry;      // it did not fit: the next call starts with it
       object.has_pending = true;
-      if (!any) {
-        store_io_status(p, status_block, kBufferOverflow, 0);
+      if (!any) {      // not even the first: as much of it as there is room for (its FileNameLength says how long the name is), STATUS_BUFFER_OVERFLOW
+        if (!p.write_user(buffer, ConstByteView(record, length))) [[unlikely]] return kAccessViolation;
+        store_io_status(p, status_block, kBufferOverflow, length);
         return kBufferOverflow;
       }
       break;
@@ -1184,19 +1399,21 @@ uint32_t nt_query_directory_file(Process& p, const SyscallRequest& r) {
     if (any) {
       uint8_t next[4];
       put(ByteView(next, 4), 0, used - last_header, 4);
-      if (!p.write_user(buffer + last_header, ConstByteView(next, 4))) return kAccessViolation;      // NextEntryOffset of the one before
+      if (!p.write_user(buffer + last_header, ConstByteView(next, 4))) [[unlikely]] return kAccessViolation;      // NextEntryOffset of the one before
     }
-    if (!p.write_user(buffer + used, ConstByteView(record, size))) return kAccessViolation;
+    if (!p.write_user(buffer + used, ConstByteView(record, size))) [[unlikely]] return kAccessViolation;
     last_header = used;
-    used += used + padded > length ? size : padded;
+    end = used + size;
+    used += padded > length - used ? size : padded;
     any = true;
     if (single & 0xFF) break;
   }
   if (!any) {
+    if (first) return kNoSuchFile;      // (the first scan of the handle found nothing: STATUS_NO_SUCH_FILE, and the IO_STATUS_BLOCK is not written)
     store_io_status(p, status_block, kNoMoreFiles, 0);
     return kNoMoreFiles;
   }
-  return store_io_status(p, status_block, kSuccess, used) ? kSuccess : kAccessViolation;
+  return store_io_status(p, status_block, kSuccess, end) ? kSuccess : kAccessViolation;
 }
 
 uint32_t nt_query_attributes_file(Process& p, const SyscallRequest& r) {
@@ -1206,6 +1423,7 @@ uint32_t nt_query_attributes_file(Process& p, const SyscallRequest& r) {
   String virtual_path(files.allocator());
   const uint32_t named = object_path(p, r.args[0], &virtual_path);
   if (named != kSuccess) [[unlikely]] return named;
+  if (ProcessFiles::delete_pending(virtual_path.view())) return kDeletePending;      // (a name that goes when its last handle closes answers no more questions)
   DirectoryEntry e;
   if (files.stat_link(virtual_path.view(), &e) == Status::Ok) return write_basic(p, r.args[1], e) ? kSuccess : kAccessViolation;      // (a link answers for itself)
   const Status status = files.stat(virtual_path.view(), &e);
@@ -1248,10 +1466,8 @@ uint32_t nt_delete_file(Process& p, const SyscallRequest& r) {
     if (!sharing->share_allows(virtual_path.view(), ObjectManager::kShareDelete)) return kSharingViolation;
     if (file_is_mapped(files, virtual_path.view())) return kCannotDelete;
     // Files that are open (and share deletion) go away when the last of them is closed.
-    const void* owners[8];
-    const uint32_t open_count = sharing->share_owners(virtual_path.view(), owners, 8);
-    if (open_count != 0 && open_count <= 8) {
-      for (uint32_t i = 0; i < open_count; ++i) const_cast<OpenObject*>(static_cast<const OpenObject*>(owners[i]))->delete_on_close = true;
+    if (sharing->share_owners(virtual_path.view(), nullptr, 0) != 0) {
+      ProcessFiles::set_delete_pending(virtual_path.view(), nullptr, true);
       return kSuccess;
     }
   }
@@ -1259,6 +1475,8 @@ uint32_t nt_delete_file(Process& p, const SyscallRequest& r) {
   const bool was_directory = files.stat(virtual_path.view(), &removed_entry) == Status::Ok && removed_entry.type == NodeType::Directory;
   const Status status = files.remove(virtual_path.view());
   if (status == Status::Ok) notify_directory_changed(p, virtual_path.view(), kFileActionRemoved, was_directory);
+  // (NtDeleteFile is an open for delete-on-close and a close: a folder that is not empty survives the close, and the call has succeeded)
+  if (status == Status::NotEmpty && was_directory) return kSuccess;
   return status_for(files, status, virtual_path.view());
 }
 
@@ -1363,6 +1581,8 @@ uint32_t nt_flush_buffers_file(Process& p, const SyscallRequest& r) {
     return store_io_status(p, r.args[1], pipe_status, 0) ? pipe_status : kAccessViolation;
   }
   OpenObject* object = files.object(slot);
+  // A file's buffers are flushed through a handle that may change it (FILE_WRITE_DATA or FILE_APPEND_DATA).
+  if (object && files.kind(slot) == DescriptorKind::File && !(object->granted_access & (kFileWriteData | kFileAppendData | kGenericWrite | kGenericAll))) return kAccessDenied;
   const uint32_t status = object ? nt_status(files.flush(*object)) : kSuccess;
   return store_io_status(p, r.args[1], status, 0) ? status : kAccessViolation;
 }
@@ -1394,6 +1614,9 @@ uint32_t nt_query_volume_information_file(Process& p, const SyscallRequest& r) {
     auto utf16 = [&](StringView text, uint64_t at) { uint64_t n = 0; for (char c : text) { out[at + 2 * n] = uint8_t(c); ++n; } return n * 2; };
     if (volume_class == 1) {      // FILE_FS_VOLUME_INFORMATION { VolumeCreationTime, VolumeSerialNumber, VolumeLabelLength, SupportsObjects, VolumeLabel[] }
       const uint64_t bytes = utf16(fs.label.view(), 18);
+      // VolumeCreationTime: the volumes are mounted (the RAM one made) when the system starts, so that is the time they came to be for this system.
+      const uint64_t boot_ns = p.host().realtime_ns() - p.host().monotonic_ns();
+      put(v, 0, boot_ns / 100 + kUnixToNtSeconds * 10000000ull, 8);
       put(v, 8, 0x544F5343u, 4);
       put(v, 12, bytes, 4);
       size = 18 + bytes;

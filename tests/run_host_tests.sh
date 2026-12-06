@@ -190,6 +190,7 @@ for t in "${WANTED[@]}"; do
     ProgramHostTest) build_and_run ProgramHostTest tests/ProgramHostTest.cpp src/Program/ProgramHost.cpp src/Desktop/Shell.cpp src/Desktop/DirectoryListing.cpp src/Desktop/FileTransfer.cpp src/Process/ProgramEnvironment.cpp src/Executable/*.cpp src/Crypto/*.cpp \
                       src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp src/Kernel/Sync.cpp tests/KernelStubs.cpp ;;
     DosWildcardTest) build_and_run DosWildcardTest tests/DosWildcardTest.cpp src/Process/DosWildcard.cpp ;;
+    EaListTest) build_and_run EaListTest tests/EaListTest.cpp src/Process/EaList.cpp ;;
     RegistryTest) build_and_run RegistryTest tests/RegistryTest.cpp src/Process/RegistryTree.cpp ;;
     RegistryStoreTest) build_and_run RegistryStoreTest tests/RegistryStoreTest.cpp src/Process/*.cpp src/Graphics/VirtGpu/VirtGpuSession.cpp src/Crypto/*.cpp src/Executable/*.cpp src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp src/Kernel/Sync.cpp tests/KernelStubs.cpp ;;
     AccessCheckTest) build_and_run AccessCheckTest tests/AccessCheckTest.cpp src/Process/AccessCheck.cpp ;;

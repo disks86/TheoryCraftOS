@@ -369,8 +369,32 @@ EXPORT NTSTATUS NTAPI RtlWow64GetProcessMachines(HANDLE process, USHORT *process
   return STATUS_SUCCESS;
 }
 EXPORT BOOLEAN NTAPI RtlWow64IsWowGuestMachineSupported(USHORT machine, BOOLEAN *supported) { (void)machine; if (supported) *supported = FALSE; return TRUE; }
-EXPORT NTSTATUS NTAPI RtlWow64EnableFsRedirection(BOOLEAN enable) { (void)enable; return STATUS_SUCCESS; }
-EXPORT NTSTATUS NTAPI RtlWow64EnableFsRedirectionEx(PVOID disable, PVOID *old) { (void)disable; if (old) *old = NULL; return STATUS_SUCCESS; }
+/* The file system redirection of a 32-bit program's thread (system32 seen as the 32-bit system folder): the value of TEB64.TlsSlots[WOW64_TLS_FILESYSREDIR], nonzero
+ * when it is turned off, kept as the program gave it. A 64-bit process has none, and both answer STATUS_NOT_IMPLEMENTED, as on 64-bit Windows (where kernel32's
+ * Wow64DisableWow64FsRedirection fails with ERROR_INVALID_FUNCTION). */
+#define TCOS_WOW64_TLS_FILESYSREDIR_AT (0x1480 + 8 * 8)      /* TEB64.TlsSlots[WOW64_TLS_FILESYSREDIR] */
+EXPORT NTSTATUS NTAPI RtlWow64EnableFsRedirection(BOOLEAN enable) {
+#ifdef _WIN64
+  (void)enable;
+  return STATUS_NOT_IMPLEMENTED;
+#else
+  *(ULONG64 *)(TEB64_OF(NtCurrentTeb()) + TCOS_WOW64_TLS_FILESYSREDIR_AT) = !enable;
+  return STATUS_SUCCESS;
+#endif
+}
+EXPORT NTSTATUS NTAPI RtlWow64EnableFsRedirectionEx(ULONG disable, ULONG *old) {
+#ifdef _WIN64
+  (void)disable; (void)old;
+  return STATUS_NOT_IMPLEMENTED;
+#else
+  ULONG64 *const slot = (ULONG64 *)(TEB64_OF(NtCurrentTeb()) + TCOS_WOW64_TLS_FILESYSREDIR_AT);
+  const ULONG previous = (ULONG)*slot;
+  /* (the old value is stored before anything changes; a pointer that cannot take it fails the call with the fault, as Windows' handler answers it) */
+  if (!old || !NT_SUCCESS(NtWriteVirtualMemory(NtCurrentProcess(), old, (PVOID)&previous, sizeof(previous), NULL))) return STATUS_ACCESS_VIOLATION;
+  *slot = disable;
+  return STATUS_SUCCESS;
+#endif
+}
 
 /* ---- the registers of the threads of 32-bit programs (WoW64, docs/Wow64.md) ----
  * A debugger reads and writes them as a WOW64_CONTEXT (the i386 CONTEXT, 0x2CC bytes) through ThreadWow64Context of NtQueryInformationThread and

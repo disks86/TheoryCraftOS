@@ -433,6 +433,8 @@ struct NtRig : Rig {
   Opened create(const std::string& name, uint32_t access, uint32_t disposition, uint32_t options) {
     const uint64_t handle = alloc(8), iosb = alloc(16);
     put64(handle, 0);
+    // (synchronous calls need the right to wait for the file, SYNCHRONIZE, which Windows looks for before anything else: the callers here only mean to test the name)
+    if (options & 0x30) access |= 0x100000;
     const uint32_t status = call(WindowsSyscallNumber::NtCreateFile, handle, access, attributes(name), iosb, {0, 0x80, 7, disposition, options, 0, 0});
     return {status, u64(handle), u64(iosb + 8)};
   }
@@ -515,7 +517,7 @@ static void test_windows_files() {
     CHECK(d.status == 0);
     if (d.status == 0) rig.call(WindowsSyscallNumber::NtClose, d.handle);
     CHECK(rig.create("\\??\\C:\\Users\\Public\\Desktop\\hidden.txt", kGenericRead, 1, kOptions).status == 0xC0000034u);
-    CHECK(rig.create("\\??\\C:\\Users\\Public\\Desktop\\..\\..\\..\\..\\secret.txt", kGenericRead, 1, kOptions).status == 0xC0000034u);
+    CHECK(rig.create("\\??\\C:\\Users\\Public\\Desktop\\..\\..\\..\\..\\secret.txt", kGenericRead, 1, kOptions).status == 0xC0000033u);      // (an NT name has no ".." components)
     d = rig.create("\\??\\C:\\Users\\Public\\Desktopx", kGenericRead, 1, kOptions);
     CHECK(d.status == 0xC0000034u);      // (not the mount)
     String v(A);
@@ -536,15 +538,15 @@ static void test_windows_files() {
   // Errors.
   CHECK(rig.create("\\??\\C:\\missing.txt", kGenericRead, 1, kOptions).status == 0xC0000034u);              // name not found
   CHECK(rig.create("\\??\\C:\\nodir\\file.txt", kGenericRead, 1, kOptions).status == 0xC000003Au);           // path not found
-  CHECK(rig.create("\\??\\D:\\x", kGenericRead, 1, kOptions).status == 0xC0000033u);                          // no such drive
+  CHECK(rig.create("\\??\\D:\\x", kGenericRead, 1, kOptions).status == 0xC000003Au);                          // no such drive: no \??\D: link to follow
   CHECK(rig.create("\\??\\C:\\a<b", kGenericRead, 1, kOptions).status == 0xC0000033u);
   CHECK(rig.create("\\??\\C:\\etc\\motd", kGenericRead, 1, kOptions).status == 0xC000003Au);                 // the Linux tree is not here
-  CHECK(rig.create("\\??\\C:\\..\\..\\secret.txt", kGenericRead, 1, kOptions).status == 0xC0000034u);        // ".." stops at the drive root
-  CHECK(rig.create("\\??\\C:\\..\\..\\Linux\\etc\\motd", kGenericRead, 1, kOptions).status == 0xC000003Au);   // "Linux" is just a name inside C:
+  CHECK(rig.create("\\??\\C:\\..\\..\\secret.txt", kGenericRead, 1, kOptions).status == 0xC0000033u);        // an NT name has no ".." components
+  CHECK(rig.create("\\??\\C:\\..\\..\\Linux\\etc\\motd", kGenericRead, 1, kOptions).status == 0xC0000033u);   // (nor does this one reach the Linux tree)
   CHECK(rig.create("\\??\\C:\\Temp", kGenericRead, 1, 0x40).status == 0xC00000BAu);                          // FILE_NON_DIRECTORY_FILE on a directory
   CHECK(rig.create("\\??\\C:\\hello.txt", kGenericRead, 1, 1).status == 0xC0000103u);                        // FILE_DIRECTORY_FILE on a file
   CHECK(rig.create("\\??\\C:\\hello.txt", kGenericRead, 9, kOptions).status == 0xC000000Du);                 // bad disposition
-  CHECK(rig.call(WindowsSyscallNumber::NtCreateFile, 0xDEAD0000, kGenericRead, rig.attributes("\\??\\C:\\hello.txt"), rig.alloc(16), {0, 0x80, 7, 1, kOptions, 0, 0}) == 0xC0000005u);
+  CHECK(rig.call(WindowsSyscallNumber::NtCreateFile, 0xDEAD0000, kGenericRead | kSync, rig.attributes("\\??\\C:\\hello.txt"), rig.alloc(16), {0, 0x80, 7, 1, kOptions, 0, 0}) == 0xC0000005u);
 
   // Create, write, append, overwrite.
   o = rig.create("\\??\\C:\\Temp\\out.txt", kGenericWrite | kSync, 2, kOptions);                             // FILE_CREATE
@@ -596,7 +598,7 @@ static void test_windows_files() {
   CHECK(wide(rig, list + 12, uint8_t(rig.bytes(list + 8, 1)[0])) != ".");
   CHECK(rig.call(WindowsSyscallNumber::NtQueryDirectoryFile, o.handle, 0, 0, 0, {iosb, list, 4096, 12, 1, 0, 0}) == 0);
   CHECK(wide(rig, list + 12, uint8_t(rig.bytes(list + 8, 1)[0])) != "..");
-  CHECK(rig.call(WindowsSyscallNumber::NtQueryDirectoryFile, o.handle, 0, 0, 0, {iosb, list, 20, 3, 1, 0, 1}) == 0x80000005u);          // buffer too small
+  CHECK(rig.call(WindowsSyscallNumber::NtQueryDirectoryFile, o.handle, 0, 0, 0, {iosb, list, 20, 3, 1, 0, 1}) == 0xC0000004u);          // buffer too small for the record without its name: STATUS_INFO_LENGTH_MISMATCH
   CHECK(rig.call(WindowsSyscallNumber::NtQueryDirectoryFile, o.handle, 0, 0, 0, {iosb, list, 4096, 77, 0, 0, 1}) == 0xC0000003u);
   CHECK(rig.call(WindowsSyscallNumber::NtQueryDirectoryFile, 0, 0, 0, 0, {iosb, list, 4096, 3, 0, 0, 1}) == 0xC0000008u);
   // a buffer that holds some entries: the rest come with the next call, none lost
@@ -613,14 +615,14 @@ static void test_windows_files() {
   rig.call(WindowsSyscallNumber::NtClose, o.handle);
   // a file is not a directory
   o = rig.create("\\??\\C:\\hello.txt", kGenericRead, 1, kOptions);
-  CHECK(rig.call(WindowsSyscallNumber::NtQueryDirectoryFile, o.handle, 0, 0, 0, {iosb, list, 4096, 3, 0, 0, 1}) == 0xC0000103u);
+  CHECK(rig.call(WindowsSyscallNumber::NtQueryDirectoryFile, o.handle, 0, 0, 0, {iosb, list, 4096, 3, 0, 0, 1}) == 0xC000000Du);      // (the file system refuses it on a file)
   // relative to a directory handle
   const NtRig::Opened dir = rig.create("\\??\\C:\\Temp", kGenericRead | kSync, 1, 1);
   const uint64_t out = rig.alloc(8);
   CHECK(rig.call(WindowsSyscallNumber::NtOpenFile, out, kGenericRead | kSync, rig.attributes("fresh.txt", dir.handle), iosb, {7, kOptions}) == 0);
   CHECK(rig.u64(out) >= 16);
-  CHECK(rig.call(WindowsSyscallNumber::NtOpenFile, out, kGenericRead, rig.attributes("nothing.txt", dir.handle), iosb, {7, kOptions}) == 0xC0000034u);
-  CHECK(rig.call(WindowsSyscallNumber::NtOpenFile, out, kGenericRead, rig.attributes("x", 4), iosb, {7, kOptions}) == 0xC0000008u);        // a console handle is not a directory
+  CHECK(rig.call(WindowsSyscallNumber::NtOpenFile, out, kGenericRead | kSync, rig.attributes("nothing.txt", dir.handle), iosb, {7, kOptions}) == 0xC0000034u);
+  CHECK(rig.call(WindowsSyscallNumber::NtOpenFile, out, kGenericRead | kSync, rig.attributes("x", 4), iosb, {7, kOptions}) == 0xC0000008u);        // a console handle is not a directory
   rig.call(WindowsSyscallNumber::NtClose, rig.u64(out));
 
   // attributes, delete, rename, delete-on-close
@@ -655,7 +657,7 @@ static void test_windows_files() {
   for (size_t i = 0; i < target.size(); ++i) { uint8_t c[2] = {uint8_t(target[i]), 0}; CHECK(rig.space.write_privileged(rename_info + 20 + i * 2, ConstByteView(c, 2))); }
   CHECK(rig.call(WindowsSyscallNumber::NtSetInformationFile, o.handle, rig.alloc(16), rename_info, 20 + target.size() * 2, {10}) == 0);
   CHECK(read_file(fs, "/Windows/Temp/renamed.txt") == "data" && read_file(fs, "/Windows/Temp/moved.txt") == "<missing>");
-  CHECK(rig.call(WindowsSyscallNumber::NtSetInformationFile, o.handle, rig.alloc(16), rename_info, 20 + target.size() * 2, {10}) == 0xC0000035u);      // the name is taken (by itself)
+  CHECK(rig.call(WindowsSyscallNumber::NtSetInformationFile, o.handle, rig.alloc(16), rename_info, 20 + target.size() * 2, {10}) == 0);      // the name it has already: nothing to do
   rig.call(WindowsSyscallNumber::NtClose, o.handle);
   // NtQueryVolumeInformationFile(FileFsDeviceInformation): a console is FILE_DEVICE_CONSOLE, a file is on a disk.
   {
@@ -695,7 +697,7 @@ static void test_windows_files() {
   // console handles still work through the same services
   CHECK(rig.write(8, "to the console", 0) == 0 && rig.host.out == "to the console");
   CHECK(rig.query(8, info, 40, 4) == 0);
-  CHECK(rig.call(WindowsSyscallNumber::NtQueryDirectoryFile, 8, 0, 0, 0, {iosb, list, 4096, 3, 0, 0, 1}) == 0xC0000103u);
+  CHECK(rig.call(WindowsSyscallNumber::NtQueryDirectoryFile, 8, 0, 0, 0, {iosb, list, 4096, 3, 0, 0, 1}) == 0xC0000024u);      // (not a directory of a file system)
 }
 
 // A trivial ISystemSync for change-notification tests: every wait here is a zero-timeout poll (is it signalled right now?), never a real block, so there is nothing

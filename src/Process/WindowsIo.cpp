@@ -244,6 +244,7 @@ namespace {
 
 uint32_t port_of(Process& p, uint64_t handle, uint32_t* port) {
   uint64_t slot = 0;
+  if (handle == ~uint64_t{0}) return kTypeMismatch;      // (the current process)
   if (!slot_of(handle, &slot) || p.files().kind(slot) == DescriptorKind::Closed) return kInvalidHandle;
   if (p.files().kind(slot) != DescriptorKind::IoCompletion) return kTypeMismatch;
   if (p.files().denied_access(slot) & 2) return kAccessDenied;      // (IO_COMPLETION_MODIFY_STATE)
@@ -357,6 +358,11 @@ uint32_t nt_set_io_completion_ex(Process& p, const SyscallRequest& r) {
   if (!objects) return kNotImplemented;
   uint32_t port = 0;
   if (const uint32_t status = port_of(p, r.args[0], &port)) return status;
+  // The reserve object that holds the packet: one made for I/O completions (NtAllocateReserveObject, MemoryReserveObjectTypeIoCompletion).
+  uint64_t reserve_slot = 0;
+  if (r.args[1] == ~uint64_t{0}) return kTypeMismatch;
+  if (!slot_of(r.args[1], &reserve_slot) || p.files().kind(reserve_slot) == DescriptorKind::Closed) return kInvalidHandle;
+  if (p.files().kind(reserve_slot) != DescriptorKind::Reserve || objects->reserve_type(uint32_t(p.files().token(reserve_slot))) != 1) return kTypeMismatch;
   uint64_t context = 0, status_value = 0, information = 0;
   if (!argument(p, r, 3, &context) || !argument(p, r, 4, &status_value) || !argument(p, r, 5, &information)) return kAccessViolation;
   io::Packet packet;
@@ -444,8 +450,9 @@ bool io_set_file_information(Process& p, uint64_t slot, uint32_t info_class, uin
     OpenObject* o = p.files().object(slot);
     if (!o || (kind != DescriptorKind::File && kind != DescriptorKind::Directory)) { *status = kInvalidParameter; return true; }
     if (o->io_port != 0) { *status = kInvalidParameter; return true; }      // (a file is tied once)
+    if (!o->async_io) { *status = kInvalidParameter; return true; }      // (only a handle for overlapped calls has completions to report)
     objects->add_internal_ref(port);
-    o->io_port = port; o->io_key = key; o->io_flags = 0;
+    o->io_port = port; o->io_key = key;      // (the FILE_SKIP_* flags set before stay)
     *status = kSuccess;
     return true;
   }
@@ -454,11 +461,14 @@ bool io_set_file_information(Process& p, uint64_t slot, uint32_t info_class, uin
   uint8_t raw[4];
   if (!p.read_user(buffer, ByteView(raw, 4))) { *status = kAccessViolation; return true; }
   const uint32_t flags = raw[0] | (uint32_t{raw[1]} << 8) | (uint32_t{raw[2]} << 16) | (uint32_t{raw[3]} << 24);
-  if (flags & ~uint32_t{7}) { *status = kInvalidParameter; return true; }
-  if (kind == DescriptorKind::Pipe) { *status = pipe_handle_set_flags(p, slot, flags); return true; }
+  // FILE_SKIP_COMPLETION_PORT_ON_SUCCESS (1), FILE_SKIP_SET_EVENT_ON_HANDLE (2) and FILE_SKIP_SET_USER_EVENT_ON_FAST_IO (4) are taken, other bits ignored; a flag
+  // once set stays set (0 changes nothing).
+  const uint32_t known = flags & 7;
+  if (kind == DescriptorKind::Pipe) { *status = pipe_handle_set_flags(p, slot, known); return true; }
   OpenObject* o = p.files().object(slot);
   if (!o) { *status = kInvalidParameter; return true; }
-  o->io_flags = flags;
+  if ((known & 1) && !o->async_io) { *status = kInvalidParameter; return true; }      // (FILE_SKIP_COMPLETION_PORT_ON_SUCCESS needs a handle for overlapped calls)
+  o->io_flags |= known;
   *status = kSuccess;
   return true;
 }
@@ -471,6 +481,7 @@ bool io_query_file_information(Process& p, uint64_t slot, uint32_t info_class, u
   io_handle_port(p, slot, &port, &key, &flags);
   if (p.files().kind(slot) == DescriptorKind::Pipe) pipe_handle_flags(p, slot, &flags);
   else if (OpenObject* o = p.files().object(slot)) flags = o->io_flags;
+  flags &= 7;      // (the FILE_SKIP_* flags set on the handle, all three of them)
   *status = p.write_user_u32(buffer, flags) ? kSuccess : kAccessViolation;
   *size = 4;
   return true;

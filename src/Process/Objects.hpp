@@ -320,10 +320,17 @@ class ObjectManager {
   void share_retarget(const void* owner, StringView new_path);      // the open file was renamed: its share now belongs to the new name
   // The open files of `path` (at most `capacity` of them are written to `owners`); how many there are.
   uint32_t share_owners(StringView path, const void** owners, uint32_t capacity);
+  bool share_any_below(StringView directory);      // whether anything below the folder `directory` is open (it cannot be renamed meanwhile)
 
   // --- file times finer than the file systems keep them: the time of a file in 100 ns units since 1601 (Windows' FILETIME), kept by path for files that were written, created or had
   // their times set while the system runs. `which` says which of created (1), accessed (2) and written (4) a call sets; 0 in a field read back means no precise time is known.
-  struct FileTimes { uint64_t created = 0, accessed = 0, written = 0; };
+  // The Windows attributes no file system here keeps (hidden, system, archive, temporary, offline, not content indexed) are kept with them: `which` 8 sets them, and
+  // `attributes_known` says whether they were ever set for the file.
+  struct FileTimes {
+    uint64_t created = 0, accessed = 0, written = 0;
+    uint32_t attributes = 0;
+    bool attributes_known = false;
+  };
   void file_times_set(StringView path, uint32_t which, const FileTimes& times);
   bool file_times_get(StringView path, FileTimes* times);
   void file_times_move(StringView from, StringView to);      // the file was renamed
@@ -332,11 +339,16 @@ class ObjectManager {
   // --- security blobs, kept by key for as long as what they belong to is there: the self-relative security descriptors (AccessCheck.hpp) of files and directories (the key is the path) and
   // of kernel objects, processes, threads and registry keys (object_key()), and the blobs of tokens (src/Windows/tcos_token.h). A bounded number can be kept (kMaxSecurity, together
   // kMaxSecurityBytes): security_set() says whether this one fit.
+  // A file or directory can also keep its extended attributes here (kind kBlobExtendedAttributes, WindowsEa.hpp), which follow the node when it is renamed and go with
+  // it, as its descriptor does; `kind` keeps the two apart under one key.
+  static constexpr uint8_t kBlobSecurity = 0, kBlobExtendedAttributes = 1;
   bool security_room();
-  bool security_set(StringView path, ConstByteView descriptor);
-  uint32_t security_get(StringView path, ByteView out);      // the size of the descriptor written to `out`, 0 if the node has none or it does not fit
-  uint32_t security_size(StringView path);      // the size of the descriptor kept, 0 if none
+  bool security_set(StringView path, ConstByteView descriptor, uint8_t kind = kBlobSecurity);
+  uint32_t security_get(StringView path, ByteView out, uint8_t kind = kBlobSecurity);      // the size of the descriptor written to `out`, 0 if the node has none or it does not fit
+  uint32_t security_size(StringView path, uint8_t kind = kBlobSecurity);      // the size of the descriptor kept, 0 if none
+  void security_erase(StringView path, uint8_t kind);      // the node keeps no blob of that kind any more
   static constexpr uint32_t kMaxSecurityBlob = 16384, kMaxSecurityBytes = 4u << 20;      // the longest blob, and all of them together
+  static constexpr uint32_t kMaxExtendedAttributesBlob = 65536;      // (the most extended attributes NTFS keeps on one file)
   static uint32_t object_key(char tag, uint32_t id, char (&out)[16]);      // the key of an object's blob: 't' its token, 's' its security descriptor
   // The key of the security descriptor of a named pipe: one for every instance of the name (Windows keeps it with the pipe, not the instance), kept until the last
   // instance is gone. `out` needs kNameBytes + 3 bytes; the key's length.
@@ -481,6 +493,7 @@ class ObjectManager {
   uint32_t set_timer(uint32_t id, uint64_t due_ns, uint64_t period_ns, uint64_t thread, uint64_t routine, uint64_t context, bool* was_signaled);
   uint32_t cancel_timer(uint32_t id, bool* was_signaled);
   uint32_t reserve_take(uint32_t id);      // (kind Reserve) see Objects.cpp
+  uint32_t reserve_type(uint32_t id);      // a reserve object's MEMORY_RESERVE_TYPE (0 a user APC, 1 an I/O completion); ~0u if `id` is no reserve object
   void reserve_give_back(uint32_t id);
   uint32_t query_timer(uint32_t id, uint64_t* remaining_ns, bool* signaled);
   // The timers that fired for `thread` since it asked (the lock must be held). Their routines are returned in `out`; the number in *count.

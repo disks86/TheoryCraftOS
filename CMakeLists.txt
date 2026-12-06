@@ -973,6 +973,8 @@ add_executable(BOOTX64
   src/Wayland/WaylandSurfaces.cpp
   src/Process/Sockets.cpp
   src/Process/WindowsMailslots.cpp
+  src/Process/WindowsEa.cpp
+  src/Process/EaList.cpp
   src/Process/WindowsMisc.cpp
   src/Process/WindowsPorts.cpp
   ${WIN32K_SOURCES}
@@ -1629,6 +1631,10 @@ if(TCOS_ARCH STREQUAL "x86_64")
       string(APPEND _demo_libraries_table ".quad tcos_demo_library_name_${_demo_library_index}, tcos_demo_library_${_demo_library_index}, tcos_demo_library_${_demo_library_index}_end\n")
       math(EXPR _demo_library_index "${_demo_library_index}+1")
     endforeach()
+    # (and cmd.exe, which programs find in System32 as %ComSpec%)
+    string(APPEND _demo_libraries_s ".balign 16\ntcos_demo_library_${_demo_library_index}:\n.incbin \"${WINDOWS_DIR}/cmd.exe\"\ntcos_demo_library_${_demo_library_index}_end:\ntcos_demo_library_name_${_demo_library_index}:\n.asciz \"cmd.exe\"\n")
+    string(APPEND _demo_libraries_table ".quad tcos_demo_library_name_${_demo_library_index}, tcos_demo_library_${_demo_library_index}, tcos_demo_library_${_demo_library_index}_end\n")
+    math(EXPR _demo_library_index "${_demo_library_index}+1")
     string(APPEND _demo_libraries_s ".balign 8\n.global tcos_demo_libraries\ntcos_demo_libraries:\n${_demo_libraries_table}.global tcos_demo_library_count\ntcos_demo_library_count:\n.quad ${_demo_library_index}\n")
     file(WRITE ${WINDOWS_DIR}/demo_libraries.S "${_demo_libraries_s}")
     target_sources(BOOTX64 PRIVATE ${WINDOWS_DIR}/demo_libraries.S)

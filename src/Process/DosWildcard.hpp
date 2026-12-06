@@ -21,14 +21,23 @@
 
 namespace process {
 
-// Windows' file name patterns, as FindFirstFile uses them. A pattern is first normalised the way Win32 does it (trailing spaces and dots), then turned into an NT expression
-// ('*' before '.' and '.' after '*' or '?' or at the end become the DOS wildcards '<' and '"', '?' becomes '>'), and matched like FsRtlIsNameInExpression does:
-//   *  any run of characters           ?  one character           <  characters up to and including the last '.'
-//   >  one character other than '.', or none before a '.' or the end (and then all the '>' after it are used up)
-//   "  a '.', or nothing at the end of the name
-// A name matches if it does, or if its 8.3 short name does (a name that is not a valid 8.3 name has one, made the way NTFS makes the first alias). The directory entries "."
-// and ".." match by their own rules (as the empty name, as ".", or as ".." for the plain pattern).
+// File name expressions as NtQueryDirectoryFile takes them (FsRtlIsNameInExpression, ignoring case; names and expressions are UTF-8 and matched by code point):
+//   *  any run of characters           ?  one character           <  (DOS_STAR) characters up to and including the last '.'
+//   >  (DOS_QM) one character other than a '.' inside the name, or none before a '.' or the end (and then all the '>' after it are used up)
+//   "  (DOS_DOT) a '.', or nothing at the end of the name
+// A name matches if it does, or if its 8.3 short name does (a name that is not a valid 8.3 name has one, made the way NTFS makes the first alias). The directory
+// entries "." and ".." match when the expression matches the empty name or ".".
+bool nt_expression_matches(StringView expression, StringView name);
+
+// Windows' file name patterns, as FindFirstFile uses them: the pattern is first normalised the way Win32 does it (a trailing run of dots and spaces is dropped if it
+// ends with a space, else made one dot), then turned into an NT expression the way kernelbase does ('?' becomes '>', a '.' before '?', '*' or the end becomes '"', a
+// '*' before '.' becomes '<') and matched with nt_expression_matches. `dos_pattern_to_expression` is that conversion; it returns the length written (at most
+// `capacity`, 0 if it does not fit).
+uint32_t dos_pattern_to_expression(StringView pattern, char* out, uint32_t capacity);
 bool dos_wildcard_matches(StringView pattern, StringView name);
+
+// Orders two names as NTFS orders a directory (and RtlCompareUnicodeString does ignoring case): by their upper-case UTF-16 code units, a prefix first. <0, 0, >0.
+int nt_compare_names(StringView a, StringView b);
 
 // The 8.3 alias of `name` (at most 12 characters, upper case) if it needs one; its length, or 0 if the name is a valid 8.3 name already (or cannot have an alias).
 uint32_t dos_short_name(StringView name, char* out, uint32_t capacity);

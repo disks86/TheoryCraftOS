@@ -315,7 +315,7 @@ bool pipe_open_by_name(Process& p, uint64_t object_attributes, uint32_t access, 
   if (!objects) { *status = kNotImplemented; return true; }
   const bool inherit = wants_inherit(p, object_attributes);
   if (name.empty()) {      // the folder: a handle to ask which pipes are available
-    *status = give_pipe_handle(p, kFolder | (device ? kDevice : 0), inherit, handle);
+    *status = give_pipe_handle(p, kFolder | (device ? kDevice : 0) | ((options & 0x30) ? 0 : kAsyncIo) | ((options & 0x10) ? kAlertIo : 0), inherit, handle);      // (the mode it was opened with, for FileModeInformation)
     return true;
   }
   if (is_hidden_name(name.view()) && !ref.instance) { *status = kObjectNameNotFound; return true; }      // (no name leads to an instance without one)
@@ -837,6 +837,7 @@ uint32_t pipe_handle_set_port(Process& p, uint64_t slot, uint32_t port, uint64_t
   const uint64_t token = p.files().token(slot);
   if (!objects) return kNotImplemented;
   if (token & kFolder) return kInvalidParameter;
+  if (!(token & kAsyncIo)) return kInvalidParameter;      // (only a handle for overlapped calls has completions to report)
   return objects->pipe_set_port(token_id(token), token_end(token), port, key) ? kSuccess : kInvalidParameter;
 }
 
@@ -845,6 +846,7 @@ uint32_t pipe_handle_set_flags(Process& p, uint64_t slot, uint32_t flags) {
   const uint64_t token = p.files().token(slot);
   if (!objects) return kNotImplemented;
   if (token & kFolder) return kInvalidParameter;
+  if ((flags & 1) && !(token & kAsyncIo)) return kInvalidParameter;      // (FILE_SKIP_COMPLETION_PORT_ON_SUCCESS needs a handle for overlapped calls)
   objects->pipe_set_port_flags(token_id(token), token_end(token), flags);
   return kSuccess;
 }

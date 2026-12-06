@@ -30,6 +30,7 @@
 #include "Process/WindowsCabinet.hpp"
 #include "Process/WindowsGamepad.hpp"
 #include "Process/WindowsVirtGpu.hpp"
+#include "Process/WindowsEa.hpp"
 #include "Process/WindowsMailslots.hpp"
 #include "Process/WindowsRegistry.hpp"
 #include "Process/WindowsMemory.hpp"
@@ -451,7 +452,8 @@ class WindowsSyscalls final : public ISyscallInterface {
       case WindowsSyscallNumber::NtQueryWnfStateNameInformation: return windowsabi::nt_query_wnf_state_name_information(process, r);
       case WindowsSyscallNumber::NtGetNextThread: return windowsabi::nt_get_next_thread(process, r);
       case WindowsSyscallNumber::NtQueryLicenseValue: return kStatusObjectNameNotFound;
-      case WindowsSyscallNumber::NtQueryEaFile: case WindowsSyscallNumber::NtSetEaFile: return 0xC000004Fu;      // STATUS_EAS_NOT_SUPPORTED
+      case WindowsSyscallNumber::NtQueryEaFile: return windowsabi::nt_query_ea_file(process, r);
+      case WindowsSyscallNumber::NtSetEaFile: return windowsabi::nt_set_ea_file(process, r);
       case WindowsSyscallNumber::NtQueryQuotaInformationFile: case WindowsSyscallNumber::NtSetQuotaInformationFile: return 0xC00000BBu;
       case WindowsSyscallNumber::NtSetVolumeInformationFile: case WindowsSyscallNumber::NtSetInformationSymbolicLink: return 0xC00000BBu;
       case WindowsSyscallNumber::NtThawRegistry: case WindowsSyscallNumber::NtInitializeRegistry:      // hives are not kept in files: nothing can be loaded, saved or replaced

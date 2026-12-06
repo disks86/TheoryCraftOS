@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "Process/ProcessFiles.hpp"
+#include "Process/DosWildcard.hpp"
 #include "Process/LinuxInput.hpp"
 #include "Process/LinuxRenderNode.hpp"
 #include "Process/UnixSockets.hpp"
@@ -115,6 +116,8 @@ PathResult resolve_path(PathStyle style, StringView cwd, StringView path, String
     uint64_t skip = 0;
     // NT and Win32 "device" prefixes, then the drive.
     bool prefixed = starts_with_ignore_case(path, "\\??\\", &skip) || starts_with_ignore_case(path, "\\\\?\\", &skip) || starts_with_ignore_case(path, "\\\\.\\", &skip);
+    // (an NT name may also go through the links to \?? in the object namespace: \DosDevices and \GLOBAL??)
+    if (!prefixed && literal) prefixed = starts_with_ignore_case(path, "\\DosDevices\\", &skip) || starts_with_ignore_case(path, "\\GLOBAL??\\", &skip);
     if (prefixed) path = path.without_prefix(skip);
     const bool drive = path.size() >= 2 && path[1] == ':' && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z'));
     if (drive) {
@@ -310,7 +313,15 @@ bool ProcessFiles::close(uint64_t slot) {
   closing.kind = slots_[slot].kind;
   closing.object = static_cast<SharedPointer<OpenObject>&&>(slots_[slot].object);
   slots_[slot] = Slot();
-  if (closing.object && closing.object.use_count() == 1) if (ObjectManager* objects = system_objects()) { objects->unlock_all(closing.object.get()); objects->share_release(closing.object.get()); }      // (its byte-range locks and its share of the file go with it)
+  const bool last = closing.object && closing.object.use_count() == 1;
+  if (last && closing.object->delete_on_close) set_delete_pending(closing.object->path.view(), closing.object.get(), true);      // (FILE_DELETE_ON_CLOSE marks the file now)
+  if (last) if (ObjectManager* objects = system_objects()) { objects->unlock_all(closing.object.get()); objects->share_release(closing.object.get()); }      // (its byte-range locks and its share of the file go with it)
+  // A file marked for deletion goes when the last open of it ends.
+  bool remove_file = false;
+  if (last && closing.object->delete_pending) {
+    ObjectManager* objects = system_objects();
+    remove_file = !objects || objects->share_owners(closing.object->path.view(), nullptr, 0) == 0;
+  }
   if (closing.object && closing.object.use_count() == 1 && closing.object->io_port != 0)
     if (ObjectManager* objects = system_objects()) objects->release_internal(closing.object->io_port);      // the port it was tied to
   if (closing.object && closing.object.use_count() == 1 && closing.object->change_watch != 0)
@@ -318,7 +329,7 @@ bool ProcessFiles::close(uint64_t slot) {
       objects->watch_cleanup(closing.object->change_watch);
       objects->release(closing.object->change_watch);
     }
-  if (closing.object && closing.object.use_count() == 1 && closing.object->delete_on_close) {
+  if (remove_file) {
     String path(*allocator_), virtual_path(*allocator_);
     virtual_path.assign(closing.object->path.view());
     closing.object = SharedPointer<OpenObject>();      // the file must be closed before it can be removed
@@ -530,6 +541,8 @@ void ProcessFiles::apply_precise_times(StringView virtual_path, DirectoryEntry* 
   ObjectManager* objects = system_objects();
   ObjectManager::FileTimes t;
   if (!objects || !objects->file_times_get(virtual_path, &t)) return;
+  entry->windows_attributes = t.attributes;
+  entry->windows_attributes_known = t.attributes_known;
   if (t.written != 0) {      // (a time before 1970 is 0 seconds to the file systems)
     const int64_t known = static_cast<int64_t>(t.written / 10000000ull) - static_cast<int64_t>(kNtEpochSeconds), have = static_cast<int64_t>(entry->modified);
     if (have != 0 && (known > have ? known - have : have - known) > 3) return;      // (a file system without a clock, or a time before 1970, has 0)
@@ -668,6 +681,44 @@ Status ProcessFiles::remove(StringView virtual_path) {
   return status;
 }
 
+Status ProcessFiles::directory_is_empty(StringView virtual_path, bool* empty) {
+  *empty = false;
+  if (!fs_) [[unlikely]] return Status::NotFound;
+  String path(*allocator_);
+  if (!host_path(virtual_path, &path)) [[unlikely]] return Status::NotFound;
+  UniquePointer<filesystem::IDirectory> directory;
+  const Status opened = fs_->open_directory(path.view(), &directory);
+  if (opened != Status::Ok) [[unlikely]] return opened;
+  DirectoryEntry entry;
+  for (;;) {
+    const Status status = directory->next(&entry);
+    if (status == Status::EndOfDirectory) break;
+    if (status != Status::Ok) [[unlikely]] return status;
+    if (entry.name.view() != StringView(".") && entry.name.view() != StringView("..")) return Status::Ok;
+  }
+  *empty = true;
+  return Status::Ok;
+}
+
+void ProcessFiles::set_delete_pending(StringView virtual_path, OpenObject* self, bool pending) {
+  if (self) self->delete_pending = pending;
+  ObjectManager* objects = system_objects();
+  if (!objects) return;
+  const void* owners[64];
+  const uint32_t count = objects->share_owners(virtual_path, owners, 64);
+  // (the share table holds the open objects themselves, which live as long as their share does: share_release comes before an object goes)
+  for (uint32_t i = 0; i < count && i < 64; ++i) const_cast<OpenObject*>(static_cast<const OpenObject*>(owners[i]))->delete_pending = pending;
+}
+
+bool ProcessFiles::delete_pending(StringView virtual_path) {
+  ObjectManager* objects = system_objects();
+  if (!objects) return false;
+  const void* owners[64];
+  const uint32_t count = objects->share_owners(virtual_path, owners, 64);
+  for (uint32_t i = 0; i < count && i < 64; ++i) if (static_cast<const OpenObject*>(owners[i])->delete_pending) return true;
+  return false;
+}
+
 Status ProcessFiles::rename(StringView from, StringView to) {
   if (!fs_) return Status::NotFound;
   String a(*allocator_), b(*allocator_);
@@ -745,6 +796,63 @@ void ProcessFiles::rewind(OpenObject& object) {
   object.directory_phase = 0;
   object.directory_index = 0;
   object.has_pending = false;
+  object.listing.clear();
+  object.listing_order.clear();
+  object.listing_next = 0;
+  object.listing_loaded = false;
+}
+
+namespace {
+
+// Sorts `order` (indexes into `entries`) by the names the way NTFS orders a directory: by their upper-case UTF-16 code units (a merge sort, stable).
+bool sort_listing(const List<DirectoryEntry>& entries, List<uint32_t>& order, allocators::IAllocator& allocator) {
+  const uint64_t n = order.count();
+  List<uint32_t> scratch(allocator);
+  if (!scratch.reserve(n)) [[unlikely]] return false;
+  for (uint64_t i = 0; i < n; ++i) (void)scratch.push_back(0);
+  ArrayView<uint32_t> from = order.view(), to = scratch.view();
+  for (uint64_t width = 1; width < n; width *= 2) {
+    for (uint64_t start = 0; start < n; start += 2 * width) {
+      const uint64_t middle = start + width < n ? start + width : n, end = start + 2 * width < n ? start + 2 * width : n;
+      uint64_t a = start, b = middle, out = start;
+      while (a < middle && b < end) to[out++] = nt_compare_names(entries[from[b]].name.view(), entries[from[a]].name.view()) < 0 ? from[b++] : from[a++];
+      while (a < middle) to[out++] = from[a++];
+      while (b < end) to[out++] = from[b++];
+    }
+    const ArrayView<uint32_t> swap = from;
+    from = to;
+    to = swap;
+  }
+  if (from.data() != order.view().data()) (void)order.view().copy_from(ArrayView<const uint32_t>(from));
+  return true;
+}
+
+}  // namespace
+
+Status ProcessFiles::load_listing(OpenObject& object) {
+  object.listing.clear();
+  object.listing_order.clear();
+  object.listing_next = 0;
+  for (;;) {
+    DirectoryEntry* entry = object.listing.emplace_back();
+    if (!entry) [[unlikely]] return Status::OutOfMemory;
+    const Status status = object.directory->next(entry);
+    if (status != Status::Ok) {
+      (void)object.listing.remove_at(object.listing.count() - 1);
+      if (status == Status::EndOfDirectory) break;
+      return status;
+    }
+    if (object.listing.count() >= UINT32_MAX) [[unlikely]] return Status::OutOfMemory;
+    if (system_objects()) {
+      String full(*allocator_);
+      if (full.assign(object.path.view()) && (full.view() == StringView("/") || full.push_back('/')) && full.append(entry->name.view())) apply_precise_times(full.view(), entry);
+    }
+  }
+  if (!object.listing_order.reserve(object.listing.count())) [[unlikely]] return Status::OutOfMemory;
+  for (uint64_t i = 0; i < object.listing.count(); ++i) (void)object.listing_order.push_back(static_cast<uint32_t>(i));
+  if (!sort_listing(object.listing, object.listing_order, *allocator_)) [[unlikely]] return Status::OutOfMemory;
+  object.listing_loaded = true;
+  return Status::Ok;
 }
 
 Status ProcessFiles::next_entry(OpenObject& object, DirectoryEntry* entry) {
@@ -756,10 +864,27 @@ Status ProcessFiles::next_entry(OpenObject& object, DirectoryEntry* entry) {
   }
   if (object.directory_phase == 0 && style_ == PathStyle::Windows && object.path.view() == StringView("/")) object.directory_phase = 2;      // the root of a drive has no "." and ".."
   if (object.directory_phase < 2) {
+    const bool self = object.directory_phase == 0;
     *entry = DirectoryEntry();
+    if (style_ == PathStyle::Windows) {      // (NTFS lists "." and ".." with the times and attributes of the folder and of the one above it)
+      const StringView path = object.path.view();
+      const uint64_t cut = path.rfind('/');
+      const StringView parent = self ? path : (cut == 0 || cut == StringView::npos ? StringView("/") : path.first(cut));
+      if (stat(parent, entry) != Status::Ok) *entry = DirectoryEntry();
+    }
     entry->type = NodeType::Directory;
-    entry->name.assign(object.directory_phase == 0 ? "." : "..");
+    entry->size = 0;
+    entry->name.assign(self ? "." : "..");
     ++object.directory_phase;
+    return Status::Ok;
+  }
+  if (style_ == PathStyle::Windows) {      // (handed out sorted, as NTFS lists a directory)
+    if (!object.listing_loaded) {
+      const Status loaded = load_listing(object);
+      if (loaded != Status::Ok) [[unlikely]] return loaded;
+    }
+    if (object.listing_next >= object.listing_order.count()) return Status::EndOfDirectory;
+    *entry = object.listing[object.listing_order[object.listing_next++]];
     return Status::Ok;
   }
   const Status status = object.directory->next(entry);

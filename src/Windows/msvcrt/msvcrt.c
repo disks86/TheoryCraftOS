@@ -374,6 +374,7 @@ API wchar_t *wcsncat(wchar_t *d, const wchar_t *s, size_t_ n) { wchar_t *r = d; 
 API wchar_t *wcsstr(const wchar_t *h, const wchar_t *n) { size_t_ l = wcslen(n); if (!l) return (wchar_t *)h; for (; *h; ++h) if (!wcsncmp(h, n, l)) return (wchar_t *)h; return NULL; }
 API size_t_ wcsspn(const wchar_t *s, const wchar_t *set) { size_t_ n = 0; while (s[n] && wcschr(set, s[n])) ++n; return n; }
 API size_t_ wcscspn(const wchar_t *s, const wchar_t *set) { size_t_ n = 0; while (s[n] && !wcschr(set, s[n])) ++n; return n; }
+API wchar_t *wcspbrk(const wchar_t *s, const wchar_t *set) { for (; *s; ++s) if (wcschr(set, *s)) return (wchar_t *)s; return NULL; }
 API wchar_t *wmemcpy(wchar_t *d, const wchar_t *s, size_t_ n) { memcpy(d, s, n * 2); return d; }
 API wchar_t *wmemmove(wchar_t *d, const wchar_t *s, size_t_ n) { memmove(d, s, n * 2); return d; }
 API wchar_t *wmemset(wchar_t *d, wchar_t c, size_t_ n) { for (size_t_ i = 0; i < n; ++i) d[i] = c; return d; }

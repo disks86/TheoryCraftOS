@@ -28,11 +28,13 @@ namespace process::windowsabi {
 // PLARGE_INTEGER ReadTimeout): the one reader. MaximumMessageSize 0: no cap beyond this OS's own fixed per-mailslot buffer. ReadTimeout: a relative, negative 100ns
 // value like every other timeout here (not real mailslots' own millisecond convention) - null waits forever, pointing at 0 does not wait at all.
 uint32_t nt_create_mailslot_file(Process& p, const SyscallRequest& r);
-// A path like \??\mailslot\name or \Device\Mailslot\name opens a writer: true if the name was one (*status and *handle are the answer).
-bool mailslot_open_by_name(Process& p, uint64_t object_attributes, uint32_t access, uint32_t* status, uint64_t* handle);
+// A path like \??\mailslot\name or \Device\Mailslot\name opens a writer, \??\mailslot\ or \Device\Mailslot the mailslot file system itself: true if the name
+// was one (*status and *handle are the answer). `options` are NtCreateFile's (the FILE_SYNCHRONOUS_IO_* mode is kept with the handle).
+bool mailslot_open_by_name(Process& p, uint64_t object_attributes, uint32_t access, uint32_t options, uint32_t* status, uint64_t* handle);
 // NtReadFile / NtWriteFile on a mailslot handle.
 uint32_t mailslot_io(Process& p, uint64_t slot, bool write, uint64_t status_block, uint64_t buffer, uint64_t length);
-// NtQueryInformationFile / NtSetInformationFile classes 26 (FileMailslotQueryInformation) and 27 (FileMailslotSetInformation) on a mailslot handle.
+// NtQueryInformationFile classes 9 (FileNameInformation), 16 (FileModeInformation) and 26 (FileMailslotQueryInformation), and NtSetInformationFile class 27
+// (FileMailslotSetInformation), on a mailslot handle.
 uint32_t mailslot_query_information(Process& p, uint64_t slot, uint32_t info_class, uint64_t status_block, uint64_t buffer, uint32_t length);
 uint32_t mailslot_set_information(Process& p, uint64_t slot, uint32_t info_class, uint64_t buffer, uint32_t length);
 // What closing, duplicating or inheriting a mailslot handle does: the reader's own handle closing destroys the mailslot; either end's token is reference-counted.

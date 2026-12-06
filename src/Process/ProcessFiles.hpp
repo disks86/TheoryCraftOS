@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
 #include "FileSystem/IFileSystem.hpp"
+#include "ObjectContainer/List.hpp"
 #include "Utility/ArrayView.hpp"
 #include "Utility/SharedPointer.hpp"
 #include "Utility/String.hpp"
@@ -73,7 +74,7 @@ class RenderNodeClient;
 class VirtualFile;
 
 struct OpenObject {
-  explicit OpenObject(allocators::IAllocator& allocator) : path(allocator), pattern(allocator) {}
+  explicit OpenObject(allocators::IAllocator& allocator) : path(allocator), pattern(allocator), listing(allocator), listing_order(allocator) {}
   UniquePointer<filesystem::IFile> file;
   MemoryFile* memory = nullptr;      // `file` is a file in memory (memfd_create, MemoryFile.hpp): this is it (not owned; it can be mapped)
   DxgBufferFile* gpu_buffer = nullptr;      // `file` is a GPU image (a dmabuf of /dev/dxg, DxgBufferFile.hpp): this is it (not owned)
@@ -88,14 +89,26 @@ struct OpenObject {
   bool readable = false, writable = false, append = false;
   bool no_data_access = false;      // opened for its attributes only (no read, write or execute right): it cannot be mapped
   uint32_t granted_access = 0xFFFFFFFFu;      // the access mask it was opened with (Windows; a handle made some other way has every right)
-  bool delete_on_close = false;
+  bool delete_on_close = false;      // FILE_DELETE_ON_CLOSE: when this open ends, the file is marked for deletion (delete_pending, on every open of it)
+  // The file is to be deleted once its last open ends (FileDispositionInformation, or deleted while open): the mark belongs to the file, so every open of it carries
+  // it (see ProcessFiles::set_delete_pending), and the file cannot be opened again meanwhile (STATUS_DELETE_PENDING).
+  bool delete_pending = false;
+  uint32_t ea_cursor = 0;           // NtQueryEaFile: the extended attributes handed out so far (where the next call without an index or list goes on)
   bool is_link = false;             // a symbolic link opened itself (not what it points to): it has no data, only the link
   // Directory listing: 0 = "." next, 1 = ".." next, 2 = the real entries.
   uint32_t directory_phase = 0;
   uint64_t directory_index = 0;      // entries handed out so far (a cookie for getdents)
   filesystem::DirectoryEntry pending;
   bool has_pending = false;          // an entry that was read but did not fit and waits for the next call
+  bool listed = false;               // NtQueryDirectoryFile has been called on it (the first call sets the expression, and answers STATUS_NO_SUCH_FILE for none)
+  // A Windows process's listing: the entries of the directory read at the first call after a rewind, handed out in the order NTFS keeps them (by their upper-case
+  // UTF-16 names), `listing_order` holding the indexes into `listing` in that order.
+  List<filesystem::DirectoryEntry> listing;
+  List<uint32_t> listing_order;
+  uint64_t listing_next = 0;
+  bool listing_loaded = false;
   uint32_t change_watch = 0;         // ReadDirectoryChangesW's own change-notification object for this directory handle, made on its first call; 0 = none yet
+  uint32_t mode = 0;                 // the FILE_* open options FileModeInformation reports (synchronous I/O, write-through, sequential, no buffering, delete on close)
   bool async_io = false;             // opened without FILE_SYNCHRONOUS_IO_ALERT / _NONALERT: a call with an event or an APC answers STATUS_PENDING
   uint32_t io_port = 0;              // the I/O completion port the file object is tied to (a referenced port object; 0: none), the key it was tied with, and the FILE_SKIP_* flags
   uint64_t io_key = 0;
@@ -199,6 +212,12 @@ class ProcessFiles {
   filesystem::Status make_directory(StringView virtual_path);
   filesystem::Status set_metadata(StringView virtual_path, const filesystem::MetadataChange& change);
   filesystem::Status remove(StringView virtual_path);
+  // Whether the directory at `virtual_path` has no entries (besides "." and "..").
+  filesystem::Status directory_is_empty(StringView virtual_path, bool* empty);
+  // Marks the file at `virtual_path` for deletion once its last open ends (or takes the mark away) on every open of it the system knows (they hold a share of it: see
+  // ObjectManager::share_acquire), `self` included; and whether the file carries the mark.
+  static void set_delete_pending(StringView virtual_path, OpenObject* self, bool pending);
+  static bool delete_pending(StringView virtual_path);
   filesystem::Status rename(StringView from, StringView to);
   filesystem::Status change_directory(StringView virtual_path);
   // Hard and symbolic links (CreateHardLink, CreateSymbolicLink): Unsupported if the mounted file system has no way to make one.
@@ -233,6 +252,8 @@ class ProcessFiles {
   };
   bool host_path(StringView virtual_path, String* out) const;
   bool fold_case(String* path, uint64_t prefix_size) const;
+  // Reads the whole directory into the object's listing and sorts it (a Windows process's first next_entry after a rewind).
+  filesystem::Status load_listing(OpenObject& object);
 
  public:
   // The path in the OS file system of a path inside this process's tree (what the file system underneath is asked for).

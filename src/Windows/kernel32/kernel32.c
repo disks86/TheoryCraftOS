@@ -90,14 +90,8 @@ static void port_unlink(HANDLE file);
 /* The files opened with FILE_FLAG_OVERLAPPED (every file is opened for synchronous calls underneath; this is what the flag said). */
 static HANDLE volatile g_overlapped_files[256];
 static void overlapped_note(HANDLE h) { for (int i = 0; i < 256; ++i) if (__sync_bool_compare_and_swap(&g_overlapped_files[i], (HANDLE)NULL, h)) return; }
-static void unbuffered_forget(HANDLE h);
-static void overlapped_forget(HANDLE h) { for (int i = 0; i < 256; ++i) __sync_bool_compare_and_swap(&g_overlapped_files[i], h, (HANDLE)NULL); unbuffered_forget(h); }
+static void overlapped_forget(HANDLE h) { for (int i = 0; i < 256; ++i) __sync_bool_compare_and_swap(&g_overlapped_files[i], h, (HANDLE)NULL); }
 static BOOL overlapped_known(HANDLE h) { for (int i = 0; i < 256; ++i) if (g_overlapped_files[i] == h) return TRUE; return FALSE; }
-/* Those of them opened without buffering as well: a call on one goes to the disk, so it is never answered at once. */
-static HANDLE volatile g_unbuffered_files[256];
-static void unbuffered_note(HANDLE h) { for (int i = 0; i < 256; ++i) if (__sync_bool_compare_and_swap(&g_unbuffered_files[i], (HANDLE)NULL, h)) return; }
-static void unbuffered_forget(HANDLE h) { for (int i = 0; i < 256; ++i) __sync_bool_compare_and_swap(&g_unbuffered_files[i], h, (HANDLE)NULL); }
-static BOOL unbuffered_known(HANDLE h) { for (int i = 0; i < 256; ++i) if (g_unbuffered_files[i] == h) return TRUE; return FALSE; }
 EXPORT BOOL WINAPI GetFileAttributesExW(LPCWSTR path, int level, LPVOID data);
 EXPORT DWORD WINAPI GetFinalPathNameByHandleW(HANDLE h, LPWSTR buffer, DWORD capacity, DWORD flags);
 static BOOL fail_nt(NTSTATUS status) { set_error(RtlNtStatusToDosError(status)); return FALSE; }
@@ -3008,7 +3002,7 @@ EXPORT BOOL WINAPI WriteFile(HANDLE h, LPCVOID buffer, DWORD length, LPDWORD wri
   if (!NT_SUCCESS(status)) return fail_nt(status);      /* (a call that fails at once leaves the OVERLAPPED as it set it: still pending) */
   complete_overlapped(overlapped, status, iosb.Information);
   port_note(h, overlapped, iosb.Information);
-  if (overlapped && unbuffered_known(h)) { set_error(ERROR_IO_PENDING); return FALSE; }      /* (a call that goes to the disk is asynchronous: the result is in the OVERLAPPED) */
+  if (overlapped && overlapped_known(h)) { set_error(ERROR_IO_PENDING); return FALSE; }      /* (a call that goes to the disk is asynchronous: the result is in the OVERLAPPED) */
   if (written) *written = (DWORD)iosb.Information;
   return TRUE;
 }
@@ -3418,13 +3412,13 @@ EXPORT BOOL WINAPI ReadFile(HANDLE h, LPVOID buffer, DWORD length, LPDWORD read,
   }
   if (status == STATUS_END_OF_FILE) {
     complete_overlapped(overlapped, status, 0);
-    if (overlapped && unbuffered_known(h)) { port_note(h, overlapped, 0); set_error(ERROR_IO_PENDING); return FALSE; }
+    if (overlapped && overlapped_known(h)) { port_note(h, overlapped, 0); set_error(ERROR_IO_PENDING); return FALSE; }
     return overlapped ? (set_error(ERROR_HANDLE_EOF), FALSE) : TRUE;      /* (an overlapped read says so) */
   }
   if (!NT_SUCCESS(status)) return fail_nt(status);
   complete_overlapped(overlapped, status, iosb.Information);
   port_note(h, overlapped, iosb.Information);
-  if (overlapped && unbuffered_known(h)) { set_error(ERROR_IO_PENDING); return FALSE; }      /* (a call that goes to the disk is asynchronous: the result is in the OVERLAPPED) */
+  if (overlapped && overlapped_known(h)) { set_error(ERROR_IO_PENDING); return FALSE; }      /* (a call that goes to the disk is asynchronous: the result is in the OVERLAPPED) */
   if (read) *read = (DWORD)iosb.Information;
   return TRUE;
 }
@@ -3450,7 +3444,9 @@ static DWORD full_path_w(LPCWSTR in, WCHAR *out, DWORD capacity) {
   int absolute = 0;
   size_t_ cwd_length = 0;
   const WCHAR *cwd = current_directory(&cwd_length);
+  int verbatim = 0;      /* "\\?\" and "\??\": the name is taken as written (its last name keeps its trailing dots and spaces) */
   if (is_separator(in[0]) && (in[1] == '?' || in[1] == '\\') && (in[2] == '?' || in[2] == '.') && is_separator(in[3]) && in[3]) {      /* \\?\ \??\ \\.\ */
+    verbatim = in[2] == '?';
     in += 4;
   } else if (is_separator(in[0]) && in[1] == '?' && in[2] == '?' && is_separator(in[3])) {
     in += 4;
@@ -3488,7 +3484,8 @@ static DWORD full_path_w(LPCWSTR in, WCHAR *out, DWORD capacity) {
         if (n + 1 + length + 1 > capacity) { overflow = 1; break; }
         out[n++] = '\\';
         size_t_ keep = length;
-        if (!*end) while (keep > 1 && (text[keep - 1] == '.' || text[keep - 1] == ' ')) --keep;      /* Windows drops trailing dots and spaces of the last name */
+        if (verbatim && pass == 1) {      /* (a "\\?\" name keeps its dots and spaces) */
+        } else if (!*end) while (keep > 1 && (text[keep - 1] == '.' || text[keep - 1] == ' ')) --keep;      /* Windows drops trailing dots and spaces of the last name */
         else if (keep > 1 && text[keep - 1] == '.') --keep;      /* and one trailing dot of a folder's ("dir.\x" is "dir\x") */
         memcpy(out + n, text, keep * 2);
         n += (DWORD)keep;
@@ -3617,7 +3614,7 @@ EXPORT DWORD WINAPI GetFileAttributesA(LPCSTR path) {
   free_wide(w);
   return a;
 }
-/* The read-only attribute is the one a file system here keeps; the others (hidden, system, archive) are accepted and not stored. */
+/* As kernelbase does: FILE_ATTRIBUTE_NORMAL is added so that 0 still clears them all (NtSetInformationFile reads 0 as "leave them"); the system ignores it beside others. */
 EXPORT BOOL WINAPI SetFileAttributesW(LPCWSTR path, DWORD attributes) {
   WCHAR buffer[PATH_CHARS + 8];
   UNICODE_STRING name;
@@ -3628,7 +3625,7 @@ EXPORT BOOL WINAPI SetFileAttributesW(LPCWSTR path, DWORD attributes) {
   NTSTATUS status = NtOpenFile(&h, 0x100 | 0x00100000 /* FILE_WRITE_ATTRIBUTES | SYNCHRONIZE */, &object, &iosb, 7, 0x20 /* FILE_SYNCHRONOUS_IO_NONALERT */);
   if (!NT_SUCCESS(status)) return fail_nt(status);
   BYTE basic[40] = {0};
-  DWORD value = (attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY)) ? attributes & FILE_ATTRIBUTE_READONLY : 0x80;      /* (0 would mean no change: NORMAL clears) */
+  DWORD value = attributes | FILE_ATTRIBUTE_NORMAL;
   memcpy(basic + 32, &value, 4);
   status = NtSetInformationFile(h, &iosb, basic, sizeof(basic), 4);
   NtClose(h);
@@ -3809,6 +3806,17 @@ EXPORT HANDLE WINAPI CreateFileW(LPCWSTR path, DWORD access, DWORD share, LPSECU
     for (; path[i] && i < 299; ++i) normal[i] = path[i] == '/' ? '\\' : path[i];
     normal[i] = 0;
     if (!mailslot_nt_name(normal, buffer, &name, &attributes, FALSE)) return INVALID_HANDLE_VALUE;
+  } else if (is_separator(path[0]) && is_separator(path[1]) && path[2] == '.' && is_separator(path[3]) && equals_ignore_case(path + 4, (const WCHAR *)L"mailslot")) {
+    /* \\.\mailslot: the mailslot file system itself (\??\mailslot, a link to \Device\Mailslot) */
+    static const WCHAR msfs_name[] = {'\\', '?', '?', '\\', 'm', 'a', 'i', 'l', 's', 'l', 'o', 't', 0};
+    memcpy(buffer, msfs_name, sizeof(msfs_name));
+    name.Buffer = buffer;
+    name.Length = (sizeof(msfs_name) - 2);
+    name.MaximumLength = sizeof(msfs_name);
+    memset(&attributes, 0, sizeof(attributes));
+    attributes.Length = sizeof(attributes);
+    attributes.ObjectName = &name;
+    attributes.Attributes = 0x40;      /* OBJ_CASE_INSENSITIVE */
   } else if (is_separator(path[0]) && is_separator(path[1]) && path[2] == '.' && is_separator(path[3]) && equals_ignore_case(path + 4, (const WCHAR *)L"MountPointManager")) {
     /* \\.\MountPointManager: the device that knows the volumes and where they are mounted */
     static const WCHAR mountmgr_name[] = {'\\', '?', '?', '\\', 'M', 'o', 'u', 'n', 't', 'P', 'o', 'i', 'n', 't', 'M', 'a', 'n', 'a', 'g', 'e', 'r', 0};
@@ -3876,7 +3884,7 @@ EXPORT HANDLE WINAPI CreateFileW(LPCWSTR path, DWORD access, DWORD share, LPSECU
   /* CREATE_ALWAYS and OPEN_ALWAYS say, by a success with ERROR_ALREADY_EXISTS, that the file was there. */
   set_error(((disposition == CREATE_ALWAYS && iosb.Information == 3) || (disposition == OPEN_ALWAYS && iosb.Information == 1)) ? ERROR_ALREADY_EXISTS : ERROR_SUCCESS);
   overlapped_forget(handle);
-  if (flags & 0x40000000u /* FILE_FLAG_OVERLAPPED */) { overlapped_note(handle); if (flags & 0x20000000u /* FILE_FLAG_NO_BUFFERING */) unbuffered_note(handle); }
+  if (flags & 0x40000000u /* FILE_FLAG_OVERLAPPED */) overlapped_note(handle);
   return handle;
 }
 EXPORT HANDLE WINAPI CreateFileA(LPCSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disposition, DWORD flags, HANDLE template_file) {
@@ -4302,8 +4310,27 @@ typedef struct {
   BYTE buffer[4096];
   ULONG offset, used;
   BOOLEAN started, finished;
-  WCHAR pattern[MAX_PATH];
+  WCHAR pattern[MAX_PATH];      /* as the program wrote it */
+  WCHAR expression[MAX_PATH];   /* the NT expression NtQueryDirectoryFile is given (dos_pattern_expression) */
+  USHORT expression_length;     /* in characters */
 } FindState;
+
+/* A Win32 pattern as the NT expression kernelbase hands to NtQueryDirectoryFile: a trailing run of dots and spaces is dropped if it ends with a space, else made one dot
+ * (what the path rules do to the last component); then '?' becomes '>' (DOS_QM), a '.' before '?', '*' or the end becomes '"' (DOS_DOT), and a '*' before a '.'
+ * becomes '<' (DOS_STAR). Returns the length (the pattern fits: the result is never longer). */
+static USHORT dos_pattern_expression(const WCHAR *pattern, WCHAR *out) {
+  size_t_ length = wcslen(pattern), end = length;
+  while (end > 0 && (pattern[end - 1] == '.' || pattern[end - 1] == ' ')) --end;
+  size_t_ n = 0;
+  for (size_t_ i = 0; i < end; ++i) out[n++] = pattern[i];
+  if (end < length && pattern[length - 1] != ' ') out[n++] = '.';
+  for (size_t_ i = 0; i < n; ++i) {
+    const WCHAR c = out[i], next = i + 1 < n ? out[i + 1] : 0;
+    out[i] = c == '?' ? '>' : c == '.' && (next == '?' || next == '*' || next == 0) ? '"' : c == '*' && next == '.' ? '<' : c;
+  }
+  out[n] = 0;
+  return (USHORT)n;
+}
 
 /* Is this the name of a DOS device (NUL, CON, PRN, AUX, COM1..9, LPT1..9, with or without an extension)? */
 static BOOL is_dos_device_name(const WCHAR *name) {
@@ -4325,8 +4352,8 @@ static const BYTE *find_record(FindState *f) {
     if (f->finished) { set_error(ERROR_NO_MORE_FILES); return NULL; }
     IO_STATUS_BLOCK iosb;
     UNICODE_STRING pattern;
-    pattern.Buffer = f->pattern;
-    pattern.Length = (USHORT)(wcslen(f->pattern) * 2);
+    pattern.Buffer = f->expression;
+    pattern.Length = (USHORT)(f->expression_length * 2);
     pattern.MaximumLength = pattern.Length + 2;
     const NTSTATUS status = NtQueryDirectoryFile(f->directory, NULL, NULL, NULL, &iosb, f->buffer, sizeof(f->buffer), 3, FALSE, f->started ? NULL : &pattern, !f->started);
     f->started = TRUE;
@@ -4380,6 +4407,7 @@ static HANDLE find_first_impl(LPCWSTR path, LPWIN32_FIND_DATAW data, int expand)
   if (pattern_length >= MAX_PATH) { RtlFreeHeap(heap(), 0, f); set_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
   memcpy(f->pattern, path + cut, pattern_length * 2);
   f->pattern[pattern_length] = 0;
+  f->expression_length = dos_pattern_expression(f->pattern, f->expression);
   if (split > 3) --split;      /* the directory without its trailing backslash, except the root */
   full[split] = 0;
   WCHAR buffer[PATH_CHARS + 8];

@@ -777,6 +777,10 @@ static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *segments, DWORD byte
     at.QuadPart = offset.QuadPart + done;
     iosb.Information = 0;
     status = write ? NtWriteFile(h, NULL, NULL, NULL, &iosb, segments->Buffer, n, &at, NULL) : NtReadFile(h, NULL, NULL, NULL, &iosb, segments->Buffer, n, &at, NULL);
+    if (status == STATUS_PENDING) {      /* (the handle is one for overlapped calls: the piece ends later, and signals the file when it does) */
+      NtWaitForSingleObject(h, FALSE, NULL);
+      status = iosb.Status;
+    }
     if (!NT_SUCCESS(status)) break;
     done += (DWORD)iosb.Information;
     if (iosb.Information < n) break;
