@@ -640,7 +640,7 @@ typedef struct { WORD Group; BYTE Number, Reserved; } PROCESSOR_NUMBER_;
 EXPORT BOOL WINAPI GetNumaProcessorNodeEx(PROCESSOR_NUMBER_ *processor, USHORT *node) {
   SYSTEM_INFO si;
   GetSystemInfo(&si);
-  if (processor->Group != 0 || processor->Number >= si.dwNumberOfProcessors || processor->Number >= 64) { *node = 0xFFFF; set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+  if (processor->Group != 0 || processor->Reserved != 0 || processor->Number >= si.dwNumberOfProcessors || processor->Number >= 64) { *node = 0xFFFF; set_error(ERROR_INVALID_PARAMETER); return FALSE; }
   *node = 0;
   return TRUE;
 }

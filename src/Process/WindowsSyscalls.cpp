@@ -202,8 +202,39 @@ class WindowsSyscalls final : public ISyscallInterface {
   uint64_t dispatch(Process& process, const SyscallRequest& r) const override {
     windowsabi::io_reap_if_needed(process);
     const uint64_t result = dispatch_service(process, r);
+    count_io(process, r, result);
     windowsabi::io_reap_if_needed(process);
     return result;
+  }
+
+  // The I/O counters of the program (ProcessIoCounters): a read, a write, or another request of a file or device (its information, a control code, a directory,
+  // a lock, a flush, an open). The bytes are those of a read or write that completed at the call (its IO_STATUS_BLOCK.Information).
+  static void count_io(Process& process, const SyscallRequest& r, uint64_t result) {
+    if (r.number > 0xFFFFFFFFu) [[unlikely]] return;
+    Process::IoCounters& io = process.io_counters;
+    const bool read = static_cast<WindowsSyscallNumber>(r.number) == WindowsSyscallNumber::NtReadFile;
+    switch (static_cast<WindowsSyscallNumber>(r.number)) {
+      case WindowsSyscallNumber::NtReadFile:
+      case WindowsSyscallNumber::NtWriteFile: {
+        Process::count(read ? io.read_operations : io.write_operations, 1);
+        uint64_t moved = 0;
+        if (uint32_t(result) == 0 && r.args[4] != 0 && process.read_user_u64(r.args[4] + 8, &moved)) Process::count(read ? io.read_bytes : io.write_bytes, moved);
+        return;
+      }
+      case WindowsSyscallNumber::NtDeviceIoControlFile:
+      case WindowsSyscallNumber::NtFsControlFile: {      // (the bytes a control request returned: its IO_STATUS_BLOCK, the fifth argument as for a read)
+        Process::count(io.other_operations, 1);
+        uint64_t moved = 0;
+        if (uint32_t(result) == 0 && r.args[4] != 0 && process.read_user_u64(r.args[4] + 8, &moved)) Process::count(io.other_bytes, moved);
+        return;
+      }
+      case WindowsSyscallNumber::NtCreateFile: case WindowsSyscallNumber::NtOpenFile: case WindowsSyscallNumber::NtQueryInformationFile:
+      case WindowsSyscallNumber::NtSetInformationFile: case WindowsSyscallNumber::NtQueryDirectoryFile: case WindowsSyscallNumber::NtQueryVolumeInformationFile:
+      case WindowsSyscallNumber::NtFlushBuffersFile: case WindowsSyscallNumber::NtLockFile: case WindowsSyscallNumber::NtUnlockFile: case WindowsSyscallNumber::NtNotifyChangeDirectoryFile:
+        Process::count(io.other_operations, 1);
+        return;
+      default: return;
+    }
   }
 
   uint64_t dispatch_service(Process& process, const SyscallRequest& r) const {
@@ -416,9 +447,14 @@ class WindowsSyscalls final : public ISyscallInterface {
       case WindowsSyscallNumber::NtRaiseHardError: return windowsabi::nt_raise_hard_error(process, r);
       case WindowsSyscallNumber::NtMakeTemporaryObject: return windowsabi::nt_make_object_temporary(process, r);
       case WindowsSyscallNumber::NtMakePermanentObject: return windowsabi::nt_make_object_permanent(process, r);
-      case WindowsSyscallNumber::NtSetSystemTime: case WindowsSyscallNumber::NtSetSystemInformation: case WindowsSyscallNumber::NtLoadDriver: case WindowsSyscallNumber::NtUnloadDriver:
+      case WindowsSyscallNumber::NtSetSystemInformation: return windowsabi::nt_set_system_information(process, r);
+      // NtSetLdtEntries: x64 Windows has no local descriptor tables, for 64-bit programs or WoW64 ones, and says STATUS_NOT_IMPLEMENTED; so does this OS.
+      case WindowsSyscallNumber::NtSetLdtEntries: return 0xC0000002u;
+      // NtSystemDebugControl talks to the kernel debugger; there is none attached to this kernel: STATUS_DEBUGGER_INACTIVE, as Windows answers then.
+      case WindowsSyscallNumber::NtSystemDebugControl: return 0xC0000354u;
+      case WindowsSyscallNumber::NtSetSystemTime: case WindowsSyscallNumber::NtLoadDriver: case WindowsSyscallNumber::NtUnloadDriver:
       case WindowsSyscallNumber::NtInitiatePowerAction: case WindowsSyscallNumber::NtSetSystemPowerState:
-      case WindowsSyscallNumber::NtCreatePagingFile: case WindowsSyscallNumber::NtSystemDebugControl: case WindowsSyscallNumber::NtSetLdtEntries:
+      case WindowsSyscallNumber::NtCreatePagingFile:
         return windowsabi::nt_privilege_not_held(process, r);
       case WindowsSyscallNumber::NtCreatePort: case WindowsSyscallNumber::NtCreateWaitablePort: return windowsabi::nt_create_port(process, r);
       case WindowsSyscallNumber::NtConnectPort: return windowsabi::nt_connect_port(process, r, false);

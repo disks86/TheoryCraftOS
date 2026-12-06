@@ -104,9 +104,35 @@ static NTSTATUS wrap_check_extended(const EXTENDED_PARAMETER_ *parameters, ULONG
   for (ULONG i = 0; i < count; ++i) if ((parameters[i].type & 0xFF) < 1 || (parameters[i].type & 0xFF) > 8) return STATUS_INVALID_PARAMETER;
   return STATUS_SUCCESS;
 }
+/* The machine of an image section (SectionImageInformation; the kernel answers in its 64-bit layout, Machine at 0x30). */
+#ifndef __i386__
+NTSTATUS NTAPI NtQuerySection(HANDLE section, ULONG information_class, PVOID buffer, SIZE_T length, PSIZE_T returned);
+#endif
+static NTSTATUS wrap_section_machine(HANDLE section, USHORT *machine) {
+  BYTE info[64];
+#ifdef __i386__
+  ULONG64 v[5] = {(ULONG64)(ULONG_PTR)section, 1 /* SectionImageInformation */, (ULONG64)(ULONG_PTR)info, sizeof(info), 0};
+  const NTSTATUS status = (NTSTATUS)wow_service(NT_SERVICE_NtQuerySection, v);
+#else
+  const NTSTATUS status = NtQuerySection(section, 1 /* SectionImageInformation */, info, sizeof(info), NULL);
+#endif
+  if (NT_SUCCESS(status)) *machine = *(const USHORT *)(info + 0x30);
+  return status;
+}
+/* MemExtendedParameterImageMachine (6) names the machine the caller wants an image section mapped for: it has to be the image's own (any other is
+ * STATUS_NOT_SUPPORTED, as on Windows, which has no other view of one image). Without it, or with 0, the view is the plain one. */
 EXPORT NTSTATUS NTAPI NtMapViewOfSectionEx(HANDLE section, HANDLE process, PVOID *base, PLARGE_INTEGER offset, PSIZE_T size, ULONG type, ULONG protect, EXTENDED_PARAMETER_ *parameters, ULONG count) {
   NTSTATUS status = wrap_check_extended(parameters, count);
   if (!NT_SUCCESS(status)) return status;
+  USHORT wanted = 0;
+  for (ULONG i = 0; i < count; ++i) if ((parameters[i].type & 0xFF) == 6) wanted = (USHORT)parameters[i].value;
+  if (wanted) {
+    USHORT machine = 0;
+    status = wrap_section_machine(section, &machine);
+    if (status == (NTSTATUS)0xC0000049 /* STATUS_SECTION_NOT_IMAGE */) return STATUS_INVALID_PARAMETER;      /* (a machine only means something for an image) */
+    if (!NT_SUCCESS(status)) return status;
+    if (machine != wanted) return (NTSTATUS)0xC00000BB;      /* STATUS_NOT_SUPPORTED */
+  }
   return NtMapViewOfSection(section, process, base, 0, 0, offset, size, 1 /* ViewShare */, type, protect);
 }
 EXPORT NTSTATUS NTAPI NtUnmapViewOfSectionEx(HANDLE process, PVOID base, ULONG flags) {

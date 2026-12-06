@@ -321,6 +321,7 @@ uint32_t nt_power_information(Process& p, const SyscallRequest& r) {
     case 11: {      // ProcessorInformation: one PROCESSOR_POWER_INFORMATION (Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState) per logical processor
       const uint32_t cpus = p.runtime() ? p.runtime()->processor_count() : 1;
       if (capacity < cpus * 24) return kBufferTooSmall;
+      if (out == 0) [[unlikely]] return kInvalidParameter;      // (no buffer for the records)
       for (uint32_t i = 0; i < cpus; ++i) {
         const uint32_t record[6] = {i, 2000, 2000, 2000, 0, 0};
         uint8_t raw[24];

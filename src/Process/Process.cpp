@@ -203,6 +203,7 @@ void Process::register_main_thread(uint64_t id, uint64_t teb) {
   if (!t) return;
   t->started = true;
   t->teb = teb;
+  for (uint32_t i = 0; i < 8; ++i) t->start_address |= uint64_t{image_information_[i]} << (8 * i);      // the image's entry point (SECTION_IMAGE_INFORMATION.TransferAddress), what Windows reports as its Win32 start address
 }
 
 Process::ThreadRecord* Process::find_thread(uint64_t id) {

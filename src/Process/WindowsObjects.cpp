@@ -559,6 +559,17 @@ uint32_t wait_for(Process& p, const Waitable* items, uint32_t count, bool all, u
 
 }  // namespace
 
+// The rights a handle holds: those of its kind it was not denied, or for a file or directory what it was opened for (SystemHandleInformation lists them).
+uint32_t handle_granted_access(Process& p, uint64_t slot) {
+  const DescriptorKind kind = p.files().kind(slot);
+  KindAccess rights;
+  if (!kind_access(kind, &rights)) return 0x001F0FFFu & ~p.files().denied_access(slot);
+  uint32_t granted = rights.valid & ~p.files().denied_access(slot);
+  if (kind == DescriptorKind::File || kind == DescriptorKind::Directory) if (const OpenObject* opened = p.files().object(slot)) if (opened->granted_access != 0xFFFFFFFFu && !(opened->granted_access & 0x02000000u))
+    granted = rights.mapping.map(opened->granted_access) & rights.valid & ~p.files().denied_access(slot);      // (MAXIMUM_ALLOWED: everything the kind has)
+  return granted;
+}
+
 // Ports (WindowsPorts.cpp). A port is an object of the manager like the others; these three make one by its OBJECT_ATTRIBUTES, find one by a UNICODE_STRING name, and give
 // the process a handle for an object it holds a reference of.
 uint32_t port_create_object(Process& p, uint64_t handle_at, uint64_t attributes, uint32_t* id) {

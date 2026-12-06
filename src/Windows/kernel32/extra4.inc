@@ -341,7 +341,7 @@ static ULONGLONG numa_mask(void) {
 }
 EXPORT BOOL WINAPI GetNumaNodeProcessorMask(UCHAR node, PULONGLONG mask) {
   if (!mask) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
-  if (node != 0) { *mask = 0; set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+  if (node != 0) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }      /* (the mask is left as it was) */
   *mask = numa_mask();
   return TRUE;
 }

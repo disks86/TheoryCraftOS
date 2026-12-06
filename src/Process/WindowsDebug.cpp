@@ -56,6 +56,28 @@ struct Attached { bool used = false; uint64_t pid = 0; uint32_t object = 0; bool
 DebugObject g_objects[kMaxObjects];
 uint64_t g_pending_kills[kMaxAttached];      // programs whose debugger is gone and asked for them to end with it (guarded like the rest; ended later, see debug_drain_kills)
 Attached g_attached[kMaxAttached];
+// The programs whose debugger does not debug the programs they start (EPROCESS.NoDebugInherit: DEBUG_ONLY_THIS_PROCESS, an attach to a running program, or
+// ProcessDebugFlags set to 0). As on Windows it outlasts the attachment and the program's end (a handle to an ended program still answers); an id given to
+// a new program starts it afresh (debug_forget_process). When the table is full the oldest entry makes room. Guarded like the rest.
+constexpr uint32_t kMaxNoInherit = 64;
+uint64_t g_no_inherit[kMaxNoInherit];
+uint32_t g_no_inherit_next = 0;      // (the slot the next entry takes when none is free)
+void set_no_inherit_locked(uint64_t pid, bool no_inherit) {
+  uint64_t* free_slot = nullptr;
+  for (uint64_t& entry : g_no_inherit) {
+    if (entry == pid) {
+      if (!no_inherit) entry = 0;
+      return;
+    }
+    if (entry == 0 && !free_slot) free_slot = &entry;
+  }
+  if (!no_inherit) return;
+  if (!free_slot) {
+    free_slot = &g_no_inherit[g_no_inherit_next];
+    g_no_inherit_next = (g_no_inherit_next + 1) % kMaxNoInherit;
+  }
+  *free_slot = pid;
+}
 struct ThreadRef { uint64_t pid = 0, tid = 0; bool gated = false; };
 constexpr uint32_t kMaxResumes = 128;
 ThreadRef g_pending_resumes[kMaxResumes];      // threads held for an event that went with its debug object (guarded like the rest; resumed later, see debug_drain_kills)
@@ -264,6 +286,7 @@ uint32_t attach(Process& p, DebugObject* debug_object_unused, uint32_t object_id
   if (status == kSuccess && !slot) status = kNoResources;
   if (status == kSuccess) {
     slot->used = true; slot->pid = pid; slot->object = object_id; slot->children = children;
+    set_no_inherit_locked(pid, !children);
     if (Event* e = post_locked(*o, kStateCreateProcess, pid, snapshot->main_thread, false)) { e->base = snapshot->base; e->start = snapshot->start; e->suspended = held_main; held_main = false; }
     // ntdll first, then the threads, then the other libraries
     for (uint32_t i = 0; i < snapshot->module_count; ++i) {
@@ -354,6 +377,25 @@ uint32_t debug_object_of(uint64_t pid) {
   return id;
 }
 
+// ProcessDebugObjectHandle: a new handle in the calling process to the debug object the program is attached to, or 0 if none is.
+uint64_t debug_object_handle(Process& p, uint64_t pid) {
+  ObjectManager* objects = system_objects();
+  if (!objects) return 0;
+  const uint32_t id = debug_object_of(pid);
+  if (id == 0) return 0;
+  objects->add_ref(id);      // (taken before the check below: if the object went in between, the id may name another object, and the reference is given back)
+  if (debug_object_of(pid) != id) [[unlikely]] {
+    objects->release(id);
+    return 0;
+  }
+  const int64_t slot = p.files().open_token(DescriptorKind::DebugObject, id);
+  if (slot < 0) [[unlikely]] {
+    objects->release(id);
+    return 0;
+  }
+  return (uint64_t(slot) + 1) * 4;
+}
+
 bool debug_wants_child(uint64_t parent_pid) {
   ObjectManager* objects = system_objects();
   if (!objects) return false;
@@ -368,7 +410,17 @@ void debug_set_inherit(uint64_t pid, bool inherit) {
   if (!objects) return;
   objects->sync().lock();
   if (Attached* a = attachment_of(pid)) a->children = inherit;
+  set_no_inherit_locked(pid, !inherit);
   objects->sync().unlock();
+}
+bool debug_inherits(uint64_t pid) {
+  ObjectManager* objects = system_objects();
+  if (!objects) return true;
+  objects->sync().lock();
+  bool inherits = true;
+  for (const uint64_t entry : g_no_inherit) inherits = inherits && entry != pid;
+  objects->sync().unlock();
+  return inherits;
 }
 uint32_t debug_attach_child(Process& parent, uint64_t child_pid) {
   ObjectManager* objects = system_objects();
@@ -452,6 +504,13 @@ void debug_process_exited(uint64_t pid, uint32_t code) {
   }
   if (a) *a = Attached();
   sync.unlock();
+}
+void debug_forget_process(uint64_t pid) {
+  ObjectManager* objects = system_objects();
+  if (!objects) return;
+  objects->sync().lock();
+  set_no_inherit_locked(pid, false);
+  objects->sync().unlock();
 }
 
 uint32_t nt_debug_active_process(Process& p, const SyscallRequest& r) {
@@ -538,11 +597,17 @@ uint32_t nt_wait_for_debug_event(Process& p, const SyscallRequest& r) {
   Event copy;
   const uint32_t waited = wait_until(p, timeout, [&]() -> uint64_t {
     if (!o->used) return kInvalidHandle;
-    for (Event& e : o->events) if (e.used && e.delivered && !e.continued) return kPending;      // (the next one is not reported until this one is continued)
+    // As on Windows, a program's next event is not reported until the debugger has continued the one of that program it was given (the events of other
+    // programs are: a debugger that never continued a program's last event, its exit, still gets the next program's).
+    auto waits_for_continue = [&](uint64_t pid) {
+      for (const Event& e : o->events) if (e.used && e.delivered && !e.continued && e.pid == pid) return true;
+      return false;
+    };
     Event* next = nullptr;
     for (Event& e : o->events) {
       if (!e.used || e.delivered || e.orphan) continue;
       if (e.deferred && e.hold) continue;
+      if (waits_for_continue(e.pid)) continue;
       if (!next || e.seq < next->seq) next = &e;
     }
     // (an event is also not reported before an older held back event of its thread)
@@ -591,18 +656,23 @@ uint32_t nt_debug_continue(Process& p, const SyscallRequest& r) {
   return status;
 }
 
+// The class and the length are checked before the handle, as on Windows: any class but DebugObjectKillProcessOnExitInformation (1) is
+// STATUS_INVALID_PARAMETER, and a length other than a ULONG's is STATUS_INFO_LENGTH_MISMATCH with the length wanted in ReturnLength.
 uint32_t nt_set_information_debug_object(Process& p, const SyscallRequest& r) {
+  uint64_t returned = 0;
+  if (!argument(p, r, 4, &returned)) [[unlikely]] return kAccessViolation;
+  if (uint32_t(r.args[1]) != 1) [[unlikely]] return kInvalidParameter;
+  if ((r.args[3] & 0xFFFFFFFFu) != 4) [[unlikely]] {
+    if (returned != 0 && !p.write_user_u32(returned, 4)) [[unlikely]] return kAccessViolation;
+    return kInfoLengthMismatch;
+  }
   uint32_t status = kSuccess;
   DebugObject* o = object_of_handle(p, r.args[0], &status);
-  if (!o) return status;
-  uint64_t returned = 0;
-  if (!argument(p, r, 4, &returned)) return kAccessViolation;
-  if (uint32_t(r.args[1]) != 1) return kInvalidInfoClass;
-  if ((r.args[3] & 0xFFFFFFFFu) != 4) return kInfoLengthMismatch;
+  if (!o) [[unlikely]] return status;
   uint8_t raw[4] = {};
-  if (!p.read_user(r.args[2], ByteView(raw, 4))) return kAccessViolation;
+  if (!p.read_user(r.args[2], ByteView(raw, 4))) [[unlikely]] return kAccessViolation;
   const uint32_t flags = raw[0] | (uint32_t{raw[1]} << 8) | (uint32_t{raw[2]} << 16) | (uint32_t{raw[3]} << 24);
-  if (flags & ~uint32_t{1}) return kInvalidParameter;
+  if (flags & ~uint32_t{1}) [[unlikely]] return kInvalidParameter;
   ObjectManager* objects = system_objects();
   objects->sync().lock();
   o->flags = (o->flags & ~uint32_t{1}) | flags;

@@ -91,6 +91,8 @@ uint32_t nt_flush_virtual_memory(Process& p, const SyscallRequest& r);
 // NtQueryObject(Handle, Class, Buffer, Length, ReturnLength) and NtSetInformationObject(Handle, Class, Buffer, Length): basic information, the type name and the
 // handle flags (inherit, protect from close).
 uint32_t nt_query_object(Process& p, const SyscallRequest& r);
+// The access rights the handle in `slot` holds (what NtQueryObject's basic information and SystemHandleInformation report).
+uint32_t handle_granted_access(Process& p, uint64_t slot);
 uint32_t nt_set_information_object(Process& p, const SyscallRequest& r);
 // NtCompareObjects(First, Second): STATUS_SUCCESS if the two handles are of the same object, STATUS_NOT_SAME_OBJECT if not.
 uint32_t nt_compare_objects(Process& p, const SyscallRequest& r);

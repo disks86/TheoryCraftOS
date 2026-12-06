@@ -42,6 +42,8 @@ void debug_note_created(uint32_t object, uint32_t flags);
 void debug_object_freed_locked(uint32_t object);
 // The debug object (id of the object manager's object) a process is attached to, 0 if none.
 uint32_t debug_object_of(uint64_t pid);
+// A new handle in the calling process to that debug object (ProcessDebugObjectHandle), 0 if the program is not debugged or no handle could be made.
+uint64_t debug_object_handle(Process& p, uint64_t pid);
 void debug_drain_kills(IProcessRuntime* runtime);
 // The CONTEXT (address in the program) of a thread that waits for the debugger at an exception.
 bool debug_stopped_context(uint64_t pid, uint64_t tid, uint64_t* address);
@@ -55,6 +57,11 @@ void debug_process_exited(uint64_t pid, uint32_t code);
 // A program that is debugged (with its children) starts another: does the child have to be attached (and so started suspended)? Then attach it.
 bool debug_wants_child(uint64_t parent_pid);
 void debug_set_inherit(uint64_t pid, bool inherit);
+// ProcessDebugFlags: whether a debugger of the program would debug the programs it starts (TRUE unless DEBUG_ONLY_THIS_PROCESS, an attach to the running program
+// or the flag set to 0 said otherwise).
+bool debug_inherits(uint64_t pid);
+// A new program got the id `pid`: what was kept about an earlier program with that id (its ProcessDebugFlags) is forgotten.
+void debug_forget_process(uint64_t pid);
 uint32_t debug_attach_child(Process& parent, uint64_t child_pid);
 
 }  // namespace process::windowsabi

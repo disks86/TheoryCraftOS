@@ -334,14 +334,127 @@ EXPORT NTSTATUS NTAPI RtlGetLengthWithoutLastFullDosOrNtPathElement(ULONG flags,
 
 /* ---- machines, odds and ends ---- */
 
-EXPORT USHORT NTAPI RtlWow64GetCurrentMachine(void) { return 0x8664; }
+/* The machines come from SystemSupportedProcessorArchitectures (181), as on Windows: one SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES_INFORMATION (a ULONG: Machine in
+ * the low 16 bits, then KernelMode, UserMode, Native, Process, WoW64Container) per machine, ended by 0. */
+#define ARCH_KERNEL_MODE (1u << 16)
+#define ARCH_NATIVE (1u << 18)
+#define ARCH_PROCESS (1u << 19)
+#define ARCH_WOW64_CONTAINER (1u << 20)
+static NTSTATUS supported_architectures(HANDLE process, ULONG *machines, ULONG capacity) {
+  memset(machines, 0, capacity * sizeof(ULONG));
+  ULONG returned = 0;
+  return NtQuerySystemInformationEx(181 /* SystemSupportedProcessorArchitectures */, &process, sizeof(process), machines, (capacity - 1) * sizeof(ULONG), &returned);
+}
 EXPORT NTSTATUS NTAPI RtlWow64GetProcessMachines(HANDLE process, USHORT *process_machine, USHORT *native_machine) {
-  (void)process;
-  if (process_machine) *process_machine = 0;
-  if (native_machine) *native_machine = 0x8664;
+  ULONG machines[9];
+  const NTSTATUS status = supported_architectures(process, machines, 9);
+  if (!NT_SUCCESS(status)) return status;
+  USHORT current = 0, native = 0;
+  for (ULONG i = 0; machines[i]; i++) {
+    if (machines[i] & ARCH_NATIVE) native = (USHORT)machines[i];
+    else if (machines[i] & ARCH_PROCESS) current = (USHORT)machines[i];      /* (0 for a process of the native machine) */
+  }
+  if (process_machine) *process_machine = current;
+  if (native_machine) *native_machine = native;
   return STATUS_SUCCESS;
 }
-EXPORT BOOLEAN NTAPI RtlWow64IsWowGuestMachineSupported(USHORT machine, BOOLEAN *supported) { (void)machine; if (supported) *supported = FALSE; return TRUE; }
+EXPORT USHORT NTAPI RtlWow64GetCurrentMachine(void) {
+  USHORT current = 0, native = 0;
+  RtlWow64GetProcessMachines(NtCurrentProcess(), &current, &native);
+  return current ? current : native;
+}
+EXPORT NTSTATUS NTAPI RtlWow64IsWowGuestMachineSupported(USHORT machine, BOOLEAN *supported) {
+  ULONG machines[9];
+  const NTSTATUS status = supported_architectures(NULL, machines, 9);
+  if (!NT_SUCCESS(status)) return status;
+  BOOLEAN found = FALSE;
+  for (ULONG i = 0; machines[i]; i++) {
+    if (machines[i] & (ARCH_KERNEL_MODE | ARCH_NATIVE)) continue;
+    if ((USHORT)machines[i] == machine && (machines[i] & ARCH_WOW64_CONTAINER)) found = TRUE;
+  }
+  *supported = found;
+  return STATUS_SUCCESS;
+}
+/* ---- the cross-process work lists (WOW64INFO.CrossProcessWorkList): the requests an emulator's other process leaves for it (memory allocated, freed, protected,
+ * written; code to flush). Each list is a header - the offset of its first entry from the header (0: empty; the top bit asks for a heavy flush) and a counter
+ * that every change increments, so a compare-and-swap of the whole 64-bit header cannot be fooled by an entry taken and put back - and entries chained by the
+ * offsets of the next one. The changes are lock-free: the processes share the list. ---- */
+typedef struct { UINT next, id; ULONGLONG addr, size; UINT args[4]; } CROSS_PROCESS_WORK_ENTRY_;
+typedef union { struct { UINT first, counter; } s; volatile LONGLONG hdr; } CROSS_PROCESS_WORK_HDR_;
+#define CROSS_PROCESS_LIST_FLUSH_ 0x80000000u
+static CROSS_PROCESS_WORK_ENTRY_ *cross_process_entry(CROSS_PROCESS_WORK_HDR_ *list, UINT pos) {
+  return (CROSS_PROCESS_WORK_ENTRY_ *)((char *)list + (pos & ~CROSS_PROCESS_LIST_FLUSH_));
+}
+static BOOLEAN cross_process_swap(CROSS_PROCESS_WORK_HDR_ *list, CROSS_PROCESS_WORK_HDR_ expected, CROSS_PROCESS_WORK_HDR_ desired) {
+  LONGLONG seen = expected.hdr;
+  return __atomic_compare_exchange_n(&list->hdr, &seen, desired.hdr, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+/* Takes the whole work list, in the order it was queued; *flush tells whether a heavy flush was asked for. */
+EXPORT CROSS_PROCESS_WORK_ENTRY_ *NTAPI RtlWow64PopAllCrossProcessWorkFromWorkList(CROSS_PROCESS_WORK_HDR_ *list, BOOLEAN *flush) {
+  CROSS_PROCESS_WORK_HDR_ prev, next;
+  for (;;) {
+    prev.hdr = __atomic_load_n(&list->hdr, __ATOMIC_ACQUIRE);
+    if (!prev.s.first) break;
+    next.s.first = 0;
+    next.s.counter = prev.s.counter + 1;
+    if (cross_process_swap(list, prev, next)) break;
+  }
+  *flush = (prev.s.first & CROSS_PROCESS_LIST_FLUSH_) != 0;
+  UINT pos = prev.s.first & ~CROSS_PROCESS_LIST_FLUSH_, back = 0;
+  if (!pos) return NULL;
+  for (;;) {      /* the list was pushed newest first: turned around, the oldest comes first */
+    CROSS_PROCESS_WORK_ENTRY_ *entry = cross_process_entry(list, pos);
+    const UINT after = entry->next;
+    entry->next = back;
+    if (!after) return entry;
+    back = pos;
+    pos = after;
+  }
+}
+EXPORT CROSS_PROCESS_WORK_ENTRY_ *NTAPI RtlWow64PopCrossProcessWorkFromFreeList(CROSS_PROCESS_WORK_HDR_ *list) {
+  CROSS_PROCESS_WORK_HDR_ prev, next;
+  CROSS_PROCESS_WORK_ENTRY_ *entry;
+  do {
+    prev.hdr = __atomic_load_n(&list->hdr, __ATOMIC_ACQUIRE);
+    if (!prev.s.first) return NULL;
+    entry = cross_process_entry(list, prev.s.first);
+    next.s.first = entry->next;
+    next.s.counter = prev.s.counter + 1;
+  } while (!cross_process_swap(list, prev, next));
+  entry->next = 0;
+  return entry;
+}
+EXPORT BOOLEAN NTAPI RtlWow64PushCrossProcessWorkOntoFreeList(CROSS_PROCESS_WORK_HDR_ *list, CROSS_PROCESS_WORK_ENTRY_ *entry) {
+  CROSS_PROCESS_WORK_HDR_ prev, next;
+  do {
+    prev.hdr = __atomic_load_n(&list->hdr, __ATOMIC_ACQUIRE);
+    entry->next = prev.s.first;
+    next.s.first = (UINT)((char *)entry - (char *)list);
+    next.s.counter = prev.s.counter + 1;
+  } while (!cross_process_swap(list, prev, next));
+  return TRUE;
+}
+/* Queues a request (a heavy flush that was asked for stays asked for). The third argument is not documented; Windows sets it to NULL. */
+EXPORT BOOLEAN NTAPI RtlWow64PushCrossProcessWorkOntoWorkList(CROSS_PROCESS_WORK_HDR_ *list, CROSS_PROCESS_WORK_ENTRY_ *entry, void **unknown) {
+  CROSS_PROCESS_WORK_HDR_ prev, next;
+  *unknown = NULL;
+  do {
+    prev.hdr = __atomic_load_n(&list->hdr, __ATOMIC_ACQUIRE);
+    entry->next = prev.s.first & ~CROSS_PROCESS_LIST_FLUSH_;
+    next.s.first = (UINT)((char *)entry - (char *)list) | (prev.s.first & CROSS_PROCESS_LIST_FLUSH_);
+    next.s.counter = prev.s.counter + 1;
+  } while (!cross_process_swap(list, prev, next));
+  return TRUE;
+}
+EXPORT BOOLEAN NTAPI RtlWow64RequestCrossProcessHeavyFlush(CROSS_PROCESS_WORK_HDR_ *list) {
+  CROSS_PROCESS_WORK_HDR_ prev, next;
+  do {
+    prev.hdr = __atomic_load_n(&list->hdr, __ATOMIC_ACQUIRE);
+    next.s.first = prev.s.first | CROSS_PROCESS_LIST_FLUSH_;
+    next.s.counter = prev.s.counter + 1;
+  } while (!cross_process_swap(list, prev, next));
+  return TRUE;
+}
 EXPORT NTSTATUS NTAPI RtlWow64EnableFsRedirection(BOOLEAN enable) { (void)enable; return STATUS_SUCCESS; }
 EXPORT NTSTATUS NTAPI RtlWow64EnableFsRedirectionEx(PVOID disable, PVOID *old) { (void)disable; if (old) *old = NULL; return STATUS_SUCCESS; }
 
@@ -520,4 +633,128 @@ EXPORT void NTAPI RtlGetUnloadEventTraceEx(PULONG *element_size, PULONG *element
   if (element_size) *element_size = &g_unload_trace_size;
   if (element_count) *element_count = &g_unload_trace_count;
   if (event_trace) *event_trace = &g_unload_trace_pointer;      /* (a pointer to the pointer: the table may be moved while a reader looks) */
+}
+
+/* ---- DbgUiConvertStateChangeStructure(Ex) ------------------------------------------------------------------------------------------------------------------------
+ * The DEBUG_EVENT of the debugger API made from the DBGUI_WAIT_STATE_CHANGE NtWaitForDebugEvent gives (both laid out with this build's pointer size, as on
+ * Windows). The process and thread ids are always written; DbgIdle, DbgReplyPending and any state that is not one of the event states are then
+ * STATUS_UNSUCCESSFUL with the rest of the event left as it was. Otherwise the event's own fields are written; fields the state does not carry are left alone, as Windows leaves them. lpThreadLocalBase of a new thread or process
+ * is the thread's TEB, read through the thread handle the state carries (NULL when that handle gives no ThreadBasicInformation). A DBG_PRINTEXCEPTION_C
+ * exception is an OUTPUT_DEBUG_STRING_EVENT and a DBG_RIPEXCEPTION a RIP_EVENT; the Ex form also makes the wide DBG_PRINTEXCEPTION_WIDE_C of OutputDebugStringW a
+ * Unicode OUTPUT_DEBUG_STRING_EVENT, which the older form reports as the exception it is. */
+typedef struct { HANDLE HandleToThread; struct { PVOID SubSystemKey; PVOID StartAddress; } NewThread; } TCOS_DBGUI_CREATE_THREAD;
+typedef struct {
+  HANDLE HandleToProcess, HandleToThread;
+  struct { PVOID SubSystemKey; HANDLE FileHandle; PVOID BaseOfImage; ULONG DebugInfoFileOffset, DebugInfoSize; struct { PVOID SubSystemKey; PVOID StartAddress; } InitialThread; } NewProcess;
+} TCOS_DBGUI_CREATE_PROCESS;
+typedef struct { HANDLE FileHandle; PVOID BaseOfDll; ULONG DebugInfoFileOffset, DebugInfoSize; PVOID NamePointer; } TCOS_DBGUI_LOAD_DLL;
+typedef struct {
+  ULONG NewState;
+  struct { HANDLE UniqueProcess, UniqueThread; } AppClientId;
+  union {
+    struct { EXCEPTION_RECORD ExceptionRecord; ULONG FirstChance; } Exception;
+    TCOS_DBGUI_CREATE_THREAD CreateThread;
+    TCOS_DBGUI_CREATE_PROCESS CreateProcessInfo;
+    struct { NTSTATUS ExitStatus; } ExitThread, ExitProcess;
+    TCOS_DBGUI_LOAD_DLL LoadDll;
+    struct { PVOID BaseAddress; } UnloadDll;
+  } StateInfo;
+} TCOS_DBGUI_WAIT_STATE_CHANGE;
+typedef struct {
+  DWORD dwDebugEventCode, dwProcessId, dwThreadId;
+  union {
+    struct { EXCEPTION_RECORD ExceptionRecord; DWORD dwFirstChance; } Exception;
+    struct { HANDLE hThread; LPVOID lpThreadLocalBase; LPVOID lpStartAddress; } CreateThread;
+    struct { HANDLE hFile, hProcess, hThread; LPVOID lpBaseOfImage; DWORD dwDebugInfoFileOffset, nDebugInfoSize; LPVOID lpThreadLocalBase, lpStartAddress, lpImageName; WORD fUnicode; } CreateProcessInfo;
+    struct { DWORD dwExitCode; } ExitThread, ExitProcess;
+    struct { HANDLE hFile; LPVOID lpBaseOfDll; DWORD dwDebugInfoFileOffset, nDebugInfoSize; LPVOID lpImageName; WORD fUnicode; } LoadDll;
+    struct { LPVOID lpBaseOfDll; } UnloadDll;
+    struct { LPSTR lpDebugStringData; WORD fUnicode, nDebugStringLength; } DebugString;
+    struct { DWORD dwError, dwType; } RipInfo;
+  } u;
+} TCOS_DBG_DEBUG_EVENT;
+
+static PVOID debug_thread_teb(HANDLE thread) {
+  struct { NTSTATUS ExitStatus; PVOID TebBaseAddress; ULONG_PTR UniqueProcess, UniqueThread; ULONG_PTR AffinityMask; LONG Priority, BasePriority; } basic;
+  if (!NT_SUCCESS(NtQueryInformationThread(thread, 0 /* ThreadBasicInformation */, &basic, sizeof(basic), NULL))) return NULL;
+  return basic.TebBaseAddress;
+}
+
+static NTSTATUS convert_state_change(const TCOS_DBGUI_WAIT_STATE_CHANGE *state, TCOS_DBG_DEBUG_EVENT *event, BOOL wide_strings) {
+  event->dwProcessId = (DWORD)(ULONG_PTR)state->AppClientId.UniqueProcess;      /* (written for every state, the failing ones too, as Windows does) */
+  event->dwThreadId = (DWORD)(ULONG_PTR)state->AppClientId.UniqueThread;
+  switch (state->NewState) {
+    case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 10: break;      /* DbgCreateThread .. DbgUnloadDll */
+    default: return (NTSTATUS)0xC0000001u;      /* DbgIdle, DbgReplyPending, unknown: STATUS_UNSUCCESSFUL */
+  }
+  switch (state->NewState) {
+    case 2:      /* DbgCreateThreadStateChange */
+      event->dwDebugEventCode = 2;      /* CREATE_THREAD_DEBUG_EVENT */
+      event->u.CreateThread.hThread = state->StateInfo.CreateThread.HandleToThread;
+      event->u.CreateThread.lpThreadLocalBase = debug_thread_teb(state->StateInfo.CreateThread.HandleToThread);
+      event->u.CreateThread.lpStartAddress = state->StateInfo.CreateThread.NewThread.StartAddress;
+      break;
+    case 3: {      /* DbgCreateProcessStateChange */
+      const TCOS_DBGUI_CREATE_PROCESS *info = &state->StateInfo.CreateProcessInfo;
+      event->dwDebugEventCode = 3;      /* CREATE_PROCESS_DEBUG_EVENT */
+      event->u.CreateProcessInfo.hFile = info->NewProcess.FileHandle;
+      event->u.CreateProcessInfo.hProcess = info->HandleToProcess;
+      event->u.CreateProcessInfo.hThread = info->HandleToThread;
+      event->u.CreateProcessInfo.lpBaseOfImage = info->NewProcess.BaseOfImage;
+      event->u.CreateProcessInfo.dwDebugInfoFileOffset = info->NewProcess.DebugInfoFileOffset;
+      event->u.CreateProcessInfo.nDebugInfoSize = info->NewProcess.DebugInfoSize;
+      event->u.CreateProcessInfo.lpThreadLocalBase = debug_thread_teb(info->HandleToThread);
+      event->u.CreateProcessInfo.lpStartAddress = info->NewProcess.InitialThread.StartAddress;
+      event->u.CreateProcessInfo.lpImageName = NULL;
+      event->u.CreateProcessInfo.fUnicode = TRUE;
+      break;
+    }
+    case 4: event->dwDebugEventCode = 4; event->u.ExitThread.dwExitCode = (DWORD)state->StateInfo.ExitThread.ExitStatus; break;
+    case 5: event->dwDebugEventCode = 5; event->u.ExitProcess.dwExitCode = (DWORD)state->StateInfo.ExitProcess.ExitStatus; break;
+    case 6: case 7: case 8: {      /* DbgException, DbgBreakpoint, DbgSingleStep */
+      const EXCEPTION_RECORD *record = &state->StateInfo.Exception.ExceptionRecord;
+      if (record->ExceptionCode == 0x40010006u) {      /* DBG_PRINTEXCEPTION_C: OutputDebugStringA */
+        event->dwDebugEventCode = 8;      /* OUTPUT_DEBUG_STRING_EVENT */
+        event->u.DebugString.lpDebugStringData = (LPSTR)record->ExceptionInformation[1];
+        event->u.DebugString.fUnicode = FALSE;
+        event->u.DebugString.nDebugStringLength = (WORD)record->ExceptionInformation[0];
+      } else if (wide_strings && record->ExceptionCode == 0x4001000Au) {      /* DBG_PRINTEXCEPTION_WIDE_C: OutputDebugStringW */
+        event->dwDebugEventCode = 8;
+        event->u.DebugString.lpDebugStringData = (LPSTR)record->ExceptionInformation[1];
+        event->u.DebugString.fUnicode = TRUE;
+        event->u.DebugString.nDebugStringLength = (WORD)record->ExceptionInformation[0];
+      } else if (record->ExceptionCode == 0x40010007u) {      /* DBG_RIPEXCEPTION */
+        event->dwDebugEventCode = 9;      /* RIP_EVENT */
+        event->u.RipInfo.dwError = (DWORD)record->ExceptionInformation[0];
+        event->u.RipInfo.dwType = (DWORD)record->ExceptionInformation[1];
+      } else {
+        event->dwDebugEventCode = 1;      /* EXCEPTION_DEBUG_EVENT */
+        event->u.Exception.ExceptionRecord = *record;
+        event->u.Exception.dwFirstChance = state->StateInfo.Exception.FirstChance;
+      }
+      break;
+    }
+    case 9: {      /* DbgLoadDllStateChange */
+      const TCOS_DBGUI_LOAD_DLL *info = &state->StateInfo.LoadDll;
+      event->dwDebugEventCode = 6;      /* LOAD_DLL_DEBUG_EVENT */
+      event->u.LoadDll.hFile = info->FileHandle;
+      event->u.LoadDll.lpBaseOfDll = info->BaseOfDll;
+      event->u.LoadDll.dwDebugInfoFileOffset = info->DebugInfoFileOffset;
+      event->u.LoadDll.nDebugInfoSize = info->DebugInfoSize;
+      event->u.LoadDll.lpImageName = info->NamePointer;
+      event->u.LoadDll.fUnicode = TRUE;
+      break;
+    }
+    default:      /* 10: DbgUnloadDllStateChange */
+      event->dwDebugEventCode = 7;      /* UNLOAD_DLL_DEBUG_EVENT */
+      event->u.UnloadDll.lpBaseOfDll = state->StateInfo.UnloadDll.BaseAddress;
+      break;
+  }
+  return 0;
+}
+EXPORT NTSTATUS NTAPI DbgUiConvertStateChangeStructure(PVOID state, PVOID event) {
+  return convert_state_change((const TCOS_DBGUI_WAIT_STATE_CHANGE *)state, (TCOS_DBG_DEBUG_EVENT *)event, FALSE);
+}
+EXPORT NTSTATUS NTAPI DbgUiConvertStateChangeStructureEx(PVOID state, PVOID event) {
+  return convert_state_change((const TCOS_DBGUI_WAIT_STATE_CHANGE *)state, (TCOS_DBG_DEBUG_EVENT *)event, TRUE);
 }

@@ -150,6 +150,8 @@ struct Task final : process::IProcessRuntime {
   uint32_t remote_operation(uint64_t pid, RemoteOp& op) override;
   uint32_t list_threads(uint64_t pid, ThreadEntry* out, uint32_t capacity) override;
   uint32_t list_modules(uint64_t pid, ModuleEntry* out, uint32_t capacity) override;
+  bool kernel_image(KernelImage* out) override;
+  bool processor_times(uint32_t index, uint64_t* idle, uint64_t* busy) override;
   uint64_t allocate_process_id() override;
   uint32_t spawn_process(const process::ChildSpec& spec) override;
   uint32_t spawn_process_for(uint64_t parent_pid, const process::ChildSpec& spec) override;

@@ -249,6 +249,9 @@ extern "C" {
 volatile int g_debugger_attached = 0;
 // Exported so gdb/scripts can locate the image without symbols.
 uint64_t g_image_base = 0;
+uint64_t g_image_size = 0;      // (its size in memory, and from its PE header the preferred base, the checksum and the link time: SystemModuleInformation lists the kernel's image)
+uint64_t g_image_default_base = 0;
+uint32_t g_image_checksum = 0, g_image_timestamp = 0;
 }
 
 #ifdef TCOS_SELFTESTS
@@ -654,7 +657,22 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   efi::LoadedImage* li = nullptr;
   st->boot_services->handle_protocol(image, &efi::kLoadedImageGuid,
                                      reinterpret_cast<void**>(&li));
-  if (li) g_image_base = reinterpret_cast<uint64_t>(li->image_base);
+  if (li) {
+    g_image_base = reinterpret_cast<uint64_t>(li->image_base);
+    g_image_size = li->image_size;
+    // The PE header at the start of the image (the firmware loaded all of it there, li->image_size bytes): the COFF header's TimeDateStamp, the PE32+ optional
+    // header's ImageBase and CheckSum.
+    const ConstByteView image(static_cast<const uint8_t*>(li->image_base), li->image_size);
+    auto u32_at = [&](uint64_t at) -> uint32_t { const ConstByteView v = image.subview(at, 4); return uint32_t(v[0]) | uint32_t(v[1]) << 8 | uint32_t(v[2]) << 16 | uint32_t(v[3]) << 24; };
+    if (image.size() >= 0x40) {
+      const uint64_t nt = u32_at(0x3C);
+      if (nt < image.size() && image.size() - nt >= 0x18 + 0x44 && u32_at(nt) == 0x00004550u && (u32_at(nt + 0x18) & 0xFFFF) == 0x20B) {
+        g_image_timestamp = u32_at(nt + 8);
+        g_image_default_base = uint64_t(u32_at(nt + 0x18 + 0x18)) | uint64_t(u32_at(nt + 0x18 + 0x1C)) << 32;
+        g_image_checksum = u32_at(nt + 0x18 + 0x40);
+      }
+    }
+  }
 
   // Line parsed by scripts/tcos.gdb to relocate symbols.
   console::puts("TCOS_IMAGE_BASE=");

@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "Process/WindowsMemory.hpp"
+#include "Process/WindowsSystem.hpp"
 #include "Process/AddressSpace.hpp"
 #include "Process/Objects.hpp"
 #include "Process/WindowsFiles.hpp"
@@ -466,6 +467,7 @@ uint32_t run_remote(Process& target, IProcessRuntime::RemoteOp& op) {
     case IProcessRuntime::RemoteOp::MapView: return map_view_in(target, uint32_t(op.thread_id), op.argument, &op.address, &op.size, op.protect);
     case IProcessRuntime::RemoteOp::TakeHandle: return take_object_handle_from(target, op);
     case IProcessRuntime::RemoteOp::Duplicate: return give_object_handle_in(target, op.type, op.argument, op.protect, op.suspended, &op.address, op.object);
+    case IProcessRuntime::RemoteOp::Handles: op.done = handle_records(target, op.out); return kStatusSuccess;
     case IProcessRuntime::RemoteOp::ProcessInfo: {
       op.address = 0;
       target.read_user_u64(target.gs_base() + 0x60, &op.address);      // TEB.ProcessEnvironmentBlock
@@ -474,6 +476,10 @@ uint32_t run_remote(Process& target, IProcessRuntime::RemoteOp& op) {
       if (const Process::ThreadRecord* main_thread = target.find_thread(target.id())) op.argument = main_thread->teb;      // (the TEB of its main thread)
       if (target.runtime()) target.runtime()->cpu_time(0, &op.cpu_time);
       op.create_time = target.create_time;
+      const Process::IoCounters& io = target.io_counters;
+      const uint64_t counters[6] = {Process::counted(io.read_operations), Process::counted(io.write_operations), Process::counted(io.other_operations),
+                                    Process::counted(io.read_bytes), Process::counted(io.write_bytes), Process::counted(io.other_bytes)};
+      for (uint32_t i = 0; i < 6; ++i) op.io[i] = counters[i];
       if (const AddressSpace* space = target.address_space()) { op.mapped_bytes = space->mapped_bytes(); op.resident_bytes = space->resident_bytes(); }
       return kStatusSuccess;
     }
@@ -773,6 +779,23 @@ uint64_t allocate_user_memory(Process& p, uint64_t size) {
 void free_user_memory(Process& p, uint64_t address) {
   uint64_t base = address, size = 0;
   vm_free(p, &base, &size, kMemRelease);
+}
+
+uint32_t reserve_user_memory(Process& p, uint64_t size, uint64_t zero_bits, uint64_t* base) {
+  uint64_t at = 0, bytes = size;
+  const uint32_t status = vm_allocate(p, &at, &bytes, kMemReserve, 0x04 /*PAGE_READWRITE*/);
+  if (status != kStatusSuccess) [[unlikely]] return status;
+  // ZeroBits (as NtAllocateVirtualMemory has it): below 32, how many of the top bits of a 32-bit address must be clear; from 32 up, a mask of the bits that may be set.
+  uint64_t limit = ~uint64_t{0};
+  if (zero_bits != 0 && zero_bits < 32) limit = ~uint64_t{0} >> (32 + zero_bits);
+  else if (zero_bits >= 32) limit = ~uint64_t{0} >> __builtin_clzll(zero_bits);
+  if (at + bytes - 1 > limit) [[unlikely]] {      // (the allocator found room above the limit: nothing is moved, the request fails)
+    uint64_t release = at, none = 0;
+    vm_free(p, &release, &none, kMemRelease);
+    return 0xC0000017u;      // STATUS_NO_MEMORY
+  }
+  *base = at;
+  return kStatusSuccess;
 }
 
 }  // namespace process::windowsabi
