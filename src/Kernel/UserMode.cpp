@@ -451,6 +451,8 @@ void on_user_tick(Frame* frame) {
     frame->rip = 0;
   } else if (UserThread* u = current_user_thread()) {      // asked to stop or end: send it to address 0 (the fault there is how it gets into the kernel in a state it can wait in)
     u->tick_rip = frame->rip;
+    // The clock interrupt keeps KUSER_SHARED_DATA's clocks going, as on Windows: a program reading them in a loop sees them move without a system service.
+    if (task && task->program.process()->abi() == process::SyscallAbi::Windows) process::refresh_shared_user_data(task->program.process()->host());
     // (a Linux thread that a signal waits for goes the same way: its handler is entered from there)
     process::Process* process = task ? task->program.process() : nullptr;
     const bool signal = process && process->abi() == process::SyscallAbi::Linux && process::linuxabi::signal_hint(*process, u->id, process->host().monotonic_ns());

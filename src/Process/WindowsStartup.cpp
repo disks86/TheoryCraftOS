@@ -568,12 +568,17 @@ void note_shared_user_data_memory(IProcessRuntime& runtime) {
 }
 
 // 100 ns units since 1601 for the wall clock; the interrupt time and the tick count run from the boot.
+// It runs from system services and from the timer tick on any core at once: one writer at a time (a caller that finds another one at work leaves the page to it,
+// which writes a time as new); store_system_time never puts back an older time, so readers see the clocks only go forward. (Safe in an interrupt: no waiting, no allocation.)
 void refresh_shared_user_data(IProcessHost& host) {
+  static uint32_t writing = 0;
+  if (__atomic_exchange_n(&writing, 1u, __ATOMIC_ACQUIRE) != 0) return;
   uint8_t* page = g_shared_user_data.data();
   const uint64_t interrupt = host.monotonic_ns() / 100;
   store_system_time(page, 0x08, interrupt);                                                    // InterruptTime
   store_system_time(page, 0x14, host.realtime_ns() / 100 + 11644473600ull * 10000000ull);      // SystemTime
   store_system_time(page, 0x320, interrupt / 10000);                                          // TickCount (milliseconds)
+  __atomic_store_n(&writing, 0u, __ATOMIC_RELEASE);
 }
 
 }  // namespace process

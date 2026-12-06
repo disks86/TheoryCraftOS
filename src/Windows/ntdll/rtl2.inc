@@ -118,15 +118,11 @@ EXPORT NTSTATUS NTAPI NtQuerySystemTime(PLARGE_INTEGER time) {
   time->QuadPart = (LONGLONG)read_user_shared_time(0x14);
   return STATUS_SUCCESS;
 }
+/* RtlQueryUnbiasedInterruptTime: KUSER_SHARED_DATA's InterruptTime less InterruptTimeBias, as Windows reads it - the clock interrupt's resolution, which the kernel
+ * brings up to date on every timer tick and system service (QueryUnbiasedInterruptTimePrecise reads the timestamp counter instead). */
 EXPORT BOOLEAN NTAPI RtlQueryUnbiasedInterruptTime(ULONGLONG *time) {
   if (!time) { TEB_LAST_ERROR(NtCurrentTeb()) = 87; return FALSE; }      /* ERROR_INVALID_PARAMETER */
-  ULONGLONG now;
-  if (!tcos_user_interrupt_time(&now)) {
-    LARGE_INTEGER c, f;
-    NtQueryPerformanceCounter(&c, &f);
-    now = read_user_shared_time(0x08);
-  }
-  *time = now - *(volatile ULONGLONG *)(0x7ffe0000ull + 0x3b0);      /* InterruptTime - InterruptTimeBias */
+  *time = read_user_shared_time(0x08) - *(volatile ULONGLONG *)(0x7ffe0000ull + 0x3b0);      /* InterruptTime - InterruptTimeBias */
   return TRUE;
 }
 /* The tick count: milliseconds (the kernel's TickCountMultiplier is 1 << 24, so a tick is a millisecond). */

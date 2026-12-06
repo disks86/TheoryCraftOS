@@ -653,6 +653,9 @@ __attribute__((noreturn, noinline)) void tcos_dispatch_exception(EXCEPTION_RECOR
   if (RtlDispatchException(record, context)) NtContinue(context, FALSE);
   unhandled_exception(record, context);
 }
+/* Wow64PrepareForException: what a WoW64 process's 64-bit ntdll calls first with the exception (record, context) - set by wow64.dll, which this system's
+ * WoW64 does not load (its 32-bit side is the kernel's), so it stays NULL; KiUserExceptionDispatcher reads it as Windows' does, which programs check for. */
+void *tcos_wow64_prepare_for_exception = 0;
 __asm__(
     ".text\n"
     ".globl KiUserExceptionDispatcher\n"
@@ -670,6 +673,15 @@ __asm__(
     "  .seh_savereg %r15, 0xf0\n"
     "  .seh_endprologue\n"
     "  cld\n"
+    "  movq tcos_wow64_prepare_for_exception(%rip), %rax\n"
+    "  testq %rax, %rax\n"
+    "  jz 1f\n"
+    "  movq %rsp, %rdx\n"
+    "  leaq 0x4f0(%rsp), %rcx\n"
+    "  subq $0x20, %rsp\n"
+    "  call *%rax\n"
+    "  addq $0x20, %rsp\n"
+    "1:\n"
     "  movq %rsp, %rdx\n"           /* the CONTEXT */
     "  leaq 0x4f0(%rsp), %rcx\n"    /* the EXCEPTION_RECORD */
     "  call tcos_dispatch_exception\n"
