@@ -50,6 +50,7 @@ namespace {
 
 constexpr uint32_t kMsrEfer = 0xC0000080, kMsrStar = 0xC0000081, kMsrLstar = 0xC0000082, kMsrFmask = 0xC0000084, kMsrKernelGsBase = 0xC0000102, kMsrGsBase = 0xC0000101;
 constexpr uint64_t kEferSce = 1, kEferNxe = 1u << 11;
+constexpr uint64_t kCr0AlignmentMask = uint64_t{1} << 18;      // CR0.AM
 constexpr uint64_t kFlagsTrap = 0x100, kFlagsInterrupt = 0x200, kFlagsDirection = 0x400, kFlagsIopl = 0x3000, kFlagsNested = 0x4000, kFlagsAlign = 0x40000;
 constexpr uint64_t kPageSize = 4096;
 constexpr uint32_t kMaxRanges = 3 + 128;      // trampoline code, interrupt table, the data of up to 128 cores... see Core in ThreadScheduler.cpp
@@ -175,6 +176,11 @@ void load_core(void* argument) {
     __asm__ volatile("movq %%cr4, %0" : "=r"(cr4));
     if (cr4 & (1u << 18)) __asm__ volatile("movq %0, %%cr4" ::"r"(cr4 & ~uint64_t{1u << 18}) : "memory");
   }
+  // Alignment checking: ring-3 code that sets EFLAGS.AC gets a fault (vector 17) at a misaligned access, as on Windows and Linux (STATUS_DATATYPE_MISALIGNMENT,
+  // SIGBUS/BUS_ADRALN). It never applies in ring 0.
+  uint64_t cr0;
+  __asm__ volatile("movq %%cr0, %0" : "=r"(cr0));
+  if (!(cr0 & kCr0AlignmentMask)) __asm__ volatile("movq %0, %%cr0" ::"r"(cr0 | kCr0AlignmentMask) : "memory");
   wrmsr(kMsrEfer, rdmsr(kMsrEfer) | kEferSce);
   // SYSCALL loads CS 0x08 / SS 0x10. The SYSRET half is unused (user mode is entered with IRET) but holds what Linux and Windows put there: 0x23, from which SYSRET
   // would make CS 0x33 and SS 0x2B.
@@ -759,6 +765,11 @@ Frame* on_user_fault(Frame* frame) {
     frame->rip += 3;
     return frame;
   }
+  if ((frame->vector & 0xFF) == 17 && process->abi() == process::SyscallAbi::Windows && frame->cs == kSelectorUserCode32) {
+    // 32-bit code of a Windows program never sees an alignment fault (WoW64 on Windows clears AC and lets the access happen): the flag goes, the access runs again
+    frame->rflags &= ~kFlagsAlign;
+    return frame;
+  }
   if (process->abi() == process::SyscallAbi::Windows && process->exception_dispatcher() != 0) {
     process::X86Context at, entry;
     frame_to_context(*frame, &at);
@@ -818,6 +829,28 @@ Frame* on_user_fault(Frame* frame) {
   console::put_hex(frame->rip);
   console::puts(" address ");
   console::put_hex(task->fault_address);
+  console::puts(" rsp ");
+  console::put_hex(frame->rsp);
+  if (const UserThread* self = current_user_thread()) {
+    console::puts(" thread ");
+    console::put_hex(self->id);
+    if (__atomic_load_n(&self->terminate_requested, __ATOMIC_ACQUIRE)) console::puts(" (asked to end)");
+  }
+  if (task->program.process()->abi() == process::SyscallAbi::Windows && task->program.process()->arch() == process::UserArch::X86_64) {
+    uint64_t base = 0, limit = 0;      // (NT_TIB.StackBase and StackLimit: whether the stack had room)
+    const uint64_t teb = current_thread()->user_gs;
+    irq_enable();      // (reading its memory may have to wait for the program's lock)
+    task->mutex.lock();
+    const bool read = task->program.process()->read_user_u64(teb + 8, &base) && task->program.process()->read_user_u64(teb + 16, &limit);
+    task->mutex.unlock();
+    irq_disable();
+    if (read) {
+      console::puts(" stack ");
+      console::put_hex(limit);
+      console::puts("..");
+      console::put_hex(base);
+    }
+  }
   console::puts("\n");
   irq_enable();      // the frame is saved; ending the program and the thread take locks (its handles, telling its parent), and has to be able to switch away
   task->program.process()->terminate(128 + static_cast<uint32_t>(task->fault_vector));
