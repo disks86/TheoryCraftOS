@@ -985,6 +985,7 @@ void Server::xdg_surface_request(Client& c, uint32_t id, Resource& r, uint16_t o
         post_error(c, id, kXdgInvalidPopupParent, "a popup needs a toplevel or popup parent");
         return;
       }
+      const Positioner placement = pr->positioner;      // (new_object() may move every entry of c.objects: copy first)
       Resource* nr = new_object(c, object, Iface::Popup, r.version, id);
       if (!nr) return;
       nr->surface = s;
@@ -992,7 +993,7 @@ void Server::xdg_surface_request(Client& c, uint32_t id, Resource& r, uint16_t o
       s->role_id = object;
       s->window = next_window_++;
       s->popup_parent = ps;
-      s->positioner = pr->positioner;
+      s->positioner = placement;
       s->initial_configure = s->mapped = s->grab = false;
       return;
     }

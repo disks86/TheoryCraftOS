@@ -23,7 +23,9 @@
 
 // First in, first out. A ring buffer: enqueue and dequeue are amortized O(1) and
 // never shift elements. When it fills, the elements are moved into a buffer of
-// twice the size, so references into the queue do not survive an enqueue.
+// twice the size, so references into the queue do not survive an enqueue. The
+// capacity is always a power of two, so finding a slot in the ring is a mask,
+// not a division.
 // Iteration goes from the front to the back: the order of dequeuing.
 // T must be move-constructible and move-assignable. Every allocation goes
 // through the IAllocator given.
@@ -44,8 +46,11 @@ class Queue final : public IObjectContainer<T> {
     head_ = 0;
   }
 
+  // Makes room for at least `capacity` elements (rounded up to a power of two).
   bool reserve(uint64_t capacity) {
     if (capacity <= storage_.size()) return true;
+    if (capacity > (uint64_t{1} << 62)) [[unlikely]] return false;
+    capacity = capacity <= 8 ? 8 : uint64_t{1} << (64 - __builtin_clzll(capacity - 1));
     T* fresh = container_support::allocate_array<T>(allocator_, capacity);
     if (!fresh) return false;
     for (uint64_t i = 0; i < size_; ++i) {  // unwrap into logical order
@@ -73,7 +78,7 @@ class Queue final : public IObjectContainer<T> {
     T* oldest = slot(0);
     if (out) *out = container_support::move(*oldest);
     oldest->~T();
-    head_ = (head_ + 1) % storage_.size();
+    head_ = (head_ + 1) & (storage_.size() - 1);
     --size_;
     return true;
   }
@@ -93,14 +98,13 @@ class Queue final : public IObjectContainer<T> {
 
  private:
   // The slot `logical` places after the oldest element (wrapping); checked against the allocation.
-  T* slot(uint64_t logical) const { return &storage_[(head_ + logical) % storage_.size()]; }
+  // (only called with elements in the queue, so storage_ is not empty and its size is a power of two)
+  T* slot(uint64_t logical) const { return &storage_[(head_ + logical) & (storage_.size() - 1)]; }
 
   template <class U>
   bool emplace(U&& value) {
-    // Cap the doubled capacity so the arithmetic cannot wrap (a wrapped capacity would make
-    // reserve() a silent no-op and the placement-new land one slot past the allocation).
-    const uint64_t grown = storage_.size() <= UINT64_MAX / 2 ? storage_.size() * 2 : UINT64_MAX;
-    if (size_ == storage_.size() && !reserve(storage_.size() ? grown : 8)) [[unlikely]] return false;
+    // (reserve() refuses a capacity past 2^62, so doubling cannot wrap)
+    if (size_ == storage_.size() && !reserve(storage_.size() ? storage_.size() * 2 : 8)) [[unlikely]] return false;
     new (slot(size_)) T(static_cast<U&&>(value));
     ++size_;
     return true;

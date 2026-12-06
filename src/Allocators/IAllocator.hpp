@@ -45,4 +45,24 @@ class IAllocator {
   ~IAllocator() = default;
 };
 
+// allocate() aligns an object to its size: a size that is a multiple of 2^k gets an address that is a multiple of min(2^k, 64).
+// sizeof(T) is always a multiple of alignof(T), so allocate() is enough for an object of any type aligned to 64 or less; a type aligned
+// to more (kCacheLineSeparation slots, page-aligned tables) needs allocate_aligned().
+inline constexpr uint64_t kPlainAllocationAlignment = 64;
+// The largest alignment the containers and smart pointers ask for (allocate_aligned() itself takes any power of two).
+inline constexpr uint64_t kMaxObjectAlignment = 4096;
+
+// `bytes` bytes aligned for `alignment` (a power of two), through allocate() when that is enough, or nullptr.
+[[nodiscard]] inline void* allocate_bytes(IAllocator& allocator, uint64_t bytes, uint64_t alignment) {
+  return alignment <= kPlainAllocationAlignment && (bytes & (alignment - 1)) == 0 ? allocator.allocate(bytes)
+                                                                                    : allocator.allocate_aligned(bytes, alignment);
+}
+
+// Room for one T, aligned for it, or nullptr.
+template <class T>
+[[nodiscard]] void* allocate_object(IAllocator& allocator) {
+  static_assert(alignof(T) <= kMaxObjectAlignment, "type is over-aligned for the allocator");
+  return allocate_bytes(allocator, sizeof(T), alignof(T));
+}
+
 }  // namespace allocators

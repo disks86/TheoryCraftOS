@@ -74,8 +74,7 @@ class UniquePointer {
   // Constructs a U (T or a class derived from it) and owns it as a T.
   template <class U, class... Args>
   static UniquePointer make_as(allocators::IAllocator& allocator, Args&&... args) {
-    static_assert(alignof(U) <= 64, "type is over-aligned for the allocator");
-    void* memory = allocator.allocate(sizeof(U));
+    void* memory = allocators::allocate_object<U>(allocator);
     if (!memory) return UniquePointer();
     UniquePointer result;
     result.ptr_ = new (memory) U(util::forward<Args>(args)...);

@@ -500,7 +500,8 @@ void Server::dispatch(Client& c, uint32_t id, Resource& r, uint16_t opcode, Read
       const uint32_t object = in.u();
       if (!in.ok()) return;
       if (opcode == 0) {      // create_surface
-        Resource* nr = new_object(c, object, Iface::Surface, r.version, id);
+        const uint32_t version = r.version;      // (new_object() may move every entry of c.objects, `r` included)
+        Resource* nr = new_object(c, object, Iface::Surface, version, id);
         if (!nr) return;
         Surface* s = surfaces_.emplace(allocator_);
         if (!s || !s->stack.push_back(nullptr)) {
@@ -512,7 +513,7 @@ void Server::dispatch(Client& c, uint32_t id, Resource& r, uint16_t opcode, Read
         s->client = c.number;
         s->id = object;
         nr->surface = s;
-        if (r.version >= 6) {      // (version 6: the scale and transform the client should draw with: the output's)
+        if (version >= 6) {      // (version 6: the scale and transform the client should draw with: the output's)
           Event scale(object, 2);
           scale.i(static_cast<int32_t>(output_whole_scale()));      // (HiDPI: the desktop's device scale, rounded up)
           send(c, scale);

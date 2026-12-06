@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include <new>
 #include "ObjectContainer/ContainerSupport.hpp"
 #include "Utility/ArrayView.hpp"
 #include "ObjectContainer/Hashing.hpp"
@@ -30,150 +31,237 @@ struct KeyValue {
   KeyValue(const K& k, const V& v) : key(k), value(v) {}
 };
 
-// A hash map from K to V with separate chaining: each entry is its own
-// allocation (so entries never move, and a pointer from find() stays valid until
-// that entry is removed), and the bucket table doubles when it gets 3/4 full.
-// If the table cannot grow for lack of memory the dictionary keeps working with
-// longer chains. Iteration visits every entry once, in no particular order.
-// V must be copy-constructible and copy-assignable. Every allocation goes
-// through the IAllocator given.
+// A hash map from K to V with open addressing: the entries sit in one flat array, next to one control byte per slot that holds 7 bits
+// of the key's hash (or marks the slot empty or deleted). A lookup compares 8 control bytes at once and touches an entry only when
+// those bits match, so a miss rarely reads more than one line of control bytes, and a hit reads one entry. Probing is linear within
+// a group of 8 slots and triangular across groups, which visits every slot once in a table whose size is a power of two.
+//
+// Entries MOVE when the table grows, which happens only in put() of a key that is not there yet (or reserve()). So a pointer from
+// find(), and a reference or cursor from iteration, stays valid until the next put() of a new key, reserve(), remove() of that entry,
+// clear() or destruction. put() of a key already present assigns the value in place; remove() of another entry moves nothing, and
+// removing the entry a walk is on is safe (the walk goes on from the next slot). Do not put() new keys while iterating.
+//
+// The table is at most 7/8 full counting deleted slots; when that is reached it doubles, or is rebuilt at the same size when most of
+// the used slots are deleted ones. If the table cannot grow for lack of memory, put() still uses any free slot, and fails only when
+// none is left. Iteration visits every entry once, in no particular order. K must be copy-constructible, V copy-constructible and
+// copy-assignable. Every allocation goes through the IAllocator given: one for the whole table.
 template <class K, class V, class Hash = DefaultHash<K>, class Equal = DefaultEqual<K>>
 class Dictionary final : public IObjectContainer<KeyValue<K, V>> {
+  using Entry = KeyValue<K, V>;
+
  public:
   explicit Dictionary(allocators::IAllocator& allocator, Hash hash = Hash(), Equal equal = Equal())
       : allocator_(allocator), hash_(hash), equal_(equal) {}
   ~Dictionary() {
-    clear();
-    allocator_.deallocate(buckets_.data());
+    destroy_entries();
+    allocator_.deallocate(slots_.data());
   }
 
   uint64_t count() const override { return size_; }
+  // Slots in the table (a power of two, or 0 before the first put()).
+  uint64_t capacity() const { return slots_.size(); }
 
   void clear() override {
-    for (uint64_t b = 0; b < buckets_.size(); ++b) {
-      for (Node* n = buckets_[b]; n;) {
-        Node* following = n->next;
-        destroy(n);
-        n = following;
-      }
-      buckets_[b] = nullptr;
-    }
+    destroy_entries();
+    control_.fill(kEmpty);
     size_ = 0;
+    deleted_ = 0;
   }
 
-  // Stores `value` under `key`, replacing any earlier value. False if memory ran out.
+  // Makes room for `entries` entries without growing again. False if out of memory.
+  [[nodiscard]] bool reserve(uint64_t entries) {
+    uint64_t slots = kInitialSlots;
+    while (max_load(slots) < entries) {
+      if (slots > UINT64_MAX / 4) [[unlikely]] return false;
+      slots *= 2;
+    }
+    return slots <= capacity() || rebuild(slots);
+  }
+
   bool put(const K& key, const V& value) {
     const uint64_t h = hash_(key);
-    if (Node* existing = locate(key, h)) {
-      existing->entry.value = value;
+    if (const uint64_t existing = locate(key, h); existing != kNotFound) {
+      entry_at(existing)->value = value;
       return true;
     }
-    if (buckets_.empty() && !resize(kInitialBuckets)) [[unlikely]] return false;
-    if (size_ * 4 >= buckets_.size() * 3) resize(buckets_.size() * 2);  // best effort
-
-    void* memory = allocator_.allocate(sizeof(Node));
-    if (!memory) [[unlikely]] return false;
-    Node** slot = &buckets_[h & (buckets_.size() - 1)];
-    *slot = new (memory) Node{*slot, h, KeyValue<K, V>(key, value)};
+    if (size_ + deleted_ >= max_load(capacity())) make_room();  // best effort: a full table still has free slots until it has none
+    uint64_t slot;
+    if (!find_free(h, &slot)) [[unlikely]] return false;
+    new (entry_at(slot)) Entry(key, value);
+    deleted_ -= control_[slot] == kDeleted;
+    set_control(slot, tag_of(h));
     ++size_;
     return true;
   }
 
-  // The value stored under `key`, or nullptr.
   V* find(const K& key) {
-    Node* n = locate(key, hash_(key));
-    return n ? &n->entry.value : nullptr;
+    const uint64_t slot = locate(key, hash_(key));
+    return slot != kNotFound ? &entry_at(slot)->value : nullptr;
   }
   const V* find(const K& key) const {
-    const Node* n = locate(key, hash_(key));
-    return n ? &n->entry.value : nullptr;
+    const uint64_t slot = locate(key, hash_(key));
+    return slot != kNotFound ? &entry_at(slot)->value : nullptr;
   }
-  bool contains(const K& key) const { return find(key) != nullptr; }
+  bool contains(const K& key) const { return locate(key, hash_(key)) != kNotFound; }
 
   bool remove(const K& key) {
-    if (buckets_.empty()) return false;
-    const uint64_t h = hash_(key);
-    for (Node** link = &buckets_[h & (buckets_.size() - 1)]; *link; link = &(*link)->next) {
-      if ((*link)->hash == h && equal_((*link)->entry.key, key)) {
-        Node* doomed = *link;
-        *link = doomed->next;
-        destroy(doomed);
-        --size_;
-        return true;
-      }
-    }
-    return false;
+    const uint64_t slot = locate(key, hash_(key));
+    if (slot == kNotFound) return false;
+    entry_at(slot)->~Entry();
+    set_control(slot, kDeleted);
+    --size_;
+    ++deleted_;
+    return true;
   }
 
-  // --- IObjectContainer iteration: `index` is the bucket, `node` the entry.
   bool first(ObjectCursor* cursor) const override { return scan(0, cursor); }
-  bool next(ObjectCursor* cursor) const override {
-    Node* following = static_cast<Node*>(cursor->node)->next;
-    if (following) {
-      cursor->node = following;
-      return true;
-    }
-    return scan(cursor->index + 1, cursor);
-  }
-  KeyValue<K, V>* element(const ObjectCursor& cursor) const override {
-    return &static_cast<Node*>(cursor.node)->entry;
-  }
+  bool next(ObjectCursor* cursor) const override { return scan(cursor->index + 1, cursor); }
+  Entry* element(const ObjectCursor& cursor) const override { return entry_at(cursor.index); }
 
  private:
-  struct Node {
-    Node* next;
-    uint64_t hash;
-    KeyValue<K, V> entry;
+  // Raw room for one entry; constructed only while its control byte says the slot is full.
+  struct alignas(Entry) Slot {
+    unsigned char bytes[sizeof(Entry)];
   };
-  static constexpr uint64_t kInitialBuckets = 16;  // always a power of two
 
-  Node* locate(const K& key, uint64_t h) const {
-    if (buckets_.empty()) return nullptr;
-    for (Node* n = buckets_[h & (buckets_.size() - 1)]; n; n = n->next)
-      if (n->hash == h && equal_(n->entry.key, key)) return n;
-    return nullptr;
+  static constexpr uint64_t kNotFound = UINT64_MAX;
+  static constexpr uint64_t kInitialSlots = 16;  // always a power of two, and at least kGroup
+  static constexpr uint64_t kGroup = 8;          // control bytes compared at once (one uint64_t)
+  static constexpr uint8_t kEmpty = 0x00;
+  static constexpr uint8_t kDeleted = 0x7F;      // full slots have the top bit set, these two do not
+  static constexpr uint64_t kLowBits = 0x0101010101010101ull;
+  static constexpr uint64_t kHighBits = 0x8080808080808080ull;
+
+  static constexpr uint64_t max_load(uint64_t slots) { return slots - slots / 8; }
+  static constexpr uint8_t tag_of(uint64_t h) { return static_cast<uint8_t>(0x80 | (h >> 57)); }
+
+  // A slot's storage as the entry living in it. A Slot has the entry's size and alignment, and callers only ask for full slots (or
+  // for one they are about to construct in), so the pointer is valid; launder because entries are created and destroyed in place.
+  static Entry* entry_in(ArrayView<Slot> slots, uint64_t slot) { return std::launder(reinterpret_cast<Entry*>(slots[slot].bytes)); }
+  Entry* entry_at(uint64_t slot) const { return entry_in(slots_, slot); }
+
+  // The 8 control bytes from `position`, the first in the low byte. The control array has kGroup bytes past the table that mirror
+  // its first ones, so a group starting at any slot is in bounds and wraps around the table's end. (Written out byte by byte, which
+  // GCC and Clang merge into one unaligned 8-byte load, with a byte swap on big-endian targets; a loop is not merged by GCC.)
+  uint64_t load_group(uint64_t position) const {
+    const uint8_t* b = control_.subview(position, kGroup).data();
+    return uint64_t{b[0]} | uint64_t{b[1]} << 8 | uint64_t{b[2]} << 16 | uint64_t{b[3]} << 24 | uint64_t{b[4]} << 32 |
+           uint64_t{b[5]} << 40 | uint64_t{b[6]} << 48 | uint64_t{b[7]} << 56;
+  }
+  // Bytes of `group` equal to `tag` have their top bit set in the result. Bytes above a real match can be flagged by mistake, so a
+  // caller checks the control byte itself; a real match is never missed.
+  static uint64_t match(uint64_t group, uint8_t tag) {
+    const uint64_t x = group ^ (kLowBits * tag);
+    return (x - kLowBits) & ~x & kHighBits;
+  }
+  // Whether the group holds an empty slot (exact as a yes/no: a false flag only appears above a real empty byte).
+  static bool has_empty(uint64_t group) { return ((group - kLowBits) & ~group & kHighBits) != 0; }
+  // Empty or deleted slots: exactly the bytes whose top bit is clear.
+  static uint64_t free_slots(uint64_t group) { return ~group & kHighBits; }
+
+  void set_control(uint64_t slot, uint8_t value) {
+    control_[slot] = value;
+    control_[slot < kGroup ? capacity() + slot : slot] = value;  // the mirror of the first slots (or the byte itself again)
   }
 
-  void destroy(Node* node) {
-    node->~Node();
-    allocator_.deallocate(node);
+  // The slot holding `key` (whose hash is `h`), or kNotFound.
+  uint64_t locate(const K& key, uint64_t h) const {
+    if (size_ == 0) return kNotFound;
+    const uint64_t mask = capacity() - 1, groups = capacity() / kGroup;
+    const uint8_t tag = tag_of(h);
+    uint64_t position = h & mask;
+    for (uint64_t step = 1; step <= groups; ++step) {
+      const uint64_t group = load_group(position);
+      for (uint64_t hits = match(group, tag); hits; hits &= hits - 1) {
+        const uint64_t slot = (position + static_cast<uint64_t>(__builtin_ctzll(hits)) / 8) & mask;
+        if (control_[slot] == tag && equal_(entry_at(slot)->key, key)) return slot;
+      }
+      if (has_empty(group)) return kNotFound;  // an insert would have stopped here, so the key is not further on
+      position = (position + kGroup * step) & mask;
+    }
+    return kNotFound;
   }
 
-  // Finds the first entry in bucket `from` or later.
-  bool scan(uint64_t from, ObjectCursor* cursor) const {
-    for (uint64_t b = from; b < buckets_.size(); ++b) {
-      if (buckets_[b]) {
-        cursor->index = b;
-        cursor->node = buckets_[b];
+  // The first empty or deleted slot on `h`'s probe sequence; false when the table has none (or no table).
+  bool find_free(uint64_t h, uint64_t* slot) const {
+    const uint64_t mask = capacity() - 1, groups = capacity() / kGroup;
+    uint64_t position = h & mask;
+    for (uint64_t step = 1; step <= groups; ++step) {
+      const uint64_t free = free_slots(load_group(position));
+      if (free) {
+        *slot = (position + static_cast<uint64_t>(__builtin_ctzll(free)) / 8) & mask;
         return true;
       }
+      position = (position + kGroup * step) & mask;
     }
     return false;
   }
 
-  // Moves to a table of `buckets` buckets, relinking the existing entries.
-  bool resize(uint64_t buckets) {
-    Node** fresh_memory = container_support::allocate_array<Node*>(allocator_, buckets);
-    if (!fresh_memory) return false;
-    const ArrayView<Node*> fresh(fresh_memory, buckets);
-    fresh.fill(nullptr);
-    for (uint64_t b = 0; b < buckets_.size(); ++b) {
-      for (Node* n = buckets_[b]; n;) {
-        Node* following = n->next;
-        Node** slot = &fresh[n->hash & (buckets - 1)];
-        n->next = *slot;
-        *slot = n;
-        n = following;
+  // Doubles the table, or rebuilds it at the same size when deleted slots take most of the load. Failure is tolerated by put().
+  void make_room() {
+    const uint64_t slots = capacity();
+    if (slots == 0) {
+      (void)rebuild(kInitialSlots);
+      return;
+    }
+    if (size_ < max_load(slots) / 2) {
+      (void)rebuild(slots);
+      return;
+    }
+    if (slots <= UINT64_MAX / 4) (void)rebuild(slots * 2);
+  }
+
+  // Moves every entry into a fresh table of `slots` slots (a power of two, at least kGroup).
+  [[nodiscard]] bool rebuild(uint64_t slots) {
+    if (slots > (UINT64_MAX - kGroup) / (sizeof(Slot) + 1)) [[unlikely]] return false;
+    const uint64_t table_bytes = slots * sizeof(Slot);
+    void* memory = container_support::allocate_bytes(allocator_, table_bytes + slots + kGroup, alignof(Slot));
+    if (!memory) [[unlikely]] return false;
+    // The table and its control bytes share the allocation: the slots first (aligned for them), the control bytes after.
+    const ArrayView<Slot> old_slots = slots_;
+    const ArrayView<uint8_t> old_control = control_;
+    slots_ = ArrayView<Slot>(static_cast<Slot*>(memory), slots);
+    control_ = ArrayView<uint8_t>(static_cast<uint8_t*>(memory) + table_bytes, slots + kGroup);
+    control_.fill(kEmpty);
+    deleted_ = 0;
+    for (uint64_t i = 0; i < old_slots.size(); ++i) {
+      if (!(old_control[i] & 0x80)) continue;
+      Entry* from = entry_in(old_slots, i);
+      const uint64_t h = hash_(from->key);
+      uint64_t slot = 0;
+      (void)find_free(h, &slot);  // (the new table has room for every entry, with no deleted slots)
+      new (entry_at(slot)) Entry(container_support::move(*from));
+      from->~Entry();
+      set_control(slot, tag_of(h));
+    }
+    allocator_.deallocate(old_slots.data());
+    return true;
+  }
+
+  void destroy_entries() {
+#if __has_builtin(__is_trivially_destructible)
+    if constexpr (__is_trivially_destructible(Entry)) return;
+#endif
+    for (uint64_t i = 0; i < capacity(); ++i)
+      if (control_[i] & 0x80) entry_at(i)->~Entry();
+  }
+
+  bool scan(uint64_t from, ObjectCursor* cursor) const {
+    for (uint64_t i = from; i < capacity(); ++i) {
+      if (control_[i] & 0x80) {
+        cursor->index = i;
+        cursor->node = nullptr;
+        return true;
       }
     }
-    allocator_.deallocate(buckets_.data());
-    buckets_ = fresh;
-    return true;
+    return false;
   }
 
   allocators::IAllocator& allocator_;
   Hash hash_;
   Equal equal_;
-  ArrayView<Node*> buckets_;  // the table; its size is the (power of two) bucket count
-  uint64_t size_ = 0;
+  ArrayView<Slot> slots_;       // the table (a power of two of slots, or empty); owns the allocation, which control_ shares
+  ArrayView<uint8_t> control_;  // one byte per slot, then kGroup mirror bytes
+  uint64_t size_ = 0;           // full slots
+  uint64_t deleted_ = 0;        // deleted slots (they count towards the load until the table is rebuilt)
 };

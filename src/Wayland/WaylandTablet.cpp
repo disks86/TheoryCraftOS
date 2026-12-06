@@ -35,9 +35,9 @@ enum : uint16_t { kToolType = 0, kToolCapability = 3, kToolDone = 4, kProximityI
                   kButton = 17, kFrame = 18 };
 }  // namespace
 
-void Server::announce_tablet(Client& c, uint32_t seat_id, Resource& seat) {
+void Server::announce_tablet(Client& c, uint32_t seat_id, uint32_t version) {
   uint32_t tablet = 0, pen = 0, eraser = 0;
-  if (!new_server_object(c, Iface::Tablet, seat.version, &tablet)) return;
+  if (!new_server_object(c, Iface::Tablet, version, &tablet)) return;
   Event added(seat_id, 0);      // tablet_added
   added.u(tablet);
   send(c, added);
@@ -47,7 +47,7 @@ void Server::announce_tablet(Client& c, uint32_t seat_id, Resource& seat) {
   send(c, Event(tablet, 3));      // done
   for (uint32_t k = 0; k < 2; ++k) {
     uint32_t tool = 0;
-    if (!new_server_object(c, Iface::TabletTool, seat.version, &tool)) return;
+    if (!new_server_object(c, Iface::TabletTool, version, &tool)) return;
     Event t(seat_id, 1);      // tool_added
     t.u(tool);
     send(c, t);
@@ -79,7 +79,7 @@ void Server::tablet_request(Client& c, uint32_t id, Resource& r, uint16_t opcode
         in.object();
         if (!in.ok()) return;
         if (!new_object(c, object, Iface::TabletSeat, r.version, id)) return;
-        if (Resource* seat = c.objects.find(object)) announce_tablet(c, object, *seat);
+        if (Resource* seat = c.objects.find(object)) announce_tablet(c, object, seat->version);
       } else if (opcode == 1) {
         destroy_object(c, id);
       } else {

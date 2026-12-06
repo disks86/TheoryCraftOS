@@ -147,12 +147,11 @@ int main() {
     Hive<uint32_t> small(alloc);
     alloc.fail_after = 0;
     CHECK(small.emplace(1u) == nullptr && small.count() == 0 && !small.reserve(10));
-    alloc.fail_after = 2;  // the block and its slots fit, the bitmap does not
-    CHECK(small.emplace(1u) == nullptr);
-    alloc.fail_after = -1;
+    alloc.fail_after = 1;  // a block (header, bitmap, free chain and slots) is one allocation, so one is enough
     const int64_t before = alloc.live;
     CHECK(small.emplace(5u) && *small.begin() == 5u);
-    CHECK(alloc.live > before);
+    CHECK(alloc.live == before + 1 && alloc.fail_after == 0);
+    alloc.fail_after = -1;
   }
   CHECK(alloc.live == 0);
 

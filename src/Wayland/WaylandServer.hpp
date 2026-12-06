@@ -750,7 +750,8 @@ class Server final : public desktop::IWindowsSession {
   bool commit_layer(Client& c, Surface& s, bool had_buffer);
   // Places every layer surface again (anchors, margins, the others' exclusive zones) and asks those whose size changed for the new one.
   void arrange_layers();
-  void announce_tablet(Client& c, uint32_t seat_id, Resource& seat);
+  // (takes the seat's version, not its Resource: the objects it makes may move the seat's entry in c.objects)
+  void announce_tablet(Client& c, uint32_t seat_id, uint32_t version);
   uint32_t menu_window_ = 0;                // a toplevel's show_window_menu, until the desktop takes it
   int32_t menu_x_ = 0, menu_y_ = 0;
   uint32_t active_window_ = 0;

@@ -123,8 +123,7 @@ class SharedPointer {
   template <class U, class... Args>
   static SharedPointer make_as(allocators::IAllocator& allocator, Args&&... args) {
     using Block = shared_detail::InlineControl<U>;
-    static_assert(alignof(Block) <= 64, "type is over-aligned for the allocator");
-    void* memory = allocator.allocate(sizeof(Block));
+    void* memory = allocators::allocate_object<Block>(allocator);
     if (!memory) return SharedPointer();
     Block* block = new (memory) Block(allocator);
     U* object = new (block->storage) U(util::forward<Args>(args)...);

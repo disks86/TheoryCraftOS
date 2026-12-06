@@ -108,7 +108,7 @@ class LinkedList final : public IObjectContainer<T> {
   // Allocates a node holding `value` and puts it between `before` and `after`.
   bool link(Node* before, Node* after, const T& value) {
     static_assert(container_support::kFitsAllocatorAlignment<Node>, "type is over-aligned for the allocator");
-    void* memory = allocator_.allocate(sizeof(Node));
+    void* memory = container_support::allocate_object<Node>(allocator_);
     if (!memory) [[unlikely]] return false;
     Node* node = new (memory) Node{before, after, value};
     (before ? before->next : head_) = node;

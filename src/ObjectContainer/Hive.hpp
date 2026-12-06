@@ -28,7 +28,8 @@
 // objects other code points at (tasks, connections, buffers, descriptors).
 //
 // The elements live in blocks that are allocated as the hive grows (8 elements
-// at first, doubling up to 1024). A block keeps a bitmap of its live slots and a
+// at first, doubling up to 1024), each block one allocation with its bookkeeping
+// in front of its slots. A block keeps a bitmap of its live slots and a
 // free list through its erased slots, so insert() reuses a hole before it takes
 // fresh space, and iteration skips holes a word of the bitmap at a time. A block
 // whose last element is erased is given back, except for the only one left.
@@ -153,21 +154,45 @@ class Hive final : public IObjectContainer<T> {
   }
 
  private:
-  static constexpr uint64_t kNone = UINT64_MAX;
+  static constexpr uint16_t kNone = UINT16_MAX;
+  static_assert(kMaxBlock < kNone, "slot numbers must fit the 16-bit free chain");
 
+  // A block is one allocation: this header, the live bitmap, the free-chain links, then the slots (see layout_for). The fields that
+  // every emplace and erase touch come first, so they share the header's first line with the views; the list links follow.
   struct Block {
-    ArrayView<T> slots;          // the storage; only slots with a bit set in `live` hold an element
-    ArrayView<uint64_t> live;    // one bit per slot
-    ArrayView<uint64_t> links;   // per slot: the next erased slot, while the slot is on the free chain
-    uint64_t count = 0;          // live elements
-    uint64_t fresh = 0;          // slots below this have been used before; those from here on never
-    uint64_t free_slot = kNone;  // head of the chain of erased slots below `fresh`
-    Block* previous = nullptr;   // all blocks, in allocation order
+    uint32_t count = 0;            // live elements
+    uint32_t fresh = 0;            // slots below this have been used before; those from here on never
+    uint16_t free_slot = kNone;    // head of the chain of erased slots below `fresh`
+    bool on_free_list = false;
+    ArrayView<T> slots;            // the storage; only slots with a bit set in `live` hold an element
+    ArrayView<uint64_t> live;      // one bit per slot
+    ArrayView<uint16_t> links;     // per slot: the next erased slot, while the slot is on the free chain
+    Block* previous = nullptr;     // all blocks, in allocation order
     Block* next = nullptr;
     Block* free_previous = nullptr;  // blocks with room left (a hole or fresh slots)
     Block* free_next = nullptr;
-    bool on_free_list = false;
   };
+
+  struct BlockLayout {
+    uint64_t live, links, slots, bytes, alignment;  // byte offsets of the parts from the start of the block, its size and alignment
+  };
+  static constexpr uint64_t align_up(uint64_t n, uint64_t alignment) { return (n + alignment - 1) & ~(alignment - 1); }
+  static constexpr BlockLayout layout_for(uint64_t slots) {
+    static_assert(sizeof(T) <= (uint64_t{1} << 40), "a block's size must not overflow");  // (here: T may be incomplete where Hive<T> is declared)
+    BlockLayout l{};
+    l.live = align_up(sizeof(Block), alignof(uint64_t));
+    l.links = l.live + (slots + 63) / 64 * sizeof(uint64_t);
+    l.slots = align_up(l.links + slots * sizeof(uint16_t), alignof(T));
+    l.bytes = l.slots + slots * sizeof(T);
+    l.alignment = alignof(T) > alignof(Block) ? alignof(T) : alignof(Block);
+    return l;
+  }
+  // A part of a block's allocation, as U. The offset comes from layout_for, which aligns it for U and keeps it inside the allocation;
+  // the block owns that memory for its lifetime. Block and T are constructed in place; uint64_t and uint16_t need no construction.
+  template <class U>
+  static U* part_of(void* block_memory, uint64_t offset) {
+    return static_cast<U*>(static_cast<void*>(static_cast<unsigned char*>(block_memory) + offset));
+  }
 
   static bool is_live(const Block& block, uint64_t slot) {
     return slot < block.slots.size() && (block.live[slot / 64] >> (slot % 64) & 1) != 0;
@@ -191,23 +216,13 @@ class Hive final : public IObjectContainer<T> {
 
   Block* add_block() {
     const uint64_t slots = next_block_size_;
-    Block* block = container_support::allocate_array<Block>(allocator_, 1);
-    if (!block) return nullptr;
-    new (block) Block();
-    T* storage = container_support::allocate_array<T>(allocator_, slots);
-    uint64_t* live = container_support::allocate_array<uint64_t>(allocator_, (slots + 63) / 64);
-    uint64_t* links = container_support::allocate_array<uint64_t>(allocator_, slots);
-    if (!storage || !live || !links) {
-      if (storage) allocator_.deallocate(storage);
-      if (live) allocator_.deallocate(live);
-      if (links) allocator_.deallocate(links);
-      block->~Block();
-      allocator_.deallocate(block);
-      return nullptr;
-    }
-    block->slots = ArrayView<T>(storage, slots);
-    block->live = ArrayView<uint64_t>(live, (slots + 63) / 64);
-    block->links = ArrayView<uint64_t>(links, slots);
+    const BlockLayout layout = layout_for(slots);
+    void* memory = container_support::allocate_bytes(allocator_, layout.bytes, layout.alignment);
+    if (!memory) [[unlikely]] return nullptr;
+    Block* block = new (memory) Block();
+    block->slots = ArrayView<T>(part_of<T>(memory, layout.slots), slots);
+    block->live = ArrayView<uint64_t>(part_of<uint64_t>(memory, layout.live), (slots + 63) / 64);
+    block->links = ArrayView<uint16_t>(part_of<uint16_t>(memory, layout.links), slots);
     block->live.fill(0);
     block->previous = tail_;
     (tail_ ? tail_->next : head_) = block;
@@ -230,9 +245,6 @@ class Hive final : public IObjectContainer<T> {
     (block->previous ? block->previous->next : head_) = block->next;
     (block->next ? block->next->previous : tail_) = block->previous;
     capacity_ -= block->slots.size();
-    allocator_.deallocate(block->slots.data());
-    allocator_.deallocate(block->live.data());
-    allocator_.deallocate(block->links.data());
     block->~Block();
     allocator_.deallocate(block);
   }
@@ -260,7 +272,7 @@ class Hive final : public IObjectContainer<T> {
     block->slots[slot].~T();
     block->live[slot / 64] &= ~(uint64_t{1} << (slot % 64));
     block->links[slot] = block->free_slot;
-    block->free_slot = slot;
+    block->free_slot = static_cast<uint16_t>(slot);
     if (!block->on_free_list) link_free(block);
     --block->count;
     --size_;

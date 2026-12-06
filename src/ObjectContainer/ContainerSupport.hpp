@@ -30,16 +30,17 @@ constexpr T&& move(T& value) {
   return static_cast<T&&>(value);
 }
 
-// Memory from the allocator is at least 64-byte aligned.
 template <class T>
-inline constexpr bool kFitsAllocatorAlignment = alignof(T) <= 64;
+inline constexpr bool kFitsAllocatorAlignment = alignof(T) <= allocators::kMaxObjectAlignment;
+
+using allocators::allocate_bytes;
+using allocators::allocate_object;
 
 // Allocates room for `count` Ts, or nullptr (also on size overflow).
 template <class T>
-T* allocate_array(allocators::IAllocator& allocator, uint64_t count) {
+[[nodiscard]] T* allocate_array(allocators::IAllocator& allocator, uint64_t count) {
   static_assert(kFitsAllocatorAlignment<T>, "type is over-aligned for the allocator");
-  if (count == 0 || count > UINT64_MAX / sizeof(T)) return nullptr;
-  return static_cast<T*>(allocator.allocate(count * sizeof(T)));
+  if (count == 0 || count > UINT64_MAX / sizeof(T)) [[unlikely]] return nullptr;
+  return static_cast<T*>(allocate_bytes(allocator, count * sizeof(T), alignof(T)));
 }
-
 }  // namespace container_support
