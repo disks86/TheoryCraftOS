@@ -33,18 +33,60 @@ struct X86Context {
   uint64_t rip = 0;
   uint64_t rflags = 0x202;
   uint8_t fpu[512] = {};      // FXSAVE image (x87 and SSE state, MXCSR at byte 24)
-  uint8_t ymm_high[256] = {};      // bits 255:128 of YMM0..15 (AVX); not part of the CONTEXT in memory, kept across an exception by the emulator
+  uint8_t ymm_high[256] = {};      // bits 255:128 of YMM0..15 (AVX, XSAVE component 2); kept across an exception by the emulator
+  // The extended (XSAVE) state beyond x87 and SSE that a CONTEXT carries in its XSTATE (CONTEXT_XSTATE): which components this context holds (bit 2 AVX, whose
+  // registers are ymm_high; 5, 6, 7 AVX-512), and which of those are in use - a clear bit there means the component is in its initial state (all zero), whatever
+  // the bytes say. No bit in `xstate_present`: the context has the legacy registers only, and a thread given it keeps the extended registers it has.
+  uint64_t xstate_present = 0;
+  uint64_t xstate_in_use = 0;
+  uint8_t opmask[64] = {};         // k0..k7 (component 5)
+  uint8_t zmm_high[512] = {};      // bits 511:256 of ZMM0..15 (component 6)
+  uint8_t zmm_upper[1024] = {};    // ZMM16..31 (component 7)
+  // The hardware breakpoints (CONTEXT_DEBUG_REGISTERS): Dr0..Dr3, Dr6, Dr7. `debug_present`: the context holds them (a thread given it gets them); without it the
+  // thread keeps the ones it has.
+  enum DebugRegister : uint32_t { kDr0, kDr1, kDr2, kDr3, kDr6, kDr7 };
+  uint64_t dr[6] = {};
+  bool debug_present = false;
 };
+
+// The registers of XSAVE component `feature` in `context` (2, 5, 6, 7); empty for another one.
+ByteView xstate_component(X86Context& context, uint32_t feature);
+ConstByteView xstate_component(const X86Context& context, uint32_t feature);
+
+// How this machine lays out the XSAVE components the kernel enables (XCR0) - CPUID leaf 0xD - which KUSER_SHARED_DATA.XState tells programs and the XSTATE of
+// their CONTEXTs follows. Offsets count from the start of an XSAVE area (its 512-byte legacy part first, then the 64-byte header); in the standard layout every
+// component has its fixed offset, in the compacted one (XSAVEC) the components present follow one another, each 64-byte aligned where `aligned` says so.
+struct XStateLayout {
+  uint64_t enabled = 0;            // XCR0: x87, SSE and the components switched with threads (0: no XSAVE, or no AVX)
+  uint64_t aligned = 0;            // components that start on 64 bytes when compacted (CPUID.(0xD,i):ECX bit 1)
+  bool optimized = false;          // XSAVEOPT
+  bool compaction = false;         // XSAVEC: CONTEXTs use the compacted layout
+  uint32_t offset[64] = {};
+  uint32_t size[64] = {};
+  uint32_t standard_bytes = 0;     // a standard-layout area for everything enabled (legacy part and header included)
+  uint32_t compacted_bytes = 0;    // a compacted one
+};
+const XStateLayout& xstate_layout();
+constexpr uint32_t kXStateLegacyBytes = 512, kXStateHeaderBytes = 64;
+constexpr uint64_t kXStateCompacted = uint64_t{1} << 63;      // XCOMP_BV bit 63: the area is compacted
+// Where component `feature` starts in an area whose header has `compaction_mask` (bit 63 clear: the standard layout).
+uint32_t xstate_offset(const XStateLayout& layout, uint64_t compaction_mask, uint32_t feature);
+// The size of the XSTATE of a CONTEXT (header and components, without the legacy part) that holds the components of `mask`, laid out by `compaction_mask`.
+uint32_t xstate_bytes(const XStateLayout& layout, uint64_t compaction_mask, uint64_t mask);
+// KUSER_SHARED_DATA.XState (XSTATE_CONFIGURATION, 0x348 bytes at 0x3D8) for `layout`.
+constexpr uint32_t kXStateConfigurationAt = 0x3D8, kXStateConfigurationBytes = 0x348;
+void write_xstate_configuration(const XStateLayout& layout, ByteView out);
 
 constexpr uint32_t kContextBytes = 0x4D0;           // sizeof(CONTEXT) of x64
 constexpr uint32_t kExceptionRecordBytes = 0x98;    // sizeof(EXCEPTION_RECORD)
-constexpr uint32_t kContextAmd64 = 0x100000, kContextControl = 1, kContextInteger = 2, kContextSegments = 4, kContextFloatingPoint = 8;
+constexpr uint32_t kContextAmd64 = 0x100000, kContextControl = 1, kContextInteger = 2, kContextSegments = 4, kContextFloatingPoint = 8, kContextDebugRegisters = 0x10;
 
 // A 32-bit program's (i386): its own CONTEXT and EXCEPTION_RECORD layouts, which the functions below read and write for a process of UserArch::X86_32.
 constexpr uint32_t kContextBytes32 = 0x2CC, kExceptionRecordBytes32 = 0x50;
 constexpr uint32_t kContextI386 = 0x10000, kContextExtendedRegisters = 0x20;      // (control, integer, segments and floating point are the same bits)
 
 constexpr uint32_t kStatusAccessViolation = 0xC0000005u;
+constexpr uint32_t kContextXState = 0x40;      // CONTEXT_XSTATE (with the architecture's flag): a CONTEXT_EX and an XSTATE follow the CONTEXT
 
 struct ExceptionInfo {
   uint32_t code = 0;
@@ -56,7 +98,22 @@ struct ExceptionInfo {
 
 // What an x86 exception means as an NT exception (STATUS_ACCESS_VIOLATION for a page fault, ...). `error` is the CPU's error code, `cr2` the faulting address. A
 // breakpoint is reported at the INT3 itself; the context stays after it (a 32-bit program's CONTEXT is at the INT3, which dispatch_exception sees to). False for an exception that cannot be delivered (machine check, ...).
-bool fault_to_exception(uint64_t vector, uint64_t error, uint64_t cr2, X86Context* at, ExceptionInfo* out);
+// `code` is what could be read of the instruction at the fault (up to 16 bytes; for a general-protection fault it tells a privileged instruction from an access
+// violation, as Windows does), `code32` whether it is 32-bit code. An INT 2D (a debug service) is a breakpoint after it, INT 2C an assertion failure, INT 29
+// (__fastfail) STATUS_STACK_BUFFER_OVERRUN that cannot be continued, which ntdll gives to no handler.
+// NtRaiseException with FirstChance TRUE: the exception the program raises - the EXCEPTION_RECORD at `record_at` with the CONTEXT at `context_at` - goes to
+// KiUserExceptionDispatcher the way a fault does, as on Windows (a breakpoint's CONTEXT a byte back; the debugger has it from there). `current` is the thread's
+// registers, for what the CONTEXT's flags leave out. The thread is to go on from the CONTEXT this writes at `*entry_at`, the way NtContinue goes on.
+// STATUS_ACCESS_VIOLATION for memory that cannot be used, STATUS_INVALID_PARAMETER for more than 15 parameters.
+uint32_t raise_exception_first_chance(Process& process, uint64_t record_at, uint64_t context_at, const X86Context& current, uint64_t* entry_at);
+// Raises `info` in the calling thread from inside a system service, as Windows' KeRaiseUserException does (NtClose of a handle that is not one, in a process a
+// debugger is attached to): `current` is the thread as it entered the service; if a handler (or the debugger) continues the exception, the thread returns from the
+// service with `result`. The thread is to go on from the CONTEXT this writes at `*entry_at`. STATUS_ACCESS_VIOLATION if its stack cannot take the frame.
+uint32_t raise_service_exception(Process& process, const X86Context& current, const ExceptionInfo& info, uint32_t result, uint64_t* entry_at);
+bool fault_to_exception(uint64_t vector, uint64_t error, uint64_t cr2, X86Context* at, ExceptionInfo* out, ConstByteView code = ConstByteView(), bool code32 = false);
+// The debug services of INT 2D that a 64-bit program's thread goes on from without an exception (BREAKPOINT_PRINT, _LOAD_SYMBOLS, _UNLOAD_SYMBOLS, _COMMAND_STRING:
+// there is no kernel debugger to tell): the service number is in RAX. The thread goes on 3 bytes after the INT 2D, as on Windows (the byte after it is skipped).
+constexpr bool debug_service_is_silent(uint64_t service) { return service == 1 || service == 3 || service == 4 || service == 5; }
 
 // Pushes the CONTEXT of `at` and the EXCEPTION_RECORD of `info` on the program's stack and sets up `*entry` to call dispatcher(record, context): ntdll's
 // KiUserExceptionDispatcher. False if the stack cannot take them (the program has run out of stack: it ends).
@@ -82,9 +139,15 @@ struct ContextView {
   bool layout32 = false;      // the buffer is an i386 CONTEXT (WOW64_CONTEXT), 0x2CC bytes; otherwise an x64 one
   bool thread32 = false;      // the thread runs 32-bit code: its code segment is the 32-bit one, and its instruction and stack pointers stay below 2 GiB
   bool in_service = false;    // the thread is inside a system service (CONTEXT_SERVICE_ACTIVE, for a caller that asks with CONTEXT_EXCEPTION_REQUEST)
+  bool in_exception = false;  // the thread is stopped at an exception it is dispatching, for its debugger (CONTEXT_EXCEPTION_ACTIVE)
 };
 bool apply_context(Process& process, uint64_t address, X86Context* context, const ContextView& view);
 bool store_context(Process& process, uint64_t address, const X86Context& context, const ContextView& view);
+// The same with the NTSTATUS a system service answers: STATUS_ACCESS_VIOLATION for memory that cannot be read or written, STATUS_INVALID_PARAMETER for a CONTEXT that is
+// not of the expected layout or whose XSTATE is malformed, STATUS_NOT_SUPPORTED for CONTEXT_XSTATE on a machine without extended state, and (store_context_status)
+// STATUS_BUFFER_OVERFLOW when the XSTATE is too small for the components asked for (its header says which, the rest of the CONTEXT is written).
+uint32_t apply_context_status(Process& process, uint64_t address, X86Context* context, const ContextView& view);
+uint32_t store_context_status(Process& process, uint64_t address, const X86Context& context, const ContextView& view);
 
 // The WoW64 CPU area of a thread of a 32-bit program (WOW64_CPURESERVED: Flags, Machine = IMAGE_FILE_MACHINE_I386, then the thread's WOW64_CONTEXT at offset 4 and
 // a pointer to its extended context at 0x2D0), where TEB64.TlsSlots[WOW64_TLS_CPURESERVED] points (docs/Wow64.md). Writes all of the registers into it, with

@@ -21,6 +21,7 @@
 #include "Hardware/Guest/PvPanic.hpp"
 #include "Hardware/IoPort.hpp"
 #include "Kernel/Apic.hpp"
+#include "Kernel/Thread.hpp"
 #include "Kernel/UserEntry.hpp"
 
 #include <atomic>
@@ -239,6 +240,8 @@ extern "C" kernel::Frame* tcos_interrupt_dispatch(kernel::Frame* frame) {
   const kernel::HandlerSlot slot = kernel::g_handlers[vector];
   if (slot.handler) return slot.handler(frame, slot.context);
   if (vector < 32 && (frame->cs & 3) == 3 && kernel::g_user_fault_handler) return kernel::g_user_fault_handler(frame);      // a user program's fault is its own, not the kernel's
+  if (vector == 1 && (kernel::take_debug_status() & 0xF)) return frame;      // a data breakpoint of a program's thread hit by the kernel reading or writing its memory:
+                                                                              // nothing to tell (Windows does not either); it is a trap, the access is done
   if (vector < 32) [[unlikely]] kernel::panic(kernel::exception_name(vector), frame);
   // An interrupt nobody asked for (a stray firmware timer, spurious): acknowledge and go on.
   kernel::apic::acknowledge_stray(vector);

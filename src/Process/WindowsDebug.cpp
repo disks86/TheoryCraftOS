@@ -562,13 +562,13 @@ uint32_t nt_debug_continue(Process& p, const SyscallRequest& r) {
   if (r.args[1] == 0 || !p.read_user(r.args[1], ByteView(id, 16))) return kAccessViolation;
   uint64_t pid = 0, tid = 0;
   for (uint32_t i = 0; i < 8; ++i) { pid |= uint64_t{id[i]} << (8 * i); tid |= uint64_t{id[8 + i]} << (8 * i); }
+  // The answers there are: DBG_CONTINUE, DBG_EXCEPTION_HANDLED, DBG_EXCEPTION_NOT_HANDLED and DBG_REPLY_LATER; anything else is STATUS_INVALID_PARAMETER, as
+  // on Windows (and the event stays to be answered).
+  const uint32_t answer = uint32_t(r.args[2]);
+  if (answer != kDbgContinue && answer != kDbgNotHandled && answer != 0x00010001u && answer != 0x40010001u) [[unlikely]] return kInvalidParameter;
   uint32_t status = kSuccess;
   DebugObject* o = object_of_handle(p, r.args[0], &status);
   if (!o) return status;
-  const uint32_t answer = uint32_t(r.args[2]);
-  if (answer != kDbgContinue && answer != kDbgNotHandled && answer != 0x40010001u && answer != 0x40010002u && answer != 0x00010001u && answer != 0xC0000005u && true) {
-    // (other statuses are passed on as they are: the debuggee sees them as the answer)
-  }
   ObjectManager* objects = system_objects();
   ISystemSync& sync = objects->sync();
   sync.lock();

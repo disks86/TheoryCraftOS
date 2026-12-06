@@ -1116,6 +1116,7 @@ EXPORT NTSTATUS NTAPI RtlDeleteCriticalSection(PRTL_CRITICAL_SECTION cs) {
 #else
 #include "except.inc"
 #endif
+#include "xstate.inc"      /* CONTEXT_EX and the extended processor state (both CONTEXT layouts, in either ntdll) */
 #include "actctx.inc"
 /* KUSER_SHARED_DATA.ProcessorFeatures, which the kernel fills from CPUID (windows_processor_features in src/Process/WindowsStartup.cpp). */
 EXPORT BOOLEAN NTAPI RtlIsProcessorFeaturePresent(ULONG feature) { return feature < 64 && ((const volatile BYTE *)(ULONG_PTR)0x7FFE0274)[feature] != 0; }

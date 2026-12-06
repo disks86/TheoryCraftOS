@@ -498,11 +498,6 @@ EXPORT NTSTATUS NTAPI RtlWerpReportException(ULONG pid, HANDLE process, PVOID re
 EXPORT void NTAPI RtlRaiseNoncontinuableException(EXCEPTION_RECORD *record, PCONTEXT context) { (void)context; record->ExceptionFlags |= 1; RtlRaiseException(record); }
 EXPORT BOOLEAN NTAPI RtlGuardCheckLongJumpTarget(PVOID target, BOOL is_export, PBOOL valid) { (void)target; (void)is_export; if (valid) *valid = TRUE; return TRUE; }
 EXPORT NTSTATUS NTAPI RtlCheckProcessParameters(PVOID a, PVOID b, PVOID c, PVOID d) { (void)a; (void)b; (void)c; (void)d; return STATUS_SUCCESS; }
-EXPORT NTSTATUS NTAPI RtlCopyContext(PVOID destination, ULONG flags, PVOID source) {
-  (void)flags;
-  memcpy(destination, source, sizeof(CONTEXT));
-  return STATUS_SUCCESS;
-}
 /* The libraries this process unloaded (the last 64, as RTL_UNLOAD_EVENT_TRACE records): debuggers and crash reporters read it. Nothing is recorded yet, so it is
  * an empty table of the right shape - all its records zero, which is how a reader knows where the used ones end. */
 typedef struct {

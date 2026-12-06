@@ -122,10 +122,11 @@ EXPORT NTSTATUS NTAPI NtReadVirtualMemoryEx(HANDLE process, PVOID base, PVOID bu
   if (flags & ~1u) return STATUS_INVALID_PARAMETER;
   return NtReadVirtualMemory(process, base, buffer, size, read);
 }
-/* NtContinueEx(PCONTEXT, PVOID Argument): the argument is a BOOLEAN for the test alert, or (when it is a pointer) a CONTINUE_ARGUMENT whose first word holds flags (bit 0: test alert). */
+/* NtContinueEx(PCONTEXT, PVOID Argument): the argument is a BOOLEAN for the test alert, or (when it is a pointer) a KCONTINUE_ARGUMENT - {KCONTINUE_TYPE ContinueType;
+ * ULONG ContinueFlags; ULONGLONG Reserved[2]} - whose ContinueFlags (the second ULONG) hold KCONTINUE_FLAG_TEST_ALERT (1). */
 EXPORT NTSTATUS NTAPI NtContinueEx(PVOID context, PVOID argument) {
   BOOLEAN test_alert = FALSE;
-  if ((ULONG_PTR)argument > 0xFF) test_alert = (*(const ULONG *)argument & 1) != 0; else test_alert = argument != NULL;
+  if ((ULONG_PTR)argument > 0xFF) test_alert = (((const ULONG *)argument)[1] & 1) != 0; else test_alert = argument != NULL;
   return NtContinue((CONTEXT *)context, test_alert);
 }
 EXPORT NTSTATUS NTAPI NtCreateDirectoryObjectEx(PHANDLE handle, ULONG access, POBJECT_ATTRIBUTES attributes, HANDLE shadow, ULONG flags) {

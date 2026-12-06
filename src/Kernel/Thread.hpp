@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include "Utility/ArrayView.hpp"
 #include <stdint.h>
 #include <type_traits>
 #include "Allocators/IAllocator.hpp"
@@ -42,6 +43,15 @@ struct WaitList {
   Thread* head = nullptr;
   Thread* tail = nullptr;
 };
+
+// Hardware breakpoints: DR0..DR3, the status (DR6) and the control (DR7) register.
+struct DebugRegisters {
+  uint64_t address[4] = {};
+  uint64_t status = 0;
+  uint64_t control = 0;
+};
+constexpr uint64_t kDr7UserBits = 0xFFFF0355ull;      // L0..L3, LE, GE, and R/W and LEN of each breakpoint
+constexpr uint64_t kDr7Enables = 0xFFull;              // (any L or G bit: the breakpoints are live)
 
 // A kernel thread. The fields are the scheduler's business; use the functions below.
 struct Thread {
@@ -111,11 +121,29 @@ struct Thread {
   // The CPU state beyond x87 and SSE (AVX and AVX-512 registers), saved here when the thread leaves a core and loaded when it comes back (XSAVE format, 64-byte aligned;
   // nullptr for threads made before enable_extended_state(), which never use it). The interrupt frames keep only the x87/SSE part: the kernel does not touch the rest.
   uint8_t* xstate = nullptr;
+  // Its hardware breakpoints (a user program's: Windows' CONTEXT_DEBUG_REGISTERS). The debug registers of the core hold them while it runs if dr7 enables any.
+  DebugRegisters debug;
 };
+
+// The calling thread's hardware breakpoints, as debug_registers() gives them, and set_debug_registers() changes them (also in the processor at once): the
+// addresses at and above `user_limit` become 0 and DR7 keeps what a user program may set (the local enables, LE and GE, and each breakpoint's type and length),
+// as Windows sanitizes them. take_debug_status() is DR6 after a debug exception - which breakpoints were hit, single step (BS), task switch (BT), access to a debug
+// register (BD), bits 0-3 and 13-15 - and clears it for the next one.
+DebugRegisters debug_registers();
+void set_debug_registers(const DebugRegisters& registers, uint64_t user_limit);
+uint64_t take_debug_status();
 
 // Turns on the CPU's extended register state (XSAVE: AVX, and AVX-512 where all of it is there) on the calling core, so that user programs may use those registers;
 // threads made afterwards keep theirs across switches. Called on every core (the first call decides the state saved). Returns the XCR0 mask in force (0: none).
 uint64_t enable_extended_state();
+// The components of the extended state that go with threads (XCR0 without x87 and SSE; 0: none), and the size of a save area for them (the standard XSAVE layout).
+uint64_t extended_state_mask();
+uint64_t extended_state_bytes();
+// The calling thread's live extended registers (it is on this core, and the kernel never changes them) saved into `area` with XSAVE in the standard layout - the
+// components of extended_state_mask(), MXCSR with them - or loaded from it with XRSTOR, `components` only (those whose XSTATE_BV bit is clear get their initial
+// state). The area is 64-byte aligned and at least extended_state_bytes() long; false (nothing done) otherwise, or without extended state.
+bool save_extended_state(ByteView area);
+bool load_extended_state(ByteView area, uint64_t components);
 
 constexpr uint32_t kDefaultStackBytes = 8 * 1024 * 1024;   // (what Linux gives a thread; reading a big web page and running its scripts is deep)
 

@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "Process/WindowsStartup.hpp"
+#include "Process/WindowsException.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/Utf16.hpp"
 #include "Windows/tcos_dll_layering.h"
@@ -235,6 +236,10 @@ bool map_shared_user_data(AddressSpace& space, uint32_t processor_count) {
   uint8_t features[64];
   windows_processor_features(features);
   for (uint32_t i = 0; i < 64; ++i) __atomic_store_n(page + 0x274 + i, features[i], __ATOMIC_RELAXED);      // ProcessorFeatures
+  // XState: which extended register state threads have and how a CONTEXT's XSTATE lays it out (RtlGetEnabledExtendedFeatures, InitializeContext, ...).
+  uint8_t xstate[kXStateConfigurationBytes];
+  write_xstate_configuration(xstate_layout(), ByteView(xstate));
+  for (uint32_t i = 0; i < kXStateConfigurationBytes; ++i) __atomic_store_n(page + kXStateConfigurationAt + i, xstate[i], __ATOMIC_RELAXED);
   store_u32(page, 0x04, 1u << 24);                          // TickCountMultiplier: TickCount counts milliseconds
   store_u32(page, 0x260, 19045);                            // NtBuildNumber
   store_u32(page, 0x264, 1);                                // NtProductType: workstation

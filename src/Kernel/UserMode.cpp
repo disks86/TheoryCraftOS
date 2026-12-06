@@ -26,6 +26,7 @@
 #include "Executable/ExecutableKind.hpp"
 #include "Process/Objects.hpp"
 #include "Process/WindowsException.hpp"
+#include "Utility/ByteStream.hpp"
 #include "Process/WindowsMailslots.hpp"
 #include "Process/WindowsRegistry.hpp"
 #include "Process/WindowsMemory.hpp"
@@ -271,6 +272,72 @@ void context_to_frame(const process::X86Context& c, Frame* frame) {
   for (uint32_t i = 0; i < 512; ++i) frame->fpu[i] = c.fpu[i];
 }
 
+// The extended registers (AVX, AVX-512) of the calling thread, which are live on this core while it is in the kernel (the kernel never uses them), and the
+// components of them that X86Context holds: they go into a CONTEXT's XSTATE and come back from one.
+constexpr uint32_t kExtendedAreaBytes = 3072;      // (an XSAVE area of AVX and AVX-512 in the standard layout is 2688 bytes)
+uint64_t extended_components() { return extended_state_mask() & process::xstate_layout().enabled; }
+
+// The calling thread's extended registers into `c` (all the components: present, and in use as the processor says).
+void capture_extended_state(process::X86Context* c) {
+  const uint64_t components = extended_components();
+  if (!components) return;
+  alignas(64) uint8_t area[kExtendedAreaBytes] = {};
+  if (!save_extended_state(ByteView(area))) [[unlikely]] return;
+  const process::XStateLayout& layout = process::xstate_layout();
+  const ConstByteView saved(area);
+  const uint64_t in_use = ByteReader{saved.subview(process::kXStateLegacyBytes, 8)}.le64() & components;      // XSTATE_BV
+  for (uint64_t left = components; left; left &= left - 1) {
+    const uint32_t feature = uint32_t(__builtin_ctzll(left));
+    const ByteView registers = process::xstate_component(*c, feature);
+    if (in_use >> feature & 1) registers.copy_from(saved.subview(layout.offset[feature], registers.size()));
+    else registers.fill(0);
+  }
+  c->xstate_present = components;
+  c->xstate_in_use = in_use;
+}
+
+Task* current_task();
+
+// The calling thread's hardware breakpoints into `c`, and from it (if it holds them) - those of a 32-bit program below 4 GiB.
+void capture_debug_registers(process::X86Context* c) {
+  const DebugRegisters registers = debug_registers();
+  for (uint32_t i = 0; i < 4; ++i) c->dr[i] = registers.address[i];
+  c->dr[process::X86Context::kDr6] = registers.status;
+  c->dr[process::X86Context::kDr7] = registers.control;
+  c->debug_present = true;
+}
+void restore_debug_registers(const process::X86Context& c) {
+  if (!c.debug_present) return;
+  DebugRegisters registers;
+  for (uint32_t i = 0; i < 4; ++i) registers.address[i] = c.dr[i];
+  registers.status = c.dr[process::X86Context::kDr6];
+  registers.control = c.dr[process::X86Context::kDr7];
+  Task* task = current_task();
+  const bool narrow = task && task->program.process() && task->program.process()->arch() == process::UserArch::X86_32;
+  set_debug_registers(registers, narrow ? 0x80000000ull : process::AddressSpace::kUserTop);
+}
+
+// The components `c` carries become the calling thread's (those not in use get their initial state); the others stay as they are.
+void restore_extended_state(const process::X86Context& c) {
+  const uint64_t components = c.xstate_present & extended_components();
+  if (!components) return;
+  alignas(64) uint8_t area[kExtendedAreaBytes] = {};
+  if (!save_extended_state(ByteView(area))) [[unlikely]] return;      // (what the thread has now, MXCSR among it: XRSTOR of the AVX state loads that too)
+  const process::XStateLayout& layout = process::xstate_layout();
+  const ByteView image(area);
+  const uint64_t had = ByteReader{ConstByteView(area).subview(process::kXStateLegacyBytes, 8)}.le64();
+  const uint64_t in_use = (had & ~components) | (c.xstate_in_use & components);
+  ByteWriter header{image.subview(process::kXStateLegacyBytes, process::kXStateHeaderBytes)};
+  header.le64(in_use);      // XSTATE_BV
+  header.zeros(process::kXStateHeaderBytes - 8);      // XCOMP_BV 0 (the standard layout) and the reserved bytes, which XRSTOR wants zero
+  for (uint64_t left = components & in_use; left; left &= left - 1) {
+    const uint32_t feature = uint32_t(__builtin_ctzll(left));
+    const ConstByteView registers = process::xstate_component(c, feature);
+    image.subview(layout.offset[feature], registers.size()).copy_from(registers);
+  }
+  load_extended_state(image, components);
+}
+
 Task* pin_task(uint64_t pid);
 void unpin(Task* task);
 
@@ -325,6 +392,25 @@ bool kill_pending(Task* task) {
 // The thread was asked to stop (SuspendThread) or to end (TerminateThread by another thread). With the program's lock held and interrupts on: a thread told to end ends (its
 // stack goes, and the process with its last thread); one told to stop keeps its registers, says it is parked, and waits to be resumed (it may find other registers in the
 // frame then: SetThreadContext). True if the thread has ended and must leave.
+// A thread of a 64-bit Windows program whose context was set (NtSetContextThread) while it was in a system service, with the trap flag set in the new context: on
+// Windows the single-step exception comes as the service returns, at the new instruction pointer and before that instruction runs, where after NtContinue or for a
+// thread that was stopped in user mode the trap comes after the first instruction (as the processor's own). The frame becomes the dispatch of that exception; false
+// (the frame unchanged, the processor's trap after the first instruction) if it cannot be dispatched. The program's lock is held.
+bool trap_at_service_return(Task* task, Frame* frame) {
+  process::Process* process = task->program.process();
+  if (!(frame->rflags & 0x100) || process->abi() != process::SyscallAbi::Windows || process->arch() != process::UserArch::X86_64 || process->exception_dispatcher() == 0)
+    return false;
+  process::X86Context at, entry;
+  frame_to_context(*frame, &at);
+  capture_extended_state(&at);
+  capture_debug_registers(&at);
+  process::ExceptionInfo info;
+  if (!process::fault_to_exception(1, 0, 0, &at, &info)) [[unlikely]] return false;
+  if (!process::dispatch_exception(*process, at, info, process->exception_dispatcher(), &entry)) [[unlikely]] return false;
+  context_to_frame(entry, frame);
+  return true;
+}
+
 bool stop_point(UserThread* ut, Frame* frame) {
   Task* task = ut->task;
   process::Process* process = task->program.process();
@@ -337,6 +423,8 @@ bool stop_point(UserThread* ut, Frame* frame) {
     if (!__atomic_load_n(&ut->suspend_requested, __ATOMIC_ACQUIRE)) break;
     if (!ut->parked) {
       frame_to_context(*frame, &ut->saved);
+      capture_extended_state(&ut->saved);
+      capture_debug_registers(&ut->saved);
       ut->parked = true;
       task->changed.notify_all();
     }
@@ -344,7 +432,13 @@ bool stop_point(UserThread* ut, Frame* frame) {
   }
   if (ut->parked) {
     ut->parked = false;
-    if (ut->context_dirty) { context_to_frame(ut->saved, frame); ut->context_dirty = false; }
+    if (ut->context_dirty) {
+      context_to_frame(ut->saved, frame);
+      restore_extended_state(ut->saved);
+      restore_debug_registers(ut->saved);
+      ut->context_dirty = false;
+      if (ut->in_call) trap_at_service_return(task, frame);      // (set while it was in a system service)
+    }
   }
   return false;
 }
@@ -428,11 +522,15 @@ Frame* on_syscall(Frame* frame, void*) {
   uint32_t thread_code = 0;
   bool thread_ends = process->take_thread_exit(&thread_code);
   uint64_t context_at = 0;
-  if (alive && !thread_ends && process->take_context_restore(&context_at)) {      // NtContinue
+  bool set_context = false;
+  if (alive && !thread_ends && process->take_context_restore(&context_at, &set_context)) {      // NtContinue, or NtSetContextThread of the calling thread
     process::X86Context context;
     frame_to_context(*frame, &context);
     if (process::apply_context(*process, context_at, &context)) {
       context_to_frame(context, frame);
+      restore_extended_state(context);      // (with CONTEXT_XSTATE: the extended registers it carries; with CONTEXT_DEBUG_REGISTERS, the breakpoints)
+      restore_debug_registers(context);
+      if (set_context) trap_at_service_return(task, frame);
     } else {
       process->terminate(process::kStatusAccessViolation);
       alive = false;
@@ -646,25 +744,39 @@ Frame* on_user_fault(Frame* frame) {
   }
   // A Windows program gets its exception delivered, to be handled by SEH or C++ code (or to end up in ntdll's last resort); only when that cannot be done is the program stopped.
   process::Process* process = task->program.process();
-  if ((frame->vector & 0xFF) == 13 && frame->error == 0x16A && frame->rax == 1 && process->abi() == process::SyscallAbi::Windows) {      // INT 2D, service 1 (a prompt): nothing to do
-    frame->rip += 2;
+  if ((frame->vector & 0xFF) == 13 && frame->error == (0x2D << 3 | 2) && process->abi() == process::SyscallAbi::Windows && process->arch() == process::UserArch::X86_64 &&
+      process::debug_service_is_silent(frame->rax)) {      // INT 2D, a debug service without an exception (BREAKPOINT_PRINT, ...): it goes on past it
+    frame->rip += 3;
     return frame;
   }
   if (process->abi() == process::SyscallAbi::Windows && process->exception_dispatcher() != 0) {
     process::X86Context at, entry;
     frame_to_context(*frame, &at);
+    if ((frame->vector & 0xFF) == 1) {      // a debug exception: DR6 says what it was (a hardware breakpoint, single step), and is cleared for the next
+      DebugRegisters registers = debug_registers();
+      registers.status = take_debug_status();
+      set_debug_registers(registers, ~uint64_t{0});      // (the addresses were checked when they were set)
+    }
+    capture_extended_state(&at);      // (the handlers see the extended registers in the CONTEXT's XSTATE and the breakpoints, and NtContinue puts them back)
+    capture_debug_registers(&at);
     process::ExceptionInfo info;
     const uint64_t vector = frame->vector & 0xFF;
     const uint64_t address = vector == 14 ? page_fault_address : 0;
     bool delivered = false;
-    if (guard ? (info = guard_info, true) : process::fault_to_exception(vector, frame->error, address, &at, &info)) {
-      irq_enable();      // (the frame is saved) the program's lock may have to be waited for: writing on its stack looks at its address space
-      task->mutex.lock();
+    irq_enable();      // (the frame is saved) the program's lock may have to be waited for: reading its code and writing on its stack look at its address space
+    task->mutex.lock();
+    uint8_t code[16];
+    size_t code_length = 0;      // (a general-protection fault: the instruction tells what it was. As much of it as can be read: it may end at an unreadable page)
+    if (vector == 13 && frame->error == 0) {
+      while (code_length < sizeof code && process->read_user(at.rip + code_length, ByteView(code).subview(code_length, 1))) ++code_length;
+    }
+    const bool code32 = process->arch() == process::UserArch::X86_32;
+    if (guard ? (info = guard_info, true) : process::fault_to_exception(vector, frame->error, address, &at, &info, ConstByteView(code).first(code_length), code32)) {
       delivered = process::dispatch_exception(*process, at, info, process->exception_dispatcher(), &entry);
       if (delivered) log_exception(task, info.code, frame->rip, address, frame->rsp);      // (here: reading its stack may have to wait, and its memory may not change meanwhile)
-      task->mutex.unlock();
-      irq_disable();
     }
+    task->mutex.unlock();
+    irq_disable();
     if (delivered) {
       context_to_frame(entry, frame);
       return frame;
@@ -733,7 +845,11 @@ void user_main(void* argument) {
   frame.rflags = kFlagsInterrupt | 2;
   frame.rsp = start.stack_pointer;
   frame.ss = kSelectorUserData;
-  if (ut->start_context_set) context_to_frame(ut->saved, &frame);      // (registers set before it ran)
+  if (ut->start_context_set) {      // (registers set before it ran)
+    context_to_frame(ut->saved, &frame);
+    restore_extended_state(ut->saved);
+    restore_debug_registers(ut->saved);
+  }
   irq_disable();
   tcos_resume_frame(&frame);
 }
@@ -920,12 +1036,15 @@ bool Task::get_context(uint64_t id, process::X86Context* out) {
   if (!t) return false;
   if (t == current_user_thread() && t->syscall_frame) {      // the caller's own: its registers at the system call (as Windows gives them from the trap frame)
     frame_to_context(*t->syscall_frame, out);
+    capture_extended_state(out);
+    capture_debug_registers(out);
     return true;
   }
   if (!t->spawned) {      // it has not run yet: its registers are the ones it will start with
     if (t->start_context_set) { *out = t->saved; return true; }
     *out = process::X86Context();
     out->rflags = 0x202;      // (interrupts on, and bit 1, which is always set: what the thread starts with)
+    out->xstate_present = extended_components();      // (its extended registers start in their initial state)
     out->fpu[0] = 0x7F; out->fpu[1] = 0x02;      // the x87 control word, 0x27F
     out->fpu[24] = 0x80; out->fpu[25] = 0x1F;    // MXCSR, 0x1F80
     out->rip = t->start.entry;
@@ -944,6 +1063,8 @@ bool Task::set_context(uint64_t id, const process::X86Context& context) {
   if (!t) return false;
   if (t == current_user_thread() && t->syscall_frame) {      // the caller's own: it returns from the system call with them (RAX then takes the call's status)
     context_to_frame(context, t->syscall_frame);
+    restore_extended_state(context);
+    restore_debug_registers(context);
     return true;
   }
   if (!t->spawned) {

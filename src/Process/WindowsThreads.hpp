@@ -52,9 +52,9 @@ uint32_t nt_set_information_thread(Process& p, const SyscallRequest& r);
 uint32_t create_thread_in(Process& target, uint64_t start, uint64_t argument, bool suspended, uint64_t stack_size, uint64_t* thread_id);
 uint32_t thread_status_in(Process& target, uint64_t thread_id, uint64_t* exit_code);      // 259 (STILL_ACTIVE) if it runs
 uint32_t terminate_thread_in(Process& target, uint64_t thread_id, uint32_t code);
-// The registers of a thread that has not run or is parked. `*traits` gets what the thread is: kThreadIs32Bit (a thread of a 32-bit program) and kThreadInService (it
-// waits inside a system call).
-constexpr uint32_t kThreadIs32Bit = 1, kThreadInService = 2;
+// The registers of a thread that has not run or is parked. `*traits` gets what the thread is: kThreadIs32Bit (a thread of a 32-bit program), kThreadInService (it
+// waits inside a system call) and kThreadInException (it is stopped at an exception, for its debugger).
+constexpr uint32_t kThreadIs32Bit = 1, kThreadInService = 2, kThreadInException = 4;
 uint32_t context_in(Process& target, uint64_t thread_id, bool set, X86Context* context, uint32_t* traits);
 // Where TEB64.TlsSlots[WOW64_TLS_CPURESERVED] is: the WoW64 CPU area of a thread of a 32-bit program (write_wow64_cpu_area).
 constexpr uint64_t kTebCpuReservedSlot = 0x1480 + 8 * 1;
