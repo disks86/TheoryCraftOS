@@ -558,7 +558,14 @@ uint32_t remote_get_context(Process& p, uint64_t pid, uint64_t tid, X86Context* 
   const bool still = debug_stopped_context(pid, tid, &ignored) || (p.runtime()->remote_operation(pid, state) == kSuccess && state.old_protect > 0);
   uint32_t status = p.runtime()->remote_operation(pid, op);
   *traits = op.type;
-  if (status != kSuccess && status != 0xC000000Du) return status;      // (a thread that is gone, or not to be had)
+  // A thread that is suspended but has not stopped yet (it was suspended a moment ago, or has just started: it stops at its next system call or timer tick)
+  // is waited for, as Windows' GetThreadContext waits for the suspension to take effect.
+  for (uint32_t waited = 0; status == 0xC0000001u && still && waited < 3000; ++waited) {
+    p.block_sleep(1000000);
+    status = p.runtime()->remote_operation(pid, op);
+    *traits = op.type;
+  }
+  if (status != kSuccess && status != 0xC000000Du) [[unlikely]] return status;      // (a thread that is gone, or not to be had)
   if (status == kSuccess && still) return status;
   IProcessRuntime::RemoteOp stop;
   stop.kind = IProcessRuntime::RemoteOp::SuspendThread;

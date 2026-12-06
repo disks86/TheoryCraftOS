@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "Process/WindowsProcess.hpp"
+#include "Process/WindowsStartup.hpp"
 #include "Process/WindowsTokens.hpp"
 #include "Process/AddressSpace.hpp"
 #include "Process/Objects.hpp"
@@ -677,7 +678,7 @@ uint32_t nt_query_information_process(Process& p, const SyscallRequest& r) {
   IProcessRuntime::RemoteOp remote;
   remote.kind = IProcessRuntime::RemoteOp::ProcessInfo;
   bool remote_known = false;
-  if (!self && p.runtime() && (info_class == 0 || info_class == 37 || info_class == 18 || info_class == 2 || info_class == 3 || info_class == 4)) {      // (another program's PEB and image are not ours to look into: it tells)
+  if (!self && p.runtime() && (info_class == 0 || info_class == 37 || info_class == 18 || info_class == 2 || info_class == 3 || info_class == 4 || info_class == 26)) {      // (another program's PEB and image are not ours to look into: it tells)
     if (p.runtime()->remote_operation(child_pid, remote) == kSuccess) {
       remote_known = true;
       remote_peb = remote.address;
@@ -705,9 +706,17 @@ uint32_t nt_query_information_process(Process& p, const SyscallRequest& r) {
   } else if (info_class == 18 && !self) {      // ProcessPriorityClass of another program
     b.put(1, nt_priority_class(remote_priority), 1);
     size = 2;
-  } else if (info_class == 26 || info_class == 24) {      // ProcessWow64Information: nonzero for a 32-bit process; ProcessSessionInformation: session 1 (the one in the PEB)
-    if (info_class == 24) b.put(0, 1, 4);
-    else if (self && p.arch() == UserArch::X86_32) b.put(0, 1, 8);      // (asked of itself: another process's width is not known here, and reads as 64-bit)
+  } else if (info_class == 26 || info_class == 24) {      // ProcessWow64Information: the 32-bit PEB of a 32-bit process, 0 for a 64-bit one; ProcessSessionInformation: session 1
+    if (info_class == 24) {
+      b.put(0, 1, 4);
+    } else if (self && p.arch() == UserArch::X86_32) {
+      uint64_t peb = 0;
+      p.read_user_u64(p.gs_base() + 0x60, &peb);      // (the PEB; the 32-bit one is the page after it)
+      b.put(0, peb + kWindowsPeb32Offset, 8);
+    } else if (!self) {
+      if (!remote_known && !child_exited) [[unlikely]] return 0xC000010Au;      // STATUS_PROCESS_IS_TERMINATING (it went while it was asked)
+      b.put(0, remote.wow64_peb, 8);
+    }
     size = info_class == 24 ? 4 : 8;
   } else if (info_class == 1) {      // QUOTA_LIMITS: no pool or page-file quota is enforced (~0); the working-set bounds are Windows' defaults for a process
     b.put(0, 2048, 8);               // PagedPoolLimit

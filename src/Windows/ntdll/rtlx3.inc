@@ -480,6 +480,18 @@ EXPORT NTSTATUS NTAPI RtlWow64GetProcessMachines(HANDLE process, USHORT *process
   if (native_machine) *native_machine = native;
   return STATUS_SUCCESS;
 }
+/* RtlWow64GetSharedInfoProcess(Process, BOOLEAN *IsWow64, WOW64INFO *Info): whether the process is a 32-bit one (ProcessWow64Information: its 32-bit PEB) and, for one
+ * that is, its WOW64INFO, which follows the 32-bit PEB (sizeof(PEB32), 0x480). Info is left as it is for a 64-bit process. */
+#define TCOS_PEB32_SIZE 0x480
+#define TCOS_WOW64INFO_SIZE 0x28
+EXPORT NTSTATUS NTAPI RtlWow64GetSharedInfoProcess(HANDLE process, BOOLEAN *is_wow64, PVOID info) {
+  ULONG_PTR peb32 = 0;
+  NTSTATUS status = NtQueryInformationProcess(process, 26 /* ProcessWow64Information */, &peb32, sizeof(peb32), NULL);
+  if (!NT_SUCCESS(status)) return status;
+  if (peb32) status = NtReadVirtualMemory(process, (PVOID)(peb32 + TCOS_PEB32_SIZE), info, TCOS_WOW64INFO_SIZE, NULL);
+  *is_wow64 = peb32 != 0;
+  return status;
+}
 EXPORT USHORT NTAPI RtlWow64GetCurrentMachine(void) {
   USHORT current = 0, native = 0;
   RtlWow64GetProcessMachines(NtCurrentProcess(), &current, &native);

@@ -228,6 +228,16 @@ bool UserProgram::set_standard_handles(const uint64_t handles[3]) {
   for (uint32_t i = 0; i < 3; ++i) {
     if (!write_u64(space_, parameters + 0x20 + 8 * i, handles[i])) [[unlikely]] return false;
   }
+  if (space_.is_32bit()) {      // a 32-bit program's own parameters (the 32-bit PEB's, RTL_USER_PROCESS_PARAMETERS32: the handles at 0x18) say the same
+    uint8_t raw[4] = {};
+    if (!space_.read_privileged(peb + kWindowsPeb32Offset + 0x10, ByteView(raw, 4))) [[unlikely]] return false;
+    const uint64_t parameters32 = raw[0] | (uint64_t{raw[1]} << 8) | (uint64_t{raw[2]} << 16) | (uint64_t{raw[3]} << 24);
+    if (parameters32 == 0) [[unlikely]] return false;
+    for (uint32_t i = 0; i < 3; ++i) {
+      const uint8_t value[4] = {uint8_t(handles[i]), uint8_t(handles[i] >> 8), uint8_t(handles[i] >> 16), uint8_t(handles[i] >> 24)};
+      if (!space_.write_privileged(parameters32 + 0x18 + 4 * i, ConstByteView(value, 4))) [[unlikely]] return false;
+    }
+  }
   return true;
 }
 

@@ -73,14 +73,17 @@ class Writer {
   bool ok_ = true;
 };
 
-void write_teb32(Writer& w, uint64_t teb, uint64_t stack_top, uint64_t stack_limit, uint64_t process_id, uint64_t thread_id) {
+void write_teb32(Writer& w, uint64_t teb, uint64_t peb, uint64_t stack_top, uint64_t stack_limit, uint64_t process_id, uint64_t thread_id) {
   const uint64_t teb32 = teb + kWindowsTeb32Offset;
+  w.u64(teb + 0x00, teb32);                                 // NT_TIB.ExceptionList of the 64-bit TEB: the 32-bit TEB, as under WoW64
   w.u32(teb32 + 0x00, 0xFFFFFFFFu);                         // ExceptionList: the end of the chain
   w.u32(teb32 + 0x04, static_cast<uint32_t>(stack_top));    // StackBase
   w.u32(teb32 + 0x08, static_cast<uint32_t>(stack_limit));  // StackLimit
   w.u32(teb32 + 0x18, static_cast<uint32_t>(teb32));        // Self
   w.u32(teb32 + 0x20, static_cast<uint32_t>(process_id));   // ClientId
   w.u32(teb32 + 0x24, static_cast<uint32_t>(thread_id));
+  w.u32(teb32 + 0x30, static_cast<uint32_t>(peb + kWindowsPeb32Offset));      // ProcessEnvironmentBlock: the 32-bit PEB
+  w.u32(teb32 + 0xF70, static_cast<uint32_t>(teb));         // GdiBatchCount: the 64-bit TEB, as WoW64 keeps it there
   w.u32(teb32 + 0xE0C, static_cast<uint32_t>(stack_limit)); // DeallocationStack
   w.u32(teb32 + 0xFDC, static_cast<uint32_t>(-static_cast<int32_t>(kWindowsTeb32Offset)));      // WowTebOffset: where the 64-bit TEB is from here
   // The 64-bit TEB of a thread of a 32-bit program: its "stack" is the page of the CPU area (see kCpuAreaPageSize).
@@ -348,11 +351,20 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
   constexpr uint64_t kLdrHeader = 0x60, kEntrySize = 0x140, kPerModule = 1024;
   uint64_t ldr_bytes = 0;
   if (!input.modules.empty() && !AddressSpace::round_up(kLdrHeader + input.modules.size() * kPerModule, &ldr_bytes)) [[unlikely]] return LoadStatus::Malformed;
-  total = kPebSize + teb_bytes(space) + parameters_bytes + tls_bytes + ldr_bytes;
+  // A 32-bit program has, as under WoW64, its 32-bit PEB (and the WOW64INFO after it) in the page after the PEB, and 32-bit process parameters of its own with
+  // their own copies of the strings (the environment is shared): what the program, and a 64-bit one looking at it, read before its ntdll.dll has run.
+  const bool wow64 = space.is_32bit();
+  const uint64_t peb_bytes = wow64 ? kPebSize + kPage : kPebSize;
+  constexpr uint64_t kShellInfoBytes = 2;      // (an empty string: its NUL)
+  uint64_t parameters32_bytes = 0;
+  if (wow64 && !AddressSpace::round_up(kParametersHeader + path_bytes + command_bytes + directory_room + title_bytes + desktop_bytes + kShellInfoBytes + 32, &parameters32_bytes))
+    [[unlikely]] return LoadStatus::Malformed;
+  total = peb_bytes + teb_bytes(space) + parameters_bytes + parameters32_bytes + tls_bytes + ldr_bytes;
   uint64_t base = 0;
   if (!space.find_free(total, kPlacementHint, &base) || !space.map(base, total, kProtRead | kProtWrite)) [[unlikely]] return LoadStatus::OutOfMemory;
   if (input.stack_size > 4 * AddressSpace::kPageSize) reserve_stack_floor(space, input.stack_top - input.stack_size);
-  const uint64_t peb = base, teb = base + kPebSize, parameters = teb + teb_bytes(space), tls_area = parameters + parameters_bytes, ldr = tls_area + tls_bytes;
+  const uint64_t peb = base, teb = base + peb_bytes, parameters = teb + teb_bytes(space), parameters32 = parameters + parameters_bytes,
+                 tls_area = parameters32 + parameters32_bytes, ldr = tls_area + tls_bytes;
   const uint64_t tls_block = tls_count ? tls_area + kTlsArrayBytes : 0;
 
   Writer w(space);
@@ -366,6 +378,7 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
   const uint64_t title_at = environment_at + environment_bytes + 2, desktop_at = title_at + title_bytes + 2;
   w.bytes(title_at, window_title.view());
   w.bytes(desktop_at, desktop_info.view());
+  const uint64_t shell_info_at = desktop_at + desktop_bytes + 2;      // (ShellInfo: empty, its NUL in the block as Windows has it)
   w.u32(parameters + 0x00, uint32_t(parameters_bytes));      // MaximumLength
   w.u32(parameters + 0x04, uint32_t(parameters_bytes));      // Length
   w.u32(parameters + 0x08, parameters_flags(input));          // Flags: RTL_USER_PROC_PARAMS_NORMALIZED, and PROCESS_PARAMS_IMAGE_KEY_MISSING
@@ -392,9 +405,10 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
     w.u32(parameters + 0xA0, st.fill_attribute);
     w.u32(parameters + 0xA4, st.flags);                    // WindowFlags
     w.u32(parameters + 0xA8, st.show_window);              // ShowWindowFlags
-    w.unicode_string(parameters + 0xB0, title_at, title_bytes, title_bytes + 2);      // WindowTitle
-    w.unicode_string(parameters + 0xC0, desktop_at, desktop_bytes, desktop_bytes + 2);      // DesktopInfo
-  }                                             // EnvironmentSize
+  }
+  w.unicode_string(parameters + 0xB0, title_at, title_bytes, title_bytes + 2);      // WindowTitle
+  w.unicode_string(parameters + 0xC0, desktop_at, desktop_bytes, desktop_bytes + 2);      // DesktopInfo
+  w.unicode_string(parameters + 0xD0, shell_info_at, 0, kShellInfoBytes);      // ShellInfo
 
   // --- the PEB
   w.u64(peb + 0x08, ~uint64_t{0});                  // Mutant
@@ -407,6 +421,65 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
   w.u32(peb + 0x124, 2);                            // OSPlatformId: VER_PLATFORM_WIN32_NT
   w.u32(peb + 0x2C0, 1);                            // SessionId
   w.u64(peb + 0xC0, uint64_t(-25920000000000ll));   // CriticalSectionTimeout: 30 days
+
+  if (wow64) {
+    // --- the 32-bit process parameters: the 32-bit layout (RTL_USER_PROCESS_PARAMETERS32), strings of their own in the block, normalized
+    auto string32 = [&](uint64_t at, uint64_t buffer, uint64_t length_bytes, uint64_t capacity_bytes) {      // UNICODE_STRING32 { USHORT, USHORT, ULONG Buffer }
+      w.u16(at, uint16_t(length_bytes));
+      w.u16(at + 2, uint16_t(capacity_bytes));
+      w.u32(at + 4, uint32_t(buffer));
+    };
+    const uint64_t p32 = parameters32;
+    const uint64_t path32 = p32 + kParametersHeader, command32 = path32 + path_bytes + 2, directory32 = command32 + command_bytes + 2;
+    const uint64_t title32 = directory32 + directory_room, desktop32 = title32 + title_bytes + 2, shell32 = desktop32 + desktop_bytes + 2;
+    w.bytes(path32, image_path.view());
+    w.bytes(command32, command_line.view());
+    w.bytes(directory32, directory.view());
+    w.bytes(title32, window_title.view());
+    w.bytes(desktop32, desktop_info.view());
+    w.u32(p32 + 0x00, uint32_t(parameters32_bytes));       // MaximumLength
+    w.u32(p32 + 0x04, uint32_t(parameters32_bytes));       // Length
+    w.u32(p32 + 0x08, parameters_flags(input));            // Flags
+    w.u32(p32 + 0x10, uint32_t(input.startup ? input.startup->console_handle : 0x1000));      // ConsoleHandle
+    w.u32(p32 + 0x14, input.startup ? input.startup->console_flags : 0);                       // ConsoleFlags
+    w.u32(p32 + 0x18, uint32_t(kStdInputHandle));
+    w.u32(p32 + 0x1C, uint32_t(kStdOutputHandle));
+    w.u32(p32 + 0x20, uint32_t(kStdErrorHandle));
+    string32(p32 + 0x24, directory32, directory_bytes, directory_room);      // CurrentDirectory.DosPath
+    string32(p32 + 0x38, path32, path_bytes, path_bytes + 2);                // ImagePathName
+    string32(p32 + 0x40, command32, command_bytes, command_bytes + 2);       // CommandLine
+    w.u32(p32 + 0x48, uint32_t(environment_at));                             // Environment (the one block both read)
+    if (input.startup) {
+      const StartupSpec& st = *input.startup;
+      const uint32_t numbers[9] = {st.x, st.y, st.x_size, st.y_size, st.x_chars, st.y_chars, st.fill_attribute, st.flags, st.show_window};
+      for (uint32_t i = 0; i < 9; ++i) w.u32(p32 + 0x4C + 4 * i, numbers[i]);      // StartingX ... ShowWindowFlags
+      w.u32(p32 + 0x29C, st.process_group == 0xFFFFFFFFu ? uint32_t(input.process_id) : st.process_group);      // ProcessGroupId
+    }
+    string32(p32 + 0x70, title32, title_bytes, title_bytes + 2);             // WindowTitle
+    string32(p32 + 0x78, desktop32, desktop_bytes, desktop_bytes + 2);       // DesktopInfo
+    string32(p32 + 0x80, shell32, 0, kShellInfoBytes);                       // ShellInfo
+    w.u32(p32 + 0x290, uint32_t(environment_bytes));                         // EnvironmentSize
+
+    // --- the 32-bit PEB (the x86 offsets of Windows 10); the 32-bit ntdll.dll adds the loader lists
+    const uint64_t peb32 = peb + kWindowsPeb32Offset;
+    w.u32(peb32 + 0x04, 0xFFFFFFFFu);                      // Mutant
+    w.u32(peb32 + 0x08, uint32_t(image.base));            // ImageBaseAddress
+    w.u32(peb32 + 0x10, uint32_t(p32));                   // ProcessParameters
+    w.u32(peb32 + 0x64, input.processor_count);           // NumberOfProcessors
+    w.u64(peb32 + 0x70, uint64_t(-25920000000000ll));     // CriticalSectionTimeout
+    w.u32(peb32 + 0xA4, 10);                              // OSMajorVersion
+    w.u32(peb32 + 0xA8, 0);                               // OSMinorVersion
+    w.u16(peb32 + 0xAC, 19045);                           // OSBuildNumber
+    w.u32(peb32 + 0xB0, 2);                               // OSPlatformId
+    w.u32(peb32 + 0x1D4, 1);                              // SessionId
+    // --- WOW64INFO, after the 32-bit PEB: the page size and machine of this system, the CPU (x86-64 itself, WOW64_CPUFLAGS_MSFT64) and the machine it runs.
+    // There is no emulator here, so no cross-process work list (SectionHandle and CrossProcessWorkList stay 0, as on an x86-64 Windows).
+    const uint64_t info = peb32 + kWindowsPeb32Size;
+    w.u32(info + 0x00, uint32_t(kPage));                  // NativeSystemPageSize
+    w.u32(info + 0x04, 0x01);                             // CpuFlags: WOW64_CPUFLAGS_MSFT64
+    w.u16(info + 0x20, 0x8664);                           // NativeMachineType: IMAGE_FILE_MACHINE_AMD64
+    w.u16(info + 0x22, 0x014C);                           // EmulatedMachineType: IMAGE_FILE_MACHINE_I386
+  }
 
   // --- the TEB (NT_TIB first)
   w.u64(teb + 0x00, ~uint64_t{0});                  // ExceptionList (unused on x64)
@@ -421,7 +494,7 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
   w.u64(teb + 0x7E0, input.thread_id);
   w.unicode_string(teb + 0x1258, teb + 0x1268, 0, 522);      // StaticUnicodeString
   w.u64(teb + 0x1478, input.stack_top - input.stack_size);    // DeallocationStack
-  if (space.is_32bit()) write_teb32(w, teb, input.stack_top, input.stack_top - input.stack_size, input.process_id, input.thread_id);
+  if (space.is_32bit()) write_teb32(w, teb, peb, input.stack_top, input.stack_top - input.stack_size, input.process_id, input.thread_id);
   if (!write_tls(w, space, teb, tls_area, tls, tls_count)) [[unlikely]] return LoadStatus::Malformed;
   for (uint32_t i = 0; i < tls_count; ++i) if (tls_index_at[i] != 0) w.u32(tls_index_at[i], i);      // _tls_index = the module's number
 
@@ -540,7 +613,7 @@ LoadStatus build_windows_thread(AddressSpace& space, const WindowsThreadInput& i
   w.u64(teb + 0x7E0, input.thread_id);
   w.unicode_string(teb + 0x1258, teb + 0x1268, 0, 522);      // StaticUnicodeString
   w.u64(teb + 0x1478, base);                        // DeallocationStack
-  if (space.is_32bit()) write_teb32(w, teb, stack_top, base, input.process_id, input.thread_id);
+  if (space.is_32bit()) write_teb32(w, teb, input.peb, stack_top, base, input.process_id, input.thread_id);
   if (space.is_32bit()) w.u32(teb + kWindowsTeb32Offset + 0x08, uint32_t(limit));      // (its StackLimit too)
   if (!write_tls(w, space, teb, tls_area, input.tls, input.tls_count, true)) [[unlikely]] { space.unmap(base, total); return LoadStatus::Malformed; }
   if (!w.ok()) [[unlikely]] { space.unmap(base, total); return LoadStatus::Malformed; }

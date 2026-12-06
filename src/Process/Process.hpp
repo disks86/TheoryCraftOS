@@ -226,6 +226,7 @@ class IProcessRuntime {
     uint64_t cpu_time = 0, create_time = 0, mapped_bytes = 0, resident_bytes = 0;      // ProcessInfo: its CPU time (100 ns), when it started, what its memory spans and uses
     uint64_t argument = 0, stack_size = 0, thread_id = 0;      // CreateThread (thread_id comes back); ThreadStatus: exit code (STILL_ACTIVE if it runs) comes back in `size`
     uint64_t io[6] = {};                  // ProcessInfo: its IO_COUNTERS (read, write, other operations; read, write, other bytes)
+    uint64_t wow64_peb = 0;               // ProcessInfo: a 32-bit program's 32-bit PEB (ProcessWow64Information), 0 for a 64-bit one
     bool suspended = false;
     X86Context* context = nullptr;        // GetContext/SetContext: the registers of thread_id (a single object of the caller, only used during the call)
     SharedPointer<OpenObject> object;     // TakeHandle/Duplicate of a handle whose kind keeps an open object (a file, a directory): the object both handles share
