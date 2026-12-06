@@ -63,7 +63,7 @@ while [ ${#pending[@]} -gt 0 ] && [ $round -lt 40 ]; do
   # (C:\Windows\SysWOW64\msinfo32.exe: a 32-bit program that stays until it is ended, which ntdll's exception test starts as a WoW64 process; a file named
   # syswow64-<name> goes to SysWOW64 as <name>)
   if command -v i686-w64-mingw32-gcc >/dev/null; then
-    i686-w64-mingw32-gcc -O1 -nostdlib -Wl,--entry=_idle_main@0 -Wl,--subsystem,windows -o "$out/syswow64-msinfo32.exe" tests/windows/idle32.c -lkernel32
+    i686-w64-mingw32-gcc -O1 -nostdlib -Wl,--entry=_idle_main@0 -Wl,--subsystem,windows -o "$out/syswow64-msinfo32.exe" tests/windows/idle32.c -luser32 -lkernel32
     files+=("$PWD/$out/syswow64-msinfo32.exe")
   fi
   cat > "$out/qemu.sh" <<'QEMU'

@@ -1783,7 +1783,11 @@ uint32_t map_view_common(Process& p, uint64_t section, uint64_t process_handle, 
     String file(p.files().allocator());
     if (objects->section_file_path(id, &file)) p.note_view_file(base, file.view());
   }
-  if (p.write_user_u64(base_at, base) && p.write_user_u64(size_at, view)) return status;
+  if (p.write_user_u64(base_at, base) && p.write_user_u64(size_at, view)) {
+    // A view of an image in the calling program is a library to its debugger, as Windows reports it (DbgkMapViewOfSection: only for the caller's own process)
+    if (image && !remote) debug_module_loaded(p, base);
+    return status;
+  }
   if (!remote) {
     if (image) unmap_view_in(p, base);
     else if (AddressSpace* own = p.address_space()) own->unmap(base, view);
@@ -1948,7 +1952,17 @@ uint32_t unmap_view_in(Process& target, uint64_t address) {
 
 // NtUnmapViewOfSection(Process, BaseAddress): the whole view that starts at BaseAddress (in this process or in one it started).
 uint32_t nt_unmap_view_of_section(Process& p, const SyscallRequest& r) {
-  if (names_own_process(p, r.args[0])) return unmap_view_in(p, r.args[1]);
+  if (names_own_process(p, r.args[0])) {
+    // An image view going away is an unloaded library to the program's debugger (DbgkUnMapViewOfSection: the caller's own process only)
+    uint64_t image_base = 0;
+    PageAttributes attributes;
+    AddressSpace* space = p.address_space();
+    const bool image = space && space->attributes_at(AddressSpace::round_down(r.args[1]), &attributes) && attributes.type == PageAttributes::Image &&
+                       space->allocation_base(AddressSpace::round_down(r.args[1]), &image_base);
+    const uint32_t status = unmap_view_in(p, r.args[1]);
+    if (status == kSuccess && image) debug_module_unloaded(p, image_base);
+    return status;
+  }
   bool exited = false;
   uint32_t code = 0;
   uint64_t pid = 0;

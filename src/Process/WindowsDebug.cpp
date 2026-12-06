@@ -21,6 +21,7 @@
 #include "Process/WindowsProcess.hpp"
 #include "Process/WindowsThreads.hpp"
 #include "Process/WindowsWait.hpp"
+#include "Utility/ByteStream.hpp"
 
 namespace process::windowsabi {
 
@@ -41,6 +42,7 @@ struct Event {
   bool used = false, delivered = false, continued = false, blocking = false, orphan = false, deferred = false, hold = false;
   bool suspended = false;      // the event's thread was suspended when it was posted (an attach reports what exists), and runs again when the event is continued
   bool gated = false;          // the event's thread is a new one that has not started: it starts when the event is continued
+  bool wow64 = false;          // an exception of 32-bit code (a WoW64 program): its breakpoints and single steps are STATUS_WX86_* to a 64-bit debugger
   uint64_t seq = 0;      // the order the events were queued in
   uint32_t state = 0, status = kDbgNotHandled;
   uint64_t pid = 0, tid = 0, base = 0, start = 0, context = 0;      // context: the CONTEXT the thread waits with (an exception); base/start: the image base and start address of a process or thread, the base of a library
@@ -187,6 +189,15 @@ bool write_state_change(Process& p, uint64_t at, const Event& e) {
       break;
     case kStateLoadDll: put(out + 0x20, e.base, 8); break;
     case kStateUnloadDll: put(out + 0x18, e.base, 8); break;
+    case kStateException:
+      // A 64-bit debugger sees a breakpoint or single step of a WoW64 program's 32-bit code as Windows reports it there: STATUS_WX86_BREAKPOINT,
+      // STATUS_WX86_SINGLE_STEP (a 32-bit debugger sees the 32-bit codes)
+      if (e.wow64 && p.arch() != UserArch::X86_32) {
+        const uint32_t code = uint32_t(e.info[0]) | uint32_t(e.info[1]) << 8 | uint32_t(e.info[2]) << 16 | uint32_t(e.info[3]) << 24;
+        if (code == 0x80000003u) put(out + 0x18, 0x4000001Fu, 4);
+        else if (code == 0x80000004u) put(out + 0x18, 0x4000001Eu, 4);
+      }
+      break;
     default: break;
   }
   return p.write_user(at, ConstByteView(out, sizeof(out)));
@@ -440,7 +451,7 @@ uint32_t debug_attach_new_process(Process& creator, uint64_t debug_object_handle
 }
 
 // A blocking event of the calling program: queued, then waited for until the debugger has answered. Returns the answer.
-static uint32_t post_and_wait(Process& p, uint32_t state, uint64_t tid, const uint8_t* info, uint32_t info_bytes, uint64_t context = 0) {
+static uint32_t post_and_wait(Process& p, uint32_t state, uint64_t tid, const uint8_t* info, uint32_t info_bytes, uint64_t context = 0, uint64_t base = 0) {
   ObjectManager* objects = system_objects();
   if (!objects) return kDbgNotHandled;
   ISystemSync& sync = objects->sync();
@@ -451,6 +462,8 @@ static uint32_t post_and_wait(Process& p, uint32_t state, uint64_t tid, const ui
   if (!e) { sync.unlock(); return kDbgNotHandled; }
   for (uint32_t i = 0; i < info_bytes && i < kInfoBytes; ++i) e->info[i] = info[i];
   e->context = context;
+  e->base = base;
+  e->wow64 = state == kStateException && p.arch() == UserArch::X86_32;
   sync.notify_all();
   sync.unlock();
   uint32_t answer = kDbgNotHandled;
@@ -494,8 +507,14 @@ void debug_thread_created(Process& p, uint64_t thread_id, uint64_t start, bool h
   if (held && !posted) release_debug_hold_in(p, thread_id);      // (nobody will continue it)
 }
 void debug_thread_exited(Process& p, uint64_t thread_id, uint32_t code) { if (debug_object_of(p.id())) post_plain(p.id(), kStateExitThread, thread_id, 0, 0, code); }
-void debug_module_loaded(Process& p, uint64_t base) { if (debug_object_of(p.id())) post_plain(p.id(), kStateLoadDll, p.runtime() ? p.runtime()->current_thread_id() : p.id(), base, 0, 0); }
-void debug_module_unloaded(Process& p, uint64_t base) { if (debug_object_of(p.id())) post_plain(p.id(), kStateUnloadDll, p.runtime() ? p.runtime()->current_thread_id() : p.id(), base, 0, 0); }
+// A library loaded or unloaded by the calling thread: as on Windows (DbgkMapViewOfSection, DbgkUnMapViewOfSection) the thread waits until the debugger has
+// continued the event, so the library is still there (or already gone) while the debugger looks at it (GetMappedFileName, reading its headers).
+void debug_module_loaded(Process& p, uint64_t base) {
+  if (debug_object_of(p.id()) && p.runtime()) (void)post_and_wait(p, kStateLoadDll, p.runtime()->current_thread_id(), nullptr, 0, 0, base);
+}
+void debug_module_unloaded(Process& p, uint64_t base) {
+  if (debug_object_of(p.id()) && p.runtime()) (void)post_and_wait(p, kStateUnloadDll, p.runtime()->current_thread_id(), nullptr, 0, 0, base);
+}
 
 void debug_process_exited(uint64_t pid, uint32_t code) {
   ObjectManager* objects = system_objects();
@@ -709,10 +728,26 @@ uint32_t nt_suspend_resume_process(Process& p, const SyscallRequest& r, bool sus
 
 uint32_t nt_tcos_debug_exception(Process& p, const SyscallRequest& r) {
   if (!debug_object_of(p.id())) return kDbgNotHandled;
-  uint8_t record[0x98];
-  if (!p.read_user(r.args[0], ByteView(record, sizeof(record)))) return kDbgNotHandled;
+  // The EXCEPTION_RECORD goes to the debugger in the 64-bit layout; a 32-bit program's (EXCEPTION_RECORD32, 0x50 bytes) is widened
   uint8_t info[0xA8] = {};
-  for (uint32_t i = 0; i < sizeof(record); ++i) info[i] = record[i];
+  if (p.arch() == UserArch::X86_32) {
+    uint8_t record[0x50];
+    if (!p.read_user(r.args[0], ByteView(record, sizeof(record)))) [[unlikely]] return kDbgNotHandled;
+    ByteReader in{ConstByteView(record, sizeof(record))};
+    const uint32_t code = in.le32(), flags = in.le32(), nested = in.le32(), address = in.le32();
+    uint32_t count = in.le32();
+    count = count < 15 ? count : 15;
+    put(info + 0x00, code, 4);
+    put(info + 0x04, flags, 4);
+    put(info + 0x08, nested, 8);
+    put(info + 0x10, address, 8);
+    put(info + 0x18, count, 4);
+    for (uint32_t i = 0; i < 15; ++i) put(info + 0x20 + 8 * i, in.le32(), 8);
+  } else {
+    uint8_t record[0x98];
+    if (!p.read_user(r.args[0], ByteView(record, sizeof(record)))) [[unlikely]] return kDbgNotHandled;
+    for (uint32_t i = 0; i < sizeof(record); ++i) info[i] = record[i];
+  }
   put(info + 0x98, (r.args[1] & 0xFF) ? 1 : 0, 4);      // FirstChance
   return post_and_wait(p, kStateException, p.runtime() ? p.runtime()->current_thread_id() : p.id(), info, sizeof(info), r.args[2]);
 }

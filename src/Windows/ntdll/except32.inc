@@ -48,7 +48,18 @@ EXPORT PVOID NTAPI RtlPcToFileHeader(PVOID pc, PVOID *base) {
   return found;
 }
 
-static BOOL debugger_handled(EXCEPTION_RECORD *record, CONTEXT *context, BOOLEAN first_chance) { (void)record; (void)context; (void)first_chance; return FALSE; }
+/* The debugger attached to the process (if any) is told about the exception and answers: TRUE if it handled it (DBG_CONTINUE or DBG_EXCEPTION_HANDLED: the
+ * program goes on where the context the debugger may have changed says); FALSE (DBG_EXCEPTION_NOT_HANDLED, or nobody debugs it) passes it on. The kernel
+ * widens the record for the debugger and reads the i386 CONTEXT, as it does for the 64-bit layout (src/Process/WindowsDebug.cpp). */
+static BOOL debugger_handled(EXCEPTION_RECORD *record, CONTEXT *context, BOOLEAN first_chance) {
+  if (!NtCurrentPeb()->BeingDebugged) return FALSE;
+  CONTEXT seen = *context;      /* (the debugger's changes take effect if it continues the thread, not for the handlers if it passes the exception on) */
+  const NTSTATUS answer = NtTcosDebugException(record, first_chance, &seen);
+  if (answer != (NTSTATUS)0x00010002 /* DBG_CONTINUE */ && answer != (NTSTATUS)0x00010001 /* DBG_EXCEPTION_HANDLED */) return FALSE;
+  NtContinue(&seen, FALSE);
+  return TRUE;
+}
+#define TEB_REMOTE_BREAK32(teb) (*(TEB_RAW(teb) + 0x1668))      /* set in the thread DbgUiIssueRemoteBreakin makes, and around the program's first breakpoint */
 
 /* ---- the services that take a CONTEXT: the kernel reads and writes the i386 layout for a 32-bit program (src/Process/WindowsException.cpp) ---------- */
 EXPORT NTSTATUS NTAPI NtContinue(CONTEXT *context, BOOLEAN test_alert) {
@@ -209,6 +220,12 @@ static BOOLEAN dispatch_to_handlers(EXCEPTION_RECORD *record, CONTEXT *context) 
 
 /* Nobody handled it: the top-level filter gets its say, then the process ends with the exception's code. */
 static __attribute__((noreturn, noinline)) void unhandled_exception(EXCEPTION_RECORD *record, CONTEXT *context) {
+  if (TEB_REMOTE_BREAK32(NtCurrentTeb()) == 1) RtlExitUserThread(0);      /* (DbgUiRemoteBreakin ignores a breakpoint nobody handled) */
+  if (TEB_REMOTE_BREAK32(NtCurrentTeb()) == 2) {      /* (so does the first breakpoint of a program: it goes on after the int3, as Windows' __except around it does) */
+    TEB_REMOTE_BREAK32(NtCurrentTeb()) = 0;
+    if (record->ExceptionCode == 0x80000003u /* STATUS_BREAKPOINT */) context->Eip++;
+    NtContinue(context, FALSE);
+  }
   EXCEPTION_POINTERS pointers = {record, context};
   /* The filter RtlSetUnhandledExceptionFilter set takes the place of kernel32's UnhandledExceptionFilter, as on Windows (where kernel32 sets its own that way). */
   if (g_unhandled_filter) {
@@ -216,6 +233,8 @@ static __attribute__((noreturn, noinline)) void unhandled_exception(EXCEPTION_RE
   } else if (g_unhandled_hook) {
     if (g_unhandled_hook(&pointers) == EXCEPTION_CONTINUE_EXECUTION) NtContinue(context, FALSE);
   }
+  /* Then the debugger's second chance, as on Windows (kernel32's filter leaves it to one that is attached) */
+  if (debugger_handled(record, context, FALSE)) NtContinue(context, FALSE);
   raise_exception_final(record, context);
   for (;;) NtTerminateProcess(NtCurrentProcess(), (NTSTATUS)record->ExceptionCode);
 }
@@ -225,10 +244,16 @@ static __attribute__((noreturn, noinline)) void unhandled_exception(EXCEPTION_RE
 __attribute__((noreturn, noinline, used)) void __cdecl tcos_dispatch_exception(EXCEPTION_RECORD *record, CONTEXT *context) {
   if (record->ExceptionCode == 0xC0000409u /* STATUS_STACK_BUFFER_OVERRUN */ && (record->ExceptionFlags & EXCEPTION_NONCONTINUABLE)) {
     /* __fastfail (INT 29): no handler and no filter sees it - a debugger has it as a second chance - and the process ends. */
+    if (debugger_handled(record, context, FALSE)) NtContinue(context, FALSE);
     raise_exception_final(record, context);
     for (;;) NtTerminateProcess(NtCurrentProcess(), (NTSTATUS)record->ExceptionCode);
   }
+  /* The kernel gives a breakpoint's CONTEXT at the INT3, which is what the handlers see; the debugger's first chance has it where the thread would go on,
+   * as on x64 (except.inc). */
+  const BOOL breakpoint = record->ExceptionCode == 0x80000003u /* STATUS_BREAKPOINT */;
+  if (breakpoint) context->Eip++;
   if (debugger_handled(record, context, TRUE)) NtContinue(context, FALSE);
+  if (breakpoint) context->Eip--;
   if (RtlDispatchException(record, context)) NtContinue(context, FALSE);
   unhandled_exception(record, context);
 }
