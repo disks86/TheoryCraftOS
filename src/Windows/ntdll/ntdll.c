@@ -761,7 +761,47 @@ TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreateFile)(PHANDLE handl
   if (made == STATUS_SUCCESS && iosb && iosb->Information == 2 /* FILE_CREATED */) RtlTcosNewObjectSecurity(*handle, attributes, (options & 1 /* FILE_DIRECTORY_FILE */) != 0, 1);      /* (the descriptor of the new node) */
   return made;
 }
+/* A wait for any of several handles where one is the input of the console (whose readiness only kernel32.dll can tell): the input is asked, and the other handles are looked at
+ * without waiting, in turns, until one is ready or the time is up. *handled stays FALSE when no handle is a console input. */
+EXPORT NTSTATUS NTAPI NtDelayExecution(BOOLEAN alertable, PLARGE_INTEGER interval);
+static NTSTATUS wait_any_with_console(ULONG count, const HANDLE *handles, BOOLEAN alertable, PLARGE_INTEGER timeout, BOOL *handled) {
+  *handled = FALSE;
+  if (!g_console_wait_handle || count == 0 || count > 64 || !handles) return STATUS_SUCCESS;
+  ULONG console = count;
+  for (ULONG i = 0; i < count && console == count; ++i) if (g_console_wait_handle(handles[i])) console = i;
+  if (console == count) return STATUS_SUCCESS;
+  *handled = TRUE;
+  HANDLE others[64];
+  ULONG index[64], n = 0;
+  for (ULONG k = 0; k < count; ++k) if (!g_console_wait_handle(handles[k])) { others[n] = handles[k]; index[n++] = k; }
+  LONGLONG left = timeout ? timeout->QuadPart : 0;
+  if (timeout && left > 0) { LARGE_INTEGER now; NtQuerySystemTime(&now); left = now.QuadPart >= left ? 0 : -(left - now.QuadPart); }      /* (absolute: the time left) */
+  for (;;) {
+    if (g_console_wait_ready()) return (NTSTATUS)console;
+    if (n > 0) {
+      LARGE_INTEGER zero;
+      zero.QuadPart = 0;
+      const NTSTATUS status = RawNtWaitForMultipleObjects(n, others, 1 /* WaitAny */, alertable, &zero);
+      if (status >= 0 && (ULONG)status < n) return (NTSTATUS)index[status];
+      if (status >= 0x80 && (ULONG)status < 0x80 + n) return (NTSTATUS)(0x80 + index[status - 0x80]);      /* STATUS_ABANDONED_WAIT_0 + i */
+      if (status == STATUS_USER_APC) { if (run_apcs()) return STATUS_USER_APC; }
+      else if (status == (NTSTATUS)0x101 /* STATUS_ALERTED */) return status;
+      else if (status != (NTSTATUS)0x102) return status;      /* (a failure: a handle that is not one) */
+    }
+    if (timeout && left >= 0) return (NTSTATUS)0x102;
+    LARGE_INTEGER step;
+    step.QuadPart = -50000;      /* 5 ms */
+    const NTSTATUS slept = NtDelayExecution(alertable, &step);
+    if (slept == STATUS_USER_APC || slept == (NTSTATUS)0x101) return slept;      /* (APCs that were called end an alertable wait) */
+    if (timeout) left += 50000;
+  }
+}
 EXPORT NTSTATUS NTAPI NtWaitForMultipleObjects(ULONG count, const HANDLE *handles, ULONG type, BOOLEAN alertable, PLARGE_INTEGER timeout) {
+  if (type == 1 /* WaitAny */) {
+    BOOL handled;
+    const NTSTATUS polled = wait_any_with_console(count, handles, alertable, timeout, &handled);
+    if (handled) return polled;
+  }
   const NTSTATUS status = RawNtWaitForMultipleObjects(count, handles, type, alertable, timeout);
   if (status == STATUS_USER_APC && !run_apcs()) return STATUS_SUCCESS;      /* (only routine-less ones) */
   return status;

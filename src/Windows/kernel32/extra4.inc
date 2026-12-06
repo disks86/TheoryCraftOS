@@ -1323,7 +1323,14 @@ EXPORT BOOL WINAPI ShowConsoleCursor(HANDLE console, BOOL show) {
 }
 EXPORT BOOL WINAPI SetConsoleIcon(HANDLE icon) { (void)icon; return TRUE; }      /* (the terminal draws its own) */
 EXPORT void WINAPI SetLastConsoleEventActive(void) {}
-EXPORT BOOL WINAPI VerifyConsoleIoHandle(HANDLE h) { DWORD mode; return GetConsoleMode(h, &mode); }
+/* Whether a handle is a console input or screen buffer handle. Windows answers without touching the last error, whatever the handle. */
+EXPORT BOOL WINAPI VerifyConsoleIoHandle(HANDLE h) {
+  const DWORD saved_error = GetLastError();
+  BOOL ok = con_is_input(h);
+  if (!ok) { con_lock(); ok = con_buffer(h) != NULL; con_unlock(); }
+  SetLastError(saved_error);
+  return ok;
+}
 EXPORT BOOL WINAPI AllocConsoleWithOptions(const void *options, DWORD *result) {
   if (result) *result = 0;      /* ALLOC_CONSOLE_RESULT_NO_CONSOLE */
   (void)options;

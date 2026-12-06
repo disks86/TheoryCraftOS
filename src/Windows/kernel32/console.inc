@@ -1306,17 +1306,54 @@ EXPORT BOOL WINAPI WriteConsoleW(HANDLE h, LPCVOID buffer, DWORD length, LPDWORD
   if (written) *written = length;
   return TRUE;
 }
-/* The console window sits on the desktop (src/Windows/user32: the work area is 1024 x 728, a title bar is 23 high) and shows cells of the one font, 8 x 16: the window is never larger than
- * that, nor than the buffer. */
+/* The console window sits on the desktop's work area, below a title bar, and shows cells of the one font, 8 x 16: the window is never larger than that, nor than the buffer.
+ * The work area and the caption height are the window system's (win32u: SPI_GETWORKAREA, SM_CYCAPTION), read when a size is asked for, outside the console lock; when there is
+ * no window system (win32u.dll does not load) the console keeps the last answer, or the default desktop's 1024 x 768 less a 40-pixel taskbar and a 23-pixel title bar. */
 #define CON_FONT_W 8
 #define CON_FONT_H 16
-#define CON_WORK_W 1024
-#define CON_WORK_H 728
-#define CON_CAPTION_H 23
-static COORD con_largest_window(void) { COORD c; c.X = CON_WORK_W / CON_FONT_W; c.Y = (CON_WORK_H - CON_CAPTION_H) / CON_FONT_H; return c; }
+#ifdef _WIN64
+typedef ULONG_PTR (WINAPI *con_svc4_fn)(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR);
+typedef ULONG_PTR (WINAPI *con_svc2_fn)(ULONG_PTR, ULONG_PTR);
+#else
+typedef ULONG_PTR (__cdecl *con_svc4_fn)(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR);      /* (the 32-bit win32u.dll's stubs leave the arguments to the caller) */
+typedef ULONG_PTR (__cdecl *con_svc2_fn)(ULONG_PTR, ULONG_PTR);
+#endif
+static volatile LONG g_con_work_w = 1024, g_con_work_h = 728, g_con_caption_h = 23;
+static con_svc4_fn g_con_spi;
+static con_svc2_fn g_con_one_param;
+static volatile LONG g_con_metrics_state;      /* 0 not looked up, 1 looking up, 2 found, 3 no window system */
+static void con_refresh_metrics(void) {
+  if (g_con_metrics_state != 2) {
+    if (InterlockedCompareExchange(&g_con_metrics_state, 1, 0) != 0) return;      /* another thread looks it up, or there is no window system: keep the last answer */
+    const DWORD saved_error = GetLastError();      /* (a console call that succeeds leaves the last error as it was) */
+    HMODULE w = LoadLibraryW(L"win32u.dll");
+    SetLastError(saved_error);
+    if (w) {
+      g_con_spi = (con_svc4_fn)(void (*)(void))GetProcAddress(w, "NtUserSystemParametersInfo");
+      g_con_one_param = (con_svc2_fn)(void (*)(void))GetProcAddress(w, "NtUserCallOneParam");
+    }
+    InterlockedExchange(&g_con_metrics_state, g_con_spi && g_con_one_param ? 2 : 3);
+    if (!g_con_spi || !g_con_one_param) return;
+  }
+  struct { LONG left, top, right, bottom; } r;      /* a RECT */
+  if ((g_con_spi(0x30 /* SPI_GETWORKAREA */, 0, (ULONG_PTR)&r, 0) & 0xFFFFFFFFu) && r.right > r.left && r.bottom > r.top) {
+    InterlockedExchange(&g_con_work_w, r.right - r.left);
+    InterlockedExchange(&g_con_work_h, r.bottom - r.top);
+  }
+  const LONG caption = (LONG)(g_con_one_param(4 /* SM_CYCAPTION */, 9 /* GetSystemMetrics */) & 0xFFFFFFFFu);
+  if (caption > 0) InterlockedExchange(&g_con_caption_h, caption);
+}
+static COORD con_largest_window(void) {
+  COORD c;
+  const LONG h = g_con_work_h - g_con_caption_h;
+  c.X = (SHORT)(g_con_work_w / CON_FONT_W);
+  c.Y = (SHORT)(h > 0 ? h / CON_FONT_H : 0);
+  return c;
+}
 static COORD con_max_window(COORD size) { COORD c = con_largest_window(); if (size.X < c.X) c.X = size.X; if (size.Y < c.Y) c.Y = size.Y; return c; }
 EXPORT BOOL WINAPI GetConsoleScreenBufferInfo(HANDLE h, PCONSOLE_SCREEN_BUFFER_INFO info) {
   if (!info) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+  con_refresh_metrics();
   WITH_BUFFER(h, sb, FALSE)
   info->dwSize = sb->size; info->dwCursorPosition = sb->cursor; info->wAttributes = sb->attr; info->srWindow = sb->window;
   info->dwMaximumWindowSize = con_max_window(sb->size);
@@ -1325,6 +1362,7 @@ EXPORT BOOL WINAPI GetConsoleScreenBufferInfo(HANDLE h, PCONSOLE_SCREEN_BUFFER_I
 }
 EXPORT BOOL WINAPI GetConsoleScreenBufferInfoEx(HANDLE h, CONSOLE_SCREEN_BUFFER_INFOEX_ *info) {
   if (!info || info->cbSize != sizeof(*info)) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+  con_refresh_metrics();
   WITH_BUFFER(h, sb, FALSE)
   static const DWORD colors[16] = {0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xC0C0C0, 0x808080, 0xFF0000, 0x00FF00, 0xFFFF00, 0x0000FF, 0xFF00FF, 0x00FFFF, 0xFFFFFF};
   info->dwSize = sb->size; info->dwCursorPosition = sb->cursor; info->wAttributes = sb->attr; info->srWindow = sb->window;
@@ -1406,6 +1444,7 @@ EXPORT BOOL WINAPI SetConsoleWindowInfo(HANDLE h, BOOL absolute, const SMALL_REC
 }
 EXPORT COORD WINAPI GetLargestConsoleWindowSize(HANDLE h) {
   COORD c = {0, 0};
+  con_refresh_metrics();
   con_lock();
   if (con_buffer(h)) c = con_largest_window(); else set_error(ERROR_INVALID_HANDLE);
   con_unlock();
@@ -1415,6 +1454,7 @@ EXPORT BOOL WINAPI GetCurrentConsoleFont(HANDLE h, BOOL maximum, CONSOLE_FONT_IN
   if (!info || !con_buffer_or_main(h)) { set_error(ERROR_INVALID_HANDLE); return FALSE; }
   info->nFont = 0; info->dwFontSize.X = CON_FONT_W; info->dwFontSize.Y = CON_FONT_H;
   if (maximum) {      /* (the size of the largest window, which is what Windows answers here) */
+    con_refresh_metrics();
     con_lock();
     ScreenBuffer *sb = con_buffer(h);
     info->dwFontSize = con_max_window(sb ? sb->size : con_largest_window());
@@ -1437,6 +1477,7 @@ EXPORT BOOL WINAPI GetCurrentConsoleFontEx(HANDLE h, BOOL maximum, CONSOLE_FONT_
   static const WCHAR name[] = {'T', 'e', 'r', 'm', 'i', 'n', 'a', 'l', 0};
   memcpy(info->FaceName, name, sizeof(name));
   if (maximum) {
+    con_refresh_metrics();
     con_lock();
     ScreenBuffer *sb = con_buffer(h);
     info->dwFontSize = con_max_window(sb ? sb->size : con_largest_window());
