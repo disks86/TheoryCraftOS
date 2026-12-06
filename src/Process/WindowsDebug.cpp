@@ -105,13 +105,6 @@ bool suspend_thread(IProcessRuntime* runtime, uint64_t pid, uint64_t tid) {
   op.thread_id = tid;
   return runtime->remote_operation(pid, op) == kSuccess;
 }
-bool thread_is_suspended(IProcessRuntime* runtime, uint64_t pid, uint64_t tid) {
-  if (!runtime) [[unlikely]] return false;
-  IProcessRuntime::RemoteOp op;
-  op.kind = IProcessRuntime::RemoteOp::ThreadStatus;
-  op.thread_id = tid;
-  return runtime->remote_operation(pid, op) == kSuccess && op.old_protect > 0;
-}
 // (the system lock held) Remembers a held thread whose event is gone.
 void defer_resume_locked(uint64_t pid, uint64_t tid, bool gated) {
   for (ThreadRef& r : g_pending_resumes) if (r.pid == 0) { r.pid = pid; r.tid = tid; r.gated = gated; return; }
@@ -217,6 +210,20 @@ struct Snapshot {
   IProcessRuntime::ModuleEntry modules[64];
   uint32_t module_count = 0;
 };
+// PEB.BeingDebugged of the program: in its PEB, and in a 32-bit program's 32-bit PEB too (`peb32`, 0 for none), which is the one its code reads.
+void set_being_debugged(IProcessRuntime* runtime, uint64_t pid, uint64_t peb, uint64_t peb32, bool debugged) {
+  const uint8_t value = debugged ? 1 : 0;
+  const uint64_t pebs[2] = {peb, peb32};
+  for (const uint64_t at : pebs) {
+    if (at == 0) continue;
+    IProcessRuntime::RemoteOp write;
+    write.kind = IProcessRuntime::RemoteOp::Write;
+    write.address = at + 2;
+    write.in = ConstByteView(&value, 1);
+    runtime->remote_operation(pid, write);
+  }
+}
+
 bool take_snapshot(Process& p, uint64_t pid, Snapshot* s) {
   IProcessRuntime* runtime = p.runtime();
   if (!runtime || !runtime->process_exists(pid)) return false;
@@ -236,13 +243,7 @@ bool take_snapshot(Process& p, uint64_t pid, Snapshot* s) {
   s->thread_count = runtime->list_threads(pid, s->threads, 64);
   s->module_count = runtime->list_modules(pid, s->modules, 64);
   s->main_thread = pid;
-  // BeingDebugged
-  uint8_t one = 1;
-  IProcessRuntime::RemoteOp write;
-  write.kind = IProcessRuntime::RemoteOp::Write;
-  write.address = peb + 2;
-  write.in = ConstByteView(&one, 1);
-  runtime->remote_operation(pid, write);
+  set_being_debugged(runtime, pid, peb, op.wow64_peb, true);
   return true;
 }
 
@@ -252,16 +253,12 @@ void clear_being_debugged(Process& p, uint64_t pid) {
   IProcessRuntime::RemoteOp op;
   op.kind = IProcessRuntime::RemoteOp::ProcessInfo;
   if (runtime->remote_operation(pid, op) != kSuccess) return;
-  uint8_t zero = 0;
-  IProcessRuntime::RemoteOp write;
-  write.kind = IProcessRuntime::RemoteOp::Write;
-  write.address = op.address + 2;
-  write.in = ConstByteView(&zero, 1);
-  runtime->remote_operation(pid, write);
+  set_being_debugged(runtime, pid, op.address, op.wow64_peb, false);
 }
 
-uint32_t attach(Process& p, DebugObject* debug_object_unused, uint32_t object_id, uint64_t pid, bool children) {
-  (void)debug_object_unused;
+// `at_creation`: the program is attached as it is made (a debugged program's child, or CreateProcess with DEBUG_PROCESS: NtCreateUserProcess with a debug
+// object), before it ran; `inherit`: its children are attached too.
+uint32_t attach(Process& p, uint32_t object_id, uint64_t pid, bool at_creation, bool inherit) {
   ObjectManager* objects = system_objects();
   if (!objects) return kNotImplemented;
   Snapshot* snapshot = static_cast<Snapshot*>(p.files().allocator().allocate(sizeof(Snapshot)));
@@ -269,10 +266,12 @@ uint32_t attach(Process& p, DebugObject* debug_object_unused, uint32_t object_id
   new (snapshot) Snapshot();
   if (!take_snapshot(p, pid, snapshot)) { p.files().allocator().deallocate(snapshot); return kProcessIsTerminating; }
   uint32_t status = kSuccess;
-  // The threads the debugger is told about stay suspended until it has continued their events.
+  // The threads the debugger is told about stay suspended until it has continued their events: as Windows' fake create messages (DbgkpPostFakeThreadMessages)
+  // do, each thread of the program gets one more suspension - also one that is suspended already, or a program made suspended that has not run yet (ResumeThread
+  // then says 2) - which the continue of its event (or the debugger's detach) takes back. (A child that a debugged program starts is held by its own
+  // first event instead, as is a program attached as it is made.)
   IProcessRuntime* runtime = p.runtime();
-  // (a program just made for the debugger, or suspended already, has not run: it waits for its first event as it is)
-  const bool hold = !children && runtime && !runtime->process_not_started(pid) && !thread_is_suspended(runtime, pid, snapshot->main_thread);
+  const bool hold = !at_creation && runtime;
   bool held_main = hold && suspend_thread(runtime, pid, snapshot->main_thread);
   bool held[64] = {};
   for (uint32_t i = 0; hold && i < snapshot->thread_count; ++i) if (snapshot->threads[i].id != snapshot->main_thread) held[i] = suspend_thread(runtime, pid, snapshot->threads[i].id);
@@ -285,8 +284,8 @@ uint32_t attach(Process& p, DebugObject* debug_object_unused, uint32_t object_id
   else for (Attached& a : g_attached) if (!a.used) { slot = &a; break; }
   if (status == kSuccess && !slot) status = kNoResources;
   if (status == kSuccess) {
-    slot->used = true; slot->pid = pid; slot->object = object_id; slot->children = children;
-    set_no_inherit_locked(pid, !children);
+    slot->used = true; slot->pid = pid; slot->object = object_id; slot->children = inherit;
+    set_no_inherit_locked(pid, !inherit);
     if (Event* e = post_locked(*o, kStateCreateProcess, pid, snapshot->main_thread, false)) { e->base = snapshot->base; e->start = snapshot->start; e->suspended = held_main; held_main = false; }
     // ntdll first, then the threads, then the other libraries
     for (uint32_t i = 0; i < snapshot->module_count; ++i) {
@@ -429,7 +428,15 @@ uint32_t debug_attach_child(Process& parent, uint64_t child_pid) {
   const Attached* a = attachment_of(parent.id());
   const uint32_t object = a ? a->object : 0;
   objects->sync().unlock();
-  return object ? attach(parent, nullptr, object, child_pid, true) : kSuccess;
+  return object ? attach(parent, object, child_pid, true, true) : kSuccess;
+}
+
+uint32_t debug_attach_new_process(Process& creator, uint64_t debug_object_handle, uint64_t child_pid, bool inherit) {
+  uint32_t status = kSuccess;
+  if (!object_of_handle(creator, debug_object_handle, &status)) [[unlikely]] return status;
+  uint64_t slot = 0;
+  slot_of(debug_object_handle, &slot);
+  return attach(creator, uint32_t(creator.files().token(slot)), child_pid, true, inherit);
 }
 
 // A blocking event of the calling program: queued, then waited for until the debugger has answered. Returns the answer.
@@ -525,7 +532,7 @@ uint32_t nt_debug_active_process(Process& p, const SyscallRequest& r) {
   if (pid == p.id()) return kAccessDenied;
   uint64_t slot = 0;
   slot_of(r.args[1], &slot);
-  return attach(p, o, uint32_t(p.files().token(slot)), pid, false);
+  return attach(p, uint32_t(p.files().token(slot)), pid, false, false);
 }
 
 uint32_t nt_remove_process_debug(Process& p, const SyscallRequest& r) {

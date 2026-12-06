@@ -860,6 +860,18 @@ void user_main(void* argument) {
     restore_extended_state(ut->saved);
     restore_debug_registers(ut->saved);
   }
+  // A thread that was suspended before it ran (a program made suspended whose main thread was suspended again, by SuspendThread or a debugger's attach, before
+  // ResumeThread started it) stops before its first instruction, as on Windows, with these registers as its context.
+  if (__atomic_load_n(&ut->suspend_requested, __ATOMIC_ACQUIRE)) {
+    task->mutex.lock();
+    const bool ends = stop_point(ut, &frame);
+    if (ends) {
+      task->sync_tables();
+      thread_ends_now(ut);
+    }
+    task->mutex.unlock();
+    if (ends) exit_thread();
+  }
   irq_disable();
   tcos_resume_frame(&frame);
 }

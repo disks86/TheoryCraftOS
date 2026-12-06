@@ -450,8 +450,10 @@ uint32_t nt_suspend_thread(Process& p, const SyscallRequest& r) {
       IProcessRuntime::RemoteOp op;
       op.kind = IProcessRuntime::RemoteOp::SuspendThread;
       op.thread_id = remote ? remote_id : pid;      // (the main thread of a program has the program's id)
+      // (the main thread of a program made suspended that has not run counts that suspension too)
+      const uint32_t creation = !remote && p.runtime() && p.runtime()->process_not_started(pid) ? 1 : 0;
       const uint32_t status = p.runtime() ? p.runtime()->remote_operation(remote ? (remote_id & (kRemoteThreadIdLimit - 1)) : pid, op) : kNotImplemented;
-      if (status == kSuccess && r.args[1] != 0 && !put32(p, r.args[1], uint32_t(op.size))) return kAccessViolation;
+      if (status == kSuccess && r.args[1] != 0 && !put32(p, r.args[1], uint32_t(op.size) + creation)) return kAccessViolation;
       return status == 0xC000010Au ? 0xC000004Bu : status;
     }
   }
@@ -501,11 +503,27 @@ uint32_t nt_resume_thread(Process& p, const SyscallRequest& r) {
   {      // the thread handle CreateProcess gave out
     bool other = false;
     uint32_t previous = 0;
-    {      // a program that runs, whose main thread was suspended with SuspendThread: one suspension less
+    {
       bool exited = false;
       uint32_t code = 0;
       uint64_t pid = 0;
       if (process_handle_info(p, r.args[0], &exited, &code, &pid) && pid != p.id() && !exited && p.runtime()) {
+        if (p.runtime()->process_not_started(pid)) {
+          // A program made suspended that has not run: its main thread's count is that suspension and the ones added since (SuspendThread, a debugger's
+          // attach), and the creation's goes first - the program starts, and its thread stops before its first instruction while it is still suspended
+          // (see user_main). The previous count says both.
+          IProcessRuntime::RemoteOp status;
+          status.kind = IProcessRuntime::RemoteOp::ThreadStatus;
+          status.thread_id = pid;
+          const uint32_t added = p.runtime()->remote_operation(pid, status) == kSuccess ? status.old_protect : 0;
+          uint32_t previous = 0;
+          bool handled = false;
+          const uint32_t started = resume_process_handle(p, r.args[0], &previous, &handled);
+          if (started != kSuccess) [[unlikely]] return started;
+          if (r.args[1] != 0 && !put32(p, r.args[1], previous + added)) return kAccessViolation;
+          return kSuccess;
+        }
+        // a program that runs, whose main thread was suspended with SuspendThread: one suspension less
         IProcessRuntime::RemoteOp resume;
         resume.kind = IProcessRuntime::RemoteOp::ResumeThread;
         resume.thread_id = pid;

@@ -63,5 +63,9 @@ bool debug_inherits(uint64_t pid);
 // A new program got the id `pid`: what was kept about an earlier program with that id (its ProcessDebugFlags) is forgotten.
 void debug_forget_process(uint64_t pid);
 uint32_t debug_attach_child(Process& parent, uint64_t child_pid);
+// A new program (not started yet) attached to the debug object `debug_object_handle` of its creator as it is made: NtCreateUserProcess with
+// PS_ATTRIBUTE_DEBUG_OBJECT (CreateProcess with DEBUG_PROCESS). Its first thread is held by its first event, not suspended once more; `inherit`: its
+// children are debugged too (not PROCESS_CREATE_FLAGS_NO_DEBUG_INHERIT).
+uint32_t debug_attach_new_process(Process& creator, uint64_t debug_object_handle, uint64_t child_pid, bool inherit);
 
 }  // namespace process::windowsabi
