@@ -20,6 +20,7 @@
 #include "Process/WindowsFiles.hpp"
 #include "Process/WindowsIo.hpp"
 #include "Process/WindowsWait.hpp"
+#include "Process/WindowsObjects.hpp"
 #include "Utility/ByteBuffer.hpp"
 
 namespace process::windowsabi {
@@ -246,6 +247,8 @@ uint32_t nt_create_named_pipe_file(Process& p, const SyscallRequest& r) {
   uint64_t status_block = 0, share = 0, max_instances = 0, in_quota = 0, out_quota = 0, pipe_type = 0, read_mode = 0, completion = 0;
   if (!argument(p, r, 3, &status_block) || !argument(p, r, 4, &share) || !argument(p, r, 7, &pipe_type) || !argument(p, r, 8, &read_mode) || !argument(p, r, 9, &completion) || !argument(p, r, 10, &max_instances) || !argument(p, r, 11, &in_quota) || !argument(p, r, 12, &out_quota))
     return kAccessViolation;
+  if (const uint32_t bad = check_file_object_attributes(p, r.args[2])) [[unlikely]] return bad;
+  if (uint32_t(r.args[1]) == 0) [[unlikely]] return 0xC0000022u;      // no rights asked for: STATUS_ACCESS_DENIED (the file object would be of no use)
   ObjectManager* objects = system_objects();
   if (!objects) return kNotImplemented;
   PipeRef ref(p.files().allocator());
@@ -281,7 +284,7 @@ uint32_t nt_create_named_pipe_file(Process& p, const SyscallRequest& r) {
   if (status != kSuccess) [[unlikely]] { objects->release_pipe_end(c.id, 0); return status; }
   set_pipe_rights(p, handle, uint32_t(r.args[1]));
   if (!p.write_user_u64(r.args[0], handle)) { p.close_descriptor(handle / 4 - 1); return kAccessViolation; }
-  put_io_status(p, status_block, kSuccess, 2);      // FILE_CREATED
+  put_io_status(p, status_block, kSuccess, c.existed ? 1 : 2);      // FILE_OPENED (another instance of the name), FILE_CREATED
   return kSuccess;
 }
 
@@ -321,7 +324,7 @@ bool pipe_open_by_name(Process& p, uint64_t object_attributes, uint32_t access, 
   if (is_hidden_name(name.view()) && !ref.instance) { *status = kObjectNameNotFound; return true; }      // (no name leads to an instance without one)
   const bool read = (access & (0x80000000u | 0x1)) != 0, write = (access & (0x40000000u | 0x2 | 0x4)) != 0;      // GENERIC_READ/FILE_READ_DATA, GENERIC_WRITE/FILE_WRITE_DATA/FILE_APPEND_DATA
   const ObjectManager::Created c = objects->connect_pipe(name.view(), read, write, p.id());
-  if (c.id == 0) { *status = ref.instance && c.status == kPipeBusy ? 0xC00000ACu : c.status; return true; }      // (an instance that is taken is not available; no instance is all busy)
+  if (c.id == 0) { *status = c.status == kPipeBusy ? 0xC00000ACu : c.status; return true; }      // (no instance listens: STATUS_PIPE_NOT_AVAILABLE, as the named pipe file system answers)
   *status = give_pipe_handle(p, make_token(c.id, c.end_code, read || !write, write) | ((options & 0x30) ? 0 : kAsyncIo) | ((options & 0x10) ? kAlertIo : 0), inherit, handle);
   if (*status == kSuccess) set_pipe_rights(p, *handle, access);
   if (*status != kSuccess) objects->release_pipe_end(c.id, c.end_code);
@@ -616,6 +619,17 @@ uint32_t pipe_set_information(Process& p, uint64_t slot, uint32_t info_class, ui
   token = raw[4] ? (token | kNoWait) : (token & ~kNoWait);      // CompletionMode: FILE_PIPE_COMPLETE_OPERATION (1) fails instead of waiting
   p.files().set_token(slot, token);
   return kSuccess;
+}
+
+bool pipe_object_name(Process& p, uint64_t slot, String* out) {
+  ObjectManager* objects = system_objects();
+  if (!objects || p.files().kind(slot) != DescriptorKind::Pipe) return false;
+  const uint64_t token = p.files().token(slot);
+  if (token & kFolder) return out->assign((token & kDevice) ? StringView("\\Device\\NamedPipe") : StringView("\\Device\\NamedPipe\\"));
+  char text[ObjectManager::kNameBytes];
+  const uint32_t size = objects->object_name(token_id(token), text, sizeof(text));
+  if (size == 0 || text[0] == 1) return false;      // an anonymous pipe (CreatePipe's) has no name
+  return out->assign("\\Device\\NamedPipe\\") && out->append(StringView(text, size));
 }
 
 bool pipe_handle_name(Process& p, uint64_t slot, String* name) {

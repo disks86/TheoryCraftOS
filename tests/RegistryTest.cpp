@@ -95,7 +95,7 @@ int main() {
     uint32_t leaf2 = 0;
     CHECK(tree.resolve(copy, "child\\leaf", false, 22, &leaf2, &created) == kRegSuccess && tree.find_value(leaf2, "deep") && tree.find_value(copy, "top"));
     CHECK(tree.rename_key(copy, "Img3", 23) == kRegSuccess && tree.resolve(RegistryTree::kRoot, "MACHINE\\Software\\Img3\\Child", false, 23, &leaf2, &created) == kRegSuccess);
-    CHECK(tree.rename_key(copy, "IMG", 23) == kRegNameCollision && tree.rename_key(RegistryTree::kRoot, "x", 1) == kRegCannotDelete);
+    CHECK(tree.rename_key(copy, "IMG", 23) == kRegCannotDelete && tree.rename_key(copy, "Img3", 23) == kRegCannotDelete && tree.rename_key(RegistryTree::kRoot, "x", 1) == kRegCannotDelete);
     // truncation and bit flips never crash and are refused or accepted whole
     const ConstByteView whole = image.view();
     for (uint64_t cut = 0; cut < whole.size(); ++cut) CHECK(!RegistryTree::valid_image(whole.first(cut)));

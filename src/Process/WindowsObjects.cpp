@@ -33,6 +33,11 @@
 #include "Process/WindowsSockets.hpp"
 #include "Process/WindowsProcess.hpp"
 
+// The window manager answers for its own handles (Win32kUser.hpp); weak, so that what is built without it (the host tests) links.
+namespace process::win32k::user {
+bool station_object_name(uint64_t pid, uint64_t handle, bool* desktop, char16_t* name, uint32_t capacity, uint32_t* size, uint32_t* access) __attribute__((weak));
+}  // namespace process::win32k::user
+
 namespace process::windowsabi {
 
 namespace {
@@ -205,6 +210,69 @@ uint32_t resolve_name(Process& p, ObjectManager& objects, uint64_t attributes, b
   return out->res.status;
 }
 
+}  // namespace
+
+uint32_t object_namespace_kind(StringView path, bool case_insensitive, objpath::EntryKind* kind, uint8_t* object_kind) {
+  *kind = objpath::EntryKind::None;
+  *object_kind = 0;
+  ObjectManager* objects = system_objects();
+  if (!objects) [[unlikely]] return objpath::kStatusPathNotFound;
+  objpath::ResolveRequest request;
+  request.name_given = true;
+  request.name = path;
+  request.case_insensitive = case_insensitive;
+  ManagerLookup lookup(*objects);
+  objpath::Resolved res;
+  objpath::resolve(lookup, request, &res);
+  *kind = res.entry.kind;
+  *object_kind = res.entry.object_kind;
+  return res.status;
+}
+
+uint32_t file_object_in_namespace(Process& p, uint64_t attributes, String* device) {
+  ObjectManager* objects = system_objects();
+  if (!objects) [[unlikely]] return objpath::kStatusPathNotFound;
+  Named n;
+  if (const uint32_t status = resolve_name(p, *objects, attributes, false, false, &n)) {
+    // An object in the middle of the name (a device, whose own parse takes the rest; \Device\NamedPipe\...) is not the walk's to judge: the file system answers.
+    return status == objpath::kStatusTypeMismatch ? objpath::kStatusPathNotFound : status;
+  }
+  if (n.same_object != 0) return kTypeMismatch;      // (the directory itself: no file)
+  const objpath::Entry& entry = n.res.entry;
+  if (entry.kind == objpath::EntryKind::None) return objpath::kStatusNameNotFound;
+  if (entry.kind != objpath::EntryKind::Object || entry.object_kind != objpath::kDeviceKind) return kTypeMismatch;      // a directory, a link, an event ...: no file
+  return device->assign(StringView(n.res.path, n.res.path_size)) ? kSuccess : 0xC0000017u;
+}
+
+uint32_t check_file_object_attributes(Process& p, uint64_t attributes) {
+  if (attributes == 0) [[unlikely]] return kInvalidParameter;
+  uint8_t head[48];
+  if (!p.read_user(attributes, ByteView(head, sizeof(head)))) [[unlikely]] return kAccessViolation;
+  auto u32 = [&](const uint8_t* at) { return uint32_t(at[0]) | uint32_t(at[1]) << 8 | uint32_t(at[2]) << 16 | uint32_t(at[3]) << 24; };
+  auto u64 = [&](const uint8_t* at) { return uint64_t(u32(at)) | uint64_t(u32(at + 4)) << 32; };
+  if (u32(head) != sizeof(head)) [[unlikely]] return kInvalidParameter;
+  const uint64_t root = u64(head + 8), name_at = u64(head + 16);
+  if (name_at == 0) [[unlikely]] return root != 0 ? kNameInvalid : objpath::kStatusPathSyntaxBad;
+  uint8_t string[16];
+  if (!p.read_user(name_at, ByteView(string, sizeof(string)))) [[unlikely]] return kAccessViolation;
+  const uint32_t bytes = uint32_t(string[0]) | uint32_t(string[1]) << 8;
+  const uint64_t buffer = u64(string + 8);
+  if (bytes % 2 != 0 || bytes >= 65534) [[unlikely]] return kNameInvalid;
+  if (bytes != 0 && buffer % 2 != 0) [[unlikely]] return 0x80000002u;      // STATUS_DATATYPE_MISALIGNMENT
+  if (root != 0) {
+    uint64_t slot = 0;
+    if (!slot_of(root, &slot) || p.files().kind(slot) == DescriptorKind::Closed) [[unlikely]] return kInvalidHandle;
+    return kSuccess;
+  }
+  if (bytes == 0) [[unlikely]] return objpath::kStatusPathSyntaxBad;
+  uint8_t first[2];
+  if (!p.read_user(buffer, ByteView(first, 2))) [[unlikely]] return kAccessViolation;
+  if (first[0] != '\\' || first[1] != 0) [[unlikely]] return objpath::kStatusPathSyntaxBad;
+  return kSuccess;
+}
+
+namespace {
+
 // Puts a handle for the object in the process's table and writes it to *handle_at.
 bool wants_inherit(Process& p, uint64_t object_attributes) {      // OBJ_INHERIT in the OBJECT_ATTRIBUTES
   uint8_t raw[4];
@@ -254,7 +322,11 @@ constexpr uint32_t kAccessDeniedStatus = 0xC0000022u, kPrivilegeNotHeld = 0xC000
 uint32_t map_sync_access(ObjectKind kind, uint32_t desired, bool opening, uint32_t* granted) {
   const bool modifiable = kind != ObjectKind::Mutex;
   const uint32_t all = 0x1F0001u | (modifiable ? 2u : 0u);
-  if (kind != ObjectKind::Event && kind != ObjectKind::Mutex && kind != ObjectKind::Semaphore && kind != ObjectKind::Timer && kind != ObjectKind::KeyedEvent) { *granted = all; return kSuccess; }
+  if (kind != ObjectKind::Event && kind != ObjectKind::Mutex && kind != ObjectKind::Semaphore && kind != ObjectKind::Timer && kind != ObjectKind::KeyedEvent) {
+    if (opening && (desired & ~0x01000000u) == 0) [[unlikely]] return kAccessDeniedStatus;      // an open (or a create that finds the object) asking for no rights is refused
+    *granted = all;
+    return kSuccess;
+  }
   uint32_t access = desired;
   if (access & 0x80000000u) access |= 0x20001u;      // GENERIC_READ
   if (access & 0x40000000u) access |= modifiable ? 0x20002u : 0x20000u;      // GENERIC_WRITE
@@ -335,6 +407,10 @@ uint32_t create_object(Process& p, const SyscallRequest& r, ObjectKind kind, boo
   if (!p.write_user_u64(r.args[0], 0)) return kAccessViolation;      // (no handle, until there is one)
   Named n;
   if (const uint32_t status = resolve_name(p, *objects, r.args[2], true, kind == ObjectKind::SymbolicLink, &n)) return status;
+  uint8_t object_flags[4] = {};
+  if (r.args[2] != 0 && !p.read_user(r.args[2] + 24, ByteView(object_flags, 4))) [[unlikely]] return kAccessViolation;
+  // OBJ_PERMANENT needs SeCreatePermanentPrivilege, which no program here holds (as NtMakePermanentObject answers): objects always go with their last handle.
+  if (object_flags[0] & 0x10u) [[unlikely]] return kPrivilegeNotHeld;
   const bool directory_or_link = n.exists() == objpath::EntryKind::Directory || n.exists() == objpath::EntryKind::Link;
   const bool same_kind = (kind == ObjectKind::Directory && n.exists() == objpath::EntryKind::Directory) || (kind == ObjectKind::SymbolicLink && n.exists() == objpath::EntryKind::Link);
   if (directory_or_link && !same_kind) return kTypeMismatch;
@@ -353,6 +429,11 @@ uint32_t create_object(Process& p, const SyscallRequest& r, ObjectKind kind, boo
   }
   if (c.id == 0) return c.status;
   if (collide && c.status == kNameExistsStatus && !n.openif) { objects->release(c.id); return objpath::kStatusNameCollision; }
+  if (c.status == kNameExistsStatus && !(same_kind && n.res.entry.builtin)) {      // an object that was there is opened: the rights are checked as an open checks them (none asked for is refused)
+    uint32_t wanted = uint32_t(r.args[1]);
+    if (const uint32_t refused = restrict_by_descriptor(p, c.id, descriptor_kind_of(kind), &wanted)) [[unlikely]] { objects->release(c.id); return refused; }
+    if (const uint32_t denied = map_sync_access(kind, wanted, true, &granted)) [[unlikely]] { objects->release(c.id); return denied; }
+  }
   if (kind == ObjectKind::SymbolicLink && c.status == kNameExistsStatus) c.status = kSuccess;      // (a link that was there is opened, and that is not told)
   const uint32_t given = give_handle(p, *objects, kind, c.id, r.args[0], c.status, wants_inherit(p, r.args[2]));
   if (given == kSuccess || given == c.status) restrict_handle(p, r.args[0], granted, kind);
@@ -674,6 +755,11 @@ uint32_t nt_release_mutant(Process& p, const SyscallRequest& r) {
 uint32_t nt_create_semaphore(Process& p, const SyscallRequest& r) {
   uint64_t maximum = 0;
   if (!argument(p, r, 4, &maximum)) return kAccessViolation;
+  const int32_t initial = int32_t(uint32_t(r.args[3])), most = int32_t(uint32_t(maximum));
+  if (most <= 0 || initial < 0 || initial > most) [[unlikely]] {      // (the counts are checked before the name is looked at, as Windows does)
+    if (!p.write_user_u64(r.args[0], 0)) return kAccessViolation;
+    return kInvalidParameter;
+  }
   return create_object(p, r, ObjectKind::Semaphore, false, false, int32_t(uint32_t(r.args[3])), int32_t(uint32_t(maximum)));
 }
 uint32_t nt_open_semaphore(Process& p, const SyscallRequest& r) { return open_object(p, r, ObjectKind::Semaphore); }
@@ -876,6 +962,7 @@ uint32_t nt_duplicate_object(Process& p, const SyscallRequest& r) {
   uint64_t target_at = r.args[3], options = 0, attributes = 0;
   uint64_t desired_access = 0;
   if (!argument(p, r, 4, &desired_access) || !argument(p, r, 5, &attributes) || !argument(p, r, 6, &options)) return kAccessViolation;
+  if (target_at != 0 && !p.write_user_u64(target_at, 0)) [[unlikely]] return kAccessViolation;      // (*TargetHandle is 0 whenever the call fails)
   const bool source_here = names_own_process(p, r.args[0]);
   const bool target_here = names_own_process(p, r.args[2]);
   if (!source_here) return target_here ? duplicate_from_other(p, r, target_at, desired_access, attributes, options) : duplicate_between_others(p, r, target_at, desired_access, attributes, options);
@@ -892,6 +979,8 @@ uint32_t nt_duplicate_object(Process& p, const SyscallRequest& r) {
     return kSuccess;
   }
   if (r.args[1] == ~uint64_t{0}) {      // the pseudo handle of this process becomes a real handle to it
+    // Rights that no process has (the reserved bits 21-23 and 26-27) cannot be asked for: STATUS_ACCESS_DENIED.
+    if (!(options & 2) && (uint32_t(desired_access) & ~(0x1FFFFFu | 0x01000000u | 0x02000000u | 0xF0000000u))) [[unlikely]] return kAccessDeniedStatus;
     ObjectManager* objects = system_objects();
     if (!objects) return kNotImplemented;
     const ObjectManager::Created c = objects->open_process(p.id(), true);
@@ -1206,6 +1295,10 @@ uint32_t nt_create_section(Process& p, const SyscallRequest& r) {
   else reported |= (flags & kSecReserve) ? kSecReserve : kSecCommit;
   const ObjectManager::Created c = objects->create_section(named.flat(), (flags & kSecImage) ? 0 : size, page, reported, fs, host.view());
   if (c.id != 0 && c.status == kNameExistsStatus && !named.openif) { objects->release(c.id); return objpath::kStatusNameCollision; }
+  if (c.id != 0 && c.status == kNameExistsStatus && (uint32_t(r.args[1]) & ~0x01000000u) == 0) [[unlikely]] {      // a section that was there is opened: asking for no rights is refused
+    objects->release(c.id);
+    return kAccessDeniedStatus;
+  }
   if (c.id == 0) return (fs && c.status == kNoResources) ? 0xC0000040u /* STATUS_SECTION_TOO_BIG: more than can be held */ : c.status;
   if (fs && !(flags & kSecImage)) objects->section_set_reported_size(c.id, size != 0 ? size : file_size);      // (a section of a file has the size it was asked for, not the pages')
   if (flags & kSecImage) {      // the file has to be a PE image this OS can run
@@ -1303,7 +1396,11 @@ uint32_t nt_create_debug_object(Process& p, const SyscallRequest& r) {
 uint32_t nt_open_job_object(Process& p, const SyscallRequest& r) { return open_object(p, r, ObjectKind::Job); }
 // NtAllocateReserveObject(PHANDLE, POBJECT_ATTRIBUTES, MEMORY_RESERVE_TYPE: 0 user APC, 1 I/O completion)
 uint32_t nt_allocate_reserve_object(Process& p, const SyscallRequest& r) {
-  if (r.args[2] > 1) return kInvalidParameter;
+  if (r.args[0] == 0 || !p.write_user_u64(r.args[0], 0)) [[unlikely]] return kAccessViolation;      // (the handle's place is checked first)
+  if (uint32_t(r.args[2]) > 1) return kInvalidParameter;
+  uint64_t name_at = 0;
+  if (r.args[1] != 0 && !p.read_user_u64(r.args[1] + 16, &name_at)) [[unlikely]] return kAccessViolation;
+  if (name_at != 0) [[unlikely]] return kNameInvalid;      // a reserve object has no name: STATUS_OBJECT_NAME_INVALID
   SyscallRequest forward = r;
   forward.args[2] = r.args[1];      // (create_object takes the attributes from the third argument)
   return create_object(p, forward, ObjectKind::Reserve, false, false, 0, int32_t(r.args[2]));
@@ -1748,12 +1845,210 @@ uint32_t nt_flush_virtual_memory(Process& p, const SyscallRequest& r) {
   return kSuccess;
 }
 
+// NtQueryObject on a handle of the window manager's (a window station or a desktop: win32k keeps them, Win32kUserStation.cpp): its name, its type, the basic
+// information. STATUS_INVALID_HANDLE if the handle is not one of them either.
+bool is_window_station_handle(Process& p, uint64_t handle) {
+  bool desktop = false;
+  char16_t name[160];
+  uint32_t count = 0;
+  return win32k::user::station_object_name && win32k::user::station_object_name(p.id(), handle, &desktop, name, 160, &count, nullptr);
+}
+
+namespace {
+
+// The object types of the object manager, as ObjectTypeInformation and ObjectTypesInformation describe them: the name, the GENERIC_MAPPING and the rights a handle of
+// the type can hold (Windows 10's values; the mapping's GenericAll lacks SYNCHRONIZE where the type's valid rights have it). The index of a type is its place here + 2,
+// as Windows numbers them (0 and 1 are never types).
+struct ObjectTypeEntry {
+  const char* name;
+  uint32_t read, write, execute, all, valid;
+  bool nonpaged;      // the pool the objects of the type are allocated from (PoolType 0 NonPagedPool, else 1 PagedPool)
+};
+constexpr ObjectTypeEntry kObjectTypes[] = {
+  {"Type", 0x20000u, 0x20000u, 0x20000u, 0xF0001u, 0x1F0001u, true},
+  {"Directory", 0x20003u, 0x2000Cu, 0x20003u, 0xF000Fu, 0xF000Fu, false},
+  {"SymbolicLink", 0x20001u, 0x20000u, 0x20001u, 0xF0001u, 0xF0001u, false},
+  {"Token", 0x2001Au, 0x201E0u, 0x20005u, 0xF01FFu, 0x1F01FFu, false},
+  {"Job", 0x20004u, 0x2000Bu, 0x120000u, 0x1F003Fu, 0x1F003Fu, true},
+  {"Process", 0x20410u, 0x20BEAu, 0x121001u, 0x1FFFFFu, 0x1FFFFFu, true},
+  {"Thread", 0x20048u, 0x20437u, 0x121800u, 0x1FFFFFu, 0x1FFFFFu, true},
+  {"UserApcReserve", 0x20001u, 0x20002u, 0x20000u, 0xF0003u, 0xF0003u, true},
+  {"IoCompletionReserve", 0x20001u, 0x20002u, 0x20000u, 0xF0003u, 0xF0003u, true},
+  {"DebugObject", 0x20001u, 0x20002u, 0x120000u, 0x1F000Fu, 0x1F000Fu, true},
+  {"Event", 0x20001u, 0x20002u, 0x120000u, 0x1F0003u, 0x1F0003u, true},
+  {"Mutant", 0x20001u, 0x20000u, 0x120000u, 0x1F0001u, 0x1F0001u, true},
+  {"Semaphore", 0x20001u, 0x20002u, 0x120000u, 0x1F0003u, 0x1F0003u, true},
+  {"Timer", 0x20001u, 0x20002u, 0x120000u, 0x1F0003u, 0x1F0003u, true},
+  {"KeyedEvent", 0x20001u, 0x20002u, 0x20000u, 0xF0003u, 0x1F0003u, false},
+  {"WindowStation", 0x20303u, 0x2001Cu, 0x20060u, 0xF037Fu, 0xF037Fu, true},
+  {"Desktop", 0x20041u, 0x200BEu, 0x20100u, 0xF01FFu, 0xF01FFu, true},
+  {"Section", 0x20005u, 0x20002u, 0x20008u, 0xF001Fu, 0x1F001Fu, false},
+  {"Key", 0x20019u, 0x20006u, 0x20039u, 0xF003Fu, 0x1F003Fu, false},
+  {"ALPC Port", 0x20001u, 0x10001u, 0u, 0x1F0001u, 0x1F0001u, true},
+  {"IoCompletion", 0x20001u, 0x20002u, 0x120000u, 0x1F0003u, 0x1F0003u, true},
+  {"File", 0x120089u, 0x120116u, 0x1200A0u, 0x1F01FFu, 0x1F01FFu, true},
+  {"Device", 0x120089u, 0x120116u, 0x1200A0u, 0x1F01FFu, 0x1F01FFu, true},
+  {"DxgkSharedResource", 0x120000u, 0x120001u, 0x120000u, 0x1F0001u, 0x1F0001u, true},
+  {"DxgkSharedSyncObject", 0x120000u, 0x120001u, 0x120000u, 0x1F0001u, 0x1F0001u, true},
+  {"ChangeNotification", 0x20001u, 0x20000u, 0x120000u, 0x1F0001u, 0x1F0001u, true},
+};
+constexpr uint32_t kObjectTypeRecord = 104;      // sizeof(OBJECT_TYPE_INFORMATION) of the 64-bit layout
+
+// The type of a descriptor kind, by name.
+const char* type_name_of(DescriptorKind kind) {
+  switch (kind) {
+    case DescriptorKind::Thread: return "Thread";
+    case DescriptorKind::Process: return "Process";
+    case DescriptorKind::Event: return "Event";
+    case DescriptorKind::Mutex: return "Mutant";
+    case DescriptorKind::Semaphore: return "Semaphore";
+    case DescriptorKind::Timer: return "Timer";
+    case DescriptorKind::Section: return "Section";
+    case DescriptorKind::Job: return "Job";
+    case DescriptorKind::DebugObject: return "DebugObject";
+    case DescriptorKind::KeyedEvent: return "KeyedEvent";
+    case DescriptorKind::IoCompletion: return "IoCompletion";
+    case DescriptorKind::Reserve: return "UserApcReserve";
+    case DescriptorKind::Token: return "Token";
+    case DescriptorKind::ChangeNotification: return "ChangeNotification";
+    case DescriptorKind::Key: return "Key";
+    case DescriptorKind::ObjectDirectory: return "Directory";
+    case DescriptorKind::SymbolicLink: return "SymbolicLink";
+    case DescriptorKind::Port: return "ALPC Port";
+    case DescriptorKind::DxgSharedResource: return "DxgkSharedResource";
+    case DescriptorKind::DxgSharedSync: return "DxgkSharedSyncObject";
+    default: return "File";      // files, directories, pipes, mailslots, devices opened as files, the console
+  }
+}
+
+// Appends one OBJECT_TYPE_INFORMATION (64-bit layout) for the type `index` of kObjectTypes, its name's characters right after it at user address `record_at` + 104
+// (with a NUL; MaximumLength counts it). `objects` and `handles` are the counts it reports (the high-water marks are the same).
+bool put_type_record(ByteBuffer& out, uint32_t index, uint64_t record_at, uint32_t objects, uint32_t handles) {
+  const ObjectTypeEntry& type = kObjectTypes[index];
+  uint32_t chars = 0;
+  while (type.name[chars]) ++chars;
+  const uint64_t text_at = record_at + kObjectTypeRecord;
+  const bool header = out.put16(2 * chars) && out.put16(2 * chars + 2) && out.put32(0) && out.put32(uint32_t(text_at)) && out.put32(uint32_t(text_at >> 32));
+  if (!header) [[unlikely]] return false;
+  // TotalNumberOfObjects, TotalNumberOfHandles, the pool usages (4), HighWaterNumberOfObjects, HighWaterNumberOfHandles, the high-water pool usages (4)
+  const uint32_t counts[12] = {objects, handles, 0, 0, 0, 0, objects, handles, 0, 0, 0, 0};
+  for (uint32_t value : counts) if (!out.put32(value)) [[unlikely]] return false;
+  const bool body = out.put32(0) /* InvalidAttributes */ && out.put32(type.read) && out.put32(type.write) && out.put32(type.execute) && out.put32(type.all) && out.put32(type.valid) &&
+                    out.put8(1) /* SecurityRequired */ && out.put8(0) /* MaintainHandleCount */ && out.put8(uint8_t(index + 2)) /* TypeIndex */ && out.put8(0) &&
+                    out.put32(type.nonpaged ? 0u : 1u) /* PoolType */ && out.put32(0) && out.put32(0) /* the default charges */;
+  if (!body) [[unlikely]] return false;
+  for (uint32_t i = 0; i < chars; ++i) if (!out.put16(uint8_t(type.name[i]))) [[unlikely]] return false;
+  return out.put16(0);
+}
+
+uint32_t type_index_of(const char* name) {
+  for (uint32_t i = 0; i < sizeof(kObjectTypes) / sizeof(kObjectTypes[0]); ++i) {
+    const char* a = kObjectTypes[i].name;
+    const char* b = name;
+    while (*a && *a == *b) { ++a; ++b; }
+    if (*a == *b) return i;
+  }
+  return 0;      // (every name type_name_of gives is in the table)
+}
+
+// NtQueryObject(ObjectTypeInformation) of an object of the type `name`: the record, its name after it; STATUS_INFO_LENGTH_MISMATCH if the buffer does not hold it all.
+uint32_t answer_object_type(Process& p, const SyscallRequest& r, uint64_t returned, const char* name) {
+  ByteBuffer record(p.files().allocator());
+  if (!put_type_record(record, type_index_of(name), r.args[2], 1, 1)) [[unlikely]] return 0xC0000017u;      // STATUS_NO_MEMORY
+  const uint32_t need = uint32_t(record.size());
+  if (returned != 0 && !p.write_user_u32(returned, need)) [[unlikely]] return kAccessViolation;
+  if (uint32_t(r.args[3]) < need) return 0xC0000004u;      // STATUS_INFO_LENGTH_MISMATCH
+  return p.write_user(r.args[2], record.view()) ? kSuccess : kAccessViolation;
+}
+
+// NtQueryObject(ObjectTypesInformation): OBJECT_TYPES_INFORMATION { ULONG NumberOfTypes; } and, from the next 8-byte boundary, each type's record with its name after
+// it, the next one again on an 8-byte boundary. The handle is not looked at. A buffer that is too small gets STATUS_INFO_LENGTH_MISMATCH and the length needed.
+uint32_t answer_object_types(Process& p, const SyscallRequest& r, uint64_t returned) {
+  constexpr uint32_t kCount = sizeof(kObjectTypes) / sizeof(kObjectTypes[0]);
+  ByteBuffer all(p.files().allocator());
+  if (!all.put32(kCount) || !all.put32(0)) [[unlikely]] return 0xC0000017u;
+  for (uint32_t i = 0; i < kCount; ++i) {
+    if (!put_type_record(all, i, r.args[2] + all.size(), 0, 0)) [[unlikely]] return 0xC0000017u;
+    if (!all.put_zeros((8 - all.size() % 8) % 8)) [[unlikely]] return 0xC0000017u;
+  }
+  const uint32_t need = uint32_t(all.size());
+  if (returned != 0 && !p.write_user_u32(returned, need)) [[unlikely]] return kAccessViolation;
+  if (uint32_t(r.args[3]) < need) return 0xC0000004u;
+  return p.write_user(r.args[2], all.view()) ? kSuccess : kAccessViolation;
+}
+
+// NtQueryObject of a pseudo handle: -1 the calling process, -2 the calling thread (no name; every right of the type; no handle flags).
+uint32_t query_pseudo_object(Process& p, const SyscallRequest& r, uint64_t returned, bool process) {
+  ByteBuffer record(p.files().allocator());
+  switch (uint32_t(r.args[1])) {
+    case 0:      // OBJECT_BASIC_INFORMATION
+      if (!record.put32(0) || !record.put32(0x1FFFFFu) || !record.put32(1) || !record.put32(1) || !record.put_zeros(40)) [[unlikely]] return 0xC0000017u;
+      break;
+    case 1:      // OBJECT_NAME_INFORMATION: an empty UNICODE_STRING
+      if (!record.put_zeros(16)) [[unlikely]] return 0xC0000017u;
+      break;
+    case 2: return answer_object_type(p, r, returned, process ? "Process" : "Thread");
+    case 3: return answer_object_types(p, r, returned);
+    case 4:      // OBJECT_HANDLE_FLAG_INFORMATION
+      if (!record.put16(0)) [[unlikely]] return 0xC0000017u;
+      break;
+    default: return 0xC0000003u;      // STATUS_INVALID_INFO_CLASS
+  }
+  const uint32_t need = uint32_t(record.size());
+  if (returned != 0 && !p.write_user_u32(returned, need)) [[unlikely]] return kAccessViolation;
+  if (uint32_t(r.args[3]) < need) return 0xC0000004u;
+  return p.write_user(r.args[2], record.view()) ? kSuccess : kAccessViolation;
+}
+
+}  // namespace
+
+uint32_t query_station_object(Process& p, const SyscallRequest& r, uint64_t returned) {
+  bool desktop = false;
+  char16_t name[160];
+  uint32_t count = 0;
+  uint32_t granted = 0;
+  if (!win32k::user::station_object_name || !win32k::user::station_object_name(p.id(), r.args[0], &desktop, name, 160, &count, &granted)) [[unlikely]] return kInvalidHandle;
+  const uint32_t info_class = uint32_t(r.args[1]), length = uint32_t(r.args[3]);
+  ByteBuffer record(p.files().allocator());
+  uint32_t need = 0;
+  auto put_string = [&](const char16_t* text, uint32_t units, uint32_t header) {      // a UNICODE_STRING at the start, its characters after `header` bytes
+    const uint32_t bytes = 2 * units;
+    const uint64_t text_at = r.args[2] + header;
+    if (!record.put16(uint16_t(bytes)) || !record.put16(uint16_t(bytes + 2)) || !record.put32(0) || !record.put32(uint32_t(text_at)) || !record.put32(uint32_t(text_at >> 32))) return false;
+    if (!record.put_zeros(header - 16)) return false;
+    for (uint32_t i = 0; i < units; ++i) if (!record.put16(uint16_t(text[i]))) return false;
+    return record.put16(0);
+  };
+  switch (info_class) {
+    case 0:      // OBJECT_BASIC_INFORMATION
+      if (!record.put32(0) || !record.put32(granted) || !record.put32(1) || !record.put32(1) || !record.put_zeros(40)) return 0xC0000017u;      // (GrantedAccess: what the handle was made with)
+      need = 56;
+      break;
+    case 1:
+      if (!put_string(name, count, 16)) return 0xC0000017u;
+      need = uint32_t(record.size());
+      break;
+    case 2: return answer_object_type(p, r, returned, desktop ? "Desktop" : "WindowStation");
+    case 3: return answer_object_types(p, r, returned);
+    case 4:      // OBJECT_HANDLE_FLAG_INFORMATION
+      if (!record.put16(0)) return 0xC0000017u;
+      need = 2;
+      break;
+    default: return 0xC0000003u;      // STATUS_INVALID_INFO_CLASS
+  }
+  if (returned != 0 && !p.write_user_u32(returned, need)) return kAccessViolation;
+  if (length < need) return 0xC0000004u;      // STATUS_INFO_LENGTH_MISMATCH
+  return p.write_user(r.args[2], record.view().first(need)) ? kSuccess : kAccessViolation;
+}
+
 // NtQueryObject(Handle, Class, Buffer, Length, ReturnLength): basic information (0), the type's name (2) and the handle flags (4).
 uint32_t nt_query_object(Process& p, const SyscallRequest& r) {
   uint64_t returned = 0;
   if (!argument(p, r, 4, &returned)) return kAccessViolation;
+  if (uint32_t(r.args[1]) == 3) return answer_object_types(p, r, returned);      // ObjectTypesInformation: whatever the handle
+  if (r.args[0] == ~uint64_t{0} || r.args[0] == ~uint64_t{1}) return query_pseudo_object(p, r, returned, r.args[0] == ~uint64_t{0});
   uint64_t slot = 0;
-  if (!slot_of(r.args[0], &slot) || p.files().kind(slot) == DescriptorKind::Closed) return kInvalidHandle;
+  if (!slot_of(r.args[0], &slot) || p.files().kind(slot) == DescriptorKind::Closed) return query_station_object(p, r, returned);
   const uint32_t info_class = uint32_t(r.args[1]), length = uint32_t(r.args[3]);
   uint8_t out[128] = {};
   auto put32 = [&](uint32_t at, uint32_t v) { for (uint32_t i = 0; i < 4; ++i) out[at + i] = uint8_t(v >> (8 * i)); };
@@ -1796,19 +2091,24 @@ uint32_t nt_query_object(Process& p, const SyscallRequest& r) {
           }
         }
       } else if (kind == DescriptorKind::Key) {
+        if (key_is_deleted(p, p.files().token(slot))) [[unlikely]] return 0xC000017Cu;      // STATUS_KEY_DELETED
         String full(p.files().allocator());
         if (key_full_name(p, p.files().token(slot), &full)) {
           const uint32_t n = full.size() < sizeof(text) ? uint32_t(full.size()) : uint32_t(sizeof(text));
           for (uint32_t i = 0; i < n; ++i) text[i] = full.view()[i];
           chars = n;
         }
-      } else if (objects && kind == DescriptorKind::Pipe) {      // "\Device\NamedPipe\name"; an unnamed instance, the pipe device and its directory have no path
-        char flat[ObjectManager::kNameBytes];
-        const uint32_t flat_size = (p.files().token(slot) >> 63) ? 0 : objects->object_name(uint32_t(p.files().token(slot)), flat, sizeof(flat));
-        if (flat_size == 0 || flat[0] == 1) return 0xC0000039u;      // STATUS_OBJECT_PATH_INVALID
-        static const char prefix[] = "\\Device\\NamedPipe\\";
-        for (uint32_t i = 0; prefix[i] && chars < sizeof(text); ++i) text[chars++] = prefix[i];
-        for (uint32_t i = 0; i < flat_size && chars < sizeof(text); ++i) text[chars++] = flat[i];
+      } else if (kind == DescriptorKind::Pipe || kind == DescriptorKind::Mailslot) {      // "\Device\NamedPipe\name", "\Device\Mailslot\name", the devices and their roots
+        String spelled(p.files().allocator());
+        const bool named = kind == DescriptorKind::Pipe ? pipe_object_name(p, slot, &spelled) : mailslot_object_name(p, slot, &spelled);
+        if (!named) return 0xC0000039u;      // STATUS_OBJECT_PATH_INVALID: an anonymous pipe has no path
+        for (char ch : spelled.view()) {
+          if (chars >= sizeof(text)) return 0xC0000106u;      // STATUS_NAME_TOO_LONG
+          text[chars++] = ch;
+        }
+      } else if (kind == DescriptorKind::Null || kind == DescriptorKind::MountManager) {      // a device opened itself: its name in \Device
+        const StringView device = kind == DescriptorKind::Null ? StringView("\\Device\\Null") : StringView("\\Device\\MountPointManager");
+        for (char ch : device) text[chars++] = ch;
       } else if (objects && is_object_kind(kind)) {
         char flat[ObjectManager::kNameBytes];
         const uint32_t flat_size = objects->object_name(uint32_t(p.files().token(slot)), flat, sizeof(flat));
@@ -1819,6 +2119,19 @@ uint32_t nt_query_object(Process& p, const SyscallRequest& r) {
       const uint32_t count = utf8_to_utf16(StringView(text, chars), units, objpath::kMaxPath);
       const uint32_t bytes = 2 * count, need = count == 0 ? 16 : 16 + bytes + 2;      // (an object without a name is an empty string with no characters)
       if (returned != 0 && !p.write_user_u32(returned, need)) return kAccessViolation;
+      // The I/O manager answers for a file (a disk file, a pipe, a mailslot): a buffer that holds the UNICODE_STRING but not the whole name gets as much of the name as fits
+      // and STATUS_BUFFER_OVERFLOW. The object manager's own objects take all or nothing (STATUS_INFO_LENGTH_MISMATCH).
+      const bool file_object = kind == DescriptorKind::File || kind == DescriptorKind::Directory || kind == DescriptorKind::Pipe || kind == DescriptorKind::Mailslot ||
+                               kind == DescriptorKind::Null || kind == DescriptorKind::MountManager;
+      if (length < need && file_object && length >= 16) {
+        const uint32_t fit = ((length - 16) / 2 < count ? (length - 16) / 2 : count);
+        uint8_t part[16 + 2 * objpath::kMaxPath] = {};
+        part[0] = uint8_t(2 * fit); part[1] = uint8_t((2 * fit) >> 8); part[2] = part[0]; part[3] = part[1];
+        const uint64_t text_at = r.args[2] + 16;
+        for (uint32_t i = 0; i < 8; ++i) part[8 + i] = uint8_t(text_at >> (8 * i));
+        for (uint32_t i = 0; i < fit; ++i) { part[16 + 2 * i] = uint8_t(units[i]); part[16 + 2 * i + 1] = uint8_t(units[i] >> 8); }
+        return p.write_user(r.args[2], ConstByteView(part, 16 + 2 * fit)) ? 0x80000005u : kAccessViolation;      // STATUS_BUFFER_OVERFLOW
+      }
       if (length < need) return 0xC0000004u;
       uint8_t full[16 + 2 * objpath::kMaxPath + 2] = {};
       if (count != 0) {
@@ -1829,47 +2142,11 @@ uint32_t nt_query_object(Process& p, const SyscallRequest& r) {
       for (uint32_t i = 0; i < count; ++i) { full[16 + 2 * i] = uint8_t(units[i]); full[16 + 2 * i + 1] = uint8_t(units[i] >> 8); }
       return p.write_user(r.args[2], ConstByteView(full, need)) ? kSuccess : kAccessViolation;
     }
-    case 2: {    // OBJECT_TYPE_INFORMATION (the name only: a UNICODE_STRING and its characters)
-      const char* type = "File";
-      switch (p.files().kind(slot)) {
-        case DescriptorKind::Thread: type = "Thread"; break;
-        case DescriptorKind::Process: type = "Process"; break;
-        case DescriptorKind::Event: type = "Event"; break;
-        case DescriptorKind::Mutex: type = "Mutant"; break;
-        case DescriptorKind::Semaphore: type = "Semaphore"; break;
-        case DescriptorKind::Timer: type = "Timer"; break;
-        case DescriptorKind::Section: type = "Section"; break;
-        case DescriptorKind::Job: type = "Job"; break;
-        case DescriptorKind::DebugObject: type = "DebugObject"; break;
-        case DescriptorKind::KeyedEvent: type = "KeyedEvent"; break;
-        case DescriptorKind::IoCompletion: type = "IoCompletion"; break;
-        case DescriptorKind::Reserve: type = "UserApcReserve"; break;
-        case DescriptorKind::Token: type = "Token"; break;
-        case DescriptorKind::ChangeNotification: type = "ChangeNotification"; break;
-        case DescriptorKind::Mailslot: type = "Mailslot"; break;
-        case DescriptorKind::Key: type = "Key"; break;
-        case DescriptorKind::ObjectDirectory: type = "Directory"; break;
-        case DescriptorKind::SymbolicLink: type = "SymbolicLink"; break;
-        case DescriptorKind::Port: type = "ALPC Port"; break;
-        case DescriptorKind::DxgSharedResource: type = "DxgkSharedResource"; break;
-        case DescriptorKind::DxgSharedSync: type = "DxgkSharedSyncObject"; break;
-        default: break;
-      }
-      uint32_t n = 0;
-      while (type[n]) ++n;
-      uint8_t text[32] = {};
-      for (uint32_t i = 0; i < n; ++i) text[2 * i] = uint8_t(type[i]);
-      const uint32_t bytes = 2 * n;
-      out[0] = uint8_t(bytes); out[2] = uint8_t(bytes + 2);
-      const uint32_t need = 104 + bytes + 2;      // (the structure is 104 bytes; the characters follow)
-      if (returned != 0 && !p.write_user_u32(returned, need)) return kAccessViolation;
-      if (length < need) return 0xC0000004u;
-      uint8_t full[160] = {};
-      for (uint32_t i = 0; i < 16; ++i) full[i] = out[i];
-      const uint64_t text_at = r.args[2] + 104;
-      for (uint32_t i = 0; i < 8; ++i) full[8 + i] = uint8_t(text_at >> (8 * i));
-      for (uint32_t i = 0; i < bytes; ++i) full[104 + i] = text[i];
-      return p.write_user(r.args[2], ConstByteView(full, 104 + bytes + 2)) ? kSuccess : kAccessViolation;
+    case 2: {      // OBJECT_TYPE_INFORMATION (a reserve object is of the type of what it reserves)
+      const DescriptorKind kind = p.files().kind(slot);
+      ObjectManager* objects = system_objects();
+      const bool io_reserve = kind == DescriptorKind::Reserve && objects && objects->reserve_type(uint32_t(p.files().token(slot))) == 1;
+      return answer_object_type(p, r, returned, io_reserve ? "IoCompletionReserve" : type_name_of(kind));
     }
     case 4:      // OBJECT_HANDLE_FLAG_INFORMATION { BOOLEAN Inherit, ProtectFromClose }
       out[0] = p.files().inheritable(slot) ? 1 : 0;
@@ -1884,17 +2161,41 @@ uint32_t nt_query_object(Process& p, const SyscallRequest& r) {
 }
 
 // NtCompareObjects(First, Second): handles of one object have the same kind and the same object behind them (the token of the object manager, the open file, the process or thread).
-uint32_t nt_compare_objects(Process& p, const SyscallRequest& r) {
-  uint64_t first = 0, second = 0;
-  if (!slot_of(r.args[0], &first) || !slot_of(r.args[1], &second)) return kInvalidHandle;
+namespace {
+// What a handle stands for, for NtCompareObjects: its kind, and the object (the open file, and the token of the object manager or the device). A process is told by its
+// process id and a thread by its thread id, so that the pseudo handles (-1, -2) are the same object as real handles to the caller.
+struct ObjectIdentity {
+  DescriptorKind kind = DescriptorKind::Closed;
+  const void* object = nullptr;
+  uint64_t token = 0;
+};
+bool identity_of(Process& p, uint64_t handle, ObjectIdentity* out) {
+  if (handle == ~uint64_t{0}) { out->kind = DescriptorKind::Process; out->token = p.id(); return true; }
+  if (handle == ~uint64_t{1}) { out->kind = DescriptorKind::Thread; out->token = p.runtime() ? p.runtime()->current_thread_id() : p.id(); return true; }
+  uint64_t slot = 0;
+  if (!slot_of(handle, &slot)) [[unlikely]] return false;
   ProcessFiles& files = p.files();
-  const DescriptorKind a = files.kind(first), b = files.kind(second);
-  if (a == DescriptorKind::Closed || b == DescriptorKind::Closed) return kInvalidHandle;
-  constexpr uint32_t kNotSameObject = 0xC00004D4u;
-  if (a != b) return kNotSameObject;
-  if (files.object(first) != files.object(second)) return kNotSameObject;
-  if (files.token(first) != files.token(second)) return kNotSameObject;      // (the terminal descriptors a console starts with have no token; the ones made later each have one)
-  return kSuccess;
+  out->kind = files.kind(slot);
+  if (out->kind == DescriptorKind::Closed) [[unlikely]] return false;
+  out->object = files.object(slot);
+  out->token = files.token(slot);      // (the terminal descriptors a console starts with have no token; the ones made later each have one)
+  if (out->kind == DescriptorKind::Process) {
+    bool exited = false;
+    uint32_t code = 0;
+    uint64_t pid = 0;
+    ObjectManager* objects = system_objects();
+    if (objects && objects->query_process(uint32_t(out->token), &exited, &code, &pid)) out->token = pid;
+  }
+  return true;
+}
+}  // namespace
+
+uint32_t nt_compare_objects(Process& p, const SyscallRequest& r) {
+  ObjectIdentity a, b;
+  if (!identity_of(p, r.args[0], &a) || !identity_of(p, r.args[1], &b)) [[unlikely]] return kInvalidHandle;
+  constexpr uint32_t kNotSameObject = 0xC00001ACu;      // STATUS_NOT_SAME_OBJECT
+  const bool same = a.kind == b.kind && a.object == b.object && a.token == b.token;
+  return same ? kSuccess : kNotSameObject;
 }
 
 // NtSetInformationObject(Handle, Class = 4, Buffer, Length): the handle flags.

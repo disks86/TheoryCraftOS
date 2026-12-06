@@ -41,6 +41,9 @@ uint32_t mailslot_set_information(Process& p, uint64_t slot, uint32_t info_class
 bool mailslot_read_ready_locked(Process& p, uint64_t slot);
 uint32_t mailslot_complete_read(Process& p, uint64_t slot);
 void mailslot_token_add(uint64_t token);
+// The NT name of a mailslot handle (NtQueryObject's ObjectNameInformation): "\Device\Mailslot\name" for either end, "\Device\Mailslot" or "\Device\Mailslot\" for a handle of
+// the file system itself. False if the handle is no mailslot or memory ran out.
+bool mailslot_object_name(Process& p, uint64_t slot, String* out);
 void mailslot_token_release(uint64_t token);
 
 }  // namespace process::windowsabi

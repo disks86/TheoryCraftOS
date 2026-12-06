@@ -450,7 +450,8 @@ class WindowsSyscalls final : public ISyscallInterface {
       case WindowsSyscallNumber::NtDeleteWnfStateName: return windowsabi::nt_delete_wnf_state_name(process, r);
       case WindowsSyscallNumber::NtQueryWnfStateNameInformation: return windowsabi::nt_query_wnf_state_name_information(process, r);
       case WindowsSyscallNumber::NtGetNextThread: return windowsabi::nt_get_next_thread(process, r);
-      case WindowsSyscallNumber::NtQueryLicenseValue: return kStatusObjectNameNotFound;
+      case WindowsSyscallNumber::NtGetNextProcess: return windowsabi::nt_get_next_process(process, r);
+      case WindowsSyscallNumber::NtQueryLicenseValue: return windowsabi::nt_query_license_value(process, r);
       case WindowsSyscallNumber::NtQueryEaFile: case WindowsSyscallNumber::NtSetEaFile: return 0xC000004Fu;      // STATUS_EAS_NOT_SUPPORTED
       case WindowsSyscallNumber::NtQueryQuotaInformationFile: case WindowsSyscallNumber::NtSetQuotaInformationFile: return 0xC00000BBu;
       case WindowsSyscallNumber::NtSetVolumeInformationFile: case WindowsSyscallNumber::NtSetInformationSymbolicLink: return 0xC00000BBu;

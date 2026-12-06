@@ -26,6 +26,7 @@
 #include "Process/WindowsSyscalls.hpp"
 #include "Process/WindowsTokens.hpp"
 #include "Process/WindowsWait.hpp"
+#include "Process/WindowsObjects.hpp"
 #include "Utility/Utf16.hpp"
 #include <new>
 
@@ -98,24 +99,110 @@ bool key_of(Process& p, uint64_t handle, uint32_t* id) {
   return true;
 }
 
-// OBJECT_ATTRIBUTES: Length (4), RootDirectory (8, at 8), ObjectName (8, at 16), Attributes (4, at 24).
-uint32_t read_attributes(Process& p, uint64_t attributes, uint32_t* base, String* path, bool* inherit) {
-  *base = RegistryTree::kRoot;
-  *inherit = false;
-  if (attributes == 0) return kAccessViolation;
-  uint8_t raw[32];
-  if (!p.read_user(attributes, ByteView(raw, 32))) return kAccessViolation;
-  if (raw[0] != 48 || raw[1] != 0 || raw[2] != 0 || raw[3] != 0) return kInvalidParameter;      // Length is sizeof(OBJECT_ATTRIBUTES)
-  uint64_t root = 0, name_at = 0;
-  for (int i = 0; i < 8; ++i) { root |= uint64_t{raw[8 + i]} << (8 * i); name_at |= uint64_t{raw[16 + i]} << (8 * i); }
-  *inherit = (raw[24] & 2) != 0;
-  if (root != 0 && !key_of(p, root, base)) return kInvalidHandle;
-  if (name_at == 0) return kSuccess;
-  const uint32_t status = read_unicode_string_argument(p, name_at, path);
-  if (status != kSuccess) [[unlikely]] return status;
-  if (root == 0 && !path->view().starts_with('\\') && !path->empty()) return kRegPathSyntax;      // without a parent key the name has to be a full path
-  if (root != 0 && path->view().starts_with('\\')) return kRegPathSyntax;
+// The UTF-16 units of a key's name as UTF-8 (a character NUL stays a byte 0, a surrogate that is not one of a pair is kept as its three bytes).
+uint32_t key_name_text(ConstByteView units, String* out) {
+  out->clear();
+  if (!out->reserve(units.size() / 2 * 3)) [[unlikely]] return kNoMemory;
+  for (uint64_t i = 0; i + 1 < units.size(); i += 2) {
+    uint32_t cp = uint32_t(units[i]) | uint32_t(units[i + 1]) << 8;
+    if (cp - 0xD800u < 0x400u && i + 3 < units.size()) {
+      const uint32_t low = uint32_t(units[i + 2]) | uint32_t(units[i + 3]) << 8;
+      if (low - 0xDC00u < 0x400u) { cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00); i += 2; }
+    }
+    char bytes[4];
+    uint32_t n = 0;
+    if (cp < 0x80) { bytes[n++] = char(cp); }
+    else if (cp < 0x800) { bytes[n++] = char(0xC0 | (cp >> 6)); bytes[n++] = char(0x80 | (cp & 0x3F)); }
+    else if (cp < 0x10000) { bytes[n++] = char(0xE0 | (cp >> 12)); bytes[n++] = char(0x80 | ((cp >> 6) & 0x3F)); bytes[n++] = char(0x80 | (cp & 0x3F)); }
+    else { bytes[n++] = char(0xF0 | (cp >> 18)); bytes[n++] = char(0x80 | ((cp >> 12) & 0x3F)); bytes[n++] = char(0x80 | ((cp >> 6) & 0x3F)); bytes[n++] = char(0x80 | (cp & 0x3F)); }
+    if (!out->append(StringView(bytes, n))) [[unlikely]] return kNoMemory;
+  }
   return kSuccess;
+}
+
+// A value name (a UNICODE_STRING) as UTF-8, of any length a UNICODE_STRING has: the registry's own limit (16383 characters) is for the services to apply - a longer name
+// is not found, and cannot be set (STATUS_INVALID_PARAMETER).
+uint32_t read_value_name(Process& p, uint64_t address, String* out) {
+  out->clear();
+  if (address == 0) return kSuccess;
+  uint8_t header[16] = {};      // (the x64 layout: a 32-bit program's structures are widened by its ntdll's WoW64 layer)
+  if (!p.read_user(address, ByteView(header, 16))) [[unlikely]] return kAccessViolation;
+  const uint32_t bytes = (uint32_t(header[0]) | uint32_t(header[1]) << 8) & ~1u;
+  uint64_t buffer = 0;
+  for (uint32_t i = 0; i < 8; ++i) buffer |= uint64_t{header[8 + i]} << (8 * i);
+  if (bytes == 0) return kSuccess;
+  ByteBuffer units(p.files().allocator());
+  if (!units.put_zeros(bytes)) [[unlikely]] return kNoMemory;
+  if (!p.read_user(buffer, units.writable_view())) [[unlikely]] return kAccessViolation;
+  return util::append_utf8_from_utf16le(out, units.view()) ? kSuccess : kNoMemory;
+}
+
+// What an OBJECT_ATTRIBUTES (Length (4), RootDirectory (8, at 8), ObjectName (8, at 16), Attributes (4, at 24)) of a key call says: the key the name starts from and
+// the path below it, after the parse of the object manager: a name without a root must be absolute, and only the part below \REGISTRY belongs to the registry - the
+// rest of the namespace answers as the object manager does (STATUS_OBJECT_TYPE_MISMATCH for "\" or "\Device\Null", the walk's own errors for a missing directory).
+struct KeyName {
+  explicit KeyName(allocators::IAllocator& allocator) : path(allocator) {}
+  uint32_t base = RegistryTree::kRoot;
+  String path;
+  bool inherit = false, open_link = false;
+};
+constexpr uint32_t kObjInherit = 0x2, kObjCaseInsensitive = 0x40, kObjOpenLink = 0x100;
+constexpr uint32_t kNameInvalid = 0xC0000033u, kPathNotFound = 0xC000003Au, kNameNotFound = 0xC0000034u, kDatatypeMisalignment = 0x80000002u;
+
+uint32_t read_key_name(Process& p, uint64_t attributes, KeyName* out) {
+  if (attributes == 0) [[unlikely]] return kAccessViolation;
+  uint8_t raw[48];
+  if (!p.read_user(attributes, ByteView(raw, sizeof(raw)))) [[unlikely]] return kAccessViolation;
+  auto u32 = [&](const uint8_t* at) { return uint32_t(at[0]) | uint32_t(at[1]) << 8 | uint32_t(at[2]) << 16 | uint32_t(at[3]) << 24; };
+  auto u64 = [&](const uint8_t* at) { return uint64_t(u32(at)) | uint64_t(u32(at + 4)) << 32; };
+  if (u32(raw) != sizeof(raw)) [[unlikely]] return kInvalidParameter;      // Length is sizeof(OBJECT_ATTRIBUTES)
+  const uint64_t root = u64(raw + 8), name_at = u64(raw + 16);
+  const uint32_t flags = u32(raw + 24);
+  out->inherit = (flags & kObjInherit) != 0;
+  out->open_link = (flags & kObjOpenLink) != 0;
+  if (name_at == 0) [[unlikely]] return kAccessViolation;      // (a key is always opened by a name, even an empty one below a root)
+  uint8_t string[16];
+  if (!p.read_user(name_at, ByteView(string, sizeof(string)))) [[unlikely]] return kAccessViolation;
+  const uint32_t bytes = uint32_t(string[0]) | uint32_t(string[1]) << 8;
+  const uint64_t buffer = u64(string + 8);
+  if (bytes % 2 != 0 || bytes >= 65534) [[unlikely]] return kNameInvalid;
+  if (bytes != 0 && buffer % 2 != 0) [[unlikely]] return kDatatypeMisalignment;
+  ByteBuffer units(p.files().allocator());
+  if (!units.put_zeros(bytes)) [[unlikely]] return kNoMemory;
+  if (bytes != 0 && !p.read_user(buffer, units.writable_view())) [[unlikely]] return kAccessViolation;
+  String name(p.files().allocator());
+  if (const uint32_t status = key_name_text(units.view(), &name)) [[unlikely]] return status;
+  if (root != 0) {
+    if (!key_of(p, root, &out->base)) [[unlikely]] return kInvalidHandle;
+    if (name.view().starts_with('\\')) [[unlikely]] return kRegPathSyntax;      // below a key the name is relative
+    return out->path.assign(name.view()) ? kSuccess : kNoMemory;
+  }
+  const StringView text = name.view();
+  if (!text.starts_with('\\')) [[unlikely]] return kRegPathSyntax;      // without a parent key the name has to be a full path (an empty one too)
+  uint64_t end = text.find('\\', 1);
+  if (end == StringView::npos) end = text.size();
+  static constexpr StringView kRegistry = "REGISTRY";
+  const StringView first = text.substr(1, end - 1);
+  if (!RegistryTree::names_equal(first, kRegistry)) {      // somewhere else in the object namespace: what is there is no key
+    objpath::EntryKind kind = objpath::EntryKind::None;
+    uint8_t object_kind = 0;
+    if (const uint32_t status = object_namespace_kind(text, (flags & kObjCaseInsensitive) != 0, &kind, &object_kind)) return status;
+    return kind == objpath::EntryKind::None ? kNameNotFound : kObjectTypeMismatch;
+  }
+  out->base = RegistryTree::kRoot;
+  return out->path.assign(text.without_prefix(end)) ? kSuccess : kNoMemory;
+}
+
+// The same for the hive services (NtLoadKey, NtUnloadKey, ...): the key the name starts from and the path below it (no backslash in front).
+uint32_t read_attributes(Process& p, uint64_t attributes, uint32_t* base, String* path, bool* inherit) {
+  KeyName name(p.files().allocator());
+  const uint32_t status = read_key_name(p, attributes, &name);
+  if (status != kSuccess) [[unlikely]] return status;
+  *base = name.base;
+  *inherit = name.inherit;
+  StringView rest = name.path.view();
+  while (rest.starts_with('\\')) rest = rest.without_prefix(1);
+  return path->assign(rest) ? kSuccess : kNoMemory;
 }
 
 uint32_t give_handle(Process& p, uint32_t id, bool inherit, uint64_t* handle) {
@@ -126,27 +213,36 @@ uint32_t give_handle(Process& p, uint32_t id, bool inherit, uint64_t* handle) {
   return kSuccess;
 }
 
-uint32_t open_or_create(Process& p, const SyscallRequest& r, bool create, uint32_t* disposition) {
-  if (r.args[0] == 0) return kAccessViolation;
-  if (r.args[2] == 0) return kAccessViolation;
-  if ((r.args[1] & 0xFFFFFFFFu) == 0) { p.write_user_u64(r.args[0], 0); return 0xC0000022u; }      // no access asked for: STATUS_ACCESS_DENIED
-  uint32_t base = 0;
-  bool inherit = false;
-  String path(p.files().allocator());
-  uint32_t status = read_attributes(p, r.args[2], &base, &path, &inherit);
-  if (status != kSuccess) return status;
+// NtCreateKey / NtOpenKey: `create_link` (REG_OPTION_CREATE_LINK) makes the key a symbolic link. The handle is 0 whenever the call fails.
+uint32_t open_or_create(Process& p, const SyscallRequest& r, bool create, bool create_link, uint32_t* disposition) {
+  if (r.args[0] == 0) [[unlikely]] return kAccessViolation;
+  if (r.args[2] == 0) [[unlikely]] return kAccessViolation;
+  if (!p.write_user_u64(r.args[0], 0)) [[unlikely]] return kAccessViolation;
+  // No rights asked for (KEY_WOW64_64KEY and KEY_WOW64_32KEY choose a view, they are no rights) is STATUS_ACCESS_DENIED: at once for an open, and for a create when the
+  // key is already there (a key that is made gives its creator a handle whatever it asked for).
+  const bool no_rights = (r.args[1] & 0xFFFFFCFFu) == 0;
+  if (no_rights && !create) [[unlikely]] return 0xC0000022u;
+  KeyName name(p.files().allocator());
+  uint32_t status = read_key_name(p, r.args[2], &name);
+  if (status != kSuccess) [[unlikely]] return status;
   Guard guard;
   RegistryTree* t = tree(p);
-  if (!t) return kNoMemory;
+  if (!t) [[unlikely]] return kNoMemory;
+  RegistryTree::OpenRequest request;
+  request.create = create;
+  request.create_link = create && create_link;
+  request.open_link = name.open_link;
+  request.now = now_filetime(p);
   uint32_t id = 0;
   bool created = false;
-  status = t->resolve(base, path.view(), create, now_filetime(p), &id, &created);
+  status = t->open_path(name.base, name.path.view(), request, &id, &created);
   if (status != kSuccess) return status;
+  if (no_rights && !created) [[unlikely]] return 0xC0000022u;
   uint64_t handle = 0;
-  status = give_handle(p, id, inherit, &handle);
-  if (status != kSuccess) return status;
+  status = give_handle(p, id, name.inherit, &handle);
+  if (status != kSuccess) [[unlikely]] return status;
   t->add_handle(id);
-  if (!p.write_user_u64(r.args[0], handle)) { p.close_descriptor(handle / 4 - 1); return kAccessViolation; }
+  if (!p.write_user_u64(r.args[0], handle)) [[unlikely]] { p.close_descriptor(handle / 4 - 1); return kAccessViolation; }
   if (disposition) *disposition = created ? 1u : 2u;      // REG_CREATED_NEW_KEY / REG_OPENED_EXISTING_KEY
   return kSuccess;
 }
@@ -184,7 +280,7 @@ uint32_t nt_create_key(Process& p, const SyscallRequest& r) {
   uint64_t disposition_at = 0, options = 0;
   if (!argument(p, r, 6, &disposition_at) || !argument(p, r, 5, &options)) return kAccessViolation;
   uint32_t disposition = 0;
-  const uint32_t status = open_or_create(p, r, true, &disposition);
+  const uint32_t status = open_or_create(p, r, true, (options & 2) != 0, &disposition);
   if (status == kSuccess && disposition_at != 0 && !p.write_user_u32(disposition_at, disposition)) return kAccessViolation;
   uint64_t handle = 0;
   if (status == kSuccess && disposition == 1 && p.read_user_u64(r.args[0], &handle) && handle != 0) {
@@ -199,7 +295,7 @@ uint32_t nt_create_key(Process& p, const SyscallRequest& r) {
   }
   if (status == kSuccess && p.read_user_u64(r.args[0], &handle) && handle != 0) {      // the handle holds the rights asked for
     static const security::GenericMapping kKeyMapping = {0x20019, 0x20006, 0x20019, 0xF003F};
-    uint32_t want = uint32_t(r.args[1]);
+    uint32_t want = uint32_t(r.args[1]) & ~0x300u;      // (KEY_WOW64_64KEY, KEY_WOW64_32KEY: a view, no rights)
     uint32_t rights = (want & 0x02000000u) ? kKeyMapping.all : kKeyMapping.map(want);
     p.files().set_denied_access(handle / 4 - 1, ~rights);
   }
@@ -209,13 +305,13 @@ uint32_t nt_create_key(Process& p, const SyscallRequest& r) {
 uint32_t open_key_checked(Process& p, const SyscallRequest& r) {
   if (const uint32_t gate = impersonation_gate(p)) return gate;
   if ((r.args[1] & 0x01000000u) && !caller_privilege_enabled(p, 8 /* SeSecurityPrivilege */)) return 0xC0000061u;      // STATUS_PRIVILEGE_NOT_HELD
-  uint32_t status = open_or_create(p, r, false, nullptr);
+  uint32_t status = open_or_create(p, r, false, false, nullptr);
   uint64_t handle = 0;
   if (status != kSuccess || !p.read_user_u64(r.args[0], &handle) || handle == 0) return status;
   const uint64_t slot = handle / 4 - 1;
   uint32_t granted = 0;
   static const security::GenericMapping kKeyMapping = {0x20019, 0x20006, 0x20019, 0xF003F};
-  if (const uint32_t refused = open_with_descriptor(p, 'k', p.files().token(slot), uint32_t(r.args[1]), kKeyMapping, &granted)) {
+  if (const uint32_t refused = open_with_descriptor(p, 'k', p.files().token(slot), uint32_t(r.args[1]) & ~0x300u /* (the WOW64 view flags are no rights) */, kKeyMapping, &granted)) {
     p.close_descriptor(slot);
     p.write_user_u64(r.args[0], 0);
     return refused;
@@ -225,6 +321,17 @@ uint32_t open_key_checked(Process& p, const SyscallRequest& r) {
 }
 uint32_t nt_open_key(Process& p, const SyscallRequest& r) { return open_key_checked(p, r); }
 uint32_t nt_open_key_ex(Process& p, const SyscallRequest& r) { return open_key_checked(p, r); }
+
+bool key_is_deleted(Process& p, uint64_t token) {
+  Guard guard;
+  RegistryTree* t = tree(p);
+  const RegKey* k = t ? t->key(static_cast<uint32_t>(token)) : nullptr;
+  return k && k->deleted;
+}
+
+void key_handle_closed(Process& p, uint64_t handle) {
+  if (ObjectManager* objects = system_objects()) objects->close_key_watch(p.id(), handle);
+}
 
 bool key_full_name(Process& p, uint64_t token, String* out) {
   Guard guard;
@@ -273,11 +380,10 @@ uint32_t nt_query_key(Process& p, const SyscallRequest& r) {
       if (!utf16_of(record, full.view())) return kNoMemory;
       break;
     }
-    case 4:      // KeyCachedInformation
+    case 4:      // KeyCachedInformation: the length of the name, not the name
       put64(record, k->write_time); put32(record, 0); put32(record, s.subkeys); put32(record, s.max_subkey_name_bytes); put32(record, s.values); put32(record, s.max_value_name_bytes);
-      put32(record, s.max_value_data_bytes); put32(record, name_bytes);
+      put32(record, s.max_value_data_bytes); put32(record, name_bytes); put32(record, 0);
       fixed = 40;
-      if (!utf16_of(record, k->name.view())) return kNoMemory;
       break;
     case 5:      // KeyFlagsInformation
       put32(record, 0); put32(record, k->volatile_key ? 1 : 0); put32(record, 0);
@@ -324,7 +430,8 @@ uint32_t nt_enumerate_key(Process& p, const SyscallRequest& r) {
 }
 
 namespace {
-// KEY_VALUE_*_INFORMATION for a value: 0 basic, 1 full, 2 partial (3 and 4 are the 64-bit aligned forms of 1 and 2).
+// KEY_VALUE_*_INFORMATION for a value: 0 basic, 1 full, 2 partial (3 and 4 are the 64-bit aligned forms of 1 and 2; KEY_VALUE_PARTIAL_INFORMATION_ALIGN64 has no
+// TitleIndex: { ULONG Type; ULONG DataLength; UCHAR Data[]; }).
 uint32_t value_record(Process& p, const RegValue& v, uint32_t info_class, ByteBuffer& record, uint32_t* fixed) {
   const uint32_t name_bytes = utf16_units(v.name.view()) * 2, data_bytes = static_cast<uint32_t>(v.data.size());
   switch (info_class) {
@@ -341,10 +448,14 @@ uint32_t value_record(Process& p, const RegValue& v, uint32_t info_class, ByteBu
       if (!record.put_zeros(offset - record.size()) || !record.append(v.data.view())) return kNoMemory;
       return kSuccess;
     }
-    case 2: case 4:
+    case 2:
       put32(record, 0); put32(record, v.type); put32(record, data_bytes);
       *fixed = 12;
-      if (info_class == 4 && !record.put_zeros(4)) return kNoMemory;
+      if (!record.append(v.data.view())) return kNoMemory;
+      return kSuccess;
+    case 4:
+      put32(record, v.type); put32(record, data_bytes);
+      *fixed = 8;
       if (!record.append(v.data.view())) return kNoMemory;
       return kSuccess;
     default: return kInvalidParameter;
@@ -384,7 +495,7 @@ uint32_t nt_query_value_key(Process& p, const SyscallRequest& r) {
   const uint32_t info_class = static_cast<uint32_t>(r.args[2]), length = static_cast<uint32_t>(length_arg);
   if (info_class > 4) return kInvalidParameter;
   String name(p.files().allocator());
-  if (r.args[1] != 0) { const uint32_t s = read_unicode_string_argument(p, r.args[1], &name); if (s != kSuccess) [[unlikely]] return s; }
+  if (const uint32_t s = read_value_name(p, r.args[1], &name); s != kSuccess) [[unlikely]] return s;
   Guard guard;
   RegistryTree* t = tree(p);
   if (!t) return kNoMemory;
@@ -400,6 +511,58 @@ uint32_t nt_query_value_key(Process& p, const SyscallRequest& r) {
   return deliver(p, r.args[3], length, result, record, fixed);
 }
 
+uint32_t nt_query_license_value(Process& p, const SyscallRequest& r) {
+  // NtQueryLicenseValue(PUNICODE_STRING Name, PULONG Type, PVOID Data, ULONG DataSize, PULONG ResultDataSize): a value of the licence policy, the REG_BINARY ProductPolicy of
+  // \Registry\Machine\System\CurrentControlSet\Control\ProductOptions (its layout: RegistryTree::make_defaults).
+  uint64_t result_at = 0;
+  if (!argument(p, r, 4, &result_at)) [[unlikely]] return kAccessViolation;
+  const uint64_t name_at = r.args[0], type_at = r.args[1], data_at = r.args[2];
+  const uint32_t length = static_cast<uint32_t>(r.args[3]);
+  if (name_at == 0 || result_at == 0) [[unlikely]] return kInvalidParameter;
+  uint8_t header[16] = {};
+  if (!p.read_user(name_at, ByteView(header, 16))) [[unlikely]] return kAccessViolation;
+  uint64_t buffer_at = 0;
+  for (uint32_t i = 0; i < 8; ++i) buffer_at |= uint64_t{header[8 + i]} << (8 * i);
+  if ((header[0] | header[1]) == 0 || buffer_at == 0) [[unlikely]] return kInvalidParameter;      // an empty name
+  String name(p.files().allocator());
+  if (const uint32_t s = read_value_name(p, name_at, &name); s != kSuccess) [[unlikely]] return s;
+  ByteBuffer policy(p.files().allocator());
+  {
+    Guard guard;
+    RegistryTree* t = tree(p);
+    if (!t) [[unlikely]] return kNoMemory;
+    uint32_t id = 0;
+    bool created = false;
+    if (t->resolve(RegistryTree::kRoot, StringView("MACHINE\\SYSTEM\\CurrentControlSet\\Control\\ProductOptions"), false, 0, &id, &created) != kSuccess) return kRegNameNotFound;
+    const RegValue* v = t->find_value(id, StringView("ProductPolicy"));
+    if (!v || !policy.append(v->data.view())) return kRegNameNotFound;
+  }
+  ByteReader reader(policy.view());
+  (void)reader.le32();      // Size
+  const uint32_t data_size = reader.le32();
+  if (!reader.skip(12) || data_size > reader.remaining()) [[unlikely]] return kRegNameNotFound;
+  ByteReader values(reader.take(data_size));
+  String entry_name(p.files().allocator());
+  while (values.remaining() >= 16) {
+    ByteReader entry(values.rest());
+    const uint32_t size = entry.le16(), name_size = entry.le16(), type = entry.le16(), value_size = entry.le16();
+    if (size < 16 || size > values.remaining() || 16u + name_size + value_size > size) [[unlikely]] break;      // a damaged policy ends the search
+    if (!entry.skip(8)) [[unlikely]] break;
+    const ConstByteView name_units = entry.take(name_size), data = entry.take(value_size);
+    if (!entry.ok()) [[unlikely]] break;
+    if (key_name_text(name_units, &entry_name) != kSuccess) [[unlikely]] return kNoMemory;
+    if (RegistryTree::names_equal(entry_name.view(), name.view())) {
+      if (type_at != 0 && !p.write_user_u32(type_at, type)) return kAccessViolation;
+      if (!p.write_user_u32(result_at, value_size)) return kAccessViolation;
+      if (length < value_size) return kBufferTooSmall;
+      if (value_size != 0 && !p.write_user(data_at, data)) return kAccessViolation;
+      return kSuccess;
+    }
+    if (!values.skip(size)) [[unlikely]] break;
+  }
+  return kRegNameNotFound;
+}
+
 uint32_t nt_set_value_key(Process& p, const SyscallRequest& r) {
   // NtSetValueKey(HANDLE, PUNICODE_STRING ValueName, ULONG TitleIndex, ULONG Type, PVOID Data, ULONG DataSize)
   uint64_t type = 0, data_at = 0, size = 0;
@@ -409,7 +572,7 @@ uint32_t nt_set_value_key(Process& p, const SyscallRequest& r) {
   size &= 0xFFFFFFFFu;
   if (size > kRegMaxValueBytes) return kInvalidParameter;
   String name(p.files().allocator());
-  if (r.args[1] != 0) { const uint32_t s = read_unicode_string_argument(p, r.args[1], &name); if (s != kSuccess) [[unlikely]] return s; }
+  if (const uint32_t s = read_value_name(p, r.args[1], &name); s != kSuccess) [[unlikely]] return s;
   ByteBuffer data(p.files().allocator());
   if (size != 0) {
     if (!data.put_zeros(size)) return kNoMemory;
@@ -420,6 +583,8 @@ uint32_t nt_set_value_key(Process& p, const SyscallRequest& r) {
     Guard guard;
     RegistryTree* t = tree(p);
     if (!t) return kNoMemory;
+    const RegKey* k = t->key(id);
+    if (k && k->link && !(RegistryTree::names_equal(name.view(), "SymbolicLinkValue") && uint32_t(type) == kRegLinkType)) return 0xC0000022u;      // a link key holds its target and nothing else: STATUS_ACCESS_DENIED
     status = t->set_value(id, name.view(), static_cast<uint32_t>(type), data.view(), now_filetime(p));
   }
   if (status == kSuccess) notify_key_changed(p, id, true, kNotifyLastSet);
@@ -434,8 +599,10 @@ uint32_t nt_delete_key(Process& p, const SyscallRequest& r) {
   {
     Guard guard;
     RegistryTree* t = tree(p);
-    if (t) t->full_name(id, &gone);
-    status = t ? t->delete_key(id) : kNoMemory;
+    if (!t) [[unlikely]] return kNoMemory;
+    if (const RegKey* k = t->key(id); k && k->deleted) return kSuccess;      // (deleted already, through this handle or another: nothing more to do)
+    t->full_name(id, &gone);
+    status = t->delete_key(id);
   }
   if (status == kSuccess && !gone.empty()) if (ObjectManager* objects = system_objects()) {      // the watches of the key above hear of it
     String path(p.files().allocator());
@@ -453,7 +620,7 @@ uint32_t nt_delete_value_key(Process& p, const SyscallRequest& r) {
   uint32_t id = 0;
   if (!key_of(p, r.args[0], &id)) return kInvalidHandle;
   String name(p.files().allocator());
-  if (r.args[1] != 0) { const uint32_t s = read_unicode_string_argument(p, r.args[1], &name); if (s != kSuccess) [[unlikely]] return s; }
+  if (const uint32_t s = read_value_name(p, r.args[1], &name); s != kSuccess) [[unlikely]] return s;
   uint32_t status;
   {
     Guard guard;
@@ -550,13 +717,16 @@ uint32_t save_image(Process& p, uint32_t id, ByteBuffer* image) {
 }  // namespace
 
 uint32_t nt_rename_key(Process& p, const SyscallRequest& r) {
-  // NtRenameKey(HANDLE KeyHandle, PUNICODE_STRING NewName)
+  // NtRenameKey(HANDLE KeyHandle, PUNICODE_STRING NewName): the handle must hold KEY_WRITE; a name another subkey of the parent has (the key's own name too) is
+  // STATUS_CANNOT_DELETE, as the old name cannot be given up for it.
+  if (r.args[1] == 0) [[unlikely]] return kAccessViolation;
   uint32_t id = 0;
-  if (!key_of(p, r.args[0], &id)) return kInvalidHandle;
-  if (r.args[1] == 0) return kAccessViolation;
+  if (!key_of(p, r.args[0], &id)) [[unlikely]] return kInvalidHandle;
   String name(p.files().allocator());
   uint32_t status = read_unicode_string_argument(p, r.args[1], &name);
   if (status != kSuccess) [[unlikely]] return status;
+  if (!RegistryTree::valid_key_name(name.view())) [[unlikely]] return kInvalidParameter;      // (an empty name, or one too long, before the rights)
+  if (p.files().denied_access(r.args[0] / 4 - 1) & 0x20006u) [[unlikely]] return kAccessDenied;      // KEY_WRITE
   String old_name(p.files().allocator());
   {
     Guard guard;
@@ -649,7 +819,7 @@ namespace {
 uint32_t notify_change(Process& p, uint64_t key_handle, uint64_t event, uint64_t status_block, uint32_t filter, bool subtree, bool asynchronous) {
   uint32_t id = 0;
   if (!key_of(p, key_handle, &id)) return kInvalidHandle;
-  if (filter == 0 || (filter & ~0xFu) != 0) return kInvalidParameter;
+  if ((filter & ~0xFu) != 0) [[unlikely]] return kInvalidParameter;      // REG_NOTIFY_CHANGE_* (0 is taken: a request that no change answers, as on Windows)
   ObjectManager* objects = system_objects();
   if (!objects) return 0xC0000002u;
   uint32_t event_object = 0;
@@ -666,13 +836,14 @@ uint32_t notify_change(Process& p, uint64_t key_handle, uint64_t event, uint64_t
     t->full_name(id, &full);
   }
   registry_watch_path(full.view(), false, &path);
-  const bool kernel_owned = asynchronous && event_object != 0;
-  const ObjectManager::Created c = objects->create_key_watch(path.view(), subtree, filter, kernel_owned ? event_object : 0, p.id());
-  if (c.id == 0) return c.status != 0 ? c.status : kNoMemory;
-  if (asynchronous) {
-    if (!kernel_owned) objects->release(c.id);      // (nobody could learn of the change)
+  if (asynchronous) {      // the handle's own notification: made by its first request (whose filter and subtree it keeps), joined by the later ones
+    const uint32_t status = objects->arm_key_watch(path.view(), subtree, filter, event_object, p.id(), key_handle);
+    if (status != kSuccess) [[unlikely]] return status;
+    set_io_status(p, status_block, kPending);
     return kPending;
   }
+  const ObjectManager::Created c = objects->create_key_watch(path.view(), subtree, filter, 0, p.id());
+  if (c.id == 0) [[unlikely]] return c.status != 0 ? c.status : kNoMemory;
   const uint32_t watch = c.id;
   const uint32_t status = wait_until(p, ~uint64_t{0}, [&]() -> uint64_t { return objects->key_watch_fired_locked(watch) ? uint64_t{kSuccess} : kWaitPending; });
   objects->release(watch);
@@ -896,11 +1067,11 @@ uint32_t nt_lock_registry_key(Process& p, const SyscallRequest& r) {
 uint32_t nt_create_key_transacted(Process& p, const SyscallRequest& r) {
   // NtCreateKeyTransacted(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, ULONG TitleIndex, PUNICODE_STRING Class, ULONG CreateOptions, HANDLE TransactionHandle, PULONG Disposition):
   // every change is made at once, so the transaction only has to be a handle.
-  uint64_t transaction = 0, disposition_at = 0;
-  if (!argument(p, r, 6, &transaction) || !argument(p, r, 7, &disposition_at)) return kAccessViolation;
+  uint64_t transaction = 0, disposition_at = 0, options = 0;
+  if (!argument(p, r, 5, &options) || !argument(p, r, 6, &transaction) || !argument(p, r, 7, &disposition_at)) return kAccessViolation;
   if (transaction == 0) return kInvalidHandle;
   uint32_t disposition = 0;
-  const uint32_t status = open_or_create(p, r, true, &disposition);
+  const uint32_t status = open_or_create(p, r, true, (options & 2) != 0, &disposition);
   if (status == kSuccess && disposition_at != 0 && !p.write_user_u32(disposition_at, disposition)) return kAccessViolation;
   uint64_t handle = 0;
   if (status == kSuccess && disposition == 1 && p.read_user_u64(r.args[0], &handle) && handle != 0) { uint32_t made = 0; if (key_of(p, handle, &made)) notify_key_changed(p, made, false, kNotifyName); }

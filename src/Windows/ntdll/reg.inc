@@ -78,24 +78,8 @@ static NTSTATUS registry_open_relative(ULONG relative_to, PCWSTR path, BOOLEAN c
   OBJECT_ATTRIBUTES attributes = {sizeof(attributes), root, root ? NULL : &name, 0x40, NULL, NULL};
   if (root) { name.Buffer = full; attributes.ObjectName = &name; name.Length = 0; }
   if (!create) return NtOpenKey(key, access, &attributes);
-  /* every level of the path is made, one after the other */
-  NTSTATUS status = STATUS_SUCCESS;
-  HANDLE opened = NULL;
-  for (SIZE_T end = 1; end <= n; ++end) {
-    if (end != n && full[end] != '\\') continue;
-    UNICODE_STRING part = name;
-    part.Length = (USHORT)(end * 2);
-    part.MaximumLength = (USHORT)(end * 2 + 2);
-    OBJECT_ATTRIBUTES level = {sizeof(level), NULL, &part, 0x40, NULL, NULL};
-    ULONG disposition = 0;
-    HANDLE h = NULL;
-    status = NtCreateKey(&h, access, &level, 0, NULL, 0, &disposition);
-    if (!NT_SUCCESS(status)) return status;
-    if (opened) NtClose(opened);
-    opened = h;
-  }
-  *key = opened;
-  return status;
+  /* only the last key is made, as NtCreateKey makes it: a missing parent is STATUS_OBJECT_NAME_NOT_FOUND */
+  return NtCreateKey(key, access, &attributes, 0, NULL, 0, NULL);
 }
 EXPORT NTSTATUS NTAPI RtlCheckRegistryKey(ULONG relative_to, PWSTR path) {
   HANDLE key = NULL;
@@ -105,6 +89,7 @@ EXPORT NTSTATUS NTAPI RtlCheckRegistryKey(ULONG relative_to, PWSTR path) {
 }
 EXPORT NTSTATUS NTAPI RtlCreateRegistryKey(ULONG relative_to, PWSTR path) {
   HANDLE key = NULL;
+  if ((relative_to & ~RTL_REGISTRY_OPTIONAL_) > RTL_REGISTRY_USER_) return STATUS_INVALID_PARAMETER;      /* (RTL_REGISTRY_HANDLE is not one it takes) */
   const NTSTATUS status = registry_open_relative(relative_to, path, TRUE, 0xF003F, &key);
   if (NT_SUCCESS(status)) NtClose(key);
   return status;
@@ -128,4 +113,79 @@ EXPORT NTSTATUS NTAPI RtlDeleteRegistryValue(ULONG relative_to, PCWSTR path, PCW
   status = NtDeleteValueKey(key, &value);
   NtClose(key);
   return status;
+}
+
+/* ---- the RtlpNt* wrappers of the key services (the NT 3.x registry interface some drivers and old programs still call) ---- */
+
+NTSTATUS NTAPI NtDeleteKey(HANDLE);
+NTSTATUS NTAPI NtEnumerateKey(HANDLE, ULONG, ULONG, PVOID, ULONG, PULONG);
+#define OBJ_PERMANENT_ 0x10u
+#define OBJ_EXCLUSIVE_ 0x20u
+
+/* NtCreateKey with the attributes a key does not take (OBJ_PERMANENT, OBJ_EXCLUSIVE) taken out of the caller's OBJECT_ATTRIBUTES; no title index, class or options. */
+EXPORT NTSTATUS NTAPI RtlpNtCreateKey(PHANDLE key, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes, ULONG title_index, PUNICODE_STRING class_name, ULONG options, PULONG disposition) {
+  (void)title_index; (void)class_name; (void)options;
+  if (attributes) attributes->Attributes &= ~(OBJ_PERMANENT_ | OBJ_EXCLUSIVE_);
+  return NtCreateKey(key, access, attributes, 0, NULL, 0, disposition);
+}
+EXPORT NTSTATUS NTAPI RtlpNtOpenKey(PHANDLE key, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes) {
+  if (attributes) attributes->Attributes &= ~(OBJ_PERMANENT_ | OBJ_EXCLUSIVE_);
+  return NtOpenKey(key, access, attributes);
+}
+/* A key made "temporary" is deleted: it goes when its last handle is closed. */
+EXPORT NTSTATUS NTAPI RtlpNtMakeTemporaryKey(HANDLE key) { return NtDeleteKey(key); }
+/* The name of subkey `index` into `out` (its Buffer, of out->Length bytes): STATUS_BUFFER_OVERFLOW, and the length needed in out->Length, if it does not fit. */
+EXPORT NTSTATUS NTAPI RtlpNtEnumerateSubKey(HANDLE key, PUNICODE_STRING out, ULONG index) {
+  const ULONG fixed = 16;      /* FIELD_OFFSET(KEY_BASIC_INFORMATION, Name) */
+  BYTE *information = NULL;
+  ULONG length = 0, returned = 0;
+  if (out->Length) {
+    length = out->Length + fixed;
+    information = RtlAllocateHeap(RtlProcessHeap(), 0, length);
+    if (!information) return STATUS_NO_MEMORY;
+  }
+  NTSTATUS status = NtEnumerateKey(key, index, 0 /* KeyBasicInformation */, information, length, &returned);
+  const ULONG needed = returned > fixed ? returned - fixed : 0;
+  if (status == (NTSTATUS)0x80000005 || status == (NTSTATUS)0xC0000023) {
+    out->Length = (USHORT)needed;
+    status = (NTSTATUS)0x80000005;      /* STATUS_BUFFER_OVERFLOW */
+  } else if (NT_SUCCESS(status)) {
+    ULONG name_length;
+    memcpy(&name_length, information + 12, sizeof(name_length));
+    if (out->Length < name_length) {
+      out->Length = (USHORT)needed;
+      status = (NTSTATUS)0x80000005;
+    } else {
+      out->Length = (USHORT)name_length;
+      memcpy(out->Buffer, information + fixed, name_length);
+    }
+  }
+  if (information) RtlFreeHeap(RtlProcessHeap(), 0, information);
+  return status;
+}
+/* The default (unnamed) value of a key: its type, its data (if `data_size` says the buffer holds it; the size is written back either way). */
+EXPORT NTSTATUS NTAPI RtlpNtQueryValueKey(HANDLE key, PULONG type, PBYTE data, PULONG data_size, PVOID unused) {
+  (void)unused;
+  const ULONG fixed = 12;      /* FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) */
+  const ULONG length = fixed + (data_size ? *data_size : 0);
+  BYTE *information = RtlAllocateHeap(RtlProcessHeap(), 0, length);
+  if (!information) return STATUS_NO_MEMORY;
+  UNICODE_STRING name = {0, 0, NULL};
+  ULONG returned = 0;
+  const NTSTATUS status = NtQueryValueKey(key, &name, 2 /* KeyValuePartialInformation */, information, length, &returned);
+  if (NT_SUCCESS(status) || status == (NTSTATUS)0x80000005) {
+    ULONG value_type, value_size;
+    memcpy(&value_type, information + 4, sizeof(value_type));
+    memcpy(&value_size, information + 8, sizeof(value_size));
+    if (data_size) *data_size = value_size;
+    if (type) *type = value_type;
+    if (status != (NTSTATUS)0x80000005 && data) memcpy(data, information + fixed, value_size);
+  }
+  RtlFreeHeap(RtlProcessHeap(), 0, information);
+  return status;
+}
+/* Sets the default (unnamed) value of a key. */
+EXPORT NTSTATUS NTAPI RtlpNtSetValueKey(HANDLE key, ULONG type, PVOID data, ULONG size) {
+  UNICODE_STRING name = {0, 0, NULL};
+  return NtSetValueKey(key, &name, 0, type, data, size);
 }

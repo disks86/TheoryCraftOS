@@ -34,6 +34,9 @@ uint32_t nt_create_pipe(Process& p, const SyscallRequest& r);
 uint32_t nt_create_named_pipe_file(Process& p, const SyscallRequest& r);
 // The name of the pipe a pipe handle is for, in UTF-8 and without the folder (empty for an anonymous pipe or the folder).
 bool pipe_handle_name(Process& p, uint64_t slot, String* name);
+// The NT name of a pipe handle as NtQueryObject(ObjectNameInformation) gives it: "\Device\NamedPipe\name", "\Device\NamedPipe\" for the folder, "\Device\NamedPipe"
+// for the device. False for an anonymous pipe (it has no name) or when memory ran out.
+bool pipe_object_name(Process& p, uint64_t slot, String* out);
 // NtFsControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, FsControlCode, InputBuffer, InputBufferLength, OutputBuffer, OutputBufferLength): on a pipe,
 // FSCTL_PIPE_LISTEN, _DISCONNECT, _PEEK, _WAIT and _TRANSCEIVE (a listen and a transceive on a handle opened for overlapped calls wait in the kernel as requests of the pipe).
 uint32_t nt_fs_control_file(Process& p, const SyscallRequest& r);

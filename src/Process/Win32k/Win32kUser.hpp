@@ -27,6 +27,10 @@
 // cursor_position take it themselves when called from outside a handler - see the comment on each).
 namespace process::win32k::user {
 
+// --- Window stations and desktops: the absolute name of the object a station or desktop handle of process `pid` names (NtQueryObject), in UTF-16 (cut at `capacity`).
+// False if `handle` is not one of them. Takes the system lock itself.
+bool station_object_name(uint64_t pid, uint64_t handle, bool* desktop, char16_t* name, uint32_t capacity, uint32_t* size, uint32_t* access = nullptr);
+
 // --- Windows.
 bool is_window(uint32_t hwnd);
 void set_window_menu(uint32_t hwnd, uint32_t menu);              // the menu of a top-level window (SetMenu); the caller changes the frame
