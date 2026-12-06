@@ -1856,7 +1856,8 @@ set(TCOS_PRIMARY_IMAGE_SIZE 10G CACHE STRING "Size of the primary disk image")
 if(TCOS_PRIMARY_IMAGE_SIZE STREQUAL "256M")
   set(TCOS_PRIMARY_IMAGE_SIZE 10G CACHE STRING "Size of the primary disk image" FORCE)
 endif()
-find_program(MKFS_FAT mkfs.fat)
+# (mkfs.fat lives in an sbin folder, which is often not on an ordinary user's PATH)
+find_program(MKFS_FAT mkfs.fat PATHS /usr/sbin /sbin /usr/local/sbin)
 find_program(TCOS_HOST_CXX NAMES c++ g++ clang++)
 if(TCOS_ARCH STREQUAL "x86_64" AND MKFS_FAT AND TCOS_HOST_CXX)
   set(_primary_tool ${CMAKE_BINARY_DIR}/tools/primary_image)
@@ -1930,7 +1931,8 @@ if(TCOS_ARCH STREQUAL "x86_64" AND MKFS_FAT AND TCOS_HOST_CXX)
     message(STATUS "No i686-w64-mingw32-gcc: the libraries of 32-bit Windows programs are not built")
   endif()
   add_custom_target(primary ALL
-    COMMAND ${CMAKE_SOURCE_DIR}/scripts/make-primary-image.sh ${TCOS_PRIMARY_IMAGE} ${TCOS_PRIMARY_IMAGE_SIZE} ${_primary_tool}
+    COMMAND ${CMAKE_COMMAND} -E env MKFS_FAT=${MKFS_FAT}
+            ${CMAKE_SOURCE_DIR}/scripts/make-primary-image.sh ${TCOS_PRIMARY_IMAGE} ${TCOS_PRIMARY_IMAGE_SIZE} ${_primary_tool}
            
             ${_system32_files}
     DEPENDS ${_primary_tool}
@@ -1939,8 +1941,12 @@ if(TCOS_ARCH STREQUAL "x86_64" AND MKFS_FAT AND TCOS_HOST_CXX)
   if(TCOS_WOW64_CC)
     add_dependencies(primary windows_dlls32)
   endif()
+elseif(TCOS_ARCH STREQUAL "x86_64")
+  # The run targets attach this image as the root volume: without it the OS has nowhere to keep the registry, the system database or anything
+  # else it writes, so a build that cannot make it is refused rather than booted with an empty disk.
+  message(FATAL_ERROR "The primary disk image needs mkfs.fat (package dosfstools; found: ${MKFS_FAT}) and a host C++ compiler (found: ${TCOS_HOST_CXX})")
 else()
-  message(WARNING "No primary disk image: it needs an x86-64 build, mkfs.fat and a host C++ compiler")
+  message(STATUS "No primary disk image: it is made for x86-64 builds only")
   add_custom_target(primary COMMAND ${CMAKE_COMMAND} -E touch ${TCOS_PRIMARY_IMAGE})
 endif()
 

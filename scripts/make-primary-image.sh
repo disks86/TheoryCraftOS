@@ -7,12 +7,16 @@ set -euo pipefail
 image=$1 size=$2 tool=$3
 shift 3
 
+# (CMake passes the mkfs.fat it found in MKFS_FAT: it is in an sbin folder, often not on the PATH)
+mkfs_fat=${MKFS_FAT:-$(command -v mkfs.fat || echo /usr/sbin/mkfs.fat)}
+
 make_volume() {      # <file> <size>
   truncate -s "$2" "$1"      # (sparse: the file takes the space of what is written to it)
-  mkfs.fat -F 32 -n TCOS "$1" >/dev/null
+  "$mkfs_fat" -F 32 -n TCOS "$1" >/dev/null
 }
 
-if [ ! -f "$image" ]; then
+# (an empty file holds nothing to keep: what an older build left when it could not make the image)
+if [ ! -s "$image" ]; then
   make_volume "$image" "$size"
 else
   wanted=$(numfmt --from=iec "$size" 2>/dev/null || echo 0)

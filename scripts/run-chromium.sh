@@ -35,7 +35,7 @@ ninja -C "$build" -j8 esp primary vars >"$build/chromium-build.log" 2>&1 || { ta
 # The disk: the system DLLs as the primary image has them, then Chromium's files (only those it needs to run: the test programs are left out).
 if [ ! -f "$image" ]; then
   truncate -s 2G "$image"
-  mkfs.fat -F 32 -n TCOS "$image" >/dev/null
+  "$(command -v mkfs.fat || echo /usr/sbin/mkfs.fat)" -F 32 -n TCOS "$image" >/dev/null
 fi
 files=()
 for dll in "$build"/windows/*.dll ${CHROMIUM_EXTRA:-}; do files+=("file:/Windows/Windows/System32/$(basename "$dll")=$dll"); done
