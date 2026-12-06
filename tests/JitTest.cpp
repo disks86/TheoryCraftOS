@@ -942,6 +942,7 @@ void test_compile_and_cache() {
   }
   kernel::rcu_barrier();
   CHECK(mem.live == 0);
+  CHECK(cache.hits() == 2 && cache.misses() == 3);   // (the lookups above: 0x1000 twice found; 0x1000 before and after, and 0x2000, not)
   // Code memory that cannot execute publishes nothing and leaks nothing.
   HeapCodeMemory heap(a);
   JitCompiler dry(a, heap, backend, cache);
@@ -1008,7 +1009,7 @@ void test_cache_stress() {
     JitCompiler compiler(a, mem, backend, cache);
     CountingFrontend fe;
     std::atomic<bool> stop{false};
-    std::atomic<uint64_t> ran{0}, bad{0};
+    std::atomic<uint64_t> ran{0}, bad{0}, missed{0};
     constexpr uint64_t kPcs = 24;
     std::vector<std::thread> readers;
     for (int t = 0; t < 4; ++t) {
@@ -1019,7 +1020,10 @@ void test_cache_stress() {
           const uint64_t pc = 0x1000 + (i++ % kPcs) * 16;
           kernel::RcuReader r;
           const CompiledBlock* blk = cache.lookup(pc);
-          if (!blk) continue;
+          if (!blk) {
+            ++missed;
+            continue;
+          }
           const uint64_t out = run_block(*blk, ByteView(state, 16));
           if (out != pc + 16 || blk->guest_start != pc) ++bad;
           ++ran;
@@ -1043,6 +1047,7 @@ void test_cache_stress() {
     for (auto& th : readers) th.join();
     CHECK(bad == 0);
     CHECK(ran > 0);
+    CHECK(cache.hits() == ran && cache.misses() == missed);   // (the per-core counters lose nothing under concurrent lookups)
   }   // the cache's destructor flushes and waits for the grace period
   CHECK(mem.live == 0);
   CHECK(a.live == 0);

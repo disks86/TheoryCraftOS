@@ -67,12 +67,25 @@ uint64_t CodeCache::slot_of(uint64_t guest_start) const { return hash_slot(guest
 const CompiledBlock* CodeCache::lookup(uint64_t guest_start) const {
   if (slots_.empty()) return nullptr;
   const CompiledBlock* block = kernel::rcu_dereference(&slots_.data()[slot_of(guest_start)]);
+  LookupCounts& counts = counts_[kernel::current_core() % kCounterShards];
   if (block && block->guest_start == guest_start) {
-    __atomic_fetch_add(&hits_, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&counts.hits, 1, __ATOMIC_RELAXED);
     return block;
   }
-  __atomic_fetch_add(&misses_, 1, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&counts.misses, 1, __ATOMIC_RELAXED);
   return nullptr;
+}
+
+uint64_t CodeCache::hits() const {
+  uint64_t sum = 0;
+  for (const LookupCounts& counts : counts_) sum += __atomic_load_n(&counts.hits, __ATOMIC_RELAXED);
+  return sum;
+}
+
+uint64_t CodeCache::misses() const {
+  uint64_t sum = 0;
+  for (const LookupCounts& counts : counts_) sum += __atomic_load_n(&counts.misses, __ATOMIC_RELAXED);
+  return sum;
 }
 
 void CodeCache::publish(CompiledBlock* block) {

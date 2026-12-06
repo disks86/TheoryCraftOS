@@ -78,8 +78,9 @@ class CodeCache {
   uint64_t slot_count() const { return slots_.size(); }
   // Blocks currently published (approximate while other threads write).
   uint64_t block_count() const { return __atomic_load_n(&count_, __ATOMIC_RELAXED); }
-  uint64_t hits() const { return __atomic_load_n(&hits_, __ATOMIC_RELAXED); }
-  uint64_t misses() const { return __atomic_load_n(&misses_, __ATOMIC_RELAXED); }
+  // Lookups that found / did not find their block, over every core (approximate while other threads look up).
+  uint64_t hits() const;
+  uint64_t misses() const;
 
  private:
   uint64_t slot_of(uint64_t guest_start) const;
@@ -96,11 +97,18 @@ class CodeCache {
   uint32_t shift_ = 0;
   // Serialises writers only (publish / invalidate / flush); held for a few pointer swaps and never across a compile. A plain flag, not a
   // SpinLock, because it must work where interrupts cannot be masked (hosted tests) and is never taken from an interrupt handler.
-  // What changes - the writer flag and the counters every lookup bumps - on a line apart from slots_ and shift_, which every lookup reads.
+  // What writers change, on a line apart from slots_ and shift_, which every lookup reads.
   alignas(kCacheLineSeparation) uint32_t writer_ = 0;
-  mutable uint64_t hits_ = 0;
-  mutable uint64_t misses_ = 0;
   uint64_t count_ = 0;
+  // The lookup counters, by core (kernel::current_core(); cores beyond kCounterShards share, as RcuDomain's readers do), each pair on lines of
+  // its own: every lookup bumps one, and a single pair would bounce between the cores running guest code. Added with relaxed atomics, which
+  // stay on the core's own line: a thread moved to another core mid-lookup, or two host threads on one shard, still count correctly.
+  static constexpr uint32_t kCounterShards = 16;
+  struct alignas(kCacheLineSeparation) LookupCounts {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+  };
+  mutable LookupCounts counts_[kCounterShards];
 };
 
 // Counts how often each guest address is reached, to decide what is worth compiling. Approximate by design: counters are shared by addresses that hash
