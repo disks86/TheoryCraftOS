@@ -270,11 +270,14 @@ LoadStatus map_pe_image(const exe::PeFile& pe, ConstByteView file, AddressSpace&
   return status;
 }
 
-LoadStatus map_stack(AddressSpace& space, uint64_t size, uint64_t* top) {
+LoadStatus map_stack(AddressSpace& space, uint64_t size, uint64_t* top, bool windows) {
   uint64_t rounded = 0;
   if (size == 0 || !AddressSpace::round_up(size, &rounded) || rounded > space.top() - 2 * AddressSpace::kPageSize) [[unlikely]] return LoadStatus::Malformed;
-  // The page above stays unmapped. (In a 32-bit program the shared user data page is the last one below the top: the stack ends 64 KiB under it.)
-  const uint64_t end = space.is_32bit() ? space.top() - 0x20000 : space.top() - AddressSpace::kPageSize;
+  // The page above stays unmapped. (In a 32-bit program the shared user data page is the last one below the top: the stack ends 64 KiB under it. A 64-bit Windows
+  // program's addresses end 64 KiB below the top: its stack ends a page under that.)
+  const uint64_t end = space.is_32bit() ? space.top() - 0x20000
+                     : windows && space.top() > AddressSpace::kWindowsUserLimit64 ? AddressSpace::kWindowsUserLimit64 - AddressSpace::kPageSize
+                     : space.top() - AddressSpace::kPageSize;
   if (rounded >= end) [[unlikely]] return LoadStatus::Malformed;
   if (!space.map(end - rounded, rounded, kProtRead | kProtWrite)) [[unlikely]] return LoadStatus::OutOfMemory;
   *top = end;

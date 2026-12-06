@@ -244,6 +244,16 @@ bool UserProgram::module_name_at(uint64_t address, char (&name)[40]) const {
   return false;
 }
 
+bool UserProgram::module_file_at(uint64_t address, String* out) const {
+  if (!modules_) return false;
+  for (uint64_t i = 0; i < modules_->count(); ++i) {
+    const Module& m = modules_->at(i);
+    if (address < m.base || address - m.base >= m.size) continue;
+    return !m.file.empty() && out->assign(m.file.view());
+  }
+  return false;
+}
+
 bool UserProgram::reference_module(StringView canonical_name, uint64_t* base) { return modules_ && reference_library(modules_.get(), canonical_name, base); }
 bool UserProgram::reference_module_file(StringView os_path, uint64_t* base) { return modules_ && reference_library_file(modules_.get(), os_path, base); }
 bool UserProgram::reference_module_base(uint64_t base) { return modules_ && reference_library_base(modules_.get(), base); }
@@ -373,7 +383,7 @@ LoadStatus UserProgram::load(ConstByteView file, ArrayView<const StringView> arg
     const StringView program_file = path.empty() ? StringView("program.exe") : path.substr(path.rfind('\\') == StringView::npos ? 0 : path.rfind('\\') + 1);
     // The stack first: it has a fixed place below the top, which a 32-bit program's moved libraries (placed from the top down) must leave free.
     const uint64_t stack_bytes = wow ? kDefaultStackBytes32 : kDefaultStackBytes;
-    status = map_stack(space_, stack_bytes, &stack_top);
+    status = map_stack(space_, stack_bytes, &stack_top, true);
     if (status != LoadStatus::Ok) [[unlikely]] return status;
     UniquePointer<ModuleSet> modules;
     if (libraries_) {

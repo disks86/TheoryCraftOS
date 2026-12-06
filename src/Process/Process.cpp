@@ -181,19 +181,33 @@ uint64_t Process::wait_slice(uint64_t wanted_ns) {
   return slice;
 }
 
-void Process::note_view_file(uint64_t base, const char (&name)[40]) {
+void Process::note_view_file(uint64_t base, StringView path) {
+  if (path.empty() || path.size() > sizeof(ViewFile::path)) return;
   ViewFile* slot = nullptr;
   for (ViewFile& v : view_files_) if (v.base == base) slot = &v;
   if (!slot) { slot = &view_files_[view_file_next_]; view_file_next_ = (view_file_next_ + 1) % 32; }
   slot->base = base;
-  for (uint32_t i = 0; i < 40; ++i) slot->name[i] = name[i];
+  slot->size = uint32_t(path.size());
+  for (uint32_t i = 0; i < slot->size; ++i) slot->path[i] = path[i];
 }
 
 bool Process::view_file_name(uint64_t base, char (&out)[40]) const {
   for (const ViewFile& v : view_files_) {
-    if (v.base != base || base == 0) continue;
-    for (uint32_t i = 0; i < 40; ++i) out[i] = v.name[i];
-    return true;
+    if (v.base != base || base == 0 || v.size == 0) continue;
+    uint32_t start = 0;
+    for (uint32_t i = 0; i < v.size; ++i) if (v.path[i] == '/' || v.path[i] == '\\') start = i + 1;
+    uint32_t n = 0;
+    for (uint32_t i = start; i < v.size && n < 39; ++i) { const char c = v.path[i]; out[n++] = c >= 'A' && c <= 'Z' ? char(c + 32) : c; }
+    out[n] = 0;
+    return n != 0;
+  }
+  return false;
+}
+
+bool Process::view_file_path(uint64_t base, String* out) const {
+  for (const ViewFile& v : view_files_) {
+    if (v.base != base || base == 0 || v.size == 0) continue;
+    return out->assign(StringView(v.path, v.size));
   }
   return false;
 }

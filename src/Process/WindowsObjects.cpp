@@ -1772,8 +1772,8 @@ uint32_t map_view_common(Process& p, uint64_t section, uint64_t process_handle, 
   }
   if (status != kSuccess && status != kStatusImageNotAtBase) [[unlikely]] return status;
   if (!remote) {
-    char file[40];
-    if (objects->section_file_name(id, file)) p.note_view_file(base, file);
+    String file(p.files().allocator());
+    if (objects->section_file_path(id, &file)) p.note_view_file(base, file.view());
   }
   if (p.write_user_u64(base_at, base) && p.write_user_u64(size_at, view)) return status;
   if (!remote) {

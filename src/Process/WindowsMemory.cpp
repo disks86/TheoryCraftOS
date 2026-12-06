@@ -24,6 +24,8 @@
 #include "Process/WindowsThreads.hpp"
 #include "Process/WindowsObjects.hpp"
 #include "Process/WindowsStartup.hpp"
+#include "FileSystem/SystemLayout.hpp"
+#include "Utility/Utf16.hpp"
 
 namespace process::windowsabi {
 
@@ -32,7 +34,8 @@ namespace {
 constexpr uint32_t kStatusSuccess = 0, kStatusInvalidHandle = 0xC0000008u, kStatusInvalidParameter = 0xC000000Du, kStatusAccessViolation = 0xC0000005u,
                    kStatusNoMemory = 0xC0000017u, kStatusConflictingAddresses = 0xC0000018u, kStatusUnableToFreeVm = 0xC000001Au, kStatusInvalidPageProtection = 0xC0000045u,
                    kStatusPartialCopy = 0x8000000Du, kStatusInvalidCid = 0xC000000Bu, kStatusInfoLengthMismatch = 0xC0000004u, kStatusInvalidInfoClass = 0xC0000003u,
-                   kStatusProcessIsTerminating = 0xC000010Au, kStatusNotImplemented = 0xC0000002u;
+                   kStatusProcessIsTerminating = 0xC000010Au, kStatusNotImplemented = 0xC0000002u,
+                   kStatusBufferOverflow = 0x80000005u, kStatusNameTooLong = 0xC0000106u;
 constexpr uint64_t kCurrentProcess = ~uint64_t{0};      // NtCurrentProcess()
 constexpr uint32_t kMemCommit = 0x1000, kMemReserve = 0x2000, kMemDecommit = 0x4000, kMemRelease = 0x8000;
 constexpr uint32_t kPageNoAccess = 0x01, kPageReadOnly = 0x02, kPageReadWrite = 0x04, kPageWriteCopy = 0x08, kPageExecute = 0x10, kPageExecuteRead = 0x20,
@@ -448,8 +451,8 @@ void vm_query(Process& target, uint64_t address, uint8_t* out) {
     put32(36, reserved ? 0 : current);         // Protect
     put32(40, attributes.type == PageAttributes::Mapped ? 0x40000 : attributes.type == PageAttributes::Image ? 0x1000000 : 0x20000);      // Type: MEM_MAPPED, MEM_IMAGE, MEM_PRIVATE
   } else {
-    // Free: up to the next mapped page.
-    uint64_t next = AddressSpace::kUserTop;
+    // Free: up to the next mapped page (or the end of the program's addresses).
+    uint64_t next = space && !space->is_32bit() && page < kUserLimit64 ? kUserLimit64 : AddressSpace::kUserTop;      // (the kernel's callers may ask past the limit)
     AddressSpace::RegionInfo region;
     for (uint64_t i = space ? space->region_index(page) : 0; space && space->region_at(i, &region); ++i) {
       if (region.base > page) { next = region.base; break; }
@@ -462,7 +465,7 @@ void vm_query(Process& target, uint64_t address, uint8_t* out) {
 }
 
 constexpr uint32_t kStatusInvalidAddress = 0xC0000141u;
-constexpr uint32_t kMemoryBasicInformation = 0, kMemoryRegionInformation = 3, kMemoryImageInformation = 6;
+constexpr uint32_t kMemoryBasicInformation = 0, kMemoryMappedFilenameInformation = 2, kMemoryRegionInformation = 3, kMemoryImageInformation = 6;
 
 // NtQueryVirtualMemory's other classes, for the page at `address` (48 bytes at most go to `out`):
 // MemoryRegionInformation (MEMORY_REGION_INFORMATION): the allocation the page is in - its base and protection, its length, and the memory it is charged for (the committed
@@ -517,6 +520,48 @@ uint32_t vm_query_class(Process& target, uint64_t address, uint32_t klass, uint8
   return kStatusSuccess;
 }
 
+
+// The NT name of the file mapped at `address` in `target` (MemoryMappedFilenameInformation), as UTF-16LE characters in *out (no terminator):
+// "\Device\HarddiskVolume1\Windows\System32\ntdll.dll". The file is the one behind the section of a shared view, the one a view of an image section was
+// mapped from, the one a library was loaded from, or the program's own. STATUS_INVALID_ADDRESS for memory that is not a view of a file (private memory, free
+// pages, a view of a section with no file).
+uint32_t vm_mapped_file_name(Process& target, uint64_t address, ByteBuffer* out) {
+  AddressSpace* space = target.address_space();
+  const uint64_t page = AddressSpace::round_down(address);
+  PageAttributes attributes;
+  if (!space || !space->attributes_at(page, &attributes)) return kStatusInvalidAddress;
+  if (attributes.type != PageAttributes::Image && !attributes.file_view) return kStatusInvalidAddress;
+  uint64_t first = page;
+  space->allocation_base(page, &first);
+  allocators::IAllocator& allocator = target.files().allocator();
+  String system(allocator), windows(allocator);
+  ObjectManager* objects = system_objects();
+  SharedMemory* shared = space->shared_at(page);
+  bool found = shared && objects && objects->section_file_path_of_owner(shared, &system);
+  found = found || target.view_file_path(first, &system);
+  found = found || (target.module_host() && target.module_host()->module_file_at(page, &system));
+  bool have_windows = false;
+  if (found) {
+    have_windows = filesystem::layout::windows_view_of(system.view(), &windows);
+  } else {      // the program: its file is the ImagePathName of its parameters (a Win32 path), when the image is the one the PEB names
+    uint64_t peb = 0, image_base = 0, parameters = 0;
+    uint8_t name[16] = {};
+    if (target.read_user_u64(target.gs_base() + 0x60, &peb) && peb != 0 && target.read_user_u64(peb + 0x10, &image_base) && image_base == first &&
+        target.read_user_u64(peb + 0x20, &parameters) && target.read_user(parameters + 0x60, ByteView(name, 16))) {
+      const uint32_t bytes = name[0] | (uint32_t{name[1]} << 8);
+      uint64_t text_at = 0;
+      for (uint32_t i = 0; i < 8; ++i) text_at |= uint64_t{name[8 + i]} << (8 * i);
+      uint8_t text[2 * 520] = {};
+      if (bytes != 0 && bytes <= sizeof(text) && target.read_user(text_at, ByteView(text, bytes))) {
+        have_windows = util::append_utf8_from_utf16le(&windows, ConstByteView(text, bytes));
+      }
+    }
+  }
+  if (!have_windows || windows.size() < 3 || windows.view()[1] != ':') return kStatusInvalidAddress;
+  out->clear();
+  if (!util::append_utf16le(out, "\\Device\\HarddiskVolume1") || !util::append_utf16le(out, windows.view().without_prefix(2))) [[unlikely]] return kStatusNoMemory;
+  return kStatusSuccess;
+}
 
 // How many bytes from `address` on lie in committed pages (readable or not: another program's memory is reached without its permissions).
 uint64_t committed_prefix(AddressSpace& space, uint64_t address, uint64_t size) {
@@ -736,7 +781,15 @@ uint32_t run_remote(Process& target, IProcessRuntime::RemoteOp& op) {
     case IProcessRuntime::RemoteOp::Allocate: return vm_allocate(target, &op.address, &op.size, op.type, op.protect, op.argument, op.stack_size, op.thread_id);
     case IProcessRuntime::RemoteOp::Free: return vm_free(target, &op.address, &op.size, op.type);
     case IProcessRuntime::RemoteOp::Protect: return vm_protect(target, &op.address, &op.size, op.protect, &op.old_protect);
-    case IProcessRuntime::RemoteOp::Query: return vm_query_class(target, op.address, op.type, op.info);      // (`type`: the information class)
+    case IProcessRuntime::RemoteOp::Query: {      // (`type`: the information class; MemoryMappedFilenameInformation's name goes to `out`, `done` its size)
+      if (op.type != kMemoryMappedFilenameInformation) return vm_query_class(target, op.address, op.type, op.info);
+      ByteBuffer name(target.files().allocator());
+      const uint32_t status = vm_mapped_file_name(target, op.address, &name);
+      if (status != kStatusSuccess) return status;
+      op.done = name.size();
+      if (name.size() <= op.out.size()) op.out.first(name.size()).copy_from(name.view());
+      return kStatusSuccess;
+    }
     case IProcessRuntime::RemoteOp::GetWriteWatch: return vm_write_watch_step(target, op.address, op.size, op.type != 0, op.out, &op.done, &op.argument);      // (`type`: reset)
     case IProcessRuntime::RemoteOp::ResetWriteWatch: return vm_reset_write_watch(target, op.address, op.size);
     case IProcessRuntime::RemoteOp::CreateThread: return create_thread_in(target, op.address, op.argument, op.suspended, op.stack_size, op.size, op.done, &op.thread_id);      // (commit, reserve, address limit)
@@ -966,6 +1019,46 @@ uint32_t nt_protect_virtual_memory(Process& process, const SyscallRequest& r) {
   return process.write_user_u64(r.args[1], base) && process.write_user_u64(r.args[2], size) ? kStatusSuccess : kStatusAccessViolation;
 }
 
+namespace {
+constexpr uint64_t kHighestUserAddress = 0x7FFFFFFEFFFFull;      // SYSTEM_BASIC_INFORMATION.MaximumUserModeAddress: the 64 KiB below the limit are not the program's
+
+// MemoryMappedFilenameInformation: a MEMORY_SECTION_NAME (a UNICODE_STRING, its characters right after it and a terminator). Memory that is not a view of a file is
+// STATUS_INVALID_ADDRESS whatever the buffer; then a buffer shorter than the UNICODE_STRING is STATUS_INFO_LENGTH_MISMATCH, one too short for the name
+// STATUS_BUFFER_OVERFLOW, both with the size it needs in ReturnLength (and nothing written to the buffer).
+uint32_t query_mapped_file_name(Process& process, const SyscallRequest& r, bool remote, uint64_t pid, uint64_t length, uint64_t returned) {
+  if (r.args[1] > kHighestUserAddress) [[unlikely]] return kStatusInvalidParameter;
+  ByteBuffer name(process.files().allocator());
+  uint32_t status;
+  if (remote) {
+    uint8_t text[2 * 1024];
+    IProcessRuntime::RemoteOp op;
+    op.kind = IProcessRuntime::RemoteOp::Query;
+    op.address = r.args[1];
+    op.type = kMemoryMappedFilenameInformation;
+    op.out = ByteView(text, sizeof(text));
+    status = process.runtime()->remote_operation(pid, op);
+    if (status == kStatusSuccess && (op.done > sizeof(text) || !name.append(ConstByteView(text, op.done)))) [[unlikely]] status = kStatusNoMemory;
+  } else {
+    status = vm_mapped_file_name(process, r.args[1], &name);
+  }
+  if (status != kStatusSuccess) return status;
+  if (name.size() > 0xFFFC) [[unlikely]] return kStatusNameTooLong;
+  const uint64_t maximum = name.size() + 2, needed = 16 + maximum;
+  if (length < needed) {      // (both report the size it takes)
+    if (returned != 0 && !process.write_user_u64(returned, needed)) [[unlikely]] return kStatusAccessViolation;
+    return length < 16 ? kStatusInfoLengthMismatch : kStatusBufferOverflow;
+  }
+  const uint64_t buffer = r.args[3];
+  uint8_t header[16] = {uint8_t(name.size()), uint8_t(name.size() >> 8), uint8_t(maximum), uint8_t(maximum >> 8)};
+  for (uint32_t i = 0; i < 8; ++i) header[8 + i] = uint8_t((buffer + 16) >> (8 * i));
+  static const uint8_t kTerminator[2] = {};
+  if (!process.write_user(buffer, ConstByteView(header, 16)) || !process.write_user(buffer + 16, name.view()) ||
+      !process.write_user(buffer + 16 + name.size(), ConstByteView(kTerminator, 2))) [[unlikely]] return kStatusAccessViolation;
+  if (returned != 0 && !process.write_user_u64(returned, needed)) [[unlikely]] return kStatusAccessViolation;
+  return kStatusSuccess;
+}
+}  // namespace
+
 // NtQueryVirtualMemory(Process, BaseAddress, Class, Buffer, Length, ReturnLength): MemoryBasicInformation (MEMORY_BASIC_INFORMATION, 48 bytes), MemoryRegionInformation
 // (MEMORY_REGION_INFORMATION, 48 bytes; a buffer that ends after RegionSize gets that much) and MemoryImageInformation (MEMORY_IMAGE_INFORMATION, 24 bytes) for the page.
 uint32_t nt_query_virtual_memory(Process& process, const SyscallRequest& r) {
@@ -975,6 +1068,7 @@ uint32_t nt_query_virtual_memory(Process& process, const SyscallRequest& r) {
   const uint32_t resolved = resolve(process, r.args[0], &remote, &pid, 0x400 | 0x1000, true);      // PROCESS_QUERY_INFORMATION or PROCESS_QUERY_LIMITED_INFORMATION
   if (resolved != kStatusSuccess) return resolved;
   const uint32_t klass = uint32_t(r.args[2]);      // (a ULONG: mask the undefined upper half)
+  if (klass == kMemoryMappedFilenameInformation) return query_mapped_file_name(process, r, remote, pid, length, returned);
   uint64_t least = 0, full = 0;      // the smallest buffer the class takes, and its whole structure
   switch (klass) {
     case kMemoryBasicInformation: least = 48; full = 48; break;
@@ -983,7 +1077,7 @@ uint32_t nt_query_virtual_memory(Process& process, const SyscallRequest& r) {
     default: return kStatusInvalidInfoClass;
   }
   if (length < least) [[unlikely]] return kStatusInfoLengthMismatch;
-  if (AddressSpace::round_down(r.args[1]) >= AddressSpace::kUserTop) [[unlikely]] return kStatusInvalidParameter;
+  if (r.args[1] > kHighestUserAddress) [[unlikely]] return kStatusInvalidParameter;
   uint8_t out[48];
   uint32_t status;
   if (remote) {

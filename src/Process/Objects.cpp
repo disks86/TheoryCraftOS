@@ -1964,6 +1964,21 @@ bool ObjectManager::section_file_name(uint32_t id, char (&out)[40]) {
   return n != 0;
 }
 
+bool ObjectManager::section_file_path(uint32_t id, String* out) {
+  Locked hold(sync_);
+  const Object* o = at(id);
+  if (!o || o->kind != ObjectKind::Section || o->section < 0 || !sections_ || !sections_[o->section].file_backed) return false;
+  const Section& s = sections_[o->section];
+  return s.path_size != 0 && out->assign(StringView(s.path, s.path_size));
+}
+
+bool ObjectManager::section_file_path_of_owner(const SharedMemory* owner, String* out) {
+  Locked hold(sync_);
+  const Section* s = section_of_owner(owner);
+  if (!s || !s->file_backed || s->path_size == 0) return false;
+  return out->assign(StringView(s->path, s->path_size));
+}
+
 // The part of [offset, offset + length) that lies in a section of `size` bytes: false if none.
 static bool section_overlap(uint64_t size, uint64_t offset, uint64_t length, uint64_t* count) {
   if (offset >= size || length == 0) return false;

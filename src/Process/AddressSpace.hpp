@@ -138,6 +138,8 @@ class AddressSpace final : public IUserMemory {
   // (Below the shared user data page at 0x7FFE0000, which is mapped there after the libraries are loaded.)
   bool find_free_windows32(uint64_t size, bool top_down, uint64_t* out) const { return find_free_in(size, kWindowsLowest, kWindowsHighest32, kWindowsGranularity, top_down, out); }
   static constexpr uint64_t kWindowsLowest = 0x10000, kWindowsGranularity = 0x10000, kWindowsHighest32 = 0x7FFE0000;
+  // The end of a 64-bit Windows program's addresses (MaximumUserModeAddress + 1): the 64 KiB below kUserTop are not the program's.
+  static constexpr uint64_t kWindowsUserLimit64 = 0x00007FFFFFFF0000ull;
   // Changes the permissions of a range, cutting regions at its ends. Every page of the range must be mapped, or nothing changes.
   bool protect(uint64_t address, uint64_t size, uint8_t protection);
   // Makes the region that starts at `base` exactly `size` bytes (rounded up to pages) long: new pages are zero, a size of 0 removes it. Fails if the pages

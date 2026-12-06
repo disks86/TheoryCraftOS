@@ -98,6 +98,8 @@ class IModuleHost {
   virtual bool reference_module_base(uint64_t base) { (void)base; return false; }
   // The canonical name of the library whose image holds `address`; false if there is none.
   virtual bool module_name_at(uint64_t address, char (&name)[40]) const { (void)address; (void)name; return false; }
+  // The system path of the file the library (or program) whose image holds `address` was loaded from; false if there is none or it is not known.
+  virtual bool module_file_at(uint64_t address, String* out) const { (void)address; (void)out; return false; }
   // Did the program bring this C runtime itself ("msvcr100.dll", lower case), so that the name is that file here and not msvcrt.dll (ModuleSet::library_name())?
   virtual bool owns_runtime(StringView plain_name) const { (void)plain_name; return false; }
   // FreeLibrary: one use less. The libraries that nobody uses any more are listed in `out` (at most `capacity`) in the order their entry points have to be called with
@@ -404,9 +406,13 @@ class Process {
   IProcessRuntime* runtime() { return runtime_; }
   // The thread the process started with.
   void register_main_thread(uint64_t id, uint64_t teb);
-  // The file behind a view of a section (its base address and the lower-case file name), for NtAreMappedFilesTheSame. The table keeps the latest 32.
-  void note_view_file(uint64_t base, const char (&name)[40]);
+  // The file behind a view of a section (its base address and the file's system path), for NtAreMappedFilesTheSame and MemoryMappedFilenameInformation. The table
+  // keeps the latest 32 (a path longer than the table holds is not noted).
+  void note_view_file(uint64_t base, StringView path);
+  // The lower-case file name (no folders, cut to 39 characters) of the view at `base`.
   bool view_file_name(uint64_t base, char (&out)[40]) const;
+  // The system path of the file of the view at `base`.
+  [[nodiscard]] bool view_file_path(uint64_t base, String* out) const;
   // The Windows startup data a new thread needs: the PEB, the image's static TLS template (see build_windows_thread), and the ntdll function new threads begin in.
   struct ThreadSupport {
     uint64_t peb = 0, start_thunk = 0;
@@ -515,7 +521,7 @@ class Process {
   uint32_t thread_counter_ = 0, thread_exit_code_ = 0;
   bool thread_exit_pending_ = false;
   bool threads_terminated_ = false;
-  struct ViewFile { uint64_t base = 0; char name[40] = {}; };
+  struct ViewFile { uint64_t base = 0; uint32_t size = 0; char path[40] = {}; };
   ViewFile view_files_[32];
   uint32_t view_file_next_ = 0;
   uint8_t image_information_[64] = {};

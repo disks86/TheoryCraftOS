@@ -89,7 +89,7 @@ constexpr uint64_t kDefaultStackBytes = 8ull << 20;
 constexpr uint64_t kDefaultStackBytes32 = 2ull << 20;      // of a 32-bit Windows program (whose whole address space is 2 GiB)
 // Maps a read-write stack of `size` bytes just under the top of the user space, with an unmapped guard page above it. `*top` is the first address
 // past the stack (the initial stack pointer is below it).
-LoadStatus map_stack(AddressSpace& space, uint64_t size, uint64_t* top);
+LoadStatus map_stack(AddressSpace& space, uint64_t size, uint64_t* top, bool windows = false);
 
 constexpr uint64_t kMaxStartupStrings = 128 * 1024;      // bytes of arguments and environment together
 // Builds the System V startup block on the stack: argc, the argv and envp pointers, and the auxiliary vector (program headers, entry, page size,

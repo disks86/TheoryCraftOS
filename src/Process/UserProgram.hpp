@@ -104,6 +104,7 @@ class UserProgram final : public IModuleHost {
   bool reference_module_file(StringView os_path, uint64_t* base) override;
   bool reference_module_base(uint64_t base) override;
   bool module_name_at(uint64_t address, char (&name)[40]) const override;
+  bool module_file_at(uint64_t address, String* out) const override;
   bool owns_runtime(StringView plain_name) const override { return modules_ && modules_->owns_runtime(plain_name); }
   uint32_t release_module(uint64_t base, LoadedModule* out, uint32_t capacity, uint32_t* count) override;
   uint32_t unload_module(uint64_t base) override;

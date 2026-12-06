@@ -267,6 +267,9 @@ class ObjectManager {
   void section_set_reported_size(uint32_t id, uint64_t size);
   // The lower-case name of the file behind the section (no folders, cut to 39 characters); false if it has no file.
   bool section_file_name(uint32_t id, char (&out)[40]);
+  // The system path of the file behind the section ("/Windows/Windows/System32/x.dll"), by its id or by the owner its views were mapped with; false if it has none.
+  [[nodiscard]] bool section_file_path(uint32_t id, String* out);
+  [[nodiscard]] bool section_file_path_of_owner(const SharedMemory* owner, String* out);
   // SEC_RESERVE sections: which pages VirtualAlloc has committed. `owner` is what AddressSpace::map_shared() was given; `offset` counts from the start of the section.
   bool section_reserved(const SharedMemory* owner);
   uint64_t section_offset(const SharedMemory* owner, const uint8_t* pointer);
