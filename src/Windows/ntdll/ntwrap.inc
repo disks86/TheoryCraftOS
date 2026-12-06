@@ -97,18 +97,14 @@ EXPORT NTSTATUS NTAPI NtNotifyChangeDirectoryFileEx(HANDLE file, HANDLE event, P
   return NtNotifyChangeDirectoryFile(file, event, apc, apc_context, iosb, buffer, length, filter, (flags & 1) != 0);
 }
 
-/* Memory: the extended forms take parameters (address requirements, a preferred node) that are not used; a call without any is the plain call. */
+/* Memory: the extended forms below take parameters (address requirements, a preferred node) that are not used; a call without any is the plain call. */
 typedef struct EXTENDED_PARAMETER_ { ULONGLONG type; ULONGLONG value; } EXTENDED_PARAMETER_;
 static NTSTATUS wrap_check_extended(const EXTENDED_PARAMETER_ *parameters, ULONG count) {
   if (count && !parameters) return STATUS_INVALID_PARAMETER;
   for (ULONG i = 0; i < count; ++i) if ((parameters[i].type & 0xFF) < 1 || (parameters[i].type & 0xFF) > 8) return STATUS_INVALID_PARAMETER;
   return STATUS_SUCCESS;
 }
-EXPORT NTSTATUS NTAPI NtMapViewOfSectionEx(HANDLE section, HANDLE process, PVOID *base, PLARGE_INTEGER offset, PSIZE_T size, ULONG type, ULONG protect, EXTENDED_PARAMETER_ *parameters, ULONG count) {
-  NTSTATUS status = wrap_check_extended(parameters, count);
-  if (!NT_SUCCESS(status)) return status;
-  return NtMapViewOfSection(section, process, base, 0, 0, offset, size, 1 /* ViewShare */, type, protect);
-}
+/* NtMapViewOfSectionEx is a service of the kernel (windowsabi::nt_map_view_of_section_ex; the 32-bit one is in wow64.inc). */
 EXPORT NTSTATUS NTAPI NtUnmapViewOfSectionEx(HANDLE process, PVOID base, ULONG flags) {
   if (flags & ~0x3u) return STATUS_INVALID_PARAMETER;
   return NtUnmapViewOfSection(process, base);

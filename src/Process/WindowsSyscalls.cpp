@@ -209,6 +209,7 @@ class WindowsSyscalls final : public ISyscallInterface {
   uint64_t dispatch_service(Process& process, const SyscallRequest& r) const {
     if (r.number > 0xFFFFFFFFu) return kStatusInvalidSystemService;
     refresh_shared_user_data(process.host());
+    if (IProcessRuntime* runtime = process.runtime()) note_shared_user_data_memory(*runtime);
     switch (static_cast<WindowsSyscallNumber>(r.number)) {
       case WindowsSyscallNumber::NtCancelIoFile: return windowsabi::nt_cancel_io_file(process, r);
       case WindowsSyscallNumber::NtCancelIoFileEx: return windowsabi::nt_cancel_io_file_ex(process, r);
@@ -217,7 +218,7 @@ class WindowsSyscalls final : public ISyscallInterface {
       case WindowsSyscallNumber::NtRemoveIoCompletion: return windowsabi::nt_remove_io_completion(process, r);
       case WindowsSyscallNumber::NtRemoveIoCompletionEx: return windowsabi::nt_remove_io_completion_ex(process, r);
       case WindowsSyscallNumber::NtQueryIoCompletion: return windowsabi::nt_query_io_completion(process, r);
-      case WindowsSyscallNumber::NtReadFile: return windowsabi::nt_read_file(process, r);
+      case WindowsSyscallNumber::NtReadFile: windowsabi::note_read_buffer(process, r); return windowsabi::nt_read_file(process, r);
       case WindowsSyscallNumber::NtWriteFile: return windowsabi::nt_write_file(process, r);
       case WindowsSyscallNumber::NtClose: return windowsabi::nt_close(process, r);
       case WindowsSyscallNumber::NtCreateFile: return windowsabi::nt_create_file(process, r);
@@ -250,6 +251,7 @@ class WindowsSyscalls final : public ISyscallInterface {
       case WindowsSyscallNumber::NtQuerySection: return windowsabi::nt_query_section(process, r);
       case WindowsSyscallNumber::NtOpenSection: return windowsabi::nt_open_section(process, r);
       case WindowsSyscallNumber::NtMapViewOfSection: return windowsabi::nt_map_view_of_section(process, r);
+      case WindowsSyscallNumber::NtMapViewOfSectionEx: return windowsabi::nt_map_view_of_section_ex(process, r);
       case WindowsSyscallNumber::NtUnmapViewOfSection: return windowsabi::nt_unmap_view_of_section(process, r);
       case WindowsSyscallNumber::NtAreMappedFilesTheSame: return windowsabi::nt_are_mapped_files_the_same(process, r);
       case WindowsSyscallNumber::NtFlushProcessWriteBuffers: if (process.runtime()) process.runtime()->flush_write_buffers(); return 0;
@@ -355,6 +357,8 @@ class WindowsSyscalls final : public ISyscallInterface {
       case WindowsSyscallNumber::NtConvertBetweenAuxiliaryCounterAndPerformanceCounter: return (r.args[1] == 0 || r.args[2] == 0) ? 0xC0000005u : 0xC00000BBu;      // no auxiliary counter: STATUS_NOT_SUPPORTED
       case WindowsSyscallNumber::NtAllocateVirtualMemory: return windowsabi::nt_allocate_virtual_memory(process, r);
       case WindowsSyscallNumber::NtAllocateVirtualMemoryEx: return windowsabi::nt_allocate_virtual_memory_ex(process, r);
+      case WindowsSyscallNumber::NtGetWriteWatch: return windowsabi::nt_get_write_watch(process, r);
+      case WindowsSyscallNumber::NtResetWriteWatch: return windowsabi::nt_reset_write_watch(process, r);
       case WindowsSyscallNumber::NtSetInformationVirtualMemory: return windowsabi::nt_set_information_virtual_memory(process, r);
       case WindowsSyscallNumber::NtAlertThreadByThreadId: return windowsabi::nt_alert_thread_by_thread_id(process, r);
       case WindowsSyscallNumber::NtWaitForAlertByThreadId: return windowsabi::nt_wait_for_alert_by_thread_id(process, r);

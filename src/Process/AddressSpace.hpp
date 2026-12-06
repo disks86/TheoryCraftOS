@@ -66,9 +66,13 @@ struct PageAttributes {
   bool copied = false;        // a copy-on-write page that was written to: it has a copy of its own
   bool placeholder = false;        // a placeholder (MEM_RESERVE_PLACEHOLDER): address space held for a later allocation or view to replace
   bool from_placeholder = false;   // memory that replaced a placeholder: MEM_PRESERVE_PLACEHOLDER turns it back into one
+  bool write_watch = false;        // private memory allocated with MEM_WRITE_WATCH: the writes to its pages are recorded (see AddressSpace::reset_write_watch)
+  bool written = false;            // (write_watch) the page was written to since the watch was last reset; until then its hardware protection has no write permission
+  bool write_latched = false;      // (write_watch) its protection was changed while it was written: a decommit keeps it written (as Windows does)
   bool operator==(const PageAttributes& o) const {
     return protect == o.protect && allocation_protect == o.allocation_protect && type == o.type && reserved == o.reserved && file_view == o.file_view && copied == o.copied &&
-           placeholder == o.placeholder && from_placeholder == o.from_placeholder;
+           placeholder == o.placeholder && from_placeholder == o.from_placeholder && write_watch == o.write_watch && written == o.written &&
+           write_latched == o.write_latched;
   }
 };
 
@@ -218,6 +222,15 @@ class AddressSpace final : public IUserMemory {
   // A write to copy-on-write pages (PAGE_WRITECOPY, PAGE_EXECUTE_WRITECOPY) of [address, address + size): each such page gets a copy of its own (a view of a section stops
   // sharing it), becomes writable and is PAGE_READWRITE / PAGE_EXECUTE_READWRITE from then on. False if the range holds no such page or memory ran out.
   bool break_copy_on_write(uint64_t address, uint64_t size);
+  // Write watch (MEM_WRITE_WATCH): a watched page that was not written since the last reset has no write permission in the tables, whatever its protection says, so its
+  // first write faults; break_copy_on_write (which every write that faults or that the kernel makes on the program's behalf goes through) then records the write and
+  // gives the permission back. What can happen to the watch of the pages of [address, address + size): Reset forgets their writes (and takes the permission away
+  // again); Latch (their protection was changed) makes the writes outlast a decommit; Decommit forgets the writes that were not latched.
+  enum class WriteWatchChange : uint8_t { Reset, Latch, Decommit };
+  bool change_write_watch(uint64_t address, uint64_t size, WriteWatchChange change);
+  bool reset_write_watch(uint64_t address, uint64_t size) { return change_write_watch(address, size, WriteWatchChange::Reset); }
+  // The watched pages of the range count as written (a read into a buffer: Windows records the whole buffer, whatever the read brought).
+  bool record_watched_writes(uint64_t address, uint64_t size);
   bool set_page_protect(uint64_t address, uint64_t size, uint32_t protect, bool reserved);
   // What the regions span (reserved, committed or touched alike), and the memory the space really uses: private pages that have memory, and the shared regions.
   uint64_t mapped_bytes() const { return mapped_bytes_; }
@@ -263,6 +276,7 @@ class AddressSpace final : public IUserMemory {
   bool copy_in(uint64_t address, ConstByteView data);
   // Makes `address` (page-aligned) a region boundary (the tail of the region it falls inside becomes a region of its own).
   bool split_at(uint64_t address);
+  bool record_watched_write(uint64_t page);      // (break_copy_on_write, record_watched_writes: one page)
   bool prepare_range(uint64_t address, uint64_t size, uint64_t* end) const;
   // Joins the regions of [first, last] with the ones next to them where nothing tells them apart, so repeated protection changes do not leave many small pieces.
   void coalesce(uint64_t first, uint64_t last);

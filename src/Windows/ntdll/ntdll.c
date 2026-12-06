@@ -166,6 +166,7 @@ NT_SERVICE_RAW(NtQuerySystemTime);
 NT_SERVICE(NtAllocateVirtualMemory);
 NT_SERVICE(NtFreeVirtualMemory);
 NT_SERVICE(NtProtectVirtualMemory);
+NT_SERVICE(NtMapViewOfSectionEx);
 NT_SERVICE_RAW(NtCreateFile);
 NT_SERVICE_WRAPPED(NtCreateFile);
 /* The other services Chromium's sandbox patches in its children that ntdll.dll implements in C (token.c, ntwrap.inc): they have to look like services too. */
@@ -173,6 +174,7 @@ NT_SERVICE_WRAPPED(NtOpenProcessToken);
 NT_SERVICE_WRAPPED(NtOpenProcessTokenEx);
 NT_SERVICE_WRAPPED(NtOpenThreadToken);
 NT_SERVICE_WRAPPED(NtOpenThreadTokenEx);
+NT_SERVICE_WRAPPED(NtImpersonateAnonymousToken);
 NT_SERVICE_WRAPPED(NtQueryFullAttributesFile);
 NT_SERVICE(NtOpenFile);
 NT_SERVICE(NtQueryInformationFile);
@@ -1119,6 +1121,11 @@ EXPORT NTSTATUS NTAPI RtlDeleteCriticalSection(PRTL_CRITICAL_SECTION cs) {
 #include "actctx.inc"
 /* KUSER_SHARED_DATA.ProcessorFeatures, which the kernel fills from CPUID (windows_processor_features in src/Process/WindowsStartup.cpp). */
 EXPORT BOOLEAN NTAPI RtlIsProcessorFeaturePresent(ULONG feature) { return feature < 64 && ((const volatile BYTE *)(ULONG_PTR)0x7FFE0274)[feature] != 0; }
+/* RtlGetEnabledExtendedFeatures(FeatureMask): the processor state features of `mask` that contexts hold (KUSER_SHARED_DATA.XState: EnabledFeatures at 0x3D8 and
+ * EnabledSupervisorFeatures at 0x5F0, which the kernel fills from XCR0 - store_xstate_configuration in src/Process/WindowsStartup.cpp). */
+EXPORT ULONG64 NTAPI RtlGetEnabledExtendedFeatures(ULONG64 mask) {
+  return mask & (*(const volatile ULONG64 *)(ULONG_PTR)0x7FFE03D8 | *(const volatile ULONG64 *)(ULONG_PTR)0x7FFE05F0);
+}
 
 /* ---- process start-up ------------------------------------------------------------------------------------------------------------------------------- */
 

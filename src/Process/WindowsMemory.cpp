@@ -98,6 +98,7 @@ void set_private_attributes(AddressSpace& space, uint64_t base, uint64_t size, u
   attributes.protect = attributes.reserved ? kPageNoAccess : protect;
   attributes.placeholder = (type & kMemReservePlaceholder) != 0;
   attributes.from_placeholder = from_placeholder || attributes.placeholder;
+  attributes.write_watch = (type & kMemWriteWatch) != 0;      // (its pages are unwritten: AddressSpace::set_attributes takes their write permission until the first write)
   space.set_attributes(base, size, attributes);
 }
 
@@ -158,7 +159,13 @@ uint32_t vm_allocate(Process& target, uint64_t* base_io, uint64_t* size_io, uint
     *size_io = reset_size;
     return kStatusSuccess;
   }
-  // (MEM_WRITE_WATCH: kernel32 remembers which regions were asked to be watched; the pages are reported as written)
+  // MEM_LARGE_PAGES: a reservation and commit of whole large pages (2 MiB), which needs SeLockMemoryPrivilege. Large pages are not given to programs on this system,
+  // so a well-formed request is refused as an unprivileged one is on Windows.
+  constexpr uint32_t kMemLargePages = 0x20000000, kLargePage = 0x200000;
+  if (type & kMemLargePages) [[unlikely]] {
+    if ((type & (kMemCommit | kMemReserve)) != (kMemCommit | kMemReserve) || size == 0 || size % kLargePage != 0) return kStatusInvalidParameter;
+    return 0xC0000061u;      // STATUS_PRIVILEGE_NOT_HELD
+  }
   constexpr uint32_t kKnownTypes = kMemCommit | kMemReserve | kMemWriteWatch | kMemTopDown | kMemReservePlaceholder | kMemReplacePlaceholder;
   if (!(type & (kMemCommit | kMemReserve)) || (type & ~kKnownTypes)) [[unlikely]] return kStatusInvalidParameter;
   if ((type & kMemWriteWatch) && !(type & kMemReserve)) [[unlikely]] return kStatusInvalidParameter;      // MEM_WRITE_WATCH goes with MEM_RESERVE
@@ -307,6 +314,7 @@ uint32_t vm_free(Process& target, uint64_t* base_io, uint64_t* size_io, uint32_t
     if (range_has_placeholder(*space, base, length)) [[unlikely]] return kStatusConflictingAddresses;
     if (!space->protect(base, length, 0)) [[unlikely]] return kStatusUnableToFreeVm;      // decommitted pages become inaccessible, and their memory goes (committed again, they are zero)
     space->set_page_protect(base, length, kPageNoAccess, true);
+    if (a.attributes.write_watch) (void)space->change_write_watch(base, length, AddressSpace::WriteWatchChange::Decommit);
     space->discard(base, length);
     *base_io = base;
     *size_io = size;
@@ -398,6 +406,7 @@ uint32_t vm_protect(Process& target, uint64_t* base_io, uint64_t* size_io, uint3
   }
   if (attributes.type == PageAttributes::Mapped) protect |= attributes.allocation_protect & 0x200;
   if (!space->protect(base, rounded, prot) || !space->set_page_protect(base, rounded, protect, false)) return kStatusConflictingAddresses;
+  (void)space->change_write_watch(base, rounded, AddressSpace::WriteWatchChange::Latch);      // (a written watched page stays written through a decommit now)
   *base_io = base;
   *size_io = rounded;
   return kStatusSuccess;
@@ -418,12 +427,15 @@ void vm_query(Process& target, uint64_t address, uint8_t* out) {
     const bool known = space->attributes_at(page, &attributes) && attributes.protect != 0;
     const uint32_t current = known ? attributes.protect : page_constant(protection);
     // The run of pages that look the same: neighbours of one allocation with the same permissions and attributes.
+    // (what write watch keeps - whether a page was written, and the write permission it takes away until then - does not show)
+    auto unwatched = [](PageAttributes a) { a.written = a.write_latched = false; return a; };
+    const uint8_t watch_mask = attributes.write_watch ? uint8_t(~kProtWrite) : uint8_t(0xFF);
     uint64_t end = base + size, id = 0;
     AddressSpace::RegionInfo next;
     for (uint64_t i = space->region_index(base); space->region_at(i, &next); ++i) {
       if (next.base == base) { id = next.allocation; continue; }
       if (next.base < end) continue;
-      if (next.base != end || next.allocation != id || next.protection != protection || !(next.attributes == attributes)) break;
+      if (next.base != end || next.allocation != id || (next.protection & watch_mask) != (protection & watch_mask) || !(unwatched(next.attributes) == unwatched(attributes))) break;
       end = next.base + next.size;
     }
     put64(0, page);
@@ -496,9 +508,11 @@ uint32_t vm_query_class(Process& target, uint64_t address, uint32_t klass, uint8
       for (uint32_t i = 0; i < 4; ++i) size_of_image |= uint32_t{image_size[i]} << (8 * i);
     }
   }
+  const uint64_t mapped = base + size - first;
+  const uint64_t whole = (uint64_t{size_of_image} + AddressSpace::kPageSize - 1) & ~(AddressSpace::kPageSize - 1);
   put64(0, first);                                                       // ImageBase
-  put64(8, size_of_image ? size_of_image : base + size - first);         // SizeOfImage
-  put32(16, 0);                                                          // ImageFlags: mapped whole, executable, not signed
+  put64(8, size_of_image ? size_of_image : mapped);                      // SizeOfImage
+  put32(16, size_of_image != 0 && mapped < whole ? 1u : 0u);             // ImageFlags: ImagePartialMap (a view of part of the image); executable, not signed
   return kStatusSuccess;
 }
 
@@ -515,6 +529,51 @@ uint64_t committed_prefix(AddressSpace& space, uint64_t address, uint64_t size) 
     done += to_page_end < size - done ? to_page_end : size - done;
   }
   return done;
+}
+
+// Whether [from, end) lies in one allocation made with MEM_WRITE_WATCH.
+bool watched_range(const AddressSpace& space, uint64_t from, uint64_t end) {
+  uint64_t base = 0, size = 0;
+  PageAttributes attributes;
+  return from < end && space.allocation_extent(from, &base, &size) && end <= base + size && space.attributes_at(from, &attributes) && attributes.write_watch;
+}
+
+// One step of NtGetWriteWatch: the pages of [from, end) written to since the last reset, as many as `out` holds (8 bytes each, *found of them); *next is where the scan
+// stopped: `end`, or the page after the last one reported when `out` is full. With `reset` the writes to the pages scanned are forgotten. The range has to lie in one
+// allocation made with MEM_WRITE_WATCH (STATUS_INVALID_PARAMETER).
+uint32_t vm_write_watch_step(Process& target, uint64_t from, uint64_t end, bool reset, ByteView out, uint64_t* found, uint64_t* next) {
+  AddressSpace* space = target.address_space();
+  *found = 0;
+  *next = from;
+  if (!space) [[unlikely]] return kStatusNotImplemented;
+  if (!watched_range(*space, from, end)) [[unlikely]] return kStatusInvalidParameter;
+  const uint64_t capacity = out.size() / 8;
+  uint64_t n = 0, at = from;
+  AddressSpace::RegionInfo region;
+  for (uint64_t i = space->region_index(from); at < end && n < capacity && space->region_at(i, &region); ++i) {
+    const uint64_t region_end = region.base + region.size;
+    if (region_end <= at) continue;
+    const uint64_t stop = region_end < end ? region_end : end;
+    if (!region.attributes.written) {
+      at = stop;
+      continue;
+    }
+    for (; at < stop && n < capacity; at += AddressSpace::kPageSize, ++n) {
+      for (uint32_t k = 0; k < 8; ++k) out[n * 8 + k] = uint8_t(at >> (8 * k));
+    }
+  }
+  if (reset && at > from && !space->reset_write_watch(from, at - from)) [[unlikely]] return kStatusNoMemory;
+  *found = n;
+  *next = at;
+  return kStatusSuccess;
+}
+
+// NtResetWriteWatch on one process: the writes to the pages of [from, end), which must lie in one allocation made with MEM_WRITE_WATCH, are forgotten.
+uint32_t vm_reset_write_watch(Process& target, uint64_t from, uint64_t end) {
+  AddressSpace* space = target.address_space();
+  if (!space) [[unlikely]] return kStatusNotImplemented;
+  if (!watched_range(*space, from, end)) [[unlikely]] return kStatusInvalidParameter;
+  return space->reset_write_watch(from, end - from) ? kStatusSuccess : kStatusNoMemory;
 }
 
 uint32_t vm_read(Process& target, uint64_t address, ByteView out, uint64_t* done) {
@@ -581,6 +640,45 @@ uint32_t resolve(Process& p, uint64_t handle, bool* remote, uint64_t* pid, uint3
   return kStatusSuccess;
 }
 
+// The calling thread's stack as its TEB describes it (the 32-bit TEB for a thread of a 32-bit program): StackBase, StackLimit, DeallocationStack, and where StackLimit is.
+struct ThreadStack {
+  uint64_t base = 0, limit = 0, deallocation = 0, limit_at = 0;
+  uint32_t width = 8;
+};
+bool own_stack(Process& process, ThreadStack* out) {
+  if (!process.runtime()) return false;
+  const Process::ThreadRecord* thread = process.find_thread(process.runtime()->current_thread_id());
+  AddressSpace* space = process.address_space();
+  if (!thread || thread->teb == 0 || !space) return false;
+  const bool narrow = process.arch() == UserArch::X86_32;
+  const uint64_t tib = narrow ? thread->teb + kWindowsTeb32Offset : thread->teb;
+  out->width = narrow ? 4 : 8;
+  out->limit_at = tib + (narrow ? 0x08 : 0x10);
+  uint8_t base_bytes[8] = {}, limit_bytes[8] = {}, dealloc_bytes[8] = {};
+  if (!space->read_privileged(tib + (narrow ? 0x04 : 0x08), ByteView(base_bytes, out->width)) || !space->read_privileged(out->limit_at, ByteView(limit_bytes, out->width)) ||
+      !space->read_privileged(tib + (narrow ? 0xE0C : 0x1478), ByteView(dealloc_bytes, out->width))) {
+    return false;
+  }
+  for (uint32_t i = 0; i < 8; ++i) {
+    out->base |= uint64_t{base_bytes[i]} << (8 * i);
+    out->limit |= uint64_t{limit_bytes[i]} << (8 * i);
+    out->deallocation |= uint64_t{dealloc_bytes[i]} << (8 * i);
+  }
+  return true;
+}
+
+// PAGE_GUARD was set on [base, base + size) by the calling thread. Inside its own stack, above its StackLimit, that cuts the stack short as on Windows: StackLimit moves
+// up to the end of the guard pages, and the stack grows back down through them (guard_fault).
+void guard_set_in_own_stack(Process& process, uint64_t base, uint64_t size) {
+  ThreadStack stack;
+  if (!own_stack(process, &stack)) return;
+  const uint64_t end = base + size;
+  if (base < stack.deallocation || end > stack.base || end <= stack.limit) return;
+  uint8_t bytes[8];
+  for (uint32_t i = 0; i < 8; ++i) bytes[i] = uint8_t(end >> (8 * i));
+  process.address_space()->write_privileged(stack.limit_at, ConstByteView(bytes, stack.width));
+}
+
 }  // namespace
 
 GuardResult guard_fault(Process& process, uint64_t teb, uint64_t address, bool write, ExceptionInfo* info) {
@@ -612,7 +710,8 @@ GuardResult guard_fault(Process& process, uint64_t teb, uint64_t address, bool w
     }
     const uint64_t next = page - AddressSpace::kPageSize;
     PageAttributes below;
-    if (next >= deallocation + kReserve && space->attributes_at(next, &below) && below.reserved) {
+    // (the page below becomes the guard whether it was only reserved or committed: a stack that was cut short by a guard page set inside it grows back through it)
+    if (next >= deallocation + kReserve && space->attributes_at(next, &below) && below.type == PageAttributes::Private && !(below.protect & 0x100)) {
       if (space->protect(next, AddressSpace::kPageSize, 0)) space->set_page_protect(next, AddressSpace::kPageSize, base_protect | 0x100, false);      // (the guard page itself is committed but inaccessible)
     }
     uint8_t limit[8];
@@ -637,6 +736,8 @@ uint32_t run_remote(Process& target, IProcessRuntime::RemoteOp& op) {
     case IProcessRuntime::RemoteOp::Free: return vm_free(target, &op.address, &op.size, op.type);
     case IProcessRuntime::RemoteOp::Protect: return vm_protect(target, &op.address, &op.size, op.protect, &op.old_protect);
     case IProcessRuntime::RemoteOp::Query: return vm_query_class(target, op.address, op.type, op.info);      // (`type`: the information class)
+    case IProcessRuntime::RemoteOp::GetWriteWatch: return vm_write_watch_step(target, op.address, op.size, op.type != 0, op.out, &op.done, &op.argument);      // (`type`: reset)
+    case IProcessRuntime::RemoteOp::ResetWriteWatch: return vm_reset_write_watch(target, op.address, op.size);
     case IProcessRuntime::RemoteOp::CreateThread: return create_thread_in(target, op.address, op.argument, op.suspended, op.stack_size, op.size, op.done, &op.thread_id);      // (commit, reserve, address limit)
     case IProcessRuntime::RemoteOp::ThreadStatus: {
       const uint32_t status = thread_status_in(target, op.thread_id, &op.size);
@@ -651,7 +752,7 @@ uint32_t run_remote(Process& target, IProcessRuntime::RemoteOp& op) {
     case IProcessRuntime::RemoteOp::GetContext: return context_in(target, op.thread_id, false, op.context, &op.type);      // (what the thread is comes back in `type`)
     case IProcessRuntime::RemoteOp::SetContext: return context_in(target, op.thread_id, true, op.context, &op.type);
     case IProcessRuntime::RemoteOp::Unmap: return unmap_view_in(target, op.address);
-    case IProcessRuntime::RemoteOp::MapView: return map_view_in(target, uint32_t(op.thread_id), op.argument, &op.address, &op.size, op.protect);
+    case IProcessRuntime::RemoteOp::MapView: return map_view_in(target, uint32_t(op.thread_id), op.argument, &op.address, &op.size, op.protect, op.type & 0x100000u, op.done, op.stack_size, op.cpu_time);      // (MEM_TOP_DOWN, the highest and lowest place, where the image is loaded)
     case IProcessRuntime::RemoteOp::TakeHandle: return take_object_handle_from(target, op);
     case IProcessRuntime::RemoteOp::Duplicate: return give_object_handle_in(target, op.type, op.argument, op.protect, op.suspended, &op.address, op.object);
     case IProcessRuntime::RemoteOp::ProcessInfo: {
@@ -714,6 +815,7 @@ uint32_t nt_allocate_virtual_memory(Process& process, const SyscallRequest& r) {
   if (type & kMemReplacePlaceholder) [[unlikely]] return kStatusInvalidParameter;
   const uint32_t status = allocate_in(process, remote, pid, &base, &size, uint32_t(type), uint32_t(protect), high, 0, 0);
   if (status != kStatusSuccess) return status;
+  if (!remote && (type & kMemCommit) && (protect & 0x100)) guard_set_in_own_stack(process, base, size);
   return process.write_user_u64(r.args[1], base) && process.write_user_u64(r.args[3], size) ? kStatusSuccess : kStatusAccessViolation;
 }
 
@@ -764,25 +866,39 @@ uint32_t nt_allocate_virtual_memory_ex(Process& process, const SyscallRequest& r
 }
 
 // NtSetInformationVirtualMemory(Process, VmInformationClass, NumberOfEntries, PMEMORY_RANGE_ENTRY Entries, PVOID Info, ULONG InfoLength) (PrefetchVirtualMemory,
-// OfferVirtualMemory/ReclaimVirtualMemory/DiscardVirtualMemory, SetProcessValidCallTargets): prefetching, page priorities and call-target lists are hints a machine with one
-// kind of memory and no control-flow guard can only accept; the entries are checked to be inside the address space.
+// SetProcessValidCallTargets, the page priorities): prefetching and page priorities are hints to a machine with one kind of memory whose pages stay resident, so after the
+// checks Windows makes (in its order: the class, the information - a ULONG, flags 0 for a prefetch, a priority up to MEMORY_PRIORITY_NORMAL - the entries: none is
+// STATUS_INVALID_PARAMETER_3, an empty one STATUS_INVALID_PARAMETER_4) there is nothing left to do; a range that is not mapped is no error. The call-target, dirty-state and
+// hot-patch classes take their entries as they are (this machine has no control-flow guard bitmap).
 uint32_t nt_set_information_virtual_memory(Process& process, const SyscallRequest& r) {
+  constexpr uint32_t kStatusInvalidParameter2 = 0xC00000F0u, kStatusInvalidParameter5 = 0xC00000F3u, kStatusInvalidParameter6 = 0xC00000F4u;
   uint64_t info = 0, length = 0, pid = 0;
   bool remote = false;
-  if (!argument(process, r, 4, &info) || !argument(process, r, 5, &length)) return kStatusAccessViolation;
-  const uint32_t resolved = resolve(process, r.args[0], &remote, &pid, 0x8);      // PROCESS_VM_OPERATION
-  if (resolved != kStatusSuccess) return resolved;
+  if (!argument(process, r, 4, &info) || !argument(process, r, 5, &length)) [[unlikely]] return kStatusAccessViolation;
+  length = uint32_t(length);
   const uint32_t klass = uint32_t(r.args[1]);
-  if (klass > 4) return 0xC0000003u;      // STATUS_INVALID_INFO_CLASS
   const uint64_t entries = r.args[2];
-  if (entries == 0 || entries > 4096) return kStatusInvalidParameter;
+  if (klass > 4) [[unlikely]] return kStatusInvalidParameter2;      // (VmPrefetchInformation 0 .. VmImageHotPatchInformation 4)
+  if (klass <= 1) {      // VmPrefetchInformation: ULONG flags (0); VmPagePriorityInformation: ULONG priority (MEMORY_PRIORITY_VERY_LOW 1 .. MEMORY_PRIORITY_NORMAL 5)
+    if (info == 0) [[unlikely]] return kStatusInvalidParameter5;
+    if (length != 4) [[unlikely]] return kStatusInvalidParameter6;
+    if (entries == 0) [[unlikely]] return kStatusInvalidParameter3;
+    uint8_t raw[4];
+    if (!process.read_user(info, ByteView(raw, 4))) [[unlikely]] return kStatusAccessViolation;
+    const uint32_t value = raw[0] | (uint32_t{raw[1]} << 8) | (uint32_t{raw[2]} << 16) | (uint32_t{raw[3]} << 24);
+    if (klass == 0 && value != 0) [[unlikely]] return kStatusInvalidParameter5;
+    if (klass == 1 && value > 5) [[unlikely]] return kStatusInvalidParameter;
+  } else if (entries == 0) [[unlikely]] {
+    return kStatusInvalidParameter3;
+  }
+  const uint32_t resolved = resolve(process, r.args[0], &remote, &pid, 0x8);      // PROCESS_VM_OPERATION
+  if (resolved != kStatusSuccess) [[unlikely]] return resolved;
+  if (entries > 4096) [[unlikely]] return kStatusInvalidParameter3;
   for (uint64_t i = 0; i < entries; ++i) {
     uint64_t at = 0, bytes = 0;
-    if (!process.read_user_u64(r.args[3] + i * 16, &at) || !process.read_user_u64(r.args[3] + i * 16 + 8, &bytes)) return kStatusAccessViolation;
-    if (at >= 0x800000000000ull || bytes == 0 || bytes > 0x800000000000ull - at) return kStatusInvalidParameter;      // (zero-length or beyond the user half)
+    if (!process.read_user_u64(r.args[3] + i * 16, &at) || !process.read_user_u64(r.args[3] + i * 16 + 8, &bytes)) [[unlikely]] return kStatusAccessViolation;
+    if (bytes == 0 || at >= 0x800000000000ull || bytes > 0x800000000000ull - at) [[unlikely]] return kStatusInvalidParameter4;      // (empty, or beyond the user half)
   }
-  if (klass == 0 && length != 4) return kStatusInvalidParameter;      // VmPrefetchInformation: ULONG flags
-  if (klass == 1 && length != 4) return kStatusInvalidParameter;      // VmPagePriorityInformation: ULONG priority
   return kStatusSuccess;
 }
 
@@ -833,6 +949,7 @@ uint32_t nt_protect_virtual_memory(Process& process, const SyscallRequest& r) {
       if (!process.write_user(old_pointer, ConstByteView(bytes, 4))) return kStatusAccessViolation;
     }
     status = vm_protect(process, &base, &size, uint32_t(r.args[3]), &old);
+    if (status == kStatusSuccess && (r.args[3] & 0x100)) guard_set_in_own_stack(process, base, size);
   }
   uint8_t bytes[4] = {uint8_t(old), uint8_t(old >> 8), uint8_t(old >> 16), uint8_t(old >> 24)};
   if (status != kStatusSuccess) {      // (a range that is not there or not committed still reports its old protection, PAGE_NOACCESS)
@@ -968,6 +1085,77 @@ uint32_t move_memory(Process& process, const SyscallRequest& r, bool write) {
   return status;
 }
 }  // namespace
+
+// NtGetWriteWatch(Process, ULONG Flags, PVOID Base, SIZE_T Size, PVOID* Addresses, PULONG_PTR Count, PULONG Granularity) (GetWriteWatch): the pages of the range - which
+// has to lie in one allocation made with MEM_WRITE_WATCH - written to since the watch was last reset, lowest first, at most *Count of them; *Count says how many there are,
+// *Granularity the page size. WRITE_WATCH_FLAG_RESET (1) forgets the writes to the pages scanned (all of the range unless *Count stopped the scan earlier).
+uint32_t nt_get_write_watch(Process& process, const SyscallRequest& r) {
+  constexpr uint64_t kChunk = 128;      // (addresses found at once, before they are copied out)
+  uint64_t addresses = 0, count_at = 0, granularity_at = 0, count = 0, pid = 0;
+  bool remote = false;
+  if (!argument(process, r, 4, &addresses) || !argument(process, r, 5, &count_at) || !argument(process, r, 6, &granularity_at)) [[unlikely]] return kStatusAccessViolation;
+  if (count_at == 0 || granularity_at == 0 || !process.read_user_u64(count_at, &count)) [[unlikely]] return kStatusAccessViolation;
+  const uint32_t flags = uint32_t(r.args[1]);
+  const uint64_t from = AddressSpace::round_down(r.args[2]);
+  uint64_t end = 0;
+  if (r.args[3] > ~uint64_t{0} - r.args[2] || !AddressSpace::round_up(r.args[2] + r.args[3], &end)) [[unlikely]] return kStatusInvalidParameter;
+  if (count == 0 || r.args[3] == 0 || (flags & ~1u)) [[unlikely]] return kStatusInvalidParameter;
+  if (addresses == 0 || count > (~uint64_t{0} - addresses) / 8) [[unlikely]] return kStatusAccessViolation;      // (the array has to be there for all of *Count)
+  const uint32_t resolved = resolve(process, r.args[0], &remote, &pid, 0x8);      // PROCESS_VM_OPERATION
+  if (resolved != kStatusSuccess) [[unlikely]] return resolved;
+  uint8_t chunk[kChunk * 8];
+  uint64_t total = 0, at = from;
+  while (total < count && at < end) {
+    const uint64_t room = count - total < kChunk ? count - total : kChunk;
+    uint64_t found = 0, next = at;
+    uint32_t status;
+    if (remote) {
+      IProcessRuntime::RemoteOp op;
+      op.kind = IProcessRuntime::RemoteOp::GetWriteWatch;
+      op.address = at; op.size = end; op.type = flags & 1u; op.out = ByteView(chunk, room * 8);
+      status = process.runtime()->remote_operation(pid, op);
+      found = op.done; next = op.argument;
+    } else {
+      status = vm_write_watch_step(process, at, end, (flags & 1u) != 0, ByteView(chunk, room * 8), &found, &next);
+    }
+    if (status != kStatusSuccess) [[unlikely]] return status;
+    if (found > room || next < at) [[unlikely]] return kStatusInvalidParameter;      // (a step always moves on)
+    if (found != 0 && !process.write_user(addresses + total * 8, ConstByteView(chunk, found * 8))) [[unlikely]] return kStatusAccessViolation;
+    total += found;
+    if (next == at) break;
+    at = next;
+  }
+  return process.write_user_u64(count_at, total) && process.write_user_u32(granularity_at, uint32_t(AddressSpace::kPageSize)) ? kStatusSuccess : kStatusAccessViolation;
+}
+
+// NtReadFile(File, Event, ApcRoutine, ApcContext, IoStatusBlock, Buffer, Length, ...) on a valid handle: Windows probes the whole buffer for writing before the read (which
+// may wait), so the pages of a watched buffer count as written however many bytes the read brings.
+void note_read_buffer(Process& process, const SyscallRequest& r) {
+  uint64_t buffer = 0, length = 0;
+  AddressSpace* space = process.address_space();
+  if (!space || !argument(process, r, 5, &buffer) || !argument(process, r, 6, &length)) return;
+  const uint64_t handle = r.args[0] & ~uint64_t{3};      // (only a handle that names something gets that far: an invalid one fails first)
+  if (handle == 0 || handle / 4 > Process::kMaxDescriptors || process.files().kind(handle / 4 - 1) == DescriptorKind::Closed) return;
+  length = uint32_t(length);
+  if (buffer != 0 && length != 0) (void)space->record_watched_writes(buffer, length);
+}
+
+// NtResetWriteWatch(Process, PVOID Base, SIZE_T Size) (ResetWriteWatch): the writes to the pages of the range, which has to lie in one allocation made with MEM_WRITE_WATCH, are
+// forgotten.
+uint32_t nt_reset_write_watch(Process& process, const SyscallRequest& r) {
+  uint64_t pid = 0;
+  bool remote = false;
+  const uint64_t from = AddressSpace::round_down(r.args[1]);
+  uint64_t end = 0;
+  if (r.args[2] == 0 || r.args[2] > ~uint64_t{0} - r.args[1] || !AddressSpace::round_up(r.args[1] + r.args[2], &end)) [[unlikely]] return kStatusInvalidParameter;
+  const uint32_t resolved = resolve(process, r.args[0], &remote, &pid, 0x8);      // PROCESS_VM_OPERATION
+  if (resolved != kStatusSuccess) [[unlikely]] return resolved;
+  if (!remote) return vm_reset_write_watch(process, from, end);
+  IProcessRuntime::RemoteOp op;
+  op.kind = IProcessRuntime::RemoteOp::ResetWriteWatch;
+  op.address = from; op.size = end;
+  return process.runtime()->remote_operation(pid, op);
+}
 
 uint32_t nt_read_virtual_memory(Process& process, const SyscallRequest& r) { return move_memory(process, r, false); }
 uint32_t nt_write_virtual_memory(Process& process, const SyscallRequest& r) { return move_memory(process, r, true); }

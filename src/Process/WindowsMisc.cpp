@@ -207,21 +207,24 @@ uint32_t nt_get_current_processor_number_ex(Process& p, const SyscallRequest& r)
 }
 
 namespace {
-// The locale and the user interface language are the same for every program: English (United States).
+// The locales and the user interface language of the machine: English (United States) unless a program changes them. The user's locale (the one user's) and the
+// system's are separate settings.
 constexpr uint32_t kLocaleEnUs = 0x0409;
-uint32_t g_default_locale = kLocaleEnUs, g_default_ui_language = kLocaleEnUs;
+uint32_t g_user_locale = kLocaleEnUs, g_system_locale = kLocaleEnUs, g_default_ui_language = kLocaleEnUs;
 }  // namespace
 
-// NtQueryDefaultLocale(BOOLEAN UserProfile, PLCID): the user's locale or the system's.
+// NtQueryDefaultLocale(BOOLEAN UserProfile, PLCID): the user's locale or the system's. (A BOOLEAN is the low byte of its register: the rest is whatever the caller left there.)
 uint32_t nt_query_default_locale(Process& p, const SyscallRequest& r) {
-  if (r.args[1] == 0) return kAccessViolation;
-  return put32(p, r.args[1], __atomic_load_n(&g_default_locale, __ATOMIC_RELAXED)) ? kSuccess : kAccessViolation;
+  if (r.args[1] == 0) [[unlikely]] return kAccessViolation;
+  const uint32_t locale = __atomic_load_n((r.args[0] & 0xFF) ? &g_user_locale : &g_system_locale, __ATOMIC_RELAXED);
+  return put32(p, r.args[1], locale) ? kSuccess : kAccessViolation;
 }
+// NtSetDefaultLocale(BOOLEAN UserProfile, LCID): sets the user's locale or the system's.
 uint32_t nt_set_default_locale(Process& p, const SyscallRequest& r) {
   (void)p;
   const uint32_t locale = uint32_t(r.args[1]);
-  if (locale == 0 || locale > 0xFFFF) return kInvalidParameter2;
-  __atomic_store_n(&g_default_locale, locale, __ATOMIC_RELAXED);
+  if (locale == 0 || locale > 0xFFFF) [[unlikely]] return kInvalidParameter2;
+  __atomic_store_n((r.args[0] & 0xFF) ? &g_user_locale : &g_system_locale, locale, __ATOMIC_RELAXED);
   return kSuccess;
 }
 uint32_t nt_query_default_ui_language(Process& p, const SyscallRequest& r) {

@@ -54,6 +54,11 @@ uint32_t nt_protect_virtual_memory(Process& p, const SyscallRequest& r);
 uint32_t nt_query_virtual_memory(Process& p, const SyscallRequest& r);
 uint32_t nt_read_virtual_memory(Process& p, const SyscallRequest& r);
 uint32_t nt_write_virtual_memory(Process& p, const SyscallRequest& r);
+// NtGetWriteWatch and NtResetWriteWatch: the pages of a MEM_WRITE_WATCH allocation written to since the last reset (AddressSpace::reset_write_watch).
+uint32_t nt_get_write_watch(Process& p, const SyscallRequest& r);
+uint32_t nt_reset_write_watch(Process& p, const SyscallRequest& r);
+// With NtReadFile on a valid handle: its buffer counts as written for write watch (Windows probes all of it).
+void note_read_buffer(Process& p, const SyscallRequest& r);
 
 // A page fault on a PAGE_GUARD page: the page gets its protection back. In a thread's stack (`teb` says where it is) the stack grows by a page and the guard moves down (Retry);
 // elsewhere, and when the stack is used up, an exception is raised (STATUS_GUARD_PAGE_VIOLATION, STATUS_STACK_OVERFLOW) described by `info`.

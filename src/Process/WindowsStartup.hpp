@@ -77,6 +77,8 @@ struct WindowsStartupInput {
 constexpr uint64_t kSharedUserDataAddress = 0x7FFE0000ull;
 // Brings the clocks of KUSER_SHARED_DATA (InterruptTime, SystemTime, TickCount) up to date; a Windows program's system services do it on entry.
 void refresh_shared_user_data(IProcessHost& host);
+// KUSER_SHARED_DATA.NumberOfPhysicalPages: the pages of the machine's memory, as NtQuerySystemInformation(SystemBasicInformation) reports them (set once).
+void note_shared_user_data_memory(IProcessRuntime& runtime);
 // The performance counter (QueryPerformanceCounter) and the interrupt time run at 10 MHz on the CPU's timestamp counter: (TSC - TSC at the kernel's start) /
 // ticks_per_us * 10, the same on every core and in every process, and the same clock as the hosts' monotonic_ns() (hardware::uptime_us()). The kernel states
 // the rate here once it knows it; with none (0, the default, as in the host tests) the counter is the host's monotonic clock, through the system service. The

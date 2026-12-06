@@ -280,8 +280,9 @@ class ObjectManager {
   bool any_file_sections() const { return __atomic_load_n(&file_sections_, __ATOMIC_ACQUIRE) != 0; }
   void file_written(StringView host_path, uint64_t offset, ConstByteView data);
   void file_read(StringView host_path, uint64_t offset, ByteView data);
-  // An image section gets a view: was there one before?
-  bool section_note_image_view(uint32_t id);
+  // The base the contents of an image section are relocated for: every view shows the image as it is at that base (Windows relocates an image section once, for its
+  // system-wide base; a view elsewhere is STATUS_IMAGE_NOT_AT_BASE and left for the loader). The first call sets it to `candidate`; true if it was set before.
+  [[nodiscard]] bool section_image_base(uint32_t id, uint64_t candidate, uint64_t* base);
   void flush_section(uint32_t id);
   void flush_section_at(uint32_t index);      // (by its index among the sections)
   // How many views and handles keep the section alive (for the mapping side: see SharedMemory).

@@ -224,7 +224,7 @@ class ObjectManager::SectionRef final : public SharedMemory {
 struct ObjectManager::Section {
   bool used = false, writable = false, file_backed = false;
   uint32_t page = 0, attributes = 0;
-  bool image_mapped = false;
+  uint64_t image_base = 0;                  // an image section: the base its contents are relocated for (that of its first view, or where the image is loaded already); 0 before
   bool reserve = false;                     // SEC_RESERVE: its pages are committed by VirtualAlloc, in the section and so in every view
   uint8_t committed[2048] = {};             // one bit a page of the section
   uint8_t* storage = nullptr;
@@ -1902,12 +1902,17 @@ bool ObjectManager::section_page_committed(const SharedMemory* owner, uint64_t o
   return page < sizeof(s->committed) * 8 && (s->committed[page / 8] >> (page % 8)) & 1;
 }
 
-bool ObjectManager::section_note_image_view(uint32_t id) {
+bool ObjectManager::section_image_base(uint32_t id, uint64_t candidate, uint64_t* base) {
   Locked hold(sync_);
   Object* o = at(id);
-  if (!o || o->kind != ObjectKind::Section || o->section < 0 || !sections_) return false;
-  const bool before = sections_[o->section].image_mapped;
-  sections_[o->section].image_mapped = true;
+  if (!o || o->kind != ObjectKind::Section || o->section < 0 || !sections_) [[unlikely]] {
+    *base = candidate;
+    return false;
+  }
+  Section& s = sections_[o->section];
+  const bool before = s.image_base != 0;
+  if (!before) s.image_base = candidate;
+  *base = s.image_base;
   return before;
 }
 

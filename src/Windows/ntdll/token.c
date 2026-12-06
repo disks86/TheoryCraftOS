@@ -401,13 +401,14 @@ __declspec(dllexport) NTSTATUS NTAPI NtFilterToken(HANDLE source, ULONG flags, T
 
 /* The thread becomes ANONYMOUS LOGON (S-1-5-7): a token that has no privilege and the groups Everyone and Anonymous Logon. It is made from the caller's own, so that the session and
  * the rest are the same, and set as the impersonation token of the thread. */
-__declspec(dllexport) NTSTATUS NTAPI NtImpersonateAnonymousToken(HANDLE thread)
+TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtImpersonateAnonymousToken)(HANDLE thread)
 {
     static const BYTE anonymous[12] = {1, 1, 0, 0, 0, 0, 0, 5, 7, 0, 0, 0};
     static const BYTE everyone[12] = {1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0};
     TokenData *t;
     HANDLE source, anon;
     NTSTATUS status;
+    if (!thread) return STATUS_INVALID_HANDLE_;      /* (no handle is 0; the token service would take it for the calling thread) */
     if (!(t = heap_new(sizeof(*t)))) return STATUS_NO_MEMORY_;
     status = NtOpenProcessToken(NtCurrentProcess(), TOKEN_QUERY, &source);
     if (!status) { status = read_token(source, TOKEN_QUERY, t); NtClose(source); }

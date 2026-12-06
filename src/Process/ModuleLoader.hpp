@@ -259,5 +259,7 @@ bool apply_relocations(AddressSpace& space, const exe::PeFile& pe, uint64_t base
 void describe_image_pages(AddressSpace& space, const exe::PeFile& pe, uint64_t base);
 // A relocated image (dynamic base) says in its headers where it really is.
 void record_image_base(AddressSpace& space, uint64_t base);
+// The same with another value: the image at `base` shows `value` as its ImageBase (a view of an image relocated for `value`, mapped elsewhere).
+void record_image_base(AddressSpace& space, uint64_t base, uint64_t value);
 
 }  // namespace process

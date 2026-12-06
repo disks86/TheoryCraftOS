@@ -454,12 +454,14 @@ bool apply_relocations(AddressSpace& space, const exe::PeFile& pe, uint64_t base
   return true;
 }
 
-void record_image_base(AddressSpace& space, uint64_t base) {
+void record_image_base(AddressSpace& space, uint64_t base) { record_image_base(space, base, base); }
+
+void record_image_base(AddressSpace& space, uint64_t base, uint64_t image_base) {
   uint8_t raw[4];
   if (!space.read_privileged(base + 0x3C, ByteView(raw, 4))) return;
   const uint64_t nt = raw[0] | (uint64_t{raw[1]} << 8) | (uint64_t{raw[2]} << 16) | (uint64_t{raw[3]} << 24);
   uint8_t value[8];
-  for (uint32_t i = 0; i < 8; ++i) value[i] = uint8_t(base >> (8 * i));
+  for (uint32_t i = 0; i < 8; ++i) value[i] = uint8_t(image_base >> (8 * i));
   if (space.is_32bit()) space.write_privileged(base + nt + 24 + 28, ConstByteView(value, 4));      // OptionalHeader.ImageBase of a PE32 image: 32 bits, after BaseOfData
   else space.write_privileged(base + nt + 24 + 24, ConstByteView(value, 8));                        // OptionalHeader.ImageBase
 }

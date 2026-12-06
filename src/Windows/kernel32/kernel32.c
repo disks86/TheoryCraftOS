@@ -222,14 +222,11 @@ static DWORD wide_result_to_ansi(const WCHAR *w, DWORD length, LPSTR buffer, DWO
 
 /* ---- memory ------------------------------------------------------------------------------------------------------------------------------------------- */
 
-static void watch_note(LPVOID base, SIZE_T size);      /* (extra4.inc: regions allocated with MEM_WRITE_WATCH) */
-static void watch_forget(LPVOID base);
 EXPORT LPVOID WINAPI VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect) {
   PVOID base = address;
   SIZE_T bytes = size;
   const NTSTATUS status = NtAllocateVirtualMemory(NtCurrentProcess(), &base, 0, &bytes, type, protect);
   if (!NT_SUCCESS(status)) { fail_nt(status); return NULL; }
-  if (type & 0x200000) watch_note(base, bytes);
   return base;
 }
 EXPORT BOOL WINAPI VirtualFree(LPVOID address, SIZE_T size, DWORD type) {
@@ -237,7 +234,6 @@ EXPORT BOOL WINAPI VirtualFree(LPVOID address, SIZE_T size, DWORD type) {
   PVOID base = address;
   SIZE_T bytes = size;
   const NTSTATUS status = NtFreeVirtualMemory(NtCurrentProcess(), &base, &bytes, type);
-  if (NT_SUCCESS(status) && (type & 0x8000)) watch_forget(base);
   return NT_SUCCESS(status) ? TRUE : fail_nt(status);
 }
 EXPORT BOOL WINAPI VirtualProtect(LPVOID address, SIZE_T size, DWORD protect, PDWORD old) {
@@ -1945,7 +1941,6 @@ EXPORT LPVOID WINAPI VirtualAllocEx(HANDLE process, LPVOID address, SIZE_T size,
   SIZE_T bytes = size;
   const NTSTATUS status = NtAllocateVirtualMemory(process, &base, 0, &bytes, type, protect);
   if (!NT_SUCCESS(status)) { fail_nt(status); return NULL; }
-  if ((type & 0x200000) && process == NtCurrentProcess()) watch_note(base, bytes);
   return base;
 }
 EXPORT BOOL WINAPI VirtualFreeEx(HANDLE process, LPVOID address, SIZE_T size, DWORD type) {
@@ -1953,7 +1948,6 @@ EXPORT BOOL WINAPI VirtualFreeEx(HANDLE process, LPVOID address, SIZE_T size, DW
   PVOID base = address;
   SIZE_T bytes = size;
   const NTSTATUS status = NtFreeVirtualMemory(process, &base, &bytes, type);
-  if (NT_SUCCESS(status) && (type & 0x8000)) watch_forget(base);
   return NT_SUCCESS(status) ? TRUE : fail_nt(status);
 }
 EXPORT BOOL WINAPI VirtualProtectEx(HANDLE process, LPVOID address, SIZE_T size, DWORD protect, PDWORD old) {
