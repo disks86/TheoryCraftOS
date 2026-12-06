@@ -797,7 +797,7 @@ EXPORT BOOL WINAPI GlobalMemoryStatusEx(LPMEMORYSTATUSEX m) {
   m->ullTotalVirtual = get64(basic + 40) - get64(basic + 32) + 1;
   m->ullAvailVirtual = m->ullTotalVirtual;      /* (the address space is not tracked in bytes left: what the process uses is taken off) */
   {
-    ULONGLONG counters[16] = {0};
+    SIZE_T counters[12] = {0};      /* VM_COUNTERS_EX (the size the service takes); WorkingSetSize is the fifth field */
     if (NT_SUCCESS(NtQueryInformationProcess(NtCurrentProcess(), 3 /* ProcessVmCounters */, counters, sizeof(counters), NULL)) && counters[4] < m->ullAvailVirtual) m->ullAvailVirtual -= counters[4];
   }
   m->ullAvailExtendedVirtual = 0;

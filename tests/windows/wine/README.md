@@ -101,6 +101,21 @@ Checks that failed (Wine commit f343ca6), before the implementation of the libra
 | d3d10core d3d10core | not run | 2, then a crash in test_create_rendertarget_view (a buffer's render target view is refused: docs/Direct3D10.md). Without that test it runs to test_cube_maps within the emulator's 1800 s: 448, nearly all drawing of the kernel's gaps - 410 in test_texture (formats), 23 layered rendering (SV_RenderTargetArrayIndex), 12 test_texture1d, cube maps, 1 blend |
 | d3d11 d3d11 (after the Direct3D 10 work) | 41, then the crash at the depth view arrays | 7 (a child process, three texture formats), then a crash at a buffer's render target view (d3d11.c:4398) |
 
-Everything else was measured once and has not been worked on: ntdll alpc 1684, directory 784, file 354, sync 246, threadpool 244, reg 133 (the NT registry services), path 279;
-shlwapi UrlHash/HashData (need Wine's 256-byte table); mpr 211, psapi 123, userenv 68, secur32 53. Most of those are
-missing system services (the NT registry, object namespace, ALPC, thread pools, `NtQuerySystemInformation` classes) rather than missing library code.
+The whole ntdll suite (28 tests, 2026-12-06): every test runs to the end. 0 failed checks in alpc, atom, change, env, error, generated, large_int, path, port, reg,
+rtlbitmap, rtlstr, string, sync, tcos_ntdll, thread, threadpool, time and unwind. The rest:
+- directory 7, and most of file's 151: reparse points. file also has object IDs and committing a reserved section.
+- exception 71:
+  - mingw's startup filter, which continues EXCEPTION_INVALID_HANDLE before UnhandledExceptionFilter runs.
+  - OutputDebugStringA's second exception, which Wine marks todo.
+  - `KiUserApcDispatcher` hooks, nested and collided unwinds, alignment faults (no AC flag), WoW64 child processes, and a few information classes.
+- info 20: the process and thread ids are `(counter << 20) | pid`, so their low bits are not those Windows hands out (632, 667, 722, 741); and ResumeThread counts on debugger attach (2769).
+- om 25: object names longer than 256 bytes; the id scheme.
+- pipe 1 (pipe.c:2654, an access check whose Windows rule is unclear).
+- rtl 3: the id scheme; wintrust without crypt32; kernelbase is an alias of kernel32 rather than a forwarder.
+- virtual 1551: `test_syscall_numbers` wants ntdll's system-call stubs in number order.
+- wow64 1: a view of a 32-bit image in a 64-bit process.
+
+kernel32 on the same build: 0 except actctx 2, console 6 and debugger 5 (a 32-bit image view, the same gap as wow64's).
+
+Everything else was measured once and has not been worked on: shlwapi UrlHash/HashData (need Wine's 256-byte table); mpr 211, psapi 123, userenv 68,
+secur32 53.
