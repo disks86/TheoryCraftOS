@@ -75,8 +75,10 @@ bool pe_image_contains_code(const exe::PeFile& pe);
 void describe_pe_image(const exe::PeFile& pe, uint64_t file_size, uint8_t (&out)[64], ConstByteView file = ConstByteView());
 
 // The mapping step of load_pe() at an address of the caller's choosing, for DLLs too (an entry point is then optional unless `require_entry`). Does not apply
-// relocations or bind imports (see ModuleLoader.hpp). The headers and sections are mapped at base + their RVAs.
-LoadStatus map_pe_image(const exe::PeFile& pe, ConstByteView file, AddressSpace& space, uint64_t base, bool require_entry, LoadedImage* out);
+// relocations or bind imports (see ModuleLoader.hpp). The headers and sections are mapped at base + their RVAs. `foreign_view` lets a 64-bit program's address space take a
+// 32-bit (i386) image that it cannot run: a view of an image section, which Windows maps with the PE32 layout (and NtMapViewOfSection reports as
+// STATUS_IMAGE_MACHINE_TYPE_MISMATCH).
+LoadStatus map_pe_image(const exe::PeFile& pe, ConstByteView file, AddressSpace& space, uint64_t base, bool require_entry, LoadedImage* out, bool foreign_view = false);
 // Where map_pe_image() puts each section that has a size: its RVA and span, its permissions, and the bytes of the file copied to its start (`copy` bytes from `source`;
 // the rest is zero). False if a section lies outside the image or the file, or there are more than `capacity`.
 struct PeSectionPlacement {

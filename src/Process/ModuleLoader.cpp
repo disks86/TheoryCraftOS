@@ -462,8 +462,11 @@ void record_image_base(AddressSpace& space, uint64_t base, uint64_t image_base) 
   const uint64_t nt = raw[0] | (uint64_t{raw[1]} << 8) | (uint64_t{raw[2]} << 16) | (uint64_t{raw[3]} << 24);
   uint8_t value[8];
   for (uint32_t i = 0; i < 8; ++i) value[i] = uint8_t(image_base >> (8 * i));
-  if (space.is_32bit()) space.write_privileged(base + nt + 24 + 28, ConstByteView(value, 4));      // OptionalHeader.ImageBase of a PE32 image: 32 bits, after BaseOfData
-  else space.write_privileged(base + nt + 24 + 24, ConstByteView(value, 8));                        // OptionalHeader.ImageBase
+  // (the layout is the image's own - OptionalHeader.Magic - not the address space's: a 64-bit program may hold a view of a 32-bit image)
+  uint8_t magic[2];
+  if (nt > 0x10000000u || !space.read_privileged(base + nt + 24, ByteView(magic, 2))) return;
+  if ((magic[0] | (magic[1] << 8)) == 0x10B) space.write_privileged(base + nt + 24 + 28, ConstByteView(value, 4));      // OptionalHeader.ImageBase of a PE32 image: 32 bits, after BaseOfData
+  else space.write_privileged(base + nt + 24 + 24, ConstByteView(value, 8));                                            // OptionalHeader.ImageBase
 }
 
 // What Windows says about the pages of a mapped image: one allocation of type image, the headers read-only, each section with the protection its characteristics ask for (a

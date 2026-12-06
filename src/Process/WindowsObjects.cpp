@@ -1591,7 +1591,7 @@ uint32_t nt_query_directory_object(Process& p, const SyscallRequest& r) {
 namespace {
 
 constexpr uint32_t kStatusMappedAlignment = 0xC0000220u, kStatusInvalidParameter4 = 0xC00000F2u, kStatusInvalidParameter9 = 0xC00000F7u, kStatusNoMemory = 0xC0000017u,
-                   kStatusImageNotAtBase = 0x40000003u, kStatusNotSupported = 0xC00000BBu;
+                   kStatusImageNotAtBase = 0x40000003u, kStatusNotSupported = 0xC00000BBu, kStatusImageMachineTypeMismatch = 0x4000000Eu;
 constexpr uint64_t kViewGranularity = 0x10000, kUserLimit64 = 0x00007FFFFFFF0000ull;      // (lpMaximumApplicationAddress + 1)
 
 // Where a view goes when the system chooses: the lowest free place on the allocation granularity (64 KiB) - a 32-bit program's from the bottom up, a 64-bit program's from
@@ -1620,7 +1620,13 @@ uint32_t map_image_in(Process& target, uint32_t section_id, uint64_t offset, uin
   if (!objects->section_info(section_id, &info) || !objects->section_memory(section_id, &file_bytes, &stored, &owner)) [[unlikely]] return kInvalidHandle;
   const uint64_t file_size = info.size;
   exe::PeFile pe(target.files().allocator());
-  if (!pe.parse(ConstByteView(file_bytes, file_size)) || !pe.is_pe32_plus()) [[unlikely]] return 0xC000007Bu;
+  if (!pe.parse(ConstByteView(file_bytes, file_size))) [[unlikely]] return 0xC000007Bu;
+  // A 64-bit program maps its own (x86-64) images, and 32-bit (i386) ones with the PE32 layout, which it cannot run: Windows maps those and says
+  // STATUS_IMAGE_MACHINE_TYPE_MISMATCH (a success) unless the image has no code. A 32-bit program maps its own images.
+  const bool own_kind = space->is_32bit() ? !pe.is_pe32_plus() && pe.machine() == exe::kPeMachineI386 : pe.is_pe32_plus() && pe.machine() == exe::kPeMachineAmd64;
+  const bool foreign_32bit = !space->is_32bit() && !pe.is_pe32_plus() && pe.machine() == exe::kPeMachineI386;
+  if (!pe.is_pe32_plus() && !own_kind && !foreign_32bit) [[unlikely]] return 0xC000007Bu;      // (a PE32+ image of another machine fails in map_pe_image)
+  const bool machine_mismatch = foreign_32bit && pe_image_contains_code(pe);
   uint64_t rounded = 0;
   if (!AddressSpace::round_up(pe.size_of_image(), &rounded) || rounded == 0) [[unlikely]] return 0xC000007Bu;
   // A partial view: the section was made smaller than the image (its maximum size), or the caller asked for fewer bytes; the view ends there.
@@ -1651,7 +1657,7 @@ uint32_t map_image_in(Process& target, uint32_t section_id, uint64_t offset, uin
   uint64_t relocated_for = pe.image_base();
   if (dynamic_base) (void)objects->section_image_base(section_id, loaded_base != 0 ? loaded_base : chosen, &relocated_for);
   LoadedImage image;
-  const LoadStatus loaded = map_pe_image(pe, ConstByteView(file_bytes, file_size), *space, chosen, false, &image);
+  const LoadStatus loaded = map_pe_image(pe, ConstByteView(file_bytes, file_size), *space, chosen, false, &image, foreign_32bit);
   if (loaded != LoadStatus::Ok) [[unlikely]] {
     space->unmap_allocation(chosen);
     return loaded == LoadStatus::OutOfMemory ? kNoResources : (loaded == LoadStatus::Malformed ? kStatusConflictingAddresses : 0xC000007Bu);
@@ -1671,6 +1677,7 @@ uint32_t map_image_in(Process& target, uint32_t section_id, uint64_t offset, uin
   }
   *base_io = chosen + offset;
   *size_out = length;
+  if (machine_mismatch) return kStatusImageMachineTypeMismatch;      // (it outranks STATUS_IMAGE_NOT_AT_BASE: the loader would not relocate it anyway)
   return chosen != relocated_for || offset != 0 ? kStatusImageNotAtBase : kSuccess;
 }
 
@@ -1770,7 +1777,7 @@ uint32_t map_view_common(Process& p, uint64_t section, uint64_t process_handle, 
   } else {
     status = map_view_in(p, id, offset, &base, &view, view_page, uint32_t(type) & kMemTopDown, limits.high, limits.low, loaded_base);
   }
-  if (status != kSuccess && status != kStatusImageNotAtBase) [[unlikely]] return status;
+  if (status != kSuccess && status != kStatusImageNotAtBase && status != kStatusImageMachineTypeMismatch) [[unlikely]] return status;
   if (!remote) {
     String file(p.files().allocator());
     if (objects->section_file_path(id, &file)) p.note_view_file(base, file.view());
