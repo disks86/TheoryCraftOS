@@ -20,13 +20,14 @@
 #pragma once
 #include <stdint.h>
 #include "Utility/ArrayView.hpp"
+#include "Utility/CacheLine.hpp"
 
 namespace hardware {
 
 // Flushes the cache lines of the rectangle (x, y, width, height) of a framebuffer whose rows are `pitch_bytes` apart. Rows past the end of `memory` are left out.
 inline void flush_framebuffer_rect(ByteView memory, uint32_t pitch_bytes, uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
   if (width == 0 || height == 0 || pitch_bytes == 0) return;
-  constexpr uint64_t kLine = 64;
+  constexpr uint64_t kLine = kCacheLineBytes;   // (CLFLUSH works on 64-byte lines on every x86-64 part)
   for (uint32_t row = y; row < y + height; ++row) {
     const uint64_t start = uint64_t{row} * pitch_bytes + uint64_t{x} * 4;
     const uint64_t end = start + uint64_t{width} * 4;

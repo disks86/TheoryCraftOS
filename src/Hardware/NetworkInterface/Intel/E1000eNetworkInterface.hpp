@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include "Utility/CacheLine.hpp"
 #include "Allocators/IAllocator.hpp"
 #include "Hardware/NetworkInterface/Intel/IntelEthernetRegisters.hpp"
 #include "Hardware/NetworkInterface/INetworkInterface.hpp"
@@ -90,6 +91,10 @@ class E1000eNetworkInterface final : public INetworkInterface {
   void rearm_interrupts() override;
   NetworkStatistics statistics() const override {
     NetworkStatistics s = stats_;
+    for (const ReceiveQueue& queue : rx_) {
+      s.frames_received += __atomic_load_n(&queue.frames, __ATOMIC_RELAXED);
+      s.frames_dropped += __atomic_load_n(&queue.dropped, __ATOMIC_RELAXED);
+    }
     s.interrupts = interrupts_.count() + __atomic_load_n(&msix_interrupts_, __ATOMIC_ACQUIRE);
     s.interrupt_rate = interrupts_enabled() ? moderator_.interrupts_per_second() : 0;
     return s;
@@ -99,7 +104,7 @@ class E1000eNetworkInterface final : public INetworkInterface {
   // Whether the PHY had to be powered up with the LANPHYPC toggle during initialize().
   bool phy_was_woken() const { return phy_woken_; }
   uint32_t queue_count() const { return queues_; }
-  uint64_t queue_frames(uint32_t queue) const { return queue < kMaxQueues ? rx_[queue].frames : 0; }
+  uint64_t queue_frames(uint32_t queue) const { return queue < kMaxQueues ? __atomic_load_n(&rx_[queue].frames, __ATOMIC_RELAXED) : 0; }
   uint32_t msix_vectors() const { return msix_vectors_; }
 
  private:
@@ -109,11 +114,14 @@ class E1000eNetworkInterface final : public INetworkInterface {
     uint64_t address;
     uint64_t upper;
   };
-  struct ReceiveQueue {
+  // Each queue is worked by its own thread (NetworkStackSet), so each sits in lines of its own and counts its own frames: statistics() adds
+  // them up instead of every queue's thread writing one shared counter for every frame.
+  struct alignas(kCacheLineSeparation) ReceiveQueue {
     ArrayView<ReceiveDescriptor> ring;
     ByteView buffers;
     uint32_t next = 0;
-    uint64_t frames = 0;
+    uint64_t frames = 0;    // (written by the queue's thread only; read with atomic loads)
+    uint64_t dropped = 0;   // (likewise)
     kernel::Mutex lock;   // the queue's own: its ring is read by the thread handling it (see receive_frame_from), not under mutex_
   };
   struct TransmitDescriptor {

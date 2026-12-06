@@ -15,6 +15,7 @@
  * You should have received a copy of the GNU Affero General Public License
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
+#include "Kernel/Interrupts.hpp"
 #include "Process/AddressSpace.hpp"
 #include "Process/WindowsFiles.hpp"
 #include "Process/WindowsIo.hpp"
@@ -162,7 +163,11 @@ struct TimerRequests {
 };
 TimerRequests g_timer_requests;
 struct TimerRequestsLock {      // (a few instructions long; it spins without masking interrupts)
-  TimerRequestsLock() { while (__atomic_exchange_n(&g_timer_requests.lock, 1, __ATOMIC_ACQUIRE)) {} }
+  TimerRequestsLock() {
+    while (__atomic_exchange_n(&g_timer_requests.lock, 1, __ATOMIC_ACQUIRE)) {
+      while (__atomic_load_n(&g_timer_requests.lock, __ATOMIC_RELAXED)) kernel::cpu_relax();   // (a plain load while it is held: no line bouncing)
+    }
+  }
   ~TimerRequestsLock() { __atomic_store_n(&g_timer_requests.lock, 0, __ATOMIC_RELEASE); }
 };
 uint32_t current_timer_resolution() {      // (with the lock held)

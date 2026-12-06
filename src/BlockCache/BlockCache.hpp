@@ -37,6 +37,7 @@
 // `Env` gives Mutex (lock/unlock), Condition (wait(Mutex&, timeout_us) -> false on timeout, notify_all) and static now_us(). In the kernel
 // they are kernel::Mutex and kernel::ConditionVariable (CachedStorageDevice.hpp); the host tests use the standard library's.
 #pragma once
+#include "Utility/CacheLine.hpp"
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
 #include "BlockCache/ArcShard.hpp"
@@ -143,11 +144,15 @@ class BlockCache {
     Mutex& mutex;
   };
 
-  struct Shard {
+  // Each shard in lines of its own: cores working on different shards must not share a mutex's line.
+  struct alignas(kCacheLineSeparation) Shard {
     explicit Shard(allocators::IAllocator& allocator) : arc(allocator) {}
     Mutex mutex;
     Condition changed;   // a page's read or writeback finished
     ArcShard arc;
+    // The counters every cached read and write bumps, kept here under `mutex` rather than in stats_, which every core would then write on
+    // every hit; statistics() adds them up.
+    uint64_t read_hits = 0, write_pages = 0;
   };
 
   // A writeback run: the pages it claimed and the bytes it writes.
@@ -220,7 +225,7 @@ class BlockCache {
   uint32_t shard_dirty_limit_ = 0, shard_dirty_target_ = 0;
   uint32_t background_pages_ = 0;
   Array<UniquePointer<Shard>, kMaxShards> shards_;
-  uint32_t dirty_pages_ = 0;     // (atomic)
+  alignas(kCacheLineSeparation) uint32_t dirty_pages_ = 0;     // (atomic; off the line of shards_, which every operation reads)
   uint64_t write_seq_ = 0;       // (atomic) bumped each time a page goes from clean to dirty
   Mutex runs_mutex_;
   Condition runs_changed_;
@@ -229,7 +234,7 @@ class BlockCache {
   uint32_t flusher_shard_ = 0;   // (atomic) where write_back_due starts, round robin
   void (*notify_)(void*) = nullptr;
   void* notify_context_ = nullptr;
-  BlockCacheStatistics stats_;   // the counters (atomic); statistics() adds the rest
+  alignas(kCacheLineSeparation) BlockCacheStatistics stats_;   // the counters (atomic); statistics() adds the rest
 };
 
 // ---- implementation ----
@@ -294,7 +299,7 @@ bool BlockCache<Env>::read_hit(uint64_t page, uint32_t first, uint32_t blocks, B
       out.copy_from(ConstByteView(s.arc.data(i).subview(uint64_t{first} * config_.block_size, uint64_t{blocks} * config_.block_size)));
       bool inserted;
       s.arc.access(page, &inserted);   // (a hit: to the front of T2)
-      count(stats_.read_hits);
+      ++s.read_hits;
       return true;
     }
     if (!e.loading) return false;
@@ -436,7 +441,7 @@ bool BlockCache<Env>::write_page(uint64_t page, uint32_t first, uint32_t blocks,
         const uint32_t before = s.arc.dirty_pages();
         s.arc.mark_dirty(i, bits(first, blocks), __atomic_add_fetch(&write_seq_, 1, __ATOMIC_RELAXED), Env::now_us());
         dirty_changed(static_cast<int64_t>(s.arc.dirty_pages()) - before);
-        count(stats_.write_pages);
+        ++s.write_pages;
         return true;
       }
       count(stats_.full);
@@ -825,11 +830,9 @@ void BlockCache<Env>::drop_all() {
 template <class Env>
 BlockCacheStatistics BlockCache<Env>::statistics() const {
   BlockCacheStatistics out;
-  out.read_hits = __atomic_load_n(&stats_.read_hits, __ATOMIC_RELAXED);
   out.read_misses = __atomic_load_n(&stats_.read_misses, __ATOMIC_RELAXED);
   out.device_reads = __atomic_load_n(&stats_.device_reads, __ATOMIC_RELAXED);
   out.device_read_bytes = __atomic_load_n(&stats_.device_read_bytes, __ATOMIC_RELAXED);
-  out.write_pages = __atomic_load_n(&stats_.write_pages, __ATOMIC_RELAXED);
   out.writebacks = __atomic_load_n(&stats_.writebacks, __ATOMIC_RELAXED);
   out.writeback_pages = __atomic_load_n(&stats_.writeback_pages, __ATOMIC_RELAXED);
   out.writeback_bytes = __atomic_load_n(&stats_.writeback_bytes, __ATOMIC_RELAXED);
@@ -842,6 +845,8 @@ BlockCacheStatistics BlockCache<Env>::statistics() const {
     Shard& s = *shards_[k];
     Hold hold(s.mutex);
     const ArcShardStatistics& a = s.arc.statistics();
+    out.read_hits += s.read_hits;
+    out.write_pages += s.write_pages;
     out.ghost_hits[0] += a.ghost_hits[0];
     out.ghost_hits[1] += a.ghost_hits[1];
     out.evictions += a.evictions;

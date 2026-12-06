@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include "Utility/CacheLine.hpp"
 #include "Network/NetworkStack.hpp"
 #include "Kernel/Thread.hpp"
 #include "ObjectContainer/List.hpp"
@@ -125,8 +126,9 @@ class NetworkStackSet final : public IStackProvider {
   List<UniquePointer<NetworkStack>> stacks_;
   List<UniquePointer<Worker>> workers_;   // (one per receive queue of each stack)
   bool service_ = false;
-  volatile bool stop_ = false;
-  uint64_t progress_ = 0;
+  volatile bool stop_ = false;           // (read by every worker on every pass)
+  // Bumped by every worker on every poll that did something: on a line apart from stop_ and the lists above, which they only read.
+  alignas(kCacheLineSeparation) uint64_t progress_ = 0;
   kernel::Mutex progress_mutex_;          // (with progress_cv_: wait_for_progress)
   kernel::ConditionVariable progress_cv_;
 };

@@ -260,7 +260,7 @@ void NetworkStack::poll_control() {
     looped_left = !looped_.empty();
   }
   // (the loopback's bound per poll was reached: go on at once)
-  __atomic_store_n(&saturated_, looped_left, __ATOMIC_RELAXED);
+  if (__atomic_load_n(&saturated_, __ATOMIC_RELAXED) != looped_left) __atomic_store_n(&saturated_, looped_left, __ATOMIC_RELAXED);   // (test, then set: every queue's worker passes here)
   if (looped || drained) note_progress();
 }
 

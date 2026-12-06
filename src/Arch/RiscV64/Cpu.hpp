@@ -20,12 +20,13 @@
 #include "Allocators/IAllocator.hpp"
 #include "Hardware/Acpi/AcpiTables.hpp"
 #include "Hardware/CentralProcessingUnit/ICentralProcessingUnit.hpp"
+#include "Utility/CacheLine.hpp"
 
 namespace hardware {
 
 // What another hart needs to join: the boot hart's address translation (so it sees memory the same way), its stack
 // and the function to run. Secondary.S reads the first two fields by offset.
-struct alignas(64) SecondaryContext {
+struct alignas(kCacheLineBytes) SecondaryContext {
   uint64_t satp;         // 0
   uint64_t stack_top;    // 8
   CoreFunction function;

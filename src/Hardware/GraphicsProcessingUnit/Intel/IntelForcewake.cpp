@@ -50,7 +50,11 @@ uint32_t Forcewake::ack_register(ForcewakeDomain domain) {
 namespace {
 class StateLock {
  public:
-  explicit StateLock(ForcewakeState& s) : state_(s) { while (__atomic_exchange_n(&state_.lock, 1u, __ATOMIC_ACQUIRE)) __builtin_ia32_pause(); }
+  explicit StateLock(ForcewakeState& s) : state_(s) {
+    while (__atomic_exchange_n(&state_.lock, 1u, __ATOMIC_ACQUIRE)) {
+      while (__atomic_load_n(&state_.lock, __ATOMIC_RELAXED)) __builtin_ia32_pause();   // (a plain load while it is held: no line bouncing)
+    }
+  }
   ~StateLock() { __atomic_store_n(&state_.lock, 0u, __ATOMIC_RELEASE); }
   StateLock(const StateLock&) = delete;
   StateLock& operator=(const StateLock&) = delete;

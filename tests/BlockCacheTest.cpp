@@ -49,12 +49,13 @@ namespace {
 
 struct TestAllocator final : allocators::IAllocator {
   std::atomic<int64_t> live{0};
-  void* allocate(uint64_t size) override {
+  void* allocate(uint64_t size) override { return allocate_aligned(size, 64); }
+  void* allocate_aligned(uint64_t size, uint64_t alignment) override {
     if (size == 0) return nullptr;
     ++live;
-    return aligned_alloc(64, (size + 63) / 64 * 64);
+    if (alignment < 64) alignment = 64;
+    return aligned_alloc(alignment, (size + alignment - 1) / alignment * alignment);
   }
-  void* allocate_aligned(uint64_t size, uint64_t) override { return allocate(size); }
   void deallocate(void* p) override {
     if (p) {
       --live;

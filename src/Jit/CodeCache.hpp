@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #pragma once
+#include "Utility/CacheLine.hpp"
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
 #include "Jit/Backend/IJitBackend.hpp"
@@ -83,7 +84,9 @@ class CodeCache {
  private:
   uint64_t slot_of(uint64_t guest_start) const;
   void lock() {
-    while (__atomic_exchange_n(&writer_, 1, __ATOMIC_ACQUIRE)) kernel::cpu_relax();
+    while (__atomic_exchange_n(&writer_, 1, __ATOMIC_ACQUIRE)) {
+      while (__atomic_load_n(&writer_, __ATOMIC_RELAXED)) kernel::cpu_relax();   // (spin on a plain load: the exchange takes the line away from the holder)
+    }
   }
   void unlock() { __atomic_store_n(&writer_, 0, __ATOMIC_RELEASE); }
 
@@ -93,7 +96,8 @@ class CodeCache {
   uint32_t shift_ = 0;
   // Serialises writers only (publish / invalidate / flush); held for a few pointer swaps and never across a compile. A plain flag, not a
   // SpinLock, because it must work where interrupts cannot be masked (hosted tests) and is never taken from an interrupt handler.
-  uint32_t writer_ = 0;
+  // What changes - the writer flag and the counters every lookup bumps - on a line apart from slots_ and shift_, which every lookup reads.
+  alignas(kCacheLineSeparation) uint32_t writer_ = 0;
   mutable uint64_t hits_ = 0;
   mutable uint64_t misses_ = 0;
   uint64_t count_ = 0;

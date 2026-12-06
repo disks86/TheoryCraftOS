@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include "Utility/CacheLine.hpp"
 #include "Hardware/Bus/Virtio/VirtioPciDevice.hpp"
 #include "Hardware/StorageDevice/QueuedStorage.hpp"
 #include "Hardware/StorageDevice/StorageDeviceBase.hpp"
@@ -68,7 +69,9 @@ class VirtioBlockDevice final : public StorageDeviceBase {
     uint32_t reserved;
     uint64_t sector;  // always in 512-byte units
   };
-  struct Queue {
+  // One per core group (see queue_for_this_core): each in lines of its own, so that cores submitting on neighbouring queues, and the
+  // interrupts reaping them, never take each other's lines.
+  struct alignas(kCacheLineSeparation) Queue {
     VirtioBlockDevice* owner = nullptr;   // (for the interrupt handler)
     Virtqueue ring;                       // guarded by `lock`
     kernel::WaitList lock;                // only the lock word: an IRQ-masking spinlock (kernel::detail::lock_list)
@@ -78,7 +81,8 @@ class VirtioBlockDevice final : public StorageDeviceBase {
     int32_t io_device = -1;
     uint64_t interrupts = 0;              // atomic
   };
-  struct Slot {
+  // A slot is completed by the interrupt of one core while another may be waiting on the slot beside it: a line (or two) of its own.
+  struct alignas(kCacheLineBytes) Slot {
     ByteView buffer;                      // kSlotBytes of DMA memory
     ByteView header;                      // the Request the device reads, then
     ByteView status;                      // the status byte it writes
@@ -101,9 +105,9 @@ class VirtioBlockDevice final : public StorageDeviceBase {
   uint16_t read_config16(uint32_t offset) const;
 
   VirtioPciDevice transport_;
-  Queue queues_[kMaxQueues];
   uint32_t queue_count_ = 0;
   uint8_t core_queue_[64] = {};
+  Queue queues_[kMaxQueues];              // (after what every submission reads: the last queue's lock must not share its line)
   Slot slots_[SlotPool::kMaxSlots];
   uint32_t slot_count_ = 0;
   SlotPool pool_;

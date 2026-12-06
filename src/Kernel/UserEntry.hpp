@@ -18,6 +18,7 @@
 #pragma once
 #include <stdint.h>
 #include "Kernel/Interrupts.hpp"
+#include "Utility/CacheLine.hpp"
 
 namespace kernel {
 
@@ -41,7 +42,7 @@ constexpr uint8_t kVectorSyscall = 0x80;      // what the SYSCALL entry stub rep
 
 // What the CPU and the entry stubs need while they are still on the user page tables, so it all sits in the core's own page (see Core in the thread
 // scheduler): GS-relative offsets used by Kernel/UserEntry.S and Kernel/Interrupts.S - keep them in step (they are checked by static_asserts).
-struct alignas(64) UserEntry {
+struct alignas(kCacheLineBytes) UserEntry {
   uint64_t kernel_cr3 = 0;        //   0: the kernel's page tables
   uint64_t user_cr3 = 0;          //   8: the running thread's page tables (0: it is not a user thread)
   uint64_t kernel_stack = 0;      //  16: top of the running thread's kernel stack

@@ -21,12 +21,8 @@
 
 namespace hardware {
 
-namespace {
-constexpr uint64_t kCacheLine = 64;
-}  // namespace
-
 PiMessageMemory::PiMessageMemory(allocators::IAllocator& allocator) : allocator_(allocator) {
-  block_ = allocator.allocate_dma(kWords * 4, kCacheLine);
+  block_ = allocator.allocate_dma(kWords * 4, kCacheLineBytes);
   if (!block_) return;
   const uint64_t address = reinterpret_cast<uint64_t>(block_);
   if (address + kWords * 4 > (uint64_t{1} << 30)) {  // beyond what the 0xC0000000 alias can name

@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include "Utility/CacheLine.hpp"
 #include "Hardware/Bus/Pci/IPciBus.hpp"
 #include "Hardware/Bus/Pci/PciMsix.hpp"
 #include "Hardware/StorageDevice/QueuedStorage.hpp"
@@ -99,7 +100,9 @@ class NvmeStorageDevice final : public StorageDeviceBase {
     uint32_t tail = 0, head = 0;
     uint16_t phase = 1;
   };
-  struct IoQueue {
+  // One per core group (see queue_for_this_core): each in lines of its own, so that cores submitting on neighbouring queues, and the
+  // interrupts reaping them, never take each other's lines.
+  struct alignas(kCacheLineSeparation) IoQueue {
     NvmeStorageDevice* owner = nullptr;   // (for the interrupt handler)
     ArrayView<Command> submission;
     ArrayView<Completion> completion;
@@ -113,7 +116,8 @@ class NvmeStorageDevice final : public StorageDeviceBase {
     uint8_t vector = 0;                   // 0: none
     uint64_t interrupts = 0;              // atomic
   };
-  struct Slot {
+  // A slot is completed by the interrupt of one core while another may be waiting on the slot beside it: a line (or two) of its own.
+  struct alignas(kCacheLineBytes) Slot {
     ByteView buffer;                      // kSlotBytes of DMA memory
     ArrayView<uint64_t> prp;              // the PRP list for the pages after the first
     CommandCompletion completion;
@@ -157,9 +161,9 @@ class NvmeStorageDevice final : public StorageDeviceBase {
   kernel::Mutex admin_mutex_;
   uint32_t namespace_id_ = 1;
   uint16_t next_admin_id_ = 1;
-  IoQueue queues_[kMaxQueues];
   uint32_t queue_count_ = 0;
   uint8_t core_queue_[64] = {};           // the queue each of the first 64 cores submits on (others: core % queue_count_)
+  IoQueue queues_[kMaxQueues];            // (after what every submission reads: the last queue's lock must not share its line)
   Slot slots_[kMaxSlots];
   uint32_t slot_count_ = 0;
   SlotPool pool_;

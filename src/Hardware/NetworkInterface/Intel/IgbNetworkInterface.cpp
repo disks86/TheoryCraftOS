@@ -292,6 +292,10 @@ void IgbNetworkInterface::write_receive_filter() {
 
 NetworkStatistics IgbNetworkInterface::statistics() const {
   NetworkStatistics s = stats_;
+  for (const ReceiveQueue& queue : rx_) {
+    s.frames_received += __atomic_load_n(&queue.frames, __ATOMIC_RELAXED);
+    s.frames_dropped += __atomic_load_n(&queue.dropped, __ATOMIC_RELAXED);
+  }
   s.interrupts = interrupts_.count() + __atomic_load_n(&msix_interrupts_, __ATOMIC_ACQUIRE);
   s.interrupt_rate = interrupts_enabled() ? moderator_.interrupts_per_second() : 0;
   return s;
@@ -554,14 +558,13 @@ bool IgbNetworkInterface::receive_from(uint32_t q, ByteView buffer, ReceivedFram
       const bool checked = !(status & kRxIgnoreChecksum);
       *received = ReceivedFrame{frame, checked && (status & kRxIpChecksum) && !(status & kRxIpError),
                                 checked && (status & (kRxTcpChecksum | kRxUdpChecksum)) && !(status & kRxTcpUdpError)};
-      __atomic_add_fetch(&stats_.frames_received, 1, __ATOMIC_RELAXED);   // (shared by the queues: counted atomically)
-      ++queue.frames;
+      __atomic_store_n(&queue.frames, queue.frames + 1, __ATOMIC_RELAXED);
       {
         kernel::ScopedMutex shared(mutex_);   // (the moderator is the interface's, not the queue's)
         moderator_.account(1, frame);
       }
     } else {
-      __atomic_add_fetch(&stats_.frames_dropped, 1, __ATOMIC_RELAXED);
+      __atomic_store_n(&queue.dropped, queue.dropped + 1, __ATOMIC_RELAXED);
     }
     post_receive(queue, queue.next);
     __atomic_thread_fence(__ATOMIC_RELEASE);

@@ -579,14 +579,13 @@ bool E1000eNetworkInterface::receive_from(uint32_t q, ByteView buffer, ReceivedF
       const bool checked = !(status & kStatusIgnoreChecksum);
       *received = ReceivedFrame{frame, checked && (status & kStatusIpChecksum) && !(errors & kErrorIpChecksum),
                                 checked && (status & (kStatusTcpChecksum | kStatusUdpChecksum)) && !(errors & kErrorTcpUdpChecksum)};
-      __atomic_add_fetch(&stats_.frames_received, 1, __ATOMIC_RELAXED);   // (shared by the queues: counted atomically)
-      ++queue.frames;
+      __atomic_store_n(&queue.frames, queue.frames + 1, __ATOMIC_RELAXED);
       {
         kernel::ScopedMutex shared(mutex_);   // (the moderator is the interface's, not the queue's)
         moderator_.account(1, frame);
       }
     } else {
-      ++stats_.frames_dropped;
+      __atomic_store_n(&queue.dropped, queue.dropped + 1, __ATOMIC_RELAXED);
     }
     // give the descriptor back to the card (an extended write-back overwrote the address)
     d.address = nic_dma_address(rx_buffer(queue, queue.next));

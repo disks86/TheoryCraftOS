@@ -38,6 +38,7 @@
 #if defined(__x86_64__)
 #include "Kernel/UserEntry.hpp"
 #endif
+#include "Utility/CacheLine.hpp"
 
 namespace kernel {
 
@@ -70,7 +71,9 @@ struct alignas(4096) Core {
   bool parked = false;
   bool stopped_for_panic = false;   // it has taken the interrupt stop_other_cores() sent and halted
   hardware::CoreKind kind = hardware::CoreKind::Performance;
-  uint32_t slice = kSliceTicks;
+  // What the core itself writes on every tick and switch, in lines of its own: the fields above are read by other cores (enqueue_ready reads
+  // `online` and `apic_id` to wake this core) and must not be invalidated each time this core counts a tick.
+  alignas(kCacheLineSeparation) uint32_t slice = kSliceTicks;
   Thread* current = nullptr;
   Thread* idle = nullptr;
   Thread* leaving = nullptr;      // the thread this core switched away from, still running its interrupt return on that thread's stack (see finish_switch)
@@ -98,30 +101,46 @@ struct ApStart {
 // What a core's lock guards (docs/SchedulerLocking.md): its run queue, kept apart by priority level (levels[0] the lowest), and its sleepers. A thread
 // waits in the queue of the core it was sent to, or of the core that suits it best when no allowed core was idle (choose_queue_core); any core may
 // take from any queue (find_eligible), through try_lock. Kept out of Core, whose page layout the entry stubs depend on.
-struct PerCore {
-  uint32_t lock = 0;
-  WaitList levels[kPriorityLevels];
-  Thread* sleepers = nullptr;    // by wake_tsc, through Thread::sleep_next
+struct alignas(kCacheLineSeparation) PerCore {
+  // Hints other cores read without the lock (and this core writes on every switch), on a line of their own: a core that try_locks this queue to
+  // steal from it (pick_next) takes the lock's line away, and must not take these with it.
   uint64_t next_wake_tsc = 0;    // the first sleeper's wake_tsc, ~0 without one (atomic: on_timer looks without the lock)
   bool running_idle = true;      // the core runs its idle thread (atomic: other cores look, see sent_elsewhere)
   // A thread that may run on this core alone was made ready while the core ran another: its priority plus one (atomic, 0: none; the highest of
   // several). enqueue_ready sets it and interrupts the core; reschedule takes it - see scheduling::gives_way_to_pinned.
   uint32_t pinned_ready = 0;
+  // The lock and what it guards, from the next line on. (Each PerCore is a whole number of kCacheLineSeparation blocks, so no two cores' queues
+  // share a line either.)
+  alignas(kCacheLineSeparation) uint32_t lock = 0;
+  Thread* sleepers = nullptr;    // by wake_tsc, through Thread::sleep_next
+  WaitList levels[kPriorityLevels];
 };
+static_assert(__builtin_offsetof(PerCore, lock) == kCacheLineSeparation && sizeof(PerCore) % kCacheLineSeparation == 0);
 
+// The groups below start on lines of their own (kCacheLineSeparation), so that what every core writes all the time (the queue counters, the idle
+// flags) does not share a line with what every core reads all the time and nobody writes after start() (the configuration).
 struct Scheduler {
   Core cores[kMaxCores];
   PerCore per_core[kMaxCores];
-  ApStart ap_start[kMaxCores];
-  uint32_t core_count = 1;
+  // Set up by start() and read on every path afterwards.
+  alignas(kCacheLineSeparation) uint32_t core_count = 1;
   uint32_t boot_core = 0;
-  // How many threads wait in each core's queue, and in each priority level over all queues (atomics: placement and the tick read them without a lock).
-  uint32_t queue_lengths[kMaxCores];
+  allocators::IAllocator* allocator = nullptr;
+  hardware::ICentralProcessingUnit* cpu = nullptr;
+  uint64_t tsc_per_us = 0;
+  uint32_t tick_hz = 1000;
+  uint64_t firmware_gs_base = 0;
+  volatile bool go = false;  // the boot core finished setting up; application processors may load the tables
+  volatile bool running = false;
+  volatile bool stopping = false;
+  // How many threads wait in each core's queue, and in each priority level over all queues (atomics: placement and the tick read them without a lock;
+  // every enqueue and dequeue writes them).
+  alignas(kCacheLineSeparation) uint32_t queue_lengths[kMaxCores];
   uint32_t level_counts[kPriorityLevels];
   // What placement knows of each core (CPUScheduler/IoAffinity.hpp). `idle` is cleared (compare-and-swap) as soon as a thread is sent to the core,
   // so that the next thread made ready goes to another idle core; it is set again whenever the core switches to its idle thread. Written with atomic
   // stores and read without a lock: a decision on a stale view only places a thread less well.
-  scheduling::CorePlace places[kMaxCores];
+  alignas(kCacheLineSeparation) scheduling::CorePlace places[kMaxCores];
   scheduling::NumaDistances numa;   // (all 0, "not known", until set_numa_distance)
   // Interrupt steering (set_io_device_retarget), by device id: the driver's callback, the tally of where woken threads run, and a move the
   // balancer thread is to make (-1: none). balancer_wait's lock guards all of it; the balancer sleeps on that list until a move is decided.
@@ -130,24 +149,20 @@ struct Scheduler {
     void* context = nullptr;
     scheduling::InterruptSteering tally;
     int32_t move_to = -1;
-  } steering[scheduling::IoDeviceTable::kCapacity];
+  };
+  alignas(kCacheLineSeparation) Steering steering[scheduling::IoDeviceTable::kCapacity];
   WaitList balancer_wait;
   Thread* balancer = nullptr;
   bool balancer_started = false;
   int32_t balancer_busy = -1;   // the device whose callback the balancer is in (atomic), or -1
-  uint32_t threads_lock = 0;   // guards `zombies` and `all`
+  // Thread creation and exit.
+  alignas(kCacheLineSeparation) uint32_t threads_lock = 0;   // guards `zombies` and `all`
   Thread* zombies = nullptr;
   Thread* all = nullptr;  // every thread that exists, through Thread::all_next
-  allocators::IAllocator* allocator = nullptr;
-  hardware::ICentralProcessingUnit* cpu = nullptr;
-  uint64_t tsc_per_us = 0;
-  uint32_t tick_hz = 1000;
   uint64_t next_id = 1;
+  // Bring-up of the other cores (start()).
+  alignas(kCacheLineSeparation) ApStart ap_start[kMaxCores];
   uint32_t aps_ready = 0;
-  uint64_t firmware_gs_base = 0;
-  volatile bool go = false;  // the boot core finished setting up; application processors may load the tables
-  volatile bool running = false;
-  volatile bool stopping = false;
 };
 
 Scheduler g;
@@ -1013,7 +1028,7 @@ void build_initial_frame(Thread* t, uint32_t stack_bytes) {
 }
 
 Thread* make_thread(ThreadFunction fn, void* argument, const char* name, int32_t core, int8_t kind, uint32_t stack_bytes, int32_t io_device) {
-  void* memory = g.allocator->allocate(sizeof(Thread));
+  void* memory = allocators::allocate_object<Thread>(*g.allocator);   // (line-aligned: see the layout of Thread)
   if (!memory) [[unlikely]] return nullptr;
   Thread* t = new (memory) Thread();
   t->stack = static_cast<uint8_t*>(g.allocator->allocate_aligned(stack_bytes, 16));
@@ -1039,7 +1054,7 @@ Thread* make_thread(ThreadFunction fn, void* argument, const char* name, int32_t
 
 // A thread object for the context already running on this core (no stack of its own).
 Thread* adopt_context(const char* name, bool idle, int32_t core) {
-  void* memory = g.allocator->allocate(sizeof(Thread));
+  void* memory = allocators::allocate_object<Thread>(*g.allocator);   // (line-aligned: see the layout of Thread)
   if (!memory) [[unlikely]] return nullptr;
   Thread* t = new (memory) Thread();
   t->name = name;

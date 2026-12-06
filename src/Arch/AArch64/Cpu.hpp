@@ -21,12 +21,13 @@
 #include "Arch/AArch64/Psci.hpp"
 #include "Hardware/Acpi/AcpiTables.hpp"
 #include "Hardware/CentralProcessingUnit/ICentralProcessingUnit.hpp"
+#include "Utility/CacheLine.hpp"
 
 namespace hardware {
 
 // What a secondary core needs to join: the boot core's translation setup (so it sees the same memory the same
 // way), its stack and the function to run. Secondary.S reads the first six fields by offset.
-struct alignas(64) SecondaryContext {
+struct alignas(kCacheLineBytes) SecondaryContext {
   uint64_t ttbr0, tcr, mair, sctlr, hcr;   // 0, 8, 16, 24, 32
   uint64_t stack_top;                      // 40
   CoreFunction function;

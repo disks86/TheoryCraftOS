@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include "Utility/CacheLine.hpp"
 #include "Allocators/IAllocator.hpp"
 #include "Hardware/NetworkInterface/Intel/IntelEthernetRegisters.hpp"
 #include "Hardware/NetworkInterface/INetworkInterface.hpp"
@@ -98,7 +99,7 @@ class IgbNetworkInterface final : public INetworkInterface {
   bool autonegotiation_restarted() const { return autonegotiation_restarted_; }
   uint32_t queue_count() const { return queues_; }
   // Frames taken from each receive queue so far (RSS at work).
-  uint64_t queue_frames(uint32_t queue) const { return queue < kMaxQueues ? rx_[queue].frames : 0; }
+  uint64_t queue_frames(uint32_t queue) const { return queue < kMaxQueues ? __atomic_load_n(&rx_[queue].frames, __ATOMIC_RELAXED) : 0; }
   // Frames (and segments) sent on each transmit queue so far.
   uint64_t queue_sent(uint32_t queue) const { return queue < kMaxQueues ? tx_[queue].sent : 0; }
   // The transmit queue a frame goes to (of `queues`): its flow's hash; 0 for anything that is not IPv4.
@@ -129,11 +130,14 @@ class IgbNetworkInterface final : public INetworkInterface {
     uint64_t sent = 0;
   };
   static_assert(kTransmitDescriptors <= 256);
-  struct ReceiveQueue {
+  // Each queue is worked by its own thread (NetworkStackSet), so each sits in lines of its own and counts its own frames: statistics() adds
+  // them up instead of every queue's thread writing one shared counter for every frame.
+  struct alignas(kCacheLineSeparation) ReceiveQueue {
     ArrayView<ReceiveDescriptor> ring;
     ByteView buffers;
     uint32_t next = 0;
-    uint64_t frames = 0;
+    uint64_t frames = 0;    // (written by the queue's thread only; read with atomic loads)
+    uint64_t dropped = 0;   // (likewise)
     kernel::Mutex lock;   // the queue's own: its ring is read by the thread handling it (see receive_frame_from), not under mutex_
   };
 

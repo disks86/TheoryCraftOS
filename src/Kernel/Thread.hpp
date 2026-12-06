@@ -24,6 +24,7 @@
 #include "CPUScheduler/IoAffinity.hpp"
 #include "Hardware/CentralProcessingUnit/ICentralProcessingUnit.hpp"
 #include "Kernel/Interrupts.hpp"
+#include "Utility/CacheLine.hpp"
 
 namespace kernel {
 
@@ -54,76 +55,88 @@ constexpr uint64_t kDr7UserBits = 0xFFFF0355ull;      // L0..L3, LE, GE, and R/W
 constexpr uint64_t kDr7Enables = 0xFFull;              // (any L or G bit: the breakpoints are live)
 
 // A kernel thread. The fields are the scheduler's business; use the functions below.
-struct Thread {
-  Frame* saved = nullptr;  // register state while not running
-  uint8_t* stack = nullptr;
-  void (*entry)(void*) = nullptr;
-  void* argument = nullptr;
-  const char* name = "";
-  uint64_t id = 0;
-  ThreadState state = ThreadState::Ready;
-  bool on_cpu = false;      // its registers live on a core, not in `saved`
-  bool detached = false;
-  bool is_idle = false;
-  bool timed_out = false;   // the last wait ended by timeout
-  bool in_sleepers = false;
-  int32_t affinity = -1;    // the only core allowed to run it, or -1
+//
+// Laid out by how often the scheduler touches them (see "Cache-friendly code" in CLAUDE.md): the first line holds what pick_next() reads of every
+// thread in a run queue it walks (the links, the placement fields, the priority), so each step of that walk costs one line; the second holds what a
+// context switch reads and writes of the outgoing and incoming threads; the rest (names, I/O and GPU accounting, debug registers, wait-list links)
+// is touched on slower paths. The static_asserts after the structure keep the two hot groups where they are.
+struct alignas(kCacheLineBytes) Thread {
+  // --- line 0: the run-queue walk (pick_next, consider, eligible, placement_score, hints_of) and enqueue_ready
+  Thread* next = nullptr;   // run queue links (and `next` for the zombie list)
+  Thread* prev = nullptr;
   uint64_t core_mask = ~uint64_t{0};      // the cores (bit n: core n, for the first 64) it may run on
-  int8_t preferred_kind = -1;  // CoreKind it likes, or -1
-  uint8_t priority = kDefaultPriority;    // 0 (least) .. 31 (most); the ready queue always runs the highest non-empty level first, round-robin within a level
-  // I/O priority (set_thread_io_priority): the I/O scheduler's class (0 Realtime, 1 BestEffort, 2 Idle; kIoClassFromPriority: derived from
-  // `priority`), the weight within the class, and the group whose threads share one I/O queue (0: the thread's own).
-  uint8_t io_class = 0xFF;
-  uint16_t io_weight = 0;
-  uint64_t io_group = 0;
-  // GPU scheduling (GpuScheduler/GpuThread.hpp, docs/GpuScheduling.md), written by the thread itself: the client its calls into a graphics device are made for
-  // (a process id; 0: the thread is a client of its own), the priority class of such a thread-client (0xFF: Normal), whether whoever set the client charges the
-  // work as a whole (then the device's gate does not charge it again), and the time this thread waited at device gates.
-  uint64_t gpu_client = 0;
-  uint64_t gpu_gate_wait_ns = 0;
-  uint8_t gpu_class = 0xFF;
-  bool gpu_accounted = false;
+  uint64_t ready_tsc = 0;
+  int32_t affinity = -1;    // the only core allowed to run it, or -1
   // Device-aware placement (CPUScheduler/IoAffinity.hpp): the core it ran on last, the core whose device interrupts it follows (learnt from the
-  // interrupts that wake it, or the bound device's), the idle core it was sent to when it became ready, and when that was.
+  // interrupts that wake it, or the bound device's), the idle core it was sent to when it became ready (ready_tsc: when that was).
   int32_t last_core = -1;
+  int32_t wake_core = -1;
   int32_t io_device = -1;                 // bound with bind_thread_to_io_device, or -1
   scheduling::LearnedIoCore learned_io;
-  int32_t wake_core = -1;
-  uint64_t ready_tsc = 0;
   int32_t queued_on = -1;                 // the core whose run queue it is in, or -1
+  uint8_t priority = kDefaultPriority;    // 0 (least) .. 31 (most); the ready queue always runs the highest non-empty level first, round-robin within a level
   uint8_t queued_level = 0;               // the priority level it was queued at (its priority may change while it waits)
-  uint64_t wake_tsc = 0;
-  Thread* prev = nullptr;   // run queue links (and `next` for the zombie list)
-  Thread* next = nullptr;
-  Thread* wait_prev = nullptr;   // wait list links: a thread whose wait timed out stays on its wait list until it takes itself off (finish_wait),
-  Thread* wait_next = nullptr;   // and may be in a run queue meanwhile
-  // The wake-up protocol (docs/SchedulerLocking.md): the thread lock, which wait this is (a timeout armed for an earlier one must not end it), and
-  // the core whose sleeper list holds its timeout.
-  uint32_t wake_lock = 0;
-  uint32_t wait_seq = 0;
-  uint32_t sleep_seq = 0;
-  int32_t sleep_core = -1;
-  uint32_t timer_refs = 0;   // ticks that still point at it (it is not freed before 0)
-  bool zombie_listed = false;
-  Thread* sleep_next = nullptr;
-  Thread* all_next = nullptr;  // every live thread, newest first (see thread_snapshot)
-  uint64_t cpu_ticks = 0;      // timer ticks that found it running
-  WaitList* waiting_on = nullptr;
-  WaitList joiners;
+  int8_t preferred_kind = -1;  // CoreKind it likes, or -1
+  bool is_idle = false;
+
+  // --- line 1: the context switch (reschedule, finish_switch) and the wake-up protocol
+  Frame* saved = nullptr;  // register state while not running
   // User mode (x86-64): a thread that runs a user-mode program has its page tables here (0 for kernel threads); the scheduler hands them to the core
   // it runs on. `user_gs` is the program's GS base while the thread is in the kernel. `stack_top` is where its kernel stack ends.
   uint8_t* stack_top = nullptr;
   uint64_t user_cr3 = 0;
   uint64_t user_gs = 0;
   uint64_t user_fs = 0;        // the program's FS base (saved when the thread is switched out)
-  uint16_t user_fs_selector = 0;      // its FS selector (x86-64: the 32-bit TEB segment for a Windows thread, null for a Linux one; saved when switched out)
-  void* user_context = nullptr;
   // The CPU state beyond x87 and SSE (AVX and AVX-512 registers), saved here when the thread leaves a core and loaded when it comes back (XSAVE format, 64-byte aligned;
   // nullptr for threads made before enable_extended_state(), which never use it). The interrupt frames keep only the x87/SSE part: the kernel does not touch the rest.
   uint8_t* xstate = nullptr;
+  // The wake-up protocol (docs/SchedulerLocking.md): the thread lock, and which wait this is (a timeout armed for an earlier one must not end it).
+  uint32_t wake_lock = 0;
+  uint16_t user_fs_selector = 0;      // its FS selector (x86-64: the 32-bit TEB segment for a Windows thread, null for a Linux one; saved when switched out)
+  ThreadState state = ThreadState::Ready;
+  bool on_cpu = false;      // its registers live on a core, not in `saved`
+  uint32_t wait_seq = 0;
+  bool timed_out = false;   // the last wait ended by timeout
+  bool in_sleepers = false;
+  bool detached = false;
+  bool zombie_listed = false;
+
+  // --- the rest: waits and sleeps, bookkeeping, accounting
+  Thread* wait_prev = nullptr;   // wait list links: a thread whose wait timed out stays on its wait list until it takes itself off (finish_wait),
+  Thread* wait_next = nullptr;   // and may be in a run queue meanwhile
+  WaitList* waiting_on = nullptr;
+  Thread* sleep_next = nullptr;
+  uint64_t wake_tsc = 0;
+  uint32_t sleep_seq = 0;
+  int32_t sleep_core = -1;     // the core whose sleeper list holds its timeout
+  uint32_t timer_refs = 0;   // ticks that still point at it (it is not freed before 0)
+  uint64_t cpu_ticks = 0;      // timer ticks that found it running
+  uint8_t* stack = nullptr;
+  void (*entry)(void*) = nullptr;
+  void* argument = nullptr;
+  const char* name = "";
+  uint64_t id = 0;
+  Thread* all_next = nullptr;  // every live thread, newest first (see thread_snapshot)
+  WaitList joiners;
+  void* user_context = nullptr;
+  // I/O priority (set_thread_io_priority): the I/O scheduler's class (0 Realtime, 1 BestEffort, 2 Idle; kIoClassFromPriority: derived from
+  // `priority`), the weight within the class, and the group whose threads share one I/O queue (0: the thread's own).
+  uint64_t io_group = 0;
+  uint16_t io_weight = 0;
+  uint8_t io_class = 0xFF;
+  // GPU scheduling (GpuScheduler/GpuThread.hpp, docs/GpuScheduling.md), written by the thread itself: the client its calls into a graphics device are made for
+  // (a process id; 0: the thread is a client of its own), the priority class of such a thread-client (0xFF: Normal), whether whoever set the client charges the
+  // work as a whole (then the device's gate does not charge it again), and the time this thread waited at device gates.
+  uint8_t gpu_class = 0xFF;
+  bool gpu_accounted = false;
+  uint64_t gpu_client = 0;
+  uint64_t gpu_gate_wait_ns = 0;
   // Its hardware breakpoints (a user program's: Windows' CONTEXT_DEBUG_REGISTERS). The debug registers of the core hold them while it runs if dr7 enables any.
   DebugRegisters debug;
 };
+static_assert(__builtin_offsetof(Thread, is_idle) < kCacheLineBytes, "the fields the run-queue walk reads must stay in the first line");
+static_assert(__builtin_offsetof(Thread, saved) == kCacheLineBytes && __builtin_offsetof(Thread, zombie_listed) < 2 * kCacheLineBytes,
+              "the fields a context switch touches must stay in the second line");
 
 // The calling thread's hardware breakpoints, as debug_registers() gives them, and set_debug_registers() changes them (also in the processor at once): the
 // addresses at and above `user_limit` become 0 and DR7 keeps what a user program may set (the local enables, LE and GE, and each breakpoint's type and length),

@@ -26,7 +26,9 @@ namespace jit {
 class SpinFlag {
  public:
   void lock() {
-    while (__atomic_exchange_n(&flag_, 1, __ATOMIC_ACQUIRE)) kernel::cpu_relax();
+    while (__atomic_exchange_n(&flag_, 1, __ATOMIC_ACQUIRE)) {
+      while (__atomic_load_n(&flag_, __ATOMIC_RELAXED)) kernel::cpu_relax();   // (spin on a plain load: the exchange takes the line away from the holder)
+    }
   }
   void unlock() { __atomic_store_n(&flag_, 0, __ATOMIC_RELEASE); }
 

@@ -20,12 +20,13 @@
 #include "Allocators/IAllocator.hpp"
 #include "Hardware/Acpi/AcpiTables.hpp"
 #include "Hardware/CentralProcessingUnit/ICentralProcessingUnit.hpp"
+#include "Utility/CacheLine.hpp"
 
 namespace hardware {
 
 // What another core needs to join: the boot core's CRMD (so it gets the same memory access types), its stack and the
 // function to run. Secondary.S reads the first two fields by offset.
-struct alignas(64) SecondaryContext {
+struct alignas(kCacheLineBytes) SecondaryContext {
   uint64_t crmd;         // 0
   uint64_t stack_top;    // 8
   CoreFunction function;
