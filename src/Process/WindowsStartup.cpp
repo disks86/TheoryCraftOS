@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "Process/WindowsStartup.hpp"
+#include "Process/WindowsException.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/Utf16.hpp"
 #include "Windows/tcos_dll_layering.h"
@@ -230,46 +231,15 @@ void windows_processor_features(uint8_t (&features)[64]) {
 
 namespace {
 
-// KUSER_SHARED_DATA.XState (an XSTATE_CONFIGURATION at 0x3D8): the extended processor state a thread's context holds, in the standard (not compacted) XSAVE layout
-// - x87 and SSE in the legacy area, AVX after the 64-byte XSAVE header - as RtlGetEnabledExtendedFeatures, GetEnabledXStateFeatures and the CONTEXT_XSTATE code of
-// ntdll and kernel32 read it. Only what XCR0 has switched on counts, and of the larger states only AVX (the registers this kernel saves for a thread).
-void store_xstate_configuration(uint8_t* page) {
-  uint64_t enabled = 3;      // x87, SSE
-#if defined(__x86_64__)
-  uint32_t a = 0, b = 0, c = 0, d = 0;
-  __cpuid(1, a, b, c, d);
-  if (((c >> 27) & 1) && ((c >> 28) & 1)) {      // OSXSAVE and AVX
-    uint32_t lo = 0, hi = 0;
-    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-    if ((lo & 6) == 6) enabled |= 4;
-  }
-#endif
-  constexpr uint32_t kXState = 0x3D8, kLegacySize = 512, kHeaderSize = 64, kAvxSize = 256;
-  const uint32_t size = kLegacySize + kHeaderSize + ((enabled & 4) ? kAvxSize : 0);
-  store_u64(page, kXState + 0x00, enabled);                    // EnabledFeatures
-  store_u64(page, kXState + 0x08, enabled);                    // EnabledVolatileFeatures
-  store_u32(page, kXState + 0x10, size);                       // Size
-  store_u32(page, kXState + 0x14, 0);                          // ControlFlags: no optimized save, no compaction, no extended feature disable
-  const uint32_t offsets[3] = {0, 160, kLegacySize + kHeaderSize}, sizes[3] = {160, 256, kAvxSize};
-  for (uint32_t i = 0; i < 3; ++i) {
-    const bool on = (enabled >> i) & 1;
-    store_u32(page, kXState + 0x18 + i * 8, on ? offsets[i] : 0);      // Features[i].Offset
-    store_u32(page, kXState + 0x1C + i * 8, on ? sizes[i] : 0);        // Features[i].Size
-    store_u32(page, kXState + 0x22C + i * 4, on ? sizes[i] : 0);       // AllFeatures[i]
-  }
-  store_u64(page, kXState + 0x218, 0);                         // EnabledSupervisorFeatures
-  store_u64(page, kXState + 0x220, 0);                         // AlignedFeatures
-  store_u32(page, kXState + 0x228, size);                      // AllFeatureSize
-  store_u64(page, kXState + 0x330, 0);                         // EnabledUserVisibleSupervisorFeatures
-  store_u64(page, kXState + 0x338, 0);                         // ExtendedFeatureDisableFeatures
-  store_u32(page, kXState + 0x340, size);                      // AllNonLargeFeatureSize
-}
-
 bool map_shared_user_data(AddressSpace& space, uint32_t processor_count) {
   uint8_t* page = g_shared_user_data.data();
   uint8_t features[64];
   windows_processor_features(features);
   for (uint32_t i = 0; i < 64; ++i) __atomic_store_n(page + 0x274 + i, features[i], __ATOMIC_RELAXED);      // ProcessorFeatures
+  // XState: which extended register state threads have and how a CONTEXT's XSTATE lays it out (RtlGetEnabledExtendedFeatures, InitializeContext, ...).
+  uint8_t xstate[kXStateConfigurationBytes];
+  write_xstate_configuration(xstate_layout(), ByteView(xstate));
+  for (uint32_t i = 0; i < kXStateConfigurationBytes; ++i) __atomic_store_n(page + kXStateConfigurationAt + i, xstate[i], __ATOMIC_RELAXED);
   store_u32(page, 0x04, 1u << 24);                          // TickCountMultiplier: TickCount counts milliseconds
   store_u32(page, 0x260, 19045);                            // NtBuildNumber
   store_u32(page, 0x264, 1);                                // NtProductType: workstation
@@ -277,7 +247,6 @@ bool map_shared_user_data(AddressSpace& space, uint32_t processor_count) {
   store_u32(page, 0x26C, 10);                               // NtMajorVersion
   store_u32(page, 0x270, 0);                                // NtMinorVersion
   store_u32(page, 0x3C0, processor_count);                  // ActiveProcessorCount
-  store_xstate_configuration(page);
   store_u32(page, 0x244, 0x200000);                         // LargePageMinimum: 2 MiB (GetLargePageMinimum)
   store_u64(page, 0x300, 10000000);                         // QpcFrequency: 10 MHz
   store_u64(page, kSharedUserDataTscStart, __atomic_load_n(&g_tsc_at_start, __ATOMIC_RELAXED));

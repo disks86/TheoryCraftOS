@@ -1482,20 +1482,28 @@ typedef struct {
     struct { HANDLE hFile; LPVOID lpBaseOfDll; DWORD dwDebugInfoFileOffset, nDebugInfoSize; LPVOID lpImageName; WORD fUnicode; } LoadDll;
     struct { LPVOID lpBaseOfDll; } UnloadDll;
     struct { LPSTR lpDebugStringData; WORD fUnicode, nDebugStringLength; } DebugString;
+    struct { DWORD dwError, dwType; } RipInfo;
     BYTE bytes[0xA0];
   } u;
 } TCOS_DEBUG_EVENT;   /* (0xB0 bytes, as DEBUG_EVENT) */
 
-static BOOL wait_debug_event(TCOS_DEBUG_EVENT *event, DWORD milliseconds) {
+/* `unicode`: WaitForDebugEventEx, which reports OutputDebugStringW's text (DBG_PRINTEXCEPTION_WIDE_C) as it is; WaitForDebugEvent answers that exception
+ * DBG_EXCEPTION_NOT_HANDLED itself, so that the program says it again in ANSI, and waits on - as Windows does. */
+static BOOL wait_debug_event(TCOS_DEBUG_EVENT *event, DWORD milliseconds, BOOL unicode) {
   HANDLE object = DbgUiGetThreadDebugObject();
   if (!object) { set_error(ERROR_INVALID_HANDLE); return FALSE; }
   BYTE state[0xC0];
   LARGE_INTEGER timeout;
   timeout.QuadPart = -(LONGLONG)milliseconds * 10000;
   NTSTATUS status;
-  do status = NtWaitForDebugEvent(object, FALSE, milliseconds == INFINITE ? NULL : &timeout, state); while (status == STATUS_USER_APC);
-  if (status == (NTSTATUS)0x102) { set_error(121 /* ERROR_SEM_TIMEOUT */); return FALSE; }
-  if (!NT_SUCCESS(status)) return fail_nt(status);
+  for (;;) {
+    do status = NtWaitForDebugEvent(object, FALSE, milliseconds == INFINITE ? NULL : &timeout, state); while (status == STATUS_USER_APC);
+    if (status == (NTSTATUS)0x102) { set_error(121 /* ERROR_SEM_TIMEOUT */); return FALSE; }
+    if (!NT_SUCCESS(status)) return fail_nt(status);
+    if (unicode || *(DWORD *)state != 6 /* DbgException */ || ((EXCEPTION_RECORD *)(state + 0x18))->ExceptionCode != 0x4001000Au) break;
+    ULONG64 id[2] = {*(ULONG64 *)(state + 8), *(ULONG64 *)(state + 16)};
+    NtDebugContinue(object, id, (NTSTATUS)0x80010001u /* DBG_EXCEPTION_NOT_HANDLED */);
+  }
   memset(event, 0, sizeof(*event));
   event->dwProcessId = (DWORD)*(ULONG64 *)(state + 8);
   event->dwThreadId = (DWORD)*(ULONG64 *)(state + 16);
@@ -1520,6 +1528,15 @@ static BOOL wait_debug_event(TCOS_DEBUG_EVENT *event, DWORD milliseconds) {
         event->dwDebugEventCode = 8;
         event->u.DebugString.lpDebugStringData = (LPSTR)record->ExceptionInformation[1];
         event->u.DebugString.nDebugStringLength = (WORD)record->ExceptionInformation[0];
+      } else if (record->ExceptionCode == 0x4001000Au && record->NumberParameters >= 2) {      /* DBG_PRINTEXCEPTION_WIDE_C: OutputDebugStringW (unicode only) */
+        event->dwDebugEventCode = 8;
+        event->u.DebugString.lpDebugStringData = (LPSTR)record->ExceptionInformation[1];
+        event->u.DebugString.fUnicode = 1;
+        event->u.DebugString.nDebugStringLength = (WORD)record->ExceptionInformation[0];
+      } else if (record->ExceptionCode == 0x40010007u && record->NumberParameters >= 2) {      /* DBG_RIPEXCEPTION: a RIP_EVENT */
+        event->dwDebugEventCode = 9;
+        event->u.RipInfo.dwError = (DWORD)record->ExceptionInformation[0];
+        event->u.RipInfo.dwType = (DWORD)record->ExceptionInformation[1];
       } else {
         event->dwDebugEventCode = 1;
         event->u.Exception.ExceptionRecord = *record;
@@ -1533,8 +1550,8 @@ static BOOL wait_debug_event(TCOS_DEBUG_EVENT *event, DWORD milliseconds) {
   }
   return TRUE;
 }
-EXPORT BOOL WINAPI WaitForDebugEvent(LPVOID event, DWORD milliseconds) { return wait_debug_event((TCOS_DEBUG_EVENT *)event, milliseconds); }
-EXPORT BOOL WINAPI WaitForDebugEventEx(LPVOID event, DWORD milliseconds) { return wait_debug_event((TCOS_DEBUG_EVENT *)event, milliseconds); }
+EXPORT BOOL WINAPI WaitForDebugEvent(LPVOID event, DWORD milliseconds) { return wait_debug_event((TCOS_DEBUG_EVENT *)event, milliseconds, FALSE); }
+EXPORT BOOL WINAPI WaitForDebugEventEx(LPVOID event, DWORD milliseconds) { return wait_debug_event((TCOS_DEBUG_EVENT *)event, milliseconds, TRUE); }
 EXPORT BOOL WINAPI ContinueDebugEvent(DWORD process_id, DWORD thread_id, DWORD status) {
   HANDLE object = DbgUiGetThreadDebugObject();
   if (!object) { set_error(ERROR_INVALID_HANDLE); return FALSE; }

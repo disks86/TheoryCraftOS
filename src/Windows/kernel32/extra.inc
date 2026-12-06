@@ -36,20 +36,16 @@ EXPORT BOOL WINAPI DosDateTimeToFileTime(WORD date, WORD time, LPFILETIME ft) {
   return TRUE;
 }
 
-/* Pointers hidden in memory: turned with a per-process cookie. */
-static ULONG_PTR pointer_cookie(void) {
-  static volatile ULONG_PTR cookie;
-  if (!cookie) {
-    ULONG c = 0;
-    NtQueryInformationProcess(NtCurrentProcess(), 36, &c, sizeof(c), NULL);      /* ProcessCookie */
-    cookie = ((ULONG_PTR)c << 32) | c | 1;
-  }
-  return cookie;
-}
-EXPORT PVOID WINAPI EncodePointer(PVOID p) { const ULONG_PTR c = pointer_cookie(); ULONG_PTR v = (ULONG_PTR)p ^ c; const unsigned r = (unsigned)(c & 63); return (PVOID)(r ? (v >> r) | (v << (64 - r)) : v); }
-EXPORT PVOID WINAPI DecodePointer(PVOID p) { const ULONG_PTR c = pointer_cookie(); ULONG_PTR v = (ULONG_PTR)p; const unsigned r = (unsigned)(c & 63); v = r ? (v << r) | (v >> (64 - r)) : v; return (PVOID)(v ^ c); }
-EXPORT PVOID WINAPI EncodeSystemPointer(PVOID p) { return EncodePointer(p); }
-EXPORT PVOID WINAPI DecodeSystemPointer(PVOID p) { return DecodePointer(p); }
+/* Pointers hidden in memory: kernel32's functions are ntdll's (they are forwarders on Windows), so that a pointer one encodes the other decodes - ntdll's vectored
+ * handler entries hold RtlEncodePointer'd handlers that programs DecodePointer. */
+IMPORT PVOID NTAPI RtlEncodePointer(PVOID);
+IMPORT PVOID NTAPI RtlDecodePointer(PVOID);
+IMPORT PVOID NTAPI RtlEncodeSystemPointer(PVOID);
+IMPORT PVOID NTAPI RtlDecodeSystemPointer(PVOID);
+EXPORT PVOID WINAPI EncodePointer(PVOID p) { return RtlEncodePointer(p); }
+EXPORT PVOID WINAPI DecodePointer(PVOID p) { return RtlDecodePointer(p); }
+EXPORT PVOID WINAPI EncodeSystemPointer(PVOID p) { return RtlEncodeSystemPointer(p); }
+EXPORT PVOID WINAPI DecodeSystemPointer(PVOID p) { return RtlDecodeSystemPointer(p); }
 
 /* The IsBad... functions look at the page protections (a pointer the program may use without a fault). */
 static BOOL range_allowed(const void *p, SIZE_T length, BOOL write) {

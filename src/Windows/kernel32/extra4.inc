@@ -1932,106 +1932,104 @@ EXPORT DWORD WINAPI K32GetMappedFileNameA(HANDLE process, LPVOID address, LPSTR 
 
 /* ---- processor state: CONTEXT with extended state, XSAVE features ---------------------------------------------------------------------------------------------------------- */
 
-#define CONTEXT_AMD64_ 0x00100000u
-#define CONTEXT_XSTATE_ (CONTEXT_AMD64_ | 0x40u)
-#define CONTEXT_SIZE_ 0x4D0u
-static DWORD64 xstate_enabled(void) {
-  DWORD a, b, c, d;
-  __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
-  if (!(c & (1u << 27)) || !(c & (1u << 28))) return 3;      /* no OSXSAVE or AVX: x87 and SSE */
-  DWORD lo, hi;
-  __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-  return (lo & 6) == 6 ? 7 : 3;
-}
-EXPORT DWORD64 WINAPI GetEnabledXStateFeatures(void) { return xstate_enabled(); }
-EXPORT DWORD64 WINAPI GetEnabledExtendedFeatures(DWORD64 mask) { return mask & *(const volatile DWORD64 *)(ULONG_PTR)0x7FFE03D8; }      /* (KUSER_SHARED_DATA.XState.EnabledFeatures; no supervisor features) */
-EXPORT DWORD64 WINAPI GetThreadEnabledXStateFeatures(void) { return xstate_enabled(); }
-EXPORT BOOL WINAPI EnableProcessOptionalXStateFeatures(DWORD64 features) { if (features & ~xstate_enabled()) { set_error(ERROR_INVALID_PARAMETER); return FALSE; } return TRUE; }
-/* The buffer: [CONTEXT][CONTEXT_EX: six DWORDs, the chunks All, Legacy, XState (offset from the CONTEXT_EX, length)] then the XSTATE area (header of 64 bytes, then the AVX registers). */
-static BOOL context_layout(DWORD flags, DWORD *length, DWORD *xstate_offset, DWORD *xstate_length) {
-  if ((flags & CONTEXT_AMD64_) != CONTEXT_AMD64_ || (flags & ~(DWORD)0x1000007F & ~CONTEXT_AMD64_ & 0x7FFFFFFF)) return FALSE;
-  DWORD total = CONTEXT_SIZE_ + 24, xo = 0, xl = 0;
-  if ((flags & CONTEXT_XSTATE_) == CONTEXT_XSTATE_) {
-    total = (total + 63) & ~63u;
-    xo = total - CONTEXT_SIZE_;
-    xl = 64 + ((xstate_enabled() & 4) ? 256 : 0);
-    total += xl;
-  }
-  *length = total + 15;      /* (room to align the CONTEXT to 16 bytes) */
-  *xstate_offset = xo;
-  *xstate_length = xl;
-  return TRUE;
-}
-EXPORT BOOL WINAPI GetExtendedContextLength(DWORD flags, PDWORD length) {
-  DWORD total, xo, xl;
-  if (!length || !context_layout(flags, &total, &xo, &xl)) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
-  *length = total;
+/* The extended state itself (CONTEXT_EX, XSTATE) is laid out by ntdll (src/Windows/ntdll/xstate.inc); these are its kernel32 faces, as kernelbase has them. The
+ * CONTEXT they take is the native one: x64 here, i386 in the 32-bit kernel32 (where CONTEXT_EXTENDED_REGISTERS holds the SSE state). */
+IMPORT ULONG64 NTAPI RtlGetEnabledExtendedFeatures(ULONG64);
+IMPORT NTSTATUS NTAPI RtlGetExtendedContextLength2(ULONG, PULONG, ULONG64);
+IMPORT NTSTATUS NTAPI RtlInitializeExtendedContext2(PVOID, ULONG, PVOID *, ULONG64);
+IMPORT NTSTATUS NTAPI RtlInitializeExtendedContext(PVOID, ULONG, PVOID *);
+IMPORT NTSTATUS NTAPI RtlCopyExtendedContext(PVOID, ULONG, PVOID);
+IMPORT NTSTATUS NTAPI RtlCopyContext(PVOID, ULONG, PVOID);
+IMPORT PVOID NTAPI RtlLocateLegacyContext(PVOID, PULONG);
+IMPORT PVOID NTAPI RtlLocateExtendedFeature(PVOID, ULONG, PULONG);
+IMPORT ULONG64 NTAPI RtlGetExtendedFeaturesMask(PVOID);
+IMPORT void NTAPI RtlSetExtendedFeaturesMask(PVOID, ULONG64);
+#ifdef __x86_64__
+#define NATIVE_CONTEXT_ARCH_ 0x00100000u
+#define NATIVE_CONTEXT_SIZE_ 0x4D0u
+#define NATIVE_CONTEXT_FLAGS_(c) (*(DWORD *)((BYTE *)(c) + 0x30))
+#define NATIVE_LEGACY_FLAGS_ (0x00100000u | 0x8u)      /* CONTEXT_FLOATING_POINT: x87 and SSE */
+#define NATIVE_XMM_COUNT_ 16u
+#define NATIVE_FXSAVE_AT_ 0x100u
+#else
+#define NATIVE_CONTEXT_ARCH_ 0x00010000u
+#define NATIVE_CONTEXT_SIZE_ 0x2CCu
+#define NATIVE_CONTEXT_FLAGS_(c) (*(DWORD *)(c))
+#define NATIVE_LEGACY_FLAGS_ (0x00010000u | 0x20u)     /* CONTEXT_EXTENDED_REGISTERS: the FXSAVE image */
+#define NATIVE_XMM_COUNT_ 8u
+#define NATIVE_FXSAVE_AT_ 0xCCu
+#endif
+#define NATIVE_CONTEXT_XSTATE_ (NATIVE_CONTEXT_ARCH_ | 0x40u)
+static BOOL fail_status(NTSTATUS status) { set_error(RtlNtStatusToDosError(status)); return FALSE; }
+EXPORT DWORD64 WINAPI GetEnabledXStateFeatures(void) { return RtlGetEnabledExtendedFeatures(~(ULONG64)0); }
+/* The features this thread may use: all that are enabled (no feature here needs to be asked for first, as AMX does on Windows 11; this kernel does not enable it). */
+EXPORT DWORD64 WINAPI GetThreadEnabledXStateFeatures(void) { return RtlGetEnabledExtendedFeatures(~(ULONG64)0); }
+EXPORT BOOL WINAPI EnableProcessOptionalXStateFeatures(DWORD64 features) {
+  /* (the optional features are those the kernel enables only on request, XFD: there are none, so asking for one that is not enabled already fails) */
+  if (features & ~RtlGetEnabledExtendedFeatures(~(ULONG64)0)) { set_error(ERROR_NOT_SUPPORTED); return FALSE; }
   return TRUE;
 }
 EXPORT BOOL WINAPI InitializeContext2(PVOID buffer, DWORD flags, CONTEXT **context, PDWORD length, DWORD64 compaction_mask) {
-  DWORD total, xo, xl;
-  (void)compaction_mask;
-  if (!length || !context_layout(flags, &total, &xo, &xl)) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
-  if (*length < total || !buffer) { *length = total; set_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-  *length = total;
-  BYTE *aligned = (BYTE *)(((ULONG_PTR)buffer + 15) & ~(ULONG_PTR)15);
-  memset(aligned, 0, total - (DWORD)(aligned - (BYTE *)buffer));
-  *(DWORD *)(aligned + 0x30) = flags;      /* CONTEXT.ContextFlags */
-  DWORD *ex = (DWORD *)(aligned + CONTEXT_SIZE_);
-  ex[0] = (DWORD)-(LONG)CONTEXT_SIZE_; ex[1] = total - 15;      /* All */
-  ex[2] = (DWORD)-(LONG)CONTEXT_SIZE_; ex[3] = CONTEXT_SIZE_;   /* Legacy */
-  ex[4] = xo; ex[5] = xl;                                       /* XState (offset relative to the CONTEXT_EX) */
-  if (xo) *(DWORD64 *)(aligned + CONTEXT_SIZE_ + xo + 8) = 0x8000000000000000ull;      /* header: compaction mask with the compacted-format bit */
-  if (context) *context = (CONTEXT *)aligned;
+  const ULONG offered = *length;
+  NTSTATUS status = RtlGetExtendedContextLength2(flags, length, compaction_mask);
+  if (status == (NTSTATUS)0xC00000BB && (flags & 0x40)) {      /* STATUS_NOT_SUPPORTED: no extended state on this machine, so a context without it */
+    flags &= ~0x40u;
+    status = RtlGetExtendedContextLength2(flags, length, compaction_mask);
+  }
+  if (status) return fail_status(status);
+  if (!buffer || offered < *length) { set_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+  PVOID ex;
+  if ((status = RtlInitializeExtendedContext2(buffer, flags, &ex, compaction_mask))) return fail_status(status);
+  *context = RtlLocateLegacyContext(ex, NULL);
   return TRUE;
 }
-EXPORT BOOL WINAPI InitializeContext(PVOID buffer, DWORD flags, CONTEXT **context, PDWORD length) { return InitializeContext2(buffer, flags, context, length, 0); }
-static BYTE *context_xstate(CONTEXT *context, DWORD *length) {
-  DWORD *ex = (DWORD *)((BYTE *)context + CONTEXT_SIZE_);
-  if (!ex[5]) return NULL;
-  *length = ex[5];
-  return (BYTE *)ex + (LONG)ex[4];
-}
-EXPORT BOOL WINAPI GetXStateFeaturesMask(CONTEXT *context, DWORD64 *mask) {
-  DWORD length;
-  if (!context || !mask) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
-  BYTE *x = context_xstate(context, &length);
-  *mask = x ? *(DWORD64 *)x : 0;
-  if (*(DWORD *)((BYTE *)context + 0x30) & 0x8) *mask |= 3;      /* (the legacy floating point state is the CONTEXT's own) */
+EXPORT BOOL WINAPI InitializeContext(PVOID buffer, DWORD flags, CONTEXT **context, PDWORD length) { return InitializeContext2(buffer, flags, context, length, ~(DWORD64)0); }
+/* The features `context` holds: x87 and SSE where its legacy floating point part is there, and with CONTEXT_XSTATE those its XSTATE header has. FALSE for a CONTEXT
+ * of another architecture. */
+EXPORT BOOL WINAPI GetXStateFeaturesMask(CONTEXT *context, DWORD64 *feature_mask) {
+  const DWORD flags = NATIVE_CONTEXT_FLAGS_(context);
+  if (!(flags & NATIVE_CONTEXT_ARCH_)) return FALSE;
+  *feature_mask = (flags & NATIVE_LEGACY_FLAGS_) == NATIVE_LEGACY_FLAGS_ ? 3 : 0;
+  if ((flags & NATIVE_CONTEXT_XSTATE_) == NATIVE_CONTEXT_XSTATE_) *feature_mask |= RtlGetExtendedFeaturesMask((BYTE *)context + NATIVE_CONTEXT_SIZE_);
   return TRUE;
 }
-EXPORT BOOL WINAPI SetXStateFeaturesMask(CONTEXT *context, DWORD64 mask) {
-  DWORD length;
-  if (!context || (mask & ~xstate_enabled())) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
-  BYTE *x = context_xstate(context, &length);
-  if (!x) { if (mask & ~(DWORD64)3) { set_error(ERROR_INVALID_PARAMETER); return FALSE; } return TRUE; }
-  *(DWORD64 *)x = mask & ~(DWORD64)3;
+/* Says which features the context is to carry: x87 and SSE add the legacy floating point part to its flags; the others go into its XSTATE header, which a CONTEXT
+ * without CONTEXT_XSTATE does not have (FALSE then). */
+EXPORT BOOL WINAPI SetXStateFeaturesMask(CONTEXT *context, DWORD64 feature_mask) {
+  DWORD *flags = &NATIVE_CONTEXT_FLAGS_(context);
+  if (!(*flags & NATIVE_CONTEXT_ARCH_)) return FALSE;
+  if (feature_mask & 3) *flags |= NATIVE_LEGACY_FLAGS_;
+  if ((*flags & NATIVE_CONTEXT_XSTATE_) != NATIVE_CONTEXT_XSTATE_) return !(feature_mask & ~(DWORD64)3);
+  RtlSetExtendedFeaturesMask((BYTE *)context + NATIVE_CONTEXT_SIZE_, feature_mask);
   return TRUE;
 }
-EXPORT PVOID WINAPI LocateXStateFeature(CONTEXT *context, DWORD feature, PDWORD length) {
-  DWORD xl;
-  if (!context) return NULL;
-  if (feature == 0) { if (length) *length = 160; return (BYTE *)context + 0x100; }
-  if (feature == 1) { if (length) *length = 256; return (BYTE *)context + 0x1A0; }
-  if (feature != 2) return NULL;
-  BYTE *x = context_xstate(context, &xl);
-  if (!x || xl < 64 + 256) return NULL;
-  if (length) *length = 256;
-  return x + 64;
+/* Where feature `feature_id` is in `context`: x87 (0) and SSE (1) in its FXSAVE part, the others in its XSTATE. */
+EXPORT PVOID WINAPI LocateXStateFeature(CONTEXT *context, DWORD feature_id, PDWORD length) {
+  const DWORD flags = NATIVE_CONTEXT_FLAGS_(context);
+  if (!(flags & NATIVE_CONTEXT_ARCH_)) return NULL;
+  if (feature_id >= 2)
+    return (flags & NATIVE_CONTEXT_XSTATE_) == NATIVE_CONTEXT_XSTATE_ ? RtlLocateExtendedFeature((BYTE *)context + NATIVE_CONTEXT_SIZE_, feature_id, length) : NULL;
+  if (feature_id == 1) {
+    if (length) *length = 16 * NATIVE_XMM_COUNT_;
+    return (BYTE *)context + NATIVE_FXSAVE_AT_ + 160;      /* XSAVE_FORMAT.XmmRegisters */
+  }
+  if (length) *length = 160;      /* offsetof(XSAVE_FORMAT, XmmRegisters) */
+  return (BYTE *)context + NATIVE_FXSAVE_AT_;
 }
 EXPORT BOOL WINAPI CopyContext(CONTEXT *destination, DWORD flags, CONTEXT *source) {
-  if (!destination || !source || (flags & CONTEXT_AMD64_) != CONTEXT_AMD64_) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
-  BYTE *d = (BYTE *)destination, *s = (BYTE *)source;
-  if (flags & 1) { memcpy(d + 0x38, s + 0x38, 2); memcpy(d + 0x42, s + 0x42, 6); memcpy(d + 0x98, s + 0x98, 8); memcpy(d + 0xF8, s + 0xF8, 8); }      /* control: SegCs, SegSs, EFlags, Rsp, Rip */
-  if (flags & 2) { memcpy(d + 0x78, s + 0x78, 0x98 - 0x78); memcpy(d + 0xA0, s + 0xA0, 0xF8 - 0xA0); }      /* integer */
-  if (flags & 4) memcpy(d + 0x3A, s + 0x3A, 8);      /* segments */
-  if (flags & 8) { memcpy(d + 0x34, s + 0x34, 4); memcpy(d + 0x100, s + 0x100, 512); }      /* floating point, MxCsr */
-  if (flags & 0x10) memcpy(d + 0x48, s + 0x48, 0x78 - 0x48);      /* debug registers */
-  DWORD dl, sl;
-  BYTE *dx = ((flags & CONTEXT_XSTATE_) == CONTEXT_XSTATE_) ? context_xstate(destination, &dl) : NULL, *sx = dx ? context_xstate(source, &sl) : NULL;
-  if (dx && sx) memcpy(dx, sx, dl < sl ? dl : sl);
-  return TRUE;
+  const NTSTATUS status = RtlCopyContext(destination, flags, source);
+  return status ? fail_status(status) : TRUE;
 }
+/* The Windows 7 SP1 names of the same functions, which kernel32 still exports (forwarded to ntdll there). */
+IMPORT NTSTATUS NTAPI RtlGetExtendedContextLength(ULONG, PULONG);
+EXPORT ULONG64 WINAPI GetEnabledExtendedFeatures(ULONG64 feature_mask) { return RtlGetEnabledExtendedFeatures(feature_mask); }
+EXPORT DWORD WINAPI GetExtendedContextLength(DWORD flags, PDWORD length) { return (DWORD)RtlGetExtendedContextLength(flags, length); }
+EXPORT DWORD WINAPI InitializeExtendedContext(PVOID context, DWORD flags, PVOID *context_ex) { return (DWORD)RtlInitializeExtendedContext(context, flags, context_ex); }
+EXPORT DWORD WINAPI CopyExtendedContext(PVOID destination, DWORD flags, PVOID source) { return (DWORD)RtlCopyExtendedContext(destination, flags, source); }
+EXPORT PVOID WINAPI LocateLegacyContext(PVOID context_ex, PDWORD length) { return RtlLocateLegacyContext(context_ex, length); }
+EXPORT PVOID WINAPI LocateExtendedFeature(PVOID context_ex, DWORD feature_id, PDWORD length) { return RtlLocateExtendedFeature(context_ex, feature_id, length); }
+EXPORT ULONG64 WINAPI GetExtendedFeaturesMask(PVOID context_ex) { return RtlGetExtendedFeaturesMask(context_ex); }
+EXPORT void WINAPI SetExtendedFeaturesMask(PVOID context_ex, ULONG64 feature_mask) { RtlSetExtendedFeaturesMask(context_ex, feature_mask); }
 
 /* ---- features that need hardware or services this machine does not have: enclaves, I/O rings, user-mode scheduling, thread profiling ------------------------------------------------ */
 

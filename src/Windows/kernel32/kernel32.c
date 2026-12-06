@@ -326,22 +326,87 @@ EXPORT BOOL WINAPI CheckRemoteDebuggerPresent(HANDLE h, LPBOOL present) {
   return TRUE;
 }
 EXPORT void WINAPI DebugBreak(void) { __asm__ volatile("int3"); }
-/* A debugger is told with a DBG_PRINTEXCEPTION_C exception (the length with the NUL, the text); without one nothing happens. */
+/* OutputDebugString raises DBG_PRINTEXCEPTION_C (the length with the NUL, the text) - or first DBG_PRINTEXCEPTION_WIDE_C (the UTF-16 text and its length, then the
+ * ANSI one) - under a handler of its own that catches it, as Windows does (__except(EXCEPTION_EXECUTE_HANDLER) for that code). A debugger takes it as an
+ * OUTPUT_DEBUG_STRING_EVENT; the program's vectored handlers see it when no debugger takes it. raise_debug_print returns TRUE if the exception came back (a debugger
+ * or a handler continued it), FALSE if nobody did and the handler caught it. */
+#define DBG_PRINTEXCEPTION_C_ 0x40010006u
+#define DBG_PRINTEXCEPTION_WIDE_C_ 0x4001000Au
+EXPORT void WINAPI RaiseException(DWORD code, DWORD flags, DWORD count, const ULONG_PTR *arguments);
+#if defined(__x86_64__)
+IMPORT void NTAPI RtlUnwindEx(PVOID, PVOID, EXCEPTION_RECORD *, PVOID, CONTEXT *, PVOID);
+DWORD tcos_raise_debug_print(DWORD code, DWORD count, const ULONG_PTR *arguments);      /* (below: RaiseException in a frame whose handler is the next function) */
+void tcos_raise_debug_print_caught(void);
+EXCEPTION_DISPOSITION tcos_debug_print_handler(EXCEPTION_RECORD *record, PVOID frame, CONTEXT *context, DISPATCHER_CONTEXT *dispatcher) {
+  if (record->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) return ExceptionContinueSearch;
+  if (record->ExceptionCode != *(const DWORD *)((const BYTE *)frame + 0x20)) return ExceptionContinueSearch;      /* (the code the frame raised, kept there) */
+  RtlUnwindEx(frame, (PVOID)tcos_raise_debug_print_caught, record, NULL, dispatcher->ContextRecord, dispatcher->HistoryTable);
+  return ExceptionContinueSearch;
+}
+__asm__(
+    ".text\n"
+    ".seh_proc tcos_raise_debug_print\n"
+    "tcos_raise_debug_print:\n"
+    "  subq $0x38, %rsp\n"
+    "  .seh_stackalloc 0x38\n"
+    "  .seh_endprologue\n"
+    "  movl %ecx, 0x20(%rsp)\n"      /* the code, for the handler */
+    "  movq %r8, %r9\n"              /* RaiseException(code, 0, count, arguments) */
+    "  movl %edx, %r8d\n"
+    "  xorl %edx, %edx\n"
+    "  call RaiseException\n"
+    "  movl $1, %eax\n"
+    "  addq $0x38, %rsp\n"
+    "  ret\n"
+    "tcos_raise_debug_print_caught:\n"      /* (RtlUnwindEx comes here with rsp at the frame) */
+    "  xorl %eax, %eax\n"
+    "  addq $0x38, %rsp\n"
+    "  ret\n"
+    "  .seh_handler tcos_debug_print_handler, @except\n"
+    "  .seh_endproc\n");
+static BOOL raise_debug_print(DWORD code, DWORD count, const ULONG_PTR *arguments) { return tcos_raise_debug_print(code, count, arguments) != 0; }
+#else
+/* (x86: a registration record on the stack whose handler goes back to the raise with __builtin_longjmp; the records the dispatch pushed meanwhile are dropped with it) */
+typedef struct { EXCEPTION_REGISTRATION_RECORD record; DWORD code; void *jump[5]; } DebugPrintGuard;
+static int __cdecl debug_print_handler(EXCEPTION_RECORD *record, EXCEPTION_REGISTRATION_RECORD *frame, CONTEXT *context, EXCEPTION_REGISTRATION_RECORD **dispatcher) {
+  (void)context; (void)dispatcher;
+  DebugPrintGuard *guard = (DebugPrintGuard *)frame;      /* (the record is the guard's first member) */
+  if (record->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) return ExceptionContinueSearch;
+  if (record->ExceptionCode != guard->code) return ExceptionContinueSearch;
+  __builtin_longjmp(guard->jump, 1);
+}
+static __attribute__((noinline)) BOOL raise_debug_print(DWORD code, DWORD count, const ULONG_PTR *arguments) {
+  EXCEPTION_REGISTRATION_RECORD **list = (EXCEPTION_REGISTRATION_RECORD **)NtCurrentTeb();      /* (NT_TIB.ExceptionList, at fs:0) */
+  DebugPrintGuard guard;
+  guard.record.Prev = *list;
+  guard.record.Handler = debug_print_handler;
+  guard.code = code;
+  if (__builtin_setjmp(guard.jump)) {
+    *list = guard.record.Prev;
+    return FALSE;
+  }
+  *list = &guard.record;
+  RaiseException(code, 0, count, arguments);
+  *list = guard.record.Prev;
+  return TRUE;
+}
+#endif
 EXPORT void WINAPI OutputDebugStringA(LPCSTR s) {
-  if (!s || !NtCurrentPeb()->BeingDebugged) return;
-  EXCEPTION_RECORD record;
-  memset(&record, 0, sizeof(record));
-  record.ExceptionCode = 0x40010006u;
-  record.NumberParameters = 2;
-  record.ExceptionInformation[0] = strlen(s) + 1;
-  record.ExceptionInformation[1] = (ULONG_PTR)s;
-  NtTcosDebugException(&record, TRUE, NULL);
+  if (!s) s = "";
+  ULONG_PTR arguments[2] = {strlen(s) + 1, (ULONG_PTR)s};
+  /* (whether a debugger took it or not, there is no system-wide DBWIN monitor to hand the text to) */
+  (void)raise_debug_print(DBG_PRINTEXCEPTION_C_, 2, arguments);
 }
 EXPORT void WINAPI OutputDebugStringW(LPCWSTR s) {
-  if (!s || !NtCurrentPeb()->BeingDebugged) return;
-  char text[1024];
-  const int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, text, sizeof(text), NULL, NULL);
-  if (n > 0) OutputDebugStringA(text); else { text[sizeof(text) - 1] = 0; OutputDebugStringA(text); }
+  if (!s) s = L"";
+  const int bytes = WideCharToMultiByte(CP_ACP, 0, s, -1, NULL, 0, NULL, NULL);
+  char *text = bytes > 0 ? (char *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)bytes) : NULL;
+  if (!text) return;      /* (as Windows: no ANSI copy, nothing to say) */
+  WideCharToMultiByte(CP_ACP, 0, s, -1, text, bytes, NULL, NULL);
+  ULONG_PTR arguments[4] = {wcslen(s) + 1, (ULONG_PTR)s, strlen(text) + 1, (ULONG_PTR)text};
+  /* A debugger that waits with WaitForDebugEventEx takes the UTF-16 text; one that uses WaitForDebugEvent passes it on, and gets the ANSI text after. */
+  if (!raise_debug_print(DBG_PRINTEXCEPTION_WIDE_C_, 4, arguments)) OutputDebugStringA(text);
+  HeapFree(GetProcessHeap(), 0, text);
 }
 IMPORT NTSTATUS NTAPI RtlSetThreadErrorMode(ULONG, ULONG *);
 IMPORT ULONG NTAPI RtlGetThreadErrorMode(void);

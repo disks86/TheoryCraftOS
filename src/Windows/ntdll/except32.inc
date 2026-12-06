@@ -24,37 +24,9 @@
 EXPORT void NTAPI RtlRaiseException(EXCEPTION_RECORD *record);
 EXPORT void NTAPI RtlExitUserThread(NTSTATUS);
 
-#define MAX_VECTORED 32
-static struct { LONG (WINAPI *handler)(PEXCEPTION_POINTERS); } g_vectored[MAX_VECTORED], g_continue_handlers[MAX_VECTORED];
+#include "vectored.inc"
 static LPTOP_LEVEL_EXCEPTION_FILTER g_unhandled_filter;
 static LONG (WINAPI *g_unhandled_hook)(PEXCEPTION_POINTERS);
-
-static PVOID add_handler(void *table_arg, ULONG first, PVOID handler) {
-  __typeof__(g_vectored[0]) *table = table_arg;
-  if (!handler) return NULL;
-  if (first) {
-    if (table[MAX_VECTORED - 1].handler) return NULL;
-    for (int i = MAX_VECTORED - 1; i > 0; --i) table[i] = table[i - 1];
-    table[0].handler = handler;
-    return handler;
-  }
-  for (int i = 0; i < MAX_VECTORED; ++i) if (!table[i].handler) { table[i].handler = handler; return handler; }
-  return NULL;
-}
-static ULONG remove_handler(void *table_arg, PVOID cookie) {
-  __typeof__(g_vectored[0]) *table = table_arg;
-  for (int i = 0; i < MAX_VECTORED; ++i) {
-    if ((PVOID)table[i].handler != cookie) continue;
-    for (int k = i; k < MAX_VECTORED - 1; ++k) table[k] = table[k + 1];
-    table[MAX_VECTORED - 1].handler = NULL;
-    return 1;
-  }
-  return 0;
-}
-EXPORT PVOID NTAPI RtlAddVectoredExceptionHandler(ULONG first, PVOID handler) { return add_handler(g_vectored, first, handler); }
-EXPORT ULONG NTAPI RtlRemoveVectoredExceptionHandler(PVOID cookie) { return remove_handler(g_vectored, cookie); }
-EXPORT PVOID NTAPI RtlAddVectoredContinueHandler(ULONG first, PVOID handler) { return add_handler(g_continue_handlers, first, handler); }
-EXPORT ULONG NTAPI RtlRemoveVectoredContinueHandler(PVOID cookie) { return remove_handler(g_continue_handlers, cookie); }
 EXPORT void NTAPI RtlTcosSetUnhandledExceptionHook(LONG (WINAPI *hook)(PEXCEPTION_POINTERS)) { g_unhandled_hook = hook; }
 EXPORT LPTOP_LEVEL_EXCEPTION_FILTER NTAPI RtlSetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_FILTER filter) {
   const LPTOP_LEVEL_EXCEPTION_FILTER old = g_unhandled_filter;
@@ -80,7 +52,8 @@ static BOOL debugger_handled(EXCEPTION_RECORD *record, CONTEXT *context, BOOLEAN
 
 /* ---- the services that take a CONTEXT: the kernel reads and writes the i386 layout for a 32-bit program (src/Process/WindowsException.cpp) ---------- */
 EXPORT NTSTATUS NTAPI NtContinue(CONTEXT *context, BOOLEAN test_alert) {
-  const ULONG64 v[4] = {WOW_POINTER(context), test_alert, 0, 0};
+  if (test_alert) run_apcs();      /* (TestAlert: the APCs queued for the thread run first, as NtTestAlert) */
+  const ULONG64 v[4] = {WOW_POINTER(context), 0, 0, 0};
   return wow_service(NT_SERVICE_NtContinue, v);
 }
 EXPORT NTSTATUS NTAPI NtGetContextThread(HANDLE thread, CONTEXT *context) {
@@ -202,11 +175,16 @@ static void raise_with_cause(NTSTATUS status, EXCEPTION_RECORD *cause) {
   RtlRaiseException(&record);
 }
 
-/* The vectored handlers, then the handlers of the frames. TRUE if one of them wants the program to go on where it was (with the context as it now is). */
+/* The vectored handlers, then the handlers of the frames. TRUE if one of them wants the program to go on where it was (with the context as it now is); the vectored
+ * continue handlers see such an exception just before the thread goes on. */
+static BOOLEAN dispatch_to_handlers(EXCEPTION_RECORD *record, CONTEXT *context);
 EXPORT BOOLEAN NTAPI RtlDispatchException(EXCEPTION_RECORD *record, CONTEXT *context) {
-  EXCEPTION_POINTERS pointers = {record, context};
-  for (int i = 0; i < MAX_VECTORED && g_vectored[i].handler; ++i)
-    if (g_vectored[i].handler(&pointers) == EXCEPTION_CONTINUE_EXECUTION) return TRUE;
+  if (!dispatch_to_handlers(record, context)) return FALSE;
+  vectored_call(&g_vectored_continue_list, record, context);
+  return TRUE;
+}
+static BOOLEAN dispatch_to_handlers(EXCEPTION_RECORD *record, CONTEXT *context) {
+  if (vectored_call(&g_vectored_exception_list, record, context) == EXCEPTION_CONTINUE_EXECUTION) return TRUE;
   EXCEPTION_REGISTRATION_RECORD *nested = NULL;
   for (EXCEPTION_REGISTRATION_RECORD *frame = chain_head(); frame != EXCEPTION_CHAIN_END; frame = frame->Prev) {
     if (!frame_is_sound(frame)) { record->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
@@ -232,10 +210,11 @@ EXPORT BOOLEAN NTAPI RtlDispatchException(EXCEPTION_RECORD *record, CONTEXT *con
 /* Nobody handled it: the top-level filter gets its say, then the process ends with the exception's code. */
 static __attribute__((noreturn, noinline)) void unhandled_exception(EXCEPTION_RECORD *record, CONTEXT *context) {
   EXCEPTION_POINTERS pointers = {record, context};
-  if (g_unhandled_hook) {
-    if (g_unhandled_hook(&pointers) == EXCEPTION_CONTINUE_EXECUTION) NtContinue(context, FALSE);
-  } else if (g_unhandled_filter) {
+  /* The filter RtlSetUnhandledExceptionFilter set takes the place of kernel32's UnhandledExceptionFilter, as on Windows (where kernel32 sets its own that way). */
+  if (g_unhandled_filter) {
     if (g_unhandled_filter(&pointers) == EXCEPTION_CONTINUE_EXECUTION) NtContinue(context, FALSE);
+  } else if (g_unhandled_hook) {
+    if (g_unhandled_hook(&pointers) == EXCEPTION_CONTINUE_EXECUTION) NtContinue(context, FALSE);
   }
   raise_exception_final(record, context);
   for (;;) NtTerminateProcess(NtCurrentProcess(), (NTSTATUS)record->ExceptionCode);
@@ -244,6 +223,11 @@ static __attribute__((noreturn, noinline)) void unhandled_exception(EXCEPTION_RE
 /* The kernel starts the thread here when the program faults: on the stack are the record's and the CONTEXT's addresses, as a call's arguments without
  * the return address (src/Process/WindowsException.cpp). */
 __attribute__((noreturn, noinline, used)) void __cdecl tcos_dispatch_exception(EXCEPTION_RECORD *record, CONTEXT *context) {
+  if (record->ExceptionCode == 0xC0000409u /* STATUS_STACK_BUFFER_OVERRUN */ && (record->ExceptionFlags & EXCEPTION_NONCONTINUABLE)) {
+    /* __fastfail (INT 29): no handler and no filter sees it - a debugger has it as a second chance - and the process ends. */
+    raise_exception_final(record, context);
+    for (;;) NtTerminateProcess(NtCurrentProcess(), (NTSTATUS)record->ExceptionCode);
+  }
   if (debugger_handled(record, context, TRUE)) NtContinue(context, FALSE);
   if (RtlDispatchException(record, context)) NtContinue(context, FALSE);
   unhandled_exception(record, context);

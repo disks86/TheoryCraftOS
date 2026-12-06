@@ -96,13 +96,40 @@ uint32_t nt_tcos_wrapped(Process& process, const SyscallRequest& r) {
   return kStatusSuccess;
 }
 
-// NtRaiseException(PEXCEPTION_RECORD, PCONTEXT, BOOLEAN FirstChance) as the kernel sees it: ntdll looks for handlers itself, so a call that gets here is the last chance. The
-// process ends with the exception code as its exit code.
+// NtRaiseException(PEXCEPTION_RECORD, PCONTEXT, BOOLEAN FirstChance). The first chance goes to the program's KiUserExceptionDispatcher, which tells the debugger and
+// looks for handlers; the last chance (nobody handled it) ends the process with the exception code as its exit code.
 uint32_t nt_raise_exception_final(Process& process, const SyscallRequest& r) {
+  if ((r.args[2] & 0xFF) != 0 && process.exception_dispatcher() != 0 && process.runtime()) {      // the first chance: to KiUserExceptionDispatcher, as Windows does
+    X86Context current;
+    if (!process.runtime()->get_context(process.runtime()->current_thread_id(), &current)) [[unlikely]] return 0xC0000001u;
+    uint64_t entry_at = 0;
+    if (const uint32_t status = raise_exception_first_chance(process, r.args[0], r.args[1], current, &entry_at)) [[unlikely]] return status;
+    process.request_context_restore(entry_at);
+    return kStatusSuccess;
+  }
   uint8_t code[4];
   if (!process.read_user(r.args[0], ByteView(code))) return kStatusAccessViolation;
   process.terminate(uint32_t(code[0]) | uint32_t(code[1]) << 8 | uint32_t(code[2]) << 16 | uint32_t(code[3]) << 24);
   return kStatusSuccess;
+}
+
+// NtClose(Handle). The pseudo handles (-1 the process, -2 the thread, -4..-6 its tokens: what NtCurrentProcess() and the like give) close as nothing, with success,
+// as on Windows 10 and later. Closing what is not a handle (not NULL, which is never one) in a process a debugger is attached to raises STATUS_INVALID_HANDLE in
+// the thread first, as Windows does (KeRaiseUserException): the debugger, then the handlers see it, and if it is continued NtClose returns STATUS_INVALID_HANDLE.
+uint32_t nt_close_raising(Process& process, const SyscallRequest& r) {
+  const int64_t value = process.arch() == UserArch::X86_32 ? int64_t(int32_t(uint32_t(r.args[0]))) : int64_t(r.args[0]);
+  if (value >= -6 && value <= -1) return kStatusSuccess;
+  const uint32_t status = windowsabi::nt_close(process, r);
+  if (status != kStatusInvalidHandle || r.args[0] == 0 || process.exception_dispatcher() == 0 || !process.runtime()) return status;
+  if (windowsabi::debug_object_of(process.id()) == 0) return status;
+  X86Context current;
+  if (!process.runtime()->get_context(process.runtime()->current_thread_id(), &current)) [[unlikely]] return status;
+  ExceptionInfo info;
+  info.code = kStatusInvalidHandle;
+  uint64_t entry_at = 0;
+  if (raise_service_exception(process, current, info, status, &entry_at) != kStatusSuccess) [[unlikely]] return status;
+  process.request_context_restore(entry_at);
+  return status;
 }
 
 // NtDelayExecution(BOOLEAN Alertable, PLARGE_INTEGER DelayInterval): negative = relative, in 100 ns units; positive = an absolute system time.
@@ -252,7 +279,7 @@ class WindowsSyscalls final : public ISyscallInterface {
       case WindowsSyscallNumber::NtQueryIoCompletion: return windowsabi::nt_query_io_completion(process, r);
       case WindowsSyscallNumber::NtReadFile: windowsabi::note_read_buffer(process, r); return windowsabi::nt_read_file(process, r);
       case WindowsSyscallNumber::NtWriteFile: return windowsabi::nt_write_file(process, r);
-      case WindowsSyscallNumber::NtClose: return windowsabi::nt_close(process, r);
+      case WindowsSyscallNumber::NtClose: return nt_close_raising(process, r);
       case WindowsSyscallNumber::NtCreateFile: return windowsabi::nt_create_file(process, r);
       case WindowsSyscallNumber::NtOpenFile: return windowsabi::nt_open_file(process, r);
       case WindowsSyscallNumber::NtQueryInformationFile: return windowsabi::nt_query_information_file(process, r);

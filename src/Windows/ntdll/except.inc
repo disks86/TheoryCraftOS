@@ -38,10 +38,18 @@ typedef struct { BYTE VersionFlags, SizeOfProlog, CountOfCodes, FrameRegOffset; 
 typedef EXCEPTION_DISPOSITION (*LANGUAGE_HANDLER)(EXCEPTION_RECORD *, PVOID, CONTEXT *, DISPATCHER_CONTEXT *);
 typedef LONG (NTAPI *VECTORED_HANDLER)(PEXCEPTION_POINTERS);
 
-NT_SERVICE(NtContinue);
-__asm__(".text\n.globl KiRaiseExceptionSecondChance\nKiRaiseExceptionSecondChance:\n mov %rcx, %r10\n mov $" _STR(NT_SERVICE_NtRaiseException) ", %eax\n syscall\n ret\n");
+/* NtContinue(Context, TestAlert): the stub is a wrapped one - with TestAlert the APCs queued for the thread run first (as NtTestAlert), then the kernel loads the
+ * CONTEXT. */
+NT_SERVICE_RAW(NtContinue);
+NT_SERVICE_WRAPPED(NtContinue);
+NTSTATUS NTAPI RawNtContinue(CONTEXT *, BOOLEAN);
+NTSTATUS NTAPI TcosWrappedNtContinue(CONTEXT *context, BOOLEAN test_alert) {
+  if (test_alert) run_apcs();
+  return RawNtContinue(context, FALSE);
+}
+__asm__(".text\n.globl RawNtRaiseException\nRawNtRaiseException:\n mov %rcx, %r10\n mov $" _STR(NT_SERVICE_NtRaiseException) ", %eax\n syscall\n ret\n");
 IMPORT NTSTATUS NTAPI NtContinue(CONTEXT *, BOOLEAN);
-IMPORT NTSTATUS NTAPI KiRaiseExceptionSecondChance(EXCEPTION_RECORD *, CONTEXT *, BOOLEAN);
+IMPORT NTSTATUS NTAPI RawNtRaiseException(EXCEPTION_RECORD *, CONTEXT *, BOOLEAN);
 
 EXPORT void NTAPI RtlRaiseException(EXCEPTION_RECORD *record);
 EXPORT void NTAPI RtlExitUserThread(NTSTATUS);
@@ -505,47 +513,8 @@ EXPORT void NTAPI RtlRestoreContext(CONTEXT *context, EXCEPTION_RECORD *record) 
 
 /* ---- vectored handlers and the top-level filter ----------------------------------------------------------------------------------------------------------- */
 
-static VECTORED_HANDLER g_vectored[16];
+#include "vectored.inc"
 static LPTOP_LEVEL_EXCEPTION_FILTER g_top_level_filter;
-
-EXPORT PVOID NTAPI RtlAddVectoredExceptionHandler(ULONG first, PVOID handler_arg) {
-  VECTORED_HANDLER handler = (VECTORED_HANDLER)handler_arg;
-  unsigned n = 0;
-  while (n < 16 && g_vectored[n]) ++n;
-  if (n == 16 || !handler) return NULL;
-  if (first) for (unsigned i = n; i > 0; --i) g_vectored[i] = g_vectored[i - 1];
-  g_vectored[first ? 0 : n] = handler;
-  return (PVOID)handler;
-}
-EXPORT ULONG NTAPI RtlRemoveVectoredExceptionHandler(PVOID cookie) {
-  for (unsigned i = 0; i < 16; ++i) {
-    if (g_vectored[i] != (VECTORED_HANDLER)cookie) continue;
-    for (unsigned j = i; j < 15; ++j) g_vectored[j] = g_vectored[j + 1];
-    g_vectored[15] = NULL;
-    return 1;
-  }
-  return 0;
-}
-/* The continue handlers see an exception that was handled, just before the thread goes on (their answer does not change that). */
-static VECTORED_HANDLER g_continue_handlers[16];
-EXPORT PVOID NTAPI RtlAddVectoredContinueHandler(ULONG first, PVOID handler_arg) {
-  VECTORED_HANDLER handler = (VECTORED_HANDLER)handler_arg;
-  unsigned n = 0;
-  while (n < 16 && g_continue_handlers[n]) ++n;
-  if (n == 16 || !handler) return NULL;
-  if (first) for (unsigned i = n; i > 0; --i) g_continue_handlers[i] = g_continue_handlers[i - 1];
-  g_continue_handlers[first ? 0 : n] = handler;
-  return (PVOID)handler;
-}
-EXPORT ULONG NTAPI RtlRemoveVectoredContinueHandler(PVOID cookie) {
-  for (unsigned i = 0; i < 16; ++i) {
-    if (g_continue_handlers[i] != (VECTORED_HANDLER)cookie) continue;
-    for (unsigned j = i; j < 15; ++j) g_continue_handlers[j] = g_continue_handlers[j + 1];
-    g_continue_handlers[15] = NULL;
-    return 1;
-  }
-  return 0;
-}
 /* kernel32's UnhandledExceptionFilter (which calls the top-level filter and starts the AeDebug debugger) takes the place of the bare top-level filter once it is loaded. */
 static LONG (WINAPI *g_unhandled_hook)(PEXCEPTION_POINTERS);
 EXPORT void NTAPI RtlTcosSetUnhandledExceptionHook(LONG (WINAPI *hook)(PEXCEPTION_POINTERS)) { g_unhandled_hook = hook; }
@@ -561,16 +530,13 @@ EXPORT LPTOP_LEVEL_EXCEPTION_FILTER NTAPI RtlSetUnhandledExceptionFilter(LPTOP_L
 static BOOLEAN dispatch_exception(EXCEPTION_RECORD *record, CONTEXT *context);
 EXPORT BOOLEAN NTAPI RtlDispatchException(EXCEPTION_RECORD *record, CONTEXT *context) {
   if (!dispatch_exception(record, context)) return FALSE;
-  EXCEPTION_POINTERS pointers = {record, context};
-  for (unsigned i = 0; i < 16 && g_continue_handlers[i]; ++i) g_continue_handlers[i](&pointers);
+  vectored_call(&g_vectored_continue_list, record, context);
   return TRUE;
 }
 static BOOLEAN dispatch_exception(EXCEPTION_RECORD *record, CONTEXT *context) {
-  EXCEPTION_POINTERS pointers = {record, context};
-  for (unsigned i = 0; i < 16 && g_vectored[i]; ++i) {
-    if (g_vectored[i](&pointers) == EXCEPTION_CONTINUE_EXECUTION) return TRUE;
-  }
+  if (vectored_call(&g_vectored_exception_list, record, context) == EXCEPTION_CONTINUE_EXECUTION) return TRUE;
   CONTEXT current = *context, own;
+  current.ContextFlags &= ~(DWORD)0x40;      /* (the unwound contexts are CONTEXTs alone: no CONTEXT_EX and extended state follow them) */
   DISPATCHER_CONTEXT dc;
   EXCEPTION_RECORD again;
   for (unsigned depth = 0; depth < MAX_FRAMES && current.Rip != 0; ++depth) {
@@ -617,12 +583,27 @@ static void report_unhandled(const EXCEPTION_RECORD *record) {
 /* ---- the debugger ------------------------------------------------------------------------------------------------------------------------------------------ */
 
 #define DBG_CONTINUE_STATUS ((NTSTATUS)0x00010002)
+#define DBG_EXCEPTION_HANDLED_STATUS ((NTSTATUS)0x00010001)
 static BOOL being_debugged(void) { return NtCurrentPeb()->BeingDebugged != 0; }
 /* The debugger attached to the process (if any) is told about the exception and answers: TRUE if it handled it (the program goes on where the context says; a breakpoint
  * the kernel reported at the int3 itself is stepped over, as the processor does after one). */
 static BOOL debugger_handled(EXCEPTION_RECORD *record, CONTEXT *context, BOOLEAN first_chance) {
   if (!being_debugged()) return FALSE;
-  if (NtTcosDebugException(record, first_chance, context) != DBG_CONTINUE_STATUS) return FALSE;
+  /* The debugger reads (GetThreadContext) and may change a copy of the context, with its CONTEXT_EX and XSTATE where it has them: what it sets takes effect if it
+   * continues the thread (it goes on from the copy here), not for the handlers if it passes the exception on - as on Windows. The copy keeps the context's place
+   * within 64 bytes, so that its XSTATE stays aligned. */
+  BYTE buffer[sizeof(CONTEXT) + 0x20 + 64 + 3072 + 64] __attribute__((aligned(64)));
+  ULONG length = sizeof(CONTEXT);
+  const ULONG all_length = ((const ULONG *)(context + 1))[1];      /* CONTEXT_EX.All.Length: from the CONTEXT to the end of the XSTATE */
+  if ((context->ContextFlags & 0x40 /* CONTEXT_XSTATE */) && all_length >= sizeof(CONTEXT) && all_length <= sizeof(buffer) - 64) length = all_length;
+  CONTEXT *seen = (CONTEXT *)(buffer + ((ULONG_PTR)context & 63));
+  memcpy(seen, context, length);
+  if (length == sizeof(CONTEXT)) seen->ContextFlags &= ~(DWORD)0x40;
+  /* DBG_CONTINUE and DBG_EXCEPTION_HANDLED both end the dispatch: the thread goes on (as Windows' KiDispatchException does for either); DBG_EXCEPTION_NOT_HANDLED
+   * passes the exception on to the handlers. */
+  const NTSTATUS answer = NtTcosDebugException(record, first_chance, seen);
+  if (answer != DBG_CONTINUE_STATUS && answer != DBG_EXCEPTION_HANDLED_STATUS) return FALSE;
+  NtContinue(seen, FALSE);
   return TRUE;
 }
 
@@ -630,26 +611,45 @@ static BOOL debugger_handled(EXCEPTION_RECORD *record, CONTEXT *context, BOOLEAN
 #define TEB_REMOTE_BREAK(teb) (*(BYTE *)((BYTE *)(teb) + 0x1668))      /* set in the thread DbgUiIssueRemoteBreakin makes */
 static __attribute__((noreturn, noinline)) void unhandled_exception(EXCEPTION_RECORD *record, CONTEXT *context) {
   if (TEB_REMOTE_BREAK(NtCurrentTeb()) == 1) RtlExitUserThread(0);      /* (DbgUiRemoteBreakin ignores a breakpoint nobody handled) */
-  if (TEB_REMOTE_BREAK(NtCurrentTeb()) == 2) { TEB_REMOTE_BREAK(NtCurrentTeb()) = 0; NtContinue(context, FALSE); }      /* (so does the first breakpoint of a program) */
-  if (debugger_handled(record, context, FALSE)) NtContinue(context, FALSE);
+  if (TEB_REMOTE_BREAK(NtCurrentTeb()) == 2) {      /* (so does the first breakpoint of a program: it goes on after the int3, as Windows' __except around it does) */
+    TEB_REMOTE_BREAK(NtCurrentTeb()) = 0;
+    if (record->ExceptionCode == 0x80000003u /* STATUS_BREAKPOINT */) context->Rip++;
+    NtContinue(context, FALSE);
+  }
   if (g_init_guard && g_init_guard_teb == NtCurrentTeb()) __builtin_longjmp(g_init_guard, 1);      /* (a library's entry point failed: see call_library_entry) */
   EXCEPTION_POINTERS pointers = {record, context};
-  if (g_unhandled_hook) {
-    if (g_unhandled_hook(&pointers) == EXCEPTION_CONTINUE_EXECUTION) NtContinue(context, FALSE);
-    if (debugger_handled(record, context, FALSE)) NtContinue(context, FALSE);      /* (a post-mortem debugger attached meanwhile) */
-  } else if (g_top_level_filter) {
+  /* The filter RtlSetUnhandledExceptionFilter set takes the place of kernel32's UnhandledExceptionFilter, as on Windows (where kernel32 sets its own that way). */
+  if (g_top_level_filter) {
     if (g_top_level_filter(&pointers) == EXCEPTION_CONTINUE_EXECUTION) NtContinue(context, FALSE);
+  } else if (g_unhandled_hook) {
+    if (g_unhandled_hook(&pointers) == EXCEPTION_CONTINUE_EXECUTION) NtContinue(context, FALSE);
   }
+  /* Then the debugger's second chance (kernel32's filter leaves it to one that is attached, or that it started post mortem), as on Windows, where the filter is a
+   * handler of the thread's first frame. */
+  if (debugger_handled(record, context, FALSE)) NtContinue(context, FALSE);
   report_unhandled(record);
-  KiRaiseExceptionSecondChance(record, context, FALSE);
+  RawNtRaiseException(record, context, FALSE);
   RtlExitUserProcess((NTSTATUS)record->ExceptionCode);
   for (;;) {}
 }
 
-/* The kernel starts the thread here when the program faults (see src/Process/WindowsException.hpp): rsp is at a machine frame, rcx the record, rdx the CONTEXT. The machine
- * frame is what lets the unwinder get from the handlers' frames to the faulting instruction (UWOP_PUSH_MACHFRAME, .seh_pushframe). */
+/* The kernel starts the thread here when the program faults (see dispatch_exception in src/Process/WindowsException.cpp), with Windows' layout at rsp: the CONTEXT,
+ * its CONTEXT_EX at 0x4D0 (and the XSTATE it points to at 0x5C0), the EXCEPTION_RECORD at 0x4F0 and the machine frame at 0x590. The machine frame is what lets the
+ * unwinder get from the handlers' frames to the faulting instruction (UWOP_PUSH_MACHFRAME, .seh_pushframe); the non-volatile registers come from the CONTEXT.
+ * The record and the CONTEXT are found from rsp alone (a program that hooks this function enters it with other registers). */
 __attribute__((noreturn, noinline)) void tcos_dispatch_exception(EXCEPTION_RECORD *record, CONTEXT *context) {
+  if (record->ExceptionCode == 0xC0000409u /* STATUS_STACK_BUFFER_OVERRUN */ && (record->ExceptionFlags & EXCEPTION_NONCONTINUABLE)) {
+    /* __fastfail (INT 29): the process is in a state nothing may run in. No handler and no filter sees it - a debugger has it as a second chance - and it ends. */
+    if (debugger_handled(record, context, FALSE)) NtContinue(context, FALSE);
+    RawNtRaiseException(record, context, FALSE);
+    RtlExitUserProcess((NTSTATUS)record->ExceptionCode);
+  }
+  /* The kernel gives a breakpoint's CONTEXT a byte back from where the thread would go on - at an INT3, as on Windows, which is what the handlers see (one that goes
+   * on steps over it). The debugger's first chance has it where the thread would go on, as Wine shows it. */
+  const BOOL breakpoint = record->ExceptionCode == 0x80000003u /* STATUS_BREAKPOINT */;
+  if (breakpoint) context->Rip++;
   if (debugger_handled(record, context, TRUE)) NtContinue(context, FALSE);
+  if (breakpoint) context->Rip--;
   if (RtlDispatchException(record, context)) NtContinue(context, FALSE);
   unhandled_exception(record, context);
 }
@@ -659,9 +659,19 @@ __asm__(
     ".seh_proc KiUserExceptionDispatcher\n"
     "KiUserExceptionDispatcher:\n"
     "  .seh_pushframe\n"
-    "  subq $0x20, %rsp\n"
-    "  .seh_stackalloc 0x20\n"
+    "  .seh_stackalloc 0x590\n"
+    "  .seh_savereg %rbx, 0x90\n"
+    "  .seh_savereg %rbp, 0xa0\n"
+    "  .seh_savereg %rsi, 0xa8\n"
+    "  .seh_savereg %rdi, 0xb0\n"
+    "  .seh_savereg %r12, 0xd8\n"
+    "  .seh_savereg %r13, 0xe0\n"
+    "  .seh_savereg %r14, 0xe8\n"
+    "  .seh_savereg %r15, 0xf0\n"
     "  .seh_endprologue\n"
+    "  cld\n"
+    "  movq %rsp, %rdx\n"           /* the CONTEXT */
+    "  leaq 0x4f0(%rsp), %rcx\n"    /* the EXCEPTION_RECORD */
     "  call tcos_dispatch_exception\n"
     "  int3\n"
     "  .seh_endproc\n"
@@ -675,7 +685,7 @@ EXPORT void NTAPI RtlRaiseException(EXCEPTION_RECORD *record) {
   unwind_step(UNW_FLAG_NHANDLER, &dc, &context);
   context.ContextFlags &= ~(DWORD)CONTEXT_UNWOUND_TO_CALL;
   record->ExceptionAddress = (PVOID)context.Rip;
-  if (debugger_handled(record, &context, TRUE)) NtContinue(&context, FALSE);
+  if (being_debugged()) RawNtRaiseException(record, &context, TRUE);      /* (as Windows: with a debugger, the kernel raises it - it comes back at KiUserExceptionDispatcher) */
   if (RtlDispatchException(record, &context)) NtContinue(&context, FALSE);
   unhandled_exception(record, &context);
 }
@@ -683,10 +693,9 @@ EXPORT void NTAPI RtlRaiseStatus(NTSTATUS status) {
   EXCEPTION_RECORD record = {(DWORD)status, EXCEPTION_NONCONTINUABLE, NULL, NULL, 0, {0}};
   RtlRaiseException(&record);
 }
+/* NtRaiseException is the kernel's: the first chance comes back at KiUserExceptionDispatcher (the debugger, then the handlers), the last one ends the process. */
 EXPORT NTSTATUS NTAPI NtRaiseException(EXCEPTION_RECORD *record, CONTEXT *context, BOOLEAN first_chance) {
-  if (first_chance && debugger_handled(record, context, TRUE)) return NtContinue(context, FALSE);
-  if (first_chance && RtlDispatchException(record, context)) return NtContinue(context, FALSE);
-  return KiRaiseExceptionSecondChance(record, context, FALSE);
+  return RawNtRaiseException(record, context, first_chance);
 }
 
 /* ---- unwinding to a frame ----------------------------------------------------------------------------------------------------------------------------------- */

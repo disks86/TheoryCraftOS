@@ -216,7 +216,14 @@ class EmulatedProcess final : public process::IProcessRuntime {
     const GuestFault& fault = cpu.fault();
     if (fault.vector == 3) at.rip = fault.pc + 1;      // (the breakpoint is reported after the INT3, as the CPU does; fault_to_exception moves it back)
     process::ExceptionInfo info;
-    if (!process::fault_to_exception(fault.vector, fault.error, fault.address, &at, &info)) return false;
+    uint8_t code[16];
+    size_t code_length = 0;      // (a general-protection fault: the instruction tells what it was. As much of it as can be read)
+    if (fault.vector == 13 && fault.error == 0) {
+      while (code_length < sizeof code && process_->read_user(at.rip + code_length, ByteView(code).subview(code_length, 1))) ++code_length;
+    }
+    if (!process::fault_to_exception(fault.vector, fault.error, fault.address, &at, &info, ConstByteView(code).first(code_length),
+                                     process_->arch() == process::UserArch::X86_32))
+      return false;
     if (!process::dispatch_exception(*process_, at, info, process_->exception_dispatcher(), &entry)) return false;
     return cpu.set_x86_context(entry);
   }

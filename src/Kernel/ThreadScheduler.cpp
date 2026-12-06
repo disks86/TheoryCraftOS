@@ -774,6 +774,16 @@ Frame* reschedule(Frame* frame, Core* c, bool voluntary) {
     if (prev->xstate) __asm__ volatile("xsave64 %0" : "=m"(*prev->xstate) : "a"(low), "d"(high) : "memory");
     if (next->xstate) __asm__ volatile("xrstor64 %0" ::"m"(*next->xstate), "a"(low), "d"(high) : "memory");
   }
+  if (next != prev && ((prev->debug.control | next->debug.control) & kDr7Enables)) {      // the hardware breakpoints go with their thread
+    __asm__ volatile("mov %0, %%dr7" ::"r"(uint64_t{0x400}));
+    if (next->debug.control & kDr7Enables) {
+      __asm__ volatile("mov %0, %%dr0" ::"r"(next->debug.address[0]));
+      __asm__ volatile("mov %0, %%dr1" ::"r"(next->debug.address[1]));
+      __asm__ volatile("mov %0, %%dr2" ::"r"(next->debug.address[2]));
+      __asm__ volatile("mov %0, %%dr3" ::"r"(next->debug.address[3]));
+      __asm__ volatile("mov %0, %%dr7" ::"r"(next->debug.control | 0x400));
+    }
+  }
   if (next->user_cr3) {
     wrmsr(kMsrKernelGsBase, next->user_gs);
     load_user_fs(c->user, next->user_fs_selector, next->user_fs);
@@ -1788,6 +1798,84 @@ uint64_t enable_extended_state() {
 #else
   return 0;
 #endif
+}
+
+uint64_t extended_state_mask() { return __atomic_load_n(&g_xstate_mask, __ATOMIC_ACQUIRE); }
+uint64_t extended_state_bytes() { return __atomic_load_n(&g_xstate_bytes, __ATOMIC_ACQUIRE); }
+
+namespace {
+// Whether the calling core has XSAVE on and `area` can take a save area (64-byte aligned, long enough).
+bool extended_area_usable(ByteView area) {
+#if defined(__x86_64__)
+  const uint64_t mask = extended_state_mask();
+  const uint32_t core = current_core();
+  if (!mask || core >= 128 || !(__atomic_load_n(&g_xstate_cores[core / 64], __ATOMIC_ACQUIRE) >> (core % 64) & 1)) return false;
+  return area.size() >= extended_state_bytes() && (reinterpret_cast<uintptr_t>(area.data()) & 63) == 0;      // (XSAVE faults on an unaligned area)
+#else
+  (void)area;
+  return false;
+#endif
+}
+}  // namespace
+
+DebugRegisters debug_registers() { return current_thread()->debug; }
+
+void set_debug_registers(const DebugRegisters& registers, uint64_t user_limit) {
+  DebugRegisters sane;
+  for (uint32_t i = 0; i < 4; ++i) sane.address[i] = registers.address[i] < user_limit ? registers.address[i] : 0;
+  sane.status = registers.status;
+  sane.control = registers.control & kDr7UserBits;
+  Thread* self = current_thread();
+#if defined(__x86_64__)
+  const bool was_live = (self->debug.control & kDr7Enables) != 0, live = (sane.control & kDr7Enables) != 0;
+  uint64_t flags = 0;
+  __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");      // (no switch away between the copy and the processor: the switch loads the copy)
+  self->debug = sane;
+  if (was_live || live) {
+    __asm__ volatile("mov %0, %%dr7" ::"r"(uint64_t{0x400}));
+    if (live) {
+      __asm__ volatile("mov %0, %%dr0" ::"r"(sane.address[0]));
+      __asm__ volatile("mov %0, %%dr1" ::"r"(sane.address[1]));
+      __asm__ volatile("mov %0, %%dr2" ::"r"(sane.address[2]));
+      __asm__ volatile("mov %0, %%dr3" ::"r"(sane.address[3]));
+      __asm__ volatile("mov %0, %%dr7" ::"r"(sane.control | 0x400));
+    }
+  }
+  if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
+#else
+  self->debug = sane;
+#endif
+}
+
+uint64_t take_debug_status() {
+#if defined(__x86_64__)
+  uint64_t dr6 = 0;
+  __asm__ volatile("mov %%dr6, %0" : "=r"(dr6));
+  __asm__ volatile("mov %0, %%dr6" ::"r"(uint64_t{0}));
+  return dr6 & 0xE00Fu;
+#else
+  return 0;
+#endif
+}
+
+bool save_extended_state(ByteView area) {
+  if (!extended_area_usable(area)) [[unlikely]] return false;
+#if defined(__x86_64__)
+  const uint64_t mask = extended_state_mask();
+  __asm__ volatile("xsave64 (%0)" ::"r"(area.data()), "a"(static_cast<uint32_t>(mask)), "d"(static_cast<uint32_t>(mask >> 32)) : "memory");
+#endif
+  return true;
+}
+
+bool load_extended_state(ByteView area, uint64_t components) {
+  if (!extended_area_usable(area)) [[unlikely]] return false;
+#if defined(__x86_64__)
+  components &= extended_state_mask();
+  __asm__ volatile("xrstor64 (%0)" ::"r"(area.data()), "a"(static_cast<uint32_t>(components)), "d"(static_cast<uint32_t>(components >> 32)) : "memory");
+#else
+  (void)components;
+#endif
+  return true;
 }
 
 void detach(Thread* t) {

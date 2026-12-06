@@ -352,8 +352,15 @@ class Process {
   // CONTEXT that NtContinue asked for (whoever runs the program loads it into the CPU's registers after the call: take_context_restore()).
   uint64_t exception_dispatcher() const { return exception_dispatcher_; }
   void set_exception_dispatcher(uint64_t address) { exception_dispatcher_ = address; }
-  void request_context_restore(uint64_t address) { context_restore_ = address; context_restore_pending_ = true; }
-  bool take_context_restore(uint64_t* address) { *address = context_restore_; const bool p = context_restore_pending_; context_restore_pending_ = false; return p; }
+  // (`set_context`: NtSetContextThread of the calling thread asked for it, not NtContinue - see trap_at_service_return in Kernel/UserMode.cpp.)
+  void request_context_restore(uint64_t address, bool set_context = false) { context_restore_ = address; context_restore_pending_ = true; context_restore_set_ = set_context; }
+  bool take_context_restore(uint64_t* address, bool* set_context = nullptr) {
+    *address = context_restore_;
+    if (set_context) *set_context = context_restore_set_;
+    const bool p = context_restore_pending_;
+    context_restore_pending_ = false;
+    return p;
+  }
   // NtTcosWrapped: the thread goes on at `address` instead of after the call, with RCX = R10 (its first argument again) and the other registers as they were
   // (whoever runs the program applies it after the call: take_resume_at()).
   void request_resume_at(uint64_t address) { resume_at_ = address; resume_pending_ = true; }
@@ -529,7 +536,7 @@ class Process {
   uint64_t fs_base_ = 0, gs_base_ = 0;
   bool fs_changed_ = false, gs_changed_ = false;
   uint64_t exception_dispatcher_ = 0, context_restore_ = 0;
-  bool context_restore_pending_ = false;
+  bool context_restore_pending_ = false, context_restore_set_ = false;
   uint64_t resume_at_ = 0;
   bool resume_pending_ = false;
   AddressSpace* space_ = nullptr;
