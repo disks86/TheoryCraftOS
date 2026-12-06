@@ -101,21 +101,36 @@ Checks that failed (Wine commit f343ca6), before the implementation of the libra
 | d3d10core d3d10core | not run | 2, then a crash in test_create_rendertarget_view (a buffer's render target view is refused: docs/Direct3D10.md). Without that test it runs to test_cube_maps within the emulator's 1800 s: 448, nearly all drawing of the kernel's gaps - 410 in test_texture (formats), 23 layered rendering (SV_RenderTargetArrayIndex), 12 test_texture1d, cube maps, 1 blend |
 | d3d11 d3d11 (after the Direct3D 10 work) | 41, then the crash at the depth view arrays | 7 (a child process, three texture formats), then a crash at a buffer's render target view (d3d11.c:4398) |
 
-The whole ntdll suite (28 tests, 2026-12-06): every test runs to the end. 0 failed checks in alpc, atom, change, env, error, generated, large_int, path, port, reg,
-rtlbitmap, rtlstr, string, sync, tcos_ntdll, thread, threadpool, time and unwind. The rest:
-- directory 7, and most of file's 151: reparse points. file also has object IDs and committing a reserved section.
-- exception 71:
-  - mingw's startup filter, which continues EXCEPTION_INVALID_HANDLE before UnhandledExceptionFilter runs.
-  - OutputDebugStringA's second exception, which Wine marks todo.
-  - `KiUserApcDispatcher` hooks, nested and collided unwinds, alignment faults (no AC flag), WoW64 child processes, and a few information classes.
-- info 20: the process and thread ids are `(counter << 20) | pid`, so their low bits are not those Windows hands out (632, 667, 722, 741); and ResumeThread counts on debugger attach (2769).
-- om 25: object names longer than 256 bytes; the id scheme.
-- pipe 1 (pipe.c:2654, an access check whose Windows rule is unclear).
-- rtl 3: the id scheme; wintrust without crypt32; kernelbase is an alias of kernel32 rather than a forwarder.
-- virtual 1551: `test_syscall_numbers` wants ntdll's system-call stubs in number order.
-- wow64 1: a view of a 32-bit image in a 64-bit process.
+The whole ntdll suite (28 tests, 2026-12-06, after the gap pass): every test runs to the end. 0 failed checks in every test except:
+- exception 23:
+  - 9 at line 3907: mingw's startup filter, which continues EXCEPTION_INVALID_HANDLE before UnhandledExceptionFilter runs.
+  - 8 at line 9710: OutputDebugStringA's second exception, which Wine marks todo.
+  - 6006: ProcessInstrumentationCallback.
+  - 6232-6236: win32k user callbacks.
+- file 4 (7454-7472): mapping and resizing a SEC_RESERVE section.
+- rtl 2:
+  - 3464: wintrust does not import crypt32.
+  - 3845: kernelbase is an alias of kernel32 rather than the DLL kernel32 forwards to.
 
-kernel32 on the same build: 0 except actctx 2, console 6 and debugger 5 (a 32-bit image view, the same gap as wow64's).
+The gap pass fixed:
+- Reparse points and object IDs. These are stored on the RAM filesystem only; FAT refuses them, as Windows does, and NTFS and Ext do not store them yet.
+- Object names up to the UNICODE_STRING limit.
+- The access check on a further pipe instance.
+- The system-call stub order. Services ntdll implements in C now go through a flagged stub, which costs one extra kernel entry per call.
+- Windows-style process and thread ids: multiples of 4, the main thread with an id of its own, and the low two bits ignored on open.
+- KiUserApcDispatcher frames and special user APCs.
+- Alignment-check faults.
+- DLL load and unload debug events that wait for the debugger.
+- WoW64 breakpoint statuses.
 
-Everything else was measured once and has not been worked on: shlwapi UrlHash/HashData (need Wine's 256-byte table); mpr 211, psapi 123, userenv 68,
+kernel32 on the same build: 0 except:
+- actctx 2: msvcr90 and msvcp90 from WinSxS.
+- debugger 4:
+  - a 32-bit program that makes a window dies at start (1134).
+  - the 64-bit ntdll and wow64 DLLs in WoW64 processes (1257, 1258, 1265).
+- toolhelp 21: these tests now run against a SysWOW64 test program and need the same WoW64 module set and windowed WoW64 programs.
+
+psapi now forwards to kernel32's K32 functions: 84.
+
+Everything else was measured once and has not been worked on: shlwapi UrlHash/HashData (need Wine's 256-byte table); mpr 211, userenv 68,
 secur32 53.
