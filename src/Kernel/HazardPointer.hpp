@@ -20,6 +20,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "Kernel/Interrupts.hpp"
+#include "Utility/CacheLine.hpp"
 
 // Hazard pointers (Michael, 2004): safe memory reclamation for lock-free data structures.
 //
@@ -159,7 +160,7 @@ class HazardDomain {
   uint32_t pending() const { return __atomic_load_n(&retired_, __ATOMIC_RELAXED); }
 
  private:
-  struct alignas(64) Slot {   // (a line of its own: readers on different cores must not share one)
+  struct alignas(kCacheLineBytes) Slot {   // (a line of its own: readers on different cores must not share one)
     const void* hazard = nullptr;
     uint32_t in_use = 0;
   };

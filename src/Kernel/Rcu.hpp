@@ -22,6 +22,7 @@
 #include <type_traits>
 #include "Kernel/Interrupts.hpp"
 #include "Kernel/Thread.hpp"
+#include "Utility/CacheLine.hpp"
 
 // Read-copy-update, shaped after C++26 <rcu> (P2545): readers run inside a read-side critical section and
 // never block or write shared data; a writer publishes a new version of an object, retires the old one, and
@@ -172,7 +173,7 @@ class RcuDomain {
   static constexpr uint32_t kAutoPollThreshold = 32;
   enum class Phase : uint8_t { Idle, FirstFlip, SecondFlip };
 
-  struct alignas(64) Counter {   // (a line of its own: readers and the polling core must not false-share with the other counter)
+  struct alignas(kCacheLineBytes) Counter {   // (a line of its own: readers and the polling core must not false-share with the other counter)
     uint32_t readers = 0;
   };
 
@@ -203,7 +204,7 @@ class RcuDomain {
   }
 
   Counter counters_[kShards][2];
-  alignas(64) uint32_t epoch_ = 0;   // (read by every reader, written only by a grace period: its own line)
+  alignas(kCacheLineBytes) uint32_t epoch_ = 0;   // (read by every reader, written only by a grace period: its own line)
   uint32_t outstanding_ = 0;
   RcuNode* retired_head_ = nullptr;   // lock-free stack of what was retired since the last batch was taken
   // Owned by whoever holds poll_lock_:

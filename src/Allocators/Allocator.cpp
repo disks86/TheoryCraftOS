@@ -17,6 +17,7 @@
  */
 
 #include "Allocators/Allocator.hpp"
+#include "Utility/CacheLine.hpp"
 
 namespace allocators {
 
@@ -68,7 +69,7 @@ uint64_t address_of(const void* p) { return reinterpret_cast<uint64_t>(p); }
 }  // namespace
 
 // The last 64 bytes of every span.
-struct alignas(64) Allocator::Span {
+struct alignas(kCacheLineBytes) Allocator::Span {
   uint64_t magic;
   uint64_t base;          // the first object, which is the span's first frame
   uint32_t size;          // of each object
@@ -92,7 +93,7 @@ struct Allocator::FreeObject {
 };
 
 struct Allocator::Caches {
-  struct alignas(64) Core {
+  struct alignas(kCacheLineBytes) Core {
     FreeObject* cell[2][kClassCount];   // [dma][class]: this core's magazine
   };
   Core cores[PageFrameAllocator::kCoreSlots];

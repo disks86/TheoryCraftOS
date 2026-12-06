@@ -18,6 +18,7 @@
 
 #pragma once
 #include <stdint.h>
+#include "Utility/CacheLine.hpp"
 
 namespace hardware {
 
@@ -25,10 +26,10 @@ namespace hardware {
 // (host tests).
 inline void pi_cache_clean_invalidate(const void* start, uint64_t bytes) {
 #if defined(__aarch64__)
-  constexpr uint64_t kCacheLine = 64;
-  const uint64_t begin = reinterpret_cast<uint64_t>(start) & ~(kCacheLine - 1);
+  // (the Cortex-A53/A72 data lines are 64 bytes, the shared minimum)
+  const uint64_t begin = cache_line_round_down(reinterpret_cast<uint64_t>(start));
   const uint64_t end = reinterpret_cast<uint64_t>(start) + bytes;
-  for (uint64_t line = begin; line < end; line += kCacheLine) __asm__ volatile("dc civac, %0" ::"r"(line) : "memory");
+  for (uint64_t line = begin; line < end; line += kCacheLineBytes) __asm__ volatile("dc civac, %0" ::"r"(line) : "memory");
   __asm__ volatile("dsb sy" ::: "memory");
 #else
   (void)start;

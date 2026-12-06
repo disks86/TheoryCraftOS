@@ -166,9 +166,12 @@ paths (schedulers, allocators, interrupt and syscall paths, page tables, network
 recompiler, rendering); elsewhere, keep the simpler layout.
 
 Lines are 64 bytes on current x86 and most ARM and RISC-V cores, but 128 bytes on some ARM cores (Apple M-series, some Neoverse
-parts), and the adjacent-line prefetcher on x86 effectively pairs lines. Take the size from one shared constant, not a literal `64`
-in each file (`std::hardware_destructive_interference_size` and `std::hardware_constructive_interference_size` where the toolchain
-provides them). Where a padding size must be fixed at compile time for every target, use 128 for separation and 64 for packing.
+parts), and the adjacent-line prefetcher on x86 effectively pairs lines. Take the size from `Utility/CacheLine.hpp`, never a literal
+`64` or `128`: `kCacheLineBytes` (64) to keep data used together in one line and for `static_assert`s that a hot structure fits,
+`kCacheLineSeparation` (128) to keep data written by different cores apart, and `cache_line_round_up`/`cache_line_round_down`.
+Do not use `std::hardware_*_interference_size`: its value differs between compilers and is not ABI stable. An object aligned to
+`kCacheLineSeparation` must live in static storage or in memory allocated with that alignment, since allocator metadata is only
+64-byte aligned.
 
 ### Layout
 

@@ -17,6 +17,7 @@
  */
 
 #include "Allocators/PageFrameAllocator.hpp"
+#include "Utility/CacheLine.hpp"
 
 namespace allocators {
 
@@ -95,7 +96,7 @@ template <class T> T* place(uint64_t address) { return reinterpret_cast<T*>(addr
 
 }  // namespace
 
-struct alignas(64) CoreSlot {
+struct alignas(kCacheLineBytes) CoreSlot {
   uint64_t reservation[2];   // [kind]: see encode()
   uint32_t hint[2];          // the chunk the last allocation of that kind came from
 };
