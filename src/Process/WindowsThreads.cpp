@@ -734,7 +734,10 @@ uint32_t nt_queue_apc_thread_ex(Process& p, const SyscallRequest& r, bool with_f
   if (with_flags && !windowsabi::argument(p, r, 2, &flags)) return kAccessViolation;
   if (!windowsabi::argument(p, r, first, &routine) || !windowsabi::argument(p, r, first + 1, &a1) || !windowsabi::argument(p, r, first + 2, &a2) || !windowsabi::argument(p, r, first + 3, &a3))
     return kAccessViolation;
-  if (flags & ~uint64_t{1}) return 0xC00000EFu;      // STATUS_INVALID_PARAMETER_3
+  // (QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC and QUEUE_USER_APC_CALLBACK_DATA_CONTEXT; NtQueueApcThreadEx's reserve handle 1 is the first of them)
+  constexpr uint64_t kKnownFlags = Process::ThreadRecord::kApcSpecial | Process::ThreadRecord::kApcCallbackDataContext;
+  if (flags & ~kKnownFlags) [[unlikely]] return 0xC00000EFu;      // STATUS_INVALID_PARAMETER_3
+  if (!with_flags && r.args[1] == 1) flags = Process::ThreadRecord::kApcSpecial;
   Process::ThreadRecord* record = thread_of(p, r.args[0]);
   if (!record) return kInvalidHandle;
   const uint64_t reserve_handle = r.args[1];
@@ -747,24 +750,26 @@ uint32_t nt_queue_apc_thread_ex(Process& p, const SyscallRequest& r, bool with_f
   if (record->finished) { if (reserve) reserve_give_back(reserve); return 0xC0000001u; }
   Process::ThreadRecord::Apc apc{routine, a1, a2, a3};
   apc.reserve = reserve;
+  apc.flags = uint32_t(flags);
   if (!Process::queue_apc(*record, apc)) { if (reserve) reserve_give_back(reserve); return kInsufficientResources; }
   if (p.runtime()) p.runtime()->notify();
   if (ObjectManager* objects = system_objects()) objects->notify();
   return kSuccess;
 }
 
-// NtDequeueApc(PVOID Out): takes the oldest APC queued for the calling thread: four 64-bit numbers (routine, argument 1, 2, 3). STATUS_NO_MORE_ENTRIES if there is none. ntdll
-// builds NtTestAlert and the delivery after an alertable wait on it.
+// NtDequeueApc(PVOID Out, ULONG SpecialOnly): takes the APC that runs next for the calling thread - the oldest special user APC, else the oldest (with SpecialOnly, only a
+// special one): five 64-bit numbers (routine, argument 1, 2, 3, the QUEUE_USER_APC_FLAGS it was queued with). STATUS_NO_MORE_ENTRIES if there is none. ntdll delivers
+// the APCs it takes through KiUserApcDispatcher: after an alertable wait, in NtTestAlert, and a special one queued to the calling thread at once.
 uint32_t nt_dequeue_apc(Process& p, const SyscallRequest& r) {
   Process::ThreadRecord* record = thread_of(p, kCurrentThread);
-  if (!record) return kInvalidHandle;
+  if (!record) [[unlikely]] return kInvalidHandle;
   Process::ThreadRecord::Apc apc;
-  if (!Process::take_apc(*record, &apc)) return 0x8000001Au;
-  uint8_t out[32];
-  const uint64_t values[4] = {apc.routine, apc.a1, apc.a2, apc.a3};
-  for (uint32_t v = 0; v < 4; ++v) for (uint32_t b = 0; b < 8; ++b) out[v * 8 + b] = uint8_t(values[v] >> (8 * b));
-  if (!p.write_user(r.args[0], ConstByteView(out, 32))) {
-    Process::queue_apc(*record, apc);      // (it stays queued)
+  if (!Process::take_apc(*record, &apc, (r.args[1] & 0xFFFFFFFFu) != 0)) return 0x8000001Au;
+  uint8_t out[40];
+  const uint64_t values[5] = {apc.routine, apc.a1, apc.a2, apc.a3, apc.flags};
+  for (uint32_t v = 0; v < 5; ++v) for (uint32_t b = 0; b < 8; ++b) out[v * 8 + b] = uint8_t(values[v] >> (8 * b));
+  if (!p.write_user(r.args[0], ConstByteView(out, 40))) [[unlikely]] {
+    Process::untake_apc(*record, apc);      // (it stays queued, where it was)
     return kAccessViolation;
   }
   if (apc.reserve) reserve_give_back(apc.reserve);

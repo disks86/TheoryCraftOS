@@ -433,13 +433,14 @@ EXPORT NTSTATUS NTAPI NtDeleteValueKey(HANDLE a0, PUNICODE_STRING a1) {
   return status;
 }
 EXPORT NTSTATUS NTAPI ZwDeleteValueKey(HANDLE a0, PUNICODE_STRING a1) { return NtDeleteValueKey(a0, a1); }
-EXPORT NTSTATUS NTAPI NtDequeueApc(ULONG64 * a0) {
+EXPORT NTSTATUS NTAPI NtDequeueApc(ULONG64 * a0, ULONG a1) {
   ULONG64 v[4] = {0};
   v[0] = (ULONG64)(ULONG_PTR)a0;
+  v[1] = (ULONG64)(ULONG_PTR)a1;
   const NTSTATUS status = (NTSTATUS)wow_service(NT_SERVICE_NtDequeueApc, v);
   return status;
 }
-EXPORT NTSTATUS NTAPI ZwDequeueApc(ULONG64 * a0) { return NtDequeueApc(a0); }
+EXPORT NTSTATUS NTAPI ZwDequeueApc(ULONG64 * a0, ULONG a1) { return NtDequeueApc(a0, a1); }
 EXPORT NTSTATUS NTAPI NtDuplicateObject(HANDLE a0, HANDLE a1, HANDLE a2, PHANDLE a3, ULONG a4, ULONG a5, ULONG a6) {
   ULONG64 v[7] = {0};
   v[0] = WOW_HANDLE(a0);
