@@ -624,6 +624,25 @@ static void reset_floating_point(void) {
   static const unsigned mxcsr = 0x1f80;
   __asm__ volatile("fldcw %0; ldmxcsr %1" : : "m"(cw), "m"(mxcsr));
 }
+/* kernel32's BaseThreadInitThunk (Windows' Kernel32ThreadInitThunkFunction), which runs a new thread's function and ends the thread with its return value: found
+ * the first time a thread starts after kernel32.dll is there (NULL in a process without it, whose threads run their function from here). */
+typedef void (WINAPI *ThreadInitThunk)(DWORD, LPTHREAD_START_ROUTINE, PVOID);
+EXPORT NTSTATUS NTAPI LdrGetDllHandle(PWSTR path, ULONG characteristics, PUNICODE_STRING name, PVOID *handle);
+EXPORT NTSTATUS NTAPI LdrGetProcedureAddress(PVOID module, PANSI_STRING name, ULONG ordinal, PVOID *address);
+static ThreadInitThunk thread_init_thunk(void) {
+  static ThreadInitThunk cached;
+  ThreadInitThunk thunk = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+  if (thunk) return thunk;
+  static WCHAR kernel32_name[] = L"kernel32.dll";
+  static char thunk_name[] = "BaseThreadInitThunk";
+  UNICODE_STRING module_name = { sizeof(kernel32_name) - 2, sizeof(kernel32_name), kernel32_name };
+  ANSI_STRING function_name = { sizeof(thunk_name) - 1, sizeof(thunk_name), thunk_name };
+  PVOID module = NULL, address = NULL;
+  if (!NT_SUCCESS(LdrGetDllHandle(NULL, 0, &module_name, &module)) || !NT_SUCCESS(LdrGetProcedureAddress(module, &function_name, 0, &address))) return NULL;
+  thunk = (ThreadInitThunk)address;
+  __atomic_store_n(&cached, thunk, __ATOMIC_RELEASE);      /* (a library stays loaded once a thread has run through it: kernel32.dll is never unloaded) */
+  return thunk;
+}
 EXPORT void NTAPI TcosThreadStart(LPTHREAD_START_ROUTINE start, PVOID parameter) {
 #ifdef __i386__
   wow64_start_thread();      /* (the 32-bit TEB learns where the 32-bit PEB is) */
@@ -634,7 +653,14 @@ EXPORT void NTAPI TcosThreadStart(LPTHREAD_START_ROUTINE start, PVOID parameter)
     fls_thread_begins();
     notify_all_modules(DLL_THREAD_ATTACH, NULL, 1);
   }
-  RtlExitUserThread((NTSTATUS)start(parameter));
+  const ThreadInitThunk thunk = thread_init_thunk();
+  if (thunk) {
+    thunk(0, start, parameter);      /* (it ends the thread) */
+    __asm__ volatile("" ::: "memory");      /* (a call, not a jump: this frame stays under the thunk's, as RtlUserThreadStart's does on Windows) */
+  } else {
+    RtlExitUserThread((NTSTATUS)start(parameter));
+  }
+  RtlExitUserThread(STATUS_SUCCESS);      /* (not reached) */
 }
 
 /* ---- APCs ------------------------------------------------------------------------------------------------------------------------------------------------ */
@@ -1303,8 +1329,10 @@ EXPORT NTSTATUS NTAPI LdrFindEntryForAddress(PVOID address, LDR_DATA_TABLE_ENTRY
   return STATUS_NO_MORE_ENTRIES;
 }
 
+static void ldr_record_unload(const LDR_DATA_TABLE_ENTRY *e);
 static void ldr_forget(LDR_DATA_TABLE_ENTRY *e) {
   notify_dll_event(2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */, e);
+  ldr_record_unload(e);      /* (while the image is still mapped: its headers and version are read) */
   ldr_remove(&e->InLoadOrderLinks);
   ldr_remove(&e->InMemoryOrderLinks);
   ldr_remove(&e->InInitializationOrderLinks);

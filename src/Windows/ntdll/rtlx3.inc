@@ -757,8 +757,9 @@ EXPORT NTSTATUS NTAPI RtlWerpReportException(ULONG pid, HANDLE process, PVOID re
 EXPORT void NTAPI RtlRaiseNoncontinuableException(EXCEPTION_RECORD *record, PCONTEXT context) { (void)context; record->ExceptionFlags |= 1; RtlRaiseException(record); }
 EXPORT BOOLEAN NTAPI RtlGuardCheckLongJumpTarget(PVOID target, BOOL is_export, PBOOL valid) { (void)target; (void)is_export; if (valid) *valid = TRUE; return TRUE; }
 EXPORT NTSTATUS NTAPI RtlCheckProcessParameters(PVOID a, PVOID b, PVOID c, PVOID d) { (void)a; (void)b; (void)c; (void)d; return STATUS_SUCCESS; }
-/* The libraries this process unloaded (the last 64, as RTL_UNLOAD_EVENT_TRACE records): debuggers and crash reporters read it. Nothing is recorded yet, so it is
- * an empty table of the right shape - all its records zero, which is how a reader knows where the used ones end. */
+/* The libraries this process unloaded (the last 64, as RTL_UNLOAD_EVENT_TRACE records): debuggers and crash reporters read it. The loader fills it as it unloads a
+ * library (ldr_record_unload in ldr2.inc), each record in the next slot of the ring; the slots not used yet are zero, which is how a reader knows where the used
+ * ones end. */
 typedef struct {
   PVOID BaseAddress;
   SIZE_T SizeOfImage;

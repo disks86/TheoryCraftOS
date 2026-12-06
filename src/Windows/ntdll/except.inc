@@ -122,8 +122,9 @@ EXPORT PRUNTIME_FUNCTION NTAPI RtlLookupFunctionTable(ULONG64 pc, PULONG64 base,
   return rva ? (PRUNTIME_FUNCTION)(pe + rva) : NULL;
 }
 
-EXPORT PRUNTIME_FUNCTION NTAPI RtlLookupFunctionEntry(ULONG64 pc, PULONG64 base, PUNWIND_HISTORY_TABLE history) {
-  (void)history;
+/* The function entry of `pc`: the module's table, then the tables added at run time, whose callbacks are asked only with `ask_callbacks` (a stack walk does not run
+ * a program's code, as on Windows). */
+static PRUNTIME_FUNCTION lookup_function(ULONG64 pc, PULONG64 base, int ask_callbacks) {
   ULONG size = 0;
   ULONG64 image = 0;
   PRUNTIME_FUNCTION table = RtlLookupFunctionTable(pc, &image, &size);
@@ -139,6 +140,7 @@ EXPORT PRUNTIME_FUNCTION NTAPI RtlLookupFunctionEntry(ULONG64 pc, PULONG64 base,
     in_range = 1;
     image = t->base;
     if (t->callback) {
+      if (!ask_callbacks) break;
       PRUNTIME_FUNCTION (NTAPI *callback)(ULONG64, PVOID) = t->callback;
       PVOID context = t->context;
       dynamic_unlock();      /* (the callback may do anything) */
@@ -153,6 +155,10 @@ EXPORT PRUNTIME_FUNCTION NTAPI RtlLookupFunctionEntry(ULONG64 pc, PULONG64 base,
   if (found) { if (base) *base = image; return found; }
   if (!in_range && base) *base = 0;
   return NULL;
+}
+EXPORT PRUNTIME_FUNCTION NTAPI RtlLookupFunctionEntry(ULONG64 pc, PULONG64 base, PUNWIND_HISTORY_TABLE history) {
+  (void)history;
+  return lookup_function(pc, base, 1);
 }
 
 EXPORT NTSTATUS NTAPI RtlAddGrowableFunctionTable(PVOID *handle, PRUNTIME_FUNCTION functions, ULONG count, ULONG max_count, ULONG64 base, ULONG64 end) {
@@ -757,20 +763,65 @@ EXPORT void NTAPI RtlUnwind(PVOID target_frame, PVOID target_ip, EXCEPTION_RECOR
   RtlUnwindEx(target_frame, target_ip, record, return_value, &context, NULL);
 }
 
-EXPORT USHORT NTAPI RtlCaptureStackBackTrace(ULONG skip, ULONG count, PVOID *frames, PULONG hash) {
+/* Is `pc` in committed memory that can run? (A return address without unwind information is taken only from there.) */
+static int code_at(ULONG64 pc) {
+  MEMORY_BASIC_INFORMATION mbi;
+  SIZE_T got = 0;
+  if (!NT_SUCCESS(NtQueryVirtualMemory(NtCurrentProcess(), (PVOID)pc, 0 /* MemoryBasicInformation */, &mbi, sizeof(mbi), &got))) return 0;
+  return mbi.State == MEM_COMMIT && (mbi.Protect & 0xF0 /* PAGE_EXECUTE, _READ, _READWRITE, _WRITECOPY */) != 0 && !(mbi.Protect & 0x100 /* PAGE_GUARD */);
+}
+
+/* The return addresses of the callers of the function that called this one (the return address into that function and `skip` more are left out), by the unwind information, as Windows'
+ * RtlWalkFrameChain finds them: the walk ends at a return address of 0, at a frame outside the thread's stack, and at a frame that has no unwind information - that
+ * return address itself is still reported if it is code, but nothing beyond it (a frame without unwind information cannot be taken apart). The callbacks of
+ * RtlInstallFunctionTableCallback are not asked. `hash` (if not NULL) is the sum of the addresses reported. */
+static __attribute__((noinline)) ULONG walk_frame_chain(ULONG skip, ULONG count, PVOID *frames, PULONG hash) {
   CONTEXT context;
-  DISPATCHER_CONTEXT dc;
-  RtlCaptureContext(&context);
-  ULONG got = 0, seen = 0;
-  if (hash) *hash = 0;
-  for (unsigned depth = 0; depth < MAX_FRAMES && context.Rip != 0 && got < count; ++depth) {
-    unwind_step(UNW_FLAG_NHANDLER, &dc, &context);
-    if (!stack_contains(dc.EstablisherFrame)) break;
-    if (seen++ < skip + 1) continue;
-    frames[got++] = (PVOID)context.Rip;
-    if (hash) *hash += (ULONG)context.Rip;
+  RtlCaptureContext(&context);      /* (in this function: the first step leaves it, the second its caller) */
+  ULONG got = 0, seen = 0, sum = 0;
+  skip += 1;
+  for (unsigned depth = 0; depth < MAX_FRAMES && got < count; ++depth) {
+    ULONG64 image = 0, frame = 0;
+    PVOID data = NULL;
+    const ULONG64 control_pc = depth ? context.Rip - 1 : context.Rip;      /* (a return address is one past its call) */
+    PRUNTIME_FUNCTION function = lookup_function(control_pc, &image, 0);
+    if (!function) break;
+    PEXCEPTION_ROUTINE handler = NULL;
+    if (RtlVirtualUnwind2(UNW_FLAG_NHANDLER, image, control_pc, function, &context, NULL, &data, &frame, NULL, NULL, NULL, &handler, 0)) break;
+    if (!context.Rip || !stack_contains(context.Rsp)) break;
+    const int unwindable = lookup_function(context.Rip - 1, &image, 0) != NULL;
+    if (!unwindable && !code_at(context.Rip)) break;
+    if (seen++ >= skip) {
+      frames[got++] = (PVOID)context.Rip;
+      sum += (ULONG)context.Rip;
+    }
+    if (!unwindable) break;
   }
+  if (hash) *hash = sum;
+  __asm__ volatile("" ::: "memory");      /* (no tail call into here from the exports: their own frame is the one left out) */
+  return got;
+}
+
+EXPORT USHORT NTAPI RtlCaptureStackBackTrace(ULONG skip, ULONG count, PVOID *frames, PULONG hash) {
+  const ULONG got = walk_frame_chain(skip, count, frames, hash);
+  __asm__ volatile("" ::: "memory");
   return (USHORT)got;
+}
+/* RtlWalkFrameChain(Callers, Count, Flags): the frames to skip are in bits 8 and up of the flags (RTL_STACK_WALKING_MODE_FRAMES_TO_SKIP_SHIFT); in user mode the
+ * stack walked is the user-mode one whatever RTL_WALK_USER_MODE_STACK says. */
+EXPORT ULONG NTAPI RtlWalkFrameChain(PVOID *callers, ULONG count, ULONG flags) {
+  const ULONG got = walk_frame_chain(flags >> 8, count, callers, NULL);
+  __asm__ volatile("" ::: "memory");
+  return got;
+}
+/* RtlGetCallersAddress(CallersAddress, CallersCaller): the return address into the caller of the function that called it, and the one above that; NULL where the
+ * stack has no more frames. */
+EXPORT void NTAPI RtlGetCallersAddress(PVOID *caller, PVOID *caller_of_caller) {
+  PVOID frames[2] = { NULL, NULL };
+  walk_frame_chain(1, 2, frames, NULL);      /* (the return address into the function that called this one is left out) */
+  __asm__ volatile("" ::: "memory");
+  if (caller) *caller = frames[0];
+  if (caller_of_caller) *caller_of_caller = frames[1];
 }
 
 /* ---- the C language handler (__try/__except/__finally of Microsoft and clang-style code) ------------------------------------------------------------- */

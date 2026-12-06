@@ -387,6 +387,38 @@ EXPORT NTSTATUS NTAPI LdrAccessResource(PVOID base, const BYTE *entry, PVOID *ad
   return STATUS_SUCCESS;
 }
 
+/* The unload event trace (RtlGetUnloadEventTrace): a library the loader unloads goes into the next slot of the ring of 64 with its base, size, a sequence number, its
+ * TimeDateStamp and CheckSum, its file name (the first 31 characters) and its file version (VS_FIXEDFILEINFO dwFileVersionMS and LS, 0 without a version resource).
+ * Loader lock held. */
+static ULONG g_unload_trace_sequence;
+static void ldr_record_unload(const LDR_DATA_TABLE_ENTRY *e) {
+  RTL_UNLOAD_EVENT_TRACE_ *slot = &g_unload_trace[g_unload_trace_sequence % 64];
+  RTL_UNLOAD_EVENT_TRACE_ record;
+  BYTE *raw = (BYTE *)&record;
+  for (SIZE_T i = 0; i < sizeof(record); ++i) raw[i] = 0;
+  record.BaseAddress = e->DllBase;
+  record.SizeOfImage = e->SizeOfImage;
+  record.Sequence = g_unload_trace_sequence++;
+  const BYTE *nt = RtlImageNtHeader(e->DllBase);
+  if (nt) {
+    record.TimeDateStamp = *(const ULONG *)(nt + 8);      /* FileHeader.TimeDateStamp */
+    record.CheckSum = *(const ULONG *)(nt + 24 + 64);     /* OptionalHeader.CheckSum (the same place in PE32 and PE32+) */
+  }
+  const USHORT chars = (USHORT)(e->BaseDllName.Length / 2);
+  for (USHORT i = 0; i < chars && i < 31 && e->BaseDllName.Buffer; ++i) record.ImageName[i] = e->BaseDllName.Buffer[i];
+  const LDR_RESOURCE_INFO_ version = { 16 /* RT_VERSION */, 1 /* VS_VERSION_INFO */, 0 };
+  PVOID entry = NULL, data = NULL;
+  ULONG size = 0;
+  if (NT_SUCCESS(LdrFindResource_U(e->DllBase, &version, 3, &entry)) && NT_SUCCESS(LdrAccessResource(e->DllBase, entry, &data, &size)) && size >= 40 + 16) {
+    const BYTE *fixed = (const BYTE *)data + 40;      /* (VS_VERSIONINFO: three WORDs and L"VS_VERSION_INFO", aligned to 4) */
+    if (*(const ULONG *)fixed == 0xFEEF04BDu) {      /* VS_FIXEDFILEINFO.dwSignature */
+      record.Version[0] = *(const ULONG *)(fixed + 8);      /* dwFileVersionMS */
+      record.Version[1] = *(const ULONG *)(fixed + 12);     /* dwFileVersionLS */
+    }
+  }
+  *slot = record;
+}
+
 /* ---- delay-loaded imports: the descriptor is IMAGE_DELAYLOAD_DESCRIPTOR (Attributes, DllNameRVA, ModuleHandleRVA, ImportAddressTableRVA, ImportNameTableRVA, ...) ---- */
 
 EXPORT PVOID NTAPI LdrResolveDelayLoadedAPI(PVOID parent, const BYTE *descriptor, PVOID failure_dll_hook, PVOID failure_system_hook, ULONG_PTR *thunk, ULONG flags) {

@@ -158,6 +158,97 @@ Guidance:
 - New concurrent code needs a host test that exercises several threads (see `tests/HiveTest.cpp`, `tests/RcuTest.cpp`,
   `tests/HazardPointerTest.cpp`; `src/ConcurrentDemo.cpp` shows the containers in use). Run it with `tests/run_host_tests.sh <TestName>`.
 
+## Cache-friendly code
+
+A miss to main memory costs 100 to 300 cycles, far more than the work most loops do per element. Lay out data and order accesses so
+that each cache line fetched is used fully, and so that cores do not take lines away from each other. These rules matter most in hot
+paths (schedulers, allocators, interrupt and syscall paths, page tables, network and storage queues, codecs, emulators, the binary
+recompiler, rendering); elsewhere, keep the simpler layout.
+
+Lines are 64 bytes on current x86 and most ARM and RISC-V cores, but 128 bytes on some ARM cores (Apple M-series, some Neoverse
+parts), and the adjacent-line prefetcher on x86 effectively pairs lines. Take the size from one shared constant, not a literal `64`
+in each file (`std::hardware_destructive_interference_size` and `std::hardware_constructive_interference_size` where the toolchain
+provides them). Where a padding size must be fixed at compile time for every target, use 128 for separation and 64 for packing.
+
+### Layout
+
+- **Cache-line alignment.** Align structures that are read or written as a unit (per-CPU data, queue heads, lock words, descriptor
+  rings, hot lookup-table entries) to the line size with `alignas`, so that one object never straddles two lines and costs two misses.
+  Allocators must honour that alignment for such types (see allocation below). DMA buffers also need line alignment so that cache
+  maintenance on one buffer never touches a neighbour.
+- **False sharing prevention.** Data written by different cores must not share a line, or every write bounces the line between
+  them even though the cores touch different bytes. Give each per-CPU or per-thread counter, statistic, queue head/tail and lock its
+  own line (`alignas` plus padding), split producer-owned and consumer-owned fields of a queue onto separate lines, and keep a lock
+  off the line holding the data that readers access without it. Keep read-mostly fields away from frequently written ones.
+- **Cache-line sized structures.** Size hot objects to fit one line (or an exact multiple), and add a `static_assert` on `sizeof` and
+  `alignof` so that a later field cannot silently push them over. A 72-byte object costs two lines on every access; trimming it to 64
+  halves the traffic.
+- **Data structure packing.** Order fields from largest to smallest alignment to remove padding holes, use the narrowest type that
+  holds the range (`uint32_t` indices instead of pointers, `uint8_t`/`uint16_t` enums and flags, bit fields for packed flags that are
+  not written concurrently), and check the result with `static_assert(sizeof(T) == ...)` or `pahole`. Do not pack with
+  `__attribute__((packed))` except at a hardware or ABI boundary: misaligned fields are slow, are not atomic, and fault on some
+  targets.
+- **Hot/cold data separation.** Put the fields that every operation touches together at the front of the structure, in the first
+  line, and move rarely used ones (debug names, statistics, error state, configuration read once) into a separate cold structure
+  reached through a pointer or a parallel array. The same applies to code: mark error and setup paths `[[unlikely]]` (see Error
+  handling) and rarely called functions `[[gnu::cold]]` so they leave the hot instruction lines.
+- **Structure of arrays.** When a loop reads one or two fields of many objects, store each field in its own array (SoA) instead of an
+  array of structures (AoS), so that every byte fetched is used and the loop vectorizes. Keep AoS, or a hybrid of small fixed blocks
+  (AoSoA), when each operation uses most fields of one object. Pixel planes, particle and audio channels, emulator register files and
+  scheduler run-queue keys are typical SoA candidates.
+- **Reduce working-set size.** Keep the data a hot loop touches small enough to stay in L1 or L2: use indices and compact handles
+  instead of pointers, smaller element types, bitmaps instead of `bool` arrays, and deduplicated or compressed tables. Avoid
+  per-object headers and indirection where a flat array will do. Watch instruction-cache footprint too: do not inline or unroll large
+  bodies into many call sites without measuring.
+
+### Access patterns
+
+- **Sequential memory access.** Walk memory in address order with unit stride, so that the hardware prefetcher can stream it. Iterate
+  multi-dimensional arrays in their storage order (row by row for row-major data), and prefer contiguous containers (`Array`,
+  `ByteBuffer`, `ArrayView`) to node-based ones for data that is scanned. Large strides that are a multiple of 4 KiB alias in the
+  cache sets: pad row pitches to avoid it.
+- **Cache blocking/tiling.** When an algorithm reuses data in more than one pass (matrix and image operations, transposes,
+  convolutions, blits, compressors), split the work into tiles that fit in L1 or L2 and finish all work on a tile before moving on.
+  Size tiles from the cache sizes reported at run time (CPUID, the device tree, `/sys` on Linux hosts), not from constants tuned on
+  one machine.
+- **Cache-friendly linked structures.** Prefer flat arrays, open-addressing hash tables and B-trees (wide nodes of one or a few lines)
+  to linked lists and binary trees, whose every step is a dependent miss. When a linked structure is needed, allocate its nodes from a
+  pool or `Hive<T>` so that neighbours sit close together, keep the key and next pointer in the node's first line, and store small
+  payloads inline. For lists that are walked often, use unrolled lists holding several elements per node.
+- **Software prefetching.** Issue `__builtin_prefetch(address, rw, locality)` only where the hardware prefetcher cannot predict the
+  address (pointer chasing, hash-table probes, gathered indices, walking a list of objects whose next address is already known), and
+  far enough ahead to cover the latency, typically a few iterations or a few hundred cycles. Never prefetch for sequential access
+  (the hardware already does), never prefetch inside a loop that already fits in cache, and measure: a wrong prefetch evicts useful
+  lines and wastes bandwidth. Prefetching an invalid address is harmless, so no bounds check is needed for the hint itself.
+- **Avoid unnecessary writes.** A write makes a line dirty, forces a write-back, and on shared data invalidates every other core's
+  copy. Do not store a value that is already there on shared lines (test then set: `if (flag != value) flag = value;`), keep
+  statistics per CPU and sum them on read, do not clear memory that will be overwritten anyway, and do not spin with atomic
+  read-modify-write operations: spin on a plain load and try the atomic only when it is likely to succeed.
+- **Non-temporal stores.** For large writes that will not be read again soon (clearing or copying whole pages, framebuffer and DMA
+  fills, bulk copies larger than the last-level cache), use non-temporal stores (`movnti`, `movntdq`/`_mm_stream_si128`, `vmovntdq`,
+  ARM `stnp`, `dc zva` for zeroing) so they do not evict the working set. Issue a store fence (`sfence` on x86) before publishing the
+  data to another core or device, since these stores are weakly ordered. Keep normal stores for small buffers and data that is used
+  right after it is written. Put the intrinsics in one helper per operation with a portable fallback, as for SIMD under Branchless code.
+
+### Allocation
+
+- **Cache-conscious memory allocation.** Allocate objects that are used together from the same pool or arena so they share lines
+  and pages, and allocate per-CPU objects from per-CPU pools so that they never share a line with another core's. Use size classes
+  that are multiples of the line size for hot, separately written objects, and request alignment explicitly for `alignas` types. Free
+  objects back to the CPU that allocated them where possible, and reuse recently freed (still cached) memory first (LIFO free lists).
+  Colour slab or page allocations (offset successive slabs by a line) so that objects at the same offset do not all map to the same
+  cache set.
+
+### Verifying
+
+- Add `static_assert`s for the size, alignment and field offsets that a layout depends on, so a later edit cannot undo it.
+- Measure before and after with hardware counters (`perf stat -e cache-misses,L1-dcache-load-misses,LLC-load-misses` on a Linux
+  host, the kernel's PMU support on target), `perf c2c` for false sharing, and `pahole` for padding holes. Keep a change only if it
+  measurably helps at the optimization level the file is built with; a layout trick that does not show up in the numbers is not worth
+  its complexity.
+- Never trade correctness for locality: the memory-safety, bounds-checking and concurrency rules above still apply to padded,
+  packed and SoA layouts.
+
 ## Filesystem layout
 
 The system filesystem has a fixed layout: `/` is the primary partition, `/EFI` the EFI partition, `/Desktop` (with `Downloads`, `Documents`,

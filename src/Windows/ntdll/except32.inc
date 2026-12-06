@@ -307,11 +307,11 @@ EXPORT __attribute__((noinline)) void NTAPI RtlUnwind(PVOID target_frame, PVOID 
   }
 }
 
-/* The return addresses of the callers, by the frame pointers (code built without them ends the walk early). */
-EXPORT USHORT NTAPI RtlCaptureStackBackTrace(ULONG skip, ULONG count, PVOID *frames, PULONG hash) {
+/* The return addresses of the callers of the function whose frame is `frame`, by the frame pointers (code built without them ends the walk early): the first is that
+ * function's own return address; `skip` are left out. */
+static ULONG walk_frame_pointers(const ULONG_PTR *frame, ULONG skip, ULONG count, PVOID *frames, PULONG hash) {
   const ULONG_PTR base = *(const ULONG_PTR *)TEB_BYTE(NtCurrentTeb(), 0x04), limit = *(const ULONG_PTR *)TEB_BYTE(NtCurrentTeb(), 0x08);
-  const ULONG_PTR *frame = __builtin_frame_address(0);
-  USHORT captured = 0;
+  ULONG captured = 0;
   ULONG sum = 0;
   for (ULONG depth = 0; captured < count && depth < 512; ++depth) {
     if ((ULONG_PTR)frame < limit || (ULONG_PTR)frame > base - 8 || ((ULONG_PTR)frame & 3)) break;
@@ -324,6 +324,21 @@ EXPORT USHORT NTAPI RtlCaptureStackBackTrace(ULONG skip, ULONG count, PVOID *fra
   }
   if (hash) *hash = sum;
   return captured;
+}
+EXPORT USHORT NTAPI RtlCaptureStackBackTrace(ULONG skip, ULONG count, PVOID *frames, PULONG hash) {
+  return (USHORT)walk_frame_pointers(__builtin_frame_address(0), skip, count, frames, hash);
+}
+/* RtlWalkFrameChain(Callers, Count, Flags): the frames to skip are in bits 8 and up of the flags (RTL_STACK_WALKING_MODE_FRAMES_TO_SKIP_SHIFT). */
+EXPORT ULONG NTAPI RtlWalkFrameChain(PVOID *callers, ULONG count, ULONG flags) {
+  return walk_frame_pointers(__builtin_frame_address(0), flags >> 8, count, callers, NULL);
+}
+/* RtlGetCallersAddress(CallersAddress, CallersCaller): the return address into the caller of the function that called it, and the one above that (NULL where the
+ * stack has no more frames). */
+EXPORT void NTAPI RtlGetCallersAddress(PVOID *caller, PVOID *caller_of_caller) {
+  PVOID frames[2] = { NULL, NULL };
+  walk_frame_pointers(__builtin_frame_address(0), 1, 2, frames, NULL);
+  if (caller) *caller = frames[0];
+  if (caller_of_caller) *caller_of_caller = frames[1];
 }
 
 #define TEB_DEBUG_OBJECT(teb) (*(HANDLE *)TEB_BYTE(TEB_RAW(teb), 0x1660))

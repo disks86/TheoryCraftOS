@@ -227,7 +227,7 @@ uint32_t suspend_thread_in(Process& target, uint64_t thread_id, uint64_t* previo
   Process::ThreadRecord* record = target.find_thread(thread_id);
   if (!record || !target.runtime()) return kInvalidHandle;
   if (record->finished) return 0xC000004Bu;      // STATUS_THREAD_IS_TERMINATING
-  if (record->suspend_count >= 127) return 0xC000004Cu;      // STATUS_SUSPEND_COUNT_EXCEEDED
+  if (record->suspend_count >= 127) return 0xC000004Au;      // STATUS_SUSPEND_COUNT_EXCEEDED
   *previous_count = uint32_t(record->suspend_count++);
   if (*previous_count == 0 && record->started) {
     target.runtime()->request_suspend(record->id);
@@ -458,7 +458,7 @@ uint32_t nt_suspend_thread(Process& p, const SyscallRequest& r) {
   Process::ThreadRecord* record = thread_of(p, r.args[0]);
   if (!record) return kInvalidHandle;
   if (record->finished) return 0xC000004Bu;      // STATUS_THREAD_IS_TERMINATING
-  if (record->suspend_count >= 127) return 0xC000004Cu;      // STATUS_SUSPEND_COUNT_EXCEEDED
+  if (record->suspend_count >= 127) return 0xC000004Au;      // STATUS_SUSPEND_COUNT_EXCEEDED
   const uint32_t previous = uint32_t(record->suspend_count++);
   if (previous == 0 && record->started && p.runtime()) {
     p.runtime()->request_suspend(record->id);
@@ -835,7 +835,7 @@ uint32_t nt_query_information_thread(Process& p, const SyscallRequest& r) {
   {      // the fixed-size classes check the length (and ThreadHideFromDebugger the ReturnLength pointer) before the handle
     const uint32_t info_class = uint32_t(r.args[1]), length = uint32_t(r.args[3]);
     if (info_class == 17 && returned != 0 && !p.user_writable(returned, 4)) [[unlikely]] return kAccessViolation;
-    const uint32_t exact = info_class == 17 ? 1u : info_class == 9 ? 8u : (info_class == 12 || info_class == 20 || info_class == 33) ? 4u : 0u;
+    const uint32_t exact = info_class == 17 ? 1u : info_class == 9 ? 8u : (info_class == 12 || info_class == 20 || info_class == 33 || info_class == 35) ? 4u : 0u;
     if (exact != 0 && length != exact) [[unlikely]] return kInfoLengthMismatch;
   }
   uint64_t remote_id = 0;
@@ -1038,6 +1038,39 @@ uint32_t nt_set_information_thread(Process& p, const SyscallRequest& r) {
       if (in[8] != 0 || in[9] != 0) return kInvalidParameter;
       if (p.runtime() && (mask & ~p.runtime()->affinity(0))) p.runtime()->set_affinity(~uint64_t{0}, ~uint64_t{0});      // (a mask the process was not allowed: the process's own goes back to every processor)
       return p.runtime() && p.runtime()->set_affinity(record->id, mask) ? kSuccess : kInvalidParameter;
+    }
+    case 10: {     // ThreadZeroTlsCell: TLS slot `index` (a ULONG) becomes 0 in every thread of the process (TlsFree), the 64 of the TEB or the 1024 expansion slots
+      const uint32_t status = need(4);
+      if (status != kSuccess) [[unlikely]] return status;
+      const uint32_t index = in[0] | (uint32_t{in[1]} << 8) | (uint32_t{in[2]} << 16) | (uint32_t{in[3]} << 24);
+      constexpr uint32_t kTlsSlots = 64, kTlsExpansionSlots = 1024;
+      if (index >= kTlsSlots + kTlsExpansionSlots) [[unlikely]] return kInvalidParameter;
+      // (a 32-bit program's slots are those of the 32-bit TEB, 0x2000 after the 64-bit one: 4-byte slots at 0xE10, the expansion pointer at 0xF94)
+      const bool wow64 = p.arch() == UserArch::X86_32;
+      const uint64_t teb_offset = wow64 ? 0x2000 : 0, slots = wow64 ? 0xE10 : 0x1480, expansion = wow64 ? 0xF94 : 0x1780, slot_bytes = wow64 ? 4 : 8;
+      const uint8_t zero[8] = {};
+      for (uint32_t i = 0; i < Process::kMaxThreads; ++i) {
+        const Process::ThreadRecord* t = p.thread_at(i);
+        if (!t || !t->used || t->finished || t->teb == 0) continue;
+        const uint64_t teb = t->teb + teb_offset;
+        uint64_t at = 0;
+        if (index < kTlsSlots) {
+          at = teb + slots + uint64_t{index} * slot_bytes;
+        } else {
+          uint64_t table = 0;
+          if (wow64) {
+            uint8_t raw[4];
+            if (!p.read_user(teb + expansion, ByteView(raw, 4))) continue;
+            table = raw[0] | (uint64_t{raw[1]} << 8) | (uint64_t{raw[2]} << 16) | (uint64_t{raw[3]} << 24);
+          } else if (!p.read_user_u64(teb + expansion, &table)) {
+            continue;
+          }
+          if (table == 0) continue;      // (that thread never had expansion slots)
+          at = table + uint64_t{index - kTlsSlots} * slot_bytes;
+        }
+        (void)p.write_user(at, ConstByteView(zero, slot_bytes));      // (a thread whose expansion table the program freed has no slot to clear)
+      }
+      return kSuccess;
     }
     case 17: if (length != 0) return kInfoLengthMismatch; record->hidden_from_debugger = true; return kSuccess;
     case 0x80:     // this OS's own class: the thread's stack stays when the thread ends (the thread became a fiber, which another one may switch to after that)
