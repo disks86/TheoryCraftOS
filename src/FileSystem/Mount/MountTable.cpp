@@ -391,6 +391,56 @@ Status MountTable::set_metadata(StringView path, const MetadataChange& change) {
   return entry->volume->file_system().set_metadata(rest, change);
 }
 
+Status MountTable::get_node_attribute(StringView path, NodeAttribute which, ByteBuffer* out) {
+  out->clear();
+  SharedPointer<Entry> entry;
+  StringView rest;
+  bool root;
+  const Status resolved = resolve(path, &entry, &rest, &root);
+  if (resolved != Status::Ok) return resolved;
+  if (root) return Status::Ok;      // (the list of volumes keeps none: it has none)
+  if (!entry->usable()) return Status::NoMedia;
+  return entry->volume->file_system().get_node_attribute(rest, which, out);
+}
+
+Status MountTable::set_node_attribute(StringView path, NodeAttribute which, ConstByteView data) {
+  SharedPointer<Entry> entry;
+  StringView rest;
+  bool root;
+  const Status resolved = resolve(path, &entry, &rest, &root);
+  if (resolved != Status::Ok) return resolved;
+  if (root) [[unlikely]] return Status::Unsupported;
+  if (!entry->usable()) return Status::NoMedia;
+  return entry->volume->file_system().set_node_attribute(rest, which, data);
+}
+
+Status MountTable::find_object_id(StringView within, ConstByteView object_id, String* found) {
+  found->clear();
+  SharedPointer<Entry> entry;
+  StringView rest;
+  bool root;
+  const Status resolved = resolve(within, &entry, &rest, &root);
+  if (resolved != Status::Ok) return resolved;
+  if (root) [[unlikely]] return Status::NotFound;
+  if (!entry->usable()) return Status::NoMedia;
+  String inner(allocator_);
+  const Status status = entry->volume->file_system().find_object_id(rest, object_id, &inner);
+  if (status != Status::Ok) return status;
+  // The path in the volume, as a path of the table: the root volume's are the same, another volume's are below its folder.
+  if (!entry->root) {
+    if (!found->push_back('/') || !found->append(entry->name.view())) [[unlikely]] return Status::OutOfMemory;
+    if (inner.view().equals("/")) return Status::Ok;
+  }
+  return found->append(inner.view()) ? Status::Ok : Status::OutOfMemory;
+}
+
+bool MountTable::reparse_points_used() const {
+  kernel::ScopedMutex guard(mutex_);
+  for (const SharedPointer<Entry>& e : entries_.view())
+    if (e->usable() && e->volume->file_system().reparse_points_used()) return true;
+  return false;
+}
+
 Status MountTable::create_special(StringView path, SpecialNode kind) {
   SharedPointer<Entry> entry;
   StringView rest;

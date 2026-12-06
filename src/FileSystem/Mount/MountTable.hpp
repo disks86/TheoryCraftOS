@@ -88,6 +88,10 @@ class MountTable final : public IFileSystem {
   Status rename(StringView from, StringView to) override;
   Status set_metadata(StringView path, const MetadataChange& change) override;
   Status create_special(StringView path, SpecialNode kind) override;
+  Status get_node_attribute(StringView path, NodeAttribute which, ByteBuffer* out) override;
+  Status set_node_attribute(StringView path, NodeAttribute which, ConstByteView data) override;
+  Status find_object_id(StringView within, ConstByteView object_id, String* found) override;
+  bool reparse_points_used() const override;
   Status flush() override;
   Status send_discards() override;
   Status trim(StringView path, uint64_t* discarded_bytes) override;

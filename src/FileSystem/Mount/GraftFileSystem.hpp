@@ -61,6 +61,10 @@ class GraftFileSystem final : public IFileSystem {
   Status create_hard_link(StringView existing, StringView link) override;
   Status create_symbolic_link(StringView link, StringView target, bool target_is_directory) override;
   Status read_symbolic_link(StringView path, String* target, bool* target_is_directory) override;
+  Status get_node_attribute(StringView path, NodeAttribute which, ByteBuffer* out) override;
+  Status set_node_attribute(StringView path, NodeAttribute which, ConstByteView data) override;
+  Status find_object_id(StringView within, ConstByteView object_id, String* found) override;
+  bool reparse_points_used() const override { return base_.reparse_points_used() || graft_.reparse_points_used(); }
 
  private:
   class ParentDirectory;

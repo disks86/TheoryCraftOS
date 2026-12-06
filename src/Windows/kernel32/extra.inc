@@ -168,7 +168,8 @@ EXPORT BOOL WINAPI CreateHardLinkW(LPCWSTR link, LPCWSTR target, LPSECURITY_ATTR
   }
   HANDLE h = NULL;
   IO_STATUS_BLOCK iosb;
-  NTSTATUS status = NtOpenFile(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &source_attributes, &iosb, 7, FILE_SYNCHRONOUS_IO_NONALERT_);
+  /* (a link gets another name itself: the new name is a link too) */
+  NTSTATUS status = NtOpenFile(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &source_attributes, &iosb, 7, FILE_SYNCHRONOUS_IO_NONALERT_ | FILE_OPEN_REPARSE_POINT_);
   if (!NT_SUCCESS(status)) return fail_nt(status);
   const ULONG name_bytes = link_name.Length;
   const ULONG length_at = 2 * sizeof(HANDLE), name_at = length_at + 4;      /* (FILE_LINK_INFORMATION: the name's length and the name follow a handle, as in a rename) */

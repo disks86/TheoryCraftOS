@@ -125,7 +125,15 @@ struct DirectoryEntry {
   uint64_t file_id = 0;
   uint32_t link_count = 0;
   SpecialNode special = SpecialNode::None;  // not plain data (see SpecialNode); None for every node of a file system without such types
+  // The tag of the node's reparse point (NodeAttribute::ReparsePoint, its first four bytes), 0 when it has none or the file system keeps none.
+  uint32_t reparse_tag = 0;
 };
+
+// What NTFS keeps of a file besides its data and names, and a file system here may keep for the Windows layer (IFileSystem::get_node_attribute): the reparse
+// point (NTFS's $REPARSE_POINT: a REPARSE_DATA_BUFFER or REPARSE_GUID_DATA_BUFFER, at most kMaxReparsePoint bytes) and the object identifier ($OBJECT_ID: a
+// FILE_OBJECTID_BUFFER, kObjectIdSize bytes). They belong to the file, not to one of its names: every hard link shows them, and a rename keeps them.
+enum class NodeAttribute : uint8_t { ReparsePoint, ObjectId };
+constexpr uint64_t kMaxReparsePoint = 16 * 1024, kObjectIdSize = 64;
 
 // What SetFileAttributes / SetFileTime change besides the contents; a field is only looked at when its `set_` flag is.
 struct MetadataChange {
@@ -142,6 +150,7 @@ struct FileSystemInfo {
   uint64_t total_bytes = 0;   // 0 = unbounded (a RAM filesystem without a limit)
   uint64_t free_bytes = 0;    // 0 when unknown (read-only filesystems do not count)
   bool read_only = false;
+  bool node_attributes = false;  // the volume keeps reparse points and object identifiers (IFileSystem::set_node_attribute)
 };
 
 }  // namespace filesystem

@@ -3687,7 +3687,8 @@ EXPORT BOOL WINAPI SetFileAttributesW(LPCWSTR path, DWORD attributes) {
   if (!nt_name(path, buffer, &name, &object)) return FALSE;
   HANDLE h = NULL;
   IO_STATUS_BLOCK iosb;
-  NTSTATUS status = NtOpenFile(&h, 0x100 | 0x00100000 /* FILE_WRITE_ATTRIBUTES | SYNCHRONIZE */, &object, &iosb, 7, 0x20 /* FILE_SYNCHRONOUS_IO_NONALERT */);
+  /* (a reparse point - a link - takes the attributes itself, not what it leads to) */
+  NTSTATUS status = NtOpenFile(&h, 0x100 | 0x00100000 /* FILE_WRITE_ATTRIBUTES | SYNCHRONIZE */, &object, &iosb, 7, 0x20 | 0x00200000 /* FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT */);
   if (!NT_SUCCESS(status)) return fail_nt(status);
   BYTE basic[40] = {0};
   DWORD value = attributes | FILE_ATTRIBUTE_NORMAL;
@@ -3825,6 +3826,8 @@ EXPORT DWORD WINAPI GetTempPathA(DWORD capacity, LPSTR buffer) {
 #define FILE_DIRECTORY_FILE_ 0x1
 #define FILE_NON_DIRECTORY_FILE_ 0x40
 #define FILE_SYNCHRONOUS_IO_NONALERT_ 0x20
+#define FILE_OPEN_REPARSE_POINT_ 0x00200000
+#define FILE_OPEN_FOR_BACKUP_INTENT_ 0x00004000
 #define FILE_DELETE_ON_CLOSE_ 0x1000
 #define FILE_LIST_DIRECTORY_ 1
 
@@ -4178,6 +4181,19 @@ EXPORT BOOL WINAPI GetFileAttributesExA(LPCSTR path, int level, LPVOID data) {
   free_wide(w);
   return ok;
 }
+/* A reparse point (a symbolic link, a mount point) is deleted itself, not what it leads to (which NtDeleteFile would delete): opened as itself for DELETE and marked
+ * for deletion, as kernelbase does. */
+static BOOL delete_reparse_point_node(OBJECT_ATTRIBUTES *attributes, ULONG kind_option) {
+  HANDLE h = NULL;
+  IO_STATUS_BLOCK iosb;
+  NTSTATUS status = NtOpenFile(&h, DELETE | SYNCHRONIZE, attributes, &iosb, 7,
+                               kind_option | FILE_OPEN_REPARSE_POINT_ | FILE_OPEN_FOR_BACKUP_INTENT_ | FILE_SYNCHRONOUS_IO_NONALERT_);
+  if (!NT_SUCCESS(status)) return fail_nt(status);
+  BYTE dispose = 1;      /* FILE_DISPOSITION_INFORMATION { DeleteFile } */
+  status = NtSetInformationFile(h, &iosb, &dispose, sizeof(dispose), 13 /* FileDispositionInformation */);
+  NtClose(h);
+  return NT_SUCCESS(status) ? TRUE : fail_nt(status);
+}
 EXPORT BOOL WINAPI DeleteFileW(LPCWSTR path) {
   if (!path || !path[0]) { set_error(ERROR_PATH_NOT_FOUND); return FALSE; }
   WCHAR buffer[PATH_CHARS + 8];
@@ -4188,6 +4204,7 @@ EXPORT BOOL WINAPI DeleteFileW(LPCWSTR path) {
   NTSTATUS status = NtQueryAttributesFile(&attributes, basic);
   if (!NT_SUCCESS(status)) return fail_nt(status);
   if (*(DWORD *)(basic + 32) & (FILE_ATTRIBUTE_DIRECTORY | 1 /* FILE_ATTRIBUTE_READONLY */)) { set_error(ERROR_ACCESS_DENIED); return FALSE; }
+  if (*(DWORD *)(basic + 32) & FILE_ATTRIBUTE_REPARSE_POINT) return delete_reparse_point_node(&attributes, FILE_NON_DIRECTORY_FILE_);
   status = NtDeleteFile(&attributes);
   return NT_SUCCESS(status) ? TRUE : fail_nt(status);
 }
@@ -4202,7 +4219,9 @@ EXPORT BOOL WINAPI CreateDirectoryW(LPCWSTR path, LPSECURITY_ATTRIBUTES sa) {
   if (sa) attributes.SecurityDescriptor = sa->lpSecurityDescriptor;      /* (kept for the directory) */
   HANDLE h = NULL;
   IO_STATUS_BLOCK iosb;
-  const NTSTATUS status = NtCreateFile(&h, FILE_LIST_DIRECTORY_ | SYNCHRONIZE, &attributes, &iosb, NULL, FILE_ATTRIBUTE_DIRECTORY, 7, FILE_CREATE_, FILE_DIRECTORY_FILE_ | FILE_SYNCHRONOUS_IO_NONALERT_, NULL, 0);
+  /* (FILE_OPEN_REPARSE_POINT: a link of the name is the name taken, not a place to make the directory at) */
+  const NTSTATUS status = NtCreateFile(&h, FILE_LIST_DIRECTORY_ | SYNCHRONIZE, &attributes, &iosb, NULL, FILE_ATTRIBUTE_DIRECTORY, 7, FILE_CREATE_,
+                                       FILE_DIRECTORY_FILE_ | FILE_SYNCHRONOUS_IO_NONALERT_ | FILE_OPEN_REPARSE_POINT_ | FILE_OPEN_FOR_BACKUP_INTENT_, NULL, 0);
   if (!NT_SUCCESS(status)) return fail_nt(status);
   NtClose(h);
   return TRUE;
@@ -4217,6 +4236,7 @@ EXPORT BOOL WINAPI RemoveDirectoryW(LPCWSTR path) {
   NTSTATUS status = NtQueryAttributesFile(&attributes, basic);
   if (!NT_SUCCESS(status)) return fail_nt(status);
   if (!(*(DWORD *)(basic + 32) & FILE_ATTRIBUTE_DIRECTORY)) { set_error(ERROR_DIRECTORY); return FALSE; }
+  if (*(DWORD *)(basic + 32) & FILE_ATTRIBUTE_REPARSE_POINT) return delete_reparse_point_node(&attributes, FILE_DIRECTORY_FILE_);
   status = NtDeleteFile(&attributes);
   return NT_SUCCESS(status) ? TRUE : fail_nt(status);
 }
@@ -4235,7 +4255,8 @@ EXPORT BOOL WINAPI MoveFileExW(LPCWSTR from, LPCWSTR to, DWORD flags) {
   }
   HANDLE h = NULL;
   IO_STATUS_BLOCK iosb;
-  NTSTATUS status = NtOpenFile(&h, DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES, &source, &iosb, 7, FILE_SYNCHRONOUS_IO_NONALERT_);
+  /* (a link is moved itself, not what it leads to) */
+  NTSTATUS status = NtOpenFile(&h, DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES, &source, &iosb, 7, FILE_SYNCHRONOUS_IO_NONALERT_ | FILE_OPEN_REPARSE_POINT_ | FILE_OPEN_FOR_BACKUP_INTENT_);
   if (!NT_SUCCESS(status)) return fail_nt(status);
   const ULONG name_bytes = target_name.Length;
   /* FILE_RENAME_INFORMATION {BOOLEAN replace; HANDLE root; ULONG name length; WCHAR name[]}: the name's length and the name follow the handle, at 16
@@ -4447,6 +4468,8 @@ static void fill_find_data(const BYTE *record, WIN32_FIND_DATAW *data) {
   if (units > MAX_PATH - 1) units = MAX_PATH - 1;
   memcpy(data->cFileName, record + 94, units * 2);
   data->cFileName[units] = 0;
+  /* A reparse point's tag: in a FILE_BOTH_DIR_INFORMATION record it is where the EaSize would be. */
+  if (data->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) data->dwReserved0 = *(const DWORD *)(record + 64);
 }
 
 /* `expand` says whether 8.3 aliases in the directory part are turned into the long names (the 8.3 code itself lists directories without that). */

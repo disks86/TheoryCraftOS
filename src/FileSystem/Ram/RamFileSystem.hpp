@@ -56,9 +56,14 @@ class RamFileSystem final : public IFileSystem {
   Status create_hard_link(StringView existing, StringView link) override;
   Status create_symbolic_link(StringView link, StringView target, bool target_is_directory) override;
   Status read_symbolic_link(StringView path, String* target, bool* target_is_directory) override;
+  Status get_node_attribute(StringView path, NodeAttribute which, ByteBuffer* out) override;
+  Status set_node_attribute(StringView path, NodeAttribute which, ConstByteView data) override;
+  Status find_object_id(StringView within, ConstByteView object_id, String* found) override;
+  bool reparse_points_used() const override { return __atomic_load_n(&reparse_used_, __ATOMIC_ACQUIRE); }
   Status flush() override { return Status::Ok; }
 
  private:
+  struct NodeAttributes;
   struct Content;
   struct Node;
   class File;
@@ -74,6 +79,12 @@ class RamFileSystem final : public IFileSystem {
   Status resolve_from(Node* start, StringView path, Node** node, uint32_t* hops, bool allow_dotdot = false);
   // The directory a path's last component would be made in, and that component's name; does not look at (or follow) a node of that name.
   Status resolve_parent(StringView path, Node** parent, StringView* leaf);
+  // The node `path` names itself: its last name is not followed if it is a symbolic link (the root for "/").
+  Status lookup_no_follow(StringView path, Node** node);
+  // The node's reparse point and object identifier: a file's are its Content's (shared by its hard links), a directory's or link's its own.
+  static NodeAttributes& node_attributes(Node& node);
+  // The path of the node below `directory` (whose own path is in *path) with the object identifier, depth first; *path holds it when true.
+  static bool find_object_id_below(const Node& directory, ConstByteView object_id, String* path, uint32_t depth);
   // The target of a symlink node, resolved against `from` (the link's own directory) if relative, from the root if it starts with '/'.
   Status follow_symlink(const Node& link, Node* from, Node** node, uint32_t* hops);
   Status add_child(Node& parent, StringView name, NodeType type, Node** created);
@@ -84,6 +95,7 @@ class RamFileSystem final : public IFileSystem {
   allocators::IAllocator& allocator_;
   const uint64_t limit_;
   uint64_t used_ = 0;                    // bytes in all files
+  bool reparse_used_ = false;            // a reparse point was ever set on a node (reparse_points_used)
   mutable kernel::RecursiveMutex mutex_;
   UniquePointer<Node> root_;
 };

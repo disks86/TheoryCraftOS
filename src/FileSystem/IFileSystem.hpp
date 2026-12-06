@@ -20,6 +20,7 @@
 #include "FileSystem/FileSystemTypes.hpp"
 #include "FileSystem/IDirectory.hpp"
 #include "FileSystem/IFile.hpp"
+#include "Utility/ByteBuffer.hpp"
 #include "Utility/String.hpp"
 #include "Utility/StringView.hpp"
 #include "Utility/UniquePointer.hpp"
@@ -106,6 +107,28 @@ class IFileSystem {
     exit->clear();
     return Status::Ok;
   }
+  // The node attribute `which` (FileSystemTypes.hpp: a reparse point, an object identifier) of the node at `path`, whose last name is not followed if it is a
+  // symbolic link. Ok with *out empty when the node has none. Unsupported by a file system that keeps none (FileSystemInfo::node_attributes says which do).
+  virtual Status get_node_attribute(StringView path, NodeAttribute which, ByteBuffer* out) {
+    (void)path; (void)which;
+    out->clear();
+    return Status::Unsupported;
+  }
+  // Gives the node at `path` the attribute (empty `data`: takes it away; a node without one is left as it is). InvalidArgument for one longer than the kind allows
+  // (kMaxReparsePoint, kObjectIdSize). Unsupported by a file system that keeps none; ReadOnly on a read-only volume.
+  virtual Status set_node_attribute(StringView path, NodeAttribute which, ConstByteView data) {
+    (void)path; (void)which; (void)data;
+    return Status::Unsupported;
+  }
+  // The node, on the volume that holds `within`, whose object identifier starts with `object_id` (16 bytes): its path, from this file system's root, in *found.
+  // NotFound if no node of that volume has it.
+  virtual Status find_object_id(StringView within, ConstByteView object_id, String* found) {
+    (void)within; (void)object_id;
+    found->clear();
+    return Status::Unsupported;
+  }
+  // Whether any node of this file system may have a reparse point: a caller that follows them along every path it opens can skip the walk when none does.
+  virtual bool reparse_points_used() const { return false; }
 
  protected:
   constexpr IFileSystem() = default;

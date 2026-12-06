@@ -32,10 +32,18 @@ void touch_time(uint64_t* modified) {
 constexpr uint32_t kMaxSymlinkHops = 32;
 }  // namespace
 
+// The reparse point and the object identifier of a file or directory (FileSystemTypes.hpp's NodeAttribute), empty when it has none.
+struct RamFileSystem::NodeAttributes {
+  explicit NodeAttributes(allocators::IAllocator& a) : reparse(a), object_id(a) {}
+  ByteBuffer reparse;
+  ByteBuffer object_id;
+  ByteBuffer& of(NodeAttribute which) { return which == NodeAttribute::ReparsePoint ? reparse : object_id; }
+};
+
 // What a file's name(s) point to: its bytes, and the metadata real file systems keep once per file rather than once per name (NTFS hard links work the same way). A
 // directory or a symbolic link has no Content; only File nodes do, and create_hard_link() is what gives two Nodes the same one.
 struct RamFileSystem::Content {
-  explicit Content(allocators::IAllocator& a) : allocator(a) {}
+  explicit Content(allocators::IAllocator& a) : allocator(a), attributes(a) {}
   ~Content() { allocator.deallocate(data); }
   allocators::IAllocator& allocator;
   uint8_t* data = nullptr;
@@ -46,11 +54,12 @@ struct RamFileSystem::Content {
   bool read_only = false;
   uint64_t id = 0;          // the file's identity, the same through every hard link
   uint32_t links = 0;       // directory entries that name this data
+  NodeAttributes attributes;      // the file's reparse point and object identifier (every hard link's)
 };
 
 struct RamFileSystem::Node {
   Node(allocators::IAllocator& a, Node* parent_node, StringView node_name, NodeType node_type)
-      : allocator(a), parent(parent_node), type(node_type), children(a), target(a) {
+      : allocator(a), parent(parent_node), type(node_type), children(a), target(a), attributes(a) {
     name.assign(node_name);
     created = modified = unix_time_now();
   }
@@ -66,6 +75,7 @@ struct RamFileSystem::Node {
   bool target_is_directory = false;        // symbolic links: a hint for a target that may not exist yet
   uint32_t open_count = 0;                 // directories and symbolic links (files count through their Content instead, shared by every link)
   uint64_t created = 0, modified = 0;      // directories and symbolic links keep their own (a file's are on its Content, shared by every hard link)
+  NodeAttributes attributes;               // directories and symbolic links: their reparse point and object identifier (a file's are on its Content)
 };
 
 class RamFileSystem::File final : public IFile {
@@ -149,6 +159,80 @@ class RamFileSystem::Directory final : public IDirectory {
 RamFileSystem::RamFileSystem(allocators::IAllocator& allocator, uint64_t limit_bytes)
     : allocator_(allocator), limit_(limit_bytes), root_(UniquePointer<Node>::make(allocator, allocator, nullptr, StringView(), NodeType::Directory)) {}
 
+Status RamFileSystem::lookup_no_follow(StringView path, Node** node) {
+  StringView rest = path, component;
+  bool any = false;
+  while (next_component(&rest, &component)) if (!is_dot(component)) { any = true; break; }
+  if (!any) {      // the root
+    if (!root_) [[unlikely]] return Status::OutOfMemory;
+    *node = root_.get();
+    return Status::Ok;
+  }
+  Node* parent = nullptr;
+  StringView leaf;
+  const Status found = resolve_parent(path, &parent, &leaf);
+  if (found != Status::Ok) return found;
+  const uint64_t at = find_child(*parent, leaf);
+  if (at == StringView::npos) return Status::NotFound;
+  *node = parent->children[at].get();
+  return Status::Ok;
+}
+
+Status RamFileSystem::get_node_attribute(StringView path, NodeAttribute which, ByteBuffer* out) {
+  kernel::ScopedRecursiveMutex lock(mutex_);
+  out->clear();
+  Node* node = nullptr;
+  const Status found = lookup_no_follow(path, &node);
+  if (found != Status::Ok) return found;
+  if (!out->append(node_attributes(*node).of(which).view())) [[unlikely]] return Status::OutOfMemory;
+  return Status::Ok;
+}
+
+Status RamFileSystem::set_node_attribute(StringView path, NodeAttribute which, ConstByteView data) {
+  kernel::ScopedRecursiveMutex lock(mutex_);
+  if (data.size() > (which == NodeAttribute::ReparsePoint ? kMaxReparsePoint : kObjectIdSize)) [[unlikely]] return Status::InvalidArgument;
+  Node* node = nullptr;
+  const Status found = lookup_no_follow(path, &node);
+  if (found != Status::Ok) return found;
+  ByteBuffer& kept = node_attributes(*node).of(which);
+  if (data.empty()) {
+    kept.clear();
+    return Status::Ok;
+  }
+  ByteBuffer fresh(allocator_);      // (built aside: the attribute stays as it was if there is no memory for the new one)
+  if (!fresh.append(data)) [[unlikely]] return Status::OutOfMemory;
+  kept.clear();
+  if (!kept.append(fresh.view())) [[unlikely]] return Status::OutOfMemory;
+  if (which == NodeAttribute::ReparsePoint) __atomic_store_n(&reparse_used_, true, __ATOMIC_RELEASE);
+  return Status::Ok;
+}
+
+bool RamFileSystem::find_object_id_below(const Node& directory, ConstByteView object_id, String* path, uint32_t depth) {
+  if (depth > 256) [[unlikely]] return false;      // (deeper than any path can name)
+  for (const UniquePointer<Node>& child : directory.children) {
+    const uint64_t mark = path->size();
+    if ((mark != 1 && !path->push_back('/')) || !path->append(child->name.view())) [[unlikely]] return false;
+    const Node& node = *child;
+    const ConstByteView id = (node.type == NodeType::File && node.content ? node.content->attributes : node.attributes).object_id.view();
+    if (id.size() >= object_id.size() && id.first(object_id.size()).equals(object_id)) return true;
+    if (node.type == NodeType::Directory && find_object_id_below(node, object_id, path, depth + 1)) return true;
+    path->truncate(mark);
+  }
+  return false;
+}
+
+Status RamFileSystem::find_object_id(StringView within, ConstByteView object_id, String* found) {
+  (void)within;      // (one volume)
+  kernel::ScopedRecursiveMutex lock(mutex_);
+  if (object_id.empty() || !root_) [[unlikely]] return Status::InvalidArgument;
+  if (!found->assign("/")) [[unlikely]] return Status::OutOfMemory;
+  const ConstByteView root_id = root_->attributes.object_id.view();
+  if (root_id.size() >= object_id.size() && root_id.first(object_id.size()).equals(object_id)) return Status::Ok;
+  if (find_object_id_below(*root_, object_id, found, 0)) return Status::Ok;
+  found->clear();
+  return Status::NotFound;
+}
+
 RamFileSystem::~RamFileSystem() = default;
 
 FileSystemInfo RamFileSystem::info() const {
@@ -157,6 +241,7 @@ FileSystemInfo RamFileSystem::info() const {
   result.type_name.assign("ramfs");
   result.total_bytes = limit_;
   result.free_bytes = limit_ ? limit_ - used_ : 0;
+  result.node_attributes = true;
   return result;
 }
 
@@ -177,7 +262,11 @@ void RamFileSystem::describe(const Node& node, DirectoryEntry* entry) {
   entry->created = file_node ? node.content->created : node.created;
   entry->file_id = file_node ? node.content->id : 0;
   entry->link_count = file_node ? node.content->links : 0;
+  const ConstByteView reparse = (file_node ? node.content->attributes : node.attributes).reparse.view();
+  entry->reparse_tag = reparse.size() >= 4 ? reparse[0] | (uint32_t{reparse[1]} << 8) | (uint32_t{reparse[2]} << 16) | (uint32_t{reparse[3]} << 24) : 0;
 }
+
+RamFileSystem::NodeAttributes& RamFileSystem::node_attributes(Node& node) { return node.type == NodeType::File && node.content ? node.content->attributes : node.attributes; }
 
 Status RamFileSystem::follow_symlink(const Node& link, Node* from, Node** node, uint32_t* hops) {
   if (++*hops > kMaxSymlinkHops) return Status::TooManyLinks;
@@ -365,7 +454,8 @@ Status RamFileSystem::remove(StringView path) {
   const uint64_t at = find_child(*parent, leaf);
   if (at == StringView::npos) return Status::NotFound;
   Node& node = *parent->children[at];
-  const bool busy = node.type == NodeType::File ? (node.content && node.content->open_count) : node.open_count != 0;
+  // An open file keeps its data, not its names: one name of several (a hard link) can go while the file is open (open files hold the Content); the last one cannot.
+  const bool busy = node.type == NodeType::File ? (node.content && node.content->open_count && node.content->links <= 1) : node.open_count != 0;
   if (busy) return Status::Busy;
   if (node.type == NodeType::Directory && node.children.count()) return Status::NotEmpty;
   // Only when this is the last name for the content (no other hard link, and nothing has it open, or this would have been Busy above) does removing it free the bytes.

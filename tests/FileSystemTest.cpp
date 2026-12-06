@@ -923,10 +923,67 @@ static void test_set_metadata() {
   if (fsp) check_metadata(*fsp, "fat32");
 }
 
+// Node attributes (reparse points, object identifiers): kept per file (every hard link sees them), kept through a rename, gone with the node, refused when too
+// long, found again by object identifier.
+static void test_node_attributes() {
+  TestAllocator a;
+  {
+    RamFileSystem fs(a);
+    CHECK(fs.info().node_attributes && !fs.reparse_points_used());
+    CHECK_STATUS(fs.create_directory("/d"), Status::Ok);
+    UniquePointer<IFile> f;
+    CHECK_STATUS(fs.open_file("/d/f", OpenMode::CreateOrOpen, &f), Status::Ok);
+    f = UniquePointer<IFile>();
+    ByteBuffer got(a);
+    CHECK_STATUS(fs.get_node_attribute("/d/f", NodeAttribute::ReparsePoint, &got), Status::Ok);
+    CHECK(got.size() == 0);
+    CHECK_STATUS(fs.get_node_attribute("/d/missing", NodeAttribute::ReparsePoint, &got), Status::NotFound);
+    const uint8_t tag[] = {0xEF, 0xBE, 0, 0, 0, 0, 0, 0, 1, 2, 3};
+    CHECK_STATUS(fs.set_node_attribute("/d/f", NodeAttribute::ReparsePoint, ConstByteView(tag, sizeof tag)), Status::Ok);
+    CHECK(fs.reparse_points_used());
+    DirectoryEntry e;
+    CHECK_STATUS(fs.stat("/d/f", &e), Status::Ok);
+    CHECK(e.reparse_tag == 0xBEEF);
+    CHECK_STATUS(fs.create_hard_link("/d/f", "/d/g"), Status::Ok);
+    CHECK_STATUS(fs.get_node_attribute("/d/g", NodeAttribute::ReparsePoint, &got), Status::Ok);
+    CHECK(got.view().equals(ConstByteView(tag, sizeof tag)));
+    CHECK_STATUS(fs.rename("/d/g", "/h"), Status::Ok);
+    CHECK_STATUS(fs.stat("/h", &e), Status::Ok);
+    CHECK(e.reparse_tag == 0xBEEF);
+    // An object identifier on the directory, found by its first 16 bytes; the listing shows the file's tag.
+    uint8_t id[kObjectIdSize] = {};
+    for (uint32_t i = 0; i < kObjectIdSize; ++i) id[i] = uint8_t(i + 1);
+    CHECK_STATUS(fs.set_node_attribute("/d", NodeAttribute::ObjectId, ConstByteView(id, sizeof id)), Status::Ok);
+    String found(a);
+    CHECK_STATUS(fs.find_object_id("/", ConstByteView(id, 16), &found), Status::Ok);
+    CHECK(found.view().equals("/d"));
+    uint8_t other[16] = {9};
+    CHECK_STATUS(fs.find_object_id("/", ConstByteView(other, 16), &found), Status::NotFound);
+    UniquePointer<IDirectory> dir;
+    CHECK_STATUS(fs.open_directory("/d", &dir), Status::Ok);
+    bool listed = false;
+    while (dir->next(&e) == Status::Ok) if (e.name.view().equals("f")) listed = e.reparse_tag == 0xBEEF;
+    CHECK(listed);
+    dir = UniquePointer<IDirectory>();
+    // Too long, taken away, gone with the node.
+    uint8_t big[kObjectIdSize + 1] = {};
+    CHECK_STATUS(fs.set_node_attribute("/d", NodeAttribute::ObjectId, ConstByteView(big, sizeof big)), Status::InvalidArgument);
+    CHECK_STATUS(fs.set_node_attribute("/h", NodeAttribute::ReparsePoint, ConstByteView()), Status::Ok);
+    CHECK_STATUS(fs.stat("/d/f", &e), Status::Ok);
+    CHECK(e.reparse_tag == 0);
+    CHECK_STATUS(fs.set_node_attribute("/d/f", NodeAttribute::ObjectId, ConstByteView(other, 16)), Status::Ok);
+    CHECK_STATUS(fs.remove("/d/f"), Status::Ok);
+    CHECK_STATUS(fs.remove("/h"), Status::Ok);
+    CHECK_STATUS(fs.find_object_id("/", ConstByteView(other, 16), &found), Status::NotFound);
+  }
+  CHECK(a.live == 0);
+}
+
 int main() {
   test_times();
   test_paths();
   test_ram();
+  test_node_attributes();
   test_layout();
   test_fat(FatImage::F12, 512, "FAT12");
   test_fat(FatImage::F16, 512, "FAT16");
