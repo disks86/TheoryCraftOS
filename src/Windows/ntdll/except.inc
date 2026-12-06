@@ -526,6 +526,75 @@ EXPORT LPTOP_LEVEL_EXCEPTION_FILTER NTAPI RtlSetUnhandledExceptionFilter(LPTOP_L
 
 /* ---- dispatching an exception ------------------------------------------------------------------------------------------------------------------------------- */
 
+/* Every frame handler is called through one of two small functions whose own frames have handlers, as Windows' RtlpExecuteHandlerForException and
+ * RtlpExecuteHandlerForUnwind do. Each keeps the DISPATCHER_CONTEXT of the dispatch or unwind that called it at its establisher frame + 0x20, so that an exception
+ * raised inside the handler (a nested exception), when its own dispatch or unwind walks up through that frame, can see where the first one was:
+ * - tcos_nested_exception_handler (dispatch only): the dispatch of the new exception gets ExceptionNestedException with the establisher frame the first dispatch was
+ *   at; the frames up to that one see EXCEPTION_NESTED_CALL.
+ * - tcos_unwind_exception_handler (dispatch and unwind): ExceptionCollidedUnwind, with the state of the first unwind (the frame it was at and its CONTEXT) copied
+ *   into the caller's DISPATCHER_CONTEXT: the new dispatch or unwind goes on from the frame the first unwind was unwinding (an unwind sees that frame with
+ *   EXCEPTION_COLLIDED_UNWIND), and the frames between are passed over. */
+EXCEPTION_DISPOSITION tcos_nested_exception_handler(EXCEPTION_RECORD *record, PVOID frame, CONTEXT *context, DISPATCHER_CONTEXT *dc);
+EXCEPTION_DISPOSITION tcos_unwind_exception_handler(EXCEPTION_RECORD *record, PVOID frame, CONTEXT *context, DISPATCHER_CONTEXT *dc);
+EXCEPTION_DISPOSITION call_seh_handler(EXCEPTION_RECORD *record, PVOID frame, CONTEXT *context, DISPATCHER_CONTEXT *dc, PEXCEPTION_ROUTINE handler);
+EXCEPTION_DISPOSITION call_unwind_handler(EXCEPTION_RECORD *record, PVOID frame, CONTEXT *context, DISPATCHER_CONTEXT *dc, PEXCEPTION_ROUTINE handler);
+__asm__(
+    ".text\n"
+    ".seh_proc call_seh_handler\n"
+    "call_seh_handler:\n"
+    "  subq $0x28, %rsp\n"
+    "  .seh_stackalloc 0x28\n"
+    "  .seh_endprologue\n"
+    "  .seh_handler tcos_nested_exception_handler, @except\n"
+    "  movq %r9, 0x20(%rsp)\n"      /* the DISPATCHER_CONTEXT, at the establisher frame + 0x20 */
+    "  callq *0x50(%rsp)\n"         /* the handler: the fifth argument */
+    "  nop\n"
+    "  addq $0x28, %rsp\n"
+    "  ret\n"
+    "  .seh_endproc\n"
+    ".seh_proc call_unwind_handler\n"
+    "call_unwind_handler:\n"
+    "  subq $0x28, %rsp\n"
+    "  .seh_stackalloc 0x28\n"
+    "  .seh_endprologue\n"
+    "  .seh_handler tcos_unwind_exception_handler, @except, @unwind\n"
+    "  movq %r9, 0x20(%rsp)\n"
+    "  callq *0x50(%rsp)\n"
+    "  nop\n"
+    "  addq $0x28, %rsp\n"
+    "  ret\n"
+    "  .seh_endproc\n");
+
+static const DISPATCHER_CONTEXT *outer_dispatch(PVOID frame) { return *(DISPATCHER_CONTEXT *const *)((BYTE *)frame + 0x20); }
+__attribute__((used)) EXCEPTION_DISPOSITION tcos_nested_exception_handler(EXCEPTION_RECORD *record, PVOID frame, CONTEXT *context, DISPATCHER_CONTEXT *dc) {
+  (void)context;
+  if (record->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) return ExceptionContinueSearch;
+  dc->EstablisherFrame = outer_dispatch(frame)->EstablisherFrame;
+  return ExceptionNestedException;
+}
+__attribute__((used)) EXCEPTION_DISPOSITION tcos_unwind_exception_handler(EXCEPTION_RECORD *record, PVOID frame, CONTEXT *context, DISPATCHER_CONTEXT *dc) {
+  (void)record; (void)context;
+  const DISPATCHER_CONTEXT *outer = outer_dispatch(frame);
+  dc->ControlPc = outer->ControlPc;
+  dc->ImageBase = outer->ImageBase;
+  dc->FunctionEntry = outer->FunctionEntry;
+  dc->EstablisherFrame = outer->EstablisherFrame;
+  dc->LanguageHandler = outer->LanguageHandler;
+  dc->HandlerData = outer->HandlerData;
+  dc->HistoryTable = outer->HistoryTable;
+  dc->ScopeIndex = outer->ScopeIndex;
+  *dc->ContextRecord = *outer->ContextRecord;
+  dc->ContextRecord->ContextFlags &= ~(DWORD)0x40;      /* (a CONTEXT alone: no CONTEXT_EX follows the copy) */
+  return ExceptionCollidedUnwind;
+}
+
+/* After a collided unwind: the frame the DISPATCHER_CONTEXT names (its ControlPc and function, `c` the CONTEXT in it) is taken off `c`, which then is in its caller. */
+static void unwind_collided_frame(const DISPATCHER_CONTEXT *dc, CONTEXT *c) {
+  PVOID data = NULL;
+  ULONG64 frame = 0;
+  RtlVirtualUnwind(UNW_FLAG_NHANDLER, dc->ImageBase, dc->ControlPc, dc->FunctionEntry, c, &data, &frame, NULL);
+}
+
 /* The handlers of the frames from the one `context` is in, outwards. TRUE: a handler wants the thread to go on with `context` (which it may have changed). FALSE: nobody handled it. */
 static BOOLEAN dispatch_exception(EXCEPTION_RECORD *record, CONTEXT *context);
 EXPORT BOOLEAN NTAPI RtlDispatchException(EXCEPTION_RECORD *record, CONTEXT *context) {
@@ -539,14 +608,33 @@ static BOOLEAN dispatch_exception(EXCEPTION_RECORD *record, CONTEXT *context) {
   current.ContextFlags &= ~(DWORD)0x40;      /* (the unwound contexts are CONTEXTs alone: no CONTEXT_EX and extended state follow them) */
   DISPATCHER_CONTEXT dc;
   EXCEPTION_RECORD again;
+  ULONG64 nested_frame = 0;      /* (a nested exception: the frame the first dispatch was at, up to which the handlers see EXCEPTION_NESTED_CALL) */
   for (unsigned depth = 0; depth < MAX_FRAMES && current.Rip != 0; ++depth) {
     own = current;
     PEXCEPTION_ROUTINE handler = unwind_step(UNW_FLAG_EHANDLER, &dc, &current);
+  next_handler:
     if (!stack_contains(dc.EstablisherFrame)) return FALSE;
     if (!handler) continue;
     dc.ContextRecord = &own;
     for (;;) {
-      const EXCEPTION_DISPOSITION d = ((LANGUAGE_HANDLER)handler)(record, (PVOID)dc.EstablisherFrame, context, &dc);
+      const EXCEPTION_DISPOSITION d = call_seh_handler(record, (PVOID)dc.EstablisherFrame, context, &dc, handler);
+      if (nested_frame && dc.EstablisherFrame == nested_frame) {      /* (the frame the nested exception came from has had it: the frames outside see it as it is) */
+        record->ExceptionFlags &= ~(DWORD)EXCEPTION_NESTED_CALL;
+        nested_frame = 0;
+      }
+      if (d == ExceptionNestedException) {
+        record->ExceptionFlags |= EXCEPTION_NESTED_CALL;
+        if (dc.EstablisherFrame > nested_frame) nested_frame = dc.EstablisherFrame;
+        break;
+      }
+      if (d == ExceptionCollidedUnwind) {
+        /* The exception came from an unwind handler: the search goes on with the frame that unwind was at (its CONTEXT is in `own` now), whose handler is called
+         * next, then outwards from it; the frames in between are passed over. */
+        current = own;
+        unwind_collided_frame(&dc, &current);
+        handler = dc.LanguageHandler;
+        goto next_handler;
+      }
       if (d == ExceptionContinueExecution) {
         if (!(record->ExceptionFlags & EXCEPTION_NONCONTINUABLE)) return TRUE;
         /* A handler may not resume a noncontinuable exception: that is an exception of its own, which the same frame's handler (from where it left off) and the frames
@@ -559,7 +647,7 @@ static BOOLEAN dispatch_exception(EXCEPTION_RECORD *record, CONTEXT *context) {
         record = &again;
         continue;
       }
-      if (d == ExceptionContinueSearch || d == ExceptionNestedException) break;
+      if (d == ExceptionContinueSearch) break;
       return FALSE;
     }
   }
@@ -734,6 +822,7 @@ EXPORT void NTAPI RtlUnwindEx(PVOID target_frame, PVOID target_ip, EXCEPTION_REC
   next = context;
   for (unsigned depth = 0; depth < MAX_FRAMES && next.Rip != 0; ++depth) {
     PEXCEPTION_ROUTINE handler = unwind_step(UNW_FLAG_UHANDLER, &dc, &next);
+  unwind_frame:
     if (!dc.EstablisherFrame || !stack_contains(dc.EstablisherFrame)) break;
     const int at_target = target_frame && dc.EstablisherFrame == (ULONG64)target_frame;
     if (handler) {
@@ -741,7 +830,21 @@ EXPORT void NTAPI RtlUnwindEx(PVOID target_frame, PVOID target_ip, EXCEPTION_REC
       dc.TargetIp = (ULONG64)target_ip;
       dc.HistoryTable = history;
       if (at_target) local.ExceptionFlags |= EXCEPTION_TARGET_UNWIND;
-      ((LANGUAGE_HANDLER)handler)(&local, (PVOID)dc.EstablisherFrame, &context, &dc);
+      const EXCEPTION_DISPOSITION d = call_unwind_handler(&local, (PVOID)dc.EstablisherFrame, &context, &dc, handler);
+      if (d == ExceptionCollidedUnwind) {
+        /* The handler started this unwind while another unwind was calling it: this one takes over where that one was - the frame it was unwinding (its CONTEXT
+         * is in `context` now), which sees EXCEPTION_COLLIDED_UNWIND, then the frames outside it. */
+        next = context;
+        unwind_collided_frame(&dc, &next);
+        handler = dc.LanguageHandler;
+        local.ExceptionFlags |= EXCEPTION_COLLIDED_UNWIND;
+        goto unwind_frame;
+      }
+      if (d != ExceptionContinueSearch) {      /* (an unwind handler may only go on with the search) */
+        EXCEPTION_RECORD invalid = {(DWORD)0xC0000026u /* STATUS_INVALID_DISPOSITION */, EXCEPTION_NONCONTINUABLE, &local, (PVOID)context.Rip, 0, {0}};
+        RtlRaiseException(&invalid);
+      }
+      local.ExceptionFlags &= ~(DWORD)EXCEPTION_COLLIDED_UNWIND;
     }
     if (at_target) break;
     context = next;
