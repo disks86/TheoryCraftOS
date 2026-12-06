@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "Process/WindowsStartup.hpp"
+#include "Process/WindowsRegistry.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/Utf16.hpp"
 #include "Windows/tcos_dll_layering.h"
@@ -285,6 +286,21 @@ bool map_shared_user_data(AddressSpace& space, uint32_t processor_count) {
   return space.map_shared(kSharedUserDataAddress, 4096, kProtRead, g_shared_user_data.data(), &g_shared_user_data);
 }
 
+// RTL_USER_PROCESS_PARAMETERS.Flags of a new process: NORMALIZED (the pointers are addresses), and PROCESS_PARAMS_IMAGE_KEY_MISSING (0x4000) when the image has no key of
+// its own under Image File Execution Options (HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\<file name>), which tells the loader
+// that it need not look there. Windows leaves the flag out for a process made with a debugger attached (DEBUG_PROCESS): the loader then reads the options itself.
+uint32_t parameters_flags(const WindowsStartupInput& input) {
+  constexpr uint32_t kNormalized = 1, kImageKeyMissing = 0x4000;
+  if ((input.startup && input.startup->debugged) || !input.allocator) return kNormalized;
+  StringView file = input.image_path;
+  for (uint64_t i = 0; i < input.image_path.size(); ++i) {
+    if (input.image_path[i] == '\\' || input.image_path[i] == '/') file = input.image_path.without_prefix(i + 1);
+  }
+  String key(*input.allocator);
+  if (file.empty() || !key.assign("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\") || !key.append(file)) [[unlikely]] return kNormalized | kImageKeyMissing;
+  return windowsabi::registry_key_exists(*input.allocator, windowsabi::RegistryHive::LocalMachine, key.view()) ? kNormalized : kNormalized | kImageKeyMissing;
+}
+
 }  // namespace
 
 LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, const LoadedImage& image, const WindowsStartupInput& input, WindowsStartup* out) {
@@ -383,7 +399,7 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
   w.bytes(desktop_at, desktop_info.view());
   w.u32(parameters + 0x00, uint32_t(parameters_bytes));      // MaximumLength
   w.u32(parameters + 0x04, uint32_t(parameters_bytes));      // Length
-  w.u32(parameters + 0x08, 1);                               // Flags: RTL_USER_PROC_PARAMS_NORMALIZED
+  w.u32(parameters + 0x08, parameters_flags(input));          // Flags: RTL_USER_PROC_PARAMS_NORMALIZED, and PROCESS_PARAMS_IMAGE_KEY_MISSING
   w.u64(parameters + 0x20, kStdInputHandle);
   w.u64(parameters + 0x28, kStdOutputHandle);
   w.u64(parameters + 0x30, kStdErrorHandle);

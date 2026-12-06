@@ -1051,11 +1051,15 @@ bool Task::set_affinity(uint64_t thread_id, uint64_t mask) {
   if (thread_id == 0) {      // the process's mask (as Windows: only processors that exist, at least one): every thread takes it, a mask of its own included
     if (mask == 0 || (mask & ~online) != 0) [[unlikely]] return false;
     process_mask = mask;
+    Thread* const caller = current_thread();
+    bool caller_is_ours = false;
     for (UserThread* t = threads; t; t = t->next) {
+      caller_is_ours |= t->thread == caller;
       t->core_mask = mask;
       t->affinity_explicit = false;
       if (t->spawned && t->thread && !t->joined && !t->finished) set_thread_core_mask(t->thread, t->core_mask);
     }
+    if (caller_is_ours) move_to_allowed_core();      // (the caller is one of them: it leaves a core it may no longer use before this returns)
     return true;
   }
   UserThread* t = find_thread(thread_id);
@@ -1069,7 +1073,10 @@ bool Task::set_affinity(uint64_t thread_id, uint64_t mask) {
     t->core_mask = allowed;
     t->affinity_explicit = true;
   }
-  if (t->spawned && t->thread && !t->joined && !t->finished) set_thread_core_mask(t->thread, t->core_mask);
+  if (t->spawned && t->thread && !t->joined && !t->finished) {
+    set_thread_core_mask(t->thread, t->core_mask);
+    if (t->thread == current_thread()) move_to_allowed_core();      // (the calling thread is on an allowed core when this returns, as on Windows and Linux)
+  }
   return true;
 }
 

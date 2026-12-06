@@ -89,6 +89,8 @@ enum class RegistryHive : uint8_t { ClassesRoot, CurrentUser, LocalMachine, User
 // False if there is no registry, no such key or no such value.
 [[nodiscard]] bool registry_get_value(RegistryHive hive, StringView key, StringView name, uint32_t* type, ByteBuffer* data);
 void registry_delete_value(RegistryHive hive, StringView key, StringView name);
+// Whether the key exists (false too if there is no registry yet, or memory ran out). `allocator` is for the path while it is looked up.
+[[nodiscard]] bool registry_key_exists(allocators::IAllocator& allocator, RegistryHive hive, StringView key);
 // Deletes the key with everything under it; with `only_if_empty`, only a key that has no values and no keys under it.
 void registry_delete_key(RegistryHive hive, StringView key, bool only_if_empty);
 

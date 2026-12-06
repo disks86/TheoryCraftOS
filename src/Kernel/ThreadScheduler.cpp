@@ -1382,6 +1382,20 @@ bool set_thread_core_mask(Thread* t, uint64_t mask) {
   return true;
 }
 
+void move_to_allowed_core() {
+  if (!g.running || !irq_enabled()) return;
+  Thread* me = current_thread();
+  // (the yield requeues it on this core, where pick_next passes it over; finish_switch then queues it where it may run. Bounded: a mask that allows no
+  // online core leaves it where it is, as set_thread_core_mask's "any core may still take it")
+  for (uint32_t attempt = 0; attempt < 64; ++attempt) {
+    const uint64_t flags = irq_save();
+    const bool allowed = eligible(me, this_core());
+    irq_restore(flags);
+    if (allowed) return;
+    yield();
+  }
+}
+
 void set_thread_affinity(Thread* t, int32_t core) { __atomic_store_n(&t->affinity, core, __ATOMIC_RELEASE); }
 
 void set_thread_priority(Thread* t, uint8_t priority) {

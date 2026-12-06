@@ -55,6 +55,15 @@ Process::ThreadRecord* thread_of(Process& p, uint64_t handle, bool null_is_curre
   return p.find_thread(p.files().token(slot));
 }
 
+// The status for a handle that names no thread: STATUS_OBJECT_TYPE_MISMATCH for a handle of another kind (the current-process pseudo handle, a descriptor that is open),
+// STATUS_INVALID_HANDLE for one that names nothing.
+uint32_t not_a_thread_status(Process& p, uint64_t handle) {
+  if (handle == ~uint64_t{0}) return kObjectTypeMismatch;      // NtCurrentProcess()
+  if (handle == 0 || handle % 4 != 0 || handle / 4 > Process::kMaxDescriptors) return kInvalidHandle;
+  const DescriptorKind kind = p.files().kind(handle / 4 - 1);
+  return kind == DescriptorKind::Closed || kind == DescriptorKind::Thread ? kInvalidHandle : kObjectTypeMismatch;      // (a thread handle whose record is gone: as before)
+}
+
 bool put32(Process& p, uint64_t address, uint32_t v) {
   const uint8_t raw[4] = {uint8_t(v), uint8_t(v >> 8), uint8_t(v >> 16), uint8_t(v >> 24)};
   return p.write_user(address, ConstByteView(raw, 4));
@@ -930,7 +939,7 @@ uint32_t nt_set_information_thread(Process& p, const SyscallRequest& r) {
   uint64_t remote_id = 0;
   if (remote_thread_handle(p, r.args[0], &remote_id)) return kSuccess;      // (the scheduling of another program's thread is that program's own: accepted, not applied)
   Process::ThreadRecord* record = thread_of(p, r.args[0]);
-  if (!record) return kInvalidHandle;
+  if (!record) [[unlikely]] return not_a_thread_status(p, r.args[0]);
   uint8_t in[16] = {};
   if (info_class == 38) {      // ThreadNameInformation: the name is what the UNICODE_STRING in the buffer points to
     if (length != 16) return kInfoLengthMismatch;
