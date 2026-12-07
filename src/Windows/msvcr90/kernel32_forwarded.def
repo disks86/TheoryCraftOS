@@ -1,0 +1,6 @@
+; The functions of kernel32.dll that msvcr90.dll / msvcr80.dll call and that kernel32.dll forwards to another library (kernelbase.dll, ntdll.dll:
+; build/windows32/kernel32_final.def): the import library of the 32-bit kernel32.dll is made from the names it defines itself, so the i686 build of
+; msvcr90 gets these from this list (scripts/build-msvcr.sh), as msvcp90 does (src/Windows/msvcp90/kernel32_forwarded.def).
+LIBRARY kernel32.dll
+EXPORTS
+SetConsoleCtrlHandler@8
