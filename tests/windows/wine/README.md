@@ -101,12 +101,16 @@ Checks that failed (Wine commit f343ca6), before the implementation of the libra
 | d3d10core d3d10core | not run | 2, then a crash in test_create_rendertarget_view (a buffer's render target view is refused: docs/Direct3D10.md). Without that test it runs to test_cube_maps within the emulator's 1800 s: 448, nearly all drawing of the kernel's gaps - 410 in test_texture (formats), 23 layered rendering (SV_RenderTargetArrayIndex), 12 test_texture1d, cube maps, 1 blend |
 | d3d11 d3d11 (after the Direct3D 10 work) | 41, then the crash at the depth view arrays | 7 (a child process, three texture formats), then a crash at a buffer's render target view (d3d11.c:4398) |
 
-The whole ntdll suite (28 tests, 2026-12-06, after the gap pass): every test runs to the end. 0 failed checks in every test except:
-- exception 23:
-  - 9 at line 3907: mingw's startup filter, which continues EXCEPTION_INVALID_HANDLE before UnhandledExceptionFilter runs.
-  - 8 at line 9710: OutputDebugStringA's second exception, which Wine marks todo.
-  - 6006: ProcessInstrumentationCallback.
-  - 6232-6236: win32k user callbacks.
+The whole ntdll suite (28 tests, 2026-12-07, after the exception pass): every test runs to the end. 0 failed checks in every test except:
+- exception 8 (23 before the exception pass; the ProcessInstrumentationCallback test now runs to its end and reaches 3 more):
+  - 6108, 6109: an alertable wait's APC comes through KiUserApcDispatcher from ntdll (NtDequeueApc, then a jump), not from the kernel, so the instrumentation
+    callback sees the wait's return and NtDequeueApc instead of one entry into KiUserApcDispatcher. Needs the kernel to deliver user APCs.
+  - 6154, 6232-6236: win32k user callbacks. user32 calls window procedures itself; the kernel never enters KiUserCallbackDispatcher (NtCallbackReturn says
+    STATUS_NO_CALLBACK_ACTIVE), so DestroyWindow has no callback for the instrumentation callback to see, and the registers above a window procedure are
+    the caller's rather than the zeroed ones of a kernel callback.
+  - Fixed in the pass: 3907 (9: mingw's startup filter continued EXCEPTION_INVALID_HANDLE - the tests now link a filter that passes every exception on, as
+    Wine's winecrt0 has; and kernel32's top-level filter is no longer ntdll's), 9710 (8: OutputDebugStringA falls back to a DBWIN monitor or DbgPrint,
+    which raises the second DBG_PRINTEXCEPTION_C in a debugged process), 6006 (ProcessInstrumentationCallback, with threads starting in LdrInitializeThunk).
 - file 4 (7454-7472): mapping and resizing a SEC_RESERVE section.
 - rtl 2:
   - 3464: wintrust does not import crypt32.
@@ -123,12 +127,12 @@ The gap pass fixed:
 - DLL load and unload debug events that wait for the debugger.
 - WoW64 breakpoint statuses.
 
-kernel32 on the same build: 0 except:
+kernel32 on the same build (2026-12-07): 0 except:
 - actctx 2: msvcr90 and msvcp90 from WinSxS.
 - debugger 4:
   - a 32-bit program that makes a window dies at start (1134).
   - the 64-bit ntdll and wow64 DLLs in WoW64 processes (1257, 1258, 1265).
-- toolhelp 21: these tests now run against a SysWOW64 test program and need the same WoW64 module set and windowed WoW64 programs.
+- toolhelp 16: these tests now run against a SysWOW64 test program and need the same WoW64 module set and windowed WoW64 programs.
 
 psapi now forwards to kernel32's K32 functions: 84.
 
