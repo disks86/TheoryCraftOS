@@ -1160,7 +1160,7 @@ bool step_date(Node* n, int32_t steps) {
     m = index - y * 12 + 1;
     put(y, 4), out.push_back('-'), put(m, 2);
   } else if (t == InputType::Week) {
-    int64_t w;
+    int64_t w = 1;
     digits(v.view(), 0, 4, &y), digits(v.view(), 6, 2, &w);
     const int64_t start = iso_week_start(y, w) + 7 * steps;
     // the ISO year of the date that is Thursday of that week

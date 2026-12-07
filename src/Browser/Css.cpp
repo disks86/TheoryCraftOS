@@ -2157,6 +2157,13 @@ bool gradient_function(StringView name, Gradient::Kind* kind, bool* repeating, b
   return false;
 }
 
+// Appends a stop while the gradient has room for one (a gradient with more stops keeps its first kMaxGradientStops).
+void add_gradient_stop(Gradient* g, const ColorStop& stop) {
+  if (g->stop_count >= kMaxGradientStops) return;
+  ArrayView<ColorStop>(g->stops, kMaxGradientStops)[g->stop_count] = stop;
+  ++g->stop_count;
+}
+
 // A colour stop: "<color> [<position> [<position>]]", or a hint "<position>". Positions are lengths / percentages, or (conic) angles as a part of the turn.
 bool parse_color_stops(StringView arg, const EvalContext& ctx, const ColorContext& colors, bool conic, Gradient* g) {
   uint64_t k = 0;
@@ -2180,18 +2187,18 @@ bool parse_color_stops(StringView arg, const EvalContext& ctx, const ColorContex
     stop.color = c;
     stop.current_color = tokens[0].trimmed().equals_ignore_case("currentcolor");
     if (n >= 2 && !position(tokens[1], &stop.position)) return false;
-    if (g->stop_count < kMaxGradientStops) g->stops[g->stop_count++] = stop;
+    add_gradient_stop(g, stop);
     if (n == 3) {
       ColorStop second = stop;
       if (!position(tokens[2], &second.position)) return false;
-      if (g->stop_count < kMaxGradientStops) g->stops[g->stop_count++] = second;
+      add_gradient_stop(g, second);
     }
     return true;
   }
   if (n != 1) return false;   // a hint
   stop.hint = true;
   if (!position(tokens[0], &stop.position)) return false;
-  if (g->stop_count < kMaxGradientStops) g->stops[g->stop_count++] = stop;
+  add_gradient_stop(g, stop);
   return true;
 }
 

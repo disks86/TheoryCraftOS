@@ -130,19 +130,18 @@ uint64_t FormatConverter::output_bytes_for(uint64_t in_bytes) const {
 namespace {
 // Stereo 16-bit from any format.
 void expand(const StreamFormat& format, const uint8_t* in, uint32_t frames, int16_t* out) {
+  // (configure() takes only one or two channels: the second is the first for mono)
+  const uint32_t channels = format.channels == 2 ? 2 : 1;
+  const bool s16 = format.type == SampleType::S16;
+  auto sample = [&](uint32_t index) -> int32_t {
+    if (s16) return static_cast<int16_t>(in[index * 2] | (in[index * 2 + 1] << 8));
+    return (int32_t{in[index]} - 128) * 256;
+  };
   for (uint32_t i = 0; i < frames; ++i) {
-    int32_t samples[2];
-    for (uint32_t c = 0; c < format.channels; ++c) {
-      if (format.type == SampleType::S16) {
-        const uint8_t* p = in + (i * format.channels + c) * 2;
-        samples[c] = static_cast<int16_t>(p[0] | (p[1] << 8));
-      } else {
-        samples[c] = (int32_t{in[i * format.channels + c]} - 128) * 256;
-      }
-    }
-    if (format.channels == 1) samples[1] = samples[0];
-    out[2 * i] = static_cast<int16_t>(samples[0]);
-    out[2 * i + 1] = static_cast<int16_t>(samples[1]);
+    const int32_t left = sample(i * channels);
+    const int32_t right = channels == 2 ? sample(i * channels + 1) : left;
+    out[2 * i] = static_cast<int16_t>(left);
+    out[2 * i + 1] = static_cast<int16_t>(right);
   }
 }
 

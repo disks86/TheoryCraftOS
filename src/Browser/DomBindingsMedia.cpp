@@ -1788,7 +1788,7 @@ NATIVE(ctx_get_image_data) {
 NATIVE(ctx_put_image_data) {
   CTX();
   if (!need_args(vm, argc, 3, "putImageData")) return false;
-  uint32_t w, h;
+  uint32_t w = 0, h = 0;
   List<uint32_t> pixels(vm.allocator());
   if (!read_image_data(vm, args[0], &w, &h, &pixels)) return false;
   NUM(1, dx); NUM(2, dy);

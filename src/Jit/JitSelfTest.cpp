@@ -27,7 +27,7 @@ namespace jit {
 namespace {
 
 uint64_t helper(void* state, uint64_t a, uint64_t b) {
-  uint64_t word0;
+  uint64_t word0 = 0;
   bytes_of(word0).copy_from(ConstByteView(static_cast<const uint8_t*>(state), 8));   // (the state block is at least 8 bytes: see the program)
   return (a * 31) ^ (b + word0);
 }

@@ -20,6 +20,7 @@
 #pragma once
 #include <stdint.h>
 #include "Hardware/VideoCodec/Intel/IntelMfxCommands.hpp"
+#include "Utility/ArrayView.hpp"
 
 namespace hardware {
 namespace intel_enc {
@@ -37,24 +38,29 @@ class Command {
   explicit Command(const uint32_t (&defaults)[N]) {
     for (uint32_t i = 0; i < N; ++i) d_[i] = defaults[i];
   }
+  // (Every access goes through the checked view: a dword the command does not have is a bounds violation, never a write past the array. The
+  // indices are mostly constants, so the checks fold away.)
   void set(EncodeField f, uint32_t value) {
     const uint32_t width = f.hi - f.lo + 1u;
     const uint32_t mask = (width >= 32 ? 0xFFFFFFFFu : ((1u << width) - 1u)) << f.lo;
-    d_[f.dw] = (d_[f.dw] & ~mask) | ((value << f.lo) & mask);
+    uint32_t& word = dwords()[f.dw];
+    word = (word & ~mask) | ((value << f.lo) & mask);
   }
-  void raw(uint32_t dw, uint32_t value) { d_[dw] = value; }
-  uint32_t get(uint32_t dw) const { return d_[dw]; }
+  void raw(uint32_t dw, uint32_t value) { dwords()[dw] = value; }
+  uint32_t get(uint32_t dw) const { return ArrayView<const uint32_t>(d_, N)[dw]; }
   // A buffer's address (low dword; the high dword stays 0 below 4 GiB) and its memory attributes dword.
   void buffer(uint32_t dw, uint32_t address, uint32_t attributes) {
-    d_[dw] = address;
-    d_[dw + 1] = 0;
-    d_[dw + 2] = (d_[dw + 2] & ~0x7Fu) | attributes;
+    const ArrayView<uint32_t> d = dwords().subview(dw, 3);
+    d[0] = address;
+    d[1] = 0;
+    d[2] = (d[2] & ~0x7Fu) | attributes;
   }
   void emit(intel_mfx::DwordWriter& w) const {
     for (uint32_t i = 0; i < N; ++i) w.emit(d_[i]);
   }
 
  private:
+  ArrayView<uint32_t> dwords() { return ArrayView<uint32_t>(d_, N); }
   uint32_t d_[N];
 };
 

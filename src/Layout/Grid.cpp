@@ -659,7 +659,7 @@ struct GridLayout {
       }
     }
     if (!spec.has_int && have_areas_) {
-      uint32_t r0, c0, r1, c1;
+      uint32_t r0 = 0, c0 = 0, r1 = 0, c1 = 0;
       StringView name = spec.name.view();
       bool end = is_end;
       if (areas_.find(name, &r0, &c0, &r1, &c1)) {

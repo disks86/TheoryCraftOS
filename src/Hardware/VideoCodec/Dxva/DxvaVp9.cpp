@@ -103,7 +103,7 @@ DxvaResult DxvaVp9Decoder::decode(const DxvaPicture& picture, DxvaDecodedPicture
   };
   dxva::PicParamsVp9 pp;
   if (!dxva::read_vp9_struct(picture.picture_parameters, 0, &pp)) [[unlikely]] return refuse(DxvaResult::Invalid, "the picture parameters are shorter than DXVA_PicParams_VP9");
-  dxva::SliceVpxShort slice;
+  dxva::SliceVpxShort slice{};
   if (!dxva::read_vp9_struct(picture.slice_control, 0, &slice)) [[unlikely]] return refuse(DxvaResult::Invalid, "no DXVA_Slice_VPx_Short in the slice control buffer");
   if (slice.wBadSliceChopping != 0) [[unlikely]] return refuse(DxvaResult::Unsupported, "a frame split over several bitstream buffers (wBadSliceChopping)");
   ConstByteView frame;

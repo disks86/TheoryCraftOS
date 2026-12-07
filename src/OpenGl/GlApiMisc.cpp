@@ -200,7 +200,7 @@ void GlApi::eval_coord2(float u, float w) {
     for (int32_t iu = 0; iu < m.uorder; ++iu) {
       bezier(m.points.view().data() + static_cast<uint32_t>(iu) * static_cast<uint32_t>(m.vorder) * n, m.vorder, n, n, t, row[iu], row_v[iu]);
     }
-    float flat[kMaxOrder * 4];
+    float flat[kMaxOrder * 4] = {};
     for (int32_t iu = 0; iu < m.uorder; ++iu) for (uint32_t k = 0; k < n; ++k) flat[static_cast<uint32_t>(iu) * n + k] = row[iu][k];
     bezier(flat, m.uorder, n, n, s, out, du);
     if (dv) {

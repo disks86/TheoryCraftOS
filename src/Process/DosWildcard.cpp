@@ -178,7 +178,7 @@ bool nt_expression_matches(StringView expression, StringView name) {
   const uint32_t e = static_cast<uint32_t>(elen);
   if (name.equals(".") || name.equals("..")) {      // (as NTFS answers for them: they stand for the empty name and ".")
     const uint32_t dot = '.';
-    return match(expr, e, text, 0) || match(expr, e, &dot, 1);
+    return match(expr, e, &dot, 0) || match(expr, e, &dot, 1);   // (the empty name: nothing of it is read)
   }
   const int64_t nlen = decode(name, text, kMaxName);
   if (nlen < 0) [[unlikely]] return false;

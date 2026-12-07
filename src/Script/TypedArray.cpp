@@ -546,7 +546,7 @@ uint8_t* element_ptr(JsObject* o, uint32_t index) { return data_of(cell_of(o)) +
 
 // array.set(source, offset)
 NATIVE(typed_set) {
-  JsObject* o;
+  JsObject* o = nullptr;
   if (!typed_self(vm, self, &o)) return false;
   const Value source = arg_at(args, argc, 0);
   double offset = 0;
@@ -601,7 +601,7 @@ void clamp_range(const Value* args, uint32_t argc, Vm& vm, uint32_t length, uint
 
 // array.subarray(begin, end): a view of the same buffer
 NATIVE(typed_subarray) {
-  JsObject* o;
+  JsObject* o = nullptr;
   if (!typed_self(vm, self, &o)) return false;
   uint32_t from, to;
   bool ok;
@@ -615,7 +615,7 @@ NATIVE(typed_subarray) {
 
 // array.slice(begin, end): a copy
 NATIVE(typed_slice) {
-  JsObject* o;
+  JsObject* o = nullptr;
   if (!typed_self(vm, self, &o)) return false;
   uint32_t from, to;
   bool ok;
@@ -629,7 +629,7 @@ NATIVE(typed_slice) {
 
 // array.fill(value, begin, end)
 NATIVE(typed_fill) {
-  JsObject* o;
+  JsObject* o = nullptr;
   if (!typed_self(vm, self, &o)) return false;
   uint32_t from, to;
   bool ok;
@@ -682,7 +682,7 @@ NATIVE(data_view_constructor) {
 }
 
 bool data_view_access(Vm& vm, const Value& self, const Value* args, uint32_t argc, Value* result, ArrayKind kind, bool writing) {
-  ViewParts parts;
+  ViewParts parts{};
   if (!view_parts(vm, self, &parts)) return false;
   double at = 0;
   if (!vm.to_number(arg_at(args, argc, 0), &at)) return false;

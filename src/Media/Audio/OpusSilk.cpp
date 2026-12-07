@@ -372,7 +372,7 @@ void nlsf2a(int16_t* a_Q12, const int16_t* NLSF, int d) {
   static const uint8_t ordering16[16] = {0, 15, 8, 7, 4, 11, 12, 3, 2, 13, 10, 5, 6, 9, 14, 1};
   static const uint8_t ordering10[10] = {0, 9, 6, 3, 4, 5, 8, 1, 2, 7};
   const uint8_t* ordering = d == 16 ? ordering16 : ordering10;
-  int32_t cos_LSF_QA[16], P[9], Q[9], a32_QA1[16];
+  int32_t cos_LSF_QA[16] = {}, P[9], Q[9], a32_QA1[16];
   for (int k = 0; k < d; k++) {
     const int32_t f_int = rshift32(NLSF[k], 15 - 7);
     const int32_t f_frac = NLSF[k] - lshift32(f_int, 15 - 7);
@@ -734,7 +734,7 @@ void SilkDecoder::decode_pulses(RangeDecoder& dec, int16_t* pulses, int signal_t
 
 void SilkDecoder::decode_parameters(Channel& c, Control32& ctrl, int cond_coding) {
   gains_dequant(ctrl.gains_q16, c.indices.gains, &c.last_gain_index, cond_coding == kCodeConditionally, c.nb_subfr);
-  int16_t pNLSF_Q15[kMaxLpcOrder], pNLSF0_Q15[kMaxLpcOrder];
+  int16_t pNLSF_Q15[kMaxLpcOrder], pNLSF0_Q15[kMaxLpcOrder] = {};
   const NlsfCodebook& cb = nlsf_codebook(c.wideband_codebook);
   nlsf_decode(pNLSF_Q15, c.indices.nlsf, cb);
   nlsf2a(ctrl.pred_coef_q12[1], pNLSF_Q15, c.lpc_order);

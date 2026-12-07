@@ -188,7 +188,7 @@ class SoftwareImage final : public IImage {
   uint32_t layer_count() const override { return image_layer_count(desc_.kind, desc_.layers); }
   // The layers of level `level` (a volume's slices at that level).
   uint32_t level_layers(uint32_t level) const { return level_layer_count(desc_.kind, desc_.layers, level); }
-  bool has(uint32_t level, uint32_t layer) const { return level < desc_.mip_levels && layer < level_layers(level); }
+  bool has(uint32_t level, uint32_t layer) const { return level < desc_.mip_levels && level < kMaxMipLevels && layer < level_layers(level); }   // (the creation refuses more levels than the tables hold; checked here as well)
   Extent2D level_extent(uint32_t level) const { return {mip_extent(desc_.extent.width, level), mip_extent(desc_.extent.height, level)}; }
   TextureKind kind() const { return desc_.kind; }
 

@@ -377,7 +377,7 @@ class FormulaParser {
 
   Value arithmetic(char op, const Value& l, const Value& r) {
     if (skip_) return number(0);
-    double a, b;
+    double a = 0, b = 0;
     ErrorKind e = as_number(l, &a);
     if (e == ErrorKind::None) e = as_number(r, &b);
     if (e != ErrorKind::None) [[unlikely]] return error(e);
@@ -454,7 +454,7 @@ class FormulaParser {
       Value v = unary();
       --depth_;
       if (c == '+' || skip_) return v;
-      double d;
+      double d = 0;
       const ErrorKind e = as_number(v, &d);
       return e != ErrorKind::None ? error(e) : number(-d);
     }

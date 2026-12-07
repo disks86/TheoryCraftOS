@@ -47,11 +47,14 @@ Optional<uint32_t> SystemHardwareMonitor::fan_rpm() {
   if (board) return board;
   IHardwareMonitor* ec = embedded_controller();
   if (!ec) return {};
-  Optional<uint32_t> fastest;
+  uint32_t fastest = 0;
+  bool any = false;
   for (uint32_t i = 0; i < ec->channel_count(MonitorChannel::Fan); ++i) {
     const Optional<uint32_t> rpm = ec->fan_rpm(i);
-    if (rpm && (!fastest || *rpm > *fastest)) fastest = rpm;
+    if (rpm && (!any || *rpm > fastest)) fastest = *rpm;
+    any = any || rpm;
   }
+  if (!any) return {};
   return fastest;
 }
 

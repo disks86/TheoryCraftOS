@@ -1647,7 +1647,7 @@ bool DocumentRenderer::layout_grid(const dom::Node* container, const Style& s, u
     // a named area
     bool area_item = false;
     if (have_areas && !cs.name.empty() && !cs.line_given && !cs.span_given && (ce.name.empty() || ce.name.view().equals(cs.name.view())) && rs.name.view().equals(cs.name.view())) {
-      uint32_t r0, c0, r1, c1;
+      uint32_t r0 = 0, c0 = 0, r1 = 0, c1 = 0;
       if (areas.find(cs.name.view(), &r0, &c0, &r1, &c1)) {
         p.col = static_cast<int32_t>(c0);
         p.row = static_cast<int32_t>(r0);

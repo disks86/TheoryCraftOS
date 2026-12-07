@@ -49,6 +49,9 @@ cmake --build build --target run-virgl # the 3D device without Venus: everything
 cmake --build build --target run-std # always with the standard VGA card (software rendering)
 ```
 
+The kernel is built at `-O2` (with `-g` and frame pointers, so backtraces work); `-DCMAKE_BUILD_TYPE=Debug` builds it at `-O1` for stepping
+through it in gdb, and `-DTCOS_KERNEL_OPT=-O3` (or any level) chooses one outright.
+
 `run-gl` needs QEMU built with virglrenderer and a host OpenGL stack; Venus (`venus=on,blob=on,hostmem=2G`, given whenever QEMU's
 virtio-gpu-gl has the `venus` property; `-DTCOS_QEMU_VENUS=OFF` leaves it out, `-DTCOS_QEMU_HOSTMEM=` sizes it) also needs
 virglrenderer built with Venus and a host Vulkan driver. The kernel's 3D device then draws through the host's Vulkan, with no

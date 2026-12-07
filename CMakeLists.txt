@@ -33,15 +33,16 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# The kernel image's optimization level. It comes after the build type's own flags, so it decides: empty picks -O2 for
-# Release/RelWithDebInfo/MinSizeRel and -O1 otherwise (Debug, no build type; what the host tests use). -DTCOS_KERNEL_OPT=-O3 (or -Og...) overrides it.
-set(TCOS_KERNEL_OPT "" CACHE STRING "Kernel optimization flag (-O1, -O2, ...); empty: -O2 for release build types, -O1 otherwise")
+# The kernel image's optimization level. It comes after the build type's own flags, so it decides: empty picks -O2 (no build type, Release,
+# RelWithDebInfo, MinSizeRel), and -O1 only for a Debug build, where stepping through the code matters more. -g and the frame pointers are kept
+# either way, so backtraces work. -DTCOS_KERNEL_OPT=-O3 (or -O1, -Og...) overrides it. (The host tests build at -O1 with the sanitizers: tests/run_host_tests.sh.)
+set(TCOS_KERNEL_OPT "" CACHE STRING "Kernel optimization flag (-O1, -O2, ...); empty: -O1 for a Debug build, -O2 otherwise")
 if(TCOS_KERNEL_OPT)
   set(TCOS_KERNEL_OPT_FLAG ${TCOS_KERNEL_OPT})
-elseif(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
-  set(TCOS_KERNEL_OPT_FLAG -O2)
-else()
+elseif(CMAKE_BUILD_TYPE STREQUAL "Debug")
   set(TCOS_KERNEL_OPT_FLAG -O1)
+else()
+  set(TCOS_KERNEL_OPT_FLAG -O2)
 endif()
 message(STATUS "Kernel optimization: ${TCOS_KERNEL_OPT_FLAG}")
 

@@ -360,7 +360,7 @@ below, 5.4 µs after; 55 to 74 frames a second). Work whose answer is the same a
 - **Index ranges.** The least and largest index of a draw's indices are kept in a table of 8192 places, two for each question
   (`GlContext::index_range`); 1024 places were fewer than a scene's draws, and a draw that lost its place read its indices again every frame.
 - **Showing the frame.** A window's picture is copied into the screen by `FramebufferGpu::blit`, four pixels at a time (GCC vector types: SSE2 or
-  NEON at the kernel's `-O1`) with one bounds check a row instead of one a pixel: Heaven's whole 1280 x 720 window on a 1920 x 1080 screen went from
+  NEON, whatever the kernel's optimization level) with one bounds check a row instead of one a pixel: Heaven's whole 1280 x 720 window on a 1920 x 1080 screen went from
   105 to 107 frames a second (111-114 on a 1024 x 768 screen, where part of the window is off the screen and not copied).
 - Tried and not kept: laying each vertex of a re-built draw out once and copying it for each index that names it (no faster: those draws are
   bound by memory traffic either way).

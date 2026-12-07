@@ -630,7 +630,7 @@ bool resolve_samples(const Image& src, uint32_t layer, Image* dst) {
   for (uint32_t y = 0; y < h; ++y)
     for (uint32_t x = 0; x < w; ++x) {
       double acc[4] = {0, 0, 0, 0};
-      uint32_t raw[4], first[4];
+      uint32_t raw[4], first[4] = {};
       for (uint32_t j = 0; j < k; ++j)
         for (uint32_t i = 0; i < k; ++i) {
           read_texel(src, x * k + i, y * k + j, layer, raw);

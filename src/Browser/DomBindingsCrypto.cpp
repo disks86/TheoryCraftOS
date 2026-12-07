@@ -263,7 +263,7 @@ NATIVE(crypto_ec) {
   (void)self;
   double op, bits;
   ByteView a, b, c;
-  crypto::EcCurve curve;
+  crypto::EcCurve curve = crypto::EcCurve::P256;
   if (!number_arg(vm, args, argc, 0, &op) || !number_arg(vm, args, argc, 1, &bits) || !curve_of(vm, bits, &curve) || !bytes_arg(vm, args, argc, 2, &a) ||
       !bytes_arg(vm, args, argc, 3, &b) || !bytes_arg(vm, args, argc, 4, &c))
     return false;

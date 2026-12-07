@@ -122,13 +122,17 @@ void vdenc_pipe_buf(DwordWriter& w, const uint32_t (&defaults)[N], const AvcEnco
     c.buffer(7, b.backward_ds4, 0);
     c.buffer(19, b.colocated_mv_read, kMocs);
   }
-  if (p.b_mode && p.p_picture && !p.b_picture && b.colocated_mv_write) c.buffer(83, b.colocated_mv_write, kMocs);   // a P picture leaves its motion vectors for the B picture before it
-  if (p.xe_lpg || p.xe_hpg) {
-    // Xe-LPG and Arc: the VDEnc engine writes the 4x down-scaled reconstruction itself ("scaled reference surface stage 1"), the MFX engine's intra row store is also given to it, and
-    // with target usage 7 (performance mode, one reference) the second forward down-scaled reference is the first.
-    if (b.recon_ds4) c.buffer(49, b.recon_ds4, kMocs);
-    if (b.intra_row_store) c.buffer(77, b.intra_row_store, kMocs);
-    if (p.p_picture) c.buffer(4, b.reference_ds4, 0);
+  // (Xe-LPG, Arc and Xe2 only: their command is 89 dwords. Gen9 to Xe-LP's has no dwords 77 to 85, so those are left out of the shorter forms at compile
+  // time; the encoder turns B mode and these buffers on only for the newer engines.)
+  if constexpr (N >= 86) {
+    if (p.b_mode && p.p_picture && !p.b_picture && b.colocated_mv_write) c.buffer(83, b.colocated_mv_write, kMocs);   // a P picture leaves its motion vectors for the B picture before it
+    if (p.xe_lpg || p.xe_hpg) {
+      // Xe-LPG and Arc: the VDEnc engine writes the 4x down-scaled reconstruction itself ("scaled reference surface stage 1"), the MFX engine's intra row store is also given to it, and
+      // with target usage 7 (performance mode, one reference) the second forward down-scaled reference is the first.
+      if (b.recon_ds4) c.buffer(49, b.recon_ds4, kMocs);
+      if (b.intra_row_store) c.buffer(77, b.intra_row_store, kMocs);
+      if (p.p_picture) c.buffer(4, b.reference_ds4, 0);
+    }
   }
   c.emit(w);
 }

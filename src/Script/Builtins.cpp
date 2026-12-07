@@ -1964,7 +1964,7 @@ NATIVE(number_to_fixed_m) {
 }
 
 NATIVE(number_value_of) {
-  double d;
+  double d = 0;
   if (!this_number(vm, self, &d)) return false;
   *result = num_value(d);
   return true;

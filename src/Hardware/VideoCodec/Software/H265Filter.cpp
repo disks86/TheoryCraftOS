@@ -85,7 +85,7 @@ void Core::deblock_px() {
     const uint8_t pm = pred_mode_[static_cast<uint64_t>(py4) * w4 + px4] & 3, qm = pred_mode_[static_cast<uint64_t>(qy4) * w4 + qx4] & 3;
     if (pm == 1 || qm == 1) return 2;
     if (tu_edge && (nz_[static_cast<uint64_t>(py4) * w4 + px4] || nz_[static_cast<uint64_t>(qy4) * w4 + qx4])) return 1;
-    BlockMotion p, q;
+    BlockMotion p{}, q{};
     motion_of(px4, py4, &p);
     motion_of(qx4, qy4, &q);
     if (p.count != q.count) return 1;
