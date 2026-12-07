@@ -217,6 +217,7 @@ static void test_names() {
   CHECK(name("XInput9_1_0.dll") == "xinput1_4.dll" && name("xinput1_3.dll") == "xinput1_4.dll" && name("XINPUT1_4.DLL") == "xinput1_4.dll" && name("xinputuap") == "xinput1_4.dll");      // every XInput is one library
   CHECK(name("xinput.dll") == "xinput.dll" && name("wsock32.dll") == "ws2_32.dll");
   CHECK(name("vcruntime140.dll") == "msvcrt.dll" && name("user32.dll") == "user32.dll");
+  CHECK(name("MSVCP90.dll") == "msvcp90.dll" && name("msvcp80") == "msvcp80.dll" && name("msvcp100.dll") == "msvcrt.dll" && name("msvcr90.dll") == "msvcrt.dll");      // (msvcp80/90 are real libraries)
   CHECK(name("") == "<error>" && name(std::string(200, 'a').c_str()) == "<error>");
 }
 
