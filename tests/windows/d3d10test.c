@@ -115,6 +115,14 @@ static ID3D10Buffer *triangle(float z, float r, float g, float b) {
   return make_buffer(D3D10_BIND_VERTEX_BUFFER, D3D10_USAGE_DEFAULT, 0, v, sizeof v);
 }
 
+/* A query's result, as a program must ask for it: GetData answers S_FALSE until the device has run the commands the query counted (End does not wait for them,
+ * on Windows either), so it is asked again until the answer is in - as Wine's d3d10core tests do (get_query_data) - for at most about five seconds. */
+static HRESULT query_data(ID3D10Asynchronous *query, void *data, UINT size) {
+  HRESULT hr = S_FALSE;
+  for (int i = 0; i < 500 && (hr = ID3D10Asynchronous_GetData(query, data, size, 0)) == S_FALSE; ++i) Sleep(10);
+  return hr;
+}
+
 static void test_device(void) {
   ID3D10Device *other = NULL;
   check(D3D10CreateDevice(NULL, D3D10_DRIVER_TYPE_HARDWARE, NULL, 0, D3D10_SDK_VERSION + 1, &other) == E_INVALIDARG && !other,
@@ -472,7 +480,7 @@ static void test_geometry_and_stream_output(void) {
   ID3D10Buffer *off[1] = {NULL};
   ID3D10Device_SOSetTargets(g_device, 1, off, &zero);
   D3D10_QUERY_DATA_SO_STATISTICS sd = {0, 0};
-  HRESULT hr = stats ? ID3D10Query_GetData(stats, &sd, sizeof sd, 0) : E_FAIL;
+  HRESULT hr = stats ? query_data((ID3D10Asynchronous *)stats, &sd, sizeof sd) : E_FAIL;
   check(hr == S_OK && sd.NumPrimitivesWritten == 1 && sd.PrimitivesStorageNeeded == 1, "SO_STATISTICS: one triangle written");
   D3D10_BUFFER_DESC sdesc = {256, D3D10_USAGE_STAGING, 0, D3D10_CPU_ACCESS_READ, 0};
   ID3D10Buffer *copy = NULL;
@@ -536,14 +544,14 @@ static void test_queries(void) {
   D3D10_QUERY_DATA_PIPELINE_STATISTICS stats;
   memset(&stats, 0, sizeof stats);
   D3D10_QUERY_DATA_TIMESTAMP_DISJOINT dj = {0, TRUE};
-  check(ID3D10Asynchronous_GetData(occlusion, &samples, sizeof samples, 0) == S_OK && samples > 500 && samples < SIZE * SIZE, "the occlusion query counts the triangle's samples");
-  check(ID3D10Asynchronous_GetData(event, &done, sizeof done, 0) == S_OK && done, "the event query is done");
-  check(ID3D10Asynchronous_GetData(pipeline, &stats, sizeof stats, 0) == S_OK && stats.IAVertices == 3 && stats.IAPrimitives == 1 && stats.VSInvocations >= 3 &&
+  check(query_data((ID3D10Asynchronous *)occlusion, &samples, sizeof samples) == S_OK && samples > 500 && samples < SIZE * SIZE, "the occlusion query counts the triangle's samples");
+  check(query_data((ID3D10Asynchronous *)event, &done, sizeof done) == S_OK && done, "the event query is done");
+  check(query_data((ID3D10Asynchronous *)pipeline, &stats, sizeof stats) == S_OK && stats.IAVertices == 3 && stats.IAPrimitives == 1 && stats.VSInvocations >= 3 &&
             stats.PSInvocations > 500,
         "pipeline statistics: three vertices, a primitive, the pixel shader's invocations");
   D3D11_QUERY_DATA_PIPELINE_STATISTICS wide;
   check(ID3D10Asynchronous_GetData(pipeline, &wide, sizeof wide, 0) == E_INVALIDARG, "... Direct3D 11's structure is the wrong size here");
-  check(ID3D10Asynchronous_GetData(disjoint, &dj, sizeof dj, 0) == S_OK && dj.Frequency > 0 && !dj.Disjoint, "the timestamp frequency");
+  check(query_data((ID3D10Asynchronous *)disjoint, &dj, sizeof dj) == S_OK && dj.Frequency > 0 && !dj.Disjoint, "the timestamp frequency");
   D3D10_QUERY_DESC back;
   ID3D10Query_GetDesc(occlusion, &back);
   check(back.Query == D3D10_QUERY_OCCLUSION && back.MiscFlags == 0, "a query's description");
@@ -557,7 +565,7 @@ static void test_queries(void) {
     ID3D10Device_Draw(g_device, 3, 0);
     ID3D10Asynchronous_End(pred);
     BOOL visible = TRUE;
-    check(ID3D10Asynchronous_GetData(pred, &visible, sizeof visible, 0) == S_OK && !visible, "... of a draw that passed no samples");
+    check(query_data((ID3D10Asynchronous *)pred, &visible, sizeof visible) == S_OK && !visible, "... of a draw that passed no samples");
     set_matrix(1, 1, 0, 0);
     clear(0, 0, 0);
     ID3D10Device_SetPredication(g_device, pred, FALSE);
