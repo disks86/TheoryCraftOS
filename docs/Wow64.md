@@ -158,8 +158,11 @@ msvcrt (48 in the 64-bit one), and one that `fopen` makes is followed by a criti
   both widths and hand a service what the program gave them, so **the structures with handles or pointers in them are converted in the 32-bit
   win32u.dll** (src/Windows/win32u/wow64.inc): `UNICODE_STRING`, `WNDCLASSEX`, `MSG`, `PAINTSTRUCT`, `GUITHREADINFO`, the parameter blocks of
   `NtUserCallHwndParam`, the window list of `NtUserBuildHwndList`, and the structures of the messages that carry one (`CREATESTRUCT`,
-  `WINDOWPOS`, `NCCALCSIZE_PARAMS`, `COPYDATASTRUCT`) in both directions: when the kernel has a window procedure called, and when the program
-  sends such a message or passes it to `DefWindowProc`. And the rest of the window system: menus (`MENUITEMINFO`, `MENUINFO`), icons and cursors
+  `WINDOWPOS`, `NCCALCSIZE_PARAMS`, `COPYDATASTRUCT`) when the program sends such a message or passes it to `DefWindowProc` (when the kernel calls a
+  window procedure, the 32-bit user32.dll converts them around the call: src/Windows/user32/callback.inc). The kernel calls window procedures, hooks
+  and timer procedures by entering the 32-bit ntdll's `KiUserCallbackDispatcher` with the stack WoW64 gives it on Windows (the return address into
+  win32u.dll, ApiNumber, InputBuffer, Length, two zeros, the service's stack pointer, then the input; docs/win32k/User.md), and the call ends with
+  the 32-bit `NtCallbackReturn`. And the rest of the window system: menus (`MENUITEMINFO`, `MENUINFO`), icons and cursors
   (`ICONINFO`, `CURSORINFO`, the frames of a cursor being made), the clipboard's blocks, the lists of keyboard layouts and input contexts, raw
   input (`RAWINPUTDEVICE`, `RAWINPUTDEVICELIST`, `RAWINPUTHEADER`), `INPUT` of `SendInput`, `TRACKMOUSEEVENT`, the pointer-sized actions of
   `SystemParametersInfo`, the device names of the display services, and `OBJECT_ATTRIBUTES` of window stations and desktops.
