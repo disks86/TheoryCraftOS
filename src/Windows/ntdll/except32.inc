@@ -53,10 +53,20 @@ EXPORT PVOID NTAPI RtlPcToFileHeader(PVOID pc, PVOID *base) {
  * widens the record for the debugger and reads the i386 CONTEXT, as it does for the 64-bit layout (src/Process/WindowsDebug.cpp). */
 static BOOL debugger_handled(EXCEPTION_RECORD *record, CONTEXT *context, BOOLEAN first_chance) {
   if (!NtCurrentPeb()->BeingDebugged) return FALSE;
-  CONTEXT seen = *context;      /* (the debugger's changes take effect if it continues the thread, not for the handlers if it passes the exception on) */
-  const NTSTATUS answer = NtTcosDebugException(record, first_chance, &seen);
+  /* The debugger reads (GetThreadContext) and may change a copy of the context, with its CONTEXT_EX and XSTATE where it has them: what it sets takes effect if it
+   * continues the thread (it goes on from the copy here), not for the handlers if it passes the exception on - as on Windows. The copy keeps the context's place
+   * within 64 bytes, so that its XSTATE stays aligned. A context without its extended part in the copy does not say CONTEXT_XSTATE: NtContinue would read an
+   * XSTATE from whatever follows it (as except.inc does for x64). */
+  BYTE buffer[sizeof(CONTEXT) + 0x20 + 64 + 3072 + 64] __attribute__((aligned(64)));
+  ULONG length = sizeof(CONTEXT);
+  const ULONG all_length = ((const ULONG *)(context + 1))[1];      /* CONTEXT_EX.All.Length: from the CONTEXT to the end of the XSTATE */
+  if ((context->ContextFlags & 0x40 /* CONTEXT_XSTATE */) && all_length >= sizeof(CONTEXT) && all_length <= sizeof(buffer) - 64) length = all_length;
+  CONTEXT *seen = (CONTEXT *)(buffer + ((ULONG_PTR)context & 63));
+  memcpy(seen, context, length);
+  if (length == sizeof(CONTEXT)) seen->ContextFlags &= ~(DWORD)0x40;
+  const NTSTATUS answer = NtTcosDebugException(record, first_chance, seen);
   if (answer != (NTSTATUS)0x00010002 /* DBG_CONTINUE */ && answer != (NTSTATUS)0x00010001 /* DBG_EXCEPTION_HANDLED */) return FALSE;
-  NtContinue(&seen, FALSE);
+  NtContinue(seen, FALSE);
   return TRUE;
 }
 #define TEB_REMOTE_BREAK32(teb) (*(TEB_RAW(teb) + 0x1668))      /* set in the thread DbgUiIssueRemoteBreakin makes, and around the program's first breakpoint */
