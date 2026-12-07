@@ -619,7 +619,10 @@ class ObjectManager {
     static constexpr uint32_t kMaxEvents = 32;
     JobEvent events[kMaxEvents];
     uint32_t event_head = 0, event_count = 0;
+    bool terminating = false;      // TerminateJobObject was called: the job is signalled once the members it flagged have all ended
+    bool signaled = false;         // (it stays so: a process that joins later does not reset it, as on Windows)
   };
+  void job_settle_locked(Job& j);      // a job being ended whose members have all ended becomes signalled
   void job_event_locked(Job& j, uint32_t message, uint64_t pid);
   bool job_add_locked(Job& j, uint64_t pid);      // a new member (it is not in the job); false when the job is full
   void free_job_locked(Object& o);

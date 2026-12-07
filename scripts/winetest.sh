@@ -61,10 +61,10 @@ while [ ${#pending[@]} -gt 0 ] && [ $round -lt 40 ]; do
   # more files for System32 (programs the tests start, say procchild.exe), given with WINETEST_EXTRA="path path ..."
   for extra in ${WINETEST_EXTRA:-}; do files+=("$extra"); done
   cp "$out/winerun.exe" "$out/iexplore.exe"; files+=("$PWD/$out/iexplore.exe")      # (C:\Program Files\Internet Explorer\iexplore.exe: a program the process tests start)
-  # (C:\Windows\SysWOW64\msinfo32.exe: a 32-bit program that stays until it is ended, which ntdll's exception test starts as a WoW64 process; a file named
+  # (C:\Windows\SysWOW64\msinfo32.exe: a 32-bit windowed program that stays until its window is closed, which Wine's tests start as a WoW64 process; a file named
   # syswow64-<name> goes to SysWOW64 as <name>)
   if command -v i686-w64-mingw32-gcc >/dev/null; then
-    i686-w64-mingw32-gcc -O1 -nostdlib -Wl,--entry=_idle_main@0 -Wl,--subsystem,windows -o "$out/syswow64-msinfo32.exe" tests/windows/idle32.c -lkernel32
+    i686-w64-mingw32-gcc -O1 -nostdlib -Wl,--entry=_idle_main@0 -Wl,--subsystem,windows -o "$out/syswow64-msinfo32.exe" tests/windows/idle32.c -lshell32 -luser32 -lkernel32
     files+=("$PWD/$out/syswow64-msinfo32.exe")
   fi
   : > build/debugcon.log

@@ -146,7 +146,7 @@ uint32_t nt_delay_execution(Process& process, const SyscallRequest& r) {
     units = raw > now ? raw - now : 0;
   }
   const uint64_t nanoseconds = units > ~uint64_t{0} / 100 ? ~uint64_t{0} : units * 100;
-  if ((r.args[0] & 0xFF) != 0 && process.runtime()) return windowsabi::alertable_delay(process, nanoseconds);      // an APC may end it
+  if (process.runtime()) return windowsabi::delay_execution(process, nanoseconds, (r.args[0] & 0xFF) != 0);      // (alertable: an APC may end it)
   process.block_sleep(nanoseconds);
   return kStatusSuccess;
 }

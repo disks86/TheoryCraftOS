@@ -2419,7 +2419,7 @@ bool ObjectManager::ready_locked(uint32_t id, uint64_t waiter) {
     case ObjectKind::Timer: fire_timer_locked(*o, sync_.now_ns()); return o->signaled;
     case ObjectKind::Mutex: return o->owner == 0 || o->owner == waiter;
     case ObjectKind::Semaphore: return o->count > 0;
-    case ObjectKind::Job: return false;      // (it is signalled when a time limit runs out, which is not kept here)
+    case ObjectKind::Job: return o->job >= 0 && jobs_ && jobs_[o->job].signaled;      // (by TerminateJobObject, once its processes have ended; the end-of-job time limit is not kept here)
     case ObjectKind::IoCompletion: return o->run_down || (o->port >= 0 && ports_ && ports_[o->port].queue && ports_[o->port].queue->depth() != 0);      // (a packet is queued: one handed to a waiting thread never is)
     default: return true;
   }
@@ -2689,6 +2689,7 @@ void ObjectManager::job_forget_locked(uint64_t pid) {
       if (j.info.active_processes > 0) --j.info.active_processes;
       job_event_locked(j, 7, pid);      // JOB_OBJECT_MSG_EXIT_PROCESS
       if (j.info.active_processes == 0) job_event_locked(j, 4, 0);      // JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO
+      job_settle_locked(j);
       if (j.object == 0) {      // the job object is gone; this was one of the members still to end
         bool any = false;
         for (const JobMember& other : j.members) if (other.pid != 0 && !other.gone) any = true;
@@ -2708,8 +2709,18 @@ uint32_t ObjectManager::job_terminate(uint32_t job, uint32_t code) {
   Locked hold(sync_);
   Job* j = job_of(job);
   if (!j) return kInvalidHandle;
+  j->terminating = true;
   job_flag_all_locked(*j, code);
+  job_settle_locked(*j);      // (a job with no process still running is signalled at once)
   return kSuccess;
+}
+
+void ObjectManager::job_settle_locked(Job& j) {
+  if (!j.terminating) return;
+  for (const JobMember& m : j.members) if (m.pid != 0 && !m.gone) return;
+  j.terminating = false;
+  j.signaled = true;
+  sync_.notify_all();
 }
 
 bool ObjectManager::job_info(uint32_t job, JobInfo* out, uint64_t* pids, uint32_t capacity, uint32_t* pid_count) {

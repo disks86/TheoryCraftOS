@@ -1066,14 +1066,42 @@ static void fill_module_entry(MODULEENTRY32W_ *o, const ModuleRecord_ *m, DWORD 
     for (DWORD j = 0; j <= i; ++j) o->szExePath[k + j] = o->szModule[j];
   }
 }
-static DWORD list_modules_of(DWORD pid, MODULEENTRY32W_ *out, DWORD max) {
+/* The modules of a process for a module snapshot, as Windows lists them (`flags` are the snapshot's TH32CS_SNAPMODULE and TH32CS_SNAPMODULE32 bits;
+ * TH32CS_SNAPMODULE must be among them):
+ * - a 64-bit caller looking at a 64-bit process gets its modules;
+ * - a 64-bit caller looking at a 32-bit (WoW64) process gets its 64-bit modules, and with TH32CS_SNAPMODULE32 its 32-bit ones after them. The 64-bit
+ *   modules of a 32-bit process here are its program alone, which the 64-bit loader list of Windows has too: WoW64 is the 32-bit ntdll.dll's and the
+ *   kernel's (docs/Wow64.md), so no 64-bit ntdll.dll, wow64.dll, wow64win.dll or wow64cpu.dll is mapped in it;
+ * - a 32-bit caller gets the modules of a 32-bit process, and fails with ERROR_PARTIAL_COPY for a 64-bit one.
+ * Returns how many entries were written, or (DWORD)-1 with the last error set. */
+static DWORD list_modules_of(DWORD pid, DWORD flags, MODULEENTRY32W_ *out, DWORD max) {
+  const BOOL self = pid == GetCurrentProcessId();
+  HANDLE process = self ? GetCurrentProcess() : OpenProcess(0x400 /* PROCESS_QUERY_INFORMATION */, FALSE, pid);
+  BOOL target_wow64 = FALSE;
+  if (process && !IsWow64Process(process, &target_wow64)) target_wow64 = FALSE;
+#ifndef _WIN64
+  if (process && !target_wow64) {      /* (a 64-bit process: its modules are not a 32-bit program's to list) */
+    if (!self) CloseHandle(process);
+    set_error(299 /* ERROR_PARTIAL_COPY */);
+    return (DWORD)-1;
+  }
+  const BOOL program_only = FALSE;
+#else
+  const BOOL program_only = target_wow64;      /* (the 64-bit modules of a 32-bit process) */
+#endif
   ModuleRecord_ *records;
   BYTE *raw;
   const DWORD count = query_modules(pid, &records, &raw);
-  HANDLE process = pid == GetCurrentProcessId() ? GetCurrentProcess() : OpenProcess(0x400 /* PROCESS_QUERY_INFORMATION */, FALSE, pid);
   DWORD n = 0;
-  for (; n < count && n < max; ++n) fill_module_entry(&out[n], &records[n], pid, process);
-  if (process && pid != GetCurrentProcessId()) CloseHandle(process);
+  if (program_only) {
+    for (DWORD i = 0; i < count && n < max; ++i)
+      if (records[i].flags & 1) fill_module_entry(&out[n++], &records[i], pid, process);
+    if (flags & TH32CS_SNAPMODULE32_)
+      for (DWORD i = 0; i < count && n < max; ++i) fill_module_entry(&out[n++], &records[i], pid, process);
+  } else {
+    for (; n < count && n < max; ++n) fill_module_entry(&out[n], &records[n], pid, process);
+  }
+  if (process && !self) CloseHandle(process);
   if (raw) RtlFreeHeap(heap(), 0, raw);
   return n;
 }
@@ -1111,9 +1139,11 @@ EXPORT HANDLE WINAPI CreateToolhelp32Snapshot(DWORD flags, DWORD pid) {
     if (s->threads) s->thread_count = list_all_threads(s->threads, 1024); else ok = FALSE;
   }
   if (ok && (flags & (TH32CS_SNAPMODULE_ | TH32CS_SNAPMODULE32_))) {
-    s->modules = RtlAllocateHeap(heap(), 0, sizeof(MODULEENTRY32W_) * 64);
-    if (s->modules) s->module_count = (flags & TH32CS_SNAPMODULE_) ? list_modules_of(pid, s->modules, 64) : 0; else ok = FALSE;      /* (the 32-bit modules alone: this machine's processes have none) */
-    if (ok && s->module_count == 0 && (flags & TH32CS_SNAPMODULE_)) { set_error(ERROR_INVALID_PARAMETER); ok = FALSE; }      /* (no such process) */
+    s->modules = RtlAllocateHeap(heap(), 0, sizeof(MODULEENTRY32W_) * 128);
+    /* (TH32CS_SNAPMODULE32 alone lists nothing, as on Windows: it only adds the 32-bit modules to TH32CS_SNAPMODULE's) */
+    if (s->modules) s->module_count = (flags & TH32CS_SNAPMODULE_) ? list_modules_of(pid, flags, s->modules, 128) : 0; else ok = FALSE;
+    if (ok && s->module_count == (DWORD)-1) { s->module_count = 0; ok = FALSE; }      /* (the error is set) */
+    else if (ok && s->module_count == 0 && (flags & TH32CS_SNAPMODULE_)) { set_error(ERROR_INVALID_PARAMETER); ok = FALSE; }      /* (no such process) */
   }
   if (ok && (flags & TH32CS_SNAPHEAPLIST_)) {
     s->heaps = RtlAllocateHeap(heap(), 0, sizeof(ULONG_PTR) * HEAP_LIST_MAX);

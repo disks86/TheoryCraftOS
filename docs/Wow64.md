@@ -81,6 +81,13 @@ two ways, as on Windows:
 process), `GetSystemInfo` describes a 32-bit processor and `GetNativeSystemInfo` the real one, and turning file-system redirection off and on
 succeeds (nothing is redirected here: System32 is System32 for a 32-bit program too, and its libraries are found in SysWOW64 by the loader).
 
+**What a 64-bit program sees of a 32-bit one's modules.** A toolhelp snapshot (`CreateToolhelp32Snapshot`) taken by a 64-bit program lists, as on
+Windows, the 64-bit modules of a 32-bit process for `TH32CS_SNAPMODULE` and adds its 32-bit ones for `TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32`
+(`TH32CS_SNAPMODULE32` alone lists none); a 32-bit program's snapshot of a 64-bit process fails with `ERROR_PARTIAL_COPY`. The 64-bit modules of a
+32-bit process are its program alone: Windows has a 64-bit `ntdll.dll`, `wow64.dll`, `wow64win.dll` and `wow64cpu.dll` there too, but here their
+work is the 32-bit ntdll's and the kernel's, so nothing 64-bit is mapped in the process and they are not listed. That is an open difference: Wine's
+kernel32 toolhelp test (16 checks) and debugger test (a second ntdll and the wow64 DLLs among the load events of a debugged 32-bit program) expect them.
+
 **Where a 32-bit program's system libraries are.** In `C:\Windows\SysWOW64`. A library asked for by the path of `C:\Windows\System32`
 (`GetSystemDirectory` answers that for every program) is the one of that name in SysWOW64, and is "not found" when there is none there - the file
 in System32 is a 64-bit library. That rule is in the kernel's load service and in kernel32's search (`wow_system_file`); other files are not

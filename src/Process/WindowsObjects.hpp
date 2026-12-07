@@ -121,8 +121,9 @@ uint32_t nt_open_timer(Process& p, const SyscallRequest& r);
 uint32_t nt_set_timer(Process& p, const SyscallRequest& r);
 uint32_t nt_cancel_timer(Process& p, const SyscallRequest& r);
 uint32_t nt_query_timer(Process& p, const SyscallRequest& r);
-// NtDelayExecution of an alertable sleep: ends early with STATUS_USER_APC (0xC0) when an APC is queued for the thread.
-uint32_t alertable_delay(Process& p, uint64_t nanoseconds);
+// NtDelayExecution of a program with threads: a wait for nothing that ends after `nanoseconds` (STATUS_SUCCESS), or early when the thread or its program is
+// told to end (also by its job). Alertable, it also ends with STATUS_USER_APC (0xC0) when an APC is queued for the thread, or STATUS_ALERTED.
+uint32_t delay_execution(Process& p, uint64_t nanoseconds, bool alertable);
 // NtAlertThreadByThreadId(ThreadId) and NtWaitForAlertByThreadId(Address, PLARGE_INTEGER Timeout): the park/unpark pair that WaitOnAddress and the user-mode locks are made of.
 // An alert that arrives before the wait is kept, so the wait ends at once; a wait ends with STATUS_ALERTED (0x101) or STATUS_TIMEOUT.
 uint32_t nt_alert_thread_by_thread_id(Process& p, const SyscallRequest& r);

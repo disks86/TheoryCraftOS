@@ -1082,9 +1082,11 @@ uint32_t nt_duplicate_object(Process& p, const SyscallRequest& r) {
   return kSuccess;
 }
 
-// A sleep that an APC can end: the NtDelayExecution of a thread that asked to be alertable.
-uint32_t alertable_delay(Process& p, uint64_t nanoseconds) {
-  const uint32_t status = wait_for(p, nullptr, 0, false, nanoseconds, true);
+// NtDelayExecution: a sleep that ends early when the thread or its program is ended, and, alertable, for an APC or an alert.
+uint32_t delay_execution(Process& p, uint64_t nanoseconds, bool alertable) {
+  // (the wait of the objects, for nothing: it ends at the time, or early for whatever ends any wait - the thread or program ended, its job ended
+  // (TerminateJobObject wakes the objects' waiters, not a sleep of the program's own), a suspension parks it - and when alertable for an APC or an alert)
+  const uint32_t status = wait_for(p, nullptr, 0, false, nanoseconds, alertable);
   return status == kTimeout ? kSuccess : status;
 }
 

@@ -509,10 +509,18 @@ static void test_jobs() {
     const uint64_t open_job = p.out();
     const uint32_t open_id = uint32_t(p.process.files().token(open_job / 4 - 1));
     CHECK(objects.job_assign(open_id, 13) == 0 && objects.job_assign(open_id, 14) == 0);
+    CHECK(p.wait(open_job, 0) == 0x102);      // (a job is not signalled while its processes run)
     objects.process_exited(13, 0);
+    CHECK(p.wait(open_job, 0) == 0x102);      // (nor when one ends by itself)
     CHECK(objects.job_terminate(open_id, 5) == 0 && objects.pending_job_kills() == 1);
+    CHECK(p.wait(open_job, 0) == 0x102);      // (TerminateJobObject signals it once the processes it ends have ended)
     objects.process_exited(14, 5);
     CHECK(objects.pending_job_kills() == 0);
+    CHECK(p.wait(open_job, 0) == 0);
+    CHECK(objects.job_assign(open_id, 15) == 0 && p.wait(open_job, 0) == 0);      // a new process does not reset it
+    CHECK(objects.job_terminate(open_id, 6) == 0 && p.wait(open_job, 0) == 0);
+    objects.process_exited(15, 6);
+    CHECK(objects.pending_job_kills() == 0 && p.wait(open_job, 0) == 0);
     CHECK(p.call(WindowsSyscallNumber::NtClose, open_job) == 0 && objects.pending_job_kills() == 0);
     // a job, then a new one in its place
     CHECK(p.call(WindowsSyscallNumber::NtCreateJobObject, kBase + 0x100, 0x1F001F, 0) == 0 && p.call(WindowsSyscallNumber::NtAssignProcessToJobObject, p.out(), self) == 0);
