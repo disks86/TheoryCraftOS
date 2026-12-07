@@ -23,6 +23,9 @@
  *                          service; creates an object of each class with CLSCTX_LOCAL_SERVER - which starts the other two - and calls it.
  *   com32.exe -Embedding   the local server of the first class: it registers its class object and waits until a client tells it to quit.
  *   com32.exe service      the service that serves the second class, started by the service control manager because the class's AppID names it.
+ *   com32.exe -Embedding cross
+ *                          (com64 only) the 32-bit com32.exe beside it as the local server of a third class: a 64-bit client and a 32-bit server, which Windows
+ *                          supports (tests/wow64_qemu.sh puts com32.exe on com64's disk).
  *
  * The interfaces are com32.idl's. Ends with exit code 42 if every check passed.
  *   widl -m32 -I /usr/include/wine/windows -t -T com32.tlb -h -H com32_h.h -u -U com32_i.c tests/windows/com32.idl
@@ -43,6 +46,8 @@
 #define NAME "com32"
 #endif
 #define SERVICE_NAME L"TcosComTestService"
+/* The class com64 has the 32-bit com32.exe serve (not in the type library: only its class object is asked for). */
+static const GUID CLSID_TcosCrossTest = {0x7C051A12, 0x5C0D, 0x4E57, {0x9A, 0x52, 0x54, 0x43, 0x53, 0x43, 0x4F, 0x02}};
 
 static int g_passed, g_failed;
 static void check(int ok, const char *what) {
@@ -215,16 +220,18 @@ static HRESULT WINAPI callback_notify(ITcosCallback *me, LONG value, BSTR text) 
 static const ITcosCallbackVtbl g_callback_vtbl = {callback_qi, callback_addref, callback_release, callback_notify};
 static ITcosCallback g_callback = {(ITcosCallbackVtbl *)&g_callback_vtbl};
 
-static BOOL set_key(HKEY root, const WCHAR *path, const WCHAR *name, const WCHAR *value) {
+/* `view`: 0 (this program's view of the registry), or KEY_WOW64_32KEY / KEY_WOW64_64KEY. */
+static BOOL set_key_in(HKEY root, const WCHAR *path, const WCHAR *name, const WCHAR *value, REGSAM view) {
   HKEY key;
-  if (RegCreateKeyExW(root, path, 0, NULL, 0, KEY_WRITE, NULL, &key, NULL) != ERROR_SUCCESS) return FALSE;
+  if (RegCreateKeyExW(root, path, 0, NULL, 0, KEY_WRITE | view, NULL, &key, NULL) != ERROR_SUCCESS) return FALSE;
   const LONG r = RegSetValueExW(key, name, 0, REG_SZ, (const BYTE *)value, (DWORD)((wcslen(value) + 1) * sizeof(WCHAR)));
   RegCloseKey(key);
   return r == ERROR_SUCCESS;
 }
+static BOOL set_key(HKEY root, const WCHAR *path, const WCHAR *name, const WCHAR *value) { return set_key_in(root, path, name, value, 0); }
 
 /* What an installer of these classes would write: where the servers are, and how the interfaces travel. */
-static BOOL register_everything(const WCHAR *self) {
+static BOOL register_everything(const WCHAR *self, const WCHAR *cross) {
   WCHAR path[200], value[MAX_PATH + 40], clsid[40], service_clsid[40], library[40], appid[] = L"{7C051A12-5C0D-4E57-9A52-544353434F01}";
   static const GUID *const kInterfaces[] = {&IID_ITcosCallback, &IID_ITcosTest, &IID_ITcosTest2};
   BOOL ok = TRUE;
@@ -238,16 +245,32 @@ static BOOL register_everything(const WCHAR *self) {
   ok &= set_key(HKEY_LOCAL_MACHINE, path, L"AppID", appid);
   swprintf(path, 200, L"Software\\Classes\\AppID\\%ls", appid);
   ok &= set_key(HKEY_LOCAL_MACHINE, path, L"LocalService", SERVICE_NAME) && set_key(HKEY_LOCAL_MACHINE, path, L"ServiceParameters", L"--from-com second");
-  for (int i = 0; i < 3; i++) {
-    WCHAR iid[40];
-    StringFromGUID2(kInterfaces[i], iid, 40);
-    swprintf(path, 200, L"Software\\Classes\\Interface\\%ls\\ProxyStubClsid32", iid);
-    ok &= set_key(HKEY_LOCAL_MACHINE, path, NULL, L"{00020424-0000-0000-C000-000000000046}");
-    swprintf(path, 200, L"Software\\Classes\\Interface\\%ls\\TypeLib", iid);
-    ok &= set_key(HKEY_LOCAL_MACHINE, path, NULL, library) && set_key(HKEY_LOCAL_MACHINE, path, L"Version", L"1.0");
+  /* (Interface is redirected on 64-bit Windows: with a 32-bit server, an installer writes the interfaces into the 32-bit view too, which is where that server's
+   * universal marshaler looks) */
+  static const REGSAM kViews[] = {0, KEY_WOW64_32KEY};
+  for (int v = 0; v < (sizeof(void *) == 8 ? 2 : 1); v++) {
+    for (int i = 0; i < 3; i++) {
+      WCHAR iid[40];
+      StringFromGUID2(kInterfaces[i], iid, 40);
+      swprintf(path, 200, L"Software\\Classes\\Interface\\%ls\\ProxyStubClsid32", iid);
+      ok &= set_key_in(HKEY_LOCAL_MACHINE, path, NULL, L"{00020424-0000-0000-C000-000000000046}", kViews[v]);
+      swprintf(path, 200, L"Software\\Classes\\Interface\\%ls\\TypeLib", iid);
+      ok &= set_key_in(HKEY_LOCAL_MACHINE, path, NULL, library, kViews[v]) && set_key_in(HKEY_LOCAL_MACHINE, path, L"Version", L"1.0", kViews[v]);
+    }
   }
   swprintf(path, 200, L"Software\\Classes\\TypeLib\\%ls\\1.0\\0\\win%d", library, (int)sizeof(void *) * 8);
   ok &= set_key(HKEY_LOCAL_MACHINE, path, NULL, self);
+#ifdef _WIN64
+  /* The class the 32-bit com32.exe beside this program serves, and that program's type library (win32: the one a 32-bit process reads). */
+  if (cross && *cross) {
+    StringFromGUID2(&CLSID_TcosCrossTest, clsid, 40);
+    swprintf(path, 200, L"Software\\Classes\\CLSID\\%ls\\LocalServer32", clsid);
+    swprintf(value, MAX_PATH + 40, L"\"%ls\" -Embedding cross", cross);
+    ok &= set_key(HKEY_LOCAL_MACHINE, path, NULL, value);
+    swprintf(path, 200, L"Software\\Classes\\TypeLib\\%ls\\1.0\\0\\win32", library);
+    ok &= set_key(HKEY_LOCAL_MACHINE, path, NULL, cross);
+  }
+#endif
   /* The service. */
   SC_HANDLE manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
   swprintf(value, MAX_PATH + 40, L"\"%ls\" service", self);
@@ -259,7 +282,7 @@ static BOOL register_everything(const WCHAR *self) {
   return ok;
 }
 
-static void test_object(REFCLSID clsid, const char *which, BOOL service) {
+static void test_object(REFCLSID clsid, const char *which, BOOL service, BOOL server32) {
   char what[160];
   ITcosTest *test = NULL;
   ITcosTest2 *second = NULL;
@@ -287,6 +310,13 @@ static void test_object(REFCLSID clsid, const char *which, BOOL service) {
   check(ITcosTest_Big(test, 0x123456789LL, 8, &shifted) == S_OK && shifted == 0x12345678900LL, "64-bit numbers");
   check(ITcosTest_Where(test, &process, &arguments) == S_OK && process != 0 && (DWORD)process != GetCurrentProcessId(), "the object lives in another process");
   if (service) check(arguments && wcscmp(arguments, L"--from-com second") == 0, "the service got the class's ServiceParameters as its arguments");
+  if (server32) {
+    HANDLE server = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)process);
+    BOOL wow64 = FALSE;
+    check(server && IsWow64Process(server, &wow64) && wow64, "the server is a 32-bit program");
+    check(arguments && wcscmp(arguments, L"cross") == 0, "the 32-bit server was started by its LocalServer32 command line");
+    if (server) CloseHandle(server);
+  }
   SysFreeString(arguments);
   check(ITcosTest_Where(test, NULL, NULL) == S_OK, "results nobody asked for are not sent");
   check(ITcosTest_Fail(test, (LONG)0x80070005) == (HRESULT)0x80070005 && ITcosTest_Fail(test, 1) == S_FALSE, "a method's own result comes back as it is");
@@ -361,6 +391,10 @@ int main(void) {
 int wmain(int argc, WCHAR **argv) {
   WCHAR self[MAX_PATH];
   GetModuleFileNameW(NULL, self, MAX_PATH);
+  if (argc >= 3 && wcscmp(argv[1], L"-Embedding") == 0 && wcscmp(argv[2], L"cross") == 0) {
+    wcscpy(g_arguments, L"cross");
+    return serve(&CLSID_TcosCrossTest);
+  }
   if (argc >= 2 && wcscmp(argv[1], L"-Embedding") == 0) return serve(&CLSID_TcosTest);
   if (argc >= 2 && wcscmp(argv[1], L"service") == 0) {
     const SERVICE_TABLE_ENTRYW table[] = {{(LPWSTR)SERVICE_NAME, service_main}, {NULL, NULL}};
@@ -368,12 +402,24 @@ int wmain(int argc, WCHAR **argv) {
   }
   g_main_thread = GetCurrentThreadId();
   check(SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED)), "CoInitializeEx");
-  check(register_everything(self), "the classes, the interfaces, the type library and the service are registered");
+  /* (com64: the 32-bit com32.exe in the same folder, if it is there) */
+  WCHAR cross[MAX_PATH] = L"";
+#ifdef _WIN64
+  wcscpy(cross, self);
+  WCHAR *slash = wcsrchr(cross, L'\\');
+  if (slash && (size_t)(slash + 1 - cross) + 10 < MAX_PATH) wcscpy(slash + 1, L"com32.exe");
+  if (GetFileAttributesW(cross) == INVALID_FILE_ATTRIBUTES) cross[0] = 0;
+#endif
+  check(register_everything(self, cross), "the classes, the interfaces, the type library and the service are registered");
   IUnknown *nothing = NULL;
   static const GUID kNobody = {0x7C051AFF, 0x5C0D, 0x4E57, {0x9A, 0x52, 0x54, 0x43, 0x53, 0x43, 0x4F, 0x01}};
   check(CoCreateInstance(&kNobody, NULL, CLSCTX_LOCAL_SERVER, &IID_IUnknown, (void **)&nothing) == REGDB_E_CLASSNOTREG, "a class nobody serves is not registered");
-  test_object(&CLSID_TcosTest, "a local server", FALSE);
-  test_object(&CLSID_TcosServiceTest, "a service", TRUE);
+  test_object(&CLSID_TcosTest, "a local server", FALSE, FALSE);
+  test_object(&CLSID_TcosServiceTest, "a service", TRUE, FALSE);
+  if (cross[0]) test_object(&CLSID_TcosCrossTest, "a 32-bit local server of a 64-bit client", FALSE, TRUE);
+#ifdef _WIN64
+  else check(FALSE, "com32.exe is beside com64.exe (for a 32-bit server)");
+#endif
   CoUninitialize();
   printf(g_failed == 0 ? NAME ": all %d checks passed\n" : NAME ": %d checks passed, some FAILED\n", g_passed);
   fflush(stdout);

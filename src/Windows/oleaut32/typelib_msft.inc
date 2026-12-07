@@ -218,6 +218,13 @@ static HRESULT ms_typedesc(const Msft *m, INT t, TYPEDESC *td, UINT depth) {
 }
 
 /* The function records of a type (ptr points at the block: a length, the records, the member ids and the name offsets). */
+/* A virtual table offset or size of the library, in the pointers of this process: a library made for the other kind of system (win32 in a 64-bit process, win64 in a
+ * 32-bit one) counts in its own pointers, and ITypeInfo shows those of the process that reads it, as Windows' does. */
+static UINT ms_vft_of_process(const TlLib *lib, UINT bytes) {
+  const UINT library_pointer = lib->syskind == SYS_WIN64 ? 8u : 4u;
+  return bytes / library_pointer * (UINT)sizeof(void *) + bytes % library_pointer;
+}
+
 static HRESULT ms_funcs(const Msft *m, TlType *t, UINT count, INT block, DWORD infolen, INT ids, INT names) {
   INT rec = block + 4;
   const INT end = block + 4 + (INT)infolen;
@@ -244,8 +251,7 @@ static HRESULT ms_funcs(const Msft *m, TlType *t, UINT count, INT block, DWORD i
     f->fd.callconv = (CALLCONV)((kind >> 8) & 0xf);
     f->fd.cParams = (SHORT)nargs;
     f->fd.cParamsOpt = nopt;
-    f->fd.oVft = (SHORT)(vtbl & 0xffff);
-    if (sizeof(void *) == 8 && m->lib->syskind != SYS_WIN64) f->fd.oVft = (SHORT)((unsigned)(vtbl & 0xffff) * 8 / 4);    /* (offsets of this process) */
+    f->fd.oVft = (SHORT)ms_vft_of_process(m->lib, vtbl & 0xffff);    /* (offsets of this process) */
     f->fd.wFuncFlags = (WORD)(flags & 0xffff);
     DWORD id = 0, nameoff = 0xffffffffu;
     ms_u32(m, ids + (INT)fi * 4, &id);
@@ -356,7 +362,7 @@ static HRESULT ms_type(Msft *m, TlType *t, INT base, DWORD diroff) {
   t->attr.cVars = (WORD)(ti[6] >> 16);
   t->attr.cImplTypes = (WORD)(ti[19] & 0xffff);
   t->attr.cbSizeVft = (WORD)(ti[19] >> 16);
-  if (sizeof(void *) == 8 && m->lib->syskind != SYS_WIN64) t->attr.cbSizeVft = (WORD)((unsigned)t->attr.cbSizeVft * 8 / 4);
+  t->attr.cbSizeVft = (WORD)ms_vft_of_process(m->lib, t->attr.cbSizeVft);
   t->attr.wMajorVerNum = (WORD)(ti[14] & 0xffff);
   t->attr.wMinorVerNum = (WORD)(ti[14] >> 16);
   t->attr.lcid = m->lib->lcid;

@@ -268,11 +268,17 @@ EXPORT HRESULT WINAPI QueryPathOfRegTypeLib(REFGUID guid, WORD major, WORD minor
   HRESULT hr = tl_find_version(libkey, major, minor, ver);
   if (SUCCEEDED(hr)) {
     LCID tries[3] = { lcid, lcid & 0x3ff, 0 };
+    /* The library of this kind of process first, then the other kind's (as on 64-bit Windows, a 32-bit program finds a library registered only for win64: Wine's
+     * typelib test, test_QueryPathOfRegTypeLib). Every lcid of one kind is tried before the other kind. */
+#ifdef _WIN64
+    static const SYSKIND kinds[] = { SYS_WIN64, SYS_WIN32 };
+#else
+    static const SYSKIND kinds[] = { SYS_WIN32, SYS_WIN64 };
+#endif
     hr = TYPE_E_LIBNOTREGISTERED;
-    for (UINT t = 0; t < 3 && hr != S_OK; t++) {
-      if (t > 0 && tries[t] == tries[t - 1]) continue;
-      static const SYSKIND kinds[] = { SYS_WIN64, SYS_WIN32, SYS_WIN16 };
-      for (UINT k = 0; k < 3 && hr != S_OK; k++) {
+    for (UINT k = 0; k < sizeof(kinds) / sizeof(kinds[0]) && hr != S_OK; k++) {
+      for (UINT t = 0; t < 3 && hr != S_OK; t++) {
+        if (t > 0 && tries[t] == tries[t - 1]) continue;
         TlStr sub = { {0}, 0, FALSE };
         tls_add(&sub, ver);
         tls_add(&sub, L"\\");

@@ -27,7 +27,8 @@
 #            Also built for x86-64 (tests/d3d12_qemu.sh d3dimtest).
 #   com32    tests/windows/com32.c: COM between processes (docs/WindowsCom.md) - the program starts itself as a local server and as a service by creating
 #            objects of their classes, and calls them: numbers, strings, VARIANTs, objects, callbacks, several threads. Needs widl and windres.
-#   com64    the same source built for x86-64 (the one 64-bit program here: the code that passes calls on is different for each processor).
+#   com64    the same source built for x86-64 (the one 64-bit program here: the code that passes calls on is different for each processor). It also has com32.exe
+#            serve a class of its own: a 64-bit client calling a 32-bit local server.
 #   xml32    tests/windows/xml32.c: MSXML's document object model (msxml3.dll, msxml6.dll) - every DOMDocument class, an update response walked the way
 #            Chromium's updater walks one, entities, CDATA, namespaces, white space, files, and documents that are not well formed.
 #   cab32    tests/windows/cab32.c: cabinet.dll's FDI the way Chrome's mini_installer uses it - the library loaded by its path, three of the cabinet
@@ -123,10 +124,12 @@ status=0
 for program in "${programs[@]}"; do
   arguments=
   [ "$program" = share32 ] && arguments=processes      # (and a second process)
+  extra=()
+  [ "$program" = com64 ] && extra=("file:/Windows/com32.exe=$work/com32.exe")      # (com64 has the 32-bit com32.exe serve a class: a 64-bit client, a 32-bit server)
   cmake -S . -B "$build" -G Ninja "-DTCOS_AUTORUN=/Windows/$program.exe" "-DTCOS_AUTORUN_ARGUMENTS=$arguments" -DTCOS_AUTORUN_ELEVATED=OFF -DTCOS_TRACE_SERVICE_FAILURES=OFF >/dev/null      # (not elevated: whatever an earlier build of this folder had)
   cmake --build "$build" >/dev/null
   cmake --build "$build" --target vars >/dev/null
-  "$build/tools/primary_image" "$build/primary.img" "file:/Windows/$program.exe=$work/$program.exe" "file:/Windows/plug32.dll=$work/plug32.dll" >/dev/null
+  "$build/tools/primary_image" "$build/primary.img" "file:/Windows/$program.exe=$work/$program.exe" "file:/Windows/plug32.dll=$work/plug32.dll" "${extra[@]}" >/dev/null
   scripts/qemu-run.py --build-dir "$build" --timeout "${QEMU_SECONDS:-120}" --quiet || true      # (ends when the program does: hardware::QemuTestExit)
   if [ "$program" = d3d12videotest ] || [ "$program" = d3d12encodetest ] || [ "$program" = d3d12encodecodectest ]; then
     grep -a -E "$program|FAILED|autorun:|PANIC|user program:" "$build/debugcon.log" || echo "no output from $program"
