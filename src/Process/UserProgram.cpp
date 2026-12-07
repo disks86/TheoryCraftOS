@@ -347,6 +347,7 @@ LoadStatus UserProgram::load(ConstByteView file, ArrayView<const StringView> arg
   ProcessBinding binding;
   LoadedImage image;
   uint64_t stack_top = 0, stack_pointer = 0, heap_start = 0, fs_base = 0, gs_base = 0, argument = 0, argument2 = 0, dispatcher = 0, thread_thunk = 0, thread_teb = 0;
+  uint64_t thread_initializer = 0, ntdll_base = 0, apc_dispatcher = 0, callback_dispatcher = 0;
   Process::ThreadSupport thread_support;
   uint8_t image_information[64] = {};
   UniquePointer<ModuleSet> loaded_modules;      // (kept by the program once everything worked)
@@ -455,6 +456,16 @@ LoadStatus UserProgram::load(ConstByteView file, ArrayView<const StringView> arg
     if (wow && !windows_initial_stack_32(space_, stack_top, static_cast<uint32_t>(argument), static_cast<uint32_t>(argument2), &stack_pointer)) [[unlikely]] return LoadStatus::OutOfMemory;
     dispatcher = modules ? modules->export_address("ntdll.dll", "KiUserExceptionDispatcher") : 0;
     thread_thunk = modules ? modules->export_address("ntdll.dll", "TcosThreadStart") : 0;
+    // Every thread enters user mode at ntdll's LdrInitializeThunk(CONTEXT of its start, ntdll's base), as on Windows (see enter_thread_initializer in
+    // Kernel/UserMode.cpp; a 32-bit program's is the 32-bit ntdll's), and runs user APCs in its KiUserApcDispatcher.
+    thread_initializer = modules ? modules->export_address("ntdll.dll", "LdrInitializeThunk") : 0;
+    apc_dispatcher = modules ? modules->export_address("ntdll.dll", "KiUserApcDispatcher") : 0;
+    callback_dispatcher = modules ? modules->export_address("ntdll.dll", "KiUserCallbackDispatcher") : 0;      // (win32k's calls into user32.dll)
+    for (uint64_t i = 0; thread_initializer != 0 && i < modules->count(); ++i) {
+      const Module& m = modules->at(i);
+      if (thread_initializer >= m.base && thread_initializer - m.base < m.size) ntdll_base = m.base;
+    }
+    if (ntdll_base == 0) thread_initializer = 0;
     thread_support.peb = startup.peb;
     for (uint32_t i = 0; i < startup.tls_count; ++i) thread_support.tls[i] = startup.tls[i];
     thread_support.tls_count = startup.tls_count;
@@ -478,6 +489,9 @@ LoadStatus UserProgram::load(ConstByteView file, ArrayView<const StringView> arg
   process->attach_address_space(space_, heap_start);
   process->set_initial_thread_pointers(fs_base, gs_base);
   process->set_exception_dispatcher(dispatcher);
+  process->set_thread_initializer(thread_initializer, ntdll_base);
+  process->set_apc_dispatcher(apc_dispatcher);
+  process->set_callback_dispatcher(callback_dispatcher);
   if (loaded_modules) process->set_module_host(this);
   if (binding.abi == SyscallAbi::Windows) {
     process->set_thread_support(thread_support);

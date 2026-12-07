@@ -91,7 +91,7 @@ def main():
         if os.path.basename(path) in ("zw.inc", "wow64_services.inc", "wow64.inc", "except.inc", "except32.inc"):
             continue
         # (services.inc lists the services ntdll.c has no stub of its own for; the ones with a prototype are ones these libraries call, and get a function)
-        for m in re.finditer(r"^NT_SERVICE(_RAW)?\((Nt[A-Za-z0-9]+)\);", open(path).read(), re.M):
+        for m in re.finditer(r"^NT_SERVICE(_RAW(?:_ALONE)?)?\((Nt[A-Za-z0-9]+)\);", open(path).read(), re.M):
             if m.group(2) not in stubs:
                 stubs.append(m.group(2))
             if m.group(1):

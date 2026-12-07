@@ -30,6 +30,7 @@
 #include <commctrl.h>
 #include <shlobj.h>
 #include <objbase.h>
+#include <intrin.h>
 
 static int g_passed, g_failed;
 static void check(int ok, const char *what) {
@@ -68,6 +69,11 @@ static LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM wpara
       g_last_wparam = wparam;
       g_last_lparam = lparam;
       return 0x12345678;
+    case WM_USER + 2:
+      /* An exception that no handler in the window procedure takes ends the kernel callback at ntdll's KiUserCallbackDispatcher, so
+       * SendMessage returns 0 and the thread goes on. */
+      RaiseException(0xE0000001, 0, 0, NULL);
+      return 0x5A5A;
     case WM_TIMER:
       ++g_timer_ticks;
       return 0;
@@ -77,6 +83,44 @@ static LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM wpara
       return 0;
   }
   return DefWindowProcW(window, message, wparam, lparam);
+}
+
+/* ---- the kernel's calls into user mode ----
+ * win32k calls the window procedure by entering user mode at ntdll's KiUserCallbackDispatcher with the stack holding a return address, the index in
+ * PEB->KernelCallbackTable, the argument block and its length (as Wine's test_KiUserCallbackDispatcher checks on i386). The test puts
+ * "mov eax, hook; call eax" at the entry and checks what the hook gets. */
+typedef NTSTATUS (NTAPI *CallbackReturn)(void *, ULONG, NTSTATUS);
+typedef ULONG (NTAPI *KernelCallback)(void *, ULONG);
+static int g_dispatcher_calls, g_dispatcher_good;
+static BYTE *g_dispatcher;
+static BYTE g_dispatcher_saved[7];
+static CallbackReturn g_callback_return;
+static void __cdecl __attribute__((noinline)) hook_dispatcher(void *return_address, ULONG id, void *args, ULONG length) {
+  void *patch_return = __builtin_return_address(0);      /* (the call in the patched entry) */
+  KernelCallback *table = *(KernelCallback **)((BYTE *)__readfsdword(0x30) + 0x2C);
+  ++g_dispatcher_calls;
+  g_dispatcher_good = patch_return == g_dispatcher + 7 && return_address != NULL && table != NULL && id < 0x100 && table[id] != NULL &&
+                      args != NULL && length != 0 && (BYTE *)args >= (BYTE *)(&length + 1) && (BYTE *)args - (BYTE *)(&length + 1) < 64;
+  if (table == NULL || id >= 0x100 || table[id] == NULL) g_callback_return(NULL, 0, 0xC0000001);
+  ULONG result = table[id](args, length);
+  g_callback_return(NULL, 0, result);
+}
+static int patch_dispatcher(int on) {
+  DWORD old;
+  if (!VirtualProtect(g_dispatcher, sizeof(g_dispatcher_saved), PAGE_EXECUTE_READWRITE, &old)) return 0;
+  if (on) {
+    memcpy(g_dispatcher_saved, g_dispatcher, sizeof(g_dispatcher_saved));
+    g_dispatcher[0] = 0xB8;
+    void *hook = (void *)hook_dispatcher;
+    memcpy(g_dispatcher + 1, &hook, sizeof(hook));
+    g_dispatcher[5] = 0xFF;
+    g_dispatcher[6] = 0xD0;
+  } else {
+    memcpy(g_dispatcher, g_dispatcher_saved, sizeof(g_dispatcher_saved));
+  }
+  VirtualProtect(g_dispatcher, sizeof(g_dispatcher_saved), old, &old);
+  FlushInstructionCache(GetCurrentProcess(), g_dispatcher, sizeof(g_dispatcher_saved));
+  return 1;
 }
 
 /* ---- a hook, a dialog, and the lists the window system makes ---- */
@@ -433,6 +477,25 @@ int main(void) {
   if (dialog) SendMessageW(dialog, WM_COMMAND, 77, 0);
   check(g_dialog_commands == 1, "a message sent to the dialog reaches its procedure");
   check(dialog != NULL && DestroyWindow(dialog), "the dialog is destroyed");
+
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  g_dispatcher = (BYTE *)GetProcAddress(ntdll, "KiUserCallbackDispatcher");
+  g_callback_return = (CallbackReturn)GetProcAddress(ntdll, "NtCallbackReturn");
+  check(g_dispatcher != NULL && g_callback_return != NULL, "ntdll exports KiUserCallbackDispatcher and NtCallbackReturn");
+  void **callback_table = *(void ***)((BYTE *)__readfsdword(0x30) + 0x2C);
+  check(callback_table != NULL && callback_table[0] != NULL, "user32 put its callback table in PEB->KernelCallbackTable");
+  if (g_dispatcher && g_callback_return && patch_dispatcher(1)) {
+    g_user_messages = 0;
+    LRESULT sent = SendMessageW(window, WM_USER + 1, 0x31, 0x32);
+    patch_dispatcher(0);
+    check(g_dispatcher_calls >= 1 && g_dispatcher_good, "SendMessage to a window of this thread enters KiUserCallbackDispatcher with its frame");
+    check(sent == 0x12345678 && g_user_messages == 1 && g_last_wparam == 0x31 && g_last_lparam == 0x32, "the callback's result is SendMessage's");
+  } else {
+    check(0, "KiUserCallbackDispatcher can be patched");
+  }
+  check(SendMessageW(window, WM_USER + 2, 0, 0) == 0, "an exception in a window procedure ends at the callback boundary: SendMessage returns 0");
+  g_user_messages = 0;
+  check(SendMessageW(window, WM_USER + 1, 1, 2) == 0x12345678 && g_user_messages == 1, "the window's messages work after the exception");
 
   check(DestroyWindow(window) && g_destroyed == 1 && !IsWindow(window), "DestroyWindow, with WM_DESTROY");
   int quit = 0;

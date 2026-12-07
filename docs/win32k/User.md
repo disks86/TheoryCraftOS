@@ -1,7 +1,7 @@
 # win32k: the window manager (USER core)
 
 Files: `src/Process/Win32k/Win32kUser*.cpp` (state, classes, windows, geometry, painting, messages, default window procedure, input, hooks, stations, weak fallbacks),
-`Win32kUserInternal.hpp` (private state), `Win32kUser.hpp` (the contract with the other win32k modules and the kernel), `src/Windows/win32u/win32u.c` (the user-mode half),
+`Win32kUserInternal.hpp` (private state), `Win32kUser.hpp` (the contract with the other win32k modules and the kernel), `src/Windows/user32/callback.inc` (the user-mode half of the calls into user mode), `src/Windows/win32u/win32u.c` (the service stubs),
 `tests/Win32kUserTest.cpp`. All state lives in one `State` (allocator-backed `Hive`/`List`), guarded by the system lock; `user::reset_state()` drops it (host tests only).
 
 ## What is implemented (146 services)
@@ -38,22 +38,37 @@ hooks, SendMessageCallback, CallWindowProc (user32 does it), cross-process hook 
 
 ## The callback protocol (kernel to user mode)
 
-The kernel cannot run user code in the middle of a service. A service that may have to call a window procedure (or a hook) does its bookkeeping, queues the calls and answers
-`TCOS_UPCALL_DUE` (0x7FFFFFF1); the stubs of these services are renamed `NtUserXxx_raw` and the exported `NtUserXxx` in `win32u.c` is a wrapper:
+A service that may have to call a window procedure (or a hook) does its bookkeeping, queues the calls and answers `kUpcallDue` (0x7FFFFFF1) inside the kernel. The thread
+does not return with that: win32k calls into user mode the way Windows' `KeUserModeCallback` does (`begin_user_callbacks` and `nt_callback_return` in
+`Win32kUserMessage.cpp`):
 
 1. **Operations.** A service that needs calls in the middle starts an *operation* (`Op`, one per nesting level on the thread's stack) with a step function and a few words of
    state. `op_continue` runs the operation until it needs a call: the step queues *upcalls* (a window-procedure call with the message, optionally with a copy of a structure that
-   `lparam` points to: CREATESTRUCT, WINDOWPOS, NCCALCSIZE_PARAMS, STYLESTRUCT, MINMAXINFO, ...) and the service answers `TCOS_UPCALL_DUE`; or the step adds *notes* (messages to
+   `lparam` points to: CREATESTRUCT, WINDOWPOS, NCCALCSIZE_PARAMS, STYLESTRUCT, MINMAXINFO, ...) and the service answers `kUpcallDue`; or the step adds *notes* (messages to
    send in order) that `op_continue` turns into upcalls. When every call is done, the step is called again with the result of the last one (`first_result`, `payload`) and
    continues or returns the answer of the service. Services that do not need a call never see any of this.
-2. **The wrapper** (`win32u.c`): `r = raw(...)`; while `r == TCOS_UPCALL_DUE`: `drain_upcalls()` then `r = NtUserTcosResume()` (it runs the top operation again; it may answer
-   `TCOS_UPCALL_DUE` again). `drain_upcalls()` loops `NtUserTcosGetUpcall(&record)` (fills `user::UpcallRecord`: id, kind, flags, procedure, hwnd, message, wparam, lparam, payload),
-   calls the procedure (kinds: window procedure, hook procedure, WinEvent procedure, timer procedure), and reports the result with `NtUserTcosUpcallDone(id, result, payload,
-   length)`. A payload (flag 2) is copied to the wrapper's stack and `lparam` points to it; the kernel can name a pointer inside it (`fix_at`/`fix_to`) and the creation
-   messages get their name and class pointers from the wrapper (flag 1). The changed payload goes back with the result (WM_WINDOWPOSCHANGING, NCCALCSIZE, ...). Calls nest:
-   a procedure may call services that start operations of their own.
+2. **Calls into user mode.** When a service answers `kUpcallDue`, `kDrainRetry` or `kRetry` and the process's ntdll.dll has `KiUserCallbackDispatcher`, the dispatch hook
+   pushes a *callback level* on the thread's queue (`CallbackLevel`: the thread's registers in the service - kept in the kernel, as Windows keeps them on its kernel stack, so
+   the thread's code cannot change what it returns to - the service's request, and what it answered). For each queued upcall the thread enters
+   `KiUserCallbackDispatcher(0, record, length)` (`enter_user_callback` in `WindowsException.cpp`): the record (`user::UpcallRecord`: id, kind, flags, procedure, hwnd,
+   message, wparam, lparam, payload) is copied below the service's stack pointer, under Windows' frame (64-bit: InputBuffer at 0x20, Length at 0x28, ApiNumber at 0x2C,
+   the machine frame of the service's caller at 0x30, the input at 0x58; 32-bit: the return address into win32u.dll, ApiNumber, InputBuffer, Length, two zeros, the service's stack pointer,
+   then the input). RBX, RSI, RDI and R12-R15 start at zero, RBP and the floating-point state (MXCSR) are the caller's; the process's instrumentation callback sees the
+   entry. The dispatcher calls `PEB->KernelCallbackTable[0]`, user32.dll's `user_callback_upcall` (`src/Windows/user32/callback.inc`), which calls the procedure (kinds:
+   window procedure, hook procedure, WinEvent procedure, timer procedure; for a 32-bit program the CREATESTRUCT, WINDOWPOS, NCCALCSIZE_PARAMS and COPYDATASTRUCT are
+   converted to their 32-bit layouts around the call) and ends with `NtCallbackReturn(output, 8 + payload length, 0)`: the LRESULT, then the payload as the procedure left
+   it. A payload (flag 2) is passed with `lparam` pointing to it; the kernel can name a pointer inside it (`fix_at`/`fix_to`), and the creation messages get their name
+   and class pointers from user32's CreateWindowEx (flag 1). The kernel then goes on in the service: the next upcall, or `NtUserTcosResume`'s work (the top operation runs
+   again) for `kUpcallDue`, or the service called again with the same arguments for `kDrainRetry`/`kRetry`, until the service answers its result; the level ends and the
+   thread returns from the service with that result (the registers it had, SYSRET's RCX and R11). Calls nest: a procedure may call services that start operations and
+   levels of their own (up to 256 levels; deeper, or a stack that cannot take the frame, fails the call with result 0). An exception that no handler inside the call takes
+   ends it in `KiUserCallbackDispatcher` (its frame handler unwinds the frames inside and returns the exception code), as on 64-bit Windows: the kernel cannot be unwound
+   through, and the call counts as one that returned 0. `NtCallbackReturn` outside a call answers `STATUS_NO_CALLBACK_ACTIVE`.
+
+   A process without `KiUserCallbackDispatcher` (and the host tests, `tests/Win32kUserTest.cpp`) gets the answers themselves and makes the calls with the services
+   `NtUserTcosGetUpcall(&record)`, `NtUserTcosUpcallDone(id, result, payload, length)` and `NtUserTcosResume()`.
 3. **Message retrieval** (GetMessage, PeekMessage, WaitMessage, MsgWaitForMultipleObjectsEx) has no operation: when sent messages (or other calls) are queued for the thread they answer
-   `TCOS_DRAIN_RETRY` (0x7FFFFFF3); the wrapper makes the calls and calls the service again with the same arguments.
+   `kDrainRetry` (0x7FFFFFF3): the calls are made and the service is called again with the same arguments.
 4. **Sends between threads.** Only threads own queues (made on the first window/message call). SendMessage to a window of the same thread is a call in the operation. To a window
    of another thread (or process) the sender queues an upcall for that thread, wakes it, and waits (`wait_until`, with the SendMessageTimeout deadline) inside its operation. The
    target runs it when it next retrieves messages (or waits in a send itself: a sender that waits also answers calls for its own thread, so threads sending to each other do
@@ -63,10 +78,10 @@ The kernel cannot run user code in the middle of a service. A service that may h
    WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_STYLECHANGING/CHANGED; others pass the scalars only. The payload is limited to 4096 bytes.
 5. **Messages of the system** (activation caused by a click, the notifications of `inject_*`) are queued as upcalls nobody waits for; the window's thread handles them first when it
    next looks at its queue.
-6. MsgWaitForMultipleObjectsEx with handles: the wrapper polls the objects (NtWaitForMultipleObjects with no wait) between slices of at most 10 ms of the kernel's wait for input.
+6. MsgWaitForMultipleObjectsEx with handles: win32u.dll's wrapper polls the objects (NtWaitForMultipleObjects with no wait) between slices of at most 10 ms of the kernel's wait for input.
 
-Window procedures are called as stored (class `lpfnWndProc` / `SetWindowLongPtr`); the ANSI/Unicode text conversion of Wine's WINPROC handles is not done (flag 4 tells the
-wrapper the window is ANSI). A window with procedure 0 (the desktop) is never called.
+Window procedures are called as stored (class `lpfnWndProc` / `SetWindowLongPtr`); the ANSI/Unicode text conversion of Wine's WINPROC handles is not done (flag 4 tells
+user32 the window is ANSI). A window with procedure 0 (the desktop) is never called.
 
 ## Other rules
 

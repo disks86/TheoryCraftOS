@@ -64,7 +64,7 @@ Checks that failed (Wine commit f343ca6), before the implementation of the libra
 | user32 edit | 61412 + hang (no control code) | about 100 (stops at an exception in a later test): text model with selection, EM_* messages, notifications, character and key input. Left: caret functions (CreateCaret/SetCaretPos are stubs), text that does not fit a single-line control without ES_AUTOHSCROLL, scrolling, undo, clipboard, EM_CHARFROMPOS / POSFROMCHAR |
 | user32 listbox | not run | 250 (stops at a crash in the test): items, data, sorting, selection modes, notifications, keyboard/mouse selection; left: scroll bars on the control, multi-column, tab stops, owner draw drawing, LB_DIR |
 | user32 combo | not run | 167 (the test divides by zero in its own code after CB_GETCOMBOBOXINFO fails): simple / drop-down / list-only boxes made of Edit + ComboLBox; left: CB_GETCOMBOBOXINFO, exact heights, owner draw, extended UI |
-| user32 dialog | not run | 48 (crash late in the test): templates (DLGTEMPLATE and EX), DialogBox / CreateDialog, DefDlgProc, IsDialogMessage, item functions; left: exact tab/group order corner cases, DlgDirList, menus in templates, font based dialog units |
+| user32 dialog | not run | 140 (2026-12-07, with kernel user callbacks: test_create_controls no longer crashes; the test runs on through test_DialogBoxParam and stops at an assert in test_DisabledDialogTest, DM_GETDEFID inside WM_INITDIALOG - the 48 of the part it reached before are unchanged): templates (DLGTEMPLATE and EX), DialogBox / CreateDialog, DefDlgProc, IsDialogMessage, item functions; left: exact tab/group order corner cases, DlgDirList, menus in templates, font based dialog units |
 | user32 clipboard | not run (stubs) | many failures: Wine's test drives several processes and window stations (wait failures, access violation in its child process); the clipboard itself is tested by tests/windows/user32test.c and Win32kMiscTest (the bridge to the desktop's clipboard) |
 | kernel32 atom | 9422 (hung) | 0 (needed user32 wsprintf, now in src/Windows/user32) |
 | kernel32 virtual | 10983 | 0 (passes; the child-process phase hung or lost the child once in four runs) |
@@ -101,12 +101,15 @@ Checks that failed (Wine commit f343ca6), before the implementation of the libra
 | d3d10core d3d10core | not run | 2, then a crash in test_create_rendertarget_view (a buffer's render target view is refused: docs/Direct3D10.md). Without that test it runs to test_cube_maps within the emulator's 1800 s: 448, nearly all drawing of the kernel's gaps - 410 in test_texture (formats), 23 layered rendering (SV_RenderTargetArrayIndex), 12 test_texture1d, cube maps, 1 blend |
 | d3d11 d3d11 (after the Direct3D 10 work) | 41, then the crash at the depth view arrays | 7 (a child process, three texture formats), then a crash at a buffer's render target view (d3d11.c:4398) |
 
-The whole ntdll suite (28 tests, 2026-12-06, after the gap pass): every test runs to the end. 0 failed checks in every test except:
-- exception 23:
-  - 9 at line 3907: mingw's startup filter, which continues EXCEPTION_INVALID_HANDLE before UnhandledExceptionFilter runs.
-  - 8 at line 9710: OutputDebugStringA's second exception, which Wine marks todo.
-  - 6006: ProcessInstrumentationCallback.
-  - 6232-6236: win32k user callbacks.
+The whole ntdll suite (28 tests, 2026-12-07, after the exception pass): every test runs to the end with 0 failed checks.
+exception was 23 before the exception pass, 8 before the kernel delivered user APCs, and 6 before it called window procedures through
+KiUserCallbackDispatcher:
+  - 6154, 6232-6236 fixed by kernel user callbacks: win32k enters ntdll's KiUserCallbackDispatcher for each window procedure, hook and
+    other user32 callback, with zeroed registers, and the callback ends with NtCallbackReturn (docs/win32k/User.md). 5498 checks the frame.
+  - Fixed in the pass: 3907 (9: mingw's startup filter continued EXCEPTION_INVALID_HANDLE - the tests now link a filter that passes every exception on, as
+    Wine's winecrt0 has; and kernel32's top-level filter is no longer ntdll's), 9710 (8: OutputDebugStringA falls back to a DBWIN monitor or DbgPrint,
+    which raises the second DBG_PRINTEXCEPTION_C in a debugged process), 6006 (ProcessInstrumentationCallback, with threads starting in LdrInitializeThunk),
+    6108 and 6109 (the kernel delivers user APCs through KiUserApcDispatcher, as Windows does: the callback sees one entry into it).
 
 file, rtl and om are at 0 since 2026-12-07 (they were 4, 2 and 2). That pass added:
 - Extendable file sections: a file's SEC_RESERVE section mapped with MEM_RESERVE gives a view that may be longer than the file. Committing pages in it

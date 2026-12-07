@@ -28,6 +28,7 @@ namespace process {
 // The hooks WindowsSyscalls.cpp calls into win32k through (null until install()).
 extern uint64_t (*g_win32k_dispatch)(Process&, const SyscallRequest&, bool* handled);
 extern void (*g_win32k_process_exited)(uint64_t pid);
+extern uint64_t (*g_win32k_callback_return)(Process&, const SyscallRequest&);
 
 namespace win32k {
 
@@ -55,6 +56,7 @@ ObjectManager* objects_or_null() { return system_objects(); }
 uint64_t dispatch_hook(Process& process, const SyscallRequest& request, bool* handled) {
   uint64_t result = 0;
   *handled = dispatch(process, request, &result);
+  if (*handled) (void)user::begin_user_callbacks(process, request, &result);      // (window procedures to call: through KiUserCallbackDispatcher)
   return result;
 }
 
@@ -373,6 +375,7 @@ void install() {
   install_composition();
   g_win32k_dispatch = dispatch_hook;
   g_win32k_process_exited = process_exited;
+  g_win32k_callback_return = user::nt_callback_return;
 }
 
 }  // namespace win32k

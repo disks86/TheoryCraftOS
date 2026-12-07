@@ -961,6 +961,9 @@ uint32_t nt_set_information_process(Process& p, const SyscallRequest& r) {
       debug_set_inherit(pid, flag[0] != 0);
       return kSuccess;
     }
+    // ProcessInstrumentationCallback of another program (on Windows it needs SeDebugPrivilege): not supported here - the callback lives in that program's
+    // Process, which this call cannot reach. An open gap (tests/windows/wine/README.md).
+    if (pid != p.id() && uint32_t(r.args[1]) == 40) return 0xC00000BBu;      // STATUS_NOT_SUPPORTED
     if (pid != p.id()) {      // another program: its scheduling settings are accepted, not applied
       if (exited && uint32_t(r.args[1]) == 21) return 0xC000010Au;      // STATUS_PROCESS_IS_TERMINATING (the affinity of a program that ended)
       return uint32_t(r.args[1]) == 21 || uint32_t(r.args[1]) == 18 || uint32_t(r.args[1]) == 12 ? kSuccess : kInvalidInfoClass;
@@ -1024,6 +1027,15 @@ uint32_t nt_set_information_process(Process& p, const SyscallRequest& r) {
       if (p.arch() != UserArch::X86_32) return kInvalidParameter;
       if (length != 4) [[unlikely]] return kInfoLengthMismatch;
       return 0xC0000022u;      // STATUS_ACCESS_DENIED: MEM_EXECUTE_OPTION_PERMANENT
+    case 40: {    // ProcessInstrumentationCallback: PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION { ULONG Version, Reserved; PVOID Callback }, or the bare callback (the
+                  // older form). The kernel then sends every thread back to user mode through it (see instrument_user_entry in Kernel/UserMode.cpp); NULL ends it.
+      if (p.arch() != UserArch::X86_64) return 0xC00000BBu;      // STATUS_NOT_SUPPORTED: a 32-bit program's way back goes through no 64-bit code here
+      if (length != 8 && length != 16) [[unlikely]] return kInfoLengthMismatch;
+      uint64_t callback = 0;
+      if (!p.read_user_u64(r.args[2] + (length == 16 ? 8 : 0), &callback)) [[unlikely]] return kAccessViolation;
+      p.set_instrumentation_callback(callback);
+      return kSuccess;
+    }
     case 21: {    // ProcessAffinityMask
       if (length != 8 || !p.read_user(r.args[2], ByteView(in, 8))) return length != 8 ? kInfoLengthMismatch : kAccessViolation;
       uint64_t mask = 0;

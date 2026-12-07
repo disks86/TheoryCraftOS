@@ -100,7 +100,6 @@ disposition and options are converted from their Win32 constants.
 | `NtOpenThread` | 68 |
 | `NtYieldExecution` | 4 |
 | `NtQueueApcThread` | 58 |
-| `NtDequeueApc` | 59 |
 | `NtGetCurrentProcessorNumber` | 49 |
 
 ## Synchronization and time
@@ -541,6 +540,11 @@ need real windows.
   for Windows programs anyway.
 - **Overlapped I/O** is done at the call and the OVERLAPPED filled in; completion routines (`ReadFileEx`, `WriteFileEx`, timers, `QueueUserAPC`) run when the thread waits
   alertably.
+- **User APCs** are delivered by the kernel, as on Windows: as a service returns (an alertable wait that ended with `STATUS_USER_APC`, `NtTestAlert`,
+  `NtContinue`/`NtContinueEx` with TestAlert, and every thread's start through `LdrInitializeThunk`), the kernel writes Windows' `APC_STACK_LAYOUT` on the
+  thread's stack and the thread enters ntdll's `KiUserApcDispatcher`, which calls the routine and goes on with `NtContinueEx` (one APC per entry; the next comes
+  from that call). A special user APC (`QueueUserAPC2` with `QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC`) is delivered at any return to user mode, and a thread
+  running in user mode is interrupted for it at the next clock tick (`windowsabi::deliver_user_apc`, Kernel/UserMode.cpp).
 - **Locale and strings**: there is one locale, English (United States). `GetLocaleInfo`, `GetNumberFormat`, `GetCurrencyFormat`, `GetDateFormat`, `GetTimeFormat`,
   `LCMapString`, `GetStringType`, `CompareStringOrdinal`, `FindStringOrdinal`, `FoldString` and the enumerations work for it (Latin, Greek and Cyrillic letters have case).
 - **Atoms** (local and global) share one table of 256 names in the program. **Completion ports** are queues programs post to (`PostQueuedCompletionStatus`, `GetQueuedCompletionStatus[Ex]`):
@@ -968,7 +972,7 @@ asked:
 - **The service stubs have Windows' bytes and size.** The broker patches NtOpenProcess, NtOpenThread, NtSetInformationThread, the token-opening services and, with
   file rules, NtCreateFile and its kin in each child: it checks that each one reads `4C 8B D1 B8 <number> 0F 05 C3`, copies 32 bytes of it as the original, and
   writes a 16-byte jump over it. So every stub is that, 32 bytes apart. The services ntdll.dll implements in C (NtCreateFile, NtCreateSection, NtOpenProcessToken(Ex),
-  NtOpenThreadToken(Ex), NtQueryFullAttributesFile, and some 60 more: the waits that run APCs, the atoms, the token queries) export such a stub with their own number
+  NtOpenThreadToken(Ex), NtQueryFullAttributesFile, and some 60 more: the waits on a console's input, the atoms, the token queries) export such a stub with their own number
   and **`kWindowsWrappedServiceFlag`** (0x10000) in EAX, and the C function's address in the 8 bytes after
   the RET: the kernel goes on at that address with RCX = R10 (`nt_tcos_wrapped`, `Process::take_resume_at`), so the call and the sandbox's copy of it both reach
   the C function.

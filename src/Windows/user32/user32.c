@@ -191,6 +191,7 @@ EXPORT HANDLE WINAPI GetSysColorBrush(int index) {
   if (!brushes[index]) brushes[index] = (HANDLE)user32_NtGdiCreateSolidBrush(system_colors[index], NULL);
   return brushes[index];
 }
+#include "callback.inc"
 #include "window.inc"
 /* The console window is the one window that is not win32k's: it is answered for here (see above); every other handle is a window of the window manager. */
 static BOOL is_console_window(HANDLE window) { return window && window == GetConsoleWindow(); }
