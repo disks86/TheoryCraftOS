@@ -134,7 +134,7 @@ uint32_t nt_load_module(Process& p, const SyscallRequest& r) {
     return p.write_user_u64(r.args[1], existing) && (count_at == 0 || p.write_user(count_at, ConstByteView(none, 4))) ? kSuccess : kAccessViolation;
   };
   if ((bare || (flags & 4) != 0) && host->reference_module(canonical.view(), &existing)) return answer_existing();      // (an activation context's copy: its name says its file)
-  // A name that stands for another library (an API set such as api-ms-win-core-winrt-l1-1-0.dll, kernelbase.dll, a C runtime) is that library, from System32, wherever
+  // A name that stands for another library (an API set such as api-ms-win-core-winrt-l1-1-0.dll, a C runtime) is that library, from System32, wherever
   // the caller looked for it: no file of the alias's name exists.
   String alias_path(p.files().allocator());
   {

@@ -42,6 +42,8 @@ IMPORT ULONG NTAPI RtlNtStatusToDosError(NTSTATUS);
 #define KEY_WOW64_MASK_ 0x300
 #define KEY_WOW64_64KEY_ 0x100
 #define KEY_WOW64_32KEY_ 0x200
+#define KEY_SET_VALUE_ 0x0002
+#define MAXIMUM_ALLOWED_ 0x02000000
 /* The registry views (WoW64 redirection). The NT services take KEY_WOW64_32KEY and KEY_WOW64_64KEY from a 32-bit program, whose default view is the 32-bit
  * one, and ignore them from a 64-bit one, as on Windows. There a 64-bit advapi32 redirects KEY_WOW64_32KEY itself; here it asks the kernel to, with this
  * create/open option of its own (kOptionWow64View32 in src/Process/WindowsRegistry.cpp). */
@@ -114,7 +116,7 @@ static LSTATUS open_or_create(HKEY key, LPCWSTR sub, BOOL create, DWORD options,
   ULONG made = 0;
   NTSTATUS status;
   const REGSAM view = access & KEY_WOW64_MASK_;
-  if (!(access & ~(REGSAM)KEY_WOW64_MASK_)) access = (create ? 0xF003F : 0x20019) | view;      /* (no rights asked for: all of them, or KEY_READ) */
+  /* (the rights go to the kernel as they are: asking for none - KEY_WOW64_64KEY alone, say - is STATUS_ACCESS_DENIED, ERROR_ACCESS_DENIED, as on Windows) */
   if (create) {      /* the kernel makes the last key only: the ones above it are made here, in the same view */
     for (size_t_ i = 0; sub && sub[i]; ++i) {
       if (sub[i] != '\\' || i == 0 || sub[i - 1] == '\\') continue;
@@ -139,13 +141,14 @@ static LSTATUS open_or_create(HKEY key, LPCWSTR sub, BOOL create, DWORD options,
 }
 
 EXPORT LSTATUS WINAPI RegOpenKeyExW(HKEY key, LPCWSTR sub, DWORD options, REGSAM access, PHKEY result) { (void)options; return open_or_create(key, sub, FALSE, 0, result, NULL, access); }
-EXPORT LSTATUS WINAPI RegOpenKeyW(HKEY key, LPCWSTR sub, PHKEY result) { return RegOpenKeyExW(key, sub, 0, 0, result); }
+/* The functions without an access mask ask for MAXIMUM_ALLOWED_, as Windows' do. */
+EXPORT LSTATUS WINAPI RegOpenKeyW(HKEY key, LPCWSTR sub, PHKEY result) { return RegOpenKeyExW(key, sub, 0, MAXIMUM_ALLOWED_, result); }
 EXPORT LSTATUS WINAPI RegCreateKeyExW(HKEY key, LPCWSTR sub, DWORD reserved, LPWSTR class_name, DWORD options, REGSAM access, LPSECURITY_ATTRIBUTES sa, PHKEY result,
                                       LPDWORD disposition) {
   (void)reserved; (void)class_name; (void)sa;
   return open_or_create(key, sub ? sub : L"", TRUE, options, result, disposition, access);
 }
-EXPORT LSTATUS WINAPI RegCreateKeyW(HKEY key, LPCWSTR sub, PHKEY result) { return RegCreateKeyExW(key, sub, 0, NULL, 0, 0, NULL, result, NULL); }
+EXPORT LSTATUS WINAPI RegCreateKeyW(HKEY key, LPCWSTR sub, PHKEY result) { return RegCreateKeyExW(key, sub, 0, NULL, 0, MAXIMUM_ALLOWED_, NULL, result, NULL); }
 EXPORT LSTATUS WINAPI RegCloseKey(HKEY key) {
   if (!key) return ERROR_INVALID_HANDLE;
   if (is_predefined(key)) return ERROR_SUCCESS;
@@ -153,8 +156,8 @@ EXPORT LSTATUS WINAPI RegCloseKey(HKEY key) {
   return NT_SUCCESS(status) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
 EXPORT LSTATUS WINAPI RegFlushKey(HKEY key) { HANDLE h = handle_of(key); return h ? nt_error(NtFlushKey(h)) : ERROR_INVALID_HANDLE; }
-EXPORT LSTATUS WINAPI RegOpenCurrentUser(REGSAM access, PHKEY result) { (void)access; if (!result) return ERROR_INVALID_PARAMETER; return RegOpenKeyExW(HKEY_CURRENT_USER_, NULL, 0, 0, result); }
-EXPORT LSTATUS WINAPI RegOpenUserClassesRoot(HANDLE token, DWORD options, REGSAM access, PHKEY result) { (void)token; (void)options; (void)access; return RegOpenKeyExW(HKEY_CLASSES_ROOT_, NULL, 0, 0, result); }
+EXPORT LSTATUS WINAPI RegOpenCurrentUser(REGSAM access, PHKEY result) { if (!result) return ERROR_INVALID_PARAMETER; return RegOpenKeyExW(HKEY_CURRENT_USER_, NULL, 0, access, result); }
+EXPORT LSTATUS WINAPI RegOpenUserClassesRoot(HANDLE token, DWORD options, REGSAM access, PHKEY result) { (void)token; (void)options; return RegOpenKeyExW(HKEY_CLASSES_ROOT_, NULL, 0, access, result); }
 EXPORT LSTATUS WINAPI RegOverridePredefKey(HKEY key, HKEY replacement) { (void)key; (void)replacement; return ERROR_SUCCESS; }
 EXPORT LSTATUS WINAPI RegDisablePredefinedCache(void) { return ERROR_SUCCESS; }
 EXPORT LSTATUS WINAPI RegDisablePredefinedCacheEx(void) { return ERROR_SUCCESS; }
@@ -257,14 +260,14 @@ EXPORT LSTATUS WINAPI RegDeleteKeyExW(HKEY key, LPCWSTR sub, REGSAM access, DWOR
 EXPORT LSTATUS WINAPI RegDeleteKeyW(HKEY key, LPCWSTR sub) { return RegDeleteKeyExW(key, sub, 0, 0); }
 EXPORT LSTATUS WINAPI RegDeleteKeyValueW(HKEY key, LPCWSTR sub, LPCWSTR name) {
   HKEY opened = key;
-  if (sub && *sub) { const LSTATUS status = RegOpenKeyExW(key, sub, 0, 0, &opened); if (status != ERROR_SUCCESS) return status; }
+  if (sub && *sub) { const LSTATUS status = RegOpenKeyExW(key, sub, 0, KEY_SET_VALUE_, &opened); if (status != ERROR_SUCCESS) return status; }
   const LSTATUS result = RegDeleteValueW(opened, name);
   if (opened != key) RegCloseKey(opened);
   return result;
 }
 EXPORT LSTATUS WINAPI RegSetKeyValueW(HKEY key, LPCWSTR sub, LPCWSTR name, DWORD type, LPCVOID data, DWORD length) {
   HKEY opened = key;
-  if (sub && *sub) { const LSTATUS status = RegCreateKeyExW(key, sub, 0, NULL, 0, 0, NULL, &opened, NULL); if (status != ERROR_SUCCESS) return status; }
+  if (sub && *sub) { const LSTATUS status = RegCreateKeyExW(key, sub, 0, NULL, 0, KEY_SET_VALUE_, NULL, &opened, NULL); if (status != ERROR_SUCCESS) return status; }
   const LSTATUS result = RegSetValueExW(opened, name, 0, type, data, length);
   if (opened != key) RegCloseKey(opened);
   return result;
@@ -273,7 +276,7 @@ EXPORT LSTATUS WINAPI RegSetKeyValueW(HKEY key, LPCWSTR sub, LPCWSTR name, DWORD
 EXPORT LSTATUS WINAPI RegSetValueW(HKEY key, LPCWSTR sub, DWORD type, LPCWSTR data, DWORD length) {
   if (type != 1 /* REG_SZ */ || !data) return ERROR_INVALID_PARAMETER;
   HKEY opened = key;
-  if (sub && *sub) { const LSTATUS status = RegCreateKeyExW(key, sub, 0, NULL, 0, 0, NULL, &opened, NULL); if (status != ERROR_SUCCESS) return status; }
+  if (sub && *sub) { const LSTATUS status = RegCreateKeyExW(key, sub, 0, NULL, 0, MAXIMUM_ALLOWED_, NULL, &opened, NULL); if (status != ERROR_SUCCESS) return status; }
   size_t_ n = 0;
   while (data[n]) ++n;
   (void)length;
@@ -283,7 +286,7 @@ EXPORT LSTATUS WINAPI RegSetValueW(HKEY key, LPCWSTR sub, DWORD type, LPCWSTR da
 }
 EXPORT LSTATUS WINAPI RegQueryValueW(HKEY key, LPCWSTR sub, LPWSTR data, PLONG length) {
   HKEY opened = key;
-  if (sub && *sub) { const LSTATUS status = RegOpenKeyExW(key, sub, 0, 0, &opened); if (status != ERROR_SUCCESS) return status; }
+  if (sub && *sub) { const LSTATUS status = RegOpenKeyExW(key, sub, 0, MAXIMUM_ALLOWED_, &opened); if (status != ERROR_SUCCESS) return status; }
   DWORD type = 0, size = length ? (DWORD)*length : 0;
   LSTATUS result = RegQueryValueExW(opened, NULL, NULL, &type, (BYTE *)data, length ? &size : NULL);
   if (opened != key) RegCloseKey(opened);
@@ -443,7 +446,7 @@ EXPORT LSTATUS WINAPI RegOpenKeyExA(HKEY key, LPCSTR sub, DWORD options, REGSAM 
   free_wide_(w);
   return status;
 }
-EXPORT LSTATUS WINAPI RegOpenKeyA(HKEY key, LPCSTR sub, PHKEY result) { return RegOpenKeyExA(key, sub, 0, 0, result); }
+EXPORT LSTATUS WINAPI RegOpenKeyA(HKEY key, LPCSTR sub, PHKEY result) { return RegOpenKeyExA(key, sub, 0, MAXIMUM_ALLOWED_, result); }
 EXPORT LSTATUS WINAPI RegCreateKeyExA(HKEY key, LPCSTR sub, DWORD reserved, LPSTR class_name, DWORD options, REGSAM access, LPSECURITY_ATTRIBUTES sa, PHKEY result, LPDWORD disposition) {
   (void)class_name;
   WITH_WIDE(w, sub);
@@ -451,7 +454,7 @@ EXPORT LSTATUS WINAPI RegCreateKeyExA(HKEY key, LPCSTR sub, DWORD reserved, LPST
   free_wide_(w);
   return status;
 }
-EXPORT LSTATUS WINAPI RegCreateKeyA(HKEY key, LPCSTR sub, PHKEY result) { return RegCreateKeyExA(key, sub, 0, NULL, 0, 0, NULL, result, NULL); }
+EXPORT LSTATUS WINAPI RegCreateKeyA(HKEY key, LPCSTR sub, PHKEY result) { return RegCreateKeyExA(key, sub, 0, NULL, 0, MAXIMUM_ALLOWED_, NULL, result, NULL); }
 EXPORT LSTATUS WINAPI RegSetValueExA(HKEY key, LPCSTR name, DWORD reserved, DWORD type, const BYTE *data, DWORD length) {
   WITH_WIDE(w, name);
   LSTATUS status;
@@ -595,7 +598,7 @@ EXPORT LSTATUS WINAPI RegQueryValueA(HKEY key, LPCSTR sub, LPSTR data, PLONG len
   WITH_WIDE(ws, sub);
   HKEY opened = key;
   LSTATUS status = ERROR_SUCCESS;
-  if (ws && *ws) status = RegOpenKeyExW(key, ws, 0, 0, &opened);
+  if (ws && *ws) status = RegOpenKeyExW(key, ws, 0, MAXIMUM_ALLOWED_, &opened);
   free_wide_(ws);
   if (status != ERROR_SUCCESS) return status;
   DWORD type = 0, size = length ? (DWORD)*length : 0;
@@ -609,7 +612,7 @@ EXPORT LSTATUS WINAPI RegSetKeyValueA(HKEY key, LPCSTR sub, LPCSTR name, DWORD t
   WITH_WIDE(ws, sub);
   HKEY opened = key;
   LSTATUS status = ERROR_SUCCESS;
-  if (ws && *ws) status = RegCreateKeyExW(key, ws, 0, NULL, 0, 0, NULL, &opened, NULL);
+  if (ws && *ws) status = RegCreateKeyExW(key, ws, 0, NULL, 0, KEY_SET_VALUE_, NULL, &opened, NULL);
   free_wide_(ws);
   if (status != ERROR_SUCCESS) return status;
   status = RegSetValueExA(opened, name, 0, type, data, length);

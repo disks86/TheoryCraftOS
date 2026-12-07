@@ -1329,6 +1329,7 @@ uint32_t nt_create_section(Process& p, const SyscallRequest& r) {
   }
   if (c.id == 0) return (fs && c.status == kNoResources) ? 0xC0000040u /* STATUS_SECTION_TOO_BIG: more than can be held */ : c.status;
   if (fs && !(flags & kSecImage)) objects->section_set_reported_size(c.id, size != 0 ? size : file_size);      // (a section of a file has the size it was asked for, not the pages')
+  if (fs && (flags & kSecReserve) && c.status != kNameExistsStatus) objects->section_set_extendable(c.id);      // (reserved views of it may reach past its end and extend it)
   if (flags & kSecImage) {      // the file has to be a PE image this OS can run
     uint8_t* image = nullptr;
     uint64_t image_size = 0;
@@ -1779,7 +1780,7 @@ uint32_t map_view_common(Process& p, uint64_t section, uint64_t process_handle, 
     if (((wanted & 1) && !(wanted & 2) && (denied & kSectionMapRead)) || ((wanted & 2) && (denied & kSectionMapWrite)) || ((wanted & 4) && (denied & kSectionMapExecute) && (denied & 0x20))) [[unlikely]]
       return 0xC0000022u;
   }
-  constexpr uint32_t kMemTopDown = 0x100000, kAtRoundToPage = 0x40000000;
+  constexpr uint32_t kMemTopDown = 0x100000, kAtRoundToPage = 0x40000000, kMemReserveView = 0x2000;
   if (type & kAtRoundToPage) [[unlikely]] return limits.extended ? kInvalidParameter : kStatusInvalidParameter9;      // (a 32-bit program's only)
   uint64_t offset = 0, view = 0, base = 0;
   if (offset_at != 0 && !p.read_user_u64(offset_at, &offset)) [[unlikely]] return kAccessViolation;
@@ -1803,7 +1804,7 @@ uint32_t map_view_common(Process& p, uint64_t section, uint64_t process_handle, 
     status = p.runtime()->remote_operation(pid, op);
     base = op.address; view = op.size;
   } else {
-    status = map_view_in(p, id, offset, &base, &view, view_page, uint32_t(type) & kMemTopDown, limits.high, limits.low, loaded_base);
+    status = map_view_in(p, id, offset, &base, &view, view_page, uint32_t(type) & (kMemTopDown | kMemReserveView), limits.high, limits.low, loaded_base);
   }
   if (status != kSuccess && status != kStatusImageNotAtBase && status != kStatusImageMachineTypeMismatch) [[unlikely]] return status;
   if (!remote) {
@@ -1890,11 +1891,14 @@ uint32_t nt_map_view_of_section_ex(Process& p, const SyscallRequest& r) {
   return map_view_common(p, r.args[0], r.args[1], r.args[2], r.args[3], size_at, type, protect, limits);
 }
 
-// A view of the section `id` in `target`: *base 0 lets the system choose (below `high` if not 0, from the top down with `top_down`); *view 0 means up to the end of the
-// section. Both come back as they are. An image section is laid out as an image (see map_image_in; `loaded_base`: where that image is loaded in `target` already, 0 if it is
-// not). `low` (0 for none) is the lowest place the system may choose.
-uint32_t map_view_in(Process& target, uint32_t id, uint64_t offset, uint64_t* base_in_out, uint64_t* view_in_out, uint32_t view_page, uint32_t top_down, uint64_t high, uint64_t low,
+// A view of the section `id` in `target`: *base 0 lets the system choose (below `high` if not 0, from the top down with MEM_TOP_DOWN in `type`); *view 0 means up to
+// the end of the section. Both come back as they are. An image section is laid out as an image (see map_image_in; `loaded_base`: where that image is loaded in `target`
+// already, 0 if it is not). `low` (0 for none) is the lowest place the system may choose. MEM_RESERVE in `type` maps a reserved view: of an extendable section (a file's
+// SEC_RESERVE section) it may be longer than the section, and its pages past the section's end are reserved until VirtualAlloc commits them (see vm_allocate).
+uint32_t map_view_in(Process& target, uint32_t id, uint64_t offset, uint64_t* base_in_out, uint64_t* view_in_out, uint32_t view_page, uint32_t type, uint64_t high, uint64_t low,
                      uint64_t loaded_base) {
+  constexpr uint32_t kMemTopDown = 0x100000, kMemReserveView = 0x2000;
+  const bool top_down = (type & kMemTopDown) != 0;
   ObjectManager* objects = system_objects();
   AddressSpace* space = target.address_space();
   if (!objects || !space) return kNotImplemented;
@@ -1903,24 +1907,45 @@ uint32_t map_view_in(Process& target, uint32_t id, uint64_t offset, uint64_t* ba
   uint64_t rounded = 0;
   SharedMemory* owner = nullptr;
   if (!objects->section_info(id, &info) || !objects->section_memory(id, &storage, &rounded, &owner)) return kInvalidHandle;
-  if (info.attributes & 0x1000000u) return map_image_in(target, id, offset, base_in_out, view_in_out, high, low, top_down != 0, loaded_base);
+  if (info.attributes & 0x1000000u) return map_image_in(target, id, offset, base_in_out, view_in_out, high, low, top_down, loaded_base);
   bool copy = false, valid = false;
   const uint8_t prot = protection_of_page(view_page, &copy, &valid);
   if (!valid) return kInvalidParameter;
   uint64_t base = *base_in_out, view = *view_in_out;
   if (offset % 4096 != 0 || offset >= info.size) return kInvalidParameter;
-  const uint64_t limit = info.reported_size != 0 && info.reported_size < info.size ? info.reported_size : info.size;
-  if (view > limit - (offset < limit ? offset : limit) && info.reported_size != 0) return 0xC000001Fu;      // STATUS_INVALID_VIEW_SIZE
-  if (view == 0 || view > info.size - offset) view = info.size - offset;
+  const bool extended_view = (type & kMemReserveView) && view != 0 && objects->section_extendable(id);
+  if (!extended_view) {
+    const uint64_t limit = info.reported_size != 0 && info.reported_size < info.size ? info.reported_size : info.size;
+    if (view > limit - (offset < limit ? offset : limit) && info.reported_size != 0) return 0xC000001Fu;      // STATUS_INVALID_VIEW_SIZE
+    if (view == 0 || view > info.size - offset) view = info.size - offset;
+  }
   uint64_t bytes = 0;
   if (!AddressSpace::round_up(view, &bytes)) return kInvalidParameter;
+  if (extended_view) {
+    // The section's memory has to cover the whole view (it grows only while nothing maps it).
+    if (bytes > ~uint64_t{0} - offset) [[unlikely]] return kInvalidParameter;
+    const uint32_t grown = objects->section_reserve_capacity(id, offset + bytes);
+    if (grown != kSuccess) [[unlikely]] return grown;
+    if (!objects->section_memory(id, &storage, &rounded, &owner)) [[unlikely]] return kInvalidHandle;
+    if (offset + bytes > rounded) [[unlikely]] return kNoResources;
+  }
   if (base == 0) {      // views begin on the allocation granularity (64 KiB), as on Windows: programs round a view's address down to it to unmap the view
-    if (!choose_view_place(*space, bytes, high, low, top_down != 0, &base)) [[unlikely]] return high != 0 || low != 0 ? kStatusNoMemory : kNoResources;
+    if (!choose_view_place(*space, bytes, high, low, top_down, &base)) [[unlikely]] return high != 0 || low != 0 ? kStatusNoMemory : kNoResources;
   } else if (base % 4096 != 0) {
     return kInvalidParameter;
   }
   // A copy-on-write view shares the section's memory until a page is written to (AddressSpace::break_copy_on_write gives that page a copy of its own).
   if (!space->map_shared(base, bytes, prot, storage + offset, owner)) return kStatusConflictingAddresses;
+  if (extended_view) {
+    // (another view may have grown the section's memory between the look above and the mapping: the view has to show the memory the section has now)
+    uint8_t* now = nullptr;
+    uint64_t now_rounded = 0;
+    SharedMemory* now_owner = nullptr;
+    if (!objects->section_memory(id, &now, &now_rounded, &now_owner) || now != storage) [[unlikely]] {
+      space->unmap(base, bytes);
+      return kNoResources;
+    }
+  }
   PageAttributes attributes;
   attributes.type = PageAttributes::Mapped;
   attributes.protect = attributes.allocation_protect = view_page | ((info.attributes & 0x10000000u) ? 0x200u : 0u);      // (SEC_NOCACHE shows as PAGE_NOCACHE)

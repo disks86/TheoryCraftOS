@@ -40,9 +40,6 @@ static ScreenBuffer *g_active_screen;
 static BOOL con_buffer_alive(HANDLE h);
 static CRITICAL_SECTION g_con_lock;
 static volatile LONG g_con_ready;
-static PHANDLER_ROUTINE g_ctrl_handlers[32];
-static int g_ctrl_handler_count;
-static BOOL g_ctrl_ignored;
 #define CON_DEFAULT_ATTR 7
 
 /* ---- the console of a process, shared by the processes that belong to it ------------------------------------------------------------------------------------ *
@@ -57,7 +54,7 @@ static BOOL g_ctrl_ignored;
 typedef struct {
   volatile LONG lock;
   DWORD magic, in_mode, history_size, history_buffers, history_flags, member_count, members[CON_MAX_MEMBERS], input_cp, output_cp;      /* (the code pages: 0 is the default, UTF-8) */
-  struct { DWORD pid, group, ignored; } ctrl[CON_MAX_MEMBERS];      /* for each process: its process group and whether it ignores Ctrl+C (what GenerateConsoleCtrlEvent chooses by) */
+  struct { DWORD pid, group; } ctrl[CON_MAX_MEMBERS];      /* for each process: its process group (what GenerateConsoleCtrlEvent chooses by; whether it ignores Ctrl+C is its own) */
   WCHAR title[260], original_title[260];
   ScreenBuffer main;
   LONG flip;
@@ -81,13 +78,13 @@ static void con_host_lock(ConHost *h) {
   }
 }
 static void con_host_unlock(ConHost *h) { InterlockedExchange(&h->lock, 0); }
-static void con_host_ctrl_set(ConHost *h, DWORD pid, DWORD group, DWORD ignored) {      /* (the lock of the console is held) */
+static void con_host_ctrl_set(ConHost *h, DWORD pid, DWORD group) {      /* (the lock of the console is held) */
   int free_at = -1;
   for (int i = 0; i < CON_MAX_MEMBERS; ++i) {
-    if (h->ctrl[i].pid == pid) { h->ctrl[i].group = group; h->ctrl[i].ignored = ignored; return; }
+    if (h->ctrl[i].pid == pid) { h->ctrl[i].group = group; return; }
     if (!h->ctrl[i].pid && free_at < 0) free_at = i;
   }
-  if (free_at >= 0) { h->ctrl[free_at].pid = pid; h->ctrl[free_at].group = group; h->ctrl[free_at].ignored = ignored; }
+  if (free_at >= 0) { h->ctrl[free_at].pid = pid; h->ctrl[free_at].group = group; }
 }
 static void con_host_add_member(ConHost *h, DWORD pid) {
   for (DWORD i = 0; i < h->member_count; ++i) if (h->members[i] == pid) return;
@@ -131,7 +128,7 @@ static BOOL con_host_join(ULONG_PTR id) {
     memcpy(h->original_title, h->title, sizeof(h->title));
   }
   con_host_add_member(h, GetCurrentProcessId());
-  con_host_ctrl_set(h, GetCurrentProcessId(), *(ULONG *)((BYTE *)parameters() + 0x408), parameters()->ConsoleFlags & 1);
+  con_host_ctrl_set(h, GetCurrentProcessId(), *(ULONG *)((BYTE *)parameters() + 0x408));
   con_host_unlock(h);
   g_host = h;
   return TRUE;
@@ -982,64 +979,48 @@ EXPORT BOOL WINAPI SetConsoleMode(HANDLE h, DWORD mode) {
   con_unlock();
   return TRUE;
 }
-EXPORT BOOL WINAPI SetConsoleCtrlHandler(PHANDLER_ROUTINE handler, BOOL add) {
-  con_lock();
-  BOOL ok = TRUE;
-  if (!handler) {
-    g_ctrl_ignored = add;
-    parameters()->ConsoleFlags = (parameters()->ConsoleFlags & ~1u) | (add ? 1 : 0);
-    if (g_host) con_host_ctrl_set(g_host, GetCurrentProcessId(), *(ULONG *)((BYTE *)parameters() + 0x408), add ? 1 : 0);
-  }
-  else if (add) { if (g_ctrl_handler_count < 32) g_ctrl_handlers[g_ctrl_handler_count++] = handler; else ok = FALSE; }
-  else {
-    ok = FALSE;
-    for (int i = g_ctrl_handler_count - 1; i >= 0; --i) if (g_ctrl_handlers[i] == handler) {
-      for (int j = i; j + 1 < g_ctrl_handler_count; ++j) g_ctrl_handlers[j] = g_ctrl_handlers[j + 1];
-      --g_ctrl_handler_count; ok = TRUE; break;
-    }
-  }
-  con_unlock();
-  if (!ok) set_error(add ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
-  return ok;
-}
 EXPORT HANDLE WINAPI CreateRemoteThread(HANDLE process, LPSECURITY_ATTRIBUTES sa, SIZE_T stack, LPTHREAD_START_ROUTINE start, LPVOID parameter, DWORD flags, LPDWORD id);
-/* The handlers of this process run for a control event, newest first; none that takes it ends the program. */
-static void con_run_ctrl_handlers(DWORD event) {
-  PHANDLER_ROUTINE handlers[32];
-  con_lock();
-  const int count = g_ctrl_handler_count;
-  for (int i = 0; i < count; ++i) handlers[i] = g_ctrl_handlers[i];
-  con_unlock();
-  for (int i = count - 1; i >= 0; --i) if (handlers[i](event)) return;
-  RtlExitUserProcess((NTSTATUS)0xC000013A);      /* STATUS_CONTROL_C_EXIT */
+/* The control handlers (SetConsoleCtrlHandler) and CtrlRoutine, which runs them for an event, are kernelbase.dll's; kernel32.dll forwards both there (kernel32.def), as
+ * on Windows. These find kernelbase's: CtrlRoutine by name, its handler reset by ordinal (scripts/gen-kernelbase-def.py). */
+#define KERNELBASE_RESET_CTRL_HANDLERS_ORDINAL 4000
+static FARPROC con_kernelbase_function(LPCSTR name) {
+  static const WCHAR kernelbase[] = L"kernelbase.dll";
+  HMODULE module = GetModuleHandleW(kernelbase);
+  return module ? GetProcAddress(module, name) : NULL;
 }
-/* What a thread started in another process of the console runs to give it the event. */
-static DWORD WINAPI con_ctrl_routine(LPVOID event) { con_run_ctrl_handlers((DWORD)(ULONG_PTR)event); return 0; }
+static LPTHREAD_START_ROUTINE con_ctrl_routine(void) { return (LPTHREAD_START_ROUTINE)(void *)con_kernelbase_function("CtrlRoutine"); }
+static void con_reset_handlers(void) {
+  void (__cdecl *reset)(void) = (void (__cdecl *)(void))(void *)con_kernelbase_function((LPCSTR)(ULONG_PTR)KERNELBASE_RESET_CTRL_HANDLERS_ORDINAL);
+  if (reset) reset();
+}
 /* Ctrl+C typed at the terminal ends the program (the kernel does it). A program can send an event to the processes of its console: group 0 is all of them, another number the
- * processes of that group; a process that ignores Ctrl+C is left out of a Ctrl+C. This process runs its handlers at once, the others in a thread made in them. */
+ * processes of that group. Each of them runs CtrlRoutine for it - this process at once, the others in a thread made in them - and a process that ignores Ctrl+C lets a
+ * Ctrl+C pass there. */
 EXPORT BOOL WINAPI GenerateConsoleCtrlEvent(DWORD event, DWORD group) {
   if (event > 1) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
   if (!con_attached()) { set_error(ERROR_INVALID_HANDLE); return FALSE; }
+  const LPTHREAD_START_ROUTINE routine = con_ctrl_routine();
+  if (!routine) { set_error(ERROR_PROC_NOT_FOUND); return FALSE; }      /* (kernelbase.dll is not there) */
   DWORD targets[CON_MAX_MEMBERS], count = 0;
   const DWORD me = GetCurrentProcessId();
   BOOL local = FALSE;
   con_lock();
   for (DWORD i = 0; i < g_host->member_count; ++i) {
     const DWORD pid = g_host->members[i];
-    DWORD member_group = 0, ignored = 0;
-    for (int k = 0; k < CON_MAX_MEMBERS; ++k) if (g_host->ctrl[k].pid == pid) { member_group = g_host->ctrl[k].group; ignored = g_host->ctrl[k].ignored; break; }
-    if ((group != 0 && member_group != group) || (event == 0 && ignored)) continue;
+    DWORD member_group = 0;
+    for (int k = 0; k < CON_MAX_MEMBERS; ++k) if (g_host->ctrl[k].pid == pid) { member_group = g_host->ctrl[k].group; break; }
+    if (group != 0 && member_group != group) continue;
     if (pid == me) local = TRUE; else targets[count++] = pid;
   }
   con_unlock();
   for (DWORD i = 0; i < count; ++i) {
     HANDLE process = OpenProcess(0x1F0FFF /* PROCESS_ALL_ACCESS */, FALSE, targets[i]);
     if (!process) continue;      /* (it has ended) */
-    HANDLE thread = CreateRemoteThread(process, NULL, 0, con_ctrl_routine, (LPVOID)(ULONG_PTR)event, 0, NULL);
+    HANDLE thread = CreateRemoteThread(process, NULL, 0, routine, (LPVOID)(ULONG_PTR)event, 0, NULL);
     if (thread) CloseHandle(thread);
     CloseHandle(process);
   }
-  if (local) con_run_ctrl_handlers(event);
+  if (local) routine((LPVOID)(ULONG_PTR)event);
   return TRUE;
 }
 EXPORT DWORD WINAPI GetConsoleTitleW(LPWSTR title, DWORD size) {
@@ -1144,11 +1125,11 @@ static BOOL con_process_alive(DWORD pid) {
 }
 typedef struct { LONG_PTR ExitStatus; PVOID PebBaseAddress; ULONG_PTR AffinityMask; LONG_PTR BasePriority; ULONG_PTR UniqueProcessId, InheritedFromUniqueProcessId; } PROCESS_BASIC_INFORMATION_;
 /* A child that shares the console of this process is one of its members from the start. */
-static void con_note_child(DWORD pid, HANDLE console, DWORD group, DWORD ignored) {
+static void con_note_child(DWORD pid, HANDLE console, DWORD group) {
   if (!console || !con_attached() || console != parameters()->ConsoleHandle) return;
   con_lock();
   con_host_add_member(g_host, pid);
-  con_host_ctrl_set(g_host, pid, group, ignored);
+  con_host_ctrl_set(g_host, pid, group);
   con_unlock();
 }
 /* A new console for this process: a number nobody has. */
@@ -1166,7 +1147,6 @@ static void con_bind_std_handles(void) {
     else *std[i] = g_term[i];
   }
 }
-static void con_reset_handlers(void) { con_lock(); g_ctrl_handler_count = 0; g_ctrl_ignored = FALSE; con_unlock(); }
 static BOOL con_join(ULONG_PTR id) {
   parameters()->ConsoleHandle = (HANDLE)id;
   g_host_tried = FALSE;

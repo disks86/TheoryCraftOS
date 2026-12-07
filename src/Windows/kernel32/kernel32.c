@@ -932,7 +932,6 @@ EXPORT HMODULE WINAPI GetModuleHandleW(LPCWSTR name) {
   /* A name with a folder is a file: the library loaded from it, under whatever name - not another file's library of that name. A bare name is the first library
      loaded with that name. */
   LDR_DATA_TABLE_ENTRY *m = has_separator(name) ? NULL : module_by_name(name);
-  if (!m && (equals_ignore_case(name, (const WCHAR *)L"kernelbase.dll") || equals_ignore_case(name, (const WCHAR *)L"kernelbase"))) m = module_by_name((const WCHAR *)L"kernel32.dll");      /* (kernelbase's functions are kernel32's) */
   if (!m && has_separator(name)) {
     WCHAR full[PATH_CHARS];
     PVOID base;
@@ -2595,7 +2594,7 @@ static BOOL image_is_gui(LPCWSTR path) {
 
 /* The console a new process belongs to. A window program has none. A console program has none with DETACHED_PROCESS, a console of its own (with a window) with CREATE_NEW_CONSOLE
  * or when this process has no console, a console without a window with CREATE_NO_WINDOW, otherwise the one of this process. `fresh` tells that the console is a new one. */
-static void con_note_child(DWORD pid, HANDLE console, DWORD group, DWORD ignored);
+static void con_note_child(DWORD pid, HANDLE console, DWORD group);
 static HANDLE console_for_new_process(DWORD flags, BOOL gui, BOOL *fresh) {
   static volatile LONG counter;
   if (fresh) *fresh = FALSE;
@@ -2726,7 +2725,7 @@ EXPORT BOOL WINAPI CreateProcessW(LPCWSTR application, LPWSTR command_line, LPSE
     else fail_nt(status);
     return FALSE;
   }
-  con_note_child(process_id, block.console, block.words[11] == 0xFFFFFFFFu ? process_id : block.words[11], block.words[10] & 1);
+  con_note_child(process_id, block.console, block.words[11] == 0xFFFFFFFFu ? process_id : block.words[11]);
   if ((flags & 0x80000 /* EXTENDED_STARTUPINFO_PRESENT */) && startup && startup->cb >= sizeof(STARTUPINFOW) + sizeof(PVOID)) {      /* PROC_THREAD_ATTRIBUTE_JOB_LIST: into those jobs */
     const ProcThreadAttributeList *attributes = *(ProcThreadAttributeList *const *)((const BYTE *)startup + sizeof(STARTUPINFOW));
     const ProcThreadAttributeEntry *jobs = attributes ? attribute_of(attributes, 0x0002000D) : NULL;

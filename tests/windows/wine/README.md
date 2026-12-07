@@ -107,10 +107,14 @@ The whole ntdll suite (28 tests, 2026-12-06, after the gap pass): every test run
   - 8 at line 9710: OutputDebugStringA's second exception, which Wine marks todo.
   - 6006: ProcessInstrumentationCallback.
   - 6232-6236: win32k user callbacks.
-- file 4 (7454-7472): mapping and resizing a SEC_RESERVE section.
-- rtl 2:
-  - 3464: wintrust does not import crypt32.
-  - 3845: kernelbase is an alias of kernel32 rather than the DLL kernel32 forwards to.
+
+file, rtl and om are at 0 since 2026-12-07 (they were 4, 2 and 2). That pass added:
+- Extendable file sections: a file's SEC_RESERVE section mapped with MEM_RESERVE gives a view that may be longer than the file. Committing pages in it
+  (VirtualAlloc) extends the section and the file to the end of those pages.
+- kernelbase.dll as a library of its own. It implements SetConsoleCtrlHandler and CtrlRoutine, which kernel32.dll forwards to it, and forwards every other
+  kernel32 export back to kernel32.dll (docs/WindowsUserMode.md).
+- wintrust.dll imports crypt32.dll, for WTHelperCertIsSelfSigned (and crypt32 gained CertFindExtension and CertCompareIntegerBlob).
+- RegOpenKeyEx and RegCreateKeyEx pass the access mask through: asking for no rights (KEY_WOW64_64KEY alone) is ERROR_ACCESS_DENIED.
 
 The gap pass fixed:
 - Reparse points and object IDs. These are stored on the RAM filesystem only; FAT refuses them, as Windows does, and NTFS and Ext do not store them yet.

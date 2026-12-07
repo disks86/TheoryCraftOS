@@ -277,6 +277,17 @@ class ObjectManager {
   uint64_t section_offset(const SharedMemory* owner, const uint8_t* pointer);
   void section_commit_pages(const SharedMemory* owner, uint64_t offset, uint64_t length);
   bool section_page_committed(const SharedMemory* owner, uint64_t offset);
+  // A section of a file made with SEC_RESERVE is extendable, as on Windows: a view mapped with MEM_RESERVE may reach past the section's end, those pages are only
+  // reserved, and committing them (VirtualAlloc MEM_COMMIT in the view) extends the section and its file to the end of the committed pages.
+  void section_set_extendable(uint32_t id);
+  [[nodiscard]] bool section_extendable(uint32_t id);
+  [[nodiscard]] bool section_extendable_owner(const SharedMemory* owner);
+  // Makes the section's memory hold at least `end` bytes (rounded up to pages) for a reserved view of an extendable section. The memory moves only while no view maps it;
+  // the old block is kept until the section goes (a view being mapped at that moment may still hold it: see map_view_in). An NTSTATUS.
+  [[nodiscard]] uint32_t section_reserve_capacity(uint32_t id, uint64_t end);
+  // Pages up to `end` (bytes from the start of the section) were committed in a view of an extendable section: the section and its file grow to `end` if they are
+  // shorter. An NTSTATUS (STATUS_SECTION_TOO_BIG beyond the memory the section holds, the file system's error if the file cannot grow).
+  [[nodiscard]] uint32_t section_extend(const SharedMemory* owner, uint64_t end);
   // Is there a section (a mapping handle or a view) of the file at this path in the OS file system? A file in that state cannot be truncated, deleted or renamed.
   // 0: none, 1: a data section, 2: an image section.
   uint32_t file_has_section(StringView host_path);
