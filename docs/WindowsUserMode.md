@@ -159,7 +159,13 @@ steps) instead of `QueryPerformanceCounter`; both are user mode now.
 
 **The C runtimes.** Every C runtime name (`msvcr*`, `msvcp*`, `vcruntime*`, `ucrtbase`, the `api-ms-win-crt-*` sets) is this system's `msvcrt.dll`
 (`canonical_library_name`, src/Process/ModuleLoader.cpp), which exports the classic and the Universal CRT's names, so that a program finds a runtime
-without a Visual C++ redistributable. A program that **brings its own versioned runtime** (a file such as `msvcr100.dll` or `msvcp100.dll` in its own
+without a Visual C++ redistributable. The exceptions are the runtimes of Visual C++ 2005 and 2008: `msvcr80.dll`, `msvcr90.dll`, `msvcp80.dll` and
+`msvcp90.dll` are libraries of their own in System32 and SysWOW64, built from Wine's `dlls/msvcrt` and `dlls/msvcp90` (`src/Windows/msvcr90`,
+`src/Windows/msvcp90`, `scripts/build-msvcr.sh`, `scripts/build-msvcp.sh`), because their programs use structures whose layout is theirs. The same files are the assemblies Microsoft.VC80.CRT and Microsoft.VC90.CRT
+(amd64 and x86) of C:\Windows\WinSxS (`src/Windows/winsxs/manifests`). A program whose manifest names a shared assembly has its imports of that
+assembly's files bound to the store's newest matching version (`FileLibraryProvider::add_program`, `store_manifest_matches`; ntdll's activation
+contexts use the same rule), and a library its imports or forwarders find by that file, loaded already as an activation context's copy, is that
+copy (`Module::found_as`); a program without such a manifest gets System32's. A program that **brings its own versioned runtime** (a file such as `msvcr100.dll` or `msvcp100.dll` in its own
 folder, as Unigine Heaven does) gets that file instead, under its own name, as on Windows, where the program's folder is searched first and these are not
 known DLLs. Their imports are only kernel32 functions, which are implemented. The choice is made per process and per name the first time an import of
 it is seen (`ModuleSet::library_name`, `own_runtimes_`). A name folded once stays folded, so nothing bound to `msvcrt.dll` changes later.

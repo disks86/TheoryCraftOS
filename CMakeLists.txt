@@ -1537,7 +1537,23 @@ if(TCOS_ARCH STREQUAL "x86_64")
     COMMAND ${CMAKE_C_COMPILER} ${WINDOWS_DLL_FLAGS} -Wl,--image-base=0x180900000 -o ${WINDOWS_DIR}/win32u.dll ${CMAKE_SOURCE_DIR}/src/Windows/win32u/win32u.c
     DEPENDS ${CMAKE_SOURCE_DIR}/src/Windows/win32u/win32u.c ${CMAKE_SOURCE_DIR}/src/Windows/win32u/services.inc ${WINDOWS_HEADERS}
     COMMENT "Building win32u.dll")
-  set(WINDOWS_LIBRARIES ntdll kernel32 kernelbase msvcrt advapi32 ws2_32 win32u ${WINDOWS_STUB_LIBRARIES})
+  # msvcp90.dll and msvcp80.dll, the C++ standard libraries of Visual C++ 2008 and 2005 (src/Windows/msvcp90, adapted from Wine): one set of sources built
+  # twice by scripts/build-msvcp.sh, which also builds the 32-bit ones for SysWOW64 (scripts/build-wow64-dlls.sh).
+  file(GLOB _msvcp_sources ${CMAKE_SOURCE_DIR}/src/Windows/msvcp90/* ${CMAKE_SOURCE_DIR}/src/Windows/msvcp90/compat/* ${CMAKE_SOURCE_DIR}/src/Windows/msvcp90/compat/wine/*)
+  add_custom_command(OUTPUT ${WINDOWS_DIR}/msvcp90.dll ${WINDOWS_DIR}/msvcp80.dll
+    COMMAND ${CMAKE_SOURCE_DIR}/scripts/build-msvcp.sh x86_64 ${WINDOWS_DIR} ${WINDOWS_DIR}/kernel32.dll
+    DEPENDS ${_msvcp_sources} ${CMAKE_SOURCE_DIR}/scripts/build-msvcp.sh ${CMAKE_SOURCE_DIR}/scripts/gen-msvcp-def.py ${WINDOWS_DIR}/kernel32.dll
+    COMMENT "Building msvcp90.dll and msvcp80.dll")
+  # msvcr90.dll and msvcr80.dll, the C runtimes of Visual C++ 2008 and 2005 that msvcp90/msvcp80 and the programs of those compilers import
+  # (src/Windows/msvcr90: Wine's dlls/msvcrt with its musl math library), built twice from one set of sources by scripts/build-msvcr.sh, as Wine does.
+  # (msvcrt.dll stays this system's own C runtime; only msvcr80/msvcr90 are these.)
+  file(GLOB_RECURSE _msvcr_sources ${CMAKE_SOURCE_DIR}/src/Windows/msvcr90/*)
+  add_custom_command(OUTPUT ${WINDOWS_DIR}/msvcr90.dll ${WINDOWS_DIR}/msvcr80.dll
+    COMMAND ${CMAKE_SOURCE_DIR}/scripts/build-msvcr.sh x86_64 ${WINDOWS_DIR} ${WINDOWS_DIR}
+    DEPENDS ${_msvcr_sources} ${CMAKE_SOURCE_DIR}/scripts/build-msvcr.sh ${CMAKE_SOURCE_DIR}/scripts/gen-msvcp-def.py ${WINDOWS_DIR}/libntdll.a
+            ${WINDOWS_DIR}/kernel32.dll ${WINDOWS_DIR}/advapi32.dll ${WINDOWS_DIR}/user32.dll
+    COMMENT "Building msvcr90.dll and msvcr80.dll")
+  set(WINDOWS_LIBRARIES ntdll kernel32 kernelbase msvcrt advapi32 ws2_32 win32u msvcr90 msvcr80 msvcp90 msvcp80 ${WINDOWS_STUB_LIBRARIES})
   set(_stub_image_base 0x180A00000)
   # shell32.dll uses the registry (advapi32) and the window system (user32); the string functions it shares with shlwapi are forwarders in shell32.def.
   set(WINDOWS_IMPORTS_shell32 advapi32 user32 ole32)
@@ -1889,7 +1905,7 @@ if(TCOS_ARCH STREQUAL "x86_64" AND MKFS_FAT AND TCOS_HOST_CXX)
   # The libraries of 32-bit programs (C:\\Windows\\SysWOW64, see docs/Wow64.md): the same sources built for i386, where there is a compiler for that.
   find_program(TCOS_WOW64_CC i686-w64-mingw32-gcc)
   # (the same list, in the order of building, is LIBRARIES in scripts/build-wow64-dlls.sh)
-  set(WOW64_LIBRARIES ntdll kernel32 kernelbase msvcrt advapi32 win32u gdi32 user32 comctl32 version oleaut32 ole32 shlwapi shcore shell32
+  set(WOW64_LIBRARIES ntdll kernel32 kernelbase msvcrt msvcp90 msvcp80 advapi32 win32u gdi32 user32 comctl32 version oleaut32 ole32 shlwapi shcore shell32 msvcr90 msvcr80
       rpcrt4 secur32 bcrypt crypt32 ncrypt userenv setupapi iphlpapi psapi wininet winhttp wintrust netapi32 dwmapi uxtheme mswsock gdiplus msimg32 opengl32 glu32 dnsapi mpr wtsapi32 powrprof cfgmgr32 d3d9 d3d8 ddraw d3d11 d3d10core d3d10 d3d10_1 d3d12 dxgi dwrite avrt winspool wevtapi pdh winmm dsound mmdevapi xaudio2_8 xaudio2_9 imm32 dbghelp wldap32 urlmon msi propsys hid usp10 winscard odbc32 xinput1_4 dinput8 d2d1 d3dcompiler_47 lz32 oleacc oledlg credui ntdsapi samlib activeds normaliz sensapi authz rasapi32 bcryptprimitives combase mfplat mf mfreadwrite dcomp uiautomationcore dhcpcsvc esent ndfapi tbs winusb cryptui bthprops comdlg32 ws2_32 shfolder msxml3 msxml6 cabinet)
   set(_wow64_outputs "")
   if(TCOS_WOW64_CC)
@@ -1915,7 +1931,8 @@ if(TCOS_ARCH STREQUAL "x86_64" AND MKFS_FAT AND TCOS_HOST_CXX)
     endforeach()
     add_custom_command(OUTPUT ${_wow64_outputs}
       COMMAND ${CMAKE_SOURCE_DIR}/scripts/build-wow64-dlls.sh ${WOW64_DIR}
-      DEPENDS ${_wow64_sources} ${CMAKE_SOURCE_DIR}/scripts/build-wow64-dlls.sh
+      DEPENDS ${_wow64_sources} ${_msvcr_sources} ${_msvcp_sources} ${CMAKE_SOURCE_DIR}/scripts/build-wow64-dlls.sh ${CMAKE_SOURCE_DIR}/scripts/build-msvcr.sh
+              ${CMAKE_SOURCE_DIR}/scripts/build-msvcp.sh ${CMAKE_SOURCE_DIR}/scripts/gen-msvcp-def.py
       COMMENT "Building the libraries of 32-bit programs (SysWOW64)")
     add_custom_target(windows_dlls32 DEPENDS ${_wow64_outputs})
     if(TCOS_WINE_TEST_PROGRAM)
@@ -1939,6 +1956,59 @@ if(TCOS_ARCH STREQUAL "x86_64" AND MKFS_FAT AND TCOS_HOST_CXX)
     endif()
   else()
     message(STATUS "No i686-w64-mingw32-gcc: the libraries of 32-bit Windows programs are not built")
+  endif()
+  # C:\\Windows\\WinSxS, the store of the system's side-by-side assemblies (docs/FileSystemLayout.md): the manifests of src/Windows/winsxs/manifests, each named
+  # <directory name>.manifest, and the files they list in WinSxS/<directory name>. They are the Visual C++ 2005 and 2008 runtimes (Microsoft.VC80.CRT and
+  # Microsoft.VC90.CRT): each file is the library of that name built above (msvcr80/90, msvcp80/90), amd64 from System32's build, x86 from SysWOW64's.
+  file(GLOB _winsxs_manifests ${CMAKE_SOURCE_DIR}/src/Windows/winsxs/manifests/*.manifest)
+  set(_winsxs_files "")      # (pairs "path under WinSxS=host file")
+  foreach(_manifest ${_winsxs_manifests})
+    get_filename_component(_manifest_name ${_manifest} NAME)
+    string(REGEX REPLACE "\\.manifest$" "" _assembly ${_manifest_name})
+    if(_assembly MATCHES "^amd64_")
+      set(_runtime_dir ${WINDOWS_DIR})
+      set(_runtime_libraries ${WINDOWS_LIBRARIES})
+    elseif(_assembly MATCHES "^x86_" AND TCOS_WOW64_CC)
+      set(_runtime_dir ${WOW64_DIR})
+      set(_runtime_libraries ${WOW64_LIBRARIES})
+    else()
+      continue()
+    endif()
+    list(APPEND _winsxs_files "manifests/${_manifest_name}=${_manifest}")
+    file(STRINGS ${_manifest} _manifest_files REGEX "<file name=\"[^\"]+\"")
+    foreach(_line ${_manifest_files})
+      string(REGEX REPLACE ".*<file name=\"([^\"]+)\".*" "\\1" _file ${_line})
+      string(REGEX REPLACE "\\.dll$" "" _library ${_file})
+      if(NOT _file MATCHES "\\.dll$" OR NOT _library IN_LIST _runtime_libraries)
+        message(FATAL_ERROR "${_manifest} lists ${_file}, which is not a library this OS builds for that architecture")
+      endif()
+      list(APPEND _winsxs_files "${_assembly}/${_file}=${_runtime_dir}/${_file}")
+    endforeach()
+  endforeach()
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_winsxs_manifests})
+  foreach(_pair ${_winsxs_files})
+    list(APPEND _system32_files file:/Windows/Windows/WinSxS/${_pair})
+  endforeach()
+  if(TCOS_WINE_TEST_PROGRAM)
+    # (and on the RAM file system of TCOS_WINE_TEST_PROGRAM, as for SysWOW64: Wine's actctx test loads msvcr90.dll and msvcp90.dll from there)
+    set(_winsxs_embed_s ".section .rdata,\"dr\"\n.balign 16\n")
+    set(_winsxs_embed_table "")
+    set(_winsxs_embed_index 0)
+    set(_winsxs_sources "")
+    foreach(_pair ${_winsxs_files})
+      string(REGEX REPLACE "=.*" "" _path ${_pair})
+      string(REGEX REPLACE "^[^=]*=" "" _source ${_pair})
+      list(APPEND _winsxs_sources ${_source})
+      string(APPEND _winsxs_embed_s ".balign 16\ntcos_winsxs_file_${_winsxs_embed_index}:\n.incbin \"${_source}\"\ntcos_winsxs_file_${_winsxs_embed_index}_end:\ntcos_winsxs_name_${_winsxs_embed_index}:\n.asciz \"${_path}\"\n")
+      string(APPEND _winsxs_embed_table ".quad tcos_winsxs_name_${_winsxs_embed_index}, tcos_winsxs_file_${_winsxs_embed_index}, tcos_winsxs_file_${_winsxs_embed_index}_end\n")
+      math(EXPR _winsxs_embed_index "${_winsxs_embed_index}+1")
+    endforeach()
+    string(APPEND _winsxs_embed_s ".balign 8\n.global tcos_winsxs_files\ntcos_winsxs_files:\n${_winsxs_embed_table}.global tcos_winsxs_file_count\ntcos_winsxs_file_count:\n.quad ${_winsxs_embed_index}\n")
+    file(WRITE ${CMAKE_BINARY_DIR}/winsxs_files.S "${_winsxs_embed_s}")
+    target_sources(BOOTX64 PRIVATE ${CMAKE_BINARY_DIR}/winsxs_files.S)
+    set_source_files_properties(${CMAKE_BINARY_DIR}/winsxs_files.S PROPERTIES OBJECT_DEPENDS "${_winsxs_sources}")
+    target_compile_definitions(BOOTX64 PRIVATE TCOS_WINE_TEST_WINSXS)
+    add_dependencies(BOOTX64 windows_dlls)
   endif()
   add_custom_target(primary ALL
     COMMAND ${CMAKE_COMMAND} -E env MKFS_FAT=${MKFS_FAT}
