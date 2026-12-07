@@ -329,10 +329,15 @@ static BOOL nls_info_text(int kind, DWORD type, BOOL user_override, WCHAR *out /
   if ((type & LCT_RETURN_GENITIVE_NAMES) && base >= 0x38 && base <= 0x4F && nls_text_wide(kind, base | 0x8000u, out)) return TRUE;
   return nls_text_wide(kind, base, out);
 }
+/* (LOCALE_RETURN_NUMBER is for the LOCALE_I* types: IDEFAULTCOUNTRY 0x0A, the sign positions and currency symbol placements 0x52..0x57, IGEOID 0x5B,
+   IREADINGLAYOUT 0x70, INEUTRAL 0x71, the percent formats 0x74/0x75, ITIMEMARKPOSN 0x1005, ICALENDARTYPE 0x1009, IPAPERSIZE 0x100A, IFIRSTWEEKOFYEAR 0x100D,
+   the Mac and EBCDIC code pages 0x1011/0x1012, IDIGITSUBSTITUTION 0x1014 among them) */
 static BOOL nls_info_is_number(DWORD base) {
   switch (base) {
     case 0x0D: case 0x11: case 0x12: case 0x13: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27:
-    case 0x4A: case 0x1004: case 0x1007: case 0x100B: case 0x100C: case 0x1010: case 0x05: case 0x09: case 0x0B: case 0x01: case 0x2000 + 0: return TRUE;
+    case 0x4A: case 0x1004: case 0x1007: case 0x100B: case 0x100C: case 0x1010: case 0x05: case 0x09: case 0x0B: case 0x01: case 0x2000 + 0:
+    case 0x0A: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57: case 0x5B: case 0x70: case 0x71: case 0x74: case 0x75:
+    case 0x1005: case 0x1009: case 0x100A: case 0x100D: case 0x1011: case 0x1012: case 0x1014: return TRUE;
     default: return FALSE;
   }
 }

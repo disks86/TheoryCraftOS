@@ -860,9 +860,63 @@ EXPORT BOOL WINAPI FlushConsoleInputBuffer(HANDLE h) {
   return TRUE;
 }
 
+/* ReadConsole reads the key events in the input queue (written with WriteConsoleInput) before the text of the terminal, as Windows' console does: the
+ * character of each key-down event, wRepeatCount times (an Enter ends the line, a Backspace takes the last character back with ENABLE_PROCESSED_INPUT);
+ * the other events are dropped. The characters are put before the text that is left, as UTF-8, and `echo` gets them for ENABLE_ECHO_INPUT. The lock
+ * is held. Records that would not fit stay queued. */
+EXPORT BOOL WINAPI WriteConsoleA(HANDLE h, LPCVOID buffer, DWORD length, LPDWORD written, LPVOID reserved);
+static DWORD con_take_queued_keys(char *echo, DWORD echo_capacity) {
+  char text[CON_TEXT_MAX];
+  DWORD n = 0, echoed = 0;
+  const BOOL processed = (g_con_in_mode & ENABLE_PROCESSED_INPUT) != 0;
+  const DWORD left = g_in_len - g_in_pos;
+  while (g_inject_count > 0) {
+    const INPUT_RECORD_ *r = &g_injected[g_inject_head];
+    if (r->EventType == 1 && r->Event.KeyEvent.bKeyDown && r->Event.KeyEvent.uChar) {
+      const WCHAR c = r->Event.KeyEvent.uChar;
+      const DWORD repeat = r->Event.KeyEvent.wRepeatCount ? r->Event.KeyEvent.wRepeatCount : 1;
+      char bytes[4];
+      int k = c == '\r' ? 1 : WideCharToMultiByte(CP_UTF8, 0, &c, 1, bytes, 4, NULL, NULL);
+      if (c == '\r') bytes[0] = '\n';
+      if (c == '\b' && processed) k = 0;
+      if (k < 0) k = 0;
+      if ((DWORD)k * repeat > sizeof(text) - left - n) break;
+      for (DWORD i = 0; i < repeat; ++i) {
+        if (c == '\b' && processed) {      /* (a whole character back, its UTF-8 continuation bytes too) */
+          if (n) { do --n; while (n && ((BYTE)text[n] & 0xC0) == 0x80); }
+          if (echoed + 3 <= echo_capacity) { echo[echoed++] = '\b'; echo[echoed++] = ' '; echo[echoed++] = '\b'; }
+          continue;
+        }
+        for (int b = 0; b < k; ++b) text[n++] = bytes[b];
+        if (c == '\r' && echoed + 2 <= echo_capacity) { echo[echoed++] = '\r'; echo[echoed++] = '\n'; }
+        else for (int b = 0; b < k && echoed < echo_capacity; ++b) echo[echoed++] = bytes[b];
+      }
+    }
+    g_inject_head = (g_inject_head + 1) % CON_INJECT_MAX;
+    --g_inject_count;
+  }
+  if (n) {
+    memmove(g_in_text + n, g_in_text + g_in_pos, left);
+    memcpy(g_in_text, text, n);
+    g_in_pos = 0;
+    g_in_len = n + left;
+    g_in_eof = FALSE;
+  }
+  return echoed;
+}
+
 /* Reads text for ReadConsole: a line (to its "\n", written as "\r\n") when the input mode has ENABLE_LINE_INPUT, else what is there (an Enter is "\r"). */
 static BOOL con_read_text(char *out, DWORD capacity, DWORD *got) {
   *got = 0;
+  char echo[256];
+  con_lock();
+  const DWORD echoed = con_take_queued_keys(echo, sizeof(echo));
+  const BOOL echo_on = (g_con_in_mode & (ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT)) == (ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT);
+  con_unlock();
+  if (echoed && echo_on) {      /* (the characters of the queue are shown as they are read, as typed ones are by the terminal) */
+    DWORD written;
+    WriteConsoleA(GetStdHandle(STD_OUTPUT_HANDLE), echo, echoed, &written, NULL);
+  }
   for (;;) {
     con_lock();
     if (g_in_pos < g_in_len) break;
