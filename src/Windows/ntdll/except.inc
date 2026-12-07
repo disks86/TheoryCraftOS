@@ -47,7 +47,7 @@ NTSTATUS NTAPI TcosWrappedNtContinue(CONTEXT *context, BOOLEAN test_alert) {
   if (test_alert) run_apcs();
   return RawNtContinue(context, FALSE);
 }
-__asm__(".text\n.globl RawNtRaiseException\nRawNtRaiseException:\n mov %rcx, %r10\n mov $" _STR(NT_SERVICE_NtRaiseException) ", %eax\n syscall\n ret\n");
+/* (RawNtRaiseException: the raw stub inside the wrapped NtRaiseException, see NT_SERVICE_WRAPPED) */
 IMPORT NTSTATUS NTAPI NtContinue(CONTEXT *, BOOLEAN);
 IMPORT NTSTATUS NTAPI RawNtRaiseException(EXCEPTION_RECORD *, CONTEXT *, BOOLEAN);
 

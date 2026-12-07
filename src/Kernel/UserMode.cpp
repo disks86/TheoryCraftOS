@@ -395,6 +395,43 @@ bool kill_pending(Task* task) {
   return false;
 }
 
+// ProcessInstrumentationCallback of a 64-bit Windows program: the thread enters user mode at the process's callback instead of at frame->rip, which it finds
+// in R10 (the callback ends with a jump there). `service`: the way back from a system service, which on Windows is SYSRET, whose RCX is the address the thread
+// goes on at - the callback's.
+void instrument_user_entry(process::Process* process, Frame* frame, bool service) {
+  if (process->abi() != process::SyscallAbi::Windows || process->arch() != process::UserArch::X86_64) return;
+  const uint64_t callback = process->instrumentation_callback();
+  if (callback == 0) return;
+  frame->r10 = frame->rip;
+  frame->rip = callback;
+  if (service) frame->rcx = callback;
+}
+
+// A thread of a 64-bit Windows program enters user mode the first time at ntdll's LdrInitializeThunk, as on Windows: the registers it starts with (its start
+// routine's, or what SetThreadContext gave it before it ran - what GetThreadContext shows meanwhile) go into a CONTEXT below its stack pointer, which
+// LdrInitializeThunk(CONTEXT*, ntdll's base) continues from. The process's instrumentation callback sees this entry. The thread starts as it is if its stack
+// cannot hold the CONTEXT.
+void enter_thread_initializer(Task* task, Frame* frame) {
+  process::Process* process = task->program.process();
+  const uint64_t initializer = process->thread_initializer();
+  if (initializer == 0 || process->abi() != process::SyscallAbi::Windows || process->arch() != process::UserArch::X86_64 || frame->cs != kSelectorUserCode) return;
+  constexpr uint64_t kContextBytes = 0x4D0;
+  constexpr uint8_t kContextFull[4] = {0x0F, 0x00, 0x10, 0x00};      // CONTEXT_AMD64 | CONTROL | INTEGER | SEGMENTS | FLOATING_POINT
+  if (frame->rsp < kContextBytes + 0x100) [[unlikely]] return;
+  const uint64_t at = (frame->rsp - kContextBytes) & ~uint64_t{63};
+  process::X86Context context;
+  frame_to_context(*frame, &context);
+  task->mutex.lock();
+  const bool stored = process->write_user(at + 0x30, ConstByteView(kContextFull, 4)) && process::store_context(*process, at, context);
+  task->mutex.unlock();
+  if (!stored) [[unlikely]] return;
+  frame->rip = initializer;
+  frame->rcx = at;
+  frame->rdx = process->ntdll_base();
+  frame->rsp = at - 8;      // (as after a call)
+  instrument_user_entry(process, frame, false);
+}
+
 // The thread was asked to stop (SuspendThread) or to end (TerminateThread by another thread). With the program's lock held and interrupts on: a thread told to end ends (its
 // stack goes, and the process with its last thread); one told to stop keeps its registers, says it is parked, and waits to be resumed (it may find other registers in the
 // frame then: SetThreadContext). True if the thread has ended and must leave.
@@ -478,6 +515,8 @@ Frame* on_syscall(Frame* frame, void*) {
   process::Process* process = task->program.process();
   irq_enable();      // the frame is saved: the call may take as long as it needs and be preempted
   self->call_service = frame->rax;
+  // (the instrumentation callback hears of the way back only from a service that started while it was set, as on Windows)
+  const bool instrumented_call = process->instrumentation_callback() != 0;
   self->call_rip = frame->rip;
   self->call_rsp = frame->rsp;
   ++self->calls;
@@ -530,8 +569,12 @@ Frame* on_syscall(Frame* frame, void*) {
   uint32_t thread_code = 0;
   bool thread_ends = process->take_thread_exit(&thread_code);
   uint64_t context_at = 0;
-  bool set_context = false;
-  if (alive && !thread_ends && process->take_context_restore(&context_at, &set_context)) {      // NtContinue, or NtSetContextThread of the calling thread
+  bool set_context = false, to_dispatcher = false;
+  // How the thread goes back, for the instrumentation callback: as from any service, into a dispatcher (an exception the service raised), or not as the
+  // kernel's return at all (NtContinue; a wrapped service's hop into ntdll's C function, which on Windows is no call of the kernel).
+  enum class Entry : uint8_t { Service, Dispatcher, None } entry_kind = Entry::Service;
+  if (alive && !thread_ends && process->take_context_restore(&context_at, &set_context, &to_dispatcher)) {      // NtContinue, or NtSetContextThread of the calling thread
+    entry_kind = to_dispatcher ? Entry::Dispatcher : set_context ? Entry::Service : Entry::None;
     process::X86Context context;
     frame_to_context(*frame, &context);
     const uint64_t service_status = frame->rax;
@@ -556,6 +599,7 @@ Frame* on_syscall(Frame* frame, void*) {
   if (alive && !thread_ends && process->take_resume_at(&resume_at)) {      // a wrapped service: on to ntdll's C function, with its first argument back in RCX
     frame->rip = resume_at;
     frame->rcx = frame->r10;
+    entry_kind = Entry::None;
   }
   if (alive && !thread_ends && process->abi() == process::SyscallAbi::Linux) {
     // rt_sigreturn: the registers the handler interrupted come back from its frame. Then, for any call: the signals that wait for this thread.
@@ -586,6 +630,9 @@ Frame* on_syscall(Frame* frame, void*) {
       process->terminate(0xFF);
       alive = false;
     }
+  }
+  if (alive && !thread_ends) {
+    if (entry_kind == Entry::Dispatcher || (entry_kind == Entry::Service && instrumented_call)) instrument_user_entry(process, frame, entry_kind == Entry::Service);
   }
   if (!alive || thread_ends) thread_ends_now(self);
   self->in_call = false;
@@ -800,6 +847,7 @@ Frame* on_user_fault(Frame* frame) {
     irq_disable();
     if (delivered) {
       context_to_frame(entry, frame);
+      instrument_user_entry(process, frame, false);      // (into KiUserExceptionDispatcher)
       return frame;
     }
   }
@@ -905,6 +953,7 @@ void user_main(void* argument) {
     task->mutex.unlock();
     if (ends) exit_thread();
   }
+  enter_thread_initializer(task, &frame);
   irq_disable();
   tcos_resume_frame(&frame);
 }

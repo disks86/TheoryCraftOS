@@ -37,6 +37,7 @@
  * generated wow64_services.inc), so the stub macros below make nothing. The services the kernel has no code for are not exported. */
 #define NT_SERVICE(name)
 #define NT_SERVICE_RAW(name)
+#define NT_SERVICE_RAW_ALONE(name)
 #define NT_SERVICE_WRAPPED(name)
 #define ZW_SERVICE(nt, zw)
 #define NT_SERVICE_PLACE(name)
@@ -51,14 +52,21 @@
 #define NT_SERVICE(name)                                                                                                                                      \
   __asm__(NT_STUB_START(name) " mov $" _STR(NT_SERVICE_##name) ", %eax\n syscall\n ret\n" NT_STUB_END ".section .drectve\n.ascii \" -export:" #name "\"\n.text\n")
 /* The exported name of a service ntdll.dll implements in C (TCOS_WRAPPED_NAME in tcos_syscalls.h): the same stub with the service's number and
- * NT_WRAPPED_SERVICE_FLAG, and the C function's address in the 8 bytes after the RET, where the kernel finds it and goes on there. */
+ * NT_WRAPPED_SERVICE_FLAG, and the C function's address in the 8 bytes after the RET, where the kernel finds it and goes on there. The C function reaches
+ * the kernel's own service through Raw<name>, a second stub in the last 12 bytes of the 32 (offset 20): the SYSCALL a program's call ends in is then
+ * inside the stub it called, as on Windows, which a ProcessInstrumentationCallback sees (R10, the address the thread returns to, is within the export's
+ * 32 bytes). The hop into the C function is no transition of the kernel on Windows, and the kernel does not report it to the callback. */
 #define NT_SERVICE_WRAPPED(name)                                                                                                                              \
   __asm__(NT_STUB_START(name) " mov $(" _STR(NT_SERVICE_##name) " | " _STR(NT_WRAPPED_SERVICE_FLAG) "), %eax\n syscall\n ret\n .quad TcosWrapped" #name "\n"  \
+          ".p2align 2, 0xcc\n.globl Raw" #name "\nRaw" #name ":\n .byte 0x4c, 0x8b, 0xd1\n mov $" _STR(NT_SERVICE_##name) ", %eax\n syscall\n ret\n"         \
           NT_STUB_END ".section .drectve\n.ascii \" -export:" #name "\"\n.text\n")
 /* A service that stays an ordinary function (NtQuerySystemTime, which reads KUSER_SHARED_DATA as Windows' does): it goes where its stub would be. */
 #define NT_SERVICE_PLACE(name) __attribute__((section(".text$nt$" #name)))
-/* The services that can end with STATUS_USER_APC are called through wrappers below that run the queued APCs first; these are the bare stubs. */
-#define NT_SERVICE_RAW(name)                                                                                                                                  \
+/* The services that can end with STATUS_USER_APC are called through wrappers below that run the queued APCs first; these are the bare stubs (Raw<name>). A
+ * wrapped service's is part of its exported stub (NT_SERVICE_WRAPPED); NT_SERVICE_RAW only names the ones that are, and NT_SERVICE_RAW_ALONE makes one for a
+ * service whose export is a C function (NtQuerySystemTime). */
+#define NT_SERVICE_RAW(name)
+#define NT_SERVICE_RAW_ALONE(name)                                                                                                                            \
   __asm__(".text\n.globl Raw" #name "\nRaw" #name ":\n mov %rcx, %r10\n mov $" _STR(NT_SERVICE_##name) ", %eax\n syscall\n ret\n.text\n")
 /* A Zw name of a service: in user mode it is the same call as the Nt one, and on Windows it is the same address. */
 #define ZW_SERVICE(nt, zw) __asm__(".globl " #zw "\n.set " #zw ", " #nt "\n.section .drectve\n.ascii \" -export:" #zw "\"\n.text\n")
@@ -159,7 +167,7 @@ NT_SERVICE(NtClose);
 NT_SERVICE(NtTerminateProcess);
 NT_SERVICE(NtYieldExecution);
 NT_SERVICE_RAW(NtDelayExecution);
-NT_SERVICE_RAW(NtQuerySystemTime);
+NT_SERVICE_RAW_ALONE(NtQuerySystemTime);
 #ifndef __i386__
 #include "services.inc"      /* the rest of the services: generated, the kernel answers STATUS_NOT_IMPLEMENTED for the ones it has no code for */
 #include "zw.inc"
@@ -890,6 +898,24 @@ __asm__(
     "  cld\n"
     "  rep movsq\n"
     "  jmp KiUserApcDispatcher\n");
+/* LdrInitializeThunk(CONTEXT *, PVOID ntdll_base): where the kernel sends each new thread first, as on Windows, with the CONTEXT of its start (RtlUserThreadStart
+ * or TcosThreadStart with the start routine and its parameter) below its stack. The thread goes on from it with NtContinue(TestAlert = TRUE): APCs queued to the
+ * thread before it ran are delivered before its start routine, as on Windows. The process's work at its start is done in RtlUserThreadStart. */
+__asm__(
+    ".text\n"
+    ".globl LdrInitializeThunk\n"
+    ".seh_proc LdrInitializeThunk\n"
+    "LdrInitializeThunk:\n"
+    "  subq $0x28, %rsp\n"
+    "  .seh_stackalloc 0x28\n"
+    "  .seh_endprologue\n"
+    "  movl $1, %edx\n"
+    "  call NtContinue\n"
+    "  movl %eax, %ecx\n"
+    "  call RtlRaiseStatus\n"
+    "  int3\n"
+    "  .seh_endproc\n"
+    ".section .drectve\n.ascii \" -export:LdrInitializeThunk\"\n.text\n");
 extern int tcos_apc_capture(CONTEXT *context) __attribute__((returns_twice));
 extern __attribute__((noreturn)) void tcos_apc_enter(const APC_STACK_LAYOUT *layout, APC_STACK_LAYOUT *at);
 /* One APC through KiUserApcDispatcher: the CONTEXT it continues from is the return from tcos_apc_capture here. The frame goes below this call's stack, 64-byte

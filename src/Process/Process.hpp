@@ -368,11 +368,20 @@ class Process {
   // CONTEXT that NtContinue asked for (whoever runs the program loads it into the CPU's registers after the call: take_context_restore()).
   uint64_t exception_dispatcher() const { return exception_dispatcher_; }
   void set_exception_dispatcher(uint64_t address) { exception_dispatcher_ = address; }
+  // ntdll's LdrInitializeThunk and ntdll's base (a 64-bit Windows program; 0 = none): where each thread first enters user mode, with the CONTEXT of its start.
+  uint64_t thread_initializer() const { return thread_initializer_; }
+  uint64_t ntdll_base() const { return ntdll_base_; }
+  void set_thread_initializer(uint64_t address, uint64_t ntdll) { thread_initializer_ = address; ntdll_base_ = ntdll; }
   // (`set_context`: NtSetContextThread of the calling thread asked for it, not NtContinue - see trap_at_service_return in Kernel/UserMode.cpp.)
-  void request_context_restore(uint64_t address, bool set_context = false) { context_restore_ = address; context_restore_pending_ = true; context_restore_set_ = set_context; }
-  bool take_context_restore(uint64_t* address, bool* set_context = nullptr) {
+  // (`to_dispatcher`: the CONTEXT sends the thread to one of ntdll's dispatchers - KiUserExceptionDispatcher - as the kernel's own entry into user mode, which the
+  // process's instrumentation callback is told about; NtContinue is not.)
+  void request_context_restore(uint64_t address, bool set_context = false, bool to_dispatcher = false) {
+    context_restore_ = address; context_restore_pending_ = true; context_restore_set_ = set_context; context_restore_dispatch_ = to_dispatcher;
+  }
+  bool take_context_restore(uint64_t* address, bool* set_context = nullptr, bool* to_dispatcher = nullptr) {
     *address = context_restore_;
     if (set_context) *set_context = context_restore_set_;
+    if (to_dispatcher) *to_dispatcher = context_restore_dispatch_;
     const bool p = context_restore_pending_;
     context_restore_pending_ = false;
     return p;
@@ -380,6 +389,11 @@ class Process {
   // A wrapped service (kWindowsWrappedServiceFlag): the thread goes on at `address` instead of after the call, with RCX = R10 (its first argument again) and the other registers as they were
   // (whoever runs the program applies it after the call: take_resume_at()).
   void request_resume_at(uint64_t address) { resume_at_ = address; resume_pending_ = true; }
+  // ProcessInstrumentationCallback (NtSetInformationProcess, a 64-bit Windows process): where each of the process's threads goes when the kernel returns to user
+  // mode - from a system service that started while it was set, into a dispatcher (KiUserExceptionDispatcher), or after NtSetContextThread of the thread itself
+  // - with R10 the address it would have gone to; 0 = none. Read without the process lock by the kernel's way back to user mode.
+  uint64_t instrumentation_callback() const { return __atomic_load_n(&instrumentation_callback_, __ATOMIC_ACQUIRE); }
+  void set_instrumentation_callback(uint64_t address) { __atomic_store_n(&instrumentation_callback_, address, __ATOMIC_RELEASE); }
   bool take_resume_at(uint64_t* address) { *address = resume_at_; const bool p = resume_pending_; resume_pending_ = false; return p; }
 
   // --- threads (Windows). The table lives here; the runtime starts the CPU's threads. Google Chrome's browser process alone runs more than 64 at once
@@ -570,8 +584,10 @@ class Process {
   uint64_t fs_base_ = 0, gs_base_ = 0;
   bool fs_changed_ = false, gs_changed_ = false;
   uint64_t exception_dispatcher_ = 0, context_restore_ = 0;
-  bool context_restore_pending_ = false, context_restore_set_ = false;
+  bool context_restore_pending_ = false, context_restore_set_ = false, context_restore_dispatch_ = false;
   uint64_t resume_at_ = 0;
+  uint64_t instrumentation_callback_ = 0;
+  uint64_t thread_initializer_ = 0, ntdll_base_ = 0;
   bool resume_pending_ = false;
   AddressSpace* space_ = nullptr;
   uint64_t heap_start_ = 0, heap_break_ = 0, mmap_cursor_ = 0x00007F0000000000ull;

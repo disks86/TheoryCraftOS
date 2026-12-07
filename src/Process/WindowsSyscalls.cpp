@@ -106,7 +106,7 @@ uint32_t nt_raise_exception_final(Process& process, const SyscallRequest& r) {
     if (!process.runtime()->get_context(process.runtime()->current_thread_id(), &current)) [[unlikely]] return 0xC0000001u;
     uint64_t entry_at = 0;
     if (const uint32_t status = raise_exception_first_chance(process, r.args[0], r.args[1], current, &entry_at)) [[unlikely]] return status;
-    process.request_context_restore(entry_at);
+    process.request_context_restore(entry_at, false, true);
     return kStatusSuccess;
   }
   uint8_t code[4];
@@ -130,7 +130,7 @@ uint32_t nt_close_raising(Process& process, const SyscallRequest& r) {
   info.code = kStatusInvalidHandle;
   uint64_t entry_at = 0;
   if (raise_service_exception(process, current, info, status, &entry_at) != kStatusSuccess) [[unlikely]] return status;
-  process.request_context_restore(entry_at);
+  process.request_context_restore(entry_at, false, true);
   return status;
 }
 
