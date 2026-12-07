@@ -37,6 +37,7 @@
  * generated wow64_services.inc), so the stub macros below make nothing. The services the kernel has no code for are not exported. */
 #define NT_SERVICE(name)
 #define NT_SERVICE_RAW(name)
+#define NT_SERVICE_RAW_ALONE(name)
 #define NT_SERVICE_WRAPPED(name)
 #define ZW_SERVICE(nt, zw)
 #define NT_SERVICE_PLACE(name)
@@ -51,14 +52,21 @@
 #define NT_SERVICE(name)                                                                                                                                      \
   __asm__(NT_STUB_START(name) " mov $" _STR(NT_SERVICE_##name) ", %eax\n syscall\n ret\n" NT_STUB_END ".section .drectve\n.ascii \" -export:" #name "\"\n.text\n")
 /* The exported name of a service ntdll.dll implements in C (TCOS_WRAPPED_NAME in tcos_syscalls.h): the same stub with the service's number and
- * NT_WRAPPED_SERVICE_FLAG, and the C function's address in the 8 bytes after the RET, where the kernel finds it and goes on there. */
+ * NT_WRAPPED_SERVICE_FLAG, and the C function's address in the 8 bytes after the RET, where the kernel finds it and goes on there. The C function reaches
+ * the kernel's own service through Raw<name>, a second stub in the last 12 bytes of the 32 (offset 20): the SYSCALL a program's call ends in is then
+ * inside the stub it called, as on Windows, which a ProcessInstrumentationCallback sees (R10, the address the thread returns to, is within the export's
+ * 32 bytes). The hop into the C function is no transition of the kernel on Windows, and the kernel does not report it to the callback. */
 #define NT_SERVICE_WRAPPED(name)                                                                                                                              \
   __asm__(NT_STUB_START(name) " mov $(" _STR(NT_SERVICE_##name) " | " _STR(NT_WRAPPED_SERVICE_FLAG) "), %eax\n syscall\n ret\n .quad TcosWrapped" #name "\n"  \
+          ".p2align 2, 0xcc\n.globl Raw" #name "\nRaw" #name ":\n .byte 0x4c, 0x8b, 0xd1\n mov $" _STR(NT_SERVICE_##name) ", %eax\n syscall\n ret\n"         \
           NT_STUB_END ".section .drectve\n.ascii \" -export:" #name "\"\n.text\n")
 /* A service that stays an ordinary function (NtQuerySystemTime, which reads KUSER_SHARED_DATA as Windows' does): it goes where its stub would be. */
 #define NT_SERVICE_PLACE(name) __attribute__((section(".text$nt$" #name)))
-/* The services that can end with STATUS_USER_APC are called through wrappers below that run the queued APCs first; these are the bare stubs. */
-#define NT_SERVICE_RAW(name)                                                                                                                                  \
+/* The services that can end with STATUS_USER_APC are called through wrappers below that run the queued APCs first; these are the bare stubs (Raw<name>). A
+ * wrapped service's is part of its exported stub (NT_SERVICE_WRAPPED); NT_SERVICE_RAW only names the ones that are, and NT_SERVICE_RAW_ALONE makes one for a
+ * service whose export is a C function (NtQuerySystemTime). */
+#define NT_SERVICE_RAW(name)
+#define NT_SERVICE_RAW_ALONE(name)                                                                                                                            \
   __asm__(".text\n.globl Raw" #name "\nRaw" #name ":\n mov %rcx, %r10\n mov $" _STR(NT_SERVICE_##name) ", %eax\n syscall\n ret\n.text\n")
 /* A Zw name of a service: in user mode it is the same call as the Nt one, and on Windows it is the same address. */
 #define ZW_SERVICE(nt, zw) __asm__(".globl " #zw "\n.set " #zw ", " #nt "\n.section .drectve\n.ascii \" -export:" #zw "\"\n.text\n")
@@ -89,8 +97,11 @@ NT_SERVICE(NtSuspendThread);
 NT_SERVICE(NtGetContextThread);
 NT_SERVICE(NtSetContextThread);
 NT_SERVICE(NtQueueApcThread);
-NT_SERVICE(NtDequeueApc);
-NT_SERVICE_RAW(NtSignalAndWaitForSingleObject);
+NT_SERVICE(NtQueueApcThreadEx);
+NT_SERVICE(NtQueueApcThreadEx2);
+NT_SERVICE(NtTestAlert);
+NT_SERVICE(NtContinueEx);
+NT_SERVICE(NtSignalAndWaitForSingleObject);
 NT_SERVICE_RAW(NtCreateTimer);
 NT_SERVICE(NtOpenTimer);
 NT_SERVICE(NtSetTimer);
@@ -158,8 +169,8 @@ NT_SERVICE_RAW(NtFsControlFile);
 NT_SERVICE(NtClose);
 NT_SERVICE(NtTerminateProcess);
 NT_SERVICE(NtYieldExecution);
-NT_SERVICE_RAW(NtDelayExecution);
-NT_SERVICE_RAW(NtQuerySystemTime);
+NT_SERVICE(NtDelayExecution);
+NT_SERVICE_RAW_ALONE(NtQuerySystemTime);
 #ifndef __i386__
 #include "services.inc"      /* the rest of the services: generated, the kernel answers STATUS_NOT_IMPLEMENTED for the ones it has no code for */
 #include "zw.inc"
@@ -177,8 +188,8 @@ NT_SERVICE_WRAPPED(NtOpenThreadToken);
 NT_SERVICE_WRAPPED(NtOpenThreadTokenEx);
 NT_SERVICE_WRAPPED(NtImpersonateAnonymousToken);
 NT_SERVICE_WRAPPED(NtQueryFullAttributesFile);
-/* The other services ntdll.dll implements in C, alone (the atoms, the tokens' queries, NtTestAlert) or around the kernel's (the waits that run the APCs
- * that ended them, the objects that get their security): wrapped too, so that each of them is a stub with its own number. */
+/* The other services ntdll.dll implements in C, alone (the atoms, the tokens' queries) or around the kernel's (the waits on a console's input, the objects
+ * that get their security): wrapped too, so that each of them is a stub with its own number. */
 NT_SERVICE_WRAPPED(NtAccessCheck);
 NT_SERVICE_WRAPPED(NtAccessCheckAndAuditAlarm);
 NT_SERVICE_WRAPPED(NtAccessCheckByType);
@@ -193,7 +204,6 @@ NT_SERVICE_WRAPPED(NtAlertMultipleThreadByThreadId);
 NT_SERVICE_WRAPPED(NtAllocateLocallyUniqueId);
 NT_SERVICE_WRAPPED(NtCloseObjectAuditAlarm);
 NT_SERVICE_WRAPPED(NtCompareTokens);
-NT_SERVICE_WRAPPED(NtContinueEx);
 NT_SERVICE_WRAPPED(NtCreateDirectoryObjectEx);
 NT_SERVICE_WRAPPED(NtCreateEvent);
 NT_SERVICE_WRAPPED(NtCreateJobObject);
@@ -206,7 +216,6 @@ NT_SERVICE_WRAPPED(NtCreateSemaphore);
 NT_SERVICE_WRAPPED(NtCreateTimer);
 NT_SERVICE_WRAPPED(NtCreateToken);
 NT_SERVICE_WRAPPED(NtCreateUserProcess);
-NT_SERVICE_WRAPPED(NtDelayExecution);
 NT_SERVICE_WRAPPED(NtDeleteAtom);
 NT_SERVICE_WRAPPED(NtDeleteObjectAuditAlarm);
 NT_SERVICE_WRAPPED(NtDeletePrivateNamespace);
@@ -230,11 +239,8 @@ NT_SERVICE_WRAPPED(NtRaiseException);
 NT_SERVICE_WRAPPED(NtReadFile);
 NT_SERVICE_WRAPPED(NtReadFileScatter);
 NT_SERVICE_WRAPPED(NtReadVirtualMemoryEx);
-NT_SERVICE_WRAPPED(NtRemoveIoCompletionEx);
 NT_SERVICE_WRAPPED(NtSetInformationToken);
 NT_SERVICE_WRAPPED(NtSetSecurityObject);
-NT_SERVICE_WRAPPED(NtSignalAndWaitForSingleObject);
-NT_SERVICE_WRAPPED(NtTestAlert);
 NT_SERVICE_WRAPPED(NtUnmapViewOfSectionEx);
 NT_SERVICE_WRAPPED(NtWaitForMultipleObjects);
 NT_SERVICE_WRAPPED(NtWaitForSingleObject);
@@ -731,21 +737,15 @@ EXPORT void NTAPI TcosThreadStart(LPTHREAD_START_ROUTINE start, PVOID parameter)
 
 extern NTSTATUS NTAPI RawNtWaitForSingleObject(HANDLE, BOOLEAN, PLARGE_INTEGER);
 extern NTSTATUS NTAPI RawNtWaitForMultipleObjects(ULONG, const HANDLE *, ULONG, BOOLEAN, PLARGE_INTEGER);
-extern NTSTATUS NTAPI RawNtDelayExecution(BOOLEAN, PLARGE_INTEGER);
-extern NTSTATUS NTAPI RawNtSignalAndWaitForSingleObject(HANDLE, HANDLE, BOOLEAN, PLARGE_INTEGER);
 
-/* The user APCs are delivered here, where the kernel says a thread may take them: after an alertable wait that ended with STATUS_USER_APC, in NtTestAlert (and
- * NtContinue with TestAlert), and a special user APC (QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC) that the thread queued to itself at once. NtDequeueApc gives the
- * one that runs next (special ones first): its routine, its three arguments and its flags. */
-#define APC_FLAG_SPECIAL 0x1u                      /* QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC */
-#define APC_FLAG_CALLBACK_DATA_CONTEXT 0x10000u    /* QUEUE_USER_APC_CALLBACK_DATA_CONTEXT: the second argument is an APC_CALLBACK_DATA */
-#define KCONTINUE_RESUME_ 1
-#define KCONTINUE_FLAG_TEST_ALERT_ 0x01u
-#define KCONTINUE_FLAG_DELIVER_APC_ 0x02u
+/* The kernel delivers a thread's user APCs, as Windows' does: as a system service returns - an alertable wait that ended with STATUS_USER_APC, NtTestAlert,
+ * NtContinue(Ex) with TestAlert, and at any return (or a clock tick while the thread runs) a special user APC (QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC) - it writes
+ * the frame below on the thread's stack and the thread enters KiUserApcDispatcher with its stack pointer there (src/Process/WindowsException.cpp,
+ * dispatch_user_apc). */
 typedef struct { ULONG_PTR Parameter; CONTEXT *ContextRecord; ULONG_PTR Reserved0, Reserved1; } APC_CALLBACK_DATA_;
 #ifdef __i386__
 /* What the 32-bit KiUserApcDispatcher finds at its stack pointer, as on Windows: the routine, its three arguments, the TestAlert for NtContinue, the CONTEXT the
- * thread goes on from and its CONTEXT_EX (then, here, the APC_CALLBACK_DATA of a QUEUE_USER_APC_CALLBACK_DATA_CONTEXT one). */
+ * thread goes on from and its CONTEXT_EX (then the APC_CALLBACK_DATA of a QUEUE_USER_APC_CALLBACK_DATA_CONTEXT one). */
 typedef struct {
   ULONG routine, arg1, arg2, arg3, alertable;              /* 0x00 */
   CONTEXT context;                                         /* 0x14 */
@@ -753,10 +753,9 @@ typedef struct {
   APC_CALLBACK_DATA_ data;
 } APC_STACK_LAYOUT;
 _Static_assert(sizeof(CONTEXT) == 0x2CC && __builtin_offsetof(APC_STACK_LAYOUT, context) == 0x14 && __builtin_offsetof(APC_STACK_LAYOUT, context_ex) == 0x2E0 &&
-               sizeof(APC_STACK_LAYOUT) == 0x308, "the layout KiUserApcDispatcher finds (tcos_apc_enter copies 0x308 bytes)");
+               sizeof(APC_STACK_LAYOUT) == 0x308, "the layout KiUserApcDispatcher finds (the kernel writes 0x308 bytes)");
 EXPORT NTSTATUS NTAPI NtContinue(CONTEXT *context, BOOLEAN test_alert);      /* (except32.inc) */
 EXPORT void NTAPI RtlRaiseStatus(NTSTATUS status);
-int __cdecl tcos_apc_capture(CONTEXT *context) __attribute__((returns_twice));
 __attribute__((used)) void __cdecl tcos_apc_continue(CONTEXT *context, ULONG alertable) {
   RtlRaiseStatus(NtContinue(context, (BOOLEAN)alertable));
 }
@@ -772,57 +771,12 @@ EXPORT __attribute__((naked)) void NTAPI KiUserApcDispatcher(void) {
       "call _tcos_apc_continue\n"
       "int3");
 }
-/* tcos_apc_capture(CONTEXT *): the registers of its caller as the call returns, with 1 in EAX - a CONTEXT that NtContinue makes the call return 1 with (it
- * returns 0 now). tcos_apc_enter(layout, at): the layout is copied to `at`, which becomes the stack, and KiUserApcDispatcher runs. */
-__attribute__((naked, used)) int __cdecl tcos_apc_capture(CONTEXT *context) {
-  __asm__ volatile(
-      "movl 4(%esp), %eax\n"
-      "movl $0x10007, (%eax)\n"      /* CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS */
-      "movl %edi, 0x9c(%eax)\n  movl %esi, 0xa0(%eax)\n  movl %ebx, 0xa4(%eax)\n"
-      "movl $0, 0xa8(%eax)\n  movl $0, 0xac(%eax)\n  movl $1, 0xb0(%eax)\n"      /* Edx, Ecx, Eax */
-      "movl %ebp, 0xb4(%eax)\n"
-      "movl (%esp), %edx\n  movl %edx, 0xb8(%eax)\n"      /* Eip: the return */
-      "leal 4(%esp), %edx\n  movl %edx, 0xc4(%eax)\n"     /* Esp: after it */
-      "pushfl\n  popl 0xc0(%eax)\n"
-      "xorl %edx, %edx\n"
-      "movw %gs, %dx\n  movl %edx, 0x8c(%eax)\n"
-      "movw %fs, %dx\n  movl %edx, 0x90(%eax)\n"
-      "movw %es, %dx\n  movl %edx, 0x94(%eax)\n"
-      "movw %ds, %dx\n  movl %edx, 0x98(%eax)\n"
-      "movw %cs, %dx\n  movl %edx, 0xbc(%eax)\n"
-      "movw %ss, %dx\n  movl %edx, 0xc8(%eax)\n"
-      "xorl %eax, %eax\n"
-      "ret");
-}
-__attribute__((naked, noreturn)) void __cdecl tcos_apc_enter(const APC_STACK_LAYOUT *layout, APC_STACK_LAYOUT *at) {
-  __asm__ volatile(
-      "movl 4(%esp), %esi\n"
-      "movl 8(%esp), %edi\n"
-      "movl %edi, %esp\n"
-      "movl $0xC2, %ecx\n"      /* (0x308 bytes) */
-      "cld\n"
-      "rep movsl\n"
-      "jmp _KiUserApcDispatcher@0");
-}
-static __attribute__((noinline)) void deliver_apc(const ULONG64 *apc) {
-  APC_STACK_LAYOUT layout __attribute__((aligned(16)));
-  memset(&layout, 0, sizeof(layout));
-  if (tcos_apc_capture(&layout.context)) return;      /* (the APC ran: NtContinue came back here) */
-  APC_STACK_LAYOUT *at = (APC_STACK_LAYOUT *)((layout.context.Esp - 0x100 - sizeof(APC_STACK_LAYOUT)) & ~(ULONG)15);
-  const ULONG flags = (ULONG)apc[4];
-  layout.routine = (ULONG)apc[0];
-  layout.arg1 = (ULONG)apc[1];
-  layout.arg2 = (flags & APC_FLAG_CALLBACK_DATA_CONTEXT) ? (ULONG)(ULONG_PTR)&at->data : (ULONG)apc[2];
-  layout.arg3 = (ULONG)apc[3];
-  layout.alertable = (flags & APC_FLAG_SPECIAL) ? 0 : 1;      /* (after a special APC only the special ones left are delivered) */
-  layout.context_ex[0] = -(LONG)sizeof(CONTEXT);              /* All: the CONTEXT and the CONTEXT_EX (no XSTATE) */
-  layout.context_ex[1] = (LONG)(sizeof(CONTEXT) + 0x18);
-  layout.context_ex[2] = -(LONG)sizeof(CONTEXT);              /* Legacy: the CONTEXT */
-  layout.context_ex[3] = (LONG)sizeof(CONTEXT);
-  layout.context_ex[4] = 0x18;                                /* XState: none, after the CONTEXT_EX */
-  layout.data.Parameter = (ULONG_PTR)apc[2];
-  layout.data.ContextRecord = &at->context;
-  tcos_apc_enter(&layout, at);
+/* LdrInitializeThunk(CONTEXT *, PVOID ntdll_base): where the kernel sends each new thread first, as on Windows, with the CONTEXT of its start (RtlUserThreadStart
+ * or TcosThreadStart with the start routine and its parameter) below its stack. The thread goes on from it with NtContinue(TestAlert = TRUE): APCs queued to the
+ * thread before it ran are delivered before its start routine. */
+EXPORT void NTAPI LdrInitializeThunk(CONTEXT *context, PVOID ntdll_base) {
+  (void)ntdll_base;
+  RtlRaiseStatus(NtContinue(context, TRUE));
 }
 #else
 /* What KiUserApcDispatcher finds at its stack pointer, as on Windows (its unwind information and the programs that hook it rely on it): the CONTEXT the thread goes
@@ -871,98 +825,104 @@ __asm__(
     "  call RtlRaiseStatus\n"
     "  int3\n"
     "  .seh_endproc\n"
-    ".section .drectve\n.ascii \" -export:KiUserApcDispatcher\"\n.text\n"
-    /* tcos_apc_capture(CONTEXT *): the registers of its caller as the call returns, with 1 in RAX - a CONTEXT that NtContinue makes the call return 1 with (it
-       returns 0 now) */
-    ".globl tcos_apc_capture\ntcos_apc_capture:\n"
-    "  call RtlCaptureContext\n"
-    "  movq (%rsp), %rax\n  movq %rax, 0xF8(%rcx)\n"
-    "  leaq 8(%rsp), %rax\n  movq %rax, 0x98(%rcx)\n"
-    "  movq $1, 0x78(%rcx)\n"
-    "  xorl %eax, %eax\n"
-    "  ret\n"
-    /* tcos_apc_enter(const APC_STACK_LAYOUT *, APC_STACK_LAYOUT *at): the layout is copied to `at`, which becomes the stack, and KiUserApcDispatcher runs */
-    ".globl tcos_apc_enter\ntcos_apc_enter:\n"
-    "  movq %rdx, %rsp\n"
-    "  movq %rcx, %rsi\n"
-    "  movq %rdx, %rdi\n"
-    "  movl $0xAC, %ecx\n"
-    "  cld\n"
-    "  rep movsq\n"
-    "  jmp KiUserApcDispatcher\n");
-extern int tcos_apc_capture(CONTEXT *context) __attribute__((returns_twice));
-extern __attribute__((noreturn)) void tcos_apc_enter(const APC_STACK_LAYOUT *layout, APC_STACK_LAYOUT *at);
-/* One APC through KiUserApcDispatcher: the CONTEXT it continues from is the return from tcos_apc_capture here. The frame goes below this call's stack, 64-byte
- * aligned, where nothing of this thread's is any more (tcos_apc_enter's own return address is in the gap). */
-static __attribute__((noinline)) void deliver_apc(const ULONG64 *apc) {
-  APC_STACK_LAYOUT layout __attribute__((aligned(64)));
-  memset(&layout, 0, sizeof(layout));
-  if (tcos_apc_capture(&layout.context)) return;      /* (the APC ran: NtContinue came back here) */
-  APC_STACK_LAYOUT *at = (APC_STACK_LAYOUT *)((layout.context.Rsp - 0x200 - sizeof(APC_STACK_LAYOUT)) & ~(ULONG64)63);
-  const ULONG flags = (ULONG)apc[4];
-  layout.context.P1Home = apc[1];
-  layout.context.P2Home = (flags & APC_FLAG_CALLBACK_DATA_CONTEXT) ? (ULONG64)&at->data : apc[2];
-  layout.context.P3Home = apc[3];
-  layout.context.P4Home = apc[0];
-  layout.context_ex[0] = -(LONG)sizeof(CONTEXT);                  /* All: the CONTEXT and the CONTEXT_EX (no XSTATE) */
-  layout.context_ex[1] = (LONG)(sizeof(CONTEXT) + 0x20);
-  layout.context_ex[2] = -(LONG)sizeof(CONTEXT);                  /* Legacy: the CONTEXT */
-  layout.context_ex[3] = (LONG)sizeof(CONTEXT);
-  layout.context_ex[4] = 0x20;                                    /* XState: none, after the CONTEXT_EX */
-  layout.context_ex[5] = 0;
-  layout.continue_type = KCONTINUE_RESUME_;
-  /* (after a special APC only the special ones left are delivered; after one taken in an alertable state, any that waits) */
-  layout.continue_flags = (flags & APC_FLAG_SPECIAL) ? KCONTINUE_FLAG_DELIVER_APC_ : KCONTINUE_FLAG_TEST_ALERT_ | KCONTINUE_FLAG_DELIVER_APC_;
-  layout.data.Parameter = (ULONG_PTR)apc[2];
-  layout.data.ContextRecord = &at->context;
-  layout.machine_frame[0] = layout.context.Rip;
-  layout.machine_frame[1] = layout.context.SegCs;
-  layout.machine_frame[2] = layout.context.EFlags;
-  layout.machine_frame[3] = layout.context.Rsp;
-  layout.machine_frame[4] = layout.context.SegSs;
-  tcos_apc_enter(&layout, at);
-}
+    ".section .drectve\n.ascii \" -export:KiUserApcDispatcher\"\n.text\n");
+/* LdrInitializeThunk(CONTEXT *, PVOID ntdll_base): where the kernel sends each new thread first, as on Windows, with the CONTEXT of its start (RtlUserThreadStart
+ * or TcosThreadStart with the start routine and its parameter) below its stack. The thread goes on from it with NtContinue(TestAlert = TRUE): APCs queued to the
+ * thread before it ran are delivered before its start routine, as on Windows. The process's work at its start is done in RtlUserThreadStart. */
+__asm__(
+    ".text\n"
+    ".globl LdrInitializeThunk\n"
+    ".seh_proc LdrInitializeThunk\n"
+    "LdrInitializeThunk:\n"
+    "  subq $0x28, %rsp\n"
+    "  .seh_stackalloc 0x28\n"
+    "  .seh_endprologue\n"
+    "  movl $1, %edx\n"
+    "  call NtContinue\n"
+    "  movl %eax, %ecx\n"
+    "  call RtlRaiseStatus\n"
+    "  int3\n"
+    "  .seh_endproc\n"
+    ".section .drectve\n.ascii \" -export:LdrInitializeThunk\"\n.text\n");
 #endif
-/* Delivers the APCs queued for this thread (only the special ones with `special_only`), the next first; how many had a routine. An APC may queue more or wait
- * alertably itself. */
-static ULONG deliver_apcs(BOOL special_only) {
-  ULONG count = 0;
-  ULONG64 apc[5];
-  while (NtDequeueApc(apc, special_only ? 1 : 0) == STATUS_SUCCESS) {
-    if (!apc[0]) continue;      /* (an APC with no routine only ends the wait) */
-    deliver_apc(apc);
-    ++count;
+/* ---- calls of the kernel into user mode -------------------------------------------------------------------------------------------------------------------------
+ * KiUserCallbackDispatcher(ApiNumber, InputBuffer, Length): where the kernel sends a thread that is in a system service to run a function of user32.dll's table
+ * (PEB->KernelCallbackTable[ApiNumber](InputBuffer, Length)), as Windows' KeUserModeCallback does - the window manager calls window procedures and hooks this way
+ * (src/Process/Win32k/Win32kUserMessage.cpp). The function ends the call with NtCallbackReturn(Output, Length, Status), and the thread is back in its service; if it
+ * returns instead, its NTSTATUS is passed on the same way. An exception that no handler inside the call takes ends the call here, as on Windows: the frames inside
+ * it are unwound and the call returns its exception code (the kernel cannot be unwound through). */
+#ifdef __i386__
+/* The stack the kernel leaves, as WoW64 does on Windows: the return address into the service's caller in win32u.dll, ApiNumber, InputBuffer, Length, two zeros,
+ * the service's stack pointer and the input. That is a stdcall call of this function with three arguments. */
+typedef NTSTATUS (WINAPI *KERNEL_CALLBACK_PROC_)(void *, ULONG);
+typedef struct { EXCEPTION_REGISTRATION_RECORD record; void *jump[5]; volatile NTSTATUS code; } CallbackGuard;
+EXPORT __attribute__((noinline)) void NTAPI RtlUnwind(PVOID, PVOID, EXCEPTION_RECORD *, PVOID);      /* (except32.inc) */
+static int __cdecl user_callback_handler(EXCEPTION_RECORD *record, EXCEPTION_REGISTRATION_RECORD *frame, CONTEXT *context, void *dispatcher) {
+  (void)context; (void)dispatcher;
+  if (record->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) return ExceptionContinueSearch;
+  CallbackGuard *guard = (CallbackGuard *)frame;      /* (the record is the guard's first member) */
+  guard->code = (NTSTATUS)record->ExceptionCode;
+  RtlUnwind(frame, NULL, record, NULL);      /* (the handlers of the frames inside the call clean up) */
+  __builtin_longjmp(guard->jump, 1);
+}
+EXPORT __attribute__((noinline)) void NTAPI KiUserCallbackDispatcher(ULONG id, void *args, ULONG length) {
+  EXCEPTION_REGISTRATION_RECORD **list = (EXCEPTION_REGISTRATION_RECORD **)NtCurrentTeb();      /* (NT_TIB.ExceptionList, at fs:0) */
+  CallbackGuard guard;
+  NTSTATUS status;
+  guard.record.Prev = *list;
+  guard.record.Handler = (void *)user_callback_handler;
+  guard.code = 0;
+  if (__builtin_setjmp(guard.jump)) {
+    *list = guard.record.Prev;
+    status = guard.code;
+  } else {
+    *list = &guard.record;
+    KERNEL_CALLBACK_PROC_ *table = *(KERNEL_CALLBACK_PROC_ **)((BYTE *)NtCurrentPeb() + 0x2C);      /* PEB->KernelCallbackTable */
+    status = table[id](args, length);
+    *list = guard.record.Prev;
   }
-  return count;
+  RtlRaiseStatus(NtCallbackReturn(NULL, 0, status));
 }
-static ULONG run_apcs(void) { return deliver_apcs(FALSE); }
-TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtTestAlert)(void) { run_apcs(); return STATUS_SUCCESS; }
-#ifndef __i386__
-/* NtQueueApcThreadEx(Thread, ReserveHandle, Routine, A1, A2, A3) and NtQueueApcThreadEx2(Thread, ReserveHandle, Flags, Routine, A1, A2, A3): a special user APC
- * that the calling thread queued to itself runs before the call returns, as on Windows. */
-NT_SERVICE_RAW(NtQueueApcThreadEx);
-NT_SERVICE_WRAPPED(NtQueueApcThreadEx);
-NT_SERVICE_RAW(NtQueueApcThreadEx2);
-NT_SERVICE_WRAPPED(NtQueueApcThreadEx2);
-extern NTSTATUS NTAPI RawNtQueueApcThreadEx(HANDLE, HANDLE, PVOID, ULONG_PTR, ULONG_PTR, ULONG_PTR);
-extern NTSTATUS NTAPI RawNtQueueApcThreadEx2(HANDLE, HANDLE, ULONG, PVOID, ULONG_PTR, ULONG_PTR, ULONG_PTR);
-static BOOL is_calling_thread(HANDLE thread) {
-  if (thread == (HANDLE)(LONG_PTR)-2) return TRUE;
-  struct { NTSTATUS exit_status; PVOID teb; ULONG_PTR process, thread; ULONG_PTR affinity; LONG priority, base_priority; } info;      /* THREAD_BASIC_INFORMATION */
-  if (!NT_SUCCESS(NtQueryInformationThread(thread, 0 /* ThreadBasicInformation */, &info, sizeof(info), NULL))) return FALSE;
-  return info.thread == TEB_CLIENT_THREAD(NtCurrentTeb());
+#else
+/* The frame the kernel leaves (Windows'): home space, InputBuffer at 0x20, Length at 0x28, ApiNumber at 0x2C, and the machine frame of the service's caller at 0x30,
+ * which the unwind information describes: a stack walk goes from here on into the code that called the service. */
+EXPORT void NTAPI RtlUnwindEx(PVOID, PVOID, EXCEPTION_RECORD *, PVOID, CONTEXT *, PUNWIND_HISTORY_TABLE);      /* (except.inc) */
+void tcos_user_callback_caught(void);
+EXCEPTION_DISPOSITION tcos_user_callback_handler(EXCEPTION_RECORD *record, PVOID frame, CONTEXT *context, DISPATCHER_CONTEXT *dispatcher) {
+  (void)context;
+  if (record->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) return ExceptionContinueSearch;
+  RtlUnwindEx(frame, (PVOID)tcos_user_callback_caught, record, (PVOID)(ULONG_PTR)record->ExceptionCode, dispatcher->ContextRecord, dispatcher->HistoryTable);
+  return ExceptionContinueSearch;
 }
-TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtQueueApcThreadEx)(HANDLE thread, HANDLE reserve, PVOID routine, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3) {
-  const NTSTATUS status = RawNtQueueApcThreadEx(thread, reserve, routine, a1, a2, a3);
-  if (NT_SUCCESS(status) && reserve == (HANDLE)(ULONG_PTR)APC_FLAG_SPECIAL && is_calling_thread(thread)) deliver_apcs(TRUE);
-  return status;
-}
-TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtQueueApcThreadEx2)(HANDLE thread, HANDLE reserve, ULONG flags, PVOID routine, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3) {
-  const NTSTATUS status = RawNtQueueApcThreadEx2(thread, reserve, flags, routine, a1, a2, a3);
-  if (NT_SUCCESS(status) && (flags & APC_FLAG_SPECIAL) && is_calling_thread(thread)) deliver_apcs(TRUE);
-  return status;
-}
+__asm__(
+    ".text\n"
+    ".globl KiUserCallbackDispatcher\n"
+    ".seh_proc KiUserCallbackDispatcher\n"
+    "KiUserCallbackDispatcher:\n"
+    "  .seh_pushframe\n"
+    "  .seh_stackalloc 0x30\n"
+    "  .seh_endprologue\n"
+    "  movq 0x20(%rsp), %rcx\n"      /* InputBuffer */
+    "  movl 0x28(%rsp), %edx\n"      /* Length */
+    "  movl 0x2c(%rsp), %r8d\n"      /* ApiNumber */
+    "  movq %gs:0x60, %rax\n"        /* the PEB */
+    "  movq 0x58(%rax), %rax\n"      /* KernelCallbackTable */
+    "  call *(%rax,%r8,8)\n"
+    "  jmp 1f\n"
+    "tcos_user_callback_caught:\n"      /* (RtlUnwindEx comes here with the stack pointer at the frame and the exception code in EAX) */
+    "1:\n"
+    "  xorl %ecx, %ecx\n"
+    "  xorl %edx, %edx\n"
+    "  movl %eax, %r8d\n"
+    "  call NtCallbackReturn\n"
+    "  movl %eax, %ecx\n"
+    "  call RtlRaiseStatus\n"
+    "  int3\n"
+    "  .seh_handler tcos_user_callback_handler, @except\n"
+    "  .seh_endproc\n"
+    ".section .drectve\n.ascii \" -export:KiUserCallbackDispatcher\"\n.text\n");
 #endif
+
 /* The handles of the input of a console are ready when the console has input waiting, which only kernel32.dll (that keeps the console) can say: it tells ntdll.dll which handles those are
  * and how to ask. */
 static BOOL (*g_console_wait_handle)(HANDLE h);
@@ -977,13 +937,12 @@ TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtWaitForSingleObject)(HAND
       if (timeout && left >= 0) return (NTSTATUS)0x102;
       LARGE_INTEGER step;
       step.QuadPart = -50000;      /* 5 ms */
-      NtDelayExecution(alertable, &step);
+      const NTSTATUS slept = NtDelayExecution(alertable, &step);
+      if (slept == STATUS_USER_APC || slept == (NTSTATUS)0x101) return slept;      /* (APCs that were called, or an alert, end an alertable wait) */
       if (timeout) left += 50000;
     }
   }
-  const NTSTATUS status = RawNtWaitForSingleObject(h, alertable, timeout);
-  if (status == STATUS_USER_APC && !run_apcs()) return STATUS_SUCCESS;      /* (only routine-less ones) */
-  return status;
+  return RawNtWaitForSingleObject(h, alertable, timeout);      /* (the kernel delivers the APCs that end it) */
 }
 /* ---- console handles without a screen buffer ---------------------------------------------------------------------------------------------------------------- *
  * "\Device\ConDrv\Input" and "\Output" (and CurrentIn, CurrentOut, "\??\CONIN$", "\??\CONOUT$") open a handle to the console of the process that is not bound to a screen buffer or to the
@@ -1070,7 +1029,6 @@ TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreateFile)(PHANDLE handl
 }
 /* A wait for any of several handles where one is the input of the console (whose readiness only kernel32.dll can tell): the input is asked, and the other handles are looked at
  * without waiting, in turns, until one is ready or the time is up. *handled stays FALSE when no handle is a console input. */
-TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtDelayExecution)(BOOLEAN alertable, PLARGE_INTEGER interval);
 static NTSTATUS wait_any_with_console(ULONG count, const HANDLE *handles, BOOLEAN alertable, PLARGE_INTEGER timeout, BOOL *handled) {
   *handled = FALSE;
   if (!g_console_wait_handle || count == 0 || count > 64 || !handles) return STATUS_SUCCESS;
@@ -1091,14 +1049,13 @@ static NTSTATUS wait_any_with_console(ULONG count, const HANDLE *handles, BOOLEA
       const NTSTATUS status = RawNtWaitForMultipleObjects(n, others, 1 /* WaitAny */, alertable, &zero);
       if (status >= 0 && (ULONG)status < n) return (NTSTATUS)index[status];
       if (status >= 0x80 && (ULONG)status < 0x80 + n) return (NTSTATUS)(0x80 + index[status - 0x80]);      /* STATUS_ABANDONED_WAIT_0 + i */
-      if (status == STATUS_USER_APC) { if (run_apcs()) return STATUS_USER_APC; }
-      else if (status == (NTSTATUS)0x101 /* STATUS_ALERTED */) return status;
+      if (status == STATUS_USER_APC || status == (NTSTATUS)0x101 /* STATUS_ALERTED */) return status;      /* (the kernel ran the APCs) */
       else if (status != (NTSTATUS)0x102) return status;      /* (a failure: a handle that is not one) */
     }
     if (timeout && left >= 0) return (NTSTATUS)0x102;
     LARGE_INTEGER step;
     step.QuadPart = -50000;      /* 5 ms */
-    const NTSTATUS slept = TCOS_WRAPPED_NAME(NtDelayExecution)(alertable, &step);      /* (the C function: no trip through the kernel) */
+    const NTSTATUS slept = NtDelayExecution(alertable, &step);
     if (slept == STATUS_USER_APC || slept == (NTSTATUS)0x101) return slept;      /* (APCs that were called end an alertable wait) */
     if (timeout) left += 50000;
   }
@@ -1109,25 +1066,7 @@ TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtWaitForMultipleObjects)(U
     const NTSTATUS polled = wait_any_with_console(count, handles, alertable, timeout, &handled);
     if (handled) return polled;
   }
-  const NTSTATUS status = RawNtWaitForMultipleObjects(count, handles, type, alertable, timeout);
-  if (status == STATUS_USER_APC && !run_apcs()) return STATUS_SUCCESS;      /* (only routine-less ones) */
-  return status;
-}
-TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtDelayExecution)(BOOLEAN alertable, PLARGE_INTEGER interval) {
-  const NTSTATUS status = RawNtDelayExecution(alertable, interval);
-  if (status == STATUS_USER_APC && !run_apcs()) return STATUS_SUCCESS;      /* (only routine-less ones) */
-  return status;
-}
-extern NTSTATUS NTAPI RawNtRemoveIoCompletionEx(HANDLE, PVOID, ULONG, PULONG, PLARGE_INTEGER, BOOLEAN);
-TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtRemoveIoCompletionEx)(HANDLE port, PVOID entries, ULONG count, PULONG removed, PLARGE_INTEGER timeout, BOOLEAN alertable) {
-  const NTSTATUS status = RawNtRemoveIoCompletionEx(port, entries, count, removed, timeout, alertable);
-  if (status == STATUS_USER_APC && !run_apcs()) return STATUS_SUCCESS;      /* (only routine-less ones) */
-  return status;
-}
-TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtSignalAndWaitForSingleObject)(HANDLE signal, HANDLE wait, BOOLEAN alertable, PLARGE_INTEGER timeout) {
-  const NTSTATUS status = RawNtSignalAndWaitForSingleObject(signal, wait, alertable, timeout);
-  if (status == STATUS_USER_APC && !run_apcs()) return STATUS_SUCCESS;      /* (only routine-less ones) */
-  return status;
+  return RawNtWaitForMultipleObjects(count, handles, type, alertable, timeout);
 }
 
 /* ---- strings ------------------------------------------------------------------------------------------------------------------------------------------- */

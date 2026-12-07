@@ -699,7 +699,6 @@ static void test_service_numbers_agree() {
       {"NtCreateNamedPipeFile", WindowsSyscallNumber::NtCreateNamedPipeFile},
       {"NtFsControlFile", WindowsSyscallNumber::NtFsControlFile},
       {"NtQueueApcThread", WindowsSyscallNumber::NtQueueApcThread},
-      {"NtDequeueApc", WindowsSyscallNumber::NtDequeueApc},
       {"NtSignalAndWaitForSingleObject", WindowsSyscallNumber::NtSignalAndWaitForSingleObject},
       {"NtCreateTimer", WindowsSyscallNumber::NtCreateTimer},
       {"NtOpenTimer", WindowsSyscallNumber::NtOpenTimer},

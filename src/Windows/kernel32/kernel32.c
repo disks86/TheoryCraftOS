@@ -397,11 +397,81 @@ static __attribute__((noinline)) BOOL raise_debug_print(DWORD code, DWORD count,
   return TRUE;
 }
 #endif
+IMPORT ULONG __cdecl DbgPrint(const char *format, ...);
+/* When no debugger took the text, Windows hands it to a debug monitor (DebugView and the like) through the DBWIN protocol, or to the kernel debugger with DbgPrint when no
+ * monitor runs. The monitor creates the section DBWIN_BUFFER (the writer's process id, then the text with its NUL, 4 KiB in all) and the events DBWIN_BUFFER_READY (it
+ * may be written) and DBWIN_DATA_READY (it was); the writers take turns with the mutex DBWinMutex, which the first of them creates. DbgPrint raises
+ * DBG_PRINTEXCEPTION_C itself in a process that is being debugged - so a debugger that passed the first exception on sees the text a second time, as on Windows. */
+#define DBWIN_BUFFER_BYTES 4096u
+EXPORT HANDLE WINAPI OpenFileMappingW(DWORD access, BOOL inherit, LPCWSTR name);
+EXPORT LPVOID WINAPI MapViewOfFile(HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T bytes);
+EXPORT BOOL WINAPI UnmapViewOfFile(LPCVOID base);
+EXPORT HANDLE WINAPI OpenEventW(DWORD access, BOOL inherit, LPCWSTR name);
+EXPORT HANDLE WINAPI OpenMutexW(DWORD access, BOOL inherit, LPCWSTR name);
+EXPORT HANDLE WINAPI CreateMutexW(LPSECURITY_ATTRIBUTES sa, BOOL owned, LPCWSTR name);
+EXPORT BOOL WINAPI ReleaseMutex(HANDLE h);
+EXPORT BOOL WINAPI SetEvent(HANDLE h);
+EXPORT DWORD WINAPI WaitForSingleObject(HANDLE h, DWORD timeout_ms);
+static HANDLE g_dbwin_mutex;
+static HANDLE dbwin_mutex(void) {
+  HANDLE mutex = __atomic_load_n(&g_dbwin_mutex, __ATOMIC_ACQUIRE);
+  if (mutex) return mutex;
+  mutex = OpenMutexW(SYNCHRONIZE | 0x0001 /* MUTEX_MODIFY_STATE */, FALSE, L"DBWinMutex");
+  if (!mutex) mutex = CreateMutexW(NULL, FALSE, L"DBWinMutex");
+  if (!mutex) return NULL;
+  HANDLE expected = NULL;
+  if (!__atomic_compare_exchange_n(&g_dbwin_mutex, &expected, mutex, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { CloseHandle(mutex); mutex = expected; }
+  return mutex;
+}
+static BOOL dbwin_monitor_output(const char *text) {
+  HANDLE buffer = OpenFileMappingW(0x0002 /* FILE_MAP_WRITE */, FALSE, L"DBWIN_BUFFER");
+  if (!buffer) return FALSE;      /* (no monitor runs) */
+  HANDLE buffer_ready = OpenEventW(SYNCHRONIZE, FALSE, L"DBWIN_BUFFER_READY");
+  HANDLE data_ready = OpenEventW(0x0002 /* EVENT_MODIFY_STATE */, FALSE, L"DBWIN_DATA_READY");
+  BYTE *view = buffer_ready && data_ready ? (BYTE *)MapViewOfFile(buffer, 0x0002 /* FILE_MAP_WRITE */, 0, 0, 0) : NULL;
+  HANDLE mutex = view ? dbwin_mutex() : NULL;
+  const BOOL sent = mutex != NULL;
+  const DWORD wait = mutex ? WaitForSingleObject(mutex, INFINITE) : WAIT_FAILED;
+  if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
+    const DWORD pid = GetCurrentProcessId();
+    SIZE_T left = strlen(text);
+    do {      /* (a text longer than the buffer goes in pieces; the empty text as one empty message) */
+      if (WaitForSingleObject(buffer_ready, 10000) != WAIT_OBJECT_0) break;      /* (the monitor stopped reading: as Windows, give up after 10 s) */
+      const SIZE_T room = DBWIN_BUFFER_BYTES - sizeof(DWORD) - 1, piece = left < room ? left : room;
+      memcpy(view, &pid, sizeof(pid));
+      memcpy(view + sizeof(DWORD), text, piece);
+      view[sizeof(DWORD) + piece] = 0;
+      text += piece;
+      left -= piece;
+      SetEvent(data_ready);
+    } while (left);
+    ReleaseMutex(mutex);
+  }
+  if (view) UnmapViewOfFile(view);
+  if (data_ready) CloseHandle(data_ready);
+  if (buffer_ready) CloseHandle(buffer_ready);
+  CloseHandle(buffer);
+  return sent;
+}
 EXPORT void WINAPI OutputDebugStringA(LPCSTR s) {
   if (!s) s = "";
   ULONG_PTR arguments[2] = {strlen(s) + 1, (ULONG_PTR)s};
-  /* (whether a debugger took it or not, there is no system-wide DBWIN monitor to hand the text to) */
-  (void)raise_debug_print(DBG_PRINTEXCEPTION_C_, 2, arguments);
+  if (raise_debug_print(DBG_PRINTEXCEPTION_C_, 2, arguments)) return;      /* (a debugger took it) */
+  const DWORD error = GetLastError();      /* (OutputDebugString leaves the last error as it was) */
+  if (!dbwin_monitor_output(s)) {
+    /* (the kernel debugger: in pieces of 511 characters, as Windows) */
+    char piece[512];
+    SIZE_T left = strlen(s);
+    do {
+      const SIZE_T n = left < sizeof(piece) - 1 ? left : sizeof(piece) - 1;
+      memcpy(piece, s, n);
+      piece[n] = 0;
+      DbgPrint("%s", piece);
+      s += n;
+      left -= n;
+    } while (left);
+  }
+  SetLastError(error);
 }
 EXPORT void WINAPI OutputDebugStringW(LPCWSTR s) {
   if (!s) s = L"";
@@ -1779,13 +1849,13 @@ EXPORT DWORD WINAPI QueueUserAPC(void (WINAPI *function)(ULONG_PTR), HANDLE thre
   if (!NT_SUCCESS(status)) { fail_nt(status); return 0; }
   return 1;
 }
-/* QueueUserAPC2: flags 0 is QueueUserAPC; 1 (special user APC) runs in the thread at once - here, in the calling thread, when that is the target, and otherwise as an ordinary one. */
-EXPORT DWORD WINAPI GetThreadId(HANDLE thread);
-EXPORT DWORD WINAPI GetCurrentThreadId(void);
+/* QueueUserAPC2: NtQueueApcThreadEx2 with the QUEUE_USER_APC_FLAGS - QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC (1: the kernel delivers it at the thread's next
+ * return to user mode or while it runs, alertable or not; ERROR_NOT_SUPPORTED in a 32-bit program, as on Windows) and QUEUE_USER_APC_CALLBACK_DATA_CONTEXT
+ * (0x10000: the function gets an APC_CALLBACK_DATA, whose Parameter is `parameter`, in place of it). */
 EXPORT BOOL WINAPI QueueUserAPC2(void (WINAPI *function)(ULONG_PTR), HANDLE thread, ULONG_PTR parameter, DWORD flags) {
-  if (flags > 1) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
-  if (!QueueUserAPC(function, thread, parameter)) return FALSE;
-  if ((flags & 1) && (thread == (HANDLE)(LONG_PTR)-2 || GetThreadId(thread) == GetCurrentThreadId())) NtTestAlert();
+  if (!function) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+  const NTSTATUS status = NtQueueApcThreadEx2(thread, NULL, flags, (PVOID)apc_function, (ULONG_PTR)function, parameter, 0);
+  if (!NT_SUCCESS(status)) { fail_nt(status); return FALSE; }
   return TRUE;
 }
 static int device_type(HANDLE h);
@@ -2909,7 +2979,12 @@ EXPORT BOOL WINAPI SystemTimeToFileTime(const SYSTEMTIME *st, LPFILETIME ft) {
 EXPORT void WINAPI GetSystemTime(LPSYSTEMTIME st) { FILETIME ft; GetSystemTimeAsFileTime(&ft); FileTimeToSystemTime(&ft, st); }
 /* Exception handling lives in ntdll.dll (src/Windows/ntdll/except.inc); kernel32 gives programs the names they know. RtlUnwindEx, RtlVirtualUnwind and the others
  * are forwarded to ntdll by kernel32.def. */
-EXPORT LPTOP_LEVEL_EXCEPTION_FILTER WINAPI SetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_FILTER filter) { return RtlSetUnhandledExceptionFilter(filter); }
+/* The top-level filter is kernel32's (Windows' BasepCurrentTopLevelFilter), which UnhandledExceptionFilter calls; ntdll's own filter (RtlSetUnhandledExceptionFilter) is
+ * UnhandledExceptionFilter itself, set when kernel32 loads. A program that sets both (a CRT the first, a test the second) has each where Windows keeps it. */
+static LPTOP_LEVEL_EXCEPTION_FILTER g_top_level_filter;
+EXPORT LPTOP_LEVEL_EXCEPTION_FILTER WINAPI SetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_FILTER filter) {
+  return __atomic_exchange_n(&g_top_level_filter, filter, __ATOMIC_SEQ_CST);
+}
 /* The post-mortem debugger of HKLM\Software\Microsoft\Windows NT\CurrentVersion\AeDebug: when the crashed program has no debugger and the key's Debugger value names one
  * (and Auto is not 0), it is started with the process id and an event (inheritable) in place of the two %ld, and the crashed program waits until the debugger has
  * attached and set the event, or has exited. TRUE: it attached (the exception then goes to it as a second chance). */
@@ -2981,8 +3056,7 @@ static BOOL start_ae_debugger(void) {
   return attached;
 }
 EXPORT LONG WINAPI UnhandledExceptionFilter(PEXCEPTION_POINTERS info) {
-  LPTOP_LEVEL_EXCEPTION_FILTER filter = RtlSetUnhandledExceptionFilter(NULL);      /* (read it, put it back) */
-  RtlSetUnhandledExceptionFilter(filter);
+  const LPTOP_LEVEL_EXCEPTION_FILTER filter = __atomic_load_n(&g_top_level_filter, __ATOMIC_ACQUIRE);
   if (info && info->ExceptionRecord && (info->ExceptionRecord->ExceptionFlags & EXCEPTION_NESTED_CALL)) return EXCEPTION_CONTINUE_SEARCH;
   ULONG_PTR port = 0;
   NtQueryInformationProcess(NtCurrentProcess(), 7 /* ProcessDebugPort */, &port, sizeof(port), NULL);
@@ -4926,7 +5000,7 @@ EXPORT BOOL WINAPI SetSearchPathMode(DWORD flags) {
 
 BOOL WINAPI DllMain(HANDLE module, DWORD reason, PVOID reserved) {
   (void)module; (void)reserved;
-  if (reason == DLL_PROCESS_ATTACH) RtlTcosSetUnhandledExceptionHook(UnhandledExceptionFilter);      /* (what runs when nothing handled an exception) */
+  if (reason == DLL_PROCESS_ATTACH) RtlSetUnhandledExceptionFilter(UnhandledExceptionFilter);      /* (what runs when nothing handled an exception) */
   return TRUE;
 }
 

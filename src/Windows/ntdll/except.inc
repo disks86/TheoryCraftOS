@@ -38,16 +38,9 @@ typedef struct { BYTE VersionFlags, SizeOfProlog, CountOfCodes, FrameRegOffset; 
 typedef EXCEPTION_DISPOSITION (*LANGUAGE_HANDLER)(EXCEPTION_RECORD *, PVOID, CONTEXT *, DISPATCHER_CONTEXT *);
 typedef LONG (NTAPI *VECTORED_HANDLER)(PEXCEPTION_POINTERS);
 
-/* NtContinue(Context, TestAlert): the stub is a wrapped one - with TestAlert the APCs queued for the thread run first (as NtTestAlert), then the kernel loads the
- * CONTEXT. */
-NT_SERVICE_RAW(NtContinue);
-NT_SERVICE_WRAPPED(NtContinue);
-NTSTATUS NTAPI RawNtContinue(CONTEXT *, BOOLEAN);
-NTSTATUS NTAPI TcosWrappedNtContinue(CONTEXT *context, BOOLEAN test_alert) {
-  if (test_alert) run_apcs();
-  return RawNtContinue(context, FALSE);
-}
-__asm__(".text\n.globl RawNtRaiseException\nRawNtRaiseException:\n mov %rcx, %r10\n mov $" _STR(NT_SERVICE_NtRaiseException) ", %eax\n syscall\n ret\n");
+/* NtContinue(Context, TestAlert): the kernel loads the CONTEXT; with TestAlert it delivers the thread's user APCs from there first (KiUserApcDispatcher). */
+NT_SERVICE(NtContinue);
+/* (RawNtRaiseException: the raw stub inside the wrapped NtRaiseException, see NT_SERVICE_WRAPPED) */
 IMPORT NTSTATUS NTAPI NtContinue(CONTEXT *, BOOLEAN);
 IMPORT NTSTATUS NTAPI RawNtRaiseException(EXCEPTION_RECORD *, CONTEXT *, BOOLEAN);
 
@@ -520,10 +513,9 @@ EXPORT void NTAPI RtlRestoreContext(CONTEXT *context, EXCEPTION_RECORD *record) 
 /* ---- vectored handlers and the top-level filter ----------------------------------------------------------------------------------------------------------- */
 
 #include "vectored.inc"
+/* ntdll's unhandled-exception filter (Windows' RtlpUnhandledExceptionFilter), the filter of the thread's first frame. kernel32 sets it to its UnhandledExceptionFilter when
+ * it loads; the top-level filter of SetUnhandledExceptionFilter is kernel32's own, which UnhandledExceptionFilter calls - a separate value, as on Windows. */
 static LPTOP_LEVEL_EXCEPTION_FILTER g_top_level_filter;
-/* kernel32's UnhandledExceptionFilter (which calls the top-level filter and starts the AeDebug debugger) takes the place of the bare top-level filter once it is loaded. */
-static LONG (WINAPI *g_unhandled_hook)(PEXCEPTION_POINTERS);
-EXPORT void NTAPI RtlTcosSetUnhandledExceptionHook(LONG (WINAPI *hook)(PEXCEPTION_POINTERS)) { g_unhandled_hook = hook; }
 EXPORT LPTOP_LEVEL_EXCEPTION_FILTER NTAPI RtlSetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_FILTER filter) {
   LPTOP_LEVEL_EXCEPTION_FILTER old = g_top_level_filter;
   g_top_level_filter = filter;
@@ -712,12 +704,8 @@ static __attribute__((noreturn, noinline)) void unhandled_exception(EXCEPTION_RE
   }
   if (g_init_guard && g_init_guard_teb == NtCurrentTeb()) __builtin_longjmp(g_init_guard, 1);      /* (a library's entry point failed: see call_library_entry) */
   EXCEPTION_POINTERS pointers = {record, context};
-  /* The filter RtlSetUnhandledExceptionFilter set takes the place of kernel32's UnhandledExceptionFilter, as on Windows (where kernel32 sets its own that way). */
-  if (g_top_level_filter) {
-    if (g_top_level_filter(&pointers) == EXCEPTION_CONTINUE_EXECUTION) NtContinue(context, FALSE);
-  } else if (g_unhandled_hook) {
-    if (g_unhandled_hook(&pointers) == EXCEPTION_CONTINUE_EXECUTION) NtContinue(context, FALSE);
-  }
+  /* The filter RtlSetUnhandledExceptionFilter set: kernel32's UnhandledExceptionFilter, unless the program replaced it. */
+  if (g_top_level_filter && g_top_level_filter(&pointers) == EXCEPTION_CONTINUE_EXECUTION) NtContinue(context, FALSE);
   /* Then the debugger's second chance (kernel32's filter leaves it to one that is attached, or that it started post mortem), as on Windows, where the filter is a
    * handler of the thread's first frame. */
   if (debugger_handled(record, context, FALSE)) NtContinue(context, FALSE);

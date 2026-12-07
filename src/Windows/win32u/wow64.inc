@@ -17,7 +17,7 @@
  */
 
 /* win32u.dll for i386: the services whose arguments are structures that a 32-bit program lays out differently (docs/Wow64.md). Included by win32u.c
- * when it is built for i386, after the upcall code.
+ * when it is built for i386.
  *
  * user32.dll and gdi32.dll are the same sources for both widths and hand a service what the program gave them, in the program's layout. The kernel
  * reads and writes the 64-bit layout. For the services below the exported function converts on the way in and on the way out; every other service
@@ -34,13 +34,8 @@ static U wow_service64(U32 number, const U64* arguments) {
   return result;
 }
 
-/* The wait a service may ask for: window procedure calls to make, then the service is continued (TCOS_UPCALL_DUE) or called again (TCOS_DRAIN_RETRY). */
-#define WOW_RUN(result, call)                                                                    \
-  for ((result) = (call);;) {                                                                    \
-    if ((result) == TCOS_UPCALL_DUE) { drain_upcalls(); (result) = NtUserTcosResume(); }         \
-    else if ((result) == TCOS_DRAIN_RETRY) { drain_upcalls(); (result) = (call); }               \
-    else break;                                                                                  \
-  }
+/* A service's call (the window procedures it has to call are called by the kernel from inside it, through user32.dll's KernelCallbackTable). */
+#define WOW_RUN(result, call) ((result) = (call))
 
 /* ---- UNICODE_STRING ------------------------------------------------------------------------------------------------------------------------------------------------ */
 typedef struct { U16 length, maximum; U32 buffer; } String32;
@@ -122,12 +117,9 @@ extern U NtUserCreateWindowEx_raw(U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U
 __attribute__((dllexport)) U NtUserCreateWindowEx(U ex_style, U class_name, U version, U window_name, U style, U x, U y, U cx, U cy, U parent, U menu, U instance, U params, U flags,
                                                   U client_instance, U cls, U ansi) {
   String64 class64, version64, title64;
-  const U64 title = window_name ? ((const String32*)window_name)->buffer : 0;      /* (remembered for the CREATESTRUCT of the creation messages, with the class name) */
-  const int slot = create_context_enter(title, cls);
   U r;
   WOW_RUN(r, NtUserCreateWindowEx_raw(ex_style, string_to_64(&class64, class_name), string_to_64(&version64, version), string_to_64(&title64, window_name), style, x, y, cx, cy,
                                       parent, menu, instance, params, flags, client_instance, cls, ansi));
-  create_context_leave(slot);
   return r;
 }
 
@@ -205,7 +197,7 @@ __attribute__((dllexport)) U NtUserCallMsgFilter(U msg, U code) {
 }
 
 /* ---- a message with a structure, given to the kernel (SendMessage, DefWindowProc) ---------------------------------------------------------------------------------
- * The other direction of message_to_32 above: the program's 32-bit structure becomes the 64-bit one the kernel reads, and what the kernel (or the
+ * The other direction of the conversion user32 makes for a window procedure (user32/callback.inc): the program's 32-bit structure becomes the 64-bit one the kernel reads, and what the kernel (or the
  * window procedure it calls) changed comes back. */
 typedef union { U8 create[80]; U8 pos[48]; struct { U8 rects[48]; U64 pos_pointer; U8 pos[48]; } calc; struct { U64 data; U32 bytes, pad; U64 pointer; } copy; } Message64;
 #define MC_SEND_MESSAGE_TIMEOUT_ 0x2b3u

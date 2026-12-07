@@ -56,6 +56,7 @@ namespace process {
 
 // win32k (src/Process/Win32k) hooks itself in here when install()ed; without it the services of win32k answer STATUS_NOT_IMPLEMENTED.
 uint64_t (*g_win32k_dispatch)(Process&, const SyscallRequest&, bool* handled) = nullptr;
+uint64_t (*g_win32k_callback_return)(Process&, const SyscallRequest&) = nullptr;
 void (*g_win32k_process_exited)(uint64_t pid) = nullptr;
 
 namespace {
@@ -76,12 +77,27 @@ uint32_t nt_query_system_time(Process& process, const SyscallRequest& r) {
 }
 
 // NtContinue(PCONTEXT Context, BOOLEAN TestAlert): the thread goes on with the registers of the CONTEXT (loaded into the CPU by whoever runs the program, see
-// Process::take_context_restore()). Used by ntdll to resume after a handler dealt with an exception.
-uint32_t nt_continue(Process& process, const SyscallRequest& r) {
+// Process::take_context_restore()). Used by ntdll to resume after a handler dealt with an exception, and by KiUserApcDispatcher after an APC. With TestAlert the
+// user APCs queued for the thread are delivered first, from that CONTEXT, as NtTestAlert does (the alert itself is left: Windows' NtContinue does not take it).
+uint32_t continue_with(Process& process, uint64_t context, bool test_alert) {
   uint8_t probe[8];
-  if (!process.read_user(r.args[0], ByteView(probe))) return kStatusAccessViolation;
-  process.request_context_restore(r.args[0]);
+  if (!process.read_user(context, ByteView(probe))) [[unlikely]] return kStatusAccessViolation;
+  process.request_context_restore(context);
+  if (test_alert) process.request_user_apcs();
   return kStatusSuccess;
+}
+uint32_t nt_continue(Process& process, const SyscallRequest& r) { return continue_with(process, r.args[0], (r.args[1] & 0xFF) != 0); }
+
+// NtContinueEx(PCONTEXT Context, PKCONTINUE_ARGUMENT Argument): NtContinue with a KCONTINUE_ARGUMENT (ContinueType, ContinueFlags, Reserved[2]) - or, as on
+// Windows, a BOOLEAN TestAlert in its place when the value is not above 0xFF. KCONTINUE_FLAG_TEST_ALERT (1) is NtContinue's TestAlert; KCONTINUE_FLAG_DELIVER_APC
+// (2) lets the special user APCs still queued be delivered, which every return to user mode does here. (The type - KCONTINUE_UNWIND, _RESUME, _LONGJUMP, _SET -
+// changes nothing for the registers the thread goes on with.)
+uint32_t nt_continue_ex(Process& process, const SyscallRequest& r) {
+  if (r.args[1] <= 0xFF) return continue_with(process, r.args[0], r.args[1] != 0);
+  uint8_t argument[8];
+  if (!process.read_user(r.args[1], ByteView(argument))) [[unlikely]] return kStatusAccessViolation;
+  const uint32_t flags = uint32_t(argument[4]) | uint32_t(argument[5]) << 8 | uint32_t(argument[6]) << 16 | uint32_t(argument[7]) << 24;      // ContinueFlags
+  return continue_with(process, r.args[0], (flags & 1) != 0);
 }
 
 // A wrapped service: the exported name of a service that ntdll.dll implements in C (alone, or doing work of its own around the kernel's service, such as giving
@@ -106,7 +122,7 @@ uint32_t nt_raise_exception_final(Process& process, const SyscallRequest& r) {
     if (!process.runtime()->get_context(process.runtime()->current_thread_id(), &current)) [[unlikely]] return 0xC0000001u;
     uint64_t entry_at = 0;
     if (const uint32_t status = raise_exception_first_chance(process, r.args[0], r.args[1], current, &entry_at)) [[unlikely]] return status;
-    process.request_context_restore(entry_at);
+    process.request_context_restore(entry_at, false, true);
     return kStatusSuccess;
   }
   uint8_t code[4];
@@ -130,7 +146,7 @@ uint32_t nt_close_raising(Process& process, const SyscallRequest& r) {
   info.code = kStatusInvalidHandle;
   uint64_t entry_at = 0;
   if (raise_service_exception(process, current, info, status, &entry_at) != kStatusSuccess) [[unlikely]] return status;
-  process.request_context_restore(entry_at);
+  process.request_context_restore(entry_at, false, true);
   return status;
 }
 
@@ -239,6 +255,10 @@ class WindowsSyscalls final : public ISyscallInterface {
     if (is_wrapped_service(r.number)) return nt_tcos_wrapped(process, r);      // (only on to ntdll's C function: no service of the kernel runs)
     windowsabi::io_reap_if_needed(process);
     const uint64_t result = dispatch_service(process, r);
+    // An alertable wait that ended with STATUS_USER_APC: the APC is delivered as the service returns (Windows' KiDeliverApc on the way out of the wait). (Not for
+    // the window manager's services, whose results are no NTSTATUS - nor NtCallbackReturn, which answers what such a service did.)
+    if (uint32_t(result) == 0xC0u && !(r.number >= kWin32kServiceBase && r.number < kWin32kServiceEnd) && r.number != uint64_t(WindowsSyscallNumber::NtCallbackReturn))
+      process.request_user_apcs(true);
     count_io(process, r, result);
     windowsabi::io_reap_if_needed(process);
     return result;
@@ -304,7 +324,7 @@ class WindowsSyscalls final : public ISyscallInterface {
       case WindowsSyscallNumber::NtGetCurrentProcessorNumber: return process.runtime() ? process.runtime()->current_processor() : 0;
       case WindowsSyscallNumber::NtLoadModule: return windowsabi::nt_load_module(process, r);
       case WindowsSyscallNumber::NtQueueApcThread: return windowsabi::nt_queue_apc_thread(process, r);
-      case WindowsSyscallNumber::NtDequeueApc: return windowsabi::nt_dequeue_apc(process, r);
+      case WindowsSyscallNumber::NtTestAlert: return windowsabi::nt_test_alert(process, r);
       case WindowsSyscallNumber::NtSignalAndWaitForSingleObject: return windowsabi::nt_signal_and_wait(process, r);
       case WindowsSyscallNumber::NtCreateTimer: return windowsabi::nt_create_timer(process, r);
       case WindowsSyscallNumber::NtOpenTimer: return windowsabi::nt_open_timer(process, r);
@@ -322,10 +342,9 @@ class WindowsSyscalls final : public ISyscallInterface {
       case WindowsSyscallNumber::NtMapViewOfSectionEx: return windowsabi::nt_map_view_of_section_ex(process, r);
       case WindowsSyscallNumber::NtUnmapViewOfSection: return windowsabi::nt_unmap_view_of_section(process, r);
       case WindowsSyscallNumber::NtAreMappedFilesTheSame: return windowsabi::nt_are_mapped_files_the_same(process, r);
-      // NtCallbackReturn(Result, ResultLength, Status) ends a user-mode callback of the kernel (KiUserCallbackDispatcher). The window manager here calls window
-      // procedures from user32.dll itself and the kernel never calls into user mode that way, so a thread never has a callback to return from:
-      // STATUS_NO_CALLBACK_ACTIVE, what Windows says outside a callback.
-      case WindowsSyscallNumber::NtCallbackReturn: return 0xC0000258u;
+      // NtCallbackReturn(Result, ResultLength, Status) ends a call of the kernel into user mode (KiUserCallbackDispatcher): the window manager's calls of window
+      // procedures and hooks. STATUS_NO_CALLBACK_ACTIVE outside one, as on Windows.
+      case WindowsSyscallNumber::NtCallbackReturn: return g_win32k_callback_return ? g_win32k_callback_return(process, r) : 0xC0000258u;
       case WindowsSyscallNumber::NtFlushProcessWriteBuffers: if (process.runtime()) process.runtime()->flush_write_buffers(); return 0;
       case WindowsSyscallNumber::NtFlushVirtualMemory: return windowsabi::nt_flush_virtual_memory(process, r);
       case WindowsSyscallNumber::NtLockFile: return windowsabi::nt_lock_file(process, r);
@@ -390,6 +409,7 @@ class WindowsSyscalls final : public ISyscallInterface {
       case WindowsSyscallNumber::NtQuerySystemInformation: return windowsabi::nt_query_system_information(process, r);
       case WindowsSyscallNumber::NtQuerySystemInformationEx: return windowsabi::nt_query_system_information_ex(process, r);
       case WindowsSyscallNumber::NtContinue: return nt_continue(process, r);
+      case WindowsSyscallNumber::NtContinueEx: return nt_continue_ex(process, r);
       case WindowsSyscallNumber::NtCreateThreadEx: return windowsabi::nt_create_thread_ex(process, r);
       case WindowsSyscallNumber::NtTerminateThread: return windowsabi::nt_terminate_thread(process, r);
       case WindowsSyscallNumber::NtWaitForSingleObject: return windowsabi::nt_wait_for_single_object(process, r);

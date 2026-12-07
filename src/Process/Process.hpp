@@ -368,11 +368,37 @@ class Process {
   // CONTEXT that NtContinue asked for (whoever runs the program loads it into the CPU's registers after the call: take_context_restore()).
   uint64_t exception_dispatcher() const { return exception_dispatcher_; }
   void set_exception_dispatcher(uint64_t address) { exception_dispatcher_ = address; }
+  // ntdll's LdrInitializeThunk and ntdll's base (a 64-bit Windows program; 0 = none): where each thread first enters user mode, with the CONTEXT of its start.
+  uint64_t thread_initializer() const { return thread_initializer_; }
+  uint64_t ntdll_base() const { return ntdll_base_; }
+  void set_thread_initializer(uint64_t address, uint64_t ntdll) { thread_initializer_ = address; ntdll_base_ = ntdll; }
+  // ntdll's KiUserApcDispatcher (0 = none: no user APC can be delivered), where the kernel sends a thread to run a user APC (see windowsabi::deliver_user_apcs).
+  uint64_t apc_dispatcher() const { return apc_dispatcher_; }
+  void set_apc_dispatcher(uint64_t address) { apc_dispatcher_ = address; }
+  // ntdll's KiUserCallbackDispatcher (0 = none: the window manager hands its calls of window procedures and hooks to the thread the old way, see docs/win32k/User.md),
+  // where the kernel enters user mode for a call into user32.dll's KernelCallbackTable, as Windows' KeUserModeCallback does.
+  uint64_t callback_dispatcher() const { return callback_dispatcher_; }
+  void set_callback_dispatcher(uint64_t address) { callback_dispatcher_ = address; }
+  // The calling thread may take any user APC as the service returns, not only the special ones: an alertable wait ended with STATUS_USER_APC (`after_wait`: the
+  // service's status is changed to STATUS_SUCCESS if only APCs without a routine were waiting), NtTestAlert, or NtContinue with TestAlert (whoever runs the program
+  // delivers them after the call: take_user_apc_request()).
+  void request_user_apcs(bool after_wait = false) { user_apcs_requested_ = true; user_apcs_after_wait_ = after_wait; }
+  bool take_user_apc_request(bool* after_wait) {
+    *after_wait = user_apcs_after_wait_;
+    const bool requested = user_apcs_requested_;
+    user_apcs_requested_ = user_apcs_after_wait_ = false;
+    return requested;
+  }
   // (`set_context`: NtSetContextThread of the calling thread asked for it, not NtContinue - see trap_at_service_return in Kernel/UserMode.cpp.)
-  void request_context_restore(uint64_t address, bool set_context = false) { context_restore_ = address; context_restore_pending_ = true; context_restore_set_ = set_context; }
-  bool take_context_restore(uint64_t* address, bool* set_context = nullptr) {
+  // (`to_dispatcher`: the CONTEXT sends the thread to one of ntdll's dispatchers - KiUserExceptionDispatcher - as the kernel's own entry into user mode, which the
+  // process's instrumentation callback is told about; NtContinue is not.)
+  void request_context_restore(uint64_t address, bool set_context = false, bool to_dispatcher = false) {
+    context_restore_ = address; context_restore_pending_ = true; context_restore_set_ = set_context; context_restore_dispatch_ = to_dispatcher;
+  }
+  bool take_context_restore(uint64_t* address, bool* set_context = nullptr, bool* to_dispatcher = nullptr) {
     *address = context_restore_;
     if (set_context) *set_context = context_restore_set_;
+    if (to_dispatcher) *to_dispatcher = context_restore_dispatch_;
     const bool p = context_restore_pending_;
     context_restore_pending_ = false;
     return p;
@@ -380,6 +406,11 @@ class Process {
   // A wrapped service (kWindowsWrappedServiceFlag): the thread goes on at `address` instead of after the call, with RCX = R10 (its first argument again) and the other registers as they were
   // (whoever runs the program applies it after the call: take_resume_at()).
   void request_resume_at(uint64_t address) { resume_at_ = address; resume_pending_ = true; }
+  // ProcessInstrumentationCallback (NtSetInformationProcess, a 64-bit Windows process): where each of the process's threads goes when the kernel returns to user
+  // mode - from a system service that started while it was set, into a dispatcher (KiUserExceptionDispatcher), or after NtSetContextThread of the thread itself
+  // - with R10 the address it would have gone to; 0 = none. Read without the process lock by the kernel's way back to user mode.
+  uint64_t instrumentation_callback() const { return __atomic_load_n(&instrumentation_callback_, __ATOMIC_ACQUIRE); }
+  void set_instrumentation_callback(uint64_t address) { __atomic_store_n(&instrumentation_callback_, address, __ATOMIC_RELEASE); }
   bool take_resume_at(uint64_t* address) { *address = resume_at_; const bool p = resume_pending_; resume_pending_ = false; return p; }
 
   // --- threads (Windows). The table lives here; the runtime starts the CPU's threads. Google Chrome's browser process alone runs more than 64 at once
@@ -401,6 +432,8 @@ class Process {
     static constexpr uint32_t kMaxApcs = 32;
     Apc apcs[kMaxApcs];
     uint32_t apc_count = 0;
+    // Whether a special user APC is queued: read without the process lock by the clock tick, which interrupts a thread running in user mode to deliver it.
+    bool special_apc_queued = false;
     bool alerted = false;                             // NtAlertThreadByThreadId was called and NtWaitForAlertByThreadId has not taken it yet (WaitOnAddress)
     uint64_t start_address = 0;                       // where the thread began (the start routine), 0 if not known
     uint32_t completion_port = 0;                     // the I/O completion port object the thread took a packet from last (while it is associated with one, its packets go before its APCs)
@@ -459,8 +492,19 @@ class Process {
   static bool queue_apc(ThreadRecord& t, const ThreadRecord::Apc& apc) {
     if (t.apc_count >= ThreadRecord::kMaxApcs) [[unlikely]] return false;
     t.apcs[t.apc_count++] = apc;
+    note_special_apcs(t);
     return true;
   }
+  static void note_special_apcs(ThreadRecord& t) {
+    bool special = false;
+    for (uint32_t i = 0; i < t.apc_count; ++i) special |= (t.apcs[i].flags & ThreadRecord::kApcSpecial) != 0;
+    if (special == t.special_apc_queued) return;
+    __atomic_store_n(&t.special_apc_queued, special, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&special_apc_threads_, special ? 1u : uint32_t(-1), __ATOMIC_RELEASE);
+  }
+  static bool special_apc_queued(const ThreadRecord& t) { return __atomic_load_n(&t.special_apc_queued, __ATOMIC_ACQUIRE); }
+  // Whether any thread of any program has a special user APC queued: what the clock tick looks at before it looks for the thread's record.
+  static bool any_special_apc_queued() { return __atomic_load_n(&special_apc_threads_, __ATOMIC_ACQUIRE) != 0; }
   // The APC that runs next: the oldest special user APC (they go before the others, as on Windows), else the oldest (none with `special_only`).
   static bool take_apc(ThreadRecord& t, ThreadRecord::Apc* out, bool special_only = false) {
     uint32_t at = t.apc_count;
@@ -472,6 +516,7 @@ class Process {
     *out = t.apcs[at];
     for (uint32_t i = at + 1; i < t.apc_count; ++i) t.apcs[i - 1] = t.apcs[i];
     --t.apc_count;
+    note_special_apcs(t);
     return true;
   }
   // An APC that was taken goes back to the front of the queue (it could not be handed to the thread).
@@ -480,6 +525,7 @@ class Process {
     for (uint32_t i = t.apc_count; i > 0; --i) t.apcs[i] = t.apcs[i - 1];
     t.apcs[0] = apc;
     ++t.apc_count;
+    note_special_apcs(t);
   }
   // The threads that have started and not ended, for the process lists.
   uint32_t thread_snapshot(uint64_t* ids, uint64_t* starts, int32_t* priorities, uint32_t capacity) const;
@@ -570,8 +616,14 @@ class Process {
   uint64_t fs_base_ = 0, gs_base_ = 0;
   bool fs_changed_ = false, gs_changed_ = false;
   uint64_t exception_dispatcher_ = 0, context_restore_ = 0;
-  bool context_restore_pending_ = false, context_restore_set_ = false;
+  bool context_restore_pending_ = false, context_restore_set_ = false, context_restore_dispatch_ = false;
+  uint64_t apc_dispatcher_ = 0;
+  uint64_t callback_dispatcher_ = 0;
+  static inline uint32_t special_apc_threads_ = 0;
+  bool user_apcs_requested_ = false, user_apcs_after_wait_ = false;
   uint64_t resume_at_ = 0;
+  uint64_t instrumentation_callback_ = 0;
+  uint64_t thread_initializer_ = 0, ntdll_base_ = 0;
   bool resume_pending_ = false;
   AddressSpace* space_ = nullptr;
   uint64_t heap_start_ = 0, heap_break_ = 0, mmap_cursor_ = 0x00007F0000000000ull;

@@ -26,8 +26,6 @@ EXPORT void NTAPI RtlExitUserThread(NTSTATUS);
 
 #include "vectored.inc"
 static LPTOP_LEVEL_EXCEPTION_FILTER g_unhandled_filter;
-static LONG (WINAPI *g_unhandled_hook)(PEXCEPTION_POINTERS);
-EXPORT void NTAPI RtlTcosSetUnhandledExceptionHook(LONG (WINAPI *hook)(PEXCEPTION_POINTERS)) { g_unhandled_hook = hook; }
 EXPORT LPTOP_LEVEL_EXCEPTION_FILTER NTAPI RtlSetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_FILTER filter) {
   const LPTOP_LEVEL_EXCEPTION_FILTER old = g_unhandled_filter;
   g_unhandled_filter = filter;
@@ -53,18 +51,27 @@ EXPORT PVOID NTAPI RtlPcToFileHeader(PVOID pc, PVOID *base) {
  * widens the record for the debugger and reads the i386 CONTEXT, as it does for the 64-bit layout (src/Process/WindowsDebug.cpp). */
 static BOOL debugger_handled(EXCEPTION_RECORD *record, CONTEXT *context, BOOLEAN first_chance) {
   if (!NtCurrentPeb()->BeingDebugged) return FALSE;
-  CONTEXT seen = *context;      /* (the debugger's changes take effect if it continues the thread, not for the handlers if it passes the exception on) */
-  const NTSTATUS answer = NtTcosDebugException(record, first_chance, &seen);
+  /* The debugger reads (GetThreadContext) and may change a copy of the context, with its CONTEXT_EX and XSTATE where it has them: what it sets takes effect if it
+   * continues the thread (it goes on from the copy here), not for the handlers if it passes the exception on - as on Windows. The copy keeps the context's place
+   * within 64 bytes, so that its XSTATE stays aligned. A context without its extended part in the copy does not say CONTEXT_XSTATE: NtContinue would read an
+   * XSTATE from whatever follows it (as except.inc does for x64). */
+  BYTE buffer[sizeof(CONTEXT) + 0x20 + 64 + 3072 + 64] __attribute__((aligned(64)));
+  ULONG length = sizeof(CONTEXT);
+  const ULONG all_length = ((const ULONG *)(context + 1))[1];      /* CONTEXT_EX.All.Length: from the CONTEXT to the end of the XSTATE */
+  if ((context->ContextFlags & 0x40 /* CONTEXT_XSTATE */) && all_length >= sizeof(CONTEXT) && all_length <= sizeof(buffer) - 64) length = all_length;
+  CONTEXT *seen = (CONTEXT *)(buffer + ((ULONG_PTR)context & 63));
+  memcpy(seen, context, length);
+  if (length == sizeof(CONTEXT)) seen->ContextFlags &= ~(DWORD)0x40;
+  const NTSTATUS answer = NtTcosDebugException(record, first_chance, seen);
   if (answer != (NTSTATUS)0x00010002 /* DBG_CONTINUE */ && answer != (NTSTATUS)0x00010001 /* DBG_EXCEPTION_HANDLED */) return FALSE;
-  NtContinue(&seen, FALSE);
+  NtContinue(seen, FALSE);
   return TRUE;
 }
 #define TEB_REMOTE_BREAK32(teb) (*(TEB_RAW(teb) + 0x1668))      /* set in the thread DbgUiIssueRemoteBreakin makes, and around the program's first breakpoint */
 
 /* ---- the services that take a CONTEXT: the kernel reads and writes the i386 layout for a 32-bit program (src/Process/WindowsException.cpp) ---------- */
 EXPORT NTSTATUS NTAPI NtContinue(CONTEXT *context, BOOLEAN test_alert) {
-  if (test_alert) run_apcs();      /* (TestAlert: the APCs queued for the thread run first, as NtTestAlert) */
-  const ULONG64 v[4] = {WOW_POINTER(context), 0, 0, 0};
+  const ULONG64 v[4] = {WOW_POINTER(context), test_alert, 0, 0};      /* (TestAlert: the kernel delivers the thread's APCs from the CONTEXT first) */
   return wow_service(NT_SERVICE_NtContinue, v);
 }
 EXPORT NTSTATUS NTAPI NtGetContextThread(HANDLE thread, CONTEXT *context) {
@@ -227,12 +234,8 @@ static __attribute__((noreturn, noinline)) void unhandled_exception(EXCEPTION_RE
     NtContinue(context, FALSE);
   }
   EXCEPTION_POINTERS pointers = {record, context};
-  /* The filter RtlSetUnhandledExceptionFilter set takes the place of kernel32's UnhandledExceptionFilter, as on Windows (where kernel32 sets its own that way). */
-  if (g_unhandled_filter) {
-    if (g_unhandled_filter(&pointers) == EXCEPTION_CONTINUE_EXECUTION) NtContinue(context, FALSE);
-  } else if (g_unhandled_hook) {
-    if (g_unhandled_hook(&pointers) == EXCEPTION_CONTINUE_EXECUTION) NtContinue(context, FALSE);
-  }
+  /* The filter RtlSetUnhandledExceptionFilter set: kernel32's UnhandledExceptionFilter, unless the program replaced it (kernel32's top-level filter is its own). */
+  if (g_unhandled_filter && g_unhandled_filter(&pointers) == EXCEPTION_CONTINUE_EXECUTION) NtContinue(context, FALSE);
   /* Then the debugger's second chance, as on Windows (kernel32's filter leaves it to one that is attached) */
   if (debugger_handled(record, context, FALSE)) NtContinue(context, FALSE);
   raise_exception_final(record, context);

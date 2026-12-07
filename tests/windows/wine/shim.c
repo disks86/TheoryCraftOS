@@ -29,3 +29,16 @@ const char * __cdecl __wine_dbg_strdup( const char *str ) { return strdup( str )
 int __cdecl __wine_dbg_output( const char *str ) { return fputs( str, stderr ); }
 unsigned char __cdecl __wine_dbg_get_channel_flags( struct __wine_debug_channel *channel ) { return 0; }
 int __cdecl __wine_dbg_header( enum __wine_debug_class cls, struct __wine_debug_channel *channel, const char *function ) { return -1; }
+
+/* mingw-w64's startup code (crt2.o) wraps the program in an SEH scope whose filter is _gnu_exception_handler, and makes that the top-level filter too
+ * (SetUnhandledExceptionFilter). That filter maps faults to signal() handlers and continues EXCEPTION_INVALID_HANDLE and EXCEPTION_DATATYPE_MISALIGNMENT
+ * outright, so such an exception would never reach the filters a test sets (ntdll's exception test raises EXCEPTION_INVALID_HANDLE and checks that
+ * RtlSetUnhandledExceptionFilter's filter sees it). Wine builds its tests - on Windows too - with its own startup code (winecrt0), which has no filter
+ * at all; these two definitions, linked before libmingw32.a, take the place of crt_handler.o's and give the programs that behaviour: every exception
+ * goes on to the next handler, and the top-level filter is the one that was there before (the previous filter, as _gnu_exception_handler's own
+ * fallback calls it). */
+LPTOP_LEVEL_EXCEPTION_FILTER __mingw_oldexcpt_handler;
+LONG CALLBACK _gnu_exception_handler( EXCEPTION_POINTERS *info )
+{
+    return __mingw_oldexcpt_handler ? __mingw_oldexcpt_handler( info ) : EXCEPTION_CONTINUE_SEARCH;
+}

@@ -43,7 +43,11 @@ uint32_t nt_queue_apc_thread(Process& p, const SyscallRequest& r);
 // NtQueueApcThreadEx(Thread, ReserveHandle, Routine, A1, A2, A3) and NtQueueApcThreadEx2(Thread, ReserveHandle, Flags, Routine, A1, A2, A3): the reserve handle is 0, a flag value
 // or a reserve object (allocated with NtAllocateReserveObject) that is in use until the APC has run.
 uint32_t nt_queue_apc_thread_ex(Process& p, const SyscallRequest& r, bool with_flags);
-uint32_t nt_dequeue_apc(Process& p, const SyscallRequest& r);
+uint32_t nt_test_alert(Process& p, const SyscallRequest& r);
+// The calling thread (`thread_id`) goes back to user mode with the registers `*at`: a user APC queued for it is delivered there - a special one always, any with
+// `any` (an alertable wait that ended with STATUS_USER_APC: `after_wait`, NtTestAlert, NtContinue with TestAlert). True if `*at` now enters ntdll's
+// KiUserApcDispatcher. The program's lock is held.
+bool deliver_user_apc(Process& p, uint64_t thread_id, X86Context* at, bool any, bool after_wait);
 uint32_t nt_open_thread(Process& p, const SyscallRequest& r);
 uint32_t nt_get_next_thread(Process& p, const SyscallRequest& r);
 uint32_t nt_set_information_thread(Process& p, const SyscallRequest& r);

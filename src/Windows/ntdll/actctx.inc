@@ -1147,14 +1147,113 @@ static BYTE *act_read_file(const WCHAR *dos_path, SIZE_T *size) {
 }
 
 
-/* The assemblies the system itself provides (Windows keeps them in WinSxS): the manifests are part of this library. A request is met by the one with the same name and
- * key whose version has the same major and minor numbers and is not older. */
+/* The system's assembly store, C:\Windows\WinSxS: each assembly is a manifest WinSxS\manifests\<directory name>.manifest and its files in WinSxS\<directory name>, where the
+ * directory name is arch_name_token_version_language_hash (lower case; "none" for no language). A request is met by the assembly of the same architecture (the process's
+ * own for "*"), name, key and language whose version has the same major and minor numbers and is the newest that is not older than the one asked for (Windows' and Wine's
+ * rule). The assembly's directory name is that of its manifest file. SXS_ASSEMBLY_NOT_FOUND if the store has none. */
 /* (the system's own assemblies are of the kind of program this library serves: a 32-bit program's manifest names them for x86) */
 #ifdef __i386__
 #define ASM_ARCH "x86"
 #else
 #define ASM_ARCH "amd64"
 #endif
+#define ACT_STORE L"C:\\Windows\\WinSxS\\manifests\\"
+static int act_store_part(const WCHAR **at, const WCHAR *end, const WCHAR *text) {      /* "text_" at *at, any case: skipped */
+  const SIZE_T n = wcslen(text);
+  if ((SIZE_T)(end - *at) <= n || (*at)[n] != '_' || RtlCompareUnicodeStrings(*at, n, text, n, TRUE) != 0) return 0;
+  *at += n + 1;
+  return 1;
+}
+static NTSTATUS act_load_store(ActBuild *b, const ActIdentity *want) {
+  if (!want->name || !want->token || !want->token[0] || want->token[0] == '*') return SXS_ASSEMBLY_NOT_FOUND;      /* (only shared assemblies, which have a key, are there) */
+  const WCHAR *arch = want->arch && want->arch[0] != '*' ? want->arch : L"" ASM_ARCH;
+  const WCHAR *language = want->language && want->language[0] && want->language[0] != '*' ? want->language : L"none";
+  UNICODE_STRING nt = { 0 };
+  if (!RtlDosPathNameToNtPathName_U(ACT_STORE, &nt, NULL, NULL)) return SXS_ASSEMBLY_NOT_FOUND;
+  OBJECT_ATTRIBUTES oa = { sizeof(oa), NULL, &nt, 0x40 /* OBJ_CASE_INSENSITIVE */, NULL, NULL };
+  IO_STATUS_BLOCK iosb;
+  HANDLE dir = NULL;
+  NTSTATUS s = NtCreateFile(&dir, 0x00100001u /* FILE_LIST_DIRECTORY | SYNCHRONIZE */, &oa, &iosb, NULL, 0, 7, 1 /* FILE_OPEN */,
+                            0x21 /* FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT */, NULL, 0);
+  RtlFreeHeap(process_heap(), 0, nt.Buffer);
+  if (!NT_SUCCESS(s)) return SXS_ASSEMBLY_NOT_FOUND;
+  WCHAR best[200];
+  WORD best_ver[4] = { 0 };
+  int found = 0;
+  BYTE *buffer = act_alloc(8192);
+  if (!buffer) { NtClose(dir); return SXS_CANT_GEN_ACTCTX; }
+  for (BOOLEAN restart = TRUE;; restart = FALSE) {
+    s = NtQueryDirectoryFile(dir, NULL, NULL, NULL, &iosb, buffer, 8192, 12 /* FileNamesInformation */, FALSE, NULL, restart);
+    if (!NT_SUCCESS(s)) break;
+    for (ULONG at = 0;;) {
+      ULONG next, name_bytes;
+      if (at > 8192 - 12) break;
+      memcpy(&next, buffer + at, 4);
+      memcpy(&name_bytes, buffer + at + 8, 4);
+      if (name_bytes > 8192 - 12 - at) break;
+      const SIZE_T chars = name_bytes / 2;
+      WCHAR file[200];
+      if (chars < sizeof(file) / 2) {
+        memcpy(file, buffer + at + 12, chars * 2);
+        file[chars] = 0;
+        const WCHAR *p = file, *end = file + chars;
+        static const WCHAR kExt[] = L".manifest";
+        WORD ver[4];
+        WCHAR version[48];
+        int ok = chars > 9 && RtlCompareUnicodeStrings(end - 9, 9, kExt, 9, TRUE) == 0;
+        if (ok) end -= 9;
+        ok = ok && act_store_part(&p, end, arch) && act_store_part(&p, end, want->name) && act_store_part(&p, end, want->token);
+        SIZE_T vn = 0;
+        while (ok && p + vn < end && p[vn] != '_') ++vn;
+        ok = ok && vn > 0 && vn < sizeof(version) / 2 && p + vn < end;
+        if (ok) { memcpy(version, p, vn * 2); version[vn] = 0; p += vn + 1; ok = act_parse_version(version, ver); }
+        ok = ok && act_store_part(&p, end, language) && p < end;      /* (and the hash, which is not looked at) */
+        ok = ok && ver[0] == want->ver[0] && ver[1] == want->ver[1] &&
+             (!want->version || ver[2] > want->ver[2] || (ver[2] == want->ver[2] && ver[3] >= want->ver[3]));
+        if (ok && (!found || ver[2] > best_ver[2] || (ver[2] == best_ver[2] && ver[3] > best_ver[3]))) {
+          memcpy(best, file, (chars + 1) * 2);
+          memcpy(best_ver, ver, sizeof(ver));
+          found = 1;
+        }
+      }
+      if (!next) break;
+      at += next;
+    }
+  }
+  act_free(buffer);
+  NtClose(dir);
+  if (!found) return SXS_ASSEMBLY_NOT_FOUND;
+  WCHAR path[260];
+  if (wcslen(ACT_STORE) + wcslen(best) >= sizeof(path) / 2) return SXS_ASSEMBLY_NOT_FOUND;
+  wcscpy(path, ACT_STORE);
+  wcscat(path, best);
+  SIZE_T size = 0;
+  BYTE *data = act_read_file(path, &size);
+  if (!data) return SXS_ASSEMBLY_NOT_FOUND;
+  XNode *root = xml_parse(data, size);
+  act_free(data);
+  if (!root) return SXS_CANT_GEN_ACTCTX;
+  ActIdentity found_id = *want;      /* (the manifest must be the assembly its name says, at the version found) */
+  memcpy(found_id.ver, best_ver, sizeof(best_ver));
+  found_id.arch = (WCHAR *)arch;
+  const ULONG index = b->ctx->assemblies.count;
+  b->depth++;
+  s = act_add_manifest(b, root, path, 0, &found_id);
+  b->depth--;
+  xml_free(root);
+  if (!s && b->ctx->assemblies.count > index) {      /* its files are in the folder of the manifest's name */
+    ActAssembly *a = act_vec_at(&b->ctx->assemblies, index);
+    const SIZE_T n = wcslen(best) - 9;
+    WCHAR *dir_name = act_wdup(best, n);
+    if (!dir_name) return SXS_CANT_GEN_ACTCTX;
+    act_free(a->dir_name);
+    a->dir_name = dir_name;
+  }
+  return s;
+}
+
+/* The assemblies of the system that are libraries of System32 here and have no folder in the store (Common Controls 6 is comctl32.dll, GDI+ gdiplus.dll): their
+ * manifests are part of this library. A request is met by the one with the same name and key whose version has the same major and minor numbers and is not older. */
 #define ASM_HEAD "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\"><assemblyIdentity type=\"win32\" name=\""
 #define WC(n) "<windowClass>" n "</windowClass>"
 #define VWC(n) "<windowClass versioned=\"yes\">" n "</windowClass>"
@@ -1167,8 +1266,6 @@ static const char *const g_builtin_assemblies[] = {
   "</file></assembly>",
   ASM_HEAD "Microsoft.Windows.GdiPlus\" version=\"1.0.10586.0\" processorArchitecture=\"" ASM_ARCH "\" publicKeyToken=\"6595b64144ccf1df\"/><file name=\"gdiplus.dll\"/></assembly>",
   ASM_HEAD "Microsoft.Windows.GdiPlus\" version=\"1.1.10586.0\" processorArchitecture=\"" ASM_ARCH "\" publicKeyToken=\"6595b64144ccf1df\"/><file name=\"gdiplus.dll\"/></assembly>",
-  ASM_HEAD "Microsoft.VC80.CRT\" version=\"8.0.50727.9999\" processorArchitecture=\"" ASM_ARCH "\" publicKeyToken=\"1fc8b3b9a1e18e3b\"/><file name=\"msvcr80.dll\"/><file name=\"msvcp80.dll\"/><file name=\"msvcm80.dll\"/></assembly>",
-  ASM_HEAD "Microsoft.VC90.CRT\" version=\"9.0.30729.9999\" processorArchitecture=\"" ASM_ARCH "\" publicKeyToken=\"1fc8b3b9a1e18e3b\"/><file name=\"msvcr90.dll\"/><file name=\"msvcp90.dll\"/><file name=\"msvcm90.dll\"/></assembly>",
 };
 
 static NTSTATUS act_load_builtin(ActBuild *b, const ActIdentity *want) {
@@ -1287,7 +1384,8 @@ static NTSTATUS act_load_dependencies(ActBuild *b, ULONG assembly_index, const X
       }
       NTSTATUS status = have ? STATUS_SUCCESS : SXS_CANT_GEN_ACTCTX;
       if (!have && b->depth < 8) status = act_probe_assembly(b, &want);
-      if (status && !have) status = act_load_builtin(b, &want);
+      if (status && !have) status = act_load_store(b, &want);
+      if (status == SXS_ASSEMBLY_NOT_FOUND && !have) status = act_load_builtin(b, &want);
       act_identity_free(&want);
       if (status && !may_bind_later) return status;
     }

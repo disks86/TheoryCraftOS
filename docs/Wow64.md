@@ -158,8 +158,11 @@ msvcrt (48 in the 64-bit one), and one that `fopen` makes is followed by a criti
   both widths and hand a service what the program gave them, so **the structures with handles or pointers in them are converted in the 32-bit
   win32u.dll** (src/Windows/win32u/wow64.inc): `UNICODE_STRING`, `WNDCLASSEX`, `MSG`, `PAINTSTRUCT`, `GUITHREADINFO`, the parameter blocks of
   `NtUserCallHwndParam`, the window list of `NtUserBuildHwndList`, and the structures of the messages that carry one (`CREATESTRUCT`,
-  `WINDOWPOS`, `NCCALCSIZE_PARAMS`, `COPYDATASTRUCT`) in both directions: when the kernel has a window procedure called, and when the program
-  sends such a message or passes it to `DefWindowProc`. And the rest of the window system: menus (`MENUITEMINFO`, `MENUINFO`), icons and cursors
+  `WINDOWPOS`, `NCCALCSIZE_PARAMS`, `COPYDATASTRUCT`) when the program sends such a message or passes it to `DefWindowProc` (when the kernel calls a
+  window procedure, the 32-bit user32.dll converts them around the call: src/Windows/user32/callback.inc). The kernel calls window procedures, hooks
+  and timer procedures by entering the 32-bit ntdll's `KiUserCallbackDispatcher` with the stack WoW64 gives it on Windows (the return address into
+  win32u.dll, ApiNumber, InputBuffer, Length, two zeros, the service's stack pointer, then the input; docs/win32k/User.md), and the call ends with
+  the 32-bit `NtCallbackReturn`. And the rest of the window system: menus (`MENUITEMINFO`, `MENUINFO`), icons and cursors
   (`ICONINFO`, `CURSORINFO`, the frames of a cursor being made), the clipboard's blocks, the lists of keyboard layouts and input contexts, raw
   input (`RAWINPUTDEVICE`, `RAWINPUTDEVICELIST`, `RAWINPUTHEADER`), `INPUT` of `SendInput`, `TRACKMOUSEEVENT`, the pointer-sized actions of
   `SystemParametersInfo`, the device names of the display services, and `OBJECT_ATTRIBUTES` of window stations and desktops.
@@ -183,8 +186,15 @@ msvcrt (48 in the 64-bit one), and one that `fopen` makes is followed by a criti
   service, and the classes of `NtSetInformationFile` that name a file - a rename or a hard link carries a handle before the name - or a
   completion port). An I/O status
   block is the one structure the kernel writes in the caller's layout, because it may be written long after the call.
-- **Start-up**: `RtlUserThreadStart` first makes the 32-bit PEB, process parameters and loader lists from the 64-bit ones the kernel wrote
-  (`wow64_start_process`), then goes on as in a 64-bit program. A later thread's `TcosThreadStart` points its 32-bit TEB at that PEB.
+- **Start-up**: every thread enters the 32-bit ntdll's `LdrInitializeThunk(CONTEXT *, ntdll base)` first, with the `CONTEXT` of its start below
+  its stack (Kernel/UserMode.cpp, `enter_thread_initializer`); it goes on with `NtContinue(context, TRUE)`, so APCs queued before the thread ran
+  are delivered before its start routine. `RtlUserThreadStart` first makes the 32-bit PEB, process parameters and loader lists from the 64-bit
+  ones the kernel wrote (`wow64_start_process`), then goes on as in a 64-bit program. A later thread's `TcosThreadStart` points its 32-bit TEB at
+  that PEB.
+- **User APCs**: the kernel delivers them as on Windows, into the 32-bit ntdll's `KiUserApcDispatcher`, with Windows' i386 frame on the stack: the
+  routine, its three arguments, the TestAlert for `NtContinue`, the i386 `CONTEXT` the thread goes on from, its `CONTEXT_EX` and the
+  `APC_CALLBACK_DATA` (src/Process/WindowsException.cpp, `dispatch_user_apc`). Special user APCs are refused with `STATUS_NOT_SUPPORTED`, as
+  Windows refuses them to a WoW64 thread.
 - The functions are exported by their plain names (`--kill-at`); a library that imports them links against an import library made from the
   decorated names (`dlltool -k`).
 - **Exceptions** (src/Windows/ntdll/except32.inc) are the i386 mechanism, which is not the x64 one: a function with a handler links a record on its

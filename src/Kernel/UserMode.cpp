@@ -395,6 +395,74 @@ bool kill_pending(Task* task) {
   return false;
 }
 
+// ProcessInstrumentationCallback of a 64-bit Windows program: the thread enters user mode at the process's callback instead of at frame->rip, which it finds
+// in R10 (the callback ends with a jump there). `service`: the way back from a system service, which on Windows is SYSRET, whose RCX is the address the thread
+// goes on at - the callback's.
+void instrument_user_entry(process::Process* process, Frame* frame, bool service) {
+  if (process->abi() != process::SyscallAbi::Windows || process->arch() != process::UserArch::X86_64) return;
+  const uint64_t callback = process->instrumentation_callback();
+  if (callback == 0) return;
+  frame->r10 = frame->rip;
+  frame->rip = callback;
+  if (service) frame->rcx = callback;
+}
+
+// A thread of a Windows program enters user mode the first time at ntdll's LdrInitializeThunk, as on Windows: the registers it starts with (its start routine's,
+// or what SetThreadContext gave it before it ran - what GetThreadContext shows meanwhile) go into a CONTEXT below its stack pointer, which
+// LdrInitializeThunk(CONTEXT*, ntdll's base) continues from with NtContinue(TestAlert): the APCs queued for the thread before it ran are delivered there, before its
+// start routine. A 64-bit thread gets the arguments in RCX and RDX (and the process's instrumentation callback sees this entry); a 32-bit one - into the 32-bit
+// ntdll - finds them on its stack as a call leaves them (stdcall). The thread starts as it is if its stack cannot hold the CONTEXT.
+void enter_thread_initializer(Task* task, Frame* frame) {
+  process::Process* process = task->program.process();
+  const uint64_t initializer = process->thread_initializer();
+  if (initializer == 0 || process->abi() != process::SyscallAbi::Windows) return;
+  const bool narrow = process->arch() == process::UserArch::X86_32;
+  if (frame->cs != (narrow ? kSelectorUserCode32 : kSelectorUserCode)) return;
+  const uint64_t context_bytes = narrow ? 0x2CC : 0x4D0;
+  // CONTEXT_AMD64 | CONTROL | INTEGER | SEGMENTS | FLOATING_POINT at 0x30; CONTEXT_i386 | CONTROL | INTEGER | SEGMENTS | FLOATING_POINT | EXTENDED_REGISTERS at 0
+  constexpr uint8_t kContextFull[4] = {0x0F, 0x00, 0x10, 0x00}, kContextFull32[4] = {0x2F, 0x00, 0x01, 0x00};
+  const uint64_t stack = narrow ? frame->rsp & 0xFFFFFFFFull : frame->rsp;
+  if (stack < context_bytes + 0x100) [[unlikely]] return;
+  const uint64_t at = (stack - context_bytes) & ~uint64_t{narrow ? 15 : 63};
+  process::X86Context context;
+  frame_to_context(*frame, &context);
+  task->mutex.lock();
+  bool stored = narrow ? process->write_user(at, ConstByteView(kContextFull32, 4)) : process->write_user(at + 0x30, ConstByteView(kContextFull, 4));
+  stored = stored && process::store_context(*process, at, context);
+  if (narrow && stored) {      // (the return address - none - and the two arguments)
+    uint8_t arguments[12] = {};
+    for (uint32_t b = 0; b < 4; ++b) {
+      arguments[4 + b] = uint8_t(at >> (8 * b));
+      arguments[8 + b] = uint8_t(process->ntdll_base() >> (8 * b));
+    }
+    stored = process->write_user(at - 12, ConstByteView(arguments));
+  }
+  task->mutex.unlock();
+  if (!stored) [[unlikely]] return;
+  frame->rip = initializer;
+  if (narrow) {
+    frame->rsp = at - 12;
+    return;
+  }
+  frame->rcx = at;
+  frame->rdx = process->ntdll_base();
+  frame->rsp = at - 8;      // (as after a call)
+  instrument_user_entry(process, frame, false);
+}
+
+// The thread `ut` of a Windows program goes back to user mode with `frame`: a user APC queued for it - a special one, or any with `any` - is delivered there
+// (process::windowsabi::deliver_user_apc): the frame becomes the entry into ntdll's KiUserApcDispatcher. `after_wait`: the service was an alertable wait that ended
+// with STATUS_USER_APC. True if the thread now enters the dispatcher. The program's lock is held.
+bool deliver_user_apc(process::Process* process, UserThread* ut, Frame* frame, bool any, bool after_wait) {
+  if (!any && !process::Process::any_special_apc_queued()) return false;
+  process::X86Context at;
+  frame_to_context(*frame, &at);
+  const bool entered = process::windowsabi::deliver_user_apc(*process, ut->id, &at, any, after_wait);
+  if (entered) context_to_frame(at, frame);
+  else frame->rax = at.gpr[process::X86Context::kRax];      // (STATUS_SUCCESS for a wait that only APCs without a routine ended)
+  return entered;
+}
+
 // The thread was asked to stop (SuspendThread) or to end (TerminateThread by another thread). With the program's lock held and interrupts on: a thread told to end ends (its
 // stack goes, and the process with its last thread); one told to stop keeps its registers, says it is parked, and waits to be resumed (it may find other registers in the
 // frame then: SetThreadContext). True if the thread has ended and must leave.
@@ -462,7 +530,13 @@ void on_user_tick(Frame* frame) {
     // (a Linux thread that a signal waits for goes the same way: its handler is entered from there)
     process::Process* process = task ? task->program.process() : nullptr;
     const bool signal = process && process->abi() == process::SyscallAbi::Linux && process::linuxabi::signal_hint(*process, u->id, process->host().monotonic_ns());
-    if (!u->redirected && (signal || __atomic_load_n(&u->suspend_requested, __ATOMIC_ACQUIRE) || __atomic_load_n(&u->terminate_requested, __ATOMIC_ACQUIRE))) {
+    // (and a Windows thread that a special user APC was queued for, which is delivered while it runs, as on Windows: from the fault the thread is sent to)
+    bool special_apc = false;
+    if (process && process->abi() == process::SyscallAbi::Windows && process::Process::any_special_apc_queued()) {
+      const process::Process::ThreadRecord* record = process->find_thread(u->id);
+      special_apc = record && process::Process::special_apc_queued(*record);
+    }
+    if (!u->redirected && (signal || special_apc || __atomic_load_n(&u->suspend_requested, __ATOMIC_ACQUIRE) || __atomic_load_n(&u->terminate_requested, __ATOMIC_ACQUIRE))) {
       u->saved_rip = frame->rip;
       u->redirected = true;
       frame->rip = 0;
@@ -478,6 +552,8 @@ Frame* on_syscall(Frame* frame, void*) {
   process::Process* process = task->program.process();
   irq_enable();      // the frame is saved: the call may take as long as it needs and be preempted
   self->call_service = frame->rax;
+  // (the instrumentation callback hears of the way back only from a service that started while it was set, as on Windows)
+  const bool instrumented_call = process->instrumentation_callback() != 0;
   self->call_rip = frame->rip;
   self->call_rsp = frame->rsp;
   ++self->calls;
@@ -530,8 +606,12 @@ Frame* on_syscall(Frame* frame, void*) {
   uint32_t thread_code = 0;
   bool thread_ends = process->take_thread_exit(&thread_code);
   uint64_t context_at = 0;
-  bool set_context = false;
-  if (alive && !thread_ends && process->take_context_restore(&context_at, &set_context)) {      // NtContinue, or NtSetContextThread of the calling thread
+  bool set_context = false, to_dispatcher = false;
+  // How the thread goes back, for the instrumentation callback: as from any service, into a dispatcher (an exception the service raised), or not as the
+  // kernel's return at all (NtContinue; a wrapped service's hop into ntdll's C function, which on Windows is no call of the kernel).
+  enum class Entry : uint8_t { Service, Dispatcher, None } entry_kind = Entry::Service;
+  if (alive && !thread_ends && process->take_context_restore(&context_at, &set_context, &to_dispatcher)) {      // NtContinue, or NtSetContextThread of the calling thread
+    entry_kind = to_dispatcher ? Entry::Dispatcher : set_context ? Entry::Service : Entry::None;
     process::X86Context context;
     frame_to_context(*frame, &context);
     const uint64_t service_status = frame->rax;
@@ -553,9 +633,20 @@ Frame* on_syscall(Frame* frame, void*) {
     }
   }
   uint64_t resume_at = 0;
+  bool hopped = false;
   if (alive && !thread_ends && process->take_resume_at(&resume_at)) {      // a wrapped service: on to ntdll's C function, with its first argument back in RCX
     frame->rip = resume_at;
     frame->rcx = frame->r10;
+    entry_kind = Entry::None;
+    hopped = true;
+  }
+  // A Windows thread's user APCs: delivered as the service returns, through KiUserApcDispatcher (the hop into ntdll's C function is no return of the kernel's,
+  // and a thread that is to enter KiUserExceptionDispatcher does that first: the APC waits for its next return).
+  bool apcs_after_wait = false;
+  const bool any_apc = process->take_user_apc_request(&apcs_after_wait);
+  if (alive && !thread_ends && !hopped && entry_kind != Entry::Dispatcher && process->abi() == process::SyscallAbi::Windows &&
+      deliver_user_apc(process, self, frame, any_apc, apcs_after_wait)) {
+    entry_kind = Entry::Dispatcher;
   }
   if (alive && !thread_ends && process->abi() == process::SyscallAbi::Linux) {
     // rt_sigreturn: the registers the handler interrupted come back from its frame. Then, for any call: the signals that wait for this thread.
@@ -586,6 +677,9 @@ Frame* on_syscall(Frame* frame, void*) {
       process->terminate(0xFF);
       alive = false;
     }
+  }
+  if (alive && !thread_ends) {
+    if (entry_kind == Entry::Dispatcher || (entry_kind == Entry::Service && instrumented_call)) instrument_user_entry(process, frame, entry_kind == Entry::Service);
   }
   if (!alive || thread_ends) thread_ends_now(self);
   self->in_call = false;
@@ -694,6 +788,15 @@ Frame* on_user_fault(Frame* frame) {
     task->mutex.lock();
     bool ends = stop_point(ut, frame);
     if (!ends && task->program.process()->abi() == process::SyscallAbi::Linux) ends = !linux_signals(task->program.process(), frame, nullptr);      // (a signal's default action ended the program)
+    if (!ends && task->program.process()->abi() == process::SyscallAbi::Windows && deliver_user_apc(task->program.process(), ut, frame, false, false)) {
+      if (!task->sync_tables()) {      // (the frame went onto its stack)
+        console::puts("user program: out of memory for page tables\n");
+        task->program.process()->terminate(0xFF);
+        ends = true;
+      } else {
+        instrument_user_entry(task->program.process(), frame, false);
+      }
+    }
     if (ends) {
       task->sync_tables();      // (its stack is gone)
       thread_ends_now(ut);
@@ -800,6 +903,7 @@ Frame* on_user_fault(Frame* frame) {
     irq_disable();
     if (delivered) {
       context_to_frame(entry, frame);
+      instrument_user_entry(process, frame, false);      // (into KiUserExceptionDispatcher)
       return frame;
     }
   }
@@ -905,6 +1009,7 @@ void user_main(void* argument) {
     task->mutex.unlock();
     if (ends) exit_thread();
   }
+  enter_thread_initializer(task, &frame);
   irq_disable();
   tcos_resume_frame(&frame);
 }

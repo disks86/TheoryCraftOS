@@ -26,6 +26,7 @@
 #include "Process/Syscall.hpp"
 #include "Process/WindowsException.hpp"
 #include "Process/WindowsSyscalls.hpp"
+#include "Process/WindowsThreads.hpp"
 
 using namespace process;
 
@@ -474,6 +475,165 @@ static void test_wow64_views() {
   CHECK(!write_wow64_cpu_area(p, kBase + kSize - kWow64CpuAreaBytes + 1, from));      // truncated
 }
 
+
+// A user APC through KiUserApcDispatcher, as the kernel delivers it (Windows' APC_STACK_LAYOUT: what the dispatcher, its unwind information and the programs
+// that hook it read).
+static void test_user_apc() {
+  FakeMemory mem;
+  Host host;
+  Process p(1, ProcessBinding{SyscallAbi::Windows, UserArch::X86_64, syscall_interface(SyscallAbi::Windows, UserArch::X86_64)}, mem, host);
+  X86Context at, entry;
+  for (int i = 0; i < 16; ++i) at.gpr[i] = 0x1000 + uint64_t(i);
+  at.gpr[X86Context::kRax] = 0xC0;      // STATUS_USER_APC: the wait's status, which the CONTEXT carries back
+  at.gpr[X86Context::kRsp] = kBase + kSize - 0x108;
+  at.rip = 0x401234;
+  at.rflags = 0x246;
+  at.fpu[160] = 0x77;      // XMM0
+  UserApc apc{0x402000, 0x1234, 0x5678, 0xDEADBEEF, 0};
+  CHECK(dispatch_user_apc(p, at, apc, 0x180002000, &entry));
+  const uint64_t frame = entry.gpr[X86Context::kRsp];
+  CHECK(entry.rip == 0x180002000 && frame % 64 == 0 && frame + 0x560 <= at.gpr[X86Context::kRsp] && frame >= kBase);
+  // P1Home..P4Home: the arguments and the routine; the CONTEXT the thread goes on from
+  CHECK(mem.u64(frame) == 0x1234 && mem.u64(frame + 8) == 0x5678 && mem.u64(frame + 0x10) == 0xDEADBEEF && mem.u64(frame + 0x18) == 0x402000);
+  CHECK(mem.u32(frame + 0x30) == 0x10000F && mem.u64(frame + 0x78) == 0xC0 && mem.u64(frame + 0x98) == at.gpr[X86Context::kRsp] && mem.u64(frame + 0xF8) == 0x401234);
+  CHECK(mem.u32(frame + 0x44) == 0x246 && mem.u16(frame + 0x38) == 0x33 && mem.bytes[frame + 0x1A0 - kBase] == 0x77);
+  // CONTEXT_EX: All -0x4D0/0x4F0, Legacy -0x4D0/0x4D0, XState none
+  CHECK(mem.u32(frame + 0x4D0) == uint32_t(-0x4D0) && mem.u32(frame + 0x4D4) == 0x4F0 && mem.u32(frame + 0x4D8) == uint32_t(-0x4D0) && mem.u32(frame + 0x4DC) == 0x4D0 &&
+        mem.u32(frame + 0x4E0) == 0x20 && mem.u32(frame + 0x4E4) == 0);
+  // KCONTINUE_ARGUMENT: KCONTINUE_RESUME, TEST_ALERT | DELIVER_APC after a normal APC
+  CHECK(mem.u32(frame + 0x4F0) == 1 && mem.u32(frame + 0x4F4) == 3);
+  // APC_CALLBACK_DATA: Parameter, ContextRecord
+  CHECK(mem.u64(frame + 0x510) == 0x5678 && mem.u64(frame + 0x518) == frame);
+  // the machine frame
+  CHECK(mem.u64(frame + 0x530) == 0x401234 && mem.u64(frame + 0x538) == 0x33 && mem.u64(frame + 0x540) == 0x246 && mem.u64(frame + 0x548) == at.gpr[X86Context::kRsp] &&
+        mem.u64(frame + 0x550) == 0x2B);
+  // a special APC continues with DELIVER_APC only; QUEUE_USER_APC_CALLBACK_DATA_CONTEXT passes the APC_CALLBACK_DATA as the second argument
+  apc.flags = 1 | 0x10000;
+  CHECK(dispatch_user_apc(p, at, apc, 0x180002000, &entry));
+  const uint64_t frame2 = entry.gpr[X86Context::kRsp];
+  CHECK(mem.u32(frame2 + 0x4F4) == 2 && mem.u64(frame2 + 8) == frame2 + 0x510 && mem.u64(frame2 + 0x510) == 0x5678 && mem.u64(frame2 + 0x518) == frame2);
+  // no room, or no dispatcher
+  X86Context low = at;
+  low.gpr[X86Context::kRsp] = kBase + 0x100;
+  CHECK(!dispatch_user_apc(p, low, apc, 0x180002000, &entry));
+  CHECK(!dispatch_user_apc(p, at, apc, 0, &entry));
+
+  // The kernel's choice (windowsabi::deliver_user_apc): a special APC at any return, first; a normal one only when the thread may take it; one without a routine
+  // only ends the wait (STATUS_USER_APC becomes STATUS_SUCCESS when nothing else was queued).
+  p.set_apc_dispatcher(0x180002000);
+  p.register_main_thread(p.main_thread_id(), 0x7FF00000);
+  Process::ThreadRecord* record = p.find_thread(p.main_thread_id());
+  CHECK(record != nullptr);
+  if (!record) return;
+  CHECK(Process::queue_apc(*record, Process::ThreadRecord::Apc{0x402000, 1, 2, 3}));
+  CHECK(!Process::special_apc_queued(*record));
+  Process::ThreadRecord::Apc special{0x403000, 4, 5, 6};
+  special.flags = 1;
+  CHECK(Process::queue_apc(*record, special));
+  CHECK(Process::special_apc_queued(*record) && Process::any_special_apc_queued());
+  X86Context now = at;
+  CHECK(windowsabi::deliver_user_apc(p, p.main_thread_id(), &now, false, false));      // the special one, at an ordinary return
+  CHECK(now.rip == 0x180002000 && mem.u64(now.gpr[X86Context::kRsp] + 0x18) == 0x403000 && !Process::special_apc_queued(*record) && record->apc_count == 1);
+  now = at;
+  CHECK(!windowsabi::deliver_user_apc(p, p.main_thread_id(), &now, false, false) && now.rip == at.rip);      // the normal one waits for an alertable state
+  CHECK(windowsabi::deliver_user_apc(p, p.main_thread_id(), &now, true, true) && mem.u64(now.gpr[X86Context::kRsp] + 0x18) == 0x402000 && record->apc_count == 0);
+  CHECK(Process::queue_apc(*record, Process::ThreadRecord::Apc{0, 0, 0, 0}));
+  now = at;
+  CHECK(!windowsabi::deliver_user_apc(p, p.main_thread_id(), &now, true, true) && now.gpr[X86Context::kRax] == 0 && record->apc_count == 0);
+  // a frame the stack cannot take: the APC stays queued
+  CHECK(Process::queue_apc(*record, special));
+  now = low;
+  CHECK(!windowsabi::deliver_user_apc(p, p.main_thread_id(), &now, false, false) && record->apc_count == 1 && Process::special_apc_queued(*record));
+}
+
+static void test_user_apc32() {
+  FakeMemory mem;
+  Host host;
+  Process p(1, binding32(), mem, host);
+  const X86Context at = registers32();
+  X86Context entry;
+  UserApc apc{0x402000, 0x1234, 0x5678, 0xDEADBEEF, 0};
+  CHECK(dispatch_user_apc(p, at, apc, 0x70002000, &entry));
+  const uint64_t frame = entry.gpr[X86Context::kRsp];
+  CHECK(entry.rip == 0x70002000 && frame % 16 == 0 && frame + 0x308 <= at.gpr[X86Context::kRsp] && frame >= kBase);
+  // routine, arguments, TestAlert (TRUE after a normal APC)
+  CHECK(mem.u32(frame) == 0x402000 && mem.u32(frame + 4) == 0x1234 && mem.u32(frame + 8) == 0x5678 && mem.u32(frame + 12) == 0xDEADBEEF && mem.u32(frame + 16) == 1);
+  // the CONTEXT at 0x14: i386 flags, Eip, Esp, Eax
+  CHECK(mem.u32(frame + 0x14) == 0x1002F && mem.u32(frame + 0x14 + 0xB8) == 0x401234 && mem.u32(frame + 0x14 + 0xC4) == uint32_t(at.gpr[X86Context::kRsp]) &&
+        mem.u32(frame + 0x14 + 0xB0) == 0x1000 && mem.u32(frame + 0x14 + 0xBC) == 0x23);
+  // CONTEXT_EX at 0x2E0, APC_CALLBACK_DATA at 0x2F8
+  CHECK(mem.u32(frame + 0x2E0) == uint32_t(-0x2CC) && mem.u32(frame + 0x2E4) == 0x2CC + 0x18 && mem.u32(frame + 0x2EC) == 0x2CC && mem.u32(frame + 0x2F0) == 0x18);
+  CHECK(mem.u32(frame + 0x2F8) == 0x5678 && mem.u32(frame + 0x2FC) == frame + 0x14);
+  apc.flags = 1 | 0x10000;
+  CHECK(dispatch_user_apc(p, at, apc, 0x70002000, &entry));
+  const uint64_t frame2 = entry.gpr[X86Context::kRsp];
+  CHECK(mem.u32(frame2 + 16) == 0 && mem.u32(frame2 + 8) == frame2 + 0x2F8);
+  X86Context bad = at;
+  bad.gpr[X86Context::kRsp] = 0x80000100ull;
+  CHECK(!dispatch_user_apc(p, bad, apc, 0x70002000, &entry));
+}
+
+// KeUserModeCallback's entry into KiUserCallbackDispatcher (enter_user_callback): the input on the stack, Windows' frame, and the registers the thread enters with -
+// the nonvolatile ones zero but RBP, the floating-point state left alone (the CONTEXT has no CONTEXT_FLOATING_POINT).
+static void test_user_callback() {
+  FakeMemory mem;
+  Host host;
+  Process p(1, ProcessBinding{SyscallAbi::Windows, UserArch::X86_64, syscall_interface(SyscallAbi::Windows, UserArch::X86_64)}, mem, host);
+  X86Context at;
+  for (int i = 0; i < 16; ++i) at.gpr[i] = 0x1000 + uint64_t(i);
+  at.gpr[X86Context::kRsp] = kBase + kSize - 0x108;
+  at.rip = 0x401234;
+  at.rflags = 0x246;
+  const uint8_t input[20] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+  uint64_t entry_at = 0;
+  CHECK(!enter_user_callback(p, at, 0, ConstByteView(input), &entry_at));      // no dispatcher
+  p.set_callback_dispatcher(0x180003000);
+  CHECK(enter_user_callback(p, at, 7, ConstByteView(input), &entry_at));
+  X86Context entry = at;
+  CHECK(apply_context(p, entry_at, &entry));
+  const uint64_t frame = entry.gpr[X86Context::kRsp], top = at.gpr[X86Context::kRsp];
+  CHECK(entry.rip == 0x180003000 && frame % 16 == 0 && entry_at + kContextBytes <= frame);
+  CHECK(mem.u32(entry_at + 0x30) == 0x100007);      // CONTEXT_CONTROL | INTEGER | SEGMENTS: the x87 and SSE state are not in it
+  const uint64_t input_at = mem.u64(frame + 0x20);
+  CHECK(input_at == frame + 0x58 && input_at + sizeof(input) <= top && top - (input_at + sizeof(input)) <= 16 && mem.u32(frame + 0x28) == sizeof(input) &&
+        mem.u32(frame + 0x2C) == 7);
+  bool same = true;
+  for (uint32_t i = 0; i < sizeof(input); ++i) same &= mem.bytes[input_at - kBase + i] == input[i];
+  CHECK(same);
+  // the machine frame of the service's caller
+  CHECK(mem.u64(frame + 0x30) == 0x401234 && mem.u64(frame + 0x38) == 0x33 && mem.u64(frame + 0x40) == 0x246 && mem.u64(frame + 0x48) == top && mem.u64(frame + 0x50) == 0x2B);
+  CHECK(entry.gpr[X86Context::kRbx] == 0 && entry.gpr[X86Context::kRsi] == 0 && entry.gpr[X86Context::kRdi] == 0 && entry.gpr[X86Context::kR12] == 0 &&
+        entry.gpr[X86Context::kR15] == 0 && entry.gpr[X86Context::kRbp] == at.gpr[X86Context::kRbp] && entry.gpr[X86Context::kRcx] == input_at &&
+        entry.gpr[X86Context::kRdx] == sizeof(input) && entry.gpr[X86Context::kR8] == 7 && entry.rflags == 0x202);
+  // a stack that cannot take it, an input too long
+  X86Context low = at;
+  low.gpr[X86Context::kRsp] = kBase + 0x100;
+  CHECK(!enter_user_callback(p, low, 0, ConstByteView(input), &entry_at));
+  std::vector<uint8_t> huge(kMaxUserCallbackInput + 1);
+  CHECK(!enter_user_callback(p, at, 0, ConstByteView(huge.data(), huge.size()), &entry_at));
+}
+
+// The same for a 32-bit thread: the stack of a stdcall call (return address into the caller, ApiNumber, InputBuffer, Length), two zeros, the service's stack
+// pointer, then the input, which ends less than 16 bytes below that stack pointer (what Wine's test_KiUserCallbackDispatcher checks).
+static void test_user_callback32() {
+  FakeMemory mem;
+  Host host;
+  Process p(1, binding32(), mem, host);
+  const X86Context at = registers32();
+  p.set_callback_dispatcher(0x70003000);
+  const uint8_t input[24] = {0xAA, 0xBB};
+  uint64_t entry_at = 0;
+  CHECK(enter_user_callback(p, at, 3, ConstByteView(input), &entry_at));
+  X86Context entry = at;
+  CHECK(apply_context(p, entry_at, &entry));
+  const uint64_t esp = entry.gpr[X86Context::kRsp], top = at.gpr[X86Context::kRsp] & 0xFFFFFFFFu;
+  CHECK(entry.rip == 0x70003000 && esp % 16 == 12 && mem.u32(entry_at) == 0x10007);
+  CHECK(mem.u32(esp) == uint32_t(at.rip) && mem.u32(esp + 4) == 3 && mem.u32(esp + 8) == esp + 28 && mem.u32(esp + 12) == sizeof(input) && mem.u32(esp + 16) == 0 &&
+        mem.u32(esp + 20) == 0 && mem.u32(esp + 24) == top);
+  CHECK(esp + 28 + sizeof(input) <= top && top - (esp + 28 + sizeof(input)) < 16 && mem.bytes[esp + 28 - kBase] == 0xAA && mem.bytes[esp + 29 - kBase] == 0xBB);
+  CHECK(entry.gpr[X86Context::kRbx] == 0 && entry.gpr[X86Context::kRsi] == 0 && entry.gpr[X86Context::kRdi] == 0 && entry.gpr[X86Context::kRbp] == at.gpr[X86Context::kRbp]);
+}
+
 int main() {
   test_wrapped_stub();
   test_mapping();
@@ -485,6 +645,10 @@ int main() {
   test_context32();
   test_flips32();
   test_wow64_views();
+  test_user_apc();
+  test_user_apc32();
+  test_user_callback();
+  test_user_callback32();
   if (g_failed) { printf("WindowsExceptionTest: %d failed\n", g_failed); return 1; }
   printf("WindowsExceptionTest: all passed\n");
   return 0;
