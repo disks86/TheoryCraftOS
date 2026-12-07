@@ -1527,7 +1527,13 @@ static pthreadlocinfo create_locinfo(int category,
                 (char *)locinfo->pcumap, 256, NULL, NULL)) != 256)
             FIXME("WideCharToMultiByte failed, ret %d, error %lu.\n", ret, GetLastError());
     } else {
+#if _MSVCR_VER >= 80 && _MSVCR_VER < 140
+        /* TheoryCraftOS: in msvcr80/msvcr90 a "C" locale made by setlocale or _create_locale is not marked C-like: Microsoft's __init_ctype leaves
+         * lc_clike of the new, zeroed threadlocinfo alone for "C" (Wine's msvcr90 test, test__get_current_locale, checks it; Wine has it as todo) */
+        locinfo->lc_clike = 0;
+#else
         locinfo->lc_clike = 1;
+#endif
         locinfo->mb_cur_max = 1;
         locinfo->pctype = MSVCRT__ctype+1;
         locinfo->pclmap = cloc_clmap;

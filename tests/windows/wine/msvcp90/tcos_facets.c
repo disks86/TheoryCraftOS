@@ -17,7 +17,7 @@
  */
 /* Checks of the parts of msvcp90.dll that Wine has no code (and no tests) for: moneypunct<char> of the "C" and a named locale, messages<char>,
  * TR1's multi-word arithmetic (_MP_*) and Dinkumware's floating-point helpers (_Dnorm, _FDnorm, _Poly). The expected values are those of the C++
- * standard and of the C runtime's localeconv() for the locale. */
+ * standard and of the C runtime's localeconv() (msvcr90's) for the locale. */
 
 #include <stdio.h>
 #include <string.h>
@@ -90,13 +90,23 @@ static double (__cdecl *p_Poly)(double, const double*, int);
 
 #define SET(x, name) do { *(void**)&x = (void*)GetProcAddress(msvcp, name); ok(x != NULL, "%s is not exported\n", name); } while(0)
 
+/* The C runtime of msvcp90.dll, msvcr90.dll: the locale data the facets are made from is its own (the test program's C runtime is another one) */
+static char* (__cdecl *p_setlocale)(int, const char*);
+static struct lconv* (__cdecl *p_localeconv)(void);
+
 static BOOL init(void)
 {
+    HMODULE msvcr;
+
     msvcp = LoadLibraryA("msvcp90.dll");
-    if(!msvcp) {
-        win_skip("msvcp90.dll not installed\n");
+    msvcr = LoadLibraryA("msvcr90.dll");
+    if(!msvcp || !msvcr) {
+        win_skip("msvcp90.dll or msvcr90.dll not installed\n");
         return FALSE;
     }
+    p_setlocale = (void*)GetProcAddress(msvcr, "setlocale");
+    p_localeconv = (void*)GetProcAddress(msvcr, "localeconv");
+    ok(p_setlocale && p_localeconv, "msvcr90.dll has no setlocale or localeconv\n");
     SET(p_moneypunct_ctor_refs, N("??0?$moneypunct@D$0A@@std@@QEAA@_K@Z", "??0?$moneypunct@D$0A@@std@@QAE@I@Z"));
     SET(p_moneypunct_ctor_name, N("??0?$moneypunct@D$0A@@std@@IEAA@PEBD_K@Z", "??0?$moneypunct@D$0A@@std@@IAE@PBDI@Z"));
     SET(p_moneypunct_dtor, N("??1?$moneypunct@D$0A@@std@@MEAA@XZ", "??1?$moneypunct@D$0A@@std@@MAE@XZ"));
@@ -177,7 +187,7 @@ static void test_moneypunct(void)
     basic_string_char str;
     pattern pat;
 
-    /* the "C" locale: localeconv() has no monetary data, so no decimal point or separator, no digits after it, "-" for negative values */
+    /* the "C" locale: p_localeconv() has no monetary data, so no decimal point or separator, no digits after it, "-" for negative values */
     p_moneypunct_ctor_refs(obj, 0);
     ok(obj[0] == p_moneypunct_vtable, "the vtable is %p, expected %p\n", obj[0], p_moneypunct_vtable);
     ok(p_decimal_point(obj) == 0, "decimal_point() = %d\n", p_decimal_point(obj));
@@ -192,18 +202,18 @@ static void test_moneypunct(void)
     ok(!memcmp(pat.field, "$+xv", 4), "neg_format() = %.4s\n", pat.field);
     p_moneypunct_dtor(obj);
 
-    /* a named locale: the data of the C runtime's localeconv() for it */
-    if(!setlocale(LC_MONETARY, "German_Germany.1252")) {
+    /* a named locale: the data of the C runtime's p_localeconv() for it */
+    if(!p_setlocale(LC_MONETARY, "German_Germany.1252")) {
         skip("no German locale\n");
         return;
     } else {
-        struct lconv *lc = localeconv();
+        struct lconv *lc = p_localeconv();
         char expected_dp = lc->mon_decimal_point[0], expected_sep = lc->mon_thousands_sep[0];
         int expected_frac = lc->frac_digits;
         char symbol[16];
 
         lstrcpynA(symbol, lc->currency_symbol, sizeof(symbol));
-        setlocale(LC_MONETARY, "C");
+        p_setlocale(LC_MONETARY, "C");
         p_moneypunct_ctor_name(obj, "German_Germany.1252", 0);
         ok(p_decimal_point(obj) == expected_dp && expected_dp == ',', "decimal_point() = '%c'\n", p_decimal_point(obj));
         ok(p_thousands_sep(obj) == expected_sep && expected_sep == '.', "thousands_sep() = '%c'\n", p_thousands_sep(obj));
@@ -308,13 +318,13 @@ static void test_money_get_put(void)
     get_money(get, NULL, 0, "-1234", "-1234", 0x1 /* eofbit */);
     get_money(get, NULL, 0, "x", "unchanged", 0x2 /* failbit */);
     /* German: thousands grouped by '.', two fraction digits after ',', the currency symbol with showbase (0x8) */
-    if(!setlocale(LC_MONETARY, "German_Germany.1252")) {
+    if(!p_setlocale(LC_MONETARY, "German_Germany.1252")) {
         skip("no German locale\n");
     } else {
         char symbol[16], expected[32];
 
-        lstrcpynA(symbol, localeconv()->currency_symbol, sizeof(symbol));
-        setlocale(LC_MONETARY, "C");
+        lstrcpynA(symbol, p_localeconv()->currency_symbol, sizeof(symbol));
+        p_setlocale(LC_MONETARY, "C");
         sprintf(expected, "-1.234,56 %s", symbol);      /* sign, value, space, symbol */
         put_money(put, "German_Germany.1252", 0x8, "-123456", expected);
         put_money(put, "German_Germany.1252", 0, "7", "0,07 ");      /* the space field is written without showbase too */

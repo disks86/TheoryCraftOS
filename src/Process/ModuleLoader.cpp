@@ -72,9 +72,9 @@ bool canonical_library_name(StringView name, String* out) {
   if (text.equals("wsock32.dll") || text.equals("winsock.dll")) return out->assign("ws2_32.dll");
   // Every version of XInput is the one library (xinput1_4.dll exports the older ones' names and ordinals too).
   if (starts_with(text, "xinput1_") || text.equals("xinput9_1_0.dll") || text.equals("xinputuap.dll")) return out->assign("xinput1_4.dll");
-  // The C++ standard libraries of Visual C++ 2005 and 2008 are libraries of their own (src/Windows/msvcp90, built from Wine's): they import msvcr80/msvcr90,
-  // which are the one C runtime below.
-  if (text.equals("msvcp80.dll") || text.equals("msvcp90.dll")) return true;
+  // The C and C++ runtimes of Visual C++ 2005 and 2008 are libraries of their own, built from Wine's (src/Windows/msvcr90, src/Windows/msvcp90): programs
+  // of those compilers look into their structures (threadlocinfo, FILE, the C++ exception records), whose layouts are theirs and not msvcrt.dll's.
+  if (text.equals("msvcp80.dll") || text.equals("msvcp90.dll") || text.equals("msvcr80.dll") || text.equals("msvcr90.dll")) return true;
   // All the C runtimes are one library here: it exports both the classic msvcrt names and the Universal CRT's.
   if (text.equals("ucrtbase.dll") || text.equals("ucrtbased.dll") || text.equals("crtdll.dll") || starts_with(text, "msvcr") ||
       starts_with(text, "vcruntime") || starts_with(text, "msvcp"))

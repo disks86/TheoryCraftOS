@@ -58,6 +58,8 @@ build_one() {
     msvcrt) build msvcrt 0x72000000 0 $w/msvcrt/msvcrt.c $(lib ntdll kernel32) ;;
     msvcp90) scripts/build-msvcp.sh i686 "$out" "$out/libkernel32.a" ;;      # (and msvcp80.dll, from the same sources: see that script)
     msvcp80) ;;
+    msvcr90) scripts/build-msvcr.sh i686 "$out" "$out" ;;      # (and msvcr80.dll; Wine's msvcrt sources, see that script. After user32 and advapi32, which it imports)
+    msvcr80) ;;
     advapi32) build advapi32 0x72800000 0 $(printf "$w/advapi32/%s.c " advapi32 security kbsec lsa scm eventlog etw secext crypt cred policy lsa_ns perf misc) $(lib ntdll kernel32) ;;
     win32u) build win32u 0x73000000 0 $w/win32u/win32u.c ;;      # (no imports: its services are INT 2E)
     gdi32) build gdi32 0x73800000 0 $w/gdi32/gdi32.c $(lib ntdll kernel32) ;;
@@ -106,7 +108,7 @@ build_one() {
 
 # The first fifteen in the order they need each other; the rest need only those (and bcrypt before crypt32). Not built for i386: vulkan-1, whose
 # source does not compile for it yet (a 32-bit program's Vulkan handles are 64-bit numbers, not pointers; docs/Wow64.md).
-LIBRARIES="ntdll kernel32 kernelbase msvcrt msvcp90 msvcp80 advapi32 win32u gdi32 user32 comctl32 version oleaut32 ole32 shlwapi shcore shell32
+LIBRARIES="ntdll kernel32 kernelbase msvcrt msvcp90 msvcp80 advapi32 win32u gdi32 user32 comctl32 version oleaut32 ole32 shlwapi shcore shell32 msvcr90 msvcr80
            rpcrt4 secur32 bcrypt crypt32 ncrypt userenv setupapi iphlpapi psapi wininet winhttp wintrust netapi32 dwmapi uxtheme mswsock gdiplus msimg32 opengl32 glu32 dnsapi mpr wtsapi32 powrprof cfgmgr32 dxgi d3d12 d3d9 d3d8 ddraw d3d11 d3d10core d3d10 d3d10_1 dwrite avrt winspool wevtapi pdh winmm dsound mmdevapi xaudio2_8 xaudio2_9 imm32 dbghelp wldap32 urlmon msi propsys hid usp10 winscard odbc32 xinput1_4 dinput8 d2d1 d3dcompiler_47 lz32 oleacc oledlg credui ntdsapi samlib activeds normaliz sensapi authz rasapi32 bcryptprimitives combase mfplat mf mfreadwrite dcomp uiautomationcore dhcpcsvc esent ndfapi tbs winusb cryptui bthprops comdlg32 ws2_32 shfolder msxml3 msxml6 cabinet cmd"      # (cmd: cmd.exe, a program)
 # The libraries others are linked against are built one after the other; the rest, which nothing here imports from, side by side.
 ordered=" ntdll kernel32 kernelbase msvcrt advapi32 win32u gdi32 user32 comctl32 version oleaut32 ole32 shlwapi shcore shell32 bcrypt crypt32 dxgi d3d12 d3d9 d3d11 d3d10core "      # (crypt32: wintrust is linked against it; dxgi, d3d12: d3d11 is linked against them; d3d9: d3d8; d3d11, d3d10core: d3d10 and d3d10_1)

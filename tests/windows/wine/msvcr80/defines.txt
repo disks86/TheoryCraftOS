@@ -1,0 +1,2 @@
+-D_MSVCR_VER=80
+-fno-builtin

@@ -1544,7 +1544,16 @@ if(TCOS_ARCH STREQUAL "x86_64")
     COMMAND ${CMAKE_SOURCE_DIR}/scripts/build-msvcp.sh x86_64 ${WINDOWS_DIR} ${WINDOWS_DIR}/kernel32.dll
     DEPENDS ${_msvcp_sources} ${CMAKE_SOURCE_DIR}/scripts/build-msvcp.sh ${CMAKE_SOURCE_DIR}/scripts/gen-msvcp-def.py ${WINDOWS_DIR}/kernel32.dll
     COMMENT "Building msvcp90.dll and msvcp80.dll")
-  set(WINDOWS_LIBRARIES ntdll kernel32 kernelbase msvcrt advapi32 ws2_32 win32u msvcp90 msvcp80 ${WINDOWS_STUB_LIBRARIES})
+  # msvcr90.dll and msvcr80.dll, the C runtimes of Visual C++ 2008 and 2005 that msvcp90/msvcp80 and the programs of those compilers import
+  # (src/Windows/msvcr90: Wine's dlls/msvcrt with its musl math library), built twice from one set of sources by scripts/build-msvcr.sh, as Wine does.
+  # (msvcrt.dll stays this system's own C runtime; only msvcr80/msvcr90 are these.)
+  file(GLOB_RECURSE _msvcr_sources ${CMAKE_SOURCE_DIR}/src/Windows/msvcr90/*)
+  add_custom_command(OUTPUT ${WINDOWS_DIR}/msvcr90.dll ${WINDOWS_DIR}/msvcr80.dll
+    COMMAND ${CMAKE_SOURCE_DIR}/scripts/build-msvcr.sh x86_64 ${WINDOWS_DIR} ${WINDOWS_DIR}
+    DEPENDS ${_msvcr_sources} ${CMAKE_SOURCE_DIR}/scripts/build-msvcr.sh ${CMAKE_SOURCE_DIR}/scripts/gen-msvcp-def.py ${WINDOWS_DIR}/libntdll.a
+            ${WINDOWS_DIR}/kernel32.dll ${WINDOWS_DIR}/advapi32.dll ${WINDOWS_DIR}/user32.dll
+    COMMENT "Building msvcr90.dll and msvcr80.dll")
+  set(WINDOWS_LIBRARIES ntdll kernel32 kernelbase msvcrt advapi32 ws2_32 win32u msvcr90 msvcr80 msvcp90 msvcp80 ${WINDOWS_STUB_LIBRARIES})
   set(_stub_image_base 0x180A00000)
   # shell32.dll uses the registry (advapi32) and the window system (user32); the string functions it shares with shlwapi are forwarders in shell32.def.
   set(WINDOWS_IMPORTS_shell32 advapi32 user32 ole32)
@@ -1896,7 +1905,7 @@ if(TCOS_ARCH STREQUAL "x86_64" AND MKFS_FAT AND TCOS_HOST_CXX)
   # The libraries of 32-bit programs (C:\\Windows\\SysWOW64, see docs/Wow64.md): the same sources built for i386, where there is a compiler for that.
   find_program(TCOS_WOW64_CC i686-w64-mingw32-gcc)
   # (the same list, in the order of building, is LIBRARIES in scripts/build-wow64-dlls.sh)
-  set(WOW64_LIBRARIES ntdll kernel32 kernelbase msvcrt msvcp90 msvcp80 advapi32 win32u gdi32 user32 comctl32 version oleaut32 ole32 shlwapi shcore shell32
+  set(WOW64_LIBRARIES ntdll kernel32 kernelbase msvcrt msvcp90 msvcp80 advapi32 win32u gdi32 user32 comctl32 version oleaut32 ole32 shlwapi shcore shell32 msvcr90 msvcr80
       rpcrt4 secur32 bcrypt crypt32 ncrypt userenv setupapi iphlpapi psapi wininet winhttp wintrust netapi32 dwmapi uxtheme mswsock gdiplus msimg32 opengl32 glu32 dnsapi mpr wtsapi32 powrprof cfgmgr32 d3d9 d3d8 ddraw d3d11 d3d10core d3d10 d3d10_1 d3d12 dxgi dwrite avrt winspool wevtapi pdh winmm dsound mmdevapi xaudio2_8 xaudio2_9 imm32 dbghelp wldap32 urlmon msi propsys hid usp10 winscard odbc32 xinput1_4 dinput8 d2d1 d3dcompiler_47 lz32 oleacc oledlg credui ntdsapi samlib activeds normaliz sensapi authz rasapi32 bcryptprimitives combase mfplat mf mfreadwrite dcomp uiautomationcore dhcpcsvc esent ndfapi tbs winusb cryptui bthprops comdlg32 ws2_32 shfolder msxml3 msxml6 cabinet)
   set(_wow64_outputs "")
   if(TCOS_WOW64_CC)
@@ -1922,7 +1931,8 @@ if(TCOS_ARCH STREQUAL "x86_64" AND MKFS_FAT AND TCOS_HOST_CXX)
     endforeach()
     add_custom_command(OUTPUT ${_wow64_outputs}
       COMMAND ${CMAKE_SOURCE_DIR}/scripts/build-wow64-dlls.sh ${WOW64_DIR}
-      DEPENDS ${_wow64_sources} ${CMAKE_SOURCE_DIR}/scripts/build-wow64-dlls.sh
+      DEPENDS ${_wow64_sources} ${_msvcr_sources} ${_msvcp_sources} ${CMAKE_SOURCE_DIR}/scripts/build-wow64-dlls.sh ${CMAKE_SOURCE_DIR}/scripts/build-msvcr.sh
+              ${CMAKE_SOURCE_DIR}/scripts/build-msvcp.sh ${CMAKE_SOURCE_DIR}/scripts/gen-msvcp-def.py
       COMMENT "Building the libraries of 32-bit programs (SysWOW64)")
     add_custom_target(windows_dlls32 DEPENDS ${_wow64_outputs})
     if(TCOS_WINE_TEST_PROGRAM)

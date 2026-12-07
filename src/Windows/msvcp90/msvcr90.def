@@ -1,5 +1,5 @@
 ; The functions of msvcr90.dll (msvcr80.dll for msvcp80.dll) that msvcp90.dll calls: the import library they are linked through (scripts/build-msvcp.sh).
-; Here msvcr80/msvcr90 are msvcrt.dll (src/Process/ModuleLoader.cpp folds the C runtimes into it), so every name below must be a real export of it.
+; msvcr80/msvcr90 are the real runtimes built from Wine's msvcrt (src/Windows/msvcr90, scripts/build-msvcr.sh), which export all of these.
 LIBRARY msvcr90.dll
 EXPORTS
 abort

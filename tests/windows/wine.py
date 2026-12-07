@@ -172,12 +172,47 @@ def guid_library(out):
     return lib
 
 
+def spec_import_library(name):
+    """An import library of a DLL this OS builds from a Wine .spec (msvcr80, msvcr90: src/Windows/msvcr90/<name>.spec), made from the spec as Wine makes
+    its own: mingw-w64's libmsvcr90.a replaces some of the DLL's functions (wcstok, stat, isblank, ...) with code of its own, which the tests must not
+    call instead of the DLL's. None if there is no such spec."""
+    root = os.path.join(HERE, "..", "..", "..")
+    spec = os.path.join(root, "src", "Windows", "msvcr90", name + ".spec")
+    if not OUT or not os.path.exists(spec):
+        return None
+    sys.path.insert(0, os.path.join(root, "scripts"))
+    gen = __import__("gen-msvcp-def")
+    del sys.path[0]
+    i386 = "i686" in CC
+    sizes = {"int64": 8, "double": 8, "int128": 16}      # (the argument sizes of a stdcall function's decoration on i386)
+    lines = []
+    for line in open(spec, encoding="utf-8"):
+        m = gen.LINE.match(re.sub(r"\s+#.*$", "", line.strip()))
+        if not m or not gen.arch_matches(m.group(2), "i686" if i386 else "x86_64"):
+            continue
+        kind, _flags, export, args, _target = m.groups()
+        if i386 and kind == "stdcall":
+            export += "@%d" % sum(sizes.get(a, 4) for a in (args or "").split())
+        lines.append(('"%s"' % export if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_@]*", export) else export) + (" DATA" if kind == "extern" else ""))
+    deff = os.path.join(OUT, "implib", name + ".def")
+    implib = os.path.join(OUT, "implib", "lib%s.a" % name)
+    os.makedirs(os.path.dirname(implib), exist_ok=True)
+    with open(deff, "w") as f:
+        f.write("LIBRARY %s.dll\nEXPORTS\n" % name + "".join("  %s\n" % l for l in lines))
+    r = run([CC.replace("gcc", "dlltool"), "-d", deff, "-D", name + ".dll", "-l", implib] + (["-k"] if i386 else []))
+    return implib if r.returncode == 0 else None
+
+
 def available(libs):
     """The libraries of the link that there are: mingw's import libraries, and for a DLL mingw has none of (d3d10_1) one made from this OS's own
-    src/Windows/<dll>/<dll>.def."""
+    src/Windows/<dll>/<dll>.def; for a DLL built from a Wine .spec (msvcr90), one made from that spec."""
     have = set(os.path.basename(p)[3:-2] for p in glob.glob("/usr/x86_64-w64-mingw32/lib/lib*.a"))
     out = []
     for l in libs:
+        from_spec = spec_import_library(l[2:])
+        if from_spec:
+            out.append(from_spec)
+            continue
         if l[2:] in have:
             out.append(l)
             continue
@@ -214,9 +249,14 @@ def do_build(out, names):
         dll_gen = test_headers(src, os.path.join(OUT, "gen_" + dll))
         # defines.txt: the EXTRADEFS of the DLL's Makefile.in (d3d10's tests build d3dcompiler_43's reflection.c with -DD3D_COMPILER_VERSION=0)
         defines = open(os.path.join(src, "defines.txt")).read().split() if os.path.exists(os.path.join(src, "defines.txt")) else []
-        # (-D_MSVCR_VER=0: the tests are built for msvcrt.dll, as Wine builds them, because they look into its structures, such as threadlocinfo,
-        # whose layout is the UCRT's otherwise; they link against msvcrt.dll then)
-        crt_link = (["-mcrtdll=msvcrt"] if CRT_LINK else []) if "-D_MSVCR_VER=0" in defines else CRT_LINK
+        # (-D_MSVCR_VER=<n>: the tests are built for that C runtime, as Wine builds them (msvcp90's for msvcrt.dll, msvcr90's for msvcr90.dll), because
+        # they look into its structures, such as threadlocinfo, whose layout is the UCRT's otherwise; they link against that runtime then)
+        version = next((d.split("=", 1)[1] for d in defines if d.startswith("-D_MSVCR_VER=")), None)
+        crt_link = CRT_LINK if version is None else ["-mcrtdll=" + ("msvcrt" if version == "0" else "msvcr" + version)]
+        if version is not None:      # (crt_start.c: no invalid parameter handler of mingw's startup code, as in Wine)
+            crt_start = os.path.join(objdir, "crt_start.o")
+            if run([CC, "-O1", "-c", "-o", crt_start, os.path.join(HERE, "crt_start.c")]).returncode == 0:
+                crt_link = [crt_start] + crt_link
 
         def comp(s):
             return s, compile_one(s, os.path.join(objdir, os.path.basename(s)[:-2] + ".o"), dll_gen, defines)
