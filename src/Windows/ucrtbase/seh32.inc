@@ -16,7 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-/* msvcrt.dll for i386: the handlers of the Microsoft compilers' __try blocks. Included by msvcrt.c when it is built for i386.
+/* ucrtbase.dll for i386: the handlers of the Microsoft compilers' __try blocks. Included by ucrtbase.c when it is built for i386.
  *
  * A function with __try links this frame at FS:[0] (its registration record is the first two fields), with _except_handler3 or, with stack cookies,
  * _except_handler4_common as its handler:
@@ -144,7 +144,7 @@ API int __cdecl _except_handler4_common(ULONG *cookie, void (__fastcall *check_c
 
 /* ---- what the old 32-bit Microsoft C++ runtime start-up and code import from msvcrt.dll -----------------------------------------------------------------------
  * A library built with Visual C++ 6 against msvcrt.dll (a setup program's plug-in, say) imports the global operator new and delete, the destructor of
- * type_info, and the flag for the Pentium's division bug. They are exported under the compiler's names by msvcrt32.def. */
+ * type_info, and the flag for the Pentium's division bug. They are exported under the compiler's names by ucrtbase32.def. */
 void *__cdecl msvcrt_operator_new(size_t_ bytes) { return malloc(bytes ? bytes : 1); }
 void __cdecl msvcrt_operator_delete(void *memory) { free(memory); }
 int msvcrt_adjust_fdiv = 0;      /* (no processor this runs on has that bug) */

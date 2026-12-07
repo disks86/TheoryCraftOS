@@ -142,11 +142,11 @@ What each of the second group needed says what to look for in the others:
   passed on as they are, which is right only for a caller that writes the kernel's layout. A 32-bit program that brings a driver half of its
   own would need them converted; none has been seen.
 
-**The old C runtime.** A program built against msvcrt.dll itself (not the universal runtime's api sets) knows the size of a stream: it finds stdout
-and stderr 32 and 64 bytes after what `__p__iob()` gives it (or the `_iob` it imports), and locks a stream of its own around its own printf - the
-three by `_lock()`, any other by entering the critical section the old runtime keeps right after the stream. So a stream is 32 bytes in the 32-bit
-msvcrt (48 in the 64-bit one), and one that `fopen` makes is followed by a critical section, in both. Not there: the fields a Visual C++ 6 program's
-`getc` and `putc` macros read in the stream (`_cnt`, `_ptr`) and the `_filbuf` and `_flsbuf` they call.
+**The old C runtime.** A program built against msvcrt.dll itself (not the universal runtime's api sets) knows the layout of a stream: it finds
+stdout and stderr 32 and 64 bytes after what `__p__iob()` gives it (or the `_iob` it imports), locks a stream of its own around its own printf,
+and a Visual C++ 6 program's `getc` and `putc` macros read `_cnt` and `_ptr` in the stream and call `_filbuf` and `_flsbuf`. msvcrt.dll is
+Wine's msvcrt (src/Windows/msvcr90 built with `_MSVCR_VER=0`, docs/WindowsUserMode.md), whose `FILE` is Windows' (32 bytes in the 32-bit
+library, 48 in the 64-bit one) with those fields and functions.
 
 - **Exports that are not implemented** are stubs, as in the 64-bit libraries, but a stdcall stub has to take its arguments off the stack: the
   sizes come from the import libraries i686-w64-mingw32 ships (scripts/gen-wow64-stubs.py). The NT services nothing here has a prototype for are
@@ -199,12 +199,14 @@ msvcrt (48 in the 64-bit one), and one that `fopen` makes is followed by a criti
     unhandled-exception filter (kernel32's `UnhandledExceptionFilter`), and then the process ends with the exception's code.
   - `RtlUnwind` calls the handlers of the frames above the target with `EXCEPTION_UNWINDING`, takes their records off the list, and returns.
   - `RtlRaiseException` captures the caller's registers, so a handler that says "continue" goes back with all of them.
-  - msvcrt.dll has the handlers of the Microsoft compilers' `__try` frames (src/Windows/msvcrt/seh32.inc): `_except_handler3`,
-    `_except_handler4_common`, `_local_unwind2/4`, `_global_unwind2`, `_abnormal_termination`. A program that links the C runtime statically
-    brings its own and needs only `RtlUnwind`.
-  - msvcrt.dll also has the 32-bit compiler's **C++ exceptions**: `_CxxThrowException` and `__CxxFrameHandler` (try blocks, catch by type, by
-    reference and `catch (...)`, the destructors of the function's objects, `throw;`), and the operators and data an old C++ library imports
-    (`operator new` and `delete`, `type_info`'s destructor, `_adjust_fdiv`; their compiler-made names are in src/Windows/msvcrt/msvcrt32.def).
+  - msvcrt.dll (Wine's except_i386.c) has the handlers of the Microsoft compilers' `__try` frames: `_except_handler2/3`,
+    `_except_handler4_common`, `_local_unwind2/4`, `_global_unwind2`, `_abnormal_termination`; ucrtbase.dll has its own
+    (src/Windows/ucrtbase/seh32.inc). A program that links the C runtime statically brings its own and needs only `RtlUnwind`.
+  - msvcrt.dll also has the Microsoft compiler's **C++ exceptions** and RTTI, on i386 as on x86-64: `_CxxThrowException`,
+    `__CxxFrameHandler`/`2`/`3`, `__CxxDetectRethrow`, `__RTtypeid`, `__RTDynamicCast`, `type_info`, `exception`, `bad_cast`, `bad_typeid`,
+    and the operators and data an old C++ library imports (`operator new` and `delete`, `_adjust_fdiv`). tests/windows/msvc_cxxeh.sh runs
+    code built for the Microsoft C++ ABI against it on both processors. ucrtbase.dll keeps a smaller i386-only set of its own
+    (src/Windows/ucrtbase/seh32.inc, names in ucrtbase32.def) for the versioned runtimes folded into it.
 
 ## The registry's two views
 
@@ -271,10 +273,9 @@ Not done yet, in the order planned:
    opengl32's 32-bit conversions are compiled and not run. vulkan-1 is not built for i386.
 2. **The long tail in ntdll, kernel32 and msvcrt**: the services ntdll has no prototype for are stubs; `NtQuerySystemInformation`'s classes
    with pointers or pointer-sized numbers in them (the process list, the basic information) are passed unconverted (`NtQueryObject`'s name and
-   type are converted); a Visual C++ 6 program's `getc`/`putc` macros and `_filbuf`/`_flsbuf` (above).
-3. **What exceptions still lack**: C++ exceptions are there for 32-bit programs only (a 64-bit msvcrt.dll has neither `__CxxFrameHandler` nor
-   `_CxxThrowException`), without exception specifications and without tests of their own (a real setup program's plug-in is what has run them);
-   the stack cookies of `_except_handler4` are not checked; `setjmp`/`longjmp` do not unwind; a 32-bit program is not
+   type are converted).
+3. **What exceptions still lack**: the C++ exceptions of the runtimes folded into ucrtbase.dll (vcruntime140's `__CxxFrameHandler4`, msvcr100's)
+   are i386-only and without exception specifications (msvcrt.dll's are complete on both processors); the stack cookies of `_except_handler4` are not checked; `setjmp`/`longjmp` do not unwind; a 32-bit program is not
    debugged (no debug events for it); a stack overflow ends the program (no guard-page exception on the 32-bit stack).
 4. **Setup programs**: Nullsoft (NSIS) and Inno Setup programs run when they install without showing themselves, and the App Manager runs
    them (docs/AppManager.md): Notepad++'s and qBittorrent's (NSIS), WinMerge's (Inno Setup 5) and TreeSize Free's (Inno Setup 6) have installed

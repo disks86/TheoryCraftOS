@@ -1,3 +1,3 @@
-LIBRARY msvcrt.dll
+LIBRARY ucrtbase.dll
 EXPORTS
 __C_specific_handler = ntdll.__C_specific_handler

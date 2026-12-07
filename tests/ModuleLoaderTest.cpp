@@ -213,12 +213,13 @@ static void test_names() {
   CHECK(api_set_host("API-MS-Win-shcore-obsolete-l1-1-0") && StringView(api_set_host("API-MS-Win-shcore-obsolete-l1-1-0")).equals("shcore.dll") && !api_set_host("shcore.dll") &&
         !api_set_host("api-ms-win-") && !api_set_host(""));      // (with ".dll" or without; a library's own name is not an API set)
   CHECK(name("WINSPOOL.DRV") == "winspool.dll" && name("bthprops.cpl") == "bthprops.dll" && name("other.cpl") == "other.cpl");
-  CHECK(name("api-ms-win-crt-stdio-l1-1-0.dll") == "msvcrt.dll" && name("UCRTBASE.DLL") == "msvcrt.dll" && name("msvcr120.dll") == "msvcrt.dll" && name("msvcrt") == "msvcrt.dll");      // every C runtime is the one msvcrt.dll
+  CHECK(name("api-ms-win-crt-stdio-l1-1-0.dll") == "ucrtbase.dll" && name("UCRTBASE.DLL") == "ucrtbase.dll" && name("msvcr120.dll") == "ucrtbase.dll" && name("crtdll.dll") == "ucrtbase.dll");      // the C runtimes are the one ucrtbase.dll
+  CHECK(name("msvcrt") == "msvcrt.dll" && name("MSVCRT.DLL") == "msvcrt.dll");      // but msvcrt.dll is a library of its own (Wine's msvcrt)
   CHECK(name("XInput9_1_0.dll") == "xinput1_4.dll" && name("xinput1_3.dll") == "xinput1_4.dll" && name("XINPUT1_4.DLL") == "xinput1_4.dll" && name("xinputuap") == "xinput1_4.dll");      // every XInput is one library
   CHECK(name("xinput.dll") == "xinput.dll" && name("wsock32.dll") == "ws2_32.dll");
-  CHECK(name("vcruntime140.dll") == "msvcrt.dll" && name("user32.dll") == "user32.dll");
-  CHECK(name("MSVCP90.dll") == "msvcp90.dll" && name("msvcp80") == "msvcp80.dll" && name("msvcp100.dll") == "msvcrt.dll" && name("MSVCR90.DLL") == "msvcr90.dll" &&
-        name("msvcr80") == "msvcr80.dll" && name("msvcr100.dll") == "msvcrt.dll" && name("msvcr71.dll") == "msvcrt.dll");      // (msvcr80/90 and msvcp80/90 are real libraries)
+  CHECK(name("vcruntime140.dll") == "ucrtbase.dll" && name("user32.dll") == "user32.dll");
+  CHECK(name("MSVCP90.dll") == "msvcp90.dll" && name("msvcp80") == "msvcp80.dll" && name("msvcp100.dll") == "ucrtbase.dll" && name("MSVCR90.DLL") == "msvcr90.dll" &&
+        name("msvcr80") == "msvcr80.dll" && name("msvcr100.dll") == "ucrtbase.dll" && name("msvcr71.dll") == "ucrtbase.dll");      // (msvcr80/90 and msvcp80/90 are real libraries)
   CHECK(name("") == "<error>" && name(std::string(200, 'a').c_str()) == "<error>");
 }
 
@@ -430,15 +431,15 @@ static void write_file(filesystem::IFileSystem& fs, const char* path, const std:
 
 // Side-by-side manifests: a program's private assemblies (Chrome: chrome.exe -> "<version>\\<version>.manifest" -> chrome_elf.dll in that folder).
 // A C runtime the program brought (Unigine Heaven has msvcr100.dll and msvcp100.dll in its folder) is that file, under its own name; one it did not bring is
-// msvcrt.dll, as before. The program's imports, a library's imports (msvcp100 -> MSVCR100) and names looked up later all agree.
+// ucrtbase.dll, as before. The program's imports, a library's imports (msvcp100 -> MSVCR100) and names looked up later all agree.
 static void test_own_runtimes() {
   auto run = [](bool brought) {
     Provider provider;
-    Spec msvcrt; msvcrt.dll_name = "msvcrt.dll"; msvcrt.exports = {{"malloc", ""}, {"free", ""}};
+    Spec ucrt; ucrt.dll_name = "ucrtbase.dll"; ucrt.exports = {{"malloc", ""}, {"free", ""}};
     Spec r100; r100.dll_name = "msvcr100.dll"; r100.base = 0x10000000ull; r100.exports = {{"malloc", ""}, {"_malloc_crt", ""}};
     Spec p100; p100.dll_name = "msvcp100.dll"; p100.base = 0x10100000ull; p100.exports = {{"?_Xlength_error@std@@YAXPBD@Z", ""}};
     p100.imports = {{"MSVCR100.dll", "_malloc_crt"}};
-    provider.libraries["msvcrt.dll"] = build(msvcrt).bytes;
+    provider.libraries["ucrtbase.dll"] = build(ucrt).bytes;
     provider.libraries["msvcr100.dll"] = build(r100).bytes;
     provider.libraries["msvcp100.dll"] = build(p100).bytes;
     if (brought) provider.own = {"msvcr100.dll", "msvcp100.dll"};
@@ -455,19 +456,19 @@ static void test_own_runtimes() {
     ModuleSet set(A);
     String detail(A);
     CHECK(load_windows_modules(space, A, pe, ConstByteView(exe.bytes.data(), exe.bytes.size()), "browser_x86.exe", provider, &set, &detail) == LoadStatus::Ok);
-    const Module* crt = set.find("msvcrt.dll");
+    const Module* crt = set.find("ucrtbase.dll");
     const Module* own_r = set.find("msvcr100.dll");
     const Module* own_p = set.find("msvcp100.dll");
-    CHECK(crt != nullptr);      // (msvcr120.dll was not brought: it is msvcrt.dll either way)
+    CHECK(crt != nullptr);      // (msvcr120.dll was not brought: it is ucrtbase.dll either way)
     String name(A);
     if (brought) {
       CHECK(set.count() == 4 && own_r && own_p && set.owns_runtime("msvcr100.dll") && !set.owns_runtime("msvcr120.dll"));
       CHECK(own_r && u64_at(space, 0x140000000ull + exe.slots[0]) == own_r->base + 0x1010);           // malloc from the program's msvcr100.dll
       CHECK(own_p && u64_at(space, 0x140000000ull + exe.slots[1]) == own_p->base + 0x1010);
-      CHECK(crt && u64_at(space, 0x140000000ull + exe.slots[2]) == crt->base + 0x1020);               // free from msvcrt.dll (msvcr120)
+      CHECK(crt && u64_at(space, 0x140000000ull + exe.slots[2]) == crt->base + 0x1020);               // free from ucrtbase.dll (msvcr120)
       CHECK(set.export_address("MSVCR100", "_malloc_crt") == own_r->base + 0x1020);                   // a later lookup by the name
       CHECK(set.library_name("C:\\App\\MsVcR100.DLL", &name) && str(name.view()) == "msvcr100.dll");
-      CHECK(set.library_name("msvcr120.dll", &name) && str(name.view()) == "msvcrt.dll");
+      CHECK(set.library_name("msvcr120.dll", &name) && str(name.view()) == "ucrtbase.dll");
       // msvcp100.dll's own import of MSVCR100 is the program's msvcr100.dll too, and msvcr100 starts first
       bool ordered = false;
       for (uint64_t i = 0; i < set.init_count(); ++i) if (set.init_at(i).name.view().equals("msvcr100.dll")) { ordered = true; break; } else if (set.init_at(i).name.view().equals("msvcp100.dll")) break;
@@ -475,8 +476,8 @@ static void test_own_runtimes() {
     } else {
       CHECK(set.count() == 2 && !own_r && !own_p && !set.owns_runtime("msvcr100.dll"));
       CHECK(crt && u64_at(space, 0x140000000ull + exe.slots[0]) == crt->base + 0x1010);
-      CHECK(set.missing_count() == 1);      // (msvcrt.dll has no ?_Xlength_error: a stub, as before)
-      CHECK(set.library_name("MSVCR100.dll", &name) && str(name.view()) == "msvcrt.dll");
+      CHECK(set.missing_count() == 1);      // (ucrtbase.dll has no ?_Xlength_error: a stub, as before)
+      CHECK(set.library_name("MSVCR100.dll", &name) && str(name.view()) == "ucrtbase.dll");
     }
   };
   run(true);

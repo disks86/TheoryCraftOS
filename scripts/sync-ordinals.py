@@ -108,8 +108,8 @@ def main():
         sys.exit(__doc__)
     windows_dir = sys.argv[1]
     built_dir = sys.argv[2] if len(sys.argv) > 2 else os.path.join(ROOT, "build", "windows")
-    # (ntdll, kernel32, msvcrt and win32u are imported by name only; their exports are many and their ordinals change between versions of Windows)
-    dlls = sys.argv[3:] or sorted(f[:-4] for f in os.listdir(built_dir) if f.endswith(".dll") and f[:-4] not in ("ntdll", "kernel32", "msvcrt", "win32u"))
+    # (ntdll, kernel32, msvcrt, ucrtbase and win32u are imported by name only; their exports are many and their ordinals change between versions of Windows)
+    dlls = sys.argv[3:] or sorted(f[:-4] for f in os.listdir(built_dir) if f.endswith(".dll") and f[:-4] not in ("ntdll", "kernel32", "msvcrt", "ucrtbase", "win32u"))
     for dll in dlls:
         result = sync(dll, windows_dir, built_dir)
         if result is None:

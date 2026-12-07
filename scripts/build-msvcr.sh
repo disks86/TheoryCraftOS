@@ -21,12 +21,17 @@
 # library, include for the Windows API), because its sources are written against their structures; the few headers Wine makes from .idl files are made
 # here with widl. The export tables come from the .spec files and, for the exports Wine has as stubs, tcos_exports90.spec / tcos_exports80.spec
 # (scripts/gen-msvcp-def.py).
+# msvcrt.dll, the system's own C runtime, is the same sources built with _MSVCR_VER=0, as Wine builds its dlls/msvcrt; its export table is msvcrt.spec with
+# tcos_exports_msvcrt.spec (the exports of Windows' msvcrt.dll that Wine has as stubs or leaves out).
 # Usage: scripts/build-msvcr.sh <x86_64|i686> <output folder> <folder holding kernel32, ntdll, advapi32 and user32 to link against: lib<name>.a or <name>.dll>
+#        [<dll> ...]      (msvcrt, msvcr90, msvcr80; msvcr90 and msvcr80 if none is named)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 arch=$1
 out=$2
 libdir=$3
+shift 3
+dlls=${*:-msvcr90 msvcr80}
 src=src/Windows/msvcr90
 cc=$arch-w64-mingw32-gcc
 ar=$arch-w64-mingw32-ar
@@ -44,7 +49,7 @@ if [ "$arch" = i686 ]; then
   link_flags="-Wl,--enable-stdcall-fixup"
   widl_arch=--win32
   entry=_DllMain@12
-  bases="90:0x6b800000 80:0x6b000000"
+  bases="msvcrt:0x6a800000 msvcr90:0x6b800000 msvcr80:0x6b000000"
 else
   # (-fno-reorder-blocks-and-partition: a __TRY's language handler goes into its function's unwind information from the block itself,
   # compat/wine/exception.h, so the block must stay in the function's one piece of code)
@@ -53,9 +58,9 @@ else
   link_flags=""
   widl_arch=--win64
   entry=DllMain
-  bases="90:0x187000000 80:0x187200000"
+  bases="msvcrt:0x187400000 msvcr90:0x187000000 msvcr80:0x187200000"
 fi
-obj=$out/msvcr-obj
+obj=$out/msvcr-obj-$(echo $dlls | tr ' ' -)      # (a folder of its own per set of DLLs: CMake may build msvcrt and msvcr90/msvcr80 side by side)
 pids=""
 wait_all() {      # (the compilers run side by side; any one failing fails the build)
   local failed=0
@@ -110,10 +115,15 @@ fi
 
 sources="console cpp ctype data dir environ errno except except_i386 except_x86_64 exception_ptr exit file heap iob locale lock main math mathf mbcs misc
          onexit process scanf sincos string thread time undname wcs
-         tcos_conio tcos_cxx tcos_mbcs tcos_misc tcos_printf"
-for pair in $bases; do
-  version=${pair%%:*}
-  base=${pair#*:}
+         tcos_conio tcos_cxx tcos_mbcs tcos_misc tcos_msvcrt tcos_printf"
+for dll in $dlls; do
+  base=
+  for pair in $bases; do [ "${pair%%:*}" = "$dll" ] && base=${pair#*:}; done
+  [ -n "$base" ] || { echo "build-msvcr.sh: unknown C runtime $dll" >&2; exit 1; }
+  case $dll in
+    msvcrt) version=0; additions=$src/tcos_exports_msvcrt.spec ;;
+    *) version=${dll#msvcr}; additions=$src/tcos_exports$version.spec ;;
+  esac
   vobj=$obj/$version
   mkdir -p "$vobj"
   objects=""
@@ -123,9 +133,9 @@ for pair in $bases; do
     objects="$objects $vobj/$name.o"
   done
   wait_all
-  # (the "@ stub" lines of Wine's spec, exports Wine has no code for, are implemented by the tcos_*.c files: tcos_exports<version>.spec maps each to its
+  # (the "@ stub" lines of Wine's spec, exports Wine has no code for, are implemented by the tcos_*.c files: the additions spec maps each to its
   # function)
-  python3 scripts/gen-msvcp-def.py "$src/msvcr$version.spec" "$arch" "msvcr$version.dll" "$vobj/msvcr$version.def" "$src/tcos_exports$version.spec"
+  python3 scripts/gen-msvcp-def.py "$src/$dll.spec" "$arch" "$dll.dll" "$vobj/$dll.def" "$additions"
   $cc -shared -nostdlib -Wl,--entry=$entry -Wl,--image-base=$base $link_flags \
-      -o "$out/msvcr$version.dll" $objects $crt0_objects "$vobj/msvcr$version.def" "$obj/libmusl.a" $libs -lgcc
+      -o "$out/$dll.dll" $objects $crt0_objects "$vobj/$dll.def" "$obj/libmusl.a" $libs -lgcc
 done

@@ -299,6 +299,8 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
   ByteBuffer window_title(allocator), desktop_info(allocator);
   if (input.startup && (!utf16(input.startup->title, &window_title) || !utf16(input.startup->desktop, &desktop_info))) [[unlikely]] return LoadStatus::Malformed;
   const uint64_t title_bytes = window_title.size(), desktop_bytes = desktop_info.size();
+  const ConstByteView runtime_data = input.startup ? input.startup->runtime_data : ConstByteView();      // (RuntimeData: at most 0xFFFF bytes, the kernel checked)
+  const uint64_t runtime_bytes = runtime_data.size(), runtime_room = (runtime_bytes + 7) & ~uint64_t{7};      // (kept 8-byte aligned after the strings, with room to align its start)
   const uint64_t path_bytes = image_path.size(), command_bytes = command_line.size(), directory_bytes = directory.size(), environment_bytes = environment.size();
 
   // --- the static TLS of the program and of the libraries: one template per module that has a TLS directory, numbered in the order they are found
@@ -343,7 +345,7 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
   // --- one region: PEB | TEB | parameters and strings | TLS array and block
   uint64_t strings_at = kParametersHeader;
   const uint64_t directory_room = directory_bytes + 2 > 520 ? directory_bytes + 2 : 520;      // (MAX_PATH characters, as Windows keeps the current directory)
-  const uint64_t strings_bytes = path_bytes + command_bytes + directory_room + environment_bytes + title_bytes + desktop_bytes + 32;      // (the three strings are followed by a NUL each: 6 of the 16)
+  const uint64_t strings_bytes = path_bytes + command_bytes + directory_room + environment_bytes + title_bytes + desktop_bytes + runtime_room + 40;      // (the three strings are followed by a NUL each: 6 of the 16)
   uint64_t parameters_bytes = 0, tls_bytes = 0, total = 0;
   if (strings_bytes > kMaxStartupBytes || !AddressSpace::round_up(strings_at + strings_bytes, &parameters_bytes)) [[unlikely]] return LoadStatus::Malformed;
   if (!AddressSpace::round_up(tls_total, &tls_bytes)) [[unlikely]] return LoadStatus::Malformed;
@@ -357,7 +359,7 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
   const uint64_t peb_bytes = wow64 ? kPebSize + kPage : kPebSize;
   constexpr uint64_t kShellInfoBytes = 2;      // (an empty string: its NUL)
   uint64_t parameters32_bytes = 0;
-  if (wow64 && !AddressSpace::round_up(kParametersHeader + path_bytes + command_bytes + directory_room + title_bytes + desktop_bytes + kShellInfoBytes + 32, &parameters32_bytes))
+  if (wow64 && !AddressSpace::round_up(kParametersHeader + path_bytes + command_bytes + directory_room + title_bytes + desktop_bytes + kShellInfoBytes + runtime_room + 40, &parameters32_bytes))
     [[unlikely]] return LoadStatus::Malformed;
   total = peb_bytes + teb_bytes(space) + parameters_bytes + parameters32_bytes + tls_bytes + ldr_bytes;
   uint64_t base = 0;
@@ -379,6 +381,8 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
   w.bytes(title_at, window_title.view());
   w.bytes(desktop_at, desktop_info.view());
   const uint64_t shell_info_at = desktop_at + desktop_bytes + 2;      // (ShellInfo: empty, its NUL in the block as Windows has it)
+  const uint64_t runtime_at = (shell_info_at + kShellInfoBytes + 7) & ~uint64_t{7};      // RuntimeData: the bytes of the parent's lpReserved2
+  w.bytes(runtime_at, runtime_data);
   w.u32(parameters + 0x00, uint32_t(parameters_bytes));      // MaximumLength
   w.u32(parameters + 0x04, uint32_t(parameters_bytes));      // Length
   w.u32(parameters + 0x08, parameters_flags(input));          // Flags: RTL_USER_PROC_PARAMS_NORMALIZED, and PROCESS_PARAMS_IMAGE_KEY_MISSING
@@ -409,6 +413,7 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
   w.unicode_string(parameters + 0xB0, title_at, title_bytes, title_bytes + 2);      // WindowTitle
   w.unicode_string(parameters + 0xC0, desktop_at, desktop_bytes, desktop_bytes + 2);      // DesktopInfo
   w.unicode_string(parameters + 0xD0, shell_info_at, 0, kShellInfoBytes);      // ShellInfo
+  if (runtime_bytes) w.unicode_string(parameters + 0xE0, runtime_at, runtime_bytes, runtime_bytes);      // RuntimeData (what GetStartupInfo gives as cbReserved2 and lpReserved2)
 
   // --- the PEB
   w.u64(peb + 0x08, ~uint64_t{0});                  // Mutant
@@ -437,6 +442,8 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
     w.bytes(directory32, directory.view());
     w.bytes(title32, window_title.view());
     w.bytes(desktop32, desktop_info.view());
+    const uint64_t runtime32 = (shell32 + kShellInfoBytes + 7) & ~uint64_t{7};
+    w.bytes(runtime32, runtime_data);
     w.u32(p32 + 0x00, uint32_t(parameters32_bytes));       // MaximumLength
     w.u32(p32 + 0x04, uint32_t(parameters32_bytes));       // Length
     w.u32(p32 + 0x08, parameters_flags(input));            // Flags
@@ -458,6 +465,7 @@ LoadStatus build_windows_startup(AddressSpace& space, const exe::PeFile& pe, con
     string32(p32 + 0x70, title32, title_bytes, title_bytes + 2);             // WindowTitle
     string32(p32 + 0x78, desktop32, desktop_bytes, desktop_bytes + 2);       // DesktopInfo
     string32(p32 + 0x80, shell32, 0, kShellInfoBytes);                       // ShellInfo
+    if (runtime_bytes) string32(p32 + 0x88, runtime32, runtime_bytes, runtime_bytes);      // RuntimeData
     w.u32(p32 + 0x290, uint32_t(environment_bytes));                         // EnvironmentSize
 
     // --- the 32-bit PEB (the x86 offsets of Windows 10); the 32-bit ntdll.dll adds the loader lists

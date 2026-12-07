@@ -688,7 +688,8 @@ EXPORT int WINAPI GetCurrencyFormatA(LCID locale, DWORD flags, LPCSTR value, con
 /* How a character sorts: a primary weight (symbols < digits < letters, letters without case or accent), then the accent, then the case (lower before upper). */
 typedef struct { unsigned primary, accent, upper; BOOL ignorable, special; } SortWeight;
 
-static const char k_sort_symbols[] = "\t\n\v\f\r '-,;:!?#._\"()[]{}@*/\\&%`^+<=>|~$";
+/* (the apostrophe and the hyphen first: Windows weighs them in the group before the other symbols and the white space, so in a string sort "AB-D" < "AB D") */
+static const char k_sort_symbols[] = "'-\t\n\v\f\r ,;:!?#._\"()[]{}@*/\\&%`^+<=>|~$";
 static const char k_latin1_base[] = "AAAAAAACEEEEIIIIDNOOOOO*OUUUUY?s";
 static const unsigned char k_latin1_accent[32] = {1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 5, 1, 2, 3, 5, 9, 4, 1, 2, 3, 4, 5, 0, 10, 1, 2, 3, 5, 2, 0, 11};
 

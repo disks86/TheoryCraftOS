@@ -1,7 +1,7 @@
 # Windows programs: libraries and system services
 
 
-Windows (PE) programs run in ring 3 on `ntdll.dll`, `kernel32.dll`, `msvcrt.dll`, `advapi32.dll` and `ws2_32.dll`, freestanding DLLs built from `src/Windows/` and put on
+Windows (PE) programs run in ring 3 on `ntdll.dll`, `kernel32.dll`, `msvcrt.dll`, `ucrtbase.dll`, `advapi32.dll` and `ws2_32.dll`, freestanding DLLs built from `src/Windows/` and put on
 the primary disk image in `C:\Windows\System32` (see [FileSystemLayout.md](FileSystemLayout.md)). ntdll turns the NT services into `SYSCALL`s. The service numbers are this
 OS's own (real Windows renumbers its services in nearly every build, which is why programs call ntdll); `src/Windows/tcos_syscalls.h` and `src/Process/WindowsSyscalls.hpp`
 hold the numbers and `tests/SyscallTest.cpp` checks that they agree. The services behind the system calls are in `src/Process/Windows*.cpp`; the kernel side is
@@ -158,17 +158,24 @@ steps) instead of `QueryPerformanceCounter`; both are user mode now.
 | `NtReleaseModule` | 52 |
 | `NtUnloadModule` | 51 |
 
-**The C runtimes.** Every C runtime name (`msvcr*`, `msvcp*`, `vcruntime*`, `ucrtbase`, the `api-ms-win-crt-*` sets) is this system's `msvcrt.dll`
-(`canonical_library_name`, src/Process/ModuleLoader.cpp), which exports the classic and the Universal CRT's names, so that a program finds a runtime
-without a Visual C++ redistributable. The exceptions are the runtimes of Visual C++ 2005 and 2008: `msvcr80.dll`, `msvcr90.dll`, `msvcp80.dll` and
-`msvcp90.dll` are libraries of their own in System32 and SysWOW64, built from Wine's `dlls/msvcrt` and `dlls/msvcp90` (`src/Windows/msvcr90`,
-`src/Windows/msvcp90`, `scripts/build-msvcr.sh`, `scripts/build-msvcp.sh`), because their programs use structures whose layout is theirs. A program that **brings its own versioned runtime** (a file such as `msvcr100.dll` or `msvcp100.dll` in its own
-folder, as Unigine Heaven does) gets that file instead, under its own name, as on Windows, where the program's folder is searched first and these are not
-known DLLs. Their imports are only kernel32 functions, which are implemented. The choice is made per process and per name the first time an import of
-it is seen (`ModuleSet::library_name`, `own_runtimes_`). A name folded once stays folded, so nothing bound to `msvcrt.dll` changes later.
+**The C runtimes.** `msvcrt.dll` is Windows' C runtime of that name: Wine's `dlls/msvcrt` (with its musl math library) built from the shared C
+runtime sources of `src/Windows/msvcr90` with `_MSVCR_VER=0` by `scripts/build-msvcr.sh`, as Wine builds it, with every export of Windows'
+msvcrt.dll (`msvcrt.spec` plus `tcos_exports_msvcrt.spec` for what Wine leaves out, implemented in `tcos_msvcrt.c` and the other `tcos_*.c`):
+the threadlocinfo locales with Windows' structure layouts, the MSVC C++ exceptions (`_CxxThrowException`, `__CxxFrameHandler*`) and RTTI on
+x86-64 and i386, `FILE` as old programs see it. The runtimes of Visual C++ 2005 and 2008 are libraries of their own too: `msvcr80.dll` and
+`msvcr90.dll` are the same sources built with `_MSVCR_VER=80` and `90`, and `msvcp80.dll` and `msvcp90.dll` are Wine's `dlls/msvcp90`
+(`src/Windows/msvcp90`, `scripts/build-msvcp.sh`), all in System32 and SysWOW64, because their programs use structures whose layout is theirs.
+The other C runtime names (`msvcr*`, `msvcp*`, `vcruntime*`, `ucrtbase`, `crtdll`, the `api-ms-win-crt-*` sets) are this system's `ucrtbase.dll`
+(`src/Windows/ucrtbase`, `canonical_library_name` and `kFoldedRuntime` in src/Process/ModuleLoader.cpp), which exports the Universal CRT's names
+and the classic ones, so that a program finds a runtime without a Visual C++ redistributable. A program that **brings its own versioned runtime** (a
+file such as `msvcr100.dll` or `msvcp100.dll` in its own folder, as Unigine Heaven does) gets that file instead, under its own name, as on Windows,
+where the program's folder is searched first and these are not known DLLs. Their imports are only kernel32 functions, which are implemented. The
+choice is made per process and per name the first time an import of it is seen (`ModuleSet::library_name`, `own_runtimes_`). A name folded once
+stays folded, so nothing bound to `ucrtbase.dll` changes later.
 `NtLoadModule` asks the same (`IModuleHost::owns_runtime`). Not covered: an app-local Universal CRT (`ucrtbase.dll` with its `api-ms-win-crt-*`
-forwarders), and a runtime the program first loads by `LoadLibrary` without having imported it (that one is folded). Test: `ModuleLoaderTest`
-(`test_own_runtimes`).
+forwarders), and a runtime the program first loads by `LoadLibrary` without having imported it (that one is folded). Tests: `ModuleLoaderTest`
+(`test_own_runtimes`), Wine's msvcrt tests (`scripts/winetest.sh msvcrt`) and `tests/windows/msvc_cxxeh.sh` (C++ exceptions and RTTI of code
+built for the Microsoft C++ ABI, both processors).
 
 ### Libraries of the same name
 

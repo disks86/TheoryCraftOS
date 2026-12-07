@@ -1494,7 +1494,8 @@ static BOOL symbol_demangle(struct parsed_symbol* sym)
     {
         struct datatype_t   ct;
 
-        if (demangle_datatype(sym, &ct, 0))
+        /* TheoryCraftOS: a type followed by more characters is not a type (Windows gives the mangled text back) */
+        if (demangle_datatype(sym, &ct, 0) && !*sym->current)
         {
             sym->result = str_printf(sym, "%s%s", ct.left, ct.right);
             ret = TRUE;

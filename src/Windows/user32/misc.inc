@@ -244,6 +244,41 @@ EXPORT int WINAPI MessageBoxExA(HANDLE hwnd, LPCSTR text, LPCSTR caption, UINT t
   return answer;
 }
 EXPORT int WINAPI MessageBoxA(HANDLE hwnd, LPCSTR text, LPCSTR caption, UINT type) { return MessageBoxExA(hwnd, text, caption, type, 0); }
+/* MessageBoxTimeout: shown as MessageBoxEx (there is no dialog to time out here, so the answer is the default button, not IDTIMEOUT). */
+EXPORT int WINAPI MessageBoxTimeoutW(HANDLE hwnd, LPCWSTR text, LPCWSTR caption, UINT type, WORD language, DWORD milliseconds) {
+  (void)milliseconds;
+  return MessageBoxExW(hwnd, text, caption, type, language);
+}
+EXPORT int WINAPI MessageBoxTimeoutA(HANDLE hwnd, LPCSTR text, LPCSTR caption, UINT type, WORD language, DWORD milliseconds) {
+  (void)milliseconds;
+  return MessageBoxExA(hwnd, text, caption, type, language);
+}
+/* MSGBOXPARAMSW / MSGBOXPARAMSA: the text and caption are strings, or string resource numbers of hInstance. The icon (MB_USERICON), help context and
+ * callback concern the dialog, which is not shown. */
+typedef struct { UINT cbSize; HANDLE hwndOwner; HANDLE hInstance; const void *lpszText; const void *lpszCaption; DWORD dwStyle; const void *lpszIcon;
+                 DWORD_PTR dwContextHelpId; void *lpfnMsgBoxCallback; DWORD dwLanguageId; } TcosMsgBoxParams;
+static const WCHAR *message_box_resource(HANDLE instance, const void *text, WCHAR *buffer, int max) {
+  if (!text || (ULONG_PTR)text >> 16) return text;
+  return LoadStringW(instance, (UINT)(ULONG_PTR)text, buffer, max) > 0 ? buffer : L"";
+}
+EXPORT int WINAPI MessageBoxIndirectW(const TcosMsgBoxParams *params) {
+  if (!params) { SetLastError(ERROR_INVALID_PARAMETER); return 0; }
+  WCHAR text[1024], caption[256];
+  return MessageBoxExW(params->hwndOwner, message_box_resource(params->hInstance, params->lpszText, text, 1024),
+                       message_box_resource(params->hInstance, params->lpszCaption, caption, 256), params->dwStyle, (WORD)params->dwLanguageId);
+}
+EXPORT int WINAPI MessageBoxIndirectA(const TcosMsgBoxParams *params) {
+  if (!params) { SetLastError(ERROR_INVALID_PARAMETER); return 0; }
+  TcosMsgBoxParams wide = *params;
+  WCHAR *t = (ULONG_PTR)params->lpszText >> 16 ? message_box_wide(params->lpszText) : NULL;
+  WCHAR *c = (ULONG_PTR)params->lpszCaption >> 16 ? message_box_wide(params->lpszCaption) : NULL;
+  if (t) wide.lpszText = t;
+  if (c) wide.lpszCaption = c;
+  const int answer = MessageBoxIndirectW(&wide);
+  if (t) HeapFree(GetProcessHeap(), 0, t);
+  if (c) HeapFree(GetProcessHeap(), 0, c);
+  return answer;
+}
 
 /* ---- window stations and desktops ------------------------------------------------------------------------------------------------------------------------------- */
 

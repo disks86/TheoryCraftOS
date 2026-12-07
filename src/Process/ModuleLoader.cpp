@@ -72,13 +72,15 @@ bool canonical_library_name(StringView name, String* out) {
   if (text.equals("wsock32.dll") || text.equals("winsock.dll")) return out->assign("ws2_32.dll");
   // Every version of XInput is the one library (xinput1_4.dll exports the older ones' names and ordinals too).
   if (starts_with(text, "xinput1_") || text.equals("xinput9_1_0.dll") || text.equals("xinputuap.dll")) return out->assign("xinput1_4.dll");
-  // The C and C++ runtimes of Visual C++ 2005 and 2008 are libraries of their own, built from Wine's (src/Windows/msvcr90, src/Windows/msvcp90): programs
-  // of those compilers look into their structures (threadlocinfo, FILE, the C++ exception records), whose layouts are theirs and not msvcrt.dll's.
-  if (text.equals("msvcp80.dll") || text.equals("msvcp90.dll") || text.equals("msvcr80.dll") || text.equals("msvcr90.dll")) return true;
-  // All the C runtimes are one library here: it exports both the classic msvcrt names and the Universal CRT's.
-  if (text.equals("ucrtbase.dll") || text.equals("ucrtbased.dll") || text.equals("crtdll.dll") || starts_with(text, "msvcr") ||
-      starts_with(text, "vcruntime") || starts_with(text, "msvcp"))
-    return out->assign("msvcrt.dll");
+  // msvcrt.dll is Windows' msvcrt.dll, and the C and C++ runtimes of Visual C++ 2005 and 2008 are libraries of their own: all are built from Wine's
+  // (src/Windows/msvcr90, src/Windows/msvcp90), since programs look into their structures (threadlocinfo, FILE, the C++ exception records), whose
+  // layouts are theirs. The other C runtimes are one library here, ucrtbase.dll (the Universal CRT, src/Windows/ucrtbase), which also exports the
+  // classic msvcrt names that the other versioned runtimes have.
+  if (text.equals("msvcrt.dll") || text.equals("msvcp80.dll") || text.equals("msvcp90.dll") || text.equals("msvcr80.dll") || text.equals("msvcr90.dll"))
+    return true;
+  if (text.equals("ucrtbased.dll") || text.equals("crtdll.dll") || starts_with(text, "msvcr") || starts_with(text, "vcruntime") ||
+      starts_with(text, "msvcp"))
+    return out->assign(kFoldedRuntime);
   return true;
 }
 
@@ -373,7 +375,7 @@ bool ModuleSet::owns_runtime(StringView plain_name) const {
 
 bool ModuleSet::library_name(StringView name, String* out) const {
   if (!canonical_library_name(name, out)) return false;
-  if (own_runtimes_.count() == 0 || !out->view().equals("msvcrt.dll")) return true;
+  if (own_runtimes_.count() == 0 || !out->view().equals(kFoldedRuntime)) return true;
   String plain(allocator_);
   if (!plain_library_name(name, &plain)) return false;
   return !owns_runtime(plain.view()) || out->assign(plain.view());
@@ -419,8 +421,8 @@ struct Context {
 };
 
 // An import of a versioned C runtime that the program brought (a file of that name in its own folders) makes that runtime the process's own: from then
-// on the name is that file, not msvcrt.dll. Decided once per name, the first time it is seen and before anything is bound to it; a name that was
-// folded once stays folded (what was bound to msvcrt.dll for it stays right). False if memory ran out.
+// on the name is that file, not ucrtbase.dll. Decided once per name, the first time it is seen and before anything is bound to it; a name that was
+// folded once stays folded (what was bound to ucrtbase.dll for it stays right). False if memory ran out.
 bool note_own_runtime(Context& c, StringView imported) {
   String plain(c.allocator);
   if (!plain_library_name(imported, &plain) || !is_versioned_runtime(plain.view())) return true;

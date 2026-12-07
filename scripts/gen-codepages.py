@@ -14,7 +14,7 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Writes src/Windows/kernel32/codepage_data.inc: the tables of the code pages kernel32 converts (single byte ones, and the double byte ones 932, 936, 949 and 950), made with
+"""Writes src/Windows/kernel32/codepage_data.inc: the tables of the code pages kernel32 converts (single byte ones, and the double byte ones 932, 936, 949, 950 and 1361), made with
 the codecs of Python. For each page: the characters of the single bytes, for the double byte pages the lead bytes and the characters of the pairs, and the reverse (sorted by
 character).
 
@@ -41,7 +41,11 @@ SINGLE = [
     (28599, "iso8859_9", "ISO 8859-9 Turkish"), (28603, "iso8859_13", "ISO 8859-13 Estonian"), (28605, "iso8859_15", "ISO 8859-15 Latin 9"),
 ]
 DOUBLE = [(932, "cp932", "ANSI/OEM - Japanese Shift-JIS"), (936, "cp936", "ANSI/OEM - Simplified Chinese GBK"), (949, "cp949", "ANSI/OEM - Korean"),
-          (950, "cp950", "ANSI/OEM - Traditional Chinese Big5")]
+          (950, "cp950", "ANSI/OEM - Traditional Chinese Big5"), (1361, "johab", "ANSI/OEM - Korean (Johab)")]
+# The lead bytes each double byte page declares (what GetCPInfo gives in LeadByte, and what IsDBCSLeadByteEx and the conversions take as the first byte of a pair):
+# Windows' tables, which include lead bytes under which no character is defined (932's 0x85, 0x86 and 0xEB..0xEF, for example).
+LEAD_RANGES = {932: [(0x81, 0x9F), (0xE0, 0xFC)], 936: [(0x81, 0xFE)], 949: [(0x81, 0xFE)], 950: [(0x81, 0xFE)],
+               1361: [(0x84, 0xD3), (0xD8, 0xDE), (0xE0, 0xF9)]}
 
 
 def single_byte(codec):
@@ -56,22 +60,22 @@ def single_byte(codec):
     return table
 
 
-def double_byte(codec):
+def double_byte(cp, codec):
     singles = single_byte(codec)
     leads = []
     pairs = {}
-    for lead in range(0x81, 0xFF):
+    for lead in (b for first, last in LEAD_RANGES[cp] for b in range(first, last + 1)):
+        singles[lead] = 0xFFFD      # (a lead byte is no character of its own: no character converts to it alone)
         row = {}
-        for trail in range(0x40, 0x100):
+        for trail in range(0x30, 0x100):      # (Johab's trail bytes start at 0x31)
             try:
                 ch = bytes([lead, trail]).decode(codec)
             except UnicodeDecodeError:
                 continue
             if len(ch) == 1:
                 row[trail] = ord(ch)
-        if row:
-            leads.append(lead)
-            pairs[lead] = row
+        leads.append(lead)      # (a declared lead byte with no characters under it is still one: its pairs are undefined)
+        pairs[lead] = row
     return singles, leads, pairs
 
 
@@ -131,7 +135,7 @@ def main():
         emit_dwords(out, "cp%d_best_fit" % cp, fit or [0])
         entries.append('  { %d, 0, "%s", cp%d_to_wide, NULL, NULL, cp%d_from_wide, %d, cp%d_best_fit, %d },' % (cp, name, cp, cp, len(rev), cp, len(fit)))
     for cp, codec, name in DOUBLE:
-        singles, leads, pairs = double_byte(codec)
+        singles, leads, pairs = double_byte(cp, codec)
         emit_words(out, "cp%d_to_wide" % cp, singles)
         index = [0] * 256
         for i, lead in enumerate(leads):

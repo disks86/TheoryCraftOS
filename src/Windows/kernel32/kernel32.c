@@ -631,8 +631,9 @@ EXPORT void WINAPI GetStartupInfoW(LPSTARTUPINFOW info) {
   info->dwXCountChars = pp->CountCharsX; info->dwYCountChars = pp->CountCharsY; info->dwFillAttribute = pp->FillAttribute;
   info->dwFlags = pp->WindowFlags;
   info->wShowWindow = (WORD)pp->ShowWindowFlags;
-  info->cbReserved2 = 0;
-  info->lpReserved2 = NULL;
+  const UNICODE_STRING *runtime = (const UNICODE_STRING *)((const BYTE *)pp + PARAMS_RUNTIME_DATA);      /* RuntimeData: the block the parent gave as lpReserved2 */
+  info->cbReserved2 = runtime->Buffer ? runtime->Length : 0;
+  info->lpReserved2 = runtime->Length ? (BYTE *)runtime->Buffer : NULL;
   if (pp->WindowFlags & 0x100) {
     info->hStdInput = pp->StandardInput;
     info->hStdOutput = pp->StandardOutput;
@@ -656,6 +657,7 @@ EXPORT void WINAPI GetStartupInfoA(LPSTARTUPINFOA info) {
       cached.dwX = wide.dwX; cached.dwY = wide.dwY; cached.dwXSize = wide.dwXSize; cached.dwYSize = wide.dwYSize;
       cached.dwXCountChars = wide.dwXCountChars; cached.dwYCountChars = wide.dwYCountChars; cached.dwFillAttribute = wide.dwFillAttribute;
       cached.dwFlags = wide.dwFlags; cached.wShowWindow = wide.wShowWindow;
+      cached.cbReserved2 = wide.cbReserved2; cached.lpReserved2 = wide.lpReserved2;
       if (pp->WindowFlags & 0x100) { cached.hStdInput = pp->StandardInput; cached.hStdOutput = pp->StandardOutput; cached.hStdError = pp->StandardError; }
       else cached.hStdInput = cached.hStdOutput = cached.hStdError = INVALID_HANDLE_VALUE;
       state = 2;
@@ -2686,7 +2688,7 @@ EXPORT BOOL WINAPI CreateProcessW(LPCWSTR application, LPWSTR command_line, LPSE
   }
   /* the startup block of the kernel: size, STARTF_ flags, position, size, characters, fill, show, console flags, reserved; the console; the title and the desktop; the process
      that stands in for the parent (an attribute) and the handles that are inherited (an attribute) */
-  struct { ULONG words[12]; HANDLE console; PUNICODE_STRING title, desktop; HANDLE parent; HANDLE *inherit_list; ULONG inherit_count, reserved; HANDLE debug_object; } block;
+  struct { ULONG words[12]; HANDLE console; PUNICODE_STRING title, desktop; HANDLE parent; HANDLE *inherit_list; ULONG inherit_count, reserved; HANDLE debug_object; PVOID runtime; ULONG runtime_size, reserved2; } block;
   UNICODE_STRING title_string, desktop_string;
   memset(&block, 0, sizeof(block));
   block.words[0] = sizeof(block);
@@ -2696,6 +2698,11 @@ EXPORT BOOL WINAPI CreateProcessW(LPCWSTR application, LPWSTR command_line, LPSE
     block.words[6] = startup->dwXCountChars; block.words[7] = startup->dwYCountChars; block.words[8] = startup->dwFillAttribute; block.words[9] = startup->wShowWindow;
     if (startup->lpTitle) { unicode_string(&title_string, startup->lpTitle); block.title = &title_string; }
     if (startup->lpDesktop) { unicode_string(&desktop_string, startup->lpDesktop); block.desktop = &desktop_string; }
+    if (startup->cbReserved2 && startup->lpReserved2) {      /* the C runtime's block for its child (the descriptors it inherits): the child's RuntimeData */
+      block.runtime = startup->lpReserved2;
+      block.runtime_size = startup->cbReserved2;
+      nt_flags |= 0x2000;
+    }
   }
   if (!block.title) { unicode_string(&title_string, image); block.title = &title_string; }      /* (a program without a title has its own path as the title) */
   BOOL fresh_console = FALSE;
@@ -2781,7 +2788,7 @@ EXPORT BOOL WINAPI CreateProcessA(LPCSTR application, LPSTR command_line, LPSECU
     wide_startup.info.lpDesktop = wide_desktop;
   }
   if ((application && !wide_application) || (command_line && !wide_command) || (directory && !wide_directory)) goto done;
-  if (environment) {      /* "NAME=value\0...\0\0" in the ANSI code page: converted as a whole */
+  if (environment && !(flags & CREATE_UNICODE_ENVIRONMENT)) {      /* "NAME=value\0...\0\0" in the ANSI code page: converted as a whole (a block made wide already goes as it is) */
     const char *e = (const char *)environment;
     size_t_ n = 0;
     while (e[n] || e[n + 1]) ++n;
@@ -2791,7 +2798,7 @@ EXPORT BOOL WINAPI CreateProcessA(LPCSTR application, LPSTR command_line, LPSECU
     if (!wide_environment) { set_error(ERROR_NOT_ENOUGH_MEMORY); goto done; }
     MultiByteToWideChar(CP_UTF8, 0, e, (int)n, wide_environment, units);
   }
-  ok = CreateProcessW(wide_application, wide_command, process_attributes, thread_attributes, inherit_handles, flags | CREATE_UNICODE_ENVIRONMENT, wide_environment, wide_directory, startup ? &wide_startup.info : NULL, information);
+  ok = CreateProcessW(wide_application, wide_command, process_attributes, thread_attributes, inherit_handles, flags | CREATE_UNICODE_ENVIRONMENT, wide_environment ? wide_environment : environment, wide_directory, startup ? &wide_startup.info : NULL, information);
 done:
   free_wide(wide_application);
   free_wide(wide_command);
@@ -3954,6 +3961,12 @@ EXPORT HANDLE WINAPI CreateFileW(LPCWSTR path, DWORD access, DWORD share, LPSECU
   }
   if (flags & 0x40000000u /* FILE_FLAG_OVERLAPPED: the calls on the handle are overlapped */) options &= ~(ULONG)FILE_SYNCHRONOUS_IO_NONALERT_;
   if (flags & 0x00200000u /* FILE_FLAG_OPEN_REPARSE_POINT */) options |= 0x00200000u;      /* FILE_OPEN_REPARSE_POINT: a link is opened itself */
+  /* the hints on how the file is used, as the open options NtQueryInformationFile(FileModeInformation) reports */
+  if (flags & 0x80000000u /* FILE_FLAG_WRITE_THROUGH */) options |= 0x2u;      /* FILE_WRITE_THROUGH */
+  if (flags & 0x08000000u /* FILE_FLAG_SEQUENTIAL_SCAN */) options |= 0x4u;     /* FILE_SEQUENTIAL_ONLY */
+  if (flags & 0x20000000u /* FILE_FLAG_NO_BUFFERING */) options |= 0x8u;       /* FILE_NO_INTERMEDIATE_BUFFERING */
+  if (flags & 0x10000000u /* FILE_FLAG_RANDOM_ACCESS */) options |= 0x800u;    /* FILE_RANDOM_ACCESS */
+  if (flags & 0x00100000u /* FILE_FLAG_OPEN_NO_RECALL */) options |= 0x00400000u;      /* FILE_OPEN_NO_RECALL */
   HANDLE handle = NULL;
   IO_STATUS_BLOCK iosb;
   const NTSTATUS status = NtCreateFile(&handle, nt_access, &attributes, &iosb, NULL, (flags & 0x7FB7) ? (flags & 0x7FB7) : FILE_ATTRIBUTE_NORMAL, share & 7, nt_disposition, options, NULL, 0);

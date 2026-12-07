@@ -288,6 +288,17 @@ int WINAPIV _fwscanf_l(FILE *file, const wchar_t *format,
 }
 
 /*********************************************************************
+ *		_winput_s (MSVCRT.@)
+ *
+ * TheoryCraftOS: the engine of the secure wide scanf functions (Microsoft's input.c built with _SECURE_SCANF and _UNICODE), which Windows' msvcrt.dll
+ * exports and Wine's leaves out: reads from the stream. Its partner _woutput_s is in tcos_msvcrt.c.
+ */
+int CDECL _winput_s(FILE *file, const wchar_t *format, va_list valist)
+{
+    return vfwscanf_s_l(file, format, NULL, valist);
+}
+
+/*********************************************************************
  *		fwscanf_s (MSVCRT.@)
  */
 int WINAPIV fwscanf_s(FILE *file, const wchar_t *format, ...)
