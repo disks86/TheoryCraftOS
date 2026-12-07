@@ -26,8 +26,6 @@ EXPORT void NTAPI RtlExitUserThread(NTSTATUS);
 
 #include "vectored.inc"
 static LPTOP_LEVEL_EXCEPTION_FILTER g_unhandled_filter;
-static LONG (WINAPI *g_unhandled_hook)(PEXCEPTION_POINTERS);
-EXPORT void NTAPI RtlTcosSetUnhandledExceptionHook(LONG (WINAPI *hook)(PEXCEPTION_POINTERS)) { g_unhandled_hook = hook; }
 EXPORT LPTOP_LEVEL_EXCEPTION_FILTER NTAPI RtlSetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_FILTER filter) {
   const LPTOP_LEVEL_EXCEPTION_FILTER old = g_unhandled_filter;
   g_unhandled_filter = filter;
@@ -227,12 +225,8 @@ static __attribute__((noreturn, noinline)) void unhandled_exception(EXCEPTION_RE
     NtContinue(context, FALSE);
   }
   EXCEPTION_POINTERS pointers = {record, context};
-  /* The filter RtlSetUnhandledExceptionFilter set takes the place of kernel32's UnhandledExceptionFilter, as on Windows (where kernel32 sets its own that way). */
-  if (g_unhandled_filter) {
-    if (g_unhandled_filter(&pointers) == EXCEPTION_CONTINUE_EXECUTION) NtContinue(context, FALSE);
-  } else if (g_unhandled_hook) {
-    if (g_unhandled_hook(&pointers) == EXCEPTION_CONTINUE_EXECUTION) NtContinue(context, FALSE);
-  }
+  /* The filter RtlSetUnhandledExceptionFilter set: kernel32's UnhandledExceptionFilter, unless the program replaced it (kernel32's top-level filter is its own). */
+  if (g_unhandled_filter && g_unhandled_filter(&pointers) == EXCEPTION_CONTINUE_EXECUTION) NtContinue(context, FALSE);
   /* Then the debugger's second chance, as on Windows (kernel32's filter leaves it to one that is attached) */
   if (debugger_handled(record, context, FALSE)) NtContinue(context, FALSE);
   raise_exception_final(record, context);
