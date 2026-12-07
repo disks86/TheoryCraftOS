@@ -27,8 +27,11 @@
 // dock, activate, state(), active(), manager() - then means the host window (close() closes just the tab); host() tells which one.
 // The title bar drags the window; the borders resize it (unless set_resizable(false)). Four more buttons left of those dock the window to a
 // half of the desktop area - the left or right half, or the upper or lower one - and pressing the one of the edge the window is docked at
-// puts it back. A sixth button tiles all the windows (up to four, the topmost ones) into a grid, a quarter of the area each. They are drawn for windows that can be maximized and resized. Moving or resizing a docked window frees it; maximizing it
-// and restoring that brings back the size it had before it was docked.
+// puts it back. A sixth button tiles all the windows (up to four, the topmost ones) into a grid, a quarter of the area each. Every application window has them,
+// whatever program or windowing system made it (a native program, a Windows program, an X or Wayland client), when its title bar is wide enough for them; a
+// dialog does not (a modal window, or one that is not in the taskbar: a Windows program's owned window). A window that cannot be resized keeps its size: docked
+// or tiled, it is placed in the middle of its half or cell (at the cell's top left corner when it is larger). Moving or resizing a docked window frees it;
+// maximizing it and restoring that brings back the size it had before it was docked.
 // The window menu (Restore, Minimize, Maximize, Close, as the taskbar button's menu has them) opens on a right click on the title bar, on Alt+Space, and when a
 // program of another windowing system asks for it (show_window_menu: a Wayland client's xdg_toplevel.show_window_menu, which draws its own title bar).
 #pragma once
@@ -116,8 +119,11 @@ class Frame : public Control {
   State state_before_minimize() const;
   // The half of the desktop the window is docked to (None: free).
   Dock docked() const { return docked_; }
-  // Whether the dock buttons show: the window can be maximized and resized.
-  bool dock_enabled() const { return can_maximize_ && resizable_; }
+  // Whether the window can be docked and tiled: an application window (decorated, not modal, in the taskbar, in the Normal layer), resizable or not.
+  bool dock_enabled() const { return decorated_ && !modal_ && in_taskbar_ && layer_ == Layer::Normal; }
+  bool resizable() const { return resizable_; }
+  // Where the window goes when it is docked or tiled into `cell`: the cell, or - for a window that cannot be resized - its own size in the middle of it.
+  Rect2D fit_into(const Rect2D& cell) const;
   bool active() const;
   // The tabbed window this frame is a tab of (nullptr: it is a window of its own).
   Frame* host() const;
@@ -197,6 +203,8 @@ class Frame : public Control {
   static void menu_close(void* self, Control&);
 
   bool button_enabled(Part button) const;
+  // The dock and tile buttons are drawn: the window can be docked and its title bar is wide enough for them.
+  bool dock_buttons_shown() const;
   void draw_button(Painter& painter, Part button);
   static bool is_dock_part(Part part) { return part >= Part::DockLeft && part <= Part::DockBottom; }
   static Dock dock_of(Part part) { return static_cast<Dock>(static_cast<uint8_t>(part) - static_cast<uint8_t>(Part::DockLeft) + 1); }

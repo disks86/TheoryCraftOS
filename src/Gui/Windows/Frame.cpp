@@ -180,6 +180,18 @@ Rect2D Frame::button_rect(Part button) const {
   return {x, y, static_cast<uint32_t>(kButtonWidth), static_cast<uint32_t>(kButtonHeight)};
 }
 
+bool Frame::dock_buttons_shown() const {
+  return dock_enabled() && button_rect(Part::Tile).x >= kBorder + 2;
+}
+
+Rect2D Frame::fit_into(const Rect2D& cell) const {
+  if (resizable_) return cell;
+  const Rect2D b = bounds_;
+  const int32_t x = b.width < cell.width ? cell.x + static_cast<int32_t>((cell.width - b.width) / 2) : cell.x;
+  const int32_t y = b.height < cell.height ? cell.y + static_cast<int32_t>((cell.height - b.height) / 2) : cell.y;
+  return {x, y, b.width, b.height};
+}
+
 bool Frame::button_enabled(Part button) const {
   if (!enabled()) return false;
   if (is_dock_part(button) || button == Part::Tile) return dock_enabled();
@@ -192,7 +204,7 @@ Frame::Part Frame::part_at(int32_t x, int32_t y) const {
   if (host_ || fullscreen_ || !decorated_) return Part::Client;
   static const Part kButtons[8] = {Part::Close, Part::Maximize, Part::Minimize, Part::DockLeft, Part::DockRight, Part::DockTop, Part::DockBottom, Part::Tile};
   for (Part b : kButtons) {
-    if ((is_dock_part(b) || b == Part::Tile) && !dock_enabled()) continue;
+    if ((is_dock_part(b) || b == Part::Tile) && !dock_buttons_shown()) continue;
     if (contains(button_rect(b), x, y)) return b;
   }
   if (resizable_ && state_ == State::Normal) {
@@ -351,7 +363,8 @@ void Frame::paint(Painter& painter) {
   const Rect2D bar{kBorder, kBorder, bounds_.width - 2 * kBorder, static_cast<uint32_t>(kTitleHeight)};
   const bool lit = active_ && enabled();
   painter.fill(bar, lit ? t.title : t.inactive_title);
-  const int32_t text_right = button_rect(dock_enabled() ? Part::Tile : Part::Minimize).x - 2;
+  const bool dock_buttons = dock_buttons_shown();
+  const int32_t text_right = button_rect(dock_buttons ? Part::Tile : Part::Minimize).x - 2;
   painter.push_frame({bar.x, bar.y, static_cast<uint32_t>(text_right > bar.x ? text_right - bar.x : 0), bar.height});
   int32_t text_x = 4;
   graphics::Surface picture;
@@ -361,7 +374,7 @@ void Frame::paint(Painter& painter) {
   }
   painter.text(text_x, (kTitleHeight - Painter::kGlyphHeight) / 2, title_.view(), lit ? t.title_text : t.inactive_title_text);
   painter.pop_frame();
-  if (dock_enabled()) {
+  if (dock_buttons) {
     draw_button(painter, Part::Tile);
     draw_button(painter, Part::DockLeft);
     draw_button(painter, Part::DockRight);

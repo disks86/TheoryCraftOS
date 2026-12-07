@@ -382,7 +382,10 @@ joypad code called through the NULL `IDirectInput8` that `DirectInput8Create` "s
     `BlendMode::Replace`, a row copy, under the system lock), the same one copy a native window costs. GDI's surface sink and the window manager's observer only note what
     changed (a fixed table in the bridge, guarded by the system lock).
   - *Frames*: the desktop draws the title bar, frame and buttons of a window with a caption; win32k's non-client sizes are the desktop frame's (`nc_margins`, so
-    `AdjustWindowRectEx` agrees), and a maximized window fills the work area exactly. A window without a caption is an undecorated frame; a menu, tooltip or drop-down
+    `AdjustWindowRectEx` agrees), and a maximized window fills the work area exactly. The title bar has the same buttons as a native program's window: the dock and
+    tile buttons left of minimize, maximize and close, on every top-level window in the taskbar, fixed-size ones too (they keep their size and are placed in the middle
+    of the half or grid cell; X and Wayland windows go through the same code). An owned window (a program's dialog) has only minimize, maximize and close, as a native
+    dialog does. A window without a caption is an undecorated frame; a menu, tooltip or drop-down
     (`WS_EX_NOACTIVATE`, a tool window, or an owned topmost popup, all without a caption) is never activated by the desktop and has no taskbar button.
   - *Both ways*: what a program does to a window (show, hide, move, size, title, style, activation, destroy) reaches the desktop's frame at its next pump; what the user does
     to the frame goes to the program as Windows would send it: a drag or resize is a private `WM_SYSCOMMAND` (`0xF1F0`, the rectangle packed in lParam) that DefWindowProc

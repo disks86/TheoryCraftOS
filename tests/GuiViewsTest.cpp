@@ -5799,13 +5799,19 @@ static void test_dock_buttons() {
     WindowManager mgr(a);
     mgr.set_dock(DockStyle::Fill);
     w.add(&mgr);
-    Frame f(a), dialog(a);
+    Frame f(a), dialog(a), fixed(a);
     f.set_bounds({100, 80, 300, 200});
     dialog.set_bounds({10, 10, 200, 100});
     dialog.set_maximize_enabled(false);
-    CHECK(mgr.add_window(&f) && mgr.add_window(&dialog));
+    dialog.set_in_taskbar(false);      // (a program's dialog: an owned window)
+    fixed.set_bounds({420, 400, 300, 160});      // (clear of f's title bar, which the clicks below press)
+    fixed.set_maximize_enabled(false);
+    fixed.set_resizable(false);        // (an application window of a fixed size, such as a Windows program's launcher)
+    CHECK(mgr.add_window(&f) && mgr.add_window(&dialog) && mgr.add_window(&fixed));
     w.layout();
-    CHECK(f.dock_enabled() && !dialog.dock_enabled());
+    CHECK(f.dock_enabled() && !dialog.dock_enabled() && fixed.dock_enabled());
+    CHECK(fixed.part_at(fixed.button_rect(Frame::Part::Tile).x + 2, fixed.button_rect(Frame::Part::Tile).y + 2) == Frame::Part::Tile);
+    CHECK(dialog.part_at(dialog.button_rect(Frame::Part::DockLeft).x + 2, dialog.button_rect(Frame::Part::DockLeft).y + 2) != Frame::Part::DockLeft);
     auto press = [&](Frame::Part part) {
       const Rect2D r = f.button_rect(part);
       const Point o = f.window_origin();
@@ -5838,6 +5844,18 @@ static void test_dock_buttons() {
     CHECK(f.state() == Frame::State::Normal && f.bounds().x == 100 && f.bounds().width == 400);
     dialog.dock(Frame::Dock::Left);
     CHECK(dialog.docked() == Frame::Dock::None);
+    // A window that cannot be resized keeps its size, in the middle of the half; the same button puts it back.
+    fixed.dock(Frame::Dock::Left);
+    CHECK(fixed.docked() == Frame::Dock::Left && fixed.bounds().x == 50 && fixed.bounds().y == 220 && fixed.bounds().width == 300 && fixed.bounds().height == 160);
+    fixed.dock(Frame::Dock::Bottom);
+    CHECK(fixed.docked() == Frame::Dock::Bottom && fixed.bounds().x == 250 && fixed.bounds().y == 370 && fixed.bounds().width == 300);
+    w.layout();      // (a layout keeps it there)
+    CHECK(fixed.bounds().x == 250 && fixed.bounds().y == 370 && fixed.bounds().height == 160);
+    fixed.dock(Frame::Dock::Bottom);
+    CHECK(fixed.docked() == Frame::Dock::None && fixed.bounds().x == 420 && fixed.bounds().y == 400);
+    // A narrow window whose title bar has no room for them shows no dock buttons (they would cover the title), though it can still be docked.
+    fixed.set_bounds({50, 50, 120, 80});
+    CHECK(fixed.part_at(fixed.button_rect(Frame::Part::DockLeft).x + 2, fixed.button_rect(Frame::Part::DockLeft).y + 2) != Frame::Part::DockLeft);
   }
   CHECK(a.live == 0);
 }
@@ -6356,12 +6374,13 @@ static void test_tile_button() {
     Frame f[6] = {Frame(a), Frame(a), Frame(a), Frame(a), Frame(a), Frame(a)};
     Frame dialog(a);
     dialog.set_maximize_enabled(false);
+    dialog.set_in_taskbar(false);
     for (int i = 0; i < 6; ++i) {
       f[i].set_bounds({10 + 20 * i, 10 + 15 * i, 300, 200});
       CHECK(mgr.add_window(&f[i]));
     }
     CHECK(mgr.add_window(&dialog));
-    dialog.close();   // (a window that cannot be resized never joins in, whether open or not)
+    dialog.close();   // (a dialog never joins in, whether open or not)
     CHECK(mgr.add_window(&dialog));
     w.layout();
     CHECK(f[0].button_rect(Frame::Part::Tile).x < f[0].button_rect(Frame::Part::DockLeft).x && !dialog.dock_enabled());

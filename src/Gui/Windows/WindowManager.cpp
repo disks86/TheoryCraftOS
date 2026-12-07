@@ -398,7 +398,7 @@ void WindowManager::tile(Frame* origin) {
     f->docked_ = Frame::Dock::Tile;
     f->tile_slot_ = static_cast<uint8_t>(k);
     f->tile_count_ = static_cast<uint8_t>(n);
-    f->set_bounds(tile_bounds(k, n, where));
+    f->set_bounds(f->fit_into(tile_bounds(k, n, where)));
   }
   activate(origin && origin->docked_ == Frame::Dock::Tile ? origin : picked[0]);
 }
@@ -418,7 +418,7 @@ void WindowManager::dock(Frame* frame, Frame::Dock edge) {
     frame->restore_bounds_ = frame->bounds();
   }
   frame->docked_ = edge;
-  frame->set_bounds(dock_bounds(edge, area_for(frame)));
+  frame->set_bounds(frame->fit_into(dock_bounds(edge, area_for(frame))));
   activate(frame);
 }
 
@@ -426,8 +426,8 @@ void WindowManager::layout() {
   for (uint32_t i = 0; i < child_count(); ++i) {
     Frame* f = as_frame(child(i));
     if (f->state() == Frame::State::Maximized) f->set_bounds(area_for(f));
-    else if (f->docked() == Frame::Dock::Tile) f->set_bounds(tile_bounds(f->tile_slot_, f->tile_count_, area_for(f)));
-    else if (f->docked() != Frame::Dock::None) f->set_bounds(dock_bounds(f->docked(), area_for(f)));
+    else if (f->docked() == Frame::Dock::Tile) f->set_bounds(f->fit_into(tile_bounds(f->tile_slot_, f->tile_count_, area_for(f))));
+    else if (f->docked() != Frame::Dock::None) f->set_bounds(f->fit_into(dock_bounds(f->docked(), area_for(f))));
     else keep_inside(f);
   }
   Control::layout();

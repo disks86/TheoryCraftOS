@@ -13,7 +13,7 @@ flags="-std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=unde
 jit_rt="src/Jit/CodeCache.cpp src/Jit/CodeMemory.cpp src/Jit/JitCompiler.cpp src/Jit/JitRuntime.cpp src/Jit/KernelJit.cpp src/Jit/Backend/*.cpp src/Jit/Emitter/*.cpp src/Jit/Ir/*.cpp"
 
 # The GUI has player controls, which bring the audio player (and with it the mixer), the video player and the codecs along.
-media="src/Crypto/*.cpp src/Media/*.cpp src/Media/Audio/*.cpp src/Media/Image/*.cpp src/Midi/MidiFile.cpp src/Midi/MidiStream.cpp src/Midi/SoftwareSynth.cpp"
+media="src/Crypto/*.cpp $(ls src/Media/*.cpp | grep -v CabinetService) src/Media/Audio/*.cpp src/Media/Image/*.cpp src/Midi/MidiFile.cpp src/Midi/MidiStream.cpp src/Midi/SoftwareSynth.cpp"
 # The video player with everything it stands on: the system's list of video codecs (every vendor's engines, with the GPU drivers those bring along), the audio player and the media files.
 video_player="src/Hardware/VideoCodec/*.cpp src/Hardware/VideoCodec/Intel/*.cpp src/Hardware/VideoCodec/AMD/*.cpp src/Hardware/VideoCodec/NVIDIA/*.cpp src/Hardware/VideoCodec/Software/*.cpp src/Hardware/Platform/AMD/*.cpp \
             src/Hardware/GraphicsProcessingUnit/AMD/*.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/*.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NvidiaGpuGenerations.cpp src/Hardware/GraphicsProcessingUnit/Intel/*.cpp \
