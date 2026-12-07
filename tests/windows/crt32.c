@@ -20,6 +20,9 @@
  * ntdll.dll, kernel32.dll and msvcrt.dll of C:\Windows\SysWOW64 (docs/Wow64.md) and checks what a program expects of them - the C runtime's start-up,
  * the heap, files, the environment, thread-local storage, critical sections, threads and waiting. Ends with exit code 42 if every check passed.
  *   i686-w64-mingw32-gcc -O1 -o crt32.exe tests/windows/crt32.c */
+/* printf and its family are msvcrt.dll's, as a program built against msvcrt has them: newer mingw-w64 turns on its own C99 printf by default
+ * (__USE_MINGW_ANSI_STDIO 1), which is linked into the program and would leave msvcrt.dll's untested. */
+#define __USE_MINGW_ANSI_STDIO 0
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
