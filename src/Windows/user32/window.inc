@@ -584,9 +584,14 @@ static HANDLE create_window(DWORD ex_style, const WCHAR *class_name, const WCHAR
      as on Windows: a browser registers its classes from its DLL and creates the windows with no instance) */
   const HANDLE given_instance = instance;
   if (!instance) instance = GetModuleHandleW(NULL);
-  return (HANDLE)NtUserCreateWindowEx(ex_style, (ULONG_PTR)&class_us, (ULONG_PTR)&version_us, title ? (ULONG_PTR)&title_us : 0, style, (ULONG_PTR)(LONG_PTR)x, (ULONG_PTR)(LONG_PTR)y,
-                                       (ULONG_PTR)(LONG_PTR)cx, (ULONG_PTR)(LONG_PTR)cy, (ULONG_PTR)parent, (ULONG_PTR)menu, (ULONG_PTR)(g_mdi_creating || !given_instance ? given_instance : instance), (ULONG_PTR)params, 0, (ULONG_PTR)instance,
-                                       (ULONG_PTR)class_name, 0);
+  /* (the title and class name for the CREATESTRUCT of the creation messages, which the kernel's calls find in callback.inc) */
+  const int slot = create_context_enter((UINT64_)(ULONG_PTR)(title ? title_us.Buffer : NULL), (UINT64_)(ULONG_PTR)class_name);
+  const HANDLE hwnd = (HANDLE)NtUserCreateWindowEx(ex_style, (ULONG_PTR)&class_us, (ULONG_PTR)&version_us, title ? (ULONG_PTR)&title_us : 0, style, (ULONG_PTR)(LONG_PTR)x,
+                                                   (ULONG_PTR)(LONG_PTR)y, (ULONG_PTR)(LONG_PTR)cx, (ULONG_PTR)(LONG_PTR)cy, (ULONG_PTR)parent, (ULONG_PTR)menu,
+                                                   (ULONG_PTR)(g_mdi_creating || !given_instance ? given_instance : instance), (ULONG_PTR)params, 0, (ULONG_PTR)instance,
+                                                   (ULONG_PTR)class_name, 0);
+  create_context_leave(slot);
+  return hwnd;
 }
 EXPORT HANDLE WINAPI CreateWindowExW(DWORD ex_style, const WCHAR *class_name, const WCHAR *title, DWORD style, int x, int y, int cx, int cy, HANDLE parent, HANDLE menu, HANDLE instance, void *params) {
   return create_window(ex_style, class_name, title, style, x, y, cx, cy, parent, menu, instance, params, FALSE);
@@ -597,8 +602,14 @@ EXPORT HANDLE WINAPI CreateWindowExA(DWORD ex_style, const char *class_name, con
   wide_free(c, class_name); wide_free(t, title);
   return h;
 }
+static __attribute__((noinline)) BOOL destroy_window_hooked(HANDLE hwnd) {
+  if (IsWindow(hwnd) && hook_cbt(HCBT_DESTROYWND, (ULONG_PTR)hwnd, 0)) return FALSE;
+  return (NtUserDestroyWindow((ULONG_PTR)hwnd) & 0xFFFFFFFFu) != 0;
+}
+/* (keeps no register of its caller's on its stack on the way to the kernel, as Windows' does: a stack walk from a window procedure the destruction calls finds
+ * the caller's registers as they were at the call) */
 EXPORT BOOL WINAPI DestroyWindow(HANDLE hwnd) {
-  if (HOOK_ACTIVE(WH_CBT) && IsWindow(hwnd) && hook_cbt(HCBT_DESTROYWND, (ULONG_PTR)hwnd, 0)) return FALSE;
+  if (HOOK_ACTIVE(WH_CBT)) return destroy_window_hooked(hwnd);
   return (NtUserDestroyWindow((ULONG_PTR)hwnd) & 0xFFFFFFFFu) != 0;
 }
 EXPORT BOOL WINAPI IsWindowVisible(HANDLE hwnd) { return (NtUserCallHwnd((ULONG_PTR)hwnd, CH_IS_VISIBLE) & 0xFFFFFFFFu) != 0; }
