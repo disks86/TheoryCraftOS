@@ -23,7 +23,7 @@
 #include "../tcos_api_sets.h"
 NTSTATUS NTAPI LdrAddRefDll(ULONG flags, PVOID base);
 
-__asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
+#include "../tcos_chkstk.h"      /* (the compiler's stack probe: the stack grows through its guard page) */
 
 /* From ntdll.dll (the NT services are declared in tcos_win.h). */
 IMPORT PVOID NTAPI RtlAllocateHeap(PVOID, ULONG, SIZE_T);

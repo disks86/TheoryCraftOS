@@ -38,7 +38,7 @@ typedef __builtin_va_list va_list_;
 #define EOF (-1)
 #endif
 
-__asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
+#include "../tcos_chkstk.h"      /* (the compiler's stack probe: the stack grows through its guard page) */
 
 #define LIBC_NO_STRTOL      /* (this library has the complete ones) */
 #include "../libc_string.inc"
@@ -313,8 +313,13 @@ static const unsigned short *ctype_table(void) {
 API const unsigned short *__pctype_func(void) { return ctype_table(); }
 API const unsigned short *_pctype_func(void) { return ctype_table(); }
 API const unsigned short *__pwctype_func(void) { return ctype_table(); }
-API int ___mb_cur_max_func(void) { return 4; }
-API int __mb_cur_max_func(void) { return 4; }
+/* __mb_cur_max: the most bytes of a character in the locale's code page, UTF-8 here (___lc_codepage_func): 4. The C runtime of a program reads it through the
+ * pointer (__p___mb_cur_max, MB_CUR_MAX in an older <stdlib.h>) or the functions; there is one locale, so the _l form gives the same. */
+static int g_mb_cur_max = 4;
+API int *__p___mb_cur_max(void) { return &g_mb_cur_max; }
+API int ___mb_cur_max_func(void) { return g_mb_cur_max; }
+API int __mb_cur_max_func(void) { return g_mb_cur_max; }
+API int ___mb_cur_max_l_func(void *locale) { (void)locale; return g_mb_cur_max; }
 API unsigned int ___lc_codepage_func(void) { return CP_UTF8; }
 API int ___lc_locale_name_func(void) { return 0; }
 API char *setlocale(int category, const char *locale) { (void)category; (void)locale; return (char *)"C"; }

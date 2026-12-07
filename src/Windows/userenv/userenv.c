@@ -19,7 +19,7 @@
 /* userenv.dll for TheoryCraftOS: the profile folders. There is one user; the profile is C:\Users\Default (the USERPROFILE of the environment). */
 #include "../tcos_win.h"
 
-__asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
+#include "../tcos_chkstk.h"      /* (the compiler's stack probe: the stack grows through its guard page) */
 
 IMPORT void WINAPI SetLastError(DWORD error);
 IMPORT DWORD WINAPI GetEnvironmentVariableW(LPCWSTR name, LPWSTR buffer, DWORD capacity);

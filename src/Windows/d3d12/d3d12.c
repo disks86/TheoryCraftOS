@@ -109,7 +109,7 @@
 #pragma GCC diagnostic ignored "-Wincompatible-pointer-types"
 #pragma GCC diagnostic ignored "-Wcast-function-type"
 
-__asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
+#include "../tcos_chkstk.h"      /* (the compiler's stack probe: the stack grows through its guard page) */
 
 #include "base.inc"
 #include "nullps.inc"

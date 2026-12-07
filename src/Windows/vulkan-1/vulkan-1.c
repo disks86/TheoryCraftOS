@@ -42,7 +42,7 @@
 #define VK_OS_VIRTGPU 1   /* the render node through NtTcosVirtGpu (the Venus backend) */
 #include "../../Vulkan/vk_driver.inc"
 
-__asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
+#include "../tcos_chkstk.h"      /* (the compiler's stack probe: the stack grows through its guard page) */
 
 /* ---- memory (the DLL is freestanding: these are the C library's for the compiler and the driver) ---------------------------------------------------------------------- */
 #include "../tcos_memory.h"

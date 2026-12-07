@@ -42,7 +42,7 @@
 #pragma GCC diagnostic ignored "-Wunused-function"
 #pragma GCC diagnostic ignored "-Wcast-function-type"
 
-__asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
+#include "../tcos_chkstk.h"      /* (the compiler's stack probe: the stack grows through its guard page) */
 
 /* Direct3D 9's own values that d3d8.h has not (or has with Direct3D 8's meaning). */
 #define D3D9_SDK_VERSION 32u

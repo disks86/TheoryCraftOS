@@ -25,7 +25,7 @@
 
 #define EXPORT __declspec(dllexport)
 
-__asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
+#include "../tcos_chkstk.h"      /* (the compiler's stack probe: the stack grows through its guard page) */
 
 #define WTS_CURRENT_SESSION_ ((DWORD)-1)
 enum {      /* WTS_INFO_CLASS */

@@ -35,7 +35,7 @@
 
 #define EXPORT __declspec(dllexport)
 
-__asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
+#include "../tcos_chkstk.h"      /* (the compiler's stack probe: the stack grows through its guard page) */
 
 #define ST_SUCCESS ((NTSTATUS)0)
 #define ST_INVALID_HANDLE ((NTSTATUS)0xC0000008)

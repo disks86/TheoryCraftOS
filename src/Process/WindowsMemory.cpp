@@ -688,7 +688,7 @@ uint32_t resolve(Process& p, uint64_t handle, bool* remote, uint64_t* pid, uint3
 
 // The calling thread's stack as its TEB describes it (the 32-bit TEB for a thread of a 32-bit program): StackBase, StackLimit, DeallocationStack, and where StackLimit is.
 struct ThreadStack {
-  uint64_t base = 0, limit = 0, deallocation = 0, limit_at = 0;
+  uint64_t teb = 0, base = 0, limit = 0, deallocation = 0, limit_at = 0;
   uint32_t width = 8;
 };
 bool own_stack(Process& process, ThreadStack* out) {
@@ -698,6 +698,7 @@ bool own_stack(Process& process, ThreadStack* out) {
   if (!thread || thread->teb == 0 || !space) return false;
   const bool narrow = process.arch() == UserArch::X86_32;
   const uint64_t tib = narrow ? thread->teb + kWindowsTeb32Offset : thread->teb;
+  out->teb = thread->teb;
   out->width = narrow ? 4 : 8;
   out->limit_at = tib + (narrow ? 0x08 : 0x10);
   uint8_t base_bytes[8] = {}, limit_bytes[8] = {}, dealloc_bytes[8] = {};
@@ -771,6 +772,21 @@ GuardResult guard_fault(Process& process, uint64_t teb, uint64_t address, bool w
   info->information[0] = write ? 1 : 0;
   info->information[1] = address;
   return GuardResult::Exception;
+}
+
+bool grow_own_stack(Process& process, uint64_t address, uint64_t size) {
+  ThreadStack stack;
+  if (size == 0 || process.abi() != SyscallAbi::Windows || !own_stack(process, &stack)) return false;
+  const uint64_t low = AddressSpace::round_down(address);
+  // (only the part of the calling thread's stack that is not committed yet: below StackLimit, inside its allocation)
+  if (low >= stack.limit || address >= stack.base || low < stack.deallocation || stack.limit < AddressSpace::kPageSize) return false;
+  // The guard page is the one below StackLimit: each step commits it and makes the next one the guard, down to the lowest page asked for. (guard_fault refuses the
+  // last pages of the stack: the access then fails as an overflow would.)
+  for (uint64_t page = AddressSpace::round_down(stack.limit) - AddressSpace::kPageSize;; page -= AddressSpace::kPageSize) {
+    ExceptionInfo info;
+    if (guard_fault(process, stack.teb, page, true, &info) != GuardResult::Retry) [[unlikely]] return false;
+    if (page <= low) return true;
+  }
 }
 
 uint32_t run_remote(Process& target, IProcessRuntime::RemoteOp& op) {

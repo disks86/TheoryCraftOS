@@ -42,7 +42,12 @@ looking at a 32-bit one before it has run (Wine's wow64 test does) finds them al
 the parameters' handles and numbers again from the 64-bit ones.
 
 The 32-bit stack is the 32-bit TEB's (`StackBase`, `StackLimit`, `DeallocationStack`; a guard page that the stack grows into moves the 32-bit TEB's
-`StackLimit`), and the libraries read it there (`TEB_STACK_BASE` and its siblings in tcos_win.h). The 64-bit TEB's stack fields describe what
+`StackLimit`), and the libraries read it there (`TEB_STACK_BASE` and its siblings in tcos_win.h). A thread's stack (32-bit or 64-bit) is committed
+near its top only and grows a page at a time through that guard page, so every system DLL and program of src/Windows has the real stack probe
+(`___chkstk_ms`, src/Windows/tcos_chkstk.h) that touches each page of a frame of a page or more in turn; a probe that did nothing let kernel32's
+library search (a frame of five pages) jump past the guard page, and the thread died (Unigine Heaven's did). When the kernel itself reads or writes
+the calling thread's stack below `StackLimit` (an exception or callback frame, a buffer of a system call), the stack grows down to it first
+(`windowsabi::grow_own_stack`, used by `Process::read_user`/`write_user`). The 64-bit TEB's stack fields describe what
 Windows keeps at the top of a WoW64 thread's 64-bit stack, the **CPU area**: a page after the 32-bit TEB (src/Process/WindowsStartup.cpp) whose
 `WOW64_CPURESERVED` (`Machine` = `IMAGE_FILE_MACHINE_I386`) and `WOW64_CONTEXT` are where `TEB64.TlsSlots[WOW64_TLS_CPURESERVED]` and
 `StackBase` point. `TEB64.WowTebOffset` is 0x2000 and `TEB32.WowTebOffset` -0x2000, as on Windows.

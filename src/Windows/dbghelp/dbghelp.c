@@ -43,7 +43,7 @@ typedef struct { DWORD BeginAddress, EndAddress, UnwindData; } RUNTIME_FUNCTION;
 
 #define EXPORT __declspec(dllexport)
 
-__asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
+#include "../tcos_chkstk.h"      /* (the compiler's stack probe: the stack grows through its guard page) */
 
 #define ERR_MOD_NOT_FOUND ERROR_MOD_NOT_FOUND
 #define SymTagFunction 5      /* (SymTagEnum of the DIA SDK) */

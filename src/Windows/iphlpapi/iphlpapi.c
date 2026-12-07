@@ -31,7 +31,7 @@
 
 #define EXPORT __declspec(dllexport)
 
-__asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
+#include "../tcos_chkstk.h"      /* (the compiler's stack probe: the stack grows through its guard page) */
 
 __declspec(dllimport) LONG NTAPI NtCreateSocket(ULONG family, ULONG type, ULONG protocol, PHANDLE result);
 __declspec(dllimport) LONG NTAPI NtSocketControl(HANDLE socket, ULONG operation, PVOID in, ULONG in_length, PVOID out, ULONG out_length);

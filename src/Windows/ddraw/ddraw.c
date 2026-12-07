@@ -46,7 +46,7 @@
 
 #pragma GCC diagnostic ignored "-Wunused-function"
 
-__asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
+#include "../tcos_chkstk.h"      /* (the compiler's stack probe: the stack grows through its guard page) */
 
 /* (values of the DirectX SDK that mingw's ddraw.h has not) */
 #ifndef DDSMT_ISTESTREQUIRED

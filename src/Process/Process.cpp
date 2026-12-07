@@ -25,6 +25,7 @@
 #include "Process/Objects.hpp"
 #include "Process/WindowsDebug.hpp"
 #include "Process/WindowsTokens.hpp"
+#include "Process/WindowsMemory.hpp"
 #include "Process/UnixSockets.hpp"
 
 namespace process {
@@ -323,6 +324,21 @@ bool Process::read_user_u64(uint64_t address, uint64_t* out) {
   for (uint32_t i = 0; i < 8; ++i) value |= uint64_t{raw[i]} << (8 * i);
   *out = value;
   return true;
+}
+
+bool Process::read_user(uint64_t address, ByteView out) {
+  if (memory_.read(address, out)) return true;
+  return windowsabi::grow_own_stack(*this, address, out.size()) && memory_.read(address, out);
+}
+
+bool Process::write_user(uint64_t address, ConstByteView data) {
+  if (memory_.write(address, data)) return true;
+  return windowsabi::grow_own_stack(*this, address, data.size()) && memory_.write(address, data);
+}
+
+bool Process::user_writable(uint64_t address, uint64_t size) {
+  if (memory_.writable(address, size)) return true;
+  return windowsabi::grow_own_stack(*this, address, size) && memory_.writable(address, size);
 }
 
 bool Process::write_user_u64(uint64_t address, uint64_t value) {

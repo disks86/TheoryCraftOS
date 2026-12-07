@@ -28,7 +28,7 @@
  * calls themselves. */
 #include "../tcos_win.h"
 
-__asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
+#include "../tcos_chkstk.h"      /* (the compiler's stack probe: the stack grows through its guard page) */
 
 #define WSAAPI WINAPI      /* (stdcall in a 32-bit program, as Winsock's functions are) */
 

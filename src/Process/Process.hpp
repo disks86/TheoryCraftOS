@@ -332,9 +332,10 @@ class Process {
   void terminate(uint32_t code);
 
   IProcessHost& host() { return host_; }
-  bool read_user(uint64_t address, ByteView out) { return memory_.read(address, out); }
-  bool write_user(uint64_t address, ConstByteView data) { return memory_.write(address, data); }
-  [[nodiscard]] bool user_writable(uint64_t address, uint64_t size) { return memory_.writable(address, size); }
+  // (in a Windows program, an access to the calling thread's stack below what it has committed grows the stack first, as the program's own access would)
+  bool read_user(uint64_t address, ByteView out);
+  bool write_user(uint64_t address, ConstByteView data);
+  [[nodiscard]] bool user_writable(uint64_t address, uint64_t size);
   bool compare_exchange_user32(uint64_t address, uint32_t expected, uint32_t desired, uint32_t* observed) { return memory_.compare_exchange32(address, expected, desired, observed); }
   bool read_user_u64(uint64_t address, uint64_t* out);
   bool write_user_u64(uint64_t address, uint64_t value);

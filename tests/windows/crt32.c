@@ -62,6 +62,43 @@ static DWORD WINAPI fp_state(LPVOID parameter) {
   return (cw & 0x1F3F) == 0x023F && (flags & _MCW_PC) == _PC_53 && (flags & _MCW_EM) == _MCW_EM && (flags & _MCW_RC) == _RC_NEAR;
 }
 
+/* A thread's stack is committed near its top only and grows through its guard page (PAGE_GUARD), a page at a time. */
+static HANDLE g_pipe_read, g_pipe_write;
+
+/* (a function of its own: its frame is taken when it is called, after the checks before it ran on the thread's first pages) */
+__attribute__((noinline)) static int large_frame(void) {
+  volatile char big[64 * 1024];
+  big[0] = 1;
+  big[sizeof(big) - 1] = 2;
+  return big[0] == 1 && big[sizeof(big) - 1] == 2;
+}
+
+/* 15 if all is well; each missing bit says what was not:
+ *   1  the page below StackLimit is the guard page (committed, PAGE_GUARD)
+ *   2  kernel32's library search, whose frame is several pages (its stack probe must touch every page in turn), finds no such library and says so
+ *   4  a frame of 64 KiB in this program (mingw's own probe), written at both ends
+ *   8  the kernel writes into the guard page before the program has touched it (NtReadFile from a pipe into a buffer just below StackLimit, as a frame
+ *      of less than a page that the program has not written yet would have it): the stack grows by that page, as for the program's own access */
+static DWORD WINAPI deep_stack(LPVOID parameter) {
+  (void)parameter;
+  NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+  const UINT_PTR limit_before = (UINT_PTR)tib->StackLimit;
+  MEMORY_BASIC_INFORMATION guard;
+  const int guarded = VirtualQuery((char *)limit_before - 1, &guard, sizeof(guard)) == sizeof(guard) && guard.State == MEM_COMMIT && (guard.Protect & PAGE_GUARD) != 0;
+  static const char pattern[64] = "the kernel writes into the guard page of this thread's stack";
+  char *const below = (char *)limit_before - 256;      /* (below the stack pointer: nothing else uses it while ReadFile runs, which is far above) */
+  DWORD wrote = 0, got = 0;
+  const int kernel = guarded && WriteFile(g_pipe_write, pattern, sizeof(pattern), &wrote, NULL) && wrote == sizeof(pattern) &&
+                     ReadFile(g_pipe_read, below, sizeof(pattern), &got, NULL) && got == sizeof(pattern) && memcmp(below, pattern, sizeof(pattern)) == 0 &&
+                     (UINT_PTR)tib->StackLimit == limit_before - 4096;
+  if (!kernel) printf("crt32: the read into the guard page: error %lu, %lu bytes, StackLimit %p (was %p)\n", (unsigned long)GetLastError(), (unsigned long)got, tib->StackLimit, (void *)limit_before);
+  SetLastError(0);
+  const HMODULE none = LoadLibraryA("crt32_no_such_library.dll");
+  const int searched = none == NULL && GetLastError() == ERROR_MOD_NOT_FOUND;
+  const int large = large_frame();
+  return (DWORD)(guarded | searched << 1 | large << 2 | kernel << 3);
+}
+
 int main(int argc, char **argv) {
   if (argc >= 2 && strcmp(argv[1], "child") == 0) return 7;      /* (started by itself, below: a 32-bit program starting a 32-bit program) */
   if (argc >= 3 && strcmp(argv[1], "event") == 0) return SetEvent((HANDLE)(UINT_PTR)strtoul(argv[2], NULL, 10)) ? 9 : 8;      /* (and with a handle it inherits) */
@@ -138,6 +175,17 @@ int main(int argc, char **argv) {
     check(codes, "each thread had its own thread-local storage and its own exit code");
     check(g_counter == 4000 && t_value == 5, "the counter is whole, and this thread's storage untouched");
   }
+
+  /* A thread's stack grows through its guard page: for kernel32's deep frames, the program's own, and the kernel's writes into the stack. */
+  check(CreatePipe(&g_pipe_read, &g_pipe_write, NULL, 0), "CreatePipe for the stack test");
+  HANDLE deep = CreateThread(NULL, 0, deep_stack, NULL, 0, NULL);
+  DWORD deep_code = 0;
+  check(deep != NULL && WaitForSingleObject(deep, 20000) == WAIT_OBJECT_0 && GetExitCodeThread(deep, &deep_code) && deep_code == 15,
+        "a thread's stack grows through its guard page (kernel32's deep frames, a 64 KiB frame, the kernel's writes)");
+  if (deep_code != 15) printf("crt32: the stack thread ended with %lu (15 expected)\n", (unsigned long)deep_code);
+  if (deep) CloseHandle(deep);
+  CloseHandle(g_pipe_read);
+  CloseHandle(g_pipe_write);
   HANDLE event = CreateEventA(NULL, TRUE, FALSE, NULL);
   check(event != NULL && WaitForSingleObject(event, 10) == WAIT_TIMEOUT && SetEvent(event) && WaitForSingleObject(event, 10) == WAIT_OBJECT_0, "an event");
   DWORD before = GetTickCount();

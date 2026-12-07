@@ -65,6 +65,11 @@ void note_read_buffer(Process& p, const SyscallRequest& r);
 enum class GuardResult { NotGuard, Retry, Exception };
 GuardResult guard_fault(Process& process, uint64_t teb, uint64_t address, bool write, ExceptionInfo* info);
 
+// The kernel reads or writes [address, address + size) for the calling thread, and some of it is the part of that thread's stack below StackLimit that is not
+// committed yet (an exception or callback frame pushed below the stack pointer, an output buffer in a frame the program has not touched): the stack grows down
+// to it through its guard page, as an access by the program itself would make it (guard_fault). False if it is not there or the stack is used up.
+bool grow_own_stack(Process& process, uint64_t address, uint64_t size);
+
 // What a remote operation does, on the process it was asked of (its lock is held by the caller).
 uint32_t run_remote(Process& target, IProcessRuntime::RemoteOp& op);
 

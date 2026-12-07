@@ -111,7 +111,7 @@ typedef struct { UINT uNumberOfMappings; LPSHNAMEMAPPINGW lpSM; } HANDLETOMAPPIN
 static const GUID kGuidNull = {0, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0}};
 
 /* the headers declare the entries of other libraries this one defines (or forwards) as imports: harmless here */
-__asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
+#include "../tcos_chkstk.h"      /* (the compiler's stack probe: the stack grows through its guard page) */
 
 #define EXPORT __declspec(dllexport)
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))

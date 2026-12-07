@@ -25,7 +25,7 @@
  * directly over kernel32.dll, the way a real advapi32.dll is layered over kernel32.dll's file functions for the registry. */
 #include "../tcos_win.h"
 
-__asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
+#include "../tcos_chkstk.h"      /* (the compiler's stack probe: the stack grows through its guard page) */
 
 typedef LONG LSTATUS;
 typedef DWORD REGSAM;

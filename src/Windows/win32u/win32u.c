@@ -30,7 +30,7 @@
 #define _STR(x) _STR2(x)
 #define _STR2(x) #x
 
-__asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");      /* (the stack probe of the compiler: the stack is committed) */
+#include "../tcos_chkstk.h"      /* (the compiler's stack probe: the stack grows through its guard page) */
 
 #ifdef __i386__
 /* The library of 32-bit programs (docs/Wow64.md). A parameter is 32 bits here and 64 bits in the kernel, which has one set of services, written for

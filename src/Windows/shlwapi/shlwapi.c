@@ -20,7 +20,7 @@
  * Behaviour checked with Wine's tests (tests/windows/wine/shlwapi). Built freestanding over kernel32.dll with the OS's mingw compiler. */
 #include "../tcos_win.h"
 
-__asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
+#include "../tcos_chkstk.h"      /* (the compiler's stack probe: the stack grows through its guard page) */
 
 typedef WORD *LPWORD;
 typedef long long INT64_;

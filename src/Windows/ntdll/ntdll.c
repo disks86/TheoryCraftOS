@@ -30,7 +30,7 @@
 /* ---- code the compiler expects from the platform ------------------------------------------------------------------------------------------------------- */
 
 /* A function with a big frame calls this to touch its pages; the stack here is mapped in full, so there is nothing to do. */
-__asm__(".text\n.globl ___chkstk_ms\n___chkstk_ms:\n ret\n");
+#include "../tcos_chkstk.h"      /* (the compiler's stack probe: the stack grows through its guard page) */
 
 #ifdef __i386__
 /* The 32-bit ntdll.dll (docs/Wow64.md): its services are C functions that widen their arguments and call the kernel through INT 2E (wow64.inc and the
