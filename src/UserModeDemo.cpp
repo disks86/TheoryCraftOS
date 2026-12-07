@@ -18,6 +18,7 @@
 #include "UserModeDemo.hpp"
 #include "Kernel/Delay.hpp"
 #include "FileSystem/Ram/RamFileSystem.hpp"
+#include "FileSystem/SystemLayout.hpp"
 #include "Kernel/Sync.hpp"
 #include "Kernel/UserMode.hpp"
 #include "Program/ProgramRunner.hpp"
@@ -5765,6 +5766,10 @@ extern "C" const uint64_t tcos_wine_test_file_count;
 extern "C" const DemoFile tcos_wow64_files[];
 extern "C" const uint64_t tcos_wow64_file_count;
 #endif
+#ifdef TCOS_WINE_TEST_WINSXS
+extern "C" const DemoFile tcos_winsxs_files[];
+extern "C" const uint64_t tcos_winsxs_file_count;
+#endif
 
 bool run_wine_test_program(allocators::IAllocator& allocator) {
   console::puts("Windows test program:\n");
@@ -5795,6 +5800,29 @@ bool run_wine_test_program(allocators::IAllocator& allocator) {
     uint64_t n = 0;
     const ConstByteView image(tcos_wow64_files[i].begin, static_cast<uint64_t>(tcos_wow64_files[i].end - tcos_wow64_files[i].begin));
     ok = check(files.open_file(path.view(), filesystem::OpenMode::CreateTruncate, &f) == filesystem::Status::Ok && f->write(0, image, &n) == filesystem::Status::Ok && n == image.size(), path.c_str()) && ok;
+  }
+#endif
+#ifdef TCOS_WINE_TEST_WINSXS
+  // C:\Windows\WinSxS: the system's side-by-side assemblies (CMakeLists.txt), as the disk image has them: "manifests/<assembly>.manifest" and "<assembly>/<file>"
+  files.create_directory(filesystem::layout::kWindowsWinSxS);
+  files.create_directory(filesystem::layout::kWindowsWinSxSManifests);
+  for (uint64_t i = 0; i < tcos_winsxs_file_count; ++i) {
+    const StringView name(tcos_winsxs_files[i].name);
+    String path(allocator);
+    path.assign(filesystem::layout::kWindowsWinSxS);
+    path.push_back('/');
+    const uint64_t slash = name.find('/');
+    if (slash != StringView::npos) {
+      path.append(name.first(slash));
+      files.create_directory(path.view());      // (the assembly's folder; it may be there already)
+      path.append(name.without_prefix(slash));
+    } else {
+      path.append(name);
+    }
+    UniquePointer<filesystem::IFile> f;
+    uint64_t n = 0;
+    const ConstByteView bytes(tcos_winsxs_files[i].begin, static_cast<uint64_t>(tcos_winsxs_files[i].end - tcos_winsxs_files[i].begin));
+    ok = check(files.open_file(path.view(), filesystem::OpenMode::CreateTruncate, &f) == filesystem::Status::Ok && f->write(0, bytes, &n) == filesystem::Status::Ok && n == bytes.size(), path.c_str()) && ok;
   }
 #endif
   UniquePointer<filesystem::IFile> f;

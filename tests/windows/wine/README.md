@@ -131,20 +131,27 @@ The gap pass fixed:
 - WoW64 breakpoint statuses.
 
 kernel32 (2026-12-07): 0 except:
-- actctx 1 (actctx.c:3955, needs a real msvcr90 and msvcp90): the test makes a context that depends on Microsoft.VC90.CRT, which is not in
-  C:\Windows\WinSxS, so CreateActCtx fails with ERROR_SXS_CANT_GEN_ACTCTX as on Windows without the VC90 redistributable. The OS's msvcrt.dll
-  is no msvcr90: of the 1281 exports of msvcr90 (x64, Wine's msvcr90.spec without its stubs) it implements 413, has 633 more only as stubs and
-  lacks 235 (59 C++ names, the `_l`/`_p`/`_s` printf and scanf families, the locale objects, data exports); 32-bit and msvcr80 are alike. There
-  is no msvcp80/msvcp90 (C++ library) at all.
 - debugger 3: the 64-bit ntdll and wow64 DLLs in WoW64 processes (1257, 1258, 1265), which WoW64 processes here do not have.
 - toolhelp 16: the same WoW64 module set (the 64-bit module list of a WoW64 process).
 
-Fixed since the line before (actctx 2, debugger 4, toolhelp 16):
+Fixed since the line before (actctx 1, debugger 3, toolhelp 16):
+- actctx 1 -> 0 (actctx.c:3955): C:\Windows\WinSxS holds Microsoft.VC80.CRT and Microsoft.VC90.CRT for amd64 and x86
+  (`src/Windows/winsxs/manifests`), with the real msvcr80/90 and msvcp80/90 of src/Windows/msvcr90 and src/Windows/msvcp90 in each assembly's folder.
+  The kernel's loader binds the imports of a program whose manifest names a shared assembly to the store's newest matching version (as ntdll's
+  activation contexts do), so the program, its libraries and kernel32's GetModuleHandle/LoadLibrary see one msvcr90.dll, the store's.
+
+Fixed in the line before that (actctx 2, debugger 4, toolhelp 16):
 - actctx 2 -> 1: ntdll finds shared assemblies in C:\Windows\WinSxS as Windows does (the manifests in `WinSxS\manifests`), instead of VC80/VC90
   manifests compiled into it that named files that did not exist; kernel32 redirects a store assembly's library to `WinSxS\<assembly>\` (and
   reads the assembly information right in 32-bit processes).
 - debugger.c:1134: every 32-bit program started under a debugger died at its first breakpoint (32-bit ntdll gave the debugger a CONTEXT copy
   without its XSTATE but with CONTEXT_XSTATE set, and NtContinue failed on it).
+
+msvcp90, msvcr90, msvcr80 (2026-12-07): 0 failed checks, 64-bit in the OS and 64- and 32-bit under host Wine. msvcp90: ios 1253, misc 373,
+string 176, and an own test of the facets (`tcos_facets.c`, 81); msvcr90: msvcr90 1114, and an own test of the exports Wine has only as stubs
+(`tcos_exports.c`, 528); msvcr80: msvcr80 140. The libraries are Wine's (`src/Windows/msvcp90`, `src/Windows/msvcr90`, with their README and
+licences), loaded under their own names (not folded into msvcrt.dll) from System32/SysWOW64 and from the WinSxS assemblies. The tests are built
+for the C runtime they target (`defines.txt` `-D_MSVCR_VER=<n>`, linked against an import library made from Wine's spec).
 
 psapi now forwards to kernel32's K32 functions: 84.
 

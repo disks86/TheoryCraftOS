@@ -567,6 +567,118 @@ static void test_private_assemblies() {
   }
 }
 
+// Shared assemblies of the store C:\Windows\WinSxS (the Visual C++ runtimes): a program whose manifest names Microsoft.VC90.CRT gets its libraries from
+// WinSxS\<arch>_microsoft.vc90.crt_<token>_<version>_<language>_<hash>\, the newest build of the same major.minor that is not older than asked for.
+static void test_store_assemblies() {
+  const std::string manifest =
+      "<assembly xmlns='urn:schemas-microsoft-com:asm.v1' manifestVersion='1.0'>\n"
+      "<dependency><dependentAssembly><assemblyIdentity type='win32' name='Microsoft.VC90.CRT' version='9.0.21022.8' processorArchitecture='amd64' "
+      "publicKeyToken='1fc8b3b9a1e18e3b'/></dependentAssembly></dependency>\n"
+      "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.VC80.CRT\" publicKeyToken=\"1fc8b3b9a1e18e3b\" processorArchitecture=\"*\" "
+      "language=\"*\" version=\"8.0.50727.6195\"/></dependentAssembly></dependency>\n"
+      "<dependency><dependentAssembly><assemblyIdentity type='win32' name='Private.Thing' version='1.0.0.0'/></dependentAssembly></dependency>\n"
+      "<dependency><dependentAssembly><assemblyIdentity type='win32' name='Bad.Version' version='1.x' publicKeyToken='00'/></dependentAssembly></dependency>\n"
+      "<dependency><dependentAssembly><assemblyIdentity type='other' name='Not.Win32' publicKeyToken='00'/></dependentAssembly></dependency>\n"
+      "</assembly>\n";
+  {
+    List<SharedAssembly> shared(A);
+    CHECK(manifest_shared_assemblies(StringView(manifest.c_str()), &shared));
+    CHECK(shared.count() == 2);
+    if (shared.count() == 2) {
+      const SharedAssembly& a = shared.view()[0];
+      CHECK(str(a.name) == "Microsoft.VC90.CRT" && str(a.token) == "1fc8b3b9a1e18e3b" && str(a.architecture) == "amd64" && a.language.empty());
+      CHECK(a.has_version && a.version[0] == 9 && a.version[1] == 0 && a.version[2] == 21022 && a.version[3] == 8);
+      const SharedAssembly& b = shared.view()[1];
+      CHECK(str(b.name) == "Microsoft.VC80.CRT" && str(b.architecture) == "*" && str(b.language) == "*" && b.version[2] == 50727 && b.version[3] == 6195);
+    }
+    for (size_t cut = 0; cut < manifest.size(); cut += 5) {      // truncated: only whole identities, never past the end
+      List<SharedAssembly> some(A);
+      CHECK(manifest_shared_assemblies(StringView(manifest.substr(0, cut).c_str()), &some));
+      CHECK(some.count() <= 2);
+    }
+  }
+  SharedAssembly want;
+  want.name = "Microsoft.VC90.CRT";
+  want.token = "1fc8b3b9a1e18e3b";
+  want.architecture = "*";
+  want.version[0] = 9; want.version[2] = 30729; want.version[3] = 4148;
+  want.has_version = true;
+  uint16_t v[4];
+  CHECK(store_manifest_matches("amd64_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.9999_none_310ab3688dc60b3b.manifest", want, "amd64", v) && v[2] == 30729 && v[3] == 9999);
+  CHECK(store_manifest_matches("AMD64_Microsoft.VC90.CRT_1FC8B3B9A1E18E3B_9.0.30729.4148_NONE_x.MANIFEST", want, "amd64", v));      // (any case)
+  CHECK(!store_manifest_matches("amd64_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.4147_none_x.manifest", want, "amd64", v));      // older than asked for
+  CHECK(!store_manifest_matches("amd64_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.1.30729.9999_none_x.manifest", want, "amd64", v));      // another minor
+  CHECK(!store_manifest_matches("x86_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.9999_none_x.manifest", want, "amd64", v));        // another architecture
+  CHECK(store_manifest_matches("x86_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.9999_none_x.manifest", want, "x86", v));
+  CHECK(!store_manifest_matches("amd64_microsoft.vc90.crt_0000000000000000_9.0.30729.9999_none_x.manifest", want, "amd64", v));      // another key
+  CHECK(!store_manifest_matches("amd64_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.9999_en-us_x.manifest", want, "amd64", v));     // a language
+  CHECK(!store_manifest_matches("amd64_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.9999_none_.manifest", want, "amd64", v));       // no hash
+  CHECK(!store_manifest_matches("amd64_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.9999_none_x.cat", want, "amd64", v));
+  CHECK(!store_manifest_matches("amd64_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.99999.1_none_x.manifest", want, "amd64", v));         // (a part over 65535)
+  {
+    const std::string name = "amd64_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.9999_none_310ab3688dc60b3b.manifest";
+    for (size_t cut = 0; cut < name.size(); ++cut) {      // truncated or with a byte changed: matched or not, never read past the end
+      (void)store_manifest_matches(StringView(name.substr(0, cut).c_str()), want, "amd64", v);
+      std::string changed = name;
+      changed[cut] = '_';
+      (void)store_manifest_matches(StringView(changed.c_str()), want, "amd64", v);
+    }
+  }
+  // The provider: the newest matching build of the store, its files in its folder; the program's folder and System32 come after it.
+  {
+    filesystem::RamFileSystem fs(A);
+    for (const char* d : {"/Windows", "/Windows/Windows", "/Windows/Windows/System32", "/Windows/Windows/WinSxS", "/Windows/Windows/WinSxS/manifests", "/Windows/App"})
+      CHECK(fs.create_directory(d) == filesystem::Status::Ok);
+    const char* const kNew = "amd64_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.9999_none_310ab3688dc60b3b";
+    const char* const kOld = "amd64_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.4148_none_0000000000000000";
+    const char* const kX86 = "x86_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.9999_none_fba3b9f3f4dcfb4f";
+    Spec r90;
+    r90.dll_name = "msvcr90.dll";
+    r90.exports = {{"malloc", "", 0}};
+    const Bytes r90_bytes = build(r90).bytes;
+    for (const char* assembly : {kNew, kOld, kX86}) {
+      const std::string folder = std::string("/Windows/Windows/WinSxS/") + assembly;
+      CHECK(fs.create_directory(folder.c_str()) == filesystem::Status::Ok);
+      Bytes copy = r90_bytes;
+      copy[0x400] = uint8_t(assembly == kNew ? 1 : assembly == kOld ? 2 : 3);
+      write_file(fs, (folder + "/msvcr90.dll").c_str(), copy);
+      write_file(fs, (std::string("/Windows/Windows/WinSxS/manifests/") + assembly + ".manifest").c_str(),
+                 std::string("<assembly><assemblyIdentity type='win32' name='Microsoft.VC90.CRT'/><file name='msvcr90.dll'/><file name='msvcp90.dll'/></assembly>"));
+    }
+    Bytes system = r90_bytes;
+    system[0x400] = 4;
+    write_file(fs, "/Windows/Windows/System32/msvcr90.dll", system);
+    write_file(fs, "/Windows/Windows/System32/msvcp90.dll", system);
+    Spec program_spec;
+    program_spec.dll = false;
+    program_spec.base = 0x140000000ull;
+    program_spec.manifest = manifest;
+    program_spec.imports = {{"msvcr90.dll", "malloc"}};
+    const Built program = build(program_spec);
+    FileLibraryProvider provider(A, &fs);
+    CHECK(provider.add_program("/Windows/App/app.exe", ConstByteView(program.bytes.data(), program.bytes.size())));
+    ConstByteView image;
+    String where(A), directory(A);
+    CHECK(provider.locate("msvcr90.dll", false, LibrarySearch::Normal, &image, &where) && image.size() == r90_bytes.size() && image[0x400] == 1);
+    CHECK(str(where.view()) == std::string("/Windows/Windows/WinSxS/") + kNew + "/msvcr90.dll");
+    CHECK(windows_directory_of_library(where.view(), &directory) && str(directory.view()) == std::string("C:\\Windows\\WinSxS\\") + kNew + "\\");
+    CHECK(!is_system_library_path(where.view()));
+    // a file the manifest lists that the folder does not have: found where it would be without the manifest
+    CHECK(provider.locate("msvcp90.dll", false, LibrarySearch::Normal, &image, &where) && str(where.view()) == "/Windows/Windows/System32/msvcp90.dll");
+    // a 32-bit program's libraries are not the amd64 assembly's; VC80 is not in this store: System32's
+    CHECK(!provider.locate("msvcr90.dll", true, LibrarySearch::Normal, &image, &where) || str(where.view()) != std::string("/Windows/Windows/WinSxS/") + kNew + "/msvcr90.dll");
+    CHECK(!provider.locate("msvcr80.dll", false, LibrarySearch::Normal, &image, &where));
+    // A store without the version asked for (9.0.30729.9999 is the newest, a request for 9.0.40000.0 is newer): no redirect.
+    Spec newer = program_spec;
+    newer.manifest = "<assembly><dependency><dependentAssembly><assemblyIdentity type='win32' name='Microsoft.VC90.CRT' version='9.0.40000.0' "
+                     "processorArchitecture='amd64' publicKeyToken='1fc8b3b9a1e18e3b'/></dependentAssembly></dependency></assembly>";
+    const Built newer_program = build(newer);
+    FileLibraryProvider other(A, &fs);
+    CHECK(other.add_program("/Windows/App/app.exe", ConstByteView(newer_program.bytes.data(), newer_program.bytes.size())));
+    CHECK(other.locate("msvcr90.dll", false, LibrarySearch::Normal, &image, &where) && str(where.view()) == "/Windows/Windows/System32/msvcr90.dll");
+  }
+}
+
 // The DLL files NtLoadModule keeps (ImageFileCache): one copy of a file for every load of it, a file that changed is read again, unused files go when they do not
 // fit in the budget (oldest first) and ones in use stay; several cores at once.
 static SharedPointer<ByteBuffer> file_bytes(uint64_t size, uint8_t fill) {
@@ -840,6 +952,7 @@ int main() {
   test_names();
   test_same_name_libraries();
   test_private_assemblies();
+  test_store_assemblies();
   test_load();
   test_own_runtimes();
   test_failures();

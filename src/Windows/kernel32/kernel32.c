@@ -939,7 +939,7 @@ static LDR_DATA_TABLE_ENTRY *module_by_name(LPCWSTR name) {
   WCHAR redirected[PATH_CHARS];
   BOOL bare = TRUE;
   for (const WCHAR *c = name; *c; ++c) if (*c == '\\' || *c == '/') bare = FALSE;
-  /* (as LoadLibrary does: an assembly the manifest names whose file is not there, such as a Visual C++ runtime this system keeps in System32 only, is the
+  /* (as LoadLibrary does: an assembly the manifest names whose file is not there, such as Common Controls 6, which is System32's comctl32.dll here, is the
      library loaded by that name) */
   BOOL has_redirect = bare && actctx_redirect(name, redirected, PATH_CHARS);
   if (has_redirect) {
@@ -974,7 +974,7 @@ static LDR_DATA_TABLE_ENTRY *module_by_name(LPCWSTR name) {
       size_t_ k = 0;
       const size_t_ full_length = m->FullDllName.Length / 2;
       while (k < full_length && redirected[k] && upper(full[k]) == upper(redirected[k])) ++k;
-      if (!(m->Flags & 0x10000000) || k != full_length || redirected[k]) continue;
+      if (k != full_length || redirected[k]) continue;      /* (an activation context's own copy, or the loader's binding of a program to that file of the store) */
     } else if (m->Flags & 0x10000000) continue;
     return m;
   }

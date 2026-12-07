@@ -17,6 +17,7 @@
  */
 #include "Process/ModuleLoader.hpp"
 #include "Process/ImageCache.hpp"
+#include "FileSystem/SystemLayout.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Windows/tcos_api_sets.h"
 #include "Windows/tcos_dll_layering.h"
@@ -205,6 +206,79 @@ bool manifest_files(StringView xml, allocators::IAllocator& allocator, List<Stri
   });
 }
 
+namespace {
+// "major.minor.build.revision" (1 to 4 decimal parts, each at most 65535; the missing ones 0), or false.
+bool parse_assembly_version(StringView text, uint16_t version[4]) {
+  uint32_t parts[4] = {};
+  uint32_t count = 0;
+  uint64_t i = 0;
+  while (true) {
+    if (count == 4 || i >= text.size() || uint32_t(text[i] - '0') >= 10) return false;
+    uint32_t value = 0;
+    for (; i < text.size() && uint32_t(text[i] - '0') < 10; ++i) {
+      value = value * 10 + uint32_t(text[i] - '0');
+      if (value > 0xFFFF) return false;
+    }
+    parts[count++] = value;
+    if (i == text.size()) break;
+    if (text[i] != '.') return false;
+    ++i;
+  }
+  for (uint32_t k = 0; k < 4; ++k) version[k] = static_cast<uint16_t>(parts[k]);
+  return true;
+}
+
+// "text_" at the front of *rest, any case: skipped.
+bool take_part(StringView* rest, StringView text) {
+  if (rest->size() <= text.size() || (*rest)[text.size()] != '_' || !rest->first(text.size()).equals_ignore_case(text)) return false;
+  *rest = rest->without_prefix(text.size() + 1);
+  return true;
+}
+
+// Whether version a is newer than b (build, then revision; major.minor are equal where this is asked).
+bool newer_build(const uint16_t a[4], const uint16_t b[4]) { return a[2] > b[2] || (a[2] == b[2] && a[3] > b[3]); }
+}  // namespace
+
+bool manifest_shared_assemblies(StringView xml, List<SharedAssembly>* out) {
+  for (uint64_t at = xml.find("<dependentAssembly"); at != StringView::npos; at = xml.find("<dependentAssembly", at + 1)) {
+    uint64_t end = xml.find("</dependentAssembly", at);
+    if (end == StringView::npos) end = xml.size();
+    bool ok = true;
+    if (!for_each_tag(xml, "<assemblyIdentity", at, end, [&](StringView tag) {
+          SharedAssembly a;
+          StringView type, version;
+          if (!tag_attribute(tag, "name", &a.name) || !tag_attribute(tag, "publicKeyToken", &a.token) || a.name.empty() || a.token.empty()) return true;
+          if (tag_attribute(tag, "type", &type) && !type.equals_ignore_case("win32")) return true;
+          if (tag_attribute(tag, "version", &version)) {
+            if (!parse_assembly_version(version, a.version)) return true;      // (a malformed identity: Windows refuses it; nothing to find)
+            a.has_version = true;
+          }
+          (void)tag_attribute(tag, "processorArchitecture", &a.architecture);
+          (void)tag_attribute(tag, "language", &a.language);
+          ok = out->push_back(a);
+          return ok;
+        }))
+      return false;
+    if (!ok) [[unlikely]] return false;
+  }
+  return true;
+}
+
+bool store_manifest_matches(StringView file_name, const SharedAssembly& want, StringView architecture, uint16_t version[4]) {
+  constexpr uint64_t kExtension = 9;      // ".manifest"
+  if (file_name.size() <= kExtension || !file_name.without_prefix(file_name.size() - kExtension).equals_ignore_case(".manifest")) return false;
+  StringView rest = file_name.first(file_name.size() - kExtension);
+  const StringView arch = want.architecture.empty() || want.architecture.equals("*") ? architecture : want.architecture;
+  const StringView language = want.language.empty() || want.language.equals("*") ? StringView("none") : want.language;
+  if (!take_part(&rest, arch) || !take_part(&rest, want.name) || !take_part(&rest, want.token)) return false;
+  const uint64_t underscore = rest.find('_');
+  if (underscore == StringView::npos || !parse_assembly_version(rest.first(underscore), version)) return false;
+  rest = rest.without_prefix(underscore + 1);
+  if (!take_part(&rest, language) || rest.empty()) return false;      // (and the hash, which is not looked at)
+  if (version[0] != want.version[0] || version[1] != want.version[1]) return false;
+  return !want.has_version || !newer_build(want.version, version);
+}
+
 bool FileLibraryProvider::read_text(StringView path, uint64_t limit, String* out) {
   UniquePointer<filesystem::IFile> file;
   if (!files_ || files_->open_file(path, filesystem::OpenMode::Read, &file) != filesystem::Status::Ok) return false;
@@ -218,6 +292,50 @@ bool FileLibraryProvider::read_text(StringView path, uint64_t limit, String* out
     done += got;
   }
   return out->assign(StringView(bytes.view()));
+}
+
+bool FileLibraryProvider::add_redirects(StringView manifest_text, StringView directory, bool wow) {
+  List<String> files(allocator_);
+  if (!manifest_files(manifest_text, allocator_, &files)) [[unlikely]] return false;
+  kernel::ScopedMutex hold(lock_);
+  for (const String& name : files.view()) {
+    Redirect redirect(allocator_);
+    if (!redirect.name.assign(name.view()) || !redirect.directory.assign(directory)) [[unlikely]] return false;
+    for (uint64_t i = 0; i < redirect.name.size(); ++i) redirect.name.set(i, lower(redirect.name[i]));
+    redirect.wow = wow;
+    bool have = false;
+    for (const Redirect& r : redirects_.view()) have = have || (r.wow == wow && r.name.view().equals(redirect.name.view()));
+    if (!have && !redirects_.push_back(static_cast<Redirect&&>(redirect))) [[unlikely]] return false;
+  }
+  return true;
+}
+
+// The newest assembly of the store that meets `want` (store_manifest_matches): its manifest's files, in WinSxS/<manifest name>/.
+bool FileLibraryProvider::add_store_assembly(const SharedAssembly& want, bool wow) {
+  const StringView architecture = wow ? StringView("x86") : StringView("amd64");
+  if (!want.architecture.empty() && !want.architecture.equals("*") && !want.architecture.equals_ignore_case(architecture)) return true;      // (not of this program's kind)
+  UniquePointer<filesystem::IDirectory> listing;
+  if (!files_ || files_->open_directory(filesystem::layout::kWindowsWinSxSManifests, &listing) != filesystem::Status::Ok) return true;
+  String best(allocator_);
+  uint16_t best_version[4] = {};
+  bool found = false;
+  filesystem::DirectoryEntry entry;
+  while (listing->next(&entry) == filesystem::Status::Ok) {
+    uint16_t version[4];
+    if (entry.type != filesystem::NodeType::File || !store_manifest_matches(entry.name.view(), want, architecture, version)) continue;
+    if (found && !newer_build(version, best_version)) continue;
+    if (!best.assign(entry.name.view())) [[unlikely]] return false;
+    for (uint32_t k = 0; k < 4; ++k) best_version[k] = version[k];
+    found = true;
+  }
+  if (!found) return true;      // (the store does not have it: the program finds the library where it would without the manifest)
+  constexpr uint64_t kMaxManifestBytes = 1u << 20;
+  String manifest_path(allocator_), directory(allocator_), text(allocator_);
+  const StringView assembly = best.view().first(best.size() - 9);      // (without ".manifest")
+  if (!manifest_path.assign(filesystem::layout::kWindowsWinSxSManifests) || !manifest_path.push_back('/') || !manifest_path.append(best.view())) [[unlikely]] return false;
+  if (!directory.assign(filesystem::layout::kWindowsWinSxS) || !directory.push_back('/') || !directory.append(assembly) || !directory.push_back('/')) [[unlikely]] return false;
+  if (!read_text(manifest_path.view(), kMaxManifestBytes, &text)) return true;
+  return add_redirects(text.view(), directory.view(), wow);
 }
 
 bool FileLibraryProvider::add_program(StringView path, ConstByteView image) {
@@ -241,18 +359,15 @@ bool FileLibraryProvider::add_program(StringView path, ConstByteView image) {
       if (!manifest_path.assign(directory.view()) || !manifest_path.append(assembly.view()) || !manifest_path.append(".manifest")) [[unlikely]] return false;
       found = read_text(manifest_path.view(), kMaxManifestBytes, &text);
     }
-    if (!found) continue;
-    List<String> files(allocator_);
-    if (!manifest_files(text.view(), allocator_, &files)) return false;
-    kernel::ScopedMutex hold(lock_);
-    for (const String& name : files.view()) {
-      Redirect redirect(allocator_);
-      if (!redirect.name.assign(name.view()) || !redirect.directory.assign(directory.view())) [[unlikely]] return false;
-      for (uint64_t i = 0; i < redirect.name.size(); ++i) redirect.name.set(i, lower(redirect.name[i]));
-      bool have = false;
-      for (const Redirect& r : redirects_.view()) have = have || r.name.view().equals(redirect.name.view());
-      if (!have && !redirects_.push_back(static_cast<Redirect&&>(redirect))) [[unlikely]] return false;
-    }
+    if (found && !add_redirects(text.view(), directory.view(), false)) [[unlikely]] return false;
+  }
+  // The shared assemblies (the Visual C++ runtimes): from the store, for a program of the store assembly's architecture, as Windows binds the imports of
+  // a program whose manifest names Microsoft.VC90.CRT to WinSxS\x86_microsoft.vc90.crt_...\msvcr90.dll and never to a copy elsewhere.
+  List<SharedAssembly> shared(allocator_);
+  if (!manifest_shared_assemblies(StringView(manifest), &shared)) [[unlikely]] return false;
+  const bool wow = pe.machine() == exe::kPeMachineI386;
+  for (const SharedAssembly& want : shared.view()) {
+    if (!add_store_assembly(want, wow)) [[unlikely]] return false;
   }
   return true;
 }
@@ -285,16 +400,14 @@ bool FileLibraryProvider::find_32bit(StringView canonical_name, ConstByteView* i
   return locate(canonical_name, true, LibrarySearch::Normal, image, &path);
 }
 
-// Windows' order: a DLL of a private assembly the program's manifest names (64-bit programs), the program's own folders, then System32 (SysWOW64 for a 32-bit
+// Windows' order: a DLL of an assembly the program's manifest names (private ones for 64-bit programs; the store's for programs of their architecture), the program's own folders, then System32 (SysWOW64 for a 32-bit
 // program: the libraries a 32-bit program brought in its folder are of its kind). Each file is read once and kept by its path.
 bool FileLibraryProvider::locate(StringView canonical_name, bool wow, LibrarySearch where, ConstByteView* image, String* os_path) {
   kernel::ScopedMutex hold(lock_);
   if (!files_ || canonical_name.empty() || canonical_name.contains('/') || canonical_name.contains('\\')) return false;      // a plain file name only
   if (where == LibrarySearch::Normal) {
-    if (!wow) {
-      for (const Redirect& r : redirects_.view()) {
-        if (r.name.view().equals(canonical_name) && os_path->assign(r.directory.view()) && os_path->append(canonical_name) && load(os_path->view(), image)) return true;
-      }
+    for (const Redirect& r : redirects_.view()) {
+      if (r.wow == wow && r.name.view().equals(canonical_name) && os_path->assign(r.directory.view()) && os_path->append(canonical_name) && load(os_path->view(), image)) return true;
     }
     for (const String& directory : directories_.view()) {
       if (os_path->assign(directory.view()) && os_path->append(canonical_name) && load(os_path->view(), image)) return true;
@@ -397,6 +510,7 @@ Module* ModuleSet::find_system(StringView canonical_name) const {
 
 Module* ModuleSet::import_target(const Module& importer, StringView canonical_name) const {
   if (importer.system && is_internal_layer(importer.name.view(), canonical_name)) return find_system(canonical_name);
+  for (const Module::FoundAs& f : importer.found_as.view()) if (!f.module->doomed && f.name.view().equals(canonical_name)) return f.module;
   return find(canonical_name);
 }
 
@@ -541,6 +655,15 @@ void initialise_security_cookie(AddressSpace& space, const exe::PeFile& pe, uint
   space.write_privileged(address, ConstByteView(raw, 8));
 }
 
+// `dependency`, what `name` was found as for `importer`: kept when it is a library of another name (Module::found_as). False if memory ran out.
+bool note_found_as(allocators::IAllocator& allocator, Module& importer, StringView name, Module* dependency) {
+  if (!dependency || dependency->name.view().equals(name)) return true;
+  for (const Module::FoundAs& f : importer.found_as.view()) if (f.name.view().equals(name)) return true;
+  Module::FoundAs found(allocator);
+  found.module = dependency;
+  return found.name.assign(name) && importer.found_as.push_back(static_cast<Module::FoundAs&&>(found));
+}
+
 // `importer` is the library whose import (or forwarder) names it, null for the program's and for the library a LoadLibrary asked for. `requested`: that library,
 // which is loaded anew from the file the provider has for it (the caller looked for a loaded one).
 LoadStatus ensure_loaded(Context& c, StringView canonical, const Module* importer, bool requested, uint32_t depth, Module** result) {
@@ -654,6 +777,7 @@ LoadStatus ensure_loaded(Context& c, StringView canonical, const Module* importe
     Module* dependency = nullptr;
     status = ensure_loaded(c, name.view(), raw, false, depth + 1, &dependency);
     if (status != LoadStatus::Ok) [[unlikely]] return status;
+    if (!note_found_as(c.allocator, *raw, name.view(), dependency)) [[unlikely]] return LoadStatus::OutOfMemory;
   }
   for (const exe::PeExport& e : raw->pe->exports().view()) {
     if (e.forwarder.empty()) continue;
@@ -662,6 +786,7 @@ LoadStatus ensure_loaded(Context& c, StringView canonical, const Module* importe
     Module* dependency = nullptr;
     status = ensure_loaded(c, name.view(), raw, false, depth + 1, &dependency);
     if (status != LoadStatus::Ok) [[unlikely]] return status;
+    if (!note_found_as(c.allocator, *raw, name.view(), dependency)) [[unlikely]] return LoadStatus::OutOfMemory;
   }
   return LoadStatus::Ok;
 }
@@ -974,6 +1099,7 @@ LoadStatus load_windows_modules(AddressSpace& space, allocators::IAllocator& all
     Module* dependency = nullptr;
     const LoadStatus status = ensure_loaded(c, name.view(), main_raw, false, 1, &dependency);
     if (status != LoadStatus::Ok) [[unlikely]] return status;
+    if (!note_found_as(allocator, *main_raw, name.view(), dependency)) [[unlikely]] return LoadStatus::OutOfMemory;
   }
   // Phase 2: bind.
   for (uint64_t i = bind_program ? 0 : 1; i < out->modules_.count(); ++i) {

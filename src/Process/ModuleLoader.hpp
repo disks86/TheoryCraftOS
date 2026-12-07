@@ -113,6 +113,21 @@ class ChainedLibraryProvider final : public ILibraryProvider {
 [[nodiscard]] bool manifest_private_assemblies(StringView xml, allocators::IAllocator& allocator, List<String>* names);
 [[nodiscard]] bool manifest_files(StringView xml, allocators::IAllocator& allocator, List<String>* names);
 
+// A shared assembly a manifest depends on (a <dependentAssembly> whose <assemblyIdentity> has a publicKeyToken, type win32): views into the manifest's text.
+// An absent architecture or language is empty.
+struct SharedAssembly {
+  StringView name, token, architecture, language;
+  uint16_t version[4] = {};
+  bool has_version = false;      // (without one, any version of major.minor 0.0 does)
+};
+// The shared assemblies of `xml`, in order. False if memory ran out.
+[[nodiscard]] bool manifest_shared_assemblies(StringView xml, List<SharedAssembly>* out);
+// Whether `file_name`, a manifest of the store C:\Windows\WinSxS\manifests ("amd64_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.9999_none_<hash>.manifest"),
+// is a version of `want` for the architecture `architecture` ("amd64", "x86"; the request's own unless it is empty or "*"): the same name, key and language
+// ("none" for none or "*"), compared without case, and a version of the same major.minor that is not older than asked for. Its version goes to `version`.
+// Windows (and ntdll's activation contexts here) take the newest that matches.
+[[nodiscard]] bool store_manifest_matches(StringView file_name, const SharedAssembly& want, StringView architecture, uint16_t version[4]);
+
 class FileLibraryProvider final : public ILibraryProvider {
  public:
   FileLibraryProvider(allocators::IAllocator& allocator, filesystem::IFileSystem* files);
@@ -124,8 +139,9 @@ class FileLibraryProvider final : public ILibraryProvider {
   // A folder of the OS file system ("/Windows/Program Files/App") to look in before System32.
   bool add_directory(StringView directory);
   // The program at `path` (OS file system) with the file `image`: its folder (add_directory), and the DLLs of the private assemblies its manifest
-  // depends on, found in the assembly's folder ("<folder>/<assembly>/") before anywhere else. False if memory ran out; a missing or unreadable
-  // manifest is no failure (the program runs with what is found).
+  // depends on, found in the assembly's folder ("<folder>/<assembly>/") before anywhere else, and of the shared assemblies it depends on, found in the
+  // store C:\\Windows\\WinSxS (the newest version that matches: its files in WinSxS/<manifest name>/), for programs of the assembly's architecture.
+  // False if memory ran out; a missing or unreadable manifest, or an assembly the store does not have, is no failure (the program runs with what is found).
   bool add_program(StringView path, ConstByteView image);
 
  private:
@@ -134,7 +150,10 @@ class FileLibraryProvider final : public ILibraryProvider {
     explicit Redirect(allocators::IAllocator& allocator) : name(allocator), directory(allocator) {}
     String name;           // canonical (lower case) file name
     String directory;      // OS folder, ending in '/'
+    bool wow = false;      // for 32-bit programs (an x86 assembly of the store); private assemblies are for 64-bit ones
   };
+  bool add_store_assembly(const SharedAssembly& want, bool wow);      // (lock not held)
+  bool add_redirects(StringView manifest_text, StringView directory, bool wow);      // (lock not held)
   bool load(StringView path, ConstByteView* image);      // the file at `path`: read once, then kept (lock held)
   bool read_text(StringView path, uint64_t limit, String* out);
   allocators::IAllocator& allocator_;
@@ -147,7 +166,7 @@ class FileLibraryProvider final : public ILibraryProvider {
 
 // One image of the process: the program itself or a DLL it (indirectly) imports.
 struct Module {
-  explicit Module(allocators::IAllocator& allocator) : name(allocator), directory(allocator), file(allocator), owned(allocator), import_deps(allocator), forward_deps(allocator) {}
+  explicit Module(allocators::IAllocator& allocator) : name(allocator), directory(allocator), file(allocator), owned(allocator), import_deps(allocator), forward_deps(allocator), found_as(allocator) {}
   String name;                          // canonical
   String directory;                     // the Windows folder its file is in, when not System32 ("C:\\Program Files\\App\\"); empty for System32
   // The file it was loaded from, in the OS file system ("/Windows/Windows/System32/d3d9.dll"; empty for the program). A library is known by its file: a load by
@@ -172,6 +191,14 @@ struct Module {
   // found first by that name from then on, but this library's uses stay where they were counted).
   List<Module*> import_deps;
   List<Module*> forward_deps;           // libraries that a forwarded export of this one was resolved through: they stay loaded as long as this one does (like its imports)
+  // The libraries its imports and forwarders name that were found as a library of another name: the file the search gave for the name was loaded already as an
+  // activation context's own copy ("msvcr90.dll#<hash>", from C:\Windows\WinSxS), which is then the library of that name for this one (ModuleSet::import_target).
+  struct FoundAs {
+    explicit FoundAs(allocators::IAllocator& allocator) : name(allocator) {}
+    String name;      // canonical, as imported
+    Module* module = nullptr;
+  };
+  List<FoundAs> found_as;
   int32_t tls_index = -1;               // the slot of its thread-local data in every thread's array (a library loaded after start-up), or -1
 };
 
