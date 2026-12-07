@@ -122,7 +122,8 @@ void __thiscall F(mpunct__Makpat)(T(mpunct) *this, money_pattern *pattern, unsig
     memcpy(pattern->field, src, sizeof(pattern->field));
 }
 
-/* ?_Init@?$_Mpunct@D@std@@IAEXABV_Locinfo@2@_N@Z */
+/* ?_Init@?$_Mpunct@D@std@@IAEXABV_Locinfo@2@_N@Z: the locale's monetary data (localeconv()); isdef (a facet use_facet<> makes, _Getcat) replaces the
+ * formats by the standard's default { symbol, sign, none, value } */
 void __thiscall F(mpunct__Init)(T(mpunct) *this, const _Locinfo *locinfo, bool isdef)
 {
     const struct lconv *lc = _Locinfo__Getlconv(locinfo);
@@ -130,20 +131,19 @@ void __thiscall F(mpunct__Init)(T(mpunct) *this, const _Locinfo *locinfo, bool i
     int frac;
 
     _Locinfo__Getcvt(locinfo, &cvt);
-    this->grouping = money_grouping_str(isdef ? "" : lc->mon_grouping);
-    this->curr_symbol = T(money_str)(isdef ? "" : this->intl ? lc->int_curr_symbol : lc->currency_symbol, &cvt);
-    this->plus_sign = T(money_str)(isdef || (unsigned char)lc->p_sign_posn > 4 ? "" : lc->positive_sign, &cvt);
-    this->minus_sign = T(money_str)(isdef || (unsigned char)lc->n_sign_posn > 4 ? "-" : lc->negative_sign, &cvt);
-    this->dp = T(money_chr)(isdef ? '.' : lc->mon_decimal_point[0], &cvt);
-    this->sep = T(money_chr)(isdef ? ',' : lc->mon_thousands_sep[0], &cvt);
+    this->grouping = money_grouping_str(lc->mon_grouping);
+    this->curr_symbol = T(money_str)(this->intl ? lc->int_curr_symbol : lc->currency_symbol, &cvt);
+    this->plus_sign = T(money_str)((unsigned char)lc->p_sign_posn > 4 ? "" : lc->positive_sign, &cvt);
+    this->minus_sign = T(money_str)((unsigned char)lc->n_sign_posn > 4 ? "-" : lc->negative_sign, &cvt);
+    this->dp = T(money_chr)(lc->mon_decimal_point[0], &cvt);
+    this->sep = T(money_chr)(lc->mon_thousands_sep[0], &cvt);
     frac = this->intl ? lc->int_frac_digits : lc->frac_digits;
-    this->frac_digits = isdef || frac < 0 || frac >= CHAR_MAX ? 0 : frac;
+    this->frac_digits = frac < 0 || frac >= CHAR_MAX ? 0 : frac;
+    F(mpunct__Makpat)(this, &this->pos_format, lc->p_sep_by_space, lc->p_cs_precedes, lc->p_sign_posn);
+    F(mpunct__Makpat)(this, &this->neg_format, lc->n_sep_by_space, lc->n_cs_precedes, lc->n_sign_posn);
     if(isdef) {
         memcpy(this->pos_format.field, "$+xv", 4);
         memcpy(this->neg_format.field, "$+xv", 4);
-    } else {
-        F(mpunct__Makpat)(this, &this->pos_format, lc->p_sep_by_space, lc->p_cs_precedes, lc->p_sign_posn);
-        F(mpunct__Makpat)(this, &this->neg_format, lc->n_sep_by_space, lc->n_cs_precedes, lc->n_sign_posn);
     }
 }
 
