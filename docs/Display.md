@@ -143,6 +143,15 @@ surface rectangles, and the cursor. It also sets the system DPI to 96 x the scal
 - Messages a program posts or sends itself keep the coordinates it put in them. The `WM_SYSCOMMAND` the desktop uses to place a window carries
   device pixels, which go back to the kernel unread.
 
+## The screen size at boot
+
+The boot switches the display GPU to 1024 x 768 before it prints anything (`src/main.cpp`), and a GPU that shows one display keeps the size its screen
+has from then on (`SystemMonitors::initialize`); the size is not saved across boots. A virtual display - a virtual machine's window, connector type
+`Virtual` (virtio-gpu, VMware SVGA) - is instead started at the size the host gives it (`ConnectorInfo::preferred_width`/`preferred_height`), as a Linux
+guest is: QEMU's `xres`/`yres` (`tests/heaven_qemu.sh` asks for 1920 x 1080), or the window's size. virtio-gpu offers that size as a mode after its
+fixed list when it is not one of them (`VirtioGpu::host_mode_`, taken when the driver starts so that the mode numbers stay put). A real monitor still
+starts at 1024 x 768.
+
 ## Not done
 
 - Monitors at different scales:

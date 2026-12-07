@@ -350,6 +350,12 @@ bool VirtioGpu::initialize() {
   if (output_count_ == 0) output_count_ = 1;
   if (output_count_ > IMonitorSource::kMaxConnectors) output_count_ = IMonitorSource::kMaxConnectors;
   read_display_info();   // (which outputs have a display, and its size)
+  host_mode_ = DisplayMode{0, 0};
+  if (outputs_[0].enabled && mode_available(0, outputs_[0].width, outputs_[0].height)) {
+    bool listed = false;
+    for (const DisplayMode& m : kModes) listed = listed || (m.width == outputs_[0].width && m.height == outputs_[0].height);
+    if (!listed) host_mode_ = DisplayMode{outputs_[0].width, outputs_[0].height};
+  }
 
   if (!set_mode(kDefaultMode)) {
     shutdown();
@@ -675,19 +681,29 @@ bool VirtioGpu::show_resource(uint32_t id, uint32_t width, uint32_t height) {
   return command(as_bytes(flush));
 }
 
-uint32_t VirtioGpu::mode_count() const { return kModeCount; }
+uint32_t VirtioGpu::mode_count() const { return kModeCount + (host_mode_.width != 0); }
 
-bool VirtioGpu::mode_info(uint32_t index, DisplayMode* out) const {
-  if (index >= kModeCount || !out) return false;
-  *out = kModes[index];
+bool VirtioGpu::mode_size(uint32_t index, DisplayMode* out) const {
+  if (index < kModeCount) {
+    *out = kModes[index];
+    return true;
+  }
+  if (index != kModeCount || host_mode_.width == 0) [[unlikely]] return false;
+  *out = host_mode_;
   return true;
 }
 
+bool VirtioGpu::mode_info(uint32_t index, DisplayMode* out) const {
+  if (!out) [[unlikely]] return false;
+  return mode_size(index, out);
+}
+
 bool VirtioGpu::set_mode(uint32_t index) {
-  if (!ready_ || index >= kModeCount) return false;
+  DisplayMode size;
+  if (!ready_ || !mode_size(index, &size)) [[unlikely]] return false;
   const uint32_t old_layout = layout_count_;
   layout_count_ = 0;   // a mode is a screen for one display
-  if (!create_screen(kModes[index].width, kModes[index].height)) [[unlikely]] {
+  if (!create_screen(size.width, size.height)) [[unlikely]] {
     layout_count_ = old_layout;
     return false;
   }

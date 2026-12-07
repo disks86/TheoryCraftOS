@@ -788,12 +788,26 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   hardware::SystemGpu system_gpu(st, pci, shared_allocator, paging_ok ? &register_mapper : nullptr);
   hardware::IGraphicsProcessingUnit* gpu = system_gpu.gpu();
   if (gpu) {
-    // Switch to 1024x768 if the GPU offers it. The screen is cleared by a mode change, so
-    // do it before anything is printed.
-    for (uint32_t i = 0; i < gpu->mode_count(); ++i) {
-      hardware::DisplayMode m;
-      if (gpu->mode_info(i, &m) && m.width == 1024 && m.height == 768 && gpu->set_mode(i)) break;
+    // Switch to 1024x768 if the GPU offers it - or, for a virtual display (a virtual machine's window, QEMU's xres/yres), to the size the host gave
+    // it, as a Linux guest does. The screen is cleared by a mode change, so do it before anything is printed.
+    uint32_t want_width = 1024, want_height = 768;
+    if (hardware::IMonitorSource* source = gpu->monitor_source()) {
+      hardware::ConnectorInfo first;
+      if (source->connector_count() && source->connector_info(0, &first) && first.connected && first.type == hardware::ConnectorType::Virtual &&
+          first.preferred_width && first.preferred_height) {
+        want_width = first.preferred_width;
+        want_height = first.preferred_height;
+      }
     }
+    // (a host size the GPU has no mode for, or a mode it refuses: 1024x768 as for a real monitor)
+    auto switch_to = [gpu](uint32_t width, uint32_t height) {
+      for (uint32_t i = 0; i < gpu->mode_count(); ++i) {
+        hardware::DisplayMode m;
+        if (gpu->mode_info(i, &m) && m.width == width && m.height == height && gpu->set_mode(i)) return true;
+      }
+      return false;
+    };
+    if (!switch_to(want_width, want_height) && (want_width != 1024 || want_height != 768)) (void)switch_to(1024, 768);
     console::use_gpu(gpu);
     show_boot_logo(shared_allocator);
     console::puts("TheoryCraftOS: initializing hardware\n");

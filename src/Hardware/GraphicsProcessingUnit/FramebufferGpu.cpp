@@ -21,6 +21,45 @@
 
 namespace hardware {
 
+namespace {
+// Pixels in, screen pixels out: four at a time (GCC vector types: SSE2 on x86-64, NEON on ARM, at any optimization level and without a
+// CPU feature check), then the rest one at a time. `out` and `in` have the same length; the caller has checked both views, so the loops
+// index within them without a check per pixel (which kept the loop from being vectorized: a window of a program that draws 100 frames a
+// second is a million pixels a frame). The 16-byte loads and stores go through __builtin_memcpy, so neither side needs to be aligned.
+typedef uint32_t Pixels4 __attribute__((vector_size(16)));
+
+void copy_pixels_masked(ArrayView<uint32_t> out, ArrayView<const uint32_t> in, uint32_t mask) {
+  uint32_t* to = out.data();
+  const uint32_t* from = in.data();
+  const uint64_t n = out.size() < in.size() ? out.size() : in.size();
+  const Pixels4 keep = {mask, mask, mask, mask};
+  uint64_t i = 0;
+  for (; i + 4 <= n; i += 4) {
+    Pixels4 v;
+    __builtin_memcpy(&v, from + i, sizeof v);
+    v &= keep;
+    __builtin_memcpy(to + i, &v, sizeof v);
+  }
+  for (; i < n; ++i) to[i] = from[i] & mask;
+}
+
+// The same, with red and blue swapped (a framebuffer that stores R, G, B, x).
+void copy_pixels_swapped(ArrayView<uint32_t> out, ArrayView<const uint32_t> in) {
+  uint32_t* to = out.data();
+  const uint32_t* from = in.data();
+  const uint64_t n = out.size() < in.size() ? out.size() : in.size();
+  const Pixels4 low = {0xFF, 0xFF, 0xFF, 0xFF}, green = {0xFF00, 0xFF00, 0xFF00, 0xFF00};
+  uint64_t i = 0;
+  for (; i + 4 <= n; i += 4) {
+    Pixels4 v;
+    __builtin_memcpy(&v, from + i, sizeof v);
+    v = ((v & low) << 16) | (v & green) | ((v >> 16) & low);
+    __builtin_memcpy(to + i, &v, sizeof v);
+  }
+  for (; i < n; ++i) to[i] = ((from[i] & 0xFF) << 16) | (from[i] & 0xFF00) | ((from[i] >> 16) & 0xFF);
+}
+}  // namespace
+
 bool FramebufferGpu::video_memory(uint64_t* total_bytes, uint64_t* used_bytes) const {
   if (memory_.empty()) return false;
   const uint64_t used = memory_.size();
@@ -109,12 +148,9 @@ void FramebufferGpu::blit(uint32_t x, uint32_t y, uint32_t w, uint32_t h, const 
   if (h > height_ - y) h = height_ - y;
   for (uint32_t j = 0; j < h; ++j) {
     const ArrayView<uint32_t> out = row(y + j).subview(x, w);
-    const uint32_t* in = pixels + uint64_t{j} * pitch_pixels;
-    if (bgr_) {
-      for (uint32_t i = 0; i < w; ++i) out[i] = in[i] & 0x00FFFFFF;
-    } else {
-      for (uint32_t i = 0; i < w; ++i) out[i] = native(in[i]);
-    }
+    const ArrayView<const uint32_t> in(pixels + uint64_t{j} * pitch_pixels, w);   // (the caller's rows: `w` pixels each, `pitch_pixels` apart)
+    if (bgr_) copy_pixels_masked(out, in, 0x00FFFFFF);
+    else copy_pixels_swapped(out, in);
   }
   mark_dirty(x, y, w, h);
 }

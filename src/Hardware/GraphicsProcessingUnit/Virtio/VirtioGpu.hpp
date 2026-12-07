@@ -290,6 +290,10 @@ class VirtioGpu : public FramebufferGpu, public IMonitorSource {
   uint32_t shown_resource_ = 0;   // what the scanout currently shows
   ByteView backing_;
   uint32_t current_ = 0;
+  // The size the host gave the first display when the driver started (its window, QEMU's xres/yres), offered as the mode after the fixed ones when
+  // it is not one of them (0 x 0: it is, or the host said nothing). Kept from then on, so that the mode numbers do not change when the window does.
+  DisplayMode host_mode_{0, 0};
+  bool mode_size(uint32_t index, DisplayMode* out) const;
   bool ready_ = false;
 };
 
