@@ -57,3 +57,6 @@ AppContainerRegisterSid
 AppContainerUnregisterSid
 AppContainerLookupMoniker
 AppContainerFreeMemory
+; The console control handlers are kernelbase.dll's (src/Windows/kernelbase), as on Windows.
+SetConsoleCtrlHandler = kernelbase.SetConsoleCtrlHandler
+CtrlRoutine = kernelbase.CtrlRoutine

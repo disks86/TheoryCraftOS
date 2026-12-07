@@ -63,7 +63,7 @@ class ILibraryProvider {
 };
 
 // The name a library is known by here: lower case, ".dll" added if there is no extension, and the aliases folded: the API-set names ("api-ms-win-core-file-l1-1-0.dll"
-// and the like) and "kernelbase.dll" are kernel32.dll, which implements all of those. False if the name is empty or too long.
+// and the like) are kernel32.dll, which implements all of those. (kernelbase.dll is a library of its own, src/Windows/kernelbase.) False if the name is empty or too long.
 bool canonical_library_name(StringView name, String* out);
 // The library that implements an API set (a file name, "api-ms-win-core-file-l1-1-0.dll"), or null if the name is not one (Windows/tcos_api_sets.h).
 const char* api_set_host(StringView file_name);

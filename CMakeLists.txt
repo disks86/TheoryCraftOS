@@ -1496,6 +1496,14 @@ if(TCOS_ARCH STREQUAL "x86_64")
             ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/kernel32.c ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/kernel32.def ${WINDOWS_DIR}/kernel32_rc.o ${WINDOWS_DIR}/libntdll.a
     DEPENDS ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/kernel32.rc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/kernel32.c ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/extra.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/extra2.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/volume.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/extra3.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/console.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/legacy.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/fmtmsg.inc ${CMAKE_SOURCE_DIR}/src/Windows/fmtengine.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/time.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/comm.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/profile.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/appmodel.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/memory.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/nls.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/actctx.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/codepage.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/codepage_data.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/ctype_data.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/idn_data.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/idn.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/locale.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/nls2.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/geo_data.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/locale_data.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/rsrcupdate.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/extra4.inc ${CMAKE_SOURCE_DIR}/src/Windows/kernel32/kernel32.def ${WINDOWS_DIR}/libntdll.a ${WINDOWS_HEADERS} ${CMAKE_SOURCE_DIR}/src/Windows/stubs/kernel32.inc ${WINDOWS_STUBS_C}
     COMMENT "Building kernel32.dll")
+  # kernelbase.dll (src/Windows/kernelbase): a part of the base API (the console control handlers), and for the rest forwarders to kernel32.dll, made from the exports
+  # of the kernel32.dll just built (scripts/gen-kernelbase-def.py). kernel32.dll forwards the functions kernelbase implements to it, as on Windows.
+  add_custom_command(OUTPUT ${WINDOWS_DIR}/kernelbase.dll
+    COMMAND python3 ${CMAKE_SOURCE_DIR}/scripts/gen-kernelbase-def.py ${WINDOWS_DIR}/kernel32.dll ${WINDOWS_DIR}/kernelbase.def
+    COMMAND ${CMAKE_C_COMPILER} ${WINDOWS_DLL_FLAGS} -Wl,--image-base=0x180500000 -o ${WINDOWS_DIR}/kernelbase.dll
+            ${CMAKE_SOURCE_DIR}/src/Windows/kernelbase/kernelbase.c ${WINDOWS_DIR}/kernelbase.def ${WINDOWS_DIR}/libntdll.a ${WINDOWS_DIR}/kernel32.dll
+    DEPENDS ${CMAKE_SOURCE_DIR}/src/Windows/kernelbase/kernelbase.c ${CMAKE_SOURCE_DIR}/scripts/gen-kernelbase-def.py ${WINDOWS_DIR}/libntdll.a ${WINDOWS_DIR}/kernel32.dll ${WINDOWS_HEADERS}
+    COMMENT "Building kernelbase.dll")
   windows_stub_flags(msvcrt_stubs msvcrt 0)
   add_custom_command(OUTPUT ${WINDOWS_DIR}/msvcrt.dll
     COMMAND ${CMAKE_C_COMPILER} ${WINDOWS_DLL_FLAGS} ${msvcrt_stubs} -Wno-unused-value -Wl,--image-base=0x180400000 -o ${WINDOWS_DIR}/msvcrt.dll
@@ -1529,7 +1537,7 @@ if(TCOS_ARCH STREQUAL "x86_64")
     COMMAND ${CMAKE_C_COMPILER} ${WINDOWS_DLL_FLAGS} -Wl,--image-base=0x180900000 -o ${WINDOWS_DIR}/win32u.dll ${CMAKE_SOURCE_DIR}/src/Windows/win32u/win32u.c
     DEPENDS ${CMAKE_SOURCE_DIR}/src/Windows/win32u/win32u.c ${CMAKE_SOURCE_DIR}/src/Windows/win32u/services.inc ${WINDOWS_HEADERS}
     COMMENT "Building win32u.dll")
-  set(WINDOWS_LIBRARIES ntdll kernel32 msvcrt advapi32 ws2_32 win32u ${WINDOWS_STUB_LIBRARIES})
+  set(WINDOWS_LIBRARIES ntdll kernel32 kernelbase msvcrt advapi32 ws2_32 win32u ${WINDOWS_STUB_LIBRARIES})
   set(_stub_image_base 0x180A00000)
   # shell32.dll uses the registry (advapi32) and the window system (user32); the string functions it shares with shlwapi are forwarders in shell32.def.
   set(WINDOWS_IMPORTS_shell32 advapi32 user32 ole32)
@@ -1881,7 +1889,7 @@ if(TCOS_ARCH STREQUAL "x86_64" AND MKFS_FAT AND TCOS_HOST_CXX)
   # The libraries of 32-bit programs (C:\\Windows\\SysWOW64, see docs/Wow64.md): the same sources built for i386, where there is a compiler for that.
   find_program(TCOS_WOW64_CC i686-w64-mingw32-gcc)
   # (the same list, in the order of building, is LIBRARIES in scripts/build-wow64-dlls.sh)
-  set(WOW64_LIBRARIES ntdll kernel32 msvcrt advapi32 win32u gdi32 user32 comctl32 version oleaut32 ole32 shlwapi shcore shell32
+  set(WOW64_LIBRARIES ntdll kernel32 kernelbase msvcrt advapi32 win32u gdi32 user32 comctl32 version oleaut32 ole32 shlwapi shcore shell32
       rpcrt4 secur32 bcrypt crypt32 ncrypt userenv setupapi iphlpapi psapi wininet winhttp wintrust netapi32 dwmapi uxtheme mswsock gdiplus msimg32 opengl32 glu32 dnsapi mpr wtsapi32 powrprof cfgmgr32 d3d9 d3d8 ddraw d3d11 d3d10core d3d10 d3d10_1 d3d12 dxgi dwrite avrt winspool wevtapi pdh winmm dsound mmdevapi xaudio2_8 xaudio2_9 imm32 dbghelp wldap32 urlmon msi propsys hid usp10 winscard odbc32 xinput1_4 dinput8 d2d1 d3dcompiler_47 lz32 oleacc oledlg credui ntdsapi samlib activeds normaliz sensapi authz rasapi32 bcryptprimitives combase mfplat mf mfreadwrite dcomp uiautomationcore dhcpcsvc esent ndfapi tbs winusb cryptui bthprops comdlg32 ws2_32 shfolder msxml3 msxml6 cabinet)
   set(_wow64_outputs "")
   if(TCOS_WOW64_CC)
@@ -1895,7 +1903,7 @@ if(TCOS_ARCH STREQUAL "x86_64" AND MKFS_FAT AND TCOS_HOST_CXX)
     list(APPEND _system32_files file:/Windows/Windows/SysWOW64/cmd.exe=${WOW64_DIR}/cmd.exe)
     set(_wow64_sources "")
     file(GLOB _wow64_shared ${CMAKE_SOURCE_DIR}/src/Windows/*.h ${CMAKE_SOURCE_DIR}/src/Windows/*.inc ${CMAKE_SOURCE_DIR}/src/Windows/stubs/stubs.c
-         ${CMAKE_SOURCE_DIR}/scripts/gen-wow64-stubs.py ${CMAKE_SOURCE_DIR}/scripts/gen-wow64-def.py)
+         ${CMAKE_SOURCE_DIR}/scripts/gen-wow64-stubs.py ${CMAKE_SOURCE_DIR}/scripts/gen-wow64-def.py ${CMAKE_SOURCE_DIR}/scripts/gen-kernelbase-def.py)
     list(APPEND _wow64_sources ${_wow64_shared})
     # (opengl32.dll's entry points carry the kernel's GL opcodes, generated by scripts/gen-opengl.py: the 32-bit one must be made again when they change, as the
     # 64-bit one is, or it sends the old numbers and every GL call of a 32-bit program goes to the wrong command)

@@ -36,8 +36,9 @@ build() {
   python3 scripts/gen-wow64-stubs.py "$name" "$lists" "$result" "$nm" "$mingw_lib" "$out/${name}_stubs.S" "$w/$name/${name}32.implemented"
   $cc $flags -w -DSTUB_DLLMAIN -Wl,--image-base="$base" -Wl,--output-def="$out/$name.def" -o "$out/${name}_decorated.dll" $inputs "$out/${name}_stubs.S" $w/stubs/stubs.c -lgcc
   $dlltool -k -d "$out/$name.def" -D "$name.dll" -l "$out/lib$name.a"
-  if [ -f "$w/$name/$name.def" ]; then      # (its forwarders and ordinals, with the names as this build has them)
-    python3 scripts/gen-wow64-def.py "$w/$name/$name.def" "$out/$name.def" "$out/${name}_final.def"
+  local source_def=${SOURCE_DEF:-$w/$name/$name.def}      # (SOURCE_DEF: a .def made by the build, kernelbase's)
+  if [ -f "$source_def" ]; then      # (its forwarders and ordinals, with the names as this build has them)
+    python3 scripts/gen-wow64-def.py "$source_def" "$out/$name.def" "$out/${name}_final.def"
     def="$out/${name}_final.def"
     # (exports only the 32-bit library has: <dll>32.def, a list of lines for the EXPORTS section)
     if [ -f "$w/$name/${name}32.def" ]; then grep -v '^;' "$w/$name/${name}32.def" >> "$out/${name}_final.def"; fi
@@ -51,6 +52,9 @@ build_one() {
   case $1 in
     ntdll) build ntdll 0x70000000 0xC0000002 $w/ntdll/ntdll.c $w/ntdll/security.c $w/ntdll/token.c ;;
     kernel32) build kernel32 0x71000000 0 $w/kernel32/kernel32.c $(lib ntdll) ;;
+    kernelbase)      # (its .def: forwarders to kernel32.dll for what kernelbase does not implement, made from the exports of the kernel32.dll just built)
+      python3 scripts/gen-kernelbase-def.py "$out/kernel32.dll" "$out/kernelbase_source.def"
+      SOURCE_DEF="$out/kernelbase_source.def" build kernelbase 0x71400000 0 $w/kernelbase/kernelbase.c $(lib ntdll kernel32) ;;
     msvcrt) build msvcrt 0x72000000 0 $w/msvcrt/msvcrt.c $(lib ntdll kernel32) ;;
     advapi32) build advapi32 0x72800000 0 $(printf "$w/advapi32/%s.c " advapi32 security kbsec lsa scm eventlog etw secext crypt cred policy lsa_ns perf misc) $(lib ntdll kernel32) ;;
     win32u) build win32u 0x73000000 0 $w/win32u/win32u.c ;;      # (no imports: its services are INT 2E)
@@ -98,12 +102,12 @@ build_one() {
   esac
 }
 
-# The first fourteen in the order they need each other; the rest need only those (and bcrypt before crypt32). Not built for i386: vulkan-1, whose
+# The first fifteen in the order they need each other; the rest need only those (and bcrypt before crypt32). Not built for i386: vulkan-1, whose
 # source does not compile for it yet (a 32-bit program's Vulkan handles are 64-bit numbers, not pointers; docs/Wow64.md).
-LIBRARIES="ntdll kernel32 msvcrt advapi32 win32u gdi32 user32 comctl32 version oleaut32 ole32 shlwapi shcore shell32
+LIBRARIES="ntdll kernel32 kernelbase msvcrt advapi32 win32u gdi32 user32 comctl32 version oleaut32 ole32 shlwapi shcore shell32
            rpcrt4 secur32 bcrypt crypt32 ncrypt userenv setupapi iphlpapi psapi wininet winhttp wintrust netapi32 dwmapi uxtheme mswsock gdiplus msimg32 opengl32 glu32 dnsapi mpr wtsapi32 powrprof cfgmgr32 dxgi d3d12 d3d9 d3d8 ddraw d3d11 d3d10core d3d10 d3d10_1 dwrite avrt winspool wevtapi pdh winmm dsound mmdevapi xaudio2_8 xaudio2_9 imm32 dbghelp wldap32 urlmon msi propsys hid usp10 winscard odbc32 xinput1_4 dinput8 d2d1 d3dcompiler_47 lz32 oleacc oledlg credui ntdsapi samlib activeds normaliz sensapi authz rasapi32 bcryptprimitives combase mfplat mf mfreadwrite dcomp uiautomationcore dhcpcsvc esent ndfapi tbs winusb cryptui bthprops comdlg32 ws2_32 shfolder msxml3 msxml6 cabinet cmd"      # (cmd: cmd.exe, a program)
 # The libraries others are linked against are built one after the other; the rest, which nothing here imports from, side by side.
-ordered=" ntdll kernel32 msvcrt advapi32 win32u gdi32 user32 comctl32 version oleaut32 ole32 shlwapi shcore shell32 bcrypt crypt32 dxgi d3d12 d3d9 d3d11 d3d10core "      # (crypt32: wintrust is linked against it; dxgi, d3d12: d3d11 is linked against them; d3d9: d3d8; d3d11, d3d10core: d3d10 and d3d10_1)
+ordered=" ntdll kernel32 kernelbase msvcrt advapi32 win32u gdi32 user32 comctl32 version oleaut32 ole32 shlwapi shcore shell32 bcrypt crypt32 dxgi d3d12 d3d9 d3d11 d3d10core "      # (crypt32: wintrust is linked against it; dxgi, d3d12: d3d11 is linked against them; d3d9: d3d8; d3d11, d3d10core: d3d10 and d3d10_1)
 pids=()
 for name in ${*:-$LIBRARIES}; do
   case "$ordered" in

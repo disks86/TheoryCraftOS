@@ -206,7 +206,7 @@ static void test_names() {
   String out(A);
   auto name = [&](const char* n) { return canonical_library_name(n, &out) ? str(out.view()) : std::string("<error>"); };
   CHECK(name("KERNEL32.dll") == "kernel32.dll" && name("Kernel32") == "kernel32.dll" && name("ntdll.DLL") == "ntdll.dll");
-  CHECK(name("api-ms-win-core-file-l1-1-0.dll") == "kernel32.dll" && name("API-MS-WIN-CORE-HEAP-L1-2-0.dll") == "kernel32.dll" && name("KERNELBASE.dll") == "kernel32.dll");
+  CHECK(name("api-ms-win-core-file-l1-1-0.dll") == "kernel32.dll" && name("API-MS-WIN-CORE-HEAP-L1-2-0.dll") == "kernel32.dll" && name("KERNELBASE.dll") == "kernelbase.dll");      // (kernelbase is a library of its own)
   CHECK(name("api-ms-win-core-winrt-l1-1-0.dll") == "combase.dll" && name("api-ms-win-core-winrt-string-l1-1-0.dll") == "combase.dll" &&
         name("api-ms-win-core-realtime-l1-1-1.dll") == "kernel32.dll");      // the WinRT API sets are combase's, the other core ones kernel32's
   CHECK(name("api-ms-win-power-base-l1-1-0.dll") == "powrprof.dll" && name("api-ms-win-shcore-scaling-l1-1-1.dll") == "shcore.dll");

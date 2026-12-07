@@ -69,7 +69,6 @@ bool canonical_library_name(StringView name, String* out) {
   // Libraries with other extensions than .dll: here they are DLLs like the others (the print spooler's winspool.drv is winspool.dll).
   if (text.equals("winspool.drv")) return out->assign("winspool.dll");
   if (text.equals("bthprops.cpl")) return out->assign("bthprops.dll");
-  if (text.equals("kernelbase.dll")) return out->assign("kernel32.dll");
   if (text.equals("wsock32.dll") || text.equals("winsock.dll")) return out->assign("ws2_32.dll");
   // Every version of XInput is the one library (xinput1_4.dll exports the older ones' names and ordinals too).
   if (starts_with(text, "xinput1_") || text.equals("xinput9_1_0.dll") || text.equals("xinputuap.dll")) return out->assign("xinput1_4.dll");
