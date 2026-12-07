@@ -27,7 +27,7 @@ see `/Windows` as `C:\`:
 | `/Windows/Program Files`, `/Windows/Program Files (x86)` | `C:\Program Files`, `C:\Program Files (x86)` (each with `Common Files`) |
 | `/Windows/ProgramData` | `C:\ProgramData` |
 | `/Windows/Users` | `C:\Users` with `Default` and `Public` (`Desktop`, `Documents`, `Downloads`, `Music`, `Pictures`, `Videos`) |
-| `/Windows/Windows` | `C:\Windows` with `Fonts`, `Logs`, `Temp`, `System32` (`drivers`, `config`) and `SysWOW64` |
+| `/Windows/Windows` | `C:\Windows` with `Fonts`, `Logs`, `Temp`, `System32` (`drivers`, `config`), `SysWOW64` and `WinSxS` (the store of side-by-side assemblies: `manifests\<assembly>.manifest` and the folder `<assembly>` with its files) |
 
 Linux processes see `/Linux` as `/`, with the Filesystem Hierarchy Standard folders: `bin`, `boot`, `dev`, `etc`, `home`, `lib`, `lib64`,
 `media`, `mnt`, `opt`, `proc`, `root`, `run`, `sbin`, `srv`, `sys`, `tmp`, `usr` (`bin`, `include`, `lib`, `lib64`, `local`, `sbin`, `share`)

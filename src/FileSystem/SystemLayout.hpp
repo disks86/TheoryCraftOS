@@ -109,6 +109,11 @@ inline constexpr const char* kWindowsUsers = "/Windows/Users";
 inline constexpr const char* kWindowsDirectory = "/Windows/Windows";
 inline constexpr const char* kWindowsSystem32 = "/Windows/Windows/System32";
 inline constexpr const char* kWindowsSysWow64 = "/Windows/Windows/SysWOW64";
+// C:\Windows\WinSxS, the store of side-by-side assemblies (a Visual C++ redistributable installs its runtimes there): each is a manifest in
+// kWindowsWinSxSManifests named <directory name>.manifest and its files in the folder <directory name> (arch_name_token_version_language_hash), where
+// ntdll's activation contexts find them. The OS itself puts none there.
+inline constexpr const char* kWindowsWinSxS = "/Windows/Windows/WinSxS";
+inline constexpr const char* kWindowsWinSxSManifests = "/Windows/Windows/WinSxS/manifests";
 // The registry of Windows programs (C:\Windows\System32\config, where Windows keeps its hives): the kernel keeps it in memory and writes the keys that
 // are not volatile to kWindowsRegistryFile (src/Process/RegistryStore.hpp), first to kWindowsRegistryNewFile, which then takes the old file's place.
 inline constexpr const char* kWindowsRegistryFolder = "/Windows/Windows/System32/config";
@@ -201,6 +206,8 @@ inline constexpr const char* kWindowsFolders[] = {
     "/Windows/Windows/System32/config",
     kWindowsSysWow64,
     "/Windows/Windows/Temp",
+    kWindowsWinSxS,
+    kWindowsWinSxSManifests,
 };
 
 // The folders under /Linux (the Filesystem Hierarchy Standard), parents before children. /dev, /proc and /sys are the places the kernel

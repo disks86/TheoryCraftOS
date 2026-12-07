@@ -262,17 +262,44 @@ static BOOL actctx_redirect_key(LPCWSTR name, WCHAR *out, DWORD capacity, BOOL a
   UNICODE_STRING us;
   RtlInitUnicodeString(&us, key);
   if (!NT_SUCCESS(RtlFindActivationContextSectionString(0, NULL, 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */, &us, &keyed))) return FALSE;
-  BYTE info[1024 + 120];
+  /* ACTIVATION_CONTEXT_ASSEMBLY_DETAILED_INFORMATION (winnt.h): the pointers come after the fixed part, at offsets that differ between 32-bit and 64-bit */
+  typedef struct {
+    DWORD flags, identity_length, manifest_path_type, manifest_path_length;
+    LARGE_INTEGER manifest_time;
+    DWORD policy_path_type, policy_path_length;
+    LARGE_INTEGER policy_time;
+    DWORD satellite_roster, manifest_major, manifest_minor, policy_major, policy_minor, directory_name_length;
+    PCWSTR identity, manifest_path, policy_path, directory_name;
+  } AssemblyDetails;
+  union { AssemblyDetails details; BYTE bytes[2048]; } info;
   SIZE_T needed = 0;
-  ULONG roster = keyed.roster - 1;
-  (void)roster;
   const ULONG index = keyed.roster;
-  if (!NT_SUCCESS(RtlQueryInformationActivationContext(4 /* USE_ACTIVE */, NULL, (PVOID)&index, 3, info, sizeof(info), &needed))) return FALSE;
-  const WCHAR *manifest = *(const WCHAR **)(info + 72);      /* lpAssemblyManifestPath */
+  if (!NT_SUCCESS(RtlQueryInformationActivationContext(4 /* USE_ACTIVE */, NULL, (PVOID)&index, 3, &info, sizeof(info), &needed))) return FALSE;
+  const WCHAR *manifest = info.details.manifest_path;
   if (!manifest) return FALSE;
   SIZE_T dir = wcslen(manifest);
   while (dir && manifest[dir - 1] != '\\' && manifest[dir - 1] != '/') --dir;
   const SIZE_T file = wcslen(key);
+  /* An assembly of the system's store (its manifest is WinSxS\manifests\<directory name>.manifest) keeps its files in WinSxS\<directory name>; any other assembly in
+     the folder of its manifest (as Windows' loader decides) */
+  const WCHAR *dir_name = info.details.directory_name;
+  const SIZE_T dir_chars = dir_name ? info.details.directory_name_length / 2 : 0;
+  const WCHAR *manifest_file = manifest + dir;
+  static const WCHAR kManifest[] = {'.', 'M', 'A', 'N', 'I', 'F', 'E', 'S', 'T', 0};
+  BOOL in_store = dir_chars && wcslen(manifest_file) == dir_chars + 9;
+  for (SIZE_T i = 0; in_store && i < dir_chars + 9; ++i) in_store = upper(manifest_file[i]) == (i < dir_chars ? upper(dir_name[i]) : kManifest[i - dir_chars]);
+  if (in_store) {
+    WCHAR windows[MAX_PATH];
+    const UINT w = GetWindowsDirectoryW(windows, MAX_PATH);
+    static const WCHAR kStore[] = {'\\', 'W', 'i', 'n', 'S', 'x', 'S', '\\', 0};
+    if (!w || w >= MAX_PATH || (SIZE_T)w + 8 + dir_chars + 1 + file + 1 > capacity) return FALSE;
+    memcpy(out, windows, w * 2);
+    memcpy(out + w, kStore, 8 * 2);
+    memcpy(out + w + 8, dir_name, dir_chars * 2);
+    out[w + 8 + dir_chars] = '\\';
+    memcpy(out + w + 8 + dir_chars + 1, key, (file + 1) * 2);
+    return TRUE;
+  }
   if (dir + file + 1 > capacity) return FALSE;
   memcpy(out, manifest, dir * 2);
   memcpy(out + dir, key, (file + 1) * 2);

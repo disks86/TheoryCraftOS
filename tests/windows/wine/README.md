@@ -127,12 +127,21 @@ The gap pass fixed:
 - DLL load and unload debug events that wait for the debugger.
 - WoW64 breakpoint statuses.
 
-kernel32 on the same build: 0 except:
-- actctx 2: msvcr90 and msvcp90 from WinSxS.
-- debugger 4:
-  - a 32-bit program that makes a window dies at start (1134).
-  - the 64-bit ntdll and wow64 DLLs in WoW64 processes (1257, 1258, 1265).
-- toolhelp 21: these tests now run against a SysWOW64 test program and need the same WoW64 module set and windowed WoW64 programs.
+kernel32 (2026-12-07): 0 except:
+- actctx 1 (actctx.c:3955, needs a real msvcr90 and msvcp90): the test makes a context that depends on Microsoft.VC90.CRT, which is not in
+  C:\Windows\WinSxS, so CreateActCtx fails with ERROR_SXS_CANT_GEN_ACTCTX as on Windows without the VC90 redistributable. The OS's msvcrt.dll
+  is no msvcr90: of the 1281 exports of msvcr90 (x64, Wine's msvcr90.spec without its stubs) it implements 413, has 633 more only as stubs and
+  lacks 235 (59 C++ names, the `_l`/`_p`/`_s` printf and scanf families, the locale objects, data exports); 32-bit and msvcr80 are alike. There
+  is no msvcp80/msvcp90 (C++ library) at all.
+- debugger 3: the 64-bit ntdll and wow64 DLLs in WoW64 processes (1257, 1258, 1265), which WoW64 processes here do not have.
+- toolhelp 16: the same WoW64 module set (the 64-bit module list of a WoW64 process).
+
+Fixed since the line before (actctx 2, debugger 4, toolhelp 16):
+- actctx 2 -> 1: ntdll finds shared assemblies in C:\Windows\WinSxS as Windows does (the manifests in `WinSxS\manifests`), instead of VC80/VC90
+  manifests compiled into it that named files that did not exist; kernel32 redirects a store assembly's library to `WinSxS\<assembly>\` (and
+  reads the assembly information right in 32-bit processes).
+- debugger.c:1134: every 32-bit program started under a debugger died at its first breakpoint (32-bit ntdll gave the debugger a CONTEXT copy
+  without its XSTATE but with CONTEXT_XSTATE set, and NtContinue failed on it).
 
 psapi now forwards to kernel32's K32 functions: 84.
 
