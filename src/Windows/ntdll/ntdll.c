@@ -845,6 +845,84 @@ __asm__(
     "  .seh_endproc\n"
     ".section .drectve\n.ascii \" -export:LdrInitializeThunk\"\n.text\n");
 #endif
+/* ---- calls of the kernel into user mode -------------------------------------------------------------------------------------------------------------------------
+ * KiUserCallbackDispatcher(ApiNumber, InputBuffer, Length): where the kernel sends a thread that is in a system service to run a function of user32.dll's table
+ * (PEB->KernelCallbackTable[ApiNumber](InputBuffer, Length)), as Windows' KeUserModeCallback does - the window manager calls window procedures and hooks this way
+ * (src/Process/Win32k/Win32kUserMessage.cpp). The function ends the call with NtCallbackReturn(Output, Length, Status), and the thread is back in its service; if it
+ * returns instead, its NTSTATUS is passed on the same way. An exception that no handler inside the call takes ends the call here, as on Windows: the frames inside
+ * it are unwound and the call returns its exception code (the kernel cannot be unwound through). */
+#ifdef __i386__
+/* The stack the kernel leaves, as WoW64 does on Windows: the return address into the service's caller in win32u.dll, ApiNumber, InputBuffer, Length, two zeros,
+ * the service's stack pointer and the input. That is a stdcall call of this function with three arguments. */
+typedef NTSTATUS (WINAPI *KERNEL_CALLBACK_PROC_)(void *, ULONG);
+typedef struct { EXCEPTION_REGISTRATION_RECORD record; void *jump[5]; volatile NTSTATUS code; } CallbackGuard;
+EXPORT __attribute__((noinline)) void NTAPI RtlUnwind(PVOID, PVOID, EXCEPTION_RECORD *, PVOID);      /* (except32.inc) */
+static int __cdecl user_callback_handler(EXCEPTION_RECORD *record, EXCEPTION_REGISTRATION_RECORD *frame, CONTEXT *context, void *dispatcher) {
+  (void)context; (void)dispatcher;
+  if (record->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) return ExceptionContinueSearch;
+  CallbackGuard *guard = (CallbackGuard *)frame;      /* (the record is the guard's first member) */
+  guard->code = (NTSTATUS)record->ExceptionCode;
+  RtlUnwind(frame, NULL, record, NULL);      /* (the handlers of the frames inside the call clean up) */
+  __builtin_longjmp(guard->jump, 1);
+}
+EXPORT __attribute__((noinline)) void NTAPI KiUserCallbackDispatcher(ULONG id, void *args, ULONG length) {
+  EXCEPTION_REGISTRATION_RECORD **list = (EXCEPTION_REGISTRATION_RECORD **)NtCurrentTeb();      /* (NT_TIB.ExceptionList, at fs:0) */
+  CallbackGuard guard;
+  NTSTATUS status;
+  guard.record.Prev = *list;
+  guard.record.Handler = (void *)user_callback_handler;
+  guard.code = 0;
+  if (__builtin_setjmp(guard.jump)) {
+    *list = guard.record.Prev;
+    status = guard.code;
+  } else {
+    *list = &guard.record;
+    KERNEL_CALLBACK_PROC_ *table = *(KERNEL_CALLBACK_PROC_ **)((BYTE *)NtCurrentPeb() + 0x2C);      /* PEB->KernelCallbackTable */
+    status = table[id](args, length);
+    *list = guard.record.Prev;
+  }
+  RtlRaiseStatus(NtCallbackReturn(NULL, 0, status));
+}
+#else
+/* The frame the kernel leaves (Windows'): home space, InputBuffer at 0x20, Length at 0x28, ApiNumber at 0x2C, and the machine frame of the service's caller at 0x30,
+ * which the unwind information describes: a stack walk goes from here on into the code that called the service. */
+EXPORT void NTAPI RtlUnwindEx(PVOID, PVOID, EXCEPTION_RECORD *, PVOID, CONTEXT *, PUNWIND_HISTORY_TABLE);      /* (except.inc) */
+void tcos_user_callback_caught(void);
+EXCEPTION_DISPOSITION tcos_user_callback_handler(EXCEPTION_RECORD *record, PVOID frame, CONTEXT *context, DISPATCHER_CONTEXT *dispatcher) {
+  (void)context;
+  if (record->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) return ExceptionContinueSearch;
+  RtlUnwindEx(frame, (PVOID)tcos_user_callback_caught, record, (PVOID)(ULONG_PTR)record->ExceptionCode, dispatcher->ContextRecord, dispatcher->HistoryTable);
+  return ExceptionContinueSearch;
+}
+__asm__(
+    ".text\n"
+    ".globl KiUserCallbackDispatcher\n"
+    ".seh_proc KiUserCallbackDispatcher\n"
+    "KiUserCallbackDispatcher:\n"
+    "  .seh_pushframe\n"
+    "  .seh_stackalloc 0x30\n"
+    "  .seh_endprologue\n"
+    "  movq 0x20(%rsp), %rcx\n"      /* InputBuffer */
+    "  movl 0x28(%rsp), %edx\n"      /* Length */
+    "  movl 0x2c(%rsp), %r8d\n"      /* ApiNumber */
+    "  movq %gs:0x60, %rax\n"        /* the PEB */
+    "  movq 0x58(%rax), %rax\n"      /* KernelCallbackTable */
+    "  call *(%rax,%r8,8)\n"
+    "  jmp 1f\n"
+    "tcos_user_callback_caught:\n"      /* (RtlUnwindEx comes here with the stack pointer at the frame and the exception code in EAX) */
+    "1:\n"
+    "  xorl %ecx, %ecx\n"
+    "  xorl %edx, %edx\n"
+    "  movl %eax, %r8d\n"
+    "  call NtCallbackReturn\n"
+    "  movl %eax, %ecx\n"
+    "  call RtlRaiseStatus\n"
+    "  int3\n"
+    "  .seh_handler tcos_user_callback_handler, @except\n"
+    "  .seh_endproc\n"
+    ".section .drectve\n.ascii \" -export:KiUserCallbackDispatcher\"\n.text\n");
+#endif
+
 /* The handles of the input of a console are ready when the console has input waiting, which only kernel32.dll (that keeps the console) can say: it tells ntdll.dll which handles those are
  * and how to ask. */
 static BOOL (*g_console_wait_handle)(HANDLE h);

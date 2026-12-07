@@ -69,6 +69,15 @@ EXPORT NTSTATUS NTAPI NtBindSocket(HANDLE a0, const void * a1, ULONG a2) {
   return status;
 }
 EXPORT NTSTATUS NTAPI ZwBindSocket(HANDLE a0, const void * a1, ULONG a2) { return NtBindSocket(a0, a1, a2); }
+EXPORT NTSTATUS NTAPI NtCallbackReturn(PVOID a0, ULONG a1, NTSTATUS a2) {
+  ULONG64 v[4] = {0};
+  v[0] = (ULONG64)(ULONG_PTR)a0;
+  v[1] = (ULONG64)(ULONG_PTR)a1;
+  v[2] = (ULONG64)(LONG64)a2;
+  const NTSTATUS status = (NTSTATUS)wow_service(NT_SERVICE_NtCallbackReturn, v);
+  return status;
+}
+EXPORT NTSTATUS NTAPI ZwCallbackReturn(PVOID a0, ULONG a1, NTSTATUS a2) { return NtCallbackReturn(a0, a1, a2); }
 EXPORT NTSTATUS NTAPI NtCancelIoFile(HANDLE a0, PIO_STATUS_BLOCK a1) {
   ULONG64 v[4] = {0};
   v[0] = WOW_HANDLE(a0);
