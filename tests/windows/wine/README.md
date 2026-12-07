@@ -123,12 +123,16 @@ The gap pass fixed:
 - DLL load and unload debug events that wait for the debugger.
 - WoW64 breakpoint statuses.
 
-kernel32 on the same build: 0 except:
-- actctx 2: msvcr90 and msvcp90 from WinSxS.
-- debugger 4:
-  - a 32-bit program that makes a window dies at start (1134).
-  - the 64-bit ntdll and wow64 DLLs in WoW64 processes (1257, 1258, 1265).
-- toolhelp 21: these tests now run against a SysWOW64 test program and need the same WoW64 module set and windowed WoW64 programs.
+kernel32 (2026-12-07): 0 except:
+- debugger 3: the 64-bit ntdll and wow64 DLLs in WoW64 processes (1257, 1258, 1265), which WoW64 processes here do not have.
+- toolhelp 16: the same WoW64 module set (the 64-bit module list of a WoW64 process).
+
+Fixed since the line before (actctx 2, debugger 4, toolhelp 16):
+- actctx: msvcr90 and msvcp90 load from C:\Windows\WinSxS. The VC80 and VC90 CRT assemblies are a real store (`src/Windows/winsxs`: the manifest in
+  `WinSxS\manifests`, the OS's C runtime in the assembly's folder), which ntdll searches as Windows does; kernel32 redirects a store assembly's
+  library to `WinSxS\<assembly>\`.
+- debugger.c:1134: every 32-bit program started under a debugger died at its first breakpoint (32-bit ntdll gave the debugger a CONTEXT copy
+  without its XSTATE but with CONTEXT_XSTATE set, and NtContinue failed on it).
 
 psapi now forwards to kernel32's K32 functions: 84.
 
