@@ -311,9 +311,8 @@ bool dispatch_exception32(Process& process, const X86Context& at, const Exceptio
   w.le32(uint32_t(info.address));
   w.le32(info.count);
   for (uint64_t value : info.information) w.le32(uint32_t(value));
-  X86Context shown = at;
-  if (info.code == 0x80000003u) shown.rip = at.rip - 1;      // a breakpoint: the CONTEXT is a byte before where it goes on - at an INT3 (a handler steps over it)
-  write_context32(w, shown, kContextI386 | kContextControl | kContextInteger | kContextSegments | kContextFloatingPoint | kContextExtendedRegisters |
+  // (a breakpoint's CONTEXT is already at the INT3: dispatch_exception backed it up a byte)
+  write_context32(w, at, kContextI386 | kContextControl | kContextInteger | kContextSegments | kContextFloatingPoint | kContextExtendedRegisters |
                                 (with_xstate ? kContextXState : 0) | (at.debug_present ? kContextDebugRegisters : 0));
   // CONTEXT_EX: All, Legacy and XState, offsets from the CONTEXT_EX (without an XSTATE: an offset just past it and no length, as Windows leaves it)
   w.le32(uint32_t(-int32_t(kContextBytes32)));
