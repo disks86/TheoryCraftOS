@@ -859,6 +859,32 @@ EXPORT BOOL WINAPI CertCompareCertificateName(DWORD encoding, PCERT_NAME_BLOB a,
   return a->cbData == b->cbData && (!a->cbData || mem_equal(a->pbData, b->pbData, a->cbData));
 }
 
+/* The bytes of a little-endian integer blob that carry its value: the high (last) bytes that only extend the sign are dropped, 0x00 of a positive number
+ * (to none for 0) and 0xFF of a negative one (down to one byte), as Windows compares them. */
+static DWORD integer_significant_bytes(const CRYPT_INTEGER_BLOB *v) {
+  DWORD n = v->cbData;
+  if (!n) return 0;
+  if (v->pbData[n - 1] <= 0x7F) {
+    while (n > 0 && v->pbData[n - 1] == 0x00) --n;
+  } else {
+    while (n > 1 && v->pbData[n - 1] == 0xFF) --n;
+  }
+  return n;
+}
+
+/* Two integers (little-endian, as CERT_INFO's serial numbers are kept) are equal: 0x0100 equals 0x01, and 0xFFFF equals 0xFF (both -1). */
+EXPORT BOOL WINAPI CertCompareIntegerBlob(PCRYPT_INTEGER_BLOB a, PCRYPT_INTEGER_BLOB b) {
+  const DWORD n = integer_significant_bytes(a);
+  return n == integer_significant_bytes(b) && (!n || mem_equal(a->pbData, b->pbData, n));
+}
+
+/* The first extension with the object identifier `oid` in the array, or NULL (no error is set when there is none). */
+EXPORT PCERT_EXTENSION WINAPI CertFindExtension(LPCSTR oid, DWORD count, CERT_EXTENSION extensions[]) {
+  if (!oid || (count && !extensions)) { SetLastError(E_INVALIDARG); return NULL; }
+  for (DWORD e = 0; e < count; ++e) if (extensions[e].pszObjId && text_equal(extensions[e].pszObjId, oid)) return &extensions[e];
+  return NULL;
+}
+
 static BOOL blob_equal(const CRYPT_INTEGER_BLOB *a, const CRYPT_INTEGER_BLOB *b) { return a->cbData == b->cbData && (!a->cbData || mem_equal(a->pbData, b->pbData, a->cbData)); }
 
 /* ----------------------------------------------------------------------------------------------------------------------------- properties, usages, time */
