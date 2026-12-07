@@ -21,6 +21,7 @@
 
 IMPORT NTSTATUS NTAPI NtCreateKey(PHANDLE, ULONG, POBJECT_ATTRIBUTES, ULONG, PUNICODE_STRING, ULONG, PULONG);
 IMPORT NTSTATUS NTAPI NtOpenKey(PHANDLE, ULONG, POBJECT_ATTRIBUTES);
+IMPORT NTSTATUS NTAPI NtOpenKeyEx(PHANDLE, ULONG, POBJECT_ATTRIBUTES, ULONG);
 IMPORT NTSTATUS NTAPI NtQueryKey(HANDLE, ULONG, PVOID, ULONG, PULONG);
 IMPORT NTSTATUS NTAPI NtEnumerateKey(HANDLE, ULONG, ULONG, PVOID, ULONG, PULONG);
 IMPORT NTSTATUS NTAPI NtEnumerateValueKey(HANDLE, ULONG, ULONG, PVOID, ULONG, PULONG);
@@ -39,6 +40,20 @@ IMPORT ULONG NTAPI RtlNtStatusToDosError(NTSTATUS);
 #define HKEY_CURRENT_CONFIG_ ((HKEY)(ULONG_PTR)(LONG)0x80000005)
 #define HKEY_DYN_DATA_ ((HKEY)(ULONG_PTR)(LONG)0x80000006)
 #define KEY_WOW64_MASK_ 0x300
+#define KEY_WOW64_64KEY_ 0x100
+#define KEY_WOW64_32KEY_ 0x200
+/* The registry views (WoW64 redirection). The NT services take KEY_WOW64_32KEY and KEY_WOW64_64KEY from a 32-bit program, whose default view is the 32-bit
+ * one, and ignore them from a 64-bit one, as on Windows. There a 64-bit advapi32 redirects KEY_WOW64_32KEY itself; here it asks the kernel to, with this
+ * create/open option of its own (kOptionWow64View32 in src/Process/WindowsRegistry.cpp). */
+#define TCOS_REG_OPTION_WOW64_32KEY_ 0x80000000u
+static ULONG view_options(REGSAM access) {
+#ifdef _WIN64
+  return (access & KEY_WOW64_MASK_) == KEY_WOW64_32KEY_ ? TCOS_REG_OPTION_WOW64_32KEY_ : 0;
+#else
+  (void)access;
+  return 0;
+#endif
+}
 
 static LSTATUS nt_error(NTSTATUS status) { return (LSTATUS)RtlNtStatusToDosError(status); }
 static BOOL is_predefined(HKEY key) { return ((ULONG_PTR)key & ~(ULONG_PTR)0xF) == (ULONG_PTR)(LONG_PTR)(LONG)0x80000000; }      /* (the sign-extended values, whatever the pointer size) */
@@ -98,7 +113,9 @@ static LSTATUS open_or_create(HKEY key, LPCWSTR sub, BOOL create, DWORD options,
   HANDLE h = NULL;
   ULONG made = 0;
   NTSTATUS status;
-  if (create) {      /* the kernel makes the last key only: the ones above it are made here */
+  const REGSAM view = access & KEY_WOW64_MASK_;
+  if (!(access & ~(REGSAM)KEY_WOW64_MASK_)) access = (create ? 0xF003F : 0x20019) | view;      /* (no rights asked for: all of them, or KEY_READ) */
+  if (create) {      /* the kernel makes the last key only: the ones above it are made here, in the same view */
     for (size_t_ i = 0; sub && sub[i]; ++i) {
       if (sub[i] != '\\' || i == 0 || sub[i - 1] == '\\') continue;
       WCHAR part[300];
@@ -110,11 +127,11 @@ static LSTATUS open_or_create(HKEY key, LPCWSTR sub, BOOL create, DWORD options,
       OBJECT_ATTRIBUTES above = {sizeof(above), root, &upper, 0x40, NULL, NULL};
       HANDLE hh = NULL;
       ULONG dispo = 0;
-      if (NT_SUCCESS(NtCreateKey(&hh, 0xF003F, &above, 0, NULL, 0, &dispo))) NtClose(hh);
+      if (NT_SUCCESS(NtCreateKey(&hh, 0xF003F | view, &above, 0, NULL, view_options(view), &dispo))) NtClose(hh);
     }
-    status = NtCreateKey(&h, access ? access : 0xF003F, &attributes, 0, NULL, options, &made);
+    status = NtCreateKey(&h, access, &attributes, 0, NULL, options | view_options(view), &made);
   }
-  else status = NtOpenKey(&h, access ? access : 0x20019, &attributes);
+  else status = NtOpenKeyEx(&h, access, &attributes, view_options(view));
   if (!NT_SUCCESS(status)) return status == 0xC0000034u ? ERROR_FILE_NOT_FOUND : nt_error(status);
   *result = (HKEY)h;
   if (disposition) *disposition = made;
@@ -192,6 +209,8 @@ static LSTATUS rrf_arguments(DWORD flags, PVOID data, LPDWORD capacity) {
   if ((flags & 0x10000) && (flags & 0x20000)) return ERROR_INVALID_PARAMETER;      /* RRF_SUBKEY_WOW6464KEY and RRF_SUBKEY_WOW6432KEY */
   return ERROR_SUCCESS;
 }
+/* RRF_SUBKEY_WOW6464KEY, RRF_SUBKEY_WOW6432KEY: the view RegGetValue opens the subkey in */
+static REGSAM rrf_view(DWORD flags) { return (flags & 0x10000) ? KEY_WOW64_64KEY_ : (flags & 0x20000) ? KEY_WOW64_32KEY_ : 0; }
 static BOOL rrf_type_accepted(DWORD flags, DWORD found_type) {
   if (!(flags & 0xFFFF)) return TRUE;
   if (found_type <= 4) return (flags & (0x1u << found_type)) != 0;      /* RRF_RT_REG_NONE, SZ, EXPAND_SZ, BINARY, DWORD */
@@ -204,7 +223,7 @@ EXPORT LSTATUS WINAPI RegGetValueW(HKEY key, LPCWSTR sub, LPCWSTR name, DWORD fl
   HKEY opened = key;
   BOOL close_it = FALSE;
   if (sub && *sub) {
-    const LSTATUS status = RegOpenKeyExW(key, sub, 0, 0x20019 /* KEY_READ */, &opened);
+    const LSTATUS status = RegOpenKeyExW(key, sub, 0, 0x20019 /* KEY_READ */ | rrf_view(flags), &opened);
     if (status != ERROR_SUCCESS) return status;
     close_it = TRUE;
   }
@@ -224,16 +243,18 @@ EXPORT LSTATUS WINAPI RegDeleteValueW(HKEY key, LPCWSTR name) {
   const NTSTATUS status = NtDeleteValueKey(h, &value);
   return status == 0xC0000034u ? ERROR_FILE_NOT_FOUND : nt_error(status);
 }
-EXPORT LSTATUS WINAPI RegDeleteKeyW(HKEY key, LPCWSTR sub) {
+/* RegDeleteKeyExW: `access` names the view the subkey is looked up in (KEY_WOW64_32KEY, KEY_WOW64_64KEY); anything else in it is not looked at, as on Windows. */
+EXPORT LSTATUS WINAPI RegDeleteKeyExW(HKEY key, LPCWSTR sub, REGSAM access, DWORD reserved) {
+  (void)reserved;
   if (!sub) return ERROR_INVALID_PARAMETER;
   HKEY opened = NULL;
-  LSTATUS status = open_or_create(key, sub, FALSE, 0, &opened, NULL, 0);
+  LSTATUS status = open_or_create(key, sub, FALSE, 0, &opened, NULL, 0x20019 /* KEY_READ */ | (access & KEY_WOW64_MASK_));
   if (status != ERROR_SUCCESS) return status;
   status = nt_error(NtDeleteKey((HANDLE)opened));
   RegCloseKey(opened);
   return status;
 }
-EXPORT LSTATUS WINAPI RegDeleteKeyExW(HKEY key, LPCWSTR sub, REGSAM access, DWORD reserved) { (void)access; (void)reserved; return RegDeleteKeyW(key, sub); }
+EXPORT LSTATUS WINAPI RegDeleteKeyW(HKEY key, LPCWSTR sub) { return RegDeleteKeyExW(key, sub, 0, 0); }
 EXPORT LSTATUS WINAPI RegDeleteKeyValueW(HKEY key, LPCWSTR sub, LPCWSTR name) {
   HKEY opened = key;
   if (sub && *sub) { const LSTATUS status = RegOpenKeyExW(key, sub, 0, 0, &opened); if (status != ERROR_SUCCESS) return status; }
@@ -485,7 +506,7 @@ EXPORT LSTATUS WINAPI RegGetValueA(HKEY key, LPCSTR sub, LPCSTR name, DWORD flag
   WITH_WIDE(ws, sub);
   HKEY opened = key;
   LSTATUS status = ERROR_SUCCESS;
-  if (ws && *ws) status = RegOpenKeyExW(key, ws, 0, 0x20019, &opened);
+  if (ws && *ws) status = RegOpenKeyExW(key, ws, 0, 0x20019 | rrf_view(flags), &opened);
   free_wide_(ws);
   if (status != ERROR_SUCCESS) return status;
   DWORD found = 0;
@@ -500,7 +521,7 @@ EXPORT LSTATUS WINAPI RegGetValueA(HKEY key, LPCSTR sub, LPCSTR name, DWORD flag
 }
 EXPORT LSTATUS WINAPI RegDeleteValueA(HKEY key, LPCSTR name) { WITH_WIDE(w, name); const LSTATUS status = RegDeleteValueW(key, w); free_wide_(w); return status; }
 EXPORT LSTATUS WINAPI RegDeleteKeyA(HKEY key, LPCSTR sub) { WITH_WIDE(w, sub); const LSTATUS status = RegDeleteKeyW(key, w); free_wide_(w); return status; }
-EXPORT LSTATUS WINAPI RegDeleteKeyExA(HKEY key, LPCSTR sub, REGSAM access, DWORD reserved) { (void)access; (void)reserved; return RegDeleteKeyA(key, sub); }
+EXPORT LSTATUS WINAPI RegDeleteKeyExA(HKEY key, LPCSTR sub, REGSAM access, DWORD reserved) { WITH_WIDE(w, sub); const LSTATUS status = RegDeleteKeyExW(key, w, access, reserved); free_wide_(w); return status; }
 EXPORT LSTATUS WINAPI RegDeleteTreeA(HKEY key, LPCSTR sub) { WITH_WIDE(w, sub); const LSTATUS status = RegDeleteTreeW(key, w); free_wide_(w); return status; }
 EXPORT LSTATUS WINAPI RegDeleteKeyValueA(HKEY key, LPCSTR sub, LPCSTR name) {
   WITH_WIDE(ws, sub);

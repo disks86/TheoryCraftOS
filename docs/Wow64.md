@@ -199,6 +199,38 @@ msvcrt (48 in the 64-bit one), and one that `fopen` makes is followed by a criti
     reference and `catch (...)`, the destructors of the function's objects, `throw;`), and the operators and data an old C++ library imports
     (`operator new` and `delete`, `type_info`'s destructor, `_adjust_fdiv`; their compiler-made names are in src/Windows/msvcrt/msvcrt32.def).
 
+## The registry's two views
+
+A 32-bit program sees the registry as it does on 64-bit Windows 8 and later (WoW64 registry redirection). The rules are the kernel's, in the walk of
+`NtCreateKey`/`NtOpenKey` (`RegistryTree::open_path`, src/Process/RegistryTree.cpp), so they hold for every library and for absolute `\Registry\...` names:
+
+- **Redirected**: below `HKLM\SOFTWARE` every key has a 32-bit twin below `SOFTWARE\WOW6432Node` (a 32-bit program's `HKLM\Software` is
+  `\REGISTRY\MACHINE\SOFTWARE\WOW6432Node`); below a classes root (`HKLM\SOFTWARE\Classes`, a user's `Software\Classes` and `<sid>_Classes`) the keys
+  `CLSID`, `DirectShow`, `Interface`, `Media Type` and `MediaFoundation` have theirs below the root's `Wow6432Node` (made when first needed).
+- **Shared**: the classes roots themselves and everything else below them (ProgIDs, `AppID`, `TypeLib`, ...), `SYSTEM`, `HKCU\Software`, and the
+  keys below `HKLM\SOFTWARE` that Microsoft lists as shared (`Clients`, `Policies`, `RegisteredApplications`, `Microsoft\OLE`, `Microsoft\RPC`,
+  `Microsoft\Windows NT\CurrentVersion\ProfileList`, `...\Time Zones`, `...\Fonts`, ...: `kSharedSoftwareKeys`). A 32-bit program finds these in
+  their 64-bit place, also when it names them below `WOW6432Node`.
+- **The flags**: a 32-bit program's default view is the 32-bit one, `KEY_WOW64_64KEY` asks for the 64-bit one and `KEY_WOW64_32KEY` for the 32-bit
+  one, in `NtCreateKey`, `NtOpenKey(Ex)` and everything above them (`RegOpenKeyEx`, `RegCreateKeyEx`, `RegDeleteKeyEx`, `RegGetValue`'s
+  `RRF_SUBKEY_WOW6432KEY`/`RRF_SUBKEY_WOW6464KEY`). The NT services ignore both flags from a 64-bit program, as on Windows (Wine's ntdll test checks
+  this); its advapi32 honours `KEY_WOW64_32KEY` by passing a create/open option of its own (`TCOS_REG_OPTION_WOW64_32KEY_`, 0x80000000), where
+  Windows' advapi32 redirects by itself.
+- **Handles**: a key opened from a handle to a redirected 64-bit key (`HKLM\Software` opened with `KEY_WOW64_64KEY`, `Classes\Interface`) stays in
+  the 64-bit view unless `KEY_WOW64_32KEY` is given (Windows 7 redirected it; 8 and later do not). A component named `Wow6432Node` is taken as it
+  is, and so is a symbolic link's target (`SOFTWARE\WOW6432Node\Classes` is a link to `Classes\Wow6432Node`, as on Windows).
+- **Names**: `NtQueryKey(KeyNameInformation)` and `NtQueryObject` give the key's real place, e.g. `\REGISTRY\MACHINE\SOFTWARE\WOW6432Node\Wine`.
+- **Reflection** (copying keys between the views) was taken out of Windows 7: `RegDisableReflectionKey` and `RegEnableReflectionKey` do nothing,
+  `RegQueryReflectionKey` says reflection is not disabled; all three still need a key handle.
+- Each view has its own `Microsoft\Windows\CurrentVersion` (a 32-bit program's `ProgramFilesDir` is `C:\Program Files (x86)`), `Microsoft\Windows NT\CurrentVersion`
+  and common `Shell Folders`.
+- COM's out-of-process activation looks for a class in the caller's view and then in the other one, as the service control manager does
+  (docs/WindowsCom.md).
+
+Not done: a 32-bit program's `HKEY_CLASSES_ROOT` is `HKLM\SOFTWARE\Classes` only, not merged with the user's classes (for 64-bit programs neither);
+the kernel's own registry functions for the App Manager's Windows Installer engine (`registry_set_value`) write the 64-bit view, also for a 32-bit
+package.
+
 ## Status
 
 Done, and run in QEMU (`tests/wow64_qemu.sh`):
@@ -283,3 +315,6 @@ A setup program's own log is the other half: the App Manager asks Inno Setup for
   lib32 is the libraries beyond the window system (Winsock, the common dialogs' structures, the multimedia timer and wave output, the input
   method manager, a walk of its own stack, bcrypt, an object's name); old32 is a program built against the old C runtime (the same source built
   for x86-64 with `-mcrtdll=msvcrt-os` tests the 64-bit msvcrt.dll's streams).
+- `tests/wow64_qemu.sh reg32 reg64`: the registry's two views (tests/windows/reg32.c, the same source built for each): the values Wine's
+  `test_redirection` expects for a 32-bit and a 64-bit program, the names `NtQueryKey` gives, `RegDeleteKeyEx`, `RegGetValue`'s view flags, the
+  reflection functions, each view's program files. `tests/run_host_tests.sh RegistryTest` checks the rules of the walk itself for both.

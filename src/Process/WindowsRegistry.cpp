@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "Process/WindowsRegistry.hpp"
+#include "Process/AddressSpace.hpp"
 #include "Utility/Move.hpp"
 #include "Process/Objects.hpp"
 #include "Process/RegistryStore.hpp"
@@ -213,8 +214,24 @@ uint32_t give_handle(Process& p, uint32_t id, bool inherit, uint64_t* handle) {
   return kSuccess;
 }
 
-// NtCreateKey / NtOpenKey: `create_link` (REG_OPTION_CREATE_LINK) makes the key a symbolic link. The handle is 0 whenever the call fails.
-uint32_t open_or_create(Process& p, const SyscallRequest& r, bool create, bool create_link, uint32_t* disposition) {
+// The registry view of a key call (RegistryTree::OpenRequest). As on Windows, the NT services take KEY_WOW64_32KEY and KEY_WOW64_64KEY from a 32-bit program
+// only (its WoW64 layer redirects; the default view is the 32-bit one), and ignore both from a 64-bit one. A 64-bit advapi32 that is asked for KEY_WOW64_32KEY
+// passes kOptionWow64View32 among the create or open options instead (TCOS_REG_OPTION_WOW64_32KEY in tcos_syscalls.h, which Windows does in advapi32 itself).
+constexpr uint32_t kKeyWow64View64 = 0x100, kKeyWow64View32 = 0x200;
+constexpr uint64_t kOptionWow64View32 = 0x80000000u;
+void choose_view(Process& p, uint32_t access, uint64_t options, RegistryTree::OpenRequest* request) {
+  const AddressSpace* space = p.address_space();
+  if (space && space->is_32bit()) {
+    request->view32 = (access & kKeyWow64View64) == 0;
+    request->explicit32 = request->view32 && (access & kKeyWow64View32) != 0;
+  } else {
+    request->view32 = request->explicit32 = (options & kOptionWow64View32) != 0;
+  }
+}
+
+// NtCreateKey / NtOpenKey: `create_link` (REG_OPTION_CREATE_LINK) makes the key a symbolic link; `options` are the create or open options (for the view). The
+// handle is 0 whenever the call fails.
+uint32_t open_or_create(Process& p, const SyscallRequest& r, bool create, bool create_link, uint64_t options, uint32_t* disposition) {
   if (r.args[0] == 0) [[unlikely]] return kAccessViolation;
   if (r.args[2] == 0) [[unlikely]] return kAccessViolation;
   if (!p.write_user_u64(r.args[0], 0)) [[unlikely]] return kAccessViolation;
@@ -233,6 +250,7 @@ uint32_t open_or_create(Process& p, const SyscallRequest& r, bool create, bool c
   request.create_link = create && create_link;
   request.open_link = name.open_link;
   request.now = now_filetime(p);
+  choose_view(p, uint32_t(r.args[1]), options, &request);
   uint32_t id = 0;
   bool created = false;
   status = t->open_path(name.base, name.path.view(), request, &id, &created);
@@ -280,7 +298,7 @@ uint32_t nt_create_key(Process& p, const SyscallRequest& r) {
   uint64_t disposition_at = 0, options = 0;
   if (!argument(p, r, 6, &disposition_at) || !argument(p, r, 5, &options)) return kAccessViolation;
   uint32_t disposition = 0;
-  const uint32_t status = open_or_create(p, r, true, (options & 2) != 0, &disposition);
+  const uint32_t status = open_or_create(p, r, true, (options & 2) != 0, options, &disposition);
   if (status == kSuccess && disposition_at != 0 && !p.write_user_u32(disposition_at, disposition)) return kAccessViolation;
   uint64_t handle = 0;
   if (status == kSuccess && disposition == 1 && p.read_user_u64(r.args[0], &handle) && handle != 0) {
@@ -302,10 +320,10 @@ uint32_t nt_create_key(Process& p, const SyscallRequest& r) {
   return status;
 }
 // A key that was opened is held to its descriptor (if it has one): the rights asked for must be allowed to the calling thread; if not, the handle is closed again.
-uint32_t open_key_checked(Process& p, const SyscallRequest& r) {
+uint32_t open_key_checked(Process& p, const SyscallRequest& r, uint64_t options) {
   if (const uint32_t gate = impersonation_gate(p)) return gate;
   if ((r.args[1] & 0x01000000u) && !caller_privilege_enabled(p, 8 /* SeSecurityPrivilege */)) return 0xC0000061u;      // STATUS_PRIVILEGE_NOT_HELD
-  uint32_t status = open_or_create(p, r, false, false, nullptr);
+  uint32_t status = open_or_create(p, r, false, false, options, nullptr);
   uint64_t handle = 0;
   if (status != kSuccess || !p.read_user_u64(r.args[0], &handle) || handle == 0) return status;
   const uint64_t slot = handle / 4 - 1;
@@ -319,8 +337,9 @@ uint32_t open_key_checked(Process& p, const SyscallRequest& r) {
   p.files().set_denied_access(slot, ~granted);
   return kSuccess;
 }
-uint32_t nt_open_key(Process& p, const SyscallRequest& r) { return open_key_checked(p, r); }
-uint32_t nt_open_key_ex(Process& p, const SyscallRequest& r) { return open_key_checked(p, r); }
+uint32_t nt_open_key(Process& p, const SyscallRequest& r) { return open_key_checked(p, r, 0); }
+// NtOpenKeyEx(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, ULONG OpenOptions)
+uint32_t nt_open_key_ex(Process& p, const SyscallRequest& r) { return open_key_checked(p, r, r.args[3]); }
 
 bool key_is_deleted(Process& p, uint64_t token) {
   Guard guard;
@@ -1071,7 +1090,7 @@ uint32_t nt_create_key_transacted(Process& p, const SyscallRequest& r) {
   if (!argument(p, r, 5, &options) || !argument(p, r, 6, &transaction) || !argument(p, r, 7, &disposition_at)) return kAccessViolation;
   if (transaction == 0) return kInvalidHandle;
   uint32_t disposition = 0;
-  const uint32_t status = open_or_create(p, r, true, (options & 2) != 0, &disposition);
+  const uint32_t status = open_or_create(p, r, true, (options & 2) != 0, options, &disposition);
   if (status == kSuccess && disposition_at != 0 && !p.write_user_u32(disposition_at, disposition)) return kAccessViolation;
   uint64_t handle = 0;
   if (status == kSuccess && disposition == 1 && p.read_user_u64(r.args[0], &handle) && handle != 0) { uint32_t made = 0; if (key_of(p, handle, &made)) notify_key_changed(p, made, false, kNotifyName); }
@@ -1080,10 +1099,10 @@ uint32_t nt_create_key_transacted(Process& p, const SyscallRequest& r) {
 
 uint32_t nt_open_key_transacted(Process& p, const SyscallRequest& r) {
   // NtOpenKeyTransacted(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, HANDLE TransactionHandle); NtOpenKeyTransactedEx(..., ULONG OpenOptions, HANDLE TransactionHandle)
-  uint64_t transaction = r.args[3], last = 0;
-  if (r.number == static_cast<uint64_t>(WindowsSyscallNumber::NtOpenKeyTransactedEx)) { if (!argument(p, r, 4, &last)) return kAccessViolation; transaction = last; }
+  uint64_t transaction = r.args[3], last = 0, options = 0;
+  if (r.number == static_cast<uint64_t>(WindowsSyscallNumber::NtOpenKeyTransactedEx)) { if (!argument(p, r, 4, &last)) return kAccessViolation; transaction = last; options = r.args[3]; }
   if (transaction == 0) return kInvalidHandle;
-  return open_key_checked(p, r);
+  return open_key_checked(p, r, options);
 }
 
 

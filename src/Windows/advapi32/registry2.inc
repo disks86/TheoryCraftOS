@@ -465,11 +465,21 @@ EXPORT LSTATUS WINAPI RegConnectRegistryA(LPCSTR machine, HKEY key, PHKEY result
 }
 EXPORT LSTATUS WINAPI RegConnectRegistryExA(LPCSTR machine, HKEY key, ULONG flags, PHKEY result) { (void)flags; return RegConnectRegistryA(machine, key, result); }
 
-/* The 32-bit view of the registry is the same registry here: reflection is never on. */
-EXPORT LSTATUS WINAPI RegDisableReflectionKey(HKEY key) { return handle_of(key) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE; }
-EXPORT LSTATUS WINAPI RegEnableReflectionKey(HKEY key) { return handle_of(key) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE; }
+/* Registry reflection (copying keys between the 32-bit and the 64-bit view) was taken out of Windows 7: these functions are no-ops there, for any key, and
+ * report reflection as not disabled. They still need a key: a handle that is not one is the NT error of the key service. */
+static LSTATUS reflection_key_check(HKEY key) {
+  HANDLE h = handle_of(key);
+  if (!h) return ERROR_INVALID_HANDLE;
+  BYTE flags[12];      /* KEY_FLAGS_INFORMATION */
+  ULONG needed = 0;
+  const NTSTATUS status = NtQueryKey(h, 5 /* KeyFlagsInformation */, flags, sizeof(flags), &needed);
+  return NT_SUCCESS(status) ? ERROR_SUCCESS : nt_error(status);
+}
+EXPORT LSTATUS WINAPI RegDisableReflectionKey(HKEY key) { return reflection_key_check(key); }
+EXPORT LSTATUS WINAPI RegEnableReflectionKey(HKEY key) { return reflection_key_check(key); }
 EXPORT LSTATUS WINAPI RegQueryReflectionKey(HKEY key, BOOL *disabled) {
-  if (!handle_of(key)) return ERROR_INVALID_HANDLE;
+  const LSTATUS status = reflection_key_check(key);
+  if (status != ERROR_SUCCESS) return status;
   if (!disabled) return ERROR_INVALID_PARAMETER;
   *disabled = FALSE;
   return ERROR_SUCCESS;

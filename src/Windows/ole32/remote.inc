@@ -1137,7 +1137,7 @@ static HRESULT remote_stub_call(IUnknown *identity, REFIID iid, DWORD slot, RBuf
 
 /* ---- activation ------------------------------------------------------------------------------------------------------------------------------------------------- */
 
-#define REMOTE_RUNNING_KEY L"SOFTWARE\\TheoryCraftOS\\COM\\Running"
+#define REMOTE_RUNNING_KEY L"SOFTWARE\\TheoryCraftOS\\COM\\Running"      /* (in the 64-bit view, which 32-bit and 64-bit processes share for it) */
 #define REMOTE_START_WAIT_MS 30000
 
 /* The registry's note of who serves a class: written (pid), read (0: nobody), or taken away (pid 0). */
@@ -1145,7 +1145,7 @@ static void remote_announce(REFCLSID clsid, DWORD pid) {
   WCHAR name[40];
   HKEY key;
   guid_to_text(clsid, name);
-  if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, REMOTE_RUNNING_KEY, 0, NULL, REG_OPTION_VOLATILE, KEY_READ | KEY_WRITE, NULL, &key, NULL) != ERROR_SUCCESS) return;
+  if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, REMOTE_RUNNING_KEY, 0, NULL, REG_OPTION_VOLATILE, KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, NULL, &key, NULL) != ERROR_SUCCESS) return;
   if (pid) RegSetValueExW(key, name, 0, REG_DWORD, (const BYTE *)&pid, sizeof(pid));
   else RegDeleteValueW(key, name);
   RegCloseKey(key);
@@ -1155,7 +1155,7 @@ static DWORD remote_running(REFCLSID clsid) {
   HKEY key;
   DWORD pid = 0, type = 0, size = sizeof(pid);
   guid_to_text(clsid, name);
-  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, REMOTE_RUNNING_KEY, 0, KEY_READ, &key) != ERROR_SUCCESS) return 0;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, REMOTE_RUNNING_KEY, 0, KEY_READ | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) return 0;
   if (RegQueryValueExW(key, name, NULL, &type, (BYTE *)&pid, &size) != ERROR_SUCCESS || type != REG_DWORD) pid = 0;
   RegCloseKey(key);
   return pid;
@@ -1171,11 +1171,24 @@ static void remote_announce_all(void) {
     for (UINT i = 0; i < count; i++) remote_announce(&classes[i], GetCurrentProcessId());
 }
 
-/* Starts what serves the class: the service its AppID names, else its LocalServer32 program. S_FALSE: the registry names neither. */
+/* Starts what serves the class: the service its AppID names, else its LocalServer32 program. S_FALSE: the registry names neither. As the service control
+ * manager of 64-bit Windows does, the class is looked for in this process's registry view first and then in the other one, so a 64-bit client finds a
+ * server that only a 32-bit installer registered (below Classes\Wow6432Node\CLSID) and the other way round. */
+static HRESULT remote_start_server_in_view(REFCLSID clsid, REGSAM view);
 static HRESULT remote_start_server(REFCLSID clsid) {
+#ifdef _WIN64
+  static const REGSAM views[2] = { KEY_WOW64_64KEY, KEY_WOW64_32KEY };
+#else
+  static const REGSAM views[2] = { KEY_WOW64_32KEY, KEY_WOW64_64KEY };
+#endif
+  HRESULT hr = S_FALSE;
+  for (int i = 0; i < 2 && hr == S_FALSE; i++) hr = remote_start_server_in_view(clsid, views[i]);
+  return hr;
+}
+static HRESULT remote_start_server_in_view(REFCLSID clsid, REGSAM view) {
   WCHAR path[100], appid[64], service[260], parameters[512], command[MAX_PATH * 2];
   clsid_key_path(clsid, NULL, path);
-  if (reg_class_string(path, W('A', 'p', 'p', 'I', 'D'), appid, 64) == ERROR_SUCCESS && appid[0]) {
+  if (reg_class_string_view(path, W('A', 'p', 'p', 'I', 'D'), appid, 64, view) == ERROR_SUCCESS && appid[0]) {
     WCHAR *p = path;
     for (const WCHAR *prefix = W('A', 'p', 'p', 'I', 'D', '\\'); *prefix;) *p++ = *prefix++;
     wcopy_n(p, appid, 64);
@@ -1206,7 +1219,7 @@ static HRESULT remote_start_server(REFCLSID clsid) {
     }
   }
   clsid_key_path(clsid, W('L', 'o', 'c', 'a', 'l', 'S', 'e', 'r', 'v', 'e', 'r', '3', '2'), path);
-  if (reg_class_string(path, NULL, command, MAX_PATH * 2) == ERROR_SUCCESS && command[0]) {
+  if (reg_class_string_view(path, NULL, command, MAX_PATH * 2, view) == ERROR_SUCCESS && command[0]) {
     STARTUPINFOW startup;
     PROCESS_INFORMATION made;
     mem_zero(&startup, sizeof(startup));

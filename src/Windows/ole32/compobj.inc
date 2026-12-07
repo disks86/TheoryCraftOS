@@ -2,11 +2,12 @@
 
 /* ---- the registry ------------------------------------------------------------------------------------------------------------------------------------------------- */
 
-/* The value `name` (NULL: the default) of HKEY_CLASSES_ROOT\path as text; REG_EXPAND_SZ is expanded. 0 on success. */
-static LONG reg_class_string(const WCHAR *path, const WCHAR *name, WCHAR *out, DWORD cap) {
+/* The value `name` (NULL: the default) of HKEY_CLASSES_ROOT\path as text, in the registry view `view` (0: this process's own, KEY_WOW64_32KEY,
+ * KEY_WOW64_64KEY); REG_EXPAND_SZ is expanded. 0 on success. */
+static LONG reg_class_string_view(const WCHAR *path, const WCHAR *name, WCHAR *out, DWORD cap, REGSAM view) {
   HKEY key;
   DWORD type = 0, size = (cap - 1) * sizeof(WCHAR);
-  LONG r = RegOpenKeyExW(HKEY_CLASSES_ROOT, path, 0, KEY_READ, &key);
+  LONG r = RegOpenKeyExW(HKEY_CLASSES_ROOT, path, 0, KEY_READ | view, &key);
   if (r != ERROR_SUCCESS) return r;
   r = RegQueryValueExW(key, name, NULL, &type, (BYTE *)out, &size);
   RegCloseKey(key);
@@ -21,6 +22,7 @@ static LONG reg_class_string(const WCHAR *path, const WCHAR *name, WCHAR *out, D
   }
   return ERROR_SUCCESS;
 }
+static LONG reg_class_string(const WCHAR *path, const WCHAR *name, WCHAR *out, DWORD cap) { return reg_class_string_view(path, name, out, cap, 0); }
 
 /* "CLSID\{...}\sub" in `out` */
 static void clsid_key_path(REFCLSID clsid, const WCHAR *sub, WCHAR *out) {

@@ -727,6 +727,19 @@ EXPORT NTSTATUS NTAPI NtOpenKey(PHANDLE a0, ULONG a1, POBJECT_ATTRIBUTES a2) {
   return status;
 }
 EXPORT NTSTATUS NTAPI ZwOpenKey(PHANDLE a0, ULONG a1, POBJECT_ATTRIBUTES a2) { return NtOpenKey(a0, a1, a2); }
+EXPORT NTSTATUS NTAPI NtOpenKeyEx(PHANDLE a0, ULONG a1, POBJECT_ATTRIBUTES a2, ULONG a3) {
+  ULONG64 v[4] = {0};
+  ULONG64 w0 = a0 ? WOW_HANDLE(*a0) : 0;
+  v[0] = a0 ? WOW_POINTER(&w0) : 0;
+  v[1] = (ULONG64)(ULONG_PTR)a1;
+  WOW_OBJECT_ATTRIBUTES o2;
+  v[2] = wow_object_attributes(&o2, a2);
+  v[3] = (ULONG64)(ULONG_PTR)a3;
+  const NTSTATUS status = (NTSTATUS)wow_service(NT_SERVICE_NtOpenKeyEx, v);
+  if (a0) *a0 = (__typeof__(*a0))(ULONG_PTR)w0;
+  return status;
+}
+EXPORT NTSTATUS NTAPI ZwOpenKeyEx(PHANDLE a0, ULONG a1, POBJECT_ATTRIBUTES a2, ULONG a3) { return NtOpenKeyEx(a0, a1, a2, a3); }
 EXPORT NTSTATUS NTAPI NtOpenMutant(PHANDLE a0, ULONG a1, POBJECT_ATTRIBUTES a2) {
   ULONG64 v[4] = {0};
   ULONG64 w0 = a0 ? WOW_HANDLE(*a0) : 0;
@@ -999,6 +1012,29 @@ EXPORT NTSTATUS NTAPI NtQueueApcThread(HANDLE a0, PVOID a1, ULONG_PTR a2, ULONG_
   return status;
 }
 EXPORT NTSTATUS NTAPI ZwQueueApcThread(HANDLE a0, PVOID a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4) { return NtQueueApcThread(a0, a1, a2, a3, a4); }
+NTSTATUS NTAPI RawNtQueueApcThreadEx(HANDLE a0, HANDLE a1, PVOID a2, ULONG_PTR a3, ULONG_PTR a4, ULONG_PTR a5) {
+  ULONG64 v[6] = {0};
+  v[0] = WOW_HANDLE(a0);
+  v[1] = WOW_HANDLE(a1);
+  v[2] = (ULONG64)(ULONG_PTR)a2;
+  v[3] = (ULONG64)(ULONG_PTR)a3;
+  v[4] = (ULONG64)(ULONG_PTR)a4;
+  v[5] = (ULONG64)(ULONG_PTR)a5;
+  const NTSTATUS status = (NTSTATUS)wow_service(NT_SERVICE_NtQueueApcThreadEx, v);
+  return status;
+}
+NTSTATUS NTAPI RawNtQueueApcThreadEx2(HANDLE a0, HANDLE a1, ULONG a2, PVOID a3, ULONG_PTR a4, ULONG_PTR a5, ULONG_PTR a6) {
+  ULONG64 v[7] = {0};
+  v[0] = WOW_HANDLE(a0);
+  v[1] = WOW_HANDLE(a1);
+  v[2] = (ULONG64)(ULONG_PTR)a2;
+  v[3] = (ULONG64)(ULONG_PTR)a3;
+  v[4] = (ULONG64)(ULONG_PTR)a4;
+  v[5] = (ULONG64)(ULONG_PTR)a5;
+  v[6] = (ULONG64)(ULONG_PTR)a6;
+  const NTSTATUS status = (NTSTATUS)wow_service(NT_SERVICE_NtQueueApcThreadEx2, v);
+  return status;
+}
 NTSTATUS NTAPI RawNtReadFile(HANDLE a0, HANDLE a1, PVOID a2, PVOID a3, PIO_STATUS_BLOCK a4, PVOID a5, ULONG a6, PLARGE_INTEGER a7, PULONG a8) {
   ULONG64 v[9] = {0};
   v[0] = WOW_HANDLE(a0);

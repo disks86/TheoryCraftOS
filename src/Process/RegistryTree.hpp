@@ -76,8 +76,19 @@ class RegistryTree {
   // way is followed to its target (and the last one too, unless `open_link`); a missing parent is STATUS_OBJECT_NAME_NOT_FOUND, a name longer than kRegMaxNameChars
   // STATUS_INVALID_PARAMETER, a chain of links that does not end STATUS_NAME_TOO_LONG. With `create` the last key is made if it is not there (*created); with
   // `create_link` it is made as a link, and STATUS_OBJECT_NAME_COLLISION answers a key that is there.
+  //
+  // The 32-bit view (WoW64 registry redirection, as on 64-bit Windows 8 and later). `view32`: the walk is made for a 32-bit program (its default view, or
+  // KEY_WOW64_32KEY); `explicit32`: KEY_WOW64_32KEY was asked for, so the key the walk starts from is taken in the 32-bit view too. Below HKLM\SOFTWARE
+  // every key is redirected to its twin below SOFTWARE\WOW6432Node except the shared ones (kSharedSoftwareKeys); below a classes root (HKLM\SOFTWARE\Classes,
+  // a user's Software\Classes and <sid>_Classes) every key is shared except CLSID, DirectShow, Interface, Media Type and MediaFoundation, which are redirected
+  // to the root's Wow6432Node. In the 32-bit view each component is looked up in the place its view gives it (a redirected key in the 32-bit twin of the
+  // key above it, a shared one in the 64-bit original), except that a walk that starts from a redirected 64-bit key stays in the 64-bit view unless
+  // `explicit32` (a handle to a 64-bit key is a 64-bit key, and so is what is below it), and a component named Wow6432Node is always taken as it is. A walk that ends on a redirected 64-bit key (HKLM\SOFTWARE) ends on its
+  // twin. The parts of a path that are a symbolic link's target are taken as they are. Where a twin or original the walk needs is missing, the walk fails
+  // with STATUS_OBJECT_NAME_NOT_FOUND, unless it makes its last key (`create`): then the missing keys above it are made too.
   struct OpenRequest {
     bool create = false, create_link = false, open_link = false;
+    bool view32 = false, explicit32 = false;
     uint64_t now = 0;
   };
   uint32_t open_path(uint32_t base, StringView path, const OpenRequest& request, uint32_t* id, bool* created);
@@ -135,7 +146,27 @@ class RegistryTree {
   static bool names_equal(StringView a, StringView b);
   static bool valid_key_name(StringView name);
 
+  // How the 32-bit view treats a key (see OpenRequest): Neither (outside the redirected roots), Shared or Redirected. For tests and the services.
+  enum class Wow64Kind : uint8_t { Neither, Shared, Redirected };
+  Wow64Kind wow64_kind(uint32_t id) const;
+
  private:
+  // Where a key lies for the 32-bit view: in which redirected root (`area`: 0 none, 1 HKLM\SOFTWARE, 2 a classes root), on which side (below the root's
+  // Wow6432Node or not), and from which key of its chain (top down, from the root key) its path below the root starts.
+  struct ViewPlace {
+    uint8_t area = 0;
+    bool side32 = false;
+    uint32_t root64 = 0;
+    uint64_t rel_begin = 0;
+  };
+  bool chain_down(uint32_t id, List<uint32_t>* down) const;
+  ViewPlace place_of(const List<uint32_t>& down) const;
+  Wow64Kind classify(const ViewPlace& place, const List<uint32_t>& down, StringView extra) const;
+  uint32_t counterpart(const ViewPlace& place, const List<uint32_t>& down, bool want32, bool create, uint64_t now, uint32_t* out);
+  bool starts_64bit(uint32_t id) const;
+  uint32_t view_parent(uint32_t at, StringView part, bool create, uint64_t now, uint32_t* out);
+  uint32_t view_final(uint32_t at, bool create, uint64_t now, uint32_t* out);
+
   uint32_t new_key(uint32_t parent, StringView name, uint64_t now);
   uint32_t find_child(uint32_t parent, StringView name) const;
   bool link_child(uint32_t parent, uint32_t child);

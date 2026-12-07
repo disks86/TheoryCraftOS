@@ -114,6 +114,151 @@ int main() {
     CHECK(tree.delete_tree(RegistryTree::kRoot) == kRegCannotDelete);
   }
 
+  // the 32-bit view (WoW64 registry redirection), checked as Wine's advapi32:registry and ntdll:reg test_redirection do
+  {
+    RegistryTree w(allocator, 100);
+    enum Caller { Native64, Wow64 };
+    static constexpr Caller kCallers[] = {Native64, Wow64};
+    // the view of a call: a 64-bit program honours KEY_WOW64_32KEY in advapi32 only (`via_advapi`), a 32-bit one in both, and its default view is the 32-bit one
+    auto request = [](Caller caller, uint32_t flags, bool create, bool via_advapi = true) {
+      RegistryTree::OpenRequest r;
+      r.create = create;
+      r.now = 200;
+      if (caller == Wow64) { r.view32 = !(flags & 0x100); r.explicit32 = r.view32 && (flags & 0x200); }
+      else { r.view32 = r.explicit32 = via_advapi && (flags & 0x200) && !(flags & 0x100); }
+      return r;
+    };
+    auto open = [&](Caller caller, uint32_t base, const char* path, uint32_t flags, uint32_t* out, bool create = false) {
+      bool made = false;
+      return w.open_path(base, StringView(path), request(caller, flags, create), out, &made);
+    };
+    auto name_of = [&](uint32_t id) { String n(allocator); w.full_name(id, &n); return n; };
+    auto value_of = [&](Caller caller, uint32_t base, const char* path, uint32_t flags) -> uint32_t {
+      uint32_t k = 0;
+      if (open(caller, base, path, flags, &k) != kRegSuccess) return 0;
+      const RegValue* v = w.find_value(k, "value");
+      return v && v->data.size() == 4 ? uint32_t(v->data.view()[0]) : 0;
+    };
+    auto set = [&](uint32_t k, uint8_t value) { const uint8_t data[4] = {value, 0, 0, 0}; CHECK(w.set_value(k, "value", 4, ConstByteView(data, 4), 200) == kRegSuccess); };
+    const uint32_t root = RegistryTree::kRoot;
+    uint32_t machine = 0;
+    CHECK(open(Native64, root, "MACHINE", 0, &machine) == kRegSuccess);
+    // the keys each view has for itself, and the shared ones
+    uint32_t k = 0;
+    CHECK(w.resolve(root, "MACHINE\\SOFTWARE", false, 1, &k, &created) == kRegSuccess && w.wow64_kind(k) == RegistryTree::Wow64Kind::Redirected);
+    CHECK(w.resolve(root, "MACHINE\\SOFTWARE\\Classes", false, 1, &k, &created) == kRegSuccess && w.wow64_kind(k) == RegistryTree::Wow64Kind::Shared);
+    CHECK(w.resolve(root, "MACHINE\\SOFTWARE\\Classes\\CLSID", false, 1, &k, &created) == kRegSuccess && w.wow64_kind(k) == RegistryTree::Wow64Kind::Redirected);
+    CHECK(w.resolve(root, "MACHINE\\SOFTWARE\\Classes\\TypeLib", false, 1, &k, &created) == kRegSuccess && w.wow64_kind(k) == RegistryTree::Wow64Kind::Shared);
+    CHECK(w.resolve(root, "MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList", false, 1, &k, &created) == kRegSuccess && w.wow64_kind(k) == RegistryTree::Wow64Kind::Shared);
+    CHECK(w.resolve(root, "MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", false, 1, &k, &created) == kRegSuccess && w.wow64_kind(k) == RegistryTree::Wow64Kind::Redirected);
+    CHECK(w.resolve(root, "MACHINE\\SYSTEM", false, 1, &k, &created) == kRegSuccess && w.wow64_kind(k) == RegistryTree::Wow64Kind::Neither);
+    // each view's program files
+    CHECK(open(Wow64, machine, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion", 0, &k) == kRegSuccess);
+    { const RegValue* v = w.find_value(k, "ProgramFilesDir"); CHECK(v && v->data.size() == 2 * 23); }      // "C:\Program Files (x86)" and its terminator
+    CHECK(name_of(k).view().equals("\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion"));
+    CHECK(open(Wow64, machine, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList", 0, &k) == kRegSuccess);
+    CHECK(name_of(k).view().equals("\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList"));
+    // HKLM\Software\Wine\Winetest in each view (advapi32 and ntdll, both bitnesses)
+    for (const Caller caller : kCallers) {
+      const uint32_t ptr = caller == Native64 ? 64 : 32;
+      uint32_t key64 = 0, key32 = 0, s = 0;
+      CHECK(open(caller, machine, "Software\\Wine", 0x100, &k, true) == kRegSuccess);
+      CHECK(open(caller, machine, "Software\\Wine", 0x200, &k, true) == kRegSuccess);
+      CHECK(open(caller, machine, "Software\\Wine\\Winetest", 0x100, &key64, true) == kRegSuccess);
+      CHECK(open(caller, machine, "Software\\Wine\\Winetest", 0x200, &key32, true) == kRegSuccess && key32 != key64);
+      CHECK(name_of(key32).view().equals("\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\Wine\\Winetest"));
+      set(key64, 64);
+      set(key32, 32);
+      CHECK(open(caller, machine, "Software", 0, &s, true) == kRegSuccess);
+      CHECK(value_of(caller, s, "Wine\\Winetest", 0) == ptr && value_of(caller, s, "Wine\\Winetest", 0x100) == ptr && value_of(caller, s, "Wine\\Winetest", 0x200) == 32);
+      CHECK(value_of(caller, s, "Wow6432Node\\Wine\\Winetest", 0) == (ptr == 32 ? 0u : 32u) && value_of(caller, s, "Wow6432Node\\Wine\\Winetest", 0x200) == (ptr == 32 ? 0u : 32u));
+      CHECK(open(caller, machine, "Software", 0x100, &s) == kRegSuccess);
+      CHECK(value_of(caller, s, "Wine\\Winetest", 0) == 64 && value_of(caller, s, "Wine\\Winetest", 0x100) == 64 && value_of(caller, s, "Wine\\Winetest", 0x200) == 32);
+      CHECK(value_of(caller, s, "Wow6432Node\\Wine\\Winetest", 0) == 32 && value_of(caller, s, "Wow6432Node\\Wine\\Winetest", 0x200) == 32);
+      CHECK(open(caller, machine, "Software", 0x200, &s) == kRegSuccess);
+      CHECK(value_of(caller, s, "Wine\\Winetest", 0) == 32 && value_of(caller, s, "Wine\\Winetest", 0x100) == 32 && value_of(caller, s, "Wine\\Winetest", 0x200) == 32);
+      CHECK(value_of(caller, s, "Wow6432Node\\Wine\\Winetest", 0) == 0 && value_of(caller, s, "Wow6432Node\\Wine\\Winetest", 0x200) == 0 && value_of(caller, s, "Wow6432Node\\Wine\\Winetest", 0x100) == 0);
+      CHECK(value_of(caller, machine, "Software\\Wine\\Winetest", 0) == ptr && value_of(caller, machine, "Software\\Wine\\Winetest", 0x100) == 64);
+      CHECK(value_of(caller, machine, "Software\\Wine\\Winetest", 0x200) == 32 && value_of(caller, machine, "Software\\Wow6432Node\\Wine\\Winetest", 0x200) == 32);
+      CHECK(open(caller, machine, "Software\\Wine", 0x100, &s) == kRegSuccess);
+      CHECK(value_of(caller, s, "Winetest", 0) == 64 && value_of(caller, s, "Winetest", 0x100) == 64 && value_of(caller, s, "Winetest", 0x200) == 32);
+      CHECK(open(caller, machine, "Software\\Wine", 0x200, &s) == kRegSuccess);
+      CHECK(value_of(caller, s, "Winetest", 0) == 32 && value_of(caller, s, "Winetest", 0x100) == 32 && value_of(caller, s, "Winetest", 0x200) == 32);
+      // an absolute path (ntdll): a 64-bit program's NtOpenKey ignores KEY_WOW64_32KEY
+      CHECK(value_of(caller == Native64 ? Native64 : Wow64, root, "MACHINE\\Software\\Wine\\Winetest", 0x200) == 32);
+      { uint32_t nt = 0; bool made = false; CHECK(w.open_path(root, "MACHINE\\Software\\Wine\\Winetest", request(caller, 0x200, false, false), &nt, &made) == kRegSuccess && nt == (caller == Native64 ? key64 : key32)); }
+      CHECK(w.delete_key(key32) == kRegSuccess && w.delete_key(key64) == kRegSuccess);
+      // made in the 32-bit view through Software\test1, found again only below WOW6432Node
+      CHECK(open(caller, machine, "Software\\test1", 0x200, &k, true) == kRegSuccess && open(caller, machine, "Software\\test1\\test2", 0x200, &k, true) == kRegSuccess);
+      CHECK(open(caller, machine, "Software\\test1\\test2", 0x200, &k) == kRegSuccess && name_of(k).view().equals("\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\test1\\test2"));
+      CHECK(open(caller, machine, "Software\\test1", 0x100, &k) == kRegNameNotFound);
+      CHECK(open(caller, machine, "Software\\WOW6432Node\\test1\\test2", 0x100, &k) == kRegSuccess && w.delete_key(k) == kRegSuccess);
+      CHECK(open(caller, machine, "Software\\WOW6432Node\\test1", 0x100, &k) == kRegSuccess && w.delete_key(k) == kRegSuccess);
+    }
+    // Software\Classes: shared, except Interface (and CLSID, ...)
+    for (const Caller caller : kCallers) {
+      const uint32_t ptr = caller == Native64 ? 64 : 32;
+      uint32_t key64 = 0, key32 = 0, r64 = 0, r32 = 0, r0 = 0;
+      CHECK(open(caller, machine, "Software\\Classes\\Wine", 0x100, &key64, true) == kRegSuccess);
+      CHECK(open(caller, machine, "Software\\Classes\\Wow6432Node\\Wine", 0x200, &k) == kRegSuccess && k == key64);
+      CHECK(open(caller, machine, "Software\\Classes\\Wow6432Node\\Wine", 0, &k) == (ptr == 64 ? kRegNameNotFound : kRegSuccess));
+      CHECK(open(caller, machine, "Software\\Classes\\Wow6432Node\\Wine", 0x100, &k) == kRegNameNotFound);
+      CHECK(open(caller, machine, "Software\\Classes\\Wow6432Node\\Wine", 0x200, &key32, true) == kRegSuccess && key32 == key64);
+      CHECK(w.delete_key(key64) == kRegSuccess);
+      CHECK(open(caller, machine, "Software\\Classes", 0x100, &r64) == kRegSuccess && open(caller, machine, "Software\\Classes", 0x200, &r32) == kRegSuccess && r32 == r64);
+      CHECK(open(caller, r64, "Wine", 0, &key64, true) == kRegSuccess);
+      CHECK(open(caller, r32, "Wine", 0x200, &k) == kRegSuccess && k == key64 && open(caller, r32, "Wine", 0, &k) == kRegSuccess && k == key64);
+      CHECK(open(caller, key64, "Wine", 0x200, &k, true) == kRegSuccess && w.delete_key(k) == kRegSuccess);
+      CHECK(w.delete_key(key64) == kRegSuccess);
+      // Interface in each view, from handles of each view
+      CHECK(open(caller, r64, "Interface", 0x100, &r64) == kRegSuccess && open(caller, r32, "Interface", 0x200, &r32) == kRegSuccess && r32 != r64);
+      CHECK(name_of(r32).view().equals("\\REGISTRY\\MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\Interface"));
+      CHECK(open(caller, machine, "Software\\Classes", 0, &r0) == kRegSuccess && open(caller, r0, "Interface", 0, &r0) == kRegSuccess);
+      CHECK(r0 == (ptr == 64 ? r64 : r32));
+      CHECK(open(caller, r32, "Wine", 0x200, &key32, true) == kRegSuccess);
+      CHECK(open(caller, r0, "Wine", 0, &k) == (ptr == 64 ? kRegNameNotFound : kRegSuccess));
+      CHECK(w.delete_key(key32) == kRegSuccess);
+      CHECK(open(caller, r64, "Wine", 0, &key64, true) == kRegSuccess);
+      CHECK(open(caller, r32, "Wine", 0x200, &k) == kRegNameNotFound && open(caller, r32, "Wine", 0, &k) == kRegNameNotFound);
+      CHECK(open(caller, r32, "Wine", 0, &key32, true) == kRegSuccess && key32 != key64);
+      set(key32, 32);
+      set(key64, 64);
+  CHECK(value_of(caller, r64, "Wine", 0) == 64 && value_of(caller, r64, "Wine", 0x100) == 64 && value_of(caller, r64, "Wine", 0x200) == 32);
+      CHECK(value_of(caller, r32, "Wine", 0) == 32 && value_of(caller, r32, "Wine", 0x100) == 32 && value_of(caller, r32, "Wine", 0x200) == 32);
+      CHECK(value_of(caller, machine, "Software\\Classes\\Interface\\Wine", 0) == ptr && value_of(caller, machine, "Software\\Classes\\Interface\\Wine", 0x100) == 64);
+      CHECK(value_of(caller, machine, "Software\\Classes\\Interface\\Wine", 0x200) == 32);
+      CHECK(w.delete_key(key32) == kRegSuccess && w.delete_key(key64) == kRegSuccess);
+    }
+    // Software\Wow6432Node\Classes: a link to Classes\Wow6432Node, but the 32-bit view's Classes is the shared one
+    CHECK(open(Wow64, machine, "Software\\Wow6432Node\\Classes", 0x200, &k) == kRegSuccess && name_of(k).view().equals("\\REGISTRY\\MACHINE\\SOFTWARE\\Classes"));
+    CHECK(open(Wow64, machine, "Software\\Wow6432Node\\Classes", 0x100, &k) == kRegSuccess && name_of(k).view().equals("\\REGISTRY\\MACHINE\\SOFTWARE\\Classes\\Wow6432Node"));
+    CHECK(open(Native64, machine, "Software\\Wow6432Node\\Classes", 0, &k) == kRegSuccess && name_of(k).view().equals("\\REGISTRY\\MACHINE\\SOFTWARE\\Classes\\Wow6432Node"));
+    CHECK(open(Wow64, machine, "Software\\Classes\\Wow6432Node", 0, &k) == kRegSuccess && name_of(k).view().equals("\\REGISTRY\\MACHINE\\SOFTWARE\\Classes\\Wow6432Node"));
+    // a 32-bit program's HKCR: the shared classes, its CLSID the 32-bit one, and what it registers there goes below Wow6432Node
+    uint32_t hkcr = 0;
+    CHECK(open(Wow64, root, "MACHINE\\Software\\Classes", 0, &hkcr) == kRegSuccess && name_of(hkcr).view().equals("\\REGISTRY\\MACHINE\\SOFTWARE\\Classes"));
+    CHECK(open(Wow64, hkcr, "CLSID\\{c1}", 0, &k, true) == kRegSuccess && name_of(k).view().equals("\\REGISTRY\\MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\CLSID\\{c1}"));
+    CHECK(open(Native64, hkcr, "CLSID\\{c1}", 0, &k) == kRegNameNotFound);
+    CHECK(open(Wow64, hkcr, "TypeLib\\{t1}", 0, &k, true) == kRegSuccess && name_of(k).view().equals("\\REGISTRY\\MACHINE\\SOFTWARE\\Classes\\TypeLib\\{t1}"));
+    // a user's classes: CLSID redirected to a Wow6432Node that is made when first needed
+    CHECK(open(Wow64, root, "USER\\S-1-5-21-0-0-0-1000\\Software\\Classes", 0, &k, true) == kRegSuccess);
+    CHECK(open(Wow64, k, "CLSID", 0, &k) == kRegNameNotFound);
+    CHECK(open(Wow64, root, "USER\\S-1-5-21-0-0-0-1000\\Software\\Classes\\CLSID", 0, &k, true) == kRegSuccess);
+    CHECK(name_of(k).view().equals("\\REGISTRY\\USER\\S-1-5-21-0-0-0-1000\\Software\\Classes\\Wow6432Node\\CLSID"));
+    // shared keys deep below Microsoft: the 32-bit view finds them in the 64-bit place
+    CHECK(open(Wow64, machine, "Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones\\Zone", 0, &k, true) != kRegSuccess);
+    CHECK(open(Native64, machine, "Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones", 0, &k, true) == kRegSuccess);
+    CHECK(open(Wow64, machine, "Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones\\Zone", 0, &k, true) == kRegSuccess);
+    CHECK(name_of(k).view().equals("\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones\\Zone"));
+    // a 32-bit program's HKLM\Software is WOW6432Node; SYSTEM is the same for both
+    CHECK(open(Wow64, machine, "Software", 0, &k) == kRegSuccess && name_of(k).view().equals("\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node"));
+    CHECK(open(Wow64, machine, "SYSTEM\\CurrentControlSet", 0, &k) == kRegSuccess && name_of(k).view().equals("\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet"));
+    // the old per-view AppID and TypeLib below Classes\Wow6432Node go when empty
+    CHECK(w.resolve(root, "MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\TypeLib", true, 1, &k, &created) == kRegSuccess);
+    w.make_defaults(300);
+    CHECK(w.resolve(root, "MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\TypeLib", false, 1, &k, &created) == kRegNameNotFound);
+  }
+
   // limits
   char longname[300];
   for (int i = 0; i < 299; ++i) longname[i] = 'a';

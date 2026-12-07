@@ -78,6 +78,64 @@ int compare_names(StringView a, StringView b) {
 }
 }  // namespace
 
+namespace {
+constexpr StringView kWow64Node = "Wow6432Node";
+// The keys below HKLM\SOFTWARE that 64-bit Windows 7 and later share between the two views ("Registry Keys Affected by WOW64"): a 32-bit program sees
+// them, and everything below them, in their 64-bit place. (Classes is shared too, as a root of its own with redirected keys of its own.)
+constexpr StringView kSharedSoftwareKeys[] = {
+    "Clients",
+    "Microsoft\\COM3",
+    "Microsoft\\Cryptography\\Calais\\Current",
+    "Microsoft\\Cryptography\\Calais\\Readers",
+    "Microsoft\\Cryptography\\Services",
+    "Microsoft\\CTF\\SystemShared",
+    "Microsoft\\CTF\\TIP",
+    "Microsoft\\DFS",
+    "Microsoft\\Driver Signing",
+    "Microsoft\\EnterpriseCertificates",
+    "Microsoft\\EventSystem",
+    "Microsoft\\MSMQ",
+    "Microsoft\\Non-Driver Signing",
+    "Microsoft\\Notepad\\DefaultFonts",
+    "Microsoft\\OLE",
+    "Microsoft\\RAS",
+    "Microsoft\\RPC",
+    "Microsoft\\Shared Tools\\MSInfo",
+    "Microsoft\\SystemCertificates",
+    "Microsoft\\TermServLicensing",
+    "Microsoft\\TransactionServer",
+    "Microsoft\\Windows\\CurrentVersion\\App Paths",
+    "Microsoft\\Windows\\CurrentVersion\\Control Panel\\Cursors\\Schemes",
+    "Microsoft\\Windows\\CurrentVersion\\Explorer\\AutoplayHandlers",
+    "Microsoft\\Windows\\CurrentVersion\\Explorer\\DriveIcons",
+    "Microsoft\\Windows\\CurrentVersion\\Explorer\\KindMap",
+    "Microsoft\\Windows\\CurrentVersion\\Group Policy",
+    "Microsoft\\Windows\\CurrentVersion\\Policies",
+    "Microsoft\\Windows\\CurrentVersion\\PreviewHandlers",
+    "Microsoft\\Windows\\CurrentVersion\\Setup",
+    "Microsoft\\Windows\\CurrentVersion\\Telephony",
+    "Microsoft\\Windows NT\\CurrentVersion\\Console",
+    "Microsoft\\Windows NT\\CurrentVersion\\FontDpi",
+    "Microsoft\\Windows NT\\CurrentVersion\\FontLink",
+    "Microsoft\\Windows NT\\CurrentVersion\\FontMapper",
+    "Microsoft\\Windows NT\\CurrentVersion\\Fonts",
+    "Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes",
+    "Microsoft\\Windows NT\\CurrentVersion\\Gre_Initialize",
+    "Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options",
+    "Microsoft\\Windows NT\\CurrentVersion\\LanguagePack",
+    "Microsoft\\Windows NT\\CurrentVersion\\NetworkCards",
+    "Microsoft\\Windows NT\\CurrentVersion\\Perflib",
+    "Microsoft\\Windows NT\\CurrentVersion\\Ports",
+    "Microsoft\\Windows NT\\CurrentVersion\\Print",
+    "Microsoft\\Windows NT\\CurrentVersion\\ProfileList",
+    "Microsoft\\Windows NT\\CurrentVersion\\Time Zones",
+    "Policies",
+    "RegisteredApplications",
+};
+// The keys below a classes root that each view has for itself (in the root's Wow6432Node for the 32-bit one); the rest of the classes are shared.
+constexpr StringView kRedirectedClassKeys[] = {"CLSID", "DirectShow", "Interface", "Media Type", "MediaFoundation"};
+}  // namespace
+
 bool RegistryTree::names_equal(StringView a, StringView b) { return compare_names(a, b) == 0; }
 bool RegistryTree::valid_key_name(StringView name) { return !name.empty() && utf16_units(name) <= kRegMaxNameChars; }
 
@@ -94,11 +152,12 @@ void RegistryTree::make_defaults(uint64_t now) {
   if (!key(kRoot)) return;
   static const char* const kHives[] = {"MACHINE\\HARDWARE", "MACHINE\\SAM", "MACHINE\\SECURITY", "MACHINE\\SOFTWARE\\Classes", "MACHINE\\SOFTWARE\\Classes\\CLSID", "MACHINE\\SOFTWARE\\Classes\\Interface",
                                        "MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\CLSID", "MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\Interface",
-                                       // (AppID and TypeLib are in both views; SystemFileAssociations is shared, so only in the 64-bit one, as on 64-bit Windows)
+                                       // (AppID, TypeLib and SystemFileAssociations are shared by the two views, so only in the 64-bit one, as on 64-bit Windows 7 and later)
                                        "MACHINE\\SOFTWARE\\Classes\\AppID", "MACHINE\\SOFTWARE\\Classes\\TypeLib", "MACHINE\\SOFTWARE\\Classes\\SystemFileAssociations",
-                                       "MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\AppID", "MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\TypeLib",
-                                       "MACHINE\\SOFTWARE\\Classes\\Interface\\{00000000-0000-0000-C000-000000000046}", "MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\Interface\\{00000000-0000-0000-C000-000000000046}", "MACHINE\\SOFTWARE\\Wow6432Node", "MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion", "MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders",
-                                       "MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "MACHINE\\SYSTEM\\CurrentControlSet\\Control", "MACHINE\\SYSTEM\\CurrentControlSet\\Services",
+                                       "MACHINE\\SOFTWARE\\Classes\\Interface\\{00000000-0000-0000-C000-000000000046}", "MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\Interface\\{00000000-0000-0000-C000-000000000046}", "MACHINE\\SOFTWARE\\WOW6432Node", "MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion", "MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders",
+                                       "MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                                       // (the 32-bit view's own copies of the keys below that programs read: SOFTWARE\Microsoft is redirected)
+                                       "MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders", "MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug", "MACHINE\\SYSTEM\\CurrentControlSet\\Control", "MACHINE\\SYSTEM\\CurrentControlSet\\Services",
                                        "MACHINE\\SYSTEM\\CurrentControlSet\\Control\\ProductOptions",
                                        "MACHINE\\SYSTEM\\CurrentControlSet\\Hardware Profiles\\Current",
                                        "MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters", "MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters", "MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Dnscache\\Parameters",      // (the network stack's settings: programs watch these keys for DNS changes, Chromium refuses to without the first)
@@ -113,41 +172,65 @@ void RegistryTree::make_defaults(uint64_t now) {
       if (end == StringView::npos) break;
     }
   }
-  uint32_t version = 0;
   bool created = false;
-  if (resolve(kRoot, StringView("MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), false, now, &version, &created) == kRegSuccess) {
-    auto text = [&](const char* name, const char* value) {
-      ByteBuffer data(allocator_);
-      for (const char* c = value; *c; ++c) data.put16(static_cast<uint8_t>(*c));
-      data.put16(0);
-      set_value(version, StringView(name), 1 /* REG_SZ */, data.view(), now);
+  auto set_text = [&](uint32_t id, const char* name, const char* value) {
+    ByteBuffer data(allocator_);
+    for (const char* c = value; *c; ++c) data.put16(static_cast<uint8_t>(*c));
+    data.put16(0);
+    set_value(id, StringView(name), 1 /* REG_SZ */, data.view(), now);
+  };
+  // Each view has its own Microsoft\Windows\CurrentVersion and Microsoft\Windows NT\CurrentVersion (SOFTWARE\Microsoft is redirected): the same values, but
+  // a 32-bit program's program files are the (x86) ones, as on 64-bit Windows.
+  static const char* const kSoftwareViews[] = {"MACHINE\\SOFTWARE\\", "MACHINE\\SOFTWARE\\WOW6432Node\\"};
+  for (const char* view : kSoftwareViews) {
+    const bool wow64 = view != kSoftwareViews[0];
+    auto open = [&](const char* below, uint32_t* id) {
+      String path(allocator_);
+      return path.assign(StringView(view)) && path.append(StringView(below)) && resolve(kRoot, path.view(), false, now, id, &created) == kRegSuccess;
     };
-    text("ProductName", "TheoryCraftOS Windows");
-    text("CurrentVersion", "10.0");
-    text("CurrentBuildNumber", "19045");
-    text("CurrentBuild", "19045");
-    text("SystemRoot", "C:\\Windows");
-    text("PathName", "C:\\Windows");
-    text("CSDVersion", "");
+    uint32_t version = 0;
+    if (open("Microsoft\\Windows NT\\CurrentVersion", &version)) {
+      set_text(version, "ProductName", "TheoryCraftOS Windows");
+      set_text(version, "CurrentVersion", "10.0");
+      set_text(version, "CurrentBuildNumber", "19045");
+      set_text(version, "CurrentBuild", "19045");
+      set_text(version, "SystemRoot", "C:\\Windows");
+      set_text(version, "PathName", "C:\\Windows");
+      set_text(version, "CSDVersion", "");
+    }
+    uint32_t setup = 0;
+    if (open("Microsoft\\Windows\\CurrentVersion", &setup)) {      // where programs are installed
+      // (setup programs read these: a 32-bit one asks the registry, not the environment, for the 64-bit folders, and gives up without them)
+      set_text(setup, "ProgramFilesDir", wow64 ? "C:\\Program Files (x86)" : "C:\\Program Files");
+      set_text(setup, "CommonFilesDir", wow64 ? "C:\\Program Files (x86)\\Common Files" : "C:\\Program Files\\Common Files");
+      set_text(setup, "ProgramFilesDir (x86)", "C:\\Program Files (x86)");
+      set_text(setup, "CommonFilesDir (x86)", "C:\\Program Files (x86)\\Common Files");
+      set_text(setup, "ProgramW6432Dir", "C:\\Program Files");
+      set_text(setup, "CommonW6432Dir", "C:\\Program Files\\Common Files");
+      set_text(setup, "ProgramFilesPath", "%ProgramFiles%");
+      set_text(setup, "MediaPathUnexpanded", "%SystemRoot%\\Media");
+      set_text(setup, "DevicePath", "%SystemRoot%\\inf");
+    }
+    uint32_t common_folders = 0;
+    if (open("Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders", &common_folders)) {      // the folders shared by all users
+      set_text(common_folders, "Common AppData", "C:\\ProgramData");
+      set_text(common_folders, "Common Desktop", "C:\\Users\\Public\\Desktop");
+      set_text(common_folders, "Common Documents", "C:\\Users\\Public\\Documents");
+      set_text(common_folders, "Common Start Menu", "C:\\ProgramData\\Microsoft\\Windows\\Start Menu");
+      set_text(common_folders, "Common Programs", "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs");
+      set_text(common_folders, "Common Startup", "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup");
+      set_text(common_folders, "Fonts", "C:\\Windows\\Fonts");
+    }
   }
-  uint32_t setup = 0;
-  if (resolve(kRoot, StringView("MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion"), false, now, &setup, &created) == kRegSuccess) {      // where programs are installed
-    auto text = [&](const char* name, const char* value) {
-      ByteBuffer data(allocator_);
-      for (const char* c = value; *c; ++c) data.put16(static_cast<uint8_t>(*c));
-      data.put16(0);
-      set_value(setup, StringView(name), 1 /* REG_SZ */, data.view(), now);
-    };
-    // (setup programs read these: a 32-bit one asks the registry, not the environment, for the 64-bit folders, and gives up without them)
-    text("ProgramFilesDir", "C:\\Program Files");
-    text("CommonFilesDir", "C:\\Program Files\\Common Files");
-    text("ProgramFilesDir (x86)", "C:\\Program Files (x86)");
-    text("CommonFilesDir (x86)", "C:\\Program Files (x86)\\Common Files");
-    text("ProgramW6432Dir", "C:\\Program Files");
-    text("CommonW6432Dir", "C:\\Program Files\\Common Files");
-    text("ProgramFilesPath", "%ProgramFiles%");
-    text("MediaPathUnexpanded", "%SystemRoot%\\Media");
-    text("DevicePath", "%SystemRoot%\\inf");
+  // AppID and TypeLib below Classes\Wow6432Node (made by systems before the two views were kept apart) are shared keys: an empty one is taken away.
+  static const char* const kNoLongerPerView[] = {"MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\AppID", "MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\TypeLib"};
+  for (const char* path : kNoLongerPerView) {
+    uint32_t id = 0;
+    if (resolve(kRoot, StringView(path), false, now, &id, &created) != kRegSuccess) continue;
+    const RegKey* k = key(id);
+    bool empty = k && k->values.count() == 0;
+    for (uint64_t i = 0; empty && i < k->subkeys.count(); ++i) empty = !alive(k->subkeys[i]);
+    if (empty && k->open_handles == 0) delete_key(id);
   }
   uint32_t geo = 0;
   if (resolve(kRoot, StringView("USER\\S-1-5-21-0-0-0-1000\\Control Panel\\International\\Geo"), false, now, &geo, &created) == kRegSuccess) {      // the user's place (GetUserGeoID)
@@ -159,22 +242,6 @@ void RegistryTree::make_defaults(uint64_t now) {
     };
     text("Nation", "244");
     text("Name", "US");
-  }
-  uint32_t common_folders = 0;
-  if (resolve(kRoot, StringView("MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders"), false, now, &common_folders, &created) == kRegSuccess) {      // the folders shared by all users
-    auto text = [&](const char* name, const char* value) {
-      ByteBuffer data(allocator_);
-      for (const char* c = value; *c; ++c) data.put16(static_cast<uint8_t>(*c));
-      data.put16(0);
-      set_value(common_folders, StringView(name), 1 /* REG_SZ */, data.view(), now);
-    };
-    text("Common AppData", "C:\\ProgramData");
-    text("Common Desktop", "C:\\Users\\Public\\Desktop");
-    text("Common Documents", "C:\\Users\\Public\\Documents");
-    text("Common Start Menu", "C:\\ProgramData\\Microsoft\\Windows\\Start Menu");
-    text("Common Programs", "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs");
-    text("Common Startup", "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup");
-    text("Fonts", "C:\\Windows\\Fonts");
   }
   uint32_t profiles = 0;
   if (resolve(kRoot, StringView("MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList"), false, now, &profiles, &created) == kRegSuccess) {
@@ -358,6 +425,10 @@ uint32_t RegistryTree::open_path(uint32_t base, StringView path, const OpenReque
   if (!work.assign(path)) [[unlikely]] return kRegNoMemory;
   uint32_t at = base, reparses = 0, depth = 0;
   uint64_t pos = 0;
+  uint64_t literal_until = 0;          // the bytes of `work` that are a link's target: walked as they are, in any view
+  bool first = true;                   // the next component is the first below `base`
+  bool last_literal = false;           // the last component was taken as it is (a link's target, a Wow6432Node)
+  bool view32 = request.view32;
   for (;;) {
     const StringView text = work.view();
     while (pos < text.size() && text[pos] == '\\') ++pos;      // (empty components - "a\\\\b", a trailing backslash - name nothing and are passed over)
@@ -369,6 +440,12 @@ uint32_t RegistryTree::open_path(uint32_t base, StringView path, const OpenReque
     while (next < text.size() && text[next] == '\\') ++next;
     const bool last = next >= text.size();
     if (utf16_units(part) > kRegMaxNameChars || ++depth > kRegMaxDepth) [[unlikely]] return kRegInvalidParameter;
+    last_literal = pos < literal_until || names_equal(part, kWow64Node);
+    if (first && view32 && !request.explicit32 && starts_64bit(at)) view32 = false;      // a handle to a 64-bit key: the walk below it stays in the 64-bit view
+    if (view32 && !last_literal) {
+      if (const uint32_t status = view_parent(at, part, request.create && last, request.now, &at)) return status;
+    }
+    first = false;
     uint32_t child = find_child(at, part);
     if (child == ~0u) {
       if (!last || !request.create) return kRegNameNotFound;      // only the last key of a path is made: its parents have to be there
@@ -391,6 +468,8 @@ uint32_t RegistryTree::open_path(uint32_t base, StringView path, const OpenReque
       String reparsed(allocator_);
       if (!reparsed.assign(t.without_prefix(kPrefix.size())) || (!last && (!reparsed.push_back('\\') || !reparsed.append(text.without_prefix(next))))) [[unlikely]] return kRegNoMemory;
       if (reparsed.size() > kMaxPathBytes) [[unlikely]] return kRegNameTooLong;
+      const uint64_t still_literal = literal_until > next ? literal_until - next : 0;      // (a link inside a link's target: the rest of that target is literal too)
+      literal_until = (t.size() - kPrefix.size()) + (still_literal != 0 ? 1 + still_literal : 0);
       work = static_cast<String&&>(reparsed);
       pos = 0;
       at = kRoot;
@@ -400,8 +479,136 @@ uint32_t RegistryTree::open_path(uint32_t base, StringView path, const OpenReque
     at = child;
     pos = next;
   }
+  // A 32-bit walk that ends on a redirected 64-bit key ends on its twin (not one that only names the key it starts from, unless KEY_WOW64_32KEY was asked for).
+  if (view32 && !last_literal && (!first || request.explicit32)) {
+    if (const uint32_t status = view_final(at, request.create, request.now, &at)) return status;
+  }
   *id = at;
   return kRegSuccess;
+}
+
+// ---- the 32-bit view (WoW64 registry redirection) ------------------------------------------------------------------------------------------------------------
+
+bool RegistryTree::chain_down(uint32_t id, List<uint32_t>* down) const {
+  down->clear();
+  uint32_t at = id;
+  for (uint32_t steps = 0;; ++steps) {
+    if (!key(at) || steps > kRegMaxDepth + 2) [[unlikely]] return false;
+    if (!down->insert(0, at)) [[unlikely]] return false;
+    if (at == kRoot) return true;
+    at = key(at)->parent;
+  }
+}
+
+RegistryTree::ViewPlace RegistryTree::place_of(const List<uint32_t>& down) const {
+  ViewPlace place;
+  const uint64_t n = down.count();
+  auto name = [&](uint64_t i) { return key(down[i])->name.view(); };
+  uint64_t below = 0;
+  if (n >= 3 && names_equal(name(1), "MACHINE") && names_equal(name(2), "SOFTWARE")) {
+    if (n >= 4 && names_equal(name(3), "Classes")) { place.area = 2; place.root64 = down[3]; below = 4; }
+    else { place.area = 1; place.root64 = down[2]; below = 3; }
+  } else if (n >= 3 && names_equal(name(1), "USER")) {
+    static constexpr StringView kSuffix = "_Classes";
+    const StringView hive = name(2);
+    if (hive.size() > kSuffix.size() && names_equal(hive.without_prefix(hive.size() - kSuffix.size()), kSuffix)) { place.area = 2; place.root64 = down[2]; below = 3; }
+    else if (n >= 5 && names_equal(name(3), "Software") && names_equal(name(4), "Classes")) { place.area = 2; place.root64 = down[4]; below = 5; }
+  }
+  if (place.area == 0) return place;
+  place.side32 = n > below && names_equal(name(below), kWow64Node);
+  place.rel_begin = place.side32 ? below + 1 : below;
+  return place;
+}
+
+RegistryTree::Wow64Kind RegistryTree::classify(const ViewPlace& place, const List<uint32_t>& down, StringView extra) const {
+  if (place.area == 0) return Wow64Kind::Neither;
+  const uint64_t below = down.count() - place.rel_begin + (extra.empty() ? 0 : 1);      // components of the path below the root
+  auto component = [&](uint64_t i) { return place.rel_begin + i < down.count() ? key(down[place.rel_begin + i])->name.view() : extra; };
+  if (place.area == 2) {
+    if (below == 0) return Wow64Kind::Shared;
+    for (StringView redirected : kRedirectedClassKeys) if (names_equal(component(0), redirected)) return Wow64Kind::Redirected;
+    return Wow64Kind::Shared;
+  }
+  if (below == 0) return Wow64Kind::Redirected;      // HKLM\SOFTWARE itself
+  if (names_equal(component(0), "Classes")) return Wow64Kind::Shared;
+  for (StringView shared : kSharedSoftwareKeys) {      // a shared key, or a key below one
+    uint64_t index = 0, start = 0;
+    bool match = true;
+    while (match && start <= shared.size()) {
+      uint64_t end = shared.find('\\', start);
+      if (end == StringView::npos) end = shared.size();
+      match = index < below && names_equal(component(index), shared.substr(start, end - start));
+      ++index;
+      start = end + 1;
+    }
+    if (match) return Wow64Kind::Shared;
+  }
+  return Wow64Kind::Redirected;
+}
+
+RegistryTree::Wow64Kind RegistryTree::wow64_kind(uint32_t id) const {
+  List<uint32_t> down(allocator_);
+  if (!chain_down(id, &down)) [[unlikely]] return Wow64Kind::Neither;
+  return classify(place_of(down), down, StringView());
+}
+
+// The key of `down`'s place in the other view: below the root's Wow6432Node (`want32`) or below the root itself. Missing keys on the way are made with `create`.
+uint32_t RegistryTree::counterpart(const ViewPlace& place, const List<uint32_t>& down, bool want32, bool create, uint64_t now, uint32_t* out) {
+  if (want32 == place.side32) {
+    *out = down[down.count() - 1];
+    return kRegSuccess;
+  }
+  uint32_t at = place.root64;
+  if (want32) {
+    uint32_t node = find_child(at, kWow64Node);
+    if (node == ~0u) {
+      if (!create) return kRegNameNotFound;
+      node = new_key(at, place.area == 1 ? StringView("WOW6432Node") : kWow64Node, now);      // (the names 64-bit Windows gives them)
+      if (node == ~0u) [[unlikely]] return kRegNoMemory;
+    }
+    at = node;
+  }
+  for (uint64_t i = place.rel_begin; i < down.count(); ++i) {
+    const StringView name = key(down[i])->name.view();
+    uint32_t child = find_child(at, name);
+    if (child == ~0u) {
+      if (!create) return kRegNameNotFound;
+      child = new_key(at, name, now);
+      if (child == ~0u) [[unlikely]] return kRegNoMemory;
+    }
+    if (key(child)->link) return kRegNameNotFound;      // (a link has no keys below it)
+    at = child;
+  }
+  *out = at;
+  return kRegSuccess;
+}
+
+// Whether `id` is a redirected key of the 64-bit view (HKLM\SOFTWARE, Classes\CLSID, ...).
+bool RegistryTree::starts_64bit(uint32_t id) const {
+  List<uint32_t> down(allocator_);
+  if (!chain_down(id, &down)) [[unlikely]] return false;
+  const ViewPlace place = place_of(down);
+  return place.area != 0 && !place.side32 && classify(place, down, StringView()) == Wow64Kind::Redirected;
+}
+
+// The key in which the 32-bit view looks up `part` below `at`: `at` itself, or its twin in the other view.
+uint32_t RegistryTree::view_parent(uint32_t at, StringView part, bool create, uint64_t now, uint32_t* out) {
+  *out = at;
+  List<uint32_t> down(allocator_);
+  if (!chain_down(at, &down)) [[unlikely]] return kRegNoMemory;
+  const ViewPlace place = place_of(down);
+  if (place.area == 0) return kRegSuccess;
+  return counterpart(place, down, classify(place, down, part) == Wow64Kind::Redirected, create, now, out);
+}
+
+// The key a 32-bit walk ends on: a redirected 64-bit key is its twin.
+uint32_t RegistryTree::view_final(uint32_t at, bool create, uint64_t now, uint32_t* out) {
+  *out = at;
+  List<uint32_t> down(allocator_);
+  if (!chain_down(at, &down)) [[unlikely]] return kRegNoMemory;
+  const ViewPlace place = place_of(down);
+  if (place.area == 0 || place.side32 || classify(place, down, StringView()) != Wow64Kind::Redirected) return kRegSuccess;
+  return counterpart(place, down, true, create, now, out);
 }
 
 bool RegistryTree::full_name(uint32_t id, String* out) const {
