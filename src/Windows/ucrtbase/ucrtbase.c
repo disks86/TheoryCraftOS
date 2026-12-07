@@ -16,10 +16,11 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-/* msvcrt.dll for TheoryCraftOS: the C runtime that Windows programs built with mingw (or Visual C++) import. It exports the classic names (msvcrt.dll: printf, malloc,
- * __getmainargs, ...) and the Universal CRT's (ucrtbase.dll and the api-ms-win-crt-* sets: __stdio_common_vfprintf, _configure_narrow_argv, __acrt_iob_func, ...), because
- * the OS folds all of those names into this one library. Written over kernel32.dll; single-threaded; text is UTF-8; floating point is formatted with 80-bit long doubles
- * (exact for the usual 15-17 digits, not for more). Built freestanding with the OS's mingw compiler. */
+/* ucrtbase.dll for TheoryCraftOS: the Universal CRT (ucrtbase.dll and the api-ms-win-crt-* sets: __stdio_common_vfprintf, _configure_narrow_argv,
+ * __acrt_iob_func, ...), which also stands for the versioned runtimes a program did not bring (msvcr100.dll, vcruntime140.dll, ..., see
+ * canonical_library_name()) and so exports the classic msvcrt names too. msvcrt.dll itself is src/Windows/msvcr90 built for it (Wine's msvcrt).
+ * Written over kernel32.dll; single-threaded; text is UTF-8; floating point is formatted with 80-bit long doubles (exact for the usual 15-17 digits,
+ * not for more). Built freestanding with the OS's mingw compiler. */
 #include "../tcos_win.h"
 #include "../kernel32.h"
 typedef unsigned short wchar_t;

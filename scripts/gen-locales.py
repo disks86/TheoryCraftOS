@@ -247,6 +247,16 @@ def grouping_of(pattern):
     return ";".join(out)
 
 
+# LOCALE_SENGLISHLANGUAGENAME (0x1001), LOCALE_SENGLISHCOUNTRYNAME (0x1002) and LOCALE_SLOCALIZEDCOUNTRYNAME (0x06) as Windows has them where CLDR's
+# names differ.
+WINDOWS_ENGLISH_NAMES = {
+    0x0004: {0x1001: "Chinese (Simplified)"}, 0x0804: {0x1001: "Chinese (Simplified)"}, 0x1004: {0x1001: "Chinese (Simplified)"},
+    0x7C04: {0x1001: "Chinese (Traditional)"}, 0x0404: {0x1001: "Chinese (Traditional)"}, 0x0C04: {0x1001: "Chinese (Traditional)"},
+    0x1404: {0x1001: "Chinese (Traditional)"},
+    0x0012: {0x1002: "Korea", 0x06: "Korea"}, 0x0412: {0x1002: "Korea", 0x06: "Korea"},
+}
+
+
 def build(lcid, icu):
     L = icu.encode()
     v = {}
@@ -469,6 +479,9 @@ def build(lcid, icu):
     v[0x6E] = "Default"
     v[0x58] = ""
     v[0x5E] = ""
+    # the English names Windows gives where they differ from CLDR's (what setlocale builds "Language_Country.cp" from)
+    for slot, text in WINDOWS_ENGLISH_NAMES.get(lcid, {}).items():
+        v[slot] = text
     for f in (f_short, f_long, f_time, f_short_time):
         udat_close(f)
     unum_close(f_dec)

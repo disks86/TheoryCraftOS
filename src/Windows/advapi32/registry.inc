@@ -156,8 +156,23 @@ EXPORT LSTATUS WINAPI RegCloseKey(HKEY key) {
   return NT_SUCCESS(status) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
 EXPORT LSTATUS WINAPI RegFlushKey(HKEY key) { HANDLE h = handle_of(key); return h ? nt_error(NtFlushKey(h)) : ERROR_INVALID_HANDLE; }
-EXPORT LSTATUS WINAPI RegOpenCurrentUser(REGSAM access, PHKEY result) { if (!result) return ERROR_INVALID_PARAMETER; return RegOpenKeyExW(HKEY_CURRENT_USER_, NULL, 0, access, result); }
-EXPORT LSTATUS WINAPI RegOpenUserClassesRoot(HANDLE token, DWORD options, REGSAM access, PHKEY result) { (void)token; (void)options; return RegOpenKeyExW(HKEY_CLASSES_ROOT_, NULL, 0, access, result); }
+/* A handle of its own to the key behind a predefined one (RegOpenKeyEx with no subkey gives the predefined key back instead): what RegOpenCurrentUser and
+   RegOpenUserClassesRoot return, a real key handle that can be duplicated, inherited and closed. */
+static LSTATUS open_own_handle(HKEY predefined, REGSAM access, PHKEY result) {
+  if (!result) return ERROR_INVALID_PARAMETER;
+  HANDLE root = handle_of(predefined);
+  if (!root) return ERROR_INVALID_HANDLE;
+  UNICODE_STRING name;
+  wide_set(&name, L"");
+  OBJECT_ATTRIBUTES attributes = {sizeof(attributes), root, &name, 0x40, NULL, NULL};
+  HANDLE h = NULL;
+  const NTSTATUS status = NtOpenKeyEx(&h, access, &attributes, view_options(access & KEY_WOW64_MASK_));
+  if (!NT_SUCCESS(status)) return status == 0xC0000034u ? ERROR_FILE_NOT_FOUND : nt_error(status);
+  *result = (HKEY)h;
+  return ERROR_SUCCESS;
+}
+EXPORT LSTATUS WINAPI RegOpenCurrentUser(REGSAM access, PHKEY result) { return open_own_handle(HKEY_CURRENT_USER_, access, result); }
+EXPORT LSTATUS WINAPI RegOpenUserClassesRoot(HANDLE token, DWORD options, REGSAM access, PHKEY result) { (void)token; (void)options; return open_own_handle(HKEY_CLASSES_ROOT_, access, result); }
 EXPORT LSTATUS WINAPI RegOverridePredefKey(HKEY key, HKEY replacement) { (void)key; (void)replacement; return ERROR_SUCCESS; }
 EXPORT LSTATUS WINAPI RegDisablePredefinedCache(void) { return ERROR_SUCCESS; }
 EXPORT LSTATUS WINAPI RegDisablePredefinedCacheEx(void) { return ERROR_SUCCESS; }

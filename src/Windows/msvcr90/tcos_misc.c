@@ -162,6 +162,7 @@ static BOOL tcos_wfd64_to_fd32i64(const struct _wfinddata64_t *in, struct _findd
     return convert_wcs_to_acp_utf8(in->name, out->name, ARRAY_SIZE(out->name)) != 0;
 }
 
+#if _MSVCR_VER >= 80      /* (for msvcrt.dll, also built from these sources, its headers make these names those of its own _findfirsti64 ...) */
 /*********************************************************************
  *		_wfindfirst32i64 (MSVCR80.@)
  */
@@ -217,6 +218,8 @@ int CDECL _findnext32i64(intptr_t hand, struct _finddata32i64_t *ft)
     if (!ret && !tcos_wfd64_to_fd32i64(&wfd, ft)) ret = -1;
     return ret;
 }
+
+#endif
 
 /*********************************************************************
  *		_getdcwd_nolock (MSVCR80.@)
@@ -321,6 +324,7 @@ void* __fastcall tcos_realloc_crt(void *ptr, size_t size)
     return ret;
 }
 
+#if _MSVCR_VER >= 80      /* (msvcrt.dll, built from these sources too, has no _recalloc) */
 /*********************************************************************
  *		_recalloc_crt (MSVCR80.@)
  */
@@ -333,6 +337,7 @@ void* CDECL _recalloc_crt(void *ptr, size_t count, size_t size)
     while (!ret && count && size && tcos_crt_wait(&wait));
     return ret;
 }
+#endif
 
 /*********************************************************************
  *		_get_amblksiz (MSVCR80.@)
@@ -823,11 +828,15 @@ static void DECLSPEC_NORETURN tcos_fatal_report(DWORD code, DWORD flags, DWORD s
     record.ExceptionFlags = flags;
     record.ExceptionAddress = address;
 
+#if _MSVCR_VER >= 80      /* (msvcrt.dll has no _crt_debugger_hook) */
     if (hook == TCOS_CRT_DEBUGGER_GSFAILURE) _crt_debugger_hook(hook);
+#endif
     SetUnhandledExceptionFilter(NULL);
     ret = UnhandledExceptionFilter(&pointers);
+#if _MSVCR_VER >= 80
     if (!debugger && (hook == TCOS_CRT_DEBUGGER_GSFAILURE || ret == EXCEPTION_CONTINUE_SEARCH))
         _crt_debugger_hook(hook);
+#endif
     TerminateProcess(GetCurrentProcess(), status);
     for (;;) ExitProcess(status);      /* (TerminateProcess of the own process does not return) */
 }

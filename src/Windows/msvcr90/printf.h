@@ -610,9 +610,49 @@ static inline void FUNC_NAME(pf_integer_conv)(APICHAR *buf, pf_flags *flags, LON
     }
 }
 
+#if _MSVCR_VER < 140
+/* TheoryCraftOS: the C runtimes before the universal one convert a double with $I10_OUTPUT, which keeps 17 significant digits (the
+ * 18th rounds them, half up) and gives zeros for every digit after them: printf("%.30f", 1.0 / 3.0) is "0.333333333333333310000000000000",
+ * not the exact value. This rounds the exact number in b the same way; a carry out of the top limb adds a limb, as bnum_lshift does. */
+#ifndef PF_ROUND_17_DIGITS_DEFINED
+#define PF_ROUND_17_DIGITS_DEFINED
+static inline void pf_round_17_digits(struct bnum *b, int *e10)
+{
+    DWORD top = b->data[bnum_idx(b, b->e - 1)];
+    int first_len = top ? log10i(top) + 1 : 1;
+    int digits = first_len + LIMB_DIGITS * (b->e - 1 - b->b);
+    int drop, keep_limb, keep_pos, i;
+    BOOL round_up;
+
+    if (digits <= 17) return;
+    drop = digits - 17;
+    i = b->b + (drop - 1) / LIMB_DIGITS;
+    round_up = (b->data[bnum_idx(b, i)] / p10s[(drop - 1) % LIMB_DIGITS]) % 10 >= 5;
+    keep_limb = b->b + drop / LIMB_DIGITS;
+    keep_pos = drop % LIMB_DIGITS;
+    for (i = b->b; i < keep_limb; i++) b->data[bnum_idx(b, i)] = 0;
+    b->data[bnum_idx(b, keep_limb)] -= b->data[bnum_idx(b, keep_limb)] % p10s[keep_pos];
+    b->b = keep_limb;
+    if (!round_up) return;
+    b->data[bnum_idx(b, keep_limb)] += p10s[keep_pos];
+    for (i = keep_limb; b->data[bnum_idx(b, i)] >= LIMB_MAX; i++) {
+        b->data[bnum_idx(b, i)] -= LIMB_MAX;
+        if (i + 1 < b->e) {
+            b->data[bnum_idx(b, i + 1)]++;
+        } else {
+            b->data[bnum_idx(b, b->e)] = 1;
+            b->e++;
+            *e10 += LIMB_DIGITS;
+            break;
+        }
+    }
+}
+#endif
+#endif
+
 static inline int FUNC_NAME(pf_output_fp)(FUNC_NAME(puts_clbk) pf_puts, void *puts_ctx,
         double v, pf_flags *flags, _locale_t locale, BOOL three_digit_exp,
-        BOOL standard_rounding)
+        BOOL standard_rounding, BOOL exact_digits)
 {
     int e2, e10 = 0, round_pos, round_limb, radix_pos, first_limb_len, i, len, r, ret;
     BYTE bnum_data[FIELD_OFFSET(struct bnum, data[BNUM_PREC64])];
@@ -655,6 +695,9 @@ static inline int FUNC_NAME(pf_output_fp)(FUNC_NAME(puts_clbk) pf_puts, void *pu
         b->data[0] = 0;
         e10 = -LIMB_DIGITS;
     }
+#if _MSVCR_VER < 140
+    if(v && !exact_digits) pf_round_17_digits(b, &e10);      /* TheoryCraftOS: 17 significant digits, as $I10_OUTPUT gives them */
+#endif
 
     if(!b->data[bnum_idx(b, b->e-1)])
         first_limb_len = 1;
@@ -1245,7 +1288,7 @@ int FUNC_NAME(pf_printf)(FUNC_NAME(puts_clbk) pf_puts, void *puts_ctx, const API
                         locale, standard_rounding);
             else
                 i = FUNC_NAME(pf_output_fp)(pf_puts, puts_ctx, val, &flags,
-                        locale, three_digit_exp, standard_rounding);
+                        locale, three_digit_exp, standard_rounding, (options & MSVCRT_PRINTF_EXACT_DIGITS) != 0);
         } else {
             if(invoke_invalid_param_handler) {
                 _invalid_parameter(NULL, NULL, NULL, 0, 0);

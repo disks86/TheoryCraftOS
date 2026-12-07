@@ -38,7 +38,9 @@ constexpr uint64_t kMaxImageBytes = 1ull << 30, kMaxEnvironmentBytes = 64 * 1024
 constexpr uint32_t kMaxEnvironmentEntries = 512, kCreateSuspended = 1, kInheritHandles = 2, kUseStdHandles = 4, kBreakawayFromJob = 8, kExplicitStdHandles = 0x10, kPseudoConsole = 0x20, kHasParent = 0x40, kHasHandleList = 0x80, kFreshConsole = 0x100, kDetachedProcess = 0x200,
                    kDebugStart = 0x400 /* DEBUG_PROCESS: made to be debugged from the start */,
                    kDebugObject = 0x800 /* the startup block names a debug object (at 96) the process is attached to as it is made: PS_ATTRIBUTE_DEBUG_OBJECT */,
-                   kNoDebugInherit = 0x1000 /* PROCESS_CREATE_FLAGS_NO_DEBUG_INHERIT: the debugger does not debug the process's own children (DEBUG_ONLY_THIS_PROCESS) */;
+                   kNoDebugInherit = 0x1000 /* PROCESS_CREATE_FLAGS_NO_DEBUG_INHERIT: the debugger does not debug the process's own children (DEBUG_ONLY_THIS_PROCESS) */,
+                   kRuntimeData = 0x2000 /* the startup block has the runtime data (STARTUPINFO's lpReserved2, at 104, and cbReserved2, at 112) the child's parameters keep */;
+constexpr uint64_t kMaxRuntimeData = 0xFFFF;      // (cbReserved2 is a WORD, and RuntimeData a UNICODE_STRING)
 
 bool slot_of(uint64_t handle, uint64_t* slot) {
   if (handle == 0 || handle % 4 != 0 || handle / 4 > Process::kMaxDescriptors) return false;
@@ -263,6 +265,7 @@ static uint32_t create_user_process(Process& p, const SyscallRequest& r) {
   }
   // The startup block: ULONG size, flags, x, y, xsize, ysize, xchars, ychars, fill, show, console flags, reserved; HANDLE console; PUNICODE_STRING title, desktop.
   String startup_title(allocator), startup_desktop(allocator);
+  ByteBuffer runtime_data(allocator);
   uint32_t startup_words[12] = {};
   uint64_t startup_console = 0, parent_handle = 0, list_at = 0, debug_object = 0;
   uint32_t list_count = 0;
@@ -280,6 +283,16 @@ static uint32_t create_user_process(Process& p, const SyscallRequest& r) {
     status = read_text(p, pointers[1], &startup_title);
     if (status == kSuccess) status = read_text(p, pointers[2], &startup_desktop);
     if (status != kSuccess) [[unlikely]] return status;
+    if (flags_arg & kRuntimeData) {      // the block the C runtime hands its child (the descriptors it inherits), copied as it is
+      uint64_t runtime_at = 0, runtime_size = 0;
+      if (!p.read_user_u64(startup_at + 104, &runtime_at) || !p.read_user_u64(startup_at + 112, &runtime_size)) [[unlikely]] return kAccessViolation;
+      runtime_size &= 0xFFFFFFFFu;      // (a ULONG, then a reserved one)
+      if (runtime_size > kMaxRuntimeData) [[unlikely]] return (g_create_failure_line = __LINE__, kInvalidParameter);
+      if (runtime_at != 0 && runtime_size != 0) {
+        if (!runtime_data.append_unwritten(runtime_size)) [[unlikely]] return kNoMemory;
+        if (!p.read_user(runtime_at, runtime_data.writable_view())) [[unlikely]] return kAccessViolation;
+      }
+    }
   }
   ChildSpec spec;
   spec.startup.flags = startup_words[1]; spec.startup.x = startup_words[2]; spec.startup.y = startup_words[3]; spec.startup.x_size = startup_words[4]; spec.startup.y_size = startup_words[5];
@@ -287,6 +300,7 @@ static uint32_t create_user_process(Process& p, const SyscallRequest& r) {
   spec.startup.console_flags = startup_words[10]; spec.startup.process_group = startup_words[11]; spec.startup.console_handle = startup_console;
   spec.startup.title = startup_title.view();
   spec.startup.desktop = startup_desktop.view();
+  spec.startup.runtime_data = runtime_data.view();
   spec.pid = runtime->allocate_process_id();
   if (spec.pid == 0) return kNoResources;
   debug_forget_process(spec.pid);      // (an id that comes round again names a new program)

@@ -59,7 +59,7 @@ for dll in sorted(os.listdir(wine)):
             found |= set(re.findall(r"^\s*(?:#define\s+\w+\(\w+\)[^\n]*\n)?\s*[A-Z_]+\((\w+)\)\s*$", text, re.M))
         for n in found:
             target = "ntdll" if NTDLL.match(n) else name
-            if target not in ("ntdll", "kernel32", "advapi32", "ws2_32", "msvcrt") and not os.path.exists(os.path.join(root, "src", "Windows", "stubs", target + ".inc")):
+            if target not in ("ntdll", "kernel32", "advapi32", "ws2_32", "ucrtbase") and not os.path.exists(os.path.join(root, "src", "Windows", "stubs", target + ".inc")):
                 continue
             if n in exports(target):
                 continue

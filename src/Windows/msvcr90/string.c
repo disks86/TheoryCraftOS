@@ -2708,7 +2708,7 @@ int CDECL I10_OUTPUT(_LDOUBLE ld80, int prec, int flag, struct _I10_OUTPUT_DATA 
     }
 
     sprintf(format, "%%.%dle", prec);
-    sprintf(buf, format, d);
+    msvcrt_sprintf_exact(buf, sizeof(buf), format, d);      /* TheoryCraftOS: all the digits it asks for, not printf's 17 */
 
     buf[1] = buf[0];
     data->pos = atoi(buf+prec+3);

@@ -38,7 +38,7 @@ static const char *const tcos_api_sets[][2] = {
   {"api-ms-win-core-", "kernel32.dll"},
   {"api-ms-win-eventing-", "kernel32.dll"},
   {"api-ms-win-security-", "advapi32.dll"},
-  {"api-ms-win-crt-", "msvcrt.dll"},
+  {"api-ms-win-crt-", "ucrtbase.dll"},
 };
 
 /* The library that implements the API set `name` (`length` characters in any case, with ".dll" or without, no folder), or null if it is not one. A macro, for the names

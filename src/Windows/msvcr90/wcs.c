@@ -872,6 +872,22 @@ printf_arg arg_clbk_positional(void *ctx, int pos, int type, va_list *valist)
 
 #if _MSVCR_VER < 140
 
+/* TheoryCraftOS: snprintf with every digit of a double (MSVCRT_PRINTF_EXACT_DIGITS), for $I10_OUTPUT. */
+int msvcrt_sprintf_exact(char *str, size_t len, const char *format, ...)
+{
+    static const char nullbyte = '\0';
+    struct _str_ctx_a ctx = {len, str};
+    va_list valist;
+    int ret;
+
+    va_start(valist, format);
+    ret = pf_printf_a(puts_clbk_str_a, &ctx, format, NULL, MSVCRT_PRINTF_EXACT_DIGITS,
+            arg_clbk_valist, NULL, &valist);
+    va_end(valist);
+    puts_clbk_str_a(&ctx, 1, &nullbyte);
+    return ret;
+}
+
 /*********************************************************************
  *              _vsnprintf (MSVCRT.@)
  */

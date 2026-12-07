@@ -145,8 +145,10 @@ def canonical(name):
         return "ws2_32.dll"
     if n.startswith("xinput1_") or n in ("xinput9_1_0.dll", "xinputuap.dll"):
         return "xinput1_4.dll"
-    if n.startswith("api-ms-win-crt-") or n in ("ucrtbase.dll", "ucrtbased.dll", "crtdll.dll") or n.startswith("msvcr") or n.startswith("vcruntime") or n.startswith("msvcp"):
-        return "msvcrt.dll"
+    if n == "msvcrt.dll":
+        return n
+    if n.startswith("api-ms-win-crt-") or n in ("ucrtbased.dll", "crtdll.dll") or n.startswith("msvcr") or n.startswith("vcruntime") or n.startswith("msvcp"):
+        return "ucrtbase.dll"
     return n
 
 

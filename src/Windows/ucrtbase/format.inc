@@ -16,7 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-/* printf's engine, written once for narrow and wide formats (included twice by msvcrt.c with CH and FORMAT_NAME defined).
+/* printf's engine, written once for narrow and wide formats (included twice by ucrtbase.c with CH and FORMAT_NAME defined).
  * `put` receives each output character; the engine returns the number of characters it produced (or -1 for a bad format). */
 
 #ifndef FORMAT_NAME

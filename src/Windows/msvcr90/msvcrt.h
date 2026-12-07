@@ -400,6 +400,9 @@ extern char* __cdecl __unDName(char *,const char*,int,malloc_func_t,free_func_t,
 
 #define MSVCRT_PRINTF_POSITIONAL_PARAMS                  (0x0100)
 #define MSVCRT_PRINTF_INVOKE_INVALID_PARAM_HANDLER       (0x0200)
+/* TheoryCraftOS: every digit of a double, not the 17 the old runtimes' printf gives ($I10_OUTPUT asks for up to 21) */
+#define MSVCRT_PRINTF_EXACT_DIGITS                       (0x0400)
+int msvcrt_sprintf_exact(char *buf, size_t len, const char *format, ...);
 
 #define UCRTBASE_SCANF_MASK ( \
         _CRT_INTERNAL_SCANF_SECURECRT | \

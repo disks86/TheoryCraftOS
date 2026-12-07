@@ -54,7 +54,7 @@ class ILibraryProvider {
     return os_path->assign(wow ? "/Windows/Windows/SysWOW64/" : "/Windows/Windows/System32/") && os_path->append(canonical_name);
   }
   // Did the program bring this library itself: a file of that name (lower case, "msvcr100.dll") in its own folders, not System32 or SysWOW64? A C runtime
-  // it brought is loaded instead of being folded into msvcrt.dll (see ModuleSet::library_name()).
+  // it brought is loaded instead of being folded into ucrtbase.dll (see ModuleSet::library_name()).
   virtual bool has_own_copy(StringView file_name, bool wow) { (void)file_name; (void)wow; return false; }
 
  protected:
@@ -69,8 +69,11 @@ bool canonical_library_name(StringView name, String* out);
 const char* api_set_host(StringView file_name);
 // The name as it is, made canonical only in its form: lower case, the file name of a path, ".dll" added. False if it is empty or too long.
 bool plain_library_name(StringView name, String* out);
-// A C runtime of one Visual C++ version (msvcr100.dll, msvcp120.dll, vcruntime140.dll ...): one canonical_library_name() folds into msvcrt.dll unless the
-// program brings its own copy.
+// The library the C runtimes of the Visual C++ versions (and the api-ms-win-crt-* sets) are folded into when the program does not bring its own copy:
+// this system's Universal CRT, which exports the classic msvcrt names as well (src/Windows/ucrtbase).
+inline constexpr const char* kFoldedRuntime = "ucrtbase.dll";
+// A C runtime of one Visual C++ version (msvcr100.dll, msvcp120.dll, vcruntime140.dll ...): one canonical_library_name() folds into ucrtbase.dll unless
+// the program brings its own copy.
 bool is_versioned_runtime(StringView plain_name);
 // Is the OS path of a library file ("/Windows/Windows/System32/d3d9.dll") directly in the system folder, System32 or SysWOW64 (any case)?
 bool is_system_library_path(StringView os_path);
@@ -244,7 +247,7 @@ class ModuleSet {
   List<Module*> order_;
   List<String> missing_;
   List<String> own_runtimes_;      // plain names of the C runtimes the program brought ("msvcr100.dll")
-  List<String> folded_runtimes_;   // and of those it did not bring: msvcrt.dll stands for them
+  List<String> folded_runtimes_;   // and of those it did not bring: ucrtbase.dll stands for them
   uint64_t stub_base_ = 0;
 };
 

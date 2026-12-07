@@ -36,6 +36,9 @@
 WINE_DEFAULT_DEBUG_CHANNEL(msvcrt);
 
 unsigned char MSVCRT_mbctype[257] = { 0 };
+/* TheoryCraftOS: the data export _mbcasemap of Windows' msvcrt.dll (Wine leaves it out): the case map of the process's multibyte code page, kept as
+ * _mbctype is */
+unsigned char MSVCRT_mbcasemap[256] = { 0 };
 
 /* It seems that the data about valid trail bytes is not available from kernel32
  * so we have to store is here. The format is the same as for lead bytes in CPINFO */
@@ -293,6 +296,10 @@ threadmbcinfo* create_mbcinfo(int cp, LCID lcid, threadmbcinfo *old_mbcinfo)
       mbcinfo->mbctype[i + 1] |= _M1;
     bytes += 2;
   }
+  /* TheoryCraftOS: the C runtime keeps a table of its own for Johab, whose first lead range starts at 0x81 (the code page's at 0x84) */
+  if (newcp == 1361)
+    for (i = 0x81; i < 0x84; i++)
+      mbcinfo->mbctype[i + 1] |= _M1;
 
   if (cpi.MaxCharSize == 2)
   {
@@ -421,6 +428,7 @@ int CDECL _setmbcp(int cp)
         free_mbcinfo(MSVCRT_locale->mbcinfo);
         MSVCRT_locale->mbcinfo = mbcinfo;
         memcpy(MSVCRT_mbctype, MSVCRT_locale->mbcinfo->mbctype, sizeof(MSVCRT_mbctype));
+        memcpy(MSVCRT_mbcasemap, MSVCRT_locale->mbcinfo->mbcasemap, sizeof(MSVCRT_mbcasemap));      /* (TheoryCraftOS) */
         _unlock(_MB_CP_LOCK);
     }
     return 0;
@@ -900,7 +908,7 @@ unsigned char* CDECL _mbsncpy_l(unsigned char* dst, const unsigned char* src, si
     return ret;
 }
 
-#if _MSVCR_VER>=80
+#if _MSVCR_VER>=80 || _MSVCR_VER == 0  /* TheoryCraftOS: Windows' msvcrt.dll exports these too */
 errno_t CDECL _mbsncpy_s_l(unsigned char* dst, size_t maxsize, const unsigned char* src, size_t n, _locale_t locale)
 {
     BOOL truncate = (n == _TRUNCATE);

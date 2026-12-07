@@ -28,7 +28,7 @@ them, from 0 in the order of their names, because ntdll.dll lays its stubs out i
 of the stub): a new name renumbers the ones after it, in both files at once. The numbers of win32k never change once given. To implement an export, write it in the
 DLL and delete its X(...) line from stubs/<dll>.inc (the linker reports the duplicate otherwise).
 
-Usage: scripts/gen-windows-stubs.py <directory with the built ntdll.dll kernel32.dll msvcrt.dll advapi32.dll ws2_32.dll>
+Usage: scripts/gen-windows-stubs.py <directory with the built ntdll.dll kernel32.dll ucrtbase.dll advapi32.dll ws2_32.dll>
 """
 import os
 import re
@@ -41,11 +41,12 @@ LIB = "/usr/x86_64-w64-mingw32/lib"
 NM = "x86_64-w64-mingw32-nm"
 OBJDUMP = "x86_64-w64-mingw32-objdump"
 
-# The DLLs that already exist, with the import libraries that name their exports. (msvcrt.dll is one library for all the C runtimes: see canonical_library_name().)
+# The DLLs that already exist, with the import libraries that name their exports. (ucrtbase.dll is one library for the C runtimes other than msvcrt.dll, which
+# is Wine's msvcrt with all its exports: see canonical_library_name().)
 EXISTING = {
     "ntdll": ["ntdll"],
     "kernel32": ["kernel32"],
-    "msvcrt": ["msvcrt", "ucrt", "ucrtbase"],
+    "ucrtbase": ["msvcrt", "ucrt", "ucrtbase"],
     "advapi32": ["advapi32"],
     "ws2_32": ["ws2_32", "wsock32"],
 }
@@ -115,7 +116,7 @@ HEADER = """/*
 def main():
     built = sys.argv[1]
     existing = {dll: dll_exports(os.path.join(built, dll + ".dll")) for dll in EXISTING}
-    for dll in ("kernel32", "msvcrt", "advapi32", "ws2_32"):          # the forwarders of a .def are exports too
+    for dll in ("kernel32", "ucrtbase", "advapi32", "ws2_32"):          # the forwarders of a .def are exports too
         with open(os.path.join(WIN, dll, dll + ".def")) as f:
             for line in f:
                 if "=" in line:

@@ -987,7 +987,9 @@ const char * __thiscall type_info_name_internal_method(type_info * _this, struct
 
     return type_info_name(_this);
 }
+#endif
 
+#if _MSVCR_VER >= 80 || _MSVCR_VER == 0  /* TheoryCraftOS: Windows' msvcrt.dll exports this too */
 void* __cdecl __AdjustPointer(void *obj, const this_ptr_offsets *off)
 {
     return get_this_pointer(off, obj);

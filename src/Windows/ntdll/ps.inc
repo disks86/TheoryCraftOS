@@ -25,8 +25,8 @@
 EXPORT NTSTATUS NTAPI TcosCreateUserProcess(PHANDLE process, PHANDLE thread, PUNICODE_STRING image, PUNICODE_STRING command, PUNICODE_STRING cwd, PVOID environment, ULONG flags,
                                             PULONG process_id, PULONG thread_id, HANDLE std_in, HANDLE std_out, HANDLE std_err, PVOID startup) {
   enum { kMostInherited = 64 };      /* (the kernel takes no more) */
-  typedef struct { ULONG words[12]; HANDLE console; PUNICODE_STRING title, desktop; HANDLE parent; HANDLE *inherit_list; ULONG inherit_count, reserved; HANDLE debug_object; } Startup32;
-  struct { ULONG words[12]; ULONG64 console, title, desktop, parent, inherit_list; ULONG inherit_count, reserved; ULONG64 debug_object; } wide_startup;
+  typedef struct { ULONG words[12]; HANDLE console; PUNICODE_STRING title, desktop; HANDLE parent; HANDLE *inherit_list; ULONG inherit_count, reserved; HANDLE debug_object; PVOID runtime; ULONG runtime_size, reserved2; } Startup32;
+  struct { ULONG words[12]; ULONG64 console, title, desktop, parent, inherit_list; ULONG inherit_count, reserved; ULONG64 debug_object, runtime; ULONG runtime_size, reserved2; } wide_startup;
   ULONG64 wide_list[kMostInherited];
   ULONG64 wide_process = 0, wide_thread = 0;
   UNICODE_STRING64 wide_image, wide_command, wide_cwd, wide_title, wide_desktop;
@@ -40,6 +40,7 @@ EXPORT NTSTATUS NTAPI TcosCreateUserProcess(PHANDLE process, PHANDLE thread, PUN
     wide_startup.desktop = wow_unicode_string(&wide_desktop, given->desktop);
     wide_startup.parent = WOW_HANDLE(given->parent);
     if (flags & 0x800) wide_startup.debug_object = WOW_HANDLE(given->debug_object);      /* (a debug object the process is attached to as it is made) */
+    if (flags & 0x2000) { wide_startup.runtime = WOW_POINTER(given->runtime); wide_startup.runtime_size = given->runtime_size; }      /* (the child's RuntimeData) */
     if (given->inherit_list && given->inherit_count) {
       if (given->inherit_count > kMostInherited) return (NTSTATUS)0xC000000Du;      /* STATUS_INVALID_PARAMETER */
       for (ULONG i = 0; i < given->inherit_count; ++i) wide_list[i] = WOW_HANDLE(given->inherit_list[i]);
@@ -95,14 +96,16 @@ TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreateUserProcess)(PHANDL
   PVOID environment = params->Environment ? params->Environment : own->Environment;
   ULONG pid = 0, tid = 0;
   /* (suspended; PROCESS_CREATE_FLAGS_INHERIT_HANDLES; a debug object, with PROCESS_CREATE_FLAGS_NO_DEBUG_INHERIT) */
-  const ULONG nt_flags = ((thread_flags & 1) ? 1u : 0u) | ((process_flags & 4) ? 2u : 0u) | (debug_object ? 0x400u | 0x800u | ((process_flags & 2) ? 0x1000u : 0u) : 0u);
+  ULONG nt_flags = ((thread_flags & 1) ? 1u : 0u) | ((process_flags & 4) ? 2u : 0u) | (debug_object ? 0x400u | 0x800u | ((process_flags & 2) ? 0x1000u : 0u) : 0u);
   /* (the startup block of TcosCreateUserProcess, here only to name the debug object; the rest of it is empty: no console, title or desktop of its own) */
-  struct { ULONG words[12]; HANDLE console; PUNICODE_STRING title, desktop; HANDLE parent; HANDLE *inherit_list; ULONG inherit_count, reserved; HANDLE debug_object; } block;
+  struct { ULONG words[12]; HANDLE console; PUNICODE_STRING title, desktop; HANDLE parent; HANDLE *inherit_list; ULONG inherit_count, reserved; HANDLE debug_object; PVOID runtime; ULONG runtime_size, reserved2; } block;
   memset(&block, 0, sizeof(block));
   block.words[0] = sizeof(block);
   block.debug_object = debug_object;
+  const UNICODE_STRING *runtime = (const UNICODE_STRING *)((const BYTE *)params + PARAMS_RUNTIME_DATA);      /* RuntimeData goes to the child as it is */
+  if (runtime->Length && runtime->Buffer) { block.runtime = runtime->Buffer; block.runtime_size = runtime->Length; nt_flags |= 0x2000; }
   return TcosCreateUserProcess(process, thread, &image, params->CommandLine.Buffer ? &params->CommandLine : NULL, params->CurrentDirectoryPath.Buffer ? &params->CurrentDirectoryPath : NULL,
-                               environment, nt_flags, &pid, &tid, NULL, NULL, NULL, debug_object ? &block : NULL);
+                               environment, nt_flags, &pid, &tid, NULL, NULL, NULL, (debug_object || (nt_flags & 0x2000)) ? &block : NULL);
 }
 #ifdef __i386__      /* (the 64-bit ntdll.dll's Zw names are its Nt stubs: zw.inc) */
 EXPORT NTSTATUS NTAPI ZwCreateUserProcess(PHANDLE process, PHANDLE thread, ULONG pa, ULONG ta, PVOID po, PVOID to, ULONG pf, ULONG tf, RTL_USER_PROCESS_PARAMETERS *params, PVOID info, PS_ATTRIBUTE_LIST_ *attributes) {

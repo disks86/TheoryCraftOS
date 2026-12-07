@@ -21,12 +21,13 @@
 Each line of the spec is an export: "@ cdecl|thiscall|stdcall [-arch=...] [-ret64] [-norelay] NAME(args) function", "@ extern [-arch=...] NAME variable".
 The ordinals are those Microsoft's linker gives a DLL without a .def of ordinals, which the real msvcp80/msvcp90 are: 1, 2, 3 ... in the byte order of
 the names. The additions spec (src/Windows/msvcp90/tcos_exports90.spec, ...) gives the exports Wine has no code for: one for each "@ stub" line of the spec
-and for each of its "# extern" lines (the vtables and ids Wine leaves out), in the same syntax. A stub without one is an error: every export of these
-libraries is implemented here."""
+and for each of its commented-out entries ("# extern", "# stub", ...: the exports of the Windows library that Wine leaves out), in the same syntax. An
+addition marked "-windows" is an export of the Windows library that Wine's spec does not even mention (msvcrt.dll's __ExceptionPtr*, say). A stub without
+an addition is an error: every export of these libraries is implemented here."""
 import re
 import sys
 
-LINE = re.compile(r"^@\s+(\w+)\s+((?:-\S+\s+)*)(\S+?)(?:\((.*?)\))?(?:\s+(\S+))?\s*$")
+LINE = re.compile(r"^@\s+(\w+)\s+((?:-\S+\s+)*)(\S+?)(?:\s*\((.*?)\))?(?:\s+(\S+))?\s*$")
 
 
 def arch_matches(flags, arch):
@@ -47,8 +48,9 @@ def read_spec(path, arch, commented_externs=None):
     entries = []
     for number, line in enumerate(open(path, encoding="utf-8"), 1):
         line = line.strip()
-        if line.startswith("# extern ") and commented_externs is not None:
-            m = LINE.match("@ extern " + line[len("# extern "):])
+        commented = re.match(r"#\s*(extern|stub|cdecl|stdcall|thiscall|varargs)\s+(.*)$", line)
+        if commented and commented_externs is not None:
+            m = LINE.match("@ %s %s" % (commented.group(1), re.sub(r"\s+#.*$", "", commented.group(2))))
             if m and arch_matches(m.group(2), arch):
                 commented_externs.add(m.group(3))
             continue
@@ -77,8 +79,10 @@ def main():
         additions[entry[3]] = entry
     stubs = {name for _where, kind, _flags, name, _target in entries if kind == "stub"}
     for name, entry in additions.items():
-        if name not in stubs and name not in commented_externs:
-            sys.exit(f"{entry[0]}: {name} is neither a stub nor a commented-out extern of {spec}")
+        if name not in stubs and name not in commented_externs and "-windows" not in entry[2].split():
+            sys.exit(f"{entry[0]}: {name} is neither a stub nor a commented-out entry of {spec} (nor marked -windows)")
+        if "-windows" in entry[2].split() and (name in stubs or name in commented_externs or name in {e[3] for e in entries}):
+            sys.exit(f"{entry[0]}: {name} is in {spec}: it is not marked -windows")
     entries += [entry for name, entry in additions.items() if name not in stubs]
     exports = {}
     for where, kind, flags, name, target in entries:

@@ -109,7 +109,7 @@ uint32_t nt_load_module(Process& p, const SyscallRequest& r) {
   const uint64_t slash = path.view().rfind('\\');
   String canonical(p.files().allocator());
   if (!canonical_library_name(slash == StringView::npos ? path.view() : path.view().without_prefix(slash + 1), &canonical)) return kInvalidParameter;
-  if (canonical.view().equals("msvcrt.dll")) {      // (a C runtime the program brought is that file, not msvcrt.dll: see ModuleSet::library_name())
+  if (canonical.view().equals(kFoldedRuntime)) {      // (a C runtime the program brought is that file, not ucrtbase.dll: see ModuleSet::library_name())
     String plain(p.files().allocator());
     if (!plain_library_name(slash == StringView::npos ? path.view() : path.view().without_prefix(slash + 1), &plain)) return kInvalidParameter;
     if (host->owns_runtime(plain.view()) && !canonical.assign(plain.view())) return kInvalidParameter;
