@@ -17,6 +17,7 @@
  */
 // Message queues, the kernel-to-user upcall machinery (operations), posting, retrieving, sending, timers.
 #include "Process/Win32k/Win32kUserInternal.hpp"
+#include "Process/Win32k/Win32kUserMisc.hpp"
 
 namespace process::win32k::user {
 
@@ -315,7 +316,9 @@ uint64_t op_continue(Call& call, Op& start) {
           for (uint8_t b : u->payload) op->payload.push_back(b);
           if (u->out_addr != 0 && u->out_addr != ~uint64_t{0}) unmarshal_from_payload(call, u, uint32_t(op->a[6] >> 32), op->a[2]);
         }
-        s.upcalls.erase(u);
+        // A call the receiver answered with ReplyMessage is still running on its side (InSendMessageEx says ISMEX_REPLIED there): its end frees it.
+        if (u->out_addr == ~uint64_t{0} && !u->failed) u->abandoned = true;
+        else s.upcalls.erase(u);
         op->waiting_on = 0;
       } else {
         op->waiting_on = 0;
@@ -1074,50 +1077,70 @@ uint64_t nt_reply_message(Call& call) {
   return call.fail(kErrorInvalidParameter);      // ERROR_INVALID_PARAMETER: not inside a message sent from another thread
 }
 
+// The record of the next upcall of queue `q` (UpcallRecord: 88 bytes, then the payload) into `out`, and the upcall marked as being made. 0 if the queue has none;
+// else the upcall's id.
+static uint64_t take_upcall(Queue* q, List<uint8_t>* out) {
+  while (q->upcalls.count() != 0) {
+    const uint64_t id = q->upcalls[0];
+    Upcall* u = find_upcall(id);
+    if (!u) { q->upcalls.remove_at(0); continue; }
+    uint8_t head[88] = {};
+    auto put = [&](uint32_t o, uint64_t v, uint32_t n) { for (uint32_t i = 0; i < n; ++i) head[o + i] = uint8_t(v >> (8 * i)); };
+    put(0, u->id, 8);
+    put(8, u->kind, 4);
+    put(12, u->flags, 4);
+    put(16, u->proc, 8);
+    put(24, u->hwnd == 0 ? 0 : uint64_t(u->hwnd), 8);
+    put(32, u->msg, 4);
+    put(36, uint32_t(u->payload.count()), 4);
+    put(40, u->wparam, 8);
+    put(48, u->lparam, 8);
+    put(56, u->extra[0], 8);
+    put(64, u->extra[1], 8);
+    put(72, u->extra[2], 8);
+    put(80, u->fix_at, 2);
+    put(82, u->fix_to, 2);
+    out->clear();
+    if (!out->append(ArrayView<const uint8_t>(head, sizeof(head))) || !out->append(u->payload.view())) [[unlikely]] return 0;
+    q->upcalls.remove_at(0);
+    u->state = Upcall::Delivered;
+    if (u->sender_thread != 0) ++q->in_send_depth;
+    return id;
+  }
+  return 0;
+}
+
 // Fills the record for the user-mode half. BOOL NtUserTcosGetUpcall(UpcallRecord*)
 uint64_t nt_get_upcall(Call& call) {
   Queue* q = queue_of(call, false);
   if (!q || q->upcalls.count() == 0) return 0;
-  const uint64_t id = q->upcalls[0];
-  Upcall* u = find_upcall(id);
-  if (!u) { q->upcalls.remove_at(0); return 0; }
-  uint8_t head[128] = {};
-  auto put = [&](uint32_t o, uint64_t v, uint32_t n) { for (uint32_t i = 0; i < n; ++i) head[o + i] = uint8_t(v >> (8 * i)); };
-  put(0, u->id, 8);
-  put(8, u->kind, 4);
-  put(12, u->flags, 4);
-  put(16, u->proc, 8);
-  put(24, u->hwnd == 0 ? 0 : uint64_t(u->hwnd), 8);
-  put(32, u->msg, 4);
-  put(36, uint32_t(u->payload.count()), 4);
-  put(40, u->wparam, 8);
-  put(48, u->lparam, 8);
-  put(56, u->extra[0], 8);
-  put(64, u->extra[1], 8);
-  put(72, u->extra[2], 8);
-  put(80, u->fix_at, 2);
-  put(82, u->fix_to, 2);
-  if (!call.write(call.arg(0), ConstByteView(head, 88))) [[unlikely]] return call.fail(kErrorInvalidParameter);
-  if (u->payload.count() != 0 && !call.write(call.arg(0) + 88, ConstByteView(u->payload.view().data(), u->payload.count()))) [[unlikely]] return call.fail(kErrorInvalidParameter);
-  q->upcalls.remove_at(0);
-  u->state = Upcall::Delivered;
-  if (u->sender_thread != 0) ++q->in_send_depth;
+  List<uint8_t> record(S().alloc);
+  const uint64_t address = call.arg(0);
+  const uint64_t id = take_upcall(q, &record);
+  if (id == 0) return 0;
+  if (!call.write(address, ConstByteView(record.view().data(), record.count()))) [[unlikely]] {      // (the upcall goes back to the front of the queue)
+    if (Upcall* u = find_upcall(id)) {
+      u->state = Upcall::Queued;
+      if (u->sender_thread != 0 && q->in_send_depth > 0) --q->in_send_depth;
+      q->upcalls.insert(0, id);
+    }
+    return call.fail(kErrorInvalidParameter);
+  }
   return 1;
 }
 
-// BOOL NtUserTcosUpcallDone(id, result, payload, payload_len)
-uint64_t nt_upcall_done(Call& call) {
-  Upcall* u = find_upcall(call.arg(0));
+// The end of upcall `id` of the calling thread: its result, and the payload (`len` bytes at `payload`, the structure lparam pointed to as the procedure left it).
+static uint64_t upcall_done(Call& call, uint64_t id, uint64_t result, uint64_t payload, uint32_t len) {
+  Upcall* u = find_upcall(id);
   Queue* q = queue_of(call, false);
   if (!u || !q || u->thread != q->thread || (u->state != Upcall::Delivered && !(u->state == Upcall::Done && u->out_addr == ~uint64_t{0}))) [[unlikely]] return call.fail(kErrorInvalidParameter);
   const bool replied = u->state == Upcall::Done;
-  const uint32_t len = call.arg32(3);
-  if (len != 0 && !replied && call.arg(2) != 0 && len <= kMaxPayload) {
+  if (len != 0 && !replied && payload != 0 && len <= kMaxPayload) {
     List<uint8_t> data(S().alloc);
     uint8_t chunk[256];
     for (uint32_t done = 0; done < len;) {
       const uint32_t n = len - done < 256 ? len - done : 256;
-      if (!call.read(call.arg(2) + done, ByteView(chunk, n))) break;
+      if (!call.read(payload + done, ByteView(chunk, n))) break;
       for (uint32_t i = 0; i < n; ++i) data.push_back(chunk[i]);
       done += n;
     }
@@ -1129,7 +1152,7 @@ uint64_t nt_upcall_done(Call& call) {
     if (u->abandoned) S().upcalls.erase(u);
     return 1;
   }
-  u->result = call.arg(1);
+  u->result = result;
   if (u->op != 0) {
     if (Op* op = find_op(u->op)) {
       if (op->outstanding) --op->outstanding;
@@ -1145,6 +1168,140 @@ uint64_t nt_upcall_done(Call& call) {
   else wake_all();
   return 1;
 }
+
+// BOOL NtUserTcosUpcallDone(id, result, payload, payload_len)
+uint64_t nt_upcall_done(Call& call) { return upcall_done(call, call.arg(0), call.arg(1), call.arg(2), call.arg32(3)); }
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------------
+// Calls into user mode (KeUserModeCallback)
+//
+// A process whose ntdll.dll has KiUserCallbackDispatcher gets its window procedures, hooks and timer procedures called the way Windows' win32k calls them: when a
+// service of the thread has upcalls to make (it answered kUpcallDue, kDrainRetry or kRetry), the kernel does not return from it. It keeps the thread's registers in
+// the service (a CallbackLevel of the thread's queue) and enters ntdll's KiUserCallbackDispatcher with the upcall's record (UpcallRecord) as the input of entry
+// kUserCallbackUpcall of user32.dll's KernelCallbackTable, which makes the call and ends it with NtCallbackReturn(output, length, status) - the output is the
+// LRESULT (8 bytes) followed by the payload as the procedure left it. Then the service goes on as win32u.dll's loop did before: the next upcall, or the service's
+// operation continued (kUpcallDue: NtUserTcosResume's work) or the service called again (kDrainRetry, kRetry), until it answers its result, with which the thread
+// returns from it. A window procedure that calls a service that makes upcalls of its own nests another level. The services are still open to user mode as
+// NtUserTcosGetUpcall / UpcallDone / Resume (a process without the dispatcher, and the host tests, use them).
+
+namespace {
+constexpr uint32_t kStatusNoCallbackActive = 0xC0000258u;
+constexpr uint32_t kMaxCallbackLevels = 256;      // (a thread nested this deep in its own window procedures gets the call failed, as Windows' kernel stack would)
+constexpr uint32_t kUserCallbackUpcall = 0;      // the entry of user32.dll's KernelCallbackTable that makes an upcall (user32/callback.inc: g_kernel_callbacks)
+
+bool callback_pending(uint64_t r) { return r == kUpcallDue || r == kDrainRetry || r == kRetry; }
+
+Queue* calling_queue(Process& process, const SyscallRequest& request) {
+  Call call(process, request);
+  return queue_of(call, false);
+}
+
+// The thread enters user mode for the next upcall of its queue, from the registers of its service (`at`): false if it has none, or it could not (the upcall is
+// then ended as a call that failed).
+bool enter_next_upcall(Process& process, const SyscallRequest& request, Queue* q, const X86Context& at, uint64_t* upcall) {
+  Call call(process, request);
+  List<uint8_t> record(S().alloc);
+  for (;;) {
+    const uint64_t id = take_upcall(q, &record);
+    if (id == 0) return false;
+    uint64_t entry_at = 0;
+    if (enter_user_callback(process, at, kUserCallbackUpcall, ConstByteView(record.view().data(), record.count()), &entry_at)) {
+      process.request_context_restore(entry_at, false, true);      // (into a dispatcher of ntdll: the instrumentation callback sees it)
+      *upcall = id;
+      return true;
+    }
+    (void)upcall_done(call, id, 0, 0, 0);      // no room on the thread's stack: the call fails (its result 0)
+  }
+}
+
+// Runs the thread's innermost callback level on from `r`, what its service answered last: it enters user mode for the next upcall (the thread goes there when the
+// current service returns), or calls the service on until it answers its result - then the level ends and the thread returns from that service with it.
+uint64_t run_callback_level(Process& process, const SyscallRequest& current, uint64_t r) {
+  IProcessRuntime* runtime = process.runtime();
+  for (;;) {
+    SyscallRequest service;
+    {
+      user_misc::SystemLock lock;
+      Queue* q = calling_queue(process, current);
+      if (!q || q->callbacks.count() == 0) [[unlikely]] return r;      // (the thread's state went with its process)
+      CallbackLevel& level = q->callbacks[q->callbacks.count() - 1];
+      if (!callback_pending(r)) {
+        X86Context saved = level.saved;
+        q->callbacks.remove_at(q->callbacks.count() - 1);
+        saved.gpr[X86Context::kRax] = process.arch() == UserArch::X86_32 ? r & 0xFFFFFFFFu : r;
+        // The thread returns from the service that made the calls, with its registers there (RAX its result: the 64-bit way back from a service sets it from
+        // the value this answers, the 32-bit one from the registers).
+        if (runtime) (void)runtime->set_context(runtime->current_thread_id(), saved);
+        return r;
+      }
+      level.pending = r;
+      uint64_t upcall = 0;
+      if (q->upcalls.count() != 0 && enter_next_upcall(process, current, q, level.saved, &upcall)) {
+        level.upcall = upcall;
+        return 0;
+      }
+      level.upcall = 0;
+      service = level.request;
+    }
+    if (r == kUpcallDue) service.number = uint64_t(WindowsSyscallNumber::NtUserTcosResume);      // the service's operation goes on
+    uint64_t next = 0;
+    if (!dispatch(process, service, &next)) [[unlikely]] next = 0;
+    r = next;
+  }
+}
+}  // namespace
+
+bool begin_user_callbacks(Process& process, const SyscallRequest& request, uint64_t* result) {
+  if (!callback_pending(*result) || process.callback_dispatcher() == 0) return false;
+  const uint64_t number = request.number;
+  if (number == uint64_t(WindowsSyscallNumber::NtUserTcosGetUpcall) || number == uint64_t(WindowsSyscallNumber::NtUserTcosUpcallDone) ||
+      number == uint64_t(WindowsSyscallNumber::NtUserTcosResume))
+    return false;      // (the user-mode half's own protocol: it makes the calls itself)
+  IProcessRuntime* runtime = process.runtime();
+  if (!runtime) [[unlikely]] return false;
+  {
+    user_misc::SystemLock lock;
+    Queue* q = calling_queue(process, request);
+    if (!q) [[unlikely]] return false;
+    if (q->callbacks.count() >= kMaxCallbackLevels) [[unlikely]] return false;
+    CallbackLevel* level = q->callbacks.emplace_back();
+    if (!level) [[unlikely]] return false;
+    if (!runtime->get_context(runtime->current_thread_id(), &level->saved)) [[unlikely]] {
+      q->callbacks.remove_at(q->callbacks.count() - 1);
+      return false;
+    }
+    level->request = request;
+  }
+  *result = run_callback_level(process, request, *result);
+  return true;
+}
+
+uint64_t nt_callback_return(Process& process, const SyscallRequest& request) {
+  const uint64_t output = request.args[0];
+  const uint32_t length = uint32_t(request.args[1]), status = uint32_t(request.args[2]);
+  uint64_t pending = 0;
+  {
+    user_misc::SystemLock lock;
+    Call call(process, request);
+    Queue* q = queue_of(call, false);
+    if (!q || q->callbacks.count() == 0) return kStatusNoCallbackActive;
+    CallbackLevel& level = q->callbacks[q->callbacks.count() - 1];
+    if (level.upcall == 0) [[unlikely]] return kStatusNoCallbackActive;
+    // The procedure's result and the structure it was given, as it left them; a callback that failed (its status, or no output: an exception ended it in
+    // KiUserCallbackDispatcher) counts as a result of 0 with the structure unchanged.
+    uint64_t result = 0;
+    const bool returned = status == 0 && output != 0 && length >= 8 && call.read_u64(output, &result);
+    const uint64_t id = level.upcall;
+    level.upcall = 0;
+    pending = level.pending;
+    (void)upcall_done(call, id, returned ? result : 0, returned ? output + 8 : 0, returned ? length - 8 : 0);
+  }
+  return run_callback_level(process, request, pending);
+}
+
+namespace {
 
 // Continues the operation that made the last service answer kUpcallDue.
 uint64_t nt_resume(Call& call) {

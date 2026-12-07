@@ -375,6 +375,10 @@ class Process {
   // ntdll's KiUserApcDispatcher (0 = none: no user APC can be delivered), where the kernel sends a thread to run a user APC (see windowsabi::deliver_user_apcs).
   uint64_t apc_dispatcher() const { return apc_dispatcher_; }
   void set_apc_dispatcher(uint64_t address) { apc_dispatcher_ = address; }
+  // ntdll's KiUserCallbackDispatcher (0 = none: the window manager hands its calls of window procedures and hooks to the thread the old way, see docs/win32k/User.md),
+  // where the kernel enters user mode for a call into user32.dll's KernelCallbackTable, as Windows' KeUserModeCallback does.
+  uint64_t callback_dispatcher() const { return callback_dispatcher_; }
+  void set_callback_dispatcher(uint64_t address) { callback_dispatcher_ = address; }
   // The calling thread may take any user APC as the service returns, not only the special ones: an alertable wait ended with STATUS_USER_APC (`after_wait`: the
   // service's status is changed to STATUS_SUCCESS if only APCs without a routine were waiting), NtTestAlert, or NtContinue with TestAlert (whoever runs the program
   // delivers them after the call: take_user_apc_request()).
@@ -614,6 +618,7 @@ class Process {
   uint64_t exception_dispatcher_ = 0, context_restore_ = 0;
   bool context_restore_pending_ = false, context_restore_set_ = false, context_restore_dispatch_ = false;
   uint64_t apc_dispatcher_ = 0;
+  uint64_t callback_dispatcher_ = 0;
   static inline uint32_t special_apc_threads_ = 0;
   bool user_apcs_requested_ = false, user_apcs_after_wait_ = false;
   uint64_t resume_at_ = 0;

@@ -56,6 +56,7 @@ namespace process {
 
 // win32k (src/Process/Win32k) hooks itself in here when install()ed; without it the services of win32k answer STATUS_NOT_IMPLEMENTED.
 uint64_t (*g_win32k_dispatch)(Process&, const SyscallRequest&, bool* handled) = nullptr;
+uint64_t (*g_win32k_callback_return)(Process&, const SyscallRequest&) = nullptr;
 void (*g_win32k_process_exited)(uint64_t pid) = nullptr;
 
 namespace {
@@ -254,8 +255,10 @@ class WindowsSyscalls final : public ISyscallInterface {
     if (is_wrapped_service(r.number)) return nt_tcos_wrapped(process, r);      // (only on to ntdll's C function: no service of the kernel runs)
     windowsabi::io_reap_if_needed(process);
     const uint64_t result = dispatch_service(process, r);
-    // An alertable wait that ended with STATUS_USER_APC: the APC is delivered as the service returns (Windows' KiDeliverApc on the way out of the wait).
-    if (uint32_t(result) == 0xC0u) process.request_user_apcs(true);
+    // An alertable wait that ended with STATUS_USER_APC: the APC is delivered as the service returns (Windows' KiDeliverApc on the way out of the wait). (Not for
+    // the window manager's services, whose results are no NTSTATUS - nor NtCallbackReturn, which answers what such a service did.)
+    if (uint32_t(result) == 0xC0u && !(r.number >= kWin32kServiceBase && r.number < kWin32kServiceEnd) && r.number != uint64_t(WindowsSyscallNumber::NtCallbackReturn))
+      process.request_user_apcs(true);
     count_io(process, r, result);
     windowsabi::io_reap_if_needed(process);
     return result;
@@ -339,10 +342,9 @@ class WindowsSyscalls final : public ISyscallInterface {
       case WindowsSyscallNumber::NtMapViewOfSectionEx: return windowsabi::nt_map_view_of_section_ex(process, r);
       case WindowsSyscallNumber::NtUnmapViewOfSection: return windowsabi::nt_unmap_view_of_section(process, r);
       case WindowsSyscallNumber::NtAreMappedFilesTheSame: return windowsabi::nt_are_mapped_files_the_same(process, r);
-      // NtCallbackReturn(Result, ResultLength, Status) ends a user-mode callback of the kernel (KiUserCallbackDispatcher). The window manager here calls window
-      // procedures from user32.dll itself and the kernel never calls into user mode that way, so a thread never has a callback to return from:
-      // STATUS_NO_CALLBACK_ACTIVE, what Windows says outside a callback.
-      case WindowsSyscallNumber::NtCallbackReturn: return 0xC0000258u;
+      // NtCallbackReturn(Result, ResultLength, Status) ends a call of the kernel into user mode (KiUserCallbackDispatcher): the window manager's calls of window
+      // procedures and hooks. STATUS_NO_CALLBACK_ACTIVE outside one, as on Windows.
+      case WindowsSyscallNumber::NtCallbackReturn: return g_win32k_callback_return ? g_win32k_callback_return(process, r) : 0xC0000258u;
       case WindowsSyscallNumber::NtFlushProcessWriteBuffers: if (process.runtime()) process.runtime()->flush_write_buffers(); return 0;
       case WindowsSyscallNumber::NtFlushVirtualMemory: return windowsabi::nt_flush_virtual_memory(process, r);
       case WindowsSyscallNumber::NtLockFile: return windowsabi::nt_lock_file(process, r);

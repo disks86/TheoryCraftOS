@@ -207,6 +207,13 @@ struct UpcallRecord {
 };
 constexpr uint64_t kUpcallDueValue = 0x7FFFFFF1u, kDrainRetryValue = 0x7FFFFFF3u;
 
+// The window manager's calls into user mode (Win32kUserMessage.cpp, docs/win32k/User.md). begin_user_callbacks: `request` (a service of the window manager) answered
+// `*result`; if that says the thread has upcalls to make and its process has ntdll's KiUserCallbackDispatcher, the thread is sent there for them instead of
+// returning, and `*result` becomes what the service now answers (true). nt_callback_return: NtCallbackReturn(Output, OutputLength, Status) of a thread in such a
+// call - the call ends and the service goes on; STATUS_NO_CALLBACK_ACTIVE if the thread is in none.
+bool begin_user_callbacks(Process& process, const SyscallRequest& request, uint64_t* result);
+uint64_t nt_callback_return(Process& process, const SyscallRequest& request);
+
 }  // namespace process::win32k::user
 
 // What the window manager and the GDI module use of the rest of USER (Win32kUserMisc*.cpp: menus, cursors and icons, clipboard, monitors, settings, ...). Implemented by the

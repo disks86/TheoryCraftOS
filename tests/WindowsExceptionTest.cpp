@@ -573,6 +573,67 @@ static void test_user_apc32() {
   CHECK(!dispatch_user_apc(p, bad, apc, 0x70002000, &entry));
 }
 
+// KeUserModeCallback's entry into KiUserCallbackDispatcher (enter_user_callback): the input on the stack, Windows' frame, and the registers the thread enters with -
+// the nonvolatile ones zero but RBP, the floating-point state left alone (the CONTEXT has no CONTEXT_FLOATING_POINT).
+static void test_user_callback() {
+  FakeMemory mem;
+  Host host;
+  Process p(1, ProcessBinding{SyscallAbi::Windows, UserArch::X86_64, syscall_interface(SyscallAbi::Windows, UserArch::X86_64)}, mem, host);
+  X86Context at;
+  for (int i = 0; i < 16; ++i) at.gpr[i] = 0x1000 + uint64_t(i);
+  at.gpr[X86Context::kRsp] = kBase + kSize - 0x108;
+  at.rip = 0x401234;
+  at.rflags = 0x246;
+  const uint8_t input[20] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+  uint64_t entry_at = 0;
+  CHECK(!enter_user_callback(p, at, 0, ConstByteView(input), &entry_at));      // no dispatcher
+  p.set_callback_dispatcher(0x180003000);
+  CHECK(enter_user_callback(p, at, 7, ConstByteView(input), &entry_at));
+  X86Context entry = at;
+  CHECK(apply_context(p, entry_at, &entry));
+  const uint64_t frame = entry.gpr[X86Context::kRsp], top = at.gpr[X86Context::kRsp];
+  CHECK(entry.rip == 0x180003000 && frame % 16 == 0 && entry_at + kContextBytes <= frame);
+  CHECK(mem.u32(entry_at + 0x30) == 0x100007);      // CONTEXT_CONTROL | INTEGER | SEGMENTS: the x87 and SSE state are not in it
+  const uint64_t input_at = mem.u64(frame + 0x20);
+  CHECK(input_at == frame + 0x58 && input_at + sizeof(input) <= top && top - (input_at + sizeof(input)) <= 16 && mem.u32(frame + 0x28) == sizeof(input) &&
+        mem.u32(frame + 0x2C) == 7);
+  bool same = true;
+  for (uint32_t i = 0; i < sizeof(input); ++i) same &= mem.bytes[input_at - kBase + i] == input[i];
+  CHECK(same);
+  // the machine frame of the service's caller
+  CHECK(mem.u64(frame + 0x30) == 0x401234 && mem.u64(frame + 0x38) == 0x33 && mem.u64(frame + 0x40) == 0x246 && mem.u64(frame + 0x48) == top && mem.u64(frame + 0x50) == 0x2B);
+  CHECK(entry.gpr[X86Context::kRbx] == 0 && entry.gpr[X86Context::kRsi] == 0 && entry.gpr[X86Context::kRdi] == 0 && entry.gpr[X86Context::kR12] == 0 &&
+        entry.gpr[X86Context::kR15] == 0 && entry.gpr[X86Context::kRbp] == at.gpr[X86Context::kRbp] && entry.gpr[X86Context::kRcx] == input_at &&
+        entry.gpr[X86Context::kRdx] == sizeof(input) && entry.gpr[X86Context::kR8] == 7 && entry.rflags == 0x202);
+  // a stack that cannot take it, an input too long
+  X86Context low = at;
+  low.gpr[X86Context::kRsp] = kBase + 0x100;
+  CHECK(!enter_user_callback(p, low, 0, ConstByteView(input), &entry_at));
+  std::vector<uint8_t> huge(kMaxUserCallbackInput + 1);
+  CHECK(!enter_user_callback(p, at, 0, ConstByteView(huge.data(), huge.size()), &entry_at));
+}
+
+// The same for a 32-bit thread: the stack of a stdcall call (return address into the caller, ApiNumber, InputBuffer, Length), two zeros, the service's stack
+// pointer, then the input, which ends less than 16 bytes below that stack pointer (what Wine's test_KiUserCallbackDispatcher checks).
+static void test_user_callback32() {
+  FakeMemory mem;
+  Host host;
+  Process p(1, binding32(), mem, host);
+  const X86Context at = registers32();
+  p.set_callback_dispatcher(0x70003000);
+  const uint8_t input[24] = {0xAA, 0xBB};
+  uint64_t entry_at = 0;
+  CHECK(enter_user_callback(p, at, 3, ConstByteView(input), &entry_at));
+  X86Context entry = at;
+  CHECK(apply_context(p, entry_at, &entry));
+  const uint64_t esp = entry.gpr[X86Context::kRsp], top = at.gpr[X86Context::kRsp] & 0xFFFFFFFFu;
+  CHECK(entry.rip == 0x70003000 && esp % 16 == 12 && mem.u32(entry_at) == 0x10007);
+  CHECK(mem.u32(esp) == uint32_t(at.rip) && mem.u32(esp + 4) == 3 && mem.u32(esp + 8) == esp + 28 && mem.u32(esp + 12) == sizeof(input) && mem.u32(esp + 16) == 0 &&
+        mem.u32(esp + 20) == 0 && mem.u32(esp + 24) == top);
+  CHECK(esp + 28 + sizeof(input) <= top && top - (esp + 28 + sizeof(input)) < 16 && mem.bytes[esp + 28 - kBase] == 0xAA && mem.bytes[esp + 29 - kBase] == 0xBB);
+  CHECK(entry.gpr[X86Context::kRbx] == 0 && entry.gpr[X86Context::kRsi] == 0 && entry.gpr[X86Context::kRdi] == 0 && entry.gpr[X86Context::kRbp] == at.gpr[X86Context::kRbp]);
+}
+
 int main() {
   test_wrapped_stub();
   test_mapping();
@@ -586,6 +647,8 @@ int main() {
   test_wow64_views();
   test_user_apc();
   test_user_apc32();
+  test_user_callback();
+  test_user_callback32();
   if (g_failed) { printf("WindowsExceptionTest: %d failed\n", g_failed); return 1; }
   printf("WindowsExceptionTest: all passed\n");
   return 0;

@@ -23,6 +23,7 @@
 #include "ObjectContainer/List.hpp"
 #include "Process/Win32k/Win32k.hpp"
 #include "Process/Win32k/Win32kUser.hpp"
+#include "Process/WindowsException.hpp"
 
 namespace process::win32k::user {
 
@@ -288,13 +289,24 @@ struct InputState {      // shared by attached threads
   uint32_t track_hwnd = 0, track_flags = 0;
 };
 
+// A call of the kernel into the thread's user32.dll that has not ended (KiUserCallbackDispatcher, see Win32kUserCallback in Win32kUserMessage.cpp): the service that
+// made it, which goes on when the thread returns with NtCallbackReturn. The thread's registers in that service are kept here, not on its stack, as Windows keeps
+// them in its kernel stack: the thread's code cannot change what it returns to.
+struct CallbackLevel {
+  X86Context saved;               // the thread in the service: it returns from the service with these registers (RAX the service's result)
+  SyscallRequest request;         // the service, to call again when it answered kDrainRetry or kRetry
+  uint64_t pending = 0;           // what the service answered last: kUpcallDue, kDrainRetry or kRetry
+  uint64_t upcall = 0;            // the upcall the thread is making (0 between them)
+};
+
 struct Queue {
-  explicit Queue(allocators::IAllocator& a) : posted(a), input(a), upcalls(a), ops(a) {}
+  explicit Queue(allocators::IAllocator& a) : posted(a), input(a), upcalls(a), ops(a), callbacks(a) {}
   uint64_t thread = 0, pid = 0;
   List<Msg> posted;
   List<Msg> input;      // hardware messages
   List<uint64_t> upcalls;      // ids of the Queued upcalls for this thread, oldest first
   List<uint64_t> ops;          // the operation stack
+  List<CallbackLevel> callbacks;      // the calls into user mode the thread is in, innermost last
   InputState* input_state = nullptr;
   bool quit = false;
   int32_t quit_code = 0;
