@@ -169,6 +169,8 @@ typedef struct VideoQueue { ID3D12CommandQueue *queue; ID3D12CommandAllocator *a
 typedef struct VideoState {
   ID3D12VideoDevice *v12;
   VideoQueue decode, process;
+  ID3D12Fence *order;                   /* orders the video queues with the device's queue (video_queue_run); `order_value`: its last value signalled */
+  UINT64 order_value;
   ID3D12QueryHeap *statistics;          /* a decode's statistics (one query), and the buffer they are read back through */
   ID3D12Resource *statistics_readback;
   ID3D12Resource *histogram_readback;   /* a decode's histograms (component i at VIDEO_HISTOGRAM_BYTES i) */
@@ -187,6 +189,7 @@ static void video_shutdown(Dev *d) {
   if (!v) return;
   video_queue_release(&v->decode);
   video_queue_release(&v->process);
+  if (v->order) ID3D12Fence_Release(v->order);
   if (v->statistics) ID3D12QueryHeap_Release(v->statistics);
   if (v->statistics_readback) ID3D12Resource_Release(v->statistics_readback);
   if (v->histogram_readback) ID3D12Resource_Release(v->histogram_readback);
@@ -205,6 +208,8 @@ static VideoState *video_state(Dev *d) {
 }
 /* A queue of `type` (VIDEO_DECODE or VIDEO_PROCESS) with its list reset for recording. FALSE when Direct3D 12 refused one. */
 static BOOL video_queue_begin(Dev *d, VideoQueue *q, D3D12_COMMAND_LIST_TYPE type, REFIID list_iid) {
+  VideoState *v = d->video_state;
+  if (!v->order && FAILED(ID3D12Device_CreateFence(d->d12, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&v->order))) { v->order = NULL; return FALSE; }
   if (!q->queue) {
     const D3D12_COMMAND_QUEUE_DESC qd = {type, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, D3D12_COMMAND_QUEUE_FLAG_NONE, 0};
     if (FAILED(ID3D12Device_CreateCommandQueue(d->d12, &qd, &IID_ID3D12CommandQueue, (void **)&q->queue)) ||
@@ -219,12 +224,22 @@ static BOOL video_queue_begin(Dev *d, VideoQueue *q, D3D12_COMMAND_LIST_TYPE typ
   /* (the video lists' Reset takes the allocator only; both kinds have it in the same place) */
   return SUCCEEDED(((ID3D12VideoDecodeCommandList *)q->list)->lpVtbl->Reset((ID3D12VideoDecodeCommandList *)q->list, q->allocator));
 }
-/* Closes the list and runs it after what the immediate context recorded: that list is sent first, and the queue runs this one before it returns. */
+/* Closes the list and runs it in order with the immediate context, as Direct3D 11 has it: after what the context recorded (that list is sent first) and before
+ * what it records next. The queues are separate contexts of the kernel, which runs their work in the order its scheduler picks them, not the order it was sent
+ * in (ExecuteCommandLists only queues it): so the video queue waits for the device's queue to reach the fence's next value, and the device's queue waits for the
+ * video queue to reach the one after. (Without it a decode ran after the draw that sampled its picture, or before the clear recorded ahead of it.) What the CPU
+ * reads afterwards (Map) waits for the queued work that uses it in the kernel. */
 static void video_queue_run(Dev *d, VideoQueue *q) {
+  VideoState *v = d->video_state;
   ((ID3D12VideoDecodeCommandList *)q->list)->lpVtbl->Close((ID3D12VideoDecodeCommandList *)q->list);
   flush(d);
+  const UINT64 before = ++v->order_value, after = ++v->order_value;
+  ID3D12CommandQueue_Signal(d->queue, v->order, before);
+  ID3D12CommandQueue_Wait(q->queue, v->order, before);
   ID3D12CommandList *lists[1] = {q->list};
   ID3D12CommandQueue_ExecuteCommandLists(q->queue, 1, lists);
+  ID3D12CommandQueue_Signal(q->queue, v->order, after);
+  ID3D12CommandQueue_Wait(d->queue, v->order, after);
 }
 
 /* ---- gathered bytes ------------------------------------------------------------------------------------------------------------------------------------------------- */
