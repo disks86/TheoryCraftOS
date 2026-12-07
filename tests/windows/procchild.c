@@ -81,6 +81,34 @@ int main(int argc, char **argv) {
     if (!CreateProcessA(NULL, command, NULL, NULL, FALSE, flags, NULL, NULL, &si, &pi)) return GetLastError() == ERROR_ACCESS_DENIED ? 20 : GetLastError() == ERROR_NOT_ENOUGH_QUOTA ? 21 : 22;
     return 0;
   }
+  if (!strcmp(what, "orphan")) {      /* starts "orphanstart" and ends at once, so that child goes on without its parent */
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    char command[] = "procchild.exe orphanstart";
+    if (!CreateProcessA(NULL, command, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 2;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 0;
+  }
+  if (!strcmp(what, "orphanstart")) {      /* when "TcosOrphanGo" is set (its parent has ended by then), starts a process of its own; sets "TcosOrphanStarted" if that one ran */
+    HANDLE go = OpenEventA(SYNCHRONIZE, FALSE, "TcosOrphanGo"), done = OpenEventA(EVENT_MODIFY_STATE, FALSE, "TcosOrphanStarted");
+    if (!go || !done || WaitForSingleObject(go, 20000) != WAIT_OBJECT_0) return 3;
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    char command[] = "procchild.exe exit 3";
+    if (!CreateProcessA(NULL, command, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 4;
+    DWORD code = 0;
+    if (WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 3) SetEvent(done);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(go);
+    CloseHandle(done);
+    return 0;
+  }
   if (!strcmp(what, "memexpect")) {      /* the parent put "TCOSREMOTE" at 0x30000000 of this process before it ran; answer at 0x30000010 */
     volatile char *m = (volatile char *)0x30000000;
     if (memcmp((const void *)m, "TCOSREMOTE", 10) != 0) return 2;

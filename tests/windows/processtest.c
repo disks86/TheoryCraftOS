@@ -125,6 +125,17 @@ int main(void) {
     check(GetExitCodeProcess(children[i], &code) && code == (DWORD)(20 + i), "each has its own exit code");
     CloseHandle(children[i]);
   }
+
+  /* a process whose parent has ended starts one of its own (the kernel once waited for the orphan it was itself, holding its own lock: Heaven's launcher,
+     started by `cmd /c heaven.bat`, hung on RUN). The parent's record is reaped, and its child left as an orphan, when this process starts another one. */
+  HANDLE orphan_go = CreateEventA(NULL, TRUE, FALSE, "TcosOrphanGo"), orphan_done = CreateEventA(NULL, TRUE, FALSE, "TcosOrphanStarted");
+  check(orphan_go && orphan_done && run("procchild.exe orphan", NULL, NULL, NULL) == 0, "start a child that leaves a child of its own behind");
+  check(run("procchild.exe exit 0", NULL, NULL, NULL) == 0, "start another child once that one has ended");
+  if (orphan_go) SetEvent(orphan_go);
+  check(orphan_done && WaitForSingleObject(orphan_done, 30000) == WAIT_OBJECT_0, "the child whose parent ended starts a process, and it runs");
+  if (orphan_go) CloseHandle(orphan_go);
+  if (orphan_done) CloseHandle(orphan_done);
+
   printf("processtest: %d checks, %d failed\n", g_checks, g_failed);
   return g_failed;
 }

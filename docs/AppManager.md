@@ -217,9 +217,10 @@ Windows side:
     fixed on the way: the launcher's text (no `GetGlyphOutline`, docs/win32k/Gdi.md), `msvcr100.dll` folded into msvcrt.dll (docs/WindowsUserMode.md,
     *The C runtimes*), missing old-runtime exports and wrong `exp`/`pow` in msvcrt, `IsProcessorFeaturePresent` saying only SSE/SSE2, and
     `SetEnvironmentVariable("=C:")` refused (the C runtime's `_chdir` failed, and the engine quit with code 1), 14 GL texture units and the
-    missing GL 3.0-3.2 commands (docs/OpenGL.md). Open: when the launcher was started
-    by `cmd /c heaven.bat` and that cmd has ended, its RUN never reaches process creation (CreateProcessW does not return); started with
-    `cmd /c start /wait`, RUN works. Settings are driven in QEMU through QMP `input-send-event` (absolute coordinates); the launcher remembers
+    missing GL 3.0-3.2 commands (docs/OpenGL.md). Started by `cmd /c heaven.bat`
+    (the Start menu's way), the launcher outlives its cmd; its RUN hung in the kernel's process creation, which reaped the orphaned programs
+    and waited for the launcher itself, an orphan, while holding its lock. Orphans still running are no longer waited for there, and RUN
+    starts `heaven.exe` (`processtest.c` checks an orphan starting a process). Settings are driven in QEMU through QMP `input-send-event` (absolute coordinates); the launcher remembers
     "Agree" in its local storage.
 
   - `KeePassXCTeam.KeePassXC` (a Windows Installer package, 69 MB, an LZX cabinet): installed by this system's own engine, "KeePassXC (Windows)"

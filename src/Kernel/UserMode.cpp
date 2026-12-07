@@ -1473,7 +1473,14 @@ static void reap_orphans() {
   uint32_t count = 0;
   {
     ScopedMutex hold(g_orphans_mutex);
-    for (Task::Child* o = g_orphans; o && count < kBatch; o = o->next) if (!o->busy) { o->busy = true; batch[count++] = o; }
+    // Only an orphan that never ran, or whose threads have all reached their end, can be reaped. One still running is left alone without taking its lock:
+    // the caller holds its own program's lock and may be that orphan (a program whose parent has ended starting a child of its own: Heaven's launcher,
+    // started by `cmd /c heaven.bat`), or another orphan doing the same may hold its lock and wait for the caller's.
+    for (Task::Child* o = g_orphans; o && count < kBatch; o = o->next) {
+      if (o->busy || (o->started && __atomic_load_n(&o->task->running_threads, __ATOMIC_ACQUIRE) != 0)) continue;
+      o->busy = true;
+      batch[count++] = o;
+    }
   }
   for (uint32_t i = 0; i < count; ++i) {
     Task::Child* c = batch[i];
