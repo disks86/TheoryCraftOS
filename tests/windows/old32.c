@@ -20,6 +20,9 @@
  * (docs/Wow64.md). Such a program finds its standard streams by itself: stdout is 32 bytes after what __p__iob() gives it, stderr 64. Everything it
  * prints goes through that, so the lines the test looks for are themselves the first check. Ends with exit code 42 if every check passed.
  *   i686-w64-mingw32-gcc -O1 -mcrtdll=msvcrt-os -o old32.exe tests/windows/old32.c */
+/* printf and fprintf are msvcrt.dll's: newer mingw-w64 turns on its own C99 printf by default (__USE_MINGW_ANSI_STDIO 1), which is linked into the
+ * program and would leave msvcrt.dll's untested. */
+#define __USE_MINGW_ANSI_STDIO 0
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
