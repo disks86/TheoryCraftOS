@@ -70,13 +70,18 @@ i686-w64-mingw32-gcc -O1 -o "$work/d3d9test.exe" tests/windows/d3d9test.c -ld3d9
 i686-w64-mingw32-gcc -O1 -o "$work/d3d8test.exe" tests/windows/d3d8test.c -ld3d8 -luser32
 i686-w64-mingw32-gcc -O1 -o "$work/ddrawtest.exe" tests/windows/ddrawtest.c -lddraw -lgdi32 -luser32
 i686-w64-mingw32-gcc -O1 -o "$work/d3dimtest.exe" tests/windows/d3dimtest.c -lddraw -ldxguid -luuid -lgdi32 -luser32
-# (com32's interfaces: the type library is a resource of the program, the header and the identifiers are generated)
-widl -m32 -I /usr/include/wine/windows -t -T "$work/com32.tlb" -h -H "$work/com32_h.h" -u -U "$work/com32_i.c" tests/windows/com32.idl
+# (com32's interfaces: the type library is a resource of the program, the header and the identifiers are generated. WIDL= names the IDL compiler;
+# without it, widl or the mingw-w64 one. The IDL files it imports are Wine's, in tests/windows/wine/include, and the stdole2.tlb its library
+# imports is made from Wine's stdole2.idl there: a mingw-w64 widl has none of its own.)
+widl=${WIDL:-$(command -v widl || command -v x86_64-w64-mingw32-widl || command -v i686-w64-mingw32-widl || echo widl)}
+"$widl" -m32 -I tests/windows/wine/include -t -o "$work/stdole2.tlb" tests/windows/wine/include/stdole2.idl
+"$widl" -m32 -I tests/windows/wine/include -L "$work" -t -T "$work/com32.tlb" -h -H "$work/com32_h.h" -u -U "$work/com32_i.c" tests/windows/com32.idl
 (cd "$work" && echo '1 TYPELIB "com32.tlb"' | i686-w64-mingw32-windres -o com32res.o)
 i686-w64-mingw32-gcc -O1 -I "$work" -o "$work/com32.exe" tests/windows/com32.c "$work/com32_i.c" "$work/com32res.o" -lole32 -loleaut32 -ladvapi32 -lshell32 -luuid
 if command -v x86_64-w64-mingw32-gcc >/dev/null; then
   mkdir -p "$work/64"
-  widl -m64 -I /usr/include/wine/windows -t -T "$work/64/com32.tlb" -h -H "$work/64/com32_h.h" -u -U "$work/64/com32_i.c" tests/windows/com32.idl
+  "$widl" -m64 -I tests/windows/wine/include -t -o "$work/64/stdole2.tlb" tests/windows/wine/include/stdole2.idl
+  "$widl" -m64 -I tests/windows/wine/include -L "$work/64" -t -T "$work/64/com32.tlb" -h -H "$work/64/com32_h.h" -u -U "$work/64/com32_i.c" tests/windows/com32.idl
   (cd "$work/64" && echo '1 TYPELIB "com32.tlb"' | x86_64-w64-mingw32-windres -o com32res.o)
   x86_64-w64-mingw32-gcc -O1 -I "$work/64" -o "$work/com64.exe" tests/windows/com32.c "$work/64/com32_i.c" "$work/64/com32res.o" -lole32 -loleaut32 -ladvapi32 -lshell32 -luuid
 fi
