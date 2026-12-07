@@ -119,6 +119,16 @@ constexpr bool debug_service_is_silent(uint64_t service) { return service == 1 |
 // KiUserExceptionDispatcher. False if the stack cannot take them (the program has run out of stack: it ends).
 bool dispatch_exception(Process& process, const X86Context& at, const ExceptionInfo& info, uint64_t dispatcher, X86Context* entry);
 
+// A user APC the kernel delivers, as Windows' KiInitializeUserApc does: the routine, its three arguments and the QUEUE_USER_APC_FLAGS it was queued with
+// (QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC 1, QUEUE_USER_APC_CALLBACK_DATA_CONTEXT 0x10000: the second argument becomes the APC_CALLBACK_DATA of the frame).
+struct UserApc { uint64_t routine = 0, a1 = 0, a2 = 0, a3 = 0; uint32_t flags = 0; };
+// Pushes the frame that ntdll's KiUserApcDispatcher finds at its stack pointer on the thread's stack below `at` - the registers the thread goes on from once the
+// APC has run - and sets up `*entry` to enter `dispatcher` there. The frame is Windows': for a 64-bit thread the CONTEXT (P1Home..P3Home the arguments, P4Home
+// the routine), its CONTEXT_EX at 0x4D0, the KCONTINUE_ARGUMENT for NtContinueEx at 0x4F0 (TEST_ALERT | DELIVER_APC after a normal APC, DELIVER_APC after a
+// special one), the APC_CALLBACK_DATA at 0x510 and the machine frame at 0x530 (0x560 bytes); for a 32-bit thread the routine, the three arguments and the TestAlert
+// for NtContinue, the CONTEXT at 0x14, its CONTEXT_EX at 0x2E0 and the APC_CALLBACK_DATA at 0x2F8 (0x308 bytes). False if the stack cannot take the frame.
+bool dispatch_user_apc(Process& process, const X86Context& at, const UserApc& apc, uint64_t dispatcher, X86Context* entry);
+
 // NtContinue: loads what the CONTEXT at `address` (in the program's memory) holds, according to its ContextFlags, into `*context`. The values are made safe first (a
 // program can ask for its own registers, not for the kernel's: canonical addresses, no privileged flags, only the usable bits of MXCSR). False if the CONTEXT cannot be
 // read or is not an x64 one.

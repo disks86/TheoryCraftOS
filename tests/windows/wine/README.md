@@ -102,15 +102,14 @@ Checks that failed (Wine commit f343ca6), before the implementation of the libra
 | d3d11 d3d11 (after the Direct3D 10 work) | 41, then the crash at the depth view arrays | 7 (a child process, three texture formats), then a crash at a buffer's render target view (d3d11.c:4398) |
 
 The whole ntdll suite (28 tests, 2026-12-07, after the exception pass): every test runs to the end. 0 failed checks in every test except:
-- exception 8 (23 before the exception pass; the ProcessInstrumentationCallback test now runs to its end and reaches 3 more):
-  - 6108, 6109: an alertable wait's APC comes through KiUserApcDispatcher from ntdll (NtDequeueApc, then a jump), not from the kernel, so the instrumentation
-    callback sees the wait's return and NtDequeueApc instead of one entry into KiUserApcDispatcher. Needs the kernel to deliver user APCs.
+- exception 6 (23 before the exception pass, 8 before the kernel delivered user APCs; the ProcessInstrumentationCallback test now runs to its end):
   - 6154, 6232-6236: win32k user callbacks. user32 calls window procedures itself; the kernel never enters KiUserCallbackDispatcher (NtCallbackReturn says
     STATUS_NO_CALLBACK_ACTIVE), so DestroyWindow has no callback for the instrumentation callback to see, and the registers above a window procedure are
     the caller's rather than the zeroed ones of a kernel callback.
   - Fixed in the pass: 3907 (9: mingw's startup filter continued EXCEPTION_INVALID_HANDLE - the tests now link a filter that passes every exception on, as
     Wine's winecrt0 has; and kernel32's top-level filter is no longer ntdll's), 9710 (8: OutputDebugStringA falls back to a DBWIN monitor or DbgPrint,
-    which raises the second DBG_PRINTEXCEPTION_C in a debugged process), 6006 (ProcessInstrumentationCallback, with threads starting in LdrInitializeThunk).
+    which raises the second DBG_PRINTEXCEPTION_C in a debugged process), 6006 (ProcessInstrumentationCallback, with threads starting in LdrInitializeThunk),
+    6108 and 6109 (the kernel delivers user APCs through KiUserApcDispatcher, as Windows does: the callback sees one entry into it).
 - file 4 (7454-7472): mapping and resizing a SEC_RESERVE section.
 - rtl 2:
   - 3464: wintrust does not import crypt32.

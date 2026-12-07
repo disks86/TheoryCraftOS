@@ -38,15 +38,8 @@ typedef struct { BYTE VersionFlags, SizeOfProlog, CountOfCodes, FrameRegOffset; 
 typedef EXCEPTION_DISPOSITION (*LANGUAGE_HANDLER)(EXCEPTION_RECORD *, PVOID, CONTEXT *, DISPATCHER_CONTEXT *);
 typedef LONG (NTAPI *VECTORED_HANDLER)(PEXCEPTION_POINTERS);
 
-/* NtContinue(Context, TestAlert): the stub is a wrapped one - with TestAlert the APCs queued for the thread run first (as NtTestAlert), then the kernel loads the
- * CONTEXT. */
-NT_SERVICE_RAW(NtContinue);
-NT_SERVICE_WRAPPED(NtContinue);
-NTSTATUS NTAPI RawNtContinue(CONTEXT *, BOOLEAN);
-NTSTATUS NTAPI TcosWrappedNtContinue(CONTEXT *context, BOOLEAN test_alert) {
-  if (test_alert) run_apcs();
-  return RawNtContinue(context, FALSE);
-}
+/* NtContinue(Context, TestAlert): the kernel loads the CONTEXT; with TestAlert it delivers the thread's user APCs from there first (KiUserApcDispatcher). */
+NT_SERVICE(NtContinue);
 /* (RawNtRaiseException: the raw stub inside the wrapped NtRaiseException, see NT_SERVICE_WRAPPED) */
 IMPORT NTSTATUS NTAPI NtContinue(CONTEXT *, BOOLEAN);
 IMPORT NTSTATUS NTAPI RawNtRaiseException(EXCEPTION_RECORD *, CONTEXT *, BOOLEAN);

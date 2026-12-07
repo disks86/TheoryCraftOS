@@ -118,21 +118,6 @@ TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtReadVirtualMemoryEx)(HAND
   if (flags & ~1u) return STATUS_INVALID_PARAMETER;
   return NtReadVirtualMemory(process, base, buffer, size, read);
 }
-/* NtContinueEx(PCONTEXT, PVOID Argument): the argument is a BOOLEAN for the test alert, or (when it is a pointer) a KCONTINUE_ARGUMENT - {KCONTINUE_TYPE ContinueType;
- * ULONG ContinueFlags; ULONGLONG Reserved[2]} - whose ContinueFlags (the second ULONG) hold KCONTINUE_FLAG_TEST_ALERT (1: the APCs that wait run first) and
- * KCONTINUE_FLAG_DELIVER_APC (2: the special user APCs that wait do). */
-TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtContinueEx)(PVOID context, PVOID argument) {
-  BOOLEAN test_alert = FALSE, deliver_special = FALSE;
-  if ((ULONG_PTR)argument > 0xFF) {
-    const ULONG flags = ((const ULONG *)argument)[1];
-    test_alert = (flags & 1) != 0;
-    deliver_special = (flags & 2) != 0;
-  } else {
-    test_alert = argument != NULL;
-  }
-  if (deliver_special && !test_alert) deliver_apcs(TRUE);
-  return NtContinue((CONTEXT *)context, test_alert);
-}
 TCOS_WRAPPED_EXPORT NTSTATUS NTAPI TCOS_WRAPPED_NAME(NtCreateDirectoryObjectEx)(PHANDLE handle, ULONG access, POBJECT_ATTRIBUTES attributes, HANDLE shadow, ULONG flags) {
   (void)shadow; (void)flags;
   return NtCreateDirectoryObject(handle, access, attributes);

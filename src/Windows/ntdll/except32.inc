@@ -61,8 +61,7 @@ static BOOL debugger_handled(EXCEPTION_RECORD *record, CONTEXT *context, BOOLEAN
 
 /* ---- the services that take a CONTEXT: the kernel reads and writes the i386 layout for a 32-bit program (src/Process/WindowsException.cpp) ---------- */
 EXPORT NTSTATUS NTAPI NtContinue(CONTEXT *context, BOOLEAN test_alert) {
-  if (test_alert) run_apcs();      /* (TestAlert: the APCs queued for the thread run first, as NtTestAlert) */
-  const ULONG64 v[4] = {WOW_POINTER(context), 0, 0, 0};
+  const ULONG64 v[4] = {WOW_POINTER(context), test_alert, 0, 0};      /* (TestAlert: the kernel delivers the thread's APCs from the CONTEXT first) */
   return wow_service(NT_SERVICE_NtContinue, v);
 }
 EXPORT NTSTATUS NTAPI NtGetContextThread(HANDLE thread, CONTEXT *context) {

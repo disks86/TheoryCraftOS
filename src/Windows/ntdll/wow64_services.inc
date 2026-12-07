@@ -127,6 +127,14 @@ EXPORT NTSTATUS NTAPI NtConnectSocket(HANDLE a0, const void * a1, ULONG a2) {
   return status;
 }
 EXPORT NTSTATUS NTAPI ZwConnectSocket(HANDLE a0, const void * a1, ULONG a2) { return NtConnectSocket(a0, a1, a2); }
+EXPORT NTSTATUS NTAPI NtContinueEx(CONTEXT * a0, PVOID a1) {
+  ULONG64 v[4] = {0};
+  v[0] = (ULONG64)(ULONG_PTR)a0;
+  v[1] = (ULONG64)(ULONG_PTR)a1;
+  const NTSTATUS status = (NTSTATUS)wow_service(NT_SERVICE_NtContinueEx, v);
+  return status;
+}
+EXPORT NTSTATUS NTAPI ZwContinueEx(CONTEXT * a0, PVOID a1) { return NtContinueEx(a0, a1); }
 EXPORT NTSTATUS NTAPI NtCreateChangeNotification(POBJECT_ATTRIBUTES a0, ULONG a1, ULONG a2, PHANDLE a3) {
   ULONG64 v[4] = {0};
   WOW_OBJECT_ATTRIBUTES o0;
@@ -402,13 +410,14 @@ EXPORT NTSTATUS NTAPI NtDebugContinue(HANDLE a0, PVOID a1, NTSTATUS a2) {
   return status;
 }
 EXPORT NTSTATUS NTAPI ZwDebugContinue(HANDLE a0, PVOID a1, NTSTATUS a2) { return NtDebugContinue(a0, a1, a2); }
-NTSTATUS NTAPI RawNtDelayExecution(BOOLEAN a0, PLARGE_INTEGER a1) {
+EXPORT NTSTATUS NTAPI NtDelayExecution(BOOLEAN a0, PLARGE_INTEGER a1) {
   ULONG64 v[4] = {0};
   v[0] = (ULONG64)(ULONG_PTR)a0;
   v[1] = (ULONG64)(ULONG_PTR)a1;
   const NTSTATUS status = (NTSTATUS)wow_service(NT_SERVICE_NtDelayExecution, v);
   return status;
 }
+EXPORT NTSTATUS NTAPI ZwDelayExecution(BOOLEAN a0, PLARGE_INTEGER a1) { return NtDelayExecution(a0, a1); }
 EXPORT NTSTATUS NTAPI NtDeleteFile(POBJECT_ATTRIBUTES a0) {
   ULONG64 v[4] = {0};
   WOW_OBJECT_ATTRIBUTES o0;
@@ -433,14 +442,6 @@ EXPORT NTSTATUS NTAPI NtDeleteValueKey(HANDLE a0, PUNICODE_STRING a1) {
   return status;
 }
 EXPORT NTSTATUS NTAPI ZwDeleteValueKey(HANDLE a0, PUNICODE_STRING a1) { return NtDeleteValueKey(a0, a1); }
-EXPORT NTSTATUS NTAPI NtDequeueApc(ULONG64 * a0, ULONG a1) {
-  ULONG64 v[4] = {0};
-  v[0] = (ULONG64)(ULONG_PTR)a0;
-  v[1] = (ULONG64)(ULONG_PTR)a1;
-  const NTSTATUS status = (NTSTATUS)wow_service(NT_SERVICE_NtDequeueApc, v);
-  return status;
-}
-EXPORT NTSTATUS NTAPI ZwDequeueApc(ULONG64 * a0, ULONG a1) { return NtDequeueApc(a0, a1); }
 EXPORT NTSTATUS NTAPI NtDuplicateObject(HANDLE a0, HANDLE a1, HANDLE a2, PHANDLE a3, ULONG a4, ULONG a5, ULONG a6) {
   ULONG64 v[7] = {0};
   v[0] = WOW_HANDLE(a0);
@@ -1012,7 +1013,7 @@ EXPORT NTSTATUS NTAPI NtQueueApcThread(HANDLE a0, PVOID a1, ULONG_PTR a2, ULONG_
   return status;
 }
 EXPORT NTSTATUS NTAPI ZwQueueApcThread(HANDLE a0, PVOID a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4) { return NtQueueApcThread(a0, a1, a2, a3, a4); }
-NTSTATUS NTAPI RawNtQueueApcThreadEx(HANDLE a0, HANDLE a1, PVOID a2, ULONG_PTR a3, ULONG_PTR a4, ULONG_PTR a5) {
+EXPORT NTSTATUS NTAPI NtQueueApcThreadEx(HANDLE a0, HANDLE a1, PVOID a2, ULONG_PTR a3, ULONG_PTR a4, ULONG_PTR a5) {
   ULONG64 v[6] = {0};
   v[0] = WOW_HANDLE(a0);
   v[1] = WOW_HANDLE(a1);
@@ -1023,7 +1024,8 @@ NTSTATUS NTAPI RawNtQueueApcThreadEx(HANDLE a0, HANDLE a1, PVOID a2, ULONG_PTR a
   const NTSTATUS status = (NTSTATUS)wow_service(NT_SERVICE_NtQueueApcThreadEx, v);
   return status;
 }
-NTSTATUS NTAPI RawNtQueueApcThreadEx2(HANDLE a0, HANDLE a1, ULONG a2, PVOID a3, ULONG_PTR a4, ULONG_PTR a5, ULONG_PTR a6) {
+EXPORT NTSTATUS NTAPI ZwQueueApcThreadEx(HANDLE a0, HANDLE a1, PVOID a2, ULONG_PTR a3, ULONG_PTR a4, ULONG_PTR a5) { return NtQueueApcThreadEx(a0, a1, a2, a3, a4, a5); }
+EXPORT NTSTATUS NTAPI NtQueueApcThreadEx2(HANDLE a0, HANDLE a1, ULONG a2, PVOID a3, ULONG_PTR a4, ULONG_PTR a5, ULONG_PTR a6) {
   ULONG64 v[7] = {0};
   v[0] = WOW_HANDLE(a0);
   v[1] = WOW_HANDLE(a1);
@@ -1035,6 +1037,7 @@ NTSTATUS NTAPI RawNtQueueApcThreadEx2(HANDLE a0, HANDLE a1, ULONG a2, PVOID a3, 
   const NTSTATUS status = (NTSTATUS)wow_service(NT_SERVICE_NtQueueApcThreadEx2, v);
   return status;
 }
+EXPORT NTSTATUS NTAPI ZwQueueApcThreadEx2(HANDLE a0, HANDLE a1, ULONG a2, PVOID a3, ULONG_PTR a4, ULONG_PTR a5, ULONG_PTR a6) { return NtQueueApcThreadEx2(a0, a1, a2, a3, a4, a5, a6); }
 NTSTATUS NTAPI RawNtReadFile(HANDLE a0, HANDLE a1, PVOID a2, PVOID a3, PIO_STATUS_BLOCK a4, PVOID a5, ULONG a6, PLARGE_INTEGER a7, PULONG a8) {
   ULONG64 v[9] = {0};
   v[0] = WOW_HANDLE(a0);
@@ -1117,7 +1120,7 @@ EXPORT NTSTATUS NTAPI NtRemoveIoCompletion(HANDLE a0, ULONG_PTR * a1, ULONG_PTR 
   return status;
 }
 EXPORT NTSTATUS NTAPI ZwRemoveIoCompletion(HANDLE a0, ULONG_PTR * a1, ULONG_PTR * a2, PIO_STATUS_BLOCK a3, PLARGE_INTEGER a4) { return NtRemoveIoCompletion(a0, a1, a2, a3, a4); }
-NTSTATUS NTAPI RawNtRemoveIoCompletionEx(HANDLE a0, PVOID a1, ULONG a2, PULONG a3, PLARGE_INTEGER a4, BOOLEAN a5) {
+EXPORT NTSTATUS NTAPI NtRemoveIoCompletionEx(HANDLE a0, PVOID a1, ULONG a2, PULONG a3, PLARGE_INTEGER a4, BOOLEAN a5) {
   ULONG64 v[6] = {0};
   v[0] = WOW_HANDLE(a0);
   v[1] = (ULONG64)(ULONG_PTR)a1;
@@ -1128,6 +1131,7 @@ NTSTATUS NTAPI RawNtRemoveIoCompletionEx(HANDLE a0, PVOID a1, ULONG a2, PULONG a
   const NTSTATUS status = (NTSTATUS)wow_service(NT_SERVICE_NtRemoveIoCompletionEx, v);
   return status;
 }
+EXPORT NTSTATUS NTAPI ZwRemoveIoCompletionEx(HANDLE a0, PVOID a1, ULONG a2, PULONG a3, PLARGE_INTEGER a4, BOOLEAN a5) { return NtRemoveIoCompletionEx(a0, a1, a2, a3, a4, a5); }
 EXPORT NTSTATUS NTAPI NtRemoveProcessDebug(HANDLE a0, HANDLE a1) {
   ULONG64 v[4] = {0};
   v[0] = WOW_HANDLE(a0);
@@ -1337,7 +1341,7 @@ EXPORT NTSTATUS NTAPI NtShutdownSystem(ULONG a0) {
   return status;
 }
 EXPORT NTSTATUS NTAPI ZwShutdownSystem(ULONG a0) { return NtShutdownSystem(a0); }
-NTSTATUS NTAPI RawNtSignalAndWaitForSingleObject(HANDLE a0, HANDLE a1, BOOLEAN a2, PLARGE_INTEGER a3) {
+EXPORT NTSTATUS NTAPI NtSignalAndWaitForSingleObject(HANDLE a0, HANDLE a1, BOOLEAN a2, PLARGE_INTEGER a3) {
   ULONG64 v[4] = {0};
   v[0] = WOW_HANDLE(a0);
   v[1] = WOW_HANDLE(a1);
@@ -1346,6 +1350,7 @@ NTSTATUS NTAPI RawNtSignalAndWaitForSingleObject(HANDLE a0, HANDLE a1, BOOLEAN a
   const NTSTATUS status = (NTSTATUS)wow_service(NT_SERVICE_NtSignalAndWaitForSingleObject, v);
   return status;
 }
+EXPORT NTSTATUS NTAPI ZwSignalAndWaitForSingleObject(HANDLE a0, HANDLE a1, BOOLEAN a2, PLARGE_INTEGER a3) { return NtSignalAndWaitForSingleObject(a0, a1, a2, a3); }
 EXPORT LONG NTAPI NtSocketControl(HANDLE a0, ULONG a1, PVOID a2, ULONG a3, PVOID a4, ULONG a5) {
   ULONG64 v[6] = {0};
   v[0] = WOW_HANDLE(a0);
@@ -1481,6 +1486,12 @@ EXPORT NTSTATUS NTAPI NtTerminateThread(HANDLE a0, NTSTATUS a1) {
   return status;
 }
 EXPORT NTSTATUS NTAPI ZwTerminateThread(HANDLE a0, NTSTATUS a1) { return NtTerminateThread(a0, a1); }
+EXPORT NTSTATUS NTAPI NtTestAlert(void) {
+  ULONG64 v[4] = {0};
+  const NTSTATUS status = (NTSTATUS)wow_service(NT_SERVICE_NtTestAlert, v);
+  return status;
+}
+EXPORT NTSTATUS NTAPI ZwTestAlert(void) { return NtTestAlert(); }
 EXPORT NTSTATUS NTAPI NtUnloadKey(POBJECT_ATTRIBUTES a0) {
   ULONG64 v[4] = {0};
   WOW_OBJECT_ATTRIBUTES o0;

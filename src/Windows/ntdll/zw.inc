@@ -170,7 +170,6 @@ ZW_SERVICE(NtDeletePrivateNamespace, ZwDeletePrivateNamespace);
 ZW_SERVICE(NtDeleteValueKey, ZwDeleteValueKey);
 ZW_SERVICE(NtDeleteWnfStateData, ZwDeleteWnfStateData);
 ZW_SERVICE(NtDeleteWnfStateName, ZwDeleteWnfStateName);
-ZW_SERVICE(NtDequeueApc, ZwDequeueApc);
 ZW_SERVICE(NtDeviceIoControlFile, ZwDeviceIoControlFile);
 ZW_SERVICE(NtDirectGraphicsCall, ZwDirectGraphicsCall);
 ZW_SERVICE(NtDisableLastKnownGood, ZwDisableLastKnownGood);

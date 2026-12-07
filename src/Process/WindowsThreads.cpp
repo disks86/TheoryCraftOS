@@ -371,6 +371,10 @@ uint32_t nt_create_thread_ex(Process& p, const SyscallRequest& r) {
 void end_thread(Process& p, Process::ThreadRecord& record, uint32_t code) {
   record.finished = true;
   record.exit_code = code;
+  // The APCs still queued for it are never delivered (their reserve objects can be used again), as on Windows.
+  for (uint32_t i = 0; i < record.apc_count; ++i) if (record.apcs[i].reserve) reserve_give_back(record.apcs[i].reserve);
+  record.apc_count = 0;
+  Process::note_special_apcs(record);
   token_thread_ended(record.id);      // (its impersonation token goes with it)
   if (record.region_size && p.address_space()) {
     // (the region is the stack, then the TEB and the TLS block: the stack of a thread that became a fiber may be switched to later, so only what follows it goes)
@@ -721,6 +725,8 @@ uint32_t nt_queue_apc_thread_ex(Process& p, const SyscallRequest& r, bool with_f
   constexpr uint64_t kKnownFlags = Process::ThreadRecord::kApcSpecial | Process::ThreadRecord::kApcCallbackDataContext;
   if (flags & ~kKnownFlags) [[unlikely]] return 0xC00000EFu;      // STATUS_INVALID_PARAMETER_3
   if (!with_flags && r.args[1] == 1) flags = Process::ThreadRecord::kApcSpecial;
+  // A special user APC interrupts the thread wherever it is in user mode, which a 32-bit (WoW64) thread cannot take on Windows: STATUS_NOT_SUPPORTED.
+  if ((flags & Process::ThreadRecord::kApcSpecial) && p.arch() == UserArch::X86_32) [[unlikely]] return 0xC00000BBu;
   Process::ThreadRecord* record = thread_of(p, r.args[0]);
   if (!record) return kInvalidHandle;
   const uint64_t reserve_handle = r.args[1];
@@ -740,23 +746,43 @@ uint32_t nt_queue_apc_thread_ex(Process& p, const SyscallRequest& r, bool with_f
   return kSuccess;
 }
 
-// NtDequeueApc(PVOID Out, ULONG SpecialOnly): takes the APC that runs next for the calling thread - the oldest special user APC, else the oldest (with SpecialOnly, only a
-// special one): five 64-bit numbers (routine, argument 1, 2, 3, the QUEUE_USER_APC_FLAGS it was queued with). STATUS_NO_MORE_ENTRIES if there is none. ntdll delivers
-// the APCs it takes through KiUserApcDispatcher: after an alertable wait, in NtTestAlert, and a special one queued to the calling thread at once.
-uint32_t nt_dequeue_apc(Process& p, const SyscallRequest& r) {
+// NtTestAlert(): STATUS_ALERTED if the calling thread was alerted (NtAlertThread), which the call takes, else STATUS_SUCCESS; the user APCs queued for it are
+// delivered as the call returns (see deliver_user_apc), as Windows' KeTestAlertThread arranges.
+uint32_t nt_test_alert(Process& p, const SyscallRequest&) {
   Process::ThreadRecord* record = thread_of(p, kCurrentThread);
   if (!record) [[unlikely]] return kInvalidHandle;
+  const bool alerted = record->alert_pending;
+  record->alert_pending = false;
+  if (record->apc_count > 0) p.request_user_apcs();
+  return alerted ? kAlerted : kSuccess;
+}
+
+// A user APC for the calling thread as it goes back to user mode, as Windows' kernel delivers one (KiDeliverApc, KiInitializeUserApc): the oldest special user APC,
+// else - with `any` - the oldest one. The thread enters ntdll's KiUserApcDispatcher with the frame dispatch_user_apc writes on its stack, and comes back to `*at`
+// when the dispatcher's NtContinue(Ex) loads the CONTEXT there; with its TestAlert the next one is delivered from that call. One that has no routine only ended the
+// wait it was queued in: it is dropped. `after_wait`: an alertable wait ended with STATUS_USER_APC, which becomes STATUS_SUCCESS if no APC with a routine was
+// waiting. True if `*at` is now the entry into KiUserApcDispatcher.
+bool deliver_user_apc(Process& p, uint64_t thread_id, X86Context* at, bool any, bool after_wait) {
+  constexpr uint32_t kUserApc = 0xC0;      // STATUS_USER_APC
+  Process::ThreadRecord* record = p.find_thread(thread_id);
+  if (!record || p.apc_dispatcher() == 0) [[unlikely]] return false;
   Process::ThreadRecord::Apc apc;
-  if (!Process::take_apc(*record, &apc, (r.args[1] & 0xFFFFFFFFu) != 0)) return 0x8000001Au;
-  uint8_t out[40];
-  const uint64_t values[5] = {apc.routine, apc.a1, apc.a2, apc.a3, apc.flags};
-  for (uint32_t v = 0; v < 5; ++v) for (uint32_t b = 0; b < 8; ++b) out[v * 8 + b] = uint8_t(values[v] >> (8 * b));
-  if (!p.write_user(r.args[0], ConstByteView(out, 40))) [[unlikely]] {
-    Process::untake_apc(*record, apc);      // (it stays queued, where it was)
-    return kAccessViolation;
+  while (Process::take_apc(*record, &apc, !any)) {
+    if (apc.routine == 0) {
+      if (apc.reserve) reserve_give_back(apc.reserve);
+      continue;
+    }
+    X86Context entry;
+    if (!dispatch_user_apc(p, *at, UserApc{apc.routine, apc.a1, apc.a2, apc.a3, apc.flags}, p.apc_dispatcher(), &entry)) [[unlikely]] {
+      Process::untake_apc(*record, apc);      // (no stack for the frame: it stays queued)
+      return false;
+    }
+    if (apc.reserve) reserve_give_back(apc.reserve);
+    *at = entry;
+    return true;
   }
-  if (apc.reserve) reserve_give_back(apc.reserve);
-  return kSuccess;
+  if (after_wait && uint32_t(at->gpr[X86Context::kRax]) == kUserApc) at->gpr[X86Context::kRax] = kSuccess;
+  return false;
 }
 
 // NtOpenThread(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PCLIENT_ID): a thread of this process by its id.

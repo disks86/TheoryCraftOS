@@ -183,8 +183,15 @@ msvcrt (48 in the 64-bit one), and one that `fopen` makes is followed by a criti
   service, and the classes of `NtSetInformationFile` that name a file - a rename or a hard link carries a handle before the name - or a
   completion port). An I/O status
   block is the one structure the kernel writes in the caller's layout, because it may be written long after the call.
-- **Start-up**: `RtlUserThreadStart` first makes the 32-bit PEB, process parameters and loader lists from the 64-bit ones the kernel wrote
-  (`wow64_start_process`), then goes on as in a 64-bit program. A later thread's `TcosThreadStart` points its 32-bit TEB at that PEB.
+- **Start-up**: every thread enters the 32-bit ntdll's `LdrInitializeThunk(CONTEXT *, ntdll base)` first, with the `CONTEXT` of its start below
+  its stack (Kernel/UserMode.cpp, `enter_thread_initializer`); it goes on with `NtContinue(context, TRUE)`, so APCs queued before the thread ran
+  are delivered before its start routine. `RtlUserThreadStart` first makes the 32-bit PEB, process parameters and loader lists from the 64-bit
+  ones the kernel wrote (`wow64_start_process`), then goes on as in a 64-bit program. A later thread's `TcosThreadStart` points its 32-bit TEB at
+  that PEB.
+- **User APCs**: the kernel delivers them as on Windows, into the 32-bit ntdll's `KiUserApcDispatcher`, with Windows' i386 frame on the stack: the
+  routine, its three arguments, the TestAlert for `NtContinue`, the i386 `CONTEXT` the thread goes on from, its `CONTEXT_EX` and the
+  `APC_CALLBACK_DATA` (src/Process/WindowsException.cpp, `dispatch_user_apc`). Special user APCs are refused with `STATUS_NOT_SUPPORTED`, as
+  Windows refuses them to a WoW64 thread.
 - The functions are exported by their plain names (`--kill-at`); a library that imports them links against an import library made from the
   decorated names (`dlltool -k`).
 - **Exceptions** (src/Windows/ntdll/except32.inc) are the i386 mechanism, which is not the x64 one: a function with a handler links a record on its

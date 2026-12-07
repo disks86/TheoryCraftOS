@@ -631,7 +631,9 @@ IMPORT NTSTATUS NTAPI NtFsControlFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_B
 IMPORT NTSTATUS NTAPI RtlTcosFsControlFileBlocking(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK, ULONG, PVOID, ULONG, PVOID, ULONG);      /* (NtFsControlFile that waits in the kernel even on a handle opened for overlapped calls) */
 typedef BOOLEAN *PBOOLEAN;
 IMPORT NTSTATUS NTAPI NtQueueApcThread(HANDLE, PVOID, ULONG_PTR, ULONG_PTR, ULONG_PTR);
-IMPORT NTSTATUS NTAPI NtDequeueApc(ULONG64 *, ULONG);      /* (the system's own: routine, arguments, flags of the APC that runs next; ULONG: special ones only) */
+IMPORT NTSTATUS NTAPI NtQueueApcThreadEx(HANDLE, HANDLE, PVOID, ULONG_PTR, ULONG_PTR, ULONG_PTR);      /* (the second: a reserve object, or 1 for a special APC) */
+IMPORT NTSTATUS NTAPI NtQueueApcThreadEx2(HANDLE, HANDLE, ULONG, PVOID, ULONG_PTR, ULONG_PTR, ULONG_PTR);      /* (ULONG: QUEUE_USER_APC_FLAGS) */
+IMPORT NTSTATUS NTAPI NtContinueEx(CONTEXT *, PVOID);      /* (PVOID: a KCONTINUE_ARGUMENT, or a BOOLEAN TestAlert) */
 IMPORT NTSTATUS NTAPI NtTestAlert(void);
 IMPORT NTSTATUS NTAPI NtSignalAndWaitForSingleObject(HANDLE, HANDLE, BOOLEAN, PLARGE_INTEGER);
 IMPORT NTSTATUS NTAPI NtCreateTimer(PHANDLE, ULONG, POBJECT_ATTRIBUTES, ULONG);

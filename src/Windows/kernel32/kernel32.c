@@ -1842,13 +1842,13 @@ EXPORT DWORD WINAPI QueueUserAPC(void (WINAPI *function)(ULONG_PTR), HANDLE thre
   if (!NT_SUCCESS(status)) { fail_nt(status); return 0; }
   return 1;
 }
-/* QueueUserAPC2: flags 0 is QueueUserAPC; 1 (special user APC) runs in the thread at once - here, in the calling thread, when that is the target, and otherwise as an ordinary one. */
-EXPORT DWORD WINAPI GetThreadId(HANDLE thread);
-EXPORT DWORD WINAPI GetCurrentThreadId(void);
+/* QueueUserAPC2: NtQueueApcThreadEx2 with the QUEUE_USER_APC_FLAGS - QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC (1: the kernel delivers it at the thread's next
+ * return to user mode or while it runs, alertable or not; ERROR_NOT_SUPPORTED in a 32-bit program, as on Windows) and QUEUE_USER_APC_CALLBACK_DATA_CONTEXT
+ * (0x10000: the function gets an APC_CALLBACK_DATA, whose Parameter is `parameter`, in place of it). */
 EXPORT BOOL WINAPI QueueUserAPC2(void (WINAPI *function)(ULONG_PTR), HANDLE thread, ULONG_PTR parameter, DWORD flags) {
-  if (flags > 1) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
-  if (!QueueUserAPC(function, thread, parameter)) return FALSE;
-  if ((flags & 1) && (thread == (HANDLE)(LONG_PTR)-2 || GetThreadId(thread) == GetCurrentThreadId())) NtTestAlert();
+  if (!function) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+  const NTSTATUS status = NtQueueApcThreadEx2(thread, NULL, flags, (PVOID)apc_function, (ULONG_PTR)function, parameter, 0);
+  if (!NT_SUCCESS(status)) { fail_nt(status); return FALSE; }
   return TRUE;
 }
 static int device_type(HANDLE h);

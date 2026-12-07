@@ -425,7 +425,3 @@ static void wow64_start_process(const BYTE *peb64) {
 
 /* A thread made later finds the PEB the first one made. */
 static void wow64_start_thread(void) { *(PEB **)TEB_BYTE(NtCurrentTeb(), 0x30) = g_wow_peb; }
-
-/* LdrInitializeThunk of the 32-bit ntdll: the kernel starts a 32-bit thread in RtlUserThreadStart or TcosThreadStart directly (its WoW64 side has no 64-bit ntdll
- * to go through first), so nothing calls this; a program that calls it gets STATUS_NOT_IMPLEMENTED, as before it was a function of the 64-bit ntdll. */
-EXPORT NTSTATUS NTAPI LdrInitializeThunk(void) { return STATUS_NOT_IMPLEMENTED; }

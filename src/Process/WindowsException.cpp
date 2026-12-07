@@ -663,6 +663,99 @@ bool dispatch_exception(Process& process, const X86Context& at_fault, const Exce
   return true;
 }
 
+namespace {
+constexpr uint32_t kApcSpecial = 1, kApcCallbackDataContext = 0x10000;
+constexpr uint32_t kContinueResume = 1, kContinueTestAlert = 1, kContinueDeliverApc = 2;      // KCONTINUE_RESUME, KCONTINUE_FLAG_TEST_ALERT, KCONTINUE_FLAG_DELIVER_APC
+
+bool dispatch_user_apc32(Process& process, const X86Context& at, const UserApc& apc, uint64_t dispatcher, X86Context* entry) {
+  constexpr uint64_t kContextAt = 0x14, kContextExAt = 0x2E0, kDataAt = 0x2F8, kTotal = 0x308;
+  static_assert(kContextAt + kContextBytes32 == kContextExAt && kContextExAt + 0x18 == kDataAt && kDataAt + 16 == kTotal, "the 32-bit APC frame");
+  const uint64_t top = (at.gpr[X86Context::kRsp] & 0xFFFFFFFFull) & ~uint64_t{3};
+  if (top < kTotal + 4096 || top >= kUserLimit32) [[unlikely]] return false;
+  const uint64_t frame_at = (top - kTotal) & ~uint64_t{15};
+  const bool special = (apc.flags & kApcSpecial) != 0;
+  uint8_t buffer[kTotal];
+  ByteWriter w{ByteView(buffer)};
+  w.le32(uint32_t(apc.routine));
+  w.le32(uint32_t(apc.a1));
+  w.le32(uint32_t((apc.flags & kApcCallbackDataContext) ? frame_at + kDataAt : apc.a2));
+  w.le32(uint32_t(apc.a3));
+  w.le32(special ? 0 : 1);      // NtContinue's TestAlert: after a special APC only the special ones left are delivered, after a normal one any that waits
+  write_context32(w, at, kContextI386 | kContextControl | kContextInteger | kContextSegments | kContextFloatingPoint | kContextExtendedRegisters);
+  // CONTEXT_EX: All (the CONTEXT and the CONTEXT_EX), Legacy (the CONTEXT), XState (none: an offset just past the CONTEXT_EX and no length)
+  w.le32(uint32_t(-int32_t(kContextBytes32)));
+  w.le32(kContextBytes32 + 0x18);
+  w.le32(uint32_t(-int32_t(kContextBytes32)));
+  w.le32(kContextBytes32);
+  w.le32(0x18);
+  w.le32(0);
+  // APC_CALLBACK_DATA: Parameter, ContextRecord, Reserved0, Reserved1
+  w.le32(uint32_t(apc.a2));
+  w.le32(uint32_t(frame_at + kContextAt));
+  w.le32(0);
+  w.le32(0);
+  if (!w.ok() || w.position() != kTotal) [[unlikely]] return false;
+  if (!process.write_user(frame_at, ConstByteView(buffer))) [[unlikely]] return false;
+  *entry = at;
+  entry->gpr[X86Context::kRsp] = frame_at;
+  entry->rip = dispatcher;
+  entry->rflags = 0x202;
+  return true;
+}
+}  // namespace
+
+bool dispatch_user_apc(Process& process, const X86Context& at, const UserApc& apc, uint64_t dispatcher, X86Context* entry) {
+  if (dispatcher == 0) [[unlikely]] return false;
+  if (process.arch() == UserArch::X86_32) return dispatch_user_apc32(process, at, apc, dispatcher, entry);
+  constexpr uint64_t kContextExAt = 0x4D0, kContinueAt = 0x4F0, kDataAt = 0x510, kFrameAt = 0x530, kTotal = 0x560;
+  static_assert(kContextExAt == kContextBytes, "the CONTEXT_EX follows the CONTEXT");
+  const uint64_t top = at.gpr[X86Context::kRsp];
+  if (top < kTotal + 4096 + 64 || top >= kUserLimit) [[unlikely]] return false;
+  const uint64_t frame_at = (top - kTotal) & ~uint64_t{63};
+  const bool special = (apc.flags & kApcSpecial) != 0;
+  alignas(8) uint8_t buffer[kTotal];
+  ByteWriter w{ByteView(buffer)};
+  write_context64(w, at, kContextAmd64 | kContextControl | kContextInteger | kContextSegments | kContextFloatingPoint);
+  // P1Home..P4Home: the three arguments and the routine
+  const uint64_t home[4] = {apc.a1, (apc.flags & kApcCallbackDataContext) ? frame_at + kDataAt : apc.a2, apc.a3, apc.routine};
+  for (uint32_t i = 0; i < 4; ++i) {
+    uint8_t value[8];
+    for (uint32_t b = 0; b < 8; ++b) value[b] = uint8_t(home[i] >> (8 * b));
+    w.patch_bytes(8 * i, ConstByteView(value));
+  }
+  // CONTEXT_EX: All, Legacy, XState (none), then its padding
+  w.le32(uint32_t(-int32_t(kContextBytes)));
+  w.le32(kContextBytes + 0x20);
+  w.le32(uint32_t(-int32_t(kContextBytes)));
+  w.le32(kContextBytes);
+  w.le32(0x20);
+  w.le32(0);
+  w.zeros(kContinueAt - kContextExAt - 24);
+  // KCONTINUE_ARGUMENT: ContinueType, ContinueFlags, Reserved[2]; then 8 bytes of alignment
+  w.le32(kContinueResume);
+  w.le32(special ? kContinueDeliverApc : kContinueTestAlert | kContinueDeliverApc);
+  w.zeros(kDataAt - kContinueAt - 8);
+  // APC_CALLBACK_DATA: Parameter, ContextRecord, Reserved0, Reserved1
+  w.le64(apc.a2);
+  w.le64(frame_at);
+  w.le64(0);
+  w.le64(0);
+  // the machine frame of the code the APC interrupted (UWOP_PUSH_MACHFRAME in KiUserApcDispatcher's unwind information): rip, cs, rflags, rsp, ss
+  w.le64(at.rip);
+  w.le64(kUserCode64);
+  w.le64(at.rflags);
+  w.le64(at.gpr[X86Context::kRsp]);
+  w.le64(kUserData);
+  w.zeros(kTotal - kFrameAt - 40);
+  if (!w.ok() || w.position() != kTotal) [[unlikely]] return false;
+  if (!process.write_user(frame_at, ConstByteView(buffer))) [[unlikely]] return false;
+  *entry = at;
+  entry->gpr[X86Context::kRsp] = frame_at;
+  entry->rip = dispatcher;
+  entry->rflags = 0x202;
+  return true;
+}
+
 bool store_context(Process& process, uint64_t address, const X86Context& at) {
   const bool narrow = process.arch() == UserArch::X86_32;
   return store_context(process, address, at, ContextView{narrow, narrow, false});
