@@ -214,6 +214,9 @@ def do_build(out, names):
         dll_gen = test_headers(src, os.path.join(OUT, "gen_" + dll))
         # defines.txt: the EXTRADEFS of the DLL's Makefile.in (d3d10's tests build d3dcompiler_43's reflection.c with -DD3D_COMPILER_VERSION=0)
         defines = open(os.path.join(src, "defines.txt")).read().split() if os.path.exists(os.path.join(src, "defines.txt")) else []
+        # (-D_MSVCR_VER=0: the tests are built for msvcrt.dll, as Wine builds them, because they look into its structures, such as threadlocinfo,
+        # whose layout is the UCRT's otherwise; they link against msvcrt.dll then)
+        crt_link = (["-mcrtdll=msvcrt"] if CRT_LINK else []) if "-D_MSVCR_VER=0" in defines else CRT_LINK
 
         def comp(s):
             return s, compile_one(s, os.path.join(objdir, os.path.basename(s)[:-2] + ".o"), dll_gen, defines)
@@ -282,14 +285,14 @@ def do_build(out, names):
                     f.write('#define STANDALONE\n#include <windef.h>\n#include <winbase.h>\n#include <wincon.h>\n#include "wine/test.h"\n'
                             'extern void func_%s(void);\nconst struct test winetest_testlist[] = { { "%s", func_%s }, { 0, 0 } };\n' % (name, name, name))
                 tlo = tl[:-2] + ".o"
-                r = run([CC] + flags(dll_gen=dll_gen) + ["-include", "stdarg.h", "-c", "-o", tlo, tl])
+                r = run([CC] + flags(dll_gen=dll_gen) + defines + ["-include", "stdarg.h", "-c", "-o", tlo, tl])
                 if r.returncode:
                     report["link_failed"].append("%s/%s: testlist: %s" % (dll, name, (r.stderr.strip().splitlines() or ["?"])[0]))
                     continue
                 exe = os.path.join(OUT, "%s_%s.exe" % (dll, name))
                 # the test, the helper files, and (if it needs them) the other tests of the DLL, which are kept out of the link by --gc-sections
                 for extra in ([], helpers, helpers + others):
-                    r = run([CC, "-o", exe, tlo, o, shim_obj] + extra + resources + ["-Wl,--gc-sections"] + forced.get(name, []) + libs + CRT_LINK)
+                    r = run([CC, "-o", exe, tlo, o, shim_obj] + extra + resources + ["-Wl,--gc-sections"] + forced.get(name, []) + libs + crt_link)
                     if r.returncode == 0:
                         break
                 if r.returncode:
