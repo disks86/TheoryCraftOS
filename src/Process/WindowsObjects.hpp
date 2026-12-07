@@ -31,8 +31,8 @@ uint32_t unmap_view_in(Process& target, uint64_t address);
 uint32_t image_header_status(ConstByteView file);
 // The same, one step further: the status NtCreateSection(SEC_IMAGE) answers (0: an image this CPU can map; `pe` is parsed).
 uint32_t image_section_status(ConstByteView file, exe::PeFile& pe);
-// A view of the (not image) section `id` in `target`; and a handle for an object the caller already holds a reference for (kind and token as in the descriptor table).
-uint32_t map_view_in(Process& target, uint32_t id, uint64_t offset, uint64_t* base_in_out, uint64_t* view_in_out, uint32_t view_page, uint32_t top_down = 0, uint64_t high = 0,
+// A view of the (not image) section `id` in `target` (`type`: the allocation type's MEM_TOP_DOWN and MEM_RESERVE); and a handle for an object the caller already holds a reference for (kind and token as in the descriptor table).
+uint32_t map_view_in(Process& target, uint32_t id, uint64_t offset, uint64_t* base_in_out, uint64_t* view_in_out, uint32_t view_page, uint32_t type = 0, uint64_t high = 0,
                      uint64_t low = 0, uint64_t loaded_base = 0);
 // A read-write view of the section `handle` names (of `p`), from `offset` (any byte; the view begins on the page below it) and at least `bytes` long: *view_base is
 // where the view begins (unmap_view_in takes it), *address where the byte at `offset` is. For a DIB section made on a section (CreateDIBSection's hSection).

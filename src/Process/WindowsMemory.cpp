@@ -141,6 +141,22 @@ void commit_in_section(AddressSpace& space, uint64_t base, uint64_t size) {
   }
 }
 
+// Pages [base, base + size) of a view are to be committed: if the view is one of an extendable section, the section (and its file) grow to cover them. kStatusSuccess
+// when they may be committed; STATUS_ACCESS_DENIED for a view of any other file (its pages are all there), STATUS_INVALID_PARAMETER for a protection the view does not
+// allow, STATUS_CONFLICTING_ADDRESSES when the pages run past the view.
+uint32_t commit_in_extendable_view(AddressSpace& space, uint64_t base, uint64_t size, uint32_t protect, const PageAttributes& view_attributes) {
+  ObjectManager* objects = system_objects();
+  SharedMemory* owner = space.shared_at(base);
+  const uint8_t* storage = space.storage_at(base);
+  if (!objects || !owner || !storage || !objects->section_extendable_owner(owner)) return kStatusAccessDenied;
+  uint64_t view_base = 0, view_size = 0;
+  if (!space.allocation_extent(base, &view_base, &view_size) || base + size > view_base + view_size) [[unlikely]] return kStatusConflictingAddresses;
+  if (space.shared_at(base + size - AddressSpace::kPageSize) != owner) [[unlikely]] return kStatusConflictingAddresses;
+  if (page_access(protect) & ~page_access(view_attributes.allocation_protect)) [[unlikely]] return kStatusInvalidParameter;
+  const uint64_t offset = objects->section_offset(owner, storage);
+  return objects->section_extend(owner, offset + size);
+}
+
 // `high`: the end of the addresses the allocation may lie in when the place is ours to choose (the zero bits of NtAllocateVirtualMemory, the highest address of
 // NtAllocateVirtualMemoryEx), 0 for no limit; `low` and `alignment` (a power of two, or 0 for the granularity) narrow the choice further.
 uint32_t vm_allocate(Process& target, uint64_t* base_io, uint64_t* size_io, uint32_t type, uint32_t protect, uint64_t high = 0, uint64_t low = 0, uint64_t alignment = 0) {
@@ -217,7 +233,17 @@ uint32_t vm_allocate(Process& target, uint64_t* base_io, uint64_t* size_io, uint
       PageAttributes existing;
       if (space->attributes_at(base, &existing) && existing.type == PageAttributes::Image) return kStatusAccessDenied;      // the pages of an image are never committed again
       if (space->attributes_at(base, &existing) && existing.type == PageAttributes::Mapped) {      // a view: a file's pages are already there; plain memory takes what the view allows
-        if (existing.file_view) return kStatusAccessDenied;
+        if (existing.file_view) {
+          // A reserved view of an extendable section (a file's SEC_RESERVE section, mapped with MEM_RESERVE): committing pages in it extends the section and the file
+          // to the end of the committed pages, as Windows does. Any other view of a file has all its pages already.
+          const uint32_t extended = commit_in_extendable_view(*space, base, rounded, protect, existing);
+          if (extended != kStatusSuccess) return extended;
+          if (!space->protect(base, rounded, prot) || !space->set_page_protect(base, rounded, protect, false)) return kStatusConflictingAddresses;
+          commit_in_section(*space, base, rounded);
+          *base_io = base;
+          *size_io = rounded;
+          return kStatusSuccess;
+        }
         if (page_access(protect) & ~page_access(existing.allocation_protect)) return kStatusInvalidParameter;
         protect |= existing.allocation_protect & 0x200;      // (a no-cache view stays so)
       }
@@ -822,7 +848,7 @@ uint32_t run_remote(Process& target, IProcessRuntime::RemoteOp& op) {
     case IProcessRuntime::RemoteOp::GetContext: return context_in(target, op.thread_id, false, op.context, &op.type);      // (what the thread is comes back in `type`)
     case IProcessRuntime::RemoteOp::SetContext: return context_in(target, op.thread_id, true, op.context, &op.type);
     case IProcessRuntime::RemoteOp::Unmap: return unmap_view_in(target, op.address);
-    case IProcessRuntime::RemoteOp::MapView: return map_view_in(target, uint32_t(op.thread_id), op.argument, &op.address, &op.size, op.protect, op.type & 0x100000u, op.done, op.stack_size, op.cpu_time);      // (MEM_TOP_DOWN, the highest and lowest place, where the image is loaded)
+    case IProcessRuntime::RemoteOp::MapView: return map_view_in(target, uint32_t(op.thread_id), op.argument, &op.address, &op.size, op.protect, op.type & (0x100000u | 0x2000u), op.done, op.stack_size, op.cpu_time);      // (MEM_TOP_DOWN and MEM_RESERVE, the highest and lowest place, where the image is loaded)
     case IProcessRuntime::RemoteOp::TakeHandle: return take_object_handle_from(target, op);
     case IProcessRuntime::RemoteOp::Duplicate: return give_object_handle_in(target, op.type, op.argument, op.protect, op.suspended, &op.address, op.object);
     case IProcessRuntime::RemoteOp::Handles: op.done = handle_records(target, op.out); return kStatusSuccess;

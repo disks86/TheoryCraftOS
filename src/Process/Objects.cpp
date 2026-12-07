@@ -235,6 +235,9 @@ struct ObjectManager::Section {
   uint32_t page = 0, attributes = 0;
   uint64_t image_base = 0;                  // an image section: the base its contents are relocated for (that of its first view, or where the image is loaded already); 0 before
   bool reserve = false;                     // SEC_RESERVE: its pages are committed by VirtualAlloc, in the section and so in every view
+  bool extendable = false;                  // SEC_RESERVE on a file: reserved views reach past the end, and committing in them extends the section and the file
+  static constexpr uint32_t kMaxRetired = 8;
+  uint8_t* retired[kMaxRetired] = {};       // (extendable) memory the section had before it grew, freed with the section
   uint8_t committed[2048] = {};             // one bit a page of the section
   uint8_t* storage = nullptr;
   uint64_t size = 0, rounded = 0, reported_size = 0;
@@ -1810,6 +1813,10 @@ void ObjectManager::free_section_locked(Object& o) {
   Section& s = sections_[o.section];
   write_section_locked(s);
   if (s.storage && allocator_) allocator_->deallocate(s.storage);
+  for (uint8_t*& old : s.retired) {
+    if (old && allocator_) allocator_->deallocate(old);
+    old = nullptr;
+  }
   if (s.file_backed && !(s.attributes & kSecImageAttribute)) __atomic_sub_fetch(&file_sections_, 1u, __ATOMIC_ACQ_REL);
   s.storage = nullptr;
   s.used = false;
@@ -1929,7 +1936,7 @@ ObjectManager::Section* ObjectManager::section_of_owner(const SharedMemory* owne
 bool ObjectManager::section_reserved(const SharedMemory* owner) {
   Locked hold(sync_);
   const Section* s = section_of_owner(owner);
-  return s && s->reserve;
+  return s && (s->reserve || s->extendable);
 }
 
 uint64_t ObjectManager::section_offset(const SharedMemory* owner, const uint8_t* pointer) {
@@ -1948,9 +1955,73 @@ void ObjectManager::section_commit_pages(const SharedMemory* owner, uint64_t off
 bool ObjectManager::section_page_committed(const SharedMemory* owner, uint64_t offset) {
   Locked hold(sync_);
   const Section* s = section_of_owner(owner);
+  if (s && s->extendable) return offset < ((s->size + 4095) & ~uint64_t{4095});      // (the pages past the end of an extendable section are reserved until committed)
   if (!s || !s->reserve) return true;
   const uint64_t page = offset / 4096;
   return page < sizeof(s->committed) * 8 && (s->committed[page / 8] >> (page % 8)) & 1;
+}
+
+void ObjectManager::section_set_extendable(uint32_t id) {
+  Locked hold(sync_);
+  Object* o = at(id);
+  if (!o || o->kind != ObjectKind::Section || o->section < 0 || !sections_) [[unlikely]] return;
+  Section& s = sections_[o->section];
+  s.extendable = s.file_backed && !(s.attributes & kSecImageAttribute);
+}
+
+bool ObjectManager::section_extendable(uint32_t id) {
+  Locked hold(sync_);
+  Object* o = at(id);
+  return o && o->kind == ObjectKind::Section && o->section >= 0 && sections_ && sections_[o->section].extendable;
+}
+
+bool ObjectManager::section_extendable_owner(const SharedMemory* owner) {
+  Locked hold(sync_);
+  const Section* s = section_of_owner(owner);
+  return s && s->extendable;
+}
+
+uint32_t ObjectManager::section_reserve_capacity(uint32_t id, uint64_t end) {
+  Locked hold(sync_);
+  Object* o = at(id);
+  if (!o || o->kind != ObjectKind::Section || o->section < 0 || !sections_) [[unlikely]] return kInvalid;
+  Section& s = sections_[o->section];
+  if (!s.extendable) [[unlikely]] return kInvalid;
+  if (end <= s.rounded) return 0;
+  if (end > kMaxSectionBytes - 4095) [[unlikely]] return 0xC0000040u;      // STATUS_SECTION_TOO_BIG: more than a section can hold
+  const uint64_t rounded = (end + 4095) & ~uint64_t{4095};
+  // The memory can only move while nothing maps it: a view shows the block it was made with.
+  if (s.mappings > 0) [[unlikely]] return kNoResources;
+  uint32_t slot = Section::kMaxRetired;
+  for (uint32_t i = 0; i < Section::kMaxRetired && slot == Section::kMaxRetired; ++i) if (!s.retired[i]) slot = i;
+  if (slot == Section::kMaxRetired) [[unlikely]] return kNoResources;
+  uint8_t* storage = static_cast<uint8_t*>(allocator_->allocate_aligned(rounded, 4096));
+  if (!storage) [[unlikely]] return 0xC0000017u;
+  for (uint64_t i = 0; i < s.rounded; ++i) storage[i] = s.storage[i];
+  for (uint64_t i = s.rounded; i < rounded; ++i) storage[i] = 0;
+  s.retired[slot] = s.storage;
+  s.storage = storage;
+  s.rounded = rounded;
+  return 0;
+}
+
+uint32_t ObjectManager::section_extend(const SharedMemory* owner, uint64_t end) {
+  Locked hold(sync_);
+  Section* s = section_of_owner(owner);
+  if (!s || !s->extendable) [[unlikely]] return kInvalid;
+  if (end > s->rounded) [[unlikely]] return 0xC0000040u;      // STATUS_SECTION_TOO_BIG (the view cannot reach past the section's memory)
+  if (end <= s->size) return 0;
+  if (s->fs) {
+    UniquePointer<filesystem::IFile> file;
+    if (s->fs->open_file(StringView(s->path, s->path_size), filesystem::OpenMode::CreateOrOpen, &file) != filesystem::Status::Ok) [[unlikely]] return kNotFound;
+    if (file->size() < end) {
+      if (file->resize(end) != filesystem::Status::Ok) [[unlikely]] return 0xC000007Fu;      // STATUS_DISK_FULL
+      file->flush();
+    }
+  }
+  s->size = end;
+  s->reported_size = end;
+  return 0;
 }
 
 bool ObjectManager::section_image_base(uint32_t id, uint64_t candidate, uint64_t* base) {
