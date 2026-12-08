@@ -659,6 +659,26 @@ static void test_crypto() {
     CHECK(run({6, 5, curve, QA, ps, DG, 32, SIG, 2 * fs - 1, 0}) == 0xC000A000u);      // truncated signature
   }
   CHECK(run({6, 1, 5, 0, 0, 0, 0, 0, 0, O}) == kNtInvalidParameter);      // no such curve
+  // Curve25519 (curve 3): RFC 7748's vector (6.1), its "point" 04 || u || zeros, the secret most significant byte first, and an all-zero result refused
+  {
+    const uint64_t PA = kBase + 0x100, QA = kBase + 0x300, QB = kBase + 0x3A0, S1 = kBase + 0x500;
+    auto put = [&](uint64_t at, const char* hex) {
+      for (int i = 0; hex[2 * i]; ++i) {
+        auto nib = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+        mem.bytes[at - kBase + i] = uint8_t(nib(hex[2 * i]) * 16 + nib(hex[2 * i + 1]));
+      }
+    };
+    put(PA, "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    CHECK(run({6, 2, 3, PA, 32, 0, 0, 0, 0, QA}) == 0);
+    CHECK(hex_of(mem, QA, 65) == "04" "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a" "0000000000000000000000000000000000000000000000000000000000000000");
+    put(QB, "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+    CHECK(run({6, 3, 3, PA, 32, QB, 32, 0, 0, S1}) == 0);
+    CHECK(hex_of(mem, S1, 32) == "4217161e3c9bf076339ed147c9217ee0250f3580f43b8e72e12dcea45b9d5d4a");
+    CHECK(run({6, 1, 3, 0, 0, 0, 0, 0, 0, S1}) == 0);
+    for (int i = 0; i < 32; ++i) mem.bytes[QB - kBase + i] = 0;      // u = 0: a point of small order, whose secret is zero
+    CHECK(run({6, 3, 3, PA, 32, QB, 32, 0, 0, S1}) == kNtInvalidParameter);
+    CHECK(run({6, 2, 3, PA, 31, 0, 0, 0, 0, QA}) == kNtInvalidParameter);
+  }
   // DSA (operation 12): a 512-bit FIPS 186-2 domain, a key in it, a signature; then modular exponentiation (operation 13)
   {
     const uint64_t P = kBase + 0x1200, Q = kBase + 0x1240, G = kBase + 0x1260, SEED = kBase + 0x12A0, CNT = kBase + 0x12C0, X = kBase + 0x12D0,

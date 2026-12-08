@@ -56,6 +56,10 @@
 #define STATUS_INVALID_SIGNATURE ((NTSTATUS)0xC000A000)
 #endif
 
+#ifndef BCRYPT_ECDH_PUBLIC_GENERIC_MAGIC
+#define BCRYPT_ECDH_PUBLIC_GENERIC_MAGIC 0x504B4345
+#define BCRYPT_ECDH_PRIVATE_GENERIC_MAGIC 0x564B4345
+#endif
 static int g_passed, g_failed;
 static void check(int ok, const char *what) {
   printf(ok ? NAME ": ok: %s\n" : NAME ": FAILED: %s\n", what);
@@ -1348,6 +1352,241 @@ static void wrap_and_exponent(void) {
   BCryptDestroyKey(key);
 }
 
+/* The configuration: contexts, their functions, providers and properties, provider registrations, resolving, the change notification; the multi-hash
+ * objects; the provider name of BCryptOpenAlgorithmProvider */
+/* (Windows' bcrypt.h has these; mingw's does not) */
+NTSTATUS WINAPI BCryptAddContextFunctionProvider(ULONG, LPCWSTR, ULONG, LPCWSTR, LPCWSTR, ULONG);
+NTSTATUS WINAPI BCryptRegisterProvider(LPCWSTR, ULONG, PCRYPT_PROVIDER_REG);
+NTSTATUS WINAPI BCryptUnregisterProvider(LPCWSTR);
+#ifndef STATUS_NOT_FOUND
+#define STATUS_NOT_FOUND ((NTSTATUS)0xC0000225)
+#endif
+/* Curve25519 through the generic ECDH provider: RFC 7748's vector (6.1), a generated pair, the generic blobs, and no ECDSA */
+static void curve25519(void) {
+  static const char kAlicePriv[] = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a";
+  static const char kAlicePub[] = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
+  static const char kBobPub[] = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f";
+  static const char kShared[] = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742";
+  BCRYPT_ALG_HANDLE ecdh = NULL, ecdsa = NULL;
+  check_status(BCryptOpenAlgorithmProvider(&ecdh, L"ECDH", NULL, 0), 0, "BCryptOpenAlgorithmProvider(ECDH)");
+  check_status(BCryptSetProperty(ecdh, L"ECCCurveName", (BYTE *)L"curve25519", sizeof L"curve25519", 0), 0, "BCRYPT_ECC_CURVE_NAME: curve25519");
+  WCHAR name[32];
+  DWORD n = 0, value = 0;
+  check(BCryptGetProperty(ecdh, L"ECCCurveName", (BYTE *)name, sizeof name, &n, 0) == 0 && wcscmp(name, L"curve25519") == 0, "which it answers");
+  check(BCryptGetProperty(ecdh, BCRYPT_KEY_LENGTH, (BYTE *)&value, sizeof value, &n, 0) == 0 && value == 255, "keys of 255 bits");
+  check_status(BCryptOpenAlgorithmProvider(&ecdsa, L"ECDSA", NULL, 0), 0, "BCryptOpenAlgorithmProvider(ECDSA)");
+  check_status(BCryptSetProperty(ecdsa, L"ECCCurveName", (BYTE *)L"curve25519", sizeof L"curve25519", 0), STATUS_NOT_SUPPORTED, "ECDSA has no curve25519");
+  BCryptCloseAlgorithmProvider(ecdsa, 0);
+
+  /* the private blob: the generic magic, cbKey 32, u, 32 zero bytes, the scalar */
+  BYTE blob[sizeof(BCRYPT_ECCKEY_BLOB) + 96], out[200];
+  memset(blob, 0, sizeof blob);
+  BCRYPT_ECCKEY_BLOB *header = (BCRYPT_ECCKEY_BLOB *)blob;
+  header->dwMagic = BCRYPT_ECDH_PRIVATE_GENERIC_MAGIC;
+  header->cbKey = 32;
+  from_hex(kAlicePub, blob + sizeof *header, 32);
+  from_hex(kAlicePriv, blob + sizeof *header + 64, 32);
+  BCRYPT_KEY_HANDLE alice = NULL, bob = NULL;
+  check_status(BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPRIVATE_BLOB, &alice, blob, sizeof blob, 0), 0, "BCryptImportKeyPair: RFC 7748's private key");
+  BYTE damaged[sizeof blob];
+  memcpy(damaged, blob, sizeof blob);
+  damaged[sizeof *header] ^= 1;      /* (u changed: the scalar no longer gives it) */
+  BCRYPT_KEY_HANDLE bad = NULL;
+  check_status(BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPRIVATE_BLOB, &bad, damaged, sizeof damaged, 0), STATUS_INVALID_PARAMETER, "not with another public key");
+  if (bad) BCryptDestroyKey(bad);
+  bad = NULL;
+  check_status(BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPUBLIC_BLOB, &bad, blob, sizeof blob, 0), 0, "a private blob imports as a public key, as on Windows");
+  if (bad) BCryptDestroyKey(bad);
+  bad = NULL;
+  header->dwMagic = BCRYPT_ECDH_PUBLIC_GENERIC_MAGIC;
+  from_hex(kBobPub, blob + sizeof *header, 32);
+  check_status(BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPUBLIC_BLOB, &bob, blob, sizeof *header + 64, 0), 0, "and the peer's public key");
+  BCRYPT_SECRET_HANDLE secret = NULL;
+  check_status(BCryptSecretAgreement(alice, bob, &secret, 0), 0, "BCryptSecretAgreement on Curve25519");
+  n = 0;
+  check(BCryptDeriveKey(secret, BCRYPT_KDF_RAW_SECRET, NULL, out, sizeof out, &n, 0) == 0 && n == 32 && hex_is(out, 32, kShared),
+        "BCryptDeriveKey(RAW_SECRET) gives RFC 7748's shared secret");
+  if (secret) BCryptDestroySecret(secret);
+  n = 0;
+  check(BCryptExportKey(alice, NULL, BCRYPT_ECCPUBLIC_BLOB, out, sizeof out, &n, 0) == 0 && n == sizeof *header + 64 &&
+        ((BCRYPT_ECCKEY_BLOB *)out)->dwMagic == BCRYPT_ECDH_PUBLIC_GENERIC_MAGIC && ((BCRYPT_ECCKEY_BLOB *)out)->cbKey == 32 &&
+        hex_is(out + sizeof *header, 32, kAlicePub),
+        "BCryptExportKey(ECCPUBLIC_BLOB): the generic magic and u");
+  check(BCryptGetProperty(alice, BCRYPT_KEY_STRENGTH, (BYTE *)&value, sizeof value, &n, 0) == 0 && value == 253, "BCRYPT_KEY_STRENGTH: 253");
+  BCryptDestroyKey(alice);
+  BCryptDestroyKey(bob);
+
+  /* two generated pairs agree */
+  BCRYPT_KEY_HANDLE k1 = NULL, k2 = NULL, p1 = NULL, p2 = NULL;
+  check(BCryptGenerateKeyPair(ecdh, &k1, 255, 0) == 0 && BCryptFinalizeKeyPair(k1, 0) == 0 && BCryptGenerateKeyPair(ecdh, &k2, 0, 0) == 0 &&
+        BCryptFinalizeKeyPair(k2, 0) == 0, "BCryptGenerateKeyPair: two Curve25519 pairs");
+  check_status(BCryptGenerateKeyPair(ecdh, &bad, 256, 0), STATUS_INVALID_PARAMETER, "not of 256 bits");
+  BYTE pub1[sizeof(BCRYPT_ECCKEY_BLOB) + 64], pub2[sizeof pub1], s1[32], s2[32];
+  DWORD n1 = 0, n2 = 0;
+  BCryptExportKey(k1, NULL, BCRYPT_ECCPUBLIC_BLOB, pub1, sizeof pub1, &n1, 0);
+  BCryptExportKey(k2, NULL, BCRYPT_ECCPUBLIC_BLOB, pub2, sizeof pub2, &n2, 0);
+  check(BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPUBLIC_BLOB, &p1, pub1, n1, 0) == 0 && BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPUBLIC_BLOB, &p2, pub2, n2, 0) == 0,
+        "their public keys export and import");
+  BCRYPT_SECRET_HANDLE a = NULL, b = NULL;
+  n1 = n2 = 0;
+  check(BCryptSecretAgreement(k1, p2, &a, 0) == 0 && BCryptSecretAgreement(k2, p1, &b, 0) == 0 &&
+        BCryptDeriveKey(a, BCRYPT_KDF_RAW_SECRET, NULL, s1, 32, &n1, 0) == 0 && BCryptDeriveKey(b, BCRYPT_KDF_RAW_SECRET, NULL, s2, 32, &n2, 0) == 0 &&
+        n1 == 32 && n2 == 32 && memcmp(s1, s2, 32) == 0, "and both sides reach the same secret");
+  if (a) BCryptDestroySecret(a);
+  if (b) BCryptDestroySecret(b);
+  BCryptDestroyKey(k1); BCryptDestroyKey(k2); BCryptDestroyKey(p1); BCryptDestroyKey(p2);
+  BCryptCloseAlgorithmProvider(ecdh, 0);
+}
+
+static void configuration(void) {
+  ULONG size = 0;
+  PCRYPT_CONTEXTS contexts = NULL;
+  check(BCryptEnumContexts(CRYPT_LOCAL, &size, &contexts) == 0 && contexts && contexts->cContexts >= 2, "BCryptEnumContexts: the local table");
+  int def = 0, ssl = 0;
+  for (ULONG i = 0; contexts && i < contexts->cContexts; ++i) {
+    def |= wcscmp(contexts->rgpszContexts[i], L"Default") == 0;
+    ssl |= wcscmp(contexts->rgpszContexts[i], L"SSL") == 0;
+  }
+  check(def && ssl, "the Default and SSL contexts are there");
+  BCryptFreeBuffer(contexts);
+  check_status(BCryptEnumContexts(CRYPT_DOMAIN, &size, &contexts), STATUS_NOT_SUPPORTED, "no domain table");
+  PCRYPT_CONTEXT_FUNCTIONS functions = NULL;
+  size = 0;
+  check(BCryptEnumContextFunctions(CRYPT_LOCAL, L"SSL", 0x00010002, &size, &functions) == 0 && functions && functions->cFunctions >= 10 &&
+            wcscmp(functions->rgpszFunctions[0], L"TLS_AES_256_GCM_SHA384") == 0,
+        "BCryptEnumContextFunctions(SSL, NCRYPT_SCHANNEL_INTERFACE): the cipher suites");
+  BCryptFreeBuffer(functions);
+
+  BCryptDeleteContext(CRYPT_LOCAL, L"TcosTest");      /* (left over from an earlier run) */
+  CRYPT_CONTEXT_CONFIG config = {1, 0};
+  check_status(BCryptCreateContext(CRYPT_LOCAL, L"TcosTest", &config), 0, "BCryptCreateContext");
+  check_status(BCryptCreateContext(CRYPT_LOCAL, L"TcosTest", NULL), 0xC0000035, "again: OBJECT_NAME_COLLISION");
+  PCRYPT_CONTEXT_CONFIG got = NULL;
+  size = 0;
+  check(BCryptQueryContextConfiguration(CRYPT_LOCAL, L"TcosTest", &size, &got) == 0 && got && got->dwFlags == 1 && size == sizeof *got,
+        "BCryptQueryContextConfiguration: its flags");
+  BCryptFreeBuffer(got);
+  HANDLE event = NULL;
+  check_status(BCryptRegisterConfigChangeNotify(&event), 0, "BCryptRegisterConfigChangeNotify");
+  check_status(BCryptAddContextFunction(CRYPT_LOCAL, L"TcosTest", BCRYPT_CIPHER_INTERFACE, L"AES", CRYPT_PRIORITY_BOTTOM), 0, "BCryptAddContextFunction(AES)");
+  check(event && WaitForSingleObject(event, 5000) == WAIT_OBJECT_0, "the change is notified");
+  check_status(BCryptAddContextFunction(CRYPT_LOCAL, L"TcosTest", BCRYPT_CIPHER_INTERFACE, L"RC4", CRYPT_PRIORITY_TOP), 0, "and RC4 at the top");
+  functions = NULL;
+  size = 0;
+  check(BCryptEnumContextFunctions(CRYPT_LOCAL, L"TcosTest", BCRYPT_CIPHER_INTERFACE, &size, &functions) == 0 && functions->cFunctions == 2 &&
+            wcscmp(functions->rgpszFunctions[0], L"RC4") == 0 && wcscmp(functions->rgpszFunctions[1], L"AES") == 0,
+        "the functions in priority order");
+  BCryptFreeBuffer(functions);
+  BYTE small[8];
+  functions = (PCRYPT_CONTEXT_FUNCTIONS)small;
+  ULONG want = sizeof small;
+  check(BCryptEnumContextFunctions(CRYPT_LOCAL, L"TcosTest", BCRYPT_CIPHER_INTERFACE, &want, &functions) == STATUS_BUFFER_TOO_SMALL && want > sizeof small,
+        "into a buffer too small: BUFFER_TOO_SMALL and the size");
+  check_status(BCryptAddContextFunctionProvider(CRYPT_LOCAL, L"TcosTest", BCRYPT_CIPHER_INTERFACE, L"AES", MS_PRIMITIVE_PROVIDER, CRYPT_PRIORITY_TOP), 0,
+               "BCryptAddContextFunctionProvider");
+  PCRYPT_CONTEXT_FUNCTION_PROVIDERS providers = NULL;
+  size = 0;
+  check(BCryptEnumContextFunctionProviders(CRYPT_LOCAL, L"TcosTest", BCRYPT_CIPHER_INTERFACE, L"AES", &size, &providers) == 0 && providers->cProviders == 1 &&
+            wcscmp(providers->rgpszProviders[0], MS_PRIMITIVE_PROVIDER) == 0,
+        "BCryptEnumContextFunctionProviders");
+  BCryptFreeBuffer(providers);
+  check_status(BCryptSetContextFunctionProperty(CRYPT_LOCAL, L"TcosTest", BCRYPT_CIPHER_INTERFACE, L"AES", L"Mode", 4, (PUCHAR) "CBC"), 0,
+               "BCryptSetContextFunctionProperty");
+  PUCHAR value = NULL;
+  size = 0;
+  check(BCryptQueryContextFunctionProperty(CRYPT_LOCAL, L"TcosTest", BCRYPT_CIPHER_INTERFACE, L"AES", L"Mode", &size, &value) == 0 && size == 4 &&
+            memcmp(value, "CBC", 4) == 0,
+        "BCryptQueryContextFunctionProperty");
+  BCryptFreeBuffer(value);
+  CRYPT_CONTEXT_FUNCTION_CONFIG fconfig = {CRYPT_EXCLUSIVE, 0};
+  PCRYPT_CONTEXT_FUNCTION_CONFIG fgot = NULL;
+  size = 0;
+  check(BCryptConfigureContextFunction(CRYPT_LOCAL, L"TcosTest", BCRYPT_CIPHER_INTERFACE, L"AES", &fconfig) == 0 &&
+            BCryptQueryContextFunctionConfiguration(CRYPT_LOCAL, L"TcosTest", BCRYPT_CIPHER_INTERFACE, L"AES", &size, &fgot) == 0 && fgot->dwFlags == CRYPT_EXCLUSIVE,
+        "a function's configuration");
+  BCryptFreeBuffer(fgot);
+  check_status(BCryptConfigureContextFunction(CRYPT_LOCAL, L"TcosTest", BCRYPT_CIPHER_INTERFACE, L"DES", &fconfig), STATUS_NOT_FOUND, "of a function it does not have: NOT_FOUND");
+  PCRYPT_PROVIDER_REFS refs = NULL;
+  size = 0;
+  check(BCryptResolveProviders(L"TcosTest", BCRYPT_CIPHER_INTERFACE, L"AES", NULL, CRYPT_UM, 0, &size, &refs) == 0 && refs->cProviders == 1 &&
+            wcscmp(refs->rgpProviders[0]->pszProvider, MS_PRIMITIVE_PROVIDER) == 0 && refs->rgpProviders[0]->pUM &&
+            wcscmp(refs->rgpProviders[0]->pUM->pszImage, L"bcrypt.dll") == 0 && refs->rgpProviders[0]->cProperties == 1 &&
+            wcscmp(refs->rgpProviders[0]->rgpProperties[0]->pszProperty, L"Mode") == 0,
+        "BCryptResolveProviders: the provider, its image and the function's property");
+  BCryptFreeBuffer(refs);
+  refs = NULL;
+  check(BCryptResolveProviders(L"TcosTest", BCRYPT_CIPHER_INTERFACE, NULL, NULL, CRYPT_UM, CRYPT_ALL_FUNCTIONS, &size, &refs) == 0 && refs->cProviders == 2,
+        "and with CRYPT_ALL_FUNCTIONS, RC4's too");
+  BCryptFreeBuffer(refs);
+  check_status(BCryptRemoveContextFunction(CRYPT_LOCAL, L"TcosTest", BCRYPT_CIPHER_INTERFACE, L"RC4"), 0, "BCryptRemoveContextFunction");
+  check_status(BCryptRemoveContextFunction(CRYPT_LOCAL, L"TcosTest", BCRYPT_CIPHER_INTERFACE, L"RC4"), STATUS_NOT_FOUND, "again: NOT_FOUND");
+  check_status(BCryptUnregisterConfigChangeNotify(event), 0, "BCryptUnregisterConfigChangeNotify");
+  check_status(BCryptDeleteContext(CRYPT_LOCAL, L"TcosTest"), 0, "BCryptDeleteContext");
+  check_status(BCryptDeleteContext(CRYPT_LOCAL, L"TcosTest"), STATUS_NOT_FOUND, "again: NOT_FOUND");
+
+  BCryptUnregisterProvider(L"TcosTest Provider");
+  PWSTR fns[1] = {L"TCOSCIPHER"};
+  CRYPT_INTERFACE_REG iface = {BCRYPT_CIPHER_INTERFACE, CRYPT_LOCAL, 1, fns};
+  PCRYPT_INTERFACE_REG ifaces[1] = {&iface};
+  CRYPT_IMAGE_REG image = {L"tcostest.dll", 1, ifaces};
+  PWSTR aliases[1] = {L"TcosAlias"};
+  CRYPT_PROVIDER_REG reg = {1, aliases, &image, NULL};
+  check_status(BCryptRegisterProvider(L"TcosTest Provider", 0, &reg), 0, "BCryptRegisterProvider");
+  check_status(BCryptRegisterProvider(L"TcosTest Provider", 0, &reg), 0xC0000035, "again: OBJECT_NAME_COLLISION");
+  check_status(BCryptRegisterProvider(L"TcosTest Provider", CRYPT_OVERWRITE, &reg), 0, "with CRYPT_OVERWRITE");
+  PCRYPT_PROVIDER_REG got_reg = NULL;
+  size = 0;
+  check(BCryptQueryProviderRegistration(L"TcosTest Provider", CRYPT_UM, 0, &size, &got_reg) == 0 && got_reg->cAliases == 1 &&
+            wcscmp(got_reg->rgpszAliases[0], L"TcosAlias") == 0 && got_reg->pUM && !got_reg->pKM && wcscmp(got_reg->pUM->pszImage, L"tcostest.dll") == 0 &&
+            got_reg->pUM->cInterfaces == 1 && got_reg->pUM->rgpInterfaces[0]->dwInterface == BCRYPT_CIPHER_INTERFACE &&
+            got_reg->pUM->rgpInterfaces[0]->cFunctions == 1 && wcscmp(got_reg->pUM->rgpInterfaces[0]->rgpszFunctions[0], L"TCOSCIPHER") == 0,
+        "BCryptQueryProviderRegistration: what was registered");
+  BCryptFreeBuffer(got_reg);
+  PCRYPT_PROVIDERS registered = NULL;
+  size = 0;
+  int mine = 0, primitive = 0;
+  check(BCryptEnumRegisteredProviders(&size, &registered) == 0, "BCryptEnumRegisteredProviders");
+  for (ULONG i = 0; registered && i < registered->cProviders; ++i) {
+    mine |= wcscmp(registered->rgpszProviders[i], L"TcosTest Provider") == 0;
+    primitive |= wcscmp(registered->rgpszProviders[i], MS_PRIMITIVE_PROVIDER) == 0;
+  }
+  check(mine && primitive, "the new provider and the primitive provider among them");
+  BCryptFreeBuffer(registered);
+  BCRYPT_PROVIDER_NAME *names = NULL;
+  ULONG count = 0;
+  check(BCryptEnumProviders(L"TCOSCIPHER", &count, &names, 0) == 0 && count == 1 && wcscmp(names[0].pszProviderName, L"TcosTest Provider") == 0,
+        "BCryptEnumProviders of its function");
+  BCryptFreeBuffer(names);
+  names = NULL;
+  check(BCryptEnumProviders(BCRYPT_AES_ALGORITHM, &count, &names, 0) == 0 && count >= 1 && wcscmp(names[0].pszProviderName, MS_PRIMITIVE_PROVIDER) == 0,
+        "BCryptEnumProviders(AES): the primitive provider");
+  BCryptFreeBuffer(names);
+  check_status(BCryptUnregisterProvider(L"TcosTest Provider"), 0, "BCryptUnregisterProvider");
+  check_status(BCryptUnregisterProvider(L"TcosTest Provider"), STATUS_NOT_FOUND, "again: NOT_FOUND");
+  check_status(BCryptEnumProviders(L"TCOSCIPHER", &count, &names, 0), STATUS_NOT_FOUND, "and its function has no provider");
+
+  BCRYPT_ALG_HANDLE alg = NULL;
+  check_status(BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, L"No Such Provider", 0), STATUS_NOT_FOUND, "an algorithm of another provider: NOT_FOUND");
+  check_status(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, MS_PRIMITIVE_PROVIDER, 0x40 /* BCRYPT_MULTI_FLAG */), 0,
+               "SHA256 of the primitive provider with BCRYPT_MULTI_FLAG");
+  BCRYPT_HASH_HANDLE multi = NULL;
+  check_status(BCryptCreateMultiHash(alg, &multi, 3, NULL, 0, NULL, 0, 0), 0, "BCryptCreateMultiHash of three");
+  BYTE d0[32], d1[32], d2[32];
+  BCRYPT_MULTI_HASH_OPERATION ops[] = {{0, BCRYPT_HASH_OPERATION_HASH_DATA, (PUCHAR) "abc", 3}, {2, BCRYPT_HASH_OPERATION_HASH_DATA, (PUCHAR) "a", 1},
+                                       {2, BCRYPT_HASH_OPERATION_HASH_DATA, (PUCHAR) "bc", 2},  {0, BCRYPT_HASH_OPERATION_FINISH_HASH, d0, 32},
+                                       {1, BCRYPT_HASH_OPERATION_FINISH_HASH, d1, 32},          {2, BCRYPT_HASH_OPERATION_FINISH_HASH, d2, 32}};
+  check(BCryptProcessMultiOperations(multi, BCRYPT_OPERATION_TYPE_HASH, ops, sizeof ops, 0) == 0 &&
+            hex_is(d0, 32, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") && memcmp(d0, d2, 32) == 0 &&
+            hex_is(d1, 32, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        "BCryptProcessMultiOperations: SHA-256 of abc, of nothing, of abc in two pieces");
+  ops[0].iHash = 3;
+  check_status(BCryptProcessMultiOperations(multi, BCRYPT_OPERATION_TYPE_HASH, ops, sizeof ops, 0), STATUS_INVALID_PARAMETER, "a hash it does not have: INVALID_PARAMETER");
+  BCryptDestroyHash(multi);
+  BCryptCloseAlgorithmProvider(alg, 0);
+  multi = NULL;
+  check_status(BCryptCreateMultiHash(BCRYPT_SHA256_ALG_HANDLE, &multi, 2, NULL, 0, NULL, 0, 0), STATUS_INVALID_PARAMETER, "without BCRYPT_MULTI_FLAG: INVALID_PARAMETER");
+}
+
 static void enumerations(NCRYPT_PROV_HANDLE provider) {
   DWORD count = 0;
   NCryptProviderName *providers = NULL;
@@ -1396,6 +1635,8 @@ int main(int argc, char **argv) {
   dh();
   kdf();
   wrap_and_exponent();
+  configuration();
+  curve25519();
   enumerations(provider);
   check_status(NCryptFreeObject(provider), ERROR_SUCCESS, "NCryptFreeObject of the provider");
   printf(g_failed == 0 ? NAME ": all %d checks passed\n" : NAME ": %d checks passed, some FAILED\n", g_passed);

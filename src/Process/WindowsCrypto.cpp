@@ -468,9 +468,42 @@ uint32_t op_ccm(Process& p, const uint64_t* w) {
   return put(p, w[10], data.view());
 }
 
-// w: sub-operation, curve (0 P-256, 1 P-384, 2 P-521), A, A len, B, B len, C, C len, out
+// Curve25519 (RFC 7748) for op_ec's curve 3, laid out as the other curves are so that bcrypt.dll treats them alike: a private key of 32 bytes, a
+// "point" 0x04 || u || 32 zero bytes, and the shared secret reversed (bcrypt keeps secrets most significant byte first; its raw secret, reversed
+// again, is X25519's own bytes). Every u is a valid peer: an all-zero result (a peer of small order) is refused. There is no ECDSA on it.
+uint32_t op_x25519(Process& p, const uint64_t* w) {
+  UserBytes a(p), b(p);
+  if (uint32_t s = a.fetch(w[3], w[4], 256)) return s;
+  if (uint32_t s = b.fetch(w[5], w[6], 256)) return s;
+  uint8_t out[65] = {};
+  switch (w[1]) {
+    case 1: {
+      HostRandom random(p);
+      if (!random.fill(ByteView(out, 32))) [[unlikely]] return kNotSupported;
+      return put(p, w[9], ConstByteView(out, 32));
+    }
+    case 2:
+      if (a.size() != 32) [[unlikely]] return kInvalidParameter;
+      out[0] = 4;
+      crypto::x25519_public_key(a.view().data(), out + 1);
+      return put(p, w[9], ConstByteView(out, 65));
+    case 3: {
+      if (a.size() != 32 || (b.size() != 65 && b.size() != 32)) [[unlikely]] return kInvalidParameter;
+      const uint8_t* u = b.view().data() + (b.size() == 65 ? 1 : 0);
+      uint8_t secret[32];
+      if (!crypto::x25519_shared_secret(a.view().data(), u, secret)) [[unlikely]] return kInvalidParameter;
+      for (int i = 0; i < 32; ++i) out[i] = secret[31 - i];
+      for (volatile uint8_t& v : secret) v = 0;      // (the secret's copy on the stack is not left behind)
+      return put(p, w[9], ConstByteView(out, 32));
+    }
+    default: return kInvalidParameter;
+  }
+}
+
+// w: sub-operation, curve (0 P-256, 1 P-384, 2 P-521, 3 Curve25519: op_x25519), A, A len, B, B len, C, C len, out
 // 1 new private scalar -> out   2 public point of A (private)   3 ECDH of A (private) with B (peer point) -> X   4 sign digest B with A (private) -> r|s   5 verify: public A, digest B, signature C
 uint32_t op_ec(Process& p, const uint64_t* w) {
+  if (w[2] == 3) return op_x25519(p, w);
   if (w[2] > 2) return kInvalidParameter;
   const crypto::EcCurve curve = w[2] == 0 ? crypto::EcCurve::P256 : w[2] == 1 ? crypto::EcCurve::P384 : crypto::EcCurve::P521;
   const uint32_t fs = crypto::ec_field_size(curve), ps = crypto::ec_point_size(curve);
